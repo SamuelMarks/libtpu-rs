@@ -1870,82 +1870,82 @@ ENTRY main {
         let dev_dir = tmp_dir.join("dev");
         let accel_root = tmp_dir.join("accel");
         let _ = std::fs::remove_dir_all(&tmp_dir);
-        let _ = std::fs::create_dir_all(sysfs_dir.join("0000:00:04.0"));
-        let _ = std::fs::create_dir_all(sysfs_dir.join("0000:00:05.0/vfio"));
-        let _ = std::fs::create_dir_all(sysfs_dir.join("0000:00:06.0"));
-        let _ = std::fs::create_dir_all(sysfs_dir.join("0000:00:07.0"));
-        let _ = std::fs::create_dir_all(sysfs_dir.join("0000:00:08.0"));
-        let _ = std::fs::create_dir_all(sysfs_dir.join("0000:00:09.0"));
-        let _ = std::fs::create_dir_all(sysfs_dir.join("0000:00:0a.0"));
+        let _ = std::fs::create_dir_all(sysfs_dir.join("0000-00-04.0"));
+        let _ = std::fs::create_dir_all(sysfs_dir.join("0000-00-05.0/vfio"));
+        let _ = std::fs::create_dir_all(sysfs_dir.join("0000-00-06.0"));
+        let _ = std::fs::create_dir_all(sysfs_dir.join("0000-00-07.0"));
+        let _ = std::fs::create_dir_all(sysfs_dir.join("0000-00-08.0"));
+        let _ = std::fs::create_dir_all(sysfs_dir.join("0000-00-09.0"));
+        let _ = std::fs::create_dir_all(sysfs_dir.join("0000-00-0a.0"));
         let _ = std::fs::create_dir_all(dev_dir.join("vfio"));
         let _ = std::fs::create_dir_all(accel_root.join("accel0"));
         // 04.0: Valid Gasket TPU v6e with iommu_group, numa_node, and accel0 telemetry
-        let _ = std::fs::write(sysfs_dir.join("0000:00:04.0/vendor"), "0x1ae0\n");
-        let _ = std::fs::write(sysfs_dir.join("0000:00:04.0/device"), "0x006f\n");
-        let _ = std::fs::write(sysfs_dir.join("0000:00:04.0/iommu_group"), "7\n");
-        let _ = std::fs::write(sysfs_dir.join("0000:00:04.0/numa_node"), "1\n");
+        let _ = std::fs::write(sysfs_dir.join("0000-00-04.0/vendor"), "0x1ae0\n");
+        let _ = std::fs::write(sysfs_dir.join("0000-00-04.0/device"), "0x006f\n");
+        let _ = std::fs::write(sysfs_dir.join("0000-00-04.0/iommu_group"), "7\n");
+        let _ = std::fs::write(sysfs_dir.join("0000-00-04.0/numa_node"), "1\n");
         let _ = std::fs::write(accel_root.join("accel0/bar_size"), "2097152\n");
         let _ = std::fs::write(accel_root.join("accel0/driver_version"), "2.4.0\n");
         let _ = std::fs::write(accel_root.join("accel0/chip_model"), "trillium_v6e\n");
         let _ = std::fs::write(accel_root.join("accel0/is_device_owned"), "1\n");
         // 05.0: Valid VFIO TPU v5p
         let _ = std::fs::write(
-            sysfs_dir.join("0000:00:05.0/vendor"),
+            sysfs_dir.join("0000-00-05.0/vendor"),
             "0x1ae0
 ",
         );
         let _ = std::fs::write(
-            sysfs_dir.join("0000:00:05.0/device"),
+            sysfs_dir.join("0000-00-05.0/device"),
             "0x0062
 ",
         );
         // 06.0: Non-Google vendor
         let _ = std::fs::write(
-            sysfs_dir.join("0000:00:06.0/vendor"),
+            sysfs_dir.join("0000-00-06.0/vendor"),
             "0x8086
 ",
         );
         let _ = std::fs::write(
-            sysfs_dir.join("0000:00:06.0/device"),
+            sysfs_dir.join("0000-00-06.0/device"),
             "0x1234
 ",
         );
         // 07.0: Missing device file
         let _ = std::fs::write(
-            sysfs_dir.join("0000:00:07.0/vendor"),
+            sysfs_dir.join("0000-00-07.0/vendor"),
             "0x1ae0
 ",
         );
         // 08.0: Invalid vendor hex
         let _ = std::fs::write(
-            sysfs_dir.join("0000:00:08.0/vendor"),
+            sysfs_dir.join("0000-00-08.0/vendor"),
             "bad
 ",
         );
         let _ = std::fs::write(
-            sysfs_dir.join("0000:00:08.0/device"),
+            sysfs_dir.join("0000-00-08.0/device"),
             "0x006f
 ",
         );
         // 09.0: Invalid device hex
         let _ = std::fs::write(
-            sysfs_dir.join("0000:00:09.0/vendor"),
+            sysfs_dir.join("0000-00-09.0/vendor"),
             "0x1ae0
 ",
         );
         let _ = std::fs::write(
-            sysfs_dir.join("0000:00:09.0/device"),
+            sysfs_dir.join("0000-00-09.0/device"),
             "bad
 ",
         );
         // 0a.0: Unknown Google PCI device ID
         let _ = std::fs::write(
-            sysfs_dir.join("0000:00:0a.0/vendor"),
+            sysfs_dir.join("0000-00-0a.0/vendor"),
             "0x1ae0
 ",
         );
         let _ = std::fs::write(
-            sysfs_dir.join("0000:00:0a.0/device"),
+            sysfs_dir.join("0000-00-0a.0/device"),
             "0x9999
 ",
         );
@@ -1954,18 +1954,18 @@ ENTRY main {
         assert_eq!(scanned.len(), 2);
         let root_scanned = PciSysfsScanner::discover_from_sysfs_root(&sysfs_dir);
         assert_eq!(root_scanned.len(), 2);
-        let _ = std::fs::create_dir_all(sysfs_dir.join("0000:00:0b.0"));
-        let _ = std::fs::write(sysfs_dir.join("0000:00:0b.0/vendor"), "0x1ae0\n");
-        let _ = std::fs::write(sysfs_dir.join("0000:00:0b.0/device"), "0x0027\n");
-        let _ = std::fs::create_dir_all(sysfs_dir.join("0000:00:0c.0"));
-        let _ = std::fs::write(sysfs_dir.join("0000:00:0c.0/vendor"), "0x1ae0\n");
-        let _ = std::fs::write(sysfs_dir.join("0000:00:0c.0/device"), "0x0056\n");
-        let _ = std::fs::create_dir_all(sysfs_dir.join("0000:00:0d.0"));
-        let _ = std::fs::write(sysfs_dir.join("0000:00:0d.0/vendor"), "0x1ae0\n");
-        let _ = std::fs::write(sysfs_dir.join("0000:00:0d.0/device"), "0x0062\n");
-        let _ = std::fs::create_dir_all(sysfs_dir.join("0000:00:0e.0"));
-        let _ = std::fs::write(sysfs_dir.join("0000:00:0e.0/vendor"), "0x1ae0\n");
-        let _ = std::fs::write(sysfs_dir.join("0000:00:0e.0/device"), "0x0075\n");
+        let _ = std::fs::create_dir_all(sysfs_dir.join("0000-00-0b.0"));
+        let _ = std::fs::write(sysfs_dir.join("0000-00-0b.0/vendor"), "0x1ae0\n");
+        let _ = std::fs::write(sysfs_dir.join("0000-00-0b.0/device"), "0x0027\n");
+        let _ = std::fs::create_dir_all(sysfs_dir.join("0000-00-0c.0"));
+        let _ = std::fs::write(sysfs_dir.join("0000-00-0c.0/vendor"), "0x1ae0\n");
+        let _ = std::fs::write(sysfs_dir.join("0000-00-0c.0/device"), "0x0056\n");
+        let _ = std::fs::create_dir_all(sysfs_dir.join("0000-00-0d.0"));
+        let _ = std::fs::write(sysfs_dir.join("0000-00-0d.0/vendor"), "0x1ae0\n");
+        let _ = std::fs::write(sysfs_dir.join("0000-00-0d.0/device"), "0x0062\n");
+        let _ = std::fs::create_dir_all(sysfs_dir.join("0000-00-0e.0"));
+        let _ = std::fs::write(sysfs_dir.join("0000-00-0e.0/vendor"), "0x1ae0\n");
+        let _ = std::fs::write(sysfs_dir.join("0000-00-0e.0/device"), "0x0075\n");
         if let Ok(sysfs_devs) = discover_sysfs_tpu_pci_devices(&sysfs_dir) {
             assert_ne!(sysfs_devs, [] as [DiscoveredPciDevice; 0]);
             if let Some(first_dev) = sysfs_devs.first() {
@@ -2914,7 +2914,8 @@ ENTRY main {
         );
         let tmp_sysfs =
             std::env::temp_dir().join(format!("libtpu_pci_bdf_test_{}", std::process::id()));
-        let bdf_dir = tmp_sysfs.join("0000:00:04.0");
+        let _ = std::fs::remove_dir_all(&tmp_sysfs);
+        let bdf_dir = tmp_sysfs.join("0000-00-04.0");
         let _ = std::fs::create_dir_all(&bdf_dir);
         let _ = std::fs::write(bdf_dir.join("vendor"), "0x1ae0\n");
         let _ = std::fs::write(bdf_dir.join("device"), "0x006f\n");

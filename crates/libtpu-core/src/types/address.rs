@@ -383,16 +383,17 @@ impl BdfAddress {
         }
     }
 
-    /// Parses a `sysfs` BDF string such as `"0000:00:04.0"` into a [`BdfAddress`].
+    /// Parses a `sysfs` BDF string such as `"0000:00:04.0"` (or Windows-safe `"0000-00-04.0"`)
+    /// into a [`BdfAddress`].
     ///
     /// # Arguments
     ///
-    /// * `raw` - BDF slot string in `DDDD:BB:DD.F` format.
+    /// * `raw` - BDF slot string in `DDDD:BB:DD.F` or `DDDD-BB-DD.F` format.
     #[must_use]
     pub fn parse_bdf(raw: &str) -> Option<Self> {
         let trimmed = raw.trim();
-        let (domain_str, rest) = trimmed.split_once(':')?;
-        let (bus_str, dev_fn_str) = rest.split_once(':')?;
+        let (domain_str, rest) = trimmed.split_once([':', '-'])?;
+        let (bus_str, dev_fn_str) = rest.split_once([':', '-'])?;
         let (dev_str, fn_str) = dev_fn_str.split_once('.')?;
         let domain = u16::from_str_radix(domain_str, 16).ok()?;
         let bus = u8::from_str_radix(bus_str, 16).ok()?;
@@ -698,6 +699,10 @@ mod tests {
 
         let bdf = BdfAddress::parse_bdf("0000:00:04.0");
         assert_eq!(bdf, Some(BdfAddress::new(0, 0, 4, 0)));
+        assert_eq!(
+            BdfAddress::parse_bdf("0000-00-04.0"),
+            Some(BdfAddress::new(0, 0, 4, 0))
+        );
         assert_eq!(BdfAddress::new(0, 0, 4, 0).to_string(), "0000:00:04.0");
         assert_eq!(BdfAddress::parse_bdf("invalid"), None);
         assert_eq!(BdfAddress::parse_bdf("0000:00"), None);

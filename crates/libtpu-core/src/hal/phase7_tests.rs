@@ -155,7 +155,7 @@ fn phase7_sysfs_pcie_enumerator_and_hardware_csr_prober_cover_all_branches() -> 
     std::fs::write(dev_root.join("accel0"), b"")?;
 
     std::fs::create_dir_all(sysfs_pci.join("not_a_bdf"))?;
-    let non_google = sysfs_pci.join("0000:00:01.0");
+    let non_google = sysfs_pci.join("0000-00-01.0");
     std::fs::create_dir_all(&non_google)?;
     std::fs::write(
         non_google.join("vendor"),
@@ -163,7 +163,7 @@ fn phase7_sysfs_pcie_enumerator_and_hardware_csr_prober_cover_all_branches() -> 
 ",
     )?;
 
-    let unknown_dev = sysfs_pci.join("0000:00:02.0");
+    let unknown_dev = sysfs_pci.join("0000-00-02.0");
     std::fs::create_dir_all(&unknown_dev)?;
     std::fs::write(
         unknown_dev.join("vendor"),
@@ -176,7 +176,7 @@ fn phase7_sysfs_pcie_enumerator_and_hardware_csr_prober_cover_all_branches() -> 
 ",
     )?;
 
-    let no_dev_file = sysfs_pci.join("0000:00:03.0");
+    let no_dev_file = sysfs_pci.join("0000-00-03.0");
     std::fs::create_dir_all(&no_dev_file)?;
     std::fs::write(
         no_dev_file.join("vendor"),
@@ -184,7 +184,7 @@ fn phase7_sysfs_pcie_enumerator_and_hardware_csr_prober_cover_all_branches() -> 
 ",
     )?;
 
-    let vfio_fn = sysfs_pci.join("0000:00:04.0");
+    let vfio_fn = sysfs_pci.join("0000-00-04.0");
     std::fs::create_dir_all(&vfio_fn)?;
     std::fs::write(
         vfio_fn.join("vendor"),
@@ -226,8 +226,13 @@ fn phase7_sysfs_pcie_enumerator_and_hardware_csr_prober_cover_all_branches() -> 
         std::os::unix::fs::symlink(&drv_target, vfio_fn.join("driver"))?;
         std::os::unix::fs::symlink(&grp_target, vfio_fn.join("iommu_group"))?;
     }
+    #[cfg(not(unix))]
+    {
+        std::fs::write(vfio_fn.join("vfio"), b"")?;
+        std::fs::write(vfio_fn.join("iommu_group_id"), b"7\n")?;
+    }
 
-    let gasket_fn = sysfs_pci.join("0000:00:05.0");
+    let gasket_fn = sysfs_pci.join("0000-00-05.0");
     std::fs::create_dir_all(gasket_fn.join("accel").join("accel0"))?;
     std::fs::write(
         gasket_fn.join("vendor"),
@@ -245,7 +250,7 @@ fn phase7_sysfs_pcie_enumerator_and_hardware_csr_prober_cover_all_branches() -> 
 ",
     )?;
 
-    let gasket_fallback_fn = sysfs_pci.join("0000:00:06.0");
+    let gasket_fallback_fn = sysfs_pci.join("0000-00-06.0");
     std::fs::create_dir_all(&gasket_fallback_fn)?;
     std::fs::write(
         gasket_fallback_fn.join("vendor"),
@@ -1129,13 +1134,13 @@ fn phase7_100_percent_branch_and_line_closure() -> LibTpuResult<()> {
     std::fs::write(dev_p.join("vfio").join("9"), b"")?;
     std::fs::write(dev_p.join("accel9"), b"")?;
 
-    let fn_vfio_only = sys_p.join("0000:00:08.0");
+    let fn_vfio_only = sys_p.join("0000-00-08.0");
     std::fs::create_dir_all(&fn_vfio_only)?;
     std::fs::write(fn_vfio_only.join("vendor"), "0X1AE0\n")?;
     std::fs::write(fn_vfio_only.join("device"), "0X0063\n")?;
     std::fs::write(fn_vfio_only.join("iommu_group"), "8\n")?;
 
-    let fn_both = sys_p.join("0000:00:09.0");
+    let fn_both = sys_p.join("0000-00-09.0");
     std::fs::create_dir_all(fn_both.join("accel").join("accel9"))?;
     std::fs::write(fn_both.join("vendor"), "0x1ae0\n")?;
     std::fs::write(fn_both.join("device"), "0x0063\n")?;
@@ -1731,7 +1736,7 @@ module @hw_add2 {
     let _ = std::fs::remove_dir_all(&tmp_pcie);
     let sys_pci = tmp_pcie.join("pci");
     let dev_dir = tmp_pcie.join("dev");
-    let bdf5 = sys_pci.join("0000:00:05.0");
+    let bdf5 = sys_pci.join("0000-00-05.0");
     std::fs::create_dir_all(&bdf5)?;
     std::fs::create_dir_all(dev_dir.join("vfio"))?;
     std::fs::write(bdf5.join("vendor"), "0x1ae0\n")?;
