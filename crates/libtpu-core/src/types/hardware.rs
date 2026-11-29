@@ -177,31 +177,101 @@ pub enum TpuGeneration {
 pub type TpuVersionEnum = TpuGeneration;
 
 impl TpuGeneration {
-    /// Parses a TPU generation from a string identifier (e.g., `"v4"`, `"tpu_v5e"`, `"trillium"`, `"tpu7x"`).
+    /// Parses a TPU generation from an architecture or GCE accelerator SKU identifier
+    /// (e.g., `"v4"`, `"tpu_v5e"`, `"v5litepod-4"`, `"v6e-4"`, `"ct6e-standard-4t"`, `"trillium"`, `"tpu7x"`).
     ///
     /// # Arguments
     ///
-    /// * `name` - Case-insensitive architecture string.
+    /// * `name` - Case-insensitive architecture or accelerator SKU string.
     ///
     /// # Errors
     ///
     /// Returns [`LibTpuError::InvalidArgument`] if the generation string is unrecognized.
     pub fn from_name(name: &str) -> LibTpuResult<Self> {
         let lower = name.trim().to_ascii_lowercase();
-        match lower.as_str() {
+        let normalized = if let Some((prefix, suffix)) = lower.rsplit_once('-') {
+            if !suffix.is_empty() && suffix.chars().all(|c| c.is_ascii_digit()) {
+                prefix
+            } else {
+                lower.as_str()
+            }
+        } else {
+            lower.as_str()
+        };
+        if normalized.starts_with("ct6e-") || normalized == "ct6e" {
+            return Ok(Self::V6e);
+        }
+        if normalized.starts_with("ct5lp-") || normalized == "ct5lp" {
+            return Ok(Self::V5e);
+        }
+        if normalized.starts_with("ct5p-") || normalized == "ct5p" {
+            return Ok(Self::V5p);
+        }
+        if normalized.starts_with("ct4p-") || normalized == "ct4p" {
+            return Ok(Self::V4);
+        }
+        if normalized.starts_with("ct3-") || normalized.starts_with("ct3p-") || normalized == "ct3"
+        {
+            return Ok(Self::V3);
+        }
+        if normalized.starts_with("ct7x-") || normalized == "ct7x" {
+            return Ok(Self::V7x);
+        }
+        match normalized {
             "v2" | "tpu_v2" | "jellyfish" => Ok(Self::V2),
             "v3" | "tpu_v3" | "dragonfish" => Ok(Self::V3),
             "v4" | "tpu_v4" | "pufferfish" => Ok(Self::V4),
             "v4lite" | "tpu_v4lite" | "pufferfish_lite" => Ok(Self::V4Lite),
-            "v5e" | "v5lite" | "tpu_v5e" | "tpu_v5lite" | "viperfish_lite" => Ok(Self::V5e),
+            "v5e" | "v5lite" | "v5litepod" | "tpu_v5e" | "tpu_v5lite" | "viperfish_lite" => {
+                Ok(Self::V5e)
+            }
             "v5p" | "tpu_v5p" | "viperfish" => Ok(Self::V5p),
-            "v6e" | "v6lite" | "tpu_v6e" | "trillium" | "ghostfish" => Ok(Self::V6e),
+            "v6e" | "v6lite" | "v6litepod" | "tpu_v6e" | "trillium" | "ghostfish" => Ok(Self::V6e),
             "v7" | "v7x" | "tpu7x" | "tpu_v7x" | "ironwood" => Ok(Self::V7x),
             _ => Err(LibTpuError::InvalidArgument {
                 parameter: "generation",
                 reason: format!("Unknown TPU generation '{name}'"),
             }),
         }
+    }
+
+    /// Maps a single-host physical chip count (`1`, `2`, `4`, `8`, ...) to canonical 3D host mesh bounds.
+    ///
+    /// # Arguments
+    ///
+    /// * `chip_count` - Number of physical TPU chips attached to the host.
+    #[must_use]
+    pub const fn default_single_host_bounds_for_chips(chip_count: u32) -> ChipCoordinates {
+        match chip_count {
+            0 | 1 => ChipCoordinates::new(1, 1, 1),
+            2 => ChipCoordinates::new(2, 1, 1),
+            4 => ChipCoordinates::new(2, 2, 1),
+            8 => ChipCoordinates::new(2, 4, 1),
+            n => ChipCoordinates::new(n, 1, 1),
+        }
+    }
+
+    /// Extracts the physical chip count encoded in a GCE accelerator SKU or machine type
+    /// (e.g., `"v6e-4"` -> `Some(4)`, `"ct6e-standard-4t"` -> `Some(4)`, `"v3-8"` -> `Some(4)`).
+    ///
+    /// # Arguments
+    ///
+    /// * `name` - Accelerator SKU or GCE machine type string.
+    #[must_use]
+    pub fn parse_accelerator_slice_chips(name: &str) -> Option<u32> {
+        let generation = Self::from_name(name).ok()?;
+        let lower = name.trim().to_ascii_lowercase();
+        let (_, tail) = lower.rsplit_once('-')?;
+        let digits = tail.strip_suffix('t').unwrap_or(tail);
+        let raw_units = digits.parse::<u32>().ok().filter(|&n| n > 0)?;
+        if tail.ends_with('t') {
+            return Some(raw_units);
+        }
+        let cores_per_chip = match generation {
+            Self::V2 | Self::V3 | Self::V4 | Self::V5p | Self::V7x => 2,
+            Self::V4Lite | Self::V5e | Self::V6e => 1,
+        };
+        Some((raw_units / cores_per_chip).max(1))
     }
 
     /// Returns the Google LLC `PCIe` Vendor ID (`0x1ae0`).
@@ -632,6 +702,65 @@ mod tests {
             }
         }
         assert!(TpuGeneration::from_name("unknown_tpu").is_err());
+        assert!(TpuGeneration::from_name("unknown-abc").is_err());
+        assert!(TpuGeneration::from_name("v6e-").is_err());
+        for (sku, expected_gen, expected_chips) in [
+            ("v6e-4", TpuGeneration::V6e, Some(4)),
+            ("v6litepod-8", TpuGeneration::V6e, Some(8)),
+            ("ct6e-standard-4t", TpuGeneration::V6e, Some(4)),
+            ("ct6e", TpuGeneration::V6e, None),
+            ("v5litepod-4", TpuGeneration::V5e, Some(4)),
+            ("ct5lp-hightpu-8t", TpuGeneration::V5e, Some(8)),
+            ("ct5lp", TpuGeneration::V5e, None),
+            ("v5p-8", TpuGeneration::V5p, Some(4)),
+            ("ct5p-hightpu-4t", TpuGeneration::V5p, Some(4)),
+            ("ct5p", TpuGeneration::V5p, None),
+            ("v4-8", TpuGeneration::V4, Some(4)),
+            ("ct4p-hightpu-4t", TpuGeneration::V4, Some(4)),
+            ("ct4p", TpuGeneration::V4, None),
+            ("v3-8", TpuGeneration::V3, Some(4)),
+            ("ct3-hightpu-4t", TpuGeneration::V3, Some(4)),
+            ("ct3p-hightpu-4t", TpuGeneration::V3, Some(4)),
+            ("ct3", TpuGeneration::V3, None),
+            ("tpu7x-8", TpuGeneration::V7x, Some(4)),
+            ("ct7x-standard-4t", TpuGeneration::V7x, Some(4)),
+            ("ct7x", TpuGeneration::V7x, None),
+        ] {
+            assert_eq!(TpuGeneration::from_name(sku).ok(), Some(expected_gen));
+            assert_eq!(
+                TpuGeneration::parse_accelerator_slice_chips(sku),
+                expected_chips
+            );
+        }
+        assert_eq!(
+            TpuGeneration::parse_accelerator_slice_chips("ct6e-standard-0t"),
+            None
+        );
+        assert_eq!(TpuGeneration::parse_accelerator_slice_chips("bogus"), None);
+        assert_eq!(
+            TpuGeneration::default_single_host_bounds_for_chips(0),
+            ChipCoordinates::new(1, 1, 1)
+        );
+        assert_eq!(
+            TpuGeneration::default_single_host_bounds_for_chips(1),
+            ChipCoordinates::new(1, 1, 1)
+        );
+        assert_eq!(
+            TpuGeneration::default_single_host_bounds_for_chips(2),
+            ChipCoordinates::new(2, 1, 1)
+        );
+        assert_eq!(
+            TpuGeneration::default_single_host_bounds_for_chips(4),
+            ChipCoordinates::new(2, 2, 1)
+        );
+        assert_eq!(
+            TpuGeneration::default_single_host_bounds_for_chips(8),
+            ChipCoordinates::new(2, 4, 1)
+        );
+        assert_eq!(
+            TpuGeneration::default_single_host_bounds_for_chips(6),
+            ChipCoordinates::new(6, 1, 1)
+        );
         assert_eq!(
             TpuVersionEnum::try_from(4_i32).ok(),
             Some(TpuGeneration::V4)

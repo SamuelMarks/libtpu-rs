@@ -1,0 +1,320 @@
+@echo off
+:: # experiment_runner.cmd
+:: ## Overview
+:: Idempotent Windows batch parity counterpart for `experiment_runner.sh`: parameterized Cloud TPU (GCE `ct6e`/`ct5lp`/`ct5p` or Cloud TPU VM) lifecycle (`provision`, `deprovision`, `status`), automatic `gcloud` bootstrap via LibScript (`google-cloud-sdk`), and host-side `stdout`/`stderr` log capture for `libtpu-rs` (`experiments/libtpu-pjrt`).
+:: ## Usage
+:: experiment_runner.cmd <provision|deprovision|status|wait-ready|sync-to|sync-from|probe-hw|exec|build-remote|test-remote|run-suites|watch-sync|all> [project_id] [zone] [vm_name] [size] [disk_size] [--project-id=<id>] [--zone=<zone>] [--zones=<csv>] [--vm-name=<name>] [--size=<sku_or_slice>] [--disk-size=<gb>] [--provisioning-model=<model>] [--request-valid-for=<dur>] [--max-run-duration=<dur>] [--json] [--short] [--dry-run] [--local] [-- <cmd>...]
+
+setlocal EnableDelayedExpansion
+set "THIS_FILE=%~f0"
+if defined STACK (
+    echo "!STACK!" | findstr /I /C:":!THIS_FILE!:" >nul 2>&1
+    if not errorlevel 1 (
+        echo [STOP] processing "!THIS_FILE!" >&2
+        exit /b 0
+    )
+)
+set "STACK=%STACK%:!THIS_FILE!:"
+set "SCRIPT_DIR=%~dp0"
+if "%SCRIPT_DIR:~-1%"=="\" set "SCRIPT_DIR=%SCRIPT_DIR:~0,-1%"
+if not defined LIBSCRIPT_ROOT_DIR (
+    set "d=!SCRIPT_DIR!"
+    call :find_root
+)
+goto :root_found
+
+:: ## find_root
+:: Ascends the directory tree looking for ROOT or libscript.cmd, falling back to sibling ..\..\libscript or standalone repo parent.
+:find_root
+if exist "!d!\libscript.cmd" ( set "LIBSCRIPT_ROOT_DIR=!d!" & exit /b 0 )
+if exist "!d!\ROOT" ( set "LIBSCRIPT_ROOT_DIR=!d!" & exit /b 0 )
+for %%P in ("!d!") do set "parent=%%~dpP"
+set "next_d=!parent:~0,-1!"
+if "!next_d!"=="" goto :fallback_root
+if /i "!next_d!"=="!d!" goto :fallback_root
+set "d=!next_d!"
+goto :find_root
+
+:: ## fallback_root
+:: Resolves LIBSCRIPT_ROOT_DIR when invoked inside standalone libtpu-rs\scripts.
+:fallback_root
+if exist "!SCRIPT_DIR!\..\..\libscript\libscript.cmd" (
+    for %%I in ("!SCRIPT_DIR!\..\..\libscript") do set "LIBSCRIPT_ROOT_DIR=%%~fI"
+    exit /b 0
+)
+for %%I in ("!SCRIPT_DIR!\..") do set "LIBSCRIPT_ROOT_DIR=%%~fI"
+exit /b 0
+
+:: ## ensure_gcloud
+:: Idempotently ensures gcloud is in PATH, installing google-cloud-sdk via libscript.cmd if missing.
+:ensure_gcloud
+if "!ER_DRY_RUN!"=="1" exit /b 0
+where gcloud >nul 2>&1
+if not errorlevel 1 exit /b 0
+if exist "!LIBSCRIPT_ROOT_DIR!\_lib\package-managers\google-cloud-sdk\env.cmd" (
+    call "!LIBSCRIPT_ROOT_DIR!\_lib\package-managers\google-cloud-sdk\env.cmd"
+)
+where gcloud >nul 2>&1
+if not errorlevel 1 exit /b 0
+if exist "!LIBSCRIPT_ROOT_DIR!\libscript.cmd" (
+    echo [INFO] gcloud not found; installing google-cloud-sdk via LibScript... >&2
+    call "!LIBSCRIPT_ROOT_DIR!\libscript.cmd" install google-cloud-sdk latest
+    if exist "!LIBSCRIPT_ROOT_DIR!\_lib\package-managers\google-cloud-sdk\env.cmd" (
+        call "!LIBSCRIPT_ROOT_DIR!\_lib\package-managers\google-cloud-sdk\env.cmd"
+    )
+)
+where gcloud >nul 2>&1
+if not errorlevel 1 exit /b 0
+echo [ERROR] gcloud CLI not found and could not be installed via LibScript. >&2
+exit /b 1
+
+:: ## show_help
+:: Displays CLI usage, top-level subcommands, positional arguments, and options for experiment_runner.cmd.
+:show_help
+echo Usage: experiment_runner.cmd ^<provision^|deprovision^|status^|wait-ready^|sync-to^|sync-from^|probe-hw^|exec^|build-remote^|test-remote^|run-suites^|watch-sync^|all^> [project_id] [zone] [vm_name] [size] [disk_size] [options] [-- ^<remote_cmd^>...]
+echo Top-Level Subcommands: provision ^| deprovision ^| status (shows VM status, e.g., PENDING)
+echo Options: --project-id=^<id^> --zone=^<zone^> --zones=^<csv^> --vm-name=^<name^> --size=^<sku^> --disk-size=^<gb^> --provisioning-model=^<model^> --request-valid-for=^<dur^> --max-run-duration=^<dur^> --json --short --dry-run
+exit /b 0
+
+:: ## apply_size
+:: Maps unified size token into ER_MACHINE_TYPE and ER_ACCELERATOR_TYPE.
+:apply_size
+set "ER_SIZE_SPEC=%~1"
+if /i "%~1"=="1t" ( set "ER_MACHINE_TYPE=ct6e-standard-1t" & set "ER_ACCELERATOR_TYPE=v6e-1" & exit /b 0 )
+if /i "%~1"=="v6e-1" ( set "ER_MACHINE_TYPE=ct6e-standard-1t" & set "ER_ACCELERATOR_TYPE=v6e-1" & exit /b 0 )
+if /i "%~1"=="4t" ( set "ER_MACHINE_TYPE=ct6e-standard-4t" & set "ER_ACCELERATOR_TYPE=v6e-4" & exit /b 0 )
+if /i "%~1"=="v6e-4" ( set "ER_MACHINE_TYPE=ct6e-standard-4t" & set "ER_ACCELERATOR_TYPE=v6e-4" & exit /b 0 )
+if /i "%~1"=="8t" ( set "ER_MACHINE_TYPE=ct6e-standard-8t" & set "ER_ACCELERATOR_TYPE=v6e-8" & exit /b 0 )
+if /i "%~1"=="v6e-8" ( set "ER_MACHINE_TYPE=ct6e-standard-8t" & set "ER_ACCELERATOR_TYPE=v6e-8" & exit /b 0 )
+set "ER_MACHINE_TYPE=%~1"
+exit /b 0
+
+:: ## root_found
+:: Initializes default parameters from LibScript environment variables and parses CLI subcommands/flags/positionals.
+:root_found
+set "ER_ACTION=status"
+set "ER_STATUS_FORMAT=text"
+set "ER_PROJECT=%LIBSCRIPT_GCP_PROJECT_ID%"
+if "!ER_PROJECT!"=="" set "ER_PROJECT=%GCP_PROJECT_ID%"
+if "!ER_PROJECT!"=="" set "ER_PROJECT=multiml"
+set "ER_ZONE=%LIBSCRIPT_TPU_ZONE%"
+if "!ER_ZONE!"=="" set "ER_ZONE=%TPU_ZONE%"
+if "!ER_ZONE!"=="" set "ER_ZONE=us-east5-a"
+set "ER_ZONES_CSV=%TPU_ZONES_CSV%"
+set "ER_INSTANCE=%TPU_NAME%"
+if "!ER_INSTANCE!"=="" set "ER_INSTANCE=%VM_NAME%"
+if "!ER_INSTANCE!"=="" set "ER_INSTANCE=tpu-v6e-vm"
+set "ER_MACHINE_TYPE=%TPU_MACHINE_TYPE%"
+if "!ER_MACHINE_TYPE!"=="" set "ER_MACHINE_TYPE=ct6e-standard-4t"
+set "ER_ACCELERATOR_TYPE=%TPU_ACCELERATOR_TYPE%"
+if "!ER_ACCELERATOR_TYPE!"=="" set "ER_ACCELERATOR_TYPE=v6e-4"
+set "ER_SIZE_SPEC=%TPU_SIZE%"
+if not "!ER_SIZE_SPEC!"=="" call :apply_size "!ER_SIZE_SPEC!"
+if "!ER_SIZE_SPEC!"=="" set "ER_SIZE_SPEC=!ER_MACHINE_TYPE!"
+set "ER_BOOT_DISK_SIZE=%TPU_BOOT_DISK_SIZE%"
+set "ER_PROVISIONING_MODEL=%TPU_PROVISIONING_MODEL%"
+if "!ER_PROVISIONING_MODEL!"=="" set "ER_PROVISIONING_MODEL=FLEX_START"
+set "ER_REQUEST_VALID_FOR=%TPU_REQUEST_VALID_FOR%"
+if "!ER_REQUEST_VALID_FOR!"=="" set "ER_REQUEST_VALID_FOR=2h"
+set "ER_MAX_RUN_DURATION=%TPU_MAX_RUN_DURATION%"
+if "!ER_MAX_RUN_DURATION!"=="" set "ER_MAX_RUN_DURATION=4h"
+set "ER_IMAGE_PROJECT=%TPU_IMAGE_PROJECT%"
+if "!ER_IMAGE_PROJECT!"=="" set "ER_IMAGE_PROJECT=ubuntu-os-accelerator-images"
+set "ER_IMAGE_FAMILY=%TPU_IMAGE_FAMILY%"
+if "!ER_IMAGE_FAMILY!"=="" set "ER_IMAGE_FAMILY=ubuntu-accel-2204-amd64-tpu-v5e-v5p-v6e"
+set "ER_REPO_DIR=%LIBTPU_RS_REPO_DIR%"
+if "!ER_REPO_DIR!"=="" (
+    if exist "!SCRIPT_DIR!\..\Cargo.toml" (
+        for %%I in ("!SCRIPT_DIR!\..") do set "ER_REPO_DIR=%%~fI"
+    ) else (
+        for %%I in ("!LIBSCRIPT_ROOT_DIR!\..\libtpu-rs") do set "ER_REPO_DIR=%%~fI"
+    )
+)
+set "ER_REMOTE_ROOT=%LIBTPU_EXP_REMOTE_ROOT%"
+if "!ER_REMOTE_ROOT!"=="" set "ER_REMOTE_ROOT=/dev/shm/libtpu-exp"
+set "ER_HOST_LOG_DIR=%LIBTPU_EXP_HOST_LOG_DIR%"
+set "ER_DRY_RUN=%LIBTPU_RS_DRY_RUN%"
+if "!ER_DRY_RUN!"=="" set "ER_DRY_RUN=0"
+set "ER_EXEC_CMD="
+set "_POS_IDX=0"
+
+if "%~1"=="" goto :finalize_args
+set "_f1=%~1"
+if /i "!_f1!"=="--help" goto :show_help
+if /i "!_f1!"=="-h" goto :show_help
+if /i "!_f1!"=="/?" goto :show_help
+if /i "!_f1!"=="-?" goto :show_help
+for %%A in (provision deprovision status wait-ready sync-to sync-from probe-hw exec build-remote test-remote run-suites watch-sync all) do (
+    if /i "!_f1!"=="%%A" (
+        set "ER_ACTION=%%A"
+        shift
+        goto :parse_args
+    )
+)
+
+:: ## parse_args
+:: Iterates over option flags and positional arguments for experiment_runner.cmd.
+:parse_args
+if "%~1"=="" goto :finalize_args
+set "_a=%~1"
+if /i "!_a!"=="--help" goto :show_help
+if /i "!_a!"=="-h" goto :show_help
+if /i "!_a!"=="/?" goto :show_help
+if /i "!_a!"=="-?" goto :show_help
+if /i "!_a!"=="--json" ( set "ER_STATUS_FORMAT=json" & shift & goto :parse_args )
+if /i "!_a!"=="--short" ( set "ER_STATUS_FORMAT=short" & shift & goto :parse_args )
+if "!_a:~0,10!"=="--project=" ( set "ER_PROJECT=!_a:~10!" & shift & goto :parse_args )
+if "!_a:~0,13!"=="--project-id=" ( set "ER_PROJECT=!_a:~13!" & shift & goto :parse_args )
+if "!_a:~0,7!"=="--proj=" ( set "ER_PROJECT=!_a:~7!" & shift & goto :parse_args )
+if "!_a:~0,7!"=="--zone=" ( set "ER_ZONE=!_a:~7!" & shift & goto :parse_args )
+if "!_a:~0,8!"=="--zones=" ( set "ER_ZONES_CSV=!_a:~8!" & shift & goto :parse_args )
+if "!_a:~0,10!"=="--vm-name=" ( set "ER_INSTANCE=!_a:~10!" & shift & goto :parse_args )
+if "!_a:~0,9!"=="--vmname=" ( set "ER_INSTANCE=!_a:~9!" & shift & goto :parse_args )
+if "!_a:~0,11!"=="--instance=" ( set "ER_INSTANCE=!_a:~11!" & shift & goto :parse_args )
+if "!_a:~0,7!"=="--size=" ( call :apply_size "!_a:~7!" & shift & goto :parse_args )
+if "!_a:~0,10!"=="--vm-size=" ( call :apply_size "!_a:~10!" & shift & goto :parse_args )
+if "!_a:~0,15!"=="--machine-type=" ( set "ER_MACHINE_TYPE=!_a:~15!" & shift & goto :parse_args )
+if "!_a:~0,19!"=="--accelerator-type=" ( set "ER_ACCELERATOR_TYPE=!_a:~19!" & shift & goto :parse_args )
+if "!_a:~0,12!"=="--disk-size=" ( set "ER_BOOT_DISK_SIZE=!_a:~12!" & shift & goto :parse_args )
+if "!_a:~0,17!"=="--boot-disk-size=" ( set "ER_BOOT_DISK_SIZE=!_a:~17!" & shift & goto :parse_args )
+if "!_a:~0,21!"=="--provisioning-model=" ( set "ER_PROVISIONING_MODEL=!_a:~21!" & shift & goto :parse_args )
+if "!_a:~0,20!"=="--request-valid-for=" ( set "ER_REQUEST_VALID_FOR=!_a:~20!" & shift & goto :parse_args )
+if "!_a:~0,19!"=="--max-run-duration=" ( set "ER_MAX_RUN_DURATION=!_a:~19!" & shift & goto :parse_args )
+if "!_a:~0,16!"=="--image-project=" ( set "ER_IMAGE_PROJECT=!_a:~16!" & shift & goto :parse_args )
+if "!_a:~0,15!"=="--image-family=" ( set "ER_IMAGE_FAMILY=!_a:~15!" & shift & goto :parse_args )
+if "!_a:~0,11!"=="--repo-dir=" ( set "ER_REPO_DIR=!_a:~11!" & shift & goto :parse_args )
+if "!_a:~0,15!"=="--host-log-dir=" ( set "ER_HOST_LOG_DIR=!_a:~15!" & shift & goto :parse_args )
+if "!_a:~0,14!"=="--remote-root=" ( set "ER_REMOTE_ROOT=!_a:~14!" & shift & goto :parse_args )
+if /i "!_a!"=="--dry-run" ( set "ER_DRY_RUN=1" & shift & goto :parse_args )
+if /i "!_a!"=="--" ( shift & set "ER_EXEC_CMD=%~1" & goto :finalize_args )
+if not "!_a:~0,1!"=="-" (
+    set /a "_POS_IDX+=1"
+    if !_POS_IDX! equ 1 set "ER_PROJECT=!_a!"
+    if !_POS_IDX! equ 2 set "ER_ZONE=!_a!"
+    if !_POS_IDX! equ 3 set "ER_INSTANCE=!_a!"
+    if !_POS_IDX! equ 4 call :apply_size "!_a!"
+    if !_POS_IDX! equ 5 set "ER_BOOT_DISK_SIZE=!_a!"
+)
+shift
+goto :parse_args
+
+:: ## finalize_args
+:: Ensures host log directories exist and dispatches top-level subcommands.
+:finalize_args
+if "!ER_ZONES_CSV!"=="" set "ER_ZONES_CSV=!ER_ZONE!"
+if "!ER_HOST_LOG_DIR!"=="" set "ER_HOST_LOG_DIR=!ER_REPO_DIR!\logs\!ER_INSTANCE!"
+if not exist "!ER_HOST_LOG_DIR!" mkdir "!ER_HOST_LOG_DIR!"
+if not exist "!ER_HOST_LOG_DIR!\status" mkdir "!ER_HOST_LOG_DIR!\status"
+if not exist "!ER_HOST_LOG_DIR!\streams" mkdir "!ER_HOST_LOG_DIR!\streams"
+if not exist "!ER_HOST_LOG_DIR!\results" mkdir "!ER_HOST_LOG_DIR!\results"
+
+if /i "!ER_ACTION!"=="provision" goto :subcommand_provision
+if /i "!ER_ACTION!"=="deprovision" goto :subcommand_deprovision
+if /i "!ER_ACTION!"=="status" goto :subcommand_status
+if "!ER_DRY_RUN!"=="1" (
+    echo [DRY-RUN] experiment_runner.cmd action=!ER_ACTION! project=!ER_PROJECT! zone=!ER_ZONE! instance=!ER_INSTANCE! size=!ER_MACHINE_TYPE! disk=!ER_BOOT_DISK_SIZE! > "!ER_HOST_LOG_DIR!\streams\dry_run.stdout.log"
+    type "!ER_HOST_LOG_DIR!\streams\dry_run.stdout.log"
+    exit /b 0
+)
+call :ensure_gcloud
+if errorlevel 1 exit /b 1
+if /i "!ER_ACTION!"=="sync-to" goto :do_sync_to
+if /i "!ER_ACTION!"=="sync-from" goto :do_sync_from
+goto :do_remote_ssh
+
+:: ## subcommand_status
+:: Top-level status subcommand: queries VM status (e.g., PENDING, RUNNING, NOT_FOUND), writes status\latest.json, and displays summary.
+:subcommand_status
+set "_VM_ST=NOT_FOUND"
+if "!ER_DRY_RUN!"=="1" (
+    set "_VM_ST=DRY_RUN"
+) else (
+    call :ensure_gcloud
+    if errorlevel 1 exit /b 1
+    for /f "usebackq delims=" %%S in (`gcloud compute instances describe "!ER_INSTANCE!" --zone="!ER_ZONE!" --project="!ER_PROJECT!" --format="value(status)" 2^>nul`) do set "_VM_ST=%%S"
+)
+echo {"project":"!ER_PROJECT!","zone":"!ER_ZONE!","instance":"!ER_INSTANCE!","machine_type":"!ER_MACHINE_TYPE!","accelerator":"!ER_ACCELERATOR_TYPE!","boot_disk_size":"!ER_BOOT_DISK_SIZE!","status":"!_VM_ST!"} > "!ER_HOST_LOG_DIR!\status\latest.json"
+if /i "!ER_STATUS_FORMAT!"=="json" (
+    type "!ER_HOST_LOG_DIR!\status\latest.json"
+    exit /b 0
+)
+if /i "!ER_STATUS_FORMAT!"=="short" (
+    echo !_VM_ST!
+    exit /b 0
+)
+echo VM Status: !_VM_ST!
+echo Instance:  !ER_INSTANCE! ^(project=!ER_PROJECT!, zone=!ER_ZONE!^)
+echo Size:      !ER_MACHINE_TYPE! ^(accelerator=!ER_ACCELERATOR_TYPE!, model=!ER_PROVISIONING_MODEL!^)
+exit /b 0
+
+:: ## subcommand_provision
+:: Top-level provision subcommand: idempotently creates or adopts GCE TPU VM and displays VM status.
+:subcommand_provision
+if "!ER_DRY_RUN!"=="1" (
+    echo [DRY-RUN] provision project=!ER_PROJECT! zone=!ER_ZONE! instance=!ER_INSTANCE! machine=!ER_MACHINE_TYPE! disk=!ER_BOOT_DISK_SIZE! > "!ER_HOST_LOG_DIR!\status\provision.log"
+    type "!ER_HOST_LOG_DIR!\status\provision.log"
+    echo VM Status: DRY_RUN
+    exit /b 0
+)
+call :ensure_gcloud
+if errorlevel 1 exit /b 1
+set "_CUR_ST=NOT_FOUND"
+for /f "usebackq delims=" %%S in (`gcloud compute instances describe "!ER_INSTANCE!" --zone="!ER_ZONE!" --project="!ER_PROJECT!" --format="value(status)" 2^>nul`) do set "_CUR_ST=%%S"
+if /i not "!_CUR_ST!"=="NOT_FOUND" (
+    echo [INFO] [IDEMPOTENT] Instance !ER_INSTANCE! already exists in !ER_ZONE! ^(status=!_CUR_ST!^). >&2
+    call :subcommand_status
+    exit /b 0
+)
+set "_DISK_FLAG="
+if not "!ER_BOOT_DISK_SIZE!"=="" set "_DISK_FLAG=--boot-disk-size=!ER_BOOT_DISK_SIZE!"
+gcloud compute instances create "!ER_INSTANCE!" --project="!ER_PROJECT!" --zone="!ER_ZONE!" --machine-type="!ER_MACHINE_TYPE!" --provisioning-model="!ER_PROVISIONING_MODEL!" --request-valid-for-duration="!ER_REQUEST_VALID_FOR!" --max-run-duration="!ER_MAX_RUN_DURATION!" --instance-termination-action=DELETE --image-project="!ER_IMAGE_PROJECT!" --image-family="!ER_IMAGE_FAMILY!" --maintenance-policy=TERMINATE !_DISK_FLAG! --async --quiet > "!ER_HOST_LOG_DIR!\status\provision.log" 2>&1
+set "_PRC=!errorlevel!"
+call :subcommand_status
+exit /b !_PRC!
+
+:: ## subcommand_deprovision
+:: Top-level deprovision subcommand: idempotently deletes the temporary GCE TPU VM when present and displays VM status.
+:subcommand_deprovision
+if "!ER_DRY_RUN!"=="1" (
+    echo [DRY-RUN] deprovision instance=!ER_INSTANCE! ^(!ER_PROJECT!/!ER_ZONE!^) > "!ER_HOST_LOG_DIR!\status\deprovision.log"
+    type "!ER_HOST_LOG_DIR!\status\deprovision.log"
+    echo VM Status: DRY_RUN
+    exit /b 0
+)
+call :ensure_gcloud
+if errorlevel 1 exit /b 1
+set "_DP_ST=NOT_FOUND"
+for /f "usebackq delims=" %%S in (`gcloud compute instances describe "!ER_INSTANCE!" --zone="!ER_ZONE!" --project="!ER_PROJECT!" --format="value(status)" 2^>nul`) do set "_DP_ST=%%S"
+if /i "!_DP_ST!"=="NOT_FOUND" (
+    echo [INFO] [IDEMPOTENT] Instance !ER_INSTANCE! already absent in !ER_PROJECT!/!ER_ZONE!. >&2
+    call :subcommand_status
+    exit /b 0
+)
+gcloud compute instances delete "!ER_INSTANCE!" --project="!ER_PROJECT!" --zone="!ER_ZONE!" --quiet > "!ER_HOST_LOG_DIR!\status\deprovision.log" 2>&1
+call :subcommand_status
+exit /b 0
+
+:: ## do_sync_to
+:: Synchronizes local repository to the remote VM via gcloud compute scp or gcp-tpu-vm cli.cmd.
+:do_sync_to
+if exist "!LIBSCRIPT_ROOT_DIR!\infrastructure\providers\gcp-tpu-vm\cli.cmd" (
+    call "!LIBSCRIPT_ROOT_DIR!\infrastructure\providers\gcp-tpu-vm\cli.cmd" sync-repo "!ER_INSTANCE!" "!ER_REPO_DIR!" "!ER_REMOTE_ROOT!/libtpu-rs"
+    exit /b !errorlevel!
+)
+gcloud compute scp --recurse "!ER_REPO_DIR!" "!ER_INSTANCE!:!ER_REMOTE_ROOT!/libtpu-rs" --zone="!ER_ZONE!" --project="!ER_PROJECT!" > "!ER_HOST_LOG_DIR!\streams\sync_to.stdout.log" 2> "!ER_HOST_LOG_DIR!\streams\sync_to.stderr.log"
+exit /b !errorlevel!
+
+:: ## do_sync_from
+:: Collects remote logs and results into ER_HOST_LOG_DIR.
+:do_sync_from
+gcloud compute scp --recurse "!ER_INSTANCE!:!ER_REMOTE_ROOT!/results/*" "!ER_HOST_LOG_DIR!\results" --zone="!ER_ZONE!" --project="!ER_PROJECT!" > "!ER_HOST_LOG_DIR!\streams\sync_from.stdout.log" 2> "!ER_HOST_LOG_DIR!\streams\sync_from.stderr.log"
+exit /b !errorlevel!
+
+:: ## do_remote_ssh
+:: Executes remote actions over gcloud compute ssh while capturing host stdout and stderr logs.
+:do_remote_ssh
+if "!ER_EXEC_CMD!"=="" set "ER_EXEC_CMD=cd !ER_REMOTE_ROOT!/libtpu-rs && cargo test --workspace"
+gcloud compute ssh "!ER_INSTANCE!" --zone="!ER_ZONE!" --project="!ER_PROJECT!" --command="!ER_EXEC_CMD!" > "!ER_HOST_LOG_DIR!\streams\remote.stdout.log" 2> "!ER_HOST_LOG_DIR!\streams\remote.stderr.log"
+set "_rc=!errorlevel!"
+type "!ER_HOST_LOG_DIR!\streams\remote.stdout.log"
+exit /b !_rc!

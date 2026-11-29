@@ -8,7 +8,7 @@
 
 **An open-source, clean-room, pure-Rust re-implementation of Google's closed-source Cloud TPU runtime (`libtpu` v0.0.53.1) — delivering binary C ABI parity, an end-to-end MLIR/XLA-TPU/VLIW/SparseCore compiler stack, a built-in architectural TPU emulator, and native Rust, C11, C++20, and Python (`PyO3` + live `jax`) SDKs across Linux, macOS, and Windows.**
 
-[What Is It?](#what-is-libtpu-rs) · [Who Is It For?](#who-is-this-for) · [Comparison vs. Google `libtpu`](#how-libtpu-rs-compares-to-googles-official-libtpu) · [File Sizes](#binary--wheel-file-size-comparison) · [Architecture](#what-it-does--architecture) · [ABI & Symbol Tables](#abi-versions-mapped-symbols--schema-tables) · [Quick Start](#quick-start) · [Verification](#verification--quality-gates)
+[What Is It?](#what-is-libtpu-rs) · [Who Is It For?](#who-is-this-for) · [Comparison vs. Google `libtpu`](#how-libtpu-rs-compares-to-googles-official-libtpu) · [File Sizes](#binary--wheel-file-size-comparison) · [Architecture](#what-it-does--architecture) · [ABI & Symbol Tables](#abi-versions-mapped-symbols--schema-tables) · [Quick Start](#quick-start) · [Cloud TPU Runner](#4-cloud-tpu-experiment-runner-scriptsexperiment_runnersh) · [Verification](#verification--quality-gates)
 
 ---
 
@@ -300,6 +300,29 @@ cmake --build cpp/build
 ctest --test-dir cpp/build --output-on-failure
 ```
 
+### 4. Cloud TPU Experiment Runner (`./scripts/experiment_runner.sh`)
+
+[`scripts/experiment_runner.sh`](scripts/experiment_runner.sh) (and Windows batch counterpart [`scripts/experiment_runner.cmd`](scripts/experiment_runner.cmd)) orchestrates real and ephemeral Cloud TPU VMs (`ct6e` / `v6e`, `ct5lp` / `v5e`, `ct5p` / `v5p`, or Cloud TPU VMs) following `libscript` (`experiments/libtpu-pjrt`) engineering standards:
+
+- **Idempotent Lifecycle**: Top-level `provision` scans all `--zones` candidates before creating anything (adopting `RUNNING`/`PENDING` VMs or starting `STOPPED` VMs without duplicate creation), `deprovision` pulls final logs and exits cleanly when already absent, and all status/metadata/symlink updates are atomic.
+- **Automatic `gcloud` Bootstrap via `libscript`**: If `gcloud` is not found in `PATH`, the runner automatically checks cached `${LIBSCRIPT_HOME}/google-cloud-sdk` paths and installs `google-cloud-sdk` idempotently via `../libscript/libscript.sh install google-cloud-sdk latest` (or `libscript.cmd` on Windows).
+- **RAM-Disk Staging & Continuous Bidirectional `rsync`**: Compiles and tests inside remote `/dev/shm/libtpu-exp` (avoiding boot-disk exhaustion) while streaming live `stdout`/`stderr` via POSIX FIFOs and running a background + `EXIT`-trapped `rsync` pull loop into `./logs/<vm_name>/` on the local host so preempted or `FLEX_START` TTL-bounded VMs never lose logs or results.
+
+```bash
+# Provision idempotently (accepts positional [project_id] [zone] [vm_name] [size] [disk_size] or named flags)
+./scripts/experiment_runner.sh provision multiml us-east5-a tpu-v6e-vm ct6e-standard-4t
+
+# Check live VM status (e.g., PENDING, PROVISIONING, RUNNING, NOT_FOUND) in text, --short, or --json format
+./scripts/experiment_runner.sh status --project-id=multiml --zone=us-east5-a --vm-name=tpu-v6e-vm
+./scripts/experiment_runner.sh status multiml us-east5-a tpu-v6e-vm --short
+
+# Wait for RUNNING + SSH, probe PCIe 0x1ae0 hardware, build/test in /dev/shm, run E0-E9 suites & rsync logs back
+./scripts/experiment_runner.sh all --project-id=multiml --zone=us-east5-a --vm-name=tpu-v6e-vm --size=v6e-4
+
+# Sync final logs/results to ./logs/tpu-v6e-vm/ and delete the temporary TPU VM idempotently
+./scripts/experiment_runner.sh deprovision multiml us-east5-a tpu-v6e-vm
+```
+
 For full Rust, C11, C++20, Python `libtpu.sdk` (`tpumonitoring`, `slice`, `tpuz`, `debug`, `diagnostics`), and environment-variable examples, see **[`USAGE.md`](USAGE.md)**.
 
 ---
@@ -313,10 +336,10 @@ For full Rust, C11, C++20, Python `libtpu.sdk` (`tpumonitoring`, `slice`, `tpuz`
 | [`crates/libtpu-py/`](crates/libtpu-py/) | `3` files · `2.5K` lines | `PyO3` (`abi3-py39` + PEP 703 `Py_MOD_GIL_NOT_USED` free-threaded `3.14t`/`3.15t`) native CPython extensions (`libtpu._C`, `libtpu/sdk.so`) + zero-copy `DLManagedTensor` capsule bridge. |
 | [`crates/libtpu-proto-s0..s5/`](crates/proto_codegen_shared.rs) | `13` files · `1.2K` lines | 6 Tarjan-SCC protobuf shard crates compiling all 744 `.proto` schemas 1:1 into `7,267` `prost::Message` structs and `1,139` enums. |
 | [`cpp/`](cpp/) | `6` files · `12.0K` lines | Two-level CMake project (`cpp/CMakeLists.txt` + `cpp/src/CMakeLists.txt`), strict C11 header (`libtpu.h`) with `_Static_assert` tests (`test_libtpu_c11.c`), and zero-exception C++20 RAII + monadic `Result<T>` SDK (`libtpu.hpp`, `libtpu.cpp`, `test_libtpu.cpp`). |
-| [`python/libtpu/`](python/libtpu/) & [`python/tests/`](python/tests/) | `21` files · `14.8K` lines | Drop-in `libtpu` + `libtpu.sdk` (`tpumonitoring`, `slice`, `tpuz`, `debug`, `diagnostics`), PEP 561 `.pyi` stubs, PEP 3118 / NumPy (`ml_dtypes`) / DLPack interop, 100% branch-covered unit tests, and live `jax` numerical parity suite (`test_jax_integration.py`). |
+| [`python/libtpu/`](python/libtpu/) & [`python/tests/`](python/tests/) | `22` files · `15.3K` lines | Drop-in `libtpu` + `libtpu.sdk` (`tpumonitoring`, `slice`, `tpuz`, `debug`, `diagnostics`), PEP 561 `.pyi` stubs, PEP 3118 / NumPy (`ml_dtypes`) / DLPack interop, 100% branch-covered unit tests, and live `jax` numerical parity suite (`test_jax_integration.py`). |
 | [`protos/libtpu_ext/`](protos/libtpu_ext/) | `6` `.proto` files | Canonical `proto3` extension schemas compiled 1:1 alongside `protodesc_cold`. |
 | [`docs/reverse_engineering/`](docs/reverse_engineering/) | `738` `.proto` + manifests | Ground-truth `protodesc_cold` `.proto` tree, `csr_register_map.json` (`V2`–`V7x`), `golden_binary_manifest.json`, `golden_struct_layouts.json`, `golden_proto_descriptors.json`, and ABI specifications. |
-| [`scripts/`](scripts/) | `8` files · `7.2K` lines | `pre_commit.py` quality gate, `maturin_backend.py` PEP 517 wheel assembler, `fetch_artifacts.py`, `sync_oss_anchors.py`, `re_extract.py`, `ghidra_lift_isa_and_abi.py`, and `differential_oracle.py`. |
+| [`scripts/`](scripts/) | `10` files · `8.4K` lines | `experiment_runner.sh` & `experiment_runner.cmd` (idempotent Cloud TPU runner with continuous `rsync` & `libscript` `gcloud` bootstrap), `pre_commit.py` quality gate, `maturin_backend.py` PEP 517 wheel assembler, `fetch_artifacts.py`, `sync_oss_anchors.py`, `re_extract.py`, `ghidra_lift_isa_and_abi.py`, and `differential_oracle.py`. |
 
 ---
 

@@ -62,6 +62,34 @@ pub fn set_global_init_config(config: TpuInitConfig) {
     *global_config_mutex().lock() = config;
 }
 
+/// Overlays `env_map` onto a cloned snapshot of [`global_init_config`], probing `sysfs_pci_dir`
+/// for physical Google Cloud TPU (`0x1ae0`) devices when global defaults are active.
+///
+/// # Arguments
+///
+/// * `env_map` - Key-value map of environment variables (`TPU_*`, `MEGASCALE_*`, `LIBTPU_INIT_ARGS`).
+/// * `sysfs_pci_dir` - Optional path to `/sys/bus/pci/devices` for hardware auto-discovery.
+///
+/// # Errors
+///
+/// Returns [`LibTpuError::InvalidArgument`] if any environment variable or flag is malformed.
+pub fn effective_init_config_from_env_and_sysfs(
+    env_map: &BTreeMap<String, String>,
+    sysfs_pci_dir: Option<&std::path::Path>,
+) -> LibTpuResult<TpuInitConfig> {
+    let mut cfg = global_init_config();
+    let default_cfg = TpuInitConfig::default();
+    if let Some(sysfs) = sysfs_pci_dir
+        && cfg.generation == default_cfg.generation
+        && cfg.chips_per_host_bounds == default_cfg.chips_per_host_bounds
+        && cfg.host_bounds == default_cfg.host_bounds
+    {
+        cfg.apply_sysfs_hardware_defaults(sysfs);
+    }
+    cfg.apply_env_map(env_map)?;
+    Ok(cfg)
+}
+
 /// Overlays `env_map` onto a cloned snapshot of [`global_init_config`].
 ///
 /// # Arguments
@@ -74,20 +102,23 @@ pub fn set_global_init_config(config: TpuInitConfig) {
 pub fn effective_init_config_from_env_map(
     env_map: &BTreeMap<String, String>,
 ) -> LibTpuResult<TpuInitConfig> {
-    let mut cfg = global_init_config();
-    cfg.apply_env_map(env_map)?;
-    Ok(cfg)
+    effective_init_config_from_env_and_sysfs(env_map, None)
 }
 
-/// Returns the effective [`TpuInitConfig`] formed by overlaying current process environment
-/// variables (`std::env::vars()`) onto [`global_init_config`].
+/// Returns the effective [`TpuInitConfig`] for the current process.
+///
+/// Auto-probes `/sys/bus/pci/devices` when global defaults are unmodified and overlays
+/// `std::env::vars()` onto [`global_init_config`].
 ///
 /// # Errors
 ///
 /// Returns [`LibTpuError::InvalidArgument`] if any process environment variable or `LIBTPU_INIT_ARGS` flag is malformed.
 pub fn effective_global_init_config() -> LibTpuResult<TpuInitConfig> {
     let env_map: BTreeMap<String, String> = std::env::vars().collect();
-    effective_init_config_from_env_map(&env_map)
+    effective_init_config_from_env_and_sysfs(
+        &env_map,
+        Some(std::path::Path::new("/sys/bus/pci/devices")),
+    )
 }
 
 /// Applies CLI flag tokens to the process-wide [`TpuInitConfig`] (`TfTpu_Initialize`).
@@ -176,6 +207,51 @@ impl TpuInitConfig {
             });
         }
         Ok(ChipCoordinates::new(x, y, z))
+    }
+
+    /// Parses a 2D or 3D GCE topology mesh string (`"2x2"`, `"2,2"`, `"2x2x1"`, or `"2,2,1"`),
+    /// normalizing 2D `(x, y)` topologies to `(x, y, 1)`.
+    ///
+    /// # Arguments
+    ///
+    /// * `raw` - 2D or 3D mesh string separated by `,`, `x`, or `X`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LibTpuError::InvalidArgument`] if `raw` is not 2 or 3 positive integers.
+    pub fn parse_topology_bounds(raw: &str) -> LibTpuResult<ChipCoordinates> {
+        let trimmed = raw.trim();
+        if let Ok(coords) = Self::parse_bounds(trimmed) {
+            return Ok(coords);
+        }
+        let parts: Vec<&str> = trimmed.split([',', 'x', 'X']).map(str::trim).collect();
+        if let [sx, sy] = parts.as_slice()
+            && let (Ok(x), Ok(y)) = (sx.parse::<u32>(), sy.parse::<u32>())
+            && x > 0
+            && y > 0
+        {
+            return Ok(ChipCoordinates::new(x, y, 1));
+        }
+        Err(LibTpuError::InvalidArgument {
+            parameter: "TOPOLOGY",
+            reason: format!("Expected 2D 'x,y' or 3D 'x,y,z' topology, got '{raw}'"),
+        })
+    }
+
+    /// Probes `sysfs_pci_dir` (`/sys/bus/pci/devices`) for physical Google Cloud TPU (`0x1ae0`)
+    /// `PCIe` devices and updates `self.generation` and `self.chips_per_host_bounds` when found.
+    ///
+    /// # Arguments
+    ///
+    /// * `sysfs_pci_dir` - Path to `/sys/bus/pci/devices` (or a synthetic test directory).
+    pub fn apply_sysfs_hardware_defaults(&mut self, sysfs_pci_dir: &std::path::Path) {
+        let discovered = crate::hal::PciDeviceEnumerator::discover_from_sysfs_root(sysfs_pci_dir);
+        if let Some(first) = discovered.first() {
+            self.generation = first.generation;
+            let count = u32::try_from(discovered.len()).unwrap_or(1);
+            self.chips_per_host_bounds =
+                TpuGeneration::default_single_host_bounds_for_chips(count.max(1));
+        }
     }
 
     /// Parses a whitespace-separated `LIBTPU_INIT_ARGS` string via `lexopt` and applies flags to this config.
@@ -522,6 +598,54 @@ impl TpuInitConfig {
         Ok(())
     }
 
+    /// Applies GCE `tpu-env` accelerator and mesh topology keys (`TPU_ACCELERATOR_TYPE`,
+    /// `CHIPS_PER_HOST_BOUNDS`, `HOST_BOUNDS`, and `TOPOLOGY`) onto `self`.
+    ///
+    /// # Arguments
+    ///
+    /// * `env_map` - Key-value map of environment variables.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LibTpuError::InvalidArgument`] if any generation or bounds variable is malformed.
+    fn apply_gce_topology_env(&mut self, env_map: &BTreeMap<String, String>) -> LibTpuResult<()> {
+        let has_explicit_chip_bounds = env_map.contains_key("TPU_CHIPS_PER_HOST_BOUNDS")
+            || env_map.contains_key("CHIPS_PER_HOST_BOUNDS");
+        let has_explicit_host_bounds = env_map.contains_key("TPU_HOST_BOUNDS")
+            || env_map.contains_key("TPU_PROCESS_BOUNDS")
+            || env_map.contains_key("HOST_BOUNDS");
+        if let Some(accel) = env_map.get("TPU_ACCELERATOR_TYPE") {
+            self.generation = TpuGeneration::from_name(accel)?;
+            if !has_explicit_chip_bounds
+                && !has_explicit_host_bounds
+                && let Some(slice_chips) = TpuGeneration::parse_accelerator_slice_chips(accel)
+                && slice_chips <= 8
+            {
+                self.chips_per_host_bounds =
+                    TpuGeneration::default_single_host_bounds_for_chips(slice_chips);
+            }
+        }
+        for chip_key in ["CHIPS_PER_HOST_BOUNDS", "TPU_CHIPS_PER_HOST_BOUNDS"] {
+            if let Some(chip_bounds) = env_map.get(chip_key) {
+                self.chips_per_host_bounds = Self::parse_bounds(chip_bounds)?;
+            }
+        }
+        for host_key in ["HOST_BOUNDS", "TPU_HOST_BOUNDS", "TPU_PROCESS_BOUNDS"] {
+            if let Some(host_bounds) = env_map.get(host_key) {
+                self.host_bounds = Self::parse_bounds(host_bounds)?;
+            }
+        }
+        if !has_explicit_chip_bounds
+            && self.host_bounds == ChipCoordinates::new(1, 1, 1)
+            && let Some(topo_raw) = env_map
+                .get("TOPOLOGY")
+                .or_else(|| env_map.get("TPU_TOPOLOGY"))
+        {
+            self.chips_per_host_bounds = Self::parse_topology_bounds(topo_raw)?;
+        }
+        Ok(())
+    }
+
     /// Overlays environment variables (`TPU_*`, `MEGASCALE_*`, `LIBTPU_INIT_ARGS`) onto `self`.
     ///
     /// # Arguments
@@ -532,17 +656,7 @@ impl TpuInitConfig {
     ///
     /// Returns [`LibTpuError::InvalidArgument`] if any environment variable contains invalid data.
     pub fn apply_env_map(&mut self, env_map: &BTreeMap<String, String>) -> LibTpuResult<()> {
-        if let Some(accel) = env_map.get("TPU_ACCELERATOR_TYPE") {
-            self.generation = TpuGeneration::from_name(accel)?;
-        }
-        if let Some(chip_bounds) = env_map.get("TPU_CHIPS_PER_HOST_BOUNDS") {
-            self.chips_per_host_bounds = Self::parse_bounds(chip_bounds)?;
-        }
-        for host_key in ["TPU_HOST_BOUNDS", "TPU_PROCESS_BOUNDS"] {
-            if let Some(host_bounds) = env_map.get(host_key) {
-                self.host_bounds = Self::parse_bounds(host_bounds)?;
-            }
-        }
+        self.apply_gce_topology_env(env_map)?;
         if let Some(worker_id) = env_map.get("TPU_WORKER_ID") {
             let wid =
                 worker_id
@@ -807,6 +921,135 @@ mod tests {
             );
             assert_eq!(resolved.host_bounds, ChipCoordinates::new(2, 1, 1));
         }
+    }
+
+    #[test]
+    fn test_gce_tpu_env_and_sysfs_auto_discovery() {
+        // GCE `tpu-env` 2D/3D `TOPOLOGY`, `CHIPS_PER_HOST_BOUNDS`, `HOST_BOUNDS`, and `v6e-1`/`v6e-4`/`v6e-16`
+        assert_eq!(
+            TpuInitConfig::parse_topology_bounds("2x2").ok(),
+            Some(ChipCoordinates::new(2, 2, 1))
+        );
+        assert_eq!(
+            TpuInitConfig::parse_topology_bounds("2,2,1").ok(),
+            Some(ChipCoordinates::new(2, 2, 1))
+        );
+        assert!(TpuInitConfig::parse_topology_bounds("0x2").is_err());
+        assert!(TpuInitConfig::parse_topology_bounds("2x0").is_err());
+        assert!(TpuInitConfig::parse_topology_bounds("bad").is_err());
+        assert!(TpuInitConfig::parse_topology_bounds("2,bad").is_err());
+
+        let mut gce_single = BTreeMap::new();
+        gce_single.insert(
+            String::from("TPU_ACCELERATOR_TYPE"),
+            String::from("ct6e-standard-1t"),
+        );
+        if let Ok(c) = TpuInitConfig::from_env_map(&gce_single) {
+            assert_eq!(c.generation, TpuGeneration::V6e);
+            assert_eq!(c.chips_per_host_bounds, ChipCoordinates::new(1, 1, 1));
+        } else {
+            assert_eq!(1, 0);
+        }
+
+        let mut gce_multihost = BTreeMap::new();
+        gce_multihost.insert(String::from("TPU_ACCELERATOR_TYPE"), String::from("v6e-16"));
+        gce_multihost.insert(String::from("CHIPS_PER_HOST_BOUNDS"), String::from("2,2,1"));
+        gce_multihost.insert(String::from("HOST_BOUNDS"), String::from("2,2,1"));
+        if let Ok(c) = TpuInitConfig::from_env_map(&gce_multihost) {
+            assert_eq!(c.generation, TpuGeneration::V6e);
+            assert_eq!(c.chips_per_host_bounds, ChipCoordinates::new(2, 2, 1));
+            assert_eq!(c.host_bounds, ChipCoordinates::new(2, 2, 1));
+        } else {
+            assert_eq!(1, 0);
+        }
+
+        let mut gce_topo = BTreeMap::new();
+        gce_topo.insert(String::from("TPU_ACCELERATOR_TYPE"), String::from("v6e"));
+        gce_topo.insert(String::from("TOPOLOGY"), String::from("2x4"));
+        if let Ok(c) = TpuInitConfig::from_env_map(&gce_topo) {
+            assert_eq!(c.chips_per_host_bounds, ChipCoordinates::new(2, 4, 1));
+        } else {
+            assert_eq!(1, 0);
+        }
+        let mut bad_topo = BTreeMap::new();
+        bad_topo.insert(String::from("TOPOLOGY"), String::from("bad_topo"));
+        assert!(TpuInitConfig::from_env_map(&bad_topo).is_err());
+
+        let mut proc_bounds_and_topo = BTreeMap::new();
+        proc_bounds_and_topo.insert(String::from("TPU_ACCELERATOR_TYPE"), String::from("v6e-8"));
+        proc_bounds_and_topo.insert(String::from("TPU_PROCESS_BOUNDS"), String::from("2,1,1"));
+        proc_bounds_and_topo.insert(String::from("TOPOLOGY"), String::from("2x4"));
+        assert!(TpuInitConfig::from_env_map(&proc_bounds_and_topo).is_ok());
+
+        let mut pod_16_only = BTreeMap::new();
+        pod_16_only.insert(String::from("TPU_ACCELERATOR_TYPE"), String::from("v6e-16"));
+        if let Ok(c) = TpuInitConfig::from_env_map(&pod_16_only) {
+            assert_eq!(c.generation, TpuGeneration::V6e);
+            assert_eq!(c.chips_per_host_bounds, ChipCoordinates::new(2, 2, 1));
+        }
+    }
+
+    #[test]
+    fn test_sysfs_auto_discovery_and_overrides() {
+        // Synthetic Linux `sysfs` auto-detection (`0x1ae0:0x006f` x 2 -> `V6e`, `(2, 1, 1)`)
+        let tmp_sysfs =
+            std::env::temp_dir().join(format!("libtpu_cfg_sysfs_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp_sysfs);
+        for slot in ["0000-00-00.0", "0000-00-04.0", "0000-00-05.0"] {
+            let dir = tmp_sysfs.join(slot);
+            let _ = std::fs::create_dir_all(&dir);
+            if slot == "0000-00-00.0" {
+                let _ = std::fs::write(dir.join("vendor"), "0x8086\n");
+                let _ = std::fs::write(dir.join("device"), "0x1234\n");
+            } else {
+                let _ = std::fs::write(dir.join("vendor"), "0x1ae0\n");
+                let _ = std::fs::write(dir.join("device"), "0x006f\n");
+            }
+        }
+        set_global_init_config(TpuInitConfig::default());
+        let probed = effective_init_config_from_env_and_sysfs(&BTreeMap::new(), Some(&tmp_sysfs));
+        assert!(probed.is_ok());
+        if let Ok(c) = probed {
+            assert_eq!(c.generation, TpuGeneration::V6e);
+            assert_eq!(c.chips_per_host_bounds, ChipCoordinates::new(2, 1, 1));
+        }
+
+        set_global_init_config(TpuInitConfig {
+            generation: TpuGeneration::V4,
+            ..TpuInitConfig::default()
+        });
+        assert_eq!(
+            effective_init_config_from_env_and_sysfs(&BTreeMap::new(), Some(&tmp_sysfs))
+                .ok()
+                .map(|c| c.generation),
+            Some(TpuGeneration::V4)
+        );
+        set_global_init_config(TpuInitConfig {
+            chips_per_host_bounds: ChipCoordinates::new(1, 1, 1),
+            ..TpuInitConfig::default()
+        });
+        assert_eq!(
+            effective_init_config_from_env_and_sysfs(&BTreeMap::new(), Some(&tmp_sysfs))
+                .ok()
+                .map(|c| c.chips_per_host_bounds),
+            Some(ChipCoordinates::new(1, 1, 1))
+        );
+        set_global_init_config(TpuInitConfig {
+            host_bounds: ChipCoordinates::new(2, 2, 1),
+            ..TpuInitConfig::default()
+        });
+        assert_eq!(
+            effective_init_config_from_env_and_sysfs(&BTreeMap::new(), Some(&tmp_sysfs))
+                .ok()
+                .map(|c| c.host_bounds),
+            Some(ChipCoordinates::new(2, 2, 1))
+        );
+        set_global_init_config(TpuInitConfig::default());
+
+        let mut empty_cfg = TpuInitConfig::default();
+        empty_cfg.apply_sysfs_hardware_defaults(&tmp_sysfs.join("nonexistent"));
+        assert_eq!(empty_cfg.generation, TpuGeneration::V5e);
+        let _ = std::fs::remove_dir_all(&tmp_sysfs);
     }
 
     #[test]

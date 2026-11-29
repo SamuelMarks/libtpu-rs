@@ -153,81 +153,100 @@ impl PciDeviceEnumerator {
             entries.filter_map(|e| e.ok().map(|d| d.path())).collect();
         slot_paths.sort();
 
-        slot_paths
-            .into_iter()
-            .enumerate()
-            .filter_map(|(idx, path)| {
-                let vendor_str = std::fs::read_to_string(path.join("vendor")).unwrap_or_default();
-                let device_str = std::fs::read_to_string(path.join("device")).unwrap_or_default();
-                let vendor_raw = Self::parse_hex_u16(&vendor_str).filter(|&v| v == 0x1ae0)?;
-                let device_raw = Self::parse_hex_u16(&device_str)?;
-                let pci_dev_id = PciDeviceId(device_raw);
-                let generation = Self::generation_from_pci_device_id(pci_dev_id)?;
-                let bdf_slot = path
-                    .file_name()
-                    .map_or_else(String::new, |s| s.to_string_lossy().into_owned());
-                let iommu_group_id = std::fs::read_to_string(path.join("iommu_group"))
-                    .ok()
-                    .and_then(|s| s.trim().parse::<u32>().ok());
-                let numa_node = std::fs::read_to_string(path.join("numa_node"))
-                    .ok()
-                    .and_then(|s| s.trim().parse::<i32>().ok())
-                    .unwrap_or(0)
-                    .max(0);
-                let resource_text =
-                    std::fs::read_to_string(path.join("resource")).unwrap_or_default();
-                let accel_dir = sysfs_accel_dir.join(format!("accel{idx}"));
-                let bar0_size = Self::parse_sysfs_resource_bar_size(&resource_text, 0)
-                    .or_else(|| {
-                        std::fs::read_to_string(accel_dir.join("bar_size"))
-                            .ok()
-                            .and_then(|s| s.trim().parse::<u64>().ok())
-                    })
-                    .unwrap_or(0x0010_0000);
-                let bar2_size = Self::parse_sysfs_resource_bar_size(&resource_text, 2)
-                    .unwrap_or_else(|| generation.hbm_capacity_bytes_per_chip().0 as u64);
-                let driver_version = std::fs::read_to_string(accel_dir.join("driver_version"))
-                    .map_or_else(|_| String::from("1.0"), |s| String::from(s.trim()));
-                let chip_model = std::fs::read_to_string(accel_dir.join("chip_model"))
-                    .map_or_else(|_| generation.to_string(), |s| String::from(s.trim()));
-                let is_device_owned = std::fs::read_to_string(accel_dir.join("is_device_owned"))
-                    .is_ok_and(|s| s.trim() == "1");
-                let vfio_grp = iommu_group_id.unwrap_or_else(|| u32::try_from(idx).unwrap_or(0));
-                let (driver_mode, device_node_path) = if path.join("vfio").exists() {
-                    (
-                        KernelDriverMode::Vfio,
-                        dev_root
-                            .join("vfio")
-                            .join(vfio_grp.to_string())
-                            .to_string_lossy()
-                            .into_owned(),
-                    )
-                } else {
-                    (
-                        KernelDriverMode::Gasket,
-                        dev_root
-                            .join(format!("accel{idx}"))
-                            .to_string_lossy()
-                            .into_owned(),
-                    )
-                };
-                Some(DiscoveredPciTpuDevice {
-                    bdf_slot,
-                    vendor_id: PciVendorId(vendor_raw),
-                    device_id: pci_dev_id,
-                    generation,
-                    driver_mode,
-                    device_node_path,
-                    iommu_group_id,
-                    numa_node,
-                    bar0_size,
-                    bar2_size,
-                    driver_version,
-                    chip_model,
-                    is_device_owned,
+        let mut discovered = Vec::new();
+        for path in slot_paths {
+            let vendor_str = std::fs::read_to_string(path.join("vendor")).unwrap_or_default();
+            let device_str = std::fs::read_to_string(path.join("device")).unwrap_or_default();
+            let Some(vendor_raw) = Self::parse_hex_u16(&vendor_str).filter(|&v| v == 0x1ae0) else {
+                continue;
+            };
+            let Some(device_raw) = Self::parse_hex_u16(&device_str) else {
+                continue;
+            };
+            let pci_dev_id = PciDeviceId(device_raw);
+            let Some(generation) = Self::generation_from_pci_device_id(pci_dev_id) else {
+                continue;
+            };
+            let idx = discovered.len();
+            let bdf_slot = path
+                .file_name()
+                .map_or_else(String::new, |s| s.to_string_lossy().into_owned());
+            let iommu_group_id = std::fs::read_link(path.join("iommu_group"))
+                .ok()
+                .and_then(|target| {
+                    target
+                        .file_name()
+                        .and_then(|n| n.to_string_lossy().parse::<u32>().ok())
                 })
-            })
-            .collect()
+                .or_else(|| {
+                    std::fs::read_to_string(path.join("iommu_group"))
+                        .ok()
+                        .and_then(|s| s.trim().parse::<u32>().ok())
+                });
+            let numa_node = std::fs::read_to_string(path.join("numa_node"))
+                .ok()
+                .and_then(|s| s.trim().parse::<i32>().ok())
+                .unwrap_or(0)
+                .max(0);
+            let resource_text = std::fs::read_to_string(path.join("resource")).unwrap_or_default();
+            let accel_dir = sysfs_accel_dir.join(format!("accel{idx}"));
+            let bar0_size = Self::parse_sysfs_resource_bar_size(&resource_text, 0)
+                .or_else(|| {
+                    std::fs::read_to_string(accel_dir.join("bar_size"))
+                        .ok()
+                        .and_then(|s| s.trim().parse::<u64>().ok())
+                })
+                .unwrap_or(0x0010_0000);
+            let bar2_size = Self::parse_sysfs_resource_bar_size(&resource_text, 2)
+                .unwrap_or_else(|| generation.hbm_capacity_bytes_per_chip().0 as u64);
+            let driver_version = std::fs::read_to_string(accel_dir.join("driver_version"))
+                .map_or_else(|_| String::from("1.0"), |s| String::from(s.trim()));
+            let chip_model = std::fs::read_to_string(accel_dir.join("chip_model"))
+                .map_or_else(|_| generation.to_string(), |s| String::from(s.trim()));
+            let is_device_owned = std::fs::read_to_string(accel_dir.join("is_device_owned"))
+                .is_ok_and(|s| s.trim() == "1");
+            let vfio_grp = iommu_group_id.unwrap_or_else(|| u32::try_from(idx).unwrap_or(0));
+            let driver_is_vfio = path.join("vfio").exists()
+                || path.join("vfio-dev").exists()
+                || std::fs::read_link(path.join("driver"))
+                    .ok()
+                    .and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()))
+                    .is_some_and(|name| name.contains("vfio"));
+            let (driver_mode, device_node_path) = if driver_is_vfio {
+                (
+                    KernelDriverMode::Vfio,
+                    dev_root
+                        .join("vfio")
+                        .join(vfio_grp.to_string())
+                        .to_string_lossy()
+                        .into_owned(),
+                )
+            } else {
+                (
+                    KernelDriverMode::Gasket,
+                    dev_root
+                        .join(format!("accel{idx}"))
+                        .to_string_lossy()
+                        .into_owned(),
+                )
+            };
+            discovered.push(DiscoveredPciTpuDevice {
+                bdf_slot,
+                vendor_id: PciVendorId(vendor_raw),
+                device_id: pci_dev_id,
+                generation,
+                driver_mode,
+                device_node_path,
+                iommu_group_id,
+                numa_node,
+                bar0_size,
+                bar2_size,
+                driver_version,
+                chip_model,
+                is_device_owned,
+            });
+        }
+        discovered
     }
 
     /// Convenience wrapper discovering TPU devices from a virtual `sysfs` PCI devices directory.

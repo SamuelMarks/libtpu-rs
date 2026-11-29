@@ -626,6 +626,9 @@ def test_abi_compatibility_hook(tmp_path: Path) -> None:
     assert real_cdylib is not None
     assert pc.verify_binary_vtable_abi(real_cdylib) == []
     assert pc.hook_abi(real_root, check_only=True) == 0
+    abi_json = tmp_path / "e1_abi_parity.json"
+    assert pc.hook_abi(real_root, check_only=True, json_out=abi_json) == 0
+    assert json.loads(abi_json.read_text(encoding="utf-8"))["status"] == "PASS"
 
     # Test resolve_compiled_cdylib when no library exists vs when one exists
     assert pc.resolve_compiled_cdylib(tmp_path) is None

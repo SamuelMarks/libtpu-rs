@@ -241,6 +241,54 @@ impl SysfsPcieEnumerator {
         u16::from_str_radix(hex, 16).ok()
     }
 
+    /// Resolves `(iommu_group, driver_mode, device_node_path)` for `bdf_dir` at ordinal `accel_idx`.
+    ///
+    /// # Arguments
+    ///
+    /// * `bdf_dir` - Directory `/sys/bus/pci/devices/<bdf>`.
+    /// * `dev_root` - Device node root directory (`/dev`).
+    /// * `accel_idx` - Zero-based TPU ordinal index.
+    fn resolve_sysfs_driver_node(
+        bdf_dir: &Path,
+        dev_root: &Path,
+        accel_idx: usize,
+    ) -> (Option<u32>, KernelDriverMode, String) {
+        let iommu_group = std::fs::read_link(bdf_dir.join("iommu_group"))
+            .ok()
+            .and_then(|target| {
+                target
+                    .file_name()
+                    .and_then(|n| n.to_string_lossy().parse::<u32>().ok())
+            })
+            .or_else(|| {
+                std::fs::read_to_string(bdf_dir.join("iommu_group_id"))
+                    .ok()
+                    .and_then(|s| s.trim().parse::<u32>().ok())
+            });
+        let driver_is_vfio = std::fs::read_link(bdf_dir.join("driver"))
+            .ok()
+            .and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()))
+            .is_some_and(|name| name.contains("vfio"))
+            || bdf_dir.join("vfio").exists()
+            || bdf_dir.join("vfio-dev").exists();
+        let vfio_grp_num = iommu_group.unwrap_or_else(|| u32::try_from(accel_idx).unwrap_or(0));
+        let vfio_candidate = dev_root.join("vfio").join(vfio_grp_num.to_string());
+        let accel_candidate = dev_root.join(format!("accel{accel_idx}"));
+        if driver_is_vfio || (vfio_candidate.exists() && !accel_candidate.exists()) {
+            (
+                iommu_group,
+                KernelDriverMode::Vfio,
+                vfio_candidate.to_string_lossy().into_owned(),
+            )
+        } else {
+            (
+                iommu_group,
+                KernelDriverMode::Gasket,
+                accel_candidate.to_string_lossy().into_owned(),
+            )
+        }
+    }
+
     /// Scans `sysfs_pci_root` (`/sys/bus/pci/devices`) and `dev_root` (`/dev`) for all Google
     /// Cloud TPU `0x1ae0` `PCIe` functions, returning them sorted deterministically by BDF.
     ///
@@ -264,13 +312,17 @@ impl SysfsPcieEnumerator {
                 message: err.to_string(),
             })?;
 
+        let mut sorted_entries: Vec<(PciBdfAddress, std::path::PathBuf)> = dir_iter
+            .flatten()
+            .filter_map(|entry| {
+                let bdf = PciBdfAddress::parse_bdf(&entry.file_name().to_string_lossy())?;
+                Some((bdf, entry.path()))
+            })
+            .collect();
+        sorted_entries.sort_by_key(|(bdf, _)| *bdf);
+
         let mut functions = Vec::new();
-        for entry in dir_iter.flatten() {
-            let bdf_dir = entry.path();
-            let bdf_name = entry.file_name();
-            let Some(bdf) = PciBdfAddress::parse_bdf(&bdf_name.to_string_lossy()) else {
-                continue;
-            };
+        for (bdf, bdf_dir) in sorted_entries {
             if Self::read_hex_u16(&bdf_dir, "vendor") != Some(GOOGLE_PCI_VENDOR_ID_RAW) {
                 continue;
             }
@@ -283,45 +335,8 @@ impl SysfsPcieEnumerator {
             let Some(generation) = Self::classify_pci_ids(dev_id, rev_id, subsys_dev) else {
                 continue;
             };
-
-            // Resolve IOMMU group from `iommu_group` symlink target basename or `iommu_group_id` file
-            let iommu_group = std::fs::read_link(bdf_dir.join("iommu_group"))
-                .ok()
-                .and_then(|target| {
-                    target
-                        .file_name()
-                        .and_then(|n| n.to_string_lossy().parse::<u32>().ok())
-                })
-                .or_else(|| {
-                    std::fs::read_to_string(bdf_dir.join("iommu_group_id"))
-                        .ok()
-                        .and_then(|s| s.trim().parse::<u32>().ok())
-                });
-
-            // Determine bound driver (`vfio-pci` symlink or `vfio` marker vs `gasket`/`apex`)
-            let driver_is_vfio = std::fs::read_link(bdf_dir.join("driver"))
-                .ok()
-                .and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()))
-                .is_some_and(|name| name.contains("vfio"))
-                || bdf_dir.join("vfio").exists();
-
-            let accel_idx = functions.len();
-            let vfio_grp_num = iommu_group.unwrap_or_else(|| u32::try_from(accel_idx).unwrap_or(0));
-            let vfio_candidate = dev_root.join("vfio").join(vfio_grp_num.to_string());
-            let accel_candidate = dev_root.join(format!("accel{accel_idx}"));
-
-            let (driver_mode, device_node_path) =
-                if driver_is_vfio || (vfio_candidate.exists() && !accel_candidate.exists()) {
-                    (
-                        KernelDriverMode::Vfio,
-                        vfio_candidate.to_string_lossy().into_owned(),
-                    )
-                } else {
-                    (
-                        KernelDriverMode::Gasket,
-                        accel_candidate.to_string_lossy().into_owned(),
-                    )
-                };
+            let (iommu_group, driver_mode, device_node_path) =
+                Self::resolve_sysfs_driver_node(&bdf_dir, dev_root, functions.len());
 
             let numa_node = std::fs::read_to_string(bdf_dir.join("numa_node"))
                 .ok()

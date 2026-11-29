@@ -1754,6 +1754,69 @@ module @hw_add2 {
         scanned_gasket.first().map(|f| f.driver_mode),
         Some(KernelDriverMode::Gasket)
     );
+
+    // Non-TPU (`0x8086`), unparseable device ID, unknown `0x1ae0` device ID, and `vfio-dev` + `iommu_group` symlink
+    let bdf0_host = sys_pci.join("0000-00-00.0");
+    std::fs::create_dir_all(&bdf0_host)?;
+    std::fs::write(bdf0_host.join("vendor"), "0x8086\n")?;
+    std::fs::write(bdf0_host.join("device"), "0x29c0\n")?;
+
+    let bdf1_bad_dev = sys_pci.join("0000-00-01.0");
+    std::fs::create_dir_all(&bdf1_bad_dev)?;
+    std::fs::write(bdf1_bad_dev.join("vendor"), "0x1ae0\n")?;
+    std::fs::write(bdf1_bad_dev.join("device"), "not_hex\n")?;
+
+    let bdf2_unknown_google = sys_pci.join("0000-00-02.0");
+    std::fs::create_dir_all(&bdf2_unknown_google)?;
+    std::fs::write(bdf2_unknown_google.join("vendor"), "0x1ae0\n")?;
+    std::fs::write(bdf2_unknown_google.join("device"), "0x0042\n")?;
+
+    let bdf6_vfio_dev = sys_pci.join("0000-00-06.0");
+    std::fs::create_dir_all(bdf6_vfio_dev.join("vfio-dev"))?;
+    std::fs::write(bdf6_vfio_dev.join("vendor"), "0x1ae0\n")?;
+    std::fs::write(bdf6_vfio_dev.join("device"), "0x006f\n")?;
+
+    let bdf7_vfio_dir = sys_pci.join("0000-00-07.0");
+    std::fs::create_dir_all(bdf7_vfio_dir.join("vfio"))?;
+    std::fs::write(bdf7_vfio_dir.join("vendor"), "0x1ae0\n")?;
+    std::fs::write(bdf7_vfio_dir.join("device"), "0x006f\n")?;
+
+    let bdf8_drv_link = sys_pci.join("0000-00-08.0");
+    std::fs::create_dir_all(&bdf8_drv_link)?;
+    std::fs::write(bdf8_drv_link.join("vendor"), "0x1ae0\n")?;
+    std::fs::write(bdf8_drv_link.join("device"), "0x006f\n")?;
+    #[cfg(unix)]
+    {
+        let iommu_target = tmp_pcie.join("iommu_groups").join("12");
+        std::fs::create_dir_all(&iommu_target)?;
+        std::os::unix::fs::symlink(&iommu_target, bdf6_vfio_dev.join("iommu_group"))?;
+        let drv_target = tmp_pcie.join("drivers").join("vfio-pci");
+        std::fs::create_dir_all(&drv_target)?;
+        std::os::unix::fs::symlink(&drv_target, bdf8_drv_link.join("driver"))?;
+    }
+    #[cfg(not(unix))]
+    {
+        std::fs::create_dir_all(bdf8_drv_link.join("vfio"))?;
+    }
+
+    let legacy_enumerated = super::PciDeviceEnumerator::scan_sysfs(&sys_pci, &dev_dir);
+    assert_eq!(legacy_enumerated.len(), 4);
+    assert_eq!(
+        legacy_enumerated
+            .first()
+            .map(|d| d.device_node_path.as_str()),
+        Some(dev_dir.join("accel0").to_string_lossy().as_ref())
+    );
+    assert_eq!(
+        legacy_enumerated.get(1).map(|d| d.driver_mode),
+        Some(KernelDriverMode::Vfio)
+    );
+    assert_eq!(
+        legacy_enumerated.get(3).map(|d| d.driver_mode),
+        Some(KernelDriverMode::Vfio)
+    );
+    let modern_enumerated = SysfsPcieEnumerator::enumerate_devices(&sys_pci, &dev_dir)?;
+    assert_eq!(modern_enumerated.len(), 4);
     let _ = std::fs::remove_dir_all(&tmp_pcie);
 
     Ok(())
