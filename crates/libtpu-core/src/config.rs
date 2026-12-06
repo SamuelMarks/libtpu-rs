@@ -510,7 +510,47 @@ impl TpuInitConfig {
                 }
             }
         }
+        if key == "xla_tpu_hw_dispatch" && !matches!(value, "true" | "false" | "1" | "0") {
+            return Err(LibTpuError::InvalidArgument {
+                parameter: "xla_tpu_hw_dispatch",
+                reason: format!("Expected boolean for 'xla_tpu_hw_dispatch', got '{value}'"),
+            });
+        }
+        if key == "xla_tpu_hw_dispatch_timeout_ms" {
+            let parsed = value.parse::<u64>().map_err(|_| LibTpuError::InvalidArgument {
+                parameter: "xla_tpu_hw_dispatch_timeout_ms",
+                reason: format!(
+                    "Expected positive integer for 'xla_tpu_hw_dispatch_timeout_ms', got '{value}'"
+                ),
+            })?;
+            if parsed == 0 {
+                return Err(LibTpuError::InvalidArgument {
+                    parameter: "xla_tpu_hw_dispatch_timeout_ms",
+                    reason: String::from("xla_tpu_hw_dispatch_timeout_ms must be >= 1"),
+                });
+            }
+        }
         Ok(())
+    }
+
+    /// Returns `true` when gated opt-in physical TPU ASIC hardware dispatch
+    /// (`--xla_tpu_hw_dispatch=true`) is enabled on this configuration.
+    #[must_use]
+    pub fn hw_dispatch_enabled(&self) -> bool {
+        self.extra_flags
+            .get("xla_tpu_hw_dispatch")
+            .is_some_and(|v| matches!(v.as_str(), "true" | "1"))
+    }
+
+    /// Returns the configured physical TPU ASIC hardware dispatch poll timeout in milliseconds
+    /// (`--xla_tpu_hw_dispatch_timeout_ms`, defaulting to `50` ms).
+    #[must_use]
+    pub fn hw_dispatch_timeout_ms(&self) -> u64 {
+        self.extra_flags
+            .get("xla_tpu_hw_dispatch_timeout_ms")
+            .and_then(|v| v.parse::<u64>().ok())
+            .unwrap_or(50)
+            .max(1)
     }
 
     /// Validates cross-field invariants on this [`TpuInitConfig`] (`megascale_slice_id < megascale_num_slices`,
@@ -1166,6 +1206,9 @@ mod tests {
             "--megascale_heartbeat_timeout_ms=abc",
             "--megascale_heartbeat_timeout_ms=10",
             "--megascale_dcn_transport=udp",
+            "--xla_tpu_hw_dispatch=maybe",
+            "--xla_tpu_hw_dispatch_timeout_ms=abc",
+            "--xla_tpu_hw_dispatch_timeout_ms=0",
         ] {
             let mut tmp = TpuInitConfig::default();
             assert!(
@@ -1173,6 +1216,16 @@ mod tests {
                 "Expected error for {invalid_flag}"
             );
         }
+        let mut hw_cfg = TpuInitConfig::default();
+        assert!(!hw_cfg.hw_dispatch_enabled());
+        assert_eq!(hw_cfg.hw_dispatch_timeout_ms(), 50);
+        assert!(
+            hw_cfg
+                .apply_init_args("--xla_tpu_hw_dispatch=true --xla_tpu_hw_dispatch_timeout_ms=125")
+                .is_ok()
+        );
+        assert!(hw_cfg.hw_dispatch_enabled());
+        assert_eq!(hw_cfg.hw_dispatch_timeout_ms(), 125);
         let mut zero_slices = TpuInitConfig {
             megascale_num_slices: 0,
             ..TpuInitConfig::default()

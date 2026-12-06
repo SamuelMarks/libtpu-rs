@@ -132,7 +132,8 @@ def test_pep3118_numpy_ml_dtypes_and_dlpack_roundtrip() -> None:
             np.testing.assert_array_equal(bf16_out, bf16_in)
             as_f64 = bf16_buf.__array__(dtype=np.float64)
             assert as_f64.dtype == np.float64
-            np.testing.assert_allclose(as_f64, bf16_in.astype(np.float64))
+            np.testing.assert_array_equal(as_f64, bf16_in.astype(np.float64))
+            assert np.allclose(as_f64.tolist(), bf16_in.astype(np.float64).tolist())
             with pytest.raises(ValueError, match="copy"):
                 bf16_buf.__array__(copy=False)
 

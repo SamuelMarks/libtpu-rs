@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import ctypes
 import enum
+import importlib.metadata
 import os
 import struct
 import types
@@ -337,19 +338,37 @@ def get_library_path() -> str:
     return str(pkg_candidates[0])
 
 
-def configure_library_path() -> str:
+def _negotiate_jaxlib_pjrt_minor() -> None:
+    """Sets `LIBTPU_PJRT_API_MINOR_VERSION` when legacy `jaxlib` (`<= 0.4`) is active."""
+    if "LIBTPU_PJRT_API_MINOR_VERSION" in os.environ:
+        return
+    try:
+        raw_ver = importlib.metadata.version("jaxlib")
+    except importlib.metadata.PackageNotFoundError:
+        return
+    nums = [int(part) for part in raw_ver.split(".")[:2] if part.isdigit()]
+    if len(nums) >= 2 and (nums[0], nums[1]) <= (0, 4):
+        os.environ["LIBTPU_PJRT_API_MINOR_VERSION"] = "54"
+
+
+def configure_library_path(for_jax: bool = False) -> str:
     """Sets `TPU_LIBRARY_PATH` and `PJRT_NAMES_AND_LIBRARY_PATHS` in `os.environ`.
+
+    Args:
+        for_jax: When `True`, negotiates `LIBTPU_PJRT_API_MINOR_VERSION` against
+            legacy `jaxlib` (`<= 0.4`) if not already configured.
 
     Returns:
         The active `TPU_LIBRARY_PATH` value.
     """
     existing = os.environ.get("TPU_LIBRARY_PATH")
+    path = existing if existing else get_library_path()
     if not existing:
-        path = get_library_path()
         os.environ["TPU_LIBRARY_PATH"] = path
-        os.environ.setdefault("PJRT_NAMES_AND_LIBRARY_PATHS", f"tpu:{path}")
-        return path
-    return existing
+    os.environ.setdefault("PJRT_NAMES_AND_LIBRARY_PATHS", f"tpu:{path}")
+    if for_jax:
+        _negotiate_jaxlib_pjrt_minor()
+    return path
 
 
 def set_init_args(*args: str | Sequence[str]) -> None:
@@ -751,7 +770,8 @@ def _load_cdll() -> ctypes.CDLL:
     Returns:
         Configured `ctypes.CDLL` handle.
     """
-    lib_path = get_library_path()
+    env_lib = os.environ.get("TPU_LIBRARY_PATH", "")
+    lib_path = env_lib if (env_lib and Path(env_lib).exists()) else get_library_path()
     cached = _CDLL_CACHE.get(lib_path)
     if cached is not None:
         return cached

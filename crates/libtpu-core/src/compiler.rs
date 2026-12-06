@@ -239,6 +239,14 @@ pub struct CompiledProgram {
     pub parameter_shardings: Vec<crate::proto::OpShardingProto>,
     /// Per-output SPMD sharding specifications (`xla.OpSharding`).
     pub output_shardings: Vec<crate::proto::OpShardingProto>,
+    /// Explicit per-parameter sharding annotations extracted from entry `func.func` arguments (`None` if unannotated module).
+    pub explicit_parameter_shardings: Vec<Option<String>>,
+    /// Explicit per-output sharding annotations extracted from entry `func.func` results (`None` if inferred).
+    pub explicit_output_shardings: Vec<Option<String>>,
+    /// Global unpartitioned input parameter shapes before GSPMD shard partitioning.
+    pub global_parameter_shapes: Vec<Shape>,
+    /// Global unpartitioned output tensor shapes before GSPMD shard partitioning.
+    pub global_output_shapes: Vec<Shape>,
     /// Memory kinds for each input parameter.
     pub parameter_memory_kinds: Vec<MemoryKind>,
     /// Memory kinds for each output tensor.
@@ -424,6 +432,48 @@ impl CompiledProgram {
         #[allow(clippy::cast_possible_truncation)]
         let bytes_accessed = arg_plus_out_f64 as f32;
 
+        let mut explicit_parameter_shardings = Vec::new();
+        let mut explicit_output_shardings = Vec::new();
+        if let Some(ref ast_mod) = parsed_ast_for_transforms
+            && let Some(entry_fn) = ast_mod
+                .functions
+                .iter()
+                .find(|f| f.name == "main")
+                .or_else(|| ast_mod.functions.first())
+        {
+            let find_sh_attr =
+                |attrs: &std::collections::BTreeMap<String, MlirAttribute>| -> Option<String> {
+                    for (k, v) in attrs {
+                        if k.contains("sharding")
+                            && let MlirAttribute::String(s) = v
+                            && !s.is_empty()
+                        {
+                            return Some(s.clone());
+                        }
+                    }
+                    None
+                };
+            let arg_shs: Vec<Option<String>> = entry_fn
+                .arguments
+                .iter()
+                .map(|a| find_sh_attr(&a.attrs))
+                .collect();
+            let res_shs: Vec<Option<String>> = entry_fn
+                .results
+                .iter()
+                .map(|r| find_sh_attr(&r.attrs))
+                .collect();
+            if arg_shs.iter().any(Option::is_some) || res_shs.iter().any(Option::is_some) {
+                explicit_parameter_shardings = arg_shs
+                    .into_iter()
+                    .map(|opt| Some(opt.unwrap_or_else(|| String::from("{replicated}"))))
+                    .collect();
+                explicit_output_shardings = res_shs;
+            }
+        }
+
+        let global_parameter_shapes = parameter_shapes.clone();
+        let global_output_shapes = output_shapes.clone();
         let parameter_shardings =
             vec![crate::proto::OpShardingProto::default(); parameter_shapes.len()];
         let output_shardings = vec![crate::proto::OpShardingProto::default(); output_shapes.len()];
@@ -442,6 +492,10 @@ impl CompiledProgram {
             output_shapes,
             parameter_shardings,
             output_shardings,
+            explicit_parameter_shardings,
+            explicit_output_shardings,
+            global_parameter_shapes,
+            global_output_shapes,
             parameter_memory_kinds,
             output_memory_kinds,
             fingerprint,
@@ -5624,5 +5678,366 @@ ENTRY %main (x: f32[4]) -> f32[4] {
                 proptest::prop_assert!(lowered.is_ok());
             }
         }
+    }
+
+    #[test]
+    #[allow(
+        clippy::too_many_lines,
+        clippy::indexing_slicing,
+        unused_qualifications
+    )]
+    fn test_phase8_compiler_passes_codecs_lexer_parser_exhaustive() -> LibTpuResult<()> {
+        use prost::Message as _;
+        // 1. ParsedShardingSpec with `<= [reshape]T(perm)` device transposition & fallback
+        let spec_trans =
+            passes::ParsedShardingSpec::from_str_with_partitions("{devices=[2,2]<=[2,2]T(1,0)}", 4);
+        assert_eq!(spec_trans.device_assignment, vec![0, 2, 1, 3]);
+        let spec_bad_perm =
+            passes::ParsedShardingSpec::from_str_with_partitions("{devices=[2,2]<=[2,2]T(0)}", 4);
+        assert_eq!(spec_bad_perm.device_assignment, vec![0, 1, 2, 3]);
+        let spec_explicit =
+            passes::ParsedShardingSpec::from_str_with_partitions("{devices=[2,2]3,2,1,0}", 4);
+        assert_eq!(
+            spec_explicit.to_op_sharding_proto().tile_assignment_devices,
+            vec![3, 2, 1, 0]
+        );
+        let spec_rep = passes::ParsedShardingSpec::from_str_with_partitions("{replicated}", 4);
+        let g_sh = Shape::new(ElementType::F32, vec![4, 4], None, None)?;
+        assert_eq!(spec_rep.partition_shape(&g_sh).dims, vec![4, 4]);
+        assert_eq!(spec_rep.to_op_sharding_proto().r#type, 0);
+
+        // 2. propagate_explicit_gspmd_shardings: partial-replicated 2x2 DotGeneral, 1D reshape, SPMDShardToFullShape, and boolean And/Or reduce
+        let tp_2x2_mlir = br#"module @tp {
+          sdy.mesh @m = <["x"=2, "y"=2]>
+          func.func @main(
+            %a: tensor<8x4xf32> {mhlo.sharding = "{devices=[2,1,2]<=[4] last_tile_dim_replicate}"},
+            %b: tensor<4x6xf32>
+          ) -> tensor<8x6xf32> {
+            %0 = "stablehlo.dot_general"(%a, %b) {dot_dimension_numbers = #stablehlo.dot<lhs_contracting_dimensions = [1], rhs_contracting_dimensions = [0]>} : (tensor<8x4xf32>, tensor<4x6xf32>) -> tensor<8x6xf32>
+            return %0 : tensor<8x6xf32>
+          }
+        }"#;
+        let tp_prog = CompiledProgram::compile("mlir", tp_2x2_mlir, b"")?;
+        assert_eq!(tp_prog.output_shapes[0].dims, vec![4, 6]);
+
+        let sh_1d_mlir = br#"module @r1d {
+          sdy.mesh @m = <["x"=4]>
+          func.func @main(%x: tensor<4x4xf32> {mhlo.sharding = "{devices=[4,1]<=[4]}"}) -> tensor<16xf32> {
+            %0 = stablehlo.reshape %x : (tensor<4x4xf32>) -> tensor<16xf32>
+            return %0 : tensor<16xf32>
+          }
+        }"#;
+        let sh_1d_prog = CompiledProgram::compile("mlir", sh_1d_mlir, b"")?;
+        assert_eq!(sh_1d_prog.output_shapes[0].dims, vec![4]);
+
+        let shmap_mlir = br#"module @shmap {
+          sdy.mesh @m = <["x"=4]>
+          func.func @main(%x: tensor<4x4xf32> {mhlo.sharding = "{replicated}"}) -> tensor<4x4xf32> {
+            %0 = stablehlo.custom_call @SPMDFullToShardShape(%x) {call_target_name = "SPMDFullToShardShape", mhlo.sharding = "{manual}"} : (tensor<4x4xf32>) -> tensor<4x4xf32>
+            %1 = stablehlo.custom_call @SPMDShardToFullShape(%0) {call_target_name = "SPMDShardToFullShape", mhlo.sharding = "{devices=[4,1]<=[4]}"} : (tensor<1x4xf32>) -> tensor<4x4xf32>
+            return %1 : tensor<4x4xf32>
+          }
+        }"#;
+        let shmap_prog = CompiledProgram::compile("mlir", shmap_mlir, b"")?;
+        assert_eq!(shmap_prog.output_shapes[0].dims, vec![1, 4]);
+
+        let bool_red_mlir = br#"module @bred {
+          func.func @main(%m: tensor<3x3xi1>) -> tensor<3xi1> {
+            %c = stablehlo.constant dense<true> : tensor<i1>
+            %0 = "stablehlo.reduce"(%m, %c) ({
+            ^bb0(%a: tensor<i1>, %b: tensor<i1>):
+              %r = stablehlo.and %a, %b : tensor<i1>
+              stablehlo.return %r : tensor<i1>
+            }) {dimensions = array<i64: 1>} : (tensor<3x3xi1>, tensor<i1>) -> tensor<3xi1>
+            return %0 : tensor<3xi1>
+          }
+        }"#;
+        let bool_prog = CompiledProgram::compile("mlir", bool_red_mlir, b"")?;
+        assert_eq!(bool_prog.output_shapes[0].dims, vec![3]);
+
+        // 3. XLU-only VFC / JFC / PFC bundle round-trip in isa/codecs.rs
+        let mut vfc_xlu = LloBundle {
+            generation: crate::types::TpuGeneration::V6e,
+            ..LloBundle::default()
+        };
+        vfc_xlu.xlu_slots[0] = ExtendedUnarySlot {
+            opcode: TpuOpCode::ExpF32 as u8,
+            perm_mode: 2,
+            dst_vreg: 3,
+            src_vreg: 1,
+            imm16: 7,
+        };
+        let viperfish_encoded = <ViperfishIsaCodec as GenerationIsaCodec>::encode_bundle(&vfc_xlu);
+        let viperfish_decoded =
+            <ViperfishIsaCodec as GenerationIsaCodec>::decode_bundle(&viperfish_encoded, 0)?;
+        assert_eq!(viperfish_decoded.vector_slots[0].opcode, 0);
+        assert_eq!(
+            viperfish_decoded.xlu_slots[0].opcode,
+            TpuOpCode::ExpF32 as u8
+        );
+
+        let jellyfish_encoded = <JellyfishIsaCodec as GenerationIsaCodec>::encode_bundle(&vfc_xlu);
+        let jellyfish_decoded =
+            <JellyfishIsaCodec as GenerationIsaCodec>::decode_bundle(&jellyfish_encoded, 0)?;
+        assert_eq!(jellyfish_decoded.vector_slots[0].opcode, 0);
+        assert_eq!(jellyfish_decoded.xlu_slots[0].perm_mode, 2);
+
+        let pufferfish_encoded =
+            <PufferfishIsaCodec as GenerationIsaCodec>::encode_bundle(&vfc_xlu);
+        let pufferfish_decoded =
+            <PufferfishIsaCodec as GenerationIsaCodec>::decode_bundle(&pufferfish_encoded, 0)?;
+        assert_eq!(pufferfish_decoded.vector_slots[0].opcode, 0);
+        assert_eq!(pufferfish_decoded.xlu_slots[0].imm16, 7);
+
+        // 4. HloParser::from_hlo_module_proto without host_program_shape & empty computations (lexer.rs 1096..1101)
+        let min_proto = crate::proto::HloModuleProto {
+            name: String::from("add_mod"),
+            computations: Vec::new(),
+            ..crate::proto::HloModuleProto::default()
+        };
+        let min_parsed = CompiledProgram::lower_from_hlo_proto(&min_proto)?;
+        assert_eq!(min_parsed.2.len(), 1);
+        let with_host_sh = crate::proto::HloModuleProto {
+            name: String::from("h_mod"),
+            host_program_shape: Some(crate::proto::ProgramShapeProto::default()),
+            ..crate::proto::HloModuleProto::default()
+        };
+        assert_eq!(
+            CompiledProgram::lower_from_hlo_proto(&with_host_sh)?
+                .2
+                .len(),
+            0
+        );
+        assert!(!parser::region_is_scatter_overwrite(&[]));
+
+        // Cover HloModuleProto CompareEq + binary And shape inference & ParsedShardingSpec edge cases
+        let cmp_proto = crate::proto::HloModuleProto {
+            name: String::from("cmp_mod"),
+            computations: vec![crate::proto::HloComputationProto {
+                name: String::from("main"),
+                root_id: 3,
+                instructions: vec![
+                    crate::proto::HloInstructionProto {
+                        id: 1,
+                        name: String::from("p0"),
+                        opcode: String::from("parameter"),
+                        shape: Some(crate::proto::ShapeProto {
+                            element_type: ElementType::F32.as_raw(),
+                            dimensions: vec![4],
+                            ..crate::proto::ShapeProto::default()
+                        }),
+                        ..crate::proto::HloInstructionProto::default()
+                    },
+                    crate::proto::HloInstructionProto {
+                        id: 2,
+                        name: String::from("and.1"),
+                        opcode: String::from("and"),
+                        operand_ids: vec![1, 1],
+                        ..crate::proto::HloInstructionProto::default()
+                    },
+                    crate::proto::HloInstructionProto {
+                        id: 3,
+                        name: String::from("cmp.1"),
+                        opcode: String::from("compare"),
+                        operand_ids: vec![1, 1],
+                        ..crate::proto::HloInstructionProto::default()
+                    },
+                ],
+                ..crate::proto::HloComputationProto::default()
+            }],
+            ..crate::proto::HloModuleProto::default()
+        };
+        let mut cmp_prog = CompiledProgram::compile("hlo", &cmp_proto.encode_to_vec(), b"")?;
+        cmp_prog.instruction_bundles = vec![
+            TpuInstructionBundle {
+                pc_offset: 0,
+                opcode: TpuOpCode::And,
+                sync_flag_id: 0,
+                operand_slots: vec![0, 0],
+                output_slot: 1,
+                attrs: InstructionAttrs::default(),
+            },
+            TpuInstructionBundle {
+                pc_offset: 1,
+                opcode: TpuOpCode::CompareEq,
+                sync_flag_id: 0,
+                operand_slots: vec![0, 0],
+                output_slot: 2,
+                attrs: InstructionAttrs::default(),
+            },
+        ];
+        cmp_prog.pass_hlo_verification_and_shape_inference();
+        assert_eq!(
+            cmp_prog.instruction_bundles[1]
+                .attrs
+                .output_shape
+                .as_ref()
+                .map(|s| s.element_type),
+            Some(ElementType::Pred)
+        );
+
+        let _ = passes::ParsedShardingSpec::from_str_with_partitions("{devices=[2,2]<=[4", 4);
+        let _ =
+            passes::ParsedShardingSpec::from_str_with_partitions("{devices=[2,2]<=[2,2]T(1,0", 4);
+        let _ = passes::ParsedShardingSpec::from_str_with_partitions("{devices=[2,2]<=[0]T()}", 4);
+        let custom_spec = passes::ParsedShardingSpec {
+            is_replicated: false,
+            tile_factors: vec![2, 2],
+            device_assignment: vec![0],
+            replicate_on_last_tile_dim: false,
+            canonical_key: String::from("k"),
+        };
+        assert_eq!(
+            custom_spec.to_op_sharding_proto().tile_assignment_devices,
+            vec![0, 1, 2, 3]
+        );
+
+        // Cover DotGeneral both-replicated -> {replicated}, 2x2 -> [2,2], and unmappedDot operands
+        let dot_variations_mlir = br#"module @dv {
+          sdy.mesh @m = <["x"=2, "y"=2]>
+          func.func @main(
+            %a: tensor<4x4xf32> {mhlo.sharding = "{replicated}"},
+            %b: tensor<4x4xf32> {mhlo.sharding = "{devices=[1,2,2]<=[4] last_tile_dim_replicate}"}
+          ) -> (tensor<4x4xf32>, tensor<4x4xf32>) {
+            %c = stablehlo.constant dense<1.0> : tensor<4x4xf32>
+            %d_rep = "stablehlo.dot_general"(%a, %a) {dot_dimension_numbers = #stablehlo.dot<lhs_contracting_dimensions = [1], rhs_contracting_dimensions = [0]>} : (tensor<4x4xf32>, tensor<4x4xf32>) -> tensor<4x4xf32>
+            %d_c = "stablehlo.dot_general"(%c, %b) {dot_dimension_numbers = #stablehlo.dot<lhs_contracting_dimensions = [1], rhs_contracting_dimensions = [0]>} : (tensor<4x4xf32>, tensor<4x4xf32>) -> tensor<4x4xf32>
+            %d_full = "stablehlo.dot_general"(%b, %b) {dot_dimension_numbers = #stablehlo.dot<lhs_contracting_dimensions = [0], rhs_contracting_dimensions = [0]>} : (tensor<4x4xf32>, tensor<4x4xf32>) -> tensor<4x4xf32>
+            return %d_rep, %d_full : tensor<4x4xf32>, tensor<4x4xf32>
+          }
+        }"#;
+        let dv_prog = CompiledProgram::compile("mlir", dot_variations_mlir, b"")?;
+        assert_eq!(dv_prog.output_shapes[0].dims, vec![4, 4]);
+        assert_eq!(dv_prog.output_shapes[1].dims, vec![2, 2]);
+        let r1d_rep_mlir = br#"module @r1r {
+          sdy.mesh @m = <["x"=4]>
+          func.func @main(%x: tensor<4x4xf32> {mhlo.sharding = "{replicated}"}) -> tensor<8xf32> {
+            %c = stablehlo.constant dense<1.0> : tensor<8xf32>
+            return %c : tensor<8xf32>
+          }
+        }"#;
+        assert_eq!(
+            CompiledProgram::compile("mlir", r1d_rep_mlir, b"")?.output_shapes[0].dims,
+            vec![8]
+        );
+
+        let min_prog = CompiledProgram::compile("hlo", &min_proto.encode_to_vec(), b"")?;
+        assert_eq!(min_prog.parameter_shapes.len(), 1);
+
+        // 5. compiler.rs sharding attr edge cases (non-sharding attr, empty sharding, result-only sharding)
+        //    + passes.rs zero-operand output_slot (shape-match & {replicated} fallback)
+        //    + parser.rs overwrite scatter & select-in-reduce
+        let res_only_sh_mlir = br#"module @ro {
+          sdy.mesh @m = <["x"=4]>
+          func.func @main(%x: tensor<4x2xf32> {jax.arg_info = "x", mhlo.sharding = ""}) -> (tensor<4x2xf32> {mhlo.sharding = "{devices=[4,1]<=[4]}"}) {
+            %c = stablehlo.constant dense<1.0> : tensor<4x2xf32>
+            return %c : tensor<4x2xf32>
+          }
+        }"#;
+        let ro_prog = CompiledProgram::compile("mlir", res_only_sh_mlir, b"")?;
+        assert_eq!(ro_prog.output_shapes[0].dims, vec![1, 2]);
+
+        let c_match_mlir = br#"module @cm {
+          sdy.mesh @m = <["x"=4]>
+          func.func @main(%x: tensor<4x2xf32> {mhlo.sharding = "{devices=[4,1]<=[4]}"}) -> (tensor<4x2xf32>, tensor<2x2xf32>) {
+            %c1 = stablehlo.constant dense<1.0> : tensor<4x2xf32>
+            %c2 = stablehlo.constant dense<2.0> : tensor<2x2xf32>
+            return %c1, %c2 : tensor<4x2xf32>, tensor<2x2xf32>
+          }
+        }"#;
+        let const_match_prog = CompiledProgram::compile("mlir", c_match_mlir, b"")?;
+        assert_eq!(const_match_prog.output_shapes[0].dims, vec![1, 2]);
+        assert_eq!(const_match_prog.output_shapes[1].dims, vec![2, 2]);
+
+        let scatter_ow_mlir = br#"module @sow {
+          func.func @main(%base: tensor<4xf32>, %idx: tensor<2x1xi32>, %upd: tensor<2xf32>) -> tensor<4xf32> {
+            %0 = "stablehlo.scatter"(%base, %idx, %upd) ({
+            ^bb0(%a: tensor<f32>, %b: tensor<f32>):
+              stablehlo.return %b : tensor<f32>
+            }) {scatter_dimension_numbers = #stablehlo.scatter<inserted_window_dims = [0], scatter_dims_to_operand_dims = [0], index_vector_dim = 1>} : (tensor<4xf32>, tensor<2x1xi32>, tensor<2xf32>) -> tensor<4xf32>
+            %c0 = stablehlo.constant dense<0.0> : tensor<f32>
+            %1 = "stablehlo.reduce"(%0, %c0) ({
+            ^bb0(%x: tensor<f32>, %y: tensor<f32>):
+              %gt = stablehlo.compare GT, %x, %y : (tensor<f32>, tensor<f32>) -> tensor<i1>
+              %sel = stablehlo.select %gt, %x, %y : (tensor<i1>, tensor<f32>, tensor<f32>) -> tensor<f32>
+              stablehlo.return %sel : tensor<f32>
+            }) {dimensions = array<i64: 0>} : (tensor<4xf32>, tensor<f32>) -> tensor<f32>
+            return %0 : tensor<4xf32>
+          }
+        }"#;
+        let sow_prog = CompiledProgram::compile("mlir", scatter_ow_mlir, b"")?;
+        assert!(
+            sow_prog
+                .instruction_bundles
+                .iter()
+                .any(|b| b.attrs.scatter_overwrite)
+        );
+
+        let rep_lhs_sharded_rhs_mlir = br#"module @rhs_sh {
+          sdy.mesh @m = <["y"=4]>
+          func.func @main(
+            %a: tensor<4x8xf32> {mhlo.sharding = "{replicated}"},
+            %b: tensor<8x16xf32> {mhlo.sharding = "{devices=[1,4]<=[4]}"}
+          ) -> tensor<4x16xf32> {
+            %0 = "stablehlo.dot_general"(%a, %b) {dot_dimension_numbers = #stablehlo.dot<lhs_contracting_dimensions = [1], rhs_contracting_dimensions = [0]>} : (tensor<4x8xf32>, tensor<8x16xf32>) -> tensor<4x16xf32>
+            return %0 : tensor<4x16xf32>
+          }
+        }"#;
+        let mut rhs_sh_prog = CompiledProgram::compile("mlir", rep_lhs_sharded_rhs_mlir, b"")?;
+        assert_eq!(rhs_sh_prog.output_shapes[0].dims, vec![4, 4]);
+        rhs_sh_prog.instruction_bundles.push(TpuInstructionBundle {
+            pc_offset: 99,
+            opcode: TpuOpCode::DotGeneralF32,
+            sync_flag_id: 0,
+            operand_slots: vec![0, 999],
+            output_slot: 1000,
+            attrs: InstructionAttrs::default(),
+        });
+        rhs_sh_prog.instruction_bundles.push(TpuInstructionBundle {
+            pc_offset: 100,
+            opcode: TpuOpCode::DotGeneralF32,
+            sync_flag_id: 0,
+            operand_slots: vec![998, 0],
+            output_slot: 1001,
+            attrs: InstructionAttrs::default(),
+        });
+        rhs_sh_prog.instruction_bundles.push(TpuInstructionBundle {
+            pc_offset: 101,
+            opcode: TpuOpCode::And,
+            sync_flag_id: 0,
+            operand_slots: vec![0],
+            output_slot: 1002,
+            attrs: InstructionAttrs {
+                reduce_dims: vec![1],
+                ..InstructionAttrs::default()
+            },
+        });
+        rhs_sh_prog.instruction_bundles.push(TpuInstructionBundle {
+            pc_offset: 102,
+            opcode: TpuOpCode::Or,
+            sync_flag_id: 0,
+            operand_slots: vec![0],
+            output_slot: 1003,
+            attrs: InstructionAttrs {
+                reduce_dims: vec![0],
+                ..InstructionAttrs::default()
+            },
+        });
+        rhs_sh_prog.instruction_bundles.push(TpuInstructionBundle {
+            pc_offset: 103,
+            opcode: TpuOpCode::Identity,
+            sync_flag_id: 0,
+            operand_slots: vec![0],
+            output_slot: 1004,
+            attrs: InstructionAttrs {
+                custom_call_target: String::from("SPMDShardToFullShape"),
+                sharding_spec: String::new(),
+                ..InstructionAttrs::default()
+            },
+        });
+        rhs_sh_prog.num_partitions = 4;
+        rhs_sh_prog.propagate_explicit_gspmd_shardings();
+        rhs_sh_prog.run_all_passes();
+        Ok(())
     }
 }

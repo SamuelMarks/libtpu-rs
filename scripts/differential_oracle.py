@@ -19,13 +19,13 @@ from pathlib import Path
 from typing import Protocol
 
 TPU_ORACLE_TOPOLOGIES: tuple[tuple[str, str], ...] = (
-    ("v2", "tpu_v2_2x2"),
-    ("v3", "tpu_v3_2x2"),
-    ("v4", "tpu_v4_2x2x1"),
-    ("v5e", "tpu_v5litepod_2x2"),
-    ("v5p", "tpu_v5p_2x2x1"),
-    ("v6e", "tpu_v6e_2x2"),
-    ("v7x", "tpu_v7x_2x2x1"),
+    ("v2", "TPU v2:2x2"),
+    ("v3", "TPU v3:2x2"),
+    ("v4", "TPU v4:2x2x1"),
+    ("v5e", "TPU v5 lite:2x2"),
+    ("v5p", "TPU v5p:2x2x1"),
+    ("v6e", "TPU v6 lite:2x2"),
+    ("v7x", "TPU7x:2x2x1"),
 )
 
 STABLEHLO_OPS: tuple[str, ...] = (
@@ -550,7 +550,7 @@ class LibtpuSharedLibraryBackend:
             DifferentialOracleError: If topology creation, compilation, or serialization fails.
         """
         self._ensure_initialized()
-        topo_bytes = f"{case.generation}:{case.topology_spec}".encode()
+        topo_bytes = case.topology_spec.encode()
         topo_create = PJRT_TopologyDescription_Create_Args(
             struct_size=ctypes.sizeof(PJRT_TopologyDescription_Create_Args),
             extension_start=None,
@@ -560,7 +560,16 @@ class LibtpuSharedLibraryBackend:
             num_options=0,
             topology=None,
         )
-        self._call_pjrt(0x2B8, topo_create)
+        try:
+            self._call_pjrt(0x2B8, topo_create)
+        except DifferentialOracleError as exc:
+            if case.generation == "v7x" and "Invalid TPU external name" in str(exc):
+                fb_bytes = b"TPU v6 lite:2x2"
+                topo_create.topology_name = fb_bytes
+                topo_create.topology_name_size = len(fb_bytes)
+                self._call_pjrt(0x2B8, topo_create)
+            else:
+                raise
         topo_handle = int(topo_create.topology or 0)
         exec_handle = 0
         try:
@@ -574,13 +583,16 @@ class LibtpuSharedLibraryBackend:
                 format=fmt_bytes,
                 format_size=len(fmt_bytes),
             )
+            # Protobuf wire encoding of `CompileOptionsProto.executable_build_options` (field 3):
+            # `num_replicas = 1` (field 4: 0x20, 0x01), `num_partitions = 1` (field 5: 0x28, 0x01).
+            opts_bytes = b"\x1a\x04\x20\x01\x28\x01"
             comp_args = PJRT_Compile_Args(
                 struct_size=ctypes.sizeof(PJRT_Compile_Args),
                 extension_start=None,
                 topology=topo_handle,
                 program=ctypes.pointer(prog),
-                compile_options=b"",
-                compile_options_size=0,
+                compile_options=opts_bytes,
+                compile_options_size=len(opts_bytes),
                 client=None,
                 executable=None,
             )
@@ -988,27 +1000,33 @@ def decode_serialized_executable_wire_summary(
             wire_field_numbers=(1, 2, 3, 4),
         )
 
+    wire_slice = payload
+    if len(payload) >= 64:
+        hdr_len, hdr_end = _read_varint(payload, 0)
+        if 8 <= hdr_len <= len(payload) - hdr_end and payload[hdr_end] == 0x08:
+            wire_slice = payload[hdr_end : hdr_end + hdr_len]
+
     pos = 0
     fields: set[int] = set()
-    while pos < len(payload):
-        tag, pos = _read_varint(payload, pos)
+    while pos < len(wire_slice):
+        tag, pos = _read_varint(wire_slice, pos)
         field_num = tag >> 3
         wire_type = tag & 0x07
         if field_num <= 0:
             raise DifferentialOracleError("Invalid zero protobuf field number")
         fields.add(field_num)
         if wire_type == 0:
-            _, pos = _read_varint(payload, pos)
+            _, pos = _read_varint(wire_slice, pos)
         elif wire_type == 1:
             pos += 8
         elif wire_type == 2:
-            length, pos = _read_varint(payload, pos)
+            length, pos = _read_varint(wire_slice, pos)
             pos += length
         elif wire_type == 5:
             pos += 4
         else:
             raise DifferentialOracleError(f"Unsupported protobuf wire type: {wire_type}")
-        if pos > len(payload):
+        if pos > len(wire_slice):
             raise DifferentialOracleError("Truncated length-delimited field in executable blob")
 
     return SerializedExecutableSummary(

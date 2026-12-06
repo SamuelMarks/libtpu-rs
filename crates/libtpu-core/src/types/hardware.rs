@@ -188,7 +188,12 @@ impl TpuGeneration {
     ///
     /// Returns [`LibTpuError::InvalidArgument`] if the generation string is unrecognized.
     pub fn from_name(name: &str) -> LibTpuResult<Self> {
-        let lower = name.trim().to_ascii_lowercase();
+        let lower = name
+            .trim()
+            .to_ascii_lowercase()
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join("_");
         let normalized = if let Some((prefix, suffix)) = lower.rsplit_once('-') {
             if !suffix.is_empty() && suffix.chars().all(|c| c.is_ascii_digit()) {
                 prefix
@@ -221,12 +226,12 @@ impl TpuGeneration {
             "v2" | "tpu_v2" | "jellyfish" => Ok(Self::V2),
             "v3" | "tpu_v3" | "dragonfish" => Ok(Self::V3),
             "v4" | "tpu_v4" | "pufferfish" => Ok(Self::V4),
-            "v4lite" | "tpu_v4lite" | "pufferfish_lite" => Ok(Self::V4Lite),
-            "v5e" | "v5lite" | "v5litepod" | "tpu_v5e" | "tpu_v5lite" | "viperfish_lite" => {
-                Ok(Self::V5e)
-            }
+            "v4lite" | "tpu_v4lite" | "tpu_v4_lite" | "pufferfish_lite" => Ok(Self::V4Lite),
+            "v5e" | "v5lite" | "v5litepod" | "tpu_v5e" | "tpu_v5lite" | "tpu_v5_lite"
+            | "viperfish_lite" => Ok(Self::V5e),
             "v5p" | "tpu_v5p" | "viperfish" => Ok(Self::V5p),
-            "v6e" | "v6lite" | "v6litepod" | "tpu_v6e" | "trillium" | "ghostfish" => Ok(Self::V6e),
+            "v6e" | "v6lite" | "v6litepod" | "tpu_v6e" | "tpu_v6lite" | "tpu_v6_lite"
+            | "trillium" | "ghostfish" => Ok(Self::V6e),
             "v7" | "v7x" | "tpu7x" | "tpu_v7x" | "ironwood" => Ok(Self::V7x),
             _ => Err(LibTpuError::InvalidArgument {
                 parameter: "generation",
@@ -286,8 +291,8 @@ impl TpuGeneration {
     pub const fn pcie_device_id(self) -> u16 {
         match self {
             Self::V2 | Self::V3 => 0x0027,
-            Self::V4 => 0x0056,
-            Self::V4Lite => 0x005e,
+            Self::V4 => 0x005e,
+            Self::V4Lite => 0x0056,
             Self::V5e => 0x0063,
             Self::V5p => 0x0062,
             Self::V6e => 0x006f,
@@ -478,6 +483,21 @@ impl TpuGeneration {
         self.smem_capacity_bytes()
     }
 
+    /// Returns the canonical lowercase architecture token (`"v2"` .. `"v7x"`), round-tripping with [`Self::from_name`].
+    #[must_use]
+    pub const fn short_name(self) -> &'static str {
+        match self {
+            Self::V2 => "v2",
+            Self::V3 => "v3",
+            Self::V4 => "v4",
+            Self::V4Lite => "v4lite",
+            Self::V5e => "v5e",
+            Self::V5p => "v5p",
+            Self::V6e => "v6e",
+            Self::V7x => "v7x",
+        }
+    }
+
     /// Returns the default primary 2D minor-to-major tile shape `(second_minor, most_minor)` for this TPU generation.
     #[must_use]
     pub const fn default_minor_to_major_tile(self) -> TileShape {
@@ -583,7 +603,7 @@ mod tests {
                 1,
                 4,
                 128,
-                0x0056,
+                0x005e,
                 32,
                 1,
                 128,
@@ -598,7 +618,7 @@ mod tests {
                 1,
                 0,
                 128,
-                0x005e,
+                0x0056,
                 16,
                 1,
                 128,

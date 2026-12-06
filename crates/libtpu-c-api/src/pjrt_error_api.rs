@@ -661,6 +661,12 @@ mod tests {
             drop(Box::from_raw(PJRT_Plugin_Attributes(
                 ptr::addr_of_mut!(plug_attr_args).cast(),
             )));
+            plug_attr_args.struct_size = 24;
+            assert!(PJRT_Plugin_Attributes(ptr::addr_of_mut!(plug_attr_args).cast()).is_null());
+            assert_eq!(plug_attr_args.num_attributes, 3);
+            assert!(!plug_attr_args.attributes.is_null());
+            plug_attr_args.attributes = ptr::null();
+            plug_attr_args.num_attributes = 0;
             plug_attr_args.struct_size = size_of::<PJRT_Plugin_Attributes_Args>();
             assert!(PJRT_Plugin_Attributes(ptr::addr_of_mut!(plug_attr_args).cast()).is_null());
             assert_eq!(plug_attr_args.num_attributes, 3);

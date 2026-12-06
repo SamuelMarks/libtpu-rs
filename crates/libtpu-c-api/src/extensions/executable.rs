@@ -113,14 +113,21 @@ fn parse_abi_version_tag(version_bytes: &[u8]) -> (u32, u32, u32, TpuGeneration)
     (major, minor, patch, parsed_gen)
 }
 
-/// Extracts [`TpuGeneration`] from a compiled [`crate::pjrt_types::PJRT_Executable`].
+/// Resolves the effective default [`TpuGeneration`] (including `sysfs` `0x1ae0` auto-detection).
+fn effective_default_generation() -> TpuGeneration {
+    let fallback = global_init_config().generation;
+    libtpu_core::config::effective_global_init_config().map_or(fallback, |cfg| cfg.generation)
+}
+
+/// Resolves the target [`TpuGeneration`] for a compiled [`crate::pjrt_types::PJRT_Executable`].
 ///
 /// # Arguments
 ///
 /// * `exec` - Compiled executable handle.
 fn generation_for_executable(exec: &crate::pjrt_types::PJRT_Executable) -> TpuGeneration {
+    let fallback = effective_default_generation();
     TpuGeneration::from_name(&exec.inner.program.mosaic_metadata.compilation_target)
-        .unwrap_or_else(|_| global_init_config().generation)
+        .unwrap_or(fallback)
 }
 
 /// Strongly-typed handler for [`PJRT_AbiVersion_ClientRuntime`].
@@ -134,10 +141,10 @@ fn generation_for_executable(exec: &crate::pjrt_types::PJRT_Executable) -> TpuGe
 /// If `args.client` is non-null, it must point to a valid [`crate::pjrt_types::PJRT_Client`].
 unsafe fn handle_abi_version_client_runtime(args: &mut PJRT_Client_RuntimeAbiVersion_Args) {
     // SAFETY: `args.client` is null or a valid `PJRT_Client*`.
-    let generation = unsafe { args.client.as_ref() }.map_or_else(
-        || global_init_config().generation,
-        |c| c.inner.topology.spec.generation,
-    );
+    let generation = unsafe { args.client.as_ref() }
+        .map_or_else(effective_default_generation, |c| {
+            c.inner.topology.spec.generation
+        });
     let major = u32::try_from(crate::pjrt_types::PJRT_API_MAJOR).unwrap_or(0);
     let minor = u32::try_from(crate::pjrt_types::PJRT_API_MINOR).unwrap_or(117);
     let patch = 1_u32;
@@ -164,10 +171,8 @@ unsafe fn handle_abi_version_client_runtime(args: &mut PJRT_Client_RuntimeAbiVer
 /// If `args.executable` is non-null, it must point to a valid [`crate::pjrt_types::PJRT_Executable`].
 unsafe fn handle_abi_version_executable_get(args: &mut PJRT_Executable_GetAbiVersion_Args) {
     // SAFETY: `args.executable` is null or a valid `PJRT_Executable*`.
-    let generation = unsafe { args.executable.as_ref() }.map_or_else(
-        || global_init_config().generation,
-        generation_for_executable,
-    );
+    let generation = unsafe { args.executable.as_ref() }
+        .map_or_else(effective_default_generation, generation_for_executable);
     let major = u32::try_from(crate::pjrt_types::PJRT_API_MAJOR).unwrap_or(0);
     let minor = u32::try_from(crate::pjrt_types::PJRT_API_MINOR).unwrap_or(117);
     let patch = 1_u32;

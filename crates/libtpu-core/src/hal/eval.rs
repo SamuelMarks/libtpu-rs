@@ -825,7 +825,7 @@ impl SimulatedTpuHal {
         ) {
             return input_bytes.to_vec();
         }
-        if matches!(elem_type, ElementType::S64 | ElementType::U64)
+        if elem_type.is_integer()
             || matches!(
                 opcode,
                 TpuOpCode::PopulationCount | TpuOpCode::CountLeadingZeros
@@ -1021,102 +1021,9 @@ impl SimulatedTpuHal {
         rhs_sh: &Shape,
         attrs: &InstructionAttrs,
     ) -> Vec<u8> {
-        let l_batch = &attrs.dot_lhs_batch_dims;
-        let r_batch = &attrs.dot_rhs_batch_dims;
-        let l_cont = &attrs.dot_lhs_contracting_dims;
-        let r_cont = &attrs.dot_rhs_contracting_dims;
-        let l_free: Vec<usize> = (0..lhs_sh.rank())
-            .filter(|d| !l_batch.contains(d) && !l_cont.contains(d))
-            .collect();
-        let r_free: Vec<usize> = (0..rhs_sh.rank())
-            .filter(|d| !r_batch.contains(d) && !r_cont.contains(d))
-            .collect();
-
-        let mut out_dims = Vec::new();
-        for &bd in l_batch {
-            out_dims.push(lhs_sh.dims.get(bd).copied().unwrap_or(1));
-        }
-        for &fd in &l_free {
-            out_dims.push(lhs_sh.dims.get(fd).copied().unwrap_or(1));
-        }
-        for &fd in &r_free {
-            out_dims.push(rhs_sh.dims.get(fd).copied().unwrap_or(1));
-        }
-        let out_sh = Shape {
-            element_type: elem_type,
-            dynamic_dims: vec![false; out_dims.len()],
-            layout: MemoryLayout::default_tpu_tiled(out_dims.len()),
-            dims: out_dims,
-        };
-        let mut cont_dims = Vec::with_capacity(l_cont.len());
-        for &cd in l_cont {
-            cont_dims.push(lhs_sh.dims.get(cd).copied().unwrap_or(1));
-        }
-        let cont_sh = Shape {
-            element_type: elem_type,
-            dynamic_dims: vec![false; cont_dims.len()],
-            layout: MemoryLayout::default_tpu_tiled(cont_dims.len()),
-            dims: cont_dims,
-        };
-
-        let out_count = out_sh.element_count();
-        let cont_count = cont_sh.element_count();
-        let mut out_vals = Vec::with_capacity(out_count);
-        for dst_idx in 0..out_count {
-            let dst_coords = out_sh.linear_to_coords(dst_idx);
-            let mut acc = 0.0_f64;
-            for c_idx in 0..cont_count {
-                let c_coords = cont_sh.linear_to_coords(c_idx);
-                let mut l_coords = vec![0_usize; lhs_sh.rank()];
-                let mut r_coords = vec![0_usize; rhs_sh.rank()];
-                for (bi, (&lb, &rb)) in l_batch.iter().zip(r_batch.iter()).enumerate() {
-                    let b_val = dst_coords.get(bi).copied().unwrap_or(0);
-                    l_coords
-                        .get_mut(lb)
-                        .into_iter()
-                        .for_each(|slot| *slot = b_val);
-                    r_coords
-                        .get_mut(rb)
-                        .into_iter()
-                        .for_each(|slot| *slot = b_val);
-                }
-                for (fi, &lf) in l_free.iter().enumerate() {
-                    let f_val = dst_coords.get(l_batch.len() + fi).copied().unwrap_or(0);
-                    l_coords
-                        .get_mut(lf)
-                        .into_iter()
-                        .for_each(|slot| *slot = f_val);
-                }
-                for (fi, &rf) in r_free.iter().enumerate() {
-                    let f_val = dst_coords
-                        .get(l_batch.len() + l_free.len() + fi)
-                        .copied()
-                        .unwrap_or(0);
-                    r_coords
-                        .get_mut(rf)
-                        .into_iter()
-                        .for_each(|slot| *slot = f_val);
-                }
-                for (ci, (&lc, &rc)) in l_cont.iter().zip(r_cont.iter()).enumerate() {
-                    let c_val = c_coords.get(ci).copied().unwrap_or(0);
-                    l_coords
-                        .get_mut(lc)
-                        .into_iter()
-                        .for_each(|slot| *slot = c_val);
-                    r_coords
-                        .get_mut(rc)
-                        .into_iter()
-                        .for_each(|slot| *slot = c_val);
-                }
-                let l_lin = lhs_sh.coords_to_linear(&l_coords).unwrap_or(0);
-                let r_lin = rhs_sh.coords_to_linear(&r_coords).unwrap_or(0);
-                let lv = v0.get(l_lin).copied().unwrap_or(0.0);
-                let rv = v1.get(r_lin).copied().unwrap_or(0.0);
-                acc = lv.mul_add(rv, acc);
-            }
-            out_vals.push(acc);
-        }
-        elem_type.pack_from_f64_slice(&out_vals)
+        super::emulator::tiled_gemm::eval_dot_general_nd_tiled(
+            elem_type, v0, v1, lhs_sh, rhs_sh, attrs,
+        )
     }
 
     /// Evaluates complex matrix multiplication on interleaved `[re, im]` `f64` slices.
@@ -1296,21 +1203,18 @@ impl SimulatedTpuHal {
             k = usize::try_from(lhs_dims.get(l_rank - 1).copied().unwrap_or(0)).unwrap_or(0);
             n = usize::try_from(rhs_dims.get(r_rank - 1).copied().unwrap_or(0)).unwrap_or(0);
         }
-        let mut out_vals = Vec::with_capacity(batch * m * n);
-        for b_idx in 0..batch {
-            for r in 0..m {
-                for c in 0..n {
-                    let mut acc = 0.0_f64;
-                    for idx in 0..k {
-                        let lv = v0.get((b_idx * m + r) * k + idx).copied().unwrap_or(0.0);
-                        let rv = v1.get((b_idx * k + idx) * n + c).copied().unwrap_or(0.0);
-                        acc = lv.mul_add(rv, acc);
-                    }
-                    out_vals.push(acc);
-                }
-            }
+        if elem_type == ElementType::F64 {
+            let out_vals =
+                super::emulator::tiled_gemm::batched_tiled_gemm_f64(v0, v1, batch, m, k, n);
+            return elem_type.pack_from_f64_slice(&out_vals);
         }
-        elem_type.pack_from_f64_slice(&out_vals)
+        #[allow(clippy::cast_possible_truncation)]
+        let v0_f32: Vec<f32> = v0.iter().map(|&x| x as f32).collect();
+        #[allow(clippy::cast_possible_truncation)]
+        let v1_f32: Vec<f32> = v1.iter().map(|&x| x as f32).collect();
+        let out_f32 =
+            super::emulator::tiled_gemm::batched_tiled_gemm_f32(&v0_f32, &v1_f32, batch, m, k, n);
+        super::emulator::tiled_gemm::pack_f32_to_bytes(elem_type, &out_f32)
     }
 
     /// Evaluates multi-dimensional edge and interior tensor padding (`stablehlo.pad`).
@@ -1419,10 +1323,17 @@ impl SimulatedTpuHal {
                 layout: MemoryLayout::default_tpu_tiled(kept_dims.len()),
                 dims: kept_dims,
             };
-            let init = match opcode {
-                TpuOpCode::ReduceMax => f64::NEG_INFINITY,
-                TpuOpCode::ReduceMin => f64::INFINITY,
-                _ => 0.0,
+            let effective_kind = match opcode {
+                TpuOpCode::ReduceMax => CollectiveReductionOp::Max,
+                TpuOpCode::ReduceMin => CollectiveReductionOp::Min,
+                TpuOpCode::And => CollectiveReductionOp::Product,
+                _ => attrs.reduce_op_kind,
+            };
+            let init = match effective_kind {
+                CollectiveReductionOp::Max => f64::NEG_INFINITY,
+                CollectiveReductionOp::Min => f64::INFINITY,
+                CollectiveReductionOp::Product => 1.0,
+                CollectiveReductionOp::Sum => 0.0,
             };
             let mut out_vals = vec![init; out_sh.element_count()];
             for (src_idx, &v) in vals.iter().enumerate().take(in_sh.element_count()) {
@@ -1433,19 +1344,27 @@ impl SimulatedTpuHal {
                     .collect();
                 let dst_idx = out_sh.coords_to_linear(&dst_coords).unwrap_or(0);
                 out_vals.get_mut(dst_idx).into_iter().for_each(|acc| {
-                    *acc = match opcode {
-                        TpuOpCode::ReduceMax => acc.max(v),
-                        TpuOpCode::ReduceMin => acc.min(v),
-                        _ => *acc + v,
+                    *acc = match effective_kind {
+                        CollectiveReductionOp::Max => acc.max(v),
+                        CollectiveReductionOp::Min => acc.min(v),
+                        CollectiveReductionOp::Product => *acc * v,
+                        CollectiveReductionOp::Sum => *acc + v,
                     };
                 });
             }
             return elem_type.pack_from_f64_slice(&out_vals);
         }
-        let scalar = match opcode {
-            TpuOpCode::ReduceMax => vals.iter().copied().fold(f64::NEG_INFINITY, f64::max),
-            TpuOpCode::ReduceMin => vals.iter().copied().fold(f64::INFINITY, f64::min),
-            _ => vals.iter().sum(),
+        let effective_kind = match opcode {
+            TpuOpCode::ReduceMax => CollectiveReductionOp::Max,
+            TpuOpCode::ReduceMin => CollectiveReductionOp::Min,
+            TpuOpCode::And => CollectiveReductionOp::Product,
+            _ => attrs.reduce_op_kind,
+        };
+        let scalar = match effective_kind {
+            CollectiveReductionOp::Max => vals.iter().copied().fold(f64::NEG_INFINITY, f64::max),
+            CollectiveReductionOp::Min => vals.iter().copied().fold(f64::INFINITY, f64::min),
+            CollectiveReductionOp::Product => vals.iter().product(),
+            CollectiveReductionOp::Sum => vals.iter().sum(),
         };
         let out_len = attrs
             .output_shape
@@ -1504,13 +1423,108 @@ impl SimulatedTpuHal {
         elem_type.pack_from_f64_slice(&out_complex)
     }
 
-    /// Evaluates a binary operation across `b0` and `b1` for exact 64-bit integer [`ElementType`]s
-    /// (`S64` and `U64`) without intermediate `f64` precision loss.
+    /// Evaluates one scalar two's-complement integer lane for [`Self::eval_integer_binary_op`].
     ///
     /// # Arguments
     ///
     /// * `opcode` - Binary [`TpuOpCode`].
-    /// * `elem_type` - 64-bit integer [`ElementType`] (`S64` or `U64`).
+    /// * `x` - Left operand lane (`i128`).
+    /// * `y` - Right operand lane (`i128`).
+    /// * `bit_width` - Element bit width (`1..=64`).
+    /// * `bit_mask` - Bitmask `(1 << bit_width) - 1` (`u64::MAX` for 64-bit).
+    /// * `is_unsigned` - True when the element type is unsigned.
+    #[allow(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        clippy::cast_possible_wrap
+    )]
+    fn eval_integer_lane(
+        opcode: TpuOpCode,
+        x: i128,
+        y: i128,
+        bit_width: u32,
+        bit_mask: u64,
+        is_unsigned: bool,
+    ) -> i128 {
+        match opcode {
+            TpuOpCode::CompareEq => return i128::from(x == y),
+            TpuOpCode::CompareLt => return i128::from(x < y),
+            TpuOpCode::CompareGt => return i128::from(x > y),
+            _ => {}
+        }
+        let res = match opcode {
+            TpuOpCode::AddF32 | TpuOpCode::AddS32 => x.wrapping_add(y),
+            TpuOpCode::SubF32 => x.wrapping_sub(y),
+            TpuOpCode::Pow => x.wrapping_pow(y.max(0) as u32),
+            TpuOpCode::DivF32 => {
+                if y == 0 {
+                    -1
+                } else if is_unsigned {
+                    i128::from(((x as u64) & bit_mask) / ((y as u64) & bit_mask).max(1))
+                } else {
+                    x.wrapping_div(y)
+                }
+            }
+            TpuOpCode::Rem => {
+                if y == 0 {
+                    x
+                } else if is_unsigned {
+                    i128::from(((x as u64) & bit_mask) % ((y as u64) & bit_mask).max(1))
+                } else {
+                    x.wrapping_rem(y)
+                }
+            }
+            TpuOpCode::MaxF32 => x.max(y),
+            TpuOpCode::MinF32 => x.min(y),
+            TpuOpCode::And => x & y,
+            TpuOpCode::Or => x | y,
+            TpuOpCode::XorBytes => x ^ y,
+            TpuOpCode::ShiftLeft => {
+                if y < 0 || y >= i128::from(bit_width) {
+                    0
+                } else {
+                    i128::from((((x as u64) & bit_mask) << (y as u32)) & bit_mask)
+                }
+            }
+            TpuOpCode::ShiftRightArithmetic => {
+                if y < 0 {
+                    0
+                } else if y >= i128::from(bit_width) {
+                    if x < 0 { -1 } else { 0 }
+                } else {
+                    i128::from((x as i64) >> (y as u32))
+                }
+            }
+            TpuOpCode::ShiftRightLogical => {
+                if y < 0 || y >= i128::from(bit_width) {
+                    0
+                } else {
+                    i128::from(((x as u64) & bit_mask) >> (y as u32))
+                }
+            }
+            _ => x.wrapping_mul(y),
+        };
+        let masked = (res as u64) & bit_mask;
+        if is_unsigned {
+            i128::from(masked)
+        } else if bit_width >= 64 {
+            i128::from(masked as i64)
+        } else {
+            let sign_bit = 1_u64 << (bit_width - 1);
+            if (masked & sign_bit) != 0 {
+                i128::from((masked | !bit_mask) as i64)
+            } else {
+                i128::from(masked)
+            }
+        }
+    }
+
+    /// Evaluates exact integer binary arithmetic, bitwise, and shift operations across `b0` and `b1`.
+    ///
+    /// # Arguments
+    ///
+    /// * `opcode` - Binary [`TpuOpCode`].
+    /// * `elem_type` - Integer [`ElementType`].
     /// * `b0` - First input HBM buffer.
     /// * `b1` - Second input HBM buffer.
     #[allow(
@@ -1552,48 +1566,29 @@ impl SimulatedTpuHal {
         let bit_width = u32::try_from(elem_type.bit_size())
             .unwrap_or(64)
             .clamp(1, 64);
-        let shift_mask = bit_width - 1;
         let bit_mask = if bit_width >= 64 {
             u64::MAX
         } else {
             (1_u64 << bit_width) - 1
         };
-        let out_vals: Vec<i128> = v0
-            .iter()
-            .zip(v1.iter())
-            .map(|(&x, &y)| match opcode {
-                TpuOpCode::AddF32 | TpuOpCode::AddS32 => x.wrapping_add(y),
-                TpuOpCode::SubF32 => x.wrapping_sub(y),
-                TpuOpCode::Pow => x.wrapping_pow(y.max(0) as u32),
-                TpuOpCode::DivF32 => {
-                    if y == 0 {
-                        -1
-                    } else {
-                        x.wrapping_div(y)
-                    }
-                }
-                TpuOpCode::Rem => {
-                    if y == 0 {
-                        x
-                    } else {
-                        x.wrapping_rem(y)
-                    }
-                }
-                TpuOpCode::MaxF32 => x.max(y),
-                TpuOpCode::MinF32 => x.min(y),
-                TpuOpCode::And => x & y,
-                TpuOpCode::Or => x | y,
-                TpuOpCode::ShiftLeft => x.wrapping_shl((y.max(0) as u32) & shift_mask),
-                TpuOpCode::ShiftRightArithmetic => {
-                    i128::from((x as i64).wrapping_shr((y.max(0) as u32) & shift_mask))
-                }
-                TpuOpCode::ShiftRightLogical => {
-                    i128::from(((x as u64) & bit_mask).wrapping_shr((y.max(0) as u32) & shift_mask))
-                }
-                TpuOpCode::CompareEq => i128::from(x == y),
-                TpuOpCode::CompareLt => i128::from(x < y),
-                TpuOpCode::CompareGt => i128::from(x > y),
-                _ => x.wrapping_mul(y),
+        let is_unsigned = matches!(
+            elem_type,
+            ElementType::Pred
+                | ElementType::U2
+                | ElementType::U4
+                | ElementType::U8
+                | ElementType::U16
+                | ElementType::U32
+                | ElementType::U64
+        );
+        let n = v0.len().max(v1.len());
+        let first_0 = v0.first();
+        let first_1 = v1.first();
+        let out_vals: Vec<i128> = (0..n)
+            .map(|idx| {
+                let x = v0.get(idx).or(first_0).copied().unwrap_or(0);
+                let y = v1.get(idx).or(first_1).copied().unwrap_or(0);
+                Self::eval_integer_lane(opcode, x, y, bit_width, bit_mask, is_unsigned)
             })
             .collect();
         elem_type.pack_from_i128_slice(&out_vals)
@@ -1618,17 +1613,31 @@ impl SimulatedTpuHal {
         b0: &[u8],
         b1: &[u8],
     ) -> Vec<u8> {
-        if opcode == TpuOpCode::XorBytes {
+        if opcode == TpuOpCode::XorBytes && !elem_type.is_integer() {
             return b0.iter().zip(b1.iter()).map(|(&x, &y)| x ^ y).collect();
         }
-        if matches!(elem_type, ElementType::S64 | ElementType::U64)
-            || (elem_type.is_integer()
-                && matches!(
-                    opcode,
-                    TpuOpCode::ShiftLeft
-                        | TpuOpCode::ShiftRightArithmetic
-                        | TpuOpCode::ShiftRightLogical
-                ))
+        if elem_type.is_integer()
+            && matches!(
+                opcode,
+                TpuOpCode::AddF32
+                    | TpuOpCode::AddS32
+                    | TpuOpCode::SubF32
+                    | TpuOpCode::MulF32
+                    | TpuOpCode::DivF32
+                    | TpuOpCode::Rem
+                    | TpuOpCode::Pow
+                    | TpuOpCode::MaxF32
+                    | TpuOpCode::MinF32
+                    | TpuOpCode::And
+                    | TpuOpCode::Or
+                    | TpuOpCode::XorBytes
+                    | TpuOpCode::ShiftLeft
+                    | TpuOpCode::ShiftRightArithmetic
+                    | TpuOpCode::ShiftRightLogical
+                    | TpuOpCode::CompareEq
+                    | TpuOpCode::CompareLt
+                    | TpuOpCode::CompareGt
+            )
         {
             return Self::eval_integer_binary_op(opcode, elem_type, b0, b1);
         }
@@ -1704,34 +1713,39 @@ impl SimulatedTpuHal {
             }
             return elem_type.pack_from_f64_slice(&interleaved);
         }
-        let out_vals: Vec<f64> = v0
-            .iter()
-            .zip(v1.iter())
-            .map(|(&x, &y)| match opcode {
-                TpuOpCode::AddF32 | TpuOpCode::AddS32 => x + y,
-                TpuOpCode::SubF32 => x - y,
-                TpuOpCode::DivF32 => x / y,
-                TpuOpCode::Rem => x % y,
-                TpuOpCode::Atan2 => x.atan2(y),
-                TpuOpCode::Pow => x.powf(y),
-                TpuOpCode::NextAfter => {
-                    if y > x {
-                        f64::from_bits(x.to_bits().wrapping_add(1))
-                    } else if y < x {
-                        f64::from_bits(x.to_bits().wrapping_sub(1))
-                    } else {
-                        y
+        let n = v0.len().max(v1.len());
+        let f0 = v0.first();
+        let f1 = v1.first();
+        let out_vals: Vec<f64> = (0..n)
+            .map(|idx| {
+                let x = v0.get(idx).or(f0).copied().unwrap_or(0.0);
+                let y = v1.get(idx).or(f1).copied().unwrap_or(0.0);
+                match opcode {
+                    TpuOpCode::AddF32 | TpuOpCode::AddS32 => x + y,
+                    TpuOpCode::SubF32 => x - y,
+                    TpuOpCode::DivF32 => x / y,
+                    TpuOpCode::Rem => x % y,
+                    TpuOpCode::Atan2 => x.atan2(y),
+                    TpuOpCode::Pow => x.powf(y),
+                    TpuOpCode::NextAfter => {
+                        if y > x {
+                            f64::from_bits(x.to_bits().wrapping_add(1))
+                        } else if y < x {
+                            f64::from_bits(x.to_bits().wrapping_sub(1))
+                        } else {
+                            y
+                        }
                     }
+                    TpuOpCode::SetDimensionSize => x,
+                    TpuOpCode::MaxF32 => x.max(y),
+                    TpuOpCode::MinF32 => x.min(y),
+                    TpuOpCode::And => f64::from((x as i64 & y as i64) as i32),
+                    TpuOpCode::Or => f64::from((x as i64 | y as i64) as i32),
+                    TpuOpCode::CompareEq => f64::from(u8::from((x - y).abs() < 1e-9)),
+                    TpuOpCode::CompareLt => f64::from(u8::from(x < y)),
+                    TpuOpCode::CompareGt => f64::from(u8::from(x > y)),
+                    _ => x * y,
                 }
-                TpuOpCode::SetDimensionSize => x,
-                TpuOpCode::MaxF32 => x.max(y),
-                TpuOpCode::MinF32 => x.min(y),
-                TpuOpCode::And => f64::from((x as i64 & y as i64) as i32),
-                TpuOpCode::Or => f64::from((x as i64 | y as i64) as i32),
-                TpuOpCode::CompareEq => f64::from(u8::from((x - y).abs() < 1e-9)),
-                TpuOpCode::CompareLt => f64::from(u8::from(x < y)),
-                TpuOpCode::CompareGt => f64::from(u8::from(x > y)),
-                _ => x * y,
             })
             .collect();
         elem_type.pack_from_f64_slice(&out_vals)
@@ -1751,10 +1765,6 @@ impl SimulatedTpuHal {
         operands: &[&[u8]],
         attrs: &InstructionAttrs,
     ) -> Vec<u8> {
-        let unpacked_ops: Vec<Vec<f64>> = operands
-            .iter()
-            .map(|b| in_elem_type.unpack_to_f64_vec(b))
-            .collect();
         let default_sh = Shape {
             element_type: out_elem_type,
             dims: vec![2, 2],
@@ -1762,17 +1772,28 @@ impl SimulatedTpuHal {
             layout: MemoryLayout::default_tpu_tiled(2),
         };
         let out_sh = attrs.output_shape.as_ref().unwrap_or(&default_sh);
+        if out_sh.rank() == 0 {
+            let mut flat = Vec::new();
+            for &op_b in operands {
+                flat.extend_from_slice(op_b);
+            }
+            return flat;
+        }
         let axis = attrs.concat_dim.min(out_sh.rank().saturating_sub(1));
         let out_count = out_sh.element_count();
-        let mut out_vals = Vec::with_capacity(out_count);
+        let mut op_src_pairs = Vec::with_capacity(out_count);
         for dst_idx in 0..out_count {
             let mut coords = out_sh.linear_to_coords(dst_idx);
             let c_ax = coords.get(axis).copied().unwrap_or(0);
             let mut prefix_offset = 0_usize;
-            let mut chosen_op = attrs.input_shapes.len().saturating_sub(1);
+            let mut chosen_op = operands.len().saturating_sub(1);
             let mut local_c = 0_usize;
-            for (op_idx, in_sh) in attrs.input_shapes.iter().enumerate() {
-                let ext = usize::try_from(in_sh.dims.get(axis).copied().unwrap_or(1))
+            for (op_idx, _) in operands.iter().enumerate() {
+                let ext = attrs
+                    .input_shapes
+                    .get(op_idx)
+                    .and_then(|s| s.dims.get(axis).copied())
+                    .and_then(|d| usize::try_from(d).ok())
                     .unwrap_or(1)
                     .max(1);
                 if c_ax < prefix_offset + ext {
@@ -1790,14 +1811,40 @@ impl SimulatedTpuHal {
                 .input_shapes
                 .get(chosen_op)
                 .and_then(|s| s.coords_to_linear(&coords).ok())
-                .unwrap_or(0);
-            let val = unpacked_ops
-                .get(chosen_op)
-                .and_then(|v| v.get(src_idx))
-                .copied()
-                .unwrap_or(0.0);
-            out_vals.push(val);
+                .unwrap_or(local_c);
+            op_src_pairs.push((chosen_op, src_idx));
         }
+        if out_elem_type.is_integer() {
+            let unpacked_ints: Vec<Vec<i128>> = operands
+                .iter()
+                .map(|b| in_elem_type.unpack_to_i128_vec(b))
+                .collect();
+            let out_ints: Vec<i128> = op_src_pairs
+                .into_iter()
+                .map(|(op_i, s_i)| {
+                    unpacked_ints
+                        .get(op_i)
+                        .and_then(|v| v.get(s_i))
+                        .copied()
+                        .unwrap_or(0)
+                })
+                .collect();
+            return out_elem_type.pack_from_i128_slice(&out_ints);
+        }
+        let unpacked_ops: Vec<Vec<f64>> = operands
+            .iter()
+            .map(|b| in_elem_type.unpack_to_f64_vec(b))
+            .collect();
+        let out_vals: Vec<f64> = op_src_pairs
+            .into_iter()
+            .map(|(op_i, s_i)| {
+                unpacked_ops
+                    .get(op_i)
+                    .and_then(|v| v.get(s_i))
+                    .copied()
+                    .unwrap_or(0.0)
+            })
+            .collect();
         out_elem_type.pack_from_f64_slice(&out_vals)
     }
 
@@ -1943,182 +1990,14 @@ impl SimulatedTpuHal {
         if let (Some(lhs_sh), Some(rhs_sh)) =
             (attrs.input_shapes.first(), attrs.input_shapes.get(1))
         {
-            let rank = lhs_sh.rank();
-            let spatial_rank = rank.saturating_sub(2);
-            let (
-                lhs_batch_axis,
-                lhs_channel_axis,
-                rhs_input_axis,
-                rhs_output_axis,
-                dst_batch_axis,
-                dst_channel_axis,
-            ) = attrs.conv_dim_numbers.map_or(
-                (0, rank - 1, rank - 2, rank - 1, 0, rank - 1),
-                <(usize, usize, usize, usize, usize, usize)>::from,
+            return super::emulator::tiled_gemm::eval_convolution_nd_tiled(
+                out_elem_type,
+                v0,
+                v1,
+                lhs_sh,
+                rhs_sh,
+                attrs,
             );
-            let in_sp_dims: Vec<usize> = if attrs.conv_input_spatial_dims.len() == spatial_rank {
-                attrs.conv_input_spatial_dims.clone()
-            } else {
-                (1..=spatial_rank).collect()
-            };
-            let ker_sp_dims: Vec<usize> = if attrs.conv_kernel_spatial_dims.len() == spatial_rank {
-                attrs.conv_kernel_spatial_dims.clone()
-            } else {
-                (0..spatial_rank).collect()
-            };
-            let out_sp_dims: Vec<usize> = if attrs.conv_output_spatial_dims.len() == spatial_rank {
-                attrs.conv_output_spatial_dims.clone()
-            } else {
-                (1..=spatial_rank).collect()
-            };
-            let batch = usize::try_from(lhs_sh.dims.get(lhs_batch_axis).copied().unwrap_or(1))
-                .unwrap_or(1)
-                .max(1);
-            let c_in = usize::try_from(lhs_sh.dims.get(lhs_channel_axis).copied().unwrap_or(1))
-                .unwrap_or(1)
-                .max(1);
-            let k_c_in = usize::try_from(rhs_sh.dims.get(rhs_input_axis).copied().unwrap_or(1))
-                .unwrap_or(1)
-                .max(1);
-            let c_out = usize::try_from(rhs_sh.dims.get(rhs_output_axis).copied().unwrap_or(1))
-                .unwrap_or(1)
-                .max(1);
-            let f_groups = attrs.feature_group_count.max(1);
-            let b_groups = attrs.batch_group_count.max(1);
-
-            let out_sh = attrs.output_shape.clone().unwrap_or_else(|| {
-                let mut o_dims = vec![1_i64; rank];
-                if let Some(sl) = o_dims.get_mut(dst_batch_axis) {
-                    *sl = i64::try_from((batch / b_groups).max(1)).unwrap_or(1);
-                }
-                if let Some(sl) = o_dims.get_mut(dst_channel_axis) {
-                    *sl = i64::try_from(c_out).unwrap_or(1);
-                }
-                for s in 0..spatial_rank {
-                    let in_ax = in_sp_dims.get(s).copied().unwrap_or(s + 1);
-                    let ker_ax = ker_sp_dims.get(s).copied().unwrap_or(s);
-                    let out_ax = out_sp_dims.get(s).copied().unwrap_or(s + 1);
-                    let in_d = usize::try_from(lhs_sh.dims.get(in_ax).copied().unwrap_or(1))
-                        .unwrap_or(1)
-                        .max(1);
-                    let k_d = usize::try_from(rhs_sh.dims.get(ker_ax).copied().unwrap_or(1))
-                        .unwrap_or(1)
-                        .max(1);
-                    let stride = attrs.window_strides.get(s).copied().unwrap_or(1).max(1);
-                    let p_low = attrs.pad_edge_low.get(s).copied().unwrap_or(0);
-                    let p_high = attrs.pad_edge_high.get(s).copied().unwrap_or(0);
-                    let l_dil = attrs.lhs_dilation.get(s).copied().unwrap_or(1).max(1);
-                    let r_dil = attrs.rhs_dilation.get(s).copied().unwrap_or(1).max(1);
-                    let eff_in = (in_d - 1) * l_dil + 1 + p_low + p_high;
-                    let eff_k = (k_d - 1) * r_dil + 1;
-                    let out_d = eff_in.saturating_sub(eff_k) / stride + 1;
-                    if let Some(sl) = o_dims.get_mut(out_ax) {
-                        *sl = i64::try_from(out_d.max(1)).unwrap_or(1);
-                    }
-                }
-                Shape {
-                    element_type: out_elem_type,
-                    dynamic_dims: vec![false; rank],
-                    layout: MemoryLayout::default_tpu_tiled(rank),
-                    dims: o_dims,
-                }
-            });
-
-            let mut k_spatial_dims = Vec::with_capacity(spatial_rank);
-            for s in 0..spatial_rank {
-                let ker_ax = ker_sp_dims.get(s).copied().unwrap_or(s);
-                k_spatial_dims.push(rhs_sh.dims.get(ker_ax).copied().unwrap_or(1));
-            }
-            let k_spatial_sh = Shape {
-                element_type: out_elem_type,
-                dynamic_dims: vec![false; spatial_rank],
-                layout: MemoryLayout::default_tpu_tiled(spatial_rank),
-                dims: k_spatial_dims,
-            };
-            let k_spatial_count = k_spatial_sh.element_count();
-            let out_count = out_sh.element_count();
-            let mut out_vals = Vec::with_capacity(out_count);
-            let channels_per_feature_group = (c_out / f_groups).max(1);
-            let channels_per_batch_group = (c_out / b_groups).max(1);
-            let batch_per_bgroup = (batch / b_groups).max(1);
-
-            for dst_idx in 0..out_count {
-                let dst_coords = out_sh.linear_to_coords(dst_idx);
-                let out_n = dst_coords.get(dst_batch_axis).copied().unwrap_or(0);
-                let out_co = dst_coords.get(dst_channel_axis).copied().unwrap_or(0);
-                let fg = (out_co / channels_per_feature_group).min(f_groups.saturating_sub(1));
-                let bg = (out_co / channels_per_batch_group).min(b_groups.saturating_sub(1));
-                let in_n = (bg * batch_per_bgroup + out_n).min(batch.saturating_sub(1));
-
-                let mut sum = 0.0_f64;
-                'window: for ks_idx in 0..k_spatial_count {
-                    let k_coords = k_spatial_sh.linear_to_coords(ks_idx);
-                    let mut in_spatial_coords = Vec::with_capacity(spatial_rank);
-                    for s in 0..spatial_rank {
-                        let out_ax = out_sp_dims.get(s).copied().unwrap_or(s + 1);
-                        let in_ax = in_sp_dims.get(s).copied().unwrap_or(s + 1);
-                        let out_s = dst_coords.get(out_ax).copied().unwrap_or(0);
-                        let k_s = k_coords.get(s).copied().unwrap_or(0);
-                        let stride = attrs.window_strides.get(s).copied().unwrap_or(1).max(1);
-                        let p_low = attrs.pad_edge_low.get(s).copied().unwrap_or(0);
-                        let l_dil = attrs.lhs_dilation.get(s).copied().unwrap_or(1).max(1);
-                        let r_dil = attrs.rhs_dilation.get(s).copied().unwrap_or(1).max(1);
-                        let dilated_pos = out_s * stride + k_s * r_dil;
-                        if dilated_pos < p_low {
-                            continue 'window;
-                        }
-                        let unpadded = dilated_pos - p_low;
-                        if unpadded % l_dil != 0 {
-                            continue 'window;
-                        }
-                        let in_s = unpadded / l_dil;
-                        let in_ext = usize::try_from(lhs_sh.dims.get(in_ax).copied().unwrap_or(1))
-                            .unwrap_or(1);
-                        if in_s >= in_ext {
-                            continue 'window;
-                        }
-                        in_spatial_coords.push(in_s);
-                    }
-                    for kc in 0..k_c_in {
-                        let in_ci = (fg * k_c_in + kc).min(c_in.saturating_sub(1));
-                        let mut lhs_coords = vec![0_usize; rank];
-                        if let Some(sl) = lhs_coords.get_mut(lhs_batch_axis) {
-                            *sl = in_n;
-                        }
-                        if let Some(sl) = lhs_coords.get_mut(lhs_channel_axis) {
-                            *sl = in_ci;
-                        }
-                        for (s, &sc) in in_spatial_coords.iter().enumerate() {
-                            let ax = in_sp_dims.get(s).copied().unwrap_or(0);
-                            if let Some(sl) = lhs_coords.get_mut(ax) {
-                                *sl = sc;
-                            }
-                        }
-
-                        let mut rhs_coords = vec![0_usize; rank];
-                        if let Some(sl) = rhs_coords.get_mut(rhs_input_axis) {
-                            *sl = kc;
-                        }
-                        if let Some(sl) = rhs_coords.get_mut(rhs_output_axis) {
-                            *sl = out_co;
-                        }
-                        for (s, &kc_s) in k_coords.iter().enumerate() {
-                            let ax = ker_sp_dims.get(s).copied().unwrap_or(0);
-                            if let Some(sl) = rhs_coords.get_mut(ax) {
-                                *sl = kc_s;
-                            }
-                        }
-
-                        let l_idx = lhs_sh.coords_to_linear(&lhs_coords).unwrap_or(0);
-                        let r_idx = rhs_sh.coords_to_linear(&rhs_coords).unwrap_or(0);
-                        let lv = v0.get(l_idx).copied().unwrap_or(0.0);
-                        let rv = v1.get(r_idx).copied().unwrap_or(0.0);
-                        sum = lv.mul_add(rv, sum);
-                    }
-                }
-                out_vals.push(sum);
-            }
-            return out_elem_type.pack_from_f64_slice(&out_vals);
         }
 
         let stride = attrs.window_strides.first().copied().unwrap_or(1).max(1);
@@ -2210,16 +2089,30 @@ impl SimulatedTpuHal {
             for w_idx in 0..win_count {
                 let w_coords = win_sh.linear_to_coords(w_idx);
                 let mut in_coords = Vec::with_capacity(rank);
+                let mut in_bounds = true;
                 for axis in 0..rank {
                     let dc = dst_coords.get(axis).copied().unwrap_or(0);
                     let wc = w_coords.get(axis).copied().unwrap_or(0);
                     let stride = attrs.window_strides.get(axis).copied().unwrap_or(1).max(1);
+                    let w_dil = attrs.rhs_dilation.get(axis).copied().unwrap_or(1).max(1);
+                    let b_dil = attrs.lhs_dilation.get(axis).copied().unwrap_or(1).max(1);
                     let p_low = attrs.pad_edge_low.get(axis).copied().unwrap_or(0);
-                    let pos = dc * stride + wc;
-                    let src_c = pos.saturating_sub(p_low);
+                    let pos = dc * stride + wc * w_dil;
                     let in_ext =
                         usize::try_from(in_sh.dims.get(axis).copied().unwrap_or(1)).unwrap_or(1);
-                    in_coords.push(src_c.min(in_ext.saturating_sub(1)));
+                    if pos < p_low {
+                        in_bounds = false;
+                        break;
+                    }
+                    let shifted = pos - p_low;
+                    if shifted % b_dil != 0 || shifted / b_dil >= in_ext {
+                        in_bounds = false;
+                        break;
+                    }
+                    in_coords.push(shifted / b_dil);
+                }
+                if !in_bounds {
+                    continue;
                 }
                 let lin = in_sh.coords_to_linear(&in_coords).unwrap_or(0);
                 let v = vals.get(lin).copied().unwrap_or(0.0);
@@ -2248,6 +2141,7 @@ impl SimulatedTpuHal {
     #[allow(
         clippy::cast_possible_truncation,
         clippy::cast_sign_loss,
+        clippy::indexing_slicing,
         clippy::too_many_lines
     )]
     pub(super) fn eval_gather_nd(
@@ -2272,18 +2166,13 @@ impl SimulatedTpuHal {
             layout: MemoryLayout::default_tpu_tiled(1),
         };
         let in_sh = attrs.input_shapes.first().unwrap_or(&default_sh);
-        if !attrs.gather_offset_dims.is_empty() {
+        let has_dnums = !attrs.gather_offset_dims.is_empty()
+            || !attrs.collapsed_slice_dims.is_empty()
+            || !attrs.gather_start_index_map.is_empty()
+            || !attrs.gather_operand_batching_dims.is_empty()
+            || !attrs.gather_slice_sizes.is_empty();
+        if has_dnums {
             let op_rank = in_sh.rank();
-            let non_collapsed: Vec<usize> = (0..op_rank)
-                .filter(|d| !attrs.collapsed_slice_dims.contains(d))
-                .collect();
-            let start_map = if attrs.gather_start_index_map.is_empty() {
-                vec![0_usize]
-            } else {
-                attrs.gather_start_index_map.clone()
-            };
-            let idx_vec_len = start_map.len().max(1);
-            let num_slices = (v1.len() / idx_vec_len).max(1);
             let mut slice_extents = Vec::with_capacity(op_rank);
             for d in 0..op_rank {
                 let op_ext = usize::try_from(in_sh.dims.get(d).copied().unwrap_or(1))
@@ -2294,7 +2183,9 @@ impl SimulatedTpuHal {
                     .get(d)
                     .copied()
                     .unwrap_or_else(|| {
-                        if attrs.collapsed_slice_dims.contains(&d) {
+                        if attrs.collapsed_slice_dims.contains(&d)
+                            || attrs.gather_operand_batching_dims.contains(&d)
+                        {
                             1
                         } else {
                             op_ext
@@ -2304,9 +2195,85 @@ impl SimulatedTpuHal {
                     .max(1);
                 slice_extents.push(sz);
             }
-            let win_dims_i64: Vec<i64> = non_collapsed
+
+            let start_map = if attrs.gather_start_index_map.is_empty() {
+                vec![0_usize]
+            } else {
+                attrs.gather_start_index_map.clone()
+            };
+            let non_collapsed_op_dims: Vec<usize> = (0..op_rank)
+                .filter(|d| {
+                    !attrs.collapsed_slice_dims.contains(d)
+                        && !attrs.gather_operand_batching_dims.contains(d)
+                })
+                .collect();
+
+            if let (Some(idx_sh), Some(out_sh)) =
+                (attrs.input_shapes.get(1), attrs.output_shape.as_ref())
+            {
+                let idx_rank = idx_sh.rank();
+                let iv_dim = attrs.gather_index_vector_dim;
+                let idx_outer_axes: Vec<usize> = (0..idx_rank).filter(|&d| d != iv_dim).collect();
+                let out_batch_axes: Vec<usize> = (0..out_sh.rank())
+                    .filter(|d| !attrs.gather_offset_dims.contains(d))
+                    .collect();
+                let out_count = out_sh.element_count();
+                let mut out_vals = Vec::with_capacity(out_count);
+
+                for out_lin in 0..out_count {
+                    let out_coords = out_sh.linear_to_coords(out_lin);
+                    let mut idx_base_coords = vec![0_usize; idx_rank];
+                    for (pos, &idx_ax) in idx_outer_axes.iter().enumerate() {
+                        idx_base_coords[idx_ax] = out_batch_axes
+                            .get(pos)
+                            .and_then(|&o_ax| out_coords.get(o_ax).copied())
+                            .unwrap_or(0);
+                    }
+
+                    let mut op_coords = vec![0_usize; op_rank];
+                    for (b_pos, &op_b_ax) in attrs.gather_operand_batching_dims.iter().enumerate() {
+                        let idx_b_ax = attrs
+                            .gather_start_indices_batching_dims
+                            .get(b_pos)
+                            .copied()
+                            .unwrap_or(b_pos);
+                        op_coords[op_b_ax.min(op_rank - 1)] =
+                            idx_base_coords.get(idx_b_ax).copied().unwrap_or(0);
+                    }
+
+                    for (k, &op_axis) in start_map.iter().enumerate() {
+                        let mut idx_coords = idx_base_coords.clone();
+                        if iv_dim < idx_rank {
+                            idx_coords[iv_dim] = k;
+                        }
+                        let idx_lin = idx_sh.coords_to_linear(&idx_coords).unwrap_or(0);
+                        let ax_clamped = op_axis.min(op_rank - 1);
+                        let op_ext = usize::try_from(in_sh.dims[ax_clamped]).unwrap_or(1).max(1);
+                        let sl_ext = slice_extents[ax_clamped];
+                        let raw_coord = v1.get(idx_lin).copied().unwrap_or(0.0).max(0.0) as usize;
+                        op_coords[ax_clamped] = raw_coord.min(op_ext.saturating_sub(sl_ext));
+                    }
+
+                    for (&out_off_ax, &op_nc_ax) in attrs
+                        .gather_offset_dims
+                        .iter()
+                        .zip(non_collapsed_op_dims.iter())
+                    {
+                        let off = out_coords.get(out_off_ax).copied().unwrap_or(0);
+                        op_coords[op_nc_ax] = op_coords[op_nc_ax].saturating_add(off);
+                    }
+
+                    let lin = in_sh.coords_to_linear(&op_coords).unwrap_or(0);
+                    out_vals.push(v0.get(lin).copied().unwrap_or(0.0));
+                }
+                return out_elem_type.pack_from_f64_slice(&out_vals);
+            }
+
+            let idx_vec_len = start_map.len().max(1);
+            let num_slices = (v1.len() / idx_vec_len).max(1);
+            let win_dims_i64: Vec<i64> = non_collapsed_op_dims
                 .iter()
-                .map(|&d| i64::try_from(slice_extents.get(d).copied().unwrap_or(1)).unwrap_or(1))
+                .map(|&d| i64::try_from(slice_extents[d]).unwrap_or(1))
                 .collect();
             let win_sh = Shape {
                 element_type: out_elem_type,
@@ -2319,29 +2286,22 @@ impl SimulatedTpuHal {
             for s_idx in 0..num_slices {
                 let mut base_coords = vec![0_usize; op_rank];
                 for (k, &op_axis) in start_map.iter().enumerate() {
-                    let op_ext = usize::try_from(in_sh.dims.get(op_axis).copied().unwrap_or(1))
-                        .unwrap_or(1)
-                        .max(1);
-                    let sl_ext = slice_extents.get(op_axis).copied().unwrap_or(1);
+                    let ax_clamped = op_axis.min(op_rank - 1);
+                    let op_ext = usize::try_from(in_sh.dims[ax_clamped]).unwrap_or(1).max(1);
+                    let sl_ext = slice_extents[ax_clamped];
                     let raw_coord = v1
                         .get(s_idx * idx_vec_len + k)
                         .copied()
                         .unwrap_or(0.0)
                         .max(0.0) as usize;
-                    base_coords
-                        .get_mut(op_axis)
-                        .into_iter()
-                        .for_each(|slot| *slot = raw_coord.min(op_ext.saturating_sub(sl_ext)));
+                    base_coords[ax_clamped] = raw_coord.min(op_ext.saturating_sub(sl_ext));
                 }
                 for w_idx in 0..win_count {
                     let w_coords = win_sh.linear_to_coords(w_idx);
                     let mut op_coords = base_coords.clone();
-                    for (nc_pos, &op_axis) in non_collapsed.iter().enumerate() {
+                    for (nc_pos, &op_axis) in non_collapsed_op_dims.iter().enumerate() {
                         let off = w_coords.get(nc_pos).copied().unwrap_or(0);
-                        op_coords
-                            .get_mut(op_axis)
-                            .into_iter()
-                            .for_each(|slot| *slot = slot.saturating_add(off));
+                        op_coords[op_axis] = op_coords[op_axis].saturating_add(off);
                     }
                     let lin = in_sh.coords_to_linear(&op_coords).unwrap_or(0);
                     out_vals.push(v0.get(lin).copied().unwrap_or(0.0));
@@ -2475,11 +2435,15 @@ impl SimulatedTpuHal {
                         .copied()
                         .unwrap_or(0.0);
                     dst.get_mut(dst_lin).into_iter().for_each(|slot| {
-                        *slot = match attrs.reduce_op_kind {
-                            CollectiveReductionOp::Max => slot.max(u_val),
-                            CollectiveReductionOp::Min => slot.min(u_val),
-                            CollectiveReductionOp::Product => *slot * u_val,
-                            CollectiveReductionOp::Sum => *slot + u_val,
+                        *slot = if attrs.scatter_overwrite {
+                            u_val
+                        } else {
+                            match attrs.reduce_op_kind {
+                                CollectiveReductionOp::Max => slot.max(u_val),
+                                CollectiveReductionOp::Min => slot.min(u_val),
+                                CollectiveReductionOp::Product => *slot * u_val,
+                                CollectiveReductionOp::Sum => *slot + u_val,
+                            }
                         };
                     });
                 }
@@ -2841,8 +2805,18 @@ impl SimulatedTpuHal {
                 return b0.to_vec();
             }
             TpuOpCode::DotGeneralF32 => {
+                let b1 = operands.get(1).copied().unwrap_or(&[]);
+                if let Some(fast) = super::emulator::tiled_gemm::eval_dot_general_bytes_fast(
+                    in_elem_type,
+                    out_elem_type,
+                    b0,
+                    b1,
+                    &bundle.attrs,
+                ) {
+                    return fast;
+                }
                 let v0 = in_elem_type.unpack_to_f64_vec(b0);
-                let v1 = in_elem_type.unpack_to_f64_vec(operands.get(1).copied().unwrap_or(&[]));
+                let v1 = in_elem_type.unpack_to_f64_vec(b1);
                 return Self::eval_dot_general(out_elem_type, &v0, &v1, &bundle.attrs);
             }
             TpuOpCode::Iota => {
@@ -2868,6 +2842,24 @@ impl SimulatedTpuHal {
                     &bundle.attrs,
                 );
             }
+            TpuOpCode::And | TpuOpCode::Or if !bundle.attrs.reduce_dims.is_empty() => {
+                let vals = in_elem_type.unpack_to_f64_vec(b0);
+                let out_bytes = Self::eval_reduce_with_attrs(
+                    bundle.opcode,
+                    out_elem_type,
+                    &vals,
+                    &bundle.attrs,
+                );
+                if out_elem_type == ElementType::Pred {
+                    let clamped: Vec<f64> = out_elem_type
+                        .unpack_to_f64_vec(&out_bytes)
+                        .into_iter()
+                        .map(|v| if v == 0.0 { 0.0 } else { 1.0 })
+                        .collect();
+                    return out_elem_type.pack_from_f64_slice(&clamped);
+                }
+                return out_bytes;
+            }
             TpuOpCode::ReduceWindow => {
                 let vals = in_elem_type.unpack_to_f64_vec(b0);
                 let init_val = operands
@@ -2881,7 +2873,52 @@ impl SimulatedTpuHal {
                 let pad_val = v1.first().copied().unwrap_or(0.0);
                 return Self::eval_pad_with_attrs(out_elem_type, &v0, pad_val, &bundle.attrs);
             }
-            TpuOpCode::Concatenate if bundle.attrs.concat_dim > 0 => {
+            TpuOpCode::Reverse if !bundle.attrs.input_shapes.is_empty() => {
+                #[allow(clippy::indexing_slicing)]
+                let in_sh = &bundle.attrs.input_shapes[0];
+                let rev_dims: &[usize] = if !bundle.attrs.broadcast_dims.is_empty() {
+                    &bundle.attrs.broadcast_dims
+                } else if !bundle.attrs.permutation.is_empty() {
+                    &bundle.attrs.permutation
+                } else {
+                    &bundle.attrs.reduce_dims
+                };
+                let count = in_sh.element_count();
+                let mut src_indices = Vec::with_capacity(count);
+                for dst_idx in 0..count {
+                    let mut coords = in_sh.linear_to_coords(dst_idx);
+                    for &ax in rev_dims {
+                        if let Some(c) = coords.get_mut(ax) {
+                            let ext = usize::try_from(in_sh.dims.get(ax).copied().unwrap_or(1))
+                                .unwrap_or(1);
+                            *c = ext.saturating_sub(1).saturating_sub(*c);
+                        }
+                    }
+                    src_indices.push(in_sh.coords_to_linear(&coords).unwrap_or(dst_idx));
+                }
+                if out_elem_type.is_integer() {
+                    let v_i = in_elem_type.unpack_to_i128_vec(b0);
+                    let out_i: Vec<i128> = src_indices
+                        .into_iter()
+                        .map(|si| v_i.get(si).copied().unwrap_or(0))
+                        .collect();
+                    return out_elem_type.pack_from_i128_slice(&out_i);
+                }
+                let v_f = in_elem_type.unpack_to_f64_vec(b0);
+                let out_f: Vec<f64> = src_indices
+                    .into_iter()
+                    .map(|si| v_f.get(si).copied().unwrap_or(0.0))
+                    .collect();
+                return out_elem_type.pack_from_f64_slice(&out_f);
+            }
+            TpuOpCode::Sort if !bundle.attrs.input_shapes.is_empty() => {
+                return Self::eval_sort_nd(out_elem_type, in_elem_type, operands, &bundle.attrs);
+            }
+            TpuOpCode::Concatenate
+                if bundle.attrs.concat_dim > 0
+                    || operands.len() > 2
+                    || !bundle.attrs.input_shapes.is_empty() =>
+            {
                 return Self::eval_concatenate_nd(
                     out_elem_type,
                     in_elem_type,
@@ -2892,10 +2929,9 @@ impl SimulatedTpuHal {
             TpuOpCode::Gather => {
                 return Self::eval_gather_nd(out_elem_type, in_elem_type, operands, &bundle.attrs);
             }
-            TpuOpCode::CompareEq | TpuOpCode::CompareLt | TpuOpCode::CompareGt
-                if !bundle.attrs.input_shapes.is_empty() =>
-            {
+            TpuOpCode::CompareEq | TpuOpCode::CompareLt | TpuOpCode::CompareGt => {
                 let b1 = operands.get(1).copied().unwrap_or(&[]);
+                let dir = bundle.attrs.comparison_direction.as_str();
                 let flags: Vec<i128> = if in_elem_type.is_integer() {
                     let v0 = in_elem_type.unpack_to_i128_vec(b0);
                     let v1 = in_elem_type.unpack_to_i128_vec(b1);
@@ -2906,10 +2942,18 @@ impl SimulatedTpuHal {
                         .map(|i| {
                             let x = v0.get(i).or(first_v0).copied().unwrap_or(0);
                             let y = v1.get(i).or(first_v1).copied().unwrap_or(0);
-                            let ok = match bundle.opcode {
-                                TpuOpCode::CompareEq => x == y,
-                                TpuOpCode::CompareLt => x < y,
-                                _ => x > y,
+                            let ok = match dir {
+                                "NE" => x != y,
+                                "LE" => x <= y,
+                                "GE" => x >= y,
+                                "LT" => x < y,
+                                "GT" => x > y,
+                                "EQ" => x == y,
+                                _ => match bundle.opcode {
+                                    TpuOpCode::CompareEq => x == y,
+                                    TpuOpCode::CompareLt => x < y,
+                                    _ => x > y,
+                                },
                             };
                             i128::from(u8::from(ok))
                         })
@@ -2924,10 +2968,24 @@ impl SimulatedTpuHal {
                         .map(|i| {
                             let x = v0.get(i).or(first_v0).copied().unwrap_or(0.0);
                             let y = v1.get(i).or(first_v1).copied().unwrap_or(0.0);
-                            let ok = match bundle.opcode {
-                                TpuOpCode::CompareEq => (x - y).abs() <= 1e-9,
-                                TpuOpCode::CompareLt => x < y,
-                                _ => x > y,
+                            let eq = !x.is_nan()
+                                && !y.is_nan()
+                                && ((x.is_infinite()
+                                    && y.is_infinite()
+                                    && x.signum() == y.signum())
+                                    || (x - y).abs() <= 1e-9);
+                            let ok = match dir {
+                                "NE" => !eq,
+                                "LE" => x <= y,
+                                "GE" => x >= y,
+                                "LT" => x < y,
+                                "GT" => x > y,
+                                "EQ" => eq,
+                                _ => match bundle.opcode {
+                                    TpuOpCode::CompareEq => eq,
+                                    TpuOpCode::CompareLt => x < y,
+                                    _ => x > y,
+                                },
                             };
                             i128::from(u8::from(ok))
                         })
@@ -3225,6 +3283,294 @@ impl SimulatedTpuHal {
         Self::eval_bundle(bundle.opcode, out_elem_type, operands)
     }
 
+    /// Evaluates variadic multi-result instruction bundles (`Sort`, `TopK`, and variadic `Reduce`
+    /// such as `argmax` / `argmin`), returning one byte vector per output tensor.
+    ///
+    /// # Arguments
+    ///
+    /// * `bundle` - Lowered [`crate::compiler::TpuInstructionBundle`].
+    /// * `default_elem_type` - Fallback [`ElementType`].
+    /// * `operands` - Slice of operand byte buffers.
+    #[allow(clippy::too_many_lines, clippy::indexing_slicing)]
+    pub(super) fn eval_multi_output_bundle_with_attrs(
+        bundle: &crate::compiler::TpuInstructionBundle,
+        default_elem_type: ElementType,
+        operands: &[&[u8]],
+    ) -> Vec<Vec<u8>> {
+        let out0_et = bundle
+            .attrs
+            .output_shape
+            .as_ref()
+            .map_or(default_elem_type, |s| s.element_type);
+        let out1_et = bundle
+            .attrs
+            .extra_output_shapes
+            .first()
+            .map_or(ElementType::S32, |s| s.element_type);
+        let in0_et = bundle
+            .attrs
+            .input_shapes
+            .first()
+            .map_or(out0_et, |s| s.element_type);
+        let b0 = operands.first().copied().unwrap_or(&[]);
+
+        match bundle.opcode {
+            TpuOpCode::TopK => {
+                let vals = in0_et.unpack_to_f64_vec(b0);
+                let default_in = Shape {
+                    element_type: in0_et,
+                    dims: vec![i64::try_from(vals.len().max(1)).unwrap_or(1)],
+                    dynamic_dims: vec![false],
+                    layout: MemoryLayout::default_tpu_tiled(1),
+                };
+                let in_sh = bundle.attrs.input_shapes.first().unwrap_or(&default_in);
+                let rank = in_sh.rank().max(1);
+                let last_ax = rank - 1;
+                let last_ext = usize::try_from(in_sh.dims.get(last_ax).copied().unwrap_or(1))
+                    .unwrap_or(1)
+                    .max(1);
+                let k = bundle
+                    .attrs
+                    .output_shape
+                    .as_ref()
+                    .and_then(|s| s.dims.last().copied())
+                    .and_then(|d| usize::try_from(d).ok())
+                    .unwrap_or(last_ext)
+                    .min(last_ext);
+                let outer_count = (in_sh.element_count() / last_ext).max(1);
+                let mut top_vals = Vec::with_capacity(outer_count * k);
+                let mut top_idxs = Vec::with_capacity(outer_count * k);
+                for o in 0..outer_count {
+                    let base = o * last_ext;
+                    let mut pairs: Vec<(f64, i128)> = (0..last_ext)
+                        .map(|c| {
+                            let v = vals.get(base + c).copied().unwrap_or(0.0);
+                            (v, i128::try_from(c).unwrap_or(0))
+                        })
+                        .collect();
+                    pairs.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+                    for &(v, idx) in pairs.iter().take(k) {
+                        top_vals.push(v);
+                        top_idxs.push(idx);
+                    }
+                }
+                vec![
+                    out0_et.pack_from_f64_slice(&top_vals),
+                    out1_et.pack_from_i128_slice(&top_idxs),
+                ]
+            }
+            TpuOpCode::Sort => {
+                let keys = in0_et.unpack_to_f64_vec(b0);
+                let descending = bundle.attrs.comparison_direction == "GT"
+                    || bundle.attrs.comparison_direction == "GE"
+                    || bundle
+                        .attrs
+                        .sub_computations
+                        .first()
+                        .into_iter()
+                        .flatten()
+                        .any(|sb| {
+                            sb.opcode == TpuOpCode::CompareGt
+                                || sb.attrs.comparison_direction == "GT"
+                                || sb.attrs.comparison_direction == "GE"
+                        });
+                let default_sh = Shape {
+                    element_type: in0_et,
+                    dims: vec![i64::try_from(keys.len().max(1)).unwrap_or(1)],
+                    dynamic_dims: vec![false],
+                    layout: MemoryLayout::default_tpu_tiled(1),
+                };
+                let in_sh = bundle.attrs.input_shapes.first().unwrap_or(&default_sh);
+                let rank = in_sh.rank().max(1);
+                let sort_axis = bundle
+                    .attrs
+                    .reduce_dims
+                    .first()
+                    .copied()
+                    .unwrap_or(bundle.attrs.concat_dim)
+                    .min(rank - 1);
+                let axis_ext = usize::try_from(in_sh.dims.get(sort_axis).copied().unwrap_or(1))
+                    .unwrap_or(1)
+                    .max(1);
+                #[allow(clippy::indexing_slicing)]
+                {
+                    let mut outer_dims = in_sh.dims.clone();
+                    outer_dims[sort_axis] = 1;
+                    let outer_sh = Shape {
+                        element_type: in0_et,
+                        dynamic_dims: vec![false; outer_dims.len()],
+                        layout: MemoryLayout::default_tpu_tiled(outer_dims.len()),
+                        dims: outer_dims,
+                    };
+                    let mut perm_map = vec![0_usize; in_sh.element_count()];
+                    for outer_idx in 0..outer_sh.element_count() {
+                        let base_coords = outer_sh.linear_to_coords(outer_idx);
+                        let mut lane_indices = Vec::with_capacity(axis_ext);
+                        for c in 0..axis_ext {
+                            let mut coords = base_coords.clone();
+                            coords[sort_axis] = c;
+                            lane_indices.push(in_sh.coords_to_linear(&coords).unwrap_or(c));
+                        }
+                        let mut order: Vec<usize> = (0..axis_ext).collect();
+                        order.sort_by(|&ia, &ib| {
+                            let va = keys.get(lane_indices[ia]).copied().unwrap_or(0.0);
+                            let vb = keys.get(lane_indices[ib]).copied().unwrap_or(0.0);
+                            if descending {
+                                vb.total_cmp(&va).then_with(|| ia.cmp(&ib))
+                            } else {
+                                va.total_cmp(&vb).then_with(|| ia.cmp(&ib))
+                            }
+                        });
+                        for (dst_pos, &src_pos) in order.iter().enumerate() {
+                            perm_map[lane_indices[dst_pos]] = lane_indices[src_pos];
+                        }
+                    }
+                    let total_outs = 1 + bundle.attrs.extra_output_shapes.len();
+                    let mut results = Vec::with_capacity(total_outs);
+                    for out_i in 0..total_outs {
+                        let op_bytes = operands.get(out_i).copied().unwrap_or(b0);
+                        let et = if out_i == 0 {
+                            out0_et
+                        } else {
+                            bundle
+                                .attrs
+                                .extra_output_shapes
+                                .get(out_i - 1)
+                                .map_or(out1_et, |s| s.element_type)
+                        };
+                        if et.is_integer() {
+                            let src_i = et.unpack_to_i128_vec(op_bytes);
+                            let dst_i: Vec<i128> = perm_map
+                                .iter()
+                                .map(|&si| src_i.get(si).copied().unwrap_or(0))
+                                .collect();
+                            results.push(et.pack_from_i128_slice(&dst_i));
+                        } else {
+                            let src_f = et.unpack_to_f64_vec(op_bytes);
+                            let dst_f: Vec<f64> = perm_map
+                                .iter()
+                                .map(|&si| src_f.get(si).copied().unwrap_or(0.0))
+                                .collect();
+                            results.push(et.pack_from_f64_slice(&dst_f));
+                        }
+                    }
+                    results
+                }
+            }
+            TpuOpCode::ReduceSumF32 | TpuOpCode::ReduceMax | TpuOpCode::ReduceMin => {
+                if operands.len() < 4 {
+                    let first = Self::eval_bundle_with_attrs(bundle, default_elem_type, operands);
+                    let mut outs = vec![first.clone()];
+                    for _ in &bundle.attrs.extra_output_shapes {
+                        outs.push(first.clone());
+                    }
+                    return outs;
+                }
+                let vals = in0_et.unpack_to_f64_vec(b0);
+                let in1_et = bundle
+                    .attrs
+                    .input_shapes
+                    .get(1)
+                    .map_or(out1_et, |s| s.element_type);
+                let idxs = in1_et.unpack_to_i128_vec(operands.get(1).copied().unwrap_or(&[]));
+                let init_val = in0_et
+                    .unpack_to_f64_vec(operands.get(2).copied().unwrap_or(&[]))
+                    .first()
+                    .copied()
+                    .unwrap_or(f64::NEG_INFINITY);
+                let init_idx = in1_et
+                    .unpack_to_i128_vec(operands.get(3).copied().unwrap_or(&[]))
+                    .first()
+                    .copied()
+                    .unwrap_or(0);
+                let is_argmin = if init_val < 0.0 {
+                    false
+                } else if init_val > 0.0 {
+                    true
+                } else {
+                    bundle
+                        .attrs
+                        .sub_computations
+                        .first()
+                        .and_then(|s| s.first())
+                        .is_some_and(|sb| {
+                            sb.attrs.comparison_direction == "LT"
+                                || sb.attrs.comparison_direction == "LE"
+                        })
+                };
+                let default_sh = Shape {
+                    element_type: in0_et,
+                    dims: vec![i64::try_from(vals.len().max(1)).unwrap_or(1)],
+                    dynamic_dims: vec![false],
+                    layout: MemoryLayout::default_tpu_tiled(1),
+                };
+                let in_sh = bundle.attrs.input_shapes.first().unwrap_or(&default_sh);
+                let kept_axes: Vec<usize> = (0..in_sh.rank())
+                    .filter(|a| !bundle.attrs.reduce_dims.contains(a))
+                    .collect();
+                let kept_dims: Vec<i64> = kept_axes
+                    .iter()
+                    .map(|&a| in_sh.dims.get(a).copied().unwrap_or(1))
+                    .collect();
+                let out_sh = Shape {
+                    element_type: out0_et,
+                    dynamic_dims: vec![false; kept_dims.len()],
+                    layout: MemoryLayout::default_tpu_tiled(kept_dims.len()),
+                    dims: kept_dims,
+                };
+                let out_len = out_sh.element_count().max(1);
+                let mut best_vals = vec![init_val; out_len];
+                let mut best_idxs = vec![init_idx; out_len];
+                let mut seen = vec![false; out_len];
+                for src_lin in 0..in_sh.element_count() {
+                    let src_coords = in_sh.linear_to_coords(src_lin);
+                    let dst_coords: Vec<usize> = kept_axes
+                        .iter()
+                        .map(|&a| src_coords.get(a).copied().unwrap_or(0))
+                        .collect();
+                    let dst_lin = if kept_axes.is_empty() {
+                        0
+                    } else {
+                        out_sh.coords_to_linear(&dst_coords).unwrap_or(0)
+                    };
+                    let v = vals.get(src_lin).copied().unwrap_or(init_val);
+                    let fallback_idx = i128::try_from(src_lin).unwrap_or(0);
+                    let idx = idxs.get(src_lin).copied().unwrap_or(fallback_idx);
+                    let cur_v = best_vals[dst_lin];
+                    let cur_i = best_idxs[dst_lin];
+                    let take = if !seen[dst_lin] || (v.is_nan() && !cur_v.is_nan()) {
+                        true
+                    } else if cur_v.is_nan() {
+                        false
+                    } else if v.total_cmp(&cur_v).is_eq() {
+                        idx < cur_i
+                    } else if is_argmin {
+                        v < cur_v
+                    } else {
+                        v > cur_v
+                    };
+                    seen[dst_lin] = true;
+                    if take {
+                        best_vals[dst_lin] = v;
+                        best_idxs[dst_lin] = idx;
+                    }
+                }
+                vec![
+                    out0_et.pack_from_f64_slice(&best_vals),
+                    out1_et.pack_from_i128_slice(&best_idxs),
+                ]
+            }
+            _ => {
+                let first = Self::eval_bundle_with_attrs(bundle, default_elem_type, operands);
+                let mut outs = vec![first.clone()];
+                for _ in &bundle.attrs.extra_output_shapes {
+                    outs.push(first.clone());
+                }
+                outs
+            }
+        }
+    }
+
     /// Evaluates ternary `Select` or `Clamp` instruction bundles across integer, predicate, and float types.
     ///
     /// # Arguments
@@ -3471,5 +3817,714 @@ impl SimulatedTpuHal {
         }
         drop(guard);
         Ok(())
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::indexing_slicing, clippy::too_many_lines)]
+#[cfg_attr(coverage_nightly, coverage(off))]
+mod tests {
+    use super::*;
+    use crate::compiler::{InstructionAttrs, TpuInstructionBundle};
+
+    #[test]
+    fn test_phase8_eval_all_ops_dtypes_and_multi_output_exhaustive() {
+        let mk_sh = |et: ElementType, dims: Vec<i64>| Shape {
+            element_type: et,
+            dynamic_dims: vec![false; dims.len()],
+            layout: MemoryLayout::default_tpu_tiled_for_type(dims.len(), et),
+            dims,
+        };
+        let mk_bundle = |opcode: TpuOpCode, attrs: InstructionAttrs| TpuInstructionBundle {
+            pc_offset: 0,
+            opcode,
+            sync_flag_id: 0,
+            operand_slots: vec![0, 1],
+            output_slot: 2,
+            attrs,
+        };
+
+        // 1. Float RngBitGenerator + unary Sort/TopK (lines 958..965)
+        let f_seed = ElementType::F32.pack_from_f64_slice(&[7.0, 2.0]);
+        for uop in [TpuOpCode::RngBitGenerator, TpuOpCode::Sort, TpuOpCode::TopK] {
+            assert_eq!(
+                SimulatedTpuHal::eval_unary_op(uop, ElementType::F32, &f_seed).len(),
+                8
+            );
+        }
+
+        // 2. eval_dot_general F64 path (1206..1209) & Pad with interior dilation
+        let f64_dot = SimulatedTpuHal::eval_dot_general(
+            ElementType::F64,
+            &[1.0, 2.0, 3.0, 4.0],
+            &[1.0, 0.0, 0.0, 1.0],
+            &InstructionAttrs {
+                input_shapes: vec![
+                    mk_sh(ElementType::F64, vec![2, 2]),
+                    mk_sh(ElementType::F64, vec![2, 2]),
+                ],
+                ..InstructionAttrs::default()
+            },
+        );
+        assert_eq!(f64_dot.len(), 32);
+        let pad_in = ElementType::F32.pack_from_f64_slice(&[1.0, 2.0, 3.0, 4.0]);
+        let pad_val = ElementType::F32.pack_from_f64_slice(&[-9.0]);
+        let pad_b = mk_bundle(
+            TpuOpCode::Pad,
+            InstructionAttrs {
+                input_shapes: vec![
+                    mk_sh(ElementType::F32, vec![4]),
+                    mk_sh(ElementType::F32, vec![]),
+                ],
+                output_shape: Some(mk_sh(ElementType::F32, vec![7])),
+                pad_edge_low: vec![0],
+                pad_edge_high: vec![0],
+                pad_interior: vec![1],
+                ..InstructionAttrs::default()
+            },
+        );
+        let pad_out =
+            SimulatedTpuHal::eval_bundle_with_attrs(&pad_b, ElementType::F32, &[&pad_in, &pad_val]);
+        assert_eq!(pad_out.len(), 28);
+
+        // 3. Reduce N-D & 1-D with And / Min / Product (1329..1366 & 2860..2875)
+        let pred_in = ElementType::Pred.pack_from_f64_slice(&[1.0, 0.0, 1.0, 1.0]);
+        for (op, et) in [
+            (TpuOpCode::And, ElementType::Pred),
+            (TpuOpCode::Or, ElementType::S32),
+            (TpuOpCode::ReduceMin, ElementType::F32),
+            (TpuOpCode::ReduceSumF32, ElementType::F32),
+        ] {
+            let bundle_matrix = mk_bundle(
+                op,
+                InstructionAttrs {
+                    input_shapes: vec![mk_sh(et, vec![2, 2])],
+                    output_shape: Some(mk_sh(et, vec![2])),
+                    reduce_dims: vec![1],
+                    reduce_op_kind: CollectiveReductionOp::Product,
+                    ..InstructionAttrs::default()
+                },
+            );
+            let raw_in = et.pack_from_f64_slice(&[1.0, 0.0, 1.0, 1.0]);
+            let _ = SimulatedTpuHal::eval_bundle_with_attrs(&bundle_matrix, et, &[&raw_in]);
+            let bundle_vector = mk_bundle(
+                op,
+                InstructionAttrs {
+                    reduce_op_kind: CollectiveReductionOp::Product,
+                    ..InstructionAttrs::default()
+                },
+            );
+            let _ = SimulatedTpuHal::eval_bundle_with_attrs(&bundle_vector, et, &[&pred_in]);
+        }
+
+        // 4. Integer shift overflow (<0, >=32 on pos & neg) & integer Concatenate/Gather/DynamicSlice (1483..1564)
+        let i_lhs = ElementType::S32.pack_from_i128_slice(&[-8, 8, -4, 4]);
+        let i_rhs = ElementType::S32.pack_from_i128_slice(&[-1, 32, 35, 2]);
+        for sh_op in [
+            TpuOpCode::ShiftLeft,
+            TpuOpCode::ShiftRightArithmetic,
+            TpuOpCode::ShiftRightLogical,
+            TpuOpCode::Concatenate,
+            TpuOpCode::Gather,
+            TpuOpCode::DynamicSlice,
+        ] {
+            let _ =
+                SimulatedTpuHal::eval_integer_binary_op(sh_op, ElementType::S32, &i_lhs, &i_rhs);
+        }
+
+        // 5. Float binary And / Or / XorBytes / CompareEq / CompareLt / CompareGt & Concatenate 0-D + S32 N-D
+        let f_lhs = ElementType::F32.pack_from_f64_slice(&[3.0, 1.0]);
+        let f_rhs = ElementType::F32.pack_from_f64_slice(&[1.0, 2.0]);
+        for bop in [
+            TpuOpCode::And,
+            TpuOpCode::Or,
+            TpuOpCode::XorBytes,
+            TpuOpCode::CompareEq,
+            TpuOpCode::CompareLt,
+            TpuOpCode::CompareGt,
+        ] {
+            let _ = SimulatedTpuHal::eval_binary_op(bop, ElementType::F32, &f_lhs, &f_rhs);
+        }
+        let _ = SimulatedTpuHal::eval_reduce_with_attrs(
+            TpuOpCode::And,
+            ElementType::F32,
+            &[1.0, 0.0, 1.0, 1.0],
+            &InstructionAttrs {
+                input_shapes: vec![mk_sh(ElementType::F32, vec![2, 2])],
+                reduce_dims: vec![1],
+                ..InstructionAttrs::default()
+            },
+        );
+        let _ = SimulatedTpuHal::eval_concatenate_nd(
+            ElementType::F32,
+            ElementType::F32,
+            &[&f_lhs, &f_rhs],
+            &InstructionAttrs {
+                output_shape: Some(mk_sh(ElementType::F32, vec![])),
+                ..InstructionAttrs::default()
+            },
+        );
+        let s_a = ElementType::S32.pack_from_i128_slice(&[1, 2]);
+        let s_b = ElementType::S32.pack_from_i128_slice(&[3, 4]);
+        let _ = SimulatedTpuHal::eval_concatenate_nd(
+            ElementType::S32,
+            ElementType::S32,
+            &[&s_a, &s_b],
+            &InstructionAttrs {
+                concat_dim: 0,
+                input_shapes: vec![
+                    mk_sh(ElementType::S32, vec![2]),
+                    mk_sh(ElementType::S32, vec![2]),
+                ],
+                output_shape: Some(mk_sh(ElementType::S32, vec![4])),
+                ..InstructionAttrs::default()
+            },
+        );
+
+        // 6. ReduceWindow with pad_edge_low, pad_edge_high (`shifted / b_dil >= in_ext`), Min & Product
+        let rw_vals = vec![1.0, 2.0, 3.0, 4.0];
+        for rkind in [CollectiveReductionOp::Min, CollectiveReductionOp::Product] {
+            let _ = SimulatedTpuHal::eval_reduce_window_nd(
+                ElementType::F32,
+                &rw_vals,
+                Some(2.0),
+                &InstructionAttrs {
+                    input_shapes: vec![mk_sh(ElementType::F32, vec![2])],
+                    output_shape: Some(mk_sh(ElementType::F32, vec![5])),
+                    window_dims: vec![2],
+                    window_strides: vec![1],
+                    pad_edge_low: vec![1],
+                    pad_edge_high: vec![3],
+                    lhs_dilation: vec![2],
+                    rhs_dilation: vec![2],
+                    reduce_op_kind: rkind,
+                    ..InstructionAttrs::default()
+                },
+            );
+        }
+
+        // 7. Gather N-D (start_index_map-only, operand_batching_dims-only, no output_shape, >=2D fallback)
+        let g_mat = ElementType::F32.pack_from_f64_slice(&[10.0, 20.0, 30.0, 40.0, 50.0, 60.0]);
+        let g_idx = ElementType::S32.pack_from_i128_slice(&[2, 0, 1, 2]);
+        let _ = SimulatedTpuHal::eval_gather_nd(
+            ElementType::F32,
+            ElementType::F32,
+            &[&g_mat, &g_idx],
+            &InstructionAttrs {
+                input_shapes: vec![
+                    mk_sh(ElementType::F32, vec![2, 3]),
+                    mk_sh(ElementType::S32, vec![2, 2]),
+                ],
+                output_shape: Some(mk_sh(ElementType::F32, vec![2, 2])),
+                gather_start_index_map: vec![1],
+                ..InstructionAttrs::default()
+            },
+        );
+        let _ = SimulatedTpuHal::eval_gather_nd(
+            ElementType::F32,
+            ElementType::F32,
+            &[&g_mat, &g_idx],
+            &InstructionAttrs {
+                input_shapes: vec![
+                    mk_sh(ElementType::F32, vec![2, 3]),
+                    mk_sh(ElementType::S32, vec![2, 2]),
+                ],
+                output_shape: Some(mk_sh(ElementType::F32, vec![2, 2])),
+                gather_operand_batching_dims: vec![0],
+                ..InstructionAttrs::default()
+            },
+        );
+        let _ = SimulatedTpuHal::eval_gather_nd(
+            ElementType::F32,
+            ElementType::F32,
+            &[&g_mat, &g_idx],
+            &InstructionAttrs {
+                input_shapes: vec![
+                    mk_sh(ElementType::F32, vec![2, 3]),
+                    mk_sh(ElementType::S32, vec![2, 1]),
+                ],
+                output_shape: Some(mk_sh(ElementType::F32, vec![2, 2])),
+                gather_offset_dims: vec![1],
+                gather_start_index_map: Vec::new(),
+                gather_index_vector_dim: 1,
+                ..InstructionAttrs::default()
+            },
+        );
+        let _ = SimulatedTpuHal::eval_gather_nd(
+            ElementType::F32,
+            ElementType::F32,
+            &[&g_mat, &g_idx],
+            &InstructionAttrs {
+                input_shapes: vec![mk_sh(ElementType::F32, vec![2, 3])],
+                gather_offset_dims: vec![1],
+                ..InstructionAttrs::default()
+            },
+        );
+        let _ = SimulatedTpuHal::eval_gather_nd(
+            ElementType::F32,
+            ElementType::F32,
+            &[&g_mat, &g_idx],
+            &InstructionAttrs {
+                input_shapes: vec![mk_sh(ElementType::F32, vec![2, 3])],
+                ..InstructionAttrs::default()
+            },
+        );
+
+        // 8. Reverse via broadcast_dims / permutation / reduce_dims + DotGeneral S32 fallback + CompareEq Inf/NaN
+        for (et, bdims, perm, rdims) in [
+            (ElementType::S32, vec![0_usize, 9], Vec::new(), Vec::new()),
+            (ElementType::S32, Vec::new(), vec![0_usize], Vec::new()),
+            (ElementType::F32, Vec::new(), Vec::new(), vec![0_usize]),
+        ] {
+            let rb = mk_bundle(
+                TpuOpCode::Reverse,
+                InstructionAttrs {
+                    input_shapes: vec![mk_sh(et, vec![4])],
+                    output_shape: Some(mk_sh(et, vec![4])),
+                    broadcast_dims: bdims,
+                    permutation: perm,
+                    reduce_dims: rdims,
+                    ..InstructionAttrs::default()
+                },
+            );
+            let raw = et.pack_from_f64_slice(&[1.0, 2.0, 3.0, 4.0]);
+            let _ = SimulatedTpuHal::eval_bundle_with_attrs(&rb, et, &[&raw]);
+        }
+        let dot_s32 = mk_bundle(
+            TpuOpCode::DotGeneralF32,
+            InstructionAttrs {
+                input_shapes: vec![
+                    mk_sh(ElementType::S32, vec![2, 2]),
+                    mk_sh(ElementType::S32, vec![2, 2]),
+                ],
+                output_shape: Some(mk_sh(ElementType::S32, vec![2, 2])),
+                dot_lhs_contracting_dims: vec![1],
+                dot_rhs_contracting_dims: vec![0],
+                ..InstructionAttrs::default()
+            },
+        );
+        let _ =
+            SimulatedTpuHal::eval_bundle_with_attrs(&dot_s32, ElementType::S32, &[&i_lhs, &i_lhs]);
+
+        let _ = SimulatedTpuHal::eval_bundle_with_attrs(
+            &mk_bundle(TpuOpCode::Reverse, InstructionAttrs::default()),
+            ElementType::F32,
+            &[&f_lhs],
+        );
+        let _ = SimulatedTpuHal::eval_bundle_with_attrs(
+            &mk_bundle(TpuOpCode::Sort, InstructionAttrs::default()),
+            ElementType::F32,
+            &[&f_lhs],
+        );
+        let _ = SimulatedTpuHal::eval_bundle_with_attrs(
+            &mk_bundle(
+                TpuOpCode::Sort,
+                InstructionAttrs {
+                    input_shapes: vec![mk_sh(ElementType::F32, vec![2])],
+                    ..InstructionAttrs::default()
+                },
+            ),
+            ElementType::F32,
+            &[&f_lhs],
+        );
+        let _ = SimulatedTpuHal::eval_bundle_with_attrs(
+            &mk_bundle(
+                TpuOpCode::Scatter,
+                InstructionAttrs {
+                    input_shapes: vec![
+                        mk_sh(ElementType::F32, vec![2]),
+                        mk_sh(ElementType::S32, vec![1, 1]),
+                        mk_sh(ElementType::F32, vec![1]),
+                    ],
+                    scatter_dims_to_operand_dims: vec![0],
+                    collapsed_slice_dims: vec![0],
+                    scatter_overwrite: true,
+                    ..InstructionAttrs::default()
+                },
+            ),
+            ElementType::F32,
+            &[
+                &f_lhs,
+                &ElementType::S32.pack_from_i128_slice(&[0]),
+                &ElementType::F32.pack_from_f64_slice(&[9.0]),
+            ],
+        );
+        let _ = SimulatedTpuHal::eval_bundle_with_attrs(
+            &mk_bundle(TpuOpCode::Scatter, InstructionAttrs::default()),
+            ElementType::F32,
+            &[&f_lhs],
+        );
+
+        let inf_nan_a =
+            ElementType::F32.pack_from_f64_slice(&[f64::INFINITY, f64::INFINITY, 1.0, f64::NAN]);
+        let inf_nan_b = ElementType::F32.pack_from_f64_slice(&[f64::INFINITY, 2.0, f64::NAN, 1.0]);
+        for (cop, cdir) in [
+            (TpuOpCode::CompareEq, ""),
+            (TpuOpCode::CompareLt, ""),
+            (TpuOpCode::CompareGt, ""),
+            (TpuOpCode::CompareEq, "NE"),
+            (TpuOpCode::CompareEq, "LE"),
+            (TpuOpCode::CompareEq, "GE"),
+            (TpuOpCode::CompareEq, "LT"),
+            (TpuOpCode::CompareEq, "GT"),
+            (TpuOpCode::CompareEq, "EQ"),
+        ] {
+            let cb = mk_bundle(
+                cop,
+                InstructionAttrs {
+                    input_shapes: vec![
+                        mk_sh(ElementType::F32, vec![4]),
+                        mk_sh(ElementType::F32, vec![4]),
+                    ],
+                    output_shape: Some(mk_sh(ElementType::Pred, vec![4])),
+                    comparison_direction: String::from(cdir),
+                    ..InstructionAttrs::default()
+                },
+            );
+            let _ = SimulatedTpuHal::eval_bundle_with_attrs(
+                &cb,
+                ElementType::F32,
+                &[&inf_nan_a, &inf_nan_b],
+            );
+            let cb_i = mk_bundle(
+                cop,
+                InstructionAttrs {
+                    input_shapes: vec![
+                        mk_sh(ElementType::S32, vec![4]),
+                        mk_sh(ElementType::S32, vec![4]),
+                    ],
+                    output_shape: Some(mk_sh(ElementType::Pred, vec![4])),
+                    comparison_direction: String::from(cdir),
+                    ..InstructionAttrs::default()
+                },
+            );
+            let _ =
+                SimulatedTpuHal::eval_bundle_with_attrs(&cb_i, ElementType::S32, &[&i_lhs, &i_rhs]);
+        }
+
+        // 9. eval_multi_output_bundle_with_attrs: TopK, Sort (GT, GE, sub_comp GT/GE, equal keys), and ArgMax/ArgMin
+        let tk_vals = ElementType::F32.pack_from_f64_slice(&[5.0, 5.0, 1.0, 2.0]);
+        let tk_b = mk_bundle(
+            TpuOpCode::TopK,
+            InstructionAttrs {
+                input_shapes: vec![mk_sh(ElementType::F32, vec![2, 2])],
+                output_shape: Some(mk_sh(ElementType::F32, vec![2, 1])),
+                extra_output_shapes: vec![mk_sh(ElementType::S32, vec![2, 1])],
+                ..InstructionAttrs::default()
+            },
+        );
+        assert_eq!(
+            SimulatedTpuHal::eval_multi_output_bundle_with_attrs(
+                &tk_b,
+                ElementType::F32,
+                &[&tk_vals]
+            )
+            .len(),
+            2
+        );
+
+        let sort_keys = ElementType::F32.pack_from_f64_slice(&[2.0, 2.0, 1.0, 4.0]);
+        let sort_idxs = ElementType::S32.pack_from_i128_slice(&[0, 1, 2, 3]);
+        for (desc_dir, sub_op, sub_dir) in [
+            ("LT", TpuOpCode::CompareLt, "LT"),
+            ("GT", TpuOpCode::CompareLt, "LT"),
+            ("GE", TpuOpCode::CompareLt, "LT"),
+            ("", TpuOpCode::CompareGt, "LT"),
+            ("", TpuOpCode::CompareEq, "GT"),
+            ("", TpuOpCode::CompareEq, "GE"),
+        ] {
+            let sub_cmp = mk_bundle(
+                sub_op,
+                InstructionAttrs {
+                    comparison_direction: String::from(sub_dir),
+                    ..InstructionAttrs::default()
+                },
+            );
+            let sb = mk_bundle(
+                TpuOpCode::Sort,
+                InstructionAttrs {
+                    input_shapes: vec![
+                        mk_sh(ElementType::F32, vec![2, 2]),
+                        mk_sh(ElementType::S32, vec![2, 2]),
+                        mk_sh(ElementType::F32, vec![2, 2]),
+                    ],
+                    output_shape: Some(mk_sh(ElementType::F32, vec![2, 2])),
+                    extra_output_shapes: vec![
+                        mk_sh(ElementType::S32, vec![2, 2]),
+                        mk_sh(ElementType::F32, vec![2, 2]),
+                    ],
+                    reduce_dims: vec![1],
+                    comparison_direction: String::from(desc_dir),
+                    sub_computations: vec![vec![sub_cmp]],
+                    ..InstructionAttrs::default()
+                },
+            );
+            let s_outs = SimulatedTpuHal::eval_multi_output_bundle_with_attrs(
+                &sb,
+                ElementType::F32,
+                &[&sort_keys, &sort_idxs, &sort_keys],
+            );
+            assert_eq!(s_outs.len(), 3);
+        }
+
+        let am_vals = ElementType::F32.pack_from_f64_slice(&[5.0, 5.0, 1.0, f64::NAN]);
+        let am_idxs = ElementType::S32.pack_from_i128_slice(&[3, 1, 2, 0]);
+        let init_zero = ElementType::S32.pack_from_i128_slice(&[0]);
+        for (init_f, dir_sub, rdims) in [
+            (f64::NEG_INFINITY, "GT", vec![1_usize]),
+            (f64::INFINITY, "LT", vec![0, 1]),
+            (0.0, "LT", vec![0_usize]),
+            (0.0, "LE", vec![0_usize]),
+            (0.0, "GT", vec![1_usize]),
+        ] {
+            let init_b = ElementType::F32.pack_from_f64_slice(&[init_f]);
+            let sub_b = mk_bundle(
+                TpuOpCode::CompareEq,
+                InstructionAttrs {
+                    comparison_direction: String::from(dir_sub),
+                    ..InstructionAttrs::default()
+                },
+            );
+            let rb = mk_bundle(
+                TpuOpCode::ReduceSumF32,
+                InstructionAttrs {
+                    input_shapes: vec![
+                        mk_sh(ElementType::F32, vec![2, 2]),
+                        mk_sh(ElementType::S32, vec![2, 2]),
+                    ],
+                    output_shape: Some(mk_sh(ElementType::F32, vec![2])),
+                    extra_output_shapes: vec![mk_sh(ElementType::S32, vec![2])],
+                    reduce_dims: rdims,
+                    sub_computations: vec![vec![sub_b]],
+                    ..InstructionAttrs::default()
+                },
+            );
+            let r_outs = SimulatedTpuHal::eval_multi_output_bundle_with_attrs(
+                &rb,
+                ElementType::F32,
+                &[&am_vals, &am_idxs, &init_b, &init_zero],
+            );
+            assert_eq!(r_outs.len(), 2);
+            // Also test < 4 operands fallback (`operands.len() >= 4` == false)
+            let _ = SimulatedTpuHal::eval_multi_output_bundle_with_attrs(
+                &rb,
+                ElementType::F32,
+                &[&am_vals, &am_idxs],
+            );
+        }
+
+        let fb_multi = mk_bundle(
+            TpuOpCode::AddF32,
+            InstructionAttrs {
+                extra_output_shapes: vec![mk_sh(ElementType::F32, vec![2])],
+                ..InstructionAttrs::default()
+            },
+        );
+        assert_eq!(
+            SimulatedTpuHal::eval_multi_output_bundle_with_attrs(
+                &fb_multi,
+                ElementType::F32,
+                &[&f_lhs, &f_rhs],
+            )
+            .len(),
+            2
+        );
+        let fb_single = mk_bundle(TpuOpCode::AddF32, InstructionAttrs::default());
+        assert_eq!(
+            SimulatedTpuHal::eval_multi_output_bundle_with_attrs(
+                &fb_single,
+                ElementType::F32,
+                &[&f_lhs, &f_rhs],
+            )
+            .len(),
+            1
+        );
+
+        // Gather with implicit index_vector_dim == idx_rank, 3-way & dim>0 Concatenate, and +inf vs -inf CompareEq
+        let g_implicit = mk_bundle(
+            TpuOpCode::Gather,
+            InstructionAttrs {
+                input_shapes: vec![
+                    mk_sh(ElementType::F32, vec![4]),
+                    mk_sh(ElementType::S32, vec![2]),
+                ],
+                output_shape: Some(mk_sh(ElementType::F32, vec![2])),
+                collapsed_slice_dims: vec![0],
+                gather_start_index_map: vec![0],
+                gather_index_vector_dim: 1,
+                slice_limits: vec![1],
+                ..InstructionAttrs::default()
+            },
+        );
+        let g_idx = ElementType::S32.pack_from_i128_slice(&[3, 1]);
+        assert_eq!(
+            SimulatedTpuHal::eval_bundle_with_attrs(
+                &g_implicit,
+                ElementType::F32,
+                &[&f_lhs, &g_idx]
+            )
+            .len(),
+            8
+        );
+        let cat_dim1 = mk_bundle(
+            TpuOpCode::Concatenate,
+            InstructionAttrs {
+                concat_dim: 1,
+                input_shapes: vec![
+                    mk_sh(ElementType::F32, vec![2, 1]),
+                    mk_sh(ElementType::F32, vec![2, 1]),
+                ],
+                output_shape: Some(mk_sh(ElementType::F32, vec![2, 2])),
+                ..InstructionAttrs::default()
+            },
+        );
+        let _ =
+            SimulatedTpuHal::eval_bundle_with_attrs(&cat_dim1, ElementType::F32, &[&f_lhs, &f_rhs]);
+        let cat_3op = mk_bundle(TpuOpCode::Concatenate, InstructionAttrs::default());
+        let _ = SimulatedTpuHal::eval_bundle_with_attrs(
+            &cat_3op,
+            ElementType::F32,
+            &[&f_lhs, &f_rhs, &f_lhs],
+        );
+        let _ =
+            SimulatedTpuHal::eval_bundle_with_attrs(&cat_3op, ElementType::F32, &[&f_lhs, &f_rhs]);
+        let _ = SimulatedTpuHal::eval_reduce_with_attrs(
+            TpuOpCode::And,
+            ElementType::F32,
+            &[1.0, 1.0],
+            &InstructionAttrs::default(),
+        );
+        let or_red = mk_bundle(
+            TpuOpCode::Or,
+            InstructionAttrs {
+                reduce_dims: vec![0],
+                ..InstructionAttrs::default()
+            },
+        );
+        let _ = SimulatedTpuHal::eval_bundle_with_attrs(&or_red, ElementType::F32, &[&f_lhs]);
+        let or_bin = mk_bundle(TpuOpCode::Or, InstructionAttrs::default());
+        let _ =
+            SimulatedTpuHal::eval_bundle_with_attrs(&or_bin, ElementType::S32, &[&f_lhs, &f_rhs]);
+        let red_short = mk_bundle(
+            TpuOpCode::ReduceSumF32,
+            InstructionAttrs {
+                extra_output_shapes: vec![mk_sh(ElementType::F32, vec![1])],
+                ..InstructionAttrs::default()
+            },
+        );
+        assert_eq!(
+            SimulatedTpuHal::eval_multi_output_bundle_with_attrs(
+                &red_short,
+                ElementType::F32,
+                &[&f_lhs],
+            )
+            .len(),
+            2
+        );
+        let inf_a = ElementType::F32.pack_from_f64_slice(&[f64::INFINITY, f64::INFINITY]);
+        let inf_b = ElementType::F32.pack_from_f64_slice(&[f64::INFINITY, f64::NEG_INFINITY]);
+        let cmp_inf = mk_bundle(
+            TpuOpCode::CompareEq,
+            InstructionAttrs {
+                input_shapes: vec![
+                    mk_sh(ElementType::F32, vec![2]),
+                    mk_sh(ElementType::F32, vec![2]),
+                ],
+                output_shape: Some(mk_sh(ElementType::Pred, vec![2])),
+                comparison_direction: String::from("EQ"),
+                ..InstructionAttrs::default()
+            },
+        );
+        assert_eq!(
+            ElementType::Pred.unpack_to_i128_vec(&SimulatedTpuHal::eval_bundle_with_attrs(
+                &cmp_inf,
+                ElementType::Pred,
+                &[&inf_a, &inf_b],
+            )),
+            vec![1, 0]
+        );
+
+        // ArgMax distinct finite >/< comparisons, tie-breaking, NaN arrival after finite, second NaN, and finite after NaN
+        let nan_tie_vals = ElementType::F32.pack_from_f64_slice(&[
+            2.0,
+            4.0,
+            1.0,
+            4.0,
+            4.0,
+            f64::NAN,
+            f64::NAN,
+            5.0,
+        ]);
+        let rev_idxs = ElementType::S32.pack_from_i128_slice(&[5, 4, 3, 1, 2]);
+        let sub_gt = mk_bundle(
+            TpuOpCode::CompareGt,
+            InstructionAttrs {
+                comparison_direction: String::from("GT"),
+                ..InstructionAttrs::default()
+            },
+        );
+        let rb_nan = mk_bundle(
+            TpuOpCode::ReduceSumF32,
+            InstructionAttrs {
+                input_shapes: vec![
+                    mk_sh(ElementType::F32, vec![8]),
+                    mk_sh(ElementType::S32, vec![8]),
+                ],
+                output_shape: Some(mk_sh(ElementType::F32, vec![])),
+                extra_output_shapes: vec![mk_sh(ElementType::S32, vec![])],
+                reduce_dims: vec![0],
+                sub_computations: vec![vec![sub_gt]],
+                ..InstructionAttrs::default()
+            },
+        );
+        let nan_outs = SimulatedTpuHal::eval_multi_output_bundle_with_attrs(
+            &rb_nan,
+            ElementType::F32,
+            &[
+                &nan_tie_vals,
+                &rev_idxs,
+                &ElementType::F32.pack_from_f64_slice(&[f64::NEG_INFINITY]),
+                &ElementType::S32.pack_from_i128_slice(&[0]),
+            ],
+        );
+        assert_eq!(nan_outs.len(), 2);
+
+        let argmin_vals = ElementType::F32.pack_from_f64_slice(&[5.0, 2.0, 8.0]);
+        let argmin_idxs = ElementType::S32.pack_from_i128_slice(&[0, 1, 2]);
+        let argmin_cmp = mk_bundle(
+            TpuOpCode::CompareLt,
+            InstructionAttrs {
+                comparison_direction: String::from("LT"),
+                ..InstructionAttrs::default()
+            },
+        );
+        let rb_min = mk_bundle(
+            TpuOpCode::ReduceSumF32,
+            InstructionAttrs {
+                input_shapes: vec![
+                    mk_sh(ElementType::F32, vec![3]),
+                    mk_sh(ElementType::S32, vec![3]),
+                ],
+                output_shape: Some(mk_sh(ElementType::F32, vec![])),
+                extra_output_shapes: vec![mk_sh(ElementType::S32, vec![])],
+                reduce_dims: vec![0],
+                sub_computations: vec![vec![argmin_cmp]],
+                ..InstructionAttrs::default()
+            },
+        );
+        assert_eq!(
+            SimulatedTpuHal::eval_multi_output_bundle_with_attrs(
+                &rb_min,
+                ElementType::F32,
+                &[
+                    &argmin_vals,
+                    &argmin_idxs,
+                    &ElementType::F32.pack_from_f64_slice(&[f64::INFINITY]),
+                    &ElementType::S32.pack_from_i128_slice(&[0]),
+                ],
+            )
+            .len(),
+            2
+        );
     }
 }

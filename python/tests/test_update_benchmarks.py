@@ -1,0 +1,479 @@
+"""Exhaustive unit and branch-coverage tests for `scripts/update_benchmarks.py`."""
+
+from __future__ import annotations
+
+import json
+import runpy
+import sys
+from collections.abc import Sequence
+from pathlib import Path
+
+import pytest
+
+from scripts import update_benchmarks as ub
+
+REPO_ROOT = Path(__file__).resolve().parents[2]
+BENCHMARKS_MD = REPO_ROOT / "BENCHMARKS.md"
+
+
+class _FakeBuffer:
+    """In-memory stub implementing `BenchBufferHandle`."""
+
+    def __init__(self) -> None:
+        """Initializes closed state tracker."""
+        self.closed = False
+
+    def close(self) -> None:
+        """Marks buffer as closed."""
+        self.closed = True
+
+
+class _FakeExecutable:
+    """In-memory stub implementing `BenchExecutableHandle`."""
+
+    def __init__(self) -> None:
+        """Initializes execution counter and closed flag."""
+        self.calls = 0
+        self.closed = False
+
+    def execute(
+        self,
+        device_id: int,
+        inputs: Sequence[ub.BenchBufferHandle],
+    ) -> ub.BenchBufferHandle:
+        """Records a synthetic execution and returns a fresh `_FakeBuffer`.
+
+        Args:
+            device_id: Target logical device index.
+            inputs: Sequence of input buffer handles.
+
+        Returns:
+            Fresh `_FakeBuffer` instance.
+        """
+        assert device_id == 0
+        assert len(inputs) >= 1
+        self.calls += 1
+        return _FakeBuffer()
+
+    def close(self) -> None:
+        """Marks executable as closed."""
+        self.closed = True
+
+
+class _FakeClient:
+    """In-memory stub implementing `LocalBenchClient`."""
+
+    def __init__(self) -> None:
+        """Initializes client state trackers."""
+        self.closed = False
+        self.compiled_count = 0
+
+    def allocate_raw_buffer(
+        self,
+        device_ordinal: int,
+        dtype_code: int,
+        dims: Sequence[int],
+        payload: bytes,
+    ) -> ub.BenchBufferHandle:
+        """Validates raw buffer arguments and returns a `_FakeBuffer`.
+
+        Args:
+            device_ordinal: Target logical device index.
+            dtype_code: OpenXLA element-type code.
+            dims: Logical tensor dimensions.
+            payload: Raw host byte slice.
+
+        Returns:
+            Fresh `_FakeBuffer` instance.
+        """
+        assert device_ordinal == 0
+        assert dtype_code in (11, 16)
+        assert len(dims) >= 1
+        assert len(payload) > 0
+        return _FakeBuffer()
+
+    def compile_mlir(self, mlir_source: str) -> ub.BenchExecutableHandle:
+        """Validates `mlir_source` and returns a `_FakeExecutable`.
+
+        Args:
+            mlir_source: Textual StableHLO MLIR module string.
+
+        Returns:
+            Fresh `_FakeExecutable` instance.
+        """
+        assert "func.func" in mlir_source
+        self.compiled_count += 1
+        return _FakeExecutable()
+
+    def close(self) -> None:
+        """Marks client as closed."""
+        self.closed = True
+
+
+def _sample_manifest() -> ub.BenchmarkManifest:
+    """Constructs a minimal valid `BenchmarkManifest` covering faster and slower workloads.
+
+    Returns:
+        Populated `BenchmarkManifest` fixture.
+    """
+    return {
+        "schema_version": "1.0.0",
+        "artifact_footprints": ub.build_default_artifact_footprints(),
+        "cloud_tpu_differential": {
+            "hardware": "Google Cloud TPU (4x TPU v4, PCIe 0x1ae0:0x005e)",
+            "jax_version": "0.6.2",
+            "rounds": 2,
+            "total_workloads": 2,
+            "passed_workloads": 2,
+            "og_accel_vmas": 32,
+            "rs_accel_vmas": 8,
+            "comparisons": [
+                {
+                    "name": "scalar_0d_add_sin",
+                    "category": "arithmetic",
+                    "status": "PASS",
+                    "og_duration_ms": 100.0,
+                    "rs_duration_ms": 25.0,
+                    "max_abs_diff": 0.0,
+                },
+                {
+                    "name": "prng_randint_i32",
+                    "category": "prng_bitwise",
+                    "status": "PASS",
+                    "og_duration_ms": 300.0,
+                    "rs_duration_ms": 900.0,
+                    "max_abs_diff": 1.0e-6,
+                },
+            ],
+            "warm_gemm": [
+                {
+                    "dtype": "bf16",
+                    "shape": "256x256",
+                    "best_ms": 3.054,
+                    "median_ms": 3.109,
+                    "budget_ms": 5.0,
+                    "gflops": 10.99,
+                }
+            ],
+        },
+        "local_microbenchmarks": {
+            "host_platform": "Darwin arm64",
+            "python_version": "3.12.0",
+            "recorded_at_utc": "2026-12-07T00:00:00Z",
+            "iterations": 2,
+            "rows": [
+                {
+                    "name": "matmul_64x64_f32",
+                    "dtype": "f32",
+                    "shape_desc": "64x64 x 64x64",
+                    "flops": 524288,
+                    "compile_ms": 0.85,
+                    "warm_min_ms": 0.12,
+                    "warm_median_ms": 0.14,
+                    "gflops": 3.74,
+                }
+            ],
+        },
+    }
+
+
+def _skeleton_markdown(manifest: ub.BenchmarkManifest) -> str:
+    """Builds a minimal `BENCHMARKS.md` document containing all required section markers.
+
+    Args:
+        manifest: Initial `BenchmarkManifest` embedded inside the JSON section.
+
+    Returns:
+        Markdown document string ready for `update_benchmarks_markdown`.
+    """
+    return "\n\n".join(
+        [
+            "# Test Benchmarks",
+            ub.BEGIN_ARTIFACT_MARKER,
+            ub.END_ARTIFACT_MARKER,
+            ub.BEGIN_CATEGORY_MARKER,
+            ub.END_CATEGORY_MARKER,
+            ub.BEGIN_MICROBENCH_MARKER,
+            ub.END_MICROBENCH_MARKER,
+            ub.BEGIN_WORKLOAD_MARKER,
+            ub.END_WORKLOAD_MARKER,
+            ub.BEGIN_JSON_MARKER,
+            ub.render_embedded_json_block(manifest),
+            ub.END_JSON_MARKER,
+        ]
+    )
+
+
+def test_checked_in_benchmarks_md_is_in_sync() -> None:
+    """Verifies the repository's root `BENCHMARKS.md` passes `--check` with zero table drift."""
+    assert BENCHMARKS_MD.is_file()
+    rc = ub.main(["--benchmarks-md", str(BENCHMARKS_MD), "--check"])
+    assert rc == 0
+
+
+def test_marker_and_manifest_validation_errors() -> None:
+    """Exercises all validation error branches in marker replacement and JSON extraction."""
+    with pytest.raises(ub.BenchmarkUpdateError, match="Missing or out-of-order markers"):
+        ub._replace_between_markers("no markers here", "<!-- A -->", "<!-- B -->", "body")
+
+    with pytest.raises(ub.BenchmarkUpdateError, match="Embedded JSON markers not found"):
+        ub.extract_embedded_manifest("# No JSON section")
+
+    no_fence = f"{ub.BEGIN_JSON_MARKER}\nplain text\n{ub.END_JSON_MARKER}"
+    with pytest.raises(ub.BenchmarkUpdateError, match="Missing ```json"):
+        ub.extract_embedded_manifest(no_fence)
+
+    bad_json = f"{ub.BEGIN_JSON_MARKER}\n```json\n{{not valid json}}\n```\n{ub.END_JSON_MARKER}"
+    with pytest.raises(ub.BenchmarkUpdateError, match="Invalid embedded JSON"):
+        ub.extract_embedded_manifest(bad_json)
+
+    missing_keys = f'{ub.BEGIN_JSON_MARKER}\n```json\n{{"only": 1}}\n```\n{ub.END_JSON_MARKER}'
+    with pytest.raises(ub.BenchmarkUpdateError, match="missing required top-level keys"):
+        ub.extract_embedded_manifest(missing_keys)
+
+
+def test_parse_warm_gemm_log_and_ingest_diff_report_branches(tmp_path: Path) -> None:
+    """Covers `parse_warm_gemm_log` and all optional branches of `ingest_cloud_tpu_diff_report`.
+
+    Args:
+        tmp_path: Pytest temporary directory fixture.
+    """
+    assert ub.parse_warm_gemm_log("") == []
+    log_text = (
+        "unrelated header line\n"
+        "f32 256x256: best=3.212ms (budget=5.0ms) samples=[3.69, 3.274, 3.212]\n"
+        "bf16 1024x1024: best=28.366ms (budget=60.0ms) samples=[30.033, 28.366]\n"
+    )
+    parsed_warm = ub.parse_warm_gemm_log(log_text)
+    assert len(parsed_warm) == 2
+    assert parsed_warm[0]["dtype"] == "f32"
+    assert parsed_warm[1]["shape"] == "1024x1024"
+
+    base = _sample_manifest()
+    missing_report = tmp_path / "does_not_exist.json"
+    with pytest.raises(ub.BenchmarkUpdateError, match="Failed reading diff report"):
+        ub.ingest_cloud_tpu_diff_report(base, missing_report)
+
+    empty_report = tmp_path / "empty_report.json"
+    empty_report.write_text(json.dumps({"comparisons": []}), encoding="utf-8")
+    with pytest.raises(ub.BenchmarkUpdateError, match="contains no workload comparisons"):
+        ub.ingest_cloud_tpu_diff_report(base, empty_report)
+
+    minimal_report = tmp_path / "minimal_report.json"
+    minimal_report.write_text(
+        json.dumps(
+            {
+                "official_passes": [],
+                "rs_passes": [{"device_kinds": []}],
+                "comparisons": [
+                    {
+                        "name": "op_a",
+                        "category": "math",
+                        "status": "PASS",
+                        "og_duration_ms": 50.0,
+                        "rs_duration_ms": 20.0,
+                        "max_abs_diff": 0.0,
+                    }
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    empty_warm_file = tmp_path / "empty_warm.log"
+    empty_warm_file.write_text("no gemm lines\n", encoding="utf-8")
+    empty_artifacts = tmp_path / "empty_artifacts"
+    empty_artifacts.mkdir()
+
+    updated_min = ub.ingest_cloud_tpu_diff_report(
+        base,
+        minimal_report,
+        warm_log_path=empty_warm_file,
+        artifacts_dir=empty_artifacts,
+    )
+    assert updated_min["cloud_tpu_differential"]["total_workloads"] == 1
+    assert len(updated_min["cloud_tpu_differential"]["warm_gemm"]) == 1
+
+    full_report = tmp_path / "full_report.json"
+    full_report.write_text(
+        json.dumps(
+            {
+                "rounds": 2,
+                "total_workloads": 1,
+                "passed_workloads": 1,
+                "official_passes": [
+                    {
+                        "jax_version": "0.6.2",
+                        "device_count": 4,
+                        "device_kinds": ["TPU v4"],
+                        "maps": {"accel_mapping_count": 32},
+                    }
+                ],
+                "rs_passes": [
+                    {
+                        "jax_version": "0.6.2",
+                        "device_count": 4,
+                        "device_kinds": ["TPU v4"],
+                        "maps": {"accel_mapping_count": 8},
+                    }
+                ],
+                "comparisons": [
+                    {
+                        "name": "op_b",
+                        "category": "linalg_nn",
+                        "status": "PASS",
+                        "og_duration_ms": 120.0,
+                        "rs_duration_ms": 40.0,
+                        "max_abs_diff": 1.0e-5,
+                    }
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    warm_file = tmp_path / "warm.log"
+    warm_file.write_text(log_text, encoding="utf-8")
+    populated_artifacts = tmp_path / "artifacts"
+    populated_artifacts.mkdir()
+    (populated_artifacts / "libtpu.so").write_bytes(b"x" * 1024)
+    (populated_artifacts / "libtpu-0.0.53.1-cp39-abi3-linux_x86_64.whl").write_bytes(b"w" * 512)
+
+    updated_full = ub.ingest_cloud_tpu_diff_report(
+        base,
+        full_report,
+        warm_log_path=warm_file,
+        artifacts_dir=populated_artifacts,
+    )
+    assert len(updated_full["cloud_tpu_differential"]["warm_gemm"]) == 2
+    assert "1,024 B" in updated_full["artifact_footprints"][0]["rs_display"]
+    assert "512 B" in updated_full["artifact_footprints"][2]["rs_display"]
+
+
+def test_local_microbenchmarks_and_default_tpu_client_adapter(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Covers `run_local_microbenchmarks` (both warmup=0 and warmup=1) and `_DefaultTpuBenchClient`.
+
+    Args:
+        monkeypatch: Pytest monkeypatch fixture.
+    """
+    ticks = iter(float(i) * 0.002 for i in range(1, 500))
+    sec_no_warmup = ub.run_local_microbenchmarks(
+        iterations=2,
+        warmup=0,
+        client_factory=_FakeClient,
+        clock=lambda: next(ticks),
+    )
+    assert len(sec_no_warmup["rows"]) == len(ub.LOCAL_MICROBENCH_SPECS)
+
+    monkeypatch.setattr(ub, "_DefaultTpuBenchClient", _FakeClient)
+    sec_default_factory = ub.run_local_microbenchmarks(
+        iterations=1,
+        warmup=1,
+        client_factory=None,
+        clock=lambda: next(ticks),
+    )
+    assert sec_default_factory["iterations"] == 1
+    assert len(sec_default_factory["rows"]) == len(ub.LOCAL_MICROBENCH_SPECS)
+
+
+def test_real_default_tpu_bench_client_adapter_smoke() -> None:
+    """Exercises `_DefaultTpuBenchClient` directly against the live `libtpu.TpuClient` binding."""
+    adapter = ub._DefaultTpuBenchClient()
+    try:
+        payload = b"\x00\x00\x80\x3f" * 4
+        buf = adapter.allocate_raw_buffer(0, 11, (4,), payload)
+        try:
+            exe = adapter.compile_mlir(
+                "module @m {\n"
+                "  func.func public @main(%x: tensor<4xf32>) -> tensor<4xf32> {\n"
+                "    %0 = stablehlo.add %x, %x : tensor<4xf32>\n"
+                "    return %0 : tensor<4xf32>\n"
+                "  }\n"
+                "}\n"
+            )
+            try:
+                out = exe.execute(0, [buf])
+                out.close()
+            finally:
+                exe.close()
+        finally:
+            buf.close()
+    finally:
+        adapter.close()
+
+
+def test_cli_main_and_dunder_main_entrypoint(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Exercises `main` (`--check`, `--run-local`, `--ingest-diff-report`, errors) and `__main__`.
+
+    Args:
+        tmp_path: Pytest temporary directory fixture.
+        monkeypatch: Pytest monkeypatch fixture.
+    """
+    assert ub.main(["--benchmarks-md", str(tmp_path / "missing.md")]) == 1
+
+    broken_md = tmp_path / "broken.md"
+    broken_md.write_text("# Broken without markers\n", encoding="utf-8")
+    assert ub.main(["--benchmarks-md", str(broken_md)]) == 1
+
+    manifest = _sample_manifest()
+    md_file = tmp_path / "BENCHMARKS.md"
+    md_file.write_text(_skeleton_markdown(manifest), encoding="utf-8")
+
+    # Initially tables are empty between markers -> --check fails with exit code 1
+    assert ub.main(["--benchmarks-md", str(md_file), "--check"]) == 1
+
+    # Render in-place -> --check now succeeds with exit code 0
+    assert ub.main(["--benchmarks-md", str(md_file)]) == 0
+    assert ub.main(["--benchmarks-md", str(md_file), "--check"]) == 0
+
+    # Ingest diff report + run-local via CLI
+    rep_file = tmp_path / "diff.json"
+    rep_file.write_text(
+        json.dumps(
+            {
+                "rounds": 2,
+                "total_workloads": 1,
+                "passed_workloads": 1,
+                "comparisons": [
+                    {
+                        "name": "w1",
+                        "category": "arithmetic",
+                        "status": "PASS",
+                        "og_duration_ms": 40.0,
+                        "rs_duration_ms": 10.0,
+                        "max_abs_diff": 0.0,
+                    }
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    assert (
+        ub.main(
+            [
+                "--benchmarks-md",
+                str(md_file),
+                "--ingest-diff-report",
+                str(rep_file),
+                "--run-local",
+                "--iterations",
+                "1",
+            ],
+            client_factory=_FakeClient,
+        )
+        == 0
+    )
+    assert ub.main(["--benchmarks-md", str(md_file), "--check"]) == 0
+
+    # Exercise `if __name__ == "__main__":` via runpy
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        ["update_benchmarks.py", "--benchmarks-md", str(md_file), "--check"],
+    )
+    with pytest.raises(SystemExit) as exc_info:
+        runpy.run_path(str(Path(ub.__file__).resolve()), run_name="__main__")
+    assert exc_info.value.code == 0

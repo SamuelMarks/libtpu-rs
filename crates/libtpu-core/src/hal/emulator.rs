@@ -13,6 +13,8 @@
 pub mod core_engine;
 /// Virtual `PCIe` `VFIO`/`Gasket` device backend (`VirtualVfioGasketDevice`).
 pub mod device;
+/// Cache-blocked (`64x64x64`) and `std::thread::scope` multi-threaded host GEMM & convolution kernels.
+pub mod tiled_gemm;
 
 pub use core_engine::{
     ArchitecturalBitStreamEngine, BitstreamExecutionSummary, HBM_CMEM_RODATA_BASE,
@@ -25,4 +27,9 @@ pub use device::{
     BAR2_OUTPUT_ADDR_TABLE_OFFSET, BAR2_OUTPUT_COUNT_CSR_OFFSET, BAR2_OUTPUT_LEN_TABLE_OFFSET,
     BAR2_SC_IMEM_LEN_CSR_OFFSET, VirtualVfioGasketDevice, encode_device_hbm_iova,
     unpack_device_hbm_iova,
+};
+pub use tiled_gemm::{
+    GEMM_PARALLEL_THRESHOLD, GEMM_TILE_DIM, batched_tiled_gemm_f32, batched_tiled_gemm_f64,
+    compute_row_major_strides, eval_convolution_nd_tiled, eval_dot_general_bytes_fast,
+    eval_dot_general_nd_tiled, pack_f32_to_bytes, pack_permuted_nd, unpack_bytes_to_f32,
 };

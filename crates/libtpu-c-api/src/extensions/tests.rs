@@ -482,6 +482,31 @@ fn test_layer2_real_handle_extension_lifecycles() {
                 .is_null()
         );
         assert_eq!(param_layouts.num_layouts, 2);
+
+        let zero_prog = libtpu_core::compiler::CompiledProgram::compile(
+            "mlir",
+            b"module @z { func.func @main() -> tensor<4xf32> { %0 = stablehlo.iota dim = 0 : tensor<4xf32> return %0 : tensor<4xf32> } }",
+            b"",
+        );
+        assert!(zero_prog.is_ok());
+        if let Ok(z_prog) = zero_prog {
+            let z_ex = libtpu_core::pjrt::PjrtCoreExecutable::new(z_prog);
+            let mut z_pjrt_ex = crate::pjrt_types::PJRT_Executable::new(z_ex);
+            let mut z_param_layouts = PJRT_Layouts_PJRT_Executable_Layouts_Args {
+                struct_size: size_of::<PJRT_Layouts_PJRT_Executable_Layouts_Args>(),
+                extension_start: ptr::null_mut(),
+                executable: ptr::addr_of_mut!(z_pjrt_ex),
+                num_layouts: 99,
+                layouts: ptr::null(),
+            };
+            assert!(
+                PJRT_Layouts_Executable_GetParameterLayouts(
+                    ptr::addr_of_mut!(z_param_layouts).cast()
+                )
+                .is_null()
+            );
+            assert_eq!(z_param_layouts.num_layouts, 0);
+        }
         let mut out_layouts = PJRT_Layouts_PJRT_Executable_Layouts_Args {
             struct_size: size_of::<PJRT_Layouts_PJRT_Executable_Layouts_Args>(),
             extension_start: ptr::null_mut(),
@@ -5545,6 +5570,43 @@ fn test_extensions_exhaustive_edge_and_error_contracts() {
             };
             assert!(PJRT_Buffer_Destroy(ptr::addr_of_mut!(bd).cast()).is_null());
         }
+
+        // Exercise GetDefaultLayout for Invalid (0) and Pred (1) 2D multi-tile serialization
+        let dims_2d = [4_i64, 4];
+        for elem_code in [0_i32, 1_i32] {
+            let mut gdl = PJRT_Layouts_PJRT_Client_GetDefaultLayout_Args {
+                struct_size: size_of::<PJRT_Layouts_PJRT_Client_GetDefaultLayout_Args>(),
+                extension_start: ptr::null_mut(),
+                client,
+                elem_type: elem_code,
+                pad: 0,
+                dims: dims_2d.as_ptr(),
+                num_dims: 2,
+                layout: ptr::null_mut(),
+            };
+            assert!(PJRT_Layouts_Client_GetDefaultLayout(ptr::addr_of_mut!(gdl).cast()).is_null());
+            assert!(!gdl.layout.is_null());
+            let mut ser = PJRT_Layouts_MemoryLayout_Serialize_Args {
+                struct_size: size_of::<PJRT_Layouts_MemoryLayout_Serialize_Args>(),
+                extension_start: ptr::null_mut(),
+                layout: gdl.layout,
+                serialized_bytes: ptr::null(),
+                serialized_bytes_size: 0,
+                serialized_layout: ptr::null_mut(),
+                serialized_layout_deleter: None,
+            };
+            assert!(PJRT_Layouts_MemoryLayout_Serialize(ptr::addr_of_mut!(ser).cast()).is_null());
+            if let Some(del) = ser.serialized_layout_deleter {
+                del(ser.serialized_layout);
+            }
+            let mut mld = PJRT_Layouts_MemoryLayout_Destroy_Args {
+                struct_size: size_of::<PJRT_Layouts_MemoryLayout_Destroy_Args>(),
+                extension_start: ptr::null_mut(),
+                layout: gdl.layout,
+            };
+            assert!(PJRT_Layouts_MemoryLayout_Destroy(ptr::addr_of_mut!(mld).cast()).is_null());
+        }
+
         let mut cli_del = PJRT_Client_Destroy_Args {
             struct_size: size_of::<PJRT_Client_Destroy_Args>(),
             extension_start: ptr::null_mut(),

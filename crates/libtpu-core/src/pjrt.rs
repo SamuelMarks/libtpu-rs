@@ -991,6 +991,186 @@ impl PjrtCoreLoadedExecutable {
         Ok(out_buffers)
     }
 
+    /// Reconstructs a global tensor byte buffer from per-device shard byte buffers according to
+    /// `sharding` (`xla.OpSharding`).
+    ///
+    /// # Arguments
+    ///
+    /// * `global_shape` - Unpartitioned global tensor [`Shape`].
+    /// * `sharding` - Parameter [`crate::proto::OpShardingProto`].
+    /// * `per_dev_bytes` - Per-device raw shard buffers indexed by addressable partition `0..N`.
+    #[allow(clippy::indexing_slicing)]
+    fn stitch_global_input_from_shards(
+        global_shape: &Shape,
+        sharding: &crate::proto::OpShardingProto,
+        per_dev_bytes: &[Vec<u8>],
+    ) -> Vec<u8> {
+        if sharding.r#type != 3 || sharding.tile_assignment_dimensions.is_empty() {
+            return per_dev_bytes.first().cloned().unwrap_or_default();
+        }
+        let rank = global_shape.rank();
+        let data_tile_dims: Vec<i64> = (0..rank)
+            .map(|ax| {
+                sharding
+                    .tile_assignment_dimensions
+                    .get(ax)
+                    .copied()
+                    .unwrap_or(1)
+                    .max(1)
+            })
+            .collect();
+        let rep_factor = if sharding.replicate_on_last_tile_dim {
+            usize::try_from(
+                sharding
+                    .tile_assignment_dimensions
+                    .last()
+                    .copied()
+                    .unwrap_or(1)
+                    .max(1),
+            )
+            .unwrap_or(1)
+        } else {
+            1
+        };
+        let shard_dims: Vec<i64> = (0..rank)
+            .map(|ax| {
+                let g = global_shape.dims.get(ax).copied().unwrap_or(1).max(1);
+                let t = data_tile_dims.get(ax).copied().unwrap_or(1).max(1);
+                (g + t - 1) / t
+            })
+            .collect();
+        let tile_sh = Shape {
+            element_type: ElementType::S32,
+            dims: data_tile_dims,
+            dynamic_dims: vec![false; rank],
+            layout: crate::types::MemoryLayout::default_tpu_tiled(rank),
+        };
+        let shard_sh = Shape {
+            element_type: global_shape.element_type,
+            dims: shard_dims.clone(),
+            dynamic_dims: vec![false; rank],
+            layout: global_shape.layout.clone(),
+        };
+        let et = global_shape.element_type;
+        let mut global_f64 = vec![0.0_f64; global_shape.element_count()];
+        for tile_lin in 0..tile_sh.element_count() {
+            let t_coords = tile_sh.linear_to_coords(tile_lin);
+            let dev_slot = tile_lin.saturating_mul(rep_factor);
+            let dev_idx = sharding
+                .tile_assignment_devices
+                .get(dev_slot)
+                .and_then(|&d| usize::try_from(d).ok())
+                .unwrap_or(tile_lin);
+            let shard_vals = per_dev_bytes
+                .get(dev_idx)
+                .map(|b| et.unpack_to_f64_vec(b))
+                .unwrap_or_default();
+            for s_lin in 0..shard_sh.element_count() {
+                let s_coords = shard_sh.linear_to_coords(s_lin);
+                let mut g_coords = Vec::with_capacity(rank);
+                let mut valid = true;
+                for ax in 0..rank {
+                    let s_ext =
+                        usize::try_from(shard_dims.get(ax).copied().unwrap_or(1)).unwrap_or(1);
+                    let g_ext = usize::try_from(global_shape.dims.get(ax).copied().unwrap_or(1))
+                        .unwrap_or(1);
+                    let gc = t_coords.get(ax).copied().unwrap_or(0) * s_ext
+                        + s_coords.get(ax).copied().unwrap_or(0);
+                    if gc >= g_ext {
+                        valid = false;
+                        break;
+                    }
+                    g_coords.push(gc);
+                }
+                if valid {
+                    let g_lin = global_shape.coords_to_linear(&g_coords).unwrap_or(0);
+                    global_f64[g_lin] = shard_vals.get(s_lin).copied().unwrap_or(0.0);
+                }
+            }
+        }
+        et.pack_from_f64_slice(&global_f64)
+    }
+
+    /// Extracts device `dev_idx`'s local shard byte buffer from `global_bytes` according to `sharding`.
+    ///
+    /// # Arguments
+    ///
+    /// * `global_shape` - Unpartitioned global output [`Shape`].
+    /// * `local_shape` - Per-partition local output [`Shape`].
+    /// * `sharding` - Output [`crate::proto::OpShardingProto`].
+    /// * `global_bytes` - Global output tensor byte buffer.
+    /// * `dev_idx` - Partition index (`0..num_partitions`).
+    #[allow(clippy::indexing_slicing)]
+    fn extract_device_shard_from_global(
+        global_shape: &Shape,
+        local_shape: &Shape,
+        sharding: &crate::proto::OpShardingProto,
+        global_bytes: &[u8],
+        dev_idx: usize,
+    ) -> Vec<u8> {
+        if sharding.r#type != 3 || sharding.tile_assignment_dimensions.is_empty() {
+            return global_bytes.to_vec();
+        }
+        let rank = global_shape.rank();
+        let data_tile_dims: Vec<i64> = (0..rank)
+            .map(|ax| {
+                sharding
+                    .tile_assignment_dimensions
+                    .get(ax)
+                    .copied()
+                    .unwrap_or(1)
+                    .max(1)
+            })
+            .collect();
+        let rep_factor = if sharding.replicate_on_last_tile_dim {
+            usize::try_from(
+                sharding
+                    .tile_assignment_dimensions
+                    .last()
+                    .copied()
+                    .unwrap_or(1)
+                    .max(1),
+            )
+            .unwrap_or(1)
+        } else {
+            1
+        };
+        let tile_sh = Shape {
+            element_type: ElementType::S32,
+            dims: data_tile_dims,
+            dynamic_dims: vec![false; rank],
+            layout: crate::types::MemoryLayout::default_tpu_tiled(rank),
+        };
+        let dev_i64 = i64::try_from(dev_idx).unwrap_or(0);
+        let flat_pos = sharding
+            .tile_assignment_devices
+            .iter()
+            .position(|&d| d == dev_i64)
+            .unwrap_or(dev_idx);
+        let tile_lin = flat_pos / rep_factor.max(1);
+        let t_coords = tile_sh.linear_to_coords(tile_lin);
+        let et = global_shape.element_type;
+        let global_vals = et.unpack_to_f64_vec(global_bytes);
+        let mut local_vals = vec![0.0_f64; local_shape.element_count()];
+        for (s_lin, dst_val) in local_vals.iter_mut().enumerate() {
+            let s_coords = local_shape.linear_to_coords(s_lin);
+            let mut g_coords = Vec::with_capacity(rank);
+            for ax in 0..rank {
+                let l_ext =
+                    usize::try_from(local_shape.dims.get(ax).copied().unwrap_or(1)).unwrap_or(1);
+                let g_ext =
+                    usize::try_from(global_shape.dims.get(ax).copied().unwrap_or(1)).unwrap_or(1);
+                let gc = (t_coords.get(ax).copied().unwrap_or(0) * l_ext
+                    + s_coords.get(ax).copied().unwrap_or(0))
+                .min(g_ext.saturating_sub(1));
+                g_coords.push(gc);
+            }
+            let g_lin = global_shape.coords_to_linear(&g_coords).unwrap_or(0);
+            *dst_val = global_vals.get(g_lin).copied().unwrap_or(0.0);
+        }
+        et.pack_from_f64_slice(&local_vals)
+    }
+
     /// Executes the loaded program across all `addressable_devices` (`PJRT_LoadedExecutable_Execute`),
     /// returning one `Vec<PjrtCoreBuffer>` output list per addressable device, and synchronizing
     /// cross-replica collective operations (`AllReduce`, `AllGather`, `ReduceScatter`, `AllToAll`,
@@ -1016,6 +1196,94 @@ impl PjrtCoreLoadedExecutable {
             });
         }
         let prog = &self.executable.program;
+        let num_devs = self.addressable_devices.len();
+        let mut has_manual_spmd_body = false;
+        for b in &prog.instruction_bundles {
+            if b.attrs.custom_call_target == "SPMDFullToShardShape"
+                || b.attrs.custom_call_target == "SPMDShardToFullShape"
+            {
+                has_manual_spmd_body = true;
+                break;
+            }
+        }
+        if prog.num_partitions > 1
+            && num_devs > 1
+            && !prog.explicit_parameter_shardings.is_empty()
+            && !has_manual_spmd_body
+        {
+            let mut per_param_dev_bytes: Vec<Vec<Vec<u8>>> =
+                vec![Vec::with_capacity(num_devs); prog.global_parameter_shapes.len()];
+            for dev_idx in 0..num_devs {
+                let dev_in = per_device_inputs.get(dev_idx).copied().unwrap_or(&[]);
+                for (p_idx, p_vec) in per_param_dev_bytes.iter_mut().enumerate() {
+                    if let Some(&buf) = dev_in.get(p_idx) {
+                        if buf.is_deleted() {
+                            return Err(LibTpuError::BufferDeleted {
+                                buffer_id: buf.id.0,
+                            });
+                        }
+                        p_vec.push(buf.to_host_bytes()?);
+                    } else {
+                        p_vec.push(Vec::new());
+                    }
+                }
+            }
+            let mut global_inputs = Vec::with_capacity(prog.global_parameter_shapes.len());
+            for (p_idx, glob_sh) in prog.global_parameter_shapes.iter().enumerate() {
+                let default_sharding = crate::proto::OpShardingProto::default();
+                let sh_proto = prog
+                    .parameter_shardings
+                    .get(p_idx)
+                    .unwrap_or(&default_sharding);
+                let shards = per_param_dev_bytes
+                    .get(p_idx)
+                    .map_or(&[][..], Vec::as_slice);
+                global_inputs.push(Self::stitch_global_input_from_shards(
+                    glob_sh, sh_proto, shards,
+                ));
+            }
+            let mut vm = crate::hal::TpuCoreVmState::new();
+            let global_outs =
+                vm.execute_compiled_program(prog, global_inputs, prog.output_shapes.len());
+            let mut all_dev_outputs = Vec::with_capacity(num_devs);
+            for (dev_idx, &dev_id) in self.addressable_devices.iter().enumerate() {
+                let mut dev_out_bufs = Vec::with_capacity(prog.output_shapes.len());
+                for (out_idx, local_sh) in prog.output_shapes.iter().enumerate() {
+                    let glob_sh = prog.global_output_shapes.get(out_idx).unwrap_or(local_sh);
+                    let default_sharding = crate::proto::OpShardingProto::default();
+                    let out_sh_proto = prog
+                        .output_shardings
+                        .get(out_idx)
+                        .unwrap_or(&default_sharding);
+                    let glob_bytes = global_outs.get(out_idx).map_or(&[][..], Vec::as_slice);
+                    let mut shard_bytes = Self::extract_device_shard_from_global(
+                        glob_sh,
+                        local_sh,
+                        out_sh_proto,
+                        glob_bytes,
+                        dev_idx,
+                    );
+                    let unpadded = local_sh.unpadded_byte_size().0;
+                    shard_bytes.resize(unpadded, 0);
+                    let addr = self.hal.allocate_device_memory(
+                        dev_id,
+                        MemoryKind::DeviceHbm,
+                        local_sh.on_device_byte_size(),
+                    )?;
+                    self.hal.write_device_memory(dev_id, addr, &shard_bytes)?;
+                    dev_out_bufs.push(PjrtCoreBuffer::new(
+                        dev_id,
+                        memory_id,
+                        local_sh.clone(),
+                        addr,
+                        Arc::clone(&self.hal),
+                    ));
+                }
+                all_dev_outputs.push(dev_out_bufs);
+            }
+            return Ok(all_dev_outputs);
+        }
+
         let has_collective = prog.instruction_bundles.iter().any(|b| {
             matches!(
                 b.opcode,
@@ -1463,16 +1731,16 @@ impl PjrtCoreClient {
         Ok(Self::from_topology(hal, spec, process_index))
     }
 
-    /// Creates a [`PjrtCoreClient`] from a [`TpuInitConfig`] using [`crate::hal::HalBackend::from_config`].
+    /// Creates a [`PjrtCoreClient`] from a [`TpuInitConfig`] using [`crate::hal::create_default_hal`].
     ///
     /// # Arguments
     ///
     /// * `config` - Initialization configuration.
     #[must_use]
     pub fn from_config(config: &TpuInitConfig) -> Self {
-        let backend = crate::hal::HalBackend::from_config(config);
-        let spec = backend.topology_spec();
-        let hal: Arc<dyn TpuHal> = Arc::new(backend);
+        let hal = crate::hal::create_default_hal(config);
+        let fallback_topo = crate::hal::HalBackend::from_config(config).topology_spec();
+        let spec = hal.discover_topology().unwrap_or(fallback_topo);
         Self::from_topology(hal, spec, config.process_index)
     }
 
@@ -1529,15 +1797,16 @@ impl PjrtCoreClient {
         &self,
         local_hardware_id: i32,
     ) -> LibTpuResult<&PjrtCoreDevice> {
-        self.devices
-            .iter()
-            .find(|d| {
-                d.description.spec.is_addressable
-                    && d.description.spec.local_hardware_id.0 == local_hardware_id
-            })
-            .ok_or_else(|| LibTpuError::DeviceNotFound {
-                device_id: u32::try_from(local_hardware_id).unwrap_or(u32::MAX),
-            })
+        for dev in &self.devices {
+            if dev.description.spec.is_addressable
+                && dev.description.spec.local_hardware_id.0 == local_hardware_id
+            {
+                return Ok(dev);
+            }
+        }
+        Err(LibTpuError::DeviceNotFound {
+            device_id: u32::try_from(local_hardware_id).unwrap_or(u32::MAX),
+        })
     }
 
     /// Computes the default device assignment array of length `num_replicas * num_partitions`
@@ -1694,7 +1963,11 @@ impl PjrtCoreClient {
         code: &[u8],
         compile_options: &[u8],
     ) -> LibTpuResult<PjrtCoreLoadedExecutable> {
-        let program = CompiledProgram::compile(format, code, compile_options)?;
+        let mut program = CompiledProgram::compile(format, code, compile_options)?;
+        if program.mosaic_metadata.compilation_target.is_empty() {
+            program.mosaic_metadata.compilation_target =
+                String::from(self.topology.spec.generation.short_name());
+        }
         let addr_devs = self.resolve_executable_addressable_devices(&program, compile_options);
         let executable = PjrtCoreExecutable::new(program);
         Ok(PjrtCoreLoadedExecutable::new(
@@ -1763,7 +2036,14 @@ impl PjrtCoreClient {
     /// Returns [`LibTpuError::InvalidArgument`] if `base_addr` is not currently mapped.
     pub fn dma_unmap(&self, base_addr: u64) -> LibTpuResult<()> {
         let mut guard = self.dma_mappings.lock();
-        let Some(pos) = guard.iter().position(|&(addr, _)| addr == base_addr) else {
+        let mut found_pos = None;
+        for (idx, &(addr, _)) in guard.iter().enumerate() {
+            if addr == base_addr {
+                found_pos = Some(idx);
+                break;
+            }
+        }
+        let Some(pos) = found_pos else {
             return Err(LibTpuError::InvalidArgument {
                 parameter: "base_addr",
                 reason: format!("DMA mapping {base_addr:#x} not found"),
@@ -2736,6 +3016,301 @@ mod tests {
         let staged = stream.shared_staged_bytes();
         staged.lock().extend_from_slice(&[1, 2, 3, 4]);
         assert_eq!(stream.shared_staged_bytes().lock().len(), 4);
+        Ok(())
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines, unused_qualifications)]
+    fn test_pjrt_spmd_shard_stitching_and_extraction_exhaustive() -> LibTpuResult<()> {
+        let sim_client = PjrtCoreClient::from_simulated(&TpuInitConfig::default());
+        assert_eq!(sim_client.addressable_device_indices.len(), 4);
+
+        // Mosaic compilation_target already populated (`!is_empty()` branch)
+        let mosaic_mlir = br#"module @m attributes {tpu.compilation_target = "v6e"} {
+          func.func @main(%x: tensor<4xf32>) -> tensor<4xf32> {
+            return %x : tensor<4xf32>
+          }
+        }"#;
+        let m_loaded = sim_client.compile_and_load("mlir", mosaic_mlir, b"")?;
+        assert_eq!(
+            m_loaded
+                .executable
+                .program
+                .mosaic_metadata
+                .compilation_target,
+            "v6e"
+        );
+
+        let empty_type3 = crate::proto::OpShardingProto {
+            r#type: 3,
+            tile_assignment_dimensions: Vec::new(),
+            ..crate::proto::OpShardingProto::default()
+        };
+        let one_sh = Shape::new(ElementType::F32, vec![4], None, None)?;
+        let _ = PjrtCoreLoadedExecutable::stitch_global_input_from_shards(
+            &one_sh,
+            &empty_type3,
+            &[vec![1_u8; 16]],
+        );
+        let _ = PjrtCoreLoadedExecutable::extract_device_shard_from_global(
+            &one_sh,
+            &one_sh,
+            &empty_type3,
+            &[1_u8; 16],
+            0,
+        );
+
+        let cfg_1dev = TpuInitConfig {
+            chips_per_host_bounds: crate::types::ChipCoordinates::new(1, 1, 1),
+            visible_devices: Some(vec![DeviceId(0)]),
+            ..TpuInitConfig::default()
+        };
+        let sim_1 = PjrtCoreClient::from_simulated(&cfg_1dev);
+        let spmd_1_src = br#"module @s1 {
+          sdy.mesh @m = <["x"=2]>
+          func.func @main(%x: tensor<4xf32> {mhlo.sharding = "{replicated}"}) -> tensor<4xf32> {
+            return %x : tensor<4xf32>
+          }
+        }"#;
+        let spmd_1_exe = sim_1.compile_and_load("mlir", spmd_1_src, b"")?;
+        let b1 = sim_1.buffer_from_host(DeviceId(0), one_sh.clone(), &[0_u8; 16])?;
+        let r1 = [&b1];
+        let _ = spmd_1_exe.execute_all_devices(MemorySpaceId(0), &[&r1])?;
+
+        let manual_spmd_src = br#"module @ms {
+          sdy.mesh @m = <["x"=4]>
+          func.func @main(%x: tensor<4xf32> {mhlo.sharding = "{replicated}"}) -> tensor<4xf32> {
+            %0 = stablehlo.custom_call @SPMDFullToShardShape(%x) {call_target_name = "SPMDFullToShardShape", mhlo.sharding = "{manual}"} : (tensor<4xf32>) -> tensor<4xf32>
+            return %0 : tensor<4xf32>
+          }
+        }"#;
+        let manual_exe = sim_client.compile_and_load("mlir", manual_spmd_src, b"")?;
+        let mb0 = sim_client.buffer_from_host(DeviceId(0), one_sh.clone(), &[0_u8; 16])?;
+        let mb1 = sim_client.buffer_from_host(DeviceId(1), one_sh.clone(), &[0_u8; 16])?;
+        let mb2 = sim_client.buffer_from_host(DeviceId(2), one_sh.clone(), &[0_u8; 16])?;
+        let mb3 = sim_client.buffer_from_host(DeviceId(3), one_sh, &[0_u8; 16])?;
+        let mr0 = [&mb0];
+        let mr1 = [&mb1];
+        let mr2 = [&mb2];
+        let mr3 = [&mb3];
+        let _ = manual_exe.execute_all_devices(MemorySpaceId(0), &[&mr0, &mr1, &mr2, &mr3])?;
+
+        let unannotated_part_src = br"module @unsh {
+          func.func @main(%x: tensor<4xf32>) -> tensor<4xf32> {
+            return %x : tensor<4xf32>
+          }
+        }";
+        let part4_opts = crate::proto::CompileOptionsProto {
+            executable_build_options: Some(crate::proto::ExecutableBuildOptionsProto {
+                num_partitions: 4,
+                ..crate::proto::ExecutableBuildOptionsProto::default()
+            }),
+            ..crate::proto::CompileOptionsProto::default()
+        };
+        let part4_bytes = prost::Message::encode_to_vec(&part4_opts);
+        let unannotated_exe =
+            sim_client.compile_and_load("mlir", unannotated_part_src, &part4_bytes)?;
+        let _ = unannotated_exe.execute_all_devices(MemorySpaceId(0), &[&mr0, &mr1, &mr2, &mr3])?;
+
+        let shard_to_full_only_src = br#"module @ms_rs {
+          sdy.mesh @m = <["x"=4]>
+          func.func @main(%x: tensor<4xf32> {mhlo.sharding = "{replicated}"}) -> tensor<4xf32> {
+            %0 = "stablehlo.reduce_scatter"(%x) ({
+            ^bb0(%a: tensor<f32>, %b: tensor<f32>):
+              %s = stablehlo.add %a, %b : tensor<f32>
+              stablehlo.return %s : tensor<f32>
+            }) {scatter_dimension = 0 : i64} : (tensor<4xf32>) -> tensor<1xf32>
+            %1 = stablehlo.custom_call @SPMDShardToFullShape(%0) {call_target_name = "SPMDShardToFullShape", mhlo.sharding = "{devices=[4]<=[4]}"} : (tensor<1xf32>) -> tensor<4xf32>
+            return %1 : tensor<4xf32>
+          }
+        }"#;
+        let rs_exe = sim_client.compile_and_load("mlir", shard_to_full_only_src, b"")?;
+        let rs_in = ElementType::F32.pack_from_f64_slice(&[1.0, 2.0, 3.0, 4.0]);
+        let vec4_sh = Shape::new(ElementType::F32, vec![4], None, None)?;
+        let scatter_buf_0 = sim_client.buffer_from_host(DeviceId(0), vec4_sh.clone(), &rs_in)?;
+        let scatter_buf_1 = sim_client.buffer_from_host(DeviceId(1), vec4_sh.clone(), &rs_in)?;
+        let scatter_buf_2 = sim_client.buffer_from_host(DeviceId(2), vec4_sh.clone(), &rs_in)?;
+        let scatter_buf_3 = sim_client.buffer_from_host(DeviceId(3), vec4_sh, &rs_in)?;
+        let scatter_args_0 = [&scatter_buf_0];
+        let scatter_args_1 = [&scatter_buf_1];
+        let scatter_args_2 = [&scatter_buf_2];
+        let scatter_args_3 = [&scatter_buf_3];
+        let rs_outs = rs_exe.execute_all_devices(
+            MemorySpaceId(0),
+            &[
+                &scatter_args_0,
+                &scatter_args_1,
+                &scatter_args_2,
+                &scatter_args_3,
+            ],
+        )?;
+        let out_bytes_0 = rs_outs
+            .first()
+            .and_then(|row| row.first())
+            .map_or_else(|| Ok(Vec::new()), PjrtCoreBuffer::to_host_bytes)?;
+        let out_bytes_3 = rs_outs
+            .get(3)
+            .and_then(|row| row.first())
+            .map_or_else(|| Ok(Vec::new()), PjrtCoreBuffer::to_host_bytes)?;
+        assert_eq!(ElementType::F32.unpack_to_f64_vec(&out_bytes_0), vec![4.0]);
+        assert_eq!(ElementType::F32.unpack_to_f64_vec(&out_bytes_3), vec![16.0]);
+
+        // Non-divisible global shape [3, 4] tiled [2, 2] triggers `gc >= g_ext` padding skip
+        let odd_glob_sh = Shape::new(ElementType::F32, vec![3, 4], None, None)?;
+        let odd_tiled = crate::proto::OpShardingProto {
+            r#type: 3,
+            tile_assignment_dimensions: vec![2, 2],
+            tile_assignment_devices: vec![0, 1, 2, 3],
+            replicate_on_last_tile_dim: false,
+            ..crate::proto::OpShardingProto::default()
+        };
+        let _ = PjrtCoreLoadedExecutable::stitch_global_input_from_shards(
+            &odd_glob_sh,
+            &odd_tiled,
+            &[
+                vec![1_u8; 16],
+                vec![1_u8; 16],
+                vec![1_u8; 16],
+                vec![1_u8; 16],
+            ],
+        );
+
+        // Direct unit coverage of stitch_global_input_from_shards & extract_device_shard_from_global
+        let glob_sh = Shape::new(ElementType::F32, vec![4, 4], None, None)?;
+        let loc_sh = Shape::new(ElementType::F32, vec![2, 2], None, None)?;
+        let rep_proto = crate::proto::OpShardingProto::default();
+        assert_eq!(
+            PjrtCoreLoadedExecutable::stitch_global_input_from_shards(&glob_sh, &rep_proto, &[])
+                .len(),
+            0
+        );
+        let one_dev = vec![vec![1_u8; 64]];
+        assert_eq!(
+            PjrtCoreLoadedExecutable::stitch_global_input_from_shards(
+                &glob_sh, &rep_proto, &one_dev
+            )
+            .len(),
+            64
+        );
+        assert_eq!(
+            PjrtCoreLoadedExecutable::extract_device_shard_from_global(
+                &glob_sh,
+                &glob_sh,
+                &rep_proto,
+                &[7_u8; 64],
+                0
+            )
+            .len(),
+            64
+        );
+
+        let partial_rep_proto = crate::proto::OpShardingProto {
+            r#type: 3,
+            tile_assignment_dimensions: vec![2, 1, 2],
+            tile_assignment_devices: vec![0, 1, 2, 3],
+            replicate_on_last_tile_dim: true,
+            ..crate::proto::OpShardingProto::default()
+        };
+        let half_sh = Shape::new(ElementType::F32, vec![2, 4], None, None)?;
+        let short_shards = vec![vec![1_u8; 8], Vec::new(), vec![2_u8; 32], Vec::new()];
+        let stitched_partial = PjrtCoreLoadedExecutable::stitch_global_input_from_shards(
+            &glob_sh,
+            &partial_rep_proto,
+            &short_shards,
+        );
+        assert_eq!(stitched_partial.len(), 64);
+        assert_eq!(
+            PjrtCoreLoadedExecutable::extract_device_shard_from_global(
+                &glob_sh,
+                &half_sh,
+                &partial_rep_proto,
+                &[3_u8; 16],
+                99,
+            )
+            .len(),
+            32
+        );
+
+        let tiled_2x2 = crate::proto::OpShardingProto {
+            r#type: 3,
+            tile_assignment_dimensions: vec![2, 2],
+            tile_assignment_devices: Vec::new(),
+            replicate_on_last_tile_dim: false,
+            ..crate::proto::OpShardingProto::default()
+        };
+        let s0 = ElementType::F32.pack_from_f64_slice(&[1.0, 2.0, 5.0, 6.0]);
+        let s1 = ElementType::F32.pack_from_f64_slice(&[3.0, 4.0, 7.0, 8.0]);
+        let s2 = ElementType::F32.pack_from_f64_slice(&[9.0, 10.0, 13.0, 14.0]);
+        let s3 = ElementType::F32.pack_from_f64_slice(&[11.0, 12.0, 15.0, 16.0]);
+        let stitched_2x2 = PjrtCoreLoadedExecutable::stitch_global_input_from_shards(
+            &glob_sh,
+            &tiled_2x2,
+            &[s0, s1, s2, s3.clone()],
+        );
+        let expected_glob: Vec<f64> = (1..=16).map(f64::from).collect();
+        assert_eq!(
+            ElementType::F32.unpack_to_f64_vec(&stitched_2x2),
+            expected_glob
+        );
+        let extracted_s3 = PjrtCoreLoadedExecutable::extract_device_shard_from_global(
+            &glob_sh,
+            &loc_sh,
+            &tiled_2x2,
+            &stitched_2x2,
+            3,
+        );
+        assert_eq!(extracted_s3, s3);
+
+        // Full auto-SPMD execute_all_devices (live buffers, empty row, deleted buffer error)
+        let spmd_mlir = br#"module @spmd {
+          sdy.mesh @m = <["x"=4]>
+          func.func @main(%x: tensor<4x2xf32> {mhlo.sharding = "{devices=[4,1]<=[4]}"}) -> (tensor<4x2xf32> {mhlo.sharding = "{devices=[4,1]<=[4]}"}) {
+            %0 = stablehlo.add %x, %x : tensor<4x2xf32>
+            return %0 : tensor<4x2xf32>
+          }
+        }"#;
+        let spmd_loaded = sim_client.compile_and_load("mlir", spmd_mlir, b"")?;
+        let row_sh = Shape::new(ElementType::F32, vec![1, 2], None, None)?;
+        let d0 = sim_client.buffer_from_host(
+            DeviceId(0),
+            row_sh.clone(),
+            &ElementType::F32.pack_from_f64_slice(&[1.0, 2.0]),
+        )?;
+        let d1 = sim_client.buffer_from_host(
+            DeviceId(1),
+            row_sh.clone(),
+            &ElementType::F32.pack_from_f64_slice(&[3.0, 4.0]),
+        )?;
+        let d2 = sim_client.buffer_from_host(
+            DeviceId(2),
+            row_sh.clone(),
+            &ElementType::F32.pack_from_f64_slice(&[5.0, 6.0]),
+        )?;
+        let d3 = sim_client.buffer_from_host(
+            DeviceId(3),
+            row_sh,
+            &ElementType::F32.pack_from_f64_slice(&[7.0, 8.0]),
+        )?;
+        let s_r0 = [&d0];
+        let s_r1 = [&d1];
+        let s_r2 = [&d2];
+        let s_r3 = [&d3];
+        let outs_ok =
+            spmd_loaded.execute_all_devices(MemorySpaceId(0), &[&s_r0, &s_r1, &s_r2, &s_r3])?;
+        assert_eq!(outs_ok.len(), 4);
+
+        // Missing input row (`else { p_vec.push(Vec::new()) }`)
+        let empty_row: [&PjrtCoreBuffer; 0] = [];
+        let outs_sparse =
+            spmd_loaded.execute_all_devices(MemorySpaceId(0), &[&s_r0, &empty_row])?;
+        assert_eq!(outs_sparse.len(), 4);
+
+        // Deleted buffer in auto-SPMD returns BufferDeleted
+        d0.delete()?;
+        assert!(matches!(
+            spmd_loaded.execute_all_devices(MemorySpaceId(0), &[&s_r0, &s_r1, &s_r2, &s_r3]),
+            Err(LibTpuError::BufferDeleted { .. })
+        ));
         Ok(())
     }
 }

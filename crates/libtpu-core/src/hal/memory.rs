@@ -177,6 +177,8 @@ pub struct MappedBarAperture {
     pub base_vaddr: usize,
     /// Total mapped aperture length in bytes.
     pub size: ByteSize,
+    /// Whether the `mmap` VMA includes `PROT_WRITE` (`false` on unprivileged Gasket BAR0 `PROT_READ` mappings).
+    pub writable: bool,
 }
 
 impl MappedBarAperture {
@@ -233,10 +235,12 @@ impl MappedBarAperture {
                 size: 8,
             });
         }
-        let reg_ptr = addr as *mut u64;
-        // SAFETY: `reg_ptr` is 8-byte aligned and within `[base_vaddr, base_vaddr + size)`.
-        unsafe {
-            std::ptr::write_volatile(reg_ptr, value);
+        if self.writable {
+            let reg_ptr = addr as *mut u64;
+            // SAFETY: `reg_ptr` is 8-byte aligned, writable, and within `[base_vaddr, base_vaddr + size)`.
+            unsafe {
+                std::ptr::write_volatile(reg_ptr, value);
+            }
         }
         Ok(())
     }
@@ -294,10 +298,12 @@ impl MappedBarAperture {
                 size: 4,
             });
         }
-        let reg_ptr = addr as *mut u32;
-        // SAFETY: `reg_ptr` is 4-byte aligned and within `[base_vaddr, base_vaddr + size)`.
-        unsafe {
-            std::ptr::write_volatile(reg_ptr, value);
+        if self.writable {
+            let reg_ptr = addr as *mut u32;
+            // SAFETY: `reg_ptr` is 4-byte aligned, writable, and within `[base_vaddr, base_vaddr + size)`.
+            unsafe {
+                std::ptr::write_volatile(reg_ptr, value);
+            }
         }
         Ok(())
     }

@@ -10,14 +10,20 @@ use bytemuck::{Pod, Zeroable};
 /// Exact Gasket ioctl command for resetting the accelerator (`_IOW(0xdc, 0x00, 8)`).
 pub const GASKET_IOCTL_RESET: u64 = 0x4008_dc00;
 
-/// Exact Gasket ioctl command for querying simple page table addresses (`_IOWR(0xdc, 0x05, 32)`).
-pub const GASKET_IOCTL_NUMBER_PAGE_TABLES: u64 = 0xc020_dc05;
+/// Exact Gasket ioctl command for binding an interrupt `eventfd` (`_IOW(0xdc, 0x01, 16)`).
+pub const GASKET_IOCTL_SET_EVENTFD: u64 = 0x4010_dc01;
 
-/// Exact Gasket ioctl command for querying page table size (`_IOWR(0xdc, 0x06, 32)`).
-pub const GASKET_IOCTL_PAGE_TABLE_SIZE: u64 = 0xc020_dc06;
+/// Exact Gasket ioctl command for clearing an interrupt `eventfd` (`_IOW(0xdc, 0x02, 8)`).
+pub const GASKET_IOCTL_CLEAR_EVENTFD: u64 = 0x4008_dc02;
 
-/// Exact Gasket ioctl command for querying simple page table size (`_IOW(0xdc, 0x07, 32)`).
-pub const GASKET_IOCTL_SIMPLE_PAGE_TABLE_SIZE: u64 = 0x4020_dc07;
+/// Exact Gasket ioctl command for querying the number of page tables (`_IOR(0xdc, 0x04, 8)`).
+pub const GASKET_IOCTL_NUMBER_PAGE_TABLES: u64 = 0x8008_dc04;
+
+/// Exact Gasket ioctl command for querying page table size (`_IOWR(0xdc, 0x05, 32)`).
+pub const GASKET_IOCTL_PAGE_TABLE_SIZE: u64 = 0xc020_dc05;
+
+/// Exact Gasket ioctl command for querying simple page table size (`_IOWR(0xdc, 0x06, 32)`).
+pub const GASKET_IOCTL_SIMPLE_PAGE_TABLE_SIZE: u64 = 0xc020_dc06;
 
 /// Exact Gasket ioctl command for partitioning page tables (`_IOW(0xdc, 0x07, 32)`).
 pub const GASKET_IOCTL_PARTITION_PAGE_TABLE: u64 = 0x4020_dc07;
@@ -31,11 +37,11 @@ pub const GASKET_IOCTL_UNMAP_BUFFER: u64 = 0x4020_dc09;
 /// Exact Gasket ioctl command for clearing interrupt counts (`_IO(0xdc, 0x0a)`).
 pub const GASKET_IOCTL_CLEAR_INTERRUPT_COUNTS: u64 = 0x0000_dc0a;
 
-/// Exact Gasket ioctl command for binding an interrupt `eventfd` (`_IOW(0xdc, 0x0b, 32)`).
-pub const GASKET_IOCTL_SET_EVENTFD: u64 = 0x4020_dc0b;
+/// Exact Cloud TPU Gasket v1.1.1 ioctl command for binding an MSI-X interrupt `eventfd` + BAR CSR (`_IOW(0xdc, 0x0b, 32)`).
+pub const GASKET_IOCTL_REGISTER_INTERRUPT: u64 = 0x4020_dc0b;
 
-/// Exact Gasket ioctl command for clearing an interrupt `eventfd` (`_IOW(0xdc, 0x0c, 8)`).
-pub const GASKET_IOCTL_CLEAR_EVENTFD: u64 = 0x4008_dc0c;
+/// Exact Cloud TPU Gasket v1.1.1 ioctl command for unbinding an MSI-X interrupt vector (`_IOW(0xdc, 0x0c, 8)`).
+pub const GASKET_IOCTL_UNREGISTER_INTERRUPT: u64 = 0x4008_dc0c;
 
 /// Exact Gasket ioctl command for mapping a `dma_buf` fd (`_IOW(0xdc, 0x0d, 24)`).
 pub const GASKET_IOCTL_MAP_DMABUF: u64 = 0x4018_dc0d;
@@ -1299,7 +1305,7 @@ pub struct GasketPageTableIoctl {
     pub device_address: u64,
 }
 
-/// Gasket 32-byte interrupt `eventfd` registration payload (`gasket_interrupt_eventfd`).
+/// Gasket 16-byte interrupt `eventfd` registration payload (`gasket_interrupt_eventfd`).
 #[repr(C)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Pod, Zeroable)]
 pub struct GasketInterruptEventFd {
@@ -1307,8 +1313,22 @@ pub struct GasketInterruptEventFd {
     pub interrupt: u64,
     /// Linux `eventfd` file descriptor.
     pub event_fd: u64,
-    /// Reserved fields (`0`).
-    pub reserved: [u64; 2],
+}
+
+/// Cloud TPU Gasket v1.1.1 32-byte MSI-X interrupt mapping payload (`gasket_interrupt_mapping_ioctl`).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Pod, Zeroable)]
+pub struct GasketInterruptMappingIoctl {
+    /// Hardware MSI-X interrupt vector index (`0..127`).
+    pub interrupt: u64,
+    /// Linux `eventfd` file descriptor signaled on interrupt arrival.
+    pub event_fd: i32,
+    /// Target `PCIe` BAR index (`0` or `2`) hosting the interrupt status CSR.
+    pub bar_index: u32,
+    /// Byte offset of the interrupt status/clear register within `bar_index`.
+    pub reg_offset: u64,
+    /// Reserved zero padding aligning structure size to `32` bytes (`0x20`).
+    pub reserved: u64,
 }
 
 /// Gasket 24-byte `dma_buf` mapping payload (`gasket_page_table_dmabuf`).
@@ -1404,10 +1424,9 @@ const _: () = assert!(std::mem::offset_of!(GasketPageTableIoctl, page_table_inde
 const _: () = assert!(std::mem::offset_of!(GasketPageTableIoctl, size) == 8);
 const _: () = assert!(std::mem::offset_of!(GasketPageTableIoctl, host_address) == 16);
 const _: () = assert!(std::mem::offset_of!(GasketPageTableIoctl, device_address) == 24);
-const _: () = assert!(size_of::<GasketInterruptEventFd>() == 32);
+const _: () = assert!(size_of::<GasketInterruptEventFd>() == 16);
 const _: () = assert!(std::mem::offset_of!(GasketInterruptEventFd, interrupt) == 0);
 const _: () = assert!(std::mem::offset_of!(GasketInterruptEventFd, event_fd) == 8);
-const _: () = assert!(std::mem::offset_of!(GasketInterruptEventFd, reserved) == 16);
 const _: () = assert!(size_of::<GasketPageTableDmaBuf>() == 24);
 const _: () = assert!(std::mem::offset_of!(GasketPageTableDmaBuf, page_table_index) == 0);
 const _: () = assert!(std::mem::offset_of!(GasketPageTableDmaBuf, device_address) == 8);

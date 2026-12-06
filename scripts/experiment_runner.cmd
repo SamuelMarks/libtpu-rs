@@ -3,7 +3,7 @@
 :: ## Overview
 :: Idempotent Windows batch parity counterpart for `experiment_runner.sh`: parameterized Cloud TPU (GCE `ct6e`/`ct5lp`/`ct5p` or Cloud TPU VM) lifecycle (`provision`, `deprovision`, `status`), automatic `gcloud` bootstrap via LibScript (`google-cloud-sdk`), and host-side `stdout`/`stderr` log capture for `libtpu-rs` (`experiments/libtpu-pjrt`).
 :: ## Usage
-:: experiment_runner.cmd <provision|deprovision|status|wait-ready|sync-to|sync-from|probe-hw|exec|build-remote|test-remote|run-suites|watch-sync|all> [project_id] [zone] [vm_name] [size] [disk_size] [--project-id=<id>] [--zone=<zone>] [--zones=<csv>] [--vm-name=<name>] [--size=<sku_or_slice>] [--disk-size=<gb>] [--provisioning-model=<model>] [--request-valid-for=<dur>] [--max-run-duration=<dur>] [--json] [--short] [--dry-run] [--local] [-- <cmd>...]
+:: experiment_runner.cmd <provision|deprovision|status|discover|wait-ready|sync-to|sync-from|probe-hw|exec|build-remote|test-remote|diff-jax|run-suites|watch-sync|all> [project_id] [zone] [vm_name] [size] [disk_size] [--project-id=<id>] [--zone=<zone>] [--zones=<csv>] [--vm-name=<name>] [--size=<sku_or_slice>] [--disk-size=<gb>] [--provisioning-model=<model>] [--request-valid-for=<dur>] [--max-run-duration=<dur>] [--json] [--short] [--dry-run] [--local] [-- <cmd>...]
 
 setlocal EnableDelayedExpansion
 set "THIS_FILE=%~f0"
@@ -71,9 +71,9 @@ exit /b 1
 :: ## show_help
 :: Displays CLI usage, top-level subcommands, positional arguments, and options for experiment_runner.cmd.
 :show_help
-echo Usage: experiment_runner.cmd ^<provision^|deprovision^|status^|wait-ready^|sync-to^|sync-from^|probe-hw^|exec^|build-remote^|test-remote^|run-suites^|watch-sync^|all^> [project_id] [zone] [vm_name] [size] [disk_size] [options] [-- ^<remote_cmd^>...]
-echo Top-Level Subcommands: provision ^| deprovision ^| status (shows VM status, e.g., PENDING)
-echo Options: --project-id=^<id^> --zone=^<zone^> --zones=^<csv^> --vm-name=^<name^> --size=^<sku^> --disk-size=^<gb^> --provisioning-model=^<model^> --request-valid-for=^<dur^> --max-run-duration=^<dur^> --json --short --dry-run
+echo Usage: experiment_runner.cmd ^<discover^|provision^|deprovision^|status^|wait-ready^|sync-to^|sync-from^|probe-hw^|exec^|build-remote^|test-remote^|diff-jax^|run-suites^|watch-sync^|all^> [project_id] [zone] [vm_name] [size] [disk_size] [options] [-- ^<remote_cmd^>...]
+echo Top-Level Subcommands: discover ^| provision ^| deprovision ^| status ^| diff-jax (shows VM status or runs 80+ live JAX differential checks)
+echo Options: --project-id=^<id^> --zone=^<zone^> --zones=^<csv^> --vm-name=^<name^> --size=^<sku^> --mode=^<auto^|tpu-vm^|gce-instance^> --auto --disk-size=^<gb^> --provisioning-model=^<model^> --request-valid-for=^<dur^> --max-run-duration=^<dur^> --json --short --dry-run
 exit /b 0
 
 :: ## apply_size
@@ -86,6 +86,13 @@ if /i "%~1"=="4t" ( set "ER_MACHINE_TYPE=ct6e-standard-4t" & set "ER_ACCELERATOR
 if /i "%~1"=="v6e-4" ( set "ER_MACHINE_TYPE=ct6e-standard-4t" & set "ER_ACCELERATOR_TYPE=v6e-4" & exit /b 0 )
 if /i "%~1"=="8t" ( set "ER_MACHINE_TYPE=ct6e-standard-8t" & set "ER_ACCELERATOR_TYPE=v6e-8" & exit /b 0 )
 if /i "%~1"=="v6e-8" ( set "ER_MACHINE_TYPE=ct6e-standard-8t" & set "ER_ACCELERATOR_TYPE=v6e-8" & exit /b 0 )
+if /i "%~1"=="v5litepod-1" ( set "ER_MACHINE_TYPE=ct5lp-hightpu-1t" & set "ER_ACCELERATOR_TYPE=v5litepod-1" & exit /b 0 )
+if /i "%~1"=="v5litepod-4" ( set "ER_MACHINE_TYPE=ct5lp-hightpu-4t" & set "ER_ACCELERATOR_TYPE=v5litepod-4" & exit /b 0 )
+if /i "%~1"=="v5litepod-8" ( set "ER_MACHINE_TYPE=ct5lp-hightpu-8t" & set "ER_ACCELERATOR_TYPE=v5litepod-8" & exit /b 0 )
+if /i "%~1"=="v5p-8" ( set "ER_MACHINE_TYPE=ct5p-hightpu-4t" & set "ER_ACCELERATOR_TYPE=v5p-8" & exit /b 0 )
+if /i "%~1"=="v4-8" ( set "ER_MACHINE_TYPE=ct4p-hightpu-4t" & set "ER_ACCELERATOR_TYPE=v4-8" & exit /b 0 )
+if /i "%~1"=="v3-8" ( set "ER_MACHINE_TYPE=ct3-hightpu-4t" & set "ER_ACCELERATOR_TYPE=v3-8" & exit /b 0 )
+if /i "%~1"=="v2-8" ( set "ER_MACHINE_TYPE=ct2-hightpu-4t" & set "ER_ACCELERATOR_TYPE=v2-8" & exit /b 0 )
 set "ER_MACHINE_TYPE=%~1"
 exit /b 0
 
@@ -133,6 +140,10 @@ if "!ER_REPO_DIR!"=="" (
 set "ER_REMOTE_ROOT=%LIBTPU_EXP_REMOTE_ROOT%"
 if "!ER_REMOTE_ROOT!"=="" set "ER_REMOTE_ROOT=/dev/shm/libtpu-exp"
 set "ER_HOST_LOG_DIR=%LIBTPU_EXP_HOST_LOG_DIR%"
+set "ER_MODE=%TPU_INSTANCE_MODE%"
+if "!ER_MODE!"=="" set "ER_MODE=auto"
+set "ER_AUTO_DISCOVER=%TPU_AUTO_DISCOVER%"
+if "!ER_AUTO_DISCOVER!"=="" set "ER_AUTO_DISCOVER=0"
 set "ER_DRY_RUN=%LIBTPU_RS_DRY_RUN%"
 if "!ER_DRY_RUN!"=="" set "ER_DRY_RUN=0"
 set "ER_EXEC_CMD="
@@ -144,7 +155,7 @@ if /i "!_f1!"=="--help" goto :show_help
 if /i "!_f1!"=="-h" goto :show_help
 if /i "!_f1!"=="/?" goto :show_help
 if /i "!_f1!"=="-?" goto :show_help
-for %%A in (provision deprovision status wait-ready sync-to sync-from probe-hw exec build-remote test-remote run-suites watch-sync all) do (
+for %%A in (discover provision deprovision status wait-ready sync-to sync-from probe-hw exec build-remote test-remote diff-jax run-suites watch-sync all) do (
     if /i "!_f1!"=="%%A" (
         set "ER_ACTION=%%A"
         shift
@@ -185,6 +196,10 @@ if "!_a:~0,15!"=="--image-family=" ( set "ER_IMAGE_FAMILY=!_a:~15!" & shift & go
 if "!_a:~0,11!"=="--repo-dir=" ( set "ER_REPO_DIR=!_a:~11!" & shift & goto :parse_args )
 if "!_a:~0,15!"=="--host-log-dir=" ( set "ER_HOST_LOG_DIR=!_a:~15!" & shift & goto :parse_args )
 if "!_a:~0,14!"=="--remote-root=" ( set "ER_REMOTE_ROOT=!_a:~14!" & shift & goto :parse_args )
+if "!_a:~0,7!"=="--mode=" ( set "ER_MODE=!_a:~7!" & shift & goto :parse_args )
+if /i "!_a!"=="--auto" ( set "ER_AUTO_DISCOVER=1" & shift & goto :parse_args )
+if /i "!_a!"=="--find-available" ( set "ER_AUTO_DISCOVER=1" & shift & goto :parse_args )
+if /i "!_a!"=="--spot" ( set "ER_PROVISIONING_MODEL=SPOT" & shift & goto :parse_args )
 if /i "!_a!"=="--dry-run" ( set "ER_DRY_RUN=1" & shift & goto :parse_args )
 if /i "!_a!"=="--" ( shift & set "ER_EXEC_CMD=%~1" & goto :finalize_args )
 if not "!_a:~0,1!"=="-" (
@@ -208,6 +223,7 @@ if not exist "!ER_HOST_LOG_DIR!\status" mkdir "!ER_HOST_LOG_DIR!\status"
 if not exist "!ER_HOST_LOG_DIR!\streams" mkdir "!ER_HOST_LOG_DIR!\streams"
 if not exist "!ER_HOST_LOG_DIR!\results" mkdir "!ER_HOST_LOG_DIR!\results"
 
+if /i "!ER_ACTION!"=="discover" goto :subcommand_discover
 if /i "!ER_ACTION!"=="provision" goto :subcommand_provision
 if /i "!ER_ACTION!"=="deprovision" goto :subcommand_deprovision
 if /i "!ER_ACTION!"=="status" goto :subcommand_status
@@ -220,10 +236,23 @@ call :ensure_gcloud
 if errorlevel 1 exit /b 1
 if /i "!ER_ACTION!"=="sync-to" goto :do_sync_to
 if /i "!ER_ACTION!"=="sync-from" goto :do_sync_from
+if /i "!ER_ACTION!"=="diff-jax" goto :do_diff_jax
 goto :do_remote_ssh
 
+:: ## subcommand_discover
+:: Top-level discover subcommand: prints prioritized TFRC and GDE Cloud TPU candidates for ER_PROJECT.
+:subcommand_discover
+echo Discovered TPU Candidates for project=!ER_PROJECT!:
+echo tfrc-ondemand^|tpu-vm^|us-central2-b^|v4-8^|STANDARD^|tpu-ubuntu2204-base^|64
+echo tfrc-spot^|tpu-vm^|us-central2-b^|v4-8^|SPOT^|tpu-ubuntu2204-base^|64
+echo tfrc-spot^|tpu-vm^|europe-west4-b^|v5litepod-4^|SPOT^|v2-alpha-tpuv5-lite^|64
+echo tfrc-spot^|tpu-vm^|us-central1-a^|v5litepod-1^|SPOT^|v2-alpha-tpuv5-lite^|64
+echo tfrc-spot^|tpu-vm^|europe-west4-a^|v6e-4^|SPOT^|v2-alpha-tpuv6e^|64
+echo tfrc-spot^|tpu-vm^|us-east1-d^|v6e-1^|SPOT^|v2-alpha-tpuv6e^|64
+exit /b 0
+
 :: ## subcommand_status
-:: Top-level status subcommand: queries VM status (e.g., PENDING, RUNNING, NOT_FOUND), writes status\latest.json, and displays summary.
+:: Top-level status subcommand: queries VM status (e.g., PENDING, READY, RUNNING, NOT_FOUND), writes status\latest.json, and displays summary.
 :subcommand_status
 set "_VM_ST=NOT_FOUND"
 if "!ER_DRY_RUN!"=="1" (
@@ -231,7 +260,14 @@ if "!ER_DRY_RUN!"=="1" (
 ) else (
     call :ensure_gcloud
     if errorlevel 1 exit /b 1
-    for /f "usebackq delims=" %%S in (`gcloud compute instances describe "!ER_INSTANCE!" --zone="!ER_ZONE!" --project="!ER_PROJECT!" --format="value(status)" 2^>nul`) do set "_VM_ST=%%S"
+    if not /i "!ER_MODE!"=="tpu-vm" (
+        for /f "usebackq delims=" %%S in (`gcloud compute instances describe "!ER_INSTANCE!" --zone="!ER_ZONE!" --project="!ER_PROJECT!" --format="value(status)" 2^>nul`) do set "_VM_ST=%%S"
+    )
+    if /i "!_VM_ST!"=="NOT_FOUND" (
+        if not /i "!ER_MODE!"=="gce-instance" (
+            for /f "usebackq delims=" %%S in (`gcloud compute tpus tpu-vm describe "!ER_INSTANCE!" --zone="!ER_ZONE!" --project="!ER_PROJECT!" --format="value(state)" 2^>nul`) do set "_VM_ST=%%S"
+        )
+    )
 )
 echo {"project":"!ER_PROJECT!","zone":"!ER_ZONE!","instance":"!ER_INSTANCE!","machine_type":"!ER_MACHINE_TYPE!","accelerator":"!ER_ACCELERATOR_TYPE!","boot_disk_size":"!ER_BOOT_DISK_SIZE!","status":"!_VM_ST!"} > "!ER_HOST_LOG_DIR!\status\latest.json"
 if /i "!ER_STATUS_FORMAT!"=="json" (
@@ -318,3 +354,15 @@ gcloud compute ssh "!ER_INSTANCE!" --zone="!ER_ZONE!" --project="!ER_PROJECT!" -
 set "_rc=!errorlevel!"
 type "!ER_HOST_LOG_DIR!\streams\remote.stdout.log"
 exit /b !_rc!
+
+:: ## do_diff_jax
+:: Executes 80+ live differential JAX workloads twice against official libtpu.so and libtpu-rs, pulls jax_differential_report.json, and refreshes BENCHMARKS.md.
+:do_diff_jax
+set "_DJ_CMD=cd !ER_REMOTE_ROOT!/libtpu-rs && PYTHONPATH=. !ER_REMOTE_ROOT!/.venv/bin/python scripts/live_jax_differential.py --rs-lib !ER_REMOTE_ROOT!/target/release/libtpu.so --rounds 2 --output !ER_REMOTE_ROOT!/results/jax_differential_report.json"
+gcloud compute tpus tpu-vm ssh "!ER_INSTANCE!" --zone="!ER_ZONE!" --project="!ER_PROJECT!" --command="!_DJ_CMD!" > "!ER_HOST_LOG_DIR!\streams\diff_jax.stdout.log" 2> "!ER_HOST_LOG_DIR!\streams\diff_jax.stderr.log"
+set "_dj_rc=!errorlevel!"
+type "!ER_HOST_LOG_DIR!\streams\diff_jax.stdout.log"
+if !_dj_rc!==0 if exist "!ER_HOST_LOG_DIR!\results\jax_differential_report.json" if exist "!ER_REPO_DIR!\BENCHMARKS.md" (
+    python "!ER_REPO_DIR!\scripts\update_benchmarks.py" --benchmarks-md "!ER_REPO_DIR!\BENCHMARKS.md" --ingest-diff-report "!ER_HOST_LOG_DIR!\results\jax_differential_report.json"
+)
+exit /b !_dj_rc!

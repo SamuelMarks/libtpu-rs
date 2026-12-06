@@ -569,6 +569,10 @@ pub struct InstructionAttrs {
     pub conditional_is_indexed: bool,
     /// Host-transfer channel identifier for `Send` / `Recv` (`jax.pure_callback`).
     pub send_recv_channel_id: i64,
+    /// Companion output shapes for variadic multi-result instructions (`Sort`, `TopK`, variadic `Reduce`) written to `output_slot + 1 + idx`.
+    pub extra_output_shapes: Vec<Shape>,
+    /// True when `Scatter`'s update computation region overwrites target cells (`return %arg1`) rather than combining (`add`/`mul`/`max`/`min`).
+    pub scatter_overwrite: bool,
 }
 
 /// Lowered VLIW hardware instruction bundle targeting a TPU `TensorCore`.

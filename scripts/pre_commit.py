@@ -1602,13 +1602,21 @@ def find_prost_out_dir(repo_root: Path) -> Path | None:
     Returns:
         Newest `out` directory path under `target/`, or `None` if not yet built.
     """
+    roots = [(repo_root / "target").resolve()]
+    if repo_root.resolve() == get_repo_root().resolve():
+        shared = (repo_root.parent / "shared-cargo-target" / "global-target").resolve()
+        roots.append(shared)
+        env_target = os.environ.get("CARGO_TARGET_DIR", "")
+        if env_target:
+            roots.insert(0, Path(env_target).resolve())
     candidates = [
         p.parent
+        for root in roots
         for pat in (
             "*/build/libtpu-core-*/out/generated_proto_traits.rs",
             "*/build/libtpu-core/*/out/generated_proto_traits.rs",
         )
-        for p in (repo_root / "target").glob(pat)
+        for p in root.glob(pat)
     ]
     return (
         max(candidates, key=lambda d: (d / "generated_proto_traits.rs").stat().st_mtime)
@@ -1997,14 +2005,26 @@ def hook_abi(
         return 1
 
     if json_out is not None:
-        git_sha = run_command(
-            ["git", "rev-parse", "HEAD"], cwd=repo_root, capture_output=True
-        ).stdout.strip()
-        git_dirty = bool(
-            run_command(
-                ["git", "status", "--porcelain"], cwd=repo_root, capture_output=True
-            ).stdout.strip()
+        sha_proc = subprocess.run(
+            ["git", "rev-parse", "HEAD"],
+            cwd=repo_root,
+            capture_output=True,
+            text=True,
+            check=False,
         )
+        git_sha = (
+            sha_proc.stdout.strip()
+            if sha_proc.returncode == 0
+            else os.environ.get("GIT_COMMIT_SHA", "synced-worktree")
+        )
+        status_proc = subprocess.run(
+            ["git", "status", "--porcelain"],
+            cwd=repo_root,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        git_dirty = bool(status_proc.stdout.strip()) if status_proc.returncode == 0 else False
         host_arch = "darwin_arm64" if sys.platform == "darwin" else "linux_x64"
         json_out.parent.mkdir(parents=True, exist_ok=True)
         json_out.write_text(

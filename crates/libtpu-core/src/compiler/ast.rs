@@ -227,10 +227,9 @@ impl RankedTensorType {
                 *slot = *slot || b.is_some();
             }
         }
-        let layout = self
-            .layout
-            .clone()
-            .unwrap_or_else(|| MemoryLayout::default_tpu_tiled(dims.len()));
+        let layout = self.layout.clone().unwrap_or_else(|| {
+            MemoryLayout::default_tpu_tiled_for_type(dims.len(), self.element_type)
+        });
         Shape {
             element_type: self.element_type,
             dims,

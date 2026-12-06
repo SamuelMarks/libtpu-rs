@@ -44,9 +44,10 @@ pub use self::iommu::{
     HugepageStagingPool, PinnedDmaBuffer, VfioIommuSession,
 };
 pub use self::linux::{
-    GasketPageTableEntry, GasketPageTableMode, GasketTwoLevelPageTable, HalBackend,
-    HardwareDmaCommandDescriptor, HardwareDoorbellRing, LinuxDeviceHal, MsiXInterruptReactor,
-    create_default_hal, create_default_hal_with_sysfs, discover_pcie_tpu_devices_from_sysfs,
+    Bar2ApertureStatus, GasketPageTableEntry, GasketPageTableMode, GasketTwoLevelPageTable,
+    HalBackend, HardwareDmaCommandDescriptor, HardwareDoorbellRing, HardwareReadinessReport,
+    LinuxDeviceHal, MsiXInterruptReactor, PhysicalChipHandle, create_default_hal,
+    create_default_hal_with_sysfs, discover_pcie_tpu_devices_from_sysfs,
 };
 pub use self::memory::{
     DeviceMemoryStats, HbmRegionAllocator, MappedBarAperture, MmioAperture, VmemRegionAllocator,
@@ -68,8 +69,9 @@ pub use self::registers::{
     DmaRingDescriptor, EMBEDDED_CSR_REGISTER_MAP_JSON, GASKET_IOCTL_CLEAR_EVENTFD,
     GASKET_IOCTL_CLEAR_INTERRUPT_COUNTS, GASKET_IOCTL_MAP_BUFFER, GASKET_IOCTL_MAP_DMABUF,
     GASKET_IOCTL_NUMBER_PAGE_TABLES, GASKET_IOCTL_PAGE_TABLE_SIZE,
-    GASKET_IOCTL_PARTITION_PAGE_TABLE, GASKET_IOCTL_RESET, GASKET_IOCTL_SET_EVENTFD,
-    GASKET_IOCTL_SIMPLE_PAGE_TABLE_SIZE, GASKET_IOCTL_UNMAP_BUFFER, GasketInterruptEventFd,
+    GASKET_IOCTL_PARTITION_PAGE_TABLE, GASKET_IOCTL_REGISTER_INTERRUPT, GASKET_IOCTL_RESET,
+    GASKET_IOCTL_SET_EVENTFD, GASKET_IOCTL_SIMPLE_PAGE_TABLE_SIZE, GASKET_IOCTL_UNMAP_BUFFER,
+    GASKET_IOCTL_UNREGISTER_INTERRUPT, GasketInterruptEventFd, GasketInterruptMappingIoctl,
     GasketPageTableDmaBuf, GasketPageTableIoctl, HbmDmaRingDescriptor, IciLinkStateFlags,
     TensorCoreControlFlags, TensorCoreStatusFlags, VFIO_CHECK_EXTENSION, VFIO_DEVICE_GET_INFO,
     VFIO_DEVICE_GET_IRQ_INFO, VFIO_DEVICE_GET_REGION_INFO, VFIO_DEVICE_RESET, VFIO_DEVICE_SET_IRQS,
@@ -251,6 +253,10 @@ pub trait TpuHal: Send + Sync + std::fmt::Debug {
     ///
     /// Returns [`crate::error::LibTpuError::DeviceNotFound`] if `device_id` is invalid.
     fn poison_device(&self, device_id: DeviceId, reason: String) -> LibTpuResult<()>;
+
+    /// Releases any underlying OS kernel device file descriptors and MMIO mappings held by this HAL
+    /// upon explicit client teardown (`PJRT_Client_Destroy`).
+    fn release_hardware_resources(&self) {}
 }
 
 #[cfg(test)]
@@ -1372,7 +1378,6 @@ ENTRY main {
         let g_efd = GasketInterruptEventFd {
             interrupt: 0,
             event_fd: 1,
-            reserved: [0; 2],
         };
         let v_map = VfioDmaMapIoctl {
             argsz: 32,
@@ -1715,6 +1720,7 @@ ENTRY main {
             bar_index: 2,
             base_vaddr: 0,
             size: ByteSize(4096),
+            writable: true,
         };
         assert_ne!(format!("{null_aperture:?}"), "");
         assert!(null_aperture.read_csr_u64(MmioOffset(0)).is_err());
@@ -1725,6 +1731,7 @@ ENTRY main {
             bar_index: 0,
             base_vaddr: 1,
             size: ByteSize(4096),
+            writable: true,
         };
         assert!(unaligned_aperture.read_csr_u64(MmioOffset(0)).is_err());
         assert!(unaligned_aperture.write_csr_u64(MmioOffset(0), 1).is_err());
@@ -1769,7 +1776,7 @@ ENTRY main {
         );
         assert_eq!(bytemuck::bytes_of(&ring_desc).len(), 32);
         assert_eq!(bytemuck::bytes_of(&g_ioctl).len(), 32);
-        assert_eq!(bytemuck::bytes_of(&g_efd).len(), 32);
+        assert_eq!(bytemuck::bytes_of(&g_efd).len(), 16);
         assert_eq!(bytemuck::bytes_of(&v_map).len(), 32);
         assert_eq!(bytemuck::bytes_of(&v_unmap).len(), 24);
         assert_eq!(bytemuck::bytes_of(&v_irq).len(), 24);
@@ -1812,12 +1819,20 @@ ENTRY main {
             Some(TpuGeneration::V3)
         );
         assert_eq!(
+            PciDeviceEnumerator::generation_from_pci_ids(PciDeviceId(0x0027), Some(0x004e)),
+            Some(TpuGeneration::V2)
+        );
+        assert_eq!(
+            PciDeviceEnumerator::generation_from_pci_ids(PciDeviceId(0x0027), Some(0x004f)),
+            Some(TpuGeneration::V3)
+        );
+        assert_eq!(
             PciDeviceEnumerator::generation_from_pci_device_id(PciDeviceId(0x0056)),
-            Some(TpuGeneration::V4)
+            Some(TpuGeneration::V4Lite)
         );
         assert_eq!(
             PciDeviceEnumerator::generation_from_pci_device_id(PciDeviceId(0x005e)),
-            Some(TpuGeneration::V4Lite)
+            Some(TpuGeneration::V4)
         );
         assert_eq!(
             PciDeviceEnumerator::generation_from_pci_device_id(PciDeviceId(0x0062)),

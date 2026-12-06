@@ -15,13 +15,92 @@ use petgraph::graph::DiGraph;
 pub struct ParsedShardingSpec {
     /// True if the tensor is replicated across all partitions (`{replicated}`).
     pub is_replicated: bool,
+    /// True if the final tile dimension represents subgroup replication (`last_tile_dim_replicate`).
+    pub replicate_on_last_tile_dim: bool,
     /// Per-dimension tile factors (`[t_0, t_1, ...]`), e.g. `[2, 2]` for `{devices=[2,2]0,1,2,3}`.
     pub tile_factors: Vec<usize>,
+    /// Explicit flattened device assignment (`[0, 2, 1, 3]` when `<=[2,2]T(1,0)` is specified).
+    pub device_assignment: Vec<i64>,
     /// Canonical normalized sharding identifier used for resharding edge detection.
     pub canonical_key: String,
 }
 
 impl ParsedShardingSpec {
+    /// Computes the flattened `tile_assignment_devices` list from an XLA v2 `<=[dims]T(perm)`
+    /// or legacy trailing `0,1,2,3` specification.
+    ///
+    /// # Arguments
+    ///
+    /// * `after_bracket` - Suffix following `devices=[...]` in an HLO sharding string.
+    /// * `total_devices` - Expected total device count (`product(tile_factors)`).
+    #[must_use]
+    #[allow(clippy::indexing_slicing)]
+    fn parse_device_assignment(after_bracket: &str, total_devices: usize) -> Vec<i64> {
+        let total = total_devices.max(1);
+        if let Some((_, after_le)) = after_bracket.split_once("<=[")
+            && let Some((reshape_s, after_r)) = after_le.split_once(']')
+        {
+            let r_dims: Vec<usize> = reshape_s
+                .split(|c: char| !c.is_ascii_digit())
+                .filter_map(|t| t.parse::<usize>().ok())
+                .filter(|&v| v > 0)
+                .collect();
+            if let Some((_, after_t)) = after_r.split_once("T(")
+                && let Some((perm_s, _)) = after_t.split_once(')')
+            {
+                let perm: Vec<usize> = perm_s
+                    .split(|c: char| !c.is_ascii_digit())
+                    .filter_map(|t| t.parse::<usize>().ok())
+                    .collect();
+                if perm.len() == r_dims.len() && !r_dims.is_empty() {
+                    let src_sh = Shape {
+                        element_type: ElementType::S32,
+                        dims: r_dims
+                            .iter()
+                            .map(|&d| i64::try_from(d).unwrap_or(1))
+                            .collect(),
+                        dynamic_dims: vec![false; r_dims.len()],
+                        layout: MemoryLayout::default_tpu_tiled(r_dims.len()),
+                    };
+                    let dst_dims: Vec<i64> = perm
+                        .iter()
+                        .map(|&p| i64::try_from(r_dims.get(p).copied().unwrap_or(1)).unwrap_or(1))
+                        .collect();
+                    let dst_sh = Shape {
+                        element_type: ElementType::S32,
+                        dims: dst_dims,
+                        dynamic_dims: vec![false; perm.len()],
+                        layout: MemoryLayout::default_tpu_tiled(perm.len()),
+                    };
+                    let mut out = Vec::with_capacity(dst_sh.element_count());
+                    for dst_lin in 0..dst_sh.element_count() {
+                        let dst_c = dst_sh.linear_to_coords(dst_lin);
+                        let mut src_c = vec![0_usize; r_dims.len()];
+                        for (dst_ax, &src_ax) in perm.iter().enumerate() {
+                            src_c[src_ax.min(r_dims.len() - 1)] =
+                                dst_c.get(dst_ax).copied().unwrap_or(0);
+                        }
+                        let src_lin = src_sh.coords_to_linear(&src_c).unwrap_or(dst_lin);
+                        out.push(i64::try_from(src_lin).unwrap_or(0));
+                    }
+                    return out;
+                }
+            }
+            return (0..i64::try_from(total).unwrap_or(1)).collect();
+        }
+        let dev_part = after_bracket.split_whitespace().next().unwrap_or("");
+        let explicit: Vec<i64> = dev_part
+            .split(|c: char| !c.is_ascii_digit())
+            .filter(|t| !t.is_empty())
+            .filter_map(|t| t.parse::<i64>().ok())
+            .collect();
+        if explicit.len() == total {
+            explicit
+        } else {
+            (0..i64::try_from(total).unwrap_or(1)).collect()
+        }
+    }
+
     /// Parses a sharding specification string from XLA HLO (`{devices=[2,1]0,1}`, `{replicated}`)
     /// or `OpenXLA` Shardy (`#sdy.sharding<@mesh, [{"x"}, {}]>`) syntax.
     ///
@@ -38,14 +117,17 @@ impl ParsedShardingSpec {
         if is_replicated {
             return Self {
                 is_replicated: true,
+                replicate_on_last_tile_dim: false,
                 tile_factors: Vec::new(),
+                device_assignment: Vec::new(),
                 canonical_key: String::from("replicated"),
             };
         }
-        let bracket_scope = trimmed
+        let replicate_on_last_tile_dim = lower.contains("last_tile_dim_replicate");
+        let (bracket_scope, after_bracket) = trimmed
             .split_once('[')
             .and_then(|(_, rest)| rest.split_once(']'))
-            .map_or(trimmed, |(inner, _)| inner);
+            .unwrap_or((trimmed, ""));
         let mut factors: Vec<usize> = bracket_scope
             .split(|c: char| !c.is_ascii_digit())
             .filter_map(|token| token.parse::<usize>().ok())
@@ -54,15 +136,19 @@ impl ParsedShardingSpec {
         if factors.is_empty() {
             factors.push(num_partitions.max(1));
         }
+        let total_devs: usize = factors.iter().fold(1_usize, |a, &b| a.saturating_mul(b));
+        let device_assignment = Self::parse_device_assignment(after_bracket, total_devs);
         Self {
             is_replicated: false,
+            replicate_on_last_tile_dim,
             tile_factors: factors,
+            device_assignment,
             canonical_key: String::from(trimmed),
         }
     }
 
     /// Computes the local per-partition [`Shape`] by dividing each dimension `d` of `global_shape`
-    /// by `tile_factors[d]` (rounded up).
+    /// by `tile_factors[d]` (rounded up), ignoring any trailing subgroup replication dimension.
     ///
     /// # Arguments
     ///
@@ -72,8 +158,13 @@ impl ParsedShardingSpec {
         if self.is_replicated {
             return global_shape.clone();
         }
+        let data_rank = if self.replicate_on_last_tile_dim {
+            self.tile_factors.len().saturating_sub(1)
+        } else {
+            self.tile_factors.len()
+        };
         let mut local_dims = global_shape.dims.clone();
-        for (axis, dim_mut) in local_dims.iter_mut().enumerate() {
+        for (axis, dim_mut) in local_dims.iter_mut().enumerate().take(data_rank) {
             let factor = i64::try_from(self.tile_factors.get(axis).copied().unwrap_or(1).max(1))
                 .unwrap_or(1);
             *dim_mut = ((*dim_mut).max(1) + factor - 1) / factor;
@@ -100,11 +191,16 @@ impl ParsedShardingSpec {
         let total_devices: i64 = tile_dims
             .iter()
             .fold(1_i64, |acc, &d| acc.saturating_mul(d.max(1)));
-        let devices: Vec<i64> = (0..total_devices).collect();
+        let devices = if i64::try_from(self.device_assignment.len()).unwrap_or(0) == total_devices {
+            self.device_assignment.clone()
+        } else {
+            (0..total_devices).collect()
+        };
         crate::proto::OpShardingProto {
             r#type: 3,
             tile_assignment_dimensions: tile_dims,
             tile_assignment_devices: devices,
+            replicate_on_last_tile_dim: self.replicate_on_last_tile_dim,
             ..crate::proto::OpShardingProto::default()
         }
     }
@@ -212,9 +308,19 @@ impl ParsedShardingSpec {
                 sharding.mesh_name, tile_factors
             )
         };
+        let total_devs: i64 = tile_factors.iter().fold(1_i64, |a, &b| {
+            a.saturating_mul(i64::try_from(b.max(1)).unwrap_or(1))
+        });
+        let device_assignment = if is_replicated {
+            Vec::new()
+        } else {
+            (0..total_devs).collect()
+        };
         Self {
             is_replicated,
+            replicate_on_last_tile_dim: false,
             tile_factors,
+            device_assignment,
             canonical_key,
         }
     }
@@ -1151,6 +1257,32 @@ impl CompiledProgram {
         Ok(stages)
     }
 
+    /// Computes the output [`Shape`] produced by reducing `first_op_shape` across `reduce_dims`.
+    ///
+    /// # Arguments
+    ///
+    /// * `first_op_shape` - Input operand [`Shape`].
+    /// * `reduce_dims` - Sorted or unsorted list of reduced axis indices.
+    fn reduced_axis_shape(first_op_shape: &Shape, reduce_dims: &[usize]) -> Shape {
+        let mut dims: Vec<i64> = first_op_shape
+            .dims
+            .iter()
+            .enumerate()
+            .filter(|(ax, _)| !reduce_dims.contains(ax))
+            .map(|(_, &d)| d)
+            .collect();
+        if dims.is_empty() {
+            dims.push(1);
+        }
+        let rank = dims.len();
+        Shape {
+            element_type: first_op_shape.element_type,
+            dims,
+            dynamic_dims: vec![false; rank],
+            layout: MemoryLayout::default_tpu_tiled(rank),
+        }
+    }
+
     /// Infers the output [`Shape`] for a single [`TpuInstructionBundle`] from its attributes
     /// and the current SSA `slot_shapes` table.
     ///
@@ -1279,22 +1411,13 @@ impl CompiledProgram {
                 }
             }
             TpuOpCode::ReduceSumF32 | TpuOpCode::ReduceMax | TpuOpCode::ReduceMin => {
-                let mut dims: Vec<i64> = first_op_shape
-                    .dims
-                    .iter()
-                    .enumerate()
-                    .filter(|(ax, _)| !bundle.attrs.reduce_dims.contains(ax))
-                    .map(|(_, &d)| d)
-                    .collect();
-                if dims.is_empty() {
-                    dims.push(1);
-                }
-                let rank = dims.len();
-                Shape {
-                    element_type: first_op_shape.element_type,
-                    dims,
-                    dynamic_dims: vec![false; rank],
-                    layout: MemoryLayout::default_tpu_tiled(rank),
+                Self::reduced_axis_shape(first_op_shape, &bundle.attrs.reduce_dims)
+            }
+            TpuOpCode::And | TpuOpCode::Or => {
+                if bundle.attrs.reduce_dims.is_empty() {
+                    first_op_shape.clone()
+                } else {
+                    Self::reduced_axis_shape(first_op_shape, &bundle.attrs.reduce_dims)
                 }
             }
             TpuOpCode::Convolution => {
@@ -1407,9 +1530,20 @@ impl CompiledProgram {
             slot_shapes.insert(idx, sh.clone());
         }
         for bundle in &mut self.instruction_bundles {
+            if bundle.attrs.input_shapes.len() < bundle.operand_slots.len() {
+                bundle.attrs.input_shapes = bundle
+                    .operand_slots
+                    .iter()
+                    .filter_map(|s| slot_shapes.get(s).cloned())
+                    .collect();
+            }
             let inferred = Self::infer_bundle_output_shape(bundle, &slot_shapes, &fallback_shape);
-            slot_shapes.insert(bundle.output_slot, inferred.clone());
-            bundle.attrs.output_shape = Some(inferred);
+            let final_out = bundle.attrs.output_shape.clone().unwrap_or(inferred);
+            slot_shapes.insert(bundle.output_slot, final_out.clone());
+            for (off, ex_sh) in bundle.attrs.extra_output_shapes.iter().enumerate() {
+                slot_shapes.insert(bundle.output_slot + 1 + off, ex_sh.clone());
+            }
+            bundle.attrs.output_shape = Some(final_out);
         }
         let mut arg_bytes: i64 = 0;
         for sh in &self.parameter_shapes {
@@ -1425,6 +1559,144 @@ impl CompiledProgram {
         self.memory_stats.output_size_in_bytes = out_bytes;
     }
 
+    /// Infers the [`ParsedShardingSpec`] produced by a `DotGeneralF32` bundle from its operand specs.
+    ///
+    /// # Arguments
+    ///
+    /// * `bundle` - `DotGeneralF32` [`TpuInstructionBundle`].
+    /// * `s0` - LHS operand [`ParsedShardingSpec`].
+    /// * `s1` - RHS operand [`ParsedShardingSpec`].
+    /// * `num_partitions` - Total SPMD partition count.
+    fn infer_dot_bundle_sharding_spec(
+        bundle: &TpuInstructionBundle,
+        s0: &ParsedShardingSpec,
+        s1: &ParsedShardingSpec,
+        num_partitions: usize,
+    ) -> ParsedShardingSpec {
+        let l_free_ax = (0..2)
+            .find(|d| !bundle.attrs.dot_lhs_contracting_dims.contains(d))
+            .unwrap_or(0);
+        let r_free_ax = (0..2)
+            .find(|d| !bundle.attrs.dot_rhs_contracting_dims.contains(d))
+            .unwrap_or(1);
+        let m_f = if s0.is_replicated {
+            1
+        } else {
+            s0.tile_factors.get(l_free_ax).copied().unwrap_or(1)
+        };
+        let n_f = if s1.is_replicated {
+            1
+        } else {
+            s1.tile_factors.get(r_free_ax).copied().unwrap_or(1)
+        };
+        let dot_raw = if m_f == 1 && n_f == 1 {
+            String::from("{replicated}")
+        } else if m_f.saturating_mul(n_f) == num_partitions {
+            format!("{{devices=[{m_f},{n_f}]<=[{num_partitions}]}}")
+        } else {
+            let rep = (num_partitions / m_f.saturating_mul(n_f).max(1)).max(1);
+            format!("{{devices=[{m_f},{n_f},{rep}]<=[{num_partitions}] last_tile_dim_replicate}}")
+        };
+        ParsedShardingSpec::from_str_with_partitions(&dot_raw, num_partitions)
+    }
+
+    /// Propagates explicit per-parameter / per-result GSPMD & Shardy shardings and updates local
+    /// output shard shapes when `explicit_parameter_shardings` are present on `self`.
+    #[allow(clippy::indexing_slicing)]
+    pub(super) fn propagate_explicit_gspmd_shardings(&mut self) {
+        let param_specs: Vec<ParsedShardingSpec> = (0..self.parameter_shapes.len())
+            .map(|p_idx| {
+                let raw = self
+                    .explicit_parameter_shardings
+                    .get(p_idx)
+                    .and_then(Option::as_deref)
+                    .unwrap_or("{replicated}");
+                ParsedShardingSpec::from_str_with_partitions(raw, self.num_partitions)
+            })
+            .collect();
+        self.parameter_shardings = param_specs
+            .iter()
+            .map(ParsedShardingSpec::to_op_sharding_proto)
+            .collect();
+
+        let mut slot_specs: std::collections::BTreeMap<usize, ParsedShardingSpec> =
+            std::collections::BTreeMap::new();
+        for (p_idx, spec) in param_specs.iter().enumerate() {
+            slot_specs.insert(p_idx, spec.clone());
+        }
+        for bundle in &self.instruction_bundles {
+            if bundle.opcode == TpuOpCode::DotGeneralF32 {
+                let s0_opt = bundle.operand_slots.first().and_then(|s| slot_specs.get(s));
+                let s1_opt = bundle.operand_slots.get(1).and_then(|s| slot_specs.get(s));
+                if let (Some(s0), Some(s1)) = (s0_opt, s1_opt) {
+                    slot_specs.insert(
+                        bundle.output_slot,
+                        Self::infer_dot_bundle_sharding_spec(bundle, s0, s1, self.num_partitions),
+                    );
+                }
+            } else if bundle.attrs.custom_call_target == "SPMDShardToFullShape"
+                && !bundle.attrs.sharding_spec.is_empty()
+            {
+                slot_specs.insert(
+                    bundle.output_slot,
+                    ParsedShardingSpec::from_str_with_partitions(
+                        &bundle.attrs.sharding_spec,
+                        self.num_partitions,
+                    ),
+                );
+            } else if let Some(in_spec) = bundle
+                .operand_slots
+                .first()
+                .and_then(|s| slot_specs.get(s))
+                .cloned()
+            {
+                slot_specs.insert(bundle.output_slot, in_spec);
+            }
+        }
+
+        let mut out_protos = Vec::with_capacity(self.output_shapes.len());
+        for (out_idx, dst_sh) in self.output_shapes.iter_mut().enumerate() {
+            let explicit_raw = self
+                .explicit_output_shardings
+                .get(out_idx)
+                .and_then(Option::as_deref);
+            let out_slot = self.output_slots.get(out_idx).copied().unwrap_or(0);
+            let glob_sh = &self.global_output_shapes[out_idx];
+            let out_spec = if let Some(raw) = explicit_raw {
+                ParsedShardingSpec::from_str_with_partitions(raw, self.num_partitions)
+            } else if let Some(s_spec) = slot_specs.get(&out_slot)
+                && (s_spec.is_replicated
+                    || s_spec
+                        .tile_factors
+                        .len()
+                        .saturating_sub(usize::from(s_spec.replicate_on_last_tile_dim))
+                        == dst_sh.rank())
+            {
+                s_spec.clone()
+            } else if let Some((match_idx, _)) = self
+                .global_parameter_shapes
+                .iter()
+                .enumerate()
+                .find(|(_, p_sh)| p_sh.dims == glob_sh.dims)
+            {
+                param_specs[match_idx].clone()
+            } else if dst_sh.rank() == 1 && param_specs.first().is_some_and(|s| !s.is_replicated) {
+                ParsedShardingSpec::from_str_with_partitions(
+                    &format!(
+                        "{{devices=[{}]<=[{}]}}",
+                        self.num_partitions, self.num_partitions
+                    ),
+                    self.num_partitions,
+                )
+            } else {
+                ParsedShardingSpec::from_str_with_partitions("{replicated}", self.num_partitions)
+            };
+            *dst_sh = out_spec.partition_shape(glob_sh);
+            out_protos.push(out_spec.to_op_sharding_proto());
+        }
+        self.output_shardings = out_protos;
+    }
+
     /// Pass 2: Bidirectional SPMD and Shardy (`sdy`) sharding propagation across replicas and partitions.
     pub fn pass_spmd_sharding_propagation(&mut self) {
         self.num_replicas = self.num_replicas.max(1);
@@ -1433,6 +1705,11 @@ impl CompiledProgram {
             .resize(self.parameter_shapes.len(), MemoryKind::DeviceHbm);
         self.output_memory_kinds
             .resize(self.output_shapes.len(), MemoryKind::DeviceHbm);
+
+        if self.num_partitions > 1 && !self.explicit_parameter_shardings.is_empty() {
+            self.propagate_explicit_gspmd_shardings();
+            return;
+        }
 
         if self.num_partitions > 1 && !self.mosaic_metadata.sharding.is_empty() {
             let default_sharding = self.mosaic_metadata.sharding.clone();
@@ -1509,6 +1786,7 @@ impl CompiledProgram {
         self.num_replicas = self.num_replicas.max(1);
         self.num_partitions = self.num_partitions.max(1);
         if self.num_partitions <= 1
+            || !self.explicit_parameter_shardings.is_empty()
             || self.instruction_bundles.iter().any(|b| {
                 matches!(
                     b.attrs.custom_call_target.as_str(),
@@ -1606,6 +1884,12 @@ impl CompiledProgram {
             sh.layout = MemoryLayout::default_tpu_tiled_for_type(sh.dims.len(), sh.element_type);
         }
         for sh in &mut self.output_shapes {
+            sh.layout = MemoryLayout::default_tpu_tiled_for_type(sh.dims.len(), sh.element_type);
+        }
+        for sh in &mut self.global_parameter_shapes {
+            sh.layout = MemoryLayout::default_tpu_tiled_for_type(sh.dims.len(), sh.element_type);
+        }
+        for sh in &mut self.global_output_shapes {
             sh.layout = MemoryLayout::default_tpu_tiled_for_type(sh.dims.len(), sh.element_type);
         }
         for bundle in &mut self.instruction_bundles {
@@ -2205,6 +2489,18 @@ impl CompiledProgram {
             ..HloComputationProto::default()
         }];
         computations.extend(self.build_fused_computations_proto());
+        let spmd_out = if self.output_shapes.len() > 1 {
+            let leaves: Vec<crate::proto::OpShardingProto> = (0..self.output_shapes.len())
+                .map(|idx| self.output_shardings.get(idx).cloned().unwrap_or_default())
+                .collect();
+            Some(crate::proto::OpShardingProto {
+                r#type: 2,
+                tuple_shardings: leaves,
+                ..crate::proto::OpShardingProto::default()
+            })
+        } else {
+            self.output_shardings.first().cloned()
+        };
         crate::proto::HloModuleProto {
             name: self.name.clone(),
             entry_computation_name: String::from("main"),
@@ -2215,7 +2511,7 @@ impl CompiledProgram {
                 .output_shapes
                 .iter()
                 .any(|s| s.dynamic_dims.iter().any(|&d| d)),
-            spmd_output_sharding: self.output_shardings.first().cloned(),
+            spmd_output_sharding: spmd_out,
             spmd_parameters_shardings: self.parameter_shardings.clone(),
             ..crate::proto::HloModuleProto::default()
         }
@@ -2314,6 +2610,9 @@ impl CompiledProgram {
                 .output_shape
                 .as_ref()
                 .map_or(ElementType::F32, |s| s.element_type);
+            if et.is_integer() {
+                continue;
+            }
             if bundle.opcode == TpuOpCode::Constant && !bundle.attrs.constant_bytes.is_empty() {
                 let vals = et.unpack_to_f64_vec(&bundle.attrs.constant_bytes);
                 const_map.insert(bundle.output_slot, vals);
@@ -2447,7 +2746,9 @@ impl CompiledProgram {
         let mut live_slots: std::collections::BTreeSet<usize> =
             self.output_slots.iter().copied().collect();
         for bundle in self.instruction_bundles.iter().rev() {
-            if bundle.opcode.has_side_effects() || live_slots.contains(&bundle.output_slot) {
+            let any_out_live = (0..=bundle.attrs.extra_output_shapes.len())
+                .any(|off| live_slots.contains(&(bundle.output_slot + off)));
+            if bundle.opcode.has_side_effects() || any_out_live {
                 live_slots.insert(bundle.output_slot);
                 for &s in bundle
                     .attrs
@@ -2460,8 +2761,11 @@ impl CompiledProgram {
                 Self::collect_nested_read_slots(bundle, &mut live_slots);
             }
         }
-        self.instruction_bundles
-            .retain(|b| b.opcode.has_side_effects() || live_slots.contains(&b.output_slot));
+        self.instruction_bundles.retain(|b| {
+            b.opcode.has_side_effects()
+                || (0..=b.attrs.extra_output_shapes.len())
+                    .any(|off| live_slots.contains(&(b.output_slot + off)))
+        });
     }
 
     /// Pass 4d (`common_subexpression_elimination`): Deduplicates identical pure instruction
@@ -2486,7 +2790,9 @@ impl CompiledProgram {
             if !is_impure
                 && let Some(&(_, canonical_slot)) = expr_to_slot.iter().find(|(k, _)| *k == key)
             {
-                slot_remap.insert(bundle.output_slot, canonical_slot);
+                for off in 0..=bundle.attrs.extra_output_shapes.len() {
+                    slot_remap.insert(bundle.output_slot + off, canonical_slot + off);
+                }
             } else {
                 expr_to_slot.push((key, bundle.output_slot));
                 retained.push(bundle);

@@ -852,6 +852,10 @@ def test_abi_compatibility_hook(tmp_path: Path) -> None:
     assert any("has extra field tags [50, 99]" in e for e in r2p_errs)
     assert any(".proto message(s) missing corresponding Rust struct" in e for e in p2r_errs)
     assert any("omitted from Rust struct DemoMsgProto" in e for e in p2r_errs)
+    with patch.dict("os.environ", {"CARGO_TARGET_DIR": str(tmp_path / "target")}):
+        assert pc.find_prost_out_dir(pc.get_repo_root()) is not None
+    with patch.dict("os.environ", {"CARGO_TARGET_DIR": ""}):
+        assert pc.find_prost_out_dir(pc.get_repo_root()) is not None
 
 
 def test_github_actions_workflows_present_and_complete() -> None:

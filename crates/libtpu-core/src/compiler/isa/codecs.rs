@@ -299,14 +299,22 @@ impl GenerationIsaCodec for JellyfishIsaCodec {
         raw[12..14].copy_from_slice(&((s0.imm32 >> 8) as u16).to_le_bytes());
 
         let v0 = &bundle.vector_slots[0];
+        let x0 = &bundle.xlu_slots[0];
         raw[14..16].copy_from_slice(&v0.opcode.to_le_bytes());
-        raw[16] = v0.element_type;
-        raw[17] = v0.lane_mask;
-        raw[18] = v0.dst_vreg as u8;
-        raw[19] = v0.src0_vreg as u8;
-        raw[20] = v0.src1_vreg as u8;
-        raw[21] = v0.src2_vreg as u8;
-        raw[22] = bundle.xlu_slots[0].opcode;
+        if v0.opcode == 0 && x0.opcode != 0 {
+            raw[16] = x0.perm_mode;
+            raw[17] = 0xFF;
+            raw[18] = x0.dst_vreg as u8;
+            raw[19] = x0.src_vreg as u8;
+        } else {
+            raw[16] = v0.element_type;
+            raw[17] = v0.lane_mask;
+            raw[18] = v0.dst_vreg as u8;
+            raw[19] = v0.src0_vreg as u8;
+            raw[20] = v0.src1_vreg as u8;
+            raw[21] = v0.src2_vreg as u8;
+        }
+        raw[22] = x0.opcode;
 
         let m0 = &bundle.matrix_slots[0];
         raw[23] = m0.opcode;
@@ -404,14 +412,19 @@ fn decode_32byte_jfc_dfc(b: &[u8], generation: TpuGeneration) -> LloBundle {
         src1_sreg: raw[11],
         imm32: imm_scaled,
     };
-    let v0 = VectorAluSlot {
-        opcode: u16::from_le_bytes([raw[14], raw[15]]),
-        element_type: raw[16],
-        lane_mask: raw[17],
-        dst_vreg: u32::from(raw[18]),
-        src0_vreg: u32::from(raw[19]),
-        src1_vreg: u32::from(raw[20]),
-        src2_vreg: u32::from(raw[21]),
+    let v0_op = u16::from_le_bytes([raw[14], raw[15]]);
+    let v0 = if v0_op == 0 && raw[22] != 0 {
+        VectorAluSlot::default()
+    } else {
+        VectorAluSlot {
+            opcode: v0_op,
+            element_type: raw[16],
+            lane_mask: raw[17],
+            dst_vreg: u32::from(raw[18]),
+            src0_vreg: u32::from(raw[19]),
+            src1_vreg: u32::from(raw[20]),
+            src2_vreg: u32::from(raw[21]),
+        }
     };
     let m0 = MatrixMxuSlot {
         opcode: raw[23],
@@ -424,7 +437,11 @@ fn decode_32byte_jfc_dfc(b: &[u8], generation: TpuGeneration) -> LloBundle {
     };
     let x0 = ExtendedUnarySlot {
         opcode: raw[22],
-        perm_mode: u8::from(raw[22] != 0),
+        perm_mode: if v0_op == 0 && raw[22] != 0 {
+            raw[16]
+        } else {
+            u8::from(raw[22] != 0)
+        },
         dst_vreg: u16::from(raw[18]),
         src_vreg: u16::from(raw[19]),
         imm16: u16::from(raw[6]),
@@ -541,12 +558,20 @@ impl PufferfishIsaCodec {
         // V0 (bytes 18..24) + V1 (bytes 24..30)
         let v0 = &bundle.vector_slots[0];
         let v1 = &bundle.vector_slots[1];
+        let x0 = &bundle.xlu_slots[0];
         raw[18] = v0.opcode as u8;
-        raw[19] = v0.element_type;
-        raw[20] = v0.dst_vreg as u8;
-        raw[21] = v0.src0_vreg as u8;
-        raw[22] = v0.src1_vreg as u8;
-        raw[23] = v0.src2_vreg as u8;
+        if v0.opcode == 0 && x0.opcode != 0 {
+            raw[19] = x0.perm_mode;
+            raw[20] = x0.dst_vreg as u8;
+            raw[21] = x0.src_vreg as u8;
+            raw[22..24].copy_from_slice(&x0.imm16.to_le_bytes());
+        } else {
+            raw[19] = v0.element_type;
+            raw[20] = v0.dst_vreg as u8;
+            raw[21] = v0.src0_vreg as u8;
+            raw[22] = v0.src1_vreg as u8;
+            raw[23] = v0.src2_vreg as u8;
+        }
 
         raw[24] = v1.opcode as u8;
         raw[25] = v1.element_type;
@@ -667,14 +692,18 @@ impl GenerationIsaCodec for PufferfishIsaCodec {
             src1_sreg: (raw[13] >> 4) & 0x0F,
             imm32: 0,
         };
-        let v0 = VectorAluSlot {
-            opcode: u16::from(raw[18]),
-            element_type: raw[19],
-            lane_mask: 0xFF,
-            dst_vreg: u32::from(raw[20]),
-            src0_vreg: u32::from(raw[21]),
-            src1_vreg: u32::from(raw[22]),
-            src2_vreg: u32::from(raw[23]),
+        let v0 = if raw[18] == 0 && raw[36] != 0 {
+            VectorAluSlot::default()
+        } else {
+            VectorAluSlot {
+                opcode: u16::from(raw[18]),
+                element_type: raw[19],
+                lane_mask: 0xFF,
+                dst_vreg: u32::from(raw[20]),
+                src0_vreg: u32::from(raw[21]),
+                src1_vreg: u32::from(raw[22]),
+                src2_vreg: u32::from(raw[23]),
+            }
         };
         let v1 = VectorAluSlot {
             opcode: u16::from(raw[24]),
@@ -696,10 +725,18 @@ impl GenerationIsaCodec for PufferfishIsaCodec {
         };
         let x0 = ExtendedUnarySlot {
             opcode: raw[36],
-            perm_mode: u8::from(raw[36] != 0),
+            perm_mode: if raw[18] == 0 && raw[36] != 0 {
+                raw[19]
+            } else {
+                u8::from(raw[36] != 0)
+            },
             dst_vreg: u16::from(raw[20]),
             src_vreg: u16::from(raw[21]),
-            imm16: 0,
+            imm16: if raw[18] == 0 && raw[36] != 0 {
+                u16::from_le_bytes([raw[22], raw[23]])
+            } else {
+                0
+            },
         };
         let d_op = raw[37] & 0x0F;
         let dma_slot = AsyncDmaSlot {
@@ -802,13 +839,22 @@ impl ViperfishIsaCodec {
 
         let v0 = &bundle.vector_slots[0];
         let v1 = &bundle.vector_slots[1];
+        let x0 = &bundle.xlu_slots[0];
         raw[20..22].copy_from_slice(&v0.opcode.to_le_bytes());
-        raw[22] = v0.element_type;
-        raw[23] = v0.lane_mask;
-        raw[24] = v0.dst_vreg as u8;
-        raw[25] = v0.src0_vreg as u8;
-        raw[26] = v0.src1_vreg as u8;
-        raw[27] = v0.src2_vreg as u8;
+        if v0.opcode == 0 && x0.opcode != 0 {
+            raw[22] = x0.perm_mode;
+            raw[23] = 0xFF;
+            raw[24] = x0.dst_vreg as u8;
+            raw[25] = x0.src_vreg as u8;
+            raw[26..28].copy_from_slice(&x0.imm16.to_le_bytes());
+        } else {
+            raw[22] = v0.element_type;
+            raw[23] = v0.lane_mask;
+            raw[24] = v0.dst_vreg as u8;
+            raw[25] = v0.src0_vreg as u8;
+            raw[26] = v0.src1_vreg as u8;
+            raw[27] = v0.src2_vreg as u8;
+        }
         raw[28..30].copy_from_slice(&v1.opcode.to_le_bytes());
         raw[30] = v1.element_type;
         raw[31] = v1.lane_mask;
@@ -890,6 +936,54 @@ impl ViperfishIsaCodec {
     }
 }
 
+/// Decodes the two vector ALU slots and extended unary slot from a 52-byte `vfc` bundle word.
+///
+/// # Arguments
+///
+/// * `raw` - Raw 52-byte `vfc` instruction bundle payload.
+fn decode_vfc_vector_and_xlu_slots(raw: &[u8; 52]) -> ([VectorAluSlot; 2], ExtendedUnarySlot) {
+    let v0_op = u16::from_le_bytes([raw[20], raw[21]]);
+    let xlu_only = v0_op == 0 && raw[48] != 0;
+    let v0 = if xlu_only {
+        VectorAluSlot::default()
+    } else {
+        VectorAluSlot {
+            opcode: v0_op,
+            element_type: raw[22],
+            lane_mask: raw[23],
+            dst_vreg: u32::from(raw[24]),
+            src0_vreg: u32::from(raw[25]),
+            src1_vreg: u32::from(raw[26]),
+            src2_vreg: u32::from(raw[27]),
+        }
+    };
+    let v1 = VectorAluSlot {
+        opcode: u16::from_le_bytes([raw[28], raw[29]]),
+        element_type: raw[30],
+        lane_mask: raw[31],
+        dst_vreg: u32::from(raw[32]),
+        src0_vreg: u32::from(raw[33]),
+        src1_vreg: u32::from(raw[34]),
+        src2_vreg: u32::from(raw[35]),
+    };
+    let x0 = ExtendedUnarySlot {
+        opcode: raw[48],
+        perm_mode: if xlu_only {
+            raw[22]
+        } else {
+            u8::from(raw[48] != 0)
+        },
+        dst_vreg: u16::from(raw[24]),
+        src_vreg: u16::from(raw[25]),
+        imm16: if xlu_only {
+            u16::from_le_bytes([raw[26], raw[27]])
+        } else {
+            0
+        },
+    };
+    ([v0, v1], x0)
+}
+
 impl GenerationIsaCodec for ViperfishIsaCodec {
     const ISA_CODE: &'static str = "vfc";
     const HEADER_MAGIC: u8 = 0x55;
@@ -928,26 +1022,7 @@ impl GenerationIsaCodec for ViperfishIsaCodec {
             src1_sreg: raw[15],
             imm32: 0,
         };
-        let v_slots = [
-            VectorAluSlot {
-                opcode: u16::from_le_bytes([raw[20], raw[21]]),
-                element_type: raw[22],
-                lane_mask: raw[23],
-                dst_vreg: u32::from(raw[24]),
-                src0_vreg: u32::from(raw[25]),
-                src1_vreg: u32::from(raw[26]),
-                src2_vreg: u32::from(raw[27]),
-            },
-            VectorAluSlot {
-                opcode: u16::from_le_bytes([raw[28], raw[29]]),
-                element_type: raw[30],
-                lane_mask: raw[31],
-                dst_vreg: u32::from(raw[32]),
-                src0_vreg: u32::from(raw[33]),
-                src1_vreg: u32::from(raw[34]),
-                src2_vreg: u32::from(raw[35]),
-            },
-        ];
+        let (v_slots, x0) = decode_vfc_vector_and_xlu_slots(&raw);
         let m0 = MatrixMxuSlot {
             opcode: raw[36],
             precision_mode: raw[37],
@@ -965,13 +1040,6 @@ impl GenerationIsaCodec for ViperfishIsaCodec {
             lhs_vreg: u16::from(raw[45]),
             rhs_vreg: u16::from(raw[46]),
             k_tiles: u16::from(raw[47]),
-        };
-        let x0 = ExtendedUnarySlot {
-            opcode: raw[48],
-            perm_mode: u8::from(raw[48] != 0),
-            dst_vreg: u16::from(raw[24]),
-            src_vreg: u16::from(raw[25]),
-            imm16: 0,
         };
         let dma_slot = AsyncDmaSlot {
             dma_opcode: raw[49],

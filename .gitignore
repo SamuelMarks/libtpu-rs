@@ -153,6 +153,6 @@ Desktop.ini
 *.log
 *.tmp
 *.temp
-tmp/
-temp/
-logs/
+/tmp/
+/temp/
+/logs/

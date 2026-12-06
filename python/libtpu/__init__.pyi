@@ -155,8 +155,16 @@ def get_library_path() -> str:
     """Returns the filesystem path to the compiled `libtpu` shared library."""
     ...
 
-def configure_library_path() -> str:
-    """Sets `TPU_LIBRARY_PATH` to `get_library_path()` if not already set in `os.environ`."""
+def configure_library_path(for_jax: bool = False) -> str:
+    """Sets `TPU_LIBRARY_PATH` and `PJRT_NAMES_AND_LIBRARY_PATHS` in `os.environ`.
+
+    Args:
+        for_jax: When `True`, negotiates `LIBTPU_PJRT_API_MINOR_VERSION` against
+            legacy `jaxlib` (`<= 0.4`) if not already configured.
+
+    Returns:
+        The active `TPU_LIBRARY_PATH` value.
+    """
     ...
 
 @overload

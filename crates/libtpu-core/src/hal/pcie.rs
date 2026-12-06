@@ -142,7 +142,7 @@ impl SysfsPcieEnumerator {
     ///
     /// * `device_id` - 16-bit `PCIe` device ID.
     /// * `revision_id` - 8-bit `PCIe` revision ID (`0x00` = `V2`, `>= 0x01` = `V3` on `0x0027`).
-    /// * `subsystem_device_id` - 16-bit `PCIe` subsystem device ID (`0x004e` = `V4Lite` on `0x0056`).
+    /// * `subsystem_device_id` - 16-bit `PCIe` subsystem device ID (`0x004e` = `V2`, `0x004f` = `V3` on `0x0027`).
     #[must_use]
     pub const fn classify_pci_ids(
         device_id: u16,
@@ -151,20 +151,14 @@ impl SysfsPcieEnumerator {
     ) -> Option<TpuGeneration> {
         match device_id {
             0x0027 => {
-                if revision_id == 0 {
-                    Some(TpuGeneration::V2)
-                } else {
+                if subsystem_device_id == 0x004f || (subsystem_device_id == 0 && revision_id > 0) {
                     Some(TpuGeneration::V3)
-                }
-            }
-            0x0056 => {
-                if subsystem_device_id == 0x004e {
-                    Some(TpuGeneration::V4Lite)
                 } else {
-                    Some(TpuGeneration::V4)
+                    Some(TpuGeneration::V2)
                 }
             }
-            0x005e => Some(TpuGeneration::V4Lite),
+            0x0056 => Some(TpuGeneration::V4Lite),
+            0x005e => Some(TpuGeneration::V4),
             0x0063 => Some(TpuGeneration::V5e),
             0x0062 => Some(TpuGeneration::V5p),
             0x006f => Some(TpuGeneration::V6e),

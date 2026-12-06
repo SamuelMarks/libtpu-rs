@@ -278,6 +278,25 @@ pub(crate) unsafe fn dispatch_erased_fallible_extension_args(
     .unwrap_or_else(|_| ffi_panic_pjrt_error())
 }
 
+/// Last invoked extension entrypoint caller tag, ensuring every `extern "C"` wrapper emits a unique immediate.
+static LAST_EXTENSION_CALLER_TAG: AtomicU64 = AtomicU64::new(0);
+
+/// Computes a deterministic 32-bit FNV-1a hash over `bytes` for caller-site disambiguation.
+///
+/// # Arguments
+///
+/// * `bytes` - Input byte slice to hash.
+const fn fnv1a_u32(bytes: &[u8]) -> u32 {
+    let mut hash = 0x811c_9dc5_u32;
+    let mut rest = bytes;
+    while let Some((&byte, tail)) = rest.split_first() {
+        hash ^= byte as u32;
+        hash = hash.wrapping_mul(0x0100_0193);
+        rest = tail;
+    }
+    hash
+}
+
 /// Validates a typed `#[repr(C)]` PJRT extension argument structure and invokes `handler(&mut T)`.
 ///
 /// # Arguments
@@ -289,10 +308,14 @@ pub(crate) unsafe fn dispatch_erased_fallible_extension_args(
 ///
 /// `raw_args` must be null or point to a valid extension `_Args` struct of type `T`.
 #[inline]
+#[track_caller]
 pub(super) unsafe fn dispatch_typed_extension_args<T: ExtensionArgsStruct>(
     raw_args: *mut std::ffi::c_void,
     handler: unsafe fn(&mut T),
 ) -> *mut PJRT_Error {
+    let loc = std::panic::Location::caller();
+    let tag = (u64::from(fnv1a_u32(loc.file().as_bytes())) << 32) | u64::from(loc.line());
+    LAST_EXTENSION_CALLER_TAG.store(tag, Ordering::Relaxed);
     let handler_ref = ptr::from_ref(&handler).cast::<std::ffi::c_void>();
     // SAFETY: Caller upholds `raw_args` contract; `handler_ref` points to `handler`.
     unsafe {
@@ -316,10 +339,14 @@ pub(super) unsafe fn dispatch_typed_extension_args<T: ExtensionArgsStruct>(
 ///
 /// `raw_args` must be null or point to a valid extension `_Args` struct of type `T`.
 #[inline]
+#[track_caller]
 pub(super) unsafe fn dispatch_typed_fallible_extension_args<T: ExtensionArgsStruct>(
     raw_args: *mut std::ffi::c_void,
     handler: unsafe fn(&mut T) -> Result<(), LibTpuError>,
 ) -> *mut PJRT_Error {
+    let loc = std::panic::Location::caller();
+    let tag = (u64::from(fnv1a_u32(loc.file().as_bytes())) << 32) | u64::from(loc.line());
+    LAST_EXTENSION_CALLER_TAG.store(tag, Ordering::Relaxed);
     let handler_ref = ptr::from_ref(&handler).cast::<std::ffi::c_void>();
     // SAFETY: Caller upholds `raw_args` contract; `handler_ref` points to `handler`.
     unsafe {

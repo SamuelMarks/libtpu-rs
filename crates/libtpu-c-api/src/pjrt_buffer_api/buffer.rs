@@ -861,10 +861,21 @@ unsafe fn handle_buffer_copy_to_memory(
     let (buf_opt, mem_opt) = unsafe { (args.buffer.as_ref(), args.dst_memory.as_ref()) };
     args.dst_buffer = match (buf_opt, mem_opt) {
         (Some(b), Some(m)) => {
-            let copied = b.inner.copy_to_device(b.inner.device_id, m.inner.id)?;
+            let dst_dev_ptr = m
+                .addressable_by_device_ptrs
+                .first()
+                .copied()
+                .unwrap_or(b.device_ptr);
+            let dst_dev_id = m
+                .inner
+                .device_ids
+                .first()
+                .copied()
+                .unwrap_or(b.inner.device_id);
+            let copied = b.inner.copy_to_device(dst_dev_id, m.inner.id)?;
             Box::into_raw(Box::new(PJRT_Buffer::new(
                 copied,
-                b.device_ptr,
+                dst_dev_ptr,
                 args.dst_memory,
             )))
         }

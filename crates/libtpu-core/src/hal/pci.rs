@@ -39,10 +39,18 @@ pub struct DiscoveredPciTpuDevice {
     pub iommu_group_id: Option<u32>,
     /// NUMA node affinity parsed from `/sys/bus/pci/devices/<bdf>/numa_node` (`0` default).
     pub numa_node: i32,
+    /// BAR0 CSR physical base address parsed from `/sys/bus/pci/devices/<bdf>/resource` (`0` if unavailable).
+    pub bar0_phys_addr: u64,
     /// BAR0 CSR aperture byte size parsed from `resource` or `/sys/class/accel/accel*/bar_size`.
     pub bar0_size: u64,
+    /// Gasket `mmap` cookie offset in bytes for BAR0 (`0x0` default, parsed from `bar_offsets`).
+    pub bar0_mmap_offset: u64,
+    /// BAR2 HBM/DeepSea CSR physical base address parsed from `/sys/bus/pci/devices/<bdf>/resource` (`0` if unavailable).
+    pub bar2_phys_addr: u64,
     /// BAR2 HBM/VMEM aperture byte size parsed from `resource`.
     pub bar2_size: u64,
+    /// Gasket `mmap` cookie offset in bytes for BAR2 (`0x1000_0000` default, parsed from `bar_offsets`).
+    pub bar2_mmap_offset: u64,
     /// Kernel driver version string parsed from `/sys/class/accel/accel*/driver_version`.
     pub driver_version: String,
     /// Hardware chip model string parsed from `/sys/class/accel/accel*/chip_model`.
@@ -65,14 +73,35 @@ impl PciDeviceEnumerator {
     pub const fn generation_from_pci_device_id(device_id: PciDeviceId) -> Option<TpuGeneration> {
         match device_id.0 {
             0x0027 => Some(TpuGeneration::V3),
-            0x0056 => Some(TpuGeneration::V4),
-            0x005e => Some(TpuGeneration::V4Lite),
+            0x0056 => Some(TpuGeneration::V4Lite),
+            0x005e => Some(TpuGeneration::V4),
             0x0062 => Some(TpuGeneration::V5p),
             0x0063 => Some(TpuGeneration::V5e),
             0x006f => Some(TpuGeneration::V6e),
             0x0073 | 0x0076 | 0x007f => Some(TpuGeneration::V7x),
             _ => None,
         }
+    }
+
+    /// Maps a Google `PCIe` Device ID and optional Subsystem Device ID (`0x004e` = `V2`, `0x004f` = `V3`)
+    /// to its [`TpuGeneration`].
+    ///
+    /// # Arguments
+    ///
+    /// * `device_id` - 16-bit `PCIe` Device ID.
+    /// * `subsystem_device_id` - Optional 16-bit `PCIe` Subsystem Device ID.
+    #[must_use]
+    pub const fn generation_from_pci_ids(
+        device_id: PciDeviceId,
+        subsystem_device_id: Option<u16>,
+    ) -> Option<TpuGeneration> {
+        if device_id.0 == 0x0027 {
+            return match subsystem_device_id {
+                Some(0x004e) => Some(TpuGeneration::V2),
+                _ => Some(TpuGeneration::V3),
+            };
+        }
+        Self::generation_from_pci_device_id(device_id)
     }
 
     /// Parses a hexadecimal `sysfs` attribute string such as `"0x1ae0"` into a `u16`.
@@ -86,7 +115,7 @@ impl PciDeviceEnumerator {
         u16::from_str_radix(trimmed, 16).ok()
     }
 
-    /// Parses a BAR aperture size in bytes from a Linux `/sys/bus/pci/devices/<bdf>/resource` text
+    /// Parses `(phys_start, size_bytes)` from a Linux `/sys/bus/pci/devices/<bdf>/resource` text
     /// where each line has format `0x<start> 0x<end> 0x<flags>`.
     ///
     /// # Arguments
@@ -94,7 +123,10 @@ impl PciDeviceEnumerator {
     /// * `resource_text` - Contents of `<sysfs>/<bdf>/resource`.
     /// * `bar_index` - Zero-based PCI BAR line index (`0` = BAR0, `2` = BAR2).
     #[must_use]
-    pub fn parse_sysfs_resource_bar_size(resource_text: &str, bar_index: usize) -> Option<u64> {
+    pub fn parse_sysfs_resource_bar_range(
+        resource_text: &str,
+        bar_index: usize,
+    ) -> Option<(u64, u64)> {
         let line = resource_text.lines().nth(bar_index)?.trim();
         let mut parts = line.split_whitespace();
         let start_str = parts
@@ -108,10 +140,58 @@ impl PciDeviceEnumerator {
         let start = u64::from_str_radix(start_str, 16).ok()?;
         let end = u64::from_str_radix(end_str, 16).ok()?;
         if end > start {
-            Some(end - start + 1)
+            Some((start, end - start + 1))
         } else {
             None
         }
+    }
+
+    /// Parses a BAR aperture size in bytes from a Linux `/sys/bus/pci/devices/<bdf>/resource` text
+    /// where each line has format `0x<start> 0x<end> 0x<flags>`.
+    ///
+    /// # Arguments
+    ///
+    /// * `resource_text` - Contents of `<sysfs>/<bdf>/resource`.
+    /// * `bar_index` - Zero-based PCI BAR line index (`0` = BAR0, `2` = BAR2).
+    #[must_use]
+    pub fn parse_sysfs_resource_bar_size(resource_text: &str, bar_index: usize) -> Option<u64> {
+        Self::parse_sysfs_resource_bar_range(resource_text, bar_index).map(|(_, sz)| sz)
+    }
+
+    /// Parses Gasket `(bar0_mmap_offset, bar2_mmap_offset)` cookies from `/sys/class/accel/accel<idx>/bar_offsets`
+    /// where each line has format `<bar_index>: 0x<hex_offset>` (e.g. `0: 0x0`, `2: 0x10000000`).
+    ///
+    /// # Arguments
+    ///
+    /// * `bar_offsets_text` - Raw contents of `bar_offsets`.
+    #[must_use]
+    pub fn parse_accel_bar_offsets(bar_offsets_text: &str) -> (u64, u64) {
+        let mut bar0_off = 0_u64;
+        let mut bar2_off = 0x1000_0000_u64;
+        for line in bar_offsets_text.lines() {
+            let Some((idx_part, val_part)) = line.split_once(':') else {
+                continue;
+            };
+            let Ok(bar_idx) = idx_part.trim().parse::<u32>() else {
+                continue;
+            };
+            let trimmed = val_part.trim();
+            let parsed = trimmed
+                .strip_prefix("0x")
+                .or_else(|| trimmed.strip_prefix("0X"))
+                .map_or_else(
+                    || trimmed.parse::<u64>().ok(),
+                    |hex| u64::from_str_radix(hex, 16).ok(),
+                );
+            if let Some(off) = parsed {
+                match bar_idx {
+                    0 => bar0_off = off,
+                    2 => bar2_off = off,
+                    _ => {}
+                }
+            }
+        }
+        (bar0_off, bar2_off)
     }
 
     /// Scans a `sysfs` PCI devices directory (e.g., `/sys/bus/pci/devices`), `/dev` root,
@@ -131,6 +211,123 @@ impl PciDeviceEnumerator {
             dev_root,
             std::path::Path::new("/sys/class/accel"),
         )
+    }
+
+    /// Reads `(driver_version, chip_model, is_device_owned)` from `/sys/class/accel/accel<idx>`.
+    ///
+    /// # Arguments
+    ///
+    /// * `accel_dir` - Path to `/sys/class/accel/accel<idx>`.
+    /// * `generation` - Fallback [`TpuGeneration`] when `chip_model` is absent or empty.
+    fn read_accel_sysfs_metadata(
+        accel_dir: &std::path::Path,
+        generation: TpuGeneration,
+    ) -> (String, String, bool) {
+        let driver_version = std::fs::read_to_string(accel_dir.join("driver_version"))
+            .map_or_else(|_| String::from("1.0"), |s| String::from(s.trim()));
+        let chip_model = std::fs::read_to_string(accel_dir.join("chip_model")).map_or_else(
+            |_| generation.to_string(),
+            |s| {
+                let trimmed = s.trim();
+                if trimmed.is_empty() {
+                    generation.to_string()
+                } else {
+                    String::from(trimmed)
+                }
+            },
+        );
+        let write_open_busy = std::fs::read_to_string(accel_dir.join("write_open_count"))
+            .ok()
+            .and_then(|s| s.trim().parse::<u32>().ok())
+            .is_some_and(|cnt| cnt > 0);
+        let is_device_owned = write_open_busy
+            || std::fs::read_to_string(accel_dir.join("is_device_owned"))
+                .is_ok_and(|s| s.trim() == "1");
+        (driver_version, chip_model, is_device_owned)
+    }
+
+    /// Probes BAR0/BAR2 physical base addresses, sizes, and `mmap` offsets for a `sysfs` slot.
+    ///
+    /// # Arguments
+    ///
+    /// * `pci_slot_path` - Path to `/sys/bus/pci/devices/<bdf>`.
+    /// * `accel_dir` - Path to `/sys/class/accel/accel<idx>`.
+    /// * `generation` - Detected [`TpuGeneration`].
+    fn probe_slot_bar_geometry(
+        pci_slot_path: &std::path::Path,
+        accel_dir: &std::path::Path,
+        generation: TpuGeneration,
+    ) -> (u64, u64, u64, u64, u64, u64) {
+        let resource_text =
+            std::fs::read_to_string(pci_slot_path.join("resource")).unwrap_or_default();
+        let bar0_range = Self::parse_sysfs_resource_bar_range(&resource_text, 0);
+        let bar0_phys_addr = bar0_range.map_or(0, |(start, _)| start);
+        let bar0_size = bar0_range
+            .map(|(_, sz)| sz)
+            .or_else(|| {
+                std::fs::read_to_string(accel_dir.join("bar_size"))
+                    .ok()
+                    .and_then(|s| s.trim().parse::<u64>().ok())
+            })
+            .unwrap_or(0x0010_0000);
+        let bar2_range = Self::parse_sysfs_resource_bar_range(&resource_text, 2);
+        let bar2_phys_addr = bar2_range.map_or(0, |(start, _)| start);
+        let bar2_size = bar2_range.map_or_else(
+            || generation.hbm_capacity_bytes_per_chip().0 as u64,
+            |(_, sz)| sz,
+        );
+        let bar_offsets_text =
+            std::fs::read_to_string(accel_dir.join("bar_offsets")).unwrap_or_default();
+        let (bar0_mmap_offset, bar2_mmap_offset) = Self::parse_accel_bar_offsets(&bar_offsets_text);
+        (
+            bar0_phys_addr,
+            bar0_size,
+            bar0_mmap_offset,
+            bar2_phys_addr,
+            bar2_size,
+            bar2_mmap_offset,
+        )
+    }
+
+    /// Resolves `(KernelDriverMode, device_node_path)` for a `sysfs` `PCIe` slot.
+    ///
+    /// # Arguments
+    ///
+    /// * `pci_slot_path` - Path to `/sys/bus/pci/devices/<bdf>`.
+    /// * `dev_root` - Path to `/dev`.
+    /// * `idx` - Zero-based discovered TPU chip index.
+    /// * `iommu_group_id` - Optional IOMMU group number.
+    fn resolve_driver_mode_and_node(
+        pci_slot_path: &std::path::Path,
+        dev_root: &std::path::Path,
+        idx: usize,
+        iommu_group_id: Option<u32>,
+    ) -> (KernelDriverMode, String) {
+        let vfio_grp = iommu_group_id.unwrap_or_else(|| u32::try_from(idx).unwrap_or(0));
+        let driver_is_vfio = pci_slot_path.join("vfio").exists()
+            || pci_slot_path.join("vfio-dev").exists()
+            || std::fs::read_link(pci_slot_path.join("driver"))
+                .ok()
+                .and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()))
+                .is_some_and(|name| name.contains("vfio"));
+        if driver_is_vfio {
+            (
+                KernelDriverMode::Vfio,
+                dev_root
+                    .join("vfio")
+                    .join(vfio_grp.to_string())
+                    .to_string_lossy()
+                    .into_owned(),
+            )
+        } else {
+            (
+                KernelDriverMode::Gasket,
+                dev_root
+                    .join(format!("accel{idx}"))
+                    .to_string_lossy()
+                    .into_owned(),
+            )
+        }
     }
 
     /// Scans a `sysfs` PCI devices directory, `/dev` root, and `/sys/class/accel` directory.
@@ -163,8 +360,11 @@ impl PciDeviceEnumerator {
             let Some(device_raw) = Self::parse_hex_u16(&device_str) else {
                 continue;
             };
+            let subsys_raw = std::fs::read_to_string(path.join("subsystem_device"))
+                .ok()
+                .and_then(|s| Self::parse_hex_u16(&s));
             let pci_dev_id = PciDeviceId(device_raw);
-            let Some(generation) = Self::generation_from_pci_device_id(pci_dev_id) else {
+            let Some(generation) = Self::generation_from_pci_ids(pci_dev_id, subsys_raw) else {
                 continue;
             };
             let idx = discovered.len();
@@ -188,48 +388,25 @@ impl PciDeviceEnumerator {
                 .and_then(|s| s.trim().parse::<i32>().ok())
                 .unwrap_or(0)
                 .max(0);
-            let resource_text = std::fs::read_to_string(path.join("resource")).unwrap_or_default();
-            let accel_dir = sysfs_accel_dir.join(format!("accel{idx}"));
-            let bar0_size = Self::parse_sysfs_resource_bar_size(&resource_text, 0)
-                .or_else(|| {
-                    std::fs::read_to_string(accel_dir.join("bar_size"))
-                        .ok()
-                        .and_then(|s| s.trim().parse::<u64>().ok())
-                })
-                .unwrap_or(0x0010_0000);
-            let bar2_size = Self::parse_sysfs_resource_bar_size(&resource_text, 2)
-                .unwrap_or_else(|| generation.hbm_capacity_bytes_per_chip().0 as u64);
-            let driver_version = std::fs::read_to_string(accel_dir.join("driver_version"))
-                .map_or_else(|_| String::from("1.0"), |s| String::from(s.trim()));
-            let chip_model = std::fs::read_to_string(accel_dir.join("chip_model"))
-                .map_or_else(|_| generation.to_string(), |s| String::from(s.trim()));
-            let is_device_owned = std::fs::read_to_string(accel_dir.join("is_device_owned"))
-                .is_ok_and(|s| s.trim() == "1");
-            let vfio_grp = iommu_group_id.unwrap_or_else(|| u32::try_from(idx).unwrap_or(0));
-            let driver_is_vfio = path.join("vfio").exists()
-                || path.join("vfio-dev").exists()
-                || std::fs::read_link(path.join("driver"))
-                    .ok()
-                    .and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()))
-                    .is_some_and(|name| name.contains("vfio"));
-            let (driver_mode, device_node_path) = if driver_is_vfio {
-                (
-                    KernelDriverMode::Vfio,
-                    dev_root
-                        .join("vfio")
-                        .join(vfio_grp.to_string())
-                        .to_string_lossy()
-                        .into_owned(),
-                )
+            let class_accel_dir = sysfs_accel_dir.join(format!("accel{idx}"));
+            let slot_accel_dir = path.join("accel").join(format!("accel{idx}"));
+            let accel_dir = if class_accel_dir.exists() || !slot_accel_dir.exists() {
+                class_accel_dir
             } else {
-                (
-                    KernelDriverMode::Gasket,
-                    dev_root
-                        .join(format!("accel{idx}"))
-                        .to_string_lossy()
-                        .into_owned(),
-                )
+                slot_accel_dir
             };
+            let (
+                bar0_phys_addr,
+                bar0_size,
+                bar0_mmap_offset,
+                bar2_phys_addr,
+                bar2_size,
+                bar2_mmap_offset,
+            ) = Self::probe_slot_bar_geometry(&path, &accel_dir, generation);
+            let (driver_version, chip_model, is_device_owned) =
+                Self::read_accel_sysfs_metadata(&accel_dir, generation);
+            let (driver_mode, device_node_path) =
+                Self::resolve_driver_mode_and_node(&path, dev_root, idx, iommu_group_id);
             discovered.push(DiscoveredPciTpuDevice {
                 bdf_slot,
                 vendor_id: PciVendorId(vendor_raw),
@@ -239,8 +416,12 @@ impl PciDeviceEnumerator {
                 device_node_path,
                 iommu_group_id,
                 numa_node,
+                bar0_phys_addr,
                 bar0_size,
+                bar0_mmap_offset,
+                bar2_phys_addr,
                 bar2_size,
+                bar2_mmap_offset,
                 driver_version,
                 chip_model,
                 is_device_owned,

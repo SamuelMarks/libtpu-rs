@@ -127,6 +127,12 @@ pub trait SyscallProvider: Send + Sync + std::fmt::Debug {
     fn is_hardware_emulated_device(&self) -> bool {
         false
     }
+
+    /// Returns `true` when this provider issues real OS kernel `open`/`ioctl`/`close` calls
+    /// against physical Linux `/dev/accel*` or `/dev/vfio/*` character devices.
+    fn is_real_posix_kernel_driver(&self) -> bool {
+        false
+    }
 }
 
 impl dyn SyscallProvider + '_ {
@@ -915,10 +921,11 @@ pub fn discover_sysfs_tpu_pci_devices(
         let device_id = parse_hex_u16(&device_str);
         let generation = match device_id {
             0x0027 => TpuGeneration::V3,
-            0x0056 => TpuGeneration::V4,
+            0x0056 => TpuGeneration::V4Lite,
+            0x005E => TpuGeneration::V4,
             0x0062 => TpuGeneration::V5p,
             0x006F => TpuGeneration::V6e,
-            0x0075 => TpuGeneration::V7x,
+            0x0073 | 0x0075 | 0x0076 | 0x007F => TpuGeneration::V7x,
             _ => TpuGeneration::V5e,
         };
         let numa_node = std::fs::read_to_string(path.join("numa_node"))
@@ -1026,11 +1033,13 @@ impl PosixKernelDriverBackend {
         size: ByteSize,
         offset_bytes: u64,
     ) -> LibTpuResult<MappedBarAperture> {
-        let base_vaddr = self.mmap_bar0_at_offset(fd.0, size.0, offset_bytes)?;
+        let (base_vaddr, writable) =
+            self.mmap_bar0_at_offset_with_perm(fd.0, size.0, offset_bytes)?;
         Ok(MappedBarAperture {
-            bar_index: 0,
+            bar_index: if offset_bytes >= 0x1000_0000 { 2 } else { 0 },
             base_vaddr,
             size,
+            writable,
         })
     }
 
@@ -1084,6 +1093,91 @@ impl PosixKernelDriverBackend {
         size: usize,
         offset_bytes: u64,
     ) -> LibTpuResult<usize> {
+        self.mmap_bar0_at_offset_with_perm(fd, size, offset_bytes)
+            .map(|(vaddr, _)| vaddr)
+    }
+
+    /// Resolves a `PROT_READ | PROT_WRITE` `mmap` attempt with `EPERM`/`EACCES` `PROT_READ` fallback.
+    ///
+    /// # Arguments
+    ///
+    /// * `fd` - Backing device file descriptor (`>= 0` enables read-only kernel CSR fallback).
+    /// * `rw_res` - Result of the primary `PROT_READ | PROT_WRITE` mapping (`Ok(addr)` or `Err((errno, msg))`).
+    /// * `ro_fallback` - Optional address returned by a `PROT_READ` fallback mapping.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LibTpuError::HardwareIoError`] if both `PROT_READ | PROT_WRITE` and `PROT_READ` fail.
+    pub(crate) fn resolve_bar_mmap_attempt(
+        fd: i32,
+        rw_res: Result<usize, (i32, String)>,
+        ro_fallback: Option<usize>,
+    ) -> LibTpuResult<(usize, bool)> {
+        match rw_res {
+            Ok(addr) => Ok((addr, true)),
+            Err((errno, message)) => {
+                if fd >= 0
+                    && (errno == libc::EPERM || errno == libc::EACCES)
+                    && let Some(ro_addr) = ro_fallback
+                {
+                    return Ok((ro_addr, false));
+                }
+                Err(LibTpuError::HardwareIoError {
+                    operation: "mmap",
+                    errno,
+                    message,
+                })
+            }
+        }
+    }
+
+    /// Invokes `posix_libc::mmap` with `prot` and converts `MAP_FAILED` into `Err((errno, msg))`.
+    ///
+    /// # Arguments
+    ///
+    /// * `fd` - Backing device file descriptor (or `-1` for anonymous mapping).
+    /// * `size` - Mapping byte length.
+    /// * `prot` - POSIX memory protection flags (`PROT_READ`, `PROT_WRITE`).
+    /// * `flags` - POSIX mapping flags (`MAP_SHARED` or `MAP_PRIVATE | MAP_ANONYMOUS`).
+    /// * `mmap_off` - Page-aligned BAR offset.
+    #[cfg(unix)]
+    fn try_posix_mmap(
+        fd: i32,
+        size: usize,
+        prot: i32,
+        flags: i32,
+        mmap_off: libc::off_t,
+    ) -> Result<usize, (i32, String)> {
+        // SAFETY: `mmap` with `null_mut()` lets the OS kernel validate `fd`, `size`, and `mmap_off`.
+        let ptr =
+            unsafe { posix_libc::mmap(std::ptr::null_mut(), size, prot, flags, fd, mmap_off) };
+        if ptr as usize == usize::MAX {
+            let err = std::io::Error::last_os_error();
+            Err((err.raw_os_error().unwrap_or(22), err.to_string()))
+        } else {
+            Ok(ptr as usize)
+        }
+    }
+
+    /// Maps a `PCIe` BAR aperture of `size` bytes at `offset_bytes`, falling back to `PROT_READ`
+    /// if the kernel rejects `PROT_WRITE` with `EPERM`/`EACCES`, returning `(base_vaddr, writable)`.
+    ///
+    /// # Arguments
+    ///
+    /// * `fd` - Open device file descriptor (or `-1` for anonymous mapping).
+    /// * `size` - Mapping byte size (must be `> 0`).
+    /// * `offset_bytes` - Page-aligned BAR region byte offset.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LibTpuError::HardwareIoError`] if `mmap` fails.
+    #[cfg(unix)]
+    pub fn mmap_bar0_at_offset_with_perm(
+        &self,
+        fd: i32,
+        size: usize,
+        offset_bytes: u64,
+    ) -> LibTpuResult<(usize, bool)> {
         let (flags, mmap_off) = if fd < 0 {
             (posix_libc::MAP_PRIVATE | posix_libc::MAP_ANONYMOUS, 0)
         } else {
@@ -1091,26 +1185,41 @@ impl PosixKernelDriverBackend {
             let off = offset_bytes as libc::off_t;
             (posix_libc::MAP_SHARED, off)
         };
-        // SAFETY: `mmap` with `null_mut()` lets the kernel select a page-aligned virtual address.
-        let ptr = unsafe {
-            posix_libc::mmap(
-                std::ptr::null_mut(),
-                size,
-                posix_libc::PROT_READ | posix_libc::PROT_WRITE,
-                flags,
-                fd,
-                mmap_off,
-            )
+        let rw_res = Self::try_posix_mmap(
+            fd,
+            size,
+            posix_libc::PROT_READ | posix_libc::PROT_WRITE,
+            flags,
+            mmap_off,
+        );
+        let ro_opt = if rw_res.is_err() && fd >= 0 {
+            Self::try_posix_mmap(fd, size, posix_libc::PROT_READ, flags, mmap_off).ok()
+        } else {
+            None
         };
-        if ptr as usize == usize::MAX {
-            let err = std::io::Error::last_os_error();
-            return Err(LibTpuError::HardwareIoError {
-                operation: "mmap",
-                errno: err.raw_os_error().unwrap_or(22),
-                message: err.to_string(),
-            });
-        }
-        Ok(ptr as usize)
+        Self::resolve_bar_mmap_attempt(fd, rw_res, ro_opt)
+    }
+
+    /// Maps an anonymous `PCIe` BAR buffer of `size` bytes when `fd < 0` on non-Unix hosts,
+    /// returning `(base_vaddr, true)`.
+    ///
+    /// # Arguments
+    ///
+    /// * `fd` - Device file descriptor (`-1` for anonymous mapping).
+    /// * `size` - Mapping byte size (must be `> 0`).
+    /// * `_offset_bytes` - Page-aligned BAR region byte offset (unused for anonymous mappings).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LibTpuError::HardwareIoError`] if `fd >= 0`, `size == 0`, or allocation fails.
+    #[cfg(not(unix))]
+    pub fn mmap_bar0_at_offset_with_perm(
+        &self,
+        fd: i32,
+        size: usize,
+        _offset_bytes: u64,
+    ) -> LibTpuResult<(usize, bool)> {
+        non_unix_host::mmap_bar0_anon(fd, size).map(|vaddr| (vaddr, true))
     }
 
     /// Maps an anonymous `PCIe` BAR buffer of `size` bytes when `fd < 0` on non-Unix hosts.
@@ -1548,5 +1657,9 @@ impl SyscallProvider for PosixKernelDriverBackend {
     #[cfg(not(unix))]
     fn close_device(&self, fd: i32) -> LibTpuResult<()> {
         non_unix_host::close_virtual_fd(fd)
+    }
+
+    fn is_real_posix_kernel_driver(&self) -> bool {
+        true
     }
 }

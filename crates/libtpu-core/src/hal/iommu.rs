@@ -646,6 +646,22 @@ impl HugepageStagingPool {
             .map(|b| b.capacity())
     }
 
+    /// Removes and returns the owned [`PinnedDmaBuffer`] at `(device_id, iova)` without `munmap`-ing
+    /// it until the caller drops the returned buffer (allowing kernel IOMMU unmap ioctls to run first).
+    ///
+    /// # Arguments
+    ///
+    /// * `device_id` - Target [`DeviceId`].
+    /// * `iova` - Device HBM IOVA [`DeviceAddress`].
+    #[must_use]
+    pub fn take_buffer(
+        &mut self,
+        device_id: DeviceId,
+        iova: DeviceAddress,
+    ) -> Option<PinnedDmaBuffer> {
+        self.buffers.remove(&(device_id, iova))
+    }
+
     /// Stages `src` into the host-pinned buffer covering `(device_id, address)` at `offset_in_alloc`, returning `(host_src_vaddr, byte_len)`.
     ///
     /// # Arguments
@@ -1216,7 +1232,6 @@ impl GasketIommuSession {
         let mut req = GasketInterruptEventFd {
             interrupt: u64::from(interrupt_index),
             event_fd: u64::try_from(event_fd).unwrap_or(0),
-            reserved: [0; 2],
         };
         let _ = syscalls.ioctl_pod(self.accel_fd, GASKET_IOCTL_SET_EVENTFD, &mut req)?;
         Ok(())

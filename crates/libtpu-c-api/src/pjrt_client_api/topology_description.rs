@@ -20,10 +20,45 @@ unsafe fn handle_topology_create(
         let name_bytes = unsafe {
             std::slice::from_raw_parts(args.topology_name.cast::<u8>(), args.topology_name_size)
         };
-        if let Ok(name_str) = std::str::from_utf8(name_bytes)
-            && let Ok(parsed_gen) = libtpu_core::types::TpuGeneration::from_name(name_str)
-        {
-            cfg.generation = parsed_gen;
+        if let Ok(name_str) = std::str::from_utf8(name_bytes) {
+            let trimmed = name_str
+                .trim()
+                .trim_end_matches("_twisted")
+                .trim_end_matches("_untwisted");
+            let (gen_part, dims_part) = if let Some((lhs, rhs)) = trimmed.split_once([':', '=']) {
+                (lhs.trim(), Some(rhs.trim()))
+            } else if let Some((lhs, rhs)) = trimmed.rsplit_once('_')
+                && rhs.chars().all(|c| c.is_ascii_digit() || c == 'x')
+            {
+                (lhs.trim(), Some(rhs))
+            } else {
+                (trimmed, None)
+            };
+            if let Ok(parsed_gen) = libtpu_core::types::TpuGeneration::from_name(gen_part) {
+                cfg.generation = parsed_gen;
+            }
+            if let Some(raw_dims) = dims_part {
+                let tail_dims = raw_dims.rsplit_once('_').map_or(raw_dims, |(_, d)| d);
+                let parsed_dims: Vec<u32> = tail_dims
+                    .split('x')
+                    .filter_map(|t| t.parse::<u32>().ok().filter(|&v| v > 0))
+                    .collect();
+                match parsed_dims.as_slice() {
+                    [dx] => {
+                        cfg.chips_per_host_bounds =
+                            libtpu_core::types::ChipCoordinates::new(*dx, 1, 1);
+                    }
+                    [dx, dy] => {
+                        cfg.chips_per_host_bounds =
+                            libtpu_core::types::ChipCoordinates::new(*dx, *dy, 1);
+                    }
+                    [dx, dy, dz, ..] => {
+                        cfg.chips_per_host_bounds =
+                            libtpu_core::types::ChipCoordinates::new(*dx, *dy, *dz);
+                    }
+                    [] => {}
+                }
+            }
         }
     }
     let hal = libtpu_core::hal::SimulatedTpuHal::new(&cfg);

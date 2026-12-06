@@ -309,6 +309,7 @@ unsafe fn handle_client_destroy(args: &mut PJRT_Client_Destroy_Args) -> Result<(
     }
     // SAFETY: `args.client` was allocated in `PJRT_Client_Create`.
     let client = unsafe { Box::from_raw(args.client) };
+    client.inner.hal.release_hardware_resources();
     for dev_ptr in client.device_ptrs {
         // SAFETY: Owned by `client`.
         unsafe {

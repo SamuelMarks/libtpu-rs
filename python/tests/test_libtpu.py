@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import ast
 import ctypes
+import importlib.metadata
 import json
 import os
 import struct
@@ -38,6 +39,33 @@ def test_library_path_and_init_args(monkeypatch: pytest.MonkeyPatch) -> None:
 
     monkeypatch.setenv("TPU_LIBRARY_PATH", "/custom/libtpu.so")
     assert libtpu.configure_library_path() == "/custom/libtpu.so"
+    assert libtpu.configure_library_path(for_jax=False) == "/custom/libtpu.so"
+
+    monkeypatch.setenv("LIBTPU_PJRT_API_MINOR_VERSION", "117")
+    monkeypatch.delenv("LIBTPU_PJRT_API_MINOR_VERSION", raising=False)
+    with mock.patch(
+        "importlib.metadata.version",
+        side_effect=importlib.metadata.PackageNotFoundError("jaxlib"),
+    ):
+        libtpu.configure_library_path(for_jax=True)
+        assert "LIBTPU_PJRT_API_MINOR_VERSION" not in os.environ
+
+    with mock.patch("importlib.metadata.version", return_value="0.4.38"):
+        libtpu.configure_library_path(for_jax=True)
+        assert os.environ["LIBTPU_PJRT_API_MINOR_VERSION"] == "54"
+        # Pre-set minor version is preserved
+        libtpu.configure_library_path(for_jax=True)
+        assert os.environ["LIBTPU_PJRT_API_MINOR_VERSION"] == "54"
+
+    monkeypatch.delenv("LIBTPU_PJRT_API_MINOR_VERSION", raising=False)
+    with mock.patch("importlib.metadata.version", return_value="0.6.2"):
+        libtpu.configure_library_path(for_jax=True)
+        assert "LIBTPU_PJRT_API_MINOR_VERSION" not in os.environ
+
+    monkeypatch.delenv("LIBTPU_PJRT_API_MINOR_VERSION", raising=False)
+    with mock.patch("importlib.metadata.version", return_value="0.9.0"):
+        libtpu.configure_library_path(for_jax=True)
+        assert "LIBTPU_PJRT_API_MINOR_VERSION" not in os.environ
 
     monkeypatch.setenv("LIBTPU_INIT_ARGS", "")
     monkeypatch.delenv("LIBTPU_INIT_ARGS")
@@ -1100,42 +1128,56 @@ def test_dlopen_abi_symbols_and_docstring_audit() -> None:
     fn_err_destroy = pjrt_void_fn_type(int(pjrt_words[5]))
     fn_err_message = pjrt_void_fn_type(int(pjrt_words[6]))
     fn_ev_destroy = pjrt_u64_fn_type(int(pjrt_words[10]))
-    for slot_entry in golden_layouts["pjrt_slots"]:
-        word_idx = int(slot_entry["word_index"])
-        min_sz = slot_entry["min_struct_size"]
-        if word_idx >= 7 and min_sz is not None:
-            slot_fn = pjrt_u64_fn_type(int(pjrt_words[word_idx]))
-            small_buf = (ctypes.c_uint64 * 32)()
-            small_buf[0] = int(min_sz) - 1
-            err_ptr = int(slot_fn(ctypes.byref(small_buf)))
-            assert err_ptr != 0, (
-                f"Slot word {word_idx} accepted struct_size={int(min_sz) - 1} < {min_sz}"
-            )
-            msg_buf = (ctypes.c_uint64 * 5)(40, 0, err_ptr, 0, 0)
-            fn_err_message(ctypes.byref(msg_buf))
-            err_text = ctypes.string_at(int(msg_buf[3]), int(msg_buf[4])).decode("utf-8")
-            assert "struct_size" in err_text
-            err_del = (ctypes.c_uint64 * 3)(24, 0, err_ptr)
-            fn_err_destroy(ctypes.byref(err_del))
 
-            valid_buf = (ctypes.c_uint64 * 32)()
-            valid_buf[0] = int(min_sz)
-            ok_err = int(slot_fn(ctypes.byref(valid_buf)))
-            if ok_err != 0:
-                msg_buf2 = (ctypes.c_uint64 * 5)(40, 0, ok_err, 0, 0)
-                fn_err_message(ctypes.byref(msg_buf2))
-                err_text2 = ctypes.string_at(int(msg_buf2[3]), int(msg_buf2[4])).decode("utf-8")
-                assert "struct_size" not in err_text2, (
-                    f"Slot word {word_idx} rejected valid struct_size={min_sz}: {err_text2}"
+    # Default zero-config mode accepts legacy OpenXLA 24B PJRT_Plugin_Attributes_Args
+    legacy_attr_buf = (ctypes.c_uint64 * 4)(24, 0, 0, 0)
+    assert int(pjrt_u64_fn_type(int(pjrt_words[9]))(ctypes.byref(legacy_attr_buf))) == 0
+    assert int(legacy_attr_buf[3]) == 3
+
+    prev_minor = os.environ.get("LIBTPU_PJRT_API_MINOR_VERSION")
+    os.environ["LIBTPU_PJRT_API_MINOR_VERSION"] = "117"
+    try:
+        for slot_entry in golden_layouts["pjrt_slots"]:
+            word_idx = int(slot_entry["word_index"])
+            min_sz = slot_entry["min_struct_size"]
+            if word_idx >= 7 and min_sz is not None:
+                slot_fn = pjrt_u64_fn_type(int(pjrt_words[word_idx]))
+                small_buf = (ctypes.c_uint64 * 32)()
+                small_buf[0] = int(min_sz) - 1
+                err_ptr = int(slot_fn(ctypes.byref(small_buf)))
+                assert err_ptr != 0, (
+                    f"Slot word {word_idx} accepted struct_size={int(min_sz) - 1} < {min_sz}"
                 )
-                err_del2 = (ctypes.c_uint64 * 3)(24, 0, ok_err)
-                fn_err_destroy(ctypes.byref(err_del2))
-            if word_idx == 15 and int(valid_buf[10]) != 0:
-                cl_del = (ctypes.c_uint64 * 3)(24, 0, int(valid_buf[10]))
-                assert fn_client_destroy(ctypes.byref(cl_del)) is None
-            if word_idx == 131 and int(valid_buf[2]) != 0:
-                ev_del = (ctypes.c_uint64 * 3)(24, 0, int(valid_buf[2]))
-                assert int(fn_ev_destroy(ctypes.byref(ev_del))) == 0
+                msg_buf = (ctypes.c_uint64 * 5)(40, 0, err_ptr, 0, 0)
+                fn_err_message(ctypes.byref(msg_buf))
+                err_text = ctypes.string_at(int(msg_buf[3]), int(msg_buf[4])).decode("utf-8")
+                assert "struct_size" in err_text
+                err_del = (ctypes.c_uint64 * 3)(24, 0, err_ptr)
+                fn_err_destroy(ctypes.byref(err_del))
+
+                valid_buf = (ctypes.c_uint64 * 32)()
+                valid_buf[0] = int(min_sz)
+                ok_err = int(slot_fn(ctypes.byref(valid_buf)))
+                if ok_err != 0:
+                    msg_buf2 = (ctypes.c_uint64 * 5)(40, 0, ok_err, 0, 0)
+                    fn_err_message(ctypes.byref(msg_buf2))
+                    err_text2 = ctypes.string_at(int(msg_buf2[3]), int(msg_buf2[4])).decode("utf-8")
+                    assert "struct_size" not in err_text2, (
+                        f"Slot word {word_idx} rejected valid struct_size={min_sz}: {err_text2}"
+                    )
+                    err_del2 = (ctypes.c_uint64 * 3)(24, 0, ok_err)
+                    fn_err_destroy(ctypes.byref(err_del2))
+                if word_idx == 15 and int(valid_buf[10]) != 0:
+                    cl_del = (ctypes.c_uint64 * 3)(24, 0, int(valid_buf[10]))
+                    assert fn_client_destroy(ctypes.byref(cl_del)) is None
+                if word_idx == 131 and int(valid_buf[2]) != 0:
+                    ev_del = (ctypes.c_uint64 * 3)(24, 0, int(valid_buf[2]))
+                    assert int(fn_ev_destroy(ctypes.byref(ev_del))) == 0
+    finally:
+        if prev_minor is None:
+            os.environ.pop("LIBTPU_PJRT_API_MINOR_VERSION", None)
+        else:
+            os.environ["LIBTPU_PJRT_API_MINOR_VERSION"] = prev_minor
 
     for mod_path in (
         Path(libtpu.__file__),

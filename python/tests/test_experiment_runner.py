@@ -669,3 +669,318 @@ def test_idempotent_provision_status_deprovision_and_wait(tmp_path: Path) -> Non
     assert deprov2.returncode == 0
     assert "[IDEMPOTENT]" in deprov2.stderr
     assert len(delete_log.read_text(encoding="utf-8").splitlines()) == 1
+
+
+def test_tpu_vm_auto_discover_ready_state_and_target_persistence(tmp_path: Path) -> None:
+    """Verifies TFRC/GDE `discover`, `tpu-vm` fallback, `READY` state, and `deprovision`.
+
+    Args:
+        tmp_path: Isolated pytest temporary directory.
+    """
+    fake_bin = tmp_path / "fake_tpu_bin"
+    fake_bin.mkdir(parents=True, exist_ok=True)
+    state_dir = tmp_path / "tpu_state"
+    state_dir.mkdir(parents=True, exist_ok=True)
+    log_dir = tmp_path / "tpu_logs"
+
+    gcloud_mock = fake_bin / "gcloud"
+    gcloud_mock.write_text(
+        "#!/bin/sh\n"
+        f'STATE_DIR="{state_dir}"\n'
+        'case "$*" in\n'
+        "  *'alpha services quota list'*)\n"
+        "    cat <<'EOF'\n"
+        '[{"metric":"tpu.googleapis.com/tpu-v6e-preemptible",'
+        '"consumerQuotaLimits":[{"quotaBuckets":['
+        '{"effectiveLimit":"64","dimensions":{"zone":"us-east1-d"}}]}]},'
+        '{"metric":"tpu.googleapis.com/tpu-v4s-pod",'
+        '"consumerQuotaLimits":[{"quotaBuckets":['
+        '{"effectiveLimit":"64","dimensions":{"zone":"us-central2-b"}}]}]}]\n'
+        "EOF\n"
+        "    ;;\n"
+        "  *'compute regions list'*)\n"
+        "    printf '[]\\n'\n"
+        "    ;;\n"
+        "  *'auth print-access-token'*)\n"
+        "    exit 1\n"
+        "    ;;\n"
+        "  *'tpus tpu-vm create'*'us-east1-d'*)\n"
+        "    printf 'ERROR: RESOURCE_EXHAUSTED: no more capacity in us-east1-d\\n' >&2\n"
+        "    exit 1\n"
+        "    ;;\n"
+        "  *'tpus tpu-vm create'*'us-central2-b'*)\n"
+        "    printf 'READY\\n' > \"${STATE_DIR}/us-central2-b.state\"\n"
+        "    exit 0\n"
+        "    ;;\n"
+        "  *'tpus tpu-vm describe'*'us-central2-b'*)\n"
+        '    if [ -f "${STATE_DIR}/us-central2-b.state" ]; then\n'
+        "      printf 'READY|35.186.106.146|tpu-ubuntu2204-base|"
+        "projects/multiml/locations/us-central2-b/acceleratorTypes/v4-8\\n'\n"
+        "      exit 0\n"
+        "    fi\n"
+        "    printf 'NOT_FOUND\\n' >&2\n"
+        "    exit 1\n"
+        "    ;;\n"
+        "  *'tpus tpu-vm describe'*)\n"
+        "    printf 'NOT_FOUND\\n' >&2\n"
+        "    exit 1\n"
+        "    ;;\n"
+        "  *'instances describe'*)\n"
+        "    printf 'NOT_FOUND\\n' >&2\n"
+        "    exit 1\n"
+        "    ;;\n"
+        "  *'tpus queued-resources describe'*)\n"
+        "    exit 1\n"
+        "    ;;\n"
+        "  *'tpus tpu-vm ssh'*)\n"
+        "    printf 'REMOTE_USER=tpu_researcher\\nSSH_READY\\n'\n"
+        "    exit 0\n"
+        "    ;;\n"
+        "  *'tpus tpu-vm delete'*'us-central2-b'*)\n"
+        '    rm -f "${STATE_DIR}/us-central2-b.state"\n'
+        "    exit 0\n"
+        "    ;;\n"
+        "  *)\n"
+        "    exit 0\n"
+        "    ;;\n"
+        "esac\n",
+        encoding="utf-8",
+    )
+    gcloud_mock.chmod(0o755)
+
+    ssh_mock = fake_bin / "ssh"
+    ssh_mock.write_text("#!/bin/sh\nexit 255\n", encoding="utf-8")
+    ssh_mock.chmod(0o755)
+
+    env = {
+        "PATH": f"{fake_bin}:{os.environ.get('PATH', '')}",
+        "HOME": str(tmp_path),
+    }
+
+    r_disc = _run_runner(
+        ["discover", "--project-id=multiml", "--json", f"--host-log-dir={log_dir}"],
+        env_overrides=env,
+    )
+    assert r_disc.returncode == 0, r_disc.stderr
+    disc_payload = json.loads(r_disc.stdout)
+    assert disc_payload["project"] == "multiml"
+    zones_found = [c["zone"] for c in disc_payload["candidates"]]
+    assert "us-east1-d" in zones_found
+    assert "us-central2-b" in zones_found
+
+    r_prov = _run_runner(
+        ["provision", "--project-id=multiml", "--auto", f"--host-log-dir={log_dir}"],
+        env_overrides=env,
+    )
+    assert r_prov.returncode == 0, r_prov.stderr
+    assert "VM Status: READY" in r_prov.stdout
+    assert "zone=us-central2-b" in r_prov.stdout
+    assert "mode=tpu-vm" in r_prov.stdout
+    assert "35.186.106.146" in r_prov.stdout
+    assert (log_dir / "status" / "active_target.env").exists()
+
+    r_stat = _run_runner(["status", "--json", f"--host-log-dir={log_dir}"], env_overrides=env)
+    assert r_stat.returncode == 0
+    stat_json = json.loads(r_stat.stdout)
+    assert stat_json["status"] == "READY"
+    assert stat_json["zone"] == "us-central2-b"
+    assert stat_json["backend_mode"] == "tpu-vm"
+    assert stat_json["accelerator"] == "v4-8"
+
+    r_wait = _run_runner(
+        ["wait-ready", "--poll-interval=0", "--timeout=5", f"--host-log-dir={log_dir}"],
+        env_overrides=env,
+    )
+    assert r_wait.returncode == 0, r_wait.stderr
+    assert "user=tpu_researcher" in r_wait.stderr
+
+    r_dep = _run_runner(["deprovision", f"--host-log-dir={log_dir}"], env_overrides=env)
+    assert r_dep.returncode == 0, r_dep.stderr
+    assert "VM Status: NOT_FOUND" in r_dep.stdout
+    assert not (log_dir / "status" / "active_target.env").exists()
+
+
+def test_default_provision_without_auto_and_stale_target_recovery(tmp_path: Path) -> None:
+    """Verifies default `provision` (no `--auto`), stale target recovery, and valid zone matrices.
+
+    Args:
+        tmp_path: Isolated pytest temporary directory.
+    """
+    fake_bin = tmp_path / "fake_default_bin"
+    fake_bin.mkdir(parents=True, exist_ok=True)
+    state_dir = tmp_path / "default_state"
+    state_dir.mkdir(parents=True, exist_ok=True)
+    log_dir = tmp_path / "default_logs"
+
+    gcloud_mock = fake_bin / "gcloud"
+    gcloud_mock.write_text(
+        "#!/bin/sh\n"
+        f'STATE_DIR="{state_dir}"\n'
+        'case "$*" in\n'
+        "  *'alpha services quota list'*)\n"
+        "    cat <<'EOF'\n"
+        '[{"metric":"tpu.googleapis.com/tpu-v6e-preemptible",'
+        '"consumerQuotaLimits":[{"quotaBuckets":['
+        '{"effectiveLimit":"16"}]}]},'
+        '{"metric":"tpu.googleapis.com/tpu-v4s-pod",'
+        '"consumerQuotaLimits":[{"quotaBuckets":['
+        '{"effectiveLimit":"64","dimensions":{"zone":"us-central2-b"}}]}]}]\n'
+        "EOF\n"
+        "    ;;\n"
+        "  *'compute regions list'*)\n"
+        "    cat <<'EOF'\n"
+        '[{"name":"us-west4","quotas":[{"metric":"TPU_LITE_PODSLICE_V5","limit":16,"usage":0}]},'
+        '{"name":"us-east5","quotas":[{"metric":"TPU_LITE_PODSLICE_V5","limit":16,"usage":0}]}]\n'
+        "EOF\n"
+        "    ;;\n"
+        "  *'auth print-access-token'*)\n"
+        "    exit 1\n"
+        "    ;;\n"
+        "  *'tpus tpu-vm create'*'us-central2-b'*)\n"
+        '    if [ -f "${STATE_DIR}/block_c2b" ]; then\n'
+        "      printf 'ERROR: RESOURCE_EXHAUSTED in us-central2-b\\n' >&2\n"
+        "      exit 1\n"
+        "    fi\n"
+        "    printf 'READY\\n' > \"${STATE_DIR}/us-central2-b.state\"\n"
+        "    exit 0\n"
+        "    ;;\n"
+        "  *'tpus tpu-vm create'*'europe-west4-a'*)\n"
+        "    printf 'READY\\n' > \"${STATE_DIR}/europe-west4-a.state\"\n"
+        "    exit 0\n"
+        "    ;;\n"
+        "  *'tpus tpu-vm create'*)\n"
+        "    printf 'ERROR: RESOURCE_EXHAUSTED\\n' >&2\n"
+        "    exit 1\n"
+        "    ;;\n"
+        "  *'tpus tpu-vm describe'*'us-central2-b'*)\n"
+        '    if [ -f "${STATE_DIR}/us-central2-b.state" ]; then\n'
+        '      st=$(cat "${STATE_DIR}/us-central2-b.state")\n'
+        "      printf '%s|35.186.106.146|tpu-ubuntu2204-base|v4-8\\n' \"${st}\"\n"
+        "      exit 0\n"
+        "    fi\n"
+        "    exit 1\n"
+        "    ;;\n"
+        "  *'tpus tpu-vm describe'*'europe-west4-a'*)\n"
+        '    if [ -f "${STATE_DIR}/europe-west4-a.state" ]; then\n'
+        "      printf 'READY|34.90.10.20|v2-alpha-tpuv6e|v6e-4\\n'\n"
+        "      exit 0\n"
+        "    fi\n"
+        "    exit 1\n"
+        "    ;;\n"
+        "  *'tpus tpu-vm describe'*|*'instances describe'*|*'tpus queued-resources describe'*)\n"
+        "    exit 1\n"
+        "    ;;\n"
+        "  *'tpus tpu-vm delete'*'us-central2-b'*)\n"
+        '    rm -f "${STATE_DIR}/us-central2-b.state"\n'
+        "    exit 0\n"
+        "    ;;\n"
+        "  *)\n"
+        "    exit 0\n"
+        "    ;;\n"
+        "esac\n",
+        encoding="utf-8",
+    )
+    gcloud_mock.chmod(0o755)
+
+    env = {
+        "PATH": f"{fake_bin}:{os.environ.get('PATH', '')}",
+        "HOME": str(tmp_path),
+    }
+
+    # 1. Verify valid zone matrices (no v6e in us-east5-c/us-central2-b/us-west4-a; no ct5lp in
+    # us-east5).
+    disc = _run_runner(
+        ["discover", "multiml", "--json", f"--host-log-dir={log_dir}"],
+        env_overrides=env,
+    )
+    assert disc.returncode == 0, disc.stderr
+    cands = json.loads(disc.stdout)["candidates"]
+    v6e_zones = {c["zone"] for c in cands if c["accelerator"].startswith("v6e-")}
+    assert "us-east5-c" not in v6e_zones
+    assert "us-central2-b" not in v6e_zones
+    assert "us-west4-a" not in v6e_zones
+    gce_v5_zones = {c["zone"] for c in cands if str(c["size"]).startswith("ct5lp-")}
+    assert "us-west4-a" in gce_v5_zones
+    assert "us-east5-a" not in gce_v5_zones
+
+    # 2. Default `provision multiml` WITHOUT `--auto` auto-discovers TFRC v4-8 in us-central2-b!
+    prov1 = _run_runner(
+        ["provision", "multiml", f"--host-log-dir={log_dir}"],
+        env_overrides=env,
+    )
+    assert prov1.returncode == 0, prov1.stderr
+    assert "zone=us-central2-b" in prov1.stdout
+    assert "VM Status: READY" in prov1.stdout
+
+    # 3. Simulate preemption in us-central2-b + stockout there; `provision multiml` (still without
+    # `--auto`!) automatically cleans up the stale target and fails over to europe-west4-a v6e-4!
+    (state_dir / "us-central2-b.state").write_text("PREEMPTED\n", encoding="utf-8")
+    (state_dir / "block_c2b").write_text("1\n", encoding="utf-8")
+    prov2 = _run_runner(
+        ["provision", "multiml", f"--host-log-dir={log_dir}"],
+        env_overrides=env,
+    )
+    assert prov2.returncode == 0, prov2.stderr
+    assert "zone=europe-west4-a" in prov2.stdout
+    assert "accelerator=v6e-4" in prov2.stdout
+    assert "VM Status: READY" in prov2.stdout
+
+
+def test_phase7_diff_jax_and_wheel_bootstrap_parity(tmp_path: Path) -> None:
+    """Verifies `diff-jax` CLI parity and `build-remote` `.venv` wheel bootstrap.
+
+    Args:
+        tmp_path: Pytest temporary directory fixture.
+    """
+    sh_text = RUNNER_SH.read_text(encoding="utf-8")
+    cmd_text = RUNNER_CMD.read_text(encoding="utf-8")
+
+    # Phase 7.1: build-remote bootstraps .venv + maturin>=1.7,<2.0 without broken pip wheel fallback
+    assert "maturin>=1.7,<2.0" in sh_text
+    assert "pip wheel --no-deps --wheel-dir" not in sh_text
+
+    # Phase 7.2: discover & diff-jax mirrored in both .sh and .cmd with :: docblocks
+    assert "# ## er_action_diff_jax" in sh_text
+    assert ":: ## subcommand_discover" in cmd_text
+    assert ":: ## do_diff_jax" in cmd_text
+    assert ":do_diff_jax" in cmd_text
+    assert "scripts/live_jax_differential.py" in sh_text
+    assert "scripts/live_jax_differential.py" in cmd_text
+
+    help_res = _run_runner(["--help"])
+    assert help_res.returncode == 0
+    assert "diff-jax" in help_res.stdout
+    assert "discover" in help_res.stdout
+
+    dry_logs = tmp_path / "diff_jax_dry_logs"
+    dry_res = _run_runner(
+        [
+            "diff-jax",
+            "multiml",
+            "us-central2-b",
+            "tpu-v6e-vm",
+            "--dry-run",
+            f"--host-log-dir={dry_logs}",
+        ]
+    )
+    assert dry_res.returncode == 0, dry_res.stderr
+    diff_logs = list((dry_logs / "streams").glob("*_diff_jax.stdout.log"))
+    assert len(diff_logs) == 1
+    diff_stream = diff_logs[0].read_text(encoding="utf-8")
+    assert "live_jax_differential.py" in diff_stream
+    assert "jax_differential_report.json" in diff_stream
+
+    build_res = _run_runner(
+        [
+            "build-remote",
+            "multiml",
+            "us-central2-b",
+            "tpu-v6e-vm",
+            "--dry-run",
+            f"--host-log-dir={dry_logs}",
+        ]
+    )
+    assert build_res.returncode == 0, build_res.stderr
+    build_logs = list((dry_logs / "streams").glob("*_build_remote.stdout.log"))
+    assert len(build_logs) == 1
+    assert "maturin>=1.7,<2.0" in build_logs[0].read_text(encoding="utf-8")

@@ -34,7 +34,8 @@
 All Google Cloud TPU PCIe endpoints share PCIe Vendor ID **`0x1AE0`** (`Google, Inc.`):
 - **TPU v2 (`Jellyfish`, Device ID `0x0027`, rev `0x00`)**: 2 TensorCores/chip, 8 GiB HBM per core (16 GiB/chip), 1 MXU per core (`128x128`).
 - **TPU v3 (`Dragonfish`, Device ID `0x0027`, rev `0x01`)**: 2 TensorCores/chip, 16 GiB HBM per core (32 GiB/chip), 2 MXUs per core (`128x128`).
-- **TPU v4 (`Pufferfish` / `pxc` / `pfc` / `plc`, Device ID `0x0056`)**: 2 TensorCores/chip (Megacore unified), 32 GiB HBM/chip, SparseCore v1 (4 per chip), 3D torus optical ICI.
+- **TPU v4 (`Pufferfish` / `pxc` / `pfc`, Device ID `0x005e`, subsys `0x0051`)**: 2 TensorCores/chip (Megacore unified), 32 GiB HBM/chip, SparseCore v1 (4 per chip), 3D torus optical ICI.
+- **TPU v4lite (`Pufferfish Lite` / `plc`, Device ID `0x0056`)**: 1 TensorCore/chip, 16 GiB HBM/chip.
 - **TPU v5e / v5lite (`Viperfish` / `vxc` / `vlc`, Device ID `0x0063`)**: 1 TensorCore/chip, 16 GiB HBM/chip, 4 MXUs (`128x128`), 2D/3D ICI.
 - **TPU v5p (`Viperfish` / `vxc` / `vfc`, Device ID `0x0062`)**: 2 TensorCores/chip (Megacore), 95 GiB HBM/chip, 4 SparseCores/chip, 3D torus ICI.
 - **TPU v6e / Trillium (`Ghostfish` / `gxc` / `glc`, Device ID `0x006F`)**: 1 TensorCore/chip, 32 GiB HBM/chip, `256x256` MXU, SparseCore v2, 2x peak FLOPs and HBM bandwidth over v5e.
@@ -97,3 +98,38 @@ Decompression of the Brotli-encoded `asic_sw.tools.RegisterTranslatorData` table
 - **Telemetry & Checkpointing**:
   - `TPU_RUNTIME_METRICS_ADDRESS`, `TPU_RUNTIME_METRICS_PORTS`, `TPU_RUNTIME_PRIMARY_METRIC_PORT`
   - `LIBTPU_CHECKPOINTING_ENABLED`, `LIBTPU_CHECKPOINTING_SAVE_PARALLEL`, `LIBTPU_CHECKPOINTING_IN_PLACE_RESTORE_ENABLE`
+
+## 7. Live Cloud TPU v4-8 (`Pufferfish`, `0x1ae0:0x005e`) Empirical `strace` & `sysfs` Protocol
+
+Captured directly on physical Google Cloud TPU v4-8 hardware (`project=multiml`, `zone=us-central2-b`, `instance=tpu-v6e-vm`, `Linux 5.19.0-1022-gcp`, `tpu_common` / `gasket` `driver_version=1.0.0`, `fw_version=2026.21.4.0`, `logic_model=0x34`) executing JAX `add` and `matmul` kernels under `libtpu-0.0.53.1`:
+
+### 7.1 `PCIe` & `/sys/class/accel/accel0..3` Topology Layout
+- **PCIe Functions**: `0000:00:04.0` (`accel0`), `0000:00:05.0` (`accel1`), `0000:00:06.0` (`accel2`), `0000:00:07.0` (`accel3`), each reporting `vendor=0x1ae0`, `device=0x005e`, `subsystem_device=0x0051`.
+- **Physical `PCIe` `resource` BAR Windows**:
+  - **BAR0** (`64 MiB` = `0x0400_0000`): `0x6800000000..0x6803ffffff` (`accel0`), `0x6804000000..0x6807ffffff` (`accel1`), `0x6808000000..0x680bffffff` (`accel2`), `0x680c000000..0x680fffffff` (`accel3`).
+  - **BAR2** (`2 GiB` = `0x8000_0000`): `0x6600000000..0x667fffffff` (`accel0`), `0x6680000000..0x66ffffffff` (`accel1`), `0x6700000000..0x677fffffff` (`accel2`), `0x6780000000..0x67ffffffff` (`accel3`).
+  - **BAR4** (`16 MiB` = `0x0100_0000`): `0x6810000000..0x6813ffffff`.
+- **Gasket `sysfs` Attributes (`/sys/class/accel/accel<N>/`)**:
+  - `bar_offsets`: `0: 0x0`, `2: 0x10000000` (user-space `mmap` `offset` cookies).
+  - `bar_sizes` / `user_mem_ranges`: `0: 0x4000000` (`64 MiB`), `2: 0x80000000` (`2 GiB`).
+  - `reset_on_open = 1`, `reset_on_close = 1`: opening `/dev/accel<N>` with `O_RDWR | O_CLOEXEC` automatically resets the ASIC slice and sets `is_device_owned = 1`; closing the last `O_RDWR` descriptor resets the chip and restores `is_device_owned = 0`.
+  - `num_page_tables = 1`, `page_table_entries = 524288` (`524,288 * 4 KiB = 2 GiB` simple linear IOMMU window per chip).
+
+### 7.2 Exact Runtime `openat` -> `mmap` -> `ioctl` Sequence (`add` & `matmul`)
+Across initialization, compilation, buffer H2D/D2H transfers, `TensorCore` execution, and teardown, `libtpu.so` issues **only four** `ioctl` request codes per `/dev/accel<N>` chip:
+1. **Chip Acquisition & Reset**:
+   - `openat(AT_FDCWD, "/dev/accel0..3", O_RDWR | O_CLOEXEC)` -> sets `is_device_owned = 1` across all 4 chips (`GASKET_IOCTL_RESET` is implicit via `reset_on_open = 1`).
+2. **BAR2 `DeepSea` CSR / HIB / HBM Window Mapping**:
+   - `mmap(NULL, 0x80000000, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_LOCKED, fd, 0x10000000)` (`8` virtual mappings per chip = `32` `rw-p` VMAs across `accel0..3` backed by physical `0x6600000000`, `0x6680000000`, `0x6700000000`, `0x6780000000`).
+3. **MSI-X Interrupt `eventfd` Registration (`31` vectors per chip)**:
+   - `ioctl(fd, _IOW(0xdc, 0x0b, 0x20) /* 0x4020dc0b = GASKET_IOCTL_REGISTER_INTERRUPT */, &GasketInterruptMappingIoctl { interrupt, event_fd, bar_index: 2, reg_offset, reserved: 0 })`.
+4. **Host Staging & Instruction Buffer IOMMU Pinning (`73` mappings on single-chip `add` + `matmul`)**:
+   - `ioctl(fd, _IOW(0xdc, 0x08, 0x20) /* 0x4020dc08 = GASKET_IOCTL_MAP_BUFFER */, &GasketPageTableIoctl { page_table_index: 0, size, host_address, device_address })`.
+5. **User-Space `TensorCore` Doorbell & SyncFlag Completion**:
+   - With power/clock islands unclocked by the HIB/sequencer boot handshake, user space writes relocated VLIW `IMEM` bundles into IOMMU-mapped host/HBM memory (`HBM_IMEM_TENSORCORE_BASE = 0x0100_0000`), programs `PXC_CSRS` BAR2 `tc_0.tcs_core_state.PROGRAM_LOCATION` (`0x0403_A0A0`) and `PC` (`0x0403_A058`), rings `tc_0.tcs_core_state.RUN_STATUS` (`0x0403_A018`), and awaits `eventfd` wakeups + `tc_0.tc_main_status.VWAIT_SYNC_FLAG_STATE` (`0x0403_A108`).
+   - **Clock-Gated MMIO Safety Invariant**: Directly reading or writing `PXC_CSRS` (`0x0403_A000..`) on a freshly reset `/dev/accel<N>` before the HIB/PLL clock-island handshake completes can stall PCIe transactions. `libtpu-rs` gates physical `TensorCore` submission behind `--xla_tpu_hw_dispatch=true` (`LinuxDeviceHal::submit_physical_asic_program`), probing sequencer readiness and returning `LibTpuError::HardwareTimeout` cleanly without wedging the kernel driver.
+6. **Deterministic Teardown**:
+   - `ioctl(fd, _IOW(0xdc, 0x09, 0x20) /* 0x4020dc09 = GASKET_IOCTL_UNMAP_BUFFER */, ...)`
+   - `ioctl(fd, _IOW(0xdc, 0x0c, 0x08) /* 0x4008dc0c = GASKET_IOCTL_UNREGISTER_INTERRUPT */, &interrupt_idx)`
+   - `munmap(...)` + `close(fd)` -> `reset_on_close = 1` transitions `is_device_owned` back `1 -> 0`.
+

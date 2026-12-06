@@ -237,6 +237,10 @@ impl PjrtArgsStruct for PJRT_Error_ForEachPayload_Args {}
 impl PjrtArgsStruct for PJRT_Plugin_Initialize_Args {}
 impl PjrtArgsStruct for PJRT_Plugin_Attributes_Args {
     const LEGACY_MIN_STRUCT_SIZE: usize = 24;
+
+    fn writeback_size(_actual_size: usize) -> usize {
+        size_of::<Self>()
+    }
 }
 impl PjrtArgsStruct for PJRT_Event_Destroy_Args {}
 impl PjrtArgsStruct for PJRT_Event_IsReady_Args {

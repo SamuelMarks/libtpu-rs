@@ -155,7 +155,8 @@ impl Shape {
             }
             None => vec![false; dims.len()],
         };
-        let resolved_layout = layout.unwrap_or_else(|| MemoryLayout::default_tpu_tiled(dims.len()));
+        let resolved_layout = layout
+            .unwrap_or_else(|| MemoryLayout::default_tpu_tiled_for_type(dims.len(), element_type));
         let bits = element_type.bit_size();
         if bits > 0 {
             let mut num_elements: usize = 1;

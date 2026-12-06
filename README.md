@@ -8,7 +8,7 @@
 
 **An open-source, clean-room, pure-Rust re-implementation of Google's closed-source Cloud TPU runtime (`libtpu` v0.0.53.1) — delivering binary C ABI parity, an end-to-end MLIR/XLA-TPU/VLIW/SparseCore compiler stack, a built-in architectural TPU emulator, and native Rust, C11, C++20, and Python (`PyO3` + live `jax`) SDKs across Linux, macOS, and Windows.**
 
-[What Is It?](#what-is-libtpu-rs) · [Who Is It For?](#who-is-this-for) · [Comparison vs. Google `libtpu`](#how-libtpu-rs-compares-to-googles-official-libtpu) · [File Sizes](#binary--wheel-file-size-comparison) · [Architecture](#what-it-does--architecture) · [ABI & Symbol Tables](#abi-versions-mapped-symbols--schema-tables) · [Quick Start](#quick-start) · [Cloud TPU Runner](#4-cloud-tpu-experiment-runner-scriptsexperiment_runnersh) · [Verification](#verification--quality-gates)
+[What Is It?](#what-is-libtpu-rs) · [Who Is It For?](#who-is-this-for) · [Comparison vs. Google `libtpu`](#how-libtpu-rs-compares-to-googles-official-libtpu) · [Benchmarks](BENCHMARKS.md) · [File Sizes](#binary--wheel-file-size-comparison) · [Architecture](#what-it-does--architecture) · [ABI & Symbol Tables](#abi-versions-mapped-symbols--schema-tables) · [Quick Start](#quick-start) · [Cloud TPU Runner](#4-cloud-tpu-experiment-runner-scriptsexperiment_runnersh) · [Verification](#verification--quality-gates)
 
 ---
 
@@ -20,8 +20,8 @@ Every time **JAX**, **OpenXLA**, or **PyTorch/XLA** runs on a Google Cloud TPU, 
 
 > [!NOTE]
 > **Current Verification Boundary (Emulator vs. Bare-Metal Cloud TPU)**:
-> - **Verified end-to-end today**: Live `jax` execution (`jnp.matmul` `f32`/`bf16`, `lax.dot_general`, `lax.conv_general_dilated`, `jit`/`grad`/`vmap`, `scan`/`while_loop`/`cond`, 4-chip `shard_map` collectives, `pallas_call` Mosaic kernels, `jax.pure_callback`, Transformer SGD steps, and `jax.profiler` `XPlane` capture), C11/C++20 RAII suites (including ASan/LSan/UBSan), and 100%-covered Rust/Python suites run on the built-in cycle-accurate **`VirtualVfioGasketDevice`** emulator across Linux, macOS, and Windows.
-> - **Linux hardware driver status**: The non-simulated `LinuxDeviceHal` (`VFIO` `0x3B` and `Gasket` `0xDC` ioctls, sysfs PCIe `0x1ae0` discovery, IOMMU/hugepage/`dma-buf`, BAR0/GCSR register programming, and MSI-X `eventfd` completion via `create_default_hal()`) is implemented and unit-tested against synthetic sysfs/ioctl backends; `PJRT_Client_Create` currently defaults to `LinuxDeviceHal<VirtualVfioGasketDevice>` while bare-metal Cloud TPU pod bring-up and production XLA performance tuning remain active frontiers.
+> - **Verified end-to-end today**: Live `jax` execution (`100 / 100` differential workloads verified 1:1 against official `libtpu.so` on a 4-chip Cloud TPU `v4-8` VM, plus local `jnp.matmul` `f32`/`bf16`, `lax.dot_general`, `lax.conv_general_dilated`, `jit`/`grad`/`vmap`, `scan`/`while_loop`/`cond`, 4-chip `pmap`/`shard_map`/`NamedSharding` collectives, `pallas_call` Mosaic kernels, `jax.pure_callback`, Transformer steps, and `jax.profiler` `XPlane` capture), C11/C++20 RAII suites (including ASan/LSan/UBSan), and 100%-covered Rust/Python suites across Linux, macOS, and Windows.
+> - **Linux hardware driver status**: On Linux, `PJRT_Client_Create` (`PjrtCoreClient::from_config` -> `create_default_hal()`) auto-probes `/sys/bus/pci/devices` and `/dev` to bind physical PCIe `0x1ae0` `/dev/accel*` and `/dev/vfio/*` nodes via `HybridPosixHardwareBackend` (acquiring multi-chip `/dev/accel0..N` ownership `0 -> 1 -> 0`, mapping `64 MiB` BAR0 + `2 GiB` BAR2 apertures, and pinning IOMMU buffers via `GASKET_IOCTL_MAP_BUFFER`), falling back to `VirtualVfioGasketDevice` when physical TPU nodes are absent. Physical BAR2 `TensorCore` doorbell dispatch is gated behind `--xla_tpu_hw_dispatch=true` pending HIB/PLL clock-island sequencer bring-up; see **[`BENCHMARKS.md`](BENCHMARKS.md)** for full performance and tradeoff analysis.
 
 ---
 
@@ -42,16 +42,16 @@ Every time **JAX**, **OpenXLA**, or **PyTorch/XLA** runs on a Google Cloud TPU, 
 | :--- | :--- | :--- |
 | **License & Source** | Closed-source proprietary binary (PyPI wheel only) | **Open-source**, dual-licensed **`Apache-2.0 OR MIT`** |
 | **Implementation Language** | Proprietary C++ (`537,404` `.eh_frame` FDEs, `752,460` internal ELF symbols) | **Pure Rust** (Edition 2024, `rustc >= 1.85`, 33 external crates, zero C++ runtime dependencies) |
-| **Memory & Panic Safety** | Unaudited C++ memory/exception boundary | Zero `.unwrap()` / `.expect()` / `panic!()` / `anyhow` / `thiserror`; single 125-variant `LibTpuError` (`derive_more`); 100% `ffi_catch_unwind` on every `extern "C"` boundary |
+| **Memory & Panic Safety** | Unaudited C++ memory/exception boundary | Zero `.unwrap()` / `.expect()` / `panic!()` / `anyhow` / `thiserror`; single 126-variant `LibTpuError` (`derive_more`); 100% `ffi_catch_unwind` on every `extern "C"` boundary |
 | **OS & CPU Architectures** | **Linux `x86_64` only** (`manylinux_2_31_x86_64`) | **Cross-platform**: Linux (`x86_64`, `aarch64`), macOS (`arm64`), Windows (`x86_64-pc-windows-msvc`) — CI-tested across all three OSes |
 | **Python ABI & Versions** | CPython `3.11`–`3.15` (`7` per-version wheels: `cp311`–`cp315`, `cp314t`/`cp315t`) | CPython **`>=3.9`** via single **`abi3-py39`** wheel + PEP 703 free-threaded **`cp314t`/`cp315t`** (`Py_MOD_GIL_NOT_USED`) |
 | **Language SDKs & Interop** | Python (`libtpu` + nanobind `sdk.so`) + undocumented C symbols | **Rust** (`libtpu-core`), **C11** (`libtpu.h`), **C++20** (`libtpu.hpp` RAII + `Result<T>`), **Python** (`PyO3` + PEP 561 `.pyi` stubs + zero-copy DLPack, PEP 3118, NumPy/`ml_dtypes`) |
 | **Offline / Local Execution** | Requires physical Cloud TPU PCIe hardware on Linux (`/dev/vfio` or `/dev/accel`) | Built-in cycle-accurate **`VirtualVfioGasketDevice`** emulator works everywhere (plus Linux `VFIO`/`Gasket` PCIe `0x1ae0` HAL and non-Unix anonymous BAR/event pipes) |
-| **PJRT C ABI Compatibility** | `PJRT_Api` `v0.117` (`1,144` B, `138` slots), `18` extensions, `75` `.dynsym` C exports | **100% binary ABI parity** (`PJRT_Api` `v0.117`, `18` extensions, `75/75` `.dynsym` exports) + `LIBTPU_PJRT_API_MINOR_VERSION` down-negotiation (`-1..=256`) for older `jaxlib` releases |
-| **Core Library Size** | `libtpu.so`: **`430.97 MiB`** (`451,904,656` B) | Release `libtpu.dylib`: **`32.42 MiB`** unstripped (**`13.3×` smaller**) / **`25.52 MiB`** stripped (**`16.9×` smaller**) |
-| **Python Wheel Size** | `129.98 MiB` compressed (`~468.2 MiB` unpacked) | **`25.75 MiB`** compressed (`114.04 MiB` unpacked on macOS; **`5.0×` smaller**, and even smaller on Linux) |
+| **PJRT C ABI Compatibility** | `PJRT_Api` `v0.117` (`1,144` B, `138` slots), `18` extensions, `75` `.dynsym` C exports | **100% binary ABI parity** (`PJRT_Api` `v0.117`, `18` extensions, `75/75` `.dynsym` exports) + automatic OpenXLA backward-compatible `struct_size` negotiation (`JAX 0.4.x–0.6.x`) & `LIBTPU_PJRT_API_MINOR_VERSION` (`-1..=256`) |
+| **Core Library Size** | `libtpu.so`: **`430.97 MiB`** (`451,904,656` B) | Release `libtpu.so` (Linux `x86_64`): **`35.03 MiB`** (**`12.3×` smaller**); `libtpu.dylib` (macOS `arm64`): **`32.42 MiB`** / **`25.52 MiB`** stripped (**`16.9×` smaller**) |
+| **Python Wheel Size** | `129.98 MiB` compressed (`~468.2 MiB` unpacked) | **`19.85 MiB`** on Linux `x86_64` (**`6.55×` smaller**) / **`25.75 MiB`** on macOS `arm64` (**`5.0×` smaller**) |
 | **Introspection & Testing** | No source, no public test suite, no schema/CSR/LLO inspection API | 100% doc + 100% line/function/branch coverage; 45 ergonomic `libtpu_rs_*` C/Python introspection helpers (CSR lookup, LLO disassembler, proto schema emission, register-alloc/remat reports) |
-| **Production Pod Maturity** | Google's battle-tested production compiler & bare-metal pod driver | Clean-room implementation verified against live `jax` on `VirtualVfioGasketDevice`; bare-metal Cloud TPU pod bring-up and full XLA autotuning parity remain ongoing work |
+| **Performance & Pod Maturity** | `275–918 TFLOP/s` per-chip MXU silicon throughput, whole-graph XLA fusion & optical ICI pod scaling | **`2.22×` faster** cold `@jax.jit` turnaround across 100 Cloud TPU `v4-8` workloads (`88/100` faster), but trails MXU silicon on warm large matrices (`>= 1024×1024`) and unrolled PRNG loops (see **[`BENCHMARKS.md`](BENCHMARKS.md)**) |
 
 ### Binary & Wheel File Size Comparison
 
@@ -61,7 +61,7 @@ Official Google sizes are from [`docs/reverse_engineering/golden_binary_manifest
 | :--- | ---: | ---: | ---: | :---: |
 | **Primary Runtime Library** (`libtpu.so` / `libtpu.dylib`) | `451,904,656` B (`430.97 MiB`) | `33,994,624` B (`32.42 MiB`) *(DEFLATE: `7.47 MiB`)* | `26,757,936` B (`25.52 MiB`) *(DEFLATE: `6.83 MiB`)* | **`13.3×` – `16.9×` smaller** |
 | **Python Native SDK** (`sdk.so` / `liblibtpu_py.dylib`) | `37,925,248` B (`36.17 MiB`) *(FT: `36.17 MiB`)* | `25,551,696` B (`24.37 MiB`) *(DEFLATE: `5.36 MiB`)* | `21,063,648` B (`20.09 MiB`) *(DEFLATE: `4.94 MiB`)* | **`1.5×` – `1.8×` smaller** |
-| **Packaged Python Wheel** (`.whl`, compressed) | `136,292,813` B (`129.98 MiB`) | `27,002,019` B (`25.75 MiB`)¹ | *~`12–18 MiB` est. stripped/Linux* | **`5.0×` smaller** *(unstripped macOS)* |
+| **Packaged Python Wheel** (`.whl`, compressed) | `136,292,813` B (`129.98 MiB`) | `27,002,019` B (`25.75 MiB`)¹ | `20,815,623` B (`19.85 MiB`, Linux `x86_64`) | **`5.0×` – `6.55×` smaller** |
 | **Unpacked Wheel Payload** | `~490.9 MB` (`~468.2 MiB`) | `119,575,399` B (`114.04 MiB`)¹ | — | **`4.1×` smaller** |
 | **C++20 RAII Static Library** (`liblibtpu_cpp.a`) | *Not provided* | `451,840` B (`0.43 MiB`) *(debug)* | — | — |
 | **Rust Static Library** (`libtpu.a`) | *Not provided* | `158,764,432` B (`151.41 MiB`) | — | — |
@@ -120,8 +120,8 @@ flowchart TB
     end
 
     subgraph Targets["Execution Backends"]
-        VirtTpu["VirtualVfioGasketDevice (Default on All OSes)<br/>Cycle-Accurate Binary VLIW & SparseCore Emulator"]
-        HwTpu["Physical Cloud TPU PCIe 0x1ae0 (Linux v2-v7x)<br/>/dev/vfio/* & /dev/accel* via PosixKernelDriverBackend"]
+        VirtTpu["VirtualVfioGasketDevice (Local Host & Fallback)<br/>Cycle-Accurate Binary VLIW, Tiled GEMM & SparseCore Emulator"]
+        HwTpu["Physical Cloud TPU PCIe 0x1ae0 (Linux v2-v7x)<br/>/dev/vfio/* & /dev/accel* via HybridPosixHardwareBackend"]
     end
 
     JaxPy --> PjrtVtbl
@@ -140,7 +140,7 @@ flowchart TB
     Hal --> VirtTpu & HwTpu
 ```
 
-See **[`ARCHITECTURE.md`](ARCHITECTURE.md)** for the full architectural deep dive and **[`USAGE.md`](USAGE.md)** for complete Rust, C11, C++20, Python, and JAX guides.
+See **[`ARCHITECTURE.md`](ARCHITECTURE.md)** for the full architectural deep dive, **[`BENCHMARKS.md`](BENCHMARKS.md)** for empirical Cloud TPU & local benchmarks, and **[`USAGE.md`](USAGE.md)** for complete Rust, C11, C++20, Python, and JAX guides.
 
 ---
 
@@ -249,8 +249,8 @@ All 8 Cloud TPU architectures modeled in [`crates/libtpu-core/src/types/hardware
 | :--- | :--- | :---: | :---: | :--- | :---: | :---: | :---: | :---: | :---: | ---: | ---: |
 | **TPU v2** | Jellyfish (`jfc`) | `jxc` | `0x0027` | Gasket (`0xDC`) | `0x10000` (`65536`) | `128×128` | `8 GiB` (`16 GiB`/chip) | `16 MiB` | `2` / `0` *(BarnaCore)* | `3,808`¹ | `102` |
 | **TPU v3** | Dragonfish (`dfc`) | `jxc` | `0x0027` | Gasket (`0xDC`) | `0x10000` (`65536`) | `128×128` | `16 GiB` (`32 GiB`/chip) | `16 MiB` | `2` / `0` *(BarnaCore)* | `3,808`¹ | `102` |
-| **TPU v4** | Pufferfish (`pfc`) | `pfc` | `0x0056` | Gasket / VFIO | `0x10001` (`65537`) | `128×128` | `32 GiB` | `32 MiB` | `2` *(Megacore)* / `4` | `25,388` | `107` |
-| **TPU v4lite** | Pufferfish Lite (`pfc`) | `plc` | `0x005e` | VFIO (`0x3B`) | `0x10001` (`65537`) | `128×128` | `16 GiB` | `16 MiB` | `1` / `0` | `11,619` | `48` |
+| **TPU v4** | Pufferfish (`pfc`) | `pfc` | `0x005e` | Gasket / VFIO | `0x10001` (`65537`) | `128×128` | `32 GiB` | `32 MiB` | `2` *(Megacore)* / `4` | `25,388` | `107` |
+| **TPU v4lite** | Pufferfish Lite (`pfc`) | `plc` | `0x0056` | Gasket / VFIO | `0x10001` (`65537`) | `128×128` | `16 GiB` | `16 MiB` | `1` / `0` | `11,619` | `48` |
 | **TPU v5e** | Viperfish Lite (`vfc`) | `vlc` | `0x0063` | VFIO (`0x3B`) | `0x10001` (`65537`) | `128×128` | `16 GiB` | `32 MiB` | `1` / `2` | `7,964` | `31` |
 | **TPU v5p** | Viperfish (`vfc`) | `vfc` | `0x0062` | VFIO (`0x3B`) | `0x10003` (`65539`) | `128×128` | `95 GiB` | `64 MiB` | `2` *(Megacore)* / `4` | `52,644` | `1,078` |
 | **TPU v6e** | Ghostfish / Trillium (`gfc`) | `glc` | `0x006f` | VFIO (`0x3B`) | `0x10003` (`65539`) | `256×256` | `32 GiB` | `64 MiB` | `1` / `2` | `37,094` | `551` |
@@ -302,21 +302,23 @@ ctest --test-dir cpp/build --output-on-failure
 
 ### 4. Cloud TPU Experiment Runner (`./scripts/experiment_runner.sh`)
 
-[`scripts/experiment_runner.sh`](scripts/experiment_runner.sh) (and Windows batch counterpart [`scripts/experiment_runner.cmd`](scripts/experiment_runner.cmd)) orchestrates real and ephemeral Cloud TPU VMs (`ct6e` / `v6e`, `ct5lp` / `v5e`, `ct5p` / `v5p`, or Cloud TPU VMs) following `libscript` (`experiments/libtpu-pjrt`) engineering standards:
+[`scripts/experiment_runner.sh`](scripts/experiment_runner.sh) (and Windows batch counterpart [`scripts/experiment_runner.cmd`](scripts/experiment_runner.cmd)) orchestrates real and ephemeral Cloud TPU VMs (`v6e` / `ct6e`, `v5e` / `ct5lp`, `v5p` / `ct5p`, `v4-8`, `v3-8`, `v2-8` across both `--mode=tpu-vm` and `--mode=gce-instance`) following `libscript` (`experiments/libtpu-pjrt`) engineering standards:
 
-- **Idempotent Lifecycle**: Top-level `provision` scans all `--zones` candidates before creating anything (adopting `RUNNING`/`PENDING` VMs or starting `STOPPED` VMs without duplicate creation), `deprovision` pulls final logs and exits cleanly when already absent, and all status/metadata/symlink updates are atomic.
+- **Idempotent Lifecycle & Quota Discovery**: `discover` probes live Cloud TPU & GCE capacity across zones/SKUs, `provision` scans all `--zones` candidates before creating anything (adopting `READY`/`RUNNING`/`PENDING` VMs or starting `STOPPED` VMs without duplicate creation), `deprovision` pulls final logs and exits cleanly when already absent, and all status/metadata/symlink updates are atomic.
 - **Automatic `gcloud` Bootstrap via `libscript`**: If `gcloud` is not found in `PATH`, the runner automatically checks cached `${LIBSCRIPT_HOME}/google-cloud-sdk` paths and installs `google-cloud-sdk` idempotently via `../libscript/libscript.sh install google-cloud-sdk latest` (or `libscript.cmd` on Windows).
-- **RAM-Disk Staging & Continuous Bidirectional `rsync`**: Compiles and tests inside remote `/dev/shm/libtpu-exp` (avoiding boot-disk exhaustion) while streaming live `stdout`/`stderr` via POSIX FIFOs and running a background + `EXIT`-trapped `rsync` pull loop into `./logs/<vm_name>/` on the local host so preempted or `FLEX_START` TTL-bounded VMs never lose logs or results.
+- **RAM-Disk Staging, Live Differential JAX & Continuous `rsync`**: Compiles and tests inside remote `/dev/shm/libtpu-exp` (avoiding boot-disk exhaustion), executes the 2-round 100-workload isolated JAX differential suite (`diff-jax` via [`scripts/live_jax_differential.py`](scripts/live_jax_differential.py), automatically refreshing [`BENCHMARKS.md`](BENCHMARKS.md)), and streams live `stdout`/`stderr` + `rsync` pulls into `./logs/<vm_name>/`.
 
 ```bash
-# Provision idempotently (accepts positional [project_id] [zone] [vm_name] [size] [disk_size] or named flags)
+# Discover available Cloud TPU / GCE capacity or provision idempotently
+./scripts/experiment_runner.sh discover --project-id=multiml
 ./scripts/experiment_runner.sh provision multiml us-east5-a tpu-v6e-vm ct6e-standard-4t
 
-# Check live VM status (e.g., PENDING, PROVISIONING, RUNNING, NOT_FOUND) in text, --short, or --json format
+# Check live VM status (e.g., PENDING, PROVISIONING, READY, RUNNING, NOT_FOUND) in text, --short, or --json format
 ./scripts/experiment_runner.sh status --project-id=multiml --zone=us-east5-a --vm-name=tpu-v6e-vm
 ./scripts/experiment_runner.sh status multiml us-east5-a tpu-v6e-vm --short
 
-# Wait for RUNNING + SSH, probe PCIe 0x1ae0 hardware, build/test in /dev/shm, run E0-E9 suites & rsync logs back
+# Build release artifacts/wheel, run remote tests, or run 100 live differential JAX workloads & refresh BENCHMARKS.md
+./scripts/experiment_runner.sh diff-jax multiml us-central2-b tpu-v6e-vm
 ./scripts/experiment_runner.sh all --project-id=multiml --zone=us-east5-a --vm-name=tpu-v6e-vm --size=v6e-4
 
 # Sync final logs/results to ./logs/tpu-v6e-vm/ and delete the temporary TPU VM idempotently
@@ -331,15 +333,15 @@ For full Rust, C11, C++20, Python `libtpu.sdk` (`tpumonitoring`, `slice`, `tpuz`
 
 | Path | Scale | Description |
 | :--- | :---: | :--- |
-| [`crates/libtpu-core/`](crates/libtpu-core/) | `89` files · `127.6K` lines | Pure-Rust core: `LibTpuError` (`125` variants), `29` `ElementType`s & checked newtypes, `SharedTpuRuntimeState`, MLIR/VHLO/StableHLO/Shardy/Mosaic frontend, XLA-TPU middle-end & MSA, LLO + 6-gen VLIW & SparseCore V2/V3 codecs, `LinuxDeviceHal` + `VirtualVfioGasketDevice` + non-Unix host layer, HTTP/2 gRPC `CoordinationService` + 2D/3D ICI + MegaScale, and ELF64/Mach-O forensics. |
-| [`crates/libtpu-c-api/`](crates/libtpu-c-api/) | `42` files · `48.5K` lines | ABI-exact `#[repr(C)]` C FFI (`libtpu.so` / `.dylib` / `tpu.dll` / `libtpu.a`): `GetPjrtApi` `v0.117`, all 18 chained extensions, `GetLibtpuSdkApi`, `TpuDriver_*`, `TfTpu_*`, and 45 `libtpu_rs_*` helpers (`522` C exports, 100% `ffi_catch_unwind`). |
-| [`crates/libtpu-py/`](crates/libtpu-py/) | `3` files · `2.5K` lines | `PyO3` (`abi3-py39` + PEP 703 `Py_MOD_GIL_NOT_USED` free-threaded `3.14t`/`3.15t`) native CPython extensions (`libtpu._C`, `libtpu/sdk.so`) + zero-copy `DLManagedTensor` capsule bridge. |
+| [`crates/libtpu-core/`](crates/libtpu-core/) | `90` `.rs` files · `136.0K` lines | Pure-Rust core: `LibTpuError` (`126` variants), `29` `ElementType`s & checked newtypes, `SharedTpuRuntimeState`, MLIR v1–v6/VHLO/StableHLO/Shardy/Mosaic frontend, XLA-TPU middle-end & MSA, LLO + 6-gen VLIW & SparseCore V2/V3 codecs, `LinuxDeviceHal` (`HybridPosixHardwareBackend`) + `VirtualVfioGasketDevice` (`tiled_gemm`) + non-Unix host layer, HTTP/2 gRPC `CoordinationService` + 2D/3D ICI + MegaScale, and ELF64/Mach-O forensics. |
+| [`crates/libtpu-c-api/`](crates/libtpu-c-api/) | `43` `.rs` files · `49.3K` lines | ABI-exact `#[repr(C)]` C FFI (`libtpu.so` / `.dylib` / `tpu.dll` / `libtpu.a`): `GetPjrtApi` `v0.117`, all 18 chained extensions, `GetLibtpuSdkApi`, `TpuDriver_*`, `TfTpu_*`, and 45 `libtpu_rs_*` helpers (`522` C exports, 100% `ffi_catch_unwind`). |
+| [`crates/libtpu-py/`](crates/libtpu-py/) | `4` `.rs` files · `2.6K` lines | `PyO3` (`abi3-py39` + PEP 703 `Py_MOD_GIL_NOT_USED` free-threaded `3.14t`/`3.15t`) native CPython extensions (`libtpu._C`, `libtpu/sdk.so`) + zero-copy `DLManagedTensor` capsule bridge. |
 | [`crates/libtpu-proto-s0..s5/`](crates/proto_codegen_shared.rs) | `13` files · `1.2K` lines | 6 Tarjan-SCC protobuf shard crates compiling all 744 `.proto` schemas 1:1 into `7,267` `prost::Message` structs and `1,139` enums. |
-| [`cpp/`](cpp/) | `6` files · `12.0K` lines | Two-level CMake project (`cpp/CMakeLists.txt` + `cpp/src/CMakeLists.txt`), strict C11 header (`libtpu.h`) with `_Static_assert` tests (`test_libtpu_c11.c`), and zero-exception C++20 RAII + monadic `Result<T>` SDK (`libtpu.hpp`, `libtpu.cpp`, `test_libtpu.cpp`). |
-| [`python/libtpu/`](python/libtpu/) & [`python/tests/`](python/tests/) | `22` files · `15.3K` lines | Drop-in `libtpu` + `libtpu.sdk` (`tpumonitoring`, `slice`, `tpuz`, `debug`, `diagnostics`), PEP 561 `.pyi` stubs, PEP 3118 / NumPy (`ml_dtypes`) / DLPack interop, 100% branch-covered unit tests, and live `jax` numerical parity suite (`test_jax_integration.py`). |
+| [`cpp/`](cpp/) | `7` files · `12.1K` lines | Two-level CMake project (`cpp/CMakeLists.txt` + `cpp/src/CMakeLists.txt`), strict C11 header (`libtpu.h`) with `_Static_assert` tests (`test_libtpu_c11.c`), and zero-exception C++20 RAII + monadic `Result<T>` SDK (`libtpu.hpp`, `libtpu.cpp`, `test_libtpu.cpp`). |
+| [`python/libtpu/`](python/libtpu/) & [`python/tests/`](python/tests/) | `24` files · `16.9K` lines | Drop-in `libtpu` + `libtpu.sdk` (`tpumonitoring`, `slice`, `tpuz`, `debug`, `diagnostics`), PEP 561 `.pyi` stubs, PEP 3118 / NumPy (`ml_dtypes`) / DLPack interop, 100% branch-covered unit tests, and live `jax` numerical parity suite (`test_jax_integration.py`). |
 | [`protos/libtpu_ext/`](protos/libtpu_ext/) | `6` `.proto` files | Canonical `proto3` extension schemas compiled 1:1 alongside `protodesc_cold`. |
-| [`docs/reverse_engineering/`](docs/reverse_engineering/) | `738` `.proto` + manifests | Ground-truth `protodesc_cold` `.proto` tree, `csr_register_map.json` (`V2`–`V7x`), `golden_binary_manifest.json`, `golden_struct_layouts.json`, `golden_proto_descriptors.json`, and ABI specifications. |
-| [`scripts/`](scripts/) | `10` files · `8.4K` lines | `experiment_runner.sh` & `experiment_runner.cmd` (idempotent Cloud TPU runner with continuous `rsync` & `libscript` `gcloud` bootstrap), `pre_commit.py` quality gate, `maturin_backend.py` PEP 517 wheel assembler, `fetch_artifacts.py`, `sync_oss_anchors.py`, `re_extract.py`, `ghidra_lift_isa_and_abi.py`, and `differential_oracle.py`. |
+| [`docs/reverse_engineering/`](docs/reverse_engineering/) | `738` `.proto` + manifests | Ground-truth `protodesc_cold` `.proto` tree, `csr_register_map.json` (`V2`–`V7x`), `golden_binary_manifest.json`, `golden_struct_layouts.json`, `golden_proto_descriptors.json`, and ABI/kernel protocol specifications. |
+| [`scripts/`](scripts/) & [`BENCHMARKS.md`](BENCHMARKS.md) | `12` scripts · `13.4K` lines | `experiment_runner.{sh,cmd}`, `live_jax_differential.py` (100-workload Cloud TPU JAX harness), `update_benchmarks.py` (`BENCHMARKS.md` runner & table generator), `pre_commit.py`, `maturin_backend.py`, `fetch_artifacts.py`, `sync_oss_anchors.py`, `re_extract.py`, `ghidra_lift_isa_and_abi.py`, and `differential_oracle.py`. |
 
 ---
 
@@ -348,7 +350,7 @@ For full Rust, C11, C++20, Python `libtpu.sdk` (`tpumonitoring`, `slice`, `tpuz`
 Every commit is gated by [`scripts/pre_commit.py`](scripts/pre_commit.py) and [`.github/workflows/ci.yml`](.github/workflows/ci.yml) across Linux (`ubuntu-latest`), macOS (`macos-latest`), and Windows (`windows-latest`), enforcing:
 
 - **100.0% Documentation Coverage**: Across every file, module, struct/class/enum, field, function, and parameter in Rust (`cargo doc` `-D missing_docs` + nightly `rustdoc --coverage` JSON + AST `# Arguments` / `# Safety` auditor), Python (`ruff` Google pydocstyle `D` + AST parameter/return auditor across `.py` & `.pyi`), and C11/C++20 (`doxygen` `WARN_AS_ERROR = YES`, `WARN_NO_PARAMDOC = YES` + XML parameter auditor).
-- **100.0% Function, Line, and Branch/Region Test Coverage**: Verified via `cargo +nightly llvm-cov --workspace --branch` (Rust), `pytest --cov=libtpu --cov=scripts --cov-branch --cov-fail-under=100` (Python: `5,557/5,557` statements, `1,824/1,824` branches, including live `jax`), and `llvm-profdata` + `llvm-cov` + ASan/LSan/UBSan (C11/C++20: `1,954/1,954` lines, `265/265` functions, `122/122` branches, `498/498` regions), with zero `coverage(off)` on production code and zero `# pragma: no cover`.
+- **100.0% Function, Line, and Branch/Region Test Coverage**: Verified via `cargo +nightly llvm-cov --workspace --branch` (Rust: `100.0%` lines, functions, and branches), `pytest --cov=libtpu --cov=scripts --cov-branch --cov-fail-under=100` (Python: `100.0%` statements and branches across `python/libtpu` and `scripts/`, including live `jax`), and `llvm-profdata` + `llvm-cov` + ASan/LSan/UBSan (C11/C++20: `1,954/1,954` lines, `265/265` functions, `122/122` branches, `498/498` regions), with zero `coverage(off)` on production code and zero `# pragma: no cover`.
 - **Strongest Lints, Zero Panics & Single `derive_more` Error Enum**:
   - Workspace [`Cargo.toml`](Cargo.toml) enforces `all`, `pedantic`, `nursery`, and `cargo` Clippy lints at `deny`, and **`forbid`**s `missing_docs`, `unsafe_op_in_unsafe_fn`, `unwrap_used`, `expect_used`, `panic`, `todo`, `unimplemented`, `unreachable`, `dbg_macro`, `missing_docs_in_private_items`, `missing_errors_doc`, `missing_panics_doc`, `missing_safety_doc`, and `undocumented_unsafe_blocks` (with AST scans extending zero-`unwrap`/zero-`panic!` even into `#[cfg(test)]` and `build.rs`).
   - Zero `anyhow`, `thiserror`, `eyre`, `miette`, or `snafu`: every fallible Rust API returns `Result<T, LibTpuError>` powered solely by `derive_more`.

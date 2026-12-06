@@ -1404,6 +1404,26 @@ pub enum LibTpuError {
         completion_seq: u32,
     },
 
+    /// Physical TPU ASIC `TensorCore` / DMA execution timed out or stalled during hardware dispatch (`HardwareTimeout`).
+    #[display(
+        "Physical TPU hardware dispatch timed out on device {device_id} after {timeout_ms} ms (pc=0x{pc_csr:x}, run_status=0x{run_status_csr:x}, vwait_sync=0x{vwait_sync_csr:x}): {diagnostic}"
+    )]
+    #[from(ignore)]
+    HardwareTimeout {
+        /// Logical device ID.
+        device_id: u32,
+        /// Configured hardware poll timeout in milliseconds.
+        timeout_ms: u64,
+        /// Observed `tc0_pc_csr` register value at stall.
+        pc_csr: u64,
+        /// Observed `tc0_run_status_csr` register value at stall.
+        run_status_csr: u64,
+        /// Observed `tc0_vwait_sync_flag_state_csr` register value at stall.
+        vwait_sync_csr: u64,
+        /// Human-readable hardware readiness / sequencer stall diagnostic.
+        diagnostic: String,
+    },
+
     /// Requested `.proto` descriptor was not found in `protodesc_cold` or the global pool (`ProtoDescriptorNotFound`).
     #[display("Protobuf descriptor not found: '{proto_name}'")]
     #[from(ignore)]
@@ -1693,7 +1713,8 @@ impl LibTpuError {
             | Self::MmioOutOfBounds { .. } => PjrtErrorCode::OutOfRange,
             Self::MegascaleBarrierTimeout { .. }
             | Self::SyncFlagTimeout { .. }
-            | Self::HardwareRingTimeout { .. } => PjrtErrorCode::DeadlineExceeded,
+            | Self::HardwareRingTimeout { .. }
+            | Self::HardwareTimeout { .. } => PjrtErrorCode::DeadlineExceeded,
             Self::EccUncorrectableFault { .. } => PjrtErrorCode::DataLoss,
             Self::CoordinationServiceError { status_code, .. } => {
                 PjrtErrorCode::from_raw(*status_code)
@@ -1789,7 +1810,8 @@ impl LibTpuError {
         match self {
             Self::MegascaleBarrierTimeout { .. }
             | Self::SyncFlagTimeout { .. }
-            | Self::HardwareRingTimeout { .. } => 1,
+            | Self::HardwareRingTimeout { .. }
+            | Self::HardwareTimeout { .. } => 1,
             Self::MegascaleRuntimeFault { error_type, .. } => *error_type,
             Self::CollectiveError { .. }
             | Self::DevicePoisoned { .. }
@@ -3195,6 +3217,17 @@ mod tests {
                     device_id: 0,
                     queue_id: 1,
                     completion_seq: 42,
+                },
+                PjrtErrorCode::DeadlineExceeded,
+            ),
+            (
+                LibTpuError::HardwareTimeout {
+                    device_id: 0,
+                    timeout_ms: 50,
+                    pc_csr: 0x0,
+                    run_status_csr: 0x0,
+                    vwait_sync_csr: 0x0,
+                    diagnostic: String::from("ASIC sequencer not booted"),
                 },
                 PjrtErrorCode::DeadlineExceeded,
             ),

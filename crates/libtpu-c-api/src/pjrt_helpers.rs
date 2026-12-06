@@ -206,14 +206,43 @@ pub(crate) unsafe fn dispatch_typed_pjrt_void_args<T>(
 /// # Safety
 ///
 /// `raw_args` must point to a valid `T` and `handler_ref` must point to `unsafe fn(&mut T) -> Result<(), LibTpuError>`.
-unsafe fn invoke_typed_pjrt_handler<T>(
+unsafe fn invoke_typed_pjrt_handler<T: crate::pjrt_types::PjrtArgsStruct>(
     raw_args: *mut std::ffi::c_void,
     handler_ref: *const std::ffi::c_void,
 ) -> Result<(), LibTpuError> {
     // SAFETY: `handler_ref` points to `handler` on the stack of `dispatch_typed_pjrt_args`.
     let handler = unsafe { *handler_ref.cast::<unsafe fn(&mut T) -> Result<(), LibTpuError>>() };
-    // SAFETY: `raw_args` was validated non-null and `>= size_of::<T>()` by `dispatch_erased_pjrt_args`.
-    unsafe { handler(&mut *raw_args.cast::<T>()) }
+    // SAFETY: `raw_args` was validated non-null and begins with `usize struct_size`.
+    let actual_size = unsafe { *raw_args.cast::<usize>() };
+    if actual_size >= size_of::<T>() {
+        // SAFETY: `raw_args` points to at least `size_of::<T>()` initialized bytes.
+        return unsafe { handler(&mut *raw_args.cast::<T>()) };
+    }
+    let mut bounce = std::mem::MaybeUninit::<T>::zeroed();
+    let copy_in = actual_size.min(size_of::<T>());
+    // SAFETY: `raw_args` has `copy_in` readable bytes and `bounce` has `size_of::<T>()` writable bytes.
+    unsafe {
+        ptr::copy_nonoverlapping(
+            raw_args.cast::<u8>(),
+            bounce.as_mut_ptr().cast::<u8>(),
+            copy_in,
+        );
+    }
+    // SAFETY: All `T` fields in `PJRT_*_Args` are `usize`, raw pointers, `i32`/`i64`, or `bool`/`u8`
+    // (`0` is a valid bit-pattern for every field), overwritten up to `copy_in` from caller bytes.
+    let res = unsafe { handler(&mut *bounce.as_mut_ptr()) };
+    if res.is_ok() {
+        let copy_out = T::writeback_size(actual_size);
+        // SAFETY: Caller struct has `copy_out` writable bytes (`actual_size`, or `32` for `PJRT_Plugin_Attributes_Args`).
+        unsafe {
+            ptr::copy_nonoverlapping(
+                bounce.as_ptr().cast::<u8>(),
+                raw_args.cast::<u8>(),
+                copy_out,
+            );
+        }
+    }
+    res
 }
 
 /// Non-generic validation and error-conversion dispatcher backing [`dispatch_typed_pjrt_args`].
@@ -819,6 +848,30 @@ mod tests {
             );
             assert!(!err_ext.is_null());
             drop(Box::from_raw(err_ext));
+
+            // Cover invoke_typed_pjrt_handler bounce buffer (`actual_size < size_of::<T>()`) Ok & Err
+            let mut legacy_buf = [0_usize; 8];
+            legacy_buf[0] = 2 * size_of::<usize>();
+            let ok_fn: fn(
+                &mut crate::pjrt_types::PJRT_Client_Create_Args,
+            ) -> Result<(), LibTpuError> = |_a| Ok(());
+            let err_fn: fn(
+                &mut crate::pjrt_types::PJRT_Client_Create_Args,
+            ) -> Result<(), LibTpuError> = |_a| Err(LibTpuError::NullPointer { parameter: "test" });
+            assert!(
+                invoke_typed_pjrt_handler::<crate::pjrt_types::PJRT_Client_Create_Args>(
+                    legacy_buf.as_mut_ptr().cast(),
+                    ptr::addr_of!(ok_fn).cast(),
+                )
+                .is_ok()
+            );
+            assert!(
+                invoke_typed_pjrt_handler::<crate::pjrt_types::PJRT_Client_Create_Args>(
+                    legacy_buf.as_mut_ptr().cast(),
+                    ptr::addr_of!(err_fn).cast(),
+                )
+                .is_err()
+            );
         }
     }
 }

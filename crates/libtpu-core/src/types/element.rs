@@ -158,6 +158,44 @@ impl ElementType {
         self as i32
     }
 
+    /// Returns the `OpenXLA` `xla_data.proto` [`crate::proto::PrimitiveType`] discriminant
+    /// corresponding to this [`ElementType`].
+    #[must_use]
+    pub const fn to_xla_primitive_type(self) -> i32 {
+        use crate::proto::PrimitiveType;
+        match self {
+            Self::Invalid => PrimitiveType::Invalid as i32,
+            Self::Pred => PrimitiveType::Pred as i32,
+            Self::S8 => PrimitiveType::S8 as i32,
+            Self::S16 => PrimitiveType::S16 as i32,
+            Self::S32 => PrimitiveType::S32 as i32,
+            Self::S64 => PrimitiveType::S64 as i32,
+            Self::U8 => PrimitiveType::U8 as i32,
+            Self::U16 => PrimitiveType::U16 as i32,
+            Self::U32 => PrimitiveType::U32 as i32,
+            Self::U64 => PrimitiveType::U64 as i32,
+            Self::F16 => PrimitiveType::F16 as i32,
+            Self::F32 => PrimitiveType::F32 as i32,
+            Self::F64 => PrimitiveType::F64 as i32,
+            Self::Bf16 => PrimitiveType::Bf16 as i32,
+            Self::C64 => PrimitiveType::C64 as i32,
+            Self::C128 => PrimitiveType::C128 as i32,
+            Self::F8E5M2 => PrimitiveType::F8e5m2 as i32,
+            Self::F8E4M3Fn => PrimitiveType::F8e4m3fn as i32,
+            Self::F8E4M3B11Fnuz => PrimitiveType::F8e4m3b11fnuz as i32,
+            Self::F8E5M2Fnuz => PrimitiveType::F8e5m2fnuz as i32,
+            Self::F8E4M3Fnuz => PrimitiveType::F8e4m3fnuz as i32,
+            Self::S4 => PrimitiveType::S4 as i32,
+            Self::U4 => PrimitiveType::U4 as i32,
+            Self::Token => PrimitiveType::Token as i32,
+            Self::S2 => PrimitiveType::S2 as i32,
+            Self::U2 => PrimitiveType::U2 as i32,
+            Self::F4E2M1Fn => PrimitiveType::F4e2m1fn as i32,
+            Self::F8E8M0Fnu => PrimitiveType::F8e8m0fnu as i32,
+            Self::Tuple => PrimitiveType::Tuple as i32,
+        }
+    }
+
     /// Returns the size in bits of a single element of this type.
     #[must_use]
     pub const fn bit_size(self) -> usize {
@@ -1472,5 +1510,15 @@ mod tests {
             ElementType::F32.unpack_subbyte_dense(&float32_packed, 2),
             vec![1.0, 2.0]
         );
+
+        assert_eq!(ElementType::Bf16.to_xla_primitive_type(), 16);
+        assert_eq!(ElementType::Tuple.to_xla_primitive_type(), 13);
+        assert_eq!(ElementType::Token.to_xla_primitive_type(), 17);
+        for raw_code in 0..=28 {
+            if let Ok(et) = ElementType::from_raw(raw_code) {
+                let xla_pt = et.to_xla_primitive_type();
+                assert_eq!(xla_pt == 0, et == ElementType::Invalid);
+            }
+        }
     }
 }

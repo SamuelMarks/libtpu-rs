@@ -199,8 +199,12 @@ unsafe fn execute_single_device_slot(
 ) -> Result<(), LibTpuError> {
     // SAFETY: `dev_ptr` is a valid `PJRT_Device*` owned by the client.
     let mem_ptr = unsafe { (*dev_ptr).default_memory_ptr };
-    // SAFETY: `dev_args_ptr` points to `num_args` input buffer pointers.
-    let arg_slice = unsafe { std::slice::from_raw_parts(dev_args_ptr, num_args) };
+    let arg_slice: &[*const PJRT_Buffer] = if num_args == 0 {
+        &[]
+    } else {
+        // SAFETY: `dev_args_ptr` is non-null and points to `num_args` input buffer pointers.
+        unsafe { std::slice::from_raw_parts(dev_args_ptr, num_args) }
+    };
     let mut core_inputs: smallvec::SmallVec<[&libtpu_core::pjrt::PjrtCoreBuffer; 8]> =
         smallvec::SmallVec::with_capacity(arg_slice.len());
     for &b_ptr in arg_slice {
@@ -270,10 +274,18 @@ unsafe fn execute_multi_device_spmd(
 ) -> Result<(), LibTpuError> {
     let mut per_dev_vecs: Vec<Vec<&libtpu_core::pjrt::PjrtCoreBuffer>> = Vec::with_capacity(n_devs);
     for dev_idx in 0..n_devs {
-        // SAFETY: `args.argument_lists` has `n_devs` rows of `num_args` buffer pointers.
-        let row_ptr = unsafe { *args.argument_lists.add(dev_idx) };
-        // SAFETY: `row_ptr` points to `num_args` valid `PJRT_Buffer*` handles.
-        let arg_slice = unsafe { std::slice::from_raw_parts(row_ptr, num_args) };
+        let arg_slice: &[*const PJRT_Buffer] = if num_args == 0 {
+            &[]
+        } else {
+            // SAFETY: `args.argument_lists` has `n_devs` rows of `num_args` buffer pointers.
+            let row_ptr = unsafe { *args.argument_lists.add(dev_idx) };
+            if row_ptr.is_null() {
+                &[]
+            } else {
+                // SAFETY: `row_ptr` is non-null and points to `num_args` valid `PJRT_Buffer*` handles.
+                unsafe { std::slice::from_raw_parts(row_ptr, num_args) }
+            }
+        };
         let mut dev_in = Vec::with_capacity(num_args);
         for &b_ptr in arg_slice {
             // SAFETY: `b_ptr` is a valid `PJRT_Buffer*`.
@@ -324,11 +336,7 @@ unsafe fn execute_multi_device_spmd(
 unsafe fn handle_loaded_executable_execute(
     args: &mut crate::pjrt_types::PJRT_LoadedExecutable_Execute_Args,
 ) -> Result<(), LibTpuError> {
-    if !any_null(&[
-        args.executable as usize,
-        args.argument_lists as usize,
-        args.output_lists as usize,
-    ]) {
+    if !any_null(&[args.executable as usize, args.output_lists as usize]) {
         // SAFETY: `args.executable` is a valid `PJRT_LoadedExecutable*`.
         let loaded = unsafe { &*args.executable };
         let loaded_ref = &loaded.inner;
@@ -337,12 +345,19 @@ unsafe fn handle_loaded_executable_execute(
         } else {
             loaded_ref.executable.program.parameter_shapes.len()
         };
+        if num_args > 0 && args.argument_lists.is_null() {
+            return Ok(());
+        }
         if !args.execute_device.is_null() {
             let dev_ptr = args.execute_device;
             // SAFETY: `args.execute_device` is a valid `PJRT_Device*`.
             let dev_id = unsafe { (*dev_ptr).inner.description.spec.device_id };
-            // SAFETY: `args.argument_lists` points to device 0's input buffer pointer array.
-            let dev_args_ptr = unsafe { *args.argument_lists };
+            let dev_args_ptr = if num_args == 0 {
+                ptr::null()
+            } else {
+                // SAFETY: `args.argument_lists` points to device 0's input buffer pointer array.
+                unsafe { *args.argument_lists }
+            };
             // SAFETY: `args.output_lists` points to device 0's output buffer pointer array.
             let dev_outs_ptr = unsafe { *args.output_lists };
             // SAFETY: Pointers validated above.
@@ -377,8 +392,12 @@ unsafe fn handle_loaded_executable_execute(
             .take(n_devs)
             .enumerate()
         {
-            // SAFETY: `args.argument_lists` points to `dev_idx`'s input buffer pointer array.
-            let dev_args_ptr = unsafe { *args.argument_lists.add(dev_idx) };
+            let dev_args_ptr = if num_args == 0 {
+                ptr::null()
+            } else {
+                // SAFETY: `args.argument_lists` points to `dev_idx`'s input buffer pointer array.
+                unsafe { *args.argument_lists.add(dev_idx) }
+            };
             // SAFETY: `args.output_lists` points to `dev_idx`'s output buffer pointer array.
             let dev_outs_ptr = unsafe { *args.output_lists.add(dev_idx) };
             let ev_slot = if args.device_complete_events.is_null() {
@@ -831,20 +850,71 @@ pub unsafe extern "C" fn PJRT_Executable_OutputMemoryKinds(
 /// # Arguments
 ///
 /// * `sh` - Core tensor [`libtpu_core::types::Shape`].
+#[allow(clippy::indexing_slicing)]
 fn core_shape_to_xla_proto(sh: &libtpu_core::types::Shape) -> libtpu_core::proto::ShapeProto {
     let rank = sh.dims.len();
-    let minor_to_major: Vec<i64> = (0..rank)
-        .rev()
-        .map(|d| i64::try_from(d).unwrap_or(0))
-        .collect();
+    let (minor_to_major, tiles) = match &sh.layout {
+        libtpu_core::types::MemoryLayout::Tiled {
+            minor_to_major: m2m,
+            tile_dims,
+            tile_dim_sizes,
+        } => {
+            let order = if m2m.len() == rank {
+                m2m.clone()
+            } else {
+                (0..rank)
+                    .rev()
+                    .map(|d| i64::try_from(d).unwrap_or(0))
+                    .collect()
+            };
+            let ts = if tile_dims.is_empty() || rank == 0 {
+                Vec::new()
+            } else if tile_dim_sizes.len() >= 2 {
+                let mut groups = Vec::with_capacity(tile_dim_sizes.len());
+                let mut offset = 0_usize;
+                for &sz in tile_dim_sizes {
+                    let end = (offset + sz).min(tile_dims.len());
+                    groups.push(libtpu_core::proto::TileProto {
+                        dimensions: tile_dims[offset..end].to_vec(),
+                    });
+                    offset = end;
+                }
+                groups
+            } else {
+                vec![libtpu_core::proto::TileProto {
+                    dimensions: tile_dims.clone(),
+                }]
+            };
+            (order, ts)
+        }
+        libtpu_core::types::MemoryLayout::Strides { .. } => (
+            (0..rank)
+                .rev()
+                .map(|d| i64::try_from(d).unwrap_or(0))
+                .collect(),
+            Vec::new(),
+        ),
+    };
+    let is_non_array = matches!(
+        sh.element_type,
+        libtpu_core::types::ElementType::Tuple
+            | libtpu_core::types::ElementType::Token
+            | libtpu_core::types::ElementType::Invalid
+    );
+    let layout = if is_non_array {
+        None
+    } else {
+        Some(Box::new(libtpu_core::proto::LayoutProto {
+            minor_to_major,
+            tiles,
+            ..libtpu_core::proto::LayoutProto::default()
+        }))
+    };
     libtpu_core::proto::ShapeProto {
-        element_type: sh.element_type.as_raw(),
+        element_type: sh.element_type.to_xla_primitive_type(),
         dimensions: sh.dims.clone(),
         is_dynamic_dimension: vec![false; rank],
-        layout: Some(Box::new(libtpu_core::proto::LayoutProto {
-            minor_to_major,
-            ..libtpu_core::proto::LayoutProto::default()
-        })),
+        layout,
         ..libtpu_core::proto::ShapeProto::default()
     }
 }
@@ -888,6 +958,38 @@ fn build_hlo_parameter_instructions(
     (insts, param_protos, param_names, operand_ids)
 }
 
+/// Selects global vs local parameter and output shape slices for `HloModuleProto` generation.
+///
+/// # Arguments
+///
+/// * `p_opt` - Optional [`libtpu_core::compiler::CompiledProgram`] reference.
+/// * `fb_params` - Fallback parameter shapes.
+/// * `fb_outs` - Fallback output shapes.
+fn select_hlo_proto_shapes<'a>(
+    p_opt: Option<&'a libtpu_core::compiler::CompiledProgram>,
+    fb_params: &'a [libtpu_core::types::Shape],
+    fb_outs: &'a [libtpu_core::types::Shape],
+) -> (
+    &'a [libtpu_core::types::Shape],
+    &'a [libtpu_core::types::Shape],
+) {
+    let Some(p) = p_opt else {
+        return (fb_params, fb_outs);
+    };
+    let use_global = !p.explicit_parameter_shardings.is_empty();
+    let ps = if use_global {
+        p.global_parameter_shapes.as_slice()
+    } else {
+        p.parameter_shapes.as_slice()
+    };
+    let os = if use_global {
+        p.global_output_shapes.as_slice()
+    } else {
+        p.output_shapes.as_slice()
+    };
+    (ps, os)
+}
+
 /// Synthesizes a wire-valid `xla::HloModuleProtoWithConfig` byte vector for [`PJRT_Executable_OptimizedProgram`].
 ///
 /// # Arguments
@@ -912,10 +1014,8 @@ fn build_optimized_hlo_with_config_bytes(exec_opt: Option<&PJRT_Executable>) -> 
         || b"module @tpu_optimized { stablehlo.add }".to_vec(),
         |p| p.source_bytes.clone(),
     );
-    let param_shapes: &[libtpu_core::types::Shape] =
-        p_opt.map_or(&fallback_params, |p| &p.parameter_shapes);
-    let out_shapes: &[libtpu_core::types::Shape] =
-        p_opt.map_or(&fallback_outs, |p| &p.output_shapes);
+    let (param_shapes, out_shapes) =
+        select_hlo_proto_shapes(p_opt, &fallback_params, &fallback_outs);
     let param_shardings = p_opt.map_or_else(Vec::new, |p| p.parameter_shardings.clone());
     let out_shardings = p_opt.map_or(&[][..], |p| p.output_shardings.as_slice());
     let (n_rep, n_part) = p_opt.map_or((1_usize, 1_usize), |p| (p.num_replicas, p.num_partitions));
@@ -926,10 +1026,22 @@ fn build_optimized_hlo_with_config_bytes(exec_opt: Option<&PJRT_Executable>) -> 
         core_shape_to_xla_proto(out_shapes.first().unwrap_or(&default_f32_4))
     } else {
         ShapeProto {
-            element_type: libtpu_core::types::ElementType::Tuple.as_raw(),
+            element_type: libtpu_core::types::ElementType::Tuple.to_xla_primitive_type(),
             tuple_shapes: out_shapes.iter().map(core_shape_to_xla_proto).collect(),
             ..ShapeProto::default()
         }
+    };
+    let root_sharding = if out_shapes.len() > 1 {
+        let leaves: Vec<libtpu_core::proto::OpShardingProto> = (0..out_shapes.len())
+            .map(|idx| out_shardings.get(idx).cloned().unwrap_or_default())
+            .collect();
+        Some(libtpu_core::proto::OpShardingProto {
+            r#type: 2,
+            tuple_shardings: leaves,
+            ..libtpu_core::proto::OpShardingProto::default()
+        })
+    } else {
+        out_shardings.first().cloned()
     };
     let root_id = i64::try_from(param_shapes.len() + 1).unwrap_or(1);
     insts.push(HloInstructionProto {
@@ -940,7 +1052,7 @@ fn build_optimized_hlo_with_config_bytes(exec_opt: Option<&PJRT_Executable>) -> 
         id: root_id,
         custom_call_target: String::from("tpu_llo_kernel"),
         backend_config: src_bytes,
-        sharding: out_shardings.first().cloned(),
+        sharding: root_sharding.clone(),
         ..HloInstructionProto::default()
     });
     let prog_shape = ProgramShapeProto {
@@ -964,7 +1076,7 @@ fn build_optimized_hlo_with_config_bytes(exec_opt: Option<&PJRT_Executable>) -> 
         computations: vec![entry_comp],
         host_program_shape: Some(prog_shape.clone()),
         id: 1,
-        spmd_output_sharding: out_shardings.first().cloned(),
+        spmd_output_sharding: root_sharding,
         spmd_parameters_shardings: param_shardings,
         ..HloModuleProto::default()
     };
@@ -1419,8 +1531,14 @@ unsafe fn handle_pjrt_compile(
         b""
     };
     // SAFETY: `args.topology` is null or a valid `PJRT_TopologyDescription*`.
-    let _ = unsafe { args.topology.as_ref() }.map(|t| t.inner.fingerprint);
-    let prog = libtpu_core::compiler::CompiledProgram::compile(fmt_str, code_slice, opts_slice)?;
+    let topo_gen = unsafe { args.topology.as_ref() }.map(|t| t.inner.spec.generation);
+    let mut prog =
+        libtpu_core::compiler::CompiledProgram::compile(fmt_str, code_slice, opts_slice)?;
+    if prog.mosaic_metadata.compilation_target.is_empty()
+        && let Some(g) = topo_gen
+    {
+        prog.mosaic_metadata.compilation_target = String::from(g.short_name());
+    }
     args.executable = Box::into_raw(Box::new(PJRT_Executable::new(
         libtpu_core::pjrt::PjrtCoreExecutable::new(prog),
     )));
@@ -3016,6 +3134,400 @@ mod tests {
                 executable: loaded_exec,
             };
             assert!(PJRT_LoadedExecutable_Destroy(ptr::addr_of_mut!(del_exec).cast()).is_null());
+
+            // Zero-parameter MLIR (`func.func @main() -> tensor<4xf32>`): parameter layouts/memory
+            // kinds report 0 parameters, and single-device + SPMD execute accept null/empty args.
+            let zero_arg_mlir = b"module @zero_arg attributes { num_partitions = 4 : i64 } {\n  func.func @main() -> tensor<4xf32> {\n    %0 = stablehlo.iota dim = 0 : tensor<4xf32>\n    return %0 : tensor<4xf32>\n  }\n}\n";
+            let zero_prog = PJRT_Program {
+                struct_size: size_of::<PJRT_Program>(),
+                extension_start: ptr::null_mut(),
+                code: zero_arg_mlir.as_ptr().cast(),
+                code_size: zero_arg_mlir.len(),
+                format: b"mlir".as_ptr().cast(),
+                format_size: 4,
+            };
+            let mut zero_comp = crate::pjrt_types::PJRT_Client_Compile_Args {
+                struct_size: size_of::<crate::pjrt_types::PJRT_Client_Compile_Args>(),
+                extension_start: ptr::null_mut(),
+                client,
+                program: ptr::addr_of!(zero_prog),
+                compile_options: ptr::null(),
+                compile_options_size: 0,
+                executable: ptr::null_mut(),
+            };
+            assert!(
+                crate::pjrt_client_api::PJRT_Client_Compile(ptr::addr_of_mut!(zero_comp).cast())
+                    .is_null()
+            );
+            let zero_loaded = zero_comp.executable;
+            let mut zero_get_ex = crate::pjrt_types::PJRT_LoadedExecutable_GetExecutable_Args {
+                struct_size: size_of::<crate::pjrt_types::PJRT_LoadedExecutable_GetExecutable_Args>(
+                ),
+                extension_start: ptr::null_mut(),
+                loaded_executable: zero_loaded,
+                executable: ptr::null_mut(),
+            };
+            assert!(
+                PJRT_LoadedExecutable_GetExecutable(ptr::addr_of_mut!(zero_get_ex).cast())
+                    .is_null()
+            );
+            let mut zero_pmk = crate::pjrt_types::PJRT_Executable_ParameterMemoryKinds_Args {
+                struct_size: size_of::<crate::pjrt_types::PJRT_Executable_ParameterMemoryKinds_Args>(
+                ),
+                extension_start: ptr::null_mut(),
+                executable: zero_get_ex.executable,
+                num_parameters: 99,
+                memory_kinds: ptr::null(),
+                memory_kind_sizes: ptr::null(),
+            };
+            assert!(
+                PJRT_Executable_ParameterMemoryKinds(ptr::addr_of_mut!(zero_pmk).cast()).is_null()
+            );
+            assert_eq!(zero_pmk.num_parameters, 0);
+
+            let mut z_out0 = [ptr::null_mut::<PJRT_Buffer>(); 1];
+            let mut z_out1 = [ptr::null_mut::<PJRT_Buffer>(); 1];
+            let mut z_out2 = [ptr::null_mut::<PJRT_Buffer>(); 1];
+            let mut z_out3 = [ptr::null_mut::<PJRT_Buffer>(); 1];
+            let mut z_out_rows = [
+                z_out0.as_mut_ptr(),
+                z_out1.as_mut_ptr(),
+                z_out2.as_mut_ptr(),
+                z_out3.as_mut_ptr(),
+            ];
+            let z_null_arg_rows = [ptr::null::<*const PJRT_Buffer>(); 4];
+            let mut z_single = PJRT_LoadedExecutable_Execute_Args {
+                struct_size: size_of::<PJRT_LoadedExecutable_Execute_Args>(),
+                extension_start: ptr::null_mut(),
+                executable: zero_loaded,
+                options: ptr::null_mut(),
+                argument_lists: ptr::null(),
+                num_devices: 1,
+                num_args: 0,
+                output_lists: z_out_rows.as_mut_ptr(),
+                device_complete_events: ptr::null_mut(),
+                execute_device: dev0_ptr,
+            };
+            assert!(PJRT_LoadedExecutable_Execute(ptr::addr_of_mut!(z_single).cast()).is_null());
+            crate::rust_ergonomic_api::libtpu_rs_buffer_destroy(z_out0[0]);
+            z_out0[0] = ptr::null_mut();
+
+            let mut z_two = PJRT_LoadedExecutable_Execute_Args {
+                execute_device: ptr::null_mut(),
+                num_devices: 2,
+                ..z_single
+            };
+            assert!(PJRT_LoadedExecutable_Execute(ptr::addr_of_mut!(z_two).cast()).is_null());
+            for row in [&mut z_out0, &mut z_out1] {
+                crate::rust_ergonomic_api::libtpu_rs_buffer_destroy(row[0]);
+                row[0] = ptr::null_mut();
+            }
+
+            let mut z_spmd = PJRT_LoadedExecutable_Execute_Args {
+                argument_lists: z_null_arg_rows.as_ptr(),
+                num_devices: 4,
+                ..z_two
+            };
+            assert!(PJRT_LoadedExecutable_Execute(ptr::addr_of_mut!(z_spmd).cast()).is_null());
+            for row in [&mut z_out0, &mut z_out1, &mut z_out2, &mut z_out3] {
+                crate::rust_ergonomic_api::libtpu_rs_buffer_destroy(row[0]);
+                row[0] = ptr::null_mut();
+            }
+
+            // Cover zero-arg single-device (both execute_device and num_devices=1) & SPMD num_args=0
+            let mut z_single_dev = PJRT_LoadedExecutable_Execute_Args {
+                argument_lists: ptr::null(),
+                num_args: 0,
+                num_devices: 1,
+                execute_device: (&*zero_loaded)
+                    .device_ptrs
+                    .first()
+                    .copied()
+                    .unwrap_or(ptr::null_mut()),
+                ..z_two
+            };
+            assert!(
+                PJRT_LoadedExecutable_Execute(ptr::addr_of_mut!(z_single_dev).cast()).is_null()
+            );
+            crate::rust_ergonomic_api::libtpu_rs_buffer_destroy(z_out0[0]);
+            z_out0[0] = ptr::null_mut();
+
+            let mut z_one_null = PJRT_LoadedExecutable_Execute_Args {
+                argument_lists: ptr::null(),
+                num_args: 0,
+                num_devices: 1,
+                ..z_two
+            };
+            assert!(PJRT_LoadedExecutable_Execute(ptr::addr_of_mut!(z_one_null).cast()).is_null());
+            crate::rust_ergonomic_api::libtpu_rs_buffer_destroy(z_out0[0]);
+            z_out0[0] = ptr::null_mut();
+
+            let mut z_spmd_null_args = PJRT_LoadedExecutable_Execute_Args {
+                argument_lists: ptr::null(),
+                num_args: 0,
+                num_devices: 4,
+                ..z_two
+            };
+            assert!(
+                PJRT_LoadedExecutable_Execute(ptr::addr_of_mut!(z_spmd_null_args).cast()).is_null()
+            );
+            for row in [&mut z_out0, &mut z_out1, &mut z_out2, &mut z_out3] {
+                crate::rust_ergonomic_api::libtpu_rs_buffer_destroy(row[0]);
+                row[0] = ptr::null_mut();
+            }
+
+            // Cover num_args > 0 && argument_lists.is_null() no-op early return & SPMD null row_ptr
+            let spmd_explicit_mlir = br#"module @spmd attributes {mhlo.num_partitions = 4 : i32} {
+              func.func @main(%arg0: tensor<4x2xf32> {mhlo.sharding = "{devices=[4,1]<=[4]}"}) -> (tensor<4x2xf32> {mhlo.sharding = "{devices=[4,1]<=[4]}"}) {
+                %0 = stablehlo.add %arg0, %arg0 : tensor<4x2xf32>
+                return %0 : tensor<4x2xf32>
+              }
+            }"#;
+            let mut spmd_prog_desc = crate::pjrt_types::PJRT_Program {
+                struct_size: size_of::<crate::pjrt_types::PJRT_Program>(),
+                extension_start: ptr::null_mut(),
+                code: spmd_explicit_mlir
+                    .as_ptr()
+                    .cast::<std::ffi::c_char>()
+                    .cast_mut(),
+                code_size: spmd_explicit_mlir.len(),
+                format: c"mlir".as_ptr(),
+                format_size: 4,
+            };
+            let mut aot_null_topo = crate::pjrt_types::PJRT_Compile_Args {
+                struct_size: size_of::<crate::pjrt_types::PJRT_Compile_Args>(),
+                extension_start: ptr::null_mut(),
+                topology: ptr::null(),
+                program: ptr::addr_of!(spmd_prog_desc),
+                compile_options: ptr::null(),
+                compile_options_size: 0,
+                client: ptr::null_mut(),
+                executable: ptr::null_mut(),
+            };
+            assert!(crate::PJRT_Compile(ptr::addr_of_mut!(aot_null_topo).cast()).is_null());
+            let mut opt_q = crate::pjrt_types::PJRT_Executable_OptimizedProgram_Args {
+                struct_size: size_of::<crate::pjrt_types::PJRT_Executable_OptimizedProgram_Args>(),
+                extension_start: ptr::null_mut(),
+                executable: aot_null_topo.executable,
+                program: ptr::addr_of_mut!(spmd_prog_desc),
+            };
+            spmd_prog_desc.code = ptr::null_mut();
+            spmd_prog_desc.code_size = 0;
+            assert!(
+                crate::PJRT_Executable_OptimizedProgram(ptr::addr_of_mut!(opt_q).cast()).is_null()
+            );
+            let mut opt_buf = vec![0_u8; spmd_prog_desc.code_size];
+            spmd_prog_desc.code = opt_buf.as_mut_ptr().cast();
+            opt_q.program = ptr::addr_of_mut!(spmd_prog_desc);
+            assert!(
+                crate::PJRT_Executable_OptimizedProgram(ptr::addr_of_mut!(opt_q).cast()).is_null()
+            );
+            let mut del_aot = crate::pjrt_types::PJRT_Executable_Destroy_Args {
+                struct_size: size_of::<crate::pjrt_types::PJRT_Executable_Destroy_Args>(),
+                extension_start: ptr::null_mut(),
+                executable: aot_null_topo.executable,
+            };
+            assert!(PJRT_Executable_Destroy(ptr::addr_of_mut!(del_aot).cast()).is_null());
+
+            // Cover PJRT_Compile with non-empty compilation_target (Mosaic) + TopologyDescription 1D/2D/3D
+            for topo_str in ["v6e:4", "v6e=2x2", "v5p_2x2x2", "v4:none"] {
+                let mut tc = crate::pjrt_types::PJRT_TopologyDescription_Create_Args {
+                    struct_size: size_of::<crate::pjrt_types::PJRT_TopologyDescription_Create_Args>(
+                    ),
+                    extension_start: ptr::null_mut(),
+                    topology_name: topo_str.as_ptr().cast(),
+                    topology_name_size: topo_str.len(),
+                    create_options: ptr::null(),
+                    num_options: 0,
+                    topology: ptr::null_mut(),
+                };
+                assert!(
+                    crate::PJRT_TopologyDescription_Create(ptr::addr_of_mut!(tc).cast()).is_null()
+                );
+                let mosaic_src = br#"module @m attributes {tpu.compilation_target = "v6e"} { func.func @main(%a: tensor<4xf32>) -> tensor<4xf32> { %0 = stablehlo.custom_call @tpu_custom_call(%a) {backend_config = "v6e"} : (tensor<4xf32>) -> tensor<4xf32> return %0 : tensor<4xf32> } }"#;
+                let m_prog = crate::pjrt_types::PJRT_Program {
+                    struct_size: size_of::<crate::pjrt_types::PJRT_Program>(),
+                    extension_start: ptr::null_mut(),
+                    code: mosaic_src.as_ptr().cast::<std::ffi::c_char>().cast_mut(),
+                    code_size: mosaic_src.len(),
+                    format: c"mlir".as_ptr(),
+                    format_size: 4,
+                };
+                let mut aot_m = crate::pjrt_types::PJRT_Compile_Args {
+                    struct_size: size_of::<crate::pjrt_types::PJRT_Compile_Args>(),
+                    extension_start: ptr::null_mut(),
+                    topology: tc.topology,
+                    program: ptr::addr_of!(m_prog),
+                    compile_options: ptr::null(),
+                    compile_options_size: 0,
+                    client: ptr::null_mut(),
+                    executable: ptr::null_mut(),
+                };
+                assert!(crate::PJRT_Compile(ptr::addr_of_mut!(aot_m).cast()).is_null());
+                let mut del_m = crate::pjrt_types::PJRT_Executable_Destroy_Args {
+                    struct_size: size_of::<crate::pjrt_types::PJRT_Executable_Destroy_Args>(),
+                    extension_start: ptr::null_mut(),
+                    executable: aot_m.executable,
+                };
+                assert!(PJRT_Executable_Destroy(ptr::addr_of_mut!(del_m).cast()).is_null());
+                let mut td = crate::pjrt_types::PJRT_TopologyDescription_Destroy_Args {
+                    struct_size: size_of::<crate::pjrt_types::PJRT_TopologyDescription_Destroy_Args>(
+                    ),
+                    extension_start: ptr::null_mut(),
+                    topology: tc.topology,
+                };
+                assert!(
+                    crate::PJRT_TopologyDescription_Destroy(ptr::addr_of_mut!(td).cast()).is_null()
+                );
+            }
+
+            // Cover core_shape_to_xla_proto edge cases (mismatched m2m, rank 0, multi-tile, Strides)
+            let sh_mismatch_m2m = libtpu_core::types::Shape {
+                element_type: libtpu_core::types::ElementType::Pred,
+                dims: vec![4, 4],
+                dynamic_dims: vec![false, false],
+                layout: libtpu_core::types::MemoryLayout::Tiled {
+                    minor_to_major: vec![0],
+                    tile_dims: vec![8, 128, 4, 1],
+                    tile_dim_sizes: vec![2, 2],
+                },
+            };
+            assert_eq!(
+                core_shape_to_xla_proto(&sh_mismatch_m2m)
+                    .layout
+                    .as_ref()
+                    .map_or(0, |l| l.tiles.len()),
+                2
+            );
+            let sh_empty_tiles = libtpu_core::types::Shape {
+                element_type: libtpu_core::types::ElementType::F32,
+                dims: vec![4, 4],
+                dynamic_dims: vec![false, false],
+                layout: libtpu_core::types::MemoryLayout::Tiled {
+                    minor_to_major: vec![1, 0],
+                    tile_dims: Vec::new(),
+                    tile_dim_sizes: Vec::new(),
+                },
+            };
+            assert!(
+                core_shape_to_xla_proto(&sh_empty_tiles)
+                    .layout
+                    .as_ref()
+                    .is_some_and(|l| l.tiles.is_empty())
+            );
+            let sh_scalar = libtpu_core::types::Shape {
+                element_type: libtpu_core::types::ElementType::F32,
+                dims: Vec::new(),
+                dynamic_dims: Vec::new(),
+                layout: libtpu_core::types::MemoryLayout::Tiled {
+                    minor_to_major: Vec::new(),
+                    tile_dims: vec![128],
+                    tile_dim_sizes: vec![1],
+                },
+            };
+            assert!(
+                core_shape_to_xla_proto(&sh_scalar)
+                    .layout
+                    .as_ref()
+                    .is_some_and(|l| l.tiles.is_empty())
+            );
+            let sh_strides = libtpu_core::types::Shape {
+                element_type: libtpu_core::types::ElementType::F32,
+                dims: vec![2, 3],
+                dynamic_dims: vec![false, false],
+                layout: libtpu_core::types::MemoryLayout::Strides {
+                    byte_strides: vec![12, 4],
+                },
+            };
+            assert!(
+                core_shape_to_xla_proto(&sh_strides)
+                    .layout
+                    .as_ref()
+                    .is_some_and(|l| l.tiles.is_empty())
+            );
+            let sh_bf16 = libtpu_core::types::Shape {
+                element_type: libtpu_core::types::ElementType::Bf16,
+                dims: vec![16, 16],
+                dynamic_dims: vec![false, false],
+                layout: libtpu_core::types::MemoryLayout::default_tpu_tiled(2),
+            };
+            let bf16_proto = core_shape_to_xla_proto(&sh_bf16);
+            assert_eq!(bf16_proto.element_type, 16);
+            assert!(bf16_proto.layout.is_some());
+            let sh_tup_non_arr = libtpu_core::types::Shape {
+                element_type: libtpu_core::types::ElementType::Tuple,
+                dims: Vec::new(),
+                dynamic_dims: Vec::new(),
+                layout: libtpu_core::types::MemoryLayout::default_tpu_tiled(0),
+            };
+            let tup_proto = core_shape_to_xla_proto(&sh_tup_non_arr);
+            assert_eq!(tup_proto.element_type, 13);
+            assert!(tup_proto.layout.is_none());
+
+            // Cover handle_loaded_executable_execute num_args > 0 && argument_lists.is_null() and SPMD null row_ptr
+            let one_arg_mlir = br"module @m { func.func @main(%x: tensor<4xf32>) -> tensor<4xf32> { return %x : tensor<4xf32> } }";
+            let oa_prog = crate::pjrt_types::PJRT_Program {
+                struct_size: size_of::<crate::pjrt_types::PJRT_Program>(),
+                extension_start: ptr::null_mut(),
+                code: one_arg_mlir.as_ptr().cast::<std::ffi::c_char>().cast_mut(),
+                code_size: one_arg_mlir.len(),
+                format: c"mlir".as_ptr(),
+                format_size: 4,
+            };
+            let mut oa_comp = crate::pjrt_types::PJRT_Client_Compile_Args {
+                struct_size: size_of::<crate::pjrt_types::PJRT_Client_Compile_Args>(),
+                extension_start: ptr::null_mut(),
+                client,
+                program: ptr::addr_of!(oa_prog),
+                compile_options: ptr::null(),
+                compile_options_size: 0,
+                executable: ptr::null_mut(),
+            };
+            assert!(crate::PJRT_Client_Compile(ptr::addr_of_mut!(oa_comp).cast()).is_null());
+            let mut oa_noop = PJRT_LoadedExecutable_Execute_Args {
+                struct_size: size_of::<PJRT_LoadedExecutable_Execute_Args>(),
+                extension_start: ptr::null_mut(),
+                executable: oa_comp.executable,
+                options: ptr::null_mut(),
+                argument_lists: ptr::null(),
+                num_devices: 1,
+                num_args: 1,
+                output_lists: z_out_rows.as_ptr(),
+                device_complete_events: ptr::null_mut(),
+                execute_device: ptr::null_mut(),
+            };
+            assert!(PJRT_LoadedExecutable_Execute(ptr::addr_of_mut!(oa_noop).cast()).is_null());
+            let spmd_null_rows: [*const *const PJRT_Buffer; 4] = [ptr::null(); 4];
+            let mut oa_spmd_null_row = PJRT_LoadedExecutable_Execute_Args {
+                argument_lists: spmd_null_rows.as_ptr(),
+                num_devices: 4,
+                num_args: 1,
+                ..oa_noop
+            };
+            let err_null_row =
+                PJRT_LoadedExecutable_Execute(ptr::addr_of_mut!(oa_spmd_null_row).cast());
+            assert!(!err_null_row.is_null());
+            drop(Box::from_raw(err_null_row));
+            let mut del_oa = PJRT_LoadedExecutable_Destroy_Args {
+                struct_size: size_of::<PJRT_LoadedExecutable_Destroy_Args>(),
+                extension_start: ptr::null_mut(),
+                executable: oa_comp.executable,
+            };
+            assert!(PJRT_LoadedExecutable_Destroy(ptr::addr_of_mut!(del_oa).cast()).is_null());
+
+            let mut del_z_ex = crate::pjrt_types::PJRT_Executable_Destroy_Args {
+                struct_size: size_of::<crate::pjrt_types::PJRT_Executable_Destroy_Args>(),
+                extension_start: ptr::null_mut(),
+                executable: zero_get_ex.executable,
+            };
+            assert!(PJRT_Executable_Destroy(ptr::addr_of_mut!(del_z_ex).cast()).is_null());
+            let mut del_z_le = PJRT_LoadedExecutable_Destroy_Args {
+                struct_size: size_of::<PJRT_LoadedExecutable_Destroy_Args>(),
+                extension_start: ptr::null_mut(),
+                executable: zero_loaded,
+            };
+            assert!(PJRT_LoadedExecutable_Destroy(ptr::addr_of_mut!(del_z_le).cast()).is_null());
+
             let mut destroy_cli = PJRT_Client_Destroy_Args {
                 struct_size: size_of::<PJRT_Client_Destroy_Args>(),
                 extension_start: ptr::null_mut(),

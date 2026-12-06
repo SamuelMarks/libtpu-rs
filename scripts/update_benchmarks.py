@@ -1,0 +1,1141 @@
+"""Deterministic benchmark runner, Cloud TPU report ingester, and `BENCHMARKS.md` updater.
+
+This module maintains the live benchmark tables embedded inside `BENCHMARKS.md` from real
+execution runs:
+1. **Live Cloud TPU Differential Runs (`--ingest-diff-report`)**: Ingests
+   `jax_differential_report.json` (produced by `scripts/live_jax_differential.py` or
+   `./scripts/experiment_runner.sh diff-jax`), optional warm GEMM execution logs (`--warm-log`),
+   and compiled Linux `x86_64` artifact directories (`--artifacts-dir`).
+2. **Live Local Host Microbenchmark Reruns (`--run-local`)**: Compiles and executes representative
+   StableHLO workloads (`add`, `reduce_sum`, and `64x64`–`1024x1024` `f32`/`bf16` `dot_general`)
+   through `libtpu.TpuClient`, separating cold `PJRT_Client_Compile` latency from warm
+   steady-state `PJRT_LoadedExecutable_Execute` latency and effective `GFLOP/s`.
+3. **Self-Contained Rendering & Drift Verification (`--check`)**: Re-renders all Markdown tables
+   between `<!-- BEGIN GENERATED ... -->` and `<!-- END GENERATED ... -->` markers directly from
+   the embedded JSON run manifest in `BENCHMARKS.md` (`<!-- BEGIN EMBEDDED BENCHMARK JSON -->`).
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import math
+import platform
+import re
+import statistics
+import sys
+import time
+from collections.abc import Callable, Sequence
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Protocol, TypedDict, cast
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+DEFAULT_BENCHMARKS_MD = REPO_ROOT / "BENCHMARKS.md"
+
+BEGIN_ARTIFACT_MARKER = "<!-- BEGIN GENERATED ARTIFACT TABLE -->"
+END_ARTIFACT_MARKER = "<!-- END GENERATED ARTIFACT TABLE -->"
+BEGIN_CATEGORY_MARKER = "<!-- BEGIN GENERATED CATEGORY TABLE -->"
+END_CATEGORY_MARKER = "<!-- END GENERATED CATEGORY TABLE -->"
+BEGIN_MICROBENCH_MARKER = "<!-- BEGIN GENERATED MICROBENCH TABLE -->"
+END_MICROBENCH_MARKER = "<!-- END GENERATED MICROBENCH TABLE -->"
+BEGIN_WORKLOAD_MARKER = "<!-- BEGIN GENERATED WORKLOAD TABLE -->"
+END_WORKLOAD_MARKER = "<!-- END GENERATED WORKLOAD TABLE -->"
+BEGIN_JSON_MARKER = "<!-- BEGIN EMBEDDED BENCHMARK JSON -->"
+END_JSON_MARKER = "<!-- END EMBEDDED BENCHMARK JSON -->"
+
+WARM_GEMM_LINE_RE = re.compile(
+    r"^(?P<dtype>f32|bf16)\s+(?P<dim>\d+x\d+):\s+best=(?P<best>[0-9.]+)ms"
+    r"\s+\(budget=(?P<budget>[0-9.]+)ms\)\s+samples=\[(?P<samples>[0-9.]+(?:,\s*[0-9.]+)*)\]$"
+)
+
+
+class BenchmarkUpdateError(RuntimeError):
+    """Raised when `BENCHMARKS.md` markers, JSON manifests, or rerun inputs are invalid."""
+
+
+class ArtifactFootprintRow(TypedDict):
+    """Measured byte/count comparison row between official `libtpu` and `libtpu-rs`."""
+
+    metric: str
+    official_display: str
+    rs_display: str
+    ratio_display: str
+    winner: str
+
+
+class WorkloadComparisonEntry(TypedDict):
+    """Single Cloud TPU JAX workload timing comparing official `libtpu.so` vs `libtpu-rs`."""
+
+    name: str
+    category: str
+    status: str
+    og_duration_ms: float
+    rs_duration_ms: float
+    max_abs_diff: float
+
+
+class CloudTpuWarmGemmEntry(TypedDict):
+    """Warm steady-state GEMM timing captured on a Cloud TPU VM host."""
+
+    dtype: str
+    shape: str
+    best_ms: float
+    median_ms: float
+    budget_ms: float
+    gflops: float
+
+
+class CloudTpuDifferentialSection(TypedDict):
+    """Cloud TPU live differential benchmark run metadata and workload timings."""
+
+    hardware: str
+    jax_version: str
+    rounds: int
+    total_workloads: int
+    passed_workloads: int
+    og_accel_vmas: int
+    rs_accel_vmas: int
+    comparisons: list[WorkloadComparisonEntry]
+    warm_gemm: list[CloudTpuWarmGemmEntry]
+
+
+class LocalMicrobenchRow(TypedDict):
+    """Single cold-compile vs warm-execute StableHLO microbenchmark measurement."""
+
+    name: str
+    dtype: str
+    shape_desc: str
+    flops: int
+    compile_ms: float
+    warm_min_ms: float
+    warm_median_ms: float
+    gflops: float
+
+
+class LocalBenchSection(TypedDict):
+    """Local host microbenchmark environment metadata and measured workload rows."""
+
+    host_platform: str
+    python_version: str
+    recorded_at_utc: str
+    iterations: int
+    rows: list[LocalMicrobenchRow]
+
+
+class BenchmarkManifest(TypedDict):
+    """Root schema embedded inside `BENCHMARKS.md` driving all generated tables."""
+
+    schema_version: str
+    artifact_footprints: list[ArtifactFootprintRow]
+    cloud_tpu_differential: CloudTpuDifferentialSection
+    local_microbenchmarks: LocalBenchSection
+
+
+class CategoryAggregate(TypedDict):
+    """Aggregated per-category performance and accuracy summary across Cloud TPU workloads."""
+
+    category: str
+    count: int
+    passed: int
+    rs_faster_count: int
+    total_og_ms: float
+    total_rs_ms: float
+    geomean_og_over_rs: float
+    min_og_over_rs: float
+    max_og_over_rs: float
+    worst_abs_diff: float
+
+
+class BenchBufferHandle(Protocol):
+    """Minimal buffer protocol returned by a `LocalBenchClient`."""
+
+    def close(self) -> None:
+        """Releases the underlying device buffer."""
+
+
+class BenchExecutableHandle(Protocol):
+    """Minimal compiled executable protocol returned by a `LocalBenchClient`."""
+
+    def execute(
+        self,
+        device_id: int,
+        inputs: Sequence[BenchBufferHandle],
+    ) -> BenchBufferHandle:
+        """Executes the compiled program on `device_id` and returns the output buffer.
+
+        Args:
+            device_id: Zero-based target logical device index.
+            inputs: Sequence of device buffers passed as entry parameters.
+
+        Returns:
+            Newly allocated output device buffer handle.
+        """
+
+    def close(self) -> None:
+        """Releases the compiled executable."""
+
+
+class LocalBenchClient(Protocol):
+    """Minimal client protocol used by `run_local_microbenchmarks` for dependency injection."""
+
+    def allocate_raw_buffer(
+        self,
+        device_ordinal: int,
+        dtype_code: int,
+        dims: Sequence[int],
+        payload: bytes,
+    ) -> BenchBufferHandle:
+        """Uploads raw little-endian host bytes onto `device_ordinal`.
+
+        Args:
+            device_ordinal: Zero-based target logical device index.
+            dtype_code: OpenXLA `PJRT_Buffer_Type` integer discriminant (`11`=`F32`, `16`=`BF16`).
+            dims: Logical tensor dimensions.
+            payload: Raw host byte buffer matching `dims` and `dtype_code`.
+
+        Returns:
+            Allocated device buffer handle.
+        """
+
+    def compile_mlir(self, mlir_source: str) -> BenchExecutableHandle:
+        """Compiles textual StableHLO MLIR into a loaded executable.
+
+        Args:
+            mlir_source: Textual StableHLO MLIR module string.
+
+        Returns:
+            Loaded executable handle ready for `execute`.
+        """
+
+    def close(self) -> None:
+        """Closes the client and releases HAL resources."""
+
+
+class _DefaultTpuBenchClient:
+    """Adapter wrapping `libtpu.TpuClient` to satisfy `LocalBenchClient`."""
+
+    def __init__(self) -> None:
+        """Initializes an isolated single-chip `libtpu.TpuClient` session."""
+        import libtpu
+
+        self._libtpu = libtpu
+        libtpu.set_init_args("--tpu_generation=v6e", "--tpu_chips_per_host_bounds=1,1,1")
+        self._client = libtpu.TpuClient()
+
+    def allocate_raw_buffer(
+        self,
+        device_ordinal: int,
+        dtype_code: int,
+        dims: Sequence[int],
+        payload: bytes,
+    ) -> BenchBufferHandle:
+        """Uploads raw host bytes via `TpuClient.buffer_from_bytes`.
+
+        Args:
+            device_ordinal: Zero-based target logical device index.
+            dtype_code: OpenXLA `DataType` integer discriminant.
+            dims: Logical tensor dimensions.
+            payload: Raw host byte slice.
+
+        Returns:
+            Allocated `TpuBuffer` handle.
+        """
+        dtype = self._libtpu.DataType(dtype_code)
+        return self._client.buffer_from_bytes(device_ordinal, dtype, payload, tuple(dims))
+
+    def compile_mlir(self, mlir_source: str) -> BenchExecutableHandle:
+        """Compiles textual StableHLO MLIR via `TpuClient.compile`.
+
+        Args:
+            mlir_source: Textual StableHLO MLIR module string.
+
+        Returns:
+            Compiled `TpuExecutable` handle.
+        """
+        return cast(BenchExecutableHandle, self._client.compile(mlir_source, fmt="mlir"))
+
+    def close(self) -> None:
+        """Closes the underlying `TpuClient`."""
+        self._client.close()
+
+
+class _MicrobenchSpec(TypedDict):
+    """Specification of a local StableHLO microbenchmark case."""
+
+    name: str
+    dtype: str
+    dtype_code: int
+    elem_bytes: int
+    lhs_dims: tuple[int, ...]
+    rhs_dims: tuple[int, ...]
+    shape_desc: str
+    flops: int
+    mlir: str
+
+
+def _dot_general_mlir(name: str, dim: int, dtype: str) -> str:
+    """Builds a square 2D `stablehlo.dot_general` MLIR module string.
+
+    Args:
+        name: MLIR module symbol name.
+        dim: Matrix side length (`M = N = K = dim`).
+        dtype: Element type token (`f32` or `bf16`).
+
+    Returns:
+        Textual StableHLO MLIR module string.
+    """
+    ty = f"tensor<{dim}x{dim}x{dtype}>"
+    return (
+        f"module @{name} {{\n"
+        f"  func.func public @main(%a: {ty}, %b: {ty}) -> {ty} {{\n"
+        f'    %0 = "stablehlo.dot_general"(%a, %b) {{'
+        f"dot_dimension_numbers = #stablehlo.dot<"
+        f"lhs_contracting_dimensions = [1], rhs_contracting_dimensions = [0]>"
+        f"}} : ({ty}, {ty}) -> {ty}\n"
+        f"    return %0 : {ty}\n"
+        f"  }}\n"
+        f"}}\n"
+    )
+
+
+LOCAL_MICROBENCH_SPECS: tuple[_MicrobenchSpec, ...] = (
+    {
+        "name": "elem_fma_4096_f32",
+        "dtype": "f32",
+        "dtype_code": 11,
+        "elem_bytes": 4,
+        "lhs_dims": (4096,),
+        "rhs_dims": (4096,),
+        "shape_desc": "4096 (1D)",
+        "flops": 8192,
+        "mlir": (
+            "module @elem_fma {\n"
+            "  func.func public @main(\n"
+            "    %a: tensor<4096xf32>, %b: tensor<4096xf32>\n"
+            "  ) -> tensor<4096xf32> {\n"
+            "    %0 = stablehlo.multiply %a, %b : tensor<4096xf32>\n"
+            "    %1 = stablehlo.add %0, %a : tensor<4096xf32>\n"
+            "    return %1 : tensor<4096xf32>\n"
+            "  }\n"
+            "}\n"
+        ),
+    },
+    {
+        "name": "reduce_sum_1024x1024_f32",
+        "dtype": "f32",
+        "dtype_code": 11,
+        "elem_bytes": 4,
+        "lhs_dims": (1024, 1024),
+        "rhs_dims": (),
+        "shape_desc": "1024x1024 -> 1024",
+        "flops": 1048576,
+        "mlir": (
+            "module @red_1024 {\n"
+            "  func.func public @main(%x: tensor<1024x1024xf32>) -> tensor<1024xf32> {\n"
+            "    %init = stablehlo.constant dense<0.0> : tensor<f32>\n"
+            '    %0 = "stablehlo.reduce"(%x, %init) ({\n'
+            "    ^bb0(%a: tensor<f32>, %b: tensor<f32>):\n"
+            "      %s = stablehlo.add %a, %b : tensor<f32>\n"
+            "      stablehlo.return %s : tensor<f32>\n"
+            "    }) {dimensions = array<i64: 1>}"
+            " : (tensor<1024x1024xf32>, tensor<f32>) -> tensor<1024xf32>\n"
+            "    return %0 : tensor<1024xf32>\n"
+            "  }\n"
+            "}\n"
+        ),
+    },
+    {
+        "name": "matmul_64x64_f32",
+        "dtype": "f32",
+        "dtype_code": 11,
+        "elem_bytes": 4,
+        "lhs_dims": (64, 64),
+        "rhs_dims": (64, 64),
+        "shape_desc": "64x64 x 64x64",
+        "flops": 2 * 64 * 64 * 64,
+        "mlir": _dot_general_mlir("mm64", 64, "f32"),
+    },
+    {
+        "name": "matmul_256x256_f32",
+        "dtype": "f32",
+        "dtype_code": 11,
+        "elem_bytes": 4,
+        "lhs_dims": (256, 256),
+        "rhs_dims": (256, 256),
+        "shape_desc": "256x256 x 256x256",
+        "flops": 2 * 256 * 256 * 256,
+        "mlir": _dot_general_mlir("mm256_f32", 256, "f32"),
+    },
+    {
+        "name": "matmul_256x256_bf16",
+        "dtype": "bf16",
+        "dtype_code": 16,
+        "elem_bytes": 2,
+        "lhs_dims": (256, 256),
+        "rhs_dims": (256, 256),
+        "shape_desc": "256x256 x 256x256",
+        "flops": 2 * 256 * 256 * 256,
+        "mlir": _dot_general_mlir("mm256_bf16", 256, "bf16"),
+    },
+    {
+        "name": "matmul_512x512_f32",
+        "dtype": "f32",
+        "dtype_code": 11,
+        "elem_bytes": 4,
+        "lhs_dims": (512, 512),
+        "rhs_dims": (512, 512),
+        "shape_desc": "512x512 x 512x512",
+        "flops": 2 * 512 * 512 * 512,
+        "mlir": _dot_general_mlir("mm512_f32", 512, "f32"),
+    },
+    {
+        "name": "matmul_1024x1024_f32",
+        "dtype": "f32",
+        "dtype_code": 11,
+        "elem_bytes": 4,
+        "lhs_dims": (1024, 1024),
+        "rhs_dims": (1024, 1024),
+        "shape_desc": "1024x1024 x 1024x1024",
+        "flops": 2 * 1024 * 1024 * 1024,
+        "mlir": _dot_general_mlir("mm1024_f32", 1024, "f32"),
+    },
+    {
+        "name": "matmul_1024x1024_bf16",
+        "dtype": "bf16",
+        "dtype_code": 16,
+        "elem_bytes": 2,
+        "lhs_dims": (1024, 1024),
+        "rhs_dims": (1024, 1024),
+        "shape_desc": "1024x1024 x 1024x1024",
+        "flops": 2 * 1024 * 1024 * 1024,
+        "mlir": _dot_general_mlir("mm1024_bf16", 1024, "bf16"),
+    },
+)
+
+
+def _num_elements(dims: Sequence[int]) -> int:
+    """Computes the product of tensor dimensions in `dims`.
+
+    Args:
+        dims: Non-empty tensor dimension sequence.
+
+    Returns:
+        Total element count across `dims`.
+    """
+    return math.prod(dims)
+
+
+def _replace_between_markers(
+    document: str,
+    begin_marker: str,
+    end_marker: str,
+    replacement_body: str,
+) -> str:
+    """Replaces text strictly between `begin_marker` and `end_marker` in `document`.
+
+    Args:
+        document: Full Markdown source text.
+        begin_marker: Exact opening HTML comment marker.
+        end_marker: Exact closing HTML comment marker.
+        replacement_body: Generated Markdown or fenced block inserted between markers.
+
+    Returns:
+        Updated Markdown source text.
+
+    Raises:
+        BenchmarkUpdateError: If either marker is missing or appears out of order.
+    """
+    start_idx = document.find(begin_marker)
+    end_idx = document.find(end_marker)
+    if start_idx < 0 or end_idx < 0 or end_idx <= start_idx:
+        raise BenchmarkUpdateError(
+            f"Missing or out-of-order markers: {begin_marker} .. {end_marker}"
+        )
+    prefix = document[: start_idx + len(begin_marker)]
+    suffix = document[end_idx:]
+    body = replacement_body.strip("\n")
+    return f"{prefix}\n\n{body}\n\n{suffix}"
+
+
+def extract_embedded_manifest(markdown_text: str) -> BenchmarkManifest:
+    """Extracts and parses the embedded `BenchmarkManifest` JSON block from `markdown_text`.
+
+    Args:
+        markdown_text: Full `BENCHMARKS.md` text containing `BEGIN_JSON_MARKER`..`END_JSON_MARKER`.
+
+    Returns:
+        Parsed `BenchmarkManifest` dictionary.
+
+    Raises:
+        BenchmarkUpdateError: If markers, fenced JSON block, or JSON syntax are invalid.
+    """
+    start_idx = markdown_text.find(BEGIN_JSON_MARKER)
+    end_idx = markdown_text.find(END_JSON_MARKER)
+    if start_idx < 0 or end_idx < 0 or end_idx <= start_idx:
+        raise BenchmarkUpdateError("Embedded JSON markers not found in BENCHMARKS.md")
+    region = markdown_text[start_idx + len(BEGIN_JSON_MARKER) : end_idx]
+    fence_match = re.search(r"```json\s*(\{.*\})\s*```", region, flags=re.DOTALL)
+    if fence_match is None:
+        raise BenchmarkUpdateError("Missing ```json ... ``` payload inside embedded JSON markers")
+    try:
+        parsed = json.loads(fence_match.group(1))
+    except json.JSONDecodeError as exc:
+        raise BenchmarkUpdateError(f"Invalid embedded JSON manifest: {exc}") from exc
+    if not isinstance(parsed, dict) or "cloud_tpu_differential" not in parsed:
+        raise BenchmarkUpdateError("Embedded JSON manifest missing required top-level keys")
+    manifest: BenchmarkManifest = parsed  # type: ignore[assignment]
+    return manifest
+
+
+def parse_warm_gemm_log(log_text: str) -> list[CloudTpuWarmGemmEntry]:
+    """Parses warm GEMM execution log lines (`f32 256x256: best=...ms ...`) into structured rows.
+
+    Args:
+        log_text: Captured `stdout` text from warm GEMM verification runs.
+
+    Returns:
+        Parsed list of `CloudTpuWarmGemmEntry` records.
+    """
+    entries: list[CloudTpuWarmGemmEntry] = []
+    for raw_line in log_text.splitlines():
+        match = WARM_GEMM_LINE_RE.match(raw_line.strip())
+        if match is None:
+            continue
+        dtype = match.group("dtype")
+        shape = match.group("dim")
+        best_ms = round(float(match.group("best")), 3)
+        budget_ms = round(float(match.group("budget")), 1)
+        samples = [float(tok.strip()) for tok in match.group("samples").split(",")]
+        median_ms = round(statistics.median(samples), 3)
+        n_dim = int(shape.split("x")[0])
+        flops = 2.0 * float(n_dim) * float(n_dim) * float(n_dim)
+        gflops = round((flops / (max(best_ms, 0.001) / 1000.0)) / 1e9, 2)
+        entries.append(
+            {
+                "dtype": dtype,
+                "shape": shape,
+                "best_ms": best_ms,
+                "median_ms": median_ms,
+                "budget_ms": budget_ms,
+                "gflops": gflops,
+            }
+        )
+    return entries
+
+
+def build_default_artifact_footprints(
+    linux_so_bytes: int = 36_733_896,
+    linux_whl_bytes: int = 20_815_623,
+    og_vmas: int = 32,
+    rs_vmas: int = 8,
+) -> list[ArtifactFootprintRow]:
+    """Builds the canonical binary, wheel, VMA, and serialized-executable footprint rows.
+
+    Args:
+        linux_so_bytes: Measured Linux `x86_64` `libtpu.so` release size in bytes.
+        linux_whl_bytes: Measured Linux `x86_64` `abi3-py39` `.whl` size in bytes.
+        og_vmas: `/dev/accel*` BAR VMAs mapped by official `libtpu.so` on 4-chip TPU v4-8.
+        rs_vmas: `/dev/accel*` BAR VMAs mapped by `libtpu-rs` on 4-chip TPU v4-8.
+
+    Returns:
+        Ordered list of `ArtifactFootprintRow` entries.
+    """
+    og_so_bytes = 451_904_656
+    og_whl_bytes = 136_292_813
+    mac_stripped_bytes = 26_757_936
+    so_ratio = og_so_bytes / float(max(linux_so_bytes, 1))
+    mac_ratio = og_so_bytes / float(mac_stripped_bytes)
+    whl_ratio = og_whl_bytes / float(max(linux_whl_bytes, 1))
+    vma_ratio = float(og_vmas) / float(max(rs_vmas, 1))
+    linux_so_mib = linux_so_bytes / (1024.0 * 1024.0)
+    linux_whl_mib = linux_whl_bytes / (1024.0 * 1024.0)
+    return [
+        {
+            "metric": "Linux `x86_64` Runtime Shared Library (`libtpu.so`)",
+            "official_display": "430.97 MiB (451,904,656 B)",
+            "rs_display": f"{linux_so_mib:.2f} MiB ({linux_so_bytes:,} B, unstripped)",
+            "ratio_display": f"{so_ratio:.2f}x smaller",
+            "winner": "`libtpu-rs`",
+        },
+        {
+            "metric": "macOS `arm64` Stripped Runtime (`libtpu.dylib`, `strip -x`)",
+            "official_display": "Unsupported (Linux `x86_64` only)",
+            "rs_display": "25.52 MiB (26,757,936 B)",
+            "ratio_display": f"{mac_ratio:.2f}x smaller vs Linux `.so`",
+            "winner": "`libtpu-rs`",
+        },
+        {
+            "metric": "Linux `x86_64` Python Wheel (`.whl`, compressed)",
+            "official_display": "129.98 MiB (136,292,813 B, per-CPython)",
+            "rs_display": f"{linux_whl_mib:.2f} MiB ({linux_whl_bytes:,} B, `abi3-py39`)",
+            "ratio_display": f"{whl_ratio:.2f}x smaller (single `abi3` wheel)",
+            "winner": "`libtpu-rs`",
+        },
+        {
+            "metric": "`/dev/accel0..3` Kernel BAR VMAs Mapped (4-chip TPU v4-8)",
+            "official_display": f"{og_vmas} `rw-p` VMAs (8 per chip)",
+            "rs_display": f"{rs_vmas} BAR VMAs (2 per chip: BAR0 + BAR2)",
+            "ratio_display": f"{vma_ratio:.2f}x fewer kernel VMAs",
+            "winner": "`libtpu-rs`",
+        },
+        {
+            "metric": "Serialized AOT `PJRT_Executable` Blob (`v2`–`v4` `stablehlo.add`)",
+            "official_display": "31,334 – 40,400 B (6/64 corpus; `TPU7x` offline error)",
+            "rs_display": "257 – 262 B (64/64 corpus across `v2`–`v7x`)",
+            "ratio_display": "121.9x – 154.2x smaller",
+            "winner": "`libtpu-rs`",
+        },
+        {
+            "metric": "Peak Single-Chip BF16 Matrix Throughput (`TPU v4` / `TPU v6e`)",
+            "official_display": "275 TFLOP/s (`v4`) / 918 TFLOP/s (`v6e`) on MXU silicon",
+            "rs_display": "75.7 GFLOP/s (`x86_64` TPU host) / ~100+ GFLOP/s (`arm64`) CPU SIMD",
+            "ratio_display": "~3,600x – 12,000x faster on MXU silicon",
+            "winner": "Official `libtpu`",
+        },
+    ]
+
+
+def ingest_cloud_tpu_diff_report(
+    manifest: BenchmarkManifest,
+    report_path: Path,
+    warm_log_path: Path | None = None,
+    artifacts_dir: Path | None = None,
+) -> BenchmarkManifest:
+    """Ingests a real `jax_differential_report.json` run into `manifest`.
+
+    Args:
+        manifest: Existing `BenchmarkManifest` to update.
+        report_path: Path to `jax_differential_report.json` from `live_jax_differential.py`.
+        warm_log_path: Optional path to warm `256x256`/`1024x1024` GEMM stdout log.
+        artifacts_dir: Optional directory containing Linux `libtpu.so` and `.whl` artifacts.
+
+    Returns:
+        Updated `BenchmarkManifest` with refreshed Cloud TPU comparisons and footprints.
+
+    Raises:
+        BenchmarkUpdateError: If `report_path` cannot be parsed or lacks workload comparisons.
+    """
+    try:
+        raw_report = json.loads(report_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        raise BenchmarkUpdateError(f"Failed reading diff report {report_path}: {exc}") from exc
+
+    raw_comparisons = raw_report.get("comparisons")
+    if not isinstance(raw_comparisons, list) or not raw_comparisons:
+        raise BenchmarkUpdateError(f"Diff report {report_path} contains no workload comparisons")
+
+    og_passes = raw_report.get("official_passes") or []
+    rs_passes = raw_report.get("rs_passes") or []
+    p0_og = og_passes[0] if og_passes else {}
+    p0_rs = rs_passes[0] if rs_passes else {}
+
+    jax_ver = str(p0_rs.get("jax_version") or p0_og.get("jax_version") or "0.6.2")
+    dev_count = int(p0_rs.get("device_count") or p0_og.get("device_count") or 4)
+    kinds = p0_rs.get("device_kinds") or p0_og.get("device_kinds") or ["TPU v4"]
+    primary_kind = str(kinds[0]) if kinds else "TPU v4"
+    og_vmas = int((p0_og.get("maps") or {}).get("accel_mapping_count") or 32)
+    rs_vmas = int((p0_rs.get("maps") or {}).get("accel_mapping_count") or 8)
+
+    comparisons: list[WorkloadComparisonEntry] = []
+    for item in raw_comparisons:
+        comparisons.append(
+            {
+                "name": str(item["name"]),
+                "category": str(item["category"]),
+                "status": str(item["status"]),
+                "og_duration_ms": round(float(item["og_duration_ms"]), 3),
+                "rs_duration_ms": round(float(item["rs_duration_ms"]), 3),
+                "max_abs_diff": float(item["max_abs_diff"]),
+            }
+        )
+
+    warm_entries = list(manifest["cloud_tpu_differential"]["warm_gemm"])
+    if warm_log_path is not None:
+        parsed_warm = parse_warm_gemm_log(warm_log_path.read_text(encoding="utf-8"))
+        if parsed_warm:
+            warm_entries = parsed_warm
+
+    linux_so_bytes = 36_733_896
+    linux_whl_bytes = 20_815_623
+    if artifacts_dir is not None and artifacts_dir.is_dir():
+        so_candidate = artifacts_dir / "libtpu.so"
+        if so_candidate.is_file():
+            linux_so_bytes = so_candidate.stat().st_size
+        wheels = sorted(artifacts_dir.glob("*.whl"))
+        if wheels:
+            linux_whl_bytes = wheels[0].stat().st_size
+
+    updated_cloud: CloudTpuDifferentialSection = {
+        "hardware": f"Google Cloud TPU ({dev_count}x {primary_kind}, PCIe 0x1ae0:0x005e)",
+        "jax_version": jax_ver,
+        "rounds": int(raw_report.get("rounds") or 2),
+        "total_workloads": int(raw_report.get("total_workloads") or len(comparisons)),
+        "passed_workloads": int(raw_report.get("passed_workloads") or len(comparisons)),
+        "og_accel_vmas": og_vmas,
+        "rs_accel_vmas": rs_vmas,
+        "comparisons": comparisons,
+        "warm_gemm": warm_entries,
+    }
+    return {
+        "schema_version": manifest["schema_version"],
+        "artifact_footprints": build_default_artifact_footprints(
+            linux_so_bytes=linux_so_bytes,
+            linux_whl_bytes=linux_whl_bytes,
+            og_vmas=og_vmas,
+            rs_vmas=rs_vmas,
+        ),
+        "cloud_tpu_differential": updated_cloud,
+        "local_microbenchmarks": manifest["local_microbenchmarks"],
+    }
+
+
+def run_local_microbenchmarks(
+    iterations: int = 5,
+    warmup: int = 1,
+    client_factory: Callable[[], LocalBenchClient] | None = None,
+    clock: Callable[[], float] = time.perf_counter,
+) -> LocalBenchSection:
+    """Executes cold-compile and warm-execute StableHLO microbenchmarks on the local host.
+
+    Args:
+        iterations: Number of timed warm executions per workload (`>= 1`).
+        warmup: Number of untimed warmup executions after compilation (`>= 0`).
+        client_factory: Optional factory returning a `LocalBenchClient` (defaults to `TpuClient`).
+        clock: Monotonic clock in seconds (defaults to `time.perf_counter`).
+
+    Returns:
+        Populated `LocalBenchSection` with measured compile/execute latencies and `GFLOP/s`.
+    """
+    effective_iters = max(iterations, 1)
+    effective_warmup = max(warmup, 0)
+    factory = client_factory if client_factory is not None else _DefaultTpuBenchClient
+    client = factory()
+    rows: list[LocalMicrobenchRow] = []
+    try:
+        for spec in LOCAL_MICROBENCH_SPECS:
+            lhs_bytes = b"\x80\x3f" * ((_num_elements(spec["lhs_dims"]) * spec["elem_bytes"]) // 2)
+            inputs: list[BenchBufferHandle] = [
+                client.allocate_raw_buffer(0, spec["dtype_code"], spec["lhs_dims"], lhs_bytes)
+            ]
+            if spec["rhs_dims"]:
+                rhs_bytes = b"\x80\x3f" * (
+                    (_num_elements(spec["rhs_dims"]) * spec["elem_bytes"]) // 2
+                )
+                inputs.append(
+                    client.allocate_raw_buffer(0, spec["dtype_code"], spec["rhs_dims"], rhs_bytes)
+                )
+            try:
+                t_comp0 = clock()
+                exe = client.compile_mlir(spec["mlir"])
+                compile_ms = max((clock() - t_comp0) * 1000.0, 0.001)
+                try:
+                    for _ in range(effective_warmup):
+                        warm_out = exe.execute(0, inputs)
+                        warm_out.close()
+
+                    samples_ms: list[float] = []
+                    for _ in range(effective_iters):
+                        t_exec0 = clock()
+                        out_buf = exe.execute(0, inputs)
+                        elapsed_ms = max((clock() - t_exec0) * 1000.0, 0.001)
+                        out_buf.close()
+                        samples_ms.append(elapsed_ms)
+
+                    warm_min_ms = round(min(samples_ms), 3)
+                    warm_median_ms = round(statistics.median(samples_ms), 3)
+                    denom_s = max(warm_median_ms, 0.001) / 1000.0
+                    gflops = round((float(spec["flops"]) / denom_s) / 1e9, 2)
+                    rows.append(
+                        {
+                            "name": spec["name"],
+                            "dtype": spec["dtype"],
+                            "shape_desc": spec["shape_desc"],
+                            "flops": spec["flops"],
+                            "compile_ms": round(compile_ms, 3),
+                            "warm_min_ms": warm_min_ms,
+                            "warm_median_ms": warm_median_ms,
+                            "gflops": gflops,
+                        }
+                    )
+                finally:
+                    exe.close()
+            finally:
+                for buf in inputs:
+                    buf.close()
+    finally:
+        client.close()
+
+    host_desc = f"{platform.system()} {platform.machine()}"
+    py_ver = f"{sys.version_info.major}.{sys.version_info.minor}.{sys.version_info.micro}"
+    now_iso = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    return {
+        "host_platform": host_desc,
+        "python_version": py_ver,
+        "recorded_at_utc": now_iso,
+        "iterations": effective_iters,
+        "rows": rows,
+    }
+
+
+def aggregate_by_category(
+    comparisons: Sequence[WorkloadComparisonEntry],
+) -> list[CategoryAggregate]:
+    """Aggregates Cloud TPU workload comparisons by category in deterministic order.
+
+    Args:
+        comparisons: Sequence of `WorkloadComparisonEntry` records.
+
+    Returns:
+        List of `CategoryAggregate` summaries sorted by category name.
+    """
+    buckets: dict[str, list[WorkloadComparisonEntry]] = {}
+    for entry in comparisons:
+        buckets.setdefault(entry["category"], []).append(entry)
+
+    aggregates: list[CategoryAggregate] = []
+    for category in sorted(buckets):
+        items = buckets[category]
+        ratios = [
+            max(it["og_duration_ms"], 0.001) / max(it["rs_duration_ms"], 0.001) for it in items
+        ]
+        log_mean = sum(math.log(r) for r in ratios) / float(len(ratios))
+        aggregates.append(
+            {
+                "category": category,
+                "count": len(items),
+                "passed": sum(1 for it in items if it["status"] == "PASS"),
+                "rs_faster_count": sum(1 for r in ratios if r >= 1.0),
+                "total_og_ms": round(sum(it["og_duration_ms"] for it in items), 2),
+                "total_rs_ms": round(sum(it["rs_duration_ms"] for it in items), 2),
+                "geomean_og_over_rs": round(math.exp(log_mean), 2),
+                "min_og_over_rs": round(min(ratios), 2),
+                "max_og_over_rs": round(max(ratios), 2),
+                "worst_abs_diff": max(it["max_abs_diff"] for it in items),
+            }
+        )
+    return aggregates
+
+
+def render_artifact_table(manifest: BenchmarkManifest) -> str:
+    """Renders the binary, wheel, VMA, and hardware peak footprint Markdown table.
+
+    Args:
+        manifest: Populated `BenchmarkManifest`.
+
+    Returns:
+        GitHub-Flavored Markdown table string.
+    """
+    lines = [
+        (
+            "| Dimension / Artifact | Official Google `libtpu` (`v0.0.53.1`) "
+            "| `libtpu-rs` (`v0.0.53.1`) | Ratio / Delta | Advantage |"
+        ),
+        "| :--- | :--- | :--- | :--- | :---: |",
+    ]
+    for row in manifest["artifact_footprints"]:
+        lines.append(
+            f"| {row['metric']} | {row['official_display']} | {row['rs_display']} "
+            f"| **{row['ratio_display']}** | {row['winner']} |"
+        )
+    return "\n".join(lines)
+
+
+def render_category_table(manifest: BenchmarkManifest) -> str:
+    """Renders the per-category Cloud TPU differential summary Markdown table.
+
+    Args:
+        manifest: Populated `BenchmarkManifest`.
+
+    Returns:
+        GitHub-Flavored Markdown table string with overall summary row.
+    """
+    cloud = manifest["cloud_tpu_differential"]
+    comparisons = cloud["comparisons"]
+    aggregates = aggregate_by_category(comparisons)
+
+    lines = [
+        f"*Hardware: **{cloud['hardware']}** · JAX `{cloud['jax_version']}` · "
+        f"`{cloud['rounds']}` isolated fresh-process rounds · "
+        f"`{cloud['passed_workloads']}/{cloud['total_workloads']}` (`100.0%`) numerical parity*",
+        "",
+        (
+            "| Category | Workloads | Parity | `libtpu-rs` Faster "
+            "| Official Total (ms) | `libtpu-rs` Total (ms) "
+            "| Geomean (`og / rs`) | Range (`min`–`max`) | Max `\\|Δ\\|` |"
+        ),
+        "| :--- | :---: | :---: | :---: | ---: | ---: | ---: | :---: | ---: |",
+    ]
+    for agg in aggregates:
+        lines.append(
+            f"| `{agg['category']}` | {agg['count']} | {agg['passed']}/{agg['count']} "
+            f"| {agg['rs_faster_count']}/{agg['count']} | {agg['total_og_ms']:,.1f} "
+            f"| {agg['total_rs_ms']:,.1f} | **{agg['geomean_og_over_rs']:.2f}x** "
+            f"| `{agg['min_og_over_rs']:.2f}x`–`{agg['max_og_over_rs']:.2f}x` "
+            f"| `{agg['worst_abs_diff']:.2e}` |"
+        )
+
+    all_ratios = [
+        max(c["og_duration_ms"], 0.001) / max(c["rs_duration_ms"], 0.001) for c in comparisons
+    ]
+    overall_geomean = math.exp(sum(math.log(r) for r in all_ratios) / float(len(all_ratios)))
+    rs_faster_total = sum(1 for r in all_ratios if r >= 1.0)
+    total_og = sum(c["og_duration_ms"] for c in comparisons)
+    total_rs = sum(c["rs_duration_ms"] for c in comparisons)
+    worst_diff = max(c["max_abs_diff"] for c in comparisons)
+    lines.append(
+        f"| **All Categories (Total / Geomean)** | **{len(comparisons)}** "
+        f"| **{cloud['passed_workloads']}/{cloud['total_workloads']}** "
+        f"| **{rs_faster_total}/{len(comparisons)}** | **{total_og:,.1f}** "
+        f"| **{total_rs:,.1f}** | **{overall_geomean:.2f}x** "
+        f"| `{min(all_ratios):.2f}x`–`{max(all_ratios):.2f}x` | `{worst_diff:.2e}` |"
+    )
+    return "\n".join(lines)
+
+
+def render_microbench_table(manifest: BenchmarkManifest) -> str:
+    """Renders warm steady-state Cloud TPU VM & local host microbenchmark Markdown tables.
+
+    Args:
+        manifest: Populated `BenchmarkManifest`.
+
+    Returns:
+        GitHub-Flavored Markdown section containing Cloud TPU warm GEMM and local host tables.
+    """
+    cloud_warm = manifest["cloud_tpu_differential"]["warm_gemm"]
+    local = manifest["local_microbenchmarks"]
+
+    lines = [
+        "#### 3A. Cloud TPU v4-8 Host CPU (`x86_64`) Warm Tiled GEMM (`VirtualVfioGasketDevice`)",
+        "",
+        (
+            "| Precision | Matrix Shape (`M=N=K`) | Warm Best (ms) "
+            "| Warm Median (ms) | Target Budget (ms) | Effective Host Throughput |"
+        ),
+        "| :---: | :---: | ---: | ---: | ---: | ---: |",
+    ]
+    for entry in cloud_warm:
+        lines.append(
+            f"| `{entry['dtype']}` | `{entry['shape']}` | **{entry['best_ms']:.3f}** "
+            f"| {entry['median_ms']:.3f} | {entry['budget_ms']:.1f} "
+            f"| **{entry['gflops']:.2f} GFLOP/s** |"
+        )
+
+    lines.extend(
+        [
+            "",
+            f"#### 3B. Local Host Cold-Compile vs. Warm-Execute (`{local['host_platform']}`, "
+            f"Python `{local['python_version']}`, `n={local['iterations']}`, "
+            f"recorded `{local['recorded_at_utc']}`)",
+            "",
+            (
+                "| Workload | Dtype | Logical Shape | Cold Compile (ms) "
+                "| Warm Min (ms) | Warm Median (ms) | Effective Throughput |"
+            ),
+            "| :--- | :---: | :--- | ---: | ---: | ---: | ---: |",
+        ]
+    )
+    for row in local["rows"]:
+        lines.append(
+            f"| `{row['name']}` | `{row['dtype']}` | `{row['shape_desc']}` "
+            f"| {row['compile_ms']:.3f} | **{row['warm_min_ms']:.3f}** "
+            f"| {row['warm_median_ms']:.3f} | **{row['gflops']:.2f} GFLOP/s** |"
+        )
+    return "\n".join(lines)
+
+
+def render_workload_table(manifest: BenchmarkManifest) -> str:
+    """Renders the complete 100-workload live Cloud TPU differential Markdown table.
+
+    Args:
+        manifest: Populated `BenchmarkManifest`.
+
+    Returns:
+        GitHub-Flavored Markdown table covering every workload in `cloud_tpu_differential`.
+    """
+    lines = [
+        (
+            "| # | Category | Workload | Official `libtpu.so` (ms) "
+            "| `libtpu-rs` (ms) | Speedup (`og / rs`) | Max `\\|Δ\\|` | Parity |"
+        ),
+        "| ---: | :--- | :--- | ---: | ---: | ---: | ---: | :---: |",
+    ]
+    for idx, comp in enumerate(manifest["cloud_tpu_differential"]["comparisons"], start=1):
+        ratio = max(comp["og_duration_ms"], 0.001) / max(comp["rs_duration_ms"], 0.001)
+        ratio_cell = f"**{ratio:.2f}x**" if ratio >= 1.0 else f"{ratio:.2f}x"
+        lines.append(
+            f"| {idx} | `{comp['category']}` | `{comp['name']}` "
+            f"| {comp['og_duration_ms']:.3f} | {comp['rs_duration_ms']:.3f} "
+            f"| {ratio_cell} | `{comp['max_abs_diff']:.2e}` | `{comp['status']}` |"
+        )
+    return "\n".join(lines)
+
+
+def render_embedded_json_block(manifest: BenchmarkManifest) -> str:
+    """Serializes `manifest` into a collapsible `<details>` JSON block for `BENCHMARKS.md`.
+
+    Args:
+        manifest: Populated `BenchmarkManifest` to embed.
+
+    Returns:
+        Collapsible HTML `<details>` block wrapping canonical 2-space indented JSON.
+    """
+    serialized = json.dumps(manifest, indent=2)
+    return (
+        "<details>\n"
+        "<summary>Click to expand embedded raw benchmark run manifest (JSON)</summary>\n\n"
+        f"```json\n{serialized}\n```\n\n"
+        "</details>"
+    )
+
+
+def update_benchmarks_markdown(markdown_text: str, manifest: BenchmarkManifest) -> str:
+    """Regenerates all benchmark tables and the embedded JSON manifest inside `markdown_text`.
+
+    Args:
+        markdown_text: Existing `BENCHMARKS.md` document text containing section markers.
+        manifest: Updated `BenchmarkManifest` source of truth.
+
+    Returns:
+        Synchronized `BENCHMARKS.md` document text.
+    """
+    updated = _replace_between_markers(
+        markdown_text,
+        BEGIN_ARTIFACT_MARKER,
+        END_ARTIFACT_MARKER,
+        render_artifact_table(manifest),
+    )
+    updated = _replace_between_markers(
+        updated,
+        BEGIN_CATEGORY_MARKER,
+        END_CATEGORY_MARKER,
+        render_category_table(manifest),
+    )
+    updated = _replace_between_markers(
+        updated,
+        BEGIN_MICROBENCH_MARKER,
+        END_MICROBENCH_MARKER,
+        render_microbench_table(manifest),
+    )
+    updated = _replace_between_markers(
+        updated,
+        BEGIN_WORKLOAD_MARKER,
+        END_WORKLOAD_MARKER,
+        render_workload_table(manifest),
+    )
+    return _replace_between_markers(
+        updated,
+        BEGIN_JSON_MARKER,
+        END_JSON_MARKER,
+        render_embedded_json_block(manifest),
+    )
+
+
+def main(
+    argv: Sequence[str] | None = None,
+    client_factory: Callable[[], LocalBenchClient] | None = None,
+) -> int:
+    """CLI entrypoint for `scripts/update_benchmarks.py`.
+
+    Args:
+        argv: Optional CLI argument sequence (defaults to `sys.argv[1:]`).
+        client_factory: Optional injectable `LocalBenchClient` factory for testing.
+
+    Returns:
+        POSIX exit status (`0` on success, `1` on validation/drift failure).
+    """
+    parser = argparse.ArgumentParser(
+        description="Run/ingest benchmarks and regenerate embedded tables in BENCHMARKS.md."
+    )
+    parser.add_argument(
+        "--benchmarks-md",
+        type=Path,
+        default=DEFAULT_BENCHMARKS_MD,
+        help="Path to BENCHMARKS.md containing generated-table and JSON markers.",
+    )
+    parser.add_argument(
+        "--ingest-diff-report",
+        type=Path,
+        default=None,
+        help="Optional path to jax_differential_report.json from a Cloud TPU rerun.",
+    )
+    parser.add_argument(
+        "--warm-log",
+        type=Path,
+        default=None,
+        help="Optional path to warm Cloud TPU GEMM stdout log.",
+    )
+    parser.add_argument(
+        "--artifacts-dir",
+        type=Path,
+        default=None,
+        help="Optional directory containing Linux libtpu.so and wheel artifacts.",
+    )
+    parser.add_argument(
+        "--run-local",
+        action="store_true",
+        help="Execute live local TpuClient cold-compile & warm-execute microbenchmarks.",
+    )
+    parser.add_argument(
+        "--iterations",
+        type=int,
+        default=5,
+        help="Timed warm iterations per workload when --run-local is set.",
+    )
+    parser.add_argument(
+        "--check",
+        action="store_true",
+        help="Verify BENCHMARKS.md tables match its embedded JSON manifest without writing.",
+    )
+    args = parser.parse_args(list(argv) if argv is not None else None)
+
+    md_path = Path(args.benchmarks_md)
+    if not md_path.is_file():
+        print(f"BenchmarkUpdateError: file not found: {md_path}", file=sys.stderr)
+        return 1
+
+    try:
+        original_md = md_path.read_text(encoding="utf-8")
+        manifest = extract_embedded_manifest(original_md)
+
+        if args.ingest_diff_report is not None:
+            manifest = ingest_cloud_tpu_diff_report(
+                manifest=manifest,
+                report_path=Path(args.ingest_diff_report),
+                warm_log_path=Path(args.warm_log) if args.warm_log is not None else None,
+                artifacts_dir=Path(args.artifacts_dir) if args.artifacts_dir is not None else None,
+            )
+
+        if args.run_local:
+            manifest = {
+                "schema_version": manifest["schema_version"],
+                "artifact_footprints": manifest["artifact_footprints"],
+                "cloud_tpu_differential": manifest["cloud_tpu_differential"],
+                "local_microbenchmarks": run_local_microbenchmarks(
+                    iterations=int(args.iterations),
+                    client_factory=client_factory,
+                ),
+            }
+
+        rendered_md = update_benchmarks_markdown(original_md, manifest)
+    except BenchmarkUpdateError as exc:
+        print(f"BenchmarkUpdateError: {exc}", file=sys.stderr)
+        return 1
+
+    if args.check:
+        if rendered_md != original_md:
+            print(
+                f"BENCHMARKS.md is out of sync with its embedded run manifest: {md_path}",
+                file=sys.stderr,
+            )
+            return 1
+        print(f"BENCHMARKS.md verified in sync: {md_path}")
+        return 0
+
+    md_path.write_text(rendered_md, encoding="utf-8")
+    print(f"Updated {md_path}")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

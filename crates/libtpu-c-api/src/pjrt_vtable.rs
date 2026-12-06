@@ -339,13 +339,10 @@ mod tests {
         let tup = abi_version_tuple();
         assert_eq!(tup.0, 0);
         assert_eq!(tup.1, 117);
-        assert_eq!(
-            crate::pjrt_types::select_min_struct_size(None, 120, 96),
-            120
-        );
+        assert_eq!(crate::pjrt_types::select_min_struct_size(None, 120, 96), 96);
         assert_eq!(
             crate::pjrt_types::select_min_struct_size(Some("bad"), 120, 96),
-            120
+            96
         );
         assert_eq!(
             crate::pjrt_types::select_min_struct_size(Some("117"), 120, 96),

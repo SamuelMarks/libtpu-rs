@@ -1492,6 +1492,7 @@ fn lower_mlir_functions_and_ops(ast: &AstModule) -> ParsedHloModule {
         .map(|f| (f.name.as_str(), f))
         .collect();
 
+    let has_explicit_entry = entry_func.is_some();
     if let Some(func) = entry_func {
         for arg in &func.arguments {
             let sh = arg.ty.to_shape().unwrap_or_else(default_f32_vec4_shape);
@@ -1540,6 +1541,7 @@ fn lower_mlir_functions_and_ops(ast: &AstModule) -> ParsedHloModule {
     }
 
     finalize_lowered_module(
+        has_explicit_entry,
         primary_op,
         parameter_shapes,
         output_shapes,
@@ -2026,13 +2028,35 @@ fn lower_single_mlir_operation(
             .unwrap_or_else(default_f32_vec4_shape)
     };
 
-    let attrs = build_instruction_attrs_from_ast(op, &in_shapes, &out_shape);
+    let mut attrs = build_instruction_attrs_from_ast(op, &in_shapes, &out_shape);
+    if opcode == TpuOpCode::ReduceMax {
+        attrs.reduce_op_kind = crate::types::CollectiveReductionOp::Max;
+    } else if opcode == TpuOpCode::ReduceMin {
+        attrs.reduce_op_kind = crate::types::CollectiveReductionOp::Min;
+    }
+    if let Some(r_kind) = super::parser::extract_region_reduction_kind(&op.regions) {
+        attrs.reduce_op_kind = r_kind;
+    }
+    if opcode == TpuOpCode::Scatter && !op.regions.is_empty() {
+        attrs.scatter_overwrite = super::parser::region_is_scatter_overwrite(&op.regions);
+    }
     let total_results = op
         .results
         .iter()
         .map(|r| r.count.max(1))
         .sum::<usize>()
         .max(1);
+    if total_results > 1 {
+        for r_idx in 1..total_results {
+            let extra_sh = op
+                .signature
+                .results
+                .get(r_idx)
+                .and_then(MlirType::to_shape)
+                .unwrap_or_else(|| out_shape.clone());
+            attrs.extra_output_shapes.push(extra_sh);
+        }
+    }
 
     let first_out_slot = *next_slot;
     let pc = u32::try_from(bundles.len()).unwrap_or(0);
@@ -2219,7 +2243,10 @@ fn build_instruction_attrs_from_ast(
         attrs.conv_kernel_spatial_dims = attr_usize_vec(&op.attributes, "kernel_spatial_dims");
         attrs.conv_output_spatial_dims = attr_usize_vec(&op.attributes, "output_spatial_dims");
     }
-    let pflat = attr_usize_vec(&op.attributes, "padding_flat");
+    let mut pflat = attr_usize_vec(&op.attributes, "padding_flat");
+    if pflat.is_empty() {
+        pflat = attr_usize_vec(&op.attributes, "padding");
+    }
     if pflat.len() >= 2 && attrs.pad_edge_low.is_empty() {
         for pair in pflat.chunks_exact(2) {
             attrs.pad_edge_low.push(pair.first().copied().unwrap_or(0));
@@ -2611,7 +2638,9 @@ fn lower_hlo_computations(ast: &AstModule) -> ParsedHloModule {
         }
     }
 
+    let has_explicit_entry = ast.hlo_computations.iter().any(|c| c.is_entry);
     finalize_lowered_module(
+        has_explicit_entry,
         primary_op,
         parameter_shapes,
         output_shapes,
@@ -2625,6 +2654,7 @@ fn lower_hlo_computations(ast: &AstModule) -> ParsedHloModule {
 ///
 /// # Arguments
 ///
+/// * `has_explicit_entry` - Whether an explicit `func.func` or `ENTRY` computation was lowered.
 /// * `primary_op` - Primary [`TpuOpCode`] resolved for the module.
 /// * `parameter_shapes` - Input parameter [`Shape`] list.
 /// * `output_shapes` - Output result [`Shape`] list.
@@ -2632,6 +2662,7 @@ fn lower_hlo_computations(ast: &AstModule) -> ParsedHloModule {
 /// * `bundles` - Lowered [`TpuInstructionBundle`] sequence.
 /// * `output_slots` - Output register slot indices.
 fn finalize_lowered_module(
+    has_explicit_entry: bool,
     primary_op: TpuOpCode,
     mut parameter_shapes: Vec<Shape>,
     mut output_shapes: Vec<Shape>,
@@ -2639,7 +2670,7 @@ fn finalize_lowered_module(
     mut bundles: Vec<TpuInstructionBundle>,
     mut output_slots: Vec<usize>,
 ) -> ParsedHloModule {
-    if parameter_shapes.is_empty() {
+    if !has_explicit_entry {
         let default_shape = default_f32_vec4_shape();
         for _ in 0..primary_op.arity().max(1) {
             parameter_shapes.push(default_shape.clone());

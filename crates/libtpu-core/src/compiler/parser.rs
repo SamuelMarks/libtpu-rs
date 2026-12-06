@@ -516,7 +516,7 @@ pub fn classify_ast_operation(
         | (DialectKind::TpuMosaic, "memref_slice")
         | (DialectKind::Vector, "extract")
         | (DialectKind::MemRef, "subview") => return AstOpKind::HardwareOp(TpuOpCode::Slice),
-        (DialectKind::Chlo, "top_k") => return AstOpKind::HardwareOp(TpuOpCode::TopK),
+        (DialectKind::Chlo, "top_k" | "topk") => return AstOpKind::HardwareOp(TpuOpCode::TopK),
         (DialectKind::Chlo, "erf") => return AstOpKind::HardwareOp(TpuOpCode::Erf),
         (DialectKind::Chlo, "tan") => return AstOpKind::HardwareOp(TpuOpCode::Tan),
         (DialectKind::Chlo, "ragged_dot")
@@ -660,9 +660,9 @@ pub fn classify_ast_operation(
             let resolved = resolve_reduction_region_opcode(regions, TpuOpCode::ReduceSumF32);
             AstOpKind::HardwareOp(resolved)
         }
-        "all_reduce" | "all-reduce" | "cross-replica-sum" => AstOpKind::HardwareOp(
-            resolve_reduction_region_opcode(regions, TpuOpCode::AllReduceSumF32),
-        ),
+        "all_reduce" | "all-reduce" | "cross-replica-sum" => {
+            AstOpKind::HardwareOp(TpuOpCode::AllReduceSumF32)
+        }
         "reduce_scatter" | "reduce-scatter" => AstOpKind::HardwareOp(TpuOpCode::ReduceScatter),
         "while" => AstOpKind::While,
         "if" | "case" | "conditional" => AstOpKind::Conditional,
@@ -857,7 +857,52 @@ fn resolve_compare_opcode(attrs: &BTreeMap<String, MlirAttribute>) -> TpuOpCode 
     }
 }
 
-/// Inspects the nested combiner region of a `reduce` or `all_reduce` operation to determine the hardware reduction opcode.
+/// Inspects the nested combiner region of a `reduce`, `all_reduce`, `reduce_window`, or `scatter`
+/// operation to determine its [`crate::types::CollectiveReductionOp`].
+///
+/// # Arguments
+///
+/// * `regions` - Nested regions attached to the operation.
+#[must_use]
+pub fn extract_region_reduction_kind(
+    regions: &[AstRegion],
+) -> Option<crate::types::CollectiveReductionOp> {
+    for region in regions {
+        for block in &region.blocks {
+            for op in &block.operations {
+                match op.mnemonic.as_str() {
+                    "maximum" | "max" | "max_f32" | "maxsi" | "maxnumf" => {
+                        return Some(crate::types::CollectiveReductionOp::Max);
+                    }
+                    "minimum" | "min" | "min_f32" | "minsi" | "minnumf" => {
+                        return Some(crate::types::CollectiveReductionOp::Min);
+                    }
+                    "multiply" | "mul" | "mul_f32" | "muli" | "mulf" | "and" | "andi" => {
+                        return Some(crate::types::CollectiveReductionOp::Product);
+                    }
+                    "add" | "add_f32" | "addi" | "addf" | "or" | "ori" | "xor" => {
+                        return Some(crate::types::CollectiveReductionOp::Sum);
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Returns `true` when `scatter`'s nested region returns the update operand directly without
+/// combining (`add`/`mul`/`max`/`min`).
+///
+/// # Arguments
+///
+/// * `regions` - Nested regions attached to the `scatter` operation.
+#[must_use]
+pub fn region_is_scatter_overwrite(regions: &[AstRegion]) -> bool {
+    !regions.is_empty() && extract_region_reduction_kind(regions).is_none()
+}
+
+/// Inspects the nested combiner region of a `reduce` operation to determine the hardware reduction opcode.
 ///
 /// # Arguments
 ///
@@ -868,6 +913,15 @@ pub fn resolve_reduction_region_opcode(regions: &[AstRegion], default_op: TpuOpC
     for region in regions {
         for block in &region.blocks {
             for op in &block.operations {
+                if matches!(op.mnemonic.as_str(), "select" | "compare") {
+                    return default_op;
+                }
+            }
+        }
+    }
+    for region in regions {
+        for block in &region.blocks {
+            for op in &block.operations {
                 match op.mnemonic.as_str() {
                     "maximum" | "max" | "max_f32" | "maxsi" | "maxnumf" => {
                         return TpuOpCode::ReduceMax;
@@ -875,7 +929,9 @@ pub fn resolve_reduction_region_opcode(regions: &[AstRegion], default_op: TpuOpC
                     "minimum" | "min" | "min_f32" | "minsi" | "minnumf" => {
                         return TpuOpCode::ReduceMin;
                     }
-                    "add" | "addi" | "addf" => return default_op,
+                    "add" | "addi" | "addf" | "multiply" | "mul" | "mulf" | "muli" => {
+                        return default_op;
+                    }
                     "and" | "andi" => return TpuOpCode::And,
                     "or" | "ori" => return TpuOpCode::Or,
                     _ => {}
@@ -1282,15 +1338,17 @@ impl<'a> MlirModuleParser<'a> {
         if matches!(self.cursor.peek_token(), Some(HloToken::SsaValue(_))) {
             let saved = self.cursor.position();
             let mut parsed_lhs = Vec::new();
-            while let Some((ssa_name, _)) = self.cursor.consume_ssa_spanned() {
-                let count = if self.cursor.consume_punct(':') {
-                    self.cursor
+            while let Some((raw_ssa, _)) = self.cursor.consume_ssa_spanned() {
+                let (ssa_name, count) = if self.cursor.consume_punct(':') {
+                    let c = self
+                        .cursor
                         .consume_number_str()
                         .and_then(|s| s.parse::<usize>().ok())
                         .unwrap_or(1)
-                        .max(1)
+                        .max(1);
+                    (raw_ssa, c)
                 } else {
-                    1_usize
+                    (raw_ssa, 1_usize)
                 };
                 parsed_lhs.push(AstOpResult {
                     name: ssa_name,
@@ -1573,8 +1631,8 @@ impl<'a> MlirModuleParser<'a> {
                 }
             }
         }
-        // Check dialect-qualified operation (`func.return`, `tpu.wait_dma`, `cf.br`, etc.) or `return`
-        if let Some(HloToken::Ident(id)) = self.cursor.peek_token()
+        // Check dialect-qualified operation (`func.return`, `"stablehlo.all_reduce"`, etc.) or `return`
+        if let Some(HloToken::Ident(id) | HloToken::StringLiteral(id)) = self.cursor.peek_token()
             && (id.contains('.') || id == "return")
         {
             return true;

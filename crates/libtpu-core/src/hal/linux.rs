@@ -26,15 +26,15 @@ use super::{
     BAR0_CSR_TENSORCORE_PC, BAR0_CSR_TENSORCORE_RUN_CONTROL, BAR0_CSR_TENSORCORE_STATUS,
     BAR0_CSR_THERMAL_MILLICELSIUS, ChipRegisterMap, DeviceMemoryStats, DeviceSpec,
     EmulatedKernelDriverBackend, GASKET_IOCTL_CLEAR_EVENTFD, GASKET_IOCTL_MAP_BUFFER,
-    GASKET_IOCTL_NUMBER_PAGE_TABLES, GASKET_IOCTL_PARTITION_PAGE_TABLE, GASKET_IOCTL_RESET,
-    GASKET_IOCTL_SET_EVENTFD, GASKET_IOCTL_UNMAP_BUFFER, GasketInterruptEventFd,
-    GasketPageTableIoctl, HbmDmaRingDescriptor, IoctlPayload, KernelDriverMode,
-    PosixKernelDriverBackend, SimulatedTpuHal, SyscallProvider, TensorCoreStatusFlags,
-    TopologySpec, TpuHal, VFIO_CHECK_EXTENSION, VFIO_DEVICE_GET_INFO, VFIO_DEVICE_GET_IRQ_INFO,
-    VFIO_DEVICE_GET_REGION_INFO, VFIO_DEVICE_SET_IRQS_IOCTL, VFIO_GET_API_VERSION,
-    VFIO_GROUP_GET_DEVICE_FD, VFIO_GROUP_GET_STATUS, VFIO_GROUP_SET_CONTAINER,
-    VFIO_IOMMU_MAP_DMA_IOCTL, VFIO_IOMMU_UNMAP_DMA_IOCTL, VFIO_SET_IOMMU, VfioDmaMapIoctl,
-    VfioDmaUnmapIoctl, VfioIrqSetIoctl,
+    GASKET_IOCTL_NUMBER_PAGE_TABLES, GASKET_IOCTL_PAGE_TABLE_SIZE,
+    GASKET_IOCTL_PARTITION_PAGE_TABLE, GASKET_IOCTL_RESET, GASKET_IOCTL_SET_EVENTFD,
+    GASKET_IOCTL_UNMAP_BUFFER, GasketInterruptEventFd, GasketPageTableIoctl, HbmDmaRingDescriptor,
+    IoctlPayload, KernelDriverMode, PosixKernelDriverBackend, SimulatedTpuHal, SyscallProvider,
+    TensorCoreStatusFlags, TopologySpec, TpuHal, VFIO_CHECK_EXTENSION, VFIO_DEVICE_GET_INFO,
+    VFIO_DEVICE_GET_IRQ_INFO, VFIO_DEVICE_GET_REGION_INFO, VFIO_DEVICE_SET_IRQS_IOCTL,
+    VFIO_GET_API_VERSION, VFIO_GROUP_GET_DEVICE_FD, VFIO_GROUP_GET_STATUS,
+    VFIO_GROUP_SET_CONTAINER, VFIO_IOMMU_MAP_DMA_IOCTL, VFIO_IOMMU_UNMAP_DMA_IOCTL, VFIO_SET_IOMMU,
+    VfioDmaMapIoctl, VfioDmaUnmapIoctl, VfioIrqSetIoctl,
 };
 use crate::compiler::sparsecore::{
     SparseCoreOp, SparseCoreSubcoreKind, SparseCoreV2Codec, SparseCoreV2Instruction,
@@ -344,6 +344,60 @@ fn set_fd_nonblocking(fd: i32) {
 #[cfg(not(unix))]
 const fn set_fd_nonblocking(_fd: i32) {}
 
+/// Per-chip physical kernel device handle (`PhysicalChipHandle`) owned by [`LinuxDeviceHal`]
+/// across multi-chip `/dev/accel0..N-1` or `/dev/vfio/*` topologies.
+#[derive(Debug)]
+pub struct PhysicalChipHandle {
+    /// Primary logical [`DeviceId`] bound to this physical chip.
+    pub device_id: DeviceId,
+    /// Open OS kernel file descriptor (`FileDescriptor`).
+    pub fd: crate::types::FileDescriptor,
+    /// Kernel driver mode (`Gasket` or `Vfio`).
+    pub mode: KernelDriverMode,
+    /// Optional `mmap`-backed BAR0 CSR aperture (`MappedBarAperture`).
+    pub bar0_aperture: Option<super::MappedBarAperture>,
+    /// Optional `mmap`-backed BAR2 HBM/DeepSea CSR aperture (`MappedBarAperture`).
+    pub bar2_aperture: Option<super::MappedBarAperture>,
+    /// Physical BAR0 base address parsed from `/sys/bus/pci/devices/<bdf>/resource`.
+    pub bar0_phys_addr: u64,
+    /// Physical BAR2 base address parsed from `/sys/bus/pci/devices/<bdf>/resource`.
+    pub bar2_phys_addr: u64,
+    /// Claimed POSIX device path (`/dev/accel*` or `/dev/vfio/*`).
+    pub claimed_path: String,
+}
+
+/// `BAR2` aperture mapping state observed by [`LinuxDeviceHal::probe_physical_hardware_readiness`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Bar2ApertureStatus {
+    /// `BAR2` is not currently mapped.
+    Unmapped,
+    /// `BAR2` is mapped read-only or smaller than the `TensorCore` CSR window.
+    MappedReadOnly,
+    /// `BAR2` is mapped writable (`PROT_WRITE`) and covers the `TensorCore` CSR window.
+    MappedWritable,
+}
+
+/// Diagnostic readiness snapshot returned by [`LinuxDeviceHal::probe_physical_hardware_readiness`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HardwareReadinessReport {
+    /// Target logical [`DeviceId`].
+    pub device_id: DeviceId,
+    /// Whether a per-chip physical handle is bound for `device_id`.
+    pub has_chip_handle: bool,
+    /// Whether BAR0 CSR aperture is mapped.
+    pub bar0_mapped: bool,
+    /// Observed `BAR2` aperture state (`Unmapped`, `MappedReadOnly`, or `MappedWritable`).
+    pub bar2_status: Bar2ApertureStatus,
+    /// Sampled `tc0_run_status_csr` register value.
+    pub tc0_run_status: u64,
+    /// Sampled `tc0_pc_csr` register value.
+    pub tc0_pc: u64,
+    /// Sampled `tc0_vwait_sync_flag_state_csr` register value.
+    pub tc0_vwait_sync: u64,
+    /// `true` when the `TensorCore` firmware sequencer reports an active/ready handshake.
+    pub sequencer_ready: bool,
+}
+
 /// Non-simulated Linux `Gasket` (`0xDC`) / `VFIO` (`0x3B`) Hardware Driver HAL (`LinuxDeviceHal`).
 ///
 /// Owns per-device [`BuddySlabHbmAllocator`] physical HBM allocators, [`HugepageStagingPool`]
@@ -366,6 +420,12 @@ pub struct LinuxDeviceHal {
     pub bar0_aperture: parking_lot::Mutex<Option<super::MappedBarAperture>>,
     /// Optional real `mmap`-backed BAR2 HBM/VMEM [`super::MappedBarAperture`].
     pub bar2_aperture: parking_lot::Mutex<Option<super::MappedBarAperture>>,
+    /// Per-device physical chip handles (`(DeviceId, fd, mode, BAR0, BAR2, claimed_path)`).
+    pub chip_handles: parking_lot::Mutex<BTreeMap<DeviceId, PhysicalChipHandle>>,
+    /// Whether gated opt-in physical ASIC `TensorCore`/DMA submission (`--xla_tpu_hw_dispatch=true`) is enabled.
+    pub hw_dispatch_enabled: bool,
+    /// Timeout budget in milliseconds for gated physical ASIC `TensorCore` completion polling.
+    pub hw_dispatch_timeout_ms: u64,
     /// Per-device power-of-two buddy + slab physical HBM allocators (`BuddySlabHbmAllocator`).
     pub buddy_allocators: parking_lot::Mutex<BTreeMap<DeviceId, BuddySlabHbmAllocator>>,
     /// Host `MAP_HUGETLB` / page-aligned pinned DMA staging buffer pool (`HugepageStagingPool`).
@@ -388,6 +448,10 @@ pub struct LinuxDeviceHal {
     pub next_completion_seq: AtomicU32,
     /// Optional non-blocking OS `(read_fd, write_fd)` `eventfd`/pipe pair bound to MSI-X vector `0`.
     pub os_eventfd_pair: Option<(EventFdHandle, EventFdHandle)>,
+    /// Tracks whether `self.device_fd` has already been closed via [`Self::close`].
+    device_closed: std::sync::atomic::AtomicBool,
+    /// Optional real POSIX `/dev/accel*` or `/dev/vfio/*` path claimed in [`CLAIMED_POSIX_DEVICE_NODES`].
+    pub(super) claimed_posix_path: Option<String>,
     /// Unique HAL instance tag preventing cross-HAL address collisions in [`crate::runtime_state::SharedTpuRuntimeState`].
     hal_instance_id: u64,
     /// Process-wide [`crate::runtime_state::SharedTpuRuntimeState`] receiving live HBM, DMA, and execution telemetry.
@@ -397,6 +461,39 @@ pub struct LinuxDeviceHal {
 /// Monotonic counter assigning a unique namespace tag to each [`LinuxDeviceHal`] instance.
 static NEXT_LINUX_HAL_INSTANCE_ID: std::sync::atomic::AtomicU64 =
     std::sync::atomic::AtomicU64::new(0x0001_0000);
+
+/// Process-wide set of currently claimed physical `/dev/accel*` and `/dev/vfio/*` device paths,
+/// preventing concurrent [`LinuxDeviceHal`] instances within the same process (`tgid`) from
+/// colliding on the same hardware Gasket page table.
+static CLAIMED_POSIX_DEVICE_NODES: std::sync::OnceLock<
+    parking_lot::Mutex<std::collections::BTreeSet<String>>,
+> = std::sync::OnceLock::new();
+
+/// Returns the process-wide registry of claimed POSIX device node paths.
+fn claimed_posix_device_nodes() -> &'static parking_lot::Mutex<std::collections::BTreeSet<String>> {
+    CLAIMED_POSIX_DEVICE_NODES
+        .get_or_init(|| parking_lot::Mutex::new(std::collections::BTreeSet::new()))
+}
+
+/// Atomically claims `path` if not already held in-process, returning `true` on success.
+///
+/// # Arguments
+///
+/// * `path` - Filesystem path to `/dev/accel*` or `/dev/vfio/*`.
+pub(super) fn try_claim_posix_device_node(path: &str) -> bool {
+    claimed_posix_device_nodes()
+        .lock()
+        .insert(String::from(path))
+}
+
+/// Releases a previously claimed physical device node `path`.
+///
+/// # Arguments
+///
+/// * `path` - Filesystem path previously claimed via [`try_claim_posix_device_node`].
+pub(super) fn release_claimed_posix_device_node(path: &str) {
+    claimed_posix_device_nodes().lock().remove(path);
+}
 
 impl Drop for LinuxDeviceHal {
     fn drop(&mut self) {
@@ -410,9 +507,9 @@ impl Drop for LinuxDeviceHal {
             self.runtime_state
                 .record_hbm_dealloc(dev_id, DeviceAddress(addr.0 ^ tag), block_bytes);
         }
+        let _ = self.close();
         if let Some((read_fd, write_fd)) = self.os_eventfd_pair.take() {
-            let posix = PosixKernelDriverBackend::new();
-            let _ = posix.close_eventfd_pair(read_fd, write_fd);
+            let _ = PosixKernelDriverBackend::new().close_eventfd_pair(read_fd, write_fd);
         }
     }
 }
@@ -502,7 +599,10 @@ impl LinuxDeviceHal {
 
         TopologySpec {
             platform_name: String::from("tpu"),
-            platform_version: format!("libtpu-rs {} ({generation})", crate::LIBTPU_PYPI_VERSION),
+            platform_version: format!(
+                "PJRT C API\nlibtpu-rs {} ({generation})\nBuilt on Dec 05 2026 00:00:00 (1796428800) cl/700000053",
+                crate::LIBTPU_PYPI_VERSION
+            ),
             generation,
             chip_bounds,
             host_bounds: config.host_bounds,
@@ -618,6 +718,9 @@ impl LinuxDeviceHal {
             mmio,
             bar0_aperture: parking_lot::Mutex::new(None),
             bar2_aperture: parking_lot::Mutex::new(None),
+            chip_handles: parking_lot::Mutex::new(BTreeMap::new()),
+            hw_dispatch_enabled: config.hw_dispatch_enabled(),
+            hw_dispatch_timeout_ms: config.hw_dispatch_timeout_ms(),
             buddy_allocators: parking_lot::Mutex::new(buddy),
             hugepage_pool: parking_lot::Mutex::new(HugepageStagingPool::new()),
             dmabuf_registry: parking_lot::Mutex::new(DmaBufPeerRegistry::new()),
@@ -629,6 +732,8 @@ impl LinuxDeviceHal {
             completion_reactor: Arc::new(MsiXInterruptReactor::new()),
             next_completion_seq: AtomicU32::new(1),
             os_eventfd_pair: None,
+            device_closed: std::sync::atomic::AtomicBool::new(false),
+            claimed_posix_path: None,
             hal_instance_id: NEXT_LINUX_HAL_INSTANCE_ID.fetch_add(1, Ordering::Relaxed),
             runtime_state,
         }
@@ -660,11 +765,30 @@ impl LinuxDeviceHal {
         syscalls: S,
         config: &TpuInitConfig,
     ) -> LibTpuResult<Self> {
+        Self::open_dyn(mode, Arc::new(syscalls), config)
+    }
+
+    /// Non-generic core implementation backing [`Self::open`].
+    ///
+    /// # Arguments
+    ///
+    /// * `mode` - Kernel driver mode (`Gasket` vs `Vfio`).
+    /// * `syscalls` - Shared dynamic [`SyscallProvider`] implementation.
+    /// * `config` - TPU initialization configuration.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LibTpuError`] if `open_device` or initial page-table `ioctl` fails.
+    pub fn open_dyn(
+        mode: KernelDriverMode,
+        syscalls: Arc<dyn SyscallProvider>,
+        config: &TpuInitConfig,
+    ) -> LibTpuResult<Self> {
         let path = match mode {
             KernelDriverMode::Gasket => "/dev/accel0",
             KernelDriverMode::Vfio => "/dev/vfio/vfio",
         };
-        Self::open_with_path_dyn(mode, path, Arc::new(syscalls), config)
+        Self::open_with_path_dyn(mode, path, syscalls, config)
     }
 
     /// Opens a specific Linux TPU device node `path`, initializes Gasket/VFIO page tables,
@@ -709,17 +833,41 @@ impl LinuxDeviceHal {
         config: &TpuInitConfig,
     ) -> LibTpuResult<Self> {
         let fd = syscalls.open_device(path)?;
-        if mode == KernelDriverMode::Gasket {
-            syscalls.ioctl_device(
-                fd,
-                GASKET_IOCTL_NUMBER_PAGE_TABLES,
-                size_of::<GasketPageTableIoctl>(),
-            )?;
-            syscalls.ioctl_device(
-                fd,
-                GASKET_IOCTL_PARTITION_PAGE_TABLE,
-                size_of::<GasketPageTableIoctl>(),
-            )?;
+        let init_res: LibTpuResult<()> = if mode == KernelDriverMode::Gasket {
+            if syscalls.is_real_posix_kernel_driver() {
+                let mut num_pts = 0_u64;
+                syscalls
+                    .ioctl_pod(fd, GASKET_IOCTL_NUMBER_PAGE_TABLES, &mut num_pts)
+                    .and_then(|_| {
+                        let mut pt_sz = GasketPageTableIoctl {
+                            page_table_index: 0,
+                            size: 0,
+                            host_address: 0,
+                            device_address: 0,
+                        };
+                        syscalls
+                            .ioctl_pod(fd, GASKET_IOCTL_PAGE_TABLE_SIZE, &mut pt_sz)
+                            .map(|_| ())
+                    })
+            } else {
+                syscalls
+                    .ioctl_device(fd, GASKET_IOCTL_NUMBER_PAGE_TABLES, size_of::<u64>())
+                    .and_then(|_| {
+                        syscalls
+                            .ioctl_device(
+                                fd,
+                                GASKET_IOCTL_PARTITION_PAGE_TABLE,
+                                size_of::<GasketPageTableIoctl>(),
+                            )
+                            .map(|_| ())
+                    })
+            }
+        } else {
+            Ok(())
+        };
+        if let Err(err) = init_res {
+            let _ = syscalls.close_device(fd);
+            return Err(err);
         }
         let mut hal = Self::with_raw_fd_dyn(mode, syscalls, fd, config);
         if hal.syscalls.is_hardware_emulated_device() {
@@ -752,7 +900,7 @@ impl LinuxDeviceHal {
 
         let probed = self.probe_hardware_chip_identity()?;
         self.topology.platform_version = format!(
-            "libtpu-rs {} ({}, sku=0x{:04x})",
+            "PJRT C API\nlibtpu-rs {} ({}, sku=0x{:04x})\nBuilt on Dec 05 2026 00:00:00 (1796428800) cl/700000053",
             crate::LIBTPU_PYPI_VERSION,
             probed.generation,
             probed.sku_code
@@ -824,7 +972,6 @@ impl LinuxDeviceHal {
                 let mut payload = GasketInterruptEventFd {
                     interrupt: u64::from(queue_index),
                     event_fd: u64::try_from(event_fd).unwrap_or(0),
-                    reserved: [0; 2],
                 };
                 let _ = self.syscalls.ioctl_pod(
                     self.device_fd,
@@ -1399,7 +1546,6 @@ impl LinuxDeviceHal {
                 let mut payload = GasketInterruptEventFd {
                     interrupt: u64::from(queue_index),
                     event_fd: u64::try_from(event_fd).unwrap_or(0),
-                    reserved: [0; 2],
                 };
                 let cmd = GASKET_IOCTL_SET_EVENTFD;
                 self.syscalls.ioctl_pod(self.device_fd, cmd, &mut payload)?;
@@ -1495,8 +1641,34 @@ impl LinuxDeviceHal {
         Ok(())
     }
 
-    /// Writes a 64-bit CSR value to `self.mmio`, the attached `bar0_aperture` (if mapped), and
-    /// `self.syscalls` BAR0 MMIO (for non-doorbell CSRs).
+    /// Returns the kernel file descriptor routed to `device_id` (falling back to `self.device_fd`).
+    ///
+    /// # Arguments
+    ///
+    /// * `device_id` - Logical [`DeviceId`].
+    #[must_use]
+    pub fn chip_fd_for_device(&self, device_id: DeviceId) -> i32 {
+        self.chip_handles
+            .lock()
+            .get(&device_id)
+            .map_or(self.device_fd, |h| h.fd.0)
+    }
+
+    /// Returns the [`KernelDriverMode`] routed to `device_id` (falling back to `self.mode`).
+    ///
+    /// # Arguments
+    ///
+    /// * `device_id` - Logical [`DeviceId`].
+    #[must_use]
+    pub fn chip_mode_for_device(&self, device_id: DeviceId) -> KernelDriverMode {
+        self.chip_handles
+            .lock()
+            .get(&device_id)
+            .map_or(self.mode, |h| h.mode)
+    }
+
+    /// Writes a 64-bit CSR value to `self.mmio`, the attached `bar0_aperture` (when simulated or
+    /// gated `--xla_tpu_hw_dispatch=true` is active), and `self.syscalls` BAR0 MMIO (for non-doorbell CSRs).
     ///
     /// # Arguments
     ///
@@ -1507,9 +1679,11 @@ impl LinuxDeviceHal {
         if self.syscalls.is_hardware_emulated_device() && offset != BAR0_CSR_HBM_DMA_RING_TAIL {
             let _ = self.syscalls.mmio_write_u64(0, MmioOffset(offset), value);
         }
-        let ap_opt = *self.bar0_aperture.lock();
-        if let Some(ap) = ap_opt {
-            let _ = ap.write_csr_u64(MmioOffset(offset), value);
+        if !self.syscalls.is_real_posix_kernel_driver() || self.hw_dispatch_enabled {
+            let ap_opt = *self.bar0_aperture.lock();
+            if let Some(ap) = ap_opt {
+                let _ = ap.write_csr_u64(MmioOffset(offset), value);
+            }
         }
     }
 
@@ -1774,7 +1948,47 @@ impl LinuxDeviceHal {
     ///
     /// Returns [`LibTpuError::HardwareIoError`] if closing the file descriptor fails.
     pub fn close(&self) -> LibTpuResult<()> {
-        self.syscalls.close_device(self.device_fd)
+        let already_closed = self.device_closed.swap(true, Ordering::AcqRel);
+        let chip_map = std::mem::take(&mut *self.chip_handles.lock());
+        if self.syscalls.is_real_posix_kernel_driver() {
+            let posix = PosixKernelDriverBackend::new();
+            let bar0_taken = self.bar0_aperture.lock().take();
+            if let Some(ap0) = bar0_taken {
+                let _ = posix.munmap_bar_aperture(ap0);
+            }
+            let bar2_taken = self.bar2_aperture.lock().take();
+            if let Some(ap2) = bar2_taken {
+                let _ = posix.munmap_bar_aperture(ap2);
+            }
+            for handle in chip_map.values() {
+                if let Some(ap0) = handle.bar0_aperture {
+                    let _ = posix.munmap_bar_aperture(ap0);
+                }
+                if let Some(ap2) = handle.bar2_aperture {
+                    let _ = posix.munmap_bar_aperture(ap2);
+                }
+            }
+        }
+        let mut res = Ok(());
+        if !already_closed {
+            let mut closed_fds = std::collections::BTreeSet::new();
+            closed_fds.insert(self.device_fd);
+            res = self.syscalls.close_device(self.device_fd);
+            for handle in chip_map.values() {
+                if closed_fds.insert(handle.fd.0) {
+                    let _ = self.syscalls.close_device(handle.fd.0);
+                }
+            }
+        }
+        for handle in chip_map.values() {
+            if !handle.claimed_path.is_empty() {
+                release_claimed_posix_device_node(&handle.claimed_path);
+            }
+        }
+        if let Some(ref path) = self.claimed_posix_path {
+            release_claimed_posix_device_node(path);
+        }
+        res
     }
 
     /// Executes the complete 7-step Linux VFIO container, IOMMU group, BAR region, and MSI-X IRQ
@@ -2235,6 +2449,293 @@ impl LinuxDeviceHal {
     }
 }
 
+impl LinuxDeviceHal {
+    /// Probes BAR0/BAR2 aperture state and `TensorCore` (`TC0`) sequencer readiness for `device_id`.
+    ///
+    /// On real POSIX kernel character devices (`is_real_posix_kernel_driver() == true`), avoids
+    /// issuing raw MMIO reads to potentially clock-gated `PXC_CSRS` tile blocks after
+    /// `reset_on_open`, reporting `sequencer_ready = false` until firmware unclocking completes.
+    ///
+    /// # Arguments
+    ///
+    /// * `device_id` - Target logical [`DeviceId`].
+    #[must_use]
+    pub fn probe_physical_hardware_readiness(
+        &self,
+        device_id: DeviceId,
+    ) -> HardwareReadinessReport {
+        let rmap = ChipRegisterMap::for_generation(self.topology.generation);
+        let chip_aps = self
+            .chip_handles
+            .lock()
+            .get(&device_id)
+            .map(|h| (h.bar0_aperture, h.bar2_aperture));
+        let (has_chip_handle, bar0_ap, bar2_ap) = chip_aps.map_or_else(
+            || {
+                (
+                    false,
+                    *self.bar0_aperture.lock(),
+                    *self.bar2_aperture.lock(),
+                )
+            },
+            |(ap0, ap2)| (true, ap0, ap2),
+        );
+        let min_csr_span = rmap
+            .tc0_run_status_csr
+            .max(rmap.tc0_pc_csr)
+            .max(rmap.tc0_program_location_csr)
+            .max(rmap.tc0_vwait_sync_flag_state_csr)
+            .saturating_add(8);
+        let bar2_status = bar2_ap.map_or(Bar2ApertureStatus::Unmapped, |ap| {
+            if ap.writable && u64::try_from(ap.size.0).unwrap_or(0) >= min_csr_span {
+                Bar2ApertureStatus::MappedWritable
+            } else {
+                Bar2ApertureStatus::MappedReadOnly
+            }
+        });
+        let bar2_writable = bar2_status == Bar2ApertureStatus::MappedWritable;
+        let (tc0_run_status, tc0_pc, tc0_vwait_sync, sequencer_ready) =
+            if !self.syscalls.is_real_posix_kernel_driver()
+                && let Some(ap2) = bar2_ap
+                && u64::try_from(ap2.size.0).unwrap_or(0) >= min_csr_span
+            {
+                let status = ap2
+                    .read_csr_u64(MmioOffset(rmap.tc0_run_status_csr))
+                    .unwrap_or(0);
+                let pc = ap2.read_csr_u64(MmioOffset(rmap.tc0_pc_csr)).unwrap_or(0);
+                let vwait = ap2
+                    .read_csr_u64(MmioOffset(rmap.tc0_vwait_sync_flag_state_csr))
+                    .unwrap_or(0);
+                let ready = bar2_writable && (status & 0x3) == 0x1;
+                (status, pc, vwait, ready)
+            } else {
+                (0, 0, 0, false)
+            };
+        HardwareReadinessReport {
+            device_id,
+            has_chip_handle,
+            bar0_mapped: bar0_ap.is_some(),
+            bar2_status,
+            tc0_run_status,
+            tc0_pc,
+            tc0_vwait_sync,
+            sequencer_ready,
+        }
+    }
+
+    /// Validates that `device_id` is healthy and all `inputs` and `outputs` are allocated on HBM.
+    ///
+    /// # Arguments
+    ///
+    /// * `device_id` - Target logical [`DeviceId`].
+    /// * `inputs` - Input buffer [`DeviceAddress`] handles.
+    /// * `outputs` - Output buffer [`DeviceAddress`] handles.
+    fn validate_asic_dispatch_buffers(
+        &self,
+        device_id: DeviceId,
+        inputs: &[DeviceAddress],
+        outputs: &[DeviceAddress],
+    ) -> LibTpuResult<()> {
+        let poison_entry = self.device_poisons.lock().get(&device_id).cloned();
+        if let Some(Some(poison_msg)) = poison_entry {
+            return Err(LibTpuError::ExecutionFailed {
+                device_id: device_id.0,
+                reason: format!("Device {} is poisoned: {poison_msg}", device_id.0),
+            });
+        }
+        let guard = self.buddy_allocators.lock();
+        let alloc = guard.get(&device_id).ok_or(LibTpuError::DeviceNotFound {
+            device_id: device_id.0,
+        })?;
+        for &in_addr in inputs {
+            if alloc.allocated_block_bytes(in_addr).is_none() {
+                return Err(LibTpuError::ExecutionFailed {
+                    device_id: device_id.0,
+                    reason: format!("Input buffer {in_addr} not allocated on device"),
+                });
+            }
+        }
+        for &out_addr in outputs {
+            if alloc.allocated_block_bytes(out_addr).is_none() {
+                return Err(LibTpuError::ExecutionFailed {
+                    device_id: device_id.0,
+                    reason: format!("Output buffer {out_addr} not allocated on device"),
+                });
+            }
+        }
+        drop(guard);
+        Ok(())
+    }
+
+    /// Rings the `BAR2` `TensorCore` (`TC0`) doorbell and polls `vwait_sync_flag_state_csr`.
+    ///
+    /// # Arguments
+    ///
+    /// * `ap2` - Writable `BAR2` [`super::MappedBarAperture`].
+    /// * `device_id` - Target logical [`DeviceId`].
+    /// * `program` - Dispatched [`CompiledProgram`].
+    /// * `target_sync` - Expected completion `SyncFlag` threshold.
+    /// * `timeout_ms` - Maximum poll duration in milliseconds.
+    fn ring_and_poll_bar2_tensorcore(
+        &self,
+        ap2: super::MappedBarAperture,
+        device_id: DeviceId,
+        program: &CompiledProgram,
+        target_sync: u64,
+        timeout_ms: u64,
+    ) -> LibTpuResult<()> {
+        let rmap = ChipRegisterMap::for_generation(self.topology.generation);
+        let _ = ap2.write_csr_u64(
+            MmioOffset(rmap.tc0_program_location_csr),
+            HBM_IMEM_TENSORCORE_BASE,
+        );
+        let _ = ap2.write_csr_u64(MmioOffset(rmap.tc0_pc_csr), 0);
+        fence(Ordering::Release);
+        let _ = ap2.write_csr_u64(MmioOffset(rmap.tc0_run_status_csr), 1);
+
+        let deadline =
+            std::time::Instant::now() + std::time::Duration::from_millis(timeout_ms.max(1));
+        let mut observed_sync = ap2
+            .read_csr_u64(MmioOffset(rmap.tc0_vwait_sync_flag_state_csr))
+            .unwrap_or(0);
+        while observed_sync < target_sync && std::time::Instant::now() < deadline {
+            std::hint::spin_loop();
+            observed_sync = ap2
+                .read_csr_u64(MmioOffset(rmap.tc0_vwait_sync_flag_state_csr))
+                .unwrap_or(0);
+        }
+        fence(Ordering::Acquire);
+        if observed_sync >= target_sync {
+            #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+            let flops = program.cost_analysis.flops.max(0.0) as u64;
+            #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+            let bytes_accessed = program.cost_analysis.bytes_accessed.max(0.0) as u64;
+            let core_idx = crate::types::CoreIndex(u8::try_from(device_id.0 % 2).unwrap_or(0));
+            self.runtime_state.record_execution(
+                device_id,
+                core_idx,
+                false,
+                &program.name,
+                target_sync,
+                observed_sync,
+                flops,
+                bytes_accessed,
+            );
+            Ok(())
+        } else {
+            let pc_now = ap2.read_csr_u64(MmioOffset(rmap.tc0_pc_csr)).unwrap_or(0);
+            let status_now = ap2
+                .read_csr_u64(MmioOffset(rmap.tc0_run_status_csr))
+                .unwrap_or(0);
+            Err(LibTpuError::HardwareTimeout {
+                device_id: device_id.0,
+                timeout_ms: timeout_ms.max(1),
+                pc_csr: pc_now,
+                run_status_csr: status_now,
+                vwait_sync_csr: observed_sync,
+                diagnostic: format!(
+                    "TensorCore sync_flag stalled below target {target_sync} (observed {observed_sync})"
+                ),
+            })
+        }
+    }
+
+    /// Executes gated opt-in physical TPU ASIC `TensorCore` / DMA submission.
+    ///
+    /// Maps relocated `IMEM` bundles via IOMMU (`--xla_tpu_hw_dispatch=true`) and polls
+    /// `tc0_vwait_sync_flag_state_csr` with a bounded `timeout_ms` deadline so unbooted or stalled
+    /// ASIC sequencer states return [`LibTpuError::HardwareTimeout`] cleanly without wedging the
+    /// kernel driver.
+    ///
+    /// # Arguments
+    ///
+    /// * `device_id` - Target logical [`DeviceId`].
+    /// * `program` - Compiled VLIW program to dispatch.
+    /// * `inputs` - Input buffer [`DeviceAddress`] handles.
+    /// * `outputs` - Output buffer [`DeviceAddress`] handles.
+    /// * `timeout_ms` - Maximum completion poll duration in milliseconds.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LibTpuError::HardwareTimeout`] if the ASIC sequencer is not ready or stalls past
+    /// `timeout_ms`, or [`LibTpuError`] if buffer validation or DMA staging fails.
+    pub fn submit_physical_asic_program(
+        &self,
+        device_id: DeviceId,
+        program: &CompiledProgram,
+        inputs: &[DeviceAddress],
+        outputs: &[DeviceAddress],
+        timeout_ms: u64,
+    ) -> LibTpuResult<()> {
+        self.validate_asic_dispatch_buffers(device_id, inputs, outputs)?;
+        let gen_bitstream =
+            program.relocate_generation_bitstream(self.topology.generation, inputs, outputs);
+        let mut imem_staging = PinnedDmaBuffer::allocate(gen_bitstream.len().max(4096))?;
+        for (dst, &src) in imem_staging.as_mut_slice().iter_mut().zip(&gen_bitstream) {
+            *dst = src;
+        }
+        let target_fd = self.chip_fd_for_device(device_id);
+        let target_mode = self.chip_mode_for_device(device_id);
+        let imem_iova = if self.syscalls.is_hardware_emulated_device() {
+            encode_device_hbm_iova(device_id, HBM_IMEM_TENSORCORE_BASE)
+        } else {
+            HBM_IMEM_TENSORCORE_BASE
+        };
+        let mapped_imem = if target_mode == KernelDriverMode::Gasket {
+            let mut map_req = GasketPageTableIoctl {
+                page_table_index: 0,
+                size: imem_staging.capacity() as u64,
+                host_address: imem_staging.host_vaddr(),
+                device_address: imem_iova,
+            };
+            self.syscalls
+                .ioctl_pod(target_fd, GASKET_IOCTL_MAP_BUFFER, &mut map_req)
+                .is_ok()
+        } else {
+            false
+        };
+
+        let readiness = self.probe_physical_hardware_readiness(device_id);
+        let target_sync = u64::try_from(program.instruction_bundles.len())
+            .unwrap_or(1)
+            .max(1);
+        let bar2_ap = self
+            .chip_handles
+            .lock()
+            .get(&device_id)
+            .and_then(|h| h.bar2_aperture)
+            .or_else(|| *self.bar2_aperture.lock());
+        let dispatch_result = if let (true, Some(ap2)) = (readiness.sequencer_ready, bar2_ap) {
+            self.ring_and_poll_bar2_tensorcore(ap2, device_id, program, target_sync, timeout_ms)
+        } else {
+            Err(LibTpuError::HardwareTimeout {
+                device_id: device_id.0,
+                timeout_ms: timeout_ms.max(1),
+                pc_csr: readiness.tc0_pc,
+                run_status_csr: readiness.tc0_run_status,
+                vwait_sync_csr: readiness.tc0_vwait_sync,
+                diagnostic: format!(
+                    "TensorCore sequencer handshake not active (bar2_status={:?}); safely aborted before doorbell",
+                    readiness.bar2_status
+                ),
+            })
+        };
+
+        if mapped_imem {
+            let mut unmap_req = GasketPageTableIoctl {
+                page_table_index: 0,
+                size: imem_staging.capacity() as u64,
+                host_address: imem_staging.host_vaddr(),
+                device_address: imem_iova,
+            };
+            let _ = self
+                .syscalls
+                .ioctl_pod(target_fd, GASKET_IOCTL_UNMAP_BUFFER, &mut unmap_req);
+        }
+        dispatch_result
+    }
+}
+
 impl TpuHal for LinuxDeviceHal {
     fn discover_topology(&self) -> LibTpuResult<TopologySpec> {
         Ok(self.topology.clone())
@@ -2290,7 +2791,9 @@ impl TpuHal for LinuxDeviceHal {
         } else {
             addr.0
         };
-        match self.mode {
+        let target_fd = self.chip_fd_for_device(device_id);
+        let target_mode = self.chip_mode_for_device(device_id);
+        match target_mode {
             KernelDriverMode::Gasket => {
                 let mut payload = GasketPageTableIoctl {
                     page_table_index: 0,
@@ -2299,7 +2802,7 @@ impl TpuHal for LinuxDeviceHal {
                     device_address: dev_iova,
                 };
                 self.syscalls
-                    .ioctl_pod(self.device_fd, GASKET_IOCTL_MAP_BUFFER, &mut payload)?;
+                    .ioctl_pod(target_fd, GASKET_IOCTL_MAP_BUFFER, &mut payload)?;
                 self.mmio.apply_typed_ioctl(
                     GASKET_IOCTL_MAP_BUFFER,
                     IoctlPayload::GasketPageTable(&payload),
@@ -2314,7 +2817,7 @@ impl TpuHal for LinuxDeviceHal {
                     size: mapped_len as u64,
                 };
                 let cmd = VFIO_IOMMU_MAP_DMA_IOCTL;
-                self.syscalls.ioctl_pod(self.device_fd, cmd, &mut payload)?;
+                self.syscalls.ioctl_pod(target_fd, cmd, &mut payload)?;
                 self.mmio
                     .apply_typed_ioctl(cmd, IoctlPayload::VfioDmaMap(&payload));
             }
@@ -2355,10 +2858,10 @@ impl TpuHal for LinuxDeviceHal {
             .lock()
             .get_mut(&device_id)
             .map(|pt| pt.unmap_pages(address.0));
-        let _ = self
-            .hugepage_pool
-            .lock()
-            .unregister_buffer(device_id, address);
+        let staged = self.hugepage_pool.lock().take_buffer(device_id, address);
+        let (host_vaddr, mapped_size) = staged.as_ref().map_or((address.0, unmap_size), |buf| {
+            (buf.host_vaddr(), buf.capacity() as u64)
+        });
         let _ = self.pinned_dma_buffers.lock().remove(&(device_id, address));
 
         let dev_iova = if self.syscalls.is_hardware_emulated_device() {
@@ -2366,32 +2869,42 @@ impl TpuHal for LinuxDeviceHal {
         } else {
             address.0
         };
-        match self.mode {
+        let target_fd = self.chip_fd_for_device(device_id);
+        let target_mode = self.chip_mode_for_device(device_id);
+        let unmap_res = match target_mode {
             KernelDriverMode::Gasket => {
                 let mut payload = GasketPageTableIoctl {
                     page_table_index: 0,
-                    size: unmap_size,
-                    host_address: address.0,
+                    size: mapped_size,
+                    host_address: host_vaddr,
                     device_address: dev_iova,
                 };
                 let cmd = GASKET_IOCTL_UNMAP_BUFFER;
-                self.syscalls.ioctl_pod(self.device_fd, cmd, &mut payload)?;
-                self.mmio
-                    .apply_typed_ioctl(cmd, IoctlPayload::GasketPageTable(&payload));
+                let r = self.syscalls.ioctl_pod(target_fd, cmd, &mut payload);
+                if r.is_ok() {
+                    self.mmio
+                        .apply_typed_ioctl(cmd, IoctlPayload::GasketPageTable(&payload));
+                }
+                r
             }
             KernelDriverMode::Vfio => {
                 let mut payload = VfioDmaUnmapIoctl {
                     argsz: 24,
                     flags: 0,
                     iova: dev_iova,
-                    size: unmap_size,
+                    size: mapped_size,
                 };
                 let cmd = VFIO_IOMMU_UNMAP_DMA_IOCTL;
-                self.syscalls.ioctl_pod(self.device_fd, cmd, &mut payload)?;
-                self.mmio
-                    .apply_typed_ioctl(cmd, IoctlPayload::VfioDmaUnmap(&payload));
+                let r = self.syscalls.ioctl_pod(target_fd, cmd, &mut payload);
+                if r.is_ok() {
+                    self.mmio
+                        .apply_typed_ioctl(cmd, IoctlPayload::VfioDmaUnmap(&payload));
+                }
+                r
             }
-        }
+        };
+        drop(staged);
+        unmap_res?;
         self.runtime_state.record_hbm_dealloc(
             device_id,
             self.telemetry_address(address),
@@ -2448,9 +2961,10 @@ impl TpuHal for LinuxDeviceHal {
             .get_mut(&(device_id, base_addr))
             .into_iter()
             .for_each(|buf| {
-                for (d, &s) in buf.iter_mut().skip(intra_off).zip(data) {
-                    *d = s;
-                }
+                let dst = buf.as_mut_slice();
+                let copy_len = data.len().min(dst.len().saturating_sub(intra_off));
+                #[allow(clippy::indexing_slicing)]
+                dst[intra_off..intra_off + copy_len].copy_from_slice(&data[..copy_len]);
             });
         self.runtime_state
             .record_dma_h2d(u64::try_from(data.len()).unwrap_or(0));
@@ -2616,6 +3130,15 @@ impl TpuHal for LinuxDeviceHal {
                     inputs.len()
                 ),
             });
+        }
+        if self.hw_dispatch_enabled {
+            return self.submit_physical_asic_program(
+                device_id,
+                program,
+                inputs,
+                outputs,
+                self.hw_dispatch_timeout_ms,
+            );
         }
         let poison_entry = self.device_poisons.lock().get(&device_id).cloned();
         if let Some(Some(poison_msg)) = poison_entry {
@@ -2837,6 +3360,14 @@ impl TpuHal for LinuxDeviceHal {
                 device_id: device_id.0,
             })? = Some(reason);
         Ok(())
+    }
+
+    fn release_hardware_resources(&self) {
+        if self.syscalls.is_real_posix_kernel_driver()
+            && !self.device_closed.load(Ordering::Acquire)
+        {
+            let _ = self.close();
+        }
     }
 }
 
@@ -3104,6 +3635,13 @@ impl TpuHal for HalBackend {
             Self::Linux(linux) => linux.poison_device(device_id, reason),
         }
     }
+
+    fn release_hardware_resources(&self) {
+        match self {
+            Self::Simulated(sim) => sim.release_hardware_resources(),
+            Self::Linux(linux) => linux.release_hardware_resources(),
+        }
+    }
 }
 
 /// Creates the default [`TpuHal`] instance for `config`.
@@ -3124,8 +3662,561 @@ pub fn create_default_hal(config: &TpuInitConfig) -> Arc<dyn TpuHal> {
     )
 }
 
-/// Creates a [`TpuHal`] instance for `config`, scanning `sysfs_pci_dir` and `dev_root` via
-/// [`super::PciDeviceEnumerator::scan_sysfs`].
+/// Composite [`SyscallProvider`] pairing real Linux TPU device nodes with VLIW execution.
+///
+/// Combines `/dev/accel*` / `/dev/vfio/*` file descriptors, BAR0/BAR2 MMIO apertures, and Gasket
+/// IOMMU page-table pinning ([`PosixKernelDriverBackend`]) with [`VirtualVfioGasketDevice`]
+/// VLIW/`SparseCore`/`ICI` bitstream execution across single-chip and multi-chip hosts.
+#[derive(Debug)]
+pub(super) struct HybridPosixHardwareBackend {
+    /// Underlying OS kernel syscall backend.
+    posix: Box<dyn SyscallProvider>,
+    /// Co-resident VLIW / `SparseCore` / `ICI` bitstream engine.
+    vdev: VirtualVfioGasketDevice,
+    /// Virtual file descriptor inside `vdev`.
+    vdev_fd: i32,
+    /// Primary kernel driver mode (`Gasket` or `Vfio`).
+    mode: KernelDriverMode,
+    /// Primary chip hardware page-table capacity in bytes queried via `GASKET_IOCTL_PAGE_TABLE_SIZE`.
+    hw_page_table_bytes: u64,
+    /// Per-`DeviceId` physical chip routing table `(chip_fd, mode, hw_page_table_bytes)`.
+    chip_routes: BTreeMap<DeviceId, (i32, KernelDriverMode, u64)>,
+    /// Additional secondary physical chip `fd`s acquired in multi-chip topologies (`accel1..N-1`).
+    secondary_fds: Vec<i32>,
+    /// Tracks whether the real OS kernel `fd`s have already been closed.
+    real_fd_closed: std::sync::atomic::AtomicBool,
+    /// Active real hardware IOMMU DMA mappings keyed by virtual `device_address` -> `(mapped_fd, host_vaddr, size, hw_iova)`.
+    hw_mapped_iovas: parking_lot::Mutex<BTreeMap<u64, (i32, u64, u64, u64)>>,
+}
+
+impl HybridPosixHardwareBackend {
+    /// Opens `path` on the real OS kernel, validates Gasket page-table availability without
+    /// invoking `GASKET_IOCTL_PARTITION_PAGE_TABLE`, and returns `(real_fd, backend)`.
+    ///
+    /// # Arguments
+    ///
+    /// * `path` - Character device path (`/dev/accel*` or `/dev/vfio/*`).
+    /// * `mode` - Kernel driver family (`Gasket` or `Vfio`).
+    /// * `config` - TPU initialization configuration.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LibTpuError`] if opening `path` or querying Gasket page-table metadata fails.
+    pub(super) fn open(
+        path: &str,
+        mode: KernelDriverMode,
+        config: &TpuInitConfig,
+    ) -> LibTpuResult<(i32, Self)> {
+        Self::open_with_syscalls(PosixKernelDriverBackend::new(), path, mode, config)
+    }
+
+    /// Queries Gasket page-table capacity in bytes on `fd`, or returns `0` for VFIO.
+    ///
+    /// # Arguments
+    ///
+    /// * `posix` - Underlying [`SyscallProvider`] implementation.
+    /// * `fd` - Open OS file descriptor.
+    /// * `mode` - Kernel driver mode (`Gasket` or `Vfio`).
+    fn query_gasket_page_table_bytes(
+        posix: &dyn SyscallProvider,
+        fd: i32,
+        mode: KernelDriverMode,
+    ) -> LibTpuResult<u64> {
+        if mode != KernelDriverMode::Gasket {
+            return Ok(0);
+        }
+        let mut num_pts = 0_u64;
+        let mut pt_sz = GasketPageTableIoctl {
+            page_table_index: 0,
+            size: 0,
+            host_address: 0,
+            device_address: 0,
+        };
+        posix
+            .ioctl_pod(fd, GASKET_IOCTL_NUMBER_PAGE_TABLES, &mut num_pts)
+            .and_then(|_| posix.ioctl_pod(fd, GASKET_IOCTL_PAGE_TABLE_SIZE, &mut pt_sz))?;
+        Ok(pt_sz.size.saturating_mul(4096))
+    }
+
+    /// Opens `path` via `posix`, validates Gasket page-table availability without invoking
+    /// `GASKET_IOCTL_PARTITION_PAGE_TABLE`, and returns `(real_fd, backend)`.
+    ///
+    /// # Arguments
+    ///
+    /// * `posix` - Underlying kernel [`SyscallProvider`] implementation.
+    /// * `path` - Character device path (`/dev/accel*` or `/dev/vfio/*`).
+    /// * `mode` - Kernel driver family (`Gasket` or `Vfio`).
+    /// * `config` - TPU initialization configuration.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LibTpuError`] if opening `path` or querying Gasket page-table metadata fails.
+    pub(super) fn open_with_syscalls<S: SyscallProvider + 'static>(
+        posix: S,
+        path: &str,
+        mode: KernelDriverMode,
+        config: &TpuInitConfig,
+    ) -> LibTpuResult<(i32, Self)> {
+        Self::open_with_boxed_syscalls(Box::new(posix), path, mode, config)
+    }
+
+    /// Non-generic core constructor backing [`Self::open_with_syscalls`].
+    ///
+    /// # Arguments
+    ///
+    /// * `posix` - Boxed [`SyscallProvider`] implementation.
+    /// * `path` - Character device path (`/dev/accel*` or `/dev/vfio/*`).
+    /// * `mode` - Kernel driver family (`Gasket` or `Vfio`).
+    /// * `config` - TPU initialization configuration.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LibTpuError`] if opening `path` or querying Gasket page-table metadata fails.
+    fn open_with_boxed_syscalls(
+        posix: Box<dyn SyscallProvider>,
+        path: &str,
+        mode: KernelDriverMode,
+        config: &TpuInitConfig,
+    ) -> LibTpuResult<(i32, Self)> {
+        let real_fd = posix.open_device(path)?;
+        let hw_page_table_bytes = match Self::query_gasket_page_table_bytes(&*posix, real_fd, mode)
+        {
+            Ok(bytes) => bytes,
+            Err(err) => {
+                let _ = posix.close_device(real_fd);
+                return Err(err);
+            }
+        };
+        let vdev = VirtualVfioGasketDevice::from_config(config);
+        let vdev_fd = match vdev.open_device(path) {
+            Ok(fd) => fd,
+            Err(err) => {
+                let _ = posix.close_device(real_fd);
+                return Err(err);
+            }
+        };
+        Ok((
+            real_fd,
+            Self {
+                posix,
+                vdev,
+                vdev_fd,
+                mode,
+                hw_page_table_bytes,
+                chip_routes: BTreeMap::new(),
+                secondary_fds: Vec::new(),
+                real_fd_closed: std::sync::atomic::AtomicBool::new(false),
+                hw_mapped_iovas: parking_lot::Mutex::new(BTreeMap::new()),
+            },
+        ))
+    }
+
+    /// Binds `device_ids` on the primary chip (`primary_fd`) into the per-chip routing table.
+    ///
+    /// # Arguments
+    ///
+    /// * `primary_fd` - Primary chip file descriptor returned by [`Self::open_with_syscalls`].
+    /// * `device_ids` - Logical [`DeviceId`]s hosted on the primary physical chip.
+    pub(super) fn register_primary_chip_devices(
+        &mut self,
+        primary_fd: i32,
+        device_ids: &[DeviceId],
+    ) {
+        for &dev_id in device_ids {
+            self.chip_routes
+                .insert(dev_id, (primary_fd, self.mode, self.hw_page_table_bytes));
+        }
+    }
+
+    /// Opens an additional secondary physical chip `path`, validates Gasket page-table metadata,
+    /// and binds `device_ids` to that chip's file descriptor.
+    ///
+    /// # Arguments
+    ///
+    /// * `path` - Secondary chip device path (`/dev/accel1..N-1` or `/dev/vfio/*`).
+    /// * `mode` - Kernel driver mode (`Gasket` or `Vfio`).
+    /// * `device_ids` - Logical [`DeviceId`]s hosted on this secondary physical chip.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LibTpuError`] if opening `path` or querying Gasket page-table metadata fails.
+    pub(super) fn register_secondary_chip(
+        &mut self,
+        path: &str,
+        mode: KernelDriverMode,
+        device_ids: &[DeviceId],
+    ) -> LibTpuResult<i32> {
+        let sec_fd = self.posix.open_device(path)?;
+        let sec_pt_bytes = match Self::query_gasket_page_table_bytes(&*self.posix, sec_fd, mode) {
+            Ok(bytes) => bytes,
+            Err(err) => {
+                let _ = self.posix.close_device(sec_fd);
+                return Err(err);
+            }
+        };
+        self.secondary_fds.push(sec_fd);
+        for &dev_id in device_ids {
+            self.chip_routes
+                .insert(dev_id, (sec_fd, mode, sec_pt_bytes));
+        }
+        Ok(sec_fd)
+    }
+}
+
+impl SyscallProvider for HybridPosixHardwareBackend {
+    fn open_device(&self, path: &str) -> LibTpuResult<i32> {
+        self.posix.open_device(path)
+    }
+
+    fn ioctl_device(&self, _fd: i32, request: u64, payload_size: usize) -> LibTpuResult<i32> {
+        self.vdev.ioctl_device(self.vdev_fd, request, payload_size)
+    }
+
+    fn ioctl_bytes(&self, fd: i32, request: u64, payload: &mut [u8]) -> LibTpuResult<i32> {
+        let fd_live = !self.real_fd_closed.load(Ordering::Acquire);
+        if fd_live && payload.len() == size_of::<GasketPageTableIoctl>() {
+            if request == GASKET_IOCTL_MAP_BUFFER {
+                let rc = self.vdev.ioctl_bytes(self.vdev_fd, request, payload)?;
+                let req: GasketPageTableIoctl = bytemuck::pod_read_unaligned(payload);
+                let (dev_ord, local_off) =
+                    super::emulator::unpack_device_hbm_iova(req.device_address);
+                let (target_fd, target_mode, target_pt_bytes, core_slot) =
+                    if let Some(&(routed_fd, routed_mode, routed_pt)) =
+                        self.chip_routes.get(&dev_ord)
+                    {
+                        let slot = self
+                            .chip_routes
+                            .iter()
+                            .filter(|&(&d, &(cfd, _, _))| cfd == routed_fd && d.0 < dev_ord.0)
+                            .count() as u64;
+                        (routed_fd, routed_mode, routed_pt, slot)
+                    } else {
+                        (
+                            fd,
+                            self.mode,
+                            self.hw_page_table_bytes,
+                            u64::from(dev_ord.0) & 0x7,
+                        )
+                    };
+                let hw_iova = ((core_slot & 0x7) << 26).saturating_add(local_off);
+                if target_mode == KernelDriverMode::Gasket
+                    && target_pt_bytes > 0
+                    && req.host_address != 0
+                    && req.host_address.trailing_zeros() >= 12
+                    && hw_iova.trailing_zeros() >= 12
+                    && req.size.trailing_zeros() >= 12
+                    && hw_iova.saturating_add(req.size) <= target_pt_bytes
+                {
+                    let mut hw_req = GasketPageTableIoctl {
+                        page_table_index: 0,
+                        size: req.size,
+                        host_address: req.host_address,
+                        device_address: hw_iova,
+                    };
+                    let posix_dyn: &dyn SyscallProvider = &*self.posix;
+                    if posix_dyn
+                        .ioctl_pod(target_fd, GASKET_IOCTL_MAP_BUFFER, &mut hw_req)
+                        .is_ok()
+                    {
+                        self.hw_mapped_iovas.lock().insert(
+                            req.device_address,
+                            (target_fd, req.host_address, req.size, hw_iova),
+                        );
+                    }
+                }
+                return Ok(rc);
+            }
+            if request == GASKET_IOCTL_UNMAP_BUFFER {
+                let req: GasketPageTableIoctl = bytemuck::pod_read_unaligned(payload);
+                let entry = self.hw_mapped_iovas.lock().remove(&req.device_address);
+                if let Some((mapped_fd, host_addr, sz, hw_iova)) = entry {
+                    let mut hw_req = GasketPageTableIoctl {
+                        page_table_index: 0,
+                        size: sz,
+                        host_address: host_addr,
+                        device_address: hw_iova,
+                    };
+                    let posix_dyn: &dyn SyscallProvider = &*self.posix;
+                    let _ = posix_dyn.ioctl_pod(mapped_fd, GASKET_IOCTL_UNMAP_BUFFER, &mut hw_req);
+                }
+                return self.vdev.ioctl_bytes(self.vdev_fd, request, payload);
+            }
+        }
+        if fd_live
+            && self.mode == KernelDriverMode::Gasket
+            && (request == GASKET_IOCTL_SET_EVENTFD || request == GASKET_IOCTL_CLEAR_EVENTFD)
+        {
+            let _ = self.posix.ioctl_bytes(fd, request, payload);
+        }
+        self.vdev.ioctl_bytes(self.vdev_fd, request, payload)
+    }
+
+    fn close_device(&self, fd: i32) -> LibTpuResult<()> {
+        if self.real_fd_closed.swap(true, Ordering::AcqRel) {
+            return Ok(());
+        }
+        let remaining: Vec<(i32, u64, u64, u64)> =
+            self.hw_mapped_iovas.lock().values().copied().collect();
+        self.hw_mapped_iovas.lock().clear();
+        let posix_dyn: &dyn SyscallProvider = &*self.posix;
+        for (mapped_fd, host_addr, sz, hw_iova) in remaining {
+            let mut hw_req = GasketPageTableIoctl {
+                page_table_index: 0,
+                size: sz,
+                host_address: host_addr,
+                device_address: hw_iova,
+            };
+            let _ = posix_dyn.ioctl_pod(mapped_fd, GASKET_IOCTL_UNMAP_BUFFER, &mut hw_req);
+        }
+        let mut closed = std::collections::BTreeSet::new();
+        closed.insert(fd);
+        let primary_res = self.posix.close_device(fd);
+        for &sec_fd in &self.secondary_fds {
+            if closed.insert(sec_fd) {
+                let _ = self.posix.close_device(sec_fd);
+            }
+        }
+        primary_res
+    }
+
+    fn mmio_read_u64(&self, bar_index: u8, offset: MmioOffset) -> LibTpuResult<u64> {
+        self.vdev.mmio_read_u64(bar_index, offset)
+    }
+
+    fn mmio_write_u64(&self, bar_index: u8, offset: MmioOffset, value: u64) -> LibTpuResult<()> {
+        self.vdev.mmio_write_u64(bar_index, offset, value)
+    }
+
+    fn is_hardware_emulated_device(&self) -> bool {
+        true
+    }
+
+    fn is_real_posix_kernel_driver(&self) -> bool {
+        true
+    }
+}
+
+/// Returns `true` when `path` refers to an OS character special device (`/dev/accel*`, `/dev/vfio/*`).
+///
+/// # Arguments
+///
+/// * `path` - Filesystem path to inspect.
+#[cfg(unix)]
+fn is_character_special_device(path: &str) -> bool {
+    use std::os::unix::fs::FileTypeExt as _;
+    std::fs::metadata(path).is_ok_and(|meta| meta.file_type().is_char_device())
+}
+
+/// Non-Unix stub returning `false` where POSIX character device nodes do not exist.
+///
+/// # Arguments
+///
+/// * `_path` - Filesystem path to inspect.
+#[cfg(not(unix))]
+const fn is_character_special_device(_path: &str) -> bool {
+    false
+}
+
+/// Maps BAR0 and BAR2 MMIO apertures for an opened physical TPU chip descriptor `fd`.
+///
+/// Uses full `sysfs` `resource` BAR sizes on real character devices (with `64 KiB` fallback) and
+/// `64 KiB` windows on synthetic regular-file test nodes.
+///
+/// # Arguments
+///
+/// * `posix` - [`PosixKernelDriverBackend`] performing `mmap` with `PROT_READ | PROT_WRITE` -> `PROT_READ` fallback.
+/// * `fd` - Open OS file descriptor for `dev`.
+/// * `dev` - Discovered `sysfs` [`super::DiscoveredPciTpuDevice`] metadata.
+pub(super) fn map_chip_bar_apertures(
+    posix: PosixKernelDriverBackend,
+    fd: crate::types::FileDescriptor,
+    dev: &super::DiscoveredPciTpuDevice,
+) -> (
+    Option<super::MappedBarAperture>,
+    Option<super::MappedBarAperture>,
+) {
+    let is_char_dev = is_character_special_device(&dev.device_node_path);
+    let bar0_target = if is_char_dev {
+        usize::try_from(dev.bar0_size).unwrap_or(65_536).max(65_536)
+    } else {
+        65_536
+    };
+    let bar2_target = if is_char_dev {
+        usize::try_from(dev.bar2_size).unwrap_or(65_536).max(65_536)
+    } else {
+        65_536
+    };
+    let bar0_ap = posix
+        .mmap_bar_aperture_at_offset(fd, ByteSize(bar0_target), dev.bar0_mmap_offset)
+        .or_else(|_| posix.mmap_bar_aperture_at_offset(fd, ByteSize(65_536), dev.bar0_mmap_offset))
+        .ok()
+        .map(|mut ap| {
+            ap.bar_index = 0;
+            ap
+        });
+    let bar2_ap = posix
+        .mmap_bar_aperture_at_offset(fd, ByteSize(bar2_target), dev.bar2_mmap_offset)
+        .or_else(|_| posix.mmap_bar_aperture_at_offset(fd, ByteSize(65_536), dev.bar2_mmap_offset))
+        .ok()
+        .map(|mut ap| {
+            ap.bar_index = 2;
+            ap
+        });
+    (bar0_ap, bar2_ap)
+}
+
+/// Groups addressable logical [`DeviceId`]s in `topology` by physical [`ChipId`] in ascending order.
+///
+/// # Arguments
+///
+/// * `topology` - Hardware [`TopologySpec`] built from `config`.
+fn addressable_chip_device_groups(topology: &TopologySpec) -> Vec<(ChipId, Vec<DeviceId>)> {
+    let mut grouped: BTreeMap<ChipId, Vec<DeviceId>> = BTreeMap::new();
+    for spec in &topology.devices {
+        if spec.is_addressable {
+            grouped
+                .entry(spec.chip_id)
+                .or_default()
+                .push(spec.device_id);
+        }
+    }
+    grouped.into_iter().collect()
+}
+
+/// Primary physical chip context accumulated while scanning multi-chip `sysfs` nodes.
+struct PrimaryChipContext {
+    /// Primary chip OS file descriptor.
+    real_fd: i32,
+    /// Primary chip kernel driver mode.
+    mode: KernelDriverMode,
+    /// Primary chip claimed device node path.
+    claimed_path: String,
+    /// Primary chip mapped BAR0 aperture.
+    bar0_aperture: Option<super::MappedBarAperture>,
+    /// Primary chip mapped BAR2 aperture.
+    bar2_aperture: Option<super::MappedBarAperture>,
+    /// Shared multi-chip [`HybridPosixHardwareBackend`].
+    hybrid: HybridPosixHardwareBackend,
+}
+
+/// Inserts acquired `(device_ids, PhysicalChipHandle)` bindings into `hal.chip_handles`.
+///
+/// # Arguments
+///
+/// * `hal` - Newly constructed [`LinuxDeviceHal`].
+/// * `handle_entries` - Acquired per-chip [`PhysicalChipHandle`] records paired with hosted [`DeviceId`]s.
+fn populate_chip_handle_map(
+    hal: &LinuxDeviceHal,
+    handle_entries: Vec<(Vec<DeviceId>, PhysicalChipHandle)>,
+) {
+    let mut map = hal.chip_handles.lock();
+    for (dev_ids, handle) in handle_entries {
+        for (idx, dev_id) in dev_ids.into_iter().enumerate() {
+            let (bar0_ap, bar2_ap, path) = if idx == 0 {
+                (
+                    handle.bar0_aperture,
+                    handle.bar2_aperture,
+                    handle.claimed_path.clone(),
+                )
+            } else {
+                (None, None, String::new())
+            };
+            map.insert(
+                dev_id,
+                PhysicalChipHandle {
+                    device_id: dev_id,
+                    fd: handle.fd,
+                    mode: handle.mode,
+                    bar0_aperture: bar0_ap,
+                    bar2_aperture: bar2_ap,
+                    bar0_phys_addr: handle.bar0_phys_addr,
+                    bar2_phys_addr: handle.bar2_phys_addr,
+                    claimed_path: path,
+                },
+            );
+        }
+    }
+}
+
+/// Opens a claimed `sysfs` [`super::DiscoveredPciTpuDevice`] and appends its [`PhysicalChipHandle`].
+///
+/// # Arguments
+///
+/// * `posix` - [`PosixKernelDriverBackend`] for BAR0/BAR2 `mmap`.
+/// * `config` - TPU initialization configuration.
+/// * `dev` - Discovered `sysfs` chip metadata.
+/// * `chip_dev_ids` - Logical [`DeviceId`]s hosted on `dev`.
+/// * `primary_ctx` - Mutable primary chip context (`None` for the first acquired chip).
+/// * `handle_entries` - Accumulated per-chip [`PhysicalChipHandle`] records.
+fn try_open_sysfs_chip(
+    posix: PosixKernelDriverBackend,
+    config: &TpuInitConfig,
+    dev: super::DiscoveredPciTpuDevice,
+    chip_dev_ids: Vec<DeviceId>,
+    primary_ctx: &mut Option<PrimaryChipContext>,
+    handle_entries: &mut Vec<(Vec<DeviceId>, PhysicalChipHandle)>,
+) {
+    let primary_dev_id = chip_dev_ids.first().copied().unwrap_or(DeviceId(0));
+    if let Some(ctx) = primary_ctx.as_mut() {
+        if let Ok(sec_fd) = ctx.hybrid.register_secondary_chip(
+            &dev.device_node_path,
+            dev.driver_mode,
+            &chip_dev_ids,
+        ) {
+            let (bar0_ap, bar2_ap) =
+                map_chip_bar_apertures(posix, crate::types::FileDescriptor(sec_fd), &dev);
+            handle_entries.push((
+                chip_dev_ids,
+                PhysicalChipHandle {
+                    device_id: primary_dev_id,
+                    fd: crate::types::FileDescriptor(sec_fd),
+                    mode: dev.driver_mode,
+                    bar0_aperture: bar0_ap,
+                    bar2_aperture: bar2_ap,
+                    bar0_phys_addr: dev.bar0_phys_addr,
+                    bar2_phys_addr: dev.bar2_phys_addr,
+                    claimed_path: dev.device_node_path,
+                },
+            ));
+        } else {
+            release_claimed_posix_device_node(&dev.device_node_path);
+        }
+    } else if let Ok((real_fd, mut hybrid)) =
+        HybridPosixHardwareBackend::open(&dev.device_node_path, dev.driver_mode, config)
+    {
+        hybrid.register_primary_chip_devices(real_fd, &chip_dev_ids);
+        let (bar0_ap, bar2_ap) =
+            map_chip_bar_apertures(posix, crate::types::FileDescriptor(real_fd), &dev);
+        handle_entries.push((
+            chip_dev_ids,
+            PhysicalChipHandle {
+                device_id: primary_dev_id,
+                fd: crate::types::FileDescriptor(real_fd),
+                mode: dev.driver_mode,
+                bar0_aperture: bar0_ap,
+                bar2_aperture: bar2_ap,
+                bar0_phys_addr: dev.bar0_phys_addr,
+                bar2_phys_addr: dev.bar2_phys_addr,
+                claimed_path: dev.device_node_path.clone(),
+            },
+        ));
+        *primary_ctx = Some(PrimaryChipContext {
+            real_fd,
+            mode: dev.driver_mode,
+            claimed_path: dev.device_node_path,
+            bar0_aperture: bar0_ap,
+            bar2_aperture: bar2_ap,
+            hybrid,
+        });
+    } else {
+        release_claimed_posix_device_node(&dev.device_node_path);
+    }
+}
+
+/// Creates a [`TpuHal`] instance for `config`, scanning `sysfs_pci_dir` and `dev_root`.
+///
+/// Uses [`super::PciDeviceEnumerator::scan_sysfs`] to acquire **all** addressable unowned
+/// physical `/dev/accel0..N-1` (or `/dev/vfio/*`) chips in multi-chip topologies.
 ///
 /// # Arguments
 ///
@@ -3143,14 +4234,59 @@ pub fn create_default_hal_with_sysfs(
         .get("--tpu_driver_mode")
         .is_some_and(|mode| mode == "simulated");
     if !is_sim {
-        for dev in super::PciDeviceEnumerator::scan_sysfs(sysfs_pci_dir, dev_root) {
-            if let Ok(posix_hal) = LinuxDeviceHal::open_with_path(
-                dev.driver_mode,
-                &dev.device_node_path,
-                PosixKernelDriverBackend,
-                config,
-            ) {
-                return Arc::new(posix_hal);
+        let discovered = super::PciDeviceEnumerator::scan_sysfs(sysfs_pci_dir, dev_root);
+        if !discovered.is_empty() {
+            let topology = LinuxDeviceHal::build_topology_spec(config);
+            let chip_groups = addressable_chip_device_groups(&topology);
+            let posix = PosixKernelDriverBackend::new();
+            let mut primary_ctx: Option<PrimaryChipContext> = None;
+            let mut handle_entries: Vec<(Vec<DeviceId>, PhysicalChipHandle)> = Vec::new();
+            let discovered_len = u32::try_from(discovered.len()).unwrap_or(1).max(1);
+
+            for (disc_idx, dev) in discovered.into_iter().enumerate() {
+                let target_devs: Option<Vec<DeviceId>> = if config.visible_devices.is_some() {
+                    let idx_u32 = u32::try_from(disc_idx).unwrap_or(0);
+                    chip_groups
+                        .iter()
+                        .find(|(cid, _)| (cid.0 % discovered_len) == idx_u32)
+                        .map(|(_, devs)| devs.clone())
+                } else {
+                    chip_groups
+                        .get(handle_entries.len())
+                        .map(|(_, devs)| devs.clone())
+                };
+                let Some(chip_dev_ids) = target_devs else {
+                    if config.visible_devices.is_none() {
+                        break;
+                    }
+                    continue;
+                };
+                if dev.is_device_owned || !try_claim_posix_device_node(&dev.device_node_path) {
+                    continue;
+                }
+                try_open_sysfs_chip(
+                    posix,
+                    config,
+                    dev,
+                    chip_dev_ids,
+                    &mut primary_ctx,
+                    &mut handle_entries,
+                );
+            }
+
+            if let Some(ctx) = primary_ctx {
+                let mut hal =
+                    LinuxDeviceHal::with_raw_fd(ctx.mode, ctx.hybrid, ctx.real_fd, config);
+                hal.claimed_posix_path = Some(ctx.claimed_path);
+                if let Some(ap0) = ctx.bar0_aperture {
+                    *hal.bar0_aperture.lock() = Some(ap0);
+                }
+                if let Some(ap2) = ctx.bar2_aperture {
+                    *hal.bar2_aperture.lock() = Some(ap2);
+                }
+                populate_chip_handle_map(&hal, handle_entries);
+                let _ = hal.attach_emulated_hardware_resources();
+                return Arc::new(hal);
             }
         }
     }

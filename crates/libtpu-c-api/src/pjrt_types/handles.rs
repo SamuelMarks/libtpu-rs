@@ -219,11 +219,23 @@ impl PJRT_Buffer {
         device_ptr: *mut PJRT_Device,
         memory_ptr: *mut PJRT_Memory,
     ) -> Self {
-        let tile_dims_flat = match &inner.shape.layout {
-            libtpu_core::types::MemoryLayout::Tiled { tile_dims, .. } => tile_dims.clone(),
-            libtpu_core::types::MemoryLayout::Strides { byte_strides } => byte_strides.clone(),
+        let (tile_dims_flat, tile_dim_sizes) = match &inner.shape.layout {
+            libtpu_core::types::MemoryLayout::Tiled {
+                tile_dims,
+                tile_dim_sizes,
+                ..
+            } => (
+                tile_dims.clone(),
+                if tile_dim_sizes.is_empty() {
+                    vec![tile_dims.len()]
+                } else {
+                    tile_dim_sizes.clone()
+                },
+            ),
+            libtpu_core::types::MemoryLayout::Strides { byte_strides } => {
+                (byte_strides.clone(), vec![byte_strides.len()])
+            }
         };
-        let tile_dim_sizes = vec![tile_dims_flat.len()];
         let dynamic_dim_indices = inner
             .shape
             .dynamic_dims
@@ -315,7 +327,7 @@ impl PJRT_Executable {
     #[must_use]
     pub fn new(inner: PjrtCoreExecutable) -> Self {
         let num_outputs = inner.program.output_shapes.len().max(1);
-        let num_params = inner.program.parameter_shapes.len().max(1);
+        let num_params = inner.program.parameter_shapes.len();
         let mut output_element_types = Vec::with_capacity(inner.program.output_shapes.len());
         let mut output_dims_flat = Vec::new();
         let mut output_dim_sizes = Vec::with_capacity(inner.program.output_shapes.len());
@@ -942,11 +954,15 @@ pub struct PJRT_ProcessInfo {
 
 /// Selects the minimum valid PJRT `struct_size` given an optional `LIBTPU_PJRT_API_MINOR_VERSION` value.
 ///
+/// Per the `OpenXLA` PJRT C ABI backward-compatibility contract, a `v0.117` plugin accepts
+/// older minor-version `struct_size`s (`>= legacy_size`) by default unless strict `>= 117`
+/// validation is explicitly requested via `LIBTPU_PJRT_API_MINOR_VERSION`.
+///
 /// # Arguments
 ///
 /// * `minor_env` - Optional string value of `LIBTPU_PJRT_API_MINOR_VERSION`.
-/// * `default_size` - Standard PJRT `v0.117` minimum struct byte size.
-/// * `legacy_size` - Negotiated legacy (`< v0.117`) minimum struct byte size.
+/// * `default_size` - Strict PJRT `v0.117` minimum struct byte size.
+/// * `legacy_size` - Backward-compatible `OpenXLA` (`< v0.117`) minimum struct byte size.
 #[must_use]
 pub(crate) fn select_min_struct_size(
     minor_env: Option<&str>,
@@ -954,21 +970,31 @@ pub(crate) fn select_min_struct_size(
     legacy_size: usize,
 ) -> usize {
     match minor_env.and_then(|s| s.parse::<i32>().ok()) {
-        Some(v) if v < 117 => legacy_size,
-        _ => default_size,
+        Some(v) if v >= 117 => default_size,
+        _ => legacy_size,
     }
 }
 
 /// Trait implemented by every `PJRT_*_Args` C ABI struct providing its exact minimum valid
 /// `struct_size` (`PJRT_STRUCT_SIZE(type, last_field)`) as disassembled from `libtpu.so`.
 pub trait PjrtArgsStruct: Sized {
-    /// Minimum valid `struct_size` accepted by `PJRT_CheckMatchingStructSizes` in `libtpu.so` (`v0.117`).
+    /// Minimum valid `struct_size` in strict `v0.117` mode (`LIBTPU_PJRT_API_MINOR_VERSION=117`).
     const MIN_STRUCT_SIZE: usize = size_of::<Self>();
 
-    /// Minimum valid `struct_size` when negotiating an earlier PJRT minor version (`LIBTPU_PJRT_API_MINOR_VERSION < 117`).
+    /// Backward-compatible minimum valid `struct_size` across earlier `OpenXLA` PJRT minor versions.
     const LEGACY_MIN_STRUCT_SIZE: usize = Self::MIN_STRUCT_SIZE;
 
-    /// Returns [`Self::LEGACY_MIN_STRUCT_SIZE`] when `LIBTPU_PJRT_API_MINOR_VERSION < 117`, else [`Self::MIN_STRUCT_SIZE`].
+    /// Returns the number of bytes safe to copy back to caller memory when `actual_size < size_of::<Self>()`.
+    ///
+    /// # Arguments
+    ///
+    /// * `actual_size` - Validated `struct_size` byte count supplied by the caller.
+    #[must_use]
+    fn writeback_size(actual_size: usize) -> usize {
+        actual_size.min(size_of::<Self>())
+    }
+
+    /// Returns the active minimum `struct_size` according to `LIBTPU_PJRT_API_MINOR_VERSION`.
     #[must_use]
     fn effective_min_struct_size() -> usize {
         select_min_struct_size(

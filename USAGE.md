@@ -2,7 +2,7 @@
 
 `libtpu-rs` is a clean-room, pure-Rust drop-in replacement for the Google Cloud TPU runtime library (`libtpu` v0.0.53.1). It exports the exact C11 binary ABI expected by OpenXLA PJRT (`GetPjrtApi` v0.117 + 18 chained TPU extensions), the TPU monitoring SDK (`GetLibtpuSdkApi`), legacy TensorFlow TPU symbols (`TfTpu_*`, `TpuDriver_*`, `TpuProfiler_*`, `TpuEmbeddingEngine_*`), a zero-exception C++20 RAII + `Result<T>` SDK, and `PyO3` (`abi3-py39` + PEP 703 `cp314t`/`cp315t` free-threaded) native Python extensions (`libtpu._C` and `libtpu/sdk.so`) with unified `SharedTpuRuntimeState` telemetry and zero-copy NumPy / PEP 3118 / DLPack interop.
 
-By default, `PJRT_Client_Create` (`HalBackend::from_config`) executes programs through `LinuxDeviceHal<VirtualVfioGasketDevice>` — driving real `VFIO` `0x3B` and `Gasket` `0xDC` kernel ioctl payloads, IOMMU DMA mappings, authentic `csr_register_map.json` BAR0/GCSR register doorbells, and generation-exact binary VLIW/SparseCore bitstreams on the cycle-accurate architectural emulator across **Linux, macOS, and Windows** (or `SimulatedTpuHal` when `--tpu_driver_mode=simulated` is set). Rust callers invoking `create_default_hal()` automatically scan `/sys/bus/pci/devices` and `/dev` to bind `PosixKernelDriverBackend` when real Cloud TPU PCIe (`0x1ae0`) `/dev/vfio/*` or `/dev/accel*` device nodes are present, falling back cleanly to `VirtualVfioGasketDevice` otherwise.
+By default, both `PJRT_Client_Create` and `PjrtCoreClient::from_config` (`create_default_hal()`) automatically scan `/sys/bus/pci/devices` and `/dev` on Linux to bind physical Cloud TPU PCIe (`0x1ae0`) `/dev/accel*` and `/dev/vfio/*` device nodes via `HybridPosixHardwareBackend` (acquiring multi-chip ownership, mapping BAR0/BAR2 apertures, and pinning IOMMU buffers via `GASKET_IOCTL_MAP_BUFFER`), falling back cleanly to `LinuxDeviceHal<VirtualVfioGasketDevice>` across **Linux, macOS, and Windows** when physical TPU nodes are absent (or `SimulatedTpuHal` when `--tpu_driver_mode=simulated` is set). Physical BAR2 `TensorCore` doorbell dispatch on bare-metal `/dev/accel*` is gated behind `--xla_tpu_hw_dispatch=true`; see [`BENCHMARKS.md`](BENCHMARKS.md) for live Cloud TPU vs. official `libtpu.so` benchmarks.
 
 ---
 
@@ -62,8 +62,8 @@ pip install .
 | :--- | :--- | :--- |
 | `TPU_LIBRARY_PATH` | Auto-detected | Explicit path to `libtpu.so` / `libtpu.dylib` / `tpu.dll` consumed by JAX and XLA. |
 | `PJRT_NAMES_AND_LIBRARY_PATHS` | `tpu:<path>` | OpenXLA PJRT plugin registration mapping (`<platform>:<library_path>`). |
-| `LIBTPU_INIT_ARGS` | `""` | Space-separated `--flag=value` flags (including `--tpu_generation`, `--tpu_chips_per_host_bounds` / `--chips_per_host`, `--tpu_host_bounds` / `--host_bounds`, and `--xla_tpu_*`). |
-| `TPU_ACCELERATOR_TYPE` | `"v5e"` | Target generation (`v2`, `v3`, `v4`, `v4lite`, `v5e`/`v5lite`, `v5p`, `v6e`/`trillium`, `v7x`/`tpu7x`/`ironwood`). |
+| `LIBTPU_INIT_ARGS` | `""` | Space-separated `--flag=value` flags (including `--tpu_generation`, `--tpu_chips_per_host_bounds` / `--chips_per_host`, `--tpu_host_bounds` / `--host_bounds`, `--tpu_driver_mode=simulated`, `--xla_tpu_hw_dispatch=true`, `--xla_tpu_hw_timeout_ms=<ms>`, and `--xla_tpu_*`). |
+| `TPU_ACCELERATOR_TYPE` | Auto / `"v5e"` | Target generation (`v2`, `v3`, `v4`, `v4lite`, `v5e`/`v5lite`, `v5p`, `v6e`/`trillium`, `v7x`/`tpu7x`/`ironwood`); auto-detected from Linux `sysfs`/`TPU_ENV` when `0x1ae0` hardware is present. |
 | `TPU_CHIPS_PER_HOST_BOUNDS` | `"2,2,1"` | 3D torus chip mesh dimensions per host (`X,Y,Z` or `XxYxZ`). |
 | `TPU_HOST_BOUNDS` | `"1,1,1"` | Global 3D host mesh dimensions across the slice (`X,Y,Z`). |
 | `TPU_WORKER_ID` | `"0"` | Zero-based worker process index in multi-host slices. |
@@ -71,7 +71,7 @@ pip install .
 | `TPU_PREMAPPED_BUFFER_SIZE` | `67108864` | Host pinned / premapped DMA staging buffer size in bytes (`64 MiB` default). |
 | `MEGASCALE_NUM_SLICES` | `"1"` | Number of DCN-connected TPU slices for MegaScale collectives. |
 | `MEGASCALE_SLICE_ID` | `"0"` | Zero-based MegaScale slice identifier for this worker. |
-| `LIBTPU_PJRT_API_MINOR_VERSION` | `"117"` | Optional PJRT minor-version negotiation override (`-1..=256`) for older JAX releases (e.g., `"54"` for JAX 0.4.x). |
+| `LIBTPU_PJRT_API_MINOR_VERSION` | Auto (compat) | Optional PJRT minor-version override (`-1..=256`); accepts OpenXLA backward-compatible `struct_size`s (`JAX 0.4.x–0.6.x`) by default, or enforces strict `v0.117` sizing when set to `"117"`. |
 | `LIBTPU_TRACE_PJRT` | Unset | When set to any value, traces every PJRT C-API vtable call to `stderr`. |
 
 ---
@@ -81,8 +81,8 @@ pip install .
 ```python
 import libtpu
 
-# Configure TPU_LIBRARY_PATH and PJRT_NAMES_AND_LIBRARY_PATHS automatically
-lib_path = libtpu.configure_library_path()
+# Configure TPU_LIBRARY_PATH and PJRT_NAMES_AND_LIBRARY_PATHS automatically (pass for_jax=True to also negotiate legacy jaxlib <= 0.4)
+lib_path = libtpu.configure_library_path(for_jax=True)
 libtpu.set_init_args("--tpu_generation=v6e", "--tpu_chips_per_host_bounds=2,2,1")
 
 import jax
@@ -366,8 +366,8 @@ int main() {
 | :--- | :--- | :---: | :--- | :---: | :---: | :---: | :---: | :---: | :---: |
 | **TPU v2** | Jellyfish (`jfc`) | `0x0027` | Gasket (`0xdc`) | `0x10000` | `8 GiB` (`16 GiB`/chip) | `16 MiB` | `128x128` | `2` / `0` *(BarnaCore)* | `2` |
 | **TPU v3** | Dragonfish (`dfc`) | `0x0027` | Gasket (`0xdc`) | `0x10000` | `16 GiB` (`32 GiB`/chip) | `16 MiB` | `128x128` | `2` / `0` *(BarnaCore)* | `2` |
-| **TPU v4** | Pufferfish (`pfc`) | `0x0056` | Gasket (`0xdc`) / VFIO (`0x3b`) | `0x10001` | `32 GiB` | `32 MiB` | `128x128` | `2` *(Megacore)* / `4` | `1` |
-| **TPU v4lite** | Pufferfish Lite (`pfc`) | `0x005e` | VFIO (`0x3b`) | `0x10001` | `16 GiB` | `16 MiB` | `128x128` | `1` / `0` | `1` |
+| **TPU v4** | Pufferfish (`pfc`) | `0x005e` | Gasket (`0xdc`) / VFIO (`0x3b`) | `0x10001` | `32 GiB` | `32 MiB` | `128x128` | `2` *(Megacore)* / `4` | `1` |
+| **TPU v4lite** | Pufferfish Lite (`pfc`) | `0x0056` | Gasket (`0xdc`) / VFIO (`0x3b`) | `0x10001` | `16 GiB` | `16 MiB` | `128x128` | `1` / `0` | `1` |
 | **TPU v5e** | Viperfish Lite (`vfc`) | `0x0063` | VFIO (`0x3b`) | `0x10001` | `16 GiB` | `32 MiB` | `128x128` | `1` / `2` | `1` |
 | **TPU v5p** | Viperfish (`vfc`) | `0x0062` | VFIO (`0x3b`) | `0x10003` | `95 GiB` | `64 MiB` | `128x128` | `2` *(Megacore)* / `4` | `1` |
 | **TPU v6e** | Ghostfish / Trillium (`gfc`) | `0x006f` | VFIO (`0x3b`) | `0x10003` | `32 GiB` | `64 MiB` | `256x256` | `1` / `2` | `1` |
@@ -383,4 +383,4 @@ Run all formatting, compilation, Clippy/Rustdoc/Ruff/Mypy/Doxygen lints, binary 
 python3 scripts/pre_commit.py all --check
 ```
 
-Individual stages can also be run directly (`fmt`, `build`, `clippy`, `abi`, `proto-sync`, `test`, `shields`).
+Individual stages can also be run directly (`fmt`, `build`, `clippy`, `abi`, `proto-sync`, `test`, `shields`). To rerun local or Cloud TPU benchmarks and refresh [`BENCHMARKS.md`](BENCHMARKS.md), use `python3 scripts/update_benchmarks.py --run-local` or `./scripts/experiment_runner.sh diff-jax` (verified via `python3 scripts/update_benchmarks.py --check`).

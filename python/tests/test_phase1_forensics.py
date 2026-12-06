@@ -15,6 +15,7 @@ from unittest.mock import patch
 
 import pytest
 
+import libtpu
 import scripts.differential_oracle as do
 import scripts.ghidra_lift_isa_and_abi as gl
 import scripts.pre_commit as pc
@@ -1207,21 +1208,8 @@ def test_differential_oracle_full_coverage(tmp_path: Path) -> None:
             ns_backend.compile_to_serialized_executable(corpus[0])
 
     # Test real PJRT compilation, serialization, error handling, and H2D -> Execute -> D2H smoke!
-    repo_root = Path(__file__).resolve().parents[2]
-    real_lib = next(
-        (
-            cand
-            for cand in (
-                repo_root / "target" / "debug" / "libtpu.dylib",
-                repo_root / "target" / "debug" / "libtpu.so",
-                repo_root / "target" / "release" / "libtpu.dylib",
-                repo_root / "target" / "release" / "libtpu.so",
-            )
-            if cand.exists()
-        ),
-        None,
-    )
-    assert real_lib is not None, "Expected built libtpu shared library in target/"
+    real_lib = Path(libtpu.get_library_path())
+    assert real_lib.exists(), f"Expected built libtpu shared library at {real_lib}"
     real_backend = do.LibtpuSharedLibraryBackend(real_lib)
     assert real_backend.api_pointer != 0
     summaries = do.run_differential_corpus(real_backend, corpus[:3])
@@ -1320,6 +1308,63 @@ def test_differential_oracle_full_coverage(tmp_path: Path) -> None:
     )
     summary_all = do.decode_serialized_executable_wire_summary(case0, all_wire_types)
     assert summary_all.wire_field_numbers == (1, 2, 3, 4)
+
+    # Length-prefixed Google `libtpu.so` `PJRT_Executable_Serialize` envelope (`>= 64` bytes)
+    lp_hdr = b"\x08\x01\x10\x01\x1a\x20" + (b"\xaa" * 32)
+    lp_blob = bytes([len(lp_hdr)]) + lp_hdr + (b"\xff" * 40)
+    lp_summary = do.decode_serialized_executable_wire_summary(case0, lp_blob)
+    assert lp_summary.wire_field_numbers == (1, 2, 3)
+
+    # Plain `>= 64`-byte protobuf payload (non-length-prefixed envelope branch)
+    plain_64 = b"\x12\x40" + (b"z" * 64)
+    assert do.decode_serialized_executable_wire_summary(case0, plain_64).wire_field_numbers == (2,)
+
+    # `v7x` fallback to `TPU v6 lite:2x2` when older reference `libtpu.so` lacks `TPU7x`
+    v7x_case = do.OracleProgramCase(
+        case_id="v7x_fb",
+        generation="v7x",
+        topology_spec="TPU7x:2x2x1",
+        dialect_kind="stablehlo",
+        op_name="stablehlo.add",
+        mlir_text=case0.mlir_text,
+    )
+    orig_call = real_backend._call_pjrt
+    seen_topos: list[bytes] = []
+
+    def _mock_v7x_fb(slot: int, args_obj: ctypes.Structure) -> None:
+        """Simulates `PJRT_TopologyDescription_Create` rejecting `TPU7x` once before falling back.
+
+        Args:
+            slot: PJRT vtable byte offset.
+            args_obj: Typed `ctypes.Structure` argument payload.
+        """
+        if slot == 0x2B8:
+            tname = getattr(args_obj, "topology_name", b"")
+            seen_topos.append(tname)
+            if tname == b"TPU7x:2x2x1":
+                raise do.DifferentialOracleError("Invalid TPU external name: TPU7x")
+        orig_call(slot, args_obj)
+
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr(real_backend, "_call_pjrt", _mock_v7x_fb)
+        fb_bytes = real_backend.compile_to_serialized_executable(v7x_case)
+        assert len(fb_bytes) > 0
+        assert seen_topos == [b"TPU7x:2x2x1", b"TPU v6 lite:2x2"]
+
+        def _always_fail(slot: int, args_obj: ctypes.Structure) -> None:
+            """Simulates an unconditional `PJRT_TopologyDescription_Create` failure.
+
+            Args:
+                slot: PJRT vtable byte offset.
+                args_obj: Typed `ctypes.Structure` argument payload.
+            """
+            if slot == 0x2B8:
+                raise do.DifferentialOracleError("boom")
+            orig_call(slot, args_obj)
+
+        mp.setattr(real_backend, "_call_pjrt", _always_fail)
+        with pytest.raises(do.DifferentialOracleError, match="boom"):
+            real_backend.compile_to_serialized_executable(case0)
 
     with pytest.raises(do.DifferentialOracleError, match="Truncated protobuf varint"):
         do.decode_serialized_executable_wire_summary(case0, b"\x80")

@@ -1093,7 +1093,7 @@ impl CompiledProgram {
             }
         }
 
-        if param_shapes.is_empty() {
+        if param_shapes.is_empty() && bundles.is_empty() && proto.host_program_shape.is_none() {
             let arity = root_op.arity();
             for _ in 0..arity {
                 param_shapes.push(Shape {
@@ -1966,7 +1966,7 @@ impl CompiledProgram {
         let mut next_slot = 0_usize;
 
         // Extract `func.func @main(...) -> ...` signature shapes and SSA parameter names when present
-        let _ = text
+        let has_explicit_func_sig = text
             .split_once("func.func")
             .and_then(|(_, after_func)| after_func.split_once('('))
             .and_then(|(_, after_open)| after_open.split_once(')'))
@@ -1992,7 +1992,8 @@ impl CompiledProgram {
                         });
                     }
                 });
-            });
+            })
+            .is_some();
 
         if explicit_param_shapes.is_empty() {
             for segment in text.split("tensor<").skip(1) {
@@ -2107,7 +2108,7 @@ impl CompiledProgram {
             });
         }
 
-        if explicit_param_shapes.is_empty() {
+        if !has_explicit_func_sig && explicit_param_shapes.is_empty() {
             for _ in 0..default_inputs {
                 explicit_param_shapes.push(Shape {
                     element_type: elem_type,

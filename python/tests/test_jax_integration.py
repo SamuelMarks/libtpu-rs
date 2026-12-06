@@ -32,18 +32,21 @@ jax = pytest.importorskip("jax")
 jnp = pytest.importorskip("jax.numpy")
 
 
-def _detect_jax_pjrt_minor_version(lib_path: str) -> str:
-    """Detects the PJRT C API minor version expected by the installed `jaxlib` runtime.
+def _detect_jax_pjrt_minor_version(lib_path: str) -> str | None:
+    """Detects any legacy PJRT C API minor version override needed by `jaxlib` (`<= 0.4`).
 
     Args:
         lib_path: Absolute filesystem path to the compiled `libtpu` shared library.
 
     Returns:
-        Minor version string (e.g. `"54"` for JAX 0.4.x or `"117"` for OpenXLA PJRT v0.117).
+        Minor version string (e.g. `"54"` for JAX 0.4.x), or `None` when zero-config `v0.117` works.
     """
     probe_env = os.environ.copy()
     probe_env.pop("LIBTPU_PJRT_API_MINOR_VERSION", None)
-    probe_env["PJRT_NAMES_AND_LIBRARY_PATHS"] = f"tpu:{lib_path}"
+    if sys.platform != "linux":
+        probe_env["PJRT_NAMES_AND_LIBRARY_PATHS"] = f"tpu:{lib_path}"
+    else:
+        probe_env.pop("PJRT_NAMES_AND_LIBRARY_PATHS", None)
     probe_env["TPU_LIBRARY_PATH"] = lib_path
     probe_env["JAX_PLATFORMS"] = "tpu,cpu"
     proc = subprocess.run(
@@ -54,10 +57,10 @@ def _detect_jax_pjrt_minor_version(lib_path: str) -> str:
         check=False,
     )
     if proc.returncode == 0:
-        return "117"
+        return None
     combined = f"{proc.stdout}\n{proc.stderr}"
     match = re.search(r"framework PJRT API version 0\.(\d+)", combined)
-    return match.group(1) if match is not None else "54"
+    return match.group(1) if match is not None else None
 
 
 def _make_shard_map(fn: Any, *, mesh: Any, in_specs: Any, out_specs: Any) -> Any:
@@ -93,8 +96,13 @@ def _make_shard_map(fn: Any, *, mesh: Any, in_specs: Any, out_specs: Any) -> Any
 
 @pytest.fixture(scope="module", autouse=True)
 def _configure_jax_tpu_plugin_env() -> Iterator[None]:
-    """Configures `PJRT_NAMES_AND_LIBRARY_PATHS` for `jax` and restores env vars on teardown."""
-    lib_path = libtpu.configure_library_path()
+    """Configures `TPU_LIBRARY_PATH` for `jax` and restores env vars on teardown."""
+    lib_path = (
+        os.environ.get("TPU_LIBRARY_PATH")
+        if os.environ.get("TPU_LIBRARY_PATH")
+        else libtpu.get_library_path()
+    )
+    assert lib_path is not None
     saved = {
         key: os.environ.get(key)
         for key in (
@@ -104,8 +112,15 @@ def _configure_jax_tpu_plugin_env() -> Iterator[None]:
             "JAX_PLATFORMS",
         )
     }
-    os.environ["LIBTPU_PJRT_API_MINOR_VERSION"] = _detect_jax_pjrt_minor_version(lib_path)
-    os.environ["PJRT_NAMES_AND_LIBRARY_PATHS"] = f"tpu:{lib_path}"
+    detected = _detect_jax_pjrt_minor_version(lib_path)
+    if detected is not None:
+        os.environ["LIBTPU_PJRT_API_MINOR_VERSION"] = detected
+    else:
+        os.environ.pop("LIBTPU_PJRT_API_MINOR_VERSION", None)
+    if sys.platform != "linux":
+        os.environ["PJRT_NAMES_AND_LIBRARY_PATHS"] = f"tpu:{lib_path}"
+    else:
+        os.environ.pop("PJRT_NAMES_AND_LIBRARY_PATHS", None)
     os.environ["TPU_LIBRARY_PATH"] = lib_path
     os.environ["JAX_PLATFORMS"] = "tpu,cpu"
     yield
@@ -456,3 +471,67 @@ def test_jax_pallas_mosaic_pure_callback_transformer_and_profiler(tmp_path: Path
     xplane_files = list(trace_dir.rglob("*.xplane.pb"))
     assert len(xplane_files) >= 1
     assert xplane_files[0].stat().st_size > 0
+
+
+def test_jax_zero_arg_iota_constants_and_pmap_collectives() -> None:
+    """Verifies zero-config startup, zero-arg `arange`/`ones`, and multi-chip `jax.pmap`."""
+    lax: Any = pytest.importorskip("jax.lax")
+
+    raw_env = os.environ.copy()
+    py_root = str(Path(__file__).resolve().parents[1])
+    existing_pp = raw_env.get("PYTHONPATH", "")
+    raw_env["PYTHONPATH"] = f"{py_root}{os.pathsep}{existing_pp}" if existing_pp else py_root
+    lib_path = os.environ.get("TPU_LIBRARY_PATH") or libtpu.get_library_path()
+    raw_env["TPU_LIBRARY_PATH"] = lib_path
+    if sys.platform != "linux":
+        raw_env["PJRT_NAMES_AND_LIBRARY_PATHS"] = f"tpu:{lib_path}"
+    else:
+        raw_env.pop("PJRT_NAMES_AND_LIBRARY_PATHS", None)
+    raw_env["JAX_PLATFORMS"] = "tpu,cpu"
+    raw_env.pop("LIBTPU_PJRT_API_MINOR_VERSION", None)
+    detected_minor = _detect_jax_pjrt_minor_version(lib_path)
+    pre_init = (
+        "import libtpu; libtpu.configure_library_path(for_jax=True); "
+        if (detected_minor is not None and int(detected_minor) < 56)
+        else ""
+    )
+    sub = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            f"{pre_init}import jax, jax.numpy as jnp; assert len(jax.devices('tpu')) >= 1; "
+            "assert jnp.arange(4, dtype=jnp.float32).tolist() == [0.0, 1.0, 2.0, 3.0]",
+        ],
+        env=raw_env,
+        capture_output=True,
+        text=True,
+        timeout=60,
+        check=False,
+    )
+    assert sub.returncode == 0, sub.stderr
+
+    tpu_devs, _ = _tpu_and_cpu_devices()
+    n_chips = len(tpu_devs)
+    seq = jnp.arange(n_chips * 4, dtype=jnp.float32).reshape(n_chips, 4)
+    np.testing.assert_allclose(
+        np.asarray(seq),
+        np.arange(n_chips * 4, dtype=np.float32).reshape(n_chips, 4),
+    )
+    ones = jnp.ones((4,), dtype=jnp.float32)
+    np.testing.assert_allclose(np.asarray(ones), np.ones((4,), dtype=np.float32))
+
+    def _replica_psum(v: Any) -> Any:
+        """Sums `v` across all TPU replicas along axis `'i'`.
+
+        Args:
+            v: Per-replica tensor slice.
+
+        Returns:
+            All-reduced replica sum.
+        """
+        return lax.psum(v, "i")
+
+    pmap_out = jax.pmap(_replica_psum, axis_name="i")(seq)
+    expected_row = np.arange(n_chips * 4, dtype=np.float32).reshape(n_chips, 4).sum(axis=0)
+    for idx in range(n_chips):
+        np.testing.assert_allclose(np.asarray(pmap_out[idx]), expected_row, rtol=1e-5, atol=1e-5)

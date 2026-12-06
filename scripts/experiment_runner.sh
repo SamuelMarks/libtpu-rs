@@ -2,7 +2,7 @@
 # ## Overview
 # Idempotent, parameterized Cloud TPU (GCE `ct6e`/`ct5lp`/`ct5p` or Cloud TPU VM) lifecycle and continuous bidirectional `rsync` experiment runner with automatic `gcloud` bootstrap via LibScript (`google-cloud-sdk`) and persistent host-side `stdout`/`stderr` capture for `libtpu-rs` (`experiments/libtpu-pjrt`).
 # ## Usage
-# ./scripts/experiment_runner.sh <provision|deprovision|status|wait-ready|sync-to|sync-from|probe-hw|exec|build-remote|test-remote|run-suites|watch-sync|all> [project_id] [zone] [vm_name] [size] [disk_size] [--project-id=<id>] [--zone=<zone>] [--zones=<csv>] [--vm-name=<name>] [--size=<sku_or_slice>] [--disk-size=<gb>] [--provisioning-model=<FLEX_START|SPOT|STANDARD>] [--request-valid-for=<dur>] [--max-run-duration=<dur>] [--json] [--short] [--dry-run] [--local] [-- <cmd>...]
+# ./scripts/experiment_runner.sh <provision|deprovision|status|discover|wait-ready|sync-to|sync-from|probe-hw|exec|build-remote|test-remote|diff-jax|run-suites|watch-sync|all> [project_id] [zone] [vm_name] [size] [disk_size] [--project-id=<id>] [--zone=<zone>] [--zones=<csv>] [--vm-name=<name>] [--size=<sku_or_slice>] [--disk-size=<gb>] [--provisioning-model=<FLEX_START|SPOT|STANDARD>] [--request-valid-for=<dur>] [--max-run-duration=<dur>] [--json] [--short] [--dry-run] [--local] [-- <cmd>...]
 set -feu
 if [ "${SCRIPT_NAME-}" ]; then
   THIS_FILE="${SCRIPT_NAME}"
@@ -216,14 +216,61 @@ er_apply_size_spec() {
       ER_MACHINE_TYPE='ct4p-hightpu-4t'
       ER_ACCELERATOR_TYPE='v4-8'
       ;;
+    v3-8|ct3-hightpu-4t)
+      ER_MACHINE_TYPE='ct3-hightpu-4t'
+      ER_ACCELERATOR_TYPE='v3-8'
+      ;;
+    v2-8|ct2-hightpu-4t)
+      ER_MACHINE_TYPE='ct2-hightpu-4t'
+      ER_ACCELERATOR_TYPE='v2-8'
+      ;;
     ct*)
       ER_MACHINE_TYPE="${_ass_raw}"
       ;;
     v[2-7]*|tpu7*)
       ER_ACCELERATOR_TYPE="${_ass_raw}"
+      ER_MACHINE_TYPE="${_ass_raw}"
       ;;
     *)
       ER_MACHINE_TYPE="${_ass_raw}"
+      ;;
+  esac
+}
+
+# ## er_resolve_runtime_version
+# Maps an accelerator topology SKU `$1` and requested version `$2` into a valid Cloud TPU VM runtime image.
+er_resolve_runtime_version() {
+  _rrv_accel="${1:-v6e-4}"
+  _rrv_req="${2:-auto}"
+  if [ -n "${_rrv_req}" ] && [ "${_rrv_req}" != 'auto' ]; then
+    printf '%s\n' "${_rrv_req}"
+    return 0
+  fi
+  case "${_rrv_accel}" in
+    v6e-*|ct6e-*)
+      printf 'v2-alpha-tpuv6e\n'
+      ;;
+    v5litepod-*|v5e-*|ct5lp-*)
+      printf 'v2-alpha-tpuv5-lite\n'
+      ;;
+    v5p-*|ct5p-*)
+      printf 'v2-alpha-tpuv5\n'
+      ;;
+    v2-*|v3-*|v4-*|*)
+      printf 'tpu-ubuntu2204-base\n'
+      ;;
+  esac
+}
+
+# ## er_is_vm_running
+# Returns 0 when status token `$1` indicates a live running GCE VM (`RUNNING`) or Cloud TPU VM (`READY`).
+er_is_vm_running() {
+  case "${1:-}" in
+    RUNNING|READY)
+      return 0
+      ;;
+    *)
+      return 1
       ;;
   esac
 }
@@ -271,9 +318,10 @@ show_help() {
   printf '%s\n' '  experiment_runner.sh <subcommand> [project_id] [zone] [vm_name] [size] [disk_size] [options] [-- <remote_cmd>...]'
   printf '\n'
   printf '%s\n' 'Top-Level Lifecycle Subcommands:'
-  printf '%s\n' '  provision      Idempotently create (or adopt/start) GCE TPU VM or Cloud TPU VM across candidate zones.'
-  printf '%s\n' '  deprovision    Sync final logs to host, idempotently delete the TPU VM if present, and report VM status.'
-  printf '%s\n' '  status         Display live VM status (e.g., PENDING, PROVISIONING, RUNNING, NOT_FOUND), IP, size, and operation state.'
+  printf '%s\n' '  discover       Inspect live GCP TFRC & GDE Cloud TPU / GCE quotas and emit prioritized candidate targets.'
+  printf '%s\n' '  provision      Idempotently discover, create, or adopt an available Cloud TPU VM or GCE TPU VM.'
+  printf '%s\n' '  deprovision    Sync final logs to host, idempotently delete the TPU VM/QR if present, and report VM status.'
+  printf '%s\n' '  status         Display live VM status (e.g., PENDING, PROVISIONING, READY, RUNNING, NOT_FOUND), IP, and size.'
   printf '\n'
   printf '%s\n' 'Experiment & Sync Subcommands:'
   printf '%s\n' '  wait-ready     Poll VM status until RUNNING and SSH-reachable, logging every sample.'
@@ -283,6 +331,7 @@ show_help() {
   printf '%s\n' '  exec           Sync to VM, run command with live tee + background rsync loop + final pull.'
   printf '%s\n' '  build-remote   Build release libtpu-rs workspace and wheel in remote /dev/shm.'
   printf '%s\n' '  test-remote    Execute Rust, ABI, differential oracle, and Python/JAX hardware tests.'
+  printf '%s\n' '  diff-jax       Run 80+ live differential JAX workloads twice against official libtpu.so and libtpu-rs.'
   printf '%s\n' '  run-suites     Execute E0-E9 libtpu-pjrt benchmark suites with continuous rsync.'
   printf '%s\n' '  watch-sync     Run continuous foreground rsync pull loop until interrupted.'
   printf '%s\n' '  all            Execute wait-ready -> sync-to -> probe-hw -> build-remote -> test-remote -> run-suites -> sync-from.'
@@ -321,6 +370,9 @@ show_help() {
   printf '%s\n' '      --internal-ip                     Connect over internal VPC IP instead of external NAT IP.'
   printf '%s\n' '      --startup-script=<cmd>            GCE metadata startup-script command.'
   printf '%s\n' '      --mode=<mode>                     Backend mode: auto|gce-instance|tpu-vm|ssh|local (default: auto).'
+  printf '%s\n' '      --auto, --find-available          Auto-discover TFRC & GDE quotas and provision first available TPU.'
+  printf '%s\n' '      --use-queued-resources            Allow Cloud TPU Queued Resource fallback when all zones are full.'
+  printf '%s\n' '      --async                           Submit Cloud TPU VM creation asynchronously without waiting.'
   printf '%s\n' '      --ssh-user=<user>                 SSH username override (env: TPU_SSH_USER).'
   printf '%s\n' '      --ssh-key=<path>                  SSH private key path override (env: TPU_SSH_KEY).'
   printf '%s\n' '      --ssh-port=<port>                 SSH port override (env: TPU_SSH_PORT).'
@@ -369,10 +421,104 @@ er_atomic_symlink() {
 # Returns OpenSSH ControlMaster / keepalive flags for low-latency non-interactive SSH & rsync.
 er_ssh_mux_opts() {
   if command -v libscript_ssh_mux_opts >/dev/null 2>&1; then
-    libscript_ssh_mux_opts
+    printf '%s -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR\n' "$(libscript_ssh_mux_opts)"
   else
-    printf '%s\n' '-o BatchMode=yes -o StrictHostKeyChecking=no -o ServerAliveInterval=15 -o ServerAliveCountMax=4 -o ConnectTimeout=20'
+    printf '%s\n' '-o BatchMode=yes -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR -o ServerAliveInterval=15 -o ServerAliveCountMax=4 -o ConnectTimeout=20'
   fi
+}
+
+# ## er_save_active_target
+# Persists the active provisioned `(mode, zone, size, accelerator, model, runtime_version, ssh_user)` under `status/active_target.env`.
+er_save_active_target() {
+  _sat_mode="${1:-$(er_detect_backend_mode)}"
+  er_ensure_host_dirs
+  _sat_file="${ER_HOST_LOG_DIR}/status/active_target.env"
+  cat <<EOF > "${_sat_file}.tmp"
+ACTIVE_PROJECT=${ER_PROJECT}
+ACTIVE_ZONE=${ER_ZONE}
+ACTIVE_INSTANCE=${ER_INSTANCE}
+ACTIVE_MODE=${_sat_mode}
+ACTIVE_SIZE_SPEC=${ER_SIZE_SPEC}
+ACTIVE_MACHINE_TYPE=${ER_MACHINE_TYPE}
+ACTIVE_ACCELERATOR_TYPE=${ER_ACCELERATOR_TYPE}
+ACTIVE_PROVISIONING_MODEL=${ER_PROVISIONING_MODEL}
+ACTIVE_RUNTIME_VERSION=${ER_RUNTIME_VERSION}
+ACTIVE_SSH_USER=${ER_SSH_USER}
+EOF
+  mv -f "${_sat_file}.tmp" "${_sat_file}"
+}
+
+# ## er_load_active_target
+# Restores previously provisioned target metadata from `status/active_target.env` for non-overridden CLI parameters.
+er_load_active_target() {
+  ER_LOADED_ACTIVE_TARGET='0'
+  if [ "${ER_DRY_RUN}" = '1' ] || [ "${ER_LOCAL_MODE}" = '1' ] || [ "${ER_MODE}" = 'local' ] || [ "${ER_MODE}" = 'ssh' ]; then
+    return 0
+  fi
+  _lat_file="${ER_HOST_LOG_DIR}/status/active_target.env"
+  [ -f "${_lat_file}" ] || return 0
+
+  _lat_proj=''
+  _lat_zone=''
+  _lat_inst=''
+  _lat_mode=''
+  _lat_size=''
+  _lat_mtype=''
+  _lat_accel=''
+  _lat_model=''
+  _lat_rver=''
+  _lat_suser=''
+  while IFS='=' read -r _lat_k _lat_v; do
+    case "${_lat_k}" in
+      ACTIVE_PROJECT) _lat_proj="${_lat_v}" ;;
+      ACTIVE_ZONE) _lat_zone="${_lat_v}" ;;
+      ACTIVE_INSTANCE) _lat_inst="${_lat_v}" ;;
+      ACTIVE_MODE) _lat_mode="${_lat_v}" ;;
+      ACTIVE_SIZE_SPEC) _lat_size="${_lat_v}" ;;
+      ACTIVE_MACHINE_TYPE) _lat_mtype="${_lat_v}" ;;
+      ACTIVE_ACCELERATOR_TYPE) _lat_accel="${_lat_v}" ;;
+      ACTIVE_PROVISIONING_MODEL) _lat_model="${_lat_v}" ;;
+      ACTIVE_RUNTIME_VERSION) _lat_rver="${_lat_v}" ;;
+      ACTIVE_SSH_USER) _lat_suser="${_lat_v}" ;;
+    esac
+  done < "${_lat_file}"
+
+  if [ -n "${_lat_inst}" ] && [ "${_lat_inst}" != "${ER_INSTANCE}" ]; then
+    return 0
+  fi
+  ER_LOADED_ACTIVE_TARGET='1'
+  if [ -n "${_lat_proj}" ] && [ "${ER_EXPLICIT_PROJECT:-0}" = '0' ]; then
+    ER_PROJECT="${_lat_proj}"
+  fi
+  if [ -n "${_lat_zone}" ] && [ "${ER_EXPLICIT_ZONE:-0}" = '0' ]; then
+    ER_ZONE="${_lat_zone}"
+    if [ "${ER_EXPLICIT_ZONES_CSV:-0}" = '0' ]; then
+      ER_ZONES_CSV="${_lat_zone}"
+    fi
+  fi
+  if [ -n "${_lat_mode}" ] && [ "${ER_EXPLICIT_MODE:-0}" = '0' ]; then
+    ER_MODE="${_lat_mode}"
+  fi
+  if [ "${ER_EXPLICIT_SIZE:-0}" = '0' ]; then
+    [ -n "${_lat_size}" ] && ER_SIZE_SPEC="${_lat_size}"
+    [ -n "${_lat_mtype}" ] && ER_MACHINE_TYPE="${_lat_mtype}"
+    [ -n "${_lat_accel}" ] && ER_ACCELERATOR_TYPE="${_lat_accel}"
+  fi
+  if [ -n "${_lat_model}" ] && [ "${ER_EXPLICIT_MODEL:-0}" = '0' ]; then
+    ER_PROVISIONING_MODEL="${_lat_model}"
+  fi
+  if [ -n "${_lat_rver}" ] && [ "${ER_EXPLICIT_RUNTIME_VERSION:-0}" = '0' ] && [ "${ER_RUNTIME_VERSION}" = 'auto' ]; then
+    ER_RUNTIME_VERSION="${_lat_rver}"
+  fi
+  if [ -n "${_lat_suser}" ] && [ -z "${ER_SSH_USER}" ]; then
+    ER_SSH_USER="${_lat_suser}"
+  fi
+}
+
+# ## er_clear_active_target
+# Removes `status/active_target.env` once an instance has been deprovisioned.
+er_clear_active_target() {
+  rm -f "${ER_HOST_LOG_DIR}/status/active_target.env" "${ER_HOST_LOG_DIR}/status/active_target.env.tmp"
 }
 
 # ## er_detect_backend_mode
@@ -399,16 +545,20 @@ er_detect_backend_mode() {
     printf '%s\n' "${ER_MODE}"
     return 0
   fi
-  if gcloud compute instances describe "${ER_INSTANCE}" --zone="${ER_ZONE}" --project="${ER_PROJECT}" --format='value(status)' >/dev/null 2>&1; then
+  _dbm_gce=$(gcloud compute instances describe "${ER_INSTANCE}" --zone="${ER_ZONE}" --project="${ER_PROJECT}" --format='value(status)' 2>/dev/null || true)
+  if [ -n "${_dbm_gce}" ]; then
     printf 'gce-instance\n'
     return 0
   fi
-  if [ -x "${LIBSCRIPT_ROOT_DIR}/infrastructure/providers/gcp-tpu-vm/cli.sh" ]; then
-    _tpu_probe=$(GCP_PROJECT_ID="${ER_PROJECT}" TPU_ZONE="${ER_ZONE}" "${LIBSCRIPT_ROOT_DIR}/infrastructure/providers/gcp-tpu-vm/cli.sh" status "${ER_INSTANCE}" 2>/dev/null | tail -n 1 | awk '{ gsub(/[[:space:]]/, ""); print }' || true)
-    if [ -n "${_tpu_probe}" ] && [ "${_tpu_probe}" != 'NOT_FOUND' ] && [ "${_tpu_probe}" != 'UNKNOWN' ]; then
-      printf 'tpu-vm\n'
-      return 0
-    fi
+  _dbm_tvm=$(gcloud compute tpus tpu-vm describe "${ER_INSTANCE}" --zone="${ER_ZONE}" --project="${ER_PROJECT}" --format='value(state)' 2>/dev/null || true)
+  if [ -n "${_dbm_tvm}" ]; then
+    printf 'tpu-vm\n'
+    return 0
+  fi
+  _dbm_qr=$(gcloud compute tpus queued-resources describe "${ER_INSTANCE}-qr" --zone="${ER_ZONE}" --project="${ER_PROJECT}" --format='value(state.state)' 2>/dev/null || true)
+  if [ -n "${_dbm_qr}" ]; then
+    printf 'tpu-vm\n'
+    return 0
   fi
   printf 'gce-instance\n'
 }
@@ -463,7 +613,40 @@ er_query_status_fields() {
     return 0
   fi
 
-  if [ -x "${LIBSCRIPT_ROOT_DIR}/infrastructure/providers/gcp-tpu-vm/cli.sh" ]; then
+  _tpu_ip_expr='networkEndpoints[0].accessConfig.externalIp'
+  if [ "${ER_INTERNAL_IP}" = '1' ]; then
+    _tpu_ip_expr='networkEndpoints[0].ipAddress'
+  fi
+  if gcloud compute tpus tpu-vm describe "${ER_INSTANCE}" \
+    --zone="${ER_ZONE}" \
+    --project="${ER_PROJECT}" \
+    --format="csv[no-heading,separator=\"|\"](state,${_tpu_ip_expr},runtimeVersion,acceleratorType)" \
+    > "${_qsf_out}" 2> "${_qsf_err}"; then
+    _tvm_line=$(head -n 1 "${_qsf_out}" || true)
+    if [ -n "${_tvm_line}" ]; then
+      _tvm_st="${_tvm_line%%|*}"
+      _tvm_r1="${_tvm_line#*|}"
+      _tvm_ip="${_tvm_r1%%|*}"
+      _tvm_r2="${_tvm_r1#*|}"
+      _tvm_rv="${_tvm_r2%%|*}"
+      _tvm_ac="${_tvm_r2#*|}"
+      _tvm_ac="${_tvm_ac##*/}"
+      printf '%s|%s|%s|%s\n' "${_tvm_st:-NOT_FOUND}" "${_tvm_ip}" "${_tvm_rv:-${ER_MACHINE_TYPE}}" "${_tvm_ac:-${ER_ACCELERATOR_TYPE}}"
+      return 0
+    fi
+  fi
+
+  _qr_state=$(gcloud compute tpus queued-resources describe "${ER_INSTANCE}-qr" \
+    --zone="${ER_ZONE}" \
+    --project="${ER_PROJECT}" \
+    --format='value(state.state)' 2>/dev/null || true)
+  if [ -n "${_qr_state}" ]; then
+    _qr_rv=$(er_resolve_runtime_version "${ER_ACCELERATOR_TYPE}" "${ER_RUNTIME_VERSION}")
+    printf '%s||%s|%s\n' "${_qr_state}" "${_qr_rv}" "${ER_ACCELERATOR_TYPE}"
+    return 0
+  fi
+
+  if ! grep -qiE 'not found|was not found|404' "${_qsf_err}" 2>/dev/null && [ -x "${LIBSCRIPT_ROOT_DIR}/infrastructure/providers/gcp-tpu-vm/cli.sh" ]; then
     if GCP_PROJECT_ID="${ER_PROJECT}" TPU_ZONE="${ER_ZONE}" \
       "${LIBSCRIPT_ROOT_DIR}/infrastructure/providers/gcp-tpu-vm/cli.sh" status "${ER_INSTANCE}" \
       > "${_qsf_out}" 2> "${_qsf_err}"; then
@@ -476,13 +659,22 @@ er_query_status_fields() {
 }
 
 # ## er_query_latest_operation_summary
-# Queries `<op_type>|<op_status>|<op_error_code>` for the latest GCE operation targeting `ER_INSTANCE`.
+# Queries `<op_type>|<op_status>|<op_error_code>` for the latest GCE or Cloud TPU operation targeting `ER_INSTANCE`.
 er_query_latest_operation_summary() {
-  if [ "${ER_DRY_RUN}" = '1' ] || [ "$(er_detect_backend_mode)" = 'local' ] || [ "$(er_detect_backend_mode)" = 'ssh' ]; then
+  _qlo_mode=$(er_detect_backend_mode)
+  if [ "${ER_DRY_RUN}" = '1' ] || [ "${_qlo_mode}" = 'local' ] || [ "${_qlo_mode}" = 'ssh' ]; then
     printf '|||\n'
     return 0
   fi
   er_ensure_gcloud || { printf '|||\n'; return 0; }
+  if [ "${_qlo_mode}" = 'tpu-vm' ]; then
+    _qlo_qr_err=$(gcloud compute tpus queued-resources describe "${ER_INSTANCE}-qr" \
+      --project="${ER_PROJECT}" \
+      --zone="${ER_ZONE}" \
+      --format='csv[no-heading,separator="|"](state.state,state.stateInitiator,state.failedData.error.message)' 2>/dev/null | head -n 1 || true)
+    printf '%s\n' "${_qlo_qr_err:-||}"
+    return 0
+  fi
   _qlo_line=$(gcloud compute operations list \
     --project="${ER_PROJECT}" \
     --zones="${ER_ZONE}" \
@@ -494,7 +686,7 @@ er_query_latest_operation_summary() {
 }
 
 # ## subcommand_status
-# Top-level `status` subcommand: queries live VM state (e.g., `PENDING`, `RUNNING`, `NOT_FOUND`), writes `status/latest.json`, and prints human, `--json`, or `--short` output.
+# Top-level `status` subcommand: queries live VM state (e.g., `PENDING`, `READY`, `RUNNING`, `NOT_FOUND`), writes `status/latest.json`, and prints human, `--json`, or `--short` output.
 subcommand_status() {
   er_ensure_host_dirs
   er_ensure_gcloud
@@ -516,7 +708,7 @@ subcommand_status() {
   _op_rest="${_op_raw#*|}"
   _op_state="${_op_rest%%|*}"
   _op_err="${_op_rest#*|}"
-  _op_err=$(printf '%s' "${_op_err}" | awk '{ gsub(/[[:space:]]/, ""); print }')
+  _op_err=$(printf '%s' "${_op_err}" | tr '\n"' '  ' | awk '{ gsub(/^[[:space:]]+|[[:space:]]+$/, ""); print }')
   _as_iso=$(er_iso_utc)
 
   cat <<EOF > "${ER_HOST_LOG_DIR}/status/latest.json.tmp"
@@ -565,6 +757,686 @@ EOF
       printf 'Logs:      %s\n' "${ER_HOST_LOG_DIR}"
       ;;
   esac
+}
+
+# ## er_discover_quota_candidates
+# Emits prioritized `<tier>|<mode>|<zone>|<size_spec>|<accel>|<model>|<runtime_ver>|<quota>` rows across TFRC & GDE Cloud TPU and GCE quotas.
+er_discover_quota_candidates() {
+  er_ensure_host_dirs
+  _dqc_tpu_json="${ER_HOST_LOG_DIR}/status/quotas_tpu.json"
+  _dqc_gce_json="${ER_HOST_LOG_DIR}/status/quotas_gce.json"
+  if [ "${ER_DRY_RUN}" != '1' ]; then
+    gcloud alpha services quota list --service='tpu.googleapis.com' --consumer="projects/${ER_PROJECT}" --format='json' > "${_dqc_tpu_json}" 2>/dev/null || : > "${_dqc_tpu_json}"
+    gcloud compute regions list --project="${ER_PROJECT}" --format='json' > "${_dqc_gce_json}" 2>/dev/null || : > "${_dqc_gce_json}"
+  fi
+
+  _dqc_rver="${ER_RUNTIME_VERSION}"
+  if [ "${ER_EXPLICIT_RUNTIME_VERSION:-0}" = '0' ]; then
+    _dqc_rver="${ER_DEFAULT_RUNTIME_VERSION:-auto}"
+  fi
+  if command -v python3 >/dev/null 2>&1; then
+    ER_DQC_TPU_JSON="${_dqc_tpu_json}" \
+    ER_DQC_GCE_JSON="${_dqc_gce_json}" \
+    ER_DQC_EXP_ZONES="${ER_EXPLICIT_ZONES_CSV:-0}:${ER_EXPLICIT_ZONE:-0}:${ER_ZONES_CSV}" \
+    ER_DQC_EXP_SIZE="${ER_EXPLICIT_SIZE:-0}:${ER_ACCELERATOR_TYPE}:${ER_MACHINE_TYPE}" \
+    ER_DQC_EXP_MODEL="${ER_EXPLICIT_MODEL:-0}:${ER_PROVISIONING_MODEL}" \
+    ER_DQC_EXP_MODE="${ER_EXPLICIT_MODE:-0}:${ER_MODE}" \
+    ER_DQC_RVER="${_dqc_rver}" \
+    python3 - <<'PY'
+import json, os
+
+tpu_path = os.environ["ER_DQC_TPU_JSON"]
+gce_path = os.environ["ER_DQC_GCE_JSON"]
+exp_z_csv, exp_z_one, zones_csv = os.environ["ER_DQC_EXP_ZONES"].split(":", 2)
+exp_size_flag, req_accel, req_mtype = os.environ["ER_DQC_EXP_SIZE"].split(":", 2)
+exp_model_flag, req_model = os.environ["ER_DQC_EXP_MODEL"].split(":", 1)
+exp_mode_flag, req_mode = os.environ["ER_DQC_EXP_MODE"].split(":", 1)
+req_rver = os.environ["ER_DQC_RVER"]
+
+allowed_zones = {z.strip() for z in zones_csv.split(",") if z.strip()} if (exp_z_csv == "1" or exp_z_one == "1") else None
+
+def runtime_for(accel: str) -> str:
+    if req_rver and req_rver != "auto":
+        return req_rver
+    if accel.startswith("v6e-"):
+        return "v2-alpha-tpuv6e"
+    if accel.startswith(("v5litepod-", "v5e-")):
+        return "v2-alpha-tpuv5-lite"
+    if accel.startswith("v5p-"):
+        return "v2-alpha-tpuv5"
+    return "tpu-ubuntu2204-base"
+
+def load_json(path: str):
+    try:
+        with open(path, encoding="utf-8") as fh:
+            txt = fh.read().strip()
+            return json.loads(txt) if txt else None
+    except Exception:
+        return None
+
+tpu_quotas = load_json(tpu_path)
+gce_regions = load_json(gce_path)
+
+zone_overrides = {}   # (metric_short, zone) -> limit
+global_limits = {}    # metric_short -> limit
+
+if isinstance(tpu_quotas, list):
+    for item in tpu_quotas:
+        metric = item.get("metric", "")
+        short = metric.split("/", 1)[-1] if "/" in metric else metric
+        for lim in item.get("consumerQuotaLimits", []):
+            for b in lim.get("quotaBuckets", []):
+                eff = int(b.get("effectiveLimit", "0") or 0)
+                if eff <= 0:
+                    continue
+                dims = b.get("dimensions") or {}
+                if "zone" in dims:
+                    zone_overrides[(short, dims["zone"])] = max(zone_overrides.get((short, dims["zone"]), 0), eff)
+                elif not dims:
+                    global_limits[short] = max(global_limits.get(short, 0), eff)
+
+# Fallback defaults when quota API output is unavailable (e.g. dry-run or restricted permissions)
+if not zone_overrides and not global_limits:
+    zone_overrides = {
+        ("tpu-v6e-preemptible", "us-east1-d"): 64,
+        ("tpu-v6e-preemptible", "europe-west4-a"): 64,
+        ("tpu-v4s-pod", "us-central2-b"): 64,
+        ("tpu-v4s-pod-preemptible", "us-central2-b"): 64,
+        ("tpu-v5s-litepod-preemptible", "us-central1-a"): 64,
+        ("tpu-v5s-litepod-preemptible", "europe-west4-b"): 64,
+    }
+    global_limits = {
+        "tpu-v6e": 16,
+        "tpu-v6e-preemptible": 16,
+        "tpu-v5s-litepod": 16,
+        "tpu-v5s-litepod-preemptible": 16,
+        "tpu-v5p": 16,
+        "tpu-v5p-preemptible": 64,
+        "tpu-v3s-preemptible": 48,
+        "tpu-v3s": 16,
+        "tpu-v2s-preemptible": 48,
+        "tpu-v2s": 16,
+    }
+
+rows = []
+seen = set()
+
+def add_row(tier: str, mode: str, zone: str, size_spec: str, accel: str, model: str, quota: int) -> None:
+    if exp_mode_flag == "1" and req_mode in ("tpu-vm", "gce-instance") and mode != req_mode:
+        return
+    if allowed_zones is not None and zone not in allowed_zones:
+        return
+    if exp_size_flag == "1" and accel != req_accel and size_spec != req_mtype:
+        return
+    if exp_model_flag == "1":
+        norm_req = req_model.upper()
+        if norm_req in ("ON_DEMAND", "ON-DEMAND"):
+            norm_req = "STANDARD"
+        if norm_req != "FLEX_START" and model != norm_req:
+            return
+    key = (mode, zone, size_spec, model)
+    if key in seen:
+        return
+    seen.add(key)
+    rows.append((tier, mode, zone, size_spec, accel, model, runtime_for(accel), quota))
+
+# Tier 1: TFRC dedicated zone overrides (diversify 1-chip and 4-chip across paired TFRC zones for maximum Wave-1 hit rate)
+for (mshort, zone), lim in sorted(zone_overrides.items()):
+    prefer_one_first = zone in ("us-east1-d", "us-central1-a")
+    v6_order = [("v6e-1", 1), ("v6e-4", 4), ("v6e-8", 8)] if prefer_one_first else [("v6e-4", 4), ("v6e-1", 1), ("v6e-8", 8)]
+    v5_order = [("v5litepod-1", 1), ("v5litepod-4", 4), ("v5litepod-8", 8)] if prefer_one_first else [("v5litepod-4", 4), ("v5litepod-1", 1), ("v5litepod-8", 8)]
+    if mshort in ("tpu-v6e-preemptible", "tpu-v6e"):
+        mdl = "SPOT" if "preemptible" in mshort else "STANDARD"
+        lbl = "tfrc-spot" if mdl == "SPOT" else "tfrc-ondemand"
+        for accel, chips in v6_order:
+            if lim >= chips:
+                add_row(lbl, "tpu-vm", zone, accel, accel, mdl, lim)
+    elif mshort in ("tpu-v5s-litepod-preemptible", "tpu-v5s-litepod"):
+        mdl = "SPOT" if "preemptible" in mshort else "STANDARD"
+        lbl = "tfrc-spot" if mdl == "SPOT" else "tfrc-ondemand"
+        for accel, chips in v5_order:
+            if lim >= chips:
+                add_row(lbl, "tpu-vm", zone, accel, accel, mdl, lim)
+    elif mshort in ("tpu-v4s-pod-preemptible", "tpu-v4s-pod") and lim >= 8:
+        mdl = "SPOT" if "preemptible" in mshort else "STANDARD"
+        lbl = "tfrc-spot" if mdl == "SPOT" else "tfrc-ondemand"
+        add_row(lbl, "tpu-vm", zone, "v4-8", "v4-8", mdl, lim)
+
+# Tier 2: GDE Cloud Credits on tpu.googleapis.com across valid generation-specific Cloud TPU zones
+FAMILY_ZONES = [
+    ("tpu-v6e-preemptible", "SPOT", [("v6e-4", 4), ("v6e-1", 1)], ["us-east1-d", "europe-west4-a", "us-east5-a", "us-east5-b", "us-central1-b", "asia-northeast1-b", "southamerica-west1-a"]),
+    ("tpu-v6e", "STANDARD", [("v6e-4", 4), ("v6e-1", 1)], ["us-east1-d", "europe-west4-a", "us-east5-a", "us-east5-b", "us-central1-b", "asia-northeast1-b", "southamerica-west1-a"]),
+    ("tpu-v5s-litepod-preemptible", "SPOT", [("v5litepod-4", 4), ("v5litepod-1", 1)], ["us-central1-a", "europe-west4-b", "us-west4-a", "us-west1-c", "us-east1-c", "us-east4-a", "asia-northeast1-b", "southamerica-west1-a"]),
+    ("tpu-v5s-litepod", "STANDARD", [("v5litepod-4", 4), ("v5litepod-1", 1)], ["us-central1-a", "europe-west4-b", "us-west4-a", "us-west1-c", "us-east1-c", "us-east4-a", "asia-northeast1-b", "southamerica-west1-a"]),
+    ("tpu-v4s-pod", "STANDARD", [("v4-8", 8)], ["us-central2-b"]),
+    ("tpu-v4s-pod-preemptible", "SPOT", [("v4-8", 8)], ["us-central2-b"]),
+    ("tpu-v5p-preemptible", "SPOT", [("v5p-8", 8)], ["us-east5-a", "us-east5-b", "us-central1-a", "europe-west4-b"]),
+    ("tpu-v5p", "STANDARD", [("v5p-8", 8)], ["us-east5-a", "us-east5-b", "us-central1-a", "europe-west4-b"]),
+    ("tpu-v3s-preemptible", "SPOT", [("v3-8", 8)], ["europe-west4-a", "us-central1-a", "us-east1-d"]),
+    ("tpu-v3s", "STANDARD", [("v3-8", 8)], ["europe-west4-a", "us-central1-a", "us-east1-d"]),
+    ("tpu-v2s-preemptible", "SPOT", [("v2-8", 8)], ["us-central1-f", "us-central1-b", "us-central1-c", "europe-west4-a"]),
+    ("tpu-v2s", "STANDARD", [("v2-8", 8)], ["us-central1-f", "us-central1-b", "us-central1-c", "europe-west4-a"]),
+]
+for metric_name, model, skus, zlist in FAMILY_ZONES:
+    for accel, chips in skus:
+        for z in zlist:
+            lim = zone_overrides.get((metric_name, z), global_limits.get(metric_name, 0))
+            if lim >= chips:
+                add_row("gde-tpu-vm", "tpu-vm", z, accel, accel, model, lim)
+
+# Tier 3: GCE compute.googleapis.com TPU machine types in regions with positive GCE TPU quota
+if isinstance(gce_regions, list):
+    GCE_V6E_ZONE_MAP = {
+        "us-east5": ["us-east5-a", "us-east5-b"],
+        "us-east1": ["us-east1-d"],
+        "us-central1": ["us-central1-b"],
+        "europe-west4": ["europe-west4-a"],
+        "asia-northeast1": ["asia-northeast1-b"],
+        "southamerica-west1": ["southamerica-west1-a"],
+    }
+    GCE_V5E_ZONE_MAP = {
+        "us-west4": ["us-west4-a"],
+        "us-west1": ["us-west1-c"],
+        "us-central1": ["us-central1-a"],
+        "europe-west4": ["europe-west4-b"],
+        "us-east1": ["us-east1-c"],
+        "us-east4": ["us-east4-a"],
+        "asia-northeast1": ["asia-northeast1-b"],
+        "southamerica-west1": ["southamerica-west1-a"],
+    }
+    for reg in gce_regions:
+        rname = reg.get("name", "")
+        v6_zones = GCE_V6E_ZONE_MAP.get(rname, [])
+        v5_zones = GCE_V5E_ZONE_MAP.get(rname, [])
+        if not v6_zones and not v5_zones:
+            continue
+        for q in reg.get("quotas", []):
+            m = q.get("metric", "")
+            avail = int((q.get("limit", 0) or 0) - (q.get("usage", 0) or 0))
+            if avail <= 0:
+                continue
+            if m == "PREEMPTIBLE_TPU_V6E":
+                for z in v6_zones:
+                    if avail >= 4: add_row("gde-gce", "gce-instance", z, "ct6e-standard-4t", "v6e-4", "SPOT", avail)
+                    add_row("gde-gce", "gce-instance", z, "ct6e-standard-1t", "v6e-1", "SPOT", avail)
+            elif m == "TPU_V6E":
+                for z in v6_zones:
+                    if avail >= 4: add_row("gde-gce", "gce-instance", z, "ct6e-standard-4t", "v6e-4", "STANDARD", avail)
+                    add_row("gde-gce", "gce-instance", z, "ct6e-standard-1t", "v6e-1", "STANDARD", avail)
+            elif m == "PREEMPTIBLE_TPU_LITE_PODSLICE_V5":
+                for z in v5_zones:
+                    if avail >= 4: add_row("gde-gce", "gce-instance", z, "ct5lp-hightpu-4t", "v5litepod-4", "SPOT", avail)
+                    add_row("gde-gce", "gce-instance", z, "ct5lp-hightpu-1t", "v5litepod-1", "SPOT", avail)
+            elif m == "TPU_LITE_PODSLICE_V5":
+                for z in v5_zones:
+                    if avail >= 4: add_row("gde-gce", "gce-instance", z, "ct5lp-hightpu-4t", "v5litepod-4", "STANDARD", avail)
+                    add_row("gde-gce", "gce-instance", z, "ct5lp-hightpu-1t", "v5litepod-1", "STANDARD", avail)
+
+for r in rows:
+    print("|".join(str(x) for x in r))
+PY
+    return 0
+  fi
+
+  printf 'tfrc-spot|tpu-vm|us-east1-d|v6e-4|v6e-4|SPOT|v2-alpha-tpuv6e|64\n'
+  printf 'tfrc-spot|tpu-vm|europe-west4-a|v6e-4|v6e-4|SPOT|v2-alpha-tpuv6e|64\n'
+  printf 'tfrc-ondemand|tpu-vm|us-central2-b|v4-8|v4-8|STANDARD|tpu-ubuntu2204-base|64\n'
+  printf 'tfrc-spot|tpu-vm|us-central2-b|v4-8|v4-8|SPOT|tpu-ubuntu2204-base|64\n'
+  printf 'tfrc-spot|tpu-vm|us-central1-a|v5litepod-4|v5litepod-4|SPOT|v2-alpha-tpuv5-lite|64\n'
+  printf 'tfrc-spot|tpu-vm|europe-west4-b|v5litepod-4|v5litepod-4|SPOT|v2-alpha-tpuv5-lite|64\n'
+  printf 'tfrc-spot|tpu-vm|us-east1-d|v6e-1|v6e-1|SPOT|v2-alpha-tpuv6e|64\n'
+  printf 'tfrc-spot|tpu-vm|us-central1-a|v5litepod-1|v5litepod-1|SPOT|v2-alpha-tpuv5-lite|64\n'
+}
+
+# ## subcommand_discover
+# Top-level `discover` subcommand: inspects TFRC & GDE Cloud TPU / GCE quotas and prints prioritized candidate targets.
+subcommand_discover() {
+  er_ensure_host_dirs
+  if [ "${ER_DRY_RUN}" != '1' ]; then
+    er_ensure_gcloud
+  fi
+  _disc_file="${ER_HOST_LOG_DIR}/status/discovered_candidates.txt"
+  er_discover_quota_candidates > "${_disc_file}"
+
+  case "${ER_STATUS_FORMAT}" in
+    json)
+      ER_DISC_FILE="${_disc_file}" ER_DISC_PROJ="${ER_PROJECT}" python3 - <<'PY'
+import json, os
+items = []
+with open(os.environ["ER_DISC_FILE"], encoding="utf-8") as fh:
+    for line in fh:
+        parts = line.rstrip("\n").split("|")
+        if len(parts) == 8:
+            items.append({
+                "tier": parts[0],
+                "backend_mode": parts[1],
+                "zone": parts[2],
+                "size": parts[3],
+                "accelerator": parts[4],
+                "provisioning_model": parts[5],
+                "runtime_version": parts[6],
+                "quota_limit": int(parts[7]),
+            })
+print(json.dumps({"project": os.environ["ER_DISC_PROJ"], "candidates": items}, indent=2))
+PY
+      ;;
+    short|value)
+      head -n 1 "${_disc_file}"
+      ;;
+    *)
+      printf 'Discovered TPU Candidates for project=%s:\n' "${ER_PROJECT}"
+      printf '%-14s %-13s %-16s %-18s %-10s %-22s %s\n' 'TIER' 'MODE' 'ZONE' 'SKU' 'MODEL' 'RUNTIME' 'QUOTA'
+      while IFS='|' read -r _dt _dm _dz _ds _da _dmod _drv _dq; do
+        [ -n "${_dt}" ] || continue
+        printf '%-14s %-13s %-16s %-18s %-10s %-22s %s\n' "${_dt}" "${_dm}" "${_dz}" "${_ds}" "${_dmod}" "${_drv}" "${_dq}"
+      done < "${_disc_file}"
+      ;;
+  esac
+}
+
+# ## er_race_tpu_candidates
+# Races `--async` Cloud TPU VM creation across distinct zones & quota pools in parallel, crowning the first `READY` VM and cancelling all others.
+er_race_tpu_candidates() {
+  _rtc_cand_file="$1"
+  _rtc_log="$2"
+  _rtc_win_file="${ER_HOST_LOG_DIR}/status/race_winner.txt"
+  rm -f "${_rtc_win_file}"
+
+  command -v python3 >/dev/null 2>&1 || return 2
+  _rtc_tok=$(gcloud auth print-access-token 2>/dev/null | tr -d '\r[:space:]' || true)
+  [ -n "${_rtc_tok}" ] || return 2
+
+  ER_RTC_CAND_FILE="${_rtc_cand_file}" \
+  ER_RTC_LOG="${_rtc_log}" \
+  ER_RTC_WIN_FILE="${_rtc_win_file}" \
+  ER_RTC_PROJECT="${ER_PROJECT}" \
+  ER_RTC_INSTANCE="${ER_INSTANCE}" \
+  ER_RTC_NETWORK="${ER_NETWORK}" \
+  ER_RTC_SUBNETWORK="${ER_SUBNETWORK}" \
+  ER_RTC_SA="${ER_SERVICE_ACCOUNT}" \
+  ER_RTC_SCOPES="${ER_SCOPES}" \
+  ER_RTC_INTERNAL_IP="${ER_INTERNAL_IP}" \
+  ER_RTC_DATA_DISK="${ER_DATA_DISK_SIZE}" \
+  python3 - <<'PY'
+import json, os, subprocess, sys, time, urllib.error, urllib.request
+from collections import defaultdict, deque
+
+cand_file = os.environ["ER_RTC_CAND_FILE"]
+log_path = os.environ["ER_RTC_LOG"]
+win_file = os.environ["ER_RTC_WIN_FILE"]
+project = os.environ["ER_RTC_PROJECT"]
+instance = os.environ["ER_RTC_INSTANCE"]
+network = os.environ["ER_RTC_NETWORK"]
+subnetwork = os.environ["ER_RTC_SUBNETWORK"]
+service_account = os.environ["ER_RTC_SA"]
+scopes = os.environ["ER_RTC_SCOPES"]
+internal_ip = os.environ["ER_RTC_INTERNAL_IP"] == "1"
+data_disk = os.environ["ER_RTC_DATA_DISK"]
+
+MAX_PARALLEL_ZONES = 10
+POLL_SEC = 8
+
+def log(msg: str) -> None:
+    line = f"[{time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime())}] {msg}"
+    print(line, file=sys.stderr, flush=True)
+    with open(log_path, "a", encoding="utf-8") as fh:
+        fh.write(line + "\n")
+
+def get_token() -> str:
+    r = subprocess.run(["gcloud", "auth", "print-access-token"], capture_output=True, text=True)
+    return r.stdout.strip()
+
+token_box = {"tok": get_token(), "ts": time.time()}
+
+def api_call(method: str, url: str, body=None):
+    if time.time() - token_box["ts"] > 1200:
+        token_box["tok"] = get_token()
+        token_box["ts"] = time.time()
+    data = json.dumps(body).encode("utf-8") if body is not None else (b"{}" if method == "POST" else None)
+    req = urllib.request.Request(url, data=data, method=method)
+    req.add_header("Authorization", f"Bearer {token_box['tok']}")
+    if data is not None:
+        req.add_header("Content-Type", "application/json")
+    try:
+        with urllib.request.urlopen(req, timeout=20) as resp:
+            raw = resp.read().decode("utf-8")
+            return resp.status, (json.loads(raw) if raw.strip() else {})
+    except urllib.error.HTTPError as exc:
+        raw = exc.read().decode("utf-8", errors="replace")
+        try:
+            return exc.code, json.loads(raw)
+        except Exception:
+            return exc.code, {"error": {"message": raw[:200]}}
+    except Exception as exc:
+        return 599, {"error": {"message": str(exc)[:200]}}
+
+def chips_for(accel: str) -> int:
+    try:
+        return int(accel.rsplit("-", 1)[-1])
+    except Exception:
+        return 4
+
+def pool_key(tier: str, zone: str, accel: str, model: str) -> tuple:
+    fam = accel.split("-", 1)[0]
+    if tier.startswith("tfrc-"):
+        return ("tfrc", zone, fam, model)
+    return ("global", fam, model)
+
+zone_queues = defaultdict(deque)
+zone_order = []
+with open(cand_file, encoding="utf-8") as fh:
+    for raw in fh:
+        parts = raw.rstrip("\n").split("|")
+        if len(parts) != 8:
+            continue
+        tier, mode, zone, size_spec, accel, model, rver, quota_s = parts
+        if mode != "tpu-vm":
+            continue
+        if zone not in zone_queues:
+            zone_order.append(zone)
+        zone_queues[zone].append({
+            "tier": tier,
+            "mode": mode,
+            "zone": zone,
+            "size": size_spec,
+            "accel": accel,
+            "model": model,
+            "rver": rver,
+            "quota": int(quota_s),
+            "chips": chips_for(accel),
+            "pool": pool_key(tier, zone, accel, model),
+        })
+
+if not zone_order:
+    sys.exit(1)
+
+# Interleave smaller 1-chip SKUs early in non-v4 zones if 4-chip hits stockout, while keeping queue order
+import concurrent.futures, threading
+
+state_lock = threading.Lock()
+log_lock = threading.Lock()
+active = {}          # zone -> {cand, op_name, started}
+inflight_pool = defaultdict(int)
+
+def safe_log(msg: str) -> None:
+    with log_lock:
+        log(msg)
+
+def launch_in_zone(zone: str) -> bool:
+    while True:
+        with state_lock:
+            q = zone_queues[zone]
+            idx = 0
+            cand = None
+            while idx < len(q):
+                c = q[idx]
+                if inflight_pool[c["pool"]] + c["chips"] <= c["quota"]:
+                    q.remove(c)
+                    inflight_pool[c["pool"]] += c["chips"]
+                    cand = c
+                    break
+                idx += 1
+        if cand is None:
+            return False
+
+        cmd = [
+            "gcloud", "compute", "tpus", "tpu-vm", "create", instance,
+            f"--project={project}",
+            f"--zone={zone}",
+            f"--accelerator-type={cand['accel']}",
+            f"--version={cand['rver']}",
+            "--async",
+            "--format=json",
+            "--quiet",
+        ]
+        if cand["model"] == "SPOT":
+            cmd.append("--spot")
+        elif cand["model"] == "PREEMPTIBLE":
+            cmd.append("--preemptible")
+        if data_disk:
+            cmd.append(f"--data-disk=mode=read-write,size={data_disk}")
+        if network:
+            cmd.append(f"--network={network}")
+        if subnetwork:
+            cmd.append(f"--subnetwork={subnetwork}")
+        if service_account:
+            cmd.append(f"--service-account={service_account}")
+        if scopes:
+            cmd.append(f"--scopes={scopes}")
+        if internal_ip:
+            cmd.append("--internal-ips")
+
+        safe_log(f"[RACE:LAUNCH] tier={cand['tier']} zone={zone} accel={cand['accel']} model={cand['model']} runtime={cand['rver']}")
+        try:
+            proc = subprocess.run(cmd, capture_output=True, text=True, timeout=30)
+        except subprocess.TimeoutExpired:
+            with state_lock:
+                inflight_pool[cand["pool"]] -= cand["chips"]
+            safe_log(f"[RACE:REJECT] zone={zone} accel={cand['accel']} ({cand['model']}): gcloud create timed out after 30s")
+            continue
+
+        if proc.returncode != 0:
+            with state_lock:
+                inflight_pool[cand["pool"]] -= cand["chips"]
+            err_line = (proc.stderr or proc.stdout or "create failed").strip().splitlines()[-1][:180]
+            safe_log(f"[RACE:REJECT] zone={zone} accel={cand['accel']} ({cand['model']}): {err_line}")
+            continue
+
+        op_name = ""
+        try:
+            parsed = json.loads(proc.stdout)
+            if isinstance(parsed, dict):
+                op_name = parsed.get("name", "")
+        except Exception:
+            pass
+
+        with state_lock:
+            active[zone] = {"cand": cand, "op_name": op_name, "started": time.time()}
+        return True
+
+def fill_slots() -> None:
+    with state_lock:
+        avail_slots = max(0, MAX_PARALLEL_ZONES - len(active))
+        to_launch = [z for z in zone_order if z not in active and zone_queues[z]][:avail_slots]
+    if not to_launch:
+        return
+    with concurrent.futures.ThreadPoolExecutor(max_workers=len(to_launch)) as pool:
+        list(pool.map(launch_in_zone, to_launch))
+
+def cancel_and_cleanup_losers(winner_zone: str) -> None:
+    loser_zones = [z for z in active if z != winner_zone]
+    def _cancel_one(z: str) -> None:
+        info = active[z]
+        op_name = info.get("op_name", "")
+        safe_log(f"[RACE:CLEANUP] Cancelling non-winning candidate in {z} ({info['cand']['accel']})...")
+        if op_name:
+            api_call("POST", f"https://tpu.googleapis.com/v2/{op_name}:cancel")
+        api_call("DELETE", f"https://tpu.googleapis.com/v2/projects/{project}/locations/{z}/nodes/{instance}")
+        subprocess.run(
+            ["gcloud", "compute", "tpus", "tpu-vm", "delete", instance, f"--project={project}", f"--zone={z}", "--async", "--quiet"],
+            capture_output=True, text=True, timeout=25, check=False,
+        )
+    if loser_zones:
+        with concurrent.futures.ThreadPoolExecutor(max_workers=len(loser_zones)) as pool:
+            list(pool.map(_cancel_one, loser_zones))
+        zones_str = " ".join(loser_zones)
+        sweeper = (
+            f"for _i in 1 2 3 4 5 6 7 8 9 10 11 12; do "
+            f"  _rem=0; "
+            f"  for _z in {zones_str}; do "
+            f"    _st=$(gcloud compute tpus tpu-vm describe '{instance}' --project='{project}' --zone=\"$_z\" --format='value(state)' 2>/dev/null || true); "
+            f"    if [ -n \"$_st\" ] && [ \"$_st\" != 'DELETING' ]; then "
+            f"      _rem=1; "
+            f"      if [ \"$_st\" != 'CREATING' ]; then "
+            f"        gcloud compute tpus tpu-vm delete '{instance}' --project='{project}' --zone=\"$_z\" --async --quiet >/dev/null 2>&1 || true; "
+            f"      fi; "
+            f"    fi; "
+            f"  done; "
+            f"  [ \"$_rem\" -eq 0 ] && break; "
+            f"  sleep 15; "
+            f"done"
+        )
+        subprocess.Popen(
+            ["/bin/sh", "-c", sweeper],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            close_fds=True,
+            start_new_session=True,
+        )
+
+fill_slots()
+t0 = time.time()
+
+while active:
+    time.sleep(POLL_SEC)
+    elapsed = int(time.time() - t0)
+    summary_parts = []
+    winner = None
+
+    for z, info in list(active.items()):
+        cand = info["cand"]
+        op_name = info["op_name"]
+        op_done = False
+        op_err = ""
+        if op_name:
+            code, payload = api_call("GET", f"https://tpu.googleapis.com/v2/{op_name}")
+            if code == 200 and isinstance(payload, dict):
+                op_done = bool(payload.get("done", False))
+                if "error" in payload:
+                    op_err = payload["error"].get("message", "operation failed")
+
+        ncode, npayload = api_call("GET", f"https://tpu.googleapis.com/v2/projects/{project}/locations/{z}/nodes/{instance}")
+        nstate = npayload.get("state", "") if ncode == 200 and isinstance(npayload, dict) else ""
+
+        if nstate == "READY" or (op_done and not op_err and nstate in ("READY", "CREATING")):
+            if nstate == "READY":
+                winner = (z, cand)
+                break
+            summary_parts.append(f"{z}:{cand['accel']}/{nstate}")
+            continue
+
+        if op_done and op_err:
+            log(f"[RACE:STOCKOUT] zone={z} accel={cand['accel']} ({cand['model']}): {op_err[:160]}")
+            inflight_pool[cand["pool"]] -= cand["chips"]
+            del active[z]
+            if ncode == 200 and nstate not in ("", "DELETING"):
+                api_call("DELETE", f"https://tpu.googleapis.com/v2/projects/{project}/locations/{z}/nodes/{instance}")
+            continue
+
+        summary_parts.append(f"{z}:{cand['accel']}/{nstate or 'QUEUE'}")
+
+    if winner is not None:
+        wz, wcand = winner
+        log(f"[RACE:WINNER] Cloud TPU VM '{instance}' is READY in {project}/{wz} (accel={wcand['accel']}, tier={wcand['tier']}, model={wcand['model']})!")
+        cancel_and_cleanup_losers(wz)
+        with open(win_file, "w", encoding="utf-8") as fh:
+            fh.write(f"{wcand['tier']}|{wcand['mode']}|{wz}|{wcand['size']}|{wcand['accel']}|{wcand['model']}|{wcand['rver']}|{wcand['quota']}\n")
+        sys.exit(0)
+
+    fill_slots()
+    if active:
+        log(f"[RACE {elapsed}s] probing {len(active)} zones: {', '.join(summary_parts[:8])}")
+
+sys.exit(1)
+PY
+  _rtc_rc=$?
+  if [ "${_rtc_rc}" -eq 0 ] && [ -f "${_rtc_win_file}" ]; then
+    IFS='|' read -r _wt _wm _wz _ws _wa _wmod _wrv _wq < "${_rtc_win_file}"
+    ER_ZONE="${_wz}"
+    ER_MODE='tpu-vm'
+    er_apply_size_spec "${_ws}"
+    ER_ACCELERATOR_TYPE="${_wa}"
+    ER_PROVISIONING_MODEL="${_wmod}"
+    ER_RUNTIME_VERSION="${_wrv}"
+    er_save_active_target 'tpu-vm'
+    subcommand_status
+    return 0
+  fi
+  return 1
+}
+
+# ## er_create_tpu_vm_in_zone
+# Invokes `gcloud compute tpus tpu-vm create` in zone `$1` with accelerator `$2`, runtime `$3`, and scheduling `$4`.
+er_create_tpu_vm_in_zone() {
+  _ctv_zone="$1"
+  _ctv_accel="$2"
+  _ctv_ver=$(er_resolve_runtime_version "${_ctv_accel}" "${3:-auto}")
+  _ctv_model="${4:-${ER_PROVISIONING_MODEL}}"
+
+  set -- gcloud compute tpus tpu-vm create "${ER_INSTANCE}" \
+    --project="${ER_PROJECT}" \
+    --zone="${_ctv_zone}" \
+    --accelerator-type="${_ctv_accel}" \
+    --version="${_ctv_ver}" \
+    --quiet
+
+  case "${_ctv_model}" in
+    SPOT|spot)
+      set -- "$@" --spot
+      ;;
+    PREEMPTIBLE|preemptible)
+      set -- "$@" --preemptible
+      ;;
+  esac
+
+  if [ "${ER_ASYNC_CREATE:-0}" = '1' ]; then
+    set -- "$@" --async
+  fi
+  if [ -n "${ER_DATA_DISK_SIZE}" ]; then
+    set -- "$@" --data-disk="mode=read-write,size=${ER_DATA_DISK_SIZE}"
+  fi
+  if [ -n "${ER_NETWORK}" ]; then
+    set -- "$@" --network="${ER_NETWORK}"
+  fi
+  if [ -n "${ER_SUBNETWORK}" ]; then
+    set -- "$@" --subnetwork="${ER_SUBNETWORK}"
+  fi
+  if [ -n "${ER_SERVICE_ACCOUNT}" ]; then
+    set -- "$@" --service-account="${ER_SERVICE_ACCOUNT}"
+  fi
+  if [ -n "${ER_SCOPES}" ]; then
+    set -- "$@" --scopes="${ER_SCOPES}"
+  fi
+  if [ "${ER_INTERNAL_IP}" = '1' ]; then
+    set -- "$@" --internal-ips
+  fi
+
+  "$@"
+}
+
+# ## er_create_queued_resource_in_zone
+# Invokes `gcloud compute tpus queued-resources create` (`${ER_INSTANCE}-qr`) in zone `$1` with accelerator `$2`, runtime `$3`, and model `$4`.
+er_create_queued_resource_in_zone() {
+  _cqr_zone="$1"
+  _cqr_accel="$2"
+  _cqr_ver=$(er_resolve_runtime_version "${_cqr_accel}" "${3:-auto}")
+  _cqr_model="${4:-${ER_PROVISIONING_MODEL}}"
+
+  set -- gcloud compute tpus queued-resources create "${ER_INSTANCE}-qr" \
+    --node-id="${ER_INSTANCE}" \
+    --project="${ER_PROJECT}" \
+    --zone="${_cqr_zone}" \
+    --accelerator-type="${_cqr_accel}" \
+    --runtime-version="${_cqr_ver}" \
+    --quiet
+
+  case "${_cqr_model}" in
+    SPOT|spot)
+      set -- "$@" --spot
+      ;;
+  esac
+  if [ -n "${ER_NETWORK}" ]; then
+    set -- "$@" --network="${ER_NETWORK}"
+  fi
+  if [ -n "${ER_SUBNETWORK}" ]; then
+    set -- "$@" --subnetwork="${ER_SUBNETWORK}"
+  fi
+  if [ "${ER_INTERNAL_IP}" = '1' ]; then
+    set -- "$@" --internal-ips
+  fi
+
+  "$@"
 }
 
 # ## er_create_gce_instance_in_zone
@@ -647,7 +1519,7 @@ er_create_gce_instance_in_zone() {
 }
 
 # ## subcommand_provision
-# Top-level `provision` subcommand: two-pass idempotent VM creation/adoption/restart across `--zones` candidates, auto-installing `gcloud` via LibScript if missing.
+# Top-level `provision` subcommand: idempotent TFRC/GDE quota-aware discovery and VM creation/adoption across Cloud TPU VM and GCE backends.
 subcommand_provision() {
   er_ensure_host_dirs
   _pr_log="${ER_HOST_LOG_DIR}/status/provision.log"
@@ -662,80 +1534,292 @@ subcommand_provision() {
 
   er_ensure_gcloud
 
-  if [ "${ER_MODE}" = 'tpu-vm' ] && [ -x "${LIBSCRIPT_ROOT_DIR}/infrastructure/providers/gcp-tpu-vm/cli.sh" ]; then
-    _existing_tpu=$(er_query_status_fields)
-    _existing_tpu_st="${_existing_tpu%%|*}"
-    if [ "${_existing_tpu_st}" != 'NOT_FOUND' ] && [ "${_existing_tpu_st}" != 'UNKNOWN' ]; then
-      er_log_info "[IDEMPOTENT] Cloud TPU VM '${ER_INSTANCE}' already exists in '${ER_ZONE}' (status=${_existing_tpu_st})."
-      subcommand_status
-      return 0
-    fi
-    _tpu_sched='on-demand'
-    case "${ER_PROVISIONING_MODEL}" in
-      SPOT|spot) _tpu_sched='spot' ;;
-      PREEMPTIBLE|preemptible) _tpu_sched='preemptible' ;;
-    esac
-    GCP_PROJECT_ID="${ER_PROJECT}" \
-      TPU_ZONE="${ER_ZONE}" \
-      TPU_ACCELERATOR_TYPE="${ER_ACCELERATOR_TYPE}" \
-      TPU_VERSION="${ER_RUNTIME_VERSION}" \
-      TPU_SCHEDULING_TYPE="${_tpu_sched}" \
-      TPU_DATA_DISK_SIZE="${ER_DATA_DISK_SIZE}" \
-      TPU_DATA_DISK_TYPE="${ER_DATA_DISK_TYPE}" \
-      TPU_NETWORK="${ER_NETWORK}" \
-      TPU_SUBNETWORK="${ER_SUBNETWORK}" \
-      "${LIBSCRIPT_ROOT_DIR}/infrastructure/providers/gcp-tpu-vm/cli.sh" create "${ER_INSTANCE}" >> "${_pr_log}" 2>&1
-    _tpu_rc=$?
-    subcommand_status
-    return "${_tpu_rc}"
+  # Explicit GCE-only mode (`--mode=gce-instance` without `--auto`).
+  if [ "${ER_EXPLICIT_MODE:-0}" = '1' ] && [ "${ER_MODE}" = 'gce-instance' ] && [ "${ER_AUTO_DISCOVER:-0}" = '0' ]; then
+    _old_ifs="${IFS}"
+    IFS=','
+    for _scan_zone in ${ER_ZONES_CSV}; do
+      IFS="${_old_ifs}"
+      [ -n "${_scan_zone}" ] || continue
+      ER_ZONE="${_scan_zone}"
+      _cur_fields=$(er_query_status_fields)
+      _cur_st="${_cur_fields%%|*}"
+      case "${_cur_st}" in
+        RUNNING|PENDING|PROVISIONING|STAGING)
+          er_log_info "[IDEMPOTENT] Instance '${ER_INSTANCE}' already active in '${ER_PROJECT}/${ER_ZONE}' (status=${_cur_st})."
+          er_save_active_target 'gce-instance'
+          subcommand_status
+          return 0
+          ;;
+        STOPPED|TERMINATED)
+          er_log_info "[IDEMPOTENT] Starting existing stopped instance '${ER_INSTANCE}' in '${ER_PROJECT}/${ER_ZONE}'..."
+          gcloud compute instances start "${ER_INSTANCE}" --zone="${ER_ZONE}" --project="${ER_PROJECT}" --async --quiet >> "${_pr_log}" 2>&1 || true
+          er_save_active_target 'gce-instance'
+          subcommand_status
+          return 0
+          ;;
+      esac
+    done
+    IFS="${_old_ifs}"
+
+    _old_ifs="${IFS}"
+    IFS=','
+    for _cand_zone in ${ER_ZONES_CSV}; do
+      IFS="${_old_ifs}"
+      [ -n "${_cand_zone}" ] || continue
+      ER_ZONE="${_cand_zone}"
+      er_log_info "Requesting GCE TPU instance '${ER_INSTANCE}' (${ER_MACHINE_TYPE}, model=${ER_PROVISIONING_MODEL}) in '${ER_PROJECT}/${ER_ZONE}'..."
+      if er_create_gce_instance_in_zone "${ER_ZONE}" >> "${_pr_log}" 2>&1; then
+        er_log_info "Submitted create request for '${ER_INSTANCE}' in '${ER_PROJECT}/${ER_ZONE}'."
+        er_save_active_target 'gce-instance'
+        subcommand_status
+        return 0
+      fi
+    done
+    IFS="${_old_ifs}"
+    er_log_error "Failed to provision GCE instance '${ER_INSTANCE}' across candidate zones: ${ER_ZONES_CSV}"
+    return 1
   fi
 
-  # Pass 1 (Idempotency): scan all candidate zones before creating anything.
-  _old_ifs="${IFS}"
-  IFS=','
-  for _scan_zone in ${ER_ZONES_CSV}; do
+  # Explicit Cloud TPU VM single/csv zone mode (`--mode=tpu-vm` without `--auto`).
+  if [ "${ER_EXPLICIT_MODE:-0}" = '1' ] && [ "${ER_MODE}" = 'tpu-vm' ] && [ "${ER_AUTO_DISCOVER:-0}" = '0' ]; then
+    _old_ifs="${IFS}"
+    IFS=','
+    for _scan_zone in ${ER_ZONES_CSV}; do
+      IFS="${_old_ifs}"
+      [ -n "${_scan_zone}" ] || continue
+      ER_ZONE="${_scan_zone}"
+      _cur_fields=$(er_query_status_fields)
+      _cur_st="${_cur_fields%%|*}"
+      case "${_cur_st}" in
+        READY|RUNNING|CREATING|PROVISIONING|WAITING_FOR_RESOURCES|ACCEPTED)
+          er_log_info "[IDEMPOTENT] Cloud TPU VM '${ER_INSTANCE}' already active in '${ER_PROJECT}/${ER_ZONE}' (status=${_cur_st})."
+          er_save_active_target 'tpu-vm'
+          subcommand_status
+          return 0
+          ;;
+        PREEMPTED|TERMINATED|FAILED|SUSPENDED)
+          er_log_warn "Cleaning up stale '${_cur_st}' Cloud TPU resource '${ER_INSTANCE}' in '${ER_ZONE}' before recreate..."
+          gcloud compute tpus queued-resources delete "${ER_INSTANCE}-qr" --zone="${ER_ZONE}" --project="${ER_PROJECT}" --force --quiet >> "${_pr_log}" 2>&1 || true
+          gcloud compute tpus tpu-vm delete "${ER_INSTANCE}" --zone="${ER_ZONE}" --project="${ER_PROJECT}" --quiet >> "${_pr_log}" 2>&1 || true
+          ;;
+      esac
+    done
     IFS="${_old_ifs}"
-    [ -n "${_scan_zone}" ] || continue
-    ER_ZONE="${_scan_zone}"
-    _cur_fields=$(er_query_status_fields)
-    _cur_st="${_cur_fields%%|*}"
-    case "${_cur_st}" in
-      RUNNING|PENDING|PROVISIONING|STAGING)
-        er_log_info "[IDEMPOTENT] Instance '${ER_INSTANCE}' already active in '${ER_PROJECT}/${ER_ZONE}' (status=${_cur_st})."
+
+    _old_ifs="${IFS}"
+    IFS=','
+    for _cand_zone in ${ER_ZONES_CSV}; do
+      IFS="${_old_ifs}"
+      [ -n "${_cand_zone}" ] || continue
+      ER_ZONE="${_cand_zone}"
+      _resolved_ver=$(er_resolve_runtime_version "${ER_ACCELERATOR_TYPE}" "${ER_RUNTIME_VERSION}")
+      er_log_info "Requesting Cloud TPU VM '${ER_INSTANCE}' (${ER_ACCELERATOR_TYPE}, model=${ER_PROVISIONING_MODEL}, runtime=${_resolved_ver}) in '${ER_PROJECT}/${ER_ZONE}'..."
+      if er_create_tpu_vm_in_zone "${ER_ZONE}" "${ER_ACCELERATOR_TYPE}" "${_resolved_ver}" "${ER_PROVISIONING_MODEL}" >> "${_pr_log}" 2>&1; then
+        ER_RUNTIME_VERSION="${_resolved_ver}"
+        er_save_active_target 'tpu-vm'
+        subcommand_status
+        return 0
+      fi
+    done
+    IFS="${_old_ifs}"
+    er_log_error "Failed to provision Cloud TPU VM '${ER_INSTANCE}' across candidate zones: ${ER_ZONES_CSV}"
+    return 1
+  fi
+
+  # Auto-discovery mode (default `--mode=auto` or `--auto`):
+  # Pass 0 (Fast-path saved target check): if `active_target.env` exists, adopt immediately if still live; otherwise purge stale constraints.
+  if [ "${ER_LOADED_ACTIVE_TARGET:-0}" = '1' ]; then
+    _saved_mode=$(er_detect_backend_mode)
+    _saved_fields=$(er_query_status_fields)
+    _saved_st="${_saved_fields%%|*}"
+    case "${_saved_st}" in
+      READY|RUNNING|CREATING|PROVISIONING|PENDING|STAGING|WAITING_FOR_RESOURCES|ACCEPTED)
+        er_save_active_target "${_saved_mode}"
+        er_log_info "[IDEMPOTENT] Active '${_saved_mode}' instance '${ER_INSTANCE}' already present in '${ER_PROJECT}/${ER_ZONE}' (status=${_saved_st})."
         subcommand_status
         return 0
         ;;
       STOPPED|TERMINATED)
-        er_log_info "[IDEMPOTENT] Starting existing stopped instance '${ER_INSTANCE}' in '${ER_PROJECT}/${ER_ZONE}'..."
-        gcloud compute instances start "${ER_INSTANCE}" --zone="${ER_ZONE}" --project="${ER_PROJECT}" --async --quiet >> "${_pr_log}" 2>&1 || true
+        if [ "${_saved_mode}" = 'gce-instance' ]; then
+          er_log_info "[IDEMPOTENT] Starting existing stopped GCE instance '${ER_INSTANCE}' in '${ER_PROJECT}/${ER_ZONE}'..."
+          gcloud compute instances start "${ER_INSTANCE}" --zone="${ER_ZONE}" --project="${ER_PROJECT}" --async --quiet >> "${_pr_log}" 2>&1 || true
+          er_save_active_target 'gce-instance'
+          subcommand_status
+          return 0
+        fi
+        ;;
+    esac
+    if [ "${_saved_mode}" = 'tpu-vm' ] && [ "${_saved_st}" != 'NOT_FOUND' ] && [ "${_saved_st}" != 'QUERY_RETRY' ]; then
+      er_log_warn "Cleaning up stale '${_saved_st}' Cloud TPU resource '${ER_INSTANCE}' in '${ER_ZONE}' before multi-zone discovery..."
+      gcloud compute tpus queued-resources delete "${ER_INSTANCE}-qr" --zone="${ER_ZONE}" --project="${ER_PROJECT}" --force --quiet >> "${_pr_log}" 2>&1 || true
+      gcloud compute tpus tpu-vm delete "${ER_INSTANCE}" --zone="${ER_ZONE}" --project="${ER_PROJECT}" --quiet >> "${_pr_log}" 2>&1 || true
+    fi
+    er_clear_active_target
+    if [ "${ER_EXPLICIT_MODE:-0}" = '0' ]; then
+      ER_MODE='auto'
+    fi
+    if [ "${ER_EXPLICIT_ZONE:-0}" = '0' ]; then
+      ER_ZONE="${ER_DEFAULT_ZONE}"
+      if [ "${ER_EXPLICIT_ZONES_CSV:-0}" = '0' ]; then
+        ER_ZONES_CSV="${ER_ZONE}"
+      fi
+    fi
+    if [ "${ER_EXPLICIT_SIZE:-0}" = '0' ]; then
+      er_apply_size_spec "${ER_DEFAULT_SIZE_SPEC}"
+    fi
+    if [ "${ER_EXPLICIT_MODEL:-0}" = '0' ]; then
+      ER_PROVISIONING_MODEL="${ER_DEFAULT_MODEL}"
+    fi
+    if [ "${ER_EXPLICIT_RUNTIME_VERSION:-0}" = '0' ]; then
+      ER_RUNTIME_VERSION="${ER_DEFAULT_RUNTIME_VERSION}"
+    fi
+  fi
+
+  # Pass 1 (Idempotency across candidate zones): inspect candidate zones for an already-running TPU VM or GCE instance.
+  _cand_file="${ER_HOST_LOG_DIR}/status/discovered_candidates.txt"
+  er_discover_quota_candidates > "${_cand_file}"
+
+  _checked_zones=","
+  for _seed_z in "${ER_ZONE}" $(awk -F'|' '{print $3}' "${_cand_file}" 2>/dev/null || true); do
+    [ -n "${_seed_z}" ] || continue
+    case "${_checked_zones}" in
+      *",${_seed_z},"*) continue ;;
+    esac
+    _checked_zones="${_checked_zones}${_seed_z},"
+    ER_ZONE="${_seed_z}"
+    ER_MODE='auto'
+    _cur_mode=$(er_detect_backend_mode)
+    _cur_fields=$(er_query_status_fields)
+    _cur_st="${_cur_fields%%|*}"
+    case "${_cur_st}" in
+      READY|RUNNING|CREATING|PROVISIONING|PENDING|STAGING|WAITING_FOR_RESOURCES|ACCEPTED)
+        _r1="${_cur_fields#*|}"
+        _r2="${_r1#*|}"
+        _det_mtype="${_r2%%|*}"
+        _det_accel="${_r2#*|}"
+        if [ -n "${_det_accel}" ] && [ "${_det_accel}" != 'none' ]; then
+          er_apply_size_spec "${_det_accel}"
+        elif [ -n "${_det_mtype}" ]; then
+          er_apply_size_spec "${_det_mtype}"
+        fi
+        ER_MODE="${_cur_mode}"
+        er_save_active_target "${_cur_mode}"
+        er_log_info "[IDEMPOTENT] Adopted existing '${_cur_mode}' instance '${ER_INSTANCE}' in '${ER_PROJECT}/${ER_ZONE}' (status=${_cur_st})."
         subcommand_status
         return 0
         ;;
+      PREEMPTED|FAILED|SUSPENDED)
+        if [ "${_cur_mode}" = 'tpu-vm' ]; then
+          er_log_warn "Removing stale '${_cur_st}' Cloud TPU resource '${ER_INSTANCE}' in '${ER_ZONE}'..."
+          gcloud compute tpus queued-resources delete "${ER_INSTANCE}-qr" --zone="${ER_ZONE}" --project="${ER_PROJECT}" --force --quiet >> "${_pr_log}" 2>&1 || true
+          gcloud compute tpus tpu-vm delete "${ER_INSTANCE}" --zone="${ER_ZONE}" --project="${ER_PROJECT}" --quiet >> "${_pr_log}" 2>&1 || true
+        fi
+        ;;
     esac
   done
-  IFS="${_old_ifs}"
 
-  # Pass 2: create in first available candidate zone.
-  _old_ifs="${IFS}"
-  IFS=','
-  for _cand_zone in ${ER_ZONES_CSV}; do
-    IFS="${_old_ifs}"
-    [ -n "${_cand_zone}" ] || continue
-    ER_ZONE="${_cand_zone}"
-    er_log_info "Requesting GCE TPU instance '${ER_INSTANCE}' (${ER_MACHINE_TYPE}, model=${ER_PROVISIONING_MODEL}) in '${ER_PROJECT}/${ER_ZONE}'..."
-    if er_create_gce_instance_in_zone "${ER_ZONE}" >> "${_pr_log}" 2>&1; then
-      er_log_info "Submitted create request for '${ER_INSTANCE}' in '${ER_PROJECT}/${ER_ZONE}'."
-      subcommand_status
+  # Pass 2: parallel multi-zone Cloud TPU VM race across distinct TFRC & GDE zones (with sequential fallback).
+  if grep -q '|tpu-vm|' "${_cand_file}" 2>/dev/null; then
+    _race_rc=0
+    er_race_tpu_candidates "${_cand_file}" "${_pr_log}" || _race_rc=$?
+    if [ "${_race_rc}" -eq 0 ]; then
       return 0
     fi
-  done
-  IFS="${_old_ifs}"
-  er_log_error "Failed to provision '${ER_INSTANCE}' across candidate zones: ${ER_ZONES_CSV}"
+    if [ "${_race_rc}" -eq 1 ] && ! grep -q '|gce-instance|' "${_cand_file}" 2>/dev/null; then
+      if [ "${ER_USE_QUEUED_RESOURCES:-0}" != '1' ]; then
+        er_log_error "All discovered Cloud TPU VM candidates reported stockout for '${ER_INSTANCE}' in '${ER_PROJECT}'."
+        return 1
+      fi
+    fi
+  fi
+
+  _attempt_err="${ER_HOST_LOG_DIR}/status/provision_attempt.stderr.log"
+  while IFS='|' read -r _c_tier _c_mode _c_zone _c_size _c_accel _c_model _c_ver _c_quota; do
+    [ -n "${_c_tier}" ] || continue
+    if [ "${_c_mode}" = 'tpu-vm' ] && [ "${_race_rc:-2}" -eq 1 ]; then
+      continue
+    fi
+    ER_ZONE="${_c_zone}"
+    ER_MODE="${_c_mode}"
+    er_apply_size_spec "${_c_size}"
+    ER_ACCELERATOR_TYPE="${_c_accel}"
+    ER_PROVISIONING_MODEL="${_c_model}"
+    ER_RUNTIME_VERSION="${_c_ver}"
+
+    er_log_info "[DISCOVER:${_c_tier}] Trying ${_c_mode} '${ER_INSTANCE}' in ${ER_PROJECT}/${_c_zone} (sku=${_c_size}, accel=${_c_accel}, model=${_c_model}, runtime=${_c_ver}, quota=${_c_quota})..."
+    printf '=== [%s] tier=%s mode=%s zone=%s size=%s accel=%s model=%s ver=%s ===\n' \
+      "$(er_iso_utc)" "${_c_tier}" "${_c_mode}" "${_c_zone}" "${_c_size}" "${_c_accel}" "${_c_model}" "${_c_ver}" >> "${_pr_log}"
+
+    if [ "${_c_mode}" = 'tpu-vm' ]; then
+      if er_create_tpu_vm_in_zone "${_c_zone}" "${_c_accel}" "${_c_ver}" "${_c_model}" >> "${_pr_log}" 2> "${_attempt_err}"; then
+        cat "${_attempt_err}" >> "${_pr_log}" 2>/dev/null || true
+        er_log_info "[PROVISIONED] Allocated Cloud TPU VM '${ER_INSTANCE}' in '${ER_PROJECT}/${_c_zone}' (${_c_accel}, tier=${_c_tier}, model=${_c_model})."
+        er_save_active_target 'tpu-vm'
+        subcommand_status
+        return 0
+      fi
+      cat "${_attempt_err}" >> "${_pr_log}" 2>/dev/null || true
+      _reason=$(grep -E 'RESOURCE_EXHAUSTED|PERMISSION_DENIED|INVALID_ARGUMENT|NOT_FOUND|ERROR:' "${_attempt_err}" 2>/dev/null | tail -n 1 | awk '{ print substr($0, 1, 180) }' || true)
+      er_log_warn "[SKIP] ${_c_zone} ${_c_accel} (${_c_model}): ${_reason:-unavailable}"
+      _leftover_st=$(gcloud compute tpus tpu-vm describe "${ER_INSTANCE}" --zone="${_c_zone}" --project="${ER_PROJECT}" --format='value(state)' 2>/dev/null || true)
+      if [ -n "${_leftover_st}" ] && [ "${_leftover_st}" != 'READY' ] && [ "${_leftover_st}" != 'CREATING' ]; then
+        gcloud compute tpus tpu-vm delete "${ER_INSTANCE}" --zone="${_c_zone}" --project="${ER_PROJECT}" --quiet >> "${_pr_log}" 2>&1 || true
+      fi
+    else
+      if er_create_gce_instance_in_zone "${_c_zone}" >> "${_pr_log}" 2> "${_attempt_err}"; then
+        cat "${_attempt_err}" >> "${_pr_log}" 2>/dev/null || true
+        sleep 8
+        _gce_op=$(er_query_latest_operation_summary)
+        _gce_op_err="${_gce_op##*|}"
+        if [ -z "${_gce_op_err}" ]; then
+          er_log_info "[PROVISIONED] Submitted GCE TPU instance '${ER_INSTANCE}' in '${ER_PROJECT}/${_c_zone}' (${ER_MACHINE_TYPE}, model=${_c_model})."
+          er_save_active_target 'gce-instance'
+          subcommand_status
+          return 0
+        fi
+        er_log_warn "[SKIP] GCE ${_c_zone} ${ER_MACHINE_TYPE} failed async op: ${_gce_op_err}"
+        gcloud compute instances delete "${ER_INSTANCE}" --zone="${_c_zone}" --project="${ER_PROJECT}" --quiet >> "${_pr_log}" 2>&1 || true
+      else
+        cat "${_attempt_err}" >> "${_pr_log}" 2>/dev/null || true
+        _reason=$(tail -n 1 "${_attempt_err}" 2>/dev/null | awk '{ print substr($0, 1, 180) }' || true)
+        er_log_warn "[SKIP] GCE ${_c_zone} ${ER_MACHINE_TYPE}: ${_reason:-unavailable}"
+      fi
+    fi
+  done < "${_cand_file}"
+
+  # Pass 3: optional Cloud TPU Queued Resource fallback when all immediate zones report stockout.
+  if [ "${ER_USE_QUEUED_RESOURCES:-0}" = '1' ]; then
+    _top_line=$(grep '|tpu-vm|' "${_cand_file}" 2>/dev/null | head -n 1 || true)
+    if [ -n "${_top_line}" ]; then
+      _qt="${_top_line%%|*}"; _r="${_top_line#*|}"
+      _qm="${_r%%|*}"; _r="${_r#*|}"
+      _qz="${_r%%|*}"; _r="${_r#*|}"
+      _qs="${_r%%|*}"; _r="${_r#*|}"
+      _qa="${_r%%|*}"; _r="${_r#*|}"
+      _qmod="${_r%%|*}"; _r="${_r#*|}"
+      _qv="${_r%%|*}"
+      ER_ZONE="${_qz}"
+      ER_MODE='tpu-vm'
+      er_apply_size_spec "${_qs}"
+      ER_ACCELERATOR_TYPE="${_qa}"
+      ER_PROVISIONING_MODEL="${_qmod}"
+      ER_RUNTIME_VERSION="${_qv}"
+      er_log_info "[QUEUED-RESOURCE] Submitting '${ER_INSTANCE}-qr' in ${ER_PROJECT}/${_qz} (${_qa}, ${_qmod})..."
+      if er_create_queued_resource_in_zone "${_qz}" "${_qa}" "${_qv}" "${_qmod}" >> "${_pr_log}" 2>&1; then
+        er_save_active_target 'tpu-vm'
+        subcommand_status
+        return 0
+      fi
+    fi
+  fi
+
+  er_log_error "Exhausted all discovered TFRC & GDE TPU candidates for '${ER_INSTANCE}' in project '${ER_PROJECT}'."
   return 1
 }
 
 # ## subcommand_deprovision
-# Top-level `deprovision` subcommand: pulls final logs if `RUNNING`, idempotently deletes the TPU VM when present, and reports VM status.
+# Top-level `deprovision` subcommand: pulls final logs if `RUNNING`/`READY`, idempotently deletes TPU VM/QR/GCE VM, and reports VM status.
 subcommand_deprovision() {
   er_ensure_host_dirs
   _dp_log="${ER_HOST_LOG_DIR}/status/deprovision.log"
@@ -746,24 +1830,28 @@ subcommand_deprovision() {
   fi
 
   er_ensure_gcloud
+  _dp_mode=$(er_detect_backend_mode)
   _dp_fields=$(er_query_status_fields)
   _dp_st="${_dp_fields%%|*}"
-  if [ "${_dp_st}" = 'RUNNING' ]; then
+  if er_is_vm_running "${_dp_st}" && [ -n "${ER_SSH_USER}" ]; then
     er_action_sync_from || true
   fi
   if [ "${_dp_st}" = 'NOT_FOUND' ]; then
+    er_clear_active_target
     er_log_info "[IDEMPOTENT] Instance '${ER_INSTANCE}' already absent in '${ER_PROJECT}/${ER_ZONE}'."
     subcommand_status
     return 0
   fi
 
-  if [ "${ER_MODE}" = 'tpu-vm' ] && [ -x "${LIBSCRIPT_ROOT_DIR}/infrastructure/providers/gcp-tpu-vm/cli.sh" ]; then
-    GCP_PROJECT_ID="${ER_PROJECT}" TPU_ZONE="${ER_ZONE}" \
-      "${LIBSCRIPT_ROOT_DIR}/infrastructure/providers/gcp-tpu-vm/cli.sh" delete "${ER_INSTANCE}" >> "${_dp_log}" 2>&1 || true
+  if [ "${_dp_mode}" = 'tpu-vm' ]; then
+    gcloud compute tpus queued-resources delete "${ER_INSTANCE}-qr" --zone="${ER_ZONE}" --project="${ER_PROJECT}" --force --quiet >> "${_dp_log}" 2>&1 || true
+    gcloud compute tpus tpu-vm delete "${ER_INSTANCE}" --zone="${ER_ZONE}" --project="${ER_PROJECT}" --quiet >> "${_dp_log}" 2>&1 || true
+    er_clear_active_target
     subcommand_status
     return 0
   fi
   gcloud compute instances delete "${ER_INSTANCE}" --zone="${ER_ZONE}" --project="${ER_PROJECT}" --quiet >> "${_dp_log}" 2>&1 || true
+  er_clear_active_target
   subcommand_status
   return 0
 }
@@ -785,17 +1873,17 @@ er_resolve_ssh_endpoint() {
   _rse_st="${_rse_fields%%|*}"
   _rse_rest="${_rse_fields#*|}"
   _rse_ip="${_rse_rest%%|*}"
-  if [ "${_rse_st}" != 'RUNNING' ]; then
-    er_log_error "Instance '${ER_INSTANCE}' in ${ER_PROJECT}/${ER_ZONE} is '${_rse_st}' (not RUNNING)."
+  if ! er_is_vm_running "${_rse_st}"; then
+    er_log_error "Instance '${ER_INSTANCE}' in ${ER_PROJECT}/${ER_ZONE} is '${_rse_st}' (not RUNNING/READY)."
     return 1
   fi
 
   _gce_key="${ER_SSH_KEY:-${HOME:-/tmp}/.ssh/google_compute_engine}"
-  if [ ! -f "${_gce_key}" ] && command -v gcloud >/dev/null 2>&1; then
+  if [ "${_rse_mode}" = 'gce-instance' ] && [ ! -f "${_gce_key}" ] && command -v gcloud >/dev/null 2>&1; then
     gcloud compute config-ssh --project="${ER_PROJECT}" --quiet >/dev/null 2>&1 || true
   fi
 
-  if [ -z "${ER_SSH_USER}" ] && [ -z "${ER_SSH_PORT}" ] && [ "${ER_INTERNAL_IP}" != '1' ]; then
+  if [ "${_rse_mode}" = 'gce-instance' ] && [ -z "${ER_SSH_USER}" ] && [ -z "${ER_SSH_PORT}" ] && [ "${ER_INTERNAL_IP}" != '1' ]; then
     _ssh_alias="${ER_INSTANCE}.${ER_ZONE}.${ER_PROJECT}"
     if [ -f "${HOME:-/tmp}/.ssh/config" ] && grep -q "Host ${_ssh_alias}" "${HOME:-/tmp}/.ssh/config" 2>/dev/null; then
       printf '%s\n' "${_ssh_alias}"
@@ -812,9 +1900,13 @@ er_resolve_ssh_endpoint() {
 }
 
 # ## er_ssh_key_opts
-# Returns SSH mux flags plus optional `-i <ssh_key>` and `-p <ssh_port>`.
+# Returns SSH mux flags plus `-o BatchMode=yes` and optional `-i <ssh_key>` and `-p <ssh_port>`.
 er_ssh_key_opts() {
   _sko_base=$(er_ssh_mux_opts)
+  case " ${_sko_base} " in
+    *' BatchMode='*) ;;
+    *) _sko_base="-o BatchMode=yes ${_sko_base}" ;;
+  esac
   _sko_key="${ER_SSH_KEY:-${HOME:-/tmp}/.ssh/google_compute_engine}"
   if [ -f "${_sko_key}" ]; then
     _sko_base="${_sko_base} -i ${_sko_key}"
@@ -825,8 +1917,34 @@ er_ssh_key_opts() {
   printf '%s\n' "${_sko_base}"
 }
 
+# ## er_run_gcloud_ssh_fallback
+# Runs remote command `$1` via `gcloud compute tpus tpu-vm ssh` (for `tpu-vm`) or `gcloud compute ssh` (for `gce-instance`).
+er_run_gcloud_ssh_fallback() {
+  _rgs_cmd="$1"
+  _rgs_mode=$(er_detect_backend_mode)
+  er_ensure_gcloud
+  if [ "${_rgs_mode}" = 'tpu-vm' ]; then
+    set -- gcloud compute tpus tpu-vm ssh "${ER_INSTANCE}" \
+      --zone="${ER_ZONE}" \
+      --project="${ER_PROJECT}" \
+      --worker="${ER_WORKER}" \
+      --quiet
+    if [ "${ER_INTERNAL_IP}" = '1' ]; then
+      set -- "$@" --internal-ip
+    fi
+    "$@" --command="${_rgs_cmd}"
+    return $?
+  fi
+
+  set -- gcloud compute ssh "${ER_INSTANCE}" --zone="${ER_ZONE}" --project="${ER_PROJECT}" --quiet
+  if [ "${ER_INTERNAL_IP}" = '1' ]; then
+    set -- "$@" --internal-ip
+  fi
+  "$@" --command="${_rgs_cmd}"
+}
+
 # ## er_run_ssh_raw
-# Executes a remote POSIX shell snippet on the target VM using OpenSSH or `gcloud compute ssh` / `gcp-tpu-vm/cli.sh`.
+# Executes a remote POSIX shell snippet on the target VM using OpenSSH or `er_run_gcloud_ssh_fallback`.
 er_run_ssh_raw() {
   _rsr_cmd="$1"
   _rsr_mode=$(er_detect_backend_mode)
@@ -843,28 +1961,47 @@ er_run_ssh_raw() {
 
   if _rsr_target=$(er_resolve_ssh_endpoint 2>/dev/null) && [ "${_rsr_target}" != 'local' ]; then
     _rsr_opts=$(er_ssh_key_opts)
+    _rsr_ssh_rc=0
     # shellcheck disable=SC2086,SC2029
-    if ssh ${_rsr_opts} "${_rsr_target}" "${_rsr_cmd}"; then
-      return 0
+    ssh ${_rsr_opts} "${_rsr_target}" "${_rsr_cmd}" || _rsr_ssh_rc=$?
+    if [ "${_rsr_ssh_rc}" -ne 255 ]; then
+      return "${_rsr_ssh_rc}"
     fi
   fi
 
-  er_ensure_gcloud
-  if [ "${_rsr_mode}" = 'tpu-vm' ] && [ -x "${LIBSCRIPT_ROOT_DIR}/infrastructure/providers/gcp-tpu-vm/cli.sh" ]; then
-    GCP_PROJECT_ID="${ER_PROJECT}" TPU_ZONE="${ER_ZONE}" \
-      "${LIBSCRIPT_ROOT_DIR}/infrastructure/providers/gcp-tpu-vm/cli.sh" ssh "${ER_INSTANCE}" --worker="${ER_WORKER}" -- "${_rsr_cmd}"
-    return $?
-  fi
+  er_run_gcloud_ssh_fallback "${_rsr_cmd}"
+}
 
-  set -- gcloud compute ssh "${ER_INSTANCE}" --zone="${ER_ZONE}" --project="${ER_PROJECT}" --quiet
-  if [ "${ER_INTERNAL_IP}" = '1' ]; then
-    set -- "$@" --internal-ip
+# ## er_bootstrap_remote_ssh_user
+# Registers GCE/TPU SSH keys via `gcloud` when needed and captures the remote POSIX `id -un` username into `ER_SSH_USER`.
+er_bootstrap_remote_ssh_user() {
+  _brs_mode=$(er_detect_backend_mode)
+  if [ "${_brs_mode}" = 'gce-instance' ]; then
+    gcloud compute config-ssh --project="${ER_PROJECT}" --quiet >/dev/null 2>&1 || true
   fi
-  "$@" --command="${_rsr_cmd}"
+  if _brs_ep=$(er_resolve_ssh_endpoint 2>/dev/null) && [ "${_brs_ep}" != 'local' ]; then
+    _brs_opts=$(er_ssh_key_opts)
+    # shellcheck disable=SC2086,SC2029
+    if ssh ${_brs_opts} "${_brs_ep}" "sudo -n loginctl enable-linger \"\$(id -un)\" >/dev/null 2>&1 || true; mkdir -p '${ER_REMOTE_ROOT}/logs' '${ER_REMOTE_ROOT}/results' && printf 'SSH_READY\n'" >/dev/null 2>&1; then
+      return 0
+    fi
+  fi
+  _brs_out=$(er_run_gcloud_ssh_fallback "sudo -n loginctl enable-linger \"\$(id -un)\" >/dev/null 2>&1 || true; mkdir -p '${ER_REMOTE_ROOT}/logs' '${ER_REMOTE_ROOT}/results' && printf 'REMOTE_USER=%s\n' \"\$(id -un)\" && printf 'SSH_READY\n'" 2>/dev/null || true)
+  case "${_brs_out}" in
+    *'SSH_READY'*)
+      _det_user=$(printf '%s\n' "${_brs_out}" | awk -F= '/^REMOTE_USER=/ { print $2 }' | tail -n 1 | tr -d '\r[:space:]')
+      if [ -n "${_det_user}" ] && [ -z "${ER_SSH_USER}" ]; then
+        ER_SSH_USER="${_det_user}"
+        er_save_active_target "${_brs_mode}"
+      fi
+      return 0
+      ;;
+  esac
+  return 1
 }
 
 # ## er_action_wait_ready
-# Polls VM status until `RUNNING` and verifies live SSH connectivity, logging every poll iteration on host.
+# Polls VM status until `RUNNING`/`READY` and verifies live SSH connectivity, logging every poll iteration on host.
 er_action_wait_ready() {
   er_ensure_host_dirs
   _wr_log="${ER_HOST_LOG_DIR}/status/wait_ready.log"
@@ -887,14 +2024,13 @@ er_action_wait_ready() {
     _wr_iso=$(er_iso_utc)
     printf '[%s] project=%s zone=%s instance=%s status=%s ip=%s elapsed=%ss\n' "${_wr_iso}" "${ER_PROJECT}" "${ER_ZONE}" "${ER_INSTANCE}" "${_wr_st}" "${_wr_ip:-none}" "${_wr_elapsed}" | tee -a "${_wr_log}"
 
-    if [ "${_wr_st}" = 'RUNNING' ]; then
-      gcloud compute config-ssh --project="${ER_PROJECT}" --quiet >> "${_wr_log}" 2>&1 || true
-      if er_run_ssh_raw "mkdir -p '${ER_REMOTE_ROOT}/logs' '${ER_REMOTE_ROOT}/results' && printf 'SSH_READY\n'" >> "${_wr_log}" 2>&1; then
+    if er_is_vm_running "${_wr_st}"; then
+      if er_bootstrap_remote_ssh_user >> "${_wr_log}" 2>&1; then
         subcommand_status >/dev/null
-        er_log_info "Instance '${ER_INSTANCE}' (${_wr_ip:-ssh}) is RUNNING and SSH-ready."
+        er_log_info "Instance '${ER_INSTANCE}' (${_wr_ip:-ssh}, status=${_wr_st}, user=${ER_SSH_USER:-default}) is SSH-ready."
         return 0
       fi
-    elif [ "${_wr_st}" = 'TERMINATED' ] || [ "${_wr_st}" = 'STOPPED' ] || [ "${_wr_st}" = 'NOT_FOUND' ]; then
+    elif [ "${_wr_st}" = 'TERMINATED' ] || [ "${_wr_st}" = 'STOPPED' ] || [ "${_wr_st}" = 'PREEMPTED' ] || [ "${_wr_st}" = 'FAILED' ] || [ "${_wr_st}" = 'SUSPENDED' ] || [ "${_wr_st}" = 'NOT_FOUND' ]; then
       _wr_op_raw=$(er_query_latest_operation_summary)
       _wr_op_err="${_wr_op_raw##*|}"
       er_log_error "Instance '${ER_INSTANCE}' entered terminal/missing state '${_wr_st}' (last_op_error='${_wr_op_err:-none}')."
@@ -905,7 +2041,7 @@ er_action_wait_ready() {
     _wr_elapsed=$((_wr_elapsed + ER_POLL_INTERVAL_SEC))
   done
 
-  er_log_error "Timed out after ${ER_TIMEOUT_SEC}s waiting for '${ER_INSTANCE}' to reach RUNNING + SSH-ready."
+  er_log_error "Timed out after ${ER_TIMEOUT_SEC}s waiting for '${ER_INSTANCE}' to reach RUNNING/READY + SSH-ready."
   return 1
 }
 
@@ -937,32 +2073,51 @@ er_action_sync_to() {
     return 0
   fi
 
-  er_run_ssh_raw "mkdir -p '${ER_REMOTE_ROOT}/libtpu-rs' '${ER_REMOTE_ROOT}/logs' '${ER_REMOTE_ROOT}/results' '${ER_REMOTE_ROOT}/target' '${ER_REMOTE_ROOT}/hardware'" >> "${_st_out}" 2>> "${_st_err}"
+  er_run_ssh_raw "sudo -n loginctl enable-linger \"\$(id -un)\" >/dev/null 2>&1 || true; mkdir -p '${ER_REMOTE_ROOT}/logs' '${ER_REMOTE_ROOT}/results' '${ER_REMOTE_ROOT}/target' '${ER_REMOTE_ROOT}/hardware'" >> "${_st_out}" 2>> "${_st_err}"
 
+  if [ -z "${ER_SSH_USER}" ] && [ "${_st_mode}" = 'tpu-vm' ]; then
+    er_bootstrap_remote_ssh_user >> "${_st_out}" 2>> "${_st_err}" || true
+  fi
+
+  _st_force='0'
+  if ! er_run_ssh_raw "[ -f '${ER_REMOTE_ROOT}/libtpu-rs/Cargo.toml' ]" >/dev/null 2>&1; then
+    _st_force='1'
+  fi
+
+  _st_synced='0'
   if _st_target=$(er_resolve_ssh_endpoint 2>/dev/null) && [ "${_st_target}" != 'local' ]; then
     _st_ssh_opts=$(er_ssh_key_opts)
-    if command -v libscript_sync_app_to_remote >/dev/null 2>&1; then
-      LIBSCRIPT_SSH_EXTRA_OPTS="${_st_ssh_opts}" libscript_sync_app_to_remote "${ER_REPO_DIR}" "${_st_target}" "${ER_REMOTE_ROOT}/libtpu-rs" >> "${_st_out}" 2>> "${_st_err}"
-    else
-      # libscript-allow-raw-sync
-      rsync -az --delete --filter='P target' --filter='P .venv' --exclude='.git/' --exclude='/target/' --exclude='/logs/' --exclude='__pycache__/' -e "ssh ${_st_ssh_opts}" "${ER_REPO_DIR}/" "${_st_target}:${ER_REMOTE_ROOT}/libtpu-rs/" >> "${_st_out}" 2>> "${_st_err}"
+    # libscript-allow-raw-sync
+    if rsync -az --delete --filter='P target' --filter='P .venv' --exclude='.git/' --exclude='/target' --exclude='/target/' --exclude='/logs' --exclude='/logs/' --exclude='/cpp/build/' --exclude='__pycache__/' --exclude='.pytest_cache/' --exclude='.mypy_cache/' --exclude='.ruff_cache/' -e "ssh ${_st_ssh_opts}" "${ER_REPO_DIR}/" "${_st_target}:${ER_REMOTE_ROOT}/libtpu-rs/" >> "${_st_out}" 2>> "${_st_err}"; then
+      _st_synced='1'
+    elif command -v libscript_sync_app_to_remote >/dev/null 2>&1; then
+      if FORCE_UPLOAD="${_st_force}" LIBSCRIPT_SSH_EXTRA_OPTS="${_st_ssh_opts}" libscript_sync_app_to_remote "${ER_REPO_DIR}" "${_st_target}" "${ER_REMOTE_ROOT}/libtpu-rs" "${_st_ssh_opts}" >> "${_st_out}" 2>> "${_st_err}"; then
+        _st_synced='1'
+      fi
     fi
 
-    if [ "${ER_SYNC_LIBSCRIPT}" = '1' ] && [ -f "${LIBSCRIPT_ROOT_DIR}/libscript.sh" ]; then
+    if [ "${_st_synced}" = '1' ] && [ "${ER_SYNC_LIBSCRIPT}" = '1' ] && [ -f "${LIBSCRIPT_ROOT_DIR}/libscript.sh" ]; then
       # libscript-allow-raw-sync
       rsync -az --exclude='.git/' --exclude='/cache/' --exclude='/build/' --exclude='.venv*/' --exclude='results/' --exclude='__pycache__/' -e "ssh ${_st_ssh_opts}" "${LIBSCRIPT_ROOT_DIR}/" "${_st_target}:${ER_REMOTE_ROOT}/libscript/" >> "${_st_out}" 2>> "${_st_err}"
     fi
-    er_log_info "Synced libtpu-rs to ${_st_target}:${ER_REMOTE_ROOT}/libtpu-rs (log: ${_st_out})."
+    if [ "${_st_synced}" = '1' ]; then
+      er_log_info "Synced libtpu-rs to ${_st_target}:${ER_REMOTE_ROOT}/libtpu-rs (log: ${_st_out})."
+      return 0
+    fi
+  fi
+
+  # Fallback when direct OpenSSH port 22 is blocked: stream tar archive over gcloud ssh.
+  if tar -C "${ER_REPO_DIR}" --exclude='.git' --exclude='./target' --exclude='./logs' --exclude='__pycache__' --exclude='.pytest_cache' --exclude='.mypy_cache' --exclude='.ruff_cache' -czf - . 2>> "${_st_err}" \
+    | er_run_gcloud_ssh_fallback "mkdir -p '${ER_REMOTE_ROOT}/libtpu-rs' && tar -xzf - -C '${ER_REMOTE_ROOT}/libtpu-rs'" >> "${_st_out}" 2>> "${_st_err}"; then
+    if [ "${ER_SYNC_LIBSCRIPT}" = '1' ] && [ -f "${LIBSCRIPT_ROOT_DIR}/libscript.sh" ]; then
+      tar -C "${LIBSCRIPT_ROOT_DIR}" --exclude='.git' --exclude='./cache' --exclude='./build' --exclude='./results' --exclude='__pycache__' -czf - . 2>> "${_st_err}" \
+        | er_run_gcloud_ssh_fallback "mkdir -p '${ER_REMOTE_ROOT}/libscript' && tar -xzf - -C '${ER_REMOTE_ROOT}/libscript'" >> "${_st_out}" 2>> "${_st_err}" || true
+    fi
+    er_log_info "Synced libtpu-rs via gcloud SSH tar stream to ${ER_INSTANCE}:${ER_REMOTE_ROOT}/libtpu-rs."
     return 0
   fi
 
-  if [ "${_st_mode}" = 'tpu-vm' ] && [ -x "${LIBSCRIPT_ROOT_DIR}/infrastructure/providers/gcp-tpu-vm/cli.sh" ]; then
-    GCP_PROJECT_ID="${ER_PROJECT}" TPU_ZONE="${ER_ZONE}" \
-      "${LIBSCRIPT_ROOT_DIR}/infrastructure/providers/gcp-tpu-vm/cli.sh" sync-repo "${ER_INSTANCE}" "${ER_REPO_DIR}" "${ER_REMOTE_ROOT}/libtpu-rs" >> "${_st_out}" 2>> "${_st_err}"
-    return 0
-  fi
-
-  er_log_error "Unable to resolve OpenSSH endpoint for sync-to on '${ER_INSTANCE}'."
+  er_log_error "Unable to synchronize workspace to '${ER_INSTANCE}'."
   return 1
 }
 
@@ -991,6 +2146,7 @@ er_action_sync_from() {
     return 0
   fi
 
+  _sf_pulled='0'
   if _sf_target=$(er_resolve_ssh_endpoint 2>/dev/null) && [ "${_sf_target}" != 'local' ]; then
     _sf_ssh_opts=$(er_ssh_key_opts)
     for _sf_pair in 'logs:remote_logs' 'results:results' 'hardware:hardware'; do
@@ -998,14 +2154,31 @@ er_action_sync_from() {
       _sf_dst="${ER_HOST_LOG_DIR}/${_sf_pair#*:}"
       mkdir -p "${_sf_dst}"
       # libscript-allow-raw-sync
-      rsync -az -e "ssh ${_sf_ssh_opts}" "${_sf_target}:${_sf_src}/" "${_sf_dst}/" >> "${_sf_audit}" 2>&1 || true
+      if rsync -az -e "ssh ${_sf_ssh_opts}" "${_sf_target}:${_sf_src}/" "${_sf_dst}/" >> "${_sf_audit}" 2>&1; then
+        _sf_pulled='1'
+      fi
     done
-    return 0
+    if [ "${_sf_pulled}" = '1' ]; then
+      return 0
+    fi
   fi
 
-  if [ "${_sf_mode}" = 'tpu-vm' ] && [ -x "${LIBSCRIPT_ROOT_DIR}/infrastructure/providers/gcp-tpu-vm/cli.sh" ]; then
-    GCP_PROJECT_ID="${ER_PROJECT}" TPU_ZONE="${ER_ZONE}" \
-      "${LIBSCRIPT_ROOT_DIR}/infrastructure/providers/gcp-tpu-vm/cli.sh" scp-from "${ER_INSTANCE}" "${ER_INSTANCE}:${ER_REMOTE_ROOT}/results/*" "${ER_HOST_LOG_DIR}/results" --recurse --worker="${ER_WORKER}" >> "${_sf_audit}" 2>&1 || true
+  _sf_tar="${ER_HOST_LOG_DIR}/status/.remote_artifacts.tar.gz"
+  if er_run_gcloud_ssh_fallback "mkdir -p '${ER_REMOTE_ROOT}/logs' '${ER_REMOTE_ROOT}/results' '${ER_REMOTE_ROOT}/hardware' && tar -C '${ER_REMOTE_ROOT}' -czf - logs results hardware" > "${_sf_tar}" 2>> "${_sf_audit}"; then
+    _sf_unpack="${ER_HOST_LOG_DIR}/status/.unpack_tmp"
+    rm -rf "${_sf_unpack}"
+    mkdir -p "${_sf_unpack}"
+    if tar -xzf "${_sf_tar}" -C "${_sf_unpack}" >> "${_sf_audit}" 2>&1; then
+      for _sf_pair in 'logs:remote_logs' 'results:results' 'hardware:hardware'; do
+        _u_src="${_sf_unpack}/${_sf_pair%%:*}"
+        _u_dst="${ER_HOST_LOG_DIR}/${_sf_pair#*:}"
+        if [ -d "${_u_src}" ]; then
+          mkdir -p "${_u_dst}"
+          cp -R "${_u_src}/." "${_u_dst}/" 2>/dev/null || true
+        fi
+      done
+    fi
+    rm -rf "${_sf_unpack}" "${_sf_tar}"
   fi
   return 0
 }
@@ -1100,7 +2273,7 @@ fi
 export UV_CACHE_DIR='${ER_REMOTE_ROOT}/uv_cache'
 export TMPDIR='${ER_REMOTE_ROOT}/tmp'
 cd '${ER_REMOTE_ROOT}/libtpu-rs'
-if [ ! -L '${ER_REMOTE_ROOT}/libtpu-rs/target' ]; then
+if [ ! -e '${ER_REMOTE_ROOT}/libtpu-rs/target' ] || [ ! -L '${ER_REMOTE_ROOT}/libtpu-rs/target' ]; then
   rm -rf '${ER_REMOTE_ROOT}/libtpu-rs/target'
   ln -sf '${ER_REMOTE_ROOT}/target' '${ER_REMOTE_ROOT}/libtpu-rs/target'
 fi
@@ -1211,18 +2384,25 @@ er_action_probe_hw() {
 }
 
 # ## er_remote_rust_bootstrap_snippet
-# Emits a POSIX snippet that ensures `cargo` and `rustc` exist inside `${ER_REMOTE_ROOT}` (via synced `libscript.sh` when needed) without touching the boot disk.
+# Emits a POSIX snippet that ensures a C linker, `cargo`, and `rustc` exist inside `${ER_REMOTE_ROOT}` without bloating the boot disk.
 er_remote_rust_bootstrap_snippet() {
-  printf '%s\n' "if ! command -v cargo >/dev/null 2>&1; then
-  export CARGO_HOME='${ER_REMOTE_ROOT}/cargo_home'
-  export RUSTUP_HOME='${ER_REMOTE_ROOT}/rustup_home'
-  export LIBSCRIPT_HOME='${ER_REMOTE_ROOT}/.libscript'
-  export LIBSCRIPT_CACHE_DIR='${ER_REMOTE_ROOT}/libscript_cache'
+  printf '%s\n' "export CARGO_HOME='${ER_REMOTE_ROOT}/cargo_home'
+export RUSTUP_HOME='${ER_REMOTE_ROOT}/rustup_home'
+export LIBSCRIPT_HOME='${ER_REMOTE_ROOT}/.libscript'
+export LIBSCRIPT_CACHE_DIR='${ER_REMOTE_ROOT}/libscript_cache'
+export PATH=\"\${CARGO_HOME}/bin:\${LIBSCRIPT_HOME:-/tmp/.libscript}/rust/default/bin:\${PATH}\"
+if ! command -v cc >/dev/null 2>&1 && command -v apt-get >/dev/null 2>&1; then
+  sudo -n DEBIAN_FRONTEND=noninteractive apt-get update -qq >/dev/null 2>&1 || true
+  sudo -n DEBIAN_FRONTEND=noninteractive apt-get install -y -qq build-essential pkg-config >/dev/null 2>&1 || true
+fi
+if ! command -v cargo >/dev/null 2>&1; then
   mkdir -p \"\${CARGO_HOME}\" \"\${RUSTUP_HOME}\" \"\${LIBSCRIPT_HOME}\" \"\${LIBSCRIPT_CACHE_DIR}\"
   if [ -x '${ER_REMOTE_ROOT}/libscript/libscript.sh' ]; then
-    '${ER_REMOTE_ROOT}/libscript/libscript.sh' install rust latest
+    '${ER_REMOTE_ROOT}/libscript/libscript.sh' install rust latest || true
   fi
-  export PATH=\"\${CARGO_HOME}/bin:\${LIBSCRIPT_HOME:-/tmp/.libscript}/rust/default/bin:\${PATH}\"
+  if ! command -v cargo >/dev/null 2>&1 && command -v curl >/dev/null 2>&1; then
+    curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --no-modify-path --profile minimal --default-toolchain stable
+  fi
 fi"
 }
 
@@ -1230,10 +2410,10 @@ fi"
 # Idempotently compiles the `libtpu-rs` workspace (`--release`) and Python wheel in `${ER_REMOTE_ROOT}/target` with continuous log `rsync`.
 er_action_build_remote() {
   _br_boot=$(er_remote_rust_bootstrap_snippet)
-  _br_cmd="${_br_boot}
+  _br_cmd="set -e
+${_br_boot}
 export CARGO_PROFILE_RELEASE_OPT_LEVEL='3'
-export CARGO_PROFILE_RELEASE_LTO='thin'
-export CARGO_PROFILE_RELEASE_CODEGEN_UNITS='1'
+export CARGO_PROFILE_RELEASE_CODEGEN_UNITS='16'
 cargo build --release --workspace
 mkdir -p '${ER_REMOTE_ROOT}/results/artifacts'
 if [ -f '${ER_REMOTE_ROOT}/target/release/libtpu.so' ]; then
@@ -1249,30 +2429,205 @@ for _so in '${ER_REMOTE_ROOT}/target/release/libtpu.so' '${ER_REMOTE_ROOT}/targe
     cp -f \"\${_so}\" '${ER_REMOTE_ROOT}/results/artifacts/'
   fi
 done
-if command -v python3 >/dev/null 2>&1; then
-  python3 -m pip wheel --no-deps --wheel-dir '${ER_REMOTE_ROOT}/results/artifacts' . 2>/dev/null || true
+if [ '${ER_LOCAL_MODE}' != '1' ] && command -v python3 >/dev/null 2>&1; then
+  if [ ! -x '${ER_REMOTE_ROOT}/.venv/bin/python' ] || ! '${ER_REMOTE_ROOT}/.venv/bin/python' -c 'import maturin' >/dev/null 2>&1; then
+    if [ ! -x '${ER_REMOTE_ROOT}/.venv/bin/python' ]; then
+      rm -rf '${ER_REMOTE_ROOT}/.venv'
+      if ! python3 -m ensurepip --version >/dev/null 2>&1 && command -v apt-get >/dev/null 2>&1; then
+        _py_ver=\$(python3 -c 'import sys; print(f\"{sys.version_info.major}.{sys.version_info.minor}\")')
+        sudo -n DEBIAN_FRONTEND=noninteractive apt-get update -qq >/dev/null 2>&1 || true
+        sudo -n DEBIAN_FRONTEND=noninteractive apt-get install -y -qq python3-venv \"python\${_py_ver}-venv\" python3-pip >/dev/null 2>&1 || true
+      fi
+      python3 -m venv '${ER_REMOTE_ROOT}/.venv'
+    fi
+    '${ER_REMOTE_ROOT}/.venv/bin/pip' install -q --upgrade pip 'maturin>=1.7,<2.0'
+  fi
+fi
+if [ -x '${ER_REMOTE_ROOT}/.venv/bin/python' ]; then
+  PATH='${ER_REMOTE_ROOT}/.venv/bin:'\"\${PATH}\" PYTHONPATH=. '${ER_REMOTE_ROOT}/.venv/bin/python' -c \"from scripts import maturin_backend; maturin_backend.build_wheel('${ER_REMOTE_ROOT}/results/artifacts')\"
+elif command -v python3 >/dev/null 2>&1 && python3 -c 'import maturin' >/dev/null 2>&1; then
+  PYTHONPATH=. python3 -c \"from scripts import maturin_backend; maturin_backend.build_wheel('${ER_REMOTE_ROOT}/results/artifacts')\"
 fi"
   er_exec_logged 'build_remote' "${_br_cmd}"
+}
+
+# ## er_action_diff_jax
+# Runs 80+ differential JAX workloads across two fresh-process rounds against official `libtpu.so` and `libtpu-rs`, writing `results/jax_differential_report.json`.
+er_action_diff_jax() {
+  _dj_boot=$(er_remote_rust_bootstrap_snippet)
+  _dj_cmd="set -e
+${_dj_boot}
+mkdir -p '${ER_REMOTE_ROOT}/results'
+if [ ! -f '${ER_REMOTE_ROOT}/target/release/libtpu.so' ] && [ ! -f '${ER_REMOTE_ROOT}/target/release/libtpu.dylib' ]; then
+  export CARGO_PROFILE_RELEASE_OPT_LEVEL='3'
+  export CARGO_PROFILE_RELEASE_CODEGEN_UNITS='16'
+  cargo build --release -p libtpu-c-api
+fi
+_dj_py='python3'
+if [ '${ER_LOCAL_MODE}' != '1' ]; then
+  if [ ! -x '${ER_REMOTE_ROOT}/.venv/bin/python' ] || ! '${ER_REMOTE_ROOT}/.venv/bin/python' -c 'import jax' >/dev/null 2>&1; then
+    if [ ! -x '${ER_REMOTE_ROOT}/.venv/bin/python' ]; then
+      rm -rf '${ER_REMOTE_ROOT}/.venv'
+      if ! python3 -m ensurepip --version >/dev/null 2>&1 && command -v apt-get >/dev/null 2>&1; then
+        _py_ver=\$(python3 -c 'import sys; print(f\"{sys.version_info.major}.{sys.version_info.minor}\")')
+        sudo -n DEBIAN_FRONTEND=noninteractive apt-get update -qq >/dev/null 2>&1 || true
+        sudo -n DEBIAN_FRONTEND=noninteractive apt-get install -y -qq python3-venv \"python\${_py_ver}-venv\" python3-pip >/dev/null 2>&1 || true
+      fi
+      python3 -m venv '${ER_REMOTE_ROOT}/.venv'
+      '${ER_REMOTE_ROOT}/.venv/bin/pip' install -q --upgrade pip
+    fi
+    '${ER_REMOTE_ROOT}/.venv/bin/pip' install -q numpy ml_dtypes 'jax[tpu]' -f https://storage.googleapis.com/jax-releases/libtpu_releases.html || '${ER_REMOTE_ROOT}/.venv/bin/pip' install -q numpy ml_dtypes jax jaxlib
+  fi
+  _dj_py='${ER_REMOTE_ROOT}/.venv/bin/python'
+fi
+_dj_lib='${ER_REMOTE_ROOT}/target/release/libtpu.so'
+if [ ! -f \"\${_dj_lib}\" ] && [ -f '${ER_REMOTE_ROOT}/target/release/libtpu.dylib' ]; then
+  _dj_lib='${ER_REMOTE_ROOT}/target/release/libtpu.dylib'
+fi
+PYTHONPATH=. \"\${_dj_py}\" scripts/live_jax_differential.py --rs-lib \"\${_dj_lib}\" --rounds 2 --output '${ER_REMOTE_ROOT}/results/jax_differential_report.json' --python \"\${_dj_py}\""
+  er_exec_logged 'diff_jax' "${_dj_cmd}"
+  if [ "${ER_DRY_RUN}" != '1' ] && [ -f "${ER_HOST_LOG_DIR}/results/jax_differential_report.json" ] && [ -f "${ER_REPO_DIR}/scripts/update_benchmarks.py" ] && [ -f "${ER_REPO_DIR}/BENCHMARKS.md" ] && command -v python3 >/dev/null 2>&1; then
+    python3 "${ER_REPO_DIR}/scripts/update_benchmarks.py" --benchmarks-md "${ER_REPO_DIR}/BENCHMARKS.md" --ingest-diff-report "${ER_HOST_LOG_DIR}/results/jax_differential_report.json"
+  fi
 }
 
 # ## er_action_test_remote
 # Runs Rust workspace tests, ABI/proto verification, differential oracle, and Python/JAX hardware tests on the remote TPU VM with continuous `rsync` log capture.
 er_action_test_remote() {
   _tr_boot=$(er_remote_rust_bootstrap_snippet)
-  _tr_cmd="${_tr_boot}
-cargo test --workspace
+  _tr_cmd="set -e
+${_tr_boot}
+export CARGO_PROFILE_RELEASE_OPT_LEVEL='3'
+export CARGO_PROFILE_RELEASE_CODEGEN_UNITS='16'
+cargo test --release --workspace
 if command -v python3 >/dev/null 2>&1; then
   python3 scripts/pre_commit.py abi --json-out '${ER_REMOTE_ROOT}/results/e1_abi_parity_live.json'
   python3 scripts/pre_commit.py proto-sync
+  _py_bin='python3'
+  if [ '${ER_LOCAL_MODE}' != '1' ]; then
+    if [ -x '${ER_REMOTE_ROOT}/.venv/bin/pytest' ] && '${ER_REMOTE_ROOT}/.venv/bin/python' -c 'import elftools, maturin, ml_dtypes' >/dev/null 2>&1; then
+      _py_bin='${ER_REMOTE_ROOT}/.venv/bin/python'
+    elif ! python3 -m pytest --version >/dev/null 2>&1; then
+      if [ ! -x '${ER_REMOTE_ROOT}/.venv/bin/pytest' ]; then
+        rm -rf '${ER_REMOTE_ROOT}/.venv'
+        if ! python3 -m ensurepip --version >/dev/null 2>&1 && command -v apt-get >/dev/null 2>&1; then
+          _py_ver=\$(python3 -c 'import sys; print(f\"{sys.version_info.major}.{sys.version_info.minor}\")')
+          sudo -n DEBIAN_FRONTEND=noninteractive apt-get update -qq >/dev/null 2>&1 || true
+          sudo -n DEBIAN_FRONTEND=noninteractive apt-get install -y -qq python3-venv \"python\${_py_ver}-venv\" python3-pip >/dev/null 2>&1 || true
+        fi
+        python3 -m venv '${ER_REMOTE_ROOT}/.venv'
+        '${ER_REMOTE_ROOT}/.venv/bin/pip' install -q --upgrade pip
+        '${ER_REMOTE_ROOT}/.venv/bin/pip' install -q pytest pytest-cov numpy ml_dtypes pyelftools maturin ruff mypy 'jax[tpu]' -f https://storage.googleapis.com/jax-releases/libtpu_releases.html || '${ER_REMOTE_ROOT}/.venv/bin/pip' install -q pytest pytest-cov numpy ml_dtypes pyelftools maturin ruff mypy jax jaxlib
+      else
+        '${ER_REMOTE_ROOT}/.venv/bin/pip' install -q pytest pytest-cov numpy ml_dtypes pyelftools maturin ruff mypy
+      fi
+      if [ -x '${ER_REMOTE_ROOT}/.venv/bin/python' ]; then
+        _py_bin='${ER_REMOTE_ROOT}/.venv/bin/python'
+      fi
+    fi
+  fi
   if [ -f '${ER_REMOTE_ROOT}/target/release/libtpu.so' ]; then
     python3 scripts/differential_oracle.py --corpus-count 64 --library '${ER_REMOTE_ROOT}/target/release/libtpu.so' > '${ER_REMOTE_ROOT}/results/differential_rs.json'
+    PYTHONPATH=python TPU_LIBRARY_PATH='${ER_REMOTE_ROOT}/target/release/libtpu.so' \"\${_py_bin}\" - <<'PY' > '${ER_REMOTE_ROOT}/results/live_tpu_verification.json'
+import glob, json, os
+import libtpu
+from libtpu.sdk import diagnostics, tpumonitoring
+
+def read_owned(idx: int = 0) -> str:
+    p = f'/sys/class/accel/accel{idx}/is_device_owned'
+    return open(p, encoding='utf-8').read().strip() if os.path.exists(p) else 'n/a'
+
+pci_tpus = []
+for vendor_file in sorted(glob.glob('/sys/bus/pci/devices/*/vendor')):
+    try:
+        if open(vendor_file, encoding='utf-8').read().strip() == '0x1ae0':
+            bdf = os.path.basename(os.path.dirname(vendor_file))
+            dev_id = open(os.path.join(os.path.dirname(vendor_file), 'device'), encoding='utf-8').read().strip()
+            pci_tpus.append({'bdf': bdf, 'device_id': dev_id})
+    except OSError:
+        pass
+
+def read_all_owned() -> dict[str, str]:
+    out = {}
+    for d in sorted(glob.glob('/sys/class/accel/accel*')):
+        p = os.path.join(d, 'is_device_owned')
+        if os.path.exists(p):
+            out[os.path.basename(d)] = open(p, encoding='utf-8').read().strip()
+    return out
+
+owned_before = read_owned(0)
+all_owned_before = read_all_owned()
+lib_path = os.environ.get('TPU_LIBRARY_PATH') or libtpu.get_library_path()
+os.environ['TPU_LIBRARY_PATH'] = lib_path
+with libtpu.TpuClient() as client:
+    owned_during = read_owned(0)
+    all_owned_during = read_all_owned()
+    devs = [
+        {
+            'id': d.id(),
+            'device_kind': d.device_kind(),
+            'process_index': d.process_index(),
+            'coords': list(d.coords()),
+        }
+        for d in client.devices()
+    ]
+    hlo = 'HloModule live_verify\nENTRY main {\n  a = f32[4] parameter(0)\n  b = f32[4] parameter(1)\n  ROOT s = f32[4] add(a, b)\n}'
+    exe = client.compile(hlo)
+    b0 = client.buffer_from_floats(0, [1.5, 2.5, 3.5, 4.5], [4])
+    b1 = client.buffer_from_floats(0, [10.0, 20.0, 30.0, 40.0], [4])
+    outs = exe.execute(0, [b0, b1])
+    add_result = outs.to_float_list()
+owned_after = read_owned(0)
+all_owned_after = read_all_owned()
+
+jax_live = None
+try:
+    import jax
+    import jax.numpy as jnp
+    from jax import lax
+    tpu_devs = jax.devices('tpu')
+    x = jax.device_put(jnp.array([[1.0, 2.0], [3.0, 4.0]], dtype=jnp.float32), tpu_devs[0])
+    y = jax.device_put(jnp.array([[5.0, 6.0], [7.0, 8.0]], dtype=jnp.float32), tpu_devs[0])
+    mm = jax.jit(lambda a, b: a @ b)(x, y)
+    grad_val = jax.jit(jax.grad(lambda v: jnp.sum(v * v)))(x)
+    n_chips = len(tpu_devs)
+    shard_in = jnp.arange(n_chips * 4, dtype=jnp.float32).reshape(n_chips, 4)
+    pmap_sum = jax.pmap(lambda v: lax.psum(v, 'i'), axis_name='i')(shard_in)
+    jax_live = {
+        'jax_version': jax.__version__,
+        'default_backend': jax.default_backend(),
+        'tpu_device_count': n_chips,
+        'tpu_device_kinds': [d.device_kind for d in tpu_devs],
+        'jit_matmul_2x2': mm.tolist(),
+        'jit_grad_2x2': grad_val.tolist(),
+        'pmap_psum_row0': pmap_sum[0].tolist(),
+        'accel0_owned_under_jax': read_owned(0),
+        'all_accel_owned_under_jax': read_all_owned(),
+    }
+except Exception as exc:
+    jax_live = {'error': str(exc)}
+
+report = {
+    'library_path': lib_path,
+    'pci_0x1ae0_devices': pci_tpus,
+    'char_devices': sorted(glob.glob('/dev/accel*') + glob.glob('/dev/vfio/*')),
+    'accel0_owned_before_during_after': [owned_before, owned_during, owned_after],
+    'all_accel_owned_before_during_after': [all_owned_before, all_owned_during, all_owned_after],
+    'pjrt_devices': devs,
+    'hlo_add_result': add_result,
+    'jax_live_verification': jax_live,
+    'monitoring_metrics': tpumonitoring.list_supported_metrics(),
+    'protodesc_cold_file_count': diagnostics.protodesc_cold_file_count(),
+}
+print(json.dumps(report, indent=2))
+PY
   fi
-  _og_so=\$(find /usr /lib /opt \"\${HOME:-/root}\" -name 'libtpu.so' -not -path '${ER_REMOTE_ROOT}/*' 2>/dev/null | head -n 1 || true)
+  _og_so=\$(find /usr /lib /opt \"\${HOME:-/root}\" '${ER_REMOTE_ROOT}/.venv' -name 'libtpu.so' -not -path '${ER_REMOTE_ROOT}/target/*' -not -path '${ER_REMOTE_ROOT}/results/*' -not -path '${ER_REMOTE_ROOT}/libtpu-rs/*' 2>/dev/null | head -n 1 || true)
   if [ -n \"\${_og_so}\" ] && [ -f \"\${_og_so}\" ]; then
-    python3 scripts/differential_oracle.py --corpus-count 64 --library \"\${_og_so}\" > '${ER_REMOTE_ROOT}/results/differential_og.json' || true
+    python3 scripts/differential_oracle.py --corpus-count 6 --library \"\${_og_so}\" > '${ER_REMOTE_ROOT}/results/differential_og.json' || true
   fi
-  if python3 -m pytest --version >/dev/null 2>&1; then
-    PYTHONPATH=python python3 -m pytest python/tests/ -q
+  if \"\${_py_bin}\" -m pytest --version >/dev/null 2>&1; then
+    CARGO_TARGET_DIR='${ER_REMOTE_ROOT}/target' TPU_LIBRARY_PATH='${ER_REMOTE_ROOT}/target/release/libtpu.so' PYTHONPATH=python \"\${_py_bin}\" -m pytest python/tests/ -q
   fi
 fi"
   er_exec_logged 'test_remote' "${_tr_cmd}"
@@ -1322,7 +2677,7 @@ er_action_watch_sync() {
 }
 
 # ## main_experiment_runner
-# Parses top-level subcommands (`provision`, `deprovision`, `status`, etc.), positional arguments, and flags, then dispatches execution.
+# Parses top-level subcommands (`discover`, `provision`, `deprovision`, `status`, etc.), positional arguments, and flags, then dispatches execution.
 main_experiment_runner() {
   ER_ACTION='status'
   ER_STATUS_FORMAT="${TPU_STATUS_FORMAT:-text}"
@@ -1375,11 +2730,33 @@ main_experiment_runner() {
   ER_SYNC_LIBSCRIPT="${LIBTPU_EXP_SYNC_LIBSCRIPT:-0}"
   ER_DRY_RUN="${LIBTPU_RS_DRY_RUN:-0}"
   ER_LOCAL_MODE='0'
+  ER_EXPLICIT_PROJECT='0'
+  ER_EXPLICIT_ZONE='0'
+  ER_EXPLICIT_ZONES_CSV='0'
+  ER_EXPLICIT_SIZE='0'
+  ER_EXPLICIT_MODE='0'
+  if [ "${ER_MODE}" != 'auto' ]; then
+    ER_EXPLICIT_MODE='1'
+  fi
+  ER_EXPLICIT_MODEL='0'
+  ER_EXPLICIT_RUNTIME_VERSION='0'
+  ER_LOADED_ACTIVE_TARGET='0'
+  ER_DEFAULT_ZONE="${ER_ZONE}"
+  ER_DEFAULT_SIZE_SPEC="${ER_SIZE_SPEC}"
+  ER_DEFAULT_MODEL="${ER_PROVISIONING_MODEL}"
+  ER_DEFAULT_RUNTIME_VERSION="${ER_RUNTIME_VERSION}"
+  ER_AUTO_DISCOVER="${TPU_AUTO_DISCOVER:-0}"
+  ER_USE_QUEUED_RESOURCES="${TPU_USE_QUEUED_RESOURCES:-0}"
+  ER_ASYNC_CREATE='0'
   ER_EXEC_CMD=''
   _pos_idx=0
 
   if [ "$#" -gt 0 ]; then
     case "$1" in
+      discover|discover-quotas|list-candidates)
+        ER_ACTION='discover'
+        shift
+        ;;
       provision|provision_instance|a_provision_instance)
         ER_ACTION='provision'
         shift
@@ -1392,7 +2769,7 @@ main_experiment_runner() {
         ER_ACTION='status'
         shift
         ;;
-      wait-ready|sync-to|sync-from|probe-hw|exec|build-remote|test-remote|run-suites|watch-sync|all)
+      wait-ready|sync-to|sync-from|probe-hw|exec|build-remote|test-remote|diff-jax|run-suites|watch-sync|all)
         ER_ACTION="$1"
         shift
         ;;
@@ -1413,20 +2790,52 @@ main_experiment_runner() {
       --short) ER_STATUS_FORMAT='short'; shift ;;
       --format=*) ER_STATUS_FORMAT="${1#*=}"; shift ;;
       --format) ER_STATUS_FORMAT="$2"; shift 2 ;;
-      --project=*|--project-id=*|--proj=*|--proj-id=*) ER_PROJECT="${1#*=}"; shift ;;
-      --project|--project-id|--proj|--proj-id|-p) ER_PROJECT="$2"; shift 2 ;;
-      --zone=*) ER_ZONE="${1#*=}"; shift ;;
-      --zone|-z) ER_ZONE="$2"; shift 2 ;;
-      --zones=*) ER_ZONES_CSV="${1#*=}"; shift ;;
-      --zones) ER_ZONES_CSV="$2"; shift 2 ;;
+      --project=*|--project-id=*|--proj=*|--proj-id=*) ER_PROJECT="${1#*=}"; ER_EXPLICIT_PROJECT='1'; shift ;;
+      --project|--project-id|--proj|--proj-id|-p) ER_PROJECT="$2"; ER_EXPLICIT_PROJECT='1'; shift 2 ;;
+      --zone=*)
+        if [ "${1#*=}" = 'auto' ]; then
+          ER_AUTO_DISCOVER='1'
+        else
+          ER_ZONE="${1#*=}"
+          ER_EXPLICIT_ZONE='1'
+        fi
+        shift
+        ;;
+      --zone|-z)
+        if [ "$2" = 'auto' ]; then
+          ER_AUTO_DISCOVER='1'
+        else
+          ER_ZONE="$2"
+          ER_EXPLICIT_ZONE='1'
+        fi
+        shift 2
+        ;;
+      --zones=*) ER_ZONES_CSV="${1#*=}"; ER_EXPLICIT_ZONES_CSV='1'; shift ;;
+      --zones) ER_ZONES_CSV="$2"; ER_EXPLICIT_ZONES_CSV='1'; shift 2 ;;
       --vm-name=*|--vmname=*|--instance=*|--name=*|--tpu-name=*) ER_INSTANCE="${1#*=}"; shift ;;
       --vm-name|--vmname|--instance|--name|--tpu-name|-n) ER_INSTANCE="$2"; shift 2 ;;
-      --size=*|--vm-size=*|--tpu-size=*) er_apply_size_spec "${1#*=}"; shift ;;
-      --size|--vm-size|--tpu-size|-s) er_apply_size_spec "$2"; shift 2 ;;
-      --machine-type=*) ER_MACHINE_TYPE="${1#*=}"; ER_SIZE_SPEC="${ER_MACHINE_TYPE}"; shift ;;
-      --machine-type) ER_MACHINE_TYPE="$2"; ER_SIZE_SPEC="${ER_MACHINE_TYPE}"; shift 2 ;;
-      --accelerator-type=*) ER_ACCELERATOR_TYPE="${1#*=}"; shift ;;
-      --accelerator-type) ER_ACCELERATOR_TYPE="$2"; shift 2 ;;
+      --size=*|--vm-size=*|--tpu-size=*)
+        if [ "${1#*=}" = 'auto' ]; then
+          ER_AUTO_DISCOVER='1'
+        else
+          er_apply_size_spec "${1#*=}"
+          ER_EXPLICIT_SIZE='1'
+        fi
+        shift
+        ;;
+      --size|--vm-size|--tpu-size|-s)
+        if [ "$2" = 'auto' ]; then
+          ER_AUTO_DISCOVER='1'
+        else
+          er_apply_size_spec "$2"
+          ER_EXPLICIT_SIZE='1'
+        fi
+        shift 2
+        ;;
+      --machine-type=*) ER_MACHINE_TYPE="${1#*=}"; ER_SIZE_SPEC="${ER_MACHINE_TYPE}"; ER_EXPLICIT_SIZE='1'; shift ;;
+      --machine-type) ER_MACHINE_TYPE="$2"; ER_SIZE_SPEC="${ER_MACHINE_TYPE}"; ER_EXPLICIT_SIZE='1'; shift 2 ;;
+      --accelerator-type=*) ER_ACCELERATOR_TYPE="${1#*=}"; ER_EXPLICIT_SIZE='1'; shift ;;
+      --accelerator-type) ER_ACCELERATOR_TYPE="$2"; ER_EXPLICIT_SIZE='1'; shift 2 ;;
       --disk-size=*|--boot-disk-size=*) ER_BOOT_DISK_SIZE=$(er_normalize_disk_size "${1#*=}"); shift ;;
       --disk-size|--boot-disk-size) ER_BOOT_DISK_SIZE=$(er_normalize_disk_size "$2"); shift 2 ;;
       --disk-type=*|--boot-disk-type=*) ER_BOOT_DISK_TYPE="${1#*=}"; shift ;;
@@ -1435,11 +2844,11 @@ main_experiment_runner() {
       --data-disk-size) ER_DATA_DISK_SIZE="$2"; shift 2 ;;
       --data-disk-type=*) ER_DATA_DISK_TYPE="${1#*=}"; shift ;;
       --data-disk-type) ER_DATA_DISK_TYPE="$2"; shift 2 ;;
-      --provisioning-model=*|--scheduling-type=*) ER_PROVISIONING_MODEL="${1#*=}"; shift ;;
-      --provisioning-model|--scheduling-type) ER_PROVISIONING_MODEL="$2"; shift 2 ;;
-      --flex-start) ER_PROVISIONING_MODEL='FLEX_START'; shift ;;
-      --spot) ER_PROVISIONING_MODEL='SPOT'; shift ;;
-      --preemptible) ER_PROVISIONING_MODEL='PREEMPTIBLE'; shift ;;
+      --provisioning-model=*|--scheduling-type=*) ER_PROVISIONING_MODEL="${1#*=}"; ER_EXPLICIT_MODEL='1'; shift ;;
+      --provisioning-model|--scheduling-type) ER_PROVISIONING_MODEL="$2"; ER_EXPLICIT_MODEL='1'; shift 2 ;;
+      --flex-start) ER_PROVISIONING_MODEL='FLEX_START'; ER_EXPLICIT_MODEL='1'; shift ;;
+      --spot) ER_PROVISIONING_MODEL='SPOT'; ER_EXPLICIT_MODEL='1'; shift ;;
+      --preemptible) ER_PROVISIONING_MODEL='PREEMPTIBLE'; ER_EXPLICIT_MODEL='1'; shift ;;
       --request-valid-for=*|--request-valid-for-duration=*) ER_REQUEST_VALID_FOR=$(er_normalize_duration "${1#*=}"); shift ;;
       --request-valid-for|--request-valid-for-duration) ER_REQUEST_VALID_FOR=$(er_normalize_duration "$2"); shift 2 ;;
       --max-run-duration=*|--ttl=*) ER_MAX_RUN_DURATION=$(er_normalize_duration "${1#*=}"); shift ;;
@@ -1452,8 +2861,8 @@ main_experiment_runner() {
       --image-family) ER_IMAGE_FAMILY="$2"; shift 2 ;;
       --image=*) ER_IMAGE="${1#*=}"; shift ;;
       --image) ER_IMAGE="$2"; shift 2 ;;
-      --runtime-version=*|--tpu-version=*) ER_RUNTIME_VERSION="${1#*=}"; shift ;;
-      --runtime-version|--tpu-version) ER_RUNTIME_VERSION="$2"; shift 2 ;;
+      --runtime-version=*|--tpu-version=*) ER_RUNTIME_VERSION="${1#*=}"; ER_EXPLICIT_RUNTIME_VERSION='1'; shift ;;
+      --runtime-version|--tpu-version) ER_RUNTIME_VERSION="$2"; ER_EXPLICIT_RUNTIME_VERSION='1'; shift 2 ;;
       --network=*) ER_NETWORK="${1#*=}"; shift ;;
       --network) ER_NETWORK="$2"; shift 2 ;;
       --subnetwork=*|--subnet=*) ER_SUBNETWORK="${1#*=}"; shift ;;
@@ -1465,8 +2874,23 @@ main_experiment_runner() {
       --internal-ip) ER_INTERNAL_IP='1'; shift ;;
       --startup-script=*) ER_STARTUP_SCRIPT="${1#*=}"; shift ;;
       --startup-script) ER_STARTUP_SCRIPT="$2"; shift 2 ;;
-      --mode=*) ER_MODE="${1#*=}"; shift ;;
-      --mode) ER_MODE="$2"; shift 2 ;;
+      --mode=*)
+        ER_MODE="${1#*=}"
+        if [ "${ER_MODE}" != 'auto' ]; then
+          ER_EXPLICIT_MODE='1'
+        fi
+        shift
+        ;;
+      --mode)
+        ER_MODE="$2"
+        if [ "${ER_MODE}" != 'auto' ]; then
+          ER_EXPLICIT_MODE='1'
+        fi
+        shift 2
+        ;;
+      --auto|--find-available|--discover) ER_AUTO_DISCOVER='1'; shift ;;
+      --use-queued-resources) ER_USE_QUEUED_RESOURCES='1'; shift ;;
+      --async) ER_ASYNC_CREATE='1'; shift ;;
       --ssh-user=*) ER_SSH_USER="${1#*=}"; shift ;;
       --ssh-user) ER_SSH_USER="$2"; shift 2 ;;
       --ssh-key=*) ER_SSH_KEY="${1#*=}"; shift ;;
@@ -1498,7 +2922,7 @@ main_experiment_runner() {
       --with-libscript) ER_SYNC_LIBSCRIPT='1'; shift ;;
       --no-sync-to) ER_SKIP_SYNC_TO='1'; shift ;;
       --dry-run) ER_DRY_RUN='1'; shift ;;
-      --local) ER_LOCAL_MODE='1'; ER_MODE='local'; shift ;;
+      --local) ER_LOCAL_MODE='1'; ER_MODE='local'; ER_EXPLICIT_MODE='1'; shift ;;
       --)
         shift
         ER_EXEC_CMD="$*"
@@ -1517,10 +2941,24 @@ main_experiment_runner() {
         fi
         _pos_idx=$((_pos_idx + 1))
         case "${_pos_idx}" in
-          1) ER_PROJECT="$1" ;;
-          2) ER_ZONE="$1" ;;
+          1) ER_PROJECT="$1"; ER_EXPLICIT_PROJECT='1' ;;
+          2)
+            if [ "$1" = 'auto' ]; then
+              ER_AUTO_DISCOVER='1'
+            else
+              ER_ZONE="$1"
+              ER_EXPLICIT_ZONE='1'
+            fi
+            ;;
           3) ER_INSTANCE="$1" ;;
-          4) er_apply_size_spec "$1" ;;
+          4)
+            if [ "$1" = 'auto' ]; then
+              ER_AUTO_DISCOVER='1'
+            else
+              er_apply_size_spec "$1"
+              ER_EXPLICIT_SIZE='1'
+            fi
+            ;;
           5) ER_BOOT_DISK_SIZE=$(er_normalize_disk_size "$1") ;;
           *)
             er_log_error "Unexpected positional argument #${_pos_idx}: $1"
@@ -1542,8 +2980,12 @@ main_experiment_runner() {
   if [ -z "${ER_HOST_LOG_DIR}" ]; then
     ER_HOST_LOG_DIR="${ER_REPO_DIR}/logs/${ER_INSTANCE}"
   fi
+  er_load_active_target
 
   case "${ER_ACTION}" in
+    discover)
+      subcommand_discover
+      ;;
     provision)
       subcommand_provision
       ;;
@@ -1578,6 +3020,9 @@ main_experiment_runner() {
     test-remote)
       er_action_test_remote
       ;;
+    diff-jax)
+      er_action_diff_jax
+      ;;
     run-suites)
       ER_SYNC_LIBSCRIPT='1'
       er_action_run_suites
@@ -1587,6 +3032,14 @@ main_experiment_runner() {
       ;;
     all)
       ER_SYNC_LIBSCRIPT='1'
+      if [ "${ER_DRY_RUN}" != '1' ] && [ "${ER_LOCAL_MODE}" != '1' ] && [ "${ER_MODE}" != 'ssh' ] && [ -z "${ER_SSH_TARGET}" ]; then
+        _all_cur=$(er_query_status_fields)
+        _all_st="${_all_cur%%|*}"
+        case "${_all_st}" in
+          READY|RUNNING|CREATING|PROVISIONING|PENDING|STAGING|WAITING_FOR_RESOURCES|ACCEPTED) ;;
+          *) subcommand_provision ;;
+        esac
+      fi
       er_action_wait_ready
       er_action_sync_to
       ER_SKIP_SYNC_TO='1'

@@ -1,0 +1,1980 @@
+#!/usr/bin/env python3
+"""Live Cloud TPU multi-round differential JAX verification suite (`diff-jax`).
+
+Executes 80+ JAX StableHLO/CHLO/PRNG/GSPMD/Shardy/collective workloads across fresh
+isolated Python subprocesses against both Google's official `libtpu.so` and `libtpu-rs`,
+verifying 1:1 numerical parity, `/proc/self/maps` library isolation, and deterministic
+`/dev/accel0..N-1` kernel ownership cleanup (`0 -> 1 -> 0`).
+"""
+
+from __future__ import annotations
+
+import argparse
+import glob
+import importlib
+import json
+import math
+import os
+import subprocess
+import sys
+import tempfile
+import time
+from collections.abc import Callable, Mapping, Sequence
+from pathlib import Path
+from typing import TypedDict
+
+_NL = chr(10)
+
+
+class WorkloadSpec(TypedDict):
+    """Declarative specification for a single differential JAX workload."""
+
+    name: str
+    category: str
+    min_devices: int
+    atol: float
+    rtol: float
+    stmt: str
+
+
+class WorkloadOutcome(TypedDict):
+    """Serialized execution outcome for a single workload inside one worker pass."""
+
+    status: str
+    values: list[float]
+    shape: list[int]
+    duration_ms: float
+    error: str
+
+
+class MapsIsolationReport(TypedDict):
+    """`/proc/self/maps` shared-library isolation audit for a single worker pass."""
+
+    libtpu_paths: list[str]
+    accel_mapping_count: int
+    maps_isolated: bool
+
+
+class WorkerPassReport(TypedDict):
+    """Complete JSON payload emitted by a single isolated `--worker-json` subprocess."""
+
+    label: str
+    jax_version: str
+    device_count: int
+    device_kinds: list[str]
+    maps: MapsIsolationReport
+    accel_owned_during: dict[str, str]
+    workloads: dict[str, WorkloadOutcome]
+
+
+class WorkloadDiffEntry(TypedDict):
+    """Per-workload differential comparison record across official and `libtpu-rs` passes."""
+
+    name: str
+    category: str
+    status: str
+    max_abs_diff: float
+    og_duration_ms: float
+    rs_duration_ms: float
+    detail: str
+
+
+class DifferentialSummaryReport(TypedDict):
+    """Top-level JSON report written to `results/jax_differential_report.json`."""
+
+    schema_version: str
+    rounds: int
+    total_workloads: int
+    passed_workloads: int
+    skipped_workloads: int
+    failed_workloads: int
+    pass_rate_pct: float
+    all_maps_isolated: bool
+    all_accel_cleaned_up: bool
+    accel_snapshots: list[dict[str, dict[str, str]]]
+    official_passes: list[WorkerPassReport]
+    rs_passes: list[WorkerPassReport]
+    comparisons: list[WorkloadDiffEntry]
+
+
+WORKLOAD_CATALOG: tuple[WorkloadSpec, ...] = (
+    {
+        "name": "scalar_0d_add_sin",
+        "category": "arithmetic",
+        "min_devices": 1,
+        "atol": 1e-5,
+        "rtol": 1e-5,
+        "stmt": ("out = jax.jit(lambda a, b: jnp.sin(a + b))(jnp.float32(0.5), jnp.float32(0.25))"),
+    },
+    {
+        "name": "broadcast_2d_3d_add_mul",
+        "category": "arithmetic",
+        "min_devices": 1,
+        "atol": 1e-5,
+        "rtol": 1e-5,
+        "stmt": (
+            "a = jnp.arange(12, dtype=jnp.float32).reshape(2, 3, 2); "
+            "b = jnp.array([[1.5, -0.5], [2.0, 0.25], [-1.0, 3.0]], dtype=jnp.float32); "
+            "out = jax.jit(lambda x, y: (x + y) * (x - y))(a, b)"
+        ),
+    },
+    {
+        "name": "elem_sub_div_power",
+        "category": "arithmetic",
+        "min_devices": 1,
+        "atol": 1e-4,
+        "rtol": 1e-4,
+        "stmt": (
+            "x = jnp.array([2.0, 4.0, 9.0, 16.0], dtype=jnp.float32); "
+            "y = jnp.array([0.5, 1.5, 2.0, 0.25], dtype=jnp.float32); "
+            "out = jax.jit(lambda a, b: (a / b) + jnp.power(a, b))(x, y)"
+        ),
+    },
+    {
+        "name": "rem_mod_f32",
+        "category": "compare_ods",
+        "min_devices": 1,
+        "atol": 1e-5,
+        "rtol": 1e-5,
+        "stmt": (
+            "x = jnp.array([7.0, -5.0, 4.5, 10.0], dtype=jnp.float32); "
+            "y = jnp.array([3.0, 3.0, 1.5, 3.0], dtype=jnp.float32); "
+            "out = jax.jit(jnp.mod)(x, y)"
+        ),
+    },
+    {
+        "name": "rem_mod_i32",
+        "category": "compare_ods",
+        "min_devices": 1,
+        "atol": 0.0,
+        "rtol": 0.0,
+        "stmt": (
+            "x = jnp.array([17, -17, 25, -8], dtype=jnp.int32); "
+            "y = jnp.array([5, 5, -6, -3], dtype=jnp.int32); "
+            "out = jax.jit(jnp.mod)(x, y)"
+        ),
+    },
+    {
+        "name": "nn_one_hot",
+        "category": "compare_ods",
+        "min_devices": 1,
+        "atol": 0.0,
+        "rtol": 0.0,
+        "stmt": (
+            "idx = jnp.array([0, 3, 1, 4], dtype=jnp.int32); "
+            "out = jax.jit(lambda v: jax.nn.one_hot(v, 5))(idx)"
+        ),
+    },
+    {
+        "name": "tril_triu_2d",
+        "category": "compare_ods",
+        "min_devices": 1,
+        "atol": 0.0,
+        "rtol": 0.0,
+        "stmt": (
+            "m = jnp.arange(1, 17, dtype=jnp.float32).reshape(4, 4); "
+            "out = jax.jit(lambda x: jnp.tril(x) + 2.0 * jnp.triu(x, k=1))(m)"
+        ),
+    },
+    {
+        "name": "exp_expm1_log_log1p",
+        "category": "math",
+        "min_devices": 1,
+        "atol": 1e-4,
+        "rtol": 1e-4,
+        "stmt": (
+            "x = jnp.array([0.1, 0.5, 1.2, 2.5], dtype=jnp.float32); "
+            "out = jax.jit(lambda v: jnp.exp(v) + jnp.expm1(v) + jnp.log(v) + jnp.log1p(v))(x)"
+        ),
+    },
+    {
+        "name": "sin_cos_tanh_atan2",
+        "category": "math",
+        "min_devices": 1,
+        "atol": 1e-4,
+        "rtol": 1e-4,
+        "stmt": (
+            "x = jnp.array([-1.2, -0.4, 0.3, 1.1], dtype=jnp.float32); "
+            "y = jnp.array([0.7, -0.9, 1.3, -0.5], dtype=jnp.float32); "
+            "fn = lambda a, b: jnp.sin(a) + jnp.cos(b) + jnp.tanh(a) + jnp.arctan2(a, b); "
+            "out = jax.jit(fn)(x, y)"
+        ),
+    },
+    {
+        "name": "sqrt_rsqrt_cbrt",
+        "category": "math",
+        "min_devices": 1,
+        "atol": 1e-4,
+        "rtol": 1e-4,
+        "stmt": (
+            "x = jnp.array([0.25, 1.0, 8.0, 27.0], dtype=jnp.float32); "
+            "out = jax.jit(lambda v: jnp.sqrt(v) + lax.rsqrt(v) + jnp.cbrt(v))(x)"
+        ),
+    },
+    {
+        "name": "erf_erfc",
+        "category": "chlo_math",
+        "min_devices": 1,
+        "atol": 1e-5,
+        "rtol": 1e-5,
+        "stmt": (
+            "x = jnp.array([0.375, -0.5, 0.8125, 1.0], dtype=jnp.float32); "
+            "out = jax.jit(lambda v: jnp.concatenate([lax.erf(v), lax.erfc(v)]))(x)"
+        ),
+    },
+    {
+        "name": "arcsin_arccos_arctan",
+        "category": "chlo_math",
+        "min_devices": 1,
+        "atol": 1e-5,
+        "rtol": 1e-5,
+        "stmt": (
+            "x = jnp.array([-0.75, -0.25, 0.25, 0.75], dtype=jnp.float32); "
+            "out = jax.jit(lambda v: jnp.arcsin(v) + jnp.arccos(v) + jnp.arctan(v))(x)"
+        ),
+    },
+    {
+        "name": "sinh_cosh",
+        "category": "chlo_math",
+        "min_devices": 1,
+        "atol": 1e-4,
+        "rtol": 1e-4,
+        "stmt": (
+            "x = jnp.array([-1.0, -0.25, 0.5, 1.25], dtype=jnp.float32); "
+            "out = jax.jit(lambda v: jnp.sinh(v) + jnp.cosh(v))(x)"
+        ),
+    },
+    {
+        "name": "arcsinh_arccosh_arctanh",
+        "category": "chlo_math",
+        "min_devices": 1,
+        "atol": 1e-4,
+        "rtol": 1e-4,
+        "stmt": (
+            "x = jnp.array([-0.5, -0.2, 0.3, 0.6], dtype=jnp.float32); "
+            "y = jnp.array([1.2, 1.5, 2.0, 3.0], dtype=jnp.float32); "
+            "out = jax.jit(lambda a, b: jnp.arcsinh(a) + jnp.arccosh(b) + jnp.arctanh(a))(x, y)"
+        ),
+    },
+    {
+        "name": "floor_ceil_round_sign",
+        "category": "math",
+        "min_devices": 1,
+        "atol": 0.0,
+        "rtol": 0.0,
+        "stmt": (
+            "x = jnp.array([-2.7, -1.2, 0.0, 3.6], dtype=jnp.float32); "
+            "out = jax.jit(lambda v: jnp.floor(v) + jnp.ceil(v) + jnp.round(v) + jnp.sign(v))(x)"
+        ),
+    },
+    {
+        "name": "where_clip_minmax",
+        "category": "arithmetic",
+        "min_devices": 1,
+        "atol": 1e-5,
+        "rtol": 1e-5,
+        "stmt": (
+            "x = jnp.array([-3.0, -0.5, 0.5, 4.0], dtype=jnp.float32); "
+            "y = jnp.array([1.0, -1.0, 2.0, -2.0], dtype=jnp.float32); "
+            "fn = lambda a, b: jnp.where("
+            "a > 0, jnp.clip(a, -1.0, 2.0), jnp.maximum(a, b) + jnp.minimum(a, b)); "
+            "out = jax.jit(fn)(x, y)"
+        ),
+    },
+    {
+        "name": "bool_comparisons_and_logic",
+        "category": "arithmetic",
+        "min_devices": 1,
+        "atol": 0.0,
+        "rtol": 0.0,
+        "stmt": (
+            "a = jnp.array([1, 2, 3, 4], dtype=jnp.int32); "
+            "b = jnp.array([2, 2, 1, 5], dtype=jnp.int32); "
+            "fn = lambda x, y: (((x <= y) & (x != 4)) | (x > y)).astype(jnp.int32); "
+            "out = jax.jit(fn)(a, b)"
+        ),
+    },
+    {
+        "name": "bf16_cast_and_arith",
+        "category": "dtypes",
+        "min_devices": 1,
+        "atol": 1e-2,
+        "rtol": 1e-2,
+        "stmt": (
+            "x = jnp.array([1.25, -2.5, 3.75, 0.5], dtype=jnp.bfloat16); "
+            "out = jax.jit(lambda v: (v * v + v).astype(jnp.float32))(x)"
+        ),
+    },
+    {
+        "name": "f16_int8_uint8_casts",
+        "category": "dtypes",
+        "min_devices": 1,
+        "atol": 1e-2,
+        "rtol": 1e-2,
+        "stmt": (
+            "x = jnp.array([-4.0, 2.0, 7.0, 12.0], dtype=jnp.float16); "
+            "i8 = x.astype(jnp.int8); u8 = jnp.abs(x).astype(jnp.uint8); "
+            "fn = lambda a, b, c: a.astype(jnp.float32) + b.astype(jnp.float32) "
+            "+ c.astype(jnp.float32); "
+            "out = jax.jit(fn)(x, i8, u8)"
+        ),
+    },
+    {
+        "name": "reduce_sum_mean_all_axes",
+        "category": "reductions",
+        "min_devices": 1,
+        "atol": 1e-5,
+        "rtol": 1e-5,
+        "stmt": (
+            "m = jnp.arange(1, 13, dtype=jnp.float32).reshape(3, 4); "
+            "fn = lambda x: jnp.concatenate("
+            "[jnp.sum(x, axis=0), jnp.mean(x, axis=1), jnp.array([jnp.sum(x)])]); "
+            "out = jax.jit(fn)(m)"
+        ),
+    },
+    {
+        "name": "reduce_max_min_keepdims",
+        "category": "reductions",
+        "min_devices": 1,
+        "atol": 1e-5,
+        "rtol": 1e-5,
+        "stmt": (
+            "m = jnp.array([[3.0, -1.0, 7.0], [2.0, 9.0, -4.0]], dtype=jnp.float32); "
+            "fn = lambda x: jnp.max(x, axis=1, keepdims=True) - jnp.min(x, axis=0, keepdims=True); "
+            "out = jax.jit(fn)(m)"
+        ),
+    },
+    {
+        "name": "reduce_prod_axis1",
+        "category": "reductions",
+        "min_devices": 1,
+        "atol": 1e-4,
+        "rtol": 1e-4,
+        "stmt": (
+            "m = jnp.arange(1, 13, dtype=jnp.float32).reshape(3, 4); "
+            "out = jax.jit(lambda x: jnp.prod(x, axis=1))(m)"
+        ),
+    },
+    {
+        "name": "reduce_all_any_bool",
+        "category": "reductions",
+        "min_devices": 1,
+        "atol": 0.0,
+        "rtol": 0.0,
+        "stmt": (
+            "m = jnp.array([[True, True, False], [True, True, True], [False, False, False]]); "
+            "fn = lambda x: jnp.concatenate("
+            "[jnp.all(x, axis=1), jnp.any(x, axis=1)]).astype(jnp.int32); "
+            "out = jax.jit(fn)(m)"
+        ),
+    },
+    {
+        "name": "pad_constant_negative_border",
+        "category": "pad_reverse_iota",
+        "min_devices": 1,
+        "atol": 0.0,
+        "rtol": 0.0,
+        "stmt": (
+            "x2d = jnp.arange(1, 13, dtype=jnp.float32).reshape(3, 4); "
+            "out = jax.jit(lambda x: jnp.pad(x, ((1, 2), (3, 0)), constant_values=-1.0))(x2d)"
+        ),
+    },
+    {
+        "name": "pad_interior_dilation",
+        "category": "pad_reverse_iota",
+        "min_devices": 1,
+        "atol": 0.0,
+        "rtol": 0.0,
+        "stmt": (
+            "x2d = jnp.array([[1.0, 2.0, 3.0], [4.0, 5.0, 6.0]], dtype=jnp.float32); "
+            "out = jax.jit(lambda x: lax.pad(x, jnp.float32(-2.0), [(1, 0, 1), (0, 2, 2)]))(x2d)"
+        ),
+    },
+    {
+        "name": "flip_axis0_axis1_and_roll",
+        "category": "pad_reverse_iota",
+        "min_devices": 1,
+        "atol": 0.0,
+        "rtol": 0.0,
+        "stmt": (
+            "x2d = jnp.arange(12, dtype=jnp.float32).reshape(3, 4); "
+            "fn = lambda x: jnp.flip(x, axis=1) + jnp.flip(x, axis=0) "
+            "+ jnp.roll(x, shift=1, axis=0); "
+            "out = jax.jit(fn)(x2d)"
+        ),
+    },
+    {
+        "name": "flip_both_axes_2d",
+        "category": "pad_reverse_iota",
+        "min_devices": 1,
+        "atol": 0.0,
+        "rtol": 0.0,
+        "stmt": (
+            "x2d = jnp.arange(12, dtype=jnp.float32).reshape(3, 4); "
+            "out = jax.jit(lambda x: jnp.flip(x, axis=(0, 1)))(x2d)"
+        ),
+    },
+    {
+        "name": "broadcasted_iota_3d_axes_0_1_2",
+        "category": "pad_reverse_iota",
+        "min_devices": 1,
+        "atol": 0.0,
+        "rtol": 0.0,
+        "stmt": (
+            "out = jax.jit(lambda _: "
+            "lax.broadcasted_iota(jnp.int32, (2, 3, 4), 0).astype(jnp.float32) * 100.0 + "
+            "lax.broadcasted_iota(jnp.float32, (2, 3, 4), 1) * 10.0 + "
+            "lax.broadcasted_iota(jnp.bfloat16, (2, 3, 4), 2).astype(jnp.float32))(0)"
+        ),
+    },
+    {
+        "name": "concat_2_3_5_8_operands",
+        "category": "variadic_ops",
+        "min_devices": 1,
+        "atol": 1e-5,
+        "rtol": 1e-5,
+        "stmt": (
+            "xs = [jnp.full((2,), float(i + 1), dtype=jnp.float32) for i in range(8)]; "
+            "fn = lambda ts: jnp.concatenate("
+            "[jnp.concatenate(ts[:3]), jnp.concatenate(ts[:5]), jnp.concatenate(ts)]); "
+            "out = jax.jit(fn)(xs)"
+        ),
+    },
+    {
+        "name": "stack_5_tensors_and_split",
+        "category": "variadic_ops",
+        "min_devices": 1,
+        "atol": 1e-5,
+        "rtol": 1e-5,
+        "stmt": (
+            "xs = [jnp.arange(4, dtype=jnp.float32) + float(i * 10) for i in range(5)]; "
+            "out = jax.jit(lambda ts: jnp.vstack(jnp.split(jnp.stack(ts, axis=0), 5, axis=0)))(xs)"
+        ),
+    },
+    {
+        "name": "argmax_axis1_and_ties",
+        "category": "variadic_reduce",
+        "min_devices": 1,
+        "atol": 0.0,
+        "rtol": 0.0,
+        "stmt": (
+            "m = jnp.array([[1.0, 5.0, 5.0, 2.0], [-9.0, -3.0, -4.0, -3.0], "
+            "[8.0, 1.0, 2.0, 7.0]], dtype=jnp.float32); "
+            "out = jax.jit(lambda x: jnp.argmax(x, axis=1))(m)"
+        ),
+    },
+    {
+        "name": "argmin_axis0_and_flat",
+        "category": "variadic_reduce",
+        "min_devices": 1,
+        "atol": 0.0,
+        "rtol": 0.0,
+        "stmt": (
+            "m = jnp.array([[3.0, -2.0, 4.0], [1.0, -2.0, -5.0], [1.0, 0.0, 2.0]], "
+            "dtype=jnp.float32); "
+            "fn = lambda x: jnp.concatenate([jnp.argmin(x, axis=0), jnp.array([jnp.argmin(x)])]); "
+            "out = jax.jit(fn)(m)"
+        ),
+    },
+    {
+        "name": "sort_1d_asc_desc",
+        "category": "sort_topk",
+        "min_devices": 1,
+        "atol": 0.0,
+        "rtol": 0.0,
+        "stmt": (
+            "x = jnp.array([3.0, -1.0, 7.0, 2.0, -5.0, 4.0], dtype=jnp.float32); "
+            "fn = lambda v: jnp.concatenate([jnp.sort(v), jnp.sort(v, descending=True)]); "
+            "out = jax.jit(fn)(x)"
+        ),
+    },
+    {
+        "name": "argsort_1d_and_2d",
+        "category": "sort_topk",
+        "min_devices": 1,
+        "atol": 0.0,
+        "rtol": 0.0,
+        "stmt": (
+            "x = jnp.array([3.0, -1.0, 7.0, 2.0], dtype=jnp.float32); "
+            "m = jnp.array([[4.0, 1.0, 3.0], [2.0, 9.0, 0.0]], dtype=jnp.float32); "
+            "fn = lambda a, b: jnp.concatenate("
+            "[jnp.argsort(a), jnp.argsort(b, axis=1).reshape(-1)]); "
+            "out = jax.jit(fn)(x, m)"
+        ),
+    },
+    {
+        "name": "top_k_1d_and_2d",
+        "category": "sort_topk",
+        "min_devices": 1,
+        "atol": 0.0,
+        "rtol": 0.0,
+        "stmt": (
+            "x = jnp.array([3.0, -1.0, 9.0, 2.0, 7.0, 5.0], dtype=jnp.float32); "
+            "vals, idxs = jax.jit(lambda v: lax.top_k(v, 3))(x); "
+            "out = jnp.concatenate([vals, idxs.astype(jnp.float32)])"
+        ),
+    },
+    {
+        "name": "cumsum_and_cumprod_axis1",
+        "category": "reduce_window",
+        "min_devices": 1,
+        "atol": 1e-4,
+        "rtol": 1e-4,
+        "stmt": (
+            "m = jnp.array([[1.0, 2.0, 3.0, 4.0], [2.0, 3.0, 4.0, 5.0]], dtype=jnp.float32); "
+            "fn = lambda x: jnp.concatenate("
+            "[jnp.cumsum(x, axis=1), jnp.cumprod(x, axis=1)], axis=0); "
+            "out = jax.jit(fn)(m)"
+        ),
+    },
+    {
+        "name": "reduce_window_max_and_sum_pool_2d",
+        "category": "reduce_window",
+        "min_devices": 1,
+        "atol": 1e-5,
+        "rtol": 1e-5,
+        "stmt": (
+            "x = jnp.arange(1, 17, dtype=jnp.float32).reshape(1, 4, 4, 1); "
+            "w = (1, 2, 2, 1); "
+            "mp = jax.jit(lambda v: lax.reduce_window(v, -jnp.inf, lax.max, w, w, 'VALID'))(x); "
+            "sp = jax.jit(lambda v: lax.reduce_window(v, 0.0, lax.add, w, w, 'VALID'))(x); "
+            "out = jnp.concatenate([mp.reshape(-1), sp.reshape(-1)])"
+        ),
+    },
+    {
+        "name": "scatter_set_1d_2d",
+        "category": "scatter_gather",
+        "min_devices": 1,
+        "atol": 0.0,
+        "rtol": 0.0,
+        "stmt": (
+            "x = jnp.zeros((3, 4), dtype=jnp.float32); "
+            "r = jnp.array([0, 2]); c = jnp.array([1, 3]); v = jnp.array([9.0, -4.0]); "
+            "out = jax.jit(lambda a, ri, ci, uv: a.at[ri, ci].set(uv))(x, r, c, v)"
+        ),
+    },
+    {
+        "name": "scatter_add_duplicate_indices",
+        "category": "scatter_gather",
+        "min_devices": 1,
+        "atol": 0.0,
+        "rtol": 0.0,
+        "stmt": (
+            "base = jnp.ones(5, dtype=jnp.float32); "
+            "idx = jnp.array([1, 3, 1]); upd = jnp.array([2.0, 5.0, 3.0]); "
+            "out = jax.jit(lambda v, i, u: v.at[i].add(u))(base, idx, upd)"
+        ),
+    },
+    {
+        "name": "scatter_mul_max_min_duplicate_indices",
+        "category": "scatter_gather",
+        "min_devices": 1,
+        "atol": 0.0,
+        "rtol": 0.0,
+        "stmt": (
+            "base = jnp.full((4,), 2.0, dtype=jnp.float32); "
+            "idx = jnp.array([0, 2, 0]); upd = jnp.array([3.0, -5.0, 4.0]); "
+            "fn = lambda b, i, u: jnp.concatenate("
+            "[b.at[i].mul(u), b.at[i].max(u), b.at[i].min(u)]); "
+            "out = jax.jit(fn)(base, idx, upd)"
+        ),
+    },
+    {
+        "name": "gather_1d_2d_and_dynamic_slice",
+        "category": "scatter_gather",
+        "min_devices": 1,
+        "atol": 0.0,
+        "rtol": 0.0,
+        "stmt": (
+            "m = jnp.arange(20, dtype=jnp.float32).reshape(4, 5); "
+            "fn = lambda x: lax.dynamic_slice(x, (1, 2), (2, 3)) + x[jnp.array([3, 0])][:, :3]; "
+            "out = jax.jit(fn)(m)"
+        ),
+    },
+    {
+        "name": "dynamic_update_slice_and_transpose_3d",
+        "category": "scatter_gather",
+        "min_devices": 1,
+        "atol": 0.0,
+        "rtol": 0.0,
+        "stmt": (
+            "x = jnp.arange(24, dtype=jnp.float32).reshape(2, 3, 4); "
+            "u = jnp.full((1, 2, 2), -7.0, dtype=jnp.float32); "
+            "fn = lambda a, b: jnp.transpose(lax.dynamic_update_slice(a, b, (1, 1, 2)), (2, 0, 1));"
+            " out = jax.jit(fn)(x, u)"
+        ),
+    },
+    {
+        "name": "bitwise_u32_and_shift_overflow_semantics",
+        "category": "prng_bitwise",
+        "min_devices": 1,
+        "atol": 0.0,
+        "rtol": 0.0,
+        "stmt": (
+            "vals = jnp.array([42, -42, 0x12345678, -1], dtype=jnp.int32); "
+            "sh = jnp.array([3, 32, 35, 31], dtype=jnp.int32); "
+            "out = jax.jit(lambda v, s: jnp.concatenate(["
+            "lax.shift_left(v, s), lax.shift_right_logical(v, s), lax.shift_right_arithmetic(v, s)"
+            "]))(vals, sh)"
+        ),
+    },
+    {
+        "name": "bitcast_convert_u32_f32",
+        "category": "prng_bitwise",
+        "min_devices": 1,
+        "atol": 0.0,
+        "rtol": 0.0,
+        "stmt": (
+            "u = jnp.array([0x3F800000, 0x40000000, 0xC0400000, 0x40A00000], dtype=jnp.uint32); "
+            "out = jax.jit(lambda x: lax.bitcast_convert_type(x, jnp.float32))(u)"
+        ),
+    },
+    {
+        "name": "prng_key_and_split",
+        "category": "prng_bitwise",
+        "min_devices": 1,
+        "atol": 0.0,
+        "rtol": 0.0,
+        "stmt": (
+            "fn = lambda s: jax.random.split(jax.random.PRNGKey(s), 4).astype(jnp.float32); "
+            "out = jax.jit(fn)(jnp.int32(42))"
+        ),
+    },
+    {
+        "name": "prng_uniform_f32",
+        "category": "prng_bitwise",
+        "min_devices": 1,
+        "atol": 1e-6,
+        "rtol": 1e-6,
+        "stmt": (
+            "fn = lambda s: jax.random.uniform(jax.random.PRNGKey(s), (16,)); "
+            "out = jax.jit(fn)(jnp.int32(7))"
+        ),
+    },
+    {
+        "name": "prng_normal_f32",
+        "category": "prng_bitwise",
+        "min_devices": 1,
+        "atol": 1e-5,
+        "rtol": 1e-5,
+        "stmt": (
+            "fn = lambda s: jax.random.normal(jax.random.PRNGKey(s), (16,)); "
+            "out = jax.jit(fn)(jnp.int32(7))"
+        ),
+    },
+    {
+        "name": "prng_randint_i32",
+        "category": "prng_bitwise",
+        "min_devices": 1,
+        "atol": 0.0,
+        "rtol": 0.0,
+        "stmt": (
+            "fn = lambda s: jax.random.randint(jax.random.PRNGKey(s), (16,), -50, 50); "
+            "out = jax.jit(fn)(jnp.int32(19))"
+        ),
+    },
+    {
+        "name": "matmul_2d_f32_and_bf16",
+        "category": "linalg_nn",
+        "min_devices": 1,
+        "atol": 5e-2,
+        "rtol": 1e-2,
+        "stmt": (
+            "a = jnp.arange(64, dtype=jnp.float32).reshape(8, 8) * 0.1; "
+            "b = jnp.arange(64, dtype=jnp.float32).reshape(8, 8) * 0.05 - 0.5; "
+            "fn = lambda x, y: (x @ y) + "
+            "(x.astype(jnp.bfloat16) @ y.astype(jnp.bfloat16)).astype(jnp.float32); "
+            "out = jax.jit(fn)(a, b)"
+        ),
+    },
+    {
+        "name": "matmul_3d_batched_einsum",
+        "category": "linalg_nn",
+        "min_devices": 1,
+        "atol": 2e-2,
+        "rtol": 1e-2,
+        "stmt": (
+            "a = jnp.arange(96, dtype=jnp.float32).reshape(4, 6, 4) * 0.05; "
+            "b = jnp.arange(80, dtype=jnp.float32).reshape(4, 4, 5) * 0.05; "
+            "out = jax.jit(lambda x, y: jnp.einsum('bik,bkj->bij', x, y))(a, b)"
+        ),
+    },
+    {
+        "name": "matmul_256x256_bf16_throughput",
+        "category": "linalg_nn",
+        "min_devices": 1,
+        "atol": 1e-1,
+        "rtol": 1e-2,
+        "stmt": (
+            "g = jnp.arange(65536, dtype=jnp.float32); "
+            "a = ((g % 17.0 - 8.0) * 0.0625).reshape(256, 256).astype(jnp.bfloat16); "
+            "b = ((g % 13.0 - 6.0) * 0.0625).reshape(256, 256).astype(jnp.bfloat16); "
+            "c = jax.jit(lambda x, y: (x @ y).astype(jnp.float32))(a, b); "
+            "out = c[:4, :4]"
+        ),
+    },
+    {
+        "name": "matmul_1024x1024_bf16_throughput",
+        "category": "linalg_nn",
+        "min_devices": 1,
+        "atol": 2e-1,
+        "rtol": 2e-2,
+        "stmt": (
+            "g = jnp.arange(1048576, dtype=jnp.float32); "
+            "a = ((g % 11.0 - 5.0) * 0.0625).reshape(1024, 1024).astype(jnp.bfloat16); "
+            "b = ((g % 7.0 - 3.0) * 0.0625).reshape(1024, 1024).astype(jnp.bfloat16); "
+            "c = jax.jit(lambda x, y: (x @ y).astype(jnp.float32))(a, b); "
+            "out = c[:4, :4]"
+        ),
+    },
+    {
+        "name": "multi_head_self_attention",
+        "category": "linalg_nn",
+        "min_devices": 1,
+        "atol": 2e-2,
+        "rtol": 1e-2,
+        "stmt": (
+            "q = jnp.arange(64, dtype=jnp.float32).reshape(1, 2, 8, 4) * 0.05; "
+            "k = jnp.arange(64, dtype=jnp.float32).reshape(1, 2, 8, 4) * 0.04 - 0.2; "
+            "v = jnp.arange(64, dtype=jnp.float32).reshape(1, 2, 8, 4) * 0.03; "
+            "att = lambda q_, k_, v_: jnp.einsum('bhqk,bhkd->bhqd', "
+            "jax.nn.softmax(jnp.einsum('bhqd,bhkd->bhqk', q_, k_) * 0.5, axis=-1), v_); "
+            "out = jax.jit(att)(q, k, v)"
+        ),
+    },
+    {
+        "name": "activations_relu_gelu_silu_logsoftmax",
+        "category": "linalg_nn",
+        "min_devices": 1,
+        "atol": 1e-4,
+        "rtol": 1e-4,
+        "stmt": (
+            "x = jnp.linspace(-2.5, 2.5, 12, dtype=jnp.float32).reshape(3, 4); "
+            "fn = lambda v: jax.nn.relu(v) + jax.nn.gelu(v) + jax.nn.silu(v) "
+            "+ jax.nn.log_softmax(v, axis=-1); "
+            "out = jax.jit(fn)(x)"
+        ),
+    },
+    {
+        "name": "layernorm_and_linalg_norm",
+        "category": "linalg_nn",
+        "min_devices": 1,
+        "atol": 1e-4,
+        "rtol": 1e-4,
+        "stmt": (
+            "x = jnp.arange(1, 13, dtype=jnp.float32).reshape(3, 4); "
+            "fn = lambda v: (v - jnp.mean(v, axis=-1, keepdims=True)) * "
+            "lax.rsqrt(jnp.var(v, axis=-1, keepdims=True) + 1e-5) + "
+            "jnp.linalg.norm(v, axis=-1, keepdims=True); "
+            "out = jax.jit(fn)(x)"
+        ),
+    },
+    {
+        "name": "conv2d_same_and_strided_valid",
+        "category": "linalg_nn",
+        "min_devices": 1,
+        "atol": 3e-2,
+        "rtol": 1e-2,
+        "stmt": (
+            "inp = jnp.arange(72, dtype=jnp.float32).reshape(1, 6, 6, 2) * 0.1; "
+            "ker = jnp.arange(36, dtype=jnp.float32).reshape(3, 3, 2, 2) * 0.05 - 0.4; "
+            "dn = ('NHWC', 'HWIO', 'NHWC'); "
+            "c1 = jax.jit(lambda x, w: lax.conv_general_dilated(x, w, (1, 1), 'SAME', "
+            "dimension_numbers=dn))(inp, ker); "
+            "c2 = jax.jit(lambda x, w: lax.conv_general_dilated(x, w, (2, 2), 'VALID', "
+            "dimension_numbers=dn))(inp, ker); "
+            "out = jnp.concatenate([c1.reshape(-1)[:16], c2.reshape(-1)])"
+        ),
+    },
+    {
+        "name": "autodiff_grad_grad_and_vmap_grad",
+        "category": "autodiff_control",
+        "min_devices": 1,
+        "atol": 2e-4,
+        "rtol": 2e-4,
+        "stmt": (
+            "xs = jnp.array([0.2, 0.7, 1.1, 1.8], dtype=jnp.float32); "
+            "d2 = jax.jit(jax.vmap(jax.grad(jax.grad(jnp.sin))))(xs); "
+            "vg = jax.jit(jax.vmap(jax.grad(lambda z: jnp.sum(jnp.tanh(z * z)))))(xs.reshape(2,2));"
+            " out = jnp.concatenate([d2, vg.reshape(-1)])"
+        ),
+    },
+    {
+        "name": "mlp_train_5steps_stacked_losses",
+        "category": "autodiff_control",
+        "min_devices": 1,
+        "atol": 1e-3,
+        "rtol": 1e-3,
+        "stmt": _NL.join(
+            [
+                "x = jnp.linspace(-1.0, 1.0, 16, dtype=jnp.float32).reshape(4, 4)",
+                "t = jnp.array([[1.0, 0.0], [0.0, 1.0], [1.0, 0.0], [0.0, 1.0]])",
+                "w1 = jnp.full((4, 8), 0.15, dtype=jnp.float32)",
+                "w2 = jnp.full((8, 2), -0.1, dtype=jnp.float32)",
+                "loss_fn = lambda a, b: jnp.mean((jax.nn.relu(x @ a) @ b - t) ** 2)",
+                "def train5(a, b):",
+                "  losses = []",
+                "  for _ in range(5):",
+                "    lv, (ga, gb) = jax.value_and_grad(loss_fn, argnums=(0, 1))(a, b)",
+                "    a = a - 0.1 * ga; b = b - 0.1 * gb; losses.append(lv)",
+                "  return jnp.stack(losses)",
+                "out = jax.jit(train5)(w1, w2)",
+            ]
+        ),
+    },
+    {
+        "name": "control_cond_and_switch",
+        "category": "autodiff_control",
+        "min_devices": 1,
+        "atol": 1e-5,
+        "rtol": 1e-5,
+        "stmt": (
+            "x = jnp.array([1.0, 2.0, 3.0, 4.0], dtype=jnp.float32); "
+            "c = jax.jit(lambda p, v: lax.cond(p, lambda z: z * 2.0, lambda z: z + 5.0, v))"
+            "(jnp.bool_(True), x); "
+            "s = jax.jit(lambda i, v: lax.switch(i, [lambda z: z - 1.0, lambda z: z * 3.0, "
+            "lambda z: z + 10.0], v))(jnp.int32(1), x); "
+            "out = c + s"
+        ),
+    },
+    {
+        "name": "control_fori_scan_while",
+        "category": "autodiff_control",
+        "min_devices": 1,
+        "atol": 1e-5,
+        "rtol": 1e-5,
+        "stmt": (
+            "init = jnp.array([1.0, 2.0, 3.0, 4.0], dtype=jnp.float32); "
+            "xs = jnp.ones((3, 4), dtype=jnp.float32); "
+            "fl = jax.jit(lambda v: lax.fori_loop(0, 4, lambda i, c: c + i.astype(jnp.float32), v))"
+            "(init); "
+            "sc_c, sc_y = jax.jit(lambda v: lax.scan(lambda c, e: (c + e, c * 2.0), v, xs))(init); "
+            "wl = jax.jit(lambda v: lax.while_loop(lambda c: jnp.sum(c) < 30.0, "
+            "lambda c: c + 2.0, v))(init); "
+            "out = fl + sc_c + sc_y[-1] + wl"
+        ),
+    },
+    {
+        "name": "pmap_psum_and_pmean",
+        "category": "multi_chip_pmap",
+        "min_devices": 2,
+        "atol": 1e-5,
+        "rtol": 1e-5,
+        "stmt": (
+            "nd = len(devs); x = jnp.arange(nd * 4, dtype=jnp.float32).reshape(nd, 4); "
+            "out = jax.pmap(lambda v: lax.psum(v, 'i') + lax.pmean(v, 'i'), axis_name='i')(x)"
+        ),
+    },
+    {
+        "name": "pmap_pmax_and_pmin",
+        "category": "multi_chip_pmap",
+        "min_devices": 2,
+        "atol": 0.0,
+        "rtol": 0.0,
+        "stmt": (
+            "nd = len(devs); x = jnp.arange(nd * 4, dtype=jnp.float32).reshape(nd, 4); "
+            "out = jnp.concatenate(["
+            "jax.pmap(lambda v: lax.pmax(v, 'i'), axis_name='i')(x), "
+            "jax.pmap(lambda v: lax.pmin(v, 'i'), axis_name='i')(x)], axis=0)"
+        ),
+    },
+    {
+        "name": "pmap_all_gather_and_psum_scatter",
+        "category": "multi_chip_pmap",
+        "min_devices": 2,
+        "atol": 1e-5,
+        "rtol": 1e-5,
+        "stmt": (
+            "nd = len(devs); x = jnp.arange(nd * 4, dtype=jnp.float32).reshape(nd, 4); "
+            "sq = jnp.arange(nd * nd, dtype=jnp.float32).reshape(nd, nd); "
+            "ag = jax.pmap(lambda v: lax.all_gather(v, 'i'), axis_name='i')(x); "
+            "rs = jax.pmap(lambda v: lax.psum_scatter(v, 'i', scatter_dimension=0, tiled=True), "
+            "axis_name='i')(sq); "
+            "out = jnp.concatenate([ag.reshape(-1), rs.reshape(-1)])"
+        ),
+    },
+    {
+        "name": "pmap_ppermute_and_all_to_all",
+        "category": "multi_chip_pmap",
+        "min_devices": 2,
+        "atol": 0.0,
+        "rtol": 0.0,
+        "stmt": (
+            "nd = len(devs); perm = [(i, (i + 1) % nd) for i in range(nd)]; "
+            "x = jnp.arange(nd * nd, dtype=jnp.float32).reshape(nd, nd); "
+            "pp = jax.pmap(lambda v: lax.ppermute(v, 'i', perm), axis_name='i')(x); "
+            "a2a = jax.pmap(lambda v: lax.all_to_all(v, 'i', split_axis=0, concat_axis=0), "
+            "axis_name='i')(x); "
+            "out = jnp.concatenate([pp.reshape(-1), a2a.reshape(-1)])"
+        ),
+    },
+    {
+        "name": "named_sharding_dp_matmul_and_replicated_weight",
+        "category": "named_sharding",
+        "min_devices": 4,
+        "atol": 2e-2,
+        "rtol": 1e-2,
+        "stmt": (
+            "import numpy as _np; "
+            "mesh = Mesh(_np.array(devs[:4]), ('data',)); "
+            "x = jax.device_put(jnp.arange(128, dtype=jnp.float32).reshape(16, 8) * 0.05, "
+            "NamedSharding(mesh, P('data', None))); "
+            "w = jax.device_put(jnp.arange(48, dtype=jnp.float32).reshape(8, 6) * 0.1, "
+            "NamedSharding(mesh, P(None, None))); "
+            "out = jax.jit(lambda a, b: a @ b)(x, w)"
+        ),
+    },
+    {
+        "name": "named_sharding_tp_2x2_mesh",
+        "category": "named_sharding",
+        "min_devices": 4,
+        "atol": 2e-2,
+        "rtol": 1e-2,
+        "stmt": (
+            "import numpy as _np; "
+            "mesh = Mesh(_np.array(devs[:4]).reshape(2, 2), ('x', 'y')); "
+            "raw = jnp.arange(64, dtype=jnp.float32).reshape(8, 8) * 0.05; "
+            "a = jax.device_put(raw, NamedSharding(mesh, P('x', None))); "
+            "b = jax.device_put(raw, NamedSharding(mesh, P(None, 'y'))); "
+            "out = jax.jit(lambda lhs, rhs: lhs @ rhs)(a, rhs=b)"
+        ),
+    },
+    {
+        "name": "named_sharding_dp_value_and_grad",
+        "category": "named_sharding",
+        "min_devices": 4,
+        "atol": 2e-2,
+        "rtol": 1e-2,
+        "stmt": (
+            "import numpy as _np; "
+            "mesh = Mesh(_np.array(devs[:4]), ('data',)); "
+            "x = jax.device_put(jnp.arange(64, dtype=jnp.float32).reshape(16, 4) * 0.1, "
+            "NamedSharding(mesh, P('data', None))); "
+            "w = jax.device_put(jnp.full((4, 2), 0.25, dtype=jnp.float32), "
+            "NamedSharding(mesh, P(None, None))); "
+            "out = jax.jit(jax.grad(lambda wt, inp: jnp.sum(jnp.tanh(inp @ wt))))(w, x)"
+        ),
+    },
+    {
+        "name": "abs_neg_square_reciprocal",
+        "category": "arithmetic",
+        "min_devices": 1,
+        "atol": 1e-5,
+        "rtol": 1e-5,
+        "stmt": (
+            "x = jnp.array([-4.0, -0.5, 2.0, 8.0], dtype=jnp.float32); "
+            "out = jax.jit(lambda v: jnp.abs(v) + (-v) + jnp.square(v) + jnp.reciprocal(v))(x)"
+        ),
+    },
+    {
+        "name": "tan_and_deg2rad_rad2deg",
+        "category": "math",
+        "min_devices": 1,
+        "atol": 1e-4,
+        "rtol": 1e-4,
+        "stmt": (
+            "x = jnp.array([-0.6, -0.2, 0.3, 0.7], dtype=jnp.float32); "
+            "out = jax.jit(lambda v: jnp.tan(v) + jnp.rad2deg(jnp.deg2rad(v)))(x)"
+        ),
+    },
+    {
+        "name": "exp2_and_log2_log10",
+        "category": "math",
+        "min_devices": 1,
+        "atol": 1e-4,
+        "rtol": 1e-4,
+        "stmt": (
+            "x = jnp.array([0.5, 1.0, 2.0, 8.0], dtype=jnp.float32); "
+            "out = jax.jit(lambda v: jnp.exp2(v) + jnp.log2(v) + jnp.log10(v))(x)"
+        ),
+    },
+    {
+        "name": "sigmoid_softplus_leaky_relu",
+        "category": "linalg_nn",
+        "min_devices": 1,
+        "atol": 1e-4,
+        "rtol": 1e-4,
+        "stmt": (
+            "x = jnp.array([-3.0, -0.5, 0.5, 2.5], dtype=jnp.float32); "
+            "fn = lambda v: jax.nn.sigmoid(v) + jax.nn.softplus(v) + jax.nn.leaky_relu(v, 0.1); "
+            "out = jax.jit(fn)(x)"
+        ),
+    },
+    {
+        "name": "elu_celu_hard_swish",
+        "category": "linalg_nn",
+        "min_devices": 1,
+        "atol": 1e-4,
+        "rtol": 1e-4,
+        "stmt": (
+            "x = jnp.array([-2.0, -0.5, 0.25, 3.0], dtype=jnp.float32); "
+            "out = jax.jit(lambda v: jax.nn.elu(v) + jax.nn.celu(v) + jax.nn.hard_swish(v))(x)"
+        ),
+    },
+    {
+        "name": "outer_product_and_trace_diag",
+        "category": "linalg_nn",
+        "min_devices": 1,
+        "atol": 1e-5,
+        "rtol": 1e-5,
+        "stmt": (
+            "a = jnp.array([1.0, 2.0, 3.0, 4.0], dtype=jnp.float32); "
+            "b = jnp.array([0.5, -1.0, 1.5, 2.0], dtype=jnp.float32); "
+            "fn = lambda x, y: jnp.diag(jnp.outer(x, y)) + jnp.trace(jnp.outer(x, y)); "
+            "out = jax.jit(fn)(a, b)"
+        ),
+    },
+    {
+        "name": "eye_and_diag_construct",
+        "category": "pad_reverse_iota",
+        "min_devices": 1,
+        "atol": 0.0,
+        "rtol": 0.0,
+        "stmt": (
+            "v = jnp.array([2.0, 4.0, 6.0, 8.0], dtype=jnp.float32); "
+            "out = jax.jit(lambda d: jnp.eye(4, dtype=jnp.float32) + jnp.diag(d))(v)"
+        ),
+    },
+    {
+        "name": "repeat_and_tile_2d",
+        "category": "variadic_ops",
+        "min_devices": 1,
+        "atol": 0.0,
+        "rtol": 0.0,
+        "stmt": (
+            "m = jnp.array([[1.0, 2.0], [3.0, 4.0]], dtype=jnp.float32); "
+            "out = jax.jit(lambda x: jnp.repeat(x, 2, axis=0) + jnp.tile(x, (2, 1)))(m)"
+        ),
+    },
+    {
+        "name": "squeeze_expand_dims_swapaxes",
+        "category": "variadic_ops",
+        "min_devices": 1,
+        "atol": 0.0,
+        "rtol": 0.0,
+        "stmt": (
+            "x = jnp.arange(12, dtype=jnp.float32).reshape(1, 3, 4); "
+            "fn = lambda v: jnp.swapaxes(jnp.expand_dims(jnp.squeeze(v, axis=0), axis=-1), 0, 1); "
+            "out = jax.jit(fn)(x)"
+        ),
+    },
+    {
+        "name": "meshgrid_and_hypot",
+        "category": "math",
+        "min_devices": 1,
+        "atol": 1e-4,
+        "rtol": 1e-4,
+        "stmt": (
+            "a = jnp.array([3.0, 5.0, 8.0], dtype=jnp.float32); "
+            "b = jnp.array([4.0, 12.0, 15.0], dtype=jnp.float32); "
+            "out = jax.jit(lambda x, y: jnp.hypot(*jnp.meshgrid(x, y)))(a, b)"
+        ),
+    },
+    {
+        "name": "diff_1st_and_2nd_order",
+        "category": "arithmetic",
+        "min_devices": 1,
+        "atol": 1e-5,
+        "rtol": 1e-5,
+        "stmt": (
+            "x = jnp.array([1.0, 4.0, 9.0, 16.0, 25.0], dtype=jnp.float32); "
+            "out = jax.jit(lambda v: jnp.concatenate([jnp.diff(v), jnp.diff(v, n=2)]))(x)"
+        ),
+    },
+    {
+        "name": "var_and_std_axis0",
+        "category": "reductions",
+        "min_devices": 1,
+        "atol": 1e-4,
+        "rtol": 1e-4,
+        "stmt": (
+            "m = jnp.arange(12, dtype=jnp.float32).reshape(3, 4); "
+            "out = jax.jit(lambda x: jnp.var(x, axis=0) + jnp.std(x, axis=0))(m)"
+        ),
+    },
+    {
+        "name": "logsumexp_axis1",
+        "category": "reductions",
+        "min_devices": 1,
+        "atol": 1e-4,
+        "rtol": 1e-4,
+        "stmt": (
+            "m = jnp.array([[1.0, 2.0, 3.0], [-1.0, 0.0, 1.0]], dtype=jnp.float32); "
+            "out = jax.jit(lambda x: jax.scipy.special.logsumexp(x, axis=1))(m)"
+        ),
+    },
+    {
+        "name": "bitwise_and_or_xor_not_i32",
+        "category": "prng_bitwise",
+        "min_devices": 1,
+        "atol": 0.0,
+        "rtol": 0.0,
+        "stmt": (
+            "a = jnp.array([0x0F0F, 0x1234, -7, 255], dtype=jnp.int32); "
+            "b = jnp.array([0x00FF, 0x4321, 13, 128], dtype=jnp.int32); "
+            "out = jax.jit(lambda x, y: ((x & y) ^ (x | y)) + (~x))(a, b)"
+        ),
+    },
+    {
+        "name": "population_count_and_clz_i32",
+        "category": "prng_bitwise",
+        "min_devices": 1,
+        "atol": 0.0,
+        "rtol": 0.0,
+        "stmt": (
+            "a = jnp.array([0, 1, 7, 255, 0x10101010], dtype=jnp.int32); "
+            "out = jax.jit(lambda x: lax.population_count(x) + lax.clz(x))(a)"
+        ),
+    },
+    {
+        "name": "conv1d_dilated_causal",
+        "category": "linalg_nn",
+        "min_devices": 1,
+        "atol": 1e-2,
+        "rtol": 1e-2,
+        "stmt": (
+            "inp = jnp.arange(24, dtype=jnp.float32).reshape(1, 8, 3) * 0.1; "
+            "ker = jnp.arange(18, dtype=jnp.float32).reshape(3, 3, 2) * 0.05; "
+            "fn = lambda x, w: lax.conv_general_dilated("
+            "x, w, (1,), [(4, 0)], rhs_dilation=(2,), dimension_numbers=('NWC', 'WIO', 'NWC')); "
+            "out = jax.jit(fn)(inp, ker)"
+        ),
+    },
+    {
+        "name": "depthwise_grouped_conv2d",
+        "category": "linalg_nn",
+        "min_devices": 1,
+        "atol": 1e-3,
+        "rtol": 1e-3,
+        "stmt": (
+            "inp = jnp.arange(64, dtype=jnp.float32).reshape(1, 4, 4, 4) * 0.1; "
+            "ker = jnp.arange(36, dtype=jnp.float32).reshape(3, 3, 1, 4) * 0.05; "
+            "fn = lambda x, w: lax.conv_general_dilated(x, w, (1, 1), 'SAME', "
+            "feature_group_count=4, dimension_numbers=('NHWC', 'HWIO', 'NHWC')); "
+            "out = jax.jit(fn)(inp, ker)"
+        ),
+    },
+    {
+        "name": "jvp_and_linearize",
+        "category": "autodiff_control",
+        "min_devices": 1,
+        "atol": 1e-4,
+        "rtol": 1e-4,
+        "stmt": (
+            "x = jnp.array([0.5, -1.0, 1.5, 2.0], dtype=jnp.float32); "
+            "v = jnp.array([1.0, 0.5, -0.5, 2.0], dtype=jnp.float32); "
+            "p, t = jax.jit(lambda a, b: jax.jvp(lambda z: jnp.sin(z) * z, (a,), (b,)))(x, v); "
+            "out = p + t"
+        ),
+    },
+    {
+        "name": "jacobian_forward_and_reverse",
+        "category": "autodiff_control",
+        "min_devices": 1,
+        "atol": 1e-4,
+        "rtol": 1e-4,
+        "stmt": (
+            "x = jnp.array([0.3, -0.7, 1.1], dtype=jnp.float32); "
+            "fn = lambda z: jnp.array([z[0] * z[1], jnp.cos(z[2]) + z[0]]); "
+            "out = jax.jit(lambda v: jax.jacfwd(fn)(v) + jax.jacrev(fn)(v))(x)"
+        ),
+    },
+    {
+        "name": "cosine_similarity_matrix",
+        "category": "linalg_nn",
+        "min_devices": 1,
+        "atol": 1e-4,
+        "rtol": 1e-4,
+        "stmt": (
+            "m = jnp.arange(1, 25, dtype=jnp.float32).reshape(6, 4); "
+            "fn = lambda x: (x @ x.T) / ("
+            "jnp.linalg.norm(x, axis=1, keepdims=True) @ "
+            "jnp.linalg.norm(x, axis=1, keepdims=True).T); "
+            "out = jax.jit(fn)(m)"
+        ),
+    },
+    {
+        "name": "rms_norm_residual_block",
+        "category": "linalg_nn",
+        "min_devices": 1,
+        "atol": 1e-4,
+        "rtol": 1e-4,
+        "stmt": (
+            "x = jnp.linspace(-1.5, 1.5, 32, dtype=jnp.float32).reshape(4, 8); "
+            "w = jnp.linspace(0.5, 1.5, 8, dtype=jnp.float32); "
+            "fn = lambda h, g: h + (h * lax.rsqrt(jnp.mean(h * h, axis=-1, keepdims=True) + 1e-6))"
+            " * g; out = jax.jit(fn)(x, w)"
+        ),
+    },
+    {
+        "name": "swiglu_ffn_block",
+        "category": "linalg_nn",
+        "min_devices": 1,
+        "atol": 2e-2,
+        "rtol": 1e-2,
+        "stmt": (
+            "x = jnp.linspace(-1.0, 1.0, 32, dtype=jnp.float32).reshape(4, 8); "
+            "wg = jnp.arange(64, dtype=jnp.float32).reshape(8, 8) * 0.02 - 0.5; "
+            "wu = jnp.arange(64, dtype=jnp.float32).reshape(8, 8) * 0.015; "
+            "wd = jnp.arange(64, dtype=jnp.float32).reshape(8, 8) * 0.01; "
+            "out = jax.jit(lambda h, g, u, d: (jax.nn.silu(h @ g) * (h @ u)) @ d)(x, wg, wu, wd)"
+        ),
+    },
+    {
+        "name": "rope_rotary_embedding_2d",
+        "category": "linalg_nn",
+        "min_devices": 1,
+        "atol": 1e-4,
+        "rtol": 1e-4,
+        "stmt": (
+            "x = jnp.arange(32, dtype=jnp.float32).reshape(4, 8) * 0.1; "
+            "theta = jnp.arange(4, dtype=jnp.float32)[None, :] * 0.2; "
+            "fn = lambda q, th: jnp.concatenate(["
+            "q[:, :4] * jnp.cos(th) - q[:, 4:] * jnp.sin(th), "
+            "q[:, :4] * jnp.sin(th) + q[:, 4:] * jnp.cos(th)], axis=-1); "
+            "out = jax.jit(fn)(x, theta)"
+        ),
+    },
+    {
+        "name": "causal_masked_attention_scores",
+        "category": "compare_ods",
+        "min_devices": 1,
+        "atol": 1e-4,
+        "rtol": 1e-4,
+        "stmt": (
+            "scores = jnp.arange(16, dtype=jnp.float32).reshape(4, 4) * 0.25; "
+            "mask = jnp.tril(jnp.ones((4, 4), dtype=jnp.bool_)); "
+            "fn = lambda s, m: jax.nn.softmax(jnp.where(m, s, -1e9), axis=-1); "
+            "out = jax.jit(fn)(scores, mask)"
+        ),
+    },
+    {
+        "name": "cross_entropy_loss_and_grad",
+        "category": "autodiff_control",
+        "min_devices": 1,
+        "atol": 1e-4,
+        "rtol": 1e-4,
+        "stmt": (
+            "logits = jnp.array([[2.0, -1.0, 0.5, 1.0], [-0.5, 3.0, 0.0, -1.0]], "
+            "dtype=jnp.float32); "
+            "labels = jnp.array([0, 1], dtype=jnp.int32); "
+            "ce = lambda lg, lb: -jnp.mean("
+            "jnp.sum(jax.nn.log_softmax(lg, axis=-1) * jax.nn.one_hot(lb, 4), axis=-1)); "
+            "out = jax.jit(jax.grad(ce))(logits, labels)"
+        ),
+    },
+    {
+        "name": "adam_single_step_update",
+        "category": "autodiff_control",
+        "min_devices": 1,
+        "atol": 1e-5,
+        "rtol": 1e-5,
+        "stmt": _NL.join(
+            [
+                "p = jnp.array([1.0, -2.0, 0.5, 3.0], dtype=jnp.float32)",
+                "g = jnp.array([0.2, -0.4, 0.1, 0.6], dtype=jnp.float32)",
+                "m = jnp.zeros_like(p); v = jnp.zeros_like(p)",
+                "def adam1(param, grad, m0, v0):",
+                "  m1 = 0.9 * m0 + 0.1 * grad; v1 = 0.999 * v0 + 0.001 * (grad * grad)",
+                "  mh = m1 / 0.1; vh = v1 / 0.001",
+                "  return param - 1e-2 * mh / (jnp.sqrt(vh) + 1e-8)",
+                "out = jax.jit(adam1)(p, g, m, v)",
+            ]
+        ),
+    },
+    {
+        "name": "select_n_three_way",
+        "category": "autodiff_control",
+        "min_devices": 1,
+        "atol": 0.0,
+        "rtol": 0.0,
+        "stmt": (
+            "which = jnp.array([0, 2, 1, 0], dtype=jnp.int32); "
+            "a = jnp.array([10.0, 20.0, 30.0, 40.0], dtype=jnp.float32); "
+            "out = jax.jit(lambda w, x: lax.select_n(w, x, x * 2.0, x + 5.0))(which, a)"
+        ),
+    },
+    {
+        "name": "clamp_and_integer_pow",
+        "category": "arithmetic",
+        "min_devices": 1,
+        "atol": 1e-5,
+        "rtol": 1e-5,
+        "stmt": (
+            "x = jnp.array([-3.0, -0.5, 1.5, 4.0], dtype=jnp.float32); "
+            "out = jax.jit(lambda v: lax.clamp(-1.0, lax.integer_pow(v, 3), 5.0))(x)"
+        ),
+    },
+    {
+        "name": "batch_matmul_transpose_lhs_rhs",
+        "category": "linalg_nn",
+        "min_devices": 1,
+        "atol": 2e-2,
+        "rtol": 1e-2,
+        "stmt": (
+            "a = jnp.arange(48, dtype=jnp.float32).reshape(2, 4, 6) * 0.1; "
+            "b = jnp.arange(40, dtype=jnp.float32).reshape(2, 5, 4) * 0.1; "
+            "out = jax.jit(lambda x, y: jnp.einsum('bki,bjk->bij', x, y))(a, b)"
+        ),
+    },
+    {
+        "name": "cumsum_axis0_2d",
+        "category": "reduce_window",
+        "min_devices": 1,
+        "atol": 1e-5,
+        "rtol": 1e-5,
+        "stmt": (
+            "m = jnp.arange(1, 13, dtype=jnp.float32).reshape(4, 3); "
+            "out = jax.jit(lambda x: jnp.cumsum(x, axis=0))(m)"
+        ),
+    },
+    {
+        "name": "take_along_axis_2d",
+        "category": "scatter_gather",
+        "min_devices": 1,
+        "atol": 0.0,
+        "rtol": 0.0,
+        "stmt": (
+            "m = jnp.array([[10.0, 20.0, 30.0], [40.0, 50.0, 60.0]], dtype=jnp.float32); "
+            "idx = jnp.array([[2, 0], [1, 2]], dtype=jnp.int32); "
+            "out = jax.jit(lambda x, i: jnp.take_along_axis(x, i, axis=1))(m, idx)"
+        ),
+    },
+    {
+        "name": "bf16_device_put_matmul_256",
+        "category": "linalg_nn",
+        "min_devices": 1,
+        "atol": 1e-2,
+        "rtol": 1e-2,
+        "stmt": (
+            "a = jax.device_put(jnp.ones((256, 256), dtype=jnp.bfloat16), devs[0]); "
+            "b = jax.device_put(jnp.full((256, 256), 0.25, dtype=jnp.bfloat16), devs[0]); "
+            "out = jax.jit(lambda x, y: (x @ y)[:4, :4].astype(jnp.float32))(a, b)"
+        ),
+    },
+    {
+        "name": "f32_device_put_matmul_256",
+        "category": "linalg_nn",
+        "min_devices": 1,
+        "atol": 1e-4,
+        "rtol": 1e-4,
+        "stmt": (
+            "a = jax.device_put(jnp.ones((256, 256), dtype=jnp.float32), devs[0]); "
+            "b = jax.device_put(jnp.full((256, 256), 0.25, dtype=jnp.float32), devs[0]); "
+            "out = jax.jit(lambda x, y: (x @ y)[:4, :4])(a, b)"
+        ),
+    },
+)
+
+
+def read_accel_ownership(sysfs_accel_glob: str = "/sys/class/accel/accel*") -> dict[str, str]:
+    """Reads `is_device_owned` status across all discovered `/sys/class/accel/accel*` nodes.
+
+    Args:
+        sysfs_accel_glob: Glob pattern matching accelerator sysfs directories.
+
+    Returns:
+        Mapping from accelerator node name (e.g. `accel0`) to trimmed `is_device_owned` text.
+    """
+    snapshot: dict[str, str] = {}
+    for accel_dir in sorted(glob.glob(sysfs_accel_glob)):
+        owned_file = Path(accel_dir) / "is_device_owned"
+        if owned_file.is_file():
+            snapshot[Path(accel_dir).name] = owned_file.read_text(encoding="utf-8").strip()
+    return snapshot
+
+
+def inspect_proc_maps(
+    maps_text: str,
+    expected_lib: str | None = None,
+) -> MapsIsolationReport:
+    """Parses `/proc/self/maps` text to audit loaded `libtpu.so` paths and `/dev/accel*` VMAs.
+
+    Args:
+        maps_text: Full contents of `/proc/self/maps`.
+        expected_lib: Optional expected `libtpu.so` path that must match if specified.
+
+    Returns:
+        Structured [`MapsIsolationReport`] with deduplicated library paths and isolation verdict.
+    """
+    libtpu_set: set[str] = set()
+    accel_vmas = 0
+    for raw_line in maps_text.splitlines():
+        parts = raw_line.split(None, 5)
+        if len(parts) < 6:
+            continue
+        mapped_path = parts[5].strip()
+        if mapped_path.startswith("/dev/accel"):
+            accel_vmas += 1
+        elif mapped_path.endswith(("libtpu.so", "libtpu.dylib")):
+            libtpu_set.add(str(Path(mapped_path).resolve()))
+    libtpu_paths = sorted(libtpu_set)
+    if expected_lib is not None and expected_lib != "default":
+        exp_resolved = str(Path(expected_lib).resolve())
+        isolated = libtpu_paths == [exp_resolved]
+    else:
+        isolated = len(libtpu_paths) <= 1
+    return {
+        "libtpu_paths": libtpu_paths,
+        "accel_mapping_count": accel_vmas,
+        "maps_isolated": isolated,
+    }
+
+
+def _flatten_nested_floats(item: object, acc: list[float]) -> None:
+    """Recursively appends nested Python list/scalar numeric leaves into `acc`.
+
+    Args:
+        item: Scalar or nested list produced by `.tolist()`.
+        acc: Destination flat `float` list.
+    """
+    if isinstance(item, list):
+        for sub in item:
+            _flatten_nested_floats(sub, acc)
+    elif isinstance(item, (int, float, bool)):
+        acc.append(float(item))
+
+
+def normalize_array_output(value: object) -> tuple[list[float], list[int]]:
+    """Flattens a scalar, NumPy/JAX array, or sequence into `(float_values, shape)`.
+
+    Args:
+        value: Output object assigned to `out` by a workload statement.
+
+    Returns:
+        Tuple `(values, shape)` suitable for JSON serialization and `allclose` diffing.
+    """
+    block_fn = getattr(value, "block_until_ready", None)
+    if callable(block_fn):
+        value = block_fn()
+
+    shape_attr = getattr(value, "shape", None)
+    tolist_fn = getattr(value, "tolist", None)
+    if isinstance(shape_attr, tuple) and callable(tolist_fn):
+        shape = [int(d) for d in shape_attr]
+        raw_list = tolist_fn()
+        if len(shape) == 0:
+            scalar_val = float(raw_list) if isinstance(raw_list, (int, float, bool)) else 0.0
+            return ([scalar_val], [])
+        if isinstance(raw_list, list):
+            flat_vals: list[float] = []
+            _flatten_nested_floats(raw_list, flat_vals)
+            return (flat_vals, shape)
+
+    if isinstance(value, (int, float, bool)):
+        return ([float(value)], [])
+    if isinstance(value, Sequence) and not isinstance(value, (str, bytes)):
+        vals = [float(x) for x in value if isinstance(x, (int, float, bool))]
+        return (vals, [len(vals)])
+    return ([], [])
+
+
+def execute_workload_spec(
+    spec: WorkloadSpec,
+    base_namespace: Mapping[str, object],
+    device_count: int,
+) -> WorkloadOutcome:
+    """Executes a single [`WorkloadSpec`] inside a fresh copy of `base_namespace`.
+
+    Args:
+        spec: Declarative workload specification.
+        base_namespace: Imported `jax`, `jnp`, `lax`, `devs`, and sharding symbols.
+        device_count: Number of active TPU devices in this worker process.
+
+    Returns:
+        Serialized [`WorkloadOutcome`] recording status, values, shape, and wall time in ms.
+    """
+    if device_count < spec["min_devices"]:
+        return {
+            "status": "SKIPPED",
+            "values": [],
+            "shape": [],
+            "duration_ms": 0.0,
+            "error": f"Requires >= {spec['min_devices']} devices, found {device_count}",
+        }
+
+    ns: dict[str, object] = dict(base_namespace)
+    t0 = time.perf_counter()
+    try:
+        exec(spec["stmt"], ns, ns)
+        dt_ms = (time.perf_counter() - t0) * 1000.0
+        vals, shape = normalize_array_output(ns.get("out"))
+        return {
+            "status": "OK",
+            "values": vals,
+            "shape": shape,
+            "duration_ms": round(dt_ms, 3),
+            "error": "",
+        }
+    except Exception as exc:
+        dt_ms = (time.perf_counter() - t0) * 1000.0
+        return {
+            "status": "ERROR",
+            "values": [],
+            "shape": [],
+            "duration_ms": round(dt_ms, 3),
+            "error": f"{type(exc).__name__}: {exc}",
+        }
+
+
+def run_worker_pass(
+    label: str,
+    expected_lib: str | None = None,
+    specs: Sequence[WorkloadSpec] = WORKLOAD_CATALOG,
+    proc_maps_path: Path = Path("/proc/self/maps"),
+    sysfs_accel_glob: str = "/sys/class/accel/accel*",
+    jax_loader: Callable[[], dict[str, object]] | None = None,
+) -> WorkerPassReport:
+    """Runs all `specs` inside the current worker process and returns a [`WorkerPassReport`].
+
+    Args:
+        label: Human-readable pass identifier (`og_1`, `rs_1`, etc.).
+        expected_lib: Optional expected `libtpu.so` path for `/proc/self/maps` verification.
+        specs: Sequence of workload specifications to evaluate.
+        proc_maps_path: Path to `/proc/self/maps` (injectable for unit testing on non-Linux).
+        sysfs_accel_glob: Glob pattern for `/sys/class/accel/accel*` ownership inspection.
+        jax_loader: Optional injectable loader returning the execution namespace for unit tests.
+
+    Returns:
+        Completed [`WorkerPassReport`].
+    """
+    if jax_loader is not None:
+        ns = jax_loader()
+    else:
+        jax_mod = importlib.import_module("jax")
+        jnp_mod = importlib.import_module("jax.numpy")
+        lax_mod = importlib.import_module("jax.lax")
+        sharding_mod = importlib.import_module("jax.sharding")
+        tpu_devs = list(jax_mod.devices("tpu"))
+        ns = {
+            "jax": jax_mod,
+            "jnp": jnp_mod,
+            "lax": lax_mod,
+            "devs": tpu_devs,
+            "Mesh": sharding_mod.Mesh,
+            "NamedSharding": sharding_mod.NamedSharding,
+            "P": sharding_mod.PartitionSpec,
+            "__jax_version__": str(getattr(jax_mod, "__version__", "unknown")),
+            "__device_kinds__": [str(getattr(d, "device_kind", "tpu")) for d in tpu_devs],
+        }
+
+    devs_obj = ns.get("devs", [])
+    dev_count = len(devs_obj) if isinstance(devs_obj, Sequence) else 0
+    jax_ver = str(ns.get("__jax_version__", "unknown"))
+    raw_kinds = ns.get("__device_kinds__", [])
+    dev_kinds = (
+        [str(k) for k in raw_kinds]
+        if isinstance(raw_kinds, Sequence) and not isinstance(raw_kinds, (str, bytes))
+        else []
+    )
+
+    maps_text = proc_maps_path.read_text(encoding="utf-8") if proc_maps_path.is_file() else ""
+    maps_report = inspect_proc_maps(maps_text, expected_lib=expected_lib)
+    owned_during = read_accel_ownership(sysfs_accel_glob)
+
+    outcomes: dict[str, WorkloadOutcome] = {}
+    for spec in specs:
+        outcomes[spec["name"]] = execute_workload_spec(spec, ns, dev_count)
+
+    return {
+        "label": label,
+        "jax_version": jax_ver,
+        "device_count": dev_count,
+        "device_kinds": dev_kinds,
+        "maps": maps_report,
+        "accel_owned_during": owned_during,
+        "workloads": outcomes,
+    }
+
+
+def compare_value_lists(
+    lhs: Sequence[float],
+    rhs: Sequence[float],
+    atol: float,
+    rtol: float,
+) -> tuple[bool, float]:
+    """Compares two flattened `float` output vectors within `atol + rtol * abs(lhs)`.
+
+    Args:
+        lhs: Reference (`official`) output vector.
+        rhs: Candidate (`libtpu-rs` or rerun) output vector.
+        atol: Absolute tolerance threshold.
+        rtol: Relative tolerance multiplier.
+
+    Returns:
+        Tuple `(matches, max_abs_diff)`.
+    """
+    if len(lhs) != len(rhs):
+        return (False, float("inf"))
+    max_diff = 0.0
+    for a, b in zip(lhs, rhs):
+        if math.isnan(a) and math.isnan(b):
+            continue
+        if math.isnan(a) or math.isnan(b):
+            return (False, float("inf"))
+        if math.isinf(a) or math.isinf(b):
+            if math.isinf(a) and math.isinf(b) and (a > 0) == (b > 0):
+                continue
+            return (False, float("inf"))
+        diff = abs(a - b)
+        max_diff = max(max_diff, diff)
+        if diff > atol + rtol * abs(a):
+            return (False, max_diff)
+    return (True, max_diff)
+
+
+def evaluate_differential_passes(
+    official_passes: Sequence[WorkerPassReport],
+    rs_passes: Sequence[WorkerPassReport],
+    accel_snapshots: Sequence[dict[str, dict[str, str]]],
+    specs: Sequence[WorkloadSpec] = WORKLOAD_CATALOG,
+) -> DifferentialSummaryReport:
+    """Computes the full differential comparison report across `official` and `rs` passes.
+
+    Args:
+        official_passes: Sequence of `WorkerPassReport`s from official `libtpu.so` runs.
+        rs_passes: Sequence of `WorkerPassReport`s from `libtpu-rs` runs.
+        accel_snapshots: Before/after `/sys/class/accel/accel*` ownership records per pass.
+        specs: Workload catalog evaluated across all passes.
+
+    Returns:
+        Structured [`DifferentialSummaryReport`].
+    """
+    comparisons: list[WorkloadDiffEntry] = []
+    passed = 0
+    skipped = 0
+    failed = 0
+
+    for spec in specs:
+        wname = spec["name"]
+        og_first = official_passes[0]["workloads"][wname]
+        rs_first = rs_passes[0]["workloads"][wname]
+
+        if og_first["status"] == "SKIPPED" and rs_first["status"] == "SKIPPED":
+            skipped += 1
+            comparisons.append(
+                {
+                    "name": wname,
+                    "category": spec["category"],
+                    "status": "SKIPPED",
+                    "max_abs_diff": 0.0,
+                    "og_duration_ms": 0.0,
+                    "rs_duration_ms": 0.0,
+                    "detail": rs_first["error"],
+                }
+            )
+            continue
+
+        if og_first["status"] != "OK" or rs_first["status"] != "OK":
+            failed += 1
+            err_detail = (
+                f"og={og_first['status']}({og_first['error']}), "
+                f"rs={rs_first['status']}({rs_first['error']})"
+            )
+            comparisons.append(
+                {
+                    "name": wname,
+                    "category": spec["category"],
+                    "status": "FAIL",
+                    "max_abs_diff": -1.0,
+                    "og_duration_ms": og_first["duration_ms"],
+                    "rs_duration_ms": rs_first["duration_ms"],
+                    "detail": err_detail,
+                }
+            )
+            continue
+
+        if og_first["shape"] != rs_first["shape"]:
+            failed += 1
+            comparisons.append(
+                {
+                    "name": wname,
+                    "category": spec["category"],
+                    "status": "FAIL",
+                    "max_abs_diff": -1.0,
+                    "og_duration_ms": og_first["duration_ms"],
+                    "rs_duration_ms": rs_first["duration_ms"],
+                    "detail": f"Shape mismatch: og={og_first['shape']} vs rs={rs_first['shape']}",
+                }
+            )
+            continue
+
+        rerun_ok = True
+        rerun_detail = ""
+        for pass_group, prefix in ((official_passes, "og"), (rs_passes, "rs")):
+            base_vals = pass_group[0]["workloads"][wname]["values"]
+            for idx, extra_pass in enumerate(pass_group[1:], start=2):
+                extra_out = extra_pass["workloads"][wname]
+                ok_det, det_diff = compare_value_lists(
+                    base_vals, extra_out["values"], spec["atol"], spec["rtol"]
+                )
+                if extra_out["status"] != "OK" or not ok_det:
+                    rerun_ok = False
+                    rerun_detail = f"{prefix} round {idx} non-deterministic (diff={det_diff})"
+                    break
+
+        ok_parity, parity_diff = compare_value_lists(
+            og_first["values"], rs_first["values"], spec["atol"], spec["rtol"]
+        )
+        if rerun_ok and ok_parity:
+            passed += 1
+            comparisons.append(
+                {
+                    "name": wname,
+                    "category": spec["category"],
+                    "status": "PASS",
+                    "max_abs_diff": round(parity_diff, 8),
+                    "og_duration_ms": og_first["duration_ms"],
+                    "rs_duration_ms": rs_first["duration_ms"],
+                    "detail": "1:1 match",
+                }
+            )
+        else:
+            failed += 1
+            detail = (
+                rerun_detail
+                if not rerun_ok
+                else (
+                    f"Value mismatch max_abs_diff={parity_diff} "
+                    f"(og[:4]={og_first['values'][:4]}, rs[:4]={rs_first['values'][:4]})"
+                )
+            )
+            comparisons.append(
+                {
+                    "name": wname,
+                    "category": spec["category"],
+                    "status": "FAIL",
+                    "max_abs_diff": -1.0 if math.isinf(parity_diff) else round(parity_diff, 8),
+                    "og_duration_ms": og_first["duration_ms"],
+                    "rs_duration_ms": rs_first["duration_ms"],
+                    "detail": detail,
+                }
+            )
+
+    all_passes = [*official_passes, *rs_passes]
+    all_maps_ok = all(p["maps"]["maps_isolated"] for p in all_passes)
+    all_accel_ok = all(all(v == "0" for v in snap["after"].values()) for snap in accel_snapshots)
+    evaluated_count = passed + failed
+    pass_rate = (100.0 * passed / evaluated_count) if evaluated_count > 0 else 100.0
+
+    return {
+        "schema_version": "1.0.0",
+        "rounds": len(rs_passes),
+        "total_workloads": len(specs),
+        "passed_workloads": passed,
+        "skipped_workloads": skipped,
+        "failed_workloads": failed,
+        "pass_rate_pct": round(pass_rate, 2),
+        "all_maps_isolated": all_maps_ok,
+        "all_accel_cleaned_up": all_accel_ok,
+        "accel_snapshots": list(accel_snapshots),
+        "official_passes": list(official_passes),
+        "rs_passes": list(rs_passes),
+        "comparisons": comparisons,
+    }
+
+
+def spawn_isolated_worker(
+    python_exe: str,
+    script_path: Path,
+    label: str,
+    library_path: str | None,
+    sysfs_accel_glob: str = "/sys/class/accel/accel*",
+) -> tuple[WorkerPassReport, dict[str, dict[str, str]]]:
+    """Spawns a fresh Python subprocess executing `--worker-json` with clean env isolation.
+
+    Args:
+        python_exe: Python interpreter executable (`sys.executable` or `.venv/bin/python`).
+        script_path: Path to `scripts/live_jax_differential.py`.
+        label: Pass identifier (`og_1`, `rs_1`, etc.).
+        library_path: Explicit `TPU_LIBRARY_PATH` (`None` or `"default"` uses installed `libtpu`).
+        sysfs_accel_glob: Glob pattern for `/sys/class/accel/accel*` before/after checks.
+
+    Returns:
+        Tuple `(worker_report, {"before": owned_before, "after": owned_after})`.
+
+    Raises:
+        RuntimeError: If the worker subprocess exits non-zero or fails to emit JSON.
+    """
+    before_owned = read_accel_ownership(sysfs_accel_glob)
+    env = dict(os.environ)
+    for scrub_key in (
+        "TPU_LIBRARY_PATH",
+        "LIBTPU_PJRT_API_MINOR_VERSION",
+        "PJRT_NAMES_TO_LIBRARY_PATHS",
+    ):
+        env.pop(scrub_key, None)
+
+    expected_arg = "default"
+    if library_path is not None and library_path != "default":
+        resolved_lib = str(Path(library_path).resolve())
+        env["TPU_LIBRARY_PATH"] = resolved_lib
+        expected_arg = resolved_lib
+
+    with tempfile.TemporaryDirectory(prefix="libtpu_diff_jax_") as tmp_dir:
+        out_json = Path(tmp_dir) / f"{label}.json"
+        proc = subprocess.run(
+            [
+                python_exe,
+                str(script_path),
+                f"--worker-json={out_json}",
+                f"--label={label}",
+                f"--expected-lib={expected_arg}",
+            ],
+            env=env,
+            text=True,
+            capture_output=True,
+            check=False,
+        )
+        after_owned = read_accel_ownership(sysfs_accel_glob)
+        if proc.returncode != 0 or not out_json.is_file():
+            raise RuntimeError(
+                f"Worker '{label}' failed (rc={proc.returncode}):{_NL}"
+                f"STDOUT:{_NL}{proc.stdout}{_NL}STDERR:{_NL}{proc.stderr}"
+            )
+        report_raw: WorkerPassReport = json.loads(out_json.read_text(encoding="utf-8"))
+        return (report_raw, {"before": before_owned, "after": after_owned})
+
+
+def run_orchestrator(
+    rs_lib: str,
+    official_lib: str = "default",
+    rounds: int = 2,
+    output_path: Path = Path("results/jax_differential_report.json"),
+    python_exe: str = sys.executable,
+    spawner: (
+        Callable[[str, Path, str, str | None], tuple[WorkerPassReport, dict[str, dict[str, str]]]]
+        | None
+    ) = None,
+) -> int:
+    """Runs `rounds` isolated passes against `official_lib` and `rs_lib` and writes `output_path`.
+
+    Args:
+        rs_lib: Path to compiled `libtpu-rs` `libtpu.so`.
+        official_lib: Path to official Google `libtpu.so` (or `"default"` for site-packages).
+        rounds: Number of fresh-process reruns per library (`>= 1`, default `2`).
+        output_path: Output JSON report path (`results/jax_differential_report.json`).
+        python_exe: Python interpreter path for worker subprocesses.
+        spawner: Optional injectable worker spawner for unit testing.
+
+    Returns:
+        Exit code (`0` when all workloads pass and hardware cleans up; `1` otherwise).
+    """
+    actual_spawner = spawner if spawner is not None else spawn_isolated_worker
+    script_file = Path(__file__).resolve()
+    actual_rounds = max(1, rounds)
+    official_reports: list[WorkerPassReport] = []
+    rs_reports: list[WorkerPassReport] = []
+    accel_snaps: list[dict[str, dict[str, str]]] = []
+
+    for r_idx in range(1, actual_rounds + 1):
+        og_rep, og_snap = actual_spawner(python_exe, script_file, f"og_{r_idx}", official_lib)
+        official_reports.append(og_rep)
+        accel_snaps.append(og_snap)
+
+        rs_rep, rs_snap = actual_spawner(python_exe, script_file, f"rs_{r_idx}", rs_lib)
+        rs_reports.append(rs_rep)
+        accel_snaps.append(rs_snap)
+
+    summary = evaluate_differential_passes(official_reports, rs_reports, accel_snaps)
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    output_path.write_text(json.dumps(summary, indent=2) + _NL, encoding="utf-8")
+
+    print(
+        f"[diff-jax] rounds={summary['rounds']} "
+        f"passed={summary['passed_workloads']}/{summary['total_workloads']} "
+        f"(skipped={summary['skipped_workloads']}, failed={summary['failed_workloads']}) "
+        f"maps_isolated={summary['all_maps_isolated']} "
+        f"accel_clean={summary['all_accel_cleaned_up']}"
+    )
+    if summary["failed_workloads"] > 0:
+        for entry in summary["comparisons"]:
+            if entry["status"] == "FAIL":
+                print(f"  [FAIL] {entry['name']}: {entry['detail']}", file=sys.stderr)
+    ok = (
+        summary["failed_workloads"] == 0
+        and summary["all_maps_isolated"]
+        and summary["all_accel_cleaned_up"]
+    )
+    return 0 if ok else 1
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    """CLI entrypoint for `scripts/live_jax_differential.py`.
+
+    Args:
+        argv: Optional sequence of CLI arguments (defaults to `sys.argv[1:]`).
+
+    Returns:
+        Process exit status (`0` on 100% parity, `1` on failure).
+    """
+    parser = argparse.ArgumentParser(
+        description="Live Cloud TPU multi-round differential JAX verification suite."
+    )
+    parser.add_argument(
+        "--worker-json",
+        type=Path,
+        default=None,
+        help="Internal worker mode: write single-pass WorkerPassReport JSON to this path.",
+    )
+    parser.add_argument(
+        "--label",
+        type=str,
+        default="worker",
+        help="Worker pass label.",
+    )
+    parser.add_argument(
+        "--expected-lib",
+        type=str,
+        default="default",
+        help="Expected libtpu.so path for /proc/self/maps isolation check.",
+    )
+    parser.add_argument(
+        "--rs-lib",
+        type=str,
+        default="target/release/libtpu.so",
+        help="Path to compiled libtpu-rs shared library.",
+    )
+    parser.add_argument(
+        "--official-lib",
+        type=str,
+        default="default",
+        help="Path to official Google libtpu.so (or 'default' for site-packages).",
+    )
+    parser.add_argument(
+        "--rounds",
+        type=int,
+        default=2,
+        help="Number of fresh-process passes per library (default: 2).",
+    )
+    parser.add_argument(
+        "--output",
+        type=Path,
+        default=Path("results/jax_differential_report.json"),
+        help="Output path for the differential JSON report.",
+    )
+    parser.add_argument(
+        "--python",
+        type=str,
+        default=sys.executable,
+        help="Python interpreter used for isolated worker subprocesses.",
+    )
+    parsed = parser.parse_args(list(argv) if argv is not None else None)
+
+    if parsed.worker_json is not None:
+        report = run_worker_pass(label=str(parsed.label), expected_lib=str(parsed.expected_lib))
+        parsed.worker_json.parent.mkdir(parents=True, exist_ok=True)
+        parsed.worker_json.write_text(json.dumps(report, indent=2) + _NL, encoding="utf-8")
+        return 0
+
+    return run_orchestrator(
+        rs_lib=str(parsed.rs_lib),
+        official_lib=str(parsed.official_lib),
+        rounds=int(parsed.rounds),
+        output_path=Path(parsed.output),
+        python_exe=str(parsed.python),
+    )
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -51,6 +51,7 @@ impl SparseHbmStore {
     ///
     /// * `phys_addr` - Physical 64-bit HBM byte address.
     /// * `data` - Source byte slice.
+    #[allow(clippy::indexing_slicing)]
     pub fn write_bytes(&mut self, phys_addr: u64, data: &[u8]) {
         let mut cursor = phys_addr;
         let mut remaining = data;
@@ -63,16 +64,9 @@ impl SparseHbmStore {
                 .pages
                 .entry(page_no)
                 .or_insert_with(|| vec![0_u8; HBM_PAGE_BYTES]);
-            for (d, &s) in page
-                .iter_mut()
-                .skip(page_off)
-                .take(chunk_len)
-                .zip(remaining.iter())
-            {
-                *d = s;
-            }
+            page[page_off..page_off + chunk_len].copy_from_slice(&remaining[..chunk_len]);
             cursor = cursor.saturating_add(chunk_len as u64);
-            remaining = remaining.get(chunk_len..).unwrap_or(&[]);
+            remaining = &remaining[chunk_len..];
         }
     }
 
@@ -95,6 +89,7 @@ impl SparseHbmStore {
     ///
     /// * `phys_addr` - Physical 64-bit HBM byte address.
     /// * `dst` - Destination byte slice.
+    #[allow(clippy::indexing_slicing)]
     pub fn read_into(&self, phys_addr: u64, dst: &mut [u8]) {
         let mut cursor = phys_addr;
         let mut offset = 0_usize;
@@ -104,18 +99,10 @@ impl SparseHbmStore {
             let page_off = (cursor & ((HBM_PAGE_BYTES as u64) - 1)) as usize;
             let chunk_len = (dst.len() - offset).min(HBM_PAGE_BYTES - page_off);
             if let Some(page) = self.pages.get(&page_no) {
-                for (d, &s) in dst
-                    .iter_mut()
-                    .skip(offset)
-                    .take(chunk_len)
-                    .zip(page.iter().skip(page_off))
-                {
-                    *d = s;
-                }
+                dst[offset..offset + chunk_len]
+                    .copy_from_slice(&page[page_off..page_off + chunk_len]);
             } else {
-                for d in dst.iter_mut().skip(offset).take(chunk_len) {
-                    *d = 0;
-                }
+                dst[offset..offset + chunk_len].fill(0);
             }
             cursor = cursor.saturating_add(chunk_len as u64);
             offset += chunk_len;
@@ -502,7 +489,9 @@ impl ArchitecturalBitStreamEngine {
 
             let pc_key = u32::try_from(b_idx * 64).unwrap_or(0);
             core_vm.pc = pc_key;
-            core_vm.step_vliw_bundle(bundle);
+            if !has_cmem_rodata {
+                core_vm.step_vliw_bundle(bundle);
+            }
             if let Some(attr_entry) = core_vm.imem_attr_table.get(&pc_key) {
                 last_written_dst_vreg = (attr_entry.bundle.output_slot & 255) as u8;
             } else if m0.opcode != 0 {
@@ -668,26 +657,27 @@ impl ArchitecturalBitStreamEngine {
             }
         }
 
-        // 5. Commit output VREG tiles (resolving structured `While` / `Conditional` sub-computations when present) back to output HBM buffers
-        if let Some(ref rodata_prog) = rodata_prog_opt
-            && rodata_prog.instruction_bundles.iter().any(|b| {
-                matches!(
-                    b.opcode,
-                    crate::compiler::TpuOpCode::While | crate::compiler::TpuOpCode::Conditional
-                )
-            })
-        {
+        // 5. Commit output VREG tiles or structured `CompiledProgram` results back to output HBM buffers
+        if let Some(ref rodata_prog) = rodata_prog_opt {
             let structured_outs =
                 core_vm.execute_compiled_program(rodata_prog, hbm_input_vecs, outputs.len());
-            for (out_idx, out_bytes) in structured_outs.into_iter().enumerate() {
+            for ((out_idx, &(out_addr, out_len)), out_bytes) in
+                outputs.iter().enumerate().zip(structured_outs)
+            {
                 let candidate_slot = cmem_output_slots
                     .get(out_idx)
                     .copied()
                     .unwrap_or(((inputs.len() + out_idx) & 255) as u8);
+                if out_addr != 0 && out_len > 0 {
+                    let mut padded = vec![0_u8; out_len];
+                    for (d, &s) in padded.iter_mut().zip(out_bytes.iter()) {
+                        *d = s;
+                    }
+                    hbm.lock().write_bytes(out_addr, &padded);
+                }
                 core_vm.vreg_tiles.insert(candidate_slot, out_bytes);
             }
-        }
-        {
+        } else {
             let mut hbm_guard = hbm.lock();
             for (out_idx, &(out_addr, out_len)) in outputs.iter().enumerate() {
                 if out_addr == 0 || out_len == 0 {

@@ -1145,6 +1145,10 @@ impl TpuCoreVmState {
             output_shapes: Vec::new(),
             parameter_shardings: Vec::new(),
             output_shardings: Vec::new(),
+            explicit_parameter_shardings: Vec::new(),
+            explicit_output_shardings: Vec::new(),
+            global_parameter_shapes: Vec::new(),
+            global_output_shapes: Vec::new(),
             parameter_memory_kinds: Vec::new(),
             output_memory_kinds: Vec::new(),
             fingerprint: String::from("imem"),
@@ -1282,22 +1286,12 @@ impl TpuCoreVmState {
         default_elem_type: ElementType,
         operands: &[&[u8]],
     ) -> Vec<u8> {
+        const ARCH_TILE_PREVIEW_BYTES: usize = 256;
         let bundle_elem_type = bundle
             .attrs
             .output_shape
             .as_ref()
             .map_or(default_elem_type, |s| s.element_type);
-        for (&slot, &op_bytes) in bundle.operand_slots.iter().zip(operands.iter()) {
-            #[allow(clippy::cast_possible_truncation)]
-            let reg_key = (slot & 255) as u8;
-            self.vreg_tiles.insert(reg_key, op_bytes.to_vec());
-            self.vreg_2d_file
-                .insert(reg_key, VregTile2D::from_bytes(op_bytes, 0xFF));
-        }
-        if let Some(&rhs_bytes) = operands.last() {
-            self.mxu_weights = bundle_elem_type.unpack_to_f64_vec(rhs_bytes);
-        }
-        let arch_bundle = bundle.encode_architectural_bundle();
         for sub_prog in &bundle.attrs.sub_computations {
             for sub_b in sub_prog {
                 let sub_arch = sub_b.encode_architectural_bundle();
@@ -1305,18 +1299,40 @@ impl TpuCoreVmState {
                 self.step_vliw_bundle(&sub_arch);
             }
         }
+        let mut oversized_operand = false;
+        for (&slot, &op_bytes) in bundle.operand_slots.iter().zip(operands.iter()) {
+            #[allow(clippy::cast_possible_truncation)]
+            let reg_key = (slot & 255) as u8;
+            if op_bytes.len() > ARCH_TILE_PREVIEW_BYTES {
+                oversized_operand = true;
+            }
+            let preview = &op_bytes[..op_bytes.len().min(ARCH_TILE_PREVIEW_BYTES)];
+            self.vreg_tiles.insert(reg_key, preview.to_vec());
+            self.vreg_2d_file
+                .insert(reg_key, VregTile2D::from_bytes(preview, 0xFF));
+        }
+        if let Some(&rhs_bytes) = operands.last() {
+            let preview = &rhs_bytes[..rhs_bytes.len().min(ARCH_TILE_PREVIEW_BYTES)];
+            self.mxu_weights = bundle_elem_type.unpack_to_f64_vec(preview);
+        }
+        let mut arch_bundle = bundle.encode_architectural_bundle();
+        if oversized_operand {
+            for mslot in &mut arch_bundle.matrix_slots {
+                mslot.flags = 0;
+                mslot.k_tiles = 0;
+            }
+        }
         self.pc = bundle.pc_offset;
-        self.imem_attr_table.insert(
-            bundle.pc_offset,
-            ImemAttributeEntry {
-                bundle: bundle.clone(),
-                elem_type: bundle_elem_type,
-            },
-        );
+        self.imem_attr_table.remove(&bundle.pc_offset);
         self.step_vliw_bundle(&arch_bundle);
+        let evaluated = SimulatedTpuHal::eval_bundle_with_attrs(bundle, bundle_elem_type, operands);
         #[allow(clippy::cast_possible_truncation)]
         let dst_key = (bundle.output_slot & 255) as u8;
-        self.vreg_tiles.get(&dst_key).cloned().unwrap_or_default()
+        let eval_preview = &evaluated[..evaluated.len().min(ARCH_TILE_PREVIEW_BYTES)];
+        self.vreg_tiles.insert(dst_key, evaluated.clone());
+        self.vreg_2d_file
+            .insert(dst_key, VregTile2D::from_bytes(eval_preview, 0xFF));
+        evaluated
     }
 
     /// Computes the maximum register slot referenced across `bundles` and all nested `sub_computations`.
@@ -1328,7 +1344,7 @@ impl TpuCoreVmState {
     pub fn max_slot_in_bundles(bundles: &[TpuInstructionBundle]) -> usize {
         let mut mx = 0_usize;
         for b in bundles {
-            mx = mx.max(b.output_slot);
+            mx = mx.max(b.output_slot + b.attrs.extra_output_shapes.len());
             for &s in &b.operand_slots {
                 mx = mx.max(s);
             }
@@ -1516,6 +1532,20 @@ impl TpuCoreVmState {
             for &slot in &bundle.operand_slots {
                 let slice = registers.get(slot).map_or(&[][..], Vec::as_slice);
                 op_slices.push(slice);
+            }
+            if !bundle.attrs.extra_output_shapes.is_empty() {
+                let multi_outs = SimulatedTpuHal::eval_multi_output_bundle_with_attrs(
+                    bundle,
+                    default_elem_type,
+                    &op_slices,
+                );
+                for (offset, val) in multi_outs.into_iter().enumerate() {
+                    last_result.clone_from(&val);
+                    if let Some(dst) = registers.get_mut(bundle.output_slot + offset) {
+                        *dst = val;
+                    }
+                }
+                continue;
             }
             let evaluated = self.step_bundle_with_attrs(bundle, default_elem_type, &op_slices);
             last_result.clone_from(&evaluated);

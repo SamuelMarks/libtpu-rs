@@ -534,9 +534,14 @@ fn alloc_memory_layout_handle(rank: usize) -> *mut PJRT_Layouts_MemoryLayout {
 /// * `layout` - Strongly-typed [`MemoryLayout`] descriptor.
 /// * `sublane_tile` - Sublane tile extent (typically `8`).
 /// * `lane_tile` - Lane tile extent (typically `128`).
+#[allow(clippy::indexing_slicing)]
 fn format_hlo_memory_layout(layout: &MemoryLayout, sublane_tile: i64, lane_tile: i64) -> String {
     match layout {
-        MemoryLayout::Tiled { minor_to_major, .. } => {
+        MemoryLayout::Tiled {
+            minor_to_major,
+            tile_dims,
+            tile_dim_sizes,
+        } => {
             let m2m_str = minor_to_major
                 .iter()
                 .map(i64::to_string)
@@ -545,7 +550,25 @@ fn format_hlo_memory_layout(layout: &MemoryLayout, sublane_tile: i64, lane_tile:
             match minor_to_major.len() {
                 0 => String::from("{}"),
                 1 => format!("{{{m2m_str}:T({lane_tile})}}"),
-                _ => format!("{{{m2m_str}:T({sublane_tile},{lane_tile})}}"),
+                _ => {
+                    let mut suffix = String::new();
+                    if tile_dim_sizes.len() >= 2 {
+                        let mut offset = tile_dim_sizes[0];
+                        for &grp_len in &tile_dim_sizes[1..] {
+                            let end = (offset + grp_len).min(tile_dims.len());
+                            let grp_s = tile_dims[offset..end]
+                                .iter()
+                                .map(i64::to_string)
+                                .collect::<Vec<_>>()
+                                .join(",");
+                            suffix.push('(');
+                            suffix.push_str(&grp_s);
+                            suffix.push(')');
+                            offset = end;
+                        }
+                    }
+                    format!("{{{m2m_str}:T({sublane_tile},{lane_tile}){suffix}}}")
+                }
             }
         }
         MemoryLayout::Strides { byte_strides } => {
@@ -655,7 +678,17 @@ pub unsafe extern "C" fn PJRT_Layouts_MemoryLayout_Serialize(
 unsafe fn handle_layouts_get_default_layout(
     args: &mut PJRT_Layouts_PJRT_Client_GetDefaultLayout_Args,
 ) {
-    args.layout = alloc_memory_layout_handle(args.num_dims);
+    let elem_ty = libtpu_core::types::ElementType::from_raw(args.elem_type)
+        .unwrap_or(libtpu_core::types::ElementType::F32);
+    let elem_ty = if elem_ty == libtpu_core::types::ElementType::Invalid {
+        libtpu_core::types::ElementType::F32
+    } else {
+        elem_ty
+    };
+    args.layout = alloc_registered_memory_layout(MemoryLayout::default_tpu_tiled_for_type(
+        args.num_dims,
+        elem_ty,
+    ));
 }
 
 /// Queries default memory layout from a `PJRT_Client` (`PJRT_Layouts_Client_GetDefaultLayout`).
@@ -786,6 +819,9 @@ unsafe fn populate_executable_layouts(
                 }
                 &arena.output_layout_ptrs
             } else {
+                if exec.inner.program.parameter_shapes.is_empty() {
+                    return (0, ptr::null());
+                }
                 if arena.parameter_layout_ptrs.is_empty() {
                     arena.parameter_layout_ptrs =
                         build_layout_handles_for_shapes(&exec.inner.program.parameter_shapes);
