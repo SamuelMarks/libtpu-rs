@@ -784,6 +784,68 @@ impl AlgebraicSimplifierPass {
                 inst.opcode = String::from("multiply");
                 inst.dot_dimension_numbers = None;
                 rewrites = rewrites.saturating_add(1);
+                continue;
+            }
+
+            if inst.opcode == "dot"
+                && let (Some(lhs_id), Some(rhs_id)) = (op0, op1)
+            {
+                let dnums =
+                    inst.dot_dimension_numbers
+                        .clone()
+                        .unwrap_or_else(|| DotDimensionNumbers {
+                            lhs_contracting_dimensions: vec![1],
+                            rhs_contracting_dimensions: vec![0],
+                            lhs_batch_dimensions: Vec::new(),
+                            rhs_batch_dimensions: Vec::new(),
+                        });
+                let batch_empty =
+                    dnums.lhs_batch_dimensions.is_empty() && dnums.rhs_batch_dimensions.is_empty();
+                let lhs_rank2 =
+                    p0.is_some_and(|p| p.shape.as_ref().is_some_and(|s| s.dimensions.len() == 2));
+                let rhs_rank2 =
+                    p1.is_some_and(|p| p.shape.as_ref().is_some_and(|s| s.dimensions.len() == 2));
+                if batch_empty && lhs_rank2 && rhs_rank2 {
+                    if is_hlo_identity_matrix(rhs_id, &inst_snapshot) {
+                        if dnums.lhs_contracting_dimensions == [1] {
+                            alias_map.insert(inst.id, lhs_id);
+                            rewrites = rewrites.saturating_add(1);
+                            continue;
+                        } else if dnums.lhs_contracting_dimensions == [0] {
+                            inst.opcode = String::from("transpose");
+                            inst.operand_ids = vec![lhs_id];
+                            inst.dimensions = vec![1, 0];
+                            inst.dot_dimension_numbers = None;
+                            rewrites = rewrites.saturating_add(1);
+                            continue;
+                        }
+                    } else if is_hlo_identity_matrix(lhs_id, &inst_snapshot) {
+                        if dnums.rhs_contracting_dimensions == [0] {
+                            alias_map.insert(inst.id, rhs_id);
+                            rewrites = rewrites.saturating_add(1);
+                            continue;
+                        } else if dnums.rhs_contracting_dimensions == [1] {
+                            inst.opcode = String::from("transpose");
+                            inst.operand_ids = vec![rhs_id];
+                            inst.dimensions = vec![1, 0];
+                            inst.dot_dimension_numbers = None;
+                            rewrites = rewrites.saturating_add(1);
+                            continue;
+                        }
+                    }
+                }
+            }
+
+            if inst.opcode == "gather"
+                && let Some((vec_x, vec_y)) = op0
+                    .filter(|_| is_hlo_diagonal_gather(inst, &inst_snapshot))
+                    .and_then(|mat_id| match_hlo_outer_product(mat_id, &inst_snapshot))
+            {
+                inst.opcode = String::from("multiply");
+                inst.operand_ids = vec![vec_x, vec_y];
+                inst.gather_dimension_numbers = None;
+                inst.gather_slice_sizes.clear();
+                rewrites = rewrites.saturating_add(1);
             }
         }
 
@@ -792,6 +854,208 @@ impl AlgebraicSimplifierPass {
         }
         rewrites
     }
+}
+
+/// Checks whether instruction `inst_id` in `snapshot` produces a rank-2 `[N, N]` identity matrix
+/// `eye(N)`, either via a compile-time `constant` literal or via `compare(iota(dim=0), iota(dim=1), EQ)`.
+///
+/// # Arguments
+///
+/// * `inst_id` - Candidate instruction ID.
+/// * `snapshot` - Instruction table of the enclosing [`HloComputationProto`].
+fn is_hlo_identity_matrix(inst_id: i64, snapshot: &BTreeMap<i64, HloInstructionProto>) -> bool {
+    let Some(inst) = snapshot.get(&inst_id) else {
+        return false;
+    };
+    let Some(shape) = inst.shape.as_ref() else {
+        return false;
+    };
+    if shape.dimensions.len() != 2 || shape.dimensions.first() != shape.dimensions.get(1) {
+        return false;
+    }
+    let n = usize::try_from(shape.dimensions.first().copied().unwrap_or(0)).unwrap_or(0);
+    if n == 0 {
+        return false;
+    }
+    match inst.opcode.as_str() {
+        "constant" => inst.literal.as_ref().is_some_and(|lit| {
+            if lit.f32s.len() == n * n {
+                lit.f32s.iter().enumerate().all(|(idx, &v)| {
+                    let expected = if idx / n == idx % n { 1.0_f32 } else { 0.0_f32 };
+                    (v - expected).abs() <= 1e-6
+                })
+            } else if lit.s32s.len() == n * n {
+                lit.s32s.iter().enumerate().all(|(idx, &v)| {
+                    let expected = i32::from(idx / n == idx % n);
+                    v == expected
+                })
+            } else {
+                false
+            }
+        }),
+        "convert" | "bitcast-convert" => inst
+            .operand_ids
+            .first()
+            .is_some_and(|&src| is_hlo_identity_matrix(src, snapshot)),
+        "slice" => {
+            let full_slice = inst.slice_dimensions.is_empty()
+                || (inst.slice_dimensions.len() == 2
+                    && inst.slice_dimensions.iter().enumerate().all(|(ax, sd)| {
+                        let dim = shape.dimensions.get(ax).copied().unwrap_or(0);
+                        sd.start == 0 && sd.limit == dim && sd.stride.max(1) == 1
+                    }));
+            full_slice
+                && inst
+                    .operand_ids
+                    .first()
+                    .is_some_and(|&src| is_hlo_identity_matrix(src, snapshot))
+        }
+        "compare" if inst.comparison_direction.is_empty() || inst.comparison_direction == "EQ" => {
+            let lhs_ax = inst
+                .operand_ids
+                .first()
+                .and_then(|&id| match_hlo_iota_axis(id, snapshot));
+            let rhs_ax = inst
+                .operand_ids
+                .get(1)
+                .and_then(|&id| match_hlo_iota_axis(id, snapshot));
+            matches!((lhs_ax, rhs_ax), (Some(0), Some(1)) | (Some(1), Some(0)))
+        }
+        _ => false,
+    }
+}
+
+/// Resolves the `iota_dimension` (`0` or `1`) of an `iota` instruction (peeling `+ 0` or `convert`).
+///
+/// # Arguments
+///
+/// * `inst_id` - Candidate `iota` instruction ID.
+/// * `snapshot` - Instruction table of the enclosing computation.
+fn match_hlo_iota_axis(inst_id: i64, snapshot: &BTreeMap<i64, HloInstructionProto>) -> Option<i64> {
+    let inst = snapshot.get(&inst_id)?;
+    match inst.opcode.as_str() {
+        "iota" => inst.dimensions.first().copied(),
+        "convert" => inst
+            .operand_ids
+            .first()
+            .and_then(|&src| match_hlo_iota_axis(src, snapshot)),
+        "add" => {
+            let [op0, op1] = *inst.operand_ids.as_slice() else {
+                return None;
+            };
+            if snapshot.get(&op1).is_some_and(is_zero_int_or_float_inst) {
+                match_hlo_iota_axis(op0, snapshot)
+            } else if snapshot.get(&op0).is_some_and(is_zero_int_or_float_inst) {
+                match_hlo_iota_axis(op1, snapshot)
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
+/// Checks whether `inst` is a zero `constant` or `broadcast` of zero.
+///
+/// # Arguments
+///
+/// * `inst` - Instruction to inspect.
+fn is_zero_int_or_float_inst(inst: &HloInstructionProto) -> bool {
+    is_scalar_const(inst, 0.0)
+        || (inst.opcode == "constant"
+            && inst
+                .literal
+                .as_ref()
+                .is_some_and(|l| !l.s32s.is_empty() && l.s32s.iter().all(|&x| x == 0)))
+}
+
+/// Matches a rank-2 `outer(x, y)` (`multiply(broadcast(x, [0]), broadcast(y, [1]))`) returning `(x_id, y_id)`.
+///
+/// # Arguments
+///
+/// * `inst_id` - Candidate `multiply` instruction ID.
+/// * `snapshot` - Instruction table of the enclosing computation.
+fn match_hlo_outer_product(
+    inst_id: i64,
+    snapshot: &BTreeMap<i64, HloInstructionProto>,
+) -> Option<(i64, i64)> {
+    let inst = snapshot.get(&inst_id)?;
+    let [op0, op1] = *inst.operand_ids.as_slice() else {
+        return None;
+    };
+    if inst.opcode != "multiply" {
+        return None;
+    }
+    let shape = inst.shape.as_ref()?;
+    let [d0, d1] = *shape.dimensions.as_slice() else {
+        return None;
+    };
+    if d0 != d1 {
+        return None;
+    }
+    let b0 = match_hlo_1d_to_2d_broadcast(op0, snapshot)?;
+    let b1 = match_hlo_1d_to_2d_broadcast(op1, snapshot)?;
+    match (b0, b1) {
+        ((x_id, 0), (y_id, 1)) | ((y_id, 1), (x_id, 0)) => Some((x_id, y_id)),
+        _ => None,
+    }
+}
+
+/// Peels 1-or-2-step `broadcast` from a 1D `[N]` vector to `[N, N]` along axis `0` or `1`.
+///
+/// # Arguments
+///
+/// * `inst_id` - Candidate `broadcast` instruction ID.
+/// * `snapshot` - Instruction table of the enclosing computation.
+fn match_hlo_1d_to_2d_broadcast(
+    inst_id: i64,
+    snapshot: &BTreeMap<i64, HloInstructionProto>,
+) -> Option<(i64, i64)> {
+    let inst = snapshot.get(&inst_id)?;
+    if inst.opcode != "broadcast" {
+        return None;
+    }
+    let src_id = inst.operand_ids.first().copied()?;
+    if let [ax] = *inst.dimensions.as_slice() {
+        return Some((src_id, ax));
+    }
+    if inst.dimensions == [0, 1] {
+        let inner = snapshot.get(&src_id)?;
+        if let ("broadcast", [orig], [ax]) = (
+            inner.opcode.as_str(),
+            inner.operand_ids.as_slice(),
+            inner.dimensions.as_slice(),
+        ) {
+            return Some((*orig, *ax));
+        }
+    }
+    None
+}
+
+/// Checks whether a `gather` instruction extracts the `[0..N]` main diagonal `[i, i]` of a 2D matrix.
+///
+/// # Arguments
+///
+/// * `inst` - `gather` [`HloInstructionProto`] to inspect.
+/// * `snapshot` - Instruction table of the enclosing computation.
+fn is_hlo_diagonal_gather(
+    inst: &HloInstructionProto,
+    snapshot: &BTreeMap<i64, HloInstructionProto>,
+) -> bool {
+    let [_, idx_id, ..] = *inst.operand_ids.as_slice() else {
+        return false;
+    };
+    let slice_1x1 = inst.gather_slice_sizes.is_empty() || inst.gather_slice_sizes == [1, 1];
+    if inst.opcode != "gather" || !slice_1x1 {
+        return false;
+    }
+    let Some(idx_inst) = snapshot.get(&idx_id) else {
+        return false;
+    };
+    idx_inst.opcode == "concatenate"
+        && idx_inst.dimensions == [1]
+        && idx_inst.operand_ids.len() == 2
+        && idx_inst.operand_ids.first() == idx_inst.operand_ids.get(1)
 }
 
 /// Evaluates pure unary and binary operations on compile-time `constant` `LiteralProto`s (`ConstantFoldingPass`).
@@ -989,6 +1253,20 @@ impl BroadcastSimplifierPass {
             let mut aliases = BTreeMap::new();
             for inst in &mut comp.instructions {
                 rewrite_operands(inst, &aliases);
+                if matches!(inst.opcode.as_str(), "slice" | "reshape")
+                    && let Some(op0) = inst.operand_ids.first().copied()
+                    && let Some(prod) = snap.get(&op0)
+                    && prod.opcode == "broadcast"
+                    && prod.dimensions.is_empty()
+                    && let Some(&scalar_src) = prod.operand_ids.first()
+                {
+                    inst.opcode = String::from("broadcast");
+                    inst.operand_ids = vec![scalar_src];
+                    inst.dimensions.clear();
+                    inst.slice_dimensions.clear();
+                    count = count.saturating_add(1);
+                    continue;
+                }
                 if inst.opcode != "broadcast" {
                     continue;
                 }
@@ -1542,10 +1820,14 @@ struct HloCseKey {
     element_type: i32,
     /// Output tensor dimensions.
     shape_dims: Vec<i64>,
-    /// Operand instruction IDs.
+    /// Operand instruction IDs (sorted for commutative binary operations).
     operand_ids: Vec<i64>,
-    /// Dimension attribute list (`transpose`, `broadcast`, `reduce`, etc.).
+    /// Dimension attribute list (`transpose`, `broadcast`, `reduce`, `iota`, etc.).
     dimensions: Vec<i64>,
+    /// Comparison direction (`"EQ"`, `"LT"`, etc.) when `opcode == "compare"`.
+    comparison_direction: String,
+    /// Slice `[start, limit, stride]` triples when `opcode == "slice"`.
+    slice_bounds: Vec<i64>,
     /// Tuple extraction index.
     tuple_index: i64,
     /// Encoded constant literal bits (`f32::to_bits` and `s32` values).
@@ -1600,12 +1882,28 @@ fn build_cse_key(inst: &HloInstructionProto) -> HloCseKey {
         #[allow(clippy::cast_sign_loss)]
         literal_bits.extend(lit.s32s.iter().map(|&v| v as u32));
     }
+    let mut operand_ids = inst.operand_ids.clone();
+    let is_commutative = matches!(
+        inst.opcode.as_str(),
+        "add" | "multiply" | "maximum" | "minimum" | "and" | "or" | "xor"
+    ) || (inst.opcode == "compare"
+        && matches!(inst.comparison_direction.as_str(), "EQ" | "NE"));
+    if is_commutative && operand_ids.len() == 2 {
+        operand_ids.sort_unstable();
+    }
+    let slice_bounds: Vec<i64> = inst
+        .slice_dimensions
+        .iter()
+        .flat_map(|sd| [sd.start, sd.limit, sd.stride])
+        .collect();
     HloCseKey {
         opcode: inst.opcode.clone(),
         element_type,
         shape_dims,
-        operand_ids: inst.operand_ids.clone(),
+        operand_ids,
         dimensions: inst.dimensions.clone(),
+        comparison_direction: inst.comparison_direction.clone(),
+        slice_bounds,
         tuple_index: inst.tuple_index,
         literal_bits,
     }
@@ -1809,17 +2107,22 @@ impl AsyncCollectiveFusionPass {
 pub struct LatencyHidingScheduleReport {
     /// Number of independent MXU/VPU compute ops scheduled inside asynchronous `[start, done]` windows.
     pub overlapped_compute_ops: usize,
-    /// Total collective transfer bytes overlapped with independent compute.
+    /// Number of systolic `MXU` contractions (`dot` / `convolution`) scheduled inside asynchronous `[start, done]` windows.
+    pub overlapped_mxu_contractions: usize,
+    /// Total collective transfer bytes (`all-reduce` / `all-gather` / `reduce-scatter`) overlapped with independent compute.
     pub hidden_collective_bytes: u64,
+    /// Total HBM <-> VMEM `copy-start`/`copy-done` double-buffered DMA prefetch bytes overlapped with `MXU` compute.
+    pub hidden_vmem_dma_bytes: u64,
 }
 
-/// Schedules asynchronous `*-start` collectives early and `*-done` completions late around
-/// independent MXU/VPU compute regions (`LatencyHidingSchedulerPass`).
+/// Schedules asynchronous `*-start` collectives and `copy-start` HBM<->VMEM transfers early and
+/// `*-done` completions late around independent `MXU0..3` / VPU compute regions (`LatencyHidingSchedulerPass`).
 #[derive(Debug, Clone, Copy, Default)]
 pub struct LatencyHidingSchedulerPass;
 
 impl LatencyHidingSchedulerPass {
-    /// Computes a latency-hiding instruction order and populates `module.schedule`.
+    /// Computes a latency-hiding instruction order across all computations (including multi-tile
+    /// `while` loop bodies) and populates `module.schedule`.
     ///
     /// # Arguments
     ///
@@ -1833,9 +2136,15 @@ impl LatencyHidingSchedulerPass {
             report.overlapped_compute_ops = report
                 .overlapped_compute_ops
                 .saturating_add(comp_rep.overlapped_compute_ops);
+            report.overlapped_mxu_contractions = report
+                .overlapped_mxu_contractions
+                .saturating_add(comp_rep.overlapped_mxu_contractions);
             report.hidden_collective_bytes = report
                 .hidden_collective_bytes
                 .saturating_add(comp_rep.hidden_collective_bytes);
+            report.hidden_vmem_dma_bytes = report
+                .hidden_vmem_dma_bytes
+                .saturating_add(comp_rep.hidden_vmem_dma_bytes);
             sequences.insert(
                 comp.id,
                 HloInstructionSequenceProto {
@@ -1904,10 +2213,13 @@ fn schedule_computation_latency_hiding(
             0
         } else if is_async_start_opcode(&inst.opcode) {
             1
-        } else if is_async_done_opcode(&inst.opcode) {
-            3
-        } else {
+        } else if matches!(inst.opcode.as_str(), "dot" | "convolution" | "fusion") {
+            // Prioritize independent MXU0..3 contractions ahead of vector ops and `*-done` barriers
             2
+        } else if is_async_done_opcode(&inst.opcode) {
+            4
+        } else {
+            3
         }
     };
 
@@ -1962,20 +2274,31 @@ fn measure_async_overlap_windows(
             })
             .flatten();
         if let Some(start_pos) = start_pos_opt {
-            let between = instructions
-                .get((start_pos + 1)..done_pos)
-                .unwrap_or(&[])
-                .iter()
-                .filter(|mid| {
-                    !is_async_start_opcode(&mid.opcode) && !is_async_done_opcode(&mid.opcode)
-                })
-                .count();
+            let window_slice = instructions.get((start_pos + 1)..done_pos).unwrap_or(&[]);
+            let mut between = 0_usize;
+            let mut mxu_between = 0_usize;
+            for mid in window_slice {
+                if !is_async_start_opcode(&mid.opcode) && !is_async_done_opcode(&mid.opcode) {
+                    between = between.saturating_add(1);
+                    if matches!(mid.opcode.as_str(), "dot" | "convolution") {
+                        mxu_between = mxu_between.saturating_add(1);
+                    }
+                }
+            }
             if between > 0 {
                 report.overlapped_compute_ops =
                     report.overlapped_compute_ops.saturating_add(between);
+                report.overlapped_mxu_contractions = report
+                    .overlapped_mxu_contractions
+                    .saturating_add(mxu_between);
                 let bytes = inst.shape.as_ref().map_or(0, estimate_shape_bytes);
-                report.hidden_collective_bytes =
-                    report.hidden_collective_bytes.saturating_add(bytes);
+                if inst.opcode == "copy-done" {
+                    report.hidden_vmem_dma_bytes =
+                        report.hidden_vmem_dma_bytes.saturating_add(bytes);
+                } else {
+                    report.hidden_collective_bytes =
+                        report.hidden_collective_bytes.saturating_add(bytes);
+                }
             }
         }
     }
@@ -2252,4 +2575,1078 @@ fn has_instruction_side_effects(inst: &HloInstructionProto) -> bool {
             | "copy-done"
     );
     side_effecting_op || (inst.opcode == "custom-call" && inst.custom_call_has_side_effect)
+}
+
+#[cfg(test)]
+#[allow(clippy::too_many_lines)]
+#[cfg_attr(coverage_nightly, coverage(off))]
+mod tests {
+    //! Unit tests covering HLO identity matrix contractions, diagonal outer-product gathers,
+    //! broadcast simplification edge cases, and commutative/slice CSE fingerprinting.
+
+    use super::*;
+    use crate::proto::HloSliceDimensionsProto as SliceDimensions;
+
+    /// Helper creating an `F32` [`ShapeProto`] with `dims`.
+    fn f32_shape(dims: &[i64]) -> ShapeProto {
+        make_tensor_shape(PrimitiveType::F32 as i32, dims.to_vec())
+    }
+
+    /// Helper creating an `S32` [`ShapeProto`] with `dims`.
+    fn s32_shape(dims: &[i64]) -> ShapeProto {
+        make_tensor_shape(PrimitiveType::S32 as i32, dims.to_vec())
+    }
+
+    #[test]
+    fn test_hlo_identity_matrix_and_iota_helpers_all_branches() {
+        let mut snap: BTreeMap<i64, HloInstructionProto> = BTreeMap::new();
+        // Missing ID -> false
+        assert!(!is_hlo_identity_matrix(999, &snap));
+
+        // Missing shape -> false
+        snap.insert(
+            1,
+            HloInstructionProto {
+                id: 1,
+                opcode: String::from("constant"),
+                shape: None,
+                ..HloInstructionProto::default()
+            },
+        );
+        assert!(!is_hlo_identity_matrix(1, &snap));
+
+        // Rank != 2 and non-square [2, 3] and [0, 0] -> false
+        snap.insert(
+            2,
+            HloInstructionProto {
+                id: 2,
+                opcode: String::from("constant"),
+                shape: Some(f32_shape(&[4])),
+                ..HloInstructionProto::default()
+            },
+        );
+        snap.insert(
+            3,
+            HloInstructionProto {
+                id: 3,
+                opcode: String::from("constant"),
+                shape: Some(f32_shape(&[2, 3])),
+                ..HloInstructionProto::default()
+            },
+        );
+        snap.insert(
+            4,
+            HloInstructionProto {
+                id: 4,
+                opcode: String::from("constant"),
+                shape: Some(f32_shape(&[0, 0])),
+                ..HloInstructionProto::default()
+            },
+        );
+        assert!(!is_hlo_identity_matrix(2, &snap));
+        assert!(!is_hlo_identity_matrix(3, &snap));
+        assert!(!is_hlo_identity_matrix(4, &snap));
+
+        // s32 identity [2, 2], s32 non-identity, wrong-size literal, and non-identity f32
+        snap.insert(
+            5,
+            HloInstructionProto {
+                id: 5,
+                opcode: String::from("constant"),
+                shape: Some(s32_shape(&[2, 2])),
+                literal: Some(LiteralProto {
+                    s32s: vec![1, 0, 0, 1],
+                    ..LiteralProto::default()
+                }),
+                ..HloInstructionProto::default()
+            },
+        );
+        snap.insert(
+            6,
+            HloInstructionProto {
+                id: 6,
+                opcode: String::from("constant"),
+                shape: Some(s32_shape(&[2, 2])),
+                literal: Some(LiteralProto {
+                    s32s: vec![1, 2, 0, 1],
+                    ..LiteralProto::default()
+                }),
+                ..HloInstructionProto::default()
+            },
+        );
+        snap.insert(
+            7,
+            HloInstructionProto {
+                id: 7,
+                opcode: String::from("constant"),
+                shape: Some(f32_shape(&[2, 2])),
+                literal: Some(LiteralProto {
+                    f32s: vec![1.0],
+                    ..LiteralProto::default()
+                }),
+                ..HloInstructionProto::default()
+            },
+        );
+        snap.insert(
+            8,
+            HloInstructionProto {
+                id: 8,
+                opcode: String::from("constant"),
+                shape: Some(f32_shape(&[2, 2])),
+                literal: Some(LiteralProto {
+                    f32s: vec![1.0, 0.5, 0.0, 1.0],
+                    ..LiteralProto::default()
+                }),
+                ..HloInstructionProto::default()
+            },
+        );
+        snap.insert(
+            80,
+            HloInstructionProto {
+                id: 80,
+                opcode: String::from("constant"),
+                shape: Some(f32_shape(&[2, 2])),
+                literal: None,
+                ..HloInstructionProto::default()
+            },
+        );
+        assert!(is_hlo_identity_matrix(5, &snap));
+        assert!(!is_hlo_identity_matrix(6, &snap));
+        assert!(!is_hlo_identity_matrix(7, &snap));
+        assert!(!is_hlo_identity_matrix(8, &snap));
+        assert!(!is_hlo_identity_matrix(80, &snap));
+
+        // convert & bitcast-convert wrapping valid vs invalid
+        snap.insert(
+            9,
+            HloInstructionProto {
+                id: 9,
+                opcode: String::from("convert"),
+                shape: Some(f32_shape(&[2, 2])),
+                operand_ids: vec![5],
+                ..HloInstructionProto::default()
+            },
+        );
+        snap.insert(
+            10,
+            HloInstructionProto {
+                id: 10,
+                opcode: String::from("bitcast-convert"),
+                shape: Some(f32_shape(&[2, 2])),
+                operand_ids: Vec::new(),
+                ..HloInstructionProto::default()
+            },
+        );
+        assert!(is_hlo_identity_matrix(9, &snap));
+        assert!(!is_hlo_identity_matrix(10, &snap));
+
+        // slice: empty slice_dimensions, len == 1, len == 2 (valid, start != 0, limit != dim, stride != 1)
+        snap.insert(
+            11,
+            HloInstructionProto {
+                id: 11,
+                opcode: String::from("slice"),
+                shape: Some(f32_shape(&[2, 2])),
+                operand_ids: vec![9],
+                slice_dimensions: Vec::new(),
+                ..HloInstructionProto::default()
+            },
+        );
+        snap.insert(
+            12,
+            HloInstructionProto {
+                id: 12,
+                opcode: String::from("slice"),
+                shape: Some(f32_shape(&[2, 2])),
+                operand_ids: vec![9],
+                slice_dimensions: vec![SliceDimensions {
+                    start: 0,
+                    limit: 2,
+                    stride: 1,
+                }],
+                ..HloInstructionProto::default()
+            },
+        );
+        snap.insert(
+            13,
+            HloInstructionProto {
+                id: 13,
+                opcode: String::from("slice"),
+                shape: Some(f32_shape(&[2, 2])),
+                operand_ids: vec![9],
+                slice_dimensions: vec![
+                    SliceDimensions {
+                        start: 0,
+                        limit: 2,
+                        stride: 1,
+                    },
+                    SliceDimensions {
+                        start: 0,
+                        limit: 2,
+                        stride: 1,
+                    },
+                ],
+                ..HloInstructionProto::default()
+            },
+        );
+        snap.insert(
+            14,
+            HloInstructionProto {
+                id: 14,
+                opcode: String::from("slice"),
+                shape: Some(f32_shape(&[2, 2])),
+                operand_ids: vec![9],
+                slice_dimensions: vec![
+                    SliceDimensions {
+                        start: 1,
+                        limit: 2,
+                        stride: 1,
+                    },
+                    SliceDimensions {
+                        start: 0,
+                        limit: 2,
+                        stride: 1,
+                    },
+                ],
+                ..HloInstructionProto::default()
+            },
+        );
+        snap.insert(
+            15,
+            HloInstructionProto {
+                id: 15,
+                opcode: String::from("slice"),
+                shape: Some(f32_shape(&[2, 2])),
+                operand_ids: vec![9],
+                slice_dimensions: vec![
+                    SliceDimensions {
+                        start: 0,
+                        limit: 1,
+                        stride: 1,
+                    },
+                    SliceDimensions {
+                        start: 0,
+                        limit: 2,
+                        stride: 1,
+                    },
+                ],
+                ..HloInstructionProto::default()
+            },
+        );
+        snap.insert(
+            16,
+            HloInstructionProto {
+                id: 16,
+                opcode: String::from("slice"),
+                shape: Some(f32_shape(&[2, 2])),
+                operand_ids: vec![9],
+                slice_dimensions: vec![
+                    SliceDimensions {
+                        start: 0,
+                        limit: 2,
+                        stride: 2,
+                    },
+                    SliceDimensions {
+                        start: 0,
+                        limit: 2,
+                        stride: 1,
+                    },
+                ],
+                ..HloInstructionProto::default()
+            },
+        );
+        assert!(is_hlo_identity_matrix(11, &snap));
+        assert!(!is_hlo_identity_matrix(12, &snap));
+        assert!(is_hlo_identity_matrix(13, &snap));
+        assert!(!is_hlo_identity_matrix(14, &snap));
+        assert!(!is_hlo_identity_matrix(15, &snap));
+        assert!(!is_hlo_identity_matrix(16, &snap));
+
+        // iota + convert + add(0) + compare("", "EQ", "NE")
+        snap.insert(
+            20,
+            HloInstructionProto {
+                id: 20,
+                opcode: String::from("iota"),
+                shape: Some(s32_shape(&[2, 2])),
+                dimensions: vec![0],
+                ..HloInstructionProto::default()
+            },
+        );
+        snap.insert(
+            21,
+            HloInstructionProto {
+                id: 21,
+                opcode: String::from("iota"),
+                shape: Some(s32_shape(&[2, 2])),
+                dimensions: vec![1],
+                ..HloInstructionProto::default()
+            },
+        );
+        snap.insert(
+            22,
+            HloInstructionProto {
+                id: 22,
+                opcode: String::from("constant"),
+                shape: Some(s32_shape(&[2, 2])),
+                literal: Some(LiteralProto {
+                    s32s: vec![0, 0, 0, 0],
+                    ..LiteralProto::default()
+                }),
+                ..HloInstructionProto::default()
+            },
+        );
+        snap.insert(
+            23,
+            HloInstructionProto {
+                id: 23,
+                opcode: String::from("constant"),
+                shape: Some(f32_shape(&[])),
+                literal: Some(LiteralProto {
+                    f32s: vec![0.0],
+                    ..LiteralProto::default()
+                }),
+                ..HloInstructionProto::default()
+            },
+        );
+        snap.insert(
+            24,
+            HloInstructionProto {
+                id: 24,
+                opcode: String::from("constant"),
+                shape: Some(s32_shape(&[])),
+                literal: Some(LiteralProto {
+                    s32s: Vec::new(),
+                    ..LiteralProto::default()
+                }),
+                ..HloInstructionProto::default()
+            },
+        );
+        snap.insert(
+            25,
+            HloInstructionProto {
+                id: 25,
+                opcode: String::from("convert"),
+                shape: Some(f32_shape(&[2, 2])),
+                operand_ids: vec![20],
+                ..HloInstructionProto::default()
+            },
+        );
+        snap.insert(
+            26,
+            HloInstructionProto {
+                id: 26,
+                opcode: String::from("add"),
+                shape: Some(f32_shape(&[2, 2])),
+                operand_ids: vec![25, 23],
+                ..HloInstructionProto::default()
+            },
+        );
+        snap.insert(
+            27,
+            HloInstructionProto {
+                id: 27,
+                opcode: String::from("add"),
+                shape: Some(s32_shape(&[2, 2])),
+                operand_ids: vec![22, 21],
+                ..HloInstructionProto::default()
+            },
+        );
+        snap.insert(
+            28,
+            HloInstructionProto {
+                id: 28,
+                opcode: String::from("add"),
+                shape: Some(s32_shape(&[2, 2])),
+                operand_ids: vec![6, 24],
+                ..HloInstructionProto::default()
+            },
+        );
+        snap.insert(
+            29,
+            HloInstructionProto {
+                id: 29,
+                opcode: String::from("add"),
+                shape: Some(s32_shape(&[2, 2])),
+                operand_ids: vec![20],
+                ..HloInstructionProto::default()
+            },
+        );
+        assert_eq!(match_hlo_iota_axis(999, &snap), None);
+        assert_eq!(match_hlo_iota_axis(26, &snap), Some(0));
+        assert_eq!(match_hlo_iota_axis(27, &snap), Some(1));
+        assert_eq!(match_hlo_iota_axis(28, &snap), None);
+        assert_eq!(match_hlo_iota_axis(29, &snap), None);
+        assert_eq!(match_hlo_iota_axis(5, &snap), None);
+
+        // compare: empty direction (ax0=0, ax1=1), "EQ" (ax0=1, ax1=0), "EQ" same axis, "NE", and other op
+        snap.insert(
+            30,
+            HloInstructionProto {
+                id: 30,
+                opcode: String::from("compare"),
+                shape: Some(f32_shape(&[2, 2])),
+                operand_ids: vec![26, 27],
+                comparison_direction: String::new(),
+                ..HloInstructionProto::default()
+            },
+        );
+        snap.insert(
+            31,
+            HloInstructionProto {
+                id: 31,
+                opcode: String::from("compare"),
+                shape: Some(f32_shape(&[2, 2])),
+                operand_ids: vec![27, 26],
+                comparison_direction: String::from("EQ"),
+                ..HloInstructionProto::default()
+            },
+        );
+        snap.insert(
+            32,
+            HloInstructionProto {
+                id: 32,
+                opcode: String::from("compare"),
+                shape: Some(f32_shape(&[2, 2])),
+                operand_ids: vec![26, 26],
+                comparison_direction: String::from("EQ"),
+                ..HloInstructionProto::default()
+            },
+        );
+        snap.insert(
+            33,
+            HloInstructionProto {
+                id: 33,
+                opcode: String::from("compare"),
+                shape: Some(f32_shape(&[2, 2])),
+                operand_ids: vec![26, 27],
+                comparison_direction: String::from("NE"),
+                ..HloInstructionProto::default()
+            },
+        );
+        assert!(is_hlo_identity_matrix(30, &snap));
+        assert!(is_hlo_identity_matrix(31, &snap));
+        assert!(!is_hlo_identity_matrix(32, &snap));
+        assert!(!is_hlo_identity_matrix(33, &snap));
+    }
+
+    #[test]
+    fn test_algebraic_simplifier_eye_dots_outer_gather_and_cse_bcast_edges() {
+        let mut snap: BTreeMap<i64, HloInstructionProto> = BTreeMap::new();
+        // Exercise `match_hlo_1d_to_2d_broadcast`, `match_hlo_outer_product`, and `is_hlo_diagonal_gather` edge cases
+        snap.insert(
+            1,
+            HloInstructionProto {
+                id: 1,
+                opcode: String::from("parameter"),
+                shape: Some(f32_shape(&[2])),
+                ..HloInstructionProto::default()
+            },
+        );
+        snap.insert(
+            2,
+            HloInstructionProto {
+                id: 2,
+                opcode: String::from("parameter"),
+                shape: Some(f32_shape(&[2])),
+                ..HloInstructionProto::default()
+            },
+        );
+        snap.insert(
+            3,
+            HloInstructionProto {
+                id: 3,
+                opcode: String::from("broadcast"),
+                shape: Some(f32_shape(&[2, 1])),
+                operand_ids: vec![1],
+                dimensions: vec![0],
+                ..HloInstructionProto::default()
+            },
+        );
+        snap.insert(
+            4,
+            HloInstructionProto {
+                id: 4,
+                opcode: String::from("broadcast"),
+                shape: Some(f32_shape(&[2, 2])),
+                operand_ids: vec![3],
+                dimensions: vec![0, 1],
+                ..HloInstructionProto::default()
+            },
+        );
+        snap.insert(
+            5,
+            HloInstructionProto {
+                id: 5,
+                opcode: String::from("broadcast"),
+                shape: Some(f32_shape(&[2, 2])),
+                operand_ids: vec![2],
+                dimensions: vec![1],
+                ..HloInstructionProto::default()
+            },
+        );
+        snap.insert(
+            6,
+            HloInstructionProto {
+                id: 6,
+                opcode: String::from("broadcast"),
+                shape: Some(f32_shape(&[2, 2])),
+                operand_ids: vec![1],
+                dimensions: vec![1, 0],
+                ..HloInstructionProto::default()
+            },
+        );
+        snap.insert(
+            7,
+            HloInstructionProto {
+                id: 7,
+                opcode: String::from("broadcast"),
+                shape: Some(f32_shape(&[2, 2])),
+                operand_ids: vec![1],
+                dimensions: vec![0, 1],
+                ..HloInstructionProto::default()
+            },
+        );
+        snap.insert(
+            8,
+            HloInstructionProto {
+                id: 8,
+                opcode: String::from("broadcast"),
+                shape: Some(f32_shape(&[2, 2])),
+                operand_ids: vec![4],
+                dimensions: vec![0, 1],
+                ..HloInstructionProto::default()
+            },
+        );
+        assert_eq!(match_hlo_1d_to_2d_broadcast(999, &snap), None);
+        assert_eq!(match_hlo_1d_to_2d_broadcast(1, &snap), None);
+        assert_eq!(match_hlo_1d_to_2d_broadcast(4, &snap), Some((1, 0)));
+        assert_eq!(match_hlo_1d_to_2d_broadcast(5, &snap), Some((2, 1)));
+        assert_eq!(match_hlo_1d_to_2d_broadcast(6, &snap), None);
+        assert_eq!(match_hlo_1d_to_2d_broadcast(7, &snap), None);
+        assert_eq!(match_hlo_1d_to_2d_broadcast(8, &snap), None);
+
+        // Outer products (both `(0, 1)`, `(1, 0)`, `(0, 0)`, wrong op, wrong arity, wrong shape)
+        snap.insert(
+            10,
+            HloInstructionProto {
+                id: 10,
+                opcode: String::from("multiply"),
+                shape: Some(f32_shape(&[2, 2])),
+                operand_ids: vec![4, 5],
+                ..HloInstructionProto::default()
+            },
+        );
+        snap.insert(
+            11,
+            HloInstructionProto {
+                id: 11,
+                opcode: String::from("multiply"),
+                shape: Some(f32_shape(&[2, 2])),
+                operand_ids: vec![5, 4],
+                ..HloInstructionProto::default()
+            },
+        );
+        snap.insert(
+            12,
+            HloInstructionProto {
+                id: 12,
+                opcode: String::from("multiply"),
+                shape: Some(f32_shape(&[2, 2])),
+                operand_ids: vec![4, 4],
+                ..HloInstructionProto::default()
+            },
+        );
+        snap.insert(
+            13,
+            HloInstructionProto {
+                id: 13,
+                opcode: String::from("add"),
+                shape: Some(f32_shape(&[2, 2])),
+                operand_ids: vec![4, 5],
+                ..HloInstructionProto::default()
+            },
+        );
+        snap.insert(
+            14,
+            HloInstructionProto {
+                id: 14,
+                opcode: String::from("multiply"),
+                shape: Some(f32_shape(&[2, 3])),
+                operand_ids: vec![4, 5],
+                ..HloInstructionProto::default()
+            },
+        );
+        snap.insert(
+            15,
+            HloInstructionProto {
+                id: 15,
+                opcode: String::from("multiply"),
+                shape: Some(f32_shape(&[4])),
+                operand_ids: vec![4, 5],
+                ..HloInstructionProto::default()
+            },
+        );
+        snap.insert(
+            16,
+            HloInstructionProto {
+                id: 16,
+                opcode: String::from("multiply"),
+                shape: Some(f32_shape(&[2, 2])),
+                operand_ids: vec![4],
+                ..HloInstructionProto::default()
+            },
+        );
+        assert_eq!(match_hlo_outer_product(999, &snap), None);
+        assert_eq!(match_hlo_outer_product(10, &snap), Some((1, 2)));
+        assert_eq!(match_hlo_outer_product(11, &snap), Some((1, 2)));
+        assert_eq!(match_hlo_outer_product(12, &snap), None);
+        assert_eq!(match_hlo_outer_product(13, &snap), None);
+        assert_eq!(match_hlo_outer_product(14, &snap), None);
+        assert_eq!(match_hlo_outer_product(15, &snap), None);
+        assert_eq!(match_hlo_outer_product(16, &snap), None);
+
+        // Diagonal gather matcher branches
+        snap.insert(
+            20,
+            HloInstructionProto {
+                id: 20,
+                opcode: String::from("concatenate"),
+                dimensions: vec![1],
+                operand_ids: vec![3, 3],
+                ..HloInstructionProto::default()
+            },
+        );
+        snap.insert(
+            21,
+            HloInstructionProto {
+                id: 21,
+                opcode: String::from("concatenate"),
+                dimensions: vec![0],
+                operand_ids: vec![3, 3],
+                ..HloInstructionProto::default()
+            },
+        );
+        snap.insert(
+            22,
+            HloInstructionProto {
+                id: 22,
+                opcode: String::from("concatenate"),
+                dimensions: vec![1],
+                operand_ids: vec![3, 4],
+                ..HloInstructionProto::default()
+            },
+        );
+        snap.insert(
+            23,
+            HloInstructionProto {
+                id: 23,
+                opcode: String::from("concatenate"),
+                dimensions: vec![1],
+                operand_ids: vec![3],
+                ..HloInstructionProto::default()
+            },
+        );
+        for (ok, g_inst) in vec![
+            (
+                false,
+                HloInstructionProto {
+                    opcode: String::from("gather"),
+                    operand_ids: vec![10],
+                    ..HloInstructionProto::default()
+                },
+            ),
+            (
+                false,
+                HloInstructionProto {
+                    opcode: String::from("add"),
+                    operand_ids: vec![10, 20],
+                    ..HloInstructionProto::default()
+                },
+            ),
+            (
+                false,
+                HloInstructionProto {
+                    opcode: String::from("gather"),
+                    operand_ids: vec![10, 20],
+                    gather_slice_sizes: vec![1, 2],
+                    ..HloInstructionProto::default()
+                },
+            ),
+            (
+                false,
+                HloInstructionProto {
+                    opcode: String::from("gather"),
+                    operand_ids: vec![10, 999],
+                    gather_slice_sizes: vec![1, 1],
+                    ..HloInstructionProto::default()
+                },
+            ),
+            (
+                false,
+                HloInstructionProto {
+                    opcode: String::from("gather"),
+                    operand_ids: vec![10, 1],
+                    ..HloInstructionProto::default()
+                },
+            ),
+            (
+                false,
+                HloInstructionProto {
+                    opcode: String::from("gather"),
+                    operand_ids: vec![10, 21],
+                    ..HloInstructionProto::default()
+                },
+            ),
+            (
+                false,
+                HloInstructionProto {
+                    opcode: String::from("gather"),
+                    operand_ids: vec![10, 22],
+                    ..HloInstructionProto::default()
+                },
+            ),
+            (
+                false,
+                HloInstructionProto {
+                    opcode: String::from("gather"),
+                    operand_ids: vec![10, 23],
+                    ..HloInstructionProto::default()
+                },
+            ),
+            (
+                true,
+                HloInstructionProto {
+                    opcode: String::from("gather"),
+                    operand_ids: vec![10, 20],
+                    gather_slice_sizes: vec![1, 1],
+                    ..HloInstructionProto::default()
+                },
+            ),
+        ] {
+            assert_eq!(is_hlo_diagonal_gather(&g_inst, &snap), ok);
+        }
+
+        // End-to-end AlgebraicSimplifierPass, BroadcastSimplifierPass, and HloCsePass coverage
+        let eye2_lit = LiteralProto {
+            f32s: vec![1.0, 0.0, 0.0, 1.0],
+            ..LiteralProto::default()
+        };
+        let mut module = HloModuleProto {
+            entry_computation_id: 1,
+            computations: vec![HloComputationProto {
+                id: 1,
+                root_id: 120,
+                instructions: vec![
+                    HloInstructionProto {
+                        id: 1,
+                        opcode: String::from("parameter"),
+                        shape: Some(f32_shape(&[2, 2])),
+                        ..HloInstructionProto::default()
+                    },
+                    HloInstructionProto {
+                        id: 2,
+                        opcode: String::from("constant"),
+                        shape: Some(f32_shape(&[2, 2])),
+                        literal: Some(eye2_lit),
+                        ..HloInstructionProto::default()
+                    },
+                    HloInstructionProto {
+                        id: 3,
+                        opcode: String::from("parameter"),
+                        shape: Some(f32_shape(&[2])),
+                        ..HloInstructionProto::default()
+                    },
+                    HloInstructionProto {
+                        id: 4,
+                        opcode: String::from("parameter"),
+                        shape: Some(f32_shape(&[2])),
+                        ..HloInstructionProto::default()
+                    },
+                    HloInstructionProto {
+                        id: 5,
+                        opcode: String::from("parameter"),
+                        shape: Some(f32_shape(&[1, 2, 2])),
+                        ..HloInstructionProto::default()
+                    },
+                    // dot(x^T, eye) -> transpose
+                    HloInstructionProto {
+                        id: 10,
+                        opcode: String::from("dot"),
+                        shape: Some(f32_shape(&[2, 2])),
+                        operand_ids: vec![1, 2],
+                        dot_dimension_numbers: Some(DotDimensionNumbers {
+                            lhs_contracting_dimensions: vec![0],
+                            rhs_contracting_dimensions: vec![0],
+                            ..DotDimensionNumbers::default()
+                        }),
+                        ..HloInstructionProto::default()
+                    },
+                    // dot(x, eye) with invalid contracting dim [2] -> unchanged
+                    HloInstructionProto {
+                        id: 11,
+                        opcode: String::from("dot"),
+                        shape: Some(f32_shape(&[2, 2])),
+                        operand_ids: vec![1, 2],
+                        dot_dimension_numbers: Some(DotDimensionNumbers {
+                            lhs_contracting_dimensions: vec![2],
+                            rhs_contracting_dimensions: vec![0],
+                            ..DotDimensionNumbers::default()
+                        }),
+                        ..HloInstructionProto::default()
+                    },
+                    // dot(eye, x) -> alias x
+                    HloInstructionProto {
+                        id: 12,
+                        opcode: String::from("dot"),
+                        shape: Some(f32_shape(&[2, 2])),
+                        operand_ids: vec![2, 1],
+                        dot_dimension_numbers: Some(DotDimensionNumbers {
+                            lhs_contracting_dimensions: vec![1],
+                            rhs_contracting_dimensions: vec![0],
+                            ..DotDimensionNumbers::default()
+                        }),
+                        ..HloInstructionProto::default()
+                    },
+                    // dot(eye, x^T) -> transpose
+                    HloInstructionProto {
+                        id: 13,
+                        opcode: String::from("dot"),
+                        shape: Some(f32_shape(&[2, 2])),
+                        operand_ids: vec![2, 1],
+                        dot_dimension_numbers: Some(DotDimensionNumbers {
+                            lhs_contracting_dimensions: vec![1],
+                            rhs_contracting_dimensions: vec![1],
+                            ..DotDimensionNumbers::default()
+                        }),
+                        ..HloInstructionProto::default()
+                    },
+                    // dot(eye, x) with rhs_contracting_dimensions [2] -> unchanged
+                    HloInstructionProto {
+                        id: 14,
+                        opcode: String::from("dot"),
+                        shape: Some(f32_shape(&[2, 2])),
+                        operand_ids: vec![2, 1],
+                        dot_dimension_numbers: Some(DotDimensionNumbers {
+                            lhs_contracting_dimensions: vec![1],
+                            rhs_contracting_dimensions: vec![2],
+                            ..DotDimensionNumbers::default()
+                        }),
+                        ..HloInstructionProto::default()
+                    },
+                    // dot with non-empty lhs_batch, non-empty rhs_batch, rank-1 lhs, rank-1 rhs, non-eye operands
+                    HloInstructionProto {
+                        id: 15,
+                        opcode: String::from("dot"),
+                        shape: Some(f32_shape(&[1, 2, 2])),
+                        operand_ids: vec![5, 5],
+                        dot_dimension_numbers: Some(DotDimensionNumbers {
+                            lhs_batch_dimensions: vec![0],
+                            rhs_batch_dimensions: vec![0],
+                            lhs_contracting_dimensions: vec![2],
+                            rhs_contracting_dimensions: vec![1],
+                        }),
+                        ..HloInstructionProto::default()
+                    },
+                    HloInstructionProto {
+                        id: 16,
+                        opcode: String::from("dot"),
+                        shape: Some(f32_shape(&[1, 2, 2])),
+                        operand_ids: vec![1, 5],
+                        dot_dimension_numbers: Some(DotDimensionNumbers {
+                            lhs_batch_dimensions: Vec::new(),
+                            rhs_batch_dimensions: vec![0],
+                            lhs_contracting_dimensions: vec![1],
+                            rhs_contracting_dimensions: vec![1],
+                        }),
+                        ..HloInstructionProto::default()
+                    },
+                    HloInstructionProto {
+                        id: 17,
+                        opcode: String::from("dot"),
+                        shape: Some(f32_shape(&[2])),
+                        operand_ids: vec![3, 1],
+                        ..HloInstructionProto::default()
+                    },
+                    HloInstructionProto {
+                        id: 18,
+                        opcode: String::from("dot"),
+                        shape: Some(f32_shape(&[2])),
+                        operand_ids: vec![1, 3],
+                        ..HloInstructionProto::default()
+                    },
+                    HloInstructionProto {
+                        id: 19,
+                        opcode: String::from("dot"),
+                        shape: Some(f32_shape(&[2, 2])),
+                        operand_ids: vec![1, 1],
+                        ..HloInstructionProto::default()
+                    },
+                    // outer(3, 4) + diagonal gather -> multiply(3, 4)
+                    HloInstructionProto {
+                        id: 30,
+                        opcode: String::from("broadcast"),
+                        shape: Some(f32_shape(&[2, 2])),
+                        operand_ids: vec![3],
+                        dimensions: vec![0],
+                        ..HloInstructionProto::default()
+                    },
+                    HloInstructionProto {
+                        id: 31,
+                        opcode: String::from("broadcast"),
+                        shape: Some(f32_shape(&[2, 2])),
+                        operand_ids: vec![4],
+                        dimensions: vec![1],
+                        ..HloInstructionProto::default()
+                    },
+                    HloInstructionProto {
+                        id: 32,
+                        opcode: String::from("multiply"),
+                        shape: Some(f32_shape(&[2, 2])),
+                        operand_ids: vec![30, 31],
+                        ..HloInstructionProto::default()
+                    },
+                    HloInstructionProto {
+                        id: 33,
+                        opcode: String::from("iota"),
+                        shape: Some(s32_shape(&[2, 1])),
+                        dimensions: vec![0],
+                        ..HloInstructionProto::default()
+                    },
+                    HloInstructionProto {
+                        id: 34,
+                        opcode: String::from("concatenate"),
+                        shape: Some(s32_shape(&[2, 2])),
+                        operand_ids: vec![33, 33],
+                        dimensions: vec![1],
+                        ..HloInstructionProto::default()
+                    },
+                    HloInstructionProto {
+                        id: 35,
+                        opcode: String::from("gather"),
+                        shape: Some(f32_shape(&[2])),
+                        operand_ids: vec![32, 34],
+                        gather_slice_sizes: vec![1, 1],
+                        ..HloInstructionProto::default()
+                    },
+                    // Diagonal gather on non-outer matrix -> unchanged
+                    HloInstructionProto {
+                        id: 36,
+                        opcode: String::from("gather"),
+                        shape: Some(f32_shape(&[2])),
+                        operand_ids: vec![1, 34],
+                        gather_slice_sizes: vec![1, 1],
+                        ..HloInstructionProto::default()
+                    },
+                    // BroadcastSimplifierPass edge cases: slice with empty ops, dangling op, empty-op scalar broadcast
+                    HloInstructionProto {
+                        id: 40,
+                        opcode: String::from("broadcast"),
+                        shape: Some(f32_shape(&[4])),
+                        operand_ids: Vec::new(),
+                        dimensions: Vec::new(),
+                        ..HloInstructionProto::default()
+                    },
+                    HloInstructionProto {
+                        id: 41,
+                        opcode: String::from("slice"),
+                        shape: Some(f32_shape(&[2])),
+                        operand_ids: Vec::new(),
+                        ..HloInstructionProto::default()
+                    },
+                    HloInstructionProto {
+                        id: 42,
+                        opcode: String::from("slice"),
+                        shape: Some(f32_shape(&[2])),
+                        operand_ids: vec![9999],
+                        ..HloInstructionProto::default()
+                    },
+                    HloInstructionProto {
+                        id: 43,
+                        opcode: String::from("slice"),
+                        shape: Some(f32_shape(&[2])),
+                        operand_ids: vec![40],
+                        ..HloInstructionProto::default()
+                    },
+                    // HloCsePass edge cases: commutative compare EQ/NE, non-commutative LT, 1-operand add, slice_dimensions
+                    HloInstructionProto {
+                        id: 50,
+                        opcode: String::from("compare"),
+                        shape: Some(f32_shape(&[2])),
+                        operand_ids: vec![3, 4],
+                        comparison_direction: String::from("EQ"),
+                        ..HloInstructionProto::default()
+                    },
+                    HloInstructionProto {
+                        id: 51,
+                        opcode: String::from("compare"),
+                        shape: Some(f32_shape(&[2])),
+                        operand_ids: vec![4, 3],
+                        comparison_direction: String::from("EQ"),
+                        ..HloInstructionProto::default()
+                    },
+                    HloInstructionProto {
+                        id: 52,
+                        opcode: String::from("compare"),
+                        shape: Some(f32_shape(&[2])),
+                        operand_ids: vec![3, 4],
+                        comparison_direction: String::from("LT"),
+                        ..HloInstructionProto::default()
+                    },
+                    HloInstructionProto {
+                        id: 55,
+                        opcode: String::from("compare"),
+                        shape: Some(f32_shape(&[2])),
+                        operand_ids: vec![3, 4],
+                        comparison_direction: String::from("NE"),
+                        ..HloInstructionProto::default()
+                    },
+                    HloInstructionProto {
+                        id: 53,
+                        opcode: String::from("add"),
+                        shape: Some(f32_shape(&[2])),
+                        operand_ids: vec![3],
+                        ..HloInstructionProto::default()
+                    },
+                    HloInstructionProto {
+                        id: 54,
+                        opcode: String::from("slice"),
+                        shape: Some(f32_shape(&[1, 2])),
+                        operand_ids: vec![1],
+                        slice_dimensions: vec![
+                            SliceDimensions {
+                                start: 0,
+                                limit: 1,
+                                stride: 1,
+                            },
+                            SliceDimensions {
+                                start: 0,
+                                limit: 2,
+                                stride: 1,
+                            },
+                        ],
+                        ..HloInstructionProto::default()
+                    },
+                    HloInstructionProto {
+                        id: 120,
+                        opcode: String::from("tuple"),
+                        operand_ids: vec![10, 12, 13, 35, 36, 50, 51, 52, 53, 54],
+                        ..HloInstructionProto::default()
+                    },
+                ],
+                ..HloComputationProto::default()
+            }],
+            ..HloModuleProto::default()
+        };
+
+        let alg = AlgebraicSimplifierPass::new(AlgebraicSimplifierOptionsProto {
+            run_to_fixed_point: Some(false),
+            ..AlgebraicSimplifierOptionsProto::default()
+        })
+        .run(&mut module);
+        assert!(alg >= 4);
+        let _ = BroadcastSimplifierPass.run(&mut module);
+        let cse = HloCsePass.run(&mut module);
+        assert!(cse >= 1);
+    }
 }

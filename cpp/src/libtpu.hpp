@@ -209,6 +209,13 @@ public:
   [[nodiscard]] int32_t code() const noexcept;
 
   /**
+   * @brief Returns the strongly-typed `ErrorCode` (`0..=16`, or
+   * `ErrorCode::Unknown` if outside `0..=16`).
+   * @return Strongly-typed `ErrorCode` discriminant.
+   */
+  [[nodiscard]] ErrorCode error_code() const noexcept;
+
+  /**
    * @brief Returns the null-terminated error message string (or `""` if OK).
    * @return Pointer to null-terminated UTF-8 string.
    */
@@ -2874,6 +2881,36 @@ private:
   /** @brief Contained value payload. */
   T value_;
 };
+
+/** @brief Strongly-typed C++20 alias for `LibTpuPhase5Telemetry` (`88` bytes).
+ */
+using Phase5Telemetry = LibTpuPhase5Telemetry;
+
+/**
+ * @brief Queries an atomic `Phase5Telemetry` snapshot of hardware sequencer
+ * readiness, optical ICI link health, `SparseCore` subcore utilization, and
+ * `Blake3` schedule autotuner counters (`libtpu_rs_query_phase5_telemetry`).
+ * @return `Result<Phase5Telemetry>` containing the `88`-byte telemetry
+ * snapshot.
+ */
+[[nodiscard]] Result<Phase5Telemetry> query_phase5_telemetry() noexcept;
+
+/**
+ * @brief Sets and returns the active process-wide `--xla_tpu_autotune_level`
+ * (`0`, `1`, or `2`) (`libtpu_rs_set_autotune_level`).
+ * @param level Target autotune level (`0` = analytical, `1` = cached
+ * micro-sweep, `2` = exhaustive hardware).
+ * @return `Result<uint32_t>` holding the active level on success, or an
+ * `INVALID_ARGUMENT` `Status` when `level > 2`.
+ */
+[[nodiscard]] Result<uint32_t> set_autotune_level(uint32_t level) noexcept;
+
+/**
+ * @brief Queries the active process-wide `--xla_tpu_autotune_level` (`0`, `1`,
+ * or `2`) (`libtpu_rs_get_autotune_level`).
+ * @return Active autotune level (`0`, `1`, or `2`).
+ */
+[[nodiscard]] uint32_t get_autotune_level() noexcept;
 
 } // namespace libtpu
 

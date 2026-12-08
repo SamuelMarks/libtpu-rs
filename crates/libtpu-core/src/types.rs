@@ -32,15 +32,16 @@ pub use self::address::{
 pub use self::element::{Bf16Scalar, ElementType, F16Scalar};
 pub use self::enums::{
     BufferState, CollectiveOpKind, CollectiveReductionOp, CompilationPhase, CoordinationMethodId,
-    CoordinationOpcode, DmaDirection, DmaOpcode, EmbeddingEnginePhase, ExecutableState,
-    HostBufferSemantics, HostCommandOpcode, IciRoutingStrategy, MegascaleTransportType, MemoryKind,
-    MemoryLayoutType, MemorySpaceColor, MemorySpaceKind, MxuPrecisionMode, PjrtExtensionType,
-    PjrtValueType, ProfilerState, ReductionKind, RoutingStrategy, ScalarAluOpcode, TilingKind,
-    TilingSpec,
+    CoordinationOpcode, DmaDirection, DmaOpcode, EmbeddingEnginePhase, ExecutableState, FusionKind,
+    FusionRegionId, HostBufferSemantics, HostCommandOpcode, IciRoutingStrategy,
+    MegascaleTransportType, MemoryKind, MemoryLayoutType, MemorySpaceColor, MemorySpaceKind,
+    MxuPrecisionMode, PjrtExtensionType, PjrtValueType, PrecisionMode, ProfilerState,
+    ReductionKind, RoutingStrategy, ScalarAluOpcode, TilingKind, TilingSpec,
 };
 pub use self::hardware::{
-    ChipCoordinates, CoreType, TileShape, TpuCoreType, TpuCoreTypeEnum, TpuGeneration,
-    TpuVersionEnum,
+    ChipCoordinates, ClockIslandMask, CoreType, DmaQueueIndex, HibRevisionId, IciPortId,
+    MAX_ICI_VIRTUAL_CHANNELS, MAX_PLL_FREQUENCY_KHZ, MIN_PLL_FREQUENCY_KHZ, PllFrequencyKhz,
+    TileShape, TpuCoreType, TpuCoreTypeEnum, TpuGeneration, TpuVersionEnum, VirtualChannelId,
 };
 pub use self::ids::{
     AbiVersionNumber, BarrierId, BlockId, BufferId, CallbackId, ChannelId, ChipId, CommunicatorId,
@@ -59,6 +60,7 @@ pub use self::shape::{
     Unallocated,
 };
 pub use crate::error::LibtpuSdkErrorCode;
+pub use crate::hal::emulator::SimdIsaLevel;
 
 #[cfg(test)]
 #[cfg_attr(coverage_nightly, coverage(off))]

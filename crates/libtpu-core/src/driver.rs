@@ -1777,6 +1777,51 @@ impl LibtpuSdkCoreClient {
                 "Inter-Chip Interconnect link throughput in bytes/sec",
                 vec![1.6e11; 4],
             ),
+            (
+                "tpu.runtime.sequencer.ready_mask",
+                "Bitmask of physical ASIC devices with completed HIB/PLL sequencer bring-up",
+                vec![0.0],
+            ),
+            (
+                "tpu.runtime.ici.link_health_flags",
+                "Aggregated optical ICI PCS/FEC/credit link-health bitflags",
+                vec![0.0],
+            ),
+            (
+                "tpu.runtime.ici.fec_symbol_errors",
+                "Cumulative optical ICI FEC corrected symbol error count",
+                vec![0.0],
+            ),
+            (
+                "tpu.runtime.ici.credit_stalls",
+                "Cumulative optical ICI virtual-channel credit stall cycles",
+                vec![0.0],
+            ),
+            (
+                "tpu.runtime.ici.reroutes",
+                "Cumulative optical ICI live BFS fault-bypass reroute count",
+                vec![0.0],
+            ),
+            (
+                "tpu.runtime.sparsecore.subcore_utilization",
+                "Active SparseCore subcore utilization percentage across SC0..SC3",
+                vec![0.0; 4],
+            ),
+            (
+                "tpu.runtime.sparsecore.dispatches",
+                "Cumulative SparseCore V2/V3 hardware stream dispatch count",
+                vec![0.0],
+            ),
+            (
+                "tpu.runtime.autotuner.cache_hits",
+                "Cumulative Blake3 schedule autotuner cache hit count",
+                vec![0.0],
+            ),
+            (
+                "tpu.runtime.autotuner.cache_misses",
+                "Cumulative Blake3 schedule autotuner cache miss count",
+                vec![0.0],
+            ),
         ] {
             metrics.insert(String::from(name), (String::from(desc), defaults));
         }
@@ -1873,6 +1918,7 @@ impl LibtpuSdkCoreClient {
         let (compile_cnt, compile_ns) = self.runtime_state.compilation_counters();
         let (exec_cnt, exec_cycles, _) = self.runtime_state.execution_counters();
         let (host_to_dev, dev_to_host, dev_to_dev, _) = self.runtime_state.dma_counters();
+        let p5 = self.runtime_state.phase5_telemetry_snapshot();
         let default_cap = self.generation.hbm_capacity_bytes().0 as f64;
         let num_chips = self.chip_coordinates.len().max(1);
 
@@ -1909,6 +1955,19 @@ impl LibtpuSdkCoreClient {
             "tpu.runtime.dma.throughput_bytes" if (host_to_dev + dev_to_host + dev_to_dev) > 0 => {
                 vec![(host_to_dev + dev_to_host + dev_to_dev) as f64; num_chips]
             }
+            "tpu.runtime.sequencer.ready_mask" => vec![p5.sequencer_ready_mask as f64],
+            "tpu.runtime.ici.link_health_flags" => vec![p5.ici_link_health_bits as f64],
+            "tpu.runtime.ici.fec_symbol_errors" => vec![p5.ici_fec_symbol_errors as f64],
+            "tpu.runtime.ici.credit_stalls" => vec![p5.ici_credit_stall_cycles as f64],
+            "tpu.runtime.ici.reroutes" => vec![p5.ici_bypass_reroutes as f64],
+            "tpu.runtime.sparsecore.subcore_utilization" => {
+                let active_subcores = (p5.sparsecore_subcore_active_mask & 0x0F).count_ones();
+                let util_pct = (f64::from(active_subcores) / 4.0) * 100.0;
+                vec![util_pct; num_chips]
+            }
+            "tpu.runtime.sparsecore.dispatches" => vec![p5.sparsecore_dispatches as f64],
+            "tpu.runtime.autotuner.cache_hits" => vec![p5.autotuner_cache_hits as f64],
+            "tpu.runtime.autotuner.cache_misses" => vec![p5.autotuner_cache_misses as f64],
             _ => base_vals,
         };
         Ok((desc, live_vals))
@@ -2380,7 +2439,7 @@ mod tests {
             sdk.chip_index_for_coords(ChipCoordinates::new(9, 9, 9))
                 .is_err()
         );
-        assert_eq!(sdk.list_metric_names().len(), 13);
+        assert_eq!(sdk.list_metric_names().len(), 22);
         assert!(sdk.refresh_from_hal(&*drv.hal).is_ok());
         let mut sdk_bad = LibtpuSdkCoreClient::new();
         sdk_bad.chip_coordinates.push(ChipCoordinates::new(9, 9, 9));
@@ -2400,6 +2459,35 @@ mod tests {
             assert!(sdk_empty.get_metric(&m_name).is_ok());
         }
         assert!(sdk_empty.core_state_summary().contains("last_program=idle"));
+        isolated.record_sequencer_readiness(DeviceId(0), true);
+        isolated.record_ici_link_telemetry(0x07, 9, 3, 1);
+        isolated.record_sparsecore_dispatch(0x03, 50);
+        isolated.record_autotuner_event(true, 2);
+        isolated.record_autotuner_event(false, 4);
+        assert_eq!(
+            sdk_empty
+                .get_metric("tpu.runtime.sequencer.ready_mask")
+                .map(|v| v.1),
+            Ok(vec![1.0])
+        );
+        assert_eq!(
+            sdk_empty
+                .get_metric("tpu.runtime.ici.fec_symbol_errors")
+                .map(|v| v.1),
+            Ok(vec![9.0])
+        );
+        assert_eq!(
+            sdk_empty
+                .get_metric("tpu.runtime.sparsecore.subcore_utilization")
+                .map(|v| v.1.first().copied()),
+            Ok(Some(50.0))
+        );
+        assert_eq!(
+            sdk_empty
+                .get_metric("tpu.runtime.autotuner.cache_hits")
+                .map(|v| v.1),
+            Ok(vec![1.0])
+        );
 
         let iso_hal =
             SimulatedTpuHal::with_runtime_state(&TpuInitConfig::default(), Arc::clone(&isolated));

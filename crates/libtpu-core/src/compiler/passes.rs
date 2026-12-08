@@ -1135,6 +1135,7 @@ impl CompiledProgram {
                 prog.pass_dot_decomposer();
             }
             2 => {
+                let _ = prog.pass_prng_bitwise_fusion();
                 prog.pass_algebraic_simplifier();
                 prog.pass_constant_folding();
                 prog.pass_common_subexpression_elimination();
@@ -1498,6 +1499,37 @@ impl CompiledProgram {
                     dims,
                     dynamic_dims: vec![false; rank],
                     layout: MemoryLayout::default_tpu_tiled(rank),
+                }
+            }
+            TpuOpCode::DiagonalExtract => {
+                let d0 = first_op_shape.dims.first().copied().unwrap_or(1);
+                let d1 = first_op_shape.dims.get(1).copied().unwrap_or(d0);
+                Shape {
+                    element_type: first_op_shape.element_type,
+                    dims: vec![d0.min(d1).max(1)],
+                    dynamic_dims: vec![false],
+                    layout: MemoryLayout::default_tpu_tiled(1),
+                }
+            }
+            TpuOpCode::TraceSum => Shape {
+                element_type: first_op_shape.element_type,
+                dims: Vec::new(),
+                dynamic_dims: Vec::new(),
+                layout: MemoryLayout::default_tpu_tiled(0),
+            },
+            TpuOpCode::OuterProductF32 => {
+                let rhs_op_shape = bundle
+                    .operand_slots
+                    .get(1)
+                    .and_then(|s| slot_shapes.get(s))
+                    .unwrap_or(first_op_shape);
+                let m = first_op_shape.dims.first().copied().unwrap_or(1).max(1);
+                let n = rhs_op_shape.dims.first().copied().unwrap_or(1).max(1);
+                Shape {
+                    element_type: first_op_shape.element_type,
+                    dims: vec![m, n],
+                    dynamic_dims: vec![false, false],
+                    layout: MemoryLayout::default_tpu_tiled(2),
                 }
             }
             TpuOpCode::CompareEq
@@ -1932,11 +1964,11 @@ impl CompiledProgram {
                 }
             }
         }
-        let next_info: Vec<Option<(TpuOpCode, usize, Vec<usize>)>> = self
+        let next_info: Vec<Option<TpuOpCode>> = self
             .instruction_bundles
             .iter()
             .skip(1)
-            .map(|b| Some((b.opcode, b.output_slot, b.operand_slots.clone())))
+            .map(|b| Some(b.opcode))
             .chain(std::iter::once(None))
             .collect();
         for (idx, (bundle, next_opt)) in self
@@ -1948,16 +1980,21 @@ impl CompiledProgram {
             if matches!(
                 bundle.opcode,
                 TpuOpCode::DotGeneralF32 | TpuOpCode::Convolution
-            ) && let Some((ep_op, _ep_out, ep_operands)) = next_opt
+            ) && let Some(ep_op) = next_opt
             {
                 bundle.attrs.fused_epilogue_op = Some(ep_op);
-                for &extra_slot in &ep_operands {
-                    if extra_slot != bundle.output_slot {
-                        bundle.operand_slots.push(extra_slot);
-                    }
-                }
             }
             bundle.pc_offset = u32::try_from(idx).unwrap_or(0);
+        }
+        let fused_count = super::middle_end::fuse_elementwise_dags_in_bundles(
+            &mut self.instruction_bundles,
+            &self.output_slots,
+        );
+        if fused_count > 0 {
+            self.opcode = self
+                .instruction_bundles
+                .last()
+                .map_or(self.opcode, |b| b.opcode);
         }
     }
 
@@ -2179,6 +2216,9 @@ impl CompiledProgram {
             }
         }
         self.memory_stats.temp_size_in_bytes = total_vmem;
+        let alias_cfg = self.build_input_output_buffer_alias_config_proto();
+        self.memory_stats.alias_size_in_bytes =
+            i64::try_from(alias_cfg.total_aliased_bytes).unwrap_or(0);
         let mut b_proto = self.build_buffer_assignment_proto();
         b_proto
             .heap_simulator_traces
@@ -2335,6 +2375,10 @@ impl CompiledProgram {
                 }
             }
         }
+        let _ = super::middle_end::simplify_algebraic_basis_and_linalg_bundles(
+            &mut self.instruction_bundles,
+            &self.output_slots,
+        );
     }
 
     /// Pass 5b (`dot_decomposer`): Canonicalizes `DotGeneralF32` contraction dimensions for the MXU systolic array.
@@ -2468,6 +2512,23 @@ impl CompiledProgram {
                 .iter()
                 .map(|&slot| i64::try_from(slot + 1).unwrap_or(1))
                 .collect();
+            let precision_config = match bundle.attrs.precision_mode {
+                crate::types::PrecisionMode::DefaultBf16 => None,
+                crate::types::PrecisionMode::HighBf16ThreePass => {
+                    Some(crate::proto::PrecisionConfig {
+                        operand_precision: vec![1, 1],
+                        algorithm: 0,
+                    })
+                }
+                crate::types::PrecisionMode::HighestF32 => Some(crate::proto::PrecisionConfig {
+                    operand_precision: vec![2, 2],
+                    algorithm: 0,
+                }),
+                crate::types::PrecisionMode::ExactF64 => Some(crate::proto::PrecisionConfig {
+                    operand_precision: vec![2, 2],
+                    algorithm: 12,
+                }),
+            };
             instructions.push(crate::proto::HloInstructionProto {
                 name: format!("{:?}.{b_idx}", bundle.opcode),
                 opcode: format!("{:?}", bundle.opcode).to_ascii_lowercase(),
@@ -2475,6 +2536,7 @@ impl CompiledProgram {
                 operand_ids,
                 id: next_id,
                 custom_call_target: bundle.attrs.custom_call_target.clone(),
+                precision_config,
                 ..crate::proto::HloInstructionProto::default()
             });
             next_id += 1;
@@ -2782,9 +2844,29 @@ impl CompiledProgram {
         for mut bundle in self.instruction_bundles.drain(..) {
             Self::remap_nested_slots(&mut bundle, &slot_remap);
             let is_impure = bundle.opcode.has_side_effects();
+            let mut key_operands = bundle.operand_slots.clone();
+            let is_comm = matches!(
+                bundle.opcode,
+                TpuOpCode::AddF32
+                    | TpuOpCode::AddS32
+                    | TpuOpCode::MulF32
+                    | TpuOpCode::MaxF32
+                    | TpuOpCode::MinF32
+                    | TpuOpCode::And
+                    | TpuOpCode::Or
+                    | TpuOpCode::XorBytes
+            ) || (bundle.opcode == TpuOpCode::CompareEq
+                && matches!(bundle.attrs.comparison_direction.as_str(), "" | "EQ" | "NE"));
+            if is_comm
+                && key_operands.len() == 2
+                && bundle.attrs.input_shapes.len() == 2
+                && bundle.attrs.input_shapes.first() == bundle.attrs.input_shapes.get(1)
+            {
+                key_operands.sort_unstable();
+            }
             let key = CseExpressionKey {
                 opcode: bundle.opcode,
-                operand_slots: bundle.operand_slots.clone(),
+                operand_slots: key_operands,
                 attrs: bundle.attrs.clone(),
             };
             if !is_impure
@@ -3069,11 +3151,28 @@ impl CompiledProgram {
         }
     }
 
+    /// Pass (`prng_bitwise_fusion`): Recognizes Threefry `2x32` (rolled `While` and unrolled
+    /// 20-round DAGs), Philox `4x32-10`, and downstream `split`, `uniform`, `normal`, and `randint`
+    /// distribution post-processing chains, collapsing them into single [`TpuOpCode::Threefry2x32Fused`]
+    /// instruction bundles.
+    pub fn pass_prng_bitwise_fusion(&mut self) -> super::middle_end::PrngFusionReport {
+        let report = super::middle_end::PrngBitwiseFusionPass
+            .fuse_instruction_bundles(&mut self.instruction_bundles, &self.output_slots);
+        if report.total_fused() > 0 {
+            self.opcode = self
+                .instruction_bundles
+                .last()
+                .map_or(self.opcode, |b| b.opcode);
+        }
+        report
+    }
+
     /// Runs all compiler passes in sequence on this [`CompiledProgram`].
     pub fn run_all_passes(&mut self) {
         self.pass_hlo_verification_and_shape_inference();
         self.pass_spmd_sharding_propagation();
         self.pass_spmd_partitioning();
+        let _ = self.pass_prng_bitwise_fusion();
         self.pass_algebraic_simplifier();
         self.pass_loop_invariant_code_motion();
         self.pass_constant_folding();

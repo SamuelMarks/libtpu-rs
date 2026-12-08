@@ -4542,6 +4542,66 @@ libtpu_rs_execute_barnacore_program(const PJRT_LoadedExecutable *executable,
                                     uint64_t *out_sparse_ops);
 
 /**
+ * @brief Phase 5 hardware sequencer, optical ICI link-health, `SparseCore`
+ * subcore utilization, and `Blake3` schedule autotuner telemetry snapshot (`88`
+ * bytes).
+ */
+typedef struct LibTpuPhase5Telemetry {
+  /** @brief 64-bit bitmask of logical TPU devices with HIB/PLL sequencer ready.
+   */
+  uint64_t sequencer_ready_mask;
+  /** @brief Latest combined `IciLinkHealthFlags` bitmask across optical ports.
+   */
+  uint64_t ici_link_health_bits;
+  /** @brief Cumulative optical ICI FEC corrected symbol error count. */
+  uint64_t ici_fec_symbol_errors;
+  /** @brief Cumulative optical ICI virtual-channel credit stall cycles. */
+  uint64_t ici_credit_stall_cycles;
+  /** @brief Cumulative live BFS fault-bypass optical ICI reroute count. */
+  uint64_t ici_bypass_reroutes;
+  /** @brief Active `SparseCore` subcore bitmask (`0x01..=0x0F` for `SC0..SC3`).
+   */
+  uint64_t sparsecore_subcore_active_mask;
+  /** @brief Cumulative `SparseCore` V2/V3 hardware stream dispatch count. */
+  uint64_t sparsecore_dispatches;
+  /** @brief Cumulative retired `SparseCore` execution cycles. */
+  uint64_t sparsecore_cycles;
+  /** @brief Cumulative `Blake3` schedule autotuner cache hit count. */
+  uint64_t autotuner_cache_hits;
+  /** @brief Cumulative `Blake3` schedule autotuner cache miss count. */
+  uint64_t autotuner_cache_misses;
+  /** @brief Cumulative candidate tile/pipeline schedules evaluated. */
+  uint64_t autotuner_candidates_evaluated;
+} LibTpuPhase5Telemetry;
+
+/**
+ * @brief Queries an atomic `LibTpuPhase5Telemetry` (`88` bytes) snapshot from
+ * `SharedTpuRuntimeState` (`libtpu_rs_query_phase5_telemetry`).
+ * @param out_telemetry Output pointer receiving the `LibTpuPhase5Telemetry`
+ * snapshot.
+ * @return `LibTpuCStatus` (`code == 0` on success, non-zero if `out_telemetry`
+ * is null).
+ */
+LibTpuCStatus
+libtpu_rs_query_phase5_telemetry(LibTpuPhase5Telemetry *out_telemetry);
+
+/**
+ * @brief Sets the process-wide `--xla_tpu_autotune_level` (`0`, `1`, or `2`)
+ * (`libtpu_rs_set_autotune_level`).
+ * @param level Target autotune level (`0` = analytical, `1` = micro-sweep, `2`
+ * = exhaustive hardware).
+ * @return `LibTpuCStatus` (`code == 0` on success, non-zero if `level > 2`).
+ */
+LibTpuCStatus libtpu_rs_set_autotune_level(uint32_t level);
+
+/**
+ * @brief Queries the active process-wide `--xla_tpu_autotune_level` (`0`, `1`,
+ * or `2`) (`libtpu_rs_get_autotune_level`).
+ * @return Active autotune level (`0`, `1`, or `2`).
+ */
+uint32_t libtpu_rs_get_autotune_level(void);
+
+/**
  * @brief Argument structure for `PJRT_Plugin_Initialize` (`16` bytes).
  */
 typedef struct PJRT_Plugin_Initialize_Args {
@@ -4968,6 +5028,8 @@ static_assert(sizeof(XLA_FFI_Api_Version) == 24, "XLA_FFI_Api_Version == 24");
 static_assert(sizeof(XLA_FFI_Buffer) == 40, "XLA_FFI_Buffer == 40");
 static_assert(sizeof(XLA_FFI_CallFrame) == 64, "XLA_FFI_CallFrame == 64");
 static_assert(sizeof(XLA_FFI_Api) == 56, "XLA_FFI_Api == 56");
+static_assert(sizeof(LibTpuPhase5Telemetry) == 88,
+              "LibTpuPhase5Telemetry == 88");
 #elif defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L
 _Static_assert(sizeof(PJRT_Extension_Base) == 24, "PJRT_Extension_Base == 24");
 _Static_assert(sizeof(PJRT_Api_Version) == 24, "PJRT_Api_Version == 24");
@@ -4993,6 +5055,8 @@ _Static_assert(sizeof(PJRT_FFI_Extension) == 48, "PJRT_FFI_Extension == 48");
 _Static_assert(sizeof(LibtpuSdk_Api) == 144, "LibtpuSdk_Api == 144");
 _Static_assert(sizeof(LibtpuSdk_Error_Destroy_Args) == 8, "SdkErrDel == 8");
 _Static_assert(sizeof(TpuDriverFn) == 224, "TpuDriverFn == 224");
+_Static_assert(sizeof(LibTpuPhase5Telemetry) == 88,
+               "LibTpuPhase5Telemetry == 88");
 #endif
 /** @endcond */
 

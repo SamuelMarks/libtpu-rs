@@ -138,6 +138,19 @@ pub fn apply_global_cli_args(args: &[String]) -> LibTpuResult<()> {
     Ok(())
 }
 
+/// Hardware ASIC dispatch policy configured by `--xla_tpu_hw_dispatch={false,true,auto}` (`HardwareDispatchMode`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum HardwareDispatchMode {
+    /// Disable physical BAR2 `TensorCore` doorbell dispatch (`--xla_tpu_hw_dispatch=false`).
+    #[default]
+    ForceDisable,
+    /// Automatically enable physical ASIC dispatch whenever `AsicSequencerBringUpMachine`
+    /// confirms `sequencer_ready == true` (`--xla_tpu_hw_dispatch=auto`).
+    Auto,
+    /// Unconditionally route `execute_program` through `submit_physical_asic_program` (`--xla_tpu_hw_dispatch=true`).
+    ForceEnable,
+}
+
 /// Strongly-typed runtime configuration for initializing a TPU driver or PJRT client.
 #[derive(Debug, Clone)]
 pub struct TpuInitConfig {
@@ -510,10 +523,12 @@ impl TpuInitConfig {
                 }
             }
         }
-        if key == "xla_tpu_hw_dispatch" && !matches!(value, "true" | "false" | "1" | "0") {
+        if key == "xla_tpu_hw_dispatch" && !matches!(value, "true" | "false" | "1" | "0" | "auto") {
             return Err(LibTpuError::InvalidArgument {
                 parameter: "xla_tpu_hw_dispatch",
-                reason: format!("Expected boolean for 'xla_tpu_hw_dispatch', got '{value}'"),
+                reason: format!(
+                    "Expected 'true', 'false', or 'auto' for 'xla_tpu_hw_dispatch', got '{value}'"
+                ),
             });
         }
         if key == "xla_tpu_hw_dispatch_timeout_ms" {
@@ -534,12 +549,25 @@ impl TpuInitConfig {
     }
 
     /// Returns `true` when gated opt-in physical TPU ASIC hardware dispatch
-    /// (`--xla_tpu_hw_dispatch=true`) is enabled on this configuration.
+    /// (`--xla_tpu_hw_dispatch=true`) is explicitly forced on this configuration.
     #[must_use]
     pub fn hw_dispatch_enabled(&self) -> bool {
-        self.extra_flags
+        self.hw_dispatch_mode() == HardwareDispatchMode::ForceEnable
+    }
+
+    /// Resolves the [`HardwareDispatchMode`] (`ForceDisable`, `Auto`, or `ForceEnable`) from
+    /// `--xla_tpu_hw_dispatch`.
+    #[must_use]
+    pub fn hw_dispatch_mode(&self) -> HardwareDispatchMode {
+        match self
+            .extra_flags
             .get("xla_tpu_hw_dispatch")
-            .is_some_and(|v| matches!(v.as_str(), "true" | "1"))
+            .map(String::as_str)
+        {
+            Some("true" | "1") => HardwareDispatchMode::ForceEnable,
+            Some("auto") => HardwareDispatchMode::Auto,
+            _ => HardwareDispatchMode::ForceDisable,
+        }
     }
 
     /// Returns the configured physical TPU ASIC hardware dispatch poll timeout in milliseconds
@@ -551,6 +579,18 @@ impl TpuInitConfig {
             .and_then(|v| v.parse::<u64>().ok())
             .unwrap_or(50)
             .max(1)
+    }
+
+    /// Resolves the [`crate::compiler::AutotuneLevel`] (`0`, `1`, or `2`) configured via
+    /// `--xla_tpu_autotune_level` (defaulting to [`crate::compiler::AutotuneLevel::Level0Analytical`]).
+    #[must_use]
+    pub fn autotune_level(&self) -> crate::compiler::AutotuneLevel {
+        let raw = self
+            .extra_flags
+            .get("xla_tpu_autotune_level")
+            .and_then(|v| v.parse::<i32>().ok())
+            .unwrap_or(0);
+        crate::compiler::AutotuneLevel::from_i32(raw)
     }
 
     /// Validates cross-field invariants on this [`TpuInitConfig`] (`megascale_slice_id < megascale_num_slices`,
@@ -1217,7 +1257,20 @@ mod tests {
             );
         }
         let mut hw_cfg = TpuInitConfig::default();
+        assert_eq!(
+            HardwareDispatchMode::default(),
+            HardwareDispatchMode::ForceDisable
+        );
+        assert_ne!(format!("{:?}", HardwareDispatchMode::Auto), "");
+        assert_eq!(
+            [HardwareDispatchMode::Auto].to_vec().first().copied(),
+            Some(HardwareDispatchMode::Auto)
+        );
         assert!(!hw_cfg.hw_dispatch_enabled());
+        assert_eq!(
+            hw_cfg.hw_dispatch_mode(),
+            HardwareDispatchMode::ForceDisable
+        );
         assert_eq!(hw_cfg.hw_dispatch_timeout_ms(), 50);
         assert!(
             hw_cfg
@@ -1225,7 +1278,27 @@ mod tests {
                 .is_ok()
         );
         assert!(hw_cfg.hw_dispatch_enabled());
+        assert_eq!(hw_cfg.hw_dispatch_mode(), HardwareDispatchMode::ForceEnable);
         assert_eq!(hw_cfg.hw_dispatch_timeout_ms(), 125);
+        assert!(hw_cfg.apply_init_args("--xla_tpu_hw_dispatch=1").is_ok());
+        assert_eq!(hw_cfg.hw_dispatch_mode(), HardwareDispatchMode::ForceEnable);
+        assert!(hw_cfg.apply_init_args("--xla_tpu_hw_dispatch=auto").is_ok());
+        assert!(!hw_cfg.hw_dispatch_enabled());
+        assert_eq!(hw_cfg.hw_dispatch_mode(), HardwareDispatchMode::Auto);
+        assert!(
+            hw_cfg
+                .apply_init_args("--xla_tpu_hw_dispatch=false")
+                .is_ok()
+        );
+        assert_eq!(
+            hw_cfg.hw_dispatch_mode(),
+            HardwareDispatchMode::ForceDisable
+        );
+        assert!(hw_cfg.apply_init_args("--xla_tpu_hw_dispatch=0").is_ok());
+        assert_eq!(
+            hw_cfg.hw_dispatch_mode(),
+            HardwareDispatchMode::ForceDisable
+        );
         let mut zero_slices = TpuInitConfig {
             megascale_num_slices: 0,
             ..TpuInitConfig::default()

@@ -20,6 +20,7 @@
 //! - [`serialization`]: `LTPUEXEC` / Riegeli `HighwayHash64` binary format and `DeepSea` / `TpuExecutableProto` wire serialization.
 
 pub mod ast;
+pub mod autotuner;
 pub mod chlo;
 pub mod hlo_bridge;
 pub mod hlo_parser;
@@ -58,14 +59,16 @@ pub use self::middle_end::{
     LatencyHidingScheduleReport, LatencyHidingSchedulerPass, MSA_DOUBLE_BUFFER_SLOT_ATTR_KEY,
     MXU_TILE_SCHEDULE_ATTR_KEY, MemorySpaceAssignmentPass, MemorySpaceAssignmentReport,
     MiddleEndCostModelEvaluator, MiddleEndCostReport, MultiOutputFusionPass,
-    MultiOutputFusionReport, MxuContractionSchedule, MxuTilingPass, MxuTilingReport,
+    MultiOutputFusionReport, MxuContractionSchedule, MxuTilingPass, MxuTilingReport, PHILOX4X32_M0,
+    PHILOX4X32_M1, PrngAstAnalysis, PrngBitwiseFusionPass, PrngFusionReport,
     ProducerConsumerFusionReport, ReshapeMoverPass, SDY_SHARDING_ATTR_KEY,
     SPMD_HALO_SHIFT_ATTR_KEY, SPMD_RAGGED_RESHARD_ATTR_KEY, ShardyPropagationPass,
-    ShardyPropagationReport, TpuLayoutAssignmentPass, TpuLayoutAssignmentReport, TpuMsaMemorySpace,
-    TpuProducerConsumerFusionPass, TransposeFoldingPass, TupleSimplifierPass,
-    WhileLoopInvariantCodeMotionPass, XlaTpuMiddleEndArtifacts, XlaTpuMiddleEndPipeline,
-    assign_shape_tpu_layout, build_replica_groups_for_axis, compute_peak_live_bytes,
-    primitive_type_bit_width, sdy_to_op_sharding_proto, shape_bytes_256_aligned,
+    ShardyPropagationReport, THREEFRY_ROT_EVEN, THREEFRY_ROT_ODD, TpuLayoutAssignmentPass,
+    TpuLayoutAssignmentReport, TpuMsaMemorySpace, TpuProducerConsumerFusionPass,
+    TransposeFoldingPass, TupleSimplifierPass, WhileLoopInvariantCodeMotionPass,
+    XlaTpuMiddleEndArtifacts, XlaTpuMiddleEndPipeline, assign_shape_tpu_layout,
+    build_replica_groups_for_axis, compute_peak_live_bytes, primitive_type_bit_width,
+    sdy_to_op_sharding_proto, shape_bytes_256_aligned,
 };
 
 pub use self::ast::{
@@ -79,7 +82,12 @@ pub use self::ast::{
     SdyTensorShardingAttr, TensorEncodingAttr, TpuMemorySpace, TpuSemaphoreKind, TransposeMode,
     VectorType, Visibility,
 };
-pub use self::chlo::decompose_chlo_module;
+pub use self::autotuner::{
+    AUTOTUNE_MICRO_SWEEP_MIN_DIM, AutotuneCache, AutotuneCacheEntry, AutotuneLevel,
+    AutotuneProblemKey, AutotuneScheduleCandidate, AutotuneScore, MxuTileScheduleKind,
+    TpuScheduleAutotuner, global_autotune_cache, global_autotune_level, set_global_autotune_level,
+};
+pub use self::chlo::{decompose_chlo_module, decompose_chlo_module_with_mode};
 pub use self::hlo_bridge::{
     are_dimensions_compatible, are_tensor_shapes_compatible, hlo_module_proto_to_stablehlo,
     mlir_type_to_xla_shape_proto, stablehlo_to_hlo_module_proto,
@@ -102,10 +110,10 @@ pub use self::lexer::{
     SpannedToken, TokenSpan,
 };
 pub use self::llo::{
-    LloBankCapacities, LloBasicBlock, LloBundle, LloFunctionalUnit, LloInstructionSelector, LloIr,
-    LloMicroOp, LloPackedProgram, LloRegClass, LloRegOperand, LloRegisterAllocator,
-    LloVliwBundlePacker, SoftwarePipelinedLoop, SwingModuloPipeliner, THREEFRY2X32_PARITY,
-    THREEFRY2X32_ROTATIONS, eval_threefry2x32_counter,
+    BitwiseElementwiseFusionKernels, LloBankCapacities, LloBasicBlock, LloBundle,
+    LloFunctionalUnit, LloInstructionSelector, LloIr, LloMicroOp, LloPackedProgram, LloRegClass,
+    LloRegOperand, LloRegisterAllocator, LloVliwBundlePacker, SoftwarePipelinedLoop,
+    SwingModuloPipeliner, THREEFRY2X32_PARITY, THREEFRY2X32_ROTATIONS, eval_threefry2x32_counter,
 };
 pub use self::mlir_bytecode::{
     BinaryAttrTypeEntry, BuiltinAttrCode, BuiltinCustomAttr, BuiltinCustomType,
@@ -120,7 +128,10 @@ pub use self::mlir_bytecode::{
     lookup_vhlo_op_by_name, select_vhlo_op_for_stablehlo, serialize_portable_vhlo_artifact,
     upgrade_vhlo_to_stablehlo,
 };
-pub use self::opcode::{InstructionAttrs, TpuInstructionBundle, TpuOpCode};
+pub use self::opcode::{
+    FusedElementwiseDag, FusedExternalInputStride, FusedMicroInstruction, FusedOperandSource,
+    InstructionAttrs, PrngKeyInputMode, RngDistributionFusionAttr, TpuInstructionBundle, TpuOpCode,
+};
 pub use self::parser::{
     MlirModuleParser, TokenCursor, classify_ast_operation, legalize_chlo_in_ast_module,
     parse_float_literal, parse_mlir_ast_module, parse_mlir_element_type,
@@ -139,9 +150,10 @@ pub use self::serialization::{
 };
 pub use self::sparsecore::{
     CooCsrSorter, CooSparseEntry, CsrSparseBatch, EmbeddingCombiner, EmbeddingGatherDedupEngine,
-    SparseCoreBackend, SparseCoreGradientOptimizer, SparseCoreOp, SparseCoreOptimizerConfig,
-    SparseCoreSubcoreKind, SparseCoreV2Codec, SparseCoreV2Instruction, SparseCoreV3Codec,
-    SparseCoreV3Instruction, SpmemScratchpadTiler, compute_sparsecore_tag8,
+    SparseCoreBackend, SparseCoreGradientOptimizer, SparseCoreHandshakeReport, SparseCoreOp,
+    SparseCoreOptimizerConfig, SparseCoreSubcoreKind, SparseCoreTensorCoreSyncPipeline,
+    SparseCoreV2Codec, SparseCoreV2Instruction, SparseCoreV3Codec, SparseCoreV3Instruction,
+    SpmemScratchpadTiler, compute_sparsecore_tag8,
 };
 pub use self::vliw::{
     AsyncDmaSlot, ExtendedUnarySlot, JfcV2V3BundleWord, LloVliwScheduler, MatrixMxuSlot,
@@ -323,9 +335,10 @@ impl CompiledProgram {
                 },
             )
         });
-        let has_syntax_err_tok = HloLexer::tokenize(&text)
-            .iter()
-            .any(|t| matches!(t, HloToken::Ident(id) if id == "SYNTAX_ERROR"));
+        let has_syntax_err_tok = text.contains("SYNTAX_ERROR")
+            && HloLexer::tokenize(&text)
+                .iter()
+                .any(|t| matches!(t, HloToken::Ident(id) if id == "SYNTAX_ERROR"));
         if has_syntax_err_tok {
             return Err(LibTpuError::CompilationFailed {
                 reason: String::from("Explicit SYNTAX_ERROR token encountered in program"),
@@ -384,7 +397,17 @@ impl CompiledProgram {
                 )
             } else {
                 let extracted_name = Self::extract_module_name(&text);
-                let parsed = Self::parse_textual_program(&text);
+                let use_ast_fast = ["module @", "sdy.", "chlo.", "scf.for", "to_apply="]
+                    .iter()
+                    .any(|kw| text.contains(kw));
+                let parsed = if use_ast_fast
+                    && let Some(ref ast_mod) = parsed_ast_for_transforms
+                    && (!ast_mod.functions.is_empty() || !ast_mod.hlo_computations.is_empty())
+                {
+                    lower_ast_module_to_parsed_hlo(ast_mod)?
+                } else {
+                    Self::parse_textual_program(&text)
+                };
                 (
                     extracted_name,
                     parsed.primary_op,
@@ -545,7 +568,7 @@ mod tests {
 
     #[test]
     fn test_opcode_and_compile_variants() {
-        for b in 0..=100 {
+        for b in 0..=140 {
             let op = TpuOpCode::from_byte(b);
             assert!(op.is_ok());
             assert_eq!(TpuOpCode::from_raw(b), op);
@@ -6038,6 +6061,276 @@ ENTRY %main (x: f32[4]) -> f32[4] {
         rhs_sh_prog.num_partitions = 4;
         rhs_sh_prog.propagate_explicit_gspmd_shardings();
         rhs_sh_prog.run_all_passes();
+        Ok(())
+    }
+
+    #[test]
+    fn test_phase6_compiler_frontends_and_passes_100_percent_branch_closure() -> LibTpuResult<()> {
+        // 1. compiler.rs: SYNTAX_ERROR substring that is NOT the exact token `SYNTAX_ERROR`,
+        //    plus `module @` where AST parsing fails, plus `module @` where lowering fails
+        let ok_syn = CompiledProgram::compile(
+            "mlir",
+            b"module @SYNTAX_ERROR_PREFIX { func.func @main(%x: tensor<4xf32>) -> tensor<4xf32> { return %x : tensor<4xf32> } }",
+            b"",
+        )?;
+        assert_eq!(ok_syn.parameter_shapes.len(), 1);
+        let malformed_mod = CompiledProgram::compile("mlir", b"module @bad {{{", b"")?;
+        assert_eq!(malformed_mod.opcode, TpuOpCode::Identity);
+        let undef_ssa_mod = CompiledProgram::compile(
+            "mlir",
+            b"module @undef_mod { func.func @main(%x: tensor<4xf32>) -> tensor<4xf32> { %0 = stablehlo.add %x, %missing : tensor<4xf32> return %0 : tensor<4xf32> } }",
+            b"",
+        )?;
+        assert!(
+            !undef_ssa_mod.instruction_bundles.is_empty(),
+            "non-empty bundles"
+        );
+
+        // 2. opcode.rs: zero-length FusedExternalInputStride::contiguous(0) and scalar(0)
+        assert_eq!(FusedExternalInputStride::contiguous(0).mod_len, 1);
+        assert_eq!(FusedExternalInputStride::scalar(0).repeat_inner, 1);
+
+        // 3. hlo_bridge.rs: stablehlo_to_hlo_module_proto with precision_config
+        let bridge_ast = parse_mlir_ast_module(
+            r#"module @bridge_prec {
+  func.func @main(%a: tensor<2x2xf32>, %b: tensor<2x2xf32>) -> tensor<2x2xf32> {
+    %0 = "stablehlo.dot_general"(%a, %b) {dot_dimension_numbers = #stablehlo.dot<lhs_batching_dimensions = [], rhs_batching_dimensions = [], lhs_contracting_dimensions = [1], rhs_contracting_dimensions = [0]>, precision_config = [#stablehlo.precision<HIGH>, #stablehlo.precision<HIGHEST>]} : (tensor<2x2xf32>, tensor<2x2xf32>) -> tensor<2x2xf32>
+    return %0 : tensor<2x2xf32>
+  }
+}"#,
+        )?;
+        let bridged_proto = stablehlo_to_hlo_module_proto(&bridge_ast)?;
+        assert!(
+            bridged_proto
+                .computations
+                .iter()
+                .flat_map(|c| c.instructions.iter())
+                .any(|i| i.precision_config.is_some())
+        );
+
+        // 4. hlo_parser.rs: hlo_proto_to_ast with empty PrecisionConfig, algorithm-only PrecisionConfig, and DefaultBf16 PrecisionConfig
+        let mut hlo_p = bridged_proto;
+        if let Some(comp) = hlo_p.computations.first_mut() {
+            comp.instructions.push(HloInstructionProto {
+                id: 90,
+                name: String::from("dot_empty_pc"),
+                opcode: String::from("dot"),
+                shape: Some(ShapeProto {
+                    element_type: ElementType::F32.as_raw(),
+                    dimensions: vec![2, 2],
+                    ..ShapeProto::default()
+                }),
+                operand_ids: vec![1, 2],
+                precision_config: Some(crate::proto::PrecisionConfig {
+                    operand_precision: Vec::new(),
+                    algorithm: 0,
+                }),
+                ..HloInstructionProto::default()
+            });
+            comp.instructions.push(HloInstructionProto {
+                id: 91,
+                name: String::from("dot_alg_only"),
+                opcode: String::from("dot"),
+                shape: Some(ShapeProto {
+                    element_type: ElementType::F32.as_raw(),
+                    dimensions: vec![2, 2],
+                    ..ShapeProto::default()
+                }),
+                operand_ids: vec![1, 2],
+                precision_config: Some(crate::proto::PrecisionConfig {
+                    operand_precision: Vec::new(),
+                    algorithm: 12,
+                }),
+                ..HloInstructionProto::default()
+            });
+            comp.instructions.push(HloInstructionProto {
+                id: 92,
+                name: String::from("dot_default_pc"),
+                opcode: String::from("dot"),
+                shape: Some(ShapeProto {
+                    element_type: ElementType::F32.as_raw(),
+                    dimensions: vec![2, 2],
+                    ..ShapeProto::default()
+                }),
+                operand_ids: vec![1, 2],
+                precision_config: Some(crate::proto::PrecisionConfig {
+                    operand_precision: vec![0, 0],
+                    algorithm: 0,
+                }),
+                ..HloInstructionProto::default()
+            });
+        }
+        let converted_ast = hlo_proto_to_ast(&hlo_p);
+        assert!(
+            !converted_ast.hlo_computations.is_empty(),
+            "non-empty comps"
+        );
+
+        // 5. lexer.rs: parse_instruction_attrs with PRECISION + DEFAULT, and direct parse_textual_program branches
+        let def_attrs = CompiledProgram::parse_instruction_attrs(
+            "%0 = f32[2,2] dot(%a, %b), precision_config={DEFAULT,DEFAULT}",
+            &[],
+            ElementType::F32,
+        );
+        assert_eq!(
+            def_attrs.precision_mode,
+            crate::types::PrecisionMode::DefaultBf16
+        );
+        let direct_mlir = CompiledProgram::parse_textual_program(
+            "module @ok { func.func @main(%x: tensor<4xf32>) -> tensor<4xf32> { return %x : tensor<4xf32> } }",
+        );
+        assert_eq!(direct_mlir.parameter_shapes.len(), 1);
+        let direct_empty = CompiledProgram::parse_textual_program("module @empty {}");
+        assert!(
+            !direct_empty.bundles.is_empty(),
+            "non-empty empty-mod bundles"
+        );
+        let direct_hlo = CompiledProgram::parse_textual_program(
+            "HloModule m\n%sub (x: f32[4]) -> f32[4] {\n  ROOT %x = f32[4] parameter(0)\n}\nENTRY %main (a: f32[4]) -> f32[4] {\n  ROOT %c = f32[4] call(%a), to_apply=%sub\n}",
+        );
+        assert!(!direct_hlo.bundles.is_empty(), "non-empty hlo bundles");
+
+        // 6. parser.rs: classify_ast_operation reduce applies_op variants + Phase 3/6 opcodes + custom assembly batching_dims/applies/number-colon
+        for (ap_op, expected) in [
+            ("stablehlo.maximum", TpuOpCode::ReduceMax),
+            ("stablehlo.max", TpuOpCode::ReduceMax),
+            ("stablehlo.minimum", TpuOpCode::ReduceMin),
+            ("stablehlo.min", TpuOpCode::ReduceMin),
+            ("stablehlo.and", TpuOpCode::And),
+            ("stablehlo.or", TpuOpCode::Or),
+        ] {
+            let mut attrs = std::collections::BTreeMap::new();
+            attrs.insert(
+                String::from("applies_op"),
+                MlirAttribute::String(String::from(ap_op)),
+            );
+            assert_eq!(
+                classify_ast_operation(
+                    DialectKind::StableHlo,
+                    "reduce",
+                    ElementType::F32,
+                    &attrs,
+                    &[]
+                ),
+                AstOpKind::HardwareOp(expected)
+            );
+        }
+        for (mnem, expected) in [
+            ("erf_inv", TpuOpCode::ErfInv),
+            ("threefry2x32_fused", TpuOpCode::Threefry2x32Fused),
+            ("fused_elementwise", TpuOpCode::FusedElementwise),
+            ("diagonal_extract", TpuOpCode::DiagonalExtract),
+            ("trace_sum", TpuOpCode::TraceSum),
+            ("outer_product_f32", TpuOpCode::OuterProductF32),
+        ] {
+            assert_eq!(
+                classify_ast_operation(
+                    DialectKind::StableHlo,
+                    mnem,
+                    ElementType::F32,
+                    &std::collections::BTreeMap::new(),
+                    &[]
+                ),
+                AstOpKind::HardwareOp(expected)
+            );
+        }
+        let custom_asm_ast = parse_mlir_ast_module(
+            r"module @custom_asm {
+  func.func @main(%a: tensor<2x2xf32>, %b: tensor<2x2xf32>, %c: complex<f32>, %d: complex<f64>) -> tensor<2xf32> {
+    %0 = stablehlo.dot_general %a, %b, batching_dims = [0] x [0], contracting_dims = [1] precision = [DEFAULT] : (tensor<2x2xf32>, tensor<2x2xf32>) -> tensor<2xf32>
+    return %0 : tensor<2xf32>
+  }
+}",
+        )?;
+        assert_eq!(custom_asm_ast.functions.len(), 1);
+        let attr_toks = HloLexer::tokenize_spanned("0 : complex<f32>");
+        let mut attr_parser = MlirModuleParser::new(&attr_toks);
+        let parsed_int_attr = attr_parser.parse_attribute()?;
+        assert!(matches!(parsed_int_attr, MlirAttribute::Integer { .. }));
+        assert!(
+            parse_mlir_ast_module(
+                r"module @custom_applies_non_ident {
+  func.func @main(%a: tensor<2x2xf32>, %init: tensor<f32>) -> tensor<2xf32> {
+    %1 = stablehlo.reduce(%a init: %init) applies 0 across dimensions = [1] : (tensor<2x2xf32>, custom_ty<f32>) -> tensor<2xf32>
+    return %1 : tensor<2xf32>
+  }
+}",
+            )
+            .is_err()
+        );
+
+        // 7. passes.rs: shape inference on DiagonalExtract / TraceSum / OuterProductF32 + CompareEq CSE
+        let mut p_prog = CompiledProgram::compile(
+            "mlir",
+            b"module @p { func.func @main(%a: tensor<4x4xf32>, %v: tensor<4xf32>) -> tensor<4x4xf32> { return %a : tensor<4x4xf32> } }",
+            b"",
+        )?;
+        let sh_4x4 = Shape::new(ElementType::F32, vec![4, 4], None, None)?;
+        p_prog.instruction_bundles = vec![
+            TpuInstructionBundle {
+                pc_offset: 0,
+                opcode: TpuOpCode::DiagonalExtract,
+                operand_slots: vec![0],
+                output_slot: 2,
+                sync_flag_id: 1,
+                attrs: InstructionAttrs::default(),
+            },
+            TpuInstructionBundle {
+                pc_offset: 1,
+                opcode: TpuOpCode::TraceSum,
+                operand_slots: vec![0],
+                output_slot: 3,
+                sync_flag_id: 2,
+                attrs: InstructionAttrs::default(),
+            },
+            TpuInstructionBundle {
+                pc_offset: 2,
+                opcode: TpuOpCode::OuterProductF32,
+                operand_slots: vec![1, 1],
+                output_slot: 4,
+                sync_flag_id: 3,
+                attrs: InstructionAttrs::default(),
+            },
+            TpuInstructionBundle {
+                pc_offset: 3,
+                opcode: TpuOpCode::CompareEq,
+                operand_slots: vec![1, 0],
+                output_slot: 5,
+                sync_flag_id: 4,
+                attrs: InstructionAttrs {
+                    input_shapes: vec![sh_4x4.clone(), sh_4x4],
+                    comparison_direction: String::from("EQ"),
+                    ..InstructionAttrs::default()
+                },
+            },
+            TpuInstructionBundle {
+                pc_offset: 4,
+                opcode: TpuOpCode::CompareEq,
+                operand_slots: vec![1, 0],
+                output_slot: 6,
+                sync_flag_id: 5,
+                attrs: InstructionAttrs {
+                    comparison_direction: String::from("LT"),
+                    ..InstructionAttrs::default()
+                },
+            },
+            TpuInstructionBundle {
+                pc_offset: 5,
+                opcode: TpuOpCode::AddF32,
+                operand_slots: vec![1, 0],
+                output_slot: 7,
+                sync_flag_id: 6,
+                attrs: InstructionAttrs::default(),
+            },
+        ];
+        p_prog.output_slots = vec![2, 3, 4, 5, 6, 7];
+        p_prog.pass_hlo_verification_and_shape_inference();
+        // Clear input_shapes on bundle 5 to exercise `bundle.attrs.input_shapes.len() == 2` false branch in CSE
+        if let Some(last_add) = p_prog.instruction_bundles.get_mut(5) {
+            last_add.attrs.input_shapes.clear();
+        }
+        p_prog.pass_common_subexpression_elimination();
+        assert_eq!(p_prog.instruction_bundles.len(), 6);
         Ok(())
     }
 }

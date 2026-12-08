@@ -580,6 +580,7 @@ def test_hooks_and_cli_dispatch(tmp_path: Path) -> None:
         assert pc.main(["lint"]) == 0
         assert pc.main(["abi"]) == 0
         assert pc.main(["proto-sync"]) == 0
+        assert pc.main(["benchmarks"]) == 0
         assert pc.main(["test"]) == 0
         assert pc.main(["shields"]) == 0
         assert pc.main(["all"]) == 0
@@ -1471,3 +1472,77 @@ def test_verify_workspace_ast_invariants(tmp_path: Path) -> None:
         encoding="utf-8",
     )
     assert pc.calculate_python_doc_coverage(py_ret_ws) == (8, 9)
+
+
+def test_simd_indexing_benchmark_drift_and_no_git_push_invariants(tmp_path: Path) -> None:
+    """Verifies SIMD portable twin checks, indexing_slicing bans, benchmark sync, and zero git push.
+
+    Args:
+        tmp_path: Temporary directory fixture provided by pytest.
+    """
+    real_root = pc.get_repo_root()
+    scripts_dir = real_root / "scripts"
+    banned_push_phrase = "git" + " push"
+    script_files = [
+        p
+        for p in sorted(scripts_dir.rglob("*"))
+        if p.is_file() and p.suffix in (".py", ".sh", ".cmd")
+    ]
+    assert len(script_files) >= 5
+    for script_path in script_files:
+        assert banned_push_phrase not in script_path.read_text(encoding="utf-8"), (
+            f"Forbidden git push found in {script_path}"
+        )
+
+    assert pc.hook_benchmarks(real_root, check_only=True) == 0
+    assert pc.hook_benchmarks(tmp_path, check_only=True) == 0
+
+    drifted_ws = tmp_path / "drifted_ws"
+    drifted_ws.mkdir()
+    (drifted_ws / "BENCHMARKS.md").write_text(
+        "# Broken benchmarks without markers\n", encoding="utf-8"
+    )
+    assert pc.hook_benchmarks(drifted_ws, check_only=True) == 1
+    assert pc.hook_clippy(drifted_ws, check_only=True) == 1
+
+    inv_ws = tmp_path / "inv_ws"
+    new_mod_dir = inv_ws / "crates" / "libtpu-core" / "src"
+    new_mod_dir.mkdir(parents=True)
+    (new_mod_dir / "new_simd.rs").write_text(
+        "//! New SIMD module.\n"
+        "#[allow(clippy::indexing_slicing)]\n"
+        '#[cfg(target_arch = "aarch64")]\n'
+        "pub fn bad_simd() {}\n",
+        encoding="utf-8",
+    )
+    bad_scripts = inv_ws / "scripts"
+    bad_scripts.mkdir(parents=True)
+    (bad_scripts / "bad_runner.sh").write_text(
+        f"#!/bin/sh\n{banned_push_phrase} origin master\n",
+        encoding="utf-8",
+    )
+    (bad_scripts / "note.txt").write_text("ignored non-script\n", encoding="utf-8")
+    inv_errs = pc.verify_workspace_ast_invariants(inv_ws)
+    assert any("unverified allow(clippy::indexing_slicing) in new module" in e for e in inv_errs)
+    assert any(
+        "target_arch SIMD wrapper missing unit-tested ScalarPortable twin" in e for e in inv_errs
+    )
+    assert any("forbidden git remote push invocation" in e for e in inv_errs)
+
+    good_simd_ws = tmp_path / "good_simd_ws"
+    good_mod_dir = good_simd_ws / "crates" / "libtpu-core" / "src"
+    good_mod_dir.mkdir(parents=True)
+    (good_mod_dir / "good_simd.rs").write_text(
+        "//! Verified SIMD module.\n"
+        "pub enum Isa { ScalarPortable }\n"
+        '#[cfg(target_arch = "aarch64")]\n'
+        "pub fn good_simd() -> Isa { Isa::ScalarPortable }\n"
+        "#[cfg(test)]\n"
+        "mod tests {\n"
+        "    use super::*;\n"
+        "    #[test]\n"
+        "    fn t() { let _ = Isa::ScalarPortable; }\n"
+        "}\n",
+        encoding="utf-8",
+    )
+    assert pc.verify_workspace_ast_invariants(good_simd_ws) == []

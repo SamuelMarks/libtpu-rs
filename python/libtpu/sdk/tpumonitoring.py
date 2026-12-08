@@ -502,3 +502,96 @@ def get_core_state_summary(include_hlo_info: bool = False) -> str:
         return client.get_core_state_summary(include_hlo_info=include_hlo_info)
     finally:
         client.close()
+
+
+class Phase5Telemetry:
+    """Phase 5 hardware sequencer, optical ICI, `SparseCore`, and autotuner telemetry snapshot.
+
+    Attributes:
+        sequencer_ready_mask: 64-bit bitmask of logical TPU devices with HIB/PLL sequencer ready.
+        ici_link_health_bits: Combined `IciLinkHealthFlags` bitmask across active optical ICI ports.
+        ici_fec_symbol_errors: Cumulative optical ICI FEC corrected symbol error count.
+        ici_credit_stall_cycles: Cumulative optical ICI virtual-channel credit stall cycles.
+        ici_bypass_reroutes: Cumulative live BFS fault-bypass optical ICI reroute count.
+        sparsecore_subcore_active_mask: Active `SparseCore` subcore bitmask (`SC0..SC3`).
+        sparsecore_dispatches: Cumulative `SparseCore` V2/V3 hardware stream dispatch count.
+        sparsecore_cycles: Cumulative retired `SparseCore` execution cycles.
+        autotuner_cache_hits: Cumulative `Blake3` schedule autotuner cache hit count.
+        autotuner_cache_misses: Cumulative `Blake3` schedule autotuner cache miss count.
+        autotuner_candidates_evaluated: Cumulative candidate schedules evaluated by autotuner.
+    """
+
+    def __init__(
+        self,
+        sequencer_ready_mask: int,
+        ici_link_health_bits: int,
+        ici_fec_symbol_errors: int,
+        ici_credit_stall_cycles: int,
+        ici_bypass_reroutes: int,
+        sparsecore_subcore_active_mask: int,
+        sparsecore_dispatches: int,
+        sparsecore_cycles: int,
+        autotuner_cache_hits: int,
+        autotuner_cache_misses: int,
+        autotuner_candidates_evaluated: int,
+    ) -> None:
+        """Initializes a `Phase5Telemetry` snapshot.
+
+        Args:
+            sequencer_ready_mask: 64-bit bitmask of logical TPU devices with sequencer ready.
+            ici_link_health_bits: Combined `IciLinkHealthFlags` bitmask across optical ICI ports.
+            ici_fec_symbol_errors: Cumulative optical ICI FEC corrected symbol error count.
+            ici_credit_stall_cycles: Cumulative optical ICI virtual-channel credit stall cycles.
+            ici_bypass_reroutes: Cumulative live BFS fault-bypass optical ICI reroute count.
+            sparsecore_subcore_active_mask: Active `SparseCore` subcore bitmask (`SC0..SC3`).
+            sparsecore_dispatches: Cumulative `SparseCore` V2/V3 hardware stream dispatch count.
+            sparsecore_cycles: Cumulative retired `SparseCore` execution cycles.
+            autotuner_cache_hits: Cumulative `Blake3` schedule autotuner cache hit count.
+            autotuner_cache_misses: Cumulative `Blake3` schedule autotuner cache miss count.
+            autotuner_candidates_evaluated: Cumulative candidate schedules evaluated.
+        """
+        self.sequencer_ready_mask: int = sequencer_ready_mask
+        self.ici_link_health_bits: int = ici_link_health_bits
+        self.ici_fec_symbol_errors: int = ici_fec_symbol_errors
+        self.ici_credit_stall_cycles: int = ici_credit_stall_cycles
+        self.ici_bypass_reroutes: int = ici_bypass_reroutes
+        self.sparsecore_subcore_active_mask: int = sparsecore_subcore_active_mask
+        self.sparsecore_dispatches: int = sparsecore_dispatches
+        self.sparsecore_cycles: int = sparsecore_cycles
+        self.autotuner_cache_hits: int = autotuner_cache_hits
+        self.autotuner_cache_misses: int = autotuner_cache_misses
+        self.autotuner_candidates_evaluated: int = autotuner_candidates_evaluated
+
+    def sparsecore_utilization_pct(self) -> float:
+        """Computes active `SparseCore` subcore utilization percentage across `SC0..SC3`.
+
+        Returns:
+            Percentage (`0.0..=100.0`) of active subcores in `SC0..SC3`.
+        """
+        active = bin(int(self.sparsecore_subcore_active_mask & 0x0F)).count("1")
+        return (float(active) / 4.0) * 100.0
+
+
+def get_phase5_telemetry() -> Phase5Telemetry:
+    """Queries an atomic `Phase5Telemetry` snapshot from `SharedTpuRuntimeState`.
+
+    Returns:
+        Populated `Phase5Telemetry` snapshot instance.
+    """
+    sdk_mod = libtpu.load_native_sdk_module()
+    raw: tuple[int, int, int, int, int, int, int, int, int, int, int] = (
+        sdk_mod.get_phase5_telemetry()
+    )
+    return Phase5Telemetry(
+        sequencer_ready_mask=int(raw[0]),
+        ici_link_health_bits=int(raw[1]),
+        ici_fec_symbol_errors=int(raw[2]),
+        ici_credit_stall_cycles=int(raw[3]),
+        ici_bypass_reroutes=int(raw[4]),
+        sparsecore_subcore_active_mask=int(raw[5]),
+        sparsecore_dispatches=int(raw[6]),
+        sparsecore_cycles=int(raw[7]),
+        autotuner_cache_hits=int(raw[8]),
+        autotuner_cache_misses=int(raw[9]),
+        autotuner_candidates_evaluated=int(raw[10]),
+    )

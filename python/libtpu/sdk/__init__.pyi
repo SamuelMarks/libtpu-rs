@@ -28,6 +28,9 @@ from libtpu.sdk.tpumonitoring import (
     LibtpuSdkMetric as LibtpuSdkMetric,
 )
 from libtpu.sdk.tpumonitoring import (
+    Phase5Telemetry as Phase5Telemetry,
+)
+from libtpu.sdk.tpumonitoring import (
     SdkClient as SdkClient,
 )
 from libtpu.sdk.tpumonitoring import (
@@ -40,18 +43,23 @@ from libtpu.sdk.tpumonitoring import (
     get_metric as get_metric,
 )
 from libtpu.sdk.tpumonitoring import (
+    get_phase5_telemetry as get_phase5_telemetry,
+)
+from libtpu.sdk.tpumonitoring import (
     list_supported_metrics as list_supported_metrics,
 )
 
 __all__ = [
     "ChipCoordinates",
     "LibtpuSdkMetric",
+    "Phase5Telemetry",
     "SdkClient",
     "debug",
     "diagnostics",
     "get_chip_coordinates",
     "get_core_state_summary",
     "get_metric",
+    "get_phase5_telemetry",
     "get_sdk_c_api_capsule",
     "list_supported_metrics",
     "load_native_sdk_module",

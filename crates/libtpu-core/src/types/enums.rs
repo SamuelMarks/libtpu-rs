@@ -9,7 +9,8 @@
 //! and device memory spaces ([`MemoryKind`]).
 
 use crate::error::{LibTpuError, LibTpuResult};
-use derive_more::Display;
+use crate::types::element::ElementType;
+use derive_more::{Add, Display, From, Into, Sub};
 use num_enum::{IntoPrimitive, TryFromPrimitive};
 
 /// Hardware-to-host command opcode (`tpu.HostCommandOpcodeProto` / `TN_QUEUE_CONTINUATION`).
@@ -724,6 +725,184 @@ pub enum CoordinationOpcode {
 /// Type alias for [`CoordinationOpcode`] (`CoordinationMethodId`).
 pub type CoordinationMethodId = CoordinationOpcode;
 
+/// Floating-point contraction rounding and accumulation mode (`PrecisionMode`) mapped 1:1 from
+/// `OpenXLA` `xla::PrecisionConfig::Precision` (`0..=2`) and `#stablehlo<precision ...>` attributes.
+#[repr(u8)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Display)]
+pub enum PrecisionMode {
+    /// `OpenXLA` `DEFAULT` (`0`): rounds `F32` inputs to IEEE-754 round-to-nearest-even `BF16`
+    /// prior to `F32` systolic accumulation (exact Cloud TPU MXU default hardware behavior).
+    #[default]
+    #[display("DEFAULT")]
+    DefaultBf16 = 0,
+    /// `OpenXLA` `HIGH` (`1`): decomposes `F32` operands into `hi_bf16 + lo_bf16` (`3`-pass / `6`-pass
+    /// BF16 systolic FMA algorithm) with `F32` accumulation.
+    #[display("HIGH")]
+    HighBf16ThreePass = 1,
+    /// `OpenXLA` `HIGHEST` (`2`): full IEEE-754 `F32` FMA accumulation (`jax.lax.Precision.HIGHEST`).
+    #[display("HIGHEST")]
+    HighestF32 = 2,
+    /// Full IEEE-754 `F64` double-precision contraction (`ExactF64`).
+    #[display("EXACT_F64")]
+    ExactF64 = 3,
+}
+
+impl PrecisionMode {
+    /// Maps an `OpenXLA` `xla::PrecisionConfig::Precision` protobuf integer (`0` = `DEFAULT`,
+    /// `1` = `HIGH`, `2` = `HIGHEST`) and operand [`ElementType`] to a [`PrecisionMode`].
+    ///
+    /// # Arguments
+    ///
+    /// * `raw` - Raw `xla::PrecisionConfig::Precision` discriminant (`0..=2`).
+    /// * `elem_type` - Operand [`ElementType`] (`F64` promotes to [`Self::ExactF64`]).
+    #[must_use]
+    pub const fn from_xla_precision_proto(raw: i32, elem_type: ElementType) -> Self {
+        if matches!(elem_type, ElementType::F64 | ElementType::C128) {
+            return Self::ExactF64;
+        }
+        match raw {
+            0 => Self::DefaultBf16,
+            1 => Self::HighBf16ThreePass,
+            _ => Self::HighestF32,
+        }
+    }
+
+    /// Parses a textual `StableHLO` `#stablehlo<precision ...>` attribute token into [`PrecisionMode`].
+    ///
+    /// # Arguments
+    ///
+    /// * `token` - Case-insensitive precision token (`"DEFAULT"`, `"HIGH"`, `"HIGHEST"`, `"EXACT_F64"`).
+    /// * `elem_type` - Operand [`ElementType`] (`F64` promotes to [`Self::ExactF64`]).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LibTpuError::InvalidArgument`] if `token` is not a recognized precision level.
+    pub fn from_stablehlo_attr(token: &str, elem_type: ElementType) -> LibTpuResult<Self> {
+        if matches!(elem_type, ElementType::F64 | ElementType::C128) {
+            return Ok(Self::ExactF64);
+        }
+        match token.trim().to_ascii_uppercase().as_str() {
+            "DEFAULT" => Ok(Self::DefaultBf16),
+            "HIGH" => Ok(Self::HighBf16ThreePass),
+            "HIGHEST" => Ok(Self::HighestF32),
+            "EXACT_F64" | "F64" => Ok(Self::ExactF64),
+            other => Err(LibTpuError::InvalidArgument {
+                parameter: "precision_config",
+                reason: format!("unrecognized StableHLO precision token '{other}'"),
+            }),
+        }
+    }
+
+    /// Returns the raw 8-bit discriminant of this [`PrecisionMode`].
+    #[must_use]
+    pub const fn as_raw(self) -> u8 {
+        self as u8
+    }
+
+    /// Resolves an `OpenXLA` `PrecisionConfig` protobuf (`operand_precision` list and `algorithm`
+    /// enum) and operand [`ElementType`] into a [`PrecisionMode`].
+    ///
+    /// # Arguments
+    ///
+    /// * `operand_precision` - Slice of `xla::PrecisionConfig::Precision` discriminants (`0..=2`).
+    /// * `algorithm` - Raw `xla::PrecisionConfig::Algorithm` discriminant (`0..=15`).
+    /// * `elem_type` - Operand [`ElementType`] (`F64` / `C128` promotes to [`Self::ExactF64`]).
+    #[must_use]
+    pub fn from_xla_precision_config(
+        operand_precision: &[i32],
+        algorithm: i32,
+        elem_type: ElementType,
+    ) -> Self {
+        if matches!(elem_type, ElementType::F64 | ElementType::C128) {
+            return Self::ExactF64;
+        }
+        match algorithm {
+            5 | 6 => Self::DefaultBf16,
+            7..=9 => Self::HighBf16ThreePass,
+            10 | 11 | 13 => Self::HighestF32,
+            12 => Self::ExactF64,
+            _ => {
+                let max_prec = operand_precision.iter().copied().max().unwrap_or(0);
+                Self::from_xla_precision_proto(max_prec, elem_type)
+            }
+        }
+    }
+}
+
+/// Compiler kernel-fusion region classification (`FusionKind`).
+#[repr(u8)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Display)]
+pub enum FusionKind {
+    /// Elementwise unary/binary/ternary DAG loop fusion (`kLoop`).
+    #[default]
+    #[display("kLoop")]
+    LoopElementwise = 0,
+    /// Producer prologue + reduction + epilogue tile fusion (`kInput`).
+    #[display("kInput")]
+    InputReduction = 1,
+    /// `DotGeneral` / `Convolution` contraction + bias/activation epilogue fusion (`kOutput`).
+    #[display("kOutput")]
+    OutputDotEpilogue = 2,
+    /// Counter-based Threefry `2x32` / Philox round-chain + distribution fusion (`kThreefryPrng`).
+    #[display("kThreefryPrng")]
+    ThreefryPrngRoundChain = 3,
+    /// `CHLO` minimax rational / Chebyshev polynomial evaluation fusion (`kChloPolynomial`).
+    #[display("kChloPolynomial")]
+    ChloChebyshevPolynomial = 4,
+    /// Multi-output sibling consumer fusion sharing common producers (`kMultiOutput`).
+    #[display("kMultiOutput")]
+    MultiOutputSibling = 5,
+}
+
+impl FusionKind {
+    /// Converts a raw 8-bit fusion discriminant into [`FusionKind`].
+    ///
+    /// # Arguments
+    ///
+    /// * `raw` - Raw fusion discriminant (`0..=5`).
+    #[must_use]
+    pub const fn from_raw(raw: u8) -> Self {
+        match raw {
+            0 => Self::LoopElementwise,
+            1 => Self::InputReduction,
+            2 => Self::OutputDotEpilogue,
+            3 => Self::ThreefryPrngRoundChain,
+            4 => Self::ChloChebyshevPolynomial,
+            _ => Self::MultiOutputSibling,
+        }
+    }
+
+    /// Returns the raw 8-bit discriminant of this [`FusionKind`].
+    #[must_use]
+    pub const fn as_raw(self) -> u8 {
+        self as u8
+    }
+}
+
+/// Strongly-typed compiler fusion region identifier (`FusionRegionId`).
+#[repr(transparent)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Display, From, Into, Add, Sub,
+)]
+#[display("fusion_{_0}")]
+pub struct FusionRegionId(pub u32);
+
+impl FusionRegionId {
+    /// Checked increment returning the next sequential [`FusionRegionId`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LibTpuError::NumericOverflow`] if `self.0 == u32::MAX`.
+    pub const fn checked_next(self) -> LibTpuResult<Self> {
+        match self.0.checked_add(1) {
+            Some(next) => Ok(Self(next)),
+            None => Err(LibTpuError::NumericOverflow {
+                context: "FusionRegionId",
+            }),
+        }
+    }
+}
+
 #[cfg(test)]
 #[allow(clippy::cognitive_complexity, clippy::too_many_lines)]
 #[cfg_attr(coverage_nightly, coverage(off))]
@@ -888,5 +1067,100 @@ mod tests {
             assert_ne!(cop.to_string(), "");
             assert_ne!(format!("{cop:?}"), "");
         }
+
+        assert_eq!(PrecisionMode::default(), PrecisionMode::DefaultBf16);
+        assert_eq!(
+            PrecisionMode::from_xla_precision_proto(0, ElementType::F32),
+            PrecisionMode::DefaultBf16
+        );
+        assert_eq!(
+            PrecisionMode::from_xla_precision_proto(1, ElementType::F32),
+            PrecisionMode::HighBf16ThreePass
+        );
+        assert_eq!(
+            PrecisionMode::from_xla_precision_proto(2, ElementType::F32),
+            PrecisionMode::HighestF32
+        );
+        assert_eq!(
+            PrecisionMode::from_xla_precision_proto(0, ElementType::F64),
+            PrecisionMode::ExactF64
+        );
+        assert_eq!(
+            PrecisionMode::from_xla_precision_proto(0, ElementType::C128),
+            PrecisionMode::ExactF64
+        );
+        assert_eq!(
+            PrecisionMode::from_stablehlo_attr("DEFAULT", ElementType::F32).ok(),
+            Some(PrecisionMode::DefaultBf16)
+        );
+        assert_eq!(
+            PrecisionMode::from_stablehlo_attr("high", ElementType::F32).ok(),
+            Some(PrecisionMode::HighBf16ThreePass)
+        );
+        assert_eq!(
+            PrecisionMode::from_stablehlo_attr("HIGHEST", ElementType::F32).ok(),
+            Some(PrecisionMode::HighestF32)
+        );
+        assert_eq!(
+            PrecisionMode::from_stablehlo_attr("EXACT_F64", ElementType::F32).ok(),
+            Some(PrecisionMode::ExactF64)
+        );
+        assert_eq!(
+            PrecisionMode::from_stablehlo_attr("DEFAULT", ElementType::F64).ok(),
+            Some(PrecisionMode::ExactF64)
+        );
+        assert!(PrecisionMode::from_stablehlo_attr("BOGUS", ElementType::F32).is_err());
+        assert_eq!(
+            PrecisionMode::from_xla_precision_config(&[], 0, ElementType::F64),
+            PrecisionMode::ExactF64
+        );
+        assert_eq!(
+            PrecisionMode::from_xla_precision_config(&[2], 6, ElementType::F32),
+            PrecisionMode::DefaultBf16
+        );
+        assert_eq!(
+            PrecisionMode::from_xla_precision_config(&[0], 7, ElementType::F32),
+            PrecisionMode::HighBf16ThreePass
+        );
+        assert_eq!(
+            PrecisionMode::from_xla_precision_config(&[0], 11, ElementType::F32),
+            PrecisionMode::HighestF32
+        );
+        assert_eq!(
+            PrecisionMode::from_xla_precision_config(&[0], 12, ElementType::F32),
+            PrecisionMode::ExactF64
+        );
+        assert_eq!(
+            PrecisionMode::from_xla_precision_config(&[0, 1], 0, ElementType::F32),
+            PrecisionMode::HighBf16ThreePass
+        );
+        for pm in [
+            PrecisionMode::DefaultBf16,
+            PrecisionMode::HighBf16ThreePass,
+            PrecisionMode::HighestF32,
+            PrecisionMode::ExactF64,
+        ] {
+            assert!(pm.as_raw() <= 3);
+            assert_ne!(pm.to_string(), "");
+            assert_ne!(format!("{pm:?}"), "");
+        }
+
+        assert_eq!(FusionKind::default(), FusionKind::LoopElementwise);
+        for raw_fk in 0_u8..=6 {
+            let fk = FusionKind::from_raw(raw_fk);
+            assert!(fk.as_raw() <= 5);
+            assert_ne!(fk.to_string(), "");
+            assert_ne!(format!("{fk:?}"), "");
+        }
+
+        let fid = FusionRegionId::from(0_u32);
+        let fid_next = fid.checked_next();
+        assert_eq!(fid_next.ok(), Some(FusionRegionId(1)));
+        assert_eq!(u32::from(FusionRegionId(7)), 7);
+        assert_eq!(FusionRegionId(2) + FusionRegionId(3), FusionRegionId(5));
+        assert_eq!(FusionRegionId(5) - FusionRegionId(2), FusionRegionId(3));
+        assert_eq!(fid.to_string(), "fusion_0");
+        assert_ne!(format!("{fid:?}"), "");
+        assert!(FusionRegionId(u32::MAX).checked_next().is_err());
     }
 }

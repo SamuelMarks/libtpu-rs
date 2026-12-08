@@ -1,0 +1,3139 @@
+//! Transitive multi-hop elementwise DAG fusion, reduction/dot-epilogue fusion, and algebraic
+//! basis/diagonal/trace/outer-product folding over lowered [`TpuInstructionBundle`] streams.
+
+use crate::compiler::opcode::{
+    FusedElementwiseDag, FusedExternalInputStride, FusedMicroInstruction, FusedOperandSource,
+    InstructionAttrs, TpuInstructionBundle, TpuOpCode,
+};
+use crate::types::{CollectiveReductionOp, ElementType, FusionKind, FusionRegionId, Shape};
+use std::collections::{BTreeMap, BTreeSet};
+
+/// Maximum number of micro-instructions packed into a single [`FusedElementwiseDag`].
+const MAX_DAG_MICRO_OPS: usize = 60;
+
+/// Maximum square matrix dimension `N` for compile-time constant folding of structural `eye(N)` graphs.
+const MAX_CONST_FOLD_EYE_DIM: usize = 128;
+
+/// Encodes a StableHLO/HLO comparison direction string into the compact `0..=5` [`FusedMicroInstruction::cmp_dir`] code.
+///
+/// # Arguments
+///
+/// * `opcode` - Comparison [`TpuOpCode`] (`CompareEq`, `CompareLt`, or `CompareGt`).
+/// * `dir` - Optional direction string (`"EQ"`, `"NE"`, `"LT"`, `"LE"`, `"GT"`, `"GE"`).
+#[must_use]
+pub fn encode_fused_cmp_dir(opcode: TpuOpCode, dir: &str) -> u8 {
+    match (opcode, dir) {
+        (_, "NE") => 1,
+        (_, "LT") => 2,
+        (_, "LE") => 3,
+        (_, "GT") => 4,
+        (_, "GE") => 5,
+        (_, "EQ") | (TpuOpCode::CompareEq, _) => 0,
+        (TpuOpCode::CompareLt, _) => 2,
+        _ => 4,
+    }
+}
+
+/// Evaluates a compact `0..=5` comparison code on two `f32` scalars, returning `1.0` for `true` and `0.0` for `false`.
+///
+/// # Arguments
+///
+/// * `cmp_dir` - Encoded comparison direction (`0 = EQ`, `1 = NE`, `2 = LT`, `3 = LE`, `4 = GT`, `5 = GE`).
+/// * `lhs` - Left-hand `f32` operand.
+/// * `rhs` - Right-hand `f32` operand.
+#[inline]
+#[must_use]
+#[allow(clippy::float_cmp)]
+pub fn eval_fused_cmp_f32(cmp_dir: u8, lhs: f32, rhs: f32) -> f32 {
+    let bit = match cmp_dir {
+        0 => lhs == rhs,
+        1 => lhs != rhs,
+        2 => lhs < rhs,
+        3 => lhs <= rhs,
+        4 => lhs > rhs,
+        _ => lhs >= rhs,
+    };
+    if bit { 1.0_f32 } else { 0.0_f32 }
+}
+
+/// Simplifies lowered [`TpuInstructionBundle`] graphs for Jacobian basis contractions (`dot(x, eye(N))`,
+/// `dot(eye(N), x)`), nested broadcasts, identity slices, `OuterProductF32`, `DiagonalExtract`,
+/// and `TraceSum`.
+///
+/// # Arguments
+///
+/// * `bundles` - Mutable lowered [`TpuInstructionBundle`] sequence.
+/// * `output_slots` - Live-out program result slots that must remain defined.
+#[allow(clippy::too_many_lines)]
+pub fn simplify_algebraic_basis_and_linalg_bundles(
+    bundles: &mut Vec<TpuInstructionBundle>,
+    output_slots: &[usize],
+) -> usize {
+    let mut rewrites = 0_usize;
+    let mut bypassed_candidate_slots: BTreeSet<usize> = BTreeSet::new();
+
+    // Map `slot -> (src_slot, broadcast_dims, src_shape)` for nested BroadcastInDim composition.
+    let mut bcast_chain: BTreeMap<usize, (usize, Vec<usize>, Option<Shape>)> = BTreeMap::new();
+    // Map `slot -> (square_dim_n, iota_axis)` for 2D `[N, N]` Iota streams.
+    let mut iota_2d_slots: BTreeMap<usize, (usize, usize)> = BTreeMap::new();
+    // Map `slot -> len_k` for 1D `[K]` `0..K` index streams (including negative-index wrap select).
+    let mut iota_1d_slots: BTreeMap<usize, usize> = BTreeMap::new();
+    // Set of `[K, 2]` `[i, i]` diagonal gather index tensors.
+    let mut diag_gather_idx_slots: BTreeSet<usize> = BTreeSet::new();
+    // Map `slot -> square_dim_n` for `[N, N]` `Pred` identity masks (`iota0 == iota1`).
+    let mut eye_pred_slots: BTreeMap<usize, usize> = BTreeMap::new();
+    // Map `slot -> square_dim_n` for `[N, N]` `F32` identity matrices `eye(N)`.
+    let mut eye_f32_slots: BTreeMap<usize, usize> = BTreeMap::new();
+    // Set of zero-valued constant / broadcast slots.
+    let mut zero_slots: BTreeSet<usize> = BTreeSet::new();
+    // Map `slot -> (vec_1d_slot, vec_1d_shape, axis)` for 1D->2D row/col broadcasts.
+    let mut bcast_1d_to_2d: BTreeMap<usize, (usize, Shape, usize)> = BTreeMap::new();
+    // Map `slot -> (x_slot, x_shape, y_slot, y_shape)` for `OuterProductF32` outputs.
+    let mut outer_slots: BTreeMap<usize, (usize, Shape, usize, Shape)> = BTreeMap::new();
+    // Map `slot -> (mat_slot, mat_shape)` for `Select(eye_pred, mat, 0.0)` and `DiagonalExtract(mat)`.
+    let mut diag_masked_slots: BTreeMap<usize, (usize, Shape)> = BTreeMap::new();
+    let mut diag_vec_slots: BTreeMap<usize, (usize, Shape)> = BTreeMap::new();
+    // Alias map for newly-folded `Slice` / `DotGeneral(x, eye)` `Identity` ops (`id_out_slot -> src_slot`).
+    let mut identity_aliases: BTreeMap<usize, usize> = BTreeMap::new();
+
+    for bundle in bundles.iter_mut() {
+        let mut newly_folded_identity = false;
+        for op_mut in &mut bundle.operand_slots {
+            if let Some(&canon) = identity_aliases.get(op_mut) {
+                bypassed_candidate_slots.insert(*op_mut);
+                *op_mut = canon;
+            }
+        }
+
+        // 1. Compose nested BroadcastInDim chains (`[N] -> [N, 1] -> [N, M]` => `[N] -> [N, M]`).
+        if bundle.opcode == TpuOpCode::BroadcastInDim
+            && let Some(&src_slot) = bundle.operand_slots.first()
+            && let Some((orig_slot, prev_dims, orig_sh)) = bcast_chain.get(&src_slot).cloned()
+        {
+            let composed: Vec<usize> = prev_dims
+                .iter()
+                .filter_map(|&d| bundle.attrs.broadcast_dims.get(d).copied())
+                .collect();
+            if composed.len() == prev_dims.len() {
+                bypassed_candidate_slots.insert(src_slot);
+                bundle.operand_slots = vec![orig_slot];
+                bundle.attrs.broadcast_dims = composed;
+                if let Some(sh) = orig_sh {
+                    bundle.attrs.input_shapes = vec![sh];
+                }
+                rewrites = rewrites.saturating_add(1);
+            }
+        }
+
+        // 2. Fold full-range identity Slice `[0..D_i : 1]` into Identity.
+        if bundle.opcode == TpuOpCode::Slice
+            && let (Some(in_sh), Some(out_sh)) = (
+                bundle.attrs.input_shapes.first(),
+                bundle.attrs.output_shape.as_ref(),
+            )
+            && in_sh.element_type == out_sh.element_type
+            && in_sh.dims == out_sh.dims
+            && bundle.attrs.slice_starts.iter().all(|&s| s == 0)
+            && bundle.attrs.slice_strides.iter().all(|&st| st <= 1)
+        {
+            bundle.opcode = TpuOpCode::Identity;
+            newly_folded_identity = true;
+            rewrites = rewrites.saturating_add(1);
+        }
+
+        // 3. Track zero constants and constant `eye(N)` matrices.
+        if bundle.opcode == TpuOpCode::Constant && !bundle.attrs.constant_bytes.is_empty() {
+            if bundle.attrs.constant_bytes.iter().all(|&b| b == 0) {
+                zero_slots.insert(bundle.output_slot);
+            } else if let Some(out_sh) = bundle.attrs.output_shape.as_ref()
+                && out_sh.element_type == ElementType::F32
+                && out_sh.dims.len() == 2
+                && out_sh.dims.first() == out_sh.dims.get(1)
+            {
+                let n = usize::try_from(out_sh.dims.first().copied().unwrap_or(0)).unwrap_or(0);
+                if n > 0 && is_f32_identity_bytes(&bundle.attrs.constant_bytes, n) {
+                    eye_f32_slots.insert(bundle.output_slot, n);
+                }
+            }
+        }
+
+        // 4. Track 1D and 2D Iota streams, diagonal index builders, and structural `eye(N)`.
+        if bundle.opcode == TpuOpCode::Iota
+            && let Some(out_sh) = bundle.attrs.output_shape.as_ref()
+        {
+            if out_sh.dims.len() == 2 && out_sh.dims.first() == out_sh.dims.get(1) {
+                let n = usize::try_from(out_sh.dims.first().copied().unwrap_or(0)).unwrap_or(0);
+                if n > 0 {
+                    iota_2d_slots.insert(bundle.output_slot, (n, bundle.attrs.iota_dim));
+                }
+            } else if out_sh.dims.len() == 1 && bundle.attrs.iota_dim == 0 {
+                let k = usize::try_from(out_sh.dims.first().copied().unwrap_or(0)).unwrap_or(0);
+                if k > 0 {
+                    iota_1d_slots.insert(bundle.output_slot, k);
+                }
+            }
+        }
+
+        if bundle.opcode == TpuOpCode::BroadcastInDim
+            && let Some(&src_slot) = bundle.operand_slots.first()
+        {
+            if zero_slots.contains(&src_slot) {
+                zero_slots.insert(bundle.output_slot);
+            }
+            bcast_chain.insert(
+                bundle.output_slot,
+                (
+                    src_slot,
+                    bundle.attrs.broadcast_dims.clone(),
+                    bundle.attrs.input_shapes.first().cloned(),
+                ),
+            );
+            if let (Some(in_sh), Some(out_sh)) = (
+                bundle.attrs.input_shapes.first(),
+                bundle.attrs.output_shape.as_ref(),
+            ) {
+                if in_sh.dims.len() == 1
+                    && out_sh.dims.len() == 2
+                    && bundle.attrs.broadcast_dims.len() == 1
+                {
+                    let ax = bundle.attrs.broadcast_dims.first().copied().unwrap_or(0);
+                    if in_sh.element_type == ElementType::F32 {
+                        bcast_1d_to_2d.insert(bundle.output_slot, (src_slot, in_sh.clone(), ax));
+                    }
+                    if ax == 0
+                        && out_sh.dims.get(1) == Some(&1)
+                        && let Some(&k) = iota_1d_slots.get(&src_slot)
+                    {
+                        iota_1d_slots.insert(bundle.output_slot, k);
+                    }
+                }
+            }
+        }
+
+        if matches!(bundle.opcode, TpuOpCode::AddF32 | TpuOpCode::AddS32)
+            && bundle.operand_slots.len() == 2
+        {
+            let s0 = bundle.operand_slots.first().copied().unwrap_or(usize::MAX);
+            let s1 = bundle.operand_slots.get(1).copied().unwrap_or(usize::MAX);
+            if zero_slots.contains(&s1)
+                && let Some(&info) = iota_2d_slots.get(&s0)
+            {
+                iota_2d_slots.insert(bundle.output_slot, info);
+            } else if zero_slots.contains(&s0)
+                && let Some(&info) = iota_2d_slots.get(&s1)
+            {
+                iota_2d_slots.insert(bundle.output_slot, info);
+            }
+        }
+
+        // Negative-index wrap guard in JAX `jnp.diagonal`: `select(iota < 0, iota + K, iota)` -> `iota`.
+        if bundle.opcode == TpuOpCode::Select && bundle.operand_slots.len() == 3 {
+            let cond_s = bundle.operand_slots.first().copied().unwrap_or(usize::MAX);
+            let true_s = bundle.operand_slots.get(1).copied().unwrap_or(usize::MAX);
+            let false_s = bundle.operand_slots.get(2).copied().unwrap_or(usize::MAX);
+            if let Some(&k) = iota_1d_slots.get(&false_s) {
+                iota_1d_slots.insert(bundle.output_slot, k);
+            }
+            if eye_pred_slots.contains_key(&cond_s)
+                && zero_slots.contains(&false_s)
+                && let Some(mat_sh) = bundle
+                    .attrs
+                    .input_shapes
+                    .get(1)
+                    .cloned()
+                    .or_else(|| bundle.attrs.output_shape.clone())
+                && mat_sh.element_type == ElementType::F32
+                && mat_sh.dims.len() == 2
+            {
+                diag_masked_slots.insert(bundle.output_slot, (true_s, mat_sh));
+            }
+        }
+
+        if bundle.opcode == TpuOpCode::Concatenate
+            && bundle.attrs.concat_dim == 1
+            && bundle.operand_slots.len() == 2
+        {
+            let c0 = bundle.operand_slots.first().copied().unwrap_or(usize::MAX);
+            let c1 = bundle.operand_slots.get(1).copied().unwrap_or(usize::MAX);
+            if let (Some(&k0), Some(&k1)) = (iota_1d_slots.get(&c0), iota_1d_slots.get(&c1))
+                && k0 == k1
+            {
+                diag_gather_idx_slots.insert(bundle.output_slot);
+            }
+        }
+
+        if bundle.opcode == TpuOpCode::CompareEq
+            && (bundle.attrs.comparison_direction.is_empty()
+                || bundle.attrs.comparison_direction == "EQ")
+            && bundle.operand_slots.len() == 2
+        {
+            let s0 = bundle.operand_slots.first().copied().unwrap_or(usize::MAX);
+            let s1 = bundle.operand_slots.get(1).copied().unwrap_or(usize::MAX);
+            if let (Some(&(n0, ax0)), Some(&(n1, ax1))) =
+                (iota_2d_slots.get(&s0), iota_2d_slots.get(&s1))
+                && n0 == n1
+                && ((ax0 == 0 && ax1 == 1) || (ax0 == 1 && ax1 == 0))
+            {
+                eye_pred_slots.insert(bundle.output_slot, n0);
+            }
+        }
+
+        if bundle.opcode == TpuOpCode::Convert
+            && let Some(&src_slot) = bundle.operand_slots.first()
+            && let Some(&n) = eye_pred_slots.get(&src_slot)
+            && bundle
+                .attrs
+                .output_shape
+                .as_ref()
+                .is_some_and(|s| s.element_type == ElementType::F32)
+        {
+            eye_f32_slots.insert(bundle.output_slot, n);
+            if n <= MAX_CONST_FOLD_EYE_DIM {
+                bypassed_candidate_slots.insert(src_slot);
+                bundle.opcode = TpuOpCode::Constant;
+                bundle.operand_slots.clear();
+                bundle.attrs.constant_bytes = build_f32_identity_bytes(n);
+                rewrites = rewrites.saturating_add(1);
+            }
+        }
+
+        // 5. Fold `dot(x, eye(N))` and `dot(eye(N), x)` into `Identity` or `Transpose([1, 0])`.
+        if bundle.opcode == TpuOpCode::DotGeneralF32
+            && bundle.operand_slots.len() == 2
+            && bundle.attrs.dot_lhs_batch_dims.is_empty()
+            && bundle.attrs.dot_rhs_batch_dims.is_empty()
+            && bundle.attrs.input_shapes.len() >= 2
+        {
+            let lhs = bundle.operand_slots.first().copied().unwrap_or(0);
+            let rhs = bundle.operand_slots.get(1).copied().unwrap_or(0);
+            let lhs_sh = bundle.attrs.input_shapes.first().cloned();
+            let rhs_sh = bundle.attrs.input_shapes.get(1).cloned();
+            let both_2d = lhs_sh.as_ref().is_some_and(|s| s.dims.len() == 2)
+                && rhs_sh.as_ref().is_some_and(|s| s.dims.len() == 2);
+            if both_2d {
+                if eye_f32_slots.contains_key(&rhs) {
+                    if bundle.attrs.dot_lhs_contracting_dims == [1] {
+                        bypassed_candidate_slots.insert(rhs);
+                        bundle.opcode = TpuOpCode::Identity;
+                        bundle.operand_slots = vec![lhs];
+                        bundle.attrs.input_shapes = lhs_sh.into_iter().collect();
+                        newly_folded_identity = true;
+                        rewrites = rewrites.saturating_add(1);
+                    } else if bundle.attrs.dot_lhs_contracting_dims == [0] {
+                        bypassed_candidate_slots.insert(rhs);
+                        bundle.opcode = TpuOpCode::Transpose;
+                        bundle.operand_slots = vec![lhs];
+                        bundle.attrs.permutation = vec![1, 0];
+                        bundle.attrs.input_shapes = lhs_sh.into_iter().collect();
+                        rewrites = rewrites.saturating_add(1);
+                    }
+                } else if eye_f32_slots.contains_key(&lhs) {
+                    if bundle.attrs.dot_rhs_contracting_dims == [0] {
+                        bypassed_candidate_slots.insert(lhs);
+                        bundle.opcode = TpuOpCode::Identity;
+                        bundle.operand_slots = vec![rhs];
+                        bundle.attrs.input_shapes = rhs_sh.into_iter().collect();
+                        newly_folded_identity = true;
+                        rewrites = rewrites.saturating_add(1);
+                    } else if bundle.attrs.dot_rhs_contracting_dims == [1] {
+                        bypassed_candidate_slots.insert(lhs);
+                        bundle.opcode = TpuOpCode::Transpose;
+                        bundle.operand_slots = vec![rhs];
+                        bundle.attrs.permutation = vec![1, 0];
+                        bundle.attrs.input_shapes = rhs_sh.into_iter().collect();
+                        rewrites = rewrites.saturating_add(1);
+                    }
+                }
+            }
+        }
+
+        // 6. Fold `MulF32(Broadcast(x, [0]), Broadcast(y, [1]))` into `OuterProductF32(x, y)`.
+        if bundle.opcode == TpuOpCode::MulF32
+            && bundle.operand_slots.len() == 2
+            && bundle
+                .attrs
+                .output_shape
+                .as_ref()
+                .is_some_and(|s| s.element_type == ElementType::F32 && s.dims.len() == 2)
+        {
+            let s0 = bundle.operand_slots.first().copied().unwrap_or(usize::MAX);
+            let s1 = bundle.operand_slots.get(1).copied().unwrap_or(usize::MAX);
+            let pair = match (bcast_1d_to_2d.get(&s0), bcast_1d_to_2d.get(&s1)) {
+                (Some((vx, shx, 0)), Some((vy, shy, 1)))
+                | (Some((vy, shy, 1)), Some((vx, shx, 0))) => {
+                    Some((*vx, shx.clone(), *vy, shy.clone()))
+                }
+                _ => None,
+            };
+            if let Some((vx, shx, vy, shy)) = pair {
+                bypassed_candidate_slots.insert(s0);
+                bypassed_candidate_slots.insert(s1);
+                bundle.opcode = TpuOpCode::OuterProductF32;
+                bundle.operand_slots = vec![vx, vy];
+                bundle.attrs.input_shapes = vec![shx.clone(), shy.clone()];
+                outer_slots.insert(bundle.output_slot, (vx, shx, vy, shy));
+                rewrites = rewrites.saturating_add(1);
+            }
+        }
+
+        // 7. Fold diagonal `Gather(mat, [i, i])` into `MulF32(x, y)` (on `outer`) or `DiagonalExtract(mat)`.
+        if bundle.opcode == TpuOpCode::Gather
+            && bundle.operand_slots.len() == 2
+            && bundle.attrs.gather_slice_sizes == [1, 1]
+            && bundle.attrs.collapsed_slice_dims == [0, 1]
+        {
+            let mat_slot = bundle.operand_slots.first().copied().unwrap_or(usize::MAX);
+            let idx_slot = bundle.operand_slots.get(1).copied().unwrap_or(usize::MAX);
+            if diag_gather_idx_slots.contains(&idx_slot)
+                && let Some(mat_sh) = bundle.attrs.input_shapes.first().cloned()
+                && mat_sh.element_type == ElementType::F32
+                && mat_sh.dims.len() == 2
+            {
+                bypassed_candidate_slots.insert(idx_slot);
+                if let Some((vx, shx, vy, shy)) = outer_slots.get(&mat_slot).cloned()
+                    && shx.dims == shy.dims
+                {
+                    bypassed_candidate_slots.insert(mat_slot);
+                    bundle.opcode = TpuOpCode::MulF32;
+                    bundle.operand_slots = vec![vx, vy];
+                    bundle.attrs.input_shapes = vec![shx, shy];
+                } else {
+                    bundle.opcode = TpuOpCode::DiagonalExtract;
+                    bundle.operand_slots = vec![mat_slot];
+                    bundle.attrs.input_shapes = vec![mat_sh.clone()];
+                    diag_vec_slots.insert(bundle.output_slot, (mat_slot, mat_sh));
+                }
+                rewrites = rewrites.saturating_add(1);
+            }
+        }
+
+        // 8. Fold `ReduceSumF32(Select(eye_pred, mat, 0.0), [0, 1])` and `ReduceSumF32(DiagonalExtract(mat), [0])` into `TraceSum(mat)`.
+        if bundle.opcode == TpuOpCode::ReduceSumF32
+            && bundle.attrs.reduce_op_kind == CollectiveReductionOp::Sum
+            && let Some(&src_slot) = bundle.operand_slots.first()
+        {
+            let matched_mat = if bundle.attrs.reduce_dims == [0, 1] {
+                diag_masked_slots.get(&src_slot).cloned()
+            } else if bundle.attrs.reduce_dims == [0] {
+                diag_vec_slots.get(&src_slot).cloned()
+            } else {
+                None
+            };
+            if let Some((mat_slot, mat_sh)) = matched_mat {
+                bypassed_candidate_slots.insert(src_slot);
+                bundle.opcode = TpuOpCode::TraceSum;
+                bundle.operand_slots = vec![mat_slot];
+                bundle.attrs.input_shapes = vec![mat_sh];
+                bundle.attrs.reduce_dims.clear();
+                rewrites = rewrites.saturating_add(1);
+            }
+        }
+
+        // 9. Propagate newly-folded `Identity` aliases so downstream consumers bypass intermediate copies.
+        if bundle.opcode == TpuOpCode::Identity
+            && let Some(&src_slot) = bundle.operand_slots.first()
+        {
+            if let Some(&n) = eye_f32_slots.get(&src_slot) {
+                eye_f32_slots.insert(bundle.output_slot, n);
+            }
+            if newly_folded_identity
+                && !output_slots.is_empty()
+                && !output_slots.contains(&bundle.output_slot)
+            {
+                identity_aliases.insert(bundle.output_slot, src_slot);
+                bypassed_candidate_slots.insert(bundle.output_slot);
+            }
+        }
+    }
+
+    if !bypassed_candidate_slots.is_empty() {
+        prune_transitive_bypassed_bundles(bundles, output_slots, &bypassed_candidate_slots);
+    }
+
+    rewrites
+}
+
+/// Collapses multi-hop chains and diamonds of `F32` elementwise bundles into single
+/// [`TpuOpCode::FusedElementwise`] or [`FusionKind::OutputDotEpilogue`] bundles.
+///
+/// # Arguments
+///
+/// * `bundles` - Mutable lowered [`TpuInstructionBundle`] sequence.
+/// * `output_slots` - Live-out program result slots.
+#[allow(clippy::too_many_lines)]
+pub fn fuse_elementwise_dags_in_bundles(
+    bundles: &mut Vec<TpuInstructionBundle>,
+    output_slots: &[usize],
+) -> usize {
+    if bundles.len() < 2 {
+        return 0;
+    }
+
+    let mut def_counts: BTreeMap<usize, usize> = BTreeMap::new();
+    let mut slot_def_idx: BTreeMap<usize, usize> = BTreeMap::new();
+    for (idx, b) in bundles.iter().enumerate() {
+        let entry = def_counts.entry(b.output_slot).or_insert(0);
+        *entry = (*entry).saturating_add(1);
+        slot_def_idx.insert(b.output_slot, idx);
+    }
+    slot_def_idx.retain(|slot, idx| {
+        def_counts.get(slot) == Some(&1)
+            && bundles.get(*idx).is_some_and(|b| {
+                b.attrs.extra_output_shapes.is_empty() && !b.opcode.has_side_effects()
+            })
+    });
+
+    // Pre-extract scalar/uniform F32 constants and scalar broadcasts for inline immediate folding.
+    let mut const_f32_bits: BTreeMap<usize, u32> = BTreeMap::new();
+    for b in bundles.iter() {
+        if let Some(bits) = extract_uniform_f32_const_bits(b, &const_f32_bits) {
+            const_f32_bits.insert(b.output_slot, bits);
+        }
+    }
+
+    let mut users_by_slot: BTreeMap<usize, BTreeSet<usize>> = BTreeMap::new();
+    for (idx, b) in bundles.iter().enumerate() {
+        let mut read_slots = BTreeSet::new();
+        collect_all_read_slots(b, &mut read_slots);
+        for s in read_slots {
+            users_by_slot.entry(s).or_default().insert(idx);
+        }
+    }
+    for &out_s in output_slots {
+        users_by_slot.entry(out_s).or_default().insert(usize::MAX);
+    }
+
+    let mut absorbed_indices: BTreeSet<usize> = BTreeSet::new();
+    let mut inlined_const_slots: BTreeSet<usize> = BTreeSet::new();
+    let mut region_counter: u32 = 0;
+    let mut fused_regions = 0_usize;
+
+    for root_idx in (0..bundles.len()).rev() {
+        let Some(root_b) = (!absorbed_indices.contains(&root_idx))
+            .then(|| bundles.get(root_idx))
+            .flatten()
+        else {
+            continue;
+        };
+        if const_f32_bits.contains_key(&root_b.output_slot)
+            || !is_fusable_f32_compute_op(root_b.opcode)
+            || !root_b.attrs.reduce_dims.is_empty()
+            || !root_b.attrs.sub_computations.is_empty()
+            || !root_b.attrs.extra_output_shapes.is_empty()
+        {
+            continue;
+        }
+        let Some(root_sh) = root_b.attrs.output_shape.clone() else {
+            continue;
+        };
+        if root_sh.element_type != ElementType::F32 {
+            continue;
+        }
+        let root_elems = root_sh.element_count();
+        if root_elems == 0 || !operands_shapes_known_and_compatible(root_b, root_elems) {
+            continue;
+        }
+
+        let mut region_indices: BTreeSet<usize> = BTreeSet::new();
+        region_indices.insert(root_idx);
+
+        loop {
+            let mut added = false;
+            let members: Vec<usize> = region_indices.iter().copied().collect();
+            for (m_idx, m_b) in members
+                .iter()
+                .filter_map(|&idx| bundles.get(idx).map(|b| (idx, b)))
+            {
+                for &op_slot in &m_b.operand_slots {
+                    if const_f32_bits.contains_key(&op_slot) {
+                        continue;
+                    }
+                    let Some((prod_idx, prod_b)) = slot_def_idx
+                        .get(&op_slot)
+                        .copied()
+                        .and_then(|idx| bundles.get(idx).map(|b| (idx, b)))
+                    else {
+                        continue;
+                    };
+                    if prod_idx >= m_idx
+                        || region_indices.contains(&prod_idx)
+                        || region_indices.len() >= MAX_DAG_MICRO_OPS
+                    {
+                        continue;
+                    }
+                    let all_users_internal = users_by_slot
+                        .get(&prod_b.output_slot)
+                        .is_some_and(|u| u.iter().all(|uid| region_indices.contains(uid)));
+                    if !all_users_internal {
+                        continue;
+                    }
+                    if can_absorb_producer_bundle(prod_b, &root_sh, root_elems) {
+                        region_indices.insert(prod_idx);
+                        added = true;
+                    }
+                }
+            }
+            if !added {
+                break;
+            }
+        }
+
+        // Map pure BroadcastInDim / Reshape / Identity wrappers inside `region_indices` directly to
+        // their upstream slot + broadcast stride relative to `root_sh`.
+        let ordered_indices: Vec<usize> = region_indices.iter().copied().collect();
+        let mut wrapper_forwarding: BTreeMap<usize, (usize, Shape, FusedExternalInputStride)> =
+            BTreeMap::new();
+        let mut compute_indices: Vec<usize> = Vec::new();
+
+        for (b_idx, b) in ordered_indices
+            .iter()
+            .filter_map(|&idx| bundles.get(idx).map(|b| (idx, b)))
+        {
+            if b_idx != root_idx
+                && matches!(
+                    b.opcode,
+                    TpuOpCode::BroadcastInDim | TpuOpCode::Reshape | TpuOpCode::Identity
+                )
+            {
+                let src_s = b.operand_slots.first().copied().unwrap_or(0);
+                if let Some(forwarded) = wrapper_forwarding.get(&src_s).cloned() {
+                    wrapper_forwarding.insert(b.output_slot, forwarded);
+                    continue;
+                }
+                let src_is_internal = region_indices
+                    .iter()
+                    .any(|&ri| bundles.get(ri).is_some_and(|rb| rb.output_slot == src_s));
+                if !src_is_internal {
+                    wrapper_forwarding.extend(
+                        resolve_wrapper_stride(b, &root_sh, root_elems)
+                            .map(|(src_sh, stride)| (b.output_slot, (src_s, src_sh, stride))),
+                    );
+                    continue;
+                }
+            }
+            compute_indices.push(b_idx);
+        }
+
+        // Check whether a single-op DAG (e.g. `ReLU` = `MaxF32(dot, 0.0)`) or multi-op DAG can attach
+        // as an `OutputDotEpilogue` onto an upstream single-use `DotGeneralF32`.
+        let mut ext_slots: Vec<usize> = Vec::new();
+        let mut ext_shapes: Vec<Shape> = Vec::new();
+        let mut ext_strides: Vec<FusedExternalInputStride> = Vec::new();
+        let mut slot_to_local_reg: BTreeMap<usize, u16> = BTreeMap::new();
+        let mut micro_ops: Vec<FusedMicroInstruction> = Vec::with_capacity(compute_indices.len());
+
+        for cb in compute_indices.iter().filter_map(|&idx| bundles.get(idx)) {
+            let mut operand_sources = [FusedOperandSource::from_const_f32(0.0); 3];
+            for (pos, (target, &raw_slot)) in operand_sources
+                .iter_mut()
+                .zip(cb.operand_slots.iter())
+                .enumerate()
+            {
+                if let Some(&bits) = const_f32_bits.get(&raw_slot) {
+                    inlined_const_slots.insert(raw_slot);
+                    *target = FusedOperandSource::InlineConstF32(bits);
+                } else if let Some(&lreg) = slot_to_local_reg.get(&raw_slot) {
+                    *target = FusedOperandSource::LocalReg(lreg);
+                } else if let Some((orig_s, orig_sh, stride)) =
+                    wrapper_forwarding.get(&raw_slot).cloned()
+                {
+                    let ext_idx = register_external_input(
+                        orig_s,
+                        orig_sh,
+                        stride,
+                        &mut ext_slots,
+                        &mut ext_shapes,
+                        &mut ext_strides,
+                    );
+                    *target = FusedOperandSource::ExternalInput(ext_idx);
+                } else {
+                    let op_sh = cb.attrs.input_shapes.get(pos).unwrap_or(&root_sh);
+                    let stride = if op_sh.element_count() == 1 {
+                        FusedExternalInputStride::scalar(root_elems)
+                    } else {
+                        FusedExternalInputStride::contiguous(root_elems)
+                    };
+                    let ext_idx = register_external_input(
+                        raw_slot,
+                        op_sh.clone(),
+                        stride,
+                        &mut ext_slots,
+                        &mut ext_shapes,
+                        &mut ext_strides,
+                    );
+                    *target = FusedOperandSource::ExternalInput(ext_idx);
+                }
+            }
+            let dst_reg = u16::try_from(micro_ops.len()).unwrap_or(0);
+            let [src0, src1, src2] = operand_sources;
+            micro_ops.push(FusedMicroInstruction {
+                opcode: cb.opcode,
+                dst_reg,
+                src0,
+                src1,
+                src2,
+                cmp_dir: encode_fused_cmp_dir(cb.opcode, &cb.attrs.comparison_direction),
+            });
+            slot_to_local_reg.insert(cb.output_slot, dst_reg);
+        }
+
+        let dot_epilogue_target = find_fusable_dot_epilogue_producer(
+            bundles,
+            root_idx,
+            &region_indices,
+            &ext_slots,
+            &ext_strides,
+            root_elems,
+            &slot_def_idx,
+            &users_by_slot,
+            output_slots,
+        );
+
+        if micro_ops.len() < 2 && dot_epilogue_target.is_none() {
+            continue;
+        }
+
+        let num_local_regs = u16::try_from(micro_ops.len()).unwrap_or(1);
+        let output_reg = num_local_regs.saturating_sub(1);
+        let has_reduce_input = ext_slots.iter().any(|s| {
+            slot_def_idx
+                .get(s)
+                .and_then(|&i| bundles.get(i))
+                .is_some_and(|b| {
+                    matches!(
+                        b.opcode,
+                        TpuOpCode::ReduceSumF32 | TpuOpCode::ReduceMax | TpuOpCode::ReduceMin
+                    )
+                })
+        });
+        let kind = if dot_epilogue_target.is_some() {
+            FusionKind::OutputDotEpilogue
+        } else if has_reduce_input {
+            FusionKind::InputReduction
+        } else {
+            FusionKind::LoopElementwise
+        };
+        let region_id = FusionRegionId(region_counter);
+        region_counter = region_counter.saturating_add(1);
+
+        if let Some((dot_idx, dot_ext_pos)) = dot_epilogue_target {
+            // Remap `ExternalInput` so `0` is the GEMM result and `1..` are extra operands on `dot_bundle`.
+            let mut remap_ext: Vec<u16> = vec![0; ext_slots.len()];
+            let mut reordered_strides = Vec::with_capacity(ext_strides.len());
+            reordered_strides.push(FusedExternalInputStride::contiguous(root_elems));
+            let mut extra_slots = Vec::new();
+            let mut extra_shapes = Vec::new();
+            let mut next_ext: u16 = 1;
+            for (i, (r, (&s, (sh, &st)))) in remap_ext
+                .iter_mut()
+                .zip(
+                    ext_slots
+                        .iter()
+                        .zip(ext_shapes.iter().zip(ext_strides.iter())),
+                )
+                .enumerate()
+            {
+                if i == dot_ext_pos {
+                    *r = 0;
+                } else {
+                    *r = next_ext;
+                    next_ext = next_ext.saturating_add(1);
+                    extra_slots.push(s);
+                    extra_shapes.push(sh.clone());
+                    reordered_strides.push(st);
+                }
+            }
+            for op in &mut micro_ops {
+                op.src0 = remap_operand_ext(op.src0, &remap_ext);
+                op.src1 = remap_operand_ext(op.src1, &remap_ext);
+                op.src2 = remap_operand_ext(op.src2, &remap_ext);
+            }
+            let root_out_slot = bundles.get(root_idx).map_or(0, |rb| rb.output_slot);
+            let root_opcode = bundles
+                .get(root_idx)
+                .map_or(TpuOpCode::AddF32, |rb| rb.opcode);
+            bundles.get_mut(dot_idx).into_iter().for_each(|dot_b| {
+                dot_b.output_slot = root_out_slot;
+                dot_b.operand_slots.extend(extra_slots.clone());
+                dot_b.attrs.input_shapes.extend(extra_shapes.clone());
+                dot_b.attrs.output_shape = Some(root_sh.clone());
+                dot_b.attrs.fused_epilogue_op = Some(root_opcode);
+                dot_b.attrs.fused_dag = Some(FusedElementwiseDag {
+                    kind: FusionKind::OutputDotEpilogue,
+                    region_id,
+                    output_elems: root_elems,
+                    num_local_regs,
+                    output_reg,
+                    external_strides: reordered_strides.clone(),
+                    ops: micro_ops.clone(),
+                });
+            });
+            absorbed_indices.extend(region_indices.iter().copied());
+        } else {
+            let dag = FusedElementwiseDag {
+                kind,
+                region_id,
+                output_elems: root_elems,
+                num_local_regs,
+                output_reg,
+                external_strides: ext_strides,
+                ops: micro_ops,
+            };
+            bundles.get_mut(root_idx).into_iter().for_each(|root_mut| {
+                let prev_sharding = root_mut.attrs.sharding_spec.clone();
+                root_mut.opcode = TpuOpCode::FusedElementwise;
+                root_mut.operand_slots.clone_from(&ext_slots);
+                root_mut.attrs = InstructionAttrs {
+                    input_shapes: ext_shapes.clone(),
+                    output_shape: Some(root_sh.clone()),
+                    sharding_spec: prev_sharding,
+                    fused_dag: Some(dag.clone()),
+                    ..InstructionAttrs::default()
+                };
+            });
+            for &idx in &region_indices {
+                if idx != root_idx {
+                    absorbed_indices.insert(idx);
+                }
+            }
+        }
+        fused_regions = fused_regions.saturating_add(1);
+    }
+
+    if !absorbed_indices.is_empty() {
+        let mut retained = Vec::with_capacity(bundles.len().saturating_sub(absorbed_indices.len()));
+        for (idx, b) in bundles.drain(..).enumerate() {
+            if !absorbed_indices.contains(&idx) {
+                retained.push(b);
+            }
+        }
+        *bundles = retained;
+    }
+
+    if !inlined_const_slots.is_empty() {
+        prune_transitive_bypassed_bundles(bundles, output_slots, &inlined_const_slots);
+    }
+
+    for (idx, b) in bundles.iter_mut().enumerate() {
+        b.pc_offset = u32::try_from(idx).unwrap_or(0);
+    }
+
+    fused_regions
+}
+
+/// Checks whether `raw` contains an `[n, n]` IEEE-754 `f32` identity matrix (`1.0` on diagonal, `0.0` elsewhere).
+///
+/// # Arguments
+///
+/// * `raw` - Raw little-endian byte slice.
+/// * `n` - Matrix dimension (`n x n`).
+fn is_f32_identity_bytes(raw: &[u8], n: usize) -> bool {
+    if raw.len() != n.saturating_mul(n).saturating_mul(4) {
+        return false;
+    }
+    raw.chunks_exact(4).enumerate().all(|(idx, chunk)| {
+        let mut b4 = [0_u8; 4];
+        b4.copy_from_slice(chunk);
+        let val = f32::from_le_bytes(b4);
+        let expected = if idx / n == idx % n { 1.0_f32 } else { 0.0_f32 };
+        (val - expected).abs() <= 1e-6
+    })
+}
+
+/// Builds raw little-endian bytes for an `[n, n]` `f32` identity matrix.
+///
+/// # Arguments
+///
+/// * `n` - Square matrix dimension.
+fn build_f32_identity_bytes(n: usize) -> Vec<u8> {
+    let mut out = Vec::with_capacity(n * n * 4);
+    for r in 0..n {
+        for c in 0..n {
+            let v: f32 = if r == c { 1.0 } else { 0.0 };
+            out.extend_from_slice(&v.to_le_bytes());
+        }
+    }
+    out
+}
+
+/// Extracts uniform IEEE-754 `f32` bits if `bundle` is a scalar or uniform-splat `F32` constant
+/// or a pure broadcast/reshape/identity of one.
+///
+/// # Arguments
+///
+/// * `bundle` - Candidate [`TpuInstructionBundle`].
+/// * `known_consts` - Already-discovered `slot -> f32_bits` table.
+fn extract_uniform_f32_const_bits(
+    bundle: &TpuInstructionBundle,
+    known_consts: &BTreeMap<usize, u32>,
+) -> Option<u32> {
+    let out_sh = bundle.attrs.output_shape.as_ref()?;
+    if out_sh.element_type != ElementType::F32 {
+        return None;
+    }
+    match bundle.opcode {
+        TpuOpCode::Constant => {
+            let [b0, b1, b2, b3, ..] = *bundle.attrs.constant_bytes.as_slice() else {
+                return None;
+            };
+            if (bundle.attrs.constant_bytes.len() % 4) != 0 {
+                return None;
+            }
+            let first_bits = u32::from_le_bytes([b0, b1, b2, b3]);
+            let all_same = bundle.attrs.constant_bytes.chunks_exact(4).all(|ch| {
+                let mut arr = [0_u8; 4];
+                arr.copy_from_slice(ch);
+                u32::from_le_bytes(arr) == first_bits
+            });
+            all_same.then_some(first_bits)
+        }
+        TpuOpCode::BroadcastInDim | TpuOpCode::Identity | TpuOpCode::Reshape => bundle
+            .operand_slots
+            .first()
+            .and_then(|src| known_consts.get(src).copied()),
+        _ => None,
+    }
+}
+
+/// Returns `true` if `opcode` is a supported `F32`-producing micro-instruction inside [`FusedElementwiseDag`].
+///
+/// # Arguments
+///
+/// * `opcode` - Candidate [`TpuOpCode`].
+const fn is_fusable_f32_compute_op(opcode: TpuOpCode) -> bool {
+    matches!(
+        opcode,
+        TpuOpCode::AddF32
+            | TpuOpCode::SubF32
+            | TpuOpCode::MulF32
+            | TpuOpCode::DivF32
+            | TpuOpCode::MaxF32
+            | TpuOpCode::MinF32
+            | TpuOpCode::Pow
+            | TpuOpCode::Atan2
+            | TpuOpCode::NegF32
+            | TpuOpCode::Abs
+            | TpuOpCode::Floor
+            | TpuOpCode::Ceil
+            | TpuOpCode::RoundNearestEven
+            | TpuOpCode::RoundNearestAfz
+            | TpuOpCode::Sign
+            | TpuOpCode::Sqrt
+            | TpuOpCode::Rsqrt
+            | TpuOpCode::Cbrt
+            | TpuOpCode::ExpF32
+            | TpuOpCode::Expm1
+            | TpuOpCode::Log
+            | TpuOpCode::Log1p
+            | TpuOpCode::TanhF32
+            | TpuOpCode::Logistic
+            | TpuOpCode::Sine
+            | TpuOpCode::Cosine
+            | TpuOpCode::Tan
+            | TpuOpCode::Erf
+            | TpuOpCode::Erfc
+            | TpuOpCode::ErfInv
+            | TpuOpCode::Sinh
+            | TpuOpCode::Cosh
+            | TpuOpCode::Asinh
+            | TpuOpCode::Acosh
+            | TpuOpCode::Atanh
+            | TpuOpCode::Asin
+            | TpuOpCode::Acos
+            | TpuOpCode::Atan
+            | TpuOpCode::Select
+            | TpuOpCode::Clamp
+    )
+}
+
+/// Returns `true` if `opcode` is a `F32 -> Pred` comparison absorbable as an internal node of [`FusedElementwiseDag`].
+///
+/// # Arguments
+///
+/// * `opcode` - Candidate [`TpuOpCode`].
+const fn is_fusable_f32_cmp_op(opcode: TpuOpCode) -> bool {
+    matches!(
+        opcode,
+        TpuOpCode::CompareEq | TpuOpCode::CompareLt | TpuOpCode::CompareGt
+    )
+}
+
+/// Checks that `bundle`'s operand count and known `input_shapes` match elementwise/scalar `F32` (or `Pred` for `Select` cond).
+///
+/// # Arguments
+///
+/// * `bundle` - Candidate [`TpuInstructionBundle`].
+/// * `target_elems` - Expected element count of the enclosing fused region.
+fn operands_shapes_known_and_compatible(
+    bundle: &TpuInstructionBundle,
+    target_elems: usize,
+) -> bool {
+    let arity = bundle.opcode.arity();
+    if bundle.operand_slots.len() != arity || bundle.attrs.input_shapes.len() < arity {
+        return false;
+    }
+    for (idx, sh) in bundle.attrs.input_shapes.iter().take(arity).enumerate() {
+        let count = sh.element_count();
+        if count != target_elems && count != 1 {
+            return false;
+        }
+        let type_ok = if bundle.opcode == TpuOpCode::Select && idx == 0 {
+            sh.element_type == ElementType::Pred
+        } else {
+            sh.element_type == ElementType::F32
+        };
+        if !type_ok {
+            return false;
+        }
+    }
+    true
+}
+
+/// Checks whether `prod` can be absorbed into a [`FusedElementwiseDag`] whose root produces `root_sh`.
+///
+/// # Arguments
+///
+/// * `prod` - Candidate producer [`TpuInstructionBundle`].
+/// * `root_sh` - Output [`Shape`] of the DAG root.
+/// * `root_elems` - Element count of `root_sh`.
+fn can_absorb_producer_bundle(
+    prod: &TpuInstructionBundle,
+    root_sh: &Shape,
+    root_elems: usize,
+) -> bool {
+    if !prod.attrs.reduce_dims.is_empty()
+        || !prod.attrs.sub_computations.is_empty()
+        || !prod.attrs.extra_output_shapes.is_empty()
+    {
+        return false;
+    }
+    let Some(p_out) = prod.attrs.output_shape.as_ref() else {
+        return false;
+    };
+    if p_out.element_count() != root_elems {
+        return false;
+    }
+    if matches!(
+        prod.opcode,
+        TpuOpCode::BroadcastInDim | TpuOpCode::Reshape | TpuOpCode::Identity
+    ) {
+        return prod.operand_slots.len() == 1
+            && resolve_wrapper_stride(prod, root_sh, root_elems).is_some();
+    }
+    if is_fusable_f32_compute_op(prod.opcode) && p_out.element_type == ElementType::F32 {
+        return operands_shapes_known_and_compatible(prod, root_elems);
+    }
+    if is_fusable_f32_cmp_op(prod.opcode) && p_out.element_type == ElementType::Pred {
+        return operands_shapes_known_and_compatible(prod, root_elems);
+    }
+    false
+}
+
+/// Resolves a `BroadcastInDim` / `Reshape` / `Identity` wrapper bundle producing `root_elems`
+/// elements into `(source_shape, FusedExternalInputStride)` if expressible as `(idx / repeat_inner) % mod_len`.
+///
+/// # Arguments
+///
+/// * `bundle` - Wrapper [`TpuInstructionBundle`].
+/// * `root_sh` - Root output [`Shape`] of the DAG.
+/// * `root_elems` - Element count of `root_sh`.
+fn resolve_wrapper_stride(
+    bundle: &TpuInstructionBundle,
+    root_sh: &Shape,
+    root_elems: usize,
+) -> Option<(Shape, FusedExternalInputStride)> {
+    let in_sh = bundle.attrs.input_shapes.first()?.clone();
+    if !matches!(in_sh.element_type, ElementType::F32 | ElementType::Pred) {
+        return None;
+    }
+    let in_elems = in_sh.element_count();
+    if in_elems == 0 {
+        return None;
+    }
+    if matches!(bundle.opcode, TpuOpCode::Identity | TpuOpCode::Reshape) {
+        return (in_elems == root_elems)
+            .then_some((in_sh, FusedExternalInputStride::contiguous(root_elems)));
+    }
+    if in_elems == 1 {
+        return Some((in_sh, FusedExternalInputStride::scalar(root_elems)));
+    }
+    if in_elems == root_elems
+        && bundle.attrs.broadcast_dims == (0..root_sh.dims.len()).collect::<Vec<_>>()
+    {
+        return Some((in_sh, FusedExternalInputStride::contiguous(root_elems)));
+    }
+    // Rank-2 row/column broadcast patterns (`[R] -> [R, C]`, `[R, 1] -> [R, C]`, `[C] -> [R, C]`, `[1, C] -> [R, C]`).
+    if let [d0, d1] = *root_sh.dims.as_slice() {
+        let rows = usize::try_from(d0).unwrap_or(0);
+        let cols = usize::try_from(d1).unwrap_or(0);
+        if root_elems == 0 || rows.saturating_mul(cols) != root_elems {
+            return None;
+        }
+        let is_row_bcast =
+            (in_sh.dims.len() == 1 && bundle.attrs.broadcast_dims == [0] && in_elems == rows)
+                || (in_sh.dims.len() == 2
+                    && bundle.attrs.broadcast_dims == [0, 1]
+                    && in_sh.dims.first().copied() == root_sh.dims.first().copied()
+                    && in_sh.dims.get(1) == Some(&1));
+        if is_row_bcast {
+            return Some((
+                in_sh,
+                FusedExternalInputStride {
+                    repeat_inner: cols,
+                    mod_len: rows,
+                },
+            ));
+        }
+        let is_col_bcast =
+            (in_sh.dims.len() == 1 && bundle.attrs.broadcast_dims == [1] && in_elems == cols)
+                || (in_sh.dims.len() == 2
+                    && bundle.attrs.broadcast_dims == [0, 1]
+                    && in_sh.dims.first() == Some(&1)
+                    && in_sh.dims.get(1).copied() == root_sh.dims.get(1).copied());
+        if is_col_bcast {
+            return Some((
+                in_sh,
+                FusedExternalInputStride {
+                    repeat_inner: 1,
+                    mod_len: cols,
+                },
+            ));
+        }
+    }
+    None
+}
+
+/// Deduplicates or appends `(slot, stride)` into `(ext_slots, ext_shapes, ext_strides)` and returns its `u16` index.
+///
+/// # Arguments
+///
+/// * `slot` - External VM register slot index.
+/// * `shape` - External operand [`Shape`].
+/// * `stride` - Broadcast stride descriptor.
+/// * `ext_slots` - Accumulator of external operand slots.
+/// * `ext_shapes` - Accumulator of external operand shapes.
+/// * `ext_strides` - Accumulator of external operand broadcast strides.
+fn register_external_input(
+    slot: usize,
+    shape: Shape,
+    stride: FusedExternalInputStride,
+    ext_slots: &mut Vec<usize>,
+    ext_shapes: &mut Vec<Shape>,
+    ext_strides: &mut Vec<FusedExternalInputStride>,
+) -> u16 {
+    if let Some(pos) = ext_slots
+        .iter()
+        .zip(ext_strides.iter())
+        .position(|(&s, &st)| s == slot && st == stride)
+    {
+        return u16::try_from(pos).unwrap_or(0);
+    }
+    let idx = u16::try_from(ext_slots.len()).unwrap_or(0);
+    ext_slots.push(slot);
+    ext_shapes.push(shape);
+    ext_strides.push(stride);
+    idx
+}
+
+/// Checks whether one of `ext_slots` is a single-use [`TpuOpCode::DotGeneralF32`] bundle onto which
+/// the current DAG can be fused at `dot_idx` without violating topological order.
+///
+/// # Arguments
+///
+/// * `bundles` - Current bundle slice.
+/// * `root_idx` - Index of the DAG root bundle.
+/// * `region_indices` - Indices absorbed into the current DAG.
+/// * `ext_slots` - External operand slots of the DAG.
+/// * `ext_strides` - External broadcast strides of the DAG.
+/// * `root_elems` - Output element count of the DAG.
+/// * `slot_def_idx` - Map from SSA slot to defining bundle index.
+/// * `users_by_slot` - Map from SSA slot to consumer bundle indices.
+/// * `output_slots` - Live-out program result slots.
+#[allow(clippy::too_many_arguments)]
+fn find_fusable_dot_epilogue_producer(
+    bundles: &[TpuInstructionBundle],
+    root_idx: usize,
+    region_indices: &BTreeSet<usize>,
+    ext_slots: &[usize],
+    ext_strides: &[FusedExternalInputStride],
+    root_elems: usize,
+    slot_def_idx: &BTreeMap<usize, usize>,
+    users_by_slot: &BTreeMap<usize, BTreeSet<usize>>,
+    output_slots: &[usize],
+) -> Option<(usize, usize)> {
+    for (ext_pos, (&slot, &stride)) in ext_slots.iter().zip(ext_strides.iter()).enumerate() {
+        if stride != FusedExternalInputStride::contiguous(root_elems)
+            || output_slots.contains(&slot)
+        {
+            continue;
+        }
+        let Some((dot_idx, dot_b)) = slot_def_idx
+            .get(&slot)
+            .copied()
+            .and_then(|idx| bundles.get(idx).map(|b| (idx, b)))
+        else {
+            continue;
+        };
+        if dot_idx >= root_idx {
+            continue;
+        }
+        if dot_b.opcode != TpuOpCode::DotGeneralF32
+            || dot_b.attrs.fused_dag.is_some()
+            || dot_b.operand_slots.len() != 2
+            || dot_b.attrs.output_shape.as_ref().is_none_or(|s| {
+                s.element_type != ElementType::F32 || s.element_count() != root_elems
+            })
+        {
+            continue;
+        }
+        let sole_consumer = users_by_slot
+            .get(&slot)
+            .is_some_and(|u| u.iter().all(|uid| region_indices.contains(uid)));
+        if !sole_consumer {
+            continue;
+        }
+        // Every other external input of the epilogue must be available before `dot_idx`.
+        let others_ready = ext_slots.iter().enumerate().all(|(i, &other_s)| {
+            i == ext_pos
+                || slot_def_idx
+                    .get(&other_s)
+                    .is_none_or(|&def_i| def_i < dot_idx)
+        });
+        if others_ready {
+            return Some((dot_idx, ext_pos));
+        }
+    }
+    None
+}
+
+/// Remaps `FusedOperandSource::ExternalInput(idx)` through `remap_ext`.
+///
+/// # Arguments
+///
+/// * `src` - Original [`FusedOperandSource`].
+/// * `remap_ext` - Old-to-new external input index table.
+fn remap_operand_ext(src: FusedOperandSource, remap_ext: &[u16]) -> FusedOperandSource {
+    match src {
+        FusedOperandSource::ExternalInput(old) => FusedOperandSource::ExternalInput(
+            remap_ext.get(usize::from(old)).copied().unwrap_or(old),
+        ),
+        other => other,
+    }
+}
+
+/// Collects every register slot read by `bundle` and any nested `sub_computations`.
+///
+/// # Arguments
+///
+/// * `bundle` - [`TpuInstructionBundle`] to inspect.
+/// * `out` - Destination set of read slot indices.
+fn collect_all_read_slots(bundle: &TpuInstructionBundle, out: &mut BTreeSet<usize>) {
+    out.extend(bundle.operand_slots.iter().copied());
+    if let Some(cs) = bundle.attrs.while_cond_slot {
+        out.insert(cs);
+    }
+    out.extend(bundle.attrs.while_body_slots.iter().copied());
+    for br in &bundle.attrs.branch_output_slots {
+        out.extend(br.iter().copied());
+    }
+    for sub in &bundle.attrs.sub_computations {
+        for sb in sub {
+            collect_all_read_slots(sb, out);
+        }
+    }
+}
+
+/// Transitively removes side-effect-free bundles whose `output_slot` became dead strictly as a
+/// result of bypassing `seed_dead_slots` (leaving unrelated standalone unreferenced bundles intact).
+///
+/// # Arguments
+///
+/// * `bundles` - Mutable [`TpuInstructionBundle`] vector to prune.
+/// * `output_slots` - Live-out program result slots that must never be pruned.
+/// * `seed_dead_slots` - Slots directly bypassed or inlined during simplification/fusion.
+fn prune_transitive_bypassed_bundles(
+    bundles: &mut Vec<TpuInstructionBundle>,
+    output_slots: &[usize],
+    seed_dead_slots: &BTreeSet<usize>,
+) {
+    if output_slots.is_empty() || bundles.len() <= 1 {
+        return;
+    }
+    let live_out: BTreeSet<usize> = output_slots.iter().copied().collect();
+    let mut candidates = seed_dead_slots.clone();
+    loop {
+        if bundles.len() <= 1 {
+            break;
+        }
+        let mut active_reads = live_out.clone();
+        for b in bundles.iter() {
+            collect_all_read_slots(b, &mut active_reads);
+        }
+        let mut newly_dropped_operands = Vec::new();
+        let before = bundles.len();
+        let mut remaining = before;
+        bundles.retain(|b| {
+            let can_drop = remaining > 1
+                && !b.opcode.has_side_effects()
+                && b.attrs.extra_output_shapes.is_empty()
+                && candidates.contains(&b.output_slot)
+                && !active_reads.contains(&b.output_slot);
+            if can_drop {
+                remaining = remaining.saturating_sub(1);
+                newly_dropped_operands.extend(b.operand_slots.iter().copied());
+                false
+            } else {
+                true
+            }
+        });
+        if bundles.len() == before {
+            break;
+        }
+        candidates.extend(newly_dropped_operands);
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::too_many_lines)]
+#[cfg_attr(coverage_nightly, coverage(off))]
+mod tests {
+    //! Unit tests for transitive DAG fusion, reduction/dot epilogues, and basis/diagonal/trace folding.
+
+    use super::*;
+    use crate::compiler::{
+        AlgebraicSimplifierPass, BroadcastSimplifierPass, CompiledProgram, HloCsePass, HloDcePass,
+        TpuProducerConsumerFusionPass,
+    };
+    use crate::hal::{SimulatedTpuHal, TpuCoreVmState};
+    use crate::proto::{
+        AlgebraicSimplifierOptionsProto, DotDimensionNumbers, HloComputationProto,
+        HloInstructionProto, HloModuleProto, LiteralProto, PrimitiveType, ShapeProto,
+    };
+    use crate::types::TpuGeneration;
+
+    /// Builds a test [`ShapeProto`] with `F32` elements and `dims`.
+    ///
+    /// # Arguments
+    ///
+    /// * `dims` - Tensor dimensions.
+    fn make_f32_proto_shape(dims: &[i64]) -> ShapeProto {
+        ShapeProto {
+            element_type: PrimitiveType::F32 as i32,
+            dimensions: dims.to_vec(),
+            is_dynamic_dimension: vec![false; dims.len()],
+            ..ShapeProto::default()
+        }
+    }
+
+    #[test]
+    fn test_multi_hop_dag_fusion_strip_mining_and_dot_epilogue() {
+        // 1. Multi-hop activation diamond (`elu + celu + hard_swish`-style >4096 elements for strip-mining!)
+        let mlir_act = br"module @act_dag {
+          func.func @main(%arg0: tensor<5000xf32>) -> tensor<5000xf32> {
+            %c0 = stablehlo.constant dense<0.0> : tensor<f32>
+            %c1 = stablehlo.constant dense<1.0> : tensor<f32>
+            %c3 = stablehlo.constant dense<3.0> : tensor<f32>
+            %c6 = stablehlo.constant dense<6.0> : tensor<f32>
+            %b0 = stablehlo.broadcast_in_dim %c0, dims = [] : (tensor<f32>) -> tensor<5000xf32>
+            %b1 = stablehlo.broadcast_in_dim %c1, dims = [] : (tensor<f32>) -> tensor<5000xf32>
+            %b3 = stablehlo.broadcast_in_dim %c3, dims = [] : (tensor<f32>) -> tensor<5000xf32>
+            %b6 = stablehlo.broadcast_in_dim %c6, dims = [] : (tensor<f32>) -> tensor<5000xf32>
+            %gt = stablehlo.compare GT, %arg0, %b0 : (tensor<5000xf32>, tensor<5000xf32>) -> tensor<5000xi1>
+            %em1 = stablehlo.exponential_minus_one %arg0 : tensor<5000xf32>
+            %elu = stablehlo.select %gt, %arg0, %em1 : (tensor<5000xi1>, tensor<5000xf32>, tensor<5000xf32>) -> tensor<5000xf32>
+            %sh = stablehlo.add %arg0, %b3 : tensor<5000xf32>
+            %cl = stablehlo.clamp %b0, %sh, %b6 : tensor<5000xf32>
+            %hs = stablehlo.divide %cl, %b6 : tensor<5000xf32>
+            %prod = stablehlo.multiply %arg0, %hs : tensor<5000xf32>
+            %sum = stablehlo.add %elu, %prod : tensor<5000xf32>
+            %fin = stablehlo.add %sum, %b1 : tensor<5000xf32>
+            return %fin : tensor<5000xf32>
+          }
+        }";
+        let prog_res = CompiledProgram::compile("mlir", mlir_act, b"");
+        assert!(prog_res.is_ok());
+        if let Ok(prog) = prog_res {
+            assert_eq!(prog.instruction_bundles.len(), 1);
+            assert_eq!(
+                prog.instruction_bundles.first().map(|b| b.opcode),
+                Some(TpuOpCode::FusedElementwise)
+            );
+            let mut in_f32 = Vec::with_capacity(5000);
+            for i in 0..5000_i32 {
+                #[allow(clippy::cast_precision_loss)]
+                let v = ((i % 41) - 20) as f32 * 0.2;
+                in_f32.push(v);
+            }
+            let in_bytes = bytemuck::cast_slice::<f32, u8>(&in_f32).to_vec();
+            let mut vm = TpuCoreVmState::new();
+            let outs = vm.execute_compiled_program(&prog, vec![in_bytes.clone()], 1);
+            let out_raw = outs.first().map_or(&[][..], Vec::as_slice);
+            assert_eq!(out_raw.len(), 5000 * 4);
+            // Also verify raw byte fallback `SimulatedTpuHal::eval_bundle_with_attrs` matches 100%!
+            if let Some(fb) = prog.instruction_bundles.first() {
+                let fallback_raw =
+                    SimulatedTpuHal::eval_bundle_with_attrs(fb, ElementType::F32, &[&in_bytes]);
+                assert_eq!(out_raw, fallback_raw.as_slice());
+            }
+        }
+
+        // 2. DotGeneralF32 + bias + ReLU `OutputDotEpilogue` fusion!
+        let mlir_dot_ep = br"module @dot_epilogue {
+          func.func @main(%arg0: tensor<4x4xf32>, %arg1: tensor<4x8xf32>, %arg2: tensor<8xf32>) -> tensor<4x8xf32> {
+            %0 = stablehlo.dot_general %arg0, %arg1, contracting_dims = [1] x [0] : (tensor<4x4xf32>, tensor<4x8xf32>) -> tensor<4x8xf32>
+            %1 = stablehlo.broadcast_in_dim %arg2, dims = [1] : (tensor<8xf32>) -> tensor<4x8xf32>
+            %2 = stablehlo.add %0, %1 : tensor<4x8xf32>
+            %c0 = stablehlo.constant dense<0.0> : tensor<f32>
+            %3 = stablehlo.broadcast_in_dim %c0, dims = [] : (tensor<f32>) -> tensor<4x8xf32>
+            %4 = stablehlo.maximum %2, %3 : tensor<4x8xf32>
+            return %4 : tensor<4x8xf32>
+          }
+        }";
+        let dot_res = CompiledProgram::compile("mlir", mlir_dot_ep, b"");
+        assert!(dot_res.is_ok());
+        if let Ok(dot_prog) = dot_res {
+            assert_eq!(dot_prog.instruction_bundles.len(), 1);
+            if let Some(b0) = dot_prog.instruction_bundles.first() {
+                assert_eq!(b0.opcode, TpuOpCode::DotGeneralF32);
+                assert_eq!(
+                    b0.attrs.fused_dag.as_ref().map(|d| d.kind),
+                    Some(FusionKind::OutputDotEpilogue)
+                );
+                let a_bytes = bytemuck::cast_slice::<f32, u8>(&[1.0_f32; 16]).to_vec();
+                let b_bytes = bytemuck::cast_slice::<f32, u8>(&[0.5_f32; 32]).to_vec();
+                let bias_bytes = bytemuck::cast_slice::<f32, u8>(&[
+                    -3.0_f32, 1.0, -1.0, 2.0, 0.0, -5.0, 0.5, 1.5,
+                ])
+                .to_vec();
+                let mut vm = TpuCoreVmState::new();
+                let vm_out = vm.execute_compiled_program(
+                    &dot_prog,
+                    vec![a_bytes.clone(), b_bytes.clone(), bias_bytes.clone()],
+                    1,
+                );
+                let hal_out = SimulatedTpuHal::eval_bundle_with_attrs(
+                    b0,
+                    ElementType::F32,
+                    &[&a_bytes, &b_bytes, &bias_bytes],
+                );
+                assert_eq!(vm_out.first().map(Vec::as_slice), Some(hal_out.as_slice()));
+            }
+        }
+    }
+
+    #[test]
+    fn test_basis_eye_folding_and_outer_diag_trace() {
+        // 1. Structural `eye(N)` + `dot(x, eye(N))` and `dot(eye(N), x^T)` folding!
+        let mlir_eye = br"module @jac_eye {
+          func.func @main(%arg0: tensor<2x3xf32>, %arg1: tensor<2x3xf32>) -> tensor<2x3xf32> {
+            %i0 = stablehlo.iota dim = 0 : tensor<3x3xi32>
+            %i1 = stablehlo.iota dim = 1 : tensor<3x3xi32>
+            %eq3 = stablehlo.compare EQ, %i0, %i1 : (tensor<3x3xi32>, tensor<3x3xi32>) -> tensor<3x3xi1>
+            %eye3 = stablehlo.convert %eq3 : (tensor<3x3xi1>) -> tensor<3x3xf32>
+            %s_eye3 = stablehlo.slice %eye3 [0:3, 0:3] : (tensor<3x3xf32>) -> tensor<3x3xf32>
+            %d0 = stablehlo.dot_general %arg0, %s_eye3, contracting_dims = [1] x [0] : (tensor<2x3xf32>, tensor<3x3xf32>) -> tensor<2x3xf32>
+            %j0 = stablehlo.iota dim = 0 : tensor<2x2xi32>
+            %j1 = stablehlo.iota dim = 1 : tensor<2x2xi32>
+            %eq2 = stablehlo.compare EQ, %j0, %j1 : (tensor<2x2xi32>, tensor<2x2xi32>) -> tensor<2x2xi1>
+            %eye2 = stablehlo.convert %eq2 : (tensor<2x2xi1>) -> tensor<2x2xf32>
+            %d1 = stablehlo.dot_general %eye2, %arg1, contracting_dims = [1] x [0] : (tensor<2x2xf32>, tensor<2x3xf32>) -> tensor<2x3xf32>
+            %res = stablehlo.add %d0, %d1 : tensor<2x3xf32>
+            return %res : tensor<2x3xf32>
+          }
+        }";
+        let eye_prog_res = CompiledProgram::compile("mlir", mlir_eye, b"");
+        assert!(eye_prog_res.is_ok());
+        if let Ok(eye_prog) = eye_prog_res {
+            assert!(
+                !eye_prog
+                    .instruction_bundles
+                    .iter()
+                    .any(|b| b.opcode == TpuOpCode::DotGeneralF32)
+            );
+            let x_vals = [1.0_f32, 2.0, 3.0, 4.0, 5.0, 6.0];
+            let y_vals = [10.0_f32, 20.0, 30.0, 40.0, 50.0, 60.0];
+            let mut vm = TpuCoreVmState::new();
+            let outs = vm.execute_compiled_program(
+                &eye_prog,
+                vec![
+                    bytemuck::cast_slice::<f32, u8>(&x_vals).to_vec(),
+                    bytemuck::cast_slice::<f32, u8>(&y_vals).to_vec(),
+                ],
+                1,
+            );
+            let expected = [11.0_f32, 22.0, 33.0, 44.0, 55.0, 66.0];
+            assert_eq!(
+                outs.first().map(Vec::as_slice),
+                Some(bytemuck::cast_slice::<f32, u8>(&expected))
+            );
+        }
+
+        // 2. OuterProductF32, DiagonalExtract, and TraceSum fast paths (both VM typed and eval bytes)!
+        let mlir_outer_trace = br#"module @outer_trace {
+          func.func @main(%arg0: tensor<4xf32>, %arg1: tensor<4xf32>, %arg2: tensor<4x4xf32>) -> tensor<4xf32> {
+            %b0 = stablehlo.broadcast_in_dim %arg0, dims = [0] : (tensor<4xf32>) -> tensor<4x1xf32>
+            %b1 = stablehlo.broadcast_in_dim %arg1, dims = [1] : (tensor<4xf32>) -> tensor<1x4xf32>
+            %m0 = stablehlo.broadcast_in_dim %b0, dims = [0, 1] : (tensor<4x1xf32>) -> tensor<4x4xf32>
+            %m1 = stablehlo.broadcast_in_dim %b1, dims = [0, 1] : (tensor<1x4xf32>) -> tensor<4x4xf32>
+            %outer = stablehlo.multiply %m0, %m1 : tensor<4x4xf32>
+            %sum_mat = stablehlo.add %outer, %arg2 : tensor<4x4xf32>
+            %idx = stablehlo.iota dim = 0 : tensor<4xi32>
+            %c0 = stablehlo.broadcast_in_dim %idx, dims = [0] : (tensor<4xi32>) -> tensor<4x1xi32>
+            %coords = stablehlo.concatenate %c0, %c0, dim = 1 : (tensor<4x1xi32>, tensor<4x1xi32>) -> tensor<4x2xi32>
+            %diag = "stablehlo.gather"(%sum_mat, %coords) <{dimension_numbers = #stablehlo.gather<collapsed_slice_dims = [0, 1], start_index_map = [0, 1], index_vector_dim = 1>, slice_sizes = array<i64: 1, 1>}> : (tensor<4x4xf32>, tensor<4x2xi32>) -> tensor<4xf32>
+            %i0 = stablehlo.iota dim = 0 : tensor<4x4xi32>
+            %i1 = stablehlo.iota dim = 1 : tensor<4x4xi32>
+            %eq = stablehlo.compare EQ, %i0, %i1 : (tensor<4x4xi32>, tensor<4x4xi32>) -> tensor<4x4xi1>
+            %z0 = stablehlo.constant dense<0.0> : tensor<f32>
+            %zb = stablehlo.broadcast_in_dim %z0, dims = [] : (tensor<f32>) -> tensor<4x4xf32>
+            %ms = stablehlo.select %eq, %sum_mat, %zb : (tensor<4x4xi1>, tensor<4x4xf32>, tensor<4x4xf32>) -> tensor<4x4xf32>
+            %tr = stablehlo.reduce(%ms init: %z0) applies stablehlo.add across dimensions = [0, 1] : (tensor<4x4xf32>, tensor<f32>) -> tensor<f32>
+            %tr_b = stablehlo.broadcast_in_dim %tr, dims = [] : (tensor<f32>) -> tensor<4xf32>
+            %out = stablehlo.add %diag, %tr_b : tensor<4xf32>
+            return %out : tensor<4xf32>
+          }
+        }"#;
+        let ot_res = CompiledProgram::compile("mlir", mlir_outer_trace, b"");
+        assert!(ot_res.is_ok());
+        if let Ok(ot_prog) = ot_res {
+            assert!(
+                ot_prog
+                    .instruction_bundles
+                    .iter()
+                    .any(|b| b.opcode == TpuOpCode::OuterProductF32)
+            );
+            assert!(
+                ot_prog
+                    .instruction_bundles
+                    .iter()
+                    .any(|b| b.opcode == TpuOpCode::DiagonalExtract)
+            );
+            assert!(
+                ot_prog
+                    .instruction_bundles
+                    .iter()
+                    .any(|b| b.opcode == TpuOpCode::TraceSum)
+            );
+            let a = [1.0_f32, 2.0, 3.0, 4.0];
+            let b = [0.5_f32, -1.0, 1.5, 2.0];
+            let mut m = [0.0_f32; 16];
+            m[0] = 1.0;
+            m[5] = 2.0;
+            m[10] = 3.0;
+            m[15] = 4.0;
+            let mut vm = TpuCoreVmState::new();
+            let outs = vm.execute_compiled_program(
+                &ot_prog,
+                vec![
+                    bytemuck::cast_slice::<f32, u8>(&a).to_vec(),
+                    bytemuck::cast_slice::<f32, u8>(&b).to_vec(),
+                    bytemuck::cast_slice::<f32, u8>(&m).to_vec(),
+                ],
+                1,
+            );
+            // diag(outer + m) = [0.5+1, -2+2, 4.5+3, 8+4] = [1.5, 0.0, 7.5, 12.0], trace = 21.0
+            let expected = [22.5_f32, 21.0, 28.5, 33.0];
+            assert_eq!(
+                outs.first().map(Vec::as_slice),
+                Some(bytemuck::cast_slice::<f32, u8>(&expected))
+            );
+        }
+    }
+
+    #[test]
+    fn test_hlo_middle_end_kinput_fusion_and_simplifiers() {
+        // 3. HLO Middle-End: multi-hop + `reduce` epilogue (`kInput`), HLO `dot(x, eye)`, `BroadcastSimplifierPass`, `HloCsePass`!
+        let mut hlo_mod = HloModuleProto {
+            entry_computation_id: 1,
+            computations: vec![HloComputationProto {
+                id: 1,
+                root_id: 10,
+                instructions: vec![
+                    HloInstructionProto {
+                        id: 1,
+                        opcode: String::from("parameter"),
+                        shape: Some(make_f32_proto_shape(&[4, 4])),
+                        ..HloInstructionProto::default()
+                    },
+                    HloInstructionProto {
+                        id: 2,
+                        opcode: String::from("constant"),
+                        shape: Some(make_f32_proto_shape(&[4, 4])),
+                        literal: Some(LiteralProto {
+                            f32s: vec![
+                                1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0,
+                                0.0, 0.0, 1.0,
+                            ],
+                            ..LiteralProto::default()
+                        }),
+                        ..HloInstructionProto::default()
+                    },
+                    HloInstructionProto {
+                        id: 3,
+                        opcode: String::from("dot"),
+                        shape: Some(make_f32_proto_shape(&[4, 4])),
+                        operand_ids: vec![1, 2],
+                        dot_dimension_numbers: Some(DotDimensionNumbers {
+                            lhs_contracting_dimensions: vec![1],
+                            rhs_contracting_dimensions: vec![0],
+                            ..DotDimensionNumbers::default()
+                        }),
+                        ..HloInstructionProto::default()
+                    },
+                    HloInstructionProto {
+                        id: 4,
+                        opcode: String::from("multiply"),
+                        shape: Some(make_f32_proto_shape(&[4, 4])),
+                        operand_ids: vec![3, 1],
+                        ..HloInstructionProto::default()
+                    },
+                    HloInstructionProto {
+                        id: 5,
+                        opcode: String::from("multiply"),
+                        shape: Some(make_f32_proto_shape(&[4, 4])),
+                        operand_ids: vec![1, 3],
+                        ..HloInstructionProto::default()
+                    },
+                    HloInstructionProto {
+                        id: 6,
+                        opcode: String::from("add"),
+                        shape: Some(make_f32_proto_shape(&[4, 4])),
+                        operand_ids: vec![4, 5],
+                        ..HloInstructionProto::default()
+                    },
+                    HloInstructionProto {
+                        id: 7,
+                        opcode: String::from("reduce"),
+                        shape: Some(make_f32_proto_shape(&[4])),
+                        operand_ids: vec![6],
+                        dimensions: vec![1],
+                        ..HloInstructionProto::default()
+                    },
+                    HloInstructionProto {
+                        id: 8,
+                        opcode: String::from("constant"),
+                        shape: Some(make_f32_proto_shape(&[])),
+                        literal: Some(LiteralProto {
+                            f32s: vec![1e-5],
+                            ..LiteralProto::default()
+                        }),
+                        ..HloInstructionProto::default()
+                    },
+                    HloInstructionProto {
+                        id: 9,
+                        opcode: String::from("broadcast"),
+                        shape: Some(make_f32_proto_shape(&[8])),
+                        operand_ids: vec![8],
+                        ..HloInstructionProto::default()
+                    },
+                    HloInstructionProto {
+                        id: 99,
+                        opcode: String::from("slice"),
+                        shape: Some(make_f32_proto_shape(&[4])),
+                        operand_ids: vec![9],
+                        ..HloInstructionProto::default()
+                    },
+                    HloInstructionProto {
+                        id: 10,
+                        opcode: String::from("add"),
+                        shape: Some(make_f32_proto_shape(&[4])),
+                        operand_ids: vec![7, 99],
+                        ..HloInstructionProto::default()
+                    },
+                ],
+                ..HloComputationProto::default()
+            }],
+            ..HloModuleProto::default()
+        };
+        let alg_rewrites = AlgebraicSimplifierPass::new(AlgebraicSimplifierOptionsProto::default())
+            .run(&mut hlo_mod);
+        assert!(alg_rewrites >= 1);
+        let bc_rewrites = BroadcastSimplifierPass.run(&mut hlo_mod);
+        assert!(bc_rewrites >= 1);
+        let cse_rewrites = HloCsePass.run(&mut hlo_mod);
+        assert!(cse_rewrites >= 1);
+        let dce_removed = HloDcePass.run(&mut hlo_mod);
+        assert!(dce_removed >= 1);
+        let fus_rep =
+            TpuProducerConsumerFusionPass::for_generation(TpuGeneration::V6e).run(&mut hlo_mod);
+        assert_eq!(fus_rep.created_fusion_computations, 1);
+        assert!(
+            hlo_mod
+                .computations
+                .first()
+                .is_some_and(|c| c.instructions.iter().any(|i| i.fusion_kind == "kInput"))
+        );
+    }
+
+    /// Builds a test [`Shape`] with `et` and `dims`.
+    fn mk_shape(et: ElementType, dims: &[i64]) -> Shape {
+        Shape {
+            element_type: et,
+            dims: dims.to_vec(),
+            dynamic_dims: vec![false; dims.len()],
+            layout: crate::types::MemoryLayout::default_tpu_tiled(dims.len()),
+        }
+    }
+
+    /// Builds a minimal [`TpuInstructionBundle`] for unit testing middle-end passes.
+    fn mk_bundle(
+        opcode: TpuOpCode,
+        operand_slots: Vec<usize>,
+        output_slot: usize,
+        input_shapes: Vec<Shape>,
+        output_shape: Option<Shape>,
+    ) -> TpuInstructionBundle {
+        TpuInstructionBundle {
+            pc_offset: 0,
+            opcode,
+            operand_slots,
+            output_slot,
+            sync_flag_id: 0,
+            attrs: InstructionAttrs {
+                input_shapes,
+                output_shape,
+                ..InstructionAttrs::default()
+            },
+        }
+    }
+
+    #[test]
+    fn test_cmp_encoding_and_evaluation_all_arms() {
+        assert_eq!(encode_fused_cmp_dir(TpuOpCode::CompareEq, "NE"), 1);
+        assert_eq!(encode_fused_cmp_dir(TpuOpCode::CompareEq, "LT"), 2);
+        assert_eq!(encode_fused_cmp_dir(TpuOpCode::CompareEq, "LE"), 3);
+        assert_eq!(encode_fused_cmp_dir(TpuOpCode::CompareEq, "GT"), 4);
+        assert_eq!(encode_fused_cmp_dir(TpuOpCode::CompareEq, "GE"), 5);
+        assert_eq!(encode_fused_cmp_dir(TpuOpCode::CompareGt, "EQ"), 0);
+        assert_eq!(encode_fused_cmp_dir(TpuOpCode::CompareEq, ""), 0);
+        assert_eq!(encode_fused_cmp_dir(TpuOpCode::CompareLt, ""), 2);
+        assert_eq!(encode_fused_cmp_dir(TpuOpCode::CompareGt, ""), 4);
+
+        assert!((eval_fused_cmp_f32(0, 2.0, 2.0) - 1.0).abs() < 1e-6);
+        assert!(eval_fused_cmp_f32(0, 2.0, 3.0).abs() < 1e-6);
+        assert!((eval_fused_cmp_f32(1, 2.0, 3.0) - 1.0).abs() < 1e-6);
+        assert!(eval_fused_cmp_f32(1, 2.0, 2.0).abs() < 1e-6);
+        assert!((eval_fused_cmp_f32(2, 1.0, 2.0) - 1.0).abs() < 1e-6);
+        assert!(eval_fused_cmp_f32(2, 2.0, 1.0).abs() < 1e-6);
+        assert!((eval_fused_cmp_f32(3, 2.0, 2.0) - 1.0).abs() < 1e-6);
+        assert!(eval_fused_cmp_f32(3, 3.0, 2.0).abs() < 1e-6);
+        assert!((eval_fused_cmp_f32(4, 3.0, 2.0) - 1.0).abs() < 1e-6);
+        assert!(eval_fused_cmp_f32(4, 2.0, 3.0).abs() < 1e-6);
+        assert!((eval_fused_cmp_f32(5, 2.0, 2.0) - 1.0).abs() < 1e-6);
+        assert!(eval_fused_cmp_f32(5, 1.0, 2.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn test_algebraic_basis_and_linalg_bundle_edge_cases() {
+        let f22 = mk_shape(ElementType::F32, &[2, 2]);
+        let f23 = mk_shape(ElementType::F32, &[2, 3]);
+        let f2 = mk_shape(ElementType::F32, &[2]);
+        let f3 = mk_shape(ElementType::F32, &[3]);
+        let s22 = mk_shape(ElementType::S32, &[2, 2]);
+        let s2 = mk_shape(ElementType::S32, &[2]);
+        let s3 = mk_shape(ElementType::S32, &[3]);
+        let p22 = mk_shape(ElementType::Pred, &[2, 2]);
+
+        let mut bundles = Vec::new();
+
+        // 0. BroadcastInDim with empty operands, missing output_shape, and nested chain with orig_sh = None + short outer dims
+        bundles.push(mk_bundle(
+            TpuOpCode::BroadcastInDim,
+            Vec::new(),
+            1,
+            Vec::new(),
+            None,
+        ));
+        let mut bc_no_in_sh = mk_bundle(
+            TpuOpCode::BroadcastInDim,
+            vec![100],
+            2,
+            Vec::new(),
+            Some(f2.clone()),
+        );
+        bc_no_in_sh.attrs.broadcast_dims = vec![1];
+        bundles.push(bc_no_in_sh);
+        let mut bc_short_outer = mk_bundle(
+            TpuOpCode::BroadcastInDim,
+            vec![2],
+            3,
+            vec![f2.clone()],
+            Some(f22.clone()),
+        );
+        bc_short_outer.attrs.broadcast_dims = vec![0]; // index 1 out of bounds -> composed.len() != prev_dims.len()
+        bundles.push(bc_short_outer);
+        let mut bc_valid_no_orig = mk_bundle(
+            TpuOpCode::BroadcastInDim,
+            vec![2],
+            4,
+            vec![f2.clone()],
+            None,
+        );
+        bc_valid_no_orig.attrs.broadcast_dims = vec![0, 1]; // orig_sh == None branch!
+        bundles.push(bc_valid_no_orig);
+        let mut bc_1d_bad_dims = mk_bundle(
+            TpuOpCode::BroadcastInDim,
+            vec![100],
+            5,
+            vec![f2.clone()],
+            Some(f22.clone()),
+        );
+        bc_1d_bad_dims.attrs.broadcast_dims = vec![0, 1];
+        bundles.push(bc_1d_bad_dims);
+
+        // 1. Slice edge cases: missing shapes, type mismatch, non-zero start, stride > 1
+        bundles.push(mk_bundle(TpuOpCode::Slice, vec![100], 6, Vec::new(), None));
+        bundles.push(mk_bundle(
+            TpuOpCode::Slice,
+            vec![100],
+            7,
+            vec![s22.clone()],
+            Some(f22.clone()),
+        ));
+        let mut sl_start = mk_bundle(
+            TpuOpCode::Slice,
+            vec![100],
+            8,
+            vec![f22.clone()],
+            Some(f22.clone()),
+        );
+        sl_start.attrs.slice_starts = vec![1, 0];
+        bundles.push(sl_start);
+        let mut sl_stride = mk_bundle(
+            TpuOpCode::Slice,
+            vec![100],
+            9,
+            vec![f22.clone()],
+            Some(f22.clone()),
+        );
+        sl_stride.attrs.slice_starts = vec![0, 0];
+        sl_stride.attrs.slice_strides = vec![2, 1];
+        bundles.push(sl_stride);
+
+        // 2. Constants: zero, [0, 0] non-zero, [2, 2] eye(2), [2, 2] non-eye, [2, 2] short bytes
+        let mut c_zero = mk_bundle(
+            TpuOpCode::Constant,
+            Vec::new(),
+            10,
+            Vec::new(),
+            Some(s22.clone()),
+        );
+        c_zero.attrs.constant_bytes = vec![0; 16];
+        bundles.push(c_zero);
+        let mut c_00 = mk_bundle(
+            TpuOpCode::Constant,
+            Vec::new(),
+            11,
+            Vec::new(),
+            Some(mk_shape(ElementType::F32, &[0, 0])),
+        );
+        c_00.attrs.constant_bytes = vec![1; 4];
+        bundles.push(c_00);
+        let mut c_eye = mk_bundle(
+            TpuOpCode::Constant,
+            Vec::new(),
+            12,
+            Vec::new(),
+            Some(f22.clone()),
+        );
+        c_eye.attrs.constant_bytes = build_f32_identity_bytes(2);
+        bundles.push(c_eye);
+        let mut c_non_eye = mk_bundle(
+            TpuOpCode::Constant,
+            Vec::new(),
+            13,
+            Vec::new(),
+            Some(f22.clone()),
+        );
+        c_non_eye.attrs.constant_bytes = vec![1; 16];
+        bundles.push(c_non_eye);
+        let mut c_short = mk_bundle(
+            TpuOpCode::Constant,
+            Vec::new(),
+            14,
+            Vec::new(),
+            Some(f22.clone()),
+        );
+        c_short.attrs.constant_bytes = vec![1; 4];
+        bundles.push(c_short);
+
+        // 3. Iota edge cases: None shape, [2, 3], [0, 0], [2, 2, 2], 1D dim=1, 1D [0], valid 1D [2]/[3] and 2D [2,2]/[3,3]/[129,129]
+        bundles.push(mk_bundle(TpuOpCode::Iota, Vec::new(), 15, Vec::new(), None));
+        bundles.push(mk_bundle(
+            TpuOpCode::Iota,
+            Vec::new(),
+            16,
+            Vec::new(),
+            Some(mk_shape(ElementType::S32, &[2, 3])),
+        ));
+        bundles.push(mk_bundle(
+            TpuOpCode::Iota,
+            Vec::new(),
+            17,
+            Vec::new(),
+            Some(mk_shape(ElementType::S32, &[0, 0])),
+        ));
+        bundles.push(mk_bundle(
+            TpuOpCode::Iota,
+            Vec::new(),
+            18,
+            Vec::new(),
+            Some(mk_shape(ElementType::S32, &[2, 2, 2])),
+        ));
+        let mut iota_1d_ax1 = mk_bundle(
+            TpuOpCode::Iota,
+            Vec::new(),
+            19,
+            Vec::new(),
+            Some(s2.clone()),
+        );
+        iota_1d_ax1.attrs.iota_dim = 1;
+        bundles.push(iota_1d_ax1);
+        bundles.push(mk_bundle(
+            TpuOpCode::Iota,
+            Vec::new(),
+            20,
+            Vec::new(),
+            Some(mk_shape(ElementType::S32, &[0])),
+        ));
+        bundles.push(mk_bundle(
+            TpuOpCode::Iota,
+            Vec::new(),
+            21,
+            Vec::new(),
+            Some(s2.clone()),
+        ));
+        bundles.push(mk_bundle(
+            TpuOpCode::Iota,
+            Vec::new(),
+            22,
+            Vec::new(),
+            Some(s3),
+        ));
+
+        let mut i2_ax0 = mk_bundle(
+            TpuOpCode::Iota,
+            Vec::new(),
+            23,
+            Vec::new(),
+            Some(s22.clone()),
+        );
+        i2_ax0.attrs.iota_dim = 0;
+        bundles.push(i2_ax0);
+        let mut i2_ax1 = mk_bundle(
+            TpuOpCode::Iota,
+            Vec::new(),
+            24,
+            Vec::new(),
+            Some(s22.clone()),
+        );
+        i2_ax1.attrs.iota_dim = 1;
+        bundles.push(i2_ax1);
+        let mut i2_ax2 = mk_bundle(
+            TpuOpCode::Iota,
+            Vec::new(),
+            25,
+            Vec::new(),
+            Some(s22.clone()),
+        );
+        i2_ax2.attrs.iota_dim = 2;
+        bundles.push(i2_ax2);
+        let mut i3_ax0 = mk_bundle(
+            TpuOpCode::Iota,
+            Vec::new(),
+            26,
+            Vec::new(),
+            Some(mk_shape(ElementType::S32, &[3, 3])),
+        );
+        i3_ax0.attrs.iota_dim = 0;
+        bundles.push(i3_ax0);
+
+        // AddS32: 1 operand, (iota, zero), (non_iota, zero), (zero, iota), (zero, non_iota)
+        bundles.push(mk_bundle(
+            TpuOpCode::AddS32,
+            vec![23],
+            27,
+            Vec::new(),
+            Some(s22.clone()),
+        ));
+        bundles.push(mk_bundle(
+            TpuOpCode::AddS32,
+            vec![23, 10],
+            28,
+            Vec::new(),
+            Some(s22.clone()),
+        ));
+        bundles.push(mk_bundle(
+            TpuOpCode::AddS32,
+            vec![100, 10],
+            29,
+            Vec::new(),
+            Some(s22.clone()),
+        ));
+        bundles.push(mk_bundle(
+            TpuOpCode::AddS32,
+            vec![10, 24],
+            30,
+            Vec::new(),
+            Some(s22.clone()),
+        ));
+        bundles.push(mk_bundle(
+            TpuOpCode::AddS32,
+            vec![10, 100],
+            31,
+            Vec::new(),
+            Some(s22.clone()),
+        ));
+
+        // CompareEq: "NE", "EQ" 1-op, n0 != n1, (ax1, ax0), (ax0, ax0), (ax1, ax1), (ax2, ax0)
+        let mut cmp_ne = mk_bundle(
+            TpuOpCode::CompareEq,
+            vec![28, 30],
+            32,
+            Vec::new(),
+            Some(p22.clone()),
+        );
+        cmp_ne.attrs.comparison_direction = String::from("NE");
+        bundles.push(cmp_ne);
+        let mut cmp_1op = mk_bundle(
+            TpuOpCode::CompareEq,
+            vec![28],
+            33,
+            Vec::new(),
+            Some(p22.clone()),
+        );
+        cmp_1op.attrs.comparison_direction = String::from("EQ");
+        bundles.push(cmp_1op);
+        bundles.push(mk_bundle(
+            TpuOpCode::CompareEq,
+            vec![28, 26],
+            34,
+            Vec::new(),
+            Some(p22.clone()),
+        ));
+        let mut cmp_rev = mk_bundle(
+            TpuOpCode::CompareEq,
+            vec![30, 28],
+            35,
+            Vec::new(),
+            Some(p22.clone()),
+        );
+        cmp_rev.attrs.comparison_direction = String::from("EQ");
+        bundles.push(cmp_rev);
+        bundles.push(mk_bundle(
+            TpuOpCode::CompareEq,
+            vec![28, 28],
+            36,
+            Vec::new(),
+            Some(p22.clone()),
+        ));
+        bundles.push(mk_bundle(
+            TpuOpCode::CompareEq,
+            vec![30, 30],
+            37,
+            Vec::new(),
+            Some(p22.clone()),
+        ));
+        bundles.push(mk_bundle(
+            TpuOpCode::CompareEq,
+            vec![25, 28],
+            38,
+            Vec::new(),
+            Some(p22),
+        ));
+
+        // Select: 2-op, wrap iota_1d, eye_pred with non-zero, None shape, S32 shape, 1D F32 shape, and valid fallback output_shape
+        bundles.push(mk_bundle(
+            TpuOpCode::Select,
+            vec![35, 100],
+            39,
+            Vec::new(),
+            None,
+        ));
+        bundles.push(mk_bundle(
+            TpuOpCode::Select,
+            vec![100, 101, 21],
+            40,
+            Vec::new(),
+            Some(s2),
+        ));
+        bundles.push(mk_bundle(
+            TpuOpCode::Select,
+            vec![35, 100, 101],
+            41,
+            Vec::new(),
+            Some(f22.clone()),
+        ));
+        bundles.push(mk_bundle(
+            TpuOpCode::Select,
+            vec![35, 100, 10],
+            42,
+            Vec::new(),
+            None,
+        ));
+        bundles.push(mk_bundle(
+            TpuOpCode::Select,
+            vec![35, 100, 10],
+            43,
+            Vec::new(),
+            Some(s22.clone()),
+        ));
+        bundles.push(mk_bundle(
+            TpuOpCode::Select,
+            vec![35, 100, 10],
+            44,
+            Vec::new(),
+            Some(f2.clone()),
+        ));
+        bundles.push(mk_bundle(
+            TpuOpCode::Select,
+            vec![35, 100, 10],
+            45,
+            Vec::new(),
+            Some(f22.clone()),
+        ));
+
+        // Concatenate: 1-op, k0 != k1, and valid k0 == k1
+        let mut cat_1op = mk_bundle(TpuOpCode::Concatenate, vec![40], 46, Vec::new(), None);
+        cat_1op.attrs.concat_dim = 1;
+        bundles.push(cat_1op);
+        let mut cat_mis = mk_bundle(TpuOpCode::Concatenate, vec![40, 22], 47, Vec::new(), None);
+        cat_mis.attrs.concat_dim = 1;
+        bundles.push(cat_mis);
+        let mut cat_ok = mk_bundle(
+            TpuOpCode::Concatenate,
+            vec![40, 21],
+            48,
+            Vec::new(),
+            Some(s22.clone()),
+        );
+        cat_ok.attrs.concat_dim = 1;
+        bundles.push(cat_ok);
+
+        // Convert: empty ops, S32 out, and 129x129 (> MAX_CONST_FOLD_EYE_DIM)
+        bundles.push(mk_bundle(
+            TpuOpCode::Convert,
+            Vec::new(),
+            49,
+            Vec::new(),
+            None,
+        ));
+        bundles.push(mk_bundle(
+            TpuOpCode::Convert,
+            vec![35],
+            50,
+            Vec::new(),
+            Some(s22.clone()),
+        ));
+        let mut i129_0 = mk_bundle(
+            TpuOpCode::Iota,
+            Vec::new(),
+            51,
+            Vec::new(),
+            Some(mk_shape(ElementType::S32, &[129, 129])),
+        );
+        i129_0.attrs.iota_dim = 0;
+        bundles.push(i129_0);
+        let mut i129_1 = mk_bundle(
+            TpuOpCode::Iota,
+            Vec::new(),
+            52,
+            Vec::new(),
+            Some(mk_shape(ElementType::S32, &[129, 129])),
+        );
+        i129_1.attrs.iota_dim = 1;
+        bundles.push(i129_1);
+        bundles.push(mk_bundle(
+            TpuOpCode::CompareEq,
+            vec![51, 52],
+            53,
+            Vec::new(),
+            Some(mk_shape(ElementType::Pred, &[129, 129])),
+        ));
+        bundles.push(mk_bundle(
+            TpuOpCode::Convert,
+            vec![53],
+            54,
+            Vec::new(),
+            Some(mk_shape(ElementType::F32, &[129, 129])),
+        ));
+
+        // Identity: empty ops, and wrapping eye_f32
+        bundles.push(mk_bundle(
+            TpuOpCode::Identity,
+            Vec::new(),
+            55,
+            Vec::new(),
+            None,
+        ));
+        bundles.push(mk_bundle(
+            TpuOpCode::Identity,
+            vec![12],
+            56,
+            vec![f22.clone()],
+            Some(f22.clone()),
+        ));
+
+        // DotGeneralF32: rhs_batch non-empty, rhs=eye contracting=[0] & [2], lhs=eye contracting=[1] & [2]
+        let mut dot_rb = mk_bundle(
+            TpuOpCode::DotGeneralF32,
+            vec![100, 56],
+            57,
+            vec![f22.clone(), f22.clone()],
+            Some(f22.clone()),
+        );
+        dot_rb.attrs.dot_rhs_batch_dims = vec![0];
+        bundles.push(dot_rb);
+
+        let mut dot_rhs_c0 = mk_bundle(
+            TpuOpCode::DotGeneralF32,
+            vec![100, 56],
+            58,
+            vec![f22.clone(), f22.clone()],
+            Some(f22.clone()),
+        );
+        dot_rhs_c0.attrs.dot_lhs_contracting_dims = vec![0];
+        bundles.push(dot_rhs_c0);
+
+        let mut dot_rhs_c2 = mk_bundle(
+            TpuOpCode::DotGeneralF32,
+            vec![100, 56],
+            59,
+            vec![f22.clone(), f22.clone()],
+            Some(f22.clone()),
+        );
+        dot_rhs_c2.attrs.dot_lhs_contracting_dims = vec![2];
+        bundles.push(dot_rhs_c2);
+
+        let mut left_eye_c1 = mk_bundle(
+            TpuOpCode::DotGeneralF32,
+            vec![56, 100],
+            60,
+            vec![f22.clone(), f22.clone()],
+            Some(f22.clone()),
+        );
+        left_eye_c1.attrs.dot_rhs_contracting_dims = vec![1];
+        bundles.push(left_eye_c1);
+
+        let mut left_eye_c2 = mk_bundle(
+            TpuOpCode::DotGeneralF32,
+            vec![56, 100],
+            61,
+            vec![f22.clone(), f22.clone()],
+            Some(f22.clone()),
+        );
+        left_eye_c2.attrs.dot_rhs_contracting_dims = vec![2];
+        bundles.push(left_eye_c2);
+
+        // OuterProductF32: 1-op MulF32, non-broadcast MulF32, reversed (axis 1, axis 0) [2,2], and rectangular [2,3]
+        bundles.push(mk_bundle(
+            TpuOpCode::MulF32,
+            vec![100],
+            62,
+            Vec::new(),
+            Some(f22.clone()),
+        ));
+        bundles.push(mk_bundle(
+            TpuOpCode::MulF32,
+            vec![100, 101],
+            63,
+            vec![f22.clone(), f22.clone()],
+            Some(f22.clone()),
+        ));
+        let mut bx2 = mk_bundle(
+            TpuOpCode::BroadcastInDim,
+            vec![200],
+            64,
+            vec![f2.clone()],
+            Some(f22.clone()),
+        );
+        bx2.attrs.broadcast_dims = vec![0];
+        bundles.push(bx2);
+        let mut by2 = mk_bundle(
+            TpuOpCode::BroadcastInDim,
+            vec![201],
+            65,
+            vec![f2.clone()],
+            Some(f22.clone()),
+        );
+        by2.attrs.broadcast_dims = vec![1];
+        bundles.push(by2);
+        let mut by3 = mk_bundle(
+            TpuOpCode::BroadcastInDim,
+            vec![202],
+            66,
+            vec![f3],
+            Some(f23.clone()),
+        );
+        by3.attrs.broadcast_dims = vec![1];
+        bundles.push(by3);
+        let mut bx23 = mk_bundle(
+            TpuOpCode::BroadcastInDim,
+            vec![200],
+            67,
+            vec![f2.clone()],
+            Some(f23.clone()),
+        );
+        bx23.attrs.broadcast_dims = vec![0];
+        bundles.push(bx23);
+        // Reversed (axis 1, axis 0) -> OuterProductF32 [2, 2]
+        bundles.push(mk_bundle(
+            TpuOpCode::MulF32,
+            vec![65, 64],
+            68,
+            vec![f22.clone(), f22.clone()],
+            Some(f22.clone()),
+        ));
+        // Rectangular [2, 3] OuterProductF32
+        bundles.push(mk_bundle(
+            TpuOpCode::MulF32,
+            vec![67, 66],
+            69,
+            vec![f23.clone(), f23.clone()],
+            Some(f23.clone()),
+        ));
+
+        // Gather: 1-op, bad collapsed_slice_dims, non-diag idx, empty input_shapes, S32 matrix, 3D matrix,
+        // square outer -> MulF32, rectangular outer -> DiagonalExtract!
+        let mk_gather = |ops: Vec<usize>, out: usize, in_sh: Vec<Shape>, col_dims: Vec<usize>| {
+            let mut g = mk_bundle(TpuOpCode::Gather, ops, out, in_sh, Some(f2.clone()));
+            g.attrs.gather_slice_sizes = vec![1, 1];
+            g.attrs.collapsed_slice_dims = col_dims;
+            g
+        };
+        bundles.push(mk_gather(vec![68], 70, vec![f22.clone()], vec![0, 1]));
+        bundles.push(mk_gather(vec![68, 48], 71, vec![f22.clone()], vec![0]));
+        bundles.push(mk_gather(vec![68, 999], 72, vec![f22.clone()], vec![0, 1]));
+        bundles.push(mk_gather(vec![68, 48], 73, Vec::new(), vec![0, 1]));
+        bundles.push(mk_gather(vec![68, 48], 74, vec![s22], vec![0, 1]));
+        bundles.push(mk_gather(
+            vec![68, 48],
+            75,
+            vec![mk_shape(ElementType::F32, &[2, 2, 2])],
+            vec![0, 1],
+        ));
+        bundles.push(mk_gather(vec![68, 48], 76, vec![f22.clone()], vec![0, 1]));
+        bundles.push(mk_gather(vec![69, 48], 77, vec![f23], vec![0, 1]));
+
+        // ReduceSumF32: empty ops, [0] over DiagonalExtract -> TraceSum, and [1] -> unchanged
+        bundles.push(mk_bundle(
+            TpuOpCode::ReduceSumF32,
+            Vec::new(),
+            78,
+            Vec::new(),
+            None,
+        ));
+        let mut red_diag = mk_bundle(
+            TpuOpCode::ReduceSumF32,
+            vec![77],
+            79,
+            vec![f2.clone()],
+            Some(mk_shape(ElementType::F32, &[])),
+        );
+        red_diag.attrs.reduce_dims = vec![0];
+        red_diag.attrs.reduce_op_kind = CollectiveReductionOp::Sum;
+        bundles.push(red_diag);
+        let mut red_other = mk_bundle(
+            TpuOpCode::ReduceSumF32,
+            vec![77],
+            80,
+            vec![f2.clone()],
+            Some(mk_shape(ElementType::F32, &[])),
+        );
+        red_other.attrs.reduce_dims = vec![1];
+        red_other.attrs.reduce_op_kind = CollectiveReductionOp::Sum;
+        bundles.push(red_other);
+
+        // Also test identity Slice folding when `output_slots` is empty (`&[]`)
+        let mut sl_ident = mk_bundle(
+            TpuOpCode::Slice,
+            vec![100],
+            81,
+            vec![f22.clone()],
+            Some(f22),
+        );
+        sl_ident.attrs.slice_starts = vec![0, 0];
+        sl_ident.attrs.slice_strides = vec![1, 1];
+        bundles.push(sl_ident);
+
+        let rewrites = simplify_algebraic_basis_and_linalg_bundles(&mut bundles, &[]);
+        assert!(rewrites >= 7);
+        assert!(
+            bundles
+                .iter()
+                .any(|b| b.output_slot == 76 && b.opcode == TpuOpCode::MulF32)
+        );
+        assert!(
+            bundles
+                .iter()
+                .any(|b| b.output_slot == 79 && b.opcode == TpuOpCode::TraceSum)
+        );
+    }
+
+    #[test]
+    fn test_dag_fusion_edge_cases_strides_dot_epilogue_and_pruning() {
+        let f23 = mk_shape(ElementType::F32, &[2, 3]);
+        let f2 = mk_shape(ElementType::F32, &[2]);
+        let f3 = mk_shape(ElementType::F32, &[3]);
+        let f1 = mk_shape(ElementType::F32, &[1]);
+        let s23 = mk_shape(ElementType::S32, &[2, 3]);
+        let p23 = mk_shape(ElementType::Pred, &[2, 3]);
+
+        // 0. < 2 bundles returns 0
+        let mut single = vec![mk_bundle(
+            TpuOpCode::NegF32,
+            vec![0],
+            1,
+            vec![f23.clone()],
+            Some(f23.clone()),
+        )];
+        assert_eq!(fuse_elementwise_dags_in_bundles(&mut single, &[1]), 0);
+
+        // 1. Direct helper coverage: `extract_uniform_f32_const_bits`, `operands_shapes_known_and_compatible`,
+        //    `can_absorb_producer_bundle`, `resolve_wrapper_stride`, `collect_all_read_slots`, `prune_transitive_bypassed_bundles`.
+        let known = BTreeMap::new();
+        let mut c_s32 = mk_bundle(
+            TpuOpCode::Constant,
+            Vec::new(),
+            1,
+            Vec::new(),
+            Some(s23.clone()),
+        );
+        c_s32.attrs.constant_bytes = vec![0; 4];
+        assert_eq!(extract_uniform_f32_const_bits(&c_s32, &known), None);
+        let mut c_3b = mk_bundle(
+            TpuOpCode::Constant,
+            Vec::new(),
+            1,
+            Vec::new(),
+            Some(f1.clone()),
+        );
+        c_3b.attrs.constant_bytes = vec![1, 2, 3];
+        assert_eq!(extract_uniform_f32_const_bits(&c_3b, &known), None);
+        let mut c_5b = mk_bundle(
+            TpuOpCode::Constant,
+            Vec::new(),
+            1,
+            Vec::new(),
+            Some(f1.clone()),
+        );
+        c_5b.attrs.constant_bytes = vec![1, 2, 3, 4, 5];
+        assert_eq!(extract_uniform_f32_const_bits(&c_5b, &known), None);
+        let mut c_non_unif = mk_bundle(
+            TpuOpCode::Constant,
+            Vec::new(),
+            1,
+            Vec::new(),
+            Some(f2.clone()),
+        );
+        c_non_unif.attrs.constant_bytes = [1.0_f32.to_le_bytes(), 2.0_f32.to_le_bytes()].concat();
+        assert_eq!(extract_uniform_f32_const_bits(&c_non_unif, &known), None);
+
+        // `operands_shapes_known_and_compatible` rejections
+        assert!(!operands_shapes_known_and_compatible(
+            &mk_bundle(
+                TpuOpCode::AddF32,
+                vec![1],
+                2,
+                vec![f23.clone()],
+                Some(f23.clone())
+            ),
+            6
+        ));
+        assert!(!operands_shapes_known_and_compatible(
+            &mk_bundle(
+                TpuOpCode::AddF32,
+                vec![1, 2],
+                3,
+                vec![f23.clone()],
+                Some(f23.clone())
+            ),
+            6
+        ));
+        assert!(!operands_shapes_known_and_compatible(
+            &mk_bundle(
+                TpuOpCode::AddF32,
+                vec![1, 2],
+                3,
+                vec![f2.clone(), f23.clone()],
+                Some(f23.clone())
+            ),
+            6
+        ));
+        assert!(!operands_shapes_known_and_compatible(
+            &mk_bundle(
+                TpuOpCode::Select,
+                vec![1, 2, 3],
+                4,
+                vec![f23.clone(), f23.clone(), f23.clone()],
+                Some(f23.clone())
+            ),
+            6
+        ));
+        assert!(!operands_shapes_known_and_compatible(
+            &mk_bundle(
+                TpuOpCode::AddF32,
+                vec![1, 2],
+                3,
+                vec![s23.clone(), f23.clone()],
+                Some(f23.clone())
+            ),
+            6
+        ));
+
+        // `can_absorb_producer_bundle` rejections
+        let mut p_red = mk_bundle(
+            TpuOpCode::AddF32,
+            vec![1, 2],
+            3,
+            vec![f23.clone(), f23.clone()],
+            Some(f23.clone()),
+        );
+        p_red.attrs.reduce_dims = vec![0];
+        assert!(!can_absorb_producer_bundle(&p_red, &f23, 6));
+        let mut p_sub = mk_bundle(
+            TpuOpCode::AddF32,
+            vec![1, 2],
+            3,
+            vec![f23.clone(), f23.clone()],
+            Some(f23.clone()),
+        );
+        p_sub.attrs.sub_computations = vec![Vec::new()];
+        assert!(!can_absorb_producer_bundle(&p_sub, &f23, 6));
+        let mut p_ext = mk_bundle(
+            TpuOpCode::AddF32,
+            vec![1, 2],
+            3,
+            vec![f23.clone(), f23.clone()],
+            Some(f23.clone()),
+        );
+        p_ext.attrs.extra_output_shapes = vec![f23.clone()];
+        assert!(!can_absorb_producer_bundle(&p_ext, &f23, 6));
+        assert!(!can_absorb_producer_bundle(
+            &mk_bundle(TpuOpCode::AddF32, vec![1, 2], 3, Vec::new(), None),
+            &f23,
+            6
+        ));
+        assert!(!can_absorb_producer_bundle(
+            &mk_bundle(
+                TpuOpCode::Reshape,
+                Vec::new(),
+                3,
+                vec![f23.clone()],
+                Some(f23.clone())
+            ),
+            &f23,
+            6
+        ));
+        assert!(!can_absorb_producer_bundle(
+            &mk_bundle(
+                TpuOpCode::AddF32,
+                vec![1, 2],
+                3,
+                vec![f23.clone(), f23.clone()],
+                Some(s23.clone())
+            ),
+            &f23,
+            6
+        ));
+        assert!(!can_absorb_producer_bundle(
+            &mk_bundle(
+                TpuOpCode::CompareEq,
+                vec![1, 2],
+                3,
+                vec![f23.clone(), f23.clone()],
+                Some(f23.clone())
+            ),
+            &f23,
+            6
+        ));
+        assert!(!can_absorb_producer_bundle(
+            &mk_bundle(
+                TpuOpCode::Iota,
+                Vec::new(),
+                3,
+                Vec::new(),
+                Some(f23.clone())
+            ),
+            &f23,
+            6
+        ));
+
+        // `resolve_wrapper_stride` all branches
+        let mk_bcast = |in_s: Vec<Shape>, dims: Vec<usize>| {
+            let mut b = mk_bundle(
+                TpuOpCode::BroadcastInDim,
+                vec![1],
+                2,
+                in_s,
+                Some(f23.clone()),
+            );
+            b.attrs.broadcast_dims = dims;
+            b
+        };
+        assert_eq!(
+            resolve_wrapper_stride(&mk_bcast(Vec::new(), vec![0]), &f23, 6),
+            None
+        );
+        assert_eq!(
+            resolve_wrapper_stride(&mk_bcast(vec![s23.clone()], vec![0, 1]), &f23, 6),
+            None
+        );
+        assert_eq!(
+            resolve_wrapper_stride(
+                &mk_bcast(vec![mk_shape(ElementType::F32, &[0])], vec![0]),
+                &f23,
+                6
+            ),
+            None
+        );
+        assert_eq!(
+            resolve_wrapper_stride(
+                &mk_bundle(
+                    TpuOpCode::Reshape,
+                    vec![1],
+                    2,
+                    vec![f2.clone()],
+                    Some(f23.clone())
+                ),
+                &f23,
+                6
+            ),
+            None
+        );
+        assert!(resolve_wrapper_stride(&mk_bcast(vec![f1.clone()], Vec::new()), &f23, 6).is_some());
+        assert!(
+            resolve_wrapper_stride(&mk_bcast(vec![f23.clone()], vec![0, 1]), &f23, 6).is_some()
+        );
+        assert_eq!(
+            resolve_wrapper_stride(&mk_bcast(vec![f23.clone()], vec![1, 0]), &f23, 6),
+            None
+        );
+        assert_eq!(
+            resolve_wrapper_stride(
+                &mk_bcast(vec![f2.clone()], vec![0]),
+                &mk_shape(ElementType::F32, &[2, 2, 2]),
+                8
+            ),
+            None
+        );
+        assert_eq!(
+            resolve_wrapper_stride(&mk_bcast(vec![f2.clone()], vec![0]), &f23, 0),
+            None
+        );
+        assert_eq!(
+            resolve_wrapper_stride(&mk_bcast(vec![f2.clone()], vec![0]), &f23, 99),
+            None
+        );
+        // Row & col broadcasts (1D and 2D `[R, 1]` / `[1, C]`, plus mismatches)
+        assert!(resolve_wrapper_stride(&mk_bcast(vec![f2.clone()], vec![0]), &f23, 6).is_some());
+        assert_eq!(
+            resolve_wrapper_stride(&mk_bcast(vec![f3], vec![0]), &f23, 6),
+            None
+        );
+        assert!(
+            resolve_wrapper_stride(
+                &mk_bcast(vec![mk_shape(ElementType::F32, &[2, 1])], vec![0, 1]),
+                &f23,
+                6
+            )
+            .is_some()
+        );
+        assert_eq!(
+            resolve_wrapper_stride(
+                &mk_bcast(vec![mk_shape(ElementType::F32, &[2, 1])], vec![1, 0]),
+                &f23,
+                6
+            ),
+            None
+        );
+        assert_eq!(
+            resolve_wrapper_stride(
+                &mk_bcast(vec![mk_shape(ElementType::F32, &[4, 1])], vec![0, 1]),
+                &f23,
+                6
+            ),
+            None
+        );
+        assert_eq!(
+            resolve_wrapper_stride(
+                &mk_bcast(vec![mk_shape(ElementType::F32, &[2, 2])], vec![0, 1]),
+                &f23,
+                6
+            ),
+            None
+        );
+        assert!(
+            resolve_wrapper_stride(
+                &mk_bcast(vec![mk_shape(ElementType::F32, &[1, 3])], vec![0, 1]),
+                &f23,
+                6
+            )
+            .is_some()
+        );
+        assert_eq!(
+            resolve_wrapper_stride(
+                &mk_bcast(vec![mk_shape(ElementType::F32, &[1, 2])], vec![0, 1]),
+                &f23,
+                6
+            ),
+            None
+        );
+        assert_eq!(
+            resolve_wrapper_stride(&mk_bcast(vec![f2.clone()], vec![1]), &f23, 6),
+            None
+        );
+        assert_eq!(
+            resolve_wrapper_stride(
+                &mk_bcast(vec![mk_shape(ElementType::F32, &[1, 3])], vec![1, 0]),
+                &f23,
+                6
+            ),
+            None
+        );
+
+        // 2. End-to-end bundle sequence exercising:
+        //    - root rejections (`reduce_dims`, `sub_computations`, `output_shape: None`, `S32`, `root_elems == 0`)
+        //    - `InputReduction` (`ReduceSumF32` -> chained wrappers `Identity -> Reshape` -> `AddF32(scalar [1])` -> internal `Reshape` -> `NegF32`)
+        //    - `prod_idx >= m_idx` out-of-order rejection & multi-user rejection
+        //    - `DotGeneralF32` epilogue rejections (`dot_idx >= root_idx`, already has `fused_dag`, 3 operands, bad shape, 2 consumers, `others_ready == false`)
+        //    - `DotGeneralF32` epilogue success where extra input IS defined by an earlier bundle (`def_i < dot_idx`)!
+        let mut seq = Vec::new();
+        // Rejected roots
+        let mut r_red = mk_bundle(
+            TpuOpCode::NegF32,
+            vec![0],
+            500,
+            vec![f23.clone()],
+            Some(f23.clone()),
+        );
+        r_red.attrs.reduce_dims = vec![0];
+        seq.push(r_red);
+        let mut r_sub = mk_bundle(
+            TpuOpCode::NegF32,
+            vec![0],
+            501,
+            vec![f23.clone()],
+            Some(f23.clone()),
+        );
+        r_sub.attrs.sub_computations = vec![Vec::new()];
+        seq.push(r_sub);
+        seq.push(mk_bundle(
+            TpuOpCode::NegF32,
+            vec![0],
+            502,
+            vec![f23.clone()],
+            None,
+        ));
+        seq.push(mk_bundle(
+            TpuOpCode::NegF32,
+            vec![0],
+            503,
+            vec![s23.clone()],
+            Some(s23.clone()),
+        ));
+        seq.push(mk_bundle(
+            TpuOpCode::NegF32,
+            vec![0],
+            504,
+            vec![mk_shape(ElementType::F32, &[0])],
+            Some(mk_shape(ElementType::F32, &[0])),
+        ));
+
+        // InputReduction + chained external wrappers + direct scalar [1] input + internal wrapper + out-of-order operand
+        seq.push(mk_bundle(
+            TpuOpCode::ReduceSumF32,
+            vec![1],
+            10,
+            vec![mk_shape(ElementType::F32, &[2, 3, 4])],
+            Some(f23.clone()),
+        ));
+        seq.push(mk_bundle(
+            TpuOpCode::Identity,
+            vec![10],
+            11,
+            vec![f23.clone()],
+            Some(f23.clone()),
+        ));
+        seq.push(mk_bundle(
+            TpuOpCode::Reshape,
+            vec![11],
+            12,
+            vec![f23.clone()],
+            Some(f23.clone()),
+        ));
+        // Direct runtime scalar `[1]` (not in `const_f32_bits`) + out-of-order slot `15` (defined AFTER slot 13!)
+        seq.push(mk_bundle(
+            TpuOpCode::AddF32,
+            vec![12, 2],
+            13,
+            vec![f23.clone(), f1],
+            Some(f23.clone()),
+        ));
+        seq.push(mk_bundle(
+            TpuOpCode::Reshape,
+            vec![13],
+            14,
+            vec![f23.clone()],
+            Some(f23.clone()),
+        ));
+        seq.push(mk_bundle(
+            TpuOpCode::AddF32,
+            vec![14, 16],
+            15,
+            vec![f23.clone(), f23.clone()],
+            Some(f23.clone()),
+        ));
+        seq.push(mk_bundle(
+            TpuOpCode::NegF32,
+            vec![1],
+            16,
+            vec![f23.clone()],
+            Some(f23.clone()),
+        ));
+
+        // Dot epilogue cases:
+        // Case A: extra bias bundle defined BEFORE dot -> `def_i < dot_idx` is TRUE!
+        seq.push(mk_bundle(
+            TpuOpCode::Abs,
+            vec![1],
+            20,
+            vec![f23.clone()],
+            Some(f23.clone()),
+        ));
+        seq.push(mk_bundle(
+            TpuOpCode::DotGeneralF32,
+            vec![3, 4],
+            21,
+            vec![mk_shape(ElementType::F32, &[2, 2]), f23.clone()],
+            Some(f23.clone()),
+        ));
+        seq.push(mk_bundle(
+            TpuOpCode::AddF32,
+            vec![21, 20],
+            22,
+            vec![f23.clone(), f23.clone()],
+            Some(f23.clone()),
+        ));
+
+        // Case B: extra bias bundle defined AFTER dot -> `def_i < dot_idx` is FALSE!
+        seq.push(mk_bundle(
+            TpuOpCode::DotGeneralF32,
+            vec![3, 4],
+            30,
+            vec![mk_shape(ElementType::F32, &[2, 2]), f23.clone()],
+            Some(f23.clone()),
+        ));
+        seq.push(mk_bundle(
+            TpuOpCode::Abs,
+            vec![1],
+            31,
+            vec![f23.clone()],
+            Some(f23.clone()),
+        ));
+        seq.push(mk_bundle(
+            TpuOpCode::AddF32,
+            vec![30, 31],
+            32,
+            vec![f23.clone(), f23.clone()],
+            Some(f23.clone()),
+        ));
+
+        // Case C: dot with 2 consumers (`!sole_consumer`), dot with 3 operands, dot with `fused_dag` already set,
+        // dot with bad output_shape, and dot placed AFTER consumer (`dot_idx >= root_idx`)
+        seq.push(mk_bundle(
+            TpuOpCode::DotGeneralF32,
+            vec![3, 4],
+            40,
+            vec![mk_shape(ElementType::F32, &[2, 2]), f23.clone()],
+            Some(f23.clone()),
+        ));
+        seq.push(mk_bundle(
+            TpuOpCode::NegF32,
+            vec![40],
+            41,
+            vec![f23.clone()],
+            Some(f23.clone()),
+        ));
+        seq.push(mk_bundle(
+            TpuOpCode::ExpF32,
+            vec![40],
+            42,
+            vec![f23.clone()],
+            Some(f23.clone()),
+        ));
+        let mut dot_3op = mk_bundle(
+            TpuOpCode::DotGeneralF32,
+            vec![3, 4, 5],
+            43,
+            vec![f23.clone(), f23.clone(), f23.clone()],
+            Some(f23.clone()),
+        );
+        seq.push(dot_3op.clone());
+        seq.push(mk_bundle(
+            TpuOpCode::NegF32,
+            vec![43],
+            44,
+            vec![f23.clone()],
+            Some(f23.clone()),
+        ));
+        dot_3op.operand_slots = vec![3, 4];
+        dot_3op.output_slot = 45;
+        dot_3op.attrs.fused_dag = Some(FusedElementwiseDag {
+            kind: FusionKind::OutputDotEpilogue,
+            region_id: FusionRegionId(99),
+            output_elems: 6,
+            num_local_regs: 1,
+            output_reg: 0,
+            external_strides: Vec::new(),
+            ops: Vec::new(),
+        });
+        seq.push(dot_3op);
+        seq.push(mk_bundle(
+            TpuOpCode::NegF32,
+            vec![45],
+            46,
+            vec![f23.clone()],
+            Some(f23.clone()),
+        ));
+        seq.push(mk_bundle(
+            TpuOpCode::DotGeneralF32,
+            vec![3, 4],
+            47,
+            vec![f23.clone(), f23.clone()],
+            Some(s23),
+        ));
+        seq.push(mk_bundle(
+            TpuOpCode::NegF32,
+            vec![47],
+            48,
+            vec![f23.clone()],
+            Some(f23.clone()),
+        ));
+        seq.push(mk_bundle(
+            TpuOpCode::DotGeneralF32,
+            vec![3, 4],
+            49,
+            vec![f23.clone(), f23.clone()],
+            Some(f2),
+        ));
+        seq.push(mk_bundle(
+            TpuOpCode::NegF32,
+            vec![49],
+            50,
+            vec![f23.clone()],
+            Some(f23.clone()),
+        ));
+        seq.push(mk_bundle(
+            TpuOpCode::DotGeneralF32,
+            vec![3, 4],
+            53,
+            vec![f23.clone(), f23.clone()],
+            None,
+        ));
+        seq.push(mk_bundle(
+            TpuOpCode::NegF32,
+            vec![53],
+            54,
+            vec![f23.clone()],
+            Some(f23.clone()),
+        ));
+        // Consumer BEFORE dot (`dot_idx >= root_idx`)
+        seq.push(mk_bundle(
+            TpuOpCode::NegF32,
+            vec![52],
+            51,
+            vec![f23.clone()],
+            Some(f23.clone()),
+        ));
+        seq.push(mk_bundle(
+            TpuOpCode::DotGeneralF32,
+            vec![3, 4],
+            52,
+            vec![f23.clone(), f23.clone()],
+            Some(f23.clone()),
+        ));
+
+        let fused = fuse_elementwise_dags_in_bundles(
+            &mut seq,
+            &[15, 16, 22, 32, 41, 42, 44, 46, 48, 50, 51, 52, 54],
+        );
+        assert!(fused >= 2);
+        assert!(seq.iter().any(|b| {
+            b.output_slot == 15
+                && b.attrs.fused_dag.as_ref().map(|d| d.kind) == Some(FusionKind::InputReduction)
+        }));
+        assert!(seq.iter().any(|b| {
+            b.output_slot == 22
+                && b.opcode == TpuOpCode::DotGeneralF32
+                && b.attrs.fused_dag.as_ref().map(|d| d.kind) == Some(FusionKind::OutputDotEpilogue)
+        }));
+
+        // 3. `MAX_DAG_MICRO_OPS` cap (62 chained unary ops) & `CompareEq` absorbed into `Select`
+        let mut long_chain = Vec::new();
+        long_chain.push(mk_bundle(
+            TpuOpCode::CompareEq,
+            vec![0, 1],
+            100,
+            vec![f23.clone(), f23.clone()],
+            Some(p23.clone()),
+        ));
+        long_chain.push(mk_bundle(
+            TpuOpCode::Select,
+            vec![100, 0, 1],
+            101,
+            vec![p23, f23.clone(), f23.clone()],
+            Some(f23.clone()),
+        ));
+        for step in 0..62_usize {
+            long_chain.push(mk_bundle(
+                TpuOpCode::NegF32,
+                vec![101 + step],
+                102 + step,
+                vec![f23.clone()],
+                Some(f23.clone()),
+            ));
+        }
+        let long_fused = fuse_elementwise_dags_in_bundles(&mut long_chain, &[163]);
+        assert!(long_fused >= 2);
+
+        // 4. `collect_all_read_slots` (control flow attrs) & `prune_transitive_bypassed_bundles` edge cases
+        let mut cf_b = mk_bundle(TpuOpCode::While, vec![1], 2, Vec::new(), None);
+        cf_b.attrs.while_cond_slot = Some(3);
+        cf_b.attrs.while_body_slots = vec![4];
+        cf_b.attrs.branch_output_slots = vec![vec![5]];
+        cf_b.attrs.sub_computations = vec![vec![mk_bundle(
+            TpuOpCode::NegF32,
+            vec![6],
+            7,
+            Vec::new(),
+            None,
+        )]];
+        let mut reads = BTreeSet::new();
+        collect_all_read_slots(&cf_b, &mut reads);
+        assert!(
+            reads.contains(&3) && reads.contains(&4) && reads.contains(&5) && reads.contains(&6)
+        );
+
+        let mut prune_vec = vec![cf_b];
+        let mut seeds = BTreeSet::new();
+        seeds.insert(2);
+        seeds.insert(8);
+        seeds.insert(9);
+        // Empty output_slots & len <= 1 early return
+        prune_transitive_bypassed_bundles(&mut prune_vec, &[], &seeds);
+        prune_transitive_bypassed_bundles(&mut prune_vec, &[99], &seeds);
+        assert_eq!(prune_vec.len(), 1);
+        // Side-effecting bundle + extra_output_shapes bundle + droppable bundle draining down to 1
+        let mut extra_b = mk_bundle(TpuOpCode::NegF32, vec![1], 8, Vec::new(), None);
+        extra_b.attrs.extra_output_shapes = vec![f23.clone()];
+        let drop_b = mk_bundle(TpuOpCode::NegF32, vec![1], 9, Vec::new(), Some(f23));
+        let mut two_droppable = vec![
+            mk_bundle(TpuOpCode::NegF32, vec![1], 8, Vec::new(), None),
+            drop_b.clone(),
+        ];
+        prune_transitive_bypassed_bundles(&mut two_droppable, &[99], &seeds);
+        assert_eq!(two_droppable.len(), 1);
+        prune_vec.push(extra_b);
+        prune_vec.push(drop_b);
+        prune_transitive_bypassed_bundles(&mut prune_vec, &[99], &seeds);
+        assert_eq!(prune_vec.len(), 2);
+
+        // 5. `OutputDotEpilogue` 1-op epilogue, out-of-order `dot_idx >= root_idx`, and bundle-defined `other_s` before vs after `dot_idx`
+        let f4 = mk_shape(ElementType::F32, &[2, 2]);
+        let mut one_op_ep = vec![
+            mk_bundle(
+                TpuOpCode::NegF32,
+                vec![0],
+                10,
+                vec![f4.clone()],
+                Some(f4.clone()),
+            ),
+            mk_bundle(
+                TpuOpCode::DotGeneralF32,
+                vec![1, 2],
+                11,
+                vec![f4.clone(), f4.clone()],
+                Some(f4.clone()),
+            ),
+            mk_bundle(
+                TpuOpCode::AddF32,
+                vec![11, 10],
+                12,
+                vec![f4.clone(), f4.clone()],
+                Some(f4.clone()),
+            ),
+        ];
+        assert_eq!(fuse_elementwise_dags_in_bundles(&mut one_op_ep, &[12]), 1);
+
+        // True single-micro-op `OutputDotEpilogue` (`micro_ops.len() == 1 < 2 && dot_epilogue_target.is_some()`)
+        let mut single_micro_op_ep = vec![
+            mk_bundle(
+                TpuOpCode::DotGeneralF32,
+                vec![1, 2],
+                11,
+                vec![f4.clone(), f4.clone()],
+                Some(f4.clone()),
+            ),
+            mk_bundle(
+                TpuOpCode::AddF32,
+                vec![11, 0],
+                12,
+                vec![f4.clone(), f4.clone()],
+                Some(f4.clone()),
+            ),
+        ];
+        assert_eq!(
+            fuse_elementwise_dags_in_bundles(&mut single_micro_op_ep, &[12]),
+            1
+        );
+
+        // Bundle-defined `other_s` (`Slice` slot 21) placed AFTER `DotGeneralF32` (`def_i = 1 >= dot_idx = 0` -> `others_ready == false`)
+        let mut late_other = vec![
+            mk_bundle(
+                TpuOpCode::DotGeneralF32,
+                vec![1, 2],
+                20,
+                vec![f4.clone(), f4.clone()],
+                Some(f4.clone()),
+            ),
+            mk_bundle(
+                TpuOpCode::Slice,
+                vec![0],
+                21,
+                vec![f4.clone()],
+                Some(f4.clone()),
+            ),
+            mk_bundle(
+                TpuOpCode::AddF32,
+                vec![20, 21],
+                22,
+                vec![f4.clone(), f4.clone()],
+                Some(f4.clone()),
+            ),
+        ];
+        assert_eq!(fuse_elementwise_dags_in_bundles(&mut late_other, &[22]), 0);
+
+        // Out-of-order `dot_idx >= root_idx` (`AddF32` at index 0 reading slot 31 defined by `DotGeneralF32` at index 1)
+        let mut out_of_order_dot = vec![
+            mk_bundle(
+                TpuOpCode::AddF32,
+                vec![31, 0],
+                32,
+                vec![f4.clone(), f4.clone()],
+                Some(f4.clone()),
+            ),
+            mk_bundle(
+                TpuOpCode::DotGeneralF32,
+                vec![1, 2],
+                31,
+                vec![f4.clone(), f4.clone()],
+                Some(f4),
+            ),
+        ];
+        assert_eq!(
+            fuse_elementwise_dags_in_bundles(&mut out_of_order_dot, &[32]),
+            0
+        );
+    }
+}

@@ -69,6 +69,28 @@ class ExecutableCostAnalysis(TypedDict, total=False):
     optimal_seconds: float
 
 
+class ErrorCode(enum.IntEnum):
+    """Strongly-typed PJRT and Abseil status code enumeration (`PJRT_Error_Code`)."""
+
+    OK = 0
+    CANCELLED = 1
+    UNKNOWN = 2
+    INVALID_ARGUMENT = 3
+    DEADLINE_EXCEEDED = 4
+    NOT_FOUND = 5
+    ALREADY_EXISTS = 6
+    PERMISSION_DENIED = 7
+    RESOURCE_EXHAUSTED = 8
+    FAILED_PRECONDITION = 9
+    ABORTED = 10
+    OUT_OF_RANGE = 11
+    UNIMPLEMENTED = 12
+    INTERNAL = 13
+    UNAVAILABLE = 14
+    DATA_LOSS = 15
+    UNAUTHENTICATED = 16
+
+
 class TpuError(RuntimeError):
     """Exception raised when a TPU runtime or C FFI operation fails.
 
@@ -87,6 +109,16 @@ class TpuError(RuntimeError):
         super().__init__(f"[TPU Error {code}] {details}")
         self.code: int = code
         self.details: str = details
+
+    def error_code(self) -> ErrorCode:
+        """Returns the strongly-typed `ErrorCode` (`0..=16`, or `ErrorCode.UNKNOWN` otherwise).
+
+        Returns:
+            Corresponding `ErrorCode` enum member.
+        """
+        if 0 <= self.code <= 16:
+            return ErrorCode(self.code)
+        return ErrorCode.UNKNOWN
 
 
 class TpuGeneration(enum.IntEnum):
@@ -1283,6 +1315,20 @@ class TpuExecutable:
         """
         self._lib: ctypes.CDLL = lib
         self._handle: ctypes.c_void_p = handle
+        dev_args = _PjrtLoadedExecutableAddressableDevicesArgs(
+            ctypes.sizeof(_PjrtLoadedExecutableAddressableDevicesArgs),
+            0,
+            handle.value or 0,
+            0,
+            0,
+        )
+        lib.PJRT_LoadedExecutable_AddressableDevices(ctypes.byref(dev_args))
+        num_devs = int(dev_args.num_addressable_devices)
+        devs_arr = (ctypes.c_void_p * num_devs).from_address(int(dev_args.addressable_devices or 0))
+        self._addressable_devs: tuple[int, ...] = tuple(
+            int(devs_arr[i] or 0) for i in range(num_devs)
+        )
+        self._out_elems_cache: dict[int, tuple[int, ...]] = {}
 
     def execute_multi(
         self,
@@ -1300,19 +1346,10 @@ class TpuExecutable:
         Returns:
             List of output `TpuBuffer` objects.
         """
-        dev_args = _PjrtLoadedExecutableAddressableDevicesArgs(
-            ctypes.sizeof(_PjrtLoadedExecutableAddressableDevicesArgs),
-            0,
-            self._handle.value or 0,
-            0,
-            0,
-        )
-        self._lib.PJRT_LoadedExecutable_AddressableDevices(ctypes.byref(dev_args))
-        num_devs = int(dev_args.num_addressable_devices)
+        num_devs = len(self._addressable_devs)
         if device_id < 0 or device_id >= num_devs:
             raise TpuError(5, f"Device {device_id} not found (addressable={num_devs})")
-        devs_arr = (ctypes.c_void_p * num_devs).from_address(int(dev_args.addressable_devices or 0))
-        target_dev = int(devs_arr[device_id] or 0)
+        target_dev = self._addressable_devs[device_id]
 
         in_arr_type = ctypes.c_void_p * len(inputs)
         in_ptrs = in_arr_type(*(b._handle.value or 0 for b in inputs))
@@ -1334,7 +1371,14 @@ class TpuExecutable:
         )
         err = self._lib.PJRT_LoadedExecutable_Execute(ctypes.byref(ex_args))
         _check_pjrt_error(self._lib, err)
+        cached_counts = self._out_elems_cache.get(num_outputs)
+        if cached_counts is not None:
+            return [
+                TpuBuffer(self._lib, ctypes.c_void_p(int(out_ptrs[idx] or 0)), cached_counts[idx])
+                for idx in range(num_outputs)
+            ]
         results: list[TpuBuffer] = []
+        counts: list[int] = []
         for idx in range(num_outputs):
             handle = ctypes.c_void_p(int(out_ptrs[idx] or 0))
             buf = TpuBuffer(self._lib, handle, 1)
@@ -1342,7 +1386,9 @@ class TpuExecutable:
             for dim in buf.shape():
                 elem_count *= dim
             buf._num_elements = elem_count
+            counts.append(elem_count)
             results.append(buf)
+        self._out_elems_cache[num_outputs] = tuple(counts)
         return results
 
     def execute(self, device_id: int, inputs: Sequence[TpuBuffer]) -> TpuBuffer:
@@ -3924,11 +3970,64 @@ def execute_barnacore_program(executable: TpuExecutable, optimizer_algorithm: in
     return int(out_ops.value)
 
 
+def set_autotune_level(level: int) -> None:
+    """Sets the process-wide `--xla_tpu_autotune_level` (`0`, `1`, or `2`).
+
+    Args:
+        level: Target autotune level (`0` = analytical, `1` = micro-sweep, `2` = exhaustive).
+
+    Raises:
+        TpuError: If `level` is outside `0..=2`.
+    """
+    if level < 0:
+        raise TpuError(int(ErrorCode.INVALID_ARGUMENT), f"Invalid autotune level {level}")
+    lib = _load_cdll()
+    lib.libtpu_rs_set_autotune_level.argtypes = [ctypes.c_uint32]
+    lib.libtpu_rs_set_autotune_level.restype = _LibTpuCStatus
+    st = lib.libtpu_rs_set_autotune_level(int(level))
+    if int(st.code) != 0:
+        lib.libtpu_rs_status_free(st)
+        raise TpuError(int(st.code), f"Invalid autotune level {level}; expected 0, 1, or 2")
+    call_native_c("set_autotune_level", int(level))
+
+
+def get_autotune_level() -> int:
+    """Queries the active process-wide `--xla_tpu_autotune_level` (`0`, `1`, or `2`).
+
+    Returns:
+        Active autotune level integer (`0`, `1`, or `2`).
+    """
+    lib = _load_cdll()
+    lib.libtpu_rs_get_autotune_level.argtypes = []
+    lib.libtpu_rs_get_autotune_level.restype = ctypes.c_uint32
+    return int(lib.libtpu_rs_get_autotune_level())
+
+
+def format_autotune_init_flag(level: int) -> str:
+    """Validates `level` (`0..=2`) and returns the canonical `LIBTPU_INIT_ARGS` autotune flag.
+
+    Args:
+        level: Target autotune level (`0` = analytical, `1` = micro-sweep, `2` = exhaustive).
+
+    Returns:
+        Canonical `"--xla_tpu_autotune_level=<level>"` CLI flag string.
+
+    Raises:
+        TpuError: If `level` is outside `0..=2`.
+    """
+    if level < 0:
+        raise TpuError(int(ErrorCode.INVALID_ARGUMENT), f"Invalid autotune level {level}")
+    return str(call_native_c("format_autotune_init_flag", int(level)))
+
+
 from libtpu._interop import (  # noqa: E402
     TpuDevice as TpuDevice,
 )
 from libtpu._interop import (  # noqa: E402
     TpuTopology as TpuTopology,
+)
+from libtpu._interop import (  # noqa: E402
+    call_native_c as call_native_c,
 )
 from libtpu._interop import (  # noqa: E402
     from_dlpack as from_dlpack,

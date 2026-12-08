@@ -271,6 +271,65 @@ fn register_c_core_functions(py: Python<'_>, module: &Bound<'_, PyAny>) -> PyRes
     res
 }
 
+/// Populates `--xla_tpu_autotune_level` configuration and formatting helpers onto `libtpu._C`.
+///
+/// # Arguments
+///
+/// * `py` - Active `CPython` GIL token.
+/// * `module` - Target `libtpu._C` module object.
+///
+/// # Errors
+///
+/// Returns [`PyErr`] if module attribute registration fails.
+fn register_c_autotune_functions(py: Python<'_>, module: &Bound<'_, PyAny>) -> PyResult<()> {
+    let mut res = register_closure(
+        py,
+        module,
+        "set_autotune_level",
+        c"set_autotune_level",
+        c"Sets the process-wide `--xla_tpu_autotune_level` (`0`, `1`, or `2`).",
+        |args, _kwargs| {
+            let py_tok = args.py();
+            let (level,): (u32,) = args.extract()?;
+            let parsed = libtpu_core::compiler::AutotuneLevel::try_from_u32(level)
+                .map_err(|e| lib_tpu_error_to_py_err(py_tok, &e))?;
+            libtpu_core::compiler::set_global_autotune_level(parsed);
+            Ok(())
+        },
+    );
+    res = res.and_then(|()| {
+        register_closure(
+            py,
+            module,
+            "get_autotune_level",
+            c"get_autotune_level",
+            c"Returns the active process-wide `--xla_tpu_autotune_level` (`0`, `1`, or `2`).",
+            |_args, _kwargs| {
+                Ok(u32::from(
+                    libtpu_core::compiler::global_autotune_level().as_u8(),
+                ))
+            },
+        )
+    });
+    res = res.and_then(|()| {
+        register_closure(
+            py,
+            module,
+            "format_autotune_init_flag",
+            c"format_autotune_init_flag",
+            c"Validates `level` (`0..=2`) and formats `--xla_tpu_autotune_level=<level>`.",
+            |args, _kwargs| {
+                let py_tok = args.py();
+                let (level,): (u32,) = args.extract()?;
+                let parsed = libtpu_core::compiler::AutotuneLevel::try_from_u32(level)
+                    .map_err(|e| lib_tpu_error_to_py_err(py_tok, &e))?;
+                Ok(format!("--xla_tpu_autotune_level={}", parsed.as_u8()))
+            },
+        )
+    });
+    res
+}
+
 /// Tuple argument signature extracted by `compile_and_execute`.
 type CompileExecArgs = (String, Vec<u8>, Vec<i64>, i32, Vec<Vec<u8>>, String);
 
@@ -477,7 +536,9 @@ fn register_runtime_sync_binder(py: Python<'_>, module: &Bound<'_, PyAny>) -> Py
 ///
 /// Returns [`PyErr`] if attribute binding fails.
 pub(crate) fn populate_c_module(py: Python<'_>, module: &Bound<'_, PyAny>) -> PyResult<()> {
-    register_c_core_functions(py, module).and_then(|()| register_c_io_functions(py, module))
+    register_c_core_functions(py, module)
+        .and_then(|()| register_c_autotune_functions(py, module))
+        .and_then(|()| register_c_io_functions(py, module))
 }
 
 /// Populates the `libtpu/sdk.so` native module (`PyInit_sdk`).
@@ -608,6 +669,32 @@ pub(crate) fn populate_sdk_module(py: Python<'_>, module: &Bound<'_, PyAny>) -> 
                         },
                     )
                 })
+            },
+        )
+    });
+    res = res.and_then(|()| {
+        register_closure(
+            py,
+            module,
+            "get_phase5_telemetry",
+            c"get_phase5_telemetry",
+            c"Returns the 11-tuple Phase 5 telemetry snapshot from `SharedTpuRuntimeState`.",
+            |_args, _kwargs| {
+                let s = libtpu_core::runtime_state::global_shared_runtime_state()
+                    .phase5_telemetry_snapshot();
+                Ok((
+                    s.sequencer_ready_mask,
+                    s.ici_link_health_bits,
+                    s.ici_fec_symbol_errors,
+                    s.ici_credit_stall_cycles,
+                    s.ici_bypass_reroutes,
+                    s.sparsecore_subcore_active_mask,
+                    s.sparsecore_dispatches,
+                    s.sparsecore_cycles,
+                    s.autotuner_cache_hits,
+                    s.autotuner_cache_misses,
+                    s.autotuner_candidates_evaluated,
+                ))
             },
         )
     });

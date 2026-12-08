@@ -645,7 +645,13 @@ impl TpuProducerConsumerFusionPass {
         }
     }
 
-    /// Runs producer-consumer operator fusion on the entry computation of `module`.
+    /// Runs topological transitive multi-hop DAG and reduction-epilogue fusion on the entry
+    /// computation of `module`.
+    ///
+    /// Greedily absorbs arbitrary-depth chains and diamonds of elementwise unary/binary/ternary,
+    /// broadcast, convert, reshape, small-constant, and `reduce` prologue/epilogue operations
+    /// into `"kLoop"`, `"kInput"`, or `"kOutput"` fusion computations subject to
+    /// `self.vmem_budget_bytes` and `self.max_live_vregs`.
     ///
     /// # Arguments
     ///
@@ -679,74 +685,115 @@ impl TpuProducerConsumerFusionPass {
             .unwrap_or(0)
             .saturating_add(1);
 
-        let use_counts = count_instruction_uses(&entry);
+        let users_map = collect_instruction_users(&entry);
         let by_id: BTreeMap<i64, HloInstructionProto> = entry
             .instructions
             .iter()
             .map(|i| (i.id, i.clone()))
             .collect();
         let mut absorbed_ids: BTreeSet<i64> = BTreeSet::new();
-        let mut rewritten_entry: Vec<HloInstructionProto> =
-            Vec::with_capacity(entry.instructions.len());
         let mut root_remap: BTreeMap<i64, i64> = BTreeMap::new();
+        let mut replacements: BTreeMap<i64, HloInstructionProto> = BTreeMap::new();
 
-        for mut consumer in entry.instructions {
-            for op_mut in &mut consumer.operand_ids {
-                if let Some(&rep) = root_remap.get(op_mut) {
-                    *op_mut = rep;
+        for consumer in entry.instructions.iter().rev() {
+            if absorbed_ids.contains(&consumer.id) || !is_fusable_consumer(&consumer.opcode) {
+                continue;
+            }
+
+            let mut region_ids: BTreeSet<i64> = BTreeSet::new();
+            region_ids.insert(consumer.id);
+            let has_contraction = matches!(consumer.opcode.as_str(), "dot" | "convolution");
+            let mut has_reduce = consumer.opcode == "reduce";
+            let mut region_bytes = consumer.shape.as_ref().map_or(256, shape_bytes_256_aligned);
+            let mut budget_exceeded = false;
+
+            loop {
+                let mut added_any = false;
+                let current_members: Vec<i64> = region_ids.iter().copied().collect();
+                for member_inst in current_members.iter().filter_map(|id| by_id.get(id)) {
+                    for &cand_id in &member_inst.operand_ids {
+                        if region_ids.contains(&cand_id) {
+                            continue;
+                        }
+                        let Some(cand) = by_id.get(&cand_id) else {
+                            continue;
+                        };
+                        let is_small_const = cand.opcode == "constant"
+                            && cand.shape.as_ref().is_none_or(|s| {
+                                s.dimensions
+                                    .iter()
+                                    .fold(1_i64, |a, &d| a.saturating_mul(d.max(1)))
+                                    <= 64
+                            });
+                        let can_fuse_op = is_fusable_producer(&cand.opcode)
+                            || is_small_const
+                            || (cand.opcode == "reduce" && !has_contraction && !has_reduce);
+                        if !can_fuse_op {
+                            continue;
+                        }
+                        let all_users_internal = users_map
+                            .get(&cand_id)
+                            .is_some_and(|u| u.iter().all(|uid| region_ids.contains(uid)));
+                        if !all_users_internal && !is_small_const {
+                            continue;
+                        }
+
+                        let cand_bytes = cand.shape.as_ref().map_or(256, shape_bytes_256_aligned);
+                        let est_vregs = u16::try_from(
+                            region_ids
+                                .len()
+                                .saturating_add(consumer.operand_ids.len())
+                                .saturating_add(1),
+                        )
+                        .unwrap_or(u16::MAX);
+                        let over_budget = region_bytes.saturating_add(cand_bytes)
+                            > self.vmem_budget_bytes
+                            || est_vregs > self.max_live_vregs;
+                        if over_budget {
+                            budget_exceeded = true;
+                            continue;
+                        }
+                        region_ids.insert(cand_id);
+                        region_bytes = region_bytes.saturating_add(cand_bytes);
+                        if cand.opcode == "reduce" {
+                            has_reduce = true;
+                        }
+                        added_any = true;
+                    }
+                }
+                if !added_any {
+                    break;
                 }
             }
-            if !is_fusable_consumer(&consumer.opcode) {
-                rewritten_entry.push(consumer);
+
+            if region_ids.len() <= 1 {
+                if budget_exceeded {
+                    report.rejected_for_budget = report.rejected_for_budget.saturating_add(1);
+                }
                 continue;
             }
 
-            let fused_prods: Vec<HloInstructionProto> = consumer
-                .operand_ids
+            let ordered_prods: Vec<HloInstructionProto> = entry
+                .instructions
                 .iter()
-                .filter(|op_id| use_counts.get(op_id).copied().unwrap_or(0) == 1)
-                .filter_map(|op_id| by_id.get(op_id))
-                .filter(|prod| is_fusable_producer(&prod.opcode))
+                .filter(|inst| inst.id != consumer.id && region_ids.contains(&inst.id))
                 .cloned()
                 .collect();
-            if fused_prods.is_empty() {
-                rewritten_entry.push(consumer);
-                continue;
+            for prod in &ordered_prods {
+                let all_users_internal = users_map
+                    .get(&prod.id)
+                    .is_some_and(|u| u.iter().all(|uid| region_ids.contains(uid)));
+                if all_users_internal {
+                    absorbed_ids.insert(prod.id);
+                }
             }
-
-            let prod_bytes: u64 = fused_prods
-                .iter()
-                .filter_map(|p| p.shape.as_ref())
-                .map(shape_bytes_256_aligned)
-                .sum();
-            let cons_bytes = consumer.shape.as_ref().map_or(256, shape_bytes_256_aligned);
-            let est_vregs = u16::try_from(
-                fused_prods
-                    .len()
-                    .saturating_add(consumer.operand_ids.len())
-                    .saturating_add(1),
-            )
-            .unwrap_or(u16::MAX);
-            let over_budget = prod_bytes.saturating_add(cons_bytes) > self.vmem_budget_bytes
-                || est_vregs > self.max_live_vregs;
-            if over_budget {
-                report.rejected_for_budget = report.rejected_for_budget.saturating_add(1);
-                rewritten_entry.push(consumer);
-                continue;
-            }
-
-            let prod_id_set: BTreeSet<i64> = fused_prods.iter().map(|p| p.id).collect();
-            absorbed_ids.extend(prod_id_set.iter().copied());
 
             let mut ext_operands: Vec<i64> = Vec::new();
-            let candidate_ext = fused_prods
-                .iter()
-                .flat_map(|p| p.operand_ids.iter().copied())
-                .chain(consumer.operand_ids.iter().copied());
-            for raw_op in candidate_ext {
-                let resolved = root_remap.get(&raw_op).copied().unwrap_or(raw_op);
-                if !prod_id_set.contains(&resolved) && !ext_operands.contains(&resolved) {
-                    ext_operands.push(resolved);
+            for node in ordered_prods.iter().chain(std::iter::once(consumer)) {
+                for &raw_op in &node.operand_ids {
+                    if !region_ids.contains(&raw_op) && !ext_operands.contains(&raw_op) {
+                        ext_operands.push(raw_op);
+                    }
                 }
             }
 
@@ -767,7 +814,7 @@ impl TpuProducerConsumerFusionPass {
                 });
                 sub_map.insert(ext_id, pid);
             }
-            for prod in &fused_prods {
+            for prod in &ordered_prods {
                 let cloned_id = sub_local_id;
                 sub_local_id = sub_local_id.saturating_add(1);
                 let mut cloned = prod.clone();
@@ -775,10 +822,7 @@ impl TpuProducerConsumerFusionPass {
                 cloned.operand_ids = prod
                     .operand_ids
                     .iter()
-                    .map(|op| {
-                        let resolved = root_remap.get(op).copied().unwrap_or(*op);
-                        sub_map.get(&resolved).copied().unwrap_or(resolved)
-                    })
+                    .map(|op| sub_map.get(op).copied().unwrap_or(*op))
                     .collect();
                 sub_insts.push(cloned);
                 sub_map.insert(prod.id, cloned_id);
@@ -791,8 +835,10 @@ impl TpuProducerConsumerFusionPass {
                 .iter()
                 .map(|op| sub_map.get(op).copied().unwrap_or(*op))
                 .collect();
-            let fusion_kind = if matches!(consumer.opcode.as_str(), "dot" | "convolution") {
+            let fusion_kind = if has_contraction {
                 "kOutput"
+            } else if has_reduce {
+                "kInput"
             } else {
                 "kLoop"
             };
@@ -813,27 +859,42 @@ impl TpuProducerConsumerFusionPass {
 
             let fusion_inst_id = next_inst_id;
             next_inst_id = next_inst_id.saturating_add(1);
-            rewritten_entry.push(HloInstructionProto {
-                id: fusion_inst_id,
-                name: format!("tpu_fusion_{fusion_inst_id}"),
-                opcode: String::from("fusion"),
-                fusion_kind: String::from(fusion_kind),
-                shape: out_shape,
-                operand_ids: ext_operands,
-                called_computation_ids: vec![sub_cid],
-                ..HloInstructionProto::default()
-            });
-
+            replacements.insert(
+                orig_cons_id,
+                HloInstructionProto {
+                    id: fusion_inst_id,
+                    name: format!("tpu_fusion_{fusion_inst_id}"),
+                    opcode: String::from("fusion"),
+                    fusion_kind: String::from(fusion_kind),
+                    shape: out_shape,
+                    operand_ids: ext_operands,
+                    called_computation_ids: vec![sub_cid],
+                    ..HloInstructionProto::default()
+                },
+            );
             root_remap.insert(orig_cons_id, fusion_inst_id);
             if entry.root_id == orig_cons_id {
                 entry.root_id = fusion_inst_id;
             }
-            report.fused_producers = report.fused_producers.saturating_add(fused_prods.len());
+            report.fused_producers = report.fused_producers.saturating_add(ordered_prods.len());
             report.created_fusion_computations =
                 report.created_fusion_computations.saturating_add(1);
         }
 
-        rewritten_entry.retain(|inst| !absorbed_ids.contains(&inst.id));
+        let mut rewritten_entry: Vec<HloInstructionProto> =
+            Vec::with_capacity(entry.instructions.len());
+        for inst in entry.instructions {
+            if absorbed_ids.contains(&inst.id) {
+                continue;
+            }
+            let mut emitted = replacements.remove(&inst.id).unwrap_or(inst);
+            for op_mut in &mut emitted.operand_ids {
+                if let Some(&rep) = root_remap.get(op_mut) {
+                    *op_mut = rep;
+                }
+            }
+            rewritten_entry.push(emitted);
+        }
         entry.instructions = rewritten_entry;
         module
             .computations
@@ -1331,24 +1392,23 @@ pub fn compute_peak_live_bytes(comp: &HloComputationProto) -> u64 {
     peak_bytes
 }
 
-/// Counts consumer operand uses of every instruction in `comp`.
+/// Collects the set of consumer instruction IDs (plus `i64::MIN` sentinel when an instruction
+/// is the computation root) for every instruction in `comp`.
 ///
 /// # Arguments
 ///
 /// * `comp` - Computation to inspect.
-fn count_instruction_uses(comp: &HloComputationProto) -> BTreeMap<i64, usize> {
-    let mut counts: BTreeMap<i64, usize> = BTreeMap::new();
+fn collect_instruction_users(comp: &HloComputationProto) -> BTreeMap<i64, BTreeSet<i64>> {
+    let mut users: BTreeMap<i64, BTreeSet<i64>> = BTreeMap::new();
     for inst in &comp.instructions {
         for &op in &inst.operand_ids {
-            let entry = counts.entry(op).or_insert(0);
-            *entry = (*entry).saturating_add(1);
+            users.entry(op).or_default().insert(inst.id);
         }
     }
     if comp.root_id != 0 {
-        let root_entry = counts.entry(comp.root_id).or_insert(0);
-        *root_entry = (*root_entry).saturating_add(1);
+        users.entry(comp.root_id).or_default().insert(i64::MIN);
     }
-    counts
+    users
 }
 
 /// Returns `true` if `opcode` is a pure producer eligible to be absorbed into a TPU fusion.
@@ -1368,13 +1428,42 @@ fn is_fusable_producer(opcode: &str) -> bool {
             | "negate"
             | "abs"
             | "exponential"
+            | "exponential-minus-one"
             | "log"
+            | "log-plus-one"
             | "tanh"
             | "sqrt"
             | "rsqrt"
+            | "cbrt"
             | "logistic"
+            | "sine"
+            | "cosine"
+            | "tan"
+            | "erf"
+            | "erfc"
+            | "erf-inv"
+            | "sinh"
+            | "cosh"
+            | "asinh"
+            | "acosh"
+            | "atanh"
+            | "asin"
+            | "acos"
+            | "atan"
+            | "atan2"
+            | "power"
+            | "floor"
+            | "ceil"
+            | "round-nearest-even"
+            | "round-nearest-afz"
+            | "sign"
+            | "is-finite"
+            | "compare"
             | "broadcast"
+            | "broadcast_in_dim"
+            | "reshape"
             | "convert"
+            | "bitcast-convert"
             | "clamp"
             | "select"
     )
@@ -1413,4 +1502,208 @@ pub fn shape_bytes_256_aligned(shape: &ShapeProto) -> u64 {
     });
     let raw_bytes = elems.saturating_mul(bits).div_ceil(8).max(256);
     raw_bytes.div_ceil(256) * 256
+}
+
+#[cfg(test)]
+#[allow(clippy::too_many_lines)]
+#[cfg_attr(coverage_nightly, coverage(off))]
+mod tests {
+    //! Unit tests for producer-consumer fusion edge cases (shared small constants, multi-use
+    //! producers, chained reductions, missing operand IDs, and downstream root remapping).
+
+    use super::*;
+
+    /// Helper creating a rank-1 `F32` [`ShapeProto`] of length `len`.
+    fn f32_vec_shape(len: i64) -> ShapeProto {
+        ShapeProto {
+            element_type: PrimitiveType::F32 as i32,
+            dimensions: vec![len],
+            is_dynamic_dimension: vec![false],
+            ..ShapeProto::default()
+        }
+    }
+
+    #[test]
+    fn test_producer_consumer_fusion_shared_consts_multi_use_and_remap() {
+        // Build an entry computation exercising:
+        // - id 1: parameter [4]
+        // - id 2: small non-scalar constant [4] (<= 64 elems) shared across fused & unfused users
+        // - id 3: large constant [128] (> 64 elems)
+        // - id 4: shared producer `negate(1)` used by two separate consumers (not absorbed)
+        // - id 5: `reduce(1)`
+        // - id 6: `reduce(5)` (second reduce rejected from fusing with upstream reduce)
+        // - id 7: `exponential(1)` (single-use producer absorbed into id 8)
+        // - id 8: `add(7, 2)` with extra dangling operand `9999` -> fused into `tpu_fusion_*`,
+        //         then consumed by downstream `tuple` root (exercising `root_remap`!)
+        // - id 9: `add(4, 2)` -> fuses shared small constant `2` (without absorbing `4` or deleting `2`)
+        // - id 10: `negate(3)` -> does not inline large constant `3` (> 64 elems)
+        // - id 11: `tuple(4, 6, 8, 9, 10)` as root
+        let mut module = HloModuleProto {
+            entry_computation_id: 1,
+            computations: vec![HloComputationProto {
+                id: 1,
+                name: String::from("main"),
+                root_id: 11,
+                instructions: vec![
+                    HloInstructionProto {
+                        id: 1,
+                        name: String::from("p0"),
+                        opcode: String::from("parameter"),
+                        shape: Some(f32_vec_shape(4)),
+                        ..HloInstructionProto::default()
+                    },
+                    HloInstructionProto {
+                        id: 2,
+                        name: String::from("small_c"),
+                        opcode: String::from("constant"),
+                        shape: Some(f32_vec_shape(4)),
+                        literal: Some(LiteralProto {
+                            f32s: vec![1.0, 2.0, 3.0, 4.0],
+                            ..LiteralProto::default()
+                        }),
+                        ..HloInstructionProto::default()
+                    },
+                    HloInstructionProto {
+                        id: 3,
+                        name: String::from("large_c"),
+                        opcode: String::from("constant"),
+                        shape: Some(f32_vec_shape(128)),
+                        ..HloInstructionProto::default()
+                    },
+                    HloInstructionProto {
+                        id: 4,
+                        name: String::from("shared_neg"),
+                        opcode: String::from("negate"),
+                        shape: Some(f32_vec_shape(4)),
+                        operand_ids: vec![1],
+                        ..HloInstructionProto::default()
+                    },
+                    HloInstructionProto {
+                        id: 5,
+                        name: String::from("red1"),
+                        opcode: String::from("reduce"),
+                        shape: Some(f32_vec_shape(2)),
+                        operand_ids: vec![1],
+                        ..HloInstructionProto::default()
+                    },
+                    HloInstructionProto {
+                        id: 6,
+                        name: String::from("red2"),
+                        opcode: String::from("reduce"),
+                        shape: Some(f32_vec_shape(1)),
+                        operand_ids: vec![5],
+                        ..HloInstructionProto::default()
+                    },
+                    HloInstructionProto {
+                        id: 7,
+                        name: String::from("single_exp"),
+                        opcode: String::from("exponential"),
+                        shape: Some(f32_vec_shape(4)),
+                        operand_ids: vec![1],
+                        ..HloInstructionProto::default()
+                    },
+                    HloInstructionProto {
+                        id: 8,
+                        name: String::from("cons_with_dangling"),
+                        opcode: String::from("add"),
+                        shape: Some(f32_vec_shape(4)),
+                        operand_ids: vec![7, 2, 9999],
+                        ..HloInstructionProto::default()
+                    },
+                    HloInstructionProto {
+                        id: 9,
+                        name: String::from("cons_shared_const"),
+                        opcode: String::from("add"),
+                        shape: Some(f32_vec_shape(4)),
+                        operand_ids: vec![4, 2],
+                        ..HloInstructionProto::default()
+                    },
+                    HloInstructionProto {
+                        id: 10,
+                        name: String::from("cons_large_const"),
+                        opcode: String::from("negate"),
+                        shape: Some(f32_vec_shape(128)),
+                        operand_ids: vec![3],
+                        ..HloInstructionProto::default()
+                    },
+                    HloInstructionProto {
+                        id: 11,
+                        name: String::from("root_tup"),
+                        opcode: String::from("tuple"),
+                        shape: Some(ShapeProto {
+                            element_type: PrimitiveType::Tuple as i32,
+                            tuple_shapes: vec![
+                                f32_vec_shape(4),
+                                f32_vec_shape(1),
+                                f32_vec_shape(4),
+                                f32_vec_shape(4),
+                                f32_vec_shape(128),
+                            ],
+                            ..ShapeProto::default()
+                        }),
+                        operand_ids: vec![4, 6, 8, 9, 10],
+                        ..HloInstructionProto::default()
+                    },
+                ],
+                ..HloComputationProto::default()
+            }],
+            ..HloModuleProto::default()
+        };
+
+        let rep =
+            TpuProducerConsumerFusionPass::for_generation(TpuGeneration::V5p).run(&mut module);
+        assert_eq!(rep.created_fusion_computations, 2);
+        // Shared small constant `id == 2` and shared producer `id == 4` must still exist in entry!
+        let entry_ids: BTreeSet<i64> = module
+            .computations
+            .first()
+            .map(|c| c.instructions.iter().map(|i| i.id).collect())
+            .unwrap_or_default();
+        assert!(entry_ids.contains(&2));
+        assert!(entry_ids.contains(&4));
+        assert!(!entry_ids.contains(&7));
+        assert!(!entry_ids.contains(&8));
+        assert!(!entry_ids.contains(&9));
+
+        // Cover `cand.opcode == "reduce" && !has_contraction` false branch (`dot` consuming `reduce`)
+        let mut reduce_into_dot = HloModuleProto {
+            name: String::from("reduce_into_dot"),
+            entry_computation_id: 1,
+            computations: vec![HloComputationProto {
+                id: 1,
+                name: String::from("main"),
+                root_id: 3,
+                instructions: vec![
+                    HloInstructionProto {
+                        id: 1,
+                        name: String::from("p0"),
+                        opcode: String::from("parameter"),
+                        shape: Some(f32_vec_shape(4)),
+                        ..HloInstructionProto::default()
+                    },
+                    HloInstructionProto {
+                        id: 2,
+                        name: String::from("red"),
+                        opcode: String::from("reduce"),
+                        shape: Some(f32_vec_shape(4)),
+                        operand_ids: vec![1],
+                        ..HloInstructionProto::default()
+                    },
+                    HloInstructionProto {
+                        id: 3,
+                        name: String::from("dot_cons"),
+                        opcode: String::from("dot"),
+                        shape: Some(f32_vec_shape(4)),
+                        operand_ids: vec![2, 1],
+                        ..HloInstructionProto::default()
+                    },
+                ],
+                ..HloComputationProto::default()
+            }],
+            ..HloModuleProto::default()
+        };
+        let rep_rd = TpuProducerConsumerFusionPass::for_generation(TpuGeneration::V5p)
+            .run(&mut reduce_into_dot);
+        assert_eq!(rep_rd.created_fusion_computations, 0);
+    }
 }

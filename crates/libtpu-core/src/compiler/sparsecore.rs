@@ -16,5 +16,5 @@ pub use self::codecs::{
 pub use self::optimizers::{SparseCoreGradientOptimizer, SparseCoreOptimizerConfig};
 pub use self::spmem_coo_gather::{
     CooCsrSorter, CooSparseEntry, CsrSparseBatch, EmbeddingCombiner, EmbeddingGatherDedupEngine,
-    SpmemScratchpadTiler,
+    SparseCoreHandshakeReport, SparseCoreTensorCoreSyncPipeline, SpmemScratchpadTiler,
 };

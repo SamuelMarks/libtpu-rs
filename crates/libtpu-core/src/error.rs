@@ -1545,7 +1545,135 @@ pub enum LibTpuError {
         /// Human-readable fault message.
         message: String,
     },
+
+    /// Bare-metal Host Interface Block (`HIB`) / PLL clock-island sequencer handshake failure (`HibSequencerHandshakeFailed`).
+    #[display(
+        "HIB/PLL sequencer handshake failed on device {device_id} ({generation}, hib_status={hib_status_csr:#x}, pll_lock={pll_lock_csr:#x}): {reason}"
+    )]
+    #[from(ignore)]
+    HibSequencerHandshakeFailed {
+        /// Logical or physical device ordinal.
+        device_id: u32,
+        /// Static TPU generation short name (e.g., `"v4"`, `"v5p"`, `"v6e"`, `"v7x"`).
+        generation: &'static str,
+        /// Observed BAR0/BAR2 HIB initialization status CSR value.
+        hib_status_csr: u64,
+        /// Observed BAR0/BAR2 PLL lock status CSR value.
+        pll_lock_csr: u64,
+        /// Detailed bring-up failure reason.
+        reason: String,
+    },
+
+    /// Bare-metal `PXC_CSRS` / `VXC_CSRS` / `GXC_CSRS` power or clock domain stabilization timeout (`ClockIslandUngateTimeout`).
+    #[display(
+        "Clock island ungate timed out on device {device_id} after {timeout_ms} ms (expected={island_mask:#x}, observed={observed_mask:#x})"
+    )]
+    #[from(ignore)]
+    ClockIslandUngateTimeout {
+        /// Logical or physical device ordinal.
+        device_id: u32,
+        /// Bitmask of clock/power islands requested to ungate.
+        island_mask: u64,
+        /// Bitmask of clock/power islands observed ready at deadline.
+        observed_mask: u64,
+        /// Poll deadline in milliseconds.
+        timeout_ms: u64,
+    },
+
+    /// Physical BAR2/HBM DMA descriptor-ring overflow or poisoned completion fault (`DmaRingSubmissionError`).
+    #[display(
+        "DMA ring submission error on device {device_id} queue {queue_index} (head={head}, tail={tail}): {reason}"
+    )]
+    #[from(ignore)]
+    DmaRingSubmissionError {
+        /// Logical device ordinal.
+        device_id: u32,
+        /// Hardware DMA queue index.
+        queue_index: u32,
+        /// Observed ring consumer `HEAD` index.
+        head: u64,
+        /// Observed ring producer `TAIL` index.
+        tail: u64,
+        /// Submission failure diagnostic.
+        reason: String,
+    },
+
+    /// Compiler pattern-matching or DAG fusion legality/verification failure (`PatternFusionError`).
+    #[display("Pattern fusion pass '{pass_name}' failed in '{computation_name}': {reason}")]
+    #[from(ignore)]
+    PatternFusionError {
+        /// Static compiler pass name (e.g., `"PrngBitwiseFusionPass"`).
+        pass_name: &'static str,
+        /// Enclosing HLO or `StableHLO` computation name.
+        computation_name: String,
+        /// Fusion legality or structural verification diagnostic.
+        reason: String,
+    },
+
+    /// Host SIMD micro-kernel byte slice length mismatch (`SimdKernelShapeMismatch`).
+    #[display(
+        "SIMD kernel '{kernel_name}' shape mismatch: expected {expected_bytes} bytes, got {actual_bytes} bytes"
+    )]
+    #[from(ignore)]
+    SimdKernelShapeMismatch {
+        /// Static SIMD micro-kernel identifier.
+        kernel_name: &'static str,
+        /// Required byte length for the tensor slice.
+        expected_bytes: usize,
+        /// Actual byte length provided to the micro-kernel.
+        actual_bytes: usize,
+    },
+
+    /// Physical optical Inter-Chip Interconnect (`ICI`) link training, credit starvation, or RDMA fault (`IciOpticalLinkError`).
+    #[display(
+        "Optical ICI link error on chip {chip_id} port {port_index} (status={link_status_csr:#x}): {reason}"
+    )]
+    #[from(ignore)]
+    IciOpticalLinkError {
+        /// Global or local TPU chip ordinal.
+        chip_id: u32,
+        /// Physical optical ICI port index (`0..5`).
+        port_index: u32,
+        /// Observed ICI router link status CSR value.
+        link_status_csr: u64,
+        /// Link training or RDMA failure diagnostic.
+        reason: String,
+    },
+
+    /// Physical `SparseCore` V2/V3 doorbell, `SPMEM` bounds, or `SyncFlag` dispatch failure (`SparseCoreDispatchFailed`).
+    #[display(
+        "SparseCore subcore {subcore_id} dispatch failed on device {device_id} (status={status_csr:#x}): {reason}"
+    )]
+    #[from(ignore)]
+    SparseCoreDispatchFailed {
+        /// Logical device ordinal.
+        device_id: u32,
+        /// Physical `SparseCore` subcore index (`0..3`).
+        subcore_id: u8,
+        /// Observed `SparseCore` status CSR value.
+        status_csr: u64,
+        /// Dispatch failure diagnostic.
+        reason: String,
+    },
+
+    /// Hardware performance-counter or analytical schedule autotuner failure (`AutotuneFailure`).
+    #[display(
+        "Schedule autotuning failed for '{program_name}' ({candidate_count} candidates): {reason}"
+    )]
+    #[from(ignore)]
+    AutotuneFailure {
+        /// Compiled HLO / `StableHLO` module name.
+        program_name: String,
+        /// Number of schedule candidates evaluated before failure.
+        candidate_count: usize,
+        /// Autotuner failure diagnostic.
+        reason: String,
+    },
 }
+
+/// Compile-time size guard ensuring `LibTpuError` remains compact (`<= 96` bytes) under
+/// `variant_size_differences = "deny"` for zero-allocation `Ok` paths.
+const _: () = assert!(size_of::<LibTpuError>() <= 96);
 
 impl From<serde_json::Error> for LibTpuError {
     fn from(err: serde_json::Error) -> Self {
@@ -1675,7 +1803,8 @@ impl LibTpuError {
             | Self::TocPayloadChecksumMismatch { .. }
             | Self::InvalidMlirBytecodeGrouping { .. }
             | Self::VliwIsaCodecError { .. }
-            | Self::SparseCoreCodecError { .. } => PjrtErrorCode::InvalidArgument,
+            | Self::SparseCoreCodecError { .. }
+            | Self::SimdKernelShapeMismatch { .. } => PjrtErrorCode::InvalidArgument,
             Self::UnsupportedApiVersion { .. } | Self::UnimplementedOperation { .. } => {
                 PjrtErrorCode::Unimplemented
             }
@@ -1714,7 +1843,8 @@ impl LibTpuError {
             Self::MegascaleBarrierTimeout { .. }
             | Self::SyncFlagTimeout { .. }
             | Self::HardwareRingTimeout { .. }
-            | Self::HardwareTimeout { .. } => PjrtErrorCode::DeadlineExceeded,
+            | Self::HardwareTimeout { .. }
+            | Self::ClockIslandUngateTimeout { .. } => PjrtErrorCode::DeadlineExceeded,
             Self::EccUncorrectableFault { .. } => PjrtErrorCode::DataLoss,
             Self::CoordinationServiceError { status_code, .. } => {
                 PjrtErrorCode::from_raw(*status_code)
@@ -1743,13 +1873,19 @@ impl LibTpuError {
             | Self::EventError { .. }
             | Self::EventFailed { .. }
             | Self::LloSchedulingError { .. }
-            | Self::LockPoisoned { .. } => PjrtErrorCode::Internal,
+            | Self::LockPoisoned { .. }
+            | Self::DmaRingSubmissionError { .. }
+            | Self::PatternFusionError { .. }
+            | Self::SparseCoreDispatchFailed { .. }
+            | Self::AutotuneFailure { .. } => PjrtErrorCode::Internal,
             Self::HardwareIoError { .. }
             | Self::EventFdError { .. }
             | Self::SysfsDiscoveryFailed { .. }
             | Self::IoctlFailed { .. }
             | Self::VfioIommuError { .. }
             | Self::IciRoutingError { .. }
+            | Self::HibSequencerHandshakeFailed { .. }
+            | Self::IciOpticalLinkError { .. }
             | Self::IoError { .. }
             | Self::IoFailed(_) => PjrtErrorCode::Unavailable,
         }
@@ -1811,7 +1947,8 @@ impl LibTpuError {
             Self::MegascaleBarrierTimeout { .. }
             | Self::SyncFlagTimeout { .. }
             | Self::HardwareRingTimeout { .. }
-            | Self::HardwareTimeout { .. } => 1,
+            | Self::HardwareTimeout { .. }
+            | Self::ClockIslandUngateTimeout { .. } => 1,
             Self::MegascaleRuntimeFault { error_type, .. } => *error_type,
             Self::CollectiveError { .. }
             | Self::DevicePoisoned { .. }
@@ -1820,7 +1957,11 @@ impl LibTpuError {
             | Self::EccUncorrectableFault { .. }
             | Self::HardwareIoError { .. }
             | Self::IoctlFailed { .. }
-            | Self::VfioIommuError { .. } => 3,
+            | Self::VfioIommuError { .. }
+            | Self::HibSequencerHandshakeFailed { .. }
+            | Self::DmaRingSubmissionError { .. }
+            | Self::IciOpticalLinkError { .. }
+            | Self::SparseCoreDispatchFailed { .. } => 3,
             _ => 0,
         }
     }
@@ -1981,6 +2122,7 @@ impl LibTpuError {
 
     /// Returns structured diagnostic [`ErrorPayload`] entries for `PJRT_Error_ForEachPayload`.
     #[must_use]
+    #[allow(clippy::too_many_lines)]
     pub fn payloads(&self) -> Vec<ErrorPayload> {
         let mut out = vec![
             ErrorPayload::new(
@@ -2068,6 +2210,112 @@ impl LibTpuError {
                 out.push(ErrorPayload::new(
                     String::from("type.googleapis.com/xla.ProtoSchemaDriftPayload"),
                     format!("message={message_type},field={field_name},reason={reason}")
+                        .into_bytes(),
+                ));
+            }
+            Self::HibSequencerHandshakeFailed {
+                device_id,
+                generation,
+                hib_status_csr,
+                pll_lock_csr,
+                reason,
+            } => {
+                out.push(ErrorPayload::new(
+                    String::from("type.googleapis.com/xla.TpuHardwareSequencerPayload"),
+                    format!(
+                        "device={device_id},gen={generation},hib={hib_status_csr:#x},pll={pll_lock_csr:#x},reason={reason}"
+                    )
+                    .into_bytes(),
+                ));
+            }
+            Self::ClockIslandUngateTimeout {
+                device_id,
+                island_mask,
+                observed_mask,
+                timeout_ms,
+            } => {
+                out.push(ErrorPayload::new(
+                    String::from("type.googleapis.com/xla.TpuHardwareSequencerPayload"),
+                    format!(
+                        "device={device_id},expected={island_mask:#x},observed={observed_mask:#x},timeout_ms={timeout_ms}"
+                    )
+                    .into_bytes(),
+                ));
+            }
+            Self::DmaRingSubmissionError {
+                device_id,
+                queue_index,
+                head,
+                tail,
+                reason,
+            } => {
+                out.push(ErrorPayload::new(
+                    String::from("type.googleapis.com/xla.TpuDmaErrorPayload"),
+                    format!(
+                        "device={device_id},queue={queue_index},head={head},tail={tail},reason={reason}"
+                    )
+                    .into_bytes(),
+                ));
+            }
+            Self::PatternFusionError {
+                pass_name,
+                computation_name,
+                reason,
+            } => {
+                out.push(ErrorPayload::new(
+                    String::from("type.googleapis.com/tensorflow.tpu.CompilationResultProto"),
+                    format!("pass={pass_name},comp={computation_name}:{reason}").into_bytes(),
+                ));
+            }
+            Self::SimdKernelShapeMismatch {
+                kernel_name,
+                expected_bytes,
+                actual_bytes,
+            } => {
+                out.push(ErrorPayload::new(
+                    String::from("type.googleapis.com/xla.TpuSimdKernelPayload"),
+                    format!(
+                        "kernel={kernel_name},expected_bytes={expected_bytes},actual_bytes={actual_bytes}"
+                    )
+                    .into_bytes(),
+                ));
+            }
+            Self::IciOpticalLinkError {
+                chip_id,
+                port_index,
+                link_status_csr,
+                reason,
+            } => {
+                out.push(ErrorPayload::new(
+                    String::from("type.googleapis.com/xla.TpuIciLinkPayload"),
+                    format!(
+                        "chip={chip_id},port={port_index},csr={link_status_csr:#x},reason={reason}"
+                    )
+                    .into_bytes(),
+                ));
+            }
+            Self::SparseCoreDispatchFailed {
+                device_id,
+                subcore_id,
+                status_csr,
+                reason,
+            } => {
+                out.push(ErrorPayload::new(
+                    String::from("type.googleapis.com/xla.TpuHardwareFaultPayload"),
+                    format!(
+                        "device={device_id},subcore={subcore_id},csr={status_csr:#x},reason={reason}"
+                    )
+                    .into_bytes(),
+                ));
+            }
+            Self::AutotuneFailure {
+                program_name,
+                candidate_count,
+                reason,
+            } => {
+                out.push(ErrorPayload::new(
+                    String::from("type.googleapis.com/tensorflow.tpu.CompilationResultProto"),
+                    format!("autotune={program_name},candidates={candidate_count}:{reason}")
                         .into_bytes(),
                 ));
             }
@@ -3322,6 +3570,77 @@ mod tests {
                     error_type: 2,
                     hang_error_type: 0,
                     message: String::from("unrecoverable DCN fault"),
+                },
+                PjrtErrorCode::Internal,
+            ),
+            (
+                LibTpuError::HibSequencerHandshakeFailed {
+                    device_id: 0,
+                    generation: "v4",
+                    hib_status_csr: 0x0,
+                    pll_lock_csr: 0x0,
+                    reason: String::from("HIB reset_on_open still gated"),
+                },
+                PjrtErrorCode::Unavailable,
+            ),
+            (
+                LibTpuError::ClockIslandUngateTimeout {
+                    device_id: 0,
+                    island_mask: 0x07,
+                    observed_mask: 0x01,
+                    timeout_ms: 50,
+                },
+                PjrtErrorCode::DeadlineExceeded,
+            ),
+            (
+                LibTpuError::DmaRingSubmissionError {
+                    device_id: 0,
+                    queue_index: 1,
+                    head: 0,
+                    tail: 1024,
+                    reason: String::from("ring full"),
+                },
+                PjrtErrorCode::Internal,
+            ),
+            (
+                LibTpuError::PatternFusionError {
+                    pass_name: "PrngBitwiseFusionPass",
+                    computation_name: String::from("main"),
+                    reason: String::from("non-canonical rotation constant"),
+                },
+                PjrtErrorCode::Internal,
+            ),
+            (
+                LibTpuError::SimdKernelShapeMismatch {
+                    kernel_name: "neon_f32_8x12",
+                    expected_bytes: 4096,
+                    actual_bytes: 2048,
+                },
+                PjrtErrorCode::InvalidArgument,
+            ),
+            (
+                LibTpuError::IciOpticalLinkError {
+                    chip_id: 2,
+                    port_index: 3,
+                    link_status_csr: 0xDEAD_0003,
+                    reason: String::from("PCS lock lost"),
+                },
+                PjrtErrorCode::Unavailable,
+            ),
+            (
+                LibTpuError::SparseCoreDispatchFailed {
+                    device_id: 0,
+                    subcore_id: 2,
+                    status_csr: 0x80,
+                    reason: String::from("SPMEM tile overflow"),
+                },
+                PjrtErrorCode::Internal,
+            ),
+            (
+                LibTpuError::AutotuneFailure {
+                    program_name: String::from("matmul_4096"),
+                    candidate_count: 6,
+                    reason: String::from("all candidates exceeded VMEM budget"),
                 },
                 PjrtErrorCode::Internal,
             ),

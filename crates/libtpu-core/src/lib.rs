@@ -23,6 +23,10 @@ pub mod types;
 
 #[cfg(test)]
 #[cfg_attr(coverage_nightly, coverage(off))]
+mod phase5_integration_tests;
+
+#[cfg(test)]
+#[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
     use std::fs;
     use std::path::{Path, PathBuf};

@@ -173,6 +173,13 @@ bool Status::is_ok() const noexcept { return raw_.code == 0; }
 
 int32_t Status::code() const noexcept { return raw_.code; }
 
+ErrorCode Status::error_code() const noexcept {
+  if (raw_.code >= 0 && raw_.code <= 16) {
+    return static_cast<ErrorCode>(raw_.code);
+  }
+  return ErrorCode::Unknown;
+}
+
 const char *Status::message() const noexcept { return msg_str_.c_str(); }
 
 Buffer::Buffer(PJRT_Buffer *handle) noexcept : handle_(handle) {}
@@ -2394,5 +2401,23 @@ uintptr_t DlPackTensor::data_address() const noexcept { return data_addr_; }
 size_t DlPackTensor::ndim() const noexcept { return ndim_; }
 
 DataType DlPackTensor::dtype() const noexcept { return dtype_; }
+
+Result<Phase5Telemetry> query_phase5_telemetry() noexcept {
+  Phase5Telemetry snap{};
+  (void)libtpu_rs_query_phase5_telemetry(&snap);
+  return Result<Phase5Telemetry>(snap);
+}
+
+Result<uint32_t> set_autotune_level(uint32_t level) noexcept {
+  Status st(libtpu_rs_set_autotune_level(level));
+  if (!st.is_ok()) {
+    return Result<uint32_t>(static_cast<Status &&>(st));
+  }
+  return Result<uint32_t>(libtpu_rs_get_autotune_level());
+}
+
+uint32_t get_autotune_level() noexcept {
+  return libtpu_rs_get_autotune_level();
+}
 
 } // namespace libtpu

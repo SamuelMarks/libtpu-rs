@@ -278,6 +278,18 @@ pub enum TpuOpCode {
     BroadcastInSublanes = 133,
     /// Mosaic TPU XLU cross-lane sublane rotation (`tpu.rotate`) (`134`).
     RotateSublanes = 134,
+    /// Fused 20-round `Threefry2x32` / 10-round `Philox4x32-10` counter-based PRNG and distribution epilogue (`135`).
+    Threefry2x32Fused = 135,
+    /// Elementwise inverse Gauss error function (`chlo.erf_inv` / XLA `erf_inv`) (`136`).
+    ErfInv = 136,
+    /// Multi-hop fused elementwise, reduction-epilogue, or dot-epilogue DAG ([`FusedElementwiseDag`]) (`137`).
+    FusedElementwise = 137,
+    /// Zero-allocation rank-2 matrix diagonal extraction (`out[i] = mat[i * cols + i]`) (`138`).
+    DiagonalExtract = 138,
+    /// Zero-allocation rank-2 matrix trace sum (`out[0] = sum_i mat[i * cols + i]`) (`139`).
+    TraceSum = 139,
+    /// Zero-allocation rank-1 vector outer product (`out[i * n + j] = lhs[i] * rhs[j]`) (`140`).
+    OuterProductF32 = 140,
 }
 
 impl TpuOpCode {
@@ -411,6 +423,7 @@ impl TpuOpCode {
                 | Self::DynamicGather
                 | Self::DynamicPad
                 | Self::SetDimensionSize
+                | Self::OuterProductF32
         )
     }
 
@@ -443,11 +456,112 @@ impl TpuOpCode {
                 | Self::Asin
                 | Self::Atan
                 | Self::Erfc
+                | Self::ErfInv
                 | Self::Lgamma
                 | Self::Digamma
                 | Self::BesselI1e
         )
     }
+}
+
+/// Key operand encoding feeding a fused [`TpuOpCode::Threefry2x32Fused`] bundle.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PrngKeyInputMode {
+    /// Single 32-bit or 64-bit integer seed operand (`PRNGKey(seed)` -> `[seed >> 32, seed & 0xFFFF_FFFF]`).
+    ScalarSeed,
+    /// Single packed `tensor<2xui32>` key tensor operand (`[k0, k1]`).
+    PackedKey2xU32,
+    /// Two separate scalar `ui32` key word operands (`operand_slots[0] = k0`, `operand_slots[1] = k1`).
+    SplitKeyWords,
+}
+
+impl PrngKeyInputMode {
+    /// Number of leading operand slots occupied by the PRNG key under this encoding.
+    #[must_use]
+    pub const fn key_operand_count(self) -> usize {
+        match self {
+            Self::ScalarSeed | Self::PackedKey2xU32 => 1,
+            Self::SplitKeyWords => 2,
+        }
+    }
+}
+
+/// Fused counter-based PRNG algorithm and downstream distribution epilogue attached to
+/// [`TpuOpCode::Threefry2x32Fused`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RngDistributionFusionAttr {
+    /// Raw 20-round `Threefry2x32` producing planar `[y0_0..y0_{M-1}, y1_0..y1_{M-1}]` `u32` words
+    /// (used by `jax.random.split`, `jax.random.fold_in`, and `jax.random.bits`).
+    RawBits {
+        /// Key operand encoding (`ScalarSeed`, `PackedKey2xU32`, or `SplitKeyWords`).
+        key_mode: PrngKeyInputMode,
+        /// Number of `(c0, c1)` counter pairs `M` (`2 * M` total 32-bit words before optional tail slice).
+        half_lanes: usize,
+        /// Final output element count `N` (`<= 2 * M`, handling odd-shape zero-padded `iota` + tail slice).
+        output_elems: usize,
+        /// True when counters are implicit `iota(output_elems)` planar halves; false when explicit `[c0, c1]` operands follow the key operands.
+        iota_counters: bool,
+    },
+    /// Fused `jax.random.split(key, K)` producing `[K, 2]` `U32` or `F32` elements.
+    KeySplit {
+        /// Key operand encoding (`ScalarSeed`, `PackedKey2xU32`, or `SplitKeyWords`).
+        key_mode: PrngKeyInputMode,
+        /// Number of split keys `K` (`2 * K` output scalars).
+        num_keys: usize,
+        /// True when a trailing `Convert(U32 -> F32)` was fused into the split epilogue.
+        convert_to_f32: bool,
+    },
+    /// Fused `jax.random.uniform(key, shape, minval, maxval)` over `F32`:
+    /// `max(minval, (f32::from_bits((bits >> mantissa_shift) | 0x3F80_0000) - 1.0) * (maxval - minval) + minval)`.
+    UniformF32 {
+        /// Key operand encoding (`ScalarSeed`, `PackedKey2xU32`, or `SplitKeyWords`).
+        key_mode: PrngKeyInputMode,
+        /// Number of `(c0, c1)` Threefry counter pairs `M` (`2 * M >= output_elems`).
+        half_lanes: usize,
+        /// Final `F32` output element count `N`.
+        output_elems: usize,
+        /// True when counters are implicit `iota(output_elems)` planar halves.
+        iota_counters: bool,
+        /// Logical right-shift count for IEEE-754 `f32` mantissa alignment (canonical `9` for 23-bit mantissa).
+        mantissa_shift: u32,
+        /// Optional compile-time IEEE-754 `f32::to_bits()` lower bound (`None` when read from trailing operand slot).
+        const_minval_bits: Option<u32>,
+        /// Optional compile-time IEEE-754 `f32::to_bits()` upper bound (`None` when read from trailing operand slot).
+        const_maxval_bits: Option<u32>,
+    },
+    /// Fused `jax.random.normal(key, shape)` over `F32`:
+    /// `erf_inv(uniform(bits, -0.99999994, 1.0)) * SQRT_2`.
+    NormalF32 {
+        /// Key operand encoding (`ScalarSeed`, `PackedKey2xU32`, or `SplitKeyWords`).
+        key_mode: PrngKeyInputMode,
+        /// Number of `(c0, c1)` Threefry counter pairs `M` (`2 * M >= output_elems`).
+        half_lanes: usize,
+        /// Final `F32` output element count `N`.
+        output_elems: usize,
+        /// True when counters are implicit `iota(output_elems)` planar halves.
+        iota_counters: bool,
+    },
+    /// Fused `jax.random.randint(key, shape, minval, maxval)` over `S32`:
+    /// 2-way `threefry_split(key)` -> dual `(hi_bits, lo_bits)` streams -> 64-bit modular reduction into `[minval, maxval)`.
+    RandIntI32 {
+        /// Key operand encoding (`ScalarSeed`, `PackedKey2xU32`, or `SplitKeyWords`).
+        key_mode: PrngKeyInputMode,
+        /// Number of `(c0, c1)` Threefry counter pairs `M` per stream (`2 * M >= output_elems`).
+        half_lanes: usize,
+        /// Final `S32` output element count `N`.
+        output_elems: usize,
+        /// Optional compile-time `i32` inclusive lower bound (`None` when read from trailing operand slot).
+        const_minval: Option<i32>,
+        /// Optional compile-time `i32` exclusive upper bound (`None` when read from trailing operand slot).
+        const_maxval: Option<i32>,
+    },
+    /// Fused 10-round `Philox4x32-10` counter-based PRNG (`output_elems` `u32` words).
+    Philox4x32 {
+        /// Key operand encoding (`ScalarSeed`, `PackedKey2xU32`, or `SplitKeyWords`).
+        key_mode: PrngKeyInputMode,
+        /// Final `U32` output element count `N`.
+        output_elems: usize,
+    },
 }
 
 /// Strongly-typed operation attributes attached to a [`TpuInstructionBundle`].
@@ -573,6 +687,113 @@ pub struct InstructionAttrs {
     pub extra_output_shapes: Vec<Shape>,
     /// True when `Scatter`'s update computation region overwrites target cells (`return %arg1`) rather than combining (`add`/`mul`/`max`/`min`).
     pub scatter_overwrite: bool,
+    /// Optional fused counter-based PRNG and distribution epilogue descriptor for [`TpuOpCode::Threefry2x32Fused`].
+    pub prng_fusion: Option<RngDistributionFusionAttr>,
+    /// Optional multi-hop register-resident elementwise / epilogue DAG for [`TpuOpCode::FusedElementwise`] and [`TpuOpCode::DotGeneralF32`].
+    pub fused_dag: Option<FusedElementwiseDag>,
+    /// Contraction rounding and accumulation mode (`DEFAULT` BF16, `HIGH` 3-pass BF16, `HIGHEST` F32, or `EXACT_F64`).
+    pub precision_mode: crate::types::PrecisionMode,
+}
+
+/// Operand source kind feeding a [`FusedMicroInstruction`] inside a [`FusedElementwiseDag`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FusedOperandSource {
+    /// External input operand `operand_slots[idx]` of the enclosing [`TpuInstructionBundle`].
+    ExternalInput(u16),
+    /// Local strip-mined scratch register `local_regs[idx]` written by an earlier [`FusedMicroInstruction`].
+    LocalReg(u16),
+    /// Pre-unpacked IEEE-754 `f32` scalar splat constant (`f32::from_bits(bits)`).
+    InlineConstF32(u32),
+}
+
+impl FusedOperandSource {
+    /// Constructs an [`FusedOperandSource::InlineConstF32`] from an `f32` scalar constant.
+    ///
+    /// # Arguments
+    ///
+    /// * `val` - Compile-time `f32` scalar constant value.
+    #[inline]
+    #[must_use]
+    pub const fn from_const_f32(val: f32) -> Self {
+        Self::InlineConstF32(val.to_bits())
+    }
+}
+
+/// Strided broadcast addressing `(repeat_inner, mod_len)` mapping linear output index `idx`
+/// to external operand index `(idx / repeat_inner) % mod_len` inside a [`FusedElementwiseDag`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FusedExternalInputStride {
+    /// Contiguous inner repeat count (`1` for contiguous `[N]` or column-tiled `[1, C]`; `C` for row-broadcast `[R, 1] -> [R, C]`).
+    pub repeat_inner: usize,
+    /// Source element count modulo divisor (`1` for scalar splat; `R` for `[R, 1]`; `C` for `[1, C]`; `N` for full `[N]`).
+    pub mod_len: usize,
+}
+
+impl FusedExternalInputStride {
+    /// Identity 1-to-1 contiguous addressing for an external input of `elem_len` elements.
+    ///
+    /// # Arguments
+    ///
+    /// * `elem_len` - Source and output element count.
+    #[inline]
+    #[must_use]
+    pub const fn contiguous(elem_len: usize) -> Self {
+        Self {
+            repeat_inner: 1,
+            mod_len: if elem_len == 0 { 1 } else { elem_len },
+        }
+    }
+
+    /// Scalar splat addressing for a 1-element external operand broadcast across `output_elems`.
+    ///
+    /// # Arguments
+    ///
+    /// * `output_elems` - Destination fused region element count.
+    #[inline]
+    #[must_use]
+    pub const fn scalar(output_elems: usize) -> Self {
+        Self {
+            repeat_inner: if output_elems == 0 { 1 } else { output_elems },
+            mod_len: 1,
+        }
+    }
+}
+
+/// Single register-resident micro-instruction inside a [`FusedElementwiseDag`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FusedMicroInstruction {
+    /// Elementwise [`TpuOpCode`] executed by this micro-instruction.
+    pub opcode: TpuOpCode,
+    /// Destination local `4096`-element strip register index (`0..num_local_regs`).
+    pub dst_reg: u16,
+    /// Primary operand source (`src0`).
+    pub src0: FusedOperandSource,
+    /// Secondary operand source (`src1`; unused for unary ops).
+    pub src1: FusedOperandSource,
+    /// Ternary operand source (`src2`; used by `Select` and `Clamp`).
+    pub src2: FusedOperandSource,
+    /// Encoded comparison direction (`0 = EQ`, `1 = NE`, `2 = LT`, `3 = LE`, `4 = GT`, `5 = GE`) for `Compare*`.
+    pub cmp_dir: u8,
+}
+
+/// Fused multi-hop elementwise, reduction-epilogue, or `DotGeneral` epilogue DAG (`FusedElementwiseDag`)
+/// evaluated in `4096`-element L1-cache strip-mined chunks with zero intermediate heap allocations.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FusedElementwiseDag {
+    /// Semantic fusion classification (`LoopElementwise`, `InputReduction`, `OutputDotEpilogue`, etc.).
+    pub kind: crate::types::FusionKind,
+    /// Deterministic fusion region identifier.
+    pub region_id: crate::types::FusionRegionId,
+    /// Total number of `f32` elements produced by this fused region.
+    pub output_elems: usize,
+    /// Number of local `4096`-element `f32` strip registers required (`>= 1`).
+    pub num_local_regs: u16,
+    /// Local strip register index holding the final output of the DAG.
+    pub output_reg: u16,
+    /// Per-external-operand broadcast stride descriptors aligned with `ExternalInput(i)`.
+    pub external_strides: Vec<FusedExternalInputStride>,
+    /// Topologically sorted micro-instructions executed per `4096`-element strip.
+    pub ops: Vec<FusedMicroInstruction>,
 }
 
 /// Lowered VLIW hardware instruction bundle targeting a TPU `TensorCore`.

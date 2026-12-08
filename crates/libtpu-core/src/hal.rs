@@ -31,12 +31,17 @@ pub mod vm;
 mod phase7_tests;
 
 pub use self::emulator::{
-    ArchitecturalBitStreamEngine, BitstreamExecutionSummary, HBM_CMEM_RODATA_BASE,
-    HBM_IMEM_SPARSECORE_BASE, HBM_IMEM_TENSORCORE_BASE, HBM_XPLANE_TRACE_RING_BASE,
-    HardwareTraceRingRecord, SparseHbmStore, VirtualIciTorusFabric, VirtualVfioGasketDevice,
+    ArchitecturalBitStreamEngine, BitstreamExecutionSummary, DEFAULT_IMEM_PROGRAM_CACHE_CAPACITY,
+    DecodedImemCacheEntry, DecodedImemCacheKey, DecodedImemProgramCache, GEMM_KC, GEMM_MC, GEMM_NC,
+    GemmWorkDescriptor, GemmWorkerPool, HBM_CMEM_RODATA_BASE, HBM_IMEM_SPARSECORE_BASE,
+    HBM_IMEM_TENSORCORE_BASE, HBM_SLAB_MIN_BYTES, HBM_XPLANE_TRACE_RING_BASE,
+    HardwareTraceRingRecord, SimdIsaLevel, SparseHbmStore, VirtualIciTorusFabric,
+    VirtualVfioGasketDevice, global_gemm_worker_pool, pack_panel_a, pack_panel_a_bytes,
+    pack_panel_b, pack_panel_b_bytes,
 };
 pub use self::eval::{
-    CustomCallHandlerFn, MAX_WHILE_ITERATIONS, SpmdCollectiveRendezvousEngine,
+    CustomCallHandlerFn, FUSED_DAG_STRIP_ELEMS, FusedExtInputView, MAX_WHILE_ITERATIONS,
+    SpmdCollectiveRendezvousEngine, StridedReductionKind, StridedReductionPlan,
     invoke_custom_call_handler, register_custom_call_handler, unregister_custom_call_handler,
 };
 pub use self::iommu::{
@@ -44,10 +49,11 @@ pub use self::iommu::{
     HugepageStagingPool, PinnedDmaBuffer, VfioIommuSession,
 };
 pub use self::linux::{
-    Bar2ApertureStatus, GasketPageTableEntry, GasketPageTableMode, GasketTwoLevelPageTable,
-    HalBackend, HardwareDmaCommandDescriptor, HardwareDoorbellRing, HardwareReadinessReport,
-    LinuxDeviceHal, MsiXInterruptReactor, PhysicalChipHandle, create_default_hal,
-    create_default_hal_with_sysfs, discover_pcie_tpu_devices_from_sysfs,
+    AsicTeardownSummary, BAR0_CSR_ERROR_COLLECTOR_SOURCES, Bar2ApertureStatus,
+    GASKET_LARGE_WEIGHT_TENSOR_THRESHOLD_BYTES, GasketPageTableEntry, GasketPageTableMode,
+    GasketTwoLevelPageTable, HalBackend, HardwareDmaCommandDescriptor, HardwareDoorbellRing,
+    HardwareReadinessReport, LinuxDeviceHal, MsiXInterruptReactor, PhysicalChipHandle,
+    create_default_hal, create_default_hal_with_sysfs, discover_pcie_tpu_devices_from_sysfs,
 };
 pub use self::memory::{
     DeviceMemoryStats, HbmRegionAllocator, MappedBarAperture, MmioAperture, VmemRegionAllocator,
@@ -57,24 +63,30 @@ pub use self::pci::{
     TopologySpec, scan_sysfs_pci_tpu_devices,
 };
 pub use self::pcie::{
+    AsicSequencerBringUpConfig, AsicSequencerBringUpMachine, AsicSequencerBringUpReport,
     Bar0CsrReader, HardwareCsrProber, IciPortHardwareStatus, PcieBarResource,
-    ProbedChipCsrIdentity, SysfsPcieEnumerator, SysfsTpuPcieFunction,
+    ProbedChipCsrIdentity, SequencerBringUpPort, SysfsPcieEnumerator, SysfsTpuPcieFunction,
+    read_sysfs_accel_flag, verify_sysfs_devices_unowned,
 };
 pub use self::registers::{
     BAR0_CSR_DUTY_CYCLE_PERCENT, BAR0_CSR_HBM_DMA_RING_HEAD, BAR0_CSR_HBM_DMA_RING_TAIL,
-    BAR0_CSR_ICI_ROUTER_LINK_STATE, BAR0_CSR_POWER_MILLIWATTS, BAR0_CSR_SPARSECORE_RUN_CONTROL,
-    BAR0_CSR_SYNC_FLAG_BASE, BAR0_CSR_TENSORCORE_PC, BAR0_CSR_TENSORCORE_RUN_CONTROL,
-    BAR0_CSR_TENSORCORE_STATUS, BAR0_CSR_TENSORCORE_SYNC_FLAG, BAR0_CSR_THERMAL_MILLICELSIUS,
-    ChipRegisterMap, CsrAccessPermission, CsrBitfieldSpec, CsrCatalogEntry, CsrRegisterDescriptor,
-    DmaRingDescriptor, EMBEDDED_CSR_REGISTER_MAP_JSON, GASKET_IOCTL_CLEAR_EVENTFD,
-    GASKET_IOCTL_CLEAR_INTERRUPT_COUNTS, GASKET_IOCTL_MAP_BUFFER, GASKET_IOCTL_MAP_DMABUF,
-    GASKET_IOCTL_NUMBER_PAGE_TABLES, GASKET_IOCTL_PAGE_TABLE_SIZE,
+    BAR0_CSR_ICI_PORT_HEALTH_BASE, BAR0_CSR_ICI_PORT_HEALTH_STRIDE, BAR0_CSR_ICI_ROUTER_LINK_STATE,
+    BAR0_CSR_ICI_ROUTING_TABLE_CTRL, BAR0_CSR_POWER_MILLIWATTS, BAR0_CSR_SPARSECORE_RUN_CONTROL,
+    BAR0_CSR_SPARSECORE_SPMEM_WINDOW_BASE, BAR0_CSR_SPARSECORE_SPMEM_WINDOW_STRIDE,
+    BAR0_CSR_SPARSECORE_SYNC_HANDSHAKE, BAR0_CSR_SYNC_FLAG_BASE, BAR0_CSR_TENSORCORE_PC,
+    BAR0_CSR_TENSORCORE_RUN_CONTROL, BAR0_CSR_TENSORCORE_STATUS, BAR0_CSR_TENSORCORE_SYNC_FLAG,
+    BAR0_CSR_THERMAL_MILLICELSIUS, BAR2_ICI_SWITCH_UNICAST_TABLE_OFFSET, ChipRegisterMap,
+    ClockIslandPowerFlags, CsrAccessPermission, CsrBitfieldSpec, CsrCatalogEntry,
+    CsrRegisterDescriptor, DmaRingDescriptor, EMBEDDED_CSR_REGISTER_MAP_JSON,
+    GASKET_IOCTL_CLEAR_EVENTFD, GASKET_IOCTL_CLEAR_INTERRUPT_COUNTS, GASKET_IOCTL_MAP_BUFFER,
+    GASKET_IOCTL_MAP_DMABUF, GASKET_IOCTL_NUMBER_PAGE_TABLES, GASKET_IOCTL_PAGE_TABLE_SIZE,
     GASKET_IOCTL_PARTITION_PAGE_TABLE, GASKET_IOCTL_REGISTER_INTERRUPT, GASKET_IOCTL_RESET,
     GASKET_IOCTL_SET_EVENTFD, GASKET_IOCTL_SIMPLE_PAGE_TABLE_SIZE, GASKET_IOCTL_UNMAP_BUFFER,
     GASKET_IOCTL_UNREGISTER_INTERRUPT, GasketInterruptEventFd, GasketInterruptMappingIoctl,
-    GasketPageTableDmaBuf, GasketPageTableIoctl, HbmDmaRingDescriptor, IciLinkStateFlags,
-    TensorCoreControlFlags, TensorCoreStatusFlags, VFIO_CHECK_EXTENSION, VFIO_DEVICE_GET_INFO,
-    VFIO_DEVICE_GET_IRQ_INFO, VFIO_DEVICE_GET_REGION_INFO, VFIO_DEVICE_RESET, VFIO_DEVICE_SET_IRQS,
+    GasketPageTableDmaBuf, GasketPageTableIoctl, HbmDmaRingDescriptor, HibInitControlFlags,
+    IciLinkHealthFlags, IciLinkStateFlags, PllLockStatusFlags, TensorCoreControlFlags,
+    TensorCoreStatusFlags, VFIO_CHECK_EXTENSION, VFIO_DEVICE_GET_INFO, VFIO_DEVICE_GET_IRQ_INFO,
+    VFIO_DEVICE_GET_REGION_INFO, VFIO_DEVICE_RESET, VFIO_DEVICE_SET_IRQS,
     VFIO_DEVICE_SET_IRQS_IOCTL, VFIO_GET_API_VERSION, VFIO_GROUP_GET_DEVICE_FD,
     VFIO_GROUP_GET_STATUS, VFIO_GROUP_SET_CONTAINER, VFIO_IOMMU_MAP_DMA, VFIO_IOMMU_MAP_DMA_IOCTL,
     VFIO_IOMMU_UNMAP_DMA, VFIO_IOMMU_UNMAP_DMA_IOCTL, VFIO_SET_IOMMU, VfioDmaMapFlags,
@@ -84,13 +96,14 @@ pub use self::registers::{
 pub use self::simulated::SimulatedTpuHal;
 pub use self::syscall::{
     DiscoveredPciDevice, EmulatedKernelDriverBackend, IoctlPayload, KernelDriverOps,
-    MockKernelSyscalls, POSIX_FIOCLEX_IOCTL, PosixKernelDriverBackend, RealLinuxSyscalls,
-    SimulatedKernelDriverBackend, SyscallProvider, VirtualTpuKernelDevice,
-    discover_sysfs_tpu_pci_devices,
+    MockKernelSyscalls, POSIX_ERRNO_EACCES, POSIX_ERRNO_EINVAL, POSIX_ERRNO_EPERM,
+    POSIX_FIOCLEX_IOCTL, PosixKernelDriverBackend, RealLinuxSyscalls, SimulatedKernelDriverBackend,
+    SyscallProvider, VirtualTpuKernelDevice, discover_sysfs_tpu_pci_devices,
 };
 pub use self::vm::{
-    DeepSeaVm, ImemAttributeEntry, MultiCoreChipVmState, SparseCoreOptimizer,
-    SparseCoreSubcoreState, SparseCoreVmState, TpuCoreVmState, VmExecutionReport, VregTile2D,
+    DeepSeaVm, ExecutionScratchPool, ImemAttributeEntry, MultiCoreChipVmState, SparseCoreOptimizer,
+    SparseCoreSubcoreState, SparseCoreVmState, TpuCoreVmState, TypedRegisterSlot,
+    VmExecutionReport, VregTile2D,
 };
 pub use crate::runtime_state::{SharedTpuRuntimeState, global_shared_runtime_state};
 

@@ -9,7 +9,18 @@ from typing import Protocol, TypeAlias, TypedDict, overload, runtime_checkable
 import numpy as np
 import numpy.typing as npt
 
-from libtpu._interop import PyCapsule as PyCapsule
+from libtpu._interop import (
+    NativeArg as NativeArg,
+)
+from libtpu._interop import (
+    NativeReturn as NativeReturn,
+)
+from libtpu._interop import (
+    PyCapsule as PyCapsule,
+)
+from libtpu._interop import (
+    call_native_c as call_native_c,
+)
 
 __version__: str
 
@@ -67,6 +78,27 @@ class SupportsArrayInterface(Protocol):
         """Returns the NumPy `__array_interface__` descriptor mapping."""
         ...
 
+class ErrorCode(enum.IntEnum):
+    """Strongly-typed PJRT and Abseil status code enumeration (`PJRT_Error_Code`)."""
+
+    OK = 0
+    CANCELLED = 1
+    UNKNOWN = 2
+    INVALID_ARGUMENT = 3
+    DEADLINE_EXCEEDED = 4
+    NOT_FOUND = 5
+    ALREADY_EXISTS = 6
+    PERMISSION_DENIED = 7
+    RESOURCE_EXHAUSTED = 8
+    FAILED_PRECONDITION = 9
+    ABORTED = 10
+    OUT_OF_RANGE = 11
+    UNIMPLEMENTED = 12
+    INTERNAL = 13
+    UNAVAILABLE = 14
+    DATA_LOSS = 15
+    UNAUTHENTICATED = 16
+
 class TpuError(RuntimeError):
     """Exception raised when an underlying `libtpu` C ABI operation returns a non-OK status.
 
@@ -84,6 +116,10 @@ class TpuError(RuntimeError):
             code: Numeric status code.
             details: Error description string.
         """
+        ...
+
+    def error_code(self) -> ErrorCode:
+        """Returns the strongly-typed `ErrorCode` (`0..=16`, or `ErrorCode.UNKNOWN` otherwise)."""
         ...
 
 class TpuGeneration(enum.IntEnum):
@@ -1280,6 +1316,26 @@ def execute_barnacore_program(executable: TpuExecutable, optimizer_algorithm: in
     Args:
         executable: Compiled `TpuExecutable` instance.
         optimizer_algorithm: `SparseCoreOptimizer` ordinal (`0..18`).
+    """
+    ...
+
+def set_autotune_level(level: int) -> None:
+    """Sets the process-wide `--xla_tpu_autotune_level` (`0`, `1`, or `2`).
+
+    Args:
+        level: Target autotune level (`0` = analytical, `1` = micro-sweep, `2` = exhaustive).
+    """
+    ...
+
+def get_autotune_level() -> int:
+    """Queries the active process-wide `--xla_tpu_autotune_level` (`0`, `1`, or `2`)."""
+    ...
+
+def format_autotune_init_flag(level: int) -> str:
+    """Validates `level` (`0..=2`) and returns the canonical `LIBTPU_INIT_ARGS` autotune flag.
+
+    Args:
+        level: Target autotune level (`0` = analytical, `1` = micro-sweep, `2` = exhaustive).
     """
     ...
 

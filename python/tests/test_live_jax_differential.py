@@ -80,10 +80,16 @@ def test_catalog_invariants_and_helpers(tmp_path: Path) -> None:
         tmp_path: Pytest temporary directory fixture.
     """
     assert len(ljd.WORKLOAD_CATALOG) >= 80
-    names = [w["name"] for w in ljd.WORKLOAD_CATALOG]
+    assert len(ljd.LLM_SCALE_WORKLOAD_CATALOG) == 7
+    assert ljd.get_workload_catalog(False) == ljd.WORKLOAD_CATALOG
+    combined_catalog = ljd.get_workload_catalog(True)
+    assert len(combined_catalog) == len(ljd.WORKLOAD_CATALOG) + len(ljd.LLM_SCALE_WORKLOAD_CATALOG)
+    names = [w["name"] for w in combined_catalog]
     assert len(names) == len(set(names))
-    for spec in ljd.WORKLOAD_CATALOG:
+    for spec in combined_catalog:
         compile(spec["stmt"], f"<workload:{spec['name']}>", "exec")
+        if "warm_stmt" in spec:
+            compile(spec["warm_stmt"], f"<warm:{spec['name']}>", "exec")
 
     a0 = tmp_path / "accel0"
     a1 = tmp_path / "accel1"
@@ -161,7 +167,8 @@ def test_compare_execute_and_evaluate_differential(
             "min_devices": 1,
             "atol": 1e-5,
             "rtol": 1e-5,
-            "stmt": "out = [1.0, 2.0]",
+            "stmt": "cold_hits = cold_hits + 1; out = make_ready()",
+            "warm_stmt": "warm_hits = warm_hits + 1; out = make_ready()",
         },
         {
             "name": "w_skip",
@@ -184,16 +191,42 @@ def test_compare_execute_and_evaluate_differential(
     maps_file = tmp_path / "maps"
     maps_file.write_text("", encoding="utf-8")
 
+    ready_counter = {"blocks": 0}
+
+    def _make_ready_arr() -> _ReadyArrayWrapper:
+        """Creates a tracked `_ReadyArrayWrapper` counting `.block_until_ready()` invocations.
+
+        Returns:
+            Tracked `_ReadyArrayWrapper` wrapping `[1.0, 2.0]`.
+        """
+        base = _ReadyArrayWrapper(np.array([1.0, 2.0], dtype=np.float64))
+        orig_block = base.block_until_ready
+
+        def _counted_block() -> _ReadyArrayWrapper:
+            """Increments `ready_counter['blocks']` and delegates to `orig_block`.
+
+            Returns:
+                Ready `_ReadyArrayWrapper`.
+            """
+            ready_counter["blocks"] += 1
+            return orig_block()
+
+        base.block_until_ready = _counted_block  # type: ignore[method-assign]
+        return base
+
     def _custom_loader() -> dict[str, object]:
         """Builds a lightweight test execution namespace.
 
         Returns:
-            Mock worker namespace with 1 device.
+            Mock worker namespace with 1 device and tracked `make_ready`.
         """
         return {
             "devs": ["tpu0"],
             "__jax_version__": "0.6.2",
             "__device_kinds__": ["TPU v4"],
+            "cold_hits": 0,
+            "warm_hits": 0,
+            "make_ready": _make_ready_arr,
         }
 
     rep1 = ljd.run_worker_pass(
@@ -203,12 +236,27 @@ def test_compare_execute_and_evaluate_differential(
         proc_maps_path=maps_file,
         sysfs_accel_glob=str(tmp_path / "no_accel*"),
         jax_loader=_custom_loader,
+        warm_runs=5,
     )
     assert rep1["workloads"]["w_pass"]["status"] == "OK"
+    assert "cold_ms" in rep1["workloads"]["w_pass"]
+    assert "warm_median_ms" in rep1["workloads"]["w_pass"]
+    # 1 cold + 1 normalize + 1 warmup + 5 timed warm = 8 block_until_ready() calls
+    assert ready_counter["blocks"] == 8
     assert rep1["workloads"]["w_skip"]["status"] == "SKIPPED"
     assert rep1["workloads"]["w_err"]["status"] == "ERROR"
 
     # Default jax_loader=None branch via mocked importlib.import_module + missing maps file
+    plain_spec: tuple[ljd.WorkloadSpec, ...] = (
+        {
+            "name": "w_plain",
+            "category": "arith",
+            "min_devices": 1,
+            "atol": 1e-5,
+            "rtol": 1e-5,
+            "stmt": "out = [1.0, 2.0]",
+        },
+    )
     fake_jax = types.SimpleNamespace(
         __version__="0.6.2",
         devices=lambda _backend: [types.SimpleNamespace(device_kind="TPU v4")],
@@ -224,12 +272,12 @@ def test_compare_execute_and_evaluate_differential(
     rep_imported = ljd.run_worker_pass(
         "rs_1",
         expected_lib="default",
-        specs=specs[:1],
+        specs=plain_spec,
         proc_maps_path=tmp_path / "missing_maps",
         sysfs_accel_glob=str(tmp_path / "no_accel*"),
     )
     assert rep_imported["device_count"] == 1
-    assert rep_imported["workloads"]["w_pass"]["status"] == "OK"
+    assert rep_imported["workloads"]["w_plain"]["status"] == "OK"
 
     rep_nonseq = ljd.run_worker_pass(
         "nonseq",
@@ -389,7 +437,13 @@ def test_spawn_worker_orchestrator_and_cli_entrypoints(
     )
     assert rep_def["label"] == "og_1"
     rep_lib, _ = ljd.spawn_isolated_worker(
-        sys.executable, fake_worker, "rs_1", str(fake_lib), sysfs_accel_glob=str(tmp_path / "none*")
+        sys.executable,
+        fake_worker,
+        "rs_1",
+        str(fake_lib),
+        sysfs_accel_glob=str(tmp_path / "none*"),
+        include_llm_scale=True,
+        warm_runs=3,
     )
     assert rep_lib["label"] == "rs_1"
 
@@ -415,9 +469,11 @@ def test_spawn_worker_orchestrator_and_cli_entrypoints(
                 "values": [1.0],
                 "shape": [1],
                 "duration_ms": 0.1,
+                "cold_ms": 0.1,
+                "warm_median_ms": 0.02,
                 "error": "",
             }
-            for spec in ljd.WORKLOAD_CATALOG
+            for spec in ljd.get_workload_catalog(True)
         },
     }
     monkeypatch.setattr(ljd, "run_worker_pass", lambda **_kw: sample_pass)
@@ -429,7 +485,7 @@ def test_spawn_worker_orchestrator_and_cli_entrypoints(
     monkeypatch.setattr(
         ljd,
         "spawn_isolated_worker",
-        lambda _py, _sc, _lbl, _lib: (
+        lambda _py, _sc, _lbl, _lib, **_kw: (
             sample_pass,
             {"before": {"accel0": "0"}, "after": {"accel0": "0"}},
         ),
@@ -441,13 +497,18 @@ def test_spawn_worker_orchestrator_and_cli_entrypoints(
                 str(fake_lib),
                 "--rounds",
                 "2",
+                "--include-llm-scale",
+                "--warm-runs",
+                "3",
                 "--output",
                 str(out_report),
             ]
         )
         == 0
     )
-    assert json.loads(out_report.read_text(encoding="utf-8"))["failed_workloads"] == 0
+    parsed_summary = json.loads(out_report.read_text(encoding="utf-8"))
+    assert parsed_summary["failed_workloads"] == 0
+    assert parsed_summary["total_workloads"] == len(ljd.get_workload_catalog(True))
 
     first_name = ljd.WORKLOAD_CATALOG[0]["name"]
     bad_workloads = dict(sample_pass["workloads"])

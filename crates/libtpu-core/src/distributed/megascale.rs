@@ -15,7 +15,7 @@
 //!   [`crate::proto::RapidEyeErrorDigestProto`] root-cause telemetry synthesis.
 
 use std::collections::BTreeMap;
-use std::io::{Read, Write};
+use std::io::{IoSlice, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::sync::Arc;
 use std::time::Instant;
@@ -24,6 +24,7 @@ use parking_lot::Mutex;
 
 use crate::distributed::ici::{IciCollectiveAlgorithm, IciCollectiveEngine};
 use crate::error::{LibTpuError, LibTpuResult};
+use crate::hal::PinnedDmaBuffer;
 use crate::proto::{
     ExecutorTelemetryProto, MegaScaleActionGraphProto, MegaScaleRuntimeErrorProto,
     MegascaleChannelSliceDescriptorProto, MegascaleCollectiveScheduleProto,
@@ -224,6 +225,8 @@ pub struct MegaScaleMultiSocketTransport {
     pub congestion: Arc<Mutex<MegascaleCongestionController>>,
     /// Keyed mailbox of transferred DCN buffers (`transfer_key -> bytes`).
     pub mailbox: Arc<Mutex<BTreeMap<String, Vec<u8>>>>,
+    /// Reusable pool of OS page-aligned [`PinnedDmaBuffer`] frame buffers for zero-copy pipelined socket framing.
+    pub pinned_frame_pool: Arc<Mutex<Vec<PinnedDmaBuffer>>>,
     /// Optional deterministic wire-bitflip fault flag for resilience verification.
     pub inject_checksum_fault: bool,
 }
@@ -247,8 +250,47 @@ impl MegaScaleMultiSocketTransport {
             enable_compression,
             congestion: Arc::new(Mutex::new(congestion)),
             mailbox: Arc::new(Mutex::new(BTreeMap::new())),
+            pinned_frame_pool: Arc::new(Mutex::new(Vec::new())),
             inject_checksum_fault: false,
         }
+    }
+
+    /// Acquires a reusable [`PinnedDmaBuffer`] of at least `min_bytes` capacity from `self.pinned_frame_pool`
+    /// (allocating a new page-aligned buffer only on pool miss).
+    ///
+    /// # Arguments
+    ///
+    /// * `min_bytes` - Minimum required byte capacity.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LibTpuError`] if allocating a new [`PinnedDmaBuffer`] fails.
+    pub fn acquire_pinned_frame_buffer(&self, min_bytes: usize) -> LibTpuResult<PinnedDmaBuffer> {
+        let req = min_bytes.max(4096);
+        let mut pool = self.pinned_frame_pool.lock();
+        if let Some(pos) = pool.iter().position(|b| b.capacity() >= req) {
+            return Ok(pool.swap_remove(pos));
+        }
+        drop(pool);
+        PinnedDmaBuffer::allocate(req)
+    }
+
+    /// Returns a [`PinnedDmaBuffer`] back to `self.pinned_frame_pool` (retaining up to `32` pooled buffers).
+    ///
+    /// # Arguments
+    ///
+    /// * `buf` - Page-aligned [`PinnedDmaBuffer`] to recycle.
+    pub fn release_pinned_frame_buffer(&self, buf: PinnedDmaBuffer) {
+        let mut pool = self.pinned_frame_pool.lock();
+        if pool.len() < 32 {
+            pool.push(buf);
+        }
+    }
+
+    /// Returns the number of currently pooled [`PinnedDmaBuffer`] frame buffers.
+    #[must_use]
+    pub fn pooled_pinned_buffer_count(&self) -> usize {
+        self.pinned_frame_pool.lock().len()
     }
 
     /// Configures deterministic wire checksum bitflip injection for fault-path testing.
@@ -262,32 +304,75 @@ impl MegaScaleMultiSocketTransport {
         self
     }
 
-    /// Writes a 4-byte length-prefixed Protobuf frame onto `stream`.
+    /// Writes a 4-byte length-prefixed Protobuf frame onto `stream` using zero-copy vectored `IoSlice` framing.
     ///
     /// # Arguments
     ///
-    /// * `stream` - Connected TCP stream.
-    /// * `bytes` - Serialized Protobuf message bytes.
-    fn write_len_prefixed(stream: &mut TcpStream, bytes: &[u8]) -> LibTpuResult<()> {
+    /// * `stream` - Connected byte writer stream.
+    /// * `bytes` - Serialized Protobuf message bytes (backed by a pooled [`PinnedDmaBuffer`] slice when available).
+    fn write_len_prefixed(stream: &mut dyn Write, bytes: &[u8]) -> LibTpuResult<()> {
         let len = u32::try_from(bytes.len()).unwrap_or(0);
-        stream.write_all(&len.to_be_bytes())?;
-        stream.write_all(bytes)?;
+        let hdr = len.to_be_bytes();
+        let iov = [IoSlice::new(&hdr), IoSlice::new(bytes)];
+        let written = stream.write_vectored(&iov)?;
+        let total = 4_usize.saturating_add(bytes.len());
+        if written < total {
+            if written < 4 {
+                stream.write_all(hdr.get(written..).unwrap_or(&[]))?;
+                stream.write_all(bytes)?;
+            } else {
+                let body_off = written - 4;
+                stream.write_all(bytes.get(body_off..).unwrap_or(&[]))?;
+            }
+        }
         stream.flush()?;
         Ok(())
+    }
+
+    /// Reads a 4-byte length-prefixed Protobuf frame from `stream` into `pinned_pool` when provided.
+    ///
+    /// # Arguments
+    ///
+    /// * `stream` - Connected byte reader stream.
+    /// * `pinned_pool` - Optional shared [`PinnedDmaBuffer`] pool for zero-copy receive staging.
+    fn read_len_prefixed_pooled(
+        stream: &mut dyn Read,
+        pinned_pool: Option<&Mutex<Vec<PinnedDmaBuffer>>>,
+    ) -> LibTpuResult<Vec<u8>> {
+        let mut hdr = [0_u8; 4];
+        stream.read_exact(&mut hdr)?;
+        let len = u32::from_be_bytes(hdr) as usize;
+        if let Some(pool_mtx) = pinned_pool {
+            let mut pinned = {
+                let mut pool = pool_mtx.lock();
+                pool.iter()
+                    .position(|b| b.capacity() >= len.max(4096))
+                    .map(|pos| pool.swap_remove(pos))
+            }
+            .map_or_else(|| PinnedDmaBuffer::allocate(len.max(4096)), Ok)?;
+            let dst_slice = pinned.as_mut_slice().get_mut(..len).unwrap_or(&mut []);
+            stream.read_exact(dst_slice)?;
+            let out = dst_slice.to_vec();
+            {
+                let mut pool = pool_mtx.lock();
+                if pool.len() < 32 {
+                    pool.push(pinned);
+                }
+            }
+            return Ok(out);
+        }
+        let mut buf = vec![0_u8; len];
+        stream.read_exact(&mut buf)?;
+        Ok(buf)
     }
 
     /// Reads a 4-byte length-prefixed Protobuf frame from `stream`.
     ///
     /// # Arguments
     ///
-    /// * `stream` - Connected TCP stream.
-    fn read_len_prefixed(stream: &mut TcpStream) -> LibTpuResult<Vec<u8>> {
-        let mut hdr = [0_u8; 4];
-        stream.read_exact(&mut hdr)?;
-        let len = u32::from_be_bytes(hdr) as usize;
-        let mut buf = vec![0_u8; len];
-        stream.read_exact(&mut buf)?;
-        Ok(buf)
+    /// * `stream` - Connected byte reader stream.
+    fn read_len_prefixed(stream: &mut dyn Read) -> LibTpuResult<Vec<u8>> {
+        Self::read_len_prefixed_pooled(stream, None)
     }
 
     /// Compresses `raw` with Brotli when `compress` is `true`.
@@ -364,6 +449,86 @@ impl MegaScaleMultiSocketTransport {
         Ok(decoded)
     }
 
+    /// Sends a single length-prefixed `MegascaleSendRequestProto` stripe frame over `addr` using a
+    /// pooled [`PinnedDmaBuffer`] and awaits its `MegascaleTransferBufferResponseProto` ACK.
+    ///
+    /// # Arguments
+    ///
+    /// * `addr` - Bound TCP stripe listener address.
+    /// * `idx` - Zero-based stripe index.
+    /// * `start` - Byte offset of `slice_bytes` inside the parent buffer.
+    /// * `key_stripe` - Stripe-qualified transfer key.
+    /// * `src_slice` - Source slice index.
+    /// * `src_host` - Source TPU host index.
+    /// * `slice_bytes` - Raw stripe payload slice.
+    #[allow(clippy::too_many_arguments)]
+    fn send_single_stripe_frame(
+        &self,
+        addr: SocketAddr,
+        idx: usize,
+        start: usize,
+        key_stripe: String,
+        src_slice: i32,
+        src_host: i32,
+        slice_bytes: &[u8],
+    ) -> LibTpuResult<()> {
+        let t0 = Instant::now();
+        let compress = self.enable_compression;
+        let corrupt_crc = self.inject_checksum_fault;
+        let wire_body = Self::encode_wire_payload(slice_bytes, compress);
+        let req = MegascaleSendRequestProto {
+            request_header: Some(MegascaleTransferBufferRequestProto {
+                key: key_stripe,
+                payload_size: wire_body.len() as u64,
+                numa_node: Some(0),
+                send_time_us: 1_000,
+                activation_time_us: 1_000,
+                request_id: Some(MegascaleRequestIdProto {
+                    process_id: u64::try_from(src_slice.max(0)).unwrap_or(0),
+                    seq: idx as u64,
+                }),
+                slice_id: src_slice,
+                tpu_host_id: src_host,
+                is_compressed: compress,
+                has_checksum: true,
+                checksum: compute_megascale_payload_checksum(slice_bytes) ^ u64::from(corrupt_crc),
+                output_offset: Some(start as u64),
+                output_size: Some(slice_bytes.len() as u64),
+                incarnation_id: Some(1),
+            }),
+            payload: wire_body,
+        };
+        let encoded = req.encode_proto();
+        let mut pinned = self.acquire_pinned_frame_buffer(encoded.len())?;
+        pinned
+            .as_mut_slice()
+            .get_mut(..encoded.len())
+            .into_iter()
+            .for_each(|dst_frame| dst_frame.copy_from_slice(&encoded));
+        let ch_id = u32::try_from(idx).unwrap_or(0);
+        let _pacing_ns = self
+            .congestion
+            .lock()
+            .compute_pacing_delay_ns(ch_id, encoded.len());
+        let mut stream = TcpStream::connect(addr)?;
+        let _ = stream.set_nodelay(true);
+        let wire_slice = pinned
+            .as_slice()
+            .get(..encoded.len())
+            .unwrap_or(encoded.as_slice());
+        let write_res = Self::write_len_prefixed(&mut stream, wire_slice);
+        self.release_pinned_frame_buffer(pinned);
+        write_res?;
+        let raw_ack = Self::read_len_prefixed_pooled(&mut stream, Some(&self.pinned_frame_pool))?;
+        let _ack = MegascaleTransferBufferResponseProto::decode_proto(&raw_ack)?;
+        let rtt_ns = u64::try_from(t0.elapsed().as_nanos()).unwrap_or(10_000);
+        let _ =
+            self.congestion
+                .lock()
+                .on_ack_sample(ch_id, slice_bytes.len() as u64, rtt_ns, false);
+        Ok(())
+    }
+
     /// Transfers `payload` under `transfer_key` across `self.num_sockets` concurrent TCP listeners.
     ///
     /// Verifies `MegascaleSendRequestProto` checksums, stores the reassembled buffer in `self.mailbox`,
@@ -396,8 +561,6 @@ impl MegaScaleMultiSocketTransport {
             listeners.push(l);
         }
 
-        let compress = self.enable_compression;
-        let corrupt_crc = self.inject_checksum_fault;
         let recv_chunks: Mutex<BTreeMap<usize, Vec<u8>>> = Mutex::new(BTreeMap::new());
         let first_err: Mutex<Option<LibTpuError>> = Mutex::new(None);
 
@@ -421,54 +584,17 @@ impl MegaScaleMultiSocketTransport {
                 let end = (start + chunk_size).min(payload.len());
                 let slice_bytes = payload.get(start..end).unwrap_or(&[]);
                 let key_stripe = format!("{transfer_key}/stripe_{idx}");
-                let cong_arc = Arc::clone(&self.congestion);
 
                 s.spawn(move || {
-                    let t0 = Instant::now();
-                    let res = (|| -> LibTpuResult<()> {
-                        let wire_body = Self::encode_wire_payload(slice_bytes, compress);
-                        let req = MegascaleSendRequestProto {
-                            request_header: Some(MegascaleTransferBufferRequestProto {
-                                key: key_stripe,
-                                payload_size: wire_body.len() as u64,
-                                numa_node: Some(0),
-                                send_time_us: 1_000,
-                                activation_time_us: 1_000,
-                                request_id: Some(MegascaleRequestIdProto {
-                                    process_id: u64::try_from(src_slice.max(0)).unwrap_or(0),
-                                    seq: idx as u64,
-                                }),
-                                slice_id: src_slice,
-                                tpu_host_id: src_host,
-                                is_compressed: compress,
-                                has_checksum: true,
-                                checksum: compute_megascale_payload_checksum(slice_bytes)
-                                    ^ u64::from(corrupt_crc),
-                                output_offset: Some(start as u64),
-                                output_size: Some(slice_bytes.len() as u64),
-                                incarnation_id: Some(1),
-                            }),
-                            payload: wire_body,
-                        };
-                        let encoded = req.encode_proto();
-                        let ch_id = u32::try_from(idx).unwrap_or(0);
-                        let _pacing_ns = cong_arc
-                            .lock()
-                            .compute_pacing_delay_ns(ch_id, encoded.len());
-                        let mut stream = TcpStream::connect(addr)?;
-                        Self::write_len_prefixed(&mut stream, &encoded)?;
-                        let raw_ack = Self::read_len_prefixed(&mut stream)?;
-                        let _ack = MegascaleTransferBufferResponseProto::decode_proto(&raw_ack)?;
-                        let rtt_ns = u64::try_from(t0.elapsed().as_nanos()).unwrap_or(10_000);
-                        let _ = cong_arc.lock().on_ack_sample(
-                            ch_id,
-                            slice_bytes.len() as u64,
-                            rtt_ns,
-                            false,
-                        );
-                        Ok(())
-                    })();
-                    if let Err(e) = res {
+                    if let Err(e) = self.send_single_stripe_frame(
+                        addr,
+                        idx,
+                        start,
+                        key_stripe,
+                        src_slice,
+                        src_host,
+                        slice_bytes,
+                    ) {
                         *err_ref.lock() = Some(e);
                     }
                 });
@@ -1020,5 +1146,87 @@ impl RapidEyeTelemetryBuilder {
         };
 
         (runtime_err, digest)
+    }
+}
+
+#[cfg(test)]
+#[cfg_attr(coverage_nightly, coverage(off))]
+mod tests {
+    use super::*;
+
+    /// Mock writer whose `write_vectored` truncates at `vectored_cap` bytes to exercise partial-header and partial-body recovery.
+    struct PartialVectoredWriter {
+        /// Maximum bytes written by the initial `write_vectored` call.
+        vectored_cap: usize,
+        /// Accumulated wire bytes across vectored and fallback `write` calls.
+        written_bytes: Vec<u8>,
+    }
+
+    impl Write for PartialVectoredWriter {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.written_bytes.extend_from_slice(buf);
+            Ok(buf.len())
+        }
+
+        fn write_vectored(&mut self, bufs: &[IoSlice<'_>]) -> std::io::Result<usize> {
+            let mut rem = self.vectored_cap;
+            let mut count = 0_usize;
+            for slice in bufs {
+                if rem == 0 {
+                    break;
+                }
+                let take = rem.min(slice.len());
+                self.written_bytes
+                    .extend_from_slice(slice.get(..take).unwrap_or(&[]));
+                rem -= take;
+                count += take;
+            }
+            Ok(count)
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn test_pinned_pool_saturation_and_partial_vectored_frame_io() -> LibTpuResult<()> {
+        let transport =
+            MegaScaleMultiSocketTransport::new(2, false, MegascaleCongestionController::default());
+        for _ in 0..33 {
+            let buf = PinnedDmaBuffer::allocate(4096)?;
+            transport.release_pinned_frame_buffer(buf);
+        }
+        assert_eq!(transport.pooled_pinned_buffer_count(), 32);
+
+        // Read a 5000-byte frame while all 32 pooled buffers have capacity 4096:
+        // triggers fresh PinnedDmaBuffer::allocate(5000) fallback and drops recycle when pool.len() == 32.
+        let mut wire_frame = Vec::with_capacity(5004);
+        wire_frame.extend_from_slice(&5000_u32.to_be_bytes());
+        wire_frame.resize(5004, 0x5A_u8);
+        let mut reader: &[u8] = &wire_frame;
+        let payload = MegaScaleMultiSocketTransport::read_len_prefixed_pooled(
+            &mut reader,
+            Some(&transport.pinned_frame_pool),
+        )?;
+        assert_eq!(payload.len(), 5000);
+        assert_eq!(transport.pooled_pinned_buffer_count(), 32);
+
+        // Partial vectored write < 4 bytes (header split)
+        let mut short_hdr_writer = PartialVectoredWriter {
+            vectored_cap: 2,
+            written_bytes: Vec::new(),
+        };
+        MegaScaleMultiSocketTransport::write_len_prefixed(&mut short_hdr_writer, b"hello")?;
+        assert_eq!(short_hdr_writer.written_bytes, b"\x00\x00\x00\x05hello");
+
+        // Partial vectored write >= 4 bytes but < total (body split)
+        let mut short_body_writer = PartialVectoredWriter {
+            vectored_cap: 6,
+            written_bytes: Vec::new(),
+        };
+        MegaScaleMultiSocketTransport::write_len_prefixed(&mut short_body_writer, b"hello")?;
+        assert_eq!(short_body_writer.written_bytes, b"\x00\x00\x00\x05hello");
+        Ok(())
     }
 }

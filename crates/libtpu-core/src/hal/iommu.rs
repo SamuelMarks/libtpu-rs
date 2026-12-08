@@ -595,11 +595,16 @@ impl Drop for PinnedDmaBuffer {
     }
 }
 
+/// Maximum number of recycled [`PinnedDmaBuffer`] slabs retained per capacity class in [`HugepageStagingPool`].
+const MAX_RECYCLED_BUFFERS_PER_CLASS: usize = 16;
+
 /// Pool of host-pinned page-aligned DMA staging buffers keyed by `(DeviceId, DeviceAddress)` (`HugepageStagingPool`).
 #[derive(Debug, Default)]
 pub struct HugepageStagingPool {
     /// Active pinned host buffers keyed by `(device_id, device_iova)`.
     buffers: BTreeMap<(DeviceId, DeviceAddress), PinnedDmaBuffer>,
+    /// Recycled page-aligned pinned host buffers keyed by `mapped_len` byte capacity.
+    recycled: BTreeMap<usize, Vec<PinnedDmaBuffer>>,
 }
 
 impl HugepageStagingPool {
@@ -608,10 +613,12 @@ impl HugepageStagingPool {
     pub const fn new() -> Self {
         Self {
             buffers: BTreeMap::new(),
+            recycled: BTreeMap::new(),
         }
     }
 
-    /// Allocates and registers a [`PinnedDmaBuffer`] for `(device_id, iova)` of `size_bytes`, returning `(host_vaddr, mapped_len)`.
+    /// Allocates (or reuses from the recycled pool) and registers a [`PinnedDmaBuffer`] for
+    /// `(device_id, iova)` of `size_bytes`, returning `(host_vaddr, mapped_len)`.
     ///
     /// # Arguments
     ///
@@ -621,17 +628,36 @@ impl HugepageStagingPool {
     ///
     /// # Errors
     ///
-    /// Returns [`LibTpuError`] if `mmap` fails.
+    /// Returns [`LibTpuError`] if `mmap` fails when no recycled buffer is available.
     pub fn register_buffer(
         &mut self,
         device_id: DeviceId,
         iova: DeviceAddress,
         size_bytes: usize,
     ) -> LibTpuResult<(u64, usize)> {
-        let buf = PinnedDmaBuffer::allocate(size_bytes)?;
+        let page_aligned = size_bytes.max(4096).div_ceil(4096) * 4096;
+        let reused = self.recycled.get_mut(&page_aligned).and_then(Vec::pop);
+        let buf = if let Some(existing) = reused {
+            existing
+        } else {
+            PinnedDmaBuffer::allocate(size_bytes)?
+        };
         let out = (buf.host_vaddr(), buf.capacity());
         self.buffers.insert((device_id, iova), buf);
         Ok(out)
+    }
+
+    /// Returns a previously unmapped [`PinnedDmaBuffer`] to the pool's capacity-keyed freelist
+    /// (retaining up to `16` buffers per capacity class to eliminate steady-state `mmap`/`munmap` churn).
+    ///
+    /// # Arguments
+    ///
+    /// * `buf` - Unmapped [`PinnedDmaBuffer`] ready for reuse.
+    pub fn recycle_buffer(&mut self, buf: PinnedDmaBuffer) {
+        let list = self.recycled.entry(buf.capacity()).or_default();
+        if list.len() < MAX_RECYCLED_BUFFERS_PER_CLASS {
+            list.push(buf);
+        }
     }
 
     /// Removes and `munmap`s the [`PinnedDmaBuffer`] at `(device_id, iova)`, returning its mapped length if present.
@@ -660,6 +686,34 @@ impl HugepageStagingPool {
         iova: DeviceAddress,
     ) -> Option<PinnedDmaBuffer> {
         self.buffers.remove(&(device_id, iova))
+    }
+
+    /// Returns `(host_vaddr, mapped_capacity)` for an already-registered `(device_id, iova)` buffer.
+    ///
+    /// # Arguments
+    ///
+    /// * `device_id` - Target [`DeviceId`].
+    /// * `iova` - Device HBM IOVA [`DeviceAddress`].
+    #[must_use]
+    pub fn lookup_buffer_info(
+        &self,
+        device_id: DeviceId,
+        iova: DeviceAddress,
+    ) -> Option<(u64, usize)> {
+        self.buffers
+            .get(&(device_id, iova))
+            .map(|b| (b.host_vaddr(), b.capacity()))
+    }
+
+    /// Drains and returns all currently active `(DeviceId, DeviceAddress, PinnedDmaBuffer)` mappings
+    /// so teardown can issue `GASKET_IOCTL_UNMAP_BUFFER` / `VFIO_IOMMU_UNMAP_DMA_IOCTL` before `munmap`.
+    #[must_use]
+    pub fn take_all_active_buffers(&mut self) -> Vec<(DeviceId, DeviceAddress, PinnedDmaBuffer)> {
+        let taken = std::mem::take(&mut self.buffers);
+        taken
+            .into_iter()
+            .map(|((dev, addr), buf)| (dev, addr, buf))
+            .collect()
     }
 
     /// Stages `src` into the host-pinned buffer covering `(device_id, address)` at `offset_in_alloc`, returning `(host_src_vaddr, byte_len)`.
@@ -1255,5 +1309,34 @@ impl GasketIommuSession {
         let mut idx_bytes = u64::from(interrupt_index).to_le_bytes();
         let _ = syscalls.ioctl_bytes(self.accel_fd, GASKET_IOCTL_CLEAR_EVENTFD, &mut idx_bytes)?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+#[cfg_attr(coverage_nightly, coverage(off))]
+mod tests {
+    //! Unit tests for [`HugepageStagingPool`] capacity-class recycling bounds.
+
+    use super::*;
+
+    /// Verifies that [`HugepageStagingPool::recycle_buffer`] caps retained slabs per capacity class
+    /// at [`MAX_RECYCLED_BUFFERS_PER_CLASS`] and drops excess buffers cleanly.
+    #[test]
+    fn test_hugepage_staging_pool_recycle_buffer_capacity_cap() {
+        let mut pool = HugepageStagingPool::new();
+        for idx in 0_u64..=(MAX_RECYCLED_BUFFERS_PER_CLASS as u64 + 1) {
+            let iova = DeviceAddress(0x1000_0000 + idx * 4096);
+            let reg = pool.register_buffer(DeviceId(0), iova, 4096);
+            assert!(reg.is_ok());
+        }
+        let drained = pool.take_all_active_buffers();
+        assert_eq!(drained.len(), MAX_RECYCLED_BUFFERS_PER_CLASS + 2);
+        for (_dev, _addr, buf) in drained {
+            pool.recycle_buffer(buf);
+        }
+        assert_eq!(
+            pool.recycled.get(&4096).map(Vec::len),
+            Some(MAX_RECYCLED_BUFFERS_PER_CLASS)
+        );
     }
 }

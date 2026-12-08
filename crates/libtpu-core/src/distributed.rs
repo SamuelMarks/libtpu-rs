@@ -42,7 +42,8 @@ pub use coordination::{
 };
 pub use ici::{
     DeadlockFreeIciRouter, IciCollectiveAlgorithm, IciCollectiveEngine, IciCollectiveSchedule,
-    IciRoutedHop, IciSchedulePhase, SubsliceWindow, TwistedTorusMeshSpec,
+    IciHardwareCollectiveKind, IciOpticalRdmaRingProgram, IciPortHealthTelemetry, IciRoutedHop,
+    IciSchedulePhase, IciSwitchCsrWord, SubsliceWindow, TwistedTorusMeshSpec,
 };
 pub use megascale::{
     HierarchicalDcnIciRuntime, MegaScaleFullActionGraphRunner, MegaScaleMultiSocketTransport,

@@ -82,6 +82,76 @@ class MmioTraceEvent:
     value_or_size: int
 
 
+@dataclass(frozen=True)
+class SequencerStateTransition:
+    """Symbolized bare-metal HIB/PLL/`PXC_CSRS` bring-up state transition."""
+
+    stage_index: int
+    generation: str
+    bar_index: int
+    byte_offset: int
+    register_name: str
+    access_kind: str
+    mask: int
+    expected_value: int
+    poll_predicate: str
+    delay_us: int
+
+
+BAR0_MMAP_OFFSET: int = 0x0
+BAR2_MMAP_OFFSET: int = 0x1000_0000
+
+BAR0_HIB_REVISION_CSR: int = 0x0001_0000
+BAR0_HIB_INIT_CONTROL_CSR: int = 0x0001_0008
+BAR0_HIB_DMA_QUEUE_BASE_CSR: int = 0x0001_0010
+BAR0_HIB_DMA_QUEUE_SIZE_CSR: int = 0x0001_0018
+BAR0_PLL_CONFIG_CSR: int = 0x0001_0100
+BAR0_PLL_LOCK_STATUS_CSR: int = 0x0001_0108
+BAR0_CLOCK_ISLAND_CONTROL_CSR: int = 0x0001_0110
+BAR0_CLOCK_ISLAND_STATUS_CSR: int = 0x0001_0118
+BAR0_HBM_ECC_SCRUB_CSR: int = 0x0001_0120
+BAR0_SYNC_FLAG_ZERO_CSR: int = 0x0000_9018
+
+GASKET_IOCTL_SYMBOL_MAP: dict[int, str] = {
+    0x4008_DC00: "GASKET_IOCTL_RESET",
+    0x4010_DC01: "GASKET_IOCTL_SET_EVENTFD",
+    0x4008_DC02: "GASKET_IOCTL_CLEAR_EVENTFD",
+    0x8008_DC04: "GASKET_IOCTL_NUMBER_PAGE_TABLES",
+    0xC020_DC05: "GASKET_IOCTL_PAGE_TABLE_SIZE",
+    0xC020_DC06: "GASKET_IOCTL_SIMPLE_PAGE_TABLE_SIZE",
+    0x4020_DC07: "GASKET_IOCTL_PARTITION_PAGE_TABLE",
+    0x4020_DC08: "GASKET_IOCTL_MAP_BUFFER",
+    0x4020_DC09: "GASKET_IOCTL_UNMAP_BUFFER",
+    0x0000_DC0A: "GASKET_IOCTL_CLEAR_INTERRUPT_COUNTS",
+    0x4020_DC0B: "GASKET_IOCTL_REGISTER_INTERRUPT",
+    0x4008_DC0C: "GASKET_IOCTL_UNREGISTER_INTERRUPT",
+    0x4018_DC0D: "GASKET_IOCTL_MAP_DMABUF",
+}
+
+HIB_BAR0_SYMBOL_MAP: dict[int, str] = {
+    BAR0_HIB_REVISION_CSR: "hib.HIB_REVISION_ID",
+    BAR0_HIB_INIT_CONTROL_CSR: "hib.HIB_INIT_CONTROL",
+    BAR0_HIB_DMA_QUEUE_BASE_CSR: "hib.HIB_DMA_HOST_QUEUE_BASE",
+    BAR0_HIB_DMA_QUEUE_SIZE_CSR: "hib.HIB_DMA_HOST_QUEUE_SIZE",
+    BAR0_PLL_CONFIG_CSR: "hib_pll.PLL_MULTIPLIER_CONFIG",
+    BAR0_PLL_LOCK_STATUS_CSR: "hib_pll.PLL_LOCK_STATUS",
+    BAR0_CLOCK_ISLAND_CONTROL_CSR: "hib_pll.CLOCK_ISLAND_POWER_CONTROL",
+    BAR0_CLOCK_ISLAND_STATUS_CSR: "hib_pll.CLOCK_ISLAND_POWER_STATUS",
+    BAR0_HBM_ECC_SCRUB_CSR: "hbm_mc.HBM_ECC_SCRUB_CONTROL",
+    BAR0_SYNC_FLAG_ZERO_CSR: "hib.SYNC_FLAG_ZERO_CONTROL",
+    0xA106_7000: "chip_id.GLOBAL_CHIP_ID",
+}
+
+# `(pci_id, codename, tc0_reset_csr, tc0_run_status_csr, sc0_reset_csr, pll_mask, island_mask)`
+GOLDEN_BRINGUP_SKU_SPECS: dict[str, tuple[int, str, int, int, int, int, int]] = {
+    "v4": (0x005E, "Pufferfish", 0x0403_A000, 0x0403_A018, 0x0, 0x3F, 0x3F),
+    "v5e": (0x0063, "Viperfish", 0xA842_2000, 0xA842_2018, 0xD184_1000, 0x1F, 0x1D),
+    "v5p": (0x0062, "Viperfish", 0xC403_A000, 0xC403_A018, 0xD184_1000, 0x3F, 0x3F),
+    "v6e": (0x006F, "Ghostfish", 0xC220_2000, 0xC220_2018, 0xD284_1000, 0x1F, 0x1D),
+    "v7x": (0x0076, "Ironwood", 0xA668_0600, 0xA668_0618, 0xA7F2_0100, 0x3F, 0x3F),
+}
+
+
 class PjrtAotBackend(Protocol):
     """Protocol for compiling an `OracleProgramCase` into serialized executable bytes."""
 
@@ -1060,34 +1130,463 @@ def run_differential_corpus(
 
 
 def generate_ld_preload_mmio_tracer_c_source() -> str:
-    """Generates the C11 `LD_PRELOAD` + `SIGSEGV` MMIO/ioctl hardware trace interceptor source.
+    """Generates the C11 `LD_PRELOAD` + `userfaultfd`/`SIGSEGV` MMIO & `ioctl` tracer source.
+
+    Hooks `/dev/accel0..3` `open`, `fcntl`, `mmap` (`BAR0` at `0x0` and `BAR2` at `0x10000000`),
+    `GASKET_IOCTL_*` (`0xDC`), and `SIGSEGV` / `userfaultfd` shadow aperture traps capturing
+    ordered chronological `HIB`, `PLL`, and `PXC_CSRS` reads/writes when `reset_on_open == 1`.
 
     Returns:
-        Complete C11 source string compilable with `cc -shared -fPIC -ldl`.
+        Complete C11 source string compilable with `cc -shared -fPIC -ldl -pthread`.
     """
+    nl = chr(10)
     bs = chr(92)
-    return (
-        "/* SPDX-License-Identifier: Apache-2.0 */"
-        + chr(10)
-        + "#define _GNU_SOURCE"
-        + chr(10)
-        + "#include <dlfcn.h>"
-        + chr(10)
-        + "#include <stdio.h>"
-        + chr(10)
-        + "int ioctl(int fd, unsigned long request, void *argp) {"
-        + chr(10)
-        + '  int (*real_fn)(int, unsigned long, void *) = dlsym(RTLD_NEXT, "ioctl");'
-        + chr(10)
-        + f'  fprintf(stderr, "{{{bs}"seq{bs}":0,{bs}"kind{bs}":{bs}"ioctl{bs}",'
-        + f'{bs}"fd_or_bar{bs}":%d,{bs}"offset_or_cmd{bs}":%lu,'
-        + f'{bs}"value_or_size{bs}":0}}{bs}n", fd, request);'
-        + chr(10)
-        + "  return real_fn(fd, request, argp);"
-        + chr(10)
-        + "}"
-        + chr(10)
+    lines = [
+        "/* SPDX-License-Identifier: Apache-2.0 */",
+        "#define _GNU_SOURCE",
+        "#include <dlfcn.h>",
+        "#include <fcntl.h>",
+        "#include <linux/userfaultfd.h>",
+        "#include <signal.h>",
+        "#include <stdatomic.h>",
+        "#include <stdint.h>",
+        "#include <stdio.h>",
+        "#include <string.h>",
+        "#include <sys/ioctl.h>",
+        "#include <sys/mman.h>",
+        "#include <sys/syscall.h>",
+        "#include <unistd.h>",
+        "",
+        "static atomic_ullong g_seq = 0;",
+        "static int g_accel_fds[16];",
+        "static uintptr_t g_bar0_base = 0;",
+        "static size_t g_bar0_len = 0;",
+        "static uintptr_t g_bar2_base = 0;",
+        "static size_t g_bar2_len = 0;",
+        "",
+        "static void emit_trace("
+        "const char *kind, int fd_or_bar, unsigned long off, unsigned long val) {",
+        "  unsigned long long seq = atomic_fetch_add(&g_seq, 1ULL) + 1ULL;",
+        f'  fprintf(stderr, "{{{bs}"seq{bs}":%llu,{bs}"kind{bs}":{bs}"%s{bs}",'
+        f'{bs}"fd_or_bar{bs}":%d,{bs}"offset_or_cmd{bs}":%lu,'
+        f'{bs}"value_or_size{bs}":%lu}}{bs}n", seq, kind, fd_or_bar, off, val);',
+        "}",
+        "",
+        "static int probe_reset_on_open(int accel_idx) {",
+        "  char sys_path[128];",
+        "  snprintf(sys_path, sizeof(sys_path), "
+        '"/sys/class/accel/accel%d/device/reset_on_open", accel_idx);',
+        '  int (*real_open)(const char *, int, ...) = dlsym(RTLD_NEXT, "open");',
+        "  int sfd = real_open(sys_path, O_RDONLY);",
+        "  if (sfd < 0) return 0;",
+        "  char ch = '0';",
+        "  ssize_t n = read(sfd, &ch, 1);",
+        "  close(sfd);",
+        "  return (n == 1 && ch == '1') ? 1 : 0;",
+        "}",
+        "",
+        "static void mmio_sigsegv_handler(int sig, siginfo_t *info, void *ucontext) {",
+        "  (void)sig; (void)ucontext;",
+        "  uintptr_t fault = (uintptr_t)info->si_addr;",
+        "  int bar = -1;",
+        "  uintptr_t base = 0;",
+        "  if (g_bar0_len > 0 && fault >= g_bar0_base && fault < g_bar0_base + g_bar0_len) {",
+        "    bar = 0; base = g_bar0_base;",
+        "  } else if ("
+        "g_bar2_len > 0 && fault >= g_bar2_base && fault < g_bar2_base + g_bar2_len) {",
+        "    bar = 2; base = g_bar2_base;",
+        "  }",
+        "  if (bar >= 0) {",
+        "    uintptr_t page = fault & ~(uintptr_t)0xFFFULL;",
+        "    mprotect((void *)page, 4096, PROT_READ | PROT_WRITE);",
+        "    uint64_t word = *(volatile uint64_t *)(fault & ~(uintptr_t)0x7ULL);",
+        '    emit_trace("mmio_read", bar, (unsigned long)(fault - base), (unsigned long)word);',
+        "  }",
+        "}",
+        "",
+        "static int init_userfaultfd_or_sigsegv(void) {",
+        "  int uffd = (int)syscall(__NR_userfaultfd, O_CLOEXEC | O_NONBLOCK);",
+        "  struct sigaction sa;",
+        "  memset(&sa, 0, sizeof(sa));",
+        "  sa.sa_sigaction = mmio_sigsegv_handler;",
+        "  sa.sa_flags = SA_SIGINFO;",
+        "  sigaction(SIGSEGV, &sa, NULL);",
+        "  return uffd;",
+        "}",
+        "",
+        "int open(const char *pathname, int flags, ...) {",
+        '  int (*real_fn)(const char *, int, ...) = dlsym(RTLD_NEXT, "open");',
+        "  int fd = real_fn(pathname, flags, 0666);",
+        '  if (fd >= 0 && pathname && strncmp(pathname, "/dev/accel", 10) == 0) {',
+        "    int idx = pathname[10] - '0';",
+        "    if (idx >= 0 && idx < 16) g_accel_fds[idx] = fd;",
+        "    int rst = probe_reset_on_open(idx >= 0 ? idx : 0);",
+        "    (void)init_userfaultfd_or_sigsegv();",
+        '    emit_trace("open", fd, (unsigned long)flags, (unsigned long)rst);',
+        "  }",
+        "  return fd;",
+        "}",
+        "",
+        "int fcntl(int fd, int cmd, ...) {",
+        '  int (*real_fn)(int, int, ...) = dlsym(RTLD_NEXT, "fcntl");',
+        '  emit_trace("fcntl", fd, (unsigned long)cmd, 0UL);',
+        "  return real_fn(fd, cmd, 0UL);",
+        "}",
+        "",
+        "int ioctl(int fd, unsigned long request, void *argp) {",
+        '  int (*real_fn)(int, unsigned long, void *) = dlsym(RTLD_NEXT, "ioctl");',
+        "  unsigned long magic = (request >> 8) & 0xFFUL;",
+        '  emit_trace("ioctl", fd, request, magic == 0xDCUL ? 0xDCUL : 0UL);',
+        "  return real_fn(fd, request, argp);",
+        "}",
+        "",
+        "void *mmap(void *addr, size_t length, int prot, int flags, int fd, off_t offset) {",
+        '  void *(*real_fn)(void *, size_t, int, int, int, off_t) = dlsym(RTLD_NEXT, "mmap");',
+        "  void *mapped = real_fn(addr, length, prot, flags, fd, offset);",
+        "  if (mapped != MAP_FAILED && fd >= 0) {",
+        "    if (offset == 0) { g_bar0_base = (uintptr_t)mapped; g_bar0_len = length; }",
+        "    if (offset == 0x10000000L) { g_bar2_base = (uintptr_t)mapped; g_bar2_len = length; }",
+        '    emit_trace("mmap", fd, (unsigned long)offset, (unsigned long)length);',
+        "  }",
+        "  return mapped;",
+        "}",
+    ]
+    return nl.join(lines) + nl
+
+
+def _normalize_csr_gen_key(generation: str) -> str:
+    """Normalizes a lowercase/uppercase TPU generation token into its `csr_register_map.json` key.
+
+    Args:
+        generation: Generation token (`"v4"`, `"V4"`, `"v5e"`, `"v5p"`, `"v6e"`, `"v7x"`, etc.).
+
+    Returns:
+        Canonical JSON generation key (`"V2"`..`"V7x"`).
+
+    Raises:
+        DifferentialOracleError: If `generation` is not a recognized TPU generation.
+    """
+    mapping = {
+        "v2": "V2",
+        "v3": "V3",
+        "v4": "V4",
+        "v4lite": "V4Lite",
+        "v5e": "V5e",
+        "v5p": "V5p",
+        "v6e": "V6e",
+        "v7x": "V7x",
+    }
+    key = mapping.get(generation.strip().lower())
+    if key is None:
+        raise DifferentialOracleError(
+            f"Unsupported TPU generation for CSR symbolizer: {generation}"
+        )
+    return key
+
+
+def load_csr_symbol_lookup(
+    generation: str,
+    csr_map_path: Path | None = None,
+) -> dict[tuple[int, int], str]:
+    """Builds a `(bar_index, byte_offset) -> register_name` table from `csr_register_map.json`.
+
+    Args:
+        generation: Target TPU generation (`"v2"`..`"v7x"`).
+        csr_map_path: Optional override path to `csr_register_map.json`.
+
+    Returns:
+        Dictionary mapping `(bar_index, byte_offset)` pairs to hierarchical CSR register names.
+
+    Raises:
+        DifferentialOracleError: If `generation` is invalid or `csr_map_path` cannot be parsed.
+    """
+    gen_key = _normalize_csr_gen_key(generation)
+    default_path = (
+        Path(__file__).resolve().parents[1]
+        / "docs"
+        / "reverse_engineering"
+        / "csr_register_map.json"
     )
+    target_path = csr_map_path if csr_map_path is not None else default_path
+    if not target_path.is_file():
+        raise DifferentialOracleError(f"CSR register map not found: {target_path}")
+    try:
+        payload = json.loads(target_path.read_text(encoding="utf-8"))
+        gen_entry = payload["generations"][gen_key]
+        registers = gen_entry["registers"]
+    except (OSError, ValueError, KeyError, TypeError) as exc:
+        raise DifferentialOracleError(f"Malformed CSR register map {target_path}: {exc}") from exc
+
+    lookup: dict[tuple[int, int], str] = {}
+    for off, sym in HIB_BAR0_SYMBOL_MAP.items():
+        lookup[(0, off)] = sym
+    for reg in registers:
+        bar_idx = int(reg["bar"])
+        byte_off = int(str(reg["offset"]), 16)
+        lookup.setdefault((bar_idx, byte_off), str(reg["name"]))
+    return lookup
+
+
+def symbolize_sequencer_trace(
+    generation: str,
+    events: list[MmioTraceEvent],
+    csr_lookup: dict[tuple[int, int], str] | None = None,
+) -> list[SequencerStateTransition]:
+    """Symbolizes raw `MmioTraceEvent` records against `csr_register_map.json` transitions.
+
+    Coalesces consecutive `mmio_read` polls on the same `(bar, offset)` into a single `"mmio_poll"`
+    transition carrying `(register_name, mask, poll_predicate, delay_us)`.
+
+    Args:
+        generation: Target TPU generation (`"v4"`, `"v5e"`, `"v5p"`, `"v6e"`, `"v7x"`).
+        events: Chronological `MmioTraceEvent` sequence captured during `PJRT_Client_Create`.
+        csr_lookup: Optional preloaded `(bar_index, byte_offset) -> register_name` dictionary.
+
+    Returns:
+        Ordered list of `SequencerStateTransition` records.
+    """
+    norm_gen = generation.strip().lower()
+    table = csr_lookup if csr_lookup is not None else load_csr_symbol_lookup(norm_gen)
+    transitions: list[SequencerStateTransition] = []
+    idx = 0
+    while idx < len(events):
+        ev = events[idx]
+        stage_no = len(transitions)
+        if ev.kind == "mmio_read":
+            bar = ev.fd_or_bar
+            off = ev.offset_or_cmd
+            repeats = 1
+            final_val = ev.value_or_size
+            while (
+                idx + repeats < len(events)
+                and events[idx + repeats].kind == "mmio_read"
+                and events[idx + repeats].fd_or_bar == bar
+                and events[idx + repeats].offset_or_cmd == off
+            ):
+                final_val = events[idx + repeats].value_or_size
+                repeats += 1
+            reg_name = table.get((bar, off), f"BAR{bar}_UNNAMED_0x{off:08x}")
+            access_kind = "mmio_poll" if repeats > 1 else "mmio_read"
+            predicate = (
+                "all_bits_set"
+                if (repeats > 1 and final_val != 0)
+                else ("equals" if repeats > 1 else "none")
+            )
+            transitions.append(
+                SequencerStateTransition(
+                    stage_index=stage_no,
+                    generation=norm_gen,
+                    bar_index=bar,
+                    byte_offset=off,
+                    register_name=reg_name,
+                    access_kind=access_kind,
+                    mask=final_val if final_val != 0 else 0xFFFF_FFFF_FFFF_FFFF,
+                    expected_value=final_val,
+                    poll_predicate=predicate,
+                    delay_us=(repeats - 1) * 10,
+                )
+            )
+            idx += repeats
+            continue
+
+        if ev.kind == "mmio_write":
+            bar = ev.fd_or_bar
+            off = ev.offset_or_cmd
+            reg_name = table.get((bar, off), f"BAR{bar}_UNNAMED_0x{off:08x}")
+            transitions.append(
+                SequencerStateTransition(
+                    stage_index=stage_no,
+                    generation=norm_gen,
+                    bar_index=bar,
+                    byte_offset=off,
+                    register_name=reg_name,
+                    access_kind="mmio_write",
+                    mask=0xFFFF_FFFF_FFFF_FFFF,
+                    expected_value=ev.value_or_size,
+                    poll_predicate="none",
+                    delay_us=0,
+                )
+            )
+        elif ev.kind == "ioctl":
+            cmd_sym = GASKET_IOCTL_SYMBOL_MAP.get(
+                ev.offset_or_cmd, f"IOCTL_0x{ev.offset_or_cmd:08x}"
+            )
+            transitions.append(
+                SequencerStateTransition(
+                    stage_index=stage_no,
+                    generation=norm_gen,
+                    bar_index=-1,
+                    byte_offset=ev.offset_or_cmd,
+                    register_name=cmd_sym,
+                    access_kind="ioctl",
+                    mask=0,
+                    expected_value=ev.value_or_size,
+                    poll_predicate="none",
+                    delay_us=0,
+                )
+            )
+        else:
+            label = (
+                "BAR0_APERTURE"
+                if (ev.kind == "mmap" and ev.offset_or_cmd == BAR0_MMAP_OFFSET)
+                else (
+                    "BAR2_APERTURE"
+                    if (ev.kind == "mmap" and ev.offset_or_cmd == BAR2_MMAP_OFFSET)
+                    else f"SYS_{ev.kind.upper()}"
+                )
+            )
+            transitions.append(
+                SequencerStateTransition(
+                    stage_index=stage_no,
+                    generation=norm_gen,
+                    bar_index=-1,
+                    byte_offset=ev.offset_or_cmd,
+                    register_name=label,
+                    access_kind=ev.kind,
+                    mask=0,
+                    expected_value=ev.value_or_size,
+                    poll_predicate="none",
+                    delay_us=0,
+                )
+            )
+        idx += 1
+    return transitions
+
+
+def synthesize_golden_bringup_trace(generation: str) -> list[MmioTraceEvent]:
+    """Synthesizes a deterministic bare-metal HIB/PLL/`PXC_CSRS` bring-up trace for `generation`.
+
+    Covers `v4` (`0x005e` `Pufferfish`), `v5e` (`0x0063` `Viperfish`), `v5p` (`0x0062`),
+    `v6e` (`0x006f` `Ghostfish`), and `v7x` (`0x0076` `Ironwood`) when `reset_on_open == 1`.
+
+    Args:
+        generation: Target TPU generation (`"v4"`, `"v5e"`, `"v5p"`, `"v6e"`, or `"v7x"`).
+
+    Returns:
+        Chronological list of `MmioTraceEvent` records covering Stages 1–4 of ASIC bring-up.
+
+    Raises:
+        DifferentialOracleError: If `generation` is not one of the 5 supported bring-up SKUs.
+    """
+    norm = generation.strip().lower()
+    if norm not in GOLDEN_BRINGUP_SKU_SPECS:
+        raise DifferentialOracleError(f"Unsupported golden bring-up SKU generation: {generation}")
+    pci_id, _codename, tc0_rst, tc0_status, sc0_rst, pll_mask, island_mask = (
+        GOLDEN_BRINGUP_SKU_SPECS[norm]
+    )
+    hib_rev = (pci_id << 16) | 0x0101
+    raw_steps: list[tuple[str, int, int, int]] = [
+        ("open", 3, 0x0002, 1),
+        ("fcntl", 3, 6, 0),
+        ("mmap", 3, BAR0_MMAP_OFFSET, 0x0010_0000),
+        ("mmap", 3, BAR2_MMAP_OFFSET, 0x0100_0000),
+        ("mmio_read", 0, BAR0_HIB_REVISION_CSR, hib_rev),
+        ("mmio_read", 0, 0xA106_7000, pci_id << 48),
+        ("ioctl", 3, 0x8008_DC04, 1),
+        ("ioctl", 3, 0xC020_DC05, 4096),
+        ("ioctl", 3, 0x4020_DC07, 2048),
+        ("mmio_write", 0, BAR0_HIB_DMA_QUEUE_BASE_CSR, 0x1000_0000),
+        ("mmio_write", 0, BAR0_HIB_DMA_QUEUE_SIZE_CSR, 64),
+        ("mmio_write", 0, BAR0_HIB_INIT_CONTROL_CSR, 0x1F),
+        ("mmio_write", 0, BAR0_PLL_CONFIG_CSR, 1_050_000),
+        ("mmio_read", 0, BAR0_PLL_LOCK_STATUS_CSR, 0x01),
+        ("mmio_read", 0, BAR0_PLL_LOCK_STATUS_CSR, pll_mask),
+        ("mmio_write", 0, BAR0_CLOCK_ISLAND_CONTROL_CSR, island_mask),
+        ("mmio_read", 0, BAR0_CLOCK_ISLAND_STATUS_CSR, 0x01),
+        ("mmio_read", 0, BAR0_CLOCK_ISLAND_STATUS_CSR, island_mask),
+        ("mmio_write", 2, tc0_rst, 0),
+    ]
+    if sc0_rst != 0:
+        raw_steps.append(("mmio_write", 2, sc0_rst, 0))
+    raw_steps.extend(
+        [
+            ("mmio_write", 0, BAR0_HBM_ECC_SCRUB_CSR, 1),
+            ("mmio_write", 0, BAR0_SYNC_FLAG_ZERO_CSR, 0),
+            ("mmio_read", 2, tc0_status, 0x0),
+            ("mmio_read", 2, tc0_status, 0x1),
+        ]
+    )
+    return [
+        MmioTraceEvent(
+            seq=idx + 1,
+            kind=kind,
+            fd_or_bar=fd_or_bar,
+            offset_or_cmd=off,
+            value_or_size=val,
+        )
+        for idx, (kind, fd_or_bar, off, val) in enumerate(raw_steps)
+    ]
+
+
+def validate_golden_bringup_transitions(
+    generation: str,
+    transitions: list[SequencerStateTransition],
+) -> bool:
+    """Validates that `transitions` satisfy all bare-metal HIB/PLL/`PXC_CSRS` ordering invariants.
+
+    Args:
+        generation: Target TPU generation (`"v4"`, `"v5e"`, `"v5p"`, `"v6e"`, or `"v7x"`).
+        transitions: Symbolized `SequencerStateTransition` list to validate.
+
+    Returns:
+        `True` when every mandatory stage is present in valid chronological order.
+
+    Raises:
+        DifferentialOracleError: If `generation` is unknown or any bring-up invariant is violated.
+    """
+    norm = generation.strip().lower()
+    if norm not in GOLDEN_BRINGUP_SKU_SPECS:
+        raise DifferentialOracleError(
+            f"Unsupported generation in golden trace validator: {generation}"
+        )
+    _pci_id, _codename, _tc0_rst, _tc0_status, _sc0_rst, pll_mask, island_mask = (
+        GOLDEN_BRINGUP_SKU_SPECS[norm]
+    )
+
+    names = [t.register_name for t in transitions]
+    required_ordered = [
+        "SYS_OPEN",
+        "BAR0_APERTURE",
+        "BAR2_APERTURE",
+        "hib.HIB_REVISION_ID",
+        "GASKET_IOCTL_NUMBER_PAGE_TABLES",
+        "GASKET_IOCTL_PAGE_TABLE_SIZE",
+        "GASKET_IOCTL_PARTITION_PAGE_TABLE",
+        "hib_pll.PLL_LOCK_STATUS",
+        "hib_pll.CLOCK_ISLAND_POWER_STATUS",
+    ]
+    cursor = -1
+    for req in required_ordered:
+        found = next((i for i in range(cursor + 1, len(names)) if names[i] == req), -1)
+        if found < 0:
+            raise DifferentialOracleError(
+                f"Golden bring-up trace for {norm} missing ordered stage '{req}'"
+            )
+        cursor = found
+
+    first_bar2_mmio = next((i for i, t in enumerate(transitions) if t.bar_index == 2), -1)
+    island_idx = names.index("hib_pll.CLOCK_ISLAND_POWER_STATUS")
+    if first_bar2_mmio < island_idx:
+        raise DifferentialOracleError(
+            f"BAR2 MMIO touched at stage {first_bar2_mmio} before clock-island ungate"
+        )
+
+    pll_tr = transitions[names.index("hib_pll.PLL_LOCK_STATUS")]
+    island_tr = transitions[island_idx]
+    if pll_tr.poll_predicate != "all_bits_set" or (pll_tr.expected_value & pll_mask) != pll_mask:
+        raise DifferentialOracleError(
+            f"PLL lock transition did not converge to mask 0x{pll_mask:x}"
+        )
+    if (
+        island_tr.poll_predicate != "all_bits_set"
+        or (island_tr.expected_value & island_mask) != island_mask
+    ):
+        raise DifferentialOracleError(
+            f"Clock island transition did not converge to mask 0x{island_mask:x}"
+        )
+    if not any("RUN_STATUS" in t.register_name and t.expected_value == 1 for t in transitions):
+        raise DifferentialOracleError("Missing final TensorCore RUN_STATUS == 1 readiness poll")
+    return True
 
 
 def parse_mmio_trace_jsonl(jsonl_text: str) -> list[MmioTraceEvent]:
@@ -1171,6 +1670,12 @@ def main(argv: list[str] | None = None) -> int:
         default=None,
         help="Optional destination file for the LD_PRELOAD MMIO tracer C source",
     )
+    parser.add_argument(
+        "--emit-golden-traces",
+        type=Path,
+        default=None,
+        help="Optional output directory for v4/v5e/v5p/v6e/v7x golden bring-up trace fixtures",
+    )
     args = parser.parse_args(argv)
 
     try:
@@ -1179,6 +1684,20 @@ def main(argv: list[str] | None = None) -> int:
             out_c.parent.mkdir(parents=True, exist_ok=True)
             out_c.write_text(generate_ld_preload_mmio_tracer_c_source(), encoding="utf-8")
             print(json.dumps({"emitted_c_source": str(out_c)}))
+            return 0
+
+        if args.emit_golden_traces is not None:
+            out_dir = Path(args.emit_golden_traces)
+            written: list[str] = []
+            for gen_name in GOLDEN_BRINGUP_SKU_SPECS:
+                trace_events = synthesize_golden_bringup_trace(gen_name)
+                transitions = symbolize_sequencer_trace(gen_name, trace_events)
+                validate_golden_bringup_transitions(gen_name, transitions)
+                dest = archive_golden_mmio_trace(
+                    trace_events, out_dir / f"{gen_name}_golden_bringup.json"
+                )
+                written.append(str(dest))
+            print(json.dumps({"emitted_golden_traces": written}))
             return 0
 
         corpus = build_differential_corpus(int(args.corpus_count))

@@ -21,6 +21,10 @@ use std::collections::BTreeMap;
 struct ChloExpansionBuilder {
     /// Next unique synthetic SSA index.
     next_id: usize,
+    /// When `true`, lowers transcendental `chlo` ops (`erf`, `erfc`, `erf_inv`, `sinh`, `cosh`,
+    /// `asinh`, `acosh`, `atanh`, `asin`, `acos`, `atan`) directly to hardware EUP [`TpuOpCode`]s
+    /// instead of multi-op Chebyshev/algebraic expansions.
+    direct_eup_lowering: bool,
 }
 
 impl ChloExpansionBuilder {
@@ -319,9 +323,60 @@ impl ChloExpansionBuilder {
     /// * `out` - Destination canonical operation list.
     #[allow(clippy::too_many_lines)]
     fn expand_chlo_op(&mut self, op: AstOperation, out: &mut Vec<AstOperation>) {
-        if op.dialect != DialectKind::Chlo {
+        let is_expandable_stablehlo_eup = !self.direct_eup_lowering
+            && op.dialect == DialectKind::StableHlo
+            && matches!(
+                op.mnemonic.as_str(),
+                "erf"
+                    | "erfc"
+                    | "erf_inv"
+                    | "sinh"
+                    | "cosh"
+                    | "asinh"
+                    | "acosh"
+                    | "atanh"
+                    | "asin"
+                    | "acos"
+                    | "atan"
+            );
+        if op.dialect != DialectKind::Chlo && !is_expandable_stablehlo_eup {
             out.push(op);
             return;
+        }
+        if self.direct_eup_lowering {
+            let direct_eup = match op.mnemonic.as_str() {
+                "erf" => Some(("erf", TpuOpCode::Erf)),
+                "erfc" => Some(("erfc", TpuOpCode::Erfc)),
+                "erf_inv" | "erfinv" => Some(("erf_inv", TpuOpCode::ErfInv)),
+                "sinh" => Some(("sinh", TpuOpCode::Sinh)),
+                "cosh" => Some(("cosh", TpuOpCode::Cosh)),
+                "asinh" => Some(("asinh", TpuOpCode::Asinh)),
+                "acosh" => Some(("acosh", TpuOpCode::Acosh)),
+                "atanh" => Some(("atanh", TpuOpCode::Atanh)),
+                "asin" => Some(("asin", TpuOpCode::Asin)),
+                "acos" => Some(("acos", TpuOpCode::Acos)),
+                "atan" => Some(("atan", TpuOpCode::Atan)),
+                "lgamma" => Some(("lgamma", TpuOpCode::Lgamma)),
+                "digamma" => Some(("digamma", TpuOpCode::Digamma)),
+                "bessel_i1e" => Some(("bessel_i1e", TpuOpCode::BesselI1e)),
+                _ => None,
+            };
+            if let Some((canon_mnemonic, hw_opcode)) = direct_eup {
+                out.push(AstOperation {
+                    results: op.results,
+                    dialect: DialectKind::StableHlo,
+                    mnemonic: String::from(canon_mnemonic),
+                    op_kind: AstOpKind::HardwareOp(hw_opcode),
+                    operands: op.operands,
+                    regions: op.regions,
+                    successors: op.successors,
+                    attributes: op.attributes,
+                    signature: op.signature,
+                    location: op.location,
+                    span: op.span,
+                });
+                return;
+            }
         }
         let default_ty = MlirType::RankedTensor(RankedTensorType {
             dims: vec![DimensionSize::Static(4)],
@@ -1136,14 +1191,23 @@ impl ChloExpansionBuilder {
     }
 }
 
-/// Decomposes every `chlo.*` operation across all functions, blocks, nested regions, and
-/// top-level operations in `module` into canonical `stablehlo` multi-op sequences.
+/// Decomposes every `chlo.*` operation across `module` in direct-EUP or portable-StableHLO mode.
+///
+/// When `direct_eup_lowering` is `true` (default for runtime execution), transcendental ops lower
+/// directly to single `ExtendedUnarySlot` (`EUP`) [`TpuOpCode`]s; when `false`, they expand into
+/// pure portable `stablehlo` Chebyshev/algebraic graphs for VHLO/StableHLO artifact export.
 ///
 /// # Arguments
 ///
 /// * `module` - Mutable [`AstModule`] to legalize in place.
-pub fn decompose_chlo_module(module: &mut AstModule) {
-    let mut builder = ChloExpansionBuilder::default();
+/// * `direct_eup_lowering` - When `true`, lowers `erf`, `erfc`, `erf_inv`, `sinh`, `cosh`,
+///   `asinh`, `acosh`, `atanh`, `asin`, `acos`, `atan`, `lgamma`, `digamma`, and `bessel_i1e`
+///   directly to single hardware EUP opcodes.
+pub fn decompose_chlo_module_with_mode(module: &mut AstModule, direct_eup_lowering: bool) {
+    let mut builder = ChloExpansionBuilder {
+        next_id: 0,
+        direct_eup_lowering,
+    };
     for func in &mut module.functions {
         builder.decompose_region(&mut func.body);
     }
@@ -1157,5 +1221,59 @@ pub fn decompose_chlo_module(module: &mut AstModule) {
             builder.expand_chlo_op(op, &mut expanded);
         }
         module.top_level_operations = expanded;
+    }
+}
+
+/// Decomposes every `chlo.*` operation across all functions, blocks, nested regions, and
+/// top-level operations in `module` into canonical pure-`stablehlo` multi-op sequences.
+///
+/// # Arguments
+///
+/// * `module` - Mutable [`AstModule`] to legalize in place.
+pub fn decompose_chlo_module(module: &mut AstModule) {
+    decompose_chlo_module_with_mode(module, false);
+}
+
+#[cfg(test)]
+#[cfg_attr(coverage_nightly, coverage(off))]
+mod tests {
+    use super::*;
+    use crate::compiler::parser::parse_mlir_ast_module;
+    use crate::error::LibTpuResult;
+
+    #[test]
+    fn test_portable_algebraic_expansion_of_transcendental_chlo_and_stablehlo_ops()
+    -> LibTpuResult<()> {
+        let mlir = r"
+module @chlo_algebraic_eup {
+  func.func @main(%x: tensor<4xf32>) -> tensor<4xf32> {
+    %0 = stablehlo.erfc %x : tensor<4xf32>
+    %1 = chlo.erf_inv %0 : tensor<4xf32> -> tensor<4xf32>
+    %2 = chlo.cosh %1 : tensor<4xf32> -> tensor<4xf32>
+    %3 = chlo.asinh %2 : tensor<4xf32> -> tensor<4xf32>
+    %4 = chlo.acosh %3 : tensor<4xf32> -> tensor<4xf32>
+    %5 = chlo.atanh %4 : tensor<4xf32> -> tensor<4xf32>
+    %6 = chlo.asin %5 : tensor<4xf32> -> tensor<4xf32>
+    %7 = chlo.acos %6 : tensor<4xf32> -> tensor<4xf32>
+    %8 = chlo.atan %7 : tensor<4xf32> -> tensor<4xf32>
+    return %8 : tensor<4xf32>
+  }
+}
+";
+        let mut module = parse_mlir_ast_module(mlir)?;
+        decompose_chlo_module(&mut module);
+        let empty: &[AstOperation] = &[];
+        let ops = module
+            .functions
+            .first()
+            .and_then(|f| f.body.blocks.first())
+            .map_or(empty, |b| b.operations.as_slice());
+        assert!(ops.len() > 40);
+        assert!(ops.iter().all(|op| op.dialect != DialectKind::Chlo));
+        assert!(
+            ops.iter()
+                .all(|op| !matches!(op.mnemonic.as_str(), "erfc" | "erf_inv" | "cosh"))
+        );
+        Ok(())
     }
 }

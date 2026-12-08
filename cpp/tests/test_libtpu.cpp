@@ -81,8 +81,18 @@ int main() {
   // 2. Verify Status move constructor, move assignment, and message branches
   LibTpuCStatus raw_ok{0, nullptr};
   libtpu::Status st1(raw_ok);
-  if (!st1.is_ok() || st1.code() != 0 || std::strlen(st1.message()) != 0) {
+  if (!st1.is_ok() || st1.code() != 0 ||
+      st1.error_code() != libtpu::ErrorCode::Ok ||
+      std::strlen(st1.message()) != 0) {
     return 2;
+  }
+  libtpu::Status st_neg(LibTpuCStatus{-1, nullptr});
+  libtpu::Status st_oob(LibTpuCStatus{99, nullptr});
+  libtpu::Status st_unavail(LibTpuCStatus{14, nullptr});
+  if (st_neg.error_code() != libtpu::ErrorCode::Unknown ||
+      st_oob.error_code() != libtpu::ErrorCode::Unknown ||
+      st_unavail.error_code() != libtpu::ErrorCode::Unavailable) {
+    return 21;
   }
   libtpu::Status st2(static_cast<libtpu::Status &&>(st1));
   st1 = static_cast<libtpu::Status &&>(st2);
@@ -961,6 +971,22 @@ int main() {
            .is_ok() ||
       null_dlp.data_address() != 0U || hbm_after >= hbm_before + 256.0) {
     return 57;
+  }
+
+  /* Phase 5 C++20 Result<Phase5Telemetry>, autotune controls, & SDK metrics */
+  const libtpu::Result<libtpu::Phase5Telemetry> p5_res =
+      libtpu::query_phase5_telemetry();
+  const libtpu::Result<uint32_t> at_ok = libtpu::set_autotune_level(2U);
+  const libtpu::Result<uint32_t> at_bad = libtpu::set_autotune_level(99U);
+  const uint32_t at_cur = libtpu::get_autotune_level();
+  const libtpu::Result<uint32_t> at_rst = libtpu::set_autotune_level(0U);
+  if (!p5_res.is_ok() || sizeof(p5_res.value()) != 88U || !at_ok.is_ok() ||
+      at_ok.value() != 2U || at_bad.is_ok() || at_cur != 2U ||
+      !at_rst.is_ok() || libtpu::get_autotune_level() != 0U ||
+      sdk_client.metric_value_count("tpu.runtime.sequencer.ready_mask") != 1U ||
+      sdk_client.metric_value_count(
+          "tpu.runtime.sparsecore.subcore_utilization") != 4U) {
+    return 58;
   }
 
   return 0;

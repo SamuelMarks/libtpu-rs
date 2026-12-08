@@ -2318,7 +2318,7 @@ fn test_phase8_hal_linux_pci_memory_syscall_vm_exhaustive() -> LibTpuResult<()> 
     assert_eq!(
         super::PosixKernelDriverBackend::resolve_bar_mmap_attempt(
             3,
-            Err((libc::EPERM, String::from("eperm"))),
+            Err((super::POSIX_ERRNO_EPERM, String::from("eperm"))),
             Some(0x2000),
         )?,
         (0x2000, false)
@@ -2326,7 +2326,7 @@ fn test_phase8_hal_linux_pci_memory_syscall_vm_exhaustive() -> LibTpuResult<()> 
     assert!(
         super::PosixKernelDriverBackend::resolve_bar_mmap_attempt(
             3,
-            Err((libc::EACCES, String::from("eacces"))),
+            Err((super::POSIX_ERRNO_EACCES, String::from("eacces"))),
             None,
         )
         .is_err()
@@ -2334,7 +2334,7 @@ fn test_phase8_hal_linux_pci_memory_syscall_vm_exhaustive() -> LibTpuResult<()> 
     assert!(
         super::PosixKernelDriverBackend::resolve_bar_mmap_attempt(
             3,
-            Err((libc::EINVAL, String::from("einval"))),
+            Err((super::POSIX_ERRNO_EINVAL, String::from("einval"))),
             Some(0x2000),
         )
         .is_err()
@@ -2342,7 +2342,7 @@ fn test_phase8_hal_linux_pci_memory_syscall_vm_exhaustive() -> LibTpuResult<()> 
     assert!(
         super::PosixKernelDriverBackend::resolve_bar_mmap_attempt(
             -1,
-            Err((libc::EPERM, String::from("eperm"))),
+            Err((super::POSIX_ERRNO_EPERM, String::from("eperm"))),
             Some(0x2000),
         )
         .is_err()
@@ -2875,5 +2875,683 @@ fn test_phase8_hal_linux_pci_memory_syscall_vm_exhaustive() -> LibTpuResult<()> 
     mm_hal.execute_program(DeviceId(0), &gemm64_prog, &[mm_a, mm_b], &[mm_c])?;
 
     let _ = std::fs::remove_dir_all(&tmp_dir);
+    Ok(())
+}
+
+/// Deterministic mock [`super::SequencerBringUpPort`] driving every success, backoff, and fault
+/// branch of [`super::AsicSequencerBringUpMachine`].
+struct MockSequencerBringUpPort {
+    /// Value or error returned by `read_reset_on_open`.
+    reset_on_open: LibTpuResult<bool>,
+    /// Synthetic BAR0 CSR register bank.
+    bar0: BTreeMap<u64, u64>,
+    /// Synthetic BAR2 CSR register bank.
+    bar2: BTreeMap<u64, u64>,
+    /// Optional BAR0 offset on which reads fail.
+    fail_read_bar0_offset: Option<u64>,
+    /// Optional BAR0 offset on which writes fail.
+    fail_write_bar0_offset: Option<u64>,
+    /// Optional BAR2 offset on which reads fail.
+    fail_read_bar2_offset: Option<u64>,
+    /// Optional BAR2 offset on which writes fail.
+    fail_write_bar2_offset: Option<u64>,
+    /// Whether `partition_gasket_page_tables` returns an error.
+    fail_partition: bool,
+    /// Page-table count returned by `partition_gasket_page_tables`.
+    partition_return_count: u64,
+    /// Number of initial PLL status reads that return `0` before settling.
+    pll_stall_reads: std::cell::Cell<u32>,
+    /// Target PLL status CSR offset for `pll_stall_reads`.
+    pll_status_offset: u64,
+    /// Number of initial clock-island status reads that return `0` before settling.
+    island_stall_reads: std::cell::Cell<u32>,
+    /// Target clock-island status CSR offset for `island_stall_reads`.
+    island_status_offset: u64,
+    /// Cumulative sleep calls recorded by `sleep_backoff_us`.
+    sleep_calls: Vec<u64>,
+}
+
+impl MockSequencerBringUpPort {
+    /// Builds a healthy [`MockSequencerBringUpPort`] pre-seeded for `generation`.
+    ///
+    /// # Arguments
+    ///
+    /// * `generation` - Target [`TpuGeneration`].
+    /// * `reset_on_open` - Simulated `reset_on_open` attribute value.
+    fn healthy(generation: TpuGeneration, reset_on_open: bool) -> Self {
+        let rmap = ChipRegisterMap::for_generation(generation);
+        let mut bar0 = BTreeMap::new();
+        bar0.insert(
+            rmap.hib_revision_csr,
+            (u64::from(generation.pcie_device_id()) << 16) | 0x0101,
+        );
+        bar0.insert(
+            rmap.global_chip_id_csr,
+            u64::from(generation.pcie_device_id()) << 48,
+        );
+        bar0.insert(
+            rmap.pll_lock_status_csr,
+            super::PllLockStatusFlags::required_for_generation(generation).bits(),
+        );
+        bar0.insert(
+            rmap.clock_island_status_csr,
+            super::ClockIslandPowerFlags::required_for_generation(generation).bits(),
+        );
+        let mut bar2 = BTreeMap::new();
+        bar2.insert(rmap.tc0_run_status_csr, 1);
+        Self {
+            reset_on_open: Ok(reset_on_open),
+            bar0,
+            bar2,
+            fail_read_bar0_offset: None,
+            fail_write_bar0_offset: None,
+            fail_read_bar2_offset: None,
+            fail_write_bar2_offset: None,
+            fail_partition: false,
+            partition_return_count: 2,
+            pll_stall_reads: std::cell::Cell::new(0),
+            pll_status_offset: rmap.pll_lock_status_csr,
+            island_stall_reads: std::cell::Cell::new(0),
+            island_status_offset: rmap.clock_island_status_csr,
+            sleep_calls: Vec::new(),
+        }
+    }
+}
+
+impl super::SequencerBringUpPort for MockSequencerBringUpPort {
+    fn read_reset_on_open(&self) -> LibTpuResult<bool> {
+        self.reset_on_open.clone()
+    }
+
+    fn read_bar0_u64(&self, offset: MmioOffset) -> LibTpuResult<u64> {
+        if self.fail_read_bar0_offset == Some(offset.0) {
+            return Err(LibTpuError::HardwareIoError {
+                operation: "read_bar0_u64",
+                errno: 5,
+                message: String::from("injected BAR0 read fault"),
+            });
+        }
+        if offset.0 == self.pll_status_offset && self.pll_stall_reads.get() > 0 {
+            self.pll_stall_reads.set(self.pll_stall_reads.get() - 1);
+            return Ok(0);
+        }
+        if offset.0 == self.island_status_offset && self.island_stall_reads.get() > 0 {
+            self.island_stall_reads
+                .set(self.island_stall_reads.get() - 1);
+            return Ok(0);
+        }
+        Ok(self.bar0.get(&offset.0).copied().unwrap_or(0))
+    }
+
+    fn write_bar0_u64(&mut self, offset: MmioOffset, value: u64) -> LibTpuResult<()> {
+        if self.fail_write_bar0_offset == Some(offset.0) {
+            return Err(LibTpuError::HardwareIoError {
+                operation: "write_bar0_u64",
+                errno: 5,
+                message: String::from("injected BAR0 write fault"),
+            });
+        }
+        self.bar0.insert(offset.0, value);
+        Ok(())
+    }
+
+    fn read_bar2_u64(&self, offset: MmioOffset) -> LibTpuResult<u64> {
+        if self.fail_read_bar2_offset == Some(offset.0) {
+            return Err(LibTpuError::HardwareIoError {
+                operation: "read_bar2_u64",
+                errno: 5,
+                message: String::from("injected BAR2 read fault"),
+            });
+        }
+        Ok(self.bar2.get(&offset.0).copied().unwrap_or(0))
+    }
+
+    fn write_bar2_u64(&mut self, offset: MmioOffset, value: u64) -> LibTpuResult<()> {
+        if self.fail_write_bar2_offset == Some(offset.0) {
+            return Err(LibTpuError::HardwareIoError {
+                operation: "write_bar2_u64",
+                errno: 5,
+                message: String::from("injected BAR2 write fault"),
+            });
+        }
+        self.bar2.insert(offset.0, value);
+        Ok(())
+    }
+
+    fn partition_gasket_page_tables(
+        &mut self,
+        _total_entries: u64,
+        _simple_entries: u64,
+    ) -> LibTpuResult<u64> {
+        if self.fail_partition {
+            return Err(LibTpuError::HardwareIoError {
+                operation: "partition_gasket_page_tables",
+                errno: 22,
+                message: String::from("injected partition fault"),
+            });
+        }
+        Ok(self.partition_return_count)
+    }
+
+    fn sleep_backoff_us(&mut self, delay_us: u64) {
+        self.sleep_calls.push(delay_us);
+    }
+}
+
+/// Verifies 100% of Phase 1.2–1.4 bare-metal HIB/PLL/`PXC_CSRS` sequencer bring-up, `sysfs`
+/// `reset_on_open`/`is_device_owned` verification, persistent `HugepageStagingPool` `IMEM`/`CMEM`
+/// caching, zero-copy `HardwareDoorbellRing` H2D/D2H transfers, `4 GiB`–`192 GiB` LLM weight
+/// page-table registration, hardware CSR fault decoding, hybrid spin + `eventfd` polling,
+/// `--xla_tpu_hw_dispatch=auto`, and graceful teardown.
+#[test]
+#[allow(clippy::too_many_lines)]
+fn test_phase1_asic_sequencer_bringup_teardown_and_zero_copy_dma() -> LibTpuResult<()> {
+    // 1. sysfs read_sysfs_accel_flag & verify_sysfs_devices_unowned
+    let sysfs_dir =
+        std::env::temp_dir().join(format!("libtpu_phase1_sysfs_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&sysfs_dir);
+    let accel0_dev = sysfs_dir.join("accel0").join("device");
+    let accel1_dev = sysfs_dir.join("accel1").join("device");
+    std::fs::create_dir_all(&accel0_dev).ok();
+    std::fs::create_dir_all(&accel1_dev).ok();
+    assert_eq!(
+        super::read_sysfs_accel_flag(&sysfs_dir, 0, "reset_on_open"),
+        None
+    );
+    std::fs::write(accel0_dev.join("reset_on_open"), "not_a_number\n").ok();
+    assert_eq!(
+        super::read_sysfs_accel_flag(&sysfs_dir, 0, "reset_on_open"),
+        None
+    );
+    std::fs::write(accel0_dev.join("reset_on_open"), "1\n").ok();
+    assert_eq!(
+        super::read_sysfs_accel_flag(&sysfs_dir, 0, "reset_on_open"),
+        Some(1)
+    );
+    std::fs::write(accel0_dev.join("is_device_owned"), "0\n").ok();
+    assert!(super::verify_sysfs_devices_unowned(&sysfs_dir, 2).is_ok());
+    std::fs::write(accel1_dev.join("is_device_owned"), "1\n").ok();
+    assert!(matches!(
+        super::verify_sysfs_devices_unowned(&sysfs_dir, 2),
+        Err(LibTpuError::HibSequencerHandshakeFailed { .. })
+    ));
+    std::fs::write(accel1_dev.join("is_device_owned"), "0\n").ok();
+
+    // 2. AsicSequencerBringUpMachine across all generations & every success/backoff/fault branch
+    for generation in [
+        TpuGeneration::V2,
+        TpuGeneration::V3,
+        TpuGeneration::V4,
+        TpuGeneration::V5e,
+        TpuGeneration::V5p,
+        TpuGeneration::V6e,
+        TpuGeneration::V7x,
+    ] {
+        let cfg = super::AsicSequencerBringUpConfig::for_device(DeviceId(0), generation);
+        assert_eq!([cfg].to_vec().len(), 1);
+        assert_ne!(format!("{cfg:?}"), "");
+        let machine = super::AsicSequencerBringUpMachine::new(cfg);
+        assert_ne!(format!("{machine:?}"), "");
+        assert_eq!([machine].to_vec().len(), 1);
+
+        let mut port_reset = MockSequencerBringUpPort::healthy(generation, true);
+        port_reset.pll_stall_reads.set(2);
+        port_reset.island_stall_reads.set(1);
+        port_reset.partition_return_count = 0;
+        let rep = machine.execute(&mut port_reset)?;
+        assert_eq!([rep].to_vec().len(), 1);
+        assert_ne!(format!("{rep:?}"), "");
+        assert!(rep.sequencer_ready);
+        assert!(rep.reset_on_open);
+        assert_eq!(rep.page_table_count, 1);
+        assert_eq!(rep.sku_code, generation.pcie_device_id());
+        assert!(rep.total_backoff_us >= 40);
+
+        let mut port_warm = MockSequencerBringUpPort::healthy(generation, false);
+        let rmap = ChipRegisterMap::for_generation(generation);
+        port_warm.bar0.insert(rmap.global_chip_id_csr, 0);
+        let rep_warm = machine.execute(&mut port_warm)?;
+        assert!(!rep_warm.reset_on_open);
+        assert_eq!(rep_warm.sku_code, generation.pcie_device_id());
+    }
+
+    // Exercise every error branch in AsicSequencerBringUpMachine::execute (using V4 = 2 TCs + 4 SCs)
+    let v4_rmap = ChipRegisterMap::for_generation(TpuGeneration::V4);
+    let v4_cfg = super::AsicSequencerBringUpConfig {
+        poll_max_attempts: 3,
+        initial_backoff_us: 10,
+        timeout_ms: 25,
+        ..super::AsicSequencerBringUpConfig::for_device(DeviceId(0), TpuGeneration::V4)
+    };
+    let v4_machine = super::AsicSequencerBringUpMachine::new(v4_cfg);
+
+    let mut p_err_rst = MockSequencerBringUpPort::healthy(TpuGeneration::V4, true);
+    p_err_rst.reset_on_open = Err(LibTpuError::HardwareIoError {
+        operation: "reset_on_open",
+        errno: 13,
+        message: String::from("eacces"),
+    });
+    assert!(v4_machine.execute(&mut p_err_rst).is_err());
+
+    for bad_rev in [0_u64, 0xFFFF_FFFF_u64] {
+        let mut p_bad_rev = MockSequencerBringUpPort::healthy(TpuGeneration::V4, true);
+        p_bad_rev.bar0.insert(v4_rmap.hib_revision_csr, bad_rev);
+        assert!(matches!(
+            v4_machine.execute(&mut p_bad_rev),
+            Err(LibTpuError::HibSequencerHandshakeFailed { .. })
+        ));
+    }
+
+    for fail_off in [
+        v4_rmap.hib_revision_csr,
+        v4_rmap.global_chip_id_csr,
+        v4_rmap.pll_lock_status_csr,
+        v4_rmap.clock_island_status_csr,
+    ] {
+        let mut p = MockSequencerBringUpPort::healthy(TpuGeneration::V4, true);
+        p.fail_read_bar0_offset = Some(fail_off);
+        assert!(v4_machine.execute(&mut p).is_err());
+    }
+
+    let mut p_part_err = MockSequencerBringUpPort::healthy(TpuGeneration::V4, true);
+    p_part_err.fail_partition = true;
+    assert!(v4_machine.execute(&mut p_part_err).is_err());
+
+    for fail_off in [
+        v4_rmap.hib_dma_queue_base_csr,
+        v4_rmap.hib_dma_queue_size_csr,
+        v4_rmap.hib_init_control_csr,
+        v4_rmap.pll_multiplier_config_csr,
+        v4_rmap.clock_island_control_csr,
+        v4_rmap.hbm_ecc_scrub_csr,
+        super::BAR0_CSR_SYNC_FLAG_BASE,
+    ] {
+        let mut p = MockSequencerBringUpPort::healthy(TpuGeneration::V4, true);
+        p.fail_write_bar0_offset = Some(fail_off);
+        assert!(v4_machine.execute(&mut p).is_err());
+    }
+
+    let mut p_pll_timeout = MockSequencerBringUpPort::healthy(TpuGeneration::V4, true);
+    p_pll_timeout.pll_stall_reads.set(10);
+    assert!(matches!(
+        v4_machine.execute(&mut p_pll_timeout),
+        Err(LibTpuError::ClockIslandUngateTimeout { .. })
+    ));
+
+    let mut p_island_timeout = MockSequencerBringUpPort::healthy(TpuGeneration::V4, true);
+    p_island_timeout.island_stall_reads.set(10);
+    assert!(matches!(
+        v4_machine.execute(&mut p_island_timeout),
+        Err(LibTpuError::ClockIslandUngateTimeout { .. })
+    ));
+
+    let sc0_rst = v4_rmap.sc_subcore_soft_reset_csr(0).unwrap_or(0);
+    for fail_off in [
+        v4_rmap.tc0_soft_reset_csr(),
+        v4_rmap.tc1_soft_reset_csr(),
+        sc0_rst,
+    ] {
+        let mut p = MockSequencerBringUpPort::healthy(TpuGeneration::V4, true);
+        p.fail_write_bar2_offset = Some(fail_off);
+        assert!(v4_machine.execute(&mut p).is_err());
+    }
+    let mut p_bar2_read_err = MockSequencerBringUpPort::healthy(TpuGeneration::V4, true);
+    p_bar2_read_err.fail_read_bar2_offset = Some(v4_rmap.tc0_run_status_csr);
+    assert!(v4_machine.execute(&mut p_bar2_read_err).is_err());
+
+    let mut p_not_ready = MockSequencerBringUpPort::healthy(TpuGeneration::V4, true);
+    p_not_ready.bar2.insert(v4_rmap.tc0_run_status_csr, 0x2);
+    assert!(matches!(
+        v4_machine.execute(&mut p_not_ready),
+        Err(LibTpuError::HibSequencerHandshakeFailed { .. })
+    ));
+
+    // 3. HugepageStagingPool lookup_buffer_info & take_all_active_buffers
+    let mut pool = HugepageStagingPool::new();
+    assert!(pool.take_all_active_buffers().is_empty());
+    assert!(
+        pool.lookup_buffer_info(DeviceId(0), DeviceAddress(0x1000))
+            .is_none()
+    );
+    let (vaddr0, cap0) = pool.register_buffer(DeviceId(0), DeviceAddress(0x1000), 4096)?;
+    assert_eq!(
+        pool.lookup_buffer_info(DeviceId(0), DeviceAddress(0x1000)),
+        Some((vaddr0, cap0))
+    );
+    let drained_pool = pool.take_all_active_buffers();
+    assert_eq!(drained_pool.len(), 1);
+    assert!(
+        pool.lookup_buffer_info(DeviceId(0), DeviceAddress(0x1000))
+            .is_none()
+    );
+
+    // 4. GasketTwoLevelPageTable::register_large_weight_tensor & HardwareDoorbellRing zero-copy packets
+    let mut pt = super::GasketTwoLevelPageTable::new(0, 4096, 2048);
+    let small_w = pt.register_large_weight_tensor(0x1000_0000, 0x7000_0000, 64 * 1024 * 1024, None);
+    assert!(small_w.l0_index < 2048);
+    let huge_w = pt.register_large_weight_tensor(
+        0x1_0000_0000,
+        0x8000_0000,
+        96_u64 * 1024 * 1024 * 1024,
+        None,
+    );
+    assert!(huge_w.l0_index >= 2048);
+    assert!(
+        pt.translate_iova(0x1_0000_0000 + 32_u64 * 1024 * 1024 * 1024)
+            .is_some()
+    );
+    let dmabuf_zero_host =
+        pt.register_large_weight_tensor(0x20_0000_0000, 0, 16_u64 * 1024 * 1024 * 1024, Some(41));
+    assert_eq!(dmabuf_zero_host.dmabuf_fd, Some(41));
+    assert!(dmabuf_zero_host.l0_index >= 2048);
+    let dmabuf_custom_host = pt.register_large_weight_tensor(
+        0x28_0000_0000,
+        0x9000_0000,
+        8_u64 * 1024 * 1024 * 1024,
+        Some(42),
+    );
+    assert_eq!(dmabuf_custom_host.host_vaddr, 0x9000_0000);
+    assert_eq!(dmabuf_custom_host.dmabuf_fd, Some(42));
+
+    let mut ring = super::HardwareDoorbellRing::new(1);
+    assert_eq!(ring.complete_zero_copy_packets(), 0);
+    let valid_pkt =
+        HardwareDmaCommandDescriptor::new_with_flags(1, 0, 0, 7, 0x1000, 0x2000, 4096, 0, 0, 7);
+    let mut bad_crc_pkt = valid_pkt;
+    bad_crc_pkt.crc32c ^= 0xFFFF;
+    assert!(matches!(
+        ring.submit_zero_copy_packet(0, bad_crc_pkt),
+        Err(LibTpuError::DmaRingSubmissionError { .. })
+    ));
+    assert_eq!(ring.submit_zero_copy_packet(0, valid_pkt)?, 1);
+    assert!(matches!(
+        ring.submit_zero_copy_packet(0, valid_pkt),
+        Err(LibTpuError::DmaRingSubmissionError { .. })
+    ));
+    assert_eq!(ring.complete_zero_copy_packets(), 1);
+    assert_eq!(ring.eventfd_signal_count, 1);
+
+    // 5. LinuxDeviceHal: register_large_llm_weight_tensor, submit_zero_copy_dma_ring_transfer,
+    //    preload_physical_asic_executable (hit/miss/resize), bring_up_physical_asic_sequencer,
+    //    should_use_physical_hw_dispatch (Auto/ForceEnable/ForceDisable), decode_hardware_fault_csrs,
+    //    ring_and_poll_bar2_tensorcore, and graceful_teardown_with_sysfs.
+    let mut auto_cfg = TpuInitConfig {
+        generation: TpuGeneration::V4,
+        chips_per_host_bounds: ChipCoordinates::new(2, 1, 1),
+        ..TpuInitConfig::default()
+    };
+    auto_cfg.apply_init_args("--xla_tpu_hw_dispatch=auto --xla_tpu_hw_dispatch_timeout_ms=3")?;
+    let hal_gasket = LinuxDeviceHal::open(
+        KernelDriverMode::Gasket,
+        VirtualVfioGasketDevice::from_config(&auto_cfg),
+        &auto_cfg,
+    )?;
+
+    assert!(!hal_gasket.should_use_physical_hw_dispatch(DeviceId(0)));
+    let bringup_rep = hal_gasket.bring_up_physical_asic_sequencer(DeviceId(0), Some(&sysfs_dir))?;
+    assert!(bringup_rep.sequencer_ready);
+    assert!(hal_gasket.should_use_physical_hw_dispatch(DeviceId(0)));
+
+    let mut force_cfg = auto_cfg.clone();
+    force_cfg.apply_init_args("--xla_tpu_hw_dispatch=true")?;
+    let hal_force = LinuxDeviceHal::open(
+        KernelDriverMode::Gasket,
+        VirtualVfioGasketDevice::from_config(&force_cfg),
+        &force_cfg,
+    )?;
+    assert!(hal_force.should_use_physical_hw_dispatch(DeviceId(0)));
+    let mut off_cfg = auto_cfg.clone();
+    off_cfg.apply_init_args("--xla_tpu_hw_dispatch=false")?;
+    let hal_off = LinuxDeviceHal::open(
+        KernelDriverMode::Vfio,
+        VirtualVfioGasketDevice::from_config(&off_cfg),
+        &off_cfg,
+    )?;
+    assert!(!hal_off.should_use_physical_hw_dispatch(DeviceId(0)));
+    let vfio_bringup = hal_off.bring_up_physical_asic_sequencer(DeviceId(0), None)?;
+    assert!(vfio_bringup.sequencer_ready);
+
+    // Zero-copy DMA ring transfers (H2D, D2H, unknown device)
+    let buf_a =
+        hal_gasket.allocate_device_memory(DeviceId(0), MemoryKind::DeviceHbm, ByteSize(4096))?;
+    let (host_va, _) = hal_gasket
+        .hugepage_pool
+        .lock()
+        .lookup_buffer_info(DeviceId(0), buf_a)
+        .unwrap_or((0x1000_0000, 4096));
+    assert!(
+        hal_gasket.submit_zero_copy_dma_ring_transfer(DeviceId(0), host_va, buf_a, 256, true)? >= 1
+    );
+    assert!(
+        hal_gasket.submit_zero_copy_dma_ring_transfer(DeviceId(0), host_va, buf_a, 256, false)?
+            >= 2
+    );
+    assert!(matches!(
+        hal_gasket.submit_zero_copy_dma_ring_transfer(DeviceId(999), host_va, buf_a, 256, true),
+        Err(LibTpuError::DeviceNotFound { .. })
+    ));
+
+    // Large LLM weight registration (`4 GiB`..`192 GiB`, Gasket, VFIO, dma-buf, unknown device)
+    let entry_g = hal_gasket.register_large_llm_weight_tensor(
+        DeviceId(0),
+        DeviceAddress(0x2_0000_0000),
+        host_va,
+        8_u64 * 1024 * 1024 * 1024,
+        None,
+    )?;
+    assert!(entry_g.l0_index >= 2048);
+    let entry_dmabuf = hal_gasket.register_large_llm_weight_tensor(
+        DeviceId(0),
+        DeviceAddress(0x4_0000_0000),
+        0,
+        16_u64 * 1024 * 1024 * 1024,
+        Some(55),
+    )?;
+    assert_eq!(entry_dmabuf.dmabuf_fd, Some(55));
+    let entry_vf = hal_off.register_large_llm_weight_tensor(
+        DeviceId(0),
+        DeviceAddress(0x2_0000_0000),
+        host_va,
+        8_u64 * 1024 * 1024 * 1024,
+        None,
+    )?;
+    assert!(entry_vf.l0_index >= 2048);
+    assert!(matches!(
+        hal_gasket.register_large_llm_weight_tensor(
+            DeviceId(999),
+            DeviceAddress(0x2_0000_0000),
+            host_va,
+            4096,
+            None,
+        ),
+        Err(LibTpuError::DeviceNotFound { .. })
+    ));
+
+    // Persistent executable staging: cold load, warm hit, cap-reuse, and cap-grow unmap+remap
+    let small_prog = CompiledProgram::compile(
+        "mlir",
+        br"module @s { func.func @main(%x: tensor<4xf32>) -> tensor<4xf32> { return %x : tensor<4xf32> } }",
+        b"",
+    )?;
+    let mut big_mlir = String::from(
+        "module @big {\n  func.func @main(%x: tensor<4xf32>) -> tensor<4xf32> {\n    %v0 = stablehlo.add %x, %x : tensor<4xf32>\n",
+    );
+    for idx in 1..160_usize {
+        let prev = idx - 1;
+        let _ = std::fmt::Write::write_fmt(
+            &mut big_mlir,
+            format_args!("    %v{idx} = stablehlo.add %v{prev}, %x : tensor<4xf32>\n"),
+        );
+    }
+    big_mlir.push_str("    return %v159 : tensor<4xf32>\n  }\n}\n");
+    let big_prog = CompiledProgram::compile("mlir", big_mlir.as_bytes(), b"")?;
+
+    let (im0, cm0) = hal_gasket.preload_physical_asic_executable(
+        DeviceId(0),
+        &small_prog,
+        &[buf_a],
+        &[buf_a],
+    )?;
+    assert_ne!(im0, 0);
+    assert_ne!(cm0, 0);
+    let (im_hit, cm_hit) = hal_gasket.preload_physical_asic_executable(
+        DeviceId(0),
+        &small_prog,
+        &[buf_a],
+        &[buf_a],
+    )?;
+    assert_eq!((im0, cm0), (im_hit, cm_hit));
+    let _ =
+        hal_gasket.preload_physical_asic_executable(DeviceId(0), &big_prog, &[buf_a], &[buf_a])?;
+    let _ = hal_gasket.preload_physical_asic_executable(
+        DeviceId(0),
+        &small_prog,
+        &[buf_a],
+        &[buf_a],
+    )?;
+
+    let vf_buf =
+        hal_off.allocate_device_memory(DeviceId(0), MemoryKind::DeviceHbm, ByteSize(4096))?;
+    let _ =
+        hal_off.preload_physical_asic_executable(DeviceId(0), &small_prog, &[vf_buf], &[vf_buf])?;
+    let _ =
+        hal_off.preload_physical_asic_executable(DeviceId(0), &big_prog, &[vf_buf], &[vf_buf])?;
+
+    // decode_hardware_fault_csrs across all status flags & error_collector_csr
+    assert!(
+        hal_gasket
+            .decode_hardware_fault_csrs(DeviceId(0), 0, 0)
+            .is_none()
+    );
+    assert!(matches!(
+        hal_gasket.decode_hardware_fault_csrs(
+            DeviceId(0),
+            TensorCoreStatusFlags::HBM_ECC_ERROR.bits(),
+            0,
+        ),
+        Some(LibTpuError::ExecutionFailed { .. })
+    ));
+    assert!(matches!(
+        hal_gasket.decode_hardware_fault_csrs(
+            DeviceId(0),
+            TensorCoreStatusFlags::MXU_OVERFLOW.bits(),
+            0,
+        ),
+        Some(LibTpuError::ExecutionFailed { .. })
+    ));
+    assert!(matches!(
+        hal_gasket.decode_hardware_fault_csrs(
+            DeviceId(0),
+            TensorCoreStatusFlags::SYNC_FLAG_TIMEOUT.bits(),
+            0,
+        ),
+        Some(LibTpuError::DmaRingSubmissionError { .. })
+    ));
+    assert!(matches!(
+        hal_gasket.decode_hardware_fault_csrs(
+            DeviceId(0),
+            TensorCoreStatusFlags::POISONED.bits(),
+            0,
+        ),
+        Some(LibTpuError::DmaRingSubmissionError { .. })
+    ));
+    assert!(matches!(
+        hal_gasket.decode_hardware_fault_csrs(DeviceId(0), 0, 0xDEAD),
+        Some(LibTpuError::DmaRingSubmissionError { .. })
+    ));
+
+    // Physical BAR2 aperture + ring_and_poll_bar2_tensorcore (Auto dispatch success, spin fault, poll sleep timeout, & post-fence fault)
+    let bar2_rw = PosixKernelDriverBackend::new()
+        .mmap_bar_aperture(FileDescriptor(-1), ByteSize(0x500_0000))?;
+    let _ = bar2_rw.write_csr_u64(MmioOffset(v4_rmap.tc0_run_status_csr), 1);
+    let _ = bar2_rw.write_csr_u64(MmioOffset(v4_rmap.tc0_vwait_sync_flag_state_csr), 8);
+    *hal_gasket.bar2_aperture.lock() = Some(bar2_rw);
+    hal_gasket.execute_program(DeviceId(0), &small_prog, &[buf_a], &[buf_a])?;
+
+    let _ = bar2_rw.write_csr_u64(MmioOffset(v4_rmap.tc0_vwait_sync_flag_state_csr), 0);
+    hal_gasket.write_bar0_csr(
+        BAR0_CSR_TENSORCORE_STATUS,
+        TensorCoreStatusFlags::HBM_ECC_ERROR.bits(),
+    );
+    assert!(
+        hal_gasket
+            .submit_physical_asic_program(DeviceId(0), &small_prog, &[buf_a], &[buf_a], 2)
+            .is_err()
+    );
+
+    hal_gasket.write_bar0_csr(BAR0_CSR_TENSORCORE_STATUS, 0);
+    assert!(matches!(
+        hal_gasket.submit_physical_asic_program(DeviceId(0), &small_prog, &[buf_a], &[buf_a], 2),
+        Err(LibTpuError::HardwareTimeout { .. })
+    ));
+
+    let _ = bar2_rw.write_csr_u64(MmioOffset(v4_rmap.tc0_vwait_sync_flag_state_csr), 8);
+    hal_gasket.write_bar0_csr(super::BAR0_CSR_ERROR_COLLECTOR_SOURCES, 1);
+    assert!(matches!(
+        hal_gasket.submit_physical_asic_program(DeviceId(0), &small_prog, &[buf_a], &[buf_a], 2),
+        Err(LibTpuError::DmaRingSubmissionError { .. })
+    ));
+    hal_gasket.write_bar0_csr(super::BAR0_CSR_ERROR_COLLECTOR_SOURCES, 0);
+
+    // Non-emulated POSIX HAL with BAR0 + BAR2 apertures: bring_up_physical_asic_sequencer, yield_now (`os_eventfd_pair = None`), and VMA unmap teardown
+    let mut posix_asic = LinuxDeviceHal::with_raw_fd(
+        KernelDriverMode::Gasket,
+        MockRealPosixDriver {
+            fail_pt_size: false,
+            fail_map: false,
+        },
+        42,
+        &auto_cfg,
+    );
+    posix_asic.os_eventfd_pair = None;
+    let bar0_rw = PosixKernelDriverBackend::new()
+        .mmap_bar_aperture(FileDescriptor(-1), ByteSize(0x500_0000))?;
+    let _ = bar0_rw.write_csr_u64(MmioOffset(v4_rmap.hib_revision_csr), 0x005e_0101);
+    let _ = bar0_rw.write_csr_u64(
+        MmioOffset(v4_rmap.pll_lock_status_csr),
+        super::PllLockStatusFlags::required_for_generation(TpuGeneration::V4).bits(),
+    );
+    let _ = bar0_rw.write_csr_u64(
+        MmioOffset(v4_rmap.clock_island_status_csr),
+        super::ClockIslandPowerFlags::required_for_generation(TpuGeneration::V4).bits(),
+    );
+    *posix_asic.bar0_aperture.lock() = Some(bar0_rw);
+    let bar2_posix = PosixKernelDriverBackend::new()
+        .mmap_bar_aperture(FileDescriptor(-1), ByteSize(0x500_0000))?;
+    let _ = bar2_posix.write_csr_u64(MmioOffset(v4_rmap.tc0_run_status_csr), 1);
+    let _ = bar2_posix.write_csr_u64(MmioOffset(v4_rmap.tc0_vwait_sync_flag_state_csr), 0);
+    *posix_asic.bar2_aperture.lock() = Some(bar2_posix);
+    posix_asic.mode = KernelDriverMode::Vfio;
+    let posix_rep = posix_asic.bring_up_physical_asic_sequencer(DeviceId(0), Some(&sysfs_dir))?;
+    assert!(posix_rep.sequencer_ready);
+    let posix_buf =
+        posix_asic.allocate_device_memory(DeviceId(0), MemoryKind::DeviceHbm, ByteSize(4096))?;
+    assert!(matches!(
+        posix_asic.submit_physical_asic_program(
+            DeviceId(0),
+            &small_prog,
+            &[posix_buf],
+            &[posix_buf],
+            2,
+        ),
+        Err(LibTpuError::HardwareTimeout { .. })
+    ));
+    let posix_teardown = posix_asic.graceful_teardown_with_sysfs(Some(&sysfs_dir))?;
+    assert_eq!([posix_teardown].to_vec().len(), 1);
+    assert_ne!(format!("{posix_teardown:?}"), "");
+    assert_eq!(posix_teardown.unmapped_bar_vmas, 2);
+    assert!(posix_teardown.verified_sysfs_unowned);
+
+    *hal_gasket.bar2_aperture.lock() = None;
+    let _ = PosixKernelDriverBackend::new().munmap_bar_aperture(bar2_rw);
+    let td_gasket = hal_gasket.graceful_teardown_with_sysfs(Some(&sysfs_dir))?;
+    assert!(td_gasket.halted_queues >= 6);
+    assert!(td_gasket.unmapped_iova_buffers >= 1);
+    assert!(td_gasket.verified_sysfs_unowned);
+    let td_vfio = hal_off.graceful_teardown_with_sysfs(None)?;
+    assert!(!td_vfio.verified_sysfs_unowned);
+    assert!(td_vfio.unmapped_iova_buffers >= 1);
+
+    let _ = std::fs::remove_dir_all(&sysfs_dir);
     Ok(())
 }

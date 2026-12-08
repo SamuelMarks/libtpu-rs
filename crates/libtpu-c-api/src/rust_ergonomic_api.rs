@@ -2103,6 +2103,76 @@ pub extern "C" fn libtpu_rs_runtime_sync_vtable()
     core::ptr::from_ref(libtpu_core::runtime_state::global_runtime_sync_vtable())
 }
 
+/// C-ABI `88`-byte Phase 5 telemetry snapshot (`LibTpuPhase5Telemetry`).
+pub type LibTpuPhase5Telemetry = libtpu_core::runtime_state::Phase5TelemetrySnapshot;
+
+/// Copies an `88`-byte [`LibTpuPhase5Telemetry`] snapshot into `out_telemetry` (`libtpu_rs_query_phase5_telemetry`).
+///
+/// # Arguments
+///
+/// * `out_telemetry` - Output pointer receiving the `88`-byte [`LibTpuPhase5Telemetry`] snapshot.
+///
+/// # Safety
+///
+/// `out_telemetry` must be null or point to a writable [`LibTpuPhase5Telemetry`] value.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn libtpu_rs_query_phase5_telemetry(
+    out_telemetry: *mut LibTpuPhase5Telemetry,
+) -> LibTpuCStatus {
+    crate::pjrt_helpers::ffi_catch_unwind(
+        LibTpuCStatus {
+            code: 13,
+            message: std::ptr::null_mut(),
+        },
+        || {
+            if out_telemetry.is_null() {
+                return c_status_err(&LibTpuError::NullPointer {
+                    parameter: "out_telemetry",
+                });
+            }
+            let snap = libtpu_core::runtime_state::global_shared_runtime_state()
+                .phase5_telemetry_snapshot();
+            // SAFETY: `out_telemetry` was verified non-null above.
+            unsafe {
+                *out_telemetry = snap;
+            }
+            c_status_ok()
+        },
+    )
+}
+
+/// Sets the process-wide default [`libtpu_core::compiler::AutotuneLevel`] (`0`, `1`, or `2`)
+/// (`libtpu_rs_set_autotune_level`).
+///
+/// # Arguments
+///
+/// * `level` - Target autotune level (`0` = analytical, `1` = cached micro-sweep, `2` = exhaustive hardware).
+#[unsafe(no_mangle)]
+pub extern "C" fn libtpu_rs_set_autotune_level(level: u32) -> LibTpuCStatus {
+    crate::pjrt_helpers::ffi_catch_unwind(
+        LibTpuCStatus {
+            code: 13,
+            message: std::ptr::null_mut(),
+        },
+        || match libtpu_core::compiler::AutotuneLevel::try_from_u32(level) {
+            Ok(parsed) => {
+                libtpu_core::compiler::set_global_autotune_level(parsed);
+                c_status_ok()
+            }
+            Err(err) => c_status_err(&err),
+        },
+    )
+}
+
+/// Queries the process-wide default [`libtpu_core::compiler::AutotuneLevel`] (`0`, `1`, or `2`)
+/// (`libtpu_rs_get_autotune_level`).
+#[unsafe(no_mangle)]
+pub extern "C" fn libtpu_rs_get_autotune_level() -> u32 {
+    crate::pjrt_helpers::ffi_catch_unwind(0, || {
+        u32::from(libtpu_core::compiler::global_autotune_level().as_u8())
+    })
+}
+
 #[cfg(test)]
 #[allow(
     clippy::cognitive_complexity,
@@ -3272,13 +3342,9 @@ mod tests {
 
             let reg_len = libtpu_rs_inspect_register_allocation(exec, ptr::null_mut(), 0);
             assert!(reg_len > 0);
-            let mut reg_buf = vec![0_i8; reg_len + 1];
+            let mut reg_buf = vec![c_char::default(); reg_len + 1];
             assert_eq!(
-                libtpu_rs_inspect_register_allocation(
-                    exec,
-                    reg_buf.as_mut_ptr().cast(),
-                    reg_buf.len()
-                ),
+                libtpu_rs_inspect_register_allocation(exec, reg_buf.as_mut_ptr(), reg_buf.len()),
                 reg_len
             );
             let ba_len = libtpu_rs_executable_buffer_assignment_proto(exec, ptr::null_mut(), 0);
@@ -3318,19 +3384,15 @@ mod tests {
             let schema_len =
                 libtpu_rs_emit_proto_schema(c"xla.TileProto".as_ptr(), ptr::null_mut(), 0);
             assert!(schema_len > 0);
-            let mut schema_buf = vec![0_i8; schema_len + 1];
+            let mut schema_buf = vec![c_char::default(); schema_len + 1];
             assert_eq!(
-                libtpu_rs_emit_proto_schema(
-                    c"xla.TileProto".as_ptr(),
-                    schema_buf.as_mut_ptr().cast(),
-                    0
-                ),
+                libtpu_rs_emit_proto_schema(c"xla.TileProto".as_ptr(), schema_buf.as_mut_ptr(), 0),
                 schema_len
             );
             assert_eq!(
                 libtpu_rs_emit_proto_schema(
                     c"xla.TileProto".as_ptr(),
-                    schema_buf.as_mut_ptr().cast(),
+                    schema_buf.as_mut_ptr(),
                     schema_buf.len()
                 ),
                 schema_len
@@ -3454,7 +3516,7 @@ mod tests {
 
             let chip_len = libtpu_rs_query_chip_config_summary(ptr::null_mut(), 0);
             assert!(chip_len > 0);
-            let mut chip_buf = vec![0_i8; chip_len + 1];
+            let mut chip_buf = vec![c_char::default(); chip_len + 1];
             assert_eq!(
                 libtpu_rs_query_chip_config_summary(chip_buf.as_mut_ptr(), chip_buf.len()),
                 chip_len
@@ -3475,7 +3537,7 @@ mod tests {
             );
             let csr_nm_len = libtpu_rs_lookup_csr_by_offset(csr_off, ptr::null_mut(), 0);
             assert!(csr_nm_len > 0);
-            let mut csr_nm_buf = vec![0_i8; csr_nm_len + 1];
+            let mut csr_nm_buf = vec![c_char::default(); csr_nm_len + 1];
             assert_eq!(
                 libtpu_rs_lookup_csr_by_offset(csr_off, csr_nm_buf.as_mut_ptr(), csr_nm_buf.len()),
                 csr_nm_len
@@ -3701,7 +3763,7 @@ mod tests {
                 0,
             );
             assert!(dis_len > 0);
-            let mut dis_buf = vec![0_i8; dis_len + 1];
+            let mut dis_buf = vec![c_char::default(); dis_len + 1];
             assert_eq!(
                 libtpu_disassemble_llo_vliw(
                     asm_bytes.as_ptr(),
@@ -3784,7 +3846,7 @@ mod tests {
             let rem_len =
                 libtpu_rs_query_rematerialization_report(rem_exec, 256, ptr::null_mut(), 0);
             assert!(rem_len > 0);
-            let mut rem_buf = vec![0_i8; rem_len + 1];
+            let mut rem_buf = vec![c_char::default(); rem_len + 1];
             assert_eq!(
                 libtpu_rs_query_rematerialization_report(
                     rem_exec,
@@ -3806,6 +3868,19 @@ mod tests {
             );
             assert!(sc_ops >= 1);
             assert!(!libtpu_rs_runtime_sync_vtable().is_null());
+            libtpu_rs_status_free(libtpu_rs_query_phase5_telemetry(ptr::null_mut()));
+            let mut p5_snap = LibTpuPhase5Telemetry::default();
+            assert_eq!(
+                libtpu_rs_query_phase5_telemetry(ptr::addr_of_mut!(p5_snap)).code,
+                0
+            );
+            let bad_lvl = libtpu_rs_set_autotune_level(99);
+            assert_ne!(bad_lvl.code, 0);
+            libtpu_rs_status_free(bad_lvl);
+            assert_eq!(libtpu_rs_set_autotune_level(2).code, 0);
+            assert_eq!(libtpu_rs_get_autotune_level(), 2);
+            assert_eq!(libtpu_rs_set_autotune_level(0).code, 0);
+            assert_eq!(libtpu_rs_get_autotune_level(), 0);
             libtpu_rs_executable_destroy(rem_exec);
             libtpu_rs_client_destroy(rem_client);
         }

@@ -1380,6 +1380,10 @@ def test_differential_oracle_full_coverage(tmp_path: Path) -> None:
     # LD_PRELOAD C source & MMIO trace JSONL parser/archiver
     c_src = do.generate_ld_preload_mmio_tracer_c_source()
     assert "RTLD_NEXT" in c_src
+    assert "userfaultfd" in c_src
+    assert "SIGSEGV" in c_src
+    assert "0x10000000L" in c_src
+    assert "reset_on_open" in c_src
 
     trace_jsonl = (
         NL
@@ -1394,10 +1398,110 @@ def test_differential_oracle_full_coverage(tmp_path: Path) -> None:
     with pytest.raises(do.DifferentialOracleError, match="Invalid MMIO trace"):
         do.parse_mmio_trace_jsonl('{"bad": true}')
 
+    # CSR symbolizer & golden bring-up trace synthesis/validation across v4, v5e, v5p, v6e, v7x
+    with pytest.raises(do.DifferentialOracleError, match="Unsupported TPU generation"):
+        do.load_csr_symbol_lookup("v99")
+    with pytest.raises(do.DifferentialOracleError, match="not found"):
+        do.load_csr_symbol_lookup("v4", csr_map_path=tmp_path / "missing_csr.json")
+    bad_csr_file = tmp_path / "bad_csr.json"
+    bad_csr_file.write_text("{not_json", encoding="utf-8")
+    with pytest.raises(do.DifferentialOracleError, match="Malformed CSR register map"):
+        do.load_csr_symbol_lookup("v4", csr_map_path=bad_csr_file)
+
+    for sku_gen in ("v4", "v5e", "v5p", "v6e", "v7x"):
+        golden_ev = do.synthesize_golden_bringup_trace(sku_gen)
+        sym_tr = do.symbolize_sequencer_trace(sku_gen, golden_ev)
+        assert do.validate_golden_bringup_transitions(sku_gen, sym_tr) is True
+
+    # Exercise `equals` zero-poll predicate, unknown ioctl, and validation error branches
+    zero_poll_events = [
+        do.MmioTraceEvent(
+            seq=1, kind="mmio_read", fd_or_bar=0, offset_or_cmd=0xDEAD, value_or_size=1
+        ),
+        do.MmioTraceEvent(
+            seq=2, kind="mmio_read", fd_or_bar=0, offset_or_cmd=0xDEAD, value_or_size=0
+        ),
+        do.MmioTraceEvent(seq=3, kind="ioctl", fd_or_bar=3, offset_or_cmd=0x9999, value_or_size=0),
+    ]
+    zp_tr = do.symbolize_sequencer_trace("v4", zero_poll_events, csr_lookup={})
+    assert zp_tr[0].poll_predicate == "equals"
+    assert zp_tr[1].register_name == "IOCTL_0x00009999"
+
+    with pytest.raises(do.DifferentialOracleError, match="Unsupported golden bring-up SKU"):
+        do.synthesize_golden_bringup_trace("v2")
+    with pytest.raises(do.DifferentialOracleError, match="Unsupported generation in golden"):
+        do.validate_golden_bringup_transitions("v2", [])
+    with pytest.raises(do.DifferentialOracleError, match="missing ordered stage"):
+        do.validate_golden_bringup_transitions("v4", zp_tr)
+
+    v4_base = do.symbolize_sequencer_trace("v4", do.synthesize_golden_bringup_trace("v4"))
+    early_bar2 = [
+        do.SequencerStateTransition(
+            stage_index=0,
+            generation="v4",
+            bar_index=2,
+            byte_offset=0x0403_A000,
+            register_name="pxc_tc_0_tcs_core_state.CORE_RESET",
+            access_kind="mmio_write",
+            mask=0xFFFF_FFFF_FFFF_FFFF,
+            expected_value=0,
+            poll_predicate="none",
+            delay_us=0,
+        ),
+        *v4_base,
+    ]
+    with pytest.raises(do.DifferentialOracleError, match="BAR2 MMIO touched"):
+        do.validate_golden_bringup_transitions("v4", early_bar2)
+
+    bad_pll = [
+        do.SequencerStateTransition(
+            stage_index=t.stage_index,
+            generation=t.generation,
+            bar_index=t.bar_index,
+            byte_offset=t.byte_offset,
+            register_name=t.register_name,
+            access_kind=t.access_kind,
+            mask=t.mask,
+            expected_value=1 if t.register_name == "hib_pll.PLL_LOCK_STATUS" else t.expected_value,
+            poll_predicate=t.poll_predicate,
+            delay_us=t.delay_us,
+        )
+        for t in v4_base
+    ]
+    with pytest.raises(do.DifferentialOracleError, match="PLL lock transition"):
+        do.validate_golden_bringup_transitions("v4", bad_pll)
+
+    bad_island = [
+        do.SequencerStateTransition(
+            stage_index=t.stage_index,
+            generation=t.generation,
+            bar_index=t.bar_index,
+            byte_offset=t.byte_offset,
+            register_name=t.register_name,
+            access_kind=t.access_kind,
+            mask=t.mask,
+            expected_value=(
+                1 if t.register_name == "hib_pll.CLOCK_ISLAND_POWER_STATUS" else t.expected_value
+            ),
+            poll_predicate=t.poll_predicate,
+            delay_us=t.delay_us,
+        )
+        for t in v4_base
+    ]
+    with pytest.raises(do.DifferentialOracleError, match="Clock island transition"):
+        do.validate_golden_bringup_transitions("v4", bad_island)
+
+    no_run_status = [t for t in v4_base if "RUN_STATUS" not in t.register_name]
+    with pytest.raises(do.DifferentialOracleError, match="RUN_STATUS == 1"):
+        do.validate_golden_bringup_transitions("v4", no_run_status)
+
     # CLI paths + __main__
     preload_out = tmp_path / "c" / "tracer.c"
     assert do.main(["--emit-preload-c", str(preload_out)]) == 0
     assert preload_out.exists()
+    golden_dir = tmp_path / "golden_traces"
+    assert do.main(["--emit-golden-traces", str(golden_dir)]) == 0
+    assert (golden_dir / "v7x_golden_bringup.json").is_file()
     assert do.main(["--corpus-count", "7"]) == 0
     assert do.main(["--corpus-count", "2", "--library", str(real_lib)]) == 0
     assert do.main(["--corpus-count", "0"]) == 1

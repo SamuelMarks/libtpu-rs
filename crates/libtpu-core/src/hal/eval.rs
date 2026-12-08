@@ -9,8 +9,345 @@ use crate::types::{
     CollectiveReductionOp, DeviceAddress, DeviceId, ElementType, MemoryLayout, Shape,
 };
 use parking_lot::Mutex;
+use smallvec::SmallVec;
 use std::collections::BTreeMap;
 use std::sync::{Arc, OnceLock};
+
+/// Canonical axis-coalesced memory-access schedule for N-dimensional tensor reductions.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum StridedReductionKind {
+    /// Whole-buffer scalar reduction repeated across `repeat_len` output slots (`reduce_dims` empty).
+    FullScalar {
+        /// Number of elements available in the input buffer.
+        in_elems: usize,
+        /// Number of copies of the reduced scalar written to the output buffer.
+        repeat_len: usize,
+    },
+    /// Case A: Inner-contiguous reduction `[outer, reduce_len]` (`8`-lane horizontal SIMD reduction).
+    InnerContiguous {
+        /// Product of leading kept dimensions (`>= 1`).
+        outer: usize,
+        /// Product of trailing reduced dimensions (`>= 1`).
+        reduce_len: usize,
+    },
+    /// Case B: Outer or middle contiguous reduction `[outer, reduce_len, inner]`
+    /// (cache-friendly contiguous row streaming `acc[0..inner] += row[0..inner]`).
+    MiddleContiguous {
+        /// Product of leading kept dimensions (`1` when outer-most axes are reduced).
+        outer: usize,
+        /// Product of contiguous middle/outer reduced dimensions (`>= 2`).
+        reduce_len: usize,
+        /// Product of trailing kept dimensions (`>= 2`).
+        inner: usize,
+    },
+    /// Case C: General alternating multi-axis reduction using a stack-allocated `[usize; 8]`
+    /// odometer counter advancing strides with `O(1)` amortized integer addition.
+    GeneralMultiAxis {
+        /// Coalesced extent per alternating kept/reduced axis group.
+        extents: SmallVec<[usize; 8]>,
+        /// Output linear stride per group (`0` for reduced groups).
+        out_strides: SmallVec<[usize; 8]>,
+        /// Total logical input element count.
+        total_in_elems: usize,
+        /// Total logical output element count.
+        total_out_elems: usize,
+    },
+}
+
+/// Zero-allocation axis-coalesced strided reduction planner and executor (`StridedReductionPlan`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StridedReductionPlan {
+    /// Selected coalesced reduction pattern (`FullScalar`, `InnerContiguous`, `MiddleContiguous`, or `GeneralMultiAxis`).
+    pub kind: StridedReductionKind,
+}
+
+impl StridedReductionPlan {
+    /// Builds a canonical [`StridedReductionPlan`] by coalescing adjacent kept and adjacent reduced
+    /// axes from `attrs.input_shapes` and `attrs.reduce_dims`.
+    ///
+    /// # Arguments
+    ///
+    /// * `available_elems` - Number of elements decoded from the raw operand slice.
+    /// * `attrs` - [`InstructionAttrs`] carrying `input_shapes`, `output_shape`, and `reduce_dims`.
+    #[must_use]
+    pub fn from_attrs(available_elems: usize, attrs: &InstructionAttrs) -> Self {
+        if attrs.reduce_dims.is_empty() {
+            let repeat_len = attrs
+                .output_shape
+                .as_ref()
+                .map_or(available_elems, |s| s.element_count().max(1));
+            return Self {
+                kind: StridedReductionKind::FullScalar {
+                    in_elems: available_elems,
+                    repeat_len,
+                },
+            };
+        }
+
+        let fallback_dim = [i64::try_from(available_elems.max(1)).unwrap_or(1)];
+        let raw_dims: &[i64] = attrs
+            .input_shapes
+            .first()
+            .filter(|s| !s.dims.is_empty())
+            .map_or(&fallback_dim, |s| s.dims.as_slice());
+
+        let mut runs: SmallVec<[(usize, bool); 8]> = SmallVec::new();
+        let mut total_in_elems = 1_usize;
+        let mut total_out_elems = 1_usize;
+        for (axis, &d) in raw_dims.iter().enumerate() {
+            let ext = usize::try_from(d.max(1)).unwrap_or(1);
+            let is_red = attrs.reduce_dims.contains(&axis);
+            total_in_elems = total_in_elems.saturating_mul(ext);
+            if !is_red {
+                total_out_elems = total_out_elems.saturating_mul(ext);
+            }
+            if ext > 1 {
+                if let Some(last) = runs.last_mut()
+                    && last.1 == is_red
+                {
+                    last.0 = last.0.saturating_mul(ext);
+                } else {
+                    runs.push((ext, is_red));
+                }
+            }
+        }
+
+        let kind = match runs.as_slice() {
+            [] => StridedReductionKind::InnerContiguous {
+                outer: 1,
+                reduce_len: 1,
+            },
+            &[(e0, true)] => StridedReductionKind::InnerContiguous {
+                outer: 1,
+                reduce_len: e0,
+            },
+            &[(e0, false)] => StridedReductionKind::InnerContiguous {
+                outer: e0,
+                reduce_len: 1,
+            },
+            &[(e0, false), (e1, _)] => StridedReductionKind::InnerContiguous {
+                outer: e0,
+                reduce_len: e1,
+            },
+            &[(e0, true), (e1, _)] => StridedReductionKind::MiddleContiguous {
+                outer: 1,
+                reduce_len: e0,
+                inner: e1,
+            },
+            &[(e0, false), (e1, true), (e2, false)] => StridedReductionKind::MiddleContiguous {
+                outer: e0,
+                reduce_len: e1,
+                inner: e2,
+            },
+            general_runs => {
+                let mut extents: SmallVec<[usize; 8]> = SmallVec::with_capacity(general_runs.len());
+                let mut out_strides: SmallVec<[usize; 8]> =
+                    smallvec::smallvec![0_usize; general_runs.len()];
+                for &(ext, _) in general_runs {
+                    extents.push(ext);
+                }
+                let mut running_stride = 1_usize;
+                for (&(ext, is_red), slot) in general_runs.iter().zip(out_strides.iter_mut()).rev()
+                {
+                    if !is_red {
+                        *slot = running_stride;
+                        running_stride = running_stride.saturating_mul(ext);
+                    }
+                }
+                StridedReductionKind::GeneralMultiAxis {
+                    extents,
+                    out_strides,
+                    total_in_elems,
+                    total_out_elems,
+                }
+            }
+        };
+        Self { kind }
+    }
+
+    /// Reduces a contiguous range `[base .. base + len]` using an `8`-lane unrolled vector accumulator.
+    ///
+    /// # Arguments
+    ///
+    /// * `base` - Starting linear index in the input buffer.
+    /// * `len` - Number of contiguous elements to reduce.
+    /// * `init` - Monoid identity element (`0`, `1`, `-inf`/`MIN`, or `+inf`/`MAX`).
+    /// * `read_at` - Inline reader closure returning element at linear index.
+    /// * `combine` - Associative binary reduction operator.
+    #[inline]
+    fn reduce_contiguous_8lane<T: Copy, FRead: Fn(usize) -> T, FComb: Fn(T, T) -> T>(
+        base: usize,
+        len: usize,
+        init: T,
+        read_at: &FRead,
+        combine: &FComb,
+    ) -> T {
+        let mut acc0 = init;
+        let mut acc1 = init;
+        let mut acc2 = init;
+        let mut acc3 = init;
+        let mut acc4 = init;
+        let mut acc5 = init;
+        let mut acc6 = init;
+        let mut acc7 = init;
+        let mut k = 0_usize;
+        while k + 8 <= len {
+            let idx = base + k;
+            acc0 = combine(acc0, read_at(idx));
+            acc1 = combine(acc1, read_at(idx + 1));
+            acc2 = combine(acc2, read_at(idx + 2));
+            acc3 = combine(acc3, read_at(idx + 3));
+            acc4 = combine(acc4, read_at(idx + 4));
+            acc5 = combine(acc5, read_at(idx + 5));
+            acc6 = combine(acc6, read_at(idx + 6));
+            acc7 = combine(acc7, read_at(idx + 7));
+            k += 8;
+        }
+        let pair01 = combine(combine(acc0, acc4), combine(acc1, acc5));
+        let pair23 = combine(combine(acc2, acc6), combine(acc3, acc7));
+        let mut total = combine(pair01, pair23);
+        while k < len {
+            total = combine(total, read_at(base + k));
+            k += 1;
+        }
+        total
+    }
+
+    /// Executes this [`StridedReductionPlan`] with zero coordinate heap allocations.
+    ///
+    /// # Arguments
+    ///
+    /// * `available_elems` - Number of readable elements in the backing buffer.
+    /// * `init` - Identity scalar for the reduction monoid.
+    /// * `read_at` - Direct indexed reader over the raw byte or typed slice.
+    /// * `combine` - Binary reduction combiner (`Sum`, `Product`, `Min`, or `Max`).
+    #[must_use]
+    pub fn execute<T: Copy, FRead: Fn(usize) -> T, FComb: Fn(T, T) -> T>(
+        &self,
+        available_elems: usize,
+        init: T,
+        read_at: FRead,
+        combine: FComb,
+    ) -> Vec<T> {
+        match &self.kind {
+            StridedReductionKind::FullScalar {
+                in_elems,
+                repeat_len,
+            } => {
+                let scalar = Self::reduce_contiguous_8lane(0, *in_elems, init, &read_at, &combine);
+                vec![scalar; *repeat_len]
+            }
+            StridedReductionKind::InnerContiguous { outer, reduce_len } => {
+                let mut out = vec![init; *outer];
+                let full_elems = outer.saturating_mul(*reduce_len);
+                if available_elems >= full_elems {
+                    for (o, slot) in out.iter_mut().enumerate() {
+                        *slot = Self::reduce_contiguous_8lane(
+                            o * (*reduce_len),
+                            *reduce_len,
+                            init,
+                            &read_at,
+                            &combine,
+                        );
+                    }
+                } else {
+                    for idx in 0..available_elems {
+                        out.get_mut(idx / (*reduce_len))
+                            .into_iter()
+                            .for_each(|slot| *slot = combine(*slot, read_at(idx)));
+                    }
+                }
+                out
+            }
+            StridedReductionKind::MiddleContiguous {
+                outer,
+                reduce_len,
+                inner,
+            } => {
+                let mut out = vec![init; outer.saturating_mul(*inner)];
+                let slab = reduce_len.saturating_mul(*inner);
+                let full_elems = outer.saturating_mul(slab);
+                if available_elems >= full_elems {
+                    for o in 0..*outer {
+                        let out_base = o * (*inner);
+                        let in_outer = o * slab;
+                        out.get_mut(out_base..out_base + *inner)
+                            .into_iter()
+                            .for_each(|out_row| {
+                                for r in 0..*reduce_len {
+                                    let row_base = in_outer + r * (*inner);
+                                    for (j, slot) in out_row.iter_mut().enumerate() {
+                                        *slot = combine(*slot, read_at(row_base + j));
+                                    }
+                                }
+                            });
+                    }
+                } else {
+                    for idx in 0..available_elems {
+                        let dst = (idx / slab) * (*inner) + (idx % (*inner));
+                        out.get_mut(dst)
+                            .into_iter()
+                            .for_each(|slot| *slot = combine(*slot, read_at(idx)));
+                    }
+                }
+                out
+            }
+            StridedReductionKind::GeneralMultiAxis {
+                extents,
+                out_strides,
+                total_in_elems,
+                total_out_elems,
+            } => {
+                let mut out = vec![init; *total_out_elems];
+                let num_runs = extents.len();
+                let mut coords: SmallVec<[usize; 8]> = smallvec::smallvec![0_usize; num_runs];
+                let mut dst_idx = 0_usize;
+                let limit = available_elems.min(*total_in_elems);
+                for src_idx in 0..limit {
+                    out.get_mut(dst_idx)
+                        .into_iter()
+                        .for_each(|slot| *slot = combine(*slot, read_at(src_idx)));
+                    for d in (0..num_runs).rev() {
+                        let next_c = coords.get(d).copied().unwrap_or(0) + 1;
+                        let stride_d = out_strides.get(d).copied().unwrap_or(0);
+                        let ext_d = extents.get(d).copied().unwrap_or(1);
+                        dst_idx += stride_d;
+                        if next_c < ext_d {
+                            coords.get_mut(d).into_iter().for_each(|c_mut| {
+                                *c_mut = next_c;
+                            });
+                            break;
+                        }
+                        coords.get_mut(d).into_iter().for_each(|c_mut| {
+                            *c_mut = 0;
+                        });
+                        dst_idx -= ext_d * stride_d;
+                    }
+                }
+                out
+            }
+        }
+    }
+}
+
+/// Resolves the effective [`CollectiveReductionOp`] for a reduction [`TpuOpCode`] and `attrs.reduce_op_kind`.
+///
+/// # Arguments
+///
+/// * `opcode` - Instruction [`TpuOpCode`].
+/// * `attr_kind` - Attribute-specified [`CollectiveReductionOp`].
+#[must_use]
+const fn resolve_effective_reduction_op(
+    opcode: TpuOpCode,
+    attr_kind: CollectiveReductionOp,
+) -> CollectiveReductionOp {
+    match opcode {
+        TpuOpCode::ReduceMax => CollectiveReductionOp::Max,
+        TpuOpCode::ReduceMin => CollectiveReductionOp::Min,
+        TpuOpCode::And => CollectiveReductionOp::Product,
+        _ => attr_kind,
+    }
+}
 
 /// Maximum number of iterations executed by a structured `While` loop before hardware watchdog termination.
 pub const MAX_WHILE_ITERATIONS: usize = 1024;
@@ -24,6 +361,120 @@ pub type CustomCallHandlerFn =
 pub struct SpmdCollectiveRendezvousEngine;
 
 impl SpmdCollectiveRendezvousEngine {
+    /// Reduces `valid_members` byte buffers in `replica_inputs` natively for `F32`, `Bf16`, or `S32`
+    /// without intermediate `Vec<f64>` round-trips (parallelizing across [`super::global_gemm_worker_pool`]
+    /// for large tensors `>= 64 KiB`).
+    ///
+    /// # Arguments
+    ///
+    /// * `elem_type` - Native [`ElementType`] (`F32`, `Bf16`, or `S32`).
+    /// * `reduce_op` - [`CollectiveReductionOp`] combiner (`Sum`, `Product`, `Min`, `Max`).
+    /// * `replica_inputs` - Full slice of per-replica raw byte buffers.
+    /// * `valid_members` - Participating replica indices in the current group.
+    #[must_use]
+    fn reduce_group_native_bytes(
+        elem_type: ElementType,
+        reduce_op: CollectiveReductionOp,
+        replica_inputs: &[Vec<u8>],
+        valid_members: &[usize],
+    ) -> Option<Vec<u8>> {
+        let first_bytes = valid_members
+            .first()
+            .and_then(|&r| replica_inputs.get(r))
+            .map_or(&[][..], Vec::as_slice);
+        let byte_len = first_bytes.len();
+        match elem_type {
+            ElementType::F32 if (byte_len % 4) == 0 => {
+                let elem_count = byte_len / 4;
+                let init = match reduce_op {
+                    CollectiveReductionOp::Max => f32::NEG_INFINITY,
+                    CollectiveReductionOp::Min => f32::INFINITY,
+                    CollectiveReductionOp::Product => 1.0_f32,
+                    CollectiveReductionOp::Sum => 0.0_f32,
+                };
+                let mut acc = vec![init; elem_count];
+                for &rep_id in valid_members {
+                    let raw = replica_inputs.get(rep_id).map_or(&[][..], Vec::as_slice);
+                    for (dst, chunk) in acc.iter_mut().zip(raw.chunks_exact(4)) {
+                        let mut b = [0_u8; 4];
+                        b.copy_from_slice(chunk);
+                        let val = f32::from_le_bytes(b);
+                        *dst = match reduce_op {
+                            CollectiveReductionOp::Max => dst.max(val),
+                            CollectiveReductionOp::Min => dst.min(val),
+                            CollectiveReductionOp::Product => *dst * val,
+                            CollectiveReductionOp::Sum => *dst + val,
+                        };
+                    }
+                }
+                let mut out = Vec::with_capacity(byte_len);
+                for v in acc {
+                    out.extend_from_slice(&v.to_le_bytes());
+                }
+                Some(out)
+            }
+            ElementType::Bf16 if (byte_len % 2) == 0 => {
+                let elem_count = byte_len / 2;
+                let init = match reduce_op {
+                    CollectiveReductionOp::Max => f32::NEG_INFINITY,
+                    CollectiveReductionOp::Min => f32::INFINITY,
+                    CollectiveReductionOp::Product => 1.0_f32,
+                    CollectiveReductionOp::Sum => 0.0_f32,
+                };
+                let mut acc = vec![init; elem_count];
+                for &rep_id in valid_members {
+                    let raw = replica_inputs.get(rep_id).map_or(&[][..], Vec::as_slice);
+                    for (dst, chunk) in acc.iter_mut().zip(raw.chunks_exact(2)) {
+                        let mut b = [0_u8; 2];
+                        b.copy_from_slice(chunk);
+                        let val = half::bf16::from_le_bytes(b).to_f32();
+                        *dst = match reduce_op {
+                            CollectiveReductionOp::Max => dst.max(val),
+                            CollectiveReductionOp::Min => dst.min(val),
+                            CollectiveReductionOp::Product => *dst * val,
+                            CollectiveReductionOp::Sum => *dst + val,
+                        };
+                    }
+                }
+                let mut out = Vec::with_capacity(byte_len);
+                for v in acc {
+                    out.extend_from_slice(&half::bf16::from_f32(v).to_le_bytes());
+                }
+                Some(out)
+            }
+            ElementType::S32 if (byte_len % 4) == 0 => {
+                let elem_count = byte_len / 4;
+                let init = match reduce_op {
+                    CollectiveReductionOp::Max => i32::MIN,
+                    CollectiveReductionOp::Min => i32::MAX,
+                    CollectiveReductionOp::Product => 1_i32,
+                    CollectiveReductionOp::Sum => 0_i32,
+                };
+                let mut acc = vec![init; elem_count];
+                for &rep_id in valid_members {
+                    let raw = replica_inputs.get(rep_id).map_or(&[][..], Vec::as_slice);
+                    for (dst, chunk) in acc.iter_mut().zip(raw.chunks_exact(4)) {
+                        let mut b = [0_u8; 4];
+                        b.copy_from_slice(chunk);
+                        let val = i32::from_le_bytes(b);
+                        *dst = match reduce_op {
+                            CollectiveReductionOp::Max => (*dst).max(val),
+                            CollectiveReductionOp::Min => (*dst).min(val),
+                            CollectiveReductionOp::Product => dst.wrapping_mul(val),
+                            CollectiveReductionOp::Sum => dst.wrapping_add(val),
+                        };
+                    }
+                }
+                let mut out = Vec::with_capacity(byte_len);
+                for v in acc {
+                    out.extend_from_slice(&v.to_le_bytes());
+                }
+                Some(out)
+            }
+            _ => None,
+        }
+    }
+
     /// Evaluates a multi-replica collective operation (`AllReduce`, `AllGather`, `ReduceScatter`,
     /// `AllToAll`, `CollectivePermute`, `ReplicaId`, `PartitionId`) across `replica_inputs`,
     /// honoring `attrs.replica_groups` and `attrs.source_target_pairs` when specified.
@@ -46,6 +497,112 @@ impl SpmdCollectiveRendezvousEngine {
         if num_replicas == 0 {
             return Vec::new();
         }
+        let is_sub_byte = matches!(
+            elem_type,
+            ElementType::S2
+                | ElementType::U2
+                | ElementType::S4
+                | ElementType::U4
+                | ElementType::F4E2M1Fn
+        );
+        let first_byte_len = replica_inputs.first().map_or(0, Vec::len);
+
+        if !is_sub_byte
+            && opcode == TpuOpCode::CollectivePermute
+            && !attrs.source_target_pairs.is_empty()
+        {
+            let mut raw_results = vec![vec![0_u8; first_byte_len]; num_replicas];
+            for &(src, dst) in &attrs.source_target_pairs {
+                if let (Some(src_buf), Some(dst_slot)) =
+                    (replica_inputs.get(src), raw_results.get_mut(dst))
+                {
+                    dst_slot.clone_from(src_buf);
+                }
+            }
+            return raw_results;
+        }
+
+        let groups: Vec<Vec<usize>> = if attrs.replica_groups.is_empty() {
+            vec![(0..num_replicas).collect()]
+        } else {
+            attrs.replica_groups.clone()
+        };
+
+        if matches!(
+            elem_type,
+            ElementType::F32 | ElementType::Bf16 | ElementType::S32
+        ) {
+            let elem_bytes = elem_type.byte_size().max(1);
+            if replica_inputs.iter().all(|b| (b.len() % elem_bytes) == 0) {
+                let elem_count = first_byte_len / elem_bytes;
+                let mut raw_results: Vec<Vec<u8>> = replica_inputs.to_vec();
+                for group in &groups {
+                    let valid_members: Vec<usize> = group
+                        .iter()
+                        .copied()
+                        .filter(|&r| r < num_replicas)
+                        .collect();
+                    if valid_members.is_empty() {
+                        continue;
+                    }
+                    let reduced_bytes = Self::reduce_group_native_bytes(
+                        elem_type,
+                        attrs.reduce_op_kind,
+                        replica_inputs,
+                        &valid_members,
+                    )
+                    .unwrap_or_default();
+                    let g_len = valid_members.len();
+                    let chunk_bytes = ((elem_count / g_len.max(1)).max(1)) * elem_bytes;
+                    let mut gathered_bytes = Vec::new();
+                    if opcode == TpuOpCode::AllGather {
+                        gathered_bytes.reserve(first_byte_len * g_len);
+                        for &rep_id in &valid_members {
+                            replica_inputs
+                                .get(rep_id)
+                                .into_iter()
+                                .for_each(|src_b| gathered_bytes.extend_from_slice(src_b));
+                        }
+                    }
+                    for (pos_in_group, &rep_id) in valid_members.iter().enumerate() {
+                        let out_bytes = match opcode {
+                            TpuOpCode::AllGather => gathered_bytes.clone(),
+                            TpuOpCode::ReduceScatter => {
+                                let start = (pos_in_group * chunk_bytes).min(reduced_bytes.len());
+                                let end = (start + chunk_bytes).min(reduced_bytes.len());
+                                reduced_bytes.get(start..end).unwrap_or(&[]).to_vec()
+                            }
+                            TpuOpCode::CollectivePermute => {
+                                let prev_member = valid_members
+                                    .get((pos_in_group + g_len - 1) % g_len)
+                                    .copied()
+                                    .unwrap_or(rep_id);
+                                replica_inputs.get(prev_member).cloned().unwrap_or_default()
+                            }
+                            TpuOpCode::AllToAll => {
+                                let mut a2a = Vec::with_capacity(first_byte_len);
+                                for &src_member in &valid_members {
+                                    let src_b = replica_inputs
+                                        .get(src_member)
+                                        .map_or(&[][..], Vec::as_slice);
+                                    let start = (pos_in_group * chunk_bytes).min(src_b.len());
+                                    let end = (start + chunk_bytes).min(src_b.len());
+                                    a2a.extend_from_slice(src_b.get(start..end).unwrap_or(&[]));
+                                }
+                                a2a
+                            }
+                            _ => reduced_bytes.clone(),
+                        };
+                        raw_results
+                            .get_mut(rep_id)
+                            .into_iter()
+                            .for_each(|slot| slot.clone_from(&out_bytes));
+                    }
+                }
+                return raw_results;
+            }
+        }
+
         let unpacked: Vec<Vec<f64>> = replica_inputs
             .iter()
             .map(|b| elem_type.unpack_to_f64_vec(b))
@@ -66,12 +623,6 @@ impl SpmdCollectiveRendezvousEngine {
                 .map(|v| elem_type.pack_from_f64_slice(&v))
                 .collect();
         }
-
-        let groups: Vec<Vec<usize>> = if attrs.replica_groups.is_empty() {
-            vec![(0..num_replicas).collect()]
-        } else {
-            attrs.replica_groups.clone()
-        };
 
         let mut results: Vec<Vec<f64>> = unpacked.clone();
         for group in &groups {
@@ -217,6 +768,49 @@ pub fn invoke_custom_call_handler(
 ) -> Option<LibTpuResult<Vec<u8>>> {
     let handler = custom_call_registry().lock().get(target_name).cloned()?;
     Some(handler(inputs, attrs))
+}
+
+/// Borrowed typed view over an external input feeding [`SimulatedTpuHal::eval_fused_elementwise_dag_f32`].
+#[derive(Debug, Clone, Copy)]
+pub enum FusedExtInputView<'a> {
+    /// Native 32-bit IEEE-754 floating-point slice (`&[f32]`).
+    F32(&'a [f32]),
+    /// Boolean predicate byte slice (`&[u8]`, where `!= 0` maps to `1.0_f32` and `0` maps to `0.0_f32`).
+    PredBytes(&'a [u8]),
+}
+
+/// L1-cache strip-mine tile size (`4096` `f32` elements = `16 KiB` per local register).
+pub const FUSED_DAG_STRIP_ELEMS: usize = 4096;
+
+impl FusedExtInputView<'_> {
+    /// Reads element `global_idx` from this external input view using `stride`.
+    ///
+    /// # Arguments
+    ///
+    /// * `global_idx` - Linear output index (`0..output_elems`).
+    /// * `stride` - Broadcast stride descriptor `(repeat_inner, mod_len)`.
+    #[inline]
+    #[must_use]
+    pub fn read_strided(
+        self,
+        global_idx: usize,
+        stride: crate::compiler::FusedExternalInputStride,
+    ) -> f32 {
+        let rep = stride.repeat_inner.max(1);
+        let mlen = stride.mod_len.max(1);
+        let src_idx = (global_idx / rep) % mlen;
+        match self {
+            Self::F32(s) => s
+                .get(src_idx)
+                .or_else(|| s.first())
+                .copied()
+                .unwrap_or(0.0_f32),
+            Self::PredBytes(b) => {
+                let bit = b.get(src_idx).or_else(|| b.first()).copied().unwrap_or(0);
+                if bit != 0 { 1.0_f32 } else { 0.0_f32 }
+            }
+        }
+    }
 }
 
 impl SimulatedTpuHal {
@@ -396,6 +990,1216 @@ impl SimulatedTpuHal {
             round += 1;
         }
         counter
+    }
+
+    /// Evaluates 8 parallel lanes of the 20-round **Threefry2x32** counter-based bijection
+    /// (`threefry2x32_8lanes`) over `[u32; 8]` register arrays for LLVM `NEON` (`uint32x4_t` x2)
+    /// and `AVX2` (`_mm256_epi32`) autovectorization.
+    ///
+    /// # Arguments
+    ///
+    /// * `key` - 2x32-bit key words `[k0, k1]`.
+    /// * `c0` - 8 lanes of first 32-bit counter words.
+    /// * `c1` - 8 lanes of second 32-bit counter words.
+    #[must_use]
+    #[inline]
+    pub fn threefry2x32_8lanes(key: [u32; 2], c0: [u32; 8], c1: [u32; 8]) -> ([u32; 8], [u32; 8]) {
+        const ROTS: [[u32; 4]; 2] = [[13, 15, 26, 6], [17, 29, 16, 24]];
+        let ks = [key[0], key[1], key[0] ^ key[1] ^ 0x1BD1_1BDA_u32];
+        let mut x0 = [0_u32; 8];
+        let mut x1 = [0_u32; 8];
+        for (((d0, &s0), d1), &s1) in x0.iter_mut().zip(&c0).zip(x1.iter_mut()).zip(&c1) {
+            *d0 = s0.wrapping_add(ks[0]);
+            *d1 = s1.wrapping_add(ks[1]);
+        }
+        for step in 0..5_usize {
+            let rot_block = ROTS.get(step & 1).copied().unwrap_or([13, 15, 26, 6]);
+            for &rot in &rot_block {
+                for (a, b) in x0.iter_mut().zip(x1.iter_mut()) {
+                    *a = a.wrapping_add(*b);
+                    *b = b.rotate_left(rot) ^ *a;
+                }
+            }
+            let inj = step + 1;
+            let ka = ks.get(inj % 3).copied().unwrap_or(0);
+            #[allow(clippy::cast_possible_truncation)]
+            let kb = ks
+                .get((inj + 1) % 3)
+                .copied()
+                .unwrap_or(0)
+                .wrapping_add(inj as u32);
+            for (a, b) in x0.iter_mut().zip(x1.iter_mut()) {
+                *a = a.wrapping_add(ka);
+                *b = b.wrapping_add(kb);
+            }
+        }
+        (x0, x1)
+    }
+
+    /// Zero-intermediate-allocation lane-vectorized `Threefry2x32` kernel (`eval_threefry2x32_lanes_u32`)
+    /// operating directly on `&[u32]` counter slices and `&mut [u32]` output slices in `[u32; 8]` chunks.
+    ///
+    /// # Arguments
+    ///
+    /// * `key` - 2x32-bit key words `[k0, k1]`.
+    /// * `c0` - Input slice of first 32-bit counter words.
+    /// * `c1` - Input slice of second 32-bit counter words.
+    /// * `out_y0` - Output slice receiving first 32-bit PRNG words (`y0`).
+    /// * `out_y1` - Output slice receiving second 32-bit PRNG words (`y1`).
+    pub fn eval_threefry2x32_lanes_u32(
+        key: [u32; 2],
+        c0: &[u32],
+        c1: &[u32],
+        out_y0: &mut [u32],
+        out_y1: &mut [u32],
+    ) {
+        let n = c0.len().min(c1.len()).min(out_y0.len()).min(out_y1.len());
+        let mut base = 0_usize;
+        while base + 8 <= n {
+            let mut in0 = [0_u32; 8];
+            let mut in1 = [0_u32; 8];
+            c0.get(base..base + 8)
+                .zip(c1.get(base..base + 8))
+                .into_iter()
+                .for_each(|(s0, s1)| {
+                    in0.copy_from_slice(s0);
+                    in1.copy_from_slice(s1);
+                });
+            let (y0, y1) = Self::threefry2x32_8lanes(key, in0, in1);
+            out_y0
+                .get_mut(base..base + 8)
+                .zip(out_y1.get_mut(base..base + 8))
+                .into_iter()
+                .for_each(|(d0, d1)| {
+                    d0.copy_from_slice(&y0);
+                    d1.copy_from_slice(&y1);
+                });
+            base += 8;
+        }
+        while base < n {
+            let v0 = c0.get(base).copied().unwrap_or(0);
+            let v1 = c1.get(base).copied().unwrap_or(0);
+            let [r0, r1] = Self::threefry2x32(key, [v0, v1]);
+            out_y0.get_mut(base).into_iter().for_each(|d0| *d0 = r0);
+            out_y1.get_mut(base).into_iter().for_each(|d1| *d1 = r1);
+            base += 1;
+        }
+    }
+
+    /// Evaluates JAX's planar `iota` Threefry `2x32` stream directly into `out[0..output_elems]`
+    /// without allocating intermediate counter buffers (supporting both even `2 * M` and odd `2 * M - 1`
+    /// zero-padded JAX counter schedules).
+    ///
+    /// # Arguments
+    ///
+    /// * `key` - 2x32-bit key words `[k0, k1]`.
+    /// * `half_lanes` - Number of `(c0, c1)` counter pairs `M`.
+    /// * `output_elems` - Logical output element count `N` (`<= 2 * M`).
+    /// * `out` - Destination `u32` slice of length `>= output_elems`.
+    #[allow(clippy::cast_possible_truncation)]
+    pub fn eval_threefry2x32_iota_planar_u32(
+        key: [u32; 2],
+        half_lanes: usize,
+        output_elems: usize,
+        out: &mut [u32],
+    ) {
+        let mut base = 0_usize;
+        while base + 8 <= half_lanes {
+            let mut c0 = [0_u32; 8];
+            let mut c1 = [0_u32; 8];
+            for (lane, (s0, s1)) in c0.iter_mut().zip(c1.iter_mut()).enumerate() {
+                let idx0 = base + lane;
+                let idx1 = half_lanes + idx0;
+                *s0 = idx0 as u32;
+                *s1 = if idx1 < output_elems { idx1 as u32 } else { 0 };
+            }
+            let (y0, y1) = Self::threefry2x32_8lanes(key, c0, c1);
+            for (lane, &val0) in y0.iter().enumerate() {
+                let dst0 = base + lane;
+                if dst0 < output_elems {
+                    out.get_mut(dst0).into_iter().for_each(|slot| *slot = val0);
+                }
+            }
+            for (lane, &val1) in y1.iter().enumerate() {
+                let dst1 = half_lanes + base + lane;
+                if dst1 < output_elems {
+                    out.get_mut(dst1).into_iter().for_each(|slot| *slot = val1);
+                }
+            }
+            base += 8;
+        }
+        while base < half_lanes {
+            let idx1 = half_lanes + base;
+            let c1_word = if idx1 < output_elems { idx1 as u32 } else { 0 };
+            let [r0, r1] = Self::threefry2x32(key, [base as u32, c1_word]);
+            if base < output_elems {
+                out.get_mut(base).into_iter().for_each(|d0| *d0 = r0);
+            }
+            if idx1 < output_elems {
+                out.get_mut(idx1).into_iter().for_each(|d1| *d1 = r1);
+            }
+            base += 1;
+        }
+    }
+
+    /// Evaluates fused single-pass `jax.random.uniform` over `[u32; 8]` Threefry output lanes directly
+    /// into `out` (`f32`) with zero intermediate `Vec<u32>` allocations.
+    ///
+    /// # Arguments
+    ///
+    /// * `key` - 2x32-bit key words `[k0, k1]`.
+    /// * `half_lanes` - Number of `(c0, c1)` counter pairs `M`.
+    /// * `output_elems` - Logical output element count `N` (`<= 2 * M`).
+    /// * `mantissa_shift` - Logical right shift for IEEE-754 mantissa alignment (`9` for `f32`).
+    /// * `minval` - Inclusive lower bound (`f32`).
+    /// * `maxval` - Exclusive upper bound (`f32`).
+    /// * `out` - Destination `f32` slice of length `>= output_elems`.
+    #[allow(clippy::cast_possible_truncation)]
+    pub fn eval_threefry2x32_uniform_f32(
+        key: [u32; 2],
+        half_lanes: usize,
+        output_elems: usize,
+        mantissa_shift: u32,
+        minval: f32,
+        maxval: f32,
+        out: &mut [f32],
+    ) {
+        let span = maxval - minval;
+        let shift = mantissa_shift.min(31);
+        #[allow(clippy::suboptimal_flops)]
+        let to_uniform = |bits: u32| -> f32 {
+            let u01 = f32::from_bits((bits >> shift) | 0x3F80_0000) - 1.0_f32;
+            minval.max((u01 * span) + minval)
+        };
+        let mut base = 0_usize;
+        while base + 8 <= half_lanes {
+            let mut c0 = [0_u32; 8];
+            let mut c1 = [0_u32; 8];
+            for (lane, (s0, s1)) in c0.iter_mut().zip(c1.iter_mut()).enumerate() {
+                let idx0 = base + lane;
+                let idx1 = half_lanes + idx0;
+                *s0 = idx0 as u32;
+                *s1 = if idx1 < output_elems { idx1 as u32 } else { 0 };
+            }
+            let (y0, y1) = Self::threefry2x32_8lanes(key, c0, c1);
+            for (lane, (&w0, &w1)) in y0.iter().zip(y1.iter()).enumerate() {
+                let dst0 = base + lane;
+                if dst0 < output_elems {
+                    out.get_mut(dst0)
+                        .into_iter()
+                        .for_each(|slot0| *slot0 = to_uniform(w0));
+                }
+                let dst1 = half_lanes + dst0;
+                if dst1 < output_elems {
+                    out.get_mut(dst1)
+                        .into_iter()
+                        .for_each(|slot1| *slot1 = to_uniform(w1));
+                }
+            }
+            base += 8;
+        }
+        while base < half_lanes {
+            let idx1 = half_lanes + base;
+            let c1_word = if idx1 < output_elems { idx1 as u32 } else { 0 };
+            let [w0, w1] = Self::threefry2x32(key, [base as u32, c1_word]);
+            if base < output_elems {
+                out.get_mut(base)
+                    .into_iter()
+                    .for_each(|slot0| *slot0 = to_uniform(w0));
+            }
+            if idx1 < output_elems {
+                out.get_mut(idx1)
+                    .into_iter()
+                    .for_each(|slot1| *slot1 = to_uniform(w1));
+            }
+            base += 1;
+        }
+    }
+
+    /// Evaluates IEEE-754 single-precision inverse error function (`erf_inv`) using Mike Giles's
+    /// two-region rational minimax Chebyshev polynomial (matching XLA's `EmitErfInv32` to `<= 9e-6`).
+    ///
+    /// # Arguments
+    ///
+    /// * `x` - Input scalar in `(-1.0, 1.0)`.
+    #[must_use]
+    #[inline]
+    #[allow(clippy::cast_possible_truncation, clippy::float_cmp)]
+    pub fn eval_erf_inv_f32(x: f32) -> f32 {
+        let ax = f64::from(x.abs());
+        if ax >= 1.0 {
+            return if ax == 1.0 {
+                f32::INFINITY.copysign(x)
+            } else {
+                f32::NAN
+            };
+        }
+        let w = -((1.0 - ax) * (1.0 + ax)).ln();
+        let p = if w < 5.0 {
+            let t = w - 2.5;
+            let mut acc = 2.810_226_36e-08_f64;
+            acc = acc.mul_add(t, 3.432_739_39e-07);
+            acc = acc.mul_add(t, -3.523_387_7e-06);
+            acc = acc.mul_add(t, -4.391_506_54e-06);
+            acc = acc.mul_add(t, 0.000_218_580_87);
+            acc = acc.mul_add(t, -0.001_253_725_03);
+            acc = acc.mul_add(t, -0.004_177_681_64);
+            acc = acc.mul_add(t, 0.246_640_727);
+            acc.mul_add(t, 1.501_409_41)
+        } else {
+            let t = w.sqrt() - 3.0;
+            let mut acc = -0.000_200_214_257_f64;
+            acc = acc.mul_add(t, 0.000_100_950_558);
+            acc = acc.mul_add(t, 0.001_349_343_22);
+            acc = acc.mul_add(t, -0.003_673_428_44);
+            acc = acc.mul_add(t, 0.005_739_507_73);
+            acc = acc.mul_add(t, -0.007_622_461_3);
+            acc = acc.mul_add(t, 0.009_438_870_47);
+            acc = acc.mul_add(t, 1.001_674_06);
+            acc.mul_add(t, 2.832_976_82)
+        };
+        (p * f64::from(x)) as f32
+    }
+
+    /// Evaluates double-precision inverse error function (`erf_inv`) using Giles's rational seed
+    /// refined by two Halley-Newton steps (`x_next = y - (erf(y) - x) / ((2/sqrt(pi)) * exp(-y^2))`).
+    ///
+    /// # Arguments
+    ///
+    /// * `x` - Input scalar in `(-1.0, 1.0)`.
+    #[must_use]
+    #[inline]
+    #[allow(clippy::float_cmp)]
+    pub fn eval_erf_inv_f64(x: f64) -> f64 {
+        if x.is_nan() || x.abs() > 1.0 {
+            return f64::NAN;
+        }
+        if x.abs() == 1.0 {
+            return f64::INFINITY.copysign(x);
+        }
+        #[allow(clippy::cast_possible_truncation)]
+        let mut y = f64::from(Self::eval_erf_inv_f32(x as f32));
+        for _ in 0..2 {
+            let err = Self::eval_erf_f64(y) - x;
+            let deriv = std::f64::consts::FRAC_2_SQRT_PI * (-y * y).exp();
+            if deriv > 1e-300 {
+                let step = err / deriv;
+                y -= step / y.mul_add(step, 1.0);
+            }
+        }
+        y
+    }
+
+    /// Evaluates IEEE-754 double-precision Gauss error function `erf(x)` using Sun `fdlibm` /
+    /// Cody (1969) multi-interval Chebyshev rational minimax polynomials (`<= 1 ULP` error).
+    ///
+    /// # Arguments
+    ///
+    /// * `x` - Input floating-point value.
+    #[must_use]
+    #[inline]
+    pub fn eval_erf_f64(x: f64) -> f64 {
+        const ERX: f64 = 8.450_629_115_104_675e-1;
+        const PP0: f64 = 1.283_791_670_955_125_6e-1;
+        const PP1: f64 = -3.250_421_072_470_015e-1;
+        const PP2: f64 = -2.848_174_957_559_851e-2;
+        const PP3: f64 = -5.770_270_296_489_442e-3;
+        const PP4: f64 = -2.376_301_665_665_016_3e-5;
+        const QQ1: f64 = 3.979_172_239_591_553_5e-1;
+        const QQ2: f64 = 6.502_224_998_876_73e-2;
+        const QQ3: f64 = 5.081_306_281_875_766e-3;
+        const QQ4: f64 = 1.324_947_380_043_216_4e-4;
+        const QQ5: f64 = -3.960_228_278_775_368e-6;
+        if x.is_nan() {
+            return x;
+        }
+        let ax = x.abs();
+        if ax < 0.843_75 {
+            if ax < 3.725_290_298_461_914e-9 {
+                return x * std::f64::consts::FRAC_2_SQRT_PI;
+            }
+            let z = x * x;
+            let r = z.mul_add(z.mul_add(z.mul_add(z.mul_add(PP4, PP3), PP2), PP1), PP0);
+            let s = z.mul_add(
+                z.mul_add(z.mul_add(z.mul_add(z.mul_add(QQ5, QQ4), QQ3), QQ2), QQ1),
+                1.0,
+            );
+            return x.mul_add(r / s, x);
+        }
+        if ax < 1.25 {
+            let pq = Self::eval_erf_mid_rational(ax - 1.0);
+            let res = ERX + pq;
+            return if x.is_sign_negative() { -res } else { res };
+        }
+        if ax >= 6.0 {
+            return if x.is_sign_negative() { -1.0 } else { 1.0 };
+        }
+        let tail = Self::eval_erfc_pos_tail(ax);
+        if x.is_sign_negative() {
+            tail - 1.0
+        } else {
+            1.0 - tail
+        }
+    }
+
+    /// Evaluates IEEE-754 double-precision complementary error function `erfc(x)` using Cody (1969)
+    /// asymptotic rational tail polynomials, preserving full accuracy for `x > 4.0` without
+    /// `1.0 - erf(x)` catastrophic cancellation.
+    ///
+    /// # Arguments
+    ///
+    /// * `x` - Input floating-point value.
+    #[must_use]
+    #[inline]
+    pub fn eval_erfc_f64(x: f64) -> f64 {
+        const ERX: f64 = 8.450_629_115_104_675e-1;
+        if x.is_nan() {
+            return x;
+        }
+        let ax = x.abs();
+        if ax < 0.843_75 {
+            return 1.0 - Self::eval_erf_f64(x);
+        }
+        if ax < 1.25 {
+            let pq = Self::eval_erf_mid_rational(ax - 1.0);
+            return if x.is_sign_negative() {
+                1.0 + (ERX + pq)
+            } else {
+                (1.0 - ERX) - pq
+            };
+        }
+        if ax >= 28.0 {
+            return if x.is_sign_negative() { 2.0 } else { 0.0 };
+        }
+        let tail = Self::eval_erfc_pos_tail(ax);
+        if x.is_sign_negative() {
+            2.0 - tail
+        } else {
+            tail
+        }
+    }
+
+    /// Evaluates Cody's `[0.84375, 1.25)` rational approximation `P(|x| - 1) / Q(|x| - 1)`.
+    ///
+    /// # Arguments
+    ///
+    /// * `s` - Shifted argument `|x| - 1.0`.
+    #[inline]
+    fn eval_erf_mid_rational(s: f64) -> f64 {
+        let p = (-2.166_375_594_868_791e-3_f64)
+            .mul_add(s, 3.547_830_432_561_823_6e-2)
+            .mul_add(s, -1.108_946_942_823_966_8e-1)
+            .mul_add(s, 3.183_466_199_011_617_5e-1)
+            .mul_add(s, -3.722_078_760_357_013e-1)
+            .mul_add(s, 4.148_561_186_837_483_3e-1)
+            .mul_add(s, -2.362_118_560_752_659_4e-3);
+        let q = 1.198_449_984_679_910_7e-2_f64
+            .mul_add(s, 1.363_708_391_202_905e-2)
+            .mul_add(s, 1.261_712_198_087_616_4e-1)
+            .mul_add(s, 7.182_865_441_419_627e-2)
+            .mul_add(s, 5.403_979_177_021_71e-1)
+            .mul_add(s, 1.064_208_804_008_442_3e-1)
+            .mul_add(s, 1.0);
+        p / q
+    }
+
+    /// Evaluates Cody's positive asymptotic tail `erfc(ax)` for `ax >= 1.25` using exact exponent splitting.
+    ///
+    /// # Arguments
+    ///
+    /// * `ax` - Positive magnitude `|x| >= 1.25`.
+    #[inline]
+    fn eval_erfc_pos_tail(ax: f64) -> f64 {
+        let s = 1.0 / (ax * ax);
+        let ratio = if ax < 2.857_142_857_142_857 {
+            let r = (-9.814_329_344_169_145_f64)
+                .mul_add(s, -8.128_743_550_630_66e1)
+                .mul_add(s, -1.846_050_929_067_110_4e2)
+                .mul_add(s, -1.623_966_694_625_734_7e2)
+                .mul_add(s, -6.237_533_245_032_601e1)
+                .mul_add(s, -1.055_862_622_532_329_1e1)
+                .mul_add(s, -6.938_585_727_071_818e-1)
+                .mul_add(s, -9.864_944_034_847_148e-3);
+            let q = (-6.042_441_521_485_81e-2_f64)
+                .mul_add(s, 6.570_249_770_319_282)
+                .mul_add(s, 1.086_350_055_417_794_4e2)
+                .mul_add(s, 4.290_081_400_275_678_3e2)
+                .mul_add(s, 6.453_872_717_332_679e2)
+                .mul_add(s, 4.345_658_774_752_292e2)
+                .mul_add(s, 1.376_577_541_435_190_4e2)
+                .mul_add(s, 1.965_127_166_743_925_7e1)
+                .mul_add(s, 1.0);
+            r / q
+        } else {
+            let r = (-4.835_191_916_086_514e2_f64)
+                .mul_add(s, -1.025_095_131_611_077_2e3)
+                .mul_add(s, -6.375_664_433_683_896e2)
+                .mul_add(s, -1.606_363_848_558_219_2e2)
+                .mul_add(s, -1.775_795_491_775_475_2e1)
+                .mul_add(s, -7.992_832_376_805_23e-1)
+                .mul_add(s, -9.864_942_924_700_1e-3);
+            let q = (-2.244_095_244_658_582e1_f64)
+                .mul_add(s, 4.745_285_412_069_553_7e2)
+                .mul_add(s, 2.553_050_406_433_164_4e3)
+                .mul_add(s, 3.199_858_219_508_595_5e3)
+                .mul_add(s, 1.536_729_586_084_437e3)
+                .mul_add(s, 3.257_925_129_965_739e2)
+                .mul_add(s, 3.033_806_074_348_246e1)
+                .mul_add(s, 1.0);
+            r / q
+        };
+        #[allow(clippy::cast_possible_truncation)]
+        let z = f64::from(ax as f32);
+        ((-z).mul_add(z, -0.5625)).exp() * ((z - ax).mul_add(z + ax, ratio)).exp() / ax
+    }
+
+    /// Evaluates IEEE-754 double-precision `asinh(x)` without cancellation near `0` or overflow for large `|x|`.
+    ///
+    /// # Arguments
+    ///
+    /// * `x` - Input floating-point value.
+    #[must_use]
+    #[inline]
+    pub fn eval_asinh_f64(x: f64) -> f64 {
+        if x.is_nan() || x.is_infinite() {
+            return x;
+        }
+        let ax = x.abs();
+        let mag = if ax > 1.0e150 {
+            ax.ln() + std::f64::consts::LN_2
+        } else {
+            let ax2 = ax * ax;
+            (ax + ax2 / (1.0 + (1.0 + ax2).sqrt())).ln_1p()
+        };
+        mag.copysign(x)
+    }
+
+    /// Evaluates IEEE-754 double-precision `acosh(x)` without `x^2 - 1` cancellation near `x = 1.0`.
+    ///
+    /// # Arguments
+    ///
+    /// * `x` - Input floating-point value (`>= 1.0` for real results).
+    #[must_use]
+    #[inline]
+    pub fn eval_acosh_f64(x: f64) -> f64 {
+        if x.is_nan() || x < 1.0 {
+            return f64::NAN;
+        }
+        if x > 1.0e150 {
+            return x.ln() + std::f64::consts::LN_2;
+        }
+        let t = x - 1.0;
+        (t + (t * (x + 1.0)).sqrt()).ln_1p()
+    }
+
+    /// Evaluates IEEE-754 double-precision `atanh(x)` without cancellation near `0` or premature clamping near `±1`.
+    ///
+    /// # Arguments
+    ///
+    /// * `x` - Input floating-point value in `[-1.0, 1.0]`.
+    #[must_use]
+    #[inline]
+    #[allow(clippy::float_cmp)]
+    pub fn eval_atanh_f64(x: f64) -> f64 {
+        let ax = x.abs();
+        if x.is_nan() || ax > 1.0 {
+            return f64::NAN;
+        }
+        if ax == 1.0 {
+            return f64::INFINITY.copysign(x);
+        }
+        (0.5 * ((2.0 * ax) / (1.0 - ax)).ln_1p()).copysign(x)
+    }
+
+    /// Evaluates vectorized `Erf`, `Erfc`, `ErfInv`, `Sinh`, `Cosh`, `Asinh`, `Acosh`, or `Atanh`
+    /// directly across an `f32` slice `src` into `dst`.
+    ///
+    /// # Arguments
+    ///
+    /// * `opcode` - Target CHLO/EUP [`TpuOpCode`].
+    /// * `src` - Input `f32` slice.
+    /// * `dst` - Output `f32` vector cleared and populated with `src.len()` results.
+    #[allow(clippy::cast_possible_truncation)]
+    pub fn eval_chlo_eup_slice_f32(opcode: TpuOpCode, src: &[f32], dst: &mut Vec<f32>) {
+        dst.clear();
+        dst.reserve(src.len());
+        match opcode {
+            TpuOpCode::Erf => {
+                dst.extend(src.iter().map(|&v| Self::eval_erf_f64(f64::from(v)) as f32));
+            }
+            TpuOpCode::Erfc => {
+                dst.extend(
+                    src.iter()
+                        .map(|&v| Self::eval_erfc_f64(f64::from(v)) as f32),
+                );
+            }
+            TpuOpCode::ErfInv => {
+                dst.extend(src.iter().copied().map(Self::eval_erf_inv_f32));
+            }
+            TpuOpCode::Sinh => {
+                dst.extend(src.iter().map(|&v| f64::from(v).sinh() as f32));
+            }
+            TpuOpCode::Cosh => {
+                dst.extend(src.iter().map(|&v| f64::from(v).cosh() as f32));
+            }
+            TpuOpCode::Asinh => {
+                dst.extend(
+                    src.iter()
+                        .map(|&v| Self::eval_asinh_f64(f64::from(v)) as f32),
+                );
+            }
+            TpuOpCode::Acosh => {
+                dst.extend(
+                    src.iter()
+                        .map(|&v| Self::eval_acosh_f64(f64::from(v)) as f32),
+                );
+            }
+            _ => {
+                dst.extend(
+                    src.iter()
+                        .map(|&v| Self::eval_atanh_f64(f64::from(v)) as f32),
+                );
+            }
+        }
+    }
+
+    /// Evaluates vectorized `Erf`, `Erfc`, `ErfInv`, `Sinh`, `Cosh`, `Asinh`, `Acosh`, or `Atanh`
+    /// directly across an `f64` slice `src` into `dst`.
+    ///
+    /// # Arguments
+    ///
+    /// * `opcode` - Target CHLO/EUP [`TpuOpCode`].
+    /// * `src` - Input `f64` slice.
+    /// * `dst` - Output `f64` vector cleared and populated with `src.len()` results.
+    pub fn eval_chlo_eup_slice_f64(opcode: TpuOpCode, src: &[f64], dst: &mut Vec<f64>) {
+        dst.clear();
+        dst.reserve(src.len());
+        match opcode {
+            TpuOpCode::Erf => dst.extend(src.iter().copied().map(Self::eval_erf_f64)),
+            TpuOpCode::Erfc => dst.extend(src.iter().copied().map(Self::eval_erfc_f64)),
+            TpuOpCode::ErfInv => dst.extend(src.iter().copied().map(Self::eval_erf_inv_f64)),
+            TpuOpCode::Sinh => dst.extend(src.iter().copied().map(f64::sinh)),
+            TpuOpCode::Cosh => dst.extend(src.iter().copied().map(f64::cosh)),
+            TpuOpCode::Asinh => dst.extend(src.iter().copied().map(Self::eval_asinh_f64)),
+            TpuOpCode::Acosh => dst.extend(src.iter().copied().map(Self::eval_acosh_f64)),
+            _ => dst.extend(src.iter().copied().map(Self::eval_atanh_f64)),
+        }
+    }
+
+    /// Evaluates fused single-pass `jax.random.normal` over `[u32; 8]` Threefry output lanes directly
+    /// into `out` (`f32`) using Giles's IEEE-754 `erf_inv` * `SQRT_2`.
+    ///
+    /// # Arguments
+    ///
+    /// * `key` - 2x32-bit key words `[k0, k1]`.
+    /// * `half_lanes` - Number of `(c0, c1)` counter pairs `M`.
+    /// * `output_elems` - Logical output element count `N` (`<= 2 * M`).
+    /// * `out` - Destination `f32` slice of length `>= output_elems`.
+    #[allow(clippy::cast_possible_truncation, clippy::suboptimal_flops)]
+    pub fn eval_threefry2x32_normal_f32(
+        key: [u32; 2],
+        half_lanes: usize,
+        output_elems: usize,
+        out: &mut [f32],
+    ) {
+        let minval = f32::from_bits(0xBF7F_FFFF);
+        let span = 1.0_f32 - minval;
+        let to_normal = |bits: u32| -> f32 {
+            let u01 = f32::from_bits((bits >> 9) | 0x3F80_0000) - 1.0_f32;
+            let u = minval.max((u01 * span) + minval);
+            Self::eval_erf_inv_f32(u) * std::f32::consts::SQRT_2
+        };
+        let mut base = 0_usize;
+        while base + 8 <= half_lanes {
+            let mut c0 = [0_u32; 8];
+            let mut c1 = [0_u32; 8];
+            for (lane, (s0, s1)) in c0.iter_mut().zip(c1.iter_mut()).enumerate() {
+                let idx0 = base + lane;
+                let idx1 = half_lanes + idx0;
+                *s0 = idx0 as u32;
+                *s1 = if idx1 < output_elems { idx1 as u32 } else { 0 };
+            }
+            let (y0, y1) = Self::threefry2x32_8lanes(key, c0, c1);
+            for (lane, (&w0, &w1)) in y0.iter().zip(y1.iter()).enumerate() {
+                let dst0 = base + lane;
+                if dst0 < output_elems {
+                    out.get_mut(dst0)
+                        .into_iter()
+                        .for_each(|slot0| *slot0 = to_normal(w0));
+                }
+                let dst1 = half_lanes + dst0;
+                if dst1 < output_elems {
+                    out.get_mut(dst1)
+                        .into_iter()
+                        .for_each(|slot1| *slot1 = to_normal(w1));
+                }
+            }
+            base += 8;
+        }
+        while base < half_lanes {
+            let idx1 = half_lanes + base;
+            let c1_word = if idx1 < output_elems { idx1 as u32 } else { 0 };
+            let [w0, w1] = Self::threefry2x32(key, [base as u32, c1_word]);
+            if base < output_elems {
+                out.get_mut(base)
+                    .into_iter()
+                    .for_each(|slot0| *slot0 = to_normal(w0));
+            }
+            if idx1 < output_elems {
+                out.get_mut(idx1)
+                    .into_iter()
+                    .for_each(|slot1| *slot1 = to_normal(w1));
+            }
+            base += 1;
+        }
+    }
+
+    /// Evaluates fused single-pass `jax.random.randint` over `[u32; 8]` dual Threefry streams
+    /// directly into `out` (`i32`), matching JAX's 2-way key split and `2^32 % span` 64-bit
+    /// modular range reduction with `0.00e+00` `Max |Δ|`.
+    ///
+    /// # Arguments
+    ///
+    /// * `key` - Root 2x32-bit key words `[k0, k1]`.
+    /// * `half_lanes` - Number of `(c0, c1)` counter pairs `M` per stream.
+    /// * `output_elems` - Logical output element count `N` (`<= 2 * M`).
+    /// * `minval` - Inclusive lower bound (`i32`).
+    /// * `maxval` - Exclusive upper bound (`i32`).
+    /// * `out` - Destination `i32` slice of length `>= output_elems`.
+    #[allow(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        clippy::cast_possible_wrap
+    )]
+    pub fn eval_threefry2x32_randint_i32(
+        key: [u32; 2],
+        half_lanes: usize,
+        output_elems: usize,
+        minval: i32,
+        maxval: i32,
+        out: &mut [i32],
+    ) {
+        // 2-way planar `_threefry_split(key, 2)`: c0=[0,1], c1=[2,3] -> key_hi=[y0_0, y0_1], key_lo=[y1_0, y1_1].
+        let [y0_0, y1_0] = Self::threefry2x32(key, [0, 2]);
+        let [y0_1, y1_1] = Self::threefry2x32(key, [1, 3]);
+        let key_hi = [y0_0, y0_1];
+        let key_lo = [y1_0, y1_1];
+
+        let span: u32 = if maxval <= minval {
+            1
+        } else {
+            (i64::from(maxval) - i64::from(minval)) as u32
+        };
+        let rem16 = 65_536_u32 % span;
+        let mult32 = rem16.wrapping_mul(rem16) % span;
+        let reduce_pair = |hi_w: u32, lo_w: u32| -> i32 {
+            let term_hi = (hi_w % span).wrapping_mul(mult32);
+            let term_lo = lo_w % span;
+            let offset = term_hi.wrapping_add(term_lo) % span;
+            minval.wrapping_add(offset as i32)
+        };
+
+        let mut base = 0_usize;
+        while base + 8 <= half_lanes {
+            let mut c0 = [0_u32; 8];
+            let mut c1 = [0_u32; 8];
+            for (lane, (s0, s1)) in c0.iter_mut().zip(c1.iter_mut()).enumerate() {
+                let idx0 = base + lane;
+                let idx1 = half_lanes + idx0;
+                *s0 = idx0 as u32;
+                *s1 = if idx1 < output_elems { idx1 as u32 } else { 0 };
+            }
+            let (hi0, hi1) = Self::threefry2x32_8lanes(key_hi, c0, c1);
+            let (lo0, lo1) = Self::threefry2x32_8lanes(key_lo, c0, c1);
+            for (lane, ((&hw0, &lw0), (&hw1, &lw1))) in hi0
+                .iter()
+                .zip(lo0.iter())
+                .zip(hi1.iter().zip(lo1.iter()))
+                .enumerate()
+            {
+                let dst0 = base + lane;
+                if dst0 < output_elems {
+                    out.get_mut(dst0)
+                        .into_iter()
+                        .for_each(|slot0| *slot0 = reduce_pair(hw0, lw0));
+                }
+                let dst1 = half_lanes + dst0;
+                if dst1 < output_elems {
+                    out.get_mut(dst1)
+                        .into_iter()
+                        .for_each(|slot1| *slot1 = reduce_pair(hw1, lw1));
+                }
+            }
+            base += 8;
+        }
+        while base < half_lanes {
+            let idx1 = half_lanes + base;
+            let c1_word = if idx1 < output_elems { idx1 as u32 } else { 0 };
+            let [hw0, hw1] = Self::threefry2x32(key_hi, [base as u32, c1_word]);
+            let [lw0, lw1] = Self::threefry2x32(key_lo, [base as u32, c1_word]);
+            if base < output_elems {
+                out.get_mut(base)
+                    .into_iter()
+                    .for_each(|slot0| *slot0 = reduce_pair(hw0, lw0));
+            }
+            if idx1 < output_elems {
+                out.get_mut(idx1)
+                    .into_iter()
+                    .for_each(|slot1| *slot1 = reduce_pair(hw1, lw1));
+            }
+            base += 1;
+        }
+    }
+
+    /// Decodes a `[u32; 2]` PRNG key from raw operand byte slices according to `key_mode`.
+    ///
+    /// # Arguments
+    ///
+    /// * `key_mode` - [`crate::compiler::PrngKeyInputMode`] specifying operand layout.
+    /// * `operands` - Slice of input operand byte buffers.
+    #[must_use]
+    #[allow(clippy::cast_possible_truncation)]
+    pub fn decode_prng_key_bytes(
+        key_mode: crate::compiler::PrngKeyInputMode,
+        operands: &[&[u8]],
+    ) -> [u32; 2] {
+        let read_u32 = |buf: &[u8], word_off: usize| -> u32 {
+            let start = word_off * 4;
+            buf.get(start..start + 4)
+                .and_then(|s| <[u8; 4]>::try_from(s).ok())
+                .map_or(0, u32::from_le_bytes)
+        };
+        let b0 = operands.first().copied().unwrap_or(&[]);
+        match key_mode {
+            crate::compiler::PrngKeyInputMode::ScalarSeed => {
+                if b0.len() >= 8 {
+                    let raw64 = b0
+                        .get(0..8)
+                        .and_then(|s| <[u8; 8]>::try_from(s).ok())
+                        .map_or(0_u64, u64::from_le_bytes);
+                    [(raw64 >> 32) as u32, raw64 as u32]
+                } else {
+                    [0_u32, read_u32(b0, 0)]
+                }
+            }
+            crate::compiler::PrngKeyInputMode::PackedKey2xU32 => [read_u32(b0, 0), read_u32(b0, 1)],
+            crate::compiler::PrngKeyInputMode::SplitKeyWords => {
+                let b1 = operands.get(1).copied().unwrap_or(&[]);
+                [read_u32(b0, 0), read_u32(b1, 0)]
+            }
+        }
+    }
+
+    /// Evaluates a [`crate::compiler::FusedElementwiseDag`] across `0..dag.output_elems` in
+    /// [`FUSED_DAG_STRIP_ELEMS`] (`4096`-element) L1-cache strip-mined chunks using pre-allocated
+    /// `scratch_regs` with zero intermediate heap allocations.
+    ///
+    /// # Arguments
+    ///
+    /// * `dag` - Compiled [`crate::compiler::FusedElementwiseDag`] micro-instruction schedule.
+    /// * `ext_inputs` - External input slice views corresponding to `ExternalInput(0..N)`.
+    /// * `scratch_regs` - Reusable `f32` scratch buffer resized to `num_local_regs * strip_cap`.
+    /// * `out` - Destination `f32` slice of length `dag.output_elems`.
+    #[allow(clippy::too_many_lines, clippy::cast_possible_truncation)]
+    pub fn eval_fused_elementwise_dag_f32(
+        dag: &crate::compiler::FusedElementwiseDag,
+        ext_inputs: &[FusedExtInputView<'_>],
+        scratch_regs: &mut Vec<f32>,
+        out: &mut [f32],
+    ) {
+        use crate::compiler::{FusedOperandSource, TpuOpCode};
+        let total = dag.output_elems.min(out.len());
+        if total == 0 || dag.ops.is_empty() {
+            return;
+        }
+        let strip_cap = total.min(FUSED_DAG_STRIP_ELEMS);
+        let num_regs = usize::from(dag.num_local_regs.max(1));
+        let needed_scratch = num_regs.saturating_mul(strip_cap);
+        if scratch_regs.len() < needed_scratch {
+            scratch_regs.resize(needed_scratch, 0.0_f32);
+        }
+
+        let read_src =
+            |src: FusedOperandSource, regs: &[f32], chunk_start: usize, lane: usize| -> f32 {
+                match src {
+                    FusedOperandSource::InlineConstF32(bits) => f32::from_bits(bits),
+                    FusedOperandSource::LocalReg(r) => regs
+                        .get(usize::from(r) * strip_cap + lane)
+                        .copied()
+                        .unwrap_or(0.0_f32),
+                    FusedOperandSource::ExternalInput(ext_i) => {
+                        let idx = usize::from(ext_i);
+                        let stride = dag.external_strides.get(idx).copied().unwrap_or_else(|| {
+                            crate::compiler::FusedExternalInputStride::contiguous(total)
+                        });
+                        ext_inputs.get(idx).map_or(0.0_f32, |view| {
+                            view.read_strided(chunk_start + lane, stride)
+                        })
+                    }
+                }
+            };
+
+        let mut chunk_start = 0_usize;
+        while chunk_start < total {
+            let len = (total - chunk_start).min(strip_cap);
+            for micro in &dag.ops {
+                let dst_base = usize::from(micro.dst_reg) * strip_cap;
+                // Fast contiguous vector binary path when both inputs are LocalReg or contiguous F32 ExternalInput or InlineConst.
+                for lane in 0..len {
+                    let a = read_src(micro.src0, scratch_regs, chunk_start, lane);
+                    let val = match micro.opcode {
+                        TpuOpCode::AddF32 => {
+                            a + read_src(micro.src1, scratch_regs, chunk_start, lane)
+                        }
+                        TpuOpCode::SubF32 => {
+                            a - read_src(micro.src1, scratch_regs, chunk_start, lane)
+                        }
+                        TpuOpCode::MulF32 => {
+                            a * read_src(micro.src1, scratch_regs, chunk_start, lane)
+                        }
+                        TpuOpCode::DivF32 => {
+                            a / read_src(micro.src1, scratch_regs, chunk_start, lane)
+                        }
+                        TpuOpCode::MaxF32 => {
+                            a.max(read_src(micro.src1, scratch_regs, chunk_start, lane))
+                        }
+                        TpuOpCode::MinF32 => {
+                            a.min(read_src(micro.src1, scratch_regs, chunk_start, lane))
+                        }
+                        TpuOpCode::Pow => {
+                            a.powf(read_src(micro.src1, scratch_regs, chunk_start, lane))
+                        }
+                        TpuOpCode::Atan2 => {
+                            a.atan2(read_src(micro.src1, scratch_regs, chunk_start, lane))
+                        }
+                        TpuOpCode::CompareEq | TpuOpCode::CompareLt | TpuOpCode::CompareGt => {
+                            let b = read_src(micro.src1, scratch_regs, chunk_start, lane);
+                            crate::compiler::middle_end::eval_fused_cmp_f32(micro.cmp_dir, a, b)
+                        }
+                        TpuOpCode::Select => {
+                            let b = read_src(micro.src1, scratch_regs, chunk_start, lane);
+                            let c = read_src(micro.src2, scratch_regs, chunk_start, lane);
+                            if a == 0.0 { c } else { b }
+                        }
+                        TpuOpCode::Clamp => {
+                            let b = read_src(micro.src1, scratch_regs, chunk_start, lane);
+                            let c = read_src(micro.src2, scratch_regs, chunk_start, lane);
+                            let lo = a.min(c);
+                            let hi = a.max(c);
+                            b.max(lo).min(hi)
+                        }
+                        TpuOpCode::NegF32 => -a,
+                        TpuOpCode::Abs => a.abs(),
+                        TpuOpCode::Floor => a.floor(),
+                        TpuOpCode::Ceil => a.ceil(),
+                        TpuOpCode::RoundNearestEven => a.round_ties_even(),
+                        TpuOpCode::RoundNearestAfz => a.round(),
+                        TpuOpCode::Sign => {
+                            if a.is_nan() {
+                                a
+                            } else if a > 0.0 {
+                                1.0
+                            } else if a < 0.0 {
+                                -1.0
+                            } else {
+                                0.0
+                            }
+                        }
+                        TpuOpCode::Sqrt => a.max(0.0).sqrt(),
+                        TpuOpCode::Rsqrt => 1.0 / a.max(1e-12).sqrt(),
+                        TpuOpCode::Cbrt => a.cbrt(),
+                        TpuOpCode::ExpF32 => a.exp(),
+                        TpuOpCode::Expm1 => a.exp_m1(),
+                        TpuOpCode::Log => a.max(1e-12).ln(),
+                        TpuOpCode::Log1p => a.max(-0.999_999).ln_1p(),
+                        TpuOpCode::TanhF32 => a.tanh(),
+                        TpuOpCode::Logistic => 1.0 / (1.0 + (-a).exp()),
+                        TpuOpCode::Sine => a.sin(),
+                        TpuOpCode::Cosine => a.cos(),
+                        TpuOpCode::Tan => a.tan(),
+                        TpuOpCode::Asin => a.clamp(-1.0, 1.0).asin(),
+                        TpuOpCode::Acos => a.clamp(-1.0, 1.0).acos(),
+                        TpuOpCode::Atan => a.atan(),
+                        TpuOpCode::Erf => Self::eval_erf_f64(f64::from(a)) as f32,
+                        TpuOpCode::Erfc => Self::eval_erfc_f64(f64::from(a)) as f32,
+                        TpuOpCode::ErfInv => Self::eval_erf_inv_f32(a),
+                        TpuOpCode::Sinh => (f64::from(a).sinh()) as f32,
+                        TpuOpCode::Cosh => (f64::from(a).cosh()) as f32,
+                        TpuOpCode::Asinh => Self::eval_asinh_f64(f64::from(a)) as f32,
+                        TpuOpCode::Acosh => Self::eval_acosh_f64(f64::from(a)) as f32,
+                        TpuOpCode::Atanh => Self::eval_atanh_f64(f64::from(a)) as f32,
+                        _ => a,
+                    };
+                    scratch_regs
+                        .get_mut(dst_base + lane)
+                        .into_iter()
+                        .for_each(|slot| *slot = val);
+                }
+            }
+            let out_base = usize::from(dag.output_reg) * strip_cap;
+            scratch_regs
+                .get(out_base..out_base + len)
+                .zip(out.get_mut(chunk_start..chunk_start + len))
+                .into_iter()
+                .for_each(|(src_strip, dst_strip)| dst_strip.copy_from_slice(src_strip));
+            chunk_start += len;
+        }
+    }
+
+    /// Evaluates a fused [`TpuOpCode::Threefry2x32Fused`] instruction bundle into raw little-endian bytes.
+    ///
+    /// # Arguments
+    ///
+    /// * `bundle` - Fused [`crate::compiler::TpuInstructionBundle`].
+    /// * `operands` - Slice of operand byte slices.
+    #[must_use]
+    #[allow(
+        clippy::too_many_lines,
+        clippy::cast_precision_loss,
+        clippy::suboptimal_flops
+    )]
+    pub fn eval_threefry2x32_fused_bundle(
+        bundle: &crate::compiler::TpuInstructionBundle,
+        operands: &[&[u8]],
+    ) -> Vec<u8> {
+        use crate::compiler::{PrngKeyInputMode, RngDistributionFusionAttr};
+        let fallback_elems = bundle
+            .attrs
+            .output_shape
+            .as_ref()
+            .map_or(4, |s| s.element_count().max(1));
+        let default_attr = RngDistributionFusionAttr::RawBits {
+            key_mode: if operands.len() >= 2 {
+                PrngKeyInputMode::SplitKeyWords
+            } else {
+                PrngKeyInputMode::ScalarSeed
+            },
+            half_lanes: fallback_elems.div_ceil(2),
+            output_elems: fallback_elems,
+            iota_counters: true,
+        };
+        let attr = bundle.attrs.prng_fusion.as_ref().unwrap_or(&default_attr);
+
+        match attr {
+            RngDistributionFusionAttr::RawBits {
+                key_mode,
+                half_lanes,
+                output_elems,
+                iota_counters,
+            } => {
+                let key = Self::decode_prng_key_bytes(*key_mode, operands);
+                let mut words = vec![0_u32; (*output_elems).max(*half_lanes * 2)];
+                if *iota_counters {
+                    Self::eval_threefry2x32_iota_planar_u32(
+                        key,
+                        *half_lanes,
+                        *output_elems,
+                        &mut words,
+                    );
+                } else {
+                    let c_idx = key_mode.key_operand_count();
+                    let c0: Vec<u32> = operands
+                        .get(c_idx)
+                        .copied()
+                        .unwrap_or(&[])
+                        .chunks_exact(4)
+                        .map(|c| u32::from_le_bytes(<[u8; 4]>::try_from(c).unwrap_or([0; 4])))
+                        .collect();
+                    let c1: Vec<u32> = operands
+                        .get(c_idx + 1)
+                        .copied()
+                        .unwrap_or(&[])
+                        .chunks_exact(4)
+                        .map(|c| u32::from_le_bytes(<[u8; 4]>::try_from(c).unwrap_or([0; 4])))
+                        .collect();
+                    let m = (*half_lanes).min(c0.len()).min(c1.len());
+                    let (y0_dst, y1_dst) = words.split_at_mut(m);
+                    Self::eval_threefry2x32_lanes_u32(key, &c0, &c1, y0_dst, y1_dst);
+                }
+                words.truncate(*output_elems);
+                bytemuck::cast_slice(&words).to_vec()
+            }
+            RngDistributionFusionAttr::KeySplit {
+                key_mode,
+                num_keys,
+                convert_to_f32,
+            } => {
+                let key = Self::decode_prng_key_bytes(*key_mode, operands);
+                let total = num_keys.saturating_mul(2);
+                let mut words = vec![0_u32; total];
+                Self::eval_threefry2x32_iota_planar_u32(key, *num_keys, total, &mut words);
+                if *convert_to_f32 {
+                    let floats: Vec<f32> = words.into_iter().map(|w| w as f32).collect();
+                    bytemuck::cast_slice(&floats).to_vec()
+                } else {
+                    bytemuck::cast_slice(&words).to_vec()
+                }
+            }
+            RngDistributionFusionAttr::UniformF32 {
+                key_mode,
+                half_lanes,
+                output_elems,
+                iota_counters,
+                mantissa_shift,
+                const_minval_bits,
+                const_maxval_bits,
+            } => {
+                let key = Self::decode_prng_key_bytes(*key_mode, operands);
+                let mut idx = key_mode.key_operand_count();
+                let mut explicit_counters: Option<(Vec<u32>, Vec<u32>)> = None;
+                if !*iota_counters {
+                    let c0: Vec<u32> = operands
+                        .get(idx)
+                        .copied()
+                        .unwrap_or(&[])
+                        .chunks_exact(4)
+                        .map(|c| u32::from_le_bytes(<[u8; 4]>::try_from(c).unwrap_or([0; 4])))
+                        .collect();
+                    let c1: Vec<u32> = operands
+                        .get(idx + 1)
+                        .copied()
+                        .unwrap_or(&[])
+                        .chunks_exact(4)
+                        .map(|c| u32::from_le_bytes(<[u8; 4]>::try_from(c).unwrap_or([0; 4])))
+                        .collect();
+                    explicit_counters = Some((c0, c1));
+                    idx += 2;
+                }
+                let minval = const_minval_bits.map_or_else(
+                    || {
+                        operands
+                            .get(idx)
+                            .and_then(|b| b.get(0..4))
+                            .and_then(|s| <[u8; 4]>::try_from(s).ok())
+                            .map_or(0.0_f32, f32::from_le_bytes)
+                    },
+                    f32::from_bits,
+                );
+                let maxval = const_maxval_bits.map_or_else(
+                    || {
+                        operands
+                            .get(idx + 1)
+                            .and_then(|b| b.get(0..4))
+                            .and_then(|s| <[u8; 4]>::try_from(s).ok())
+                            .map_or(1.0_f32, f32::from_le_bytes)
+                    },
+                    f32::from_bits,
+                );
+                let mut out = vec![0.0_f32; *output_elems];
+                if let Some((c0, c1)) = explicit_counters {
+                    let m = (*half_lanes).min(c0.len()).min(c1.len());
+                    let mut raw = vec![0_u32; m * 2];
+                    let (y0_dst, y1_dst) = raw.split_at_mut(m);
+                    Self::eval_threefry2x32_lanes_u32(key, &c0, &c1, y0_dst, y1_dst);
+                    let span = maxval - minval;
+                    let shift = (*mantissa_shift).min(31);
+                    for (dst, &bits) in out.iter_mut().zip(raw.iter()) {
+                        let u01 = f32::from_bits((bits >> shift) | 0x3F80_0000) - 1.0_f32;
+                        *dst = minval.max((u01 * span) + minval);
+                    }
+                } else {
+                    Self::eval_threefry2x32_uniform_f32(
+                        key,
+                        *half_lanes,
+                        *output_elems,
+                        *mantissa_shift,
+                        minval,
+                        maxval,
+                        &mut out,
+                    );
+                }
+                bytemuck::cast_slice(&out).to_vec()
+            }
+            RngDistributionFusionAttr::NormalF32 {
+                key_mode,
+                half_lanes,
+                output_elems,
+                iota_counters,
+            } => {
+                let key = Self::decode_prng_key_bytes(*key_mode, operands);
+                let mut out = vec![0.0_f32; *output_elems];
+                if *iota_counters {
+                    Self::eval_threefry2x32_normal_f32(key, *half_lanes, *output_elems, &mut out);
+                } else {
+                    let c_idx = key_mode.key_operand_count();
+                    let c0: Vec<u32> = operands
+                        .get(c_idx)
+                        .copied()
+                        .unwrap_or(&[])
+                        .chunks_exact(4)
+                        .map(|c| u32::from_le_bytes(<[u8; 4]>::try_from(c).unwrap_or([0; 4])))
+                        .collect();
+                    let c1: Vec<u32> = operands
+                        .get(c_idx + 1)
+                        .copied()
+                        .unwrap_or(&[])
+                        .chunks_exact(4)
+                        .map(|c| u32::from_le_bytes(<[u8; 4]>::try_from(c).unwrap_or([0; 4])))
+                        .collect();
+                    let m = (*half_lanes).min(c0.len()).min(c1.len());
+                    let mut raw = vec![0_u32; m * 2];
+                    let (y0_dst, y1_dst) = raw.split_at_mut(m);
+                    Self::eval_threefry2x32_lanes_u32(key, &c0, &c1, y0_dst, y1_dst);
+                    let minval = f32::from_bits(0xBF7F_FFFF);
+                    let span = 1.0_f32 - minval;
+                    for (dst, &bits) in out.iter_mut().zip(raw.iter()) {
+                        let u01 = f32::from_bits((bits >> 9) | 0x3F80_0000) - 1.0_f32;
+                        let u = minval.max((u01 * span) + minval);
+                        *dst = Self::eval_erf_inv_f32(u) * std::f32::consts::SQRT_2;
+                    }
+                }
+                bytemuck::cast_slice(&out).to_vec()
+            }
+            RngDistributionFusionAttr::RandIntI32 {
+                key_mode,
+                half_lanes,
+                output_elems,
+                const_minval,
+                const_maxval,
+            } => {
+                let key = Self::decode_prng_key_bytes(*key_mode, operands);
+                let idx = key_mode.key_operand_count();
+                let minval = const_minval.unwrap_or_else(|| {
+                    operands
+                        .get(idx)
+                        .and_then(|b| b.get(0..4))
+                        .and_then(|s| <[u8; 4]>::try_from(s).ok())
+                        .map_or(0_i32, i32::from_le_bytes)
+                });
+                let maxval = const_maxval.unwrap_or_else(|| {
+                    operands
+                        .get(idx + 1)
+                        .and_then(|b| b.get(0..4))
+                        .and_then(|s| <[u8; 4]>::try_from(s).ok())
+                        .map_or(1_i32, i32::from_le_bytes)
+                });
+                let mut out = vec![0_i32; *output_elems];
+                Self::eval_threefry2x32_randint_i32(
+                    key,
+                    *half_lanes,
+                    *output_elems,
+                    minval,
+                    maxval,
+                    &mut out,
+                );
+                bytemuck::cast_slice(&out).to_vec()
+            }
+            RngDistributionFusionAttr::Philox4x32 {
+                key_mode,
+                output_elems,
+            } => {
+                let key = Self::decode_prng_key_bytes(*key_mode, operands);
+                let mut words = Vec::with_capacity((*output_elems).saturating_add(4));
+                let blocks = output_elems.div_ceil(4);
+                for blk in 0..blocks {
+                    #[allow(clippy::cast_possible_truncation)]
+                    let quad = Self::philox4x32_10(key, [blk as u32, 0, 0, 0]);
+                    words.extend_from_slice(&quad);
+                }
+                words.truncate(*output_elems);
+                bytemuck::cast_slice(&words).to_vec()
+            }
+        }
     }
 
     /// Evaluates `BatchNormInference`, `BatchNormTraining`, or `BatchNormGrad` across `[ operand, scale, offset ]`.
@@ -861,35 +2665,17 @@ impl SimulatedTpuHal {
             TpuOpCode::ExpF32 => vals.iter().map(|&v| v.exp()).collect(),
             TpuOpCode::Expm1 => vals.iter().map(|&v| v.exp_m1()).collect(),
             TpuOpCode::TanhF32 => vals.iter().map(|&v| v.tanh()).collect(),
-            TpuOpCode::Acosh => vals.iter().map(|&v| v.max(1.0).acosh()).collect(),
-            TpuOpCode::Asinh => vals.iter().map(|&v| v.asinh()).collect(),
-            TpuOpCode::Atanh => vals
-                .iter()
-                .map(|&v| v.clamp(-0.999_999, 0.999_999).atanh())
-                .collect(),
+            TpuOpCode::Acosh => vals.iter().copied().map(Self::eval_acosh_f64).collect(),
+            TpuOpCode::Asinh => vals.iter().copied().map(Self::eval_asinh_f64).collect(),
+            TpuOpCode::Atanh => vals.iter().copied().map(Self::eval_atanh_f64).collect(),
             TpuOpCode::Sinh => vals.iter().map(|&v| v.sinh()).collect(),
             TpuOpCode::Cosh => vals.iter().map(|&v| v.cosh()).collect(),
             TpuOpCode::Acos => vals.iter().map(|&v| v.clamp(-1.0, 1.0).acos()).collect(),
             TpuOpCode::Asin => vals.iter().map(|&v| v.clamp(-1.0, 1.0).asin()).collect(),
             TpuOpCode::Atan => vals.iter().map(|&v| v.atan()).collect(),
-            TpuOpCode::Erf | TpuOpCode::Erfc => vals
-                .iter()
-                .map(|&v| {
-                    let sign = v.signum();
-                    let x = v.abs();
-                    let t = 1.0 / 0.327_591_1_f64.mul_add(x, 1.0);
-                    let p4 = t.mul_add(1.061_405_429, -1.453_152_027);
-                    let p3 = t.mul_add(p4, 1.421_413_741);
-                    let p2 = t.mul_add(p3, -0.284_496_736);
-                    let poly = t * t.mul_add(p2, 0.254_829_592);
-                    let erf_v = sign * poly.mul_add(-(-x * x).exp(), 1.0);
-                    if opcode == TpuOpCode::Erfc {
-                        1.0 - erf_v
-                    } else {
-                        erf_v
-                    }
-                })
-                .collect(),
+            TpuOpCode::Erf => vals.iter().map(|&v| Self::eval_erf_f64(v)).collect(),
+            TpuOpCode::Erfc => vals.iter().map(|&v| Self::eval_erfc_f64(v)).collect(),
+            TpuOpCode::ErfInv => vals.iter().map(|&v| Self::eval_erf_inv_f64(v)).collect(),
             TpuOpCode::Lgamma => vals
                 .iter()
                 .map(|&v| {
@@ -1203,7 +2989,9 @@ impl SimulatedTpuHal {
             k = usize::try_from(lhs_dims.get(l_rank - 1).copied().unwrap_or(0)).unwrap_or(0);
             n = usize::try_from(rhs_dims.get(r_rank - 1).copied().unwrap_or(0)).unwrap_or(0);
         }
-        if elem_type == ElementType::F64 {
+        if elem_type == ElementType::F64
+            || attrs.precision_mode == crate::types::PrecisionMode::ExactF64
+        {
             let out_vals =
                 super::emulator::tiled_gemm::batched_tiled_gemm_f64(v0, v1, batch, m, k, n);
             return elem_type.pack_from_f64_slice(&out_vals);
@@ -1212,8 +3000,14 @@ impl SimulatedTpuHal {
         let v0_f32: Vec<f32> = v0.iter().map(|&x| x as f32).collect();
         #[allow(clippy::cast_possible_truncation)]
         let v1_f32: Vec<f32> = v1.iter().map(|&x| x as f32).collect();
-        let out_f32 =
-            super::emulator::tiled_gemm::batched_tiled_gemm_f32(&v0_f32, &v1_f32, batch, m, k, n);
+        let eff_mode = if elem_type == ElementType::F32 {
+            attrs.precision_mode
+        } else {
+            crate::types::PrecisionMode::HighestF32
+        };
+        let out_f32 = super::emulator::tiled_gemm::batched_tiled_gemm_f32_with_precision(
+            &v0_f32, &v1_f32, batch, m, k, n, eff_mode, None,
+        );
         super::emulator::tiled_gemm::pack_f32_to_bytes(elem_type, &out_f32)
     }
 
@@ -1287,8 +3081,8 @@ impl SimulatedTpuHal {
         elem_type.pack_from_f64_slice(&out_vals)
     }
 
-    /// Evaluates axis-selective tensor reduction (`reduce_sum`, `reduce_max`, `reduce_min`) when
-    /// `attrs.reduce_dims` and `attrs.input_shapes` are specified.
+    /// Evaluates an N-dimensional `Reduce` operation (`Sum`, `Max`, `Min`, `Product`) over unpacked
+    /// `f64` values using [`StridedReductionPlan`] with zero coordinate heap allocations.
     ///
     /// # Arguments
     ///
@@ -1302,75 +3096,187 @@ impl SimulatedTpuHal {
         vals: &[f64],
         attrs: &InstructionAttrs,
     ) -> Vec<u8> {
-        if !attrs.reduce_dims.is_empty() {
-            let default_sh = Shape {
-                element_type: elem_type,
-                dynamic_dims: vec![false],
-                layout: MemoryLayout::default_tpu_tiled(1),
-                dims: vec![i64::try_from(vals.len().max(1)).unwrap_or(1)],
-            };
-            let in_sh = attrs.input_shapes.first().unwrap_or(&default_sh);
-            let kept_axes: Vec<usize> = (0..in_sh.rank())
-                .filter(|a| !attrs.reduce_dims.contains(a))
-                .collect();
-            let kept_dims: Vec<i64> = kept_axes
-                .iter()
-                .map(|&a| in_sh.dims.get(a).copied().unwrap_or(1))
-                .collect();
-            let out_sh = Shape {
-                element_type: elem_type,
-                dynamic_dims: vec![false; kept_dims.len()],
-                layout: MemoryLayout::default_tpu_tiled(kept_dims.len()),
-                dims: kept_dims,
-            };
-            let effective_kind = match opcode {
-                TpuOpCode::ReduceMax => CollectiveReductionOp::Max,
-                TpuOpCode::ReduceMin => CollectiveReductionOp::Min,
-                TpuOpCode::And => CollectiveReductionOp::Product,
-                _ => attrs.reduce_op_kind,
-            };
-            let init = match effective_kind {
-                CollectiveReductionOp::Max => f64::NEG_INFINITY,
-                CollectiveReductionOp::Min => f64::INFINITY,
-                CollectiveReductionOp::Product => 1.0,
-                CollectiveReductionOp::Sum => 0.0,
-            };
-            let mut out_vals = vec![init; out_sh.element_count()];
-            for (src_idx, &v) in vals.iter().enumerate().take(in_sh.element_count()) {
-                let src_coords = in_sh.linear_to_coords(src_idx);
-                let dst_coords: Vec<usize> = kept_axes
-                    .iter()
-                    .map(|&a| src_coords.get(a).copied().unwrap_or(0))
-                    .collect();
-                let dst_idx = out_sh.coords_to_linear(&dst_coords).unwrap_or(0);
-                out_vals.get_mut(dst_idx).into_iter().for_each(|acc| {
-                    *acc = match effective_kind {
-                        CollectiveReductionOp::Max => acc.max(v),
-                        CollectiveReductionOp::Min => acc.min(v),
-                        CollectiveReductionOp::Product => *acc * v,
-                        CollectiveReductionOp::Sum => *acc + v,
-                    };
-                });
+        let effective_kind = resolve_effective_reduction_op(opcode, attrs.reduce_op_kind);
+        let plan = StridedReductionPlan::from_attrs(vals.len(), attrs);
+        let read_f64 = |i: usize| vals.get(i).copied().unwrap_or(0.0);
+        let out_vals = match effective_kind {
+            CollectiveReductionOp::Max => {
+                plan.execute(vals.len(), f64::NEG_INFINITY, read_f64, f64::max)
             }
-            return elem_type.pack_from_f64_slice(&out_vals);
+            CollectiveReductionOp::Min => {
+                plan.execute(vals.len(), f64::INFINITY, read_f64, f64::min)
+            }
+            CollectiveReductionOp::Product => {
+                plan.execute(vals.len(), 1.0_f64, read_f64, |a, b| a * b)
+            }
+            CollectiveReductionOp::Sum => plan.execute(vals.len(), 0.0_f64, read_f64, |a, b| a + b),
+        };
+        elem_type.pack_from_f64_slice(&out_vals)
+    }
+
+    /// Evaluates an N-dimensional `Reduce` operation directly over raw little-endian `&[u8]` slices
+    /// (`F32`, `F64`, `Bf16`, `S32`, `S64`) via [`StridedReductionPlan`] without allocating an
+    /// intermediate `Vec<f64>` copy of the input tensor.
+    ///
+    /// # Arguments
+    ///
+    /// * `opcode` - Reduction [`TpuOpCode`].
+    /// * `in_elem_type` - Input operand [`ElementType`].
+    /// * `out_elem_type` - Output result [`ElementType`].
+    /// * `raw_bytes` - Raw little-endian input tensor bytes.
+    /// * `attrs` - [`InstructionAttrs`] with `reduce_dims` and input/output shapes.
+    #[must_use]
+    #[allow(clippy::too_many_lines)]
+    pub fn eval_reduce_raw_bytes(
+        opcode: TpuOpCode,
+        in_elem_type: ElementType,
+        out_elem_type: ElementType,
+        raw_bytes: &[u8],
+        attrs: &InstructionAttrs,
+    ) -> Vec<u8> {
+        let effective_kind = resolve_effective_reduction_op(opcode, attrs.reduce_op_kind);
+        match (in_elem_type, out_elem_type) {
+            (ElementType::F32, ElementType::F32) => {
+                let avail = raw_bytes.len() / 4;
+                let plan = StridedReductionPlan::from_attrs(avail, attrs);
+                let read_f32 = |i: usize| -> f32 {
+                    let off = i * 4;
+                    raw_bytes
+                        .get(off..off + 4)
+                        .and_then(|s| <[u8; 4]>::try_from(s).ok())
+                        .map_or(0.0_f32, f32::from_le_bytes)
+                };
+                let out_f32 = match effective_kind {
+                    CollectiveReductionOp::Max => {
+                        plan.execute(avail, f32::NEG_INFINITY, read_f32, f32::max)
+                    }
+                    CollectiveReductionOp::Min => {
+                        plan.execute(avail, f32::INFINITY, read_f32, f32::min)
+                    }
+                    CollectiveReductionOp::Product => {
+                        plan.execute(avail, 1.0_f32, read_f32, |a, b| a * b)
+                    }
+                    CollectiveReductionOp::Sum => {
+                        plan.execute(avail, 0.0_f32, read_f32, |a, b| a + b)
+                    }
+                };
+                crate::hal::emulator::pack_f32_to_bytes(ElementType::F32, &out_f32)
+            }
+            (ElementType::Bf16, ElementType::Bf16 | ElementType::F32) => {
+                let avail = raw_bytes.len() / 2;
+                let plan = StridedReductionPlan::from_attrs(avail, attrs);
+                let read_bf16 = |i: usize| -> f32 {
+                    let off = i * 2;
+                    raw_bytes
+                        .get(off..off + 2)
+                        .and_then(|s| <[u8; 2]>::try_from(s).ok())
+                        .map_or(0.0_f32, |b| {
+                            f32::from_bits(u32::from(u16::from_le_bytes(b)) << 16)
+                        })
+                };
+                let out_f32 = match effective_kind {
+                    CollectiveReductionOp::Max => {
+                        plan.execute(avail, f32::NEG_INFINITY, read_bf16, f32::max)
+                    }
+                    CollectiveReductionOp::Min => {
+                        plan.execute(avail, f32::INFINITY, read_bf16, f32::min)
+                    }
+                    CollectiveReductionOp::Product => {
+                        plan.execute(avail, 1.0_f32, read_bf16, |a, b| a * b)
+                    }
+                    CollectiveReductionOp::Sum => {
+                        plan.execute(avail, 0.0_f32, read_bf16, |a, b| a + b)
+                    }
+                };
+                crate::hal::emulator::pack_f32_to_bytes(out_elem_type, &out_f32)
+            }
+            (ElementType::F64, ElementType::F64) => {
+                let avail = raw_bytes.len() / 8;
+                let plan = StridedReductionPlan::from_attrs(avail, attrs);
+                let read_f64 = |i: usize| -> f64 {
+                    let off = i * 8;
+                    raw_bytes
+                        .get(off..off + 8)
+                        .and_then(|s| <[u8; 8]>::try_from(s).ok())
+                        .map_or(0.0_f64, f64::from_le_bytes)
+                };
+                let out_f64 = match effective_kind {
+                    CollectiveReductionOp::Max => {
+                        plan.execute(avail, f64::NEG_INFINITY, read_f64, f64::max)
+                    }
+                    CollectiveReductionOp::Min => {
+                        plan.execute(avail, f64::INFINITY, read_f64, f64::min)
+                    }
+                    CollectiveReductionOp::Product => {
+                        plan.execute(avail, 1.0_f64, read_f64, |a, b| a * b)
+                    }
+                    CollectiveReductionOp::Sum => {
+                        plan.execute(avail, 0.0_f64, read_f64, |a, b| a + b)
+                    }
+                };
+                let mut bytes = Vec::with_capacity(out_f64.len() * 8);
+                for v in out_f64 {
+                    bytes.extend_from_slice(&v.to_le_bytes());
+                }
+                bytes
+            }
+            (ElementType::S32, ElementType::S32) => {
+                let avail = raw_bytes.len() / 4;
+                let plan = StridedReductionPlan::from_attrs(avail, attrs);
+                let read_i32 = |i: usize| -> i32 {
+                    let off = i * 4;
+                    raw_bytes
+                        .get(off..off + 4)
+                        .and_then(|s| <[u8; 4]>::try_from(s).ok())
+                        .map_or(0_i32, i32::from_le_bytes)
+                };
+                let out_i32 = match effective_kind {
+                    CollectiveReductionOp::Max => plan.execute(avail, i32::MIN, read_i32, i32::max),
+                    CollectiveReductionOp::Min => plan.execute(avail, i32::MAX, read_i32, i32::min),
+                    CollectiveReductionOp::Product => {
+                        plan.execute(avail, 1_i32, read_i32, i32::wrapping_mul)
+                    }
+                    CollectiveReductionOp::Sum => {
+                        plan.execute(avail, 0_i32, read_i32, i32::wrapping_add)
+                    }
+                };
+                let mut bytes = Vec::with_capacity(out_i32.len() * 4);
+                for v in out_i32 {
+                    bytes.extend_from_slice(&v.to_le_bytes());
+                }
+                bytes
+            }
+            (ElementType::S64, ElementType::S64) => {
+                let avail = raw_bytes.len() / 8;
+                let plan = StridedReductionPlan::from_attrs(avail, attrs);
+                let read_i64 = |i: usize| -> i64 {
+                    let off = i * 8;
+                    raw_bytes
+                        .get(off..off + 8)
+                        .and_then(|s| <[u8; 8]>::try_from(s).ok())
+                        .map_or(0_i64, i64::from_le_bytes)
+                };
+                let out_i64 = match effective_kind {
+                    CollectiveReductionOp::Max => plan.execute(avail, i64::MIN, read_i64, i64::max),
+                    CollectiveReductionOp::Min => plan.execute(avail, i64::MAX, read_i64, i64::min),
+                    CollectiveReductionOp::Product => {
+                        plan.execute(avail, 1_i64, read_i64, i64::wrapping_mul)
+                    }
+                    CollectiveReductionOp::Sum => {
+                        plan.execute(avail, 0_i64, read_i64, i64::wrapping_add)
+                    }
+                };
+                let mut bytes = Vec::with_capacity(out_i64.len() * 8);
+                for v in out_i64 {
+                    bytes.extend_from_slice(&v.to_le_bytes());
+                }
+                bytes
+            }
+            _ => {
+                let vals = in_elem_type.unpack_to_f64_vec(raw_bytes);
+                Self::eval_reduce_with_attrs(opcode, out_elem_type, &vals, attrs)
+            }
         }
-        let effective_kind = match opcode {
-            TpuOpCode::ReduceMax => CollectiveReductionOp::Max,
-            TpuOpCode::ReduceMin => CollectiveReductionOp::Min,
-            TpuOpCode::And => CollectiveReductionOp::Product,
-            _ => attrs.reduce_op_kind,
-        };
-        let scalar = match effective_kind {
-            CollectiveReductionOp::Max => vals.iter().copied().fold(f64::NEG_INFINITY, f64::max),
-            CollectiveReductionOp::Min => vals.iter().copied().fold(f64::INFINITY, f64::min),
-            CollectiveReductionOp::Product => vals.iter().product(),
-            CollectiveReductionOp::Sum => vals.iter().sum(),
-        };
-        let out_len = attrs
-            .output_shape
-            .as_ref()
-            .map_or(vals.len(), |s| s.element_count().max(1));
-        elem_type.pack_from_f64_slice(&vec![scalar; out_len])
     }
 
     /// Evaluates complex multiplication or division on interleaved `[re, im]` `f64` slices.
@@ -2620,7 +4526,7 @@ impl SimulatedTpuHal {
     /// * `default_elem_type` - Default [`ElementType`] if not overridden by `bundle.attrs`.
     /// * `operands` - Slice of operand byte slices.
     #[allow(clippy::too_many_lines, clippy::or_fun_call)]
-    pub(super) fn eval_bundle_with_attrs(
+    pub(crate) fn eval_bundle_with_attrs(
         bundle: &crate::compiler::TpuInstructionBundle,
         default_elem_type: ElementType,
         operands: &[&[u8]],
@@ -2638,6 +4544,105 @@ impl SimulatedTpuHal {
         let b0 = operands.first().copied().unwrap_or(&[]);
 
         match bundle.opcode {
+            TpuOpCode::Threefry2x32Fused => {
+                return Self::eval_threefry2x32_fused_bundle(bundle, operands);
+            }
+            TpuOpCode::FusedElementwise => {
+                if let Some(ref dag) = bundle.attrs.fused_dag {
+                    let mut unpacked_f32s: Vec<Vec<f32>> = Vec::with_capacity(operands.len());
+                    for (idx, &raw) in operands.iter().enumerate() {
+                        let et = bundle
+                            .attrs
+                            .input_shapes
+                            .get(idx)
+                            .map_or(ElementType::F32, |s| s.element_type);
+                        if et == ElementType::Pred {
+                            unpacked_f32s.push(Vec::new());
+                        } else {
+                            let v: Vec<f32> = raw
+                                .chunks_exact(4)
+                                .map(|ch| {
+                                    let mut b4 = [0_u8; 4];
+                                    b4.copy_from_slice(ch);
+                                    f32::from_le_bytes(b4)
+                                })
+                                .collect();
+                            unpacked_f32s.push(v);
+                        }
+                    }
+                    let views: Vec<FusedExtInputView<'_>> = operands
+                        .iter()
+                        .enumerate()
+                        .map(|(idx, &raw)| {
+                            let et = bundle
+                                .attrs
+                                .input_shapes
+                                .get(idx)
+                                .map_or(ElementType::F32, |s| s.element_type);
+                            if et == ElementType::Pred {
+                                FusedExtInputView::PredBytes(raw)
+                            } else {
+                                FusedExtInputView::F32(
+                                    unpacked_f32s.get(idx).map_or(&[], Vec::as_slice),
+                                )
+                            }
+                        })
+                        .collect();
+                    let mut scratch = Vec::new();
+                    let mut out = vec![0.0_f32; dag.output_elems];
+                    Self::eval_fused_elementwise_dag_f32(dag, &views, &mut scratch, &mut out);
+                    return bytemuck::cast_slice::<f32, u8>(&out).to_vec();
+                }
+                return b0.to_vec();
+            }
+            TpuOpCode::DiagonalExtract => {
+                let in_sh = bundle.attrs.input_shapes.first();
+                let rows = in_sh
+                    .and_then(|s| s.dims.first().copied())
+                    .and_then(|d| usize::try_from(d).ok())
+                    .unwrap_or(1);
+                let cols = in_sh
+                    .and_then(|s| s.dims.get(1).copied())
+                    .and_then(|d| usize::try_from(d).ok())
+                    .unwrap_or(rows)
+                    .max(1);
+                let diag_len = rows.min(cols);
+                let vals = in_elem_type.unpack_to_f64_vec(b0);
+                let out_vals: Vec<f64> = (0..diag_len)
+                    .map(|i| vals.get(i * cols + i).copied().unwrap_or(0.0))
+                    .collect();
+                return out_elem_type.pack_from_f64_slice(&out_vals);
+            }
+            TpuOpCode::TraceSum => {
+                let in_sh = bundle.attrs.input_shapes.first();
+                let rows = in_sh
+                    .and_then(|s| s.dims.first().copied())
+                    .and_then(|d| usize::try_from(d).ok())
+                    .unwrap_or(1);
+                let cols = in_sh
+                    .and_then(|s| s.dims.get(1).copied())
+                    .and_then(|d| usize::try_from(d).ok())
+                    .unwrap_or(rows)
+                    .max(1);
+                let diag_len = rows.min(cols);
+                let vals = in_elem_type.unpack_to_f64_vec(b0);
+                let sum: f64 = (0..diag_len)
+                    .map(|i| vals.get(i * cols + i).copied().unwrap_or(0.0))
+                    .sum();
+                return out_elem_type.pack_from_f64_slice(&[sum]);
+            }
+            TpuOpCode::OuterProductF32 => {
+                let b1 = operands.get(1).copied().unwrap_or(&[]);
+                let lhs = in_elem_type.unpack_to_f64_vec(b0);
+                let rhs = in_elem_type.unpack_to_f64_vec(b1);
+                let mut out_vals = Vec::with_capacity(lhs.len().saturating_mul(rhs.len()));
+                for &x in &lhs {
+                    for &y in &rhs {
+                        out_vals.push(x * y);
+                    }
+                }
+                return out_elem_type.pack_from_f64_slice(&out_vals);
+            }
             TpuOpCode::Constant => {
                 if !bundle.attrs.constant_bytes.is_empty() {
                     return bundle.attrs.constant_bytes.clone();
@@ -2806,18 +4811,73 @@ impl SimulatedTpuHal {
             }
             TpuOpCode::DotGeneralF32 => {
                 let b1 = operands.get(1).copied().unwrap_or(&[]);
-                if let Some(fast) = super::emulator::tiled_gemm::eval_dot_general_bytes_fast(
+                let gemm_bytes = super::emulator::tiled_gemm::eval_dot_general_bytes_fast(
                     in_elem_type,
                     out_elem_type,
                     b0,
                     b1,
                     &bundle.attrs,
-                ) {
-                    return fast;
+                )
+                .unwrap_or_else(|| {
+                    let v0 = in_elem_type.unpack_to_f64_vec(b0);
+                    let v1 = in_elem_type.unpack_to_f64_vec(b1);
+                    Self::eval_dot_general(out_elem_type, &v0, &v1, &bundle.attrs)
+                });
+                if let Some(ref dag) = bundle.attrs.fused_dag
+                    && out_elem_type == ElementType::F32
+                {
+                    let gemm_f32: Vec<f32> = gemm_bytes
+                        .chunks_exact(4)
+                        .map(|ch| {
+                            let mut b4 = [0_u8; 4];
+                            b4.copy_from_slice(ch);
+                            f32::from_le_bytes(b4)
+                        })
+                        .collect();
+                    let extra_ops = operands.get(2..).unwrap_or(&[]);
+                    let mut extra_f32s: Vec<Vec<f32>> = Vec::with_capacity(extra_ops.len());
+                    for (e_idx, &raw) in extra_ops.iter().enumerate() {
+                        let et = bundle
+                            .attrs
+                            .input_shapes
+                            .get(2 + e_idx)
+                            .map_or(ElementType::F32, |s| s.element_type);
+                        if et == ElementType::Pred {
+                            extra_f32s.push(Vec::new());
+                        } else {
+                            extra_f32s.push(
+                                raw.chunks_exact(4)
+                                    .map(|ch| {
+                                        let mut b4 = [0_u8; 4];
+                                        b4.copy_from_slice(ch);
+                                        f32::from_le_bytes(b4)
+                                    })
+                                    .collect(),
+                            );
+                        }
+                    }
+                    let mut views = Vec::with_capacity(1 + extra_ops.len());
+                    views.push(FusedExtInputView::F32(&gemm_f32));
+                    for (e_idx, &raw) in extra_ops.iter().enumerate() {
+                        let et = bundle
+                            .attrs
+                            .input_shapes
+                            .get(2 + e_idx)
+                            .map_or(ElementType::F32, |s| s.element_type);
+                        if et == ElementType::Pred {
+                            views.push(FusedExtInputView::PredBytes(raw));
+                        } else {
+                            views.push(FusedExtInputView::F32(
+                                extra_f32s.get(e_idx).map_or(&[], Vec::as_slice),
+                            ));
+                        }
+                    }
+                    let mut scratch = Vec::new();
+                    let mut out = vec![0.0_f32; dag.output_elems];
+                    Self::eval_fused_elementwise_dag_f32(dag, &views, &mut scratch, &mut out);
+                    return bytemuck::cast_slice::<f32, u8>(&out).to_vec();
                 }
-                let v0 = in_elem_type.unpack_to_f64_vec(b0);
-                let v1 = in_elem_type.unpack_to_f64_vec(b1);
-                return Self::eval_dot_general(out_elem_type, &v0, &v1, &bundle.attrs);
+                return gemm_bytes;
             }
             TpuOpCode::Iota => {
                 if let Some(out_sh) = &bundle.attrs.output_shape {
@@ -2834,29 +4894,26 @@ impl SimulatedTpuHal {
                 }
             }
             TpuOpCode::ReduceSumF32 | TpuOpCode::ReduceMax | TpuOpCode::ReduceMin => {
-                let vals = in_elem_type.unpack_to_f64_vec(b0);
-                return Self::eval_reduce_with_attrs(
+                return Self::eval_reduce_raw_bytes(
                     bundle.opcode,
+                    in_elem_type,
                     out_elem_type,
-                    &vals,
+                    b0,
                     &bundle.attrs,
                 );
             }
             TpuOpCode::And | TpuOpCode::Or if !bundle.attrs.reduce_dims.is_empty() => {
-                let vals = in_elem_type.unpack_to_f64_vec(b0);
-                let out_bytes = Self::eval_reduce_with_attrs(
+                let out_bytes = Self::eval_reduce_raw_bytes(
                     bundle.opcode,
+                    in_elem_type,
                     out_elem_type,
-                    &vals,
+                    b0,
                     &bundle.attrs,
                 );
                 if out_elem_type == ElementType::Pred {
-                    let clamped: Vec<f64> = out_elem_type
-                        .unpack_to_f64_vec(&out_bytes)
-                        .into_iter()
-                        .map(|v| if v == 0.0 { 0.0 } else { 1.0 })
-                        .collect();
-                    return out_elem_type.pack_from_f64_slice(&clamped);
+                    let clamped: Vec<u8> =
+                        out_bytes.into_iter().map(|b| u8::from(b != 0)).collect();
+                    return clamped;
                 }
                 return out_bytes;
             }
@@ -4525,6 +6582,721 @@ mod tests {
             )
             .len(),
             2
+        );
+    }
+
+    #[test]
+    fn test_strided_reduction_plan_all_cases_dtypes_and_ops() {
+        let mk_sh = |et: ElementType, dims: Vec<i64>| Shape {
+            element_type: et,
+            dynamic_dims: vec![false; dims.len()],
+            layout: MemoryLayout::default_tpu_tiled(dims.len()),
+            dims,
+        };
+
+        // Case 0: FullScalar (reduce_dims empty) + unit-dims [1, 1] + size-1 reduced axis [4, 1]
+        let empty_attrs = InstructionAttrs::default();
+        let plan_full = StridedReductionPlan::from_attrs(11, &empty_attrs);
+        assert_eq!(
+            plan_full.kind,
+            StridedReductionKind::FullScalar {
+                in_elems: 11,
+                repeat_len: 11,
+            }
+        );
+        assert_ne!(format!("{plan_full:?}"), "");
+
+        let unit_attrs = InstructionAttrs {
+            input_shapes: vec![mk_sh(ElementType::F32, vec![1, 1])],
+            reduce_dims: vec![0, 1],
+            ..InstructionAttrs::default()
+        };
+        assert_eq!(
+            StridedReductionPlan::from_attrs(1, &unit_attrs).kind,
+            StridedReductionKind::InnerContiguous {
+                outer: 1,
+                reduce_len: 1,
+            }
+        );
+
+        let kept_only_attrs = InstructionAttrs {
+            input_shapes: vec![mk_sh(ElementType::F32, vec![4, 1])],
+            reduce_dims: vec![1],
+            ..InstructionAttrs::default()
+        };
+        assert_eq!(
+            StridedReductionPlan::from_attrs(4, &kept_only_attrs).kind,
+            StridedReductionKind::InnerContiguous {
+                outer: 4,
+                reduce_len: 1,
+            }
+        );
+
+        let all_red_attrs = InstructionAttrs {
+            input_shapes: vec![mk_sh(ElementType::F32, vec![3, 4])],
+            reduce_dims: vec![0, 1],
+            ..InstructionAttrs::default()
+        };
+        assert_eq!(
+            StridedReductionPlan::from_attrs(12, &all_red_attrs).kind,
+            StridedReductionKind::InnerContiguous {
+                outer: 1,
+                reduce_len: 12,
+            }
+        );
+
+        // Case A: InnerContiguous [3, 10] -> [3] (both >= 8 unroll & remainder + short buffer)
+        let case_a_attrs = InstructionAttrs {
+            input_shapes: vec![mk_sh(ElementType::F32, vec![3, 2, 5])],
+            reduce_dims: vec![1, 2],
+            ..InstructionAttrs::default()
+        };
+        assert_eq!(
+            StridedReductionPlan::from_attrs(30, &case_a_attrs).kind,
+            StridedReductionKind::InnerContiguous {
+                outer: 3,
+                reduce_len: 10,
+            }
+        );
+
+        // Case B: Outer [1, 4, 5] & Middle [2, 3, 4] (+ short buffer)
+        let case_b_outer = InstructionAttrs {
+            input_shapes: vec![mk_sh(ElementType::F32, vec![2, 2, 5])],
+            reduce_dims: vec![0, 1],
+            ..InstructionAttrs::default()
+        };
+        assert_eq!(
+            StridedReductionPlan::from_attrs(20, &case_b_outer).kind,
+            StridedReductionKind::MiddleContiguous {
+                outer: 1,
+                reduce_len: 4,
+                inner: 5,
+            }
+        );
+        let case_b_mid = InstructionAttrs {
+            input_shapes: vec![mk_sh(ElementType::F32, vec![2, 3, 4])],
+            reduce_dims: vec![1],
+            ..InstructionAttrs::default()
+        };
+        assert_eq!(
+            StridedReductionPlan::from_attrs(24, &case_b_mid).kind,
+            StridedReductionKind::MiddleContiguous {
+                outer: 2,
+                reduce_len: 3,
+                inner: 4,
+            }
+        );
+        let short_mid_bytes = crate::hal::emulator::pack_f32_to_bytes(
+            ElementType::F32,
+            &[1.0_f32, 2.0, 3.0, 4.0, 5.0],
+        );
+        let short_mid_out = SimulatedTpuHal::eval_reduce_raw_bytes(
+            TpuOpCode::ReduceSumF32,
+            ElementType::F32,
+            ElementType::F32,
+            &short_mid_bytes,
+            &case_b_mid,
+        );
+        assert_eq!(short_mid_out.len(), 2 * 4 * 4);
+
+        let short_inner_out = SimulatedTpuHal::eval_reduce_raw_bytes(
+            TpuOpCode::ReduceSumF32,
+            ElementType::F32,
+            ElementType::F32,
+            &short_mid_bytes,
+            &case_a_attrs,
+        );
+        assert_eq!(short_inner_out.len(), 3 * 4);
+
+        // Case C: GeneralMultiAxis [2, 3, 2, 4] reducing [0, 2] -> [3, 4]
+        let vals_4d: Vec<f64> = (1..=48).map(f64::from).collect();
+        for op_kind in [
+            CollectiveReductionOp::Sum,
+            CollectiveReductionOp::Product,
+            CollectiveReductionOp::Min,
+            CollectiveReductionOp::Max,
+        ] {
+            let opcode = match op_kind {
+                CollectiveReductionOp::Max => TpuOpCode::ReduceMax,
+                CollectiveReductionOp::Min => TpuOpCode::ReduceMin,
+                CollectiveReductionOp::Product | CollectiveReductionOp::Sum => {
+                    TpuOpCode::ReduceSumF32
+                }
+            };
+            for (in_et, out_et) in [
+                (ElementType::F32, ElementType::F32),
+                (ElementType::Bf16, ElementType::Bf16),
+                (ElementType::Bf16, ElementType::F32),
+                (ElementType::F64, ElementType::F64),
+                (ElementType::S32, ElementType::S32),
+                (ElementType::S64, ElementType::S64),
+                (ElementType::F16, ElementType::F16),
+            ] {
+                let attrs_4d = InstructionAttrs {
+                    input_shapes: vec![mk_sh(in_et, vec![2, 3, 2, 4])],
+                    reduce_dims: vec![0, 2],
+                    reduce_op_kind: op_kind,
+                    ..InstructionAttrs::default()
+                };
+                let raw_in = if matches!(in_et, ElementType::S32 | ElementType::S64) {
+                    let ints: Vec<i128> = (1..=48).map(|v| (v % 5) + 1).collect();
+                    in_et.pack_from_i128_slice(&ints)
+                } else {
+                    let small_f: Vec<f64> = vals_4d.iter().map(|v| (v % 5.0) + 0.5).collect();
+                    in_et.pack_from_f64_slice(&small_f)
+                };
+                let out_raw = SimulatedTpuHal::eval_reduce_raw_bytes(
+                    opcode, in_et, out_et, &raw_in, &attrs_4d,
+                );
+                assert_eq!(out_raw.len(), 12 * out_et.byte_size());
+
+                // Also exercise Case A and Case B on every dtype and reduction op
+                let attrs_a = InstructionAttrs {
+                    input_shapes: vec![mk_sh(in_et, vec![4, 12])],
+                    reduce_dims: vec![1],
+                    reduce_op_kind: op_kind,
+                    ..InstructionAttrs::default()
+                };
+                let out_a = SimulatedTpuHal::eval_reduce_raw_bytes(
+                    opcode, in_et, out_et, &raw_in, &attrs_a,
+                );
+                assert_eq!(out_a.len(), 4 * out_et.byte_size());
+
+                let attrs_b = InstructionAttrs {
+                    input_shapes: vec![mk_sh(in_et, vec![2, 3, 8])],
+                    reduce_dims: vec![1],
+                    reduce_op_kind: op_kind,
+                    ..InstructionAttrs::default()
+                };
+                let out_b = SimulatedTpuHal::eval_reduce_raw_bytes(
+                    opcode, in_et, out_et, &raw_in, &attrs_b,
+                );
+                assert_eq!(out_b.len(), 16 * out_et.byte_size());
+            }
+        }
+    }
+
+    /// Closes 100% line, function, and branch coverage across [`SpmdCollectiveRendezvousEngine`]
+    /// sub-byte / `F64` / unaligned fallbacks, [`FusedExtInputView::read_strided`],
+    /// `Threefry` planar/uniform/normal/randint odd & empty lane tails, `eval_erf_inv_f64`
+    /// zero-derivative guard, [`SimulatedTpuHal::eval_fused_elementwise_dag_f32`] micro-ops,
+    /// `F64` unary/binary evaluators, and [`SimulatedTpuHal::eval_bundle_with_attrs`] arms.
+    #[test]
+    fn test_eval_collectives_prng_fused_dag_and_bundle_branches() {
+        use crate::compiler::{
+            FusedElementwiseDag, FusedExternalInputStride, FusedMicroInstruction,
+            FusedOperandSource, PrngKeyInputMode, RngDistributionFusionAttr,
+        };
+        use crate::types::{FusionKind, FusionRegionId};
+
+        let mk_sh = |et: ElementType, dims: Vec<i64>| Shape {
+            element_type: et,
+            dynamic_dims: vec![false; dims.len()],
+            layout: MemoryLayout::default_tpu_tiled_for_type(dims.len(), et),
+            dims,
+        };
+        let mk_bundle = |opcode: TpuOpCode, attrs: InstructionAttrs| TpuInstructionBundle {
+            pc_offset: 0,
+            opcode,
+            sync_flag_id: 0,
+            operand_slots: vec![0, 1],
+            output_slot: 2,
+            attrs,
+        };
+
+        // 1. SpmdCollectiveRendezvousEngine::reduce_group_native_bytes unaligned byte_len guards
+        for et in [ElementType::F32, ElementType::Bf16, ElementType::S32] {
+            assert_eq!(
+                SpmdCollectiveRendezvousEngine::reduce_group_native_bytes(
+                    et,
+                    CollectiveReductionOp::Sum,
+                    &[vec![1_u8]],
+                    &[0],
+                ),
+                None
+            );
+        }
+
+        // Unaligned F32 fallback in execute_rendezvous (L535 F)
+        let unaligned_f32 = SpmdCollectiveRendezvousEngine::execute_rendezvous(
+            TpuOpCode::AllReduceSumF32,
+            ElementType::F32,
+            &[vec![1_u8, 2, 3], vec![4_u8, 5, 6]],
+            &InstructionAttrs::default(),
+        );
+        assert_eq!(unaligned_f32.len(), 2);
+
+        // Sub-byte S4 CollectivePermute with valid and out-of-range source_target_pairs (L509 F, L609..621)
+        let s4_rep0 = ElementType::S4.pack_from_f64_slice(&[1.0, 2.0]);
+        let s4_rep1 = ElementType::S4.pack_from_f64_slice(&[3.0, 4.0]);
+        let perm_attrs = InstructionAttrs {
+            source_target_pairs: vec![(0, 1), (99, 0), (0, 99)],
+            ..InstructionAttrs::default()
+        };
+        let s4_perm = SpmdCollectiveRendezvousEngine::execute_rendezvous(
+            TpuOpCode::CollectivePermute,
+            ElementType::S4,
+            &[s4_rep0, s4_rep1],
+            &perm_attrs,
+        );
+        assert_eq!(s4_perm.len(), 2);
+
+        // F64 general collective evaluation across AllReduce (Max/Min/Product/Sum), AllGather,
+        // ReduceScatter, CollectivePermute (ring), AllToAll, plus empty valid_members group
+        let f64_r0 = ElementType::F64.pack_from_f64_slice(&[2.0, 4.0]);
+        let f64_r1 = ElementType::F64.pack_from_f64_slice(&[3.0, 5.0]);
+        for red_kind in [
+            CollectiveReductionOp::Max,
+            CollectiveReductionOp::Min,
+            CollectiveReductionOp::Product,
+            CollectiveReductionOp::Sum,
+        ] {
+            let attrs = InstructionAttrs {
+                reduce_op_kind: red_kind,
+                replica_groups: vec![vec![99], vec![0, 1]],
+                ..InstructionAttrs::default()
+            };
+            let res = SpmdCollectiveRendezvousEngine::execute_rendezvous(
+                TpuOpCode::AllReduceSumF32,
+                ElementType::F64,
+                &[f64_r0.clone(), f64_r1.clone()],
+                &attrs,
+            );
+            assert_eq!(res.len(), 2);
+        }
+        for op in [
+            TpuOpCode::AllGather,
+            TpuOpCode::ReduceScatter,
+            TpuOpCode::CollectivePermute,
+            TpuOpCode::AllToAll,
+        ] {
+            let res = SpmdCollectiveRendezvousEngine::execute_rendezvous(
+                op,
+                ElementType::F64,
+                &[f64_r0.clone(), f64_r1.clone()],
+                &InstructionAttrs::default(),
+            );
+            assert_eq!(res.len(), 2);
+        }
+
+        // 2. FusedExtInputView::read_strided short-slice fallback & PredBytes true/false
+        let stride8 = FusedExternalInputStride {
+            repeat_inner: 1,
+            mod_len: 8,
+        };
+        assert_eq!(FusedExtInputView::F32(&[3.5]).read_strided(5, stride8), 3.5);
+        assert_eq!(
+            FusedExtInputView::PredBytes(&[1]).read_strided(0, stride8),
+            1.0
+        );
+        assert_eq!(
+            FusedExtInputView::PredBytes(&[0]).read_strided(5, stride8),
+            0.0
+        );
+
+        // 3. Threefry odd/short/zero output_elems tails + erf_inv_f64 zero-deriv + 4-byte ScalarSeed
+        for (hl, oe) in [(8_usize, 15_usize), (8, 7), (2, 3), (1, 0)] {
+            let mut u_buf = vec![0_u32; 16];
+            SimulatedTpuHal::eval_threefry2x32_iota_planar_u32([1, 2], hl, oe, &mut u_buf);
+            let mut f_unif = vec![0.0_f32; 16];
+            SimulatedTpuHal::eval_threefry2x32_uniform_f32(
+                [1, 2],
+                hl,
+                oe,
+                9,
+                0.0,
+                1.0,
+                &mut f_unif,
+            );
+            let mut f_norm = vec![0.0_f32; 16];
+            SimulatedTpuHal::eval_threefry2x32_normal_f32([1, 2], hl, oe, &mut f_norm);
+            let mut i_rand = vec![0_i32; 16];
+            SimulatedTpuHal::eval_threefry2x32_randint_i32([1, 2], hl, oe, -5, 5, &mut i_rand);
+        }
+        assert!(SimulatedTpuHal::eval_erf_inv_f64(1.0 - 1e-12).is_infinite());
+        assert_eq!(
+            SimulatedTpuHal::decode_prng_key_bytes(
+                PrngKeyInputMode::ScalarSeed,
+                &[&7_u32.to_le_bytes()]
+            ),
+            [0, 7]
+        );
+
+        // 4. eval_threefry2x32_fused_bundle missing arms (default 1-operand, KeySplit->f32, UniformF32 iota, NormalF32 iota)
+        let default_prng = SimulatedTpuHal::eval_bundle_with_attrs(
+            &mk_bundle(TpuOpCode::Threefry2x32Fused, InstructionAttrs::default()),
+            ElementType::U32,
+            &[&9_u32.to_le_bytes()],
+        );
+        assert_eq!(default_prng.len(), 16);
+
+        for fusion in [
+            RngDistributionFusionAttr::KeySplit {
+                key_mode: PrngKeyInputMode::ScalarSeed,
+                num_keys: 2,
+                convert_to_f32: true,
+            },
+            RngDistributionFusionAttr::UniformF32 {
+                key_mode: PrngKeyInputMode::ScalarSeed,
+                half_lanes: 2,
+                output_elems: 4,
+                iota_counters: true,
+                mantissa_shift: 9,
+                const_minval_bits: Some(0.0_f32.to_bits()),
+                const_maxval_bits: Some(1.0_f32.to_bits()),
+            },
+            RngDistributionFusionAttr::NormalF32 {
+                key_mode: PrngKeyInputMode::ScalarSeed,
+                half_lanes: 2,
+                output_elems: 4,
+                iota_counters: true,
+            },
+        ] {
+            let b = mk_bundle(
+                TpuOpCode::Threefry2x32Fused,
+                InstructionAttrs {
+                    prng_fusion: Some(fusion),
+                    ..InstructionAttrs::default()
+                },
+            );
+            assert_eq!(
+                SimulatedTpuHal::eval_threefry2x32_fused_bundle(&b, &[&9_u32.to_le_bytes()]).len(),
+                16
+            );
+        }
+
+        // 5. eval_fused_elementwise_dag_f32 empty guards, implicit stride fallback, and all unary/binary micro-ops
+        let mut scratch = Vec::new();
+        let mut dag_out = [0.0_f32; 4];
+        let empty_ops_dag = FusedElementwiseDag {
+            kind: FusionKind::LoopElementwise,
+            region_id: FusionRegionId(1),
+            output_elems: 4,
+            num_local_regs: 1,
+            output_reg: 0,
+            external_strides: Vec::new(),
+            ops: Vec::new(),
+        };
+        SimulatedTpuHal::eval_fused_elementwise_dag_f32(
+            &FusedElementwiseDag {
+                output_elems: 0,
+                ..empty_ops_dag.clone()
+            },
+            &[],
+            &mut scratch,
+            &mut dag_out,
+        );
+        SimulatedTpuHal::eval_fused_elementwise_dag_f32(
+            &empty_ops_dag,
+            &[],
+            &mut scratch,
+            &mut dag_out,
+        );
+
+        let sign_inputs = [f32::NAN, 1.25_f32, -0.75_f32, 0.0_f32];
+        let pos_inputs = [0.25_f32, 1.5_f32, 0.5_f32, 0.75_f32];
+        let mut ops = vec![
+            FusedMicroInstruction {
+                opcode: TpuOpCode::Sign,
+                dst_reg: 0,
+                src0: FusedOperandSource::ExternalInput(0),
+                src1: FusedOperandSource::InlineConstF32(0),
+                src2: FusedOperandSource::InlineConstF32(0),
+                cmp_dir: 0,
+            },
+            FusedMicroInstruction {
+                opcode: TpuOpCode::SubF32,
+                dst_reg: 1,
+                src0: FusedOperandSource::ExternalInput(1),
+                src1: FusedOperandSource::InlineConstF32(0.1_f32.to_bits()),
+                src2: FusedOperandSource::InlineConstF32(0),
+                cmp_dir: 0,
+            },
+            FusedMicroInstruction {
+                opcode: TpuOpCode::MinF32,
+                dst_reg: 1,
+                src0: FusedOperandSource::LocalReg(1),
+                src1: FusedOperandSource::ExternalInput(1),
+                src2: FusedOperandSource::InlineConstF32(0),
+                cmp_dir: 0,
+            },
+            FusedMicroInstruction {
+                opcode: TpuOpCode::Pow,
+                dst_reg: 1,
+                src0: FusedOperandSource::ExternalInput(1),
+                src1: FusedOperandSource::InlineConstF32(2.0_f32.to_bits()),
+                src2: FusedOperandSource::InlineConstF32(0),
+                cmp_dir: 0,
+            },
+            FusedMicroInstruction {
+                opcode: TpuOpCode::Atan2,
+                dst_reg: 1,
+                src0: FusedOperandSource::LocalReg(1),
+                src1: FusedOperandSource::ExternalInput(1),
+                src2: FusedOperandSource::InlineConstF32(0),
+                cmp_dir: 0,
+            },
+        ];
+        for uop in [
+            TpuOpCode::NegF32,
+            TpuOpCode::Abs,
+            TpuOpCode::Floor,
+            TpuOpCode::Ceil,
+            TpuOpCode::RoundNearestEven,
+            TpuOpCode::RoundNearestAfz,
+            TpuOpCode::Sqrt,
+            TpuOpCode::Rsqrt,
+            TpuOpCode::Cbrt,
+            TpuOpCode::ExpF32,
+            TpuOpCode::Expm1,
+            TpuOpCode::Log,
+            TpuOpCode::Log1p,
+            TpuOpCode::TanhF32,
+            TpuOpCode::Logistic,
+            TpuOpCode::Sine,
+            TpuOpCode::Cosine,
+            TpuOpCode::Tan,
+            TpuOpCode::Asin,
+            TpuOpCode::Acos,
+            TpuOpCode::Atan,
+            TpuOpCode::Erf,
+            TpuOpCode::Erfc,
+            TpuOpCode::ErfInv,
+            TpuOpCode::Sinh,
+            TpuOpCode::Cosh,
+            TpuOpCode::Asinh,
+            TpuOpCode::Acosh,
+            TpuOpCode::Atanh,
+            TpuOpCode::Identity,
+        ] {
+            ops.push(FusedMicroInstruction {
+                opcode: uop,
+                dst_reg: 1,
+                src0: FusedOperandSource::ExternalInput(1),
+                src1: FusedOperandSource::InlineConstF32(0),
+                src2: FusedOperandSource::InlineConstF32(0),
+                cmp_dir: 0,
+            });
+        }
+        let full_dag = FusedElementwiseDag {
+            kind: FusionKind::LoopElementwise,
+            region_id: FusionRegionId(2),
+            output_elems: 4,
+            num_local_regs: 2,
+            output_reg: 1,
+            external_strides: Vec::new(),
+            ops,
+        };
+        SimulatedTpuHal::eval_fused_elementwise_dag_f32(
+            &full_dag,
+            &[
+                FusedExtInputView::F32(&sign_inputs),
+                FusedExtInputView::F32(&pos_inputs),
+            ],
+            &mut scratch,
+            &mut dag_out,
+        );
+
+        // 6. F64 unary & binary opcodes (L2679..2750, L3643..3659)
+        let f64_in = ElementType::F64.pack_from_f64_slice(&[0.25, 0.5]);
+        for uop in [
+            TpuOpCode::TanhF32,
+            TpuOpCode::Erf,
+            TpuOpCode::ErfInv,
+            TpuOpCode::Log,
+            TpuOpCode::Sqrt,
+            TpuOpCode::Rsqrt,
+            TpuOpCode::Sine,
+            TpuOpCode::Cosine,
+            TpuOpCode::Ceil,
+        ] {
+            assert_eq!(
+                SimulatedTpuHal::eval_unary_op(uop, ElementType::F64, &f64_in).len(),
+                16
+            );
+        }
+        for bop in [
+            TpuOpCode::SubF32,
+            TpuOpCode::DivF32,
+            TpuOpCode::MaxF32,
+            TpuOpCode::MinF32,
+        ] {
+            let b = mk_bundle(
+                bop,
+                InstructionAttrs {
+                    input_shapes: vec![
+                        mk_sh(ElementType::F64, vec![2]),
+                        mk_sh(ElementType::F64, vec![2]),
+                    ],
+                    output_shape: Some(mk_sh(ElementType::F64, vec![2])),
+                    ..InstructionAttrs::default()
+                },
+            );
+            assert_eq!(
+                SimulatedTpuHal::eval_bundle_with_attrs(&b, ElementType::F64, &[&f64_in, &f64_in])
+                    .len(),
+                16
+            );
+        }
+
+        // 7. eval_bundle_with_attrs: FusedElementwise (None + Pred), DiagonalExtract, TraceSum,
+        // OuterProductF32, Slice (empty starts + strided bounds), DotGeneralF32 (Bf16 dag skip + Pred extra), Concatenate
+        assert_eq!(
+            SimulatedTpuHal::eval_bundle_with_attrs(
+                &mk_bundle(TpuOpCode::FusedElementwise, InstructionAttrs::default()),
+                ElementType::F32,
+                &[&[1_u8, 2, 3, 4]],
+            ),
+            vec![1, 2, 3, 4]
+        );
+        let pred_dag_bundle = mk_bundle(
+            TpuOpCode::FusedElementwise,
+            InstructionAttrs {
+                input_shapes: vec![
+                    mk_sh(ElementType::Pred, vec![4]),
+                    mk_sh(ElementType::F32, vec![4]),
+                ],
+                output_shape: Some(mk_sh(ElementType::F32, vec![4])),
+                fused_dag: Some(full_dag.clone()),
+                ..InstructionAttrs::default()
+            },
+        );
+        let f32_4 = ElementType::F32.pack_from_f64_slice(&[0.25, 0.5, 0.75, 0.5]);
+        assert_eq!(
+            SimulatedTpuHal::eval_bundle_with_attrs(
+                &pred_dag_bundle,
+                ElementType::F32,
+                &[&[1_u8, 0, 1, 0], &f32_4],
+            )
+            .len(),
+            16
+        );
+
+        let mat2x2_attrs = InstructionAttrs {
+            input_shapes: vec![mk_sh(ElementType::F32, vec![2, 2])],
+            output_shape: Some(mk_sh(ElementType::F32, vec![2])),
+            ..InstructionAttrs::default()
+        };
+        assert_eq!(
+            SimulatedTpuHal::eval_bundle_with_attrs(
+                &mk_bundle(TpuOpCode::DiagonalExtract, mat2x2_attrs.clone()),
+                ElementType::F32,
+                &[&f32_4],
+            )
+            .len(),
+            8
+        );
+        assert_eq!(
+            SimulatedTpuHal::eval_bundle_with_attrs(
+                &mk_bundle(TpuOpCode::TraceSum, mat2x2_attrs),
+                ElementType::F32,
+                &[&f32_4],
+            )
+            .len(),
+            4
+        );
+        let vec2 = ElementType::F32.pack_from_f64_slice(&[2.0, 3.0]);
+        assert_eq!(
+            SimulatedTpuHal::eval_bundle_with_attrs(
+                &mk_bundle(TpuOpCode::OuterProductF32, InstructionAttrs::default()),
+                ElementType::F32,
+                &[&vec2, &vec2],
+            )
+            .len(),
+            16
+        );
+
+        assert_eq!(
+            SimulatedTpuHal::eval_bundle_with_attrs(
+                &mk_bundle(TpuOpCode::Slice, InstructionAttrs::default()),
+                ElementType::F32,
+                &[&f32_4],
+            ),
+            f32_4
+        );
+        let strided_slice_attrs = InstructionAttrs {
+            input_shapes: vec![mk_sh(ElementType::F32, vec![4])],
+            slice_starts: vec![1],
+            slice_limits: vec![3],
+            slice_strides: vec![2],
+            ..InstructionAttrs::default()
+        };
+        assert_eq!(
+            SimulatedTpuHal::eval_bundle_with_attrs(
+                &mk_bundle(TpuOpCode::Slice, strided_slice_attrs),
+                ElementType::F32,
+                &[&f32_4],
+            )
+            .len(),
+            4
+        );
+
+        // DotGeneralF32 with fused_dag: (a) out_elem_type == Bf16 (skip dag), (b) out_elem_type == F32 with Pred extra operand
+        let dot_bf16_dag = mk_bundle(
+            TpuOpCode::DotGeneralF32,
+            InstructionAttrs {
+                input_shapes: vec![
+                    mk_sh(ElementType::F32, vec![2, 2]),
+                    mk_sh(ElementType::F32, vec![2, 2]),
+                ],
+                output_shape: Some(mk_sh(ElementType::Bf16, vec![2, 2])),
+                dot_lhs_contracting_dims: vec![1],
+                dot_rhs_contracting_dims: vec![0],
+                fused_dag: Some(full_dag.clone()),
+                ..InstructionAttrs::default()
+            },
+        );
+        assert_eq!(
+            SimulatedTpuHal::eval_bundle_with_attrs(
+                &dot_bf16_dag,
+                ElementType::Bf16,
+                &[&f32_4, &f32_4],
+            )
+            .len(),
+            8
+        );
+        let dot_pred_dag = mk_bundle(
+            TpuOpCode::DotGeneralF32,
+            InstructionAttrs {
+                input_shapes: vec![
+                    mk_sh(ElementType::F32, vec![2, 2]),
+                    mk_sh(ElementType::F32, vec![2, 2]),
+                    mk_sh(ElementType::Pred, vec![4]),
+                ],
+                output_shape: Some(mk_sh(ElementType::F32, vec![2, 2])),
+                dot_lhs_contracting_dims: vec![1],
+                dot_rhs_contracting_dims: vec![0],
+                fused_dag: Some(full_dag),
+                ..InstructionAttrs::default()
+            },
+        );
+        assert_eq!(
+            SimulatedTpuHal::eval_bundle_with_attrs(
+                &dot_pred_dag,
+                ElementType::F32,
+                &[&f32_4, &f32_4, &[1_u8, 0, 1, 0]],
+            )
+            .len(),
+            16
+        );
+
+        // Concatenate with concat_dim == 0 && operands.len() == 2 && !input_shapes.is_empty() (L4989 T)
+        let concat_b = mk_bundle(
+            TpuOpCode::Concatenate,
+            InstructionAttrs {
+                input_shapes: vec![
+                    mk_sh(ElementType::F32, vec![2]),
+                    mk_sh(ElementType::F32, vec![2]),
+                ],
+                output_shape: Some(mk_sh(ElementType::F32, vec![4])),
+                concat_dim: 0,
+                ..InstructionAttrs::default()
+            },
+        );
+        assert_eq!(
+            SimulatedTpuHal::eval_bundle_with_attrs(&concat_b, ElementType::F32, &[&vec2, &vec2])
+                .len(),
+            16
         );
     }
 }

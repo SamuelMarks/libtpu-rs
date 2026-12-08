@@ -62,6 +62,175 @@ pub const fn eval_threefry2x32_counter(key: [u32; 2], counter: [u32; 2]) -> [u32
     [x0, x1]
 }
 
+/// Register-resident 128-lane `VREG` instruction selector for general bitwise and integer
+/// elementwise chains (`BitwiseElementwiseFusionKernels`).
+///
+/// Lowers arbitrary non-Threefry integer/bitwise DAG runs (`And`, `Or`, `XorBytes`, `Not`,
+/// `ShiftLeft`, `ShiftRightLogical`, `ShiftRightArithmetic`, `AddS32`, `SubF32`, `MulF32`,
+/// `BitcastConvert`, `PopulationCount`, `CountLeadingZeros`) into dual-issue `V0`/`V1`
+/// [`LloMicroOp`] sequences without emitting intermediate `DmaVmemToHbm` spill barriers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BitwiseElementwiseFusionKernels {
+    /// Target Cloud TPU generation (`V2..=V7x`).
+    pub generation: TpuGeneration,
+}
+
+impl BitwiseElementwiseFusionKernels {
+    /// Creates a [`BitwiseElementwiseFusionKernels`] selector for `generation`.
+    ///
+    /// # Arguments
+    ///
+    /// * `generation` - Target [`TpuGeneration`].
+    #[must_use]
+    pub const fn new(generation: TpuGeneration) -> Self {
+        Self { generation }
+    }
+
+    /// Returns `true` when `bundle` is an integer or bitwise operation eligible for 128-lane
+    /// `VREG`-resident chain fusion without intermediate memory spills.
+    ///
+    /// # Arguments
+    ///
+    /// * `bundle` - Candidate [`TpuInstructionBundle`].
+    #[must_use]
+    pub fn is_fusible_bitwise_or_int_bundle(bundle: &TpuInstructionBundle) -> bool {
+        let elem_ty = bundle
+            .attrs
+            .output_shape
+            .as_ref()
+            .or_else(|| bundle.attrs.input_shapes.first())
+            .map_or(ElementType::U32, |s| s.element_type);
+        match bundle.opcode {
+            TpuOpCode::And
+            | TpuOpCode::Or
+            | TpuOpCode::XorBytes
+            | TpuOpCode::Not
+            | TpuOpCode::ShiftLeft
+            | TpuOpCode::ShiftRightLogical
+            | TpuOpCode::ShiftRightArithmetic
+            | TpuOpCode::AddS32
+            | TpuOpCode::BitcastConvert
+            | TpuOpCode::PopulationCount
+            | TpuOpCode::CountLeadingZeros => true,
+            TpuOpCode::AddF32 | TpuOpCode::SubF32 | TpuOpCode::MulF32 => elem_ty.is_integer(),
+            _ => false,
+        }
+    }
+
+    /// Maps a fusible bitwise/integer [`TpuOpCode`] to its exact `DeepSea` [`LloOpcodeProto`].
+    ///
+    /// # Arguments
+    ///
+    /// * `opcode` - Source [`TpuOpCode`].
+    #[must_use]
+    pub const fn map_to_llo_opcode(opcode: TpuOpCode) -> LloOpcodeProto {
+        match opcode {
+            TpuOpCode::And => LloOpcodeProto::OpcodeVectorAndU32,
+            TpuOpCode::Or => LloOpcodeProto::OpcodeVectorOrU32,
+            TpuOpCode::XorBytes => LloOpcodeProto::OpcodeVectorXorU32,
+            TpuOpCode::Not => LloOpcodeProto::OpcodeVectorAndNegatedU32,
+            TpuOpCode::ShiftLeft => LloOpcodeProto::OpcodeVectorShiftLeftLogical,
+            TpuOpCode::ShiftRightLogical => LloOpcodeProto::OpcodeVectorShiftRightLogical,
+            TpuOpCode::ShiftRightArithmetic => LloOpcodeProto::OpcodeVectorShiftRightArithmetic,
+            TpuOpCode::SubF32 => LloOpcodeProto::OpcodeVectorSubtractS32,
+            TpuOpCode::MulF32 => LloOpcodeProto::OpcodeVectorMultiplyU32,
+            TpuOpCode::BitcastConvert => LloOpcodeProto::OpcodeVectorTypeCast,
+            TpuOpCode::PopulationCount => LloOpcodeProto::OpcodeVectorPopCount,
+            TpuOpCode::CountLeadingZeros => LloOpcodeProto::OpcodeVectorCountLeadingZeros,
+            _ => LloOpcodeProto::OpcodeVectorAddS32,
+        }
+    }
+
+    /// Emits a `VREG`-resident dual-issue `V0`/`V1` [`LloMicroOp`] sequence for a contiguous slice
+    /// of fusible bitwise/integer `chain` bundles, keeping all intermediate registers in `VREG`
+    /// and emitting at most one trailing `SyncFlag` writeback on the final bundle.
+    ///
+    /// # Arguments
+    ///
+    /// * `ir` - Parent [`LloIr`] virtual-register allocator state.
+    /// * `out_ops` - Destination [`LloMicroOp`] buffer.
+    /// * `next_id` - Monotonic instruction ID counter.
+    /// * `chain` - Contiguous slice of fusible [`TpuInstructionBundle`]s.
+    pub fn emit_vreg_resident_chain(
+        self,
+        ir: &mut LloIr,
+        out_ops: &mut Vec<LloMicroOp>,
+        next_id: &mut u32,
+        chain: &[TpuInstructionBundle],
+    ) {
+        for (step_idx, bundle) in chain.iter().enumerate() {
+            let elem_type = bundle
+                .attrs
+                .output_shape
+                .as_ref()
+                .map_or(ElementType::U32, |s| s.element_type);
+            let dst = LloRegOperand::Virtual {
+                id: u32::try_from(bundle.output_slot).unwrap_or(0),
+                class: LloRegClass::Vreg,
+            };
+            let mut uses = Vec::with_capacity(bundle.operand_slots.len().max(1));
+            for &op_slot in &bundle.operand_slots {
+                let reg = LloRegOperand::Virtual {
+                    id: u32::try_from(op_slot).unwrap_or(0),
+                    class: LloRegClass::Vreg,
+                };
+                ir.next_vreg_id = ir.next_vreg_id.max(reg.raw_index() + 1);
+                uses.push(reg);
+            }
+            if uses.is_empty() {
+                uses.push(LloRegOperand::Virtual {
+                    id: 0,
+                    class: LloRegClass::Vreg,
+                });
+            }
+            ir.next_vreg_id = ir.next_vreg_id.max(dst.raw_index() + 1);
+            let unit = if (step_idx & 1) == 0 {
+                LloFunctionalUnit::Vector0
+            } else {
+                LloFunctionalUnit::Vector1
+            };
+            let id = *next_id;
+            *next_id = next_id.saturating_add(1);
+            out_ops.push(LloMicroOp {
+                id,
+                llo_opcode: Self::map_to_llo_opcode(bundle.opcode),
+                tpu_opcode: bundle.opcode,
+                unit,
+                element_type: elem_type,
+                predicate: None,
+                negate_predicate: false,
+                defs: vec![dst],
+                uses,
+                imm_value: 0,
+                latency_cycles: unit.default_latency_cycles(self.generation),
+                memory_space: 1,
+                hlo_source_name: format!("fused_bw_pc_{}", bundle.pc_offset),
+            });
+            if step_idx + 1 == chain.len() && bundle.sync_flag_id != 0 {
+                let sf = ir.alloc_virtual_reg(LloRegClass::SyncFlag);
+                let dma_id = *next_id;
+                *next_id = next_id.saturating_add(1);
+                out_ops.push(LloMicroOp {
+                    id: dma_id,
+                    llo_opcode: LloOpcodeProto::OpcodeDmaVmemToHbm,
+                    tpu_opcode: TpuOpCode::Identity,
+                    unit: LloFunctionalUnit::AsyncDma,
+                    element_type: elem_type,
+                    predicate: None,
+                    negate_predicate: false,
+                    defs: vec![sf],
+                    uses: vec![dst],
+                    imm_value: u64::from(bundle.sync_flag_id),
+                    latency_cycles: LloFunctionalUnit::AsyncDma
+                        .default_latency_cycles(self.generation),
+                    memory_space: 1,
+                    hlo_source_name: format!("fused_bw_wb_pc_{}", bundle.pc_offset),
+                });
+            }
+        }
+    }
+}
+
 /// Instruction selector lowering HLO & Mosaic `tpu` operations into [`LloIr`] (`LloInstructionSelector`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct LloInstructionSelector {
@@ -95,7 +264,25 @@ impl LloInstructionSelector {
         let mut ir = LloIr::new(module_name, self.generation);
         let mut ops = Vec::new();
         let mut next_id = 0_u32;
-        for b in bundles {
+        let bw_kernels = BitwiseElementwiseFusionKernels::new(self.generation);
+        let mut idx = 0_usize;
+        while let Some(b) = bundles.get(idx) {
+            if BitwiseElementwiseFusionKernels::is_fusible_bitwise_or_int_bundle(b) {
+                let mut end = idx + 1;
+                while let Some(nb) = bundles.get(end) {
+                    if BitwiseElementwiseFusionKernels::is_fusible_bitwise_or_int_bundle(nb) {
+                        end += 1;
+                    } else {
+                        break;
+                    }
+                }
+                if end > idx + 1 {
+                    let chain = bundles.get(idx..end).unwrap_or(&[]);
+                    bw_kernels.emit_vreg_resident_chain(&mut ir, &mut ops, &mut next_id, chain);
+                    idx = end;
+                    continue;
+                }
+            }
             let elem_type = b
                 .attrs
                 .output_shape
@@ -112,6 +299,7 @@ impl LloInstructionSelector {
                 b.sync_flag_id,
                 &format!("hlo_pc_{}", b.pc_offset),
             );
+            idx += 1;
         }
         ir.blocks.push(LloBasicBlock {
             label: String::from("entry"),
@@ -232,6 +420,14 @@ impl LloInstructionSelector {
             "rsqrt" => TpuOpCode::Rsqrt,
             "sine" | "sin" => TpuOpCode::Sine,
             "cosine" | "cos" => TpuOpCode::Cosine,
+            "erf" => TpuOpCode::Erf,
+            "erfc" => TpuOpCode::Erfc,
+            "erf_inv" | "erfinv" => TpuOpCode::ErfInv,
+            "threefry2x32_fused" => TpuOpCode::Threefry2x32Fused,
+            "fused_elementwise" => TpuOpCode::FusedElementwise,
+            "diagonal_extract" => TpuOpCode::DiagonalExtract,
+            "trace_sum" => TpuOpCode::TraceSum,
+            "outer_product_f32" => TpuOpCode::OuterProductF32,
             "rng-bit-generator" | "rng" => TpuOpCode::RngBitGenerator,
             "sort" => TpuOpCode::Sort,
             "triangular-solve" | "triangular_solve" => TpuOpCode::TriangularSolve,
@@ -406,7 +602,7 @@ impl LloInstructionSelector {
         };
 
         match opcode {
-            TpuOpCode::RngBitGenerator => {
+            TpuOpCode::RngBitGenerator | TpuOpCode::Threefry2x32Fused => {
                 // 20-round ThreeFry2x32 PRNG micro-op sequence (4 key-injected blocks of 5 rounds)
                 let mut cur_x0 = v_src0;
                 let mut cur_x1 = v_src1;
@@ -459,13 +655,19 @@ impl LloInstructionSelector {
             | TpuOpCode::TanhF32
             | TpuOpCode::Rsqrt
             | TpuOpCode::Sine
-            | TpuOpCode::Cosine => {
+            | TpuOpCode::Cosine
+            | TpuOpCode::Erf
+            | TpuOpCode::Erfc
+            | TpuOpCode::ErfInv => {
                 let (scale_bits, eup_op) = match opcode {
                     TpuOpCode::ExpF32 => (0x3FB8_AA3B_u64, LloOpcodeProto::OpcodeVectorPow2F32),
                     TpuOpCode::Log => (0x3F31_7218_u64, LloOpcodeProto::OpcodeVectorLog2F32),
                     TpuOpCode::TanhF32 => (0x4110_0000_u64, LloOpcodeProto::OpcodeVectorTanhF32),
                     TpuOpCode::Rsqrt => (0x3F00_0000_u64, LloOpcodeProto::OpcodeVectorRsqrtF32),
                     TpuOpCode::Sine => (0x3F22_F983_u64, LloOpcodeProto::OpcodeVectorSinqF32),
+                    TpuOpCode::Erf | TpuOpCode::Erfc | TpuOpCode::ErfInv => {
+                        (0x3F80_0000_u64, LloOpcodeProto::OpcodeVectorErfF32)
+                    }
                     _ => (0x3F22_F983_u64, LloOpcodeProto::OpcodeVectorCosqF32),
                 };
                 // Step 1: Range reduction / argument pre-scaling on V0
@@ -664,10 +866,15 @@ impl LloInstructionSelector {
                 );
             }
             _ => {
+                let llo_op = if elem_type.is_integer() {
+                    BitwiseElementwiseFusionKernels::map_to_llo_opcode(opcode)
+                } else {
+                    LloOpcodeProto::OpcodeVectorAddF32
+                };
                 push_op(
                     out,
                     next_id,
-                    LloOpcodeProto::OpcodeVectorAddF32,
+                    llo_op,
                     opcode,
                     LloFunctionalUnit::Vector0,
                     vec![v_dst],
@@ -694,5 +901,98 @@ impl LloInstructionSelector {
                 u64::from(sync_flag_id),
             );
         }
+    }
+}
+
+#[cfg(test)]
+#[cfg_attr(coverage_nightly, coverage(off))]
+mod tests {
+    use super::*;
+    use crate::compiler::opcode::InstructionAttrs;
+    use crate::types::Shape;
+
+    #[test]
+    fn test_bitwise_chain_fusion_erf_and_integer_fallback_isel() -> LibTpuResult<()> {
+        let u32_attrs = InstructionAttrs {
+            output_shape: Some(Shape::new(ElementType::U32, vec![128], None, None)?),
+            ..InstructionAttrs::default()
+        };
+        let bundles = vec![
+            TpuInstructionBundle {
+                pc_offset: 0,
+                opcode: TpuOpCode::And,
+                operand_slots: Vec::new(),
+                output_slot: 1,
+                sync_flag_id: 0,
+                attrs: u32_attrs.clone(),
+            },
+            TpuInstructionBundle {
+                pc_offset: 1,
+                opcode: TpuOpCode::XorBytes,
+                operand_slots: vec![1, 2],
+                output_slot: 3,
+                sync_flag_id: 0,
+                attrs: u32_attrs.clone(),
+            },
+            TpuInstructionBundle {
+                pc_offset: 2,
+                opcode: TpuOpCode::Erf,
+                operand_slots: vec![3],
+                output_slot: 4,
+                sync_flag_id: 1,
+                attrs: InstructionAttrs::default(),
+            },
+            TpuInstructionBundle {
+                pc_offset: 3,
+                opcode: TpuOpCode::PopulationCount,
+                operand_slots: vec![1],
+                output_slot: 5,
+                sync_flag_id: 0,
+                attrs: u32_attrs,
+            },
+        ];
+
+        let selector = LloInstructionSelector::new(TpuGeneration::V7x);
+        let ir = selector.select_from_bundles("bw_erf_test", &bundles);
+        let ops = ir.blocks.first().map_or(0, |b| b.ops.len());
+        assert!(ops >= 6);
+
+        assert_eq!(
+            LloInstructionSelector::map_hlo_mnemonic_to_tpu_opcode("erf"),
+            TpuOpCode::Erf
+        );
+        assert_eq!(
+            LloInstructionSelector::map_hlo_mnemonic_to_tpu_opcode("erfc"),
+            TpuOpCode::Erfc
+        );
+        assert_eq!(
+            LloInstructionSelector::map_hlo_mnemonic_to_tpu_opcode("erf_inv"),
+            TpuOpCode::ErfInv
+        );
+        assert_eq!(
+            LloInstructionSelector::map_hlo_mnemonic_to_tpu_opcode("erfinv"),
+            TpuOpCode::ErfInv
+        );
+        assert_eq!(
+            LloInstructionSelector::map_hlo_mnemonic_to_tpu_opcode("threefry2x32_fused"),
+            TpuOpCode::Threefry2x32Fused
+        );
+        assert_eq!(
+            LloInstructionSelector::map_hlo_mnemonic_to_tpu_opcode("fused_elementwise"),
+            TpuOpCode::FusedElementwise
+        );
+        assert_eq!(
+            LloInstructionSelector::map_hlo_mnemonic_to_tpu_opcode("diagonal_extract"),
+            TpuOpCode::DiagonalExtract
+        );
+        assert_eq!(
+            LloInstructionSelector::map_hlo_mnemonic_to_tpu_opcode("trace_sum"),
+            TpuOpCode::TraceSum
+        );
+        assert_eq!(
+            LloInstructionSelector::map_hlo_mnemonic_to_tpu_opcode("outer_product_f32"),
+            TpuOpCode::OuterProductF32
+        );
+        Ok(())
     }
 }

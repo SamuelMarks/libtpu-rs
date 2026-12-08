@@ -32,16 +32,19 @@ pub mod symbols;
 
 pub use self::carver::{
     BrotliRegisterTreeEntry, CanonicalProtoPathMapping, CarvedFileDescriptorSummary,
-    CarvedFirmwareOverlay, CarvedProtoDesc, EmbeddedChipResourceBundle, FileTocEntry,
-    FileTocFirmwareExtractor, FirmwareOverlayTarget, PROTODESC_COLD_293_CATALOG,
-    ProtodescColdCatalogEntry, build_descriptor_pool_from_carved_protos,
+    CarvedFirmwareOverlay, CarvedProtoDesc, CsrPollPredicate, EmbeddedChipResourceBundle,
+    FileTocEntry, FileTocFirmwareExtractor, FirmwareOverlayTarget, MmioTraceRecord,
+    MmioTraceRecordKind, PROTODESC_COLD_293_CATALOG, ProtodescColdCatalogEntry,
+    SymbolizedCsrTransition, build_descriptor_pool_from_carved_protos,
     carve_protodesc_cold_descriptors, carve_protodesc_cold_entries, compute_rfc1321_md5,
     decode_carved_file_descriptor, decode_embedded_chip_resources, decompress_brotli_csr_table,
     extract_carved_firmware_overlays, extract_filewrapper_toc, extract_indirect_filewrapper_toc,
-    format_md5_hex, parse_and_verify_brotli_csr_tree, proto_scalar_type_name, render_proto_schema,
-    resolve_embedded_proto_canonical_target, verify_descriptor_topological_closure,
-    verify_filewrapper_toc_md5, verify_protodesc_cold_293_catalog_closure,
-    verify_protodesc_cold_293_closure,
+    format_md5_hex, parse_and_verify_brotli_csr_tree, parse_mmio_trace_json_records,
+    proto_scalar_type_name, render_proto_schema, resolve_csr_symbol_name,
+    resolve_embedded_proto_canonical_target, resolve_gasket_ioctl_symbol,
+    symbolize_mmio_trace_for_generation, validate_golden_bringup_transitions_for_generation,
+    verify_descriptor_topological_closure, verify_filewrapper_toc_md5,
+    verify_protodesc_cold_293_catalog_closure, verify_protodesc_cold_293_closure,
 };
 pub use self::disassembler::{
     AArch64ForensicsAnalyzer, AArch64FunctionSpec, CPythonAbi3IntrospectionReport, CallGraphEdge,

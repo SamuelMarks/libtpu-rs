@@ -15,7 +15,13 @@
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
+use crate::compiler::isa::{
+    PufferfishIsaCodec, PufferfishOpticalDmaDescriptor, encode_bundle_for_generation,
+};
+use crate::compiler::llo::LloBundle;
+use crate::compiler::vliw::AsyncDmaSlot;
 use crate::error::{LibTpuError, LibTpuResult};
+use crate::hal::IciLinkHealthFlags;
 use crate::proto::{
     DeepseaRoutingEntryProto, DeepseaRoutingTableProto, DeepseaUnicastRoutingTableProto,
     DeepseaUnicastTargetProto, DeepseaVirtualChannelControlProto, IciRouteHopProto,
@@ -24,7 +30,10 @@ use crate::proto::{
     SuperpodTwistedTorusShapeProto, deepsea_routing_table, superpod_topology,
     superpod_toroidal_topology,
 };
-use crate::types::{ChipCoordinates, CollectiveReductionOp, ElementType, TpuGeneration};
+use crate::types::{
+    ChipCoordinates, CollectiveReductionOp, ElementType, IciPortId, SyncFlagId, SyncFlagIndex,
+    TpuGeneration, VirtualChannelId,
+};
 
 /// Subslice coordinate clamping window (`[origin, origin + bounds)`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -648,6 +657,308 @@ impl DeadlockFreeIciRouter {
         }
         out
     }
+
+    /// Resolves the 1-hop physical neighbor `(neighbor_coord, is_wrap_around)` reachable from `node`
+    /// along `port` (`0..=5` = `+X, -X, +Y, -Y, +Z, -Z`), ignoring current fault masks.
+    ///
+    /// # Arguments
+    ///
+    /// * `node` - Source [`ChipCoordinates`] vertex.
+    /// * `port` - Physical egress [`IciPortId`] (`0..=5`).
+    #[must_use]
+    pub fn neighbor_along_port(
+        &self,
+        node: ChipCoordinates,
+        port: IciPortId,
+    ) -> Option<(ChipCoordinates, bool)> {
+        let (min_c, ext_c) = self.subslice.map_or_else(
+            || (ChipCoordinates::new(0, 0, 0), self.spec.mesh_bounds),
+            |sub| (sub.origin, sub.bounds),
+        );
+        let (wx, wy, wz) = self.effective_axis_wrap();
+        match port.0 {
+            0 => {
+                if node.x + 1 < min_c.x + ext_c.x {
+                    Some((ChipCoordinates::new(node.x + 1, node.y, node.z), false))
+                } else if wx {
+                    Some((ChipCoordinates::new(min_c.x, node.y, node.z), true))
+                } else {
+                    None
+                }
+            }
+            1 => {
+                if node.x > min_c.x {
+                    Some((ChipCoordinates::new(node.x - 1, node.y, node.z), false))
+                } else if wx {
+                    Some((
+                        ChipCoordinates::new(min_c.x + ext_c.x - 1, node.y, node.z),
+                        true,
+                    ))
+                } else {
+                    None
+                }
+            }
+            2 => {
+                if node.y + 1 < min_c.y + ext_c.y {
+                    Some((ChipCoordinates::new(node.x, node.y + 1, node.z), false))
+                } else if wy {
+                    Some((ChipCoordinates::new(node.x, min_c.y, node.z), true))
+                } else {
+                    None
+                }
+            }
+            3 => {
+                if node.y > min_c.y {
+                    Some((ChipCoordinates::new(node.x, node.y - 1, node.z), false))
+                } else if wy {
+                    Some((
+                        ChipCoordinates::new(node.x, min_c.y + ext_c.y - 1, node.z),
+                        true,
+                    ))
+                } else {
+                    None
+                }
+            }
+            4 => {
+                if node.z + 1 < min_c.z + ext_c.z {
+                    Some((ChipCoordinates::new(node.x, node.y, node.z + 1), false))
+                } else if wz {
+                    let tx = (node.x + self.spec.z_wrap_twist.0) % self.spec.mesh_bounds.x;
+                    let ty = (node.y + self.spec.z_wrap_twist.1) % self.spec.mesh_bounds.y;
+                    Some((ChipCoordinates::new(tx, ty, min_c.z), true))
+                } else {
+                    None
+                }
+            }
+            5 => {
+                if node.z > min_c.z {
+                    Some((ChipCoordinates::new(node.x, node.y, node.z - 1), false))
+                } else if wz {
+                    let lx = self.spec.mesh_bounds.x;
+                    let ly = self.spec.mesh_bounds.y;
+                    let tx = (node.x + lx - (self.spec.z_wrap_twist.0 % lx)) % lx;
+                    let ty = (node.y + ly - (self.spec.z_wrap_twist.1 % ly)) % ly;
+                    Some((ChipCoordinates::new(tx, ty, min_c.z + ext_c.z - 1), true))
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        }
+    }
+
+    /// Synthesizes the `DeepseaRoutingTableProto` (`DeepseaUnicastRoutingTableProto` + `VC0`/`VC1`
+    /// dateline [`DeepseaVirtualChannelControlProto`]) for `local_coord` and encodes 64-bit
+    /// [`IciSwitchCsrWord`] entries ready to program into BAR2 ICI switch CSRs.
+    ///
+    /// # Arguments
+    ///
+    /// * `local_coord` - Local chip's 3D torus coordinates.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LibTpuError::IciRoutingError`] if any active healthy peer is unreachable from `local_coord`.
+    pub fn encode_hardware_switch_csr_table(
+        &self,
+        local_coord: ChipCoordinates,
+    ) -> LibTpuResult<(DeepseaRoutingTableProto, Vec<IciSwitchCsrWord>)> {
+        let coords = self.active_healthy_coordinates();
+        let chip_cfg = self.build_chip_ici_config(local_coord, &coords)?;
+        let rtable = chip_cfg.chip_egress_routing_table.unwrap_or_default();
+        let mut csr_words = Vec::with_capacity(rtable.entries.len());
+        for entry in &rtable.entries {
+            let dst_id = u32::try_from(entry.table_index.unwrap_or(0)).unwrap_or(0);
+            let target = entry.unicast.unwrap_or(DeepseaUnicastTargetProto {
+                target: Some(0),
+                vc_control: Some(DeepseaVirtualChannelControlProto::VcNoChange as i32),
+                is_terminal: Some(true),
+                invalid: Some(true),
+            });
+            csr_words.push(IciSwitchCsrWord::pack(dst_id, &target));
+        }
+        Ok((rtable, csr_words))
+    }
+
+    /// Ingests per-port optical [`IciPortHealthTelemetry`] samples for `chip_coord`, updating
+    /// `self.faulted_links` for live BFS fault-bypass re-routing and returning the count of
+    /// newly faulted links.
+    ///
+    /// # Arguments
+    ///
+    /// * `chip_coord` - Sampled chip's 3D torus coordinates.
+    /// * `samples` - Slice of per-port [`IciPortHealthTelemetry`] snapshots.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LibTpuError::IciOpticalLinkError`] if fatal link faults isolate `chip_coord`
+    /// completely from a multi-chip fabric.
+    pub fn ingest_port_health_telemetry(
+        &mut self,
+        chip_coord: ChipCoordinates,
+        samples: &[IciPortHealthTelemetry],
+    ) -> LibTpuResult<usize> {
+        let required_lock = IciLinkHealthFlags::PCS_ALIGN_LOCKED
+            | IciLinkHealthFlags::FEC_SYNCED
+            | IciLinkHealthFlags::LLR_CREDITS_READY;
+        let mut newly_faulted = 0_usize;
+        let mut first_fatal: Option<(u32, u64)> = None;
+
+        for sample in samples {
+            if let Some((neighbor, _)) = self.neighbor_along_port(chip_coord, sample.port_id) {
+                let link_degraded = sample.health_flags.has_fatal_fault()
+                    || !sample.health_flags.contains(required_lock)
+                    || sample.fec_symbol_errors >= 1_000_000;
+                if link_degraded {
+                    if self.faulted_links.insert((chip_coord, neighbor)) {
+                        newly_faulted = newly_faulted.saturating_add(1);
+                    }
+                    if first_fatal.is_none() && sample.health_flags.has_fatal_fault() {
+                        first_fatal =
+                            Some((u32::from(sample.port_id.0), sample.health_flags.bits()));
+                    }
+                } else {
+                    self.faulted_links.remove(&(chip_coord, neighbor));
+                }
+            }
+        }
+
+        let active_peers = self.active_healthy_coordinates();
+        if active_peers.len() > 1
+            && self.outgoing_healthy_edges(chip_coord).is_empty()
+            && let Some((port_index, link_status_csr)) = first_fatal
+        {
+            return Err(LibTpuError::IciOpticalLinkError {
+                chip_id: self.chip_id_of(chip_coord),
+                port_index,
+                link_status_csr,
+                reason: format!(
+                    "All outgoing optical ICI links from chip {chip_coord} faulted, isolating node"
+                ),
+            });
+        }
+        Ok(newly_faulted)
+    }
+}
+
+/// Packed 64-bit hardware BAR2 ICI switch unicast routing table CSR entry (`IciSwitchCsrWord`).
+#[repr(transparent)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct IciSwitchCsrWord(pub u64);
+
+impl IciSwitchCsrWord {
+    /// Packs `dst_chip_id` and `target` (`egress_port`, `vc_control`, `is_terminal`, `invalid`)
+    /// into a 64-bit BAR2 ICI switch CSR word.
+    ///
+    /// # Arguments
+    ///
+    /// * `dst_chip_id` - Global destination chip ID (`0..65535`).
+    /// * `target` - [`DeepseaUnicastTargetProto`] routing entry.
+    #[must_use]
+    pub fn pack(dst_chip_id: u32, target: &DeepseaUnicastTargetProto) -> Self {
+        let port = u64::from(target.target.unwrap_or(0) & 0xFF);
+        let vc_ctrl = u64::try_from(target.vc_control.unwrap_or(0).max(0)).unwrap_or(0) & 0xFF;
+        let term = u64::from(target.is_terminal.unwrap_or(false));
+        let inv = u64::from(target.invalid.unwrap_or(false));
+        let vc_channel = if vc_ctrl == (DeepseaVirtualChannelControlProto::VcForceHigh as u64) {
+            VirtualChannelId(1)
+        } else {
+            VirtualChannelId(0)
+        };
+        let raw = port
+            | (vc_ctrl << 8)
+            | (term << 16)
+            | (inv << 17)
+            | (u64::from(vc_channel.0) << 24)
+            | (u64::from(dst_chip_id) << 32);
+        Self(raw)
+    }
+
+    /// Unpacks this 64-bit BAR2 ICI switch CSR word into `(dst_chip_id, DeepseaUnicastTargetProto, VirtualChannelId)`.
+    #[must_use]
+    pub const fn unpack(self) -> (u32, DeepseaUnicastTargetProto, VirtualChannelId) {
+        #[allow(clippy::cast_possible_truncation)]
+        let dst_chip_id = (self.0 >> 32) as u32;
+        #[allow(clippy::cast_possible_truncation)]
+        let port = (self.0 & 0xFF) as u32;
+        #[allow(clippy::cast_possible_truncation)]
+        let vc_ctrl = ((self.0 >> 8) & 0xFF) as i32;
+        let is_terminal = ((self.0 >> 16) & 1) != 0;
+        let invalid = ((self.0 >> 17) & 1) != 0;
+        #[allow(clippy::cast_possible_truncation)]
+        let vc = VirtualChannelId(((self.0 >> 24) & 0x03) as u8);
+        (
+            dst_chip_id,
+            DeepseaUnicastTargetProto {
+                target: Some(port),
+                vc_control: Some(vc_ctrl),
+                is_terminal: Some(is_terminal),
+                invalid: Some(invalid),
+            },
+            vc,
+        )
+    }
+}
+
+/// Sampled per-port optical/electrical ICI link-health telemetry (`IciPortHealthTelemetry`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct IciPortHealthTelemetry {
+    /// Physical ICI port identifier (`0..=5` = `+X, -X, +Y, -Y, +Z, -Z`).
+    pub port_id: IciPortId,
+    /// Sampled [`IciLinkHealthFlags`] register bitmask (`PCS_ALIGN_LOCKED`, `FEC_SYNCED`, etc.).
+    pub health_flags: IciLinkHealthFlags,
+    /// Sampled correctable FEC symbol error counter (`+0x08`).
+    pub fec_symbol_errors: u64,
+    /// Sampled virtual-channel credit stall cycle counter (`+0x10`).
+    pub credit_stall_cycles: u64,
+}
+
+/// Hardware optical ICI RDMA collective program kind (`IciHardwareCollectiveKind`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IciHardwareCollectiveKind {
+    /// Ring/Torus `AllReduce` (`dma_opcode = 3`).
+    AllReduce,
+    /// Ring/Torus `ReduceScatter` (`dma_opcode = 4`).
+    ReduceScatter,
+    /// Ring/Torus `AllGather` (`dma_opcode = 5`).
+    AllGather,
+    /// Multi-peer `AllToAll` (`dma_opcode = 6`).
+    AllToAll,
+    /// Directed `CollectivePermute` (`dma_opcode = 7`).
+    CollectivePermute,
+    /// Variable-length `RaggedAllToAll` (`dma_opcode = 8`).
+    RaggedAllToAll,
+}
+
+impl IciHardwareCollectiveKind {
+    /// Returns the hardware `AsyncDmaSlot::dma_opcode` nibble (`3..=8`) for this collective.
+    #[must_use]
+    pub const fn dma_opcode(self) -> u8 {
+        match self {
+            Self::AllReduce => 3,
+            Self::ReduceScatter => 4,
+            Self::AllGather => 5,
+            Self::AllToAll => 6,
+            Self::CollectivePermute => 7,
+            Self::RaggedAllToAll => 8,
+        }
+    }
+}
+
+/// Hardware-encoded optical ICI RDMA collective ring program (`IciOpticalRdmaRingProgram`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IciOpticalRdmaRingProgram {
+    /// Target Cloud TPU generation (`V2..=V7x`).
+    pub generation: TpuGeneration,
+    /// Collective operation kind (`AllReduce`, `ReduceScatter`, `AllGather`, `AllToAll`, `CollectivePermute`, `RaggedAllToAll`).
+    pub collective_kind: IciHardwareCollectiveKind,
+    /// Architectural [`LloBundle`] phases with populated [`AsyncDmaSlot`] and `SyncFlag` barriers.
+    pub bundles: Vec<LloBundle>,
+    /// Per-bundle 3D optical port descriptors (`+X, -X, +Y, -Y, +Z, -Z` + `cmem_enabled`).
+    pub optical_descriptors: Vec<PufferfishOpticalDmaDescriptor>,
+    /// Relocated generation-specific binary VLIW `IMEM` bytes.
+    pub encoded_imem: Vec<u8>,
+    /// Final hardware `SyncFlag` barrier value signaled upon collective completion.
+    pub completion_sync_flag: SyncFlagIndex,
 }
 
 /// Collective communication schedule topology algorithm (`IciCollectiveAlgorithm`).
@@ -825,6 +1136,8 @@ impl IciCollectiveEngine {
                 }
                 out
             }
+            ElementType::S32 => Self::reduce_pair_s32_native(lhs, rhs, op),
+            ElementType::U32 => Self::reduce_pair_u32_native(lhs, rhs, op),
             ElementType::S2
             | ElementType::U2
             | ElementType::S4
@@ -833,8 +1146,6 @@ impl IciCollectiveEngine {
             | ElementType::U8
             | ElementType::S16
             | ElementType::U16
-            | ElementType::S32
-            | ElementType::U32
             | ElementType::S64 => {
                 let va = elem_type.unpack_to_i64_vec(lhs);
                 let vb = elem_type.unpack_to_i64_vec(rhs);
@@ -852,10 +1163,10 @@ impl IciCollectiveEngine {
             }
             ElementType::C64 => Self::reduce_complex_f32(lhs, rhs, op),
             ElementType::C128 => Self::reduce_complex_f64(lhs, rhs, op),
+            ElementType::F32 => Self::reduce_pair_f32_native(lhs, rhs, op),
+            ElementType::Bf16 => Self::reduce_pair_bf16_native(lhs, rhs, op),
             ElementType::F16
-            | ElementType::F32
             | ElementType::F64
-            | ElementType::Bf16
             | ElementType::F8E5M2
             | ElementType::F8E4M3Fn
             | ElementType::F8E4M3B11Fnuz
@@ -878,6 +1189,114 @@ impl IciCollectiveEngine {
                 elem_type.pack_from_f64_slice(&combined)
             }
         }
+    }
+
+    /// Combines packed `S32` slices directly without `i64` intermediate allocations.
+    ///
+    /// # Arguments
+    ///
+    /// * `lhs` - Left-hand packed `S32` byte slice.
+    /// * `rhs` - Right-hand packed `S32` byte slice.
+    /// * `op` - [`CollectiveReductionOp`] combiner.
+    fn reduce_pair_s32_native(lhs: &[u8], rhs: &[u8], op: CollectiveReductionOp) -> Vec<u8> {
+        let mut out = Vec::with_capacity(lhs.len());
+        for (ca, cb) in lhs.chunks_exact(4).zip(rhs.chunks_exact(4)) {
+            let mut ba = [0_u8; 4];
+            let mut bb = [0_u8; 4];
+            ba.copy_from_slice(ca);
+            bb.copy_from_slice(cb);
+            let va = i32::from_le_bytes(ba);
+            let vb = i32::from_le_bytes(bb);
+            let vr = match op {
+                CollectiveReductionOp::Sum => va.wrapping_add(vb),
+                CollectiveReductionOp::Product => va.wrapping_mul(vb),
+                CollectiveReductionOp::Min => va.min(vb),
+                CollectiveReductionOp::Max => va.max(vb),
+            };
+            out.extend_from_slice(&vr.to_le_bytes());
+        }
+        out
+    }
+
+    /// Combines packed `U32` slices directly without `i64` intermediate allocations.
+    ///
+    /// # Arguments
+    ///
+    /// * `lhs` - Left-hand packed `U32` byte slice.
+    /// * `rhs` - Right-hand packed `U32` byte slice.
+    /// * `op` - [`CollectiveReductionOp`] combiner.
+    fn reduce_pair_u32_native(lhs: &[u8], rhs: &[u8], op: CollectiveReductionOp) -> Vec<u8> {
+        let mut out = Vec::with_capacity(lhs.len());
+        for (ca, cb) in lhs.chunks_exact(4).zip(rhs.chunks_exact(4)) {
+            let mut ba = [0_u8; 4];
+            let mut bb = [0_u8; 4];
+            ba.copy_from_slice(ca);
+            bb.copy_from_slice(cb);
+            let va = u32::from_le_bytes(ba);
+            let vb = u32::from_le_bytes(bb);
+            let vr = match op {
+                CollectiveReductionOp::Sum => va.wrapping_add(vb),
+                CollectiveReductionOp::Product => va.wrapping_mul(vb),
+                CollectiveReductionOp::Min => va.min(vb),
+                CollectiveReductionOp::Max => va.max(vb),
+            };
+            out.extend_from_slice(&vr.to_le_bytes());
+        }
+        out
+    }
+
+    /// Combines packed `F32` slices directly without `f64` intermediate allocations.
+    ///
+    /// # Arguments
+    ///
+    /// * `lhs` - Left-hand packed `F32` byte slice.
+    /// * `rhs` - Right-hand packed `F32` byte slice.
+    /// * `op` - [`CollectiveReductionOp`] combiner.
+    fn reduce_pair_f32_native(lhs: &[u8], rhs: &[u8], op: CollectiveReductionOp) -> Vec<u8> {
+        let mut out = Vec::with_capacity(lhs.len());
+        for (ca, cb) in lhs.chunks_exact(4).zip(rhs.chunks_exact(4)) {
+            let mut ba = [0_u8; 4];
+            let mut bb = [0_u8; 4];
+            ba.copy_from_slice(ca);
+            bb.copy_from_slice(cb);
+            let va = f32::from_le_bytes(ba);
+            let vb = f32::from_le_bytes(bb);
+            let vr = match op {
+                CollectiveReductionOp::Sum => va + vb,
+                CollectiveReductionOp::Product => va * vb,
+                CollectiveReductionOp::Min => va.min(vb),
+                CollectiveReductionOp::Max => va.max(vb),
+            };
+            out.extend_from_slice(&vr.to_le_bytes());
+        }
+        out
+    }
+
+    /// Combines packed `Bf16` slices directly in `f32` without `f64` heap allocations.
+    ///
+    /// # Arguments
+    ///
+    /// * `lhs` - Left-hand packed `Bf16` byte slice.
+    /// * `rhs` - Right-hand packed `Bf16` byte slice.
+    /// * `op` - [`CollectiveReductionOp`] combiner.
+    fn reduce_pair_bf16_native(lhs: &[u8], rhs: &[u8], op: CollectiveReductionOp) -> Vec<u8> {
+        let mut out = Vec::with_capacity(lhs.len());
+        for (ca, cb) in lhs.chunks_exact(2).zip(rhs.chunks_exact(2)) {
+            let mut ba = [0_u8; 2];
+            let mut bb = [0_u8; 2];
+            ba.copy_from_slice(ca);
+            bb.copy_from_slice(cb);
+            let va = half::bf16::from_le_bytes(ba).to_f32();
+            let vb = half::bf16::from_le_bytes(bb).to_f32();
+            let vr = match op {
+                CollectiveReductionOp::Sum => va + vb,
+                CollectiveReductionOp::Product => va * vb,
+                CollectiveReductionOp::Min => va.min(vb),
+                CollectiveReductionOp::Max => va.max(vb),
+            };
+            out.extend_from_slice(&half::bf16::from_f32(vr).to_le_bytes());
+        }
+        out
     }
 
     /// Combines packed `C64` (`(f32, f32)`) complex buffers using exact complex addition/multiplication.
@@ -1317,5 +1736,237 @@ impl IciCollectiveEngine {
                 dst_buf
             })
             .collect()
+    }
+
+    /// Maps a physical egress port (`0..=5` = `+X, -X, +Y, -Y, +Z, -Z`) to a 3D [`PufferfishOpticalDmaDescriptor`].
+    ///
+    /// # Arguments
+    ///
+    /// * `egress_port` - Hardware optical ICI egress port (`0..=5`).
+    /// * `cmem_enabled` - Whether on-chip `CMEM` space (`3`) is active for collective reduction.
+    #[must_use]
+    pub const fn optical_descriptor_for_port(
+        egress_port: u32,
+        cmem_enabled: bool,
+    ) -> PufferfishOpticalDmaDescriptor {
+        let (dx, dy, dz) = match egress_port {
+            0 => (1, 0, 0),
+            1 => (-1, 0, 0),
+            2 => (0, 1, 0),
+            3 => (0, -1, 0),
+            4 => (0, 0, 1),
+            5 => (0, 0, -1),
+            _ => (0, 0, 0),
+        };
+        PufferfishOpticalDmaDescriptor {
+            delta_x: dx,
+            delta_y: dy,
+            delta_z: dz,
+            cmem_enabled,
+        }
+    }
+
+    /// Emits a generation-specific hardware [`IciOpticalRdmaRingProgram`] (`PufferfishOpticalDmaDescriptor` +
+    /// [`AsyncDmaSlot`] VLIW bundles) executing direct HBM-to-HBM RDMA transfers across optical ICI ports
+    /// (`+X, -X, +Y, -Y, +Z, -Z`) synchronized via hardware `SyncFlag` barriers without host-CPU staging.
+    ///
+    /// # Arguments
+    ///
+    /// * `router` - Active [`DeadlockFreeIciRouter`] providing deadlock-free routes.
+    /// * `collective_kind` - [`IciHardwareCollectiveKind`] (`AllReduce`, `ReduceScatter`, `AllGather`, `AllToAll`, `CollectivePermute`, `RaggedAllToAll`).
+    /// * `reduction_op` - [`CollectiveReductionOp`] combiner (`Sum`, `Product`, `Min`, `Max`).
+    /// * `local_rank` - Zero-based rank of the local chip inside `rank_coords`.
+    /// * `rank_coords` - Ordered 3D [`ChipCoordinates`] of all participating ranks.
+    /// * `base_sync_flag` - Starting hardware [`SyncFlagIndex`] barrier counter (`>= 1`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LibTpuError::InvalidArgument`] if `rank_coords` is empty or `local_rank >= rank_coords.len()`,
+    /// or [`LibTpuError::IciRoutingError`] if any ring neighbor route is disconnected.
+    pub fn emit_optical_rdma_collective_program(
+        router: &DeadlockFreeIciRouter,
+        collective_kind: IciHardwareCollectiveKind,
+        reduction_op: CollectiveReductionOp,
+        local_rank: usize,
+        rank_coords: &[ChipCoordinates],
+        base_sync_flag: SyncFlagIndex,
+    ) -> LibTpuResult<IciOpticalRdmaRingProgram> {
+        let Some(&src_coord) = rank_coords.get(local_rank) else {
+            return Err(LibTpuError::InvalidArgument {
+                parameter: "rank_coords",
+                reason: format!(
+                    "Invalid local_rank={local_rank} for rank_coords.len()={}",
+                    rank_coords.len()
+                ),
+            });
+        };
+        let generation = router.spec.generation;
+        let has_cmem = generation.cmem_capacity_bytes().0 > 0;
+        let collective_op_byte: u8 = match reduction_op {
+            CollectiveReductionOp::Sum => 14,
+            CollectiveReductionOp::Product => 15,
+            CollectiveReductionOp::Max => 16,
+            CollectiveReductionOp::Min => 17,
+        };
+        let n = rank_coords.len();
+        let phase_steps = if n <= 1 {
+            1
+        } else {
+            match collective_kind {
+                IciHardwareCollectiveKind::AllReduce => 2 * (n - 1),
+                IciHardwareCollectiveKind::ReduceScatter
+                | IciHardwareCollectiveKind::AllGather
+                | IciHardwareCollectiveKind::AllToAll
+                | IciHardwareCollectiveKind::RaggedAllToAll => n - 1,
+                IciHardwareCollectiveKind::CollectivePermute => 1,
+            }
+        };
+
+        let mut bundles = Vec::with_capacity(phase_steps);
+        let mut optical_descriptors = Vec::with_capacity(phase_steps);
+        let mut encoded_imem = Vec::new();
+        let start_sf = base_sync_flag.0.max(1);
+        let mut cur_sf = start_sf;
+
+        for step in 0..phase_steps {
+            let peer_rank = if n > 1 {
+                (local_rank + 1 + (step % (n - 1))) % n
+            } else {
+                local_rank
+            };
+            let dst_coord = rank_coords.get(peer_rank).copied().unwrap_or(src_coord);
+            let hops = router.compute_deadlock_free_route(src_coord, dst_coord)?;
+            let egress_port = hops.first().map_or(0, |h| h.egress_port);
+            let use_cmem = has_cmem
+                && matches!(
+                    collective_kind,
+                    IciHardwareCollectiveKind::AllReduce | IciHardwareCollectiveKind::ReduceScatter
+                );
+            let optical = Self::optical_descriptor_for_port(egress_port, use_cmem);
+            let bundle = LloBundle {
+                dma_slot: AsyncDmaSlot {
+                    dma_opcode: collective_kind.dma_opcode(),
+                    src_space: 0,
+                    dst_space: if use_cmem { 3 } else { 0 },
+                    collective_op: collective_op_byte,
+                    sync_flag_id: cur_sf,
+                },
+                ..LloBundle::default()
+            };
+            let encoded = if matches!(generation, TpuGeneration::V4 | TpuGeneration::V4Lite) {
+                PufferfishIsaCodec::encode_bundle_with_optical(&bundle, optical)
+            } else {
+                encode_bundle_for_generation(generation, &bundle)
+            };
+            encoded_imem.extend_from_slice(&encoded);
+            bundles.push(bundle);
+            optical_descriptors.push(optical);
+            cur_sf = cur_sf.saturating_add(1);
+        }
+
+        let final_sf = cur_sf.saturating_sub(1).max(1);
+        Ok(IciOpticalRdmaRingProgram {
+            generation,
+            collective_kind,
+            bundles,
+            optical_descriptors,
+            encoded_imem,
+            completion_sync_flag: SyncFlagId(final_sf),
+        })
+    }
+}
+
+#[cfg(test)]
+#[cfg_attr(coverage_nightly, coverage(off))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_neighbor_along_port_wraps_subslice_and_health_edge_cases() -> LibTpuResult<()> {
+        let mut router_3d =
+            DeadlockFreeIciRouter::new(TpuGeneration::V7x, ChipCoordinates::new(4, 4, 4));
+        // +X wrap at x = 3 and -X interior at x = 2
+        assert_eq!(
+            router_3d.neighbor_along_port(ChipCoordinates::new(3, 1, 1), IciPortId(0)),
+            Some((ChipCoordinates::new(0, 1, 1), true))
+        );
+        assert_eq!(
+            router_3d.neighbor_along_port(ChipCoordinates::new(2, 1, 1), IciPortId(1)),
+            Some((ChipCoordinates::new(1, 1, 1), false))
+        );
+        // +Y wrap at y = 3 and -Y interior at y = 2
+        assert_eq!(
+            router_3d.neighbor_along_port(ChipCoordinates::new(1, 3, 1), IciPortId(2)),
+            Some((ChipCoordinates::new(1, 0, 1), true))
+        );
+        assert_eq!(
+            router_3d.neighbor_along_port(ChipCoordinates::new(1, 2, 1), IciPortId(3)),
+            Some((ChipCoordinates::new(1, 1, 1), false))
+        );
+        // +Z twisted wrap at z = 3 and -Z interior at z = 2
+        let z_wrap = router_3d.neighbor_along_port(ChipCoordinates::new(1, 1, 3), IciPortId(4));
+        assert!(z_wrap.is_some_and(|(_, is_wrap)| is_wrap));
+        assert_eq!(
+            router_3d.neighbor_along_port(ChipCoordinates::new(1, 1, 2), IciPortId(5)),
+            Some((ChipCoordinates::new(1, 1, 1), false))
+        );
+
+        // Subslice neighbor lookup covering `|sub| (sub.origin, sub.bounds)`
+        router_3d.set_subslice_window(SubsliceWindow::new(
+            ChipCoordinates::new(1, 1, 1),
+            ChipCoordinates::new(2, 2, 2),
+        ))?;
+        assert_eq!(
+            router_3d.neighbor_along_port(ChipCoordinates::new(1, 1, 1), IciPortId(0)),
+            Some((ChipCoordinates::new(2, 1, 1), false))
+        );
+
+        // 2-chip router where port 0 loses lock (non-fatal flags) twice:
+        // covers `!contains(required_lock)`, duplicate `faulted_links.insert == false`,
+        // and `outgoing_healthy_edges.is_empty() && first_fatal.is_none()`.
+        let mut two_chip =
+            DeadlockFreeIciRouter::new(TpuGeneration::V4, ChipCoordinates::new(2, 1, 1));
+        let unlocked_sample = IciPortHealthTelemetry {
+            port_id: IciPortId(0),
+            health_flags: IciLinkHealthFlags::empty(),
+            fec_symbol_errors: 0,
+            credit_stall_cycles: 0,
+        };
+        let newly = two_chip.ingest_port_health_telemetry(
+            ChipCoordinates::new(0, 0, 0),
+            &[unlocked_sample, unlocked_sample],
+        )?;
+        assert_eq!(newly, 1);
+
+        // Single-chip router (`active_peers.len() == 1`)
+        let mut single_chip =
+            DeadlockFreeIciRouter::new(TpuGeneration::V4, ChipCoordinates::new(1, 1, 1));
+        assert_eq!(
+            single_chip.ingest_port_health_telemetry(ChipCoordinates::new(0, 0, 0), &[])?,
+            0
+        );
+
+        // Optical RDMA collective program error on out-of-range rank + single-rank (`n == 1`) fallback
+        assert!(
+            IciCollectiveEngine::emit_optical_rdma_collective_program(
+                &single_chip,
+                IciHardwareCollectiveKind::AllGather,
+                CollectiveReductionOp::Sum,
+                0,
+                &[],
+                SyncFlagId(1),
+            )
+            .is_err()
+        );
+        let single_prog = IciCollectiveEngine::emit_optical_rdma_collective_program(
+            &single_chip,
+            IciHardwareCollectiveKind::ReduceScatter,
+            CollectiveReductionOp::Sum,
+            0,
+            &[ChipCoordinates::new(0, 0, 0)],
+            SyncFlagId(1),
+        )?;
+        assert_eq!(single_prog.bundles.len(), 1);
+        Ok(())
     }
 }

@@ -984,3 +984,57 @@ def test_phase7_diff_jax_and_wheel_bootstrap_parity(tmp_path: Path) -> None:
     build_logs = list((dry_logs / "streams").glob("*_build_remote.stdout.log"))
     assert len(build_logs) == 1
     assert "maturin>=1.7,<2.0" in build_logs[0].read_text(encoding="utf-8")
+
+
+def test_phase6_diff_matrix_multi_zone_multi_accelerator_parity(tmp_path: Path) -> None:
+    """Verifies `diff-matrix` multi-zone/multi-accelerator lifecycle and `.sh`/`.cmd` parity.
+
+    Args:
+        tmp_path: Pytest temporary directory fixture.
+    """
+    sh_text = RUNNER_SH.read_text(encoding="utf-8")
+    cmd_text = RUNNER_CMD.read_text(encoding="utf-8")
+
+    assert "# ## er_default_zone_for_size" in sh_text
+    assert "# ## er_action_diff_matrix" in sh_text
+    assert ":: ## default_zone_for_size" in cmd_text
+    assert ":: ## do_diff_matrix" in cmd_text
+    assert ":do_diff_matrix" in cmd_text
+    assert "--include-llm-scale" in sh_text
+    assert "--include-llm-scale" in cmd_text
+    assert "git push" not in cmd_text
+
+    matrix_logs = tmp_path / "matrix_logs"
+    res = _run_runner(
+        [
+            "diff-matrix",
+            "--project-id=multiml",
+            "--vm-name=tpu-mat",
+            "--matrix=v4-8,v5e-4,v5p-8,europe-west4-a:v6e-8",
+            "--include-llm-scale",
+            "--warm-runs=5",
+            "--dry-run",
+            f"--host-log-dir={matrix_logs}",
+        ]
+    )
+    assert res.returncode == 0, res.stderr
+
+    expected_targets = (
+        ("tpu-mat-v4-8", "us-central2-b", "v4-8"),
+        ("tpu-mat-v5e-4", "europe-west4-b", "v5litepod-4"),
+        ("tpu-mat-v5p-8", "us-east5-a", "v5p-8"),
+        ("tpu-mat-v6e-8", "europe-west4-a", "v6e-8"),
+    )
+    for vm_name, expected_zone, expected_accel in expected_targets:
+        vm_dir = matrix_logs / vm_name
+        assert (vm_dir / "results").is_dir()
+        prov_log = (vm_dir / "status" / "provision.log").read_text(encoding="utf-8")
+        assert f"zones={expected_zone}" in prov_log
+        assert f"accel={expected_accel}" in prov_log
+        deprov_log = (vm_dir / "status" / "deprovision.log").read_text(encoding="utf-8")
+        assert vm_name in deprov_log
+        diff_streams = list((vm_dir / "streams").glob("*_diff_jax.stdout.log"))
+        assert len(diff_streams) == 1
+        stream_txt = diff_streams[0].read_text(encoding="utf-8")
+        assert "--warm-runs 5 --include-llm-scale" in stream_txt
+        assert "jax_differential_report.json" in stream_txt

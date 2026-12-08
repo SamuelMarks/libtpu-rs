@@ -12,10 +12,17 @@
 //! - [`memory_space_assignment`][]: [`MemorySpaceAssignmentPass`],
 //!   [`GlobalDecreasingSizeBestFitHeapSimulator`], and [`MiddleEndCostModelEvaluator`].
 
+pub mod dag_fusion;
 pub mod layout_and_fusion;
 pub mod legalize_and_simplify;
 pub mod memory_space_assignment;
+pub mod prng_fusion;
 pub mod spmd;
+
+pub use self::dag_fusion::{
+    encode_fused_cmp_dir, eval_fused_cmp_f32, fuse_elementwise_dags_in_bundles,
+    simplify_algebraic_basis_and_linalg_bundles,
+};
 
 pub use self::layout_and_fusion::{
     HloRematerializationPass, MXU_TILE_SCHEDULE_ATTR_KEY, MultiOutputFusionPass,
@@ -35,6 +42,10 @@ pub use self::memory_space_assignment::{
     GlobalDecreasingSizeBestFitHeapSimulator, HeapSimulationResult,
     MSA_DOUBLE_BUFFER_SLOT_ATTR_KEY, MemorySpaceAssignmentPass, MemorySpaceAssignmentReport,
     MiddleEndCostModelEvaluator, MiddleEndCostReport, TpuMsaMemorySpace,
+};
+pub use self::prng_fusion::{
+    PHILOX4X32_M0, PHILOX4X32_M1, PrngAstAnalysis, PrngBitwiseFusionPass, PrngFusionReport,
+    THREEFRY_ROT_EVEN, THREEFRY_ROT_ODD,
 };
 pub use self::spmd::{
     GspmdPartitionReport, GspmdPartitionerPass, SDY_SHARDING_ATTR_KEY, SPMD_HALO_SHIFT_ATTR_KEY,
@@ -62,6 +73,8 @@ pub struct XlaTpuMiddleEndArtifacts {
     pub conv_report: ConvolutionLegalizerReport,
     /// Total algebraic, constant, broadcast, reshape, transpose, tuple, LICM, CSE, and DCE rewrites.
     pub total_simplifier_rewrites: usize,
+    /// Threefry `2x32` and Philox `4x32-10` PRNG subgraph fusion report.
+    pub prng_fusion_report: PrngFusionReport,
     /// Async collective Start/Done conversion report.
     pub async_collective_report: AsyncCollectiveReport,
     /// Latency-hiding collective/compute overlap schedule report.
@@ -145,6 +158,9 @@ impl XlaTpuMiddleEndPipeline {
         let conv_report = ConvolutionLegalizerPass::new(self.num_partitions).run(module)?;
         let dot_report = DotDecomposerPass.run(module)?;
 
+        // 5.1b2 Threefry 2x32 & Philox 4x32-10 PRNG subgraph recognition
+        let prng_fusion_report = PrngBitwiseFusionPass.run_on_hlo_module(module);
+
         // 5.1c Algebraic, constant, broadcast, reshape, transpose, tuple, LICM, CSE, and DCE passes
         let mut total_simplifier_rewrites = 0_usize;
         total_simplifier_rewrites = total_simplifier_rewrites
@@ -186,6 +202,7 @@ impl XlaTpuMiddleEndPipeline {
             dot_report,
             conv_report,
             total_simplifier_rewrites,
+            prng_fusion_report,
             async_collective_report,
             latency_schedule_report,
             layout_report,

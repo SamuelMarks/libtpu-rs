@@ -1,10 +1,778 @@
 //! Architectural `TensorCore` VLIW execution state machine ([`TpuCoreVmState`] / [`DeepSeaVm`]).
 
-use super::SimulatedTpuHal;
+use super::{FusedExtInputView, SimulatedTpuHal, StridedReductionPlan};
 use crate::compiler::{CompiledProgram, TpuInstructionBundle};
 use crate::error::{LibTpuError, LibTpuResult};
-use crate::types::ElementType;
+use crate::types::{CollectiveReductionOp, ElementType};
+use std::cell::RefCell;
 use std::collections::BTreeMap;
+
+/// Maximum number of recycled typed vectors retained per lane type in [`ExecutionScratchPool`].
+const MAX_SCRATCH_POOL_VECS: usize = 32;
+
+/// Maximum capacity in bytes (`16 MiB`) for a vector retained in [`ExecutionScratchPool`].
+const MAX_SCRATCH_RETAIN_BYTES: usize = 16 * 1024 * 1024;
+
+/// Strongly-typed VM register slot (`TypedRegisterSlot`) holding native typed lane vectors
+/// across producer-consumer instruction chains without intermediate `u8 <-> f64` round-trips.
+#[derive(Debug, Clone, PartialEq)]
+pub enum TypedRegisterSlot {
+    /// Raw little-endian byte buffer representation (`Vec<u8>`).
+    Bytes(Vec<u8>),
+    /// Native 32-bit IEEE-754 floating-point lane buffer (`Vec<f32>`, used for `F32` and `Bf16`).
+    F32(Vec<f32>),
+    /// Native 64-bit IEEE-754 floating-point lane buffer (`Vec<f64>`).
+    F64(Vec<f64>),
+    /// Native 32-bit signed integer lane buffer (`Vec<i32>`).
+    I32(Vec<i32>),
+    /// Native 32-bit unsigned integer lane buffer (`Vec<u32>`).
+    U32(Vec<u32>),
+    /// Native 64-bit signed integer lane buffer (`Vec<i64>`).
+    I64(Vec<i64>),
+}
+
+impl Default for TypedRegisterSlot {
+    fn default() -> Self {
+        Self::Bytes(Vec::new())
+    }
+}
+
+/// Rounds an `f32` scalar to IEEE-754 round-to-nearest-even `bf16` 16-bit bits.
+///
+/// # Arguments
+///
+/// * `val` - Input 32-bit IEEE-754 float value.
+#[inline]
+#[allow(clippy::cast_possible_truncation)]
+const fn f32_to_bf16_bits_rne(val: f32) -> u16 {
+    if val.is_nan() {
+        0x7FC0_u16
+    } else {
+        let bits = val.to_bits();
+        let rounded = bits.wrapping_add(0x7FFF + ((bits >> 16) & 1));
+        (rounded >> 16) as u16
+    }
+}
+
+/// Thread-local reusable vector arena (`ExecutionScratchPool`) eliminating per-instruction heap
+/// allocations across [`TpuCoreVmState::execute_compiled_program`].
+#[derive(Debug, Default)]
+pub struct ExecutionScratchPool {
+    /// Recycled `Vec<u8>` buffers.
+    bytes: Vec<Vec<u8>>,
+    /// Recycled `Vec<f32>` buffers.
+    f32s: Vec<Vec<f32>>,
+    /// Recycled `Vec<f64>` buffers.
+    f64s: Vec<Vec<f64>>,
+    /// Recycled `Vec<i32>` buffers.
+    i32s: Vec<Vec<i32>>,
+    /// Recycled `Vec<u32>` buffers.
+    u32s: Vec<Vec<u32>>,
+    /// Recycled `Vec<i64>` buffers.
+    i64s: Vec<Vec<i64>>,
+    /// Persistent L1 strip-mining local register buffer for [`crate::compiler::FusedElementwiseDag`].
+    strip_scratch: Vec<f32>,
+}
+
+thread_local! {
+    /// Per-thread [`ExecutionScratchPool`] reused across VM program executions.
+    static THREAD_EXECUTION_SCRATCH_POOL: RefCell<ExecutionScratchPool> =
+        const { RefCell::new(ExecutionScratchPool::new()) };
+    /// Per-thread monotonic acquisition counter (`!Drop` native TLS fast-path).
+    static THREAD_SCRATCH_POOL_ACQUISITIONS: std::cell::Cell<u64> =
+        const { std::cell::Cell::new(0) };
+}
+
+impl ExecutionScratchPool {
+    /// Creates an empty [`ExecutionScratchPool`].
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            bytes: Vec::new(),
+            f32s: Vec::new(),
+            f64s: Vec::new(),
+            i32s: Vec::new(),
+            u32s: Vec::new(),
+            i64s: Vec::new(),
+            strip_scratch: Vec::new(),
+        }
+    }
+
+    /// Invokes `f` with mutable access to the current thread's [`ExecutionScratchPool`].
+    ///
+    /// # Arguments
+    ///
+    /// * `f` - Closure receiving `&mut ExecutionScratchPool`.
+    pub fn with_thread_local<R, F: FnOnce(&mut Self) -> R>(f: F) -> R {
+        THREAD_SCRATCH_POOL_ACQUISITIONS.with(|c| c.set(c.get().wrapping_add(1)));
+        THREAD_EXECUTION_SCRATCH_POOL.with(|cell| f(&mut cell.borrow_mut()))
+    }
+
+    /// Takes a cleared `Vec<u8>` with at least `min_cap` capacity from the pool.
+    ///
+    /// # Arguments
+    ///
+    /// * `min_cap` - Minimum byte capacity required.
+    #[must_use]
+    pub fn take_bytes(&mut self, min_cap: usize) -> Vec<u8> {
+        self.bytes.pop().map_or_else(
+            || Vec::with_capacity(min_cap),
+            |mut v| {
+                v.clear();
+                if v.capacity() < min_cap {
+                    v.reserve(min_cap - v.len());
+                }
+                v
+            },
+        )
+    }
+
+    /// Returns a `Vec<u8>` buffer to the pool if under retention limits.
+    ///
+    /// # Arguments
+    ///
+    /// * `v` - Byte vector to recycle.
+    pub fn recycle_bytes(&mut self, mut v: Vec<u8>) {
+        if v.capacity() > 0
+            && v.capacity() <= MAX_SCRATCH_RETAIN_BYTES
+            && self.bytes.len() < MAX_SCRATCH_POOL_VECS
+        {
+            v.clear();
+            self.bytes.push(v);
+        }
+    }
+
+    /// Takes a cleared `Vec<f32>` with at least `min_cap` element capacity from the pool.
+    ///
+    /// # Arguments
+    ///
+    /// * `min_cap` - Minimum `f32` element capacity required.
+    #[must_use]
+    pub fn take_f32(&mut self, min_cap: usize) -> Vec<f32> {
+        self.f32s.pop().map_or_else(
+            || Vec::with_capacity(min_cap),
+            |mut v| {
+                v.clear();
+                if v.capacity() < min_cap {
+                    v.reserve(min_cap - v.len());
+                }
+                v
+            },
+        )
+    }
+
+    /// Returns a `Vec<f32>` buffer to the pool if under retention limits.
+    ///
+    /// # Arguments
+    ///
+    /// * `v` - `f32` vector to recycle.
+    pub fn recycle_f32(&mut self, mut v: Vec<f32>) {
+        if v.capacity() > 0
+            && v.capacity().saturating_mul(4) <= MAX_SCRATCH_RETAIN_BYTES
+            && self.f32s.len() < MAX_SCRATCH_POOL_VECS
+        {
+            v.clear();
+            self.f32s.push(v);
+        }
+    }
+
+    /// Takes a cleared `Vec<f64>` with at least `min_cap` element capacity from the pool.
+    ///
+    /// # Arguments
+    ///
+    /// * `min_cap` - Minimum `f64` element capacity required.
+    #[must_use]
+    pub fn take_f64(&mut self, min_cap: usize) -> Vec<f64> {
+        self.f64s.pop().map_or_else(
+            || Vec::with_capacity(min_cap),
+            |mut v| {
+                v.clear();
+                if v.capacity() < min_cap {
+                    v.reserve(min_cap - v.len());
+                }
+                v
+            },
+        )
+    }
+
+    /// Returns a `Vec<f64>` buffer to the pool if under retention limits.
+    ///
+    /// # Arguments
+    ///
+    /// * `v` - `f64` vector to recycle.
+    pub fn recycle_f64(&mut self, mut v: Vec<f64>) {
+        if v.capacity() > 0
+            && v.capacity().saturating_mul(8) <= MAX_SCRATCH_RETAIN_BYTES
+            && self.f64s.len() < MAX_SCRATCH_POOL_VECS
+        {
+            v.clear();
+            self.f64s.push(v);
+        }
+    }
+
+    /// Takes a cleared `Vec<i32>` with at least `min_cap` element capacity from the pool.
+    ///
+    /// # Arguments
+    ///
+    /// * `min_cap` - Minimum `i32` element capacity required.
+    #[must_use]
+    pub fn take_i32(&mut self, min_cap: usize) -> Vec<i32> {
+        self.i32s.pop().map_or_else(
+            || Vec::with_capacity(min_cap),
+            |mut v| {
+                v.clear();
+                if v.capacity() < min_cap {
+                    v.reserve(min_cap - v.len());
+                }
+                v
+            },
+        )
+    }
+
+    /// Returns a `Vec<i32>` buffer to the pool if under retention limits.
+    ///
+    /// # Arguments
+    ///
+    /// * `v` - `i32` vector to recycle.
+    pub fn recycle_i32(&mut self, mut v: Vec<i32>) {
+        if v.capacity() > 0
+            && v.capacity().saturating_mul(4) <= MAX_SCRATCH_RETAIN_BYTES
+            && self.i32s.len() < MAX_SCRATCH_POOL_VECS
+        {
+            v.clear();
+            self.i32s.push(v);
+        }
+    }
+
+    /// Takes a cleared `Vec<u32>` with at least `min_cap` element capacity from the pool.
+    ///
+    /// # Arguments
+    ///
+    /// * `min_cap` - Minimum `u32` element capacity required.
+    #[must_use]
+    pub fn take_u32(&mut self, min_cap: usize) -> Vec<u32> {
+        self.u32s.pop().map_or_else(
+            || Vec::with_capacity(min_cap),
+            |mut v| {
+                v.clear();
+                if v.capacity() < min_cap {
+                    v.reserve(min_cap - v.len());
+                }
+                v
+            },
+        )
+    }
+
+    /// Returns a `Vec<u32>` buffer to the pool if under retention limits.
+    ///
+    /// # Arguments
+    ///
+    /// * `v` - `u32` vector to recycle.
+    pub fn recycle_u32(&mut self, mut v: Vec<u32>) {
+        if v.capacity() > 0
+            && v.capacity().saturating_mul(4) <= MAX_SCRATCH_RETAIN_BYTES
+            && self.u32s.len() < MAX_SCRATCH_POOL_VECS
+        {
+            v.clear();
+            self.u32s.push(v);
+        }
+    }
+
+    /// Takes a cleared `Vec<i64>` with at least `min_cap` element capacity from the pool.
+    ///
+    /// # Arguments
+    ///
+    /// * `min_cap` - Minimum `i64` element capacity required.
+    #[must_use]
+    pub fn take_i64(&mut self, min_cap: usize) -> Vec<i64> {
+        self.i64s.pop().map_or_else(
+            || Vec::with_capacity(min_cap),
+            |mut v| {
+                v.clear();
+                if v.capacity() < min_cap {
+                    v.reserve(min_cap - v.len());
+                }
+                v
+            },
+        )
+    }
+
+    /// Returns a `Vec<i64>` buffer to the pool if under retention limits.
+    ///
+    /// # Arguments
+    ///
+    /// * `v` - `i64` vector to recycle.
+    pub fn recycle_i64(&mut self, mut v: Vec<i64>) {
+        if v.capacity() > 0
+            && v.capacity().saturating_mul(8) <= MAX_SCRATCH_RETAIN_BYTES
+            && self.i64s.len() < MAX_SCRATCH_POOL_VECS
+        {
+            v.clear();
+            self.i64s.push(v);
+        }
+    }
+
+    /// Recycles the backing vector inside a [`TypedRegisterSlot`] into the matching typed freelist.
+    ///
+    /// # Arguments
+    ///
+    /// * `slot` - Owned [`TypedRegisterSlot`] whose buffer is no longer needed.
+    pub fn recycle_slot(&mut self, slot: TypedRegisterSlot) {
+        match slot {
+            TypedRegisterSlot::Bytes(v) => self.recycle_bytes(v),
+            TypedRegisterSlot::F32(v) => self.recycle_f32(v),
+            TypedRegisterSlot::F64(v) => self.recycle_f64(v),
+            TypedRegisterSlot::I32(v) => self.recycle_i32(v),
+            TypedRegisterSlot::U32(v) => self.recycle_u32(v),
+            TypedRegisterSlot::I64(v) => self.recycle_i64(v),
+        }
+    }
+
+    /// Takes the persistent `f32` L1 strip-mining scratch buffer from this pool.
+    #[must_use]
+    pub fn take_strip_scratch(&mut self) -> Vec<f32> {
+        std::mem::take(&mut self.strip_scratch)
+    }
+
+    /// Returns the `f32` L1 strip-mining scratch buffer to this pool.
+    ///
+    /// # Arguments
+    ///
+    /// * `scratch` - Strip-mining scratch buffer to retain.
+    pub fn recycle_strip_scratch(&mut self, scratch: Vec<f32>) {
+        if scratch.capacity().saturating_mul(4) <= MAX_SCRATCH_RETAIN_BYTES {
+            self.strip_scratch = scratch;
+        }
+    }
+}
+
+/// Copies little-endian bytes from `raw` into a typed `Pod` slice `dst`.
+///
+/// # Arguments
+///
+/// * `raw` - Source little-endian byte slice.
+/// * `dst` - Destination mutable `Pod` element slice.
+#[inline]
+fn copy_le_bytes_to_pod<T: bytemuck::Pod>(raw: &[u8], dst: &mut [T]) {
+    let byte_dst = bytemuck::cast_slice_mut::<T, u8>(dst);
+    for (d, &s) in byte_dst.iter_mut().zip(raw) {
+        *d = s;
+    }
+}
+
+impl TypedRegisterSlot {
+    /// Returns the underlying byte slice if `self` is [`Self::Bytes`], or `&[]` otherwise.
+    #[inline]
+    #[must_use]
+    pub fn as_bytes_slice(&self) -> &[u8] {
+        match self {
+            Self::Bytes(v) => v.as_slice(),
+            _ => &[],
+        }
+    }
+
+    /// Returns the underlying `f32` slice if `self` is [`Self::F32`], or `&[]` otherwise.
+    #[inline]
+    #[must_use]
+    pub fn as_f32_slice(&self) -> &[f32] {
+        match self {
+            Self::F32(v) => v.as_slice(),
+            _ => &[],
+        }
+    }
+
+    /// Returns the underlying `f64` slice if `self` is [`Self::F64`], or `&[]` otherwise.
+    #[inline]
+    #[must_use]
+    pub fn as_f64_slice(&self) -> &[f64] {
+        match self {
+            Self::F64(v) => v.as_slice(),
+            _ => &[],
+        }
+    }
+
+    /// Returns the underlying `i32` slice if `self` is [`Self::I32`], or `&[]` otherwise.
+    #[inline]
+    #[must_use]
+    pub fn as_i32_slice(&self) -> &[i32] {
+        match self {
+            Self::I32(v) => v.as_slice(),
+            _ => &[],
+        }
+    }
+
+    /// Returns the underlying `u32` slice if `self` is [`Self::U32`], or `&[]` otherwise.
+    #[inline]
+    #[must_use]
+    pub fn as_u32_slice(&self) -> &[u32] {
+        match self {
+            Self::U32(v) => v.as_slice(),
+            _ => &[],
+        }
+    }
+
+    /// Returns the underlying `i64` slice if `self` is [`Self::I64`], or `&[]` otherwise.
+    #[inline]
+    #[must_use]
+    pub fn as_i64_slice(&self) -> &[i64] {
+        match self {
+            Self::I64(v) => v.as_slice(),
+            _ => &[],
+        }
+    }
+
+    /// Returns `true` if the backing lane or byte vector is empty.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        match self {
+            Self::Bytes(v) => v.is_empty(),
+            Self::F32(v) => v.is_empty(),
+            Self::F64(v) => v.is_empty(),
+            Self::I32(v) => v.is_empty(),
+            Self::U32(v) => v.is_empty(),
+            Self::I64(v) => v.is_empty(),
+        }
+    }
+
+    /// Serializes this [`TypedRegisterSlot`] into its canonical little-endian `Vec<u8>`.
+    #[must_use]
+    pub fn to_le_bytes_vec(&self) -> Vec<u8> {
+        match self {
+            Self::Bytes(b) => b.clone(),
+            Self::F32(v) => bytemuck::cast_slice::<f32, u8>(v).to_vec(),
+            Self::F64(v) => bytemuck::cast_slice::<f64, u8>(v).to_vec(),
+            Self::I32(v) => bytemuck::cast_slice::<i32, u8>(v).to_vec(),
+            Self::U32(v) => bytemuck::cast_slice::<u32, u8>(v).to_vec(),
+            Self::I64(v) => bytemuck::cast_slice::<i64, u8>(v).to_vec(),
+        }
+    }
+
+    /// Serializes this [`TypedRegisterSlot`] into a pooled little-endian `Vec<u8>` from `pool`.
+    ///
+    /// # Arguments
+    ///
+    /// * `pool` - [`ExecutionScratchPool`] providing destination byte buffer capacity.
+    #[must_use]
+    pub fn to_le_bytes_pooled(&self, pool: &mut ExecutionScratchPool) -> Vec<u8> {
+        match self {
+            Self::Bytes(b) => {
+                let mut out = pool.take_bytes(b.len());
+                out.extend_from_slice(b);
+                out
+            }
+            Self::F32(v) => {
+                let raw = bytemuck::cast_slice::<f32, u8>(v);
+                let mut out = pool.take_bytes(raw.len());
+                out.extend_from_slice(raw);
+                out
+            }
+            Self::F64(v) => {
+                let raw = bytemuck::cast_slice::<f64, u8>(v);
+                let mut out = pool.take_bytes(raw.len());
+                out.extend_from_slice(raw);
+                out
+            }
+            Self::I32(v) => {
+                let raw = bytemuck::cast_slice::<i32, u8>(v);
+                let mut out = pool.take_bytes(raw.len());
+                out.extend_from_slice(raw);
+                out
+            }
+            Self::U32(v) => {
+                let raw = bytemuck::cast_slice::<u32, u8>(v);
+                let mut out = pool.take_bytes(raw.len());
+                out.extend_from_slice(raw);
+                out
+            }
+            Self::I64(v) => {
+                let raw = bytemuck::cast_slice::<i64, u8>(v);
+                let mut out = pool.take_bytes(raw.len());
+                out.extend_from_slice(raw);
+                out
+            }
+        }
+    }
+
+    /// Consumes this [`TypedRegisterSlot`], returning its little-endian `Vec<u8>` (zero-copy for
+    /// `Self::Bytes`) and recycling any typed scratch vector back into `pool`.
+    ///
+    /// # Arguments
+    ///
+    /// * `pool` - [`ExecutionScratchPool`] receiving recycled typed vectors and providing byte buffers.
+    #[must_use]
+    pub fn into_le_bytes_vec(self, pool: &mut ExecutionScratchPool) -> Vec<u8> {
+        if let Self::Bytes(b) = self {
+            b
+        } else {
+            let bytes = self.to_le_bytes_pooled(pool);
+            pool.recycle_slot(self);
+            bytes
+        }
+    }
+
+    /// Promotes this slot in-place into `Self::Bytes` if currently holding a typed vector.
+    ///
+    /// # Arguments
+    ///
+    /// * `pool` - [`ExecutionScratchPool`] receiving recycled typed vectors.
+    pub fn ensure_bytes_in_place(&mut self, pool: &mut ExecutionScratchPool) {
+        if !matches!(self, Self::Bytes(_)) {
+            let old = std::mem::take(self);
+            *self = Self::Bytes(old.into_le_bytes_vec(pool));
+        }
+    }
+
+    /// Clones this [`TypedRegisterSlot`] using pre-allocated scratch buffers from `pool`.
+    ///
+    /// # Arguments
+    ///
+    /// * `pool` - [`ExecutionScratchPool`] providing destination vector capacity.
+    #[must_use]
+    pub fn clone_pooled(&self, pool: &mut ExecutionScratchPool) -> Self {
+        match self {
+            Self::Bytes(b) => {
+                let mut out = pool.take_bytes(b.len());
+                out.extend_from_slice(b);
+                Self::Bytes(out)
+            }
+            Self::F32(v) => {
+                let mut out = pool.take_f32(v.len());
+                out.extend_from_slice(v);
+                Self::F32(out)
+            }
+            Self::F64(v) => {
+                let mut out = pool.take_f64(v.len());
+                out.extend_from_slice(v);
+                Self::F64(out)
+            }
+            Self::I32(v) => {
+                let mut out = pool.take_i32(v.len());
+                out.extend_from_slice(v);
+                Self::I32(out)
+            }
+            Self::U32(v) => {
+                let mut out = pool.take_u32(v.len());
+                out.extend_from_slice(v);
+                Self::U32(out)
+            }
+            Self::I64(v) => {
+                let mut out = pool.take_i64(v.len());
+                out.extend_from_slice(v);
+                Self::I64(out)
+            }
+        }
+    }
+
+    /// Returns `true` if any element or byte in this slot is non-zero (boolean `While` / `Conditional` truthiness).
+    #[must_use]
+    pub fn is_truthy(&self) -> bool {
+        match self {
+            Self::Bytes(b) => b.iter().any(|&v| v != 0),
+            Self::F32(v) => v.iter().any(|&x| x != 0.0),
+            Self::F64(v) => v.iter().any(|&x| x != 0.0),
+            Self::I32(v) => v.iter().any(|&x| x != 0),
+            Self::U32(v) => v.iter().any(|&x| x != 0),
+            Self::I64(v) => v.iter().any(|&x| x != 0),
+        }
+    }
+
+    /// Promotes this slot in-place into `Self::F32` when backed by 4-byte-aligned `Bytes`, `U32`, or `I32`.
+    ///
+    /// # Arguments
+    ///
+    /// * `pool` - [`ExecutionScratchPool`] providing `Vec<f32>` capacity.
+    pub fn promote_to_f32_in_place(&mut self, pool: &mut ExecutionScratchPool) -> bool {
+        match std::mem::take(self) {
+            Self::F32(v) => {
+                *self = Self::F32(v);
+                true
+            }
+            Self::U32(old) if !old.is_empty() => {
+                let mut out = pool.take_f32(old.len());
+                out.extend(old.iter().copied().map(f32::from_bits));
+                pool.recycle_u32(old);
+                *self = Self::F32(out);
+                true
+            }
+            Self::I32(old) if !old.is_empty() => {
+                let mut out = pool.take_f32(old.len());
+                #[allow(clippy::cast_sign_loss)]
+                out.extend(old.iter().map(|&x| f32::from_bits(x as u32)));
+                pool.recycle_i32(old);
+                *self = Self::F32(out);
+                true
+            }
+            Self::Bytes(raw) if !raw.is_empty() && (raw.len() % 4) == 0 => {
+                let n = raw.len() / 4;
+                let mut vec_f32 = pool.take_f32(n);
+                vec_f32.resize(n, 0.0_f32);
+                copy_le_bytes_to_pod(&raw, &mut vec_f32);
+                pool.recycle_bytes(raw);
+                *self = Self::F32(vec_f32);
+                true
+            }
+            other => {
+                *self = other;
+                false
+            }
+        }
+    }
+
+    /// Promotes this slot in-place into `Self::F64` when backed by 8-byte-aligned `Bytes` or `I64`.
+    ///
+    /// # Arguments
+    ///
+    /// * `pool` - [`ExecutionScratchPool`] providing `Vec<f64>` capacity.
+    pub fn promote_to_f64_in_place(&mut self, pool: &mut ExecutionScratchPool) -> bool {
+        match std::mem::take(self) {
+            Self::F64(v) => {
+                *self = Self::F64(v);
+                true
+            }
+            Self::I64(old) if !old.is_empty() => {
+                let mut out = pool.take_f64(old.len());
+                #[allow(clippy::cast_sign_loss)]
+                out.extend(old.iter().map(|&x| f64::from_bits(x as u64)));
+                pool.recycle_i64(old);
+                *self = Self::F64(out);
+                true
+            }
+            Self::Bytes(raw) if !raw.is_empty() && (raw.len() % 8) == 0 => {
+                let n = raw.len() / 8;
+                let mut vec_f64 = pool.take_f64(n);
+                vec_f64.resize(n, 0.0_f64);
+                copy_le_bytes_to_pod(&raw, &mut vec_f64);
+                pool.recycle_bytes(raw);
+                *self = Self::F64(vec_f64);
+                true
+            }
+            other => {
+                *self = other;
+                false
+            }
+        }
+    }
+
+    /// Promotes this slot in-place into `Self::I32` when backed by 4-byte-aligned `Bytes`, `U32`, or `F32`.
+    ///
+    /// # Arguments
+    ///
+    /// * `pool` - [`ExecutionScratchPool`] providing `Vec<i32>` capacity.
+    pub fn promote_to_i32_in_place(&mut self, pool: &mut ExecutionScratchPool) -> bool {
+        match std::mem::take(self) {
+            Self::I32(v) => {
+                *self = Self::I32(v);
+                true
+            }
+            Self::U32(old) if !old.is_empty() => {
+                let mut out = pool.take_i32(old.len());
+                #[allow(clippy::cast_possible_wrap)]
+                out.extend(old.iter().map(|&x| x as i32));
+                pool.recycle_u32(old);
+                *self = Self::I32(out);
+                true
+            }
+            Self::F32(old) if !old.is_empty() => {
+                let mut out = pool.take_i32(old.len());
+                #[allow(clippy::cast_possible_wrap)]
+                out.extend(old.iter().map(|&x| x.to_bits() as i32));
+                pool.recycle_f32(old);
+                *self = Self::I32(out);
+                true
+            }
+            Self::Bytes(raw) if !raw.is_empty() && (raw.len() % 4) == 0 => {
+                let n = raw.len() / 4;
+                let mut vec_i32 = pool.take_i32(n);
+                vec_i32.resize(n, 0_i32);
+                copy_le_bytes_to_pod(&raw, &mut vec_i32);
+                pool.recycle_bytes(raw);
+                *self = Self::I32(vec_i32);
+                true
+            }
+            other => {
+                *self = other;
+                false
+            }
+        }
+    }
+
+    /// Promotes this slot in-place into `Self::U32` when backed by 4-byte-aligned `Bytes`, `I32`, or `F32`.
+    ///
+    /// # Arguments
+    ///
+    /// * `pool` - [`ExecutionScratchPool`] providing `Vec<u32>` capacity.
+    pub fn promote_to_u32_in_place(&mut self, pool: &mut ExecutionScratchPool) -> bool {
+        match std::mem::take(self) {
+            Self::U32(v) => {
+                *self = Self::U32(v);
+                true
+            }
+            Self::I32(old) if !old.is_empty() => {
+                let mut out = pool.take_u32(old.len());
+                #[allow(clippy::cast_sign_loss)]
+                out.extend(old.iter().map(|&x| x as u32));
+                pool.recycle_i32(old);
+                *self = Self::U32(out);
+                true
+            }
+            Self::F32(old) if !old.is_empty() => {
+                let mut out = pool.take_u32(old.len());
+                out.extend(old.iter().copied().map(f32::to_bits));
+                pool.recycle_f32(old);
+                *self = Self::U32(out);
+                true
+            }
+            Self::Bytes(raw) if !raw.is_empty() && (raw.len() % 4) == 0 => {
+                let n = raw.len() / 4;
+                let mut vec_u32 = pool.take_u32(n);
+                vec_u32.resize(n, 0_u32);
+                copy_le_bytes_to_pod(&raw, &mut vec_u32);
+                pool.recycle_bytes(raw);
+                *self = Self::U32(vec_u32);
+                true
+            }
+            other => {
+                *self = other;
+                false
+            }
+        }
+    }
+
+    /// Promotes this slot in-place into `Self::I64` when backed by 8-byte-aligned `Bytes` or `F64`.
+    ///
+    /// # Arguments
+    ///
+    /// * `pool` - [`ExecutionScratchPool`] providing `Vec<i64>` capacity.
+    pub fn promote_to_i64_in_place(&mut self, pool: &mut ExecutionScratchPool) -> bool {
+        match std::mem::take(self) {
+            Self::I64(v) => {
+                *self = Self::I64(v);
+                true
+            }
+            Self::F64(old) if !old.is_empty() => {
+                let mut out = pool.take_i64(old.len());
+                #[allow(clippy::cast_possible_wrap)]
+                out.extend(old.iter().map(|&x| x.to_bits() as i64));
+                pool.recycle_f64(old);
+                *self = Self::I64(out);
+                true
+            }
+            Self::Bytes(raw) if !raw.is_empty() && (raw.len() % 8) == 0 => {
+                let n = raw.len() / 8;
+                let mut vec_i64 = pool.take_i64(n);
+                vec_i64.resize(n, 0_i64);
+                copy_le_bytes_to_pod(&raw, &mut vec_i64);
+                pool.recycle_bytes(raw);
+                *self = Self::I64(vec_i64);
+                true
+            }
+            other => {
+                *self = other;
+                false
+            }
+        }
+    }
+}
 
 /// Physical `8 sublanes x 128 lanes` 32-bit word vector register tile (`VregTile2D`).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1292,13 +2060,6 @@ impl TpuCoreVmState {
             .output_shape
             .as_ref()
             .map_or(default_elem_type, |s| s.element_type);
-        for sub_prog in &bundle.attrs.sub_computations {
-            for sub_b in sub_prog {
-                let sub_arch = sub_b.encode_architectural_bundle();
-                self.pc = sub_b.pc_offset;
-                self.step_vliw_bundle(&sub_arch);
-            }
-        }
         let mut oversized_operand = false;
         for (&slot, &op_bytes) in bundle.operand_slots.iter().zip(operands.iter()) {
             #[allow(clippy::cast_possible_truncation)]
@@ -1315,6 +2076,13 @@ impl TpuCoreVmState {
             let preview = &rhs_bytes[..rhs_bytes.len().min(ARCH_TILE_PREVIEW_BYTES)];
             self.mxu_weights = bundle_elem_type.unpack_to_f64_vec(preview);
         }
+        for sub_prog in &bundle.attrs.sub_computations {
+            for sub_b in sub_prog {
+                let sub_arch = sub_b.encode_architectural_bundle();
+                self.pc = sub_b.pc_offset;
+                self.step_vliw_bundle(&sub_arch);
+            }
+        }
         let mut arch_bundle = bundle.encode_architectural_bundle();
         if oversized_operand {
             for mslot in &mut arch_bundle.matrix_slots {
@@ -1329,7 +2097,7 @@ impl TpuCoreVmState {
         #[allow(clippy::cast_possible_truncation)]
         let dst_key = (bundle.output_slot & 255) as u8;
         let eval_preview = &evaluated[..evaluated.len().min(ARCH_TILE_PREVIEW_BYTES)];
-        self.vreg_tiles.insert(dst_key, evaluated.clone());
+        self.vreg_tiles.insert(dst_key, eval_preview.to_vec());
         self.vreg_2d_file
             .insert(dst_key, VregTile2D::from_bytes(eval_preview, 0xFF));
         evaluated
@@ -1548,25 +2316,2706 @@ impl TpuCoreVmState {
                 continue;
             }
             let evaluated = self.step_bundle_with_attrs(bundle, default_elem_type, &op_slices);
-            last_result.clone_from(&evaluated);
             if let Some(dst) = registers.get_mut(bundle.output_slot) {
                 *dst = evaluated;
+            } else {
+                *last_result = evaluated;
             }
         }
     }
 
-    /// Executes a [`CompiledProgram`] across `input_buffers` and returns `output_count` output buffers.
+    /// Writes `new_slot` into `typed_regs[dst_slot]`, recycling any previous slot buffer into `pool`.
     ///
     /// # Arguments
     ///
-    /// * `program` - Lowered [`CompiledProgram`] containing VLIW instruction bundles and output slot mappings.
-    /// * `input_buffers` - Input HBM tensor byte buffers transferred into VMEM slots `0..inputs.len()`.
-    /// * `output_count` - Number of output tensor buffers requested by the caller.
+    /// * `typed_regs` - Mutable slice of active [`TypedRegisterSlot`] registers.
+    /// * `dst_slot` - Target register slot index.
+    /// * `new_slot` - Newly computed [`TypedRegisterSlot`] value.
+    /// * `pool` - [`ExecutionScratchPool`] receiving overwritten buffers.
+    fn store_typed_slot(
+        typed_regs: &mut [TypedRegisterSlot],
+        dst_slot: usize,
+        new_slot: TypedRegisterSlot,
+        pool: &mut ExecutionScratchPool,
+    ) {
+        if let Some(dst) = typed_regs.get_mut(dst_slot) {
+            let old = std::mem::replace(dst, new_slot);
+            pool.recycle_slot(old);
+        } else {
+            pool.recycle_slot(new_slot);
+        }
+    }
+
+    /// Reads a 32-bit little-endian word at `word_idx` from any [`TypedRegisterSlot`] variant
+    /// without mutating or allocating.
+    ///
+    /// # Arguments
+    ///
+    /// * `slot` - Source [`TypedRegisterSlot`].
+    /// * `word_idx` - 32-bit word offset within `slot`.
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    fn read_typed_reg_u32_word(slot: &TypedRegisterSlot, word_idx: usize) -> u32 {
+        match slot {
+            TypedRegisterSlot::U32(v) => v.get(word_idx).copied().unwrap_or(0),
+            TypedRegisterSlot::I32(v) => v.get(word_idx).copied().unwrap_or(0) as u32,
+            TypedRegisterSlot::F32(v) => v.get(word_idx).copied().unwrap_or(0.0).to_bits(),
+            TypedRegisterSlot::I64(v) => {
+                let raw = v.get(word_idx / 2).copied().unwrap_or(0) as u64;
+                if (word_idx & 1) == 1 {
+                    (raw >> 32) as u32
+                } else {
+                    raw as u32
+                }
+            }
+            TypedRegisterSlot::F64(v) => {
+                let raw = v.get(word_idx / 2).copied().unwrap_or(0.0).to_bits();
+                if (word_idx & 1) == 1 {
+                    (raw >> 32) as u32
+                } else {
+                    raw as u32
+                }
+            }
+            TypedRegisterSlot::Bytes(b) => {
+                let start = word_idx * 4;
+                b.get(start..start + 4)
+                    .and_then(|s| <[u8; 4]>::try_from(s).ok())
+                    .map_or(0, u32::from_le_bytes)
+            }
+        }
+    }
+
+    /// Returns `true` if `slot` holds an 8-byte scalar (e.g. `S64` / `U64` seed).
+    ///
+    /// # Arguments
+    ///
+    /// * `slot` - Source [`TypedRegisterSlot`].
+    fn typed_reg_is_64bit_seed(slot: &TypedRegisterSlot) -> bool {
+        match slot {
+            TypedRegisterSlot::I64(v) => !v.is_empty(),
+            TypedRegisterSlot::F64(v) => !v.is_empty(),
+            TypedRegisterSlot::Bytes(b) => b.len() >= 8,
+            TypedRegisterSlot::U32(v) => v.len() >= 2,
+            TypedRegisterSlot::I32(v) => v.len() >= 2,
+            TypedRegisterSlot::F32(v) => v.len() >= 2,
+        }
+    }
+
+    /// Decodes a `[u32; 2]` Threefry/Philox key directly from [`TypedRegisterSlot`] operands.
+    ///
+    /// # Arguments
+    ///
+    /// * `key_mode` - [`crate::compiler::PrngKeyInputMode`] specifying key operand layout.
+    /// * `operand_slots` - Bundle operand slot indices.
+    /// * `typed_regs` - Active [`TypedRegisterSlot`] register slice.
+    fn decode_prng_key_typed(
+        key_mode: crate::compiler::PrngKeyInputMode,
+        operand_slots: &[usize],
+        typed_regs: &[TypedRegisterSlot],
+    ) -> [u32; 2] {
+        let s0 = operand_slots.first().and_then(|&i| typed_regs.get(i));
+        match key_mode {
+            crate::compiler::PrngKeyInputMode::ScalarSeed => s0.map_or([0, 0], |reg0| {
+                if Self::typed_reg_is_64bit_seed(reg0) {
+                    [
+                        Self::read_typed_reg_u32_word(reg0, 1),
+                        Self::read_typed_reg_u32_word(reg0, 0),
+                    ]
+                } else {
+                    [0_u32, Self::read_typed_reg_u32_word(reg0, 0)]
+                }
+            }),
+            crate::compiler::PrngKeyInputMode::PackedKey2xU32 => s0.map_or([0, 0], |reg0| {
+                [
+                    Self::read_typed_reg_u32_word(reg0, 0),
+                    Self::read_typed_reg_u32_word(reg0, 1),
+                ]
+            }),
+            crate::compiler::PrngKeyInputMode::SplitKeyWords => {
+                let w0 = s0.map_or(0, |r| Self::read_typed_reg_u32_word(r, 0));
+                let w1 = operand_slots
+                    .get(1)
+                    .and_then(|&i| typed_regs.get(i))
+                    .map_or(0, |r| Self::read_typed_reg_u32_word(r, 0));
+                [w0, w1]
+            }
+        }
+    }
+
+    /// Evaluates a [`crate::compiler::TpuOpCode::Threefry2x32Fused`] bundle directly into pooled
+    /// [`TypedRegisterSlot`] buffers without intermediate byte-buffer allocations.
+    ///
+    /// # Arguments
+    ///
+    /// * `bundle` - Fused PRNG [`TpuInstructionBundle`].
+    /// * `typed_regs` - Active [`TypedRegisterSlot`] register file.
+    /// * `pool` - Thread-local [`ExecutionScratchPool`].
+    #[allow(
+        clippy::too_many_lines,
+        clippy::cast_precision_loss,
+        clippy::cast_possible_wrap,
+        clippy::cast_possible_truncation
+    )]
+    fn try_step_threefry_fused_typed(
+        &mut self,
+        bundle: &TpuInstructionBundle,
+        typed_regs: &mut [TypedRegisterSlot],
+        pool: &mut ExecutionScratchPool,
+    ) -> bool {
+        use crate::compiler::{PrngKeyInputMode, RngDistributionFusionAttr};
+        let fallback_elems = bundle
+            .attrs
+            .output_shape
+            .as_ref()
+            .map_or(4, |s| s.element_count().max(1));
+        let default_attr = RngDistributionFusionAttr::RawBits {
+            key_mode: if bundle.operand_slots.len() >= 2 {
+                PrngKeyInputMode::SplitKeyWords
+            } else {
+                PrngKeyInputMode::ScalarSeed
+            },
+            half_lanes: fallback_elems.div_ceil(2),
+            output_elems: fallback_elems,
+            iota_counters: true,
+        };
+        let attr = bundle.attrs.prng_fusion.as_ref().unwrap_or(&default_attr);
+        let result_slot = match attr {
+            RngDistributionFusionAttr::RawBits {
+                key_mode,
+                half_lanes,
+                output_elems,
+                iota_counters: true,
+            } => {
+                let key = Self::decode_prng_key_typed(*key_mode, &bundle.operand_slots, typed_regs);
+                let cap = (*output_elems).max(half_lanes.saturating_mul(2));
+                let mut words = pool.take_u32(cap);
+                words.resize(cap, 0_u32);
+                SimulatedTpuHal::eval_threefry2x32_iota_planar_u32(
+                    key,
+                    *half_lanes,
+                    *output_elems,
+                    &mut words,
+                );
+                words.truncate(*output_elems);
+                TypedRegisterSlot::U32(words)
+            }
+            RngDistributionFusionAttr::KeySplit {
+                key_mode,
+                num_keys,
+                convert_to_f32,
+            } => {
+                let key = Self::decode_prng_key_typed(*key_mode, &bundle.operand_slots, typed_regs);
+                let total = num_keys.saturating_mul(2);
+                let mut words = pool.take_u32(total);
+                words.resize(total, 0_u32);
+                SimulatedTpuHal::eval_threefry2x32_iota_planar_u32(
+                    key, *num_keys, total, &mut words,
+                );
+                if *convert_to_f32 {
+                    let mut floats = pool.take_f32(total);
+                    floats.extend(words.iter().map(|&w| w as f32));
+                    pool.recycle_u32(words);
+                    TypedRegisterSlot::F32(floats)
+                } else {
+                    TypedRegisterSlot::U32(words)
+                }
+            }
+            RngDistributionFusionAttr::UniformF32 {
+                key_mode,
+                half_lanes,
+                output_elems,
+                iota_counters: true,
+                mantissa_shift,
+                const_minval_bits,
+                const_maxval_bits,
+            } => {
+                let key = Self::decode_prng_key_typed(*key_mode, &bundle.operand_slots, typed_regs);
+                let idx = key_mode.key_operand_count();
+                let minval = const_minval_bits.map_or_else(
+                    || {
+                        bundle
+                            .operand_slots
+                            .get(idx)
+                            .and_then(|&s| typed_regs.get(s))
+                            .map_or(0.0_f32, |r| {
+                                f32::from_bits(Self::read_typed_reg_u32_word(r, 0))
+                            })
+                    },
+                    f32::from_bits,
+                );
+                let maxval = const_maxval_bits.map_or_else(
+                    || {
+                        bundle
+                            .operand_slots
+                            .get(idx + 1)
+                            .and_then(|&s| typed_regs.get(s))
+                            .map_or(1.0_f32, |r| {
+                                f32::from_bits(Self::read_typed_reg_u32_word(r, 0))
+                            })
+                    },
+                    f32::from_bits,
+                );
+                let mut out = pool.take_f32(*output_elems);
+                out.resize(*output_elems, 0.0_f32);
+                SimulatedTpuHal::eval_threefry2x32_uniform_f32(
+                    key,
+                    *half_lanes,
+                    *output_elems,
+                    *mantissa_shift,
+                    minval,
+                    maxval,
+                    &mut out,
+                );
+                TypedRegisterSlot::F32(out)
+            }
+            RngDistributionFusionAttr::NormalF32 {
+                key_mode,
+                half_lanes,
+                output_elems,
+                iota_counters: true,
+            } => {
+                let key = Self::decode_prng_key_typed(*key_mode, &bundle.operand_slots, typed_regs);
+                let mut out = pool.take_f32(*output_elems);
+                out.resize(*output_elems, 0.0_f32);
+                SimulatedTpuHal::eval_threefry2x32_normal_f32(
+                    key,
+                    *half_lanes,
+                    *output_elems,
+                    &mut out,
+                );
+                TypedRegisterSlot::F32(out)
+            }
+            RngDistributionFusionAttr::RandIntI32 {
+                key_mode,
+                half_lanes,
+                output_elems,
+                const_minval,
+                const_maxval,
+            } => {
+                let key = Self::decode_prng_key_typed(*key_mode, &bundle.operand_slots, typed_regs);
+                let idx = key_mode.key_operand_count();
+                let minval = const_minval.unwrap_or_else(|| {
+                    bundle
+                        .operand_slots
+                        .get(idx)
+                        .and_then(|&s| typed_regs.get(s))
+                        .map_or(0_i32, |r| Self::read_typed_reg_u32_word(r, 0) as i32)
+                });
+                let maxval = const_maxval.unwrap_or_else(|| {
+                    bundle
+                        .operand_slots
+                        .get(idx + 1)
+                        .and_then(|&s| typed_regs.get(s))
+                        .map_or(1_i32, |r| Self::read_typed_reg_u32_word(r, 0) as i32)
+                });
+                let mut out = pool.take_i32(*output_elems);
+                out.resize(*output_elems, 0_i32);
+                SimulatedTpuHal::eval_threefry2x32_randint_i32(
+                    key,
+                    *half_lanes,
+                    *output_elems,
+                    minval,
+                    maxval,
+                    &mut out,
+                );
+                TypedRegisterSlot::I32(out)
+            }
+            RngDistributionFusionAttr::Philox4x32 {
+                key_mode,
+                output_elems,
+            } => {
+                let key = Self::decode_prng_key_typed(*key_mode, &bundle.operand_slots, typed_regs);
+                let blocks = output_elems.div_ceil(4);
+                let mut words = pool.take_u32(blocks.saturating_mul(4));
+                for blk in 0..blocks {
+                    let quad = SimulatedTpuHal::philox4x32_10(key, [blk as u32, 0, 0, 0]);
+                    words.extend_from_slice(&quad);
+                }
+                words.truncate(*output_elems);
+                TypedRegisterSlot::U32(words)
+            }
+            _ => return false,
+        };
+        self.pc = bundle.pc_offset;
+        self.cycles_executed = self.cycles_executed.saturating_add(1);
+        Self::store_typed_slot(typed_regs, bundle.output_slot, result_slot, pool);
+        true
+    }
+
+    /// Evaluates 1D `Iota`, 32-bit `BitcastConvert`, `Convert`, scalar `BroadcastInDim`, 1D `Slice`,
+    /// and rank-1 `Concatenate` directly over [`TypedRegisterSlot`] lanes.
+    ///
+    /// # Arguments
+    ///
+    /// * `bundle` - Lowered [`TpuInstructionBundle`] to evaluate.
+    /// * `in_et` - Resolved primary input [`ElementType`].
+    /// * `out_et` - Resolved output [`ElementType`].
+    /// * `typed_regs` - Active [`TypedRegisterSlot`] register slice.
+    /// * `pool` - Thread-local [`ExecutionScratchPool`].
+    #[allow(
+        clippy::too_many_lines,
+        clippy::indexing_slicing,
+        clippy::cast_possible_truncation,
+        clippy::cast_possible_wrap,
+        clippy::cast_sign_loss,
+        clippy::cast_precision_loss
+    )]
+    fn try_step_typed_convert_or_shape(
+        &mut self,
+        bundle: &TpuInstructionBundle,
+        in_et: ElementType,
+        out_et: ElementType,
+        typed_regs: &mut [TypedRegisterSlot],
+        pool: &mut ExecutionScratchPool,
+    ) -> bool {
+        use crate::compiler::TpuOpCode;
+        if bundle.opcode == TpuOpCode::Iota
+            && let Some(out_sh) = &bundle.attrs.output_shape
+            && out_sh.dims.len() == 1
+        {
+            let n = out_sh.element_count();
+            let slot = match out_et {
+                ElementType::U32 => {
+                    let mut v = pool.take_u32(n);
+                    v.extend((0..n).map(|i| i as u32));
+                    TypedRegisterSlot::U32(v)
+                }
+                ElementType::S32 => {
+                    let mut v = pool.take_i32(n);
+                    v.extend((0..n).map(|i| i as i32));
+                    TypedRegisterSlot::I32(v)
+                }
+                ElementType::F32 => {
+                    let mut v = pool.take_f32(n);
+                    v.extend((0..n).map(|i| i as f32));
+                    TypedRegisterSlot::F32(v)
+                }
+                _ => return false,
+            };
+            self.pc = bundle.pc_offset;
+            self.cycles_executed = self.cycles_executed.saturating_add(1);
+            Self::store_typed_slot(typed_regs, bundle.output_slot, slot, pool);
+            return true;
+        }
+
+        if bundle.opcode == TpuOpCode::Concatenate
+            && bundle.attrs.concat_dim == 0
+            && !bundle.operand_slots.is_empty()
+            && bundle
+                .attrs
+                .output_shape
+                .as_ref()
+                .is_some_and(|s| s.dims.len() == 1)
+            && bundle.operand_slots.iter().all(|&s| s < typed_regs.len())
+        {
+            match out_et {
+                ElementType::U32 => {
+                    for &s in &bundle.operand_slots {
+                        if !typed_regs[s].promote_to_u32_in_place(pool) {
+                            return false;
+                        }
+                    }
+                    let mut out = pool.take_u32(
+                        bundle
+                            .attrs
+                            .output_shape
+                            .as_ref()
+                            .map_or(0, crate::types::Shape::element_count),
+                    );
+                    for &s in &bundle.operand_slots {
+                        out.extend_from_slice(typed_regs[s].as_u32_slice());
+                    }
+                    self.pc = bundle.pc_offset;
+                    self.cycles_executed = self.cycles_executed.saturating_add(1);
+                    Self::store_typed_slot(
+                        typed_regs,
+                        bundle.output_slot,
+                        TypedRegisterSlot::U32(out),
+                        pool,
+                    );
+                    return true;
+                }
+                ElementType::S32 => {
+                    for &s in &bundle.operand_slots {
+                        if !typed_regs[s].promote_to_i32_in_place(pool) {
+                            return false;
+                        }
+                    }
+                    let mut out = pool.take_i32(
+                        bundle
+                            .attrs
+                            .output_shape
+                            .as_ref()
+                            .map_or(0, crate::types::Shape::element_count),
+                    );
+                    for &s in &bundle.operand_slots {
+                        out.extend_from_slice(typed_regs[s].as_i32_slice());
+                    }
+                    self.pc = bundle.pc_offset;
+                    self.cycles_executed = self.cycles_executed.saturating_add(1);
+                    Self::store_typed_slot(
+                        typed_regs,
+                        bundle.output_slot,
+                        TypedRegisterSlot::I32(out),
+                        pool,
+                    );
+                    return true;
+                }
+                ElementType::F32 => {
+                    for &s in &bundle.operand_slots {
+                        if !typed_regs[s].promote_to_f32_in_place(pool) {
+                            return false;
+                        }
+                    }
+                    let mut out = pool.take_f32(
+                        bundle
+                            .attrs
+                            .output_shape
+                            .as_ref()
+                            .map_or(0, crate::types::Shape::element_count),
+                    );
+                    for &s in &bundle.operand_slots {
+                        out.extend_from_slice(typed_regs[s].as_f32_slice());
+                    }
+                    self.pc = bundle.pc_offset;
+                    self.cycles_executed = self.cycles_executed.saturating_add(1);
+                    Self::store_typed_slot(
+                        typed_regs,
+                        bundle.output_slot,
+                        TypedRegisterSlot::F32(out),
+                        pool,
+                    );
+                    return true;
+                }
+                _ => return false,
+            }
+        }
+
+        if bundle.opcode == TpuOpCode::Concatenate
+            && out_et == ElementType::F32
+            && !bundle.operand_slots.is_empty()
+            && let Some(out_sh) = &bundle.attrs.output_shape
+            && out_sh.dims.len() == 2
+            && bundle.attrs.input_shapes.len() == bundle.operand_slots.len()
+            && bundle.operand_slots.iter().all(|&s| s < typed_regs.len())
+        {
+            for &s in &bundle.operand_slots {
+                if !typed_regs[s].promote_to_f32_in_place(pool) {
+                    return false;
+                }
+            }
+            let total_elems = out_sh.element_count();
+            let mut out = pool.take_f32(total_elems);
+            if bundle.attrs.concat_dim == 0 {
+                for &s in &bundle.operand_slots {
+                    out.extend_from_slice(typed_regs[s].as_f32_slice());
+                }
+            } else if bundle.attrs.concat_dim == 1 {
+                let rows = usize::try_from(out_sh.dims.first().copied().unwrap_or(0)).unwrap_or(0);
+                for r in 0..rows {
+                    for (op_i, &s) in bundle.operand_slots.iter().enumerate() {
+                        let cols_i = bundle
+                            .attrs
+                            .input_shapes
+                            .get(op_i)
+                            .and_then(|sh| sh.dims.get(1).copied())
+                            .and_then(|d| usize::try_from(d).ok())
+                            .unwrap_or(0);
+                        if let Some(row_sl) = typed_regs[s]
+                            .as_f32_slice()
+                            .get(r * cols_i..(r + 1) * cols_i)
+                        {
+                            out.extend_from_slice(row_sl);
+                        }
+                    }
+                }
+            } else {
+                pool.recycle_f32(out);
+                return false;
+            }
+            if out.len() != total_elems {
+                pool.recycle_f32(out);
+                return false;
+            }
+            self.pc = bundle.pc_offset;
+            self.cycles_executed = self.cycles_executed.saturating_add(1);
+            Self::store_typed_slot(
+                typed_regs,
+                bundle.output_slot,
+                TypedRegisterSlot::F32(out),
+                pool,
+            );
+            return true;
+        }
+
+        if bundle.opcode == TpuOpCode::Pad
+            && in_et == ElementType::F32
+            && out_et == ElementType::F32
+            && bundle.operand_slots.len() == 2
+            && let (Some(in_sh), Some(out_sh)) = (
+                bundle.attrs.input_shapes.first(),
+                bundle.attrs.output_shape.as_ref(),
+            )
+            && in_sh.dims.len() == 2
+            && out_sh.dims.len() == 2
+            && bundle.attrs.pad_interior.iter().all(|&p| p == 0)
+        {
+            let s_in = bundle.operand_slots[0];
+            let s_pv = bundle.operand_slots[1];
+            if s_in < typed_regs.len()
+                && s_pv < typed_regs.len()
+                && typed_regs[s_in].promote_to_f32_in_place(pool)
+                && typed_regs[s_pv].promote_to_f32_in_place(pool)
+            {
+                let src = typed_regs[s_in].as_f32_slice();
+                let pv = typed_regs[s_pv].as_f32_slice();
+                let in_r = usize::try_from(in_sh.dims[0]).unwrap_or(0);
+                let in_c = usize::try_from(in_sh.dims[1]).unwrap_or(0);
+                let out_r = usize::try_from(out_sh.dims[0]).unwrap_or(0);
+                let out_c = usize::try_from(out_sh.dims[1]).unwrap_or(0);
+                let low_r = bundle.attrs.pad_edge_low.first().copied().unwrap_or(0);
+                let low_c = bundle.attrs.pad_edge_low.get(1).copied().unwrap_or(0);
+                let fill = pv.first().copied().unwrap_or(0.0_f32);
+                let mut out = pool.take_f32(out_r * out_c);
+                out.resize(out_r * out_c, fill);
+                for r in 0..in_r {
+                    let dr = r + low_r;
+                    if dr < out_r
+                        && let (Some(src_row), Some(dst_row)) = (
+                            src.get(r * in_c..(r + 1) * in_c),
+                            out.get_mut(dr * out_c + low_c..dr * out_c + low_c + in_c),
+                        )
+                    {
+                        dst_row.copy_from_slice(src_row);
+                    }
+                }
+                self.pc = bundle.pc_offset;
+                self.cycles_executed = self.cycles_executed.saturating_add(1);
+                Self::store_typed_slot(
+                    typed_regs,
+                    bundle.output_slot,
+                    TypedRegisterSlot::F32(out),
+                    pool,
+                );
+                return true;
+            }
+        }
+
+        if bundle.operand_slots.len() != 1 {
+            return false;
+        }
+        let s0 = bundle.operand_slots[0];
+        if s0 >= typed_regs.len() {
+            return false;
+        }
+
+        if bundle.opcode == TpuOpCode::BitcastConvert
+            && matches!(
+                in_et,
+                ElementType::F32 | ElementType::U32 | ElementType::S32
+            )
+            && matches!(
+                out_et,
+                ElementType::F32 | ElementType::U32 | ElementType::S32
+            )
+        {
+            let mut cloned = typed_regs[s0].clone_pooled(pool);
+            let ok = match out_et {
+                ElementType::F32 => cloned.promote_to_f32_in_place(pool),
+                ElementType::U32 => cloned.promote_to_u32_in_place(pool),
+                _ => cloned.promote_to_i32_in_place(pool),
+            };
+            if !ok {
+                pool.recycle_slot(cloned);
+                return false;
+            }
+            self.pc = bundle.pc_offset;
+            self.cycles_executed = self.cycles_executed.saturating_add(1);
+            Self::store_typed_slot(typed_regs, bundle.output_slot, cloned, pool);
+            return true;
+        }
+
+        if bundle.opcode == TpuOpCode::Convert {
+            let converted = match (in_et, out_et) {
+                (ElementType::U32, ElementType::F32)
+                    if typed_regs[s0].promote_to_u32_in_place(pool) =>
+                {
+                    let src = typed_regs[s0].as_u32_slice();
+                    let mut out = pool.take_f32(src.len());
+                    out.extend(src.iter().map(|&x| x as f32));
+                    TypedRegisterSlot::F32(out)
+                }
+                (ElementType::S32, ElementType::F32)
+                    if typed_regs[s0].promote_to_i32_in_place(pool) =>
+                {
+                    let src = typed_regs[s0].as_i32_slice();
+                    let mut out = pool.take_f32(src.len());
+                    out.extend(src.iter().map(|&x| x as f32));
+                    TypedRegisterSlot::F32(out)
+                }
+                (ElementType::F32, ElementType::S32)
+                    if typed_regs[s0].promote_to_f32_in_place(pool) =>
+                {
+                    let src = typed_regs[s0].as_f32_slice();
+                    let mut out = pool.take_i32(src.len());
+                    out.extend(src.iter().map(|&x| x as i32));
+                    TypedRegisterSlot::I32(out)
+                }
+                (ElementType::F32, ElementType::U32)
+                    if typed_regs[s0].promote_to_f32_in_place(pool) =>
+                {
+                    let src = typed_regs[s0].as_f32_slice();
+                    let mut out = pool.take_u32(src.len());
+                    out.extend(src.iter().map(|&x| x as u32));
+                    TypedRegisterSlot::U32(out)
+                }
+                (ElementType::U32, ElementType::S32) | (ElementType::S32, ElementType::U32) => {
+                    let mut cloned = typed_regs[s0].clone_pooled(pool);
+                    let ok = if out_et == ElementType::S32 {
+                        cloned.promote_to_i32_in_place(pool)
+                    } else {
+                        cloned.promote_to_u32_in_place(pool)
+                    };
+                    if !ok {
+                        pool.recycle_slot(cloned);
+                        return false;
+                    }
+                    cloned
+                }
+                (ElementType::Pred, ElementType::F32 | ElementType::S32 | ElementType::U32) => {
+                    typed_regs[s0].ensure_bytes_in_place(pool);
+                    let b = typed_regs[s0].as_bytes_slice();
+                    match out_et {
+                        ElementType::F32 => {
+                            let mut out = pool.take_f32(b.len());
+                            out.extend(b.iter().map(|&v| if v != 0 { 1.0_f32 } else { 0.0_f32 }));
+                            TypedRegisterSlot::F32(out)
+                        }
+                        ElementType::S32 => {
+                            let mut out = pool.take_i32(b.len());
+                            out.extend(b.iter().map(|&v| i32::from(v != 0)));
+                            TypedRegisterSlot::I32(out)
+                        }
+                        _ => {
+                            let mut out = pool.take_u32(b.len());
+                            out.extend(b.iter().map(|&v| u32::from(v != 0)));
+                            TypedRegisterSlot::U32(out)
+                        }
+                    }
+                }
+                _ => return false,
+            };
+            self.pc = bundle.pc_offset;
+            self.cycles_executed = self.cycles_executed.saturating_add(1);
+            Self::store_typed_slot(typed_regs, bundle.output_slot, converted, pool);
+            return true;
+        }
+
+        if bundle.opcode == TpuOpCode::Transpose
+            && in_et == ElementType::F32
+            && out_et == ElementType::F32
+            && let Some(in_sh) = bundle.attrs.input_shapes.first()
+            && in_sh.dims.len() == 2
+            && bundle.attrs.permutation == [1, 0]
+            && typed_regs[s0].promote_to_f32_in_place(pool)
+        {
+            let src = typed_regs[s0].as_f32_slice();
+            let rows = usize::try_from(in_sh.dims[0]).unwrap_or(0);
+            let cols = usize::try_from(in_sh.dims[1]).unwrap_or(0);
+            if rows * cols == src.len() {
+                let mut out = pool.take_f32(src.len());
+                out.resize(src.len(), 0.0_f32);
+                for r in 0..rows {
+                    for c in 0..cols {
+                        out[c * rows + r] = src[r * cols + c];
+                    }
+                }
+                self.pc = bundle.pc_offset;
+                self.cycles_executed = self.cycles_executed.saturating_add(1);
+                Self::store_typed_slot(
+                    typed_regs,
+                    bundle.output_slot,
+                    TypedRegisterSlot::F32(out),
+                    pool,
+                );
+                return true;
+            }
+        }
+
+        if bundle.opcode == TpuOpCode::BroadcastInDim
+            && in_et == out_et
+            && let (Some(in_sh), Some(out_sh)) = (
+                bundle.attrs.input_shapes.first(),
+                bundle.attrs.output_shape.as_ref(),
+            )
+        {
+            let count = out_sh.element_count();
+            if in_sh.element_count() == 1 {
+                let broadcasted = match out_et {
+                    ElementType::F32 if typed_regs[s0].promote_to_f32_in_place(pool) => {
+                        let val = typed_regs[s0]
+                            .as_f32_slice()
+                            .first()
+                            .copied()
+                            .unwrap_or(0.0_f32);
+                        let mut out = pool.take_f32(count);
+                        out.resize(count, val);
+                        TypedRegisterSlot::F32(out)
+                    }
+                    ElementType::U32 if typed_regs[s0].promote_to_u32_in_place(pool) => {
+                        let val = typed_regs[s0]
+                            .as_u32_slice()
+                            .first()
+                            .copied()
+                            .unwrap_or(0_u32);
+                        let mut out = pool.take_u32(count);
+                        out.resize(count, val);
+                        TypedRegisterSlot::U32(out)
+                    }
+                    ElementType::S32 if typed_regs[s0].promote_to_i32_in_place(pool) => {
+                        let val = typed_regs[s0]
+                            .as_i32_slice()
+                            .first()
+                            .copied()
+                            .unwrap_or(0_i32);
+                        let mut out = pool.take_i32(count);
+                        out.resize(count, val);
+                        TypedRegisterSlot::I32(out)
+                    }
+                    ElementType::Pred => {
+                        typed_regs[s0].ensure_bytes_in_place(pool);
+                        let val = u8::from(
+                            typed_regs[s0]
+                                .as_bytes_slice()
+                                .first()
+                                .copied()
+                                .unwrap_or(0)
+                                != 0,
+                        );
+                        let mut out = pool.take_bytes(count);
+                        out.resize(count, val);
+                        TypedRegisterSlot::Bytes(out)
+                    }
+                    _ => return false,
+                };
+                self.pc = bundle.pc_offset;
+                self.cycles_executed = self.cycles_executed.saturating_add(1);
+                Self::store_typed_slot(typed_regs, bundle.output_slot, broadcasted, pool);
+                return true;
+            }
+            if out_et == ElementType::F32
+                && out_sh.dims.len() == 2
+                && typed_regs[s0].promote_to_f32_in_place(pool)
+            {
+                let src = typed_regs[s0].as_f32_slice();
+                let rows = usize::try_from(out_sh.dims[0]).unwrap_or(0);
+                let cols = usize::try_from(out_sh.dims[1]).unwrap_or(0);
+                let is_row = (in_sh.dims.len() == 1
+                    && bundle.attrs.broadcast_dims == [0]
+                    && src.len() == rows)
+                    || (in_sh.dims.len() == 2
+                        && bundle.attrs.broadcast_dims == [0, 1]
+                        && in_sh.dims[0] == out_sh.dims[0]
+                        && in_sh.dims[1] == 1
+                        && src.len() == rows);
+                let is_col = (in_sh.dims.len() == 1
+                    && bundle.attrs.broadcast_dims == [1]
+                    && src.len() == cols)
+                    || (in_sh.dims.len() == 2
+                        && bundle.attrs.broadcast_dims == [0, 1]
+                        && in_sh.dims[0] == 1
+                        && in_sh.dims[1] == out_sh.dims[1]
+                        && src.len() == cols);
+                if is_row {
+                    let mut out = pool.take_f32(rows * cols);
+                    for &v in src {
+                        for _ in 0..cols {
+                            out.push(v);
+                        }
+                    }
+                    self.pc = bundle.pc_offset;
+                    self.cycles_executed = self.cycles_executed.saturating_add(1);
+                    Self::store_typed_slot(
+                        typed_regs,
+                        bundle.output_slot,
+                        TypedRegisterSlot::F32(out),
+                        pool,
+                    );
+                    return true;
+                }
+                if is_col {
+                    let mut out = pool.take_f32(rows * cols);
+                    for _ in 0..rows {
+                        out.extend_from_slice(src);
+                    }
+                    self.pc = bundle.pc_offset;
+                    self.cycles_executed = self.cycles_executed.saturating_add(1);
+                    Self::store_typed_slot(
+                        typed_regs,
+                        bundle.output_slot,
+                        TypedRegisterSlot::F32(out),
+                        pool,
+                    );
+                    return true;
+                }
+            }
+        }
+
+        if bundle.opcode == TpuOpCode::Slice
+            && in_et == ElementType::F32
+            && out_et == ElementType::F32
+            && bundle.attrs.slice_starts.len() == 2
+            && bundle.attrs.slice_limits.len() == 2
+            && bundle.attrs.slice_strides.iter().all(|&st| st <= 1)
+            && let Some(in_sh) = bundle.attrs.input_shapes.first()
+            && in_sh.dims.len() == 2
+            && typed_regs[s0].promote_to_f32_in_place(pool)
+        {
+            let src = typed_regs[s0].as_f32_slice();
+            let in_r = usize::try_from(in_sh.dims[0]).unwrap_or(0);
+            let in_c = usize::try_from(in_sh.dims[1]).unwrap_or(0);
+            let r0 = bundle.attrs.slice_starts[0].min(in_r);
+            let r1 = bundle.attrs.slice_limits[0].min(in_r).max(r0);
+            let c0 = bundle.attrs.slice_starts[1].min(in_c);
+            let c1 = bundle.attrs.slice_limits[1].min(in_c).max(c0);
+            let mut out = pool.take_f32((r1 - r0) * (c1 - c0));
+            for r in r0..r1 {
+                if let Some(sl) = src.get(r * in_c + c0..r * in_c + c1) {
+                    out.extend_from_slice(sl);
+                }
+            }
+            self.pc = bundle.pc_offset;
+            self.cycles_executed = self.cycles_executed.saturating_add(1);
+            Self::store_typed_slot(
+                typed_regs,
+                bundle.output_slot,
+                TypedRegisterSlot::F32(out),
+                pool,
+            );
+            return true;
+        }
+
+        if bundle.opcode == TpuOpCode::Slice
+            && in_et == out_et
+            && bundle.attrs.slice_starts.len() == 1
+            && bundle.attrs.slice_limits.len() == 1
+            && bundle.attrs.slice_strides.first().copied().unwrap_or(1) == 1
+            && bundle
+                .attrs
+                .input_shapes
+                .first()
+                .is_none_or(|s| s.dims.len() == 1)
+        {
+            let start = bundle.attrs.slice_starts[0];
+            let limit = bundle.attrs.slice_limits[0];
+            let sliced = match out_et {
+                ElementType::U32 if typed_regs[s0].promote_to_u32_in_place(pool) => {
+                    let src = typed_regs[s0].as_u32_slice();
+                    let st = start.min(src.len());
+                    let lim = limit.min(src.len()).max(st);
+                    let mut out = pool.take_u32(lim - st);
+                    out.extend_from_slice(&src[st..lim]);
+                    TypedRegisterSlot::U32(out)
+                }
+                ElementType::S32 if typed_regs[s0].promote_to_i32_in_place(pool) => {
+                    let src = typed_regs[s0].as_i32_slice();
+                    let st = start.min(src.len());
+                    let lim = limit.min(src.len()).max(st);
+                    let mut out = pool.take_i32(lim - st);
+                    out.extend_from_slice(&src[st..lim]);
+                    TypedRegisterSlot::I32(out)
+                }
+                ElementType::F32 if typed_regs[s0].promote_to_f32_in_place(pool) => {
+                    let src = typed_regs[s0].as_f32_slice();
+                    let st = start.min(src.len());
+                    let lim = limit.min(src.len()).max(st);
+                    let mut out = pool.take_f32(lim - st);
+                    out.extend_from_slice(&src[st..lim]);
+                    TypedRegisterSlot::F32(out)
+                }
+                _ => return false,
+            };
+            self.pc = bundle.pc_offset;
+            self.cycles_executed = self.cycles_executed.saturating_add(1);
+            Self::store_typed_slot(typed_regs, bundle.output_slot, sliced, pool);
+            return true;
+        }
+        false
+    }
+
+    /// Evaluates unary CHLO/transcendental ops (`F32`/`F64`) and unary bitwise/integer ops
+    /// (`U32`/`S32`) directly over [`TypedRegisterSlot`] lanes.
+    ///
+    /// # Arguments
+    ///
+    /// * `bundle` - Unary [`TpuInstructionBundle`].
+    /// * `in_et` - Resolved [`ElementType`] (`in_et == out_et`).
+    /// * `s0` - Validated source register slot index.
+    /// * `typed_regs` - Active [`TypedRegisterSlot`] register slice.
+    /// * `pool` - Thread-local [`ExecutionScratchPool`].
+    #[allow(
+        clippy::too_many_lines,
+        clippy::indexing_slicing,
+        clippy::cast_possible_wrap,
+        clippy::cast_sign_loss
+    )]
+    fn try_step_typed_unary_ext(
+        &mut self,
+        bundle: &TpuInstructionBundle,
+        in_et: ElementType,
+        s0: usize,
+        typed_regs: &mut [TypedRegisterSlot],
+        pool: &mut ExecutionScratchPool,
+    ) -> bool {
+        use crate::compiler::TpuOpCode;
+        if matches!(bundle.opcode, TpuOpCode::Identity | TpuOpCode::Reshape)
+            && matches!(
+                in_et,
+                ElementType::F32
+                    | ElementType::F64
+                    | ElementType::U32
+                    | ElementType::S32
+                    | ElementType::S64
+            )
+        {
+            let cloned = typed_regs[s0].clone_pooled(pool);
+            self.pc = bundle.pc_offset;
+            self.cycles_executed = self.cycles_executed.saturating_add(1);
+            Self::store_typed_slot(typed_regs, bundle.output_slot, cloned, pool);
+            return true;
+        }
+
+        if in_et == ElementType::F32
+            && matches!(
+                bundle.opcode,
+                TpuOpCode::Erf
+                    | TpuOpCode::Erfc
+                    | TpuOpCode::ErfInv
+                    | TpuOpCode::Sinh
+                    | TpuOpCode::Cosh
+                    | TpuOpCode::Asinh
+                    | TpuOpCode::Acosh
+                    | TpuOpCode::Atanh
+                    | TpuOpCode::Sine
+                    | TpuOpCode::Cosine
+                    | TpuOpCode::Asin
+                    | TpuOpCode::Acos
+                    | TpuOpCode::Atan
+            )
+            && typed_regs[s0].promote_to_f32_in_place(pool)
+        {
+            let src = typed_regs[s0].as_f32_slice();
+            let mut out = pool.take_f32(src.len());
+            match bundle.opcode {
+                TpuOpCode::Sine => out.extend(src.iter().map(|&v| v.sin())),
+                TpuOpCode::Cosine => out.extend(src.iter().map(|&v| v.cos())),
+                TpuOpCode::Asin => out.extend(src.iter().map(|&v| v.clamp(-1.0, 1.0).asin())),
+                TpuOpCode::Acos => out.extend(src.iter().map(|&v| v.clamp(-1.0, 1.0).acos())),
+                TpuOpCode::Atan => out.extend(src.iter().map(|&v| v.atan())),
+                _ => SimulatedTpuHal::eval_chlo_eup_slice_f32(bundle.opcode, src, &mut out),
+            }
+            self.pc = bundle.pc_offset;
+            self.cycles_executed = self.cycles_executed.saturating_add(1);
+            Self::store_typed_slot(
+                typed_regs,
+                bundle.output_slot,
+                TypedRegisterSlot::F32(out),
+                pool,
+            );
+            return true;
+        }
+
+        if in_et == ElementType::F64
+            && matches!(
+                bundle.opcode,
+                TpuOpCode::Erf
+                    | TpuOpCode::Erfc
+                    | TpuOpCode::ErfInv
+                    | TpuOpCode::Sinh
+                    | TpuOpCode::Cosh
+                    | TpuOpCode::Asinh
+                    | TpuOpCode::Acosh
+                    | TpuOpCode::Atanh
+            )
+            && typed_regs[s0].promote_to_f64_in_place(pool)
+        {
+            let src = typed_regs[s0].as_f64_slice();
+            let mut out = pool.take_f64(src.len());
+            SimulatedTpuHal::eval_chlo_eup_slice_f64(bundle.opcode, src, &mut out);
+            self.pc = bundle.pc_offset;
+            self.cycles_executed = self.cycles_executed.saturating_add(1);
+            Self::store_typed_slot(
+                typed_regs,
+                bundle.output_slot,
+                TypedRegisterSlot::F64(out),
+                pool,
+            );
+            return true;
+        }
+
+        if in_et == ElementType::U32
+            && matches!(
+                bundle.opcode,
+                TpuOpCode::Not
+                    | TpuOpCode::NegF32
+                    | TpuOpCode::PopulationCount
+                    | TpuOpCode::CountLeadingZeros
+            )
+            && typed_regs[s0].promote_to_u32_in_place(pool)
+        {
+            let src = typed_regs[s0].as_u32_slice();
+            let mut out = pool.take_u32(src.len());
+            match bundle.opcode {
+                TpuOpCode::Not => out.extend(src.iter().map(|&v| !v)),
+                TpuOpCode::NegF32 => out.extend(src.iter().map(|&v| v.wrapping_neg())),
+                TpuOpCode::PopulationCount => out.extend(src.iter().map(|&v| v.count_ones())),
+                _ => out.extend(src.iter().map(|&v| v.leading_zeros())),
+            }
+            self.pc = bundle.pc_offset;
+            self.cycles_executed = self.cycles_executed.saturating_add(1);
+            Self::store_typed_slot(
+                typed_regs,
+                bundle.output_slot,
+                TypedRegisterSlot::U32(out),
+                pool,
+            );
+            return true;
+        }
+
+        if in_et == ElementType::S32
+            && matches!(
+                bundle.opcode,
+                TpuOpCode::Not
+                    | TpuOpCode::NegF32
+                    | TpuOpCode::Abs
+                    | TpuOpCode::PopulationCount
+                    | TpuOpCode::CountLeadingZeros
+            )
+            && typed_regs[s0].promote_to_i32_in_place(pool)
+        {
+            let src = typed_regs[s0].as_i32_slice();
+            let mut out = pool.take_i32(src.len());
+            match bundle.opcode {
+                TpuOpCode::Not => out.extend(src.iter().map(|&v| !v)),
+                TpuOpCode::NegF32 => out.extend(src.iter().map(|&v| v.wrapping_neg())),
+                TpuOpCode::Abs => out.extend(src.iter().map(|&v| v.wrapping_abs())),
+                TpuOpCode::PopulationCount => {
+                    out.extend(src.iter().map(|&v| (v as u32).count_ones() as i32));
+                }
+                _ => out.extend(src.iter().map(|&v| (v as u32).leading_zeros() as i32)),
+            }
+            self.pc = bundle.pc_offset;
+            self.cycles_executed = self.cycles_executed.saturating_add(1);
+            Self::store_typed_slot(
+                typed_regs,
+                bundle.output_slot,
+                TypedRegisterSlot::I32(out),
+                pool,
+            );
+            return true;
+        }
+        false
+    }
+
+    /// Evaluates binary arithmetic, bitwise, shift (with XLA overflow semantics), and comparison
+    /// ops across `U32`, `S32`, and `F32` [`TypedRegisterSlot`] lanes (including scalar splat broadcast).
+    ///
+    /// # Arguments
+    ///
+    /// * `bundle` - Binary [`TpuInstructionBundle`].
+    /// * `in_et` - Resolved input [`ElementType`].
+    /// * `out_et` - Resolved output [`ElementType`].
+    /// * `typed_regs` - Active [`TypedRegisterSlot`] register slice.
+    /// * `pool` - Thread-local [`ExecutionScratchPool`].
+    #[allow(
+        clippy::too_many_lines,
+        clippy::indexing_slicing,
+        clippy::cast_sign_loss,
+        clippy::cast_possible_wrap,
+        clippy::float_cmp
+    )]
+    fn try_step_typed_binary_int_or_cmp(
+        &mut self,
+        bundle: &TpuInstructionBundle,
+        in_et: ElementType,
+        out_et: ElementType,
+        typed_regs: &mut [TypedRegisterSlot],
+        pool: &mut ExecutionScratchPool,
+    ) -> bool {
+        use crate::compiler::TpuOpCode;
+        let s0 = bundle.operand_slots[0];
+        let s1 = bundle.operand_slots[1];
+        let is_cmp = matches!(
+            bundle.opcode,
+            TpuOpCode::CompareEq | TpuOpCode::CompareLt | TpuOpCode::CompareGt
+        );
+        if is_cmp && out_et != ElementType::Pred {
+            return false;
+        }
+        if !is_cmp && in_et != out_et {
+            return false;
+        }
+
+        if is_cmp && in_et == ElementType::F32 {
+            if !typed_regs[s0].promote_to_f32_in_place(pool)
+                || !typed_regs[s1].promote_to_f32_in_place(pool)
+            {
+                return false;
+            }
+            let lhs = typed_regs[s0].as_f32_slice();
+            let rhs = typed_regs[s1].as_f32_slice();
+            if lhs.len() != rhs.len() && lhs.len() != 1 && rhs.len() != 1 {
+                return false;
+            }
+            let elem_len = lhs.len().max(rhs.len());
+            let fa = lhs.first().copied().unwrap_or(0.0);
+            let fb = rhs.first().copied().unwrap_or(0.0);
+            let dir = bundle.attrs.comparison_direction.as_str();
+            let mut out = pool.take_bytes(elem_len);
+            for idx in 0..elem_len {
+                let lx = lhs.get(idx).copied().unwrap_or(fa);
+                let ry = rhs.get(idx).copied().unwrap_or(fb);
+                let bit = match (bundle.opcode, dir) {
+                    (_, "NE") => lx != ry,
+                    (_, "LE") => lx <= ry,
+                    (_, "GE") => lx >= ry,
+                    (TpuOpCode::CompareEq, _) => lx == ry,
+                    (TpuOpCode::CompareLt, _) => lx < ry,
+                    _ => lx > ry,
+                };
+                out.push(u8::from(bit));
+            }
+            self.pc = bundle.pc_offset;
+            self.cycles_executed = self.cycles_executed.saturating_add(1);
+            Self::store_typed_slot(
+                typed_regs,
+                bundle.output_slot,
+                TypedRegisterSlot::Bytes(out),
+                pool,
+            );
+            return true;
+        }
+
+        if in_et == ElementType::U32
+            && (is_cmp
+                || matches!(
+                    bundle.opcode,
+                    TpuOpCode::AddF32
+                        | TpuOpCode::AddS32
+                        | TpuOpCode::SubF32
+                        | TpuOpCode::MulF32
+                        | TpuOpCode::DivF32
+                        | TpuOpCode::Rem
+                        | TpuOpCode::MaxF32
+                        | TpuOpCode::MinF32
+                        | TpuOpCode::And
+                        | TpuOpCode::Or
+                        | TpuOpCode::XorBytes
+                        | TpuOpCode::ShiftLeft
+                        | TpuOpCode::ShiftRightLogical
+                        | TpuOpCode::ShiftRightArithmetic
+                ))
+        {
+            if !typed_regs[s0].promote_to_u32_in_place(pool)
+                || !typed_regs[s1].promote_to_u32_in_place(pool)
+            {
+                return false;
+            }
+            let lhs = typed_regs[s0].as_u32_slice();
+            let rhs = typed_regs[s1].as_u32_slice();
+            if lhs.len() != rhs.len() && lhs.len() != 1 && rhs.len() != 1 {
+                return false;
+            }
+            let elem_len = lhs.len().max(rhs.len());
+            let fa = lhs.first().copied().unwrap_or(0);
+            let fb = rhs.first().copied().unwrap_or(0);
+            if is_cmp {
+                let dir = bundle.attrs.comparison_direction.as_str();
+                let mut out = pool.take_bytes(elem_len);
+                for idx in 0..elem_len {
+                    let lx = lhs.get(idx).copied().unwrap_or(fa);
+                    let ry = rhs.get(idx).copied().unwrap_or(fb);
+                    let bit = match (bundle.opcode, dir) {
+                        (_, "NE") => lx != ry,
+                        (_, "LE") => lx <= ry,
+                        (_, "GE") => lx >= ry,
+                        (TpuOpCode::CompareEq, _) => lx == ry,
+                        (TpuOpCode::CompareLt, _) => lx < ry,
+                        _ => lx > ry,
+                    };
+                    out.push(u8::from(bit));
+                }
+                self.pc = bundle.pc_offset;
+                self.cycles_executed = self.cycles_executed.saturating_add(1);
+                Self::store_typed_slot(
+                    typed_regs,
+                    bundle.output_slot,
+                    TypedRegisterSlot::Bytes(out),
+                    pool,
+                );
+                return true;
+            }
+            let eval_u32 = |lx: u32, ry: u32| -> u32 {
+                match bundle.opcode {
+                    TpuOpCode::AddF32 | TpuOpCode::AddS32 => lx.wrapping_add(ry),
+                    TpuOpCode::SubF32 => lx.wrapping_sub(ry),
+                    TpuOpCode::MulF32 => lx.wrapping_mul(ry),
+                    TpuOpCode::DivF32 => lx.checked_div(ry).unwrap_or(u32::MAX),
+                    TpuOpCode::Rem => lx.checked_rem(ry).unwrap_or(lx),
+                    TpuOpCode::MaxF32 => lx.max(ry),
+                    TpuOpCode::MinF32 => lx.min(ry),
+                    TpuOpCode::And => lx & ry,
+                    TpuOpCode::Or => lx | ry,
+                    TpuOpCode::XorBytes => lx ^ ry,
+                    TpuOpCode::ShiftLeft => {
+                        if ry >= 32 {
+                            0
+                        } else {
+                            lx << ry
+                        }
+                    }
+                    _ => {
+                        if ry >= 32 {
+                            0
+                        } else {
+                            lx >> ry
+                        }
+                    }
+                }
+            };
+            let mut out = pool.take_u32(elem_len);
+            if lhs.len() == rhs.len() {
+                out.extend(lhs.iter().zip(rhs).map(|(&lx, &ry)| eval_u32(lx, ry)));
+            } else {
+                for idx in 0..elem_len {
+                    let lx = lhs.get(idx).copied().unwrap_or(fa);
+                    let ry = rhs.get(idx).copied().unwrap_or(fb);
+                    out.push(eval_u32(lx, ry));
+                }
+            }
+            self.pc = bundle.pc_offset;
+            self.cycles_executed = self.cycles_executed.saturating_add(1);
+            Self::store_typed_slot(
+                typed_regs,
+                bundle.output_slot,
+                TypedRegisterSlot::U32(out),
+                pool,
+            );
+            return true;
+        }
+
+        if in_et == ElementType::S32
+            && (is_cmp
+                || matches!(
+                    bundle.opcode,
+                    TpuOpCode::AddF32
+                        | TpuOpCode::AddS32
+                        | TpuOpCode::SubF32
+                        | TpuOpCode::MulF32
+                        | TpuOpCode::DivF32
+                        | TpuOpCode::Rem
+                        | TpuOpCode::MaxF32
+                        | TpuOpCode::MinF32
+                        | TpuOpCode::And
+                        | TpuOpCode::Or
+                        | TpuOpCode::XorBytes
+                        | TpuOpCode::ShiftLeft
+                        | TpuOpCode::ShiftRightLogical
+                        | TpuOpCode::ShiftRightArithmetic
+                ))
+        {
+            if !typed_regs[s0].promote_to_i32_in_place(pool)
+                || !typed_regs[s1].promote_to_i32_in_place(pool)
+            {
+                return false;
+            }
+            let lhs = typed_regs[s0].as_i32_slice();
+            let rhs = typed_regs[s1].as_i32_slice();
+            if lhs.len() != rhs.len() && lhs.len() != 1 && rhs.len() != 1 {
+                return false;
+            }
+            let elem_len = lhs.len().max(rhs.len());
+            let fa = lhs.first().copied().unwrap_or(0);
+            let fb = rhs.first().copied().unwrap_or(0);
+            if is_cmp {
+                let dir = bundle.attrs.comparison_direction.as_str();
+                let mut out = pool.take_bytes(elem_len);
+                for idx in 0..elem_len {
+                    let lx = lhs.get(idx).copied().unwrap_or(fa);
+                    let ry = rhs.get(idx).copied().unwrap_or(fb);
+                    let bit = match (bundle.opcode, dir) {
+                        (_, "NE") => lx != ry,
+                        (_, "LE") => lx <= ry,
+                        (_, "GE") => lx >= ry,
+                        (TpuOpCode::CompareEq, _) => lx == ry,
+                        (TpuOpCode::CompareLt, _) => lx < ry,
+                        _ => lx > ry,
+                    };
+                    out.push(u8::from(bit));
+                }
+                self.pc = bundle.pc_offset;
+                self.cycles_executed = self.cycles_executed.saturating_add(1);
+                Self::store_typed_slot(
+                    typed_regs,
+                    bundle.output_slot,
+                    TypedRegisterSlot::Bytes(out),
+                    pool,
+                );
+                return true;
+            }
+            let eval_i32 = |lx: i32, ry: i32| -> i32 {
+                match bundle.opcode {
+                    TpuOpCode::AddF32 | TpuOpCode::AddS32 => lx.wrapping_add(ry),
+                    TpuOpCode::SubF32 => lx.wrapping_sub(ry),
+                    TpuOpCode::MulF32 => lx.wrapping_mul(ry),
+                    TpuOpCode::DivF32 => {
+                        if ry == 0 {
+                            -1
+                        } else {
+                            lx.wrapping_div(ry)
+                        }
+                    }
+                    TpuOpCode::Rem => {
+                        if ry == 0 {
+                            lx
+                        } else {
+                            lx.wrapping_rem(ry)
+                        }
+                    }
+                    TpuOpCode::MaxF32 => lx.max(ry),
+                    TpuOpCode::MinF32 => lx.min(ry),
+                    TpuOpCode::And => lx & ry,
+                    TpuOpCode::Or => lx | ry,
+                    TpuOpCode::XorBytes => lx ^ ry,
+                    TpuOpCode::ShiftLeft => {
+                        if (0..32).contains(&ry) {
+                            ((lx as u32) << (ry as u32)) as i32
+                        } else {
+                            0
+                        }
+                    }
+                    TpuOpCode::ShiftRightLogical => {
+                        if (0..32).contains(&ry) {
+                            ((lx as u32) >> (ry as u32)) as i32
+                        } else {
+                            0
+                        }
+                    }
+                    _ => {
+                        if ry < 0 {
+                            0
+                        } else if ry >= 32 {
+                            if lx < 0 { -1 } else { 0 }
+                        } else {
+                            lx >> (ry as u32)
+                        }
+                    }
+                }
+            };
+            let mut out = pool.take_i32(elem_len);
+            if lhs.len() == rhs.len() {
+                out.extend(lhs.iter().zip(rhs).map(|(&lx, &ry)| eval_i32(lx, ry)));
+            } else {
+                for idx in 0..elem_len {
+                    let lx = lhs.get(idx).copied().unwrap_or(fa);
+                    let ry = rhs.get(idx).copied().unwrap_or(fb);
+                    out.push(eval_i32(lx, ry));
+                }
+            }
+            self.pc = bundle.pc_offset;
+            self.cycles_executed = self.cycles_executed.saturating_add(1);
+            Self::store_typed_slot(
+                typed_regs,
+                bundle.output_slot,
+                TypedRegisterSlot::I32(out),
+                pool,
+            );
+            return true;
+        }
+        false
+    }
+
+    /// Evaluates a [`crate::compiler::TpuOpCode::FusedElementwise`] bundle in `4096`-element L1-cache
+    /// strip-mined chunks directly over [`TypedRegisterSlot::F32`] and `Pred` [`TypedRegisterSlot::Bytes`]
+    /// operands using `pool`'s persistent `strip_scratch` buffer (zero intermediate heap allocations).
+    ///
+    /// # Arguments
+    ///
+    /// * `bundle` - Fused [`TpuInstructionBundle`] carrying `attrs.fused_dag`.
+    /// * `typed_regs` - Active [`TypedRegisterSlot`] register file.
+    /// * `pool` - Thread-local [`ExecutionScratchPool`].
     #[allow(clippy::indexing_slicing)]
-    pub fn execute_compiled_program(
+    fn try_step_fused_elementwise_typed(
+        &mut self,
+        bundle: &TpuInstructionBundle,
+        typed_regs: &mut [TypedRegisterSlot],
+        pool: &mut ExecutionScratchPool,
+    ) -> bool {
+        let Some(ref dag) = bundle.attrs.fused_dag else {
+            return false;
+        };
+        if bundle.operand_slots.iter().any(|&s| s >= typed_regs.len()) {
+            return false;
+        }
+        for (idx, &slot) in bundle.operand_slots.iter().enumerate() {
+            let et = bundle
+                .attrs
+                .input_shapes
+                .get(idx)
+                .map_or(ElementType::F32, |s| s.element_type);
+            if et == ElementType::Pred {
+                typed_regs[slot].ensure_bytes_in_place(pool);
+            } else if !typed_regs[slot].promote_to_f32_in_place(pool) {
+                return false;
+            }
+        }
+        let mut out = pool.take_f32(dag.output_elems);
+        out.resize(dag.output_elems, 0.0_f32);
+        let mut scratch = pool.take_strip_scratch();
+        {
+            let mut views: Vec<FusedExtInputView<'_>> =
+                Vec::with_capacity(bundle.operand_slots.len());
+            for (idx, &slot) in bundle.operand_slots.iter().enumerate() {
+                let et = bundle
+                    .attrs
+                    .input_shapes
+                    .get(idx)
+                    .map_or(ElementType::F32, |s| s.element_type);
+                if et == ElementType::Pred {
+                    views.push(FusedExtInputView::PredBytes(
+                        typed_regs[slot].as_bytes_slice(),
+                    ));
+                } else {
+                    views.push(FusedExtInputView::F32(typed_regs[slot].as_f32_slice()));
+                }
+            }
+            SimulatedTpuHal::eval_fused_elementwise_dag_f32(dag, &views, &mut scratch, &mut out);
+        }
+        pool.recycle_strip_scratch(scratch);
+        self.pc = bundle.pc_offset;
+        self.cycles_executed = self.cycles_executed.saturating_add(1);
+        Self::store_typed_slot(
+            typed_regs,
+            bundle.output_slot,
+            TypedRegisterSlot::F32(out),
+            pool,
+        );
+        true
+    }
+
+    /// Evaluates [`crate::compiler::TpuOpCode::DiagonalExtract`], [`crate::compiler::TpuOpCode::TraceSum`],
+    /// and [`crate::compiler::TpuOpCode::OuterProductF32`] directly on [`TypedRegisterSlot::F32`] buffers.
+    ///
+    /// # Arguments
+    ///
+    /// * `bundle` - Linear-algebra special [`TpuInstructionBundle`].
+    /// * `in_et` - Primary input [`ElementType`].
+    /// * `out_et` - Output [`ElementType`].
+    /// * `typed_regs` - Active [`TypedRegisterSlot`] register file.
+    /// * `pool` - Thread-local [`ExecutionScratchPool`].
+    #[allow(clippy::indexing_slicing)]
+    fn try_step_linalg_special_typed(
+        &mut self,
+        bundle: &TpuInstructionBundle,
+        in_et: ElementType,
+        out_et: ElementType,
+        typed_regs: &mut [TypedRegisterSlot],
+        pool: &mut ExecutionScratchPool,
+    ) -> bool {
+        use crate::compiler::TpuOpCode;
+        if in_et != ElementType::F32 || out_et != ElementType::F32 {
+            return false;
+        }
+        match bundle.opcode {
+            TpuOpCode::DiagonalExtract | TpuOpCode::TraceSum => {
+                let Some(&s0) = bundle.operand_slots.first() else {
+                    return false;
+                };
+                if s0 >= typed_regs.len() || !typed_regs[s0].promote_to_f32_in_place(pool) {
+                    return false;
+                }
+                let Some(in_sh) = bundle.attrs.input_shapes.first() else {
+                    return false;
+                };
+                if in_sh.dims.len() != 2 {
+                    return false;
+                }
+                let rows = usize::try_from(in_sh.dims[0]).unwrap_or(0);
+                let cols = usize::try_from(in_sh.dims[1]).unwrap_or(0);
+                let diag_len = rows.min(cols);
+                let src = typed_regs[s0].as_f32_slice();
+                let mut out = if bundle.opcode == TpuOpCode::DiagonalExtract {
+                    let mut v = pool.take_f32(diag_len);
+                    for i in 0..diag_len {
+                        v.push(src.get(i * cols + i).copied().unwrap_or(0.0_f32));
+                    }
+                    v
+                } else {
+                    let mut v = pool.take_f32(1);
+                    let sum: f32 = (0..diag_len)
+                        .map(|i| src.get(i * cols + i).copied().unwrap_or(0.0_f32))
+                        .sum();
+                    v.push(sum);
+                    v
+                };
+                if out.is_empty() {
+                    out.push(0.0_f32);
+                }
+                self.pc = bundle.pc_offset;
+                self.cycles_executed = self.cycles_executed.saturating_add(1);
+                Self::store_typed_slot(
+                    typed_regs,
+                    bundle.output_slot,
+                    TypedRegisterSlot::F32(out),
+                    pool,
+                );
+                true
+            }
+            TpuOpCode::OuterProductF32 => {
+                if bundle.operand_slots.len() != 2 {
+                    return false;
+                }
+                let s0 = bundle.operand_slots[0];
+                let s1 = bundle.operand_slots[1];
+                if s0 >= typed_regs.len()
+                    || s1 >= typed_regs.len()
+                    || !typed_regs[s0].promote_to_f32_in_place(pool)
+                    || !typed_regs[s1].promote_to_f32_in_place(pool)
+                {
+                    return false;
+                }
+                let lhs = typed_regs[s0].as_f32_slice();
+                let rhs = typed_regs[s1].as_f32_slice();
+                let mut out = pool.take_f32(lhs.len().saturating_mul(rhs.len()));
+                for &x in lhs {
+                    for &y in rhs {
+                        out.push(x * y);
+                    }
+                }
+                self.pc = bundle.pc_offset;
+                self.cycles_executed = self.cycles_executed.saturating_add(1);
+                Self::store_typed_slot(
+                    typed_regs,
+                    bundle.output_slot,
+                    TypedRegisterSlot::F32(out),
+                    pool,
+                );
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// Evaluates [`crate::compiler::TpuOpCode::DotGeneralF32`] for all rank-2 (`[1]x[0]`, `[0]x[0]`,
+    /// `[1]x[1]`, `[0]x[1]`) and rank-3 `[0]`-batched `F32` contractions via packed SIMD GEMM,
+    /// including fused [`crate::types::FusionKind::OutputDotEpilogue`] chains when attached.
+    ///
+    /// # Arguments
+    ///
+    /// * `bundle` - `DotGeneralF32` [`TpuInstructionBundle`].
+    /// * `in_et` - Primary input [`ElementType`].
+    /// * `out_et` - Output [`ElementType`].
+    /// * `typed_regs` - Active [`TypedRegisterSlot`] register file.
+    /// * `pool` - Thread-local [`ExecutionScratchPool`].
+    #[allow(clippy::too_many_lines, clippy::indexing_slicing)]
+    fn try_step_dot_general_typed(
+        &mut self,
+        bundle: &TpuInstructionBundle,
+        in_et: ElementType,
+        out_et: ElementType,
+        typed_regs: &mut [TypedRegisterSlot],
+        pool: &mut ExecutionScratchPool,
+    ) -> bool {
+        if in_et != ElementType::F32
+            || out_et != ElementType::F32
+            || bundle.operand_slots.len() < 2
+            || bundle.attrs.input_shapes.len() < 2
+            || bundle.operand_slots.iter().any(|&s| s >= typed_regs.len())
+        {
+            return false;
+        }
+        if bundle.operand_slots.len() > 2 && bundle.attrs.fused_dag.is_none() {
+            return false;
+        }
+        let s_lhs = bundle.operand_slots[0];
+        let s_rhs = bundle.operand_slots[1];
+        let lhs_sh = &bundle.attrs.input_shapes[0];
+        let rhs_sh = &bundle.attrs.input_shapes[1];
+        if lhs_sh.element_type != ElementType::F32 || rhs_sh.element_type != ElementType::F32 {
+            return false;
+        }
+
+        let (batch, m, k, n, tr_lhs, tr_rhs) = if bundle.attrs.dot_lhs_batch_dims.is_empty()
+            && bundle.attrs.dot_rhs_batch_dims.is_empty()
+            && lhs_sh.dims.len() == 2
+            && rhs_sh.dims.len() == 2
+            && bundle.attrs.dot_lhs_contracting_dims.len() == 1
+            && bundle.attrs.dot_rhs_contracting_dims.len() == 1
+        {
+            let lc = bundle.attrs.dot_lhs_contracting_dims[0];
+            let rc = bundle.attrs.dot_rhs_contracting_dims[0];
+            if lc > 1 || rc > 1 {
+                return false;
+            }
+            let l0 = usize::try_from(lhs_sh.dims[0]).unwrap_or(0);
+            let l1 = usize::try_from(lhs_sh.dims[1]).unwrap_or(0);
+            let r0 = usize::try_from(rhs_sh.dims[0]).unwrap_or(0);
+            let r1 = usize::try_from(rhs_sh.dims[1]).unwrap_or(0);
+            let (m_dim, k_lhs, lhs_needs_tr) = if lc == 1 {
+                (l0, l1, false)
+            } else {
+                (l1, l0, true)
+            };
+            let (k_rhs, n_dim, rhs_needs_tr) = if rc == 0 {
+                (r0, r1, false)
+            } else {
+                (r1, r0, true)
+            };
+            if k_lhs != k_rhs {
+                return false;
+            }
+            (1_usize, m_dim, k_lhs, n_dim, lhs_needs_tr, rhs_needs_tr)
+        } else if bundle.attrs.dot_lhs_batch_dims == [0]
+            && bundle.attrs.dot_rhs_batch_dims == [0]
+            && lhs_sh.dims.len() == 3
+            && rhs_sh.dims.len() == 3
+            && lhs_sh.dims[0] == rhs_sh.dims[0]
+            && bundle.attrs.dot_lhs_contracting_dims.len() == 1
+            && bundle.attrs.dot_rhs_contracting_dims.len() == 1
+        {
+            let lc = bundle.attrs.dot_lhs_contracting_dims[0];
+            let rc = bundle.attrs.dot_rhs_contracting_dims[0];
+            if !(1..=2).contains(&lc) || !(1..=2).contains(&rc) {
+                return false;
+            }
+            let b_dim = usize::try_from(lhs_sh.dims[0]).unwrap_or(0);
+            let l1 = usize::try_from(lhs_sh.dims[1]).unwrap_or(0);
+            let l2 = usize::try_from(lhs_sh.dims[2]).unwrap_or(0);
+            let r1 = usize::try_from(rhs_sh.dims[1]).unwrap_or(0);
+            let r2 = usize::try_from(rhs_sh.dims[2]).unwrap_or(0);
+            let (m_dim, k_lhs, lhs_needs_tr) = if lc == 2 {
+                (l1, l2, false)
+            } else {
+                (l2, l1, true)
+            };
+            let (k_rhs, n_dim, rhs_needs_tr) = if rc == 1 {
+                (r1, r2, false)
+            } else {
+                (r2, r1, true)
+            };
+            if k_lhs != k_rhs {
+                return false;
+            }
+            (b_dim, m_dim, k_lhs, n_dim, lhs_needs_tr, rhs_needs_tr)
+        } else {
+            return false;
+        };
+
+        for (idx, &slot) in bundle.operand_slots.iter().enumerate() {
+            let et = bundle
+                .attrs
+                .input_shapes
+                .get(idx)
+                .map_or(ElementType::F32, |s| s.element_type);
+            if et == ElementType::Pred {
+                typed_regs[slot].ensure_bytes_in_place(pool);
+            } else if !typed_regs[slot].promote_to_f32_in_place(pool) {
+                return false;
+            }
+        }
+
+        let gemm_out = {
+            let lhs_raw = typed_regs[s_lhs].as_f32_slice();
+            let rhs_raw = typed_regs[s_rhs].as_f32_slice();
+            if lhs_raw.len() != batch * m * k || rhs_raw.len() != batch * k * n {
+                return false;
+            }
+            let mut lhs_tr_buf = Vec::new();
+            let lhs_canon: &[f32] = if tr_lhs {
+                lhs_tr_buf = pool.take_f32(batch * m * k);
+                lhs_tr_buf.resize(batch * m * k, 0.0_f32);
+                for b in 0..batch {
+                    let off = b * m * k;
+                    for r in 0..k {
+                        for c in 0..m {
+                            lhs_tr_buf[off + c * k + r] = lhs_raw[off + r * m + c];
+                        }
+                    }
+                }
+                &lhs_tr_buf
+            } else {
+                lhs_raw
+            };
+            let mut rhs_tr_buf = Vec::new();
+            let rhs_canon: &[f32] = if tr_rhs {
+                rhs_tr_buf = pool.take_f32(batch * k * n);
+                rhs_tr_buf.resize(batch * k * n, 0.0_f32);
+                for b in 0..batch {
+                    let off = b * k * n;
+                    for r in 0..n {
+                        for c in 0..k {
+                            rhs_tr_buf[off + c * n + r] = rhs_raw[off + r * k + c];
+                        }
+                    }
+                }
+                &rhs_tr_buf
+            } else {
+                rhs_raw
+            };
+            let eff_mode = bundle.attrs.precision_mode;
+            let out = super::emulator::tiled_gemm::batched_tiled_gemm_f32_with_precision(
+                lhs_canon, rhs_canon, batch, m, k, n, eff_mode, None,
+            );
+            if tr_lhs {
+                pool.recycle_f32(lhs_tr_buf);
+            }
+            if tr_rhs {
+                pool.recycle_f32(rhs_tr_buf);
+            }
+            out
+        };
+
+        let final_out = if let Some(ref dag) = bundle.attrs.fused_dag {
+            let mut ep_out = pool.take_f32(dag.output_elems);
+            ep_out.resize(dag.output_elems, 0.0_f32);
+            let mut scratch = pool.take_strip_scratch();
+            {
+                let extra_slots = bundle.operand_slots.get(2..).unwrap_or(&[]);
+                let mut views: Vec<FusedExtInputView<'_>> =
+                    Vec::with_capacity(1 + extra_slots.len());
+                views.push(FusedExtInputView::F32(&gemm_out));
+                for (e_i, &slot) in extra_slots.iter().enumerate() {
+                    let et = bundle
+                        .attrs
+                        .input_shapes
+                        .get(2 + e_i)
+                        .map_or(ElementType::F32, |s| s.element_type);
+                    if et == ElementType::Pred {
+                        views.push(FusedExtInputView::PredBytes(
+                            typed_regs[slot].as_bytes_slice(),
+                        ));
+                    } else {
+                        views.push(FusedExtInputView::F32(typed_regs[slot].as_f32_slice()));
+                    }
+                }
+                SimulatedTpuHal::eval_fused_elementwise_dag_f32(
+                    dag,
+                    &views,
+                    &mut scratch,
+                    &mut ep_out,
+                );
+            }
+            pool.recycle_strip_scratch(scratch);
+            pool.recycle_f32(gemm_out);
+            ep_out
+        } else {
+            gemm_out
+        };
+
+        self.pc = bundle.pc_offset;
+        self.cycles_executed = self.cycles_executed.saturating_add(8);
+        Self::store_typed_slot(
+            typed_regs,
+            bundle.output_slot,
+            TypedRegisterSlot::F32(final_out),
+            pool,
+        );
+        true
+    }
+
+    /// Evaluates 3-operand [`crate::compiler::TpuOpCode::Select`] and [`crate::compiler::TpuOpCode::Clamp`]
+    /// directly over [`TypedRegisterSlot`] lanes (including scalar broadcast operands).
+    ///
+    /// # Arguments
+    ///
+    /// * `bundle` - Ternary [`TpuInstructionBundle`].
+    /// * `out_et` - Output [`ElementType`].
+    /// * `typed_regs` - Active [`TypedRegisterSlot`] register file.
+    /// * `pool` - Thread-local [`ExecutionScratchPool`].
+    #[allow(clippy::indexing_slicing)]
+    fn try_step_typed_ternary(
+        &mut self,
+        bundle: &TpuInstructionBundle,
+        out_et: ElementType,
+        typed_regs: &mut [TypedRegisterSlot],
+        pool: &mut ExecutionScratchPool,
+    ) -> bool {
+        use crate::compiler::TpuOpCode;
+        if bundle.operand_slots.len() != 3
+            || out_et != ElementType::F32
+            || bundle.operand_slots.iter().any(|&s| s >= typed_regs.len())
+        {
+            return false;
+        }
+        let s0 = bundle.operand_slots[0];
+        let s1 = bundle.operand_slots[1];
+        let s2 = bundle.operand_slots[2];
+        if bundle.opcode == TpuOpCode::Select {
+            typed_regs[s0].ensure_bytes_in_place(pool);
+            if !typed_regs[s1].promote_to_f32_in_place(pool)
+                || !typed_regs[s2].promote_to_f32_in_place(pool)
+            {
+                return false;
+            }
+            let cond = typed_regs[s0].as_bytes_slice();
+            let t_vals = typed_regs[s1].as_f32_slice();
+            let f_vals = typed_regs[s2].as_f32_slice();
+            let n = cond.len().max(t_vals.len()).max(f_vals.len());
+            if n == 0
+                || (cond.len() != n && cond.len() != 1)
+                || (t_vals.len() != n && t_vals.len() != 1)
+                || (f_vals.len() != n && f_vals.len() != 1)
+            {
+                return false;
+            }
+            let c0 = cond.first().copied().unwrap_or(0);
+            let t0 = t_vals.first().copied().unwrap_or(0.0);
+            let f0 = f_vals.first().copied().unwrap_or(0.0);
+            let mut out = pool.take_f32(n);
+            for i in 0..n {
+                let c = cond.get(i).copied().unwrap_or(c0);
+                let tv = t_vals.get(i).copied().unwrap_or(t0);
+                let fv = f_vals.get(i).copied().unwrap_or(f0);
+                out.push(if c != 0 { tv } else { fv });
+            }
+            self.pc = bundle.pc_offset;
+            self.cycles_executed = self.cycles_executed.saturating_add(1);
+            Self::store_typed_slot(
+                typed_regs,
+                bundle.output_slot,
+                TypedRegisterSlot::F32(out),
+                pool,
+            );
+            return true;
+        }
+        if bundle.opcode == TpuOpCode::Clamp {
+            if !typed_regs[s0].promote_to_f32_in_place(pool)
+                || !typed_regs[s1].promote_to_f32_in_place(pool)
+                || !typed_regs[s2].promote_to_f32_in_place(pool)
+            {
+                return false;
+            }
+            let lo_v = typed_regs[s0].as_f32_slice();
+            let mid_v = typed_regs[s1].as_f32_slice();
+            let hi_v = typed_regs[s2].as_f32_slice();
+            let n = lo_v.len().max(mid_v.len()).max(hi_v.len());
+            if n == 0
+                || (lo_v.len() != n && lo_v.len() != 1)
+                || (mid_v.len() != n && mid_v.len() != 1)
+                || (hi_v.len() != n && hi_v.len() != 1)
+            {
+                return false;
+            }
+            let l0 = lo_v.first().copied().unwrap_or(0.0);
+            let m0 = mid_v.first().copied().unwrap_or(0.0);
+            let h0 = hi_v.first().copied().unwrap_or(0.0);
+            let mut out = pool.take_f32(n);
+            for i in 0..n {
+                let a = lo_v.get(i).copied().unwrap_or(l0);
+                let b = mid_v.get(i).copied().unwrap_or(m0);
+                let c = hi_v.get(i).copied().unwrap_or(h0);
+                let lo = a.min(c);
+                let hi = a.max(c);
+                out.push(b.max(lo).min(hi));
+            }
+            self.pc = bundle.pc_offset;
+            self.cycles_executed = self.cycles_executed.saturating_add(1);
+            Self::store_typed_slot(
+                typed_regs,
+                bundle.output_slot,
+                TypedRegisterSlot::F32(out),
+                pool,
+            );
+            return true;
+        }
+        false
+    }
+
+    /// Evaluates common straight-line `F32`, `Bf16`, `F64`, `S32`, `U32`, and `S64` elementwise,
+    /// fused PRNG, CHLO transcendental, bitwise, and strided reduction bundles directly over
+    /// [`TypedRegisterSlot`] lanes backed by `pool`.
+    ///
+    /// # Arguments
+    ///
+    /// * `bundle` - Lowered [`TpuInstructionBundle`] to evaluate.
+    /// * `default_elem_type` - Fallback [`ElementType`] when shapes are omitted.
+    /// * `typed_regs` - Mutable slice of active [`TypedRegisterSlot`] registers.
+    /// * `pool` - Thread-local [`ExecutionScratchPool`] providing scratch vectors.
+    #[allow(clippy::too_many_lines, clippy::indexing_slicing)]
+    fn try_step_typed_bundle(
+        &mut self,
+        bundle: &TpuInstructionBundle,
+        default_elem_type: ElementType,
+        typed_regs: &mut [TypedRegisterSlot],
+        pool: &mut ExecutionScratchPool,
+    ) -> bool {
+        use crate::compiler::TpuOpCode;
+        if !bundle.attrs.extra_output_shapes.is_empty() {
+            return false;
+        }
+        if bundle.opcode == TpuOpCode::Threefry2x32Fused {
+            return self.try_step_threefry_fused_typed(bundle, typed_regs, pool);
+        }
+        if bundle.opcode == TpuOpCode::FusedElementwise {
+            return self.try_step_fused_elementwise_typed(bundle, typed_regs, pool);
+        }
+        let out_et = bundle
+            .attrs
+            .output_shape
+            .as_ref()
+            .map_or(default_elem_type, |s| s.element_type);
+        let in_et = bundle
+            .attrs
+            .input_shapes
+            .first()
+            .map_or(out_et, |s| s.element_type);
+
+        if matches!(
+            bundle.opcode,
+            TpuOpCode::DiagonalExtract | TpuOpCode::TraceSum | TpuOpCode::OuterProductF32
+        ) {
+            return self.try_step_linalg_special_typed(bundle, in_et, out_et, typed_regs, pool);
+        }
+        if bundle.opcode == TpuOpCode::DotGeneralF32 {
+            return self.try_step_dot_general_typed(bundle, in_et, out_et, typed_regs, pool);
+        }
+        if matches!(bundle.opcode, TpuOpCode::Select | TpuOpCode::Clamp) {
+            return self.try_step_typed_ternary(bundle, out_et, typed_regs, pool);
+        }
+
+        if bundle.opcode == TpuOpCode::Constant && !bundle.attrs.constant_bytes.is_empty() {
+            let mut buf = pool.take_bytes(bundle.attrs.constant_bytes.len());
+            buf.extend_from_slice(&bundle.attrs.constant_bytes);
+            self.pc = bundle.pc_offset;
+            self.cycles_executed = self.cycles_executed.saturating_add(1);
+            Self::store_typed_slot(
+                typed_regs,
+                bundle.output_slot,
+                TypedRegisterSlot::Bytes(buf),
+                pool,
+            );
+            return true;
+        }
+
+        if matches!(
+            bundle.opcode,
+            TpuOpCode::ReduceSumF32 | TpuOpCode::ReduceMax | TpuOpCode::ReduceMin
+        ) && in_et == ElementType::F32
+            && out_et == ElementType::F32
+            && !bundle.attrs.reduce_dims.is_empty()
+            && let Some(&s0) = bundle.operand_slots.first()
+            && s0 < typed_regs.len()
+            && typed_regs[s0].promote_to_f32_in_place(pool)
+        {
+            let src = typed_regs[s0].as_f32_slice();
+            let plan = StridedReductionPlan::from_attrs(src.len(), &bundle.attrs);
+            let read_f = |i: usize| src.get(i).copied().unwrap_or(0.0_f32);
+            let eff_op = match bundle.opcode {
+                TpuOpCode::ReduceMax => CollectiveReductionOp::Max,
+                TpuOpCode::ReduceMin => CollectiveReductionOp::Min,
+                _ => bundle.attrs.reduce_op_kind,
+            };
+            let out_vec = match eff_op {
+                CollectiveReductionOp::Max => {
+                    plan.execute(src.len(), f32::NEG_INFINITY, read_f, f32::max)
+                }
+                CollectiveReductionOp::Min => {
+                    plan.execute(src.len(), f32::INFINITY, read_f, f32::min)
+                }
+                CollectiveReductionOp::Product => {
+                    plan.execute(src.len(), 1.0_f32, read_f, |a, b| a * b)
+                }
+                CollectiveReductionOp::Sum => {
+                    plan.execute(src.len(), 0.0_f32, read_f, |a, b| a + b)
+                }
+            };
+            self.pc = bundle.pc_offset;
+            self.cycles_executed = self.cycles_executed.saturating_add(1);
+            Self::store_typed_slot(
+                typed_regs,
+                bundle.output_slot,
+                TypedRegisterSlot::F32(out_vec),
+                pool,
+            );
+            return true;
+        }
+
+        if !bundle.attrs.reduce_dims.is_empty() || !bundle.attrs.sub_computations.is_empty() {
+            return false;
+        }
+
+        if self.try_step_typed_convert_or_shape(bundle, in_et, out_et, typed_regs, pool) {
+            return true;
+        }
+
+        if bundle.operand_slots.len() == 1 {
+            if in_et != out_et {
+                return false;
+            }
+            let s0 = bundle.operand_slots[0];
+            if s0 >= typed_regs.len() {
+                return false;
+            }
+            if self.try_step_typed_unary_ext(bundle, in_et, s0, typed_regs, pool) {
+                return true;
+            }
+            if in_et == ElementType::F32
+                && matches!(
+                    bundle.opcode,
+                    TpuOpCode::NegF32
+                        | TpuOpCode::Abs
+                        | TpuOpCode::Floor
+                        | TpuOpCode::Ceil
+                        | TpuOpCode::Sqrt
+                        | TpuOpCode::Rsqrt
+                        | TpuOpCode::ExpF32
+                        | TpuOpCode::Expm1
+                        | TpuOpCode::Log
+                        | TpuOpCode::Log1p
+                        | TpuOpCode::TanhF32
+                        | TpuOpCode::Logistic
+                )
+                && typed_regs[s0].promote_to_f32_in_place(pool)
+            {
+                let src = typed_regs[s0].as_f32_slice();
+                let mut out = pool.take_f32(src.len());
+                match bundle.opcode {
+                    TpuOpCode::NegF32 => out.extend(src.iter().map(|&v| -v)),
+                    TpuOpCode::Abs => out.extend(src.iter().map(|&v| v.abs())),
+                    TpuOpCode::Floor => out.extend(src.iter().map(|&v| v.floor())),
+                    TpuOpCode::Ceil => out.extend(src.iter().map(|&v| v.ceil())),
+                    TpuOpCode::Sqrt => out.extend(src.iter().map(|&v| v.max(0.0).sqrt())),
+                    TpuOpCode::Rsqrt => out.extend(src.iter().map(|&v| 1.0 / v.max(1e-12).sqrt())),
+                    TpuOpCode::ExpF32 => out.extend(src.iter().map(|&v| v.exp())),
+                    TpuOpCode::Expm1 => out.extend(src.iter().map(|&v| v.exp_m1())),
+                    TpuOpCode::Log => out.extend(src.iter().map(|&v| v.max(1e-12).ln())),
+                    TpuOpCode::Log1p => out.extend(src.iter().map(|&v| v.max(-0.999_999).ln_1p())),
+                    TpuOpCode::TanhF32 => out.extend(src.iter().map(|&v| v.tanh())),
+                    _ => out.extend(src.iter().map(|&v| 1.0 / (1.0 + (-v).exp()))),
+                }
+                self.pc = bundle.pc_offset;
+                self.cycles_executed = self.cycles_executed.saturating_add(1);
+                Self::store_typed_slot(
+                    typed_regs,
+                    bundle.output_slot,
+                    TypedRegisterSlot::F32(out),
+                    pool,
+                );
+                return true;
+            }
+            return false;
+        }
+
+        if bundle.operand_slots.len() != 2
+            || bundle
+                .attrs
+                .input_shapes
+                .get(1)
+                .is_some_and(|s| s.element_type != in_et)
+        {
+            return false;
+        }
+        let s0 = bundle.operand_slots[0];
+        let s1 = bundle.operand_slots[1];
+        if s0 >= typed_regs.len() || s1 >= typed_regs.len() {
+            return false;
+        }
+
+        if self.try_step_typed_binary_int_or_cmp(bundle, in_et, out_et, typed_regs, pool) {
+            return true;
+        }
+        if in_et != out_et {
+            return false;
+        }
+
+        match in_et {
+            ElementType::F32
+                if matches!(
+                    bundle.opcode,
+                    TpuOpCode::AddF32
+                        | TpuOpCode::AddS32
+                        | TpuOpCode::SubF32
+                        | TpuOpCode::MulF32
+                        | TpuOpCode::DivF32
+                        | TpuOpCode::MaxF32
+                        | TpuOpCode::MinF32
+                ) =>
+            {
+                if !typed_regs[s0].promote_to_f32_in_place(pool)
+                    || !typed_regs[s1].promote_to_f32_in_place(pool)
+                {
+                    return false;
+                }
+                let lhs_vals = typed_regs[s0].as_f32_slice();
+                let rhs_vals = typed_regs[s1].as_f32_slice();
+                if lhs_vals.len() != rhs_vals.len() && lhs_vals.len() != 1 && rhs_vals.len() != 1 {
+                    return false;
+                }
+                let elem_len = lhs_vals.len().max(rhs_vals.len());
+                let mut out = pool.take_f32(elem_len);
+                if lhs_vals.len() == rhs_vals.len() {
+                    match bundle.opcode {
+                        TpuOpCode::AddF32 | TpuOpCode::AddS32 => {
+                            out.extend(lhs_vals.iter().zip(rhs_vals).map(|(&lx, &ry)| lx + ry));
+                        }
+                        TpuOpCode::SubF32 => {
+                            out.extend(lhs_vals.iter().zip(rhs_vals).map(|(&lx, &ry)| lx - ry));
+                        }
+                        TpuOpCode::MulF32 => {
+                            out.extend(lhs_vals.iter().zip(rhs_vals).map(|(&lx, &ry)| lx * ry));
+                        }
+                        TpuOpCode::DivF32 => {
+                            out.extend(lhs_vals.iter().zip(rhs_vals).map(|(&lx, &ry)| lx / ry));
+                        }
+                        TpuOpCode::MaxF32 => {
+                            out.extend(lhs_vals.iter().zip(rhs_vals).map(|(&lx, &ry)| lx.max(ry)));
+                        }
+                        _ => {
+                            out.extend(lhs_vals.iter().zip(rhs_vals).map(|(&lx, &ry)| lx.min(ry)));
+                        }
+                    }
+                } else {
+                    let fa = lhs_vals.first().copied().unwrap_or(0.0);
+                    let fb = rhs_vals.first().copied().unwrap_or(0.0);
+                    for idx in 0..elem_len {
+                        let lhs_el = lhs_vals.get(idx).copied().unwrap_or(fa);
+                        let rhs_el = rhs_vals.get(idx).copied().unwrap_or(fb);
+                        let computed = match bundle.opcode {
+                            TpuOpCode::AddF32 | TpuOpCode::AddS32 => lhs_el + rhs_el,
+                            TpuOpCode::SubF32 => lhs_el - rhs_el,
+                            TpuOpCode::MulF32 => lhs_el * rhs_el,
+                            TpuOpCode::DivF32 => lhs_el / rhs_el,
+                            TpuOpCode::MaxF32 => lhs_el.max(rhs_el),
+                            _ => lhs_el.min(rhs_el),
+                        };
+                        out.push(computed);
+                    }
+                }
+                self.pc = bundle.pc_offset;
+                self.cycles_executed = self.cycles_executed.saturating_add(1);
+                Self::store_typed_slot(
+                    typed_regs,
+                    bundle.output_slot,
+                    TypedRegisterSlot::F32(out),
+                    pool,
+                );
+                true
+            }
+            ElementType::Bf16
+                if matches!(
+                    bundle.opcode,
+                    TpuOpCode::AddF32 | TpuOpCode::SubF32 | TpuOpCode::MulF32
+                ) =>
+            {
+                typed_regs[s0].ensure_bytes_in_place(pool);
+                typed_regs[s1].ensure_bytes_in_place(pool);
+                let a = typed_regs[s0].as_bytes_slice();
+                let b = typed_regs[s1].as_bytes_slice();
+                if a.is_empty() || a.len() != b.len() || (a.len() % 2) != 0 {
+                    return false;
+                }
+                let mut out = pool.take_bytes(a.len());
+                for (ca, cb) in a.chunks_exact(2).zip(b.chunks_exact(2)) {
+                    let xa = f32::from_bits(u32::from(u16::from_le_bytes([ca[0], ca[1]])) << 16);
+                    let yb = f32::from_bits(u32::from(u16::from_le_bytes([cb[0], cb[1]])) << 16);
+                    let r = match bundle.opcode {
+                        TpuOpCode::AddF32 => xa + yb,
+                        TpuOpCode::SubF32 => xa - yb,
+                        _ => xa * yb,
+                    };
+                    out.extend_from_slice(&f32_to_bf16_bits_rne(r).to_le_bytes());
+                }
+                self.pc = bundle.pc_offset;
+                self.cycles_executed = self.cycles_executed.saturating_add(1);
+                Self::store_typed_slot(
+                    typed_regs,
+                    bundle.output_slot,
+                    TypedRegisterSlot::Bytes(out),
+                    pool,
+                );
+                true
+            }
+            ElementType::F64
+                if matches!(
+                    bundle.opcode,
+                    TpuOpCode::AddF32 | TpuOpCode::SubF32 | TpuOpCode::MulF32
+                ) =>
+            {
+                if !typed_regs[s0].promote_to_f64_in_place(pool)
+                    || !typed_regs[s1].promote_to_f64_in_place(pool)
+                {
+                    return false;
+                }
+                let a = typed_regs[s0].as_f64_slice();
+                let b = typed_regs[s1].as_f64_slice();
+                if a.len() != b.len() {
+                    return false;
+                }
+                let mut out = pool.take_f64(a.len());
+                match bundle.opcode {
+                    TpuOpCode::AddF32 => out.extend(a.iter().zip(b).map(|(&x, &y)| x + y)),
+                    TpuOpCode::SubF32 => out.extend(a.iter().zip(b).map(|(&x, &y)| x - y)),
+                    _ => out.extend(a.iter().zip(b).map(|(&x, &y)| x * y)),
+                }
+                self.pc = bundle.pc_offset;
+                self.cycles_executed = self.cycles_executed.saturating_add(1);
+                Self::store_typed_slot(
+                    typed_regs,
+                    bundle.output_slot,
+                    TypedRegisterSlot::F64(out),
+                    pool,
+                );
+                true
+            }
+            ElementType::S64
+                if matches!(
+                    bundle.opcode,
+                    TpuOpCode::AddF32
+                        | TpuOpCode::AddS32
+                        | TpuOpCode::SubF32
+                        | TpuOpCode::MulF32
+                        | TpuOpCode::And
+                        | TpuOpCode::Or
+                        | TpuOpCode::XorBytes
+                ) =>
+            {
+                if !typed_regs[s0].promote_to_i64_in_place(pool)
+                    || !typed_regs[s1].promote_to_i64_in_place(pool)
+                {
+                    return false;
+                }
+                let a = typed_regs[s0].as_i64_slice();
+                let b = typed_regs[s1].as_i64_slice();
+                if a.len() != b.len() {
+                    return false;
+                }
+                let mut out = pool.take_i64(a.len());
+                match bundle.opcode {
+                    TpuOpCode::AddF32 | TpuOpCode::AddS32 => {
+                        out.extend(a.iter().zip(b).map(|(&x, &y)| x.wrapping_add(y)));
+                    }
+                    TpuOpCode::SubF32 => {
+                        out.extend(a.iter().zip(b).map(|(&x, &y)| x.wrapping_sub(y)));
+                    }
+                    TpuOpCode::MulF32 => {
+                        out.extend(a.iter().zip(b).map(|(&x, &y)| x.wrapping_mul(y)));
+                    }
+                    TpuOpCode::And => out.extend(a.iter().zip(b).map(|(&x, &y)| x & y)),
+                    TpuOpCode::Or => out.extend(a.iter().zip(b).map(|(&x, &y)| x | y)),
+                    _ => out.extend(a.iter().zip(b).map(|(&x, &y)| x ^ y)),
+                }
+                self.pc = bundle.pc_offset;
+                self.cycles_executed = self.cycles_executed.saturating_add(1);
+                Self::store_typed_slot(
+                    typed_regs,
+                    bundle.output_slot,
+                    TypedRegisterSlot::I64(out),
+                    pool,
+                );
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// Executes a `While` loop bundle in-place across [`TypedRegisterSlot`] registers backed by `pool`,
+    /// recycling previous iteration buffers into `pool` so small-trip-count (`<= 64`) and bounded
+    /// integer/bitwise/float loops run with zero per-iteration heap allocations.
+    ///
+    /// # Arguments
+    ///
+    /// * `bundle` - `While` [`TpuInstructionBundle`] carrying condition and body sub-computations.
+    /// * `default_elem_type` - Fallback [`ElementType`].
+    /// * `typed_regs` - Mutable flat [`TypedRegisterSlot`] register slice.
+    /// * `pool` - Thread-local [`ExecutionScratchPool`].
+    /// * `last_result` - Mutable fallback output byte buffer.
+    fn step_while_bundle_typed(
+        &mut self,
+        bundle: &TpuInstructionBundle,
+        default_elem_type: ElementType,
+        typed_regs: &mut [TypedRegisterSlot],
+        pool: &mut ExecutionScratchPool,
+        last_result: &mut Vec<u8>,
+    ) {
+        let mut init_slots = Vec::with_capacity(bundle.attrs.while_state_slots.len());
+        for &in_slot in &bundle.operand_slots {
+            let cloned = typed_regs
+                .get(in_slot)
+                .map_or_else(TypedRegisterSlot::default, |r| r.clone_pooled(pool));
+            init_slots.push(cloned);
+        }
+        for (&st_slot, init_val) in bundle.attrs.while_state_slots.iter().zip(init_slots) {
+            Self::store_typed_slot(typed_regs, st_slot, init_val, pool);
+        }
+        let cond_bundles = bundle
+            .attrs
+            .sub_computations
+            .first()
+            .map_or(&[][..], Vec::as_slice);
+        let body_bundles = bundle
+            .attrs
+            .sub_computations
+            .get(1)
+            .map_or(&[][..], Vec::as_slice);
+        for _ in 0..1024_usize {
+            self.step_typed_bundle_list(
+                cond_bundles,
+                default_elem_type,
+                typed_regs,
+                pool,
+                last_result,
+            );
+            let keep_going = bundle
+                .attrs
+                .while_cond_slot
+                .and_then(|cs| typed_regs.get(cs))
+                .is_some_and(TypedRegisterSlot::is_truthy);
+            if !keep_going {
+                break;
+            }
+            self.step_typed_bundle_list(
+                body_bundles,
+                default_elem_type,
+                typed_regs,
+                pool,
+                last_result,
+            );
+            let next_vals: Vec<TypedRegisterSlot> = bundle
+                .attrs
+                .while_body_slots
+                .iter()
+                .map(|&bs| {
+                    typed_regs
+                        .get(bs)
+                        .map_or_else(TypedRegisterSlot::default, |r| r.clone_pooled(pool))
+                })
+                .collect();
+            for (&st_slot, next_val) in bundle.attrs.while_state_slots.iter().zip(next_vals) {
+                Self::store_typed_slot(typed_regs, st_slot, next_val, pool);
+            }
+        }
+        if let Some(&last_st) = bundle.attrs.while_state_slots.last()
+            && let Some(reg) = typed_regs.get(last_st)
+        {
+            let prev = std::mem::replace(last_result, reg.to_le_bytes_pooled(pool));
+            pool.recycle_bytes(prev);
+        }
+    }
+
+    /// Executes a `Conditional` branch bundle in-place across [`TypedRegisterSlot`] registers backed by `pool`.
+    ///
+    /// # Arguments
+    ///
+    /// * `bundle` - `Conditional` [`TpuInstructionBundle`] carrying branch sub-computations.
+    /// * `default_elem_type` - Fallback [`ElementType`].
+    /// * `typed_regs` - Mutable flat [`TypedRegisterSlot`] register slice.
+    /// * `pool` - Thread-local [`ExecutionScratchPool`].
+    /// * `last_result` - Mutable fallback output byte buffer.
+    fn step_conditional_bundle_typed(
+        &mut self,
+        bundle: &TpuInstructionBundle,
+        default_elem_type: ElementType,
+        typed_regs: &mut [TypedRegisterSlot],
+        pool: &mut ExecutionScratchPool,
+        last_result: &mut Vec<u8>,
+    ) {
+        let num_br = bundle.attrs.sub_computations.len();
+        let branch_idx = if bundle.attrs.conditional_is_indexed {
+            let sel_ty = bundle
+                .attrs
+                .input_shapes
+                .first()
+                .map_or(ElementType::S32, |s| s.element_type);
+            let sel_bytes = bundle
+                .operand_slots
+                .first()
+                .and_then(|&s| typed_regs.get(s))
+                .map_or_else(Vec::new, |r| r.to_le_bytes_pooled(pool));
+            let raw_i = sel_ty
+                .unpack_to_i128_vec(&sel_bytes)
+                .first()
+                .copied()
+                .unwrap_or(0);
+            pool.recycle_bytes(sel_bytes);
+            if raw_i < 0 {
+                num_br.saturating_sub(1)
+            } else {
+                let max_br = num_br.saturating_sub(1);
+                usize::try_from(raw_i).unwrap_or(max_br).min(max_br)
+            }
+        } else if bundle
+            .operand_slots
+            .first()
+            .and_then(|&s| typed_regs.get(s))
+            .is_some_and(TypedRegisterSlot::is_truthy)
+        {
+            0
+        } else {
+            1.min(num_br.saturating_sub(1))
+        };
+        let chosen = bundle
+            .attrs
+            .sub_computations
+            .get(branch_idx)
+            .map_or(&[][..], Vec::as_slice);
+        self.step_typed_bundle_list(chosen, default_elem_type, typed_regs, pool, last_result);
+        if let Some(br_outs) = bundle.attrs.branch_output_slots.get(branch_idx) {
+            let mut vals = Vec::with_capacity(br_outs.len());
+            for &s in br_outs {
+                vals.push(
+                    typed_regs
+                        .get(s)
+                        .map_or_else(TypedRegisterSlot::default, |r| r.clone_pooled(pool)),
+                );
+            }
+            for (&dst_s, val) in bundle.attrs.conditional_result_slots.iter().zip(vals) {
+                Self::store_typed_slot(typed_regs, dst_s, val, pool);
+            }
+        }
+    }
+
+    /// Marks every register slot referenced inside nested `sub_computations` as `usize::MAX`
+    /// in `last_use` so nested control-flow operands are never prematurely recycled.
+    ///
+    /// # Arguments
+    ///
+    /// * `bundle` - Parent [`TpuInstructionBundle`] whose nested regions are scanned.
+    /// * `last_use` - Per-slot last-use bundle index vector (`usize::MAX` = pinned live).
+    fn pin_nested_control_flow_slots(bundle: &TpuInstructionBundle, last_use: &mut [usize]) {
+        for &s in bundle
+            .attrs
+            .while_state_slots
+            .iter()
+            .chain(bundle.attrs.while_body_slots.iter())
+            .chain(bundle.attrs.conditional_result_slots.iter())
+        {
+            if let Some(cell) = last_use.get_mut(s) {
+                *cell = usize::MAX;
+            }
+        }
+        if let Some(cs) = bundle.attrs.while_cond_slot
+            && let Some(cell) = last_use.get_mut(cs)
+        {
+            *cell = usize::MAX;
+        }
+        for br in &bundle.attrs.branch_output_slots {
+            for &s in br {
+                if let Some(cell) = last_use.get_mut(s) {
+                    *cell = usize::MAX;
+                }
+            }
+        }
+        for sub in &bundle.attrs.sub_computations {
+            for sb in sub {
+                for &op_s in &sb.operand_slots {
+                    if let Some(cell) = last_use.get_mut(op_s) {
+                        *cell = usize::MAX;
+                    }
+                }
+                if let Some(cell) = last_use.get_mut(sb.output_slot) {
+                    *cell = usize::MAX;
+                }
+                Self::pin_nested_control_flow_slots(sb, last_use);
+            }
+        }
+    }
+
+    /// Computes per-slot last-use top-level bundle indices (`usize::MAX` for live-out `output_slots`,
+    /// multiply-defined slots, or slots accessed inside nested `While`/`Conditional` regions) so dead
+    /// intermediate activations and superseded weight buffers recycle into [`ExecutionScratchPool`]
+    /// immediately across unrolled multi-step training graphs.
+    ///
+    /// # Arguments
+    ///
+    /// * `bundles` - Top-level lowered [`TpuInstructionBundle`] sequence.
+    /// * `output_slots` - Live-out program result slots.
+    /// * `total_slots` - Total register slot count.
+    fn compute_top_level_slot_last_uses(
+        bundles: &[TpuInstructionBundle],
+        output_slots: &[usize],
+        total_slots: usize,
+    ) -> Vec<usize> {
+        let mut last_use = vec![0_usize; total_slots];
+        let mut def_counts = vec![0_u16; total_slots];
+        for (b_idx, b) in bundles.iter().enumerate() {
+            for off in 0..=b.attrs.extra_output_shapes.len() {
+                if let Some(dc) = def_counts.get_mut(b.output_slot + off) {
+                    *dc = dc.saturating_add(1);
+                }
+            }
+            for &op_s in &b.operand_slots {
+                if let Some(lu) = last_use.get_mut(op_s)
+                    && *lu != usize::MAX
+                {
+                    *lu = (*lu).max(b_idx);
+                }
+            }
+            if !b.attrs.sub_computations.is_empty() {
+                Self::pin_nested_control_flow_slots(b, &mut last_use);
+            }
+        }
+        for (lu, &dc) in last_use.iter_mut().zip(&def_counts) {
+            if dc > 1 {
+                *lu = usize::MAX;
+            }
+        }
+        for &out_s in output_slots {
+            if let Some(lu) = last_use.get_mut(out_s) {
+                *lu = usize::MAX;
+            }
+        }
+        last_use
+    }
+
+    /// Evaluates a slice of [`TpuInstructionBundle`]s across `typed_regs` backed by `pool`,
+    /// supporting nested `While` and `Conditional` structured control flow in-place.
+    ///
+    /// # Arguments
+    ///
+    /// * `bundles` - Slice of lowered [`TpuInstructionBundle`]s to step sequentially.
+    /// * `default_elem_type` - Fallback [`ElementType`].
+    /// * `typed_regs` - Mutable [`TypedRegisterSlot`] register file.
+    /// * `pool` - Thread-local [`ExecutionScratchPool`].
+    /// * `last_result` - Mutable fallback output byte buffer.
+    fn step_typed_bundle_list(
+        &mut self,
+        bundles: &[TpuInstructionBundle],
+        default_elem_type: ElementType,
+        typed_regs: &mut [TypedRegisterSlot],
+        pool: &mut ExecutionScratchPool,
+        last_result: &mut Vec<u8>,
+    ) {
+        self.step_typed_bundle_list_with_liveness(
+            bundles,
+            default_elem_type,
+            typed_regs,
+            pool,
+            last_result,
+            None,
+        );
+    }
+
+    /// Evaluates a slice of [`TpuInstructionBundle`]s across `typed_regs` backed by `pool`,
+    /// immediately recycling dead SSA [`TypedRegisterSlot`] buffers into `pool` when `slot_last_uses`
+    /// indicates a slot's final consumer has retired.
+    ///
+    /// # Arguments
+    ///
+    /// * `bundles` - Slice of lowered [`TpuInstructionBundle`]s to step sequentially.
+    /// * `default_elem_type` - Fallback [`ElementType`].
+    /// * `typed_regs` - Mutable [`TypedRegisterSlot`] register file.
+    /// * `pool` - Thread-local [`ExecutionScratchPool`].
+    /// * `last_result` - Mutable fallback output byte buffer.
+    /// * `slot_last_uses` - Optional per-slot final-consumer bundle index table.
+    #[allow(clippy::indexing_slicing)]
+    fn step_typed_bundle_list_with_liveness(
+        &mut self,
+        bundles: &[TpuInstructionBundle],
+        default_elem_type: ElementType,
+        typed_regs: &mut [TypedRegisterSlot],
+        pool: &mut ExecutionScratchPool,
+        last_result: &mut Vec<u8>,
+        slot_last_uses: Option<&[usize]>,
+    ) {
+        for (b_idx, bundle) in bundles.iter().enumerate() {
+            if bundle.opcode == crate::compiler::TpuOpCode::While
+                && !bundle.attrs.while_state_slots.is_empty()
+                && bundle.attrs.sub_computations.len() >= 2
+            {
+                self.step_while_bundle_typed(
+                    bundle,
+                    default_elem_type,
+                    typed_regs,
+                    pool,
+                    last_result,
+                );
+                continue;
+            }
+            if bundle.opcode == crate::compiler::TpuOpCode::Conditional
+                && !bundle.attrs.conditional_result_slots.is_empty()
+                && !bundle.attrs.sub_computations.is_empty()
+            {
+                self.step_conditional_bundle_typed(
+                    bundle,
+                    default_elem_type,
+                    typed_regs,
+                    pool,
+                    last_result,
+                );
+                continue;
+            }
+            if !self.try_step_typed_bundle(bundle, default_elem_type, typed_regs, pool) {
+                for &slot in &bundle.operand_slots {
+                    if let Some(reg) = typed_regs.get_mut(slot) {
+                        reg.ensure_bytes_in_place(pool);
+                    }
+                }
+                let mut op_slices: Vec<&[u8]> = Vec::with_capacity(bundle.operand_slots.len());
+                for &slot in &bundle.operand_slots {
+                    let slice = typed_regs
+                        .get(slot)
+                        .map_or(&[][..], TypedRegisterSlot::as_bytes_slice);
+                    op_slices.push(slice);
+                }
+                if bundle.attrs.extra_output_shapes.is_empty() {
+                    let evaluated =
+                        self.step_bundle_with_attrs(bundle, default_elem_type, &op_slices);
+                    if bundle.output_slot < typed_regs.len() {
+                        Self::store_typed_slot(
+                            typed_regs,
+                            bundle.output_slot,
+                            TypedRegisterSlot::Bytes(evaluated),
+                            pool,
+                        );
+                    } else {
+                        let prev = std::mem::replace(last_result, evaluated);
+                        pool.recycle_bytes(prev);
+                    }
+                } else {
+                    let multi_outs = SimulatedTpuHal::eval_multi_output_bundle_with_attrs(
+                        bundle,
+                        default_elem_type,
+                        &op_slices,
+                    );
+                    for (offset, val) in multi_outs.into_iter().enumerate() {
+                        last_result.clone_from(&val);
+                        Self::store_typed_slot(
+                            typed_regs,
+                            bundle.output_slot + offset,
+                            TypedRegisterSlot::Bytes(val),
+                            pool,
+                        );
+                    }
+                }
+            }
+
+            if let Some(last_uses) = slot_last_uses {
+                let extra_end = bundle.output_slot + bundle.attrs.extra_output_shapes.len();
+                for &op_slot in &bundle.operand_slots {
+                    if (op_slot < bundle.output_slot || op_slot > extra_end)
+                        && last_uses.get(op_slot) == Some(&b_idx)
+                        && let Some(dead_reg) = typed_regs.get_mut(op_slot)
+                    {
+                        let dead = std::mem::take(dead_reg);
+                        pool.recycle_slot(dead);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Executes a [`CompiledProgram`] across pre-staged [`TypedRegisterSlot`] inputs and returns
+    /// `output_count` output buffers, reusing thread-local [`ExecutionScratchPool`] buffers.
+    ///
+    /// # Arguments
+    ///
+    /// * `program` - Lowered [`CompiledProgram`] to execute.
+    /// * `typed_inputs` - Pre-staged [`TypedRegisterSlot`] parameter slots (`0..inputs.len()`).
+    /// * `output_count` - Number of output tensor buffers requested by the caller.
+    #[allow(clippy::indexing_slicing, clippy::too_many_lines)]
+    pub fn execute_compiled_program_typed_slots(
         &mut self,
         program: &CompiledProgram,
-        input_buffers: Vec<Vec<u8>>,
+        typed_inputs: Vec<TypedRegisterSlot>,
         output_count: usize,
     ) -> Vec<Vec<u8>> {
         let default_elem_type = program
@@ -1574,43 +5023,106 @@ impl TpuCoreVmState {
             .first()
             .map_or(ElementType::F32, |s| s.element_type);
 
-        for (in_slot, in_buf) in input_buffers.iter().enumerate() {
-            let word0 = u32::from_le(bytemuck::pod_read_unaligned::<u32>(
-                in_buf.get(0..4).unwrap_or(&[0; 4]),
-            ));
-            self.vreg_words[in_slot & 63] = word0;
-            self.vmem_words[in_slot & 255] = word0;
-            #[allow(clippy::cast_possible_truncation)]
-            self.vreg_tiles
-                .insert((in_slot & 255) as u8, in_buf.clone());
-            self.vmem_allocations
-                .insert((in_slot as u64) * 256, in_buf.clone());
-        }
-
-        let mut registers = input_buffers;
         let max_slot = Self::max_slot_in_bundles(&program.instruction_bundles)
             .max(program.output_slots.iter().copied().max().unwrap_or(0));
-        let total_slots = (max_slot + 1).max(registers.len());
-        registers.resize_with(total_slots, Vec::new);
-        let mut last_result = registers.first().cloned().unwrap_or_default();
+        let total_slots = (max_slot + 1).max(typed_inputs.len());
 
-        self.step_bundles_on_registers(
-            &program.instruction_bundles,
-            default_elem_type,
-            &mut registers,
-            &mut last_result,
-        );
+        ExecutionScratchPool::with_thread_local(|pool| {
+            let mut typed_regs = typed_inputs;
+            for (in_slot, slot_val) in typed_regs.iter().enumerate() {
+                let word0 = Self::read_typed_reg_u32_word(slot_val, 0);
+                self.vreg_words[in_slot & 63] = word0;
+                self.vmem_words[in_slot & 255] = word0;
+            }
+            typed_regs.resize_with(total_slots, TypedRegisterSlot::default);
+            let mut last_result = Vec::new();
+            let needs_fallback = output_count > program.output_slots.len();
+            let mut slot_last_uses = Self::compute_top_level_slot_last_uses(
+                &program.instruction_bundles,
+                &program.output_slots,
+                total_slots,
+            );
+            if needs_fallback {
+                slot_last_uses
+                    .iter_mut()
+                    .take(1)
+                    .for_each(|cell0| *cell0 = usize::MAX);
+                if let Some(cell_last) = program
+                    .instruction_bundles
+                    .last()
+                    .and_then(|last_b| slot_last_uses.get_mut(last_b.output_slot))
+                {
+                    *cell_last = usize::MAX;
+                }
+            }
 
-        (0..output_count)
-            .map(|out_idx| {
-                program
+            self.step_typed_bundle_list_with_liveness(
+                &program.instruction_bundles,
+                default_elem_type,
+                &mut typed_regs,
+                pool,
+                &mut last_result,
+                Some(&slot_last_uses),
+            );
+
+            if needs_fallback && last_result.is_empty() {
+                let fallback_slot = program
+                    .instruction_bundles
+                    .last()
+                    .map_or(0, |b| b.output_slot);
+                last_result = typed_regs
+                    .get(fallback_slot)
+                    .map_or_else(Vec::new, |reg_val| reg_val.to_le_bytes_pooled(pool));
+            }
+
+            let mut outputs = Vec::with_capacity(output_count);
+            for out_idx in 0..output_count {
+                if let Some((&slot, reg)) = program
                     .output_slots
                     .get(out_idx)
-                    .and_then(|&slot| registers.get(slot))
-                    .unwrap_or(&last_result)
-                    .clone()
-            })
-            .collect()
+                    .and_then(|s| typed_regs.get_mut(*s).map(|r| (s, r)))
+                {
+                    let remaining = program.output_slots.get(out_idx + 1..).unwrap_or(&[]);
+                    if out_idx + 1 == output_count || !remaining.contains(&slot) {
+                        let taken = std::mem::take(reg);
+                        outputs.push(taken.into_le_bytes_vec(pool));
+                    } else {
+                        outputs.push(reg.to_le_bytes_pooled(pool));
+                    }
+                } else {
+                    outputs.push(last_result.clone());
+                }
+            }
+            pool.recycle_bytes(last_result);
+            for rem in typed_regs {
+                pool.recycle_slot(rem);
+            }
+            outputs
+        })
+    }
+
+    /// Executes a [`CompiledProgram`] across `input_buffers` and returns `output_count` output buffers.
+    ///
+    /// Uses [`TypedRegisterSlot`] and the thread-local [`ExecutionScratchPool`] for straight-line
+    /// programs so chained `F32`, `Bf16`, `F64`, `S32`, `U32`, and `S64` operations forward native
+    /// typed lane vectors without intermediate `u8 <-> f64` unpacking and repacking.
+    ///
+    /// # Arguments
+    ///
+    /// * `program` - Lowered [`CompiledProgram`] containing VLIW instruction bundles and output slot mappings.
+    /// * `input_buffers` - Input HBM tensor byte buffers transferred into VMEM slots `0..inputs.len()`.
+    /// * `output_count` - Number of output tensor buffers requested by the caller.
+    pub fn execute_compiled_program(
+        &mut self,
+        program: &CompiledProgram,
+        input_buffers: Vec<Vec<u8>>,
+        output_count: usize,
+    ) -> Vec<Vec<u8>> {
+        let typed_inputs: Vec<TypedRegisterSlot> = input_buffers
+            .into_iter()
+            .map(TypedRegisterSlot::Bytes)
+            .collect();
+        self.execute_compiled_program_typed_slots(program, typed_inputs, output_count)
     }
 
     /// Executes a [`CompiledProgram`] with strict output-slot validation, returning
@@ -2613,5 +6125,2778 @@ impl MultiCoreChipVmState {
         }
         self.shared_sync_flags[0] = self.shared_sync_flags[0].wrapping_add(2);
         Ok((res_a, res_b, total_sparse_lookups))
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::too_many_lines)]
+#[cfg_attr(coverage_nightly, coverage(off))]
+mod tests {
+    use super::*;
+    use crate::compiler::{
+        CompiledMemoryStats, CostAnalysis, FusedElementwiseDag, FusedExternalInputStride,
+        FusedMicroInstruction, FusedOperandSource, InstructionAttrs, MosaicTargetMetadata,
+        PrngKeyInputMode, ProgramFormat, RngDistributionFusionAttr, TpuOpCode,
+    };
+    use crate::proto::{BufferAssignmentProto, HloModuleProto};
+    use crate::types::{
+        FusionKind, FusionRegionId, MemoryLayout, PrecisionMode, Shape, TpuGeneration,
+    };
+
+    /// Builds an infallible test [`Shape`] for `et` and `dims`.
+    fn make_shape(et: ElementType, dims: &[i64]) -> Shape {
+        Shape {
+            element_type: et,
+            dims: dims.to_vec(),
+            dynamic_dims: vec![false; dims.len()],
+            layout: MemoryLayout::default_tpu_tiled_for_type(dims.len(), et),
+        }
+    }
+
+    /// Builds a baseline [`TpuInstructionBundle`] with default attributes.
+    fn make_bundle(opcode: TpuOpCode, operands: &[usize], out: usize) -> TpuInstructionBundle {
+        TpuInstructionBundle {
+            pc_offset: 64,
+            opcode,
+            operand_slots: operands.to_vec(),
+            output_slot: out,
+            sync_flag_id: 0,
+            attrs: InstructionAttrs::default(),
+        }
+    }
+
+    /// Builds a minimal [`CompiledProgram`] wrapping `bundles`, `output_slots`, and `output_shapes`.
+    fn make_program(
+        bundles: Vec<TpuInstructionBundle>,
+        output_slots: Vec<usize>,
+        output_shapes: Vec<Shape>,
+    ) -> CompiledProgram {
+        let opcode = bundles.first().map_or(TpuOpCode::Identity, |b| b.opcode);
+        CompiledProgram {
+            name: String::from("vm_unit_test"),
+            program_format: ProgramFormat::Mlir,
+            format: String::from("mlir"),
+            source_bytes: Vec::new(),
+            mosaic_metadata: MosaicTargetMetadata::default(),
+            num_replicas: 1,
+            num_partitions: 1,
+            opcode,
+            instruction_bundles: bundles,
+            output_slots,
+            parameter_shapes: Vec::new(),
+            output_shapes,
+            parameter_shardings: Vec::new(),
+            output_shardings: Vec::new(),
+            explicit_parameter_shardings: Vec::new(),
+            explicit_output_shardings: Vec::new(),
+            global_parameter_shapes: Vec::new(),
+            global_output_shapes: Vec::new(),
+            parameter_memory_kinds: Vec::new(),
+            output_memory_kinds: Vec::new(),
+            fingerprint: String::from("00000000000000000000000000000000"),
+            compile_options_bytes: Vec::new(),
+            cost_analysis: CostAnalysis {
+                flops: 1.0,
+                transcendentals: 0.0,
+                bytes_accessed: 16.0,
+                optimal_seconds: 1.0e-6,
+            },
+            memory_stats: CompiledMemoryStats {
+                generated_code_size_in_bytes: 64,
+                argument_size_in_bytes: 16,
+                output_size_in_bytes: 16,
+                alias_size_in_bytes: 0,
+                temp_size_in_bytes: 16,
+            },
+            hlo_module_proto: HloModuleProto::default(),
+            buffer_assignment_proto: BufferAssignmentProto::default(),
+        }
+    }
+
+    /// Exercises `f32_to_bf16_bits_rne`, `ExecutionScratchPool::new`, all typed freelists, and TLS exit drop.
+    #[test]
+    fn test_bf16_rne_and_scratch_pool_bytes_f32_f64() {
+        thread_local! {
+            static COPY_TLS_SENTINEL: u32 = const { 0x5A5A_u32 };
+        }
+        COPY_TLS_SENTINEL.with(|&v| assert_eq!(v, 0x5A5A_u32));
+        assert_eq!(f32_to_bf16_bits_rne(f32::NAN), 0x7FC0_u16);
+        assert_eq!(f32_to_bf16_bits_rne(1.5_f32), 0x3FC0_u16);
+        assert_eq!(f32_to_bf16_bits_rne(f32::from_bits(0x3F80_8000)), 0x3F80);
+        assert_eq!(f32_to_bf16_bits_rne(f32::from_bits(0x3F81_8000)), 0x3F82);
+
+        let mut pool = ExecutionScratchPool::new();
+        let b0 = pool.take_bytes(4);
+        assert!(b0.capacity() >= 4);
+        pool.recycle_bytes(Vec::new());
+        pool.recycle_bytes(Vec::with_capacity(MAX_SCRATCH_RETAIN_BYTES + 1));
+        pool.recycle_bytes(b0);
+        let b1 = pool.take_bytes(64);
+        assert!(b1.capacity() >= 64);
+        pool.recycle_bytes(b1);
+        let b2 = pool.take_bytes(8);
+        assert!(b2.capacity() >= 64);
+        pool.recycle_bytes(b2);
+        for _ in 0..=MAX_SCRATCH_POOL_VECS {
+            pool.recycle_bytes(Vec::with_capacity(2));
+        }
+
+        let f0 = pool.take_f32(4);
+        pool.recycle_f32(Vec::new());
+        pool.recycle_f32(Vec::with_capacity((MAX_SCRATCH_RETAIN_BYTES / 4) + 1));
+        pool.recycle_f32(f0);
+        let f1 = pool.take_f32(64);
+        assert!(f1.capacity() >= 64);
+        pool.recycle_f32(f1);
+        let f2 = pool.take_f32(8);
+        pool.recycle_f32(f2);
+        for _ in 0..=MAX_SCRATCH_POOL_VECS {
+            pool.recycle_f32(Vec::with_capacity(2));
+        }
+
+        let d0 = pool.take_f64(4);
+        pool.recycle_f64(Vec::new());
+        pool.recycle_f64(Vec::with_capacity((MAX_SCRATCH_RETAIN_BYTES / 8) + 1));
+        pool.recycle_f64(d0);
+        let d1 = pool.take_f64(64);
+        assert!(d1.capacity() >= 64);
+        pool.recycle_f64(d1);
+        let d2 = pool.take_f64(8);
+        pool.recycle_f64(d2);
+        for _ in 0..=MAX_SCRATCH_POOL_VECS {
+            pool.recycle_f64(Vec::with_capacity(2));
+        }
+    }
+
+    /// Exercises `ExecutionScratchPool` integer pools, `recycle_slot`, `strip_scratch`, and worker-thread TLS teardown.
+    #[test]
+    fn test_scratch_pool_int_lanes_strip_and_tls_worker_thread() {
+        let mut pool = ExecutionScratchPool::default();
+
+        let i0 = pool.take_i32(4);
+        pool.recycle_i32(Vec::new());
+        pool.recycle_i32(Vec::with_capacity((MAX_SCRATCH_RETAIN_BYTES / 4) + 1));
+        pool.recycle_i32(i0);
+        let i1 = pool.take_i32(64);
+        assert!(i1.capacity() >= 64);
+        pool.recycle_i32(i1);
+        let i2 = pool.take_i32(8);
+        pool.recycle_i32(i2);
+        for _ in 0..=MAX_SCRATCH_POOL_VECS {
+            pool.recycle_i32(Vec::with_capacity(2));
+        }
+
+        let u0 = pool.take_u32(4);
+        pool.recycle_u32(Vec::new());
+        pool.recycle_u32(Vec::with_capacity((MAX_SCRATCH_RETAIN_BYTES / 4) + 1));
+        pool.recycle_u32(u0);
+        let u1 = pool.take_u32(64);
+        assert!(u1.capacity() >= 64);
+        pool.recycle_u32(u1);
+        let u2 = pool.take_u32(8);
+        pool.recycle_u32(u2);
+        for _ in 0..=MAX_SCRATCH_POOL_VECS {
+            pool.recycle_u32(Vec::with_capacity(2));
+        }
+
+        let l0 = pool.take_i64(4);
+        pool.recycle_i64(Vec::new());
+        pool.recycle_i64(Vec::with_capacity((MAX_SCRATCH_RETAIN_BYTES / 8) + 1));
+        pool.recycle_i64(l0);
+        let l1 = pool.take_i64(64);
+        assert!(l1.capacity() >= 64);
+        pool.recycle_i64(l1);
+        let l2 = pool.take_i64(8);
+        pool.recycle_i64(l2);
+        for _ in 0..=MAX_SCRATCH_POOL_VECS {
+            pool.recycle_i64(Vec::with_capacity(2));
+        }
+
+        pool.recycle_slot(TypedRegisterSlot::Bytes(vec![1, 2]));
+        pool.recycle_slot(TypedRegisterSlot::F32(vec![1.0]));
+        pool.recycle_slot(TypedRegisterSlot::F64(vec![1.0]));
+        pool.recycle_slot(TypedRegisterSlot::I32(vec![1]));
+        pool.recycle_slot(TypedRegisterSlot::U32(vec![1]));
+        pool.recycle_slot(TypedRegisterSlot::I64(vec![1]));
+
+        pool.recycle_strip_scratch(Vec::with_capacity((MAX_SCRATCH_RETAIN_BYTES / 4) + 1));
+        assert_eq!(pool.take_strip_scratch(), Vec::<f32>::new());
+        pool.recycle_strip_scratch(Vec::with_capacity(16));
+        assert!(pool.take_strip_scratch().capacity() >= 16);
+
+        let worker = std::thread::spawn(|| {
+            ExecutionScratchPool::with_thread_local(|tl_pool| {
+                let buf = tl_pool.take_f32(8);
+                tl_pool.recycle_f32(buf);
+            });
+            let mut vm = TpuCoreVmState::new();
+            let b = make_bundle(TpuOpCode::NegF32, &[0], 1);
+            let prog = make_program(vec![b], vec![1], vec![make_shape(ElementType::F32, &[1])]);
+            let out = vm.execute_compiled_program(&prog, vec![1.0_f32.to_le_bytes().to_vec()], 1);
+            out.len()
+        });
+        assert_eq!(worker.join().unwrap_or(0), 1);
+    }
+
+    /// Exercises all `TypedRegisterSlot` slice accessors, emptiness, serialization, cloning, and truthiness.
+    #[test]
+    fn test_typed_register_slot_accessors_serialization_and_truthiness() {
+        let mut pool = ExecutionScratchPool::new();
+        assert!(TypedRegisterSlot::default().is_empty());
+
+        let slots = [
+            TypedRegisterSlot::Bytes(vec![1, 2, 3, 4]),
+            TypedRegisterSlot::F32(vec![1.5_f32]),
+            TypedRegisterSlot::F64(vec![2.5_f64]),
+            TypedRegisterSlot::I32(vec![-7_i32]),
+            TypedRegisterSlot::U32(vec![9_u32]),
+            TypedRegisterSlot::I64(vec![-11_i64]),
+        ];
+        assert_eq!(
+            slots.first().map(TypedRegisterSlot::as_bytes_slice),
+            Some(&[1_u8, 2, 3, 4][..])
+        );
+        assert_eq!(
+            slots.get(1).map(TypedRegisterSlot::as_bytes_slice),
+            Some(&[][..])
+        );
+        assert_eq!(slots.get(1).map(|s| s.as_f32_slice().len()), Some(1));
+        assert_eq!(
+            slots.first().map(TypedRegisterSlot::as_f32_slice),
+            Some(&[][..])
+        );
+        assert_eq!(slots.get(2).map(|s| s.as_f64_slice().len()), Some(1));
+        assert_eq!(
+            slots.first().map(TypedRegisterSlot::as_f64_slice),
+            Some(&[][..])
+        );
+        assert_eq!(
+            slots.get(3).map(TypedRegisterSlot::as_i32_slice),
+            Some(&[-7_i32][..])
+        );
+        assert_eq!(
+            slots.first().map(TypedRegisterSlot::as_i32_slice),
+            Some(&[][..])
+        );
+        assert_eq!(
+            slots.get(4).map(TypedRegisterSlot::as_u32_slice),
+            Some(&[9_u32][..])
+        );
+        assert_eq!(
+            slots.first().map(TypedRegisterSlot::as_u32_slice),
+            Some(&[][..])
+        );
+        assert_eq!(
+            slots.get(5).map(TypedRegisterSlot::as_i64_slice),
+            Some(&[-11_i64][..])
+        );
+        assert_eq!(
+            slots.first().map(TypedRegisterSlot::as_i64_slice),
+            Some(&[][..])
+        );
+
+        for s in &slots {
+            assert!(!s.is_empty());
+            assert!(s.is_truthy());
+            let direct = s.to_le_bytes_vec();
+            let pooled = s.to_le_bytes_pooled(&mut pool);
+            assert_eq!(direct, pooled);
+            let mut cloned = s.clone_pooled(&mut pool);
+            assert_eq!(&cloned, s);
+            cloned.ensure_bytes_in_place(&mut pool);
+            cloned.ensure_bytes_in_place(&mut pool);
+            assert_eq!(cloned.as_bytes_slice(), direct.as_slice());
+            let consumed = s.clone().into_le_bytes_vec(&mut pool);
+            assert_eq!(consumed, direct);
+        }
+
+        let zero_slots = [
+            TypedRegisterSlot::Bytes(vec![0, 0]),
+            TypedRegisterSlot::F32(vec![0.0]),
+            TypedRegisterSlot::F64(vec![0.0]),
+            TypedRegisterSlot::I32(vec![0]),
+            TypedRegisterSlot::U32(vec![0]),
+            TypedRegisterSlot::I64(vec![0]),
+        ];
+        for zs in &zero_slots {
+            assert!(!zs.is_truthy());
+        }
+        let empty_slots = [
+            TypedRegisterSlot::Bytes(Vec::new()),
+            TypedRegisterSlot::F32(Vec::new()),
+            TypedRegisterSlot::F64(Vec::new()),
+            TypedRegisterSlot::I32(Vec::new()),
+            TypedRegisterSlot::U32(Vec::new()),
+            TypedRegisterSlot::I64(Vec::new()),
+        ];
+        for es in &empty_slots {
+            assert!(es.is_empty());
+            assert!(!es.is_truthy());
+        }
+    }
+
+    /// Exercises every match arm and guard of `promote_to_{f32,f64,i32,u32,i64}_in_place`.
+    #[test]
+    fn test_typed_register_slot_promotions_all_variants_and_guards() {
+        let mut pool = ExecutionScratchPool::new();
+
+        assert!(TypedRegisterSlot::F32(vec![1.0]).promote_to_f32_in_place(&mut pool));
+        assert!(TypedRegisterSlot::U32(vec![1.0_f32.to_bits()]).promote_to_f32_in_place(&mut pool));
+        assert!(!TypedRegisterSlot::U32(Vec::new()).promote_to_f32_in_place(&mut pool));
+        assert!(TypedRegisterSlot::I32(vec![1]).promote_to_f32_in_place(&mut pool));
+        assert!(!TypedRegisterSlot::I32(Vec::new()).promote_to_f32_in_place(&mut pool));
+        assert!(TypedRegisterSlot::Bytes(vec![0; 4]).promote_to_f32_in_place(&mut pool));
+        assert!(!TypedRegisterSlot::Bytes(vec![0; 3]).promote_to_f32_in_place(&mut pool));
+        assert!(!TypedRegisterSlot::Bytes(Vec::new()).promote_to_f32_in_place(&mut pool));
+        assert!(!TypedRegisterSlot::F64(vec![1.0]).promote_to_f32_in_place(&mut pool));
+
+        assert!(TypedRegisterSlot::F64(vec![1.0]).promote_to_f64_in_place(&mut pool));
+        assert!(TypedRegisterSlot::I64(vec![1]).promote_to_f64_in_place(&mut pool));
+        assert!(!TypedRegisterSlot::I64(Vec::new()).promote_to_f64_in_place(&mut pool));
+        assert!(TypedRegisterSlot::Bytes(vec![0; 8]).promote_to_f64_in_place(&mut pool));
+        assert!(!TypedRegisterSlot::Bytes(vec![0; 5]).promote_to_f64_in_place(&mut pool));
+        assert!(!TypedRegisterSlot::Bytes(Vec::new()).promote_to_f64_in_place(&mut pool));
+        assert!(!TypedRegisterSlot::F32(vec![1.0]).promote_to_f64_in_place(&mut pool));
+
+        assert!(TypedRegisterSlot::I32(vec![1]).promote_to_i32_in_place(&mut pool));
+        assert!(TypedRegisterSlot::U32(vec![7]).promote_to_i32_in_place(&mut pool));
+        assert!(!TypedRegisterSlot::U32(Vec::new()).promote_to_i32_in_place(&mut pool));
+        assert!(TypedRegisterSlot::F32(vec![1.0]).promote_to_i32_in_place(&mut pool));
+        assert!(!TypedRegisterSlot::F32(Vec::new()).promote_to_i32_in_place(&mut pool));
+        assert!(TypedRegisterSlot::Bytes(vec![0; 4]).promote_to_i32_in_place(&mut pool));
+        assert!(!TypedRegisterSlot::Bytes(vec![0; 3]).promote_to_i32_in_place(&mut pool));
+        assert!(!TypedRegisterSlot::Bytes(Vec::new()).promote_to_i32_in_place(&mut pool));
+        assert!(!TypedRegisterSlot::I64(vec![1]).promote_to_i32_in_place(&mut pool));
+
+        assert!(TypedRegisterSlot::U32(vec![1]).promote_to_u32_in_place(&mut pool));
+        assert!(TypedRegisterSlot::I32(vec![7]).promote_to_u32_in_place(&mut pool));
+        assert!(!TypedRegisterSlot::I32(Vec::new()).promote_to_u32_in_place(&mut pool));
+        assert!(TypedRegisterSlot::F32(vec![1.0]).promote_to_u32_in_place(&mut pool));
+        assert!(!TypedRegisterSlot::F32(Vec::new()).promote_to_u32_in_place(&mut pool));
+        assert!(TypedRegisterSlot::Bytes(vec![0; 4]).promote_to_u32_in_place(&mut pool));
+        assert!(!TypedRegisterSlot::Bytes(vec![0; 3]).promote_to_u32_in_place(&mut pool));
+        assert!(!TypedRegisterSlot::Bytes(Vec::new()).promote_to_u32_in_place(&mut pool));
+        assert!(!TypedRegisterSlot::F64(vec![1.0]).promote_to_u32_in_place(&mut pool));
+
+        assert!(TypedRegisterSlot::I64(vec![1]).promote_to_i64_in_place(&mut pool));
+        assert!(TypedRegisterSlot::F64(vec![1.0]).promote_to_i64_in_place(&mut pool));
+        assert!(!TypedRegisterSlot::F64(Vec::new()).promote_to_i64_in_place(&mut pool));
+        assert!(TypedRegisterSlot::Bytes(vec![0; 8]).promote_to_i64_in_place(&mut pool));
+        assert!(!TypedRegisterSlot::Bytes(vec![0; 5]).promote_to_i64_in_place(&mut pool));
+        assert!(!TypedRegisterSlot::Bytes(Vec::new()).promote_to_i64_in_place(&mut pool));
+        assert!(!TypedRegisterSlot::U32(vec![1]).promote_to_i64_in_place(&mut pool));
+    }
+
+    /// Exercises `store_typed_slot`, `read_typed_reg_u32_word`, `typed_reg_is_64bit_seed`, and `decode_prng_key_typed`.
+    #[test]
+    fn test_store_typed_slot_and_prng_seed_word_helpers() {
+        let mut pool = ExecutionScratchPool::new();
+        let mut regs = vec![TypedRegisterSlot::default()];
+        TpuCoreVmState::store_typed_slot(&mut regs, 0, TypedRegisterSlot::U32(vec![42]), &mut pool);
+        TpuCoreVmState::store_typed_slot(&mut regs, 9, TypedRegisterSlot::U32(vec![99]), &mut pool);
+        assert_eq!(
+            regs.first().map(TypedRegisterSlot::as_u32_slice),
+            Some(&[42_u32][..])
+        );
+
+        assert_eq!(
+            TpuCoreVmState::read_typed_reg_u32_word(&TypedRegisterSlot::U32(vec![7]), 0),
+            7
+        );
+        assert_eq!(
+            TpuCoreVmState::read_typed_reg_u32_word(&TypedRegisterSlot::I32(vec![5]), 0),
+            5
+        );
+        assert_eq!(
+            TpuCoreVmState::read_typed_reg_u32_word(&TypedRegisterSlot::F32(vec![1.0]), 0),
+            1.0_f32.to_bits()
+        );
+        let i64_slot = TypedRegisterSlot::I64(vec![0x0000_0002_0000_0001_i64]);
+        assert_eq!(TpuCoreVmState::read_typed_reg_u32_word(&i64_slot, 0), 1);
+        assert_eq!(TpuCoreVmState::read_typed_reg_u32_word(&i64_slot, 1), 2);
+        let f64_slot = TypedRegisterSlot::F64(vec![f64::from_bits(0x0000_0004_0000_0003)]);
+        assert_eq!(TpuCoreVmState::read_typed_reg_u32_word(&f64_slot, 0), 3);
+        assert_eq!(TpuCoreVmState::read_typed_reg_u32_word(&f64_slot, 1), 4);
+        assert_eq!(
+            TpuCoreVmState::read_typed_reg_u32_word(&TypedRegisterSlot::Bytes(vec![9, 0, 0, 0]), 0),
+            9
+        );
+        assert_eq!(
+            TpuCoreVmState::read_typed_reg_u32_word(&TypedRegisterSlot::Bytes(vec![1, 2]), 0),
+            0
+        );
+
+        assert!(TpuCoreVmState::typed_reg_is_64bit_seed(&i64_slot));
+        assert!(!TpuCoreVmState::typed_reg_is_64bit_seed(
+            &TypedRegisterSlot::I64(Vec::new())
+        ));
+        assert!(TpuCoreVmState::typed_reg_is_64bit_seed(&f64_slot));
+        assert!(TpuCoreVmState::typed_reg_is_64bit_seed(
+            &TypedRegisterSlot::Bytes(vec![0; 8])
+        ));
+        assert!(TpuCoreVmState::typed_reg_is_64bit_seed(
+            &TypedRegisterSlot::U32(vec![1, 2])
+        ));
+        assert!(TpuCoreVmState::typed_reg_is_64bit_seed(
+            &TypedRegisterSlot::I32(vec![1, 2])
+        ));
+        assert!(TpuCoreVmState::typed_reg_is_64bit_seed(
+            &TypedRegisterSlot::F32(vec![1.0, 2.0])
+        ));
+
+        let prng_regs = vec![
+            i64_slot,
+            TypedRegisterSlot::U32(vec![11]),
+            TypedRegisterSlot::U32(vec![10, 20]),
+        ];
+        assert_eq!(
+            TpuCoreVmState::decode_prng_key_typed(PrngKeyInputMode::ScalarSeed, &[0], &prng_regs),
+            [2, 1]
+        );
+        assert_eq!(
+            TpuCoreVmState::decode_prng_key_typed(PrngKeyInputMode::ScalarSeed, &[1], &prng_regs),
+            [0, 11]
+        );
+        assert_eq!(
+            TpuCoreVmState::decode_prng_key_typed(
+                PrngKeyInputMode::PackedKey2xU32,
+                &[2],
+                &prng_regs
+            ),
+            [10, 20]
+        );
+        assert_eq!(
+            TpuCoreVmState::decode_prng_key_typed(
+                PrngKeyInputMode::SplitKeyWords,
+                &[1, 2],
+                &prng_regs
+            ),
+            [11, 10]
+        );
+    }
+
+    /// Exercises all distribution arms and dynamic/constant bounds in `try_step_threefry_fused_typed`.
+    #[test]
+    fn test_try_step_threefry_fused_typed_all_distributions() {
+        let mut vm = TpuCoreVmState::new();
+        let mut pool = ExecutionScratchPool::new();
+        let mut regs = vec![
+            TypedRegisterSlot::U32(vec![7, 9]),
+            TypedRegisterSlot::F32(vec![-2.0_f32]),
+            TypedRegisterSlot::F32(vec![5.0_f32]),
+            TypedRegisterSlot::I32(vec![10]),
+            TypedRegisterSlot::I32(vec![20]),
+            TypedRegisterSlot::default(),
+        ];
+
+        let b_def1 = make_bundle(TpuOpCode::Threefry2x32Fused, &[0], 5);
+        assert!(vm.try_step_threefry_fused_typed(&b_def1, &mut regs, &mut pool));
+
+        let mut b_def2 = make_bundle(TpuOpCode::Threefry2x32Fused, &[0, 3], 5);
+        b_def2.attrs.output_shape = Some(make_shape(ElementType::U32, &[4]));
+        assert!(vm.try_step_threefry_fused_typed(&b_def2, &mut regs, &mut pool));
+
+        for attr in [
+            RngDistributionFusionAttr::RawBits {
+                key_mode: PrngKeyInputMode::PackedKey2xU32,
+                half_lanes: 2,
+                output_elems: 3,
+                iota_counters: true,
+            },
+            RngDistributionFusionAttr::KeySplit {
+                key_mode: PrngKeyInputMode::PackedKey2xU32,
+                num_keys: 2,
+                convert_to_f32: true,
+            },
+            RngDistributionFusionAttr::KeySplit {
+                key_mode: PrngKeyInputMode::PackedKey2xU32,
+                num_keys: 2,
+                convert_to_f32: false,
+            },
+            RngDistributionFusionAttr::UniformF32 {
+                key_mode: PrngKeyInputMode::PackedKey2xU32,
+                half_lanes: 2,
+                output_elems: 4,
+                iota_counters: true,
+                mantissa_shift: 9,
+                const_minval_bits: Some(0.0_f32.to_bits()),
+                const_maxval_bits: Some(1.0_f32.to_bits()),
+            },
+            RngDistributionFusionAttr::UniformF32 {
+                key_mode: PrngKeyInputMode::PackedKey2xU32,
+                half_lanes: 2,
+                output_elems: 4,
+                iota_counters: true,
+                mantissa_shift: 9,
+                const_minval_bits: None,
+                const_maxval_bits: None,
+            },
+            RngDistributionFusionAttr::NormalF32 {
+                key_mode: PrngKeyInputMode::PackedKey2xU32,
+                half_lanes: 2,
+                output_elems: 4,
+                iota_counters: true,
+            },
+            RngDistributionFusionAttr::RandIntI32 {
+                key_mode: PrngKeyInputMode::PackedKey2xU32,
+                half_lanes: 2,
+                output_elems: 4,
+                const_minval: Some(1),
+                const_maxval: Some(9),
+            },
+            RngDistributionFusionAttr::RandIntI32 {
+                key_mode: PrngKeyInputMode::PackedKey2xU32,
+                half_lanes: 2,
+                output_elems: 4,
+                const_minval: None,
+                const_maxval: None,
+            },
+            RngDistributionFusionAttr::Philox4x32 {
+                key_mode: PrngKeyInputMode::PackedKey2xU32,
+                output_elems: 5,
+            },
+        ] {
+            let ops = if matches!(attr, RngDistributionFusionAttr::RandIntI32 { .. }) {
+                vec![0, 3, 4]
+            } else {
+                vec![0, 1, 2]
+            };
+            let mut b = make_bundle(TpuOpCode::Threefry2x32Fused, &ops, 5);
+            b.attrs.prng_fusion = Some(attr);
+            assert!(vm.try_step_threefry_fused_typed(&b, &mut regs, &mut pool));
+        }
+
+        let mut b_unavail = make_bundle(TpuOpCode::Threefry2x32Fused, &[0], 5);
+        b_unavail.attrs.prng_fusion = Some(RngDistributionFusionAttr::RawBits {
+            key_mode: PrngKeyInputMode::ScalarSeed,
+            half_lanes: 2,
+            output_elems: 4,
+            iota_counters: false,
+        });
+        assert!(!vm.try_step_threefry_fused_typed(&b_unavail, &mut regs, &mut pool));
+    }
+
+    /// Exercises `Iota`, 1D/2D `Concatenate`, and 2D `Pad` fast-paths and all guard rejections.
+    #[test]
+    fn test_typed_iota_concatenate_1d_2d_and_pad_2d() {
+        let mut vm = TpuCoreVmState::new();
+        let mut pool = ExecutionScratchPool::new();
+        let mut regs = vec![
+            TypedRegisterSlot::U32(vec![1, 2]),
+            TypedRegisterSlot::I32(vec![-1, 2]),
+            TypedRegisterSlot::F32(vec![1.0, 2.0, 3.0, 4.0]),
+            TypedRegisterSlot::F32(vec![9.0]),
+            TypedRegisterSlot::F64(vec![1.0]),
+            TypedRegisterSlot::default(),
+        ];
+
+        let b_iota_none = make_bundle(TpuOpCode::Iota, &[], 5);
+        assert!(!vm.try_step_typed_convert_or_shape(
+            &b_iota_none,
+            ElementType::F32,
+            ElementType::F32,
+            &mut regs,
+            &mut pool
+        ));
+        let mut b_iota_2d = make_bundle(TpuOpCode::Iota, &[], 5);
+        b_iota_2d.attrs.output_shape = Some(make_shape(ElementType::F32, &[2, 2]));
+        assert!(!vm.try_step_typed_convert_or_shape(
+            &b_iota_2d,
+            ElementType::F32,
+            ElementType::F32,
+            &mut regs,
+            &mut pool
+        ));
+        for (et, ok) in [
+            (ElementType::U32, true),
+            (ElementType::S32, true),
+            (ElementType::F32, true),
+            (ElementType::F64, false),
+        ] {
+            let mut b = make_bundle(TpuOpCode::Iota, &[], 5);
+            b.attrs.output_shape = Some(make_shape(et, &[4]));
+            assert_eq!(
+                vm.try_step_typed_convert_or_shape(&b, et, et, &mut regs, &mut pool),
+                ok
+            );
+        }
+
+        let b_cat_empty = make_bundle(TpuOpCode::Concatenate, &[], 5);
+        assert!(!vm.try_step_typed_convert_or_shape(
+            &b_cat_empty,
+            ElementType::F32,
+            ElementType::F32,
+            &mut regs,
+            &mut pool
+        ));
+        let mut b_cat_oob = make_bundle(TpuOpCode::Concatenate, &[99], 5);
+        b_cat_oob.attrs.output_shape = Some(make_shape(ElementType::F32, &[2]));
+        assert!(!vm.try_step_typed_convert_or_shape(
+            &b_cat_oob,
+            ElementType::F32,
+            ElementType::F32,
+            &mut regs,
+            &mut pool
+        ));
+        for (et, slot, bad_slot, ok) in [
+            (ElementType::U32, 0, 4, true),
+            (ElementType::S32, 1, 4, true),
+            (ElementType::F32, 2, 4, true),
+            (ElementType::F64, 4, 4, false),
+        ] {
+            let mut b = make_bundle(TpuOpCode::Concatenate, &[slot, slot], 5);
+            b.attrs.output_shape = Some(make_shape(et, &[4]));
+            assert_eq!(
+                vm.try_step_typed_convert_or_shape(&b, et, et, &mut regs, &mut pool),
+                ok
+            );
+            let mut b_fail = make_bundle(TpuOpCode::Concatenate, &[bad_slot], 5);
+            b_fail.attrs.output_shape = Some(make_shape(et, &[1]));
+            assert!(!vm.try_step_typed_convert_or_shape(&b_fail, et, et, &mut regs, &mut pool));
+        }
+
+        let mut b_c2 = make_bundle(TpuOpCode::Concatenate, &[2, 2], 5);
+        b_c2.attrs.input_shapes = vec![
+            make_shape(ElementType::F32, &[2, 2]),
+            make_shape(ElementType::F32, &[2, 2]),
+        ];
+        b_c2.attrs.output_shape = Some(make_shape(ElementType::F32, &[4, 2]));
+        assert!(!vm.try_step_typed_convert_or_shape(
+            &b_c2,
+            ElementType::S32,
+            ElementType::S32,
+            &mut regs,
+            &mut pool
+        ));
+        assert!(vm.try_step_typed_convert_or_shape(
+            &b_c2,
+            ElementType::F32,
+            ElementType::F32,
+            &mut regs,
+            &mut pool
+        ));
+        b_c2.attrs.concat_dim = 1;
+        b_c2.attrs.output_shape = Some(make_shape(ElementType::F32, &[2, 4]));
+        assert!(vm.try_step_typed_convert_or_shape(
+            &b_c2,
+            ElementType::F32,
+            ElementType::F32,
+            &mut regs,
+            &mut pool
+        ));
+        b_c2.attrs.concat_dim = 2;
+        assert!(!vm.try_step_typed_convert_or_shape(
+            &b_c2,
+            ElementType::F32,
+            ElementType::F32,
+            &mut regs,
+            &mut pool
+        ));
+        let mut b_c2_short = make_bundle(TpuOpCode::Concatenate, &[3, 2], 5);
+        b_c2_short.attrs.concat_dim = 1;
+        b_c2_short.attrs.input_shapes = vec![
+            make_shape(ElementType::F32, &[2, 2]),
+            make_shape(ElementType::F32, &[2, 2]),
+        ];
+        b_c2_short.attrs.output_shape = Some(make_shape(ElementType::F32, &[2, 4]));
+        assert!(!vm.try_step_typed_convert_or_shape(
+            &b_c2_short,
+            ElementType::F32,
+            ElementType::F32,
+            &mut regs,
+            &mut pool
+        ));
+        let mut b_c2_bad = b_c2.clone();
+        b_c2_bad.operand_slots = vec![4, 2];
+        b_c2_bad.attrs.concat_dim = 0;
+        assert!(!vm.try_step_typed_convert_or_shape(
+            &b_c2_bad,
+            ElementType::F32,
+            ElementType::F32,
+            &mut regs,
+            &mut pool
+        ));
+    }
+
+    /// Exercises 2D `Concatenate` remaining guard branches and all 2D `Pad` branches.
+    #[test]
+    fn test_typed_cat2d_guards_and_pad_2d_all_branches() {
+        let mut vm = TpuCoreVmState::new();
+        let mut pool = ExecutionScratchPool::new();
+        let mut regs = vec![
+            TypedRegisterSlot::F32(vec![1.0, 2.0, 3.0, 4.0]),
+            TypedRegisterSlot::F32(vec![0.5]),
+            TypedRegisterSlot::F64(vec![1.0]),
+            TypedRegisterSlot::default(),
+        ];
+
+        let mut c_empty = make_bundle(TpuOpCode::Concatenate, &[], 3);
+        c_empty.attrs.concat_dim = 1;
+        assert!(!vm.try_step_typed_convert_or_shape(
+            &c_empty,
+            ElementType::F32,
+            ElementType::F32,
+            &mut regs,
+            &mut pool
+        ));
+        let mut c_no_out = make_bundle(TpuOpCode::Concatenate, &[0], 3);
+        c_no_out.attrs.concat_dim = 1;
+        assert!(!vm.try_step_typed_convert_or_shape(
+            &c_no_out,
+            ElementType::F32,
+            ElementType::F32,
+            &mut regs,
+            &mut pool
+        ));
+        let mut c_3d = c_no_out.clone();
+        c_3d.attrs.output_shape = Some(make_shape(ElementType::F32, &[1, 2, 2]));
+        assert!(!vm.try_step_typed_convert_or_shape(
+            &c_3d,
+            ElementType::F32,
+            ElementType::F32,
+            &mut regs,
+            &mut pool
+        ));
+        let mut c_mis = c_no_out.clone();
+        c_mis.attrs.output_shape = Some(make_shape(ElementType::F32, &[2, 2]));
+        assert!(!vm.try_step_typed_convert_or_shape(
+            &c_mis,
+            ElementType::F32,
+            ElementType::F32,
+            &mut regs,
+            &mut pool
+        ));
+        let mut c_oob = c_mis;
+        c_oob.operand_slots = vec![99];
+        c_oob.attrs.input_shapes = vec![make_shape(ElementType::F32, &[2, 2])];
+        assert!(!vm.try_step_typed_convert_or_shape(
+            &c_oob,
+            ElementType::F32,
+            ElementType::F32,
+            &mut regs,
+            &mut pool
+        ));
+
+        let mut pad = make_bundle(TpuOpCode::Pad, &[0, 1], 3);
+        pad.attrs.input_shapes = vec![make_shape(ElementType::F32, &[2, 2])];
+        pad.attrs.output_shape = Some(make_shape(ElementType::F32, &[4, 4]));
+        pad.attrs.pad_edge_low = vec![1, 1];
+        pad.attrs.pad_interior = vec![0, 0];
+        assert!(!vm.try_step_typed_convert_or_shape(
+            &pad,
+            ElementType::S32,
+            ElementType::F32,
+            &mut regs,
+            &mut pool
+        ));
+        assert!(!vm.try_step_typed_convert_or_shape(
+            &pad,
+            ElementType::F32,
+            ElementType::S32,
+            &mut regs,
+            &mut pool
+        ));
+        assert!(vm.try_step_typed_convert_or_shape(
+            &pad,
+            ElementType::F32,
+            ElementType::F32,
+            &mut regs,
+            &mut pool
+        ));
+
+        let mut pad_hi_r = pad.clone();
+        pad_hi_r.attrs.pad_edge_low = vec![10, 0];
+        assert!(vm.try_step_typed_convert_or_shape(
+            &pad_hi_r,
+            ElementType::F32,
+            ElementType::F32,
+            &mut regs,
+            &mut pool
+        ));
+        let mut pad_hi_c = pad.clone();
+        pad_hi_c.attrs.pad_edge_low = vec![0, 20];
+        assert!(vm.try_step_typed_convert_or_shape(
+            &pad_hi_c,
+            ElementType::F32,
+            ElementType::F32,
+            &mut regs,
+            &mut pool
+        ));
+
+        let mut p1 = pad.clone();
+        p1.operand_slots = vec![0];
+        assert!(!vm.try_step_typed_convert_or_shape(
+            &p1,
+            ElementType::F32,
+            ElementType::F32,
+            &mut regs,
+            &mut pool
+        ));
+        let mut p2 = pad.clone();
+        p2.attrs.output_shape = None;
+        assert!(!vm.try_step_typed_convert_or_shape(
+            &p2,
+            ElementType::F32,
+            ElementType::F32,
+            &mut regs,
+            &mut pool
+        ));
+        let mut p3 = pad.clone();
+        p3.attrs.input_shapes = vec![make_shape(ElementType::F32, &[4])];
+        assert!(!vm.try_step_typed_convert_or_shape(
+            &p3,
+            ElementType::F32,
+            ElementType::F32,
+            &mut regs,
+            &mut pool
+        ));
+        let mut p4 = pad.clone();
+        p4.attrs.output_shape = Some(make_shape(ElementType::F32, &[16]));
+        assert!(!vm.try_step_typed_convert_or_shape(
+            &p4,
+            ElementType::F32,
+            ElementType::F32,
+            &mut regs,
+            &mut pool
+        ));
+        let mut p5 = pad.clone();
+        p5.attrs.pad_interior = vec![1, 0];
+        assert!(!vm.try_step_typed_convert_or_shape(
+            &p5,
+            ElementType::F32,
+            ElementType::F32,
+            &mut regs,
+            &mut pool
+        ));
+        for ops in [[99, 1], [0, 99], [2, 1], [0, 2]] {
+            let mut px = pad.clone();
+            px.operand_slots = ops.to_vec();
+            assert!(!vm.try_step_typed_convert_or_shape(
+                &px,
+                ElementType::F32,
+                ElementType::F32,
+                &mut regs,
+                &mut pool
+            ));
+        }
+    }
+
+    /// Exercises `BitcastConvert`, `Convert`, `Transpose`, and scalar `BroadcastInDim` typed fast-paths.
+    #[test]
+    fn test_typed_bitcast_convert_transpose_and_scalar_broadcast() {
+        let mut vm = TpuCoreVmState::new();
+        let mut pool = ExecutionScratchPool::new();
+        let mut regs = vec![
+            TypedRegisterSlot::U32(vec![3, 4]),
+            TypedRegisterSlot::I32(vec![-3, 4]),
+            TypedRegisterSlot::F32(vec![1.5, 2.5, 3.5, 4.5]),
+            TypedRegisterSlot::Bytes(vec![0, 1]),
+            TypedRegisterSlot::Bytes(vec![1, 2, 3]),
+            TypedRegisterSlot::default(),
+        ];
+
+        let oob = make_bundle(TpuOpCode::BitcastConvert, &[99], 5);
+        assert!(!vm.try_step_typed_convert_or_shape(
+            &oob,
+            ElementType::F32,
+            ElementType::U32,
+            &mut regs,
+            &mut pool
+        ));
+
+        let bc = make_bundle(TpuOpCode::BitcastConvert, &[2], 5);
+        assert!(!vm.try_step_typed_convert_or_shape(
+            &bc,
+            ElementType::F64,
+            ElementType::F32,
+            &mut regs,
+            &mut pool
+        ));
+        assert!(!vm.try_step_typed_convert_or_shape(
+            &bc,
+            ElementType::F32,
+            ElementType::F64,
+            &mut regs,
+            &mut pool
+        ));
+        for out_et in [ElementType::F32, ElementType::U32, ElementType::S32] {
+            assert!(vm.try_step_typed_convert_or_shape(
+                &bc,
+                ElementType::F32,
+                out_et,
+                &mut regs,
+                &mut pool
+            ));
+        }
+        let bc_bad = make_bundle(TpuOpCode::BitcastConvert, &[4], 5);
+        assert!(!vm.try_step_typed_convert_or_shape(
+            &bc_bad,
+            ElementType::F32,
+            ElementType::U32,
+            &mut regs,
+            &mut pool
+        ));
+
+        for (slot, in_et, out_et) in [
+            (0, ElementType::U32, ElementType::F32),
+            (1, ElementType::S32, ElementType::F32),
+            (2, ElementType::F32, ElementType::S32),
+            (2, ElementType::F32, ElementType::U32),
+            (0, ElementType::U32, ElementType::S32),
+            (1, ElementType::S32, ElementType::U32),
+            (3, ElementType::Pred, ElementType::F32),
+            (3, ElementType::Pred, ElementType::S32),
+            (3, ElementType::Pred, ElementType::U32),
+        ] {
+            let cv = make_bundle(TpuOpCode::Convert, &[slot], 5);
+            assert!(vm.try_step_typed_convert_or_shape(&cv, in_et, out_et, &mut regs, &mut pool));
+            if in_et != ElementType::Pred {
+                let cv_bad = make_bundle(TpuOpCode::Convert, &[4], 5);
+                assert!(
+                    !vm.try_step_typed_convert_or_shape(
+                        &cv_bad, in_et, out_et, &mut regs, &mut pool
+                    )
+                );
+            }
+        }
+        let cv_unsup = make_bundle(TpuOpCode::Convert, &[0], 5);
+        assert!(!vm.try_step_typed_convert_or_shape(
+            &cv_unsup,
+            ElementType::F64,
+            ElementType::F32,
+            &mut regs,
+            &mut pool
+        ));
+
+        let mut tr = make_bundle(TpuOpCode::Transpose, &[2], 5);
+        assert!(!vm.try_step_typed_convert_or_shape(
+            &tr,
+            ElementType::S32,
+            ElementType::F32,
+            &mut regs,
+            &mut pool
+        ));
+        assert!(!vm.try_step_typed_convert_or_shape(
+            &tr,
+            ElementType::F32,
+            ElementType::S32,
+            &mut regs,
+            &mut pool
+        ));
+        assert!(!vm.try_step_typed_convert_or_shape(
+            &tr,
+            ElementType::F32,
+            ElementType::F32,
+            &mut regs,
+            &mut pool
+        ));
+        tr.attrs.input_shapes = vec![make_shape(ElementType::F32, &[4])];
+        assert!(!vm.try_step_typed_convert_or_shape(
+            &tr,
+            ElementType::F32,
+            ElementType::F32,
+            &mut regs,
+            &mut pool
+        ));
+        tr.attrs.input_shapes = vec![make_shape(ElementType::F32, &[2, 2])];
+        tr.attrs.permutation = vec![1, 0];
+        assert!(vm.try_step_typed_convert_or_shape(
+            &tr,
+            ElementType::F32,
+            ElementType::F32,
+            &mut regs,
+            &mut pool
+        ));
+        tr.attrs.input_shapes = vec![make_shape(ElementType::F32, &[3, 3])];
+        assert!(!vm.try_step_typed_convert_or_shape(
+            &tr,
+            ElementType::F32,
+            ElementType::F32,
+            &mut regs,
+            &mut pool
+        ));
+        tr.operand_slots = vec![4];
+        assert!(!vm.try_step_typed_convert_or_shape(
+            &tr,
+            ElementType::F32,
+            ElementType::F32,
+            &mut regs,
+            &mut pool
+        ));
+
+        for (slot, et, ok) in [
+            (2, ElementType::F32, true),
+            (0, ElementType::U32, true),
+            (1, ElementType::S32, true),
+            (3, ElementType::Pred, true),
+            (0, ElementType::F64, false),
+            (4, ElementType::F32, false),
+            (4, ElementType::U32, false),
+            (4, ElementType::S32, false),
+        ] {
+            let mut br = make_bundle(TpuOpCode::BroadcastInDim, &[slot], 5);
+            br.attrs.input_shapes = vec![make_shape(et, &[1])];
+            br.attrs.output_shape = Some(make_shape(et, &[4]));
+            assert_eq!(
+                vm.try_step_typed_convert_or_shape(&br, et, et, &mut regs, &mut pool),
+                ok
+            );
+        }
+    }
+
+    /// Exercises 2D row/column `BroadcastInDim` and 1D/2D `Slice` typed fast-paths and guards.
+    #[test]
+    fn test_typed_broadcast_2d_row_col_and_slice_1d_2d() {
+        let mut vm = TpuCoreVmState::new();
+        let mut pool = ExecutionScratchPool::new();
+        let mut regs = vec![
+            TypedRegisterSlot::F32(vec![1.0, 2.0]),
+            TypedRegisterSlot::F32(vec![10.0, 20.0, 30.0]),
+            TypedRegisterSlot::F32(vec![1.0, 2.0, 3.0, 4.0, 5.0, 6.0]),
+            TypedRegisterSlot::U32(vec![10, 20, 30, 40]),
+            TypedRegisterSlot::I32(vec![-1, -2, -3, -4]),
+            TypedRegisterSlot::Bytes(vec![1, 2, 3]),
+            TypedRegisterSlot::default(),
+        ];
+
+        let br_mis = make_bundle(TpuOpCode::BroadcastInDim, &[0], 6);
+        assert!(!vm.try_step_typed_convert_or_shape(
+            &br_mis,
+            ElementType::F32,
+            ElementType::S32,
+            &mut regs,
+            &mut pool
+        ));
+        assert!(!vm.try_step_typed_convert_or_shape(
+            &br_mis,
+            ElementType::F32,
+            ElementType::F32,
+            &mut regs,
+            &mut pool
+        ));
+
+        for (slot, in_dims, out_dims, bdims, et, ok) in [
+            (
+                0,
+                &[2_i64][..],
+                &[2_i64, 3][..],
+                &[0_usize][..],
+                ElementType::F32,
+                true,
+            ),
+            (1, &[2][..], &[2, 3][..], &[0][..], ElementType::F32, false),
+            (
+                0,
+                &[2, 1][..],
+                &[2, 3][..],
+                &[0, 1][..],
+                ElementType::F32,
+                true,
+            ),
+            (
+                0,
+                &[2, 1][..],
+                &[2, 3][..],
+                &[1, 0][..],
+                ElementType::F32,
+                false,
+            ),
+            (
+                0,
+                &[3, 1][..],
+                &[2, 3][..],
+                &[0, 1][..],
+                ElementType::F32,
+                false,
+            ),
+            (
+                0,
+                &[2, 2][..],
+                &[2, 3][..],
+                &[0, 1][..],
+                ElementType::F32,
+                false,
+            ),
+            (
+                1,
+                &[2, 1][..],
+                &[2, 3][..],
+                &[0, 1][..],
+                ElementType::F32,
+                false,
+            ),
+            (1, &[3][..], &[2, 3][..], &[1][..], ElementType::F32, true),
+            (
+                1,
+                &[1, 3][..],
+                &[2, 3][..],
+                &[0, 1][..],
+                ElementType::F32,
+                true,
+            ),
+            (
+                1,
+                &[1, 2][..],
+                &[2, 3][..],
+                &[0, 1][..],
+                ElementType::F32,
+                false,
+            ),
+            (
+                0,
+                &[1, 3][..],
+                &[2, 3][..],
+                &[0, 1][..],
+                ElementType::F32,
+                false,
+            ),
+            (3, &[2][..], &[2, 3][..], &[0][..], ElementType::U32, false),
+            (5, &[2][..], &[2, 3][..], &[0][..], ElementType::F32, false),
+        ] {
+            let mut br = make_bundle(TpuOpCode::BroadcastInDim, &[slot], 6);
+            br.attrs.input_shapes = vec![make_shape(et, in_dims)];
+            br.attrs.output_shape = Some(make_shape(et, out_dims));
+            br.attrs.broadcast_dims = bdims.to_vec();
+            assert_eq!(
+                vm.try_step_typed_convert_or_shape(&br, et, et, &mut regs, &mut pool),
+                ok
+            );
+        }
+
+        let mut sl2 = make_bundle(TpuOpCode::Slice, &[2], 6);
+        sl2.attrs.input_shapes = vec![make_shape(ElementType::F32, &[2, 3])];
+        sl2.attrs.slice_starts = vec![0, 1];
+        sl2.attrs.slice_limits = vec![2, 3];
+        sl2.attrs.slice_strides = vec![1, 1];
+        assert!(!vm.try_step_typed_convert_or_shape(
+            &sl2,
+            ElementType::S32,
+            ElementType::F32,
+            &mut regs,
+            &mut pool
+        ));
+        assert!(!vm.try_step_typed_convert_or_shape(
+            &sl2,
+            ElementType::F32,
+            ElementType::S32,
+            &mut regs,
+            &mut pool
+        ));
+        assert!(vm.try_step_typed_convert_or_shape(
+            &sl2,
+            ElementType::F32,
+            ElementType::F32,
+            &mut regs,
+            &mut pool
+        ));
+        let mut sl2_short = sl2.clone();
+        sl2_short.operand_slots = vec![0];
+        assert!(vm.try_step_typed_convert_or_shape(
+            &sl2_short,
+            ElementType::F32,
+            ElementType::F32,
+            &mut regs,
+            &mut pool
+        ));
+        let mut sl2_bad = sl2.clone();
+        sl2_bad.attrs.slice_limits = vec![2];
+        assert!(!vm.try_step_typed_convert_or_shape(
+            &sl2_bad,
+            ElementType::F32,
+            ElementType::F32,
+            &mut regs,
+            &mut pool
+        ));
+        let mut sl2_str = sl2.clone();
+        sl2_str.attrs.slice_strides = vec![1, 2];
+        assert!(!vm.try_step_typed_convert_or_shape(
+            &sl2_str,
+            ElementType::F32,
+            ElementType::F32,
+            &mut regs,
+            &mut pool
+        ));
+        let mut sl2_no_in = sl2.clone();
+        sl2_no_in.attrs.input_shapes.clear();
+        assert!(!vm.try_step_typed_convert_or_shape(
+            &sl2_no_in,
+            ElementType::F32,
+            ElementType::F32,
+            &mut regs,
+            &mut pool
+        ));
+        let mut sl2_1d = sl2.clone();
+        sl2_1d.attrs.input_shapes = vec![make_shape(ElementType::F32, &[6])];
+        assert!(!vm.try_step_typed_convert_or_shape(
+            &sl2_1d,
+            ElementType::F32,
+            ElementType::F32,
+            &mut regs,
+            &mut pool
+        ));
+        let mut sl2_np = sl2;
+        sl2_np.operand_slots = vec![5];
+        assert!(!vm.try_step_typed_convert_or_shape(
+            &sl2_np,
+            ElementType::F32,
+            ElementType::F32,
+            &mut regs,
+            &mut pool
+        ));
+
+        for (slot, et, ok) in [
+            (3, ElementType::U32, true),
+            (4, ElementType::S32, true),
+            (2, ElementType::F32, true),
+            (5, ElementType::U32, false),
+            (5, ElementType::S32, false),
+            (5, ElementType::F32, false),
+            (2, ElementType::F64, false),
+        ] {
+            let mut sl1 = make_bundle(TpuOpCode::Slice, &[slot], 6);
+            sl1.attrs.slice_starts = vec![1];
+            sl1.attrs.slice_limits = vec![3];
+            assert_eq!(
+                vm.try_step_typed_convert_or_shape(&sl1, et, et, &mut regs, &mut pool),
+                ok
+            );
+        }
+        let mut sl1_g = make_bundle(TpuOpCode::Slice, &[2], 6);
+        assert!(!vm.try_step_typed_convert_or_shape(
+            &sl1_g,
+            ElementType::F32,
+            ElementType::S32,
+            &mut regs,
+            &mut pool
+        ));
+        sl1_g.attrs.slice_starts = vec![0];
+        assert!(!vm.try_step_typed_convert_or_shape(
+            &sl1_g,
+            ElementType::F32,
+            ElementType::F32,
+            &mut regs,
+            &mut pool
+        ));
+        sl1_g.attrs.slice_limits = vec![1];
+        sl1_g.attrs.input_shapes = vec![make_shape(ElementType::F32, &[2, 3])];
+        assert!(!vm.try_step_typed_convert_or_shape(
+            &sl1_g,
+            ElementType::F32,
+            ElementType::F32,
+            &mut regs,
+            &mut pool
+        ));
+
+        let mut br_3d = make_bundle(TpuOpCode::BroadcastInDim, &[0], 6);
+        br_3d.attrs.input_shapes = vec![make_shape(ElementType::F32, &[2])];
+        br_3d.attrs.output_shape = Some(make_shape(ElementType::F32, &[2, 3, 4]));
+        assert!(!vm.try_step_typed_convert_or_shape(
+            &br_3d,
+            ElementType::F32,
+            ElementType::F32,
+            &mut regs,
+            &mut pool
+        ));
+    }
+
+    /// Exercises `try_step_typed_unary_ext` (`F32`, `F64`, `U32`, `S32`) and `try_step_typed_bundle` 1-operand math.
+    #[test]
+    fn test_typed_unary_ext_and_f32_math_all_ops() {
+        let mut vm = TpuCoreVmState::new();
+        let mut pool = ExecutionScratchPool::new();
+        let mut regs = vec![
+            TypedRegisterSlot::F32(vec![0.25, 0.5]),
+            TypedRegisterSlot::F64(vec![0.25, 0.5]),
+            TypedRegisterSlot::U32(vec![0, 7]),
+            TypedRegisterSlot::I32(vec![-5, 7]),
+            TypedRegisterSlot::Bytes(vec![1, 2, 3]),
+            TypedRegisterSlot::default(),
+        ];
+
+        let id_b = make_bundle(TpuOpCode::Identity, &[0], 5);
+        assert!(vm.try_step_typed_unary_ext(&id_b, ElementType::F32, 0, &mut regs, &mut pool));
+        assert!(!vm.try_step_typed_unary_ext(&id_b, ElementType::Pred, 0, &mut regs, &mut pool));
+
+        for op in [
+            TpuOpCode::Sine,
+            TpuOpCode::Cosine,
+            TpuOpCode::Asin,
+            TpuOpCode::Acos,
+            TpuOpCode::Atan,
+            TpuOpCode::Erf,
+        ] {
+            let b = make_bundle(op, &[0], 5);
+            assert!(vm.try_step_typed_unary_ext(&b, ElementType::F32, 0, &mut regs, &mut pool));
+        }
+        assert!(!vm.try_step_typed_unary_ext(
+            &make_bundle(TpuOpCode::Sine, &[4], 5),
+            ElementType::F32,
+            4,
+            &mut regs,
+            &mut pool
+        ));
+
+        for op in [TpuOpCode::Erf, TpuOpCode::Sinh] {
+            let b = make_bundle(op, &[1], 5);
+            assert!(vm.try_step_typed_unary_ext(&b, ElementType::F64, 1, &mut regs, &mut pool));
+        }
+        assert!(!vm.try_step_typed_unary_ext(
+            &make_bundle(TpuOpCode::Erf, &[4], 5),
+            ElementType::F64,
+            4,
+            &mut regs,
+            &mut pool
+        ));
+        assert!(!vm.try_step_typed_unary_ext(
+            &make_bundle(TpuOpCode::Sine, &[1], 5),
+            ElementType::F64,
+            1,
+            &mut regs,
+            &mut pool
+        ));
+
+        for op in [
+            TpuOpCode::Not,
+            TpuOpCode::NegF32,
+            TpuOpCode::PopulationCount,
+            TpuOpCode::CountLeadingZeros,
+        ] {
+            let bu = make_bundle(op, &[2], 5);
+            assert!(vm.try_step_typed_unary_ext(&bu, ElementType::U32, 2, &mut regs, &mut pool));
+            let bs = make_bundle(op, &[3], 5);
+            assert!(vm.try_step_typed_unary_ext(&bs, ElementType::S32, 3, &mut regs, &mut pool));
+        }
+        assert!(vm.try_step_typed_unary_ext(
+            &make_bundle(TpuOpCode::Abs, &[3], 5),
+            ElementType::S32,
+            3,
+            &mut regs,
+            &mut pool
+        ));
+        assert!(!vm.try_step_typed_unary_ext(
+            &make_bundle(TpuOpCode::Not, &[4], 5),
+            ElementType::U32,
+            4,
+            &mut regs,
+            &mut pool
+        ));
+        assert!(!vm.try_step_typed_unary_ext(
+            &make_bundle(TpuOpCode::Not, &[4], 5),
+            ElementType::S32,
+            4,
+            &mut regs,
+            &mut pool
+        ));
+
+        for op in [
+            TpuOpCode::NegF32,
+            TpuOpCode::Abs,
+            TpuOpCode::Floor,
+            TpuOpCode::Ceil,
+            TpuOpCode::Sqrt,
+            TpuOpCode::Rsqrt,
+            TpuOpCode::ExpF32,
+            TpuOpCode::Expm1,
+            TpuOpCode::Log,
+            TpuOpCode::Log1p,
+            TpuOpCode::TanhF32,
+            TpuOpCode::Logistic,
+        ] {
+            let b = make_bundle(op, &[0], 5);
+            assert!(vm.try_step_typed_bundle(&b, ElementType::F32, &mut regs, &mut pool));
+        }
+        assert!(!vm.try_step_typed_bundle(
+            &make_bundle(TpuOpCode::ExpF32, &[4], 5),
+            ElementType::F32,
+            &mut regs,
+            &mut pool
+        ));
+        assert!(!vm.try_step_typed_bundle(
+            &make_bundle(TpuOpCode::ExpF32, &[99], 5),
+            ElementType::F32,
+            &mut regs,
+            &mut pool
+        ));
+        assert!(!vm.try_step_typed_bundle(
+            &make_bundle(TpuOpCode::Cholesky, &[0], 5),
+            ElementType::F32,
+            &mut regs,
+            &mut pool
+        ));
+        let mut mis_un = make_bundle(TpuOpCode::ExpF32, &[0], 5);
+        mis_un.attrs.input_shapes = vec![make_shape(ElementType::F64, &[2])];
+        mis_un.attrs.output_shape = Some(make_shape(ElementType::F32, &[2]));
+        assert!(!vm.try_step_typed_bundle(&mis_un, ElementType::F32, &mut regs, &mut pool));
+    }
+
+    /// Exercises `F32` and `U32` comparisons, arithmetic, bitwise, shift overflow, and splat broadcasting.
+    #[test]
+    fn test_typed_binary_cmp_f32_and_u32_ops() {
+        let mut vm = TpuCoreVmState::new();
+        let mut pool = ExecutionScratchPool::new();
+        let mut regs = vec![
+            TypedRegisterSlot::F32(vec![1.0, 4.0]),
+            TypedRegisterSlot::F32(vec![2.0]),
+            TypedRegisterSlot::F32(vec![1.0, 2.0, 3.0]),
+            TypedRegisterSlot::U32(vec![10, 40]),
+            TypedRegisterSlot::U32(vec![0, 35]),
+            TypedRegisterSlot::U32(vec![3]),
+            TypedRegisterSlot::U32(vec![1, 2, 3]),
+            TypedRegisterSlot::Bytes(vec![1, 2, 3]),
+            TypedRegisterSlot::default(),
+        ];
+
+        assert!(!vm.try_step_typed_binary_int_or_cmp(
+            &make_bundle(TpuOpCode::CompareEq, &[0, 1], 8),
+            ElementType::F32,
+            ElementType::F32,
+            &mut regs,
+            &mut pool
+        ));
+        assert!(!vm.try_step_typed_binary_int_or_cmp(
+            &make_bundle(TpuOpCode::AddF32, &[3, 5], 8),
+            ElementType::U32,
+            ElementType::F32,
+            &mut regs,
+            &mut pool
+        ));
+
+        for (op, dir) in [
+            (TpuOpCode::CompareEq, "NE"),
+            (TpuOpCode::CompareEq, "LE"),
+            (TpuOpCode::CompareEq, "GE"),
+            (TpuOpCode::CompareEq, "EQ"),
+            (TpuOpCode::CompareLt, "LT"),
+            (TpuOpCode::CompareGt, "GT"),
+        ] {
+            let mut bf = make_bundle(op, &[0, 1], 8);
+            bf.attrs.comparison_direction = String::from(dir);
+            assert!(vm.try_step_typed_binary_int_or_cmp(
+                &bf,
+                ElementType::F32,
+                ElementType::Pred,
+                &mut regs,
+                &mut pool
+            ));
+            let mut bu = make_bundle(op, &[3, 5], 8);
+            bu.attrs.comparison_direction = String::from(dir);
+            assert!(vm.try_step_typed_binary_int_or_cmp(
+                &bu,
+                ElementType::U32,
+                ElementType::Pred,
+                &mut regs,
+                &mut pool
+            ));
+        }
+        assert!(vm.try_step_typed_binary_int_or_cmp(
+            &make_bundle(TpuOpCode::CompareEq, &[1, 0], 8),
+            ElementType::F32,
+            ElementType::Pred,
+            &mut regs,
+            &mut pool
+        ));
+        assert!(!vm.try_step_typed_binary_int_or_cmp(
+            &make_bundle(TpuOpCode::CompareEq, &[0, 2], 8),
+            ElementType::F32,
+            ElementType::Pred,
+            &mut regs,
+            &mut pool
+        ));
+        assert!(!vm.try_step_typed_binary_int_or_cmp(
+            &make_bundle(TpuOpCode::CompareEq, &[7, 0], 8),
+            ElementType::F32,
+            ElementType::Pred,
+            &mut regs,
+            &mut pool
+        ));
+        assert!(!vm.try_step_typed_binary_int_or_cmp(
+            &make_bundle(TpuOpCode::CompareEq, &[0, 7], 8),
+            ElementType::F32,
+            ElementType::Pred,
+            &mut regs,
+            &mut pool
+        ));
+
+        for op in [
+            TpuOpCode::AddF32,
+            TpuOpCode::AddS32,
+            TpuOpCode::SubF32,
+            TpuOpCode::MulF32,
+            TpuOpCode::DivF32,
+            TpuOpCode::Rem,
+            TpuOpCode::MaxF32,
+            TpuOpCode::MinF32,
+            TpuOpCode::And,
+            TpuOpCode::Or,
+            TpuOpCode::XorBytes,
+            TpuOpCode::ShiftLeft,
+            TpuOpCode::ShiftRightLogical,
+            TpuOpCode::ShiftRightArithmetic,
+        ] {
+            assert!(vm.try_step_typed_binary_int_or_cmp(
+                &make_bundle(op, &[3, 4], 8),
+                ElementType::U32,
+                ElementType::U32,
+                &mut regs,
+                &mut pool
+            ));
+            assert!(vm.try_step_typed_binary_int_or_cmp(
+                &make_bundle(op, &[3, 5], 8),
+                ElementType::U32,
+                ElementType::U32,
+                &mut regs,
+                &mut pool
+            ));
+        }
+        assert!(vm.try_step_typed_binary_int_or_cmp(
+            &make_bundle(TpuOpCode::AddF32, &[5, 3], 8),
+            ElementType::U32,
+            ElementType::U32,
+            &mut regs,
+            &mut pool
+        ));
+        assert!(!vm.try_step_typed_binary_int_or_cmp(
+            &make_bundle(TpuOpCode::AddF32, &[3, 6], 8),
+            ElementType::U32,
+            ElementType::U32,
+            &mut regs,
+            &mut pool
+        ));
+        assert!(!vm.try_step_typed_binary_int_or_cmp(
+            &make_bundle(TpuOpCode::AddF32, &[7, 3], 8),
+            ElementType::U32,
+            ElementType::U32,
+            &mut regs,
+            &mut pool
+        ));
+        assert!(!vm.try_step_typed_binary_int_or_cmp(
+            &make_bundle(TpuOpCode::AddF32, &[3, 7], 8),
+            ElementType::U32,
+            ElementType::U32,
+            &mut regs,
+            &mut pool
+        ));
+        assert!(!vm.try_step_typed_binary_int_or_cmp(
+            &make_bundle(TpuOpCode::Atan2, &[3, 4], 8),
+            ElementType::U32,
+            ElementType::U32,
+            &mut regs,
+            &mut pool
+        ));
+    }
+
+    /// Exercises `S32` comparisons, arithmetic, div/rem-by-zero, XLA shift semantics, and splat broadcasting.
+    #[test]
+    fn test_typed_binary_s32_ops_shifts_and_splats() {
+        let mut vm = TpuCoreVmState::new();
+        let mut pool = ExecutionScratchPool::new();
+        let mut regs = vec![
+            TypedRegisterSlot::I32(vec![-16, 16, -8, 8]),
+            TypedRegisterSlot::I32(vec![0, 2, 35, -1]),
+            TypedRegisterSlot::I32(vec![35]),
+            TypedRegisterSlot::I32(vec![1, 2, 3]),
+            TypedRegisterSlot::Bytes(vec![1, 2, 3]),
+            TypedRegisterSlot::default(),
+        ];
+
+        for (op, dir) in [
+            (TpuOpCode::CompareEq, "NE"),
+            (TpuOpCode::CompareEq, "LE"),
+            (TpuOpCode::CompareEq, "GE"),
+            (TpuOpCode::CompareEq, "EQ"),
+            (TpuOpCode::CompareLt, "LT"),
+            (TpuOpCode::CompareGt, "GT"),
+        ] {
+            let mut bs = make_bundle(op, &[0, 1], 5);
+            bs.attrs.comparison_direction = String::from(dir);
+            assert!(vm.try_step_typed_binary_int_or_cmp(
+                &bs,
+                ElementType::S32,
+                ElementType::Pred,
+                &mut regs,
+                &mut pool
+            ));
+        }
+
+        for op in [
+            TpuOpCode::AddF32,
+            TpuOpCode::AddS32,
+            TpuOpCode::SubF32,
+            TpuOpCode::MulF32,
+            TpuOpCode::DivF32,
+            TpuOpCode::Rem,
+            TpuOpCode::MaxF32,
+            TpuOpCode::MinF32,
+            TpuOpCode::And,
+            TpuOpCode::Or,
+            TpuOpCode::XorBytes,
+            TpuOpCode::ShiftLeft,
+            TpuOpCode::ShiftRightLogical,
+            TpuOpCode::ShiftRightArithmetic,
+        ] {
+            assert!(vm.try_step_typed_binary_int_or_cmp(
+                &make_bundle(op, &[0, 1], 5),
+                ElementType::S32,
+                ElementType::S32,
+                &mut regs,
+                &mut pool
+            ));
+            assert!(vm.try_step_typed_binary_int_or_cmp(
+                &make_bundle(op, &[0, 2], 5),
+                ElementType::S32,
+                ElementType::S32,
+                &mut regs,
+                &mut pool
+            ));
+        }
+        assert!(vm.try_step_typed_binary_int_or_cmp(
+            &make_bundle(TpuOpCode::ShiftRightArithmetic, &[2, 0], 5),
+            ElementType::S32,
+            ElementType::S32,
+            &mut regs,
+            &mut pool
+        ));
+        assert!(!vm.try_step_typed_binary_int_or_cmp(
+            &make_bundle(TpuOpCode::AddF32, &[0, 3], 5),
+            ElementType::S32,
+            ElementType::S32,
+            &mut regs,
+            &mut pool
+        ));
+        assert!(!vm.try_step_typed_binary_int_or_cmp(
+            &make_bundle(TpuOpCode::AddF32, &[4, 0], 5),
+            ElementType::S32,
+            ElementType::S32,
+            &mut regs,
+            &mut pool
+        ));
+        assert!(!vm.try_step_typed_binary_int_or_cmp(
+            &make_bundle(TpuOpCode::AddF32, &[0, 4], 5),
+            ElementType::S32,
+            ElementType::S32,
+            &mut regs,
+            &mut pool
+        ));
+        assert!(!vm.try_step_typed_binary_int_or_cmp(
+            &make_bundle(TpuOpCode::Atan2, &[0, 1], 5),
+            ElementType::S32,
+            ElementType::S32,
+            &mut regs,
+            &mut pool
+        ));
+        assert!(!vm.try_step_typed_binary_int_or_cmp(
+            &make_bundle(TpuOpCode::AddF32, &[0, 1], 5),
+            ElementType::F64,
+            ElementType::F64,
+            &mut regs,
+            &mut pool
+        ));
+    }
+
+    /// Exercises `try_step_fused_elementwise_typed`, `try_step_linalg_special_typed`, and `try_step_typed_ternary`.
+    #[test]
+    fn test_typed_fused_elementwise_linalg_special_and_ternary() {
+        let mut vm = TpuCoreVmState::new();
+        let mut pool = ExecutionScratchPool::new();
+        let mut regs = vec![
+            TypedRegisterSlot::Bytes(vec![0, 1]),
+            TypedRegisterSlot::F32(vec![1.0, 2.0]),
+            TypedRegisterSlot::F32(vec![10.0, 20.0]),
+            TypedRegisterSlot::F32(vec![5.0]),
+            TypedRegisterSlot::F32(vec![1.0, 2.0, 3.0]),
+            TypedRegisterSlot::F32(Vec::new()),
+            TypedRegisterSlot::Bytes(Vec::new()),
+            TypedRegisterSlot::Bytes(vec![1, 2, 3]),
+            TypedRegisterSlot::F32(vec![1.0, 2.0, 3.0, 4.0]),
+            TypedRegisterSlot::default(),
+        ];
+
+        assert!(!vm.try_step_fused_elementwise_typed(
+            &make_bundle(TpuOpCode::FusedElementwise, &[1], 9),
+            &mut regs,
+            &mut pool
+        ));
+        let dag = FusedElementwiseDag {
+            kind: FusionKind::LoopElementwise,
+            region_id: FusionRegionId(1),
+            output_elems: 2,
+            num_local_regs: 1,
+            output_reg: 0,
+            external_strides: vec![
+                FusedExternalInputStride::contiguous(2),
+                FusedExternalInputStride::contiguous(2),
+                FusedExternalInputStride::contiguous(2),
+            ],
+            ops: vec![FusedMicroInstruction {
+                opcode: TpuOpCode::Select,
+                dst_reg: 0,
+                src0: FusedOperandSource::ExternalInput(0),
+                src1: FusedOperandSource::ExternalInput(1),
+                src2: FusedOperandSource::ExternalInput(2),
+                cmp_dir: 0,
+            }],
+        };
+        let mut fb = make_bundle(TpuOpCode::FusedElementwise, &[0, 1, 2], 9);
+        fb.attrs.fused_dag = Some(dag);
+        fb.attrs.input_shapes = vec![
+            make_shape(ElementType::Pred, &[2]),
+            make_shape(ElementType::F32, &[2]),
+            make_shape(ElementType::F32, &[2]),
+        ];
+        assert!(vm.try_step_fused_elementwise_typed(&fb, &mut regs, &mut pool));
+        let mut fb_oob = fb.clone();
+        fb_oob.operand_slots = vec![0, 99, 2];
+        assert!(!vm.try_step_fused_elementwise_typed(&fb_oob, &mut regs, &mut pool));
+        let mut fb_bad = fb;
+        fb_bad.operand_slots = vec![0, 7, 2];
+        assert!(!vm.try_step_fused_elementwise_typed(&fb_bad, &mut regs, &mut pool));
+
+        assert!(!vm.try_step_linalg_special_typed(
+            &make_bundle(TpuOpCode::DiagonalExtract, &[8], 9),
+            ElementType::S32,
+            ElementType::F32,
+            &mut regs,
+            &mut pool
+        ));
+        assert!(!vm.try_step_linalg_special_typed(
+            &make_bundle(TpuOpCode::DiagonalExtract, &[8], 9),
+            ElementType::F32,
+            ElementType::S32,
+            &mut regs,
+            &mut pool
+        ));
+        assert!(!vm.try_step_linalg_special_typed(
+            &make_bundle(TpuOpCode::DiagonalExtract, &[], 9),
+            ElementType::F32,
+            ElementType::F32,
+            &mut regs,
+            &mut pool
+        ));
+        assert!(!vm.try_step_linalg_special_typed(
+            &make_bundle(TpuOpCode::DiagonalExtract, &[99], 9),
+            ElementType::F32,
+            ElementType::F32,
+            &mut regs,
+            &mut pool
+        ));
+        assert!(!vm.try_step_linalg_special_typed(
+            &make_bundle(TpuOpCode::DiagonalExtract, &[7], 9),
+            ElementType::F32,
+            ElementType::F32,
+            &mut regs,
+            &mut pool
+        ));
+        assert!(!vm.try_step_linalg_special_typed(
+            &make_bundle(TpuOpCode::DiagonalExtract, &[8], 9),
+            ElementType::F32,
+            ElementType::F32,
+            &mut regs,
+            &mut pool
+        ));
+        let mut d1d = make_bundle(TpuOpCode::DiagonalExtract, &[8], 9);
+        d1d.attrs.input_shapes = vec![make_shape(ElementType::F32, &[4])];
+        assert!(!vm.try_step_linalg_special_typed(
+            &d1d,
+            ElementType::F32,
+            ElementType::F32,
+            &mut regs,
+            &mut pool
+        ));
+        for (op, dims) in [
+            (TpuOpCode::DiagonalExtract, &[2_i64, 2][..]),
+            (TpuOpCode::DiagonalExtract, &[0, 2][..]),
+            (TpuOpCode::TraceSum, &[2, 2][..]),
+        ] {
+            let mut db = make_bundle(op, &[8], 9);
+            db.attrs.input_shapes = vec![make_shape(ElementType::F32, dims)];
+            assert!(vm.try_step_linalg_special_typed(
+                &db,
+                ElementType::F32,
+                ElementType::F32,
+                &mut regs,
+                &mut pool
+            ));
+        }
+        assert!(vm.try_step_linalg_special_typed(
+            &make_bundle(TpuOpCode::OuterProductF32, &[1, 4], 9),
+            ElementType::F32,
+            ElementType::F32,
+            &mut regs,
+            &mut pool
+        ));
+        assert!(!vm.try_step_linalg_special_typed(
+            &make_bundle(TpuOpCode::OuterProductF32, &[1], 9),
+            ElementType::F32,
+            ElementType::F32,
+            &mut regs,
+            &mut pool
+        ));
+        for ops in [[99, 1], [1, 99], [7, 1], [1, 7]] {
+            assert!(!vm.try_step_linalg_special_typed(
+                &make_bundle(TpuOpCode::OuterProductF32, &ops, 9),
+                ElementType::F32,
+                ElementType::F32,
+                &mut regs,
+                &mut pool
+            ));
+        }
+        assert!(!vm.try_step_linalg_special_typed(
+            &make_bundle(TpuOpCode::AddF32, &[1, 2], 9),
+            ElementType::F32,
+            ElementType::F32,
+            &mut regs,
+            &mut pool
+        ));
+    }
+
+    /// Exercises `try_step_typed_ternary` (`Select` and `Clamp`) across all broadcast and guard arms.
+    #[test]
+    fn test_typed_ternary_select_and_clamp_all_branches() {
+        let mut vm = TpuCoreVmState::new();
+        let mut pool = ExecutionScratchPool::new();
+        let mut regs = vec![
+            TypedRegisterSlot::Bytes(vec![0, 1]),
+            TypedRegisterSlot::Bytes(vec![1]),
+            TypedRegisterSlot::F32(vec![1.0, 2.0]),
+            TypedRegisterSlot::F32(vec![5.0]),
+            TypedRegisterSlot::F32(vec![1.0, 2.0, 3.0]),
+            TypedRegisterSlot::F32(Vec::new()),
+            TypedRegisterSlot::Bytes(Vec::new()),
+            TypedRegisterSlot::Bytes(vec![1, 2, 3]),
+            TypedRegisterSlot::default(),
+        ];
+
+        assert!(!vm.try_step_typed_ternary(
+            &make_bundle(TpuOpCode::Select, &[0, 2], 8),
+            ElementType::F32,
+            &mut regs,
+            &mut pool
+        ));
+        assert!(!vm.try_step_typed_ternary(
+            &make_bundle(TpuOpCode::Select, &[0, 2, 2], 8),
+            ElementType::S32,
+            &mut regs,
+            &mut pool
+        ));
+        assert!(!vm.try_step_typed_ternary(
+            &make_bundle(TpuOpCode::Select, &[0, 2, 99], 8),
+            ElementType::F32,
+            &mut regs,
+            &mut pool
+        ));
+
+        for (ops, ok) in [
+            ([0, 2, 2], true),
+            ([1, 2, 2], true),
+            ([0, 3, 2], true),
+            ([0, 2, 3], true),
+            ([0, 7, 2], false),
+            ([0, 2, 7], false),
+            ([6, 5, 5], false),
+            ([0, 4, 4], false),
+            ([7, 2, 4], false),
+            ([7, 4, 2], false),
+        ] {
+            assert_eq!(
+                vm.try_step_typed_ternary(
+                    &make_bundle(TpuOpCode::Select, &ops, 8),
+                    ElementType::F32,
+                    &mut regs,
+                    &mut pool
+                ),
+                ok
+            );
+        }
+
+        for (ops, ok) in [
+            ([2, 2, 2], true),
+            ([3, 2, 2], true),
+            ([2, 3, 2], true),
+            ([2, 2, 3], true),
+            ([7, 2, 2], false),
+            ([2, 7, 2], false),
+            ([2, 2, 7], false),
+            ([5, 5, 5], false),
+            ([2, 4, 4], false),
+            ([4, 2, 4], false),
+            ([4, 4, 2], false),
+        ] {
+            assert_eq!(
+                vm.try_step_typed_ternary(
+                    &make_bundle(TpuOpCode::Clamp, &ops, 8),
+                    ElementType::F32,
+                    &mut regs,
+                    &mut pool
+                ),
+                ok
+            );
+        }
+        assert!(!vm.try_step_typed_ternary(
+            &make_bundle(TpuOpCode::AddF32, &[2, 2, 2], 8),
+            ElementType::F32,
+            &mut regs,
+            &mut pool
+        ));
+    }
+
+    /// Exercises `try_step_dot_general_typed` across 2D, 3D batched, transpose modes, epilogue DAGs, and guards.
+    #[test]
+    fn test_typed_dot_general_2d_3d_transposes_epilogue_and_guards() {
+        let mut vm = TpuCoreVmState::new();
+        let mut pool = ExecutionScratchPool::new();
+        let mut regs = vec![
+            TypedRegisterSlot::F32(vec![1.0, 2.0, 3.0, 4.0, 5.0, 6.0]),
+            TypedRegisterSlot::F32(vec![1.0, 0.5, 2.0, 1.5, 3.0, 2.5]),
+            TypedRegisterSlot::F32(vec![1.0; 12]),
+            TypedRegisterSlot::Bytes(vec![1, 0, 1, 0]),
+            TypedRegisterSlot::F32(vec![0.25; 4]),
+            TypedRegisterSlot::Bytes(vec![1, 2, 3]),
+            TypedRegisterSlot::default(),
+        ];
+
+        let base = make_bundle(TpuOpCode::DotGeneralF32, &[0, 1], 6);
+        assert!(!vm.try_step_dot_general_typed(
+            &base,
+            ElementType::S32,
+            ElementType::F32,
+            &mut regs,
+            &mut pool
+        ));
+        assert!(!vm.try_step_dot_general_typed(
+            &base,
+            ElementType::F32,
+            ElementType::S32,
+            &mut regs,
+            &mut pool
+        ));
+        assert!(!vm.try_step_dot_general_typed(
+            &make_bundle(TpuOpCode::DotGeneralF32, &[0], 6),
+            ElementType::F32,
+            ElementType::F32,
+            &mut regs,
+            &mut pool
+        ));
+        assert!(!vm.try_step_dot_general_typed(
+            &base,
+            ElementType::F32,
+            ElementType::F32,
+            &mut regs,
+            &mut pool
+        ));
+
+        let mut d2 = base;
+        d2.attrs.precision_mode = PrecisionMode::HighestF32;
+        d2.attrs.input_shapes = vec![
+            make_shape(ElementType::F32, &[2, 3]),
+            make_shape(ElementType::F32, &[3, 2]),
+        ];
+        d2.attrs.dot_lhs_contracting_dims = vec![1];
+        d2.attrs.dot_rhs_contracting_dims = vec![0];
+        assert!(vm.try_step_dot_general_typed(
+            &d2,
+            ElementType::F32,
+            ElementType::F32,
+            &mut regs,
+            &mut pool
+        ));
+
+        for (ldims, rdims, lc, rc, ok) in [
+            ([3_i64, 2], [3_i64, 2], 0_usize, 0_usize, true),
+            ([2, 3], [2, 3], 1, 1, true),
+            ([3, 2], [2, 3], 0, 1, true),
+            ([2, 3], [3, 2], 2, 0, false),
+            ([2, 3], [3, 2], 1, 2, false),
+            ([2, 3], [2, 2], 1, 0, false),
+        ] {
+            let mut b = d2.clone();
+            b.attrs.input_shapes = vec![
+                make_shape(ElementType::F32, &ldims),
+                make_shape(ElementType::F32, &rdims),
+            ];
+            b.attrs.dot_lhs_contracting_dims = vec![lc];
+            b.attrs.dot_rhs_contracting_dims = vec![rc];
+            assert_eq!(
+                vm.try_step_dot_general_typed(
+                    &b,
+                    ElementType::F32,
+                    ElementType::F32,
+                    &mut regs,
+                    &mut pool
+                ),
+                ok
+            );
+        }
+
+        for (lb, rb, lsh, rsh, lc, rc, ok) in [
+            (
+                &[0_usize][..],
+                &[0_usize][..],
+                &[2_i64, 2, 3][..],
+                &[2_i64, 3, 2][..],
+                &[2_usize][..],
+                &[1_usize][..],
+                true,
+            ),
+            (
+                &[0][..],
+                &[0][..],
+                &[2, 3, 2][..],
+                &[2, 3, 2][..],
+                &[1][..],
+                &[1][..],
+                true,
+            ),
+            (
+                &[0][..],
+                &[0][..],
+                &[2, 2, 3][..],
+                &[2, 2, 3][..],
+                &[2][..],
+                &[2][..],
+                true,
+            ),
+            (
+                &[0][..],
+                &[0][..],
+                &[2, 3, 2][..],
+                &[2, 2, 3][..],
+                &[1][..],
+                &[2][..],
+                true,
+            ),
+            (
+                &[1][..],
+                &[0][..],
+                &[2, 2, 3][..],
+                &[2, 3, 2][..],
+                &[2][..],
+                &[1][..],
+                false,
+            ),
+            (
+                &[0][..],
+                &[1][..],
+                &[2, 2, 3][..],
+                &[2, 3, 2][..],
+                &[2][..],
+                &[1][..],
+                false,
+            ),
+            (
+                &[0][..],
+                &[0][..],
+                &[2, 3][..],
+                &[2, 3, 2][..],
+                &[2][..],
+                &[1][..],
+                false,
+            ),
+            (
+                &[0][..],
+                &[0][..],
+                &[2, 2, 3][..],
+                &[3, 2][..],
+                &[2][..],
+                &[1][..],
+                false,
+            ),
+            (
+                &[0][..],
+                &[0][..],
+                &[2, 2, 3][..],
+                &[1, 3, 2][..],
+                &[2][..],
+                &[1][..],
+                false,
+            ),
+            (
+                &[0][..],
+                &[0][..],
+                &[2, 2, 3][..],
+                &[2, 3, 2][..],
+                &[][..],
+                &[1][..],
+                false,
+            ),
+            (
+                &[0][..],
+                &[0][..],
+                &[2, 2, 3][..],
+                &[2, 3, 2][..],
+                &[2][..],
+                &[][..],
+                false,
+            ),
+            (
+                &[0][..],
+                &[0][..],
+                &[2, 2, 3][..],
+                &[2, 3, 2][..],
+                &[0][..],
+                &[1][..],
+                false,
+            ),
+            (
+                &[0][..],
+                &[0][..],
+                &[2, 2, 3][..],
+                &[2, 3, 2][..],
+                &[2][..],
+                &[0][..],
+                false,
+            ),
+            (
+                &[0][..],
+                &[0][..],
+                &[2, 2, 3][..],
+                &[2, 2, 2][..],
+                &[2][..],
+                &[1][..],
+                false,
+            ),
+            (
+                &[][..],
+                &[0][..],
+                &[2, 3][..],
+                &[3, 2][..],
+                &[1][..],
+                &[0][..],
+                false,
+            ),
+            (
+                &[][..],
+                &[][..],
+                &[2, 3][..],
+                &[1, 3, 2][..],
+                &[1][..],
+                &[0][..],
+                false,
+            ),
+            (
+                &[][..],
+                &[][..],
+                &[2, 3][..],
+                &[3, 2][..],
+                &[][..],
+                &[0][..],
+                false,
+            ),
+            (
+                &[][..],
+                &[][..],
+                &[2, 3][..],
+                &[3, 2][..],
+                &[1][..],
+                &[][..],
+                false,
+            ),
+        ] {
+            let mut b = make_bundle(TpuOpCode::DotGeneralF32, &[2, 2], 6);
+            b.attrs.dot_lhs_batch_dims = lb.to_vec();
+            b.attrs.dot_rhs_batch_dims = rb.to_vec();
+            b.attrs.input_shapes = vec![
+                make_shape(ElementType::F32, lsh),
+                make_shape(ElementType::F32, rsh),
+            ];
+            b.attrs.dot_lhs_contracting_dims = lc.to_vec();
+            b.attrs.dot_rhs_contracting_dims = rc.to_vec();
+            assert_eq!(
+                vm.try_step_dot_general_typed(
+                    &b,
+                    ElementType::F32,
+                    ElementType::F32,
+                    &mut regs,
+                    &mut pool
+                ),
+                ok
+            );
+        }
+
+        let mut d_ep = d2;
+        d_ep.operand_slots = vec![0, 1, 3, 4];
+        assert!(!vm.try_step_dot_general_typed(
+            &d_ep,
+            ElementType::F32,
+            ElementType::F32,
+            &mut regs,
+            &mut pool
+        ));
+        d_ep.attrs
+            .input_shapes
+            .push(make_shape(ElementType::Pred, &[4]));
+        d_ep.attrs
+            .input_shapes
+            .push(make_shape(ElementType::F32, &[4]));
+        d_ep.attrs.fused_dag = Some(FusedElementwiseDag {
+            kind: FusionKind::OutputDotEpilogue,
+            region_id: FusionRegionId(2),
+            output_elems: 4,
+            num_local_regs: 1,
+            output_reg: 0,
+            external_strides: vec![
+                FusedExternalInputStride::contiguous(4),
+                FusedExternalInputStride::contiguous(4),
+                FusedExternalInputStride::contiguous(4),
+            ],
+            ops: vec![FusedMicroInstruction {
+                opcode: TpuOpCode::Select,
+                dst_reg: 0,
+                src0: FusedOperandSource::ExternalInput(1),
+                src1: FusedOperandSource::ExternalInput(0),
+                src2: FusedOperandSource::ExternalInput(2),
+                cmp_dir: 0,
+            }],
+        });
+        assert!(vm.try_step_dot_general_typed(
+            &d_ep,
+            ElementType::F32,
+            ElementType::F32,
+            &mut regs,
+            &mut pool
+        ));
+    }
+
+    /// Exercises remaining `try_step_dot_general_typed` shape/element/promotion guards.
+    #[test]
+    fn test_typed_dot_general_remaining_guards() {
+        let mut vm = TpuCoreVmState::new();
+        let mut pool = ExecutionScratchPool::new();
+        let mut regs = vec![
+            TypedRegisterSlot::F32(vec![1.0; 4]),
+            TypedRegisterSlot::F32(vec![1.0; 6]),
+            TypedRegisterSlot::Bytes(vec![1, 2, 3]),
+            TypedRegisterSlot::default(),
+        ];
+
+        let mut d = make_bundle(TpuOpCode::DotGeneralF32, &[0, 0], 3);
+        d.attrs.dot_lhs_contracting_dims = vec![1];
+        d.attrs.dot_rhs_contracting_dims = vec![0];
+        d.attrs.input_shapes = vec![
+            make_shape(ElementType::S32, &[2, 2]),
+            make_shape(ElementType::F32, &[2, 2]),
+        ];
+        assert!(!vm.try_step_dot_general_typed(
+            &d,
+            ElementType::F32,
+            ElementType::F32,
+            &mut regs,
+            &mut pool
+        ));
+        d.attrs.input_shapes = vec![
+            make_shape(ElementType::F32, &[2, 2]),
+            make_shape(ElementType::S32, &[2, 2]),
+        ];
+        assert!(!vm.try_step_dot_general_typed(
+            &d,
+            ElementType::F32,
+            ElementType::F32,
+            &mut regs,
+            &mut pool
+        ));
+
+        d.attrs.input_shapes = vec![
+            make_shape(ElementType::F32, &[2, 2]),
+            make_shape(ElementType::F32, &[2, 2]),
+        ];
+        let mut d_oob = d.clone();
+        d_oob.operand_slots = vec![0, 99];
+        assert!(!vm.try_step_dot_general_typed(
+            &d_oob,
+            ElementType::F32,
+            ElementType::F32,
+            &mut regs,
+            &mut pool
+        ));
+        let mut d_np = d.clone();
+        d_np.operand_slots = vec![2, 0];
+        assert!(!vm.try_step_dot_general_typed(
+            &d_np,
+            ElementType::F32,
+            ElementType::F32,
+            &mut regs,
+            &mut pool
+        ));
+        let mut dot_bad_lhs_count = d.clone();
+        dot_bad_lhs_count.operand_slots = vec![1, 0];
+        assert!(!vm.try_step_dot_general_typed(
+            &dot_bad_lhs_count,
+            ElementType::F32,
+            ElementType::F32,
+            &mut regs,
+            &mut pool
+        ));
+        let mut dot_bad_rhs_size = d;
+        dot_bad_rhs_size.operand_slots = vec![0, 1];
+        assert!(!vm.try_step_dot_general_typed(
+            &dot_bad_rhs_size,
+            ElementType::F32,
+            ElementType::F32,
+            &mut regs,
+            &mut pool
+        ));
+    }
+
+    /// Exercises `try_step_typed_bundle` strided reductions and `F32`, `Bf16`, `F64`, and `S64` binary ops.
+    #[test]
+    fn test_typed_bundle_reductions_f32_bf16_f64_s64_and_fallbacks() {
+        let mut vm = TpuCoreVmState::new();
+        let mut pool = ExecutionScratchPool::new();
+        let bf16_two = [0x00_u8, 0x40, 0xC0, 0x7F];
+        let mut regs = vec![
+            TypedRegisterSlot::F32(vec![1.0, 2.0, 3.0, 4.0]),
+            TypedRegisterSlot::F32(vec![2.0]),
+            TypedRegisterSlot::F32(vec![1.0, 2.0, 3.0]),
+            TypedRegisterSlot::Bytes(bf16_two.to_vec()),
+            TypedRegisterSlot::Bytes(vec![1, 2, 3]),
+            TypedRegisterSlot::Bytes(Vec::new()),
+            TypedRegisterSlot::F64(vec![2.0, 5.0]),
+            TypedRegisterSlot::F64(vec![1.0]),
+            TypedRegisterSlot::I64(vec![10, -4]),
+            TypedRegisterSlot::I64(vec![3]),
+            TypedRegisterSlot::default(),
+        ];
+
+        let mut b_extra = make_bundle(TpuOpCode::TopK, &[0], 10);
+        b_extra.attrs.extra_output_shapes = vec![make_shape(ElementType::S32, &[2])];
+        assert!(!vm.try_step_typed_bundle(&b_extra, ElementType::F32, &mut regs, &mut pool));
+
+        for (op, rkind) in [
+            (TpuOpCode::ReduceMax, CollectiveReductionOp::Max),
+            (TpuOpCode::ReduceMin, CollectiveReductionOp::Min),
+            (TpuOpCode::ReduceSumF32, CollectiveReductionOp::Product),
+            (TpuOpCode::ReduceSumF32, CollectiveReductionOp::Sum),
+        ] {
+            let mut rb = make_bundle(op, &[0], 10);
+            rb.attrs.input_shapes = vec![make_shape(ElementType::F32, &[2, 2])];
+            rb.attrs.output_shape = Some(make_shape(ElementType::F32, &[2]));
+            rb.attrs.reduce_dims = vec![1];
+            rb.attrs.reduce_op_kind = rkind;
+            assert!(vm.try_step_typed_bundle(&rb, ElementType::F32, &mut regs, &mut pool));
+        }
+        let mut rb_s32 = make_bundle(TpuOpCode::ReduceSumF32, &[0], 10);
+        rb_s32.attrs.reduce_dims = vec![0];
+        assert!(!vm.try_step_typed_bundle(&rb_s32, ElementType::S32, &mut regs, &mut pool));
+        let mut rb_out_s32 = rb_s32.clone();
+        rb_out_s32.attrs.input_shapes = vec![make_shape(ElementType::F32, &[4])];
+        rb_out_s32.attrs.output_shape = Some(make_shape(ElementType::S32, &[1]));
+        assert!(!vm.try_step_typed_bundle(&rb_out_s32, ElementType::F32, &mut regs, &mut pool));
+        let mut rb_no_op = make_bundle(TpuOpCode::ReduceSumF32, &[], 10);
+        rb_no_op.attrs.reduce_dims = vec![0];
+        assert!(!vm.try_step_typed_bundle(&rb_no_op, ElementType::F32, &mut regs, &mut pool));
+        let mut rb_oob = make_bundle(TpuOpCode::ReduceSumF32, &[99], 10);
+        rb_oob.attrs.reduce_dims = vec![0];
+        assert!(!vm.try_step_typed_bundle(&rb_oob, ElementType::F32, &mut regs, &mut pool));
+        let mut rb_np = make_bundle(TpuOpCode::ReduceSumF32, &[4], 10);
+        rb_np.attrs.reduce_dims = vec![0];
+        assert!(!vm.try_step_typed_bundle(&rb_np, ElementType::F32, &mut regs, &mut pool));
+        let mut b_sub = make_bundle(TpuOpCode::Identity, &[0], 10);
+        b_sub.attrs.sub_computations = vec![Vec::new()];
+        assert!(!vm.try_step_typed_bundle(&b_sub, ElementType::F32, &mut regs, &mut pool));
+
+        for op in [
+            TpuOpCode::AddF32,
+            TpuOpCode::SubF32,
+            TpuOpCode::MulF32,
+            TpuOpCode::DivF32,
+            TpuOpCode::MaxF32,
+            TpuOpCode::MinF32,
+        ] {
+            assert!(vm.try_step_typed_bundle(
+                &make_bundle(op, &[0, 0], 10),
+                ElementType::F32,
+                &mut regs,
+                &mut pool
+            ));
+            assert!(vm.try_step_typed_bundle(
+                &make_bundle(op, &[0, 1], 10),
+                ElementType::F32,
+                &mut regs,
+                &mut pool
+            ));
+        }
+        assert!(vm.try_step_typed_bundle(
+            &make_bundle(TpuOpCode::AddS32, &[1, 0], 10),
+            ElementType::F32,
+            &mut regs,
+            &mut pool
+        ));
+        assert!(!vm.try_step_typed_bundle(
+            &make_bundle(TpuOpCode::AddF32, &[0, 2], 10),
+            ElementType::F32,
+            &mut regs,
+            &mut pool
+        ));
+        assert!(!vm.try_step_typed_bundle(
+            &make_bundle(TpuOpCode::AddF32, &[4, 0], 10),
+            ElementType::F32,
+            &mut regs,
+            &mut pool
+        ));
+        assert!(!vm.try_step_typed_bundle(
+            &make_bundle(TpuOpCode::AddF32, &[0, 4], 10),
+            ElementType::F32,
+            &mut regs,
+            &mut pool
+        ));
+        assert!(!vm.try_step_typed_bundle(
+            &make_bundle(TpuOpCode::AddF32, &[99, 0], 10),
+            ElementType::F32,
+            &mut regs,
+            &mut pool
+        ));
+        assert!(!vm.try_step_typed_bundle(
+            &make_bundle(TpuOpCode::AddF32, &[0, 99], 10),
+            ElementType::F32,
+            &mut regs,
+            &mut pool
+        ));
+        let mut mis_bin = make_bundle(TpuOpCode::AddF32, &[0, 0], 10);
+        mis_bin.attrs.input_shapes = vec![make_shape(ElementType::F32, &[4])];
+        mis_bin.attrs.output_shape = Some(make_shape(ElementType::S32, &[4]));
+        assert!(!vm.try_step_typed_bundle(&mis_bin, ElementType::F32, &mut regs, &mut pool));
+        let mut mis_rhs_et = make_bundle(TpuOpCode::AddF32, &[0, 0], 10);
+        mis_rhs_et.attrs.input_shapes = vec![
+            make_shape(ElementType::F32, &[4]),
+            make_shape(ElementType::S32, &[4]),
+        ];
+        assert!(!vm.try_step_typed_bundle(&mis_rhs_et, ElementType::F32, &mut regs, &mut pool));
+
+        for op in [TpuOpCode::AddF32, TpuOpCode::SubF32, TpuOpCode::MulF32] {
+            assert!(vm.try_step_typed_bundle(
+                &make_bundle(op, &[3, 3], 10),
+                ElementType::Bf16,
+                &mut regs,
+                &mut pool
+            ));
+            assert!(vm.try_step_typed_bundle(
+                &make_bundle(op, &[6, 6], 10),
+                ElementType::F64,
+                &mut regs,
+                &mut pool
+            ));
+        }
+        assert!(!vm.try_step_typed_bundle(
+            &make_bundle(TpuOpCode::AddF32, &[5, 3], 10),
+            ElementType::Bf16,
+            &mut regs,
+            &mut pool
+        ));
+        assert!(!vm.try_step_typed_bundle(
+            &make_bundle(TpuOpCode::AddF32, &[3, 4], 10),
+            ElementType::Bf16,
+            &mut regs,
+            &mut pool
+        ));
+        assert!(!vm.try_step_typed_bundle(
+            &make_bundle(TpuOpCode::AddF32, &[4, 4], 10),
+            ElementType::Bf16,
+            &mut regs,
+            &mut pool
+        ));
+        assert!(!vm.try_step_typed_bundle(
+            &make_bundle(TpuOpCode::AddF32, &[4, 6], 10),
+            ElementType::F64,
+            &mut regs,
+            &mut pool
+        ));
+        assert!(!vm.try_step_typed_bundle(
+            &make_bundle(TpuOpCode::AddF32, &[6, 4], 10),
+            ElementType::F64,
+            &mut regs,
+            &mut pool
+        ));
+        assert!(!vm.try_step_typed_bundle(
+            &make_bundle(TpuOpCode::AddF32, &[6, 7], 10),
+            ElementType::F64,
+            &mut regs,
+            &mut pool
+        ));
+
+        for op in [
+            TpuOpCode::AddF32,
+            TpuOpCode::AddS32,
+            TpuOpCode::SubF32,
+            TpuOpCode::MulF32,
+            TpuOpCode::And,
+            TpuOpCode::Or,
+            TpuOpCode::XorBytes,
+        ] {
+            assert!(vm.try_step_typed_bundle(
+                &make_bundle(op, &[8, 8], 10),
+                ElementType::S64,
+                &mut regs,
+                &mut pool
+            ));
+        }
+        assert!(!vm.try_step_typed_bundle(
+            &make_bundle(TpuOpCode::AddF32, &[4, 8], 10),
+            ElementType::S64,
+            &mut regs,
+            &mut pool
+        ));
+        assert!(!vm.try_step_typed_bundle(
+            &make_bundle(TpuOpCode::AddF32, &[8, 4], 10),
+            ElementType::S64,
+            &mut regs,
+            &mut pool
+        ));
+        assert!(!vm.try_step_typed_bundle(
+            &make_bundle(TpuOpCode::AddF32, &[8, 9], 10),
+            ElementType::S64,
+            &mut regs,
+            &mut pool
+        ));
+        assert!(!vm.try_step_typed_bundle(
+            &make_bundle(TpuOpCode::AddF32, &[3, 3], 10),
+            ElementType::S8,
+            &mut regs,
+            &mut pool
+        ));
+    }
+
+    /// Exercises `step_while_bundle_typed` and missing-operand PRNG dynamic bounds fallbacks.
+    #[test]
+    fn test_typed_while_loop_and_missing_prng_bounds() {
+        let mut vm = TpuCoreVmState::new();
+        let mut pool = ExecutionScratchPool::new();
+        let mut last_res = Vec::new();
+
+        let mut u_missing = make_bundle(TpuOpCode::Threefry2x32Fused, &[], 0);
+        u_missing.attrs.prng_fusion = Some(RngDistributionFusionAttr::UniformF32 {
+            key_mode: PrngKeyInputMode::PackedKey2xU32,
+            half_lanes: 1,
+            output_elems: 2,
+            iota_counters: true,
+            mantissa_shift: 9,
+            const_minval_bits: None,
+            const_maxval_bits: None,
+        });
+        let mut r_missing = make_bundle(TpuOpCode::Threefry2x32Fused, &[], 0);
+        r_missing.attrs.prng_fusion = Some(RngDistributionFusionAttr::RandIntI32 {
+            key_mode: PrngKeyInputMode::SplitKeyWords,
+            half_lanes: 1,
+            output_elems: 2,
+            const_minval: None,
+            const_maxval: None,
+        });
+        let mut one_reg = vec![TypedRegisterSlot::default()];
+        assert!(vm.try_step_threefry_fused_typed(&u_missing, &mut one_reg, &mut pool));
+        assert!(vm.try_step_threefry_fused_typed(&r_missing, &mut one_reg, &mut pool));
+
+        let mut wb = make_bundle(TpuOpCode::While, &[0], 1);
+        wb.attrs.while_state_slots = vec![1];
+        wb.attrs.while_cond_slot = Some(2);
+        wb.attrs.while_body_slots = vec![3];
+        let mut cond_cmp = make_bundle(TpuOpCode::CompareLt, &[1, 4], 2);
+        cond_cmp.attrs.input_shapes = vec![
+            make_shape(ElementType::S32, &[1]),
+            make_shape(ElementType::S32, &[1]),
+        ];
+        cond_cmp.attrs.output_shape = Some(make_shape(ElementType::Pred, &[1]));
+        let mut body_inc = make_bundle(TpuOpCode::AddS32, &[1, 5], 3);
+        body_inc.attrs.input_shapes = vec![
+            make_shape(ElementType::S32, &[1]),
+            make_shape(ElementType::S32, &[1]),
+        ];
+        body_inc.attrs.output_shape = Some(make_shape(ElementType::S32, &[1]));
+        wb.attrs.sub_computations = vec![vec![cond_cmp], vec![body_inc]];
+        let mut w_regs = vec![
+            TypedRegisterSlot::I32(vec![0]),
+            TypedRegisterSlot::default(),
+            TypedRegisterSlot::default(),
+            TypedRegisterSlot::default(),
+            TypedRegisterSlot::I32(vec![2]),
+            TypedRegisterSlot::I32(vec![1]),
+        ];
+        vm.step_while_bundle_typed(&wb, ElementType::S32, &mut w_regs, &mut pool, &mut last_res);
+        assert_eq!(
+            w_regs.get(1).map(TypedRegisterSlot::as_i32_slice),
+            Some(&[2_i32][..])
+        );
+
+        let wb_empty = make_bundle(TpuOpCode::While, &[99], 0);
+        vm.step_while_bundle_typed(
+            &wb_empty,
+            ElementType::S32,
+            &mut one_reg,
+            &mut pool,
+            &mut last_res,
+        );
+        let mut wb_oob = make_bundle(TpuOpCode::While, &[99], 0);
+        wb_oob.attrs.while_state_slots = vec![99];
+        wb_oob.attrs.while_cond_slot = Some(0);
+        wb_oob.attrs.while_body_slots = vec![99];
+        one_reg = vec![TypedRegisterSlot::Bytes(vec![1])];
+        let clr_cond = TpuInstructionBundle {
+            attrs: InstructionAttrs {
+                constant_bytes: vec![0],
+                ..InstructionAttrs::default()
+            },
+            ..make_bundle(TpuOpCode::Constant, &[], 0)
+        };
+        wb_oob.attrs.sub_computations = vec![Vec::new(), vec![clr_cond]];
+        vm.step_while_bundle_typed(
+            &wb_oob,
+            ElementType::S32,
+            &mut one_reg,
+            &mut pool,
+            &mut last_res,
+        );
+    }
+
+    /// Exercises `step_conditional_bundle_typed` across indexed and predicate modes.
+    #[test]
+    fn test_typed_conditional_indexed_and_predicate() {
+        let mut vm = TpuCoreVmState::new();
+        let mut pool = ExecutionScratchPool::new();
+        let mut last_res = Vec::new();
+        let br_first = TpuInstructionBundle {
+            attrs: InstructionAttrs {
+                constant_bytes: vec![10, 0, 0, 0],
+                ..InstructionAttrs::default()
+            },
+            ..make_bundle(TpuOpCode::Constant, &[], 2)
+        };
+        let br_second = TpuInstructionBundle {
+            attrs: InstructionAttrs {
+                constant_bytes: vec![20, 0, 0, 0],
+                ..InstructionAttrs::default()
+            },
+            ..make_bundle(TpuOpCode::Constant, &[], 3)
+        };
+        for (indexed, sel_slot, with_shape, with_br_outs) in [
+            (true, Some(0_usize), true, true),
+            (true, Some(1), false, true),
+            (true, None, false, false),
+            (false, Some(0), false, true),
+            (false, Some(1), false, true),
+            (false, None, false, true),
+        ] {
+            let mut cb = make_bundle(TpuOpCode::Conditional, sel_slot.as_slice(), 4);
+            cb.attrs.conditional_is_indexed = indexed;
+            if with_shape {
+                cb.attrs.input_shapes = vec![make_shape(ElementType::S32, &[1])];
+            }
+            cb.attrs.sub_computations = vec![vec![br_first.clone()], vec![br_second.clone()]];
+            if with_br_outs {
+                cb.attrs.branch_output_slots = vec![vec![2, 99], vec![3]];
+            }
+            cb.attrs.conditional_result_slots = vec![4, 5];
+            let mut c_regs = vec![
+                TypedRegisterSlot::I32(vec![-1]),
+                TypedRegisterSlot::I32(vec![0]),
+                TypedRegisterSlot::default(),
+                TypedRegisterSlot::default(),
+                TypedRegisterSlot::default(),
+                TypedRegisterSlot::default(),
+            ];
+            vm.step_typed_bundle_list(
+                std::slice::from_ref(&cb),
+                ElementType::S32,
+                &mut c_regs,
+                &mut pool,
+                &mut last_res,
+            );
+        }
+    }
+
+    /// Exercises `compute_top_level_slot_last_uses`, degenerate control-flow fallbacks, and `execute_compiled_program_typed_slots`.
+    #[test]
+    fn test_liveness_bounds_fallbacks_and_duplicate_program_outputs() {
+        let mut vm = TpuCoreVmState::new();
+        let mut pool = ExecutionScratchPool::new();
+        let mut last_res = Vec::new();
+
+        let mut nested_child = make_bundle(TpuOpCode::Conditional, &[0], 1);
+        nested_child.attrs.conditional_result_slots = vec![1];
+        nested_child.attrs.branch_output_slots = vec![vec![0]];
+        nested_child.attrs.sub_computations = vec![vec![make_bundle(TpuOpCode::Identity, &[0], 1)]];
+        let mut parent_cf = make_bundle(TpuOpCode::While, &[0], 2);
+        parent_cf.attrs.while_state_slots = vec![1];
+        parent_cf.attrs.while_cond_slot = Some(2);
+        parent_cf.attrs.while_body_slots = vec![1];
+        parent_cf.attrs.branch_output_slots = vec![vec![1]];
+        parent_cf.attrs.sub_computations = vec![vec![nested_child], Vec::new()];
+        let dup_def1 = make_bundle(TpuOpCode::Identity, &[1], 3);
+        let dup_def2 = make_bundle(TpuOpCode::Identity, &[1], 3);
+        let bundles_for_lu = vec![parent_cf, dup_def1, dup_def2];
+        let lu_full = TpuCoreVmState::compute_top_level_slot_last_uses(&bundles_for_lu, &[3], 5);
+        assert_eq!(lu_full.get(1).copied(), Some(usize::MAX));
+        assert_eq!(lu_full.get(3).copied(), Some(usize::MAX));
+        let lu_empty = TpuCoreVmState::compute_top_level_slot_last_uses(&bundles_for_lu, &[3], 0);
+        assert_eq!(lu_empty, Vec::<usize>::new());
+
+        let while_no_state = make_bundle(TpuOpCode::While, &[0], 0);
+        let mut while_single_sub = make_bundle(TpuOpCode::While, &[0], 0);
+        while_single_sub.attrs.while_state_slots = vec![0];
+        while_single_sub.attrs.sub_computations = vec![Vec::new()];
+        let cond_no_results = make_bundle(TpuOpCode::Conditional, &[0], 0);
+        let mut cond_no_subs = make_bundle(TpuOpCode::Conditional, &[0], 0);
+        cond_no_subs.attrs.conditional_result_slots = vec![0];
+        let mut multi_b = make_bundle(TpuOpCode::TopK, &[0], 0);
+        multi_b.attrs.extra_output_shapes = vec![make_shape(ElementType::S32, &[1])];
+        let oob_fb = make_bundle(TpuOpCode::Cholesky, &[99, 2], 99);
+        let mut tiny_regs = vec![
+            TypedRegisterSlot::F32(vec![4.0]),
+            TypedRegisterSlot::default(),
+        ];
+        vm.step_typed_bundle_list_with_liveness(
+            &[
+                while_no_state,
+                while_single_sub,
+                cond_no_results,
+                cond_no_subs,
+                multi_b,
+                oob_fb,
+            ],
+            ElementType::F32,
+            &mut tiny_regs,
+            &mut pool,
+            &mut last_res,
+            Some(&[5, 5, 5]),
+        );
+
+        let b_neg = make_bundle(TpuOpCode::NegF32, &[0], 1);
+        let prog_dup = make_program(
+            vec![b_neg],
+            vec![1, 1],
+            vec![make_shape(ElementType::F32, &[1])],
+        );
+        let outs_dup = vm.execute_compiled_program_typed_slots(
+            &prog_dup,
+            vec![TypedRegisterSlot::F32(vec![3.0])],
+            3,
+        );
+        assert_eq!(outs_dup.len(), 3);
+
+        let prog_empty_fb = make_program(Vec::new(), Vec::new(), Vec::new());
+        let outs_empty = vm.execute_compiled_program_typed_slots(
+            &prog_empty_fb,
+            vec![TypedRegisterSlot::U32(vec![77])],
+            1,
+        );
+        assert_eq!(outs_empty.len(), 1);
+
+        let mut wb_fb = make_bundle(TpuOpCode::While, &[0], 0);
+        wb_fb.attrs.while_state_slots = vec![0];
+        wb_fb.attrs.while_cond_slot = Some(1);
+        wb_fb.attrs.sub_computations = vec![Vec::new(), Vec::new()];
+        let prog_w_fb = make_program(vec![wb_fb], Vec::new(), Vec::new());
+        let outs_w_fb = vm.execute_compiled_program_typed_slots(
+            &prog_w_fb,
+            vec![
+                TypedRegisterSlot::I32(vec![9]),
+                TypedRegisterSlot::Bytes(vec![0]),
+            ],
+            1,
+        );
+        assert_eq!(outs_w_fb.len(), 1);
+
+        let mut chip = MultiCoreChipVmState::new(TpuGeneration::V6e, 1024);
+        assert_eq!(chip.generation, TpuGeneration::V6e);
+        assert!(
+            chip.execute_spmd_and_sparse_program(&prog_empty_fb, &[], &[])
+                .is_err()
+        );
     }
 }

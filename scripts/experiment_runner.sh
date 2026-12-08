@@ -2,7 +2,7 @@
 # ## Overview
 # Idempotent, parameterized Cloud TPU (GCE `ct6e`/`ct5lp`/`ct5p` or Cloud TPU VM) lifecycle and continuous bidirectional `rsync` experiment runner with automatic `gcloud` bootstrap via LibScript (`google-cloud-sdk`) and persistent host-side `stdout`/`stderr` capture for `libtpu-rs` (`experiments/libtpu-pjrt`).
 # ## Usage
-# ./scripts/experiment_runner.sh <provision|deprovision|status|discover|wait-ready|sync-to|sync-from|probe-hw|exec|build-remote|test-remote|diff-jax|run-suites|watch-sync|all> [project_id] [zone] [vm_name] [size] [disk_size] [--project-id=<id>] [--zone=<zone>] [--zones=<csv>] [--vm-name=<name>] [--size=<sku_or_slice>] [--disk-size=<gb>] [--provisioning-model=<FLEX_START|SPOT|STANDARD>] [--request-valid-for=<dur>] [--max-run-duration=<dur>] [--json] [--short] [--dry-run] [--local] [-- <cmd>...]
+# ./scripts/experiment_runner.sh <provision|deprovision|status|discover|wait-ready|sync-to|sync-from|probe-hw|exec|build-remote|test-remote|diff-jax|diff-matrix|run-suites|watch-sync|all> [project_id] [zone] [vm_name] [size] [disk_size] [--project-id=<id>] [--zone=<zone>] [--zones=<csv>] [--vm-name=<name>] [--size=<sku_or_slice>] [--matrix=<csv>] [--include-llm-scale] [--warm-runs=<n>] [--disk-size=<gb>] [--provisioning-model=<FLEX_START|SPOT|STANDARD>] [--request-valid-for=<dur>] [--max-run-duration=<dur>] [--json] [--short] [--dry-run] [--local] [-- <cmd>...]
 set -feu
 if [ "${SCRIPT_NAME-}" ]; then
   THIS_FILE="${SCRIPT_NAME}"
@@ -311,6 +311,28 @@ er_normalize_duration() {
   esac
 }
 
+# ## er_default_zone_for_size
+# Maps an accelerator or machine SKU `$1` (`v4-8`, `v5litepod-4`/`v5e-4`, `v5p-8`, `v6e-4`/`v6e-8`) to its canonical valid Cloud TPU zone.
+er_default_zone_for_size() {
+  case "${1:-v6e-4}" in
+    v4-*|ct4p-*)
+      printf 'us-central2-b\n'
+      ;;
+    v5litepod-*|v5e-*|ct5lp-*)
+      printf 'europe-west4-b\n'
+      ;;
+    v5p-*|ct5p-*)
+      printf 'us-east5-a\n'
+      ;;
+    v6e-*|ct6e-*|1t|4t|8t)
+      printf 'us-east5-a\n'
+      ;;
+    *)
+      printf '%s\n' "${ER_DEFAULT_ZONE:-us-east5-a}"
+      ;;
+  esac
+}
+
 # ## show_help
 # Displays CLI usage, top-level subcommands, positional arguments, flags, and LibScript environment variables.
 show_help() {
@@ -331,7 +353,8 @@ show_help() {
   printf '%s\n' '  exec           Sync to VM, run command with live tee + background rsync loop + final pull.'
   printf '%s\n' '  build-remote   Build release libtpu-rs workspace and wheel in remote /dev/shm.'
   printf '%s\n' '  test-remote    Execute Rust, ABI, differential oracle, and Python/JAX hardware tests.'
-  printf '%s\n' '  diff-jax       Run 80+ live differential JAX workloads twice against official libtpu.so and libtpu-rs.'
+  printf '%s\n' '  diff-jax       Run cold+warm differential JAX workloads twice against official libtpu.so and libtpu-rs.'
+  printf '%s\n' '  diff-matrix    Provision, run cold+warm diff-jax, sync reports, update BENCHMARKS.md, and deprovision across accelerator matrix.'
   printf '%s\n' '  run-suites     Execute E0-E9 libtpu-pjrt benchmark suites with continuous rsync.'
   printf '%s\n' '  watch-sync     Run continuous foreground rsync pull loop until interrupted.'
   printf '%s\n' '  all            Execute wait-ready -> sync-to -> probe-hw -> build-remote -> test-remote -> run-suites -> sync-from.'
@@ -387,6 +410,9 @@ show_help() {
   printf '%s\n' '      --poll-interval=<sec>             VM readiness poll interval in seconds (default: 10).'
   printf '%s\n' '      --timeout=<sec>                   Max wait-ready timeout in seconds (default: 3600).'
   printf '%s\n' '      --subsuites=<csv>                 Comma-separated E0-E9 sub-suites (env: LIBTPU_RS_SUBSUITES).'
+  printf '%s\n' '      --matrix=<csv>                    Multi-zone/accelerator matrix for diff-matrix (default: v4-8,v5litepod-4,v5p-8,v6e-4).'
+  printf '%s\n' '      --include-llm-scale               Include llm_scale tier (2048..16384 GEMM, GQA, SparseCore, shard_map TP) in diff-jax/diff-matrix.'
+  printf '%s\n' '      --warm-runs=<n>                   Post-warmup steady-state timed runs per workload in diff-jax/diff-matrix (default: 5).'
   printf '%s\n' '      --warmup=<n>                      Warmup iterations per cell (env: LIBTPU_RS_WARMUP).'
   printf '%s\n' '      --trials=<n>                      Measured trials per cell (env: LIBTPU_RS_TRIALS).'
   printf '%s\n' '      --with-libscript                  Also sync sibling ../libscript during sync-to.'
@@ -2452,9 +2478,13 @@ fi"
 }
 
 # ## er_action_diff_jax
-# Runs 80+ differential JAX workloads across two fresh-process rounds against official `libtpu.so` and `libtpu-rs`, writing `results/jax_differential_report.json`.
+# Runs cold+warm differential JAX workloads across two fresh-process rounds against official `libtpu.so` and `libtpu-rs`, writing `results/jax_differential_report.json`.
 er_action_diff_jax() {
   _dj_boot=$(er_remote_rust_bootstrap_snippet)
+  _dj_extra_flags="--warm-runs ${ER_WARM_RUNS:-5}"
+  if [ "${ER_INCLUDE_LLM_SCALE:-0}" = '1' ]; then
+    _dj_extra_flags="${_dj_extra_flags} --include-llm-scale"
+  fi
   _dj_cmd="set -e
 ${_dj_boot}
 mkdir -p '${ER_REMOTE_ROOT}/results'
@@ -2484,11 +2514,76 @@ _dj_lib='${ER_REMOTE_ROOT}/target/release/libtpu.so'
 if [ ! -f \"\${_dj_lib}\" ] && [ -f '${ER_REMOTE_ROOT}/target/release/libtpu.dylib' ]; then
   _dj_lib='${ER_REMOTE_ROOT}/target/release/libtpu.dylib'
 fi
-PYTHONPATH=. \"\${_dj_py}\" scripts/live_jax_differential.py --rs-lib \"\${_dj_lib}\" --rounds 2 --output '${ER_REMOTE_ROOT}/results/jax_differential_report.json' --python \"\${_dj_py}\""
+PYTHONPATH=. \"\${_dj_py}\" scripts/live_jax_differential.py --rs-lib \"\${_dj_lib}\" --rounds 2 ${_dj_extra_flags} --output '${ER_REMOTE_ROOT}/results/jax_differential_report.json' --python \"\${_dj_py}\""
   er_exec_logged 'diff_jax' "${_dj_cmd}"
   if [ "${ER_DRY_RUN}" != '1' ] && [ -f "${ER_HOST_LOG_DIR}/results/jax_differential_report.json" ] && [ -f "${ER_REPO_DIR}/scripts/update_benchmarks.py" ] && [ -f "${ER_REPO_DIR}/BENCHMARKS.md" ] && command -v python3 >/dev/null 2>&1; then
     python3 "${ER_REPO_DIR}/scripts/update_benchmarks.py" --benchmarks-md "${ER_REPO_DIR}/BENCHMARKS.md" --ingest-diff-report "${ER_HOST_LOG_DIR}/results/jax_differential_report.json"
   fi
+}
+
+# ## er_action_diff_matrix
+# Iterates across multi-zone/multi-accelerator matrix targets (`v4-8`, `v5litepod-4`/`v5e`, `v5p-8`, `v6e-4`/`v6e-8`), running cold+warm `diff-jax`, syncing `./logs/<vm_name>/results/`, updating `BENCHMARKS.md`, and deprovisioning cleanly.
+er_action_diff_matrix() {
+  _dm_csv="${ER_MATRIX_CSV:-v4-8,v5litepod-4,v5p-8,v6e-4}"
+  _dm_base_vm="${ER_INSTANCE}"
+  _dm_log_root="${ER_REPO_DIR}/logs"
+  if [ "${ER_EXPLICIT_HOST_LOG_DIR:-0}" = '1' ]; then
+    _dm_log_root="${ER_HOST_LOG_DIR}"
+  fi
+  _dm_overall_rc=0
+  _dm_old_ifs="${IFS}"
+  IFS=','
+  set -- ${_dm_csv}
+  IFS="${_dm_old_ifs}"
+  for _dm_entry in "$@"; do
+    [ -n "${_dm_entry}" ] || continue
+    case "${_dm_entry}" in
+      *:*)
+        _dm_zone="${_dm_entry%%:*}"
+        _dm_size="${_dm_entry#*:}"
+        ;;
+      *)
+        _dm_size="${_dm_entry}"
+        _dm_zone=$(er_default_zone_for_size "${_dm_size}")
+        ;;
+    esac
+    _dm_slug=$(printf '%s' "${_dm_size}" | tr '[:upper:]_/' '[:lower:]--')
+    ER_ZONE="${_dm_zone}"
+    ER_ZONES_CSV="${_dm_zone}"
+    ER_EXPLICIT_ZONE='1'
+    ER_EXPLICIT_SIZE='1'
+    ER_MODE='tpu-vm'
+    ER_EXPLICIT_MODE='1'
+    ER_RUNTIME_VERSION='auto'
+    er_apply_size_spec "${_dm_size}"
+    ER_INSTANCE="${_dm_base_vm}-${_dm_slug}"
+    ER_HOST_LOG_DIR="${_dm_log_root}/${ER_INSTANCE}"
+    ER_SKIP_SYNC_TO='0'
+    er_ensure_host_dirs
+    er_log_info "[diff-matrix] Starting matrix leg instance=${ER_INSTANCE} zone=${ER_ZONE} accelerator=${ER_ACCELERATOR_TYPE}"
+    if ! subcommand_provision; then
+      er_log_warn "[diff-matrix] Provision failed for ${ER_INSTANCE} (${ER_ZONE}/${ER_ACCELERATOR_TYPE}); continuing cleanup."
+      _dm_overall_rc=1
+      subcommand_deprovision || true
+      continue
+    fi
+    _dm_leg_rc=0
+    er_action_wait_ready || _dm_leg_rc=$?
+    if [ "${_dm_leg_rc}" -eq 0 ]; then
+      er_action_sync_to || _dm_leg_rc=$?
+    fi
+    if [ "${_dm_leg_rc}" -eq 0 ]; then
+      ER_SKIP_SYNC_TO='1'
+      er_action_diff_jax || _dm_leg_rc=$?
+    fi
+    er_action_sync_from || true
+    subcommand_deprovision || _dm_leg_rc=1
+    if [ "${_dm_leg_rc}" -ne 0 ]; then
+      _dm_overall_rc=1
+    fi
+  done
+  ER_INSTANCE="${_dm_base_vm}"
+  return "${_dm_overall_rc}"
 }
 
 # ## er_action_test_remote
@@ -2724,6 +2819,13 @@ main_experiment_runner() {
   ER_POLL_INTERVAL_SEC="${LIBTPU_EXP_POLL_INTERVAL_SEC:-${TPU_WAIT_POLL_SEC:-10}}"
   ER_TIMEOUT_SEC="${LIBTPU_EXP_TIMEOUT_SEC:-${TPU_WAIT_TIMEOUT_SEC:-3600}}"
   ER_SUBSUITES="${LIBTPU_RS_SUBSUITES:-}"
+  ER_MATRIX_CSV="${LIBTPU_RS_MATRIX_CSV:-v4-8,v5litepod-4,v5p-8,v6e-4}"
+  ER_INCLUDE_LLM_SCALE="${LIBTPU_RS_INCLUDE_LLM_SCALE:-0}"
+  ER_WARM_RUNS="${LIBTPU_RS_WARM_RUNS:-5}"
+  ER_EXPLICIT_HOST_LOG_DIR='0'
+  if [ -n "${ER_HOST_LOG_DIR}" ]; then
+    ER_EXPLICIT_HOST_LOG_DIR='1'
+  fi
   ER_WARMUP="${LIBTPU_RS_WARMUP:-}"
   ER_TRIALS="${LIBTPU_RS_TRIALS:-}"
   ER_SKIP_SYNC_TO='0'
@@ -2769,7 +2871,7 @@ main_experiment_runner() {
         ER_ACTION='status'
         shift
         ;;
-      wait-ready|sync-to|sync-from|probe-hw|exec|build-remote|test-remote|diff-jax|run-suites|watch-sync|all)
+      wait-ready|sync-to|sync-from|probe-hw|exec|build-remote|test-remote|diff-jax|diff-matrix|run-suites|watch-sync|all)
         ER_ACTION="$1"
         shift
         ;;
@@ -2903,8 +3005,8 @@ main_experiment_runner() {
       --worker) ER_WORKER="$2"; shift 2 ;;
       --repo-dir=*) ER_REPO_DIR="${1#*=}"; shift ;;
       --repo-dir) ER_REPO_DIR="$2"; shift 2 ;;
-      --host-log-dir=*|--logs-dir=*) ER_HOST_LOG_DIR="${1#*=}"; shift ;;
-      --host-log-dir|--logs-dir) ER_HOST_LOG_DIR="$2"; shift 2 ;;
+      --host-log-dir=*|--logs-dir=*) ER_HOST_LOG_DIR="${1#*=}"; ER_EXPLICIT_HOST_LOG_DIR='1'; shift ;;
+      --host-log-dir|--logs-dir) ER_HOST_LOG_DIR="$2"; ER_EXPLICIT_HOST_LOG_DIR='1'; shift 2 ;;
       --remote-root=*) ER_REMOTE_ROOT="${1#*=}"; shift ;;
       --remote-root) ER_REMOTE_ROOT="$2"; shift 2 ;;
       --sync-interval=*) ER_SYNC_INTERVAL_SEC="${1#*=}"; shift ;;
@@ -2915,6 +3017,11 @@ main_experiment_runner() {
       --timeout) ER_TIMEOUT_SEC="$2"; shift 2 ;;
       --subsuites=*) ER_SUBSUITES="${1#*=}"; shift ;;
       --subsuites) ER_SUBSUITES="$2"; shift 2 ;;
+      --matrix=*) ER_MATRIX_CSV="${1#*=}"; shift ;;
+      --matrix) ER_MATRIX_CSV="$2"; shift 2 ;;
+      --include-llm-scale) ER_INCLUDE_LLM_SCALE='1'; shift ;;
+      --warm-runs=*) ER_WARM_RUNS="${1#*=}"; shift ;;
+      --warm-runs) ER_WARM_RUNS="$2"; shift 2 ;;
       --warmup=*) ER_WARMUP="${1#*=}"; shift ;;
       --warmup) ER_WARMUP="$2"; shift 2 ;;
       --trials=*) ER_TRIALS="${1#*=}"; shift ;;
@@ -3022,6 +3129,9 @@ main_experiment_runner() {
       ;;
     diff-jax)
       er_action_diff_jax
+      ;;
+    diff-matrix)
+      er_action_diff_matrix
       ;;
     run-suites)
       ER_SYNC_LIBSCRIPT='1'

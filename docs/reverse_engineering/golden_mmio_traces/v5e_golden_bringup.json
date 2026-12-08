@@ -1,0 +1,170 @@
+[
+  {
+    "seq": 1,
+    "kind": "open",
+    "fd_or_bar": 3,
+    "offset_or_cmd": 2,
+    "value_or_size": 1
+  },
+  {
+    "seq": 2,
+    "kind": "fcntl",
+    "fd_or_bar": 3,
+    "offset_or_cmd": 6,
+    "value_or_size": 0
+  },
+  {
+    "seq": 3,
+    "kind": "mmap",
+    "fd_or_bar": 3,
+    "offset_or_cmd": 0,
+    "value_or_size": 1048576
+  },
+  {
+    "seq": 4,
+    "kind": "mmap",
+    "fd_or_bar": 3,
+    "offset_or_cmd": 268435456,
+    "value_or_size": 16777216
+  },
+  {
+    "seq": 5,
+    "kind": "mmio_read",
+    "fd_or_bar": 0,
+    "offset_or_cmd": 65536,
+    "value_or_size": 6488321
+  },
+  {
+    "seq": 6,
+    "kind": "mmio_read",
+    "fd_or_bar": 0,
+    "offset_or_cmd": 2701553664,
+    "value_or_size": 27866022694354944
+  },
+  {
+    "seq": 7,
+    "kind": "ioctl",
+    "fd_or_bar": 3,
+    "offset_or_cmd": 2148064260,
+    "value_or_size": 1
+  },
+  {
+    "seq": 8,
+    "kind": "ioctl",
+    "fd_or_bar": 3,
+    "offset_or_cmd": 3223378949,
+    "value_or_size": 4096
+  },
+  {
+    "seq": 9,
+    "kind": "ioctl",
+    "fd_or_bar": 3,
+    "offset_or_cmd": 1075895303,
+    "value_or_size": 2048
+  },
+  {
+    "seq": 10,
+    "kind": "mmio_write",
+    "fd_or_bar": 0,
+    "offset_or_cmd": 65552,
+    "value_or_size": 268435456
+  },
+  {
+    "seq": 11,
+    "kind": "mmio_write",
+    "fd_or_bar": 0,
+    "offset_or_cmd": 65560,
+    "value_or_size": 64
+  },
+  {
+    "seq": 12,
+    "kind": "mmio_write",
+    "fd_or_bar": 0,
+    "offset_or_cmd": 65544,
+    "value_or_size": 31
+  },
+  {
+    "seq": 13,
+    "kind": "mmio_write",
+    "fd_or_bar": 0,
+    "offset_or_cmd": 65792,
+    "value_or_size": 1050000
+  },
+  {
+    "seq": 14,
+    "kind": "mmio_read",
+    "fd_or_bar": 0,
+    "offset_or_cmd": 65800,
+    "value_or_size": 1
+  },
+  {
+    "seq": 15,
+    "kind": "mmio_read",
+    "fd_or_bar": 0,
+    "offset_or_cmd": 65800,
+    "value_or_size": 31
+  },
+  {
+    "seq": 16,
+    "kind": "mmio_write",
+    "fd_or_bar": 0,
+    "offset_or_cmd": 65808,
+    "value_or_size": 29
+  },
+  {
+    "seq": 17,
+    "kind": "mmio_read",
+    "fd_or_bar": 0,
+    "offset_or_cmd": 65816,
+    "value_or_size": 1
+  },
+  {
+    "seq": 18,
+    "kind": "mmio_read",
+    "fd_or_bar": 0,
+    "offset_or_cmd": 65816,
+    "value_or_size": 29
+  },
+  {
+    "seq": 19,
+    "kind": "mmio_write",
+    "fd_or_bar": 2,
+    "offset_or_cmd": 2822905856,
+    "value_or_size": 0
+  },
+  {
+    "seq": 20,
+    "kind": "mmio_write",
+    "fd_or_bar": 2,
+    "offset_or_cmd": 3515092992,
+    "value_or_size": 0
+  },
+  {
+    "seq": 21,
+    "kind": "mmio_write",
+    "fd_or_bar": 0,
+    "offset_or_cmd": 65824,
+    "value_or_size": 1
+  },
+  {
+    "seq": 22,
+    "kind": "mmio_write",
+    "fd_or_bar": 0,
+    "offset_or_cmd": 36888,
+    "value_or_size": 0
+  },
+  {
+    "seq": 23,
+    "kind": "mmio_read",
+    "fd_or_bar": 2,
+    "offset_or_cmd": 2822905880,
+    "value_or_size": 0
+  },
+  {
+    "seq": 24,
+    "kind": "mmio_read",
+    "fd_or_bar": 2,
+    "offset_or_cmd": 2822905880,
+    "value_or_size": 1
+  }
+]

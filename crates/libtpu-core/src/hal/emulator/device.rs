@@ -176,9 +176,29 @@ impl VirtualDeviceState {
         self.bar0_csrs.insert(BAR0_CSR_DUTY_CYCLE_PERCENT, 100);
         self.bar0_csrs.insert(rmap.tc0_program_location_csr, 0);
         self.bar0_csrs.insert(rmap.tc0_pc_csr, 0);
-        self.bar0_csrs.insert(rmap.tc0_run_status_csr, 0);
+        self.bar0_csrs.insert(rmap.tc0_run_status_csr, 1);
         self.bar0_csrs.insert(rmap.tc0_vwait_sync_flag_state_csr, 1);
         self.bar0_csrs.insert(rmap.sc0_run_status_csr, 0);
+        self.bar0_csrs
+            .insert(rmap.hib_revision_csr, ((u64::from(sku)) << 16) | 0x0101_u64);
+        self.bar0_csrs.insert(rmap.hib_init_control_csr, 0);
+        self.bar0_csrs.insert(rmap.hib_dma_queue_base_csr, 0);
+        self.bar0_csrs.insert(rmap.hib_dma_queue_size_csr, 64);
+        self.bar0_csrs.insert(
+            rmap.pll_multiplier_config_csr,
+            u64::from(rmap.nominal_pll_frequency_khz.0),
+        );
+        self.bar0_csrs.insert(
+            rmap.pll_lock_status_csr,
+            super::super::PllLockStatusFlags::required_for_generation(self.generation).bits(),
+        );
+        self.bar0_csrs.insert(rmap.clock_island_control_csr, 0);
+        self.bar0_csrs.insert(
+            rmap.clock_island_status_csr,
+            super::super::ClockIslandPowerFlags::required_for_generation(self.generation).bits(),
+        );
+        self.bar0_csrs.insert(rmap.hbm_ecc_scrub_csr, 0);
+        self.bar2_words.insert(rmap.tc0_run_status_csr, 1);
     }
 
     /// Returns or lazily allocates the [`SparseHbmStore`] for `device_id` and attaches it to `ici_fabric`.

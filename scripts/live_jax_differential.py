@@ -15,6 +15,7 @@ import importlib
 import json
 import math
 import os
+import statistics
 import subprocess
 import sys
 import tempfile
@@ -26,7 +27,13 @@ from typing import TypedDict
 _NL = chr(10)
 
 
-class WorkloadSpec(TypedDict):
+class _OptionalWarmStmt(TypedDict, total=False):
+    """Optional steady-state warm execution statement on pre-resident device buffers."""
+
+    warm_stmt: str
+
+
+class WorkloadSpec(_OptionalWarmStmt):
     """Declarative specification for a single differential JAX workload."""
 
     name: str
@@ -37,7 +44,14 @@ class WorkloadSpec(TypedDict):
     stmt: str
 
 
-class WorkloadOutcome(TypedDict):
+class _WorkloadOutcomeTimings(TypedDict, total=False):
+    """Cold compile+dispatch and warm steady-state median latencies in milliseconds."""
+
+    cold_ms: float
+    warm_median_ms: float
+
+
+class WorkloadOutcome(_WorkloadOutcomeTimings):
     """Serialized execution outcome for a single workload inside one worker pass."""
 
     status: str
@@ -67,7 +81,16 @@ class WorkerPassReport(TypedDict):
     workloads: dict[str, WorkloadOutcome]
 
 
-class WorkloadDiffEntry(TypedDict):
+class _WorkloadDiffWarmTimings(TypedDict, total=False):
+    """Per-workload cold and warm median latency breakdown in milliseconds."""
+
+    og_cold_ms: float
+    rs_cold_ms: float
+    og_warm_median_ms: float
+    rs_warm_median_ms: float
+
+
+class WorkloadDiffEntry(_WorkloadDiffWarmTimings):
     """Per-workload differential comparison record across official and `libtpu-rs` passes."""
 
     name: str
@@ -1367,6 +1390,177 @@ WORKLOAD_CATALOG: tuple[WorkloadSpec, ...] = (
 )
 
 
+LLM_SCALE_WORKLOAD_CATALOG: tuple[WorkloadSpec, ...] = (
+    {
+        "name": "llm_gemm_2048_bf16",
+        "category": "llm_scale",
+        "min_devices": 1,
+        "atol": 5e-2,
+        "rtol": 2e-2,
+        "stmt": (
+            "a = ((jnp.arange(2048 * 2048, dtype=jnp.float32) % 31 - 15.0) * 0.03125)"
+            ".reshape(2048, 2048).astype(jnp.bfloat16).block_until_ready(); "
+            "b = ((jnp.arange(2048 * 2048, dtype=jnp.float32) % 29 - 14.0) * 0.03125)"
+            ".reshape(2048, 2048).astype(jnp.bfloat16).block_until_ready(); "
+            "fn = jax.jit(lambda x, y: jnp.diag(lax.dot_general("
+            "x, y, (((1,), (0,)), ((), ())), preferred_element_type=jnp.float32))[:64]); "
+            "out = fn(a, b)"
+        ),
+        "warm_stmt": "out = fn(a, b)",
+    },
+    {
+        "name": "llm_gemm_4096_bf16",
+        "category": "llm_scale",
+        "min_devices": 1,
+        "atol": 5e-2,
+        "rtol": 2e-2,
+        "stmt": (
+            "a = ((jnp.arange(4096 * 4096, dtype=jnp.float32) % 31 - 15.0) * 0.015625)"
+            ".reshape(4096, 4096).astype(jnp.bfloat16).block_until_ready(); "
+            "b = ((jnp.arange(4096 * 4096, dtype=jnp.float32) % 29 - 14.0) * 0.015625)"
+            ".reshape(4096, 4096).astype(jnp.bfloat16).block_until_ready(); "
+            "fn = jax.jit(lambda x, y: jnp.diag(lax.dot_general("
+            "x, y, (((1,), (0,)), ((), ())), preferred_element_type=jnp.float32))[:64]); "
+            "out = fn(a, b)"
+        ),
+        "warm_stmt": "out = fn(a, b)",
+    },
+    {
+        "name": "llm_gemm_8192_fp8",
+        "category": "llm_scale",
+        "min_devices": 1,
+        "atol": 1e-1,
+        "rtol": 5e-2,
+        "stmt": (
+            "a = ((jnp.arange(8192 * 8192, dtype=jnp.float32) % 17 - 8.0) * 0.0625)"
+            ".reshape(8192, 8192).astype(jnp.float8_e4m3fn).block_until_ready(); "
+            "b = ((jnp.arange(8192 * 8192, dtype=jnp.float32) % 19 - 9.0) * 0.0625)"
+            ".reshape(8192, 8192).astype(jnp.float8_e4m3fn).block_until_ready(); "
+            "fn = jax.jit(lambda x, y: jnp.diag(lax.dot_general("
+            "x, y, (((1,), (0,)), ((), ())), preferred_element_type=jnp.float32))[:64]); "
+            "out = fn(a, b)"
+        ),
+        "warm_stmt": "out = fn(a, b)",
+    },
+    {
+        "name": "llm_gemm_16384_bf16",
+        "category": "llm_scale",
+        "min_devices": 1,
+        "atol": 1e-1,
+        "rtol": 5e-2,
+        "stmt": (
+            "a = ((jnp.arange(16384 * 16384, dtype=jnp.float32) % 23 - 11.0) * 0.0078125)"
+            ".reshape(16384, 16384).astype(jnp.bfloat16).block_until_ready(); "
+            "b = ((jnp.arange(16384 * 16384, dtype=jnp.float32) % 25 - 12.0) * 0.0078125)"
+            ".reshape(16384, 16384).astype(jnp.bfloat16).block_until_ready(); "
+            "fn = jax.jit(lambda x, y: jnp.diag(lax.dot_general("
+            "x, y, (((1,), (0,)), ((), ())), preferred_element_type=jnp.float32))[:64]); "
+            "out = fn(a, b)"
+        ),
+        "warm_stmt": "out = fn(a, b)",
+    },
+    {
+        "name": "llm_gqa_flash_attention_mosaic",
+        "category": "llm_scale",
+        "min_devices": 1,
+        "atol": 3e-2,
+        "rtol": 2e-2,
+        "stmt": (
+            "q = ((jnp.arange(2 * 8 * 256 * 64, dtype=jnp.float32) % 19 - 9.0) * 0.05)"
+            ".reshape(2, 8, 256, 64).astype(jnp.bfloat16).block_until_ready()\n"
+            "k = ((jnp.arange(2 * 2 * 256 * 64, dtype=jnp.float32) % 17 - 8.0) * 0.05)"
+            ".reshape(2, 2, 256, 64).astype(jnp.bfloat16).block_until_ready()\n"
+            "v = ((jnp.arange(2 * 2 * 256 * 64, dtype=jnp.float32) % 13 - 6.0) * 0.05)"
+            ".reshape(2, 2, 256, 64).astype(jnp.bfloat16).block_until_ready()\n"
+            "def _gqa_flash(qf, kf, vf):\n"
+            "  kr = jnp.repeat(kf, 4, axis=1)\n"
+            "  vr = jnp.repeat(vf, 4, axis=1)\n"
+            "  sc = jnp.einsum('bhqd,bhkd->bhqk', qf, kr, "
+            "preferred_element_type=jnp.float32) * 0.125\n"
+            "  mask = jnp.tril(jnp.ones((256, 256), dtype=jnp.bool_))\n"
+            "  sc = jnp.where(mask, sc, jnp.float32(-1.0e9))\n"
+            "  w = jax.nn.softmax(sc, axis=-1).astype(jnp.bfloat16)\n"
+            "  o = jnp.einsum('bhqk,bhkd->bhqd', w, vr, preferred_element_type=jnp.float32)\n"
+            "  return o[0, 0, :16, :4]\n"
+            "fn = jax.jit(_gqa_flash)\n"
+            "out = fn(q, k, v)"
+        ),
+        "warm_stmt": "out = fn(q, k, v)",
+    },
+    {
+        "name": "llm_sparsecore_1m_embedding_adagrad",
+        "category": "llm_scale",
+        "min_devices": 1,
+        "atol": 1e-4,
+        "rtol": 1e-4,
+        "stmt": (
+            "table = ((jnp.arange(1_000_000 * 16, dtype=jnp.float32) % 97) * 0.01)"
+            ".reshape(1_000_000, 16).block_until_ready()\n"
+            "accum = jnp.full((1_000_000, 16), 0.1, dtype=jnp.float32).block_until_ready()\n"
+            "ids = ((jnp.arange(4096, dtype=jnp.int32) * 241) % 1_000_000).block_until_ready()\n"
+            "grad = ((jnp.arange(4096 * 16, dtype=jnp.float32) % 23 - 11.0) * 0.005)"
+            ".reshape(4096, 16).block_until_ready()\n"
+            "def _sc_adagrad(tbl, acc, idx, g):\n"
+            "  acc_rows = acc[idx] + g * g\n"
+            "  step = -0.05 * g / jnp.sqrt(acc_rows + 1.0e-8)\n"
+            "  tbl_next = tbl.at[idx].add(step)\n"
+            "  return tbl_next[idx[:16], :4]\n"
+            "fn = jax.jit(_sc_adagrad)\n"
+            "out = fn(table, accum, ids, grad)"
+        ),
+        "warm_stmt": "out = fn(table, accum, ids, grad)",
+    },
+    {
+        "name": "llm_megatron_tp_transformer_shard_map",
+        "category": "llm_scale",
+        "min_devices": 4,
+        "atol": 5e-2,
+        "rtol": 2e-2,
+        "stmt": (
+            "from jax.experimental.shard_map import shard_map\n"
+            "import numpy as _np\n"
+            "mesh = Mesh(_np.array(devs[:4]), ('tp',))\n"
+            "x = ((jnp.arange(64 * 512, dtype=jnp.float32) % 29 - 14.0) * 0.03125)"
+            ".reshape(64, 512).astype(jnp.bfloat16).block_until_ready()\n"
+            "w_col = ((jnp.arange(512 * 1024, dtype=jnp.float32) % 31 - 15.0) * 0.03125)"
+            ".reshape(512, 1024).astype(jnp.bfloat16)\n"
+            "w_row = ((jnp.arange(1024 * 512, dtype=jnp.float32) % 23 - 11.0) * 0.03125)"
+            ".reshape(1024, 512).astype(jnp.bfloat16)\n"
+            "w_col = jax.device_put(w_col, NamedSharding(mesh, P(None, 'tp')))"
+            ".block_until_ready()\n"
+            "w_row = jax.device_put(w_row, NamedSharding(mesh, P('tp', None)))"
+            ".block_until_ready()\n"
+            "def _tp_block(xf, wc, wr):\n"
+            "  mm = jnp.matmul(xf, wc, preferred_element_type=jnp.float32)\n"
+            "  h = jax.nn.silu(mm).astype(jnp.bfloat16)\n"
+            "  y_part = jnp.matmul(h, wr, preferred_element_type=jnp.float32)\n"
+            "  return lax.psum(y_part, 'tp')\n"
+            "sm_fn = shard_map(_tp_block, mesh=mesh, "
+            "in_specs=(P(None, None), P(None, 'tp'), P('tp', None)), "
+            "out_specs=P(None, None), check_rep=False)\n"
+            "fn = jax.jit(lambda xf, wc, wr: sm_fn(xf, wc, wr)[:8, :8])\n"
+            "out = fn(x, w_col, w_row)"
+        ),
+        "warm_stmt": "out = fn(x, w_col, w_row)",
+    },
+)
+
+
+def get_workload_catalog(include_llm_scale: bool = False) -> tuple[WorkloadSpec, ...]:
+    """Returns the active differential JAX workload catalog.
+
+    Args:
+        include_llm_scale: When True, appends the production-scale `llm_scale` benchmark
+            tier (`LLM_SCALE_WORKLOAD_CATALOG`) to `WORKLOAD_CATALOG`.
+
+    Returns:
+        Ordered tuple of `WorkloadSpec` records.
+    """
+    if include_llm_scale:
+        return (*WORKLOAD_CATALOG, *LLM_SCALE_WORKLOAD_CATALOG)
+    return WORKLOAD_CATALOG
+
+
 def read_accel_ownership(sysfs_accel_glob: str = "/sys/class/accel/accel*") -> dict[str, str]:
     """Reads `is_device_owned` status across all discovered `/sys/class/accel/accel*` nodes.
 
@@ -1435,6 +1629,19 @@ def _flatten_nested_floats(item: object, acc: list[float]) -> None:
         acc.append(float(item))
 
 
+def _await_device_ready(value: object) -> object:
+    """Blocks until an asynchronous JAX device array finishes execution if supported.
+
+    Args:
+        value: Candidate output object (`jax.Array`, scalar, or Python container).
+
+    Returns:
+        Ready value returned by `value.block_until_ready()` when callable, else `value`.
+    """
+    block_fn = getattr(value, "block_until_ready", None)
+    return block_fn() if callable(block_fn) else value
+
+
 def normalize_array_output(value: object) -> tuple[list[float], list[int]]:
     """Flattens a scalar, NumPy/JAX array, or sequence into `(float_values, shape)`.
 
@@ -1444,9 +1651,7 @@ def normalize_array_output(value: object) -> tuple[list[float], list[int]]:
     Returns:
         Tuple `(values, shape)` suitable for JSON serialization and `allclose` diffing.
     """
-    block_fn = getattr(value, "block_until_ready", None)
-    if callable(block_fn):
-        value = block_fn()
+    value = _await_device_ready(value)
 
     shape_attr = getattr(value, "shape", None)
     tolist_fn = getattr(value, "tolist", None)
@@ -1473,16 +1678,19 @@ def execute_workload_spec(
     spec: WorkloadSpec,
     base_namespace: Mapping[str, object],
     device_count: int,
+    warm_runs: int = 5,
 ) -> WorkloadOutcome:
-    """Executes a single [`WorkloadSpec`] inside a fresh copy of `base_namespace`.
+    """Executes a single [`WorkloadSpec`] measuring both `cold_ms` and `warm_median_ms`.
 
     Args:
         spec: Declarative workload specification.
         base_namespace: Imported `jax`, `jnp`, `lax`, `devs`, and sharding symbols.
         device_count: Number of active TPU devices in this worker process.
+        warm_runs: Number of post-warmup `.block_until_ready()` steady-state runs (`>= 1`).
 
     Returns:
-        Serialized [`WorkloadOutcome`] recording status, values, shape, and wall time in ms.
+        Serialized [`WorkloadOutcome`] recording status, values, shape, `cold_ms`, and
+        `warm_median_ms` across `warm_runs` steady-state executions.
     """
     if device_count < spec["min_devices"]:
         return {
@@ -1490,6 +1698,8 @@ def execute_workload_spec(
             "values": [],
             "shape": [],
             "duration_ms": 0.0,
+            "cold_ms": 0.0,
+            "warm_median_ms": 0.0,
             "error": f"Requires >= {spec['min_devices']} devices, found {device_count}",
         }
 
@@ -1497,22 +1707,41 @@ def execute_workload_spec(
     t0 = time.perf_counter()
     try:
         exec(spec["stmt"], ns, ns)
-        dt_ms = (time.perf_counter() - t0) * 1000.0
-        vals, shape = normalize_array_output(ns.get("out"))
+        cold_ready = _await_device_ready(ns.get("out"))
+        cold_ms = round((time.perf_counter() - t0) * 1000.0, 3)
+        vals, shape = normalize_array_output(cold_ready)
+
+        warm_code = spec.get("warm_stmt") or spec["stmt"]
+        compiled_warm = compile(warm_code, f"<warm:{spec['name']}>", "exec")
+        exec(compiled_warm, ns, ns)
+        _await_device_ready(ns.get("out"))
+
+        warm_samples_ms: list[float] = []
+        for _ in range(max(1, warm_runs)):
+            t_warm0 = time.perf_counter()
+            exec(compiled_warm, ns, ns)
+            _await_device_ready(ns.get("out"))
+            warm_samples_ms.append((time.perf_counter() - t_warm0) * 1000.0)
+        warm_median = round(float(statistics.median(warm_samples_ms)), 3)
+
         return {
             "status": "OK",
             "values": vals,
             "shape": shape,
-            "duration_ms": round(dt_ms, 3),
+            "duration_ms": cold_ms,
+            "cold_ms": cold_ms,
+            "warm_median_ms": warm_median,
             "error": "",
         }
     except Exception as exc:
-        dt_ms = (time.perf_counter() - t0) * 1000.0
+        dt_ms = round((time.perf_counter() - t0) * 1000.0, 3)
         return {
             "status": "ERROR",
             "values": [],
             "shape": [],
-            "duration_ms": round(dt_ms, 3),
+            "duration_ms": dt_ms,
+            "cold_ms": dt_ms,
+            "warm_median_ms": 0.0,
             "error": f"{type(exc).__name__}: {exc}",
         }
 
@@ -1524,6 +1753,7 @@ def run_worker_pass(
     proc_maps_path: Path = Path("/proc/self/maps"),
     sysfs_accel_glob: str = "/sys/class/accel/accel*",
     jax_loader: Callable[[], dict[str, object]] | None = None,
+    warm_runs: int = 5,
 ) -> WorkerPassReport:
     """Runs all `specs` inside the current worker process and returns a [`WorkerPassReport`].
 
@@ -1534,6 +1764,7 @@ def run_worker_pass(
         proc_maps_path: Path to `/proc/self/maps` (injectable for unit testing on non-Linux).
         sysfs_accel_glob: Glob pattern for `/sys/class/accel/accel*` ownership inspection.
         jax_loader: Optional injectable loader returning the execution namespace for unit tests.
+        warm_runs: Number of post-warmup steady-state timed runs per workload (`>= 1`).
 
     Returns:
         Completed [`WorkerPassReport`].
@@ -1574,7 +1805,12 @@ def run_worker_pass(
 
     outcomes: dict[str, WorkloadOutcome] = {}
     for spec in specs:
-        outcomes[spec["name"]] = execute_workload_spec(spec, ns, dev_count)
+        outcomes[spec["name"]] = execute_workload_spec(
+            spec,
+            ns,
+            dev_count,
+            warm_runs=warm_runs,
+        )
 
     return {
         "label": label,
@@ -1650,6 +1886,11 @@ def evaluate_differential_passes(
         og_first = official_passes[0]["workloads"][wname]
         rs_first = rs_passes[0]["workloads"][wname]
 
+        og_cold = float(og_first.get("cold_ms", og_first["duration_ms"]))
+        rs_cold = float(rs_first.get("cold_ms", rs_first["duration_ms"]))
+        og_warm = float(og_first.get("warm_median_ms", og_first["duration_ms"]))
+        rs_warm = float(rs_first.get("warm_median_ms", rs_first["duration_ms"]))
+
         if og_first["status"] == "SKIPPED" and rs_first["status"] == "SKIPPED":
             skipped += 1
             comparisons.append(
@@ -1660,6 +1901,10 @@ def evaluate_differential_passes(
                     "max_abs_diff": 0.0,
                     "og_duration_ms": 0.0,
                     "rs_duration_ms": 0.0,
+                    "og_cold_ms": 0.0,
+                    "rs_cold_ms": 0.0,
+                    "og_warm_median_ms": 0.0,
+                    "rs_warm_median_ms": 0.0,
                     "detail": rs_first["error"],
                 }
             )
@@ -1679,6 +1924,10 @@ def evaluate_differential_passes(
                     "max_abs_diff": -1.0,
                     "og_duration_ms": og_first["duration_ms"],
                     "rs_duration_ms": rs_first["duration_ms"],
+                    "og_cold_ms": og_cold,
+                    "rs_cold_ms": rs_cold,
+                    "og_warm_median_ms": og_warm,
+                    "rs_warm_median_ms": rs_warm,
                     "detail": err_detail,
                 }
             )
@@ -1694,6 +1943,10 @@ def evaluate_differential_passes(
                     "max_abs_diff": -1.0,
                     "og_duration_ms": og_first["duration_ms"],
                     "rs_duration_ms": rs_first["duration_ms"],
+                    "og_cold_ms": og_cold,
+                    "rs_cold_ms": rs_cold,
+                    "og_warm_median_ms": og_warm,
+                    "rs_warm_median_ms": rs_warm,
                     "detail": f"Shape mismatch: og={og_first['shape']} vs rs={rs_first['shape']}",
                 }
             )
@@ -1726,6 +1979,10 @@ def evaluate_differential_passes(
                     "max_abs_diff": round(parity_diff, 8),
                     "og_duration_ms": og_first["duration_ms"],
                     "rs_duration_ms": rs_first["duration_ms"],
+                    "og_cold_ms": og_cold,
+                    "rs_cold_ms": rs_cold,
+                    "og_warm_median_ms": og_warm,
+                    "rs_warm_median_ms": rs_warm,
                     "detail": "1:1 match",
                 }
             )
@@ -1747,6 +2004,10 @@ def evaluate_differential_passes(
                     "max_abs_diff": -1.0 if math.isinf(parity_diff) else round(parity_diff, 8),
                     "og_duration_ms": og_first["duration_ms"],
                     "rs_duration_ms": rs_first["duration_ms"],
+                    "og_cold_ms": og_cold,
+                    "rs_cold_ms": rs_cold,
+                    "og_warm_median_ms": og_warm,
+                    "rs_warm_median_ms": rs_warm,
                     "detail": detail,
                 }
             )
@@ -1780,6 +2041,8 @@ def spawn_isolated_worker(
     label: str,
     library_path: str | None,
     sysfs_accel_glob: str = "/sys/class/accel/accel*",
+    include_llm_scale: bool = False,
+    warm_runs: int = 5,
 ) -> tuple[WorkerPassReport, dict[str, dict[str, str]]]:
     """Spawns a fresh Python subprocess executing `--worker-json` with clean env isolation.
 
@@ -1789,6 +2052,8 @@ def spawn_isolated_worker(
         label: Pass identifier (`og_1`, `rs_1`, etc.).
         library_path: Explicit `TPU_LIBRARY_PATH` (`None` or `"default"` uses installed `libtpu`).
         sysfs_accel_glob: Glob pattern for `/sys/class/accel/accel*` before/after checks.
+        include_llm_scale: When True, forwards `--include-llm-scale` to the worker subprocess.
+        warm_runs: Number of post-warmup steady-state timed runs per workload (`>= 1`).
 
     Returns:
         Tuple `(worker_report, {"before": owned_before, "after": owned_after})`.
@@ -1813,14 +2078,18 @@ def spawn_isolated_worker(
 
     with tempfile.TemporaryDirectory(prefix="libtpu_diff_jax_") as tmp_dir:
         out_json = Path(tmp_dir) / f"{label}.json"
+        worker_cmd = [
+            python_exe,
+            str(script_path),
+            f"--worker-json={out_json}",
+            f"--label={label}",
+            f"--expected-lib={expected_arg}",
+            f"--warm-runs={max(1, warm_runs)}",
+        ]
+        if include_llm_scale:
+            worker_cmd.append("--include-llm-scale")
         proc = subprocess.run(
-            [
-                python_exe,
-                str(script_path),
-                f"--worker-json={out_json}",
-                f"--label={label}",
-                f"--expected-lib={expected_arg}",
-            ],
+            worker_cmd,
             env=env,
             text=True,
             capture_output=True,
@@ -1846,6 +2115,8 @@ def run_orchestrator(
         Callable[[str, Path, str, str | None], tuple[WorkerPassReport, dict[str, dict[str, str]]]]
         | None
     ) = None,
+    include_llm_scale: bool = False,
+    warm_runs: int = 5,
 ) -> int:
     """Runs `rounds` isolated passes against `official_lib` and `rs_lib` and writes `output_path`.
 
@@ -1856,13 +2127,44 @@ def run_orchestrator(
         output_path: Output JSON report path (`results/jax_differential_report.json`).
         python_exe: Python interpreter path for worker subprocesses.
         spawner: Optional injectable worker spawner for unit testing.
+        include_llm_scale: When True, evaluates `LLM_SCALE_WORKLOAD_CATALOG` in addition to
+            `WORKLOAD_CATALOG`.
+        warm_runs: Number of post-warmup steady-state timed runs per workload (`>= 1`).
 
     Returns:
         Exit code (`0` when all workloads pass and hardware cleans up; `1` otherwise).
     """
-    actual_spawner = spawner if spawner is not None else spawn_isolated_worker
+
+    def _default_spawner(
+        py_bin: str,
+        script: Path,
+        lbl: str,
+        lib: str | None,
+    ) -> tuple[WorkerPassReport, dict[str, dict[str, str]]]:
+        """Forwards `include_llm_scale` and `warm_runs` to `spawn_isolated_worker`.
+
+        Args:
+            py_bin: Python interpreter executable.
+            script: Path to `live_jax_differential.py`.
+            lbl: Pass identifier.
+            lib: Target `TPU_LIBRARY_PATH` or `"default"`.
+
+        Returns:
+            Tuple `(worker_report, accel_ownership_snapshot)`.
+        """
+        return spawn_isolated_worker(
+            py_bin,
+            script,
+            lbl,
+            lib,
+            include_llm_scale=include_llm_scale,
+            warm_runs=warm_runs,
+        )
+
+    actual_spawner = spawner if spawner is not None else _default_spawner
     script_file = Path(__file__).resolve()
     actual_rounds = max(1, rounds)
+    active_specs = get_workload_catalog(include_llm_scale=include_llm_scale)
     official_reports: list[WorkerPassReport] = []
     rs_reports: list[WorkerPassReport] = []
     accel_snaps: list[dict[str, dict[str, str]]] = []
@@ -1876,7 +2178,12 @@ def run_orchestrator(
         rs_reports.append(rs_rep)
         accel_snaps.append(rs_snap)
 
-    summary = evaluate_differential_passes(official_reports, rs_reports, accel_snaps)
+    summary = evaluate_differential_passes(
+        official_reports,
+        rs_reports,
+        accel_snaps,
+        specs=active_specs,
+    )
     output_path.parent.mkdir(parents=True, exist_ok=True)
     output_path.write_text(json.dumps(summary, indent=2) + _NL, encoding="utf-8")
 
@@ -1959,10 +2266,28 @@ def main(argv: Sequence[str] | None = None) -> int:
         default=sys.executable,
         help="Python interpreter used for isolated worker subprocesses.",
     )
+    parser.add_argument(
+        "--include-llm-scale",
+        action="store_true",
+        help="Append production-scale llm_scale workloads (2048..16384 GEMM, GQA, SparseCore, TP).",
+    )
+    parser.add_argument(
+        "--warm-runs",
+        type=int,
+        default=5,
+        help="Number of post-warmup steady-state timed runs per workload (default: 5).",
+    )
     parsed = parser.parse_args(list(argv) if argv is not None else None)
+    include_llm = bool(parsed.include_llm_scale)
+    warm_runs = max(1, int(parsed.warm_runs))
 
     if parsed.worker_json is not None:
-        report = run_worker_pass(label=str(parsed.label), expected_lib=str(parsed.expected_lib))
+        report = run_worker_pass(
+            label=str(parsed.label),
+            expected_lib=str(parsed.expected_lib),
+            specs=get_workload_catalog(include_llm_scale=include_llm),
+            warm_runs=warm_runs,
+        )
         parsed.worker_json.parent.mkdir(parents=True, exist_ok=True)
         parsed.worker_json.write_text(json.dumps(report, indent=2) + _NL, encoding="utf-8")
         return 0
@@ -1973,6 +2298,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         rounds=int(parsed.rounds),
         output_path=Path(parsed.output),
         python_exe=str(parsed.python),
+        include_llm_scale=include_llm,
+        warm_runs=warm_runs,
     )
 
 

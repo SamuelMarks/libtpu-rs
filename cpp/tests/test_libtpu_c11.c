@@ -716,5 +716,29 @@ int main(void) {
   }
 
   PJRT_Triton_FreeAsm(NULL, 0U);
+
+  /* Phase 5 C11 telemetry snapshot & autotune level controls */
+  LibTpuCStatus null_p5 = libtpu_rs_query_phase5_telemetry(NULL);
+  if (null_p5.code == 0) {
+    return 12;
+  }
+  libtpu_rs_status_free(null_p5);
+  LibTpuPhase5Telemetry p5;
+  memset(&p5, 0, sizeof(p5));
+  LibTpuCStatus ok_p5 = libtpu_rs_query_phase5_telemetry(&p5);
+  if (ok_p5.code != 0) {
+    return 13;
+  }
+  LibTpuCStatus bad_at = libtpu_rs_set_autotune_level(99U);
+  if (bad_at.code == 0) {
+    return 14;
+  }
+  libtpu_rs_status_free(bad_at);
+  if (libtpu_rs_set_autotune_level(1U).code != 0 ||
+      libtpu_rs_get_autotune_level() != 1U ||
+      libtpu_rs_set_autotune_level(0U).code != 0 ||
+      libtpu_rs_get_autotune_level() != 0U) {
+    return 15;
+  }
   return 0;
 }

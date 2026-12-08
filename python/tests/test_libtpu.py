@@ -126,6 +126,9 @@ def test_client_buffer_executable_and_profiler() -> None:
     with pytest.raises(libtpu.TpuError) as exc_info:
         client.buffer_from_floats(99, [1.0, 2.0, 3.0, 4.0])
     assert exc_info.value.code == 5
+    assert exc_info.value.error_code() == libtpu.ErrorCode.NOT_FOUND
+    assert libtpu.TpuError(999, "oob").error_code() == libtpu.ErrorCode.UNKNOWN
+    assert libtpu.TpuError(-1, "neg").error_code() == libtpu.ErrorCode.UNKNOWN
 
     with pytest.raises(libtpu.TpuError):
         client.compile("SYNTAX_ERROR", fmt="mlir")
@@ -1213,3 +1216,46 @@ def test_usage_md_python_snippets_execute_end_to_end() -> None:
     for block in blocks:
         ns: dict[str, object] = {"__name__": "__usage_test__"}
         exec(compile(block, str(usage_md), "exec"), ns)
+
+
+def test_phase5_telemetry_and_autotune_controls() -> None:
+    """Verifies Phase 5 `tpumonitoring` metrics, `Phase5Telemetry`, and autotune controls."""
+    metrics = tpumonitoring.list_supported_metrics()
+    for expected in (
+        "tpu.runtime.sequencer.ready_mask",
+        "tpu.runtime.ici.link_health_flags",
+        "tpu.runtime.ici.fec_symbol_errors",
+        "tpu.runtime.ici.credit_stalls",
+        "tpu.runtime.ici.reroutes",
+        "tpu.runtime.sparsecore.subcore_utilization",
+        "tpu.runtime.sparsecore.dispatches",
+        "tpu.runtime.autotuner.cache_hits",
+        "tpu.runtime.autotuner.cache_misses",
+    ):
+        assert expected in metrics
+        m = tpumonitoring.get_metric(expected)
+        assert len(m.help()) > 0
+        assert len(m.data()) >= 1
+
+    p5 = libtpu.sdk.get_phase5_telemetry()
+    assert isinstance(p5, libtpu.sdk.Phase5Telemetry)
+    assert 0.0 <= p5.sparsecore_utilization_pct() <= 100.0
+    synthetic = tpumonitoring.Phase5Telemetry(1, 7, 2, 3, 1, 0x03, 4, 128, 5, 1, 6)
+    assert synthetic.sparsecore_utilization_pct() == 50.0
+
+    assert libtpu.format_autotune_init_flag(0) == "--xla_tpu_autotune_level=0"
+    assert libtpu.format_autotune_init_flag(1) == "--xla_tpu_autotune_level=1"
+    assert libtpu.format_autotune_init_flag(2) == "--xla_tpu_autotune_level=2"
+    with pytest.raises(libtpu.TpuError):
+        libtpu.format_autotune_init_flag(-1)
+    with pytest.raises(libtpu.TpuError):
+        libtpu.format_autotune_init_flag(99)
+
+    libtpu.set_autotune_level(2)
+    assert libtpu.get_autotune_level() == 2
+    with pytest.raises(libtpu.TpuError):
+        libtpu.set_autotune_level(-1)
+    with pytest.raises(libtpu.TpuError):
+        libtpu.set_autotune_level(99)
+    libtpu.set_autotune_level(0)
+    assert libtpu.get_autotune_level() == 0

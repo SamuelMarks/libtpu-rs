@@ -205,9 +205,9 @@ def _skeleton_markdown(manifest: ub.BenchmarkManifest) -> str:
 
 
 def test_checked_in_benchmarks_md_is_in_sync() -> None:
-    """Verifies the repository's root `BENCHMARKS.md` passes `--check` with zero table drift."""
+    """Verifies the repository's root `BENCHMARKS.md` passes `--check` and `--assert-budgets`."""
     assert BENCHMARKS_MD.is_file()
-    rc = ub.main(["--benchmarks-md", str(BENCHMARKS_MD), "--check"])
+    rc = ub.main(["--benchmarks-md", str(BENCHMARKS_MD), "--check", "--assert-budgets"])
     assert rc == 0
 
 
@@ -477,3 +477,211 @@ def test_cli_main_and_dunder_main_entrypoint(
     with pytest.raises(SystemExit) as exc_info:
         runpy.run_path(str(Path(ub.__file__).resolve()), run_name="__main__")
     assert exc_info.value.code == 0
+
+
+def test_verify_local_microbenchmark_budgets_pass_and_fail(tmp_path: Path) -> None:
+    """Verifies `verify_local_microbenchmark_budgets` and `--assert-local-budgets` branches.
+
+    Args:
+        tmp_path: Pytest temporary directory fixture.
+    """
+    fast_manifest = _sample_manifest()
+    fast_manifest["local_microbenchmarks"]["rows"].append(
+        {
+            "name": "reduce_sum_1024x1024_f32",
+            "dtype": "f32",
+            "shape_desc": "1024x1024 -> 1024",
+            "flops": 1048576,
+            "compile_ms": 0.45,
+            "warm_min_ms": 0.12,
+            "warm_median_ms": 0.15,
+            "gflops": 6.99,
+        }
+    )
+    ub.verify_local_microbenchmark_budgets(fast_manifest)
+
+    slow_manifest = _sample_manifest()
+    slow_manifest["local_microbenchmarks"]["rows"].append(
+        {
+            "name": "reduce_sum_1024x1024_f32",
+            "dtype": "f32",
+            "shape_desc": "1024x1024 -> 1024",
+            "flops": 1048576,
+            "compile_ms": 0.45,
+            "warm_min_ms": 1.20,
+            "warm_median_ms": 1.25,
+            "gflops": 0.84,
+        }
+    )
+    with pytest.raises(ub.BenchmarkUpdateError, match="exceeded budget"):
+        ub.verify_local_microbenchmark_budgets(slow_manifest)
+
+    slow_md = tmp_path / "SLOW_BENCHMARKS.md"
+    slow_md.write_text(
+        ub.update_benchmarks_markdown(_skeleton_markdown(slow_manifest), slow_manifest),
+        encoding="utf-8",
+    )
+    assert ub.main(["--benchmarks-md", str(slow_md), "--assert-local-budgets"]) == 1
+
+    fast_md = tmp_path / "FAST_BENCHMARKS.md"
+    fast_md.write_text(
+        ub.update_benchmarks_markdown(_skeleton_markdown(fast_manifest), fast_manifest),
+        encoding="utf-8",
+    )
+    from unittest.mock import patch
+
+    with patch.object(
+        ub,
+        "run_local_microbenchmarks",
+        return_value=fast_manifest["local_microbenchmarks"],
+    ):
+        assert (
+            ub.main(
+                [
+                    "--benchmarks-md",
+                    str(fast_md),
+                    "--run-local",
+                    "--iterations",
+                    "1",
+                ]
+            )
+            == 0
+        )
+
+
+def test_verify_all_benchmark_budgets_and_warm_workload_rendering(tmp_path: Path) -> None:
+    """Covers every branch of `verify_all_benchmark_budgets` and cold+warm workload rendering.
+
+    Args:
+        tmp_path: Pytest temporary directory fixture.
+    """
+    valid = _sample_manifest()
+    ub.verify_all_benchmark_budgets(valid)
+
+    # Hardware string without '(Nx TPU' prefix falls back to 4 chips (max 8 VMAs)
+    fallback_hw = _sample_manifest()
+    fallback_hw["cloud_tpu_differential"]["hardware"] = "Google Cloud TPU Custom Pod"
+    ub.verify_all_benchmark_budgets(fallback_hw)
+
+    # Missing footprint row
+    missing_row = _sample_manifest()
+    missing_row["artifact_footprints"] = []
+    with pytest.raises(ub.BenchmarkUpdateError, match="Missing 'Python Wheel' row"):
+        ub.verify_all_benchmark_budgets(missing_row)
+
+    # Unparseable byte count
+    bad_bytes = _sample_manifest()
+    bad_bytes["artifact_footprints"][2]["rs_display"] = "19.85 MiB without byte parens"
+    with pytest.raises(ub.BenchmarkUpdateError, match="Could not parse byte size"):
+        ub.verify_all_benchmark_budgets(bad_bytes)
+
+    # Wheel > 22.0 MiB
+    big_wheel = _sample_manifest()
+    big_wheel["artifact_footprints"] = ub.build_default_artifact_footprints(
+        linux_whl_bytes=25_000_000
+    )
+    with pytest.raises(ub.BenchmarkUpdateError, match="wheel size"):
+        ub.verify_all_benchmark_budgets(big_wheel)
+
+    # Stripped shared library > 28.0 MiB
+    big_stripped = _sample_manifest()
+    big_stripped["artifact_footprints"][1]["rs_display"] = "29.50 MiB (30,932,992 B)"
+    with pytest.raises(ub.BenchmarkUpdateError, match="Stripped shared library size"):
+        ub.verify_all_benchmark_budgets(big_stripped)
+
+    # Mapped kernel BAR VMAs > 2 per chip (and <= 0)
+    too_many_vmas = _sample_manifest()
+    too_many_vmas["cloud_tpu_differential"]["rs_accel_vmas"] = 9
+    with pytest.raises(ub.BenchmarkUpdateError, match="Mapped kernel BAR VMAs"):
+        ub.verify_all_benchmark_budgets(too_many_vmas)
+
+    zero_vmas = _sample_manifest()
+    zero_vmas["cloud_tpu_differential"]["rs_accel_vmas"] = 0
+    with pytest.raises(ub.BenchmarkUpdateError, match="Mapped kernel BAR VMAs"):
+        ub.verify_all_benchmark_budgets(zero_vmas)
+
+    # Unparseable AOT corpus display
+    bad_aot_fmt = _sample_manifest()
+    bad_aot_fmt["artifact_footprints"][4]["rs_display"] = "257 B (no ratio token)"
+    with pytest.raises(ub.BenchmarkUpdateError, match="Could not parse AOT corpus pass rate"):
+        ub.verify_all_benchmark_budgets(bad_aot_fmt)
+
+    # AOT corpus < 100% pass rate, < 64 cases, or missing v7x
+    partial_aot = _sample_manifest()
+    partial_aot["artifact_footprints"][4]["rs_display"] = "257 B (63/64 corpus across `v2`-`v7x`)"
+    with pytest.raises(ub.BenchmarkUpdateError, match="AOT PJRT_Executable_Serialize corpus"):
+        ub.verify_all_benchmark_budgets(partial_aot)
+
+    small_aot = _sample_manifest()
+    small_aot["artifact_footprints"][4]["rs_display"] = "257 B (32/32 corpus across `v2`-`v7x`)"
+    with pytest.raises(ub.BenchmarkUpdateError, match="AOT PJRT_Executable_Serialize corpus"):
+        ub.verify_all_benchmark_budgets(small_aot)
+
+    no_v7x_aot = _sample_manifest()
+    no_v7x_aot["artifact_footprints"][4]["rs_display"] = "257 B (64/64 corpus across `v2`-`v6e`)"
+    with pytest.raises(ub.BenchmarkUpdateError, match="AOT PJRT_Executable_Serialize corpus"):
+        ub.verify_all_benchmark_budgets(no_v7x_aot)
+
+    # Empty local microbenchmarks & cold compile median > 1.5 ms
+    empty_local = _sample_manifest()
+    empty_local["local_microbenchmarks"]["rows"] = []
+    with pytest.raises(ub.BenchmarkUpdateError, match="contains no workload rows"):
+        ub.verify_all_benchmark_budgets(empty_local)
+
+    slow_compile = _sample_manifest()
+    slow_compile["local_microbenchmarks"]["rows"][0]["compile_ms"] = 2.25
+    with pytest.raises(ub.BenchmarkUpdateError, match="cold PJRT_Client_Compile median latency"):
+        ub.verify_all_benchmark_budgets(slow_compile)
+
+    slow_compile_md = tmp_path / "SLOW_COMPILE.md"
+    slow_compile_md.write_text(
+        ub.update_benchmarks_markdown(_skeleton_markdown(slow_compile), slow_compile),
+        encoding="utf-8",
+    )
+    assert ub.main(["--benchmarks-md", str(slow_compile_md), "--assert-budgets"]) == 1
+
+    # Cold + Warm differential ingestion & table rendering (both >=1.0x and <1.0x cells)
+    warm_diff_json = tmp_path / "warm_diff.json"
+    warm_diff_json.write_text(
+        json.dumps(
+            {
+                "rounds": 2,
+                "total_workloads": 2,
+                "passed_workloads": 2,
+                "comparisons": [
+                    {
+                        "name": "llm_gemm_2048_bf16",
+                        "category": "llm_scale",
+                        "status": "PASS",
+                        "og_duration_ms": 180.0,
+                        "rs_duration_ms": 45.0,
+                        "og_cold_ms": 180.0,
+                        "rs_cold_ms": 45.0,
+                        "og_warm_median_ms": 12.0,
+                        "rs_warm_median_ms": 4.0,
+                        "max_abs_diff": 0.0,
+                    },
+                    {
+                        "name": "llm_gemm_4096_bf16",
+                        "category": "llm_scale",
+                        "status": "PASS",
+                        "og_duration_ms": 50.0,
+                        "rs_duration_ms": 100.0,
+                        "og_cold_ms": 50.0,
+                        "rs_cold_ms": 100.0,
+                        "og_warm_median_ms": 8.0,
+                        "rs_warm_median_ms": 16.0,
+                        "max_abs_diff": 1.0e-5,
+                    },
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    ingested_warm = ub.ingest_cloud_tpu_diff_report(_sample_manifest(), warm_diff_json)
+    rendered_table = ub.render_workload_table(ingested_warm)
+    assert "Official Cold (ms)" in rendered_table
+    assert "Official Warm Median (ms)" in rendered_table
+    assert "**4.00x**" in rendered_table
+    assert "**3.00x**" in rendered_table
+    assert "0.50x" in rendered_table

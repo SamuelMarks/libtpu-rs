@@ -1226,6 +1226,17 @@ impl StableHloToProtoBuilder {
                 |r| String::from(r.name.trim_start_matches('%')),
             );
 
+            let prec_levels = op
+                .attributes
+                .get("precision_config")
+                .or_else(|| op.attributes.get("precision"))
+                .map_or_else(Vec::new, MlirAttribute::as_precision_levels);
+            let precision_config =
+                (!prec_levels.is_empty()).then(|| crate::proto::PrecisionConfig {
+                    operand_precision: prec_levels.iter().map(|l| l.to_xla_proto_i32()).collect(),
+                    algorithm: 0,
+                });
+
             instructions.push(HloInstructionProto {
                 name: inst_name,
                 opcode: String::from(opcode),
@@ -1237,6 +1248,7 @@ impl StableHloToProtoBuilder {
                 slice_dimensions,
                 padding_config,
                 dot_dimension_numbers,
+                precision_config,
                 gather_dimension_numbers,
                 scatter_dimension_numbers,
                 gather_slice_sizes: op

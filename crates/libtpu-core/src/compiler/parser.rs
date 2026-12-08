@@ -518,6 +518,15 @@ pub fn classify_ast_operation(
         | (DialectKind::MemRef, "subview") => return AstOpKind::HardwareOp(TpuOpCode::Slice),
         (DialectKind::Chlo, "top_k" | "topk") => return AstOpKind::HardwareOp(TpuOpCode::TopK),
         (DialectKind::Chlo, "erf") => return AstOpKind::HardwareOp(TpuOpCode::Erf),
+        (DialectKind::Chlo, "erfc") => return AstOpKind::HardwareOp(TpuOpCode::Erfc),
+        (DialectKind::Chlo, "erf_inv" | "erfinv") => {
+            return AstOpKind::HardwareOp(TpuOpCode::ErfInv);
+        }
+        (DialectKind::Chlo, "sinh") => return AstOpKind::HardwareOp(TpuOpCode::Sinh),
+        (DialectKind::Chlo, "cosh") => return AstOpKind::HardwareOp(TpuOpCode::Cosh),
+        (DialectKind::Chlo, "asinh") => return AstOpKind::HardwareOp(TpuOpCode::Asinh),
+        (DialectKind::Chlo, "acosh") => return AstOpKind::HardwareOp(TpuOpCode::Acosh),
+        (DialectKind::Chlo, "atanh") => return AstOpKind::HardwareOp(TpuOpCode::Atanh),
         (DialectKind::Chlo, "tan") => return AstOpKind::HardwareOp(TpuOpCode::Tan),
         (DialectKind::Chlo, "ragged_dot")
         | (DialectKind::TpuMosaic, "matmul" | "matmul_push_rhs" | "matmul_acc" | "matmul_pop")
@@ -657,7 +666,18 @@ pub fn classify_ast_operation(
             AstOpKind::GetTupleElement { index: idx }
         }
         "reduce" => {
-            let resolved = resolve_reduction_region_opcode(regions, TpuOpCode::ReduceSumF32);
+            let fallback = match attrs.get("applies_op").and_then(MlirAttribute::as_str) {
+                Some(op_s) if op_s.ends_with("maximum") || op_s.ends_with("max") => {
+                    TpuOpCode::ReduceMax
+                }
+                Some(op_s) if op_s.ends_with("minimum") || op_s.ends_with("min") => {
+                    TpuOpCode::ReduceMin
+                }
+                Some(op_s) if op_s.rsplit('.').next() == Some("and") => TpuOpCode::And,
+                Some(op_s) if op_s.rsplit('.').next() == Some("or") => TpuOpCode::Or,
+                _ => TpuOpCode::ReduceSumF32,
+            };
+            let resolved = resolve_reduction_region_opcode(regions, fallback);
             AstOpKind::HardwareOp(resolved)
         }
         "all_reduce" | "all-reduce" | "cross-replica-sum" => {
@@ -697,7 +717,7 @@ pub fn classify_ast_operation(
         "minimum" | "min" | "min_f32" => AstOpKind::HardwareOp(TpuOpCode::MinF32),
         "power" | "pow" => AstOpKind::HardwareOp(TpuOpCode::Pow),
         "atan2" => AstOpKind::HardwareOp(TpuOpCode::Atan2),
-        "dot" | "dot_general" | "dot-general" | "ragged_dot" | "sparse_dot" => {
+        "dot" | "dot_general" | "dot-general" | "dotgeneralf32" | "ragged_dot" | "sparse_dot" => {
             AstOpKind::HardwareOp(TpuOpCode::DotGeneralF32)
         }
         "convolution" | "dynamic_conv" | "DynamicConv" => {
@@ -749,8 +769,10 @@ pub fn classify_ast_operation(
         "clamp" => AstOpKind::HardwareOp(TpuOpCode::Clamp),
         "iota" | "dynamic_iota" => AstOpKind::HardwareOp(TpuOpCode::Iota),
         "reverse" => AstOpKind::HardwareOp(TpuOpCode::Reverse),
-        "reshape" | "dynamic_reshape" | "bitcast_convert" | "bitcast-convert" | "bitcast"
-        | "copy" => AstOpKind::HardwareOp(TpuOpCode::Reshape),
+        "bitcast_convert" | "bitcast-convert" => AstOpKind::HardwareOp(TpuOpCode::BitcastConvert),
+        "reshape" | "dynamic_reshape" | "bitcast" | "copy" => {
+            AstOpKind::HardwareOp(TpuOpCode::Reshape)
+        }
         "transpose" => AstOpKind::HardwareOp(TpuOpCode::Transpose),
         "broadcast_in_dim" | "broadcast-in-dim" | "broadcast" | "dynamic_broadcast_in_dim" => {
             AstOpKind::HardwareOp(TpuOpCode::BroadcastInDim)
@@ -815,6 +837,20 @@ pub fn classify_ast_operation(
         "asin" => AstOpKind::HardwareOp(TpuOpCode::Asin),
         "atan" => AstOpKind::HardwareOp(TpuOpCode::Atan),
         "erfc" => AstOpKind::HardwareOp(TpuOpCode::Erfc),
+        "erf_inv" | "erfinv" | "erf-inv" => AstOpKind::HardwareOp(TpuOpCode::ErfInv),
+        "threefry2x32_fused" | "threefry-2x32-fused" => {
+            AstOpKind::HardwareOp(TpuOpCode::Threefry2x32Fused)
+        }
+        "fused_elementwise" | "fused-elementwise" => {
+            AstOpKind::HardwareOp(TpuOpCode::FusedElementwise)
+        }
+        "diagonal_extract" | "diagonal-extract" => {
+            AstOpKind::HardwareOp(TpuOpCode::DiagonalExtract)
+        }
+        "trace_sum" | "trace-sum" => AstOpKind::HardwareOp(TpuOpCode::TraceSum),
+        "outer_product_f32" | "outer-product-f32" => {
+            AstOpKind::HardwareOp(TpuOpCode::OuterProductF32)
+        }
         "lgamma" => AstOpKind::HardwareOp(TpuOpCode::Lgamma),
         "digamma" => AstOpKind::HardwareOp(TpuOpCode::Digamma),
         "bessel_i1e" | "bessel-i1e" => AstOpKind::HardwareOp(TpuOpCode::BesselI1e),
@@ -1454,7 +1490,9 @@ impl<'a> MlirModuleParser<'a> {
                     if self.cursor.peek_token() == Some(&HloToken::Punct('{')) {
                         let reg = self.parse_region()?;
                         regions.push(reg);
-                    } else if self.cursor.peek_n(1) == Some(&HloToken::Punct(':')) {
+                    } else if matches!(self.cursor.peek_token(), Some(HloToken::SsaValue(_)))
+                        && self.cursor.peek_n(1) == Some(&HloToken::Punct(':'))
+                    {
                         // Inline block argument list in `sdy.manual_computation ... (%arg0: tensor<...>)`
                         let ssa_name = self
                             .cursor
@@ -1535,15 +1573,40 @@ impl<'a> MlirModuleParser<'a> {
                 attributes.insert(String::from("callee"), MlirAttribute::SymbolRef(vec![sym]));
                 continue;
             }
-            // Custom assembly `key = value` attribute (e.g., `dimensions = [1]`, `in_shardings = [...]`, `permutation = array<i64: 1, 0>`)
+            // Custom assembly `key = value` attribute (including `contracting_dims = [1] x [0]` and `batching_dims = [0] x [0]`)
             if let Some(HloToken::Ident(key)) = self.cursor.peek_token().cloned()
                 && self.cursor.peek_n(1) == Some(&HloToken::Punct('='))
             {
                 self.cursor.next_token();
                 let _ = self.cursor.consume_punct('=');
                 let val = self.parse_attribute()?;
-                attributes.insert(key, val);
+                if matches!(key.as_str(), "contracting_dims" | "batching_dims")
+                    && matches!(self.cursor.peek_token(), Some(HloToken::Ident(id)) if id == "x")
+                {
+                    self.cursor.next_token();
+                    let rhs_val = self.parse_attribute()?;
+                    if key == "contracting_dims" {
+                        attributes.insert(String::from("lhs_contracting_dims"), val);
+                        attributes.insert(String::from("rhs_contracting_dims"), rhs_val);
+                    } else {
+                        attributes.insert(String::from("lhs_batching_dims"), val);
+                        attributes.insert(String::from("rhs_batching_dims"), rhs_val);
+                    }
+                } else {
+                    attributes.insert(key, val);
+                }
                 let _ = self.cursor.consume_punct(',');
+                continue;
+            }
+            // Custom assembly `applies <reducer_op>` in `stablehlo.reduce(%x init: %init) applies stablehlo.add across dimensions = [...]`
+            if self.cursor.peek_token() == Some(&HloToken::Ident(String::from("applies"))) {
+                self.cursor.next_token();
+                if let Some(reducer_op) = self.cursor.consume_any_ident_str() {
+                    attributes.insert(
+                        String::from("applies_op"),
+                        MlirAttribute::String(reducer_op),
+                    );
+                }
                 continue;
             }
             // Custom assembly comparison type trailing identifier (`FLOAT`, `SIGNED`, `TOTALORDER`, `UNSIGNED`)
@@ -2151,10 +2214,14 @@ impl<'a> MlirModuleParser<'a> {
             }
             HloToken::Number(num_str) => {
                 self.cursor.next_token();
-                let opt_ty = if self.cursor.consume_punct(':') {
-                    self.cursor
-                        .consume_any_ident_str()
-                        .and_then(|s| parse_mlir_element_type(&s))
+                let opt_ty = if self.cursor.peek_token() == Some(&HloToken::Punct(':'))
+                    && let Some(HloToken::Ident(ty_s)) = self.cursor.peek_n(1).cloned()
+                    && !matches!(ty_s.as_str(), "tensor" | "memref" | "vector" | "tuple")
+                    && self.cursor.peek_n(2) != Some(&HloToken::Punct('<'))
+                {
+                    self.cursor.next_token();
+                    self.cursor.next_token();
+                    parse_mlir_element_type(&ty_s)
                 } else {
                     None
                 };
@@ -2445,6 +2512,10 @@ impl<'a> MlirModuleParser<'a> {
                     handle,
                     channel_type,
                 })
+            }
+            "#stablehlo.precision" | "#mhlo.precision" | "#vhlo.precision_v1" => {
+                let level = PrecisionLevel::from_ident(&body).unwrap_or(PrecisionLevel::Default);
+                Ok(MlirAttribute::PrecisionConfig(vec![level]))
             }
             "#stablehlo" | "#mhlo" => {
                 if let Some(dir_str) = body.strip_prefix("comparison_direction")
@@ -2876,13 +2947,34 @@ fn resolve_module_locations_and_resources(module: &mut AstModule) {
     }
 }
 
-/// Legalizes `chlo.*` operations in `module` into canonical `stablehlo` multi-op sequences.
+/// Legalizes `chlo.*` operations in `module` for runtime execution.
+///
+/// Lowers transcendental `chlo` ops directly to single hardware `ExtendedUnarySlot` (`EUP`)
+/// [`TpuOpCode`]s and decomposes implicit-broadcast `chlo.broadcast_*` ops into explicit
+/// `stablehlo.broadcast_in_dim` sequences.
 ///
 /// # Arguments
 ///
 /// * `module` - Mutable [`AstModule`] to legalize in-place.
 pub fn legalize_chlo_in_ast_module(module: &mut AstModule) {
-    super::chlo::decompose_chlo_module(module);
+    super::chlo::decompose_chlo_module_with_mode(module, true);
+}
+
+/// Parses a pre-lexed [`SpannedToken`] slice into a verified, VHLO-upgraded, CHLO-legalized [`AstModule`].
+///
+/// # Arguments
+///
+/// * `spanned` - Pre-tokenized [`SpannedToken`] stream.
+///
+/// # Errors
+///
+/// Returns [`LibTpuError`] if recursive-descent parsing or VHLO version upgrade fails.
+pub fn parse_mlir_ast_from_spanned(spanned: &[SpannedToken]) -> LibTpuResult<AstModule> {
+    let mut parser = MlirModuleParser::new(spanned);
+    let mut module = parser.parse_module()?;
+    super::mlir_bytecode::upgrade_vhlo_to_stablehlo(&mut module)?;
+    legalize_chlo_in_ast_module(&mut module);
+    Ok(module)
 }
 
 /// Parses an MLIR source string into a verified, VHLO-upgraded, CHLO-legalized [`AstModule`].
@@ -2895,11 +2987,7 @@ pub fn legalize_chlo_in_ast_module(module: &mut AstModule) {
 ///
 /// Returns [`LibTpuError`] if lexing, recursive-descent parsing, or VHLO version upgrade fails.
 pub fn parse_mlir_ast_module(src: &str) -> LibTpuResult<AstModule> {
-    let _checked = HloLexer::tokenize_checked(src)?;
+    HloLexer::validate_syntax(src)?;
     let spanned = HloLexer::tokenize_spanned(src);
-    let mut parser = MlirModuleParser::new(&spanned);
-    let mut module = parser.parse_module()?;
-    super::mlir_bytecode::upgrade_vhlo_to_stablehlo(&mut module)?;
-    legalize_chlo_in_ast_module(&mut module);
-    Ok(module)
+    parse_mlir_ast_from_spanned(&spanned)
 }

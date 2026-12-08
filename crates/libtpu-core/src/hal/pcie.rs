@@ -6,9 +6,15 @@
 //! and BAR0/BAR2/BAR4 physical resource apertures, and reads chip SKU, `GLOBAL_CHIP_ID`, 3D
 //! board/tray coordinates, and 6-port ICI link status CSRs from BAR0 MMIO.
 
-use super::{ChipRegisterMap, KernelDriverMode};
+use super::{
+    BAR0_CSR_SYNC_FLAG_BASE, ChipRegisterMap, ClockIslandPowerFlags, HibInitControlFlags,
+    KernelDriverMode, PllLockStatusFlags,
+};
 use crate::error::{LibTpuError, LibTpuResult};
-use crate::types::{ChipCoordinates, MmioOffset, PciBdfAddress, PciDeviceId, TpuGeneration};
+use crate::types::{
+    ChipCoordinates, ClockIslandMask, DeviceId, HibRevisionId, MmioOffset, PciBdfAddress,
+    PciDeviceId, TpuGeneration,
+};
 use std::path::Path;
 
 /// Official Google LLC `PCI-SIG` vendor identifier (`0x1ae0`).
@@ -518,6 +524,442 @@ impl HardwareCsrProber {
             coordinates: ChipCoordinates::new(x, y, z),
             tray_slot_index,
             ici_ports,
+        })
+    }
+}
+
+/// Reads an integer `sysfs` flag file under `<sysfs_accel_root>/accel<ordinal>/device/<attr_leaf>`
+/// (such as `reset_on_open` or `is_device_owned`).
+///
+/// # Arguments
+///
+/// * `sysfs_accel_root` - Root `/sys/class/accel` directory (or synthetic test directory).
+/// * `accel_ordinal` - Zero-based `/dev/accel<N>` chip ordinal.
+/// * `attr_leaf` - Attribute filename under `device/` (e.g., `"reset_on_open"`, `"is_device_owned"`).
+#[must_use]
+pub fn read_sysfs_accel_flag(
+    sysfs_accel_root: &Path,
+    accel_ordinal: u32,
+    attr_leaf: &str,
+) -> Option<u8> {
+    let path = sysfs_accel_root
+        .join(format!("accel{accel_ordinal}"))
+        .join("device")
+        .join(attr_leaf);
+    let raw = std::fs::read_to_string(path).ok()?;
+    raw.trim().parse::<u8>().ok()
+}
+
+/// Verifies that `<sysfs_accel_root>/accel<0..chip_count>/device/is_device_owned` all report `0`
+/// after graceful teardown (`PJRT_Client_Destroy` / `Drop`).
+///
+/// # Arguments
+///
+/// * `sysfs_accel_root` - Root `/sys/class/accel` directory (or synthetic test directory).
+/// * `chip_count` - Number of local TPU chips (`1..=8`) to verify.
+///
+/// # Errors
+///
+/// Returns [`LibTpuError::HibSequencerHandshakeFailed`] if any present `is_device_owned` file
+/// reports a non-zero value.
+pub fn verify_sysfs_devices_unowned(sysfs_accel_root: &Path, chip_count: u32) -> LibTpuResult<()> {
+    for ordinal in 0..chip_count {
+        if let Some(owned) = read_sysfs_accel_flag(sysfs_accel_root, ordinal, "is_device_owned")
+            && owned != 0
+        {
+            return Err(LibTpuError::HibSequencerHandshakeFailed {
+                device_id: ordinal,
+                generation: "teardown",
+                hib_status_csr: u64::from(owned),
+                pll_lock_csr: 0,
+                reason: format!(
+                    "/sys/class/accel/accel{ordinal}/device/is_device_owned remained {owned} after teardown"
+                ),
+            });
+        }
+    }
+    Ok(())
+}
+
+/// Dependency-injected hardware port driving [`AsicSequencerBringUpMachine`] across real BAR0/BAR2
+/// MMIO + Gasket `ioctl`s, [`super::LinuxDeviceHal`], or deterministic offline test harnesses.
+pub trait SequencerBringUpPort {
+    /// Reads whether `/sys/class/accel/accel<N>/device/reset_on_open` is set (`1`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LibTpuError`] if reading the reset attribute fails fatally.
+    fn read_reset_on_open(&self) -> LibTpuResult<bool>;
+
+    /// Reads a 64-bit register from `BAR0` at `offset`.
+    ///
+    /// # Arguments
+    ///
+    /// * `offset` - `BAR0` byte offset (`MmioOffset`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LibTpuError`] if the `BAR0` MMIO read faults.
+    fn read_bar0_u64(&self, offset: MmioOffset) -> LibTpuResult<u64>;
+
+    /// Writes a 64-bit register in `BAR0` at `offset`.
+    ///
+    /// # Arguments
+    ///
+    /// * `offset` - `BAR0` byte offset (`MmioOffset`).
+    /// * `value` - 64-bit CSR word to write.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LibTpuError`] if the `BAR0` MMIO write faults.
+    fn write_bar0_u64(&mut self, offset: MmioOffset, value: u64) -> LibTpuResult<()>;
+
+    /// Reads a 64-bit register from `BAR2` (`PXC_CSRS` / `vf` / `gf` / `iw` aperture) at `offset`.
+    ///
+    /// # Arguments
+    ///
+    /// * `offset` - `BAR2` byte offset (`MmioOffset`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LibTpuError`] if the `BAR2` MMIO read faults.
+    fn read_bar2_u64(&self, offset: MmioOffset) -> LibTpuResult<u64>;
+
+    /// Writes a 64-bit register in `BAR2` (`PXC_CSRS` / `vf` / `gf` / `iw` aperture) at `offset`.
+    ///
+    /// # Arguments
+    ///
+    /// * `offset` - `BAR2` byte offset (`MmioOffset`).
+    /// * `value` - 64-bit CSR word to write.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LibTpuError`] if the `BAR2` MMIO write faults.
+    fn write_bar2_u64(&mut self, offset: MmioOffset, value: u64) -> LibTpuResult<()>;
+
+    /// Executes Gasket page-table discovery and partitioning (`GASKET_IOCTL_NUMBER_PAGE_TABLES`,
+    /// `GASKET_IOCTL_PAGE_TABLE_SIZE`, `GASKET_IOCTL_PARTITION_PAGE_TABLE`), returning the active
+    /// page-table count (`>= 1`).
+    ///
+    /// # Arguments
+    ///
+    /// * `total_entries` - Total Gasket ATT page-table entries (`4096`).
+    /// * `simple_entries` - Simple linear L0 page-table partition size (`2048`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LibTpuError`] if any Gasket page-table `ioctl` fails.
+    fn partition_gasket_page_tables(
+        &mut self,
+        total_entries: u64,
+        simple_entries: u64,
+    ) -> LibTpuResult<u64>;
+
+    /// Waits for `delay_us` microseconds during bounded PLL / clock-island status polling.
+    ///
+    /// # Arguments
+    ///
+    /// * `delay_us` - Backoff sleep duration in microseconds.
+    fn sleep_backoff_us(&mut self, delay_us: u64);
+}
+
+/// Configuration parameters controlling [`AsicSequencerBringUpMachine`] (`AsicSequencerBringUpConfig`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AsicSequencerBringUpConfig {
+    /// Target logical [`DeviceId`].
+    pub device_id: DeviceId,
+    /// Target Cloud TPU hardware generation (`V2..=V7x`).
+    pub generation: TpuGeneration,
+    /// Host DMA descriptor ring base IOVA programmed into `HIB_DMA_HOST_QUEUE_BASE`.
+    pub dma_queue_base_iova: u64,
+    /// Host DMA descriptor ring entry capacity programmed into `HIB_DMA_HOST_QUEUE_SIZE`.
+    pub dma_queue_entries: u32,
+    /// Total Gasket ATT page-table slots (`4096`).
+    pub gasket_total_pt_entries: u64,
+    /// Simple linear Gasket ATT partition slots (`2048`).
+    pub gasket_simple_pt_entries: u64,
+    /// Maximum bounded poll iterations for PLL lock and clock-island stabilization (`>= 1`).
+    pub poll_max_attempts: u32,
+    /// Initial microsecond backoff delay between status polls.
+    pub initial_backoff_us: u64,
+    /// Overall bring-up timeout budget in milliseconds reported on timeout errors.
+    pub timeout_ms: u64,
+}
+
+impl AsicSequencerBringUpConfig {
+    /// Returns the default [`AsicSequencerBringUpConfig`] for `(device_id, generation)`.
+    ///
+    /// # Arguments
+    ///
+    /// * `device_id` - Target logical [`DeviceId`].
+    /// * `generation` - Target [`TpuGeneration`].
+    #[must_use]
+    pub const fn for_device(device_id: DeviceId, generation: TpuGeneration) -> Self {
+        Self {
+            device_id,
+            generation,
+            dma_queue_base_iova: 0x1000_0000,
+            dma_queue_entries: 64,
+            gasket_total_pt_entries: 4096,
+            gasket_simple_pt_entries: 2048,
+            poll_max_attempts: 16,
+            initial_backoff_us: 10,
+            timeout_ms: 50,
+        }
+    }
+}
+
+/// Completed bare-metal ASIC sequencer bring-up report (`AsicSequencerBringUpReport`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AsicSequencerBringUpReport {
+    /// Target logical [`DeviceId`].
+    pub device_id: DeviceId,
+    /// Target Cloud TPU hardware generation (`V2..=V7x`).
+    pub generation: TpuGeneration,
+    /// Observed `/sys/class/accel/accel<N>/device/reset_on_open` state (`true` when `1`).
+    pub reset_on_open: bool,
+    /// Validated BAR0 Host Interface Block silicon revision (`HibRevisionId`).
+    pub hib_revision: HibRevisionId,
+    /// 16-bit hardware SKU code unpacked from BAR0 `GLOBAL_CHIP_ID`.
+    pub sku_code: u16,
+    /// Number of partitioned Gasket ATT page tables (`>= 1`).
+    pub page_table_count: u64,
+    /// Settled [`PllLockStatusFlags`] observed in BAR0 `PLL_LOCK_STATUS`.
+    pub locked_pll_flags: PllLockStatusFlags,
+    /// Settled [`ClockIslandMask`] observed in BAR0 `CLOCK_ISLAND_POWER_STATUS`.
+    pub ungated_islands: ClockIslandMask,
+    /// Observed BAR2 `tc0_run_status_csr` value after soft-reset release (`(status & 0x3) == 1`).
+    pub tc0_run_status: u64,
+    /// Whether the ASIC `TensorCore` / `SparseCore` sequencer is idle-ready for hardware dispatch.
+    pub sequencer_ready: bool,
+    /// Cumulative microsecond backoff waited across PLL and clock-island polling.
+    pub total_backoff_us: u64,
+}
+
+/// Four-stage bare-metal HIB, PLL, and `PXC_CSRS` clock-island bring-up state machine
+/// (`AsicSequencerBringUpMachine`).
+#[derive(Debug, Clone, Copy)]
+pub struct AsicSequencerBringUpMachine {
+    /// Bring-up configuration and polling deadlines.
+    pub config: AsicSequencerBringUpConfig,
+}
+
+impl AsicSequencerBringUpMachine {
+    /// Constructs a new [`AsicSequencerBringUpMachine`] from `config`.
+    ///
+    /// # Arguments
+    ///
+    /// * `config` - [`AsicSequencerBringUpConfig`] specifying target device, generation, and timeouts.
+    #[must_use]
+    pub const fn new(config: AsicSequencerBringUpConfig) -> Self {
+        Self { config }
+    }
+
+    /// Polls a BAR0 status CSR with bounded exponential microsecond backoff until all `required_mask`
+    /// bits settle, or returns [`LibTpuError::ClockIslandUngateTimeout`].
+    ///
+    /// # Arguments
+    ///
+    /// * `port` - Mutable [`SequencerBringUpPort`] implementation.
+    /// * `status_csr` - BAR0 [`MmioOffset`] to poll.
+    /// * `required_mask` - Bitmask that must be completely set in the read value.
+    /// * `total_backoff_us` - Accumulator incremented by each backoff sleep duration.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LibTpuError::ClockIslandUngateTimeout`] if `required_mask` does not settle within
+    /// `poll_max_attempts`, or [`LibTpuError`] if BAR0 MMIO fails.
+    fn poll_bar0_mask_with_backoff<P: SequencerBringUpPort>(
+        &self,
+        port: &mut P,
+        status_csr: MmioOffset,
+        required_mask: u64,
+        total_backoff_us: &mut u64,
+    ) -> LibTpuResult<u64> {
+        let cfg = self.config;
+        let max_attempts = cfg.poll_max_attempts.max(1);
+        let mut backoff_us = cfg.initial_backoff_us.max(1);
+        let mut observed_raw = 0_u64;
+        for attempt in 0..max_attempts {
+            observed_raw = port.read_bar0_u64(status_csr)?;
+            if (observed_raw & required_mask) == required_mask {
+                return Ok(observed_raw);
+            }
+            if attempt + 1 < max_attempts {
+                port.sleep_backoff_us(backoff_us);
+                *total_backoff_us = total_backoff_us.saturating_add(backoff_us);
+                backoff_us = (backoff_us.saturating_mul(2)).min(1_000);
+            }
+        }
+        Err(LibTpuError::ClockIslandUngateTimeout {
+            device_id: cfg.device_id.0,
+            island_mask: required_mask,
+            observed_mask: observed_raw,
+            timeout_ms: cfg.timeout_ms.max(1),
+        })
+    }
+
+    /// Executes Stage 4 of bare-metal bring-up: de-asserts `TC0`/`TC1` and `SC0..SC3` soft resets,
+    /// triggers HBM ECC scrub and `SyncFlag` zeroing, and verifies `tc0_run_status_csr` is ready.
+    ///
+    /// # Arguments
+    ///
+    /// * `port` - Mutable [`SequencerBringUpPort`] implementation.
+    /// * `rmap` - Generation [`ChipRegisterMap`].
+    /// * `hib_ctrl_bits` - Programmed `HIB_INIT_CONTROL` value for diagnostic reporting.
+    /// * `observed_pll_raw` - Observed `PLL_LOCK_STATUS` value for diagnostic reporting.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LibTpuError::HibSequencerHandshakeFailed`] if `tc0_run_status_csr` is not `0x1`,
+    /// or [`LibTpuError`] if BAR0/BAR2 MMIO fails.
+    fn deassert_resets_and_verify_ready<P: SequencerBringUpPort>(
+        &self,
+        port: &mut P,
+        rmap: &ChipRegisterMap,
+        hib_ctrl_bits: u64,
+        observed_pll_raw: u64,
+    ) -> LibTpuResult<u64> {
+        let cfg = self.config;
+        port.write_bar2_u64(MmioOffset(rmap.tc0_soft_reset_csr()), 0)?;
+        if cfg.generation.tensor_cores_per_chip() >= 2 {
+            port.write_bar2_u64(MmioOffset(rmap.tc1_soft_reset_csr()), 0)?;
+        }
+        for subcore in 0_u8..4_u8 {
+            if let Some(sc_rst_off) = rmap.sc_subcore_soft_reset_csr(subcore) {
+                port.write_bar2_u64(MmioOffset(sc_rst_off), 0)?;
+            }
+        }
+        port.write_bar0_u64(MmioOffset(rmap.hbm_ecc_scrub_csr), 1)?;
+        port.write_bar0_u64(MmioOffset(BAR0_CSR_SYNC_FLAG_BASE), 0)?;
+
+        let tc0_run_status = port.read_bar2_u64(MmioOffset(rmap.tc0_run_status_csr))?;
+        if (tc0_run_status & 0x3) != 0x1 {
+            return Err(LibTpuError::HibSequencerHandshakeFailed {
+                device_id: cfg.device_id.0,
+                generation: cfg.generation.short_name(),
+                hib_status_csr: hib_ctrl_bits,
+                pll_lock_csr: observed_pll_raw,
+                reason: format!(
+                    "BAR2 tc0_run_status_csr did not enter idle-ready state 0x1 (observed {tc0_run_status:#018x})"
+                ),
+            });
+        }
+        Ok(tc0_run_status)
+    }
+
+    /// Executes the ordered 4-stage bare-metal HIB/PLL/`PXC_CSRS` bring-up sequence over `port`.
+    ///
+    /// # Arguments
+    ///
+    /// * `port` - Mutable [`SequencerBringUpPort`] abstracting BAR0/BAR2 MMIO and Gasket `ioctl`s.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LibTpuError::HibSequencerHandshakeFailed`] on invalid BAR0 HIB revision or
+    /// non-ready `TensorCore` `RUN_STATUS`, [`LibTpuError::ClockIslandUngateTimeout`] if PLL lock
+    /// or clock-island power bits fail to settle within budget, or [`LibTpuError`] on MMIO/`ioctl` fault.
+    #[allow(clippy::cast_possible_truncation)]
+    pub fn execute<P: SequencerBringUpPort>(
+        &self,
+        port: &mut P,
+    ) -> LibTpuResult<AsicSequencerBringUpReport> {
+        let cfg = self.config;
+        let rmap = ChipRegisterMap::for_generation(cfg.generation);
+
+        // Stage 1: Probe `reset_on_open` and BAR0 `HIB_REVISION_ID` + `GLOBAL_CHIP_ID` before BAR2
+        let reset_on_open = port.read_reset_on_open()?;
+        let raw_hib_rev = port.read_bar0_u64(MmioOffset(rmap.hib_revision_csr))?;
+        let hib_rev_u32 = (raw_hib_rev & 0xFFFF_FFFF) as u32;
+        let hib_revision = HibRevisionId::new(hib_rev_u32).map_err(|_| {
+            LibTpuError::HibSequencerHandshakeFailed {
+                device_id: cfg.device_id.0,
+                generation: cfg.generation.short_name(),
+                hib_status_csr: raw_hib_rev,
+                pll_lock_csr: 0,
+                reason: format!(
+                    "BAR0 HIB_REVISION_ID returned invalid value {raw_hib_rev:#018x} (reset_on_open={reset_on_open})"
+                ),
+            }
+        })?;
+        let raw_chip_id = port.read_bar0_u64(MmioOffset(rmap.global_chip_id_csr))?;
+        let parsed_sku = ((raw_chip_id >> 48) & 0xFFFF) as u16;
+        let sku_code = if parsed_sku == 0 {
+            cfg.generation.pcie_device_id()
+        } else {
+            parsed_sku
+        };
+
+        // Stage 2: Gasket page-table partitioning + HIB DMA queue base/size & BAR2 aperture unlock
+        let page_table_count = port
+            .partition_gasket_page_tables(
+                cfg.gasket_total_pt_entries,
+                cfg.gasket_simple_pt_entries,
+            )?
+            .max(1);
+        port.write_bar0_u64(
+            MmioOffset(rmap.hib_dma_queue_base_csr),
+            cfg.dma_queue_base_iova,
+        )?;
+        port.write_bar0_u64(
+            MmioOffset(rmap.hib_dma_queue_size_csr),
+            u64::from(cfg.dma_queue_entries.max(1)),
+        )?;
+        let mut hib_ctrl = HibInitControlFlags::HIB_ENABLE
+            | HibInitControlFlags::DMA_QUEUE_ENABLE
+            | HibInitControlFlags::ATT_UNRESET
+            | HibInitControlFlags::MSIX_GATE_OPEN;
+        if reset_on_open {
+            hib_ctrl |= HibInitControlFlags::BAR2_APERTURE_UNLOCK;
+        }
+        port.write_bar0_u64(MmioOffset(rmap.hib_init_control_csr), hib_ctrl.bits())?;
+
+        // Stage 3: Trigger PLL lock and clock-island un-gating with bounded microsecond backoff
+        port.write_bar0_u64(
+            MmioOffset(rmap.pll_multiplier_config_csr),
+            u64::from(rmap.nominal_pll_frequency_khz.0),
+        )?;
+        let required_pll = PllLockStatusFlags::required_for_generation(cfg.generation);
+        let mut total_backoff_us = 0_u64;
+        let observed_pll_raw = self.poll_bar0_mask_with_backoff(
+            port,
+            MmioOffset(rmap.pll_lock_status_csr),
+            required_pll.bits(),
+            &mut total_backoff_us,
+        )?;
+
+        let required_islands = ClockIslandPowerFlags::required_for_generation(cfg.generation);
+        port.write_bar0_u64(
+            MmioOffset(rmap.clock_island_control_csr),
+            required_islands.bits(),
+        )?;
+        let observed_islands_raw = self.poll_bar0_mask_with_backoff(
+            port,
+            MmioOffset(rmap.clock_island_status_csr),
+            required_islands.bits(),
+            &mut total_backoff_us,
+        )?;
+
+        // Stage 4: De-assert TC0/TC1 & SC0..SC3 soft resets, scrub HBM ECC / zero SyncFlags, verify RUN_STATUS
+        let tc0_run_status =
+            self.deassert_resets_and_verify_ready(port, &rmap, hib_ctrl.bits(), observed_pll_raw)?;
+
+        let fallback_islands = ClockIslandMask(required_islands.bits());
+        let ungated_islands =
+            ClockIslandMask::new(observed_islands_raw).unwrap_or(fallback_islands);
+        let locked_pll_flags = PllLockStatusFlags::from_bits_retain(observed_pll_raw);
+        Ok(AsicSequencerBringUpReport {
+            device_id: cfg.device_id,
+            generation: cfg.generation,
+            reset_on_open,
+            hib_revision,
+            sku_code,
+            page_table_count,
+            locked_pll_flags,
+            ungated_islands,
+            tc0_run_status,
+            sequencer_ready: true,
+            total_backoff_us,
         })
     }
 }

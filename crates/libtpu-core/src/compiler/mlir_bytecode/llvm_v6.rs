@@ -59,6 +59,8 @@ enum RawV6Attr {
     DenseElements(usize, Vec<u8>),
     /// `stablehlo` comparison direction (`"EQ"`, `"NE"`, `"GE"`, `"GT"`, `"LE"`, `"LT"`).
     CmpDir(&'static str),
+    /// `stablehlo` / `vhlo` contraction operand precision (`"DEFAULT"`, `"HIGH"`, `"HIGHEST"`).
+    Precision(&'static str),
     /// `stablehlo` dot dimension numbers (`(lhs_batch, rhs_batch, lhs_contract, rhs_contract)`).
     DotDims(Vec<i64>, Vec<i64>, Vec<i64>, Vec<i64>),
     /// `stablehlo` gather dimension numbers (`(offset_dims, collapsed_slice_dims, operand_batching_dims, start_indices_batching_dims, start_index_map, index_vector_dim)`).
@@ -304,6 +306,14 @@ fn decode_vhlo_attr(tag: u64, mut cur: &[u8], strings: &[String]) -> RawV6Attr {
             let _tidx = decode_mlir_prefix_varint(&mut cur).unwrap_or(0);
             RawV6Attr::Int(read_svarint(&mut cur).unwrap_or(0))
         }
+        11 => {
+            let p = match decode_mlir_prefix_varint(&mut cur).unwrap_or(0) {
+                1 => "HIGH",
+                2 => "HIGHEST",
+                _ => "DEFAULT",
+            };
+            RawV6Attr::Precision(p)
+        }
         14 => {
             let sidx =
                 usize::try_from(decode_mlir_prefix_varint(&mut cur).unwrap_or(0)).unwrap_or(0);
@@ -395,6 +405,14 @@ fn decode_stablehlo_attr(tag: u64, mut cur: &[u8]) -> RawV6Attr {
             let sim = read_svarint_list(&mut cur).unwrap_or_default();
             let ivd = read_svarint(&mut cur).unwrap_or(0);
             RawV6Attr::GatherDims(off, col, ob, sib, sim, ivd)
+        }
+        8 => {
+            let p = match decode_mlir_prefix_varint(&mut cur).unwrap_or(0) {
+                1 => "HIGH",
+                2 => "HIGHEST",
+                _ => "DEFAULT",
+            };
+            RawV6Attr::Precision(p)
         }
         12 => {
             let uwd = read_svarint_list(&mut cur).unwrap_or_default();
@@ -764,6 +782,77 @@ impl V6Tables {
             }
         }
         None
+    }
+
+    /// Extracts a list of `StableHLO` precision mnemonics (`"DEFAULT"`, `"HIGH"`, `"HIGHEST"`)
+    /// from `attrs[idx]` (`RawV6Attr::Precision` or `RawV6Attr::Array` of `RawV6Attr::Precision`).
+    ///
+    /// # Arguments
+    ///
+    /// * `idx` - Attribute index in `self.attrs`.
+    fn attr_as_precision_vec(&self, idx: usize) -> Vec<&'static str> {
+        match self.attrs.get(idx) {
+            Some(RawV6Attr::Precision(p)) => vec![*p],
+            Some(RawV6Attr::Array(items)) if !items.is_empty() => {
+                let precs: Vec<&'static str> = items
+                    .iter()
+                    .filter_map(|&i| match self.attrs.get(i) {
+                        Some(RawV6Attr::Precision(p)) => Some(*p),
+                        _ => None,
+                    })
+                    .collect();
+                if precs.len() == items.len() {
+                    precs
+                } else {
+                    Vec::new()
+                }
+            }
+            _ => Vec::new(),
+        }
+    }
+
+    /// Extracts non-`DEFAULT` contraction precision mnemonics from `prop_vals` or `dict_attr_idx`.
+    ///
+    /// # Arguments
+    ///
+    /// * `prop_vals` - Decoded Section-8 property varint slice for the operation.
+    /// * `optional_slots` - Property positions using `(attr_idx << 1) | 1` optional encoding.
+    /// * `direct_slots` - Property positions using direct `attr_idx` encoding.
+    /// * `dict_attr_idx` - Optional Section-2 dictionary attribute index on the operation.
+    fn extract_precision_config(
+        &self,
+        prop_vals: &[u64],
+        optional_slots: &[usize],
+        direct_slots: &[usize],
+        dict_attr_idx: Option<usize>,
+    ) -> Vec<&'static str> {
+        for &slot in direct_slots {
+            if let Some(idx) = prop_vals.get(slot).and_then(|&pv| usize::try_from(pv).ok()) {
+                let v = self.attr_as_precision_vec(idx);
+                if !v.is_empty() {
+                    return v;
+                }
+            }
+        }
+        for &slot in optional_slots {
+            if let Some(&pv) = prop_vals.get(slot)
+                && (pv & 1) != 0
+            {
+                let idx = usize::try_from(pv >> 1).unwrap_or(usize::MAX);
+                let v = self.attr_as_precision_vec(idx);
+                if !v.is_empty() {
+                    return v;
+                }
+            }
+        }
+        if let Some(di) = dict_attr_idx
+            && let Some(vi) = self
+                .dict_get(di, "precision_config")
+                .or_else(|| self.dict_get(di, "precision"))
+        {
+            return self.attr_as_precision_vec(vi);
+        }
+        Vec::new()
     }
 
     /// Formats a `DenseElementsAttr` (`attrs[idx]`) into canonical `dense<...> : tensor<...>` syntax.
@@ -1244,11 +1333,23 @@ fn emit_v6_op(
                     _ => (Vec::new(), Vec::new(), vec![1], vec![0]),
                 }
             };
+            let precs = if prop_vals.len() >= 12 {
+                tables.extract_precision_config(prop_vals, &[], &[7], op.dict_attr_idx)
+            } else if prop_vals.len() >= 5 {
+                tables.extract_precision_config(prop_vals, &[], &[2], op.dict_attr_idx)
+            } else {
+                tables.extract_precision_config(prop_vals, &[1, 2], &[1, 2], op.dict_attr_idx)
+            };
+            let prec_suffix = if precs.iter().any(|&p| p != "DEFAULT") {
+                format!(", precision = [{}]", precs.join(", "))
+            } else {
+                String::new()
+            };
             let fmt_list = |v: &[i64]| v.iter().map(i64::to_string).collect::<Vec<_>>().join(", ");
             let rty = res_tys.first().map_or("tensor<f32>", String::as_str);
             let _ = writeln!(
                 out,
-                "{pad}{res_lhs}stablehlo.dot_general {}, {}, #stablehlo.dot<lhs_batching_dimensions = [{}], rhs_batching_dimensions = [{}], lhs_contracting_dimensions = [{}], rhs_contracting_dimensions = [{}]> : () -> {rty}",
+                "{pad}{res_lhs}stablehlo.dot_general {}, {}, #stablehlo.dot<lhs_batching_dimensions = [{}], rhs_batching_dimensions = [{}], lhs_contracting_dimensions = [{}], rhs_contracting_dimensions = [{}]>{prec_suffix} : () -> {rty}",
                 opnd_strs.first().map_or("%arg0", String::as_str),
                 opnd_strs.get(1).map_or("%arg1", String::as_str),
                 fmt_list(&lb),
@@ -2020,6 +2121,20 @@ fn emit_v6_op(
         "stablehlo.convolution" => {
             let fmt_i64s = |v: &[i64]| v.iter().map(i64::to_string).collect::<Vec<_>>().join(", ");
             let rty = res_tys.first().map_or("tensor<f32>", String::as_str);
+            let precs = if prop_vals.len() >= 17 {
+                tables.extract_precision_config(prop_vals, &[], &[13], op.dict_attr_idx)
+            } else {
+                tables.extract_precision_config(prop_vals, &[5], &[5], op.dict_attr_idx)
+            };
+            let prec_suffix = if precs.iter().any(|&p| p != "DEFAULT") {
+                let items: Vec<String> = precs
+                    .iter()
+                    .map(|p| format!("#stablehlo<precision {p}>"))
+                    .collect();
+                format!(", precision_config = [{}]", items.join(", "))
+            } else {
+                String::new()
+            };
             if prop_vals.len() >= 17 {
                 let get_i = |slot: usize, def: i64| {
                     prop_vals
@@ -2053,7 +2168,7 @@ fn emit_v6_op(
                 let strides = get_v(16);
                 let _ = writeln!(
                     out,
-                    r#"{pad}{res_lhs}"stablehlo.convolution"({}) {{window_strides = array<i64: {}>, conv_dims = array<i64: {}>, input_spatial_dims = array<i64: {}>, kernel_spatial_dims = array<i64: {}>, output_spatial_dims = array<i64: {}>, padding_flat = array<i64: {}>, lhs_dilation = array<i64: {}>, rhs_dilation = array<i64: {}>, feature_group_count = {fg} : i64, batch_group_count = {bg} : i64}} : () -> {rty}"#,
+                    r#"{pad}{res_lhs}"stablehlo.convolution"({}) {{window_strides = array<i64: {}>, conv_dims = array<i64: {}>, input_spatial_dims = array<i64: {}>, kernel_spatial_dims = array<i64: {}>, output_spatial_dims = array<i64: {}>, padding_flat = array<i64: {}>, lhs_dilation = array<i64: {}>, rhs_dilation = array<i64: {}>, feature_group_count = {fg} : i64, batch_group_count = {bg} : i64{prec_suffix}}} : () -> {rty}"#,
                     opnd_strs.join(", "),
                     fmt_i64s(&strides),
                     fmt_i64s(&cdims),
@@ -2071,7 +2186,7 @@ fn emit_v6_op(
                 );
                 let _ = writeln!(
                     out,
-                    r#"{pad}{res_lhs}"stablehlo.convolution"({}) {{window_strides = array<i64: {}>, feature_group_count = 1 : i64, batch_group_count = 1 : i64}} : () -> {rty}"#,
+                    r#"{pad}{res_lhs}"stablehlo.convolution"({}) {{window_strides = array<i64: {}>, feature_group_count = 1 : i64, batch_group_count = 1 : i64{prec_suffix}}} : () -> {rty}"#,
                     opnd_strs.join(", "),
                     fmt_i64s(&stride_s),
                 );
@@ -5825,5 +5940,146 @@ mod tests {
         ]
         .concat();
         assert!(parse_ir_region(&reg_v6_ulo, 0, &[], 6, false).is_some());
+    }
+
+    /// Exercises `vhlo` (`tag = 11`) and `stablehlo` (`tag = 8`) `Precision` decoding and emission
+    /// across `dot_general` (`<5`, `5`, and `12` props + dict fallback) and `convolution` (`<17` and `17` props).
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn test_v6_precision_config_decode_and_emit_dot_and_convolution() {
+        let strs = Vec::new();
+        for (code, expected) in [(0_u64, "DEFAULT"), (1, "HIGH"), (2, "HIGHEST")] {
+            assert!(matches!(
+                decode_v6_attr("vhlo", &[uv(11), uv(code)].concat(), &strs),
+                RawV6Attr::Precision(p) if p == expected
+            ));
+            assert!(matches!(
+                decode_v6_attr("stablehlo", &[uv(8), uv(code)].concat(), &strs),
+                RawV6Attr::Precision(p) if p == expected
+            ));
+        }
+
+        let tables = V6Tables {
+            attrs: vec![
+                RawV6Attr::Precision("DEFAULT"),                        // 0
+                RawV6Attr::Precision("HIGH"),                           // 1
+                RawV6Attr::Precision("HIGHEST"),                        // 2
+                RawV6Attr::Array(vec![1, 1]),                           // 3: [HIGH, HIGH]
+                RawV6Attr::Array(vec![2, 2]),                           // 4: [HIGHEST, HIGHEST]
+                RawV6Attr::Array(vec![0, 0]),                           // 5: [DEFAULT, DEFAULT]
+                RawV6Attr::Array(vec![1, 9]),                           // 6: mixed invalid array
+                RawV6Attr::Array(Vec::new()),                           // 7: empty array
+                RawV6Attr::DotDims(vec![], vec![], vec![1], vec![0]),   // 8
+                RawV6Attr::Int(1),                                      // 9
+                RawV6Attr::DenseArray(1, 0_i64.to_le_bytes().to_vec()), // 10
+                RawV6Attr::Str(String::from("precision_config")),       // 11
+                RawV6Attr::Str(String::from("precision")),              // 12
+                RawV6Attr::Dict(vec![(11, 3)]),                         // 13
+                RawV6Attr::Dict(vec![(12, 4)]),                         // 14
+            ],
+            types: vec![RawV6Type::Float("f32"), RawV6Type::Tensor(vec![4, 4], 0)],
+            props: vec![
+                vec![8, (3 << 1) | 1],   // 0: 2-prop dot_general optional HIGH
+                vec![10, 10, 4, 10, 10], // 1: 5-prop vhlo.dot_general_v1 HIGHEST
+                vec![9, 9, 10, 9, 10, 9, 9, 3, 10, 9, 10, 9], // 2: 12-prop vhlo.dot_general_v2 HIGH
+                vec![8, (5 << 1) | 1],   // 3: 2-prop dot_general DEFAULT
+                vec![8],                 // 4: 1-prop dot_general using dict_attr_idx
+                vec![9, 9, 9, 9, 10, 9, 9, 10, 10, 9, 9, 10, 10, 3, 10, 9, 10], // 5: 17-prop conv HIGH
+                vec![9, 9, 9, 9, 9, (4 << 1) | 1], // 6: <17-prop conv optional HIGHEST
+            ],
+        };
+
+        assert_eq!(tables.attr_as_precision_vec(1), vec!["HIGH"]);
+        assert_eq!(tables.attr_as_precision_vec(3), vec!["HIGH", "HIGH"]);
+        assert_eq!(tables.attr_as_precision_vec(6), Vec::<&str>::new());
+        assert_eq!(tables.attr_as_precision_vec(7), Vec::<&str>::new());
+        assert_eq!(tables.attr_as_precision_vec(9), Vec::<&str>::new());
+        assert_eq!(
+            tables.extract_precision_config(&[], &[], &[], Some(13)),
+            vec!["HIGH", "HIGH"]
+        );
+        assert_eq!(
+            tables.extract_precision_config(&[], &[], &[], Some(14)),
+            vec!["HIGHEST", "HIGHEST"]
+        );
+        assert_eq!(
+            tables.extract_precision_config(&[0], &[0], &[99], Some(9)),
+            Vec::<&str>::new()
+        );
+        assert_eq!(
+            tables.extract_precision_config(&[(6 << 1) | 1], &[0], &[], None),
+            Vec::<&str>::new()
+        );
+
+        let ops = vec![
+            V6OpNode {
+                name: String::from("stablehlo.dot_general"),
+                dict_attr_idx: None,
+                prop_idx: Some(0),
+                result_types: vec![1],
+                operands: vec![0, 0],
+                regions: Vec::new(),
+            },
+            V6OpNode {
+                name: String::from("stablehlo.dot_general"),
+                dict_attr_idx: None,
+                prop_idx: Some(1),
+                result_types: vec![1],
+                operands: vec![0, 0],
+                regions: Vec::new(),
+            },
+            V6OpNode {
+                name: String::from("stablehlo.dot_general"),
+                dict_attr_idx: None,
+                prop_idx: Some(2),
+                result_types: vec![1],
+                operands: vec![0, 0],
+                regions: Vec::new(),
+            },
+            V6OpNode {
+                name: String::from("stablehlo.dot_general"),
+                dict_attr_idx: None,
+                prop_idx: Some(3),
+                result_types: vec![1],
+                operands: vec![0, 0],
+                regions: Vec::new(),
+            },
+            V6OpNode {
+                name: String::from("stablehlo.dot_general"),
+                dict_attr_idx: Some(14),
+                prop_idx: Some(4),
+                result_types: vec![1],
+                operands: vec![0, 0],
+                regions: Vec::new(),
+            },
+            V6OpNode {
+                name: String::from("stablehlo.convolution"),
+                dict_attr_idx: None,
+                prop_idx: Some(5),
+                result_types: vec![1],
+                operands: vec![0, 0],
+                regions: Vec::new(),
+            },
+            V6OpNode {
+                name: String::from("stablehlo.convolution"),
+                dict_attr_idx: None,
+                prop_idx: Some(6),
+                result_types: vec![1],
+                operands: vec![0, 0],
+                regions: Vec::new(),
+            },
+        ];
+        let mut ssa = vec![String::from("%arg0")];
+        let mut tmp = 0_usize;
+        let mut out = String::new();
+        emit_v6_ops(&ops, &tables, &mut ssa, &mut tmp, 2, &mut out);
+        assert!(out.contains("precision = [HIGH, HIGH]"));
+        assert!(out.contains("precision = [HIGHEST, HIGHEST]"));
+        assert!(out.contains(
+            "precision_config = [#stablehlo<precision HIGH>, #stablehlo<precision HIGH>]"
+        ));
+        assert!(out.contains(
+            "precision_config = [#stablehlo<precision HIGHEST>, #stablehlo<precision HIGHEST>]"
+        ));
     }
 }

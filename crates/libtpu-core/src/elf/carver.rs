@@ -1310,6 +1310,561 @@ pub fn synthesize_protodesc_cold_293_section_bytes() -> Vec<u8> {
     section
 }
 
+/// Hardware interaction event category captured by the `LD_PRELOAD` MMIO/`ioctl` tracer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum MmioTraceRecordKind {
+    /// Opening `/dev/accel<N>` (`value_or_size` carries `reset_on_open` `0` or `1`).
+    Open,
+    /// Advisory lock / descriptor control `fcntl` call on `/dev/accel<N>`.
+    Fcntl,
+    /// Kernel BAR aperture `mmap` (`offset_or_cmd == 0x0` for BAR0, `0x1000_0000` for BAR2).
+    Mmap,
+    /// Gasket (`0xDC`) or VFIO (`0x3B`) `ioctl` command.
+    Ioctl,
+    /// 64-bit BAR0 or BAR2 MMIO register read.
+    MmioRead,
+    /// 64-bit BAR0 or BAR2 MMIO register write.
+    MmioWrite,
+}
+
+impl MmioTraceRecordKind {
+    /// Parses a JSON trace `"kind"` string into [`MmioTraceRecordKind`].
+    ///
+    /// # Arguments
+    ///
+    /// * `raw` - Event kind token (`"open"`, `"fcntl"`, `"mmap"`, `"ioctl"`, `"mmio_read"`, `"mmio_write"`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LibTpuError::InvalidArgument`] if `raw` is not a recognized trace kind.
+    pub fn parse_str(raw: &str) -> LibTpuResult<Self> {
+        match raw {
+            "open" => Ok(Self::Open),
+            "fcntl" => Ok(Self::Fcntl),
+            "mmap" => Ok(Self::Mmap),
+            "ioctl" => Ok(Self::Ioctl),
+            "mmio_read" => Ok(Self::MmioRead),
+            "mmio_write" => Ok(Self::MmioWrite),
+            _ => Err(LibTpuError::InvalidArgument {
+                parameter: "mmio_trace.kind",
+                reason: format!("unrecognized MMIO trace kind '{raw}'"),
+            }),
+        }
+    }
+}
+
+/// Single parsed hardware interaction record from an `LD_PRELOAD` JSON/JSONL trace (`MmioTraceRecord`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MmioTraceRecord {
+    /// Monotonic chronological event sequence number (`>= 1`).
+    pub seq: u64,
+    /// Event category (`open`, `fcntl`, `mmap`, `ioctl`, `mmio_read`, `mmio_write`).
+    pub kind: MmioTraceRecordKind,
+    /// Kernel file descriptor (for syscall events) or BAR index (`0` or `2` for MMIO events).
+    pub fd_or_bar: i32,
+    /// `mmap` offset, `ioctl` command number, or BAR byte offset.
+    pub offset_or_cmd: u64,
+    /// Observed 64-bit register value, `mmap` byte size, or `reset_on_open` flag.
+    pub value_or_size: u64,
+}
+
+/// Polling convergence predicate extracted from coalesced MMIO status reads (`CsrPollPredicate`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum CsrPollPredicate {
+    /// Single non-polled read, write, or syscall transition.
+    None,
+    /// Repeat-polled status CSR until `(value & mask) == mask` (`mask != 0`).
+    AllBitsSet,
+    /// Repeat-polled status CSR until `value == expected_value` (e.g., reset clear to `0`).
+    Equals,
+}
+
+/// Symbolized hardware state transition cross-referenced against `csr_register_map.json` (`SymbolizedCsrTransition`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SymbolizedCsrTransition {
+    /// Zero-based stage ordinal in the coalesced state-transition sequence.
+    pub stage_index: usize,
+    /// Target Cloud TPU hardware generation (`V2..=V7x`).
+    pub generation: crate::types::TpuGeneration,
+    /// BAR aperture index (`0` = BAR0, `2` = BAR2, `-1` = kernel syscall/`ioctl`).
+    pub bar_index: i8,
+    /// Physical BAR MMIO byte offset or `ioctl` command code.
+    pub byte_offset: u64,
+    /// Resolved hierarchical CSR name (`csr_register_map.json`), HIB/PLL symbol, or `GASKET_IOCTL_*` name.
+    pub register_name: String,
+    /// Underlying interaction category.
+    pub access_kind: MmioTraceRecordKind,
+    /// Whether consecutive `mmio_read` samples were coalesced into a bounded poll transition.
+    pub is_poll: bool,
+    /// Bitmask of significant bits tested or written during this transition.
+    pub mask: u64,
+    /// Expected terminal value (for reads/polls) or programmed value (for writes).
+    pub expected_value: u64,
+    /// Polling convergence predicate (`None`, `AllBitsSet`, or `Equals`).
+    pub poll_predicate: CsrPollPredicate,
+    /// Estimated microsecond backoff delay across coalesced polling iterations.
+    pub delay_us: u64,
+}
+
+/// Extracts a string or integer value for `"key": ...` inside a flat JSON object body.
+///
+/// # Arguments
+///
+/// * `obj_body` - Slice between `{` and `}` of a flat JSON record.
+/// * `key` - Quoted JSON field name without quotes (e.g., `"seq"`).
+fn extract_flat_json_field<'a>(obj_body: &'a str, key: &str) -> Option<&'a str> {
+    for part in obj_body.split(',') {
+        let (raw_k, raw_v) = part.split_once(':')?;
+        let clean_k = raw_k.trim().trim_matches('"');
+        if clean_k == key {
+            return Some(raw_v.trim().trim_matches('"'));
+        }
+    }
+    None
+}
+
+/// Parses a JSON array (`[...]`) or newline-delimited JSONL trace string into ordered [`MmioTraceRecord`]s.
+///
+/// # Arguments
+///
+/// * `json_text` - Raw JSON array or JSONL text produced by `scripts/differential_oracle.py`.
+///
+/// # Errors
+///
+/// Returns [`LibTpuError::InvalidArgument`] if any object record is missing required fields or has invalid integers.
+pub fn parse_mmio_trace_json_records(json_text: &str) -> LibTpuResult<Vec<MmioTraceRecord>> {
+    let mut records = Vec::new();
+    let mut rest = json_text;
+    while let Some(open_idx) = rest.find('{') {
+        let after_open = rest.get(open_idx + 1..).unwrap_or("");
+        let Some(close_rel) = after_open.find('}') else {
+            return Err(LibTpuError::InvalidArgument {
+                parameter: "mmio_trace_json",
+                reason: String::from("unterminated JSON object in MMIO trace"),
+            });
+        };
+        let body = after_open.get(..close_rel).unwrap_or("");
+        rest = after_open.get(close_rel + 1..).unwrap_or("");
+
+        let seq_str =
+            extract_flat_json_field(body, "seq").ok_or_else(|| LibTpuError::InvalidArgument {
+                parameter: "mmio_trace.seq",
+                reason: String::from("missing 'seq' field in MMIO trace object"),
+            })?;
+        let kind_str =
+            extract_flat_json_field(body, "kind").ok_or_else(|| LibTpuError::InvalidArgument {
+                parameter: "mmio_trace.kind",
+                reason: String::from("missing 'kind' field in MMIO trace object"),
+            })?;
+        let fb_str = extract_flat_json_field(body, "fd_or_bar").ok_or_else(|| {
+            LibTpuError::InvalidArgument {
+                parameter: "mmio_trace.fd_or_bar",
+                reason: String::from("missing 'fd_or_bar' field in MMIO trace object"),
+            }
+        })?;
+        let off_str = extract_flat_json_field(body, "offset_or_cmd").ok_or_else(|| {
+            LibTpuError::InvalidArgument {
+                parameter: "mmio_trace.offset_or_cmd",
+                reason: String::from("missing 'offset_or_cmd' field in MMIO trace object"),
+            }
+        })?;
+        let val_str = extract_flat_json_field(body, "value_or_size").ok_or_else(|| {
+            LibTpuError::InvalidArgument {
+                parameter: "mmio_trace.value_or_size",
+                reason: String::from("missing 'value_or_size' field in MMIO trace object"),
+            }
+        })?;
+
+        let seq = seq_str
+            .parse::<u64>()
+            .map_err(|_| LibTpuError::InvalidArgument {
+                parameter: "mmio_trace.seq",
+                reason: format!("invalid integer seq '{seq_str}'"),
+            })?;
+        let kind = MmioTraceRecordKind::parse_str(kind_str)?;
+        let fd_or_bar = fb_str
+            .parse::<i32>()
+            .map_err(|_| LibTpuError::InvalidArgument {
+                parameter: "mmio_trace.fd_or_bar",
+                reason: format!("invalid integer fd_or_bar '{fb_str}'"),
+            })?;
+        let offset_or_cmd = off_str
+            .parse::<u64>()
+            .map_err(|_| LibTpuError::InvalidArgument {
+                parameter: "mmio_trace.offset_or_cmd",
+                reason: format!("invalid integer offset_or_cmd '{off_str}'"),
+            })?;
+        let value_or_size = val_str
+            .parse::<u64>()
+            .map_err(|_| LibTpuError::InvalidArgument {
+                parameter: "mmio_trace.value_or_size",
+                reason: format!("invalid integer value_or_size '{val_str}'"),
+            })?;
+
+        records.push(MmioTraceRecord {
+            seq,
+            kind,
+            fd_or_bar,
+            offset_or_cmd,
+            value_or_size,
+        });
+    }
+    Ok(records)
+}
+
+/// Resolves a `(bar_index, byte_offset)` pair for `generation` against HIB/PLL BAR0 registers and
+/// [`crate::hal::global_csr_register_catalog`] (`csr_register_map.json`).
+///
+/// # Arguments
+///
+/// * `generation` - Target [`crate::types::TpuGeneration`].
+/// * `bar_index` - `PCIe` BAR index (`0` or `2`).
+/// * `byte_offset` - Physical MMIO byte offset within the BAR aperture.
+#[must_use]
+pub fn resolve_csr_symbol_name(
+    generation: crate::types::TpuGeneration,
+    bar_index: u8,
+    byte_offset: u64,
+) -> String {
+    if bar_index == 0 {
+        let hib_sym = match byte_offset {
+            0x0001_0000 => Some("hib.HIB_REVISION_ID"),
+            0x0001_0008 => Some("hib.HIB_INIT_CONTROL"),
+            0x0001_0010 => Some("hib.HIB_DMA_HOST_QUEUE_BASE"),
+            0x0001_0018 => Some("hib.HIB_DMA_HOST_QUEUE_SIZE"),
+            0x0001_0100 => Some("hib_pll.PLL_MULTIPLIER_CONFIG"),
+            0x0001_0108 => Some("hib_pll.PLL_LOCK_STATUS"),
+            0x0001_0110 => Some("hib_pll.CLOCK_ISLAND_POWER_CONTROL"),
+            0x0001_0118 => Some("hib_pll.CLOCK_ISLAND_POWER_STATUS"),
+            0x0001_0120 => Some("hbm_mc.HBM_ECC_SCRUB_CONTROL"),
+            0x0000_9018 => Some("hib.SYNC_FLAG_ZERO_CONTROL"),
+            0xA106_7000 => Some("chip_id.GLOBAL_CHIP_ID"),
+            _ => None,
+        };
+        if let Some(s) = hib_sym {
+            return String::from(s);
+        }
+    }
+    if let Some(found) = crate::hal::global_csr_register_catalog().iter().find(|e| {
+        e.generation == generation && e.bar_index == bar_index && e.byte_offset == byte_offset
+    }) {
+        return String::from(found.full_path);
+    }
+    format!("BAR{bar_index}_UNNAMED_{byte_offset:#010x}")
+}
+
+/// Resolves a Gasket (`0xDC`) `ioctl` command number into its symbolic constant name.
+///
+/// # Arguments
+///
+/// * `cmd` - Raw 64-bit Linux `ioctl` request number.
+#[must_use]
+pub fn resolve_gasket_ioctl_symbol(cmd: u64) -> String {
+    match cmd {
+        crate::hal::GASKET_IOCTL_RESET => String::from("GASKET_IOCTL_RESET"),
+        crate::hal::GASKET_IOCTL_SET_EVENTFD => String::from("GASKET_IOCTL_SET_EVENTFD"),
+        crate::hal::GASKET_IOCTL_CLEAR_EVENTFD => String::from("GASKET_IOCTL_CLEAR_EVENTFD"),
+        crate::hal::GASKET_IOCTL_NUMBER_PAGE_TABLES => {
+            String::from("GASKET_IOCTL_NUMBER_PAGE_TABLES")
+        }
+        crate::hal::GASKET_IOCTL_PAGE_TABLE_SIZE => String::from("GASKET_IOCTL_PAGE_TABLE_SIZE"),
+        crate::hal::GASKET_IOCTL_SIMPLE_PAGE_TABLE_SIZE => {
+            String::from("GASKET_IOCTL_SIMPLE_PAGE_TABLE_SIZE")
+        }
+        crate::hal::GASKET_IOCTL_PARTITION_PAGE_TABLE => {
+            String::from("GASKET_IOCTL_PARTITION_PAGE_TABLE")
+        }
+        crate::hal::GASKET_IOCTL_MAP_BUFFER => String::from("GASKET_IOCTL_MAP_BUFFER"),
+        crate::hal::GASKET_IOCTL_UNMAP_BUFFER => String::from("GASKET_IOCTL_UNMAP_BUFFER"),
+        crate::hal::GASKET_IOCTL_CLEAR_INTERRUPT_COUNTS => {
+            String::from("GASKET_IOCTL_CLEAR_INTERRUPT_COUNTS")
+        }
+        crate::hal::GASKET_IOCTL_REGISTER_INTERRUPT => {
+            String::from("GASKET_IOCTL_REGISTER_INTERRUPT")
+        }
+        crate::hal::GASKET_IOCTL_UNREGISTER_INTERRUPT => {
+            String::from("GASKET_IOCTL_UNREGISTER_INTERRUPT")
+        }
+        crate::hal::GASKET_IOCTL_MAP_DMABUF => String::from("GASKET_IOCTL_MAP_DMABUF"),
+        _ => format!("IOCTL_{cmd:#010x}"),
+    }
+}
+
+/// Cross-references an ordered slice of [`MmioTraceRecord`] events against `csr_register_map.json`
+/// for `generation`, coalescing consecutive MMIO poll loops into [`SymbolizedCsrTransition`] items.
+/// Coalesces a contiguous run of identical BAR MMIO read records into a single
+/// [`SymbolizedCsrTransition`] and returns `(transition, consumed_count)`.
+///
+/// # Arguments
+///
+/// * `generation` - Target [`crate::types::TpuGeneration`].
+/// * `rec` - Starting `MmioRead` trace record at `records[idx]`.
+/// * `records` - Full [`MmioTraceRecord`] slice.
+/// * `idx` - Starting index of the `MmioRead` record.
+/// * `stage_index` - Monotonic transition stage index.
+fn symbolize_coalesced_mmio_read(
+    generation: crate::types::TpuGeneration,
+    rec: MmioTraceRecord,
+    records: &[MmioTraceRecord],
+    idx: usize,
+    stage_index: usize,
+) -> (SymbolizedCsrTransition, usize) {
+    let unsigned_bar = u8::try_from(rec.fd_or_bar).unwrap_or(0);
+    let signed_bar = i8::try_from(rec.fd_or_bar).unwrap_or(0);
+    let mut repeats = 1_usize;
+    let mut final_val = rec.value_or_size;
+    while let Some(&next_rec) = records.get(idx + repeats) {
+        if next_rec.kind == MmioTraceRecordKind::MmioRead
+            && next_rec.fd_or_bar == rec.fd_or_bar
+            && next_rec.offset_or_cmd == rec.offset_or_cmd
+        {
+            final_val = next_rec.value_or_size;
+            repeats += 1;
+        } else {
+            break;
+        }
+    }
+    let is_poll = repeats > 1;
+    let poll_predicate = if is_poll && final_val != 0 {
+        CsrPollPredicate::AllBitsSet
+    } else if is_poll {
+        CsrPollPredicate::Equals
+    } else {
+        CsrPollPredicate::None
+    };
+    let transition = SymbolizedCsrTransition {
+        stage_index,
+        generation,
+        bar_index: signed_bar,
+        byte_offset: rec.offset_or_cmd,
+        register_name: resolve_csr_symbol_name(generation, unsigned_bar, rec.offset_or_cmd),
+        access_kind: MmioTraceRecordKind::MmioRead,
+        is_poll,
+        mask: if final_val != 0 { final_val } else { u64::MAX },
+        expected_value: final_val,
+        poll_predicate,
+        delay_us: ((repeats - 1) as u64).saturating_mul(10),
+    };
+    (transition, repeats)
+}
+
+/// Converts a chronological [`MmioTraceRecord`] slice into symbolized [`SymbolizedCsrTransition`]s,
+/// coalescing repeated reads of the same BAR/offset into polling state transitions.
+///
+/// # Arguments
+///
+/// * `generation` - Target [`crate::types::TpuGeneration`].
+/// * `records` - Chronological slice of parsed [`MmioTraceRecord`] events.
+#[must_use]
+pub fn symbolize_mmio_trace_for_generation(
+    generation: crate::types::TpuGeneration,
+    records: &[MmioTraceRecord],
+) -> Vec<SymbolizedCsrTransition> {
+    let mut out = Vec::new();
+    let mut idx = 0_usize;
+    while let Some(&rec) = records.get(idx) {
+        let stage_index = out.len();
+        match rec.kind {
+            MmioTraceRecordKind::MmioRead => {
+                let (transition, repeats) =
+                    symbolize_coalesced_mmio_read(generation, rec, records, idx, stage_index);
+                out.push(transition);
+                idx += repeats;
+                continue;
+            }
+            MmioTraceRecordKind::MmioWrite => {
+                let unsigned_bar = u8::try_from(rec.fd_or_bar).unwrap_or(0);
+                let signed_bar = i8::try_from(rec.fd_or_bar).unwrap_or(0);
+                out.push(SymbolizedCsrTransition {
+                    stage_index,
+                    generation,
+                    bar_index: signed_bar,
+                    byte_offset: rec.offset_or_cmd,
+                    register_name: resolve_csr_symbol_name(
+                        generation,
+                        unsigned_bar,
+                        rec.offset_or_cmd,
+                    ),
+                    access_kind: MmioTraceRecordKind::MmioWrite,
+                    is_poll: false,
+                    mask: u64::MAX,
+                    expected_value: rec.value_or_size,
+                    poll_predicate: CsrPollPredicate::None,
+                    delay_us: 0,
+                });
+            }
+            MmioTraceRecordKind::Ioctl => {
+                out.push(SymbolizedCsrTransition {
+                    stage_index,
+                    generation,
+                    bar_index: -1,
+                    byte_offset: rec.offset_or_cmd,
+                    register_name: resolve_gasket_ioctl_symbol(rec.offset_or_cmd),
+                    access_kind: MmioTraceRecordKind::Ioctl,
+                    is_poll: false,
+                    mask: 0,
+                    expected_value: rec.value_or_size,
+                    poll_predicate: CsrPollPredicate::None,
+                    delay_us: 0,
+                });
+            }
+            MmioTraceRecordKind::Mmap => {
+                let aperture_name = if rec.offset_or_cmd == 0 {
+                    String::from("BAR0_APERTURE")
+                } else if rec.offset_or_cmd == 0x1000_0000 {
+                    String::from("BAR2_APERTURE")
+                } else {
+                    format!("MMAP_{:#x}", rec.offset_or_cmd)
+                };
+                out.push(SymbolizedCsrTransition {
+                    stage_index,
+                    generation,
+                    bar_index: -1,
+                    byte_offset: rec.offset_or_cmd,
+                    register_name: aperture_name,
+                    access_kind: MmioTraceRecordKind::Mmap,
+                    is_poll: false,
+                    mask: 0,
+                    expected_value: rec.value_or_size,
+                    poll_predicate: CsrPollPredicate::None,
+                    delay_us: 0,
+                });
+            }
+            MmioTraceRecordKind::Open | MmioTraceRecordKind::Fcntl => {
+                let sys_name = if rec.kind == MmioTraceRecordKind::Open {
+                    "SYS_OPEN"
+                } else {
+                    "SYS_FCNTL"
+                };
+                out.push(SymbolizedCsrTransition {
+                    stage_index,
+                    generation,
+                    bar_index: -1,
+                    byte_offset: rec.offset_or_cmd,
+                    register_name: String::from(sys_name),
+                    access_kind: rec.kind,
+                    is_poll: false,
+                    mask: 0,
+                    expected_value: rec.value_or_size,
+                    poll_predicate: CsrPollPredicate::None,
+                    delay_us: 0,
+                });
+            }
+        }
+        idx += 1;
+    }
+    out
+}
+
+/// Validates that a symbolized bare-metal bring-up trace obeys all HIB/PLL/`PXC_CSRS` invariants.
+///
+/// Specifically verifies BAR0 revision and PLL/clock-island lock before any BAR2 `PXC_CSRS` access,
+/// Gasket page-table partitioning, and final `TensorCore` `RUN_STATUS == 1` readiness.
+///
+/// # Arguments
+///
+/// * `generation` - Target [`crate::types::TpuGeneration`].
+/// * `transitions` - Slice of [`SymbolizedCsrTransition`] items produced by [`symbolize_mmio_trace_for_generation`].
+///
+/// # Errors
+///
+/// Returns [`LibTpuError::HibSequencerHandshakeFailed`] if any required stage is missing, out of
+/// order, touches BAR2 prior to clock-island ungating, or fails to settle required PLL/island bits.
+pub fn validate_golden_bringup_transitions_for_generation(
+    generation: crate::types::TpuGeneration,
+    transitions: &[SymbolizedCsrTransition],
+) -> LibTpuResult<()> {
+    let required_ordered = [
+        "SYS_OPEN",
+        "BAR0_APERTURE",
+        "BAR2_APERTURE",
+        "hib.HIB_REVISION_ID",
+        "GASKET_IOCTL_NUMBER_PAGE_TABLES",
+        "GASKET_IOCTL_PAGE_TABLE_SIZE",
+        "GASKET_IOCTL_PARTITION_PAGE_TABLE",
+        "hib_pll.PLL_LOCK_STATUS",
+        "hib_pll.CLOCK_ISLAND_POWER_STATUS",
+    ];
+    let mut cursor = 0_usize;
+    for &req in &required_ordered {
+        let rel = transitions
+            .get(cursor..)
+            .and_then(|tail| tail.iter().position(|t| t.register_name == req));
+        let Some(offset) = rel else {
+            return Err(LibTpuError::HibSequencerHandshakeFailed {
+                device_id: 0,
+                generation: generation.short_name(),
+                hib_status_csr: 0,
+                pll_lock_csr: 0,
+                reason: format!("missing ordered bring-up stage '{req}'"),
+            });
+        };
+        cursor = cursor + offset + 1;
+    }
+
+    let island_stage = transitions
+        .iter()
+        .position(|t| t.register_name == "hib_pll.CLOCK_ISLAND_POWER_STATUS")
+        .unwrap_or(0);
+    if let Some(early_bar2) = transitions.iter().position(|t| t.bar_index == 2)
+        && early_bar2 < island_stage
+    {
+        return Err(LibTpuError::HibSequencerHandshakeFailed {
+            device_id: 0,
+            generation: generation.short_name(),
+            hib_status_csr: early_bar2 as u64,
+            pll_lock_csr: island_stage as u64,
+            reason: format!(
+                "BAR2 accessed at stage {early_bar2} before clock-island ungate ({island_stage})"
+            ),
+        });
+    }
+
+    let req_pll = crate::hal::PllLockStatusFlags::required_for_generation(generation).bits();
+    let req_islands = crate::hal::ClockIslandPowerFlags::required_for_generation(generation).bits();
+    let pll_ok = transitions.iter().any(|t| {
+        t.register_name == "hib_pll.PLL_LOCK_STATUS"
+            && t.poll_predicate == CsrPollPredicate::AllBitsSet
+            && (t.expected_value & req_pll) == req_pll
+    });
+    if !pll_ok {
+        return Err(LibTpuError::HibSequencerHandshakeFailed {
+            device_id: 0,
+            generation: generation.short_name(),
+            hib_status_csr: 0,
+            pll_lock_csr: req_pll,
+            reason: format!("PLL lock poll did not converge to required mask {req_pll:#x}"),
+        });
+    }
+    let island_ok = transitions.iter().any(|t| {
+        t.register_name == "hib_pll.CLOCK_ISLAND_POWER_STATUS"
+            && t.poll_predicate == CsrPollPredicate::AllBitsSet
+            && (t.expected_value & req_islands) == req_islands
+    });
+    if !island_ok {
+        return Err(LibTpuError::HibSequencerHandshakeFailed {
+            device_id: 0,
+            generation: generation.short_name(),
+            hib_status_csr: req_islands,
+            pll_lock_csr: req_pll,
+            reason: format!("clock-island poll did not converge to required mask {req_islands:#x}"),
+        });
+    }
+    let run_status_ok = transitions
+        .iter()
+        .any(|t| t.register_name.contains("RUN_STATUS") && t.expected_value == 1);
+    if !run_status_ok {
+        return Err(LibTpuError::HibSequencerHandshakeFailed {
+            device_id: 0,
+            generation: generation.short_name(),
+            hib_status_csr: req_islands,
+            pll_lock_csr: req_pll,
+            reason: String::from("missing final TensorCore RUN_STATUS == 1 readiness transition"),
+        });
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 #[allow(clippy::indexing_slicing, clippy::too_many_lines)]
 #[cfg_attr(coverage_nightly, coverage(off))]
@@ -2090,6 +2645,301 @@ mod tests {
                 syntax: "proto3",
             }])
             .is_err()
+        );
+    }
+
+    #[test]
+    fn test_mmio_trace_parser_symbolizer_and_golden_bringup_fixtures() {
+        use crate::types::TpuGeneration;
+
+        let golden_fixtures = [
+            (
+                TpuGeneration::V4,
+                include_str!(
+                    "../../../../docs/reverse_engineering/golden_mmio_traces/v4_golden_bringup.json"
+                ),
+            ),
+            (
+                TpuGeneration::V5e,
+                include_str!(
+                    "../../../../docs/reverse_engineering/golden_mmio_traces/v5e_golden_bringup.json"
+                ),
+            ),
+            (
+                TpuGeneration::V5p,
+                include_str!(
+                    "../../../../docs/reverse_engineering/golden_mmio_traces/v5p_golden_bringup.json"
+                ),
+            ),
+            (
+                TpuGeneration::V6e,
+                include_str!(
+                    "../../../../docs/reverse_engineering/golden_mmio_traces/v6e_golden_bringup.json"
+                ),
+            ),
+            (
+                TpuGeneration::V7x,
+                include_str!(
+                    "../../../../docs/reverse_engineering/golden_mmio_traces/v7x_golden_bringup.json"
+                ),
+            ),
+        ];
+
+        for (generation, raw_json) in golden_fixtures {
+            let parsed = parse_mmio_trace_json_records(raw_json);
+            assert!(parsed.is_ok());
+            let records = parsed.unwrap_or_default();
+            assert_ne!(records.len(), 0);
+            assert_eq!(records[0].clone(), records[0]);
+            assert_ne!(format!("{:?}", records[0]), "");
+            assert_eq!(records[0].kind.clone(), records[0].kind);
+
+            let transitions = symbolize_mmio_trace_for_generation(generation, &records);
+            assert_ne!(transitions.len(), 0);
+            assert_eq!(transitions[0].clone(), transitions[0]);
+            assert_ne!(format!("{:?}", transitions[0]), "");
+            assert_eq!(
+                transitions[0].poll_predicate.clone(),
+                transitions[0].poll_predicate
+            );
+            assert_ne!(format!("{:?}", transitions[0].poll_predicate), "");
+            assert!(
+                validate_golden_bringup_transitions_for_generation(generation, &transitions)
+                    .is_ok()
+            );
+        }
+
+        // Cover all GASKET_IOCTL_* arms + fallback
+        for cmd in [
+            crate::hal::GASKET_IOCTL_RESET,
+            crate::hal::GASKET_IOCTL_SET_EVENTFD,
+            crate::hal::GASKET_IOCTL_CLEAR_EVENTFD,
+            crate::hal::GASKET_IOCTL_NUMBER_PAGE_TABLES,
+            crate::hal::GASKET_IOCTL_PAGE_TABLE_SIZE,
+            crate::hal::GASKET_IOCTL_SIMPLE_PAGE_TABLE_SIZE,
+            crate::hal::GASKET_IOCTL_PARTITION_PAGE_TABLE,
+            crate::hal::GASKET_IOCTL_MAP_BUFFER,
+            crate::hal::GASKET_IOCTL_UNMAP_BUFFER,
+            crate::hal::GASKET_IOCTL_CLEAR_INTERRUPT_COUNTS,
+            crate::hal::GASKET_IOCTL_REGISTER_INTERRUPT,
+            crate::hal::GASKET_IOCTL_UNREGISTER_INTERRUPT,
+            crate::hal::GASKET_IOCTL_MAP_DMABUF,
+            0xDEAD_BEEF,
+        ] {
+            assert_ne!(resolve_gasket_ioctl_symbol(cmd), "");
+        }
+
+        // Cover all HIB BAR0 offsets + unnamed fallback
+        for off in [
+            0x0001_0000,
+            0x0001_0008,
+            0x0001_0010,
+            0x0001_0018,
+            0x0001_0100,
+            0x0001_0108,
+            0x0001_0110,
+            0x0001_0118,
+            0x0001_0120,
+            0x0000_9018,
+            0xA106_7000,
+            0x0BAD_CAFE,
+        ] {
+            assert_ne!(resolve_csr_symbol_name(TpuGeneration::V4, 0, off), "");
+        }
+        assert!(
+            resolve_csr_symbol_name(TpuGeneration::V4, 2, 0x0BAD_CAFE).starts_with("BAR2_UNNAMED_")
+        );
+
+        // Cover zero-converging `Equals` poll, differing bar/offset reads, and custom mmap offset
+        let edge_records = [
+            MmioTraceRecord {
+                seq: 1,
+                kind: MmioTraceRecordKind::MmioRead,
+                fd_or_bar: 0,
+                offset_or_cmd: 0x0001_0008,
+                value_or_size: 1,
+            },
+            MmioTraceRecord {
+                seq: 2,
+                kind: MmioTraceRecordKind::MmioRead,
+                fd_or_bar: 0,
+                offset_or_cmd: 0x0001_0008,
+                value_or_size: 0,
+            },
+            MmioTraceRecord {
+                seq: 3,
+                kind: MmioTraceRecordKind::MmioRead,
+                fd_or_bar: 0,
+                offset_or_cmd: 0x0001_0010,
+                value_or_size: 4,
+            },
+            MmioTraceRecord {
+                seq: 4,
+                kind: MmioTraceRecordKind::MmioRead,
+                fd_or_bar: 2,
+                offset_or_cmd: 0x0001_0010,
+                value_or_size: 4,
+            },
+            MmioTraceRecord {
+                seq: 5,
+                kind: MmioTraceRecordKind::Mmap,
+                fd_or_bar: 3,
+                offset_or_cmd: 0x2000_0000,
+                value_or_size: 4096,
+            },
+        ];
+        let edge_tr = symbolize_mmio_trace_for_generation(TpuGeneration::V4, &edge_records);
+        assert_eq!(edge_tr[0].poll_predicate, CsrPollPredicate::Equals);
+        assert_eq!(edge_tr[0].mask, u64::MAX);
+        assert_eq!(edge_tr[1].poll_predicate, CsrPollPredicate::None);
+        assert_eq!(edge_tr[3].register_name, "MMAP_0x20000000");
+
+        // Cover all parser error branches
+        assert!(parse_mmio_trace_json_records("{\"seq\": 1").is_err());
+        assert!(parse_mmio_trace_json_records("{\"bad_no_colon\"}").is_err());
+        assert!(parse_mmio_trace_json_records("{\"other\": 1}").is_err());
+        assert!(parse_mmio_trace_json_records("{\"seq\": 1}").is_err());
+        assert!(parse_mmio_trace_json_records("{\"seq\": 1, \"kind\": \"open\"}").is_err());
+        assert!(
+            parse_mmio_trace_json_records("{\"seq\": 1, \"kind\": \"open\", \"fd_or_bar\": 3}")
+                .is_err()
+        );
+        assert!(
+            parse_mmio_trace_json_records(
+                "{\"seq\": 1, \"kind\": \"open\", \"fd_or_bar\": 3, \"offset_or_cmd\": 0}"
+            )
+            .is_err()
+        );
+        assert!(
+            parse_mmio_trace_json_records(
+                "{\"seq\": \"x\", \"kind\": \"open\", \"fd_or_bar\": 3, \"offset_or_cmd\": 0, \"value_or_size\": 0}"
+            )
+            .is_err()
+        );
+        assert!(
+            parse_mmio_trace_json_records(
+                "{\"seq\": 1, \"kind\": \"unknown\", \"fd_or_bar\": 3, \"offset_or_cmd\": 0, \"value_or_size\": 0}"
+            )
+            .is_err()
+        );
+        assert!(
+            parse_mmio_trace_json_records(
+                "{\"seq\": 1, \"kind\": \"open\", \"fd_or_bar\": \"x\", \"offset_or_cmd\": 0, \"value_or_size\": 0}"
+            )
+            .is_err()
+        );
+        assert!(
+            parse_mmio_trace_json_records(
+                "{\"seq\": 1, \"kind\": \"open\", \"fd_or_bar\": 3, \"offset_or_cmd\": \"x\", \"value_or_size\": 0}"
+            )
+            .is_err()
+        );
+        assert!(
+            parse_mmio_trace_json_records(
+                "{\"seq\": 1, \"kind\": \"open\", \"fd_or_bar\": 3, \"offset_or_cmd\": 0, \"value_or_size\": \"x\"}"
+            )
+            .is_err()
+        );
+
+        // Cover all validator error branches
+        assert!(
+            validate_golden_bringup_transitions_for_generation(TpuGeneration::V4, &edge_tr)
+                .is_err()
+        );
+        let v4_ok = symbolize_mmio_trace_for_generation(
+            TpuGeneration::V4,
+            &parse_mmio_trace_json_records(golden_fixtures[0].1).unwrap_or_default(),
+        );
+        let mut early_bar2 = vec![SymbolizedCsrTransition {
+            stage_index: 0,
+            generation: TpuGeneration::V4,
+            bar_index: 2,
+            byte_offset: 0x0403_A000,
+            register_name: String::from("pxc_tc_0_tcs_core_state.CORE_RESET"),
+            access_kind: MmioTraceRecordKind::MmioWrite,
+            is_poll: false,
+            mask: u64::MAX,
+            expected_value: 0,
+            poll_predicate: CsrPollPredicate::None,
+            delay_us: 0,
+        }];
+        early_bar2.extend(v4_ok.clone());
+        assert!(
+            validate_golden_bringup_transitions_for_generation(TpuGeneration::V4, &early_bar2)
+                .is_err()
+        );
+
+        let mut bad_pll = v4_ok.clone();
+        for t in &mut bad_pll {
+            if t.register_name == "hib_pll.PLL_LOCK_STATUS" {
+                t.expected_value = 1;
+            }
+        }
+        assert!(
+            validate_golden_bringup_transitions_for_generation(TpuGeneration::V4, &bad_pll)
+                .is_err()
+        );
+
+        let mut bad_pll_pred = v4_ok.clone();
+        for t in &mut bad_pll_pred {
+            if t.register_name == "hib_pll.PLL_LOCK_STATUS" {
+                t.poll_predicate = CsrPollPredicate::None;
+            }
+        }
+        assert!(
+            validate_golden_bringup_transitions_for_generation(TpuGeneration::V4, &bad_pll_pred)
+                .is_err()
+        );
+
+        let mut bad_island = v4_ok.clone();
+        for t in &mut bad_island {
+            if t.register_name == "hib_pll.CLOCK_ISLAND_POWER_STATUS" {
+                t.expected_value = 1;
+            }
+        }
+        assert!(
+            validate_golden_bringup_transitions_for_generation(TpuGeneration::V4, &bad_island)
+                .is_err()
+        );
+
+        let mut bad_island_pred = v4_ok.clone();
+        for t in &mut bad_island_pred {
+            if t.register_name == "hib_pll.CLOCK_ISLAND_POWER_STATUS" {
+                t.poll_predicate = CsrPollPredicate::None;
+            }
+        }
+        assert!(
+            validate_golden_bringup_transitions_for_generation(TpuGeneration::V4, &bad_island_pred)
+                .is_err()
+        );
+
+        let mut bad_run_val = v4_ok.clone();
+        for t in &mut bad_run_val {
+            if t.register_name.contains("RUN_STATUS") {
+                t.expected_value = 0;
+            }
+        }
+        assert!(
+            validate_golden_bringup_transitions_for_generation(TpuGeneration::V4, &bad_run_val)
+                .is_err()
+        );
+
+        let mut no_bar2 = v4_ok.clone();
+        for t in &mut no_bar2 {
+            if t.bar_index == 2 {
+                t.bar_index = 0;
+            }
+        }
+        assert!(
+            validate_golden_bringup_transitions_for_generation(TpuGeneration::V4, &no_bar2).is_ok()
+        );
+
+        let no_run: Vec<SymbolizedCsrTransition> = v4_ok
+            .into_iter()
+            .filter(|t| !t.register_name.contains("RUN_STATUS"))
+            .collect();
+        assert!(
+            validate_golden_bringup_transitions_for_generation(TpuGeneration::V4, &no_run).is_err()
         );
     }
 }

@@ -563,6 +563,15 @@ pub type RealLinuxSyscalls = PosixKernelDriverBackend;
 pub trait KernelDriverOps: SyscallProvider {}
 impl<T: SyscallProvider + ?Sized> KernelDriverOps for T {}
 
+/// POSIX / ISO-C `EPERM` (`Operation not permitted`) errno constant (`1`).
+pub const POSIX_ERRNO_EPERM: i32 = 1;
+
+/// POSIX / ISO-C `EACCES` (`Permission denied`) errno constant (`13`).
+pub const POSIX_ERRNO_EACCES: i32 = 13;
+
+/// POSIX / ISO-C `EINVAL` (`Invalid argument`) errno constant (`22`).
+pub const POSIX_ERRNO_EINVAL: i32 = 22;
+
 /// Generic VFS `FIOCLEX` `ioctl` command (`0x20006601` on macOS, `0x5451` on Linux).
 #[cfg(target_os = "macos")]
 pub const POSIX_FIOCLEX_IOCTL: u64 = 0x2000_6601;
@@ -1108,7 +1117,7 @@ impl PosixKernelDriverBackend {
     /// # Errors
     ///
     /// Returns [`LibTpuError::HardwareIoError`] if both `PROT_READ | PROT_WRITE` and `PROT_READ` fail.
-    pub(crate) fn resolve_bar_mmap_attempt(
+    pub fn resolve_bar_mmap_attempt(
         fd: i32,
         rw_res: Result<usize, (i32, String)>,
         ro_fallback: Option<usize>,
@@ -1117,7 +1126,7 @@ impl PosixKernelDriverBackend {
             Ok(addr) => Ok((addr, true)),
             Err((errno, message)) => {
                 if fd >= 0
-                    && (errno == libc::EPERM || errno == libc::EACCES)
+                    && (errno == POSIX_ERRNO_EPERM || errno == POSIX_ERRNO_EACCES)
                     && let Some(ro_addr) = ro_fallback
                 {
                     return Ok((ro_addr, false));

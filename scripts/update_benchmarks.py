@@ -49,6 +49,21 @@ WARM_GEMM_LINE_RE = re.compile(
     r"\s+\(budget=(?P<budget>[0-9.]+)ms\)\s+samples=\[(?P<samples>[0-9.]+(?:,\s*[0-9.]+)*)\]$"
 )
 
+LOCAL_MICROBENCH_WARM_BUDGETS_MS: dict[str, float] = {
+    "elem_fma_4096_f32": 0.025,
+    "reduce_sum_1024x1024_f32": 0.50,
+}
+
+MAX_LINUX_ABI3_WHEEL_BYTES: int = int(22.0 * 1024 * 1024)
+MAX_STRIPPED_SHARED_LIB_BYTES: int = int(28.0 * 1024 * 1024)
+MAX_ACCEL_BAR_VMAS_PER_CHIP: int = 2
+MIN_AOT_CORPUS_CASES: int = 64
+MAX_LOCAL_COLD_COMPILE_MEDIAN_MS: float = 1.5
+
+BYTE_COUNT_RE = re.compile(r"\((?P<bytes>[0-9,]+)\s*B")
+CHIP_COUNT_RE = re.compile(r"\((?P<chips>\d+)x\s+TPU")
+CORPUS_PASS_RE = re.compile(r"(?P<passed>\d+)\s*/\s*(?P<total>\d+)\s+corpus")
+
 
 class BenchmarkUpdateError(RuntimeError):
     """Raised when `BENCHMARKS.md` markers, JSON manifests, or rerun inputs are invalid."""
@@ -64,7 +79,16 @@ class ArtifactFootprintRow(TypedDict):
     winner: str
 
 
-class WorkloadComparisonEntry(TypedDict):
+class _WorkloadWarmTimings(TypedDict, total=False):
+    """Optional cold-compile vs. warm steady-state median latency fields in milliseconds."""
+
+    og_cold_ms: float
+    rs_cold_ms: float
+    og_warm_median_ms: float
+    rs_warm_median_ms: float
+
+
+class WorkloadComparisonEntry(_WorkloadWarmTimings):
     """Single Cloud TPU JAX workload timing comparing official `libtpu.so` vs `libtpu-rs`."""
 
     name: str
@@ -639,16 +663,25 @@ def ingest_cloud_tpu_diff_report(
 
     comparisons: list[WorkloadComparisonEntry] = []
     for item in raw_comparisons:
-        comparisons.append(
-            {
-                "name": str(item["name"]),
-                "category": str(item["category"]),
-                "status": str(item["status"]),
-                "og_duration_ms": round(float(item["og_duration_ms"]), 3),
-                "rs_duration_ms": round(float(item["rs_duration_ms"]), 3),
-                "max_abs_diff": float(item["max_abs_diff"]),
-            }
-        )
+        entry: WorkloadComparisonEntry = {
+            "name": str(item["name"]),
+            "category": str(item["category"]),
+            "status": str(item["status"]),
+            "og_duration_ms": round(float(item["og_duration_ms"]), 3),
+            "rs_duration_ms": round(float(item["rs_duration_ms"]), 3),
+            "max_abs_diff": float(item["max_abs_diff"]),
+        }
+        if (
+            "og_cold_ms" in item
+            and "rs_cold_ms" in item
+            and "og_warm_median_ms" in item
+            and "rs_warm_median_ms" in item
+        ):
+            entry["og_cold_ms"] = round(float(item["og_cold_ms"]), 3)
+            entry["rs_cold_ms"] = round(float(item["rs_cold_ms"]), 3)
+            entry["og_warm_median_ms"] = round(float(item["og_warm_median_ms"]), 3)
+            entry["rs_warm_median_ms"] = round(float(item["rs_warm_median_ms"]), 3)
+        comparisons.append(entry)
 
     warm_entries = list(manifest["cloud_tpu_differential"]["warm_gemm"])
     if warm_log_path is not None:
@@ -945,7 +978,7 @@ def render_microbench_table(manifest: BenchmarkManifest) -> str:
 
 
 def render_workload_table(manifest: BenchmarkManifest) -> str:
-    """Renders the complete 100-workload live Cloud TPU differential Markdown table.
+    """Renders the complete Cloud TPU differential Markdown table (cold-only or cold+warm).
 
     Args:
         manifest: Populated `BenchmarkManifest`.
@@ -953,6 +986,36 @@ def render_workload_table(manifest: BenchmarkManifest) -> str:
     Returns:
         GitHub-Flavored Markdown table covering every workload in `cloud_tpu_differential`.
     """
+    comparisons = manifest["cloud_tpu_differential"]["comparisons"]
+    has_warm = bool(comparisons) and all(
+        "og_warm_median_ms" in c and "rs_warm_median_ms" in c for c in comparisons
+    )
+    if has_warm:
+        warm_lines = [
+            (
+                "| # | Category | Workload | Official Cold (ms) | `libtpu-rs` Cold (ms) "
+                "| Cold Speedup | Official Warm Median (ms) | `libtpu-rs` Warm Median (ms) "
+                "| Warm Speedup | Max `\\|Δ\\|` | Parity |"
+            ),
+            "| ---: | :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | :---: |",
+        ]
+        for idx, comp in enumerate(comparisons, start=1):
+            og_cold = float(comp.get("og_cold_ms", comp["og_duration_ms"]))
+            rs_cold = float(comp.get("rs_cold_ms", comp["rs_duration_ms"]))
+            og_warm = float(comp["og_warm_median_ms"])
+            rs_warm = float(comp["rs_warm_median_ms"])
+            cold_ratio = max(og_cold, 0.001) / max(rs_cold, 0.001)
+            warm_ratio = max(og_warm, 0.001) / max(rs_warm, 0.001)
+            cold_cell = f"**{cold_ratio:.2f}x**" if cold_ratio >= 1.0 else f"{cold_ratio:.2f}x"
+            warm_cell = f"**{warm_ratio:.2f}x**" if warm_ratio >= 1.0 else f"{warm_ratio:.2f}x"
+            warm_lines.append(
+                f"| {idx} | `{comp['category']}` | `{comp['name']}` "
+                f"| {og_cold:.3f} | {rs_cold:.3f} | {cold_cell} "
+                f"| {og_warm:.3f} | {rs_warm:.3f} | {warm_cell} "
+                f"| `{comp['max_abs_diff']:.2e}` | `{comp['status']}` |"
+            )
+        return "\n".join(warm_lines)
+
     lines = [
         (
             "| # | Category | Workload | Official `libtpu.so` (ms) "
@@ -960,7 +1023,7 @@ def render_workload_table(manifest: BenchmarkManifest) -> str:
         ),
         "| ---: | :--- | :--- | ---: | ---: | ---: | ---: | :---: |",
     ]
-    for idx, comp in enumerate(manifest["cloud_tpu_differential"]["comparisons"], start=1):
+    for idx, comp in enumerate(comparisons, start=1):
         ratio = max(comp["og_duration_ms"], 0.001) / max(comp["rs_duration_ms"], 0.001)
         ratio_cell = f"**{ratio:.2f}x**" if ratio >= 1.0 else f"{ratio:.2f}x"
         lines.append(
@@ -987,6 +1050,151 @@ def render_embedded_json_block(manifest: BenchmarkManifest) -> str:
         f"```json\n{serialized}\n```\n\n"
         "</details>"
     )
+
+
+def _find_footprint_display(
+    footprints: Sequence[ArtifactFootprintRow],
+    metric_keyword: str,
+) -> str:
+    """Looks up `rs_display` for the first `ArtifactFootprintRow` matching `metric_keyword`.
+
+    Args:
+        footprints: Sequence of `ArtifactFootprintRow` records from `manifest`.
+        metric_keyword: Substring identifying the target row's `metric` column.
+
+    Returns:
+        The matching row's `rs_display` value.
+
+    Raises:
+        BenchmarkUpdateError: If no row in `footprints` contains `metric_keyword`.
+    """
+    for row in footprints:
+        if metric_keyword in row["metric"]:
+            return row["rs_display"]
+    raise BenchmarkUpdateError(f"Missing '{metric_keyword}' row in artifact_footprints")
+
+
+def _parse_footprint_bytes(display: str, label: str) -> int:
+    """Extracts an exact integer byte size `(<bytes> B...)` from an `rs_display` string.
+
+    Args:
+        display: Formatted `rs_display` cell text containing `(<bytes> B`.
+        label: Human-readable artifact description for error diagnostics.
+
+    Returns:
+        Parsed byte size as an `int`.
+
+    Raises:
+        BenchmarkUpdateError: If no `(<bytes> B` token is present in `display`.
+    """
+    match = BYTE_COUNT_RE.search(display)
+    if match is None:
+        raise BenchmarkUpdateError(f"Could not parse byte size for {label} from: {display}")
+    return int(match.group("bytes").replace(",", ""))
+
+
+def verify_all_benchmark_budgets(manifest: BenchmarkManifest) -> None:
+    """Enforces `BENCHMARKS.md` §3 footprint, VMA, AOT portability, and cold-compile budgets.
+
+    Verifies all five regression guards:
+    1. Linux `x86_64` `abi3-py39` wheel size `<= 22.0 MiB` (`23,068,672` B).
+    2. Stripped `libtpu.so` / `libtpu.dylib` shared library size `<= 28.0 MiB` (`29,360,128` B).
+    3. `/dev/accel*` mapped kernel BAR VMAs `<= 2` per chip (`<= 8` on 4-chip `v4-8`).
+    4. AOT `PJRT_Executable_Serialize` offline corpus pass rate `== 100%` (`64 / 64` across
+       `v2`–`v7x`, including `TPU7x` Ironwood).
+    5. Local cold `PJRT_Client_Compile` median latency `<= 1.5 ms` across single-kernel
+       microbenchmarks (plus warm microbenchmark latency budgets).
+
+    Args:
+        manifest: Parsed `BenchmarkManifest` to validate.
+
+    Raises:
+        BenchmarkUpdateError: If any size, VMA, AOT corpus, or latency budget is violated.
+    """
+    footprints = manifest["artifact_footprints"]
+
+    wheel_bytes = _parse_footprint_bytes(
+        _find_footprint_display(footprints, "Python Wheel"),
+        "Linux x86_64 abi3-py39 wheel",
+    )
+    if wheel_bytes > MAX_LINUX_ABI3_WHEEL_BYTES:
+        raise BenchmarkUpdateError(
+            f"Linux x86_64 abi3-py39 wheel size {wheel_bytes:,} B exceeded budget "
+            f"<= {MAX_LINUX_ABI3_WHEEL_BYTES:,} B (22.0 MiB)"
+        )
+
+    stripped_bytes = _parse_footprint_bytes(
+        _find_footprint_display(footprints, "Stripped Runtime"),
+        "stripped shared library",
+    )
+    if stripped_bytes > MAX_STRIPPED_SHARED_LIB_BYTES:
+        raise BenchmarkUpdateError(
+            f"Stripped shared library size {stripped_bytes:,} B exceeded budget "
+            f"<= {MAX_STRIPPED_SHARED_LIB_BYTES:,} B (28.0 MiB)"
+        )
+
+    cloud = manifest["cloud_tpu_differential"]
+    chip_match = CHIP_COUNT_RE.search(cloud["hardware"])
+    chip_count = int(chip_match.group("chips")) if chip_match is not None else 4
+    max_vmas = chip_count * MAX_ACCEL_BAR_VMAS_PER_CHIP
+    rs_vmas = int(cloud["rs_accel_vmas"])
+    if rs_vmas <= 0 or rs_vmas > max_vmas:
+        raise BenchmarkUpdateError(
+            f"Mapped kernel BAR VMAs rs_accel_vmas={rs_vmas} violated budget "
+            f"1..={max_vmas} (<= {MAX_ACCEL_BAR_VMAS_PER_CHIP} per chip across {chip_count} chips)"
+        )
+
+    aot_display = _find_footprint_display(footprints, "Serialized AOT")
+    aot_match = CORPUS_PASS_RE.search(aot_display)
+    if aot_match is None:
+        raise BenchmarkUpdateError(f"Could not parse AOT corpus pass rate from: {aot_display}")
+    aot_passed = int(aot_match.group("passed"))
+    aot_total = int(aot_match.group("total"))
+    if aot_passed != aot_total or aot_total < MIN_AOT_CORPUS_CASES or "v7x" not in aot_display:
+        raise BenchmarkUpdateError(
+            f"AOT PJRT_Executable_Serialize corpus '{aot_display}' failed 100% "
+            f"(>= {MIN_AOT_CORPUS_CASES}/{MIN_AOT_CORPUS_CASES} across v2-v7x) budget"
+        )
+
+    local_rows = manifest["local_microbenchmarks"]["rows"]
+    if not local_rows:
+        raise BenchmarkUpdateError("local_microbenchmarks contains no workload rows")
+    cold_compile_median_ms = float(
+        statistics.median(float(row["compile_ms"]) for row in local_rows)
+    )
+    if cold_compile_median_ms > MAX_LOCAL_COLD_COMPILE_MEDIAN_MS:
+        raise BenchmarkUpdateError(
+            f"Local cold PJRT_Client_Compile median latency {cold_compile_median_ms:.3f} ms "
+            f"exceeded budget <= {MAX_LOCAL_COLD_COMPILE_MEDIAN_MS:.3f} ms"
+        )
+
+    verify_local_microbenchmark_budgets(manifest)
+
+
+def verify_local_microbenchmark_budgets(
+    manifest: BenchmarkManifest,
+    budgets_ms: dict[str, float] | None = None,
+) -> None:
+    """Verifies local microbenchmark `warm_median_ms` latencies stay strictly under budget.
+
+    Args:
+        manifest: Parsed `BenchmarkManifest` containing `local_microbenchmarks`.
+        budgets_ms: Optional `{workload_name: max_warm_median_ms}` override mapping.
+
+    Raises:
+        BenchmarkUpdateError: If any budgeted workload's `warm_median_ms >= budget_ms`.
+    """
+    active_budgets = budgets_ms if budgets_ms is not None else LOCAL_MICROBENCH_WARM_BUDGETS_MS
+    for row in manifest["local_microbenchmarks"]["rows"]:
+        name = row["name"]
+        if name in active_budgets:
+            limit_ms = active_budgets[name]
+            observed_ms = float(row["warm_median_ms"])
+            if observed_ms >= limit_ms:
+                raise BenchmarkUpdateError(
+                    f"Local microbenchmark '{name}' warm_median_ms={observed_ms:.3f} ms "
+                    f"exceeded budget < {limit_ms:.3f} ms"
+                )
 
 
 def update_benchmarks_markdown(markdown_text: str, manifest: BenchmarkManifest) -> str:
@@ -1087,6 +1295,19 @@ def main(
         action="store_true",
         help="Verify BENCHMARKS.md tables match its embedded JSON manifest without writing.",
     )
+    parser.add_argument(
+        "--assert-local-budgets",
+        action="store_true",
+        help="Assert local microbenchmark warm median latencies meet target budgets.",
+    )
+    parser.add_argument(
+        "--assert-budgets",
+        action="store_true",
+        help=(
+            "Assert all BENCHMARKS.md §3 footprint, BAR VMA, AOT v2-v7x corpus, "
+            "cold-compile median (<= 1.5 ms), and local warm latency budgets."
+        ),
+    )
     args = parser.parse_args(list(argv) if argv is not None else None)
 
     md_path = Path(args.benchmarks_md)
@@ -1116,6 +1337,13 @@ def main(
                     client_factory=client_factory,
                 ),
             }
+            if client_factory is None:
+                verify_local_microbenchmark_budgets(manifest)
+
+        if args.assert_budgets:
+            verify_all_benchmark_budgets(manifest)
+        elif args.check or args.assert_local_budgets:
+            verify_local_microbenchmark_budgets(manifest)
 
         rendered_md = update_benchmarks_markdown(original_md, manifest)
     except BenchmarkUpdateError as exc:

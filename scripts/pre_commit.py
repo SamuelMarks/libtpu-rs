@@ -33,6 +33,11 @@ import tokenize
 import xml.etree.ElementTree as ET
 from pathlib import Path
 
+sys.path[0:0] = [
+    str(Path(__file__).resolve().parent.parent),
+    str(Path(__file__).resolve().parent.parent / "python"),
+]
+
 GOOGLE_LIBTPU_EXPORTED_SYMBOLS: tuple[str, ...] = (
     "GetPjrtApi",
     "GetLibtpuSdkApi",
@@ -506,16 +511,52 @@ def verify_workspace_ast_invariants(
         ("handles.rs", "PJRT_Error"),
         ("tpu_driver_types.rs", "LibtpuSdk_Error"),
     }
+    legacy_indexing_slicing_modules = frozenset(
+        {
+            "crates/libtpu-c-api/src/extensions/memory.rs",
+            "crates/libtpu-c-api/src/pjrt_executable_api.rs",
+            "crates/libtpu-core/src/compiler/mlir_bytecode.rs",
+            "crates/libtpu-core/src/compiler/passes.rs",
+            "crates/libtpu-core/src/compiler/vliw.rs",
+            "crates/libtpu-core/src/elf/disassembler.rs",
+            "crates/libtpu-core/src/hal/emulator/core_engine.rs",
+            "crates/libtpu-core/src/hal/emulator/tiled_gemm.rs",
+            "crates/libtpu-core/src/hal/eval.rs",
+            "crates/libtpu-core/src/hal/linux.rs",
+            "crates/libtpu-core/src/hal/phase7_tests.rs",
+            "crates/libtpu-core/src/hal/vm.rs",
+            "crates/libtpu-core/src/pjrt.rs",
+            "crates/libtpu-core/src/proto/descriptor.rs",
+        }
+    )
+    target_arch_cfg_re = re.compile(r"#\[cfg\([^)\n]*\btarget_arch\s*=")
+    indexing_slicing_allow_re = re.compile(r"#!?\[allow\([^)\n]*\bindexing_slicing\b")
     if crates_dir.exists():
         for rs_path in sorted(crates_dir.rglob("*.rs")):
+            rel_rs = rs_path.relative_to(repo_root).as_posix()
             rs_text = rs_path.read_text(encoding="utf-8")
             if not rs_text.lstrip().startswith("//!"):
                 violations.append(f"{rs_path.name}: missing `//!` file doc header")
             if "#[allow(" + "dead_code)]" in rs_text:
                 violations.append(f"{rs_path.name}: forbidden allow(dead_code)")
-            prod_text = rs_text.split("#[cfg(test)]", 1)[0]
+            parts = rs_text.split("#[cfg(test)]", 1)
+            prod_text = parts[0]
+            test_text = parts[1] if len(parts) > 1 else ""
             if "coverage(" + "off)" in prod_text:
                 violations.append(f"{rs_path.name}: forbidden coverage(off) in production code")
+            if rel_rs not in legacy_indexing_slicing_modules and indexing_slicing_allow_re.search(
+                prod_text
+            ):
+                violations.append(
+                    f"{rs_path.name}: unverified allow(clippy::indexing_slicing) in new module"
+                )
+            if target_arch_cfg_re.search(prod_text) and (
+                "ScalarPortable" not in prod_text or "ScalarPortable" not in test_text
+            ):
+                violations.append(
+                    f"{rs_path.name}: target_arch SIMD wrapper missing "
+                    "unit-tested ScalarPortable twin"
+                )
             for err_m in re.finditer(r"\benum\s+([A-Za-z0-9_]*Error)\b", prod_text):
                 if (rs_path.name, err_m.group(1)) != ("error.rs", "LibTpuError"):
                     violations.append(f"{rs_path.name}: secondary error enum '{err_m.group(1)}'")
@@ -557,7 +598,38 @@ def verify_workspace_ast_invariants(
                 ):
                     violations.append(f"{py_path.name}: forbidden pragma no cover")
 
+    scripts_root = repo_root / "scripts"
+    forbidden_push_re = re.compile(r"\bgit" + r"\s+push\b")
+    if scripts_root.exists():
+        for script_file in sorted(scripts_root.rglob("*")):
+            if (
+                script_file.is_file()
+                and script_file.suffix in (".py", ".sh", ".cmd")
+                and forbidden_push_re.search(script_file.read_text(encoding="utf-8"))
+            ):
+                violations.append(f"{script_file.name}: forbidden git remote push invocation")
+
     return violations
+
+
+def hook_benchmarks(repo_root: Path, check_only: bool = False) -> int:
+    """Verifies `BENCHMARKS.md` tables and embedded JSON manifest have zero drift.
+
+    Args:
+        repo_root: Path to the workspace root directory.
+        check_only: Unused flag kept for uniform stage handler signature.
+
+    Returns:
+        Zero when `BENCHMARKS.md` is absent or 100% synchronized, or 1 on drift.
+    """
+    _ = check_only
+    bench_md = repo_root / "BENCHMARKS.md"
+    if not bench_md.is_file():
+        return 0
+    import scripts.update_benchmarks as update_benchmarks
+
+    print("==> [benchmarks] Verifying BENCHMARKS.md table and JSON manifest parity...")
+    return update_benchmarks.main(["--benchmarks-md", str(bench_md), "--check"])
 
 
 def hook_clippy(repo_root: Path, check_only: bool = False) -> int:
@@ -575,6 +647,9 @@ def hook_clippy(repo_root: Path, check_only: bool = False) -> int:
     if inv_errors:
         for err in inv_errors:
             print(f"Invariant violation: {err}", file=sys.stderr)
+        return 1
+
+    if hook_benchmarks(repo_root, check_only=check_only) != 0:
         return 1
 
     py_targets = get_python_targets(repo_root)
@@ -2145,6 +2220,7 @@ def main(argv: list[str] | None = None) -> int:
             "lint",
             "abi",
             "proto-sync",
+            "benchmarks",
             "test",
             "shields",
             "all",
@@ -2188,6 +2264,8 @@ def main(argv: list[str] | None = None) -> int:
             return hook_abi(repo_root, check_only=check_only, json_out=args.json_out)
         if stage == "proto-sync":
             return hook_proto_sync(repo_root, check_only=check_only)
+        if stage == "benchmarks":
+            return hook_benchmarks(repo_root, check_only=check_only)
         if stage == "test":
             return hook_test(repo_root, check_only=check_only)
         if stage == "shields":

@@ -141,6 +141,28 @@ pub struct SharedTpuRuntimeState {
     trace_events: Mutex<Vec<RecordedTraceSpan>>,
     /// Optional C-ABI [`ExternalRuntimeSyncVtable`] pointer bridging `libtpu.so` and `libtpu._C`/`sdk.so`.
     peer_sync_vtable: AtomicUsize,
+    /// Bitmask of logical TPU devices (`0..64`) whose HIB/PLL `AsicSequencerBringUpMachine` reported `sequencer_ready == true`.
+    sequencer_ready_mask: AtomicU64,
+    /// Aggregated optical/electrical `IciLinkHealthFlags` bitmask sampled from `BAR0_CSR_ICI_PORT_HEALTH_BASE`.
+    ici_link_health_bits: AtomicU64,
+    /// Cumulative correctable/uncorrectable FEC symbol error count across optical ICI ports.
+    ici_fec_symbol_errors: AtomicU64,
+    /// Cumulative virtual-channel credit stall cycle count across optical ICI ports.
+    ici_credit_stall_cycles: AtomicU64,
+    /// Cumulative live BFS fault-bypass re-routing events triggered by optical ICI link degradation.
+    ici_bypass_reroutes: AtomicU64,
+    /// Active `SparseCore` subcore bitmask (`SC0..SC3` in bits `0..4`) from the latest `SparseCore` dispatch.
+    sparsecore_subcore_active_mask: AtomicU64,
+    /// Cumulative physical or emulated `SparseCore` V2/V3 dispatch count.
+    sparsecore_dispatches: AtomicU64,
+    /// Cumulative `SparseCore` V2/V3 execution cycles retired across `SC0..SC3`.
+    sparsecore_cycles: AtomicU64,
+    /// Cumulative `TpuScheduleAutotuner` `AutotuneCache` hit count.
+    autotuner_cache_hits: AtomicU64,
+    /// Cumulative `TpuScheduleAutotuner` `AutotuneCache` miss count.
+    autotuner_cache_misses: AtomicU64,
+    /// Cumulative candidate tile/pipeline schedules evaluated by `TpuScheduleAutotuner`.
+    autotuner_candidates_evaluated: AtomicU64,
 }
 
 impl Default for SharedTpuRuntimeState {
@@ -172,6 +194,17 @@ impl SharedTpuRuntimeState {
             next_trace_offset_ps: AtomicI64::new(0),
             trace_events: Mutex::new(Vec::new()),
             peer_sync_vtable: AtomicUsize::new(0),
+            sequencer_ready_mask: AtomicU64::new(0),
+            ici_link_health_bits: AtomicU64::new(0x0F),
+            ici_fec_symbol_errors: AtomicU64::new(0),
+            ici_credit_stall_cycles: AtomicU64::new(0),
+            ici_bypass_reroutes: AtomicU64::new(0),
+            sparsecore_subcore_active_mask: AtomicU64::new(0),
+            sparsecore_dispatches: AtomicU64::new(0),
+            sparsecore_cycles: AtomicU64::new(0),
+            autotuner_cache_hits: AtomicU64::new(0),
+            autotuner_cache_misses: AtomicU64::new(0),
+            autotuner_candidates_evaluated: AtomicU64::new(0),
         }
     }
 
@@ -750,14 +783,27 @@ impl SharedTpuRuntimeState {
 
     /// Marks the start of a `TpuCoreProfiler` or `PLUGIN_Profiler` session so live trace spans are captured.
     pub fn begin_profiler_session(&self) {
-        let mut guard = self.active_profiler_sessions.lock();
-        *guard = guard.saturating_add(1);
+        {
+            let mut guard = self.active_profiler_sessions.lock();
+            *guard = guard.saturating_add(1);
+        }
+        crate::hal::emulator::ArchitecturalBitStreamEngine::begin_profiler_session();
     }
 
     /// Marks the end of an active `TpuCoreProfiler` or `PLUGIN_Profiler` session.
     pub fn end_profiler_session(&self) {
-        let mut guard = self.active_profiler_sessions.lock();
-        *guard = guard.saturating_sub(1);
+        let should_decrement = {
+            let mut guard = self.active_profiler_sessions.lock();
+            if *guard > 0 {
+                *guard -= 1;
+                true
+            } else {
+                false
+            }
+        };
+        if should_decrement {
+            crate::hal::emulator::ArchitecturalBitStreamEngine::end_profiler_session();
+        }
     }
 
     /// Returns `true` when at least one profiler session is currently active.
@@ -819,6 +865,218 @@ impl SharedTpuRuntimeState {
         self.trace_events.lock().clear();
         self.next_trace_offset_ps.store(0, Ordering::Relaxed);
     }
+
+    /// Updates the HIB/PLL hardware sequencer readiness bit for `device_id` (`0..64`).
+    ///
+    /// # Arguments
+    ///
+    /// * `device_id` - Target logical TPU [`DeviceId`].
+    /// * `ready` - `true` when `AsicSequencerBringUpMachine` confirmed `sequencer_ready`, `false` on teardown/reset.
+    pub fn record_sequencer_readiness(&self, device_id: DeviceId, ready: bool) {
+        let bit = 1_u64 << (device_id.0 & 63);
+        if ready {
+            self.sequencer_ready_mask.fetch_or(bit, Ordering::Relaxed);
+        } else {
+            self.sequencer_ready_mask.fetch_and(!bit, Ordering::Relaxed);
+        }
+        if let Some(vt) = self.peer_vtable() {
+            (vt.on_phase5_event)(vt.ctx, 0, u64::from(device_id.0), u64::from(ready), 0, 0);
+        }
+    }
+
+    /// Returns `true` if `device_id`'s physical HIB/PLL sequencer readiness bit is currently set.
+    ///
+    /// # Arguments
+    ///
+    /// * `device_id` - Target logical TPU [`DeviceId`].
+    #[must_use]
+    pub fn is_device_sequencer_ready(&self, device_id: DeviceId) -> bool {
+        let bit = 1_u64 << (device_id.0 & 63);
+        (self.sequencer_ready_mask() & bit) != 0
+    }
+
+    /// Returns the 64-bit bitmask of logical devices whose HIB/PLL sequencer is ready.
+    #[must_use]
+    pub fn sequencer_ready_mask(&self) -> u64 {
+        if let Some(vt) = self.peer_vtable() {
+            let mut raw = [0_u64; 11];
+            (vt.read_phase5_counters)(vt.ctx, &raw mut raw);
+            return raw[0];
+        }
+        self.sequencer_ready_mask.load(Ordering::Relaxed)
+    }
+
+    /// Records polled optical ICI link-health telemetry (`IciLinkHealthFlags` bitmask, FEC symbol
+    /// error delta, virtual-channel credit stall cycle delta, and live BFS bypass reroute count).
+    ///
+    /// # Arguments
+    ///
+    /// * `health_bits` - Latest combined `IciLinkHealthFlags` bitmask across active ICI ports.
+    /// * `fec_errors_delta` - Newly observed FEC symbol error count to accumulate.
+    /// * `credit_stalls_delta` - Newly observed virtual-channel credit stall cycles to accumulate.
+    /// * `reroutes_delta` - Number of newly triggered BFS fault-bypass reroutes.
+    pub fn record_ici_link_telemetry(
+        &self,
+        health_bits: u64,
+        fec_errors_delta: u64,
+        credit_stalls_delta: u64,
+        reroutes_delta: u64,
+    ) {
+        self.ici_link_health_bits
+            .store(health_bits, Ordering::Relaxed);
+        self.ici_fec_symbol_errors
+            .fetch_add(fec_errors_delta, Ordering::Relaxed);
+        self.ici_credit_stall_cycles
+            .fetch_add(credit_stalls_delta, Ordering::Relaxed);
+        self.ici_bypass_reroutes
+            .fetch_add(reroutes_delta, Ordering::Relaxed);
+        if let Some(vt) = self.peer_vtable() {
+            (vt.on_phase5_event)(
+                vt.ctx,
+                1,
+                health_bits,
+                fec_errors_delta,
+                credit_stalls_delta,
+                reroutes_delta,
+            );
+        }
+    }
+
+    /// Returns `(health_bits, fec_symbol_errors, credit_stall_cycles, bypass_reroutes)` optical ICI telemetry.
+    #[must_use]
+    pub fn ici_link_telemetry(&self) -> (u64, u64, u64, u64) {
+        if let Some(vt) = self.peer_vtable() {
+            let mut raw = [0_u64; 11];
+            (vt.read_phase5_counters)(vt.ctx, &raw mut raw);
+            return (raw[1], raw[2], raw[3], raw[4]);
+        }
+        (
+            self.ici_link_health_bits.load(Ordering::Relaxed),
+            self.ici_fec_symbol_errors.load(Ordering::Relaxed),
+            self.ici_credit_stall_cycles.load(Ordering::Relaxed),
+            self.ici_bypass_reroutes.load(Ordering::Relaxed),
+        )
+    }
+
+    /// Records a physical or emulated `SparseCore` V2/V3 dispatch across `subcore_mask` (`SC0..SC3`).
+    ///
+    /// # Arguments
+    ///
+    /// * `subcore_mask` - Bitmask of active `SparseCore` subcores (`0x01..=0x0F` for `SC0..SC3`).
+    /// * `cycles` - Retired `SparseCore` execution cycles.
+    pub fn record_sparsecore_dispatch(&self, subcore_mask: u8, cycles: u64) {
+        self.sparsecore_subcore_active_mask
+            .store(u64::from(subcore_mask), Ordering::Relaxed);
+        self.sparsecore_dispatches.fetch_add(1, Ordering::Relaxed);
+        self.sparsecore_cycles
+            .fetch_add(cycles.max(1), Ordering::Relaxed);
+        if let Some(vt) = self.peer_vtable() {
+            (vt.on_phase5_event)(vt.ctx, 2, u64::from(subcore_mask), cycles, 0, 0);
+        }
+    }
+
+    /// Returns `(subcore_active_mask, sparsecore_dispatches, sparsecore_cycles)` telemetry.
+    #[must_use]
+    pub fn sparsecore_telemetry(&self) -> (u64, u64, u64) {
+        if let Some(vt) = self.peer_vtable() {
+            let mut raw = [0_u64; 11];
+            (vt.read_phase5_counters)(vt.ctx, &raw mut raw);
+            return (raw[5], raw[6], raw[7]);
+        }
+        (
+            self.sparsecore_subcore_active_mask.load(Ordering::Relaxed),
+            self.sparsecore_dispatches.load(Ordering::Relaxed),
+            self.sparsecore_cycles.load(Ordering::Relaxed),
+        )
+    }
+
+    /// Records a `TpuScheduleAutotuner` lookup or candidate evaluation sweep.
+    ///
+    /// # Arguments
+    ///
+    /// * `cache_hit` - `true` if `AutotuneCache` returned a `Blake3`-keyed cached schedule, `false` on miss.
+    /// * `candidates_evaluated` - Number of candidate tile/pipeline schedules scored on this invocation.
+    pub fn record_autotuner_event(&self, cache_hit: bool, candidates_evaluated: u64) {
+        if cache_hit {
+            self.autotuner_cache_hits.fetch_add(1, Ordering::Relaxed);
+        } else {
+            self.autotuner_cache_misses.fetch_add(1, Ordering::Relaxed);
+        }
+        self.autotuner_candidates_evaluated
+            .fetch_add(candidates_evaluated, Ordering::Relaxed);
+        if let Some(vt) = self.peer_vtable() {
+            (vt.on_phase5_event)(vt.ctx, 3, u64::from(cache_hit), candidates_evaluated, 0, 0);
+        }
+    }
+
+    /// Returns `(cache_hits, cache_misses, candidates_evaluated)` autotuner telemetry.
+    #[must_use]
+    pub fn autotuner_telemetry(&self) -> (u64, u64, u64) {
+        if let Some(vt) = self.peer_vtable() {
+            let mut raw = [0_u64; 11];
+            (vt.read_phase5_counters)(vt.ctx, &raw mut raw);
+            return (raw[8], raw[9], raw[10]);
+        }
+        (
+            self.autotuner_cache_hits.load(Ordering::Relaxed),
+            self.autotuner_cache_misses.load(Ordering::Relaxed),
+            self.autotuner_candidates_evaluated.load(Ordering::Relaxed),
+        )
+    }
+
+    /// Captures an atomic [`Phase5TelemetrySnapshot`] (`88` bytes) across sequencer readiness,
+    /// optical ICI link health, `SparseCore` subcore utilization, and `Blake3` autotuner counters.
+    #[must_use]
+    pub fn phase5_telemetry_snapshot(&self) -> Phase5TelemetrySnapshot {
+        let seq_mask = self.sequencer_ready_mask();
+        let (ici_flags, ici_fec, ici_stalls, ici_reroutes) = self.ici_link_telemetry();
+        let (sc_mask, sc_dispatches, sc_cycles) = self.sparsecore_telemetry();
+        let (auto_hits, auto_misses, auto_candidates) = self.autotuner_telemetry();
+        Phase5TelemetrySnapshot {
+            sequencer_ready_mask: seq_mask,
+            ici_link_health_bits: ici_flags,
+            ici_fec_symbol_errors: ici_fec,
+            ici_credit_stall_cycles: ici_stalls,
+            ici_bypass_reroutes: ici_reroutes,
+            sparsecore_subcore_active_mask: sc_mask,
+            sparsecore_dispatches: sc_dispatches,
+            sparsecore_cycles: sc_cycles,
+            autotuner_cache_hits: auto_hits,
+            autotuner_cache_misses: auto_misses,
+            autotuner_candidates_evaluated: auto_candidates,
+        }
+    }
+}
+
+/// `#[repr(C)]` `88`-byte Phase 5 runtime telemetry snapshot (`Phase5TelemetrySnapshot`).
+///
+/// Exposes hardware sequencer readiness, optical ICI link-health counters, `SparseCore` subcore
+/// activity, and `TpuScheduleAutotuner` statistics across C11, C++20, and Python.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Phase5TelemetrySnapshot {
+    /// 64-bit bitmask of logical TPU devices with completed HIB/PLL sequencer bring-up.
+    pub sequencer_ready_mask: u64,
+    /// Latest combined `IciLinkHealthFlags` bitmask across active optical ICI ports.
+    pub ici_link_health_bits: u64,
+    /// Cumulative optical ICI FEC corrected symbol error count.
+    pub ici_fec_symbol_errors: u64,
+    /// Cumulative optical ICI virtual-channel credit stall cycles.
+    pub ici_credit_stall_cycles: u64,
+    /// Cumulative live BFS fault-bypass optical ICI reroute count.
+    pub ici_bypass_reroutes: u64,
+    /// Bitmask of active `SparseCore` subcores (`0x01..=0x0F` for `SC0..SC3`).
+    pub sparsecore_subcore_active_mask: u64,
+    /// Cumulative `SparseCore` V2/V3 hardware stream dispatch count.
+    pub sparsecore_dispatches: u64,
+    /// Cumulative retired `SparseCore` execution cycles.
+    pub sparsecore_cycles: u64,
+    /// Cumulative `Blake3` schedule autotuner cache hit count.
+    pub autotuner_cache_hits: u64,
+    /// Cumulative `Blake3` schedule autotuner cache miss count.
+    pub autotuner_cache_misses: u64,
+    /// Cumulative candidate tile/pipeline schedules evaluated by `TpuScheduleAutotuner`.
+    pub autotuner_candidates_evaluated: u64,
 }
 
 /// `#[repr(C)]` synchronization vtable unifying telemetry across `libtpu.so` and `libtpu._C`/`sdk.so`.
@@ -842,6 +1100,10 @@ pub struct ExternalRuntimeSyncVtable {
     pub read_counters: extern "C" fn(*const c_void, *mut [u64; 9]),
     /// Reads up to `max_rows` rows of `[dev_id, bytes_in_use, peak_bytes, cap_bytes, num_allocs]`.
     pub read_device_hbm_table: unsafe extern "C" fn(*const c_void, *mut [u64; 5], usize) -> usize,
+    /// Forwards Phase 5 events (`kind`: `0`=sequencer, `1`=ici, `2`=sparsecore, `3`=autotuner).
+    pub on_phase5_event: extern "C" fn(*const c_void, u8, u64, u64, u64, u64),
+    /// Reads all 11 Phase 5 scalar counters into `*mut [u64; 11]`.
+    pub read_phase5_counters: extern "C" fn(*const c_void, *mut [u64; 11]),
 }
 
 // SAFETY: `ExternalRuntimeSyncVtable` wraps a `'static` `SharedTpuRuntimeState` which is `Send + Sync`.
@@ -1028,6 +1290,50 @@ unsafe extern "C" fn sync_read_device_hbm_table(
     written
 }
 
+/// C-ABI callback forwarding Phase 5 sequencer, optical ICI, `SparseCore`, and autotuner events.
+///
+/// # Arguments
+///
+/// * `ctx` - Pointer to target [`SharedTpuRuntimeState`].
+/// * `kind` - Event discriminant (`0` = sequencer, `1` = ICI, `2` = `SparseCore`, `3` = autotuner).
+/// * `a0` - Event argument 0.
+/// * `a1` - Event argument 1.
+/// * `a2` - Event argument 2.
+/// * `a3` - Event argument 3.
+extern "C" fn sync_on_phase5_event(
+    ctx: *const c_void,
+    kind: u8,
+    a0: u64,
+    a1: u64,
+    a2: u64,
+    a3: u64,
+) {
+    // SAFETY: `ctx` is initialized from a `'static` `&SharedTpuRuntimeState`.
+    let st = unsafe { &*(ctx.cast::<SharedTpuRuntimeState>()) };
+    match kind {
+        0 => st.record_sequencer_readiness(DeviceId(u32::try_from(a0).unwrap_or(0)), a1 != 0),
+        1 => st.record_ici_link_telemetry(a0, a1, a2, a3),
+        2 => st.record_sparsecore_dispatch(u8::try_from(a0 & 0xFF).unwrap_or(0), a1),
+        _ => st.record_autotuner_event(a0 != 0, a1),
+    }
+}
+
+/// C-ABI callback reading the 11 Phase 5 telemetry counters from `ctx`'s [`SharedTpuRuntimeState`].
+///
+/// # Arguments
+///
+/// * `ctx` - Pointer to target [`SharedTpuRuntimeState`].
+/// * `out` - Output `[u64; 11]` array pointer.
+extern "C" fn sync_read_phase5_counters(ctx: *const c_void, out: *mut [u64; 11]) {
+    // SAFETY: `ctx` and `out` are valid non-null pointers.
+    let (st, dst) = unsafe { (&*(ctx.cast::<SharedTpuRuntimeState>()), &mut *out) };
+    let seq = st.sequencer_ready_mask();
+    let (ih, ifec, istall, irer) = st.ici_link_telemetry();
+    let (scm, scd, scc) = st.sparsecore_telemetry();
+    let (ah, am, ac) = st.autotuner_telemetry();
+    *dst = [seq, ih, ifec, istall, irer, scm, scd, scc, ah, am, ac];
+}
+
 /// Builds an [`ExternalRuntimeSyncVtable`] targeting `state`.
 ///
 /// # Arguments
@@ -1046,6 +1352,8 @@ pub const fn build_runtime_sync_vtable(
         on_execute: sync_on_execute,
         read_counters: sync_read_counters,
         read_device_hbm_table: sync_read_device_hbm_table,
+        on_phase5_event: sync_on_phase5_event,
+        read_phase5_counters: sync_read_phase5_counters,
     }
 }
 
@@ -1228,9 +1536,41 @@ mod tests {
         assert_eq!(secondary.dma_counters(), (100, 200, 300, 3));
         assert_eq!(secondary.compilation_counters(), (1, 2_000));
         assert_eq!(secondary.execution_counters(), (1, 5, 64));
+        secondary.record_sequencer_readiness(dev0, true);
+        assert!(secondary.is_device_sequencer_ready(dev0));
+        assert_eq!(primary.sequencer_ready_mask(), 1);
+        secondary.record_ici_link_telemetry(0x07, 11, 22, 3);
+        assert_eq!(secondary.ici_link_telemetry(), (0x07, 11, 22, 3));
+        secondary.record_sparsecore_dispatch(0x0F, 99);
+        assert_eq!(secondary.sparsecore_telemetry(), (0x0F, 1, 99));
+        secondary.record_autotuner_event(false, 4);
+        assert_eq!(secondary.autotuner_telemetry(), (0, 1, 4));
+        let bridged_snap = secondary.phase5_telemetry_snapshot();
+        assert_eq!(bridged_snap.sequencer_ready_mask, 1);
+        assert_eq!(bridged_snap.ici_fec_symbol_errors, 11);
+        assert_eq!(bridged_snap.sparsecore_dispatches, 1);
+        assert_eq!(bridged_snap.autotuner_candidates_evaluated, 4);
+        assert_eq!(size_of::<Phase5TelemetrySnapshot>(), 88);
         // SAFETY: Null pointer unbinds the peer vtable cleanly.
         unsafe {
             secondary.bind_peer_sync_vtable(core::ptr::null());
         }
+
+        secondary.record_sequencer_readiness(dev0, true);
+        assert!(secondary.is_device_sequencer_ready(dev0));
+        assert_eq!(secondary.sequencer_ready_mask(), 1);
+        secondary.record_sequencer_readiness(dev0, false);
+        assert!(!secondary.is_device_sequencer_ready(dev0));
+        assert_eq!(secondary.sequencer_ready_mask(), 0);
+
+        secondary.record_ici_link_telemetry(0x07, 12, 34, 1);
+        assert_eq!(secondary.ici_link_telemetry(), (0x07, 23, 56, 4));
+
+        secondary.record_sparsecore_dispatch(0x0F, 128);
+        assert_eq!(secondary.sparsecore_telemetry(), (0x0F, 2, 227));
+
+        secondary.record_autotuner_event(false, 6);
+        secondary.record_autotuner_event(true, 0);
+        assert_eq!(secondary.autotuner_telemetry(), (1, 2, 10));
     }
 }

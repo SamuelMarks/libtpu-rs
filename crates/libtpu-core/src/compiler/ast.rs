@@ -510,6 +510,56 @@ pub enum PrecisionLevel {
     Highest,
 }
 
+impl PrecisionLevel {
+    /// Parses a single case-insensitive precision token (`"DEFAULT"`, `"HIGH"`, `"HIGHEST"`).
+    ///
+    /// # Arguments
+    ///
+    /// * `token` - Candidate precision identifier string.
+    #[must_use]
+    pub fn from_ident(token: &str) -> Option<Self> {
+        match token.trim().to_ascii_uppercase().as_str() {
+            "DEFAULT" => Some(Self::Default),
+            "HIGH" => Some(Self::High),
+            "HIGHEST" => Some(Self::Highest),
+            _ => None,
+        }
+    }
+
+    /// Converts this [`PrecisionLevel`] into its `OpenXLA` `PrecisionConfig::Precision` integer (`0..=2`).
+    #[must_use]
+    pub const fn to_xla_proto_i32(self) -> i32 {
+        match self {
+            Self::Default => 0,
+            Self::High => 1,
+            Self::Highest => 2,
+        }
+    }
+
+    /// Resolves a slice of operand [`PrecisionLevel`]s and operand [`ElementType`] into [`crate::types::PrecisionMode`].
+    ///
+    /// # Arguments
+    ///
+    /// * `levels` - Parsed per-operand [`PrecisionLevel`] list (empty defaults to [`crate::types::PrecisionMode::DefaultBf16`]).
+    /// * `elem_type` - Input operand [`ElementType`] (`F64` / `C128` promotes to [`crate::types::PrecisionMode::ExactF64`]).
+    #[must_use]
+    pub fn to_precision_mode(
+        levels: &[Self],
+        elem_type: ElementType,
+    ) -> crate::types::PrecisionMode {
+        if matches!(elem_type, ElementType::F64 | ElementType::C128) {
+            return crate::types::PrecisionMode::ExactF64;
+        }
+        if levels.contains(&Self::Highest) {
+            crate::types::PrecisionMode::HighestF32
+        } else if levels.contains(&Self::High) {
+            crate::types::PrecisionMode::HighBf16ThreePass
+        } else {
+            crate::types::PrecisionMode::DefaultBf16
+        }
+    }
+}
+
 /// Fast Fourier Transform operation kind (`FFT`, `IFFT`, `RFFT`, `IRFFT`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FftKind {
@@ -880,6 +930,21 @@ impl MlirAttribute {
             Self::String(s) => Some(s.as_str()),
             Self::SymbolRef(parts) => parts.last().map(String::as_str),
             _ => None,
+        }
+    }
+
+    /// Extracts a slice-flattened list of [`PrecisionLevel`] values from [`Self::PrecisionConfig`],
+    /// [`Self::Array`], or comma-delimited [`Self::String`] attributes.
+    #[must_use]
+    pub fn as_precision_levels(&self) -> Vec<PrecisionLevel> {
+        match self {
+            Self::PrecisionConfig(levels) => levels.clone(),
+            Self::Array(items) => items.iter().flat_map(Self::as_precision_levels).collect(),
+            Self::String(s) => s
+                .split(',')
+                .filter_map(PrecisionLevel::from_ident)
+                .collect(),
+            _ => Vec::new(),
         }
     }
 

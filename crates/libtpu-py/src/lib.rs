@@ -1135,6 +1135,25 @@ mod tests {
                     assert_eq!(empty_s, "");
                     assert!(dec_f.call0().is_err());
                 }
+                if let (Ok(set_at), Ok(get_at), Ok(fmt_at)) = (
+                    c_mod.getattr("set_autotune_level"),
+                    c_mod.getattr("get_autotune_level"),
+                    c_mod.getattr("format_autotune_init_flag"),
+                ) {
+                    assert!(set_at.call1((1_u32,)).is_ok());
+                    let cur_lvl: u32 = get_at.call0().and_then(|v| v.extract()).unwrap_or(99);
+                    assert_eq!(cur_lvl, 1);
+                    assert!(set_at.call1((99_u32,)).is_err());
+                    assert!(set_at.call0().is_err());
+                    assert!(set_at.call1((0_u32,)).is_ok());
+                    let flag_str: String = fmt_at
+                        .call1((2_u32,))
+                        .and_then(|v| v.extract())
+                        .unwrap_or_default();
+                    assert_eq!(flag_str, "--xla_tpu_autotune_level=2");
+                    assert!(fmt_at.call1((99_u32,)).is_err());
+                    assert!(fmt_at.call0().is_err());
+                }
             }
 
             // 2. Verify SDK module (`PyInit_sdk` / `sdk_module_exec`).
@@ -1208,6 +1227,11 @@ mod tests {
                     assert!(csr_f.call1(("missing_csr", "v5e")).is_err());
                     assert!(csr_f.call1(("missing_csr", "bad_gen")).is_err());
                     assert!(csr_f.call0().is_err());
+                }
+                if let Ok(p5_f) = sdk_mod.getattr("get_phase5_telemetry") {
+                    let p5_tup: (u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64) =
+                        p5_f.call0().and_then(|v| v.extract()).unwrap_or_default();
+                    let _ = p5_tup.0;
                 }
             }
 

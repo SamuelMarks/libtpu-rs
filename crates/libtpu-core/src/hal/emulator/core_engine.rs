@@ -1,14 +1,21 @@
 //! Binary VLIW & `SparseCore` bitstream execution engine and `ICI` RDMA fabric.
 
-use super::super::{ImemAttributeEntry, TpuCoreVmState};
+use super::super::{ExecutionScratchPool, TpuCoreVmState, TypedRegisterSlot};
 use crate::compiler::isa::{decode_bundle_for_generation, generation_bundle_byte_width};
-use crate::compiler::sparsecore::{SparseCoreOp, SparseCoreV2Codec, SparseCoreV3Codec};
+use crate::compiler::sparsecore::{
+    EmbeddingGatherDedupEngine, SparseCoreOp, SparseCoreV2Codec, SparseCoreV3Codec,
+};
 use crate::compiler::{CompiledProgram, LloBundle};
+use crate::distributed::{
+    IciCollectiveAlgorithm, IciCollectiveEngine, IciHardwareCollectiveKind,
+    IciOpticalRdmaRingProgram,
+};
 use crate::error::{LibTpuError, LibTpuResult};
-use crate::types::{DeviceId, ElementType, TpuGeneration};
+use crate::types::{ChipCoordinates, CollectiveReductionOp, DeviceId, ElementType, TpuGeneration};
 use parking_lot::Mutex;
 use std::collections::BTreeMap;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::{Arc, OnceLock};
 
 /// Reserved HBM physical base address for relocated `TensorCore` binary `IMEM` bitstreams (`8 MiB`).
 pub const HBM_IMEM_TENSORCORE_BASE: u64 = 0x0080_0000;
@@ -28,12 +35,33 @@ const HBM_PAGE_SHIFT: u32 = 12;
 /// Hardware `4 KiB` page byte size (`4096` B).
 const HBM_PAGE_BYTES: usize = 4096;
 
-/// Sparse 64-bit `4 KiB`-paged physical HBM backing store (`SparseHbmStore`) supporting up to
-/// `192 GiB` (`HBM3e` on Cloud TPU `v7x` Ironwood) with demand-allocated `4 KiB` pages.
+/// Minimum contiguous byte threshold (`64 KiB` / `16` pages) stored as a multi-page slab arena in [`SparseHbmStore`].
+pub const HBM_SLAB_MIN_BYTES: usize = 65_536;
+
+/// Default maximum entry capacity for [`DecodedImemProgramCache`].
+pub const DEFAULT_IMEM_PROGRAM_CACHE_CAPACITY: usize = 64;
+
+/// Active hardware profiler session reference counter gating per-bundle `HBM[0x00E0_0000]` trace ring writes.
+static ACTIVE_PROFILER_SESSIONS: AtomicU32 = AtomicU32::new(0);
+
+/// Mutex serializing cold [`ArchitecturalBitStreamEngine::begin_profiler_session`] /
+/// [`ArchitecturalBitStreamEngine::end_profiler_session`] counter transitions.
+static PROFILER_SESSION_LOCK: Mutex<()> = Mutex::new(());
+
+/// Sparse 64-bit `4 KiB`-paged + contiguous multi-page slab physical HBM backing store (`SparseHbmStore`)
+/// supporting up to `192 GiB` (`HBM3e` on Cloud TPU `v7x` Ironwood).
+///
+/// Writes spanning at least [`HBM_SLAB_MIN_BYTES`] (`64 KiB`) of `4 KiB`-aligned interior pages are
+/// stored in contiguous multi-page `slabs` extents (`BTreeMap<u64, Vec<u8>>`), eliminating `4 KiB`
+/// page-by-page `BTreeMap` lookups and redundant zero-fills during multi-megabyte tensor transfers.
 #[derive(Debug, Clone, Default)]
 pub struct SparseHbmStore {
     /// Demand-allocated `4 KiB` physical HBM pages keyed by `page_number = phys_addr >> 12`.
     pages: BTreeMap<u64, Vec<u8>>,
+    /// Contiguous `4 KiB`-page-aligned multi-page slab extents (`>= 64 KiB`) keyed by `slab_base_addr`.
+    slabs: BTreeMap<u64, Vec<u8>>,
+    /// Cached `(imem_iova, imem_len, cmem_len, content_hash64)` invalidated on any overlapping write.
+    cached_imem_hash: Option<(u64, usize, usize, u64)>,
 }
 
 impl SparseHbmStore {
@@ -42,17 +70,54 @@ impl SparseHbmStore {
     pub const fn new() -> Self {
         Self {
             pages: BTreeMap::new(),
+            slabs: BTreeMap::new(),
+            cached_imem_hash: None,
         }
     }
 
-    /// Writes `data` at physical HBM address `phys_addr`, allocating `4 KiB` pages on demand.
+    /// Returns the number of active contiguous multi-page slab extents (`>= 64 KiB`).
+    #[must_use]
+    pub fn slab_count(&self) -> usize {
+        self.slabs.len()
+    }
+
+    /// Demotes any contiguous slab overlapping `[range_start, range_end)` into `4 KiB` `pages`.
     ///
     /// # Arguments
     ///
-    /// * `phys_addr` - Physical 64-bit HBM byte address.
-    /// * `data` - Source byte slice.
+    /// * `range_start` - Inclusive physical byte start offset.
+    /// * `range_end` - Exclusive physical byte end offset.
     #[allow(clippy::indexing_slicing)]
-    pub fn write_bytes(&mut self, phys_addr: u64, data: &[u8]) {
+    fn demote_overlapping_slabs(&mut self, range_start: u64, range_end: u64) {
+        let mut overlapping_keys = Vec::new();
+        if let Some((&pred_base, pred_vec)) = self.slabs.range(..range_start).next_back()
+            && pred_base.saturating_add(pred_vec.len() as u64) > range_start
+        {
+            overlapping_keys.push(pred_base);
+        }
+        for (&base, _) in self.slabs.range(range_start..range_end) {
+            overlapping_keys.push(base);
+        }
+        for base in overlapping_keys {
+            self.slabs.remove(&base).into_iter().for_each(|slab_bytes| {
+                for (idx, page_chunk) in slab_bytes.chunks_exact(HBM_PAGE_BYTES).enumerate() {
+                    let page_no = (base >> HBM_PAGE_SHIFT).saturating_add(idx as u64);
+                    self.pages.insert(page_no, page_chunk.to_vec());
+                }
+            });
+        }
+    }
+
+    /// Writes non-empty `data` (< `64 KiB` or unaligned head/tail) into `4 KiB` demand pages.
+    ///
+    /// # Arguments
+    ///
+    /// * `phys_addr` - Destination physical HBM byte address.
+    /// * `data` - Non-empty payload bytes to write.
+    #[allow(clippy::indexing_slicing)]
+    fn write_pages_raw(&mut self, phys_addr: u64, data: &[u8]) {
+        let write_end = phys_addr.saturating_add(data.len() as u64);
+        self.demote_overlapping_slabs(phys_addr, write_end);
         let mut cursor = phys_addr;
         let mut remaining = data;
         while !remaining.is_empty() {
@@ -70,6 +135,72 @@ impl SparseHbmStore {
         }
     }
 
+    /// Writes `data` at physical HBM address `phys_addr`, using contiguous multi-page slab arenas
+    /// for `>= 64 KiB` aligned extents and demand-allocated `4 KiB` pages for smaller regions.
+    ///
+    /// # Arguments
+    ///
+    /// * `phys_addr` - Physical 64-bit HBM byte address.
+    /// * `data` - Source byte slice.
+    #[allow(clippy::indexing_slicing)]
+    pub fn write_bytes(&mut self, phys_addr: u64, data: &[u8]) {
+        if data.is_empty() {
+            return;
+        }
+        let write_end = phys_addr.saturating_add(data.len() as u64);
+        if phys_addr < HBM_XPLANE_TRACE_RING_BASE
+            || self.cached_imem_hash.is_some_and(|(iova, ilen, _, _)| {
+                let iend = iova.saturating_add(ilen as u64);
+                phys_addr < iend && write_end > iova
+            })
+        {
+            self.cached_imem_hash = None;
+        }
+        if let Some((&slab_base, slab_vec)) = self.slabs.range_mut(..=phys_addr).next_back()
+            && write_end <= slab_base.saturating_add(slab_vec.len() as u64)
+        {
+            #[allow(clippy::cast_possible_truncation)]
+            let off = (phys_addr - slab_base) as usize;
+            slab_vec[off..off + data.len()].copy_from_slice(data);
+            return;
+        }
+
+        let page_mask = (HBM_PAGE_BYTES as u64) - 1;
+        let aligned_start = (phys_addr.saturating_add(page_mask)) & !page_mask;
+        let aligned_end = write_end & !page_mask;
+        if aligned_end > aligned_start
+            && (aligned_end - aligned_start) >= (HBM_SLAB_MIN_BYTES as u64)
+        {
+            #[allow(clippy::cast_possible_truncation)]
+            let head_len = (aligned_start - phys_addr) as usize;
+            #[allow(clippy::cast_possible_truncation)]
+            let slab_len = (aligned_end - aligned_start) as usize;
+            if head_len > 0 {
+                self.write_pages_raw(phys_addr, &data[..head_len]);
+            }
+            self.demote_overlapping_slabs(aligned_start, aligned_end);
+            let first_p = aligned_start >> HBM_PAGE_SHIFT;
+            let last_p = (aligned_end - 1) >> HBM_PAGE_SHIFT;
+            let covered_pages: Vec<u64> = self
+                .pages
+                .range(first_p..=last_p)
+                .map(|(&p, _)| p)
+                .collect();
+            for p in covered_pages {
+                self.pages.remove(&p);
+            }
+            self.slabs
+                .insert(aligned_start, data[head_len..head_len + slab_len].to_vec());
+            let tail_off = head_len + slab_len;
+            if tail_off < data.len() {
+                self.write_pages_raw(aligned_end, &data[tail_off..]);
+            }
+            return;
+        }
+
+        self.write_pages_raw(phys_addr, data);
+    }
+
     /// Reads `len` bytes starting at physical HBM address `phys_addr` (unwritten pages read as `0`).
     ///
     /// # Arguments
@@ -77,7 +208,19 @@ impl SparseHbmStore {
     /// * `phys_addr` - Physical 64-bit HBM byte address.
     /// * `len` - Number of bytes to read.
     #[must_use]
+    #[allow(clippy::indexing_slicing)]
     pub fn read_bytes(&self, phys_addr: u64, len: usize) -> Vec<u8> {
+        if len == 0 {
+            return Vec::new();
+        }
+        let req_end = phys_addr.saturating_add(len as u64);
+        if let Some((&slab_base, slab_vec)) = self.slabs.range(..=phys_addr).next_back()
+            && req_end <= slab_base.saturating_add(slab_vec.len() as u64)
+        {
+            #[allow(clippy::cast_possible_truncation)]
+            let off = (phys_addr - slab_base) as usize;
+            return slab_vec[off..off + len].to_vec();
+        }
         let mut out = vec![0_u8; len];
         self.read_into(phys_addr, &mut out);
         out
@@ -91,23 +234,305 @@ impl SparseHbmStore {
     /// * `dst` - Destination byte slice.
     #[allow(clippy::indexing_slicing)]
     pub fn read_into(&self, phys_addr: u64, dst: &mut [u8]) {
-        let mut cursor = phys_addr;
-        let mut offset = 0_usize;
-        while offset < dst.len() {
-            let page_no = cursor >> HBM_PAGE_SHIFT;
+        if dst.is_empty() {
+            return;
+        }
+        let req_end = phys_addr.saturating_add(dst.len() as u64);
+        if let Some((&slab_base, slab_vec)) = self.slabs.range(..=phys_addr).next_back()
+            && req_end <= slab_base.saturating_add(slab_vec.len() as u64)
+        {
             #[allow(clippy::cast_possible_truncation)]
-            let page_off = (cursor & ((HBM_PAGE_BYTES as u64) - 1)) as usize;
-            let chunk_len = (dst.len() - offset).min(HBM_PAGE_BYTES - page_off);
-            if let Some(page) = self.pages.get(&page_no) {
-                dst[offset..offset + chunk_len]
-                    .copy_from_slice(&page[page_off..page_off + chunk_len]);
-            } else {
-                dst[offset..offset + chunk_len].fill(0);
+            let off = (phys_addr - slab_base) as usize;
+            dst.copy_from_slice(&slab_vec[off..off + dst.len()]);
+            return;
+        }
+
+        dst.fill(0);
+        if let Some((&pred_base, pred_vec)) = self.slabs.range(..phys_addr).next_back() {
+            let pred_end = pred_base.saturating_add(pred_vec.len() as u64);
+            let copy_end = req_end.min(pred_end);
+            if copy_end > phys_addr {
+                #[allow(clippy::cast_possible_truncation)]
+                let slab_off = (phys_addr - pred_base) as usize;
+                #[allow(clippy::cast_possible_truncation)]
+                let copy_len = (copy_end - phys_addr) as usize;
+                dst[..copy_len].copy_from_slice(&pred_vec[slab_off..slab_off + copy_len]);
             }
-            cursor = cursor.saturating_add(chunk_len as u64);
-            offset += chunk_len;
+        }
+        for (&slab_base, slab_vec) in self.slabs.range(phys_addr..req_end) {
+            let slab_end = slab_base.saturating_add(slab_vec.len() as u64);
+            let copy_end = req_end.min(slab_end);
+            #[allow(clippy::cast_possible_truncation)]
+            let dst_off = (slab_base - phys_addr) as usize;
+            #[allow(clippy::cast_possible_truncation)]
+            let copy_len = (copy_end - slab_base) as usize;
+            dst[dst_off..dst_off + copy_len].copy_from_slice(&slab_vec[..copy_len]);
+        }
+
+        let end_addr = req_end.saturating_sub(1);
+        let first_page = phys_addr >> HBM_PAGE_SHIFT;
+        let last_page = end_addr >> HBM_PAGE_SHIFT;
+        for (&page_no, page) in self.pages.range(first_page..=last_page) {
+            let page_base = page_no << HBM_PAGE_SHIFT;
+            let copy_start = phys_addr.max(page_base);
+            let page_end = page_base.saturating_add(HBM_PAGE_BYTES as u64);
+            let copy_end = req_end.min(page_end);
+            #[allow(clippy::cast_possible_truncation)]
+            let dst_off = (copy_start - phys_addr) as usize;
+            #[allow(clippy::cast_possible_truncation)]
+            let page_off = (copy_start - page_base) as usize;
+            #[allow(clippy::cast_possible_truncation)]
+            let copy_len = (copy_end - copy_start) as usize;
+            dst[dst_off..dst_off + copy_len].copy_from_slice(&page[page_off..page_off + copy_len]);
         }
     }
+
+    /// Computes a deterministic 64-bit FNV-1a content fingerprint over `[phys_addr, phys_addr + len)`
+    /// without allocating heap buffers.
+    ///
+    /// # Arguments
+    ///
+    /// * `phys_addr` - Physical 64-bit HBM byte address.
+    /// * `len` - Byte length to hash.
+    /// * `seed` - Initial 64-bit hash accumulator seed.
+    #[must_use]
+    #[allow(clippy::indexing_slicing)]
+    pub fn hash_range_fnv1a64(&self, phys_addr: u64, len: usize, seed: u64) -> u64 {
+        let mut h = seed;
+        let mut buf = [0_u8; HBM_PAGE_BYTES];
+        let mut cursor = phys_addr;
+        let mut rem = len;
+        while rem > 0 {
+            let chunk = rem.min(HBM_PAGE_BYTES);
+            self.read_into(cursor, &mut buf[..chunk]);
+            let slice = &buf[..chunk];
+            for word in slice.chunks_exact(8) {
+                let mut w8 = [0_u8; 8];
+                w8.copy_from_slice(word);
+                h ^= u64::from_le_bytes(w8);
+                h = h.wrapping_mul(0x0000_0100_0000_01B3);
+            }
+            let tail_start = (chunk / 8) * 8;
+            for &b in &slice[tail_start..] {
+                h ^= u64::from(b);
+                h = h.wrapping_mul(0x0000_0100_0000_01B3);
+            }
+            cursor = cursor.saturating_add(chunk as u64);
+            rem -= chunk;
+        }
+        h
+    }
+
+    /// Returns a cached 64-bit FNV-1a content fingerprint over `HBM[imem_iova..]` and
+    /// `HBM[HBM_CMEM_RODATA_BASE..]`, recomputing only after an overlapping [`Self::write_bytes`].
+    ///
+    /// # Arguments
+    ///
+    /// * `imem_iova` - Physical HBM base address of the `IMEM` bitstream.
+    /// * `imem_byte_len` - Byte length of the `IMEM` bitstream.
+    /// * `cmem_byte_len` - Byte length of the `CMEM` `.rodata` descriptor payload.
+    #[must_use]
+    pub fn imem_cmem_content_hash64(
+        &mut self,
+        imem_iova: u64,
+        imem_byte_len: usize,
+        cmem_byte_len: usize,
+    ) -> u64 {
+        if let Some((ciova, cilen, cclen, chash)) = self.cached_imem_hash
+            && (ciova, cilen, cclen) == (imem_iova, imem_byte_len, cmem_byte_len)
+        {
+            return chash;
+        }
+        let h1 = self.hash_range_fnv1a64(imem_iova, imem_byte_len, 0xCBF2_9CE4_8422_2325);
+        let h2 = if cmem_byte_len > 0 {
+            self.hash_range_fnv1a64(HBM_CMEM_RODATA_BASE, cmem_byte_len, h1)
+        } else {
+            h1
+        };
+        self.cached_imem_hash = Some((imem_iova, imem_byte_len, cmem_byte_len, h2));
+        h2
+    }
+}
+
+/// Fingerprint lookup key for [`DecodedImemProgramCache`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct DecodedImemCacheKey {
+    /// Physical HBM base address of the binary `IMEM` bitstream.
+    pub imem_iova: u64,
+    /// Byte length of the binary `IMEM` bitstream.
+    pub imem_byte_len: usize,
+    /// Byte length of the optional `CMEM` `.rodata` descriptor payload.
+    pub cmem_byte_len: usize,
+    /// Generation discriminant (`TpuGeneration as u8`).
+    pub generation_code: u8,
+    /// 64-bit content hash across `HBM[imem_iova..]` and `HBM[HBM_CMEM_RODATA_BASE..]` for automatic write invalidation.
+    pub content_hash64: u64,
+}
+
+/// Decoded VLIW + `CMEM` program artifact cached inside [`DecodedImemProgramCache`].
+#[derive(Debug, Clone)]
+pub struct DecodedImemCacheEntry {
+    /// Decoded generation-specific VLIW instruction bundles.
+    pub bundles: Vec<LloBundle>,
+    /// Deserialized structured `CMEM` [`CompiledProgram`] when valid `.rodata` is present.
+    pub rodata_prog: Option<Arc<CompiledProgram>>,
+    /// Output `VREG` slot indices extracted from `rodata_prog`.
+    pub cmem_output_slots: Vec<u8>,
+}
+
+/// LRU/fingerprint-keyed cache of decoded `IMEM` VLIW bundles and deserialized `CMEM` programs
+/// (`DecodedImemProgramCache`) eliminating per-dispatch `CompiledProgram::deserialize` and VLIW decoding.
+#[derive(Debug)]
+pub struct DecodedImemProgramCache {
+    /// Maximum number of retained [`DecodedImemCacheEntry`] entries before LRU eviction.
+    max_entries: usize,
+    /// Monotonically advancing access tick counter for deterministic LRU ordering.
+    access_tick: u64,
+    /// Cached entries mapped to `(last_access_tick, Arc<DecodedImemCacheEntry>)`.
+    entries: BTreeMap<DecodedImemCacheKey, (u64, Arc<DecodedImemCacheEntry>)>,
+    /// Cumulative cache hit counter.
+    hits: u64,
+    /// Cumulative cache miss counter.
+    misses: u64,
+}
+
+impl Default for DecodedImemProgramCache {
+    fn default() -> Self {
+        Self::new(DEFAULT_IMEM_PROGRAM_CACHE_CAPACITY)
+    }
+}
+
+impl DecodedImemProgramCache {
+    /// Creates an empty [`DecodedImemProgramCache`] bounded to `max_entries.max(1)` entries.
+    ///
+    /// # Arguments
+    ///
+    /// * `max_entries` - Maximum number of cached program entries before LRU eviction.
+    #[must_use]
+    pub const fn new(max_entries: usize) -> Self {
+        let cap = if max_entries == 0 { 1 } else { max_entries };
+        Self {
+            max_entries: cap,
+            access_tick: 0,
+            entries: BTreeMap::new(),
+            hits: 0,
+            misses: 0,
+        }
+    }
+
+    /// Looks up `key` in the cache, updating its LRU timestamp and incrementing `hits` or `misses`.
+    ///
+    /// # Arguments
+    ///
+    /// * `key` - [`DecodedImemCacheKey`] identifying the `IMEM` + `CMEM` snapshot.
+    #[must_use]
+    pub fn get(&mut self, key: &DecodedImemCacheKey) -> Option<Arc<DecodedImemCacheEntry>> {
+        self.access_tick = self.access_tick.wrapping_add(1);
+        let tick = self.access_tick;
+        if let Some((last_tick, entry)) = self.entries.get_mut(key) {
+            *last_tick = tick;
+            self.hits = self.hits.saturating_add(1);
+            Some(Arc::clone(entry))
+        } else {
+            self.misses = self.misses.saturating_add(1);
+            None
+        }
+    }
+
+    /// Inserts `entry` under `key`, evicting the least-recently-used entry if at capacity.
+    ///
+    /// # Arguments
+    ///
+    /// * `key` - [`DecodedImemCacheKey`] identifying the `IMEM` + `CMEM` snapshot.
+    /// * `entry` - Decoded [`DecodedImemCacheEntry`] to cache.
+    pub fn insert(&mut self, key: DecodedImemCacheKey, entry: Arc<DecodedImemCacheEntry>) {
+        if !self.entries.contains_key(&key) && self.entries.len() >= self.max_entries {
+            self.entries
+                .iter()
+                .min_by_key(|(_, (tick, _))| *tick)
+                .map(|(&k, _)| k)
+                .into_iter()
+                .for_each(|victim| {
+                    self.entries.remove(&victim);
+                });
+        }
+        self.access_tick = self.access_tick.wrapping_add(1);
+        self.entries.insert(key, (self.access_tick, entry));
+    }
+
+    /// Clears all cached entries and resets hit/miss counters.
+    pub fn clear(&mut self) {
+        self.entries.clear();
+        self.hits = 0;
+        self.misses = 0;
+    }
+
+    /// Returns `(entry_count, hits, misses)` telemetry for cache verification.
+    #[must_use]
+    pub fn stats(&self) -> (usize, u64, u64) {
+        (self.entries.len(), self.hits, self.misses)
+    }
+}
+
+/// Computes a 64-bit `(byte_len, fnv1a64)` content key for a serialized CMEM `.rodata` blob.
+///
+/// # Arguments
+///
+/// * `cmem_bytes` - Serialized [`CompiledProgram`] byte payload.
+fn compute_cmem_rodata_key(cmem_bytes: &[u8]) -> (usize, u64) {
+    let mut h = 0xCBF2_9CE4_8422_2325_u64;
+    for &b in cmem_bytes {
+        h ^= u64::from(b);
+        h = h.wrapping_mul(0x0100_0000_01B3);
+    }
+    (cmem_bytes.len(), h)
+}
+
+/// Process-wide map from `(byte_len, fnv1a64)` CMEM digest to pre-compiled [`CompiledProgram`].
+type PrecompiledCmemMap = BTreeMap<(usize, u64), Arc<CompiledProgram>>;
+
+/// Returns the bounded process-wide pre-compiled CMEM `.rodata` [`CompiledProgram`] cache,
+/// avoiding redundant `CompiledProgram::deserialize` re-compilation on first execution.
+fn global_precompiled_cmem_cache() -> &'static Mutex<PrecompiledCmemMap> {
+    static PRE_CACHE: OnceLock<Mutex<PrecompiledCmemMap>> = OnceLock::new();
+    PRE_CACHE.get_or_init(|| Mutex::new(BTreeMap::new()))
+}
+
+/// Pre-registers an already-compiled [`CompiledProgram`] under its serialized `cmem_bytes` digest
+/// so the first `IMEM`+`CMEM` dispatch reuses `Arc<CompiledProgram>` without re-running compilation.
+///
+/// # Arguments
+///
+/// * `cmem_bytes` - Serialized bytes produced by [`CompiledProgram::serialize`].
+/// * `program` - Already-compiled [`CompiledProgram`] corresponding to `cmem_bytes`.
+pub fn register_precompiled_cmem_rodata(cmem_bytes: &[u8], program: &CompiledProgram) {
+    let key = compute_cmem_rodata_key(cmem_bytes);
+    let mut guard = global_precompiled_cmem_cache().lock();
+    if !guard.contains_key(&key) {
+        if guard.len() >= DEFAULT_IMEM_PROGRAM_CACHE_CAPACITY {
+            guard
+                .keys()
+                .next()
+                .copied()
+                .into_iter()
+                .for_each(|first_key| {
+                    guard.remove(&first_key);
+                });
+        }
+        guard.insert(key, Arc::new(program.clone()));
+    }
+}
+
+/// Returns the process-wide [`DecodedImemProgramCache`].
+fn global_imem_program_cache() -> &'static Mutex<DecodedImemProgramCache> {
+    static CACHE: OnceLock<Mutex<DecodedImemProgramCache>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(DecodedImemProgramCache::default()))
+}
+
+thread_local! {
+    /// Per-thread reusable [`TpuCoreVmState`] avoiding 2.5 KiB zero-initialization on `.rodata` dispatches.
+    static THREAD_RODATA_CORE_VM: std::cell::RefCell<TpuCoreVmState> =
+        const { std::cell::RefCell::new(TpuCoreVmState::new()) };
 }
 
 /// 32-byte binary trace record emitted by hardware into `HBM[0x00E0_0000]` (`HardwareTraceRingRecord`).
@@ -276,13 +701,14 @@ impl VirtualIciTorusFabric {
         Ok(())
     }
 
-    /// Posts `local_bytes` to collective `sync_flag_id` for `device_id` and reduces across all currently posted peers.
+    /// Posts `local_bytes` to collective `sync_flag_id` for `device_id` and reduces across all currently posted peers
+    /// directly over native `F32`/`BF16`/`S32` slices without intermediate `Vec<f64>` round-trips.
     ///
     /// # Arguments
     ///
     /// * `sync_flag_id` - Collective barrier `SyncFlag` ID.
     /// * `device_id` - Participating [`DeviceId`].
-    /// * `collective_op` - Collective opcode (`14 = AllReduceSum`, `16 = AllReduceMax`, `17 = AllReduceMin`).
+    /// * `collective_op` - Collective opcode (`14 = AllReduceSum`, `15 = AllReduceProd`, `16 = AllReduceMax`, `17 = AllReduceMin`).
     /// * `elem_type` - Tensor [`ElementType`].
     /// * `local_bytes` - Local operand tensor bytes.
     #[must_use]
@@ -311,18 +737,115 @@ impl VirtualIciTorusFabric {
         if peers.len() <= 1 {
             return local_bytes.to_vec();
         }
-        let mut acc = elem_type.unpack_to_f64_vec(peers.first().map_or(&[], Vec::as_slice));
-        for peer in peers.iter().skip(1) {
-            let vals = elem_type.unpack_to_f64_vec(peer);
-            for (d, &v) in acc.iter_mut().zip(vals.iter()) {
-                *d = match collective_op {
-                    16 => d.max(v),
-                    17 => d.min(v),
-                    _ => *d + v,
-                };
-            }
+        let red_op = match collective_op {
+            15 => CollectiveReductionOp::Product,
+            16 => CollectiveReductionOp::Max,
+            17 => CollectiveReductionOp::Min,
+            _ => CollectiveReductionOp::Sum,
+        };
+        let mut iter = peers.into_iter();
+        let mut acc = iter.next().unwrap_or_default();
+        for peer in iter {
+            acc = IciCollectiveEngine::reduce_pair_typed(&acc, &peer, elem_type, red_op);
         }
-        elem_type.pack_from_f64_slice(&acc)
+        acc
+    }
+
+    /// Executes a hardware [`IciOpticalRdmaRingProgram`] directly between chip [`SparseHbmStore`] instances
+    /// attached to this optical ICI torus fabric without host-CPU bounce-buffer staging copies, returning the
+    /// final synchronized `SyncFlag` value.
+    ///
+    /// # Arguments
+    ///
+    /// * `program` - Synthesized [`IciOpticalRdmaRingProgram`].
+    /// * `participants` - Ordered `(DeviceId, src_hbm_addr, dst_hbm_addr)` entries for each participating rank.
+    /// * `payload_bytes` - Per-rank input tensor byte length (`src_hbm_addr`).
+    /// * `elem_type` - Tensor [`ElementType`].
+    /// * `reduction_op` - [`CollectiveReductionOp`] combiner.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LibTpuError::DeviceNotFound`] if any participant [`DeviceId`] is not attached to this fabric.
+    pub fn execute_optical_rdma_ring_program(
+        &self,
+        program: &IciOpticalRdmaRingProgram,
+        participants: &[(DeviceId, u64, u64)],
+        payload_bytes: usize,
+        elem_type: ElementType,
+        reduction_op: CollectiveReductionOp,
+    ) -> LibTpuResult<u64> {
+        let mut hbm_handles = Vec::with_capacity(participants.len());
+        {
+            let guard = self.chip_hbms.lock();
+            for &(dev_id, _, _) in participants {
+                let Some(h) = guard.get(&dev_id).cloned() else {
+                    drop(guard);
+                    return Err(LibTpuError::DeviceNotFound {
+                        device_id: dev_id.0,
+                    });
+                };
+                hbm_handles.push(h);
+            }
+            drop(guard);
+        }
+        let rank_inputs: Vec<Vec<u8>> = hbm_handles
+            .iter()
+            .zip(participants.iter())
+            .map(|(hbm, &(_, src_addr, _))| hbm.lock().read_bytes(src_addr, payload_bytes))
+            .collect();
+        let mesh =
+            ChipCoordinates::new(u32::try_from(participants.len().max(1)).unwrap_or(1), 1, 1);
+        let rank_outputs: Vec<Vec<u8>> = match program.collective_kind {
+            IciHardwareCollectiveKind::AllReduce => {
+                IciCollectiveEngine::execute_all_reduce_scheduled(
+                    IciCollectiveAlgorithm::MultiRing,
+                    mesh,
+                    &rank_inputs,
+                    elem_type,
+                    reduction_op,
+                )
+                .0
+            }
+            IciHardwareCollectiveKind::ReduceScatter => {
+                IciCollectiveEngine::execute_reduce_scatter_scheduled(
+                    IciCollectiveAlgorithm::MultiRing,
+                    mesh,
+                    &rank_inputs,
+                    elem_type,
+                    reduction_op,
+                )
+                .0
+            }
+            IciHardwareCollectiveKind::AllGather => {
+                IciCollectiveEngine::execute_all_gather_scheduled(
+                    IciCollectiveAlgorithm::MultiRing,
+                    mesh,
+                    &rank_inputs,
+                    elem_type,
+                )
+                .0
+            }
+            IciHardwareCollectiveKind::AllToAll | IciHardwareCollectiveKind::RaggedAllToAll => {
+                IciCollectiveEngine::execute_all_to_all_typed(&rank_inputs, elem_type)
+            }
+            IciHardwareCollectiveKind::CollectivePermute => {
+                let n = rank_inputs.len();
+                (0..n)
+                    .map(|dst| {
+                        let src = (dst + n.saturating_sub(1)) % n.max(1);
+                        rank_inputs.get(src).cloned().unwrap_or_default()
+                    })
+                    .collect()
+            }
+        };
+        for ((hbm, &(_, _, dst_addr)), out_bytes) in hbm_handles
+            .iter()
+            .zip(participants.iter())
+            .zip(rank_outputs.iter())
+        {
+            hbm.lock().write_bytes(dst_addr, out_bytes);
+        }
+        Ok(u64::from(program.completion_sync_flag.0))
     }
 }
 
@@ -343,12 +866,52 @@ pub struct BitstreamExecutionSummary {
     pub trace_records_emitted: u32,
 }
 
+/// Execution dispatch target selected by presence of deserialized `CMEM` `.rodata`.
+enum ExecBackend<'a> {
+    /// Structured `.rodata` [`CompiledProgram`] evaluated via [`THREAD_RODATA_CORE_VM`].
+    Rodata(&'a CompiledProgram),
+    /// Raw binary VLIW / `SparseCore` architectural register state machine.
+    ArchitecturalVm(Box<TpuCoreVmState>),
+}
+
 /// Cycle-accurate binary bitstream engine decoding real `jfc..iwc` and `SparseCore` V2/V3
 /// instructions directly from virtual HBM (`ArchitecturalBitStreamEngine`).
 #[derive(Debug, Default)]
 pub struct ArchitecturalBitStreamEngine;
 
 impl ArchitecturalBitStreamEngine {
+    /// Increments the active hardware profiler session counter so per-bundle `HardwareTraceRingRecord`
+    /// entries are serialized into `HBM[0x00E0_0000]`.
+    pub fn begin_profiler_session() {
+        let _guard = PROFILER_SESSION_LOCK.lock();
+        let cur = ACTIVE_PROFILER_SESSIONS.load(Ordering::Relaxed);
+        ACTIVE_PROFILER_SESSIONS.store(cur.saturating_add(1), Ordering::Relaxed);
+    }
+
+    /// Decrements the active hardware profiler session counter (saturating at `0`).
+    pub fn end_profiler_session() {
+        let _guard = PROFILER_SESSION_LOCK.lock();
+        let cur = ACTIVE_PROFILER_SESSIONS.load(Ordering::Relaxed);
+        ACTIVE_PROFILER_SESSIONS.store(cur.saturating_sub(1), Ordering::Relaxed);
+    }
+
+    /// Returns the number of currently active hardware profiler sessions.
+    #[must_use]
+    pub fn active_profiler_sessions() -> u32 {
+        ACTIVE_PROFILER_SESSIONS.load(Ordering::Relaxed)
+    }
+
+    /// Returns `(entry_count, hits, misses)` telemetry from the global [`DecodedImemProgramCache`].
+    #[must_use]
+    pub fn program_cache_stats() -> (usize, u64, u64) {
+        global_imem_program_cache().lock().stats()
+    }
+
+    /// Clears all entries and resets counters in the global [`DecodedImemProgramCache`].
+    pub fn clear_program_cache() {
+        global_imem_program_cache().lock().clear();
+    }
+
     /// Fetches, decodes, and executes the relocated binary VLIW bitstream at `HBM[imem_iova]`
     /// (plus optional `.rodata` CMEM descriptors at `HBM[0x00A0_0000]` and `SparseCore` V2/V3
     /// stream at `HBM[0x00C0_0000]`) directly over `hbm`.
@@ -401,66 +964,132 @@ impl ArchitecturalBitStreamEngine {
             });
         }
 
-        // 1. Fetch & decode real generation-encoded VLIW bundles from HBM IMEM
-        let raw_imem = hbm.lock().read_bytes(imem_iova, imem_byte_len);
-        let mut bundles: Vec<LloBundle> = Vec::with_capacity(imem_byte_len / bundle_width);
-        for (idx, chunk) in raw_imem.chunks_exact(bundle_width).enumerate() {
-            bundles.push(
-                decode_bundle_for_generation(generation, chunk).map_err(|e| {
-                    LibTpuError::VliwIsaCodecError {
-                        generation_code: "imem_decode",
-                        bundle_offset: idx * bundle_width,
-                        reason: e.to_string(),
-                    }
-                })?,
-            );
-        }
-
-        // 2. Stage input HBM slices into architectural VREG tiles (`v0, v1, ...`) & optional CMEM descriptors
-        let mut core_vm = TpuCoreVmState::new();
-        let mut cmem_output_slots: Vec<u8> = Vec::new();
-        let mut rodata_prog_opt: Option<CompiledProgram> = None;
-        let has_cmem_rodata = if cmem_byte_len > 0 {
-            let cmem_blob = hbm.lock().read_bytes(HBM_CMEM_RODATA_BASE, cmem_byte_len);
-            if let Ok(rodata_prog) = CompiledProgram::deserialize(&cmem_blob) {
-                let default_et = rodata_prog
-                    .output_shapes
-                    .first()
-                    .map_or(ElementType::F32, |s| s.element_type);
-                for (b_idx, inst_bundle) in rodata_prog.instruction_bundles.iter().enumerate() {
-                    let pc_key = u32::try_from(b_idx * 64).unwrap_or(0);
-                    core_vm.imem_attr_table.insert(
-                        pc_key,
-                        ImemAttributeEntry {
-                            bundle: inst_bundle.clone(),
-                            elem_type: default_et,
-                        },
-                    );
-                }
-                for &slot in &rodata_prog.output_slots {
-                    cmem_output_slots.push((slot & 255) as u8);
-                }
-                rodata_prog_opt = Some(rodata_prog);
-                true
-            } else {
-                false
-            }
+        // 1. Fingerprint HBM IMEM + CMEM ranges and lookup in `DecodedImemProgramCache`
+        let content_hash64 =
+            hbm.lock()
+                .imem_cmem_content_hash64(imem_iova, imem_byte_len, cmem_byte_len);
+        let cache_key = DecodedImemCacheKey {
+            imem_iova,
+            imem_byte_len,
+            cmem_byte_len,
+            generation_code: generation as u8,
+            content_hash64,
+        };
+        let cached_opt = global_imem_program_cache().lock().get(&cache_key);
+        let decoded_entry = if let Some(hit) = cached_opt {
+            hit
         } else {
-            false
+            let (raw_imem, cmem_blob) = {
+                let hbm_guard = hbm.lock();
+                let im = hbm_guard.read_bytes(imem_iova, imem_byte_len);
+                let cm = if cmem_byte_len > 0 {
+                    hbm_guard.read_bytes(HBM_CMEM_RODATA_BASE, cmem_byte_len)
+                } else {
+                    Vec::new()
+                };
+                (im, cm)
+            };
+            let mut bundles: Vec<LloBundle> = Vec::with_capacity(imem_byte_len / bundle_width);
+            for (idx, chunk) in raw_imem.chunks_exact(bundle_width).enumerate() {
+                bundles.push(
+                    decode_bundle_for_generation(generation, chunk).map_err(|e| {
+                        LibTpuError::VliwIsaCodecError {
+                            generation_code: "imem_decode",
+                            bundle_offset: idx * bundle_width,
+                            reason: e.to_string(),
+                        }
+                    })?,
+                );
+            }
+            let mut cmem_output_slots: Vec<u8> = Vec::new();
+            let rodata_prog = if cmem_byte_len > 0 {
+                let pre_hit = global_precompiled_cmem_cache()
+                    .lock()
+                    .get(&compute_cmem_rodata_key(&cmem_blob))
+                    .cloned();
+                if let Some(arc_prog) = pre_hit {
+                    for &slot in &arc_prog.output_slots {
+                        cmem_output_slots.push((slot & 255) as u8);
+                    }
+                    Some(arc_prog)
+                } else if let Ok(prog) = CompiledProgram::deserialize(&cmem_blob) {
+                    for &slot in &prog.output_slots {
+                        cmem_output_slots.push((slot & 255) as u8);
+                    }
+                    Some(Arc::new(prog))
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            let entry = Arc::new(DecodedImemCacheEntry {
+                bundles,
+                rodata_prog,
+                cmem_output_slots,
+            });
+            global_imem_program_cache()
+                .lock()
+                .insert(cache_key, Arc::clone(&entry));
+            entry
         };
 
-        let mut hbm_input_vecs: Vec<Vec<u8>> = Vec::with_capacity(inputs.len());
-        for (slot_idx, &(addr, len)) in inputs.iter().enumerate() {
-            if addr != 0 && len > 0 {
-                let bytes = hbm.lock().read_bytes(addr, len);
-                hbm_input_vecs.push(bytes.clone());
-                let v_idx = (slot_idx & 255) as u8;
-                core_vm.vreg_tiles.insert(v_idx, bytes.clone());
-                core_vm
-                    .vmem_allocations
-                    .insert((slot_idx as u64) * 256, bytes);
-            } else {
-                hbm_input_vecs.push(Vec::new());
+        let bundles = &decoded_entry.bundles;
+        let record_trace_ring = Self::active_profiler_sessions() > 0;
+
+        // 2. Stage input HBM slices into pooled `TypedRegisterSlot`s (when `.rodata` is active) or architectural VREG tiles
+        let mut exec_backend = decoded_entry.rodata_prog.as_deref().map_or_else(
+            || ExecBackend::ArchitecturalVm(Box::default()),
+            ExecBackend::Rodata,
+        );
+        let mut typed_rodata_inputs: Vec<TypedRegisterSlot> = match exec_backend {
+            ExecBackend::Rodata(_) => Vec::with_capacity(inputs.len()),
+            ExecBackend::ArchitecturalVm(_) => Vec::new(),
+        };
+        match exec_backend {
+            ExecBackend::Rodata(rodata_prog) => {
+                ExecutionScratchPool::with_thread_local(|pool| {
+                    let hbm_guard = hbm.lock();
+                    for (slot_idx, &(addr, len)) in inputs.iter().enumerate() {
+                        if addr != 0 && len > 0 {
+                            let is_f32_param = (len % 4) == 0
+                                && rodata_prog
+                                    .parameter_shapes
+                                    .get(slot_idx)
+                                    .is_some_and(|s| s.element_type == ElementType::F32);
+                            if is_f32_param {
+                                let n = len / 4;
+                                let mut f32_buf = pool.take_f32(n);
+                                f32_buf.resize(n, 0.0_f32);
+                                hbm_guard.read_into(
+                                    addr,
+                                    bytemuck::cast_slice_mut::<f32, u8>(&mut f32_buf),
+                                );
+                                typed_rodata_inputs.push(TypedRegisterSlot::F32(f32_buf));
+                            } else {
+                                let mut byte_buf = pool.take_bytes(len);
+                                byte_buf.resize(len, 0_u8);
+                                hbm_guard.read_into(addr, &mut byte_buf);
+                                typed_rodata_inputs.push(TypedRegisterSlot::Bytes(byte_buf));
+                            }
+                        } else {
+                            typed_rodata_inputs.push(TypedRegisterSlot::Bytes(Vec::new()));
+                        }
+                    }
+                    drop(hbm_guard);
+                });
+            }
+            ExecBackend::ArchitecturalVm(ref mut vm) => {
+                let hbm_guard = hbm.lock();
+                for (slot_idx, &(addr, len)) in inputs.iter().enumerate() {
+                    if addr != 0 && len > 0 {
+                        let bytes = hbm_guard.read_bytes(addr, len);
+                        let v_idx = (slot_idx & 255) as u8;
+                        vm.vreg_tiles.insert(v_idx, bytes.clone());
+                        vm.vmem_allocations.insert((slot_idx as u64) * 256, bytes);
+                    }
+                }
+                drop(hbm_guard);
             }
         }
 
@@ -488,18 +1117,16 @@ impl ArchitecturalBitStreamEngine {
             cur_cycle = cur_cycle.saturating_add(unit_cycles + stall);
 
             let pc_key = u32::try_from(b_idx * 64).unwrap_or(0);
-            core_vm.pc = pc_key;
-            if !has_cmem_rodata {
-                core_vm.step_vliw_bundle(bundle);
-            }
-            if let Some(attr_entry) = core_vm.imem_attr_table.get(&pc_key) {
-                last_written_dst_vreg = (attr_entry.bundle.output_slot & 255) as u8;
-            } else if m0.opcode != 0 {
-                last_written_dst_vreg = (m0.acc_vreg & 255) as u8;
-            } else if v0.opcode != 0 {
-                last_written_dst_vreg = (v0.dst_vreg & 255) as u8;
-            } else if x0.opcode != 0 {
-                last_written_dst_vreg = (x0.dst_vreg & 255) as u8;
+            if let ExecBackend::ArchitecturalVm(ref mut vm) = exec_backend {
+                vm.pc = pc_key;
+                vm.step_vliw_bundle(bundle);
+                if m0.opcode != 0 {
+                    last_written_dst_vreg = (m0.acc_vreg & 255) as u8;
+                } else if v0.opcode != 0 {
+                    last_written_dst_vreg = (v0.dst_vreg & 255) as u8;
+                } else if x0.opcode != 0 {
+                    last_written_dst_vreg = (x0.dst_vreg & 255) as u8;
+                }
             }
 
             if bundle.dma_slot.sync_flag_id != 0 {
@@ -507,12 +1134,11 @@ impl ArchitecturalBitStreamEngine {
             }
 
             // Collective RDMA over 3D torus ICI fabric when `collective_op >= 14`
-            if !has_cmem_rodata
+            if let (ExecBackend::ArchitecturalVm(vm), Some(ici)) = (&mut exec_backend, fabric)
                 && bundle.dma_slot.collective_op >= 14
-                && let Some(ici) = fabric
             {
                 let empty_tile: &[u8] = &[];
-                let cur_tile = core_vm
+                let cur_tile = vm
                     .vreg_tiles
                     .get(&last_written_dst_vreg)
                     .map_or(empty_tile, Vec::as_slice);
@@ -525,37 +1151,40 @@ impl ArchitecturalBitStreamEngine {
                     et,
                     cur_tile,
                 );
-                core_vm.vreg_tiles.insert(last_written_dst_vreg, reduced);
+                vm.vreg_tiles.insert(last_written_dst_vreg, reduced);
             }
 
-            let mxu_dim: u64 = if matches!(generation, TpuGeneration::V6e | TpuGeneration::V7x) {
-                256
-            } else {
-                128
-            };
-            let flops = if mxu_active {
-                2 * mxu_dim * mxu_dim * 8
-            } else if vec_active {
-                8 * 128
-            } else {
-                0
-            };
-            let rec = HardwareTraceRingRecord {
-                start_cycle: step_start,
-                duration_cycles: u32::try_from(cur_cycle - step_start).unwrap_or(1),
-                pc_offset: u32::try_from(b_idx * bundle_width).unwrap_or(0),
-                flops_retired: flops,
-                hbm_bytes_transferred: if bundle.dma_slot.dma_opcode != 0 {
-                    4096
+            if record_trace_ring {
+                let mxu_dim: u64 = if matches!(generation, TpuGeneration::V6e | TpuGeneration::V7x)
+                {
+                    256
+                } else {
+                    128
+                };
+                let flops = if mxu_active {
+                    2 * mxu_dim * mxu_dim * 8
+                } else if vec_active {
+                    8 * 128
                 } else {
                     0
-                },
-                unit_tag: 1,
-            };
-            let ring_off = HBM_XPLANE_TRACE_RING_BASE + u64::from(*trace_cursor & 1023) * 32;
-            hbm.lock().write_bytes(ring_off, &rec.to_le_bytes());
-            *trace_cursor = trace_cursor.wrapping_add(1);
-            trace_emitted += 1;
+                };
+                let rec = HardwareTraceRingRecord {
+                    start_cycle: step_start,
+                    duration_cycles: u32::try_from(cur_cycle - step_start).unwrap_or(1),
+                    pc_offset: u32::try_from(b_idx * bundle_width).unwrap_or(0),
+                    flops_retired: flops,
+                    hbm_bytes_transferred: if bundle.dma_slot.dma_opcode != 0 {
+                        4096
+                    } else {
+                        0
+                    },
+                    unit_tag: 1,
+                };
+                let ring_off = HBM_XPLANE_TRACE_RING_BASE + u64::from(*trace_cursor & 1023) * 32;
+                hbm.lock().write_bytes(ring_off, &rec.to_le_bytes());
+                *trace_cursor = trace_cursor.wrapping_add(1);
+                trace_emitted += 1;
+            }
         }
 
         // 4. Fetch & decode optional SparseCore V2 (16 B) or V3 (24 B) binary stream from `HBM[0x00C0_0000]`
@@ -577,7 +1206,7 @@ impl ArchitecturalBitStreamEngine {
                     let step_start = cur_cycle;
                     cur_cycle = cur_cycle.saturating_add(4);
                     max_sync_flag = max_sync_flag.max(u64::from(inst.sync_flag_id));
-                    if !has_cmem_rodata
+                    if let ExecBackend::ArchitecturalVm(ref mut vm) = exec_backend
                         && inst.op == SparseCoreOp::SpmemGatherDma
                         && let (Some(&(tbl_addr, tbl_len)), Some(&(idx_addr, idx_len))) =
                             (inputs.first(), inputs.get(1))
@@ -589,38 +1218,33 @@ impl ArchitecturalBitStreamEngine {
                                 g.read_bytes(idx_addr, idx_len),
                             )
                         };
-                        let tbl_f = ElementType::F32.unpack_to_f64_vec(&tbl_bytes);
-                        let indices = ElementType::S32.unpack_to_i64_vec(&idx_bytes);
-                        if !tbl_f.is_empty() && !indices.is_empty() {
-                            let row_width = (tbl_f.len() / indices.len().max(1)).max(1);
-                            let mut gathered = Vec::with_capacity(indices.len() * row_width);
-                            let num_rows = (tbl_f.len() / row_width).max(1);
-                            for &raw_row in &indices {
-                                let r = usize::try_from(raw_row.max(0)).unwrap_or(0) % num_rows;
-                                for c in 0..row_width {
-                                    gathered
-                                        .push(tbl_f.get(r * row_width + c).copied().unwrap_or(0.0));
-                                }
-                            }
-                            core_vm.vreg_tiles.insert(
-                                last_written_dst_vreg,
-                                ElementType::F32.pack_from_f64_slice(&gathered),
-                            );
+                        let row_et = if inst.quant_mode == 1 {
+                            ElementType::Bf16
+                        } else {
+                            ElementType::F32
+                        };
+                        let gathered = EmbeddingGatherDedupEngine::forward_gather_raw_rows(
+                            &tbl_bytes, &idx_bytes, row_et, 0,
+                        );
+                        if !gathered.is_empty() {
+                            vm.vreg_tiles.insert(last_written_dst_vreg, gathered);
                         }
                     }
-                    let rec = HardwareTraceRingRecord {
-                        start_cycle: step_start,
-                        duration_cycles: 4,
-                        pc_offset: u32::try_from(idx * 24).unwrap_or(0),
-                        flops_retired: u64::from(inst.vector_lanes) * 4,
-                        hbm_bytes_transferred: 256,
-                        unit_tag: 2,
-                    };
-                    let ring_off =
-                        HBM_XPLANE_TRACE_RING_BASE + u64::from(*trace_cursor & 1023) * 32;
-                    hbm.lock().write_bytes(ring_off, &rec.to_le_bytes());
-                    *trace_cursor = trace_cursor.wrapping_add(1);
-                    trace_emitted += 1;
+                    if record_trace_ring {
+                        let rec = HardwareTraceRingRecord {
+                            start_cycle: step_start,
+                            duration_cycles: 4,
+                            pc_offset: u32::try_from(idx * 24).unwrap_or(0),
+                            flops_retired: u64::from(inst.vector_lanes) * 4,
+                            hbm_bytes_transferred: 256,
+                            unit_tag: 2,
+                        };
+                        let ring_off =
+                            HBM_XPLANE_TRACE_RING_BASE + u64::from(*trace_cursor & 1023) * 32;
+                        hbm.lock().write_bytes(ring_off, &rec.to_le_bytes());
+                        *trace_cursor = trace_cursor.wrapping_add(1);
+                        trace_emitted += 1;
+                    }
                     sc_retired += 1;
                 }
             } else if (sc_imem_byte_len % SparseCoreV2Codec::BUNDLE_BYTES) == 0 {
@@ -633,19 +1257,43 @@ impl ArchitecturalBitStreamEngine {
                     let step_start = cur_cycle;
                     cur_cycle = cur_cycle.saturating_add(4);
                     max_sync_flag = max_sync_flag.max(u64::from(inst.sync_flag_id));
-                    let rec = HardwareTraceRingRecord {
-                        start_cycle: step_start,
-                        duration_cycles: 4,
-                        pc_offset: u32::try_from(idx * 16).unwrap_or(0),
-                        flops_retired: 256,
-                        hbm_bytes_transferred: 128,
-                        unit_tag: 2,
-                    };
-                    let ring_off =
-                        HBM_XPLANE_TRACE_RING_BASE + u64::from(*trace_cursor & 1023) * 32;
-                    hbm.lock().write_bytes(ring_off, &rec.to_le_bytes());
-                    *trace_cursor = trace_cursor.wrapping_add(1);
-                    trace_emitted += 1;
+                    if let ExecBackend::ArchitecturalVm(ref mut vm) = exec_backend
+                        && inst.op == SparseCoreOp::SpmemGatherDma
+                        && let (Some(&(tbl_addr, tbl_len)), Some(&(idx_addr, idx_len))) =
+                            (inputs.first(), inputs.get(1))
+                    {
+                        let (tbl_bytes, idx_bytes) = {
+                            let g = hbm.lock();
+                            (
+                                g.read_bytes(tbl_addr, tbl_len),
+                                g.read_bytes(idx_addr, idx_len),
+                            )
+                        };
+                        let gathered = EmbeddingGatherDedupEngine::forward_gather_raw_rows(
+                            &tbl_bytes,
+                            &idx_bytes,
+                            ElementType::F32,
+                            0,
+                        );
+                        if !gathered.is_empty() {
+                            vm.vreg_tiles.insert(last_written_dst_vreg, gathered);
+                        }
+                    }
+                    if record_trace_ring {
+                        let rec = HardwareTraceRingRecord {
+                            start_cycle: step_start,
+                            duration_cycles: 4,
+                            pc_offset: u32::try_from(idx * 16).unwrap_or(0),
+                            flops_retired: 256,
+                            hbm_bytes_transferred: 128,
+                            unit_tag: 2,
+                        };
+                        let ring_off =
+                            HBM_XPLANE_TRACE_RING_BASE + u64::from(*trace_cursor & 1023) * 32;
+                        hbm.lock().write_bytes(ring_off, &rec.to_le_bytes());
+                        *trace_cursor = trace_cursor.wrapping_add(1);
+                        trace_emitted += 1;
+                    }
                     sc_retired += 1;
                 }
             } else {
@@ -658,46 +1306,57 @@ impl ArchitecturalBitStreamEngine {
         }
 
         // 5. Commit output VREG tiles or structured `CompiledProgram` results back to output HBM buffers
-        if let Some(ref rodata_prog) = rodata_prog_opt {
-            let structured_outs =
-                core_vm.execute_compiled_program(rodata_prog, hbm_input_vecs, outputs.len());
-            for ((out_idx, &(out_addr, out_len)), out_bytes) in
-                outputs.iter().enumerate().zip(structured_outs)
-            {
-                let candidate_slot = cmem_output_slots
-                    .get(out_idx)
-                    .copied()
-                    .unwrap_or(((inputs.len() + out_idx) & 255) as u8);
-                if out_addr != 0 && out_len > 0 {
-                    let mut padded = vec![0_u8; out_len];
-                    for (d, &s) in padded.iter_mut().zip(out_bytes.iter()) {
-                        *d = s;
+        match exec_backend {
+            ExecBackend::Rodata(rodata_prog) => {
+                let structured_outs = THREAD_RODATA_CORE_VM.with(|cell| {
+                    cell.borrow_mut().execute_compiled_program_typed_slots(
+                        rodata_prog,
+                        typed_rodata_inputs,
+                        outputs.len(),
+                    )
+                });
+                ExecutionScratchPool::with_thread_local(|pool| {
+                    let mut hbm_guard = hbm.lock();
+                    for (&(out_addr, out_len), mut out_bytes) in outputs.iter().zip(structured_outs)
+                    {
+                        if out_addr != 0 && out_len > 0 {
+                            if out_bytes.len() != out_len {
+                                out_bytes.resize(out_len, 0);
+                            }
+                            hbm_guard.write_bytes(out_addr, &out_bytes);
+                        }
+                        pool.recycle_bytes(out_bytes);
                     }
-                    hbm.lock().write_bytes(out_addr, &padded);
-                }
-                core_vm.vreg_tiles.insert(candidate_slot, out_bytes);
+                    drop(hbm_guard);
+                });
             }
-        } else {
-            let mut hbm_guard = hbm.lock();
-            for (out_idx, &(out_addr, out_len)) in outputs.iter().enumerate() {
-                if out_addr == 0 || out_len == 0 {
-                    continue;
+            ExecBackend::ArchitecturalVm(ref vm) => {
+                let mut hbm_guard = hbm.lock();
+                for (out_idx, &(out_addr, out_len)) in outputs.iter().enumerate() {
+                    if out_addr == 0 || out_len == 0 {
+                        continue;
+                    }
+                    let candidate_slot = decoded_entry
+                        .cmem_output_slots
+                        .get(out_idx)
+                        .copied()
+                        .unwrap_or(((inputs.len() + out_idx) & 255) as u8);
+                    let empty_out: &[u8] = &[];
+                    let tile_bytes = vm
+                        .vreg_tiles
+                        .get(&candidate_slot)
+                        .or_else(|| vm.vreg_tiles.get(&last_written_dst_vreg))
+                        .map_or(empty_out, Vec::as_slice);
+                    if tile_bytes.len() == out_len {
+                        hbm_guard.write_bytes(out_addr, tile_bytes);
+                    } else {
+                        let mut padded = vec![0_u8; out_len];
+                        for (d, &s) in padded.iter_mut().zip(tile_bytes.iter()) {
+                            *d = s;
+                        }
+                        hbm_guard.write_bytes(out_addr, &padded);
+                    }
                 }
-                let candidate_slot = cmem_output_slots
-                    .get(out_idx)
-                    .copied()
-                    .unwrap_or(((inputs.len() + out_idx) & 255) as u8);
-                let empty_out: &[u8] = &[];
-                let tile_bytes = core_vm
-                    .vreg_tiles
-                    .get(&candidate_slot)
-                    .or_else(|| core_vm.vreg_tiles.get(&last_written_dst_vreg))
-                    .map_or(empty_out, Vec::as_slice);
-                let mut padded = vec![0_u8; out_len];
-                for (d, &s) in padded.iter_mut().zip(tile_bytes.iter()) {
-                    *d = s;
-                }
-                hbm_guard.write_bytes(out_addr, &padded);
             }
         }
 
@@ -709,5 +1368,281 @@ impl ArchitecturalBitStreamEngine {
             final_sync_flag: max_sync_flag,
             trace_records_emitted: trace_emitted,
         })
+    }
+}
+
+#[cfg(test)]
+#[cfg_attr(coverage_nightly, coverage(off))]
+mod tests {
+    //! Unit tests for [`SparseHbmStore`], [`DecodedImemProgramCache`], [`ArchitecturalBitStreamEngine`],
+    //! and worker-thread `THREAD_RODATA_CORE_VM` TLS teardown.
+
+    use super::*;
+    use crate::compiler::isa::encode_bundle_for_generation;
+    use crate::compiler::sparsecore::{
+        SparseCoreSubcoreKind, SparseCoreV2Instruction, SparseCoreV3Instruction,
+    };
+
+    /// Exercises [`SparseHbmStore`] multi-page slab allocation, unaligned head/tail writes,
+    /// covered `4 KiB` page eviction, slab demotion on overlapping boundaries, `read_into`
+    /// slab boundary crossings, and `cached_imem_hash` range invalidation.
+    #[test]
+    fn test_sparse_hbm_store_slab_demotion_and_hash_invalidation() {
+        let mut store = SparseHbmStore::new();
+        assert_eq!(store.slab_count(), 0);
+        store.write_bytes(0x1000, &[]);
+        let mut empty_dst: [u8; 0] = [];
+        store.read_into(0x1000, &mut empty_dst);
+
+        // Pre-populate a 4 KiB page inside [0x3000_1000, 0x3001_1000) so slab creation removes it
+        store.write_bytes(0x3000_2000, &[0xAA_u8; 64]);
+        // Unaligned write spanning head (2048 B) + 64 KiB slab + tail (512 B)
+        let unaligned_payload = vec![0x5A_u8; 2048 + HBM_SLAB_MIN_BYTES + 512];
+        store.write_bytes(0x3000_0800, &unaligned_payload);
+        assert_eq!(store.slab_count(), 1);
+
+        // In-place write completely inside the 64 KiB slab [0x3000_1000, 0x3001_1000)
+        store.write_bytes(0x3000_2000, &[0x11_u8, 0x22, 0x33, 0x44]);
+        let mut inside_buf = [0_u8; 4];
+        store.read_into(0x3000_2000, &mut inside_buf);
+        assert_eq!(inside_buf, [0x11, 0x22, 0x33, 0x44]);
+
+        // Read starting at slab_base but extending past slab_end (covers read_bytes & read_into L225/L249 F + L270..276)
+        let over_vec = store.read_bytes(0x3000_1000, HBM_SLAB_MIN_BYTES + 128);
+        assert_eq!(over_vec.len(), HBM_SLAB_MIN_BYTES + 128);
+        let mut over_buf = vec![0_u8; HBM_SLAB_MIN_BYTES + 128];
+        store.read_into(0x3000_1000, &mut over_buf);
+        assert_eq!(over_buf.first().copied(), Some(0x5A));
+
+        // Read starting inside predecessor slab and crossing past slab_end (L258 T, L261 T)
+        let mut cross_tail = vec![0_u8; 8192];
+        store.read_into(0x3001_0000, &mut cross_tail);
+        assert_eq!(cross_tail.first().copied(), Some(0x5A));
+
+        // Read completely after predecessor slab (L258 T, L261 F)
+        let mut after_slab = [0_u8; 16];
+        store.read_into(0x3005_0000, &mut after_slab);
+        assert_eq!(after_slab, [0_u8; 16]);
+
+        // Non-overlapping small write after slab (demote_overlapping_slabs pred_end > range_start FALSE)
+        store.write_bytes(0x3005_0000, &[7_u8; 16]);
+        assert_eq!(store.slab_count(), 1);
+
+        // Overlapping write across end of slab -> demotes predecessor slab (pred_end > range_start TRUE)
+        store.write_bytes(0x3001_0800, &[0xCC_u8; 4096]);
+        assert_eq!(store.slab_count(), 0);
+
+        // Create another 64 KiB slab and overlap its start -> demotes via range(range_start..range_end)
+        store.write_bytes(0x4000_1000, &vec![0x77_u8; HBM_SLAB_MIN_BYTES]);
+        assert_eq!(store.slab_count(), 1);
+        store.write_bytes(0x4000_0800, &[0x88_u8; 4096]);
+        assert_eq!(store.slab_count(), 0);
+
+        // Exercise cached_imem_hash at iova >= HBM_XPLANE_TRACE_RING_BASE (both non-overlapping & overlapping writes)
+        let h_a = store.imem_cmem_content_hash64(0x0200_0000, 64, 0);
+        let h_b = store.imem_cmem_content_hash64(0x0200_0000, 128, 0);
+        assert_ne!(h_a, h_b);
+        store.write_bytes(0x01FF_0000, &[1, 2, 3, 4]);
+        assert!(store.cached_imem_hash.is_some());
+        store.write_bytes(0x0200_0010, &[9, 9, 9, 9]);
+        assert!(store.cached_imem_hash.is_none());
+    }
+
+    /// Exercises [`DecodedImemProgramCache`] LRU eviction, duplicate-key update, `new(0)`,
+    /// `stats()`, `clear()`, global program cache helpers, and `register_precompiled_cmem_rodata` eviction.
+    #[test]
+    fn test_decoded_imem_cache_lru_and_precompiled_rodata_cap() -> LibTpuResult<()> {
+        let mut cache = DecodedImemProgramCache::new(0);
+        let entry = Arc::new(DecodedImemCacheEntry {
+            bundles: Vec::new(),
+            rodata_prog: None,
+            cmem_output_slots: Vec::new(),
+        });
+        let k1 = DecodedImemCacheKey {
+            imem_iova: 0x80_0000,
+            imem_byte_len: 64,
+            cmem_byte_len: 0,
+            generation_code: 1,
+            content_hash64: 11,
+        };
+        let k2 = DecodedImemCacheKey {
+            content_hash64: 22,
+            ..k1
+        };
+        cache.insert(k1, Arc::clone(&entry));
+        cache.insert(k1, Arc::clone(&entry));
+        assert!(cache.get(&k1).is_some());
+        cache.insert(k2, Arc::clone(&entry));
+        assert!(cache.get(&k1).is_none());
+        let (cnt, hits, misses) = cache.stats();
+        assert_eq!((cnt, hits, misses), (1, 1, 1));
+        cache.clear();
+        assert_eq!(cache.stats(), (0, 0, 0));
+
+        ArchitecturalBitStreamEngine::clear_program_cache();
+        assert_eq!(ArchitecturalBitStreamEngine::program_cache_stats().0, 0);
+
+        let add_mlir = b"module @m { func.func public @main(%arg0: tensor<4xf32>) -> tensor<4xf32> { %0 = stablehlo.add %arg0, %arg0 : tensor<4xf32> return %0 : tensor<4xf32> } }";
+        let prog = CompiledProgram::compile("mlir", add_mlir, b"")?;
+        for idx in 0_u8..70_u8 {
+            let synthetic_cmem = [idx, 1, 2, 3, 4, 5, 6, 7];
+            register_precompiled_cmem_rodata(&synthetic_cmem, &prog);
+        }
+        Ok(())
+    }
+
+    /// Exercises `execute_from_hbm` trace-ring emission (`MXU`, `Vector`, `Scalar/DMA`, `SparseCore V2/V3`)
+    /// and `end_profiler_session` saturation at zero.
+    #[test]
+    fn test_bitstream_engine_trace_ring_v5p_and_v6e() -> LibTpuResult<()> {
+        while ArchitecturalBitStreamEngine::active_profiler_sessions() > 0 {
+            ArchitecturalBitStreamEngine::end_profiler_session();
+        }
+        ArchitecturalBitStreamEngine::end_profiler_session();
+        assert_eq!(ArchitecturalBitStreamEngine::active_profiler_sessions(), 0);
+
+        let hbm_v5p = Arc::new(Mutex::new(SparseHbmStore::new()));
+        let mut b_mxu = LloBundle::default();
+        if let Some(m0) = b_mxu.matrix_slots.first_mut() {
+            m0.opcode = 1;
+        }
+        b_mxu.dma_slot.dma_opcode = 1;
+        let mut b_vec = LloBundle::default();
+        if let Some(v0) = b_vec.vector_slots.first_mut() {
+            v0.opcode = 1;
+        }
+        let b_nop = LloBundle::default();
+        let mut v5p_imem = Vec::new();
+        for b in [&b_mxu, &b_vec, &b_nop] {
+            v5p_imem.extend_from_slice(&encode_bundle_for_generation(TpuGeneration::V5p, b));
+        }
+        let sc2_scatter = SparseCoreV2Codec::encode(&SparseCoreV2Instruction {
+            subcore: SparseCoreSubcoreKind::Tec,
+            op: SparseCoreOp::SpmemScatterWriteDma,
+            optimizer_id: 0,
+            spmem_offset: 0,
+            hbm_page_offset: 0,
+            transfer_bytes: 64,
+            sync_flag_id: 2,
+        });
+        let sc2_empty_gather = SparseCoreV2Codec::encode(&SparseCoreV2Instruction {
+            subcore: SparseCoreSubcoreKind::Tec,
+            op: SparseCoreOp::SpmemGatherDma,
+            optimizer_id: 0,
+            spmem_offset: 0,
+            hbm_page_offset: 0,
+            transfer_bytes: 64,
+            sync_flag_id: 3,
+        });
+        let mut sc2_stream = Vec::from(sc2_scatter);
+        sc2_stream.extend_from_slice(&sc2_empty_gather);
+        {
+            let mut g = hbm_v5p.lock();
+            g.write_bytes(HBM_IMEM_TENSORCORE_BASE, &v5p_imem);
+            g.write_bytes(HBM_IMEM_SPARSECORE_BASE, &sc2_stream);
+        }
+
+        ArchitecturalBitStreamEngine::begin_profiler_session();
+        let mut cursor_v5p = 0_u32;
+        let sum_v5p = ArchitecturalBitStreamEngine::execute_from_hbm(
+            TpuGeneration::V5p,
+            DeviceId(0),
+            &hbm_v5p,
+            None,
+            HBM_IMEM_TENSORCORE_BASE,
+            v5p_imem.len(),
+            0,
+            sc2_stream.len(),
+            &[(0x1000_0000, 0), (0x1000_1000, 0)],
+            &[(0x1000_2000, 16)],
+            0,
+            &mut cursor_v5p,
+        );
+
+        let trillium_hbm = Arc::new(Mutex::new(SparseHbmStore::new()));
+        let trillium_imem = encode_bundle_for_generation(TpuGeneration::V6e, &b_mxu);
+        let sc3_gather = SparseCoreV3Codec::encode(&SparseCoreV3Instruction {
+            subcore: SparseCoreSubcoreKind::Tec,
+            op: SparseCoreOp::SpmemGatherDma,
+            optimizer_id: 0,
+            quant_mode: 0,
+            vector_lanes: 16,
+            spmem_offset: 0,
+            hbm3e_byte_address: 0x1000_0000,
+            sync_flag_id: 4,
+        });
+        {
+            let mut g = trillium_hbm.lock();
+            g.write_bytes(HBM_IMEM_TENSORCORE_BASE, &trillium_imem);
+            g.write_bytes(HBM_IMEM_SPARSECORE_BASE, &sc3_gather);
+        }
+        let mut trillium_cursor = 0_u32;
+        let trillium_summary = ArchitecturalBitStreamEngine::execute_from_hbm(
+            TpuGeneration::V6e,
+            DeviceId(0),
+            &trillium_hbm,
+            None,
+            HBM_IMEM_TENSORCORE_BASE,
+            trillium_imem.len(),
+            0,
+            sc3_gather.len(),
+            &[],
+            &[],
+            10,
+            &mut trillium_cursor,
+        );
+        ArchitecturalBitStreamEngine::end_profiler_session();
+        assert_eq!(sum_v5p?.trace_records_emitted, 5);
+        assert_eq!(trillium_summary?.trace_records_emitted, 2);
+        Ok(())
+    }
+
+    /// Spawns a worker thread that exercises `THREAD_RODATA_CORE_VM` (plus non-F32/empty rodata input slots)
+    /// and joins it so the thread-local destructor executes on thread exit.
+    #[test]
+    fn test_bitstream_engine_worker_thread_tls_teardown() -> LibTpuResult<()> {
+        let b_nop = LloBundle::default();
+        let worker_mlir = b"module @m { func.func public @main(%arg0: tensor<4xf32>) -> tensor<4xf32> { %0 = stablehlo.add %arg0, %arg0 : tensor<4xf32> return %0 : tensor<4xf32> } }";
+        let prog = CompiledProgram::compile("mlir", worker_mlir, b"")?;
+        let cmem_bytes = prog.serialize();
+        register_precompiled_cmem_rodata(&cmem_bytes, &prog);
+        let rodata_imem = encode_bundle_for_generation(TpuGeneration::V5e, &b_nop);
+
+        let worker = std::thread::spawn(move || -> LibTpuResult<u32> {
+            let hbm_worker = Arc::new(Mutex::new(SparseHbmStore::new()));
+            {
+                let mut g = hbm_worker.lock();
+                g.write_bytes(HBM_IMEM_TENSORCORE_BASE, &rodata_imem);
+                g.write_bytes(HBM_CMEM_RODATA_BASE, &cmem_bytes);
+                g.write_bytes(
+                    0x1000_0000,
+                    &[1_u8, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16],
+                );
+            }
+            let mut tc = 0_u32;
+            let s = ArchitecturalBitStreamEngine::execute_from_hbm(
+                TpuGeneration::V5e,
+                DeviceId(0),
+                &hbm_worker,
+                None,
+                HBM_IMEM_TENSORCORE_BASE,
+                rodata_imem.len(),
+                cmem_bytes.len(),
+                0,
+                &[
+                    (0x1000_0000, 16),
+                    (0, 16),
+                    (0x1000_0000, 0),
+                    (0x1000_0000, 3),
+                ],
+                &[(0x1000_1000, 16)],
+                0,
+                &mut tc,
+            )?;
+            Ok(s.tc_bundles_retired)
+        });
+        let joined = worker.join().unwrap_or(Ok(0))?;
+        assert_eq!(joined, 1);
+        Ok(())
     }
 }

@@ -17,7 +17,8 @@ pub use self::ir::{
     LloBasicBlock, LloBundle, LloFunctionalUnit, LloIr, LloMicroOp, LloRegClass, LloRegOperand,
 };
 pub use self::isel::{
-    LloInstructionSelector, THREEFRY2X32_PARITY, THREEFRY2X32_ROTATIONS, eval_threefry2x32_counter,
+    BitwiseElementwiseFusionKernels, LloInstructionSelector, THREEFRY2X32_PARITY,
+    THREEFRY2X32_ROTATIONS, eval_threefry2x32_counter,
 };
 pub use self::packer::{LloPackedProgram, LloVliwBundlePacker};
 pub use self::pipeliner::{SoftwarePipelinedLoop, SwingModuloPipeliner};

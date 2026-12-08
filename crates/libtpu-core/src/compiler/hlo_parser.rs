@@ -984,6 +984,16 @@ pub fn hlo_ast_to_proto(ast: &AstModule) -> HloModuleProto {
                 Some(MlirAttribute::String(s)) => s.clone(),
                 _ => String::new(),
             };
+            let prec_levels = inst
+                .extra_attrs
+                .get("precision_config")
+                .or_else(|| inst.extra_attrs.get("precision"))
+                .map_or_else(Vec::new, MlirAttribute::as_precision_levels);
+            let precision_config =
+                (!prec_levels.is_empty()).then(|| crate::proto::PrecisionConfig {
+                    operand_precision: prec_levels.iter().map(|l| l.to_xla_proto_i32()).collect(),
+                    algorithm: 0,
+                });
 
             instructions.push(HloInstructionProto {
                 name: inst.name.clone(),
@@ -998,6 +1008,7 @@ pub fn hlo_ast_to_proto(ast: &AstModule) -> HloModuleProto {
                 slice_dimensions,
                 dot_dimension_numbers,
                 padding_config,
+                precision_config,
                 sharding,
                 replica_groups,
                 comparison_direction,
@@ -1302,6 +1313,27 @@ pub fn hlo_proto_to_ast(proto: &HloModuleProto) -> AstModule {
                 extra_attrs.insert(
                     String::from("comparison_direction"),
                     MlirAttribute::String(inst.comparison_direction.clone()),
+                );
+            }
+            if let Some(pc) = &inst.precision_config
+                && (!pc.operand_precision.is_empty() || pc.algorithm != 0)
+            {
+                let resolved = crate::types::PrecisionMode::from_xla_precision_config(
+                    &pc.operand_precision,
+                    pc.algorithm,
+                    result_type.element_type(),
+                );
+                let lvl = match resolved {
+                    crate::types::PrecisionMode::DefaultBf16 => super::ast::PrecisionLevel::Default,
+                    crate::types::PrecisionMode::HighBf16ThreePass => {
+                        super::ast::PrecisionLevel::High
+                    }
+                    crate::types::PrecisionMode::HighestF32
+                    | crate::types::PrecisionMode::ExactF64 => super::ast::PrecisionLevel::Highest,
+                };
+                extra_attrs.insert(
+                    String::from("precision_config"),
+                    MlirAttribute::PrecisionConfig(vec![lvl, lvl]),
                 );
             }
             instructions.push(HloInstructionAst {
@@ -2149,10 +2181,16 @@ fn build_instruction_attrs_from_ast(
             .or_else(|| op.attributes.get("dims"))
             .map_or_else(Vec::new, MlirAttribute::as_usize_vec),
         reduce_dims: attr_usize_vec(&op.attributes, "dimensions"),
-        iota_dim: attr_usize(&op.attributes, "iota_dimension"),
+        iota_dim: op
+            .attributes
+            .get("iota_dimension")
+            .or_else(|| op.attributes.get("dim"))
+            .and_then(MlirAttribute::as_usize)
+            .unwrap_or(0),
         concat_dim: op
             .attributes
             .get("dimension")
+            .or_else(|| op.attributes.get("dim"))
             .or_else(|| op.attributes.get("all_gather_dim"))
             .or_else(|| op.attributes.get("scatter_dimension"))
             .or_else(|| op.attributes.get("concat_dimension"))
@@ -2363,6 +2401,16 @@ fn build_instruction_attrs_from_ast(
             _ => {}
         }
     }
+    let in_elem_type = in_shapes
+        .first()
+        .map_or(out_shape.element_type, |s| s.element_type);
+    let prec_levels = op
+        .attributes
+        .get("precision_config")
+        .or_else(|| op.attributes.get("precision"))
+        .map_or_else(Vec::new, MlirAttribute::as_precision_levels);
+    attrs.precision_mode =
+        super::ast::PrecisionLevel::to_precision_mode(&prec_levels, in_elem_type);
     attrs
 }
 
@@ -2406,6 +2454,14 @@ fn lower_hlo_subcomputation_bundles(
                 .result_type
                 .to_shape()
                 .unwrap_or_else(default_f32_vec4_shape);
+            let sub_in_elem = in_sh
+                .first()
+                .map_or(out_sh.element_type, |s| s.element_type);
+            let sub_prec = sub_inst
+                .extra_attrs
+                .get("precision_config")
+                .or_else(|| sub_inst.extra_attrs.get("precision"))
+                .map_or_else(Vec::new, MlirAttribute::as_precision_levels);
             let sub_attrs = InstructionAttrs {
                 input_shapes: in_sh,
                 output_shape: Some(out_sh.clone()),
@@ -2416,6 +2472,10 @@ fn lower_hlo_subcomputation_bundles(
                 dot_rhs_contracting_dims: sub_inst.dot_dims.rhs_contracting_dimensions.clone(),
                 dot_lhs_batch_dims: sub_inst.dot_dims.lhs_batching_dimensions.clone(),
                 dot_rhs_batch_dims: sub_inst.dot_dims.rhs_batching_dimensions.clone(),
+                precision_mode: super::ast::PrecisionLevel::to_precision_mode(
+                    &sub_prec,
+                    sub_in_elem,
+                ),
                 ..InstructionAttrs::default()
             };
             let out_slot = *next_slot;
@@ -2574,6 +2634,14 @@ fn lower_hlo_computations(ast: &AstModule) -> ParsedHloModule {
                         .to_shape()
                         .unwrap_or_else(default_f32_vec4_shape);
 
+                    let in_elem_type = in_shapes
+                        .first()
+                        .map_or(out_shape.element_type, |s| s.element_type);
+                    let hlo_prec = inst
+                        .extra_attrs
+                        .get("precision_config")
+                        .or_else(|| inst.extra_attrs.get("precision"))
+                        .map_or_else(Vec::new, MlirAttribute::as_precision_levels);
                     let mut attrs = InstructionAttrs {
                         input_shapes: in_shapes,
                         output_shape: Some(out_shape.clone()),
@@ -2588,6 +2656,10 @@ fn lower_hlo_computations(ast: &AstModule) -> ParsedHloModule {
                         sharding_spec: inst.sharding.clone().unwrap_or_default(),
                         reduce_op_kind,
                         sub_computations,
+                        precision_mode: super::ast::PrecisionLevel::to_precision_mode(
+                            &hlo_prec,
+                            in_elem_type,
+                        ),
                         ..InstructionAttrs::default()
                     };
                     if let Some(win) = &inst.window {
@@ -2803,7 +2875,7 @@ fn verify_region_semantics(
 ///
 /// Returns [`LibTpuError`] if lexing or recursive-descent parsing fails.
 pub fn parse_unified_ast_module(text: &str) -> LibTpuResult<AstModule> {
-    let _checked = HloLexer::tokenize_checked(text)?;
+    HloLexer::validate_syntax(text)?;
     let spanned = HloLexer::tokenize_spanned(text);
     let is_hlo = spanned.iter().any(|st| {
         matches!(
@@ -2815,6 +2887,6 @@ pub fn parse_unified_ast_module(text: &str) -> LibTpuResult<AstModule> {
         let mut hlo_parser = HloTextParser::new(&spanned);
         hlo_parser.parse_hlo_module()
     } else {
-        super::parser::parse_mlir_ast_module(text)
+        super::parser::parse_mlir_ast_from_spanned(&spanned)
     }
 }

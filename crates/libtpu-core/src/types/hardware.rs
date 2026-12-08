@@ -6,8 +6,237 @@
 use crate::error::{LibTpuError, LibTpuResult};
 use crate::types::address::{ByteSize, PciDeviceId, PciVendorId};
 use bytemuck::{Pod, Zeroable};
-use derive_more::Display;
+use derive_more::{Display, From, Into};
 use num_enum::{IntoPrimitive, TryFromPrimitive};
+
+/// Minimum valid ASIC PLL clock frequency in kilohertz (`100 MHz`).
+pub const MIN_PLL_FREQUENCY_KHZ: u32 = 100_000;
+
+/// Maximum valid ASIC PLL clock frequency in kilohertz (`5 GHz`).
+pub const MAX_PLL_FREQUENCY_KHZ: u32 = 5_000_000;
+
+/// Maximum number of `DeepSea` torus deadlock-avoidance virtual channels (`VC0..=VC3`).
+pub const MAX_ICI_VIRTUAL_CHANNELS: u8 = 4;
+
+/// Strongly-typed Host Interface Block (`HIB`) silicon revision identifier (`HibRevisionId`).
+#[repr(transparent)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Display, From, Into)]
+#[display("{_0:#010x}")]
+pub struct HibRevisionId(pub u32);
+
+impl HibRevisionId {
+    /// Validates a raw BAR0 HIB revision register read, rejecting `0` and unmapped `PCIe`
+    /// master-abort `0xFFFF_FFFF` completion reads.
+    ///
+    /// # Arguments
+    ///
+    /// * `raw` - Raw 32-bit BAR0 HIB revision value.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LibTpuError::InvalidArgument`] if `raw == 0` or `raw == u32::MAX`.
+    pub fn new(raw: u32) -> LibTpuResult<Self> {
+        if raw == 0 || raw == u32::MAX {
+            return Err(LibTpuError::InvalidArgument {
+                parameter: "hib_revision_id",
+                reason: format!("invalid BAR0 HIB revision {raw:#010x}"),
+            });
+        }
+        Ok(Self(raw))
+    }
+
+    /// Returns the raw 32-bit HIB revision word.
+    #[must_use]
+    pub const fn as_u32(self) -> u32 {
+        self.0
+    }
+}
+
+/// Strongly-typed ASIC PLL clock frequency in kilohertz (`PllFrequencyKhz`).
+#[repr(transparent)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Display, From, Into)]
+#[display("{_0} kHz")]
+pub struct PllFrequencyKhz(pub u32);
+
+impl PllFrequencyKhz {
+    /// Constructs a validated [`PllFrequencyKhz`] within `[100_000, 5_000_000]` kHz (`100 MHz`..`5 GHz`).
+    ///
+    /// # Arguments
+    ///
+    /// * `khz` - Clock frequency in kilohertz.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LibTpuError::InvalidArgument`] if `khz` is outside `[MIN_PLL_FREQUENCY_KHZ, MAX_PLL_FREQUENCY_KHZ]`.
+    pub fn new(khz: u32) -> LibTpuResult<Self> {
+        if !(MIN_PLL_FREQUENCY_KHZ..=MAX_PLL_FREQUENCY_KHZ).contains(&khz) {
+            return Err(LibTpuError::InvalidArgument {
+                parameter: "pll_frequency_khz",
+                reason: format!(
+                    "PLL frequency {khz} kHz outside [{MIN_PLL_FREQUENCY_KHZ}, {MAX_PLL_FREQUENCY_KHZ}]"
+                ),
+            });
+        }
+        Ok(Self(khz))
+    }
+
+    /// Returns the PLL frequency rounded down to whole megahertz (`MHz`).
+    #[must_use]
+    pub const fn to_mhz(self) -> u32 {
+        self.0 / 1_000
+    }
+}
+
+/// Strongly-typed bitmask of ASIC clock and power islands (`ClockIslandMask`).
+#[repr(transparent)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Display, From, Into)]
+#[display("{_0:#018x}")]
+pub struct ClockIslandMask(pub u64);
+
+impl ClockIslandMask {
+    /// Constructs a non-empty [`ClockIslandMask`].
+    ///
+    /// # Arguments
+    ///
+    /// * `mask` - Non-zero 64-bit clock-island bitmask.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LibTpuError::InvalidArgument`] if `mask == 0`.
+    pub fn new(mask: u64) -> LibTpuResult<Self> {
+        if mask == 0 {
+            return Err(LibTpuError::InvalidArgument {
+                parameter: "clock_island_mask",
+                reason: String::from("clock island mask must be non-zero"),
+            });
+        }
+        Ok(Self(mask))
+    }
+
+    /// Returns `true` when every bit set in `required` is also set in `self`.
+    ///
+    /// # Arguments
+    ///
+    /// * `required` - Target [`ClockIslandMask`] whose bits must all be present.
+    #[must_use]
+    pub const fn contains_all(self, required: Self) -> bool {
+        (self.0 & required.0) == required.0
+    }
+
+    /// Returns the bitwise union of `self` and `other`.
+    ///
+    /// # Arguments
+    ///
+    /// * `other` - Additional [`ClockIslandMask`] bits to merge.
+    #[must_use]
+    pub const fn union(self, other: Self) -> Self {
+        Self(self.0 | other.0)
+    }
+}
+
+/// Strongly-typed HIB / BAR2 hardware DMA descriptor queue index (`DmaQueueIndex`).
+#[repr(transparent)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Display, From, Into)]
+#[display("{_0}")]
+pub struct DmaQueueIndex(pub u16);
+
+impl DmaQueueIndex {
+    /// Constructs a bounds-checked [`DmaQueueIndex`] in `0..max_queues`.
+    ///
+    /// # Arguments
+    ///
+    /// * `index` - Zero-based hardware DMA queue ordinal.
+    /// * `max_queues` - Number of hardware DMA queues exposed by the chip's HIB block.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LibTpuError::InvalidArgument`] if `index >= max_queues`.
+    pub fn new(index: u16, max_queues: u16) -> LibTpuResult<Self> {
+        if index >= max_queues {
+            return Err(LibTpuError::InvalidArgument {
+                parameter: "dma_queue_index",
+                reason: format!("DMA queue index {index} >= max_queues {max_queues}"),
+            });
+        }
+        Ok(Self(index))
+    }
+
+    /// Returns the raw 16-bit DMA queue index.
+    #[must_use]
+    pub const fn as_u16(self) -> u16 {
+        self.0
+    }
+}
+
+/// Strongly-typed physical Inter-Chip Interconnect (`ICI`) optical/electrical port index (`IciPortId`).
+#[repr(transparent)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Display, From, Into)]
+#[display("{_0}")]
+pub struct IciPortId(pub u8);
+
+impl IciPortId {
+    /// Constructs a generation-checked [`IciPortId`] (`0..4` for 2D torus SKUs, `0..6` for 3D torus SKUs).
+    ///
+    /// # Arguments
+    ///
+    /// * `port` - Zero-based ICI port index (`+X, -X, +Y, -Y[, +Z, -Z]`).
+    /// * `generation` - Target [`TpuGeneration`] defining the physical link count.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LibTpuError::InvalidArgument`] if `u32::from(port) >= generation.ici_link_count()`.
+    pub fn new_for_generation(port: u8, generation: TpuGeneration) -> LibTpuResult<Self> {
+        let max_links = generation.ici_link_count();
+        if u32::from(port) >= max_links {
+            return Err(LibTpuError::InvalidArgument {
+                parameter: "ici_port_id",
+                reason: format!("ICI port {port} exceeds {generation} link count {max_links}"),
+            });
+        }
+        Ok(Self(port))
+    }
+
+    /// Returns the raw 8-bit port ordinal.
+    #[must_use]
+    pub const fn as_u8(self) -> u8 {
+        self.0
+    }
+}
+
+/// Strongly-typed `DeepSea` ICI torus deadlock-avoidance virtual channel identifier (`VirtualChannelId`).
+#[repr(transparent)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Display, From, Into)]
+#[display("VC{_0}")]
+pub struct VirtualChannelId(pub u8);
+
+impl VirtualChannelId {
+    /// Constructs a validated [`VirtualChannelId`] within `0..MAX_ICI_VIRTUAL_CHANNELS` (`VC0..=VC3`).
+    ///
+    /// # Arguments
+    ///
+    /// * `vc` - Zero-based virtual channel index (`0` = pre-dateline, `1` = post-dateline, `2..=3` = control/collective).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LibTpuError::InvalidArgument`] if `vc >= MAX_ICI_VIRTUAL_CHANNELS`.
+    pub fn new(vc: u8) -> LibTpuResult<Self> {
+        if vc >= MAX_ICI_VIRTUAL_CHANNELS {
+            return Err(LibTpuError::InvalidArgument {
+                parameter: "virtual_channel_id",
+                reason: format!(
+                    "virtual channel {vc} >= MAX_ICI_VIRTUAL_CHANNELS ({MAX_ICI_VIRTUAL_CHANNELS})"
+                ),
+            });
+        }
+        Ok(Self(vc))
+    }
+
+    /// Returns the raw 8-bit virtual channel ordinal.
+    #[must_use]
+    pub const fn as_u8(self) -> u8 {
+        self.0
+    }
+}
 
 /// Type alias representing a 2D TPU tile shape (`TileShape`).
 pub type TileShape = (i64, i64);
@@ -786,5 +1015,68 @@ mod tests {
             Some(TpuGeneration::V4)
         );
         assert_eq!(i32::from(TpuGeneration::V7x), 8);
+    }
+
+    #[test]
+    fn test_hardware_bringup_newtypes() {
+        assert!(HibRevisionId::new(0).is_err());
+        assert!(HibRevisionId::new(u32::MAX).is_err());
+        let rev = HibRevisionId::new(0x005e_0102);
+        assert!(rev.is_ok());
+        if let Ok(r) = rev {
+            assert_eq!(r.as_u32(), 0x005e_0102);
+            assert_eq!(u32::from(r), 0x005e_0102);
+            assert_eq!(HibRevisionId::from(0x005e_0102_u32), r);
+            assert_eq!(r.to_string(), "0x005e0102");
+            assert_ne!(format!("{r:?}"), "");
+        }
+
+        assert!(PllFrequencyKhz::new(50_000).is_err());
+        assert!(PllFrequencyKhz::new(9_000_000).is_err());
+        let pll = PllFrequencyKhz::new(1_050_000);
+        assert!(pll.is_ok());
+        if let Ok(p) = pll {
+            assert_eq!(p.to_mhz(), 1_050);
+            assert_eq!(u32::from(p), 1_050_000);
+            assert_eq!(PllFrequencyKhz::from(1_050_000_u32), p);
+            assert_eq!(p.to_string(), "1050000 kHz");
+            assert_ne!(format!("{p:?}"), "");
+        }
+
+        assert!(ClockIslandMask::new(0).is_err());
+        let m1 = ClockIslandMask::new(0b0011).unwrap_or(ClockIslandMask(0));
+        let m2 = ClockIslandMask::new(0b0101).unwrap_or(ClockIslandMask(0));
+        let merged = m1.union(m2);
+        assert_eq!(u64::from(merged), 0b0111);
+        assert_eq!(ClockIslandMask::from(0b0111_u64), merged);
+        assert!(merged.contains_all(m1));
+        assert!(!m1.contains_all(merged));
+        assert_ne!(merged.to_string(), "");
+        assert_ne!(format!("{merged:?}"), "");
+
+        assert!(DmaQueueIndex::new(4, 4).is_err());
+        let q = DmaQueueIndex::new(2, 4).unwrap_or(DmaQueueIndex(0));
+        assert_eq!(q.as_u16(), 2);
+        assert_eq!(u16::from(q), 2);
+        assert_eq!(DmaQueueIndex::from(2_u16), q);
+        assert_eq!(q.to_string(), "2");
+        assert_ne!(format!("{q:?}"), "");
+
+        assert!(IciPortId::new_for_generation(4, TpuGeneration::V6e).is_err());
+        assert!(IciPortId::new_for_generation(6, TpuGeneration::V4).is_err());
+        let port = IciPortId::new_for_generation(5, TpuGeneration::V4).unwrap_or(IciPortId(0));
+        assert_eq!(port.as_u8(), 5);
+        assert_eq!(u8::from(port), 5);
+        assert_eq!(IciPortId::from(5_u8), port);
+        assert_eq!(port.to_string(), "5");
+        assert_ne!(format!("{port:?}"), "");
+
+        assert!(VirtualChannelId::new(4).is_err());
+        let vc = VirtualChannelId::new(1).unwrap_or(VirtualChannelId(0));
+        assert_eq!(vc.as_u8(), 1);
+        assert_eq!(u8::from(vc), 1);
+        assert_eq!(VirtualChannelId::from(1_u8), vc);
+        assert_eq!(vc.to_string(), "VC1");
+        assert_ne!(format!("{vc:?}"), "");
     }
 }

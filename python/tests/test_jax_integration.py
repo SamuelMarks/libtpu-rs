@@ -404,14 +404,15 @@ def test_jax_pallas_mosaic_pure_callback_transformer_and_profiler(tmp_path: Path
         Returns:
             Scalar MSE loss tensor.
         """
-        q = jnp.matmul(tokens, params["wq"])
-        k = jnp.matmul(tokens, params["wk"])
-        v = jnp.matmul(tokens, params["wv"])
-        attn_weights = jax.nn.softmax(jnp.matmul(q, jnp.transpose(k)) * 0.5, axis=-1)
-        hidden = jax.nn.relu(
-            jnp.matmul(jnp.matmul(attn_weights, v) + tokens, params["w1"]) + params["b1"]
-        )
-        preds = jnp.matmul(hidden, params["w2"])
+        hi_prec = jax.lax.Precision.HIGHEST
+        q = jnp.matmul(tokens, params["wq"], precision=hi_prec)
+        k = jnp.matmul(tokens, params["wk"], precision=hi_prec)
+        v = jnp.matmul(tokens, params["wv"], precision=hi_prec)
+        attn_logits = jnp.matmul(q, jnp.transpose(k), precision=hi_prec) * 0.5
+        attn_weights = jax.nn.softmax(attn_logits, axis=-1)
+        attn_ctx = jnp.matmul(attn_weights, v, precision=hi_prec) + tokens
+        hidden = jax.nn.relu(jnp.matmul(attn_ctx, params["w1"], precision=hi_prec) + params["b1"])
+        preds = jnp.matmul(hidden, params["w2"], precision=hi_prec)
         return jnp.mean((preds - targets) ** 2)
 
     rng = np.random.default_rng(42)
@@ -459,6 +460,40 @@ def test_jax_pallas_mosaic_pure_callback_transformer_and_profiler(tmp_path: Path
         jax.device_put(tgt_np, tpu_devs[0]),
     )
     assert float(np.asarray(loss_tpu_1)) < float(np.asarray(loss_tpu_0))
+
+    # Verify XLA-TPU PrecisionConfig parity (DEFAULT BF16, HIGH 3-pass BF16, HIGHEST F32).
+    pa_np = rng.normal(0.0, 1.0, (16, 32)).astype(np.float32)
+    pb_np = rng.normal(0.0, 1.0, (32, 16)).astype(np.float32)
+    pa_tpu = jax.device_put(pa_np, tpu_devs[0])
+    pb_tpu = jax.device_put(pb_np, tpu_devs[0])
+    exact_f64 = (pa_np.astype(np.float64) @ pb_np.astype(np.float64)).astype(np.float32)
+    bf16_mxu_ref = np.asarray(
+        jax.jit(
+            lambda x, y: jnp.matmul(
+                x.astype(jnp.bfloat16),
+                y.astype(jnp.bfloat16),
+                preferred_element_type=jnp.float32,
+            )
+        )(
+            jax.device_put(pa_np, cpu_dev),
+            jax.device_put(pb_np, cpu_dev),
+        )
+    )
+    out_def = np.asarray(
+        jax.jit(lambda x, y: jnp.matmul(x, y, precision=jax.lax.Precision.DEFAULT))(pa_tpu, pb_tpu)
+    )
+    out_high = np.asarray(
+        jax.jit(lambda x, y: jnp.matmul(x, y, precision=jax.lax.Precision.HIGH))(pa_tpu, pb_tpu)
+    )
+    out_highest = np.asarray(
+        jax.jit(lambda x, y: jnp.matmul(x, y, precision=jax.lax.Precision.HIGHEST))(pa_tpu, pb_tpu)
+    )
+    def_vs_mxu = float(np.max(np.abs(out_def - bf16_mxu_ref)))
+    highest_vs_mxu = float(np.max(np.abs(out_highest - bf16_mxu_ref)))
+    assert def_vs_mxu <= 1e-5
+    assert highest_vs_mxu > max(def_vs_mxu * 100.0, 1e-3)
+    np.testing.assert_allclose(out_high, exact_f64, rtol=1e-4, atol=1e-4)
+    np.testing.assert_allclose(out_highest, exact_f64, rtol=1e-5, atol=1e-5)
 
     trace_dir = tmp_path / "jax_trace"
     trace_dir.mkdir()

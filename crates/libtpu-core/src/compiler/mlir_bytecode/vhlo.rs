@@ -1756,7 +1756,7 @@ pub fn downgrade_stablehlo_to_vhlo(
         });
     }
     let mut cloned = module.clone();
-    legalize_chlo_in_ast_module(&mut cloned);
+    super::super::chlo::decompose_chlo_module(&mut cloned);
     for func in &mut cloned.functions {
         downgrade_region_to_vhlo(&mut func.body, target_version)?;
     }

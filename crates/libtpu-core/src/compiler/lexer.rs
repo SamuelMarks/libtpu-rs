@@ -489,40 +489,39 @@ fn winnow_parse_hlo_shape_parts<'a>(
     Ok((dtype.trim(), dims))
 }
 
-/// Computes 1-based `(line, column)` coordinates for a byte `offset` in `src`.
+/// Advances 1-based `(line, col)` coordinates across `bytes[from..to]` in $O(to - from)$ time.
 ///
 /// # Arguments
 ///
-/// * `src` - Full source text.
-/// * `offset` - 0-based byte offset within `src`.
-#[must_use]
-fn byte_offset_to_line_col(src: &str, offset: usize) -> (usize, usize) {
-    let prefix = src.get(..offset).unwrap_or(src);
-    let mut line = 1_usize;
-    let mut col = 1_usize;
-    for ch in prefix.chars() {
-        if ch == '\n' {
-            line += 1;
-            col = 1;
+/// * `bytes` - Full UTF-8 source byte slice.
+/// * `from` - Previous 0-based byte offset.
+/// * `to` - Target 0-based byte offset (`>= from`).
+/// * `line` - Mutable 1-based line counter.
+/// * `col` - Mutable 1-based byte column counter.
+#[inline]
+fn advance_line_col(bytes: &[u8], from: usize, to: usize, line: &mut usize, col: &mut usize) {
+    for &b in bytes.get(from..to).unwrap_or(&[]) {
+        if b == b'\n' {
+            *line += 1;
+            *col = 1;
         } else {
-            col += ch.len_utf8();
+            *col += 1;
         }
     }
-    (line, col)
 }
 
 impl HloLexer {
-    /// Strictly tokenizes a `StableHLO` MLIR or XLA HLO source string into [`HloToken`]s using `winnow`.
+    /// Validates `src` for non-emptiness, closed block comments, closed string quotes, and valid `\xHH` escapes.
     ///
     /// # Arguments
     ///
-    /// * `src` - Source text to tokenize.
+    /// * `src` - Source text to validate.
     ///
     /// # Errors
     ///
     /// Returns [`LibTpuError::HloLexerError`] if `src` is empty, contains an unclosed `/* ... */` block
     /// comment, contains an unclosed string literal, or has a malformed `\xHH` escape sequence.
-    pub fn tokenize_checked(src: &str) -> LibTpuResult<Vec<HloToken>> {
+    pub fn validate_syntax(src: &str) -> LibTpuResult<()> {
         let trimmed = src.trim();
         if trimmed.is_empty() {
             return Err(LibTpuError::HloLexerError {
@@ -613,6 +612,20 @@ impl HloLexer {
                 idx += 1;
             }
         }
+        Ok(())
+    }
+
+    /// Strictly tokenizes a `StableHLO` MLIR or XLA HLO source string into [`HloToken`]s using `winnow`.
+    ///
+    /// # Arguments
+    ///
+    /// * `src` - Source text to tokenize.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LibTpuError::HloLexerError`] if [`Self::validate_syntax`] rejects `src`.
+    pub fn tokenize_checked(src: &str) -> LibTpuResult<Vec<HloToken>> {
+        Self::validate_syntax(src)?;
         Ok(Self::tokenize(src))
     }
 
@@ -635,20 +648,34 @@ impl HloLexer {
     /// * `src` - Source text to tokenize.
     #[must_use]
     pub fn tokenize_spanned(src: &str) -> Vec<SpannedToken> {
+        let bytes = src.as_bytes();
         let total_len = src.len();
         let mut rem = src;
-        let mut out = Vec::new();
+        let mut out = Vec::with_capacity(total_len / 6);
+        let mut prev_offset = 0_usize;
+        let mut cur_line = 1_usize;
+        let mut cur_col = 1_usize;
         loop {
             let _ = skip_whitespace_and_comments(&mut rem);
             let start_offset = total_len.saturating_sub(rem.len());
-            let (line, column) = byte_offset_to_line_col(src, start_offset);
+            advance_line_col(
+                bytes,
+                prev_offset,
+                start_offset,
+                &mut cur_line,
+                &mut cur_col,
+            );
+            prev_offset = start_offset;
+            let line = cur_line;
+            let column = cur_col;
             if let Ok(token) = winnow_lex_one_token(&mut rem) {
                 let end_offset = total_len.saturating_sub(rem.len());
                 let length = end_offset.saturating_sub(start_offset);
-                let (end_line, end_column) = byte_offset_to_line_col(src, end_offset);
+                advance_line_col(bytes, prev_offset, end_offset, &mut cur_line, &mut cur_col);
+                prev_offset = end_offset;
                 out.push(SpannedToken {
                     token,
-                    span: TokenSpan::new(line, column, start_offset, end_line, end_column, length),
+                    span: TokenSpan::new(line, column, start_offset, cur_line, cur_col, length),
                 });
             } else {
                 break;
@@ -926,7 +953,7 @@ impl CompiledProgram {
     ///
     /// Returns [`crate::error::LibTpuError`] if an instruction shape specifies an unsupported [`ElementType`].
     #[allow(clippy::too_many_lines)]
-    pub(super) fn lower_from_hlo_proto(proto: &HloModuleProto) -> LibTpuResult<LoweredModuleTuple> {
+    pub(crate) fn lower_from_hlo_proto(proto: &HloModuleProto) -> LibTpuResult<LoweredModuleTuple> {
         let mut param_shapes = Vec::new();
         let mut slot_shapes = Vec::new();
         let mut root_op = TpuOpCode::Identity;
@@ -1035,6 +1062,24 @@ impl CompiledProgram {
                                         attrs: InstructionAttrs {
                                             input_shapes: vec![inst_shape.clone()],
                                             output_shape: Some(inst_shape.clone()),
+                                            precision_mode: sub_inst
+                                                .precision_config
+                                                .as_ref()
+                                                .map_or_else(
+                                                    || {
+                                                        crate::types::PrecisionMode::from_xla_precision_proto(
+                                                            0,
+                                                            inst_shape.element_type,
+                                                        )
+                                                    },
+                                                    |pc| {
+                                                        crate::types::PrecisionMode::from_xla_precision_config(
+                                                            &pc.operand_precision,
+                                                            pc.algorithm,
+                                                            inst_shape.element_type,
+                                                        )
+                                                    },
+                                                ),
                                             ..InstructionAttrs::default()
                                         },
                                     });
@@ -1069,6 +1114,19 @@ impl CompiledProgram {
                         }
                         replica_groups.push(grp);
                     }
+                    let proto_in_et = in_shapes
+                        .first()
+                        .map_or(inst_shape.element_type, |s| s.element_type);
+                    let proto_prec_mode = inst.precision_config.as_ref().map_or_else(
+                        || crate::types::PrecisionMode::from_xla_precision_proto(0, proto_in_et),
+                        |pc| {
+                            crate::types::PrecisionMode::from_xla_precision_config(
+                                &pc.operand_precision,
+                                pc.algorithm,
+                                proto_in_et,
+                            )
+                        },
+                    );
                     bundles.push(TpuInstructionBundle {
                         pc_offset: pc,
                         opcode: op,
@@ -1085,6 +1143,7 @@ impl CompiledProgram {
                             reduce_op_kind,
                             replica_groups,
                             sub_computations,
+                            precision_mode: proto_prec_mode,
                             ..InstructionAttrs::default()
                         },
                     });
@@ -1351,6 +1410,8 @@ impl CompiledProgram {
             .output_shape
             .as_ref()
             .map_or(default_elem_type, |s| s.element_type);
+        let in_elem_type = input_shapes.first().map_or(elem_type, |s| s.element_type);
+        attrs.precision_mode = Self::parse_precision_mode_attr(line, in_elem_type);
         if let Some((_, after_dense)) = line.split_once("dense<") {
             let inner = after_dense.split('>').next().unwrap_or(after_dense);
             let cleaned: String = inner
@@ -1376,6 +1437,30 @@ impl CompiledProgram {
         attrs
     }
 
+    /// Parses an XLA/StableHLO `precision_config` or `precision` attribute substring from `line`.
+    ///
+    /// # Arguments
+    ///
+    /// * `line` - Instruction source line.
+    /// * `in_elem_type` - Primary input operand [`ElementType`].
+    #[must_use]
+    fn parse_precision_mode_attr(
+        line: &str,
+        in_elem_type: ElementType,
+    ) -> crate::types::PrecisionMode {
+        if matches!(in_elem_type, ElementType::F64 | ElementType::C128) {
+            return crate::types::PrecisionMode::ExactF64;
+        }
+        let upper = line.to_ascii_uppercase();
+        if upper.contains("PRECISION") && upper.contains("HIGHEST") {
+            crate::types::PrecisionMode::HighestF32
+        } else if upper.contains("PRECISION") && upper.contains("HIGH") {
+            crate::types::PrecisionMode::HighBf16ThreePass
+        } else {
+            crate::types::PrecisionMode::DefaultBf16
+        }
+    }
+
     /// Parses an instruction line or mnemonic token into `(TpuOpCode, ElementType, arity, default_dims)`.
     ///
     /// # Arguments
@@ -1398,6 +1483,13 @@ impl CompiledProgram {
             ("minimum", TpuOpCode::MinF32, ElementType::F32, 2, &[4]),
             (
                 "dot_general",
+                TpuOpCode::DotGeneralF32,
+                ElementType::F32,
+                2,
+                &[2, 2],
+            ),
+            (
+                "dotgeneralf32",
                 TpuOpCode::DotGeneralF32,
                 ElementType::F32,
                 2,
@@ -1589,6 +1681,38 @@ impl CompiledProgram {
             ("log_plus_one", TpuOpCode::Log1p, ElementType::F32, 1, &[4]),
             ("log1p", TpuOpCode::Log1p, ElementType::F32, 1, &[4]),
             ("logistic", TpuOpCode::Logistic, ElementType::F32, 1, &[4]),
+            (
+                "threefry2x32_fused",
+                TpuOpCode::Threefry2x32Fused,
+                ElementType::U32,
+                2,
+                &[4],
+            ),
+            ("erf_inv", TpuOpCode::ErfInv, ElementType::F32, 1, &[4]),
+            ("erfinv", TpuOpCode::ErfInv, ElementType::F32, 1, &[4]),
+            (
+                "fused_elementwise",
+                TpuOpCode::FusedElementwise,
+                ElementType::F32,
+                1,
+                &[4],
+            ),
+            (
+                "diagonal_extract",
+                TpuOpCode::DiagonalExtract,
+                ElementType::F32,
+                1,
+                &[4],
+            ),
+            ("trace_sum", TpuOpCode::TraceSum, ElementType::F32, 1, &[1]),
+            (
+                "outer_product_f32",
+                TpuOpCode::OuterProductF32,
+                ElementType::F32,
+                2,
+                &[4, 4],
+            ),
+            ("erfc", TpuOpCode::Erfc, ElementType::F32, 1, &[4]),
             ("erf", TpuOpCode::Erf, ElementType::F32, 1, &[4]),
             (
                 "round_nearest_even",
