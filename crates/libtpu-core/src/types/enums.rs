@@ -903,6 +903,117 @@ impl FusionRegionId {
     }
 }
 
+/// Strongly-typed `0.0.54` `libtpu.sdk.debug` diagnostic callback event classification (`DebugCallbackEventKind`).
+#[repr(u8)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default, Display)]
+pub enum DebugCallbackEventKind {
+    /// Out-of-bounds memory access check failure (`is_bounds_check_fail`).
+    #[default]
+    #[display("is_bounds_check_fail")]
+    BoundsCheckFail = 0,
+    /// ASIC `CoreDump` capture event (`is_core_dump`).
+    #[display("is_core_dump")]
+    CoreDump = 1,
+    /// `FusionDebugCallbackAttributes` kernel fusion trace event (`is_fusion`).
+    #[display("is_fusion")]
+    Fusion = 2,
+    /// Inter-Chip Interconnect silent data corruption mismatch (`is_ici_sdc_mismatch`).
+    #[display("is_ici_sdc_mismatch")]
+    IciSdcMismatch = 3,
+    /// Inter-Chip Interconnect SDC self-test diagnostic log (`is_ici_sdc_test_log`).
+    #[display("is_ici_sdc_test_log")]
+    IciSdcTestLog = 4,
+    /// Inter-Chip Interconnect SDC timeout fault (`is_ici_sdc_timeout`).
+    #[display("is_ici_sdc_timeout")]
+    IciSdcTimeout = 5,
+    /// `0.0.54` dense `MegascaleErrorDigestEvent` slice/network hang digest (`is_megascale_error_digest`).
+    #[display("is_megascale_error_digest")]
+    MegascaleErrorDigest = 6,
+    /// `0.0.54` sparse `MegascaleErrorDigestEvent` worker-culprit digest (`is_megascale_error_digest_sparse`).
+    #[display("is_megascale_error_digest_sparse")]
+    MegascaleErrorDigestSparse = 7,
+    /// `SparseCore` silent data corruption mismatch (`is_sc_mismatch`).
+    #[display("is_sc_mismatch")]
+    ScMismatch = 8,
+    /// `TensorCore` silent data corruption mismatch (`is_sdc_mismatch`).
+    #[display("is_sdc_mismatch")]
+    SdcMismatch = 9,
+    /// `TensorCore` `NaN`/`Inf` silent data corruption alert (`is_sdc_nan_inf`).
+    #[display("is_sdc_nan_inf")]
+    SdcNanInf = 10,
+    /// Hardware `SyncFlag` timeout event (`is_sflag_timeout`).
+    #[display("is_sflag_timeout")]
+    SflagTimeout = 11,
+    /// Sequencer stall `AllCoreStateSummaries` event (`is_tpu_stall`).
+    #[display("is_tpu_stall")]
+    TpuStall = 12,
+    /// Malformed stall artifact diagnostic event (`is_tpu_stall_malformed_artifact`).
+    #[display("is_tpu_stall_malformed_artifact")]
+    TpuStallMalformedArtifact = 13,
+}
+
+impl DebugCallbackEventKind {
+    /// Complete ordered list of all 14 `0.0.54` `libtpu.sdk.debug` callback event kinds.
+    pub const ALL: [Self; 14] = [
+        Self::BoundsCheckFail,
+        Self::CoreDump,
+        Self::Fusion,
+        Self::IciSdcMismatch,
+        Self::IciSdcTestLog,
+        Self::IciSdcTimeout,
+        Self::MegascaleErrorDigest,
+        Self::MegascaleErrorDigestSparse,
+        Self::ScMismatch,
+        Self::SdcMismatch,
+        Self::SdcNanInf,
+        Self::SflagTimeout,
+        Self::TpuStall,
+        Self::TpuStallMalformedArtifact,
+    ];
+
+    /// Returns the Python `_trigger_debug_callback_for_test` keyword flag name for `self`.
+    #[must_use]
+    pub const fn flag_name(self) -> &'static str {
+        match self {
+            Self::BoundsCheckFail => "is_bounds_check_fail",
+            Self::CoreDump => "is_core_dump",
+            Self::Fusion => "is_fusion",
+            Self::IciSdcMismatch => "is_ici_sdc_mismatch",
+            Self::IciSdcTestLog => "is_ici_sdc_test_log",
+            Self::IciSdcTimeout => "is_ici_sdc_timeout",
+            Self::MegascaleErrorDigest => "is_megascale_error_digest",
+            Self::MegascaleErrorDigestSparse => "is_megascale_error_digest_sparse",
+            Self::ScMismatch => "is_sc_mismatch",
+            Self::SdcMismatch => "is_sdc_mismatch",
+            Self::SdcNanInf => "is_sdc_nan_inf",
+            Self::SflagTimeout => "is_sflag_timeout",
+            Self::TpuStall => "is_tpu_stall",
+            Self::TpuStallMalformedArtifact => "is_tpu_stall_malformed_artifact",
+        }
+    }
+
+    /// Parses a `libtpu.sdk.debug._trigger_debug_callback_for_test` keyword flag name into [`Self`].
+    ///
+    /// # Arguments
+    ///
+    /// * `flag` - Exact `is_*` keyword flag name.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LibTpuError::InvalidArgument`] if `flag` is not one of the 14 `0.0.54` debug event flags.
+    pub fn from_flag_name(flag: &str) -> LibTpuResult<Self> {
+        for kind in Self::ALL {
+            if kind.flag_name() == flag {
+                return Ok(kind);
+            }
+        }
+        Err(LibTpuError::InvalidArgument {
+            parameter: "debug_event_flag",
+            reason: format!("unrecognized libtpu.sdk.debug event flag '{flag}'"),
+        })
+    }
+}
+
 #[cfg(test)]
 #[allow(clippy::cognitive_complexity, clippy::too_many_lines)]
 #[cfg_attr(coverage_nightly, coverage(off))]
@@ -1162,5 +1273,18 @@ mod tests {
         assert_eq!(fid.to_string(), "fusion_0");
         assert_ne!(format!("{fid:?}"), "");
         assert!(FusionRegionId(u32::MAX).checked_next().is_err());
+
+        assert_eq!(DebugCallbackEventKind::ALL.len(), 14);
+        assert_eq!(
+            DebugCallbackEventKind::default(),
+            DebugCallbackEventKind::BoundsCheckFail
+        );
+        for kind in DebugCallbackEventKind::ALL {
+            let flag = kind.flag_name();
+            assert_eq!(DebugCallbackEventKind::from_flag_name(flag), Ok(kind));
+            assert_eq!(kind.to_string(), flag);
+            assert_ne!(format!("{kind:?}"), "");
+        }
+        assert!(DebugCallbackEventKind::from_flag_name("is_unknown_event").is_err());
     }
 }

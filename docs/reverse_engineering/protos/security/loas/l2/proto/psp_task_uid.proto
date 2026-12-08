@@ -1,0 +1,23 @@
+syntax = "proto2";
+package security_loas_l2;
+import "security/loas/l2/proto/common.proto";
+enum TaskUidPreference {
+  TASK_UID_UNSUPPORTED = 0;
+  TASK_UID_SUPPORTED = 1;
+  TASK_UID_PREFERRED = 2;
+  TASK_UID_REQUIRED = 3;
+}
+enum NegotiatedPspTaskUidPreference {
+  NEGOTIATED_TASK_UID_UNSPECIFIED = 0;
+  NEGOTIATED_TASK_UID_LOAS_SOFTWARE_ENCRYPTION = 1;
+  NEGOTIATED_TASK_UID_PSP_NO_TASK_UID = 2;
+  NEGOTIATED_TASK_UID_PSP_TASK_UID_CLIENT_TO_SERVER = 3;
+  NEGOTIATED_TASK_UID_PSP_TASK_UID_SERVER_TO_CLIENT = 4;
+  NEGOTIATED_TASK_UID_PSP_TASK_UID_BIDIRECTIONAL = 5;
+}
+message PspTaskUidPreference {
+  optional .security_loas_l2.TaskUidPreference task_uid_preference = 1;
+  extend .security_loas_l2.AuthenticatedOptions {
+    optional .security_loas_l2.PspTaskUidPreference psp_task_uid_preference = 1020;
+  }
+}

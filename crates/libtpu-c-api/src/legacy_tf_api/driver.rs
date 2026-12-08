@@ -134,7 +134,7 @@ pub unsafe extern "C" fn TpuDriver_AddCallback(
 /// Returns the `TpuDriver` API version string (`TpuDriver_Version`).
 #[unsafe(no_mangle)]
 pub extern "C" fn TpuDriver_Version() -> *const c_char {
-    crate::pjrt_helpers::ffi_catch_unwind(std::ptr::null(), || c"0.0.53.1".as_ptr())
+    crate::pjrt_helpers::ffi_catch_unwind(std::ptr::null(), || c"0.0.54".as_ptr())
 }
 
 /// Static [`TpuDriverFn`] vtable stored at offset `0x00` of [`TpuDriver`] (`224` bytes, 28 slots).

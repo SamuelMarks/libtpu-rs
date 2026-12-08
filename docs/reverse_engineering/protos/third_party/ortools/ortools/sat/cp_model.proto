@@ -215,6 +215,7 @@ message CpSolverResponse {
   repeated int32 sufficient_assumptions_for_infeasibility = 23;
   .operations_research.sat.CpObjectiveProto integer_objective = 28;
   int64 inner_objective_lower_bound = 29;
+  int64 inner_objective_value = 32;
   int64 num_integers = 30;
   int64 num_booleans = 10;
   int64 num_fixed_booleans = 31;

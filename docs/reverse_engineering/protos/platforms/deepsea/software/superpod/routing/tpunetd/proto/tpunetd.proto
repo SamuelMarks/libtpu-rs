@@ -58,6 +58,7 @@ message StartSessionRequest {
   repeated .asic_sw.proto.ChipLocation chip_locations = 2;
   optional .superpod.routing.proto.Topology topology = 3;
   optional .superpod.tpunetd.StartSessionRequest.StartSessionPhase phase = 4;
+  optional .superpod.routing.proto.SparseMappingMode dense_sparse_mapping = 5;
 }
 message StartSessionResponse {
 }

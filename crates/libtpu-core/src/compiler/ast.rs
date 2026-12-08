@@ -118,6 +118,16 @@ impl DimensionSize {
         }
     }
 
+    /// Returns the non-negative runtime `i64` extent, preserving `0` for zero-extent dimensions
+    /// while mapping unbounded [`Self::Dynamic`] (or negative sentinels) to `1`.
+    #[must_use]
+    pub const fn concrete_extent(self) -> i64 {
+        match self {
+            Self::Static(d) | Self::Bounded(d) if d >= 0 => d,
+            _ => 1,
+        }
+    }
+
     /// Returns `true` if this dimension is [`Self::Dynamic`] or [`Self::Bounded`].
     #[must_use]
     pub const fn is_dynamic(self) -> bool {
@@ -216,11 +226,7 @@ impl RankedTensorType {
     /// Converts this [`RankedTensorType`] into a runtime [`Shape`].
     #[must_use]
     pub fn to_shape(&self) -> Shape {
-        let dims: Vec<i64> = self
-            .dims
-            .iter()
-            .map(|d| d.concrete_or_bound().max(1))
-            .collect();
+        let dims: Vec<i64> = self.dims.iter().map(|d| d.concrete_extent()).collect();
         let mut dynamic_dims: Vec<bool> = self.dims.iter().map(|d| d.is_dynamic()).collect();
         if let Some(TensorEncodingAttr::Bounds(bounds)) = &self.encoding {
             for (slot, b) in dynamic_dims.iter_mut().zip(bounds.iter()) {
@@ -256,11 +262,7 @@ impl MemRefType {
     /// Converts this [`MemRefType`] into a runtime [`Shape`].
     #[must_use]
     pub fn to_shape(&self) -> Shape {
-        let dims: Vec<i64> = self
-            .dims
-            .iter()
-            .map(|d| d.concrete_or_bound().max(1))
-            .collect();
+        let dims: Vec<i64> = self.dims.iter().map(|d| d.concrete_extent()).collect();
         let dynamic_dims: Vec<bool> = self.dims.iter().map(|d| d.is_dynamic()).collect();
         Shape {
             element_type: self.element_type,
@@ -286,11 +288,7 @@ impl VectorType {
     /// Converts this [`VectorType`] into a runtime [`Shape`].
     #[must_use]
     pub fn to_shape(&self) -> Shape {
-        let dims: Vec<i64> = self
-            .dims
-            .iter()
-            .map(|d| d.concrete_or_bound().max(1))
-            .collect();
+        let dims: Vec<i64> = self.dims.iter().map(|d| d.concrete_extent()).collect();
         let dynamic_dims: Vec<bool> = self.dims.iter().map(|d| d.is_dynamic()).collect();
         Shape {
             element_type: self.element_type,
@@ -704,6 +702,120 @@ impl SdyMeshAttr {
     }
 }
 
+/// Expands a list of collective `target_axes` against `mesh` into 2D `replica_groups`.
+///
+/// # Arguments
+///
+/// * `mesh` - Logical [`SdyMeshAttr`] defining ordered `(axis_name, axis_size)` dimensions.
+/// * `target_axes` - Ordered mesh axis names along which the collective operates.
+#[must_use]
+pub fn expand_mesh_axes_to_replica_groups(
+    mesh: &SdyMeshAttr,
+    target_axes: &[String],
+) -> Vec<Vec<usize>> {
+    if mesh.axes.is_empty() {
+        return if mesh.device_ids.is_empty() {
+            Vec::new()
+        } else {
+            vec![mesh.device_ids.clone()]
+        };
+    }
+    let sizes: Vec<usize> = mesh.axes.iter().map(|&(_, sz)| sz.max(1)).collect();
+    let mut rev_strides = Vec::with_capacity(sizes.len());
+    let mut running = 1_usize;
+    for &sz in sizes.iter().rev() {
+        rev_strides.push(running);
+        running = running.saturating_mul(sz);
+    }
+    rev_strides.reverse();
+    let strides = rev_strides;
+    let devices: Vec<usize> = if mesh.device_ids.len() == running {
+        mesh.device_ids.clone()
+    } else {
+        (0..running).collect()
+    };
+    let mut target_positions = Vec::with_capacity(target_axes.len());
+    for target_name in target_axes {
+        if let Some(pos) = mesh.axes.iter().position(|(nm, _)| nm == target_name)
+            && !target_positions.contains(&pos)
+        {
+            target_positions.push(pos);
+        }
+    }
+    if target_positions.is_empty() && !target_axes.is_empty() {
+        return Vec::new();
+    }
+    let outer_positions: Vec<usize> = (0..mesh.axes.len())
+        .filter(|pos| !target_positions.contains(pos))
+        .collect();
+    let outer_count = outer_positions.iter().fold(1_usize, |acc, &pos| {
+        acc.saturating_mul(sizes.get(pos).copied().unwrap_or(1))
+    });
+    let inner_count = target_positions.iter().fold(1_usize, |acc, &pos| {
+        acc.saturating_mul(sizes.get(pos).copied().unwrap_or(1))
+    });
+    let mut groups = Vec::with_capacity(outer_count);
+    for outer_idx in 0..outer_count {
+        let mut rem_outer = outer_idx;
+        let mut outer_base = 0_usize;
+        for &pos in outer_positions.iter().rev() {
+            let sz = sizes.get(pos).copied().unwrap_or(1);
+            let coord = rem_outer % sz;
+            rem_outer /= sz;
+            outer_base = outer_base
+                .saturating_add(coord.saturating_mul(strides.get(pos).copied().unwrap_or(1)));
+        }
+        let mut group = Vec::with_capacity(inner_count);
+        for inner_idx in 0..inner_count {
+            let mut rem_inner = inner_idx;
+            let mut linear = outer_base;
+            for &pos in target_positions.iter().rev() {
+                let sz = sizes.get(pos).copied().unwrap_or(1);
+                let coord = rem_inner % sz;
+                rem_inner /= sz;
+                linear = linear
+                    .saturating_add(coord.saturating_mul(strides.get(pos).copied().unwrap_or(1)));
+            }
+            group.extend(devices.get(linear).copied());
+        }
+        groups.push(group);
+    }
+    groups
+}
+
+/// Parses textual `#stablehlo.replica_group_mesh_axes<mesh = @m, axes = [...]>` into `(mesh_name, axis_names)`.
+///
+/// # Arguments
+///
+/// * `raw` - Attribute string representation.
+#[must_use]
+pub fn parse_replica_group_mesh_axes_text(raw: &str) -> Option<(String, Vec<String>)> {
+    if !raw.contains("replica_group_mesh_axes") {
+        return None;
+    }
+    let (_, after_at) = raw.split_once('@')?;
+    let mesh_name: String = after_at
+        .chars()
+        .take_while(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '.')
+        .collect();
+    if mesh_name.is_empty() {
+        return None;
+    }
+    let axes_tail = raw.split_once("axes").map_or(after_at, |(_, t)| t);
+    let mut axes = Vec::new();
+    let mut rest = axes_tail;
+    while let Some((_, after_open_quote)) = rest.split_once('"') {
+        let Some((axis_name, after_close_quote)) = after_open_quote.split_once('"') else {
+            break;
+        };
+        if !axis_name.is_empty() {
+            axes.push(String::from(axis_name));
+        }
+        rest = after_close_quote;
+    }
+    Some((mesh_name, axes))
+}
+
 /// Per-dimension axis sharding specification inside an [`SdyTensorShardingAttr`].
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct SdyDimensionSharding {
@@ -889,18 +1001,89 @@ impl MlirAttribute {
                     _ => None,
                 })
                 .collect(),
-            Self::DenseElements(de) => de
-                .values_f64
+            Self::DenseElements(de) => {
+                if let Some(raw) = &de.raw_bytes
+                    && de.values_f64.is_empty()
+                {
+                    let elem_ty = de
+                        .tensor_type
+                        .as_ref()
+                        .map_or(ElementType::S64, |rt| rt.element_type);
+                    return elem_ty
+                        .unpack_to_i128_vec(raw)
+                        .into_iter()
+                        .filter_map(|v| usize::try_from(v).ok())
+                        .collect();
+                }
+                de.values_f64
+                    .iter()
+                    .filter_map(|&v| {
+                        if v >= 0.0 {
+                            #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+                            Some(v as usize)
+                        } else {
+                            None
+                        }
+                    })
+                    .collect()
+            }
+            _ => Vec::new(),
+        }
+    }
+
+    /// Resolves a `replica_groups` attribute (`Array`, 2D `DenseElements`, `DenseI64Array`, or
+    /// `#stablehlo.replica_group_mesh_axes<mesh = @..., axes = [...]>`) into 2D `Vec<Vec<usize>>` groups.
+    ///
+    /// # Arguments
+    ///
+    /// * `sdy_meshes` - Module-level [`SdyMeshAttr`] table indexed by mesh symbol name.
+    #[must_use]
+    pub fn to_replica_groups(&self, sdy_meshes: &BTreeMap<String, SdyMeshAttr>) -> Vec<Vec<usize>> {
+        match self {
+            Self::Array(groups) => groups
                 .iter()
-                .filter_map(|&v| {
-                    if v >= 0.0 {
-                        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-                        Some(v as usize)
-                    } else {
-                        None
-                    }
-                })
+                .map(Self::as_usize_vec)
+                .filter(|g| !g.is_empty())
                 .collect(),
+            Self::DenseI64Array(_) => {
+                let row = self.as_usize_vec();
+                if row.is_empty() {
+                    Vec::new()
+                } else {
+                    vec![row]
+                }
+            }
+            Self::DenseElements(de) => {
+                let flat = self.as_usize_vec();
+                if flat.is_empty() {
+                    return Vec::new();
+                }
+                let group_width = de
+                    .tensor_type
+                    .as_ref()
+                    .and_then(|rt| rt.dims.get(1))
+                    .and_then(|d| usize::try_from(d.concrete_extent()).ok())
+                    .unwrap_or(0);
+                if group_width > 0 && flat.len() % group_width == 0 {
+                    flat.chunks_exact(group_width)
+                        .map(<[usize]>::to_vec)
+                        .collect()
+                } else {
+                    vec![flat]
+                }
+            }
+            Self::String(raw) => {
+                let Some((mesh_name, target_axes)) = parse_replica_group_mesh_axes_text(raw) else {
+                    return Vec::new();
+                };
+                let Some(mesh) = sdy_meshes
+                    .get(&mesh_name)
+                    .or_else(|| sdy_meshes.values().next())
+                else {
+                    return Vec::new();
+                };
+                expand_mesh_axes_to_replica_groups(mesh, &target_axes)
+            }
             _ => Vec::new(),
         }
     }

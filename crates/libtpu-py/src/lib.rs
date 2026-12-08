@@ -1,10 +1,13 @@
-//! Native `PyO3` (`abi3`) Python FFI bridge for `libtpu-rs` (`libtpu._C` and `libtpu/sdk.so`).
+//! Native `PyO3` (`abi3`) Python FFI bridge for `libtpu-rs` (`v0.0.54`, `libtpu._C` and `libtpu/sdk.so`).
 //!
 //! Provides [`PyTpuRuntime`], [`PySdkBridge`], `DLPack` v1.0 C-ABI capsules ([`dlpack`]), and native
 //! PEP 489 `PyO3` (`abi3`) module entrypoints ([`PyInit__C`], [`PyInit_sdk`], [`PyInit_libtpu_py`])
 //! mapping [`libtpu_core::error::LibTpuError`] cleanly to typed Python `TpuError` exceptions.
 
 #![cfg_attr(all(test, coverage_nightly), feature(coverage_attribute))]
+
+/// Semantic release version string of `libtpu-py` (`"0.0.54"`).
+pub const VERSION: &str = libtpu_core::VERSION;
 
 pub mod dlpack;
 pub mod pyo3_modules;
@@ -82,10 +85,10 @@ impl PyTpuRuntime {
         global_shared_runtime_state()
     }
 
-    /// Returns the PJRT API version tuple `(major, minor)` (`(0, 117)`).
+    /// Returns the PJRT API version tuple `(major, minor)` (`(0, 119)`).
     #[must_use]
     pub const fn pjrt_api_version() -> (i32, i32) {
-        (0, 117)
+        (0, 119)
     }
 
     /// Returns the active [`TpuGeneration`] of this runtime.
@@ -706,7 +709,7 @@ mod tests {
             "../../../docs/reverse_engineering/golden_proto_descriptors.json"
         ))
         .map_or(0, |m| m.proto_files_count);
-        assert_eq!(PyTpuRuntime::pjrt_api_version(), (0, 117));
+        assert_eq!(PyTpuRuntime::pjrt_api_version(), (0, 119));
         assert_eq!(protodesc_293_catalog_count(), expected_proto_cnt);
         assert_eq!(verify_protodesc_cold_293(), Ok(expected_proto_cnt));
 
@@ -944,7 +947,7 @@ mod tests {
                     .and_then(|f| f.call0())
                     .and_then(|v| v.extract())
                     .unwrap_or((0, 0));
-                assert_eq!(pjrt_ver, (0, 117));
+                assert_eq!(pjrt_ver, (0, 119));
                 if let Ok(bind_fn) = c_mod.getattr("bind_c_api_runtime_sync") {
                     assert!(bind_fn.call1((0_usize,)).is_ok());
                     assert!(bind_fn.call0().is_err());
@@ -1232,6 +1235,67 @@ mod tests {
                     let p5_tup: (u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64) =
                         p5_f.call0().and_then(|v| v.extract()).unwrap_or_default();
                     let _ = p5_tup.0;
+                }
+                if let (Ok(build_md), Ok(dec_md)) = (
+                    sdk_mod.getattr("build_megascale_error_digest_test_event"),
+                    sdk_mod.getattr("decode_megascale_error_digest"),
+                ) {
+                    use libtpu_core::proto::ProtoSchemaMessage as _;
+                    let full_wire: Vec<u8> = build_md
+                        .call1((false,))
+                        .and_then(|v| v.extract())
+                        .unwrap_or_default();
+                    assert_ne!(full_wire, [] as [u8; 0]);
+                    assert!(dec_md.call1((1_i64, full_wire)).is_ok());
+                    let sparse_wire: Vec<u8> = build_md
+                        .call1((true,))
+                        .and_then(|v| v.extract())
+                        .unwrap_or_default();
+                    assert_ne!(sparse_wire, [] as [u8; 0]);
+                    assert!(dec_md.call1((2_i64, sparse_wire)).is_ok());
+
+                    let payloadless_wire = libtpu_core::proto::MegascaleErrorDigestEventProto {
+                        metadata: Some(
+                            libtpu_core::proto::MegascaleErrorDigestEventMetadataProto {
+                                first_error_type: String::from("HANG_DETECTED"),
+                            },
+                        ),
+                        payload: None,
+                    }
+                    .encode_proto();
+                    assert!(dec_md.call1((2_i64, payloadless_wire)).is_ok());
+                    let none_subfields_wire = libtpu_core::proto::MegascaleErrorDigestEventProto {
+                        metadata: None,
+                        payload: Some(libtpu_core::proto::MegascaleErrorDigestEventPayloadProto {
+                            potential_cause: String::from("BAD_TPU_CHIP"),
+                            potential_culprit_workers: vec![
+                                libtpu_core::proto::MegascaleWorkerInfoProto {
+                                    worker_id: String::from("w"),
+                                    hostname: String::from("h"),
+                                    core_info: None,
+                                },
+                            ],
+                            faulty_network_links: vec![
+                                libtpu_core::proto::megascale_error_digest_event_payload::NetworkLink {
+                                    src: None,
+                                    dst: None,
+                                },
+                            ],
+                            error_messages: vec![
+                                libtpu_core::proto::megascale_error_digest_event_payload::WorkerError {
+                                    worker: None,
+                                    error_message: String::from("err"),
+                                },
+                            ],
+                            first_error_timestamp_ms: 0,
+                            formatted_digest: String::new(),
+                        }),
+                    }
+                    .encode_proto();
+                    assert!(dec_md.call1((2_i64, none_subfields_wire)).is_ok());
+                    assert!(dec_md.call1((3_i64, Vec::<u8>::new())).is_err());
+                    assert!(build_md.call0().is_err());
+                    assert!(dec_md.call0().is_err());
                 }
             }
 

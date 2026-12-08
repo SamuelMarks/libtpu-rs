@@ -2528,9 +2528,9 @@ mod tests {
         assert!(export_decompiled_protos_to_dir(&synth_records, &dir_target).is_err());
         let _ = std::fs::remove_dir_all(&tmp_export_dir);
 
-        // Verify against the real cached 451.9 MB official 0.0.53.1 libtpu.so when present on disk
+        // Verify against the real cached 469.2 MB official 0.0.54 libtpu.so when present on disk
         let real_so = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../.cache/wheels/0.0.53.1/libtpu.so");
+            .join("../../.cache/wheels/0.0.54/libtpu.so");
         if real_so.exists() {
             let raw_elf = std::fs::read(&real_so).map_err(|e| LibTpuError::BinaryFormatError {
                 reason: format!("read real libtpu.so failed: {e}"),
@@ -2547,7 +2547,7 @@ mod tests {
             assert_eq!(topo.len(), expected_proto_count);
 
             let toc = extract_elf64_filewrapper_toc_entries(&raw_elf)?;
-            assert_eq!(toc.len(), 229);
+            assert_eq!(toc.len(), 230);
             assert_eq!(toc.iter().filter(|e| e.md5_verified).count(), 227);
             let csr_entries: Vec<&FileTocEntry> = toc
                 .iter()
@@ -2859,9 +2859,9 @@ mod tests {
         assert_eq!(synth_maps.get(&StaticCsrFamily::Vlc).map(Vec::len), Some(1));
         assert_eq!(synth_maps.get(&StaticCsrFamily::Pfc).map(Vec::len), Some(0));
 
-        // 5. Real cached 451.9 MB libtpu.so (0.0.53.1) verification
+        // 5. Real cached 469.2 MB libtpu.so (0.0.54) verification
         let real_so = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../.cache/wheels/0.0.53.1/libtpu.so");
+            .join("../../.cache/wheels/0.0.54/libtpu.so");
         if real_so.exists() {
             let raw_elf = std::fs::read(&real_so).map_err(|e| LibTpuError::BinaryFormatError {
                 reason: format!("read real libtpu.so failed: {e}"),

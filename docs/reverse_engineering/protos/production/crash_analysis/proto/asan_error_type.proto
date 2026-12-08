@@ -1,6 +1,5 @@
 syntax = "proto3";
 package coroner.collection;
-import "production/crash_analysis/proto/display_value.proto";
 enum AsanErrorType {
   ASAN_ERROR_TYPE_UNSPECIFIED = 0;
   USE_AFTER_FREE = 1;

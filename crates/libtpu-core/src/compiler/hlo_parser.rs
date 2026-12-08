@@ -1539,6 +1539,7 @@ fn lower_mlir_functions_and_ops(ast: &AstModule) -> ParsedHloModule {
         lower_region_operations(
             &func.body,
             &fn_map,
+            &ast.sdy_meshes,
             &mut ssa_slots,
             &mut tuple_slots,
             &mut slot_shapes,
@@ -1562,6 +1563,7 @@ fn lower_mlir_functions_and_ops(ast: &AstModule) -> ParsedHloModule {
         lower_region_operations(
             &synthetic_region,
             &fn_map,
+            &ast.sdy_meshes,
             &mut ssa_slots,
             &mut tuple_slots,
             &mut slot_shapes,
@@ -1607,6 +1609,7 @@ fn resolve_ssa_slot(
 ///
 /// * `region` - [`AstRegion`] to lower.
 /// * `fn_map` - Private helper functions indexed by symbol name for `func.call` inlining.
+/// * `sdy_meshes` - Module-level Shardy mesh table for mesh-axis collective resolution.
 /// * `ssa_slots` - Map from SSA variable name to allocated register slot indices.
 /// * `tuple_slots` - Map from tuple SSA variable name to member register slot indices.
 /// * `slot_shapes` - Shapes indexed by register slot.
@@ -1618,6 +1621,7 @@ fn resolve_ssa_slot(
 fn lower_region_operations(
     region: &AstRegion,
     fn_map: &BTreeMap<&str, &AstFunction>,
+    sdy_meshes: &BTreeMap<String, super::ast::SdyMeshAttr>,
     ssa_slots: &mut BTreeMap<String, Vec<usize>>,
     tuple_slots: &mut BTreeMap<String, Vec<usize>>,
     slot_shapes: &mut Vec<Shape>,
@@ -1682,6 +1686,7 @@ fn lower_region_operations(
                     lower_region_operations(
                         &callee_fn.body,
                         fn_map,
+                        sdy_meshes,
                         &mut callee_ssa,
                         &mut callee_tuples,
                         slot_shapes,
@@ -1740,6 +1745,7 @@ fn lower_region_operations(
                     lower_region_operations(
                         cond_reg,
                         fn_map,
+                        sdy_meshes,
                         &mut cond_ssa,
                         &mut cond_tuples,
                         slot_shapes,
@@ -1765,6 +1771,7 @@ fn lower_region_operations(
                     lower_region_operations(
                         body_reg,
                         fn_map,
+                        sdy_meshes,
                         &mut body_ssa,
                         &mut body_tuples,
                         slot_shapes,
@@ -1860,6 +1867,7 @@ fn lower_region_operations(
                         lower_region_operations(
                             nested_reg,
                             fn_map,
+                            sdy_meshes,
                             &mut br_ssa,
                             &mut br_tuples,
                             slot_shapes,
@@ -1933,6 +1941,7 @@ fn lower_region_operations(
                         lower_region_operations(
                             nested_reg,
                             fn_map,
+                            sdy_meshes,
                             ssa_slots,
                             tuple_slots,
                             slot_shapes,
@@ -1966,6 +1975,7 @@ fn lower_region_operations(
                 _ => {
                     lower_single_mlir_operation(
                         op,
+                        sdy_meshes,
                         ssa_slots,
                         slot_shapes,
                         next_slot,
@@ -1983,6 +1993,7 @@ fn lower_region_operations(
 /// # Arguments
 ///
 /// * `op` - [`AstOperation`] node to lower.
+/// * `sdy_meshes` - Module-level Shardy mesh table for mesh-axis collective resolution.
 /// * `ssa_slots` - Map from SSA variable name to allocated register slot indices.
 /// * `slot_shapes` - Shapes indexed by register slot.
 /// * `next_slot` - Next available register slot counter.
@@ -1991,6 +2002,7 @@ fn lower_region_operations(
 #[allow(clippy::too_many_lines)]
 fn lower_single_mlir_operation(
     op: &AstOperation,
+    sdy_meshes: &BTreeMap<String, super::ast::SdyMeshAttr>,
     ssa_slots: &mut BTreeMap<String, Vec<usize>>,
     slot_shapes: &mut Vec<Shape>,
     next_slot: &mut usize,
@@ -2006,7 +2018,7 @@ fn lower_single_mlir_operation(
         custom_target_preview,
         "Sharding" | "SPMDFullToShardShape" | "SPMDShardToFullShape"
     );
-    let opcode = if is_gspmd_annotation {
+    let mut opcode = if is_gspmd_annotation {
         TpuOpCode::Identity
     } else {
         match &op.op_kind {
@@ -2037,30 +2049,22 @@ fn lower_single_mlir_operation(
         .iter()
         .filter_map(|&s| slot_shapes.get(s).cloned())
         .collect();
-    let out_shape = if custom_target_preview == "SPMDShardToFullShape" {
-        let sig_res_sh = op.signature.results.first().and_then(MlirType::to_shape);
-        in_shapes
-            .first()
-            .cloned()
-            .or(sig_res_sh)
-            .unwrap_or_else(default_f32_vec4_shape)
-    } else {
-        op.signature
-            .results
-            .first()
-            .and_then(MlirType::to_shape)
-            .or_else(|| match op.attributes.get("value") {
-                Some(MlirAttribute::DenseElements(de)) => {
-                    de.tensor_type.as_ref().map(RankedTensorType::to_shape)
-                }
-                _ => None,
-            })
-            .or_else(|| op.signature.inputs.last().and_then(MlirType::to_shape))
-            .or_else(|| in_shapes.first().cloned())
-            .unwrap_or_else(default_f32_vec4_shape)
-    };
+    let out_shape = op
+        .signature
+        .results
+        .first()
+        .and_then(MlirType::to_shape)
+        .or_else(|| match op.attributes.get("value") {
+            Some(MlirAttribute::DenseElements(de)) => {
+                de.tensor_type.as_ref().map(RankedTensorType::to_shape)
+            }
+            _ => None,
+        })
+        .or_else(|| op.signature.inputs.last().and_then(MlirType::to_shape))
+        .or_else(|| in_shapes.first().cloned())
+        .unwrap_or_else(default_f32_vec4_shape);
 
-    let mut attrs = build_instruction_attrs_from_ast(op, &in_shapes, &out_shape);
+    let mut attrs = build_instruction_attrs_from_ast(op, sdy_meshes, &in_shapes, &out_shape);
     if opcode == TpuOpCode::ReduceMax {
         attrs.reduce_op_kind = crate::types::CollectiveReductionOp::Max;
     } else if opcode == TpuOpCode::ReduceMin {
@@ -2088,6 +2092,74 @@ fn lower_single_mlir_operation(
                 .unwrap_or_else(|| out_shape.clone());
             attrs.extra_output_shapes.push(extra_sh);
         }
+    }
+
+    if op.mnemonic == "exp2" {
+        let in_slot = operand_slots.first().copied().unwrap_or(0);
+        let const_slot = *next_slot;
+        *next_slot += 1;
+        slot_shapes.push(out_shape.clone());
+        let elem_cnt = out_shape.element_count().max(1);
+        let pc_c = u32::try_from(bundles.len()).unwrap_or(0);
+        bundles.push(TpuInstructionBundle {
+            pc_offset: pc_c,
+            opcode: TpuOpCode::Constant,
+            operand_slots: Vec::new(),
+            output_slot: const_slot,
+            sync_flag_id: pc_c + 1,
+            attrs: InstructionAttrs {
+                output_shape: Some(out_shape.clone()),
+                constant_bytes: out_shape
+                    .element_type
+                    .pack_from_f64_slice(&vec![2.0_f64; elem_cnt]),
+                ..InstructionAttrs::default()
+            },
+        });
+        opcode = TpuOpCode::Pow;
+        *primary_op = TpuOpCode::Pow;
+        operand_slots = vec![const_slot, in_slot];
+        attrs.input_shapes = vec![out_shape.clone(), out_shape.clone()];
+    } else if op.mnemonic == "log2" {
+        let in_slot = operand_slots.first().copied().unwrap_or(0);
+        let log_slot = *next_slot;
+        *next_slot += 1;
+        slot_shapes.push(out_shape.clone());
+        let pc_l = u32::try_from(bundles.len()).unwrap_or(0);
+        bundles.push(TpuInstructionBundle {
+            pc_offset: pc_l,
+            opcode: TpuOpCode::Log,
+            operand_slots: vec![in_slot],
+            output_slot: log_slot,
+            sync_flag_id: pc_l + 1,
+            attrs: InstructionAttrs {
+                input_shapes: vec![out_shape.clone()],
+                output_shape: Some(out_shape.clone()),
+                ..InstructionAttrs::default()
+            },
+        });
+        let const_slot = *next_slot;
+        *next_slot += 1;
+        slot_shapes.push(out_shape.clone());
+        let elem_cnt = out_shape.element_count().max(1);
+        let pc_c = u32::try_from(bundles.len()).unwrap_or(0);
+        bundles.push(TpuInstructionBundle {
+            pc_offset: pc_c,
+            opcode: TpuOpCode::Constant,
+            operand_slots: Vec::new(),
+            output_slot: const_slot,
+            sync_flag_id: pc_c + 1,
+            attrs: InstructionAttrs {
+                output_shape: Some(out_shape.clone()),
+                constant_bytes: out_shape
+                    .element_type
+                    .pack_from_f64_slice(&vec![std::f64::consts::LOG2_E; elem_cnt]),
+                ..InstructionAttrs::default()
+            },
+        });
+        opcode = TpuOpCode::MulF32;
+        *primary_op = TpuOpCode::MulF32;
+        operand_slots = vec![log_slot, const_slot];
+        attrs.input_shapes = vec![out_shape.clone(), out_shape.clone()];
     }
 
     let first_out_slot = *next_slot;
@@ -2159,14 +2231,26 @@ fn attr_usize(attrs: &BTreeMap<String, MlirAttribute>, key: &str) -> usize {
 /// # Arguments
 ///
 /// * `op` - Source [`AstOperation`] node.
+/// * `sdy_meshes` - Module-level Shardy mesh table for mesh-axis collective resolution.
 /// * `in_shapes` - Resolved input operand [`Shape`]s.
 /// * `out_shape` - Resolved primary output [`Shape`].
 #[allow(clippy::too_many_lines)]
 fn build_instruction_attrs_from_ast(
     op: &AstOperation,
+    sdy_meshes: &BTreeMap<String, super::ast::SdyMeshAttr>,
     in_shapes: &[Shape],
     out_shape: &Shape,
 ) -> InstructionAttrs {
+    let mut broadcast_dims = op
+        .attributes
+        .get("broadcast_dimensions")
+        .or_else(|| op.attributes.get("dims"))
+        .map_or_else(Vec::new, MlirAttribute::as_usize_vec);
+    let in_rank = in_shapes.first().map_or(usize::MAX, Shape::rank);
+    if op.mnemonic == "broadcast" && broadcast_dims.is_empty() && in_rank <= out_shape.rank() {
+        let lead = out_shape.rank() - in_rank;
+        broadcast_dims = (lead..out_shape.rank()).collect();
+    }
     let mut attrs = InstructionAttrs {
         input_shapes: in_shapes.to_vec(),
         output_shape: Some(out_shape.clone()),
@@ -2175,11 +2259,11 @@ fn build_instruction_attrs_from_ast(
             .get("permutation")
             .or_else(|| op.attributes.get("dims"))
             .map_or_else(Vec::new, MlirAttribute::as_usize_vec),
-        broadcast_dims: op
+        broadcast_dims,
+        replica_groups: op
             .attributes
-            .get("broadcast_dimensions")
-            .or_else(|| op.attributes.get("dims"))
-            .map_or_else(Vec::new, MlirAttribute::as_usize_vec),
+            .get("replica_groups")
+            .map_or_else(Vec::new, |attr| attr.to_replica_groups(sdy_meshes)),
         reduce_dims: attr_usize_vec(&op.attributes, "dimensions"),
         iota_dim: op
             .attributes
@@ -2264,6 +2348,7 @@ fn build_instruction_attrs_from_ast(
         lower_region_operations(
             nested_reg,
             &empty_fn_map,
+            sdy_meshes,
             &mut sub_ssa,
             &mut sub_tuples,
             &mut sub_shapes,
@@ -2306,7 +2391,9 @@ fn build_instruction_attrs_from_ast(
             .map_or_else(|| out_shape.clone(), RankedTensorType::to_shape);
         let elem_type = out_sh.element_type;
         attrs.output_shape = Some(out_sh.clone());
-        if let Some(raw) = &de.raw_bytes {
+        if out_sh.element_count() == 0 {
+            attrs.constant_bytes = Vec::new();
+        } else if let Some(raw) = &de.raw_bytes {
             attrs.constant_bytes.clone_from(raw);
         } else {
             let count = out_sh.element_count().max(de.values_f64.len());
@@ -2654,6 +2741,7 @@ fn lower_hlo_computations(ast: &AstModule) -> ParsedHloModule {
                         dot_rhs_batch_dims: inst.dot_dims.rhs_batching_dimensions.clone(),
                         custom_call_target: inst.custom_call_target.clone().unwrap_or_default(),
                         sharding_spec: inst.sharding.clone().unwrap_or_default(),
+                        replica_groups: inst.replica_groups.clone(),
                         reduce_op_kind,
                         sub_computations,
                         precision_mode: super::ast::PrecisionLevel::to_precision_mode(
@@ -2683,8 +2771,11 @@ fn lower_hlo_computations(ast: &AstModule) -> ParsedHloModule {
                     if let Some(MlirAttribute::DenseElements(de)) =
                         inst.extra_attrs.get("constant_values")
                     {
-                        attrs.constant_bytes =
-                            out_shape.element_type.pack_from_f64_slice(&de.values_f64);
+                        let slice = de
+                            .values_f64
+                            .get(..out_shape.element_count())
+                            .unwrap_or(&de.values_f64);
+                        attrs.constant_bytes = out_shape.element_type.pack_from_f64_slice(slice);
                     }
 
                     let out_slot = next_slot;

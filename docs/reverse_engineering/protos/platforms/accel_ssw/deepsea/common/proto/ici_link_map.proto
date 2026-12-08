@@ -22,6 +22,10 @@ enum IciConnector {
   ICI17 = 17;
   ICI18 = 18;
   ICI19 = 19;
+  ICI_BACKPLANE0 = 20;
+  ICI_BACKPLANE1 = 21;
+  ICI_BACKPLANE2 = 22;
+  ICI_BACKPLANE3 = 23;
 }
 enum IciPortType {
   ICI_PORT_TYPE_UNSPECIFIED = 0;

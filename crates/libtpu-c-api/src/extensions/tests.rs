@@ -1,5 +1,5 @@
 //! Layer 1 (negative/error contract) and Layer 2 (real-handle behavioral lifecycle) tests
-//! for all 18 `libtpu==0.0.53.1` PJRT extensions (`EXT_01_FFI` .. `EXT_18_PROFILER`).
+//! for all 18 `libtpu==0.0.54` PJRT extensions (`EXT_01_FFI` .. `EXT_18_PROFILER`).
 
 #![allow(
     clippy::cognitive_complexity,
@@ -142,7 +142,7 @@ unsafe fn download_f32_buffer(buf: *mut PJRT_Buffer, len: usize) -> Vec<f32> {
     out
 }
 
-/// Verifies the 18-node `0.0.53.1` extension linked list structure and Layer 1 negative error contracts.
+/// Verifies the 18-node `0.0.54` extension linked list structure and Layer 1 negative error contracts.
 #[test]
 fn test_extension_chain_layout_and_layer1_negative_contracts() {
     assert_ne!(
@@ -4431,16 +4431,17 @@ fn test_extensions_exhaustive_edge_and_error_contracts() {
             fp.abi_version_out
         };
 
-        let rt_base = mk_rt_abi(b"0.117.1-v5e", 0);
-        let rt_diff_plat = mk_rt_abi(b"0.117.1-v5e", 77);
-        let rt_diff_maj = mk_rt_abi(b"1.117.1-v5e", 0);
-        let rt_diff_min = mk_rt_abi(b"0.116.1-v5e", 0);
-        let rt_diff_gen = mk_rt_abi(b"0.117.1-v4", 0);
-        let ex_ok = mk_ex_abi(b"0.116.1-v5e", 0);
-        let ex_newer_min = mk_ex_abi(b"0.118.1-v5e", 0);
-        let ex_diff_maj = mk_ex_abi(b"1.117.1-v5e", 0);
-        let ex_diff_plat = mk_ex_abi(b"0.117.1-v5e", 77);
-        let ex_diff_gen = mk_ex_abi(b"0.117.1-v4", 0);
+        let rt_base = mk_rt_abi(b"0.119.0-0.0.54-v5e", 0);
+        let rt_diff_plat = mk_rt_abi(b"0.119.0-0.0.54-v5e", 77);
+        let rt_diff_maj = mk_rt_abi(b"1.119.0-0.0.54-v5e", 0);
+        let rt_diff_min = mk_rt_abi(b"0.117.1-0.0.53.1-v5e", 0);
+        let rt_diff_gen = mk_rt_abi(b"0.119.0-0.0.54-v4", 0);
+        let ex_ok_054 = mk_ex_abi(b"0.119.0-0.0.54-v5e", 0);
+        let ex_ok = mk_ex_abi(b"0.117.2-0.0.53.2-v5e", 0);
+        let ex_newer_min = mk_ex_abi(b"0.125.0-v5e", 0);
+        let ex_diff_maj = mk_ex_abi(b"1.119.0-v5e", 0);
+        let ex_diff_plat = mk_ex_abi(b"0.119.0-v5e", 77);
+        let ex_diff_gen = mk_ex_abi(b"0.119.0-v4", 0);
 
         for peer in [rt_base, rt_diff_plat, rt_diff_maj, rt_diff_min, rt_diff_gen] {
             let mut cmp = PJRT_AbiVersion_IsCompatible_Args {
@@ -4455,7 +4456,14 @@ fn test_extensions_exhaustive_edge_and_error_contracts() {
                     .is_null()
             );
         }
-        for ex_peer in [ex_ok, ex_newer_min, ex_diff_maj, ex_diff_plat, ex_diff_gen] {
+        for (ex_peer, expected_compat) in [
+            (ex_ok_054, 1_usize),
+            (ex_ok, 1_usize),
+            (ex_newer_min, 0_usize),
+            (ex_diff_maj, 0_usize),
+            (ex_diff_plat, 0_usize),
+            (ex_diff_gen, 0_usize),
+        ] {
             let mut cmp = PJRT_AbiVersion_IsCompatible_Args {
                 struct_size: size_of::<PJRT_AbiVersion_IsCompatible_Args>(),
                 extension_start: ptr::null_mut(),
@@ -4467,6 +4475,7 @@ fn test_extensions_exhaustive_edge_and_error_contracts() {
                 PJRT_AbiVersion_RuntimeCompatibleWithExecutable(ptr::addr_of_mut!(cmp).cast())
                     .is_null()
             );
+            assert_eq!(cmp.is_compatible_out, expected_compat);
         }
 
         let corrupt_wire = [0xff_u8; 12];

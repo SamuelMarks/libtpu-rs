@@ -107,8 +107,8 @@ pub struct PJRT_DeviceDescription {
     pub inner: PjrtCoreDeviceDescription,
     /// Heap-pinned 3D chip coordinates `[x, y, z]` referenced by `attributes[2]`.
     pub coords_heap: Box<[i64; 3]>,
-    /// Per-device `PJRT_NamedValue` attributes (`device_kind`, `core_on_chip`, `coords`).
-    pub attributes: [PJRT_NamedValue; 3],
+    /// Per-device `PJRT_NamedValue` attributes (`device_kind`, `core_on_chip`, `coords`, `num_cores`).
+    pub attributes: [PJRT_NamedValue; 4],
 }
 
 impl PJRT_DeviceDescription {
@@ -124,6 +124,11 @@ impl PJRT_DeviceDescription {
         let kind_ptr = inner.kind_str.as_ptr() as usize;
         let kind_len = inner.kind_str.len();
         let core_val = usize::from_ne_bytes(i64::from(inner.spec.core_on_chip.0).to_ne_bytes());
+        let cores_per_device = i64::from(
+            inner.spec.generation.tensor_cores_per_chip()
+                / inner.spec.generation.logical_devices_per_chip(),
+        );
+        let num_cores_val = usize::from_ne_bytes(cores_per_device.to_ne_bytes());
         let attributes = [
             PJRT_NamedValue {
                 struct_size: size_of::<PJRT_NamedValue>(),
@@ -152,6 +157,15 @@ impl PJRT_DeviceDescription {
                 value_payload: coords_ptr,
                 value_size: 3,
             },
+            PJRT_NamedValue {
+                struct_size: size_of::<PJRT_NamedValue>(),
+                extension_start: std::ptr::null_mut(),
+                name: c"num_cores".as_ptr(),
+                name_size: 9,
+                value_type_and_pad: 1, // PJRT_NamedValue_kInt64
+                value_payload: num_cores_val,
+                value_size: 1,
+            },
         ];
         Self {
             inner,
@@ -176,17 +190,25 @@ pub struct PJRT_Device {
     pub hal: std::sync::Arc<dyn libtpu_core::hal::TpuHal>,
 }
 
-/// Opaque C handle wrapping a [`PjrtCoreMemory`].
+/// Opaque C handle wrapping a [`PjrtCoreMemory`] with `OpenXLA` PJRT `v0.118+` inline fields.
 #[repr(C)]
 #[derive(Debug)]
 pub struct PJRT_Memory {
-    /// Null C API memory extension header required at offset `0x00` by `OpenXLA` PJRT `>= v0.105`.
+    /// Null C API `PJRT_Memory_FunctionTable*` header at offset `0x00` (`OpenXLA` PJRT `>= v0.105`).
     pub c_api_ext_base: *const std::ffi::c_void,
+    /// Inline `local_device_id` (`OpenXLA` PJRT `>= v0.118`, offset `0x08`).
+    pub c_api_local_device_id: i32,
+    /// Inline `memory_kind_id` (`OpenXLA` PJRT `>= v0.118`, offset `0x0C`).
+    pub c_api_memory_kind_id: i32,
     /// Underlying core memory space.
     pub inner: PjrtCoreMemory,
     /// Device wrapper pointers that can address this memory space.
     pub addressable_by_device_ptrs: Vec<*mut PJRT_Device>,
 }
+
+const _: () = assert!(std::mem::offset_of!(PJRT_Memory, c_api_ext_base) == 0x00);
+const _: () = assert!(std::mem::offset_of!(PJRT_Memory, c_api_local_device_id) == 0x08);
+const _: () = assert!(std::mem::offset_of!(PJRT_Memory, c_api_memory_kind_id) == 0x0C);
 
 /// Opaque C handle wrapping a [`PjrtCoreBuffer`].
 #[derive(Debug)]
@@ -569,9 +591,9 @@ pub struct PJRT_AbiVersion_Holder {
     pub platform_id: u64,
     /// Major ABI version (`0`).
     pub major: u32,
-    /// Minor PJRT/runtime ABI version (`117`).
+    /// Minor PJRT/runtime ABI version (`119`).
     pub minor: u32,
-    /// Patch ABI version (`1` for `0.0.53.1`).
+    /// Patch ABI version (`0` for `0.0.54`).
     pub patch: u32,
     /// Target [`libtpu_core::types::TpuGeneration`] encoded in this ABI descriptor.
     pub generation: libtpu_core::types::TpuGeneration,
@@ -713,7 +735,7 @@ pub struct PLUGIN_Profiler_Instance {
     pub last_xspace: parking_lot::Mutex<Box<[u8]>>,
 }
 
-/// Heap-allocated consumed profiler trace snapshot handle for `PLUGIN_Profiler_Consume` (`0.0.53.1`).
+/// Heap-allocated consumed profiler trace snapshot handle for `PLUGIN_Profiler_Consume` (`0.0.54`).
 #[repr(C)]
 #[derive(Debug)]
 pub struct PLUGIN_Profiler_ConsumeResult {
@@ -954,15 +976,15 @@ pub struct PJRT_ProcessInfo {
 
 /// Selects the minimum valid PJRT `struct_size` given an optional `LIBTPU_PJRT_API_MINOR_VERSION` value.
 ///
-/// Per the `OpenXLA` PJRT C ABI backward-compatibility contract, a `v0.117` plugin accepts
-/// older minor-version `struct_size`s (`>= legacy_size`) by default unless strict `>= 117`
+/// Per the `OpenXLA` PJRT C ABI backward-compatibility contract, a `v0.119` plugin accepts
+/// older minor-version `struct_size`s (`>= legacy_size`) by default unless strict `>= 119`
 /// validation is explicitly requested via `LIBTPU_PJRT_API_MINOR_VERSION`.
 ///
 /// # Arguments
 ///
 /// * `minor_env` - Optional string value of `LIBTPU_PJRT_API_MINOR_VERSION`.
-/// * `default_size` - Strict PJRT `v0.117` minimum struct byte size.
-/// * `legacy_size` - Backward-compatible `OpenXLA` (`< v0.117`) minimum struct byte size.
+/// * `default_size` - Strict PJRT `v0.119` minimum struct byte size.
+/// * `legacy_size` - Backward-compatible `OpenXLA` (`< v0.119`) minimum struct byte size.
 #[must_use]
 pub(crate) fn select_min_struct_size(
     minor_env: Option<&str>,
@@ -970,7 +992,7 @@ pub(crate) fn select_min_struct_size(
     legacy_size: usize,
 ) -> usize {
     match minor_env.and_then(|s| s.parse::<i32>().ok()) {
-        Some(v) if v >= 117 => default_size,
+        Some(v) if v >= 119 => default_size,
         _ => legacy_size,
     }
 }
@@ -978,7 +1000,7 @@ pub(crate) fn select_min_struct_size(
 /// Trait implemented by every `PJRT_*_Args` C ABI struct providing its exact minimum valid
 /// `struct_size` (`PJRT_STRUCT_SIZE(type, last_field)`) as disassembled from `libtpu.so`.
 pub trait PjrtArgsStruct: Sized {
-    /// Minimum valid `struct_size` in strict `v0.117` mode (`LIBTPU_PJRT_API_MINOR_VERSION=117`).
+    /// Minimum valid `struct_size` in strict `v0.119` mode (`LIBTPU_PJRT_API_MINOR_VERSION=119`).
     const MIN_STRUCT_SIZE: usize = size_of::<Self>();
 
     /// Backward-compatible minimum valid `struct_size` across earlier `OpenXLA` PJRT minor versions.

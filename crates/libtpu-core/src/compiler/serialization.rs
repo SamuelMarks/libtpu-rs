@@ -324,13 +324,11 @@ impl CompiledProgram {
                 version: 6,
                 variant: String::from("default"),
                 chip_config: String::from("default"),
-                base_abi_version: 167,
+                base_abi_version: TPU_RUNTIME_BASE_ABI_VERSION_0_0_54,
                 hardware_abi_version: 65_539,
-                required_compiler_hash: String::from(
-                    "f84a06ff88d86dee0671954c599f27eef7633769f4a591870a4e33a1da19ec33",
-                ),
+                required_compiler_hash: String::from(DEEPSEA_COMPILER_HASH_0_0_54),
                 options: None,
-                host_command_abi_versions: Vec::new(),
+                host_command_abi_versions: default_host_command_abi_versions_0_0_54(),
             }),
             program_name: self.name.clone(),
             oom_during_compilation: false,
@@ -460,13 +458,11 @@ impl CompiledProgram {
                 version: 6,
                 variant: String::from("default"),
                 chip_config: String::from("default"),
-                base_abi_version: 167,
+                base_abi_version: TPU_RUNTIME_BASE_ABI_VERSION_0_0_54,
                 hardware_abi_version: 65_539,
-                required_compiler_hash: String::from(
-                    "f84a06ff88d86dee0671954c599f27eef7633769f4a591870a4e33a1da19ec33",
-                ),
+                required_compiler_hash: String::from(DEEPSEA_COMPILER_HASH_0_0_54),
                 options: None,
-                host_command_abi_versions: Vec::new(),
+                host_command_abi_versions: default_host_command_abi_versions_0_0_54(),
             }),
             oom_during_compilation: false,
             ..crate::proto::TpuCoreProgramProto::default()
@@ -1167,4 +1163,127 @@ impl CompiledProgram {
         let clamped_i64 = self.memory_stats.generated_code_size_in_bytes.max(256);
         ByteSize(usize::try_from(clamped_i64).unwrap_or(usize::MAX))
     }
+}
+
+/// Official `deepsea_compiler_hash.txt` embedded in `libtpu==0.0.54`.
+pub const DEEPSEA_COMPILER_HASH_0_0_54: &str =
+    "f4add8d02efa78807fe870245f26bb6be233a5d2e08452d8d51d1b029045ecb7";
+
+/// Legacy `deepsea_compiler_hash.txt` embedded in `libtpu==0.0.53.1` and `0.0.53.2`, accepted for backward-compatible AOT loads.
+pub const LEGACY_DEEPSEA_COMPILER_HASH_0_0_53: &str =
+    "f84a06ff88d86dee0671954c599f27eef7633769f4a591870a4e33a1da19ec33";
+
+/// Canonical `base_abi_version` in `current_tpu_runtime_abi.binarypb` (`libtpu==0.0.54`).
+pub const TPU_RUNTIME_BASE_ABI_VERSION_0_0_54: i64 = 167;
+
+/// Canonical `(feature_opcode, version)` entries from `current_tpu_runtime_abi.binarypb` in `libtpu==0.0.54`.
+pub const TPU_RUNTIME_ABI_FEATURE_MAP_0_0_54: &[(
+    crate::types::TpuRuntimeAbiFeatureId,
+    crate::types::TpuRuntimeAbiFeatureVersion,
+)] = &[
+    (
+        crate::types::TpuRuntimeAbiFeatureId(0x01),
+        crate::types::TpuRuntimeAbiFeatureVersion(1),
+    ),
+    (
+        crate::types::TpuRuntimeAbiFeatureId(0x02),
+        crate::types::TpuRuntimeAbiFeatureVersion(1),
+    ),
+    (
+        crate::types::TpuRuntimeAbiFeatureId(0x05),
+        crate::types::TpuRuntimeAbiFeatureVersion(3),
+    ),
+    (
+        crate::types::TpuRuntimeAbiFeatureId(0x0b),
+        crate::types::TpuRuntimeAbiFeatureVersion(65_537),
+    ),
+    (
+        crate::types::TpuRuntimeAbiFeatureId(0x0d),
+        crate::types::TpuRuntimeAbiFeatureVersion(1),
+    ),
+    (
+        crate::types::TpuRuntimeAbiFeatureId(0x0e),
+        crate::types::TpuRuntimeAbiFeatureVersion(2),
+    ),
+    (
+        crate::types::TpuRuntimeAbiFeatureId(0x0f),
+        crate::types::TpuRuntimeAbiFeatureVersion(2),
+    ),
+    (
+        crate::types::TpuRuntimeAbiFeatureId(0x10),
+        crate::types::TpuRuntimeAbiFeatureVersion(131_077),
+    ),
+    (
+        crate::types::TpuRuntimeAbiFeatureId(0xfe),
+        crate::types::TpuRuntimeAbiFeatureVersion(1),
+    ),
+];
+
+/// Builds the `0.0.54` `host_command_abi_versions` table matching `current_tpu_runtime_abi.binarypb`.
+#[must_use]
+pub fn default_host_command_abi_versions_0_0_54()
+-> Vec<crate::proto::TpuRuntimeAbiHostCommandVersionProto> {
+    TPU_RUNTIME_ABI_FEATURE_MAP_0_0_54
+        .iter()
+        .map(
+            |&(feat_id, feat_ver)| crate::proto::TpuRuntimeAbiHostCommandVersionProto {
+                opcode: i32::try_from(feat_id.0).unwrap_or(0),
+                version: i64::from(feat_ver.0),
+            },
+        )
+        .collect()
+}
+
+/// Constructs the canonical `0.0.54` [`crate::proto::TpuRuntimeAbiProto`] matching `current_tpu_runtime_abi.binarypb`.
+#[must_use]
+pub fn current_tpu_runtime_abi_proto_0_0_54() -> crate::proto::TpuRuntimeAbiProto {
+    crate::proto::TpuRuntimeAbiProto {
+        base_abi_version: TPU_RUNTIME_BASE_ABI_VERSION_0_0_54,
+        hardware_abi_versions: vec![
+            crate::proto::tpu_runtime_abi_proto::HardwareAbiVersion {
+                version: 3,
+                variant: String::from("default"),
+                chip_config: String::from("pufferfish_megacore_dense"),
+                abi_version: 65_537,
+            },
+            crate::proto::tpu_runtime_abi_proto::HardwareAbiVersion {
+                version: 5,
+                variant: String::from("default"),
+                chip_config: String::from("viperlite"),
+                abi_version: 65_537,
+            },
+            crate::proto::tpu_runtime_abi_proto::HardwareAbiVersion {
+                version: 6,
+                variant: String::from("default"),
+                chip_config: String::from("viperfish_megacore"),
+                abi_version: 65_539,
+            },
+            crate::proto::tpu_runtime_abi_proto::HardwareAbiVersion {
+                version: 7,
+                variant: String::from("default"),
+                chip_config: String::from("ghostlite"),
+                abi_version: 65_539,
+            },
+            crate::proto::tpu_runtime_abi_proto::HardwareAbiVersion {
+                version: 8,
+                variant: String::from("default"),
+                chip_config: String::from("6acc60406_torch"),
+                abi_version: 65_539,
+            },
+        ],
+        compiler_hash: String::from(DEEPSEA_COMPILER_HASH_0_0_54),
+        host_command_abi_versions: default_host_command_abi_versions_0_0_54(),
+    }
+}
+
+/// Returns `true` when `compiler_hash` matches `libtpu==0.0.54` or a backward-compatible `0.0.53.x` hash.
+///
+/// # Arguments
+///
+/// * `compiler_hash` - Compiler hash string embedded in a serialized `TpuCoreProgramAbiProto` or `TpuRuntimeAbiProto`.
+#[must_use]
+pub fn is_compatible_deepsea_compiler_hash(compiler_hash: &str) -> bool {
+    compiler_hash.is_empty()
+        || compiler_hash == DEEPSEA_COMPILER_HASH_0_0_54
+        || compiler_hash == LEGACY_DEEPSEA_COMPILER_HASH_0_0_53
 }

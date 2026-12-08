@@ -144,9 +144,12 @@ pub use self::passes::{
     RegisterLivenessInterval, SpillAction, VmemRectanglePlacement, analyze_hlo_computation_dag,
 };
 pub use self::serialization::{
-    DeepseaRelocatedArtifact, EM_DEEPSEA, EXECUTABLE_FORMAT_VERSION, EXECUTABLE_MAGIC,
-    ExecutableBinaryHeader, R_DEEPSEA_HBM_ABS64, R_DEEPSEA_IMEM_REL32, R_DEEPSEA_SYNC_FLAG16,
-    R_DEEPSEA_VMEM_OFF32,
+    DEEPSEA_COMPILER_HASH_0_0_54, DeepseaRelocatedArtifact, EM_DEEPSEA, EXECUTABLE_FORMAT_VERSION,
+    EXECUTABLE_MAGIC, ExecutableBinaryHeader, LEGACY_DEEPSEA_COMPILER_HASH_0_0_53,
+    R_DEEPSEA_HBM_ABS64, R_DEEPSEA_IMEM_REL32, R_DEEPSEA_SYNC_FLAG16, R_DEEPSEA_VMEM_OFF32,
+    TPU_RUNTIME_ABI_FEATURE_MAP_0_0_54, TPU_RUNTIME_BASE_ABI_VERSION_0_0_54,
+    current_tpu_runtime_abi_proto_0_0_54, default_host_command_abi_versions_0_0_54,
+    is_compatible_deepsea_compiler_hash,
 };
 pub use self::sparsecore::{
     CooCsrSorter, CooSparseEntry, CsrSparseBatch, EmbeddingCombiner, EmbeddingGatherDedupEngine,
@@ -6008,6 +6011,69 @@ ENTRY %main (x: f32[4]) -> f32[4] {
         }"#;
         let mut rhs_sh_prog = CompiledProgram::compile("mlir", rep_lhs_sharded_rhs_mlir, b"")?;
         assert_eq!(rhs_sh_prog.output_shapes[0].dims, vec![4, 4]);
+
+        // Exercise ast.rs mesh/replica-group edge branches, hlo_parser exp2/log2/broadcast/zero-const, and passes.rs SPMDShardToFullShape guards
+        let short_mesh = ast::SdyMeshAttr {
+            name: String::from("m"),
+            axes: vec![(String::from("x"), 2)],
+            device_ids: vec![0],
+        };
+        assert_eq!(
+            ast::expand_mesh_axes_to_replica_groups(&short_mesh, &[]).len(),
+            2
+        );
+        assert_eq!(
+            ast::parse_replica_group_mesh_axes_text(
+                "#stablehlo.replica_group_mesh_axes<mesh = @m, axes = [\"\", \"x\"]>"
+            ),
+            Some((String::from("m"), vec![String::from("x")]))
+        );
+        let de_both = MlirAttribute::DenseElements(ast::DenseElementsAttr {
+            is_splat: false,
+            values_f64: vec![1.0, 2.0, 3.0, 4.0],
+            raw_bytes: Some(vec![0_u8; 16]),
+            tensor_type: Some(ast::RankedTensorType {
+                dims: vec![ast::DimensionSize::Static(2), ast::DimensionSize::Static(3)],
+                element_type: ElementType::S64,
+                encoding: None,
+                layout: None,
+            }),
+        });
+        assert_eq!(de_both.as_usize_vec(), vec![1, 2, 3, 4]);
+        assert_eq!(
+            de_both
+                .to_replica_groups(&std::collections::BTreeMap::new())
+                .len(),
+            1
+        );
+
+        let exp2_bcast_mlir = br#"module @exp2_bcast attributes {mhlo.num_partitions = 2 : i32} {
+          func.func @main(%x: tensor<2x2xf32> {mhlo.sharding = "{devices=[2,1]<=[2]}"}) -> tensor<2x2xf32> {
+            %0 = stablehlo.exp2 %x : tensor<2x2xf32>
+            %1 = stablehlo.log2 %0 : tensor<2x2xf32>
+            %2 = "stablehlo.broadcast"(%1) {broadcast_dimensions = array<i64: 0, 1>} : (tensor<2x2xf32>) -> tensor<2x2xf32>
+            %3 = "stablehlo.broadcast"(%2) : (tensor<2x2xf32>) -> tensor<2xf32>
+            %4 = stablehlo.custom_call @SPMDShardToFullShape(%1) {call_target_name = "SPMDShardToFullShape", mhlo.sharding = "{devices=[2,1]<=[2]}"} : (tensor<2x2xf32>) -> tensor<2x2xf32>
+            return %4 : tensor<2x2xf32>
+          }
+        }"#;
+        assert_eq!(ast::DimensionSize::Bounded(-1).concrete_extent(), 1);
+        let mut eb_prog = CompiledProgram::compile("mlir", exp2_bcast_mlir, b"")?;
+        eb_prog.num_partitions = 2;
+        eb_prog.pass_spmd_sharding_propagation();
+        for b in &mut eb_prog.instruction_bundles {
+            if b.attrs.custom_call_target == "SPMDShardToFullShape" {
+                b.attrs.input_shapes.clear();
+            }
+        }
+        eb_prog.pass_spmd_sharding_propagation();
+        eb_prog.explicit_parameter_shardings.clear();
+        eb_prog.pass_spmd_sharding_propagation();
+
+        let zero_const_hlo =
+            b"HloModule z\nENTRY %main () -> f32[0] {\n  ROOT %c = f32[0] constant({})\n}\n";
+        let zc_prog = CompiledProgram::compile("hlo", zero_const_hlo, b"")?;
+        assert_eq!(zc_prog.instruction_bundles.len(), 1);
         rhs_sh_prog.instruction_bundles.push(TpuInstructionBundle {
             pc_offset: 99,
             opcode: TpuOpCode::DotGeneralF32,
@@ -6331,6 +6397,24 @@ ENTRY %main (x: f32[4]) -> f32[4] {
         }
         p_prog.pass_common_subexpression_elimination();
         assert_eq!(p_prog.instruction_bundles.len(), 6);
+
+        // Verify 0.0.54 DeepSea compiler hash & TpuRuntimeAbiProto feature map
+        let rt_abi = current_tpu_runtime_abi_proto_0_0_54();
+        assert_eq!(rt_abi.base_abi_version, TPU_RUNTIME_BASE_ABI_VERSION_0_0_54);
+        assert_eq!(rt_abi.compiler_hash, DEEPSEA_COMPILER_HASH_0_0_54);
+        assert_eq!(rt_abi.hardware_abi_versions.len(), 5);
+        assert_eq!(
+            rt_abi.host_command_abi_versions.len(),
+            TPU_RUNTIME_ABI_FEATURE_MAP_0_0_54.len()
+        );
+        assert!(is_compatible_deepsea_compiler_hash(""));
+        assert!(is_compatible_deepsea_compiler_hash(
+            DEEPSEA_COMPILER_HASH_0_0_54
+        ));
+        assert!(is_compatible_deepsea_compiler_hash(
+            LEGACY_DEEPSEA_COMPILER_HASH_0_0_53
+        ));
+        assert!(!is_compatible_deepsea_compiler_hash("incompatible_hash"));
         Ok(())
     }
 }

@@ -66,7 +66,7 @@ pub struct GoldenExtensionNode {
 /// `libtpu/libtpu.so` section of [`GoldenBinaryManifest`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GoldenLibtpuSo {
-    /// Total file size in bytes (`467,479,448`).
+    /// Total file size in bytes (`469,198,656`).
     pub size_bytes: u64,
     /// Lowercase 64-char hex SHA-256 digest.
     pub sha256: String,
@@ -74,7 +74,7 @@ pub struct GoldenLibtpuSo {
     pub pjrt_api_struct_size: usize,
     /// `PJRT_Api_Version.major_version` (`0`).
     pub pjrt_api_version_major: i32,
-    /// `PJRT_Api_Version.minor_version` (`116`).
+    /// `PJRT_Api_Version.minor_version` (`119`).
     pub pjrt_api_version_minor: i32,
     /// `LibtpuSdk_Api` struct size (`144`).
     pub libtpu_sdk_api_struct_size: usize,
@@ -106,7 +106,7 @@ pub struct GoldenSdkSo {
 pub struct GoldenBinaryManifest {
     /// `PyPI` package name (`"libtpu"`).
     pub package: String,
-    /// Package version (`"0.0.53.1"`).
+    /// Package version (`"0.0.54"`).
     pub version: String,
     /// Wheel filename.
     pub wheel: String,
@@ -275,8 +275,8 @@ mod tests {
 
     #[test]
     fn test_digests_and_golden_manifests() {
-        let digests = compute_artifact_digests(b"libtpu-0.0.53.1");
-        assert_eq!(digests.size_bytes, 15);
+        let digests = compute_artifact_digests(b"libtpu-0.0.54");
+        assert_eq!(digests.size_bytes, 13);
         assert_eq!(digests.sha256_hex.len(), 64);
         assert_eq!(digests.blake3_hex.len(), 64);
         assert_eq!(digests.clone(), digests);
@@ -287,7 +287,8 @@ mod tests {
         assert!(parse_golden_binary_manifest(manifest_json).is_ok());
         if let Ok(manifest) = parse_golden_binary_manifest(manifest_json) {
             assert_eq!(manifest.package, "libtpu");
-            assert_eq!(manifest.version, "0.0.53.1");
+            assert_eq!(manifest.version, "0.0.54");
+            assert_eq!(manifest.libtpu_so.pjrt_api_version_minor, 119);
             assert_eq!(manifest.libtpu_so.exported_functions_count, 75);
             assert_eq!(manifest.libtpu_so.pjrt_vtable_slots.len(), 138);
             assert!(manifest.sdk_so_freethreaded.is_some());
@@ -306,12 +307,12 @@ mod tests {
         }
         assert!(parse_golden_binary_manifest("not-json").is_err());
         let bad_manifest1 = manifest_json.replace(
-            r#""9b098d865d7ed58592646df3d7ebe988dadfb3f444011ddae99b230bbfcb3dc8""#,
+            r#""d4397c333163bd418820902872e6635580e5f75d9a4341ed4504b0f5f27cf3c3""#,
             r#""short""#,
         );
         assert!(parse_golden_binary_manifest(&bad_manifest1).is_err());
         let bad_manifest2 = manifest_json.replace(
-            r#""630c772352b470e1f32b7459ac3d60790f8d4d5000747390ebdeb743c1f33186""#,
+            r#""f5009076d148c32be60495945e1a3724963a730f842aec620dc48f378b5163c9""#,
             r#""short""#,
         );
         assert!(parse_golden_binary_manifest(&bad_manifest2).is_err());

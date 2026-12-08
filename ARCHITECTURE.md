@@ -1,6 +1,6 @@
 # `libtpu-rs` Architecture Guide
 
-This document provides the ground-truth architectural reference for **`libtpu-rs`**, a pure-Rust, zero-external-C++-dependency, binary-ABI-exact re-implementation of Google Cloud's `libtpu.so` and `libtpu/sdk.so` (`v0.0.53.1`).
+This document provides the ground-truth architectural reference for **`libtpu-rs`**, a pure-Rust, zero-external-C++-dependency, binary-ABI-exact re-implementation of Google Cloud's `libtpu.so` and `libtpu/sdk.so` (`v0.0.54`, `PJRT_Api` `v0.119`).
 
 ---
 
@@ -9,7 +9,7 @@ This document provides the ground-truth architectural reference for **`libtpu-rs
 1. [Executive Summary & Design Philosophy](#1-executive-summary--design-philosophy)
 2. [Workspace & Crate Dependency Graph](#2-workspace--crate-dependency-graph)
 3. [Unified Error Model & Strong Domain Typing](#3-unified-error-model--strong-domain-typing)
-4. [1:1 `.proto` <-> Rust `struct` Schema Architecture (`738` Schemas / `293` Domain Schemas)](#4-11-proto---rust-struct-schema-architecture-738-schemas--293-domain-schemas)
+4. [1:1 `.proto` <-> Rust `struct` Schema Architecture (`735` Carved + `6` Extension Schemas)](#4-11-proto---rust-struct-schema-architecture-735-carved--6-extension-schemas)
 5. [Binary Forensics & Differential Oracle (`elf/*` & `scripts/*`)](#5-binary-forensics--differential-oracle-elf--scripts)
 6. [Compiler Frontend, XLA-TPU Middle-End, LLO & VLIW/SparseCore Backend (`compiler/*`)](#6-compiler-frontend-xla-tpu-middle-end-llo--vliwsparsecore-backend-compiler)
 7. [Linux Kernel Driver (`VFIO` & `Gasket`), Real CSR Maps & Hardware Emulator (`hal/*`)](#7-linux-kernel-driver-vfio--gasket-real-csr-maps--hardware-emulator-hal)
@@ -32,7 +32,7 @@ Google's closed-source `libtpu` Python wheel bundles two native shared libraries
 3. **Strong Domain Typing (`INV-3`)**: `#[repr(transparent)]` checked-arithmetic hardware/memory/ISA newtypes in Rust, `-fno-exceptions -fno-rtti` `enum class` / `std::span` / `Result<T>` in C++20, and `mypy --strict` + PEP 561 `.pyi` stubs in Python.
 4. **Zero Panics or Unchecked Indexing (`INV-4`)**: Zero `.unwrap()`, `.expect()`, `panic!()`, `todo!()`, `unimplemented!()`, `unreachable!()`, or unchecked `slice[idx]`, plus 100% `ffi_catch_unwind` at every `extern "C"` boundary.
 5. **Single Unified `derive_more` Error Enum (`INV-5`)**: Zero `anyhow` or `thiserror`; every fallible Rust function returns `Result<T, LibTpuError>` using the single workspace-wide `LibTpuError` enum in `crates/libtpu-core/src/error.rs`.
-6. **1:1 `.proto` <-> `.rs` Synchronization (`INV-6`)**: All **738** reconstructed `.proto` schemas in `docs/reverse_engineering/protos/` together with the **6** pure-Rust extension schemas in `protos/libtpu_ext/` (`744` `.proto` files total) compile directly via 6 Tarjan-SCC shard crates (`crates/libtpu-proto-s0..s5`) into the active Rust `prost` structs (**`7,267`** generated messages — `7,187` carved + `80` extension — and **`1,139`** enums) with zero hand-written `*Proto` structs outside `OUT_DIR`.
+6. **1:1 `.proto` <-> `.rs` Synchronization (`INV-6`)**: All **735** reconstructed `.proto` schemas in `docs/reverse_engineering/protos/` (plus `12` `sdk.so` descriptors including `MegascaleErrorDigestEvent`) together with the **6** pure-Rust extension schemas in `protos/libtpu_ext/` (`741` `.proto` files total) compile directly via 6 Tarjan-SCC shard crates (`crates/libtpu-proto-s0..s5`) into the active Rust `prost` structs with zero hand-written `*Proto` structs outside `OUT_DIR`.
 
 ---
 
@@ -41,7 +41,7 @@ Google's closed-source `libtpu` Python wheel bundles two native shared libraries
 ```mermaid
 flowchart TD
     subgraph External["Host Frameworks & Callers"]
-        JAX["JAX / OpenXLA / PyTorch-XLA<br/>(dlopen GetPjrtApi + 18 Extensions)"]
+        JAX["JAX 0.12.1 / TensorFlow 2.22.0 / PyTorch TorchTPU 0.3.0<br/>(dlopen GetPjrtApi v0.119 + TFNPD_InitPlugin + 18 Extensions)"]
         CppApp["C11 & C++20 Applications<br/>(cpp/src/libtpu.h & libtpu.hpp)"]
         PyApp["Python Applications<br/>(import libtpu / libtpu.sdk)"]
     end
@@ -58,15 +58,15 @@ flowchart TD
     end
 
     subgraph CApi["C ABI Layer (crates/libtpu-c-api -> libtpu.so / .dylib / tpu.dll)"]
-        PjrtVtbl["pjrt_vtable.rs & pjrt_*_api/<br/>PJRT_Api v0.117 (1,144 B, 138 Slots)"]
+        PjrtVtbl["pjrt_vtable.rs & pjrt_*_api/<br/>PJRT_Api v0.119 (1,144 B, 138 Slots) + PJRT_TPU_LIBRARY_PATH Proxy"]
         ExtChain["extensions.rs & extensions/*<br/>18 Chained TPU Extensions (PJRT_FFI .. PJRT_Profiler)"]
         SdkVtbl["sdk_api.rs<br/>LibtpuSdk_Api v0.1 (144 B, 17 Slots)"]
         LegacyTf["legacy_tf_api/*<br/>TfTpu_*, TpuDriverFn (224 B), Profiler, Embedding"]
     end
 
     subgraph Core["Pure-Rust Core (crates/libtpu-core & libtpu-proto-s0..s5)"]
-        ErrTypes["error.rs & types/* & config.rs<br/>LibTpuError (126 Variants, derive_more) + 29 ElementTypes + Newtypes"]
-        Proto["proto/* & crates/libtpu-proto-s0..s5 & protos/libtpu_ext/*<br/>738 + 6 .proto Schemas -> 7,267 Generated Prost Structs & 1,139 Enums"]
+        ErrTypes["error.rs & types/* & config.rs<br/>LibTpuError (131 Variants, derive_more) + 29 ElementTypes + Newtypes"]
+        Proto["proto/* & crates/libtpu-proto-s0..s5 & protos/libtpu_ext/*<br/>735 + 6 .proto Schemas (stepwatch, llo_pacchetto_trace, calling_convention_config)"]
         Compiler["compiler/*<br/>MLIR v1-v6 / VHLO / StableHLO / Shardy / Mosaic -> Middle-End -> LLO -> VLIW & SparseCore"]
         Dist["distributed/*<br/>HTTP/2 gRPC CoordinationService (19 RPCs) + 2D/3D ICI + MegaScale DCN"]
         Hal["hal/*<br/>Sysfs 0x1ae0 + VFIO/Gasket + Non-Unix Host + Real CSR Maps + LinuxDeviceHal + VirtualVfioGasketDevice"]
@@ -86,18 +86,18 @@ flowchart TD
 
 ## 3. Unified Error Model & Strong Domain Typing
 
-- **Single `LibTpuError` (`crates/libtpu-core/src/error.rs`, `126` variants)**: Derived solely via `derive_more::{Display, Error, From}`, carrying structured context variants for binary forensics, protobuf wire/reflection errors, MLIR/VHLO/StableHLO/Shardy/Mosaic diagnostics, MSA OOM, LLO scheduling/register allocation, VLIW/SparseCore codecs, `VFIO`/`Gasket`/`dma-buf`/`mmap` syscalls, hardware CSR/ECC/watchdog/timeout faults, `CoordinationService`/ICI/MegaScale errors, and FFI struct-size/null-pointer checks. Converts losslessly to `PjrtErrorCode` (`0..=16`), `LibtpuSdkErrorCode`, `tensorflow.StatusProto`, `MegaScaleRuntimeError`, and `PJRT_Error_ForEachPayload`.
+- **Single `LibTpuError` (`crates/libtpu-core/src/error.rs`, `131` variants)**: Derived solely via `derive_more::{Display, Error, From}`, carrying structured context variants for binary forensics, protobuf wire/reflection errors, MLIR/VHLO/StableHLO/Shardy/Mosaic diagnostics, MSA OOM, LLO scheduling/register allocation, VLIW/SparseCore codecs, `VFIO`/`Gasket`/`dma-buf`/`mmap` syscalls, hardware CSR/ECC/watchdog/timeout faults, `CoordinationService`/ICI/MegaScale errors, `ExternalPjrtProxyLoadFailed` (`PJRT_TPU_LIBRARY_PATH`), `AbiVersionMismatch` (`v0.119`), `MegascaleDigestDecodeError`, `StepwatchConfigError`, `FrameworkInteropError`, and FFI struct-size/null-pointer checks. Converts losslessly to `PjrtErrorCode` (`0..=16`), `LibtpuSdkErrorCode`, `tensorflow.StatusProto`, `MegaScaleRuntimeError`, `MegascaleErrorDigestEvent`, and `PJRT_Error_ForEachPayload`.
 - **Hardware, Memory & ISA Newtypes (`crates/libtpu-core/src/types/`)**:
   - `#[repr(transparent)]` checked-arithmetic types: `PcieDomainBusDevFn`, `PcieVendorId`, `PcieDeviceId`, `BarIndex`, `MmioOffset`, `IovaAddress`, `HbmAddress`, `VmemAddress`, `SmemAddress`, `CmemAddress`, `SpMemAddress`, `ImemPc`, `SregIndex`, `VregIndex`, `MregIndex`, `PredRegIndex`, `SyncFlagIndex`, `SublaneCount`, `LaneCount`, `CoreId`, `ChipId`, `HostId`, `SliceId`, `TaskId`, `CommunicatorId`, and `ChannelId`.
   - Exact scalar codecs, sub-byte lane packing/unpacking, NaN/Inf handling, and stochastic rounding across all **29 OpenXLA `ElementType`s** (including `S2`/`U2`, `S4`/`U4`, FP4 `F4E2M1FN`, FP8 `F8E4M3FN` / `F8E5M2` / `F8E4M3B11FNUZ` / `F8E4M3FNUZ` / `F8E5M2FNUZ` / `F8E8M0FNU`, `BF16`, `F16`, `F32`, `F64`, `C64`, `C128`).
 
 ---
 
-## 4. 1:1 `.proto` <-> Rust `struct` Schema Architecture (`738` Schemas / `293` Domain Schemas)
+## 4. 1:1 `.proto` <-> Rust `struct` Schema Architecture (`735` Carved + `6` Extension Schemas)
 
-`docs/reverse_engineering/protos/` contains all **738** `.proto` files reconstructed verbatim from `libtpu.so`'s embedded `protodesc_cold` descriptor pool (covering the **293** TPU/XLA/HLO/PJRT/Shardy/DeepSea/BarnaCore/MegaScale/XPlane/CoordinationService domain catalog schemas plus all transitive Google/Protobuf/RPC/TF imports), complemented by `protos/libtpu_ext/*.proto` (**6** pure-Rust extension schemas for HLO passes, Shardy/Mosaic/LLO metadata, MegaScale, and XPlane profiler RPCs).
+`docs/reverse_engineering/protos/` contains all **735** `.proto` files reconstructed verbatim from `libtpu.so` (`0.0.54`)'s embedded `protodesc_cold` descriptor pool (including `stepwatch.proto`, `llo_pacchetto_trace.proto`, `calling_convention_config.proto`, `kernel_arguments.proto`, and `sdk/debug/debug_event.proto` `MegascaleErrorDigestEvent*`), complemented by `protos/libtpu_ext/*.proto` (**6** pure-Rust extension schemas for HLO passes, Shardy/Mosaic/LLO metadata, MegaScale, and XPlane profiler RPCs).
 
-- **Dual-Root Single Source of Truth (`crates/proto_codegen_shared.rs`, `crates/libtpu-proto-s0..s5` & `crates/libtpu-core/build.rs`)**: Preserves the exact **738**-file `PROTODESC_COLD_293_CATALOG` forensic manifest while partitioning and compiling all **744** `.proto` files via Tarjan SCC sharding + `protox` + `prost-build` into `OUT_DIR` (`generated_prost_schemas`, **`7,267`** message structs — `7,187` carved + `80` extension — and **`1,139`** enums) and auto-generating `ProtoSchemaMessage` implementations (`full_name()`, `descriptor()`, binary `encode`/`decode`, canonical ProtoJSON transcode, textproto transcode, SHA-256 & HighwayHash64 fingerprinting).
+- **Dual-Root Single Source of Truth (`crates/proto_codegen_shared.rs`, `crates/libtpu-proto-s0..s5` & `crates/libtpu-core/build.rs`)**: Compiles all **741** `.proto` files via Tarjan SCC sharding + `protox` + `prost-build` into `OUT_DIR` and auto-generates `ProtoSchemaMessage` implementations (`full_name()`, `descriptor()`, binary `encode`/`decode`, canonical ProtoJSON transcode, textproto transcode, SHA-256 & HighwayHash64 fingerprinting).
 - **Zero Duplicate Structs**: `crates/libtpu-core/src/proto/{descriptor,xla_data,hlo,pjrt,tpu,deepsea,megascale,xplane}.rs` re-export and operate directly on the generated `prost` types; `scripts/pre_commit.py proto-sync` forbids any manual `#[derive(prost::Message)]` or hand-written `pub struct *Proto` / `pub enum *Proto` outside `OUT_DIR` and verifies 1:1 field/tag bijection.
 
 ---
@@ -147,7 +147,8 @@ flowchart TD
 ## 9. C11 ABI, 138-Slot `PJRT_Api` & 18-Node Extension Chain (`libtpu-c-api` & `cpp/src/libtpu.h`)
 
 - **Panic-Free & Strongly-Typed Handle Registries**: Every `extern "C"` entrypoint is wrapped in `ffi_catch_unwind` over exact `#[repr(C)]` `*_Args` structs and registered live handle tables, with lifetime-bound arenas owned by `PJRT_Client`, `PJRT_Executable`, or `PJRT_TopologyDescription`.
-- **`PJRT_Api` v0.117 (`1,144` B, 138 Slots)**: Verified slot-for-slot via Rust `offset_of!`, C11 `_Static_assert` (`cpp/tests/test_libtpu_c11.c`), and C++20 `static_assert` (`cpp/src/libtpu.cpp`).
+- **`PJRT_Api` v0.119 (`1,144` B, 138 Slots) & `PJRT_TPU_LIBRARY_PATH` Proxy**: Verified slot-for-slot via Rust `offset_of!`, C11 `_Static_assert` (`cpp/tests/test_libtpu_c11.c`), and C++20 `static_assert` (`cpp/src/libtpu.cpp`). When `PJRT_TPU_LIBRARY_PATH` is set, `GetPjrtApi()` validates via `(st_dev, st_ino)` / canonical path identity (`ExternalPjrtLibraryPath`) that the target is not `libtpu-rs` itself (preventing recursive `dlopen` loops) before delegating through an injectable `DynamicLibraryLoader`.
+- **`TFNPD_InitPlugin` (`176` B `TFNPD_Api`) & Multi-Framework Telemetry (`MegascaleErrorDigestEvent`)**: Exports `TFNPD_InitPlugin` returning the 22-word `TFNPD_Api` vtable (`XLA_TPU_JIT`, `priority = 55`) for TensorFlow `NextPluggableDevice`, advertises `[xla_version = 2, stablehlo_current_version = [1, 27, 1], stablehlo_minimum_version = [0, 9, 0]]` on `PJRT_Plugin_Attributes` for JAX `0.12.1` and TorchTPU `0.3.0`, and dispatches `0.0.54` `MegascaleErrorDigestEvent` slice error digests across Rust, C++20, and Python `libtpu.sdk.debug`.
 - **18-Node `PJRT_Extension_Base` Chain (`GetPjrtApi()->extension_start`)**:
 
 | Order | Extension Struct | `ext_type` | Size (Bytes) | Function Slots |
@@ -199,7 +200,7 @@ Built via two-level CMake (`cpp/CMakeLists.txt` + `cpp/src/CMakeLists.txt`) unde
 1. **`fmt`**: `cargo fmt --all -- --check`, `ruff format --check`, and `clang-format --dry-run --Werror` across `.h`, `.hpp`, `.c`, and `.cpp`.
 2. **`build`**: `cargo build --workspace --all-targets` and `cmake -B cpp/build -S cpp -DENABLE_COVERAGE=ON && cmake --build cpp/build`.
 3. **`clippy` (`lint`)**: Strictest workspace Clippy (`-D warnings`), `cargo doc` (`-D missing_docs -D rustdoc::broken_intra_doc_links`), `ruff check` (`D` Google pydocstyle), `mypy --strict`, `doxygen` (`WARN_AS_ERROR = YES`, `WARN_NO_PARAMDOC = YES`), and AST auditors banning `unwrap`/`expect`/`panic`/`anyhow`/`thiserror`/`allow(dead_code)`/`coverage(off)`/`pragma: no cover` and verifying `# Arguments` / `Args:` / `@param` completeness.
-4. **`abi`**: Source & `ctypes.CDLL` binary verification of all **79** ABI-gated exported symbols (`75` Google `libtpu.so` `.dynsym` functions + `PyInit_sdk` + `3` legacy `TpuDriver_*`), `PJRT_Api` (`1,144` B, `138` slots, `v0.117`), all **18** chained PJRT extensions (`157` struct slots / `150` active + `11` `PLUGIN_Profiler_Api` slots = `162` golden functions), `LibtpuSdk_Api` (`144` B, `17` slots), and `TpuDriverFn` (`224` B, `28` slots).
-5. **`proto-sync`**: Bidirectional AST + `prost-build` verification across all **744** `.proto` files (`738` `protodesc_cold` + `6` `protos/libtpu_ext/`) and **`7,267`** generated Rust message structs (`1,139` enums).
-6. **`test`**: `cargo test --workspace --all-targets`, `pytest --cov=libtpu --cov=scripts --cov-branch --cov-fail-under=100` (including live `jax`), and `ctest --test-dir cpp/build` (`test_libtpu` + `test_libtpu_c11`, plus ASan/UBSan in CI).
+4. **`abi`**: Source & `ctypes.CDLL` binary verification of all **79** ABI-gated exported symbols (`75` Google `libtpu.so` `.dynsym` functions + `PyInit_sdk` + `3` legacy `TpuDriver_*`), `PJRT_Api` (`1,144` B, `138` slots, `v0.119`), all **18** chained PJRT extensions (`157` struct slots / `150` active + `11` `PLUGIN_Profiler_Api` slots = `162` golden functions), `LibtpuSdk_Api` (`144` B, `17` slots), and `TpuDriverFn` (`224` B, `28` slots).
+5. **`proto-sync`**: Bidirectional AST + `prost-build` verification across all **741** `.proto` files (`735` `protodesc_cold` + `6` `protos/libtpu_ext/`).
+6. **`test`**: `cargo test --workspace --all-targets`, `pytest --cov=libtpu --cov=scripts --cov=examples --cov-branch --cov-fail-under=100` (including live `jax` and all new multi-framework showcase examples), and `ctest --test-dir cpp/build` (`test_libtpu` + `test_libtpu_c11`, plus ASan/UBSan in CI).
 7. **`shields`**: Enforces **100.0% doc coverage** and **100.0% function, line, and branch/region test coverage** across Rust, Python, and C11/C++20, verifying `README.md` shields are up to date.

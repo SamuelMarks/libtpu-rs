@@ -75,8 +75,9 @@ pub use super::descriptor::generated_prost_schemas::riegeli::RecordsMetadata as 
 pub use super::descriptor::generated_prost_schemas::tpu::{
     HostCommandOpcodeProto, TpuChipConfigProto, TpuChipPartsProto, TpuConfiguredPropertiesProto,
     TpuCoreProgramAbiOptionsProto, TpuCoreProgramAbiProto, TpuCoreProgramProto, TpuCoreTypeProto,
-    TpuDimensionsProto, TpuMemorySegmentProto, TpuMemorySegmentSetProto, TpuRuntimeAbiProto,
-    TpuSequencerProgramProto, TpuVersionProto, tpu_memory_segment_proto,
+    TpuDimensionsProto, TpuMemorySegmentProto, TpuMemorySegmentSetProto,
+    TpuRuntimeAbiHostCommandVersionProto, TpuRuntimeAbiProto, TpuSequencerProgramProto,
+    TpuVersionProto, tpu_memory_segment_proto, tpu_runtime_abi_proto,
 };
 pub use super::descriptor::generated_prost_schemas::xla::ffi::{
     ArrayProto as FfiArrayProto, ExecutionStateProto as FfiExecutionStateProto,

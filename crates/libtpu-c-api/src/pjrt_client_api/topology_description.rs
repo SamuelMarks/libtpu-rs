@@ -194,7 +194,7 @@ unsafe fn handle_topology_platform_version(
     args: &mut crate::pjrt_types::PJRT_TopologyDescription_PlatformVersion_Args,
 ) -> Result<(), LibTpuError> {
     // SAFETY: `topology` is null or a valid `PJRT_TopologyDescription*`.
-    let (ptr, len) = unsafe { args.topology.as_ref() }.map_or((c"0.0.53.1".as_ptr(), 8), |t| {
+    let (ptr, len) = unsafe { args.topology.as_ref() }.map_or((c"0.0.54".as_ptr(), 6), |t| {
         (
             t.inner.spec.platform_version.as_ptr().cast::<c_char>(),
             t.inner.spec.platform_version.len(),
@@ -287,7 +287,7 @@ unsafe fn handle_topology_serialize(
         || {
             libtpu_core::proto::TpuTopologyArgsProto {
                 version: Some(5),
-                variant: Some(String::from("0.0.53.1")),
+                variant: Some(String::from("0.0.54")),
                 chip_config_name: Some(String::from("00001234")),
                 chips_per_host_bounds: Some(libtpu_core::proto::TpuDimensionsProto {
                     x: 2,

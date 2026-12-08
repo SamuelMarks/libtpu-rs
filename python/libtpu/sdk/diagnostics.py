@@ -1,7 +1,7 @@
 """Drop-in `libtpu.sdk.diagnostics` module providing offline parsers for TPU diagnostic artifacts.
 
 Replicates the exact functions (`read_compiler_metadata`, `read_stall_summaries`,
-`read_core_dump`) and protobuf wire schemas of `libtpu.sdk.diagnostics` in `sdk.so` (`v0.0.53.1`).
+`read_core_dump`) and protobuf wire schemas of `libtpu.sdk.diagnostics` in `sdk.so` (`v0.0.54`).
 """
 
 from __future__ import annotations

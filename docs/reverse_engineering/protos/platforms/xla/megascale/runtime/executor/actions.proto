@@ -10,6 +10,7 @@ message MegaScaleAction {
     string done_key = 2;
     .xla.megascale.runtime.HostCommandActions.Action host_command_action = 3;
     int64 device_id = 4;
+    bool contains_loopback_shard = 5;
   }
   message HostToDevice {
     string trigger_key = 1;
@@ -91,6 +92,8 @@ message MegaScaleAction {
     reserved 1;
     .xla.megascale.runtime.TpuBufferDetails buffer = 2;
   }
+  message DeviceToDevice {
+  }
   message Input {
     reserved 2;
     oneof source {
@@ -115,6 +118,7 @@ message MegaScaleAction {
     .xla.megascale.runtime.MegaScaleAction.PrepareInput prepare_input = 17;
     .xla.megascale.runtime.MegaScaleAction.NetworkSendPrepare network_send_prepare = 18;
     .xla.megascale.runtime.MegaScaleAction.NetworkSendDone network_send_done = 19;
+    .xla.megascale.runtime.MegaScaleAction.DeviceToDevice device_to_device = 20;
   }
   int32 index = 8;
   repeated .xla.megascale.runtime.MegaScaleAction.Input inputs = 6;

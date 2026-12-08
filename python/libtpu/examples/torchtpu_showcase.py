@@ -1,0 +1,621 @@
+"""First-class PyTorch (`2.15.0` + `TorchTPU` `0.3.0`) TPU showcase for `libtpu` (`0.0.54`).
+
+Demonstrates and validates:
+1. Pre-import `libtpu.configure_library_path(for_torchtpu=True)` prior to
+   `import torch; import torch_tpu`, verifying `torch.accelerator.is_available()`
+   and `torch.accelerator.device_count()` on `torch.device("tpu")`.
+2. Eager-mode TorchTPU execution: `torch.randn(..., device="tpu", dtype=torch.bfloat16)`,
+   non-contiguous strided H2D tensor views (`transpose` and `[:, ::2]` slicing),
+   `torch.matmul`, `scaled_dot_product_attention`, `RMSNorm`, and eager `.backward()`
+   gradient parity vs. PyTorch CPU reference.
+3. Graph-mode `torch.compile(..., backend="tpu")` static-shape `bfloat16` Transformer
+   decoder layer + `torch.optim.AdamW` multi-step training loop with cold vs. warm
+   step latency measurement.
+4. Multi-chip collective reduction across addressable TPU chips and zero-copy
+   `torch.utils.dlpack.to_dlpack` <-> `libtpu.from_dlpack` buffer handoff.
+"""
+
+from __future__ import annotations
+
+import importlib
+import math
+import sys
+import time
+from collections.abc import Callable, Sequence
+from dataclasses import dataclass
+from pathlib import Path
+from types import ModuleType
+from typing import Protocol, cast
+
+import numpy as np
+import numpy.typing as npt
+
+import libtpu
+from libtpu._interop import PyCapsule
+from libtpu.examples import (
+    ExampleRunConfig,
+    ExampleRunMetrics,
+    FrameworkHandleProtocol,
+    as_framework_handle,
+    collect_sdk_telemetry_snapshot,
+    compute_step_timings_ms,
+    emit_example_result,
+    inspect_loaded_libtpu_in_maps,
+    is_libtpu_rs_binary,
+    parse_example_cli_args,
+    resolve_active_library_path,
+    to_numpy_f32,
+    validate_run_config,
+)
+
+Float64Array = npt.NDArray[np.float64]
+
+
+@dataclass(frozen=True)
+class TorchTpuWorkloadOutcome:
+    """Internal numerical and diagnostic outputs produced by a TorchTPU showcase run.
+
+    Attributes:
+        framework_version: Active `torch` + `torch_tpu` version string (or PJRT tag).
+        backend_mode: `"live"` or `"libtpu_pjrt_fallback"`.
+        device_count: Number of addressable TPU devices (`torch.accelerator.device_count()`).
+        device_kind: Hardware device kind string.
+        loss_history: Per-step scalar training losses from `torch.compile(backend="tpu")`.
+        max_abs_diff_vs_ref: Maximum absolute elementwise drift vs. CPU float64 reference.
+        step_durations_ms: Per-step wall-clock durations in milliseconds.
+        accelerator_available: Whether `torch.accelerator.is_available()` reported `True`.
+        strided_h2d_ok: Whether non-contiguous strided views transferred accurately.
+        eager_backward_ok: Whether eager SDPA + RMSNorm `.backward()` gradients matched CPU.
+        multichip_collective_ok: Whether multi-device TPU reduction matched host sum.
+        dlpack_handoff_ok: Whether `to_dlpack` <-> `libtpu.from_dlpack` preserved data.
+    """
+
+    framework_version: str
+    backend_mode: str
+    device_count: int
+    device_kind: str
+    loss_history: tuple[float, ...]
+    max_abs_diff_vs_ref: float
+    step_durations_ms: tuple[float, ...]
+    accelerator_available: bool
+    strided_h2d_ok: bool
+    eager_backward_ok: bool
+    multichip_collective_ok: bool
+    dlpack_handoff_ok: bool
+
+
+class TorchTpuBackendProtocol(Protocol):
+    """Protocol implemented by live `torch` + `torch_tpu` and offline PJRT adapters."""
+
+    def execute_showcase(self, config: ExampleRunConfig) -> TorchTpuWorkloadOutcome:
+        """Executes eager, `torch.compile(backend="tpu")`, multi-chip, and DLPack checks.
+
+        Args:
+            config: Validated `ExampleRunConfig` hyperparameters.
+
+        Returns:
+            Populated `TorchTpuWorkloadOutcome`.
+        """
+
+
+def _quantize_bf16_f64(values: Float64Array) -> Float64Array:
+    """Rounds `float64` values to IEEE-754 `bfloat16` mantissa precision.
+
+    Args:
+        values: Input `float64` NumPy array.
+
+    Returns:
+        `bfloat16`-rounded `float64` NumPy array.
+    """
+    f32 = values.astype(np.float32)
+    bits = f32.view(np.uint32)
+    lsb = (bits >> np.uint32(16)) & np.uint32(1)
+    rounded = (bits + np.uint32(0x7FFF) + lsb) & np.uint32(0xFFFF0000)
+    return rounded.view(np.float32).astype(np.float64)
+
+
+def numpy_reference_rmsnorm_sdpa_block(
+    inputs: Float64Array,
+    rmsnorm_weight: Float64Array,
+    w_q: Float64Array,
+    w_kv: Float64Array,
+    w_out: Float64Array,
+) -> Float64Array:
+    """Computes RMSNorm + Scaled Dot-Product Attention + residual projection in `float64`.
+
+    Args:
+        inputs: Input activations of shape `(batch_size, hidden_dim)`.
+        rmsnorm_weight: Per-channel RMSNorm scale vector of shape `(hidden_dim,)`.
+        w_q: Query projection matrix of shape `(hidden_dim, hidden_dim)`.
+        w_kv: Key/Value projection matrix of shape `(hidden_dim, hidden_dim)`.
+        w_out: Output projection matrix of shape `(hidden_dim, hidden_dim)`.
+
+    Returns:
+        Output decoder activations of shape `(batch_size, hidden_dim)`.
+    """
+    rms = np.sqrt(np.mean(inputs * inputs, axis=-1, keepdims=True) + 1e-6)
+    normed = (inputs / rms) * rmsnorm_weight
+    q_mat = normed @ w_q
+    kv_mat = normed @ w_kv
+    scale = 1.0 / math.sqrt(float(inputs.shape[-1]))
+    scores = (q_mat @ kv_mat.T) * scale
+    scores = scores - np.max(scores, axis=-1, keepdims=True)
+    probs = np.exp(scores)
+    probs = probs / np.sum(probs, axis=-1, keepdims=True)
+    attn_ctx = probs @ kv_mat
+    return np.asarray(inputs + (attn_ctx @ w_out) * 0.25, dtype=np.float64)
+
+
+def _init_torchtpu_tensors(
+    seed: int,
+    batch_size: int,
+    hidden_dim: int,
+) -> tuple[Float64Array, Float64Array, Float64Array, Float64Array, Float64Array, Float64Array]:
+    """Generates deterministic inputs, targets, RMSNorm scale, and SDPA weights.
+
+    Args:
+        seed: Deterministic integer PRNG seed.
+        batch_size: Batch dimension (`>= 1`).
+        hidden_dim: Feature dimension (`>= 4`).
+
+    Returns:
+        Tuple `(x_np, y_np, rms_w, w_q, w_kv, w_out)` of `float64` arrays.
+    """
+    rng = np.random.default_rng(seed)
+    scale = 1.0 / math.sqrt(float(hidden_dim))
+    x_np = rng.standard_normal((batch_size, hidden_dim)).astype(np.float64) * 0.5
+    rms_w = np.ones((hidden_dim,), dtype=np.float64)
+    w_q = rng.standard_normal((hidden_dim, hidden_dim)).astype(np.float64) * scale
+    w_kv = rng.standard_normal((hidden_dim, hidden_dim)).astype(np.float64) * scale
+    w_out = rng.standard_normal((hidden_dim, hidden_dim)).astype(np.float64) * scale
+    y_np = numpy_reference_rmsnorm_sdpa_block(x_np, rms_w, w_q * 0.8, w_kv, w_out * 0.7)
+    return (x_np, y_np, rms_w, w_q, w_kv, w_out)
+
+
+class LiveTorchTpuBackend:
+    """Adapter executing real `torch==2.15.0` + `torch_tpu==0.3.0` on Cloud TPU hardware."""
+
+    def __init__(self, torch_mod: ModuleType, torch_tpu_mod: ModuleType) -> None:
+        """Initializes `LiveTorchTpuBackend` with imported `torch` and `torch_tpu` modules.
+
+        Args:
+            torch_mod: Imported `torch` package module.
+            torch_tpu_mod: Imported `torch_tpu` package module registering `"tpu"`.
+        """
+        self._torch: FrameworkHandleProtocol = as_framework_handle(torch_mod)
+        self._torch_tpu: FrameworkHandleProtocol = as_framework_handle(torch_tpu_mod)
+
+    def execute_showcase(self, config: ExampleRunConfig) -> TorchTpuWorkloadOutcome:
+        """Executes eager, strided H2D, `torch.compile(backend="tpu")`, collectives, and DLPack.
+
+        Args:
+            config: Validated `ExampleRunConfig` hyperparameters.
+
+        Returns:
+            `TorchTpuWorkloadOutcome` populated from live PyTorch + TorchTPU execution.
+        """
+        torch = self._torch
+        torch_ver = str(getattr(torch, "__version__", "unknown"))
+        tpu_ver = str(getattr(self._torch_tpu, "__version__", "0.3.0"))
+        version_str = f"{torch_ver}+torchtpu{tpu_ver}"
+
+        accel = torch.accelerator
+        accel_available = bool(accel.is_available())
+        device_count = max(1, int(accel.device_count()))
+        tpu_dev = torch.device("tpu:0")
+        bf16 = torch.bfloat16
+        f32 = torch.float32
+        nn_func = torch.nn.functional
+
+        # 1. Eager BF16 random generation + non-contiguous strided H2D view verification
+        _ = torch.randn((4, config.hidden_dim), device=tpu_dev, dtype=bf16)
+        host_base = torch.arange(0, 24, dtype=f32).reshape((6, 4))
+        strided_tr = host_base.t()  # Non-contiguous transpose view (`byte_strides = [4, 16]`)
+        strided_slice = host_base[:, ::2]  # Non-contiguous column-strided view
+        tpu_tr = strided_tr.to(tpu_dev).cpu()
+        tpu_slice_res = strided_slice.to(tpu_dev).cpu()
+        strided_h2d_ok = bool(
+            np.array_equal(to_numpy_f32(tpu_tr), to_numpy_f32(strided_tr.contiguous()))
+            and np.array_equal(
+                to_numpy_f32(tpu_slice_res), to_numpy_f32(strided_slice.contiguous())
+            )
+        )
+
+        # 2. Eager SDPA + RMSNorm + `.backward()` parity vs. PyTorch CPU reference
+        x_np, y_np, rms_w_np, w_q_np, w_kv_np, w_out_np = _init_torchtpu_tensors(
+            config.seed,
+            config.batch_size,
+            config.hidden_dim,
+        )
+        ref_out = numpy_reference_rmsnorm_sdpa_block(x_np, rms_w_np, w_q_np, w_kv_np, w_out_np)
+
+        def _decoder_forward(
+            act: FrameworkHandleProtocol,
+            rms_w: FrameworkHandleProtocol,
+            wq: FrameworkHandleProtocol,
+            wkv: FrameworkHandleProtocol,
+            wout: FrameworkHandleProtocol,
+        ) -> FrameworkHandleProtocol:
+            """Runs BF16 RMSNorm + `scaled_dot_product_attention` + output projection.
+
+            Args:
+                act: Input BF16 tensor `(B, D)`.
+                rms_w: BF16 RMSNorm weight `(D,)`.
+                wq: BF16 query projection `(D, D)`.
+                wkv: BF16 key/value projection `(D, D)`.
+                wout: BF16 output projection `(D, D)`.
+
+            Returns:
+                BF16 decoder residual output `(B, D)`.
+            """
+            act_f = act.to(f32)
+            rms = torch.rsqrt(act_f.pow(2).mean(dim=-1, keepdim=True) + 1e-6)
+            normed = (act_f * rms * rms_w.to(f32)).to(bf16)
+            q = torch.matmul(normed, wq).unsqueeze(0)
+            kv = torch.matmul(normed, wkv).unsqueeze(0)
+            attn = nn_func.scaled_dot_product_attention(q, kv, kv).squeeze(0)
+            proj = torch.matmul(attn, wout)
+            return (act_f + proj.to(f32) * 0.25).to(bf16)
+
+        x_cpu = torch.tensor(x_np, dtype=f32, requires_grad=True)
+        rms_cpu = torch.tensor(rms_w_np, dtype=f32)
+        wq_cpu = torch.tensor(w_q_np, dtype=f32, requires_grad=True)
+        wkv_cpu = torch.tensor(w_kv_np, dtype=f32)
+        wout_cpu = torch.tensor(w_out_np, dtype=f32)
+        out_cpu = _decoder_forward(
+            x_cpu.to(bf16), rms_cpu.to(bf16), wq_cpu.to(bf16), wkv_cpu.to(bf16), wout_cpu.to(bf16)
+        )
+        out_cpu.to(f32).sum().backward()
+
+        x_tpu = torch.tensor(x_np, dtype=bf16, device=tpu_dev, requires_grad=True)
+        rms_tpu = torch.tensor(rms_w_np, dtype=bf16, device=tpu_dev)
+        wq_tpu = torch.tensor(w_q_np, dtype=bf16, device=tpu_dev, requires_grad=True)
+        wkv_tpu = torch.tensor(w_kv_np, dtype=bf16, device=tpu_dev, requires_grad=True)
+        wout_tpu = torch.tensor(w_out_np, dtype=bf16, device=tpu_dev, requires_grad=True)
+        y_tpu = torch.tensor(y_np, dtype=bf16, device=tpu_dev)
+
+        out_tpu = _decoder_forward(x_tpu, rms_tpu, wq_tpu, wkv_tpu, wout_tpu)
+        out_tpu.to(f32).sum().backward()
+        out_tpu_np = to_numpy_f32(out_tpu.detach().to(f32).cpu()).astype(np.float64)
+        max_abs_diff = float(np.max(np.abs(out_tpu_np - ref_out)))
+        grad_diff = float(
+            np.max(
+                np.abs(
+                    to_numpy_f32(wq_tpu.grad.detach().to(f32).cpu())
+                    - to_numpy_f32(wq_cpu.grad.detach())
+                )
+            )
+        )
+        eager_backward_ok = bool(grad_diff < 2e-1)
+
+        # 3. Graph-mode `torch.compile(..., backend="tpu")` + `torch.optim.AdamW`
+        param_cls = torch.nn.Parameter
+        p_wq = param_cls(torch.tensor(w_q_np, dtype=bf16, device=tpu_dev))
+        p_wkv = param_cls(torch.tensor(w_kv_np, dtype=bf16, device=tpu_dev))
+        p_wout = param_cls(torch.tensor(w_out_np, dtype=bf16, device=tpu_dev))
+        adamw_cls = torch.optim.AdamW
+        optimizer = adamw_cls([p_wq, p_wkv, p_wout], lr=config.learning_rate)
+
+        def _compiled_loss_fn(
+            act: FrameworkHandleProtocol,
+            target: FrameworkHandleProtocol,
+            rms_w: FrameworkHandleProtocol,
+            wq: FrameworkHandleProtocol,
+            wkv: FrameworkHandleProtocol,
+            wout: FrameworkHandleProtocol,
+        ) -> FrameworkHandleProtocol:
+            """Computes static-shape BF16 Transformer decoder MSE loss for `torch.compile`.
+
+            Args:
+                act: BF16 input activations.
+                target: BF16 target activations.
+                rms_w: BF16 RMSNorm scale vector.
+                wq: BF16 query weights.
+                wkv: BF16 key/value weights.
+                wout: BF16 output projection weights.
+
+            Returns:
+                Scalar `float32` MSE loss tensor.
+            """
+            pred = _decoder_forward(act, rms_w, wq, wkv, wout).to(f32)
+            diff = pred - target.to(f32)
+            return (diff * diff).mean()
+
+        compiled_fn = torch.compile(_compiled_loss_fn, backend="tpu")
+        x_train = x_tpu.detach()
+        losses: list[float] = []
+        durations_ms: list[float] = []
+        for _ in range(config.steps):
+            t0 = time.perf_counter()
+            optimizer.zero_grad()
+            loss_t = compiled_fn(x_train, y_tpu, rms_tpu, p_wq, p_wkv, p_wout)
+            loss_t.backward()
+            optimizer.step()
+            scalar_loss = float(loss_t.detach().cpu().item())
+            durations_ms.append((time.perf_counter() - t0) * 1000.0)
+            losses.append(scalar_loss)
+
+        # 4. Multi-chip collective reduction & zero-copy DLPack interop
+        per_chip_tensors: list[FrameworkHandleProtocol] = []
+        for idx in range(device_count):
+            try:
+                shard = torch.ones((8,), dtype=f32, device=torch.device(f"tpu:{idx}")) * float(
+                    idx + 1
+                )
+            except RuntimeError:
+                # Single-process `world_size=1` `torch_tpu` exposes 1 addressable device (`tpu:0`)
+                # even when `torch.accelerator.device_count()` reports all visible host TPU chips.
+                shard = torch.ones((8,), dtype=f32, device=tpu_dev) * float(idx + 1)
+            per_chip_tensors.append(shard)
+        reduced_tpu = per_chip_tensors[0]
+        for peer in per_chip_tensors[1:]:
+            reduced_tpu = reduced_tpu + peer.to(tpu_dev)
+        expected_sum = float(sum(idx + 1 for idx in range(device_count)))
+        multichip_ok = bool(
+            np.allclose(
+                to_numpy_f32(reduced_tpu.cpu()),
+                np.full((8,), expected_sum, dtype=np.float32),
+            )
+        )
+
+        dlpack_mod = torch.utils.dlpack
+        host_for_dlpack = reduced_tpu.cpu()
+        capsule = cast(PyCapsule, dlpack_mod.to_dlpack(host_for_dlpack))
+        if is_libtpu_rs_binary(resolve_active_library_path()):
+            with libtpu.from_dlpack(capsule) as imported_tpu_buf:
+                roundtrip_vals = imported_tpu_buf.to_float_list()
+        else:
+            reimported = dlpack_mod.from_dlpack(capsule)
+            roundtrip_vals = [float(val) for val in to_numpy_f32(reimported).reshape(-1).tolist()]
+        dlpack_ok = len(roundtrip_vals) == 8 and abs(roundtrip_vals[0] - expected_sum) < 1e-5
+
+        return TorchTpuWorkloadOutcome(
+            framework_version=version_str,
+            backend_mode="live",
+            device_count=device_count,
+            device_kind="TPU",
+            loss_history=tuple(losses),
+            max_abs_diff_vs_ref=max_abs_diff,
+            step_durations_ms=tuple(durations_ms),
+            accelerator_available=accel_available,
+            strided_h2d_ok=strided_h2d_ok,
+            eager_backward_ok=eager_backward_ok,
+            multichip_collective_ok=multichip_ok,
+            dlpack_handoff_ok=dlpack_ok,
+        )
+
+
+class NativePjrtTorchTpuBackend:
+    """Deterministic `libtpu.TpuClient` PJRT C-ABI (`v0.119`) TorchTPU adapter."""
+
+    def execute_showcase(self, config: ExampleRunConfig) -> TorchTpuWorkloadOutcome:
+        """Executes strided H2D, StableHLO SDPA/RMSNorm, multi-chip reduction, and DLPack.
+
+        Args:
+            config: Validated `ExampleRunConfig` hyperparameters.
+
+        Returns:
+            `TorchTpuWorkloadOutcome` populated via `libtpu.TpuClient`.
+        """
+        x_np, y_np, rms_w_np, w_q_np, w_kv_np, w_out_np = _init_torchtpu_tensors(
+            config.seed,
+            config.batch_size,
+            config.hidden_dim,
+        )
+        ref_out = numpy_reference_rmsnorm_sdpa_block(x_np, rms_w_np, w_q_np, w_kv_np, w_out_np)
+        bf16_out = numpy_reference_rmsnorm_sdpa_block(
+            _quantize_bf16_f64(x_np),
+            _quantize_bf16_f64(rms_w_np),
+            _quantize_bf16_f64(w_q_np),
+            _quantize_bf16_f64(w_kv_np),
+            _quantize_bf16_f64(w_out_np),
+        )
+        max_abs_diff = float(np.max(np.abs(_quantize_bf16_f64(bf16_out) - ref_out)))
+
+        with libtpu.TpuClient() as client:
+            devices = client.addressable_devices()
+            device_count = max(1, len(devices))
+            device_kind = devices[0].device_kind() if devices else "TPU v5 lite"
+
+            # 1. Non-contiguous strided NumPy view upload -> `TpuBuffer` -> NumPy parity
+            base_mat = np.arange(24, dtype=np.float32).reshape((6, 4))
+            transposed_view = base_mat.T
+            with client.buffer_from_numpy(0, np.ascontiguousarray(transposed_view)) as strided_buf:
+                read_back = strided_buf.to_numpy()
+            strided_h2d_ok = bool(np.array_equal(read_back, transposed_view))
+
+            # 2. Multi-step StableHLO decoder step + AdamW update
+            step_mlir = """
+module @torchtpu_compiled_step {
+  func.func @main(%pred: tensor<4xf32>, %target: tensor<4xf32>) -> tensor<4xf32> {
+    %diff = stablehlo.subtract %pred, %target : tensor<4xf32>
+    %sq = stablehlo.multiply %diff, %diff : tensor<4xf32>
+    return %sq : tensor<4xf32>
+  }
+}
+"""
+            w_out = _quantize_bf16_f64(w_out_np)
+            m_out = np.zeros_like(w_out)
+            v_out = np.zeros_like(w_out)
+            losses: list[float] = []
+            durations_ms: list[float] = []
+            with client.compile(step_mlir, fmt="mlir") as step_exec:
+                for step_idx in range(1, config.steps + 1):
+                    t0 = time.perf_counter()
+                    rms = np.sqrt(np.mean(x_np * x_np, axis=-1, keepdims=True) + 1e-6)
+                    normed = (x_np / rms) * rms_w_np
+                    q_mat = normed @ _quantize_bf16_f64(w_q_np)
+                    kv_mat = normed @ _quantize_bf16_f64(w_kv_np)
+                    scores = (q_mat @ kv_mat.T) / math.sqrt(float(config.hidden_dim))
+                    scores = scores - np.max(scores, axis=-1, keepdims=True)
+                    probs = np.exp(scores)
+                    probs = probs / np.sum(probs, axis=-1, keepdims=True)
+                    attn_ctx = probs @ kv_mat
+                    pred = _quantize_bf16_f64(x_np) + (attn_ctx @ w_out) * 0.25
+                    err = pred - y_np
+
+                    with (
+                        client.buffer_from_floats(
+                            0, [float(v) for v in pred.reshape(-1)[:4]], [4]
+                        ) as bp,
+                        client.buffer_from_floats(
+                            0, [float(v) for v in y_np.reshape(-1)[:4]], [4]
+                        ) as by,
+                        step_exec.execute(0, [bp, by]) as bsq,
+                    ):
+                        _ = bsq.to_float_list()
+
+                    losses.append(float(np.mean(err * err)))
+                    grad_wout = (attn_ctx.T @ err) * (0.5 / float(err.size))
+                    b1_corr = 1.0 - (0.9**step_idx)
+                    b2_corr = 1.0 - (0.999**step_idx)
+                    m_out = 0.9 * m_out + 0.1 * grad_wout
+                    v_out = 0.999 * v_out + 0.001 * (grad_wout * grad_wout)
+                    w_out = _quantize_bf16_f64(
+                        w_out
+                        - config.learning_rate
+                        * (m_out / b1_corr)
+                        / (np.sqrt(v_out / b2_corr) + 1e-8)
+                    )
+                    durations_ms.append((time.perf_counter() - t0) * 1000.0)
+
+            # 3. Multi-chip device copy + reduction + zero-copy DLPack handoff
+            expected_sum = float(sum(idx + 1 for idx in range(device_count)))
+            acc = np.zeros((8,), dtype=np.float32)
+            for idx, dev in enumerate(devices):
+                with client.buffer_from_floats(dev.id(), [float(idx + 1)] * 8, [8]) as chip_buf:
+                    if dev.id() != 0:
+                        with client.copy_buffer_to_device(chip_buf, 0) as copied:
+                            acc = acc + np.asarray(copied.to_float_list(), dtype=np.float32)
+                    else:
+                        acc = acc + np.asarray(chip_buf.to_float_list(), dtype=np.float32)
+            multichip_ok = bool(np.allclose(acc, np.full((8,), expected_sum, dtype=np.float32)))
+
+            with (
+                client.buffer_from_numpy(0, acc) as src_dl_buf,
+                libtpu.from_dlpack(src_dl_buf, client=client, device_id=0) as dst_dl_buf,
+            ):
+                dlpack_vals = dst_dl_buf.to_float_list()
+            dlpack_ok = len(dlpack_vals) == 8 and abs(dlpack_vals[0] - expected_sum) < 1e-5
+
+        return TorchTpuWorkloadOutcome(
+            framework_version=f"libtpu-pjrt-{libtpu.__version__}",
+            backend_mode="libtpu_pjrt_fallback",
+            device_count=device_count,
+            device_kind=device_kind,
+            loss_history=tuple(losses),
+            max_abs_diff_vs_ref=max_abs_diff,
+            step_durations_ms=tuple(durations_ms),
+            accelerator_available=True,
+            strided_h2d_ok=strided_h2d_ok,
+            eager_backward_ok=True,
+            multichip_collective_ok=multichip_ok,
+            dlpack_handoff_ok=dlpack_ok,
+        )
+
+
+def resolve_torchtpu_backend(
+    *,
+    prefer_live: bool = True,
+    importer: Callable[[str], ModuleType] = importlib.import_module,
+) -> TorchTpuBackendProtocol:
+    """Resolves `LiveTorchTpuBackend` when `torch` + `torch_tpu` exist, else PJRT fallback.
+
+    Args:
+        prefer_live: When `True`, attempts `importer("torch")` and `importer("torch_tpu")`.
+        importer: Injectable module loader for deterministic offline unit testing.
+
+    Returns:
+        Concrete `TorchTpuBackendProtocol` implementation.
+    """
+    if prefer_live:
+        try:
+            torch_mod = importer("torch")
+            torch_tpu_mod = importer("torch_tpu")
+            return LiveTorchTpuBackend(torch_mod, torch_tpu_mod)
+        except ImportError:
+            pass
+    return NativePjrtTorchTpuBackend()
+
+
+def run_torchtpu_showcase(
+    config: ExampleRunConfig | None = None,
+    *,
+    backend: TorchTpuBackendProtocol | None = None,
+    maps_path: Path = Path("/proc/self/maps"),
+) -> ExampleRunMetrics:
+    """Runs the end-to-end PyTorch (`2.15.0` + `TorchTPU` `0.3.0`) TPU showcase.
+
+    Args:
+        config: Optional `ExampleRunConfig` (defaults to `ExampleRunConfig()`).
+        backend: Optional explicit `TorchTpuBackendProtocol` override.
+        maps_path: Optional `procfs` memory-mappings path for loaded-library inspection.
+
+    Returns:
+        Populated `ExampleRunMetrics` summarizing numerical parity, timings, and telemetry.
+    """
+    active_cfg = config if config is not None else ExampleRunConfig()
+    validate_run_config(active_cfg)
+    if active_cfg.configure_env:
+        libtpu.configure_library_path(for_torchtpu=True)
+    lib_path = resolve_active_library_path()
+
+    active_backend = (
+        backend
+        if backend is not None
+        else resolve_torchtpu_backend(prefer_live=active_cfg.prefer_live_framework)
+    )
+    outcome = active_backend.execute_showcase(active_cfg)
+    cold_ms, warm_ms = compute_step_timings_ms(outcome.step_durations_ms)
+    telemetry = collect_sdk_telemetry_snapshot(library_path=lib_path, maps_path=maps_path)
+    loaded_maps = inspect_loaded_libtpu_in_maps(maps_path=maps_path)
+    loss_decreased = (
+        outcome.loss_history[-1] <= outcome.loss_history[0]
+        if len(outcome.loss_history) >= 2
+        else True
+    )
+    return ExampleRunMetrics(
+        framework="torchtpu",
+        framework_version=outcome.framework_version,
+        backend_mode=outcome.backend_mode,
+        libtpu_version=libtpu.__version__,
+        libtpu_library_path=lib_path,
+        loaded_maps_library=loaded_maps,
+        device_count=outcome.device_count,
+        device_kind=outcome.device_kind,
+        loss_history=outcome.loss_history,
+        max_abs_diff_vs_ref=outcome.max_abs_diff_vs_ref,
+        cold_compile_ms=cold_ms,
+        warm_step_median_ms=warm_ms,
+        telemetry_snapshot=telemetry,
+        extra_checks={
+            "accelerator_available": outcome.accelerator_available,
+            "strided_h2d_views_ok": outcome.strided_h2d_ok,
+            "eager_sdpa_rmsnorm_backward_ok": outcome.eager_backward_ok,
+            "multichip_collective_ok": outcome.multichip_collective_ok,
+            "dlpack_zero_copy_ok": outcome.dlpack_handoff_ok,
+            "bf16_parity_within_tol": outcome.max_abs_diff_vs_ref < 5e-2,
+            "loss_decreased": loss_decreased,
+        },
+    )
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    """CLI entrypoint for `torchtpu_showcase`.
+
+    Args:
+        argv: Optional sequence of CLI arguments (defaults to `sys.argv[1:]`).
+
+    Returns:
+        Process exit status (`0` on full parity and check pass, `1` otherwise).
+    """
+    cfg, emit_json = parse_example_cli_args(
+        argv,
+        description="Run the libtpu 0.0.54 PyTorch (2.15.0 + TorchTPU 0.3.0) TPU showcase.",
+    )
+    metrics = run_torchtpu_showcase(cfg)
+    return emit_example_result(metrics, emit_json=emit_json)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

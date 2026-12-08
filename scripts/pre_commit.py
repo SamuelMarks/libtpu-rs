@@ -10,8 +10,8 @@ Performs:
    Python (`ruff check`, `mypy --strict`), and C/C++ (`doxygen`).
 4. Unit and integration test suite execution across Rust (`cargo test`), Python (`pytest`),
    and C/C++ (`ctest`).
-5. Official Google `libtpu` (`libtpu.so` v0.0.53.1) binary ABI & Python wheel API compatibility
-   verification (`PJRT_Api` v0.117 1,144-byte vtable, `LibtpuSdk_Api` v0.1 144-byte vtable,
+5. Official Google `libtpu` (`libtpu.so` v0.0.54) binary ABI & Python wheel API compatibility
+   verification (`PJRT_Api` v0.119 1,144-byte vtable, `LibtpuSdk_Api` v0.1 144-byte vtable,
    18-node PJRT extension linked list, 79 exported dynamic C symbols, `#[repr(C)]` struct sizes).
 6. Doc & test coverage calculation and `% doc coverage` / `% test coverage` shield updates
    in `README.md`.
@@ -324,6 +324,11 @@ def get_python_targets(repo_root: Path) -> list[str]:
     scripts_dir = repo_root / "scripts"
     if scripts_dir.exists():
         targets.append("scripts/")
+    examples_dir = repo_root / "examples"
+    if examples_dir.exists() and (
+        any(examples_dir.rglob("*.py")) or any(examples_dir.rglob("*.pyi"))
+    ):
+        targets.append("examples/")
     return targets
 
 
@@ -531,44 +536,44 @@ def verify_workspace_ast_invariants(
     )
     target_arch_cfg_re = re.compile(r"#\[cfg\([^)\n]*\btarget_arch\s*=")
     indexing_slicing_allow_re = re.compile(r"#!?\[allow\([^)\n]*\bindexing_slicing\b")
-    if crates_dir.exists():
-        for rs_path in sorted(crates_dir.rglob("*.rs")):
-            rel_rs = rs_path.relative_to(repo_root).as_posix()
-            rs_text = rs_path.read_text(encoding="utf-8")
-            if not rs_text.lstrip().startswith("//!"):
-                violations.append(f"{rs_path.name}: missing `//!` file doc header")
-            if "#[allow(" + "dead_code)]" in rs_text:
-                violations.append(f"{rs_path.name}: forbidden allow(dead_code)")
-            parts = rs_text.split("#[cfg(test)]", 1)
-            prod_text = parts[0]
-            test_text = parts[1] if len(parts) > 1 else ""
-            if "coverage(" + "off)" in prod_text:
-                violations.append(f"{rs_path.name}: forbidden coverage(off) in production code")
-            if rel_rs not in legacy_indexing_slicing_modules and indexing_slicing_allow_re.search(
-                prod_text
-            ):
-                violations.append(
-                    f"{rs_path.name}: unverified allow(clippy::indexing_slicing) in new module"
-                )
-            if target_arch_cfg_re.search(prod_text) and (
-                "ScalarPortable" not in prod_text or "ScalarPortable" not in test_text
-            ):
-                violations.append(
-                    f"{rs_path.name}: target_arch SIMD wrapper missing "
-                    "unit-tested ScalarPortable twin"
-                )
-            for err_m in re.finditer(r"\benum\s+([A-Za-z0-9_]*Error)\b", prod_text):
-                if (rs_path.name, err_m.group(1)) != ("error.rs", "LibTpuError"):
-                    violations.append(f"{rs_path.name}: secondary error enum '{err_m.group(1)}'")
-            for st_m in re.finditer(r"\bstruct\s+([A-Za-z0-9_]*Error)\b", prod_text):
-                if (rs_path.name, st_m.group(1)) not in allowed_error_structs:
-                    violations.append(f"{rs_path.name}: secondary error struct '{st_m.group(1)}'")
-            for raw_line in rs_text.splitlines():
-                stripped = raw_line.strip()
-                if not stripped.startswith("//"):
-                    for pat in banned_rs_pats:
-                        if re.search(pat, stripped):
-                            violations.append(f"{rs_path.name}: forbidden pattern '{pat}'")
+    rs_roots = [d for d in (crates_dir, repo_root / "examples") if d.exists()]
+    rs_files = sorted(p for root_d in rs_roots for p in root_d.rglob("*.rs"))
+    for rs_path in rs_files:
+        rel_rs = rs_path.relative_to(repo_root).as_posix()
+        rs_text = rs_path.read_text(encoding="utf-8")
+        if not rs_text.lstrip().startswith("//!"):
+            violations.append(f"{rs_path.name}: missing `//!` file doc header")
+        if "#[allow(" + "dead_code)]" in rs_text:
+            violations.append(f"{rs_path.name}: forbidden allow(dead_code)")
+        parts = rs_text.split("#[cfg(test)]", 1)
+        prod_text = parts[0]
+        test_text = parts[1] if len(parts) > 1 else ""
+        if "coverage(" + "off)" in prod_text:
+            violations.append(f"{rs_path.name}: forbidden coverage(off) in production code")
+        if rel_rs not in legacy_indexing_slicing_modules and indexing_slicing_allow_re.search(
+            prod_text
+        ):
+            violations.append(
+                f"{rs_path.name}: unverified allow(clippy::indexing_slicing) in new module"
+            )
+        if target_arch_cfg_re.search(prod_text) and (
+            "ScalarPortable" not in prod_text or "ScalarPortable" not in test_text
+        ):
+            violations.append(
+                f"{rs_path.name}: target_arch SIMD wrapper missing unit-tested ScalarPortable twin"
+            )
+        for err_m in re.finditer(r"\benum\s+([A-Za-z0-9_]*Error)\b", prod_text):
+            if (rs_path.name, err_m.group(1)) != ("error.rs", "LibTpuError"):
+                violations.append(f"{rs_path.name}: secondary error enum '{err_m.group(1)}'")
+        for st_m in re.finditer(r"\bstruct\s+([A-Za-z0-9_]*Error)\b", prod_text):
+            if (rs_path.name, st_m.group(1)) not in allowed_error_structs:
+                violations.append(f"{rs_path.name}: secondary error struct '{st_m.group(1)}'")
+        for raw_line in rs_text.splitlines():
+            stripped = raw_line.strip()
+            if not stripped.startswith("//"):
+                for pat in banned_rs_pats:
+                    if re.search(pat, stripped):
+                        violations.append(f"{rs_path.name}: forbidden pattern '{pat}'")
 
     if check_pointer_heuristics:
         violations.extend(verify_no_pointer_guessing_hacks(repo_root))
@@ -587,7 +592,7 @@ def verify_workspace_ast_invariants(
                 if "@file" not in cpp_file.read_text(encoding="utf-8")[:600]:
                     violations.append(f"{cpp_file.name}: missing Doxygen `@file` header")
 
-    for py_dir_name in ("python", "scripts"):
+    for py_dir_name in ("python", "scripts", "examples"):
         py_dir = repo_root / py_dir_name
         if py_dir.exists():
             for py_path in sorted(py_dir.rglob("*.py")):
@@ -598,18 +603,142 @@ def verify_workspace_ast_invariants(
                 ):
                     violations.append(f"{py_path.name}: forbidden pragma no cover")
 
-    scripts_root = repo_root / "scripts"
     forbidden_push_re = re.compile(r"\bgit" + r"\s+push\b")
-    if scripts_root.exists():
-        for script_file in sorted(scripts_root.rglob("*")):
-            if (
-                script_file.is_file()
-                and script_file.suffix in (".py", ".sh", ".cmd")
-                and forbidden_push_re.search(script_file.read_text(encoding="utf-8"))
-            ):
-                violations.append(f"{script_file.name}: forbidden git remote push invocation")
+    for script_dir_name in ("scripts", "examples"):
+        scripts_root = repo_root / script_dir_name
+        if scripts_root.exists():
+            for script_file in sorted(scripts_root.rglob("*")):
+                if (
+                    script_file.is_file()
+                    and script_file.suffix in (".py", ".sh", ".cmd")
+                    and forbidden_push_re.search(script_file.read_text(encoding="utf-8"))
+                ):
+                    violations.append(f"{script_file.name}: forbidden git remote push invocation")
 
+    violations.extend(verify_version_anchors(repo_root))
     return violations
+
+
+def verify_version_anchors(repo_root: Path) -> list[str]:
+    """Verifies version and `PJRT_Api` minor-version consistency across workspace manifests.
+
+    When present in `repo_root`, checks mutual agreement across `Cargo.toml`, `pyproject.toml`,
+    `crates/libtpu-core/src/lib.rs` (`LIBTPU_PYPI_VERSION`), `python/libtpu/**/__init__.py`,
+    `cpp/CMakeLists.txt`, `cpp/Doxyfile`, `cpp/src/libtpu.h`, `.github/workflows/release.yml`,
+    `docs/reverse_engineering/golden_binary_manifest.json`, and
+    `docs/reverse_engineering/golden_struct_layouts.json`.
+
+    Args:
+        repo_root: Path to the workspace root directory.
+
+    Returns:
+        List of version-drift diagnostic messages (empty when synchronized).
+    """
+    errors: list[str] = []
+    pypi_versions: dict[str, str] = {}
+
+    regex_anchors: tuple[tuple[str, str, str], ...] = (
+        ("pyproject.toml", "pyproject.toml", r'^\s*version\s*=\s*"([^"]+)"'),
+        (
+            "crates/libtpu-core/src/lib.rs",
+            "libtpu-core/src/lib.rs",
+            r'LIBTPU_PYPI_VERSION\s*:\s*&str\s*=\s*"([^"]+)"',
+        ),
+        (
+            "python/libtpu/__init__.py",
+            "python/libtpu/__init__.py",
+            r'^\s*__version__\s*(?::\s*str\s*)?=\s*"([^"]+)"',
+        ),
+        (
+            "python/libtpu/sdk/__init__.py",
+            "python/libtpu/sdk/__init__.py",
+            r'^\s*__version__\s*(?::\s*str\s*)?=\s*"([^"]+)"',
+        ),
+        (
+            "python/libtpu/examples/__init__.py",
+            "python/libtpu/examples/__init__.py",
+            r'^\s*__version__\s*(?::\s*str\s*)?=\s*"([^"]+)"',
+        ),
+        (
+            "cpp/CMakeLists.txt",
+            "cpp/CMakeLists.txt",
+            r"project\(\s*libtpu_cpp\s+VERSION\s+([0-9]+\.[0-9]+\.[0-9]+)",
+        ),
+        (
+            "cpp/Doxyfile",
+            "cpp/Doxyfile",
+            r'^\s*PROJECT_NUMBER\s*=\s*"([^"]+)"',
+        ),
+        (
+            "cpp/src/libtpu.h",
+            "cpp/src/libtpu.h",
+            r'^\s*#define\s+LIBTPU_VERSION_STRING\s+"([^"]+)"',
+        ),
+        (
+            ".github/workflows/release.yml",
+            ".github/workflows/release.yml",
+            r'^\s*VERSION="v([^"]+)"',
+        ),
+    )
+    for rel_path, label, pattern in regex_anchors:
+        anchor_file = repo_root / rel_path
+        if anchor_file.is_file():
+            match = re.search(pattern, anchor_file.read_text(encoding="utf-8"), re.M)
+            if match:
+                pypi_versions[label] = match.group(1)
+
+    pjrt_minors: dict[str, int] = {}
+    re_dir = repo_root / "docs" / "reverse_engineering"
+    manifest_p = re_dir / "golden_binary_manifest.json"
+    if manifest_p.is_file():
+        manifest = json.loads(manifest_p.read_text(encoding="utf-8"))
+        if isinstance(manifest.get("version"), str):
+            pypi_versions["golden_binary_manifest.json"] = str(manifest["version"])
+        libtpu_so = manifest.get("libtpu_so", {})
+        if isinstance(libtpu_so, dict) and isinstance(libtpu_so.get("pjrt_api_version_minor"), int):
+            pjrt_minors["golden_binary_manifest.json"] = int(libtpu_so["pjrt_api_version_minor"])
+
+    layouts_p = re_dir / "golden_struct_layouts.json"
+    if layouts_p.is_file():
+        layouts = json.loads(layouts_p.read_text(encoding="utf-8"))
+        if isinstance(layouts.get("version"), str):
+            pypi_versions["golden_struct_layouts.json"] = str(layouts["version"])
+        if isinstance(layouts.get("pjrt_api_minor"), int):
+            pjrt_minors["golden_struct_layouts.json"] = int(layouts["pjrt_api_minor"])
+
+    if len(set(pypi_versions.values())) > 1:
+        errors.append(f"Version anchor drift across manifests: {pypi_versions}")
+
+    cargo_toml = repo_root / "Cargo.toml"
+    if cargo_toml.is_file() and pypi_versions:
+        canonical_ver = next(iter(pypi_versions.values()))
+        expected_cargo_ver = ".".join(canonical_ver.split(".")[:3])
+        cargo_text = cargo_toml.read_text(encoding="utf-8")
+        m_cargo = re.search(
+            r'^\s*version\s*=\s*"([^"]+)"',
+            cargo_text,
+            re.M,
+        )
+        if m_cargo and m_cargo.group(1) != expected_cargo_ver:
+            errors.append(
+                f"Cargo.toml version '{m_cargo.group(1)}' does not match "
+                f"3-part semver prefix '{expected_cargo_ver}' of '{canonical_ver}'"
+            )
+        for dep_name, dep_ver in re.findall(
+            r'^\s*(libtpu-[A-Za-z0-9_-]+)\s*=\s*\{\s*version\s*=\s*"([^"]+)"',
+            cargo_text,
+            re.M,
+        ):
+            if dep_ver != expected_cargo_ver:
+                errors.append(
+                    f"Cargo.toml dependency '{dep_name}' version '{dep_ver}' "
+                    f"does not match '{expected_cargo_ver}'"
+                )
+
+    if len(set(pjrt_minors.values())) > 1:
+        errors.append(f"PJRT_Api minor version drift across golden manifests: {pjrt_minors}")
+
+    return errors
 
 
 def hook_benchmarks(repo_root: Path, check_only: bool = False) -> int:
@@ -714,11 +843,14 @@ def hook_test(repo_root: Path, check_only: bool = False) -> int:
     run_command(["cargo", "test", "--workspace", "--all-targets"], cwd=repo_root)
 
     print("==> [test] Running Python test suite (pytest)...")
+    pytest_cov_targets = ["--cov=libtpu", "--cov=scripts"]
+    examples_dir = repo_root / "examples"
+    if examples_dir.exists() and any(examples_dir.rglob("*.py")):
+        pytest_cov_targets.append("--cov=examples")
     run_command(
         [
             "pytest",
-            "--cov=libtpu",
-            "--cov=scripts",
+            *pytest_cov_targets,
             "--cov-branch",
             "--cov-report=term-missing",
             "--cov-fail-under=100",
@@ -907,7 +1039,9 @@ def calculate_rust_arg_doc_coverage(repo_root: Path) -> tuple[int, int]:
         Tuple of `(documented_args, total_args)`.
     """
     crates_dir = repo_root / "crates"
-    if not crates_dir.exists():
+    examples_dir = repo_root / "examples"
+    rs_roots = [d for d in (crates_dir, examples_dir) if d.exists()]
+    if not rs_roots:
         return 0, 0
 
     fn_line_re = re.compile(
@@ -919,7 +1053,7 @@ def calculate_rust_arg_doc_coverage(repo_root: Path) -> tuple[int, int]:
     total_args = 0
     doc_args = 0
 
-    for rs_file in sorted(crates_dir.rglob("*.rs")):
+    for rs_file in sorted(p for root_d in rs_roots for p in root_d.rglob("*.rs")):
         prod_raw = rs_file.read_text(encoding="utf-8").split("#[cfg(test)]", 1)[0]
         text = _strip_trait_impl_blocks(prod_raw)
         lines = text.splitlines(keepends=True)
@@ -1030,6 +1164,10 @@ def calculate_python_doc_coverage(repo_root: Path) -> tuple[int, int]:
     if scripts_dir.exists():
         py_files.extend(sorted(scripts_dir.rglob("*.py")))
         py_files.extend(sorted(scripts_dir.rglob("*.pyi")))
+    examples_dir = repo_root / "examples"
+    if examples_dir.exists():
+        py_files.extend(sorted(examples_dir.rglob("*.py")))
+        py_files.extend(sorted(examples_dir.rglob("*.pyi")))
 
     for py_file in py_files:
         is_test_file = py_file.resolve().is_relative_to(tests_root) if tests_dir.exists() else False
@@ -1204,11 +1342,14 @@ def calculate_test_coverage(repo_root: Path, force_run: bool = True) -> float:
     if force_run or not py_cov_path.exists():
         print("==> [shields] Generating Python test coverage report via pytest...")
         py_cov_path.parent.mkdir(parents=True, exist_ok=True)
+        cov_args = ["--cov=libtpu", "--cov=scripts"]
+        examples_dir = repo_root / "examples"
+        if examples_dir.exists() and any(examples_dir.rglob("*.py")):
+            cov_args.append("--cov=examples")
         run_command(
             [
                 "pytest",
-                "--cov=libtpu",
-                "--cov=scripts",
+                *cov_args,
                 "--cov-branch",
                 f"--cov-report=json:{py_cov_path}",
                 "-q",
@@ -1991,7 +2132,7 @@ def verify_binary_vtable_abi(cdylib_path: Path) -> list[str]:
     ver_major = ctypes.c_int32.from_address(pjrt_api_addr + 0x20).value
     ver_minor = ctypes.c_int32.from_address(pjrt_api_addr + 0x24).value
     null_pjrt_slots = [idx for idx in range(5, 143) if int(qwords[idx]) == 0]
-    if (struct_size, ver_size, ver_major, ver_minor) != (1144, 24, 0, 117) or null_pjrt_slots:
+    if (struct_size, ver_size, ver_major, ver_minor) != (1144, 24, 0, 119) or null_pjrt_slots:
         errors.append(
             f"PJRT_Api header/slots mismatch: size={struct_size}, "
             f"ver=({ver_size},{ver_major},{ver_minor}), null_slots={null_pjrt_slots}"
@@ -2046,7 +2187,7 @@ def hook_abi(
     check_only: bool = False,
     json_out: Path | None = None,
 ) -> int:
-    """Verifies 100% binary C ABI and Python SDK parity with official Google `libtpu` (`v0.0.53.1`).
+    """Verifies 100% binary C ABI and Python SDK parity with official Google `libtpu` (`v0.0.54`).
 
     Args:
         repo_root: Path to the workspace root directory.
@@ -2057,7 +2198,7 @@ def hook_abi(
         Zero on success, or non-zero if any ABI compatibility check fails.
     """
     _ = check_only
-    print("==> [abi] Verifying Google libtpu (v0.0.53.1) C ABI & vtable compatibility...")
+    print("==> [abi] Verifying Google libtpu (v0.0.54) C ABI & vtable compatibility...")
     src_errors = verify_rust_and_c_abi_sources(repo_root)
     if src_errors:
         for err_msg in src_errors:
@@ -2129,7 +2270,7 @@ def hook_abi(
 
     print(
         f"==> [abi] Verified {len(GOOGLE_LIBTPU_EXPORTED_SYMBOLS)} exported symbols, "
-        "PJRT_Api v0.117 (1144B, 138 slots), 18 PJRT extensions, LibtpuSdk_Api v0.1 (144B), "
+        "PJRT_Api v0.119 (1144B, 138 slots), 18 PJRT extensions, LibtpuSdk_Api v0.1 (144B), "
         "and TpuDriverFn (224B, 28 slots)."
     )
     return 0

@@ -282,15 +282,232 @@ pub(crate) fn resolve_pjrt_api_for_env(minor_env: Option<&str>) -> *const PJRT_A
     ptr::addr_of!(GLOBAL_PJRT_API)
 }
 
+/// Trait abstracting dynamic library loading (`dlopen` / `dlsym`) for `PJRT_TPU_LIBRARY_PATH`
+/// external PJRT plugin delegation in `libtpu==0.0.54` [`GetPjrtApi`].
+pub trait DynamicLibraryLoader: Send + Sync {
+    /// Dynamically loads `library_path` and resolves its `GetPjrtApi` C entrypoint, returning
+    /// the resulting `*const PJRT_Api` vtable pointer.
+    ///
+    /// # Arguments
+    ///
+    /// * `library_path` - Validated [`libtpu_core::types::ExternalPjrtLibraryPath`] to open.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`libtpu_core::error::LibTpuError::ExternalPjrtProxyLoadFailed`] if opening the
+    /// shared library, resolving `GetPjrtApi`, or invoking `GetPjrtApi` fails.
+    fn load_external_pjrt_api(
+        &self,
+        library_path: &libtpu_core::types::ExternalPjrtLibraryPath,
+    ) -> libtpu_core::error::LibTpuResult<*const PJRT_Api>;
+}
+
+/// Default POSIX (`dlopen` / `dlsym`) implementation of [`DynamicLibraryLoader`].
+#[derive(Debug, Clone, Copy, Default)]
+pub struct PosixDynamicLibraryLoader;
+
+/// Formats the latest thread-local `dlerror()` string on Unix hosts.
+#[cfg(unix)]
+fn current_dlerror_string() -> String {
+    // SAFETY: `libc::dlerror` requires no arguments and returns either null or a valid C string.
+    let err_ptr = unsafe { libc::dlerror() };
+    if err_ptr.is_null() {
+        String::from("unknown dlopen/dlsym error")
+    } else {
+        // SAFETY: `err_ptr` is a non-null NUL-terminated string returned by `dlerror()`.
+        unsafe { std::ffi::CStr::from_ptr(err_ptr) }
+            .to_string_lossy()
+            .into_owned()
+    }
+}
+
+impl DynamicLibraryLoader for PosixDynamicLibraryLoader {
+    fn load_external_pjrt_api(
+        &self,
+        library_path: &libtpu_core::types::ExternalPjrtLibraryPath,
+    ) -> libtpu_core::error::LibTpuResult<*const PJRT_Api> {
+        #[cfg(unix)]
+        {
+            let path_display = library_path.as_path().display().to_string();
+            let c_path = crate::pjrt_helpers::to_c_string(&path_display);
+            // SAFETY: `c_path` is a valid NUL-terminated path; `RTLD_NOW | RTLD_LOCAL` loads symbols locally.
+            let handle =
+                unsafe { libc::dlopen(c_path.as_ptr(), libc::RTLD_NOW | libc::RTLD_LOCAL) };
+            if handle.is_null() {
+                return Err(
+                    libtpu_core::error::LibTpuError::external_pjrt_proxy_load_failed(
+                        path_display,
+                        "GetPjrtApi",
+                        current_dlerror_string(),
+                    ),
+                );
+            }
+            // SAFETY: `handle` is a valid non-null `dlopen` handle and `c"GetPjrtApi"` is NUL-terminated.
+            let sym_ptr = unsafe { libc::dlsym(handle, c"GetPjrtApi".as_ptr()) };
+            if sym_ptr.is_null() {
+                return Err(
+                    libtpu_core::error::LibTpuError::external_pjrt_proxy_load_failed(
+                        path_display,
+                        "GetPjrtApi",
+                        current_dlerror_string(),
+                    ),
+                );
+            }
+            // SAFETY: `sym_ptr` is the resolved `extern "C" fn() -> *const PJRT_Api` entrypoint.
+            let entry_fn: unsafe extern "C" fn() -> *const PJRT_Api =
+                unsafe { std::mem::transmute(sym_ptr) };
+            // SAFETY: Invoking the external PJRT plugin's `GetPjrtApi()` entrypoint.
+            let api_ptr = unsafe { entry_fn() };
+            if api_ptr.is_null() {
+                return Err(
+                    libtpu_core::error::LibTpuError::external_pjrt_proxy_load_failed(
+                        path_display,
+                        "GetPjrtApi",
+                        String::from("external GetPjrtApi() returned NULL"),
+                    ),
+                );
+            }
+            Ok(api_ptr)
+        }
+        #[cfg(not(unix))]
+        {
+            Err(
+                libtpu_core::error::LibTpuError::external_pjrt_proxy_load_failed(
+                    library_path.as_path().display().to_string(),
+                    "GetPjrtApi",
+                    String::from(
+                        "POSIX dlopen external PJRT proxy is unavailable on non-Unix targets",
+                    ),
+                ),
+            )
+        }
+    }
+}
+
+/// Resolves the filesystem path of the shared object owning `sym_addr` via `dladdr`.
+///
+/// # Arguments
+///
+/// * `sym_addr` - Code or data symbol address to query with `dladdr`.
+#[cfg(unix)]
+#[must_use]
+fn dladdr_path_for_symbol(sym_addr: *const libc::c_void) -> Option<std::path::PathBuf> {
+    let mut info = std::mem::MaybeUninit::<libc::Dl_info>::zeroed();
+    // SAFETY: Passing `sym_addr` and writable `Dl_info` to `libc::dladdr`.
+    let rc = unsafe { libc::dladdr(sym_addr, info.as_mut_ptr()) };
+    if rc == 0 {
+        return None;
+    }
+    // SAFETY: `dladdr` returned non-zero, so `info` and its `dli_fname` C string are initialized.
+    let fname = unsafe { std::ffi::CStr::from_ptr(info.assume_init().dli_fname) };
+    Some(std::path::PathBuf::from(
+        fname.to_string_lossy().into_owned(),
+    ))
+}
+
+/// Resolves the filesystem path of the currently loaded `libtpu-rs` shared object via `dladdr`.
+#[must_use]
+pub(crate) fn current_self_library_path() -> Option<std::path::PathBuf> {
+    #[cfg(unix)]
+    {
+        dladdr_path_for_symbol((GetPjrtApi as *const ()).cast::<libc::c_void>())
+    }
+    #[cfg(not(unix))]
+    {
+        None
+    }
+}
+
+/// Process-wide cache of external `PJRT_TPU_LIBRARY_PATH` `GetPjrtApi` vtable pointers.
+static EXTERNAL_PJRT_PROXY_CACHE: std::sync::OnceLock<
+    parking_lot::Mutex<std::collections::BTreeMap<std::path::PathBuf, usize>>,
+> = std::sync::OnceLock::new();
+
+/// Returns the process-wide external PJRT proxy vtable cache.
+fn external_pjrt_proxy_cache()
+-> &'static parking_lot::Mutex<std::collections::BTreeMap<std::path::PathBuf, usize>> {
+    EXTERNAL_PJRT_PROXY_CACHE
+        .get_or_init(|| parking_lot::Mutex::new(std::collections::BTreeMap::new()))
+}
+
+/// Resolves the `PJRT_Api` vtable pointer, delegating to `PJRT_TPU_LIBRARY_PATH` when set and
+/// non-empty while guarding against self-referential `dlopen` loops (`libtpu==0.0.54` `GetTpuPjrtApi`).
+///
+/// # Arguments
+///
+/// * `minor_env` - Optional string value of `LIBTPU_PJRT_API_MINOR_VERSION`.
+/// * `external_lib_env` - Optional string value of `PJRT_TPU_LIBRARY_PATH`.
+/// * `self_lib_path` - Optional filesystem path of the active `libtpu-rs` shared library.
+/// * `loader` - [`DynamicLibraryLoader`] implementation used to load external PJRT plugins.
+/// * `use_cache` - Whether to consult and populate [`EXTERNAL_PJRT_PROXY_CACHE`].
+///
+/// # Errors
+///
+/// Returns [`libtpu_core::error::LibTpuError::ExternalPjrtProxyLoadFailed`] if `external_lib_env`
+/// points back to `self_lib_path`, cannot be loaded, lacks `GetPjrtApi`, or returns `NULL`.
+pub(crate) fn resolve_pjrt_api_with_proxy(
+    minor_env: Option<&str>,
+    external_lib_env: Option<&str>,
+    self_lib_path: Option<&std::path::Path>,
+    loader: &dyn DynamicLibraryLoader,
+    use_cache: bool,
+) -> libtpu_core::error::LibTpuResult<*const PJRT_Api> {
+    let Some(ext_path) =
+        external_lib_env.and_then(libtpu_core::types::ExternalPjrtLibraryPath::from_env_value)
+    else {
+        return Ok(resolve_pjrt_api_for_env(minor_env));
+    };
+    let trimmed_ext = ext_path.as_path().display().to_string();
+    if let Some(self_p) = self_lib_path
+        && ext_path.points_to_same_file(self_p)
+    {
+        return Err(
+            libtpu_core::error::LibTpuError::external_pjrt_proxy_load_failed(
+                trimmed_ext,
+                "GetPjrtApi",
+                String::from(
+                    "PJRT_TPU_LIBRARY_PATH resolves to libtpu-rs itself (self-dlopen loop prevented)",
+                ),
+            ),
+        );
+    }
+    let cache_key = ext_path.as_path().to_path_buf();
+    if use_cache && let Some(&cached_addr) = external_pjrt_proxy_cache().lock().get(&cache_key) {
+        return Ok(cached_addr as *const PJRT_Api);
+    }
+    let loaded_ptr = loader.load_external_pjrt_api(&ext_path)?;
+    if loaded_ptr.is_null() {
+        return Err(
+            libtpu_core::error::LibTpuError::external_pjrt_proxy_load_failed(
+                trimmed_ext,
+                "GetPjrtApi",
+                String::from("external GetPjrtApi() returned NULL"),
+            ),
+        );
+    }
+    if use_cache {
+        external_pjrt_proxy_cache()
+            .lock()
+            .insert(cache_key, loaded_ptr as usize);
+    }
+    Ok(loaded_ptr)
+}
+
 /// Primary PJRT C API entrypoint exported by `libtpu.so` (`GetPjrtApi`).
 #[unsafe(no_mangle)]
 pub extern "C" fn GetPjrtApi() -> *const PJRT_Api {
     crate::pjrt_helpers::ffi_catch_unwind(std::ptr::null(), || {
-        resolve_pjrt_api_for_env(
-            std::env::var("LIBTPU_PJRT_API_MINOR_VERSION")
-                .ok()
-                .as_deref(),
+        let minor_env = std::env::var("LIBTPU_PJRT_API_MINOR_VERSION").ok();
+        let ext_env = std::env::var("PJRT_TPU_LIBRARY_PATH").ok();
+        let self_path = current_self_library_path();
+        resolve_pjrt_api_with_proxy(
+            minor_env.as_deref(),
+            ext_env.as_deref(),
+            self_path.as_deref(),
+            &PosixDynamicLibraryLoader,
+            true,
         )
+        .unwrap_or(std::ptr::null())
     })
 }
 
@@ -327,26 +544,35 @@ mod tests {
     ///
     /// # Arguments
     ///
-    /// * `_ctx` - Opaque callback context pointer.
+    /// * `_ctx` - Opaque device buffer pointer.
+    /// * `_user_arg` - Opaque user callback argument pointer.
     ///
     /// # Safety
     ///
-    /// Safe for any `_ctx` pointer value.
-    unsafe extern "C" fn view_del_cb(_ctx: *mut std::ffi::c_void) {}
+    /// Safe for any `_ctx` and `_user_arg` pointer values.
+    unsafe extern "C" fn view_del_cb(
+        _ctx: *mut std::ffi::c_void,
+        _user_arg: *mut std::ffi::c_void,
+    ) {
+    }
 
     #[test]
     fn test_pjrt_vtable_slots_and_struct_size_validation() {
         let tup = abi_version_tuple();
         assert_eq!(tup.0, 0);
-        assert_eq!(tup.1, 117);
+        assert_eq!(tup.1, 119);
         assert_eq!(crate::pjrt_types::select_min_struct_size(None, 120, 96), 96);
         assert_eq!(
             crate::pjrt_types::select_min_struct_size(Some("bad"), 120, 96),
             96
         );
         assert_eq!(
-            crate::pjrt_types::select_min_struct_size(Some("117"), 120, 96),
+            crate::pjrt_types::select_min_struct_size(Some("119"), 120, 96),
             120
+        );
+        assert_eq!(
+            crate::pjrt_types::select_min_struct_size(Some("117"), 120, 96),
+            96
         );
         assert_eq!(
             crate::pjrt_types::select_min_struct_size(Some("54"), 120, 96),
@@ -371,7 +597,7 @@ mod tests {
             ptr::addr_of!(GLOBAL_PJRT_API)
         );
         assert_eq!(
-            resolve_pjrt_api_for_env(Some("117")),
+            resolve_pjrt_api_for_env(Some("119")),
             ptr::addr_of!(GLOBAL_PJRT_API)
         );
         let neg_ptr_54 = resolve_pjrt_api_for_env(Some("54"));
@@ -398,7 +624,7 @@ mod tests {
         assert_eq!(api.struct_size, 1144);
         assert_eq!(api.pjrt_api_version.struct_size, 24);
         assert_eq!(api.pjrt_api_version.major_version, 0);
-        assert_eq!(api.pjrt_api_version.minor_version, 117);
+        assert_eq!(api.pjrt_api_version.minor_version, 119);
         assert!(!api.extension_start.is_null());
         assert_ne!(format!("{:?}", api.pjrt_api_version), "");
 
@@ -1131,7 +1357,11 @@ mod tests {
                 layout: ptr::null(),
                 device: dev0,
                 on_delete_callback: Some(view_del_cb),
+                on_delete_callback_arg: ptr::null_mut(),
+                stream: 0,
                 buffer: ptr::null_mut(),
+                memory: ptr::null_mut(),
+                is_mutable: false,
             };
             assert!(
                 (api.pjrt_client_create_view_of_device_buffer)(ptr::addr_of_mut!(view_args).cast())
@@ -1835,7 +2065,11 @@ mod tests {
                 layout: ptr::null(),
                 device: live_dev0,
                 on_delete_callback: None,
+                on_delete_callback_arg: ptr::null_mut(),
+                stream: 0,
                 buffer: ptr::null_mut(),
+                memory: ptr::null_mut(),
+                is_mutable: false,
             };
             assert!(
                 (api.pjrt_client_create_view_of_device_buffer)(ptr::addr_of_mut!(view_nocb).cast())
@@ -2002,6 +2236,176 @@ mod tests {
                 client: live_cli,
             };
             assert!((api.pjrt_client_destroy)(ptr::addr_of_mut!(cdel).cast()).is_null());
+        }
+    }
+
+    /// Mock [`DynamicLibraryLoader`] exercising success, null-return, and load-failure branches.
+    struct MockExternalPjrtLoader {
+        /// Mode selector (`0` = fail, `1` = return null, `2` = return `&GLOBAL_PJRT_API`).
+        mode: u8,
+    }
+
+    impl DynamicLibraryLoader for MockExternalPjrtLoader {
+        fn load_external_pjrt_api(
+            &self,
+            library_path: &libtpu_core::types::ExternalPjrtLibraryPath,
+        ) -> libtpu_core::error::LibTpuResult<*const PJRT_Api> {
+            match self.mode {
+                0 => Err(
+                    libtpu_core::error::LibTpuError::external_pjrt_proxy_load_failed(
+                        library_path.as_path().display().to_string(),
+                        "GetPjrtApi",
+                        String::from("mock dlopen error"),
+                    ),
+                ),
+                1 => Ok(ptr::null()),
+                _ => Ok(ptr::addr_of!(GLOBAL_PJRT_API)),
+            }
+        }
+    }
+
+    #[test]
+    fn test_pjrt_tpu_library_path_external_proxy_and_loop_guard() {
+        let ok_loader = MockExternalPjrtLoader { mode: 2 };
+        let null_loader = MockExternalPjrtLoader { mode: 1 };
+        let err_loader = MockExternalPjrtLoader { mode: 0 };
+
+        // 1. Unset & empty string -> direct internal GLOBAL_PJRT_API without invoking loader
+        assert_eq!(
+            resolve_pjrt_api_with_proxy(None, None, None, &err_loader, false).ok(),
+            Some(ptr::addr_of!(GLOBAL_PJRT_API))
+        );
+        assert_eq!(
+            resolve_pjrt_api_with_proxy(None, Some("   "), None, &err_loader, false).ok(),
+            Some(ptr::addr_of!(GLOBAL_PJRT_API))
+        );
+
+        // 2. Self-pointing path -> loop guard blocks self-dlopen recursion
+        let tmp_self =
+            std::env::temp_dir().join(format!("libtpu_proxy_self_guard_{}.so", std::process::id()));
+        let _ = std::fs::write(&tmp_self, b"stub");
+        let tmp_str = tmp_self.display().to_string();
+        assert!(
+            resolve_pjrt_api_with_proxy(None, Some(&tmp_str), Some(&tmp_self), &ok_loader, false,)
+                .is_err()
+        );
+        let _ = std::fs::remove_file(&tmp_self);
+
+        // 3. Loader failure & NULL GetPjrtApi return
+        assert!(
+            resolve_pjrt_api_with_proxy(
+                None,
+                Some("/nonexistent/mock_external_pjrt.so"),
+                None,
+                &err_loader,
+                false,
+            )
+            .is_err()
+        );
+        assert!(
+            resolve_pjrt_api_with_proxy(
+                None,
+                Some("/nonexistent/null_external_pjrt.so"),
+                None,
+                &null_loader,
+                false,
+            )
+            .is_err()
+        );
+
+        // 4. Valid external proxy delegation + cache hit
+        let unique_ext = format!("/tmp/valid_external_pjrt_{}.so", std::process::id());
+        assert_eq!(
+            resolve_pjrt_api_with_proxy(None, Some(&unique_ext), None, &ok_loader, true).ok(),
+            Some(ptr::addr_of!(GLOBAL_PJRT_API))
+        );
+        // Second call with err_loader hits EXTERNAL_PJRT_PROXY_CACHE
+        assert_eq!(
+            resolve_pjrt_api_with_proxy(None, Some(&unique_ext), None, &err_loader, true).ok(),
+            Some(ptr::addr_of!(GLOBAL_PJRT_API))
+        );
+
+        // 5. PosixDynamicLibraryLoader: missing file + valid system library missing GetPjrtApi
+        let posix_loader = PosixDynamicLibraryLoader;
+        let missing_ext = libtpu_core::types::ExternalPjrtLibraryPath::from_env_value(
+            "/nonexistent/no_such_pjrt_0054.so",
+        );
+        assert!(missing_ext.is_some());
+        if let Some(mp) = missing_ext {
+            assert!(posix_loader.load_external_pjrt_api(&mp).is_err());
+        }
+        #[cfg(target_os = "macos")]
+        let sys_libc = "/usr/lib/libSystem.B.dylib";
+        #[cfg(target_os = "linux")]
+        let sys_libc = "libc.so.6";
+        #[cfg(unix)]
+        if let Some(sp) = libtpu_core::types::ExternalPjrtLibraryPath::from_env_value(sys_libc) {
+            assert!(posix_loader.load_external_pjrt_api(&sp).is_err());
+        }
+        let _ = current_self_library_path();
+        #[cfg(unix)]
+        {
+            assert!(dladdr_path_for_symbol(ptr::null()).is_none());
+            // SAFETY: Clearing any pending thread-local `dlerror()` string before querying null fallback.
+            unsafe {
+                let _ = libc::dlerror();
+            }
+            assert_eq!(current_dlerror_string(), "unknown dlopen/dlsym error");
+
+            // Non-self `self_lib_path` + `use_cache = false` success branch
+            assert_eq!(
+                resolve_pjrt_api_with_proxy(
+                    None,
+                    Some(&unique_ext),
+                    Some(std::path::Path::new("/nonexistent/other_self_libtpu.so")),
+                    &ok_loader,
+                    false,
+                )
+                .ok(),
+                Some(ptr::addr_of!(GLOBAL_PJRT_API))
+            );
+
+            // Build two minimal C shared libraries to exercise `dlsym("GetPjrtApi")` returning NULL vs valid pointer
+            let pid = std::process::id();
+            let null_c = std::env::temp_dir().join(format!("pjrt_null_stub_{pid}.c"));
+            let null_so = std::env::temp_dir().join(format!("pjrt_null_stub_{pid}.so"));
+            let ok_c = std::env::temp_dir().join(format!("pjrt_ok_stub_{pid}.c"));
+            let ok_so = std::env::temp_dir().join(format!("pjrt_ok_stub_{pid}.so"));
+            let _ = std::fs::write(&null_c, b"const void* GetPjrtApi(void) { return 0; }\n");
+            let _ = std::fs::write(
+                &ok_c,
+                b"static long dummy_api[4] = {32, 0, 0, 0}; const void* GetPjrtApi(void) { return dummy_api; }\n",
+            );
+            let st_null = std::process::Command::new("cc")
+                .args(["-shared", "-fPIC"])
+                .arg(&null_c)
+                .arg("-o")
+                .arg(&null_so)
+                .status();
+            if st_null.is_ok_and(|s| s.success())
+                && let Some(np) = libtpu_core::types::ExternalPjrtLibraryPath::from_env_value(
+                    &null_so.display().to_string(),
+                )
+            {
+                assert!(posix_loader.load_external_pjrt_api(&np).is_err());
+            }
+            let st_ok = std::process::Command::new("cc")
+                .args(["-shared", "-fPIC"])
+                .arg(&ok_c)
+                .arg("-o")
+                .arg(&ok_so)
+                .status();
+            if st_ok.is_ok_and(|s| s.success())
+                && let Some(op) = libtpu_core::types::ExternalPjrtLibraryPath::from_env_value(
+                    &ok_so.display().to_string(),
+                )
+            {
+                assert!(posix_loader.load_external_pjrt_api(&op).is_ok());
+            }
+            let _ = std::fs::remove_file(&null_c);
+            let _ = std::fs::remove_file(&null_so);
+            let _ = std::fs::remove_file(&ok_c);
+            let _ = std::fs::remove_file(&ok_so);
         }
     }
 }

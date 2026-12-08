@@ -79,6 +79,18 @@ enum RawV6Attr {
     SdyTensorSharding(usize, Vec<usize>),
     /// Shardy `sdy::TensorShardingPerValueAttr` (`tensor_sharding_attr_indices`).
     SdyShardingPerValue(Vec<usize>),
+    /// `VHLO` `AxisRefV1Attr` (`name_attr_idx`).
+    AxisRef {
+        /// Attribute index of the axis name `StringV1Attr`.
+        name_attr_idx: usize,
+    },
+    /// `VHLO` `ReplicaGroupMeshAxesV1Attr` (`mesh_attr_idx`, `axes_attr_idx`).
+    ReplicaGroupMeshAxes {
+        /// Attribute index of the target mesh symbol name `StringV1Attr`.
+        mesh_attr_idx: usize,
+        /// Attribute index of the `ArrayV1Attr` of [`Self::AxisRef`] entries.
+        axes_attr_idx: usize,
+    },
     /// Ignored location or opaque metadata attribute.
     Opaque,
 }
@@ -183,6 +195,10 @@ fn decode_v6_type(dialect: &str, slice: &[u8]) -> RawV6Type {
             2 => RawV6Type::Float("bf16"),
             3 => RawV6Type::Float("f16"),
             5 => RawV6Type::Float("f64"),
+            6 => RawV6Type::Float("f8E5M2"),
+            7 => RawV6Type::Float("f8E4M3FN"),
+            28 => RawV6Type::Float("f8E4M3FNUZ"),
+            29 => RawV6Type::Float("f8E5M2FNUZ"),
             8 => {
                 let ins = read_uvarint_list(&mut cur).unwrap_or_default();
                 let outs = read_uvarint_list(&mut cur).unwrap_or_default();
@@ -331,6 +347,21 @@ fn decode_vhlo_attr(tag: u64, mut cur: &[u8], strings: &[String]) -> RawV6Attr {
             let tidx =
                 usize::try_from(decode_mlir_prefix_varint(&mut cur).unwrap_or(0)).unwrap_or(0);
             RawV6Attr::TypeRef(tidx)
+        }
+        22 => {
+            let name_attr_idx =
+                usize::try_from(decode_mlir_prefix_varint(&mut cur).unwrap_or(0)).unwrap_or(0);
+            RawV6Attr::AxisRef { name_attr_idx }
+        }
+        23 => {
+            let mesh_attr_idx =
+                usize::try_from(decode_mlir_prefix_varint(&mut cur).unwrap_or(0)).unwrap_or(0);
+            let axes_attr_idx =
+                usize::try_from(decode_mlir_prefix_varint(&mut cur).unwrap_or(0)).unwrap_or(0);
+            RawV6Attr::ReplicaGroupMeshAxes {
+                mesh_attr_idx,
+                axes_attr_idx,
+            }
         }
         _ => RawV6Attr::Opaque,
     }
@@ -503,7 +534,8 @@ fn decode_v6_attr(dialect: &str, slice: &[u8], strings: &[String]) -> RawV6Attr 
 
 impl V6Tables {
     /// Formats a Shardy `SdyTensorSharding` attribute at `sharding_idx` into a canonical GSPMD
-    /// `OpSharding` string (`"{replicated}"` or `"{devices=[...]<=[...]}"`).
+    /// `OpSharding` string (`"{replicated}"`, `"{devices=[...]<=[...]}"`, or subgroup-replicated
+    /// `"{devices=[...]<=[...]T(...) last_tile_dim_replicate}"`).
     ///
     /// # Arguments
     ///
@@ -533,18 +565,28 @@ impl V6Tables {
                 None
             })
             .unwrap_or(&[]);
-        let mut factors = Vec::with_capacity(dim_idxs.len());
+        let mesh_axes: Vec<(&str, i64)> = axis_idxs
+            .iter()
+            .filter_map(|&ma_idx| match self.attrs.get(ma_idx) {
+                Some(RawV6Attr::SdyMeshAxis(m_ax, sz)) if *sz > 1 => Some((m_ax.as_str(), *sz)),
+                _ => None,
+            })
+            .collect();
+        let mut used_axes: Vec<usize> = Vec::with_capacity(mesh_axes.len());
+        let mut factors = Vec::with_capacity(dim_idxs.len() + 1);
         for &d_idx in dim_idxs {
             let mut factor = 1_i64;
             if let Some(RawV6Attr::SdyDimSharding(ax_refs)) = self.attrs.get(d_idx) {
                 for &ar_idx in ax_refs {
-                    if let Some(RawV6Attr::SdyAxisRef(ax_name)) = self.attrs.get(ar_idx) {
-                        for &ma_idx in axis_idxs {
-                            if let Some(RawV6Attr::SdyMeshAxis(m_ax, sz)) = self.attrs.get(ma_idx)
-                                && m_ax == ax_name
-                            {
-                                factor = factor.saturating_mul((*sz).max(1));
-                            }
+                    if let Some(RawV6Attr::SdyAxisRef(ax_name)) = self.attrs.get(ar_idx)
+                        && let Some((mi, &(_, sz))) = mesh_axes
+                            .iter()
+                            .enumerate()
+                            .find(|&(_, &(m_ax, _))| m_ax == ax_name)
+                    {
+                        factor = factor.saturating_mul(sz);
+                        if !used_axes.contains(&mi) {
+                            used_axes.push(mi);
                         }
                     }
                 }
@@ -552,15 +594,42 @@ impl V6Tables {
             factors.push(factor);
         }
         if factors.iter().all(|&f| f <= 1) {
-            String::from("{replicated}")
+            return String::from("{replicated}");
+        }
+        let unused_axes: Vec<usize> = (0..mesh_axes.len())
+            .filter(|mi| !used_axes.contains(mi))
+            .collect();
+        let rep_factor = unused_axes.iter().fold(1_i64, |acc, &mi| {
+            acc.saturating_mul(mesh_axes.get(mi).map_or(1, |&(_, sz)| sz))
+        });
+        let rep_suffix = if rep_factor > 1 {
+            factors.push(rep_factor);
+            " last_tile_dim_replicate"
         } else {
-            let total: i64 = factors.iter().fold(1_i64, |a, &b| a.saturating_mul(b));
-            let dims_s = factors
+            ""
+        };
+        let dims_s = factors
+            .iter()
+            .map(i64::to_string)
+            .collect::<Vec<_>>()
+            .join(",");
+        let mut ordered_axes = used_axes;
+        ordered_axes.extend_from_slice(&unused_axes);
+        if ordered_axes.iter().enumerate().any(|(i, &ax)| i != ax) {
+            let mesh_s = mesh_axes
                 .iter()
-                .map(i64::to_string)
+                .map(|&(_, sz)| sz.to_string())
                 .collect::<Vec<_>>()
                 .join(",");
-            format!("{{devices=[{dims_s}]<=[{total}]}}")
+            let perm_s = ordered_axes
+                .iter()
+                .map(usize::to_string)
+                .collect::<Vec<_>>()
+                .join(",");
+            format!("{{devices=[{dims_s}]<=[{mesh_s}]T({perm_s}){rep_suffix}}}")
+        } else {
+            let total: i64 = factors.iter().fold(1_i64, |a, &b| a.saturating_mul(b));
+            format!("{{devices=[{dims_s}]<=[{total}]{rep_suffix}}}")
         }
     }
 
@@ -577,6 +646,154 @@ impl V6Tables {
                 .collect(),
             _ => Vec::new(),
         }
+    }
+
+    /// Formats a collective `replica_groups` attribute (`ReplicaGroupMeshAxesV1Attr` or 2D
+    /// `DenseIntElementsV1Attr`) from `prop_vals` or `dict_attr_idx` into canonical
+    /// `replica_groups = dense<[[...]]> : tensor<GxMxi64>` syntax.
+    ///
+    /// # Arguments
+    ///
+    /// * `prop_vals` - Decoded Section-8 property varint slice for the collective operation.
+    /// * `dict_attr_idx` - Optional Section-2 dictionary attribute index on the operation.
+    #[allow(clippy::too_many_lines)]
+    fn extract_collective_replica_groups_attr(
+        &self,
+        prop_vals: &[u64],
+        dict_attr_idx: Option<usize>,
+    ) -> Option<String> {
+        let mut candidates = Vec::with_capacity(prop_vals.len() + 2);
+        for &pv in prop_vals {
+            candidates.push(usize::try_from(pv).unwrap_or(usize::MAX));
+            if (pv & 1) != 0 {
+                candidates.push(usize::try_from(pv >> 1).unwrap_or(usize::MAX));
+            }
+        }
+        if let Some(di) = dict_attr_idx
+            && let Some(vi) = self.dict_get(di, "replica_groups")
+        {
+            candidates.push(vi);
+        }
+        for attr_idx in candidates {
+            match self.attrs.get(attr_idx) {
+                Some(RawV6Attr::ReplicaGroupMeshAxes {
+                    mesh_attr_idx,
+                    axes_attr_idx,
+                }) => {
+                    let mesh_name = match self.attrs.get(*mesh_attr_idx) {
+                        Some(RawV6Attr::SymRef(s) | RawV6Attr::Str(s)) => s.as_str(),
+                        _ => "",
+                    };
+                    let axis_idxs = self
+                        .props
+                        .iter()
+                        .find_map(|pv| {
+                            let m_i = usize::try_from(*pv.first()?).ok()?;
+                            let n_i = usize::try_from(*pv.get(1)?).ok()?;
+                            if let (Some(RawV6Attr::SdyMesh(axes)), Some(RawV6Attr::Str(nm))) =
+                                (self.attrs.get(m_i), self.attrs.get(n_i))
+                                && (mesh_name.is_empty() || nm == mesh_name)
+                            {
+                                return Some(axes.as_slice());
+                            }
+                            None
+                        })
+                        .or_else(|| {
+                            self.props.iter().find_map(|pv| {
+                                let m_i = usize::try_from(*pv.first()?).ok()?;
+                                match self.attrs.get(m_i) {
+                                    Some(RawV6Attr::SdyMesh(axes)) => Some(axes.as_slice()),
+                                    _ => None,
+                                }
+                            })
+                        })?;
+                    let mut mesh_axes = Vec::with_capacity(axis_idxs.len());
+                    for &ma_idx in axis_idxs {
+                        if let Some(RawV6Attr::SdyMeshAxis(nm, sz)) = self.attrs.get(ma_idx) {
+                            let sz_u = usize::try_from((*sz).max(1)).unwrap_or(1);
+                            mesh_axes.push((nm.clone(), sz_u));
+                        }
+                    }
+                    let mesh = crate::compiler::ast::SdyMeshAttr {
+                        name: String::from(mesh_name),
+                        axes: mesh_axes,
+                        device_ids: Vec::new(),
+                    };
+                    let mut target_axes = Vec::new();
+                    if let Some(RawV6Attr::Array(items)) = self.attrs.get(*axes_attr_idx) {
+                        for &item_idx in items {
+                            match self.attrs.get(item_idx) {
+                                Some(RawV6Attr::AxisRef { name_attr_idx }) => {
+                                    if let Some(RawV6Attr::Str(nm) | RawV6Attr::SymRef(nm)) =
+                                        self.attrs.get(*name_attr_idx)
+                                    {
+                                        target_axes.push(nm.clone());
+                                    }
+                                }
+                                Some(RawV6Attr::SdyAxisRef(nm) | RawV6Attr::Str(nm)) => {
+                                    target_axes.push(nm.clone());
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                    let groups = crate::compiler::ast::expand_mesh_axes_to_replica_groups(
+                        &mesh,
+                        &target_axes,
+                    );
+                    let m_cnt = groups.first().map_or(0, Vec::len);
+                    if m_cnt > 0 {
+                        let g_cnt = groups.len();
+                        let rows: Vec<String> = groups
+                            .iter()
+                            .map(|grp| {
+                                let elems = grp
+                                    .iter()
+                                    .map(usize::to_string)
+                                    .collect::<Vec<_>>()
+                                    .join(", ");
+                                format!("[{elems}]")
+                            })
+                            .collect();
+                        return Some(format!(
+                            "replica_groups = dense<[{}]> : tensor<{g_cnt}x{m_cnt}xi64>",
+                            rows.join(", ")
+                        ));
+                    }
+                }
+                Some(RawV6Attr::DenseElements(ty_idx, _)) => {
+                    if let Some(RawV6Type::Tensor(dims, elem_idx)) = self.types.get(*ty_idx)
+                        && dims.len() == 2
+                        && matches!(self.types.get(*elem_idx), Some(RawV6Type::Int(_, _)))
+                    {
+                        let g_cnt =
+                            usize::try_from(dims.first().copied().unwrap_or(0)).unwrap_or(0);
+                        let m_cnt = usize::try_from(dims.get(1).copied().unwrap_or(0)).unwrap_or(0);
+                        let expected = g_cnt.saturating_mul(m_cnt);
+                        let vals = self.attr_as_i64_vec(attr_idx);
+                        if expected > 0 && vals.len() == expected {
+                            let rows: Vec<String> = vals
+                                .chunks_exact(m_cnt)
+                                .map(|chunk| {
+                                    let elems = chunk
+                                        .iter()
+                                        .map(i64::to_string)
+                                        .collect::<Vec<_>>()
+                                        .join(", ");
+                                    format!("[{elems}]")
+                                })
+                                .collect();
+                            return Some(format!(
+                                "replica_groups = dense<[{}]> : tensor<{g_cnt}x{m_cnt}xi64>",
+                                rows.join(", ")
+                            ));
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        None
     }
 
     /// Formats `types[idx]` into canonical MLIR type syntax (e.g., `"tensor<2x3xf32>"`).
@@ -1257,11 +1474,49 @@ fn parse_ir_region(
 /// * `indent` - Leading indentation spaces.
 /// * `out` - Output MLIR text buffer.
 #[allow(clippy::too_many_lines)]
+#[cfg(test)]
 fn emit_v6_op(
     op: &V6OpNode,
     res_lhs: &str,
     tables: &V6Tables,
     ssa_names: &[String],
+    next_tmp: &mut usize,
+    indent: usize,
+    out: &mut String,
+) {
+    let empty_consumed = std::collections::BTreeSet::new();
+    emit_v6_op_with_consumers(
+        op,
+        res_lhs,
+        tables,
+        ssa_names,
+        &empty_consumed,
+        next_tmp,
+        indent,
+        out,
+    );
+}
+
+/// Emits a single [`V6OpNode`] as textual `StableHLO` / `func` / `sdy` MLIR, tracking which
+/// enclosing-block SSA names are consumed by subsequent in-graph operations.
+///
+/// # Arguments
+///
+/// * `op` - Parsed [`V6OpNode`].
+/// * `res_lhs` - Pre-assigned SSA result prefix (`""`, `"%r0 = "`, `"%r0:4 = "`, or `"%mc_out0"`).
+/// * `tables` - Decoded [`V6Tables`].
+/// * `ssa_names` - Complete SSA value ID -> textual name table for the enclosing block.
+/// * `in_graph_consumed` - Set of SSA names consumed by non-return, non-cast operations in the enclosing block.
+/// * `next_tmp` - Mutable counter generating unique SSA result names.
+/// * `indent` - Leading indentation spaces.
+/// * `out` - Output MLIR text buffer.
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+fn emit_v6_op_with_consumers(
+    op: &V6OpNode,
+    res_lhs: &str,
+    tables: &V6Tables,
+    ssa_names: &[String],
+    in_graph_consumed: &std::collections::BTreeSet<&str>,
     next_tmp: &mut usize,
     indent: usize,
     out: &mut String,
@@ -1356,6 +1611,28 @@ fn emit_v6_op(
                 fmt_list(&rb),
                 fmt_list(&lc),
                 fmt_list(&rc),
+            );
+        }
+        "stablehlo.broadcast" => {
+            let aidx = usize::try_from(prop_vals.first().copied().unwrap_or(0)).unwrap_or(0);
+            let lead_count = tables.attr_as_i64_vec(aidx).len();
+            let out_rank = op
+                .result_types
+                .first()
+                .and_then(|&ti| match tables.types.get(ti) {
+                    Some(RawV6Type::Tensor(d, _)) => Some(d.len()),
+                    _ => None,
+                })
+                .unwrap_or(lead_count);
+            let ds = (lead_count..out_rank)
+                .map(|idx| idx.to_string())
+                .collect::<Vec<_>>()
+                .join(", ");
+            let rty = res_tys.first().map_or("tensor<f32>", String::as_str);
+            let _ = writeln!(
+                out,
+                "{pad}{res_lhs}stablehlo.broadcast_in_dim {}, dims = [{ds}] : () -> {rty}",
+                opnd_strs.first().map_or("%arg0", String::as_str),
             );
         }
         "stablehlo.broadcast_in_dim" => {
@@ -1871,6 +2148,43 @@ fn emit_v6_op(
                 opnd_strs.join(", ")
             );
         }
+        "stablehlo.composite" => {
+            let find_decomp = |require_impl: bool| -> Option<&str> {
+                for &pv in prop_vals {
+                    for cand in [pv, pv >> 1] {
+                        let idx = usize::try_from(cand).unwrap_or(usize::MAX);
+                        if let Some(RawV6Attr::SymRef(s) | RawV6Attr::Str(s)) =
+                            tables.attrs.get(idx)
+                            && !s.is_empty()
+                            && (!require_impl || s.strip_suffix(".impl").is_some())
+                        {
+                            return Some(s.as_str());
+                        }
+                    }
+                }
+                if let Some(di) = op.dict_attr_idx
+                    && let Some(vi) = tables.dict_get(di, "decomposition")
+                    && let Some(RawV6Attr::SymRef(s) | RawV6Attr::Str(s)) = tables.attrs.get(vi)
+                    && !s.is_empty()
+                {
+                    return Some(s.as_str());
+                }
+                None
+            };
+            let callee = find_decomp(true)
+                .or_else(|| find_decomp(false))
+                .unwrap_or("helper");
+            let rty = if res_tys.len() == 1 {
+                res_tys.first().cloned().unwrap_or_default()
+            } else {
+                format!("({})", res_tys.join(", "))
+            };
+            let _ = writeln!(
+                out,
+                "{pad}{res_lhs}func.call @{callee}({}) : () -> {rty}",
+                opnd_strs.join(", ")
+            );
+        }
         "stablehlo.custom_call" => {
             let bc_str = prop_vals
                 .get(1)
@@ -2012,7 +2326,7 @@ fn emit_v6_op(
                 );
                 return;
             }
-            let mosaic_done = target == "tpu_custom_call"
+            let mosaic_done = matches!(target.as_str(), "tpu_custom_call" | "mosaic_custom_call")
                 && try_emit_mosaic_custom_call(
                     &bc_str, &opnd_strs, res_lhs, rty, &pad, next_tmp, out,
                 )
@@ -2076,14 +2390,23 @@ fn emit_v6_op(
             if let Some(reg) = op.regions.first() =>
         {
             let rty = res_tys.first().map_or("tensor<f32>", String::as_str);
-            let extra = if op.name == "stablehlo.reduce_scatter" {
+            let mut attr_parts = Vec::new();
+            if op.name == "stablehlo.reduce_scatter" {
                 let sdim = prop_vals
                     .get(2)
                     .and_then(|&pv| tables.attr_as_i64(usize::try_from(pv).ok()?))
                     .unwrap_or(0);
-                format!(" {{scatter_dimension = {sdim} : i64}}")
-            } else {
+                attr_parts.push(format!("scatter_dimension = {sdim} : i64"));
+            }
+            if let Some(rg_attr) =
+                tables.extract_collective_replica_groups_attr(prop_vals, op.dict_attr_idx)
+            {
+                attr_parts.push(rg_attr);
+            }
+            let extra = if attr_parts.is_empty() {
                 String::new()
+            } else {
+                format!(" {{{}}}", attr_parts.join(", "))
             };
             let qname = format!("\"{}\"", op.name);
             let _ = writeln!(out, "{pad}{res_lhs}{qname}({}) ({{", opnd_strs.join(", "));
@@ -2095,10 +2418,14 @@ fn emit_v6_op(
                 .first()
                 .and_then(|&pv| tables.attr_as_i64(usize::try_from(pv).ok()?))
                 .unwrap_or(0);
+            let rg_suffix = tables
+                .extract_collective_replica_groups_attr(prop_vals, op.dict_attr_idx)
+                .map(|s| format!(", {s}"))
+                .unwrap_or_default();
             let rty = res_tys.first().map_or("tensor<f32>", String::as_str);
             let _ = writeln!(
                 out,
-                r#"{pad}{res_lhs}"stablehlo.all_gather"({}) {{all_gather_dim = {ag_dim} : i64}} : () -> {rty}"#,
+                r#"{pad}{res_lhs}"stablehlo.all_gather"({}) {{all_gather_dim = {ag_dim} : i64{rg_suffix}}} : () -> {rty}"#,
                 opnd_strs.join(", ")
             );
         }
@@ -2111,10 +2438,14 @@ fn emit_v6_op(
                 .get(4)
                 .and_then(|&pv| tables.attr_as_i64(usize::try_from(pv).ok()?))
                 .unwrap_or(0);
+            let rg_suffix = tables
+                .extract_collective_replica_groups_attr(prop_vals, op.dict_attr_idx)
+                .map(|s| format!(", {s}"))
+                .unwrap_or_default();
             let rty = res_tys.first().map_or("tensor<f32>", String::as_str);
             let _ = writeln!(
                 out,
-                r#"{pad}{res_lhs}"stablehlo.all_to_all"({}) {{split_dimension = {split_dim} : i64, concat_dimension = {concat_dim} : i64}} : () -> {rty}"#,
+                r#"{pad}{res_lhs}"stablehlo.all_to_all"({}) {{split_dimension = {split_dim} : i64, concat_dimension = {concat_dim} : i64{rg_suffix}}} : () -> {rty}"#,
                 opnd_strs.join(", ")
             );
         }
@@ -2227,26 +2558,52 @@ fn emit_v6_op(
                 .position(|sub| sub.name == "sdy.return")
                 .unwrap_or(reg.ops.len());
             let body_slice = reg.ops.get(..body_end).unwrap_or(&[]);
+            let local_ssa_types = collect_region_ssa_types(reg, ssa_names.len(), body_slice);
             emit_v6_ops(body_slice, tables, &mut local_ssa, next_tmp, indent, out);
             let ret_op = reg.ops.get(body_end);
-            let ret_val_idx = ret_op
-                .and_then(|ro| ro.operands.first().copied())
-                .unwrap_or(0);
-            let ret_ssa = local_ssa.get(ret_val_idx).map_or("%arg0", String::as_str);
-            let local_out_ty = body_slice
-                .iter()
-                .rev()
-                .find(|lo| lo.name != "builtin.unrealized_conversion_cast")
-                .and_then(|lo| lo.result_types.first().copied())
-                .or_else(|| reg.arg_types.first().copied())
-                .map(|ti| tables.fmt_type(ti, 0))
-                .or_else(|| res_tys.first().cloned())
-                .unwrap_or_else(|| String::from("tensor<f32>"));
-            let out_sh = out_sh_list.first().map_or("{replicated}", String::as_str);
-            let _ = writeln!(
-                out,
-                r#"{pad}{res_lhs}stablehlo.custom_call @SPMDShardToFullShape({ret_ssa}) {{call_target_name = "SPMDShardToFullShape", mhlo.sharding = "{out_sh}"}} : () -> {local_out_ty}"#,
-            );
+            let num_mc_results = op.result_types.len().max(1);
+            for r_idx in 0..num_mc_results {
+                let ret_val_idx = ret_op
+                    .and_then(|ro| ro.operands.get(r_idx).copied())
+                    .unwrap_or(0);
+                let ret_ssa = local_ssa.get(ret_val_idx).map_or("%arg0", String::as_str);
+                let local_out_ty = local_ssa_types
+                    .get(ret_val_idx)
+                    .and_then(|&opt_ti| opt_ti)
+                    .or_else(|| {
+                        body_slice
+                            .iter()
+                            .rev()
+                            .find(|lo| lo.name != "builtin.unrealized_conversion_cast")
+                            .and_then(|lo| lo.result_types.first().copied())
+                    })
+                    .or_else(|| reg.arg_types.first().copied())
+                    .map(|ti| tables.fmt_type(ti, 0))
+                    .or_else(|| res_tys.get(r_idx).cloned())
+                    .unwrap_or_else(|| String::from("tensor<f32>"));
+                let out_sh = out_sh_list
+                    .get(r_idx)
+                    .map_or("{replicated}", String::as_str);
+                let (out_ssa_key, out_lhs) = if op.result_types.len() > 1 {
+                    let key = format!("{res_lhs}_{r_idx}");
+                    let lhs = format!("{key} = ");
+                    (key, lhs)
+                } else {
+                    (
+                        String::from(res_lhs.trim_end_matches(" = ")),
+                        String::from(res_lhs),
+                    )
+                };
+                let emitted_out_ty = if in_graph_consumed.contains(out_ssa_key.as_str()) {
+                    res_tys.get(r_idx).cloned().unwrap_or(local_out_ty)
+                } else {
+                    local_out_ty
+                };
+                let _ = writeln!(
+                    out,
+                    r#"{pad}{out_lhs}stablehlo.custom_call @SPMDShardToFullShape({ret_ssa}) {{call_target_name = "SPMDShardToFullShape", mhlo.sharding = "{out_sh}"}} : () -> {emitted_out_ty}"#,
+                );
+            }
         }
         "builtin.unrealized_conversion_cast" => {}
         _ => {
@@ -2261,6 +2618,74 @@ fn emit_v6_op(
                 op.name,
                 opnd_strs.join(", ")
             );
+        }
+    }
+}
+
+/// Builds the SSA-index-to-type-index table for an `sdy.manual_computation` region body.
+///
+/// # Arguments
+///
+/// * `reg` - Parsed [`V6Region`] of the `sdy.manual_computation`.
+/// * `enclosing_len` - Number of enclosing block SSA values prior to descending into `reg`.
+/// * `body_ops` - Region operations preceding `sdy.return`.
+fn collect_region_ssa_types(
+    reg: &V6Region,
+    enclosing_len: usize,
+    body_ops: &[V6OpNode],
+) -> Vec<Option<usize>> {
+    let mut tys = if reg.is_isolated {
+        Vec::new()
+    } else {
+        vec![None; enclosing_len]
+    };
+    for &ty_i in &reg.arg_types {
+        tys.push(Some(ty_i));
+    }
+    for sub_op in body_ops {
+        if sub_op.name == "builtin.unrealized_conversion_cast" {
+            for (idx, &rt) in sub_op.result_types.iter().enumerate() {
+                let src_ty = sub_op
+                    .operands
+                    .get(idx)
+                    .and_then(|&id| tys.get(id))
+                    .copied()
+                    .flatten()
+                    .or(Some(rt));
+                tys.push(src_ty);
+            }
+        } else {
+            for &rt in &sub_op.result_types {
+                tys.push(Some(rt));
+            }
+        }
+    }
+    tys
+}
+
+/// Recursively collects enclosing-block SSA value indices referenced by `op` and any non-isolated
+/// child regions of `op`.
+///
+/// # Arguments
+///
+/// * `op` - Operation node to inspect.
+/// * `enclosing_ssa_limit` - Upper bound (`ssa_names.len()`) of enclosing-block SSA indices.
+/// * `out_ids` - Destination list of referenced enclosing-block SSA indices.
+fn collect_enclosing_operand_ids(
+    op: &V6OpNode,
+    enclosing_ssa_limit: usize,
+    out_ids: &mut Vec<usize>,
+) {
+    for &id in &op.operands {
+        if id < enclosing_ssa_limit {
+            out_ids.push(id);
+        }
+    }
+    for reg in &op.regions {
+        if !reg.is_isolated {
+            for sub in &reg.ops {
+                collect_enclosing_operand_ids(sub, enclosing_ssa_limit, out_ids);
+            }
         }
     }
 }
@@ -2298,6 +2723,15 @@ fn emit_v6_ops(
             lhs_list.push(String::new());
             continue;
         }
+        if op.name == "sdy.manual_computation" && op.result_types.len() > 1 {
+            let base = format!("%mc_out{}", *next_tmp);
+            *next_tmp += 1;
+            for idx in 0..op.result_types.len() {
+                ssa_names.push(format!("{base}_{idx}"));
+            }
+            lhs_list.push(base);
+            continue;
+        }
         let n_res = op.result_types.len();
         if n_res == 0 {
             lhs_list.push(String::new());
@@ -2315,8 +2749,34 @@ fn emit_v6_ops(
             lhs_list.push(format!("{base}:{n_res} = "));
         }
     }
+    let ssa_snapshot = ssa_names.clone();
+    let mut referenced_ids = Vec::new();
+    for op in ops {
+        if !matches!(
+            op.name.as_str(),
+            "func.return"
+                | "stablehlo.return"
+                | "sdy.return"
+                | "builtin.unrealized_conversion_cast"
+        ) {
+            collect_enclosing_operand_ids(op, ssa_snapshot.len(), &mut referenced_ids);
+        }
+    }
+    let in_graph_consumed: std::collections::BTreeSet<&str> = referenced_ids
+        .into_iter()
+        .filter_map(|id| ssa_snapshot.get(id).map(String::as_str))
+        .collect();
     for (op, res_lhs) in ops.iter().zip(&lhs_list) {
-        emit_v6_op(op, res_lhs, tables, ssa_names, next_tmp, indent, out);
+        emit_v6_op_with_consumers(
+            op,
+            res_lhs,
+            tables,
+            &ssa_snapshot,
+            &in_graph_consumed,
+            next_tmp,
+            indent,
+            out,
+        );
     }
 }
 
@@ -2444,6 +2904,45 @@ fn format_mosaic_arith_constant(mop: &V6OpNode, tables: &V6Tables) -> (String, S
     }
 }
 
+/// Emits a `stablehlo.broadcast_in_dim` line for a Mosaic `vector.broadcast` / `tpu.broadcast` / `tpu.repeat` op.
+///
+/// # Arguments
+///
+/// * `mop` - Mosaic operation node.
+/// * `tables` - Decoded MLIR bytecode tables.
+/// * `src` - Source SSA value string.
+/// * `rty` - Fallback result tensor type string.
+/// * `pad` - Indentation prefix.
+/// * `next_tmp` - Mutable temporary SSA ID counter.
+/// * `out` - Output MLIR text buffer.
+fn emit_mosaic_broadcast_op(
+    mop: &V6OpNode,
+    tables: &V6Tables,
+    src: &str,
+    rty: &str,
+    pad: &str,
+    next_tmp: &mut usize,
+    out: &mut String,
+) -> String {
+    let nm = format!("%mb{}", *next_tmp);
+    *next_tmp += 1;
+    let dst_ty = mop
+        .result_types
+        .first()
+        .map_or_else(|| String::from(rty), |&ti| tables.fmt_type(ti, 0));
+    let elem_s = dst_ty
+        .rsplit('x')
+        .next()
+        .and_then(|s| s.strip_suffix('>'))
+        .unwrap_or("f32");
+    let src_ty = format!("tensor<{elem_s}>");
+    let _ = writeln!(
+        out,
+        "{pad}{nm} = stablehlo.broadcast_in_dim {src}, dims = [] : ({src_ty}) -> {dst_ty}"
+    );
+    nm
+}
+
 /// Emits a single Mosaic/Pallas kernel body operation as `StableHLO` text.
 ///
 /// # Arguments
@@ -2473,16 +2972,25 @@ fn emit_mosaic_kernel_op(
         .map(|&id| m_ssa.get(id).cloned().unwrap_or_else(|| format!("%mv{id}")))
         .collect();
     match mop.name.as_str() {
-        "vector.load" | "tpu.vector_load" => {
+        "vector.load" | "tpu.vector_load" | "tpu.load" | "tpu.strided_load" => {
             let src = mapped
                 .first()
                 .cloned()
                 .unwrap_or_else(|| String::from("%arg0"));
             m_ssa.push(src);
         }
-        "vector.store" | "tpu.vector_store" => {
+        "vector.store" | "tpu.vector_store" | "tpu.store" | "tpu.strided_store" => {
             if let Some(val_s) = mapped.first() {
                 *stored_out = Some(val_s.clone());
+            }
+        }
+        "tpu.region" => {
+            for reg in &mop.regions {
+                for sub_op in &reg.ops {
+                    emit_mosaic_kernel_op(
+                        sub_op, tables, m_ssa, stored_out, rty, pad, next_tmp, out,
+                    );
+                }
             }
         }
         "arith.constant" => {
@@ -2496,24 +3004,10 @@ fn emit_mosaic_kernel_op(
             m_ssa.push(c_nm);
         }
         "vector.broadcast" | "tpu.broadcast" | "tpu.repeat" => {
-            let nm = format!("%mb{}", *next_tmp);
-            *next_tmp += 1;
-            let dst_ty = mop
-                .result_types
-                .first()
-                .map_or_else(|| String::from(rty), |&ti| tables.fmt_type(ti, 0));
-            let elem_s = dst_ty
-                .rsplit('x')
-                .next()
-                .and_then(|s| s.strip_suffix('>'))
-                .unwrap_or("f32");
-            let src_ty = format!("tensor<{elem_s}>");
             let src = mapped.first().map_or("%arg0", String::as_str);
-            let _ = writeln!(
-                out,
-                "{pad}{nm} = stablehlo.broadcast_in_dim {src}, dims = [] : ({src_ty}) -> {dst_ty}"
-            );
-            m_ssa.push(nm);
+            m_ssa.push(emit_mosaic_broadcast_op(
+                mop, tables, src, rty, pad, next_tmp, out,
+            ));
         }
         "arith.addf" | "arith.addi" | "arith.subf" | "arith.mulf" | "arith.divf" => {
             let shlo = match mop.name.as_str() {
@@ -5198,11 +5692,11 @@ mod tests {
             attrs: vec![
                 RawV6Attr::SdyMeshAxis(String::from("x"), 4),    // 0
                 RawV6Attr::SdyMeshAxis(String::from("y"), 2),    // 1
-                RawV6Attr::SdyMesh(vec![0, 1, 99]),              // 2
+                RawV6Attr::SdyMesh(vec![0, 1, 20, 99]),          // 2
                 RawV6Attr::Str(String::from("mesh")),            // 3
                 RawV6Attr::SymRef(String::from("mesh")),         // 4
                 RawV6Attr::SdyAxisRef(String::from("x")),        // 5
-                RawV6Attr::SdyDimSharding(vec![5, 99]),          // 6: {"x"}
+                RawV6Attr::SdyDimSharding(vec![5, 5, 99]),       // 6: {"x"} (+ dup axis ref)
                 RawV6Attr::SdyDimSharding(Vec::new()),           // 7: {}
                 RawV6Attr::SdyTensorSharding(4, vec![6, 7, 99]), // 8: [{"x"}, {}, ?]
                 RawV6Attr::SdyTensorSharding(99, vec![7, 7]),    // 9: [{}, {}] unknown mesh
@@ -5216,6 +5710,11 @@ mod tests {
                 RawV6Attr::TypeRef(2),                           // 17: fn type
                 RawV6Attr::Str(String::from("main")),            // 18
                 RawV6Attr::Str(String::from("public")),          // 19
+                RawV6Attr::SdyMeshAxis(String::from("z"), 1),    // 20: size-1 mesh axis
+                RawV6Attr::SdyAxisRef(String::from("y")),        // 21
+                RawV6Attr::SdyDimSharding(vec![21]),             // 22: {"y"}
+                RawV6Attr::SdyTensorSharding(4, vec![6, 22]),    // 23: [{"x"}, {"y"}]
+                RawV6Attr::SdyTensorSharding(4, vec![7, 22]),    // 24: [{}, {"y"}]
             ],
             types: vec![
                 RawV6Type::Float("f32"),
@@ -5236,7 +5735,15 @@ mod tests {
         );
         assert_eq!(
             sdy_tables.fmt_sdy_tensor_sharding_as_op_sharding(8),
-            "{devices=[4,1,1]<=[4]}"
+            "{devices=[16,1,1,2]<=[32] last_tile_dim_replicate}"
+        );
+        assert_eq!(
+            sdy_tables.fmt_sdy_tensor_sharding_as_op_sharding(23),
+            "{devices=[16,2]<=[32]}"
+        );
+        assert_eq!(
+            sdy_tables.fmt_sdy_tensor_sharding_as_op_sharding(24),
+            "{devices=[1,2,4]<=[4,2]T(1,0) last_tile_dim_replicate}"
         );
         assert_eq!(
             sdy_tables.fmt_sdy_tensor_sharding_as_op_sharding(9),
@@ -5248,7 +5755,9 @@ mod tests {
         );
         assert_eq!(
             sdy_tables.sdy_per_value_op_shardings(10),
-            vec![String::from("{devices=[4,1,1]<=[4]}")]
+            vec![String::from(
+                "{devices=[16,1,1,2]<=[32] last_tile_dim_replicate}"
+            )]
         );
         emit_sdy_manual_computation_test_ops(&sdy_tables);
     }
@@ -6081,5 +6590,645 @@ mod tests {
         assert!(out.contains(
             "precision_config = [#stablehlo<precision HIGHEST>, #stablehlo<precision HIGHEST>]"
         ));
+    }
+
+    /// Exercises `0.0.54` Mosaic `tpu.region`, `tpu.prng_random_bits`, `mosaic_custom_call`, and `Shardy` dialect classification.
+    #[test]
+    fn test_0_0_54_mosaic_pallas_and_shardy_dialect_coverage() {
+        use crate::compiler::ast::{AstOpKind, DialectKind};
+        use crate::compiler::mlir_bytecode::VhloVersion;
+        use crate::compiler::opcode::TpuOpCode;
+        use crate::compiler::parser::classify_ast_operation;
+        use crate::types::ElementType;
+
+        assert!(VhloVersion::V1_27_1.is_supported());
+        let empty_attrs = BTreeMap::new();
+        for (dialect, mnem, expected) in [
+            (
+                DialectKind::TpuMosaic,
+                "prng_random_bits",
+                AstOpKind::HardwareOp(TpuOpCode::RngBitGenerator),
+            ),
+            (
+                DialectKind::StableHlo,
+                "prng_random_bits",
+                AstOpKind::HardwareOp(TpuOpCode::RngBitGenerator),
+            ),
+            (
+                DialectKind::TpuMosaic,
+                "stochastic_convert",
+                AstOpKind::HardwareOp(TpuOpCode::Convert),
+            ),
+            (
+                DialectKind::TpuMosaic,
+                "dynamic_gather",
+                AstOpKind::HardwareOp(TpuOpCode::Gather),
+            ),
+            (
+                DialectKind::TpuMosaic,
+                "iota",
+                AstOpKind::HardwareOp(TpuOpCode::Iota),
+            ),
+            (
+                DialectKind::TpuMosaic,
+                "pack_elementwise",
+                AstOpKind::HardwareOp(TpuOpCode::Reshape),
+            ),
+            (
+                DialectKind::TpuMosaic,
+                "core_id",
+                AstOpKind::MosaicSemaphore(String::from("core_id")),
+            ),
+            (
+                DialectKind::Sdy,
+                "all_gather",
+                AstOpKind::HardwareOp(TpuOpCode::AllGather),
+            ),
+            (
+                DialectKind::Sdy,
+                "all_reduce",
+                AstOpKind::HardwareOp(TpuOpCode::AllReduceSumF32),
+            ),
+            (
+                DialectKind::Sdy,
+                "reduce_scatter",
+                AstOpKind::HardwareOp(TpuOpCode::ReduceScatter),
+            ),
+            (
+                DialectKind::Sdy,
+                "all_to_all",
+                AstOpKind::HardwareOp(TpuOpCode::AllToAll),
+            ),
+        ] {
+            assert_eq!(
+                classify_ast_operation(dialect, mnem, ElementType::Bf16, &empty_attrs, &[]),
+                expected
+            );
+        }
+
+        let tables = V6Tables {
+            types: vec![RawV6Type::Float("bf16"), RawV6Type::Tensor(vec![8, 128], 0)],
+            attrs: vec![
+                RawV6Attr::Str(String::from("mosaic_custom_call")),
+                RawV6Attr::Str(String::from("{}")),
+            ],
+            props: vec![vec![1, 0]],
+        };
+        let region_mop = V6OpNode {
+            name: String::from("tpu.region"),
+            dict_attr_idx: None,
+            prop_idx: None,
+            result_types: Vec::new(),
+            operands: Vec::new(),
+            regions: vec![V6Region {
+                is_isolated: false,
+                arg_types: Vec::new(),
+                ops: vec![
+                    V6OpNode {
+                        name: String::from("tpu.strided_load"),
+                        dict_attr_idx: None,
+                        prop_idx: None,
+                        result_types: vec![1],
+                        operands: vec![0],
+                        regions: Vec::new(),
+                    },
+                    V6OpNode {
+                        name: String::from("tpu.matmul"),
+                        dict_attr_idx: None,
+                        prop_idx: None,
+                        result_types: vec![1],
+                        operands: vec![1, 1],
+                        regions: Vec::new(),
+                    },
+                    V6OpNode {
+                        name: String::from("tpu.strided_store"),
+                        dict_attr_idx: None,
+                        prop_idx: None,
+                        result_types: Vec::new(),
+                        operands: vec![2],
+                        regions: Vec::new(),
+                    },
+                ],
+            }],
+        };
+        let mut m_ssa = vec![String::from("%arg0")];
+        let mut stored_out = None;
+        let mut tmp = 0_usize;
+        let mut out = String::new();
+        emit_mosaic_kernel_op(
+            &region_mop,
+            &tables,
+            &mut m_ssa,
+            &mut stored_out,
+            "tensor<8x128xbf16>",
+            "  ",
+            &mut tmp,
+            &mut out,
+        );
+        assert!(out.contains("stablehlo.dot_general"));
+        assert_eq!(stored_out.as_deref(), Some("%mk0"));
+
+        let cc_op = V6OpNode {
+            name: String::from("stablehlo.custom_call"),
+            dict_attr_idx: None,
+            prop_idx: Some(0),
+            result_types: vec![1],
+            operands: vec![0],
+            regions: Vec::new(),
+        };
+        let mut cc_ssa = vec![String::from("%arg0")];
+        let mut cc_out = String::new();
+        emit_v6_ops(&[cc_op], &tables, &mut cc_ssa, &mut tmp, 2, &mut cc_out);
+        assert!(cc_out.contains("mosaic_custom_call"));
+    }
+
+    /// Exercises `JAX 0.12.1` `ReplicaGroupMeshAxesV1Attr` (`tag = 23`), `AxisRefV1Attr` (`tag = 22`),
+    /// 2D `DenseIntElementsV1Attr` `replica_groups`, `vhlo.broadcast_v1` leading-axis expansion,
+    /// and `TorchTPU 0.3.0` zero-extent `tensor<0xbf16>` shape preservation.
+    #[test]
+    fn test_0_0_54_jax_replica_group_mesh_axes_and_torchtpu_zero_extent_shapes() {
+        use crate::compiler::CompiledProgram;
+        use crate::compiler::ast::{
+            DenseElementsAttr, DimensionSize, MlirAttribute, RankedTensorType, SdyMeshAttr,
+            expand_mesh_axes_to_replica_groups, parse_replica_group_mesh_axes_text,
+        };
+        use crate::compiler::opcode::TpuOpCode;
+        use crate::types::ElementType;
+
+        // 1. Real JAX 0.12.1 `shard_map` VHLO portable bytecode (`all_gather_v2` + `all_reduce_v2`)
+        let jax_shard_map_b64 = "TUzvUg1TdGFibGVITE9fdjEuMjUuMwABLQcBBQkXAQUPEwMHFxsfBQ0jJysvMzcD67sZAXkHCw8LDw8TCwsLCwsPDw8PCw8bCw8LDwsLEwsTGw8bDwsLDxsLCw8LDw8LGwsbCwsPCw8LDxsbCw8PCw8DExcPDw8bFw8TEwUxDwsLDwsLDxMLCwsLDw8PDwtPLy8PDw8LAQsPDxcHFwUPFwcXBxMPFwJ+BR8FHR1DRQUfHSELHQdtAwMxMwUhBSMFJQUnBQsdSQEdWVsdXRsdX2EFKR1vcQMFJykrLQUrEQERBS0RAQUFLwUxAwM1NwUzAQU5PQMFDxETOxEDEQMFDxUTPxEDBQU1BTcdB0ctAwcRGX0FOQkXHU9RBTsVUxsdVVcFPS0DBxUX6wU/LQMHFzmHBUEFQx1jAQVFHWdpBUcdB2stAwcTOVctAwcTH2sFSR0hAR11dwVLFQsLBQV9fwEPA4EDIxEDJwUNSwWDhwELA4UBAQkjAQsBAQEBBREVExEFHTUFAwMDkw0BIxcDA5kNA5udHU0dTx1RHVMTEQEvjacDA6ktqwEdIx8TIQIAAAAAAAAABAAAAAAAAAAfExEAAAAAAAAAAB8TEQEAAAAAAAAAL421AwO3LbkBHScBAgIBAgQbBSERBwsbBQkRBykFIRENCSkFCRENHSkDCREpAQ0RAwsDCwQ6AgUDUQElAQcEEgIDAQ0FQQENAwVBBQ0FDVABBwcE4QMJEwMXGQABBhkDBQMBB1ZNCQMFAwMHBJcDDRsDEx8AAQYFAw8DAQ9GBQsDCwMDEUZlDQMPAwUTVgkPAw8DBwcELQMHCwUrIysjABUGcwMVBQEDCwQJAwUBBgkDCQMJCQQfAwsBBh0DCwMFCwQdAwcGAwEFAQDKBlUPCw8hCQ0NFRcREwclBRcPCx8PJSkLDQsLCyMTDx0THREVDycLDzcLCRFidWlsdGluAHNkeQB2aGxvAHVucmVhbGl6ZWRfY29udmVyc2lvbl9jYXN0AG1vZHVsZQBtZXNoAG1hbnVhbF9jb21wdXRhdGlvbgByZXR1cm4AcmV0dXJuX3YxAGZ1bmNfdjEAYWxsX2dhdGhlcl92MgBzbGljZV92MQBhbGxfcmVkdWNlX3YyAGFkZF92MQA8c3RyaW5nPgBmbi48bG9jYWxzPi5ib2R5AG5hbWUAZGF0YQBzaXplAG1vZGVsAHBzdW0AbWhsby5udW1fcGFydGl0aW9ucwBtaGxvLm51bV9yZXBsaWNhcwBqaXRfZm4Ac3RhYmxlaGxvLm1lc2gAYXhlcwBtZXNoXzAAYWxsX2dhdGhlcgB4AGppdChmbikvc2hhcmRfbWFwAGZuADxtb2R1bGU+AGppdChmbikAc2hhcmRfbWFwOgBzaGFyZF9tYXAAc2xpY2UAcHN1bToAYWRkAGpheC5yZXN1bHRfaW5mbwByZXN1bHQAbWFpbgBwdWJsaWMACEMRBV8BBXkXBXlBC5GVl5+hB3uJewmji6WPB62vsQeLs48=";
+        let jax_bytes = decode_base64_bytes(jax_shard_map_b64).unwrap_or_default();
+        assert_ne!(jax_bytes.len(), 0);
+        let jax_prog_res = CompiledProgram::compile("mlir", &jax_bytes, b"");
+        assert!(jax_prog_res.is_ok());
+        if let Ok(jax_prog) = jax_prog_res {
+            let ag = jax_prog
+                .instruction_bundles
+                .iter()
+                .find(|b| b.opcode == TpuOpCode::AllGather);
+            let ar = jax_prog
+                .instruction_bundles
+                .iter()
+                .find(|b| b.opcode == TpuOpCode::AllReduceSumF32);
+            assert!(ag.is_some_and(|b| b.attrs.replica_groups == vec![vec![0, 1, 2, 3]]));
+            assert!(ar.is_some_and(
+                |b| b.attrs.replica_groups == vec![vec![0], vec![1], vec![2], vec![3]]
+            ));
+        }
+
+        // 2. Real TorchTPU 0.3.0 zero-extent `prog_029.mlir` (`tensor<0xbf16>` constant return)
+        let torch_zero_b64 = "TUzvUg1TdGFibGVITE9fdjEuMjQuMAABGQUBBQkBAwsDBw8TFwMpEwcBCQcLDwsDCwsLCwsXAwcTEwcCPR8FDR0HAQUPAwEjAx0RHRMfAQUAACkDAQURAQMBBQRBBQFQAQEHBDEDAQUDUAEDBwQdAwMJBUIFBQMBBwQBAwEGAwEFAQAiAxUDC3+NFRkRDwsRYnVpbHRpbgB2aGxvAG1vZHVsZQBmdW5jX3YxAGNvbnN0YW50X3YxAHJldHVybl92MQB0dF9qaXRfc2NhbGVkX2RvdF9wcm9kdWN0X2Z1c2VkX2F0dGVudGlvbl9vdmVycmlkZWFibGVfYmFja3dhcmRfemVyb3MAc2NhbGVkX2RvdF9wcm9kdWN0X2Z1c2VkX2F0dGVudGlvbl9vdmVycmlkZWFibGVfYmFja3dhcmQvemVyb3MAbWFpbgAACBkHBQcBCwkLCQ0PAxE=";
+        let torch_bytes = decode_base64_bytes(torch_zero_b64).unwrap_or_default();
+        let torch_prog_res = CompiledProgram::compile("mlir", &torch_bytes, b"");
+        assert!(torch_prog_res.is_ok());
+        if let Ok(torch_prog) = torch_prog_res {
+            assert_eq!(
+                torch_prog.output_shapes.first().map(|s| s.dims.as_slice()),
+                Some(&[0_i64][..])
+            );
+        }
+
+        // 3. Textual `#stablehlo.replica_group_mesh_axes`, `broadcast`, and AST helper branches
+        assert_eq!(DimensionSize::Static(0).concrete_extent(), 0);
+        assert_eq!(DimensionSize::Bounded(0).concrete_extent(), 0);
+        assert_eq!(DimensionSize::Static(-1).concrete_extent(), 1);
+        assert_eq!(DimensionSize::Dynamic.concrete_extent(), 1);
+
+        let empty_groups: Vec<Vec<usize>> = Vec::new();
+        let empty_mesh = SdyMeshAttr::default();
+        assert_eq!(
+            expand_mesh_axes_to_replica_groups(&empty_mesh, &[]),
+            empty_groups
+        );
+        let dev_only_mesh = SdyMeshAttr {
+            name: String::from("m"),
+            axes: Vec::new(),
+            device_ids: vec![3, 2, 1, 0],
+        };
+        assert_eq!(
+            expand_mesh_axes_to_replica_groups(&dev_only_mesh, &[]),
+            vec![vec![3, 2, 1, 0]]
+        );
+        let mesh_2x2 = SdyMeshAttr {
+            name: String::from("m2"),
+            axes: vec![(String::from("x"), 2), (String::from("y"), 2)],
+            device_ids: vec![0, 1, 2, 3],
+        };
+        assert_eq!(
+            expand_mesh_axes_to_replica_groups(&mesh_2x2, &[String::from("missing")]),
+            empty_groups
+        );
+        assert_eq!(
+            expand_mesh_axes_to_replica_groups(&mesh_2x2, &[String::from("x"), String::from("x")]),
+            vec![vec![0, 2], vec![1, 3]]
+        );
+        assert!(parse_replica_group_mesh_axes_text("plain").is_none());
+        assert!(parse_replica_group_mesh_axes_text("replica_group_mesh_axes<no_at>").is_none());
+        assert!(parse_replica_group_mesh_axes_text("replica_group_mesh_axes<mesh = @>").is_none());
+        assert!(
+            parse_replica_group_mesh_axes_text("replica_group_mesh_axes<mesh = @m2, axes = [\"x>")
+                .is_some()
+        );
+
+        let mut meshes = BTreeMap::new();
+        assert_eq!(
+            MlirAttribute::String(String::from(
+                "#stablehlo.replica_group_mesh_axes<mesh = @m2, axes = [\"y\"]>"
+            ))
+            .to_replica_groups(&meshes),
+            empty_groups
+        );
+        meshes.insert(String::from("m2"), mesh_2x2);
+        assert_eq!(
+            MlirAttribute::String(String::from("plain")).to_replica_groups(&meshes),
+            empty_groups
+        );
+        assert_eq!(
+            MlirAttribute::Bool(true).to_replica_groups(&meshes),
+            empty_groups
+        );
+        assert_eq!(
+            MlirAttribute::DenseI64Array(Vec::new()).to_replica_groups(&meshes),
+            empty_groups
+        );
+        assert_eq!(
+            MlirAttribute::DenseI64Array(vec![0, 1]).to_replica_groups(&meshes),
+            vec![vec![0, 1]]
+        );
+        let de_empty = MlirAttribute::DenseElements(DenseElementsAttr {
+            values_f64: Vec::new(),
+            raw_bytes: None,
+            is_splat: false,
+            tensor_type: None,
+        });
+        assert_eq!(de_empty.to_replica_groups(&meshes), empty_groups);
+        let de_raw = MlirAttribute::DenseElements(DenseElementsAttr {
+            values_f64: Vec::new(),
+            raw_bytes: Some(
+                [0_i64, 1_i64]
+                    .iter()
+                    .flat_map(|v| v.to_le_bytes())
+                    .collect(),
+            ),
+            is_splat: false,
+            tensor_type: Some(RankedTensorType {
+                dims: vec![DimensionSize::Static(2)],
+                element_type: ElementType::S64,
+                encoding: None,
+                layout: None,
+            }),
+        });
+        assert_eq!(de_raw.to_replica_groups(&meshes), vec![vec![0, 1]]);
+
+        let textual_mlir = r#"
+module @mesh_axes_and_bcast {
+  sdy.mesh @mesh_0 = <["data"=2, "model"=2]>
+  func.func @main(%arg0: tensor<4xf32>) -> tensor<2x4xf32> {
+    %0 = "stablehlo.all_reduce"(%arg0) ({
+    ^bb0(%lhs: tensor<f32>, %rhs: tensor<f32>):
+      %sum = stablehlo.add %lhs, %rhs : tensor<f32>
+      stablehlo.return %sum : tensor<f32>
+    }) {replica_groups = #stablehlo.replica_group_mesh_axes<mesh = @mesh_0, axes = [#stablehlo.axis_ref<name = "model">]>} : (tensor<4xf32>) -> tensor<4xf32>
+    %1 = "stablehlo.broadcast"(%0) {broadcast_sizes = array<i64: 2>} : (tensor<4xf32>) -> tensor<2x4xf32>
+    return %1 : tensor<2x4xf32>
+  }
+}
+"#;
+        let parsed_txt = CompiledProgram::compile("mlir", textual_mlir.as_bytes(), b"");
+        assert!(parsed_txt.is_ok());
+        if let Ok(tp) = parsed_txt {
+            let bcast = tp
+                .instruction_bundles
+                .iter()
+                .find(|b| b.opcode == TpuOpCode::BroadcastInDim);
+            assert!(bcast.is_some_and(|b| b.attrs.broadcast_dims == vec![1]));
+        }
+
+        // 4. Direct V6Tables branches for 2D DenseElements replica_groups, fallback mesh, SdyAxisRef, broadcast, reduce_scatter, all_to_all
+        let mut dense_rg_bytes = Vec::new();
+        for v in [0_i64, 1, 2, 3] {
+            dense_rg_bytes.extend_from_slice(&v.to_le_bytes());
+        }
+        let rg_tables = V6Tables {
+            types: vec![
+                RawV6Type::Float("f32"),
+                RawV6Type::Int(64, 0),
+                RawV6Type::Tensor(vec![4], 0),
+                RawV6Type::Tensor(vec![2, 4], 0),
+                RawV6Type::Tensor(vec![2, 2], 1),
+            ],
+            attrs: vec![
+                RawV6Attr::SdyMeshAxis(String::from("x"), 2), // 0
+                RawV6Attr::SdyMeshAxis(String::from("y"), 2), // 1
+                RawV6Attr::SdyMesh(vec![0, 1]),               // 2
+                RawV6Attr::Str(String::from("other_mesh")),   // 3
+                RawV6Attr::SdyAxisRef(String::from("y")),     // 4
+                RawV6Attr::Array(vec![4]),                    // 5
+                RawV6Attr::ReplicaGroupMeshAxes {
+                    mesh_attr_idx: 99,
+                    axes_attr_idx: 5,
+                }, // 6: fallback unnamed mesh + SdyAxisRef
+                RawV6Attr::DenseElements(4, dense_rg_bytes),  // 7: 2x2 i64 replica_groups
+                RawV6Attr::Str(String::from("replica_groups")), // 8
+                RawV6Attr::Dict(vec![(8, 7)]),                // 9
+                RawV6Attr::Int(0),                            // 10
+                RawV6Attr::DenseArray(1, 2_i64.to_le_bytes().to_vec()), // 11: broadcast_sizes = [2]
+            ],
+            props: vec![
+                vec![2],                    // 0: unnamed sdy.mesh fallback
+                vec![10, (6 << 1) | 1, 10], // 1: reduce_scatter with shifted ReplicaGroupMeshAxes
+                vec![10, 10, 10, 10, 10],   // 2: all_to_all using dict_attr_idx 9
+                vec![11],                   // 3: stablehlo.broadcast
+            ],
+        };
+        let reduce_reg = V6Region {
+            is_isolated: false,
+            arg_types: vec![0, 0],
+            ops: vec![V6OpNode {
+                name: String::from("stablehlo.return"),
+                dict_attr_idx: None,
+                prop_idx: None,
+                result_types: Vec::new(),
+                operands: vec![1],
+                regions: Vec::new(),
+            }],
+        };
+        let extra_ops = vec![
+            V6OpNode {
+                name: String::from("stablehlo.reduce_scatter"),
+                dict_attr_idx: None,
+                prop_idx: Some(1),
+                result_types: vec![2],
+                operands: vec![0],
+                regions: vec![reduce_reg],
+            },
+            V6OpNode {
+                name: String::from("stablehlo.all_to_all"),
+                dict_attr_idx: Some(9),
+                prop_idx: Some(2),
+                result_types: vec![2],
+                operands: vec![0],
+                regions: Vec::new(),
+            },
+            V6OpNode {
+                name: String::from("stablehlo.broadcast"),
+                dict_attr_idx: None,
+                prop_idx: Some(3),
+                result_types: vec![3],
+                operands: vec![0],
+                regions: Vec::new(),
+            },
+        ];
+        let mut ssa_extra = vec![String::from("%arg0")];
+        let mut tmp_extra = 0_usize;
+        let mut out_extra = String::new();
+        emit_v6_ops(
+            &extra_ops,
+            &rg_tables,
+            &mut ssa_extra,
+            &mut tmp_extra,
+            2,
+            &mut out_extra,
+        );
+        assert!(out_extra.contains("replica_groups = dense<[[0, 1], [2, 3]]> : tensor<2x2xi64>"));
+        assert!(
+            out_extra
+                .contains("stablehlo.broadcast_in_dim %arg0, dims = [1] : () -> tensor<2x4xf32>")
+        );
+
+        // 5. Multi-result `sdy.manual_computation` (VJP returning distinct shard + weight-gradient types)
+        let mc_reg = V6Region {
+            is_isolated: true,
+            arg_types: vec![2, 3],
+            ops: vec![
+                V6OpNode {
+                    name: String::from("builtin.unrealized_conversion_cast"),
+                    dict_attr_idx: None,
+                    prop_idx: None,
+                    result_types: vec![2],
+                    operands: vec![0],
+                    regions: Vec::new(),
+                },
+                V6OpNode {
+                    name: String::from("sdy.return"),
+                    dict_attr_idx: None,
+                    prop_idx: None,
+                    result_types: Vec::new(),
+                    operands: vec![2, 1],
+                    regions: Vec::new(),
+                },
+            ],
+        };
+        let mc_multi_op = V6OpNode {
+            name: String::from("sdy.manual_computation"),
+            dict_attr_idx: None,
+            prop_idx: None,
+            result_types: vec![2, 3],
+            operands: vec![0, 1],
+            regions: vec![mc_reg],
+        };
+        let mut ssa_mc = vec![String::from("%arg0"), String::from("%arg1")];
+        let mut tmp_mc = 0_usize;
+        let mut out_mc = String::new();
+        let consumer_op = V6OpNode {
+            name: String::from("stablehlo.negate"),
+            dict_attr_idx: None,
+            prop_idx: None,
+            result_types: vec![3],
+            operands: vec![2],
+            regions: vec![V6Region {
+                is_isolated: false,
+                arg_types: Vec::new(),
+                ops: vec![V6OpNode {
+                    name: String::from("stablehlo.add"),
+                    dict_attr_idx: None,
+                    prop_idx: None,
+                    result_types: vec![3],
+                    operands: vec![2, 99],
+                    regions: Vec::new(),
+                }],
+            }],
+        };
+        emit_v6_ops(
+            &[mc_multi_op, consumer_op],
+            &rg_tables,
+            &mut ssa_mc,
+            &mut tmp_mc,
+            2,
+            &mut out_mc,
+        );
+        assert!(out_mc.contains("%mc_out0_0 = stablehlo.custom_call @SPMDShardToFullShape"));
+        assert!(out_mc.contains("%mc_out0_1 = stablehlo.custom_call @SPMDShardToFullShape"));
+
+        // 6. FP8 VHLO type tags (`6`, `7`, `28`, `29`), `stablehlo.composite`, `DotDims` (< 5 props), and `extract_collective_replica_groups_attr` edges
+        for fp8_tag in [6_u64, 7, 28, 29] {
+            assert!(matches!(
+                decode_v6_type("vhlo", &uv(fp8_tag)),
+                RawV6Type::Float(_)
+            ));
+        }
+        let edge_rg_tables = V6Tables {
+            attrs: vec![
+                RawV6Attr::SdyMeshAxis(String::from("x"), 2), // 0
+                RawV6Attr::SdyMesh(vec![0, 99]),              // 1: valid + invalid axis idx
+                RawV6Attr::Str(String::from("other")),        // 2
+                RawV6Attr::AxisRef { name_attr_idx: 99 },     // 3: invalid name_attr_idx
+                RawV6Attr::SdyAxisRef(String::from("x")),     // 4: SdyAxisRef arm
+                RawV6Attr::Array(vec![3, 4, 99]), // 5: mixed AxisRef / SdyAxisRef / unknown
+                RawV6Attr::ReplicaGroupMeshAxes {
+                    mesh_attr_idx: 99,
+                    axes_attr_idx: 5,
+                }, // 6: empty mesh_name ("")
+                RawV6Attr::ReplicaGroupMeshAxes {
+                    mesh_attr_idx: 2,
+                    axes_attr_idx: 99,
+                }, // 7: non-Array axes_attr_idx + fallback unnamed SdyMesh
+                RawV6Attr::SdyAxisRef(String::from("missing")), // 8
+                RawV6Attr::Array(vec![8]),        // 9
+                RawV6Attr::ReplicaGroupMeshAxes {
+                    mesh_attr_idx: 99,
+                    axes_attr_idx: 9,
+                }, // 10: empty groups (`m_cnt == 0`)
+                RawV6Attr::DenseElements(99, Vec::new()), // 11: bad ty_idx
+                RawV6Attr::DenseElements(0, Vec::new()), // 12: 1D tensor (`dims.len() != 2`)
+                RawV6Attr::DenseElements(1, Vec::new()), // 13: 2D float tensor (non-Int)
+                RawV6Attr::DenseElements(2, Vec::new()), // 14: 2D `0x2` int tensor (`expected == 0`)
+                RawV6Attr::DenseElements(3, Vec::new()), // 15: 2D `2x2` int tensor with empty vals
+                RawV6Attr::Dict(vec![(2, 2)]), // 16: dict without "replica_groups" / "decomposition"
+                RawV6Attr::Str(String::from("decomposition")), // 17
+                RawV6Attr::Str(String::from("chlo.erf.impl")), // 18
+                RawV6Attr::Str(String::new()), // 19: empty string
+                RawV6Attr::Dict(vec![(17, 18)]), // 20: dict with valid "decomposition"
+                RawV6Attr::Dict(vec![(17, 19)]), // 21: dict with empty "decomposition"
+                RawV6Attr::Dict(vec![(17, 1)]), // 22: dict with non-string "decomposition"
+                RawV6Attr::DotDims(vec![0], vec![0], vec![1], vec![1]), // 23: DotDims
+            ],
+            types: vec![
+                RawV6Type::Tensor(vec![2], 4),    // 0: 1D int
+                RawV6Type::Tensor(vec![2, 2], 5), // 1: 2D float
+                RawV6Type::Tensor(vec![0, 2], 4), // 2: 0x2 int
+                RawV6Type::Tensor(vec![2, 2], 4), // 3: 2x2 int
+                RawV6Type::Int(64, 0),            // 4
+                RawV6Type::Float("f32"),          // 5
+            ],
+            props: vec![
+                vec![1],     // 0: unnamed SdyMesh (`len == 1`)
+                vec![1, 2],  // 1: named SdyMesh @other
+                vec![18],    // 2: composite prop `.impl`
+                vec![2],     // 3: composite prop fallback non-`.impl`
+                vec![19, 1], // 4: composite prop empty/non-str
+                vec![23],    // 5: short dot_general with DotDims
+            ],
+        };
+        assert!(
+            edge_rg_tables
+                .extract_collective_replica_groups_attr(&[6], Some(16))
+                .is_some()
+        );
+        assert!(
+            edge_rg_tables
+                .extract_collective_replica_groups_attr(&[7], None)
+                .is_some()
+        );
+        assert!(
+            edge_rg_tables
+                .extract_collective_replica_groups_attr(
+                    &[10, (11 << 1) | 1, 12, (13 << 1) | 1, 14, (15 << 1) | 1],
+                    None,
+                )
+                .is_none()
+        );
+        let no_mesh_tables = V6Tables {
+            attrs: edge_rg_tables.attrs.clone(),
+            types: Vec::new(),
+            props: vec![vec![2]],
+        };
+        assert!(
+            no_mesh_tables
+                .extract_collective_replica_groups_attr(&[6], None)
+                .is_none()
+        );
+
+        let comp_ops = vec![
+            V6OpNode {
+                name: String::from("stablehlo.composite"),
+                dict_attr_idx: None,
+                prop_idx: Some(2),
+                result_types: vec![1],
+                operands: vec![0],
+                regions: Vec::new(),
+            },
+            V6OpNode {
+                name: String::from("stablehlo.composite"),
+                dict_attr_idx: None,
+                prop_idx: Some(3),
+                result_types: vec![1, 1],
+                operands: vec![0],
+                regions: Vec::new(),
+            },
+            V6OpNode {
+                name: String::from("stablehlo.composite"),
+                dict_attr_idx: Some(20),
+                prop_idx: Some(4),
+                result_types: vec![1],
+                operands: vec![0],
+                regions: Vec::new(),
+            },
+            V6OpNode {
+                name: String::from("stablehlo.composite"),
+                dict_attr_idx: Some(21),
+                prop_idx: None,
+                result_types: vec![1],
+                operands: vec![0],
+                regions: Vec::new(),
+            },
+            V6OpNode {
+                name: String::from("stablehlo.composite"),
+                dict_attr_idx: Some(22),
+                prop_idx: None,
+                result_types: vec![1],
+                operands: vec![0],
+                regions: Vec::new(),
+            },
+            V6OpNode {
+                name: String::from("stablehlo.composite"),
+                dict_attr_idx: Some(16),
+                prop_idx: None,
+                result_types: vec![1],
+                operands: vec![0],
+                regions: Vec::new(),
+            },
+            V6OpNode {
+                name: String::from("stablehlo.dot_general"),
+                dict_attr_idx: None,
+                prop_idx: Some(5),
+                result_types: vec![1],
+                operands: vec![0, 0],
+                regions: Vec::new(),
+            },
+            V6OpNode {
+                name: String::from("stablehlo.broadcast"),
+                dict_attr_idx: None,
+                prop_idx: None,
+                result_types: vec![5],
+                operands: vec![0],
+                regions: Vec::new(),
+            },
+        ];
+        let mut comp_ssa = vec![String::from("%arg0")];
+        let mut comp_tmp = 0_usize;
+        let mut comp_out = String::new();
+        emit_v6_ops(
+            &comp_ops,
+            &edge_rg_tables,
+            &mut comp_ssa,
+            &mut comp_tmp,
+            2,
+            &mut comp_out,
+        );
+        assert!(comp_out.contains("func.call @chlo.erf.impl(%arg0)"));
+        assert!(comp_out.contains("func.call @other(%arg0)"));
+        assert!(comp_out.contains("func.call @helper(%arg0)"));
+        assert!(comp_out.contains("lhs_batching_dimensions = [0]"));
     }
 }

@@ -1,4 +1,4 @@
-//! PJRT XLA Transform, Callback, PhaseCompile, Triton, and `OpenXLA` FFI entrypoints (`0.0.53.1`).
+//! PJRT XLA Transform, Callback, PhaseCompile, Triton, and `OpenXLA` FFI entrypoints (`0.0.54`).
 
 use super::args::*;
 use super::memory::build_layout_handles_for_shapes;
@@ -670,7 +670,7 @@ fn build_relocatable_from_program(program: &CompiledProgram) -> *mut PJRT_Reloca
     let output_layouts = build_layout_handles_for_shapes(&program.output_shapes);
     let aliases = vec![-1_i64; param_types.len()];
     let mod_name = program.name.as_bytes().to_vec();
-    let build_id = format!("libtpu-0.0.53.1-{}", program.fingerprint).into_bytes();
+    let build_id = format!("libtpu-0.0.54-{}", program.fingerprint).into_bytes();
     let backend_cfg = format!("{{\"opcode\":\"{:?}\"}}", program.opcode).into_bytes();
     box_registered_handle(PJRT_Relocatable {
         name: mod_name,
@@ -691,7 +691,7 @@ fn build_relocatable_from_program(program: &CompiledProgram) -> *mut PJRT_Reloca
     })
 }
 
-/// Strongly-typed handler for [`PJRT_Relocatable_Destroy`] (`0.0.53.1`).
+/// Strongly-typed handler for [`PJRT_Relocatable_Destroy`] (`0.0.54`).
 ///
 /// # Arguments
 ///
@@ -1291,7 +1291,7 @@ pub unsafe extern "C" fn PJRT_Relocatable_ParameterOutputAliases(
     }
 }
 
-/// Strongly-typed handler for [`PJRT_PhaseCompile_CompileToRelocatable`] (`0.0.53.1`).
+/// Strongly-typed handler for [`PJRT_PhaseCompile_CompileToRelocatable`] (`0.0.54`).
 ///
 /// # Arguments
 ///
@@ -1367,7 +1367,7 @@ pub unsafe extern "C" fn PJRT_PhaseCompile_CompileToRelocatable(
     }
 }
 
-/// Strongly-typed handler for [`PJRT_PhaseCompile_DeserializeRelocatable`] (`0.0.53.1`).
+/// Strongly-typed handler for [`PJRT_PhaseCompile_DeserializeRelocatable`] (`0.0.54`).
 ///
 /// # Arguments
 ///
@@ -1423,7 +1423,7 @@ pub unsafe extern "C" fn PJRT_PhaseCompile_DeserializeRelocatable(
     }
 }
 
-/// Strongly-typed handler for [`PJRT_PhaseCompile_LinkRelocatables`] (`0.0.53.1`).
+/// Strongly-typed handler for [`PJRT_PhaseCompile_LinkRelocatables`] (`0.0.54`).
 ///
 /// # Arguments
 ///

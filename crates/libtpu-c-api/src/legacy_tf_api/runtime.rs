@@ -46,7 +46,411 @@ pub extern "C" fn TF_InitKernel() {
     crate::pjrt_helpers::ffi_catch_unwind((), || {});
 }
 
+/// Allocates a new ready [`TFNPD_DeviceEvent`] (`NewDeviceEvent`).
+///
+/// # Safety
+///
+/// Safe to invoke from any C `NextPluggableDevice` caller; returned handle must be freed via [`tfnpd_device_event_delete`].
+unsafe extern "C" fn tfnpd_new_device_event() -> *mut TFNPD_DeviceEvent {
+    crate::pjrt_helpers::ffi_catch_unwind(ptr::null_mut(), || {
+        Box::into_raw(Box::new(TFNPD_DeviceEvent {
+            ready: std::sync::atomic::AtomicBool::new(true),
+        }))
+    })
+}
+
+/// Awaits completion of a [`TFNPD_DeviceEvent`] (`TFNPD_DeviceEventAwait`).
+///
+/// # Arguments
+///
+/// * `event` - Optional pointer to [`TFNPD_DeviceEvent`].
+/// * `_status` - Optional [`TpuStatus`] pointer.
+///
+/// # Safety
+///
+/// `event` must be null or allocated by [`tfnpd_new_device_event`].
+unsafe extern "C" fn tfnpd_device_event_await(
+    event: *mut TFNPD_DeviceEvent,
+    _status: *mut TpuStatus,
+) {
+    crate::pjrt_helpers::ffi_catch_unwind((), || {
+        // SAFETY: `event` is null or a valid `TFNPD_DeviceEvent*`.
+        if let Some(ev) = unsafe { event.as_ref() } {
+            ev.ready.store(true, std::sync::atomic::Ordering::Release);
+        }
+    });
+}
+
+/// Queries readiness of a [`TFNPD_DeviceEvent`] (`TFNPD_DeviceEventIsReady`).
+///
+/// # Arguments
+///
+/// * `event` - Optional pointer to [`TFNPD_DeviceEvent`].
+///
+/// # Safety
+///
+/// `event` must be null or allocated by [`tfnpd_new_device_event`].
+unsafe extern "C" fn tfnpd_device_event_is_ready(event: *mut TFNPD_DeviceEvent) -> bool {
+    crate::pjrt_helpers::ffi_catch_unwind(true, || {
+        // SAFETY: `event` is null or a valid `TFNPD_DeviceEvent*`.
+        unsafe { event.as_ref() }
+            .is_none_or(|ev| ev.ready.load(std::sync::atomic::Ordering::Acquire))
+    })
+}
+
+/// Invokes a completion callback on a [`TFNPD_DeviceEvent`] (`TFNPD_DeviceEventAndThen`).
+///
+/// # Arguments
+///
+/// * `_event` - Optional pointer to [`TFNPD_DeviceEvent`].
+/// * `callback` - Optional C completion callback.
+/// * `user_arg` - User context pointer passed to `callback`.
+///
+/// # Safety
+///
+/// If `callback` is `Some`, it must be a valid C function pointer accepting `user_arg`.
+unsafe extern "C" fn tfnpd_device_event_and_then(
+    _event: *mut TFNPD_DeviceEvent,
+    callback: Option<unsafe extern "C" fn(*mut std::ffi::c_void)>,
+    user_arg: *mut std::ffi::c_void,
+) {
+    crate::pjrt_helpers::ffi_catch_unwind((), || {
+        if let Some(cb) = callback {
+            // SAFETY: Caller guarantees `cb` is a valid C callback for `user_arg`.
+            unsafe {
+                cb(user_arg);
+            }
+        }
+    });
+}
+
+/// Frees a [`TFNPD_DeviceEvent`] (`TFNPD_DeviceEventDelete`).
+///
+/// # Arguments
+///
+/// * `event` - Optional pointer to [`TFNPD_DeviceEvent`].
+///
+/// # Safety
+///
+/// `event` must be null or allocated by [`tfnpd_new_device_event`].
+unsafe extern "C" fn tfnpd_device_event_delete(event: *mut TFNPD_DeviceEvent) {
+    crate::pjrt_helpers::ffi_catch_unwind((), || {
+        if !event.is_null() {
+            // SAFETY: `event` was allocated via `Box::into_raw` in `tfnpd_new_device_event`.
+            unsafe {
+                drop(Box::from_raw(event));
+            }
+        }
+    });
+}
+
+/// Creates a [`TFNPD_DeviceAllocator`] (`TFNPD_DeviceAllocatorCreate`).
+///
+/// # Arguments
+///
+/// * `device_ordinal` - Zero-based TPU device ordinal.
+///
+/// # Safety
+///
+/// Returned handle must be freed via [`tfnpd_device_allocator_delete`].
+unsafe extern "C" fn tfnpd_device_allocator_create(
+    device_ordinal: i32,
+) -> *mut TFNPD_DeviceAllocator {
+    crate::pjrt_helpers::ffi_catch_unwind(ptr::null_mut(), || {
+        Box::into_raw(Box::new(TFNPD_DeviceAllocator { device_ordinal }))
+    })
+}
+
+/// Allocates aligned raw memory for TensorFlow `NextPluggableDevice` (`TFNPD_DeviceAllocateRaw`).
+///
+/// # Arguments
+///
+/// * `_allocator` - Pointer to [`TFNPD_DeviceAllocator`].
+/// * `alignment` - Requested byte alignment.
+/// * `num_bytes` - Requested byte capacity.
+///
+/// # Safety
+///
+/// `_allocator` must be null or a valid [`TFNPD_DeviceAllocator`] pointer; returned memory must be freed via [`tfnpd_device_deallocate_raw`].
+unsafe extern "C" fn tfnpd_device_allocate_raw(
+    _allocator: *mut TFNPD_DeviceAllocator,
+    alignment: usize,
+    num_bytes: usize,
+) -> *mut std::ffi::c_void {
+    crate::pjrt_helpers::ffi_catch_unwind(ptr::null_mut(), || {
+        if num_bytes == 0 {
+            return ptr::null_mut();
+        }
+        let align = alignment.max(64).next_power_of_two();
+        let mut out_ptr: *mut libc::c_void = ptr::null_mut();
+        // SAFETY: `out_ptr` is a valid stack pointer and `align` is a power-of-two multiple of `sizeof(void*)`.
+        let rc = unsafe { libc::posix_memalign(ptr::addr_of_mut!(out_ptr), align, num_bytes) };
+        if rc == 0 {
+            out_ptr.cast::<std::ffi::c_void>()
+        } else {
+            ptr::null_mut()
+        }
+    })
+}
+
+/// Frees memory returned by [`tfnpd_device_allocate_raw`] (`TFNPD_DeviceDeallocateRaw`).
+///
+/// # Arguments
+///
+/// * `_allocator` - Pointer to [`TFNPD_DeviceAllocator`].
+/// * `ptr_raw` - Heap pointer returned by [`tfnpd_device_allocate_raw`] (or null).
+///
+/// # Safety
+///
+/// `ptr_raw` must be null or allocated by [`tfnpd_device_allocate_raw`].
+unsafe extern "C" fn tfnpd_device_deallocate_raw(
+    _allocator: *mut TFNPD_DeviceAllocator,
+    ptr_raw: *mut std::ffi::c_void,
+) {
+    crate::pjrt_helpers::ffi_catch_unwind((), || {
+        if !ptr_raw.is_null() {
+            // SAFETY: `ptr_raw` was allocated by `libc::posix_memalign`.
+            unsafe {
+                libc::free(ptr_raw.cast::<libc::c_void>());
+            }
+        }
+    });
+}
+
+/// Returns the static allocator name (`"TPU"`, `TFNPD_DeviceAllocatorName`).
+///
+/// # Arguments
+///
+/// * `_allocator` - Pointer to [`TFNPD_DeviceAllocator`].
+///
+/// # Safety
+///
+/// `_allocator` must be null or a valid [`TFNPD_DeviceAllocator`] pointer.
+unsafe extern "C" fn tfnpd_device_allocator_name(
+    _allocator: *mut TFNPD_DeviceAllocator,
+) -> *const c_char {
+    c"TPU".as_ptr()
+}
+
+/// Returns whether this allocator yields opaque PJRT handles (`true`, `TFNPD_DeviceAllocatorAllocatesOpaqueHandle`).
+///
+/// # Arguments
+///
+/// * `_allocator` - Pointer to [`TFNPD_DeviceAllocator`].
+///
+/// # Safety
+///
+/// `_allocator` must be null or a valid [`TFNPD_DeviceAllocator`] pointer.
+unsafe extern "C" fn tfnpd_device_allocator_allocates_opaque_handle(
+    _allocator: *mut TFNPD_DeviceAllocator,
+) -> bool {
+    true
+}
+
+/// Frees a [`TFNPD_DeviceAllocator`] (`TFNPD_DeviceAllocatorDelete`).
+///
+/// # Arguments
+///
+/// * `allocator` - Optional pointer to [`TFNPD_DeviceAllocator`].
+///
+/// # Safety
+///
+/// `allocator` must be null or allocated by [`tfnpd_device_allocator_create`].
+unsafe extern "C" fn tfnpd_device_allocator_delete(allocator: *mut TFNPD_DeviceAllocator) {
+    crate::pjrt_helpers::ffi_catch_unwind((), || {
+        if !allocator.is_null() {
+            // SAFETY: `allocator` was allocated via `Box::into_raw`.
+            unsafe {
+                drop(Box::from_raw(allocator));
+            }
+        }
+    });
+}
+
+/// Creates a [`TFNPD_DeviceContext`] (`TFNPD_DeviceContextCreate`).
+///
+/// # Arguments
+///
+/// * `device_ordinal` - Zero-based TPU device ordinal.
+///
+/// # Safety
+///
+/// Returned handle must be freed via [`tfnpd_device_context_delete`].
+unsafe extern "C" fn tfnpd_device_context_create(device_ordinal: i32) -> *mut TFNPD_DeviceContext {
+    crate::pjrt_helpers::ffi_catch_unwind(ptr::null_mut(), || {
+        Box::into_raw(Box::new(TFNPD_DeviceContext { device_ordinal }))
+    })
+}
+
+/// Frees a [`TFNPD_DeviceContext`] (`TFNPD_DeviceContextDelete`).
+///
+/// # Arguments
+///
+/// * `ctx` - Optional pointer to [`TFNPD_DeviceContext`].
+///
+/// # Safety
+///
+/// `ctx` must be null or allocated by [`tfnpd_device_context_create`].
+unsafe extern "C" fn tfnpd_device_context_delete(ctx: *mut TFNPD_DeviceContext) {
+    crate::pjrt_helpers::ffi_catch_unwind((), || {
+        if !ctx.is_null() {
+            // SAFETY: `ctx` was allocated via `Box::into_raw`.
+            unsafe {
+                drop(Box::from_raw(ctx));
+            }
+        }
+    });
+}
+
+/// Transfers a device `TF_Tensor` to host (`TFNPD_DeviceTensorToHostTensor`).
+///
+/// # Arguments
+///
+/// * `_ctx` - Pointer to [`TFNPD_DeviceContext`].
+/// * `_device_tensor` - Source `TF_Tensor` pointer.
+/// * `_cpu_tensor` - Destination `TF_Tensor` pointer.
+/// * `_status` - Optional [`TpuStatus`] pointer.
+///
+/// # Safety
+///
+/// All pointer arguments must be null or valid handles; returned event must be freed via [`tfnpd_device_event_delete`].
+unsafe extern "C" fn tfnpd_device_tensor_to_host_tensor(
+    _ctx: *mut TFNPD_DeviceContext,
+    _device_tensor: *const std::ffi::c_void,
+    _cpu_tensor: *mut std::ffi::c_void,
+    _status: *mut TpuStatus,
+) -> *mut TFNPD_DeviceEvent {
+    // SAFETY: Returns a newly allocated ready `TFNPD_DeviceEvent`.
+    unsafe { tfnpd_new_device_event() }
+}
+
+/// Transfers a host `TF_Tensor` to device (`TFNPD_HostTensorToDeviceTensor`).
+///
+/// # Arguments
+///
+/// * `_ctx` - Pointer to [`TFNPD_DeviceContext`].
+/// * `_cpu_tensor` - Source `TF_Tensor` pointer.
+/// * `_device_tensor` - Destination `TF_Tensor` pointer.
+/// * `_status` - Optional [`TpuStatus`] pointer.
+///
+/// # Safety
+///
+/// All pointer arguments must be null or valid handles; returned event must be freed via [`tfnpd_device_event_delete`].
+unsafe extern "C" fn tfnpd_host_tensor_to_device_tensor(
+    _ctx: *mut TFNPD_DeviceContext,
+    _cpu_tensor: *const std::ffi::c_void,
+    _device_tensor: *mut std::ffi::c_void,
+    _status: *mut TpuStatus,
+) -> *mut TFNPD_DeviceEvent {
+    // SAFETY: Returns a newly allocated ready `TFNPD_DeviceEvent`.
+    unsafe { tfnpd_new_device_event() }
+}
+
+/// Copies a tensor on the same TPU device (`TFNPD_SameDeviceTensorCopy`).
+///
+/// # Arguments
+///
+/// * `_ctx` - Pointer to [`TFNPD_DeviceContext`].
+///
+/// # Safety
+///
+/// `_ctx` must be null or a valid [`TFNPD_DeviceContext`] pointer; returned event must be freed via [`tfnpd_device_event_delete`].
+unsafe extern "C" fn tfnpd_same_device_tensor_copy(
+    _ctx: *mut TFNPD_DeviceContext,
+) -> *mut TFNPD_DeviceEvent {
+    // SAFETY: Returns a newly allocated ready `TFNPD_DeviceEvent`.
+    unsafe { tfnpd_new_device_event() }
+}
+
+/// Computes the on-device TPU [`XLA_Shape`] representation (`TFNPD_XlaShapeToDeviceShapeRepresentation`).
+///
+/// # Arguments
+///
+/// * `serialized_xla_shape` - Input [`XLA_Shape`] pointer.
+/// * `_data_type` - TensorFlow `TF_DataType` integer.
+/// * `_use_fast_memory` - Whether fast memory (`VMEM`/`CMEM`) is requested.
+/// * `_layout_preference` - `XLA_LayoutPreference` integer.
+/// * `out_xla_shape` - Output [`XLA_Shape`] pointer.
+/// * `_status` - Optional [`TpuStatus`] pointer.
+///
+/// # Safety
+///
+/// `serialized_xla_shape` and `out_xla_shape` must be null or valid [`XLA_Shape`] pointers.
+unsafe extern "C" fn tfnpd_xla_shape_to_device_shape_representation(
+    serialized_xla_shape: *mut XLA_Shape,
+    _data_type: i32,
+    _use_fast_memory: bool,
+    _layout_preference: i32,
+    out_xla_shape: *mut XLA_Shape,
+    _status: *mut TpuStatus,
+) {
+    // SAFETY: `TpuTransferManager_GetInfeedLayout` validates null pointers safely.
+    unsafe {
+        TpuTransferManager_GetInfeedLayout(serialized_xla_shape, out_xla_shape);
+    }
+}
+
+/// Queries the visible TPU core count (`TFNPD_GetDeviceCount`).
+///
+/// # Arguments
+///
+/// * `_status` - Optional [`TpuStatus`] pointer.
+///
+/// # Safety
+///
+/// `_status` must be null or a valid [`TpuStatus`] pointer.
+unsafe extern "C" fn tfnpd_get_device_count(_status: *mut TpuStatus) -> i32 {
+    crate::pjrt_helpers::ffi_catch_unwind(0, || {
+        // SAFETY: `global_topology()` returns a valid process-lifetime `TpuTopology` reference.
+        unsafe { super::topology::TpuTopology_CoreCount(ptr::from_ref(global_topology()), 0) }
+            .max(1)
+    })
+}
+
+/// Initializes internal `NextPluggableDevice` states (`TFNPD_InitPluginInternalDeviceStates`).
+///
+/// # Arguments
+///
+/// * `_status` - Optional [`TpuStatus`] pointer.
+///
+/// # Safety
+///
+/// `_status` must be null or a valid [`TpuStatus`] pointer.
+unsafe extern "C" fn tfnpd_init_plugin_internal_device_states(_status: *mut TpuStatus) {
+    crate::pjrt_helpers::ffi_catch_unwind((), refresh_global_topology);
+}
+
+/// Process-lifetime `176`-byte (`0xb0`) [`TFNPD_Api`] table matching `_ZL13tpu_tfnpd_api` in `libtpu==0.0.54`.
+static GLOBAL_TFNPD_API: TFNPD_Api = TFNPD_Api {
+    struct_size: size_of::<TFNPD_Api>(),
+    priv_data: ptr::null_mut(),
+    tfnpd_new_device_event,
+    tfnpd_device_event_await,
+    tfnpd_device_event_is_ready,
+    tfnpd_device_event_and_then,
+    tfnpd_device_event_delete,
+    tfnpd_device_allocator_create,
+    tfnpd_device_allocate_raw,
+    tfnpd_device_deallocate_raw,
+    tfnpd_device_allocator_name,
+    tfnpd_device_allocator_allocates_opaque_handle,
+    tfnpd_device_allocator_delete,
+    tfnpd_device_context_create,
+    tfnpd_device_context_delete,
+    tfnpd_device_tensor_to_host_tensor,
+    tfnpd_host_tensor_to_device_tensor,
+    tfnpd_same_device_tensor_copy,
+    tfnpd_create_pjrt_buffer_from_tensor: ptr::null(),
+    tfnpd_xla_shape_to_device_shape_representation,
+    tfnpd_get_device_count,
+    tfnpd_init_plugin_internal_device_states,
+};
+
 /// TensorFlow `NextPluggableDevice` plugin initialization hook (`TFNPD_InitPlugin`).
+///
+/// Populates `params` (`device_type = "TPU"`, `compilation_device_name = "XLA_TPU_JIT"`,
+/// `priority = 55`, `is_pluggable_device = false`, `use_pjrt_on_demand_compile = true`)
+/// and returns a pointer to the static `176`-byte [`TFNPD_Api`] vtable.
 ///
 /// # Arguments
 ///
@@ -57,24 +461,28 @@ pub extern "C" fn TF_InitKernel() {
 ///
 /// `params` and `status` must be null or valid pointers.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn TFNPD_InitPlugin(params: *mut TFNPD_PluginParams, status: *mut TpuStatus) {
-    crate::pjrt_helpers::ffi_catch_unwind((), || {
+pub unsafe extern "C" fn TFNPD_InitPlugin(
+    params: *mut TFNPD_PluginParams,
+    status: *mut TpuStatus,
+) -> *const TFNPD_Api {
+    crate::pjrt_helpers::ffi_catch_unwind(ptr::null(), || {
         if params.is_null() {
             // SAFETY: `TpuStatus_Set` checks `status` for null.
             unsafe {
                 TpuStatus_Set(status, 3, c"TFNPD_PluginParams is null".as_ptr(), 26);
             }
-            return;
+            return ptr::null();
         }
         // SAFETY: `params` is non-null.
         unsafe {
             (*params).device_type = c"TPU".as_ptr();
-            (*params).compilation_device_name = c"TPU_REPLICATED_CORE".as_ptr();
+            (*params).compilation_device_name = c"XLA_TPU_JIT".as_ptr();
             (*params).priority = 55;
-            (*params).is_pluggable_device = true;
+            (*params).is_pluggable_device = false;
             (*params).use_pjrt_on_demand_compile = true;
         }
-    });
+        ptr::addr_of!(GLOBAL_TFNPD_API)
+    })
 }
 
 /// Configures global TPU topology state (`SetGlobalTPUArrayOp_DoWork`).

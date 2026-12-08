@@ -19,5 +19,8 @@ libtpu-core.workspace = true
 parking_lot.workspace = true
 smallvec.workspace = true
 
+[target.'cfg(unix)'.dependencies]
+libc.workspace = true
+
 [lints]
 workspace = true

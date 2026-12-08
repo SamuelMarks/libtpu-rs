@@ -75,4 +75,5 @@ message ProgramMemoryAllocator {
   optional .platforms_deepsea.jellyfish.xdb.MemoryUsage memory_usages = 1;
   optional .platforms_deepsea.jellyfish.xdb.MemorySizes alignments = 2;
   optional .platforms_deepsea.jellyfish.xdb.ProgramMemoryMetadata memory_metadata = 3;
+  optional .platforms_deepsea.jellyfish.xdb.MemorySizes ceilings = 4;
 }

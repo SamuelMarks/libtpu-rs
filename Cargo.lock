@@ -424,8 +424,9 @@ checksum = "65cd87c9a6d60536580b316ad985726104730a5151c99845f2490428ef91240a"
 
 [[package]]
 name = "libtpu-c-api"
-version = "0.0.53"
+version = "0.0.54"
 dependencies = [
+ "libc",
  "libtpu-core",
  "parking_lot",
  "smallvec",
@@ -433,7 +434,7 @@ dependencies = [
 
 [[package]]
 name = "libtpu-core"
-version = "0.0.53"
+version = "0.0.54"
 dependencies = [
  "bitflags",
  "blake3",
@@ -477,7 +478,7 @@ dependencies = [
 
 [[package]]
 name = "libtpu-proto-s0"
-version = "0.0.53"
+version = "0.0.54"
 dependencies = [
  "heck",
  "prost",
@@ -488,7 +489,7 @@ dependencies = [
 
 [[package]]
 name = "libtpu-proto-s1"
-version = "0.0.53"
+version = "0.0.54"
 dependencies = [
  "heck",
  "libtpu-proto-s0",
@@ -500,7 +501,7 @@ dependencies = [
 
 [[package]]
 name = "libtpu-proto-s2"
-version = "0.0.53"
+version = "0.0.54"
 dependencies = [
  "heck",
  "libtpu-proto-s0",
@@ -513,7 +514,7 @@ dependencies = [
 
 [[package]]
 name = "libtpu-proto-s3"
-version = "0.0.53"
+version = "0.0.54"
 dependencies = [
  "heck",
  "libtpu-proto-s0",
@@ -527,7 +528,7 @@ dependencies = [
 
 [[package]]
 name = "libtpu-proto-s4"
-version = "0.0.53"
+version = "0.0.54"
 dependencies = [
  "heck",
  "libtpu-proto-s0",
@@ -542,7 +543,7 @@ dependencies = [
 
 [[package]]
 name = "libtpu-proto-s5"
-version = "0.0.53"
+version = "0.0.54"
 dependencies = [
  "heck",
  "libtpu-proto-s0",
@@ -558,7 +559,7 @@ dependencies = [
 
 [[package]]
 name = "libtpu-py"
-version = "0.0.53"
+version = "0.0.54"
 dependencies = [
  "libtpu-core",
  "parking_lot",

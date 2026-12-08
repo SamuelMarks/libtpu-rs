@@ -64,5 +64,6 @@ message TpuMemoryReservationProto {
     int64 word_count = 3;
   }
   .tpu.TpuMemoryTypeOnCoreTypeProto memory_type_on_core_type = 1;
+  int32 memory_index = 3;
   repeated .tpu.TpuMemoryReservationProto.Block blocks = 2;
 }

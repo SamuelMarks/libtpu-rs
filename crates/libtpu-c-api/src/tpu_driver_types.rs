@@ -596,17 +596,114 @@ pub struct TFNPD_PluginParams {
     pub priv_data: *mut std::ffi::c_void,
     /// Output device type C string (`"TPU"`).
     pub device_type: *const c_char,
-    /// Output compilation device name C string (`"TPU_REPLICATED_CORE"`).
+    /// Output compilation device name C string (`"XLA_TPU_JIT"`).
     pub compilation_device_name: *const c_char,
     /// Output priority (`55`).
     pub priority: i32,
-    /// Output pluggable device flag (`true`).
+    /// Output pluggable device flag (`false` for TPU graph-rewrite path in `0.0.54`).
     pub is_pluggable_device: bool,
-    /// Output on-demand compile flag (`true`).
+    /// Output on-demand PJRT compile flag (`true`).
     pub use_pjrt_on_demand_compile: bool,
     /// Explicit 2-byte padding.
     pub pad: u16,
 }
+
+/// Handle backing `TFNPD_DeviceEvent` in TensorFlow's `NextPluggableDevice` C API.
+#[repr(C)]
+#[derive(Debug)]
+pub struct TFNPD_DeviceEvent {
+    /// Whether this asynchronous device event has completed (`true`).
+    pub ready: std::sync::atomic::AtomicBool,
+}
+
+/// Handle backing `TFNPD_DeviceAllocator` in TensorFlow's `NextPluggableDevice` C API.
+#[repr(C)]
+#[derive(Debug)]
+pub struct TFNPD_DeviceAllocator {
+    /// Zero-based TPU device ordinal managed by this allocator.
+    pub device_ordinal: i32,
+}
+
+/// Handle backing `TFNPD_DeviceContext` in TensorFlow's `NextPluggableDevice` C API.
+#[repr(C)]
+#[derive(Debug)]
+pub struct TFNPD_DeviceContext {
+    /// Zero-based TPU device ordinal bound to this execution context.
+    pub device_ordinal: i32,
+}
+
+/// `176`-byte (`0xb0`) `TFNPD_Api` vtable returned by `TFNPD_InitPlugin` in `libtpu==0.0.54`.
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct TFNPD_Api {
+    /// Size of this vtable structure (`176` bytes).
+    pub struct_size: usize,
+    /// Private extension pointer (`NULL`).
+    pub priv_data: *mut std::ffi::c_void,
+    /// Slot `0x10`: Creates a ready [`TFNPD_DeviceEvent`].
+    pub tfnpd_new_device_event: unsafe extern "C" fn() -> *mut TFNPD_DeviceEvent,
+    /// Slot `0x18`: Blocks until `event` completes (`TFNPD_DeviceEventAwait`).
+    pub tfnpd_device_event_await: unsafe extern "C" fn(*mut TFNPD_DeviceEvent, *mut TpuStatus),
+    /// Slot `0x20`: Returns `true` when `event` has completed (`TFNPD_DeviceEventIsReady`).
+    pub tfnpd_device_event_is_ready: unsafe extern "C" fn(*mut TFNPD_DeviceEvent) -> bool,
+    /// Slot `0x28`: Schedules a completion callback on `event` (`TFNPD_DeviceEventAndThen`).
+    pub tfnpd_device_event_and_then: unsafe extern "C" fn(
+        *mut TFNPD_DeviceEvent,
+        Option<unsafe extern "C" fn(*mut std::ffi::c_void)>,
+        *mut std::ffi::c_void,
+    ),
+    /// Slot `0x30`: Frees a [`TFNPD_DeviceEvent`] (`TFNPD_DeviceEventDelete`).
+    pub tfnpd_device_event_delete: unsafe extern "C" fn(*mut TFNPD_DeviceEvent),
+    /// Slot `0x38`: Creates a [`TFNPD_DeviceAllocator`] for `device_ordinal`.
+    pub tfnpd_device_allocator_create: unsafe extern "C" fn(i32) -> *mut TFNPD_DeviceAllocator,
+    /// Slot `0x40`: Allocates `num_bytes` with `alignment` (`TFNPD_DeviceAllocateRaw`).
+    pub tfnpd_device_allocate_raw:
+        unsafe extern "C" fn(*mut TFNPD_DeviceAllocator, usize, usize) -> *mut std::ffi::c_void,
+    /// Slot `0x48`: Frees memory returned by `tfnpd_device_allocate_raw` (`TFNPD_DeviceDeallocateRaw`).
+    pub tfnpd_device_deallocate_raw:
+        unsafe extern "C" fn(*mut TFNPD_DeviceAllocator, *mut std::ffi::c_void),
+    /// Slot `0x50`: Returns static allocator name (`"TPU"`, `TFNPD_DeviceAllocatorName`).
+    pub tfnpd_device_allocator_name:
+        unsafe extern "C" fn(*mut TFNPD_DeviceAllocator) -> *const c_char,
+    /// Slot `0x58`: Returns whether allocator yields opaque PJRT handles (`true`).
+    pub tfnpd_device_allocator_allocates_opaque_handle:
+        unsafe extern "C" fn(*mut TFNPD_DeviceAllocator) -> bool,
+    /// Slot `0x60`: Frees a [`TFNPD_DeviceAllocator`] (`TFNPD_DeviceAllocatorDelete`).
+    pub tfnpd_device_allocator_delete: unsafe extern "C" fn(*mut TFNPD_DeviceAllocator),
+    /// Slot `0x68`: Creates a [`TFNPD_DeviceContext`] for `device_ordinal`.
+    pub tfnpd_device_context_create: unsafe extern "C" fn(i32) -> *mut TFNPD_DeviceContext,
+    /// Slot `0x70`: Frees a [`TFNPD_DeviceContext`] (`TFNPD_DeviceContextDelete`).
+    pub tfnpd_device_context_delete: unsafe extern "C" fn(*mut TFNPD_DeviceContext),
+    /// Slot `0x78`: Transfers a device `TF_Tensor` to host (`TFNPD_DeviceTensorToHostTensor`).
+    pub tfnpd_device_tensor_to_host_tensor: unsafe extern "C" fn(
+        *mut TFNPD_DeviceContext,
+        *const std::ffi::c_void,
+        *mut std::ffi::c_void,
+        *mut TpuStatus,
+    ) -> *mut TFNPD_DeviceEvent,
+    /// Slot `0x80`: Transfers a host `TF_Tensor` to device (`TFNPD_HostTensorToDeviceTensor`).
+    pub tfnpd_host_tensor_to_device_tensor: unsafe extern "C" fn(
+        *mut TFNPD_DeviceContext,
+        *const std::ffi::c_void,
+        *mut std::ffi::c_void,
+        *mut TpuStatus,
+    ) -> *mut TFNPD_DeviceEvent,
+    /// Slot `0x88`: Copies a tensor on the same TPU device (`TFNPD_SameDeviceTensorCopy`).
+    pub tfnpd_same_device_tensor_copy:
+        unsafe extern "C" fn(*mut TFNPD_DeviceContext) -> *mut TFNPD_DeviceEvent,
+    /// Slot `0x90`: Optional `TF_Tensor` -> `PJRT_Buffer` bridge (`NULL` in `0.0.54`).
+    pub tfnpd_create_pjrt_buffer_from_tensor: *const std::ffi::c_void,
+    /// Slot `0x98`: Computes on-device TPU tiled [`XLA_Shape`] (`TFNPD_XlaShapeToDeviceShapeRepresentation`).
+    pub tfnpd_xla_shape_to_device_shape_representation:
+        unsafe extern "C" fn(*mut XLA_Shape, i32, bool, i32, *mut XLA_Shape, *mut TpuStatus),
+    /// Slot `0xa0`: Returns visible TPU core count (`TFNPD_GetDeviceCount`).
+    pub tfnpd_get_device_count: unsafe extern "C" fn(*mut TpuStatus) -> i32,
+    /// Slot `0xa8`: Initializes internal per-device plugin states (`TFNPD_InitPluginInternalDeviceStates`).
+    pub tfnpd_init_plugin_internal_device_states: unsafe extern "C" fn(*mut TpuStatus),
+}
+
+// SAFETY: `TFNPD_Api` contains only static `'static` C function pointers and null extension pointers.
+unsafe impl Sync for TFNPD_Api {}
 
 /// Parameter structure for `TfTpu_GetTpuPartitionedCallParams` (`24` bytes).
 #[repr(C)]
@@ -905,6 +1002,10 @@ const _: () = assert!(std::mem::offset_of!(TFNPD_PluginParams, device_type) == 0
 const _: () = assert!(std::mem::offset_of!(TFNPD_PluginParams, priority) == 0x20);
 const _: () = assert!(std::mem::offset_of!(TFNPD_PluginParams, is_pluggable_device) == 0x24);
 const _: () = assert!(std::mem::offset_of!(TFNPD_PluginParams, use_pjrt_on_demand_compile) == 0x25);
+const _: () = assert!(size_of::<TFNPD_Api>() == 176);
+const _: () = assert!(std::mem::offset_of!(TFNPD_Api, tfnpd_get_device_count) == 0xa0);
+const _: () =
+    assert!(std::mem::offset_of!(TFNPD_Api, tfnpd_init_plugin_internal_device_states) == 0xa8);
 const _: () = assert!(size_of::<TpuPartitionedCall_Params>() == 24);
 const _: () = assert!(size_of::<XLA_Shape>() == 96);
 const _: () = assert!(std::mem::offset_of!(XLA_Shape, minor_to_major) == 0x10);

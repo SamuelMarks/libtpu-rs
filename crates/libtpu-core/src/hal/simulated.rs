@@ -202,7 +202,7 @@ impl SimulatedTpuHal {
         let topology = TopologySpec {
             platform_name: String::from("tpu"),
             platform_version: format!(
-                "PJRT C API\nlibtpu-rs {} ({generation})\nBuilt on Dec 05 2026 00:00:00 (1796428800) cl/700000053",
+                "PJRT C API\nlibtpu-rs {} ({generation})\nBuilt on Dec 09 2026 00:00:00 (1796774400) cl/700000054",
                 crate::LIBTPU_PYPI_VERSION
             ),
             generation,

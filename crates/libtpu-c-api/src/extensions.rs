@@ -1,4 +1,4 @@
-//! `#[repr(C)]` PJRT extension structures for `libtpu==0.0.53.1` (`PJRT_Api` `v0.117`).
+//! `#[repr(C)]` PJRT extension structures for `libtpu==0.0.54` (`PJRT_Api` `v0.119`).
 //!
 //! Defines all 18 TPU extensions linked from `PJRT_Api.extension_start` matching the exact byte sizes,
 //! type discriminants (`PJRT_Extension_Type`), and named function pointer fields lifted from `libtpu.so`:

@@ -7,7 +7,7 @@ import importlib.machinery
 import importlib.util
 import sys
 import types
-from collections.abc import Callable, Sequence
+from collections.abc import Sequence
 from pathlib import Path
 from typing import TYPE_CHECKING, ClassVar, Protocol, Union, cast, runtime_checkable
 
@@ -33,8 +33,19 @@ else:
 class SupportsDLPack(Protocol):
     """Protocol for DLPack v1.0 tensor producers implementing `__dlpack__`."""
 
-    __dlpack__: Callable[..., PyCapsule]
-    __dlpack_device__: Callable[[], tuple[int, int]]
+    def __dlpack__(self) -> PyCapsule:
+        """Exports this tensor as a `"dltensor"` `PyCapsule`.
+
+        Returns:
+            `"dltensor"` `PyCapsule` wrapping a `DLManagedTensor`.
+        """
+
+    def __dlpack_device__(self) -> tuple[int, int]:
+        """Returns the DLPack `(device_type, device_id)` tuple.
+
+        Returns:
+            Tuple `(device_type, device_id)`.
+        """
 
 
 class SupportsArrayInterface(Protocol):

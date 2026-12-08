@@ -272,6 +272,38 @@ impl From<serde_json::Error> for SerdeJsonErrorWrapper {
     }
 }
 
+/// Boxed diagnostic payload for [`LibTpuError::ExternalPjrtProxyLoadFailed`] keeping
+/// `size_of::<LibTpuError>() <= 96` under `variant_size_differences = "deny"`.
+#[derive(Debug, Clone, PartialEq, Eq, Display)]
+#[display(
+    "External PJRT proxy load failed for '{library_path}' (symbol '{symbol_name}'): {reason}"
+)]
+pub struct ExternalPjrtProxyLoadDetail {
+    /// Filesystem path taken from `PJRT_TPU_LIBRARY_PATH`.
+    pub library_path: String,
+    /// Dynamic symbol queried during `dlopen` / `dlsym` resolution (e.g., `"GetPjrtApi"`).
+    pub symbol_name: &'static str,
+    /// Failure diagnostic (missing library, missing symbol, null return, or self-loop guard).
+    pub reason: String,
+}
+
+/// Boxed diagnostic payload for [`LibTpuError::AbiVersionMismatch`] keeping
+/// `size_of::<LibTpuError>() <= 96` under `variant_size_differences = "deny"`.
+#[derive(Debug, Clone, PartialEq, Eq, Display)]
+#[display(
+    "ABI version mismatch in {component}: expected {expected_version}, observed {observed_version} ({reason})"
+)]
+pub struct AbiVersionMismatchDetail {
+    /// ABI subsystem name (e.g., `"PJRT_Api"`, `"TpuRuntimeAbiVersion"`, `"TpuExecutableAbiVersion"`).
+    pub component: &'static str,
+    /// Expected version identifier (e.g., `"0.119"`, `"0.0.54"`).
+    pub expected_version: String,
+    /// Observed version identifier supplied by caller or serialized artifact.
+    pub observed_version: String,
+    /// Detailed compatibility failure explanation.
+    pub reason: String,
+}
+
 /// Structured diagnostic payload attached to a [`LibTpuError`] for `PJRT_Error_ForEachPayload`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ErrorPayload {
@@ -1669,6 +1701,48 @@ pub enum LibTpuError {
         /// Autotuner failure diagnostic.
         reason: String,
     },
+
+    /// `PJRT_TPU_LIBRARY_PATH` external PJRT plugin `dlopen` / `dlsym` or self-recursion failure (`ExternalPjrtProxyLoadFailed`).
+    #[display("{_0}")]
+    #[from(ignore)]
+    ExternalPjrtProxyLoadFailed(#[error(not(source))] Box<ExternalPjrtProxyLoadDetail>),
+
+    /// `PJRT_Api` (`v0.119`) or `0.0.54` `TpuRuntimeAbiVersion` / `TpuExecutableAbiVersion` compatibility failure (`AbiVersionMismatch`).
+    #[display("{_0}")]
+    #[from(ignore)]
+    AbiVersionMismatch(#[error(not(source))] Box<AbiVersionMismatchDetail>),
+
+    /// Malformed `MegascaleErrorDigestEvent` protobuf payload during `0.0.54` `libtpu.sdk.debug` callback dispatch (`MegascaleDigestDecodeError`).
+    #[display("MegaScale error digest decode failed for callback {callback_id}: {reason}")]
+    #[from(ignore)]
+    MegascaleDigestDecodeError {
+        /// Registered `LibtpuSdk` debug callback identifier.
+        callback_id: i64,
+        /// Protobuf wire or field validation failure reason.
+        reason: String,
+    },
+
+    /// `0.0.54` `stepwatch.proto` / `stepwatch_config.textproto` configuration or threshold validation failure (`StepwatchConfigError`).
+    #[display("Stepwatch configuration error on field '{field}': {reason}")]
+    #[from(ignore)]
+    StepwatchConfigError {
+        /// Name of the invalid `Stepwatch` configuration field.
+        field: &'static str,
+        /// Configuration parse or range failure diagnostic.
+        reason: String,
+    },
+
+    /// Cross-framework FFI or lowering boundary failure for `JAX`, `TensorFlow`, or `PyTorch` (`TorchTPU`) (`FrameworkInteropError`).
+    #[display("Framework interop error in {framework} during {operation}: {reason}")]
+    #[from(ignore)]
+    FrameworkInteropError {
+        /// Target ML framework identifier (`"jax"`, `"tensorflow"`, `"torchtpu"`).
+        framework: &'static str,
+        /// Framework bridge operation name (e.g., `"TFNPD_InitPlugin"`, `"torch.compile"`, `"dlpack"`).
+        operation: &'static str,
+        /// Detailed interoperability diagnostic.
+        reason: String,
+    },
 }
 
 /// Compile-time size guard ensuring `LibTpuError` remains compact (`<= 96` bytes) under
@@ -1804,10 +1878,13 @@ impl LibTpuError {
             | Self::InvalidMlirBytecodeGrouping { .. }
             | Self::VliwIsaCodecError { .. }
             | Self::SparseCoreCodecError { .. }
-            | Self::SimdKernelShapeMismatch { .. } => PjrtErrorCode::InvalidArgument,
-            Self::UnsupportedApiVersion { .. } | Self::UnimplementedOperation { .. } => {
-                PjrtErrorCode::Unimplemented
-            }
+            | Self::SimdKernelShapeMismatch { .. }
+            | Self::MegascaleDigestDecodeError { .. }
+            | Self::StepwatchConfigError { .. }
+            | Self::FrameworkInteropError { .. } => PjrtErrorCode::InvalidArgument,
+            Self::UnsupportedApiVersion { .. }
+            | Self::UnimplementedOperation { .. }
+            | Self::AbiVersionMismatch(_) => PjrtErrorCode::Unimplemented,
             Self::DeviceNotFound { .. }
             | Self::ChipNotFound { .. }
             | Self::HostNotFound { .. }
@@ -1886,6 +1963,7 @@ impl LibTpuError {
             | Self::IciRoutingError { .. }
             | Self::HibSequencerHandshakeFailed { .. }
             | Self::IciOpticalLinkError { .. }
+            | Self::ExternalPjrtProxyLoadFailed(_)
             | Self::IoError { .. }
             | Self::IoFailed(_) => PjrtErrorCode::Unavailable,
         }
@@ -1952,6 +2030,7 @@ impl LibTpuError {
             Self::MegascaleRuntimeFault { error_type, .. } => *error_type,
             Self::CollectiveError { .. }
             | Self::DevicePoisoned { .. }
+            | Self::MegascaleDigestDecodeError { .. }
             | Self::IciRoutingError { .. } => 2,
             Self::HardwareFault { .. }
             | Self::EccUncorrectableFault { .. }
@@ -2319,6 +2398,54 @@ impl LibTpuError {
                         .into_bytes(),
                 ));
             }
+            Self::ExternalPjrtProxyLoadFailed(detail) => {
+                out.push(ErrorPayload::new(
+                    String::from("type.googleapis.com/xla.PjrtExternalProxyPayload"),
+                    format!(
+                        "library={},symbol={},reason={}",
+                        detail.library_path, detail.symbol_name, detail.reason
+                    )
+                    .into_bytes(),
+                ));
+            }
+            Self::AbiVersionMismatch(detail) => {
+                out.push(ErrorPayload::new(
+                    String::from("type.googleapis.com/xla.PjrtAbiVersionPayload"),
+                    format!(
+                        "component={},expected={},observed={},reason={}",
+                        detail.component,
+                        detail.expected_version,
+                        detail.observed_version,
+                        detail.reason
+                    )
+                    .into_bytes(),
+                ));
+            }
+            Self::MegascaleDigestDecodeError {
+                callback_id,
+                reason,
+            } => {
+                out.push(ErrorPayload::new(
+                    String::from("type.googleapis.com/libtpu.sdk.debug.MegascaleErrorDigestEvent"),
+                    format!("callback_id={callback_id},reason={reason}").into_bytes(),
+                ));
+            }
+            Self::StepwatchConfigError { field, reason } => {
+                out.push(ErrorPayload::new(
+                    String::from("type.googleapis.com/xla.tools.stepwatch.StepwatchConfig"),
+                    format!("field={field},reason={reason}").into_bytes(),
+                ));
+            }
+            Self::FrameworkInteropError {
+                framework,
+                operation,
+                reason,
+            } => {
+                out.push(ErrorPayload::new(
+                    String::from("type.googleapis.com/xla.FrameworkInteropPayload"),
+                    format!("framework={framework},op={operation},reason={reason}").into_bytes(),
+                ));
+            }
             _ => {}
         }
         out
@@ -2487,6 +2614,49 @@ impl LibTpuError {
             op_name,
             reason,
         }
+    }
+
+    /// Constructs a [`LibTpuError::ExternalPjrtProxyLoadFailed`] with a boxed payload.
+    ///
+    /// # Arguments
+    ///
+    /// * `library_path` - Path configured in `PJRT_TPU_LIBRARY_PATH`.
+    /// * `symbol_name` - Dynamic C symbol name being resolved.
+    /// * `reason` - Human-readable `dlopen` / `dlsym` or loop-guard failure reason.
+    #[must_use]
+    pub fn external_pjrt_proxy_load_failed(
+        library_path: String,
+        symbol_name: &'static str,
+        reason: String,
+    ) -> Self {
+        Self::ExternalPjrtProxyLoadFailed(Box::new(ExternalPjrtProxyLoadDetail {
+            library_path,
+            symbol_name,
+            reason,
+        }))
+    }
+
+    /// Constructs a [`LibTpuError::AbiVersionMismatch`] with a boxed payload.
+    ///
+    /// # Arguments
+    ///
+    /// * `component` - Static ABI subsystem identifier.
+    /// * `expected_version` - Expected version string.
+    /// * `observed_version` - Observed version string.
+    /// * `reason` - Compatibility diagnostic explanation.
+    #[must_use]
+    pub fn abi_version_mismatch(
+        component: &'static str,
+        expected_version: String,
+        observed_version: String,
+        reason: String,
+    ) -> Self {
+        Self::AbiVersionMismatch(Box::new(AbiVersionMismatchDetail {
+            component,
+            expected_version,
+            observed_version,
+            reason,
+        }))
     }
 
     /// Extracts the canonical gRPC `(status_code, grpc_message)` pair from this [`LibTpuError`].
@@ -3643,6 +3813,45 @@ mod tests {
                     reason: String::from("all candidates exceeded VMEM budget"),
                 },
                 PjrtErrorCode::Internal,
+            ),
+            (
+                LibTpuError::external_pjrt_proxy_load_failed(
+                    String::from("/opt/libtpu_ext.so"),
+                    "GetPjrtApi",
+                    String::from("recursive self-dlopen blocked"),
+                ),
+                PjrtErrorCode::Unavailable,
+            ),
+            (
+                LibTpuError::abi_version_mismatch(
+                    "PJRT_Api",
+                    String::from("0.119"),
+                    String::from("0.40"),
+                    String::from("strict minor version mismatch"),
+                ),
+                PjrtErrorCode::Unimplemented,
+            ),
+            (
+                LibTpuError::MegascaleDigestDecodeError {
+                    callback_id: 7,
+                    reason: String::from("truncated wire varint"),
+                },
+                PjrtErrorCode::InvalidArgument,
+            ),
+            (
+                LibTpuError::StepwatchConfigError {
+                    field: "stall_timeout_ms",
+                    reason: String::from("must be positive"),
+                },
+                PjrtErrorCode::InvalidArgument,
+            ),
+            (
+                LibTpuError::FrameworkInteropError {
+                    framework: "torchtpu",
+                    operation: "torch.compile",
+                    reason: String::from("invalid strided host buffer view"),
+                },
+                PjrtErrorCode::InvalidArgument,
             ),
         ];
 

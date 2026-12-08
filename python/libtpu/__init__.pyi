@@ -2,9 +2,10 @@
 
 import enum
 import types
-from collections.abc import Callable, Sequence
+from collections.abc import Sequence
 from pathlib import Path
-from typing import Protocol, TypeAlias, TypedDict, overload, runtime_checkable
+from re import Pattern
+from typing import Final, Protocol, TypeAlias, TypedDict, overload, runtime_checkable
 
 import numpy as np
 import numpy.typing as npt
@@ -23,6 +24,38 @@ from libtpu._interop import (
 )
 
 __version__: str
+_TCMALLOC_MAP_RE: Final[Pattern[str]]
+
+def _has_tcmalloc(
+    *,
+    maps_path: Path = ...,
+    platform: str | None = ...,
+) -> bool:
+    """Checks whether `libtcmalloc` is active in `LD_PRELOAD` or `/proc/self/maps`.
+
+    Args:
+        maps_path: Path to a Linux `/proc/self/maps`-formatted memory map file.
+        platform: Optional platform override (defaults to `sys.platform`).
+
+    Returns:
+        `True` if `libtcmalloc` is detected in `LD_PRELOAD` or `maps_path`, `False` otherwise.
+    """
+    ...
+
+def _suggest_tcmalloc_preload(
+    *,
+    maps_path: Path = ...,
+    platform: str | None = ...,
+    force_check: bool = ...,
+) -> None:
+    """Emits a `libtpu==0.0.54`-compatible `UserWarning` tip when TCMalloc is absent.
+
+    Args:
+        maps_path: Path to a Linux `/proc/self/maps`-formatted memory map file.
+        platform: Optional platform override (defaults to `sys.platform`).
+        force_check: When `True`, evaluates `/proc/self/maps` regardless of `LIBTPU_WARN_TCMALLOC`.
+    """
+    ...
 
 _NumericScalar: TypeAlias = (
     np.bool_
@@ -67,8 +100,21 @@ class ExecutableCostAnalysis(TypedDict, total=False):
 class SupportsDLPack(Protocol):
     """Protocol for DLPack v1.0 tensor producers implementing `__dlpack__`."""
 
-    __dlpack__: Callable[..., PyCapsule]
-    __dlpack_device__: Callable[[], tuple[int, int]]
+    def __dlpack__(self) -> PyCapsule:
+        """Exports this tensor as a `"dltensor"` `PyCapsule`.
+
+        Returns:
+            `"dltensor"` `PyCapsule` wrapping a `DLManagedTensor`.
+        """
+        ...
+
+    def __dlpack_device__(self) -> tuple[int, int]:
+        """Returns the DLPack `(device_type, device_id)` tuple.
+
+        Returns:
+            Tuple `(device_type, device_id)`.
+        """
+        ...
 
 class SupportsArrayInterface(Protocol):
     """Protocol for host array producers exposing `__array_interface__`."""
@@ -191,12 +237,21 @@ def get_library_path() -> str:
     """Returns the filesystem path to the compiled `libtpu` shared library."""
     ...
 
-def configure_library_path(for_jax: bool = False) -> str:
-    """Sets `TPU_LIBRARY_PATH` and `PJRT_NAMES_AND_LIBRARY_PATHS` in `os.environ`.
+def configure_library_path(
+    for_jax: bool = False,
+    *,
+    for_torchtpu: bool = False,
+    for_tensorflow: bool = False,
+) -> str:
+    """Sets `TPU_LIBRARY_PATH` and framework-specific PJRT plugin variables in `os.environ`.
 
     Args:
         for_jax: When `True`, negotiates `LIBTPU_PJRT_API_MINOR_VERSION` against
             legacy `jaxlib` (`<= 0.4`) if not already configured.
+        for_torchtpu: When `True`, prepares `TPU_LIBRARY_PATH` prior to
+            `import torch; import torch_tpu`.
+        for_tensorflow: When `True`, configures `TPU_LIBRARY_PATH` and
+            `TF_NEXT_PLUGGABLE_DEVICE_LIBRARY_PATH`.
 
     Returns:
         The active `TPU_LIBRARY_PATH` value.

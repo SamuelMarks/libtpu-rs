@@ -577,6 +577,8 @@ pub struct LinuxDeviceHal {
     pub scratch_staging: parking_lot::Mutex<Option<PinnedDmaBuffer>>,
     /// Per-device resident `IMEM`/`CMEM`/`SparseCore` bitstream tracking avoiding redundant re-uploads.
     resident_programs: parking_lot::Mutex<BTreeMap<DeviceId, ResidentImemProgramState>>,
+    /// Reentrant hardware command-ring, staging-pool, and BAR2 table serialization lock for multi-threaded PJRT hosts (`TorchTPU`).
+    dispatch_lock: parking_lot::ReentrantMutex<()>,
     /// Asynchronous MSI-X `eventfd` & `SyncFlag` completion reactor.
     pub completion_reactor: Arc<MsiXInterruptReactor>,
     /// Monotonic hardware command ring completion sequence generator.
@@ -830,7 +832,7 @@ impl LinuxDeviceHal {
         TopologySpec {
             platform_name: String::from("tpu"),
             platform_version: format!(
-                "PJRT C API\nlibtpu-rs {} ({generation})\nBuilt on Dec 05 2026 00:00:00 (1796428800) cl/700000053",
+                "PJRT C API\nlibtpu-rs {} ({generation})\nBuilt on Dec 09 2026 00:00:00 (1796774400) cl/700000054",
                 crate::LIBTPU_PYPI_VERSION
             ),
             generation,
@@ -966,6 +968,7 @@ impl LinuxDeviceHal {
             device_poisons: parking_lot::Mutex::new(poisons),
             scratch_staging: parking_lot::Mutex::new(None),
             resident_programs: parking_lot::Mutex::new(BTreeMap::new()),
+            dispatch_lock: parking_lot::ReentrantMutex::new(()),
             completion_reactor: Arc::new(MsiXInterruptReactor::new()),
             next_completion_seq: AtomicU32::new(1),
             os_eventfd_pair: None,
@@ -1152,7 +1155,7 @@ impl LinuxDeviceHal {
 
         let probed = self.probe_hardware_chip_identity()?;
         self.topology.platform_version = format!(
-            "PJRT C API\nlibtpu-rs {} ({}, sku=0x{:04x})\nBuilt on Dec 05 2026 00:00:00 (1796428800) cl/700000053",
+            "PJRT C API\nlibtpu-rs {} ({}, sku=0x{:04x})\nBuilt on Dec 09 2026 00:00:00 (1796774400) cl/700000054",
             crate::LIBTPU_PYPI_VERSION,
             probed.generation,
             probed.sku_code
@@ -4150,6 +4153,7 @@ impl TpuHal for LinuxDeviceHal {
         address: DeviceAddress,
         data: &[u8],
     ) -> LibTpuResult<()> {
+        let _dispatch_guard = self.dispatch_lock.lock();
         let (alloc_base, intra_off, _) = {
             let guard = self.buddy_allocators.lock();
             let alloc = guard.get(&device_id).ok_or(LibTpuError::DeviceNotFound {
@@ -4208,6 +4212,7 @@ impl TpuHal for LinuxDeviceHal {
         address: DeviceAddress,
         out: &mut [u8],
     ) -> LibTpuResult<()> {
+        let _dispatch_guard = self.dispatch_lock.lock();
         let (alloc_base, intra_off, _) = {
             let guard = self.buddy_allocators.lock();
             let alloc = guard.get(&device_id).ok_or(LibTpuError::DeviceNotFound {
@@ -4264,6 +4269,7 @@ impl TpuHal for LinuxDeviceHal {
         dst_addr: DeviceAddress,
         size: ByteSize,
     ) -> LibTpuResult<()> {
+        let _dispatch_guard = self.dispatch_lock.lock();
         let ((src_base, src_off), (dst_base, dst_off)) = {
             let guard = self.buddy_allocators.lock();
             let src_alloc = guard.get(&src_device).ok_or(LibTpuError::DeviceNotFound {
@@ -4348,6 +4354,7 @@ impl TpuHal for LinuxDeviceHal {
         inputs: &[DeviceAddress],
         outputs: &[DeviceAddress],
     ) -> LibTpuResult<()> {
+        let _dispatch_guard = self.dispatch_lock.lock();
         if outputs.is_empty() {
             return Err(LibTpuError::ExecutionFailed {
                 device_id: device_id.0,

@@ -268,34 +268,43 @@ pub struct PJRT_Compile_Args {
     pub executable: *mut PJRT_Executable,
 }
 
-/// Argument structure for `PJRT_Client_CreateViewOfDeviceBuffer` (`88` bytes).
+/// Argument structure for `PJRT_Client_CreateViewOfDeviceBuffer` (`120` bytes in `PJRT_Api` `v0.119`).
 #[repr(C)]
 #[derive(Debug, Clone, Copy)]
 pub struct PJRT_Client_CreateViewOfDeviceBuffer_Args {
-    /// Size of this struct (`88`).
+    /// Size of this struct (`120` in `v0.119`; legacy callers may pass `72`, `104`, or `112`).
     pub struct_size: usize,
     /// Extension pointer (`NULL`).
     pub extension_start: *mut PJRT_Extension_Base,
-    /// Client handle.
+    /// Client handle (`0x10`).
     pub client: *mut PJRT_Client,
-    /// Device buffer pointer.
+    /// Device buffer pointer (`0x18`).
     pub device_buffer_ptr: *const std::ffi::c_void,
-    /// Dimensions array pointer.
+    /// Dimensions array pointer (`0x20`).
     pub dims: *const i64,
-    /// Number of dimensions.
+    /// Number of dimensions (`0x28`).
     pub num_dims: usize,
-    /// Element type (`i32`).
+    /// Element type (`i32`, `0x30`).
     pub element_type: i32,
-    /// Explicit padding.
+    /// Explicit padding (`0x34`).
     pub pad: i32,
-    /// Memory layout pointer.
+    /// Memory layout pointer (`0x38`).
     pub layout: *const PJRT_Buffer_MemoryLayout,
-    /// Target `PJRT_Device*`.
+    /// Target `PJRT_Device*` (`0x40`, deprecated when `memory` is provided).
     pub device: *mut PJRT_Device,
-    /// Optional deletion callback.
-    pub on_delete_callback: Option<unsafe extern "C" fn(*mut std::ffi::c_void)>,
-    /// Output `PJRT_Buffer*`.
+    /// Optional deletion callback (`0x48`): `void (*)(void* device_buffer_ptr, void* user_arg)`.
+    pub on_delete_callback:
+        Option<unsafe extern "C" fn(*mut std::ffi::c_void, *mut std::ffi::c_void)>,
+    /// Optional user argument forwarded to `on_delete_callback` (`0x50`).
+    pub on_delete_callback_arg: *mut std::ffi::c_void,
+    /// Optional platform stream handle (`0x58`).
+    pub stream: isize,
+    /// Output `PJRT_Buffer*` (`0x60`).
     pub buffer: *mut PJRT_Buffer,
+    /// Optional target `PJRT_Memory*` (`0x68`).
+    pub memory: *mut PJRT_Memory,
+    /// Whether the created buffer view may be mutated (`0x70`, added in `PJRT_Api` `v0.119`).
+    pub is_mutable: bool,
 }
 
 /// Argument structure for `PJRT_Client_TopologyDescription` (`32` bytes).
@@ -547,7 +556,9 @@ impl PjrtArgsStruct for PJRT_Client_UpdateGlobalProcessInfo_Args {}
 impl PjrtArgsStruct for PJRT_Client_CreateAliasBuffer_Args {}
 impl PjrtArgsStruct for PJRT_Client_FulfillAliasBuffer_Args {}
 impl PjrtArgsStruct for PJRT_Client_CreateErrorBuffer_Args {}
-impl PjrtArgsStruct for PJRT_Client_Load_Args {}
+impl PjrtArgsStruct for PJRT_Client_Load_Args {
+    const LEGACY_MIN_STRUCT_SIZE: usize = 48;
+}
 
 const _: () = assert!(std::mem::offset_of!(PJRT_Client_Create_Args, create_options) == 0x10);
 const _: () = assert!(std::mem::offset_of!(PJRT_Client_Create_Args, num_options) == 0x18);
@@ -591,7 +602,13 @@ const _: () = assert!(size_of::<PJRT_Client_Compile_Args>() == 56);
 const _: () = assert!(size_of::<PJRT_Client_DefaultDeviceAssignment_Args>() == 48);
 const _: () = assert!(size_of::<PJRT_Client_BufferFromHostBuffer_Args>() == 120);
 const _: () = assert!(size_of::<PJRT_Compile_Args>() == 64);
-const _: () = assert!(size_of::<PJRT_Client_CreateViewOfDeviceBuffer_Args>() == 88);
+const _: () = assert!(size_of::<PJRT_Client_CreateViewOfDeviceBuffer_Args>() == 120);
+const _: () =
+    assert!(std::mem::offset_of!(PJRT_Client_CreateViewOfDeviceBuffer_Args, buffer) == 0x60);
+const _: () =
+    assert!(std::mem::offset_of!(PJRT_Client_CreateViewOfDeviceBuffer_Args, memory) == 0x68);
+const _: () =
+    assert!(std::mem::offset_of!(PJRT_Client_CreateViewOfDeviceBuffer_Args, is_mutable) == 0x70);
 const _: () = assert!(size_of::<PJRT_Client_TopologyDescription_Args>() == 32);
 const _: () = assert!(size_of::<PJRT_Client_CreateBuffersForAsyncHostToDevice_Args>() == 72);
 const _: () = assert!(size_of::<PJRT_Client_DmaMap_Args>() == 40);

@@ -83,7 +83,7 @@ OSS_REPO_PINS: tuple[OssRepoPin, ...] = (
     OssRepoPin(
         key="openxla_xla",
         repo="openxla/xla",
-        commit="814b4d72d1d4a9677aab9e2f7cfcc91253103b8f",
+        commit="3a5f9d0536db11ee28b20747c863ce7c93315b10",
         files=(
             "xla/pjrt/c/pjrt_c_api.h",
             "xla/pjrt/c/pjrt_c_api_phase_compile_extension.h",
@@ -104,7 +104,7 @@ OSS_REPO_PINS: tuple[OssRepoPin, ...] = (
     OssRepoPin(
         key="tensorflow_and_xprof",
         repo="tensorflow/tensorflow",
-        commit="v2.18.0",
+        commit="v2.22.0",
         files=(
             "tensorflow/core/protobuf/tpu/tpu_embedding_configuration.proto",
             "tensorflow/core/protobuf/tpu/optimization_parameters.proto",
@@ -112,17 +112,29 @@ OSS_REPO_PINS: tuple[OssRepoPin, ...] = (
             "tensorflow/core/protobuf/tpu/topology.proto",
             "tensorflow/compiler/tf2xla/tf2xla.proto",
             "third_party/xla/third_party/tsl/tsl/profiler/protobuf/xplane.proto",
-            "third_party/xla/third_party/tsl/tsl/distributed_runtime/coordination/coordination_service.proto",
+            "third_party/xla/xla/tsl/protobuf/coordination_service.proto",
         ),
     ),
     OssRepoPin(
         key="jax_mosaic",
         repo="jax-ml/jax",
-        commit="ebe9cca4ad4d14afb4b5110e6bd0d609849e3cf2",
+        commit="f89b64d60e936e8612f15d8d5dd0c0003d5007fb",
         files=(
-            "jaxlib/mosaic/dialect/tpu/tpu.td",
+            "jax/_src/pallas/mosaic/primitives.py",
+            "jax/_src/pallas/mosaic/lowering.py",
             "jax/_src/lib/__init__.py",
-            "jax/experimental/pallas/ops/tpu/random.py",
+            "jax/experimental/pallas/tpu.py",
+        ),
+    ),
+    OssRepoPin(
+        key="pytorch_torchtpu",
+        repo="google-pytorch/torch_tpu",
+        commit="73f2827068f83baa0f0e3b5b089eacdcda8d05f5",
+        files=(
+            "csrc/pjrt/pjrt_client.h",
+            "csrc/pjrt/pjrt_execute.h",
+            "csrc/pjrt/pjrt_state.h",
+            "csrc/pjrt/pjrt_transfer.h",
         ),
     ),
     OssRepoPin(
@@ -462,7 +474,7 @@ def validate_pjrt_header_against_golden(
     parsed = parse_pjrt_c_api_header(header_text)
     errors: list[str] = []
 
-    expected_minor = golden_layouts.get("pjrt_api_minor", 117)
+    expected_minor = golden_layouts.get("pjrt_api_minor", 119)
     if parsed["pjrt_api_minor"] != expected_minor:
         errors.append(
             f"PJRT_API_MINOR mismatch: header={parsed['pjrt_api_minor']} vs golden={expected_minor}"

@@ -645,6 +645,190 @@ pub struct BlockId(pub u32);
 #[display("region#{_0}")]
 pub struct RegionId(pub u32);
 
+/// Feature key identifier inside `current_tpu_runtime_abi.binarypb` (`TpuRuntimeAbiFeatureId`).
+#[repr(transparent)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Display, From, Into)]
+#[display("{_0:#x}")]
+pub struct TpuRuntimeAbiFeatureId(pub u32);
+
+/// Feature revision value inside `current_tpu_runtime_abi.binarypb` (`TpuRuntimeAbiFeatureVersion`).
+#[repr(transparent)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Display, From, Into)]
+#[display("{_0}")]
+pub struct TpuRuntimeAbiFeatureVersion(pub u32);
+
+/// Strongly-typed `OpenXLA` `PJRT_Api_Version` `(major, minor)` pair (`PjrtApiVersion`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Display)]
+#[display("{major}.{minor}")]
+pub struct PjrtApiVersion {
+    /// Major `PJRT_Api` version (`0` in `libtpu==0.0.54`).
+    pub major: u32,
+    /// Minor `PJRT_Api` version (`119` in `libtpu==0.0.54`).
+    pub minor: u32,
+}
+
+impl PjrtApiVersion {
+    /// Canonical `PJRT_Api` version exported by Google `libtpu==0.0.53.1` and `0.0.53.2` (`0.117`).
+    pub const V0_117: Self = Self {
+        major: 0,
+        minor: 117,
+    };
+
+    /// Canonical `PJRT_Api` version exported by Google `libtpu==0.0.54` (`0.119`).
+    pub const V0_119: Self = Self {
+        major: 0,
+        minor: 119,
+    };
+
+    /// Creates a new [`PjrtApiVersion`] from `(major, minor)` components.
+    ///
+    /// # Arguments
+    ///
+    /// * `major` - Major `PJRT_Api` version number.
+    /// * `minor` - Minor `PJRT_Api` version number.
+    #[must_use]
+    pub const fn new(major: u32, minor: u32) -> Self {
+        Self { major, minor }
+    }
+
+    /// Parses a `"<major>.<minor>"` string (e.g., `"0.119"`) into a [`PjrtApiVersion`].
+    ///
+    /// # Arguments
+    ///
+    /// * `text` - Dotted two-component `PJRT_Api` version string.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LibTpuError::InvalidArgument`] if `text` is not a valid `<u32>.<u32>` pair.
+    pub fn parse(text: &str) -> LibTpuResult<Self> {
+        let trimmed = text.trim();
+        let Some((maj_s, min_s)) = trimmed.split_once('.') else {
+            return Err(LibTpuError::InvalidArgument {
+                parameter: "pjrt_api_version",
+                reason: format!("expected '<major>.<minor>', got '{trimmed}'"),
+            });
+        };
+        let major = maj_s
+            .parse::<u32>()
+            .map_err(|_| LibTpuError::InvalidArgument {
+                parameter: "pjrt_api_version",
+                reason: format!("invalid PJRT major version in '{trimmed}'"),
+            })?;
+        let minor = min_s
+            .parse::<u32>()
+            .map_err(|_| LibTpuError::InvalidArgument {
+                parameter: "pjrt_api_version",
+                reason: format!("invalid PJRT minor version in '{trimmed}'"),
+            })?;
+        Ok(Self { major, minor })
+    }
+
+    /// Checks whether a plugin exporting `self` can service a host framework requesting `requested`.
+    ///
+    /// # Arguments
+    ///
+    /// * `requested` - Host framework `PJRT_Api` version (`v0.54..=self.minor` when `major == 0`).
+    #[must_use]
+    pub const fn is_compatible_with_host(self, requested: Self) -> bool {
+        self.major == requested.major && requested.minor >= 54 && requested.minor <= self.minor
+    }
+}
+
+/// Strongly-typed `libtpu` semantic release version (`major.minor.patch[.subpatch]`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct LibTpuReleaseVersion {
+    /// Major release component (`0`).
+    pub major: u16,
+    /// Minor release component (`0`).
+    pub minor: u16,
+    /// Patch release component (`54` for `0.0.54`).
+    pub patch: u16,
+    /// Optional 4th subpatch component (e.g., `Some(2)` for `0.0.53.2`, `None` for `0.0.54`).
+    pub subpatch: Option<u16>,
+}
+
+impl std::fmt::Display for LibTpuReleaseVersion {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        if let Some(sub) = self.subpatch {
+            write!(f, "{}.{}.{}.{sub}", self.major, self.minor, self.patch)
+        } else {
+            write!(f, "{}.{}.{}", self.major, self.minor, self.patch)
+        }
+    }
+}
+
+impl LibTpuReleaseVersion {
+    /// Official Google `libtpu==0.0.53.1` release constant.
+    pub const V0_0_53_1: Self = Self {
+        major: 0,
+        minor: 0,
+        patch: 53,
+        subpatch: Some(1),
+    };
+
+    /// Official Google `libtpu==0.0.53.2` release constant.
+    pub const V0_0_53_2: Self = Self {
+        major: 0,
+        minor: 0,
+        patch: 53,
+        subpatch: Some(2),
+    };
+
+    /// Official Google `libtpu==0.0.54` release constant.
+    pub const V0_0_54: Self = Self {
+        major: 0,
+        minor: 0,
+        patch: 54,
+        subpatch: None,
+    };
+
+    /// Parses a 3-part (`"0.0.54"`) or 4-part (`"0.0.53.2"`) release string.
+    ///
+    /// # Arguments
+    ///
+    /// * `text` - Dotted 3- or 4-part numeric version string.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LibTpuError::InvalidArgument`] if `text` does not contain 3 or 4 valid `u16` components.
+    pub fn parse(text: &str) -> LibTpuResult<Self> {
+        let trimmed = text.trim();
+        let mut parts = trimmed.split('.');
+        let parse_seg = |opt: Option<&str>| -> LibTpuResult<u16> {
+            let Some(seg) = opt else {
+                return Err(LibTpuError::InvalidArgument {
+                    parameter: "libtpu_version",
+                    reason: format!("expected 3 or 4 version segments, got '{trimmed}'"),
+                });
+            };
+            seg.parse::<u16>()
+                .map_err(|_| LibTpuError::InvalidArgument {
+                    parameter: "libtpu_version",
+                    reason: format!("invalid numeric segment '{seg}' in '{trimmed}'"),
+                })
+        };
+        let major = parse_seg(parts.next())?;
+        let minor = parse_seg(parts.next())?;
+        let patch = parse_seg(parts.next())?;
+        let subpatch = match parts.next() {
+            Some(fourth) => Some(parse_seg(Some(fourth))?),
+            None => None,
+        };
+        if parts.next().is_some() {
+            return Err(LibTpuError::InvalidArgument {
+                parameter: "libtpu_version",
+                reason: format!("too many version segments in '{trimmed}'"),
+            });
+        }
+        Ok(Self {
+            major,
+            minor,
+            patch,
+            subpatch,
+        })
+    }
+}
+
 #[cfg(test)]
 #[allow(clippy::cognitive_complexity, clippy::too_many_lines)]
 #[cfg_attr(coverage_nightly, coverage(off))]
@@ -977,5 +1161,51 @@ mod tests {
             Ok(MatmulAccIndex(1))
         );
         assert!(MatmulAccIndex(0).checked_sub(MatmulAccIndex(1)).is_err());
+
+        let feat_id = TpuRuntimeAbiFeatureId::from(0x10_u32);
+        let feat_ver = TpuRuntimeAbiFeatureVersion::from(131_077_u32);
+        assert_eq!(u32::from(feat_id), 0x10);
+        assert_eq!(u32::from(feat_ver), 131_077);
+        assert_eq!(feat_id.to_string(), "0x10");
+        assert_eq!(feat_ver.to_string(), "131077");
+        assert_ne!(format!("{feat_id:?}:{feat_ver:?}"), "");
+
+        let pjrt_v = PjrtApiVersion::new(0, 119);
+        assert_eq!(pjrt_v, PjrtApiVersion::V0_119);
+        assert_eq!(pjrt_v.to_string(), "0.119");
+        assert_eq!(PjrtApiVersion::parse(" 0.119 "), Ok(PjrtApiVersion::V0_119));
+        assert!(PjrtApiVersion::parse("119").is_err());
+        assert!(PjrtApiVersion::parse("x.119").is_err());
+        assert!(PjrtApiVersion::parse("0.y").is_err());
+        assert!(PjrtApiVersion::V0_119.is_compatible_with_host(PjrtApiVersion::V0_117));
+        assert!(PjrtApiVersion::V0_119.is_compatible_with_host(PjrtApiVersion::V0_119));
+        assert!(!PjrtApiVersion::V0_119.is_compatible_with_host(PjrtApiVersion::new(0, 53)));
+        assert!(!PjrtApiVersion::V0_119.is_compatible_with_host(PjrtApiVersion::new(0, 120)));
+        assert!(!PjrtApiVersion::V0_119.is_compatible_with_host(PjrtApiVersion::new(1, 119)));
+
+        assert_eq!(LibTpuReleaseVersion::V0_0_53_1.to_string(), "0.0.53.1");
+        assert_eq!(LibTpuReleaseVersion::V0_0_53_2.to_string(), "0.0.53.2");
+        assert_eq!(LibTpuReleaseVersion::V0_0_54.to_string(), "0.0.54");
+        assert!(LibTpuReleaseVersion::V0_0_54 > LibTpuReleaseVersion::V0_0_53_2);
+        assert_eq!(
+            LibTpuReleaseVersion::parse("0.0.53.2"),
+            Ok(LibTpuReleaseVersion::V0_0_53_2)
+        );
+        assert_eq!(
+            LibTpuReleaseVersion::parse("0.0.54"),
+            Ok(LibTpuReleaseVersion::V0_0_54)
+        );
+        assert!(LibTpuReleaseVersion::parse("0.0").is_err());
+        assert!(LibTpuReleaseVersion::parse("0.0.x").is_err());
+        assert!(LibTpuReleaseVersion::parse("0.0.53.x").is_err());
+        assert!(LibTpuReleaseVersion::parse("0.0.54.1.2").is_err());
+        assert_ne!(
+            format!(
+                "{:?}:{:?}",
+                PjrtApiVersion::V0_119,
+                LibTpuReleaseVersion::V0_0_54
+            ),
+            ""
+        );
     }
 }

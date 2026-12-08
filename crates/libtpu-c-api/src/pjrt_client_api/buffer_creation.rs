@@ -2,6 +2,156 @@
 
 use super::*;
 
+/// Returns `true` when `strides_slice` represents standard compact row-major layout for `dims_slice`
+/// with `elem_bytes` per element (treating extent-1 axes as stride-insensitive).
+///
+/// # Arguments
+///
+/// * `dims_slice` - Logical tensor dimension extents.
+/// * `strides_slice` - Per-dimension byte strides.
+/// * `elem_bytes` - Byte width of a single element (`>= 1`).
+fn is_compact_row_major_strides(
+    dims_slice: &[i64],
+    strides_slice: &[i64],
+    elem_bytes: usize,
+) -> bool {
+    let mut expected_stride = i64::try_from(elem_bytes).unwrap_or(1);
+    for (&dim, &stride) in dims_slice.iter().rev().zip(strides_slice.iter().rev()) {
+        if dim > 1 {
+            if stride != expected_stride {
+                return false;
+            }
+            expected_stride = expected_stride.saturating_mul(dim);
+        }
+    }
+    true
+}
+
+/// Resolves host buffer bytes for [`PJRT_Client_BufferFromHostBuffer`], gathering non-contiguous
+/// strided views (`byte_strides`, e.g. `PyTorch` `TorchTPU` transposed or sliced views) into dense
+/// row-major storage while taking a zero-allocation borrowed slice for contiguous inputs.
+///
+/// # Arguments
+///
+/// * `data_ptr` - Base pointer to host element storage.
+/// * `elem_type` - [`ElementType`] of the buffer.
+/// * `dims_slice` - Validated non-negative tensor dimensions.
+/// * `byte_len` - Dense unpadded byte size of the target shape.
+/// * `byte_strides_ptr` - Optional pointer to `num_byte_strides` `i64` byte strides.
+/// * `num_byte_strides` - Length of `byte_strides_ptr` when non-null.
+///
+/// # Errors
+///
+/// Returns [`LibTpuError::InvalidArgument`] if `num_byte_strides` does not match `dims_slice.len()`
+/// or if a non-trivial axis (`dim > 1`) specifies a negative byte stride or overflowing byte offset.
+///
+/// # Safety
+///
+/// `data_ptr` must reference readable host memory covering all addressed elements, and when
+/// `byte_strides_ptr` is non-null with `num_byte_strides > 0`, it must reference `num_byte_strides`
+/// readable `i64` values.
+unsafe fn resolve_host_buffer_bytes<'a>(
+    data_ptr: *const u8,
+    elem_type: ElementType,
+    dims_slice: &[i64],
+    byte_len: usize,
+    byte_strides_ptr: *const i64,
+    num_byte_strides: usize,
+) -> Result<std::borrow::Cow<'a, [u8]>, LibTpuError> {
+    let elem_bits = elem_type.bit_size();
+    if byte_len == 0 {
+        if !byte_strides_ptr.is_null()
+            && num_byte_strides > 0
+            && num_byte_strides != dims_slice.len()
+        {
+            return Err(LibTpuError::InvalidArgument {
+                parameter: "num_byte_strides",
+                reason: format!(
+                    "num_byte_strides ({num_byte_strides}) must equal num_dims ({})",
+                    dims_slice.len()
+                ),
+            });
+        }
+        return Ok(std::borrow::Cow::Borrowed(&[]));
+    }
+    if byte_strides_ptr.is_null() || num_byte_strides == 0 {
+        // SAFETY: Contiguous host buffer of `byte_len` (`> 0`) bytes.
+        return Ok(std::borrow::Cow::Borrowed(unsafe {
+            std::slice::from_raw_parts(data_ptr, byte_len)
+        }));
+    }
+    if num_byte_strides != dims_slice.len() {
+        return Err(LibTpuError::InvalidArgument {
+            parameter: "num_byte_strides",
+            reason: format!(
+                "num_byte_strides ({num_byte_strides}) must equal num_dims ({})",
+                dims_slice.len()
+            ),
+        });
+    }
+    // SAFETY: `byte_strides_ptr` points to `num_byte_strides` `i64` strides.
+    let strides_slice = unsafe { std::slice::from_raw_parts(byte_strides_ptr, num_byte_strides) };
+    if elem_bits % 8 != 0 {
+        // SAFETY: Sub-byte packed buffer of `byte_len` bytes.
+        return Ok(std::borrow::Cow::Borrowed(unsafe {
+            std::slice::from_raw_parts(data_ptr, byte_len)
+        }));
+    }
+    let elem_bytes = elem_bits / 8;
+    if is_compact_row_major_strides(dims_slice, strides_slice, elem_bytes) {
+        // SAFETY: Strides match dense row-major layout of `byte_len` bytes.
+        return Ok(std::borrow::Cow::Borrowed(unsafe {
+            std::slice::from_raw_parts(data_ptr, byte_len)
+        }));
+    }
+    let mut validated_strides = Vec::with_capacity(strides_slice.len());
+    for (&dim, &stride) in dims_slice.iter().zip(strides_slice.iter()) {
+        if dim <= 1 {
+            validated_strides.push(0_usize);
+        } else {
+            let stride_usize =
+                usize::try_from(stride).map_err(|_| LibTpuError::InvalidArgument {
+                    parameter: "byte_strides",
+                    reason: String::from(
+                        "Negative byte strides are not supported in PJRT_Client_BufferFromHostBuffer",
+                    ),
+                })?;
+            validated_strides.push(stride_usize);
+        }
+    }
+    let mut max_end = elem_bytes;
+    for (&dim, &stride_usize) in dims_slice.iter().zip(validated_strides.iter()) {
+        let max_coord = usize::try_from(dim.saturating_sub(1)).unwrap_or(0);
+        max_end = max_end.saturating_add(max_coord.saturating_mul(stride_usize));
+    }
+    if isize::try_from(max_end).is_err() {
+        return Err(LibTpuError::InvalidArgument {
+            parameter: "byte_strides",
+            reason: String::from("Strided host buffer byte offset overflow"),
+        });
+    }
+    let mut gathered = vec![0_u8; byte_len];
+    let mut coords = vec![0_i64; dims_slice.len()];
+    for dst_chunk in gathered.chunks_exact_mut(elem_bytes) {
+        let mut src_offset = 0_usize;
+        for (&coord, &stride_usize) in coords.iter().zip(validated_strides.iter()) {
+            let coord_usize = usize::try_from(coord).unwrap_or(0);
+            src_offset = src_offset.saturating_add(coord_usize.saturating_mul(stride_usize));
+        }
+        // SAFETY: `src_offset + elem_bytes <= isize::MAX` was verified upfront and addresses the caller's strided host tensor.
+        let src_chunk = unsafe { std::slice::from_raw_parts(data_ptr.add(src_offset), elem_bytes) };
+        dst_chunk.copy_from_slice(src_chunk);
+        for (coord_ref, &dim) in coords.iter_mut().rev().zip(dims_slice.iter().rev()) {
+            *coord_ref += 1;
+            if *coord_ref < dim {
+                break;
+            }
+            *coord_ref = 0;
+        }
+    }
+    Ok(std::borrow::Cow::Owned(gathered))
+}
+
 /// Strongly-typed handler for [`PJRT_Client_BufferFromHostBuffer`].
 ///
 /// # Arguments
@@ -14,7 +164,7 @@ use super::*;
 pub(super) unsafe fn handle_client_buffer_from_host_buffer(
     args: &mut crate::pjrt_types::PJRT_Client_BufferFromHostBuffer_Args,
 ) -> Result<(), LibTpuError> {
-    if !any_null(&[args.client as usize, args.data as usize]) {
+    if !args.client.is_null() {
         let elem_type = ElementType::from_raw(args.element_type)?;
         let has_target =
             !args.device.is_null() || (args.struct_size >= 120 && !args.memory.is_null());
@@ -28,8 +178,20 @@ pub(super) unsafe fn handle_client_buffer_from_host_buffer(
         };
         let shape = Shape::new(elem_type, dims_slice.to_vec(), None, None)?;
         let byte_len = shape.unpadded_byte_size().0;
-        // SAFETY: `args.data` points to `byte_len` bytes of host data.
-        let host_bytes = unsafe { std::slice::from_raw_parts(args.data.cast::<u8>(), byte_len) };
+        if args.data.is_null() && byte_len > 0 {
+            return Ok(());
+        }
+        // SAFETY: `args.data` (when `byte_len > 0`) and optional `args.byte_strides` are valid for `shape`.
+        let host_bytes = unsafe {
+            resolve_host_buffer_bytes(
+                args.data.cast::<u8>(),
+                elem_type,
+                dims_slice,
+                byte_len,
+                args.byte_strides,
+                args.num_byte_strides,
+            )?
+        };
         // SAFETY: `args.client` is valid.
         let client_ref = unsafe { &*args.client };
         let (dev_id, dev_ptr, mem_ptr) = if !args.device.is_null() {
@@ -69,7 +231,7 @@ pub(super) unsafe fn handle_client_buffer_from_host_buffer(
         };
         let core_buf = client_ref
             .inner
-            .buffer_from_host(dev_id, shape, host_bytes)?;
+            .buffer_from_host(dev_id, shape, &host_bytes)?;
         args.done_with_host_buffer = ptr::null_mut();
         args.out_buffer = Box::into_raw(Box::new(PJRT_Buffer::new(core_buf, dev_ptr, mem_ptr)));
     }
@@ -111,15 +273,30 @@ unsafe fn handle_client_create_view_of_device_buffer(
     args: &mut crate::pjrt_types::PJRT_Client_CreateViewOfDeviceBuffer_Args,
 ) -> Result<(), LibTpuError> {
     if let Some(cb) = args.on_delete_callback {
-        // SAFETY: Invoking delete callback with `device_buffer_ptr`.
+        // SAFETY: Invoking delete callback with `(device_buffer_ptr, on_delete_callback_arg)`.
         unsafe {
-            cb(args.device_buffer_ptr.cast_mut());
+            cb(
+                args.device_buffer_ptr.cast_mut(),
+                args.on_delete_callback_arg,
+            );
         }
     }
+    let resolved_device = if args.device.is_null() && !args.memory.is_null() {
+        // SAFETY: `args.memory` is non-null and was allocated by `PJRT_Client_Create`.
+        unsafe {
+            (*args.memory)
+                .addressable_by_device_ptrs
+                .first()
+                .copied()
+                .unwrap_or(ptr::null_mut())
+        }
+    } else {
+        args.device
+    };
     args.buffer = alloc_shaped_pjrt_buffer(
         args.client,
-        args.device,
-        ptr::null_mut(),
+        resolved_device,
+        args.memory,
         args.element_type,
         args.dims,
         args.num_dims,

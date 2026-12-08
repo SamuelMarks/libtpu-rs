@@ -7,9 +7,9 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release tag (e.g., v0.0.53.1) for manual workflow dispatch"
+        description: "Release tag (e.g., v0.0.54) for manual workflow dispatch"
         required: false
-        default: "v0.0.53.1"
+        default: "v0.0.54"
 
 permissions:
   contents: write
@@ -129,7 +129,7 @@ jobs:
           set -euo pipefail
           VERSION="${GITHUB_REF_NAME:-${{ inputs.tag }}}"
           if [[ -z "${VERSION}" || "${VERSION}" == "main" || "${VERSION}" == "master" ]]; then
-            VERSION="v0.0.53.1"
+            VERSION="v0.0.54"
           fi
           ARCHIVE_BASENAME="libtpu-${VERSION}-${{ matrix.os_name }}-${{ matrix.arch }}"
           STAGE_DIR="dist/${ARCHIVE_BASENAME}"
@@ -173,7 +173,7 @@ jobs:
           set -euo pipefail
           VERSION="${GITHUB_REF_NAME:-${{ inputs.tag }}}"
           if [[ -z "${VERSION}" || "${VERSION}" == "main" || "${VERSION}" == "master" ]]; then
-            VERSION="v0.0.53.1"
+            VERSION="v0.0.54"
           fi
           ARCHIVE_BASENAME="libtpu-${VERSION}-${{ matrix.os_name }}-${{ matrix.arch }}"
           STAGE_DIR="dist/${ARCHIVE_BASENAME}"

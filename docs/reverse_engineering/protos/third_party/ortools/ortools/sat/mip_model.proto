@@ -1,0 +1,33 @@
+syntax = "proto2";
+package operations_research.sat;
+message MipVariableProto {
+  optional double lower_bound = 1 [default = -inf];
+  optional double upper_bound = 2 [default = inf];
+  optional double objective_coefficient = 3 [default = 0];
+  optional bool is_integer = 4 [default = false];
+  optional string name = 5;
+  optional double maximum_distance_to_integer = 6 [default = 0.5];
+}
+message MipPartialVariableAssignment {
+  repeated int32 vars = 1 [packed = true];
+  repeated double values = 2 [packed = true];
+}
+message EnforcedLinearConstraintProto {
+  repeated int32 vars = 1 [packed = true];
+  repeated double coeffs = 2 [packed = true];
+  optional double lower_bound = 3 [default = -inf];
+  optional double upper_bound = 4 [default = inf];
+  optional double tolerance = 5 [default = 0];
+  repeated int32 enforcement_vars = 6 [packed = true];
+  repeated int64 enforcement_values = 7 [packed = true];
+  optional string name = 8;
+}
+message MipModelProto {
+  optional string name = 1;
+  repeated .operations_research.sat.MipVariableProto variables = 2;
+  repeated .operations_research.sat.EnforcedLinearConstraintProto constraints = 3;
+  optional double objective_offset = 4 [default = 0];
+  optional double objective_scaling = 5 [default = 1];
+  optional .operations_research.sat.MipPartialVariableAssignment solution_hint = 6;
+  optional double objective_max_rounding_error = 7 [default = 0];
+}

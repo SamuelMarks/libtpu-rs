@@ -41,6 +41,8 @@ BEGIN_MICROBENCH_MARKER = "<!-- BEGIN GENERATED MICROBENCH TABLE -->"
 END_MICROBENCH_MARKER = "<!-- END GENERATED MICROBENCH TABLE -->"
 BEGIN_WORKLOAD_MARKER = "<!-- BEGIN GENERATED WORKLOAD TABLE -->"
 END_WORKLOAD_MARKER = "<!-- END GENERATED WORKLOAD TABLE -->"
+BEGIN_FRAMEWORK_MARKER = "<!-- BEGIN GENERATED FRAMEWORK TABLE -->"
+END_FRAMEWORK_MARKER = "<!-- END GENERATED FRAMEWORK TABLE -->"
 BEGIN_JSON_MARKER = "<!-- BEGIN EMBEDDED BENCHMARK JSON -->"
 END_JSON_MARKER = "<!-- END EMBEDDED BENCHMARK JSON -->"
 
@@ -147,7 +149,30 @@ class LocalBenchSection(TypedDict):
     rows: list[LocalMicrobenchRow]
 
 
-class BenchmarkManifest(TypedDict):
+class FrameworkDifferentialRow(TypedDict):
+    """Single Cloud TPU `0.0.54` multi-framework differential comparison row."""
+
+    framework: str
+    framework_version: str
+    device_count: int
+    device_kind: str
+    og_cold_ms: float
+    rs_cold_ms: float
+    cold_speedup: float
+    og_warm_ms: float
+    rs_warm_ms: float
+    warm_speedup: float
+    max_loss_abs_delta: float
+    parity_passed: bool
+
+
+class _OptionalFrameworkManifest(TypedDict, total=False):
+    """Optional multi-framework `0.0.54` Cloud TPU differential rows in `BenchmarkManifest`."""
+
+    multi_framework_differential: list[FrameworkDifferentialRow]
+
+
+class BenchmarkManifest(_OptionalFrameworkManifest):
     """Root schema embedded inside `BENCHMARKS.md` driving all generated tables."""
 
     schema_version: str
@@ -565,8 +590,8 @@ def build_default_artifact_footprints(
     Returns:
         Ordered list of `ArtifactFootprintRow` entries.
     """
-    og_so_bytes = 451_904_656
-    og_whl_bytes = 136_292_813
+    og_so_bytes = 469_198_656
+    og_whl_bytes = 140_776_734
     mac_stripped_bytes = 26_757_936
     so_ratio = og_so_bytes / float(max(linux_so_bytes, 1))
     mac_ratio = og_so_bytes / float(mac_stripped_bytes)
@@ -577,7 +602,7 @@ def build_default_artifact_footprints(
     return [
         {
             "metric": "Linux `x86_64` Runtime Shared Library (`libtpu.so`)",
-            "official_display": "430.97 MiB (451,904,656 B)",
+            "official_display": "447.46 MiB (469,198,656 B)",
             "rs_display": f"{linux_so_mib:.2f} MiB ({linux_so_bytes:,} B, unstripped)",
             "ratio_display": f"{so_ratio:.2f}x smaller",
             "winner": "`libtpu-rs`",
@@ -591,7 +616,7 @@ def build_default_artifact_footprints(
         },
         {
             "metric": "Linux `x86_64` Python Wheel (`.whl`, compressed)",
-            "official_display": "129.98 MiB (136,292,813 B, per-CPython)",
+            "official_display": "134.26 MiB (140,776,734 B, per-CPython)",
             "rs_display": f"{linux_whl_mib:.2f} MiB ({linux_whl_bytes:,} B, `abi3-py39`)",
             "ratio_display": f"{whl_ratio:.2f}x smaller (single `abi3` wheel)",
             "winner": "`libtpu-rs`",
@@ -699,8 +724,14 @@ def ingest_cloud_tpu_diff_report(
         if wheels:
             linux_whl_bytes = wheels[0].stat().st_size
 
+    pcie_map = {
+        "TPU v5 lite": "0x1ae0:0x0063",
+        "TPU v5p": "0x1ae0:0x0062",
+        "TPU v6 lite": "0x1ae0:0x006f",
+    }
+    pcie_id = pcie_map.get(primary_kind, "0x1ae0:0x005e")
     updated_cloud: CloudTpuDifferentialSection = {
-        "hardware": f"Google Cloud TPU ({dev_count}x {primary_kind}, PCIe 0x1ae0:0x005e)",
+        "hardware": f"Google Cloud TPU ({dev_count}x {primary_kind}, PCIe {pcie_id})",
         "jax_version": jax_ver,
         "rounds": int(raw_report.get("rounds") or 2),
         "total_workloads": int(raw_report.get("total_workloads") or len(comparisons)),
@@ -710,7 +741,7 @@ def ingest_cloud_tpu_diff_report(
         "comparisons": comparisons,
         "warm_gemm": warm_entries,
     }
-    return {
+    updated_manifest: BenchmarkManifest = {
         "schema_version": manifest["schema_version"],
         "artifact_footprints": build_default_artifact_footprints(
             linux_so_bytes=linux_so_bytes,
@@ -721,6 +752,74 @@ def ingest_cloud_tpu_diff_report(
         "cloud_tpu_differential": updated_cloud,
         "local_microbenchmarks": manifest["local_microbenchmarks"],
     }
+    if "multi_framework_differential" in manifest:
+        updated_manifest["multi_framework_differential"] = list(
+            manifest["multi_framework_differential"]
+        )
+    return updated_manifest
+
+
+def ingest_framework_diff_report(
+    manifest: BenchmarkManifest,
+    report_path: Path,
+) -> BenchmarkManifest:
+    """Ingests a `framework_differential_0_0_54.json` report into `manifest`.
+
+    Args:
+        manifest: Existing `BenchmarkManifest` to update.
+        report_path: Path to `framework_differential_0_0_54.json` from
+            `scripts/live_framework_differential.py`.
+
+    Returns:
+        Updated `BenchmarkManifest` with `multi_framework_differential` populated.
+
+    Raises:
+        BenchmarkUpdateError: If `report_path` cannot be read or contains no results.
+    """
+    try:
+        raw = json.loads(report_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        raise BenchmarkUpdateError(
+            f"Failed reading framework diff report {report_path}: {exc}"
+        ) from exc
+
+    raw_results = raw.get("results")
+    if not isinstance(raw_results, list) or not raw_results:
+        raise BenchmarkUpdateError(
+            f"Framework diff report {report_path} contains no framework results"
+        )
+
+    fw_rows: list[FrameworkDifferentialRow] = []
+    for item in raw_results:
+        og = item.get("official") or {}
+        rs = item.get("libtpu_rs") or {}
+        fw_rows.append(
+            {
+                "framework": str(item["framework"]),
+                "framework_version": str(
+                    rs.get("framework_version") or og.get("framework_version")
+                ),
+                "device_count": int(rs.get("device_count") or og.get("device_count") or 1),
+                "device_kind": str(rs.get("device_kind") or og.get("device_kind") or "TPU"),
+                "og_cold_ms": round(float(og.get("cold_compile_ms", 0.0)), 3),
+                "rs_cold_ms": round(float(rs.get("cold_compile_ms", 0.0)), 3),
+                "cold_speedup": round(float(item.get("cold_speedup_vs_official", 1.0)), 2),
+                "og_warm_ms": round(float(og.get("warm_step_median_ms", 0.0)), 3),
+                "rs_warm_ms": round(float(rs.get("warm_step_median_ms", 0.0)), 3),
+                "warm_speedup": round(float(item.get("warm_speedup_vs_official", 1.0)), 2),
+                "max_loss_abs_delta": float(item.get("max_loss_abs_delta", 0.0)),
+                "parity_passed": bool(item.get("parity_passed", False)),
+            }
+        )
+
+    updated: BenchmarkManifest = {
+        "schema_version": manifest["schema_version"],
+        "artifact_footprints": list(manifest["artifact_footprints"]),
+        "cloud_tpu_differential": manifest["cloud_tpu_differential"],
+        "local_microbenchmarks": manifest["local_microbenchmarks"],
+        "multi_framework_differential": fw_rows,
+    }
+    return updated
 
 
 def run_local_microbenchmarks(
@@ -861,8 +960,8 @@ def render_artifact_table(manifest: BenchmarkManifest) -> str:
     """
     lines = [
         (
-            "| Dimension / Artifact | Official Google `libtpu` (`v0.0.53.1`) "
-            "| `libtpu-rs` (`v0.0.53.1`) | Ratio / Delta | Advantage |"
+            "| Dimension / Artifact | Official Google `libtpu` (`v0.0.54`) "
+            "| `libtpu-rs` (`v0.0.54`) | Ratio / Delta | Advantage |"
         ),
         "| :--- | :--- | :--- | :--- | :---: |",
     ]
@@ -1030,6 +1129,46 @@ def render_workload_table(manifest: BenchmarkManifest) -> str:
             f"| {idx} | `{comp['category']}` | `{comp['name']}` "
             f"| {comp['og_duration_ms']:.3f} | {comp['rs_duration_ms']:.3f} "
             f"| {ratio_cell} | `{comp['max_abs_diff']:.2e}` | `{comp['status']}` |"
+        )
+    return "\n".join(lines)
+
+
+def render_framework_table(manifest: BenchmarkManifest) -> str:
+    """Renders the multi-framework Cloud TPU `0.0.54` differential Markdown table.
+
+    Args:
+        manifest: Populated `BenchmarkManifest`.
+
+    Returns:
+        GitHub-Flavored Markdown table comparing JAX, TensorFlow, and PyTorch/TorchTPU.
+    """
+    rows = manifest.get("multi_framework_differential", [])
+    lines = [
+        (
+            "| Framework | Release | Devices | Official Cold (ms) | `libtpu-rs` Cold (ms) "
+            "| Cold Speedup | Official Warm (ms) | `libtpu-rs` Warm (ms) "
+            "| Warm Ratio | Max `\\|Δ loss\\|` | Parity |"
+        ),
+        "| :--- | :--- | :---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | :---: |",
+    ]
+    for row in rows:
+        cold_cell = (
+            f"**{row['cold_speedup']:.2f}x**"
+            if row["cold_speedup"] >= 1.0
+            else f"{row['cold_speedup']:.2f}x"
+        )
+        warm_cell = (
+            f"**{row['warm_speedup']:.2f}x**"
+            if row["warm_speedup"] >= 1.0
+            else f"{row['warm_speedup']:.2f}x"
+        )
+        status = "PASS" if row["parity_passed"] else "FAIL"
+        lines.append(
+            f"| `{row['framework']}` | `{row['framework_version']}` "
+            f"| `{row['device_count']}x {row['device_kind']}` "
+            f"| {row['og_cold_ms']:.3f} | {row['rs_cold_ms']:.3f} | {cold_cell} "
+            f"| {row['og_warm_ms']:.3f} | {row['rs_warm_ms']:.3f} | {warm_cell} "
+            f"| `{row['max_loss_abs_delta']:.2e}` | `{status}` |"
         )
     return "\n".join(lines)
 
@@ -1231,6 +1370,13 @@ def update_benchmarks_markdown(markdown_text: str, manifest: BenchmarkManifest) 
         END_WORKLOAD_MARKER,
         render_workload_table(manifest),
     )
+    if BEGIN_FRAMEWORK_MARKER in updated:
+        updated = _replace_between_markers(
+            updated,
+            BEGIN_FRAMEWORK_MARKER,
+            END_FRAMEWORK_MARKER,
+            render_framework_table(manifest),
+        )
     return _replace_between_markers(
         updated,
         BEGIN_JSON_MARKER,
@@ -1266,6 +1412,12 @@ def main(
         type=Path,
         default=None,
         help="Optional path to jax_differential_report.json from a Cloud TPU rerun.",
+    )
+    parser.add_argument(
+        "--ingest-framework-report",
+        type=Path,
+        default=None,
+        help="Optional path to framework_differential_0_0_54.json from a 3-framework rerun.",
     )
     parser.add_argument(
         "--warm-log",
@@ -1327,8 +1479,14 @@ def main(
                 artifacts_dir=Path(args.artifacts_dir) if args.artifacts_dir is not None else None,
             )
 
+        if args.ingest_framework_report is not None:
+            manifest = ingest_framework_diff_report(
+                manifest=manifest,
+                report_path=Path(args.ingest_framework_report),
+            )
+
         if args.run_local:
-            manifest = {
+            new_local: BenchmarkManifest = {
                 "schema_version": manifest["schema_version"],
                 "artifact_footprints": manifest["artifact_footprints"],
                 "cloud_tpu_differential": manifest["cloud_tpu_differential"],
@@ -1337,6 +1495,11 @@ def main(
                     client_factory=client_factory,
                 ),
             }
+            if "multi_framework_differential" in manifest:
+                new_local["multi_framework_differential"] = list(
+                    manifest["multi_framework_differential"]
+                )
+            manifest = new_local
             if client_factory is None:
                 verify_local_microbenchmark_budgets(manifest)
 

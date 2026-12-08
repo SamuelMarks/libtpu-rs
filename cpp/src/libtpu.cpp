@@ -2420,4 +2420,53 @@ uint32_t get_autotune_level() noexcept {
   return libtpu_rs_get_autotune_level();
 }
 
+std::string_view version() noexcept {
+  return std::string_view(libtpu_rs_version());
+}
+
+AbiVersionInfo query_abi_version_info() noexcept {
+  const PJRT_Api *api = GetPjrtApi();
+  return AbiVersionInfo{
+      api->pjrt_api_version.major_version, api->pjrt_api_version.minor_version,
+      static_cast<uint32_t>(LIBTPU_VERSION_PATCH), api->struct_size, version()};
+}
+
+Result<std::string>
+build_megascale_error_digest_test_event(bool is_sparse) noexcept {
+  uint8_t scratch[512] = {};
+  size_t written = 0U;
+  (void)libtpu_rs_build_megascale_error_digest_test_event(
+      is_sparse, scratch, sizeof(scratch), &written);
+  return Result<std::string>(
+      std::string(reinterpret_cast<const char *>(scratch), written));
+}
+
+Result<MegascaleErrorDigestEvent>
+inspect_megascale_error_digest(int64_t callback_id,
+                               std::span<const uint8_t> wire_bytes) noexcept {
+  LibTpuMegascaleErrorDigestSummary raw{};
+  Status st(libtpu_rs_inspect_megascale_error_digest(
+      callback_id, wire_bytes.data(), wire_bytes.size(), &raw));
+  if (!st.is_ok()) {
+    return Result<MegascaleErrorDigestEvent>(static_cast<Status &&>(st));
+  }
+  MegascaleErrorDigestEvent ev{
+      std::string(raw.first_error_type),
+      std::string(raw.potential_cause),
+      MegascaleWorkerInfo{std::string(raw.primary_culprit_worker_id),
+                          std::string(raw.primary_culprit_hostname),
+                          raw.primary_culprit_chip_id,
+                          raw.primary_culprit_core_idx,
+                          std::string(raw.primary_culprit_location)},
+      MegascaleNetworkLink{std::string(raw.faulty_src_worker_id),
+                           std::string(raw.faulty_dst_worker_id)},
+      MegascaleWorkerError{std::string(raw.first_error_message)},
+      raw.culprit_worker_count,
+      raw.faulty_link_count,
+      raw.worker_error_count,
+      raw.first_error_timestamp_ms};
+  return Result<MegascaleErrorDigestEvent>(
+      static_cast<MegascaleErrorDigestEvent &&>(ev));
+}
+
 } // namespace libtpu

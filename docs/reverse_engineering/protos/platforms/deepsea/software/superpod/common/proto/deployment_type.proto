@@ -24,4 +24,7 @@ enum DeploymentType {
   e6377df_SAMPLING_EXT_TPU = 19;
   b544b9b8f_SAMPLING = 20;
   c_3e6aa179 = 22;
+  b544b9b8f_EXT_TPU = 23;
+  b544b9b8f_SAMPLING_EXT_TPU = 24;
+  TIA_V1 = 25;
 }

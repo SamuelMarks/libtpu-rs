@@ -49,11 +49,14 @@ from libtpu.sdk.tpumonitoring import (
     list_supported_metrics as list_supported_metrics,
 )
 
+__version__: str
+
 __all__ = [
     "ChipCoordinates",
     "LibtpuSdkMetric",
     "Phase5Telemetry",
     "SdkClient",
+    "__version__",
     "debug",
     "diagnostics",
     "get_chip_coordinates",

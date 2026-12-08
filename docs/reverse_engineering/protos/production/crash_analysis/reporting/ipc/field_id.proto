@@ -119,6 +119,7 @@ enum FieldID {
   DEFAULT_ORIGIN_PRODUCT_ID = 125;
   CRASH_THREAD_NOTE = 127;
   ALL_THREAD_NOTE = 126;
+  TAG = 129;
 }
 message FieldIDOptions {
   optional .coroner.collection.CrashSource crash_source = 1;

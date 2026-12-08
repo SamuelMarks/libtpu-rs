@@ -9,6 +9,8 @@ import xml.etree.ElementTree as ET
 from pathlib import Path
 from unittest.mock import patch
 
+import pytest
+
 import scripts.pre_commit as pc
 
 NL = chr(10)
@@ -36,7 +38,7 @@ def test_pre_commit_helpers_and_badges(tmp_path: Path) -> None:
     assert "cpp/src/libtpu.hpp" in cpp_files
     assert "cpp/src/libtpu.cpp" in cpp_files
 
-    assert pc.get_python_targets(root) == ["python/", "scripts/"]
+    assert pc.get_python_targets(root) == ["python/", "scripts/", "examples/"]
     assert pc.get_python_targets(tmp_path) == ["python/"]
 
     assert pc.get_badge_color(100.0) == "brightgreen"
@@ -1546,3 +1548,163 @@ def test_simd_indexing_benchmark_drift_and_no_git_push_invariants(tmp_path: Path
         encoding="utf-8",
     )
     assert pc.verify_workspace_ast_invariants(good_simd_ws) == []
+
+
+def test_examples_and_version_anchor_pre_commit_gates(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verifies `examples/` target/doc/coverage scanning and version-anchor drift checks.
+
+    Args:
+        tmp_path: Temporary directory fixture provided by pytest.
+        monkeypatch: Pytest monkeypatch fixture for intercepting subprocess invocations.
+    """
+    real_root = pc.get_repo_root()
+    assert pc.verify_version_anchors(real_root) == []
+
+    ws = tmp_path / "ver_ws"
+    (ws / "crates" / "libtpu-core" / "src").mkdir(parents=True)
+    (ws / "docs" / "reverse_engineering").mkdir(parents=True)
+    (ws / "examples").mkdir(parents=True)
+    (ws / "Cargo.toml").write_text(
+        '[workspace.package]\nversion = "0.0.54"\n[workspace.dependencies]\n'
+        'libtpu-core = { version = "0.0.54", path = "crates/libtpu-core" }\n',
+        encoding="utf-8",
+    )
+    (ws / "pyproject.toml").write_text('[project]\nversion = "0.0.54"\n', encoding="utf-8")
+    (ws / "crates" / "libtpu-core" / "src" / "lib.rs").write_text(
+        '//! Core.\npub const LIBTPU_PYPI_VERSION: &str = "0.0.54";\n',
+        encoding="utf-8",
+    )
+    (ws / "docs" / "reverse_engineering" / "golden_binary_manifest.json").write_text(
+        '{"version": "0.0.54", "libtpu_so": {"pjrt_api_version_minor": 119}}\n',
+        encoding="utf-8",
+    )
+    (ws / "docs" / "reverse_engineering" / "golden_struct_layouts.json").write_text(
+        '{"version": "0.0.54", "pjrt_api_minor": 119}\n',
+        encoding="utf-8",
+    )
+    (ws / "examples" / "demo.py").write_text(
+        '"""Example doc."""\n\n'
+        "def run_demo(steps: int) -> int:\n"
+        '    """Runs demo.\n\n    Args:\n        steps: Step count.\n\n'
+        '    Returns:\n        Completed step count.\n    """\n'
+        "    return steps\n",
+        encoding="utf-8",
+    )
+    (ws / "examples" / "demo_rs.rs").write_text(
+        "//! Rust example.\n"
+        "/// Runs example.\n"
+        "///\n"
+        "/// # Arguments\n"
+        "///\n"
+        "/// * `x` - Input scalar.\n"
+        "pub fn demo_fn(x: i32) -> i32 { x }\n",
+        encoding="utf-8",
+    )
+
+    assert "examples/" in pc.get_python_targets(ws)
+    assert pc.verify_version_anchors(ws) == []
+    assert pc.verify_workspace_ast_invariants(ws) == []
+    assert pc.calculate_rust_arg_doc_coverage(ws) == (1, 1)
+    assert pc.calculate_python_doc_coverage(ws) == (4, 4)
+
+    recorded_cmds: list[list[str]] = []
+
+    def fake_run(
+        cmd: list[str],
+        cwd: Path,
+        env: dict[str, str] | None = None,
+        capture_output: bool = False,
+    ) -> object:
+        """Records `run_command` calls and writes synthetic coverage JSON files.
+
+        Args:
+            cmd: Command vector.
+            cwd: Working directory.
+            env: Optional environment override.
+            capture_output: Capture flag.
+
+        Returns:
+            Dummy object.
+        """
+        _ = (cwd, env, capture_output)
+        recorded_cmds.append(list(cmd))
+        if "llvm-cov" in cmd and "--output-path" in cmd:
+            cov_out = Path(cmd[cmd.index("--output-path") + 1])
+            cov_out.parent.mkdir(parents=True, exist_ok=True)
+            cov_out.write_text(
+                '{"data":[{"totals":{"lines":{"count":10,"covered":10,"percent":100.0},'
+                '"functions":{"percent":100.0},"branches":{"count":2,"percent":100.0}}}]}',
+                encoding="utf-8",
+            )
+        for arg in cmd:
+            if arg.startswith("--cov-report=json:"):
+                py_out = Path(arg.split(":", 1)[1])
+                py_out.parent.mkdir(parents=True, exist_ok=True)
+                py_out.write_text(
+                    '{"totals":{"num_statements":5,"covered_lines":5,'
+                    '"num_branches":2,"covered_branches":2}}',
+                    encoding="utf-8",
+                )
+        return object()
+
+    def fake_cpp_cov(repo_root: Path, force_run: bool = True) -> float:
+        """Returns 100% synthetic C++ coverage.
+
+        Args:
+            repo_root: Workspace root directory.
+            force_run: Unused force flag.
+
+        Returns:
+            `100.0`.
+        """
+        _ = (repo_root, force_run)
+        return 100.0
+
+    monkeypatch.setattr(pc, "run_command", fake_run)
+    monkeypatch.setattr(pc, "calculate_cpp_test_coverage", fake_cpp_cov)
+    (ws / "cpp" / "build").mkdir(parents=True)
+    (ws / "cpp" / "build" / "CMakeCache.txt").write_text("", encoding="utf-8")
+    assert pc.hook_test(ws) == 0
+    assert pc.calculate_test_coverage(ws, force_run=True) == 100.0
+    assert any("--cov=examples" in c for c in recorded_cmds)
+
+    # Empty examples directory without .py/.pyi files branch
+    empty_ex_ws = tmp_path / "empty_ex_ws"
+    (empty_ex_ws / "examples").mkdir(parents=True)
+    assert "examples/" not in pc.get_python_targets(empty_ex_ws)
+
+    # Drift branches in verify_version_anchors
+    (ws / "pyproject.toml").write_text('[project]\nname = "libtpu"\n', encoding="utf-8")
+    (ws / "crates" / "libtpu-core" / "src" / "lib.rs").write_text(
+        "//! No const.\n", encoding="utf-8"
+    )
+    (ws / "docs" / "reverse_engineering" / "golden_binary_manifest.json").write_text(
+        '{"version": "0.0.53.2", "libtpu_so": {"pjrt_api_version_minor": 117}}\n',
+        encoding="utf-8",
+    )
+    (ws / "Cargo.toml").write_text(
+        '[workspace.package]\nversion = "0.0.52"\n[workspace.dependencies]\n'
+        'libtpu-core = { version = "0.0", path = "crates/libtpu-core" }\n',
+        encoding="utf-8",
+    )
+    drift_errs = pc.verify_version_anchors(ws)
+    assert any("Version anchor drift" in e for e in drift_errs)
+    assert any("Cargo.toml version" in e for e in drift_errs)
+    assert any("Cargo.toml dependency 'libtpu-core'" in e for e in drift_errs)
+    assert any("PJRT_Api minor version drift" in e for e in drift_errs)
+
+    # Non-matching Cargo.toml without version line + empty manifest objects branch
+    no_ver_ws = tmp_path / "no_ver_ws"
+    (no_ver_ws / "docs" / "reverse_engineering").mkdir(parents=True)
+    (no_ver_ws / "Cargo.toml").write_text("[workspace]\n", encoding="utf-8")
+    (no_ver_ws / "pyproject.toml").write_text('[project]\nversion = "0.0.54"\n', encoding="utf-8")
+    (no_ver_ws / "docs" / "reverse_engineering" / "golden_binary_manifest.json").write_text(
+        "{}\n", encoding="utf-8"
+    )
+    (no_ver_ws / "docs" / "reverse_engineering" / "golden_struct_layouts.json").write_text(
+        "{}\n", encoding="utf-8"
+    )
+    assert pc.verify_version_anchors(no_ver_ws) == []

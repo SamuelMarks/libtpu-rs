@@ -1,21 +1,24 @@
-# `PJRT_Api` & `LibtpuSdk_Api` Binary Layout Specification (`libtpu-0.0.53.1`)
+# `PJRT_Api` & `LibtpuSdk_Api` Binary Layout Specification (`libtpu-0.0.54`)
 
-## 1. `PJRT_Api` Header & Version Layout
-Disassembly of `pjrt::CreatePjrtApi` (`0x06f72ee0`) in `libtpu.so` reveals the exact binary header of the static `PJRT_Api` structure (`_ZZN4pjrt10tpu_plugin13GetTpuPjrtApiEvE8pjrt_api` at `0x14294e00`):
+## 1. `PJRT_Api` Header, Version Layout & `PJRT_TPU_LIBRARY_PATH` Delegation
+Disassembly of `pjrt::CreatePjrtApi` (`0x07093290`) and `pjrt::tpu_plugin::GetTpuPjrtApi` (`0x06106930`) in `libtpu.so` (`0.0.54`) reveals the exact binary header of the static `PJRT_Api` structure (`GetCApiForTPU()::pjrt_api` at `0x153f3e80`), plus optional external plugin delegation via `getenv("PJRT_TPU_LIBRARY_PATH")` -> `DlopenExternalPjrtApi`:
 
 - **Total `PJRT_Api` Size (`struct_size`)**: `0x478` = **1,144 bytes** (143 64-bit words)
 - **`PJRT_Api_Version`**:
   - `struct_size` (offset `0x10`): `0x18` = **24 bytes**
   - `extension_start` (offset `0x18`): `NULL` (`0x0`)
   - `major_version` (offset `0x20`, `int32_t`): **`0`**
-  - `minor_version` (offset `0x24`, `int32_t`): **`117`** (`0x75`)
+  - `minor_version` (offset `0x24`, `int32_t`): **`119`** (`0x77`)
+- **OpenXLA `v0.118`–`v0.119` Header Additions**:
+  - `struct PJRT_Memory` (`16` bytes): `const PJRT_Memory_FunctionTable* vtable` (`+0x00`), `int32_t local_device_id` (`+0x08`), `int32_t memory_kind_id` (`+0x0c`).
+  - `PJRT_Client_CreateViewOfDeviceBuffer_Args`: appends trailing `bool is_mutable` (`false` when omitted by older `<= v0.118` `struct_size` callers).
 
 ## 2. Complete `PJRT_Api` Function Pointer Vtable (Offsets `0x000` .. `0x470`) & `Args` Struct Layouts
 | Offset | Slot # | Field Name | Internal Implementation Symbol in `libtpu.so` | `Args` Struct Size (`bytes`) |
 | :--- | ---: | :--- | :--- | ---: |
 | `0x000` | 0 | `struct_size` | `1144` (`0x478`) | — |
 | `0x008` | 1 | `extension_start` | Pointer to `ffi_extension` (head of 18-node linked list) | — |
-| `0x010` | 2..4 | `pjrt_api_version` | `{ struct_size: 24, extension_start: NULL, major: 0, minor: 117 }` | 24 |
+| `0x010` | 2..4 | `pjrt_api_version` | `{ struct_size: 24, extension_start: NULL, major: 0, minor: 119 }` | 24 |
 | `0x028` | 5 | `PJRT_Error_Destroy` | `pjrt::PJRT_Error_Destroy` (`0x06f5e950`) | 24 |
 | `0x030` | 6 | `PJRT_Error_Message` | `pjrt::PJRT_Error_Message` (`0x06f5ea30`) | 40 |
 | `0x038` | 7 | `PJRT_Error_GetCode` | `pjrt::PJRT_Error_GetCode` (`0x06f5eb20`) | 32 |
@@ -145,7 +148,7 @@ Disassembly of `pjrt::CreatePjrtApi` (`0x06f72ee0`) in `libtpu.so` reveals the e
 | `0x418` | 131 | `PJRT_Event_Create` | `pjrt::PJRT_Event_Create` (`0x06f6ed50`) | 24 |
 | `0x420` | 132 | `PJRT_Event_Set` | `pjrt::PJRT_Event_Set` (`0x06f6ee40`) | 40 |
 | `0x428` | 133 | `PJRT_Device_GetAttributes` | `pjrt::PJRT_Device_GetAttributes` (`0x06f726b0`) | 40 |
-| `0x430` | 134 | `PJRT_Client_Load` | `pjrt::PJRT_Client_Load` (`0x06f620d0`) | 48 |
+| `0x430` | 134 | `PJRT_Client_Load` | `pjrt::PJRT_Client_Load` (`0x07080620`) | 56 |
 | `0x438` | 135 | `PJRT_LoadedExecutable_AddressableDeviceLogicalIds` | `pjrt::PJRT_LoadedExecutable_AddressableDeviceLogicalIds` (`0x06f65fd0`) | 40 |
 | `0x440` | 136 | `PJRT_Buffer_Bitcast` | `pjrt::PJRT_Buffer_Bitcast` (`0x06f62400`) | 64 |
 | `0x448` | 137 | `PJRT_Error_ForEachPayload` | `pjrt::PJRT_Error_ForEachPayload` (`0x06f5eb70`) | 40 |

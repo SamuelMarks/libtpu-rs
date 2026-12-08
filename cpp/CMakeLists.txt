@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.20)
-project(libtpu_cpp VERSION 0.0.53 LANGUAGES C CXX)
+project(libtpu_cpp VERSION 0.0.54 LANGUAGES C CXX)
 
 set(CMAKE_C_STANDARD 11)
 set(CMAKE_C_STANDARD_REQUIRED ON)

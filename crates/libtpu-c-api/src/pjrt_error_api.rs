@@ -150,8 +150,9 @@ pub unsafe extern "C" fn PJRT_Plugin_Initialize(
 unsafe fn handle_plugin_attributes(
     args: &mut crate::pjrt_types::PJRT_Plugin_Attributes_Args,
 ) -> Result<(), LibTpuError> {
-    args.attributes = GLOBAL_PLUGIN_ATTRIBUTES.as_ptr();
-    args.num_attributes = GLOBAL_PLUGIN_ATTRIBUTES.len();
+    let attrs = crate::pjrt_helpers::global_xla_plugin_attributes();
+    args.attributes = attrs.as_ptr();
+    args.num_attributes = attrs.len();
     Ok(())
 }
 

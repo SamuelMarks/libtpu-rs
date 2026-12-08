@@ -1,5 +1,6 @@
 syntax = "proto2";
 package xla.jellyfish;
+import "platforms/xla/service/jellyfish/lowering/calling_convention_config.proto";
 import "platforms/xla/service/jellyfish/tpu_compilation_environment.proto";
 import "third_party/tensorflow/compiler/xla/service/hlo.proto";
 import "third_party/tensorflow/compiler/xla/xla_data.proto";
@@ -271,6 +272,7 @@ message ScCompilationEnvironment {
   optional bool enable_barrier_tracing = 36;
   optional .xla.jellyfish.AutoProto enable_progress_tracker = 37;
   optional .xla.jellyfish.AutoProto mlo_progress_tracker = 38;
+  optional .xla.jellyfish.AutoProto enable_dma_send_sync_flag_tracker = 39;
 }
 message SparseCoreConfig {
   reserved 6;
@@ -401,6 +403,8 @@ message BackendConfig {
   optional .xla.jellyfish.LloFlagOverridesConfig llo_flag_overrides_config = 69;
   optional .xla.jellyfish.RelocatableCallConfig relocatable_call_config = 70;
   optional .xla.jellyfish.MegaChipCompilationResult megachip_compilation_result = 71;
+  optional int32 pad_real_to_static_plane_index = 72;
+  optional .xla.jellyfish.CrossBufferSliceConfig cross_buffer_slice_config = 73;
 }
 message CustomCallMetadata {
   optional string metadata = 1;
@@ -520,6 +524,14 @@ message FullyConnectedOffloadConfig {
   optional .xla.jellyfish.FullyConnectedHierarchicalMode hierarchical_mode = 2;
   repeated .xla.jellyfish.FullyConnectedPhaseConfig phases = 3;
 }
+message CollectiveCostMetadata {
+  message HierarchicalPhaseMetadata {
+    optional string original_collective_name = 1;
+    optional .xla.jellyfish.FullyConnectedPhaseConfig phase_config = 2;
+    optional int64 bytes_per_peer = 3;
+  }
+  optional .xla.jellyfish.CollectiveCostMetadata.HierarchicalPhaseMetadata hierarchical_phase = 1;
+}
 message AllGatherOffloadConfig {
   reserved 2;
   optional bool use_single_sparse_core = 1;
@@ -545,6 +557,7 @@ message AllToAllOffloadConfig {
   optional int32 group_info_table_offset = 3;
   optional int64 max_rdma_size_kib = 4;
   repeated int32 physical_core_indices = 5;
+  optional int64 max_concurrent_dmas = 6;
 }
 message SteppableCollectiveConfig {
   optional int64 consumer_sync_flag_parameter_index = 1;
@@ -588,11 +601,6 @@ message CollectiveComputeFusionConfig {
 message BarrierConfig {
   optional .xla.jellyfish.BarrierType barrier_type = 1;
   optional int64 id = 2;
-}
-message ScopedMemoryConfig {
-  optional int64 memory_space = 1;
-  optional int64 offset = 2;
-  optional int64 size = 3;
 }
 message LoopUnrollConfig {
   oneof config {
@@ -805,12 +813,10 @@ message DecomposedAllReduceConfig {
 message AsyncBarrierConfig {
   optional bool use_async_barrier = 1;
 }
-message RelocatableCallConfig {
-  optional string build_id = 1;
-  repeated .xla.jellyfish.CustomCallConfig.OutputMemorySpaceColor output_memory_space_colors = 2;
-  repeated .xla.jellyfish.CustomCallConfig.InputMemorySpaceColor input_memory_space_colors = 3;
-}
 message MegaChipCompilationResult {
   optional bytes merged_binary = 1;
   optional bytes compiler_metadata = 2;
+}
+message CrossBufferSliceConfig {
+  optional bool indices_in_bounds = 1;
 }

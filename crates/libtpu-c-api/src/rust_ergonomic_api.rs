@@ -2173,6 +2173,333 @@ pub extern "C" fn libtpu_rs_get_autotune_level() -> u32 {
     })
 }
 
+/// Fixed-size `#[repr(C)]` C11 summary structure (`256` bytes) for `libtpu==0.0.54`
+/// `MegascaleErrorDigestEvent` diagnostics (`LibTpuMegascaleErrorDigestSummary`).
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct LibTpuMegascaleErrorDigestSummary {
+    /// Null-terminated `first_error_type` string (e.g., `"HANG_DETECTED"`).
+    pub first_error_type: [c_char; 32],
+    /// Null-terminated `potential_cause` string (e.g., `"BAD_TPU_CHIP"`).
+    pub potential_cause: [c_char; 32],
+    /// Null-terminated primary culprit `worker_id` (e.g., `"slice1-task0"`).
+    pub primary_culprit_worker_id: [c_char; 32],
+    /// Null-terminated primary culprit `hostname` (e.g., `"ggcd7"`).
+    pub primary_culprit_hostname: [c_char; 32],
+    /// Null-terminated primary culprit `physical_location` (e.g., `"1x0x0"`).
+    pub primary_culprit_location: [c_char; 16],
+    /// Primary culprit `chip_id` (`-1` when absent).
+    pub primary_culprit_chip_id: i32,
+    /// Primary culprit `core_idx` (`-1` when absent).
+    pub primary_culprit_core_idx: i32,
+    /// Null-terminated first faulty network link source `worker_id`.
+    pub faulty_src_worker_id: [c_char; 24],
+    /// Null-terminated first faulty network link destination `worker_id`.
+    pub faulty_dst_worker_id: [c_char; 24],
+    /// Null-terminated first worker `error_message` (e.g., `"Send RPC timeout"`).
+    pub first_error_message: [c_char; 32],
+    /// Total count of `potential_culprit_workers` in the digest.
+    pub culprit_worker_count: u32,
+    /// Total count of `faulty_network_links` in the digest.
+    pub faulty_link_count: u32,
+    /// Total count of `error_messages` in the digest.
+    pub worker_error_count: u32,
+    /// Explicit alignment padding (`0`).
+    pub reserved_pad: u32,
+    /// Unix epoch timestamp in milliseconds of the earliest observed error.
+    pub first_error_timestamp_ms: i64,
+}
+
+const _: () = assert!(size_of::<LibTpuMegascaleErrorDigestSummary>() == 256);
+
+impl Default for LibTpuMegascaleErrorDigestSummary {
+    fn default() -> Self {
+        Self {
+            first_error_type: [0; 32],
+            potential_cause: [0; 32],
+            primary_culprit_worker_id: [0; 32],
+            primary_culprit_hostname: [0; 32],
+            primary_culprit_location: [0; 16],
+            primary_culprit_chip_id: -1,
+            primary_culprit_core_idx: -1,
+            faulty_src_worker_id: [0; 24],
+            faulty_dst_worker_id: [0; 24],
+            first_error_message: [0; 32],
+            culprit_worker_count: 0,
+            faulty_link_count: 0,
+            worker_error_count: 0,
+            reserved_pad: 0,
+            first_error_timestamp_ms: 0,
+        }
+    }
+}
+
+/// Copies a UTF-8 slice into a fixed-length NUL-terminated `[c_char; N]` buffer.
+///
+/// # Arguments
+///
+/// * `src` - Source UTF-8 string slice.
+/// * `dst` - Destination fixed-size `c_char` array (always NUL-terminated when `N >= 1`).
+fn copy_str_into_c_buf<const N: usize>(src: &str, dst: &mut [c_char; N]) {
+    dst.fill(0);
+    let max_copy = N.saturating_sub(1);
+    for (slot, &byte) in dst.iter_mut().take(max_copy).zip(src.as_bytes()) {
+        #[allow(clippy::cast_possible_wrap)]
+        {
+            *slot = byte as c_char;
+        }
+    }
+}
+
+/// Serializes a synthetic `0.0.54` `DeviceDebugEvent` carrying a `MegascaleErrorDigestEvent`
+/// into caller buffer `out_bytes` (`libtpu_rs_build_megascale_error_digest_test_event`).
+///
+/// # Arguments
+///
+/// * `is_sparse` - When `true`, omits culprit workers, faulty links, and worker error lists.
+/// * `out_bytes` - Caller buffer receiving serialized protobuf wire bytes.
+/// * `capacity` - Capacity of `out_bytes` in bytes.
+/// * `out_written` - Non-null pointer receiving the serialized byte length.
+///
+/// # Safety
+///
+/// `out_written` must be null or a valid writable `*mut usize`; when `capacity > 0`, `out_bytes`
+/// must be null or point to at least `capacity` writable bytes.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn libtpu_rs_build_megascale_error_digest_test_event(
+    is_sparse: bool,
+    out_bytes: *mut u8,
+    capacity: usize,
+    out_written: *mut usize,
+) -> LibTpuCStatus {
+    use libtpu_core::proto::ProtoSchemaMessage as _;
+    crate::pjrt_helpers::ffi_catch_unwind(
+        LibTpuCStatus {
+            code: 13,
+            message: std::ptr::null_mut(),
+        },
+        || {
+            if out_written.is_null() {
+                return c_status_err(&LibTpuError::NullPointer {
+                    parameter: "out_written",
+                });
+            }
+            let encoded =
+                libtpu_core::runtime_state::build_megascale_error_digest_test_event(is_sparse)
+                    .encode_proto();
+            // SAFETY: `out_written` was verified non-null above.
+            unsafe {
+                *out_written = encoded.len();
+            }
+            if out_bytes.is_null() || capacity < encoded.len() {
+                return c_status_err(&LibTpuError::InvalidArgument {
+                    parameter: "capacity",
+                    reason: format!(
+                        "buffer capacity {capacity} smaller than encoded MegascaleErrorDigestEvent ({} bytes)",
+                        encoded.len()
+                    ),
+                });
+            }
+            // SAFETY: `out_bytes` is non-null with at least `encoded.len()` writable bytes.
+            unsafe {
+                std::ptr::copy_nonoverlapping(encoded.as_ptr(), out_bytes, encoded.len());
+            }
+            c_status_ok()
+        },
+    )
+}
+
+/// Decodes a serialized `0.0.54` `DeviceDebugEvent` or `MegascaleErrorDigestEvent` into a
+/// [`LibTpuMegascaleErrorDigestSummary`] (`libtpu_rs_inspect_megascale_error_digest`).
+///
+/// # Arguments
+///
+/// * `callback_id` - Registered SDK debug callback handle receiving the event.
+/// * `wire_bytes` - Pointer to `wire_len` protobuf wire bytes.
+/// * `wire_len` - Byte length of `wire_bytes`.
+/// * `out_summary` - Writable pointer to [`LibTpuMegascaleErrorDigestSummary`].
+///
+/// # Safety
+///
+/// When `wire_len > 0`, `wire_bytes` must point to `wire_len` readable bytes; `out_summary` must
+/// be null or point to a writable [`LibTpuMegascaleErrorDigestSummary`].
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn libtpu_rs_inspect_megascale_error_digest(
+    callback_id: i64,
+    wire_bytes: *const u8,
+    wire_len: usize,
+    out_summary: *mut LibTpuMegascaleErrorDigestSummary,
+) -> LibTpuCStatus {
+    crate::pjrt_helpers::ffi_catch_unwind(
+        LibTpuCStatus {
+            code: 13,
+            message: std::ptr::null_mut(),
+        },
+        || {
+            if out_summary.is_null() {
+                return c_status_err(&LibTpuError::NullPointer {
+                    parameter: "out_summary",
+                });
+            }
+            if wire_bytes.is_null() && wire_len > 0 {
+                return c_status_err(&LibTpuError::NullPointer {
+                    parameter: "wire_bytes",
+                });
+            }
+            let slice = if wire_len == 0 {
+                &[][..]
+            } else {
+                // SAFETY: `wire_bytes` is non-null and points to `wire_len` readable bytes.
+                unsafe { std::slice::from_raw_parts(wire_bytes, wire_len) }
+            };
+            let (digest, _) =
+                match libtpu_core::runtime_state::decode_and_format_megascale_error_digest(
+                    callback_id,
+                    slice,
+                ) {
+                    Ok(pair) => pair,
+                    Err(err) => return c_status_err(&err),
+                };
+            let mut summary = LibTpuMegascaleErrorDigestSummary::default();
+            if let Some(meta) = &digest.metadata {
+                copy_str_into_c_buf(&meta.first_error_type, &mut summary.first_error_type);
+            }
+            if let Some(payload) = &digest.payload {
+                copy_str_into_c_buf(&payload.potential_cause, &mut summary.potential_cause);
+                summary.culprit_worker_count =
+                    u32::try_from(payload.potential_culprit_workers.len()).unwrap_or(u32::MAX);
+                summary.faulty_link_count =
+                    u32::try_from(payload.faulty_network_links.len()).unwrap_or(u32::MAX);
+                summary.worker_error_count =
+                    u32::try_from(payload.error_messages.len()).unwrap_or(u32::MAX);
+                summary.first_error_timestamp_ms = payload.first_error_timestamp_ms;
+                if let Some(culprit) = payload.potential_culprit_workers.first() {
+                    copy_str_into_c_buf(&culprit.worker_id, &mut summary.primary_culprit_worker_id);
+                    copy_str_into_c_buf(&culprit.hostname, &mut summary.primary_culprit_hostname);
+                    if let Some(ci) = &culprit.core_info {
+                        summary.primary_culprit_chip_id = ci.chip_id;
+                        summary.primary_culprit_core_idx = ci.core_idx;
+                        copy_str_into_c_buf(
+                            &ci.physical_location,
+                            &mut summary.primary_culprit_location,
+                        );
+                    }
+                }
+                if let Some(link) = payload.faulty_network_links.first() {
+                    if let Some(src) = &link.src {
+                        copy_str_into_c_buf(&src.worker_id, &mut summary.faulty_src_worker_id);
+                    }
+                    if let Some(dst) = &link.dst {
+                        copy_str_into_c_buf(&dst.worker_id, &mut summary.faulty_dst_worker_id);
+                    }
+                }
+                if let Some(werr) = payload.error_messages.first() {
+                    copy_str_into_c_buf(&werr.error_message, &mut summary.first_error_message);
+                }
+            }
+            // SAFETY: `out_summary` was verified non-null above.
+            unsafe {
+                *out_summary = summary;
+            }
+            c_status_ok()
+        },
+    )
+}
+
+/// Default `StableHLO` + `0.0.54` Mosaic `tpu.bitcast` program executed by [`run_pjrt_v0119_showcase`].
+pub const DEFAULT_PJRT_V0119_SHOWCASE_MLIR: &str = r#"
+module @pjrt_v0119_showcase {
+  func.func @main(%x: tensor<4xf32>) -> tensor<4xf32> {
+    %scale = stablehlo.constant dense<[2.0, 3.0, 4.0, 5.0]> : tensor<4xf32>
+    %prod = stablehlo.multiply %x, %scale : tensor<4xf32>
+    %out = "tpu.bitcast"(%prod) : (tensor<4xf32>) -> tensor<4xf32>
+    return %out : tensor<4xf32>
+  }
+}
+"#;
+
+/// Returns the null-terminated static semantic version string (`"0.0.54"`) of `libtpu-rs`.
+#[unsafe(no_mangle)]
+pub extern "C" fn libtpu_rs_version() -> *const c_char {
+    crate::pjrt_helpers::ffi_catch_unwind(ptr::null(), || c"0.0.54".as_ptr())
+}
+
+/// Executes the pure-Rust `libtpu==0.0.54` (`PJRT_Api` `v0.119`) showcase against `mlir_code`.
+///
+/// Inspects `GetPjrtApi` (`v0.119`, `1,144` B), `PJRT_AbiVersion_Extension` (`ext_type = 20`, `120` B),
+/// `GetLibtpuSdkApi` (`144` B) hardware telemetry, compiles `mlir_code`, and runs `[1, 2, 3, 4]` on TPU device `0`.
+///
+/// # Arguments
+///
+/// * `mlir_code` - Textual `StableHLO` / Mosaic MLIR module accepting and returning `tensor<4xf32>`.
+///
+/// # Errors
+///
+/// Returns [`LibTpuError`] if `mlir_code` fails compilation or device buffer execution fails.
+pub fn run_pjrt_v0119_showcase_with_program(mlir_code: &str) -> Result<String, LibTpuError> {
+    // SAFETY: `GetPjrtApi` and `GetLibtpuSdkApi` return valid static `'static` vtable pointers.
+    let (api_size, api_major, api_minor, abi_ext_type, abi_ext_size, sdk_header) = unsafe {
+        let api_ref = &*crate::pjrt_vtable::GetPjrtApi();
+        let abi_ext_ref = &crate::extensions::EXT_06_ABI_VERSION;
+        let sdk_ref = &*crate::sdk_api::GetLibtpuSdkApi();
+        (
+            api_ref.struct_size,
+            api_ref.pjrt_api_version.major_version,
+            api_ref.pjrt_api_version.minor_version,
+            abi_ext_ref.base.ext_type,
+            abi_ext_ref.base.struct_size,
+            sdk_ref.version_header,
+        )
+    };
+    let cfg = libtpu_core::config::global_init_config();
+    let client = PjrtCoreClient::from_config(&cfg);
+    let loaded = client.compile_and_load("mlir", mlir_code.as_bytes(), &[])?;
+    let shape = Shape::new(ElementType::F32, vec![4], None, None)?;
+    let input_bytes: Vec<u8> = [1.0_f32, 2.0, 3.0, 4.0]
+        .into_iter()
+        .flat_map(f32::to_le_bytes)
+        .collect();
+    let in_buf = client.buffer_from_host(DeviceId(0), shape, &input_bytes)?;
+    let outputs = loaded.execute_on_device(DeviceId(0), in_buf.memory_id, &[&in_buf])?;
+    let mut out_bytes = Vec::new();
+    for buf in outputs.iter().take(1) {
+        out_bytes = buf.to_host_bytes()?;
+    }
+    let out_floats: Vec<f32> = out_bytes
+        .chunks_exact(4)
+        .map(|chunk| {
+            let mut arr = [0_u8; 4];
+            arr.copy_from_slice(chunk);
+            f32::from_le_bytes(arr)
+        })
+        .collect();
+    let sdk_client = LibtpuSdkCoreClient::from_config(&cfg);
+    let (_hbm_desc, hbm_values) = sdk_client.get_metric("tpu.runtime.hbm.usage_bytes")?;
+    let hbm_chip0 = hbm_values.first().copied().unwrap_or(0.0);
+    Ok(format!(
+        "libtpu={} pjrt=v{}.{} ({}B) abi_ext=({},{}B) sdk=0x{:016x} devices={} out={:?} hbm0={}",
+        libtpu_core::LIBTPU_PYPI_VERSION,
+        api_major,
+        api_minor,
+        api_size,
+        abi_ext_type,
+        abi_ext_size,
+        sdk_header,
+        client.devices.len(),
+        out_floats,
+        hbm_chip0,
+    ))
+}
+
+/// Executes [`run_pjrt_v0119_showcase_with_program`] with [`DEFAULT_PJRT_V0119_SHOWCASE_MLIR`].
+///
+/// # Errors
+///
+/// Returns [`LibTpuError`] if compilation, execution, or SDK telemetry fails.
+pub fn run_pjrt_v0119_showcase() -> Result<String, LibTpuError> {
+    run_pjrt_v0119_showcase_with_program(DEFAULT_PJRT_V0119_SHOWCASE_MLIR)
+}
+
 #[cfg(test)]
 #[allow(
     clippy::cognitive_complexity,
@@ -3660,7 +3987,7 @@ mod tests {
                 libtpu_rs_verify_all_293_protodesc_catalog(ptr::addr_of_mut!(cat_cnt)).code,
                 0
             );
-            assert_eq!(cat_cnt, 738);
+            assert_eq!(cat_cnt, 735);
 
             libtpu_rs_status_free(libtpu_rs_multicore_vm_execute(
                 ptr::null(),
@@ -3881,6 +4208,158 @@ mod tests {
             assert_eq!(libtpu_rs_get_autotune_level(), 2);
             assert_eq!(libtpu_rs_set_autotune_level(0).code, 0);
             assert_eq!(libtpu_rs_get_autotune_level(), 0);
+
+            // 0.0.54 MegascaleErrorDigestEvent C11 FFI verification
+            libtpu_rs_status_free(libtpu_rs_build_megascale_error_digest_test_event(
+                false,
+                ptr::null_mut(),
+                0,
+                ptr::null_mut(),
+            ));
+            let mut digest_len: usize = 0;
+            libtpu_rs_status_free(libtpu_rs_build_megascale_error_digest_test_event(
+                false,
+                ptr::null_mut(),
+                0,
+                ptr::addr_of_mut!(digest_len),
+            ));
+            assert!(digest_len > 0);
+            let mut digest_buf = vec![0_u8; digest_len];
+            assert_eq!(
+                libtpu_rs_build_megascale_error_digest_test_event(
+                    false,
+                    digest_buf.as_mut_ptr(),
+                    digest_buf.len(),
+                    ptr::addr_of_mut!(digest_len),
+                )
+                .code,
+                0
+            );
+            libtpu_rs_status_free(libtpu_rs_inspect_megascale_error_digest(
+                1,
+                digest_buf.as_ptr(),
+                digest_len,
+                ptr::null_mut(),
+            ));
+            let mut sum = LibTpuMegascaleErrorDigestSummary::default();
+            libtpu_rs_status_free(libtpu_rs_inspect_megascale_error_digest(
+                1,
+                ptr::null(),
+                4,
+                ptr::addr_of_mut!(sum),
+            ));
+            libtpu_rs_status_free(libtpu_rs_inspect_megascale_error_digest(
+                1,
+                ptr::null(),
+                0,
+                ptr::addr_of_mut!(sum),
+            ));
+            assert_eq!(
+                libtpu_rs_inspect_megascale_error_digest(
+                    1,
+                    digest_buf.as_ptr(),
+                    digest_len,
+                    ptr::addr_of_mut!(sum),
+                )
+                .code,
+                0
+            );
+            assert_eq!(sum.culprit_worker_count, 1);
+            assert_eq!(sum.faulty_link_count, 1);
+            assert_eq!(sum.worker_error_count, 1);
+            assert_eq!(sum.primary_culprit_chip_id, 1);
+            let mut sparse_len: usize = 0;
+            let mut sparse_buf = vec![0_u8; 512];
+            assert_eq!(
+                libtpu_rs_build_megascale_error_digest_test_event(
+                    true,
+                    sparse_buf.as_mut_ptr(),
+                    sparse_buf.len(),
+                    ptr::addr_of_mut!(sparse_len),
+                )
+                .code,
+                0
+            );
+            assert_eq!(
+                libtpu_rs_inspect_megascale_error_digest(
+                    2,
+                    sparse_buf.as_ptr(),
+                    sparse_len,
+                    ptr::addr_of_mut!(sum),
+                )
+                .code,
+                0
+            );
+            assert_eq!(sum.culprit_worker_count, 0);
+            libtpu_rs_status_free(libtpu_rs_build_megascale_error_digest_test_event(
+                false,
+                ptr::null_mut(),
+                512,
+                ptr::addr_of_mut!(sparse_len),
+            ));
+            libtpu_rs_status_free(libtpu_rs_build_megascale_error_digest_test_event(
+                false,
+                sparse_buf.as_mut_ptr(),
+                1,
+                ptr::addr_of_mut!(sparse_len),
+            ));
+            let meta_only_bytes = libtpu_core::proto::ProtoSchemaMessage::encode_proto(
+                &libtpu_core::proto::MegascaleErrorDigestEventProto {
+                    metadata: Some(libtpu_core::proto::MegascaleErrorDigestEventMetadataProto {
+                        first_error_type: String::from("META_ONLY"),
+                    }),
+                    payload: None,
+                },
+            );
+            assert_eq!(
+                libtpu_rs_inspect_megascale_error_digest(
+                    3,
+                    meta_only_bytes.as_ptr(),
+                    meta_only_bytes.len(),
+                    ptr::addr_of_mut!(sum),
+                )
+                .code,
+                0
+            );
+            let payload_bare_bytes =
+                libtpu_core::proto::ProtoSchemaMessage::encode_proto(
+                    &libtpu_core::proto::MegascaleErrorDigestEventProto {
+                        metadata: None,
+                        payload: Some(
+                            libtpu_core::proto::MegascaleErrorDigestEventPayloadProto {
+                                potential_culprit_workers: vec![
+                                    libtpu_core::proto::MegascaleWorkerInfoProto::default(),
+                                ],
+                                faulty_network_links: vec![
+                                    libtpu_core::proto::megascale_error_digest_event_payload::NetworkLink::default(),
+                                ],
+                                ..libtpu_core::proto::MegascaleErrorDigestEventPayloadProto::default()
+                            },
+                        ),
+                    },
+                );
+            assert_eq!(
+                libtpu_rs_inspect_megascale_error_digest(
+                    4,
+                    payload_bare_bytes.as_ptr(),
+                    payload_bare_bytes.len(),
+                    ptr::addr_of_mut!(sum),
+                )
+                .code,
+                0
+            );
+
+            assert_eq!(crate::VERSION, "0.0.54");
+            assert_eq!(crate::VERSION, env!("CARGO_PKG_VERSION"));
+            assert_eq!(
+                CStr::from_ptr(libtpu_rs_version()).to_str(),
+                Ok(libtpu_core::LIBTPU_PYPI_VERSION)
+            );
+            let showcase_summary = run_pjrt_v0119_showcase().unwrap_or_default();
+            assert!(showcase_summary.contains("libtpu=0.0.54 pjrt=v0.119 (1144B)"));
+            assert!(showcase_summary.contains("out=[2.0, 6.0, 12.0, 20.0]"));
+            assert!(run_pjrt_v0119_showcase_with_program("").is_err());
+
             libtpu_rs_executable_destroy(rem_exec);
             libtpu_rs_client_destroy(rem_client);
         }

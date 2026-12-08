@@ -1634,7 +1634,7 @@ impl CompiledProgram {
 
     /// Propagates explicit per-parameter / per-result GSPMD & Shardy shardings and updates local
     /// output shard shapes when `explicit_parameter_shardings` are present on `self`.
-    #[allow(clippy::indexing_slicing)]
+    #[allow(clippy::indexing_slicing, clippy::too_many_lines)]
     pub(super) fn propagate_explicit_gspmd_shardings(&mut self) {
         let param_specs: Vec<ParsedShardingSpec> = (0..self.parameter_shapes.len())
             .map(|p_idx| {
@@ -1669,12 +1669,24 @@ impl CompiledProgram {
             } else if bundle.attrs.custom_call_target == "SPMDShardToFullShape"
                 && !bundle.attrs.sharding_spec.is_empty()
             {
+                let in_elems = bundle
+                    .attrs
+                    .input_shapes
+                    .first()
+                    .map_or(0, Shape::element_count);
+                let out_elems = bundle
+                    .attrs
+                    .output_shape
+                    .as_ref()
+                    .map_or(0, Shape::element_count);
+                let spec_str = if in_elems > 0 && out_elems > in_elems {
+                    "{replicated}"
+                } else {
+                    bundle.attrs.sharding_spec.as_str()
+                };
                 slot_specs.insert(
                     bundle.output_slot,
-                    ParsedShardingSpec::from_str_with_partitions(
-                        &bundle.attrs.sharding_spec,
-                        self.num_partitions,
-                    ),
+                    ParsedShardingSpec::from_str_with_partitions(spec_str, self.num_partitions),
                 );
             } else if let Some(in_spec) = bundle
                 .operand_slots
@@ -1694,8 +1706,18 @@ impl CompiledProgram {
                 .and_then(Option::as_deref);
             let out_slot = self.output_slots.get(out_idx).copied().unwrap_or(0);
             let glob_sh = &self.global_output_shapes[out_idx];
+            let direct_spmd_out = self.instruction_bundles.iter().find(|b| {
+                b.output_slot == out_slot
+                    && b.attrs.custom_call_target == "SPMDShardToFullShape"
+                    && !b.attrs.sharding_spec.is_empty()
+            });
             let out_spec = if let Some(raw) = explicit_raw {
                 ParsedShardingSpec::from_str_with_partitions(raw, self.num_partitions)
+            } else if let Some(spmd_b) = direct_spmd_out {
+                ParsedShardingSpec::from_str_with_partitions(
+                    &spmd_b.attrs.sharding_spec,
+                    self.num_partitions,
+                )
             } else if let Some(s_spec) = slot_specs.get(&out_slot)
                 && (s_spec.is_replicated
                     || s_spec
@@ -1785,7 +1807,20 @@ impl CompiledProgram {
             }) && let Some(local_sh) = spmd_b.attrs.output_shape.as_ref()
                 && let Some(dst_sh) = self.output_shapes.get_mut(out_idx)
             {
-                dst_sh.clone_from(local_sh);
+                let in_elems = spmd_b
+                    .attrs
+                    .input_shapes
+                    .first()
+                    .map_or(0, Shape::element_count);
+                if in_elems > 0 && local_sh.element_count() > in_elems {
+                    let spec = ParsedShardingSpec::from_str_with_partitions(
+                        &spmd_b.attrs.sharding_spec,
+                        self.num_partitions,
+                    );
+                    *dst_sh = spec.partition_shape(dst_sh);
+                } else {
+                    dst_sh.clone_from(local_sh);
+                }
             }
         }
         self.output_shardings = self

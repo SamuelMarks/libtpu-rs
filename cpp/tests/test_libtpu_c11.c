@@ -326,11 +326,15 @@ _Static_assert(offsetof(PJRT_Client_BufferFromHostBuffer_Args, buffer) == 0x70,
 int main(void) {
   const PJRT_Api *api = GetPjrtApi();
   if (api == NULL || api->struct_size != 1144U ||
-      api->pjrt_api_version.minor_version != 117) {
+      api->pjrt_api_version.minor_version != LIBTPU_PJRT_API_MINOR ||
+      LIBTPU_VERSION_PATCH != 54 ||
+      strcmp(LIBTPU_VERSION_STRING, "0.0.54") != 0 ||
+      strcmp(libtpu_rs_version(), "0.0.54") != 0 ||
+      strcmp(TpuDriver_Version(), "0.0.54") != 0) {
     return 1;
   }
 
-  /* Verify exact 18-node 0.0.53.1 TPU PJRT extension chain order, IDs, & sizes.
+  /* Verify exact 18-node 0.0.54 TPU PJRT extension chain order, IDs, & sizes.
    */
   const int32_t expected_types[18] = {5,  24, 23, 22, 21, 20, 19, 18, 17,
                                       16, 14, 9,  12, 13, 6,  4,  8,  1};
@@ -739,6 +743,26 @@ int main(void) {
       libtpu_rs_set_autotune_level(0U).code != 0 ||
       libtpu_rs_get_autotune_level() != 0U) {
     return 15;
+  }
+
+  /* 0.0.54 MegascaleErrorDigestEvent C11 wire build & inspection */
+  uint8_t digest_wire[512];
+  size_t digest_len = 0U;
+  if (libtpu_rs_build_megascale_error_digest_test_event(
+          false, digest_wire, sizeof(digest_wire), &digest_len)
+              .code != 0 ||
+      digest_len == 0U) {
+    return 16;
+  }
+  LibTpuMegascaleErrorDigestSummary digest_sum;
+  memset(&digest_sum, 0, sizeof(digest_sum));
+  if (libtpu_rs_inspect_megascale_error_digest(1, digest_wire, digest_len,
+                                               &digest_sum)
+              .code != 0 ||
+      digest_sum.culprit_worker_count != 1U ||
+      digest_sum.faulty_link_count != 1U ||
+      digest_sum.worker_error_count != 1U) {
+    return 17;
   }
   return 0;
 }

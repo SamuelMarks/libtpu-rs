@@ -72,7 +72,9 @@ message XprofRequest {
     reserved 14;
     reserved 17;
     reserved 37;
+    reserved 58;
     reserved "use_cupti_activity_api";
+    reserved "strip_long_op_names";
     enum TraceMode {
       TRACE_COMPUTE = 0;
       TRACE_COMPUTE_AND_DMA = 1;
@@ -137,7 +139,6 @@ message XprofRequest {
     optional bool enable_circular_buffer_tracing = 53 [default = false];
     optional bool tpu_sc_dma = 54 [default = false];
     optional bool enable_continuous_profiling = 56 [default = false];
-    optional bool strip_long_op_names = 58 [default = false];
     optional bool skip_cupti_finalize = 59 [default = false];
     optional bool enable_source_location_in_traceme_encode = 55 [default = true];
     optional bool enable_kernel_profiling = 57 [default = false];

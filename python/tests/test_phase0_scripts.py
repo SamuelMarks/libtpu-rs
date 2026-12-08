@@ -207,16 +207,16 @@ def test_resolve_download_inspect_and_diff_wheels(tmp_path: Path) -> None:
     Args:
         tmp_path: Temporary directory fixture provided by pytest.
     """
-    cp311_whl = "libtpu-0.0.53.1-cp311-cp311-manylinux_2_31_x86_64.whl"
-    cp312_whl = "libtpu-0.0.53.1-cp312-cp312-manylinux_2_31_x86_64.whl"
-    cp314t_whl = "libtpu-0.0.53.1-cp314-cp314t-manylinux_2_31_x86_64.whl"
+    cp311_whl = "libtpu-0.0.54-cp311-cp311-manylinux_2_31_x86_64.whl"
+    cp312_whl = "libtpu-0.0.54-cp312-cp312-manylinux_2_31_x86_64.whl"
+    cp314t_whl = "libtpu-0.0.54-cp314-cp314t-manylinux_2_31_x86_64.whl"
     pypi_doc = {
-        "info": {"version": "0.0.53.1"},
+        "info": {"version": "0.0.54"},
         "releases": {
-            "0.0.53.1": [
-                {"filename": "libtpu-0.0.53.1.tar.gz", "url": "https://x/s.tar.gz", "digests": {}},
+            "0.0.54": [
+                {"filename": "libtpu-0.0.54.tar.gz", "url": "https://x/s.tar.gz", "digests": {}},
                 {
-                    "filename": "libtpu-0.0.53.1-cp311-cp311-manylinux_2_35_aarch64.whl",
+                    "filename": "libtpu-0.0.54-cp311-cp311-manylinux_2_35_aarch64.whl",
                     "url": "https://x/arm.whl",
                     "size": 10,
                     "digests": {"sha256": "aa" * 32},
@@ -247,7 +247,7 @@ def test_resolve_download_inspect_and_diff_wheels(tmp_path: Path) -> None:
     assert [s.filename for s in specs_latest] == [cp311_whl, cp312_whl]
 
     arm_specs = fa.resolve_pypi_wheels(
-        version="0.0.53.1",
+        version="0.0.54",
         platform_tag="manylinux_2_35_aarch64",
         python_tag="cp311",
         reader=lambda _u: raw_json,
@@ -259,16 +259,16 @@ def test_resolve_download_inspect_and_diff_wheels(tmp_path: Path) -> None:
 
     with pytest.raises(fa.ArtifactFetchError, match="No wheels matched"):
         fa.resolve_pypi_wheels(
-            version="0.0.53.1",
+            version="0.0.54",
             platform_tag="manylinux_2_31_x86_64",
             python_tag="cp39",
             reader=lambda _u: raw_json,
         )
 
     tampered_doc = {
-        "info": {"version": "0.0.53.1"},
+        "info": {"version": "0.0.54"},
         "releases": {
-            "0.0.53.1": [
+            "0.0.54": [
                 {
                     "filename": cp311_whl,
                     "url": "https://x/cp311.whl",
@@ -281,21 +281,23 @@ def test_resolve_download_inspect_and_diff_wheels(tmp_path: Path) -> None:
     with pytest.raises(fa.ArtifactFetchError, match="PyPI SHA-256 mismatch"):
         fa.resolve_pypi_wheels(reader=lambda _u: json.dumps(tampered_doc).encode("utf-8"))
 
-    # Test resolve_pinned_wheels & --dry-run (cache hit, corrupt cache, filter, no cache_dir)
+    # Test resolve_pinned_wheels & --dry-run across 0.0.53.1, 0.0.53.2, and 0.0.54
     assert len(fa.resolve_pinned_wheels("0.0.53.1", python_tag=None, cache_dir=None)) == 7
+    assert len(fa.resolve_pinned_wheels("0.0.53.2", python_tag=None, cache_dir=None)) == 7
+    assert len(fa.resolve_pinned_wheels("0.0.54", python_tag=None, cache_dir=None)) == 7
     pin_cache = tmp_path / "pin_cache"
     pin_cache.mkdir()
     sample_whl_bytes = b"pinned-wheel"
     sample_sha = fa.compute_sha256_bytes(sample_whl_bytes)
     with patch.dict(fa.PINNED_WHEEL_SHA256, {cp314t_whl: sample_sha}):
         (pin_cache / cp314t_whl).write_bytes(sample_whl_bytes)
-        pinned_ft = fa.resolve_pinned_wheels("0.0.53.1", python_tag="cp314t", cache_dir=pin_cache)
+        pinned_ft = fa.resolve_pinned_wheels("0.0.54", python_tag="cp314t", cache_dir=pin_cache)
         assert pinned_ft[0].size_bytes == len(sample_whl_bytes)
         assert (
             fa.main(
                 [
                     "--version",
-                    "0.0.53.1",
+                    "0.0.54",
                     "--python-tag",
                     "cp314t",
                     "--dry-run",
@@ -307,11 +309,11 @@ def test_resolve_download_inspect_and_diff_wheels(tmp_path: Path) -> None:
         )
         (pin_cache / cp314t_whl).write_bytes(b"corrupt")
         with pytest.raises(fa.ArtifactFetchError, match="Cached wheel SHA-256 mismatch"):
-            fa.resolve_pinned_wheels("0.0.53.1", python_tag="cp314t", cache_dir=pin_cache)
+            fa.resolve_pinned_wheels("0.0.54", python_tag="cp314t", cache_dir=pin_cache)
     with pytest.raises(fa.ArtifactFetchError, match="No pinned wheels matched"):
         fa.resolve_pinned_wheels("9.9.9")
     with pytest.raises(fa.ArtifactFetchError, match="No pinned wheels matched"):
-        fa.resolve_pinned_wheels("0.0.53.1", platform_tag="manylinux_2_35_aarch64")
+        fa.resolve_pinned_wheels("0.0.54", platform_tag="manylinux_2_35_aarch64")
 
     gcs_html = (
         b'<a href="libtpu-0.0.53.dev1-cp311-cp311-manylinux_2_31_x86_64.whl">x</a>'
@@ -436,7 +438,7 @@ def test_resolve_download_inspect_and_diff_wheels(tmp_path: Path) -> None:
 
     # Exercise resolve_pinned_wheels python_tag filtering and uncached directory lookup
     cp311_specs = fa.resolve_pinned_wheels(
-        version="0.0.53.1",
+        version="0.0.54",
         python_tag="cp311",
         cache_dir=tmp_path / "empty_pinned_cache",
     )

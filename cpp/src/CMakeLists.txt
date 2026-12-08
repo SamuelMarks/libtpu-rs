@@ -35,3 +35,6 @@ if(NOT DEFINED LIBTPU_RUST_STATICLIB)
 endif()
 
 target_link_libraries(libtpu_cpp PUBLIC "${LIBTPU_RUST_STATICLIB}")
+if(UNIX AND NOT APPLE)
+    target_link_libraries(libtpu_cpp PUBLIC pthread dl m)
+endif()

@@ -1,0 +1,42 @@
+syntax = "proto3";
+package xla.jellyfish;
+message LloPacchettoTrace {
+  message CounterDescriptor {
+  }
+  message TrackDescriptor {
+    uint64 uuid = 1;
+    string name = 2;
+    uint64 parent_uuid = 5;
+    .xla.jellyfish.LloPacchettoTrace.CounterDescriptor counter = 8;
+  }
+  message DebugAnnotation {
+    string string_value = 6;
+    string name = 10;
+    repeated .xla.jellyfish.LloPacchettoTrace.DebugAnnotation dict_entries = 11;
+  }
+  message TrackEvent {
+    enum Type {
+      TYPE_UNSPECIFIED = 0;
+      TYPE_SLICE_BEGIN = 1;
+      TYPE_SLICE_END = 2;
+      TYPE_INSTANT = 3;
+      TYPE_COUNTER = 4;
+    }
+    repeated .xla.jellyfish.LloPacchettoTrace.DebugAnnotation debug_annotations = 4;
+    .xla.jellyfish.LloPacchettoTrace.TrackEvent.Type type = 9;
+    uint64 track_uuid = 11;
+    repeated string categories = 22;
+    string name = 23;
+    int64 counter_value = 30;
+    repeated fixed64 flow_ids = 47;
+  }
+  message TracePacket {
+    oneof data {
+      .xla.jellyfish.LloPacchettoTrace.TrackEvent track_event = 11;
+      .xla.jellyfish.LloPacchettoTrace.TrackDescriptor track_descriptor = 60;
+    }
+    uint64 timestamp_ns = 8;
+    uint32 trusted_packet_sequence_id = 10;
+  }
+  repeated .xla.jellyfish.LloPacchettoTrace.TracePacket packets = 1;
+}

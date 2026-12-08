@@ -1,6 +1,6 @@
 # `libtpu-rs` Usage & Integration Guide
 
-`libtpu-rs` is a clean-room, pure-Rust drop-in replacement for the Google Cloud TPU runtime library (`libtpu` v0.0.53.1). It exports the exact C11 binary ABI expected by OpenXLA PJRT (`GetPjrtApi` v0.117 + 18 chained TPU extensions), the TPU monitoring SDK (`GetLibtpuSdkApi`), legacy TensorFlow TPU symbols (`TfTpu_*`, `TpuDriver_*`, `TpuProfiler_*`, `TpuEmbeddingEngine_*`), a zero-exception C++20 RAII + `Result<T>` SDK, and `PyO3` (`abi3-py39` + PEP 703 `cp314t`/`cp315t` free-threaded) native Python extensions (`libtpu._C` and `libtpu/sdk.so`) with unified `SharedTpuRuntimeState` telemetry and zero-copy NumPy / PEP 3118 / DLPack interop.
+`libtpu-rs` is a clean-room, pure-Rust drop-in replacement for the Google Cloud TPU runtime library (`libtpu` v0.0.54). It exports the exact C11 binary ABI expected by OpenXLA PJRT (`GetPjrtApi` v0.119 + `PJRT_TPU_LIBRARY_PATH` external proxy + 18 chained TPU extensions), the TPU monitoring SDK (`GetLibtpuSdkApi`, including `0.0.54` `MegascaleErrorDigestEvent`), TensorFlow `NextPluggableDevice` & `StreamExecutor` TPU symbols (`TFNPD_InitPlugin`, `TfTpu_*`, `TpuDriver_*`, `TpuProfiler_*`, `TpuEmbeddingEngine_*`), a zero-exception C++20 RAII + `Result<T>` SDK, and `PyO3` (`abi3-py39` + PEP 703 `cp314t`/`cp315t` free-threaded) native Python extensions (`libtpu._C` and `libtpu/sdk.so`) with unified `SharedTpuRuntimeState` telemetry and zero-copy NumPy / PEP 3118 / DLPack interop.
 
 By default, both `PJRT_Client_Create` and `PjrtCoreClient::from_config` (`create_default_hal()`) automatically scan `/sys/bus/pci/devices` and `/dev` on Linux to bind physical Cloud TPU PCIe (`0x1ae0`) `/dev/accel*` and `/dev/vfio/*` device nodes via `HybridPosixHardwareBackend` (acquiring multi-chip ownership, mapping BAR0/BAR2 apertures, and pinning IOMMU buffers via `GASKET_IOCTL_MAP_BUFFER`), falling back cleanly to `LinuxDeviceHal<VirtualVfioGasketDevice>` across **Linux, macOS, and Windows** when physical TPU nodes are absent (or `SimulatedTpuHal` when `--tpu_driver_mode=simulated` is set). Physical BAR2 `TensorCore` doorbell dispatch on bare-metal `/dev/accel*` is gated behind `--xla_tpu_hw_dispatch=true`; see [`BENCHMARKS.md`](BENCHMARKS.md) for live Cloud TPU vs. official `libtpu.so` benchmarks.
 
@@ -60,8 +60,11 @@ pip install .
 
 | Environment Variable | Default | Description |
 | :--- | :--- | :--- |
-| `TPU_LIBRARY_PATH` | Auto-detected | Explicit path to `libtpu.so` / `libtpu.dylib` / `tpu.dll` consumed by JAX and XLA. |
+| `TPU_LIBRARY_PATH` | Auto-detected | Explicit path to `libtpu.so` / `libtpu.dylib` / `tpu.dll` consumed by JAX, TorchTPU, and XLA. |
+| `PJRT_TPU_LIBRARY_PATH` | Unset | `0.0.54` external PJRT plugin proxy path inspected by `GetPjrtApi()`; guarded via `(st_dev, st_ino)` inode identity against recursive self-`dlopen` loops. |
+| `TF_NEXT_PLUGGABLE_DEVICE_LIBRARY_PATH` | `TPU_LIBRARY_PATH` | Shared library path loaded by TensorFlow `NextPluggableDevice` (`TFNPD_InitPlugin`). |
 | `PJRT_NAMES_AND_LIBRARY_PATHS` | `tpu:<path>` | OpenXLA PJRT plugin registration mapping (`<platform>:<library_path>`). |
+| `LIBTPU_WARN_TCMALLOC` | `"0"` | When set to `"1"` on Linux, `libtpu._suggest_tcmalloc_preload()` emits `0.0.54`'s `UserWarning` tip if `libtcmalloc` is absent from `/proc/self/maps`. |
 | `LIBTPU_INIT_ARGS` | `""` | Space-separated `--flag=value` flags (including `--tpu_generation`, `--tpu_chips_per_host_bounds` / `--chips_per_host`, `--tpu_host_bounds` / `--host_bounds`, `--tpu_driver_mode=simulated`, `--xla_tpu_hw_dispatch=true`, `--xla_tpu_hw_timeout_ms=<ms>`, and `--xla_tpu_*`). |
 | `TPU_ACCELERATOR_TYPE` | Auto / `"v5e"` | Target generation (`v2`, `v3`, `v4`, `v4lite`, `v5e`/`v5lite`, `v5p`, `v6e`/`trillium`, `v7x`/`tpu7x`/`ironwood`); auto-detected from Linux `sysfs`/`TPU_ENV` when `0x1ae0` hardware is present. |
 | `TPU_CHIPS_PER_HOST_BOUNDS` | `"2,2,1"` | 3D torus chip mesh dimensions per host (`X,Y,Z` or `XxYxZ`). |
@@ -71,7 +74,7 @@ pip install .
 | `TPU_PREMAPPED_BUFFER_SIZE` | `67108864` | Host pinned / premapped DMA staging buffer size in bytes (`64 MiB` default). |
 | `MEGASCALE_NUM_SLICES` | `"1"` | Number of DCN-connected TPU slices for MegaScale collectives. |
 | `MEGASCALE_SLICE_ID` | `"0"` | Zero-based MegaScale slice identifier for this worker. |
-| `LIBTPU_PJRT_API_MINOR_VERSION` | Auto (compat) | Optional PJRT minor-version override (`-1..=256`); accepts OpenXLA backward-compatible `struct_size`s (`JAX 0.4.x–0.6.x`) by default, or enforces strict `v0.117` sizing when set to `"117"`. |
+| `LIBTPU_PJRT_API_MINOR_VERSION` | Auto (`119`) | Optional PJRT minor-version override (`-1..=256`); advertises `v0.119` by default while negotiating `v0.54..=v0.118` seamlessly. |
 | `LIBTPU_TRACE_PJRT` | Unset | When set to any value, traces every PJRT C-API vtable call to `stderr`. |
 
 ---
@@ -101,7 +104,24 @@ w = jax.device_put(jnp.eye(4, dtype=jnp.bfloat16) * 2.0, tpu_devs[0])
 print(block_step(x, w))
 ```
 
-See [`python/tests/test_jax_integration.py`](python/tests/test_jax_integration.py) for complete live JAX examples covering `jnp.matmul` (`float32` & `bfloat16`), `lax.dot_general`, `lax.conv_general_dilated`, `jax.jit`/`grad`/`vmap`, `lax.scan`/`while_loop`/`cond`, multi-device `shard_map` (`AllReduce`, `AllGather`, `ReduceScatter`, `AllToAll`), `pallas_call` Mosaic kernels, `jax.pure_callback`, Transformer training steps, and `jax.profiler` `XPlane` capture.
+See [`python/tests/test_jax_integration.py`](python/tests/test_jax_integration.py) for complete live JAX tests, and run the first-class multi-framework showcase examples directly from the repository root:
+
+```bash
+# 1. JAX (0.12.1+): Shardy shard_map BF16 SwiGLU Transformer + Pallas Mosaic 0.0.54 kernel + XPlane profiler
+python3 examples/jax_tpu_showcase.py --steps 4 --batch-size 8 --hidden-dim 32 --json
+
+# 2. TensorFlow (2.22.0 / TPUStrategy): distributed @tf.function(jit_compile=True) + SparseCore + TpuProfiler
+python3 examples/tensorflow_tpu_showcase.py --steps 4 --batch-size 8 --hidden-dim 32 --json
+
+# 3. PyTorch (2.15.0 + TorchTPU 0.3.0): eager torch.device("tpu") + strided H2D + torch.compile(backend="tpu") + DLPack
+python3 examples/torchtpu_showcase.py --steps 4 --batch-size 8 --hidden-dim 32 --json
+
+# 4. Cross-Framework Zero-Copy DLPack & Serialized 0.0.54 AOT PJRT Executable Interop
+python3 examples/multi_framework_dlpack_interop.py --steps 3 --batch-size 4 --hidden-dim 16 --json
+
+# 5. Pure-Rust PJRT_Api v0.119 + PJRT_AbiVersion_Extension (0.0.54) + LibtpuSdk_Api Showcase
+cargo run -p libtpu-c-api --example pjrt_v0119_showcase
+```
 
 ---
 
@@ -276,7 +296,7 @@ int verify_pjrt_c11_lifecycle(void) {
 }
 ```
 
-- **OpenXLA PJRT v0.117 (`GetPjrtApi()`)**:
+- **OpenXLA PJRT v0.119 (`GetPjrtApi()`)**:
   - `PJRT_Api` (`1,144` bytes, 138 function pointers).
   - All **18 chained TPU extensions**:
     1. `PJRT_FFI_Extension` (`ext_type = 5`, `48` B)

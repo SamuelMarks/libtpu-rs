@@ -20,6 +20,7 @@ message BulkAggregateWriteRequest {
     GCM_API = 2;
     MONITORING_PROBERS = 3;
     PROBER_SERVICE = 4;
+    ONESTREAMZ = 5;
   }
   repeated .streamz.AggregateWriteRequest request = 1;
   optional .streamz.HierarchicalIsolationRole isolation_role = 2;

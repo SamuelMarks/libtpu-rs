@@ -1298,7 +1298,7 @@ mod tests {
                 assert!(
                     PJRT_Device_GetAttributes(ptr::addr_of_mut!(dev_attr_args).cast()).is_null()
                 );
-                assert_eq!(dev_attr_args.num_attributes, 3);
+                assert_eq!(dev_attr_args.num_attributes, 4);
 
                 let mut ate_create = crate::pjrt_types::PJRT_Device_CreateAsyncTrackingEvent_Args {
                     struct_size: size_of::<

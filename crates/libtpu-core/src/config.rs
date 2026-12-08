@@ -423,6 +423,33 @@ impl TpuInitConfig {
                         reason: format!("Expected boolean for '{}', got '{value}'", spec.name),
                     });
                 }
+                "auto_bool" if !matches!(value, "true" | "false" | "1" | "0" | "auto") => {
+                    return Err(LibTpuError::InvalidArgument {
+                        parameter: spec.name,
+                        reason: format!(
+                            "Expected boolean or 'auto' for '{}', got '{value}'",
+                            spec.name
+                        ),
+                    });
+                }
+                "auto_u32" if value != "auto" && value.parse::<u32>().is_err() => {
+                    return Err(LibTpuError::InvalidArgument {
+                        parameter: spec.name,
+                        reason: format!(
+                            "Expected u32 or 'auto' for '{}', got '{value}'",
+                            spec.name
+                        ),
+                    });
+                }
+                "auto_u64" if value != "auto" && value.parse::<u64>().is_err() => {
+                    return Err(LibTpuError::InvalidArgument {
+                        parameter: spec.name,
+                        reason: format!(
+                            "Expected u64 or 'auto' for '{}', got '{value}'",
+                            spec.name
+                        ),
+                    });
+                }
                 "int32" => {
                     let parsed =
                         value
@@ -615,11 +642,11 @@ impl TpuInitConfig {
                 ),
             });
         }
-        if self.premapped_buffer_size.0 < 4096 {
+        if self.premapped_buffer_size.0 > 0 && self.premapped_buffer_size.0 < 4096 {
             return Err(LibTpuError::InvalidArgument {
                 parameter: "premapped_buffer_size",
                 reason: format!(
-                    "premapped_buffer_size ({}) must be >= 4096 bytes",
+                    "premapped_buffer_size ({}) must be 0 (disabled) or >= 4096 bytes",
                     self.premapped_buffer_size.0
                 ),
             });
@@ -1307,6 +1334,43 @@ mod tests {
         zero_slices.megascale_num_slices = 1;
         zero_slices.premapped_buffer_size = ByteSize(128);
         assert!(zero_slices.validate().is_err());
+        zero_slices.premapped_buffer_size = ByteSize(0);
+        assert!(zero_slices.validate().is_ok());
+    }
+
+    #[test]
+    fn test_0_0_54_compilation_env_auto_flags() {
+        let mut cfg_054 = TpuInitConfig::default();
+        assert!(
+            cfg_054
+                .apply_init_args(
+                    "--xla_tpu_enable_one_hot_dot_to_gather=true \
+                     --xla_tpu_one_hot_dot_to_gather_min_num_classes=16 \
+                     --xla_tpu_enable_sc_tc_pipelining_debug_logs=auto \
+                     --xla_tpu_enable_gather_subgraph_pipelining=false \
+                     --xla_sc_enable_dma_send_sync_flag_tracker=1 \
+                     --xla_tpu_sparse_core_all_to_all_max_rdma_size_kib=512 \
+                     --xla_tpu_sparse_core_all_to_all_max_concurrent_dmas=auto \
+                     --xla_tpu_num_sparse_cores_for_copy_offloading=2 \
+                     --xla_tpu_sparse_core_all_to_all_max_rdma_size_kib=auto"
+                )
+                .is_ok()
+        );
+        assert!(
+            cfg_054
+                .apply_init_args("--xla_tpu_enable_one_hot_dot_to_gather=bad_bool")
+                .is_err()
+        );
+        assert!(
+            cfg_054
+                .apply_init_args("--xla_tpu_one_hot_dot_to_gather_min_num_classes=-5")
+                .is_err()
+        );
+        assert!(
+            cfg_054
+                .apply_init_args("--xla_tpu_sparse_core_all_to_all_max_rdma_size_kib=not_u64")
+                .is_err()
+        );
     }
 
     proptest::proptest! {

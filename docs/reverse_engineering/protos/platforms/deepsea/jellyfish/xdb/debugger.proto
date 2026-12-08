@@ -104,6 +104,7 @@ enum ProgressTrackerMetadata {
   HPPT_SEND_WAIT_UNSPECIFIED = 3;
   HPPT_BARRIER_WAIT = 4;
   HPPT_START_BARRIER_WAIT = 5;
+  HPPT_SPARSE_CORE_WAIT = 6;
   HPPT_RECV_WAIT_X_PREV_CHIP = 10;
   HPPT_RECV_WAIT_X_NEXT_CHIP = 11;
   HPPT_RECV_WAIT_X_PREV_CORE = 12;
@@ -511,6 +512,7 @@ message FusedInstructionInfo {
   optional bool needs_device_buffer_completion = 9;
   optional .xla.ShapeProto dynamic_update_slice_update_shape = 10;
   repeated int64 dynamic_update_slice_capture_alignment = 11;
+  optional bool is_bit_preserving = 12;
 }
 message FusionDebugFusedInstructionsInfo {
   map<string, .platforms_deepsea.jellyfish.xdb.FusedInstructionInfo> fused_instructions_info = 1;

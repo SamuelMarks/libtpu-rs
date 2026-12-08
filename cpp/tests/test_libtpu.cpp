@@ -73,7 +73,7 @@ int main() {
   // 1. Verify C ABI PJRT vtable header
   const PJRT_Api *api = GetPjrtApi();
   if (api == nullptr || api->struct_size != 1144 ||
-      api->pjrt_api_version.minor_version != 117) {
+      api->pjrt_api_version.minor_version != 119) {
     return 1;
   }
   TfTpu_Initialize(true, 0, nullptr);
@@ -122,7 +122,7 @@ int main() {
   libtpu::LoadedExecutable uninit_exec;
   if (overwritten_client.device_count() != -1 ||
       uninit_exec.execute(0, nullptr, 0, nullptr, 0).is_ok() ||
-      client.device_count() != 4 || client.device_attribute_count(0) != 3 ||
+      client.device_count() != 4 || client.device_attribute_count(0) != 4 ||
       client.device_attribute_count(99) != 0) {
     return 6;
   }
@@ -363,8 +363,10 @@ int main() {
                            false,
                            false,
                            0};
-  TFNPD_InitPlugin(&tfnpd, nullptr);
-  if (tfnpd.priority != 55 || !tfnpd.is_pluggable_device) {
+  const TFNPD_Api *tfnpd_api = TFNPD_InitPlugin(&tfnpd, nullptr);
+  if (tfnpd_api == nullptr || tfnpd_api->struct_size != 176U ||
+      tfnpd.priority != 55 || tfnpd.is_pluggable_device ||
+      !tfnpd.use_pjrt_on_demand_compile) {
     return 19;
   }
 
@@ -429,7 +431,7 @@ int main() {
       -1,
       0};
   (void)PJRT_MemoryDescription_Kind(&kind_args);
-  if (api_view.struct_size() != 1144 || api_view.minor_version() != 117 ||
+  if (api_view.struct_size() != 1144 || api_view.minor_version() != 119 ||
       api_view.extension_count() != 18 ||
       api_view.memory_description_count() != 3 || kind_args.kind_id != 1 ||
       api_view.find_extension(16) == nullptr ||
@@ -987,6 +989,43 @@ int main() {
       sdk_client.metric_value_count(
           "tpu.runtime.sparsecore.subcore_utilization") != 4U) {
     return 58;
+  }
+
+  /* 0.0.54 AbiVersionInfo & MegascaleErrorDigestEvent C++20 wrappers */
+  const libtpu::AbiVersionInfo abi_info = libtpu::query_abi_version_info();
+  const libtpu::Result<std::string> full_wire =
+      libtpu::build_megascale_error_digest_test_event(false);
+  const libtpu::Result<std::string> sparse_wire =
+      libtpu::build_megascale_error_digest_test_event(true);
+  const libtpu::Result<libtpu::MegascaleErrorDigestEvent> full_ev =
+      libtpu::inspect_megascale_error_digest(
+          10, std::span<const uint8_t>(
+                  reinterpret_cast<const uint8_t *>(full_wire.value().data()),
+                  full_wire.value().size()));
+  const libtpu::Result<libtpu::MegascaleErrorDigestEvent> sparse_ev =
+      libtpu::inspect_megascale_error_digest(
+          11, std::span<const uint8_t>(
+                  reinterpret_cast<const uint8_t *>(sparse_wire.value().data()),
+                  sparse_wire.value().size()));
+  const uint8_t bad_digest[2] = {0xFFU, 0xFFU};
+  const libtpu::Result<libtpu::MegascaleErrorDigestEvent> bad_digest_res =
+      libtpu::inspect_megascale_error_digest(
+          12, std::span<const uint8_t>(bad_digest, sizeof(bad_digest)));
+  static_assert(libtpu::VERSION == "0.0.54", "libtpu::VERSION == 0.0.54");
+  if (libtpu::version() != "0.0.54" || abi_info.pjrt_major != 0 ||
+      abi_info.pjrt_minor != 119 || abi_info.libtpu_patch != 54U ||
+      abi_info.pjrt_struct_size != 1144U ||
+      abi_info.version_string != "0.0.54" || !full_wire.is_ok() ||
+      !sparse_wire.is_ok() || !full_ev.is_ok() || !sparse_ev.is_ok() ||
+      bad_digest_res.is_ok() ||
+      full_ev.value().first_error_type != "HANG_DETECTED" ||
+      full_ev.value().potential_cause != "BAD_TPU_CHIP" ||
+      full_ev.value().primary_culprit.worker_id != "slice1-task0" ||
+      full_ev.value().primary_culprit.chip_id != 1 ||
+      full_ev.value().primary_faulty_link.src_worker_id != "slice0-task1" ||
+      full_ev.value().primary_error.error_message != "Send RPC timeout" ||
+      sparse_ev.value().culprit_worker_count != 0U) {
+    return 59;
   }
 
   return 0;

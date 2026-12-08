@@ -17,6 +17,19 @@
 extern "C" {
 #endif
 
+/** @brief Semantic version string for `libtpu-rs` (`"0.0.54"`). */
+#define LIBTPU_VERSION_STRING "0.0.54"
+/** @brief Major release version component (`0`). */
+#define LIBTPU_VERSION_MAJOR 0
+/** @brief Minor release version component (`0`). */
+#define LIBTPU_VERSION_MINOR 0
+/** @brief Patch release version component (`54`). */
+#define LIBTPU_VERSION_PATCH 54
+/** @brief Exported `PJRT_Api` major version (`0`). */
+#define LIBTPU_PJRT_API_MAJOR 0
+/** @brief Exported `PJRT_Api` minor version (`119`). */
+#define LIBTPU_PJRT_API_MINOR 119
+
 /** @brief Opaque PJRT error handle (`PJRT_Error`). */
 typedef struct PJRT_Error PJRT_Error;
 /** @brief Opaque PJRT client handle (`PJRT_Client`). */
@@ -152,7 +165,7 @@ typedef struct PJRT_Api_Version {
   const PJRT_Extension_Base *extension_start;
   /** @brief Major PJRT version (`0`). */
   int32_t major_version;
-  /** @brief Minor PJRT version (`117`). */
+  /** @brief Minor PJRT version (`119`). */
   int32_t minor_version;
 } PJRT_Api_Version;
 
@@ -165,7 +178,7 @@ typedef struct PJRT_Api {
   /** @brief Pointer to the first `PJRT_Extension_Base` in the 18-node TPU
    * extension chain. */
   const PJRT_Extension_Base *extension_start;
-  /** @brief Embedded 24-byte `PJRT_Api_Version` (`0.117`). */
+  /** @brief Embedded 24-byte `PJRT_Api_Version` (`0.119`). */
   PJRT_Api_Version pjrt_api_version;
   /** @brief Slot 1 (`0x028`): `PJRT_Error_Destroy`. */
   PjrtVoidFn pjrt_error_destroy;
@@ -1425,18 +1438,92 @@ typedef struct TFNPD_PluginParams {
   void *priv_data;
   /** @brief Output device type C string (`"TPU"`). */
   const char *device_type;
-  /** @brief Output compilation device name C string (`"TPU_REPLICATED_CORE"`).
-   */
+  /** @brief Output compilation device name C string (`"XLA_TPU_JIT"`). */
   const char *compilation_device_name;
   /** @brief Output priority (`55`). */
   int32_t priority;
-  /** @brief Output pluggable device flag (`true`). */
+  /** @brief Output pluggable device flag (`false` in `0.0.54`). */
   bool is_pluggable_device;
-  /** @brief Output on-demand compile flag (`true`). */
+  /** @brief Output on-demand PJRT compile flag (`true`). */
   bool use_pjrt_on_demand_compile;
   /** @brief Explicit 2-byte padding. */
   uint16_t pad;
 } TFNPD_PluginParams;
+
+/** @brief Opaque handle for `TFNPD_DeviceEvent`. */
+typedef struct TFNPD_DeviceEvent TFNPD_DeviceEvent;
+
+/** @brief Opaque handle for `TFNPD_DeviceAllocator`. */
+typedef struct TFNPD_DeviceAllocator TFNPD_DeviceAllocator;
+
+/** @brief Opaque handle for `TFNPD_DeviceContext`. */
+typedef struct TFNPD_DeviceContext TFNPD_DeviceContext;
+
+struct XLA_Shape;
+
+/**
+ * @brief `176`-byte (`0xb0`) `TFNPD_Api` vtable returned by `TFNPD_InitPlugin`
+ * in `libtpu==0.0.54`.
+ */
+typedef struct TFNPD_Api {
+  /** @brief Size of this struct (`176`). */
+  size_t struct_size;
+  /** @brief Private pointer (`NULL`). */
+  void *priv_data;
+  /** @brief Slot `0x10`: `TFNPD_NewDeviceEvent`. */
+  TFNPD_DeviceEvent *(*tfnpd_new_device_event)(void);
+  /** @brief Slot `0x18`: `TFNPD_DeviceEventAwait`. */
+  void (*tfnpd_device_event_await)(TFNPD_DeviceEvent *event, TpuStatus *status);
+  /** @brief Slot `0x20`: `TFNPD_DeviceEventIsReady`. */
+  bool (*tfnpd_device_event_is_ready)(TFNPD_DeviceEvent *event);
+  /** @brief Slot `0x28`: `TFNPD_DeviceEventAndThen`. */
+  void (*tfnpd_device_event_and_then)(TFNPD_DeviceEvent *event,
+                                      void (*callback)(void *), void *user_arg);
+  /** @brief Slot `0x30`: `TFNPD_DeviceEventDelete`. */
+  void (*tfnpd_device_event_delete)(TFNPD_DeviceEvent *event);
+  /** @brief Slot `0x38`: `TFNPD_DeviceAllocatorCreate`. */
+  TFNPD_DeviceAllocator *(*tfnpd_device_allocator_create)(
+      int32_t device_ordinal);
+  /** @brief Slot `0x40`: `TFNPD_DeviceAllocateRaw`. */
+  void *(*tfnpd_device_allocate_raw)(TFNPD_DeviceAllocator *allocator,
+                                     size_t alignment, size_t num_bytes);
+  /** @brief Slot `0x48`: `TFNPD_DeviceDeallocateRaw`. */
+  void (*tfnpd_device_deallocate_raw)(TFNPD_DeviceAllocator *allocator,
+                                      void *ptr);
+  /** @brief Slot `0x50`: `TFNPD_DeviceAllocatorName`. */
+  const char *(*tfnpd_device_allocator_name)(TFNPD_DeviceAllocator *allocator);
+  /** @brief Slot `0x58`: `TFNPD_DeviceAllocatorAllocatesOpaqueHandle`. */
+  bool (*tfnpd_device_allocator_allocates_opaque_handle)(
+      TFNPD_DeviceAllocator *allocator);
+  /** @brief Slot `0x60`: `TFNPD_DeviceAllocatorDelete`. */
+  void (*tfnpd_device_allocator_delete)(TFNPD_DeviceAllocator *allocator);
+  /** @brief Slot `0x68`: `TFNPD_DeviceContextCreate`. */
+  TFNPD_DeviceContext *(*tfnpd_device_context_create)(int32_t device_ordinal);
+  /** @brief Slot `0x70`: `TFNPD_DeviceContextDelete`. */
+  void (*tfnpd_device_context_delete)(TFNPD_DeviceContext *ctx);
+  /** @brief Slot `0x78`: `TFNPD_DeviceTensorToHostTensor`. */
+  TFNPD_DeviceEvent *(*tfnpd_device_tensor_to_host_tensor)(
+      TFNPD_DeviceContext *ctx, const void *device_tensor, void *cpu_tensor,
+      TpuStatus *status);
+  /** @brief Slot `0x80`: `TFNPD_HostTensorToDeviceTensor`. */
+  TFNPD_DeviceEvent *(*tfnpd_host_tensor_to_device_tensor)(
+      TFNPD_DeviceContext *ctx, const void *cpu_tensor, void *device_tensor,
+      TpuStatus *status);
+  /** @brief Slot `0x88`: `TFNPD_SameDeviceTensorCopy`. */
+  TFNPD_DeviceEvent *(*tfnpd_same_device_tensor_copy)(TFNPD_DeviceContext *ctx);
+  /** @brief Slot `0x90`: Optional `TF_Tensor` -> `PJRT_Buffer` bridge (`NULL`).
+   */
+  const void *tfnpd_create_pjrt_buffer_from_tensor;
+  /** @brief Slot `0x98`: `TFNPD_XlaShapeToDeviceShapeRepresentation`. */
+  void (*tfnpd_xla_shape_to_device_shape_representation)(
+      struct XLA_Shape *serialized_xla_shape, int32_t data_type,
+      bool use_fast_memory, int32_t layout_preference,
+      struct XLA_Shape *out_xla_shape, TpuStatus *status);
+  /** @brief Slot `0xa0`: `TFNPD_GetDeviceCount`. */
+  int32_t (*tfnpd_get_device_count)(TpuStatus *status);
+  /** @brief Slot `0xa8`: `TFNPD_InitPluginInternalDeviceStates`. */
+  void (*tfnpd_init_plugin_internal_device_states)(TpuStatus *status);
+} TFNPD_Api;
 
 /**
  * @brief Parameter structure for `TfTpu_GetTpuPartitionedCallParams` (`24`
@@ -1517,8 +1604,11 @@ void TfTpu_Initialize(bool init_library, int32_t num_args,
  * (`TFNPD_InitPlugin`).
  * @param params Pointer to `TFNPD_PluginParams` structure.
  * @param status Optional `TpuStatus*` pointer.
+ * @return Pointer to the static `176`-byte `TFNPD_Api` vtable (or `NULL` if
+ * `params` is null).
  */
-void TFNPD_InitPlugin(TFNPD_PluginParams *params, TpuStatus *status);
+const TFNPD_Api *TFNPD_InitPlugin(TFNPD_PluginParams *params,
+                                  TpuStatus *status);
 
 /**
  * @brief Queries TPU partitioned call runtime parameters
@@ -2190,6 +2280,13 @@ void TpuDriver_FreeEvent(TpuEvent *event);
  * `TpuStatus_Free`).
  */
 TpuStatus *TpuDriver_Reset(TpuDriver *driver);
+
+/**
+ * @brief Returns the `TpuDriver` API version string (`"0.0.54"`)
+ * (`TpuDriver_Version`).
+ * @return Non-null static C string `"0.0.54"`.
+ */
+const char *TpuDriver_Version(void);
 
 /**
  * @brief Compiles a textual HLO program on `driver`
@@ -4909,11 +5006,157 @@ PJRT_Error *PJRT_FFI_Register_Handler(void *raw_args);
 
 /**
  * @brief Frees a compiled Triton kernel buffer allocated by
- * `PJRT_Triton_Compile` (`PJRT_Triton_FreeAsm`).
+ * `PJRT_Triton_FreeAsm` (`PJRT_Triton_FreeAsm`).
  * @param asm_ptr `out_asm` pointer returned by `PJRT_Triton_Compile`.
  * @param asm_size `out_asm_size` byte length returned by `PJRT_Triton_Compile`.
  */
 void PJRT_Triton_FreeAsm(const char *asm_ptr, size_t asm_size);
+
+/** @brief Opaque `PJRT_Buffer_MemoryLayout` forward handle for view creation.
+ */
+typedef struct PJRT_Buffer_MemoryLayout PJRT_Buffer_MemoryLayout;
+
+/**
+ * @brief Argument structure for `PJRT_Client_Load` (`56` bytes in `0.0.54`).
+ */
+typedef struct PJRT_Client_Load_Args {
+  /** @brief Size of this structure (`56`). */
+  size_t struct_size;
+  /** @brief Optional extension pointer (`NULL`). */
+  PJRT_Extension_Base *extension_start;
+  /** @brief Target `PJRT_Client*`. */
+  PJRT_Client *client;
+  /** @brief Input `PJRT_Executable*` to load. */
+  PJRT_Executable *executable;
+  /** @brief Optional serialized `CompileOptionsProto` bytes. */
+  const char *compile_options;
+  /** @brief Byte length of `compile_options`. */
+  size_t compile_options_size;
+  /** @brief Output `PJRT_LoadedExecutable*`. */
+  PJRT_LoadedExecutable *loaded_executable;
+} PJRT_Client_Load_Args;
+
+/**
+ * @brief Callback invoked when a `PJRT_Client_CreateViewOfDeviceBuffer` view is
+ * released (`PJRT_CreateViewOfDeviceBuffer_DeleteCallback`).
+ * @param device_buffer_ptr External device buffer pointer being released.
+ * @param user_arg Opaque caller-supplied callback context pointer.
+ */
+typedef void (*PJRT_CreateViewOfDeviceBuffer_DeleteCallback)(
+    void *device_buffer_ptr, void *user_arg);
+
+/**
+ * @brief Argument structure for `PJRT_Client_CreateViewOfDeviceBuffer` (`120`
+ * bytes in `PJRT_Api` `v0.119`).
+ */
+typedef struct PJRT_Client_CreateViewOfDeviceBuffer_Args {
+  /** @brief Size of this structure (`120` in `v0.119`). */
+  size_t struct_size;
+  /** @brief Optional extension pointer (`NULL`). */
+  PJRT_Extension_Base *extension_start;
+  /** @brief Owning `PJRT_Client*`. */
+  PJRT_Client *client;
+  /** @brief External device buffer address. */
+  const void *device_buffer_ptr;
+  /** @brief Dimension extents array. */
+  const int64_t *dims;
+  /** @brief Rank (`num_dims`). */
+  size_t num_dims;
+  /** @brief `PJRT_Buffer_Type` discriminant. */
+  int32_t element_type;
+  /** @brief Explicit 4-byte alignment padding. */
+  int32_t pad;
+  /** @brief Optional `PJRT_Buffer_MemoryLayout*`. */
+  const PJRT_Buffer_MemoryLayout *layout;
+  /** @brief Target `PJRT_Device*` (deprecated when `memory` is provided). */
+  PJRT_Device *device;
+  /** @brief Optional deletion callback (`0x48`). */
+  PJRT_CreateViewOfDeviceBuffer_DeleteCallback on_delete_callback;
+  /** @brief Optional user argument forwarded to `on_delete_callback` (`0x50`).
+   */
+  void *on_delete_callback_arg;
+  /** @brief Optional platform stream handle (`0x58`). */
+  intptr_t stream;
+  /** @brief Output `PJRT_Buffer*` (`0x60`). */
+  PJRT_Buffer *buffer;
+  /** @brief Optional target `PJRT_Memory*` (`0x68`). */
+  PJRT_Memory *memory;
+  /** @brief Whether the buffer view may be mutated (`0x70`, added in `v0.119`).
+   */
+  bool is_mutable;
+} PJRT_Client_CreateViewOfDeviceBuffer_Args;
+
+/**
+ * @brief Returns the null-terminated semantic version string (`"0.0.54"`) of
+ * the linked `libtpu-rs` runtime (`libtpu_rs_version`).
+ * @return Non-null static C string `"0.0.54"`.
+ */
+const char *libtpu_rs_version(void);
+
+/**
+ * @brief Fixed-size `256`-byte summary of a `libtpu==0.0.54`
+ * `MegascaleErrorDigestEvent` (`LibTpuMegascaleErrorDigestSummary`).
+ */
+typedef struct LibTpuMegascaleErrorDigestSummary {
+  /** @brief Null-terminated `first_error_type` (e.g., `"HANG_DETECTED"`). */
+  char first_error_type[32];
+  /** @brief Null-terminated `potential_cause` (e.g., `"BAD_TPU_CHIP"`). */
+  char potential_cause[32];
+  /** @brief Null-terminated primary culprit `worker_id`. */
+  char primary_culprit_worker_id[32];
+  /** @brief Null-terminated primary culprit `hostname`. */
+  char primary_culprit_hostname[32];
+  /** @brief Null-terminated primary culprit `physical_location`. */
+  char primary_culprit_location[16];
+  /** @brief Primary culprit `chip_id` (`-1` when absent). */
+  int32_t primary_culprit_chip_id;
+  /** @brief Primary culprit `core_idx` (`-1` when absent). */
+  int32_t primary_culprit_core_idx;
+  /** @brief Null-terminated first faulty network link source `worker_id`. */
+  char faulty_src_worker_id[24];
+  /** @brief Null-terminated first faulty network link destination `worker_id`.
+   */
+  char faulty_dst_worker_id[24];
+  /** @brief Null-terminated first worker `error_message`. */
+  char first_error_message[32];
+  /** @brief Number of culprit workers reported in the digest. */
+  uint32_t culprit_worker_count;
+  /** @brief Number of faulty network links reported in the digest. */
+  uint32_t faulty_link_count;
+  /** @brief Number of worker error messages reported in the digest. */
+  uint32_t worker_error_count;
+  /** @brief Explicit 4-byte alignment padding. */
+  uint32_t reserved_pad;
+  /** @brief Earliest observed error timestamp in Unix epoch milliseconds. */
+  int64_t first_error_timestamp_ms;
+} LibTpuMegascaleErrorDigestSummary;
+
+/**
+ * @brief Serializes a synthetic `0.0.54` `DeviceDebugEvent` carrying a
+ * `MegascaleErrorDigestEvent` into `out_bytes`
+ * (`libtpu_rs_build_megascale_error_digest_test_event`).
+ * @param is_sparse When `true`, emits the sparse digest fixture.
+ * @param out_bytes Caller byte buffer receiving serialized protobuf wire bytes.
+ * @param capacity Byte capacity of `out_bytes`.
+ * @param out_written Non-null output pointer receiving the encoded byte length.
+ * @return `LibTpuCStatus` (`code == 0` on success).
+ */
+LibTpuCStatus libtpu_rs_build_megascale_error_digest_test_event(
+    bool is_sparse, uint8_t *out_bytes, size_t capacity, size_t *out_written);
+
+/**
+ * @brief Decodes a serialized `0.0.54` `DeviceDebugEvent` or
+ * `MegascaleErrorDigestEvent` into `out_summary`
+ * (`libtpu_rs_inspect_megascale_error_digest`).
+ * @param callback_id Registered SDK debug callback handle receiving the event.
+ * @param wire_bytes Pointer to `wire_len` protobuf wire bytes.
+ * @param wire_len Byte length of `wire_bytes`.
+ * @param out_summary Writable pointer to `LibTpuMegascaleErrorDigestSummary`.
+ * @return `LibTpuCStatus` (`code == 0` on success).
+ */
+LibTpuCStatus libtpu_rs_inspect_megascale_error_digest(
+    int64_t callback_id, const uint8_t *wire_bytes, size_t wire_len,
+    LibTpuMegascaleErrorDigestSummary *out_summary);
 
 /** @cond INTERNAL */
 #if defined(__cplusplus)
@@ -4996,6 +5239,7 @@ static_assert(sizeof(LibtpuSdk_Error_Destroy_Args) == 8, "SdkErrDel == 8");
 static_assert(sizeof(LibtpuSdk_ChipLocationToCoordinates) == 48,
               "Coords == 48");
 static_assert(sizeof(TFNPD_PluginParams) == 40, "TFNPD_PluginParams == 40");
+static_assert(sizeof(TFNPD_Api) == 176, "TFNPD_Api == 176");
 static_assert(sizeof(TpuPartitionedCall_Params) == 24, "TpuPartCall == 24");
 static_assert(sizeof(XLA_Shape) == 96, "XLA_Shape == 96");
 static_assert(sizeof(TpuEmbeddingEngine_Params) == 56, "TpuEmbed == 56");
@@ -5030,6 +5274,12 @@ static_assert(sizeof(XLA_FFI_CallFrame) == 64, "XLA_FFI_CallFrame == 64");
 static_assert(sizeof(XLA_FFI_Api) == 56, "XLA_FFI_Api == 56");
 static_assert(sizeof(LibTpuPhase5Telemetry) == 88,
               "LibTpuPhase5Telemetry == 88");
+static_assert(sizeof(PJRT_Client_Load_Args) == 56,
+              "PJRT_Client_Load_Args == 56");
+static_assert(sizeof(PJRT_Client_CreateViewOfDeviceBuffer_Args) == 120,
+              "PJRT_Client_CreateViewOfDeviceBuffer_Args == 120");
+static_assert(sizeof(LibTpuMegascaleErrorDigestSummary) == 256,
+              "LibTpuMegascaleErrorDigestSummary == 256");
 #elif defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L
 _Static_assert(sizeof(PJRT_Extension_Base) == 24, "PJRT_Extension_Base == 24");
 _Static_assert(sizeof(PJRT_Api_Version) == 24, "PJRT_Api_Version == 24");
@@ -5057,6 +5307,12 @@ _Static_assert(sizeof(LibtpuSdk_Error_Destroy_Args) == 8, "SdkErrDel == 8");
 _Static_assert(sizeof(TpuDriverFn) == 224, "TpuDriverFn == 224");
 _Static_assert(sizeof(LibTpuPhase5Telemetry) == 88,
                "LibTpuPhase5Telemetry == 88");
+_Static_assert(sizeof(PJRT_Client_Load_Args) == 56,
+               "PJRT_Client_Load_Args == 56");
+_Static_assert(sizeof(PJRT_Client_CreateViewOfDeviceBuffer_Args) == 120,
+               "PJRT_Client_CreateViewOfDeviceBuffer_Args == 120");
+_Static_assert(sizeof(LibTpuMegascaleErrorDigestSummary) == 256,
+               "LibTpuMegascaleErrorDigestSummary == 256");
 #endif
 /** @endcond */
 

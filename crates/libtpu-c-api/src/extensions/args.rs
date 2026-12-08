@@ -1,4 +1,4 @@
-//! `#[repr(C)]` argument structures and layout assertions for TPU PJRT extensions (`0.0.53.1`).
+//! `#[repr(C)]` argument structures and layout assertions for TPU PJRT extensions (`0.0.54`).
 
 use crate::pjrt_types::{
     PJRT_AbiVersion_Holder, PJRT_Buffer, PJRT_Client, PJRT_Collectives_Communicator,
@@ -142,7 +142,7 @@ pub struct PLUGIN_Profiler_CollectData_Args {
     pub size_in_bytes: *mut usize,
 }
 
-/// Argument structure for `PLUGIN_Profiler_Consume` (`24` bytes, `0.0.53.1`).
+/// Argument structure for `PLUGIN_Profiler_Consume` (`24` bytes, `0.0.54`).
 #[repr(C)]
 #[derive(Debug, Clone, Copy)]
 pub struct PLUGIN_Profiler_Consume_Args {
@@ -154,7 +154,7 @@ pub struct PLUGIN_Profiler_Consume_Args {
     pub result: *mut PLUGIN_Profiler_ConsumeResult,
 }
 
-/// Argument structure for `PLUGIN_Profiler_ConsumeResult_Destroy` (`16` bytes, `0.0.53.1`).
+/// Argument structure for `PLUGIN_Profiler_ConsumeResult_Destroy` (`16` bytes, `0.0.54`).
 #[repr(C)]
 #[derive(Debug, Clone, Copy)]
 pub struct PLUGIN_Profiler_ConsumeResult_Destroy_Args {
@@ -164,7 +164,7 @@ pub struct PLUGIN_Profiler_ConsumeResult_Destroy_Args {
     pub result: *mut PLUGIN_Profiler_ConsumeResult,
 }
 
-/// Argument structure for `PLUGIN_Profiler_Serialize` (`40` bytes, `0.0.53.1`).
+/// Argument structure for `PLUGIN_Profiler_Serialize` (`40` bytes, `0.0.54`).
 #[repr(C)]
 #[derive(Debug, Clone, Copy)]
 pub struct PLUGIN_Profiler_Serialize_Args {
@@ -672,7 +672,7 @@ pub struct PJRT_PhaseCompile_Destroy_Args {
     pub handle: *mut std::ffi::c_void,
 }
 
-/// Argument structure for `PJRT_Relocatable_Destroy` (`24` bytes, `0.0.53.1`).
+/// Argument structure for `PJRT_Relocatable_Destroy` (`24` bytes, `0.0.54`).
 #[repr(C)]
 #[derive(Debug, Clone, Copy)]
 pub struct PJRT_Relocatable_Destroy_Args {
@@ -684,7 +684,7 @@ pub struct PJRT_Relocatable_Destroy_Args {
     pub relocatable: *mut PJRT_Relocatable,
 }
 
-/// Argument structure for `PJRT_Relocatable_Name`, `BuildId`, and `CallBackendConfig` (`40` bytes, `0.0.53.1`).
+/// Argument structure for `PJRT_Relocatable_Name`, `BuildId`, and `CallBackendConfig` (`40` bytes, `0.0.54`).
 #[repr(C)]
 #[derive(Debug, Clone, Copy)]
 pub struct PJRT_Relocatable_StringQuery_Args {
@@ -700,7 +700,7 @@ pub struct PJRT_Relocatable_StringQuery_Args {
     pub value_size: usize,
 }
 
-/// Argument structure for `PJRT_Relocatable_HasSideEffects` (`32` bytes, `min_struct_size = 25`, `0.0.53.1`).
+/// Argument structure for `PJRT_Relocatable_HasSideEffects` (`32` bytes, `min_struct_size = 25`, `0.0.54`).
 #[repr(C)]
 #[derive(Debug, Clone, Copy)]
 pub struct PJRT_Relocatable_HasSideEffects_Args {
@@ -720,7 +720,7 @@ impl ExtensionArgsStruct for PJRT_Relocatable_HasSideEffects_Args {
     const MIN_STRUCT_SIZE: usize = 25;
 }
 
-/// Argument structure for `PJRT_Relocatable_Serialize` (`56` bytes, `0.0.53.1`).
+/// Argument structure for `PJRT_Relocatable_Serialize` (`56` bytes, `0.0.54`).
 #[repr(C)]
 #[derive(Debug, Clone, Copy)]
 pub struct PJRT_Relocatable_Serialize_Args {
@@ -740,7 +740,7 @@ pub struct PJRT_Relocatable_Serialize_Args {
     pub serialized_relocatable_deleter: Option<unsafe extern "C" fn(*mut std::ffi::c_void)>,
 }
 
-/// Argument structure for `PJRT_Relocatable_ParameterElementTypes` and `OutputElementTypes` (`40` bytes, `0.0.53.1`).
+/// Argument structure for `PJRT_Relocatable_ParameterElementTypes` and `OutputElementTypes` (`40` bytes, `0.0.54`).
 #[repr(C)]
 #[derive(Debug, Clone, Copy)]
 pub struct PJRT_Relocatable_ElementTypes_Args {
@@ -756,7 +756,7 @@ pub struct PJRT_Relocatable_ElementTypes_Args {
     pub num_types: usize,
 }
 
-/// Argument structure for `PJRT_Relocatable_ParameterDimensions` and `OutputDimensions` (`48` bytes, `0.0.53.1`).
+/// Argument structure for `PJRT_Relocatable_ParameterDimensions` and `OutputDimensions` (`48` bytes, `0.0.54`).
 #[repr(C)]
 #[derive(Debug, Clone, Copy)]
 pub struct PJRT_Relocatable_Dimensions_Args {
@@ -774,7 +774,7 @@ pub struct PJRT_Relocatable_Dimensions_Args {
     pub dim_sizes: *const usize,
 }
 
-/// Argument structure for `PJRT_Relocatable_ParameterLayouts` and `OutputLayouts` (`40` bytes, `0.0.53.1`).
+/// Argument structure for `PJRT_Relocatable_ParameterLayouts` and `OutputLayouts` (`40` bytes, `0.0.54`).
 #[repr(C)]
 #[derive(Debug, Clone, Copy)]
 pub struct PJRT_Relocatable_Layouts_Args {
@@ -790,7 +790,7 @@ pub struct PJRT_Relocatable_Layouts_Args {
     pub layouts: *const *mut PJRT_Layouts_MemoryLayout,
 }
 
-/// Argument structure for `PJRT_Relocatable_ParameterOutputAliases` (`40` bytes, `0.0.53.1`).
+/// Argument structure for `PJRT_Relocatable_ParameterOutputAliases` (`40` bytes, `0.0.54`).
 #[repr(C)]
 #[derive(Debug, Clone, Copy)]
 pub struct PJRT_Relocatable_ParameterOutputAliases_Args {
@@ -806,7 +806,7 @@ pub struct PJRT_Relocatable_ParameterOutputAliases_Args {
     pub parameter_output_aliases: *const i64,
 }
 
-/// Argument structure for `PJRT_PhaseCompile_CompileToRelocatable` (`88` bytes, `0.0.53.1`).
+/// Argument structure for `PJRT_PhaseCompile_CompileToRelocatable` (`88` bytes, `0.0.54`).
 #[repr(C)]
 #[derive(Debug, Clone, Copy)]
 pub struct PJRT_PhaseCompile_CompileToRelocatable_Args {
@@ -834,7 +834,7 @@ pub struct PJRT_PhaseCompile_CompileToRelocatable_Args {
     pub relocatables_buffer: *mut std::ffi::c_void,
 }
 
-/// Argument structure for `PJRT_PhaseCompile_DeserializeRelocatable` (`48` bytes, `0.0.53.1`).
+/// Argument structure for `PJRT_PhaseCompile_DeserializeRelocatable` (`48` bytes, `0.0.54`).
 #[repr(C)]
 #[derive(Debug, Clone, Copy)]
 pub struct PJRT_PhaseCompile_DeserializeRelocatable_Args {
@@ -852,7 +852,7 @@ pub struct PJRT_PhaseCompile_DeserializeRelocatable_Args {
     pub relocatable: *mut PJRT_Relocatable,
 }
 
-/// Argument structure for `PJRT_PhaseCompile_LinkRelocatables` (`80` bytes, `0.0.53.1`).
+/// Argument structure for `PJRT_PhaseCompile_LinkRelocatables` (`80` bytes, `0.0.54`).
 #[repr(C)]
 #[derive(Debug, Clone, Copy)]
 pub struct PJRT_PhaseCompile_LinkRelocatables_Args {
@@ -1599,7 +1599,7 @@ pub struct PJRT_FFI_TypeID_Register_Args {
     pub type_name_size: usize,
     /// Output inline `int64_t` registered type ID (`>= 1`).
     pub type_id: i64,
-    /// Optional pointer to [`PJRT_FFI_Type_Info`] (`0.0.53.1`).
+    /// Optional pointer to [`PJRT_FFI_Type_Info`] (`0.0.54`).
     pub type_info: *const PJRT_FFI_Type_Info,
 }
 
@@ -2476,7 +2476,7 @@ pub struct PJRT_Megascale_LogError_Args {
     pub handle: *mut std::ffi::c_void,
 }
 
-/// Argument structure for `PJRT_Megascale_DiscoverSlices` (`24` bytes, `0.0.53.1`).
+/// Argument structure for `PJRT_Megascale_DiscoverSlices` (`24` bytes, `0.0.54`).
 #[repr(C)]
 #[derive(Debug, Clone, Copy)]
 pub struct PJRT_Megascale_DiscoverSlices_Args {
@@ -2488,7 +2488,7 @@ pub struct PJRT_Megascale_DiscoverSlices_Args {
     pub multi_slice_config: *mut PJRT_MultiSlice_Config,
 }
 
-/// Argument structure for `PJRT_Megascale_MultiSliceConfig_GetIncarnationId` (`24` bytes, `0.0.53.1`).
+/// Argument structure for `PJRT_Megascale_MultiSliceConfig_GetIncarnationId` (`24` bytes, `0.0.54`).
 #[repr(C)]
 #[derive(Debug, Clone, Copy)]
 pub struct PJRT_Megascale_MultiSliceConfig_GetIncarnationId_Args {
@@ -2500,7 +2500,7 @@ pub struct PJRT_Megascale_MultiSliceConfig_GetIncarnationId_Args {
     pub incarnation_id: u64,
 }
 
-/// Argument structure for `PJRT_Megascale_MultiSliceConfig_GetLocalHostId` (`24` bytes, `min_struct_size = 20`, `0.0.53.1`).
+/// Argument structure for `PJRT_Megascale_MultiSliceConfig_GetLocalHostId` (`24` bytes, `min_struct_size = 20`, `0.0.54`).
 #[repr(C)]
 #[derive(Debug, Clone, Copy)]
 pub struct PJRT_Megascale_MultiSliceConfig_GetLocalHostId_Args {
@@ -2518,7 +2518,7 @@ impl ExtensionArgsStruct for PJRT_Megascale_MultiSliceConfig_GetLocalHostId_Args
     const MIN_STRUCT_SIZE: usize = 20;
 }
 
-/// Argument structure for `PJRT_Megascale_MultiSliceConfig_GetNumHosts` (`24` bytes, `min_struct_size = 20`, `0.0.53.1`).
+/// Argument structure for `PJRT_Megascale_MultiSliceConfig_GetNumHosts` (`24` bytes, `min_struct_size = 20`, `0.0.54`).
 #[repr(C)]
 #[derive(Debug, Clone, Copy)]
 pub struct PJRT_Megascale_MultiSliceConfig_GetNumHosts_Args {
@@ -2536,7 +2536,7 @@ impl ExtensionArgsStruct for PJRT_Megascale_MultiSliceConfig_GetNumHosts_Args {
     const MIN_STRUCT_SIZE: usize = 20;
 }
 
-/// Argument structure for `PJRT_Megascale_GlobalBarrier` (`40` bytes, `0.0.53.1`).
+/// Argument structure for `PJRT_Megascale_GlobalBarrier` (`40` bytes, `0.0.54`).
 #[repr(C)]
 #[derive(Debug, Clone, Copy)]
 pub struct PJRT_Megascale_GlobalBarrier_Args {

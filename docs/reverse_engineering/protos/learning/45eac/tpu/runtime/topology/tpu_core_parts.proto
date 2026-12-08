@@ -25,6 +25,7 @@ message TpuCorePartsProto {
     .tpu.TpuMemoryTypeProto type = 1;
     .tpu.TpuMemoryPartsProto parts = 2;
     int32 count = 3;
+    repeated .tpu.TpuMemoryPartsProto parts_array = 4;
   }
   message BarnaCore {
     int32 duplicate_hash_map_size = 1;

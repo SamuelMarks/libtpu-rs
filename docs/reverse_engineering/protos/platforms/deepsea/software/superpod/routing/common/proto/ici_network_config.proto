@@ -43,6 +43,7 @@ message IciNetworkConfig {
   repeated .superpod.routing.proto.ChipLocationToCompressedIciConfig compressed_configs = 9;
   repeated .asic_sw.proto.ChipLocation chips_to_reset = 10;
   optional bool allow_softslicing = 13 [default = true];
+  optional .superpod.routing.proto.SparseMappingMode dense_sparse_mapping = 14;
 }
 message IciNetworkConfigs {
   optional .superpod.routing.proto.TpuType tpu_type = 1;

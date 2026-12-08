@@ -1,26 +1,26 @@
-# `libtpu` Python Wheel & Package API Specification (`libtpu-0.0.53.1`)
+# `libtpu` Python Wheel & Package API Specification (`libtpu-0.0.54`)
 
 ## 1. Wheel Distribution Metadata
 - **Package Name**: `libtpu`
-- **Version Analyzed**: `0.0.53.1`
+- **Version Analyzed**: `0.0.54`
 - **Wheel Archives**:
-  - Standard GIL: `libtpu-0.0.53.1-cp311-cp311-manylinux_2_31_x86_64.whl` (136,292,813 bytes compressed, SHA-256 `e300a3ccd01933894103303c9886c6c0dc88fcd3166928cecfd1e36b54ae95d3`)
-  - Free-Threaded: `libtpu-0.0.53.1-cp314-cp314t-manylinux_2_31_x86_64.whl` (136,293,947 bytes compressed, SHA-256 `838295bfc8560136d0ebe4eecb55786eb2d5031a38e3d921b7e58b1977fab0b8`)
+  - Standard GIL: `libtpu-0.0.54-cp311-cp311-manylinux_2_31_x86_64.whl` (140,776,734 bytes compressed, SHA-256 `79aa5ee7bb12232146e0974cc71b4ab98560d6b67f91aefafc0a931913da088f`)
+  - Free-Threaded: `libtpu-0.0.54-cp314-cp314t-manylinux_2_31_x86_64.whl` (140,777,653 bytes compressed, SHA-256 `dbe8937c464605f71454e7fcb102e72984f5cdb369562ca5440415e5a845b2d8`)
 - **Supported Python ABIs**: `cp311`, `cp312`, `cp313`, `cp314`, `cp314t` (free-threaded), `cp315`, `cp315t` (free-threaded)
 
 ## 2. Packaged Files (`RECORD`)
-| File Path | Size (Bytes) | SHA-256 Digest (URL-safe Base64) | Purpose |
+| File Path | Size (Bytes) | SHA-256 Digest (Hex) | Purpose |
 | :--- | ---: | :--- | :--- |
-| `libtpu/__init__.py` | 1,131 | `SoGncWaQwZYo1QEXcodPH75Y4C7El2NeXtDnDMAyL4M` | Python entrypoint and `TPU_LIBRARY_PATH` auto-configurator |
-| `libtpu/libtpu.so` | 451,904,656 | `mwmNhl1-1YWSZG3z1-vpiNrfs_REAR3a6ZsjC7_LPcg` (hex: `9b098d865d7ed58592646df3d7ebe988dadfb3f444011ddae99b230bbfcb3dc8`) | Primary ELF64 shared library exporting PJRT, TfTpu, TpuTopology, TpuProfiler, TpuEmbeddingEngine, and LibtpuSdk C APIs |
-| `libtpu/sdk.so` (GIL) | 37,925,248 | `Ywx3I1K0cOHzK3RZrD1geQ-NTVAAdHOQ6963Q8HzMYY` (hex: `630c772352b470e1f32b7459ac3d60790f8d4d5000747390ebdeb743c1f33186`) | Standard-GIL C++/Python SDK shared library |
-| `libtpu/sdk.so` (`cp314t`/`cp315t`) | 37,930,208 | (hex: `7fb29a9b394037ac61d984948afa55147c49248cf75cd6e518c445e4a80284f6`) | Free-threaded PEP 703 (`Py_MOD_GIL_NOT_USED`) C++/Python SDK shared library |
-| `libtpu/LICENSE` | 298 | `zRkcmy07EP-5bNpkwrs-l2CFSWfdXWDXLlcgVh7PwSQ` | License notice |
-| `libtpu/THIRD_PARTY_NOTICES.txt` | 813,136 | `oCAVcZUvkTKeCAc2eGx8EjohirdLpqrup2mKF8e1zm0` | Open-source attributions for `libtpu.so` |
-| `libtpu/SDK_THIRD_PARTY_NOTICES.txt` | 243,577 | `gF-LaZX2vepR9jFDJ9VSAdbo1Xd2GBmUupkZjs8SsBY` | Open-source attributions for `sdk.so` |
-| `libtpu-0.0.53.1.dist-info/METADATA` | 2,063 | `MfAQH9f_Zam5U1gdsEkXiDZ4SMPQ0yDFcI8bxrePQaE` | Wheel package metadata |
-| `libtpu-0.0.53.1.dist-info/WHEEL` | 113 | `0B89AfT_CGX5BNplYiOVk_nJ0Gg1wUFv8a9GvZXvyQ8` | Wheel build tags |
-| `libtpu-0.0.53.1.dist-info/top_level.txt` | 7 | `osLnDQBl5z7VhfpbHzbmqr5CNtGhnkU3Ue2zh1MfUKQ` | Top-level module name (`libtpu`) |
+| `libtpu/__init__.py` | 1,939 | — | Python entrypoint, `TPU_LIBRARY_PATH` auto-configurator, and `_has_tcmalloc` / `_suggest_tcmalloc_preload` helpers |
+| `libtpu/libtpu.so` | 469,198,656 | `d4397c333163bd418820902872e6635580e5f75d9a4341ed4504b0f5f27cf3c3` | Primary ELF64 shared library exporting PJRT (`v0.119`), TfTpu, TpuTopology, TpuProfiler, TpuEmbeddingEngine, and LibtpuSdk C APIs |
+| `libtpu/sdk.so` (GIL) | 38,129,344 | `f5009076d148c32be60495945e1a3724963a730f842aec620dc48f378b5163c9` | Standard-GIL C++/Python SDK shared library |
+| `libtpu/sdk.so` (`cp314t`/`cp315t`) | 38,134,304 | `cc4c90043a916bfe1dd51cc07f399dbf277307d30f31eae42200e7bf4aba0252` | Free-threaded PEP 703 (`Py_MOD_GIL_NOT_USED`) C++/Python SDK shared library |
+| `libtpu/LICENSE` | 298 | — | License notice |
+| `libtpu/THIRD_PARTY_NOTICES.txt` | 813,136 | — | Open-source attributions for `libtpu.so` |
+| `libtpu/SDK_THIRD_PARTY_NOTICES.txt` | 243,577 | — | Open-source attributions for `sdk.so` |
+| `libtpu-0.0.54.dist-info/METADATA` | 2,061 | — | Wheel package metadata |
+| `libtpu-0.0.54.dist-info/WHEEL` | 113 | — | Wheel build tags |
+| `libtpu-0.0.54.dist-info/top_level.txt` | 7 | — | Top-level module name (`libtpu`) |
 
 ## 3. Exact `libtpu/__init__.py` Behavior
 1. **`__version__: str`**:
@@ -32,6 +32,8 @@
    - Invoked automatically upon `import libtpu`.
 4. **`set_init_args(args: Sequence[str]) -> None` & `get_init_args() -> list[str]`**:
    - Configures and retrieves `LIBTPU_INIT_ARGS` flags and synchronizes them with `TfTpu_Initialize`.
+5. **`_has_tcmalloc() -> bool` & `_suggest_tcmalloc_preload() -> None` (`0.0.54`)**:
+   - Inspects `/proc/self/maps` on Linux for `\blibtcmalloc[._-]` and optionally emits a `UserWarning` tip when `libtcmalloc` is not preloaded.
 
 ## 4. `libtpu/sdk.so` (`PyInit_sdk`) Nanobind Submodule Hierarchy
 Disassembly of `PyInit_sdk` (`0x00ad84b8`) and its submodule constructors (`BuildDebugSubModule`, `BuildDiagnosticsSubModule`, `BuildSliceSubModule`, `BuildTpuMonitoringSubModule`, `BuildTpuzSubModule`) in `libtpu/sdk.so` reveals the exact Python API of `libtpu.sdk`:
@@ -53,7 +55,7 @@ Disassembly of `PyInit_sdk` (`0x00ad84b8`) and its submodule constructors (`Buil
 4. **`libtpu.sdk.debug`**:
    - `register_debug_callback(cb: Callable[..., None]) -> int` — Registers a debug callback via `LibtpuSdk_RegisterDebugCallback` and returns `callback_id`.
    - `unregister_debug_callback(callback_id: int) -> None` — Unregisters `callback_id` via `LibtpuSdk_UnregisterDebugCallback`.
-   - `_trigger_debug_callback_for_test(...) -> None` — Triggers registered debug callbacks for testing.
+   - `_trigger_debug_callback_for_test(...) -> None` — Triggers registered debug callbacks for testing (expanded in `0.0.54` with `is_megascale_error_digest: bool = False` and `is_megascale_error_digest_sparse: bool = False` emitting `MegascaleErrorDigestEvent` diagnostics).
 5. **`libtpu.sdk.diagnostics`**:
    - `read_compiler_metadata(path: str) -> dict[str, object]` — Reads a `CompilerMetadata` (`platforms_deepsea.jellyfish.xdb.CompilerMetadata`) binary proto from disk and returns a sanitized dictionary with `program_id`, `replica_count`, `num_cores_per_replica`, `is_haltless`, `executable_size`, `optimized_hlo_instruction_count`, `module_name`, and `executable_fingerprint`.
    - `read_stall_summaries(path: str) -> dict[str, object]` — Reads an `AllCoreStateSummaries` (`libtpu.sdk.tpu_telemetry.AllCoreStateSummaries`) binary proto from disk and returns a dictionary with per-core sequencer state (`core_states`) and optional `artifact_metadata`.

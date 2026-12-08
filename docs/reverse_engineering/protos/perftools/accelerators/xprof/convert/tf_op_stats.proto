@@ -4,9 +4,9 @@ import "perftools/accelerators/xprof/convert/program_goodput.proto";
 import "perftools/accelerators/xprof/gcu_info.proto";
 import "third_party/java/protobuf/java_features.proto";
 import "third_party/protobuf/cpp_features.proto";
-import "third_party/tensorflow/core/profiler/protobuf/hardware_types.proto";
-import "third_party/tensorflow/core/profiler/protobuf/inference_stats.proto";
-import "third_party/tensorflow/core/profiler/protobuf/op_stats.proto";
+import "third_party/xprof/plugin/tensorboard_plugin_profile/protobuf/hardware_types.proto";
+import "third_party/xprof/plugin/tensorboard_plugin_profile/protobuf/inference_stats.proto";
+import "third_party/xprof/plugin/tensorboard_plugin_profile/protobuf/op_stats.proto";
 enum HostOpType {
   INVALID_HOST_OP = 0;
   INPUT_DATA_PRODUCER = 1;

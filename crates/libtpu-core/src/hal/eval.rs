@@ -475,6 +475,108 @@ impl SpmdCollectiveRendezvousEngine {
         }
     }
 
+    /// Computes the outer leading-dimension element product prior to `axis` for row-major
+    /// non-zero-axis `AllGather` and `ReduceScatter` interleaving.
+    ///
+    /// # Arguments
+    ///
+    /// * `input_shape` - Optional operand [`Shape`].
+    /// * `axis` - Target `all_gather_dim` or `scatter_dimension`.
+    #[must_use]
+    fn collective_outer_count(input_shape: Option<&Shape>, axis: usize) -> usize {
+        let Some(sh) = input_shape else {
+            return 1;
+        };
+        if axis == 0 || axis >= sh.rank() {
+            return 1;
+        }
+        sh.dims
+            .get(..axis)
+            .unwrap_or(&[])
+            .iter()
+            .fold(1_usize, |acc, &d| {
+                acc.saturating_mul(usize::try_from(d.max(1)).unwrap_or(1))
+            })
+    }
+
+    /// Concatenates `valid_members` slices from `inputs` along `axis` in row-major order.
+    ///
+    /// # Arguments
+    ///
+    /// * `inputs` - Per-replica vectors (`u8` bytes or `f64` elements).
+    /// * `valid_members` - Ordered group member replica indices.
+    /// * `outer_count` - Product of dimensions preceding `axis`.
+    #[must_use]
+    fn gather_group_along_dim<T: Copy>(
+        inputs: &[Vec<T>],
+        valid_members: &[usize],
+        outer_count: usize,
+    ) -> Vec<T> {
+        let first_len = valid_members
+            .first()
+            .and_then(|&r| inputs.get(r))
+            .map_or(0, Vec::len);
+        let mut out = Vec::with_capacity(first_len.saturating_mul(valid_members.len()));
+        if outer_count <= 1 || first_len == 0 || (first_len % outer_count) != 0 {
+            for &rep_id in valid_members {
+                out.extend_from_slice(inputs.get(rep_id).map_or(&[][..], Vec::as_slice));
+            }
+            return out;
+        }
+        let inner_len = first_len / outer_count;
+        for outer_idx in 0..outer_count {
+            let start = outer_idx.saturating_mul(inner_len);
+            let end = start.saturating_add(inner_len);
+            for &rep_id in valid_members {
+                out.extend_from_slice(
+                    inputs
+                        .get(rep_id)
+                        .and_then(|v| v.get(start..end))
+                        .unwrap_or(&[]),
+                );
+            }
+        }
+        out
+    }
+
+    /// Extracts member `pos_in_group`'s shard along `axis` from `reduced` in row-major order.
+    ///
+    /// # Arguments
+    ///
+    /// * `reduced` - Group-reduced vector (`u8` bytes or `f64` elements).
+    /// * `pos_in_group` - Zero-based position of the target member in its `replica_groups` row.
+    /// * `g_len` - Number of valid members in the group.
+    /// * `chunk_fallback` - Linear chunk width when `outer_count <= 1`.
+    /// * `outer_count` - Product of dimensions preceding `axis`.
+    #[must_use]
+    fn scatter_group_along_dim<T: Copy>(
+        reduced: &[T],
+        pos_in_group: usize,
+        g_len: usize,
+        chunk_fallback: usize,
+        outer_count: usize,
+    ) -> Vec<T> {
+        let denom = outer_count.saturating_mul(g_len.max(1));
+        if outer_count <= 1 || reduced.is_empty() || (reduced.len() % denom) != 0 {
+            let start = pos_in_group
+                .saturating_mul(chunk_fallback)
+                .min(reduced.len());
+            let end = start.saturating_add(chunk_fallback).min(reduced.len());
+            return reduced.get(start..end).unwrap_or(&[]).to_vec();
+        }
+        let in_row_len = reduced.len() / outer_count;
+        let shard_inner_len = in_row_len / g_len.max(1);
+        let mut out = Vec::with_capacity(shard_inner_len.saturating_mul(outer_count));
+        for outer_idx in 0..outer_count {
+            let start = outer_idx
+                .saturating_mul(in_row_len)
+                .saturating_add(pos_in_group.saturating_mul(shard_inner_len));
+            let end = start.saturating_add(shard_inner_len);
+            out.extend_from_slice(reduced.get(start..end).unwrap_or(&[]));
+        }
+        out
+    }
+
     /// Evaluates a multi-replica collective operation (`AllReduce`, `AllGather`, `ReduceScatter`,
     /// `AllToAll`, `CollectivePermute`, `ReplicaId`, `PartitionId`) across `replica_inputs`,
     /// honoring `attrs.replica_groups` and `attrs.source_target_pairs` when specified.
@@ -497,6 +599,13 @@ impl SpmdCollectiveRendezvousEngine {
         if num_replicas == 0 {
             return Vec::new();
         }
+        if matches!(opcode, TpuOpCode::ReplicaId | TpuOpCode::PartitionId) {
+            return (0..num_replicas)
+                .map(|coord| Self::eval_device_coordinate_id(elem_type, coord))
+                .collect();
+        }
+        let outer_count =
+            Self::collective_outer_count(attrs.input_shapes.first(), attrs.concat_dim);
         let is_sub_byte = matches!(
             elem_type,
             ElementType::S2
@@ -554,24 +663,21 @@ impl SpmdCollectiveRendezvousEngine {
                     .unwrap_or_default();
                     let g_len = valid_members.len();
                     let chunk_bytes = ((elem_count / g_len.max(1)).max(1)) * elem_bytes;
-                    let mut gathered_bytes = Vec::new();
-                    if opcode == TpuOpCode::AllGather {
-                        gathered_bytes.reserve(first_byte_len * g_len);
-                        for &rep_id in &valid_members {
-                            replica_inputs
-                                .get(rep_id)
-                                .into_iter()
-                                .for_each(|src_b| gathered_bytes.extend_from_slice(src_b));
-                        }
-                    }
+                    let gathered_bytes = if opcode == TpuOpCode::AllGather {
+                        Self::gather_group_along_dim(replica_inputs, &valid_members, outer_count)
+                    } else {
+                        Vec::new()
+                    };
                     for (pos_in_group, &rep_id) in valid_members.iter().enumerate() {
                         let out_bytes = match opcode {
                             TpuOpCode::AllGather => gathered_bytes.clone(),
-                            TpuOpCode::ReduceScatter => {
-                                let start = (pos_in_group * chunk_bytes).min(reduced_bytes.len());
-                                let end = (start + chunk_bytes).min(reduced_bytes.len());
-                                reduced_bytes.get(start..end).unwrap_or(&[]).to_vec()
-                            }
+                            TpuOpCode::ReduceScatter => Self::scatter_group_along_dim(
+                                &reduced_bytes,
+                                pos_in_group,
+                                g_len,
+                                chunk_bytes,
+                                outer_count,
+                            ),
                             TpuOpCode::CollectivePermute => {
                                 let prev_member = valid_members
                                     .get((pos_in_group + g_len - 1) % g_len)
@@ -641,11 +747,9 @@ impl SpmdCollectiveRendezvousEngine {
                 CollectiveReductionOp::Sum => 0.0,
             };
             let mut reduced = vec![init_val; elem_count];
-            let mut gathered = Vec::with_capacity(elem_count * valid_members.len());
             for &rep_id in &valid_members {
                 let empty_slice: &[f64] = &[];
                 let r_vec = unpacked.get(rep_id).map_or(empty_slice, Vec::as_slice);
-                gathered.extend_from_slice(r_vec);
                 for (dst, &val) in reduced.iter_mut().zip(r_vec.iter()) {
                     *dst = match attrs.reduce_op_kind {
                         CollectiveReductionOp::Max => dst.max(val),
@@ -655,16 +759,23 @@ impl SpmdCollectiveRendezvousEngine {
                     };
                 }
             }
+            let gathered = if opcode == TpuOpCode::AllGather {
+                Self::gather_group_along_dim(&unpacked, &valid_members, outer_count)
+            } else {
+                Vec::new()
+            };
             let g_len = valid_members.len();
             let chunk_len = (elem_count / g_len.max(1)).max(1);
             for (pos_in_group, &rep_id) in valid_members.iter().enumerate() {
                 let out_vec = match opcode {
                     TpuOpCode::AllGather => gathered.clone(),
-                    TpuOpCode::ReduceScatter => {
-                        let start = (pos_in_group * chunk_len).min(reduced.len());
-                        let end = (start + chunk_len).min(reduced.len());
-                        reduced.get(start..end).unwrap_or(&[]).to_vec()
-                    }
+                    TpuOpCode::ReduceScatter => Self::scatter_group_along_dim(
+                        &reduced,
+                        pos_in_group,
+                        g_len,
+                        chunk_len,
+                        outer_count,
+                    ),
                     TpuOpCode::CollectivePermute => {
                         let prev_member = valid_members
                             .get((pos_in_group + g_len - 1) % g_len)

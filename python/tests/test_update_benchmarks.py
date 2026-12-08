@@ -335,7 +335,7 @@ def test_parse_warm_gemm_log_and_ingest_diff_report_branches(tmp_path: Path) -> 
     populated_artifacts = tmp_path / "artifacts"
     populated_artifacts.mkdir()
     (populated_artifacts / "libtpu.so").write_bytes(b"x" * 1024)
-    (populated_artifacts / "libtpu-0.0.53.1-cp39-abi3-linux_x86_64.whl").write_bytes(b"w" * 512)
+    (populated_artifacts / "libtpu-0.0.54-cp39-abi3-linux_x86_64.whl").write_bytes(b"w" * 512)
 
     updated_full = ub.ingest_cloud_tpu_diff_report(
         base,
@@ -685,3 +685,101 @@ def test_verify_all_benchmark_budgets_and_warm_workload_rendering(tmp_path: Path
     assert "**4.00x**" in rendered_table
     assert "**3.00x**" in rendered_table
     assert "0.50x" in rendered_table
+
+    # Multi-framework `0.0.54` differential ingestion, rendering, and error branches
+    missing_fw_json = tmp_path / "missing_fw.json"
+    with pytest.raises(ub.BenchmarkUpdateError, match="Failed reading framework diff report"):
+        ub.ingest_framework_diff_report(_sample_manifest(), missing_fw_json)
+
+    empty_fw_json = tmp_path / "empty_fw.json"
+    empty_fw_json.write_text(json.dumps({"results": []}), encoding="utf-8")
+    with pytest.raises(ub.BenchmarkUpdateError, match="contains no framework results"):
+        ub.ingest_framework_diff_report(_sample_manifest(), empty_fw_json)
+
+    fw_json = tmp_path / "framework_differential_0_0_54.json"
+    fw_json.write_text(
+        json.dumps(
+            {
+                "results": [
+                    {
+                        "framework": "jax",
+                        "official": {
+                            "framework_version": "0.12.1",
+                            "device_count": 4,
+                            "device_kind": "TPU v5 lite",
+                            "cold_compile_ms": 1055.9,
+                            "warm_step_median_ms": 20.0,
+                        },
+                        "libtpu_rs": {
+                            "framework_version": "0.12.1",
+                            "device_count": 4,
+                            "device_kind": "TPU v5 lite",
+                            "cold_compile_ms": 336.5,
+                            "warm_step_median_ms": 21.9,
+                        },
+                        "cold_speedup_vs_official": 3.14,
+                        "warm_speedup_vs_official": 0.91,
+                        "max_loss_abs_delta": 1.9e-5,
+                        "parity_passed": True,
+                    },
+                    {
+                        "framework": "torchtpu",
+                        "official": {
+                            "framework_version": "2.15.0+cpu+torchtpu0.3.0",
+                            "device_count": 4,
+                            "device_kind": "TPU",
+                            "cold_compile_ms": 600.0,
+                            "warm_step_median_ms": 4.0,
+                        },
+                        "libtpu_rs": {
+                            "framework_version": "2.15.0+cpu+torchtpu0.3.0",
+                            "device_count": 4,
+                            "device_kind": "TPU",
+                            "cold_compile_ms": 800.0,
+                            "warm_step_median_ms": 2.0,
+                        },
+                        "cold_speedup_vs_official": 0.75,
+                        "warm_speedup_vs_official": 2.0,
+                        "max_loss_abs_delta": 0.0,
+                        "parity_passed": False,
+                    },
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+    fw_md = tmp_path / "FW_BENCHMARKS.md"
+    base_manifest = _sample_manifest()
+    fw_skeleton = (
+        _skeleton_markdown(base_manifest)
+        + f"\n{ub.BEGIN_FRAMEWORK_MARKER}\n\n{ub.END_FRAMEWORK_MARKER}\n"
+    )
+    fw_md.write_text(ub.update_benchmarks_markdown(fw_skeleton, base_manifest), encoding="utf-8")
+    assert (
+        ub.main(
+            [
+                "--benchmarks-md",
+                str(fw_md),
+                "--ingest-framework-report",
+                str(fw_json),
+                "--ingest-diff-report",
+                str(warm_diff_json),
+                "--run-local",
+                "--iterations",
+                "1",
+            ],
+            client_factory=_FakeClient,
+        )
+        == 0
+    )
+    fw_rendered = fw_md.read_text(encoding="utf-8")
+    assert "`jax`" in fw_rendered
+    assert "**3.14x**" in fw_rendered
+    assert "0.75x" in fw_rendered
+    assert "**2.00x**" in fw_rendered
+    assert "`FAIL`" in fw_rendered
+    preserved = ub.ingest_cloud_tpu_diff_report(
+        ub.ingest_framework_diff_report(_sample_manifest(), fw_json),
+        warm_diff_json,
+    )
+    assert len(preserved.get("multi_framework_differential", [])) == 2

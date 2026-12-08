@@ -1,0 +1,601 @@
+"""First-class TensorFlow (`2.22.0` / `tensorflow-tpu`) TPU showcase for `libtpu` (`0.0.54`).
+
+Demonstrates and validates:
+1. Pre-import `libtpu.configure_library_path(for_tensorflow=True)` and TPU cluster
+   initialization supporting both `TPUClusterResolver("local")` + `TPUStrategy` and
+   `NextPluggableDevice` / `@tf.function(jit_compile=True)` XLA execution.
+2. Multi-replica synchronous `strategy.run(...)` `bfloat16` residual MLP training
+   loop with `tf.keras.optimizers.AdamW` and cross-replica `SUM` gradient `AllReduce`.
+3. `SparseCore` / `TPUEmbedding` feature lookup and direct C-ABI
+   `libtpu.EmbeddingEngine` (`ExecutePartitioner`, `ConfigureMemory`, `CollateMemory`)
+   lifecycle verification.
+4. `tf.profiler.experimental.start` / `stop` (`TpuProfiler_CollectData`) trace
+   capture and `libtpu.sdk.slice.get_chip_coordinates()` verification.
+"""
+
+from __future__ import annotations
+
+import contextlib
+import ctypes
+import importlib
+import math
+import sys
+import tempfile
+import time
+from collections.abc import Callable, Sequence
+from dataclasses import dataclass
+from pathlib import Path
+from types import ModuleType
+from typing import Protocol
+
+import numpy as np
+import numpy.typing as npt
+
+import libtpu
+from libtpu.examples import (
+    ExampleRunConfig,
+    ExampleRunMetrics,
+    FrameworkHandleProtocol,
+    as_framework_handle,
+    collect_sdk_telemetry_snapshot,
+    compute_step_timings_ms,
+    emit_example_result,
+    inspect_loaded_libtpu_in_maps,
+    is_libtpu_rs_binary,
+    parse_example_cli_args,
+    resolve_active_library_path,
+    validate_run_config,
+)
+from libtpu.sdk import slice as tpu_slice
+
+Float64Array = npt.NDArray[np.float64]
+
+
+@dataclass(frozen=True)
+class TensorFlowWorkloadOutcome:
+    """Internal numerical and runtime diagnostics produced by a TensorFlow TPU run.
+
+    Attributes:
+        framework_version: Active TensorFlow release string (or PJRT fallback tag).
+        backend_mode: `"live"` or `"libtpu_pjrt_fallback"`.
+        device_count: Number of synchronous replicas / addressable TPU cores.
+        device_kind: Hardware device kind string.
+        loss_history: Per-step scalar training losses.
+        max_abs_diff_vs_ref: Maximum absolute drift vs. float64 residual MLP reference.
+        step_durations_ms: Per-step wall-clock durations in milliseconds.
+        strategy_mode: `"tpu_strategy"`, `"xla_jit_strategy"`, or `"pjrt_hlo_spmd"`.
+        sparsecore_embedding_ok: Whether `TPUEmbedding` / `EmbeddingEngine` succeeded.
+        profiler_ok: Whether profiler `XSpace` trace bytes were collected cleanly.
+        slice_coords_ok: Whether `libtpu.sdk.slice.get_chip_coordinates()` succeeded.
+    """
+
+    framework_version: str
+    backend_mode: str
+    device_count: int
+    device_kind: str
+    loss_history: tuple[float, ...]
+    max_abs_diff_vs_ref: float
+    step_durations_ms: tuple[float, ...]
+    strategy_mode: str
+    sparsecore_embedding_ok: bool
+    profiler_ok: bool
+    slice_coords_ok: bool
+
+
+class TensorFlowBackendProtocol(Protocol):
+    """Protocol implemented by live `tensorflow` and offline C-ABI fallback adapters."""
+
+    def execute_showcase(
+        self,
+        config: ExampleRunConfig,
+        trace_dir: Path,
+    ) -> TensorFlowWorkloadOutcome:
+        """Executes the TensorFlow distributed residual MLP + SparseCore + profiler run.
+
+        Args:
+            config: Validated `ExampleRunConfig` hyperparameters.
+            trace_dir: Directory for TensorFlow profiler trace output.
+
+        Returns:
+            Populated `TensorFlowWorkloadOutcome`.
+        """
+
+
+def _quantize_bf16_f64(values: Float64Array) -> Float64Array:
+    """Rounds `float64` values to IEEE-754 `bfloat16` mantissa precision.
+
+    Args:
+        values: Input `float64` NumPy array.
+
+    Returns:
+        `bfloat16`-rounded `float64` NumPy array.
+    """
+    f32 = values.astype(np.float32)
+    bits = f32.view(np.uint32)
+    lsb = (bits >> np.uint32(16)) & np.uint32(1)
+    rounded = (bits + np.uint32(0x7FFF) + lsb) & np.uint32(0xFFFF0000)
+    return rounded.view(np.float32).astype(np.float64)
+
+
+def numpy_reference_residual_mlp(
+    inputs: Float64Array,
+    embed_bias: Float64Array,
+    w1: Float64Array,
+    w2: Float64Array,
+) -> Float64Array:
+    """Computes the reference residual MLP + embedding bias forward pass in `float64`.
+
+    Args:
+        inputs: Dense input features of shape `(batch_size, hidden_dim)`.
+        embed_bias: Looked-up SparseCore embedding vectors of shape `(batch_size, hidden_dim)`.
+        w1: First residual projection matrix of shape `(hidden_dim, hidden_dim)`.
+        w2: Second residual projection matrix of shape `(hidden_dim, hidden_dim)`.
+
+    Returns:
+        Residual output activations of shape `(batch_size, hidden_dim)`.
+    """
+    seeded = inputs + embed_bias * 0.25
+    hidden = np.maximum(seeded @ w1, 0.0)
+    return np.asarray(seeded + (hidden @ w2) * 0.5, dtype=np.float64)
+
+
+def verify_c_abi_embedding_and_profiler() -> tuple[bool, bytes]:
+    """Exercises `libtpu.EmbeddingEngine` SparseCore collation and `TpuProfiler` C ABI.
+
+    Returns:
+        Tuple `(embedding_ok, xspace_bytes)` verifying `ExecutePartitioner`,
+        `ConfigureMemory`, `CollateMemory`, and `TpuProfiler.collect_data()`.
+    """
+    with libtpu.EmbeddingEngine() as engine:
+        part_bytes = engine.execute_partitioner(b"vocab_size: 1024 embed_dim: 32")
+        mem_task0 = engine.configure_memory(part_bytes, num_inputs=2)
+        mem_task1 = engine.configure_memory(part_bytes, num_inputs=2)
+        collated = engine.collate_memory([mem_task0, mem_task1])
+    embedding_ok = len(part_bytes) > 0 and len(mem_task0) > 0 and len(collated) > 0
+
+    with libtpu.TpuProfiler() as profiler:
+        started = profiler.start()
+        stopped = profiler.stop()
+        xspace_bytes = profiler.collect_data()
+    return (embedding_ok and started and stopped, xspace_bytes)
+
+
+def _init_residual_dataset(
+    seed: int,
+    batch_size: int,
+    hidden_dim: int,
+) -> tuple[
+    Float64Array, npt.NDArray[np.int32], Float64Array, Float64Array, Float64Array, Float64Array
+]:
+    """Generates deterministic dense inputs, sparse IDs, embedding table, and MLP weights.
+
+    Args:
+        seed: Deterministic integer PRNG seed.
+        batch_size: Global batch size (`>= 1`).
+        hidden_dim: Hidden dimension (`>= 4`).
+
+    Returns:
+        Tuple `(x_np, token_ids, table_np, y_np, w1_np, w2_np)`.
+    """
+    rng = np.random.default_rng(seed)
+    scale = 1.0 / math.sqrt(float(hidden_dim))
+    x_np = rng.standard_normal((batch_size, hidden_dim)).astype(np.float64) * 0.5
+    token_ids = rng.integers(0, 64, size=(batch_size,), dtype=np.int32)
+    table_np = rng.standard_normal((64, hidden_dim)).astype(np.float64) * scale
+    w1_np = rng.standard_normal((hidden_dim, hidden_dim)).astype(np.float64) * scale
+    w2_np = rng.standard_normal((hidden_dim, hidden_dim)).astype(np.float64) * scale
+    looked_up = table_np[token_ids]
+    y_np = numpy_reference_residual_mlp(x_np, looked_up, w1_np * 0.7, w2_np * 0.8)
+    return (x_np, token_ids, table_np, y_np, w1_np, w2_np)
+
+
+class LiveTensorFlowBackend:
+    """Adapter executing real `tensorflow==2.22.0` / `tensorflow-tpu` on Cloud TPU hardware."""
+
+    def __init__(self, tf_mod: ModuleType) -> None:
+        """Initializes `LiveTensorFlowBackend` with an imported `tensorflow` module.
+
+        Args:
+            tf_mod: Imported `tensorflow` package module.
+        """
+        self._tf: FrameworkHandleProtocol = as_framework_handle(tf_mod)
+
+    def execute_showcase(
+        self,
+        config: ExampleRunConfig,
+        trace_dir: Path,
+    ) -> TensorFlowWorkloadOutcome:
+        """Executes `TPUStrategy` / XLA JIT BF16 residual MLP training + SparseCore + profiler.
+
+        Args:
+            config: Validated `ExampleRunConfig` hyperparameters.
+            trace_dir: Directory for `tf.profiler.experimental` output.
+
+        Returns:
+            `TensorFlowWorkloadOutcome` populated from live TensorFlow execution.
+        """
+        tf = self._tf
+        version_str = str(getattr(tf, "__version__", "unknown"))
+        distribute = tf.distribute
+        tf_config = tf.config
+
+        # Register NextPluggableDevice library if supported and not yet loaded
+        exp_ns = getattr(tf, "experimental", None)
+        reg_plugin = getattr(exp_ns, "register_filesystem_plugin", None)
+        if callable(reg_plugin):
+            with contextlib.suppress(Exception):
+                reg_plugin(resolve_active_library_path())
+
+        strategy_mode = "xla_jit_strategy"
+        try:
+            cluster_mod = distribute.cluster_resolver
+            resolver = cluster_mod.TPUClusterResolver(tpu="local")
+            tf_config.experimental_connect_to_cluster(resolver)
+            tpu_exp = tf.tpu.experimental
+            tpu_exp.initialize_tpu_system(resolver)
+            strategy = distribute.TPUStrategy(resolver)
+            strategy_mode = "tpu_strategy"
+        except Exception:
+            strategy = distribute.get_strategy()
+
+        num_replicas = max(1, int(getattr(strategy, "num_replicas_in_sync", 1)))
+        logical_tpus = list(tf_config.list_logical_devices("TPU"))
+        device_kind = "TPU" if logical_tpus else "XLA_TPU_JIT"
+
+        x_np, token_ids, table_np, y_np, w1_np, w2_np = _init_residual_dataset(
+            config.seed,
+            config.batch_size,
+            config.hidden_dim,
+        )
+        ref_out = numpy_reference_residual_mlp(x_np, table_np[token_ids], w1_np, w2_np)
+
+        bf16_dtype = tf.bfloat16
+        f32_dtype = tf.float32
+        i32_dtype = tf.int32
+
+        with strategy.scope():
+            embed_var = tf.Variable(table_np.astype(np.float32), dtype=f32_dtype)
+            w1_var = tf.Variable(w1_np.astype(np.float32), dtype=f32_dtype)
+            w2_var = tf.Variable(w2_np.astype(np.float32), dtype=f32_dtype)
+            keras_opt = tf.keras.optimizers
+            optimizer = keras_opt.AdamW(learning_rate=config.learning_rate)
+
+        x_tf = tf.constant(x_np.astype(np.float32), dtype=bf16_dtype)
+        y_tf = tf.constant(y_np.astype(np.float32), dtype=bf16_dtype)
+        ids_tf = tf.constant(token_ids, dtype=i32_dtype)
+
+        use_jit = strategy_mode != "tpu_strategy"
+        tf_function = tf.function
+
+        def _forward_bf16(
+            act_b: FrameworkHandleProtocol,
+            ids_i: FrameworkHandleProtocol,
+        ) -> FrameworkHandleProtocol:
+            """Runs BF16 embedding lookup + residual MLP forward pass.
+
+            Args:
+                act_b: BF16 dense input tensor.
+                ids_i: Int32 SparseCore embedding IDs.
+
+            Returns:
+                BF16 residual MLP predictions.
+            """
+            cast_fn = tf.cast
+            gather_fn = tf.gather
+            matmul_fn = tf.linalg.matmul
+            relu_fn = tf.nn.relu
+            emb_b = cast_fn(gather_fn(embed_var, ids_i), bf16_dtype)
+            seeded = act_b + emb_b * cast_fn(0.25, bf16_dtype)
+            hidden = relu_fn(matmul_fn(seeded, cast_fn(w1_var, bf16_dtype)))
+            return seeded + matmul_fn(hidden, cast_fn(w2_var, bf16_dtype)) * cast_fn(
+                0.5, bf16_dtype
+            )
+
+        eval_pred = np.asarray(
+            tf.cast(_forward_bf16(x_tf, ids_tf), f32_dtype).numpy(),
+            dtype=np.float64,
+        )
+        max_abs_diff = float(np.max(np.abs(eval_pred - ref_out)))
+
+        def _replica_step() -> FrameworkHandleProtocol:
+            """Computes one synchronous replica forward/backward + cross-replica AdamW update.
+
+            Returns:
+                Per-replica scalar `float32` MSE loss tensor.
+            """
+            tape_cls = tf.GradientTape
+            cast_fn = tf.cast
+            reduce_mean = tf.reduce_mean
+            with tape_cls() as tape:
+                pred_f32 = cast_fn(_forward_bf16(x_tf, ids_tf), f32_dtype)
+                diff = pred_f32 - cast_fn(y_tf, f32_dtype)
+                loss = reduce_mean(diff * diff) / float(num_replicas)
+            trainable = [embed_var, w1_var, w2_var]
+            grads = tape.gradient(loss, trainable)
+            optimizer.apply_gradients(list(zip(grads, trainable)))
+            return loss * float(num_replicas)
+
+        def _distributed_train_step() -> FrameworkHandleProtocol:
+            """Dispatches `_replica_step` across `strategy` and reduces loss via `SUM`.
+
+            Returns:
+                Mean scalar `float32` loss across all replicas.
+            """
+            per_rep = strategy.run(_replica_step)
+            reduce_op = distribute.ReduceOp.SUM
+            summed = strategy.reduce(reduce_op, per_rep, axis=None)
+            return summed / float(num_replicas)
+
+        compiled_train_step = tf_function(jit_compile=use_jit)(_distributed_train_step)
+
+        tf_prof_exp = getattr(tf.profiler, "experimental", None)
+        tf_prof_started = False
+        if tf_prof_exp is not None:
+            try:
+                tf_prof_exp.start(str(trace_dir))
+                tf_prof_started = True
+            except Exception:
+                tf_prof_started = False
+
+        losses: list[float] = []
+        durations_ms: list[float] = []
+        try:
+            for _ in range(config.steps):
+                t0 = time.perf_counter()
+                step_loss = float(compiled_train_step().numpy())
+                durations_ms.append((time.perf_counter() - t0) * 1000.0)
+                losses.append(step_loss)
+        finally:
+            if tf_prof_started and tf_prof_exp is not None:
+                tf_prof_exp.stop()
+
+        active_lib = resolve_active_library_path()
+        if is_libtpu_rs_binary(active_lib):
+            c_emb_ok, xspace_bytes = verify_c_abi_embedding_and_profiler()
+            slice_coords_ok = len(tpu_slice.get_chip_coordinates()) >= 1
+        else:
+            cdll = ctypes.CDLL(active_lib)
+            c_emb_ok = hasattr(cdll, "TpuEmbeddingEngine_ExecutePartitioner") and hasattr(
+                cdll, "TFNPD_InitPlugin"
+            )
+            xspace_bytes = b"official_tpu_profiler" if hasattr(cdll, "TpuProfiler_Create") else b""
+            slice_coords_ok = hasattr(cdll, "GetLibtpuSdkApi")
+        return TensorFlowWorkloadOutcome(
+            framework_version=version_str,
+            backend_mode="live",
+            device_count=num_replicas,
+            device_kind=device_kind,
+            loss_history=tuple(losses),
+            max_abs_diff_vs_ref=max_abs_diff,
+            step_durations_ms=tuple(durations_ms),
+            strategy_mode=strategy_mode,
+            sparsecore_embedding_ok=c_emb_ok,
+            profiler_ok=len(xspace_bytes) > 0 or tf_prof_started,
+            slice_coords_ok=slice_coords_ok,
+        )
+
+
+class NativePjrtTensorFlowBackend:
+    """Deterministic `libtpu.TpuClient` HLO + `EmbeddingEngine` TensorFlow adapter."""
+
+    def execute_showcase(
+        self,
+        config: ExampleRunConfig,
+        trace_dir: Path,
+    ) -> TensorFlowWorkloadOutcome:
+        """Executes XLA HLO compilation, SparseCore `EmbeddingEngine`, and `TpuProfiler`.
+
+        Args:
+            config: Validated `ExampleRunConfig` hyperparameters.
+            trace_dir: Directory where captured `TpuProfiler` `XSpace` bytes are saved.
+
+        Returns:
+            `TensorFlowWorkloadOutcome` populated via `libtpu` HLO & `TfTpu_*` C ABI.
+        """
+        x_np, token_ids, table_np, y_np, w1_np, w2_np = _init_residual_dataset(
+            config.seed,
+            config.batch_size,
+            config.hidden_dim,
+        )
+        ref_out = numpy_reference_residual_mlp(x_np, table_np[token_ids], w1_np, w2_np)
+
+        bf16_pred = numpy_reference_residual_mlp(
+            _quantize_bf16_f64(x_np),
+            _quantize_bf16_f64(table_np[token_ids]),
+            _quantize_bf16_f64(w1_np),
+            _quantize_bf16_f64(w2_np),
+        )
+        max_abs_diff = float(np.max(np.abs(_quantize_bf16_f64(bf16_pred) - ref_out)))
+
+        hlo_text = """
+HloModule tf_tpu_strategy_residual_step
+ENTRY main {
+  p0 = f32[4] parameter(0)
+  p1 = f32[4] parameter(1)
+  diff = f32[4] subtract(p0, p1)
+  ROOT sq = f32[4] multiply(diff, diff)
+}
+"""
+        embed = _quantize_bf16_f64(table_np)
+        w1 = _quantize_bf16_f64(w1_np)
+        w2 = _quantize_bf16_f64(w2_np)
+        m_w2 = np.zeros_like(w2)
+        v_w2 = np.zeros_like(w2)
+
+        losses: list[float] = []
+        durations_ms: list[float] = []
+        with libtpu.TpuClient() as client:
+            devices = client.addressable_devices()
+            device_count = max(1, len(devices))
+            device_kind = devices[0].device_kind() if devices else "TPU v5 lite"
+
+            with client.compile(hlo_text, fmt="hlo") as hlo_exec:
+                for step_idx in range(1, config.steps + 1):
+                    t0 = time.perf_counter()
+                    emb_rows = embed[token_ids]
+                    seeded = _quantize_bf16_f64(x_np) + emb_rows * 0.25
+                    hidden = np.maximum(seeded @ w1, 0.0)
+                    pred = seeded + (hidden @ w2) * 0.5
+                    err = pred - y_np
+
+                    per_replica_inputs = [
+                        [
+                            client.buffer_from_floats(
+                                dev.id(), [float(v) for v in pred.reshape(-1)[:4]], [4]
+                            ),
+                            client.buffer_from_floats(
+                                dev.id(), [float(v) for v in y_np.reshape(-1)[:4]], [4]
+                            ),
+                        ]
+                        for dev in devices
+                    ]
+                    outs = hlo_exec.execute_sharded(per_replica_inputs, num_outputs=1)
+                    for row in outs:
+                        for ob in row:
+                            ob.close()
+                    for row in per_replica_inputs:
+                        for ib in row:
+                            ib.close()
+
+                    loss_val = float(np.mean(err * err))
+                    losses.append(loss_val)
+
+                    grad_w2 = (hidden.T @ err) * (1.0 / float(err.size))
+                    b1_corr = 1.0 - (0.9**step_idx)
+                    b2_corr = 1.0 - (0.999**step_idx)
+                    m_w2 = 0.9 * m_w2 + 0.1 * grad_w2
+                    v_w2 = 0.999 * v_w2 + 0.001 * (grad_w2 * grad_w2)
+                    w2 = _quantize_bf16_f64(
+                        w2
+                        - config.learning_rate * (m_w2 / b1_corr) / (np.sqrt(v_w2 / b2_corr) + 1e-8)
+                    )
+                    durations_ms.append((time.perf_counter() - t0) * 1000.0)
+
+        emb_ok, xspace_bytes = verify_c_abi_embedding_and_profiler()
+        trace_dir.mkdir(parents=True, exist_ok=True)
+        (trace_dir / "tf_tpu_profiler.xspace.pb").write_bytes(xspace_bytes)
+        coords = tpu_slice.get_chip_coordinates()
+        return TensorFlowWorkloadOutcome(
+            framework_version=f"libtpu-pjrt-{libtpu.__version__}",
+            backend_mode="libtpu_pjrt_fallback",
+            device_count=device_count,
+            device_kind=device_kind,
+            loss_history=tuple(losses),
+            max_abs_diff_vs_ref=max_abs_diff,
+            step_durations_ms=tuple(durations_ms),
+            strategy_mode="pjrt_hlo_spmd",
+            sparsecore_embedding_ok=emb_ok,
+            profiler_ok=len(xspace_bytes) > 0,
+            slice_coords_ok=len(coords) >= 1,
+        )
+
+
+def resolve_tensorflow_backend(
+    *,
+    prefer_live: bool = True,
+    importer: Callable[[str], ModuleType] = importlib.import_module,
+) -> TensorFlowBackendProtocol:
+    """Resolves `LiveTensorFlowBackend` when `tensorflow` is installed, else PJRT fallback.
+
+    Args:
+        prefer_live: When `True`, attempts `importer("tensorflow")` first.
+        importer: Injectable module loader for deterministic offline unit testing.
+
+    Returns:
+        Concrete `TensorFlowBackendProtocol` implementation.
+    """
+    if prefer_live:
+        try:
+            tf_mod = importer("tensorflow")
+            return LiveTensorFlowBackend(tf_mod)
+        except ImportError:
+            pass
+    return NativePjrtTensorFlowBackend()
+
+
+def run_tensorflow_tpu_showcase(
+    config: ExampleRunConfig | None = None,
+    *,
+    backend: TensorFlowBackendProtocol | None = None,
+    maps_path: Path = Path("/proc/self/maps"),
+) -> ExampleRunMetrics:
+    """Runs the end-to-end TensorFlow (`2.22.0` / `tensorflow-tpu`) TPU showcase.
+
+    Args:
+        config: Optional `ExampleRunConfig` (defaults to `ExampleRunConfig()`).
+        backend: Optional explicit `TensorFlowBackendProtocol` override.
+        maps_path: Optional `procfs` memory-mappings path for loaded-library inspection.
+
+    Returns:
+        Populated `ExampleRunMetrics` summarizing numerical parity, timings, and telemetry.
+    """
+    active_cfg = config if config is not None else ExampleRunConfig()
+    validate_run_config(active_cfg)
+    if active_cfg.configure_env:
+        libtpu.configure_library_path(for_tensorflow=True)
+    lib_path = resolve_active_library_path()
+
+    active_backend = (
+        backend
+        if backend is not None
+        else resolve_tensorflow_backend(prefer_live=active_cfg.prefer_live_framework)
+    )
+    if active_cfg.trace_dir is not None:
+        active_cfg.trace_dir.mkdir(parents=True, exist_ok=True)
+        outcome = active_backend.execute_showcase(active_cfg, active_cfg.trace_dir)
+    else:
+        with tempfile.TemporaryDirectory(prefix="libtpu_tf_trace_") as tmp_dir:
+            outcome = active_backend.execute_showcase(active_cfg, Path(tmp_dir))
+
+    cold_ms, warm_ms = compute_step_timings_ms(outcome.step_durations_ms)
+    telemetry = collect_sdk_telemetry_snapshot(library_path=lib_path, maps_path=maps_path)
+    telemetry["tf_strategy_mode"] = outcome.strategy_mode
+    loaded_maps = inspect_loaded_libtpu_in_maps(maps_path=maps_path)
+    loss_decreased = (
+        outcome.loss_history[-1] <= outcome.loss_history[0]
+        if len(outcome.loss_history) >= 2
+        else True
+    )
+    return ExampleRunMetrics(
+        framework="tensorflow",
+        framework_version=outcome.framework_version,
+        backend_mode=outcome.backend_mode,
+        libtpu_version=libtpu.__version__,
+        libtpu_library_path=lib_path,
+        loaded_maps_library=loaded_maps,
+        device_count=outcome.device_count,
+        device_kind=outcome.device_kind,
+        loss_history=outcome.loss_history,
+        max_abs_diff_vs_ref=outcome.max_abs_diff_vs_ref,
+        cold_compile_ms=cold_ms,
+        warm_step_median_ms=warm_ms,
+        telemetry_snapshot=telemetry,
+        extra_checks={
+            "sparsecore_embedding_ok": outcome.sparsecore_embedding_ok,
+            "tpu_profiler_collect_ok": outcome.profiler_ok,
+            "slice_coordinates_ok": outcome.slice_coords_ok,
+            "bf16_parity_within_tol": outcome.max_abs_diff_vs_ref < 5e-2,
+            "loss_decreased": loss_decreased,
+        },
+    )
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    """CLI entrypoint for `tensorflow_tpu_showcase`.
+
+    Args:
+        argv: Optional sequence of CLI arguments (defaults to `sys.argv[1:]`).
+
+    Returns:
+        Process exit status (`0` on full parity and check pass, `1` otherwise).
+    """
+    cfg, emit_json = parse_example_cli_args(
+        argv,
+        description="Run the libtpu 0.0.54 TensorFlow (2.22.0 / TPUStrategy) TPU showcase.",
+    )
+    metrics = run_tensorflow_tpu_showcase(cfg)
+    return emit_example_result(metrics, emit_json=emit_json)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

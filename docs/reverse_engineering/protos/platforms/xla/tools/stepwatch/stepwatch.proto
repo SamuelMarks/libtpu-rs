@@ -1,0 +1,89 @@
+syntax = "proto2";
+package xla.tools.stepwatch;
+message StepWatchConfig {
+  enum Stat {
+    STAT_UNSPECIFIED = 0;
+    MEAN = 1;
+    P95 = 2;
+    P99 = 3;
+  }
+  enum SlowdownCause {
+    CAUSE_UNSPECIFIED = 0;
+    MXLA_H2D_DMA = 1;
+    MXLA_D2H_DMA = 2;
+    MXLA_HOST_COMPUTE = 3;
+    MXLA_DCN_TX = 4;
+    MXLA_DCN_RX = 5;
+  }
+  message WatchedMetric {
+    optional string metric_name = 1;
+    repeated string group_by_fields = 2;
+    repeated .xla.tools.stepwatch.StepWatchConfig.Stat stats_to_check = 3;
+    optional double ewma_ratio_threshold = 4 [default = 3];
+    optional double min_abs_value = 5 [default = 20000];
+    optional int64 min_samples_for_percentile = 6 [default = 4];
+    optional .xla.tools.stepwatch.StepWatchConfig.SlowdownCause cause = 7;
+    optional double job_median_multiplier = 8 [default = 4];
+    optional int32 min_baseline_workers = 9 [default = 8];
+    optional double fallback_abs_ceiling = 10 [default = 25000];
+  }
+  repeated .xla.tools.stepwatch.StepWatchConfig.WatchedMetric metrics = 1;
+  optional int32 sampling_period_seconds = 2 [default = 15];
+  optional int32 samples_to_keep = 3 [default = 2];
+  optional int32 max_timeout_reports_per_minute = 4 [default = 2];
+  optional int32 baseline_window_seconds = 5 [default = 60];
+  optional int32 report_every_n_samples = 6 [default = 2];
+  optional int32 target_baseline_samples = 7 [default = 64];
+}
+message MetricWindowDelta {
+  message BucketSummary {
+    repeated string group_field_values = 1;
+    optional int64 delta_count = 2;
+    optional double mean = 3;
+    optional double p95 = 4;
+    optional double p99 = 5;
+  }
+  optional string metric_name = 1;
+  optional int64 window_start_unix_ms = 2;
+  optional int64 window_end_unix_ms = 3;
+  repeated .xla.tools.stepwatch.MetricWindowDelta.BucketSummary buckets = 4;
+}
+message ReportStepWatchRequest {
+  enum TriggerReason {
+    TRIGGER_UNSPECIFIED = 0;
+    BASELINE_SAMPLE = 1;
+    STREAMZ_OUTLIER = 2;
+    SFLAG_TIMEOUT = 3;
+  }
+  optional int32 slice_id = 1;
+  optional int32 host_id = 2;
+  optional string hostname = 3;
+  optional .xla.tools.stepwatch.ReportStepWatchRequest.TriggerReason reason = 4;
+  optional int64 timestamp_unix_ms = 5;
+  repeated .xla.tools.stepwatch.MetricWindowDelta metric_deltas = 6;
+}
+message ReportStepWatchResponse {
+}
+message StepWatchCulprit {
+  optional int32 slice_id = 1 [default = -1];
+  optional int32 host_id = 2 [default = -1];
+  optional string hostname = 3;
+  optional .xla.tools.stepwatch.StepWatchConfig.SlowdownCause cause = 4;
+  optional string metric_name = 5;
+  repeated string group_field_values = 6;
+  optional double observed_stat = 7;
+  optional double job_baseline_median = 8;
+  optional string summary = 9;
+}
+message StepWatchDiagnosis {
+  optional int64 diagnosis_timestamp_unix_ms = 1;
+  optional int64 earliest_event_timestamp_unix_ms = 2;
+  optional .xla.tools.stepwatch.StepWatchConfig.SlowdownCause cause = 3;
+  optional .xla.tools.stepwatch.StepWatchCulprit primary_culprit = 4;
+  repeated .xla.tools.stepwatch.StepWatchCulprit secondary_candidates = 5;
+  optional int32 num_reporting_workers = 6;
+  optional string human_readable_summary = 7;
+}
+service StepWatchService {
+  rpc ReportStepWatch(.xla.tools.stepwatch.ReportStepWatchRequest) returns (.xla.tools.stepwatch.ReportStepWatchResponse);
+}

@@ -1,4 +1,4 @@
-//! PJRT ABI Version, Shardings, and TPU Executable extension entrypoints (`0.0.53.1`).
+//! PJRT ABI Version, Shardings, and TPU Executable extension entrypoints (`0.0.54`).
 //!
 //! Implements `PJRT_AbiVersion_Extension`, `PJRT_Shardings_Extension`, and `PJRT_TpuExecutable_Extension`.
 
@@ -43,8 +43,8 @@ pub const TPU_PLATFORM_ID: u64 = u32::from_be_bytes(*b"TPU\0") as u64;
 ///
 /// * `platform_id` - Numeric 64-bit platform identifier.
 /// * `major` - PJRT ABI major version (`0`).
-/// * `minor` - PJRT ABI minor version (`117`).
-/// * `patch` - `libtpu` patch release (`1` for `0.0.53.1`).
+/// * `minor` - PJRT ABI minor version (`119`).
+/// * `patch` - `libtpu` patch release (`0` for `0.0.54`).
 /// * `generation` - Target [`TpuGeneration`].
 fn encode_runtime_abi_proto(
     platform_id: u64,
@@ -56,7 +56,7 @@ fn encode_runtime_abi_proto(
     use libtpu_core::proto::ProtoSchemaMessage as _;
     libtpu_core::proto::RuntimeAbiVersionProto {
         platform: platform_id,
-        version: format!("{major}.{minor}.{patch}-0.0.53.1-{generation}").into_bytes(),
+        version: format!("{major}.{minor}.{patch}-0.0.54-{generation}").into_bytes(),
     }
     .encode_proto()
 }
@@ -67,8 +67,8 @@ fn encode_runtime_abi_proto(
 ///
 /// * `platform_id` - Numeric 64-bit platform identifier.
 /// * `major` - PJRT ABI major version (`0`).
-/// * `minor` - PJRT ABI minor version (`117`).
-/// * `patch` - `libtpu` patch release (`1` for `0.0.53.1`).
+/// * `minor` - PJRT ABI minor version (`119`).
+/// * `patch` - `libtpu` patch release (`0` for `0.0.54`).
 /// * `generation` - Target [`TpuGeneration`].
 fn encode_executable_abi_proto(
     platform_id: u64,
@@ -80,13 +80,13 @@ fn encode_executable_abi_proto(
     use libtpu_core::proto::ProtoSchemaMessage as _;
     libtpu_core::proto::ExecutableAbiVersionProto {
         platform: platform_id,
-        version: format!("{major}.{minor}.{patch}-0.0.53.1-{generation}").into_bytes(),
+        version: format!("{major}.{minor}.{patch}-0.0.54-{generation}").into_bytes(),
     }
     .encode_proto()
 }
 
 /// Parses `(major, minor, patch, generation)` from a serialized ABI version tag string
-/// such as `"0.117.1-0.0.53.1-v6e"` or `"0.117"`.
+/// such as `"0.119.0-0.0.54-v6e"`, `"0.117.1-0.0.53.1-v6e"`, or `"0.119"`.
 ///
 /// # Arguments
 ///
@@ -94,17 +94,17 @@ fn encode_executable_abi_proto(
 fn parse_abi_version_tag(version_bytes: &[u8]) -> (u32, u32, u32, TpuGeneration) {
     let default_gen = global_init_config().generation;
     let Ok(text) = std::str::from_utf8(version_bytes) else {
-        return (0, 117, 1, default_gen);
+        return (0, 119, 0, default_gen);
     };
     let mut dash_parts = text.split('-');
-    let semver_part = dash_parts.next().unwrap_or("0.117.1");
+    let semver_part = dash_parts.next().unwrap_or("0.119.0");
     let mut nums = semver_part.split('.');
     let major = nums.next().and_then(|s| s.parse::<u32>().ok()).unwrap_or(0);
     let minor = nums
         .next()
         .and_then(|s| s.parse::<u32>().ok())
-        .unwrap_or(117);
-    let patch = nums.next().and_then(|s| s.parse::<u32>().ok()).unwrap_or(1);
+        .unwrap_or(119);
+    let patch = nums.next().and_then(|s| s.parse::<u32>().ok()).unwrap_or(0);
     let parsed_gen = text
         .rsplit('-')
         .next()
@@ -146,8 +146,8 @@ unsafe fn handle_abi_version_client_runtime(args: &mut PJRT_Client_RuntimeAbiVer
             c.inner.topology.spec.generation
         });
     let major = u32::try_from(crate::pjrt_types::PJRT_API_MAJOR).unwrap_or(0);
-    let minor = u32::try_from(crate::pjrt_types::PJRT_API_MINOR).unwrap_or(117);
-    let patch = 1_u32;
+    let minor = u32::try_from(crate::pjrt_types::PJRT_API_MINOR).unwrap_or(119);
+    let patch = 0_u32;
     let proto_bytes = encode_runtime_abi_proto(TPU_PLATFORM_ID, major, minor, patch, generation);
     args.abi_version = box_registered_handle(PJRT_AbiVersion_Holder {
         platform_id: TPU_PLATFORM_ID,
@@ -174,8 +174,8 @@ unsafe fn handle_abi_version_executable_get(args: &mut PJRT_Executable_GetAbiVer
     let generation = unsafe { args.executable.as_ref() }
         .map_or_else(effective_default_generation, generation_for_executable);
     let major = u32::try_from(crate::pjrt_types::PJRT_API_MAJOR).unwrap_or(0);
-    let minor = u32::try_from(crate::pjrt_types::PJRT_API_MINOR).unwrap_or(117);
-    let patch = 1_u32;
+    let minor = u32::try_from(crate::pjrt_types::PJRT_API_MINOR).unwrap_or(119);
+    let patch = 0_u32;
     let proto_bytes = encode_executable_abi_proto(TPU_PLATFORM_ID, major, minor, patch, generation);
     args.abi_version = box_registered_handle(PJRT_AbiVersion_Holder {
         platform_id: TPU_PLATFORM_ID,
@@ -413,8 +413,8 @@ unsafe fn handle_abi_version_runtime_to_proto(args: &mut PJRT_AbiVersion_ToProto
             encode_runtime_abi_proto(
                 TPU_PLATFORM_ID,
                 u32::try_from(crate::pjrt_types::PJRT_API_MAJOR).unwrap_or(0),
-                u32::try_from(crate::pjrt_types::PJRT_API_MINOR).unwrap_or(117),
-                1,
+                u32::try_from(crate::pjrt_types::PJRT_API_MINOR).unwrap_or(119),
+                0,
                 global_init_config().generation,
             )
         },
@@ -521,8 +521,8 @@ unsafe fn handle_abi_version_executable_to_proto(args: &mut PJRT_AbiVersion_ToPr
             encode_executable_abi_proto(
                 TPU_PLATFORM_ID,
                 u32::try_from(crate::pjrt_types::PJRT_API_MAJOR).unwrap_or(0),
-                u32::try_from(crate::pjrt_types::PJRT_API_MINOR).unwrap_or(117),
-                1,
+                u32::try_from(crate::pjrt_types::PJRT_API_MINOR).unwrap_or(119),
+                0,
                 global_init_config().generation,
             )
         },
@@ -617,7 +617,7 @@ unsafe fn handle_abi_version_runtime_from_proto(
     let decoded = if proto_bytes.is_empty() {
         libtpu_core::proto::RuntimeAbiVersionProto {
             platform: TPU_PLATFORM_ID,
-            version: Vec::from(&b"0.117.1"[..]),
+            version: Vec::from(&b"0.119.0"[..]),
         }
     } else {
         libtpu_core::proto::RuntimeAbiVersionProto::decode_proto(&proto_bytes)?
@@ -684,7 +684,7 @@ unsafe fn handle_abi_version_executable_from_proto(
     let decoded = if proto_bytes.is_empty() {
         libtpu_core::proto::ExecutableAbiVersionProto {
             platform: TPU_PLATFORM_ID,
-            version: Vec::from(&b"0.117.1"[..]),
+            version: Vec::from(&b"0.119.0"[..]),
         }
     } else {
         libtpu_core::proto::ExecutableAbiVersionProto::decode_proto(&proto_bytes)?
@@ -1308,7 +1308,7 @@ pub unsafe extern "C" fn PJRT_TpuExecutable_IsCancellationPlaceholderError(
 unsafe fn handle_tpu_executable_get_fingerprint(args: &mut PJRT_TpuExecutable_GetFingerprint_Args) {
     // SAFETY: `args.executable` is null or a valid `PJRT_Executable*`.
     let fp = unsafe { args.executable.as_ref() }.map_or_else(
-        || String::from("libtpu-rs-0.0.53.1-default"),
+        || String::from("libtpu-rs-0.0.54-default"),
         |e| e.inner.program.fingerprint.clone(),
     );
     let (ptr, len, holder) = box_serialized_artifact(fp.into_bytes());

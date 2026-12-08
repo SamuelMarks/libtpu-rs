@@ -1,4 +1,4 @@
-//! PJRT Multi-Slice and Megascale extension entrypoints (`0.0.53.1`).
+//! PJRT Multi-Slice and Megascale extension entrypoints (`0.0.54`).
 //!
 //! Implements `PJRT_MultiSlice_Extension` (`64` bytes) and `PJRT_Megascale_Extension` (`288` bytes).
 
@@ -1458,7 +1458,7 @@ pub unsafe extern "C" fn PJRT_Megascale_AbortCollectives(
     }
 }
 
-/// Strongly-typed handler for [`PJRT_Megascale_DiscoverSlices`] (`0.0.53.1`).
+/// Strongly-typed handler for [`PJRT_Megascale_DiscoverSlices`] (`0.0.54`).
 ///
 /// # Arguments
 ///
@@ -1509,7 +1509,7 @@ pub unsafe extern "C" fn PJRT_Megascale_DiscoverSlices(
     }
 }
 
-/// Strongly-typed handler for [`PJRT_Megascale_MultiSliceConfig_GetIncarnationId`] (`0.0.53.1`).
+/// Strongly-typed handler for [`PJRT_Megascale_MultiSliceConfig_GetIncarnationId`] (`0.0.54`).
 ///
 /// # Arguments
 ///
@@ -1637,7 +1637,7 @@ pub unsafe extern "C" fn PJRT_Megascale_MultiSliceConfig_GetNumHosts(
     })
 }
 
-/// Strongly-typed handler for [`PJRT_Megascale_GlobalBarrier`] (`0.0.53.1`).
+/// Strongly-typed handler for [`PJRT_Megascale_GlobalBarrier`] (`0.0.54`).
 ///
 /// # Arguments
 ///

@@ -1,0 +1,26 @@
+syntax = "proto3";
+package xla.emitters;
+import "third_party/tensorflow/compiler/xla/service/buffer_assignment.proto";
+import "third_party/tensorflow/compiler/xla/shape_util.proto";
+import "third_party/tensorflow/compiler/xla/xla_data.proto";
+message KernelArgumentProto {
+  .xla.ShapeProto shape = 1;
+  optional .xla.buffer_assignment.BufferAllocationSliceProto slice = 2;
+  bool aliased = 3;
+  int64 alignment = 4;
+  bool written = 5;
+  bool invariant = 6;
+  int64 slice_index = 7;
+}
+message KernelArgumentsProto {
+  message ArgumentPositionsProto {
+    message ResultPositionProto {
+      .xla.ShapeIndexProto shape_index = 1;
+      int64 position = 2;
+    }
+    repeated int64 operands = 1;
+    repeated .xla.emitters.KernelArgumentsProto.ArgumentPositionsProto.ResultPositionProto results = 2;
+  }
+  repeated .xla.emitters.KernelArgumentProto args = 1;
+  optional .xla.emitters.KernelArgumentsProto.ArgumentPositionsProto positions = 2;
+}

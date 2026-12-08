@@ -1,4 +1,4 @@
-//! PJRT Collectives and Cross-Host Transfers extension entrypoints (`0.0.53.1`).
+//! PJRT Collectives and Cross-Host Transfers extension entrypoints (`0.0.54`).
 //!
 //! Implements `PJRT_Collectives_Extension` and `PJRT_CrossHostTransfers_Extension`.
 

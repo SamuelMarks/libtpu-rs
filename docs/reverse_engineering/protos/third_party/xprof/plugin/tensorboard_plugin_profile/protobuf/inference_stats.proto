@@ -32,6 +32,7 @@ message RequestDetail {
   optional int32 host_id = 19;
   optional double percentile = 20;
   optional double idle_time_ps = 21;
+  repeated uint64 program_ids = 22 [packed = true];
 }
 message BatchDetail {
   optional int64 batch_id = 1 [default = -1];

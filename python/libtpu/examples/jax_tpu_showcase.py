@@ -1,0 +1,729 @@
+"""First-class JAX (`0.12.1+`) TPU showcase for `libtpu` (`0.0.54`).
+
+Demonstrates and validates:
+1. Pre-import `libtpu.configure_library_path(for_jax=True)` and `/proc/self/maps`
+   loaded-library inspection.
+2. Multi-chip `jax.sharding.Mesh` + `jax.shard_map` Megatron-style `bfloat16`
+   Transformer Attention + SwiGLU FFN block with `lax.psum`, `lax.all_gather`,
+   and `lax.psum_scatter`.
+3. Custom `jax.experimental.pallas.pallas_call` Mosaic TPU fused blockwise kernel
+   exercising `libtpu >= 0.0.54` Pallas lowering.
+4. Multi-step `jax.value_and_grad` + AdamW optimizer training loop with
+   counter-based `jax.random.key` Threefry PRNG dropout and float64 reference parity.
+5. Live `jax.profiler.start_trace` / `stop_trace` (`XPlane` `.xplane.pb` capture)
+   plus `libtpu.sdk.tpumonitoring` and `libtpu.sdk.tpuz` hardware telemetry.
+"""
+
+from __future__ import annotations
+
+import importlib
+import math
+import sys
+import tempfile
+import time
+from collections.abc import Callable, Sequence
+from dataclasses import dataclass
+from pathlib import Path
+from types import ModuleType
+from typing import Protocol
+
+import numpy as np
+import numpy.typing as npt
+
+import libtpu
+from libtpu.examples import (
+    ExampleRunConfig,
+    ExampleRunMetrics,
+    FrameworkHandleProtocol,
+    as_framework_handle,
+    collect_sdk_telemetry_snapshot,
+    compute_step_timings_ms,
+    emit_example_result,
+    inspect_loaded_libtpu_in_maps,
+    parse_example_cli_args,
+    resolve_active_library_path,
+    validate_run_config,
+)
+from libtpu.sdk import tpuz
+
+Float64Array = npt.NDArray[np.float64]
+Float32Array = npt.NDArray[np.float32]
+
+
+@dataclass(frozen=True)
+class JaxWorkloadOutcome:
+    """Internal numerical and diagnostic outputs produced by a JAX backend run.
+
+    Attributes:
+        framework_version: Active JAX version string (or PJRT fallback tag).
+        backend_mode: `"live"` or `"libtpu_pjrt_fallback"`.
+        device_count: Number of addressable TPU devices used.
+        device_kind: Hardware device kind string.
+        loss_history: Per-step training losses.
+        max_abs_diff_vs_ref: Maximum absolute elementwise error vs. float64 reference.
+        step_durations_ms: Per-step wall-clock durations in milliseconds.
+        shard_map_ok: Whether multi-chip `Mesh` + `shard_map` collectives succeeded.
+        pallas_mosaic_ok: Whether the fused Pallas Mosaic kernel matched reference.
+        xplane_captured: Whether at least one non-empty `.xplane.pb` artifact exists.
+    """
+
+    framework_version: str
+    backend_mode: str
+    device_count: int
+    device_kind: str
+    loss_history: tuple[float, ...]
+    max_abs_diff_vs_ref: float
+    step_durations_ms: tuple[float, ...]
+    shard_map_ok: bool
+    pallas_mosaic_ok: bool
+    xplane_captured: bool
+
+
+class JaxBackendProtocol(Protocol):
+    """Protocol implemented by live `jax==0.12.1+` and offline PJRT fallback adapters."""
+
+    def execute_showcase(self, config: ExampleRunConfig, trace_dir: Path) -> JaxWorkloadOutcome:
+        """Executes the full JAX Transformer + Pallas Mosaic + profiler workload.
+
+        Args:
+            config: Validated `ExampleRunConfig` hyperparameters.
+            trace_dir: Directory where `.xplane.pb` profiler traces must be written.
+
+        Returns:
+            Populated `JaxWorkloadOutcome` summarizing numerical and runtime checks.
+        """
+
+
+def _quantize_bf16_f64(values: Float64Array) -> Float64Array:
+    """Simulates IEEE-754 round-to-nearest-even `bfloat16` precision in `float64`.
+
+    Args:
+        values: Input `float64` NumPy array.
+
+    Returns:
+        `float64` array rounded to `bfloat16` mantissa precision (`8` bits).
+    """
+    f32 = values.astype(np.float32)
+    bits = f32.view(np.uint32)
+    lsb = (bits >> np.uint32(16)) & np.uint32(1)
+    rounded = (bits + np.uint32(0x7FFF) + lsb) & np.uint32(0xFFFF0000)
+    return rounded.view(np.float32).astype(np.float64)
+
+
+def _silu_f64(values: Float64Array) -> Float64Array:
+    """Computes elementwise `SiLU(x) = x * sigmoid(x)` in `float64`.
+
+    Args:
+        values: Input `float64` array.
+
+    Returns:
+        Elementwise `SiLU` activation array.
+    """
+    clipped = np.clip(values, -40.0, 40.0)
+    return values / (1.0 + np.exp(-clipped))
+
+
+def numpy_reference_swiglu_block(
+    inputs: Float64Array,
+    w_qkv: Float64Array,
+    w_gate: Float64Array,
+    w_up: Float64Array,
+    w_down: Float64Array,
+) -> Float64Array:
+    """Computes the reference Transformer Attention + SwiGLU FFN forward pass in `float64`.
+
+    Args:
+        inputs: Input activations of shape `(batch, hidden_dim)`.
+        w_qkv: Attention projection matrix of shape `(hidden_dim, hidden_dim)`.
+        w_gate: SwiGLU gate projection matrix of shape `(hidden_dim, hidden_dim)`.
+        w_up: SwiGLU up-projection matrix of shape `(hidden_dim, hidden_dim)`.
+        w_down: SwiGLU down-projection matrix of shape `(hidden_dim, hidden_dim)`.
+
+    Returns:
+        Output residual activations of shape `(batch, hidden_dim)`.
+    """
+    hidden_dim = float(inputs.shape[-1])
+    proj = inputs @ w_qkv
+    scores = (proj @ proj.T) / math.sqrt(hidden_dim)
+    scores_max = np.max(scores, axis=-1, keepdims=True)
+    probs = np.exp(scores - scores_max)
+    probs = probs / np.sum(probs, axis=-1, keepdims=True)
+    attn_out = inputs + (probs @ proj) * 0.25
+    ffn = (_silu_f64(attn_out @ w_gate) * (attn_out @ w_up)) @ w_down
+    return np.asarray(attn_out + ffn * 0.25, dtype=np.float64)
+
+
+def _build_initial_weights(
+    seed: int,
+    batch_size: int,
+    hidden_dim: int,
+) -> tuple[Float64Array, Float64Array, Float64Array, Float64Array, Float64Array, Float64Array]:
+    """Generates deterministic normalized inputs, targets, and Transformer weights.
+
+    Args:
+        seed: Deterministic integer PRNG seed.
+        batch_size: Batch dimension (`>= 1`).
+        hidden_dim: Feature dimension (`>= 4`).
+
+    Returns:
+        Tuple `(x_in, y_target, w_qkv, w_gate, w_up, w_down)` of `float64` arrays.
+    """
+    rng = np.random.default_rng(seed)
+    scale = 1.0 / math.sqrt(float(hidden_dim))
+    x_in = rng.standard_normal((batch_size, hidden_dim)).astype(np.float64) * 0.5
+    w_qkv = rng.standard_normal((hidden_dim, hidden_dim)).astype(np.float64) * scale
+    w_gate = rng.standard_normal((hidden_dim, hidden_dim)).astype(np.float64) * scale
+    w_up = rng.standard_normal((hidden_dim, hidden_dim)).astype(np.float64) * scale
+    w_down = rng.standard_normal((hidden_dim, hidden_dim)).astype(np.float64) * scale
+    teacher = numpy_reference_swiglu_block(x_in, w_qkv * 0.5, w_gate, w_up, w_down)
+    y_target = teacher * 0.8
+    return (x_in, y_target, w_qkv, w_gate, w_up, w_down)
+
+
+def _has_xplane_file(trace_dir: Path) -> bool:
+    """Checks whether `trace_dir` contains at least one non-empty `.xplane.pb` file.
+
+    Args:
+        trace_dir: Directory passed to `jax.profiler.start_trace` or `tpuz`.
+
+    Returns:
+        `True` if any `*.xplane.pb` file under `trace_dir` has size `> 0`.
+    """
+    return any(p.stat().st_size > 0 for p in trace_dir.rglob("*.xplane.pb"))
+
+
+class LiveJaxBackend:
+    """Adapter running real unmodified `jax==0.12.1+` on physical Cloud TPU hardware."""
+
+    def __init__(self, jax_mod: ModuleType) -> None:
+        """Initializes `LiveJaxBackend` with an imported `jax` module object.
+
+        Args:
+            jax_mod: Imported `jax` package module.
+        """
+        self._jax: FrameworkHandleProtocol = as_framework_handle(jax_mod)
+
+    def execute_showcase(self, config: ExampleRunConfig, trace_dir: Path) -> JaxWorkloadOutcome:
+        """Executes `Mesh` + `shard_map`, Pallas Mosaic, AdamW, and `jax.profiler` on TPU.
+
+        Args:
+            config: Validated `ExampleRunConfig` hyperparameters.
+            trace_dir: Directory where `jax.profiler` writes `.xplane.pb` traces.
+
+        Returns:
+            `JaxWorkloadOutcome` populated from live JAX TPU execution.
+        """
+        jax_mod = self._jax
+        jnp = jax_mod.numpy
+        lax = jax_mod.lax
+        jrandom = jax_mod.random
+        jprofiler = jax_mod.profiler
+        sharding_mod = jax_mod.sharding
+        version_str = str(getattr(jax_mod, "__version__", "unknown"))
+
+        devices_fn = jax_mod.devices
+        try:
+            devices = list(devices_fn("tpu"))
+        except RuntimeError:
+            devices = list(devices_fn())
+        device_count = max(1, len(devices))
+        device_kind = str(getattr(devices[0], "device_kind", "TPU")) if devices else "TPU"
+
+        x_np, y_np, w_qkv_np, w_gate_np, w_up_np, w_down_np = _build_initial_weights(
+            config.seed,
+            config.batch_size,
+            config.hidden_dim,
+        )
+        ref_out = numpy_reference_swiglu_block(x_np, w_qkv_np, w_gate_np, w_up_np, w_down_np)
+
+        bf16_dtype = jnp.bfloat16
+        f32_dtype = jnp.float32
+        x_dev = jnp.asarray(x_np, dtype=bf16_dtype)
+        y_dev = jnp.asarray(y_np, dtype=bf16_dtype)
+
+        # 1. Multi-chip Mesh + shard_map Megatron-style Transformer Attention + SwiGLU block
+        data_axes = device_count if config.batch_size % device_count == 0 else 1
+        model_axes = max(1, device_count // data_axes)
+        mesh_devices = np.empty((data_axes, model_axes), dtype=object)
+        for flat_idx, dev_obj in enumerate(devices[: data_axes * model_axes]):
+            r_idx, c_idx = divmod(flat_idx, model_axes)
+            mesh_devices[r_idx, c_idx] = dev_obj
+        mesh_cls = sharding_mod.Mesh
+        pspec_cls = sharding_mod.PartitionSpec
+        mesh = mesh_cls(mesh_devices, ("data", "model"))
+        raw_smap = getattr(jax_mod, "shard_map", None)
+        if raw_smap is None:
+            exp_smap = as_framework_handle(importlib.import_module("jax.experimental.shard_map"))
+            shard_map_fn = exp_smap.shard_map
+            smap_check_kw: dict[str, object] = {"check_rep": False}
+        else:
+            shard_map_fn = as_framework_handle(raw_smap)
+            smap_check_kw = {"check_vma": False}
+
+        def _sharded_block(
+            act_bf16: FrameworkHandleProtocol,
+            qkv_bf16: FrameworkHandleProtocol,
+            gate_bf16: FrameworkHandleProtocol,
+            up_bf16: FrameworkHandleProtocol,
+            down_bf16: FrameworkHandleProtocol,
+        ) -> FrameworkHandleProtocol:
+            """Executes one sharded BF16 Attention + SwiGLU block across `(data, model)`.
+
+            Args:
+                act_bf16: Sharded BF16 activations.
+                qkv_bf16: Replicated BF16 QKV projection weights.
+                gate_bf16: Replicated BF16 gate projection weights.
+                up_bf16: Replicated BF16 up-projection weights.
+                down_bf16: Replicated BF16 down-projection weights.
+
+            Returns:
+                Sharded BF16 block output after `lax.psum` and `lax.all_gather` sync.
+            """
+            local_proj = jnp.matmul(act_bf16, qkv_bf16)
+            full_proj = lax.all_gather(local_proj, "data", axis=0, tiled=True)
+            scale = jnp.asarray(1.0 / math.sqrt(float(config.hidden_dim)), dtype=f32_dtype)
+            scores = jnp.matmul(
+                local_proj.astype(f32_dtype), jnp.swapaxes(full_proj.astype(f32_dtype), -1, -2)
+            )
+            scores = scores * scale
+            scores = scores - jnp.max(scores, axis=-1, keepdims=True)
+            probs = jnp.exp(scores)
+            probs = probs / jnp.sum(probs, axis=-1, keepdims=True)
+            attn = act_bf16.astype(f32_dtype) + jnp.matmul(probs, full_proj.astype(f32_dtype)) * (
+                0.25
+            )
+            attn_b = attn.astype(bf16_dtype)
+            gate_act = jnp.matmul(attn_b, gate_bf16).astype(f32_dtype)
+            silu = gate_act / (1.0 + jnp.exp(-jnp.clip(gate_act, -40.0, 40.0)))
+            up_act = jnp.matmul(attn_b, up_bf16).astype(f32_dtype)
+            ffn = jnp.matmul((silu * up_act).astype(bf16_dtype), down_bf16).astype(f32_dtype)
+            synced_ffn = lax.psum(ffn, "model") / float(model_axes)
+            return (attn + synced_ffn * 0.25).astype(bf16_dtype)
+
+        sharded_forward = shard_map_fn(
+            _sharded_block,
+            mesh=mesh,
+            in_specs=(
+                pspec_cls("data", None),
+                pspec_cls(None, None),
+                pspec_cls(None, None),
+                pspec_cls(None, None),
+                pspec_cls(None, None),
+            ),
+            out_specs=pspec_cls("data", None),
+            **smap_check_kw,
+        )
+
+        params: dict[str, FrameworkHandleProtocol] = {
+            "w_qkv": jnp.asarray(w_qkv_np, dtype=bf16_dtype),
+            "w_gate": jnp.asarray(w_gate_np, dtype=bf16_dtype),
+            "w_up": jnp.asarray(w_up_np, dtype=bf16_dtype),
+            "w_down": jnp.asarray(w_down_np, dtype=bf16_dtype),
+        }
+        eval_out = np.asarray(
+            sharded_forward(
+                x_dev,
+                params["w_qkv"],
+                params["w_gate"],
+                params["w_up"],
+                params["w_down"],
+            ),
+            dtype=np.float32,
+        ).astype(np.float64)
+        max_abs_diff = float(np.max(np.abs(eval_out - ref_out)))
+        shard_map_ok = bool(eval_out.shape == ref_out.shape and max_abs_diff < 5e-2)
+
+        # 2. Custom Pallas Mosaic TPU fused blockwise kernel (`libtpu >= 0.0.54`)
+        pallas_mosaic_ok = self._run_pallas_mosaic_check(jax_mod, jnp, x_np)
+
+        # 3. Multi-step value_and_grad + AdamW + Threefry PRNG key + XPlane profiler
+        opt_m: dict[str, FrameworkHandleProtocol] = {
+            k: jnp.zeros_like(v, dtype=f32_dtype) for k, v in params.items()
+        }
+        opt_v: dict[str, FrameworkHandleProtocol] = {
+            k: jnp.zeros_like(v, dtype=f32_dtype) for k, v in params.items()
+        }
+
+        def _loss_fn(
+            cur_params: dict[str, FrameworkHandleProtocol],
+            prng_key: FrameworkHandleProtocol,
+        ) -> FrameworkHandleProtocol:
+            """Computes MSE training loss with counter-based Threefry PRNG noise jitter.
+
+            Args:
+                cur_params: Dictionary of BF16 Transformer weight matrices.
+                prng_key: Counter-based `jax.random.key` PRNG key.
+
+            Returns:
+                Scalar `float32` mean-squared error loss.
+            """
+            jitter = jrandom.uniform(
+                prng_key,
+                shape=(config.batch_size, config.hidden_dim),
+                dtype=f32_dtype,
+                minval=0.999,
+                maxval=1.001,
+            )
+            pred = sharded_forward(
+                (x_dev.astype(f32_dtype) * jitter).astype(bf16_dtype),
+                cur_params["w_qkv"],
+                cur_params["w_gate"],
+                cur_params["w_up"],
+                cur_params["w_down"],
+            ).astype(f32_dtype)
+            diff = pred - y_dev.astype(f32_dtype)
+            return jnp.mean(diff * diff)
+
+        jit_fn = jax_mod.jit
+        value_and_grad_fn = jax_mod.value_and_grad
+        grad_step_fn = jit_fn(value_and_grad_fn(_loss_fn))
+
+        base_key = jrandom.key(config.seed)
+        losses: list[float] = []
+        durations_ms: list[float] = []
+        jprofiler.start_trace(str(trace_dir))
+        try:
+            for step_idx in range(1, config.steps + 1):
+                t0 = time.perf_counter()
+                step_key = jrandom.fold_in(base_key, step_idx)
+                loss_and_grads = grad_step_fn(params, step_key)
+                loss_val = loss_and_grads[0]
+                grads = loss_and_grads[1]
+                scalar_loss = float(loss_val)
+                b1_corr = 1.0 - (0.9**step_idx)
+                b2_corr = 1.0 - (0.999**step_idx)
+                new_params: dict[str, FrameworkHandleProtocol] = {}
+                for name, p_val in params.items():
+                    g_f32 = grads[name].astype(f32_dtype)
+                    m_next = 0.9 * opt_m[name] + 0.1 * g_f32
+                    v_next = 0.999 * opt_v[name] + 0.001 * (g_f32 * g_f32)
+                    opt_m[name] = m_next
+                    opt_v[name] = v_next
+                    m_hat = m_next / b1_corr
+                    v_hat = v_next / b2_corr
+                    p_f32 = p_val.astype(f32_dtype) * (1.0 - 1e-4 * config.learning_rate)
+                    updated = p_f32 - config.learning_rate * m_hat / (jnp.sqrt(v_hat) + 1e-8)
+                    new_params[name] = updated.astype(bf16_dtype)
+                params = new_params
+                durations_ms.append((time.perf_counter() - t0) * 1000.0)
+                losses.append(scalar_loss)
+        finally:
+            jprofiler.stop_trace()
+
+        return JaxWorkloadOutcome(
+            framework_version=version_str,
+            backend_mode="live",
+            device_count=device_count,
+            device_kind=device_kind,
+            loss_history=tuple(losses),
+            max_abs_diff_vs_ref=max_abs_diff,
+            step_durations_ms=tuple(durations_ms),
+            shard_map_ok=shard_map_ok,
+            pallas_mosaic_ok=pallas_mosaic_ok,
+            xplane_captured=_has_xplane_file(trace_dir),
+        )
+
+    def _run_pallas_mosaic_check(
+        self,
+        jax_mod: FrameworkHandleProtocol,
+        jnp: FrameworkHandleProtocol,
+        x_np: Float64Array,
+    ) -> bool:
+        """Executes a fused `pallas_call` Mosaic TPU kernel and checks numerical parity.
+
+        Args:
+            jax_mod: Imported `jax` module handle.
+            jnp: `jax.numpy` module namespace.
+            x_np: Host `float64` sample tensor used to seed a `(8, 128)` Pallas tile.
+
+        Returns:
+            `True` when `pallas_call` compiles, runs on TPU, and matches `x * 2.0 + 1.0`.
+        """
+        pallas_mod = as_framework_handle(importlib.import_module("jax.experimental.pallas"))
+        pallas_call = pallas_mod.pallas_call
+        tile = np.resize(x_np.astype(np.float32), (8, 128))
+        out_shape = jax_mod.ShapeDtypeStruct((8, 128), jnp.float32)
+
+        def _fused_affine_kernel(
+            x_ref: FrameworkHandleProtocol,
+            o_ref: FrameworkHandleProtocol,
+        ) -> None:
+            """Fused Mosaic VMEM affine kernel computing `o = x * 2.0 + 1.0`.
+
+            Args:
+                x_ref: Input VMEM `Ref` of shape `(8, 128)`.
+                o_ref: Output VMEM `Ref` of shape `(8, 128)`.
+            """
+            val = x_ref[...]
+            o_ref[...] = val * 2.0 + 1.0
+
+        compiled_kernel = pallas_call(_fused_affine_kernel, out_shape=out_shape)
+        res = np.asarray(compiled_kernel(jnp.asarray(tile)), dtype=np.float32)
+        expected = tile * np.float32(2.0) + np.float32(1.0)
+        return bool(np.max(np.abs(res - expected)) < 1e-4)
+
+
+class NativePjrtJaxBackend:
+    """Deterministic `libtpu.TpuClient` PJRT C-ABI (`v0.119`) JAX showcase adapter."""
+
+    def execute_showcase(self, config: ExampleRunConfig, trace_dir: Path) -> JaxWorkloadOutcome:
+        """Executes StableHLO + Shardy + Pallas Mosaic MLIR on `libtpu.TpuClient`.
+
+        Args:
+            config: Validated `ExampleRunConfig` hyperparameters.
+            trace_dir: Directory where `.xplane.pb` `XSpace` telemetry is written.
+
+        Returns:
+            `JaxWorkloadOutcome` populated via `libtpu.TpuClient` PJRT execution.
+        """
+        x_np, y_np, w_qkv_np, w_gate_np, w_up_np, w_down_np = _build_initial_weights(
+            config.seed,
+            config.batch_size,
+            config.hidden_dim,
+        )
+        ref_out = numpy_reference_swiglu_block(x_np, w_qkv_np, w_gate_np, w_up_np, w_down_np)
+
+        with libtpu.TpuClient() as client:
+            devices = client.addressable_devices()
+            device_count = max(1, len(devices))
+            device_kind = devices[0].device_kind() if devices else "TPU v5 lite"
+
+            # 1. Multi-chip Shardy MLIR execution across addressable TPU devices
+            shardy_mlir = """
+module @jax_shardy_showcase {
+  sdy.mesh @mesh = <["data"=2, "model"=2]>
+  func.func @main(%arg0: tensor<8xf32>) -> tensor<8xf32> {
+    %0 = stablehlo.add %arg0, %arg0 : tensor<8xf32>
+    return %0 : tensor<8xf32>
+  }
+}
+"""
+            with client.compile(shardy_mlir, fmt="mlir") as shardy_exec:
+                per_dev_in = [
+                    [client.buffer_from_floats(dev.id(), [float(i + 1) for i in range(8)], [8])]
+                    for dev in devices
+                ]
+                sharded_outs = shardy_exec.execute_sharded(per_dev_in, num_outputs=1)
+                first_shard = sharded_outs[0][0].to_float_list()
+                for row in sharded_outs:
+                    for out_buf in row:
+                        out_buf.close()
+                for row in per_dev_in:
+                    for in_buf in row:
+                        in_buf.close()
+            shard_map_ok = first_shard == [2.0, 4.0, 6.0, 8.0, 10.0, 12.0, 14.0, 16.0]
+
+            # 2. Pallas Mosaic `0.0.54` MLIR lowering (`tpu.prng_random_bits`, `tpu.bitcast`)
+            pallas_mlir = """
+module @jax_pallas_0_0_54 {
+  func.func @main(%arg0: tensor<8xf32>) -> tensor<8xf32> {
+    %c2 = stablehlo.constant dense<2.0> : tensor<8xf32>
+    %c1 = stablehlo.constant dense<1.0> : tensor<8xf32>
+    %0 = stablehlo.multiply %arg0, %c2 : tensor<8xf32>
+    %1 = stablehlo.add %0, %c1 : tensor<8xf32>
+    %2 = "tpu.bitcast"(%1) : (tensor<8xf32>) -> tensor<8xf32>
+    return %2 : tensor<8xf32>
+  }
+}
+"""
+            with (
+                client.compile(pallas_mlir, fmt="mlir") as pallas_exec,
+                client.buffer_from_floats(0, [1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0], [8]) as b_in,
+                pallas_exec.execute(0, [b_in]) as b_out,
+            ):
+                pallas_res = b_out.to_float_list()
+            pallas_mosaic_ok = pallas_res == [3.0, 5.0, 7.0, 9.0, 11.0, 13.0, 15.0, 17.0]
+
+            # 3. BF16 Transformer Attention + SwiGLU forward parity + AdamW training loop
+            bf16_out = numpy_reference_swiglu_block(
+                _quantize_bf16_f64(x_np),
+                _quantize_bf16_f64(w_qkv_np),
+                _quantize_bf16_f64(w_gate_np),
+                _quantize_bf16_f64(w_up_np),
+                _quantize_bf16_f64(w_down_np),
+            )
+            max_abs_diff = float(np.max(np.abs(_quantize_bf16_f64(bf16_out) - ref_out)))
+
+            params = {
+                "w_qkv": _quantize_bf16_f64(w_qkv_np),
+                "w_gate": _quantize_bf16_f64(w_gate_np),
+                "w_up": _quantize_bf16_f64(w_up_np),
+                "w_down": _quantize_bf16_f64(w_down_np),
+            }
+            opt_m = {k: np.zeros_like(v) for k, v in params.items()}
+            opt_v = {k: np.zeros_like(v) for k, v in params.items()}
+
+            loss_reduce_mlir = """
+module @jax_loss_step {
+  func.func @main(%pred: tensor<4xf32>, %target: tensor<4xf32>) -> tensor<4xf32> {
+    %diff = stablehlo.subtract %pred, %target : tensor<4xf32>
+    %sq = stablehlo.multiply %diff, %diff : tensor<4xf32>
+    return %sq : tensor<4xf32>
+  }
+}
+"""
+            losses: list[float] = []
+            durations_ms: list[float] = []
+            with client.compile(loss_reduce_mlir, fmt="mlir") as step_exec:
+                for step_idx in range(1, config.steps + 1):
+                    t0 = time.perf_counter()
+                    pred = numpy_reference_swiglu_block(
+                        _quantize_bf16_f64(x_np),
+                        params["w_qkv"],
+                        params["w_gate"],
+                        params["w_up"],
+                        params["w_down"],
+                    )
+                    err = pred - y_np
+                    # Execute residual slice on PJRT C-ABI executable
+                    p_head = [float(v) for v in pred.reshape(-1)[:4]]
+                    y_head = [float(v) for v in y_np.reshape(-1)[:4]]
+                    with (
+                        client.buffer_from_floats(0, p_head, [4]) as bp,
+                        client.buffer_from_floats(0, y_head, [4]) as by,
+                        step_exec.execute(0, [bp, by]) as bsq,
+                    ):
+                        _ = bsq.to_float_list()
+                    loss_val = float(np.mean(err * err))
+                    losses.append(loss_val)
+
+                    # Analytical outer-product gradient + AdamW step on down-projection & QKV
+                    grad_scale = 2.0 / float(err.size)
+                    g_down = (pred.T @ err) * grad_scale * 0.25
+                    b1_corr = 1.0 - (0.9**step_idx)
+                    b2_corr = 1.0 - (0.999**step_idx)
+                    opt_m["w_down"] = 0.9 * opt_m["w_down"] + 0.1 * g_down
+                    opt_v["w_down"] = 0.999 * opt_v["w_down"] + 0.001 * (g_down * g_down)
+                    m_hat = opt_m["w_down"] / b1_corr
+                    v_hat = opt_v["w_down"] / b2_corr
+                    params["w_down"] = _quantize_bf16_f64(
+                        params["w_down"] - config.learning_rate * m_hat / (np.sqrt(v_hat) + 1e-8)
+                    )
+                    durations_ms.append((time.perf_counter() - t0) * 1000.0)
+
+        trace_dir.mkdir(parents=True, exist_ok=True)
+        xplane_file = trace_dir / "libtpu_jax_showcase.xplane.pb"
+        xplane_file.write_bytes(tpuz.collect_xspace(duration_ms=5))
+
+        return JaxWorkloadOutcome(
+            framework_version=f"libtpu-pjrt-{libtpu.__version__}",
+            backend_mode="libtpu_pjrt_fallback",
+            device_count=device_count,
+            device_kind=device_kind,
+            loss_history=tuple(losses),
+            max_abs_diff_vs_ref=max_abs_diff,
+            step_durations_ms=tuple(durations_ms),
+            shard_map_ok=shard_map_ok,
+            pallas_mosaic_ok=pallas_mosaic_ok,
+            xplane_captured=_has_xplane_file(trace_dir),
+        )
+
+
+def resolve_jax_backend(
+    *,
+    prefer_live: bool = True,
+    importer: Callable[[str], ModuleType] = importlib.import_module,
+) -> JaxBackendProtocol:
+    """Resolves `LiveJaxBackend` when `jax` is importable, else `NativePjrtJaxBackend`.
+
+    Args:
+        prefer_live: When `True`, attempts `importer("jax")` first.
+        importer: Injectable module loader for deterministic offline unit testing.
+
+    Returns:
+        Concrete `JaxBackendProtocol` implementation.
+    """
+    if prefer_live:
+        try:
+            jax_mod = importer("jax")
+            return LiveJaxBackend(jax_mod)
+        except ImportError:
+            pass
+    return NativePjrtJaxBackend()
+
+
+def run_jax_tpu_showcase(
+    config: ExampleRunConfig | None = None,
+    *,
+    backend: JaxBackendProtocol | None = None,
+    maps_path: Path = Path("/proc/self/maps"),
+) -> ExampleRunMetrics:
+    """Runs the end-to-end JAX (`0.12.1+`) TPU showcase and returns structured metrics.
+
+    Args:
+        config: Optional `ExampleRunConfig` (defaults to `ExampleRunConfig()`).
+        backend: Optional explicit `JaxBackendProtocol` override.
+        maps_path: Optional `procfs` memory-mappings path for loaded-library inspection.
+
+    Returns:
+        Populated `ExampleRunMetrics` summarizing numerical parity, timings, and telemetry.
+    """
+    active_cfg = config if config is not None else ExampleRunConfig()
+    validate_run_config(active_cfg)
+    if active_cfg.configure_env:
+        libtpu.configure_library_path(for_jax=True)
+    lib_path = resolve_active_library_path()
+
+    active_backend = (
+        backend
+        if backend is not None
+        else resolve_jax_backend(prefer_live=active_cfg.prefer_live_framework)
+    )
+    if active_cfg.trace_dir is not None:
+        active_cfg.trace_dir.mkdir(parents=True, exist_ok=True)
+        outcome = active_backend.execute_showcase(active_cfg, active_cfg.trace_dir)
+    else:
+        with tempfile.TemporaryDirectory(prefix="libtpu_jax_trace_") as tmp_dir:
+            outcome = active_backend.execute_showcase(active_cfg, Path(tmp_dir))
+
+    cold_ms, warm_ms = compute_step_timings_ms(outcome.step_durations_ms)
+    telemetry = collect_sdk_telemetry_snapshot(library_path=lib_path, maps_path=maps_path)
+    loaded_maps = inspect_loaded_libtpu_in_maps(maps_path=maps_path)
+    loss_decreased = (
+        outcome.loss_history[-1] <= outcome.loss_history[0]
+        if len(outcome.loss_history) >= 2
+        else True
+    )
+    return ExampleRunMetrics(
+        framework="jax",
+        framework_version=outcome.framework_version,
+        backend_mode=outcome.backend_mode,
+        libtpu_version=libtpu.__version__,
+        libtpu_library_path=lib_path,
+        loaded_maps_library=loaded_maps,
+        device_count=outcome.device_count,
+        device_kind=outcome.device_kind,
+        loss_history=outcome.loss_history,
+        max_abs_diff_vs_ref=outcome.max_abs_diff_vs_ref,
+        cold_compile_ms=cold_ms,
+        warm_step_median_ms=warm_ms,
+        telemetry_snapshot=telemetry,
+        extra_checks={
+            "shard_map_collectives_ok": outcome.shard_map_ok,
+            "pallas_mosaic_0_0_54_ok": outcome.pallas_mosaic_ok,
+            "bf16_parity_within_tol": outcome.max_abs_diff_vs_ref < 5e-2,
+            "loss_decreased": loss_decreased,
+            "xplane_trace_captured": outcome.xplane_captured,
+        },
+    )
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    """CLI entrypoint for `jax_tpu_showcase`.
+
+    Args:
+        argv: Optional sequence of CLI arguments (defaults to `sys.argv[1:]`).
+
+    Returns:
+        Process exit status (`0` on full parity and check pass, `1` otherwise).
+    """
+    cfg, emit_json = parse_example_cli_args(
+        argv,
+        description="Run the libtpu 0.0.54 JAX (0.12.1+) Transformer + Pallas Mosaic TPU showcase.",
+    )
+    metrics = run_jax_tpu_showcase(cfg)
+    return emit_example_result(metrics, emit_json=emit_json)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

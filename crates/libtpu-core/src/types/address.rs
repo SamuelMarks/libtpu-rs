@@ -579,6 +579,88 @@ pub type PcieDeviceId = PciDeviceId;
 #[display("{_0}")]
 pub struct IommuGroupId(pub u32);
 
+/// Validated filesystem path from `PJRT_TPU_LIBRARY_PATH` (`0.0.54` `DlopenExternalPjrtApi`)
+/// with self-recursive loop-guard comparison (`ExternalPjrtLibraryPath`).
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct ExternalPjrtLibraryPath(std::path::PathBuf);
+
+impl std::fmt::Display for ExternalPjrtLibraryPath {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}", self.0.display())
+    }
+}
+
+impl ExternalPjrtLibraryPath {
+    /// Constructs a validated [`ExternalPjrtLibraryPath`] when `raw` is non-empty after trimming.
+    ///
+    /// # Arguments
+    ///
+    /// * `raw` - Raw `PJRT_TPU_LIBRARY_PATH` environment variable value.
+    #[must_use]
+    pub fn from_env_value(raw: &str) -> Option<Self> {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            None
+        } else {
+            Some(Self(std::path::PathBuf::from(trimmed)))
+        }
+    }
+
+    /// Returns the underlying filesystem [`std::path::Path`].
+    #[must_use]
+    pub fn as_path(&self) -> &std::path::Path {
+        &self.0
+    }
+
+    /// Pure identity predicate comparing optional `(device_id, inode)` tuples and canonical/raw paths.
+    ///
+    /// # Arguments
+    ///
+    /// * `ext_id` - Optional `(st_dev, st_ino)` identity of the external PJRT shared library.
+    /// * `self_id` - Optional `(st_dev, st_ino)` identity of `libtpu-rs` itself.
+    /// * `ext_canon` - Normalized or canonicalized external library path.
+    /// * `self_canon` - Normalized or canonicalized `libtpu-rs` library path.
+    #[must_use]
+    pub fn same_file_identity(
+        ext_id: Option<(u64, u64)>,
+        self_id: Option<(u64, u64)>,
+        ext_canon: &std::path::Path,
+        self_canon: &std::path::Path,
+    ) -> bool {
+        if let (Some(a), Some(b)) = (ext_id, self_id) {
+            return a == b;
+        }
+        ext_canon == self_canon
+    }
+
+    /// Checks whether this external PJRT path resolves to the exact same file on disk as `self_library_path`,
+    /// preventing recursive `dlopen` loops when `PJRT_TPU_LIBRARY_PATH` points back to `libtpu-rs`.
+    ///
+    /// # Arguments
+    ///
+    /// * `self_library_path` - Filesystem path of the currently executing `libtpu-rs` shared object.
+    #[must_use]
+    pub fn points_to_same_file(&self, self_library_path: &std::path::Path) -> bool {
+        let ext_canon = std::fs::canonicalize(&self.0).unwrap_or_else(|_| self.0.clone());
+        let self_canon = std::fs::canonicalize(self_library_path)
+            .unwrap_or_else(|_| self_library_path.to_path_buf());
+        #[cfg(unix)]
+        let (ext_id, self_id) = {
+            use std::os::unix::fs::MetadataExt as _;
+            let a = std::fs::metadata(&ext_canon)
+                .ok()
+                .map(|m| (m.dev(), m.ino()));
+            let b = std::fs::metadata(&self_canon)
+                .ok()
+                .map(|m| (m.dev(), m.ino()));
+            (a, b)
+        };
+        #[cfg(not(unix))]
+        let (ext_id, self_id): (Option<(u64, u64)>, Option<(u64, u64)>) = (None, None);
+        Self::same_file_identity(ext_id, self_id, &ext_canon, &self_canon)
+    }
+}
+
 impl_checked_newtype_arith!(
     DeviceAddress,
     HostVirtualAddress,
@@ -979,5 +1061,44 @@ mod tests {
                 .checked_sub(PcieDomainBusDevFn(1))
                 .is_err()
         );
+
+        assert!(ExternalPjrtLibraryPath::from_env_value("   ").is_none());
+        let ext_p = ExternalPjrtLibraryPath::from_env_value(" /tmp/custom_pjrt.so ");
+        assert!(ext_p.is_some());
+        if let Some(valid_ext) = ext_p {
+            assert_eq!(
+                valid_ext.as_path(),
+                std::path::Path::new("/tmp/custom_pjrt.so")
+            );
+            assert_eq!(valid_ext.to_string(), "/tmp/custom_pjrt.so");
+            assert_ne!(format!("{valid_ext:?}"), "");
+            assert!(valid_ext.points_to_same_file(std::path::Path::new("/tmp/custom_pjrt.so")));
+            assert!(!valid_ext.points_to_same_file(std::path::Path::new("/tmp/other_pjrt.so")));
+            let cargo_manifest =
+                std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("Cargo.toml");
+            if let Some(real_ext) =
+                ExternalPjrtLibraryPath::from_env_value(&cargo_manifest.to_string_lossy())
+            {
+                assert!(real_ext.points_to_same_file(&cargo_manifest));
+            }
+        }
+        assert!(ExternalPjrtLibraryPath::same_file_identity(
+            Some((1, 42)),
+            Some((1, 42)),
+            std::path::Path::new("/a"),
+            std::path::Path::new("/b"),
+        ));
+        assert!(!ExternalPjrtLibraryPath::same_file_identity(
+            Some((1, 42)),
+            Some((1, 99)),
+            std::path::Path::new("/a"),
+            std::path::Path::new("/a"),
+        ));
+        assert!(ExternalPjrtLibraryPath::same_file_identity(
+            None,
+            Some((1, 42)),
+            std::path::Path::new("/same"),
+            std::path::Path::new("/same"),
+        ));
     }
 }

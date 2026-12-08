@@ -1038,3 +1038,97 @@ def test_phase6_diff_matrix_multi_zone_multi_accelerator_parity(tmp_path: Path) 
         stream_txt = diff_streams[0].read_text(encoding="utf-8")
         assert "--warm-runs 5 --include-llm-scale" in stream_txt
         assert "jax_differential_report.json" in stream_txt
+
+
+def test_0_0_54_setup_frameworks_run_examples_and_diff_frameworks_parity(tmp_path: Path) -> None:
+    """Verifies `setup-frameworks-remote`, `run-examples`, and `diff-frameworks` parity (`0.0.54`).
+
+    Args:
+        tmp_path: Pytest temporary directory fixture.
+    """
+    sh_text = RUNNER_SH.read_text(encoding="utf-8")
+    cmd_text = RUNNER_CMD.read_text(encoding="utf-8")
+
+    for sh_doc in (
+        "# ## er_action_setup_frameworks_remote",
+        "# ## er_action_run_examples",
+        "# ## er_action_diff_frameworks",
+    ):
+        assert sh_doc in sh_text
+
+    for cmd_doc in (
+        ":: ## do_setup_frameworks_remote",
+        ":: ## do_run_examples",
+        ":: ## do_diff_frameworks",
+    ):
+        assert cmd_doc in cmd_text
+
+    help_res = _run_runner(["--help"])
+    assert help_res.returncode == 0
+    for subcmd in ("setup-frameworks-remote", "run-examples", "diff-frameworks"):
+        assert subcmd in help_res.stdout
+
+    fw_logs = tmp_path / "fw_0_0_54_logs"
+    setup_res = _run_runner(
+        [
+            "setup-frameworks-remote",
+            "multiml",
+            "us-central2-b",
+            "tpu-054-vm",
+            "--dry-run",
+            f"--host-log-dir={fw_logs}",
+        ]
+    )
+    assert setup_res.returncode == 0, setup_res.stderr
+    setup_streams = list((fw_logs / "streams").glob("*_setup_frameworks_remote.stdout.log"))
+    assert len(setup_streams) == 1
+    setup_txt = setup_streams[0].read_text(encoding="utf-8")
+    assert "libtpu==0.0.54" in setup_txt
+    assert "jax==0.12.1" in setup_txt
+    assert "torch==2.15.0" in setup_txt
+    assert "torch-tpu==0.3.0" in setup_txt
+    assert "tensorflow==2.22.0" in setup_txt
+
+    ex_res = _run_runner(
+        [
+            "run-examples",
+            "multiml",
+            "us-central2-b",
+            "tpu-054-vm",
+            "--dry-run",
+            f"--host-log-dir={fw_logs}",
+        ]
+    )
+    assert ex_res.returncode == 0, ex_res.stderr
+    ex_streams = list((fw_logs / "streams").glob("*_run_examples.stdout.log"))
+    assert len(ex_streams) == 1
+    ex_txt = ex_streams[0].read_text(encoding="utf-8")
+    for showcase in (
+        "examples/jax_tpu_showcase.py",
+        "examples/tensorflow_tpu_showcase.py",
+        "examples/torchtpu_showcase.py",
+        "examples/multi_framework_dlpack_interop.py",
+        "pjrt_v0119_showcase",
+    ):
+        assert showcase in ex_txt
+
+    df_res = _run_runner(
+        [
+            "diff-frameworks",
+            "multiml",
+            "us-central2-b",
+            "tpu-054-vm",
+            "--include-llm-scale",
+            "--warm-runs=3",
+            "--dry-run",
+            f"--host-log-dir={fw_logs}",
+        ]
+    )
+    assert df_res.returncode == 0, df_res.stderr
+    df_streams = list((fw_logs / "streams").glob("*_diff_frameworks.stdout.log"))
+    assert len(df_streams) == 1
+    df_txt = df_streams[0].read_text(encoding="utf-8")
+    assert "scripts/live_framework_differential.py" in df_txt
+    assert "framework_differential_0_0_54.json" in df_txt
+    assert "scripts/live_jax_differential.py" in df_txt
+    assert "--warm-runs 3 --include-llm-scale" in df_txt

@@ -1,7 +1,7 @@
 syntax = "proto3";
 package xla;
 import "google/protobuf/any.proto";
-import "third_party/tensorflow/compiler/xla/backends/autotuner/backends.proto";
+import "third_party/tensorflow/compiler/xla/backends/core/autotuner/backends.proto";
 import "third_party/tensorflow/compiler/xla/service/hlo.proto";
 import "third_party/tensorflow/compiler/xla/xla_data.proto";
 message CompilationEnvironmentsProto {
@@ -96,6 +96,8 @@ message DebugOptions {
   reserved 281;
   reserved 282;
   reserved 286;
+  reserved 292;
+  reserved 295;
   reserved 298;
   reserved 299;
   reserved 300;
@@ -104,11 +106,13 @@ message DebugOptions {
   reserved 309;
   reserved 313;
   reserved 314;
+  reserved 316;
   reserved 319;
   reserved 320;
   reserved 325;
   reserved 326;
   reserved 332;
+  reserved 334;
   reserved 346;
   reserved 352;
   reserved 354;
@@ -130,13 +134,17 @@ message DebugOptions {
   reserved 420;
   reserved 423;
   reserved 430;
+  reserved 434;
   reserved 435;
+  reserved 442;
   reserved 443;
+  reserved 445;
   reserved 446;
   reserved 450;
   reserved 456;
   reserved 458;
   reserved 464;
+  reserved 475;
   reserved 477;
   reserved 480;
   reserved "hlo_reduce_precision_options";
@@ -262,6 +270,14 @@ message DebugOptions {
   reserved "xla_gpu_experimental_enable_nvshmem";
   reserved "xla_llvm_force_inline_before_split";
   reserved "xla_gpu_enable_shared_constants";
+  reserved "xla_gpu_autotune_gemm_rtol";
+  reserved "xla_gpu_dump_autotune_logs_to";
+  reserved "xla_gpu_dump_autotuned_instructions";
+  reserved "xla_gpu_experimental_autotune_backends";
+  reserved "xla_gpu_gemm_autotuner_override_file";
+  reserved "xla_gpu_override_gemm_autotuner";
+  reserved "xla_gpu_experimental_enable_fusion_block_level_rewriter";
+  reserved "xla_gpu_experimental_gemm_fusion_v2";
   enum CollectiveOpType {
     NOOP = 0;
     ALLREDUCE = 1;
@@ -467,7 +483,6 @@ message DebugOptions {
   optional .xla.DebugOptions.DevicelessCubMode xla_gpu_deviceless_cub_mode = 483;
   optional .xla.ThunkBufferDebugFilter xla_gpu_experimental_thunk_buffer_debug_filter = 424;
   repeated .xla.DebugOptions.CollectiveFilter xla_enable_nccl_symmetric_buffers_for_collectives = 503;
-  repeated .xla.autotuner.Backend xla_gpu_experimental_autotune_backends = 442;
   optional .xla.autotuner.Backend xla_autotuner_preferred_backend = 547;
   optional bool xla_dump_hlo_unoptimized_snapshots = 405;
   optional bool xla_enable_enzyme_comms_opt = 429;
@@ -483,7 +498,6 @@ message DebugOptions {
   optional int32 xla_gpu_auto_spmd_partitioning_memory_budget_gb = 224;
   optional float xla_gpu_auto_spmd_partitioning_memory_budget_ratio = 225;
   optional bool xla_gpu_autotune_flush_l2_cache = 570;
-  optional float xla_gpu_autotune_gemm_rtol = 316;
   optional int32 xla_gpu_autotune_level = 123;
   optional int64 xla_gpu_autotune_max_solutions = 288;
   optional int32 xla_gpu_autotune_num_timed_runs = 571;
@@ -497,6 +511,7 @@ message DebugOptions {
   optional int64 xla_gpu_collective_permute_decomposer_threshold = 237;
   optional .xla.DebugOptions.CollectivesMode xla_gpu_collective_permute_mode = 473;
   optional string xla_gpu_collectives_implementation = 468;
+  optional bool xla_gpu_command_buffer_keep_collectives_out_of_outputs = 572;
   optional .xla.DebugOptions.CommandBufferSchedulingMode xla_gpu_command_buffer_scheduling_mode = 404;
   optional bool xla_gpu_command_buffer_unroll_loops = 411;
   optional .xla.DebugOptions.CommandBufferUpdateMode xla_gpu_command_buffer_update_mode = 469;
@@ -508,14 +523,13 @@ message DebugOptions {
   optional int32 xla_gpu_cudnn_non_gemm_fusion_level = 510;
   optional int32 xla_gpu_cudnn_gemm_max_plans = 318;
   optional bool xla_gpu_default_to_alg_dot_bf16_bf16_f32 = 441;
+  optional bool xla_gpu_unsupported_explicit_bf16_default = 589;
   optional bool xla_gpu_deterministic_ops = 148;
   repeated .xla.DebugOptions.CollectiveOpType xla_gpu_disable_async_collectives = 289;
   optional bool xla_gpu_disable_gpuasm_optimizations = 103;
   optional int32 xla_gpu_dot_merger_threshold_mb = 331;
-  optional string xla_gpu_dump_autotune_logs_to = 292;
   optional string xla_gpu_dump_autotune_results_to = 222;
   optional bool xla_gpu_dump_autotuned_gemm_fusions = 232;
-  optional bool xla_gpu_dump_autotuned_instructions = 445;
   optional bool xla_gpu_dump_llvmir = 155;
   optional string xla_gpu_dump_cost_model_top_k_candidates_to = 540;
   optional bool xla_gpu_enable_all_gather_combine_by_dim = 254;
@@ -562,6 +576,8 @@ message DebugOptions {
   optional int32 xla_gpu_execution_progress_tracking = 457;
   optional string xla_gpu_execution_terminate_timeout = 451;
   optional string xla_gpu_device_execution_terminate_timeout = 553;
+  optional string xla_gpu_execution_warn_stuck_timeout = 585;
+  optional string xla_gpu_device_execution_warn_stuck_timeout = 586;
   optional bool xla_gpu_exhaustive_tiling_search = 219;
   optional bool xla_gpu_experimental_all_fusions_with_triton = 444;
   optional .xla.DebugOptions.AutotuneCacheMode xla_gpu_experimental_autotune_cache_mode = 324;
@@ -583,7 +599,6 @@ message DebugOptions {
   optional bool xla_gpu_experimental_enable_collective_multi_streaming = 470;
   optional bool xla_gpu_experimental_enable_conv_fusion = 455;
   optional bool xla_gpu_experimental_enable_fusion_autotuner = 409;
-  optional bool xla_gpu_experimental_enable_fusion_block_level_rewriter = 334;
   optional bool xla_gpu_experimental_enable_heuristic_collective_combining = 366;
   optional bool xla_gpu_experimental_enable_nccl_symmetric_buffers = 406;
   optional bool xla_gpu_experimental_emit_collective_reduce = 550;
@@ -592,9 +607,9 @@ message DebugOptions {
   optional bool xla_gpu_experimental_enable_triton_heroless_priority_fusion = 340;
   optional bool xla_gpu_experimental_enable_triton_warp_specialization = 421;
   optional int32 xla_gpu_experimental_force_split_k = 472;
-  optional bool xla_gpu_experimental_gemm_fusion_v2 = 475;
   optional int32 xla_gpu_experimental_max_unroll_factor = 459;
   optional bool xla_gpu_experimental_nccl_window_symmetric = 561;
+  optional bool xla_gpu_experimental_cache_nccl_window_in_communicator = 590;
   optional bool xla_gpu_experimental_pack_dot_operands_along_k_dimension = 362;
   optional int32 xla_gpu_experimental_parallel_async_compute_limit = 465;
   optional int64 xla_gpu_experimental_scheduler_memory_fencing_threshold_bytes = 526;
@@ -604,6 +619,7 @@ message DebugOptions {
   optional .xla.DebugOptions.PipelineParallelismOptLevel xla_gpu_experimental_pipeline_parallelism_opt_level = 351;
   optional bool xla_gpu_experimental_stream_annotation = 342;
   optional bool xla_gpu_experimental_use_autotune_cache_also_for_deterministic_ops = 566;
+  optional bool xla_gpu_experimental_triton_ragged_dot = 587;
   repeated .xla.DebugOptions.CollectiveKernelType xla_gpu_experimental_use_collective_kernels = 516;
   optional bool xla_gpu_experimental_use_ragged_dot_fusion = 401;
   optional bool xla_gpu_experimental_use_ragged_dot_grouped_gemm = 501;
@@ -617,7 +633,6 @@ message DebugOptions {
   optional bool xla_gpu_force_conv_nhwc = 146;
   optional bool xla_gpu_ftz = 62;
   optional int32 xla_gpu_fusion_autotune_top_k_configs = 476;
-  optional string xla_gpu_gemm_autotuner_override_file = 434;
   optional int64 xla_gpu_gemm_rewrite_size_threshold = 283;
   optional bool xla_gpu_generate_debug_info = 348;
   optional bool xla_gpu_generate_line_info = 349;
@@ -640,7 +655,6 @@ message DebugOptions {
   optional bool xla_gpu_nccl_terminate_on_error = 301;
   optional int64 xla_gpu_nccl_termination_timeout_seconds = 163;
   optional int64 xla_gpu_operand_bytes_threshold_for_windowed_einsum = 339;
-  optional string xla_gpu_override_gemm_autotuner = 295;
   optional string xla_gpu_per_fusion_autotune_cache_dir = 310;
   optional .xla.DebugOptions.PGLEStrictnessLevel xla_gpu_pgle_accuracy_checker = 341;
   optional string xla_gpu_pgle_profile_file_or_directory_path = 210;
@@ -781,6 +795,20 @@ message DebugOptions {
   optional bool xla_gpu_experimental_multi_phase_fusion = 567;
   optional bool xla_gpu_temp_buffer_use_collective_color = 568;
   optional float xla_gpu_experimental_ragged_all_to_all_fabric_cost_weight = 569;
+  repeated .xla.autotuner.Backend xla_config_assigner_backends = 573;
+  optional float xla_autotune_rtol = 574;
+  optional bool xla_dump_isolated_hlos_pre_and_post_config_assignment = 575;
+  optional string xla_dump_autotune_logs_to = 576;
+  optional string xla_gpu_override_triton_config = 577;
+  optional string xla_gpu_override_triton_configs_file = 578;
+  optional string xla_dump_autotune_cache_to = 579;
+  optional string xla_load_autotune_cache_from = 580;
+  optional string xla_autotune_cache_dir = 581;
+  optional .xla.DebugOptions.AutotuneCacheMode xla_autotune_cache_mode = 582;
+  optional bool xla_fail_on_autotune_cache_miss = 583;
+  optional bool xla_gpu_experimental_enable_raft_u64_radix = 584;
+  optional string xla_gpu_compileiq_db_path = 588;
+  optional bool xla_gpu_enable_nontemporal_hints = 591;
   map<string, string> xla_backend_extra_options = 500;
   optional bool xla_enable_hlo_modules_upload = 535;
 }

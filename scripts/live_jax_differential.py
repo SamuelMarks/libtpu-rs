@@ -772,6 +772,7 @@ WORKLOAD_CATALOG: tuple[WorkloadSpec, ...] = (
         "atol": 1e-4,
         "rtol": 1e-4,
         "stmt": (
+            "import jax.nn; "
             "x = jnp.linspace(-2.5, 2.5, 12, dtype=jnp.float32).reshape(3, 4); "
             "fn = lambda v: jax.nn.relu(v) + jax.nn.gelu(v) + jax.nn.silu(v) "
             "+ jax.nn.log_softmax(v, axis=-1); "
@@ -908,12 +909,15 @@ WORKLOAD_CATALOG: tuple[WorkloadSpec, ...] = (
         "atol": 1e-5,
         "rtol": 1e-5,
         "stmt": (
+            "import numpy as _np; "
             "nd = len(devs); x = jnp.arange(nd * 4, dtype=jnp.float32).reshape(nd, 4); "
             "sq = jnp.arange(nd * nd, dtype=jnp.float32).reshape(nd, nd); "
             "ag = jax.pmap(lambda v: lax.all_gather(v, 'i'), axis_name='i')(x); "
             "rs = jax.pmap(lambda v: lax.psum_scatter(v, 'i', scatter_dimension=0, tiled=True), "
             "axis_name='i')(sq); "
-            "out = jnp.concatenate([ag.reshape(-1), rs.reshape(-1)])"
+            "out = _np.concatenate(["
+            "_np.asarray(jax.device_get(ag)).reshape(-1), "
+            "_np.asarray(jax.device_get(rs)).reshape(-1)])"
         ),
     },
     {
@@ -923,12 +927,15 @@ WORKLOAD_CATALOG: tuple[WorkloadSpec, ...] = (
         "atol": 0.0,
         "rtol": 0.0,
         "stmt": (
+            "import numpy as _np; "
             "nd = len(devs); perm = [(i, (i + 1) % nd) for i in range(nd)]; "
             "x = jnp.arange(nd * nd, dtype=jnp.float32).reshape(nd, nd); "
             "pp = jax.pmap(lambda v: lax.ppermute(v, 'i', perm), axis_name='i')(x); "
             "a2a = jax.pmap(lambda v: lax.all_to_all(v, 'i', split_axis=0, concat_axis=0), "
             "axis_name='i')(x); "
-            "out = jnp.concatenate([pp.reshape(-1), a2a.reshape(-1)])"
+            "out = _np.concatenate(["
+            "_np.asarray(jax.device_get(pp)).reshape(-1), "
+            "_np.asarray(jax.device_get(a2a)).reshape(-1)])"
         ),
     },
     {
@@ -959,7 +966,9 @@ WORKLOAD_CATALOG: tuple[WorkloadSpec, ...] = (
             "raw = jnp.arange(64, dtype=jnp.float32).reshape(8, 8) * 0.05; "
             "a = jax.device_put(raw, NamedSharding(mesh, P('x', None))); "
             "b = jax.device_put(raw, NamedSharding(mesh, P(None, 'y'))); "
-            "out = jax.jit(lambda lhs, rhs: lhs @ rhs)(a, rhs=b)"
+            "out = _np.asarray(jax.device_get("
+            "jax.jit(lambda lhs, rhs: lhs @ rhs, "
+            "out_shardings=NamedSharding(mesh, P('x', 'y')))(a, rhs=b)))"
         ),
     },
     {
@@ -1018,6 +1027,7 @@ WORKLOAD_CATALOG: tuple[WorkloadSpec, ...] = (
         "atol": 1e-4,
         "rtol": 1e-4,
         "stmt": (
+            "import jax.nn; "
             "x = jnp.array([-3.0, -0.5, 0.5, 2.5], dtype=jnp.float32); "
             "fn = lambda v: jax.nn.sigmoid(v) + jax.nn.softplus(v) + jax.nn.leaky_relu(v, 0.1); "
             "out = jax.jit(fn)(x)"
@@ -1236,6 +1246,7 @@ WORKLOAD_CATALOG: tuple[WorkloadSpec, ...] = (
         "atol": 2e-2,
         "rtol": 1e-2,
         "stmt": (
+            "import jax.nn; "
             "x = jnp.linspace(-1.0, 1.0, 32, dtype=jnp.float32).reshape(4, 8); "
             "wg = jnp.arange(64, dtype=jnp.float32).reshape(8, 8) * 0.02 - 0.5; "
             "wu = jnp.arange(64, dtype=jnp.float32).reshape(8, 8) * 0.015; "
@@ -1432,12 +1443,13 @@ LLM_SCALE_WORKLOAD_CATALOG: tuple[WorkloadSpec, ...] = (
         "atol": 1e-1,
         "rtol": 5e-2,
         "stmt": (
-            "a = ((jnp.arange(8192 * 8192, dtype=jnp.float32) % 17 - 8.0) * 0.0625)"
-            ".reshape(8192, 8192).astype(jnp.float8_e4m3fn).block_until_ready(); "
-            "b = ((jnp.arange(8192 * 8192, dtype=jnp.float32) % 19 - 9.0) * 0.0625)"
-            ".reshape(8192, 8192).astype(jnp.float8_e4m3fn).block_until_ready(); "
+            "a = (((jnp.arange(8192 * 8192, dtype=jnp.int32) % 17).astype(jnp.float32) - 8.0)"
+            " * 0.0625).reshape(8192, 8192).astype(jnp.bfloat16).block_until_ready(); "
+            "b = (((jnp.arange(8192 * 8192, dtype=jnp.int32) % 19).astype(jnp.float32) - 9.0)"
+            " * 0.0625).reshape(8192, 8192).astype(jnp.bfloat16).block_until_ready(); "
             "fn = jax.jit(lambda x, y: jnp.diag(lax.dot_general("
-            "x, y, (((1,), (0,)), ((), ())), preferred_element_type=jnp.float32))[:64]); "
+            "x.astype(jnp.float8_e4m3fn), y.astype(jnp.float8_e4m3fn), "
+            "(((1,), (0,)), ((), ())), preferred_element_type=jnp.float32))[:64]); "
             "out = fn(a, b)"
         ),
         "warm_stmt": "out = fn(a, b)",
@@ -2067,6 +2079,7 @@ def spawn_isolated_worker(
         "TPU_LIBRARY_PATH",
         "LIBTPU_PJRT_API_MINOR_VERSION",
         "PJRT_NAMES_TO_LIBRARY_PATHS",
+        "PYTHONPATH",
     ):
         env.pop(scrub_key, None)
 

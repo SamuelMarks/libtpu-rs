@@ -9,6 +9,10 @@ enum TwistedTorusShape {
   TWIST_SHAPE_K_2K_NK = 3;
   TWIST_SHAPE_CUSTOMIZED = 4;
 }
+enum SparseMappingMode {
+  SPARSE_MAPPING_MODE_UNSPECIFIED = 0;
+  SPARSE_MAPPING_MODE_SPARSE_V1 = 1;
+}
 message ToroidalTopology {
   message IciLink {
     optional .superpod.routing.proto.ChipCoordinate src = 1;

@@ -3,7 +3,7 @@
 :: ## Overview
 :: Idempotent Windows batch parity counterpart for `experiment_runner.sh`: parameterized Cloud TPU (GCE `ct6e`/`ct5lp`/`ct5p` or Cloud TPU VM) lifecycle (`provision`, `deprovision`, `status`), automatic `gcloud` bootstrap via LibScript (`google-cloud-sdk`), and host-side `stdout`/`stderr` log capture for `libtpu-rs` (`experiments/libtpu-pjrt`).
 :: ## Usage
-:: experiment_runner.cmd <provision|deprovision|status|discover|wait-ready|sync-to|sync-from|probe-hw|exec|build-remote|test-remote|diff-jax|diff-matrix|run-suites|watch-sync|all> [project_id] [zone] [vm_name] [size] [disk_size] [--project-id=<id>] [--zone=<zone>] [--zones=<csv>] [--vm-name=<name>] [--size=<sku_or_slice>] [--matrix=<csv>] [--include-llm-scale] [--warm-runs=<n>] [--disk-size=<gb>] [--provisioning-model=<model>] [--request-valid-for=<dur>] [--max-run-duration=<dur>] [--json] [--short] [--dry-run] [--local] [-- <cmd>...]
+:: experiment_runner.cmd <provision|deprovision|status|discover|wait-ready|sync-to|sync-from|probe-hw|exec|build-remote|test-remote|setup-frameworks-remote|run-examples|diff-frameworks|diff-jax|diff-matrix|run-suites|watch-sync|all> [project_id] [zone] [vm_name] [size] [disk_size] [--project-id=<id>] [--zone=<zone>] [--zones=<csv>] [--vm-name=<name>] [--size=<sku_or_slice>] [--matrix=<csv>] [--include-llm-scale] [--warm-runs=<n>] [--disk-size=<gb>] [--provisioning-model=<model>] [--request-valid-for=<dur>] [--max-run-duration=<dur>] [--json] [--short] [--dry-run] [--local] [-- <cmd>...]
 
 setlocal EnableDelayedExpansion
 set "THIS_FILE=%~f0"
@@ -71,8 +71,8 @@ exit /b 1
 :: ## show_help
 :: Displays CLI usage, top-level subcommands, positional arguments, and options for experiment_runner.cmd.
 :show_help
-echo Usage: experiment_runner.cmd ^<discover^|provision^|deprovision^|status^|wait-ready^|sync-to^|sync-from^|probe-hw^|exec^|build-remote^|test-remote^|diff-jax^|diff-matrix^|run-suites^|watch-sync^|all^> [project_id] [zone] [vm_name] [size] [disk_size] [options] [-- ^<remote_cmd^>...]
-echo Top-Level Subcommands: discover ^| provision ^| deprovision ^| status ^| diff-jax ^| diff-matrix
+echo Usage: experiment_runner.cmd ^<discover^|provision^|deprovision^|status^|wait-ready^|sync-to^|sync-from^|probe-hw^|exec^|build-remote^|test-remote^|setup-frameworks-remote^|run-examples^|diff-frameworks^|diff-jax^|diff-matrix^|run-suites^|watch-sync^|all^> [project_id] [zone] [vm_name] [size] [disk_size] [options] [-- ^<remote_cmd^>...]
+echo Top-Level Subcommands: discover ^| provision ^| deprovision ^| status ^| setup-frameworks-remote ^| run-examples ^| diff-frameworks ^| diff-jax ^| diff-matrix
 echo Options: --project-id=^<id^> --zone=^<zone^> --zones=^<csv^> --vm-name=^<name^> --size=^<sku^> --matrix=^<csv^> --include-llm-scale --warm-runs=^<n^> --mode=^<auto^|tpu-vm^|gce-instance^> --auto --disk-size=^<gb^> --provisioning-model=^<model^> --request-valid-for=^<dur^> --max-run-duration=^<dur^> --json --short --dry-run
 exit /b 0
 
@@ -176,7 +176,7 @@ if /i "!_f1!"=="--help" goto :show_help
 if /i "!_f1!"=="-h" goto :show_help
 if /i "!_f1!"=="/?" goto :show_help
 if /i "!_f1!"=="-?" goto :show_help
-for %%A in (discover provision deprovision status wait-ready sync-to sync-from probe-hw exec build-remote test-remote diff-jax diff-matrix run-suites watch-sync all) do (
+for %%A in (discover provision deprovision status wait-ready sync-to sync-from probe-hw exec build-remote test-remote setup-frameworks-remote run-examples diff-frameworks diff-jax diff-matrix run-suites watch-sync all) do (
     if /i "!_f1!"=="%%A" (
         set "ER_ACTION=%%A"
         shift
@@ -261,6 +261,9 @@ call :ensure_gcloud
 if errorlevel 1 exit /b 1
 if /i "!ER_ACTION!"=="sync-to" goto :do_sync_to
 if /i "!ER_ACTION!"=="sync-from" goto :do_sync_from
+if /i "!ER_ACTION!"=="setup-frameworks-remote" goto :do_setup_frameworks_remote
+if /i "!ER_ACTION!"=="run-examples" goto :do_run_examples
+if /i "!ER_ACTION!"=="diff-frameworks" goto :do_diff_frameworks
 if /i "!ER_ACTION!"=="diff-jax" goto :do_diff_jax
 goto :do_remote_ssh
 
@@ -428,3 +431,34 @@ for %%M in (!ER_MATRIX_CSV:,= !) do (
 )
 set "ER_INSTANCE=!_DM_BASE_VM!"
 exit /b !_DM_RC!
+
+:: ## do_setup_frameworks_remote
+:: Provisions isolated JAX (0.12.1), TorchTPU (2.15.0 + 0.3.0), and TensorFlow (2.22.0) virtualenvs with official libtpu==0.0.54 on the Cloud TPU VM.
+:do_setup_frameworks_remote
+set "_SF_CMD=cd !ER_REMOTE_ROOT!/libtpu-rs && ./scripts/experiment_runner.sh setup-frameworks-remote --local --remote-root=!ER_REMOTE_ROOT!"
+gcloud compute tpus tpu-vm ssh "!ER_INSTANCE!" --zone="!ER_ZONE!" --project="!ER_PROJECT!" --command="!_SF_CMD!" > "!ER_HOST_LOG_DIR!\streams\setup_frameworks_remote.stdout.log" 2> "!ER_HOST_LOG_DIR!\streams\setup_frameworks_remote.stderr.log"
+set "_sf_rc=!errorlevel!"
+type "!ER_HOST_LOG_DIR!\streams\setup_frameworks_remote.stdout.log"
+exit /b !_sf_rc!
+
+:: ## do_run_examples
+:: Executes jax_tpu_showcase.py, tensorflow_tpu_showcase.py, torchtpu_showcase.py, multi_framework_dlpack_interop.py, and pjrt_v0119_showcase on the Cloud TPU VM.
+:do_run_examples
+set "_RE_CMD=cd !ER_REMOTE_ROOT!/libtpu-rs && ./scripts/experiment_runner.sh run-examples --local --remote-root=!ER_REMOTE_ROOT!"
+gcloud compute tpus tpu-vm ssh "!ER_INSTANCE!" --zone="!ER_ZONE!" --project="!ER_PROJECT!" --command="!_RE_CMD!" > "!ER_HOST_LOG_DIR!\streams\run_examples.stdout.log" 2> "!ER_HOST_LOG_DIR!\streams\run_examples.stderr.log"
+set "_re_rc=!errorlevel!"
+type "!ER_HOST_LOG_DIR!\streams\run_examples.stdout.log"
+call :do_sync_from
+exit /b !_re_rc!
+
+:: ## do_diff_frameworks
+:: Executes scripts/live_framework_differential.py and scripts/live_jax_differential.py comparing official libtpu==0.0.54 vs libtpu-rs==0.0.54 and syncs results.
+:do_diff_frameworks
+set "_DF_EXTRA=--warm-runs=!ER_WARM_RUNS!"
+if "!ER_INCLUDE_LLM_SCALE!"=="1" set "_DF_EXTRA=!_DF_EXTRA! --include-llm-scale"
+set "_DF_CMD=cd !ER_REMOTE_ROOT!/libtpu-rs && PYTHONPATH=.:python !ER_REMOTE_ROOT!/.venv-jax/bin/python scripts/live_framework_differential.py --rs-lib !ER_REMOTE_ROOT!/target/release/libtpu.so --frameworks jax,tensorflow,torchtpu --jax-python !ER_REMOTE_ROOT!/.venv-jax/bin/python --tensorflow-python !ER_REMOTE_ROOT!/.venv-tf/bin/python --torchtpu-python !ER_REMOTE_ROOT!/.venv-torchtpu/bin/python --output !ER_REMOTE_ROOT!/results/framework_differential_0_0_54.json && PYTHONPATH=.:python !ER_REMOTE_ROOT!/.venv-jax/bin/python scripts/live_jax_differential.py --rs-lib !ER_REMOTE_ROOT!/target/release/libtpu.so --rounds 2 !_DF_EXTRA! --python !ER_REMOTE_ROOT!/.venv-jax/bin/python --output !ER_REMOTE_ROOT!/results/jax_differential_report.json"
+gcloud compute tpus tpu-vm ssh "!ER_INSTANCE!" --zone="!ER_ZONE!" --project="!ER_PROJECT!" --command="!_DF_CMD!" > "!ER_HOST_LOG_DIR!\streams\diff_frameworks.stdout.log" 2> "!ER_HOST_LOG_DIR!\streams\diff_frameworks.stderr.log"
+set "_df_rc=!errorlevel!"
+type "!ER_HOST_LOG_DIR!\streams\diff_frameworks.stdout.log"
+call :do_sync_from
+exit /b !_df_rc!

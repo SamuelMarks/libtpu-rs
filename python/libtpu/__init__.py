@@ -12,11 +12,15 @@ import ctypes
 import enum
 import importlib.metadata
 import os
+import re
 import struct
+import sys
 import types
+import warnings
 from collections.abc import Sequence
 from pathlib import Path
-from typing import TYPE_CHECKING, TypedDict, cast
+from re import Pattern
+from typing import TYPE_CHECKING, Final, TypedDict, cast
 
 if TYPE_CHECKING:
     import numpy as np
@@ -42,7 +46,68 @@ if TYPE_CHECKING:
     )
     TpuArray = npt.NDArray[_NumericScalar]
 
-__version__: str = "0.0.53.1"
+__version__: str = "0.0.54"
+
+_TCMALLOC_MAP_RE: Final[Pattern[str]] = re.compile(r"\blibtcmalloc[._-]")
+
+
+def _has_tcmalloc(
+    *,
+    maps_path: Path = Path("/proc/self/maps"),
+    platform: str | None = None,
+) -> bool:
+    """Checks whether `libtcmalloc` is active in `LD_PRELOAD` or `/proc/self/maps`.
+
+    Args:
+        maps_path: Path to a Linux `/proc/self/maps`-formatted memory map file.
+        platform: Optional platform override (defaults to `sys.platform`).
+
+    Returns:
+        `True` if `libtcmalloc` is detected in `LD_PRELOAD` or `maps_path`, `False` otherwise.
+    """
+    preload = os.environ.get("LD_PRELOAD", "")
+    if _TCMALLOC_MAP_RE.search(preload) is not None:
+        return True
+    active_platform = sys.platform if platform is None else platform
+    if not active_platform.startswith("linux"):
+        return False
+    try:
+        maps_text = maps_path.read_text(encoding="utf-8", errors="ignore")
+    except OSError:
+        return False
+    return _TCMALLOC_MAP_RE.search(maps_text) is not None
+
+
+def _suggest_tcmalloc_preload(
+    *,
+    maps_path: Path = Path("/proc/self/maps"),
+    platform: str | None = None,
+    force_check: bool = False,
+) -> None:
+    """Emits a `libtpu==0.0.54`-compatible `UserWarning` tip when TCMalloc is absent.
+
+    By default on `libtpu-rs` (whose pure-Rust allocator avoids C++ `glibc` heap fragmentation),
+    the check runs only when `LIBTPU_WARN_TCMALLOC=1` is set in `os.environ` or `force_check=True`.
+
+    Args:
+        maps_path: Path to a Linux `/proc/self/maps`-formatted memory map file.
+        platform: Optional platform override (defaults to `sys.platform`).
+        force_check: When `True`, evaluates `/proc/self/maps` regardless of `LIBTPU_WARN_TCMALLOC`.
+    """
+    should_check = force_check or os.environ.get("LIBTPU_WARN_TCMALLOC", "") == "1"
+    if not should_check:
+        return
+    active_platform = sys.platform if platform is None else platform
+    if active_platform.startswith("linux") and not _has_tcmalloc(
+        maps_path=maps_path,
+        platform=active_platform,
+    ):
+        warnings.warn(
+            "libtpu performance tip: TCMalloc was not detected in /proc/self/maps; "
+            "consider preloading libtcmalloc.so.4 via LD_PRELOAD for large TPU workloads.",
+            UserWarning,
+            stacklevel=2,
+        )
 
 
 class _ArrayInterfaceRequired(TypedDict):
@@ -383,12 +448,22 @@ def _negotiate_jaxlib_pjrt_minor() -> None:
         os.environ["LIBTPU_PJRT_API_MINOR_VERSION"] = "54"
 
 
-def configure_library_path(for_jax: bool = False) -> str:
-    """Sets `TPU_LIBRARY_PATH` and `PJRT_NAMES_AND_LIBRARY_PATHS` in `os.environ`.
+def configure_library_path(
+    for_jax: bool = False,
+    *,
+    for_torchtpu: bool = False,
+    for_tensorflow: bool = False,
+) -> str:
+    """Sets `TPU_LIBRARY_PATH` and framework-specific PJRT plugin variables in `os.environ`.
 
     Args:
         for_jax: When `True`, negotiates `LIBTPU_PJRT_API_MINOR_VERSION` against
-            legacy `jaxlib` (`<= 0.4`) if not already configured.
+            legacy `jaxlib` (`<= 0.4`) if not already configured and clears any
+            conflicting `PJRT_TPU_LIBRARY_PATH` proxy override.
+        for_torchtpu: When `True`, prepares `TPU_LIBRARY_PATH` prior to
+            `import torch; import torch_tpu` and clears conflicting proxy overrides.
+        for_tensorflow: When `True`, configures `TPU_LIBRARY_PATH` and
+            `TF_NEXT_PLUGGABLE_DEVICE_LIBRARY_PATH` for `tensorflow` / `tensorflow-tpu`.
 
     Returns:
         The active `TPU_LIBRARY_PATH` value.
@@ -398,8 +473,13 @@ def configure_library_path(for_jax: bool = False) -> str:
     if not existing:
         os.environ["TPU_LIBRARY_PATH"] = path
     os.environ.setdefault("PJRT_NAMES_AND_LIBRARY_PATHS", f"tpu:{path}")
+    if for_jax or for_torchtpu or for_tensorflow:
+        os.environ.pop("PJRT_TPU_LIBRARY_PATH", None)
     if for_jax:
         _negotiate_jaxlib_pjrt_minor()
+    if for_tensorflow:
+        os.environ.setdefault("TF_NEXT_PLUGGABLE_DEVICE_LIBRARY_PATH", path)
+    _suggest_tcmalloc_preload()
     return path
 
 

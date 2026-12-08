@@ -70,11 +70,11 @@ STB_WEAK = 2
 R_X86_64_RELATIVE = 8
 R_AARCH64_RELATIVE = 1027
 
-DEFAULT_LIBTPU_VERSION = "0.0.53.1"
-OFFICIAL_LIBTPU_SO_SHA256 = "9b098d865d7ed58592646df3d7ebe988dadfb3f444011ddae99b230bbfcb3dc8"
-OFFICIAL_SDK_SO_SHA256 = "630c772352b470e1f32b7459ac3d60790f8d4d5000747390ebdeb743c1f33186"
+DEFAULT_LIBTPU_VERSION = "0.0.54"
+OFFICIAL_LIBTPU_SO_SHA256 = "d4397c333163bd418820902872e6635580e5f75d9a4341ed4504b0f5f27cf3c3"
+OFFICIAL_SDK_SO_SHA256 = "f5009076d148c32be60495945e1a3724963a730f842aec620dc48f378b5163c9"
 OFFICIAL_SDK_FREETHREADED_SO_SHA256 = (
-    "7fb29a9b394037ac61d984948afa55147c49248cf75cd6e518c445e4a80284f6"
+    "cc4c90043a916bfe1dd51cc07f399dbf277307d30f31eae42200e7bf4aba0252"
 )
 
 
@@ -750,7 +750,7 @@ def validate_golden_manifests(repo_root: Path) -> list[str]:
 
     libtpu_so = manifest.get("libtpu_so", {})
     expected_pjrt_size = int(layouts.get("pjrt_api_size", 1144))
-    expected_pjrt_minor = int(layouts.get("pjrt_api_minor", 117))
+    expected_pjrt_minor = int(layouts.get("pjrt_api_minor", 119))
     expected_sdk_size = int(layouts.get("libtpu_sdk_api_size", 144))
     expected_drv_size = int(layouts.get("tpu_driver_fn_size", 224))
     expected_exports = int(libtpu_so.get("exported_functions_count") or 75)

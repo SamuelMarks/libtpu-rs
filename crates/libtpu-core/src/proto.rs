@@ -1,5 +1,5 @@
 //! Single-source-of-truth Protocol Buffers (`prost-build` + `protox` + `prost-reflect`) schemas
-//! for `libtpu-rs`, compiled directly from all 738 reconstructed `libtpu.so` `protodesc_cold` `.proto` files.
+//! for `libtpu-rs`, compiled directly from all 735 reconstructed `libtpu.so` `protodesc_cold` `.proto` files.
 //!
 //! Organized into focused domain submodules re-exporting `prost-build` generated structs:
 //! - [`descriptor`]: Embedded `FileDescriptorSet`, `generated_prost_schemas`, [`ProtoSchemaMessage`], `Riegeli`, and `HighwayHash64`.
@@ -179,8 +179,8 @@ mod tests {
             .all_enums()
             .filter(|e| !e.full_name().starts_with("google.protobuf."))
             .count();
-        assert_eq!(pool_non_wkt_enums, 1139);
-        assert_eq!(GENERATED_PACKAGE_REPRESENTATIVES.len(), 177);
+        assert_eq!(pool_non_wkt_enums, 1147);
+        assert_eq!(GENERATED_PACKAGE_REPRESENTATIVES.len(), 179);
 
         for &(_pkg, _full_name, verify_equiv_fn, _roundtrip_fn) in GENERATED_PACKAGE_REPRESENTATIVES
         {

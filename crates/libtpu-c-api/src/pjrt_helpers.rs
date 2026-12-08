@@ -766,7 +766,7 @@ pub(crate) static GLOBAL_LOGICAL_DEVICE_IDS: [crate::pjrt_types::PJRT_LogicalDev
 /// Static default memory space kind IDs array (`[0, 1, 2, 3]`).
 pub(crate) static GLOBAL_MEMORY_KIND_IDS: [i32; 4] = [0, 1, 2, 3];
 
-/// Static plugin attributes array returned by [`crate::PJRT_Plugin_Attributes`].
+/// Static device/topology attributes array (`xla_tpu_version`, `tpu_generation`, `supports_cross_host_transfers`).
 pub(crate) static GLOBAL_PLUGIN_ATTRIBUTES: [crate::pjrt_types::PJRT_NamedValue; 3] = [
     crate::pjrt_types::PJRT_NamedValue {
         struct_size: size_of::<crate::pjrt_types::PJRT_NamedValue>(),
@@ -774,7 +774,7 @@ pub(crate) static GLOBAL_PLUGIN_ATTRIBUTES: [crate::pjrt_types::PJRT_NamedValue;
         name: c"xla_tpu_version".as_ptr(),
         name_size: 15,
         value_type_and_pad: 1,
-        value_payload: 53,
+        value_payload: 54,
         value_size: 1,
     },
     crate::pjrt_types::PJRT_NamedValue {
@@ -797,8 +797,57 @@ pub(crate) static GLOBAL_PLUGIN_ATTRIBUTES: [crate::pjrt_types::PJRT_NamedValue;
     },
 ];
 
-// SAFETY: `GLOBAL_PLUGIN_ATTRIBUTES` contains only static `'static` C-string pointers and integer constants.
+/// Upstream `libtpu==0.0.54` (`PJRT_Api` `v0.119`) `stablehlo_current_version` triple (`[1, 27, 1]`).
+pub(crate) static STABLEHLO_CURRENT_VERSION_TRIPLE: [i64; 3] = [1, 27, 1];
+
+/// Upstream `libtpu==0.0.54` (`PJRT_Api` `v0.119`) `stablehlo_minimum_version` triple (`[0, 9, 0]`).
+pub(crate) static STABLEHLO_MINIMUM_VERSION_TRIPLE: [i64; 3] = [0, 9, 0];
+
+/// Process-lifetime XLA plugin attributes returned by [`crate::PJRT_Plugin_Attributes`].
+static XLA_PLUGIN_ATTRIBUTES: std::sync::OnceLock<[crate::pjrt_types::PJRT_NamedValue; 3]> =
+    std::sync::OnceLock::new();
+
+/// Returns the canonical 3-element XLA plugin attributes array matching `GetXlaPluginCAttributes()` in `0.0.54` `libtpu.so`:
+/// `xla_version = 2`, `stablehlo_current_version = [1, 27, 1]`, and `stablehlo_minimum_version = [0, 9, 0]`.
+#[must_use]
+pub(crate) fn global_xla_plugin_attributes() -> &'static [crate::pjrt_types::PJRT_NamedValue; 3] {
+    XLA_PLUGIN_ATTRIBUTES.get_or_init(|| {
+        [
+            crate::pjrt_types::PJRT_NamedValue {
+                struct_size: size_of::<crate::pjrt_types::PJRT_NamedValue>(),
+                extension_start: ptr::null_mut(),
+                name: c"xla_version".as_ptr(),
+                name_size: 11,
+                value_type_and_pad: 1, // PJRT_NamedValue_kInt64
+                value_payload: 2,
+                value_size: 1,
+            },
+            crate::pjrt_types::PJRT_NamedValue {
+                struct_size: size_of::<crate::pjrt_types::PJRT_NamedValue>(),
+                extension_start: ptr::null_mut(),
+                name: c"stablehlo_current_version".as_ptr(),
+                name_size: 25,
+                value_type_and_pad: 2, // PJRT_NamedValue_kInt64List
+                value_payload: STABLEHLO_CURRENT_VERSION_TRIPLE.as_ptr() as usize,
+                value_size: STABLEHLO_CURRENT_VERSION_TRIPLE.len(),
+            },
+            crate::pjrt_types::PJRT_NamedValue {
+                struct_size: size_of::<crate::pjrt_types::PJRT_NamedValue>(),
+                extension_start: ptr::null_mut(),
+                name: c"stablehlo_minimum_version".as_ptr(),
+                name_size: 25,
+                value_type_and_pad: 2, // PJRT_NamedValue_kInt64List
+                value_payload: STABLEHLO_MINIMUM_VERSION_TRIPLE.as_ptr() as usize,
+                value_size: STABLEHLO_MINIMUM_VERSION_TRIPLE.len(),
+            },
+        ]
+    })
+}
+
+// SAFETY: `GLOBAL_PLUGIN_ATTRIBUTES` and `XLA_PLUGIN_ATTRIBUTES` contain only `'static` pointers and integer constants.
 unsafe impl Sync for crate::pjrt_types::PJRT_NamedValue {}
+// SAFETY: `PJRT_NamedValue` inside `XLA_PLUGIN_ATTRIBUTES` points exclusively to `'static` read-only data.
+unsafe impl Send for crate::pjrt_types::PJRT_NamedValue {}
 
 #[cfg(test)]
 mod tests {

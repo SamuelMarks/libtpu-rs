@@ -41,6 +41,8 @@ impl VhloVersion {
     pub const V1_9_0: Self = Self::new(1, 9, 0);
     /// Current target `vhlo` version (`v1.11.0`).
     pub const CURRENT: Self = Self::new(1, 11, 0);
+    /// Upstream `libtpu==0.0.54` (`PJRT_Api` `v0.119`) advertised `stablehlo_current_version` (`v1.27.1`).
+    pub const V1_27_1: Self = Self::new(1, 27, 1);
 
     /// Constructs a new [`VhloVersion`] from `(major, minor, patch)`.
     ///

@@ -7,8 +7,10 @@ Provides `ChipCoordinates`, `LibtpuSdkMetric`, `SdkClient`, `list_supported_metr
 from __future__ import annotations
 
 import ctypes
+import os
 import types
 from collections.abc import Sequence
+from pathlib import Path
 
 import libtpu
 
@@ -248,7 +250,8 @@ def _bind_sdk_cdll() -> ctypes.CDLL:
     Returns:
         Configured `ctypes.CDLL` handle.
     """
-    lib_path = libtpu.get_library_path()
+    env_lib = os.environ.get("TPU_LIBRARY_PATH", "")
+    lib_path = env_lib if (env_lib and Path(env_lib).is_file()) else libtpu.get_library_path()
     cached = _SDK_CDLL_CACHE.get(lib_path)
     if cached is not None:
         return cached

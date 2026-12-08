@@ -40,6 +40,15 @@ unsafe fn apply_client_create_options(
                 } else if name.as_ref() == "num_nodes" {
                     let val = i64::from_ne_bytes(opt.value_payload.to_ne_bytes());
                     multihost_kv = val > 1;
+                } else if matches!(
+                    name.as_ref(),
+                    "premapped_buffer_size"
+                        | "maximum_premapped_buffer_size_for_transfers_in_bytes"
+                ) {
+                    let val = i64::from_ne_bytes(opt.value_payload.to_ne_bytes());
+                    if let Ok(sz) = usize::try_from(val) {
+                        cfg.premapped_buffer_size = libtpu_core::types::ByteSize(sz);
+                    }
                 }
             }
         }
@@ -76,6 +85,11 @@ pub(super) unsafe fn handle_client_create_with_config(
     for m in &inner.memories {
         memory_ptrs.push(Box::into_raw(Box::new(PJRT_Memory {
             c_api_ext_base: ptr::null(),
+            c_api_local_device_id: m
+                .device_ids
+                .first()
+                .map_or(-1, |d| i32::try_from(d.0).unwrap_or(-1)),
+            c_api_memory_kind_id: m.kind.kind_id(),
             inner: m.clone(),
             addressable_by_device_ptrs: Vec::new(),
         })));

@@ -1,4 +1,4 @@
-//! PJRT Profiler (`PJRT_Profiler_Extension`) and `PLUGIN_Profiler_Api` (`104`-byte `0.0.53.1`) entrypoints.
+//! PJRT Profiler (`PJRT_Profiler_Extension`) and `PLUGIN_Profiler_Api` (`104`-byte `0.0.54`) entrypoints.
 
 use super::args::*;
 use super::{dispatch_typed_extension_args, dispatch_typed_fallible_extension_args};
@@ -338,7 +338,7 @@ pub unsafe extern "C" fn PLUGIN_Profiler_CollectData(
     }
 }
 
-/// Strongly-typed handler for [`PLUGIN_Profiler_Consume`] (`0.0.53.1`).
+/// Strongly-typed handler for [`PLUGIN_Profiler_Consume`] (`0.0.54`).
 ///
 /// # Arguments
 ///
@@ -394,7 +394,7 @@ pub unsafe extern "C" fn PLUGIN_Profiler_Consume(
     }
 }
 
-/// Strongly-typed handler for [`PLUGIN_Profiler_ConsumeResult_Destroy`] (`0.0.53.1`).
+/// Strongly-typed handler for [`PLUGIN_Profiler_ConsumeResult_Destroy`] (`0.0.54`).
 ///
 /// # Arguments
 ///
@@ -442,7 +442,7 @@ pub unsafe extern "C" fn PLUGIN_Profiler_ConsumeResult_Destroy(
     }
 }
 
-/// Strongly-typed handler for [`PLUGIN_Profiler_Serialize`] (`0.0.53.1`).
+/// Strongly-typed handler for [`PLUGIN_Profiler_Serialize`] (`0.0.54`).
 ///
 /// # Arguments
 ///
@@ -489,7 +489,7 @@ pub unsafe extern "C" fn PLUGIN_Profiler_Serialize(
     }
 }
 
-/// Plugin profiler vtable structure (`PLUGIN_Profiler_Api`, 104 bytes in `0.0.53.1`) pointed to by `EXT_18_PROFILER.profiler_api`.
+/// Plugin profiler vtable structure (`PLUGIN_Profiler_Api`, 104 bytes in `0.0.54`) pointed to by `EXT_18_PROFILER.profiler_api`.
 #[repr(C)]
 #[derive(Debug, Clone, Copy)]
 pub struct PLUGIN_Profiler_Api {

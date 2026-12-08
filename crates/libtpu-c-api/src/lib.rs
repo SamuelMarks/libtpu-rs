@@ -1,4 +1,4 @@
-//! C ABI drop-in replacement for `libtpu.so`.
+//! C ABI drop-in replacement for `libtpu.so` (`v0.0.54`, `PJRT_Api` `v0.119`).
 //!
 //! Exports `GetPjrtApi`, `GetLibtpuSdkApi`, `TfTpu_Initialize`, `TpuStatus_*`,
 //! `TpuTopology_*`, `TpuCoreLocation_*`, `TpuHostLocation_*`, `TpuMeshState_*`,
@@ -17,6 +17,9 @@
     clippy::significant_drop_tightening,
     clippy::if_not_else
 )]
+
+/// Semantic release version string of `libtpu-c-api` (`"0.0.54"`).
+pub const VERSION: &str = libtpu_core::VERSION;
 
 pub mod extensions;
 /// Legacy TensorFlow TPU C API entrypoints.
@@ -60,7 +63,8 @@ use crate::tpu_driver_types::{
     LibtpuSdk_GetRuntimeStatus_Args, LibtpuSdk_Metric, LibtpuSdk_RegisterDebugCallback_Args,
     LibtpuSdk_RuntimeStatus, LibtpuSdk_RuntimeStatus_Destroy_Args,
     LibtpuSdk_RuntimeStatus_GetCoreStateSummary_Args, LibtpuSdk_UnregisterDebugCallback_Args,
-    TFNPD_PluginParams, TfTpuOrdinalSelector, TpuCoreLocation, TpuDriver, TpuDriverFn,
+    TFNPD_Api, TFNPD_DeviceAllocator, TFNPD_DeviceContext, TFNPD_DeviceEvent, TFNPD_PluginParams,
+    TfTpuOrdinalSelector, TpuCoreLocation, TpuDriver, TpuDriverFn,
     TpuEmbeddingEngine_CollateMemory_Params, TpuEmbeddingEngine_Computation_Params,
     TpuEmbeddingEngine_ConfigureHost_Params, TpuEmbeddingEngine_ConfigureMemory_Params,
     TpuEmbeddingEngine_ConnectHosts_Params, TpuEmbeddingEngine_EnqueueTensorBatch_Params,

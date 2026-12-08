@@ -844,15 +844,15 @@ impl HierarchicalDcnIciRuntime {
     }
 }
 
-/// Complete executor for all 16 [`mega_scale_action::Action`] variants in [`MegaScaleActionGraphProto`].
+/// Complete executor for all 17 [`mega_scale_action::Action`] variants in [`MegaScaleActionGraphProto`].
 #[derive(Debug, Clone, Copy, Default)]
 pub struct MegaScaleFullActionGraphRunner;
 
 impl MegaScaleFullActionGraphRunner {
     /// Executes `graph` over `transport` starting from `external_inputs`.
     ///
-    /// Evaluates all 16 `MegaScaleAction` variants (`PrepareInput`, `DeviceToHost`,
-    /// `DeviceToHostDone`, `Compress`, `Slice`, `NetworkSendPrepare`, `NetworkSend`,
+    /// Evaluates all 17 `MegaScaleAction` variants (`PrepareInput`, `DeviceToHost`,
+    /// `DeviceToHostDone`, `DeviceToDevice`, `Compress`, `Slice`, `NetworkSendPrepare`, `NetworkSend`,
     /// `NetworkSendDone`, `NetworkReceive`, `Decompress`, `Compute`, `HostToDevice`,
     /// `HostToDeviceDone`, `PrepareOutput`, `SimulatedChannel`, and `End`), returning
     /// `(final_output, ExecutorTelemetryProto)`.
@@ -892,6 +892,7 @@ impl MegaScaleFullActionGraphRunner {
                 Some(
                     mega_scale_action::Action::DeviceToHost(_)
                     | mega_scale_action::Action::DeviceToHostDone(_)
+                    | mega_scale_action::Action::DeviceToDevice(_)
                     | mega_scale_action::Action::HostToDevice(_)
                     | mega_scale_action::Action::HostToDeviceDone(_)
                     | mega_scale_action::Action::PrepareOutput(_)
@@ -1227,6 +1228,25 @@ mod tests {
         };
         MegaScaleMultiSocketTransport::write_len_prefixed(&mut short_body_writer, b"hello")?;
         assert_eq!(short_body_writer.written_bytes, b"\x00\x00\x00\x05hello");
+
+        // Exercise 0.0.54 MegaScaleAction::Action::DeviceToDevice action graph node
+        let d2d_graph = MegaScaleActionGraphProto {
+            id: String::from("d2d_0_0_54"),
+            actions: vec![crate::proto::MegaScaleActionProto {
+                index: 0,
+                inputs: Vec::new(),
+                action: Some(mega_scale_action::Action::DeviceToDevice(
+                    mega_scale_action::DeviceToDevice {},
+                )),
+            }],
+            ..MegaScaleActionGraphProto::default()
+        };
+        let mut ext_in = BTreeMap::new();
+        ext_in.insert(String::from("device_0"), vec![1_u8, 2, 3, 4]);
+        let (d2d_out, d2d_telem) =
+            MegaScaleFullActionGraphRunner::execute_graph(&d2d_graph, &ext_in, &transport)?;
+        assert_eq!(d2d_out, vec![1_u8, 2, 3, 4]);
+        assert_eq!(d2d_telem.pending_graphs.len(), 1);
         Ok(())
     }
 }

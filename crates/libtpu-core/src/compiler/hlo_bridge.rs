@@ -779,6 +779,8 @@ struct StableHloToProtoBuilder {
     computations: Vec<HloComputationProto>,
     /// Pre-assigned IDs for top-level named functions (`@callee` -> `comp_id`).
     func_ids: BTreeMap<String, i64>,
+    /// Module-level Shardy mesh definitions for `#stablehlo.replica_group_mesh_axes` expansion.
+    sdy_meshes: BTreeMap<String, super::ast::SdyMeshAttr>,
 }
 
 impl StableHloToProtoBuilder {
@@ -1179,19 +1181,20 @@ impl StableHloToProtoBuilder {
                     .unwrap_or(0),
             };
 
-            let replica_groups = match op.attributes.get("replica_groups") {
-                Some(MlirAttribute::Array(groups)) => groups
-                    .iter()
-                    .map(|g| ReplicaGroup {
-                        replica_ids: g
-                            .as_usize_vec()
+            let replica_groups =
+                op.attributes
+                    .get("replica_groups")
+                    .map_or_else(Vec::new, |attr| {
+                        attr.to_replica_groups(&self.sdy_meshes)
                             .into_iter()
-                            .map(|r| i64::try_from(r).unwrap_or(0))
-                            .collect(),
-                    })
-                    .collect(),
-                _ => Vec::new(),
-            };
+                            .map(|grp| ReplicaGroup {
+                                replica_ids: grp
+                                    .into_iter()
+                                    .map(|r| i64::try_from(r).unwrap_or(0))
+                                    .collect(),
+                            })
+                            .collect()
+                    });
 
             let sharding = op
                 .attributes
@@ -1390,6 +1393,7 @@ pub fn stablehlo_to_hlo_module_proto(ast: &AstModule) -> LibTpuResult<HloModuleP
         next_comp_id: 1,
         computations: Vec::new(),
         func_ids: BTreeMap::new(),
+        sdy_meshes: working.sdy_meshes.clone(),
     };
 
     if working.functions.is_empty() {

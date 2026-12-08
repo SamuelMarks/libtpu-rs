@@ -2,7 +2,7 @@
 # ## Overview
 # Idempotent, parameterized Cloud TPU (GCE `ct6e`/`ct5lp`/`ct5p` or Cloud TPU VM) lifecycle and continuous bidirectional `rsync` experiment runner with automatic `gcloud` bootstrap via LibScript (`google-cloud-sdk`) and persistent host-side `stdout`/`stderr` capture for `libtpu-rs` (`experiments/libtpu-pjrt`).
 # ## Usage
-# ./scripts/experiment_runner.sh <provision|deprovision|status|discover|wait-ready|sync-to|sync-from|probe-hw|exec|build-remote|test-remote|diff-jax|diff-matrix|run-suites|watch-sync|all> [project_id] [zone] [vm_name] [size] [disk_size] [--project-id=<id>] [--zone=<zone>] [--zones=<csv>] [--vm-name=<name>] [--size=<sku_or_slice>] [--matrix=<csv>] [--include-llm-scale] [--warm-runs=<n>] [--disk-size=<gb>] [--provisioning-model=<FLEX_START|SPOT|STANDARD>] [--request-valid-for=<dur>] [--max-run-duration=<dur>] [--json] [--short] [--dry-run] [--local] [-- <cmd>...]
+# ./scripts/experiment_runner.sh <provision|deprovision|status|discover|wait-ready|sync-to|sync-from|probe-hw|exec|build-remote|test-remote|setup-frameworks-remote|run-examples|diff-frameworks|diff-jax|diff-matrix|run-suites|watch-sync|all> [project_id] [zone] [vm_name] [size] [disk_size] [--project-id=<id>] [--zone=<zone>] [--zones=<csv>] [--vm-name=<name>] [--size=<sku_or_slice>] [--matrix=<csv>] [--include-llm-scale] [--warm-runs=<n>] [--disk-size=<gb>] [--provisioning-model=<FLEX_START|SPOT|STANDARD>] [--request-valid-for=<dur>] [--max-run-duration=<dur>] [--json] [--short] [--dry-run] [--local] [-- <cmd>...]
 set -feu
 if [ "${SCRIPT_NAME-}" ]; then
   THIS_FILE="${SCRIPT_NAME}"
@@ -351,9 +351,12 @@ show_help() {
   printf '%s\n' '  sync-from      Rsync remote logs, stdout/stderr captures, and results back to host.'
   printf '%s\n' '  probe-hw       Capture non-destructive PCIe 0x1ae0, VFIO/Gasket, BAR, and RAM telemetry.'
   printf '%s\n' '  exec           Sync to VM, run command with live tee + background rsync loop + final pull.'
-  printf '%s\n' '  build-remote   Build release libtpu-rs workspace and wheel in remote /dev/shm.'
-  printf '%s\n' '  test-remote    Execute Rust, ABI, differential oracle, and Python/JAX hardware tests.'
-  printf '%s\n' '  diff-jax       Run cold+warm differential JAX workloads twice against official libtpu.so and libtpu-rs.'
+  printf '%s\n' '  build-remote            Build release libtpu-rs workspace, wheel, and CMake C11/C++20 tests in remote /dev/shm.'
+  printf '%s\n' '  test-remote             Execute Rust, ABI, differential oracle, and Python/JAX hardware tests.'
+  printf '%s\n' '  setup-frameworks-remote Provision isolated JAX (0.12.1), TorchTPU (2.15.0+0.3.0), and TensorFlow (2.22.0) venvs with libtpu==0.0.54.'
+  printf '%s\n' '  run-examples            Execute JAX, TensorFlow, TorchTPU, DLPack interop, and Rust PJRT v0.119 showcase examples.'
+  printf '%s\n' '  diff-frameworks         Run live_framework_differential.py and live_jax_differential.py against official libtpu==0.0.54 vs libtpu-rs.'
+  printf '%s\n' '  diff-jax                Run cold+warm differential JAX workloads twice against official libtpu.so and libtpu-rs.'
   printf '%s\n' '  diff-matrix    Provision, run cold+warm diff-jax, sync reports, update BENCHMARKS.md, and deprovision across accelerator matrix.'
   printf '%s\n' '  run-suites     Execute E0-E9 libtpu-pjrt benchmark suites with continuous rsync.'
   printf '%s\n' '  watch-sync     Run continuous foreground rsync pull loop until interrupted.'
@@ -2089,7 +2092,7 @@ er_action_sync_to() {
   if [ "${_st_mode}" = 'local' ]; then
     mkdir -p "${ER_REMOTE_ROOT}/libtpu-rs" "${ER_REMOTE_ROOT}/logs" "${ER_REMOTE_ROOT}/results" "${ER_REMOTE_ROOT}/target"
     # libscript-allow-raw-sync
-    rsync -a --exclude='.git/' --exclude='/target/' --exclude='/logs/' --exclude='.pytest_cache/' --exclude='.mypy_cache/' --exclude='.ruff_cache/' --exclude='__pycache__/' "${ER_REPO_DIR}/" "${ER_REMOTE_ROOT}/libtpu-rs/" > "${_st_out}" 2> "${_st_err}"
+    rsync -a --exclude='.git/' --exclude='/.cache/' --exclude='/dist/' --exclude='/target/' --exclude='/logs/' --exclude='.pytest_cache/' --exclude='.mypy_cache/' --exclude='.ruff_cache/' --exclude='__pycache__/' "${ER_REPO_DIR}/" "${ER_REMOTE_ROOT}/libtpu-rs/" > "${_st_out}" 2> "${_st_err}"
     if [ "${ER_SYNC_LIBSCRIPT}" = '1' ] && [ -f "${LIBSCRIPT_ROOT_DIR}/libscript.sh" ]; then
       mkdir -p "${ER_REMOTE_ROOT}/libscript"
       # libscript-allow-raw-sync
@@ -2114,7 +2117,7 @@ er_action_sync_to() {
   if _st_target=$(er_resolve_ssh_endpoint 2>/dev/null) && [ "${_st_target}" != 'local' ]; then
     _st_ssh_opts=$(er_ssh_key_opts)
     # libscript-allow-raw-sync
-    if rsync -az --delete --filter='P target' --filter='P .venv' --exclude='.git/' --exclude='/target' --exclude='/target/' --exclude='/logs' --exclude='/logs/' --exclude='/cpp/build/' --exclude='__pycache__/' --exclude='.pytest_cache/' --exclude='.mypy_cache/' --exclude='.ruff_cache/' -e "ssh ${_st_ssh_opts}" "${ER_REPO_DIR}/" "${_st_target}:${ER_REMOTE_ROOT}/libtpu-rs/" >> "${_st_out}" 2>> "${_st_err}"; then
+    if rsync -az --delete --delete-excluded --filter='P target' --filter='P .venv*' --exclude='.git/' --exclude='/.cache' --exclude='/.cache/' --exclude='/dist' --exclude='/dist/' --exclude='/target' --exclude='/target/' --exclude='/logs' --exclude='/logs/' --exclude='/cpp/build/' --exclude='__pycache__/' --exclude='.pytest_cache/' --exclude='.mypy_cache/' --exclude='.ruff_cache/' -e "ssh ${_st_ssh_opts}" "${ER_REPO_DIR}/" "${_st_target}:${ER_REMOTE_ROOT}/libtpu-rs/" >> "${_st_out}" 2>> "${_st_err}"; then
       _st_synced='1'
     elif command -v libscript_sync_app_to_remote >/dev/null 2>&1; then
       if FORCE_UPLOAD="${_st_force}" LIBSCRIPT_SSH_EXTRA_OPTS="${_st_ssh_opts}" libscript_sync_app_to_remote "${ER_REPO_DIR}" "${_st_target}" "${ER_REMOTE_ROOT}/libtpu-rs" "${_st_ssh_opts}" >> "${_st_out}" 2>> "${_st_err}"; then
@@ -2133,7 +2136,7 @@ er_action_sync_to() {
   fi
 
   # Fallback when direct OpenSSH port 22 is blocked: stream tar archive over gcloud ssh.
-  if tar -C "${ER_REPO_DIR}" --exclude='.git' --exclude='./target' --exclude='./logs' --exclude='__pycache__' --exclude='.pytest_cache' --exclude='.mypy_cache' --exclude='.ruff_cache' -czf - . 2>> "${_st_err}" \
+  if tar -C "${ER_REPO_DIR}" --exclude='.git' --exclude='./.cache' --exclude='./dist' --exclude='./target' --exclude='./logs' --exclude='./cpp/build' --exclude='__pycache__' --exclude='.pytest_cache' --exclude='.mypy_cache' --exclude='.ruff_cache' -czf - . 2>> "${_st_err}" \
     | er_run_gcloud_ssh_fallback "mkdir -p '${ER_REMOTE_ROOT}/libtpu-rs' && tar -xzf - -C '${ER_REMOTE_ROOT}/libtpu-rs'" >> "${_st_out}" 2>> "${_st_err}"; then
     if [ "${ER_SYNC_LIBSCRIPT}" = '1' ] && [ -f "${LIBSCRIPT_ROOT_DIR}/libscript.sh" ]; then
       tar -C "${LIBSCRIPT_ROOT_DIR}" --exclude='.git' --exclude='./cache' --exclude='./build' --exclude='./results' --exclude='__pycache__' -czf - . 2>> "${_st_err}" \
@@ -2473,8 +2476,113 @@ if [ -x '${ER_REMOTE_ROOT}/.venv/bin/python' ]; then
   PATH='${ER_REMOTE_ROOT}/.venv/bin:'\"\${PATH}\" PYTHONPATH=. '${ER_REMOTE_ROOT}/.venv/bin/python' -c \"from scripts import maturin_backend; maturin_backend.build_wheel('${ER_REMOTE_ROOT}/results/artifacts')\"
 elif command -v python3 >/dev/null 2>&1 && python3 -c 'import maturin' >/dev/null 2>&1; then
   PYTHONPATH=. python3 -c \"from scripts import maturin_backend; maturin_backend.build_wheel('${ER_REMOTE_ROOT}/results/artifacts')\"
+fi
+if [ -f '${ER_REMOTE_ROOT}/target/release/libtpu.a' ]; then
+  if ! command -v cmake >/dev/null 2>&1 && command -v apt-get >/dev/null 2>&1; then
+    sudo -n DEBIAN_FRONTEND=noninteractive apt-get update -qq >/dev/null 2>&1 || true
+    sudo -n DEBIAN_FRONTEND=noninteractive apt-get install -y -qq cmake g++ >/dev/null 2>&1 || true
+  fi
+  if command -v cmake >/dev/null 2>&1; then
+    cmake -S cpp -B '${ER_REMOTE_ROOT}/cpp_build' -DCMAKE_BUILD_TYPE=Release -DENABLE_COVERAGE=OFF -DLIBTPU_RUST_STATICLIB='${ER_REMOTE_ROOT}/target/release/libtpu.a'
+    cmake --build '${ER_REMOTE_ROOT}/cpp_build' -j
+    ctest --test-dir '${ER_REMOTE_ROOT}/cpp_build' --output-on-failure
+  fi
 fi"
   er_exec_logged 'build_remote' "${_br_cmd}"
+}
+
+# ## er_action_setup_frameworks_remote
+# Idempotently provisions isolated Python 3.11/3.12 virtual environments on the Cloud TPU VM for JAX (`0.12.1`), PyTorch + TorchTPU (`torch==2.15.0` + `torch-tpu==0.3.0`), and TensorFlow (`2.22.0` / `tensorflow-tpu`) alongside official `libtpu==0.0.54`.
+er_action_setup_frameworks_remote() {
+  _sf_cmd="set -e
+mkdir -p '${ER_REMOTE_ROOT}/results' '${ER_REMOTE_ROOT}/.bin' '${ER_REMOTE_ROOT}/.uv-cache' '${ER_REMOTE_ROOT}/.uv-python'
+export UV_CACHE_DIR='${ER_REMOTE_ROOT}/.uv-cache'
+export UV_PYTHON_INSTALL_DIR='${ER_REMOTE_ROOT}/.uv-python'
+export PATH='${ER_REMOTE_ROOT}/.bin:'\"\${HOME:-/root}/.local/bin:\${PATH}\"
+if ! command -v uv >/dev/null 2>&1; then
+  curl -LsSf https://astral.sh/uv/install.sh | env UV_INSTALL_DIR='${ER_REMOTE_ROOT}/.bin' sh
+fi
+uv python install 3.12
+uv venv --clear --python 3.12 '${ER_REMOTE_ROOT}/.venv-jax'
+uv pip install --python '${ER_REMOTE_ROOT}/.venv-jax/bin/python' numpy 'ml_dtypes>=0.5.0' 'jax==0.12.1' 'jaxlib==0.12.1' 'libtpu==0.0.54' -f https://storage.googleapis.com/jax-releases/libtpu_releases.html || uv pip install --python '${ER_REMOTE_ROOT}/.venv-jax/bin/python' numpy 'ml_dtypes>=0.5.0' jax jaxlib 'libtpu==0.0.54' -f https://storage.googleapis.com/jax-releases/libtpu_releases.html
+
+uv venv --clear --python 3.12 '${ER_REMOTE_ROOT}/.venv-torchtpu'
+uv pip install --python '${ER_REMOTE_ROOT}/.venv-torchtpu/bin/python' --extra-index-url https://download.pytorch.org/whl/cpu --index-strategy unsafe-best-match numpy 'torch==2.15.0' 'torch-tpu==0.3.0' 'libtpu==0.0.54' -f https://storage.googleapis.com/libtpu-wheels/index.html -f https://storage.googleapis.com/jax-releases/libtpu_releases.html || uv pip install --python '${ER_REMOTE_ROOT}/.venv-torchtpu/bin/python' --extra-index-url https://download.pytorch.org/whl/cpu --index-strategy unsafe-best-match numpy torch torch-tpu 'libtpu==0.0.54' -f https://storage.googleapis.com/libtpu-wheels/index.html -f https://storage.googleapis.com/jax-releases/libtpu_releases.html
+
+uv venv --clear --python 3.12 '${ER_REMOTE_ROOT}/.venv-tf'
+uv pip install --python '${ER_REMOTE_ROOT}/.venv-tf/bin/python' numpy 'tensorflow==2.22.0' 'libtpu==0.0.54' -f https://storage.googleapis.com/jax-releases/libtpu_releases.html || uv pip install --python '${ER_REMOTE_ROOT}/.venv-tf/bin/python' numpy tensorflow 'libtpu==0.0.54' -f https://storage.googleapis.com/jax-releases/libtpu_releases.html
+
+for _v in '${ER_REMOTE_ROOT}/.venv-jax' '${ER_REMOTE_ROOT}/.venv-torchtpu' '${ER_REMOTE_ROOT}/.venv-tf'; do
+  \"\${_v}/bin/python\" -c 'import sys; print(sys.executable, sys.version.split()[0])'
+done > '${ER_REMOTE_ROOT}/results/framework_venvs_0_0_54.txt'
+cat '${ER_REMOTE_ROOT}/results/framework_venvs_0_0_54.txt'"
+  er_exec_logged 'setup_frameworks_remote' "${_sf_cmd}"
+}
+
+# ## er_action_run_examples
+# Executes `jax_tpu_showcase.py`, `tensorflow_tpu_showcase.py`, `torchtpu_showcase.py`, `multi_framework_dlpack_interop.py`, and `cargo run --release -p libtpu-c-api --example pjrt_v0119_showcase` against `libtpu-rs` (`0.0.54`).
+er_action_run_examples() {
+  _re_boot=$(er_remote_rust_bootstrap_snippet)
+  _re_cmd="set -e
+${_re_boot}
+export CARGO_PROFILE_RELEASE_OPT_LEVEL='3'
+export CARGO_PROFILE_RELEASE_CODEGEN_UNITS='16'
+mkdir -p '${ER_REMOTE_ROOT}/results'
+cargo build --release -p libtpu-c-api -p libtpu-py --lib --examples
+_rs_lib='${ER_REMOTE_ROOT}/target/release/libtpu.so'
+if [ ! -f \"\${_rs_lib}\" ] && [ -f '${ER_REMOTE_ROOT}/target/release/libtpu.dylib' ]; then
+  _rs_lib='${ER_REMOTE_ROOT}/target/release/libtpu.dylib'
+fi
+_jax_py='${ER_REMOTE_ROOT}/.venv-jax/bin/python'
+[ -x \"\${_jax_py}\" ] || _jax_py='python3'
+_tf_py='${ER_REMOTE_ROOT}/.venv-tf/bin/python'
+[ -x \"\${_tf_py}\" ] || _tf_py='python3'
+_pt_py='${ER_REMOTE_ROOT}/.venv-torchtpu/bin/python'
+[ -x \"\${_pt_py}\" ] || _pt_py='python3'
+
+CARGO_TARGET_DIR='${ER_REMOTE_ROOT}/target' TPU_LIBRARY_PATH=\"\${_rs_lib}\" PYTHONPATH=.:python \"\${_jax_py}\" examples/jax_tpu_showcase.py --json > '${ER_REMOTE_ROOT}/results/example_jax_0_0_54.json'
+cat '${ER_REMOTE_ROOT}/results/example_jax_0_0_54.json'
+CARGO_TARGET_DIR='${ER_REMOTE_ROOT}/target' TPU_LIBRARY_PATH=\"\${_rs_lib}\" TF_NEXT_PLUGGABLE_DEVICE_LIBRARY_PATH=\"\${_rs_lib}\" PYTHONPATH=.:python \"\${_tf_py}\" examples/tensorflow_tpu_showcase.py --json > '${ER_REMOTE_ROOT}/results/example_tensorflow_0_0_54.json'
+cat '${ER_REMOTE_ROOT}/results/example_tensorflow_0_0_54.json'
+CARGO_TARGET_DIR='${ER_REMOTE_ROOT}/target' TPU_LIBRARY_PATH=\"\${_rs_lib}\" PYTHONPATH=.:python \"\${_pt_py}\" examples/torchtpu_showcase.py --json > '${ER_REMOTE_ROOT}/results/example_torchtpu_0_0_54.json'
+cat '${ER_REMOTE_ROOT}/results/example_torchtpu_0_0_54.json'
+CARGO_TARGET_DIR='${ER_REMOTE_ROOT}/target' TPU_LIBRARY_PATH=\"\${_rs_lib}\" PYTHONPATH=.:python \"\${_jax_py}\" examples/multi_framework_dlpack_interop.py --json > '${ER_REMOTE_ROOT}/results/example_interop_0_0_54.json'
+cat '${ER_REMOTE_ROOT}/results/example_interop_0_0_54.json'
+CARGO_TARGET_DIR='${ER_REMOTE_ROOT}/target' cargo run --release -p libtpu-c-api --example pjrt_v0119_showcase > '${ER_REMOTE_ROOT}/results/example_rust_pjrt_v0119_0_0_54.txt'
+cat '${ER_REMOTE_ROOT}/results/example_rust_pjrt_v0119_0_0_54.txt'"
+  er_exec_logged 'run_examples' "${_re_cmd}"
+}
+
+# ## er_action_diff_frameworks
+# Runs `scripts/live_framework_differential.py` (`jax`, `tensorflow`, `torchtpu`) and `scripts/live_jax_differential.py` comparing official `libtpu==0.0.54` vs `libtpu-rs==0.0.54`, syncing all JSON reports back to `./logs/<vm_name>/results/`.
+er_action_diff_frameworks() {
+  _df_boot=$(er_remote_rust_bootstrap_snippet)
+  _df_jax_flags="--warm-runs ${ER_WARM_RUNS:-5}"
+  if [ "${ER_INCLUDE_LLM_SCALE:-0}" = '1' ]; then
+    _df_jax_flags="${_df_jax_flags} --include-llm-scale"
+  fi
+  _df_cmd="set -e
+${_df_boot}
+export CARGO_PROFILE_RELEASE_OPT_LEVEL='3'
+export CARGO_PROFILE_RELEASE_CODEGEN_UNITS='16'
+mkdir -p '${ER_REMOTE_ROOT}/results'
+if [ ! -f '${ER_REMOTE_ROOT}/target/release/libtpu.so' ] && [ ! -f '${ER_REMOTE_ROOT}/target/release/libtpu.dylib' ]; then
+  cargo build --release --workspace
+fi
+_rs_lib='${ER_REMOTE_ROOT}/target/release/libtpu.so'
+if [ ! -f \"\${_rs_lib}\" ] && [ -f '${ER_REMOTE_ROOT}/target/release/libtpu.dylib' ]; then
+  _rs_lib='${ER_REMOTE_ROOT}/target/release/libtpu.dylib'
+fi
+_jax_py='${ER_REMOTE_ROOT}/.venv-jax/bin/python'
+[ -x \"\${_jax_py}\" ] || _jax_py='python3'
+_tf_py='${ER_REMOTE_ROOT}/.venv-tf/bin/python'
+[ -x \"\${_tf_py}\" ] || _tf_py='python3'
+_pt_py='${ER_REMOTE_ROOT}/.venv-torchtpu/bin/python'
+[ -x \"\${_pt_py}\" ] || _pt_py='python3'
+
+CARGO_TARGET_DIR='${ER_REMOTE_ROOT}/target' PYTHONPATH=.:python \"\${_jax_py}\" scripts/live_framework_differential.py --rs-lib \"\${_rs_lib}\" --frameworks jax,tensorflow,torchtpu --jax-python \"\${_jax_py}\" --tensorflow-python \"\${_tf_py}\" --torchtpu-python \"\${_pt_py}\" --output '${ER_REMOTE_ROOT}/results/framework_differential_0_0_54.json'
+CARGO_TARGET_DIR='${ER_REMOTE_ROOT}/target' PYTHONPATH=.:python \"\${_jax_py}\" scripts/live_jax_differential.py --rs-lib \"\${_rs_lib}\" --rounds 2 ${_df_jax_flags} --python \"\${_jax_py}\" --output '${ER_REMOTE_ROOT}/results/jax_differential_report.json'"
+  er_exec_logged 'diff_frameworks' "${_df_cmd}"
 }
 
 # ## er_action_diff_jax
@@ -2871,7 +2979,7 @@ main_experiment_runner() {
         ER_ACTION='status'
         shift
         ;;
-      wait-ready|sync-to|sync-from|probe-hw|exec|build-remote|test-remote|diff-jax|diff-matrix|run-suites|watch-sync|all)
+      wait-ready|sync-to|sync-from|probe-hw|exec|build-remote|test-remote|setup-frameworks-remote|run-examples|diff-frameworks|diff-jax|diff-matrix|run-suites|watch-sync|all)
         ER_ACTION="$1"
         shift
         ;;
@@ -3126,6 +3234,15 @@ main_experiment_runner() {
       ;;
     test-remote)
       er_action_test_remote
+      ;;
+    setup-frameworks-remote)
+      er_action_setup_frameworks_remote
+      ;;
+    run-examples)
+      er_action_run_examples
+      ;;
+    diff-frameworks)
+      er_action_diff_frameworks
       ;;
     diff-jax)
       er_action_diff_jax

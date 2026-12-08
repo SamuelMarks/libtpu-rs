@@ -527,6 +527,9 @@ pub fn classify_ast_operation(
         (DialectKind::Chlo, "asinh") => return AstOpKind::HardwareOp(TpuOpCode::Asinh),
         (DialectKind::Chlo, "acosh") => return AstOpKind::HardwareOp(TpuOpCode::Acosh),
         (DialectKind::Chlo, "atanh") => return AstOpKind::HardwareOp(TpuOpCode::Atanh),
+        (DialectKind::Chlo, "asin") => return AstOpKind::HardwareOp(TpuOpCode::Asin),
+        (DialectKind::Chlo, "acos") => return AstOpKind::HardwareOp(TpuOpCode::Acos),
+        (DialectKind::Chlo, "atan") => return AstOpKind::HardwareOp(TpuOpCode::Atan),
         (DialectKind::Chlo, "tan") => return AstOpKind::HardwareOp(TpuOpCode::Tan),
         (DialectKind::Chlo, "ragged_dot")
         | (DialectKind::TpuMosaic, "matmul" | "matmul_push_rhs" | "matmul_acc" | "matmul_pop")
@@ -572,10 +575,31 @@ pub fn classify_ast_operation(
         (DialectKind::TpuMosaic, "wait_dma" | "dma_wait") => return AstOpKind::MosaicDmaWait,
         (
             DialectKind::TpuMosaic,
-            "semaphore_signal" | "semaphore_wait" | "semaphore_read" | "barrier" | "device_id"
-            | "trace" | "trace_start" | "trace_stop",
+            "semaphore_signal"
+            | "semaphore_wait"
+            | "semaphore_read"
+            | "barrier"
+            | "device_id"
+            | "core_id"
+            | "create_semaphore"
+            | "get_barrier_semaphore"
+            | "trace"
+            | "trace_start"
+            | "trace_stop",
         ) => {
             return AstOpKind::MosaicSemaphore(String::from(clean_mnemonic));
+        }
+        (DialectKind::TpuMosaic, "prng_random_bits" | "prng" | "rng_bit_generator") => {
+            return AstOpKind::HardwareOp(TpuOpCode::RngBitGenerator);
+        }
+        (DialectKind::TpuMosaic, "stochastic_convert" | "fptosi" | "sitofp") => {
+            return AstOpKind::HardwareOp(TpuOpCode::Convert);
+        }
+        (DialectKind::TpuMosaic, "dynamic_gather" | "gather") => {
+            return AstOpKind::HardwareOp(TpuOpCode::Gather);
+        }
+        (DialectKind::TpuMosaic, "iota") => {
+            return AstOpKind::HardwareOp(TpuOpCode::Iota);
         }
         (
             DialectKind::TpuMosaic,
@@ -594,6 +618,8 @@ pub fn classify_ast_operation(
             DialectKind::TpuMosaic,
             "pack_subelements"
             | "unpack_subelements"
+            | "pack_elementwise"
+            | "unpack_elementwise"
             | "memref_squeeze"
             | "memref_bitcast"
             | "relabel"
@@ -793,7 +819,7 @@ pub fn classify_ast_operation(
         "reduce_window" | "reduce-window" => AstOpKind::HardwareOp(TpuOpCode::ReduceWindow),
         "sort" => AstOpKind::HardwareOp(TpuOpCode::Sort),
         "top_k" | "topk" => AstOpKind::HardwareOp(TpuOpCode::TopK),
-        "rng_bit_generator" | "rng-bit-generator" | "rng" => {
+        "rng_bit_generator" | "rng-bit-generator" | "rng" | "prng_random_bits" => {
             AstOpKind::HardwareOp(TpuOpCode::RngBitGenerator)
         }
         "cholesky" => AstOpKind::HardwareOp(TpuOpCode::Cholesky),

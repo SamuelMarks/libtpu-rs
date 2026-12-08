@@ -5,7 +5,9 @@ from __future__ import annotations
 import ctypes
 import importlib.util
 import json
+import os
 import subprocess
+import warnings
 import zipfile
 from pathlib import Path
 from typing import cast
@@ -17,6 +19,7 @@ import pytest
 
 import libtpu
 import libtpu._interop as interop
+import libtpu.examples
 import libtpu.sdk
 import scripts.maturin_backend as mb
 
@@ -36,12 +39,17 @@ def test_native_pyo3_c_and_sdk_modules() -> None:
             ).read_text(encoding="utf-8")
         )["proto_files_count"]
     )
+    assert libtpu.__version__ == "0.0.54"
+    assert libtpu.sdk.__version__ == "0.0.54"
+    assert libtpu.examples.__version__ == "0.0.54"
+    assert c_mod.__version__ == "0.0.54"
     assert c_mod.__version__ == libtpu.__version__
-    assert c_mod.pjrt_api_version() == (0, 117)
+    assert c_mod.pjrt_api_version() == (0, 119)
     assert c_mod.protodesc_cold_count() == golden_proto_cnt
 
     sdk_mod = libtpu.sdk.load_native_sdk_module()
     assert sdk_mod is libtpu.load_native_sdk_module()
+    assert sdk_mod.__version__ == "0.0.54"
     metrics = sdk_mod.list_supported_metrics()
     assert "tpu.runtime.hbm.usage_bytes" in metrics
     desc, vals = sdk_mod.get_metric("tpu.runtime.hbm.usage_bytes", "v5e")
@@ -475,15 +483,15 @@ def test_maturin_backend_hooks_and_wheel_injection(tmp_path: Path) -> None:
 
     no_c_whl = tmp_path / "no_c.whl"
     with zipfile.ZipFile(no_c_whl, "w") as zf:
-        zf.writestr("libtpu-0.0.53.1.dist-info/RECORD", b"")
+        zf.writestr("libtpu-0.0.54.dist-info/RECORD", b"")
     with pytest.raises(RuntimeError, match="_C"):
         mb.inject_dropin_binaries_into_wheel(no_c_whl, tmp_path)
 
     (pre_dir / "libtpu.dylib").write_bytes(b"PJRT_BIN")
-    valid_whl = tmp_path / "libtpu-0.0.53.1-cp39-abi3-any.whl"
+    valid_whl = tmp_path / "libtpu-0.0.54-cp39-abi3-any.whl"
     with zipfile.ZipFile(valid_whl, "w") as zf:
         zf.writestr("libtpu/_C.abi3.so", b"PYO3_EXT")
-        zf.writestr("libtpu-0.0.53.1.dist-info/RECORD", b"")
+        zf.writestr("libtpu-0.0.54.dist-info/RECORD", b"")
 
     mb.inject_dropin_binaries_into_wheel(valid_whl, tmp_path)
     # Second pass exercises already-present `sdk.so` and `libtpu.so` branches!
@@ -499,10 +507,10 @@ def test_maturin_backend_hooks_and_wheel_injection(tmp_path: Path) -> None:
 
     (pre_dir / "libtpu.dylib").unlink()
     (pre_dir / "libtpu.so").write_bytes(b"PJRT_LINUX_SO")
-    linux_whl = tmp_path / "libtpu-0.0.53.1-cp39-abi3-linux.whl"
+    linux_whl = tmp_path / "libtpu-0.0.54-cp39-abi3-linux.whl"
     with zipfile.ZipFile(linux_whl, "w") as zf:
         zf.writestr("libtpu/_C.abi3.so", b"PYO3_EXT")
-        zf.writestr("libtpu-0.0.53.1.dist-info/RECORD", b"")
+        zf.writestr("libtpu-0.0.54.dist-info/RECORD", b"")
     mb.inject_dropin_binaries_into_wheel(linux_whl, tmp_path)
 
     # Standard GIL vs free-threaded (`Py_GIL_DISABLED == 1`) config settings injection.
@@ -553,3 +561,119 @@ def test_maturin_backend_hooks_and_wheel_injection(tmp_path: Path) -> None:
         assert mb.build_wheel(str(tmp_path)) == valid_whl.name
         assert mb.build_editable(str(tmp_path)) == "editable.whl"
         assert mb.build_sdist(str(tmp_path)) == "src.tar.gz"
+
+
+def test_0_0_54_tcmalloc_configure_and_megascale_error_digest(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verifies `0.0.54` TCMalloc helpers, `configure_library_path`, and `sdk.debug` digest events.
+
+    Args:
+        tmp_path: Pytest temporary directory fixture.
+        monkeypatch: Pytest environment monkeypatch fixture.
+    """
+    import libtpu.sdk.debug as sdk_debug
+
+    maps_with_tc = tmp_path / "maps_tc"
+    maps_with_tc.write_text(
+        "7f0000000000-7f0000010000 r-xp 00000000 08:01 123 /usr/lib/libtcmalloc.so.4\n",
+        encoding="utf-8",
+    )
+    maps_without_tc = tmp_path / "maps_plain"
+    maps_without_tc.write_text(
+        "7f0000000000-7f0000010000 r-xp 00000000 08:01 123 /usr/lib/libc.so.6\n",
+        encoding="utf-8",
+    )
+    missing_maps = tmp_path / "no_such_maps"
+
+    monkeypatch.delenv("LD_PRELOAD", raising=False)
+    monkeypatch.delenv("LIBTPU_WARN_TCMALLOC", raising=False)
+
+    # _has_tcmalloc branches: LD_PRELOAD, non-linux, linux OSError, linux with/without tcmalloc
+    assert libtpu._has_tcmalloc(maps_path=maps_with_tc, platform="darwin") is False
+    assert libtpu._has_tcmalloc(maps_path=missing_maps, platform="linux") is False
+    assert libtpu._has_tcmalloc(maps_path=maps_without_tc, platform="linux") is False
+    assert libtpu._has_tcmalloc(maps_path=maps_with_tc, platform="linux") is True
+    monkeypatch.setenv("LD_PRELOAD", "/usr/lib/x86_64-linux-gnu/libtcmalloc_minimal.so.4")
+    assert libtpu._has_tcmalloc(maps_path=missing_maps, platform="darwin") is True
+    monkeypatch.delenv("LD_PRELOAD", raising=False)
+
+    # _suggest_tcmalloc_preload branches: default off, non-linux, linux with tc, linux warning
+    with warnings.catch_warnings(record=True) as rec_disabled:
+        warnings.simplefilter("always")
+        libtpu._suggest_tcmalloc_preload(maps_path=maps_without_tc, platform="linux")
+        libtpu._suggest_tcmalloc_preload(
+            maps_path=maps_without_tc,
+            platform="darwin",
+            force_check=True,
+        )
+        libtpu._suggest_tcmalloc_preload(
+            maps_path=maps_with_tc,
+            platform="linux",
+            force_check=True,
+        )
+    assert len(rec_disabled) == 0
+    with pytest.warns(UserWarning, match="TCMalloc"):
+        libtpu._suggest_tcmalloc_preload(
+            maps_path=maps_without_tc,
+            platform="linux",
+            force_check=True,
+        )
+
+    # configure_library_path for_jax / for_torchtpu / for_tensorflow
+    monkeypatch.delenv("TPU_LIBRARY_PATH", raising=False)
+    monkeypatch.delenv("TF_NEXT_PLUGGABLE_DEVICE_LIBRARY_PATH", raising=False)
+    monkeypatch.setenv("PJRT_TPU_LIBRARY_PATH", "/stale/proxy.so")
+    resolved_tf = libtpu.configure_library_path(for_tensorflow=True)
+    assert resolved_tf != ""
+    assert "PJRT_TPU_LIBRARY_PATH" not in os.environ
+    assert os.environ.get("TF_NEXT_PLUGGABLE_DEVICE_LIBRARY_PATH") == resolved_tf
+    monkeypatch.setenv("PJRT_TPU_LIBRARY_PATH", "/stale/proxy2.so")
+    assert libtpu.configure_library_path(for_torchtpu=True) == resolved_tf
+    assert "PJRT_TPU_LIBRARY_PATH" not in os.environ
+
+    # MegascaleErrorDigestEvent full + sparse + listener callback + core_info None branch
+    received: list[sdk_debug.MegascaleErrorDigestEvent] = []
+    digest_cb_id = sdk_debug.register_megascale_digest_callback(received.append)
+    sdk_debug._trigger_debug_callback_for_test(is_megascale_error_digest=True)
+    assert len(received) == 1
+    full_ev = received[0]
+    assert sdk_debug.get_last_triggered_megascale_digest() == full_ev
+    assert full_ev.metadata.first_error_type == "HANG_DETECTED"
+    assert full_ev.payload.potential_cause == "BAD_TPU_CHIP"
+    assert len(full_ev.payload.potential_culprit_workers) == 1
+    assert full_ev.payload.potential_culprit_workers[0].worker_id == "slice1-task0"
+    assert full_ev.payload.potential_culprit_workers[0].core_info is not None
+    assert full_ev.payload.potential_culprit_workers[0].core_info.chip_id == 1
+    assert full_ev.payload.faulty_network_links[0].src_worker_id == "slice0-task1"
+    assert full_ev.payload.error_messages[0].error_message == "Send RPC timeout"
+
+    sdk_debug._trigger_debug_callback_for_test(is_megascale_error_digest_sparse=True)
+    assert len(received) == 2
+    sparse_ev = received[1]
+    assert sparse_ev.payload.potential_culprit_workers == ()
+    assert sparse_ev.payload.faulty_network_links == ()
+    assert sparse_ev.payload.error_messages == ()
+
+    # Cover core_info is None branch in decode_megascale_error_digest via mocked raw tuple
+    with patch.object(
+        libtpu.sdk.load_native_sdk_module(),
+        "decode_megascale_error_digest",
+        return_value=(
+            "HANG_DETECTED",
+            "BAD_TPU_CHIP",
+            [("w0", "h0", False, -1, -1, "")],
+            [],
+            [],
+            0,
+            "",
+            "summary",
+        ),
+    ):
+        no_ci_ev = sdk_debug.decode_megascale_error_digest(b"stub")
+        assert no_ci_ev.payload.potential_culprit_workers[0].core_info is None
+
+    sdk_debug.unregister_debug_callback(digest_cb_id)
+    sdk_debug._trigger_debug_callback_for_test(is_megascale_error_digest=True)
+    assert len(received) == 2

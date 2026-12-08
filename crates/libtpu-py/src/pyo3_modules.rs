@@ -698,6 +698,119 @@ pub(crate) fn populate_sdk_module(py: Python<'_>, module: &Bound<'_, PyAny>) -> 
             },
         )
     });
+    res = res.and_then(|()| {
+        register_closure(
+            py,
+            module,
+            "build_megascale_error_digest_test_event",
+            c"build_megascale_error_digest_test_event",
+            c"Serializes a synthetic `0.0.54` `DeviceDebugEvent` carrying a `MegascaleErrorDigestEvent`.",
+            |args, _kwargs| {
+                use libtpu_core::proto::ProtoSchemaMessage as _;
+                let py_tok = args.py();
+                let (is_sparse,): (bool,) = args.extract()?;
+                let wire =
+                    libtpu_core::runtime_state::build_megascale_error_digest_test_event(is_sparse)
+                        .encode_proto();
+                Ok(PyBytes::new(py_tok, &wire).unbind())
+            },
+        )
+    });
+    res = res.and_then(|()| {
+        register_closure(
+            py,
+            module,
+            "decode_megascale_error_digest",
+            c"decode_megascale_error_digest",
+            c"Decodes a `0.0.54` `DeviceDebugEvent` or `MegascaleErrorDigestEvent` byte buffer into structured tuples.",
+            |args, _kwargs| {
+                let py_tok = args.py();
+                let (callback_id, wire_bytes): (i64, Vec<u8>) = args.extract()?;
+                let (digest, summary) =
+                    libtpu_core::runtime_state::decode_and_format_megascale_error_digest(
+                        callback_id,
+                        &wire_bytes,
+                    )
+                    .map_err(|e| lib_tpu_error_to_py_err(py_tok, &e))?;
+                let first_error_type = digest
+                    .metadata
+                    .map_or_else(String::new, |m| m.first_error_type);
+                let (
+                    potential_cause,
+                    culprits,
+                    links,
+                    errors,
+                    first_error_timestamp_ms,
+                    formatted_digest,
+                ) = digest.payload.map_or_else(
+                    || {
+                        (
+                            String::new(),
+                            Vec::new(),
+                            Vec::new(),
+                            Vec::new(),
+                            0_i64,
+                            String::new(),
+                        )
+                    },
+                    |p| {
+                        let c_vec: Vec<(String, String, bool, i32, i32, String)> = p
+                            .potential_culprit_workers
+                            .into_iter()
+                            .map(|w| {
+                                let (has_ci, chip_id, core_idx, loc) = w.core_info.map_or_else(
+                                    || (false, -1, -1, String::new()),
+                                    |ci| (true, ci.chip_id, ci.core_idx, ci.physical_location),
+                                );
+                                (w.worker_id, w.hostname, has_ci, chip_id, core_idx, loc)
+                            })
+                            .collect();
+                        let l_vec: Vec<(String, String, String, String)> = p
+                            .faulty_network_links
+                            .into_iter()
+                            .map(|l| {
+                                let (sw, sh) = l
+                                    .src
+                                    .map_or_else(|| (String::new(), String::new()), |s| (s.worker_id, s.hostname));
+                                let (dw, dh) = l
+                                    .dst
+                                    .map_or_else(|| (String::new(), String::new()), |d| (d.worker_id, d.hostname));
+                                (sw, sh, dw, dh)
+                            })
+                            .collect();
+                        let e_vec: Vec<(String, String, String)> = p
+                            .error_messages
+                            .into_iter()
+                            .map(|e| {
+                                let (ew, eh) = e
+                                    .worker
+                                    .map_or_else(|| (String::new(), String::new()), |w| (w.worker_id, w.hostname));
+                                (ew, eh, e.error_message)
+                            })
+                            .collect();
+                        (
+                            p.potential_cause,
+                            c_vec,
+                            l_vec,
+                            e_vec,
+                            p.first_error_timestamp_ms,
+                            p.formatted_digest,
+                        )
+                    },
+                );
+                Ok((
+                    first_error_type,
+                    potential_cause,
+                    culprits,
+                    links,
+                    errors,
+                    first_error_timestamp_ms,
+                    formatted_digest,
+                    summary,
+                ))
+            },
+        )
+    });
     res = res.and_then(|()| register_runtime_sync_binder(py, module));
     res
 }

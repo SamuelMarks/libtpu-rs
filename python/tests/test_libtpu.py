@@ -41,7 +41,7 @@ def test_library_path_and_init_args(monkeypatch: pytest.MonkeyPatch) -> None:
     assert libtpu.configure_library_path() == "/custom/libtpu.so"
     assert libtpu.configure_library_path(for_jax=False) == "/custom/libtpu.so"
 
-    monkeypatch.setenv("LIBTPU_PJRT_API_MINOR_VERSION", "117")
+    monkeypatch.setenv("LIBTPU_PJRT_API_MINOR_VERSION", "119")
     monkeypatch.delenv("LIBTPU_PJRT_API_MINOR_VERSION", raising=False)
     with mock.patch(
         "importlib.metadata.version",
@@ -1138,7 +1138,7 @@ def test_dlopen_abi_symbols_and_docstring_audit() -> None:
     assert int(legacy_attr_buf[3]) == 3
 
     prev_minor = os.environ.get("LIBTPU_PJRT_API_MINOR_VERSION")
-    os.environ["LIBTPU_PJRT_API_MINOR_VERSION"] = "117"
+    os.environ["LIBTPU_PJRT_API_MINOR_VERSION"] = "119"
     try:
         for slot_entry in golden_layouts["pjrt_slots"]:
             word_idx = int(slot_entry["word_index"])

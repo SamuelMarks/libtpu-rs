@@ -1,10 +1,10 @@
-# `libtpu.so` Exported ELF Symbol Specification (`libtpu-0.0.53.1`)
+# `libtpu.so` Exported ELF Symbol Specification (`libtpu-0.0.54`)
 
 ## 1. ELF Header & Dynamic Linking Profile
-- **Artifact**: `libtpu/libtpu.so` (`451,904,656` bytes, SHA-256 `9b098d865d7ed58592646df3d7ebe988dadfb3f444011ddae99b230bbfcb3dc8`)
+- **Artifact**: `libtpu/libtpu.so` (`469,198,656` bytes, SHA-256 `d4397c333163bd418820902872e6635580e5f75d9a4341ed4504b0f5f27cf3c3`)
 - **Companion SDK Artifacts**:
-  - Standard GIL (`cp311`–`cp315`): `libtpu/sdk.so` (`37,925,248` bytes, SHA-256 `630c772352b470e1f32b7459ac3d60790f8d4d5000747390ebdeb743c1f33186`)
-  - Free-threaded (`cp314t` / `cp315t`): `libtpu/sdk.so` (`37,930,208` bytes, SHA-256 `7fb29a9b394037ac61d984948afa55147c49248cf75cd6e518c445e4a80284f6`)
+  - Standard GIL (`cp311`–`cp315`): `libtpu/sdk.so` (`38,129,344` bytes, SHA-256 `f5009076d148c32be60495945e1a3724963a730f842aec620dc48f378b5163c9`)
+  - Free-threaded (`cp314t` / `cp315t`): `libtpu/sdk.so` (`38,134,304` bytes, SHA-256 `cc4c90043a916bfe1dd51cc07f399dbf277307d30f31eae42200e7bf4aba0252`)
 - **Format**: `ELF64` (`e_type = ET_DYN (3)`, `e_machine = EM_X86_64 (62)`)
 - **Calling Convention**: System V AMD64 ABI (`rdi`, `rsi`, `rdx`, `rcx`, `r8`, `r9` for the first 6 integer/pointer arguments; `rax` for return value)
 - **Program Headers**: 12

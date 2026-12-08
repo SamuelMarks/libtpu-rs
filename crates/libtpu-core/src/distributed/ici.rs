@@ -636,6 +636,7 @@ impl DeadlockFreeIciRouter {
             compressed_configs: Vec::new(),
             chips_to_reset: Vec::new(),
             allow_softslicing: Some(true),
+            dense_sparse_mapping: None,
         })
     }
 

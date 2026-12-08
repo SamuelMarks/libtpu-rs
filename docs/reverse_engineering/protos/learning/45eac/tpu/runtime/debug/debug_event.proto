@@ -81,6 +81,16 @@ message IciSdcTimeoutEventMetadata {
   string core = 3;
   bool send = 4;
 }
+message MegascaleWorkerInfo {
+  message CoreInfo {
+    int32 chip_id = 1;
+    int32 core_idx = 2;
+    string physical_location = 3;
+  }
+  string worker_id = 1;
+  string hostname = 2;
+  .tpu.runtime.debug.MegascaleWorkerInfo.CoreInfo core_info = 3;
+}
 message DebugEventLocation {
   string version = 1;
   string variant = 2;
@@ -180,6 +190,7 @@ message DeviceDebugEvent {
     .tpu.runtime.debug.SflagTimeoutEvent sflag_timeout_event = 10;
     .tpu.runtime.debug.BoundsCheckFailEvent bounds_check_fail_event = 11;
     .tpu.runtime.debug.IciSdcTestLogEvent ici_sdc_test_log_event = 12;
+    .tpu.runtime.debug.MegascaleErrorDigestEvent megascale_error_digest_event = 14;
   }
   string timestamp = 1;
   .tpu.runtime.debug.DebugEventLocation location = 2;
@@ -276,4 +287,27 @@ message IciSdcTestLogEventPayload {
 message IciSdcTestLogEvent {
   .tpu.runtime.debug.IciSdcTestLogEventMetadata metadata = 1;
   .tpu.runtime.debug.IciSdcTestLogEventPayload payload = 2;
+}
+message MegascaleErrorDigestEventMetadata {
+  string first_error_type = 1;
+}
+message MegascaleErrorDigestEventPayload {
+  message NetworkLink {
+    .tpu.runtime.debug.MegascaleWorkerInfo src = 1;
+    .tpu.runtime.debug.MegascaleWorkerInfo dst = 2;
+  }
+  message WorkerError {
+    .tpu.runtime.debug.MegascaleWorkerInfo worker = 1;
+    string error_message = 2;
+  }
+  string potential_cause = 1;
+  repeated .tpu.runtime.debug.MegascaleWorkerInfo potential_culprit_workers = 2;
+  repeated .tpu.runtime.debug.MegascaleErrorDigestEventPayload.NetworkLink faulty_network_links = 3;
+  repeated .tpu.runtime.debug.MegascaleErrorDigestEventPayload.WorkerError error_messages = 4;
+  int64 first_error_timestamp_ms = 5;
+  string formatted_digest = 6;
+}
+message MegascaleErrorDigestEvent {
+  .tpu.runtime.debug.MegascaleErrorDigestEventMetadata metadata = 1;
+  .tpu.runtime.debug.MegascaleErrorDigestEventPayload payload = 2;
 }

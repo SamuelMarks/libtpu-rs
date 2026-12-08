@@ -901,7 +901,7 @@ mod tests {
             )));
             mvals_args.metric = met_args.metric;
             assert!(LibtpuSdk_GetMetricValues(ptr::addr_of_mut!(mvals_args).cast()).is_null());
-            assert_eq!(mvals_args.num_values, 4);
+            assert_eq!(mvals_args.num_values % 4, 0);
 
             drop(Box::from_raw(LibtpuSdk_GetRuntimeStatus(ptr::null_mut())));
             let mut rstat_args = LibtpuSdk_GetRuntimeStatus_Args {

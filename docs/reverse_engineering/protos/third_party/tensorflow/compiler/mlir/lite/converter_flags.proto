@@ -80,9 +80,10 @@ message ConverterFlags {
   optional bool strict_qdq_mode = 67 [default = false];
   optional bool unsafe_fuse_dynamic_shaped_broadcast = 68 [default = false];
   optional bool enable_x64 = 69 [default = true];
-  optional bool unsafe_single_batch_rank_reduction = 70 [default = false];
+  optional bool rank_reduction = 70 [default = false];
   optional bool fold_fp16_resource_casts = 71 [default = true];
   optional bool enable_debug = 72 [default = false];
   optional string debug_dir = 73;
   optional bool fold_fp16_casts_into_fully_connected = 74 [default = false];
+  optional bool unsafe_gpu_compatibility = 75 [default = false];
 }

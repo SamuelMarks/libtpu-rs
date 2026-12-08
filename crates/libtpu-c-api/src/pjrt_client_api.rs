@@ -534,13 +534,20 @@ mod tests {
             drop(Box::from_raw(bad_aot_err));
             assert!(aot_args.executable.is_null());
 
-            unsafe extern "C" fn test_view_deleter(arg: *mut std::ffi::c_void) {
-                // SAFETY: `arg` points to a mutable `u32` counter.
+            unsafe extern "C" fn test_view_deleter(
+                arg: *mut std::ffi::c_void,
+                user_arg: *mut std::ffi::c_void,
+            ) {
+                // SAFETY: `arg` points to a mutable `u32` counter; `user_arg` may point to a bonus `u32`.
                 unsafe {
                     *arg.cast::<u32>() += 1;
+                    if !user_arg.is_null() {
+                        *user_arg.cast::<u32>() += 10;
+                    }
                 }
             }
             let mut view_del_hits: u32 = 0;
+            let mut view_user_hits: u32 = 0;
             let mut view_args = crate::pjrt_types::PJRT_Client_CreateViewOfDeviceBuffer_Args {
                 struct_size: size_of::<crate::pjrt_types::PJRT_Client_CreateViewOfDeviceBuffer_Args>(
                 ),
@@ -554,14 +561,28 @@ mod tests {
                 layout: ptr::null(),
                 device: look_args.device,
                 on_delete_callback: Some(test_view_deleter),
+                on_delete_callback_arg: ptr::addr_of_mut!(view_user_hits).cast(),
+                stream: 0,
                 buffer: ptr::null_mut(),
+                memory: ptr::null_mut(),
+                is_mutable: false,
             };
             assert!(
                 PJRT_Client_CreateViewOfDeviceBuffer(ptr::addr_of_mut!(view_args).cast()).is_null()
             );
             assert_eq!(view_del_hits, 1);
+            assert_eq!(view_user_hits, 10);
             libtpu_rs_buffer_destroy(view_args.buffer);
             view_args.dims = neg_dim_val.as_ptr();
+            view_args.device = ptr::null_mut();
+            view_args.memory = (*look_args.device).default_memory_ptr;
+            view_args.is_mutable = true;
+            view_args.buffer = ptr::null_mut();
+            assert!(
+                PJRT_Client_CreateViewOfDeviceBuffer(ptr::addr_of_mut!(view_args).cast()).is_null()
+            );
+            libtpu_rs_buffer_destroy(view_args.buffer);
+            view_args.memory = ptr::null_mut();
             view_args.buffer = ptr::null_mut();
             assert!(
                 PJRT_Client_CreateViewOfDeviceBuffer(ptr::addr_of_mut!(view_args).cast()).is_null()
@@ -941,6 +962,8 @@ mod tests {
 
             let mut orphan_mem = PJRT_Memory {
                 c_api_ext_base: ptr::null(),
+                c_api_local_device_id: -1,
+                c_api_memory_kind_id: (*first_mem).inner.kind.kind_id(),
                 inner: (*first_mem).inner.clone(),
                 addressable_by_device_ptrs: Vec::new(),
             };
@@ -955,6 +978,37 @@ mod tests {
                 buffer_creation::handle_client_buffer_from_host_buffer(&mut h2d_mem_v116).is_ok()
             );
             libtpu_rs_buffer_destroy(h2d_mem_v116.out_buffer);
+
+            // Zero-extent `[0]` host buffer with null `data` pointer and stride-count validation
+            let zero_dim = [0_i64];
+            let mut h2d_zero = h2d_args;
+            h2d_zero.data = ptr::null();
+            h2d_zero.dims = zero_dim.as_ptr();
+            h2d_zero.num_dims = 1;
+            h2d_zero.out_buffer = ptr::null_mut();
+            assert!(buffer_creation::handle_client_buffer_from_host_buffer(&mut h2d_zero).is_ok());
+            assert!(!h2d_zero.out_buffer.is_null());
+            assert_eq!((*h2d_zero.out_buffer).inner.shape.dims, vec![0]);
+            libtpu_rs_buffer_destroy(h2d_zero.out_buffer);
+
+            let bad_strides = [4_i64, 4_i64];
+            let mut h2d_zero_bad_strides = h2d_zero;
+            h2d_zero_bad_strides.byte_strides = bad_strides.as_ptr();
+            h2d_zero_bad_strides.num_byte_strides = 2;
+            h2d_zero_bad_strides.out_buffer = ptr::null_mut();
+            assert!(
+                buffer_creation::handle_client_buffer_from_host_buffer(&mut h2d_zero_bad_strides)
+                    .is_err()
+            );
+
+            let mut h2d_null_nonempty = h2d_args;
+            h2d_null_nonempty.data = ptr::null();
+            h2d_null_nonempty.out_buffer = ptr::null_mut();
+            assert!(
+                buffer_creation::handle_client_buffer_from_host_buffer(&mut h2d_null_nonempty)
+                    .is_ok()
+            );
+            assert!(h2d_null_nonempty.out_buffer.is_null());
 
             let mut legacy_cli_args = PJRT_Client_Create_Args {
                 struct_size: 72,

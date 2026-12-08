@@ -82,17 +82,37 @@ pub use super::descriptor::generated_prost_schemas::tensorflow::{
     ResourceHandleProto, TensorProto, TensorShapeProto, VariantTensorDataProto,
 };
 pub use super::descriptor::generated_prost_schemas::tpu::TpuTopologyArgsProto;
+pub use super::descriptor::generated_prost_schemas::tpu::runtime::debug::{
+    CoreDumpEvent as DebugCoreDumpEventProto, DeviceDebugEvent as DeviceDebugEventProto,
+    FusionDebugCallbackAttributes as FusionDebugCallbackAttributesProto,
+    MegascaleErrorDigestEvent as MegascaleErrorDigestEventProto,
+    MegascaleErrorDigestEventMetadata as MegascaleErrorDigestEventMetadataProto,
+    MegascaleErrorDigestEventPayload as MegascaleErrorDigestEventPayloadProto,
+    MegascaleWorkerInfo as MegascaleWorkerInfoProto, TpuStallEvent as DebugTpuStallEventProto,
+    device_debug_event, megascale_error_digest_event_payload, megascale_worker_info,
+};
 pub use super::descriptor::generated_prost_schemas::xla::jellyfish::{
-    AutoProto, DbQueryType as JellyfishDbQueryTypeProto,
+    AutoProto, CallingConventionConfig as CallingConventionConfigProto,
+    DbQueryType as JellyfishDbQueryTypeProto,
     EmitterLearnedCostModelOptions as EmitterLearnedCostModelOptionsProto,
+    InputMemorySpaceColorConfig as InputMemorySpaceColorConfigProto,
     LayoutProfileProto as JellyfishLayoutProfileProto,
     LearnedCostModelClientOptions as JellyfishLearnedCostModelClientOptionsProto,
     LearnedCostModelMode as JellyfishLearnedCostModelModeProto,
-    MemorySpaceProto as JellyfishMemorySpaceProto,
+    LloPacchettoTrace as LloPacchettoTraceProto, MemorySpaceProto as JellyfishMemorySpaceProto,
     MlOutputValidationStrategy as JellyfishMlOutputValidationStrategyProto,
     OpLayoutProposedProto as JellyfishOpLayoutProposedProto,
-    ShardyOptions as JellyfishShardyOptionsProto,
-    TpuCompilationEnvironment as TpuCompilationEnvironmentProto, auto_proto,
+    OutputMemorySpaceColorConfig as OutputMemorySpaceColorConfigProto,
+    RelocatableCallConfig as RelocatableCallConfigProto,
+    ScopedMemoryConfig as ScopedMemoryConfigProto, ShardyOptions as JellyfishShardyOptionsProto,
+    TpuCompilationEnvironment as TpuCompilationEnvironmentProto, auto_proto, llo_pacchetto_trace,
+};
+pub use super::descriptor::generated_prost_schemas::xla::tools::stepwatch::{
+    MetricWindowDelta as StepwatchMetricWindowDeltaProto,
+    ReportStepWatchRequest as ReportStepwatchRequestProto,
+    ReportStepWatchResponse as ReportStepwatchResponseProto,
+    StepWatchConfig as StepwatchConfigProto, StepWatchCulprit as StepwatchCulpritProto,
+    StepWatchDiagnosis as StepwatchDiagnosisProto, step_watch_config,
 };
 pub use super::descriptor::generated_prost_schemas::xla::memory_space_assignment::{
     ExpandedScopedAlternateMemoryMode, HloOperandFilter as MsaHloOperandFilterProto,
@@ -160,7 +180,7 @@ pub struct JellyfishCompilationEnvFieldSpec {
 }
 
 /// Validated table of core `xla.jellyfish.TpuCompilationEnvironment` and runtime CLI flags.
-pub static JELLYFISH_COMPILATION_ENV_FIELD_SPECS: [JellyfishCompilationEnvFieldSpec; 18] = [
+pub static JELLYFISH_COMPILATION_ENV_FIELD_SPECS: [JellyfishCompilationEnvFieldSpec; 26] = [
     JellyfishCompilationEnvFieldSpec {
         tag: 2,
         name: "xla_tpu_sdc_checker_instrument_megacore_fusion",
@@ -268,6 +288,54 @@ pub static JELLYFISH_COMPILATION_ENV_FIELD_SPECS: [JellyfishCompilationEnvFieldS
         name: "xla_tpu_enable_windowed_einsum",
         wire_type: "bool",
         default_value: "true",
+    },
+    JellyfishCompilationEnvFieldSpec {
+        tag: 1382,
+        name: "xla_tpu_enable_one_hot_dot_to_gather",
+        wire_type: "auto_bool",
+        default_value: "true",
+    },
+    JellyfishCompilationEnvFieldSpec {
+        tag: 1383,
+        name: "xla_tpu_one_hot_dot_to_gather_min_num_classes",
+        wire_type: "auto_u32",
+        default_value: "8",
+    },
+    JellyfishCompilationEnvFieldSpec {
+        tag: 1384,
+        name: "xla_tpu_enable_sc_tc_pipelining_debug_logs",
+        wire_type: "auto_bool",
+        default_value: "false",
+    },
+    JellyfishCompilationEnvFieldSpec {
+        tag: 1385,
+        name: "xla_tpu_enable_gather_subgraph_pipelining",
+        wire_type: "auto_bool",
+        default_value: "true",
+    },
+    JellyfishCompilationEnvFieldSpec {
+        tag: 1386,
+        name: "xla_sc_enable_dma_send_sync_flag_tracker",
+        wire_type: "auto_bool",
+        default_value: "true",
+    },
+    JellyfishCompilationEnvFieldSpec {
+        tag: 1388,
+        name: "xla_tpu_sparse_core_all_to_all_max_rdma_size_kib",
+        wire_type: "auto_u64",
+        default_value: "256",
+    },
+    JellyfishCompilationEnvFieldSpec {
+        tag: 1389,
+        name: "xla_tpu_sparse_core_all_to_all_max_concurrent_dmas",
+        wire_type: "auto_u32",
+        default_value: "8",
+    },
+    JellyfishCompilationEnvFieldSpec {
+        tag: 1390,
+        name: "xla_tpu_num_sparse_cores_for_copy_offloading",
+        wire_type: "auto_u32",
+        default_value: "0",
     },
 ];
 

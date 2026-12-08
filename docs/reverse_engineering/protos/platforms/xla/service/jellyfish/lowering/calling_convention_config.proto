@@ -1,0 +1,25 @@
+syntax = "proto3";
+package xla.jellyfish;
+message OutputMemorySpaceColorConfig {
+  int64 color = 1;
+  repeated int64 shape_index = 2;
+}
+message InputMemorySpaceColorConfig {
+  int64 operand_index = 1;
+  int64 color = 2;
+  repeated int64 shape_index = 3;
+}
+message ScopedMemoryConfig {
+  int64 memory_space = 1;
+  int64 offset = 2;
+  int64 size = 3;
+}
+message RelocatableCallConfig {
+  string build_id = 1;
+  repeated .xla.jellyfish.OutputMemorySpaceColorConfig output_memory_space_colors = 2;
+  repeated .xla.jellyfish.InputMemorySpaceColorConfig input_memory_space_colors = 3;
+}
+message CallingConventionConfig {
+  repeated .xla.jellyfish.ScopedMemoryConfig scoped_memory_configs = 1;
+  .xla.jellyfish.RelocatableCallConfig relocatable_call_config = 2;
+}

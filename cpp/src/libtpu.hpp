@@ -19,6 +19,16 @@
  */
 namespace libtpu {
 
+/** @brief Compile-time semantic release version string (`"0.0.54"`). */
+inline constexpr std::string_view VERSION = LIBTPU_VERSION_STRING;
+
+/**
+ * @brief Returns the runtime semantic release version string (`"0.0.54"`) of
+ * the linked `libtpu-rs` binary (`libtpu_rs_version`).
+ * @return `"0.0.54"` string view.
+ */
+[[nodiscard]] std::string_view version() noexcept;
+
 /**
  * @brief Strongly-typed PJRT status code enumeration (`PJRT_Error_Code`).
  */
@@ -639,7 +649,7 @@ public:
    * @brief Returns the number of per-device `PJRT_NamedValue` attributes for
    * `device_id` via `PJRT_Device_GetAttributes`.
    * @param device_id Target logical TPU device ID.
-   * @return Number of device attributes (`3` for valid devices, `0` on invalid
+   * @return Number of device attributes (`4` for valid devices, `0` on invalid
    * device).
    */
   [[nodiscard]] size_t
@@ -1032,14 +1042,14 @@ public:
   [[nodiscard]] size_t struct_size() const noexcept;
 
   /**
-   * @brief Returns the `PJRT_Api_Version` minor version (`116`).
+   * @brief Returns the `PJRT_Api_Version` minor version (`119`).
    * @return PJRT minor version number.
    */
   [[nodiscard]] int32_t minor_version() const noexcept;
 
   /**
    * @brief Counts the number of `PJRT_Extension_Base` nodes in the extension
-   * chain (`17`).
+   * chain (`18`).
    * @return Number of extensions linked from `extension_start`.
    */
   [[nodiscard]] size_t extension_count() const noexcept;
@@ -2911,6 +2921,115 @@ using Phase5Telemetry = LibTpuPhase5Telemetry;
  * @return Active autotune level (`0`, `1`, or `2`).
  */
 [[nodiscard]] uint32_t get_autotune_level() noexcept;
+
+/**
+ * @brief Strongly-typed C++20 `libtpu==0.0.54` (`PJRT_Api` `v0.119`) ABI
+ * version summary (`AbiVersionInfo`).
+ */
+struct AbiVersionInfo {
+  /** @brief Exported `PJRT_Api` major version (`0`). */
+  int32_t pjrt_major;
+  /** @brief Exported `PJRT_Api` minor version (`119`). */
+  int32_t pjrt_minor;
+  /** @brief `libtpu` release patch version (`54`). */
+  uint32_t libtpu_patch;
+  /** @brief `PJRT_Api` struct byte size (`1144`). */
+  size_t pjrt_struct_size;
+  /** @brief Semantic version string (`"0.0.54"`). */
+  std::string_view version_string;
+};
+
+/**
+ * @brief Queries the active `PJRT_Api` (`v0.119`) and `libtpu` (`0.0.54`) ABI
+ * version summary (`query_abi_version_info`).
+ * @return Populated `AbiVersionInfo` structure.
+ */
+[[nodiscard]] AbiVersionInfo query_abi_version_info() noexcept;
+
+/**
+ * @brief Primary culprit worker descriptor inside a `0.0.54`
+ * `MegascaleErrorDigestEvent` (`MegascaleWorkerInfo`).
+ */
+struct MegascaleWorkerInfo {
+  /** @brief Slice-qualified worker identifier (e.g., `"slice1-task0"`). */
+  std::string worker_id;
+  /** @brief Worker machine hostname (e.g., `"ggcd7"`). */
+  std::string hostname;
+  /** @brief Logical TPU chip ID (`-1` when absent). */
+  int32_t chip_id;
+  /** @brief Core index on chip (`-1` when absent). */
+  int32_t core_idx;
+  /** @brief Physical 3D mesh location string (e.g., `"1x0x0"`). */
+  std::string physical_location;
+};
+
+/**
+ * @brief Faulty DCN/ICI link endpoint pair inside a `0.0.54`
+ * `MegascaleErrorDigestEvent` (`MegascaleNetworkLink`).
+ */
+struct MegascaleNetworkLink {
+  /** @brief Source worker identifier. */
+  std::string src_worker_id;
+  /** @brief Destination worker identifier. */
+  std::string dst_worker_id;
+};
+
+/**
+ * @brief Per-worker error entry inside a `0.0.54` `MegascaleErrorDigestEvent`
+ * (`MegascaleWorkerError`).
+ */
+struct MegascaleWorkerError {
+  /** @brief First reported worker error message (e.g., `"Send RPC timeout"`).
+   */
+  std::string error_message;
+};
+
+/**
+ * @brief Strongly-typed C++20 `libtpu==0.0.54` `MegascaleErrorDigestEvent`
+ * diagnostic summary (`MegascaleErrorDigestEvent`).
+ */
+struct MegascaleErrorDigestEvent {
+  /** @brief Classified root error type (e.g., `"HANG_DETECTED"`). */
+  std::string first_error_type;
+  /** @brief Root cause classification (e.g., `"BAD_TPU_CHIP"`). */
+  std::string potential_cause;
+  /** @brief Primary culprit worker metadata. */
+  MegascaleWorkerInfo primary_culprit;
+  /** @brief Primary faulty network link metadata. */
+  MegascaleNetworkLink primary_faulty_link;
+  /** @brief Primary worker error diagnostic message. */
+  MegascaleWorkerError primary_error;
+  /** @brief Total count of culprit workers in the digest. */
+  uint32_t culprit_worker_count;
+  /** @brief Total count of faulty network links in the digest. */
+  uint32_t faulty_link_count;
+  /** @brief Total count of worker errors in the digest. */
+  uint32_t worker_error_count;
+  /** @brief Earliest error timestamp in Unix epoch milliseconds. */
+  int64_t first_error_timestamp_ms;
+};
+
+/**
+ * @brief Builds a serialized `0.0.54` `DeviceDebugEvent` carrying a synthetic
+ * `MegascaleErrorDigestEvent` (`build_megascale_error_digest_test_event`).
+ * @param is_sparse When `true`, omits culprit workers, faulty links, and error
+ * lists.
+ * @return `Result<std::string>` containing the protobuf wire bytes.
+ */
+[[nodiscard]] Result<std::string>
+build_megascale_error_digest_test_event(bool is_sparse) noexcept;
+
+/**
+ * @brief Decodes a serialized `0.0.54` `DeviceDebugEvent` or
+ * `MegascaleErrorDigestEvent` payload (`inspect_megascale_error_digest`).
+ * @param callback_id Registered SDK debug callback handle receiving the event.
+ * @param wire_bytes Contiguous protobuf wire byte span.
+ * @return `Result<MegascaleErrorDigestEvent>` on success or a failure `Status`
+ * if `wire_bytes` is empty or malformed.
+ */
+[[nodiscard]] Result<MegascaleErrorDigestEvent>
+inspect_megascale_error_digest(int64_t callback_id,
+                               std::span<const uint8_t> wire_bytes) noexcept;
 
 } // namespace libtpu
 

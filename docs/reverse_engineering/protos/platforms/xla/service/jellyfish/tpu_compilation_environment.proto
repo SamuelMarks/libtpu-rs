@@ -270,6 +270,7 @@ message ScavengingMode {
     SAFE_IFF_KERNEL_REQUIRED = 1;
     SAFE = 2;
     AGGRESSIVE = 3;
+    FORCE_NONE = 4;
   }
 }
 message RematerializationOptions {
@@ -1842,6 +1843,14 @@ message TpuCompilationEnvironment {
   optional .xla.jellyfish.AutoProto xla_tpu_enable_io_fuser = 1379;
   optional .xla.jellyfish.AutoProto xla_sc_mlo_progress_tracker = 1380;
   optional .xla.jellyfish.AutoProto xla_tpu_sparse_core_reduce_scatter_quantized_communication_block_size = 1381;
+  optional .xla.jellyfish.AutoProto xla_tpu_enable_one_hot_dot_to_gather = 1382;
+  optional .xla.jellyfish.AutoProto xla_tpu_one_hot_dot_to_gather_min_num_classes = 1383;
+  optional .xla.jellyfish.AutoProto xla_tpu_enable_sc_tc_pipelining_debug_logs = 1384;
+  optional .xla.jellyfish.AutoProto xla_tpu_enable_gather_subgraph_pipelining = 1385;
+  optional .xla.jellyfish.AutoProto xla_sc_enable_dma_send_sync_flag_tracker = 1386;
+  optional .xla.jellyfish.AutoProto xla_tpu_sparse_core_all_to_all_max_rdma_size_kib = 1388;
+  optional .xla.jellyfish.AutoProto xla_tpu_sparse_core_all_to_all_max_concurrent_dmas = 1389;
+  optional .xla.jellyfish.AutoProto xla_tpu_num_sparse_cores_for_copy_offloading = 1390;
 }
 extend .proto2.FieldOptions {
   optional .xla.jellyfish.TpuCompEnvFieldOptions tpu_comp_env_field_options = 535801365;

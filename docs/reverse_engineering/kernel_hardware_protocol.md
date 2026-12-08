@@ -1,4 +1,4 @@
-# Kernel, Hardware, Ioctl & Protobuf Protocol Specification (`libtpu-0.0.53.1`)
+# Kernel, Hardware, Ioctl & Protobuf Protocol Specification (`libtpu-0.0.54`)
 
 ## 1. Kernel Driver Backends (`asic_sw::driver`)
 `libtpu.so` contains two user-space PCIe device access backends in namespace `asic_sw::driver`:
@@ -62,10 +62,11 @@ Decompression of the Brotli-encoded `asic_sw.tools.RegisterTranslatorData` table
   - `chip_die0_tc_tcs_tc_main_status`: `VWAIT_STATE = 0xA667_F648`, `VWAIT_SYNC_FLAG_STATE = 0xA667_F650`, `VWAIT_COUNTER = 0xA667_F658`
   - `chip_die0_sc_0_scs_sc_main_scs_core_state`: `RUN_STATUS = 0xA7F2_0118`, `PROGRAM_LOCATION = 0xA7F2_01A0`
   - `completion_state_sync_flag_word_offset = 8185`, `hbm_reserved_word_offset = 3,187,408,896`
-- **Runtime ABI (`current_tpu_runtime_abi.binarypb` @ `0x02a0d2a0`, `972` bytes)**:
+- **Runtime ABI (`current_tpu_runtime_abi.binarypb`, `972` bytes)**:
   - `base_abi_version = 167`
-  - `compiler_hash = "f84a06ff88d86dee0671954c599f27eef7633769f4a591870a4e33a1da19ec33"` (`deepsea_compiler_hash.txt` @ `0x028e0d80`)
+  - `compiler_hash = "f4add8d02efa78807fe870245f26bb6be233a5d2e08452d8d51d1b029045ecb7"` (`deepsea_compiler_hash.txt`)
   - `hardware_abi_versions`: `65537` (`0x10001` for `Jellyfish`/`Dragonfish`/`Pufferfish`/`Viperlite`) and `65539` (`0x10003` for `Viperfish`/`Ghostlite`/`6acc60406`).
+  - `feature_versions`: includes `0x10 -> 131077` (`0x20005`) and `0xfe -> 1` in `0.0.54`, alongside `stepwatch_config.textproto` (`1,119` bytes) in `filewrapper_toc` (`230` entries).
 - **BAR2 (`0x0000_0000` ..)**: Direct HBM aperture / VMEM window mapping.
 
 ## 5. Embedded Protobuf Wire Schemas (`protodesc_cold`)
@@ -82,6 +83,7 @@ Decompression of the Brotli-encoded `asic_sw.tools.RegisterTranslatorData` table
 ## 6. Environment Variables Read by `libtpu.so`
 - **Initialization & Library Resolution**:
   - `TPU_LIBRARY_PATH`
+  - `PJRT_TPU_LIBRARY_PATH` (delegates `GetTpuPjrtApi()` via `DlopenExternalPjrtApi` in `0.0.54+`)
   - `LIBTPU_INIT_ARGS`
   - `TPU_STDERR_LOG_LEVEL`, `TPU_MIN_LOG_LEVEL`, `TPU_MAX_LOG_SIZE_MB`, `TPU_VMODULE`
 - **Topology & Device Discovery**:

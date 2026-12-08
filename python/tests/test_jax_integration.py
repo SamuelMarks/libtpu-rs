@@ -39,7 +39,7 @@ def _detect_jax_pjrt_minor_version(lib_path: str) -> str | None:
         lib_path: Absolute filesystem path to the compiled `libtpu` shared library.
 
     Returns:
-        Minor version string (e.g. `"54"` for JAX 0.4.x), or `None` when zero-config `v0.117` works.
+        Minor version string (e.g. `"54"` for JAX 0.4.x), or `None` when zero-config `v0.119` works.
     """
     probe_env = os.environ.copy()
     probe_env.pop("LIBTPU_PJRT_API_MINOR_VERSION", None)

@@ -142,13 +142,10 @@ message MPSolverCommonParameters {
   optional .operations_research.OptionalBoolean presolve = 5 [default = BOOL_UNSPECIFIED];
   optional .operations_research.OptionalBoolean scaling = 7 [default = BOOL_UNSPECIFIED];
 }
-message MPModelDeltaProto {
-  optional string baseline_model_file_path = 1;
-  map<int32, .operations_research.MPVariableProto> variable_overrides = 2;
-  map<int32, .operations_research.MPConstraintProto> constraint_overrides = 3;
-}
 message MPModelRequest {
+  reserved 8;
   reserved 12;
+  reserved "model_delta";
   enum SolverType {
     CLP_LINEAR_PROGRAMMING = 0;
     GLOP_LINEAR_PROGRAMMING = 2;
@@ -162,6 +159,7 @@ message MPModelRequest {
     HIGHS_MIXED_INTEGER_PROGRAMMING = 16;
     BOP_INTEGER_PROGRAMMING = 12;
     SAT_INTEGER_PROGRAMMING = 14;
+    GRIDMIP_MIXED_INTEGER_PROGRAMMING = 17;
     GLIP_MIXED_INTEGER_PROGRAMMING = 9;
     PDLP_LINEAR_PROGRAMMING = 8;
   }
@@ -186,7 +184,6 @@ message MPModelRequest {
   optional string solver_specific_parameters = 5;
   optional bool ignore_solver_specific_parameters_failure = 9 [default = false];
   optional .operations_research.MPModelRequest.StatsCollection stats_collection = 6 [default = ALLOW_GLOBAL_STATS_COLLECTION];
-  optional .operations_research.MPModelDeltaProto model_delta = 8;
   optional bool solver_time_limit_was_populated_by_server = 7 [default = false];
   optional int32 use_mpmodel_autoscale = 10;
   optional int32 populate_additional_solutions_up_to = 11 [default = 0];

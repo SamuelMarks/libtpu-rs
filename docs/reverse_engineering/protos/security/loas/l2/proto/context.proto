@@ -8,6 +8,7 @@ import "security/loas/l2/proto/credstype.proto";
 import "security/loas/l2/proto/identity_attributes.proto";
 import "security/loas/l2/proto/identity_types.proto";
 import "security/loas/l2/proto/instance.proto";
+import "security/loas/l2/proto/psp_task_uid.proto";
 import "security/loas/l2/proto/securitylevel.proto";
 import "security/loas/l2/proto/server_type.proto";
 import "security/loas/l2/proto/usertype.proto";
@@ -68,4 +69,5 @@ message InternalLoas2Context {
   repeated .security_loas_l2.ServerType server_types = 32 [packed = true];
   optional uint64 unauthenticated_andromeda_endpoint_id = 33;
   optional .server_authz.ServerAuthzPolicy server_authz_policy = 35;
+  optional .security_loas_l2.NegotiatedPspTaskUidPreference negotiated_psp_task_uid_preference = 36;
 }

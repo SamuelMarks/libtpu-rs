@@ -859,7 +859,280 @@ impl SharedTpuRuntimeState {
     pub fn snapshot_trace_spans(&self) -> Vec<RecordedTraceSpan> {
         self.trace_events.lock().clone()
     }
+}
 
+/// Embedded `stepwatch_config.textproto` (`1,119` bytes) from `libtpu==0.0.54` `filewrapper_toc`.
+pub const DEFAULT_STEPWATCH_CONFIG_TEXTPROTO_0_0_54: &str = concat!(
+    "# proto-file: g3     /platforms/xla/tools/stepwatch/stepwatch.proto\n",
+    "# proto-message: xla.tools.stepwatch.StepWatchConfig\n\n",
+    "# Watched metrics ordered from highest to lowest causal priority.\n",
+    "metrics {\n",
+    "  metric_name: \"/platforms/xla/megascale/runtime/compute/latency\"\n",
+    "  group_by_fields: [\"buffer_size_log2\"]\n",
+    "  stats_to_check: [P99, MEAN]\n",
+    "  cause: MXLA_HOST_COMPUTE\n",
+    "}\n",
+    "metrics {\n",
+    "  metric_name: \"/platforms/xla/megascale/runtime/host_command/d2h_transfer_latency\"\n",
+    "  group_by_fields: [\"buffer_size_log2\"]\n",
+    "  stats_to_check: [P99, MEAN]\n",
+    "  cause: MXLA_D2H_DMA\n",
+    "}\n",
+    "metrics {\n",
+    "  metric_name: \"/platforms/xla/megascale/runtime/host_command/h2d_transfer_latency\"\n",
+    "  group_by_fields: [\"buffer_size_log2\"]\n",
+    "  stats_to_check: [P99, MEAN]\n",
+    "  cause: MXLA_H2D_DMA\n",
+    "}\n",
+    "metrics {\n",
+    "  metric_name: \"/platforms/xla/megascale/runtime/network/transfer_latency\"\n",
+    "  group_by_fields: [\"type\", \"buffer_size_log2\"]\n",
+    "  stats_to_check: [P99, MEAN]\n",
+    "  cause: MXLA_DCN_TX\n",
+    "}\n",
+    "metrics {\n",
+    "  metric_name: \"/platforms/xla/megascale/runtime/network/inbound_transfer_latency\"\n",
+    "  group_by_fields: [\"type\", \"buffer_size_log2\"]\n",
+    "  stats_to_check: [P99, MEAN]\n",
+    "  cause: MXLA_DCN_RX\n",
+    "}\n",
+);
+
+/// Parses and validates a `StepWatchConfig` textproto payload (`0.0.54` `stepwatch_config.textproto`).
+///
+/// # Arguments
+///
+/// * `textproto` - UTF-8 textproto string defining an `xla.tools.stepwatch.StepWatchConfig`.
+///
+/// # Errors
+///
+/// Returns [`LibTpuError::StepwatchConfigError`] if textproto decoding fails, `metrics` is empty,
+/// or any threshold/window field is non-positive.
+pub fn parse_stepwatch_config_textproto(
+    textproto: &str,
+) -> LibTpuResult<crate::proto::StepwatchConfigProto> {
+    use crate::proto::ProtoSchemaMessage as _;
+    let mut parsed =
+        crate::proto::StepwatchConfigProto::from_proto_text(textproto).map_err(|err| {
+            LibTpuError::StepwatchConfigError {
+                field: "textproto",
+                reason: err.to_string(),
+            }
+        })?;
+    if parsed.metrics.is_empty() {
+        return Err(LibTpuError::StepwatchConfigError {
+            field: "metrics",
+            reason: String::from("StepWatchConfig must define at least one watched metric"),
+        });
+    }
+    let sampling_s = parsed.sampling_period_seconds.unwrap_or(15);
+    if sampling_s <= 0 {
+        return Err(LibTpuError::StepwatchConfigError {
+            field: "sampling_period_seconds",
+            reason: format!("sampling_period_seconds must be > 0, got {sampling_s}"),
+        });
+    }
+    parsed.sampling_period_seconds = Some(sampling_s);
+    parsed.samples_to_keep.get_or_insert(2);
+    parsed.max_timeout_reports_per_minute.get_or_insert(2);
+    parsed.baseline_window_seconds.get_or_insert(60);
+    parsed.report_every_n_samples.get_or_insert(2);
+    parsed.target_baseline_samples.get_or_insert(64);
+    for metric in &mut parsed.metrics {
+        if metric.metric_name.as_deref().unwrap_or("").is_empty() {
+            return Err(LibTpuError::StepwatchConfigError {
+                field: "metrics.metric_name",
+                reason: String::from("WatchedMetric.metric_name must be non-empty"),
+            });
+        }
+        metric.ewma_ratio_threshold.get_or_insert(3.0);
+        metric.min_abs_value.get_or_insert(20_000.0);
+        metric.min_samples_for_percentile.get_or_insert(4);
+        metric.job_median_multiplier.get_or_insert(4.0);
+        metric.min_baseline_workers.get_or_insert(8);
+        metric.fallback_abs_ceiling.get_or_insert(25_000.0);
+    }
+    Ok(parsed)
+}
+
+/// Returns the parsed default `0.0.54` [`crate::proto::StepwatchConfigProto`] from [`DEFAULT_STEPWATCH_CONFIG_TEXTPROTO_0_0_54`].
+///
+/// # Errors
+///
+/// Returns [`LibTpuError::StepwatchConfigError`] if the embedded textproto fails validation.
+pub fn default_stepwatch_config() -> LibTpuResult<crate::proto::StepwatchConfigProto> {
+    parse_stepwatch_config_textproto(DEFAULT_STEPWATCH_CONFIG_TEXTPROTO_0_0_54)
+}
+
+/// Constructs a synthetic `0.0.54` [`crate::proto::DeviceDebugEventProto`] carrying a
+/// [`crate::proto::MegascaleErrorDigestEventProto`] matching `sdk.so`'s `_trigger_debug_callback_for_test`.
+///
+/// # Arguments
+///
+/// * `is_sparse` - When `true`, omits culprit workers, faulty network links, and worker error lists
+///   (`is_megascale_error_digest_sparse`); when `false`, populates the full `HANG_DETECTED` / `BAD_TPU_CHIP` digest.
+#[must_use]
+pub fn build_megascale_error_digest_test_event(
+    is_sparse: bool,
+) -> crate::proto::DeviceDebugEventProto {
+    let payload = if is_sparse {
+        crate::proto::MegascaleErrorDigestEventPayloadProto {
+            potential_cause: String::from("BAD_TPU_CHIP"),
+            potential_culprit_workers: Vec::new(),
+            faulty_network_links: Vec::new(),
+            error_messages: Vec::new(),
+            first_error_timestamp_ms: 0,
+            formatted_digest: String::new(),
+        }
+    } else {
+        crate::proto::MegascaleErrorDigestEventPayloadProto {
+            potential_cause: String::from("BAD_TPU_CHIP"),
+            potential_culprit_workers: vec![crate::proto::MegascaleWorkerInfoProto {
+                worker_id: String::from("slice1-task0"),
+                hostname: String::from("ggcd7"),
+                core_info: Some(crate::proto::megascale_worker_info::CoreInfo {
+                    chip_id: 1,
+                    core_idx: 0,
+                    physical_location: String::from("1x0x0"),
+                }),
+            }],
+            faulty_network_links: vec![
+                crate::proto::megascale_error_digest_event_payload::NetworkLink {
+                    src: Some(crate::proto::MegascaleWorkerInfoProto {
+                        worker_id: String::from("slice0-task1"),
+                        hostname: String::from("ggab2"),
+                        core_info: None,
+                    }),
+                    dst: Some(crate::proto::MegascaleWorkerInfoProto {
+                        worker_id: String::from("slice1-task1"),
+                        hostname: String::from("ggcd8"),
+                        core_info: None,
+                    }),
+                },
+            ],
+            error_messages: vec![
+                crate::proto::megascale_error_digest_event_payload::WorkerError {
+                    worker: Some(crate::proto::MegascaleWorkerInfoProto {
+                        worker_id: String::from("slice0-task0"),
+                        hostname: String::from("ggab1"),
+                        core_info: None,
+                    }),
+                    error_message: String::from("Send RPC timeout"),
+                },
+            ],
+            first_error_timestamp_ms: 1_760_000_000_000,
+            formatted_digest: String::from("Potential cause: Bad TPU chips"),
+        }
+    };
+    crate::proto::DeviceDebugEventProto {
+        timestamp: String::from("2026-12-08T00:00:00Z"),
+        location: Some(
+            crate::proto::generated_prost_schemas::tpu::runtime::debug::DebugEventLocation {
+                version: String::from(crate::LIBTPU_PYPI_VERSION),
+                variant: String::from("default"),
+                chips_coordinates: None,
+                core_on_chip: None,
+                physical_location: String::from("1x0x0"),
+                topology_args: None,
+                host: Some(
+                    crate::proto::generated_prost_schemas::tpu::runtime::debug::HostLocation {
+                        hostname: String::from("coordinator-host"),
+                        pid: 1,
+                        tid: 1,
+                        hlo_name: String::from("megascale_collective"),
+                    },
+                ),
+            },
+        ),
+        launch_id: 1,
+        event: Some(
+            crate::proto::device_debug_event::Event::MegascaleErrorDigestEvent(
+                crate::proto::MegascaleErrorDigestEventProto {
+                    metadata: Some(crate::proto::MegascaleErrorDigestEventMetadataProto {
+                        first_error_type: String::from("HANG_DETECTED"),
+                    }),
+                    payload: Some(payload),
+                },
+            ),
+        ),
+    }
+}
+
+/// Decodes a serialized [`crate::proto::MegascaleErrorDigestEventProto`] (or outer
+/// [`crate::proto::DeviceDebugEventProto`]) and formats a human-readable diagnostic summary.
+///
+/// # Arguments
+///
+/// * `callback_id` - Registered SDK debug callback handle receiving the event.
+/// * `wire_bytes` - Protobuf-encoded `DeviceDebugEvent` or `MegascaleErrorDigestEvent` payload.
+///
+/// # Errors
+///
+/// Returns [`LibTpuError::MegascaleDigestDecodeError`] if `wire_bytes` is empty, malformed, or
+/// does not contain a `MegascaleErrorDigestEvent`.
+pub fn decode_and_format_megascale_error_digest(
+    callback_id: i64,
+    wire_bytes: &[u8],
+) -> LibTpuResult<(crate::proto::MegascaleErrorDigestEventProto, String)> {
+    use crate::proto::ProtoSchemaMessage as _;
+    if wire_bytes.is_empty() {
+        return Err(LibTpuError::MegascaleDigestDecodeError {
+            callback_id,
+            reason: String::from("empty MegascaleErrorDigestEvent payload"),
+        });
+    }
+    let digest = if let Ok(outer) = crate::proto::DeviceDebugEventProto::decode_proto(wire_bytes)
+        && let Some(crate::proto::device_debug_event::Event::MegascaleErrorDigestEvent(ev)) =
+            outer.event
+    {
+        ev
+    } else {
+        let ev = crate::proto::MegascaleErrorDigestEventProto::decode_proto(wire_bytes).map_err(
+            |e| LibTpuError::MegascaleDigestDecodeError {
+                callback_id,
+                reason: e.to_string(),
+            },
+        )?;
+        if ev.metadata.is_none() && ev.payload.is_none() {
+            return Err(LibTpuError::MegascaleDigestDecodeError {
+                callback_id,
+                reason: String::from(
+                    "decoded MegascaleErrorDigestEvent contained neither metadata nor payload",
+                ),
+            });
+        }
+        ev
+    };
+    let first_err = digest
+        .metadata
+        .as_ref()
+        .map_or("UNKNOWN", |m| m.first_error_type.as_str());
+    let (cause, culprits, links, errs, formatted) =
+        digest
+            .payload
+            .as_ref()
+            .map_or(("UNKNOWN", 0_usize, 0_usize, 0_usize, ""), |p| {
+                (
+                    p.potential_cause.as_str(),
+                    p.potential_culprit_workers.len(),
+                    p.faulty_network_links.len(),
+                    p.error_messages.len(),
+                    p.formatted_digest.as_str(),
+                )
+            });
+    let summary = if formatted.is_empty() {
+        format!(
+            "MegascaleErrorDigestEvent[first_error_type={first_err}, potential_cause={cause}, culprits={culprits}, links={links}, errors={errs}]"
+        )
+    } else {
+        format!(
+            "MegascaleErrorDigestEvent[first_error_type={first_err}, potential_cause={cause}, culprits={culprits}, links={links}, errors={errs}]: {formatted}"
+        )
+    };
+    Ok((digest, summary))
+}
+
+impl SharedTpuRuntimeState {
     /// Clears all recorded [`RecordedTraceSpan`] events from the trace ring buffer.
     pub fn clear_trace_spans(&self) {
         self.trace_events.lock().clear();
@@ -1572,5 +1845,99 @@ mod tests {
         secondary.record_autotuner_event(false, 6);
         secondary.record_autotuner_event(true, 0);
         assert_eq!(secondary.autotuner_telemetry(), (1, 2, 10));
+    }
+
+    #[test]
+    fn test_0_0_54_stepwatch_and_megascale_error_digest() {
+        use crate::proto::ProtoSchemaMessage as _;
+
+        // 0.0.54 StepWatchConfig textproto & MegascaleErrorDigestEvent unit tests
+        assert_eq!(DEFAULT_STEPWATCH_CONFIG_TEXTPROTO_0_0_54.len(), 1119);
+        let sw_cfg = default_stepwatch_config().unwrap_or_default();
+        assert_eq!(sw_cfg.metrics.len(), 5);
+        assert_eq!(sw_cfg.sampling_period_seconds, Some(15));
+        assert_eq!(sw_cfg.target_baseline_samples, Some(64));
+        assert!(parse_stepwatch_config_textproto("bad === textproto").is_err());
+        assert!(parse_stepwatch_config_textproto("sampling_period_seconds: 15").is_err());
+        assert!(
+            parse_stepwatch_config_textproto(
+                "sampling_period_seconds: 0\nmetrics { metric_name: \"/m\" }"
+            )
+            .is_err()
+        );
+        assert!(
+            parse_stepwatch_config_textproto(
+                "sampling_period_seconds: 5\nmetrics { metric_name: \"\" }"
+            )
+            .is_err()
+        );
+
+        let full_ev = build_megascale_error_digest_test_event(false);
+        let (decoded_full, summary_full) =
+            decode_and_format_megascale_error_digest(7, &full_ev.encode_proto()).unwrap_or_else(
+                |_| {
+                    (
+                        crate::proto::MegascaleErrorDigestEventProto::default(),
+                        String::new(),
+                    )
+                },
+            );
+        assert!(summary_full.contains("Potential cause: Bad TPU chips"));
+        assert!(decoded_full.payload.is_some());
+
+        let sparse_ev = build_megascale_error_digest_test_event(true);
+        if let Some(crate::proto::device_debug_event::Event::MegascaleErrorDigestEvent(inner_sp)) =
+            &sparse_ev.event
+        {
+            let (_, summary_sp) =
+                decode_and_format_megascale_error_digest(8, &inner_sp.encode_proto())
+                    .unwrap_or_else(|_| {
+                        (
+                            crate::proto::MegascaleErrorDigestEventProto::default(),
+                            String::new(),
+                        )
+                    });
+            assert!(summary_sp.contains("HANG_DETECTED"));
+            assert!(!summary_sp.contains("Potential cause: Bad TPU chips"));
+        }
+        let payloadless = crate::proto::MegascaleErrorDigestEventProto {
+            metadata: Some(crate::proto::MegascaleErrorDigestEventMetadataProto {
+                first_error_type: String::from("HANG_DETECTED"),
+            }),
+            payload: None,
+        };
+        let (_, summary_no_payload) =
+            decode_and_format_megascale_error_digest(9, &payloadless.encode_proto())
+                .unwrap_or_else(|_| {
+                    (
+                        crate::proto::MegascaleErrorDigestEventProto::default(),
+                        String::new(),
+                    )
+                });
+        assert!(summary_no_payload.contains("potential_cause=UNKNOWN"));
+        let metadataless = crate::proto::MegascaleErrorDigestEventProto {
+            metadata: None,
+            payload: Some(crate::proto::MegascaleErrorDigestEventPayloadProto {
+                potential_cause: String::from("BAD_TPU_CHIP"),
+                ..crate::proto::MegascaleErrorDigestEventPayloadProto::default()
+            }),
+        };
+        let (_, summary_no_meta) =
+            decode_and_format_megascale_error_digest(10, &metadataless.encode_proto())
+                .unwrap_or_else(|_| {
+                    (
+                        crate::proto::MegascaleErrorDigestEventProto::default(),
+                        String::new(),
+                    )
+                });
+        assert!(summary_no_meta.contains("first_error_type=UNKNOWN"));
+        assert!(decode_and_format_megascale_error_digest(11, &[]).is_err());
+        assert!(decode_and_format_megascale_error_digest(11, &[0xFF, 0xFF]).is_err());
+        let wrong_outer = crate::proto::DeviceDebugEventProto {
+            timestamp: String::from("t"),
+            ..crate::proto::DeviceDebugEventProto::default()
+        };
+        assert!(decode_and_format_megascale_error_digest(11, &wrong_outer.encode_proto()).is_err());
+        assert!(decode_and_format_megascale_error_digest(11, &[0x78, 0x01]).is_err());
     }
 }
