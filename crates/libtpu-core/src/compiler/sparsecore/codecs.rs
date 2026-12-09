@@ -495,8 +495,11 @@ impl SparseCoreBackend {
         let mut dma_descriptors = Vec::with_capacity(bundles.len().max(1));
 
         for (idx, b) in bundles.iter().enumerate() {
-            let is_scatter = (b.opcode == super::super::opcode::TpuOpCode::Scatter)
-                | b.attrs.custom_call_target.contains("gradient");
+            let is_scatter = matches!(
+                b.opcode,
+                super::super::opcode::TpuOpCode::Scatter
+                    | super::super::opcode::TpuOpCode::SparseCoreEmbeddingUpdateFused
+            ) | b.attrs.custom_call_target.contains("gradient");
             let op = if is_scatter {
                 SparseCoreOp::SpmemScatterWriteDma
             } else {

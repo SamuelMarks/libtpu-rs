@@ -216,9 +216,9 @@ unsafe fn handle_event_destroy(
         && crate::pjrt_helpers::take_live_handle::<crate::pjrt_types::PJRT_Event>(args.event)
             .is_none()
     {
-        // SAFETY: `args.event` was allocated as `Box<PJRT_Event>`.
+        // SAFETY: `args.event` was allocated as a heap `PJRT_Event` box.
         unsafe {
-            drop(Box::from_raw(args.event));
+            crate::pjrt_helpers::recycle_pooled_pjrt_event(args.event);
         }
     }
     Ok(())

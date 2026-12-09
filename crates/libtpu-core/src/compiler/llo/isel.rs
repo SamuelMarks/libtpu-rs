@@ -283,11 +283,30 @@ impl LloInstructionSelector {
                     continue;
                 }
             }
-            let elem_type = b
+            let out_et = b
                 .attrs
                 .output_shape
                 .as_ref()
                 .map_or(ElementType::F32, |s| s.element_type);
+            let elem_type = if matches!(
+                b.opcode,
+                TpuOpCode::DotGeneralF32 | TpuOpCode::SlicedDiagonalDot
+            ) {
+                if b.attrs.dot_fp8_quantize.any()
+                    || b.attrs
+                        .sliced_diagonal_dot
+                        .is_some_and(|s| s.lhs_quantize_fp8_e4m3 || s.rhs_quantize_fp8_e4m3)
+                {
+                    ElementType::F8E4M3Fn
+                } else {
+                    b.attrs
+                        .input_shapes
+                        .first()
+                        .map_or(out_et, |s| s.element_type)
+                }
+            } else {
+                out_et
+            };
             self.emit_op_expansion(
                 &mut ir,
                 &mut ops,
@@ -438,6 +457,39 @@ impl LloInstructionSelector {
         }
     }
 
+    /// Extracts `(memory_space_code, has_tiled_layout)` from a Mosaic [`AstOperation`].
+    ///
+    /// # Arguments
+    ///
+    /// * `op` - Source Mosaic [`AstOperation`].
+    fn extract_mosaic_mem_attrs(op: &AstOperation) -> (u8, bool) {
+        let mem_space_code: u8 = op
+            .attributes
+            .iter()
+            .find_map(|(_, attr)| match attr {
+                crate::compiler::ast::MlirAttribute::MosaicAttr(
+                    crate::compiler::ast::MosaicDialectAttr::MemorySpace(sp),
+                ) => Some(match sp {
+                    crate::compiler::ast::TpuMemorySpace::Hbm => 0_u8,
+                    crate::compiler::ast::TpuMemorySpace::Vmem => 1_u8,
+                    crate::compiler::ast::TpuMemorySpace::Smem => 2_u8,
+                    crate::compiler::ast::TpuMemorySpace::Cmem => 3_u8,
+                    crate::compiler::ast::TpuMemorySpace::SemaphoreMem => 4_u8,
+                }),
+                _ => None,
+            })
+            .unwrap_or(1_u8);
+        let has_tiled_attr = op.attributes.iter().any(|(_, attr)| {
+            matches!(
+                attr,
+                crate::compiler::ast::MlirAttribute::MosaicAttr(
+                    crate::compiler::ast::MosaicDialectAttr::TiledLayout { .. }
+                )
+            )
+        });
+        (mem_space_code, has_tiled_attr)
+    }
+
     /// Lowers a single Mosaic/SCF/Vector [`AstOperation`] (and nested regions) into [`LloMicroOp`]s.
     ///
     /// # Arguments
@@ -462,32 +514,57 @@ impl LloInstructionSelector {
             .mnemonic
             .rsplit_once('.')
             .map_or(op.mnemonic.as_str(), |(_, rhs)| rhs);
+        let (mem_space_code, has_tiled_attr) = Self::extract_mosaic_mem_attrs(op);
         let (llo_op, tpu_op, unit, cls) = match short_name {
-            "matmul" | "contract" => (
+            "matmul" | "matmul_acc" | "matmul_push_rhs" | "contract" => (
                 LloOpcodeProto::OpcodeVectorMatmul,
                 TpuOpCode::DotGeneralF32,
                 LloFunctionalUnit::MatrixMxu0,
                 LloRegClass::Mreg,
             ),
-            "enqueue_dma" => (
+            "enqueue_dma" | "dma_copy" => (
                 LloOpcodeProto::OpcodeDmaHbmToVmem,
                 TpuOpCode::OutboundDma,
                 LloFunctionalUnit::AsyncDma,
                 LloRegClass::SyncFlag,
             ),
-            "wait_dma" | "semaphore_wait" => (
+            "wait_dma" | "dma_wait" => (
                 LloOpcodeProto::OpcodeScalarSyncWaitDone,
-                TpuOpCode::AfterAll,
+                TpuOpCode::WaitDma,
+                LloFunctionalUnit::ControlPred,
+                LloRegClass::Sreg,
+            ),
+            "semaphore_wait" | "barrier" => (
+                LloOpcodeProto::OpcodeScalarSyncWaitDone,
+                TpuOpCode::SemaphoreWait,
                 LloFunctionalUnit::ControlPred,
                 LloRegClass::Sreg,
             ),
             "semaphore_signal" => (
                 LloOpcodeProto::OpcodeScalarSyncAdd,
-                TpuOpCode::AfterAll,
+                TpuOpCode::SemaphoreSignal,
                 LloFunctionalUnit::ControlPred,
                 LloRegClass::SyncFlag,
             ),
-            "relayout" | "transpose" | "bitcast" => (
+            "exp2" | "exp" => (
+                LloOpcodeProto::OpcodeVectorPow2F32,
+                TpuOpCode::ExpF32,
+                LloFunctionalUnit::VectorEup,
+                LloRegClass::Vreg,
+            ),
+            "vector_load" | "strided_load" | "load" => (
+                LloOpcodeProto::OpcodeVectorLoad,
+                TpuOpCode::Identity,
+                LloFunctionalUnit::Vector0,
+                LloRegClass::Vreg,
+            ),
+            "vector_store" | "strided_store" | "store" => (
+                LloOpcodeProto::OpcodeVectorStore,
+                TpuOpCode::Identity,
+                LloFunctionalUnit::Vector1,
+                LloRegClass::Vreg,
+            ),
+            "relayout" | "transpose" | "bitcast" | "rotate" => (
                 LloOpcodeProto::OpcodeVectorTranspose,
                 TpuOpCode::Transpose,
                 LloFunctionalUnit::CrossLaneXlu0,
@@ -514,9 +591,9 @@ impl LloInstructionSelector {
             negate_predicate: false,
             defs: vec![dst],
             uses: vec![src],
-            imm_value: 0,
+            imm_value: u64::from(has_tiled_attr),
             latency_cycles: unit.default_latency_cycles(self.generation),
-            memory_space: 1,
+            memory_space: mem_space_code,
             hlo_source_name: op.mnemonic.clone(),
         });
         for region in &op.regions {
@@ -761,6 +838,70 @@ impl LloInstructionSelector {
                     cur = merged;
                 }
             }
+            TpuOpCode::FlashAttentionFused => {
+                // Double-buffered VMEM DMA prefetch -> MXU0 Q@K^T -> EUP online-softmax exp -> MXU0 P@V
+                let v_src2 = LloRegOperand::Virtual {
+                    id: u32::try_from(operand_slots.get(2).copied().unwrap_or(0)).unwrap_or(0),
+                    class: LloRegClass::Vreg,
+                };
+                ir.next_vreg_id = ir.next_vreg_id.max(v_src2.raw_index() + 1);
+                let qk_mreg = ir.alloc_virtual_reg(LloRegClass::Mreg);
+                push_op(
+                    out,
+                    next_id,
+                    LloOpcodeProto::OpcodeVectorMatmul,
+                    TpuOpCode::DotGeneralF32,
+                    LloFunctionalUnit::MatrixMxu0,
+                    vec![qk_mreg],
+                    vec![v_src0, v_src1],
+                    0,
+                );
+                let p_vreg = ir.alloc_virtual_reg(LloRegClass::Vreg);
+                push_op(
+                    out,
+                    next_id,
+                    LloOpcodeProto::OpcodeVectorPow2F32,
+                    TpuOpCode::ExpF32,
+                    LloFunctionalUnit::VectorEup,
+                    vec![p_vreg],
+                    vec![qk_mreg],
+                    0,
+                );
+                push_op(
+                    out,
+                    next_id,
+                    LloOpcodeProto::OpcodeVectorMatmul,
+                    TpuOpCode::FlashAttentionFused,
+                    LloFunctionalUnit::MatrixMxu0,
+                    vec![v_dst],
+                    vec![p_vreg, v_src2],
+                    1,
+                );
+            }
+            TpuOpCode::SlicedDiagonalDot => {
+                // MXU0 systolic contraction -> V1 VMEM diagonal-slice vector store descriptor
+                let diag_mreg = ir.alloc_virtual_reg(LloRegClass::Mreg);
+                push_op(
+                    out,
+                    next_id,
+                    LloOpcodeProto::OpcodeVectorMatmul,
+                    TpuOpCode::SlicedDiagonalDot,
+                    LloFunctionalUnit::MatrixMxu0,
+                    vec![diag_mreg],
+                    vec![v_src0, v_src1],
+                    0,
+                );
+                push_op(
+                    out,
+                    next_id,
+                    LloOpcodeProto::OpcodeVectorMatres,
+                    TpuOpCode::SlicedDiagonalDot,
+                    LloFunctionalUnit::Vector1,
+                    vec![v_dst],
+                    vec![diag_mreg],
+                    1,
+                );
+            }
             TpuOpCode::TriangularSolve => {
                 // Blocked TRSM: diagonal reciprocal on EUP -> MXU0 panel contraction -> V0 subtract
                 let diag_inv = ir.alloc_virtual_reg(LloRegClass::Vreg);
@@ -843,6 +984,36 @@ impl LloInstructionSelector {
                 );
             }
             TpuOpCode::DotGeneralF32 | TpuOpCode::Convolution | TpuOpCode::DynamicConv => {
+                // Native Viperfish/Ghostfish/Ironwood FP8 push-gain matprep when operand is 8-bit float
+                let lhs_feed = if matches!(
+                    elem_type,
+                    ElementType::F8E4M3Fn
+                        | ElementType::F8E5M2
+                        | ElementType::F8E4M3Fnuz
+                        | ElementType::F8E5M2Fnuz
+                        | ElementType::F8E4M3B11Fnuz
+                ) && matches!(
+                    self.generation,
+                    TpuGeneration::V5e
+                        | TpuGeneration::V5p
+                        | TpuGeneration::V6e
+                        | TpuGeneration::V7x
+                ) {
+                    let prepped = ir.alloc_virtual_reg(LloRegClass::Vreg);
+                    push_op(
+                        out,
+                        next_id,
+                        LloOpcodeProto::OpcodeVectorMultiplyF32,
+                        TpuOpCode::MulF32,
+                        LloFunctionalUnit::Vector0,
+                        vec![prepped],
+                        vec![v_src0, LloRegOperand::Immediate(0x3F80_0000)],
+                        0x3F80_0000,
+                    );
+                    prepped
+                } else {
+                    v_src0
+                };
                 let m_acc = ir.alloc_virtual_reg(LloRegClass::Mreg);
                 push_op(
                     out,
@@ -851,7 +1022,7 @@ impl LloInstructionSelector {
                     opcode,
                     LloFunctionalUnit::MatrixMxu0,
                     vec![m_acc],
-                    vec![v_src0, v_src1],
+                    vec![lhs_feed, v_src1],
                     1,
                 );
                 push_op(

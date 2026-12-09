@@ -16,14 +16,21 @@ unsafe fn handle_buffer_to_host_buffer(
 ) -> Result<(), LibTpuError> {
     // SAFETY: `args.src` is null or a valid `PJRT_Buffer*`.
     if let Some(buf) = unsafe { args.src.as_ref() } {
-        let bytes = buf.inner.to_host_bytes()?;
+        if buf.inner.is_deleted() {
+            return Err(LibTpuError::BufferDeleted {
+                buffer_id: buf.inner.id.0,
+            });
+        }
+        let unpadded_sz = buf.inner.shape.unpadded_byte_size().0;
         if args.dst.is_null() {
-            args.dst_size = bytes.len();
+            args.dst_size = unpadded_sz;
         } else {
-            let copy_len = args.dst_size.min(bytes.len());
-            // SAFETY: Copying `copy_len` bytes to caller's `dst`.
-            unsafe {
-                ptr::copy_nonoverlapping(bytes.as_ptr(), args.dst.cast::<u8>(), copy_len);
+            let copy_len = args.dst_size.min(unpadded_sz);
+            if copy_len > 0 {
+                // SAFETY: Caller's non-null `args.dst` has capacity for at least `args.dst_size >= copy_len` bytes.
+                let dst_slice =
+                    unsafe { std::slice::from_raw_parts_mut(args.dst.cast::<u8>(), copy_len) };
+                let _ = buf.inner.read_into_host_slice(dst_slice)?;
             }
             args.event = crate::pjrt_error_api::immortal_ready_pjrt_event_ptr();
         }
@@ -654,9 +661,9 @@ unsafe fn handle_buffer_ready_event(
         .map_or_else(libtpu_core::pjrt::PjrtCoreEvent::ready_ok, |b| {
             b.inner.ready_event()
         });
-    args.event = Box::into_raw(Box::new(crate::pjrt_types::PJRT_Event {
+    args.event = crate::pjrt_helpers::alloc_pooled_pjrt_event(crate::pjrt_types::PJRT_Event {
         inner: inner_event,
-    }));
+    });
     Ok(())
 }
 

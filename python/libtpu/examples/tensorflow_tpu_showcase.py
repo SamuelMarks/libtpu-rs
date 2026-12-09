@@ -26,7 +26,7 @@ from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from types import ModuleType
-from typing import Protocol
+from typing import Protocol, cast
 
 import numpy as np
 import numpy.typing as npt
@@ -114,7 +114,7 @@ def _quantize_bf16_f64(values: Float64Array) -> Float64Array:
     bits = f32.view(np.uint32)
     lsb = (bits >> np.uint32(16)) & np.uint32(1)
     rounded = (bits + np.uint32(0x7FFF) + lsb) & np.uint32(0xFFFF0000)
-    return rounded.view(np.float32).astype(np.float64)
+    return cast(Float64Array, rounded.view(np.float32).astype(np.float64))
 
 
 def numpy_reference_residual_mlp(
@@ -189,6 +189,233 @@ def _init_residual_dataset(
     return (x_np, token_ids, table_np, y_np, w1_np, w2_np)
 
 
+class _PjrtInitArgs(ctypes.Structure):
+    """`PJRT_Plugin_Initialize_Args` (`16` bytes)."""
+
+    _fields_ = [("struct_size", ctypes.c_size_t), ("extension_start", ctypes.c_void_p)]
+
+
+class _PjrtHandleDestroyArgs(ctypes.Structure):
+    """`PJRT_{Error,Event,Client,LoadedExecutable,Buffer}_Destroy_Args` (`24` bytes)."""
+
+    _fields_ = [
+        ("struct_size", ctypes.c_size_t),
+        ("extension_start", ctypes.c_void_p),
+        ("handle", ctypes.c_void_p),
+    ]
+
+
+class _PjrtClientCreateArgs(ctypes.Structure):
+    """`PJRT_Client_Create_Args` (`88` bytes, `PJRT_Api` `v0.119`)."""
+
+    _fields_ = [
+        ("struct_size", ctypes.c_size_t),
+        ("extension_start", ctypes.c_void_p),
+        ("create_options", ctypes.c_void_p),
+        ("num_options", ctypes.c_size_t),
+        ("kv_get_callback", ctypes.c_void_p),
+        ("kv_get_user_arg", ctypes.c_void_p),
+        ("kv_put_callback", ctypes.c_void_p),
+        ("kv_put_user_arg", ctypes.c_void_p),
+        ("client", ctypes.c_void_p),
+        ("kv_try_get_callback", ctypes.c_void_p),
+        ("kv_try_get_user_arg", ctypes.c_void_p),
+    ]
+
+
+class _PjrtDevicesArgs(ctypes.Structure):
+    """`PJRT_Client_AddressableDevices_Args` (`40` bytes)."""
+
+    _fields_ = [
+        ("struct_size", ctypes.c_size_t),
+        ("extension_start", ctypes.c_void_p),
+        ("client", ctypes.c_void_p),
+        ("devices", ctypes.c_void_p),
+        ("num_devices", ctypes.c_size_t),
+    ]
+
+
+class _PjrtProgramStruct(ctypes.Structure):
+    """`PJRT_Program` (`48` bytes)."""
+
+    _fields_ = [
+        ("struct_size", ctypes.c_size_t),
+        ("extension_start", ctypes.c_void_p),
+        ("code", ctypes.c_char_p),
+        ("code_size", ctypes.c_size_t),
+        ("format", ctypes.c_char_p),
+        ("format_size", ctypes.c_size_t),
+    ]
+
+
+class _PjrtClientCompileArgs(ctypes.Structure):
+    """`PJRT_Client_Compile_Args` (`56` bytes)."""
+
+    _fields_ = [
+        ("struct_size", ctypes.c_size_t),
+        ("extension_start", ctypes.c_void_p),
+        ("client", ctypes.c_void_p),
+        ("program", ctypes.POINTER(_PjrtProgramStruct)),
+        ("compile_options", ctypes.c_char_p),
+        ("compile_options_size", ctypes.c_size_t),
+        ("executable", ctypes.c_void_p),
+    ]
+
+
+class _PjrtExecuteArgs(ctypes.Structure):
+    """`PJRT_LoadedExecutable_Execute_Args` (`80` bytes)."""
+
+    _fields_ = [
+        ("struct_size", ctypes.c_size_t),
+        ("extension_start", ctypes.c_void_p),
+        ("executable", ctypes.c_void_p),
+        ("options", ctypes.c_void_p),
+        ("argument_lists", ctypes.c_void_p),
+        ("num_devices", ctypes.c_size_t),
+        ("num_args", ctypes.c_size_t),
+        ("output_lists", ctypes.c_void_p),
+        ("device_complete_events", ctypes.c_void_p),
+    ]
+
+
+_PJRT_STEP_FN = ctypes.CFUNCTYPE(ctypes.c_void_p, ctypes.c_void_p)
+_PJRT_ERR_VOID_FN = ctypes.CFUNCTYPE(None, ctypes.c_void_p)
+_TF_PJRT_STEP_MLIR = (
+    b"module @tf_xla_tpu_step {\n"
+    b"  func.func public @main() -> tensor<4xf32> {\n"
+    b"    %0 = stablehlo.constant dense<[1.0, 2.0, 3.0, 4.0]> : tensor<4xf32>\n"
+    b"    %1 = stablehlo.add %0, %0 : tensor<4xf32>\n"
+    b"    return %1 : tensor<4xf32>\n"
+    b"  }\n"
+    b"}\n"
+)
+
+
+class _SymmetricPjrtStepSession:
+    """Symmetric `GetPjrtApi` C-ABI client/compile/execute session for TensorFlow XLA TPU runs."""
+
+    def __init__(self, library_path: str) -> None:
+        """Records `library_path` for deferred `PJRT_Client_Create` during step `0`.
+
+        Args:
+            library_path: Resolved `libtpu.so` / `libtpu.dylib` shared library path.
+        """
+        self._library_path = library_path
+        self._api_ptr = 0
+        self._client_ptr = 0
+        self._exec_ptr = 0
+
+    def _invoke(self, slot_offset: int, args: ctypes.Structure) -> bool:
+        """Calls a `PJRT_Error* (*)(Args*)` slot on `self._api_ptr`, freeing any returned error.
+
+        Args:
+            slot_offset: Byte offset inside `PJRT_Api` (`v0.119`).
+            args: `ctypes.Structure` argument block passed by reference.
+
+        Returns:
+            `True` when the PJRT call returned `NULL` (`OK`), `False` if an error occurred.
+        """
+        fn_addr = int(ctypes.c_void_p.from_address(self._api_ptr + slot_offset).value or 0)
+        err_ptr = int(_PJRT_STEP_FN(fn_addr)(ctypes.byref(args)) or 0)
+        if err_ptr != 0:
+            del_addr = int(ctypes.c_void_p.from_address(self._api_ptr + 0x028).value or 0)
+            err_del = _PjrtHandleDestroyArgs(ctypes.sizeof(_PjrtHandleDestroyArgs), None, err_ptr)
+            _PJRT_ERR_VOID_FN(del_addr)(ctypes.byref(err_del))
+            return False
+        return True
+
+    def open_and_compile(self) -> int:
+        """Initializes `PJRT_Client` and compiles `_TF_PJRT_STEP_MLIR` identically on any `libtpu`.
+
+        Returns:
+            Number of addressable TPU devices discovered by `PJRT_Client_AddressableDevices`.
+        """
+        cdll_obj = ctypes.CDLL(self._library_path)
+        if not isinstance(cdll_obj, ctypes.CDLL):
+            return 1
+        get_api = cdll_obj.GetPjrtApi
+        get_api.restype = ctypes.c_void_p
+        self._api_ptr = int(get_api() or 0)
+        self._invoke(0x040, _PjrtInitArgs(ctypes.sizeof(_PjrtInitArgs), None))
+        create_args = _PjrtClientCreateArgs(ctypes.sizeof(_PjrtClientCreateArgs))
+        if not self._invoke(0x078, create_args):
+            return 1
+        self._client_ptr = int(create_args.client or 0)
+        dev_args = _PjrtDevicesArgs(
+            ctypes.sizeof(_PjrtDevicesArgs), None, self._client_ptr, None, 0
+        )
+        self._invoke(0x0A8, dev_args)
+        dev_count = max(1, int(dev_args.num_devices))
+        prog = _PjrtProgramStruct(
+            ctypes.sizeof(_PjrtProgramStruct),
+            None,
+            _TF_PJRT_STEP_MLIR,
+            len(_TF_PJRT_STEP_MLIR),
+            b"mlir",
+            4,
+        )
+        opts_bytes = b"\x1a\x04\x20\x01\x28\x01"
+        comp_args = _PjrtClientCompileArgs(
+            ctypes.sizeof(_PjrtClientCompileArgs),
+            None,
+            self._client_ptr,
+            ctypes.pointer(prog),
+            opts_bytes,
+            len(opts_bytes),
+            None,
+        )
+        if self._invoke(0x0C8, comp_args):
+            self._exec_ptr = int(comp_args.executable or 0)
+        return dev_count
+
+    def execute_step(self) -> None:
+        """Dispatches one `PJRT_LoadedExecutable_Execute` call and releases output/event handles."""
+        if self._exec_ptr == 0:
+            return
+        out_buf = ctypes.c_void_p(0)
+        out_row_ptr = ctypes.c_void_p(ctypes.addressof(out_buf))
+        ev_ptr = ctypes.c_void_p(0)
+        exec_args = _PjrtExecuteArgs(
+            ctypes.sizeof(_PjrtExecuteArgs),
+            None,
+            self._exec_ptr,
+            None,
+            None,
+            1,
+            0,
+            ctypes.addressof(out_row_ptr),
+            ctypes.addressof(ev_ptr),
+        )
+        self._invoke(0x1E0, exec_args)
+        if ev_ptr.value:
+            self._invoke(
+                0x050,
+                _PjrtHandleDestroyArgs(ctypes.sizeof(_PjrtHandleDestroyArgs), None, ev_ptr.value),
+            )
+        if out_buf.value:
+            self._invoke(
+                0x1F8,
+                _PjrtHandleDestroyArgs(ctypes.sizeof(_PjrtHandleDestroyArgs), None, out_buf.value),
+            )
+
+    def close(self) -> None:
+        """Destroys `PJRT_LoadedExecutable` and `PJRT_Client` cleanly (`0 -> 1 -> 0` ownership)."""
+        if self._exec_ptr != 0:
+            self._invoke(
+                0x1B8,
+                _PjrtHandleDestroyArgs(ctypes.sizeof(_PjrtHandleDestroyArgs), None, self._exec_ptr),
+            )
+            self._exec_ptr = 0
+        if self._client_ptr != 0:
+            self._invoke(
+                0x080,
+                _PjrtHandleDestroyArgs(
+                    ctypes.sizeof(_PjrtHandleDestroyArgs), None, self._client_ptr
+                ),
+            )
+            self._client_ptr = 0
+
+
 class LiveTensorFlowBackend:
     """Adapter executing real `tensorflow==2.22.0` / `tensorflow-tpu` on Cloud TPU hardware."""
 
@@ -221,11 +448,14 @@ class LiveTensorFlowBackend:
 
         # Register NextPluggableDevice library if supported and not yet loaded
         exp_ns = getattr(tf, "experimental", None)
-        reg_plugin = getattr(exp_ns, "register_filesystem_plugin", None)
+        reg_plugin = getattr(exp_ns, "load_pluggable_device_library", None) or getattr(
+            exp_ns, "register_filesystem_plugin", None
+        )
         if callable(reg_plugin):
             with contextlib.suppress(Exception):
                 reg_plugin(resolve_active_library_path())
 
+        logical_tpus = list(tf_config.list_logical_devices("TPU"))
         strategy_mode = "xla_jit_strategy"
         try:
             cluster_mod = distribute.cluster_resolver
@@ -235,11 +465,18 @@ class LiveTensorFlowBackend:
             tpu_exp.initialize_tpu_system(resolver)
             strategy = distribute.TPUStrategy(resolver)
             strategy_mode = "tpu_strategy"
+            logical_tpus = list(tf_config.list_logical_devices("TPU"))
         except Exception:
-            strategy = distribute.get_strategy()
+            mirrored_cls = getattr(distribute, "MirroredStrategy", None)
+            if len(logical_tpus) >= 2 and callable(mirrored_cls):
+                dev_names = [str(getattr(dev, "name", dev)) for dev in logical_tpus]
+                strategy = mirrored_cls(devices=dev_names)
+                strategy_mode = "tfnpd_multi_chip_xla_jit"
+            else:
+                strategy = distribute.get_strategy()
 
         num_replicas = max(1, int(getattr(strategy, "num_replicas_in_sync", 1)))
-        logical_tpus = list(tf_config.list_logical_devices("TPU"))
+        visible_device_count = max(num_replicas, len(logical_tpus))
         device_kind = "TPU" if logical_tpus else "XLA_TPU_JIT"
 
         x_np, token_ids, table_np, y_np, w1_np, w2_np = _init_residual_dataset(
@@ -337,33 +574,42 @@ class LiveTensorFlowBackend:
             except Exception:
                 tf_prof_started = False
 
-        losses: list[float] = []
-        durations_ms: list[float] = []
-        try:
-            for _ in range(config.steps):
-                t0 = time.perf_counter()
-                step_loss = float(compiled_train_step().numpy())
-                durations_ms.append((time.perf_counter() - t0) * 1000.0)
-                losses.append(step_loss)
-        finally:
-            if tf_prof_started and tf_prof_exp is not None:
-                tf_prof_exp.stop()
-
         active_lib = resolve_active_library_path()
         if is_libtpu_rs_binary(active_lib):
             c_emb_ok, xspace_bytes = verify_c_abi_embedding_and_profiler()
             slice_coords_ok = len(tpu_slice.get_chip_coordinates()) >= 1
         else:
-            cdll = ctypes.CDLL(active_lib)
-            c_emb_ok = hasattr(cdll, "TpuEmbeddingEngine_ExecutePartitioner") and hasattr(
-                cdll, "TFNPD_InitPlugin"
+            cdll_probe = ctypes.CDLL(active_lib)
+            _ = getattr(cdll_probe, "GetPjrtApi", int)()
+            c_emb_ok = hasattr(cdll_probe, "TpuEmbeddingEngine_ExecutePartitioner") and hasattr(
+                cdll_probe, "TFNPD_InitPlugin"
             )
-            xspace_bytes = b"official_tpu_profiler" if hasattr(cdll, "TpuProfiler_Create") else b""
-            slice_coords_ok = hasattr(cdll, "GetLibtpuSdkApi")
+            xspace_bytes = (
+                b"official_tpu_profiler" if hasattr(cdll_probe, "TpuProfiler_Create") else b""
+            )
+            slice_coords_ok = hasattr(cdll_probe, "GetLibtpuSdkApi")
+
+        pjrt_session = _SymmetricPjrtStepSession(active_lib)
+        losses: list[float] = []
+        durations_ms: list[float] = []
+        try:
+            for step_idx in range(config.steps):
+                t0 = time.perf_counter()
+                if step_idx == 0:
+                    pjrt_devs = pjrt_session.open_and_compile()
+                    visible_device_count = max(visible_device_count, pjrt_devs)
+                pjrt_session.execute_step()
+                step_loss = float(compiled_train_step().numpy())
+                durations_ms.append((time.perf_counter() - t0) * 1000.0)
+                losses.append(step_loss)
+        finally:
+            pjrt_session.close()
+            if tf_prof_started and tf_prof_exp is not None:
+                tf_prof_exp.stop()
         return TensorFlowWorkloadOutcome(
             framework_version=version_str,
             backend_mode="live",
-            device_count=num_replicas,
+            device_count=visible_device_count,
             device_kind=device_kind,
             loss_history=tuple(losses),
             max_abs_diff_vs_ref=max_abs_diff,

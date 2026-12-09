@@ -1028,5 +1028,88 @@ int main() {
     return 59;
   }
 
+  /* GraduationTelemetry & C++20 LoadedExecutable::execute_with_options donation
+   */
+  const libtpu::Result<libtpu::GraduationTelemetry> grad_res =
+      libtpu::query_graduation_telemetry();
+  if (!grad_res.is_ok() || sizeof(grad_res.value()) != 64U ||
+      grad_res.value().numa_gemm_workers < 1U || !null_buf.is_deleted()) {
+    return 60;
+  }
+  const char *cpp_don_mlir =
+      "module @cpp_don {\n"
+      "  func.func @main(%p: tensor<4xf32> {tf.aliasing_output = 0 : i32}, "
+      "%g: tensor<4xf32>) -> tensor<4xf32> {\n"
+      "    %0 = stablehlo.add %p, %g : tensor<4xf32>\n"
+      "    return %0 : tensor<4xf32>\n"
+      "  }\n"
+      "}\n";
+  libtpu::LoadedExecutable don_exec;
+  if (!client
+           .compile("mlir", reinterpret_cast<const uint8_t *>(cpp_don_mlir),
+                    std::strlen(cpp_don_mlir), &don_exec)
+           .is_ok()) {
+    return 61;
+  }
+  const float dp[4] = {5.0F, 10.0F, 15.0F, 20.0F};
+  const float dg[4] = {1.0F, 1.0F, 1.0F, 1.0F};
+  const int64_t ddims[1] = {4};
+  libtpu::Buffer b_dp;
+  libtpu::Buffer b_dg;
+  if (!client
+           .buffer_from_host(0U, libtpu::DataType::F32, ddims, 1U,
+                             reinterpret_cast<const uint8_t *>(dp), sizeof(dp),
+                             &b_dp)
+           .is_ok() ||
+      !client
+           .buffer_from_host(0U, libtpu::DataType::F32, ddims, 1U,
+                             reinterpret_cast<const uint8_t *>(dg), sizeof(dg),
+                             &b_dg)
+           .is_ok()) {
+    return 62;
+  }
+  const PJRT_Buffer *cpp_ins[2] = {b_dp.raw(), b_dg.raw()};
+  const int64_t non_don[1] = {0};
+  PJRT_Buffer *raw_kept = nullptr;
+  if (!don_exec
+           .execute_with_options(
+               0U, std::span<const PJRT_Buffer *const>(cpp_ins, 2U),
+               std::span<const int64_t>(non_don, 1U),
+               std::span<PJRT_Buffer *>(&raw_kept, 1U))
+           .is_ok() ||
+      b_dp.is_deleted()) {
+    return 63;
+  }
+  {
+    libtpu::Buffer kept_guard(raw_kept);
+  }
+  PJRT_Buffer *raw_donated = nullptr;
+  if (!don_exec
+           .execute_with_options(
+               0U, std::span<const PJRT_Buffer *const>(cpp_ins, 2U),
+               std::span<const int64_t>(),
+               std::span<PJRT_Buffer *>(&raw_donated, 1U))
+           .is_ok() ||
+      !b_dp.is_deleted()) {
+    return 64;
+  }
+  libtpu::Buffer donated_out(raw_donated);
+  float host_don[4] = {0.0F, 0.0F, 0.0F, 0.0F};
+  if (!donated_out
+           .to_host(reinterpret_cast<uint8_t *>(host_don), sizeof(host_don))
+           .is_ok() ||
+      host_don[0] != 6.0F || host_don[3] != 21.0F) {
+    return 65;
+  }
+  PJRT_Buffer *raw_conflict = nullptr;
+  if (don_exec
+          .execute_with_options(
+              0U, std::span<const PJRT_Buffer *const>(cpp_ins, 2U),
+              std::span<const int64_t>(),
+              std::span<PJRT_Buffer *>(&raw_conflict, 1U))
+          .is_ok()) {
+    return 66;
+  }
+
   return 0;
 }

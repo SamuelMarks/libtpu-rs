@@ -333,6 +333,13 @@ public:
                                       Buffer *out_buffer) const noexcept;
 
   /**
+   * @brief Returns `true` if this buffer is empty or has been logically deleted
+   * (for example, after zero-copy `input_output_alias` buffer donation).
+   * @return `true` when deleted or null.
+   */
+  [[nodiscard]] bool is_deleted() const noexcept;
+
+  /**
    * @brief Returns the underlying raw `const PJRT_Buffer*` pointer.
    * @return Raw `const PJRT_Buffer*` handle.
    */
@@ -421,6 +428,22 @@ public:
                                const PJRT_Buffer *const *inputs,
                                size_t num_inputs, PJRT_Buffer **outputs_out,
                                size_t num_outputs) const noexcept;
+
+  /**
+   * @brief Executes this program on `device_id` honoring zero-copy
+   * `input_output_alias` buffer donation and `non_donatable_indices` overrides.
+   * @param device_id Target logical TPU device ID.
+   * @param inputs Span of input `const PJRT_Buffer*` handles.
+   * @param non_donatable_indices Span of 0-based input indices excluded from
+   * donation.
+   * @param outputs_out Span of destination `PJRT_Buffer*` slots.
+   * @return `Status` indicating execution or alias-conflict failure.
+   */
+  [[nodiscard]] Status
+  execute_with_options(uint32_t device_id,
+                       std::span<const PJRT_Buffer *const> inputs,
+                       std::span<const int64_t> non_donatable_indices,
+                       std::span<PJRT_Buffer *> outputs_out) const noexcept;
 
   /**
    * @brief Executes this SPMD program across `num_devices` addressable devices
@@ -3030,6 +3053,20 @@ build_megascale_error_digest_test_event(bool is_sparse) noexcept;
 [[nodiscard]] Result<MegascaleErrorDigestEvent>
 inspect_megascale_error_digest(int64_t callback_id,
                                std::span<const uint8_t> wire_bytes) noexcept;
+
+/**
+ * @brief Strongly-typed C++20 alias for the 64-byte `LibTpuGraduationTelemetry`
+ * snapshot (`GraduationTelemetry`).
+ */
+using GraduationTelemetry = LibTpuGraduationTelemetry;
+
+/**
+ * @brief Queries the 64-byte silicon graduation, NUMA SIMD worker pool, fusion
+ * pass, compilation cache, and buffer-donation telemetry snapshot
+ * (`query_graduation_telemetry`).
+ * @return `Result<GraduationTelemetry>` containing the live telemetry snapshot.
+ */
+[[nodiscard]] Result<GraduationTelemetry> query_graduation_telemetry() noexcept;
 
 } // namespace libtpu
 

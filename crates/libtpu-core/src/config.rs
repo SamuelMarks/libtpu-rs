@@ -142,10 +142,10 @@ pub fn apply_global_cli_args(args: &[String]) -> LibTpuResult<()> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum HardwareDispatchMode {
     /// Disable physical BAR2 `TensorCore` doorbell dispatch (`--xla_tpu_hw_dispatch=false`).
-    #[default]
     ForceDisable,
     /// Automatically enable physical ASIC dispatch whenever `AsicSequencerBringUpMachine`
-    /// confirms `sequencer_ready == true` (`--xla_tpu_hw_dispatch=auto`).
+    /// confirms `sequencer_ready == true` (`--xla_tpu_hw_dispatch=auto`, default).
+    #[default]
     Auto,
     /// Unconditionally route `execute_program` through `submit_physical_asic_program` (`--xla_tpu_hw_dispatch=true`).
     ForceEnable,
@@ -592,7 +592,7 @@ impl TpuInitConfig {
             .map(String::as_str)
         {
             Some("true" | "1") => HardwareDispatchMode::ForceEnable,
-            Some("auto") => HardwareDispatchMode::Auto,
+            Some("auto") | None => HardwareDispatchMode::Auto,
             _ => HardwareDispatchMode::ForceDisable,
         }
     }
@@ -618,6 +618,23 @@ impl TpuInitConfig {
             .and_then(|v| v.parse::<i32>().ok())
             .unwrap_or(0);
         crate::compiler::AutotuneLevel::from_i32(raw)
+    }
+
+    /// Returns `true` when `--xla_tpu_disable_dead_output_elision=true` (or `1`) is active,
+    /// forcing raw full-matrix contractions without [`crate::compiler::SlicedDiagonalDotPass`] elision.
+    #[must_use]
+    pub fn disable_dead_output_elision(&self) -> bool {
+        self.extra_flags
+            .get("xla_tpu_disable_dead_output_elision")
+            .is_some_and(|v| matches!(v.trim(), "true" | "1"))
+    }
+
+    /// Returns an optional explicit `--xla_tpu_host_gemm_threads` string override for [`crate::hal::emulator::GemmWorkerPool`].
+    #[must_use]
+    pub fn host_gemm_threads_override(&self) -> Option<&str> {
+        self.extra_flags
+            .get("xla_tpu_host_gemm_threads")
+            .map(String::as_str)
     }
 
     /// Validates cross-field invariants on this [`TpuInitConfig`] (`megascale_slice_id < megascale_num_slices`,
@@ -1284,20 +1301,14 @@ mod tests {
             );
         }
         let mut hw_cfg = TpuInitConfig::default();
-        assert_eq!(
-            HardwareDispatchMode::default(),
-            HardwareDispatchMode::ForceDisable
-        );
+        assert_eq!(HardwareDispatchMode::default(), HardwareDispatchMode::Auto);
         assert_ne!(format!("{:?}", HardwareDispatchMode::Auto), "");
         assert_eq!(
             [HardwareDispatchMode::Auto].to_vec().first().copied(),
             Some(HardwareDispatchMode::Auto)
         );
         assert!(!hw_cfg.hw_dispatch_enabled());
-        assert_eq!(
-            hw_cfg.hw_dispatch_mode(),
-            HardwareDispatchMode::ForceDisable
-        );
+        assert_eq!(hw_cfg.hw_dispatch_mode(), HardwareDispatchMode::Auto);
         assert_eq!(hw_cfg.hw_dispatch_timeout_ms(), 50);
         assert!(
             hw_cfg
@@ -1371,6 +1382,17 @@ mod tests {
                 .apply_init_args("--xla_tpu_sparse_core_all_to_all_max_rdma_size_kib=not_u64")
                 .is_err()
         );
+        assert!(!cfg_054.disable_dead_output_elision());
+        assert_eq!(cfg_054.host_gemm_threads_override(), None);
+        assert!(
+            cfg_054
+                .apply_init_args(
+                    "--xla_tpu_disable_dead_output_elision=true --xla_tpu_host_gemm_threads=16"
+                )
+                .is_ok()
+        );
+        assert!(cfg_054.disable_dead_output_elision());
+        assert_eq!(cfg_054.host_gemm_threads_override(), Some("16"));
     }
 
     proptest::proptest! {

@@ -21,6 +21,10 @@
 /// Semantic release version string of `libtpu-c-api` (`"0.0.54"`).
 pub const VERSION: &str = libtpu_core::VERSION;
 
+/// Serializes parallel unit tests that mutate or assert process-global compiler cache keys.
+#[cfg(test)]
+pub(crate) static TEST_GLOBAL_COMPILER_LOCK: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
+
 pub mod extensions;
 /// Legacy TensorFlow TPU C API entrypoints.
 pub mod legacy_tf_api;

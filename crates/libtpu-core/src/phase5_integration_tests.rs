@@ -17,6 +17,7 @@ use crate::distributed::{
     IciSwitchCsrWord, MegaScaleMultiSocketTransport, MegascaleCongestionController,
 };
 use crate::error::LibTpuResult;
+use crate::hal::SimulatedTpuHal;
 use crate::hal::{
     ArchitecturalBitStreamEngine, BAR0_CSR_ICI_PORT_HEALTH_BASE, BAR0_CSR_ICI_ROUTING_TABLE_CTRL,
     BAR0_CSR_SPARSECORE_RUN_CONTROL, BAR0_CSR_SPARSECORE_SPMEM_WINDOW_BASE,
@@ -1283,5 +1284,308 @@ ENTRY %main (a: f32[2,2], b: f32[2,2]) -> f32[2,2] {
     );
     assert_eq!(lex_f64.precision_mode, PrecisionMode::ExactF64);
 
+    Ok(())
+}
+
+/// Phase 4 verification covering `SparseCoreEmbeddingUpdateFusionPass` (probed-row clone elision +
+/// full-table donation), `EmbeddingScatterBoundsError` bounds validation, parallel typed
+/// `eval_gather`/`eval_scatter`, optical `SerDes` PCS/PMA link-training (`OpticalSerdesTrainingTimeout`),
+/// and live `IciLinkHealthFlags` -> BFS reroute + `Stepwatch` stall summary + `MegascaleErrorDigestEvent`.
+#[test]
+fn test_phase4_sparsecore_embedding_fusion_bounds_serdes_and_ici_diagnostics() -> LibTpuResult<()> {
+    // 1. Probed-row `SparseCoreEmbeddingUpdateFusionPass` (`#106`-style scatter -> gather -> column slice)
+    let mlir_probed = br#"
+module @sc_probed_adagrad {
+  func.func @main(%tbl: tensor<4096x8xf32>, %ids: tensor<4x1xi32>, %step: tensor<4x8xf32>) -> tensor<2x4xf32> {
+    %tbl_next = "stablehlo.scatter"(%tbl, %ids, %step) <{
+      indices_are_sorted = false,
+      scatter_dimension_numbers = #stablehlo.scatter<
+        update_window_dims = [1],
+        inserted_window_dims = [0],
+        scatter_dims_to_operand_dims = [0],
+        index_vector_dim = 1
+      >,
+      unique_indices = false
+    }> ({
+    ^bb0(%lhs: tensor<f32>, %rhs: tensor<f32>):
+      %sum = stablehlo.add %lhs, %rhs : tensor<f32>
+      stablehlo.return %sum : tensor<f32>
+    }) : (tensor<4096x8xf32>, tensor<4x1xi32>, tensor<4x8xf32>) -> tensor<4096x8xf32>
+    %probe_ids = stablehlo.slice %ids [0:2, 0:1] : (tensor<4x1xi32>) -> tensor<2x1xi32>
+    %probed = "stablehlo.gather"(%tbl_next, %probe_ids) <{
+      dimension_numbers = #stablehlo.gather<
+        offset_dims = [1],
+        collapsed_slice_dims = [0],
+        start_index_map = [0],
+        index_vector_dim = 1
+      >,
+      indices_are_sorted = false,
+      slice_sizes = array<i64: 1, 8>
+    }> : (tensor<4096x8xf32>, tensor<2x1xi32>) -> tensor<2x8xf32>
+    %out = stablehlo.slice %probed [0:2, 0:4] : (tensor<2x8xf32>) -> tensor<2x4xf32>
+    return %out : tensor<2x4xf32>
+  }
+}
+"#;
+    let prog = CompiledProgram::compile("mlir", mlir_probed, b"")?;
+    let fused_bundle = prog
+        .instruction_bundles
+        .iter()
+        .find(|b| b.opcode == TpuOpCode::SparseCoreEmbeddingUpdateFused);
+    assert!(fused_bundle.is_some());
+    if let Some(fb) = fused_bundle
+        && let Some(ref attr) = fb.attrs.sparsecore_embedding_update
+    {
+        assert!(attr.has_probe_gather);
+        assert_eq!(attr.table_rows, 4096);
+        assert_eq!(attr.feature_width, 8);
+        assert_eq!(attr.probe_col_limit, 4);
+    }
+
+    let cfg = TpuInitConfig {
+        generation: TpuGeneration::V6e,
+        chips_per_host_bounds: ChipCoordinates::new(2, 2, 1),
+        ..TpuInitConfig::default()
+    };
+    let client = crate::pjrt::PjrtCoreClient::from_simulated(&cfg);
+    let loaded = client.compile_and_load("mlir", mlir_probed, b"")?;
+
+    let mut tbl_f32 = vec![1.0_f32; 4096 * 8];
+    for c in 0_u8..8_u8 {
+        let col = usize::from(c);
+        if let Some(slot) = tbl_f32.get_mut(10 * 8 + col) {
+            *slot = 100.0 + f32::from(c);
+        }
+        if let Some(slot) = tbl_f32.get_mut(20 * 8 + col) {
+            *slot = 200.0 + f32::from(c);
+        }
+    }
+    let ids_ok: [i32; 4] = [10, 20, 10, 30];
+    let step_f32 = vec![0.5_f32; 4 * 8];
+
+    let tbl_sh = crate::types::Shape::new(ElementType::F32, vec![4096, 8], None, None)?;
+    let ids_sh = crate::types::Shape::new(ElementType::S32, vec![4, 1], None, None)?;
+    let step_sh = crate::types::Shape::new(ElementType::F32, vec![4, 8], None, None)?;
+    let b_tbl = client.buffer_from_host(DeviceId(0), tbl_sh, bytemuck::cast_slice(&tbl_f32))?;
+    let b_ids =
+        client.buffer_from_host(DeviceId(0), ids_sh.clone(), bytemuck::cast_slice(&ids_ok))?;
+    let b_step = client.buffer_from_host(DeviceId(0), step_sh, bytemuck::cast_slice(&step_f32))?;
+    let outs = loaded.execute_on_device(
+        DeviceId(0),
+        crate::types::MemorySpaceId(0),
+        &[&b_tbl, &b_ids, &b_step],
+    )?;
+    let out_bytes = outs
+        .first()
+        .map(crate::pjrt::PjrtCoreBuffer::to_host_bytes)
+        .transpose()?
+        .unwrap_or_default();
+    let out_vals = ElementType::F32.unpack_to_f64_vec(&out_bytes);
+    // Row 10 received two `+0.5` updates -> `101.0..104.0`; Row 20 received one `+0.5` -> `200.5..203.5`
+    assert_eq!(
+        out_vals,
+        vec![101.0, 102.0, 103.0, 104.0, 200.5, 201.5, 202.5, 203.5]
+    );
+
+    // Out-of-bounds scatter index (`5000 >= 4096`) must return `LibTpuError::EmbeddingScatterBoundsError`
+    let ids_oob: [i32; 4] = [10, 5000, 10, 30];
+    let b_ids_oob = client.buffer_from_host(DeviceId(0), ids_sh, bytemuck::cast_slice(&ids_oob))?;
+    let oob_res = loaded.execute_on_device(
+        DeviceId(0),
+        crate::types::MemorySpaceId(0),
+        &[&b_tbl, &b_ids_oob, &b_step],
+    );
+    assert!(matches!(
+        oob_res,
+        Err(crate::error::LibTpuError::EmbeddingScatterBoundsError(_))
+    ));
+
+    // 2. Optical SerDes PCS/PMA link training (healthy lock vs `OpticalSerdesTrainingTimeout`) & live ICI fault reroute
+    let hal = LinuxDeviceHal::open(
+        KernelDriverMode::Vfio,
+        crate::hal::emulator::VirtualVfioGasketDevice::from_config(&cfg),
+        &cfg,
+    )?;
+    let pcs_locks = hal.verify_optical_serdes_link_training(0, 4, 25)?;
+    assert_eq!(pcs_locks.len(), 4);
+
+    let mut router = DeadlockFreeIciRouter::new(TpuGeneration::V6e, ChipCoordinates::new(2, 2, 1));
+    let healthy_diag =
+        hal.handle_ici_link_fault_and_emit_diagnostics(&mut router, ChipCoordinates::new(0, 0, 0))?;
+    assert_eq!(healthy_diag.newly_faulted_links, 0);
+    assert!(healthy_diag.megascale_error_digest.is_none());
+
+    // Inject PCS link down + credit stall on port 0 -> verify BFS reroute, stall summary, & MegascaleErrorDigestEvent
+    hal.write_bar0_csr(
+        BAR0_CSR_ICI_PORT_HEALTH_BASE,
+        IciLinkHealthFlags::CREDIT_STALL_FAULT.bits(),
+    );
+    hal.write_bar0_csr(BAR0_CSR_ICI_PORT_HEALTH_BASE + 16, 4_096);
+    assert!(matches!(
+        hal.verify_optical_serdes_link_training(0, 2, 10),
+        Err(crate::error::LibTpuError::OpticalSerdesTrainingTimeout(_))
+    ));
+    let fault_diag =
+        hal.handle_ici_link_fault_and_emit_diagnostics(&mut router, ChipCoordinates::new(0, 0, 0))?;
+    assert!(fault_diag.newly_faulted_links >= 1);
+    assert!(fault_diag.megascale_error_digest.is_some());
+    assert!(!fault_diag.stall_summary.core_states.is_empty());
+
+    Ok(())
+}
+
+/// Phase 5 verification covering XLA-TPU VPU `vfma.bf16 -> f32` promotion (`bf16_cast_and_arith`),
+/// zero-allocation `u64` key-index `argsort`, multi-threaded `Threefry2x32` PRNG (`>= 65,536` elems),
+/// `PjrtCoreBuffer` inline `SmallVec<[u8; 64]>` small-tensor storage, and `.lrodata` CSR/FDS compression.
+#[test]
+fn test_phase5_bf16_fma_argsort_parallel_threefry_inline_buffer_and_csr_brotli() -> LibTpuResult<()>
+{
+    // 1. `#18` `bf16_cast_and_arith`: `(v * v + v).astype(f32)` on `v = [1.25, -2.5, 3.75, 0.5]` `bf16` -> `17.8125`
+    let mlir_bf16 = br"
+module @bf16_fma {
+  func.func @main(%v: tensor<4xbf16>) -> tensor<4xf32> {
+    %sq = stablehlo.multiply %v, %v : tensor<4xbf16>
+    %acc = stablehlo.add %sq, %v : tensor<4xbf16>
+    %out = stablehlo.convert %acc : (tensor<4xbf16>) -> tensor<4xf32>
+    return %out : tensor<4xf32>
+  }
+}
+";
+    let cfg = TpuInitConfig::default();
+    let client = crate::pjrt::PjrtCoreClient::from_simulated(&cfg);
+    let loaded = client.compile_and_load("mlir", mlir_bf16, b"")?;
+    let bf16_in: Vec<u8> = [1.25_f32, -2.5_f32, 3.75_f32, 0.5_f32]
+        .into_iter()
+        .flat_map(|x| half::bf16::from_f32(x).to_le_bytes())
+        .collect();
+    let in_sh = crate::types::Shape::new(ElementType::Bf16, vec![4], None, None)?;
+    let b_in = client.buffer_from_host(DeviceId(0), in_sh, &bf16_in)?;
+    assert!(b_in.has_inline_small_bytes());
+    let mut slice_probe = [0_u8; 8];
+    assert_eq!(b_in.read_into_host_slice(&mut slice_probe)?, 8);
+    assert_eq!(&slice_probe, bf16_in.as_slice());
+
+    let outs = loaded.execute_on_device(DeviceId(0), crate::types::MemorySpaceId(0), &[&b_in])?;
+    let out_bytes = outs
+        .first()
+        .map(crate::pjrt::PjrtCoreBuffer::to_host_bytes)
+        .transpose()?
+        .unwrap_or_default();
+    assert_eq!(
+        ElementType::F32.unpack_to_f64_vec(&out_bytes),
+        vec![2.8125, 3.75, 17.8125, 0.75]
+    );
+    b_in.delete()?;
+    assert!(!b_in.has_inline_small_bytes());
+
+    // 2. `#34` `argsort` across `F32`, `Bf16`, `S32`, `U32`, and `F64` with stable tie-breaking
+    let s32_keys: [i32; 4] = [7, -2, 7, 1];
+    let u32_keys: [u32; 4] = [9, 1, 9, 4];
+    let iota_i32: [i32; 4] = [0, 1, 2, 3];
+    let mut sort_attrs = InstructionAttrs {
+        input_shapes: vec![crate::types::Shape::new(
+            ElementType::S32,
+            vec![4],
+            None,
+            None,
+        )?],
+        tuple_index: 1,
+        ..InstructionAttrs::default()
+    };
+    let sorted_signed = SimulatedTpuHal::eval_sort_nd(
+        ElementType::S32,
+        ElementType::S32,
+        &[
+            bytemuck::cast_slice(&s32_keys),
+            bytemuck::cast_slice(&iota_i32),
+        ],
+        &sort_attrs,
+    );
+    assert_eq!(
+        ElementType::S32.unpack_to_i64_vec(&sorted_signed),
+        vec![1, 3, 0, 2]
+    );
+    sort_attrs.input_shapes = vec![crate::types::Shape::new(
+        ElementType::U32,
+        vec![4],
+        None,
+        None,
+    )?];
+    sort_attrs.comparison_direction = String::from("GT");
+    let sorted_unsigned = SimulatedTpuHal::eval_sort_nd(
+        ElementType::S32,
+        ElementType::U32,
+        &[
+            bytemuck::cast_slice(&u32_keys),
+            bytemuck::cast_slice(&iota_i32),
+        ],
+        &sort_attrs,
+    );
+    assert_eq!(
+        ElementType::S32.unpack_to_i64_vec(&sorted_unsigned),
+        vec![0, 2, 3, 1]
+    );
+
+    // 3. `#45`–`#48` Multi-threaded `Threefry2x32` (`65,539` odd elements >= `65,536` threshold)
+    let n_elems = 65_539_usize;
+    let half_lanes = n_elems.div_ceil(2);
+    let mut planar_u32 = vec![0_u32; n_elems];
+    SimulatedTpuHal::eval_threefry2x32_iota_planar_u32(
+        [7, 11],
+        half_lanes,
+        n_elems,
+        &mut planar_u32,
+    );
+    assert_eq!(
+        planar_u32.first().copied(),
+        Some(
+            SimulatedTpuHal::threefry2x32([7, 11], [0, u32::try_from(half_lanes).unwrap_or(0)],)[0]
+        )
+    );
+    let mut unif = vec![0.0_f32; n_elems];
+    SimulatedTpuHal::eval_threefry2x32_uniform_f32(
+        [7, 11],
+        half_lanes,
+        n_elems,
+        9,
+        -1.0,
+        1.0,
+        &mut unif,
+    );
+    assert!(unif.iter().all(|&x| (-1.0..=1.0).contains(&x)));
+    let mut norm = vec![0.0_f32; n_elems];
+    SimulatedTpuHal::eval_threefry2x32_normal_f32([7, 11], half_lanes, n_elems, &mut norm);
+    assert!(norm.iter().all(|x| x.is_finite()));
+    let mut rint = vec![0_i32; n_elems];
+    SimulatedTpuHal::eval_threefry2x32_randint_i32(
+        [7, 11],
+        half_lanes,
+        n_elems,
+        -20,
+        20,
+        &mut rint,
+    );
+    assert!(rint.iter().all(|&x| (-20..20).contains(&x)));
+    let c0_vec: Vec<u32> = (0..32_770).collect();
+    let mut y0_vec = vec![0_u32; 32_770];
+    let mut y1_vec = vec![0_u32; 32_770];
+    SimulatedTpuHal::eval_threefry2x32_lanes_u32(
+        [3, 5],
+        &c0_vec,
+        &c0_vec,
+        &mut y0_vec,
+        &mut y1_vec,
+    );
+    assert_eq!(
+        y0_vec.first().copied(),
+        Some(SimulatedTpuHal::threefry2x32([3, 5], [0, 0])[0])
+    );
+
+    // 4. §8.3 Brotli CSR decompression + interned static CSR catalog + zero-copy FDS prefix slice
+    assert!(crate::hal::embedded_csr_register_map_json().contains("\"V6e\""));
+    assert!(crate::hal::global_csr_register_catalog().len() > 2_000);
+    let base_pool =
+        crate::proto::decode_descriptor_pool(crate::proto::EMBEDDED_FILE_DESCRIPTOR_SET_BYTES)?;
+    assert!(base_pool.files().count() >= 735);
     Ok(())
 }

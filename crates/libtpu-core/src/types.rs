@@ -31,24 +31,29 @@ pub use self::address::{
 };
 pub use self::element::{Bf16Scalar, ElementType, F16Scalar};
 pub use self::enums::{
-    BufferState, CollectiveOpKind, CollectiveReductionOp, CompilationPhase, CoordinationMethodId,
-    CoordinationOpcode, DebugCallbackEventKind, DmaDirection, DmaOpcode, EmbeddingEnginePhase,
-    ExecutableState, FusionKind, FusionRegionId, HostBufferSemantics, HostCommandOpcode,
-    IciRoutingStrategy, MegascaleTransportType, MemoryKind, MemoryLayoutType, MemorySpaceColor,
-    MemorySpaceKind, MxuPrecisionMode, PjrtExtensionType, PjrtValueType, PrecisionMode,
-    ProfilerState, ReductionKind, RoutingStrategy, ScalarAluOpcode, TilingKind, TilingSpec,
+    AccumulationTreeOrder, AttentionMaskKind, BufferState, CollectiveOpKind, CollectiveReductionOp,
+    CompilationPhase, CoordinationMethodId, CoordinationOpcode, DebugCallbackEventKind,
+    DmaDirection, DmaOpcode, EmbeddingEnginePhase, ExecutableState, Fp8FormatKind, FusionKind,
+    FusionRegionId, GqaHeadRatio, HostBufferSemantics, HostCommandOpcode, IciRoutingStrategy,
+    MegascaleTransportType, MemoryKind, MemoryLayoutType, MemorySpaceColor, MemorySpaceKind,
+    MxuPrecisionMode, PjrtExtensionType, PjrtValueType, PrecisionMode, ProfilerState,
+    ReductionKind, RoutingStrategy, ScalarAluOpcode, TilingKind, TilingSpec,
 };
 pub use self::hardware::{
     ChipCoordinates, ClockIslandMask, CoreType, DmaQueueIndex, HibRevisionId, IciPortId,
-    MAX_ICI_VIRTUAL_CHANNELS, MAX_PLL_FREQUENCY_KHZ, MIN_PLL_FREQUENCY_KHZ, PllFrequencyKhz,
-    TileShape, TpuCoreType, TpuCoreTypeEnum, TpuGeneration, TpuVersionEnum, VirtualChannelId,
+    L2CacheBytes, L3CacheBytes, MAX_ICI_VIRTUAL_CHANNELS, MAX_PLL_FREQUENCY_KHZ,
+    MIN_L2_CACHE_BYTES, MIN_L3_CACHE_BYTES, MIN_PLL_FREQUENCY_KHZ, NumaNodeId, PhysicalCoreCount,
+    PllFrequencyKhz, SequencerGraduationPolicy, SerdesLaneRateGbps, TileShape, TpuCoreType,
+    TpuCoreTypeEnum, TpuGeneration, TpuVersionEnum, VfioFlrResetState, VirtualChannelId,
+    WorkerThreadCount,
 };
 pub use self::ids::{
-    AbiVersionNumber, BarrierId, BlockId, BufferId, CallbackId, ChannelId, ChipId, CommunicatorId,
-    CompilerId, ContextId, ContinuationId, CoreId, CoreIndex, DeviceId, DmaRingIndex, EventId,
-    ExecutableId, GlobalChipId, GmrAccumId, GmrIndex, HostId, ImemOffset, IncarnationId, LaunchId,
-    LibTpuReleaseVersion, LocalHardwareId, LogicalSlotId, MatmulAccIndex, MemorySpaceId, MregIndex,
-    OrdinalSeed, OverlayId, PartitionId, PhysicalMregId, PhysicalPregId, PhysicalSregId,
+    AbiVersionNumber, BarrierId, BlockId, BufferDonationPair, BufferId, CallbackId, ChannelId,
+    ChipId, CollectiveBarrierEpoch, CommunicatorId, CompilerId, ContextId, ContinuationId, CoreId,
+    CoreIndex, DeviceId, DmaRingIndex, EventId, ExecutableId, GlobalChipId, GmrAccumId, GmrIndex,
+    HostId, ImemOffset, IncarnationId, LaunchId, LibTpuReleaseVersion, LocalHardwareId,
+    LogicalSlotId, MatmulAccIndex, MemorySpaceId, MregIndex, OrdinalSeed, OutputSlotIndex,
+    OverlayId, ParameterSlotIndex, PartitionId, PhysicalMregId, PhysicalPregId, PhysicalSregId,
     PhysicalVregId, PjrtApiVersion, PredRegIndex, PregId, PregIndex, ProcessIndex, RegionId,
     ReplicaId, RequestId, RunId, SemaphoreId, SflagId, SliceId, SparseCoreId, SregId, SregIndex,
     SsaValueId, StreamId, SyncFlagId, SyncFlagIndex, SyncFlagValue, TaskId, TpuRuntimeAbiFeatureId,

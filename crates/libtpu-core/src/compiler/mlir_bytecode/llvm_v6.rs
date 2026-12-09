@@ -10,7 +10,7 @@ use std::collections::BTreeMap;
 use std::fmt::Write as _;
 
 /// Decoded upstream `builtin` type entry from Section `2` (`kAttrType`).
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 enum RawV6Type {
     /// Signless/signed/unsigned integer (`width`, `signedness`).
     Int(u32, u8),
@@ -173,6 +173,57 @@ fn read_uvarint_list(cur: &mut &[u8]) -> Option<Vec<usize>> {
     Some(out)
 }
 
+/// Decodes a `vhlo` / `stablehlo` custom type payload after `tag`.
+///
+/// # Arguments
+///
+/// * `tag` - `VHLO` type discriminant tag.
+/// * `cur` - Remaining payload slice after `tag`.
+fn decode_vhlo_v6_type(tag: u64, cur: &mut &[u8]) -> RawV6Type {
+    match tag {
+        0 => RawV6Type::Int(1, 0),
+        1 => {
+            let elem = usize::try_from(decode_mlir_prefix_varint(cur).unwrap_or(0)).unwrap_or(0);
+            RawV6Type::Complex(elem)
+        }
+        2 => RawV6Type::Float("bf16"),
+        3 => RawV6Type::Float("f16"),
+        5 => RawV6Type::Float("f64"),
+        6 => RawV6Type::Float("f8E4M3FN"),
+        7 => RawV6Type::Float("f8E5M2"),
+        27 => RawV6Type::Float("f8E4M3FNUZ"),
+        28 => RawV6Type::Float("f8E5M2FNUZ"),
+        29 => RawV6Type::Float("f8E4M3B11FNUZ"),
+        8 => {
+            let ins = read_uvarint_list(cur).unwrap_or_default();
+            let outs = read_uvarint_list(cur).unwrap_or_default();
+            RawV6Type::Func(ins, outs)
+        }
+        9 => RawV6Type::Index,
+        10 => RawV6Type::Int(4, 1),
+        11 => RawV6Type::Int(8, 1),
+        12 => RawV6Type::Int(16, 1),
+        13 => RawV6Type::Int(32, 0),
+        14 => RawV6Type::Int(64, 0),
+        15 => RawV6Type::Int(4, 2),
+        16 => RawV6Type::Int(8, 2),
+        17 => RawV6Type::Int(16, 2),
+        18 => RawV6Type::Int(32, 2),
+        19 => RawV6Type::Int(64, 2),
+        20 | 21 => {
+            if tag == 21 {
+                let _ = decode_mlir_prefix_varint(cur);
+            }
+            let dims = read_svarint_list(cur).unwrap_or_default();
+            let elem = usize::try_from(decode_mlir_prefix_varint(cur).unwrap_or(0)).unwrap_or(0);
+            RawV6Type::Tensor(dims, elem)
+        }
+        22 => RawV6Type::Token,
+        23 => RawV6Type::Tuple(read_uvarint_list(cur).unwrap_or_default()),
+        _ => RawV6Type::Float("f32"),
+    }
+}
+
 /// Decodes a single `builtin` or `vhlo` custom type slice from Section `2`.
 ///
 /// # Arguments
@@ -185,49 +236,7 @@ fn decode_v6_type(dialect: &str, slice: &[u8]) -> RawV6Type {
         return RawV6Type::Float("f32");
     };
     if dialect == "vhlo" || dialect == "stablehlo" {
-        return match tag {
-            0 => RawV6Type::Int(1, 0),
-            1 => {
-                let elem =
-                    usize::try_from(decode_mlir_prefix_varint(&mut cur).unwrap_or(0)).unwrap_or(0);
-                RawV6Type::Complex(elem)
-            }
-            2 => RawV6Type::Float("bf16"),
-            3 => RawV6Type::Float("f16"),
-            5 => RawV6Type::Float("f64"),
-            6 => RawV6Type::Float("f8E5M2"),
-            7 => RawV6Type::Float("f8E4M3FN"),
-            28 => RawV6Type::Float("f8E4M3FNUZ"),
-            29 => RawV6Type::Float("f8E5M2FNUZ"),
-            8 => {
-                let ins = read_uvarint_list(&mut cur).unwrap_or_default();
-                let outs = read_uvarint_list(&mut cur).unwrap_or_default();
-                RawV6Type::Func(ins, outs)
-            }
-            9 => RawV6Type::Index,
-            10 => RawV6Type::Int(4, 1),
-            11 => RawV6Type::Int(8, 1),
-            12 => RawV6Type::Int(16, 1),
-            13 => RawV6Type::Int(32, 0),
-            14 => RawV6Type::Int(64, 0),
-            15 => RawV6Type::Int(4, 2),
-            16 => RawV6Type::Int(8, 2),
-            17 => RawV6Type::Int(16, 2),
-            18 => RawV6Type::Int(32, 2),
-            19 => RawV6Type::Int(64, 2),
-            20 | 21 => {
-                if tag == 21 {
-                    let _ = decode_mlir_prefix_varint(&mut cur);
-                }
-                let dims = read_svarint_list(&mut cur).unwrap_or_default();
-                let elem =
-                    usize::try_from(decode_mlir_prefix_varint(&mut cur).unwrap_or(0)).unwrap_or(0);
-                RawV6Type::Tensor(dims, elem)
-            }
-            22 => RawV6Type::Token,
-            23 => RawV6Type::Tuple(read_uvarint_list(&mut cur).unwrap_or_default()),
-            _ => RawV6Type::Float("f32"),
-        };
+        return decode_vhlo_v6_type(tag, &mut cur);
     }
     match tag {
         0 => {
@@ -270,12 +279,44 @@ fn decode_v6_type(dialect: &str, slice: &[u8]) -> RawV6Type {
             RawV6Type::Tensor(dims, elem)
         }
         15 => RawV6Type::Tuple(read_uvarint_list(&mut cur).unwrap_or_default()),
-        19 => {
+        19 | 20 => {
+            if tag == 20 {
+                let _scalable = decode_mlir_prefix_varint(&mut cur);
+            }
             let dims = read_svarint_list(&mut cur).unwrap_or_default();
             let elem =
                 usize::try_from(decode_mlir_prefix_varint(&mut cur).unwrap_or(0)).unwrap_or(0);
             RawV6Type::Tensor(dims, elem)
         }
+        22 => RawV6Type::Float("f8E5M2"),
+        23 | 24 => RawV6Type::Float("f8E4M3FN"),
+        25 => RawV6Type::Float("f8E5M2FNUZ"),
+        26 => RawV6Type::Float("f8E4M3FNUZ"),
+        27 => RawV6Type::Float("f8E4M3B11FNUZ"),
+        _ => RawV6Type::Float("f32"),
+    }
+}
+
+/// Decodes a non-custom (`hasCustomEncoding == 0`) assembly-printed MLIR type slice from Section `2`
+/// (such as `builtin` `"f8E4M3FN\0"`, `"f8E5M2\0"`, `"f8E4M3FNUZ\0"`, `"f8E5M2FNUZ\0"`, or `"f8E4M3B11FNUZ\0"`).
+///
+/// # Arguments
+///
+/// * `slice` - Raw NUL-terminated assembly text bytes for one type entry.
+fn decode_v6_asm_type_fallback(slice: &[u8]) -> RawV6Type {
+    let trimmed = std::str::from_utf8(slice)
+        .unwrap_or("")
+        .trim_end_matches('\0')
+        .trim();
+    match trimmed {
+        "f8E5M2" => RawV6Type::Float("f8E5M2"),
+        "f8E4M3FN" => RawV6Type::Float("f8E4M3FN"),
+        "f8E5M2FNUZ" => RawV6Type::Float("f8E5M2FNUZ"),
+        "f8E4M3FNUZ" => RawV6Type::Float("f8E4M3FNUZ"),
+        "f8E4M3B11FNUZ" => RawV6Type::Float("f8E4M3B11FNUZ"),
+        "bf16" => RawV6Type::Float("bf16"),
+        "f16" => RawV6Type::Float("f16"),
+        "f64" => RawV6Type::Float("f64"),
         _ => RawV6Type::Float("f32"),
     }
 }
@@ -794,6 +835,35 @@ impl V6Tables {
             }
         }
         None
+    }
+
+    /// Appends `tf.aliasing_output` and `jax.buffer_donor` attributes from `attrs[d_idx]` into `out_parts`.
+    ///
+    /// # Arguments
+    ///
+    /// * `d_idx` - Dictionary attribute index in `self.attrs`.
+    /// * `out_parts` - Destination list of formatted argument attribute fragments.
+    fn append_arg_donation_attrs(&self, d_idx: usize, out_parts: &mut Vec<String>) {
+        let Some(RawV6Attr::Dict(pairs)) = self.attrs.get(d_idx) else {
+            return;
+        };
+        for &(k_i, v_i) in pairs {
+            let Some(RawV6Attr::Str(ks)) = self.attrs.get(k_i) else {
+                continue;
+            };
+            if ks == "tf.aliasing_output"
+                && let Some(alias_idx) = self.attr_as_i64(v_i)
+            {
+                out_parts.push(format!("tf.aliasing_output = {alias_idx} : i32"));
+            } else if ks == "jax.buffer_donor"
+                && matches!(
+                    self.attrs.get(v_i),
+                    Some(RawV6Attr::Int(v)) if *v != 0
+                )
+            {
+                out_parts.push(String::from("jax.buffer_donor = true"));
+            }
+        }
     }
 
     /// Formats `types[idx]` into canonical MLIR type syntax (e.g., `"tensor<2x3xf32>"`).
@@ -3278,11 +3348,15 @@ fn parse_mlir_bytecode_container(
         .collect();
     let attrs = resolved_attrs;
     let mut types = Vec::with_capacity(n_ty);
-    for &(did, sz, _is_cust) in items.get(n_attr..)? {
+    for &(did, sz, is_cust) in items.get(n_attr..)? {
         let slice = s2.get(off..off.saturating_add(sz))?;
         off = off.saturating_add(sz);
-        let dname = raw_dialects.get(did).map_or("builtin", String::as_str);
-        types.push(decode_v6_type(dname, slice));
+        if is_cust {
+            let dname = raw_dialects.get(did).map_or("builtin", String::as_str);
+            types.push(decode_v6_type(dname, slice));
+        } else {
+            types.push(decode_v6_asm_type_fallback(slice));
+        }
     }
 
     // 4. Section 8: Properties
@@ -3586,25 +3660,38 @@ fn render_v6_module_text(tables: &V6Tables, root_op: &V6OpNode) -> String {
                 }
                 None
             };
-            let arg_dict_slice = fp.first().copied().and_then(decode_opt_array);
+            let arg_dict_slice = fp.first().copied().and_then(decode_opt_array).or_else(|| {
+                fn_op
+                    .dict_attr_idx
+                    .and_then(|di| tables.dict_get(di, "arg_attrs"))
+                    .and_then(|ai| match tables.attrs.get(ai) {
+                        Some(RawV6Attr::Array(arr)) => Some(arr.as_slice()),
+                        _ => None,
+                    })
+            });
             let res_prop_slot = if name_slot >= 4 { 3 } else { 2 };
             let res_dict_slice = fp.get(res_prop_slot).copied().and_then(decode_opt_array);
             let mut ssa_names = Vec::with_capacity(in_tys.len() + 16);
             let mut arg_decls = Vec::with_capacity(in_tys.len());
             for (idx, &ti) in in_tys.iter().enumerate() {
                 let anm = format!("%arg{idx}");
-                let sh_suffix = if let Some(sh) = arg_dict_slice
-                    .and_then(|arr| arr.get(idx).copied())
-                    .and_then(extract_sharding_from_dict)
-                    && (in_tys.len() >= 2
-                        || sh.contains("replicated")
-                        || sh.contains("last_tile_dim"))
-                {
-                    format!(" {{mhlo.sharding = \"{sh}\"}}")
-                } else {
+                let mut arg_attr_parts: Vec<String> = Vec::new();
+                if let Some(d_idx) = arg_dict_slice.and_then(|arr| arr.get(idx).copied()) {
+                    if let Some(sh) = extract_sharding_from_dict(d_idx)
+                        && (in_tys.len() >= 2
+                            || sh.contains("replicated")
+                            || sh.contains("last_tile_dim"))
+                    {
+                        arg_attr_parts.push(format!("mhlo.sharding = \"{sh}\""));
+                    }
+                    tables.append_arg_donation_attrs(d_idx, &mut arg_attr_parts);
+                }
+                let attr_suffix = if arg_attr_parts.is_empty() {
                     String::new()
+                } else {
+                    format!(" {{{}}}", arg_attr_parts.join(", "))
                 };
-                arg_decls.push(format!("{anm}: {}{sh_suffix}", tables.fmt_type(ti, 0)));
+                arg_decls.push(format!("{anm}: {}{attr_suffix}", tables.fmt_type(ti, 0)));
                 ssa_names.push(anm);
             }
             let mut ret_strs = Vec::with_capacity(out_tys.len());
@@ -7060,12 +7147,18 @@ module @mesh_axes_and_bcast {
         assert!(out_mc.contains("%mc_out0_0 = stablehlo.custom_call @SPMDShardToFullShape"));
         assert!(out_mc.contains("%mc_out0_1 = stablehlo.custom_call @SPMDShardToFullShape"));
 
-        // 6. FP8 VHLO type tags (`6`, `7`, `28`, `29`), `stablehlo.composite`, `DotDims` (< 5 props), and `extract_collective_replica_groups_attr` edges
-        for fp8_tag in [6_u64, 7, 28, 29] {
-            assert!(matches!(
+        // 6. FP8 VHLO type tags (`6`, `7`, `27`, `28`, `29`), `stablehlo.composite`, `DotDims` (< 5 props), and `extract_collective_replica_groups_attr` edges
+        for (fp8_tag, expected_fp8) in [
+            (6_u64, "f8E4M3FN"),
+            (7_u64, "f8E5M2"),
+            (27_u64, "f8E4M3FNUZ"),
+            (28_u64, "f8E5M2FNUZ"),
+            (29_u64, "f8E4M3B11FNUZ"),
+        ] {
+            assert_eq!(
                 decode_v6_type("vhlo", &uv(fp8_tag)),
-                RawV6Type::Float(_)
-            ));
+                RawV6Type::Float(expected_fp8)
+            );
         }
         let edge_rg_tables = V6Tables {
             attrs: vec![
@@ -7230,5 +7323,103 @@ module @mesh_axes_and_bcast {
         assert!(comp_out.contains("func.call @other(%arg0)"));
         assert!(comp_out.contains("func.call @helper(%arg0)"));
         assert!(comp_out.contains("lhs_batching_dimensions = [0]"));
+
+        let don_tables = V6Tables {
+            attrs: vec![
+                RawV6Attr::Str(String::from("tf.aliasing_output")),
+                RawV6Attr::Int(0),
+                RawV6Attr::Str(String::from("jax.buffer_donor")),
+                RawV6Attr::Int(-1),
+                RawV6Attr::Int(0),
+                RawV6Attr::Dict(vec![(0, 1), (2, 3), (2, 4), (1, 1)]),
+                RawV6Attr::Array(vec![5]),
+                RawV6Attr::Str(String::from("arg_attrs")),
+                RawV6Attr::Dict(vec![(7, 6)]),
+                RawV6Attr::Dict(vec![(7, 0)]),
+                RawV6Attr::TypeRef(1),
+                RawV6Attr::Str(String::from("main")),
+            ],
+            types: vec![
+                RawV6Type::Tensor(vec![4], 2),
+                RawV6Type::Func(vec![0], vec![0]),
+                RawV6Type::Float("f32"),
+            ],
+            props: vec![vec![0, 10, 0, 11]],
+        };
+        let mut parts = Vec::new();
+        don_tables.append_arg_donation_attrs(0, &mut parts);
+        assert_eq!(parts, [] as [String; 0]);
+        don_tables.append_arg_donation_attrs(5, &mut parts);
+        assert_eq!(
+            parts,
+            vec![
+                String::from("tf.aliasing_output = 0 : i32"),
+                String::from("jax.buffer_donor = true"),
+            ]
+        );
+        let root_with_dict_arg_attrs = V6OpNode {
+            name: String::from("builtin.module"),
+            dict_attr_idx: None,
+            prop_idx: None,
+            result_types: Vec::new(),
+            operands: Vec::new(),
+            regions: vec![V6Region {
+                is_isolated: true,
+                arg_types: Vec::new(),
+                ops: vec![
+                    V6OpNode {
+                        name: String::from("func.func"),
+                        dict_attr_idx: Some(8),
+                        prop_idx: Some(0),
+                        result_types: Vec::new(),
+                        operands: Vec::new(),
+                        regions: Vec::new(),
+                    },
+                    V6OpNode {
+                        name: String::from("func.func"),
+                        dict_attr_idx: Some(9),
+                        prop_idx: Some(0),
+                        result_types: Vec::new(),
+                        operands: Vec::new(),
+                        regions: Vec::new(),
+                    },
+                ],
+            }],
+        };
+        let rendered_don = render_v6_module_text(&don_tables, &root_with_dict_arg_attrs);
+        assert!(rendered_don.contains("tf.aliasing_output = 0 : i32"));
+        assert!(rendered_don.contains("jax.buffer_donor = true"));
+
+        for (asm_bytes, expected) in [
+            (&b"f8E5M2\0"[..], "f8E5M2"),
+            (&b"f8E4M3FN\0"[..], "f8E4M3FN"),
+            (&b"f8E5M2FNUZ\0"[..], "f8E5M2FNUZ"),
+            (&b"f8E4M3FNUZ\0"[..], "f8E4M3FNUZ"),
+            (&b"f8E4M3B11FNUZ\0"[..], "f8E4M3B11FNUZ"),
+            (&b"bf16\0"[..], "bf16"),
+            (&b"f16\0"[..], "f16"),
+            (&b"f64\0"[..], "f64"),
+            (&b"f32\0"[..], "f32"),
+            (&[0xFF_u8][..], "f32"),
+        ] {
+            assert_eq!(
+                decode_v6_asm_type_fallback(asm_bytes),
+                RawV6Type::Float(expected)
+            );
+        }
+        for (btag, expected) in [
+            (21_u64, "f32"),
+            (22_u64, "f8E5M2"),
+            (23_u64, "f8E4M3FN"),
+            (24_u64, "f8E4M3FN"),
+            (25_u64, "f8E5M2FNUZ"),
+            (26_u64, "f8E4M3FNUZ"),
+            (27_u64, "f8E4M3B11FNUZ"),
+        ] {
+            assert_eq!(
+                decode_v6_type("builtin", &uv(btag)),
+                RawV6Type::Float(expected)
+            );
+        }
     }
 }

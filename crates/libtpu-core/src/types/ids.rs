@@ -236,6 +236,87 @@ pub struct TraceMeContextId(pub i64);
 #[display("{_0}")]
 pub struct AbiVersionNumber(pub u64);
 
+/// Zero-based entry computation parameter slot index (`ParameterSlotIndex`).
+#[repr(transparent)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Display, From, Into, Add, Sub,
+)]
+#[display("param_{_0}")]
+pub struct ParameterSlotIndex(pub u32);
+
+impl ParameterSlotIndex {
+    /// Returns the parameter slot index widened to `usize`.
+    #[must_use]
+    pub const fn as_usize(self) -> usize {
+        self.0 as usize
+    }
+}
+
+/// Zero-based entry computation output result slot index (`OutputSlotIndex`).
+#[repr(transparent)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Display, From, Into, Add, Sub,
+)]
+#[display("out_{_0}")]
+pub struct OutputSlotIndex(pub u32);
+
+impl OutputSlotIndex {
+    /// Returns the output slot index widened to `usize`.
+    #[must_use]
+    pub const fn as_usize(self) -> usize {
+        self.0 as usize
+    }
+}
+
+/// Parameter-to-output zero-copy HBM buffer donation descriptor (`BufferDonationPair`) parsed from
+/// `StableHLO` `tf.aliasing_output` / `jax.buffer_donor` or XLA `HloInputOutputAliasConfigProto`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Display)]
+#[display("{param} -> {output} (must_alias={must_alias})")]
+pub struct BufferDonationPair {
+    /// Donated entry parameter slot index.
+    pub param: ParameterSlotIndex,
+    /// Aliased output result slot index receiving the donated storage in place.
+    pub output: OutputSlotIndex,
+    /// Whether the alias is mandatory (`kMustAlias`) vs. opportunistic (`kMayAlias`).
+    pub must_alias: bool,
+}
+
+impl BufferDonationPair {
+    /// Constructs a new [`BufferDonationPair`] linking `param` to `output`.
+    ///
+    /// # Arguments
+    ///
+    /// * `param` - Donated input [`ParameterSlotIndex`].
+    /// * `output` - Target [`OutputSlotIndex`].
+    /// * `must_alias` - `true` for mandatory XLA `MUST_ALIAS`, `false` for `MAY_ALIAS`.
+    #[must_use]
+    pub const fn new(param: ParameterSlotIndex, output: OutputSlotIndex, must_alias: bool) -> Self {
+        Self {
+            param,
+            output,
+            must_alias,
+        }
+    }
+}
+
+/// Monotonically advancing sense-reversing barrier epoch for lock-free SPMD device teams (`CollectiveBarrierEpoch`).
+#[repr(transparent)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Display, From, Into, Add, Sub,
+)]
+#[display("epoch_{_0}")]
+pub struct CollectiveBarrierEpoch(pub u64);
+
+impl CollectiveBarrierEpoch {
+    /// Advances to the next barrier epoch (`self.0.wrapping_add(1)`).
+    #[must_use]
+    pub const fn next_wrapping(self) -> Self {
+        Self(self.0.wrapping_add(1))
+    }
+}
+
+impl_checked_id_arith!(ParameterSlotIndex, OutputSlotIndex, CollectiveBarrierEpoch);
+
 /// Unique identifier for a device buffer allocation (`BufferId`).
 #[repr(transparent)]
 #[derive(
@@ -1207,5 +1288,71 @@ mod tests {
             ),
             ""
         );
+
+        let p_idx = ParameterSlotIndex::from(2_u32);
+        let o_idx = OutputSlotIndex::from(1_u32);
+        assert_eq!(p_idx.as_usize(), 2);
+        assert_eq!(o_idx.as_usize(), 1);
+        assert_eq!(u32::from(p_idx), 2);
+        assert_eq!(u32::from(o_idx), 1);
+        assert_eq!(
+            p_idx.checked_add(ParameterSlotIndex(1)),
+            Ok(ParameterSlotIndex(3))
+        );
+        assert!(
+            ParameterSlotIndex(u32::MAX)
+                .checked_add(ParameterSlotIndex(1))
+                .is_err()
+        );
+        assert_eq!(
+            p_idx.checked_sub(ParameterSlotIndex(1)),
+            Ok(ParameterSlotIndex(1))
+        );
+        assert!(
+            ParameterSlotIndex(0)
+                .checked_sub(ParameterSlotIndex(1))
+                .is_err()
+        );
+        assert_eq!(
+            o_idx.checked_add(OutputSlotIndex(2)),
+            Ok(OutputSlotIndex(3))
+        );
+        assert!(
+            OutputSlotIndex(u32::MAX)
+                .checked_add(OutputSlotIndex(1))
+                .is_err()
+        );
+        assert_eq!(
+            o_idx.checked_sub(OutputSlotIndex(1)),
+            Ok(OutputSlotIndex(0))
+        );
+        assert!(OutputSlotIndex(0).checked_sub(OutputSlotIndex(1)).is_err());
+
+        let pair = BufferDonationPair::new(p_idx, o_idx, true);
+        assert!(pair.must_alias);
+        assert_eq!(pair.to_string(), "param_2 -> out_1 (must_alias=true)");
+        assert_ne!(format!("{pair:?}"), "");
+
+        let epoch = CollectiveBarrierEpoch::from(9_u64);
+        assert_eq!(u64::from(epoch.next_wrapping()), 10);
+        assert_eq!(
+            epoch.checked_add(CollectiveBarrierEpoch(1)),
+            Ok(CollectiveBarrierEpoch(10))
+        );
+        assert!(
+            CollectiveBarrierEpoch(u64::MAX)
+                .checked_add(CollectiveBarrierEpoch(1))
+                .is_err()
+        );
+        assert_eq!(
+            epoch.checked_sub(CollectiveBarrierEpoch(4)),
+            Ok(CollectiveBarrierEpoch(5))
+        );
+        assert!(
+            CollectiveBarrierEpoch(0)
+                .checked_sub(CollectiveBarrierEpoch(1))
+                .is_err()
+        );
+        assert_eq!(epoch.to_string(), "epoch_9");
     }
 }

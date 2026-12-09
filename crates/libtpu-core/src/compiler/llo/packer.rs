@@ -259,10 +259,21 @@ impl LloVliwBundlePacker {
             | LloFunctionalUnit::MatrixMxu1
             | LloFunctionalUnit::MatrixMxu2
             | LloFunctionalUnit::MatrixMxu3 => {
+                let mxu_prec: u8 = match op.element_type {
+                    crate::types::ElementType::F8E4M3Fn
+                    | crate::types::ElementType::F8E4M3Fnuz
+                    | crate::types::ElementType::F8E4M3B11Fnuz => 3,
+                    crate::types::ElementType::F8E5M2 | crate::types::ElementType::F8E5M2Fnuz => 4,
+                    crate::types::ElementType::S8
+                    | crate::types::ElementType::U8
+                    | crate::types::ElementType::S4
+                    | crate::types::ElementType::U4 => 2,
+                    _ => 1,
+                };
                 if (bundle.bundle_flags & 0x0004) == 0 {
                     bundle.matrix_slots[0] = MatrixMxuSlot {
                         opcode: tpu_byte,
-                        precision_mode: 1,
+                        precision_mode: mxu_prec,
                         flags: 1,
                         acc_vreg: dst as u16,
                         lhs_vreg: src0 as u16,
@@ -274,7 +285,7 @@ impl LloVliwBundlePacker {
                 } else if dual_slots && ((bundle.bundle_flags & (1 << 7)) == 0) {
                     bundle.matrix_slots[1] = MatrixMxuSlot {
                         opcode: tpu_byte,
-                        precision_mode: 1,
+                        precision_mode: mxu_prec,
                         flags: 1,
                         acc_vreg: (dst.max(1)) as u16,
                         lhs_vreg: src0 as u16,

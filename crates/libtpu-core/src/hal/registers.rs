@@ -173,10 +173,24 @@ impl CsrBitfieldSpec {
     }
 }
 
-/// Embedded raw JSON string of `docs/reverse_engineering/csr_register_map.json` containing
-/// the full 8-generation `DeepSea` hardware CSR catalog extracted from `*_pf_csrs.br`.
-pub const EMBEDDED_CSR_REGISTER_MAP_JSON: &str =
-    include_str!("../../../../docs/reverse_engineering/csr_register_map.json");
+/// Brotli-compressed representation of `docs/reverse_engineering/csr_register_map.json` (`~35 KiB`
+/// vs. `2.6 MiB` raw JSON) containing the full 8-generation `DeepSea` hardware CSR catalog.
+pub const EMBEDDED_CSR_REGISTER_MAP_BROTLI: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/csr_register_map.json.br"));
+
+/// Lazily decompressed JSON text of [`EMBEDDED_CSR_REGISTER_MAP_BROTLI`].
+static DECOMPRESSED_CSR_REGISTER_MAP_JSON: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+
+/// Decompresses and returns the full `csr_register_map.json` document from [`EMBEDDED_CSR_REGISTER_MAP_BROTLI`].
+#[must_use]
+pub fn embedded_csr_register_map_json() -> &'static str {
+    DECOMPRESSED_CSR_REGISTER_MAP_JSON.get_or_init(|| {
+        let mut out = Vec::new();
+        let mut dec = brotli::Decompressor::new(EMBEDDED_CSR_REGISTER_MAP_BROTLI, 4096);
+        let _ = std::io::Read::read_to_end(&mut dec, &mut out);
+        String::from_utf8(out).unwrap_or_default()
+    })
+}
 
 /// Parsed entry from the global `csr_register_map.json` catalog (`CsrCatalogEntry`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -213,71 +227,13 @@ impl CsrCatalogEntry {
     }
 }
 
-/// Global lazy-initialized catalog of all CSR registers parsed from [`EMBEDDED_CSR_REGISTER_MAP_JSON`].
-static GLOBAL_CSR_CATALOG: std::sync::OnceLock<Vec<CsrCatalogEntry>> = std::sync::OnceLock::new();
+include!(concat!(env!("OUT_DIR"), "/generated_csr_catalog.rs"));
 
-/// Parses [`EMBEDDED_CSR_REGISTER_MAP_JSON`] into a flat slice of [`CsrCatalogEntry`] records
-/// covering all 8 Cloud TPU generations (`V2`, `V3`, `V4`, `V4Lite`, `V5e`, `V5p`, `V6e`, `V7x`).
+/// Returns the pre-compiled static slice of [`CsrCatalogEntry`] records with interned register
+/// names covering all 8 Cloud TPU generations (`V2`, `V3`, `V4`, `V4Lite`, `V5e`, `V5p`, `V6e`, `V7x`).
 #[must_use]
-pub fn global_csr_register_catalog() -> &'static [CsrCatalogEntry] {
-    GLOBAL_CSR_CATALOG.get_or_init(|| {
-        let mut entries = Vec::with_capacity(2700);
-        let mut current_gen = TpuGeneration::V4;
-        let mut pending_name: &'static str = "";
-        let mut pending_bar: u8 = 2;
-        let mut pending_offset: u64 = 0;
-        let mut pending_width: u32 = 64;
-        let mut pending_reset: u64 = 0;
-        for raw_line in EMBEDDED_CSR_REGISTER_MAP_JSON.lines() {
-            let trimmed = raw_line.trim();
-            if trimmed.starts_with("\"V2\":") {
-                current_gen = TpuGeneration::V2;
-            } else if trimmed.starts_with("\"V3\":") {
-                current_gen = TpuGeneration::V3;
-            } else if trimmed.starts_with("\"V4\":") {
-                current_gen = TpuGeneration::V4;
-            } else if trimmed.starts_with("\"V4Lite\":") {
-                current_gen = TpuGeneration::V4Lite;
-            } else if trimmed.starts_with("\"V5e\":") {
-                current_gen = TpuGeneration::V5e;
-            } else if trimmed.starts_with("\"V5p\":") {
-                current_gen = TpuGeneration::V5p;
-            } else if trimmed.starts_with("\"V6e\":") {
-                current_gen = TpuGeneration::V6e;
-            } else if trimmed.starts_with("\"V7x\":") {
-                current_gen = TpuGeneration::V7x;
-            } else if let Some(rest) = trimmed.strip_prefix("\"name\": \"") {
-                pending_name = rest.trim_end_matches("\",");
-            } else if let Some(rest) = trimmed.strip_prefix("\"bar\": ") {
-                let num_str = rest.trim_end_matches(',');
-                pending_bar = num_str.parse::<u8>().unwrap_or(2);
-            } else if let Some(rest) = trimmed.strip_prefix("\"offset\": \"") {
-                let val = rest.trim_end_matches("\",");
-                let hex = val.strip_prefix("0x").unwrap_or(val);
-                pending_offset = u64::from_str_radix(hex, 16).unwrap_or(0);
-            } else if let Some(rest) = trimmed.strip_prefix("\"width_bits\": ") {
-                let num_str = rest.trim_end_matches(',');
-                pending_width = num_str.parse::<u32>().unwrap_or(64);
-            } else if let Some(rest) = trimmed.strip_prefix("\"reset_value\": \"") {
-                let val = rest.trim_end_matches("\",");
-                let hex = val.strip_prefix("0x").unwrap_or(val);
-                pending_reset = u64::from_str_radix(hex, 16).unwrap_or(0);
-            } else if let Some(rest) = trimmed.strip_prefix("\"access\": \"") {
-                let val = rest.trim_end_matches(',').trim_end_matches('"');
-                let access = CsrAccessPermission::from_str_code(val);
-                entries.push(CsrCatalogEntry {
-                    generation: current_gen,
-                    full_path: pending_name,
-                    bar_index: pending_bar,
-                    byte_offset: pending_offset,
-                    width_bits: pending_width,
-                    reset_value: pending_reset,
-                    access,
-                });
-            }
-        }
-        entries
-    })
+pub const fn global_csr_register_catalog() -> &'static [CsrCatalogEntry] {
+    GENERATED_CSR_CATALOG
 }
 
 /// Complete `asic_sw.tools.RegisterTranslatorData` register node descriptor (`CsrRegisterDescriptor`).
@@ -866,11 +822,68 @@ impl ChipRegisterMap {
         tc0_base.wrapping_add(0x0010_0058)
     }
 
-    /// Returns the BAR0 MMIO byte offset of `TensorCore` 1 `tcs_core_state.PROGRAM_LOCATION` (`tc_1.tcs_core_state.PROGRAM_LOCATION`).
+    /// Returns the `BAR0` MMIO byte offset of `TensorCore` 1 `tcs_core_state.PROGRAM_LOCATION` (`tc_1.tcs_core_state.PROGRAM_LOCATION`).
     #[must_use]
     pub const fn tc1_program_location_csr(&self) -> u64 {
         let tc0_base = self.tc0_run_status_csr & !0xFFF_u64;
         tc0_base.wrapping_add(0x0010_00A0)
+    }
+
+    /// Returns per-core `VMEM` scratchpad byte capacity (`16 MiB` on `v2`..`v5p`, `32 MiB` on `v6e`, `64 MiB` on `v7x`).
+    #[must_use]
+    pub const fn vmem_capacity_bytes(&self) -> u64 {
+        match self.generation {
+            TpuGeneration::V6e => 32 * 1024 * 1024,
+            TpuGeneration::V7x => 64 * 1024 * 1024,
+            TpuGeneration::V2
+            | TpuGeneration::V3
+            | TpuGeneration::V4
+            | TpuGeneration::V4Lite
+            | TpuGeneration::V5e
+            | TpuGeneration::V5p => 16 * 1024 * 1024,
+        }
+    }
+
+    /// Returns the native systolic `MXU` tile dimension (`128` on `v2`..`v5p`, `256` on `v6e`/`v7x`).
+    #[must_use]
+    pub const fn mxu_systolic_width(&self) -> u16 {
+        match self.generation {
+            TpuGeneration::V6e | TpuGeneration::V7x => 256,
+            TpuGeneration::V2
+            | TpuGeneration::V3
+            | TpuGeneration::V4
+            | TpuGeneration::V4Lite
+            | TpuGeneration::V5e
+            | TpuGeneration::V5p => 128,
+        }
+    }
+
+    /// Returns `true` when the `MXU` supports native 8-bit `F8E4M3FN` / `F8E5M2` systolic contractions (`v5e`..`v7x`).
+    #[must_use]
+    pub const fn supports_fp8_systolic(&self) -> bool {
+        matches!(
+            self.generation,
+            TpuGeneration::V5e | TpuGeneration::V5p | TpuGeneration::V6e | TpuGeneration::V7x
+        )
+    }
+
+    /// Returns `true` when the `MXU` supports native 4-bit `E2M1FN` + `E8M0FNU` microscaling (`v7x` `Ironwood`).
+    #[must_use]
+    pub const fn supports_fp4_microscaling(&self) -> bool {
+        matches!(self.generation, TpuGeneration::V7x)
+    }
+
+    /// Returns the canonical Linux kernel driver mode (`Gasket` on `v2`..`v4lite`, `Vfio` on `v5e`..`v7x`).
+    #[must_use]
+    pub const fn expected_driver_mode(&self) -> super::KernelDriverMode {
+        match self.generation {
+            TpuGeneration::V2 | TpuGeneration::V3 | TpuGeneration::V4 | TpuGeneration::V4Lite => {
+                super::KernelDriverMode::Gasket
+            }
+            TpuGeneration::V5e | TpuGeneration::V5p | TpuGeneration::V6e | TpuGeneration::V7x => {
+                super::KernelDriverMode::Vfio
+            }
+        }
     }
 
     /// Returns the `TensorCore` 0 and 1 [`CsrRegisterDescriptor`] list for this chip generation.
@@ -1896,12 +1909,61 @@ const _: () = assert!(size_of::<HbmDmaRingDescriptor>() == 32);
 /// Type alias matching the architectural DMA ring descriptor name (`DmaRingDescriptor`).
 pub type DmaRingDescriptor = HbmDmaRingDescriptor;
 
+bitflags::bitflags! {
+    /// Physical Inter-Chip Interconnect (`ICI`) optical SerDes PCS/PMA training status flags (`OpticalPcsLockFlags`).
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+    pub struct OpticalPcsLockFlags: u64 {
+        /// Optical transceiver Rx Loss-of-Signal cleared (`SIGNAL_DETECT`, bit 0).
+        const SIGNAL_DETECT = 1 << 0;
+        /// Clock-and-Data Recovery PLL locked (`CDR_LOCKED`, bit 1).
+        const CDR_LOCKED = 1 << 1;
+        /// 64B/66B or PAM4 Physical Coding Sublayer block alignment locked (`PCS_ALIGNED`, bit 2).
+        const PCS_ALIGNED = 1 << 2;
+        /// Multi-lane skew compensation aligned (`LANE_DESKEWED`, bit 3).
+        const LANE_DESKEWED = 1 << 3;
+        /// Reed-Solomon Forward Error Correction codeword sync locked (`FEC_LOCKED`, bit 4).
+        const FEC_LOCKED = 1 << 4;
+        /// Link-level flow-control VC credit exchange completed (`CREDIT_READY`, bit 5).
+        const CREDIT_READY = 1 << 5;
+        /// Pre-FEC Bit Error Rate exceeded warning threshold (`BER_DEGRADED`, bit 16).
+        const BER_DEGRADED = 1 << 16;
+        /// Unrecoverable PCS/FEC link loss or remote fault (`LINK_FAULT`, bit 31).
+        const LINK_FAULT = 1 << 31;
+    }
+}
+
+impl OpticalPcsLockFlags {
+    /// Returns the bitmask of PCS/PMA/FEC/credit flags that must all settle before RDMA traffic starts.
+    #[must_use]
+    pub const fn required_ready_mask() -> Self {
+        Self::SIGNAL_DETECT
+            .union(Self::CDR_LOCKED)
+            .union(Self::PCS_ALIGNED)
+            .union(Self::LANE_DESKEWED)
+            .union(Self::FEC_LOCKED)
+            .union(Self::CREDIT_READY)
+    }
+
+    /// Returns `true` when all [`Self::required_ready_mask`] bits are set and [`Self::LINK_FAULT`] is clear.
+    #[must_use]
+    pub const fn is_link_ready(self) -> bool {
+        self.contains(Self::required_ready_mask()) && !self.contains(Self::LINK_FAULT)
+    }
+
+    /// Returns `true` when [`Self::LINK_FAULT`] is asserted.
+    #[must_use]
+    pub const fn has_fault(self) -> bool {
+        self.contains(Self::LINK_FAULT)
+    }
+}
+
 #[cfg(test)]
 #[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
     use super::*;
 
     #[test]
+    #[allow(clippy::too_many_lines)]
     fn test_hib_pll_clock_and_ici_health_bitflags_all_generations() {
         let hib = HibInitControlFlags::HIB_ENABLE
             | HibInitControlFlags::DMA_QUEUE_ENABLE
@@ -1971,6 +2033,36 @@ mod tests {
             } else {
                 assert!(rmap.sc_subcore_soft_reset_csr(0).is_none());
             }
+            assert!(rmap.vmem_capacity_bytes() >= 16 * 1024 * 1024);
+            assert!(matches!(rmap.mxu_systolic_width(), 128 | 256));
+            assert_eq!(
+                rmap.supports_fp8_systolic(),
+                matches!(
+                    generation,
+                    TpuGeneration::V5e
+                        | TpuGeneration::V5p
+                        | TpuGeneration::V6e
+                        | TpuGeneration::V7x
+                )
+            );
+            assert_eq!(
+                rmap.supports_fp4_microscaling(),
+                generation == TpuGeneration::V7x
+            );
+            assert_eq!(
+                rmap.expected_driver_mode(),
+                if matches!(
+                    generation,
+                    TpuGeneration::V5e
+                        | TpuGeneration::V5p
+                        | TpuGeneration::V6e
+                        | TpuGeneration::V7x
+                ) {
+                    super::super::KernelDriverMode::Vfio
+                } else {
+                    super::super::KernelDriverMode::Gasket
+                }
+            );
         }
 
         let warn_only = IciLinkHealthFlags::PCS_ALIGN_LOCKED | IciLinkHealthFlags::FEC_SYMBOL_WARN;
@@ -1979,5 +2071,15 @@ mod tests {
         assert!(crc_fault.has_fatal_fault());
         let stall_fault = IciLinkHealthFlags::CREDIT_STALL_FAULT;
         assert!(stall_fault.has_fatal_fault());
+
+        let pcs_ready = OpticalPcsLockFlags::required_ready_mask();
+        assert!(pcs_ready.is_link_ready());
+        assert!(!pcs_ready.has_fault());
+        assert!(!OpticalPcsLockFlags::SIGNAL_DETECT.is_link_ready());
+        let pcs_fault =
+            pcs_ready | OpticalPcsLockFlags::BER_DEGRADED | OpticalPcsLockFlags::LINK_FAULT;
+        assert!(!pcs_fault.is_link_ready());
+        assert!(pcs_fault.has_fault());
+        assert_ne!(format!("{pcs_fault:?}"), "");
     }
 }

@@ -1027,6 +1027,9 @@ def client_buffer_from_numpy(
     return client.buffer_from_bytes(device_id, dt, raw, dims)
 
 
+_DLPACK_CODE_BITS_CACHE: dict[tuple[int, int], libtpu.DataType] = {}
+
+
 def _map_dlpack_code_bits_to_dtype(code: int, bits: int) -> libtpu.DataType:
     """Maps a `DLPack` `(code, bits)` pair to `libtpu.DataType`.
 
@@ -1040,27 +1043,30 @@ def _map_dlpack_code_bits_to_dtype(code: int, bits: int) -> libtpu.DataType:
     Raises:
         TpuError: If `(code, bits)` does not correspond to a supported TPU `DataType`.
     """
-    mapping: dict[tuple[int, int], libtpu.DataType] = {
-        (6, 8): libtpu.DataType.PRED,
-        (0, 4): libtpu.DataType.S4,
-        (0, 8): libtpu.DataType.S8,
-        (0, 16): libtpu.DataType.S16,
-        (0, 32): libtpu.DataType.S32,
-        (0, 64): libtpu.DataType.S64,
-        (1, 4): libtpu.DataType.U4,
-        (1, 8): libtpu.DataType.U8,
-        (1, 16): libtpu.DataType.U16,
-        (1, 32): libtpu.DataType.U32,
-        (1, 64): libtpu.DataType.U64,
-        (2, 8): libtpu.DataType.F8E4M3FN,
-        (2, 16): libtpu.DataType.F16,
-        (2, 32): libtpu.DataType.F32,
-        (2, 64): libtpu.DataType.F64,
-        (4, 16): libtpu.DataType.BF16,
-        (5, 64): libtpu.DataType.C64,
-        (5, 128): libtpu.DataType.C128,
-    }
-    resolved = mapping.get((code, bits))
+    if not _DLPACK_CODE_BITS_CACHE:
+        _DLPACK_CODE_BITS_CACHE.update(
+            {
+                (6, 8): libtpu.DataType.PRED,
+                (0, 4): libtpu.DataType.S4,
+                (0, 8): libtpu.DataType.S8,
+                (0, 16): libtpu.DataType.S16,
+                (0, 32): libtpu.DataType.S32,
+                (0, 64): libtpu.DataType.S64,
+                (1, 4): libtpu.DataType.U4,
+                (1, 8): libtpu.DataType.U8,
+                (1, 16): libtpu.DataType.U16,
+                (1, 32): libtpu.DataType.U32,
+                (1, 64): libtpu.DataType.U64,
+                (2, 8): libtpu.DataType.F8E4M3FN,
+                (2, 16): libtpu.DataType.F16,
+                (2, 32): libtpu.DataType.F32,
+                (2, 64): libtpu.DataType.F64,
+                (4, 16): libtpu.DataType.BF16,
+                (5, 64): libtpu.DataType.C64,
+                (5, 128): libtpu.DataType.C128,
+            }
+        )
+    resolved = _DLPACK_CODE_BITS_CACHE.get((code, bits))
     if resolved is None:
         raise libtpu.TpuError(3, f"Unsupported DLPack dtype (code={code}, bits={bits})")
     return resolved
@@ -1094,7 +1100,7 @@ def from_dlpack(
     raw_bytes, shape_list, code, bits, _lanes, _dev_type, _dev_id = consumed
     dt = _map_dlpack_code_bits_to_dtype(int(code), int(bits))
     active_client = client if client is not None else libtpu.TpuClient()
-    return active_client.buffer_from_bytes(device_id, dt, bytes(raw_bytes), list(shape_list))
+    return active_client.buffer_from_bytes(device_id, dt, raw_bytes, list(shape_list))
 
 
 def query_client_devices(

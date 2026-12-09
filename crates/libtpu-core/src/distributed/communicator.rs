@@ -1117,6 +1117,9 @@ impl CrossHostTransferRegistry {
             }
         }
 
+        for dst in dst_buffers {
+            dst.clear_inline_small_bytes();
+        }
         let staged = {
             let mut send_guard = self.staged_sends.lock();
             let popped = send_guard

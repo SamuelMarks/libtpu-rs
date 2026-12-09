@@ -29,6 +29,9 @@ from libtpu.sdk.tpumonitoring import (
     ChipCoordinates as ChipCoordinates,
 )
 from libtpu.sdk.tpumonitoring import (
+    GraduationTelemetry as GraduationTelemetry,
+)
+from libtpu.sdk.tpumonitoring import (
     LibtpuSdkMetric as LibtpuSdkMetric,
 )
 from libtpu.sdk.tpumonitoring import (
@@ -44,6 +47,9 @@ from libtpu.sdk.tpumonitoring import (
     get_core_state_summary as get_core_state_summary,
 )
 from libtpu.sdk.tpumonitoring import (
+    get_graduation_telemetry as get_graduation_telemetry,
+)
+from libtpu.sdk.tpumonitoring import (
     get_metric as get_metric,
 )
 from libtpu.sdk.tpumonitoring import (
@@ -57,6 +63,7 @@ __version__: str = "0.0.54"
 
 __all__: list[str] = [
     "ChipCoordinates",
+    "GraduationTelemetry",
     "LibtpuSdkMetric",
     "Phase5Telemetry",
     "SdkClient",
@@ -65,6 +72,7 @@ __all__: list[str] = [
     "diagnostics",
     "get_chip_coordinates",
     "get_core_state_summary",
+    "get_graduation_telemetry",
     "get_metric",
     "get_phase5_telemetry",
     "get_sdk_c_api_capsule",

@@ -53,7 +53,8 @@ pub use self::transform_registry::{
 pub use self::middle_end::{
     AlgebraicSimplifierPass, AsyncCollectiveFusionPass, AsyncCollectiveReport,
     BroadcastSimplifierPass, ConstantFoldingPass, ConvolutionLegalizerPass,
-    ConvolutionLegalizerReport, DotDecomposerPass, DotDecomposerReport,
+    ConvolutionLegalizerReport, DotDecomposerPass, DotDecomposerReport, FLASH_ATTN_BLOCK_KV,
+    FLASH_ATTN_BLOCK_Q, FlashAttentionFusionReport, FlashAttentionPatternFusionPass,
     GlobalDecreasingSizeBestFitHeapSimulator, GspmdPartitionReport, GspmdPartitionerPass,
     HeapSimulationResult, HloCsePass, HloDcePass, HloRematerializationPass,
     LatencyHidingScheduleReport, LatencyHidingSchedulerPass, MSA_DOUBLE_BUFFER_SLOT_ATTR_KEY,
@@ -63,12 +64,13 @@ pub use self::middle_end::{
     PHILOX4X32_M1, PrngAstAnalysis, PrngBitwiseFusionPass, PrngFusionReport,
     ProducerConsumerFusionReport, ReshapeMoverPass, SDY_SHARDING_ATTR_KEY,
     SPMD_HALO_SHIFT_ATTR_KEY, SPMD_RAGGED_RESHARD_ATTR_KEY, ShardyPropagationPass,
-    ShardyPropagationReport, THREEFRY_ROT_EVEN, THREEFRY_ROT_ODD, TpuLayoutAssignmentPass,
-    TpuLayoutAssignmentReport, TpuMsaMemorySpace, TpuProducerConsumerFusionPass,
-    TransposeFoldingPass, TupleSimplifierPass, WhileLoopInvariantCodeMotionPass,
-    XlaTpuMiddleEndArtifacts, XlaTpuMiddleEndPipeline, assign_shape_tpu_layout,
-    build_replica_groups_for_axis, compute_peak_live_bytes, primitive_type_bit_width,
-    sdy_to_op_sharding_proto, shape_bytes_256_aligned,
+    ShardyPropagationReport, SlicedDiagonalDotPass, SlicedDiagonalDotReport, THREEFRY_ROT_EVEN,
+    THREEFRY_ROT_ODD, TpuLayoutAssignmentPass, TpuLayoutAssignmentReport, TpuMsaMemorySpace,
+    TpuProducerConsumerFusionPass, TransposeFoldingPass, TupleSimplifierPass,
+    WhileLoopInvariantCodeMotionPass, XlaTpuMiddleEndArtifacts, XlaTpuMiddleEndPipeline,
+    assign_shape_tpu_layout, build_replica_groups_for_axis, compute_peak_live_bytes,
+    primitive_type_bit_width, sdy_to_op_sharding_proto, shape_bytes_256_aligned,
+    validate_flash_attention_tiling,
 };
 
 pub use self::ast::{
@@ -278,6 +280,8 @@ pub struct CompiledProgram {
     pub hlo_module_proto: HloModuleProto,
     /// Retained `xla.BufferAssignmentProto` for HBM/VMEM allocations.
     pub buffer_assignment_proto: crate::proto::BufferAssignmentProto,
+    /// Validated `input_output_alias` / `jax.buffer_donor` zero-copy buffer donation mappings.
+    pub buffer_donations: Vec<crate::types::BufferDonationPair>,
 }
 
 impl CompiledProgram {
@@ -305,6 +309,29 @@ impl CompiledProgram {
         }
 
         let parsed_options = CompileOptionsProto::decode_or_empty(compile_options)?;
+        let alias_passthrough_params = parsed_options
+            .executable_build_options
+            .as_ref()
+            .is_some_and(|b| b.alias_passthrough_params);
+
+        let can_use_cache = !global_xla_transform_registry().has_active_hooks();
+        let init_cfg = crate::config::global_init_config();
+        let cache_key = crate::runtime_state::SharedTpuRuntimeState::compute_tfnpd_cache_key(
+            &fmt_lower,
+            code,
+            compile_options,
+            init_cfg.generation as u8,
+            init_cfg.disable_dead_output_elision(),
+        );
+        if can_use_cache
+            && let Some(cached) = crate::runtime_state::global_shared_runtime_state()
+                .lookup_cached_executable(&cache_key)
+        {
+            let elapsed_ns = u64::try_from(compile_start.elapsed().as_nanos()).unwrap_or(1);
+            crate::runtime_state::global_shared_runtime_state()
+                .record_compilation(&cached.name, elapsed_ns.max(1));
+            return Ok((*cached).clone());
+        }
 
         let mut num_replicas = parsed_options
             .executable_build_options
@@ -320,76 +347,141 @@ impl CompiledProgram {
             .max(1);
 
         let stripped_code = code.strip_prefix(MLIR_BYTECODE_MAGIC).unwrap_or(code);
-        let llvm_v6_text = mlir_bytecode::decode_llvm_mlir_v6_to_text(code);
-        let decoded_bc = if llvm_v6_text.is_some() {
-            None
-        } else {
-            MlirBytecodeHeader::decode(code).ok()
-        };
-        let text = llvm_v6_text.unwrap_or_else(|| {
-            decoded_bc.as_ref().map_or_else(
-                || String::from_utf8_lossy(stripped_code).into_owned(),
-                |bc_hdr| {
-                    if bc_hdr.string_table.is_empty() {
-                        String::from_utf8_lossy(stripped_code).into_owned()
-                    } else {
-                        bc_hdr.to_synthesized_mlir_text()
-                    }
-                },
-            )
-        });
-        let has_syntax_err_tok = text.contains("SYNTAX_ERROR")
-            && HloLexer::tokenize(&text)
-                .iter()
-                .any(|t| matches!(t, HloToken::Ident(id) if id == "SYNTAX_ERROR"));
-        if has_syntax_err_tok {
-            return Err(LibTpuError::CompilationFailed {
-                reason: String::from("Explicit SYNTAX_ERROR token encountered in program"),
-            });
-        }
-        let mosaic_metadata = Self::parse_mosaic_metadata(&text);
-        let mut parsed_ast_for_transforms = parse_unified_ast_module(&text).ok();
-        if let Some(ast_mod) = parsed_ast_for_transforms.as_ref() {
-            if num_partitions == 1
-                && let Some(mesh) = ast_mod.sdy_meshes.values().next()
-            {
-                num_partitions = mesh.total_devices().max(1);
-            }
-            if num_partitions == 1
-                && let Some(p) = ast_mod
-                    .attributes
-                    .get("num_partitions")
-                    .and_then(MlirAttribute::as_usize)
-            {
-                num_partitions = p.max(1);
-            }
-            if num_replicas == 1
-                && let Some(r) = ast_mod
-                    .attributes
-                    .get("replica_count")
-                    .and_then(MlirAttribute::as_usize)
-            {
-                num_replicas = r.max(1);
-            }
-        }
+        let fast_binary_hlo = (stripped_code.len() == code.len())
+            .then(|| hlo_bridge::try_decode_binary_hlo_module_fast(stripped_code))
+            .flatten();
 
-        let decoded_hlo = HloModuleProto::decode_proto(stripped_code)
-            .ok()
-            .filter(|m| !m.computations.is_empty())
-            .or_else(|| {
-                HloModuleProtoWithConfig::decode_proto(stripped_code)
-                    .ok()
-                    .and_then(|w| w.hlo_module)
-                    .filter(|m| !m.computations.is_empty())
+        let (
+            name,
+            opcode,
+            parameter_shapes,
+            output_shapes,
+            bundles,
+            output_slots,
+            mosaic_metadata,
+            mut parsed_ast_for_transforms,
+            retained_hlo_proto,
+            buffer_donations,
+        ) = if let Some(hlo_proto) = fast_binary_hlo {
+            let (h_name, h_op, h_params, h_outs, h_bundles, h_slots) =
+                Self::lower_from_hlo_proto(&hlo_proto)?;
+            let donations = hlo_bridge::extract_buffer_donations_from_hlo_proto(
+                &hlo_proto,
+                &h_params,
+                &h_outs,
+                &h_slots,
+                alias_passthrough_params,
+            );
+            (
+                h_name,
+                h_op,
+                h_params,
+                h_outs,
+                h_bundles,
+                h_slots,
+                MosaicTargetMetadata::default(),
+                None,
+                hlo_proto,
+                donations,
+            )
+        } else {
+            let llvm_v6_text = mlir_bytecode::decode_llvm_mlir_v6_to_text(code);
+            let decoded_bc = if llvm_v6_text.is_some() {
+                None
+            } else {
+                MlirBytecodeHeader::decode(code).ok()
+            };
+            let text = llvm_v6_text.unwrap_or_else(|| {
+                decoded_bc.as_ref().map_or_else(
+                    || String::from_utf8_lossy(stripped_code).into_owned(),
+                    |bc_hdr| {
+                        if bc_hdr.string_table.is_empty() {
+                            String::from_utf8_lossy(stripped_code).into_owned()
+                        } else {
+                            bc_hdr.to_synthesized_mlir_text()
+                        }
+                    },
+                )
             });
-        let (name, opcode, parameter_shapes, output_shapes, bundles, output_slots) =
+            let has_syntax_err_tok = text.contains("SYNTAX_ERROR")
+                && HloLexer::tokenize(&text)
+                    .iter()
+                    .any(|t| matches!(t, HloToken::Ident(id) if id == "SYNTAX_ERROR"));
+            if has_syntax_err_tok {
+                return Err(LibTpuError::CompilationFailed {
+                    reason: String::from("Explicit SYNTAX_ERROR token encountered in program"),
+                });
+            }
+            let mosaic_meta = Self::parse_mosaic_metadata(&text);
+            let ast_opt = parse_unified_ast_module(&text).ok();
+            if let Some(ast_mod) = ast_opt.as_ref() {
+                if num_partitions == 1
+                    && let Some(mesh) = ast_mod.sdy_meshes.values().next()
+                {
+                    num_partitions = mesh.total_devices().max(1);
+                }
+                if num_partitions == 1
+                    && let Some(p) = ast_mod
+                        .attributes
+                        .get("num_partitions")
+                        .and_then(MlirAttribute::as_usize)
+                {
+                    num_partitions = p.max(1);
+                }
+                if num_replicas == 1
+                    && let Some(r) = ast_mod
+                        .attributes
+                        .get("replica_count")
+                        .and_then(MlirAttribute::as_usize)
+                {
+                    num_replicas = r.max(1);
+                }
+            }
+
+            let decoded_hlo = HloModuleProto::decode_proto(stripped_code)
+                .ok()
+                .filter(|m| !m.computations.is_empty())
+                .or_else(|| {
+                    HloModuleProtoWithConfig::decode_proto(stripped_code)
+                        .ok()
+                        .and_then(|w| w.hlo_module)
+                        .filter(|m| !m.computations.is_empty())
+                });
             if let Some(hlo_proto) = decoded_hlo {
-                Self::lower_from_hlo_proto(&hlo_proto)?
+                let (h_name, h_op, h_params, h_outs, h_bundles, h_slots) =
+                    Self::lower_from_hlo_proto(&hlo_proto)?;
+                let donations = hlo_bridge::extract_buffer_donations_from_hlo_proto(
+                    &hlo_proto,
+                    &h_params,
+                    &h_outs,
+                    &h_slots,
+                    alias_passthrough_params,
+                );
+                (
+                    h_name,
+                    h_op,
+                    h_params,
+                    h_outs,
+                    h_bundles,
+                    h_slots,
+                    mosaic_meta,
+                    ast_opt,
+                    hlo_proto,
+                    donations,
+                )
             } else if let Some(bc_hdr) = decoded_bc.as_ref().filter(|h| !h.ir_op_records.is_empty())
             {
                 let ast_mod = UpstreamMlirIrSectionReader::read_ast_module(bc_hdr)?;
                 let parsed = lower_ast_module_to_parsed_hlo(&ast_mod)?;
-                let extracted_name = ast_mod.name.unwrap_or_default();
+                let donations = Self::extract_mlir_buffer_donations(
+                    Some(&ast_mod),
+                    &text,
+                    &parsed.parameter_shapes,
+                    &parsed.output_shapes,
+                    &parsed.output_slots,
+                    alias_passthrough_params,
+                );
+                let extracted_name = ast_mod.name.clone().unwrap_or_default();
                 (
                     extracted_name,
                     parsed.primary_op,
@@ -397,6 +489,10 @@ impl CompiledProgram {
                     parsed.output_shapes,
                     parsed.bundles,
                     parsed.output_slots,
+                    mosaic_meta,
+                    Some(ast_mod),
+                    HloModuleProto::default(),
+                    donations,
                 )
             } else {
                 let extracted_name = Self::extract_module_name(&text);
@@ -404,13 +500,21 @@ impl CompiledProgram {
                     .iter()
                     .any(|kw| text.contains(kw));
                 let parsed = if use_ast_fast
-                    && let Some(ref ast_mod) = parsed_ast_for_transforms
+                    && let Some(ref ast_mod) = ast_opt
                     && (!ast_mod.functions.is_empty() || !ast_mod.hlo_computations.is_empty())
                 {
                     lower_ast_module_to_parsed_hlo(ast_mod)?
                 } else {
                     Self::parse_textual_program(&text)
                 };
+                let donations = Self::extract_mlir_buffer_donations(
+                    ast_opt.as_ref(),
+                    &text,
+                    &parsed.parameter_shapes,
+                    &parsed.output_shapes,
+                    &parsed.output_slots,
+                    alias_passthrough_params,
+                );
                 (
                     extracted_name,
                     parsed.primary_op,
@@ -418,8 +522,13 @@ impl CompiledProgram {
                     parsed.output_shapes,
                     parsed.bundles,
                     parsed.output_slots,
+                    mosaic_meta,
+                    ast_opt,
+                    HloModuleProto::default(),
+                    donations,
                 )
-            };
+            }
+        };
 
         let mut arg_bytes: i64 = 0;
         for shape in &parameter_shapes {
@@ -498,6 +607,14 @@ impl CompiledProgram {
             }
         }
 
+        let alias_bytes: i64 = buffer_donations
+            .iter()
+            .filter_map(|pair| output_shapes.get(pair.output.as_usize()))
+            .fold(0_i64, |acc, sh| {
+                acc.saturating_add(
+                    i64::try_from(sh.on_device_byte_size().0.max(256)).unwrap_or(256),
+                )
+            });
         let global_parameter_shapes = parameter_shapes.clone();
         let global_output_shapes = output_shapes.clone();
         let parameter_shardings =
@@ -536,21 +653,244 @@ impl CompiledProgram {
                 generated_code_size_in_bytes: generated_code_size,
                 argument_size_in_bytes: arg_bytes,
                 output_size_in_bytes: out_bytes,
-                alias_size_in_bytes: 0,
+                alias_size_in_bytes: alias_bytes,
                 temp_size_in_bytes: 256,
             },
-            hlo_module_proto: HloModuleProto::default(),
+            hlo_module_proto: retained_hlo_proto,
             buffer_assignment_proto: crate::proto::BufferAssignmentProto::default(),
+            buffer_donations,
         };
         compiled.run_all_passes();
+        let fa_count = u64::try_from(
+            compiled
+                .instruction_bundles
+                .iter()
+                .filter(|b| b.opcode == TpuOpCode::FlashAttentionFused)
+                .count(),
+        )
+        .unwrap_or(0);
+        crate::runtime_state::global_shared_runtime_state()
+            .record_flash_attention_fusions(fa_count);
         let _ = global_xla_transform_registry().apply_registered_transforms(
             parsed_ast_for_transforms.as_mut(),
             &mut compiled.hlo_module_proto,
         )?;
+        if can_use_cache {
+            crate::runtime_state::global_shared_runtime_state()
+                .insert_cached_executable(cache_key, std::sync::Arc::new(compiled.clone()));
+        }
         let elapsed_ns = u64::try_from(compile_start.elapsed().as_nanos()).unwrap_or(1);
         crate::runtime_state::global_shared_runtime_state()
             .record_compilation(&compiled.name, elapsed_ns.max(1));
         Ok(compiled)
+    }
+
+    /// Extracts validated [`crate::types::BufferDonationPair`] mappings from `StableHLO` MLIR
+    /// parameter attributes (`tf.aliasing_output`, `jax.buffer_donor`) and `alias_passthrough_params`.
+    ///
+    /// # Arguments
+    ///
+    /// * `ast_mod` - Optional parsed [`AstModule`] containing entry `func.func` argument attributes.
+    /// * `text` - Textual MLIR program representation (used as fallback when `ast_mod` is absent).
+    /// * `parameter_shapes` - Lowered entry parameter shapes.
+    /// * `output_shapes` - Lowered entry output shapes.
+    /// * `output_slots` - Lowered register slot indices corresponding to `output_shapes`.
+    /// * `alias_passthrough_params` - Whether `ExecutableBuildOptionsProto::alias_passthrough_params` is set.
+    #[must_use]
+    pub fn extract_mlir_buffer_donations(
+        ast_mod: Option<&AstModule>,
+        text: &str,
+        parameter_shapes: &[Shape],
+        output_shapes: &[Shape],
+        output_slots: &[usize],
+        alias_passthrough_params: bool,
+    ) -> Vec<crate::types::BufferDonationPair> {
+        use crate::types::{BufferDonationPair, OutputSlotIndex, ParameterSlotIndex};
+        let mut pairs = Vec::new();
+        let mut claimed_params = std::collections::BTreeSet::new();
+        let mut claimed_outputs = std::collections::BTreeSet::new();
+        let mut pending_donors = Vec::new();
+
+        if let Some(entry_fn) = ast_mod.and_then(|m| {
+            m.functions
+                .iter()
+                .find(|f| f.name == "main")
+                .or_else(|| m.functions.first())
+        }) {
+            for (p_idx, arg) in entry_fn.arguments.iter().enumerate() {
+                if let Some(alias_out) =
+                    arg.attrs
+                        .get("tf.aliasing_output")
+                        .and_then(|attr| match attr {
+                            MlirAttribute::Integer { value, .. } => usize::try_from(*value).ok(),
+                            MlirAttribute::String(s) => s.trim().parse::<usize>().ok(),
+                            _ => attr.as_usize(),
+                        })
+                    && let (Some(p_sh), Some(o_sh)) =
+                        (parameter_shapes.get(p_idx), output_shapes.get(alias_out))
+                    && p_sh.on_device_byte_size() == o_sh.on_device_byte_size()
+                    && !claimed_params.contains(&p_idx)
+                    && !claimed_outputs.contains(&alias_out)
+                    && let (Ok(p_u32), Ok(o_u32)) = (u32::try_from(p_idx), u32::try_from(alias_out))
+                {
+                    claimed_params.insert(p_idx);
+                    claimed_outputs.insert(alias_out);
+                    pairs.push(BufferDonationPair::new(
+                        ParameterSlotIndex(p_u32),
+                        OutputSlotIndex(o_u32),
+                        true,
+                    ));
+                    continue;
+                }
+                let is_donor = arg
+                    .attrs
+                    .get("jax.buffer_donor")
+                    .is_some_and(|attr| match attr {
+                        MlirAttribute::Bool(b) => *b,
+                        MlirAttribute::Integer { value, .. } => *value != 0,
+                        MlirAttribute::String(s) => s.trim().eq_ignore_ascii_case("true"),
+                        _ => false,
+                    });
+                if is_donor {
+                    pending_donors.push(p_idx);
+                }
+            }
+        } else if (text.contains("tf.aliasing_output") || text.contains("jax.buffer_donor"))
+            && let Some(sig_line) = text.lines().find(|l| l.contains("func.func"))
+            && let Some((_, after_paren)) = sig_line.split_once('(')
+            && let Some((args_part, _)) = after_paren.split_once(')')
+        {
+            Self::parse_textual_sig_buffer_donations(
+                args_part,
+                parameter_shapes,
+                output_shapes,
+                &mut claimed_params,
+                &mut claimed_outputs,
+                &mut pairs,
+                &mut pending_donors,
+            );
+        }
+
+        for p_idx in pending_donors {
+            if claimed_params.contains(&p_idx) {
+                continue;
+            }
+            if let Some(p_sh) = parameter_shapes.get(p_idx) {
+                let p_bytes = p_sh.on_device_byte_size();
+                if let Some(o_idx) = output_shapes.iter().enumerate().find_map(|(i, o_sh)| {
+                    (!claimed_outputs.contains(&i) && o_sh.on_device_byte_size() == p_bytes)
+                        .then_some(i)
+                }) && let (Ok(p_u32), Ok(o_u32)) = (u32::try_from(p_idx), u32::try_from(o_idx))
+                {
+                    claimed_params.insert(p_idx);
+                    claimed_outputs.insert(o_idx);
+                    pairs.push(BufferDonationPair::new(
+                        ParameterSlotIndex(p_u32),
+                        OutputSlotIndex(o_u32),
+                        false,
+                    ));
+                }
+            }
+        }
+
+        if alias_passthrough_params {
+            for (o_idx, &slot) in output_slots.iter().enumerate() {
+                if slot < parameter_shapes.len()
+                    && !claimed_params.contains(&slot)
+                    && !claimed_outputs.contains(&o_idx)
+                    && let (Some(p_sh), Some(o_sh)) =
+                        (parameter_shapes.get(slot), output_shapes.get(o_idx))
+                    && p_sh.on_device_byte_size() == o_sh.on_device_byte_size()
+                    && let (Ok(p_u32), Ok(o_u32)) = (u32::try_from(slot), u32::try_from(o_idx))
+                {
+                    claimed_params.insert(slot);
+                    claimed_outputs.insert(o_idx);
+                    pairs.push(BufferDonationPair::new(
+                        ParameterSlotIndex(p_u32),
+                        OutputSlotIndex(o_u32),
+                        false,
+                    ));
+                }
+            }
+        }
+
+        pairs
+    }
+
+    /// Parses `tf.aliasing_output` and `jax.buffer_donor` parameter annotations from a textual
+    /// `func.func` signature argument list (`args_part`).
+    ///
+    /// # Arguments
+    ///
+    /// * `args_part` - Substring inside `func.func @main(...)` parentheses.
+    /// * `parameter_shapes` - Lowered entry parameter shapes.
+    /// * `output_shapes` - Lowered entry output shapes.
+    /// * `claimed_params` - Set of already-aliased parameter indices.
+    /// * `claimed_outputs` - Set of already-aliased output indices.
+    /// * `pairs` - Output vector of validated [`crate::types::BufferDonationPair`] entries.
+    /// * `pending_donors` - Output vector of `jax.buffer_donor` candidate parameter indices.
+    fn parse_textual_sig_buffer_donations(
+        args_part: &str,
+        parameter_shapes: &[Shape],
+        output_shapes: &[Shape],
+        claimed_params: &mut std::collections::BTreeSet<usize>,
+        claimed_outputs: &mut std::collections::BTreeSet<usize>,
+        pairs: &mut Vec<crate::types::BufferDonationPair>,
+        pending_donors: &mut Vec<usize>,
+    ) {
+        use crate::types::{BufferDonationPair, OutputSlotIndex, ParameterSlotIndex};
+        let mut depth = 0_i32;
+        let mut start = 0_usize;
+        let mut arg_chunks = Vec::new();
+        for (i, ch) in args_part.char_indices() {
+            match ch {
+                '<' | '{' | '[' => depth += 1,
+                '>' | '}' | ']' => depth -= 1,
+                ',' if depth == 0 => {
+                    if let Some(sub) = args_part.get(start..i) {
+                        arg_chunks.push(sub);
+                    }
+                    start = i + 1;
+                }
+                _ => {}
+            }
+        }
+        if let Some(tail) = args_part.get(start..)
+            && !tail.trim().is_empty()
+        {
+            arg_chunks.push(tail);
+        }
+        for (p_idx, chunk) in arg_chunks.iter().enumerate() {
+            if let Some((_, after_key)) = chunk.split_once("tf.aliasing_output")
+                && let Some((_, after_eq)) = after_key.split_once('=')
+            {
+                let digits: String = after_eq
+                    .trim_start()
+                    .chars()
+                    .take_while(char::is_ascii_digit)
+                    .collect();
+                if let Ok(alias_out) = digits.parse::<usize>()
+                    && let (Some(p_sh), Some(o_sh)) =
+                        (parameter_shapes.get(p_idx), output_shapes.get(alias_out))
+                    && p_sh.on_device_byte_size() == o_sh.on_device_byte_size()
+                    && !claimed_params.contains(&p_idx)
+                    && !claimed_outputs.contains(&alias_out)
+                    && let (Ok(p_u32), Ok(o_u32)) = (u32::try_from(p_idx), u32::try_from(alias_out))
+                {
+                    claimed_params.insert(p_idx);
+                    claimed_outputs.insert(alias_out);
+                    pairs.push(BufferDonationPair::new(
+                        ParameterSlotIndex(p_u32),
+                        OutputSlotIndex(o_u32),
+                        true,
+                    ));
+                    continue;
+                }
+            }
+            if chunk.contains("jax.buffer_donor") && !chunk.contains("false") {
+                pending_donors.push(p_idx);
+            }
+        }
     }
 }
 
@@ -571,7 +911,7 @@ mod tests {
 
     #[test]
     fn test_opcode_and_compile_variants() {
-        for b in 0..=140 {
+        for b in 0..=142 {
             let op = TpuOpCode::from_byte(b);
             assert!(op.is_ok());
             assert_eq!(TpuOpCode::from_raw(b), op);
@@ -942,7 +1282,10 @@ mod tests {
             let imem = dp.encode_architectural_imem();
             assert_eq!(imem.len(), 5 * 64);
             let decoded_imem = CompiledProgram::decode_architectural_imem(&imem);
-            assert_eq!(decoded_imem, dp.encode_vliw_program());
+            assert_eq!(decoded_imem.len(), 5);
+            let roundtrip_imem: Vec<u8> =
+                decoded_imem.iter().flat_map(LloBundle::to_bytes).collect();
+            assert_eq!(roundtrip_imem, imem);
         }
 
         let opts = CompileOptionsProto {

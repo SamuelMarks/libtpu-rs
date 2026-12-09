@@ -3555,3 +3555,213 @@ fn test_phase1_asic_sequencer_bringup_teardown_and_zero_copy_dma() -> LibTpuResu
     let _ = std::fs::remove_dir_all(&sysfs_dir);
     Ok(())
 }
+
+/// Exercises Phase 1 golden CSR trace replay (`V4`, `V5e`, `V5p`, `V6e`, `V7x`), non-destructive
+/// `PCIe` `Device Status` completion-timeout guards, `VFIO` `MSI-X` bring-up, `FP8` `Viperfish`
+/// `MXU` & `SlicedDiagonalDot` / `Mosaic` lowering, `harvest_hardware_trace_records`, multi-GiB
+/// `ExtendedTwoLevel` residency, and `recover_from_hardware_fault`.
+#[test]
+#[allow(clippy::too_many_lines)]
+fn test_phase1_silicon_graduation_traces_pcie_guard_fp8_and_fault_recovery() -> LibTpuResult<()> {
+    // 1. Golden CSR trace replay across V4, V5e, V5p, V6e, and V7x + all mismatch branches
+    for generation in [
+        TpuGeneration::V4,
+        TpuGeneration::V5e,
+        TpuGeneration::V5p,
+        TpuGeneration::V6e,
+        TpuGeneration::V7x,
+    ] {
+        let cfg = super::AsicSequencerBringUpConfig::for_device(DeviceId(0), generation);
+        let machine = super::AsicSequencerBringUpMachine::new(cfg);
+        let golden = super::golden_csr_trace_fixture(generation);
+        assert!(golden.len() >= 12);
+        machine.verify_against_golden_trace(&golden, &golden)?;
+
+        // Truncated trace error
+        let truncated = golden.get(..golden.len() - 1).unwrap_or(&[]);
+        assert!(matches!(
+            machine.verify_against_golden_trace(truncated, &golden),
+            Err(LibTpuError::FirmwareTraceReplayMismatch(_))
+        ));
+
+        // Offset / kind mismatch error
+        let mut wrong_off = golden.clone();
+        if let Some(first) = wrong_off.first_mut() {
+            first.offset = MmioOffset(0xDEAD_BEEF);
+        }
+        assert!(matches!(
+            machine.verify_against_golden_trace(&wrong_off, &golden),
+            Err(LibTpuError::FirmwareTraceReplayMismatch(_))
+        ));
+
+        // Masked value mismatch error
+        let mut wrong_val = golden.clone();
+        if let Some(first) = wrong_val.first_mut() {
+            first.expected ^= 0xFFFF;
+        }
+        assert!(matches!(
+            machine.verify_against_golden_trace(&wrong_val, &golden),
+            Err(LibTpuError::FirmwareTraceReplayMismatch(_))
+        ));
+
+        // Extra trailing step error
+        let mut extra = golden.clone();
+        if let Some(&last) = golden.last() {
+            extra.push(last);
+        }
+        assert!(matches!(
+            machine.verify_against_golden_trace(&extra, &golden),
+            Err(LibTpuError::FirmwareTraceReplayMismatch(_))
+        ));
+    }
+
+    // 2. Non-destructive PCIe `Device Status` parser and BAR2 completion-timeout guard
+    let tmp_pci_dir =
+        std::env::temp_dir().join(format!("libtpu_pcie_devsta_test_{}", std::process::id()));
+    let accel_dev_dir = tmp_pci_dir.join("accel0").join("device");
+    std::fs::create_dir_all(&accel_dev_dir).ok();
+    std::fs::write(accel_dev_dir.join("reset_on_open"), b"0\n").ok();
+    std::fs::write(accel_dev_dir.join("is_device_owned"), b"0\n").ok();
+    assert_eq!(super::read_sysfs_pcie_device_status(&accel_dev_dir), None);
+
+    // PCI config without capability list (`status_reg` bit 4 == 0)
+    let no_cap_cfg = vec![0_u8; 64];
+    std::fs::write(accel_dev_dir.join("config"), &no_cap_cfg).ok();
+    assert_eq!(
+        super::read_sysfs_pcie_device_status(&accel_dev_dir),
+        Some(0)
+    );
+
+    // PCI config with capability list (`0x34 -> 0x40` non-EXP `-> 0x60` PCI_CAP_ID_EXP `0x10` with `UNSUPP_REQ`)
+    let mut exp_cfg = vec![0_u8; 128];
+    if let Some(st) = exp_cfg.get_mut(0x06..0x08) {
+        st.copy_from_slice(&0x0010_u16.to_le_bytes());
+    }
+    if let Some(p) = exp_cfg.get_mut(0x34) {
+        *p = 0x40;
+    }
+    if let Some(c0) = exp_cfg.get_mut(0x40..0x42) {
+        c0.copy_from_slice(&[0x05_u8, 0x60_u8]);
+    }
+    if let Some(c1) = exp_cfg.get_mut(0x60..0x62) {
+        c1.copy_from_slice(&[0x10_u8, 0x00_u8]);
+    }
+    if let Some(ds) = exp_cfg.get_mut(0x6A..0x6C) {
+        ds.copy_from_slice(&super::PCIE_DEVSTA_UNSUPP_REQ.to_le_bytes());
+    }
+    std::fs::write(accel_dev_dir.join("config"), &exp_cfg).ok();
+    assert_eq!(
+        super::read_sysfs_pcie_device_status(&accel_dev_dir),
+        Some(super::PCIE_DEVSTA_UNSUPP_REQ)
+    );
+
+    let v5e_cfg = TpuInitConfig {
+        generation: TpuGeneration::V5e,
+        ..TpuInitConfig::default()
+    };
+    let hal_v5e = LinuxDeviceHal::open(
+        KernelDriverMode::Vfio,
+        VirtualVfioGasketDevice::from_config(&v5e_cfg),
+        &v5e_cfg,
+    )?;
+    // Bring-up aborts non-destructively BEFORE touching BAR2 when `PCIE_DEVSTA_UNSUPP_REQ` is set!
+    assert!(matches!(
+        hal_v5e.bring_up_physical_asic_sequencer(DeviceId(0), Some(&tmp_pci_dir)),
+        Err(LibTpuError::HibSequencerHandshakeFailed { .. })
+    ));
+
+    // Clear `Device Status` fault bits -> VFIO bring-up with MSI-X unmasking & `reset_on_open = 0` succeeds!
+    if let Some(ds) = exp_cfg.get_mut(0x6A..0x6C) {
+        ds.copy_from_slice(&0_u16.to_le_bytes());
+    }
+    std::fs::write(accel_dev_dir.join("config"), &exp_cfg).ok();
+    let v5e_rep = hal_v5e.bring_up_physical_asic_sequencer(DeviceId(0), Some(&tmp_pci_dir))?;
+    assert_eq!(v5e_rep.driver_mode, KernelDriverMode::Vfio);
+    assert_eq!(
+        v5e_rep.reset_state,
+        crate::types::VfioFlrResetState::PreInitializedReady
+    );
+    assert_eq!(v5e_rep.msix_vectors_enabled, 1);
+    assert_eq!(v5e_rep.pcie_device_status, 0);
+
+    // 3. Multi-GiB (`256 MiB`) allocation selects `ExtendedTwoLevel` + lazy `pinned_dma_buffers`
+    let huge_buf = hal_v5e.allocate_device_memory(
+        DeviceId(0),
+        MemoryKind::DeviceHbm,
+        ByteSize(268_435_456),
+    )?;
+    assert!(
+        hal_v5e
+            .page_tables
+            .lock()
+            .get(&DeviceId(0))
+            .and_then(|pt| pt.translate_iova(huge_buf.0))
+            .is_some_and(|(_, entry)| entry.l0_index >= 2048)
+    );
+    hal_v5e.deallocate_device_memory(DeviceId(0), huge_buf)?;
+
+    // 4. Execute an FP8 + SlicedDiagonalDot program on V5e, harvest `HardwareTraceRingRecord`s, and test fault recovery
+    let fp8_diag_mlir = br"
+module @v5e_fp8_diag {
+  func.func public @main(%a: tensor<16x16xbf16>, %b: tensor<16x16xbf16>) -> tensor<8xf32> {
+    %af = stablehlo.convert %a : (tensor<16x16xbf16>) -> tensor<16x16xf8E4M3FN>
+    %bf = stablehlo.convert %b : (tensor<16x16xbf16>) -> tensor<16x16xf8E4M3FN>
+    %c = stablehlo.dot_general %af, %bf, contracting_dims = [1] x [0] : (tensor<16x16xf8E4M3FN>, tensor<16x16xf8E4M3FN>) -> tensor<16x16xf32>
+    %i = stablehlo.iota dim = 0 : tensor<16x1xi32>
+    %ic = stablehlo.concatenate %i, %i, dim = 1 : (tensor<16x1xi32>, tensor<16x1xi32>) -> tensor<16x2xi32>
+    %d = stablehlo.gather %c, %ic, offset_dims = [], collapsed_slice_dims = [0, 1], start_index_map = [0, 1], index_vector_dim = 1, slice_sizes = [1, 1] : (tensor<16x16xf32>, tensor<16x2xi32>) -> tensor<16xf32>
+    %s = stablehlo.slice %d [0:8] : (tensor<16xf32>) -> tensor<8xf32>
+    return %s : tensor<8xf32>
+  }
+}
+";
+    let fp8_prog = CompiledProgram::compile("mlir", fp8_diag_mlir, &[])?;
+    let vfc_imem = fp8_prog.relocate_generation_bitstream(
+        TpuGeneration::V5e,
+        &[DeviceAddress(0x1000_0000), DeviceAddress(0x1001_0000)],
+        &[DeviceAddress(0x1002_0000)],
+    );
+    assert!(vfc_imem.len() >= 52);
+    let trace_recs = hal_v5e.harvest_hardware_trace_records(DeviceId(0))?;
+    let score = crate::compiler::TpuScheduleAutotuner::score_from_trace_records(&trace_recs, 100);
+    assert_eq!(score.wall_time_ns, 100);
+    assert_ne!(fp8_prog.name.len(), 0);
+
+    // Fault recovery: no fault -> InvalidArgument; latched VFIO fault -> VFIO_DEVICE_RESET + clean unowned; Gasket fault -> GASKET_IOCTL_RESET
+    assert!(
+        hal_v5e
+            .recover_from_hardware_fault(DeviceId(0), None)
+            .is_err()
+    );
+    hal_v5e.write_bar0_csr(
+        BAR0_CSR_TENSORCORE_STATUS,
+        TensorCoreStatusFlags::MXU_OVERFLOW.bits(),
+    );
+    let vfio_recovered = hal_v5e.recover_from_hardware_fault(DeviceId(0), Some(&tmp_pci_dir))?;
+    assert!(matches!(
+        vfio_recovered,
+        LibTpuError::ExecutionFailed { .. }
+    ));
+
+    let v4_cfg = TpuInitConfig {
+        generation: TpuGeneration::V4,
+        ..TpuInitConfig::default()
+    };
+    let hal_v4 = LinuxDeviceHal::open(
+        KernelDriverMode::Gasket,
+        VirtualVfioGasketDevice::from_config(&v4_cfg),
+        &v4_cfg,
+    )?;
+    hal_v4.write_bar0_csr(
+        BAR0_CSR_TENSORCORE_STATUS,
+        TensorCoreStatusFlags::HBM_ECC_ERROR.bits(),
+    );
+    let gasket_recovered = hal_v4.recover_from_hardware_fault(DeviceId(0), Some(&tmp_pci_dir))?;
+    assert!(matches!(
+        gasket_recovered,
+        LibTpuError::ExecutionFailed { .. }
+    ));
+
+    let _ = std::fs::remove_dir_all(&tmp_pci_dir);
+    Ok(())
+}

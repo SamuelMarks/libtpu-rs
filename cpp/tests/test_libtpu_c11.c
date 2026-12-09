@@ -764,5 +764,94 @@ int main(void) {
       digest_sum.worker_error_count != 1U) {
     return 17;
   }
+
+  /* Graduation telemetry & zero-copy buffer donation C11 verification */
+  LibTpuCStatus null_grad = libtpu_rs_query_graduation_telemetry(NULL);
+  if (null_grad.code == 0 || !libtpu_rs_buffer_is_deleted(NULL)) {
+    return 18;
+  }
+  libtpu_rs_status_free(null_grad);
+  LibTpuGraduationTelemetry grad_snap;
+  memset(&grad_snap, 0, sizeof(grad_snap));
+  if (libtpu_rs_query_graduation_telemetry(&grad_snap).code != 0 ||
+      grad_snap.numa_gemm_workers < 1U) {
+    return 19;
+  }
+
+  PJRT_Client *don_cli = NULL;
+  if (libtpu_rs_client_create(&don_cli).code != 0 || don_cli == NULL) {
+    return 20;
+  }
+  const char *don_mlir =
+      "module @c11_don {\n"
+      "  func.func @main(%p: tensor<4xf32> {tf.aliasing_output = 0 : i32}, "
+      "%g: tensor<4xf32>) -> tensor<4xf32> {\n"
+      "    %0 = stablehlo.add %p, %g : tensor<4xf32>\n"
+      "    return %0 : tensor<4xf32>\n"
+      "  }\n"
+      "}\n";
+  PJRT_LoadedExecutable *don_exec = NULL;
+  if (libtpu_rs_compile(don_cli, "mlir", (const uint8_t *)don_mlir,
+                        strlen(don_mlir), &don_exec)
+              .code != 0 ||
+      don_exec == NULL) {
+    return 21;
+  }
+  const float p_host[4] = {10.0F, 20.0F, 30.0F, 40.0F};
+  const float g_host[4] = {1.0F, 2.0F, 3.0F, 4.0F};
+  const int64_t vec_dims[1] = {4};
+  PJRT_Buffer *b_param = NULL;
+  PJRT_Buffer *b_grad = NULL;
+  if (libtpu_rs_buffer_from_host(don_cli, 0U, 11, vec_dims, 1U,
+                                 (const uint8_t *)p_host, sizeof(p_host),
+                                 &b_param)
+              .code != 0 ||
+      libtpu_rs_buffer_from_host(don_cli, 0U, 11, vec_dims, 1U,
+                                 (const uint8_t *)g_host, sizeof(g_host),
+                                 &b_grad)
+              .code != 0) {
+    return 22;
+  }
+  /* 1. Override donation via non_donatable_indices = {0} -> b_param stays alive
+   */
+  const PJRT_Buffer *don_ins[2] = {b_param, b_grad};
+  const int64_t keep_idx[1] = {0};
+  PJRT_Buffer *out_kept = NULL;
+  if (libtpu_rs_execute_with_options(don_exec, 0U, don_ins, 2U, keep_idx, 1U,
+                                     &out_kept, 1U)
+              .code != 0 ||
+      libtpu_rs_buffer_is_deleted(b_param)) {
+    return 23;
+  }
+  libtpu_rs_buffer_destroy(out_kept);
+  /* 2. Allow zero-copy donation -> b_param becomes logically deleted */
+  PJRT_Buffer *out_donated = NULL;
+  if (libtpu_rs_execute_with_options(don_exec, 0U, don_ins, 2U, NULL, 0U,
+                                     &out_donated, 1U)
+              .code != 0 ||
+      !libtpu_rs_buffer_is_deleted(b_param)) {
+    return 24;
+  }
+  float donated_vals[4] = {0.0F, 0.0F, 0.0F, 0.0F};
+  if (libtpu_rs_buffer_to_host(out_donated, (uint8_t *)donated_vals,
+                               sizeof(donated_vals))
+              .code != 0 ||
+      donated_vals[0] != 11.0F || donated_vals[3] != 44.0F) {
+    return 25;
+  }
+  /* 3. Re-submitting already-deleted b_param fails cleanly with conflict error
+   */
+  PJRT_Buffer *out_err = NULL;
+  LibTpuCStatus conflict_st = libtpu_rs_execute_with_options(
+      don_exec, 0U, don_ins, 2U, NULL, 0U, &out_err, 1U);
+  if (conflict_st.code == 0) {
+    return 26;
+  }
+  libtpu_rs_status_free(conflict_st);
+  libtpu_rs_buffer_destroy(out_donated);
+  libtpu_rs_buffer_destroy(b_param);
+  libtpu_rs_buffer_destroy(b_grad);
+  libtpu_rs_executable_destroy(don_exec);
+  libtpu_rs_client_destroy(don_cli);
   return 0;
 }

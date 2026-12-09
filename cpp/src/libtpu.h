@@ -5158,6 +5158,83 @@ LibTpuCStatus libtpu_rs_inspect_megascale_error_digest(
     int64_t callback_id, const uint8_t *wire_bytes, size_t wire_len,
     LibTpuMegascaleErrorDigestSummary *out_summary);
 
+/**
+ * @brief Fixed-layout 64-byte silicon graduation, NUMA SIMD worker pool, fusion
+ * pass, compilation cache, and buffer-donation telemetry snapshot
+ * (`LibTpuGraduationTelemetry`).
+ */
+typedef struct LibTpuGraduationTelemetry {
+  /** @brief Active `SequencerGraduationPolicy` discriminant (`0..=2`). */
+  uint8_t graduation_policy;
+  /** @brief Observed `VfioFlrResetState` discriminant (`0..=2`). */
+  uint8_t vfio_flr_reset_state;
+  /** @brief Active `HardwareDispatchMode` discriminant (`0..=2`). */
+  uint8_t hw_dispatch_mode;
+  /** @brief Detected host `SimdIsaLevel` discriminant (`0..=5`). */
+  uint8_t host_simd_isa_level;
+  /** @brief NUMA-capped host `GemmWorkerPool` thread count (`>= 1`). */
+  uint16_t numa_gemm_workers;
+  /** @brief Currently resident entries in `TfnpdExecutableCache` (`0..=256`).
+   */
+  uint16_t executable_cache_entries;
+  /** @brief Cumulative `TfnpdExecutableCache` hits. */
+  uint64_t executable_cache_hits;
+  /** @brief Cumulative `TfnpdExecutableCache` misses. */
+  uint64_t executable_cache_misses;
+  /** @brief Cumulative `FlashAttentionPatternFusionPass` fused subgraphs. */
+  uint64_t flash_attention_fusions;
+  /** @brief Cumulative `SparseCoreEmbeddingUpdateFusionPass` fused subgraphs.
+   */
+  uint64_t sparsecore_embedding_fusions;
+  /** @brief Cumulative zero-copy in-place `PJRT_Buffer` donation hits. */
+  uint64_t buffer_donation_hits;
+  /** @brief Cumulative rejected or conflicting `PJRT_Buffer` donation attempts.
+   */
+  uint64_t buffer_donation_conflicts;
+  /** @brief Monotonic process-wide HAL HBM write epoch. */
+  uint64_t hbm_write_epoch;
+} LibTpuGraduationTelemetry;
+
+/**
+ * @brief Queries whether `buffer` is null or has been logically deleted
+ * (`libtpu_rs_buffer_is_deleted`).
+ * @param buffer Pointer to `PJRT_Buffer` (or `NULL`).
+ * @return `true` if `buffer` is `NULL` or logically deleted (e.g., donated).
+ */
+bool libtpu_rs_buffer_is_deleted(const PJRT_Buffer *buffer);
+
+/**
+ * @brief Executes `executable` on `device_id` honoring zero-copy buffer
+ * donation and `non_donatable_indices` overrides
+ * (`libtpu_rs_execute_with_options`).
+ * @param executable Pointer to `PJRT_LoadedExecutable`.
+ * @param device_id Target logical TPU device ID.
+ * @param inputs Array of `num_inputs` `const PJRT_Buffer*` handles.
+ * @param num_inputs Number of input buffers.
+ * @param non_donatable_indices Optional array of 0-based input indices excluded
+ * from donation.
+ * @param num_non_donatable_indices Number of elements in
+ * `non_donatable_indices`.
+ * @param outputs_out Caller-allocated array of `num_outputs` `PJRT_Buffer*`
+ * slots.
+ * @param num_outputs Number of output buffer slots in `outputs_out`.
+ * @return `LibTpuCStatus` (`code == 0` on success).
+ */
+LibTpuCStatus libtpu_rs_execute_with_options(
+    const PJRT_LoadedExecutable *executable, uint32_t device_id,
+    const PJRT_Buffer *const *inputs, size_t num_inputs,
+    const int64_t *non_donatable_indices, size_t num_non_donatable_indices,
+    PJRT_Buffer **outputs_out, size_t num_outputs);
+
+/**
+ * @brief Copies a 64-byte `LibTpuGraduationTelemetry` snapshot into
+ * `out_telemetry` (`libtpu_rs_query_graduation_telemetry`).
+ * @param out_telemetry Writable pointer to `LibTpuGraduationTelemetry`.
+ * @return `LibTpuCStatus` (`code == 0` on success).
+ */
+LibTpuCStatus
+libtpu_rs_query_graduation_telemetry(LibTpuGraduationTelemetry *out_telemetry);
+
 /** @cond INTERNAL */
 #if defined(__cplusplus)
 static_assert(sizeof(PJRT_Extension_Base) == 24, "PJRT_Extension_Base == 24");
@@ -5280,6 +5357,8 @@ static_assert(sizeof(PJRT_Client_CreateViewOfDeviceBuffer_Args) == 120,
               "PJRT_Client_CreateViewOfDeviceBuffer_Args == 120");
 static_assert(sizeof(LibTpuMegascaleErrorDigestSummary) == 256,
               "LibTpuMegascaleErrorDigestSummary == 256");
+static_assert(sizeof(LibTpuGraduationTelemetry) == 64,
+              "LibTpuGraduationTelemetry == 64");
 #elif defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L
 _Static_assert(sizeof(PJRT_Extension_Base) == 24, "PJRT_Extension_Base == 24");
 _Static_assert(sizeof(PJRT_Api_Version) == 24, "PJRT_Api_Version == 24");
@@ -5313,6 +5392,8 @@ _Static_assert(sizeof(PJRT_Client_CreateViewOfDeviceBuffer_Args) == 120,
                "PJRT_Client_CreateViewOfDeviceBuffer_Args == 120");
 _Static_assert(sizeof(LibTpuMegascaleErrorDigestSummary) == 256,
                "LibTpuMegascaleErrorDigestSummary == 256");
+_Static_assert(sizeof(LibTpuGraduationTelemetry) == 64,
+               "LibTpuGraduationTelemetry == 64");
 #endif
 /** @endcond */
 

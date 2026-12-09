@@ -161,6 +161,11 @@ unsafe extern "C" fn tfnpd_device_allocator_create(
     })
 }
 
+/// Tracks active [`std::alloc::Layout`] descriptors for raw `TFNPD_DeviceAllocateRaw` blocks.
+static TFNPD_RAW_LAYOUTS: parking_lot::Mutex<
+    std::collections::BTreeMap<usize, std::alloc::Layout>,
+> = parking_lot::Mutex::new(std::collections::BTreeMap::new());
+
 /// Allocates aligned raw memory for TensorFlow `NextPluggableDevice` (`TFNPD_DeviceAllocateRaw`).
 ///
 /// # Arguments
@@ -178,18 +183,19 @@ unsafe extern "C" fn tfnpd_device_allocate_raw(
     num_bytes: usize,
 ) -> *mut std::ffi::c_void {
     crate::pjrt_helpers::ffi_catch_unwind(ptr::null_mut(), || {
-        if num_bytes == 0 {
+        if num_bytes == 0 || num_bytes > (1_usize << 34) {
             return ptr::null_mut();
         }
-        let align = alignment.max(64).next_power_of_two();
-        let mut out_ptr: *mut libc::c_void = ptr::null_mut();
-        // SAFETY: `out_ptr` is a valid stack pointer and `align` is a power-of-two multiple of `sizeof(void*)`.
-        let rc = unsafe { libc::posix_memalign(ptr::addr_of_mut!(out_ptr), align, num_bytes) };
-        if rc == 0 {
-            out_ptr.cast::<std::ffi::c_void>()
-        } else {
-            ptr::null_mut()
-        }
+        let Some(align) = alignment.max(64).checked_next_power_of_two() else {
+            return ptr::null_mut();
+        };
+        let Ok(layout) = std::alloc::Layout::from_size_align(num_bytes, align) else {
+            return ptr::null_mut();
+        };
+        // SAFETY: `layout` has non-zero `num_bytes <= 16 GiB` and valid power-of-two `align`.
+        let out_ptr = unsafe { std::alloc::alloc(layout) };
+        TFNPD_RAW_LAYOUTS.lock().insert(out_ptr.addr(), layout);
+        out_ptr.cast::<std::ffi::c_void>()
     })
 }
 
@@ -208,10 +214,11 @@ unsafe extern "C" fn tfnpd_device_deallocate_raw(
     ptr_raw: *mut std::ffi::c_void,
 ) {
     crate::pjrt_helpers::ffi_catch_unwind((), || {
-        if !ptr_raw.is_null() {
-            // SAFETY: `ptr_raw` was allocated by `libc::posix_memalign`.
+        let removed_layout = TFNPD_RAW_LAYOUTS.lock().remove(&ptr_raw.addr());
+        if let Some(layout) = removed_layout {
+            // SAFETY: `ptr_raw` was allocated by `std::alloc::alloc(layout)` and removed once from `TFNPD_RAW_LAYOUTS`.
             unsafe {
-                libc::free(ptr_raw.cast::<libc::c_void>());
+                std::alloc::dealloc(ptr_raw.cast::<u8>(), layout);
             }
         }
     });
@@ -473,6 +480,7 @@ pub unsafe extern "C" fn TFNPD_InitPlugin(
             }
             return ptr::null();
         }
+        refresh_global_topology();
         // SAFETY: `params` is non-null.
         unsafe {
             (*params).device_type = c"TPU".as_ptr();
@@ -994,8 +1002,17 @@ pub unsafe extern "C" fn TfTpuOrdinalSelector_Create(
         if selector_out.is_null() {
             return;
         }
+        let resolved_cores = if num_cores > 0 {
+            u32::try_from(num_cores).unwrap_or(1)
+        } else {
+            // SAFETY: `global_topology()` returns a valid process-lifetime `TpuTopology` reference.
+            let detected = unsafe {
+                super::topology::TpuTopology_CoreCount(ptr::from_ref(global_topology()), 0)
+            };
+            u32::try_from(detected.max(1)).unwrap_or(1)
+        };
         let handle = Box::into_raw(Box::new(TfTpuOrdinalSelector {
-            inner: TfTpuCoreOrdinalSelector::new(u32::try_from(num_cores.max(1)).unwrap_or(1)),
+            inner: TfTpuCoreOrdinalSelector::new(resolved_cores),
         }));
         // SAFETY: `selector_out` is non-null.
         unsafe {

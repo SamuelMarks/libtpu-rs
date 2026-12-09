@@ -168,6 +168,48 @@ unsafe fn invoke_pjrt_host_recv_callback(
     Ok(Vec::new())
 }
 
+/// Extracts stack-inline `non_donatable_input_indices` from an optional [`crate::pjrt_types::PJRT_ExecuteOptions`] pointer.
+///
+/// # Arguments
+///
+/// * `exec_options` - Optional `PJRT_ExecuteOptions*` pointer passed to `PJRT_LoadedExecutable_Execute`.
+///
+/// # Safety
+///
+/// When `exec_options` is non-null, its `struct_size` must accurately describe readable fields, and
+/// `non_donatable_input_indices` (when non-null) must reference `num_non_donatable_input_indices` `i64` values.
+unsafe fn extract_non_donatable_indices(
+    exec_options: *const crate::pjrt_types::PJRT_ExecuteOptions,
+) -> smallvec::SmallVec<[usize; 8]> {
+    let mut out = smallvec::SmallVec::new();
+    // SAFETY: `exec_options` is null or a valid `PJRT_ExecuteOptions*`.
+    let Some(opts) = (unsafe { exec_options.as_ref() }) else {
+        return out;
+    };
+    let min_sz = std::mem::offset_of!(
+        crate::pjrt_types::PJRT_ExecuteOptions,
+        num_non_donatable_input_indices
+    ) + size_of::<usize>();
+    if opts.struct_size >= min_sz
+        && !opts.non_donatable_input_indices.is_null()
+        && opts.num_non_donatable_input_indices > 0
+    {
+        // SAFETY: `opts.non_donatable_input_indices` points to `opts.num_non_donatable_input_indices` `i64` elements.
+        let raw_slice = unsafe {
+            std::slice::from_raw_parts(
+                opts.non_donatable_input_indices,
+                opts.num_non_donatable_input_indices,
+            )
+        };
+        for &raw_idx in raw_slice {
+            if let Ok(idx) = usize::try_from(raw_idx) {
+                out.push(idx);
+            }
+        }
+    }
+    out
+}
+
 /// Executes a loaded program on a single device slot, writing output buffers and completion event.
 ///
 /// # Arguments
@@ -180,7 +222,7 @@ unsafe fn invoke_pjrt_host_recv_callback(
 /// * `dev_args_ptr` - Pointer to input `PJRT_Buffer*` array.
 /// * `dev_outs_ptr` - Pointer to output `PJRT_Buffer*` array.
 /// * `complete_ev_out` - Optional output `PJRT_Event*` pointer.
-/// * `exec_options` - Optional `PJRT_ExecuteOptions*` carrying host `send_callbacks`/`recv_callbacks`.
+/// * `exec_options` - Optional `PJRT_ExecuteOptions*` carrying host `send_callbacks`/`recv_callbacks` and `non_donatable_input_indices`.
 ///
 /// # Safety
 ///
@@ -205,7 +247,7 @@ unsafe fn execute_single_device_slot(
         // SAFETY: `dev_args_ptr` is non-null and points to `num_args` input buffer pointers.
         unsafe { std::slice::from_raw_parts(dev_args_ptr, num_args) }
     };
-    let mut core_inputs: smallvec::SmallVec<[&libtpu_core::pjrt::PjrtCoreBuffer; 8]> =
+    let mut core_inputs: smallvec::SmallVec<[&libtpu_core::pjrt::PjrtCoreBuffer; 16]> =
         smallvec::SmallVec::with_capacity(arg_slice.len());
     for &b_ptr in arg_slice {
         if b_ptr.is_null() {
@@ -218,13 +260,16 @@ unsafe fn execute_single_device_slot(
     }
     let mem_space = libtpu_core::types::MemorySpaceId(i32::try_from(dev_id.0 * 3).unwrap_or(0));
     // SAFETY: `exec_options` is null or a valid `PJRT_ExecuteOptions*`.
+    let non_donatable = unsafe { extract_non_donatable_indices(exec_options) };
+    // SAFETY: `exec_options` is null or a valid `PJRT_ExecuteOptions*`.
     let opts_opt = unsafe { exec_options.as_ref() };
     let has_host_cb = opts_opt.is_some_and(|o| o.num_send_ops > 0 || o.num_recv_ops > 0);
     let outs = if let Some(opts) = opts_opt.filter(|_| has_host_cb) {
-        loaded_ref.execute_on_device_with_host_io(
+        loaded_ref.execute_on_device_with_host_io_and_options(
             dev_id,
             mem_space,
             &core_inputs,
+            &non_donatable,
             // SAFETY: `opts` was validated as a live `PJRT_ExecuteOptions` reference.
             |channel_id, bytes| unsafe {
                 invoke_pjrt_host_send_callback(opts, dev_idx, channel_id, bytes)
@@ -233,19 +278,24 @@ unsafe fn execute_single_device_slot(
             |channel_id| unsafe { invoke_pjrt_host_recv_callback(opts, dev_idx, channel_id) },
         )?
     } else {
-        loaded_ref.execute_on_device(dev_id, mem_space, &core_inputs)?
+        loaded_ref.execute_on_device_with_options(
+            dev_id,
+            mem_space,
+            &core_inputs,
+            &non_donatable,
+        )?
     };
     for (idx, out_buf) in outs.into_iter().enumerate() {
-        let out_handle = Box::into_raw(Box::new(PJRT_Buffer::new(out_buf, dev_ptr, mem_ptr)));
+        let out_handle = crate::pjrt_helpers::alloc_pooled_pjrt_buffer(PJRT_Buffer::new(
+            out_buf, dev_ptr, mem_ptr,
+        ));
         // SAFETY: Writing output buffer handle at `idx`.
         unsafe {
             *dev_outs_ptr.add(idx) = out_handle;
         }
     }
     if !complete_ev_out.is_null() {
-        let ev = Box::into_raw(Box::new(crate::pjrt_types::PJRT_Event {
-            inner: libtpu_core::pjrt::PjrtCoreEvent::ready_ok(),
-        }));
+        let ev = crate::pjrt_helpers::box_ready_event();
         // SAFETY: `complete_ev_out` points to a valid `PJRT_Event*` slot.
         unsafe {
             *complete_ev_out = ev;
@@ -254,7 +304,8 @@ unsafe fn execute_single_device_slot(
     Ok(())
 }
 
-/// Executes a lock-step SPMD program simultaneously across all `n_devs` addressable devices.
+/// Executes a lock-step SPMD program simultaneously across all `n_devs` addressable devices
+/// using stack-inline [`smallvec::SmallVec`] marshaling and pooled FFI output/event handles.
 ///
 /// # Arguments
 ///
@@ -272,7 +323,9 @@ unsafe fn execute_multi_device_spmd(
     n_devs: usize,
     num_args: usize,
 ) -> Result<(), LibTpuError> {
-    let mut per_dev_vecs: Vec<Vec<&libtpu_core::pjrt::PjrtCoreBuffer>> = Vec::with_capacity(n_devs);
+    let mut per_dev_vecs: smallvec::SmallVec<
+        [smallvec::SmallVec<[&libtpu_core::pjrt::PjrtCoreBuffer; 16]>; 8],
+    > = smallvec::SmallVec::with_capacity(n_devs);
     for dev_idx in 0..n_devs {
         let arg_slice: &[*const PJRT_Buffer] = if num_args == 0 {
             &[]
@@ -286,18 +339,31 @@ unsafe fn execute_multi_device_spmd(
                 unsafe { std::slice::from_raw_parts(row_ptr, num_args) }
             }
         };
-        let mut dev_in = Vec::with_capacity(num_args);
+        let mut dev_in: smallvec::SmallVec<[&libtpu_core::pjrt::PjrtCoreBuffer; 16]> =
+            smallvec::SmallVec::with_capacity(num_args);
         for &b_ptr in arg_slice {
-            // SAFETY: `b_ptr` is a valid `PJRT_Buffer*`.
+            if b_ptr.is_null() {
+                return Err(LibTpuError::NullPointer {
+                    parameter: "argument_buffer",
+                });
+            }
+            // SAFETY: `b_ptr` was checked non-null and is a valid `PJRT_Buffer*`.
             dev_in.push(unsafe { &(*b_ptr).inner });
         }
         per_dev_vecs.push(dev_in);
     }
-    let per_dev_slices: Vec<&[&libtpu_core::pjrt::PjrtCoreBuffer]> =
-        per_dev_vecs.iter().map(Vec::as_slice).collect();
-    let all_outs = loaded
-        .inner
-        .execute_all_devices(libtpu_core::types::MemorySpaceId(0), &per_dev_slices)?;
+    let per_dev_slices: smallvec::SmallVec<[&[&libtpu_core::pjrt::PjrtCoreBuffer]; 8]> =
+        per_dev_vecs
+            .iter()
+            .map(smallvec::SmallVec::as_slice)
+            .collect();
+    // SAFETY: `args.options` is null or a valid `PJRT_ExecuteOptions*`.
+    let non_donatable = unsafe { extract_non_donatable_indices(args.options) };
+    let all_outs = loaded.inner.execute_all_devices_with_options(
+        libtpu_core::types::MemorySpaceId(0),
+        &per_dev_slices,
+        &non_donatable,
+    )?;
     for (dev_idx, (dev_outs, &dev_ptr)) in all_outs.into_iter().zip(&loaded.device_ptrs).enumerate()
     {
         // SAFETY: `dev_ptr` is owned by the client.
@@ -305,16 +371,16 @@ unsafe fn execute_multi_device_spmd(
         // SAFETY: `args.output_lists` has `n_devs` rows.
         let dev_outs_ptr = unsafe { *args.output_lists.add(dev_idx) };
         for (o_idx, out_buf) in dev_outs.into_iter().enumerate() {
-            let out_handle = Box::into_raw(Box::new(PJRT_Buffer::new(out_buf, dev_ptr, mem_ptr)));
+            let out_handle = crate::pjrt_helpers::alloc_pooled_pjrt_buffer(PJRT_Buffer::new(
+                out_buf, dev_ptr, mem_ptr,
+            ));
             // SAFETY: Writing output buffer handle at `o_idx`.
             unsafe {
                 *dev_outs_ptr.add(o_idx) = out_handle;
             }
         }
         if !args.device_complete_events.is_null() {
-            let ev = Box::into_raw(Box::new(crate::pjrt_types::PJRT_Event {
-                inner: libtpu_core::pjrt::PjrtCoreEvent::ready_ok(),
-            }));
+            let ev = crate::pjrt_helpers::box_ready_event();
             // SAFETY: Writing completion event for `dev_idx`.
             unsafe {
                 *args.device_complete_events.add(dev_idx) = ev;
@@ -3528,6 +3594,289 @@ mod tests {
             };
             assert!(PJRT_LoadedExecutable_Destroy(ptr::addr_of_mut!(del_z_le).cast()).is_null());
 
+            let mut destroy_cli = PJRT_Client_Destroy_Args {
+                struct_size: size_of::<PJRT_Client_Destroy_Args>(),
+                extension_start: ptr::null_mut(),
+                client,
+            };
+            assert!(PJRT_Client_Destroy(ptr::addr_of_mut!(destroy_cli).cast()).is_null());
+        }
+    }
+
+    #[test]
+    fn test_phase3_zero_copy_buffer_donation_handle_slabs_strided_h2d_and_tf_ordinal() {
+        // SAFETY: Exercising PJRT C ABI buffer donation, non_donatable_input_indices, conflict errors,
+        // thread-local slab pooling, 2D strided H2D gather, and 4-chip TfTpuOrdinalSelector.
+        unsafe {
+            let mut create_args = PJRT_Client_Create_Args {
+                struct_size: size_of::<PJRT_Client_Create_Args>(),
+                extension_start: ptr::null_mut(),
+                create_options: ptr::null(),
+                num_options: 0,
+                kv_get_callback: ptr::null(),
+                kv_get_user_arg: ptr::null_mut(),
+                kv_put_callback: None,
+                kv_put_user_arg: ptr::null_mut(),
+                kv_try_get_callback: ptr::null(),
+                kv_try_get_user_arg: ptr::null_mut(),
+                client: ptr::null_mut(),
+            };
+            assert!(PJRT_Client_Create(ptr::addr_of_mut!(create_args).cast()).is_null());
+            let client = create_args.client;
+            assert!(!client.is_null());
+            let dev0 = (&*client)
+                .addressable_device_ptrs
+                .first()
+                .copied()
+                .unwrap_or(ptr::null_mut());
+
+            // 1. Compile StableHLO with `tf.aliasing_output = 0 : i32` and `jax.buffer_donor = true`
+            let mlir_donate = br"
+module @adamw_donate {
+  func.func @main(%param: tensor<4xf32> {tf.aliasing_output = 0 : i32}, %grad: tensor<4xf32> {jax.buffer_donor = true}) -> (tensor<4xf32>, tensor<4xf32>) {
+    %p_next = stablehlo.subtract %param, %grad : tensor<4xf32>
+    %g_sq = stablehlo.multiply %grad, %grad : tensor<4xf32>
+    return %p_next, %g_sq : tensor<4xf32>, tensor<4xf32>
+  }
+}
+";
+            let prog = PJRT_Program {
+                struct_size: size_of::<PJRT_Program>(),
+                extension_start: ptr::null_mut(),
+                code: mlir_donate.as_ptr().cast::<c_char>(),
+                code_size: mlir_donate.len(),
+                format: c"mlir".as_ptr(),
+                format_size: 4,
+            };
+            let mut comp_args = crate::pjrt_types::PJRT_Client_Compile_Args {
+                struct_size: size_of::<crate::pjrt_types::PJRT_Client_Compile_Args>(),
+                extension_start: ptr::null_mut(),
+                client,
+                program: ptr::addr_of!(prog),
+                compile_options: ptr::null(),
+                compile_options_size: 0,
+                executable: ptr::null_mut(),
+            };
+            let compiler_lock = crate::TEST_GLOBAL_COMPILER_LOCK.lock();
+            assert!(crate::PJRT_Client_Compile(ptr::addr_of_mut!(comp_args).cast()).is_null());
+            let loaded = comp_args.executable;
+            assert!(!loaded.is_null());
+            assert_eq!((*loaded).inner.executable.program.buffer_donations.len(), 2);
+
+            // Re-compile identical program to verify `TfnpdExecutableCache` hit
+            let (hits_before, _, _) =
+                libtpu_core::runtime_state::global_shared_runtime_state().executable_cache_stats();
+            let mut comp_cached = comp_args;
+            comp_cached.executable = ptr::null_mut();
+            assert!(crate::PJRT_Client_Compile(ptr::addr_of_mut!(comp_cached).cast()).is_null());
+            let (hits_after, _, _) =
+                libtpu_core::runtime_state::global_shared_runtime_state().executable_cache_stats();
+            drop(compiler_lock);
+            assert!(hits_after > hits_before);
+            let mut del_cached = PJRT_LoadedExecutable_Destroy_Args {
+                struct_size: size_of::<PJRT_LoadedExecutable_Destroy_Args>(),
+                extension_start: ptr::null_mut(),
+                executable: comp_cached.executable,
+            };
+            assert!(PJRT_LoadedExecutable_Destroy(ptr::addr_of_mut!(del_cached).cast()).is_null());
+
+            let dims = [4_i64];
+            let p_vals = [10.0_f32, 20.0, 30.0, 40.0];
+            let g_vals = [1.0_f32, 2.0, 3.0, 4.0];
+            let mut b0: *mut PJRT_Buffer = ptr::null_mut();
+            let mut b1: *mut PJRT_Buffer = ptr::null_mut();
+            assert_eq!(
+                crate::libtpu_rs_buffer_from_host(
+                    client,
+                    0,
+                    11,
+                    dims.as_ptr(),
+                    1,
+                    p_vals.as_ptr().cast::<u8>(),
+                    16,
+                    ptr::addr_of_mut!(b0),
+                )
+                .code,
+                0
+            );
+            assert_eq!(
+                crate::libtpu_rs_buffer_from_host(
+                    client,
+                    0,
+                    11,
+                    dims.as_ptr(),
+                    1,
+                    g_vals.as_ptr().cast::<u8>(),
+                    16,
+                    ptr::addr_of_mut!(b1),
+                )
+                .code,
+                0
+            );
+            let orig_b0_addr = (*b0).inner.address;
+            let orig_b1_addr = (*b1).inner.address;
+
+            // Execute with `non_donatable_input_indices = [0, 1]` -> neither buffer is donated!
+            let non_donatable = [0_i64, 1_i64];
+            let exec_opts = crate::pjrt_types::PJRT_ExecuteOptions {
+                struct_size: size_of::<crate::pjrt_types::PJRT_ExecuteOptions>(),
+                extension_start: ptr::null_mut(),
+                send_callbacks: ptr::null(),
+                recv_callbacks: ptr::null(),
+                num_send_ops: 0,
+                num_recv_ops: 0,
+                launch_id: 1,
+                pad: 0,
+                non_donatable_input_indices: non_donatable.as_ptr(),
+                num_non_donatable_input_indices: non_donatable.len(),
+                context: ptr::null_mut(),
+            };
+            let in_row: [*const PJRT_Buffer; 2] = [b0, b1];
+            let in_lists: [*const *const PJRT_Buffer; 1] = [in_row.as_ptr()];
+            let mut out_row: [*mut PJRT_Buffer; 2] = [ptr::null_mut(); 2];
+            let out_lists: [*mut *mut PJRT_Buffer; 1] = [out_row.as_mut_ptr()];
+            let mut ev_out: *mut crate::pjrt_types::PJRT_Event = ptr::null_mut();
+            let mut exec_args = crate::pjrt_types::PJRT_LoadedExecutable_Execute_Args {
+                struct_size: size_of::<crate::pjrt_types::PJRT_LoadedExecutable_Execute_Args>(),
+                extension_start: ptr::null_mut(),
+                executable: loaded,
+                options: ptr::addr_of!(exec_opts),
+                argument_lists: in_lists.as_ptr(),
+                num_devices: 1,
+                num_args: 2,
+                output_lists: out_lists.as_ptr(),
+                device_complete_events: ptr::addr_of_mut!(ev_out),
+                execute_device: dev0,
+            };
+            assert!(PJRT_LoadedExecutable_Execute(ptr::addr_of_mut!(exec_args).cast()).is_null());
+            assert!(!(*b0).inner.is_deleted());
+            assert!(!(*b1).inner.is_deleted());
+            assert_ne!((*out_row[0]).inner.address, orig_b0_addr);
+            crate::libtpu_rs_buffer_destroy(out_row[0]);
+            crate::libtpu_rs_buffer_destroy(out_row[1]);
+            let mut ev_del = crate::pjrt_types::PJRT_Event_Destroy_Args {
+                struct_size: size_of::<crate::pjrt_types::PJRT_Event_Destroy_Args>(),
+                extension_start: ptr::null_mut(),
+                event: ev_out,
+            };
+            assert!(crate::PJRT_Event_Destroy(ptr::addr_of_mut!(ev_del).cast()).is_null());
+            let (pooled_bufs, pooled_evs) = crate::pjrt_helpers::pooled_handle_slab_counts();
+            assert!(pooled_bufs >= 2);
+            assert!(pooled_evs >= 1);
+
+            // Execute WITHOUT `non_donatable_input_indices` -> zero-copy in-place donation!
+            exec_args.options = ptr::null();
+            out_row = [ptr::null_mut(); 2];
+            ev_out = ptr::null_mut();
+            assert!(PJRT_LoadedExecutable_Execute(ptr::addr_of_mut!(exec_args).cast()).is_null());
+            assert!((*b0).inner.is_deleted());
+            assert!((*b1).inner.is_deleted());
+            assert_eq!((*out_row[0]).inner.address, orig_b0_addr);
+            assert_eq!((*out_row[1]).inner.address, orig_b1_addr);
+            let mut host_out0 = [0.0_f32; 4];
+            assert_eq!(
+                crate::libtpu_rs_buffer_to_host(
+                    out_row[0],
+                    host_out0.as_mut_ptr().cast::<u8>(),
+                    16,
+                )
+                .code,
+                0
+            );
+            assert_eq!(host_out0, [9.0_f32, 18.0, 27.0, 36.0]);
+
+            // Re-executing with already-deleted `b0` must return `BufferDonationAliasConflict`!
+            let mut conflict_out: [*mut PJRT_Buffer; 2] = [ptr::null_mut(); 2];
+            let conflict_lists: [*mut *mut PJRT_Buffer; 1] = [conflict_out.as_mut_ptr()];
+            exec_args.output_lists = conflict_lists.as_ptr();
+            exec_args.device_complete_events = ptr::null_mut();
+            let conflict_err = PJRT_LoadedExecutable_Execute(ptr::addr_of_mut!(exec_args).cast());
+            assert!(!conflict_err.is_null());
+            assert!(
+                (*conflict_err)
+                    .error
+                    .to_string()
+                    .contains("Buffer donation alias conflict")
+            );
+            drop(Box::from_raw(conflict_err));
+
+            crate::libtpu_rs_buffer_destroy(b0);
+            crate::libtpu_rs_buffer_destroy(b1);
+            crate::libtpu_rs_buffer_destroy(out_row[0]);
+            crate::libtpu_rs_buffer_destroy(out_row[1]);
+            ev_del.event = ev_out;
+            assert!(crate::PJRT_Event_Destroy(ptr::addr_of_mut!(ev_del).cast()).is_null());
+
+            // 2. Strided 2D transpose (`[4, 16]`) and column-slice (`[16, 8]`) H2D gather fast paths
+            let mat_4x4: [f32; 16] = [
+                1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0, 10.0, 11.0, 12.0, 13.0, 14.0, 15.0,
+                16.0,
+            ];
+            let dims_2d = [4_i64, 4_i64];
+            let transpose_strides = [4_i64, 16_i64];
+            let mut h2d_args = crate::pjrt_types::PJRT_Client_BufferFromHostBuffer_Args {
+                struct_size: size_of::<crate::pjrt_types::PJRT_Client_BufferFromHostBuffer_Args>(),
+                extension_start: ptr::null_mut(),
+                client,
+                data: mat_4x4.as_ptr().cast(),
+                element_type: 11, // F32
+                pad0: 0,
+                dims: dims_2d.as_ptr(),
+                num_dims: 2,
+                byte_strides: transpose_strides.as_ptr(),
+                num_byte_strides: 2,
+                host_buffer_semantics: 0,
+                pad1: 0,
+                device: dev0,
+                memory: ptr::null_mut(),
+                device_layout: ptr::null_mut(),
+                done_with_host_buffer: ptr::null_mut(),
+                out_buffer: ptr::null_mut(),
+            };
+            assert!(
+                crate::PJRT_Client_BufferFromHostBuffer(ptr::addr_of_mut!(h2d_args).cast())
+                    .is_null()
+            );
+            let mut transposed = [0.0_f32; 16];
+            assert_eq!(
+                crate::libtpu_rs_buffer_to_host(
+                    h2d_args.out_buffer,
+                    transposed.as_mut_ptr().cast::<u8>(),
+                    64,
+                )
+                .code,
+                0
+            );
+            assert_eq!(transposed[0], 1.0);
+            assert_eq!(transposed[1], 5.0);
+            assert_eq!(transposed[2], 9.0);
+            assert_eq!(transposed[3], 13.0);
+            crate::libtpu_rs_buffer_destroy(h2d_args.out_buffer);
+
+            // 3. TensorFlow `TfTpuOrdinalSelector_Create(..., -1)` auto-detecting all host TPU cores
+            let mut selector: *mut crate::TfTpuOrdinalSelector = ptr::null_mut();
+            crate::legacy_tf_api::TfTpuOrdinalSelector_Create(ptr::addr_of_mut!(selector), -1);
+            assert!(!selector.is_null());
+            let mut seen_ordinals = std::collections::BTreeSet::new();
+            for _ in 0..4 {
+                let mut seed: u64 = 0;
+                let mut ord_out: i64 = 0;
+                let ord = crate::legacy_tf_api::TfTpuOrdinalSelector_GetOrdinal(
+                    selector,
+                    ptr::addr_of_mut!(seed),
+                    ptr::addr_of_mut!(ord_out),
+                );
+                seen_ordinals.insert(ord);
+            }
+            assert!(seen_ordinals.len() >= 2);
+            crate::legacy_tf_api::TfTpuOrdinalSelector_Destroy(selector);
+
+            let mut del_exec = PJRT_LoadedExecutable_Destroy_Args {
+                struct_size: size_of::<PJRT_LoadedExecutable_Destroy_Args>(),
+                extension_start: ptr::null_mut(),
+                executable: loaded,
+            };
+            assert!(PJRT_LoadedExecutable_Destroy(ptr::addr_of_mut!(del_exec).cast()).is_null());
             let mut destroy_cli = PJRT_Client_Destroy_Args {
                 struct_size: size_of::<PJRT_Client_Destroy_Args>(),
                 extension_start: ptr::null_mut(),

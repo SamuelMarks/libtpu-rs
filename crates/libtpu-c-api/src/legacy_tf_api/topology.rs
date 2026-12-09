@@ -10,7 +10,16 @@ use super::*;
 ///
 /// * `cfg` - Runtime configuration describing generation and host/chip bounds.
 fn build_topology_from_config(cfg: &TpuInitConfig) -> TpuTopology {
-    let hal = SimulatedTpuHal::new(cfg);
+    let mut effective_cfg = cfg.clone();
+    if std::env::var_os("TPU_CHIPS_PER_HOST_BOUNDS").is_none()
+        && std::env::var_os("LIBTPU_INIT_ARGS").is_none()
+    {
+        let sysfs_pci = std::path::Path::new("/sys/bus/pci/devices");
+        if sysfs_pci.exists() {
+            effective_cfg.apply_sysfs_hardware_defaults(sysfs_pci);
+        }
+    }
+    let hal = SimulatedTpuHal::new(&effective_cfg);
     let spec = hal.topology_spec();
     let core_locations: Vec<TpuCoreLocation> = spec
         .devices

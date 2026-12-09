@@ -202,6 +202,159 @@ fn write_protodesc_catalog(fds: &FileDescriptorSet, out_dir: &Path) -> std::io::
     std::fs::write(out_dir.join("generated_protodesc_catalog.rs"), cat)
 }
 
+/// Formats a `u64` value as an underscore-grouped hex literal (`0x0000_0000_0042_2000`) satisfying
+/// `-D clippy::unreadable-literal`.
+///
+/// # Arguments
+///
+/// * `val` - 64-bit unsigned integer to format.
+fn fmt_hex_u64(val: u64) -> String {
+    format!(
+        "0x{:04x}_{:04x}_{:04x}_{:04x}",
+        (val >> 48) & 0xFFFF,
+        (val >> 32) & 0xFFFF,
+        (val >> 16) & 0xFFFF,
+        val & 0xFFFF
+    )
+}
+
+/// Emits `OUT_DIR/generated_csr_catalog.rs` from interned CSR register paths and parsed rows.
+///
+/// # Arguments
+///
+/// * `interned_names` - Deduplicated register path string pool.
+/// * `rows` - Parsed `(gen_lit, name_idx, bar, offset, width_bits, reset_val, access_lit)` tuples.
+/// * `out_dir` - Cargo `OUT_DIR` directory.
+///
+/// # Errors
+///
+/// Returns [`std::io::Error`] if writing `generated_csr_catalog.rs` fails.
+fn write_generated_csr_catalog_rs(
+    interned_names: &[String],
+    rows: &[(&'static str, usize, u8, u64, u32, u64, &'static str)],
+    out_dir: &Path,
+) -> std::io::Result<()> {
+    let mut out = String::with_capacity(rows.len() * 140 + interned_names.len() * 120);
+    for (idx, name) in interned_names.iter().enumerate() {
+        let _ = writeln!(out, "/// Interned CSR register path #{idx}.");
+        let _ = writeln!(out, "const CSR_INTERNED_PATH_{idx}: &str = {name:?};");
+    }
+    let _ = writeln!(
+        out,
+        "/// Pre-compiled static CSR register catalog across all 8 Cloud TPU generations (`V2..=V7x`)."
+    );
+    let _ = writeln!(out, "const GENERATED_CSR_CATALOG: &[CsrCatalogEntry] = &[");
+    for &(gen_lit, name_idx, bar, off, width, rst, acc_lit) in rows {
+        let off_hex = fmt_hex_u64(off);
+        let rst_hex = fmt_hex_u64(rst);
+        let _ = writeln!(
+            out,
+            "    CsrCatalogEntry {{ generation: {gen_lit}, full_path: CSR_INTERNED_PATH_{name_idx}, bar_index: {bar}, byte_offset: {off_hex}, width_bits: {width}, reset_value: {rst_hex}, access: {acc_lit} }},"
+        );
+    }
+    let _ = writeln!(out, "];");
+    std::fs::write(out_dir.join("generated_csr_catalog.rs"), out)
+}
+
+/// Generates `OUT_DIR/generated_csr_catalog.rs` and `OUT_DIR/csr_register_map.json.br` by
+/// interning shared CSR register path strings across all 8 generations and Brotli-compressing
+/// `docs/reverse_engineering/csr_register_map.json`.
+///
+/// # Arguments
+///
+/// * `manifest_dir` - `CARGO_MANIFEST_DIR` of `libtpu-core`.
+/// * `out_dir` - Cargo `OUT_DIR` directory receiving generated CSR artifacts.
+///
+/// # Errors
+///
+/// Returns [`std::io::Error`] if reading `csr_register_map.json` or writing generated files fails.
+fn generate_interned_csr_catalog(manifest_dir: &Path, out_dir: &Path) -> std::io::Result<()> {
+    let json_path = manifest_dir.join("../../docs/reverse_engineering/csr_register_map.json");
+    println!("cargo:rerun-if-changed={}", json_path.display());
+    let raw_json = std::fs::read_to_string(&json_path)?;
+
+    let mut compressed = Vec::new();
+    {
+        let mut writer = brotli::CompressorWriter::new(&mut compressed, 4096, 9, 20);
+        std::io::Write::write_all(&mut writer, raw_json.as_bytes())?;
+    }
+    std::fs::write(out_dir.join("csr_register_map.json.br"), compressed)?;
+
+    let mut interned_names: Vec<String> = Vec::with_capacity(2600);
+    let mut name_to_idx: BTreeMap<String, usize> = BTreeMap::new();
+    let mut rows: Vec<(&'static str, usize, u8, u64, u32, u64, &'static str)> =
+        Vec::with_capacity(2800);
+
+    let mut current_gen = "TpuGeneration::V4";
+    let mut pending_name = String::new();
+    let mut pending_bar: u8 = 2;
+    let mut pending_offset: u64 = 0;
+    let mut pending_width: u32 = 64;
+    let mut pending_reset: u64 = 0;
+
+    for raw_line in raw_json.lines() {
+        let trimmed = raw_line.trim();
+        if trimmed.starts_with("\"V2\":") {
+            current_gen = "TpuGeneration::V2";
+        } else if trimmed.starts_with("\"V3\":") {
+            current_gen = "TpuGeneration::V3";
+        } else if trimmed.starts_with("\"V4\":") {
+            current_gen = "TpuGeneration::V4";
+        } else if trimmed.starts_with("\"V4Lite\":") {
+            current_gen = "TpuGeneration::V4Lite";
+        } else if trimmed.starts_with("\"V5e\":") {
+            current_gen = "TpuGeneration::V5e";
+        } else if trimmed.starts_with("\"V5p\":") {
+            current_gen = "TpuGeneration::V5p";
+        } else if trimmed.starts_with("\"V6e\":") {
+            current_gen = "TpuGeneration::V6e";
+        } else if trimmed.starts_with("\"V7x\":") {
+            current_gen = "TpuGeneration::V7x";
+        } else if let Some(rest) = trimmed.strip_prefix("\"name\": \"") {
+            pending_name = String::from(rest.trim_end_matches("\","));
+        } else if let Some(rest) = trimmed.strip_prefix("\"bar\": ") {
+            pending_bar = rest.trim_end_matches(',').parse::<u8>().unwrap_or(2);
+        } else if let Some(rest) = trimmed.strip_prefix("\"offset\": \"") {
+            let val = rest.trim_end_matches("\",");
+            let hex = val.strip_prefix("0x").unwrap_or(val);
+            pending_offset = u64::from_str_radix(hex, 16).unwrap_or(0);
+        } else if let Some(rest) = trimmed.strip_prefix("\"width_bits\": ") {
+            pending_width = rest.trim_end_matches(',').parse::<u32>().unwrap_or(64);
+        } else if let Some(rest) = trimmed.strip_prefix("\"reset_value\": \"") {
+            let val = rest.trim_end_matches("\",");
+            let hex = val.strip_prefix("0x").unwrap_or(val);
+            pending_reset = u64::from_str_radix(hex, 16).unwrap_or(0);
+        } else if let Some(rest) = trimmed.strip_prefix("\"access\": \"") {
+            let val = rest.trim_end_matches(',').trim_end_matches('"');
+            let access_lit = match val {
+                "RO" => "CsrAccessPermission::ReadOnly",
+                "WO" => "CsrAccessPermission::WriteOnly",
+                "W1C" | "RW1C" => "CsrAccessPermission::WriteOneToClear",
+                _ => "CsrAccessPermission::ReadWrite",
+            };
+            let name_idx = if let Some(&idx) = name_to_idx.get(&pending_name) {
+                idx
+            } else {
+                let idx = interned_names.len();
+                interned_names.push(pending_name.clone());
+                name_to_idx.insert(pending_name.clone(), idx);
+                idx
+            };
+            rows.push((
+                current_gen,
+                name_idx,
+                pending_bar,
+                pending_offset,
+                pending_width,
+                pending_reset,
+                access_lit,
+            ));
+        }
+    }
+
+    write_generated_csr_catalog_rs(&interned_names, &rows, out_dir)
+}
+
 /// Entrypoint for `libtpu-core` `cargo` build script execution.
 ///
 /// # Errors
@@ -213,16 +366,37 @@ fn main() -> std::io::Result<()> {
     proto_codegen::clean_stale_generated_rs(&out_dir)?;
 
     let (golden_fds, combined_fds) = proto_codegen::load_golden_and_combined_fds(&manifest_dir)?;
-    std::fs::write(
-        out_dir.join("libtpu_file_descriptor_set.bin"),
-        golden_fds.encode_to_vec(),
-    )?;
+    let golden_bytes = golden_fds.encode_to_vec();
+    let golden_prefix_len = golden_bytes.len();
+    let golden_names: std::collections::BTreeSet<&str> = golden_fds
+        .file
+        .iter()
+        .filter_map(|f| f.name.as_deref())
+        .collect();
+    let ext_only_fds = FileDescriptorSet {
+        file: combined_fds
+            .file
+            .iter()
+            .filter(|f| f.name.as_deref().is_none_or(|n| !golden_names.contains(n)))
+            .cloned()
+            .collect(),
+    };
+    let mut combined_wire_bytes = golden_bytes;
+    combined_wire_bytes.extend_from_slice(&ext_only_fds.encode_to_vec());
     write_protodesc_catalog(&golden_fds, &out_dir)?;
 
     std::fs::write(
         out_dir.join("libtpu_combined_file_descriptor_set.bin"),
-        combined_fds.encode_to_vec(),
+        &combined_wire_bytes,
     )?;
+    let prefix_hex = fmt_hex_u64(u64::try_from(golden_prefix_len).unwrap_or(0));
+    std::fs::write(
+        out_dir.join("generated_fds_prefix_len.rs"),
+        format!(
+            "/// Byte length of the base 738-file `protodesc_cold` prefix inside [`EMBEDDED_COMBINED_FILE_DESCRIPTOR_SET_BYTES`].\npub const EMBEDDED_GOLDEN_FDS_PREFIX_LEN: usize = {prefix_hex};\n"
+        ),
+    )?;
+    generate_interned_csr_catalog(&manifest_dir, &out_dir)?;
 
     // Emit canonical `<pkg>.rs` files into `libtpu-core` OUT_DIR for 1:1 `proto-sync` auditing,
     // then overwrite `generated_proto_include.rs` with zero-cost re-exports from `libtpu-proto-s0..s5`.

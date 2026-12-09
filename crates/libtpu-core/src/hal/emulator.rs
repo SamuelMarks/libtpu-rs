@@ -13,7 +13,12 @@
 pub mod core_engine;
 /// Virtual `PCIe` `VFIO`/`Gasket` device backend (`VirtualVfioGasketDevice`).
 pub mod device;
-/// Cache-blocked (`64x64x64`) and `std::thread::scope` multi-threaded host GEMM & convolution kernels.
+/// Fused online-softmax `FlashAttention`, `SlicedDiagonalDot`, and `FP8` kernels.
+///
+pub mod flash_attention;
+/// Multi-versioned SIMD register-blocked GEMM micro-kernels and `FP8`/`BF16` lookup codecs.
+pub mod simd_microkernels;
+/// Cache-blocked (`64x64x64`) and persistent worker-pool host GEMM & convolution kernels.
 pub mod tiled_gemm;
 
 pub use core_engine::{
@@ -28,6 +33,19 @@ pub use device::{
     BAR2_OUTPUT_ADDR_TABLE_OFFSET, BAR2_OUTPUT_COUNT_CSR_OFFSET, BAR2_OUTPUT_LEN_TABLE_OFFSET,
     BAR2_SC_IMEM_LEN_CSR_OFFSET, VirtualVfioGasketDevice, encode_device_hbm_iova,
     unpack_device_hbm_iova,
+};
+pub use flash_attention::{
+    eval_batched_gemm_bytes_with_fp8_fusion, eval_flash_attention_fused_bytes,
+    eval_flash_attention_fused_bytes_with_slice, eval_flash_attention_fused_f32,
+    eval_sliced_diagonal_dot_bytes, eval_sliced_diagonal_dot_to_f32,
+    pack_panel_from_bf16_quantized_fp8, try_convert_fast_float_bytes,
+};
+pub use simd_microkernels::{
+    bf16_to_f8e4m3fn_lut, build_f8e4m3fn_to_f32_lut, build_f8e5m2_to_f32_lut,
+    convert_bf16_bytes_to_f8e4m3fn_fast, convert_f32_bytes_to_f8e4m3fn_fast, decode_f8e4m3fn_lut,
+    decode_f8e5m2_lut, dispatch_packed_microkernel_checked, f8e4m3fn_to_f32_lut, f8e5m2_to_f32_lut,
+    microkernel_generic_portable, microkernel_scalar_portable_4x8, unpack_f8e4m3fn_slice_to_f32,
+    unpack_f8e5m2_slice_to_f32, validate_microkernel_panel_bounds,
 };
 pub use tiled_gemm::{
     GEMM_KC, GEMM_MC, GEMM_NC, GEMM_PARALLEL_THRESHOLD, GEMM_TILE_DIM, GemmWorkDescriptor,

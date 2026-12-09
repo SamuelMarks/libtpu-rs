@@ -196,7 +196,7 @@ def inject_dropin_binaries_into_wheel(wheel_path: Path, repo_root: Path) -> None
     entries[record_name] = record_buf.getvalue().encode("utf-8")
 
     tmp_wheel = wheel_path.with_suffix(".whl.tmp")
-    with zipfile.ZipFile(tmp_wheel, "w", compression=zipfile.ZIP_DEFLATED) as zout:
+    with zipfile.ZipFile(tmp_wheel, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=9) as zout:
         for arc_name in sorted(entries):
             zout.writestr(arc_name, entries[arc_name])
     tmp_wheel.replace(wheel_path)

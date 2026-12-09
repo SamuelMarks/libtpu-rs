@@ -860,6 +860,16 @@ class _PjrtLoadedExecutableAddressableDevicesArgs(ctypes.Structure):
     ]
 
 
+class _LibTpuCStatus(ctypes.Structure):
+    """C ABI structure matching `LibTpuCStatus` (`16` bytes)."""
+
+    _fields_ = [
+        ("code", ctypes.c_int32),
+        ("pad", ctypes.c_int32),
+        ("message", ctypes.c_void_p),
+    ]
+
+
 class _PjrtLoadedExecutableFingerprintArgs(ctypes.Structure):
     """C ABI structure matching `PJRT_LoadedExecutable_Fingerprint_Args` (`40` bytes)."""
 
@@ -1061,6 +1071,24 @@ def _load_cdll() -> ctypes.CDLL:
         ctypes.c_size_t,
     ]
     lib.libtpu_rs_executable_buffer_assignment_proto.restype = ctypes.c_size_t
+
+    lib.libtpu_rs_status_free.argtypes = [_LibTpuCStatus]
+    lib.libtpu_rs_status_free.restype = None
+
+    lib.libtpu_rs_buffer_is_deleted.argtypes = [ctypes.c_void_p]
+    lib.libtpu_rs_buffer_is_deleted.restype = ctypes.c_bool
+
+    lib.libtpu_rs_execute_with_options.argtypes = [
+        ctypes.c_void_p,
+        ctypes.c_uint32,
+        ctypes.c_void_p,
+        ctypes.c_size_t,
+        ctypes.c_void_p,
+        ctypes.c_size_t,
+        ctypes.c_void_p,
+        ctypes.c_size_t,
+    ]
+    lib.libtpu_rs_execute_with_options.restype = _LibTpuCStatus
 
     _CDLL_CACHE[lib_path] = lib
     return lib
@@ -1358,6 +1386,14 @@ class TpuBuffer:
             self._lib.PJRT_Buffer_Destroy(ctypes.byref(del_args))
             self._handle = ctypes.c_void_p(0)
 
+    def is_deleted(self) -> bool:
+        """Returns `True` if this buffer has been closed or donated in-place.
+
+        Returns:
+            `True` when the buffer handle is null or logically deleted via donation.
+        """
+        return bool(self._lib.libtpu_rs_buffer_is_deleted(self._handle))
+
     def __enter__(self) -> TpuBuffer:
         """Enters a context manager block returning `self`.
 
@@ -1482,6 +1518,55 @@ class TpuExecutable:
             Output `TpuBuffer` produced by the execution.
         """
         return self.execute_multi(device_id, inputs, num_outputs=1)[0]
+
+    def execute_with_options(
+        self,
+        device_id: int,
+        inputs: Sequence[TpuBuffer],
+        non_donatable_indices: Sequence[int] = (),
+        num_outputs: int = 1,
+    ) -> list[TpuBuffer]:
+        """Executes the compiled program honoring zero-copy buffer donation and overrides.
+
+        Args:
+            device_id: Logical TPU device ID.
+            inputs: Sequence of input `TpuBuffer` objects.
+            non_donatable_indices: 0-based input parameter indices excluded from donation.
+            num_outputs: Number of output buffers produced by the executable.
+
+        Returns:
+            List of output `TpuBuffer` objects.
+
+        Raises:
+            TpuError: If execution fails or a donated buffer was already deleted.
+        """
+        in_arr = (ctypes.c_void_p * len(inputs))(*(b._handle.value or 0 for b in inputs))
+        nd_arr = (ctypes.c_int64 * len(non_donatable_indices))(*non_donatable_indices)
+        out_arr = (ctypes.c_void_p * num_outputs)()
+        st: _LibTpuCStatus = self._lib.libtpu_rs_execute_with_options(
+            self._handle,
+            device_id,
+            ctypes.addressof(in_arr),
+            len(inputs),
+            ctypes.addressof(nd_arr),
+            len(non_donatable_indices),
+            ctypes.addressof(out_arr),
+            num_outputs,
+        )
+        if int(st.code) != 0:
+            msg = ctypes.string_at(int(st.message or 0)).decode("utf-8", errors="replace")
+            code = int(st.code)
+            self._lib.libtpu_rs_status_free(st)
+            raise TpuError(code, msg)
+        results: list[TpuBuffer] = []
+        for idx in range(num_outputs):
+            buf = TpuBuffer(self._lib, ctypes.c_void_p(int(out_arr[idx] or 0)), 1, device_id)
+            elem_count = 1
+            for dim in buf.shape():
+                elem_count *= dim
+            buf._num_elements = elem_count
+            results.append(buf)
+        return results
 
     def execute_sharded(
         self,
@@ -3779,16 +3864,6 @@ def compute_ici_route(
             src_x, src_y, src_z, dst_x, dst_y, dst_z, 1 if wrap_around else 0
         )
     )
-
-
-class _LibTpuCStatus(ctypes.Structure):
-    """C ABI structure matching `LibTpuCStatus` (`16` bytes)."""
-
-    _fields_ = [
-        ("code", ctypes.c_int32),
-        ("pad", ctypes.c_int32),
-        ("message", ctypes.c_void_p),
-    ]
 
 
 def register_custom_call_target(target_name: str, handler_addr: int) -> None:

@@ -15,6 +15,7 @@ Validates numerical parity against the `jax` CPU reference backend across:
 
 from __future__ import annotations
 
+import json
 import os
 import re
 import subprocess
@@ -570,3 +571,117 @@ def test_jax_zero_arg_iota_constants_and_pmap_collectives() -> None:
     expected_row = np.arange(n_chips * 4, dtype=np.float32).reshape(n_chips, 4).sum(axis=0)
     for idx in range(n_chips):
         np.testing.assert_allclose(np.asarray(pmap_out[idx]), expected_row, rtol=1e-5, atol=1e-5)
+
+
+def test_jax_donate_argnums_and_offline_tpu7x_ironwood_107_catalog(tmp_path: Path) -> None:
+    """Verifies `donate_argnums` in-place AdamW step and all 107 workloads on offline `TPU7x`.
+
+    Args:
+        tmp_path: Pytest temporary directory fixture for the `TPU7x` worker JSON report.
+    """
+    tpu_devs, cpu_dev = _tpu_and_cpu_devices()
+
+    def _adamw_step(
+        param: Any,
+        exp_avg: Any,
+        exp_avg_sq: Any,
+        grad: Any,
+    ) -> tuple[Any, Any, Any]:
+        """Applies one fused AdamW parameter update step suitable for zero-copy buffer donation.
+
+        Args:
+            param: Parameter tensor donated in-place (`donate_argnums=(0, 1, 2)`).
+            exp_avg: First-moment accumulator tensor donated in-place.
+            exp_avg_sq: Second-moment accumulator tensor donated in-place.
+            grad: Gradient tensor (non-donated).
+
+        Returns:
+            Updated `(param_next, exp_avg_next, exp_avg_sq_next)` tuple.
+        """
+        m_next = 0.9 * exp_avg + 0.1 * grad
+        v_next = 0.999 * exp_avg_sq + 0.001 * (grad * grad)
+        p_next = param * 0.9999 - 0.01 * m_next / (jnp.sqrt(v_next) + 1.0e-8)
+        return (p_next, m_next, v_next)
+
+    p_np = np.array([1.0, -2.0, 3.0, -4.0], dtype=np.float32)
+    m_np = np.zeros(4, dtype=np.float32)
+    v_np = np.zeros(4, dtype=np.float32)
+    g_np = np.array([0.2, -0.4, 0.1, -0.3], dtype=np.float32)
+
+    p_tpu = jax.device_put(p_np, tpu_devs[0])
+    m_tpu = jax.device_put(m_np, tpu_devs[0])
+    v_tpu = jax.device_put(v_np, tpu_devs[0])
+    g_tpu = jax.device_put(g_np, tpu_devs[0])
+    donating_jit = jax.jit(_adamw_step, donate_argnums=(0, 1, 2))
+    p_out, m_out, v_out = donating_jit(p_tpu, m_tpu, v_tpu, g_tpu)
+    p_ref, m_ref, v_ref = jax.jit(_adamw_step)(
+        jax.device_put(p_np, cpu_dev),
+        jax.device_put(m_np, cpu_dev),
+        jax.device_put(v_np, cpu_dev),
+        jax.device_put(g_np, cpu_dev),
+    )
+    np.testing.assert_allclose(np.asarray(p_out), np.asarray(p_ref), rtol=1e-5, atol=1e-5)
+    np.testing.assert_allclose(np.asarray(m_out), np.asarray(m_ref), rtol=1e-5, atol=1e-5)
+    np.testing.assert_allclose(np.asarray(v_out), np.asarray(v_ref), rtol=1e-5, atol=1e-5)
+    assert p_tpu.is_deleted()
+
+    # Spawn an offline `TPU7x` (`Ironwood`, `0x1ae0:0x0076`) 4-chip worker executing all 107
+    # differential JAX workloads (`100` core + `7` `llm_scale`), including binary-VLIW (`iwc`)
+    # compilation, `FlashAttention`, `SparseCore` V3 `1M`-row Adagrad, and 4-chip `shard_map`.
+    repo_root = Path(__file__).resolve().parents[2]
+    default_lib = os.environ.get("TPU_LIBRARY_PATH") or libtpu.get_library_path()
+    sibling_release = Path(default_lib.replace("/debug/", "/release/"))
+    lib_path = str(sibling_release) if sibling_release.is_file() else default_lib
+    v7x_env = os.environ.copy()
+    py_root = str(repo_root / "python")
+    existing_pp = v7x_env.get("PYTHONPATH", "")
+    v7x_env["PYTHONPATH"] = f"{py_root}{os.pathsep}{existing_pp}" if existing_pp else py_root
+    v7x_env["TPU_LIBRARY_PATH"] = lib_path
+    if sys.platform != "linux":
+        v7x_env["PJRT_NAMES_AND_LIBRARY_PATHS"] = f"tpu:{lib_path}"
+    else:
+        v7x_env.pop("PJRT_NAMES_AND_LIBRARY_PATHS", None)
+    v7x_env["JAX_PLATFORMS"] = "tpu,cpu"
+    v7x_env["LIBTPU_INIT_ARGS"] = "--tpu_generation=v7x --tpu_chips_per_host_bounds=2,2,1"
+    detected_minor = _detect_jax_pjrt_minor_version(lib_path)
+    if detected_minor is not None:
+        v7x_env["LIBTPU_PJRT_API_MINOR_VERSION"] = detected_minor
+
+    out_json = tmp_path / "tpu7x_ironwood_107.json"
+    runner = (
+        "import json, sys, libtpu, libtpu.sdk as sdk; "
+        f"sys.path.insert(0, {str(repo_root / 'scripts')!r}); "
+        "import live_jax_differential as ljd; "
+        "specs = ljd.get_workload_catalog(include_llm_scale=True); "
+        "rep = ljd.run_worker_pass('v7x_ironwood', specs=specs, warm_runs=1); "
+        "grad = sdk.get_graduation_telemetry(); "
+        "client = libtpu.TpuClient(); "
+        "exe = client.compile("
+        "'module @iwc { func.func public @main(%x: tensor<4xf32>) -> tensor<4xf32> { "
+        "%0 = stablehlo.add %x, %x : tensor<4xf32> return %0 : tensor<4xf32> } }'); "
+        "ser = exe.serialize(); vliw = exe.disassemble_vliw(); "
+        "exe.close(); client.close(); "
+        "rep['aot_wire_len'] = len(ser); "
+        "rep['vliw_head'] = vliw[:120]; "
+        "rep['flash_fusions'] = grad.flash_attention_fusions; "
+        "rep['sparsecore_fusions'] = grad.sparsecore_embedding_fusions; "
+        f"open({str(out_json)!r}, 'w', encoding='utf-8').write(json.dumps(rep))"
+    )
+    proc = subprocess.run(
+        [sys.executable, "-c", runner],
+        env=v7x_env,
+        capture_output=True,
+        text=True,
+        timeout=240,
+        check=False,
+    )
+    assert proc.returncode == 0, f"TPU7x offline suite failed:\n{proc.stdout}\n{proc.stderr}"
+    report = json.loads(out_json.read_text(encoding="utf-8"))
+    assert report["device_count"] == 4
+    workloads = report["workloads"]
+    assert len(workloads) == 107
+    failures = {k: v["error"] for k, v in workloads.items() if v["status"] != "OK"}
+    assert not failures, f"TPU7x Ironwood workload failures: {failures}"
+    assert int(report["aot_wire_len"]) <= 300
+    assert int(report["flash_fusions"]) >= 1
+    assert int(report["sparsecore_fusions"]) >= 1

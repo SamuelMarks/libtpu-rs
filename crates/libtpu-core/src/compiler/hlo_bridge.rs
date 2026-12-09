@@ -1948,3 +1948,146 @@ pub fn hlo_module_proto_to_stablehlo(proto: &HloModuleProto) -> LibTpuResult<Ast
         ..AstModule::default()
     })
 }
+
+/// Fast O(1)-prefiltered binary `xla::HloModuleProto` / `xla::HloModuleProtoWithConfig` decoder.
+///
+/// Avoids UTF-8 lossy allocation and MLIR AST lexing on TensorFlow `TFNPD` (`XLA_TPU_JIT`)
+/// `@tf.function(jit_compile=True)` binary protobuf payloads.
+///
+/// # Arguments
+///
+/// * `code` - Raw program bytes (with any leading `ML\xefR` magic already stripped).
+#[must_use]
+pub fn try_decode_binary_hlo_module_fast(code: &[u8]) -> Option<HloModuleProto> {
+    use crate::proto::{HloModuleProtoWithConfig, ProtoSchemaMessage as _};
+    let trimmed_start = code
+        .iter()
+        .position(|b| !b.is_ascii_whitespace())
+        .and_then(|idx| code.get(idx..))
+        .unwrap_or(&[]);
+    if trimmed_start.is_empty()
+        || trimmed_start.starts_with(b"module")
+        || trimmed_start.starts_with(b"func.")
+        || trimmed_start.starts_with(b"HloModule")
+        || trimmed_start.starts_with(b"ENTRY")
+        || trimmed_start.starts_with(b"//")
+        || trimmed_start.starts_with(b"#")
+        || trimmed_start.starts_with(b"%")
+    {
+        return None;
+    }
+    HloModuleProto::decode_proto(code)
+        .ok()
+        .filter(|m| !m.computations.is_empty())
+        .or_else(|| {
+            HloModuleProtoWithConfig::decode_proto(code)
+                .ok()
+                .and_then(|w| w.hlo_module)
+                .filter(|m| !m.computations.is_empty())
+        })
+}
+
+/// Extracts validated [`crate::types::BufferDonationPair`] mappings from an [`HloModuleProto`]
+/// (`input_output_alias` + `buffer_donor`) and optional `alias_passthrough_params` compile option.
+///
+/// # Arguments
+///
+/// * `proto` - Decoded [`HloModuleProto`] carrying `input_output_alias` and/or `buffer_donor`.
+/// * `parameter_shapes` - Lowered entry parameter shapes.
+/// * `output_shapes` - Lowered entry output shapes.
+/// * `output_slots` - Lowered register slot indices corresponding to `output_shapes`.
+/// * `alias_passthrough_params` - Whether `ExecutableBuildOptionsProto::alias_passthrough_params` is set.
+#[must_use]
+pub fn extract_buffer_donations_from_hlo_proto(
+    proto: &HloModuleProto,
+    parameter_shapes: &[crate::types::Shape],
+    output_shapes: &[crate::types::Shape],
+    output_slots: &[usize],
+    alias_passthrough_params: bool,
+) -> Vec<crate::types::BufferDonationPair> {
+    use crate::types::{BufferDonationPair, OutputSlotIndex, ParameterSlotIndex};
+    let mut pairs: Vec<BufferDonationPair> = Vec::new();
+    let mut claimed_params = BTreeSet::new();
+    let mut claimed_outputs = BTreeSet::new();
+
+    if let Some(io_alias) = proto.input_output_alias.as_ref() {
+        for entry in &io_alias.entries {
+            let Ok(p_idx) = usize::try_from(entry.parameter_number) else {
+                continue;
+            };
+            let o_idx = entry
+                .output_shape_index
+                .first()
+                .and_then(|&v| usize::try_from(v).ok())
+                .unwrap_or(0);
+            if let (Some(p_sh), Some(o_sh)) =
+                (parameter_shapes.get(p_idx), output_shapes.get(o_idx))
+                && p_sh.on_device_byte_size() == o_sh.on_device_byte_size()
+                && !claimed_params.contains(&p_idx)
+                && !claimed_outputs.contains(&o_idx)
+                && let (Ok(p_u32), Ok(o_u32)) = (u32::try_from(p_idx), u32::try_from(o_idx))
+            {
+                claimed_params.insert(p_idx);
+                claimed_outputs.insert(o_idx);
+                pairs.push(BufferDonationPair::new(
+                    ParameterSlotIndex(p_u32),
+                    OutputSlotIndex(o_u32),
+                    entry.kind == 2,
+                ));
+            }
+        }
+    }
+
+    if let Some(donors) = proto.buffer_donor.as_ref() {
+        for donor in &donors.entries {
+            let Ok(p_idx) = usize::try_from(donor.parameter_number) else {
+                continue;
+            };
+            if claimed_params.contains(&p_idx) {
+                continue;
+            }
+            let Some(p_sh) = parameter_shapes.get(p_idx) else {
+                continue;
+            };
+            let p_bytes = p_sh.on_device_byte_size();
+            for (o_idx, o_sh) in output_shapes.iter().enumerate() {
+                if !claimed_outputs.contains(&o_idx)
+                    && o_sh.on_device_byte_size() == p_bytes
+                    && let (Ok(p_u32), Ok(o_u32)) = (u32::try_from(p_idx), u32::try_from(o_idx))
+                {
+                    claimed_params.insert(p_idx);
+                    claimed_outputs.insert(o_idx);
+                    pairs.push(BufferDonationPair::new(
+                        ParameterSlotIndex(p_u32),
+                        OutputSlotIndex(o_u32),
+                        false,
+                    ));
+                    break;
+                }
+            }
+        }
+    }
+
+    if alias_passthrough_params {
+        for (o_idx, &slot) in output_slots.iter().enumerate() {
+            if slot < parameter_shapes.len()
+                && !claimed_params.contains(&slot)
+                && !claimed_outputs.contains(&o_idx)
+                && let (Some(p_sh), Some(o_sh)) =
+                    (parameter_shapes.get(slot), output_shapes.get(o_idx))
+                && p_sh.on_device_byte_size() == o_sh.on_device_byte_size()
+                && let (Ok(p_u32), Ok(o_u32)) = (u32::try_from(slot), u32::try_from(o_idx))
+            {
+                claimed_params.insert(slot);
+                claimed_outputs.insert(o_idx);
+                pairs.push(BufferDonationPair::new(
+                    ParameterSlotIndex(p_u32),
+                    OutputSlotIndex(o_u32),
+                    false,
+                ));
+            }
+        }
+    }
+
+    pairs
+}

@@ -42,12 +42,130 @@ pub fn box_pjrt_error(error: LibTpuError) -> *mut PJRT_Error {
     Box::into_raw(Box::new(PJRT_Error { error, c_message }))
 }
 
-/// Allocates a heap-backed, immediately completed [`PJRT_Event`].
+/// Maximum number of recycled handles retained per thread in [`TLS_PJRT_BUFFER_SLAB`] and [`TLS_PJRT_EVENT_SLAB`].
+const MAX_TLS_POOL_HANDLES: usize = 256;
+
+/// Recycled heap allocation slot retaining a stable `Box<MaybeUninit<T>>` address inside a free-list.
+#[repr(transparent)]
+struct PooledBoxSlot<T>(Box<std::mem::MaybeUninit<T>>);
+
+thread_local! {
+    /// Per-thread slab free-list of uninitialized `PJRT_Buffer` heap allocations.
+    static TLS_PJRT_BUFFER_SLAB: std::cell::RefCell<Vec<PooledBoxSlot<PJRT_Buffer>>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+
+    /// Per-thread slab free-list of uninitialized `PJRT_Event` heap allocations.
+    static TLS_PJRT_EVENT_SLAB: std::cell::RefCell<Vec<PooledBoxSlot<PJRT_Event>>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Allocates or reuses a thread-local pooled [`PJRT_Buffer`] handle box without heap churn.
+///
+/// # Arguments
+///
+/// * `buffer` - Initialized [`PJRT_Buffer`] value to place in a heap handle slot.
+#[must_use]
+pub(crate) fn alloc_pooled_pjrt_buffer(buffer: PJRT_Buffer) -> *mut PJRT_Buffer {
+    let popped = TLS_PJRT_BUFFER_SLAB
+        .try_with(|cell| cell.borrow_mut().pop())
+        .ok()
+        .flatten();
+    if let Some(mut slot) = popped {
+        slot.0.write(buffer);
+        Box::into_raw(slot.0).cast::<PJRT_Buffer>()
+    } else {
+        Box::into_raw(Box::new(buffer))
+    }
+}
+
+/// Deletes the inner core buffer, drops `buffer` in place, and returns its backing box
+/// to [`TLS_PJRT_BUFFER_SLAB`] when capacity permits.
+///
+/// # Arguments
+///
+/// * `buffer` - Non-null `PJRT_Buffer*` allocated by [`alloc_pooled_pjrt_buffer`] or `Box::into_raw`.
+///
+/// # Safety
+///
+/// `buffer` must be a valid, uniquely owned heap-allocated `PJRT_Buffer*`.
+pub(crate) unsafe fn recycle_pooled_pjrt_buffer(buffer: *mut PJRT_Buffer) {
+    // SAFETY: `MaybeUninit<PJRT_Buffer>` is `#[repr(transparent)]` over `PJRT_Buffer` and `buffer` is uniquely owned.
+    let mut slot = unsafe { Box::from_raw(buffer.cast::<std::mem::MaybeUninit<PJRT_Buffer>>()) };
+    // SAFETY: `buffer` points to an initialized `PJRT_Buffer` which we delete and drop exactly once.
+    unsafe {
+        let buf_ref = slot.assume_init_mut();
+        let _ = buf_ref.inner.delete();
+        ptr::drop_in_place(buf_ref);
+    }
+    let _ = TLS_PJRT_BUFFER_SLAB.try_with(|cell| {
+        let mut vec = cell.borrow_mut();
+        if vec.len() < MAX_TLS_POOL_HANDLES {
+            vec.push(PooledBoxSlot(slot));
+        }
+    });
+}
+
+/// Allocates or reuses a thread-local pooled [`PJRT_Event`] handle box without heap churn.
+///
+/// # Arguments
+///
+/// * `event` - Initialized [`PJRT_Event`] value to place in a heap handle slot.
+#[must_use]
+pub(crate) fn alloc_pooled_pjrt_event(event: PJRT_Event) -> *mut PJRT_Event {
+    let popped = TLS_PJRT_EVENT_SLAB
+        .try_with(|cell| cell.borrow_mut().pop())
+        .ok()
+        .flatten();
+    if let Some(mut slot) = popped {
+        slot.0.write(event);
+        Box::into_raw(slot.0).cast::<PJRT_Event>()
+    } else {
+        Box::into_raw(Box::new(event))
+    }
+}
+
+/// Drops `event` in place and returns its backing box to [`TLS_PJRT_EVENT_SLAB`] when capacity permits.
+///
+/// # Arguments
+///
+/// * `event` - Non-null `PJRT_Event*` allocated by [`alloc_pooled_pjrt_event`] or `Box::into_raw`.
+///
+/// # Safety
+///
+/// `event` must be a valid, uniquely owned heap-allocated `PJRT_Event*`.
+pub(crate) unsafe fn recycle_pooled_pjrt_event(event: *mut PJRT_Event) {
+    // SAFETY: `MaybeUninit<PJRT_Event>` is `#[repr(transparent)]` over `PJRT_Event` and `event` is uniquely owned.
+    let mut slot = unsafe { Box::from_raw(event.cast::<std::mem::MaybeUninit<PJRT_Event>>()) };
+    // SAFETY: `event` points to an initialized `PJRT_Event` which we drop exactly once.
+    unsafe {
+        ptr::drop_in_place(slot.assume_init_mut());
+    }
+    let _ = TLS_PJRT_EVENT_SLAB.try_with(|cell| {
+        let mut vec = cell.borrow_mut();
+        if vec.len() < MAX_TLS_POOL_HANDLES {
+            vec.push(PooledBoxSlot(slot));
+        }
+    });
+}
+
+/// Returns `(pooled_buffer_slots, pooled_event_slots)` currently resident on the calling thread's slab free-lists.
+#[must_use]
+pub fn pooled_handle_slab_counts() -> (usize, usize) {
+    let bufs = TLS_PJRT_BUFFER_SLAB
+        .try_with(|c| c.borrow().len())
+        .unwrap_or(0);
+    let evs = TLS_PJRT_EVENT_SLAB
+        .try_with(|c| c.borrow().len())
+        .unwrap_or(0);
+    (bufs, evs)
+}
+
+/// Allocates a pooled, immediately completed [`PJRT_Event`].
 #[must_use]
 pub(crate) fn box_ready_event() -> *mut PJRT_Event {
-    Box::into_raw(Box::new(PJRT_Event {
+    alloc_pooled_pjrt_event(PJRT_Event {
         inner: libtpu_core::pjrt::PjrtCoreEvent::ready_ok(),
-    }))
+    })
 }
 
 /// Allocates a heap-backed [`LibtpuSdk_Error`] from a [`LibTpuError`].

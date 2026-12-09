@@ -808,7 +808,11 @@ impl LloBundle {
 
         let is_mxu = matches!(
             bundle.opcode,
-            TpuOpCode::DotGeneralF32 | TpuOpCode::Convolution | TpuOpCode::DynamicConv
+            TpuOpCode::DotGeneralF32
+                | TpuOpCode::Convolution
+                | TpuOpCode::DynamicConv
+                | TpuOpCode::FlashAttentionFused
+                | TpuOpCode::SlicedDiagonalDot
         );
         let is_xunary = matches!(
             bundle.opcode,
@@ -827,6 +831,7 @@ impl LloBundle {
                 | TpuOpCode::Iota
                 | TpuOpCode::Gather
                 | TpuOpCode::Scatter
+                | TpuOpCode::SparseCoreEmbeddingUpdateFused
         );
         let is_collective = matches!(
             bundle.opcode,
@@ -852,13 +857,26 @@ impl LloBundle {
         let opt_et = bundle.attrs.output_shape.as_ref().map(|s| s.element_type);
         let elem_code = opt_et.map_or(11_u8, |et| u8::try_from(et.as_raw()).unwrap_or(11));
 
+        let in0_et = bundle.attrs.input_shapes.first().map(|s| s.element_type);
+        let has_fused_fp8 = bundle.attrs.dot_fp8_quantize.any()
+            || bundle
+                .attrs
+                .sliced_diagonal_dot
+                .is_some_and(|s| s.lhs_quantize_fp8_e4m3 || s.rhs_quantize_fp8_e4m3);
+
         let mxu_slot = if is_mxu {
-            let prec = match opt_et {
-                Some(ElementType::Bf16 | ElementType::F16) => 0,
-                Some(
-                    ElementType::S8 | ElementType::U8 | ElementType::F8E4M3Fn | ElementType::F8E5M2,
-                ) => 2,
-                _ => 1,
+            let prec = if has_fused_fp8 || matches!(in0_et, Some(ElementType::F8E4M3Fn)) {
+                3
+            } else if matches!(in0_et, Some(ElementType::F8E5M2)) {
+                4
+            } else {
+                match opt_et {
+                    Some(ElementType::Bf16 | ElementType::F16) => 0,
+                    Some(ElementType::F8E4M3Fn) => 3,
+                    Some(ElementType::F8E5M2) => 4,
+                    Some(ElementType::S8 | ElementType::U8) => 2,
+                    _ => 1,
+                }
             };
             MatrixMxuSlot {
                 opcode: op_byte,

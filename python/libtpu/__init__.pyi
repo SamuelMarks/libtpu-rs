@@ -384,6 +384,10 @@ class TpuBuffer:
         """Releases the underlying `PJRT_Buffer` handle."""
         ...
 
+    def is_deleted(self) -> bool:
+        """Returns `True` if this buffer has been closed or donated in-place."""
+        ...
+
     def __enter__(self) -> TpuBuffer:
         """Enters a context manager block returning `self`."""
         ...
@@ -426,6 +430,23 @@ class TpuExecutable:
         Args:
             device_id: Logical TPU device ordinal.
             inputs: Sequence of input `TpuBuffer` instances.
+            num_outputs: Number of output buffers produced by the executable.
+        """
+        ...
+
+    def execute_with_options(
+        self,
+        device_id: int,
+        inputs: Sequence[TpuBuffer],
+        non_donatable_indices: Sequence[int] = (),
+        num_outputs: int = 1,
+    ) -> list[TpuBuffer]:
+        """Executes the compiled program honoring zero-copy buffer donation and overrides.
+
+        Args:
+            device_id: Logical TPU device ordinal.
+            inputs: Sequence of input `TpuBuffer` instances.
+            non_donatable_indices: 0-based input parameter indices excluded from donation.
             num_outputs: Number of output buffers produced by the executable.
         """
         ...

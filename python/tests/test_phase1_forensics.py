@@ -1413,7 +1413,7 @@ def test_differential_oracle_full_coverage(tmp_path: Path) -> None:
         sym_tr = do.symbolize_sequencer_trace(sku_gen, golden_ev)
         assert do.validate_golden_bringup_transitions(sku_gen, sym_tr) is True
 
-    # Exercise `equals` zero-poll predicate, unknown ioctl, and validation error branches
+    # Exercise `equals` zero-poll predicate, VFIO ioctl, unknown ioctl, and validation error paths
     zero_poll_events = [
         do.MmioTraceEvent(
             seq=1, kind="mmio_read", fd_or_bar=0, offset_or_cmd=0xDEAD, value_or_size=1
@@ -1421,11 +1421,44 @@ def test_differential_oracle_full_coverage(tmp_path: Path) -> None:
         do.MmioTraceEvent(
             seq=2, kind="mmio_read", fd_or_bar=0, offset_or_cmd=0xDEAD, value_or_size=0
         ),
-        do.MmioTraceEvent(seq=3, kind="ioctl", fd_or_bar=3, offset_or_cmd=0x9999, value_or_size=0),
+        do.MmioTraceEvent(
+            seq=3, kind="ioctl", fd_or_bar=3, offset_or_cmd=0x0000_3B6E, value_or_size=0x3B
+        ),
+        do.MmioTraceEvent(seq=4, kind="ioctl", fd_or_bar=3, offset_or_cmd=0x9999, value_or_size=0),
     ]
     zp_tr = do.symbolize_sequencer_trace("v4", zero_poll_events, csr_lookup={})
     assert zp_tr[0].poll_predicate == "equals"
-    assert zp_tr[1].register_name == "IOCTL_0x00009999"
+    assert zp_tr[1].register_name == "VFIO_DEVICE_SET_IRQS"
+    assert zp_tr[2].register_name == "IOCTL_0x00009999"
+
+    # Read-only `capture_hib_trace_report` + `--capture-hib-trace` CLI branches
+    with pytest.raises(do.DifferentialOracleError, match="Unsupported capture-hib-trace"):
+        do.capture_hib_trace_report("v2")
+    synth_rep = do.capture_hib_trace_report("v5e", library_path=real_lib)
+    assert synth_rep["trace_source"] == "synthesized_golden_readonly"
+    assert synth_rep["dot128_aot_summary"] is not None
+    jsonl_file = tmp_path / "live_hib.jsonl"
+    jsonl_file.write_text(trace_jsonl, encoding="utf-8")
+    live_rep = do.capture_hib_trace_report("v4", trace_jsonl_path=jsonl_file)
+    assert live_rep["trace_source"] == "live_ld_preload_jsonl"
+    hib_out = tmp_path / "hib" / "v6e_capture.json"
+    assert (
+        do.main(
+            [
+                "--capture-hib-trace",
+                "v6e",
+                "--library",
+                str(real_lib),
+                "--trace-jsonl",
+                str(jsonl_file),
+                "--output",
+                str(hib_out),
+            ]
+        )
+        == 0
+    )
+    assert hib_out.is_file()
+    assert do.main(["--capture-hib-trace", "v5p"]) == 0
 
     with pytest.raises(do.DifferentialOracleError, match="Unsupported golden bring-up SKU"):
         do.synthesize_golden_bringup_trace("v2")

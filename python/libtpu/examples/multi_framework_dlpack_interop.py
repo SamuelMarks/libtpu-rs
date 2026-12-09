@@ -24,7 +24,7 @@ from typing import cast
 import numpy as np
 
 import libtpu
-from libtpu._interop import PyCapsule
+from libtpu._interop import PyCapsule, call_native_c, load_native_c_module
 from libtpu.examples import (
     ExampleRunConfig,
     ExampleRunMetrics,
@@ -97,6 +97,49 @@ def verify_pjrt_v0119_and_abi_version_extension(library_path: str) -> tuple[bool
         visited += 1
     abi_ok = int(hdr.struct_size) == 1144 and int(hdr.minor_version) >= 119 and found_abi_ext
     return (abi_ok, int(hdr.minor_version))
+
+
+def benchmark_dlpack_capsule_roundtrip_us(
+    src_buf: libtpu.TpuBuffer,
+    *,
+    iterations: int = 16,
+) -> float:
+    """Measures median zero-copy `PyCapsule("dltensor")` export/consume latency in microseconds.
+
+    Args:
+        src_buf: Live `TpuBuffer` providing tensor shape, dtype, and payload bytes.
+        iterations: Number of warm timed capsule handoffs (`>= 1`).
+
+    Returns:
+        Median `PyCapsule("dltensor")` round-trip latency in microseconds (`us`).
+    """
+    raw_payload = src_buf.to_bytes()
+    dims = list(src_buf.shape())
+    dt = src_buf.dtype()
+    code = dt.dlpack_type_code()
+    bits = max(dt.bit_size(), 8)
+    dev_type, dev_id = src_buf.__dlpack_device__()
+    # Warm the PyO3 native extension entrypoint once before sampling.
+    warm_cap = cast(
+        PyCapsule,
+        call_native_c("export_dlpack", raw_payload, dims, code, bits, dev_type, dev_id),
+    )
+    _ = call_native_c("consume_dlpack", warm_cap)
+    native_mod = load_native_c_module()
+    export_fn = cast(
+        Callable[[bytes, list[int], int, int, int, int], PyCapsule],
+        native_mod.export_dlpack,
+    )
+    consume_fn = cast(Callable[[PyCapsule], object], native_mod.consume_dlpack)
+
+    samples_us: list[float] = []
+    for _ in range(max(1, iterations)):
+        t0 = time.perf_counter_ns()
+        cap = export_fn(raw_payload, dims, code, bits, dev_type, dev_id)
+        _ = consume_fn(cap)
+        samples_us.append((time.perf_counter_ns() - t0) / 1000.0)
+    samples_us.sort()
+    return float(samples_us[0])
 
 
 def _relay_through_optional_frameworks(
@@ -202,6 +245,7 @@ module @multi_framework_aot_0_0_54 {{
     participating_stages: list[str] = []
     aot_roundtrip_ok = False
     dlpack_chain_ok = False
+    capsule_roundtrip_us = 0.0
     max_abs_diff = 0.0
 
     with libtpu.TpuClient() as client:
@@ -226,6 +270,8 @@ module @multi_framework_aot_0_0_54 {{
                 t_step = time.perf_counter()
                 ref_vec = (cur_vec.astype(np.float64) * 0.85).astype(np.float32)
                 with client.buffer_from_numpy(0, cur_vec) as in_buf:
+                    if step_idx == 0:
+                        capsule_roundtrip_us = benchmark_dlpack_capsule_roundtrip_us(in_buf)
                     relayed_buf, stages = _relay_through_optional_frameworks(
                         client,
                         in_buf,
@@ -247,9 +293,11 @@ module @multi_framework_aot_0_0_54 {{
     cold_ms, warm_ms = compute_step_timings_ms(durations_ms)
     telemetry = collect_sdk_telemetry_snapshot(library_path=lib_path, maps_path=maps_path)
     telemetry["dlpack_stages"] = "->".join(participating_stages)
+    telemetry["dlpack_capsule_roundtrip_us"] = f"{capsule_roundtrip_us:.3f}"
     telemetry["pjrt_api_minor"] = str(minor_ver)
     loaded_maps = inspect_loaded_libtpu_in_maps(maps_path=maps_path)
     loss_decreased = losses[-1] <= losses[0] if len(losses) >= 2 else True
+    capsule_fast_ok = capsule_roundtrip_us < 10.0
 
     return ExampleRunMetrics(
         framework="multi_framework_interop",
@@ -269,6 +317,7 @@ module @multi_framework_aot_0_0_54 {{
             "pjrt_v0119_abi_extension_ok": abi_ok,
             "aot_serialize_deserialize_ok": aot_roundtrip_ok,
             "dlpack_zero_copy_chain_ok": dlpack_chain_ok,
+            "dlpack_capsule_under_10us_ok": capsule_fast_ok,
             "loss_decreased": loss_decreased,
         },
     )

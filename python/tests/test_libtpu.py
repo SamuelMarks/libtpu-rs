@@ -1259,3 +1259,46 @@ def test_phase5_telemetry_and_autotune_controls() -> None:
         libtpu.set_autotune_level(99)
     libtpu.set_autotune_level(0)
     assert libtpu.get_autotune_level() == 0
+
+
+def test_graduation_telemetry_and_buffer_donation_options() -> None:
+    """Verifies `GraduationTelemetry`, zero-copy donation, and `non_donatable_indices`."""
+    donating_mlir = (
+        "module @donate_add {\n"
+        "  func.func public @main("
+        "%arg0: tensor<4xf32> {tf.aliasing_output = 0 : i32}, "
+        "%arg1: tensor<4xf32>) -> tensor<4xf32> {\n"
+        "    %0 = stablehlo.add %arg0, %arg1 : tensor<4xf32>\n"
+        "    return %0 : tensor<4xf32>\n"
+        "  }\n"
+        "}\n"
+    )
+    with libtpu.TpuClient() as client, client.compile(donating_mlir, fmt="mlir") as exe:
+        b0 = client.buffer_from_floats(0, [1.0, 2.0, 3.0, 4.0])
+        b1 = client.buffer_from_floats(0, [10.0, 20.0, 30.0, 40.0])
+        assert not b0.is_deleted()
+        kept_outs = exe.execute_with_options(0, [b0, b1], non_donatable_indices=[0])
+        assert kept_outs[0].to_float_list() == [11.0, 22.0, 33.0, 44.0]
+        assert not b0.is_deleted()
+        kept_outs[0].close()
+
+        donated_outs = exe.execute_with_options(0, [b0, b1])
+        assert donated_outs[0].to_float_list() == [11.0, 22.0, 33.0, 44.0]
+        assert b0.is_deleted()
+        donated_outs[0].close()
+
+        with pytest.raises(libtpu.TpuError):
+            exe.execute_with_options(0, [b0, b1])
+
+        b0.close()
+        b1.close()
+        assert b1.is_deleted()
+
+    grad = libtpu.sdk.get_graduation_telemetry()
+    assert isinstance(grad, libtpu.sdk.GraduationTelemetry)
+    assert grad.numa_gemm_workers >= 1
+    assert grad.buffer_donation_hits >= 1
+    assert grad.buffer_donation_conflicts >= 1
+    assert 0.0 <= grad.cache_hit_rate_pct() <= 100.0
+    synth_grad = tpumonitoring.GraduationTelemetry(1, 0, 0, 1, 8, 4, 3, 1, 2, 1, 5, 1, 9)
+    assert synth_grad.cache_hit_rate_pct() == 75.0

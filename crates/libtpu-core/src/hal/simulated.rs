@@ -26,6 +26,8 @@ pub(super) struct SimulatedDeviceState {
     pub(super) region_allocator: HbmRegionAllocator,
     /// Active HBM allocations mapped by [`DeviceAddress`].
     pub(super) allocations: BTreeMap<DeviceAddress, Vec<u8>>,
+    /// Logical byte capacities of active HBM allocations (allowing `>= 16 MiB` buffers to defer zero-fill until needed).
+    pub(super) allocation_sizes: BTreeMap<DeviceAddress, usize>,
     /// Memory space kind associated with each [`DeviceAddress`].
     pub(super) allocation_kinds: BTreeMap<DeviceAddress, MemoryKind>,
     /// Bytes currently allocated.
@@ -162,6 +164,7 @@ impl SimulatedTpuHal {
                                                     generation.hbm_capacity_bytes().0,
                                                 ),
                                                 allocations: BTreeMap::new(),
+                                                allocation_sizes: BTreeMap::new(),
                                                 allocation_kinds: BTreeMap::new(),
                                                 bytes_in_use: 0,
                                                 peak_bytes_in_use: 0,
@@ -291,9 +294,12 @@ impl SimulatedTpuHal {
         self.lock_devices()
             .ok()
             .and_then(|guard| {
-                guard
-                    .get(&device_id)
-                    .and_then(|dev| dev.allocations.get(&address).map(Vec::len))
+                guard.get(&device_id).and_then(|dev| {
+                    dev.allocation_sizes
+                        .get(&address)
+                        .copied()
+                        .or_else(|| dev.allocations.get(&address).map(Vec::len))
+                })
             })
             .unwrap_or(256)
     }
@@ -321,6 +327,7 @@ impl SimulatedTpuHal {
             .ok_or(LibTpuError::DeviceNotFound {
                 device_id: device_id.0,
             })?;
+        let expected_cap = dev.allocation_sizes.get(&address).copied();
         let buf = dev
             .allocations
             .get_mut(&address)
@@ -328,6 +335,21 @@ impl SimulatedTpuHal {
                 direction: "H2D",
                 reason: format!("Invalid HBM address {address} on device {device_id}"),
             })?;
+        let logical_cap = expected_cap.unwrap_or(buf.len());
+        if buf.len() < logical_cap && data.len() <= logical_cap {
+            if data.len() == logical_cap {
+                *buf = data.to_vec();
+                let next_tail = self
+                    .mmio
+                    .get_csr(BAR0_CSR_HBM_DMA_RING_TAIL)
+                    .wrapping_add(1);
+                self.mmio.set_csr(BAR0_CSR_HBM_DMA_RING_TAIL, next_tail);
+                self.mmio.set_csr(BAR0_CSR_HBM_DMA_RING_HEAD, next_tail);
+                drop(guard);
+                return Ok(());
+            }
+            buf.resize(logical_cap, 0_u8);
+        }
         let Some(target) = buf.get_mut(..data.len()) else {
             return Err(LibTpuError::TransferFailed {
                 direction: "H2D",
@@ -370,6 +392,7 @@ impl SimulatedTpuHal {
         let dev = guard.get(&device_id).ok_or(LibTpuError::DeviceNotFound {
             device_id: device_id.0,
         })?;
+        let expected_cap = dev.allocation_sizes.get(&address).copied();
         let buf = dev
             .allocations
             .get(&address)
@@ -377,6 +400,18 @@ impl SimulatedTpuHal {
                 direction: "D2H",
                 reason: format!("Invalid HBM address {address} on device {device_id}"),
             })?;
+        let logical_cap = expected_cap.unwrap_or(buf.len());
+        if buf.is_empty() && out.len() <= logical_cap {
+            out.fill(0_u8);
+            let next_tail = self
+                .mmio
+                .get_csr(BAR0_CSR_HBM_DMA_RING_TAIL)
+                .wrapping_add(1);
+            self.mmio.set_csr(BAR0_CSR_HBM_DMA_RING_TAIL, next_tail);
+            self.mmio.set_csr(BAR0_CSR_HBM_DMA_RING_HEAD, next_tail);
+            drop(guard);
+            return Ok(());
+        }
         let Some(src) = buf.get(..out.len()) else {
             return Err(LibTpuError::TransferFailed {
                 direction: "D2H",
@@ -418,7 +453,13 @@ impl TpuHal for SimulatedTpuHal {
             })?;
         let alloc_size = size.0.max(256);
         let addr = dev.region_allocator.allocate(alloc_size)?;
-        dev.allocations.insert(addr, vec![0_u8; alloc_size]);
+        let init_vec = if alloc_size >= 16_777_216 {
+            Vec::new()
+        } else {
+            vec![0_u8; alloc_size]
+        };
+        dev.allocations.insert(addr, init_vec);
+        dev.allocation_sizes.insert(addr, alloc_size);
         dev.allocation_kinds.insert(addr, memory_kind);
         dev.bytes_in_use += alloc_size;
         dev.peak_bytes_in_use = dev.peak_bytes_in_use.max(dev.bytes_in_use);
@@ -453,7 +494,10 @@ impl TpuHal for SimulatedTpuHal {
                     parameter: "address",
                     reason: format!("Allocation {address} not found on device {device_id}"),
                 })?;
-        let removed_len = removed.len();
+        let removed_len = dev
+            .allocation_sizes
+            .remove(&address)
+            .unwrap_or(removed.len());
         let _ = dev.region_allocator.deallocate(address);
         dev.allocation_kinds.remove(&address);
         dev.bytes_in_use = dev.bytes_in_use.saturating_sub(removed_len);
@@ -542,28 +586,59 @@ impl TpuHal for SimulatedTpuHal {
                 ),
             });
         }
-        let mut input_buffers: Vec<Vec<u8>> = Vec::with_capacity(inputs.len());
-        for (idx, &in_addr) in inputs.iter().enumerate() {
-            let buf =
-                dev.allocations
-                    .get(&in_addr)
-                    .ok_or_else(|| LibTpuError::ExecutionFailed {
-                        device_id: device_id.0,
-                        reason: format!("Input {idx} address {in_addr} not found"),
-                    })?;
-            input_buffers.push(buf.clone());
+        for &in_addr in inputs {
+            if let Some(&cap) = dev.allocation_sizes.get(&in_addr)
+                && let Some(buf) = dev.allocations.get_mut(&in_addr)
+                && buf.len() < cap
+            {
+                buf.resize(cap, 0_u8);
+            }
         }
-
-        let _ =
-            dev.chip_vm
-                .execute_spmd_and_sparse_program(program, &input_buffers, &input_buffers)?;
-        let evaluated_outputs =
+        let has_zero_copy_op = TpuCoreVmState::can_execute_program_with_borrowed_slices(program);
+        let _ = dev.chip_vm.record_subcore_and_ici_telemetry(program);
+        let evaluated_outputs = if has_zero_copy_op {
+            let SimulatedDeviceState {
+                ref allocations,
+                ref mut vm,
+                ..
+            } = *dev;
+            let mut borrowed_refs: Vec<&[u8]> = Vec::with_capacity(inputs.len());
+            for (idx, &in_addr) in inputs.iter().enumerate() {
+                let buf =
+                    allocations
+                        .get(&in_addr)
+                        .ok_or_else(|| LibTpuError::ExecutionFailed {
+                            device_id: device_id.0,
+                            reason: format!("Input {idx} address {in_addr} not found"),
+                        })?;
+                borrowed_refs.push(buf.as_slice());
+            }
+            TpuCoreVmState::validate_program_embedding_bounds(program, &borrowed_refs)?;
+            vm.execute_compiled_program_borrowed_slices(program, &borrowed_refs, outputs.len())?
+        } else {
+            let mut input_buffers: Vec<Vec<u8>> = Vec::with_capacity(inputs.len());
+            for (idx, &in_addr) in inputs.iter().enumerate() {
+                let buf =
+                    dev.allocations
+                        .get(&in_addr)
+                        .ok_or_else(|| LibTpuError::ExecutionFailed {
+                            device_id: device_id.0,
+                            reason: format!("Input {idx} address {in_addr} not found"),
+                        })?;
+                let mut cloned = vec![0_u8; buf.len()];
+                super::vm::copy_bytes_parallel_fast(buf, &mut cloned);
+                input_buffers.push(cloned);
+            }
+            let input_refs: Vec<&[u8]> = input_buffers.iter().map(Vec::as_slice).collect();
+            TpuCoreVmState::validate_program_embedding_bounds(program, &input_refs)?;
             dev.vm
-                .execute_compiled_program(program, input_buffers, outputs.len());
+                .execute_compiled_program(program, input_buffers, outputs.len())
+        };
         let vm_pc = dev.vm.pc;
         let vm_cycles = dev.vm.cycles_executed;
 
-        for (&out_addr, src_bytes) in outputs.iter().zip(evaluated_outputs.iter()) {
+        for (&out_addr, src_bytes) in outputs.iter().zip(evaluated_outputs) {
+            let expected_len = dev.allocation_sizes.get(&out_addr).copied();
             let out_buf =
                 dev.allocations
                     .get_mut(&out_addr)
@@ -571,8 +646,19 @@ impl TpuHal for SimulatedTpuHal {
                         device_id: device_id.0,
                         reason: format!("Output address {out_addr} not found"),
                     })?;
-            for (dst_byte, &src_byte) in out_buf.iter_mut().zip(src_bytes.iter()) {
-                *dst_byte = src_byte;
+            let target_len = expected_len.unwrap_or(out_buf.len());
+            if src_bytes.len() == target_len {
+                *out_buf = src_bytes;
+            } else {
+                if out_buf.len() < target_len {
+                    out_buf.resize(target_len, 0_u8);
+                }
+                let copy_len = out_buf.len().min(src_bytes.len());
+                if let (Some(dst), Some(src)) =
+                    (out_buf.get_mut(..copy_len), src_bytes.get(..copy_len))
+                {
+                    super::vm::copy_bytes_parallel_fast(src, dst);
+                }
             }
         }
         self.mmio.set_csr(BAR0_CSR_TENSORCORE_PC, u64::from(vm_pc));

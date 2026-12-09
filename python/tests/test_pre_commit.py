@@ -627,6 +627,8 @@ def test_abi_compatibility_hook(tmp_path: Path) -> None:
     assert pc.verify_rust_and_c_abi_sources(real_root) == []
     real_cdylib = pc.resolve_compiled_cdylib(real_root)
     assert real_cdylib is not None
+    with patch.dict("os.environ", {"CARGO_TARGET_DIR": str(real_cdylib.parent.parent)}):
+        assert pc.resolve_compiled_cdylib(real_root) is not None
     assert pc.verify_binary_vtable_abi(real_cdylib) == []
     assert pc.hook_abi(real_root, check_only=True) == 0
     abi_json = tmp_path / "e1_abi_parity.json"
@@ -1512,9 +1514,11 @@ def test_simd_indexing_benchmark_drift_and_no_git_push_invariants(tmp_path: Path
     new_mod_dir.mkdir(parents=True)
     (new_mod_dir / "new_simd.rs").write_text(
         "//! New SIMD module.\n"
+        "#![allow(clippy::indexing_slicing)]\n"
         "#[allow(clippy::indexing_slicing)]\n"
         '#[cfg(target_arch = "aarch64")]\n'
-        "pub fn bad_simd() {}\n",
+        '#[target_feature(enable = "neon")]\n'
+        "pub unsafe fn bad_simd() { if true {} }\n",
         encoding="utf-8",
     )
     bad_scripts = inv_ws / "scripts"
@@ -1525,9 +1529,16 @@ def test_simd_indexing_benchmark_drift_and_no_git_push_invariants(tmp_path: Path
     )
     (bad_scripts / "note.txt").write_text("ignored non-script\n", encoding="utf-8")
     inv_errs = pc.verify_workspace_ast_invariants(inv_ws)
+    assert any(
+        "forbidden crate/module-level #![allow(clippy::indexing_slicing)]" in e for e in inv_errs
+    )
     assert any("unverified allow(clippy::indexing_slicing) in new module" in e for e in inv_errs)
     assert any(
         "target_arch SIMD wrapper missing unit-tested ScalarPortable twin" in e for e in inv_errs
+    )
+    assert any(
+        "#[target_feature] micro-kernel missing `// SAFETY:` proof or ScalarPortable twin" in e
+        for e in inv_errs
     )
     assert any("forbidden git remote push invocation" in e for e in inv_errs)
 
@@ -1538,7 +1549,11 @@ def test_simd_indexing_benchmark_drift_and_no_git_push_invariants(tmp_path: Path
         "//! Verified SIMD module.\n"
         "pub enum Isa { ScalarPortable }\n"
         '#[cfg(target_arch = "aarch64")]\n'
-        "pub fn good_simd() -> Isa { Isa::ScalarPortable }\n"
+        '#[target_feature(enable = "neon")]\n'
+        "pub unsafe fn good_simd() -> Isa {\n"
+        "    // SAFETY: Portable twin verified.\n"
+        "    { Isa::ScalarPortable }\n"
+        "}\n"
         "#[cfg(test)]\n"
         "mod tests {\n"
         "    use super::*;\n"
@@ -1548,6 +1563,7 @@ def test_simd_indexing_benchmark_drift_and_no_git_push_invariants(tmp_path: Path
         encoding="utf-8",
     )
     assert pc.verify_workspace_ast_invariants(good_simd_ws) == []
+    assert pc.verify_workspace_ast_invariants(real_root) == []
 
 
 def test_examples_and_version_anchor_pre_commit_gates(

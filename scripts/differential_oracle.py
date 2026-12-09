@@ -128,6 +128,22 @@ GASKET_IOCTL_SYMBOL_MAP: dict[int, str] = {
     0x4018_DC0D: "GASKET_IOCTL_MAP_DMABUF",
 }
 
+VFIO_IOCTL_SYMBOL_MAP: dict[int, str] = {
+    0x0000_3B64: "VFIO_GET_API_VERSION",
+    0x0000_3B65: "VFIO_CHECK_EXTENSION",
+    0x0000_3B66: "VFIO_SET_IOMMU",
+    0x0000_3B67: "VFIO_GROUP_GET_STATUS",
+    0x0000_3B68: "VFIO_GROUP_SET_CONTAINER",
+    0x0000_3B6A: "VFIO_GROUP_GET_DEVICE_FD",
+    0x0000_3B6B: "VFIO_DEVICE_GET_INFO",
+    0x0000_3B6C: "VFIO_DEVICE_GET_REGION_INFO",
+    0x0000_3B6D: "VFIO_DEVICE_GET_IRQ_INFO",
+    0x0000_3B6E: "VFIO_DEVICE_SET_IRQS",
+    0x0000_3B6F: "VFIO_DEVICE_RESET",
+    0x0000_3B71: "VFIO_IOMMU_MAP_DMA",
+    0x0000_3B72: "VFIO_IOMMU_UNMAP_DMA",
+}
+
 HIB_BAR0_SYMBOL_MAP: dict[int, str] = {
     BAR0_HIB_REVISION_CSR: "hib.HIB_REVISION_ID",
     BAR0_HIB_INIT_CONTROL_CSR: "hib.HIB_INIT_CONTROL",
@@ -1217,8 +1233,9 @@ def generate_ld_preload_mmio_tracer_c_source() -> str:
         "int open(const char *pathname, int flags, ...) {",
         '  int (*real_fn)(const char *, int, ...) = dlsym(RTLD_NEXT, "open");',
         "  int fd = real_fn(pathname, flags, 0666);",
-        '  if (fd >= 0 && pathname && strncmp(pathname, "/dev/accel", 10) == 0) {',
-        "    int idx = pathname[10] - '0';",
+        '  if (fd >= 0 && pathname && (strncmp(pathname, "/dev/accel", 10) == 0 || '
+        'strncmp(pathname, "/dev/vfio/", 10) == 0)) {',
+        "    int idx = (pathname[9] == 'l') ? (pathname[10] - '0') : 0;",
         "    if (idx >= 0 && idx < 16) g_accel_fds[idx] = fd;",
         "    int rst = probe_reset_on_open(idx >= 0 ? idx : 0);",
         "    (void)init_userfaultfd_or_sigsegv();",
@@ -1236,7 +1253,7 @@ def generate_ld_preload_mmio_tracer_c_source() -> str:
         "int ioctl(int fd, unsigned long request, void *argp) {",
         '  int (*real_fn)(int, unsigned long, void *) = dlsym(RTLD_NEXT, "ioctl");',
         "  unsigned long magic = (request >> 8) & 0xFFUL;",
-        '  emit_trace("ioctl", fd, request, magic == 0xDCUL ? 0xDCUL : 0UL);',
+        '  emit_trace("ioctl", fd, request, (magic == 0xDCUL || magic == 0x3BUL) ? magic : 0UL);',
         "  return real_fn(fd, request, argp);",
         "}",
         "",
@@ -1409,7 +1426,8 @@ def symbolize_sequencer_trace(
             )
         elif ev.kind == "ioctl":
             cmd_sym = GASKET_IOCTL_SYMBOL_MAP.get(
-                ev.offset_or_cmd, f"IOCTL_0x{ev.offset_or_cmd:08x}"
+                ev.offset_or_cmd,
+                VFIO_IOCTL_SYMBOL_MAP.get(ev.offset_or_cmd, f"IOCTL_0x{ev.offset_or_cmd:08x}"),
             )
             transitions.append(
                 SequencerStateTransition(
@@ -1622,6 +1640,67 @@ def parse_mmio_trace_jsonl(jsonl_text: str) -> list[MmioTraceEvent]:
     return events
 
 
+def capture_hib_trace_report(
+    generation: str,
+    library_path: Path | None = None,
+    trace_jsonl_path: Path | None = None,
+) -> dict[str, object]:
+    """Captures or symbolizes a read-only HIB/BAR0/BAR2 + `128x128` `dot_general` bring-up trace.
+
+    Args:
+        generation: Target TPU generation (`"v4"`, `"v5e"`, `"v5p"`, `"v6e"`, or `"v7x"`).
+        library_path: Optional PJRT shared library used to AOT-compile a `128x128` `dot_general`.
+        trace_jsonl_path: Optional `LD_PRELOAD` JSONL file captured during `PJRT_Client_Create`.
+
+    Returns:
+        JSON-serializable report dictionary containing symbolized transitions and AOT wire summary.
+
+    Raises:
+        DifferentialOracleError: If `generation` is unsupported or trace parsing/compilation fails.
+    """
+    norm = generation.strip().lower()
+    if norm not in GOLDEN_BRINGUP_SKU_SPECS:
+        raise DifferentialOracleError(f"Unsupported capture-hib-trace generation: {generation}")
+    if trace_jsonl_path is not None:
+        raw_events = parse_mmio_trace_jsonl(trace_jsonl_path.read_text(encoding="utf-8"))
+        trace_source = "live_ld_preload_jsonl"
+    else:
+        raw_events = synthesize_golden_bringup_trace(norm)
+        trace_source = "synthesized_golden_readonly"
+    transitions = symbolize_sequencer_trace(norm, raw_events)
+    aot_summary: dict[str, object] | None = None
+    if library_path is not None:
+        topo_map = dict(TPU_ORACLE_TOPOLOGIES)
+        dot_mlir = (
+            "module @hib_trace_dot128 {\n"
+            "  func.func public @main(%a: tensor<128x128xbf16>, %b: tensor<128x128xbf16>)"
+            " -> tensor<128x128xf32> {\n"
+            "    %0 = stablehlo.dot_general %a, %b, contracting_dims = [1] x [0]"
+            " : (tensor<128x128xbf16>, tensor<128x128xbf16>) -> tensor<128x128xf32>\n"
+            "    return %0 : tensor<128x128xf32>\n"
+            "  }\n"
+            "}\n"
+        )
+        dot_case = OracleProgramCase(
+            case_id=f"hib_trace_dot128_{norm}",
+            generation=norm,
+            topology_spec=topo_map[norm],
+            dialect_kind="stablehlo",
+            op_name="stablehlo.dot_general",
+            mlir_text=dot_mlir,
+        )
+        backend = LibtpuSharedLibraryBackend(library_path)
+        aot_summary = asdict(run_differential_corpus(backend, [dot_case])[0])
+    return {
+        "generation": norm,
+        "trace_source": trace_source,
+        "event_count": len(raw_events),
+        "transition_count": len(transitions),
+        "transitions": [asdict(t) for t in transitions],
+        "dot128_aot_summary": aot_summary,
+    }
+
+
 def archive_golden_mmio_trace(events: list[MmioTraceEvent], output_path: Path) -> Path:
     """Writes parsed `MmioTraceEvent` records deterministically to `output_path`.
 
@@ -1676,9 +1755,40 @@ def main(argv: list[str] | None = None) -> int:
         default=None,
         help="Optional output directory for v4/v5e/v5p/v6e/v7x golden bring-up trace fixtures",
     )
+    parser.add_argument(
+        "--capture-hib-trace",
+        type=str,
+        default=None,
+        help="Read-only HIB/BAR0/BAR2 + 128x128 dot_general trace capture generation (v4..v7x)",
+    )
+    parser.add_argument(
+        "--trace-jsonl",
+        type=Path,
+        default=None,
+        help="Optional live LD_PRELOAD JSONL trace input for --capture-hib-trace",
+    )
+    parser.add_argument(
+        "--output",
+        type=Path,
+        default=None,
+        help="Optional JSON report destination path for --capture-hib-trace",
+    )
     args = parser.parse_args(argv)
 
     try:
+        if args.capture_hib_trace is not None:
+            report = capture_hib_trace_report(
+                str(args.capture_hib_trace),
+                library_path=Path(args.library) if args.library is not None else None,
+                trace_jsonl_path=Path(args.trace_jsonl) if args.trace_jsonl is not None else None,
+            )
+            rendered = json.dumps(report, indent=2)
+            if args.output is not None:
+                out_p = Path(args.output)
+                out_p.parent.mkdir(parents=True, exist_ok=True)
+                out_p.write_text(rendered + chr(10), encoding="utf-8")
+            print(rendered)
+            return 0
         if args.emit_preload_c is not None:
             out_c = Path(args.emit_preload_c)
             out_c.parent.mkdir(parents=True, exist_ok=True)

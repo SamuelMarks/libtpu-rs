@@ -466,6 +466,33 @@ def verify_no_pointer_guessing_hacks(repo_root: Path) -> list[str]:
     return violations
 
 
+def _extract_next_brace_block(src: str, start: int) -> str:
+    """Extracts the next balanced `{ ... }` block starting at or after `start`.
+
+    Args:
+        src: Full Rust source slice.
+        start: Character offset at which to start scanning for `{`.
+
+    Returns:
+        Substring from `start` through the closing `}` of the first top-level block.
+    """
+    idx = start
+    limit = len(src)
+    depth = 0
+    started = False
+    while idx < limit:
+        ch = src[idx]
+        if ch == "{":
+            depth += 1
+            started = True
+        elif ch == "}":
+            depth -= 1
+            if started and depth == 0:
+                limit = idx + 1
+        idx += 1
+    return src[start:limit]
+
+
 def verify_workspace_ast_invariants(
     repo_root: Path,
     check_pointer_heuristics: bool = True,
@@ -525,7 +552,6 @@ def verify_workspace_ast_invariants(
             "crates/libtpu-core/src/compiler/vliw.rs",
             "crates/libtpu-core/src/elf/disassembler.rs",
             "crates/libtpu-core/src/hal/emulator/core_engine.rs",
-            "crates/libtpu-core/src/hal/emulator/tiled_gemm.rs",
             "crates/libtpu-core/src/hal/eval.rs",
             "crates/libtpu-core/src/hal/linux.rs",
             "crates/libtpu-core/src/hal/phase7_tests.rs",
@@ -535,6 +561,10 @@ def verify_workspace_ast_invariants(
         }
     )
     target_arch_cfg_re = re.compile(r"#\[cfg\([^)\n]*\btarget_arch\s*=")
+    target_feature_re = re.compile(r"^\s*#\[target_feature\s*\(", re.MULTILINE)
+    inner_indexing_slicing_allow_re = re.compile(
+        r"^\s*#!\[allow\([^)\n]*\bindexing_slicing\b", re.MULTILINE
+    )
     indexing_slicing_allow_re = re.compile(r"#!?\[allow\([^)\n]*\bindexing_slicing\b")
     rs_roots = [d for d in (crates_dir, repo_root / "examples") if d.exists()]
     rs_files = sorted(p for root_d in rs_roots for p in root_d.rglob("*.rs"))
@@ -545,6 +575,10 @@ def verify_workspace_ast_invariants(
             violations.append(f"{rs_path.name}: missing `//!` file doc header")
         if "#[allow(" + "dead_code)]" in rs_text:
             violations.append(f"{rs_path.name}: forbidden allow(dead_code)")
+        if inner_indexing_slicing_allow_re.search(rs_text):
+            violations.append(
+                f"{rs_path.name}: forbidden crate/module-level #![allow(clippy::indexing_slicing)]"
+            )
         parts = rs_text.split("#[cfg(test)]", 1)
         prod_text = parts[0]
         test_text = parts[1] if len(parts) > 1 else ""
@@ -562,6 +596,17 @@ def verify_workspace_ast_invariants(
             violations.append(
                 f"{rs_path.name}: target_arch SIMD wrapper missing unit-tested ScalarPortable twin"
             )
+        for tf_m in target_feature_re.finditer(prod_text):
+            tf_block = _extract_next_brace_block(prod_text, tf_m.end())
+            if (
+                "// SAFETY:" not in tf_block
+                or "ScalarPortable" not in prod_text
+                or "ScalarPortable" not in test_text
+            ):
+                violations.append(
+                    f"{rs_path.name}: #[target_feature] micro-kernel missing "
+                    "`// SAFETY:` proof or ScalarPortable twin"
+                )
         for err_m in re.finditer(r"\benum\s+([A-Za-z0-9_]*Error)\b", prod_text):
             if (rs_path.name, err_m.group(1)) != ("error.rs", "LibTpuError"):
                 violations.append(f"{rs_path.name}: secondary error enum '{err_m.group(1)}'")

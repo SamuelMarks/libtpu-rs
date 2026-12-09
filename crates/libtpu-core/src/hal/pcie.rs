@@ -13,12 +13,21 @@ use super::{
 use crate::error::{LibTpuError, LibTpuResult};
 use crate::types::{
     ChipCoordinates, ClockIslandMask, DeviceId, HibRevisionId, MmioOffset, PciBdfAddress,
-    PciDeviceId, TpuGeneration,
+    PciDeviceId, TpuGeneration, VfioFlrResetState,
 };
 use std::path::Path;
 
 /// Official Google LLC `PCI-SIG` vendor identifier (`0x1ae0`).
 pub const GOOGLE_PCI_VENDOR_ID_RAW: u16 = 0x1ae0;
+
+/// `PCIe` Express Capability `Device Status` `Fatal Error Detected` bit (`bit 2 = 0x0004`).
+pub const PCIE_DEVSTA_FATAL_ERR: u16 = 0x0004;
+
+/// `PCIe` Express Capability `Device Status` `Unsupported Request Detected` bit (`bit 3 = 0x0008`).
+pub const PCIE_DEVSTA_UNSUPP_REQ: u16 = 0x0008;
+
+/// Standard `PCI` Capability ID for `PCI Express` (`PCI_CAP_ID_EXP = 0x10`).
+const PCI_CAP_ID_EXP: u8 = 0x10;
 
 /// `PCIe` Base Address Register (`BAR0`, `BAR2`, `BAR4`) physical aperture descriptor.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -581,15 +590,71 @@ pub fn verify_sysfs_devices_unowned(sysfs_accel_root: &Path, chip_count: u32) ->
     Ok(())
 }
 
+/// Reads the 16-bit `PCIe` Express Capability `Device Status` register from `<sysfs_pci_device_dir>/config`.
+///
+/// Walks the standard `PCI` capability pointer list starting at offset `0x34` until locating
+/// `PCI_CAP_ID_EXP` (`0x10`) and decodes the little-endian `u16` at `cap_offset + 0x0A`.
+///
+/// # Arguments
+///
+/// * `sysfs_pci_device_dir` - `sysfs` `PCIe` function directory containing a binary `config` file.
+#[must_use]
+pub fn read_sysfs_pcie_device_status(sysfs_pci_device_dir: &Path) -> Option<u16> {
+    let raw = std::fs::read(sysfs_pci_device_dir.join("config")).ok()?;
+    let status_reg = u16::from_le_bytes(*raw.get(0x06..0x08)?.first_chunk::<2>()?);
+    if (status_reg & 0x0010) == 0 {
+        return Some(0);
+    }
+    let mut cap_ptr = usize::from(*raw.get(0x34)? & 0xFC);
+    for _ in 0..48_usize {
+        if cap_ptr < 0x40 || cap_ptr + 0x0C > raw.len() {
+            break;
+        }
+        let cap_id = *raw.get(cap_ptr)?;
+        if cap_id == PCI_CAP_ID_EXP {
+            let dev_sta = raw
+                .get(cap_ptr + 0x0A..cap_ptr + 0x0C)?
+                .first_chunk::<2>()?;
+            return Some(u16::from_le_bytes(*dev_sta));
+        }
+        cap_ptr = usize::from(*raw.get(cap_ptr + 1)? & 0xFC);
+    }
+    None
+}
+
 /// Dependency-injected hardware port driving [`AsicSequencerBringUpMachine`] across real BAR0/BAR2
-/// MMIO + Gasket `ioctl`s, [`super::LinuxDeviceHal`], or deterministic offline test harnesses.
+/// MMIO + Gasket/VFIO `ioctl`s, [`super::LinuxDeviceHal`], or deterministic offline test harnesses.
 pub trait SequencerBringUpPort {
-    /// Reads whether `/sys/class/accel/accel<N>/device/reset_on_open` is set (`1`).
+    /// Returns the bound Linux kernel driver mode (`Gasket` on `/dev/accel*` vs. `Vfio` on `/dev/vfio/*`).
+    fn driver_mode(&self) -> KernelDriverMode {
+        KernelDriverMode::Gasket
+    }
+
+    /// Reads whether `/sys/class/accel/accel<N>/device/reset_on_open` (or `vfio-pci` FLR) was triggered (`1`).
     ///
     /// # Errors
     ///
     /// Returns [`LibTpuError`] if reading the reset attribute fails fatally.
     fn read_reset_on_open(&self) -> LibTpuResult<bool>;
+
+    /// Reads the 16-bit `PCIe` Express `Device Status` word prior to BAR2 `PXC_CSRS` access.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LibTpuError`] if `PCIe` config-space inspection fails fatally.
+    fn read_pcie_device_status_u16(&self) -> LibTpuResult<u16> {
+        Ok(0)
+    }
+
+    /// Enables `PCI` Command `BusMaster` (`0x0004`) + `MemorySpace` (`0x0002`) and unmasks `MSI-X`
+    /// completion vectors under `KernelDriverMode::Vfio`, returning the active vector count.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LibTpuError`] if `VFIO_DEVICE_SET_IRQS` or `PCI` command configuration fails.
+    fn configure_vfio_bus_master_and_msix(&mut self) -> LibTpuResult<u32> {
+        Ok(1)
+    }
 
     /// Reads a 64-bit register from `BAR0` at `offset`.
     ///
@@ -716,6 +781,10 @@ pub struct AsicSequencerBringUpReport {
     pub device_id: DeviceId,
     /// Target Cloud TPU hardware generation (`V2..=V7x`).
     pub generation: TpuGeneration,
+    /// Active Linux kernel driver mode (`Gasket` or `Vfio`).
+    pub driver_mode: KernelDriverMode,
+    /// Classified post-open reset state (`ResetOnOpenTriggered`, `CleanColdBoot`, or `PreInitializedReady`).
+    pub reset_state: VfioFlrResetState,
     /// Observed `/sys/class/accel/accel<N>/device/reset_on_open` state (`true` when `1`).
     pub reset_on_open: bool,
     /// Validated BAR0 Host Interface Block silicon revision (`HibRevisionId`).
@@ -724,6 +793,10 @@ pub struct AsicSequencerBringUpReport {
     pub sku_code: u16,
     /// Number of partitioned Gasket ATT page tables (`>= 1`).
     pub page_table_count: u64,
+    /// Number of unmasked `VFIO` `MSI-X` interrupt vectors (`0` when `Gasket`).
+    pub msix_vectors_enabled: u32,
+    /// Sampled `PCIe` `Device Status` register word verified clean prior to BAR2 writes.
+    pub pcie_device_status: u16,
     /// Settled [`PllLockStatusFlags`] observed in BAR0 `PLL_LOCK_STATUS`.
     pub locked_pll_flags: PllLockStatusFlags,
     /// Settled [`ClockIslandMask`] observed in BAR0 `CLOCK_ISLAND_POWER_STATUS`.
@@ -734,6 +807,187 @@ pub struct AsicSequencerBringUpReport {
     pub sequencer_ready: bool,
     /// Cumulative microsecond backoff waited across PLL and clock-island polling.
     pub total_backoff_us: u64,
+}
+
+/// Operation classification for a deterministic golden CSR trace step (`GoldenCsrTraceStepKind`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GoldenCsrTraceStepKind {
+    /// BAR0 MMIO 64-bit masked read assertion.
+    ReadBar0Mask,
+    /// BAR0 MMIO 64-bit write assertion.
+    WriteBar0,
+    /// BAR0 MMIO 64-bit bounded poll convergence assertion.
+    PollBar0Mask,
+    /// BAR2 MMIO 64-bit write assertion (strictly after clock-island ungate).
+    WriteBar2,
+    /// BAR2 MMIO 64-bit readiness poll assertion (`RUN_STATUS == 0x1`).
+    PollBar2Mask,
+}
+
+/// Single chronological register interaction in a golden bare-metal bring-up fixture (`GoldenCsrTraceStep`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct GoldenCsrTraceStep {
+    /// Zero-based step ordinal within the bring-up fixture.
+    pub step_index: u32,
+    /// Register access classification.
+    pub kind: GoldenCsrTraceStepKind,
+    /// Physical BAR0 or BAR2 [`MmioOffset`].
+    pub offset: MmioOffset,
+    /// Bitmask applied to observed/written 64-bit CSR values.
+    pub mask: u64,
+    /// Expected masked 64-bit CSR value.
+    pub expected: u64,
+    /// Symbolic `DeepSea` CSR name from `csr_register_map.json`.
+    pub register_name: &'static str,
+}
+
+/// Returns the deterministic golden CSR bring-up trace fixture for `generation` (`V4`, `V5e`, `V5p`, `V6e`, `V7x`, and `V2`–`V4Lite`).
+///
+/// # Arguments
+///
+/// * `generation` - Target [`TpuGeneration`].
+#[must_use]
+pub fn golden_csr_trace_fixture(generation: TpuGeneration) -> Vec<GoldenCsrTraceStep> {
+    use GoldenCsrTraceStepKind::{PollBar0Mask, PollBar2Mask, ReadBar0Mask, WriteBar0, WriteBar2};
+    let rmap = ChipRegisterMap::for_generation(generation);
+    let pci_id = u64::from(generation.pcie_device_id());
+    let pll_mask = PllLockStatusFlags::required_for_generation(generation).bits();
+    let island_mask = ClockIslandPowerFlags::required_for_generation(generation).bits();
+    let hib_ctrl = (HibInitControlFlags::HIB_ENABLE
+        | HibInitControlFlags::DMA_QUEUE_ENABLE
+        | HibInitControlFlags::ATT_UNRESET
+        | HibInitControlFlags::MSIX_GATE_OPEN
+        | HibInitControlFlags::BAR2_APERTURE_UNLOCK)
+        .bits();
+
+    let mut raw: Vec<(GoldenCsrTraceStepKind, u64, u64, u64, &'static str)> = vec![
+        (
+            ReadBar0Mask,
+            rmap.hib_revision_csr,
+            0xFFFF_FFFF,
+            (pci_id << 16) | 0x0101,
+            "hib.HIB_REVISION_ID",
+        ),
+        (
+            ReadBar0Mask,
+            rmap.global_chip_id_csr,
+            0xFFFF_0000_0000_0000,
+            pci_id << 48,
+            "chip_id.GLOBAL_CHIP_ID",
+        ),
+        (
+            WriteBar0,
+            rmap.hib_dma_queue_base_csr,
+            u64::MAX,
+            0x1000_0000,
+            "hib.HIB_DMA_HOST_QUEUE_BASE",
+        ),
+        (
+            WriteBar0,
+            rmap.hib_dma_queue_size_csr,
+            u64::MAX,
+            64,
+            "hib.HIB_DMA_HOST_QUEUE_SIZE",
+        ),
+        (
+            WriteBar0,
+            rmap.hib_init_control_csr,
+            u64::MAX,
+            hib_ctrl,
+            "hib.HIB_INIT_CONTROL",
+        ),
+        (
+            WriteBar0,
+            rmap.pll_multiplier_config_csr,
+            u64::MAX,
+            u64::from(rmap.nominal_pll_frequency_khz.0),
+            "hib_pll.PLL_MULTIPLIER_CONFIG",
+        ),
+        (
+            PollBar0Mask,
+            rmap.pll_lock_status_csr,
+            pll_mask,
+            pll_mask,
+            "hib_pll.PLL_LOCK_STATUS",
+        ),
+        (
+            WriteBar0,
+            rmap.clock_island_control_csr,
+            u64::MAX,
+            island_mask,
+            "hib_pll.CLOCK_ISLAND_POWER_CONTROL",
+        ),
+        (
+            PollBar0Mask,
+            rmap.clock_island_status_csr,
+            island_mask,
+            island_mask,
+            "hib_pll.CLOCK_ISLAND_POWER_STATUS",
+        ),
+        (
+            WriteBar2,
+            rmap.tc0_soft_reset_csr(),
+            u64::MAX,
+            0,
+            "tc_0.tcs_core_state.CORE_RESET",
+        ),
+    ];
+    if generation.tensor_cores_per_chip() >= 2 {
+        raw.push((
+            WriteBar2,
+            rmap.tc1_soft_reset_csr(),
+            u64::MAX,
+            0,
+            "tc_1.tcs_core_state.CORE_RESET",
+        ));
+    }
+    for subcore in 0_u8..4_u8 {
+        if let Some(sc_off) = rmap.sc_subcore_soft_reset_csr(subcore) {
+            raw.push((
+                WriteBar2,
+                sc_off,
+                u64::MAX,
+                0,
+                "sc_n.scs_core_state.CORE_RESET",
+            ));
+        }
+    }
+    raw.extend([
+        (
+            WriteBar0,
+            rmap.hbm_ecc_scrub_csr,
+            u64::MAX,
+            1,
+            "hbm_mc.HBM_ECC_SCRUB_CONTROL",
+        ),
+        (
+            WriteBar0,
+            BAR0_CSR_SYNC_FLAG_BASE,
+            u64::MAX,
+            0,
+            "hib.SYNC_FLAG_ZERO_CONTROL",
+        ),
+        (
+            PollBar2Mask,
+            rmap.tc0_run_status_csr,
+            0x3,
+            0x1,
+            "tc_0.tcs_core_state.RUN_STATUS",
+        ),
+    ]);
+    raw.into_iter()
+        .enumerate()
+        .map(
+            |(idx, (kind, off, mask, expected, register_name))| GoldenCsrTraceStep {
+                step_index: u32::try_from(idx).unwrap_or(0),
+                kind,
+                offset: MmioOffset(off),
+                mask,
+                expected,
+                register_name,
+            },
+        )
+        .collect()
 }
 
 /// Four-stage bare-metal HIB, PLL, and `PXC_CSRS` clock-island bring-up state machine
@@ -859,7 +1113,7 @@ impl AsicSequencerBringUpMachine {
     /// Returns [`LibTpuError::HibSequencerHandshakeFailed`] on invalid BAR0 HIB revision or
     /// non-ready `TensorCore` `RUN_STATUS`, [`LibTpuError::ClockIslandUngateTimeout`] if PLL lock
     /// or clock-island power bits fail to settle within budget, or [`LibTpuError`] on MMIO/`ioctl` fault.
-    #[allow(clippy::cast_possible_truncation)]
+    #[allow(clippy::cast_possible_truncation, clippy::too_many_lines)]
     pub fn execute<P: SequencerBringUpPort>(
         &self,
         port: &mut P,
@@ -867,8 +1121,14 @@ impl AsicSequencerBringUpMachine {
         let cfg = self.config;
         let rmap = ChipRegisterMap::for_generation(cfg.generation);
 
-        // Stage 1: Probe `reset_on_open` and BAR0 `HIB_REVISION_ID` + `GLOBAL_CHIP_ID` before BAR2
+        // Stage 1: Probe driver mode, `reset_on_open`, and BAR0 `HIB_REVISION_ID` + `GLOBAL_CHIP_ID` before BAR2
+        let active_driver_mode = port.driver_mode();
         let reset_on_open = port.read_reset_on_open()?;
+        let reset_state = if reset_on_open {
+            VfioFlrResetState::ResetOnOpenTriggered
+        } else {
+            VfioFlrResetState::PreInitializedReady
+        };
         let raw_hib_rev = port.read_bar0_u64(MmioOffset(rmap.hib_revision_csr))?;
         let hib_rev_u32 = (raw_hib_rev & 0xFFFF_FFFF) as u32;
         let hib_revision = HibRevisionId::new(hib_rev_u32).map_err(|_| {
@@ -890,13 +1150,22 @@ impl AsicSequencerBringUpMachine {
             parsed_sku
         };
 
-        // Stage 2: Gasket page-table partitioning + HIB DMA queue base/size & BAR2 aperture unlock
-        let page_table_count = port
-            .partition_gasket_page_tables(
-                cfg.gasket_total_pt_entries,
-                cfg.gasket_simple_pt_entries,
-            )?
-            .max(1);
+        // Stage 2: Gasket page-table partitioning or VFIO BusMaster + MSI-X unmasking, plus HIB DMA queue & BAR2 unlock
+        let (page_table_count, msix_vectors_enabled) = match active_driver_mode {
+            KernelDriverMode::Gasket => {
+                let pts = port
+                    .partition_gasket_page_tables(
+                        cfg.gasket_total_pt_entries,
+                        cfg.gasket_simple_pt_entries,
+                    )?
+                    .max(1);
+                (pts, 0_u32)
+            }
+            KernelDriverMode::Vfio => {
+                let vecs = port.configure_vfio_bus_master_and_msix()?.max(1);
+                (1_u64, vecs)
+            }
+        };
         port.write_bar0_u64(
             MmioOffset(rmap.hib_dma_queue_base_csr),
             cfg.dma_queue_base_iova,
@@ -909,7 +1178,7 @@ impl AsicSequencerBringUpMachine {
             | HibInitControlFlags::DMA_QUEUE_ENABLE
             | HibInitControlFlags::ATT_UNRESET
             | HibInitControlFlags::MSIX_GATE_OPEN;
-        if reset_on_open {
+        if reset_on_open || active_driver_mode == KernelDriverMode::Vfio {
             hib_ctrl |= HibInitControlFlags::BAR2_APERTURE_UNLOCK;
         }
         port.write_bar0_u64(MmioOffset(rmap.hib_init_control_csr), hib_ctrl.bits())?;
@@ -940,6 +1209,20 @@ impl AsicSequencerBringUpMachine {
             &mut total_backoff_us,
         )?;
 
+        // Non-destructive PCIe Device Status guard prior to BAR2 `PXC_CSRS` writes
+        let pcie_device_status = port.read_pcie_device_status_u16()?;
+        if (pcie_device_status & (PCIE_DEVSTA_FATAL_ERR | PCIE_DEVSTA_UNSUPP_REQ)) != 0 {
+            return Err(LibTpuError::HibSequencerHandshakeFailed {
+                device_id: cfg.device_id.0,
+                generation: cfg.generation.short_name(),
+                hib_status_csr: hib_ctrl.bits(),
+                pll_lock_csr: observed_pll_raw,
+                reason: format!(
+                    "Aborted BAR2 PXC_CSRS access due to PCIe Device Status fault bits ({pcie_device_status:#06x})"
+                ),
+            });
+        }
+
         // Stage 4: De-assert TC0/TC1 & SC0..SC3 soft resets, scrub HBM ECC / zero SyncFlags, verify RUN_STATUS
         let tc0_run_status =
             self.deassert_resets_and_verify_ready(port, &rmap, hib_ctrl.bits(), observed_pll_raw)?;
@@ -951,15 +1234,106 @@ impl AsicSequencerBringUpMachine {
         Ok(AsicSequencerBringUpReport {
             device_id: cfg.device_id,
             generation: cfg.generation,
+            driver_mode: active_driver_mode,
+            reset_state,
             reset_on_open,
             hib_revision,
             sku_code,
             page_table_count,
+            msix_vectors_enabled,
+            pcie_device_status,
             locked_pll_flags,
             ungated_islands,
             tc0_run_status,
             sequencer_ready: true,
             total_backoff_us,
         })
+    }
+
+    /// Replays and verifies an observed [`GoldenCsrTraceStep`] sequence against `expected_steps`.
+    ///
+    /// # Arguments
+    ///
+    /// * `observed_steps` - Recorded chronological CSR steps from bring-up execution.
+    /// * `expected_steps` - Golden reference steps from [`golden_csr_trace_fixture`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LibTpuError::FirmwareTraceReplayMismatch`] on step-count, offset, access-kind, or
+    /// masked register value divergence.
+    pub fn verify_against_golden_trace(
+        &self,
+        observed_steps: &[GoldenCsrTraceStep],
+        expected_steps: &[GoldenCsrTraceStep],
+    ) -> LibTpuResult<()> {
+        let cfg = self.config;
+        for (idx, exp) in expected_steps.iter().enumerate() {
+            let step_u32 = u32::try_from(idx).unwrap_or(exp.step_index);
+            let Some(obs) = observed_steps.get(idx) else {
+                return Err(LibTpuError::firmware_trace_replay_mismatch(
+                    cfg.device_id.0,
+                    cfg.generation.short_name(),
+                    step_u32,
+                    exp.offset.0,
+                    exp.expected,
+                    0,
+                    format!(
+                        "Trace truncated at step {step_u32} ('{}')",
+                        exp.register_name
+                    ),
+                ));
+            };
+            if obs.kind != exp.kind || obs.offset != exp.offset {
+                return Err(LibTpuError::firmware_trace_replay_mismatch(
+                    cfg.device_id.0,
+                    cfg.generation.short_name(),
+                    step_u32,
+                    exp.offset.0,
+                    exp.expected,
+                    obs.expected,
+                    format!(
+                        "Step {step_u32} ('{}') expected {:?}@{:#x}, observed {:?}@{:#x}",
+                        exp.register_name, exp.kind, exp.offset.0, obs.kind, obs.offset.0
+                    ),
+                ));
+            }
+            let mask_val = exp.mask;
+            let obs_masked = obs.expected & mask_val;
+            let exp_masked = exp.expected & mask_val;
+            if obs_masked != exp_masked {
+                return Err(LibTpuError::firmware_trace_replay_mismatch(
+                    cfg.device_id.0,
+                    cfg.generation.short_name(),
+                    step_u32,
+                    exp.offset.0,
+                    exp_masked,
+                    obs_masked,
+                    format!(
+                        "Step {step_u32} ('{}') masked CSR value mismatch",
+                        exp.register_name
+                    ),
+                ));
+            }
+        }
+        if observed_steps.len() != expected_steps.len() {
+            let extra_idx = u32::try_from(expected_steps.len()).unwrap_or(0);
+            let extra_off = observed_steps
+                .get(expected_steps.len())
+                .map_or(0, |s| s.offset.0);
+            return Err(LibTpuError::firmware_trace_replay_mismatch(
+                cfg.device_id.0,
+                cfg.generation.short_name(),
+                extra_idx,
+                extra_off,
+                0,
+                observed_steps.len() as u64,
+                format!(
+                    "Observed {} steps vs {} expected golden steps",
+                    observed_steps.len(),
+                    expected_steps.len()
+                ),
+            ));
+        }
+        Ok(())
     }
 }

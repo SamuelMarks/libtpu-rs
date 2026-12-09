@@ -304,6 +304,118 @@ pub struct AbiVersionMismatchDetail {
     pub reason: String,
 }
 
+/// Boxed diagnostic payload for [`LibTpuError::FirmwareTraceReplayMismatch`] keeping
+/// `size_of::<LibTpuError>() <= 96` under `variant_size_differences = "deny"`.
+#[derive(Debug, Clone, PartialEq, Eq, Display)]
+#[display(
+    "Firmware trace replay mismatch on device {device_id} ({generation}) at step {step_index} (MMIO {mmio_offset:#010x}): expected mask {expected_mask:#018x}, observed {observed_value:#018x} ({reason})"
+)]
+pub struct FirmwareTraceReplayMismatchDetail {
+    /// Logical TPU device ordinal.
+    pub device_id: u32,
+    /// Short TPU generation identifier (`"v4"`, `"v5e"`, `"v5p"`, `"v6e"`, `"v7x"`).
+    pub generation: &'static str,
+    /// Zero-based bring-up trace step index where verification diverged.
+    pub step_index: u32,
+    /// BAR0/BAR2 MMIO byte offset accessed at `step_index`.
+    pub mmio_offset: u64,
+    /// Expected status bitmask for the readiness predicate.
+    pub expected_mask: u64,
+    /// Actual 64-bit register value read from MMIO.
+    pub observed_value: u64,
+    /// Human-readable bring-up divergence explanation.
+    pub reason: String,
+}
+
+/// Boxed diagnostic payload for [`LibTpuError::OpticalSerdesTrainingTimeout`] keeping
+/// `size_of::<LibTpuError>() <= 96` under `variant_size_differences = "deny"`.
+#[derive(Debug, Clone, PartialEq, Eq, Display)]
+#[display(
+    "Optical ICI SerDes link training timed out after {timeout_ms} ms on chip {chip_id} port {port_id} (PCS CSR {pcs_status_csr:#018x}, uncorrectable FEC={fec_uncorrectable_count})"
+)]
+pub struct OpticalSerdesTrainingDetail {
+    /// Physical global chip identifier.
+    pub chip_id: u32,
+    /// Physical ICI torus port index (`0..6`).
+    pub port_id: u8,
+    /// Last polled BAR0 PCS/PMA status CSR word.
+    pub pcs_status_csr: u64,
+    /// Observed uncorrectable FEC symbol error counter during link training.
+    pub fec_uncorrectable_count: u32,
+    /// Training deadline in milliseconds.
+    pub timeout_ms: u64,
+}
+
+/// Boxed diagnostic payload for [`LibTpuError::BufferDonationAliasConflict`] keeping
+/// `size_of::<LibTpuError>() <= 96` under `variant_size_differences = "deny"`.
+#[derive(Debug, Clone, PartialEq, Eq, Display)]
+#[display(
+    "Buffer donation alias conflict in '{executable_name}' (param {input_parameter_index} -> output {output_index}): {reason}"
+)]
+pub struct BufferDonationConflictDetail {
+    /// Name of the compiled PJRT executable requesting buffer donation.
+    pub executable_name: String,
+    /// Zero-based input parameter slot index marked for donation.
+    pub input_parameter_index: usize,
+    /// Zero-based output buffer slot index aliased to `input_parameter_index`.
+    pub output_index: usize,
+    /// Explanation of why zero-copy in-place donation could not proceed.
+    pub reason: String,
+}
+
+/// Boxed diagnostic payload for [`LibTpuError::FlashAttentionTilingError`] keeping
+/// `size_of::<LibTpuError>() <= 96` under `variant_size_differences = "deny"`.
+#[derive(Debug, Clone, PartialEq, Eq, Display)]
+#[display(
+    "FlashAttention tiling failed in '{computation_name}' (q_heads={num_q_heads}, kv_heads={num_kv_heads}, head_dim={head_dim}): {reason}"
+)]
+pub struct FlashAttentionTilingDetail {
+    /// Name of the MLIR / HLO function or Pallas Mosaic kernel.
+    pub computation_name: String,
+    /// Number of query attention heads (`H_q`).
+    pub num_q_heads: usize,
+    /// Number of key/value attention heads (`H_kv`).
+    pub num_kv_heads: usize,
+    /// Per-head embedding feature width (`D`).
+    pub head_dim: usize,
+    /// Detailed tiling or VMEM scratchpad budget failure message.
+    pub reason: String,
+}
+
+/// Boxed diagnostic payload for [`LibTpuError::NumaWorkerTopologyError`] keeping
+/// `size_of::<LibTpuError>() <= 96` under `variant_size_differences = "deny"`.
+#[derive(Debug, Clone, PartialEq, Eq, Display)]
+#[display(
+    "NUMA worker topology error on node {numa_node} (requested_workers={requested_workers}, cpulist='{cpulist_raw}'): {reason}"
+)]
+pub struct NumaWorkerTopologyDetail {
+    /// Target Linux `sysfs` NUMA node identifier (`-1` when unspecified).
+    pub numa_node: i32,
+    /// Requested host worker thread count.
+    pub requested_workers: usize,
+    /// Raw `local_cpulist` / `cpulist` string inspected.
+    pub cpulist_raw: String,
+    /// Detailed topology parse or range diagnostic.
+    pub reason: String,
+}
+
+/// Boxed diagnostic payload for [`LibTpuError::EmbeddingScatterBoundsError`] keeping
+/// `size_of::<LibTpuError>() <= 96` under `variant_size_differences = "deny"`.
+#[derive(Debug, Clone, PartialEq, Eq, Display)]
+#[display(
+    "Embedding scatter index {offending_index} out of bounds for table [{table_rows}, {feature_width}]: {reason}"
+)]
+pub struct EmbeddingScatterBoundsDetail {
+    /// Total vocabulary row count of the target embedding table.
+    pub table_rows: usize,
+    /// Embedding vector dimension per row.
+    pub feature_width: usize,
+    /// Out-of-bounds or invalid row index encountered.
+    pub offending_index: i64,
+    /// Detailed scatter validation diagnostic.
+    pub reason: String,
+}
+
 /// Structured diagnostic payload attached to a [`LibTpuError`] for `PJRT_Error_ForEachPayload`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ErrorPayload {
@@ -1743,6 +1855,36 @@ pub enum LibTpuError {
         /// Detailed interoperability diagnostic.
         reason: String,
     },
+
+    /// Bare-metal BAR0/HIB firmware trace replay readiness verification mismatch (`FirmwareTraceReplayMismatch`).
+    #[display("{_0}")]
+    #[from(ignore)]
+    FirmwareTraceReplayMismatch(#[error(not(source))] Box<FirmwareTraceReplayMismatchDetail>),
+
+    /// Physical optical ICI `SerDes` PCS/PMA link-training timeout (`OpticalSerdesTrainingTimeout`).
+    #[display("{_0}")]
+    #[from(ignore)]
+    OpticalSerdesTrainingTimeout(#[error(not(source))] Box<OpticalSerdesTrainingDetail>),
+
+    /// `PJRT_LoadedExecutable_Execute` `input_output_alias` buffer donation conflict (`BufferDonationAliasConflict`).
+    #[display("{_0}")]
+    #[from(ignore)]
+    BufferDonationAliasConflict(#[error(not(source))] Box<BufferDonationConflictDetail>),
+
+    /// Grouped-query or Pallas Mosaic `FlashAttention` tiling / VMEM budget error (`FlashAttentionTilingError`).
+    #[display("{_0}")]
+    #[from(ignore)]
+    FlashAttentionTilingError(#[error(not(source))] Box<FlashAttentionTilingDetail>),
+
+    /// Host NUMA CPU affinity / `GemmWorkerPool` topology configuration error (`NumaWorkerTopologyError`).
+    #[display("{_0}")]
+    #[from(ignore)]
+    NumaWorkerTopologyError(#[error(not(source))] Box<NumaWorkerTopologyDetail>),
+
+    /// Fused `SparseCore` embedding lookup / scatter-update index bounds error (`EmbeddingScatterBoundsError`).
+    #[display("{_0}")]
+    #[from(ignore)]
+    EmbeddingScatterBoundsError(#[error(not(source))] Box<EmbeddingScatterBoundsDetail>),
 }
 
 /// Compile-time size guard ensuring `LibTpuError` remains compact (`<= 96` bytes) under
@@ -1881,7 +2023,9 @@ impl LibTpuError {
             | Self::SimdKernelShapeMismatch { .. }
             | Self::MegascaleDigestDecodeError { .. }
             | Self::StepwatchConfigError { .. }
-            | Self::FrameworkInteropError { .. } => PjrtErrorCode::InvalidArgument,
+            | Self::FrameworkInteropError { .. }
+            | Self::FlashAttentionTilingError(_)
+            | Self::NumaWorkerTopologyError(_) => PjrtErrorCode::InvalidArgument,
             Self::UnsupportedApiVersion { .. }
             | Self::UnimplementedOperation { .. }
             | Self::AbiVersionMismatch(_) => PjrtErrorCode::Unimplemented,
@@ -1904,7 +2048,8 @@ impl LibTpuError {
             | Self::AliasBufferAlreadyFulfilled { .. }
             | Self::ProfilerStateError { .. }
             | Self::ProfilerNotActive
-            | Self::EmbeddingEngineNotInitialized => PjrtErrorCode::FailedPrecondition,
+            | Self::EmbeddingEngineNotInitialized
+            | Self::BufferDonationAliasConflict(_) => PjrtErrorCode::FailedPrecondition,
             Self::ProfilerAlreadyActive => PjrtErrorCode::AlreadyExists,
             Self::OutOfMemory { .. }
             | Self::OutOfDeviceMemory { .. }
@@ -1916,12 +2061,14 @@ impl LibTpuError {
             Self::NumericOverflow { .. }
             | Self::IntegerOverflow { .. }
             | Self::StreamOverflow { .. }
-            | Self::MmioOutOfBounds { .. } => PjrtErrorCode::OutOfRange,
+            | Self::MmioOutOfBounds { .. }
+            | Self::EmbeddingScatterBoundsError(_) => PjrtErrorCode::OutOfRange,
             Self::MegascaleBarrierTimeout { .. }
             | Self::SyncFlagTimeout { .. }
             | Self::HardwareRingTimeout { .. }
             | Self::HardwareTimeout { .. }
-            | Self::ClockIslandUngateTimeout { .. } => PjrtErrorCode::DeadlineExceeded,
+            | Self::ClockIslandUngateTimeout { .. }
+            | Self::OpticalSerdesTrainingTimeout(_) => PjrtErrorCode::DeadlineExceeded,
             Self::EccUncorrectableFault { .. } => PjrtErrorCode::DataLoss,
             Self::CoordinationServiceError { status_code, .. } => {
                 PjrtErrorCode::from_raw(*status_code)
@@ -1962,6 +2109,7 @@ impl LibTpuError {
             | Self::VfioIommuError { .. }
             | Self::IciRoutingError { .. }
             | Self::HibSequencerHandshakeFailed { .. }
+            | Self::FirmwareTraceReplayMismatch(_)
             | Self::IciOpticalLinkError { .. }
             | Self::ExternalPjrtProxyLoadFailed(_)
             | Self::IoError { .. }
@@ -2026,7 +2174,8 @@ impl LibTpuError {
             | Self::SyncFlagTimeout { .. }
             | Self::HardwareRingTimeout { .. }
             | Self::HardwareTimeout { .. }
-            | Self::ClockIslandUngateTimeout { .. } => 1,
+            | Self::ClockIslandUngateTimeout { .. }
+            | Self::OpticalSerdesTrainingTimeout(_) => 1,
             Self::MegascaleRuntimeFault { error_type, .. } => *error_type,
             Self::CollectiveError { .. }
             | Self::DevicePoisoned { .. }
@@ -2038,6 +2187,7 @@ impl LibTpuError {
             | Self::IoctlFailed { .. }
             | Self::VfioIommuError { .. }
             | Self::HibSequencerHandshakeFailed { .. }
+            | Self::FirmwareTraceReplayMismatch(_)
             | Self::DmaRingSubmissionError { .. }
             | Self::IciOpticalLinkError { .. }
             | Self::SparseCoreDispatchFailed { .. } => 3,
@@ -2446,6 +2596,89 @@ impl LibTpuError {
                     format!("framework={framework},op={operation},reason={reason}").into_bytes(),
                 ));
             }
+            Self::FirmwareTraceReplayMismatch(detail) => {
+                out.push(ErrorPayload::new(
+                    String::from("type.googleapis.com/xla.TpuHardwareSequencerPayload"),
+                    format!(
+                        "device={},gen={},step={},mmio={:#x},expected={:#x},observed={:#x},reason={}",
+                        detail.device_id,
+                        detail.generation,
+                        detail.step_index,
+                        detail.mmio_offset,
+                        detail.expected_mask,
+                        detail.observed_value,
+                        detail.reason
+                    )
+                    .into_bytes(),
+                ));
+            }
+            Self::OpticalSerdesTrainingTimeout(detail) => {
+                out.push(ErrorPayload::new(
+                    String::from("type.googleapis.com/xla.TpuIciLinkPayload"),
+                    format!(
+                        "chip={},port={},pcs_csr={:#x},fec_uncorrectable={},timeout_ms={}",
+                        detail.chip_id,
+                        detail.port_id,
+                        detail.pcs_status_csr,
+                        detail.fec_uncorrectable_count,
+                        detail.timeout_ms
+                    )
+                    .into_bytes(),
+                ));
+            }
+            Self::BufferDonationAliasConflict(detail) => {
+                out.push(ErrorPayload::new(
+                    String::from("type.googleapis.com/xla.PjrtBufferDonationPayload"),
+                    format!(
+                        "executable={},param={},output={},reason={}",
+                        detail.executable_name,
+                        detail.input_parameter_index,
+                        detail.output_index,
+                        detail.reason
+                    )
+                    .into_bytes(),
+                ));
+            }
+            Self::FlashAttentionTilingError(detail) => {
+                out.push(ErrorPayload::new(
+                    String::from("type.googleapis.com/tensorflow.tpu.CompilationResultProto"),
+                    format!(
+                        "flash_attention={},q_heads={},kv_heads={},head_dim={},reason={}",
+                        detail.computation_name,
+                        detail.num_q_heads,
+                        detail.num_kv_heads,
+                        detail.head_dim,
+                        detail.reason
+                    )
+                    .into_bytes(),
+                ));
+            }
+            Self::NumaWorkerTopologyError(detail) => {
+                out.push(ErrorPayload::new(
+                    String::from("type.googleapis.com/xla.TpuHostTopologyPayload"),
+                    format!(
+                        "numa_node={},requested_workers={},cpulist={},reason={}",
+                        detail.numa_node,
+                        detail.requested_workers,
+                        detail.cpulist_raw,
+                        detail.reason
+                    )
+                    .into_bytes(),
+                ));
+            }
+            Self::EmbeddingScatterBoundsError(detail) => {
+                out.push(ErrorPayload::new(
+                    String::from("type.googleapis.com/xla.TpuSparseCoreScatterPayload"),
+                    format!(
+                        "table_rows={},feature_width={},index={},reason={}",
+                        detail.table_rows,
+                        detail.feature_width,
+                        detail.offending_index,
+                        detail.reason
+                    )
+                    .into_bytes(),
+                ));
+            }
             _ => {}
         }
         out
@@ -2655,6 +2888,160 @@ impl LibTpuError {
             component,
             expected_version,
             observed_version,
+            reason,
+        }))
+    }
+
+    /// Constructs a [`LibTpuError::FirmwareTraceReplayMismatch`] with a boxed payload.
+    ///
+    /// # Arguments
+    ///
+    /// * `device_id` - Logical TPU device ordinal.
+    /// * `generation` - Short TPU generation identifier (`"v4"`, `"v5e"`, `"v5p"`, `"v6e"`, `"v7x"`).
+    /// * `step_index` - Zero-based firmware trace step index.
+    /// * `mmio_offset` - BAR0/BAR2 MMIO byte offset probed.
+    /// * `expected_mask` - Expected status bitmask.
+    /// * `observed_value` - Observed 64-bit register value.
+    /// * `reason` - Diagnostic divergence explanation.
+    #[must_use]
+    #[allow(clippy::too_many_arguments)]
+    pub fn firmware_trace_replay_mismatch(
+        device_id: u32,
+        generation: &'static str,
+        step_index: u32,
+        mmio_offset: u64,
+        expected_mask: u64,
+        observed_value: u64,
+        reason: String,
+    ) -> Self {
+        Self::FirmwareTraceReplayMismatch(Box::new(FirmwareTraceReplayMismatchDetail {
+            device_id,
+            generation,
+            step_index,
+            mmio_offset,
+            expected_mask,
+            observed_value,
+            reason,
+        }))
+    }
+
+    /// Constructs a [`LibTpuError::OpticalSerdesTrainingTimeout`] with a boxed payload.
+    ///
+    /// # Arguments
+    ///
+    /// * `chip_id` - Physical global chip identifier.
+    /// * `port_id` - Physical ICI torus port index (`0..6`).
+    /// * `pcs_status_csr` - Observed BAR0 PCS/PMA status CSR word.
+    /// * `fec_uncorrectable_count` - Uncorrectable FEC symbol error counter.
+    /// * `timeout_ms` - Training deadline in milliseconds.
+    #[must_use]
+    pub fn optical_serdes_training_timeout(
+        chip_id: u32,
+        port_id: u8,
+        pcs_status_csr: u64,
+        fec_uncorrectable_count: u32,
+        timeout_ms: u64,
+    ) -> Self {
+        Self::OpticalSerdesTrainingTimeout(Box::new(OpticalSerdesTrainingDetail {
+            chip_id,
+            port_id,
+            pcs_status_csr,
+            fec_uncorrectable_count,
+            timeout_ms,
+        }))
+    }
+
+    /// Constructs a [`LibTpuError::BufferDonationAliasConflict`] with a boxed payload.
+    ///
+    /// # Arguments
+    ///
+    /// * `executable_name` - Compiled PJRT executable name.
+    /// * `input_parameter_index` - Zero-based donated input parameter index.
+    /// * `output_index` - Zero-based aliased output slot index.
+    /// * `reason` - Conflict diagnostic message.
+    #[must_use]
+    pub fn buffer_donation_alias_conflict(
+        executable_name: String,
+        input_parameter_index: usize,
+        output_index: usize,
+        reason: String,
+    ) -> Self {
+        Self::BufferDonationAliasConflict(Box::new(BufferDonationConflictDetail {
+            executable_name,
+            input_parameter_index,
+            output_index,
+            reason,
+        }))
+    }
+
+    /// Constructs a [`LibTpuError::FlashAttentionTilingError`] with a boxed payload.
+    ///
+    /// # Arguments
+    ///
+    /// * `computation_name` - MLIR / HLO computation name.
+    /// * `num_q_heads` - Query head count.
+    /// * `num_kv_heads` - Key/value head count.
+    /// * `head_dim` - Per-head feature dimension.
+    /// * `reason` - Tiling or VMEM scratchpad failure explanation.
+    #[must_use]
+    pub fn flash_attention_tiling_error(
+        computation_name: String,
+        num_q_heads: usize,
+        num_kv_heads: usize,
+        head_dim: usize,
+        reason: String,
+    ) -> Self {
+        Self::FlashAttentionTilingError(Box::new(FlashAttentionTilingDetail {
+            computation_name,
+            num_q_heads,
+            num_kv_heads,
+            head_dim,
+            reason,
+        }))
+    }
+
+    /// Constructs a [`LibTpuError::NumaWorkerTopologyError`] with a boxed payload.
+    ///
+    /// # Arguments
+    ///
+    /// * `numa_node` - Linux `sysfs` NUMA node index (`-1` when unspecified).
+    /// * `requested_workers` - Requested worker thread count.
+    /// * `cpulist_raw` - Raw CPU affinity list string.
+    /// * `reason` - Topology diagnostic message.
+    #[must_use]
+    pub fn numa_worker_topology_error(
+        numa_node: i32,
+        requested_workers: usize,
+        cpulist_raw: String,
+        reason: String,
+    ) -> Self {
+        Self::NumaWorkerTopologyError(Box::new(NumaWorkerTopologyDetail {
+            numa_node,
+            requested_workers,
+            cpulist_raw,
+            reason,
+        }))
+    }
+
+    /// Constructs a [`LibTpuError::EmbeddingScatterBoundsError`] with a boxed payload.
+    ///
+    /// # Arguments
+    ///
+    /// * `table_rows` - Vocabulary row count of the embedding table.
+    /// * `feature_width` - Embedding vector width per row.
+    /// * `offending_index` - Out-of-bounds row index encountered.
+    /// * `reason` - Bounds failure explanation.
+    #[must_use]
+    pub fn embedding_scatter_bounds_error(
+        table_rows: usize,
+        feature_width: usize,
+        offending_index: i64,
+        reason: String,
+    ) -> Self {
+        Self::EmbeddingScatterBoundsError(Box::new(EmbeddingScatterBoundsDetail {
+            table_rows,
+            feature_width,
+            offending_index,
             reason,
         }))
     }
@@ -3852,6 +4239,59 @@ mod tests {
                     reason: String::from("invalid strided host buffer view"),
                 },
                 PjrtErrorCode::InvalidArgument,
+            ),
+            (
+                LibTpuError::firmware_trace_replay_mismatch(
+                    0,
+                    "v5e",
+                    3,
+                    0x0001_0020,
+                    0x0000_0007,
+                    0x0000_0003,
+                    String::from("PLL lock bit 2 did not settle"),
+                ),
+                PjrtErrorCode::Unavailable,
+            ),
+            (
+                LibTpuError::optical_serdes_training_timeout(2, 4, 0x0000_0005, 17, 250),
+                PjrtErrorCode::DeadlineExceeded,
+            ),
+            (
+                LibTpuError::buffer_donation_alias_conflict(
+                    String::from("adamw_step"),
+                    1,
+                    0,
+                    String::from("input buffer already deleted"),
+                ),
+                PjrtErrorCode::FailedPrecondition,
+            ),
+            (
+                LibTpuError::flash_attention_tiling_error(
+                    String::from("gqa_flash"),
+                    8,
+                    3,
+                    128,
+                    String::from("q_heads must be divisible by kv_heads"),
+                ),
+                PjrtErrorCode::InvalidArgument,
+            ),
+            (
+                LibTpuError::numa_worker_topology_error(
+                    0,
+                    64,
+                    String::from("0-abc"),
+                    String::from("invalid CPU range token"),
+                ),
+                PjrtErrorCode::InvalidArgument,
+            ),
+            (
+                LibTpuError::embedding_scatter_bounds_error(
+                    1_000_000,
+                    16,
+                    1_000_005,
+                    String::from("row index >= table_rows"),
+                ),
+                PjrtErrorCode::OutOfRange,
             ),
         ];
 

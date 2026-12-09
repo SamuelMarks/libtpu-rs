@@ -52,8 +52,9 @@ pub use self::linux::{
     AsicTeardownSummary, BAR0_CSR_ERROR_COLLECTOR_SOURCES, Bar2ApertureStatus,
     GASKET_LARGE_WEIGHT_TENSOR_THRESHOLD_BYTES, GasketPageTableEntry, GasketPageTableMode,
     GasketTwoLevelPageTable, HalBackend, HardwareDmaCommandDescriptor, HardwareDoorbellRing,
-    HardwareReadinessReport, LinuxDeviceHal, MsiXInterruptReactor, PhysicalChipHandle,
-    create_default_hal, create_default_hal_with_sysfs, discover_pcie_tpu_devices_from_sysfs,
+    HardwareReadinessReport, IciFaultDiagnosisReport, LinuxDeviceHal, MsiXInterruptReactor,
+    PhysicalChipHandle, create_default_hal, create_default_hal_with_sysfs,
+    discover_pcie_tpu_devices_from_sysfs,
 };
 pub use self::memory::{
     DeviceMemoryStats, HbmRegionAllocator, MappedBarAperture, MmioAperture, VmemRegionAllocator,
@@ -64,9 +65,11 @@ pub use self::pci::{
 };
 pub use self::pcie::{
     AsicSequencerBringUpConfig, AsicSequencerBringUpMachine, AsicSequencerBringUpReport,
-    Bar0CsrReader, HardwareCsrProber, IciPortHardwareStatus, PcieBarResource,
+    Bar0CsrReader, GoldenCsrTraceStep, GoldenCsrTraceStepKind, HardwareCsrProber,
+    IciPortHardwareStatus, PCIE_DEVSTA_FATAL_ERR, PCIE_DEVSTA_UNSUPP_REQ, PcieBarResource,
     ProbedChipCsrIdentity, SequencerBringUpPort, SysfsPcieEnumerator, SysfsTpuPcieFunction,
-    read_sysfs_accel_flag, verify_sysfs_devices_unowned,
+    golden_csr_trace_fixture, read_sysfs_accel_flag, read_sysfs_pcie_device_status,
+    verify_sysfs_devices_unowned,
 };
 pub use self::registers::{
     BAR0_CSR_DUTY_CYCLE_PERCENT, BAR0_CSR_HBM_DMA_RING_HEAD, BAR0_CSR_HBM_DMA_RING_TAIL,
@@ -77,21 +80,21 @@ pub use self::registers::{
     BAR0_CSR_TENSORCORE_RUN_CONTROL, BAR0_CSR_TENSORCORE_STATUS, BAR0_CSR_TENSORCORE_SYNC_FLAG,
     BAR0_CSR_THERMAL_MILLICELSIUS, BAR2_ICI_SWITCH_UNICAST_TABLE_OFFSET, ChipRegisterMap,
     ClockIslandPowerFlags, CsrAccessPermission, CsrBitfieldSpec, CsrCatalogEntry,
-    CsrRegisterDescriptor, DmaRingDescriptor, EMBEDDED_CSR_REGISTER_MAP_JSON,
+    CsrRegisterDescriptor, DmaRingDescriptor, EMBEDDED_CSR_REGISTER_MAP_BROTLI,
     GASKET_IOCTL_CLEAR_EVENTFD, GASKET_IOCTL_CLEAR_INTERRUPT_COUNTS, GASKET_IOCTL_MAP_BUFFER,
     GASKET_IOCTL_MAP_DMABUF, GASKET_IOCTL_NUMBER_PAGE_TABLES, GASKET_IOCTL_PAGE_TABLE_SIZE,
     GASKET_IOCTL_PARTITION_PAGE_TABLE, GASKET_IOCTL_REGISTER_INTERRUPT, GASKET_IOCTL_RESET,
     GASKET_IOCTL_SET_EVENTFD, GASKET_IOCTL_SIMPLE_PAGE_TABLE_SIZE, GASKET_IOCTL_UNMAP_BUFFER,
     GASKET_IOCTL_UNREGISTER_INTERRUPT, GasketInterruptEventFd, GasketInterruptMappingIoctl,
     GasketPageTableDmaBuf, GasketPageTableIoctl, HbmDmaRingDescriptor, HibInitControlFlags,
-    IciLinkHealthFlags, IciLinkStateFlags, PllLockStatusFlags, TensorCoreControlFlags,
-    TensorCoreStatusFlags, VFIO_CHECK_EXTENSION, VFIO_DEVICE_GET_INFO, VFIO_DEVICE_GET_IRQ_INFO,
-    VFIO_DEVICE_GET_REGION_INFO, VFIO_DEVICE_RESET, VFIO_DEVICE_SET_IRQS,
+    IciLinkHealthFlags, IciLinkStateFlags, OpticalPcsLockFlags, PllLockStatusFlags,
+    TensorCoreControlFlags, TensorCoreStatusFlags, VFIO_CHECK_EXTENSION, VFIO_DEVICE_GET_INFO,
+    VFIO_DEVICE_GET_IRQ_INFO, VFIO_DEVICE_GET_REGION_INFO, VFIO_DEVICE_RESET, VFIO_DEVICE_SET_IRQS,
     VFIO_DEVICE_SET_IRQS_IOCTL, VFIO_GET_API_VERSION, VFIO_GROUP_GET_DEVICE_FD,
     VFIO_GROUP_GET_STATUS, VFIO_GROUP_SET_CONTAINER, VFIO_IOMMU_MAP_DMA, VFIO_IOMMU_MAP_DMA_IOCTL,
     VFIO_IOMMU_UNMAP_DMA, VFIO_IOMMU_UNMAP_DMA_IOCTL, VFIO_SET_IOMMU, VfioDmaMapFlags,
     VfioDmaMapIoctl, VfioDmaUnmapIoctl, VfioIrqSetFlags, VfioIrqSetIoctl, VfioRegionInfoIoctl,
-    global_csr_register_catalog,
+    embedded_csr_register_map_json, global_csr_register_catalog,
 };
 pub use self::simulated::SimulatedTpuHal;
 pub use self::syscall::{

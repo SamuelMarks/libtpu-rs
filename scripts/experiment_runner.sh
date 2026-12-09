@@ -2,7 +2,7 @@
 # ## Overview
 # Idempotent, parameterized Cloud TPU (GCE `ct6e`/`ct5lp`/`ct5p` or Cloud TPU VM) lifecycle and continuous bidirectional `rsync` experiment runner with automatic `gcloud` bootstrap via LibScript (`google-cloud-sdk`) and persistent host-side `stdout`/`stderr` capture for `libtpu-rs` (`experiments/libtpu-pjrt`).
 # ## Usage
-# ./scripts/experiment_runner.sh <provision|deprovision|status|discover|wait-ready|sync-to|sync-from|probe-hw|exec|build-remote|test-remote|setup-frameworks-remote|run-examples|diff-frameworks|diff-jax|diff-matrix|run-suites|watch-sync|all> [project_id] [zone] [vm_name] [size] [disk_size] [--project-id=<id>] [--zone=<zone>] [--zones=<csv>] [--vm-name=<name>] [--size=<sku_or_slice>] [--matrix=<csv>] [--include-llm-scale] [--warm-runs=<n>] [--disk-size=<gb>] [--provisioning-model=<FLEX_START|SPOT|STANDARD>] [--request-valid-for=<dur>] [--max-run-duration=<dur>] [--json] [--short] [--dry-run] [--local] [-- <cmd>...]
+# ./scripts/experiment_runner.sh <provision|deprovision|status|discover|wait-ready|sync-to|sync-from|probe-hw|capture-hib-trace|exec|build-remote|test-remote|setup-frameworks-remote|run-examples|diff-frameworks|diff-jax|diff-matrix|run-suites|watch-sync|all> [project_id] [zone] [vm_name] [size] [disk_size] [--project-id=<id>] [--zone=<zone>] [--zones=<csv>] [--vm-name=<name>] [--size=<sku_or_slice>] [--matrix=<csv>] [--include-llm-scale] [--warm-runs=<n>] [--disk-size=<gb>] [--provisioning-model=<FLEX_START|SPOT|STANDARD>] [--request-valid-for=<dur>] [--max-run-duration=<dur>] [--json] [--short] [--dry-run] [--local] [-- <cmd>...]
 set -feu
 if [ "${SCRIPT_NAME-}" ]; then
   THIS_FILE="${SCRIPT_NAME}"
@@ -350,6 +350,7 @@ show_help() {
   printf '%s\n' '  sync-to        Rsync local libtpu-rs (and libscript when requested) to remote /dev/shm.'
   printf '%s\n' '  sync-from      Rsync remote logs, stdout/stderr captures, and results back to host.'
   printf '%s\n' '  probe-hw       Capture non-destructive PCIe 0x1ae0, VFIO/Gasket, BAR, and RAM telemetry.'
+  printf '%s\n' '  capture-hib-trace       Record read-only BAR0/BAR2/Gasket/VFIO HIB bring-up + 128x128 dot_general trace.'
   printf '%s\n' '  exec           Sync to VM, run command with live tee + background rsync loop + final pull.'
   printf '%s\n' '  build-remote            Build release libtpu-rs workspace, wheel, and CMake C11/C++20 tests in remote /dev/shm.'
   printf '%s\n' '  test-remote             Execute Rust, ABI, differential oracle, and Python/JAX hardware tests.'
@@ -2412,6 +2413,22 @@ er_action_probe_hw() {
   er_exec_logged 'probe_hw' "${_ph_cmd}"
 }
 
+# ## er_action_capture_hib_trace
+# Captures a read-only BAR0/BAR2, `GASKET_IOCTL_*` (`0xDC`), and `VFIO_*` (`0x3B`) HIB bring-up trace via `scripts/differential_oracle.py --capture-hib-trace`.
+er_action_capture_hib_trace() {
+  _cht_gen='v5e'
+  case "${ER_SIZE:-}${ER_INSTANCE:-}" in
+    *v4*|*ct4p*) _cht_gen='v4' ;;
+    *v5p*|*ct5p*) _cht_gen='v5p' ;;
+    *v6e*|*ct6e*) _cht_gen='v6e' ;;
+    *v7x*) _cht_gen='v7x' ;;
+  esac
+  _cht_cmd="set -e
+mkdir -p '${ER_REMOTE_ROOT}/results'
+python3 '${ER_REMOTE_ROOT}/libtpu-rs/scripts/differential_oracle.py' --capture-hib-trace '${_cht_gen}' --output '${ER_REMOTE_ROOT}/results/hib_trace_${_cht_gen}.json'"
+  er_exec_logged 'capture_hib_trace' "${_cht_cmd}"
+}
+
 # ## er_remote_rust_bootstrap_snippet
 # Emits a POSIX snippet that ensures a C linker, `cargo`, and `rustc` exist inside `${ER_REMOTE_ROOT}` without bloating the boot disk.
 er_remote_rust_bootstrap_snippet() {
@@ -2442,7 +2459,7 @@ er_action_build_remote() {
   _br_cmd="set -e
 ${_br_boot}
 export CARGO_PROFILE_RELEASE_OPT_LEVEL='3'
-export CARGO_PROFILE_RELEASE_CODEGEN_UNITS='16'
+export CARGO_PROFILE_RELEASE_CODEGEN_UNITS='1'
 cargo build --release --workspace
 mkdir -p '${ER_REMOTE_ROOT}/results/artifacts'
 if [ -f '${ER_REMOTE_ROOT}/target/release/libtpu.so' ]; then
@@ -2526,7 +2543,7 @@ er_action_run_examples() {
   _re_cmd="set -e
 ${_re_boot}
 export CARGO_PROFILE_RELEASE_OPT_LEVEL='3'
-export CARGO_PROFILE_RELEASE_CODEGEN_UNITS='16'
+export CARGO_PROFILE_RELEASE_CODEGEN_UNITS='1'
 mkdir -p '${ER_REMOTE_ROOT}/results'
 cargo build --release -p libtpu-c-api -p libtpu-py --lib --examples
 _rs_lib='${ER_REMOTE_ROOT}/target/release/libtpu.so'
@@ -2564,7 +2581,7 @@ er_action_diff_frameworks() {
   _df_cmd="set -e
 ${_df_boot}
 export CARGO_PROFILE_RELEASE_OPT_LEVEL='3'
-export CARGO_PROFILE_RELEASE_CODEGEN_UNITS='16'
+export CARGO_PROFILE_RELEASE_CODEGEN_UNITS='1'
 mkdir -p '${ER_REMOTE_ROOT}/results'
 if [ ! -f '${ER_REMOTE_ROOT}/target/release/libtpu.so' ] && [ ! -f '${ER_REMOTE_ROOT}/target/release/libtpu.dylib' ]; then
   cargo build --release --workspace
@@ -2598,7 +2615,7 @@ ${_dj_boot}
 mkdir -p '${ER_REMOTE_ROOT}/results'
 if [ ! -f '${ER_REMOTE_ROOT}/target/release/libtpu.so' ] && [ ! -f '${ER_REMOTE_ROOT}/target/release/libtpu.dylib' ]; then
   export CARGO_PROFILE_RELEASE_OPT_LEVEL='3'
-  export CARGO_PROFILE_RELEASE_CODEGEN_UNITS='16'
+  export CARGO_PROFILE_RELEASE_CODEGEN_UNITS='1'
   cargo build --release -p libtpu-c-api
 fi
 _dj_py='python3'
@@ -2701,7 +2718,7 @@ er_action_test_remote() {
   _tr_cmd="set -e
 ${_tr_boot}
 export CARGO_PROFILE_RELEASE_OPT_LEVEL='3'
-export CARGO_PROFILE_RELEASE_CODEGEN_UNITS='16'
+export CARGO_PROFILE_RELEASE_CODEGEN_UNITS='1'
 cargo test --release --workspace
 if command -v python3 >/dev/null 2>&1; then
   python3 scripts/pre_commit.py abi --json-out '${ER_REMOTE_ROOT}/results/e1_abi_parity_live.json'
@@ -2979,7 +2996,7 @@ main_experiment_runner() {
         ER_ACTION='status'
         shift
         ;;
-      wait-ready|sync-to|sync-from|probe-hw|exec|build-remote|test-remote|setup-frameworks-remote|run-examples|diff-frameworks|diff-jax|diff-matrix|run-suites|watch-sync|all)
+      wait-ready|sync-to|sync-from|probe-hw|capture-hib-trace|exec|build-remote|test-remote|setup-frameworks-remote|run-examples|diff-frameworks|diff-jax|diff-matrix|run-suites|watch-sync|all)
         ER_ACTION="$1"
         shift
         ;;
@@ -3221,6 +3238,9 @@ main_experiment_runner() {
       ;;
     probe-hw)
       er_action_probe_hw
+      ;;
+    capture-hib-trace)
+      er_action_capture_hib_trace
       ;;
     exec)
       if [ -z "${ER_EXEC_CMD}" ]; then

@@ -598,3 +598,129 @@ def get_phase5_telemetry() -> Phase5Telemetry:
         autotuner_cache_misses=int(raw[9]),
         autotuner_candidates_evaluated=int(raw[10]),
     )
+
+
+class GraduationTelemetry:
+    """Atomic silicon graduation, fusion, cache, and buffer-donation telemetry snapshot.
+
+    Attributes:
+        graduation_policy: Active `SiliconGraduationPolicy` (`0=StrictHardware`, `1=AutoFallback`).
+        vfio_flr_reset_state: Current `VfioFlrResetState` (`0=Clean`, `1=NeedsFlr`, `2=Resetting`).
+        hw_dispatch_mode: Active `HardwareDispatchMode` (`0=Disable`, `1=Auto`, `2=Force`).
+        host_simd_isa_level: Host `SimdIsaLevel` (`0=Scalar`, `1=Neon`, `2=Avx2`, `3=Avx512`).
+        numa_gemm_workers: Active NUMA-aware GEMM worker thread count.
+        executable_cache_entries: Resident `TfnpdExecutableCache` entry count.
+        executable_cache_hits: Cumulative `TfnpdExecutableCache` hit count.
+        executable_cache_misses: Cumulative `TfnpdExecutableCache` miss count.
+        flash_attention_fusions: Cumulative `FlashAttentionPatternFusionPass` fused subgraphs.
+        sparsecore_embedding_fusions: Cumulative `SparseCoreEmbeddingUpdateFusionPass` fusions.
+        buffer_donation_hits: Cumulative zero-copy in-place `PJRT_Buffer` donation hits.
+        buffer_donation_conflicts: Cumulative rejected or conflicting donation attempts.
+        hbm_write_epoch: Monotonic process-wide HAL HBM write epoch.
+    """
+
+    def __init__(
+        self,
+        graduation_policy: int,
+        vfio_flr_reset_state: int,
+        hw_dispatch_mode: int,
+        host_simd_isa_level: int,
+        numa_gemm_workers: int,
+        executable_cache_entries: int,
+        executable_cache_hits: int,
+        executable_cache_misses: int,
+        flash_attention_fusions: int,
+        sparsecore_embedding_fusions: int,
+        buffer_donation_hits: int,
+        buffer_donation_conflicts: int,
+        hbm_write_epoch: int,
+    ) -> None:
+        """Initializes a `GraduationTelemetry` snapshot.
+
+        Args:
+            graduation_policy: Active `SiliconGraduationPolicy` ordinal.
+            vfio_flr_reset_state: Current `VfioFlrResetState` ordinal.
+            hw_dispatch_mode: Active `HardwareDispatchMode` ordinal.
+            host_simd_isa_level: Active host `SimdIsaLevel` ordinal.
+            numa_gemm_workers: Active NUMA-aware GEMM worker thread count.
+            executable_cache_entries: Resident `TfnpdExecutableCache` entry count.
+            executable_cache_hits: Cumulative `TfnpdExecutableCache` hit count.
+            executable_cache_misses: Cumulative `TfnpdExecutableCache` miss count.
+            flash_attention_fusions: Cumulative `FlashAttentionPatternFusionPass` fusions.
+            sparsecore_embedding_fusions: Cumulative `SparseCoreEmbeddingUpdateFusionPass` fusions.
+            buffer_donation_hits: Cumulative zero-copy in-place `PJRT_Buffer` donation hits.
+            buffer_donation_conflicts: Cumulative rejected or conflicting donation attempts.
+            hbm_write_epoch: Monotonic process-wide HAL HBM write epoch.
+        """
+        self.graduation_policy: int = graduation_policy
+        self.vfio_flr_reset_state: int = vfio_flr_reset_state
+        self.hw_dispatch_mode: int = hw_dispatch_mode
+        self.host_simd_isa_level: int = host_simd_isa_level
+        self.numa_gemm_workers: int = numa_gemm_workers
+        self.executable_cache_entries: int = executable_cache_entries
+        self.executable_cache_hits: int = executable_cache_hits
+        self.executable_cache_misses: int = executable_cache_misses
+        self.flash_attention_fusions: int = flash_attention_fusions
+        self.sparsecore_embedding_fusions: int = sparsecore_embedding_fusions
+        self.buffer_donation_hits: int = buffer_donation_hits
+        self.buffer_donation_conflicts: int = buffer_donation_conflicts
+        self.hbm_write_epoch: int = hbm_write_epoch
+
+    def cache_hit_rate_pct(self) -> float:
+        """Computes the `TfnpdExecutableCache` hit rate percentage (`0.0..=100.0`).
+
+        Returns:
+            Percentage (`0.0..=100.0`) of compile cache lookups served from cache.
+        """
+        total = max(self.executable_cache_hits + self.executable_cache_misses, 1)
+        return (float(self.executable_cache_hits) / float(total)) * 100.0
+
+
+class _CGraduationTelemetry(ctypes.Structure):
+    """C ABI structure matching `LibTpuGraduationTelemetry` (`64` bytes)."""
+
+    _fields_ = [
+        ("graduation_policy", ctypes.c_uint8),
+        ("vfio_flr_reset_state", ctypes.c_uint8),
+        ("hw_dispatch_mode", ctypes.c_uint8),
+        ("host_simd_isa_level", ctypes.c_uint8),
+        ("numa_gemm_workers", ctypes.c_uint16),
+        ("executable_cache_entries", ctypes.c_uint16),
+        ("executable_cache_hits", ctypes.c_uint64),
+        ("executable_cache_misses", ctypes.c_uint64),
+        ("flash_attention_fusions", ctypes.c_uint64),
+        ("sparsecore_embedding_fusions", ctypes.c_uint64),
+        ("buffer_donation_hits", ctypes.c_uint64),
+        ("buffer_donation_conflicts", ctypes.c_uint64),
+        ("hbm_write_epoch", ctypes.c_uint64),
+    ]
+
+
+def get_graduation_telemetry() -> GraduationTelemetry:
+    """Queries an atomic `GraduationTelemetry` snapshot across CDLL and PyO3 runtime states.
+
+    Returns:
+        Populated `GraduationTelemetry` snapshot instance.
+    """
+    sdk_mod = libtpu.load_native_sdk_module()
+    raw: list[int] = list(sdk_mod.get_graduation_telemetry())
+    cdll = ctypes.CDLL(libtpu.get_library_path())
+    cdll.libtpu_rs_query_graduation_telemetry.argtypes = [ctypes.POINTER(_CGraduationTelemetry)]
+    cdll.libtpu_rs_query_graduation_telemetry.restype = ctypes.c_uint64
+    c_snap = _CGraduationTelemetry()
+    cdll.libtpu_rs_query_graduation_telemetry(ctypes.byref(c_snap))
+    return GraduationTelemetry(
+        graduation_policy=int(c_snap.graduation_policy or raw[0]),
+        vfio_flr_reset_state=int(c_snap.vfio_flr_reset_state or raw[1]),
+        hw_dispatch_mode=int(c_snap.hw_dispatch_mode or raw[2]),
+        host_simd_isa_level=int(c_snap.host_simd_isa_level or raw[3]),
+        numa_gemm_workers=max(int(c_snap.numa_gemm_workers), int(raw[4])),
+        executable_cache_entries=max(int(c_snap.executable_cache_entries), int(raw[5])),
+        executable_cache_hits=int(c_snap.executable_cache_hits) + int(raw[6]),
+        executable_cache_misses=int(c_snap.executable_cache_misses) + int(raw[7]),
+        flash_attention_fusions=int(c_snap.flash_attention_fusions) + int(raw[8]),
+        sparsecore_embedding_fusions=int(c_snap.sparsecore_embedding_fusions) + int(raw[9]),
+        buffer_donation_hits=int(c_snap.buffer_donation_hits) + int(raw[10]),
+        buffer_donation_conflicts=int(c_snap.buffer_donation_conflicts) + int(raw[11]),
+        hbm_write_epoch=max(int(c_snap.hbm_write_epoch), int(raw[12])),
+    )

@@ -119,6 +119,13 @@ impl XlaTransformRegistry {
         self.transforms.lock().is_empty()
     }
 
+    /// Returns `true` when at least one registered XLA transform pass carries an arbitrary
+    /// in-process [`XlaTransformHook`] callback.
+    #[must_use]
+    pub fn has_active_hooks(&self) -> bool {
+        self.transforms.lock().values().any(|e| e.hook.is_some())
+    }
+
     /// Removes all registered transforms from this registry.
     pub fn clear(&self) {
         self.transforms.lock().clear();

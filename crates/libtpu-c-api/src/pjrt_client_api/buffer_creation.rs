@@ -2,6 +2,136 @@
 
 use super::*;
 
+/// Cache-blocked `16x16` / `8x8` 2D transpose and strided column-slice (`[:, ::k]`) H2D host-buffer
+/// gather kernel accelerating `PyTorch` `TorchTPU` transposed and sliced tensor views.
+///
+/// # Arguments
+///
+/// * `data_ptr` - Validated base pointer to strided host memory (`max_end <= isize::MAX`).
+/// * `rows` - Row count (`>= 1`).
+/// * `cols` - Column count (`>= 1`).
+/// * `row_stride` - Byte stride between consecutive rows.
+/// * `col_stride` - Byte stride between consecutive columns.
+/// * `elem_bytes` - Element byte width (`>= 1`).
+/// * `gathered` - Destination dense row-major buffer of length `rows * cols * elem_bytes`.
+///
+/// # Safety
+///
+/// `data_ptr` must reference readable host memory for `(rows - 1) * row_stride + (cols - 1) * col_stride + elem_bytes` bytes.
+unsafe fn gather_strided_2d_fast(
+    data_ptr: *const u8,
+    rows: usize,
+    cols: usize,
+    row_stride: usize,
+    col_stride: usize,
+    elem_bytes: usize,
+    gathered: &mut [u8],
+) {
+    let dst_row_bytes = cols.saturating_mul(elem_bytes);
+    if col_stride == elem_bytes {
+        // Contiguous rows with padded outer row stride (e.g., sliced sub-matrix `A[:, :cols]`):
+        for r in 0..rows {
+            let src_off = r.saturating_mul(row_stride);
+            let dst_off = r.saturating_mul(dst_row_bytes);
+            if let Some(dst_row) = gathered.get_mut(dst_off..dst_off + dst_row_bytes) {
+                // SAFETY: `src_off + dst_row_bytes` was bounds-checked against `isize::MAX`.
+                let src_row =
+                    unsafe { std::slice::from_raw_parts(data_ptr.add(src_off), dst_row_bytes) };
+                dst_row.copy_from_slice(src_row);
+            }
+        }
+        return;
+    }
+
+    let is_pure_transpose = row_stride == elem_bytes;
+    let block = if is_pure_transpose && elem_bytes <= 4 {
+        16_usize
+    } else {
+        8_usize
+    };
+    let mut r0 = 0_usize;
+    while r0 < rows {
+        let r_end = (r0 + block).min(rows);
+        let mut c0 = 0_usize;
+        while c0 < cols {
+            let c_end = (c0 + block).min(cols);
+            match elem_bytes {
+                2 => {
+                    for r in r0..r_end {
+                        let dst_row_base = r * dst_row_bytes;
+                        let r_off = r * row_stride;
+                        for c in c0..c_end {
+                            let src_off = r_off + c * col_stride;
+                            let dst_off = dst_row_base + c * 2;
+                            if let Some(dst_elem) = gathered.get_mut(dst_off..dst_off + 2) {
+                                // SAFETY: Checked `src_off + 2 <= max_end`.
+                                let val = unsafe {
+                                    ptr::read_unaligned(data_ptr.add(src_off).cast::<u16>())
+                                };
+                                dst_elem.copy_from_slice(&val.to_ne_bytes());
+                            }
+                        }
+                    }
+                }
+                4 => {
+                    for r in r0..r_end {
+                        let dst_row_base = r * dst_row_bytes;
+                        let r_off = r * row_stride;
+                        for c in c0..c_end {
+                            let src_off = r_off + c * col_stride;
+                            let dst_off = dst_row_base + c * 4;
+                            if let Some(dst_elem) = gathered.get_mut(dst_off..dst_off + 4) {
+                                // SAFETY: Checked `src_off + 4 <= max_end`.
+                                let val = unsafe {
+                                    ptr::read_unaligned(data_ptr.add(src_off).cast::<u32>())
+                                };
+                                dst_elem.copy_from_slice(&val.to_ne_bytes());
+                            }
+                        }
+                    }
+                }
+                8 => {
+                    for r in r0..r_end {
+                        let dst_row_base = r * dst_row_bytes;
+                        let r_off = r * row_stride;
+                        for c in c0..c_end {
+                            let src_off = r_off + c * col_stride;
+                            let dst_off = dst_row_base + c * 8;
+                            if let Some(dst_elem) = gathered.get_mut(dst_off..dst_off + 8) {
+                                // SAFETY: Checked `src_off + 8 <= max_end`.
+                                let val = unsafe {
+                                    ptr::read_unaligned(data_ptr.add(src_off).cast::<u64>())
+                                };
+                                dst_elem.copy_from_slice(&val.to_ne_bytes());
+                            }
+                        }
+                    }
+                }
+                _ => {
+                    for r in r0..r_end {
+                        let dst_row_base = r * dst_row_bytes;
+                        let r_off = r * row_stride;
+                        for c in c0..c_end {
+                            let src_off = r_off + c * col_stride;
+                            let dst_off = dst_row_base + c * elem_bytes;
+                            if let Some(dst_elem) = gathered.get_mut(dst_off..dst_off + elem_bytes)
+                            {
+                                // SAFETY: Checked `src_off + elem_bytes <= max_end`.
+                                let src_chunk = unsafe {
+                                    std::slice::from_raw_parts(data_ptr.add(src_off), elem_bytes)
+                                };
+                                dst_elem.copy_from_slice(src_chunk);
+                            }
+                        }
+                    }
+                }
+            }
+            c0 += block;
+        }
+        r0 += block;
+    }
+}
+
 /// Returns `true` when `strides_slice` represents standard compact row-major layout for `dims_slice`
 /// with `elem_bytes` per element (treating extent-1 axes as stride-insensitive).
 ///
@@ -25,6 +155,47 @@ fn is_compact_row_major_strides(
         }
     }
     true
+}
+
+/// Validates non-negative `byte_strides` and checks `max_end <= isize::MAX` for strided H2D gathers.
+///
+/// # Arguments
+///
+/// * `dims_slice` - Logical tensor dimension extents.
+/// * `strides_slice` - Raw signed per-axis byte strides.
+/// * `elem_bytes` - Byte width of a single element (`>= 1`).
+fn validate_strided_host_bounds(
+    dims_slice: &[i64],
+    strides_slice: &[i64],
+    elem_bytes: usize,
+) -> Result<Vec<usize>, LibTpuError> {
+    let mut validated_strides = Vec::with_capacity(strides_slice.len());
+    for (&dim, &stride) in dims_slice.iter().zip(strides_slice.iter()) {
+        if dim <= 1 {
+            validated_strides.push(0_usize);
+        } else {
+            let stride_usize =
+                usize::try_from(stride).map_err(|_| LibTpuError::InvalidArgument {
+                    parameter: "byte_strides",
+                    reason: String::from(
+                        "Negative byte strides are not supported in PJRT_Client_BufferFromHostBuffer",
+                    ),
+                })?;
+            validated_strides.push(stride_usize);
+        }
+    }
+    let mut max_end = elem_bytes;
+    for (&dim, &stride_usize) in dims_slice.iter().zip(validated_strides.iter()) {
+        let max_coord = usize::try_from(dim.saturating_sub(1)).unwrap_or(0);
+        max_end = max_end.saturating_add(max_coord.saturating_mul(stride_usize));
+    }
+    if isize::try_from(max_end).is_err() {
+        return Err(LibTpuError::InvalidArgument {
+            parameter: "byte_strides",
+            reason: String::from("Strided host buffer byte offset overflow"),
+        });
+    }
+    Ok(validated_strides)
 }
 
 /// Resolves host buffer bytes for [`PJRT_Client_BufferFromHostBuffer`], gathering non-contiguous
@@ -104,33 +275,28 @@ unsafe fn resolve_host_buffer_bytes<'a>(
             std::slice::from_raw_parts(data_ptr, byte_len)
         }));
     }
-    let mut validated_strides = Vec::with_capacity(strides_slice.len());
-    for (&dim, &stride) in dims_slice.iter().zip(strides_slice.iter()) {
-        if dim <= 1 {
-            validated_strides.push(0_usize);
-        } else {
-            let stride_usize =
-                usize::try_from(stride).map_err(|_| LibTpuError::InvalidArgument {
-                    parameter: "byte_strides",
-                    reason: String::from(
-                        "Negative byte strides are not supported in PJRT_Client_BufferFromHostBuffer",
-                    ),
-                })?;
-            validated_strides.push(stride_usize);
-        }
-    }
-    let mut max_end = elem_bytes;
-    for (&dim, &stride_usize) in dims_slice.iter().zip(validated_strides.iter()) {
-        let max_coord = usize::try_from(dim.saturating_sub(1)).unwrap_or(0);
-        max_end = max_end.saturating_add(max_coord.saturating_mul(stride_usize));
-    }
-    if isize::try_from(max_end).is_err() {
-        return Err(LibTpuError::InvalidArgument {
-            parameter: "byte_strides",
-            reason: String::from("Strided host buffer byte offset overflow"),
-        });
-    }
+    let validated_strides = validate_strided_host_bounds(dims_slice, strides_slice, elem_bytes)?;
     let mut gathered = vec![0_u8; byte_len];
+    if let ([rows_i64, cols_i64], [row_stride, col_stride]) =
+        (dims_slice, validated_strides.as_slice())
+        && let (Ok(rows), Ok(cols)) = (usize::try_from(*rows_i64), usize::try_from(*cols_i64))
+        && rows > 0
+        && cols > 0
+    {
+        // SAFETY: `max_end <= isize::MAX` was validated upfront for `(rows, cols, row_stride, col_stride)`.
+        unsafe {
+            gather_strided_2d_fast(
+                data_ptr,
+                rows,
+                cols,
+                *row_stride,
+                *col_stride,
+                elem_bytes,
+                &mut gathered,
+            );
+        }
+        return Ok(std::borrow::Cow::Owned(gathered));
+    }
     let mut coords = vec![0_i64; dims_slice.len()];
     for dst_chunk in gathered.chunks_exact_mut(elem_bytes) {
         let mut src_offset = 0_usize;
@@ -233,7 +399,9 @@ pub(super) unsafe fn handle_client_buffer_from_host_buffer(
             .inner
             .buffer_from_host(dev_id, shape, &host_bytes)?;
         args.done_with_host_buffer = ptr::null_mut();
-        args.out_buffer = Box::into_raw(Box::new(PJRT_Buffer::new(core_buf, dev_ptr, mem_ptr)));
+        args.out_buffer = crate::pjrt_helpers::alloc_pooled_pjrt_buffer(PJRT_Buffer::new(
+            core_buf, dev_ptr, mem_ptr,
+        ));
     }
     Ok(())
 }

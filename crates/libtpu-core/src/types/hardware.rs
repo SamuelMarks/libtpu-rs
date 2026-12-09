@@ -238,6 +238,387 @@ impl VirtualChannelId {
     }
 }
 
+/// Minimum valid L2 cache capacity per core in bytes (`32 KiB`).
+pub const MIN_L2_CACHE_BYTES: u32 = 32 * 1024;
+
+/// Minimum valid shared L3 cache capacity per NUMA socket/CCD in bytes (`256 KiB`).
+pub const MIN_L3_CACHE_BYTES: u64 = 256 * 1024;
+
+/// Strongly-typed Linux `sysfs` NUMA node identifier (`NumaNodeId`, `-1` = unspecified/uniform).
+#[repr(transparent)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Display, From, Into)]
+#[display("numa_{_0}")]
+pub struct NumaNodeId(pub i32);
+
+impl NumaNodeId {
+    /// Constructs a validated [`NumaNodeId`], allowing `-1` (uniform/single-socket) or `>= 0`.
+    ///
+    /// # Arguments
+    ///
+    /// * `raw` - Signed NUMA node index from `/sys/bus/pci/devices/<bdf>/numa_node`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LibTpuError::NumaWorkerTopologyError`] if `raw < -1`.
+    pub fn new(raw: i32) -> LibTpuResult<Self> {
+        if raw < -1 {
+            return Err(LibTpuError::numa_worker_topology_error(
+                raw,
+                0,
+                String::new(),
+                format!("NUMA node index {raw} must be >= -1"),
+            ));
+        }
+        Ok(Self(raw))
+    }
+
+    /// Returns `true` when this [`NumaNodeId`] names an explicit non-negative socket/node (`>= 0`).
+    #[must_use]
+    pub const fn is_specified(self) -> bool {
+        self.0 >= 0
+    }
+
+    /// Returns the raw signed 32-bit NUMA node index.
+    #[must_use]
+    pub const fn as_i32(self) -> i32 {
+        self.0
+    }
+}
+
+/// Strongly-typed count of physical CPU cores on a host socket or NUMA domain (`PhysicalCoreCount`).
+#[repr(transparent)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Display, From, Into)]
+#[display("{_0} cores")]
+pub struct PhysicalCoreCount(pub u16);
+
+impl PhysicalCoreCount {
+    /// Constructs a non-zero [`PhysicalCoreCount`].
+    ///
+    /// # Arguments
+    ///
+    /// * `cores` - Number of physical CPU cores (`>= 1`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LibTpuError::NumaWorkerTopologyError`] if `cores == 0`.
+    pub fn new(cores: u16) -> LibTpuResult<Self> {
+        if cores == 0 {
+            return Err(LibTpuError::numa_worker_topology_error(
+                -1,
+                0,
+                String::new(),
+                String::from("physical core count must be >= 1"),
+            ));
+        }
+        Ok(Self(cores))
+    }
+
+    /// Parses a Linux `sysfs` `local_cpulist` / `cpulist` string (e.g., `"0-55,112-167"` or `"0,2,4"`),
+    /// estimating physical cores by taking the first contiguous sibling range or halving dual-SMT spans.
+    ///
+    /// # Arguments
+    ///
+    /// * `cpulist` - Comma-separated CPU index or `start-end` range list from Linux `sysfs`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LibTpuError::NumaWorkerTopologyError`] if `cpulist` is empty or contains malformed tokens.
+    pub fn parse_linux_cpulist(cpulist: &str) -> LibTpuResult<Self> {
+        let trimmed = cpulist.trim();
+        if trimmed.is_empty() {
+            return Err(LibTpuError::numa_worker_topology_error(
+                -1,
+                0,
+                String::new(),
+                String::from("cpulist string is empty"),
+            ));
+        }
+        let mut total_logical = 0_u32;
+        let mut range_spans = 0_u32;
+        let mut first_span_len = 0_u32;
+        for segment in trimmed.split(',') {
+            let seg = segment.trim();
+            if let Some((lo_s, hi_s)) = seg.split_once('-') {
+                let (Ok(lo), Ok(hi)) = (lo_s.trim().parse::<u32>(), hi_s.trim().parse::<u32>())
+                else {
+                    return Err(LibTpuError::numa_worker_topology_error(
+                        -1,
+                        0,
+                        String::from(trimmed),
+                        format!("invalid CPU range '{seg}'"),
+                    ));
+                };
+                if hi < lo {
+                    return Err(LibTpuError::numa_worker_topology_error(
+                        -1,
+                        0,
+                        String::from(trimmed),
+                        format!("inverted CPU range '{seg}'"),
+                    ));
+                }
+                let span = hi - lo + 1;
+                if range_spans == 0 {
+                    first_span_len = span;
+                }
+                range_spans += 1;
+                total_logical = total_logical.saturating_add(span);
+            } else {
+                if seg.parse::<u32>().is_err() {
+                    return Err(LibTpuError::numa_worker_topology_error(
+                        -1,
+                        0,
+                        String::from(trimmed),
+                        format!("invalid CPU index '{seg}'"),
+                    ));
+                }
+                total_logical = total_logical.saturating_add(1);
+            }
+        }
+        let physical = if range_spans == 2 && first_span_len * 2 == total_logical {
+            first_span_len
+        } else {
+            total_logical
+        };
+        let clamped = u16::try_from(physical.clamp(1, u32::from(u16::MAX))).unwrap_or(1);
+        Ok(Self(clamped))
+    }
+
+    /// Returns the physical core count widened to `usize`.
+    #[must_use]
+    pub const fn as_usize(self) -> usize {
+        self.0 as usize
+    }
+}
+
+/// Strongly-typed worker thread count for host parallel execution pools (`WorkerThreadCount`).
+#[repr(transparent)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Display, From, Into)]
+#[display("{_0} threads")]
+pub struct WorkerThreadCount(pub u16);
+
+impl WorkerThreadCount {
+    /// Constructs a non-zero [`WorkerThreadCount`].
+    ///
+    /// # Arguments
+    ///
+    /// * `threads` - Number of active worker threads (`>= 1`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LibTpuError::NumaWorkerTopologyError`] if `threads == 0`.
+    pub fn new(threads: u16) -> LibTpuResult<Self> {
+        if threads == 0 {
+            return Err(LibTpuError::numa_worker_topology_error(
+                -1,
+                0,
+                String::new(),
+                String::from("worker thread count must be >= 1"),
+            ));
+        }
+        Ok(Self(threads))
+    }
+
+    /// Returns the thread count widened to `usize`.
+    #[must_use]
+    pub const fn as_usize(self) -> usize {
+        self.0 as usize
+    }
+}
+
+/// Strongly-typed per-core L2 data cache capacity in bytes (`L2CacheBytes`).
+#[repr(transparent)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Display, From, Into)]
+#[display("{_0} B")]
+pub struct L2CacheBytes(pub u32);
+
+impl L2CacheBytes {
+    /// Constructs a validated [`L2CacheBytes`] (`>= 32 KiB`).
+    ///
+    /// # Arguments
+    ///
+    /// * `bytes` - Per-core L2 cache capacity in bytes.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LibTpuError::InvalidArgument`] if `bytes < MIN_L2_CACHE_BYTES`.
+    pub fn new(bytes: u32) -> LibTpuResult<Self> {
+        if bytes < MIN_L2_CACHE_BYTES {
+            return Err(LibTpuError::InvalidArgument {
+                parameter: "l2_cache_bytes",
+                reason: format!("L2 cache size {bytes} B < {MIN_L2_CACHE_BYTES} B"),
+            });
+        }
+        Ok(Self(bytes))
+    }
+
+    /// Returns the L2 cache capacity as `usize`.
+    #[must_use]
+    pub const fn as_usize(self) -> usize {
+        self.0 as usize
+    }
+}
+
+/// Strongly-typed shared L3 cache capacity per NUMA domain in bytes (`L3CacheBytes`).
+#[repr(transparent)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Display, From, Into)]
+#[display("{_0} B")]
+pub struct L3CacheBytes(pub u64);
+
+impl L3CacheBytes {
+    /// Constructs a validated [`L3CacheBytes`] (`>= 256 KiB`).
+    ///
+    /// # Arguments
+    ///
+    /// * `bytes` - Shared L3 cache capacity in bytes.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LibTpuError::InvalidArgument`] if `bytes < MIN_L3_CACHE_BYTES`.
+    pub fn new(bytes: u64) -> LibTpuResult<Self> {
+        if bytes < MIN_L3_CACHE_BYTES {
+            return Err(LibTpuError::InvalidArgument {
+                parameter: "l3_cache_bytes",
+                reason: format!("L3 cache size {bytes} B < {MIN_L3_CACHE_BYTES} B"),
+            });
+        }
+        Ok(Self(bytes))
+    }
+
+    /// Returns the raw 64-bit L3 cache capacity in bytes.
+    #[must_use]
+    pub const fn as_u64(self) -> u64 {
+        self.0
+    }
+}
+
+/// Physical Inter-Chip Interconnect (`ICI`) optical/electrical `SerDes` lane signaling rate (`SerdesLaneRateGbps`).
+#[repr(u16)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Display)]
+pub enum SerdesLaneRateGbps {
+    /// `50 Gbps` PAM4 electrical/optical lane rate (`v2`/`v3`).
+    #[display("50Gbps")]
+    Rate50 = 50,
+    /// `100 Gbps` PAM4 optical lane rate (`v4`).
+    #[display("100Gbps")]
+    Rate100 = 100,
+    /// `200 Gbps` PAM4 optical lane rate (`v5e`).
+    #[display("200Gbps")]
+    Rate200 = 200,
+    /// `400 Gbps` optical ICI link rate (`v5p`/`v6e`).
+    #[display("400Gbps")]
+    Rate400 = 400,
+    /// `800 Gbps` co-packaged optical ICI link rate (`v7x` Ironwood).
+    #[display("800Gbps")]
+    Rate800 = 800,
+}
+
+impl SerdesLaneRateGbps {
+    /// Resolves a raw gigabits-per-second integer into [`SerdesLaneRateGbps`].
+    ///
+    /// # Arguments
+    ///
+    /// * `gbps` - Negotiated lane rate (`50`, `100`, `200`, `400`, or `800`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LibTpuError::InvalidArgument`] if `gbps` is not a supported ICI `SerDes` rate.
+    pub fn from_gbps(gbps: u16) -> LibTpuResult<Self> {
+        match gbps {
+            50 => Ok(Self::Rate50),
+            100 => Ok(Self::Rate100),
+            200 => Ok(Self::Rate200),
+            400 => Ok(Self::Rate400),
+            800 => Ok(Self::Rate800),
+            _ => Err(LibTpuError::InvalidArgument {
+                parameter: "serdes_lane_rate_gbps",
+                reason: format!("unsupported ICI SerDes lane rate {gbps} Gbps"),
+            }),
+        }
+    }
+
+    /// Returns the integer lane rate in `Gbps`.
+    #[must_use]
+    pub const fn as_gbps(self) -> u16 {
+        self as u16
+    }
+}
+
+/// Observed `PCIe` Function-Level Reset (`FLR`) / `/sys/class/accel/*/device/reset_on_open` state (`VfioFlrResetState`).
+#[repr(u8)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Display)]
+pub enum VfioFlrResetState {
+    /// Cold power-on state prior to any host open or FLR (`0`).
+    #[default]
+    #[display("clean_cold_boot")]
+    CleanColdBoot = 0,
+    /// Kernel driver triggered `reset_on_open == 1` or `VFIO_DEVICE_RESET`, requiring full BAR0/HIB replay (`1`).
+    #[display("reset_on_open_triggered")]
+    ResetOnOpenTriggered = 1,
+    /// Clock islands and `TensorCore` sequencer were already initialized and idle-ready (`2`).
+    #[display("pre_initialized_ready")]
+    PreInitializedReady = 2,
+}
+
+impl VfioFlrResetState {
+    /// Converts a raw 8-bit discriminant into [`VfioFlrResetState`].
+    ///
+    /// # Arguments
+    ///
+    /// * `raw` - Raw state discriminant (`0..=2`).
+    #[must_use]
+    pub const fn from_raw(raw: u8) -> Self {
+        match raw {
+            0 => Self::CleanColdBoot,
+            1 => Self::ResetOnOpenTriggered,
+            _ => Self::PreInitializedReady,
+        }
+    }
+
+    /// Returns the raw 8-bit discriminant of this [`VfioFlrResetState`].
+    #[must_use]
+    pub const fn as_raw(self) -> u8 {
+        self as u8
+    }
+}
+
+/// Bare-metal `TensorCore` / `SparseCore` hardware dispatch graduation policy (`SequencerGraduationPolicy`).
+#[repr(u8)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Display)]
+pub enum SequencerGraduationPolicy {
+    /// Keep physical BAR2 doorbells disabled and execute via host packed SIMD (`0`).
+    #[default]
+    #[display("conservative_host_fallback")]
+    ConservativeHostFallback = 0,
+    /// Enable physical `MXU`/`SparseCore` doorbells automatically once BAR0/HIB trace predicates verify ready (`1`).
+    #[display("verified_trace_auto")]
+    VerifiedTraceAuto = 1,
+    /// Unconditionally submit binary VLIW programs to physical ASIC doorbells (`2`).
+    #[display("forced_silicon")]
+    ForcedSilicon = 2,
+}
+
+impl SequencerGraduationPolicy {
+    /// Converts a raw 8-bit discriminant into [`SequencerGraduationPolicy`].
+    ///
+    /// # Arguments
+    ///
+    /// * `raw` - Raw policy discriminant (`0..=2`).
+    #[must_use]
+    pub const fn from_raw(raw: u8) -> Self {
+        match raw {
+            0 => Self::ConservativeHostFallback,
+            1 => Self::VerifiedTraceAuto,
+            _ => Self::ForcedSilicon,
+        }
+    }
+
+    /// Returns the raw 8-bit discriminant of this [`SequencerGraduationPolicy`].
+    #[must_use]
+    pub const fn as_raw(self) -> u8 {
+        self as u8
+    }
+}
+
 /// Type alias representing a 2D TPU tile shape (`TileShape`).
 pub type TileShape = (i64, i64);
 
@@ -1078,5 +1459,93 @@ mod tests {
         assert_eq!(VirtualChannelId::from(1_u8), vc);
         assert_eq!(vc.to_string(), "VC1");
         assert_ne!(format!("{vc:?}"), "");
+
+        assert!(NumaNodeId::new(-2).is_err());
+        let uniform_numa = NumaNodeId::new(-1).unwrap_or(NumaNodeId(0));
+        assert!(!uniform_numa.is_specified());
+        assert_eq!(uniform_numa.as_i32(), -1);
+        let node0 = NumaNodeId::new(0).unwrap_or(NumaNodeId(-1));
+        assert!(node0.is_specified());
+        assert_eq!(i32::from(node0), 0);
+        assert_eq!(NumaNodeId::from(0_i32), node0);
+        assert_eq!(node0.to_string(), "numa_0");
+        assert_ne!(format!("{node0:?}"), "");
+
+        assert!(PhysicalCoreCount::new(0).is_err());
+        let cores = PhysicalCoreCount::new(56).unwrap_or(PhysicalCoreCount(1));
+        assert_eq!(cores.as_usize(), 56);
+        assert_eq!(u16::from(cores), 56);
+        assert_eq!(PhysicalCoreCount::from(56_u16), cores);
+        assert_eq!(cores.to_string(), "56 cores");
+        assert_eq!(
+            PhysicalCoreCount::parse_linux_cpulist("0-55,112-167"),
+            Ok(PhysicalCoreCount(56))
+        );
+        assert_eq!(
+            PhysicalCoreCount::parse_linux_cpulist("0-7,8-11"),
+            Ok(PhysicalCoreCount(12))
+        );
+        assert_eq!(
+            PhysicalCoreCount::parse_linux_cpulist("0, 2, 4, 6"),
+            Ok(PhysicalCoreCount(4))
+        );
+        assert!(PhysicalCoreCount::parse_linux_cpulist("   ").is_err());
+        assert!(PhysicalCoreCount::parse_linux_cpulist("0-abc").is_err());
+        assert!(PhysicalCoreCount::parse_linux_cpulist("10-4").is_err());
+        assert!(PhysicalCoreCount::parse_linux_cpulist("0,xyz").is_err());
+
+        assert!(WorkerThreadCount::new(0).is_err());
+        let wt = WorkerThreadCount::new(16).unwrap_or(WorkerThreadCount(1));
+        assert_eq!(wt.as_usize(), 16);
+        assert_eq!(u16::from(wt), 16);
+        assert_eq!(WorkerThreadCount::from(16_u16), wt);
+        assert_eq!(wt.to_string(), "16 threads");
+
+        assert!(L2CacheBytes::new(1024).is_err());
+        let l2 = L2CacheBytes::new(1024 * 1024).unwrap_or(L2CacheBytes(MIN_L2_CACHE_BYTES));
+        assert_eq!(l2.as_usize(), 1_048_576);
+        assert_eq!(u32::from(l2), 1_048_576);
+        assert_eq!(L2CacheBytes::from(1_048_576_u32), l2);
+        assert_ne!(l2.to_string(), "");
+
+        assert!(L3CacheBytes::new(4096).is_err());
+        let l3 = L3CacheBytes::new(32 * 1024 * 1024).unwrap_or(L3CacheBytes(MIN_L3_CACHE_BYTES));
+        assert_eq!(l3.as_u64(), 33_554_432);
+        assert_eq!(u64::from(l3), 33_554_432);
+        assert_eq!(L3CacheBytes::from(33_554_432_u64), l3);
+        assert_ne!(l3.to_string(), "");
+
+        for gbps in [50_u16, 100, 200, 400, 800] {
+            let rate = SerdesLaneRateGbps::from_gbps(gbps);
+            assert!(rate.is_ok());
+            if let Ok(r) = rate {
+                assert_eq!(r.as_gbps(), gbps);
+                assert_ne!(r.to_string(), "");
+                assert_ne!(format!("{r:?}"), "");
+            }
+        }
+        assert!(SerdesLaneRateGbps::from_gbps(75).is_err());
+
+        assert_eq!(
+            VfioFlrResetState::default(),
+            VfioFlrResetState::CleanColdBoot
+        );
+        for raw in 0_u8..=3 {
+            let st = VfioFlrResetState::from_raw(raw);
+            assert!(st.as_raw() <= 2);
+            assert_ne!(st.to_string(), "");
+            assert_ne!(format!("{st:?}"), "");
+        }
+
+        assert_eq!(
+            SequencerGraduationPolicy::default(),
+            SequencerGraduationPolicy::ConservativeHostFallback
+        );
+        for raw in 0_u8..=3 {
+            let pol = SequencerGraduationPolicy::from_raw(raw);
+            assert!(pol.as_raw() <= 2);
+            assert_ne!(pol.to_string(), "");
+            assert_ne!(format!("{pol:?}"), "");
+        }
     }
 }

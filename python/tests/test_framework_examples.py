@@ -428,6 +428,7 @@ def _build_fake_tensorflow_module(
     tpu_cluster_ok: bool = True,
     plugin_raises: bool = False,
     profiler_mode: str = "ok",
+    logical_tpu_count: int | None = None,
 ) -> ModuleType:
     """Constructs a lightweight fake `tensorflow` (`2.22.0`) module for offline testing.
 
@@ -435,6 +436,8 @@ def _build_fake_tensorflow_module(
         tpu_cluster_ok: When `False`, `TPUClusterResolver` raises `ValueError`.
         plugin_raises: When `True`, `register_filesystem_plugin` raises `RuntimeError`.
         profiler_mode: `"ok"`, `"raises"`, or `"none"`.
+        logical_tpu_count: Optional explicit count of logical TPU devices returned by
+            `tf.config.list_logical_devices("TPU")`.
 
     Returns:
         Synthetic `tensorflow` `ModuleType`.
@@ -623,15 +626,21 @@ def _build_fake_tensorflow_module(
         else SimpleNamespace(dlpack=dlpack_ns)
     )
     tf_mod.experimental = exp_ns
+    resolved_tpus = (
+        [f"/device:TPU:{idx}" for idx in range(logical_tpu_count)]
+        if logical_tpu_count is not None
+        else (["TPU:0"] if tpu_cluster_ok else [])
+    )
     tf_mod.distribute = SimpleNamespace(
         cluster_resolver=SimpleNamespace(TPUClusterResolver=_resolver),
         TPUStrategy=lambda _r: _FakeStrategy(2),
+        MirroredStrategy=lambda devices=None: _FakeStrategy(len(devices or [1])),
         get_strategy=lambda: _FakeStrategy(1),
         ReduceOp=SimpleNamespace(SUM="SUM"),
     )
     tf_mod.config = SimpleNamespace(
         experimental_connect_to_cluster=lambda _r: None,
-        list_logical_devices=lambda _k: ["TPU:0"] if tpu_cluster_ok else [],
+        list_logical_devices=lambda _k: list(resolved_tpus),
     )
     tf_mod.tpu = SimpleNamespace(
         experimental=SimpleNamespace(initialize_tpu_system=lambda _r: None)
@@ -1606,3 +1615,148 @@ def test_official_binary_isolation_and_bar_vma_inspection(
             maps_path=conflict_maps,
         )
         assert m_pt_sp.all_checks_passed()
+
+    # 4-chip `NextPluggableDevice` (`4x TPU` / `MirroredStrategy` when `TPUClusterResolver` fails)
+    tf_npd_4chip = _build_fake_tensorflow_module(tpu_cluster_ok=False, logical_tpu_count=4)
+    m_tf_4chip = tensorflow_tpu_showcase.run_tensorflow_tpu_showcase(
+        ExampleRunConfig(steps=2, batch_size=4, hidden_dim=8, configure_env=False),
+        backend=tensorflow_tpu_showcase.LiveTensorFlowBackend(tf_npd_4chip),
+    )
+    assert m_tf_4chip.device_count == 4
+    assert m_tf_4chip.telemetry_snapshot["tf_strategy_mode"] == "tfnpd_multi_chip_xla_jit"
+    assert m_tf_4chip.all_checks_passed()
+
+
+def test_symmetric_pjrt_step_session_all_branches(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Covers every success, error-cleanup, and null-handle branch of `_SymmetricPjrtStepSession`.
+
+    Args:
+        monkeypatch: Pytest monkeypatch fixture.
+    """
+    real_lib = ex_pkg.resolve_active_library_path()
+    sess = tensorflow_tpu_showcase._SymmetricPjrtStepSession(real_lib)
+    dev_count = sess.open_and_compile()
+    assert dev_count >= 1
+    sess.execute_step()
+    sess.close()
+    # Second execute_step/close exercises `_exec_ptr == 0` and `_client_ptr == 0` branches.
+    sess.execute_step()
+    sess.close()
+
+    destroyed_errors: list[int] = []
+
+    @tensorflow_tpu_showcase._PJRT_ERR_VOID_FN
+    def _err_destroy(raw_args: int) -> None:
+        """Records `PJRT_Error*` handle passed to `PJRT_Error_Destroy`.
+
+        Args:
+            raw_args: Address of `_PjrtHandleDestroyArgs`.
+        """
+        arg_obj = tensorflow_tpu_showcase._PjrtHandleDestroyArgs.from_address(raw_args)
+        destroyed_errors.append(int(arg_obj.handle or 0))
+
+    @tensorflow_tpu_showcase._PJRT_STEP_FN
+    def _ok_noop(_raw_args: int) -> int:
+        """Returns `NULL` (`PJRT_Error* == 0`) without mutating output fields.
+
+        Args:
+            _raw_args: Address of PJRT args struct.
+
+        Returns:
+            Zero (`OK`).
+        """
+        return 0
+
+    @tensorflow_tpu_showcase._PJRT_STEP_FN
+    def _fail_fn(_raw_args: int) -> int:
+        """Returns a non-null synthetic `PJRT_Error*` pointer (`0xCAFE`).
+
+        Args:
+            _raw_args: Address of PJRT args struct.
+
+        Returns:
+            Non-zero synthetic error handle.
+        """
+        return 0xCAFE
+
+    @tensorflow_tpu_showcase._PJRT_STEP_FN
+    def _create_ok(raw_args: int) -> int:
+        """Writes a non-zero synthetic `PJRT_Client*` handle (`0x1111`) and returns `OK`.
+
+        Args:
+            raw_args: Address of `_PjrtClientCreateArgs`.
+
+        Returns:
+            Zero (`OK`).
+        """
+        c_args = tensorflow_tpu_showcase._PjrtClientCreateArgs.from_address(raw_args)
+        c_args.client = 0x1111
+        return 0
+
+    vtable = (ctypes.c_void_p * 145)()
+    ok_addr = ctypes.cast(_ok_noop, ctypes.c_void_p).value or 0
+    err_del_addr = ctypes.cast(_err_destroy, ctypes.c_void_p).value or 0
+    fail_addr = ctypes.cast(_fail_fn, ctypes.c_void_p).value or 0
+    create_ok_addr = ctypes.cast(_create_ok, ctypes.c_void_p).value or 0
+    for idx in range(145):
+        vtable[idx] = ok_addr
+    vtable[0x028 // 8] = err_del_addr
+
+    class _CallableGetApi:
+        """Typed callable object mimicking a `ctypes` function pointer with `.restype`."""
+
+        def __init__(self, addr: int) -> None:
+            """Stores `addr` returned on invocation.
+
+            Args:
+                addr: Base address of `vtable`.
+            """
+            self.restype: object = None
+            self._addr = addr
+
+        def __call__(self) -> int:
+            """Returns the synthetic `PJRT_Api*` address.
+
+            Returns:
+                Integer memory address of `vtable`.
+            """
+            return self._addr
+
+    class _FakeCdll(ctypes.CDLL):
+        """`ctypes.CDLL` subclass returning an in-memory synthetic `PJRT_Api` vtable."""
+
+        GetPjrtApi: _CallableGetApi
+
+        def __init__(self, api_addr: int) -> None:
+            """Initializes synthetic `GetPjrtApi` attribute without invoking `dlopen`.
+
+            Args:
+                api_addr: Base memory address of `vtable`.
+            """
+            self._handle = 0
+            self._name = "synthetic_pjrt"
+            self.GetPjrtApi = _CallableGetApi(api_addr)
+
+    fake_cdll = _FakeCdll(ctypes.addressof(vtable))
+
+    with monkeypatch.context() as mp:
+        mp.setattr(ctypes, "CDLL", lambda _p: fake_cdll)
+        # Branch 1: `PJRT_Client_Create` (`0x078`) fails -> destroys error and returns `1`.
+        vtable[0x078 // 8] = fail_addr
+        s_fail_create = tensorflow_tpu_showcase._SymmetricPjrtStepSession("synthetic.so")
+        assert s_fail_create.open_and_compile() == 1
+        assert 0xCAFE in destroyed_errors
+
+        # Branch 2: `PJRT_Client_Create` succeeds (`0x1111`), `PJRT_Client_Compile` (`0x0C8`) fails,
+        # and `execute_step` runs with null `ev_ptr`/`out_buf` when `_exec_ptr` is manually set.
+        vtable[0x078 // 8] = create_ok_addr
+        vtable[0x0C8 // 8] = fail_addr
+        s_fail_comp = tensorflow_tpu_showcase._SymmetricPjrtStepSession("synthetic.so")
+        assert s_fail_comp.open_and_compile() == 1
+        assert s_fail_comp._exec_ptr == 0
+        s_fail_comp._exec_ptr = 0x2222
+        s_fail_comp.execute_step()
+        s_fail_comp._exec_ptr = 0
+        s_fail_comp.close()

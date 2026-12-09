@@ -218,8 +218,9 @@ pub unsafe extern "C" fn libtpu_rs_buffer_from_host(
                         .first()
                         .copied()
                         .unwrap_or(ptr::null_mut());
-                    let handle =
-                        Box::into_raw(Box::new(PJRT_Buffer::new(core_buf, dev_ptr, mem_ptr)));
+                    let handle = crate::pjrt_helpers::alloc_pooled_pjrt_buffer(PJRT_Buffer::new(
+                        core_buf, dev_ptr, mem_ptr,
+                    ));
                     // SAFETY: `buffer_out` is non-null.
                     unsafe {
                         *buffer_out = handle;
@@ -298,10 +299,9 @@ pub unsafe extern "C" fn libtpu_rs_buffer_to_host(
 pub unsafe extern "C" fn libtpu_rs_buffer_destroy(buffer: *mut PJRT_Buffer) {
     crate::pjrt_helpers::ffi_catch_unwind((), || {
         if !buffer.is_null() {
-            // SAFETY: `buffer` is non-null.
+            // SAFETY: `buffer` is non-null and uniquely owned by the caller destroying it.
             unsafe {
-                let b = Box::from_raw(buffer);
-                let _ = b.inner.delete();
+                crate::pjrt_helpers::recycle_pooled_pjrt_buffer(buffer);
             }
         }
     });
@@ -557,6 +557,126 @@ pub unsafe extern "C" fn libtpu_rs_buffer_copy_to_device(
     )
 }
 
+/// Returns `true` if `buffer` is null or has been logically deleted (`libtpu_rs_buffer_is_deleted`).
+///
+/// # Arguments
+///
+/// * `buffer` - Pointer to [`PJRT_Buffer`].
+///
+/// # Safety
+///
+/// `buffer` must be null or a valid [`PJRT_Buffer`] pointer.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn libtpu_rs_buffer_is_deleted(buffer: *const PJRT_Buffer) -> bool {
+    crate::pjrt_helpers::ffi_catch_unwind(true, || {
+        if buffer.is_null() {
+            return true;
+        }
+        // SAFETY: `buffer` was verified non-null above.
+        unsafe { (*buffer).inner.is_deleted() }
+    })
+}
+
+/// Executes a [`PJRT_LoadedExecutable`] with explicit `non_donatable_indices` zero-copy buffer
+/// donation overrides (`libtpu_rs_execute_with_options`).
+///
+/// # Arguments
+///
+/// * `executable` - Pointer to [`PJRT_LoadedExecutable`].
+/// * `device_id` - Target logical TPU device ID.
+/// * `inputs` - Array of input `*const PJRT_Buffer` pointers.
+/// * `num_inputs` - Number of input buffers.
+/// * `non_donatable_indices` - Optional array of 0-based input indices excluded from buffer donation.
+/// * `num_non_donatable_indices` - Number of elements in `non_donatable_indices`.
+/// * `outputs_out` - Caller-allocated array of `*mut PJRT_Buffer` of length `num_outputs`.
+/// * `num_outputs` - Number of output buffer slots in `outputs_out`.
+///
+/// # Safety
+///
+/// All non-null pointers must be valid for their respective element counts.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn libtpu_rs_execute_with_options(
+    executable: *const PJRT_LoadedExecutable,
+    device_id: u32,
+    inputs: *const *const PJRT_Buffer,
+    num_inputs: usize,
+    non_donatable_indices: *const i64,
+    num_non_donatable_indices: usize,
+    outputs_out: *mut *mut PJRT_Buffer,
+    num_outputs: usize,
+) -> LibTpuCStatus {
+    crate::pjrt_helpers::ffi_catch_unwind(
+        LibTpuCStatus {
+            code: 13,
+            message: std::ptr::null_mut(),
+        },
+        || {
+            if any_null(&[executable as usize, outputs_out as usize]) {
+                return c_status_err(&LibTpuError::NullPointer {
+                    parameter: "execute_with_options_args",
+                });
+            }
+            let mut core_inputs = Vec::with_capacity(num_inputs);
+            if !inputs.is_null() && num_inputs > 0 {
+                // SAFETY: `inputs` is non-null with `num_inputs` elements.
+                let slice = unsafe { std::slice::from_raw_parts(inputs, num_inputs) };
+                for &ptr_item in slice {
+                    if ptr_item.is_null() {
+                        return c_status_err(&LibTpuError::NullPointer {
+                            parameter: "input_buffer",
+                        });
+                    }
+                    // SAFETY: `ptr_item` is non-null.
+                    core_inputs.push(unsafe { &(*ptr_item).inner });
+                }
+            }
+            let non_donatable_usize: Vec<usize> =
+                if !non_donatable_indices.is_null() && num_non_donatable_indices > 0 {
+                    // SAFETY: `non_donatable_indices` is non-null with `num_non_donatable_indices` elements.
+                    unsafe {
+                        std::slice::from_raw_parts(non_donatable_indices, num_non_donatable_indices)
+                    }
+                    .iter()
+                    .filter_map(|&idx| usize::try_from(idx).ok())
+                    .collect()
+                } else {
+                    Vec::new()
+                };
+            // SAFETY: `executable` is non-null.
+            let loaded_wrapper = unsafe { &*executable };
+            let exec_ref = &loaded_wrapper.inner;
+            let dev_ptr = loaded_wrapper
+                .device_ptrs
+                .get(device_id as usize)
+                .copied()
+                .unwrap_or(ptr::null_mut());
+            // SAFETY: `dev_ptr` is null or a valid `PJRT_Device*` owned by the client.
+            let mem_ptr =
+                unsafe { dev_ptr.as_ref() }.map_or(ptr::null_mut(), |d| d.default_memory_ptr);
+            match exec_ref.execute_on_device_with_options(
+                DeviceId(device_id),
+                libtpu_core::types::MemorySpaceId(0),
+                &core_inputs,
+                &non_donatable_usize,
+            ) {
+                Ok(outs) => {
+                    for (idx, out_buf) in outs.into_iter().take(num_outputs).enumerate() {
+                        let handle = crate::pjrt_helpers::alloc_pooled_pjrt_buffer(
+                            PJRT_Buffer::new(out_buf, dev_ptr, mem_ptr),
+                        );
+                        // SAFETY: `outputs_out` has `num_outputs` capacity.
+                        unsafe {
+                            *outputs_out.add(idx) = handle;
+                        }
+                    }
+                    c_status_ok()
+                }
+                Err(e) => c_status_err(&e),
+            }
+        },
+    )
+}
+
 /// Executes a [`PJRT_LoadedExecutable`] with arbitrary `num_inputs` and `num_outputs` (`libtpu_rs_execute_multi`).
 ///
 /// # Arguments
@@ -580,62 +700,19 @@ pub unsafe extern "C" fn libtpu_rs_execute_multi(
     outputs_out: *mut *mut PJRT_Buffer,
     num_outputs: usize,
 ) -> LibTpuCStatus {
-    crate::pjrt_helpers::ffi_catch_unwind(
-        LibTpuCStatus {
-            code: 13,
-            message: std::ptr::null_mut(),
-        },
-        || {
-            if any_null(&[executable as usize, outputs_out as usize]) {
-                return c_status_err(&LibTpuError::NullPointer {
-                    parameter: "execute_multi_args",
-                });
-            }
-            let mut core_inputs = Vec::with_capacity(num_inputs);
-            if !inputs.is_null() {
-                // SAFETY: `inputs` is non-null with `num_inputs` elements.
-                let slice = unsafe { std::slice::from_raw_parts(inputs, num_inputs) };
-                for &ptr_item in slice {
-                    if ptr_item.is_null() {
-                        return c_status_err(&LibTpuError::NullPointer {
-                            parameter: "input_buffer",
-                        });
-                    }
-                    // SAFETY: `ptr_item` is non-null.
-                    core_inputs.push(unsafe { &(*ptr_item).inner });
-                }
-            }
-            // SAFETY: `executable` is non-null.
-            let loaded_wrapper = unsafe { &*executable };
-            let exec_ref = &loaded_wrapper.inner;
-            let dev_ptr = loaded_wrapper
-                .device_ptrs
-                .get(device_id as usize)
-                .copied()
-                .unwrap_or(ptr::null_mut());
-            // SAFETY: `dev_ptr` is null or a valid `PJRT_Device*` owned by the client.
-            let mem_ptr =
-                unsafe { dev_ptr.as_ref() }.map_or(ptr::null_mut(), |d| d.default_memory_ptr);
-            match exec_ref.execute_on_device(
-                DeviceId(device_id),
-                libtpu_core::types::MemorySpaceId(0),
-                &core_inputs,
-            ) {
-                Ok(outs) => {
-                    for (idx, out_buf) in outs.into_iter().take(num_outputs).enumerate() {
-                        let handle =
-                            Box::into_raw(Box::new(PJRT_Buffer::new(out_buf, dev_ptr, mem_ptr)));
-                        // SAFETY: `outputs_out` has `num_outputs` capacity.
-                        unsafe {
-                            *outputs_out.add(idx) = handle;
-                        }
-                    }
-                    c_status_ok()
-                }
-                Err(e) => c_status_err(&e),
-            }
-        },
-    )
+    // SAFETY: Delegates directly to `libtpu_rs_execute_with_options` with empty `non_donatable_indices`.
+    unsafe {
+        libtpu_rs_execute_with_options(
+            executable,
+            device_id,
+            inputs,
+            num_inputs,
+            ptr::null(),
+            0,
+            outputs_out,
+            num_outputs,
+        )
+    }
 }
 
 /// Serializes a [`PJRT_LoadedExecutable`] into `out_bytes` (`libtpu_rs_executable_serialize`).
@@ -2101,6 +2178,46 @@ pub unsafe extern "C" fn libtpu_rs_execute_barnacore_program(
 pub extern "C" fn libtpu_rs_runtime_sync_vtable()
 -> *const libtpu_core::runtime_state::ExternalRuntimeSyncVtable {
     core::ptr::from_ref(libtpu_core::runtime_state::global_runtime_sync_vtable())
+}
+
+/// C-ABI `64`-byte silicon graduation, NUMA worker pool, fusion pass, compilation cache, and
+/// buffer-donation telemetry snapshot (`LibTpuGraduationTelemetry`).
+pub type LibTpuGraduationTelemetry = libtpu_core::runtime_state::GraduationTelemetrySnapshot;
+
+/// Copies a `64`-byte [`LibTpuGraduationTelemetry`] snapshot into `out_telemetry`
+/// (`libtpu_rs_query_graduation_telemetry`).
+///
+/// # Arguments
+///
+/// * `out_telemetry` - Output pointer receiving the `64`-byte [`LibTpuGraduationTelemetry`] snapshot.
+///
+/// # Safety
+///
+/// `out_telemetry` must be null or point to a writable [`LibTpuGraduationTelemetry`] value.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn libtpu_rs_query_graduation_telemetry(
+    out_telemetry: *mut LibTpuGraduationTelemetry,
+) -> LibTpuCStatus {
+    crate::pjrt_helpers::ffi_catch_unwind(
+        LibTpuCStatus {
+            code: 13,
+            message: std::ptr::null_mut(),
+        },
+        || {
+            if out_telemetry.is_null() {
+                return c_status_err(&LibTpuError::NullPointer {
+                    parameter: "out_telemetry",
+                });
+            }
+            let snap = libtpu_core::runtime_state::global_shared_runtime_state()
+                .graduation_telemetry_snapshot();
+            // SAFETY: `out_telemetry` was verified non-null above.
+            unsafe {
+                *out_telemetry = snap;
+            }
+            c_status_ok()
+        },
+    )
 }
 
 /// C-ABI `88`-byte Phase 5 telemetry snapshot (`LibTpuPhase5Telemetry`).
@@ -4201,6 +4318,15 @@ mod tests {
                 libtpu_rs_query_phase5_telemetry(ptr::addr_of_mut!(p5_snap)).code,
                 0
             );
+            libtpu_rs_status_free(libtpu_rs_query_graduation_telemetry(ptr::null_mut()));
+            let mut grad_snap = LibTpuGraduationTelemetry::default();
+            assert_eq!(
+                libtpu_rs_query_graduation_telemetry(ptr::addr_of_mut!(grad_snap)).code,
+                0
+            );
+            assert!(grad_snap.numa_gemm_workers >= 1);
+            assert!(libtpu_rs_buffer_is_deleted(ptr::null()));
+            let compiler_lock = crate::TEST_GLOBAL_COMPILER_LOCK.lock();
             let bad_lvl = libtpu_rs_set_autotune_level(99);
             assert_ne!(bad_lvl.code, 0);
             libtpu_rs_status_free(bad_lvl);
@@ -4208,6 +4334,7 @@ mod tests {
             assert_eq!(libtpu_rs_get_autotune_level(), 2);
             assert_eq!(libtpu_rs_set_autotune_level(0).code, 0);
             assert_eq!(libtpu_rs_get_autotune_level(), 0);
+            drop(compiler_lock);
 
             // 0.0.54 MegascaleErrorDigestEvent C11 FFI verification
             libtpu_rs_status_free(libtpu_rs_build_megascale_error_digest_test_event(

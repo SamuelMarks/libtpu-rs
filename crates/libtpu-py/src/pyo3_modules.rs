@@ -702,6 +702,34 @@ pub(crate) fn populate_sdk_module(py: Python<'_>, module: &Bound<'_, PyAny>) -> 
         register_closure(
             py,
             module,
+            "get_graduation_telemetry",
+            c"get_graduation_telemetry",
+            c"Returns the 13-element silicon graduation, NUMA worker, fusion, cache, and donation telemetry array.",
+            |_args, _kwargs| {
+                let g = libtpu_core::runtime_state::global_shared_runtime_state()
+                    .graduation_telemetry_snapshot();
+                Ok([
+                    u64::from(g.graduation_policy),
+                    u64::from(g.vfio_flr_reset_state),
+                    u64::from(g.hw_dispatch_mode),
+                    u64::from(g.host_simd_isa_level),
+                    u64::from(g.numa_gemm_workers),
+                    u64::from(g.executable_cache_entries),
+                    g.executable_cache_hits,
+                    g.executable_cache_misses,
+                    g.flash_attention_fusions,
+                    g.sparsecore_embedding_fusions,
+                    g.buffer_donation_hits,
+                    g.buffer_donation_conflicts,
+                    g.hbm_write_epoch,
+                ])
+            },
+        )
+    });
+    res = res.and_then(|()| {
+        register_closure(
+            py,
+            module,
             "build_megascale_error_digest_test_event",
             c"build_megascale_error_digest_test_event",
             c"Serializes a synthetic `0.0.54` `DeviceDebugEvent` carrying a `MegascaleErrorDigestEvent`.",

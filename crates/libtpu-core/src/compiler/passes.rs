@@ -1973,8 +1973,35 @@ impl CompiledProgram {
         }
     }
 
-    /// Pass 4: HLO operator fusion across producer-consumer instruction bundles and `FlashAttention` (`Q @ K^T -> Exp -> ReduceSum -> Div -> @ V`) patterns.
+    /// Pass 4: HLO operator fusion across producer-consumer instruction bundles, `FP8` producer
+    /// converts, `SlicedDiagonalDot`, and `FlashAttention` (`Q @ K^T -> Exp -> ReduceSum -> Div -> @ V`) patterns.
     pub fn pass_hlo_operator_fusion(&mut self) {
+        let cfg = crate::config::global_init_config();
+        let fp8_and_diag_count = super::middle_end::fuse_fp8_converts_and_sliced_diagonal_dots(
+            &mut self.instruction_bundles,
+            &self.output_slots,
+            !cfg.disable_dead_output_elision(),
+            cfg.generation,
+        );
+        let flash_rep = super::middle_end::FlashAttentionPatternFusionPass
+            .fuse_instruction_bundles(
+                &mut self.instruction_bundles,
+                &self.output_slots,
+                cfg.xla_tpu_scoped_vmem_limit_kib,
+            );
+        if flash_rep.fused_attention_ops > 0 {
+            crate::runtime_state::global_shared_runtime_state().record_flash_attention_fusions(
+                u64::try_from(flash_rep.fused_attention_ops).unwrap_or(1),
+            );
+        }
+        let sc_rep = super::middle_end::SparseCoreEmbeddingUpdateFusionPass
+            .fuse_instruction_bundles(&mut self.instruction_bundles, &self.output_slots);
+        if sc_rep.fused_updates > 0 {
+            crate::runtime_state::global_shared_runtime_state()
+                .record_sparsecore_embedding_fusions(
+                    u64::try_from(sc_rep.fused_updates).unwrap_or(1),
+                );
+        }
         let has_flash_attn_seq = self.instruction_bundles.windows(5).any(|w| {
             let ops = [
                 w.first().map(|b| b.opcode),
@@ -2025,12 +2052,125 @@ impl CompiledProgram {
             &mut self.instruction_bundles,
             &self.output_slots,
         );
-        if fused_count > 0 {
+        let splat_forwarded = Self::forward_scalar_splat_broadcasts(
+            &mut self.instruction_bundles,
+            &self.output_slots,
+        );
+        if fp8_and_diag_count > 0
+            || flash_rep.fused_attention_ops > 0
+            || fused_count > 0
+            || splat_forwarded > 0
+        {
             self.opcode = self
                 .instruction_bundles
                 .last()
                 .map_or(self.opcode, |b| b.opcode);
         }
+    }
+
+    /// Forwards `1`-element scalar-splat [`TpuOpCode::BroadcastInDim`] producers (`F32`, `S32`, `U32`,
+    /// `Pred`) directly into elementwise binary, comparison, and `Select`/`Clamp` consumers whenever
+    /// at least one sibling operand preserves the full output element count, then prunes any dead
+    /// `BroadcastInDim` bundles.
+    ///
+    /// # Arguments
+    ///
+    /// * `bundles` - Mutable lowered [`TpuInstructionBundle`] stream.
+    /// * `output_slots` - Live-out program output slots that must remain materialized.
+    fn forward_scalar_splat_broadcasts(
+        bundles: &mut Vec<TpuInstructionBundle>,
+        output_slots: &[usize],
+    ) -> usize {
+        let mut splat_defs: std::collections::BTreeMap<usize, (usize, Shape, usize)> =
+            std::collections::BTreeMap::new();
+        for b in bundles.iter() {
+            if b.opcode == TpuOpCode::BroadcastInDim
+                && let Some(&src_slot) = b.operand_slots.first()
+                && let (Some(in_sh), Some(out_sh)) =
+                    (b.attrs.input_shapes.first(), b.attrs.output_shape.as_ref())
+                && in_sh.element_type == out_sh.element_type
+                && matches!(
+                    in_sh.element_type,
+                    ElementType::F32 | ElementType::S32 | ElementType::U32 | ElementType::Pred
+                )
+                && in_sh.element_count() == 1
+                && out_sh.element_count() > 1
+            {
+                splat_defs.insert(
+                    b.output_slot,
+                    (src_slot, in_sh.clone(), out_sh.element_count()),
+                );
+            }
+        }
+        if splat_defs.is_empty() {
+            return 0;
+        }
+
+        let mut forwarded = 0_usize;
+        for b in bundles.iter_mut() {
+            let supports_splat = matches!(
+                b.opcode,
+                TpuOpCode::AddF32
+                    | TpuOpCode::AddS32
+                    | TpuOpCode::SubF32
+                    | TpuOpCode::MulF32
+                    | TpuOpCode::DivF32
+                    | TpuOpCode::Rem
+                    | TpuOpCode::MaxF32
+                    | TpuOpCode::MinF32
+                    | TpuOpCode::And
+                    | TpuOpCode::Or
+                    | TpuOpCode::XorBytes
+                    | TpuOpCode::ShiftLeft
+                    | TpuOpCode::ShiftRightLogical
+                    | TpuOpCode::ShiftRightArithmetic
+                    | TpuOpCode::CompareEq
+                    | TpuOpCode::CompareLt
+                    | TpuOpCode::CompareGt
+                    | TpuOpCode::Select
+                    | TpuOpCode::Clamp
+            );
+            if !supports_splat || b.attrs.input_shapes.len() != b.operand_slots.len() {
+                continue;
+            }
+            let out_elems = b
+                .attrs
+                .output_shape
+                .as_ref()
+                .map_or(0, Shape::element_count);
+            if out_elems <= 1 {
+                continue;
+            }
+            for idx in 0..b.operand_slots.len() {
+                let op_slot = b.operand_slots.get(idx).copied().unwrap_or(usize::MAX);
+                let Some((src_slot, scalar_sh, bcast_elems)) = splat_defs.get(&op_slot).cloned()
+                else {
+                    continue;
+                };
+                if bcast_elems != out_elems {
+                    continue;
+                }
+                let other_has_full_extent = b
+                    .attrs
+                    .input_shapes
+                    .iter()
+                    .enumerate()
+                    .any(|(j, sh)| j != idx && sh.element_count() == out_elems);
+                if other_has_full_extent {
+                    if let Some(slot_mut) = b.operand_slots.get_mut(idx) {
+                        *slot_mut = src_slot;
+                    }
+                    if let Some(sh_mut) = b.attrs.input_shapes.get_mut(idx) {
+                        *sh_mut = scalar_sh;
+                    }
+                    forwarded = forwarded.saturating_add(1);
+                }
+            }
+        }
+        if forwarded > 0 {
+            super::middle_end::prune_dead_pure_bundles(bundles, output_slots);
+        }
+        forwarded
     }
 
     /// Pass 4d (`windowed_einsum_overlap`): Detects `AllGather -> DotGeneralF32` and

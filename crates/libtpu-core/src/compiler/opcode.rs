@@ -290,6 +290,12 @@ pub enum TpuOpCode {
     TraceSum = 139,
     /// Zero-allocation rank-1 vector outer product (`out[i * n + j] = lhs[i] * rhs[j]`) (`140`).
     OuterProductF32 = 140,
+    /// Fused tiled online-softmax Multi-Head / Grouped-Query `FlashAttention` (`Q, K, V [, mask] -> O`) (`141`).
+    FlashAttentionFused = 141,
+    /// Fused targeted diagonal matrix contraction (`slice(diagonal(dot_general(A, B)))` -> `O(D * K)`) (`142`).
+    SlicedDiagonalDot = 142,
+    /// Fused `SparseCore` large-table (`rows >= 4,096`) embedding scatter-update + optional probed-row gather (`143`).
+    SparseCoreEmbeddingUpdateFused = 143,
 }
 
 impl TpuOpCode {
@@ -336,6 +342,8 @@ impl TpuOpCode {
                 | Self::BatchNormTraining
                 | Self::BatchNormGrad
                 | Self::SelectAndScatter
+                | Self::FlashAttentionFused
+                | Self::SparseCoreEmbeddingUpdateFused
         ) {
             3
         } else if matches!(
@@ -424,6 +432,7 @@ impl TpuOpCode {
                 | Self::DynamicPad
                 | Self::SetDimensionSize
                 | Self::OuterProductF32
+                | Self::SlicedDiagonalDot
         )
     }
 
@@ -460,6 +469,7 @@ impl TpuOpCode {
                 | Self::Lgamma
                 | Self::Digamma
                 | Self::BesselI1e
+                | Self::FlashAttentionFused
         )
     }
 }
@@ -562,6 +572,107 @@ pub enum RngDistributionFusionAttr {
         /// Final `U32` output element count `N`.
         output_elems: usize,
     },
+}
+
+/// Strongly-typed online-softmax Multi-Head / Grouped-Query `FlashAttention` descriptor attached to
+/// [`TpuOpCode::FlashAttentionFused`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FlashAttentionFusionAttr {
+    /// Leading batch dimension `B` (`>= 1`).
+    pub batch_size: usize,
+    /// Number of query attention heads `H_q` (`>= 1`).
+    pub num_q_heads: usize,
+    /// Number of key/value attention heads `H_kv` (`>= 1`, divides `num_q_heads`).
+    pub num_kv_heads: usize,
+    /// Validated Grouped-Query Attention head replication factor (`H_q / H_kv`).
+    pub gqa_ratio: crate::types::GqaHeadRatio,
+    /// Query sequence length `Q` (`>= 1`).
+    pub q_seq_len: usize,
+    /// Key/Value sequence length `K` (`>= 1`).
+    pub kv_seq_len: usize,
+    /// Per-head embedding dimension `D` (`>= 1`).
+    pub head_dim: usize,
+    /// Pre-softmax attention score scale factor encoded as IEEE-754 `f32::to_bits(scale)`.
+    pub scale_bits: u32,
+    /// Masking topology applied to `[Q, K]` attention score tiles.
+    pub mask_kind: crate::types::AttentionMaskKind,
+    /// Whether post-softmax attention weights are quantized to `BF16` prior to `P @ V`.
+    pub quantize_probs_bf16: bool,
+}
+
+/// Strongly-typed selector for producer `Convert(BF16 | F32 -> F8E4M3FN)` fusion on `DotGeneralF32`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum DotFp8QuantizeOperands {
+    /// Neither operand has a fused `F8E4M3FN` producer quantization.
+    #[default]
+    None,
+    /// Only the left-hand operand is quantized on-the-fly to `F8E4M3FN`.
+    LhsOnly,
+    /// Only the right-hand operand is quantized on-the-fly to `F8E4M3FN`.
+    RhsOnly,
+    /// Both operands are quantized on-the-fly to `F8E4M3FN`.
+    Both,
+}
+
+impl DotFp8QuantizeOperands {
+    /// Returns `true` when the left-hand operand has fused `F8E4M3FN` quantization.
+    #[must_use]
+    pub const fn lhs(self) -> bool {
+        matches!(self, Self::LhsOnly | Self::Both)
+    }
+
+    /// Returns `true` when the right-hand operand has fused `F8E4M3FN` quantization.
+    #[must_use]
+    pub const fn rhs(self) -> bool {
+        matches!(self, Self::RhsOnly | Self::Both)
+    }
+
+    /// Returns `true` when at least one operand has fused `F8E4M3FN` quantization.
+    #[must_use]
+    pub const fn any(self) -> bool {
+        !matches!(self, Self::None)
+    }
+
+    /// Enables fused `F8E4M3FN` quantization on the left-hand operand.
+    #[must_use]
+    pub const fn with_lhs(self) -> Self {
+        match self {
+            Self::None | Self::LhsOnly => Self::LhsOnly,
+            Self::RhsOnly | Self::Both => Self::Both,
+        }
+    }
+
+    /// Enables fused `F8E4M3FN` quantization on the right-hand operand.
+    #[must_use]
+    pub const fn with_rhs(self) -> Self {
+        match self {
+            Self::None | Self::RhsOnly => Self::RhsOnly,
+            Self::LhsOnly | Self::Both => Self::Both,
+        }
+    }
+}
+
+/// Strongly-typed targeted diagonal contraction descriptor attached to [`TpuOpCode::SlicedDiagonalDot`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SlicedDiagonalDotAttr {
+    /// Full left-hand row extent `M`.
+    pub rows_m: usize,
+    /// Shared contraction dimension `K`.
+    pub inner_k: usize,
+    /// Full right-hand column extent `N`.
+    pub cols_n: usize,
+    /// Starting diagonal element index (`>= 0`).
+    pub diag_start: usize,
+    /// Number of diagonal elements produced (`>= 0`).
+    pub diag_count: usize,
+    /// Diagonal step stride (`>= 1`).
+    pub diag_stride: usize,
+    /// Whether the left-hand `BF16`/`F32` input is quantized on-the-fly to `F8E4M3FN` before accumulation.
+    pub lhs_quantize_fp8_e4m3: bool,
+    /// Whether the right-hand `BF16`/`F32` input is quantized on-the-fly to `F8E4M3FN` before accumulation.
+    pub rhs_quantize_fp8_e4m3: bool,
+    /// Systolic `K`-reduction tree grouping matching physical MXU cascade depth.
+    pub tree_order: crate::types::AccumulationTreeOrder,
 }
 
 /// Strongly-typed operation attributes attached to a [`TpuInstructionBundle`].
@@ -693,6 +804,34 @@ pub struct InstructionAttrs {
     pub fused_dag: Option<FusedElementwiseDag>,
     /// Contraction rounding and accumulation mode (`DEFAULT` BF16, `HIGH` 3-pass BF16, `HIGHEST` F32, or `EXACT_F64`).
     pub precision_mode: crate::types::PrecisionMode,
+    /// Selector for fused producer `Convert(BF16 | F32 -> F8E4M3FN)` quantization on `DotGeneralF32`.
+    pub dot_fp8_quantize: DotFp8QuantizeOperands,
+    /// Optional fused tiled online-softmax `FlashAttention` descriptor for [`TpuOpCode::FlashAttentionFused`].
+    pub flash_attention: Option<FlashAttentionFusionAttr>,
+    /// Optional targeted diagonal contraction descriptor for [`TpuOpCode::SlicedDiagonalDot`].
+    pub sliced_diagonal_dot: Option<SlicedDiagonalDotAttr>,
+    /// Optional fused `SparseCore` large-table embedding scatter-update descriptor for [`TpuOpCode::SparseCoreEmbeddingUpdateFused`].
+    pub sparsecore_embedding_update: Option<Box<SparseCoreEmbeddingUpdateAttr>>,
+}
+
+/// Fused `SparseCore` large-table (`rows >= 4,096`) embedding scatter-update + optional probed-row
+/// gather/slice descriptor attached to [`TpuOpCode::SparseCoreEmbeddingUpdateFused`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SparseCoreEmbeddingUpdateAttr {
+    /// Total vocabulary row count `V` of the 2D embedding table `[V, D]`.
+    pub table_rows: usize,
+    /// Embedding feature dimension `D` per row.
+    pub feature_width: usize,
+    /// True when the scatter update computation overwrites target cells rather than accumulating.
+    pub scatter_overwrite: bool,
+    /// True when `table_next` is not live-out and was fused with a downstream `gather(table_next, probe_ids)` (`[..col_limit]`).
+    pub has_probe_gather: bool,
+    /// Starting feature column index (`0` when unsliced).
+    pub probe_col_start: usize,
+    /// Exclusive upper feature column bound (`<= feature_width`).
+    pub probe_col_limit: usize,
+    /// Feature column stride (`>= 1`).
+    pub probe_col_stride: usize,
 }
 
 /// Operand source kind feeding a [`FusedMicroInstruction`] inside a [`FusedElementwiseDag`].

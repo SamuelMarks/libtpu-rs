@@ -316,6 +316,7 @@ fn test_layer2_real_handle_extension_lifecycles() {
         assert!(!client.is_null());
 
         // 1. PJRT_XlaTransform_Extension: Register -> List -> WaitForAll -> Compile -> Unregister
+        let compiler_lock = crate::TEST_GLOBAL_COMPILER_LOCK.lock();
         let mut xla_reg = PJRT_XlaTransform_Register_Args {
             struct_size: size_of::<PJRT_XlaTransform_Register_Args>(),
             extension_start: ptr::null_mut(),
@@ -370,6 +371,7 @@ fn test_layer2_real_handle_extension_lifecycles() {
             name_size: 18,
         };
         assert!(PJRT_XlaTransform_Unregister(ptr::addr_of_mut!(xla_unreg).cast()).is_null());
+        drop(compiler_lock);
 
         // 2. PJRT_RawBuffer_Extension: CreateRawAlias -> HostPointer/Size/MemorySpace -> Offset H2D/D2H -> Out-of-bounds -> Destroy
         let raw_backing = upload_f32_buffer(client, &[1.0, 2.0, 3.0, 4.0]);

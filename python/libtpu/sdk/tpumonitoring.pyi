@@ -200,3 +200,78 @@ class Phase5Telemetry:
 def get_phase5_telemetry() -> Phase5Telemetry:
     """Queries an atomic `Phase5Telemetry` snapshot from `SharedTpuRuntimeState`."""
     ...
+
+class GraduationTelemetry:
+    """Atomic silicon graduation, fusion, cache, and buffer-donation telemetry snapshot.
+
+    Attributes:
+        graduation_policy: Active `SiliconGraduationPolicy` (`0=StrictHardware`, `1=AutoFallback`).
+        vfio_flr_reset_state: Current `VfioFlrResetState` (`0=Clean`, `1=NeedsFlr`, `2=Resetting`).
+        hw_dispatch_mode: Active `HardwareDispatchMode` (`0=Disable`, `1=Auto`, `2=Force`).
+        host_simd_isa_level: Host `SimdIsaLevel` (`0=Scalar`, `1=Neon`, `2=Avx2`, `3=Avx512`).
+        numa_gemm_workers: Active NUMA-aware GEMM worker thread count.
+        executable_cache_entries: Resident `TfnpdExecutableCache` entry count.
+        executable_cache_hits: Cumulative `TfnpdExecutableCache` hit count.
+        executable_cache_misses: Cumulative `TfnpdExecutableCache` miss count.
+        flash_attention_fusions: Cumulative `FlashAttentionPatternFusionPass` fused subgraphs.
+        sparsecore_embedding_fusions: Cumulative `SparseCoreEmbeddingUpdateFusionPass` fusions.
+        buffer_donation_hits: Cumulative zero-copy in-place `PJRT_Buffer` donation hits.
+        buffer_donation_conflicts: Cumulative rejected or conflicting donation attempts.
+        hbm_write_epoch: Monotonic process-wide HAL HBM write epoch.
+    """
+
+    graduation_policy: int
+    vfio_flr_reset_state: int
+    hw_dispatch_mode: int
+    host_simd_isa_level: int
+    numa_gemm_workers: int
+    executable_cache_entries: int
+    executable_cache_hits: int
+    executable_cache_misses: int
+    flash_attention_fusions: int
+    sparsecore_embedding_fusions: int
+    buffer_donation_hits: int
+    buffer_donation_conflicts: int
+    hbm_write_epoch: int
+    def __init__(
+        self,
+        graduation_policy: int,
+        vfio_flr_reset_state: int,
+        hw_dispatch_mode: int,
+        host_simd_isa_level: int,
+        numa_gemm_workers: int,
+        executable_cache_entries: int,
+        executable_cache_hits: int,
+        executable_cache_misses: int,
+        flash_attention_fusions: int,
+        sparsecore_embedding_fusions: int,
+        buffer_donation_hits: int,
+        buffer_donation_conflicts: int,
+        hbm_write_epoch: int,
+    ) -> None:
+        """Initializes a `GraduationTelemetry` snapshot.
+
+        Args:
+            graduation_policy: Active `SiliconGraduationPolicy` ordinal.
+            vfio_flr_reset_state: Current `VfioFlrResetState` ordinal.
+            hw_dispatch_mode: Active `HardwareDispatchMode` ordinal.
+            host_simd_isa_level: Active host `SimdIsaLevel` ordinal.
+            numa_gemm_workers: Active NUMA-aware GEMM worker thread count.
+            executable_cache_entries: Resident `TfnpdExecutableCache` entry count.
+            executable_cache_hits: Cumulative `TfnpdExecutableCache` hit count.
+            executable_cache_misses: Cumulative `TfnpdExecutableCache` miss count.
+            flash_attention_fusions: Cumulative `FlashAttentionPatternFusionPass` fusions.
+            sparsecore_embedding_fusions: Cumulative `SparseCoreEmbeddingUpdateFusionPass` fusions.
+            buffer_donation_hits: Cumulative zero-copy in-place `PJRT_Buffer` donation hits.
+            buffer_donation_conflicts: Cumulative rejected or conflicting donation attempts.
+            hbm_write_epoch: Monotonic process-wide HAL HBM write epoch.
+        """
+        ...
+
+    def cache_hit_rate_pct(self) -> float:
+        """Computes the `TfnpdExecutableCache` hit rate percentage (`0.0..=100.0`)."""
+        ...
+
+def get_graduation_telemetry() -> GraduationTelemetry:
+    """Queries an atomic `GraduationTelemetry` snapshot from `SharedTpuRuntimeState`."""
+    ...

@@ -20,6 +20,44 @@ const MAX_CORE_PROGRAM_SUMMARIES: usize = 16;
 /// Maximum number of live [`RecordedTraceSpan`] records retained in the `XSpace` trace ring buffer.
 const MAX_TRACE_RING_EVENTS: usize = 512;
 
+/// Maximum number of `Blake3`-keyed compiled executables retained in [`TfnpdExecutableCache`].
+const MAX_TFNPD_EXECUTABLE_CACHE_ENTRIES: usize = 256;
+
+/// Bounded `Blake3`-fingerprinted executable compilation cache (`TfnpdExecutableCache`).
+///
+/// Eliminates redundant `@tf.function(jit_compile=True)`, `jax.jit`, and `torch.compile`
+/// HLO / `StableHLO` compilations inside [`SharedTpuRuntimeState`].
+#[derive(Debug, Default)]
+pub struct TfnpdExecutableCache {
+    /// Cached compiled programs keyed by 32-byte `Blake3` digest.
+    entries: BTreeMap<[u8; 32], Arc<crate::compiler::CompiledProgram>>,
+    /// Insertion-ordered ring of cached `Blake3` digests for FIFO eviction at 256 entries.
+    insertion_order: Vec<[u8; 32]>,
+}
+
+impl TfnpdExecutableCache {
+    /// Creates an empty [`TfnpdExecutableCache`] usable in `const` initialization.
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            entries: BTreeMap::new(),
+            insertion_order: Vec::new(),
+        }
+    }
+
+    /// Returns the number of cached executables currently resident in the cache.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    /// Returns `true` when zero executables are currently cached.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+}
+
 /// Live HBM allocation and capacity snapshot for a single TPU device inside [`SharedTpuRuntimeState`].
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct SharedDeviceHbmSnapshot {
@@ -163,6 +201,20 @@ pub struct SharedTpuRuntimeState {
     autotuner_cache_misses: AtomicU64,
     /// Cumulative candidate tile/pipeline schedules evaluated by `TpuScheduleAutotuner`.
     autotuner_candidates_evaluated: AtomicU64,
+    /// Bounded `Blake3`-keyed `TfnpdExecutableCache` for fast repeated HLO / MLIR compilations.
+    tfnpd_executable_cache: Mutex<TfnpdExecutableCache>,
+    /// Cumulative `TfnpdExecutableCache` hit count.
+    tfnpd_cache_hits: AtomicU64,
+    /// Cumulative `TfnpdExecutableCache` miss count.
+    tfnpd_cache_misses: AtomicU64,
+    /// Cumulative zero-copy in-place `PJRT_Buffer` donation hit count.
+    buffer_donation_hits: AtomicU64,
+    /// Cumulative `PJRT_Buffer` donation alias conflict count.
+    buffer_donation_conflicts: AtomicU64,
+    /// Cumulative `FlashAttentionPatternFusionPass` subgraph fusion count.
+    flash_attention_fusions: AtomicU64,
+    /// Cumulative `SparseCoreEmbeddingUpdateFusionPass` subgraph fusion count.
+    sparsecore_embedding_fusions: AtomicU64,
 }
 
 impl Default for SharedTpuRuntimeState {
@@ -205,6 +257,13 @@ impl SharedTpuRuntimeState {
             autotuner_cache_hits: AtomicU64::new(0),
             autotuner_cache_misses: AtomicU64::new(0),
             autotuner_candidates_evaluated: AtomicU64::new(0),
+            tfnpd_executable_cache: Mutex::new(TfnpdExecutableCache::new()),
+            tfnpd_cache_hits: AtomicU64::new(0),
+            tfnpd_cache_misses: AtomicU64::new(0),
+            buffer_donation_hits: AtomicU64::new(0),
+            buffer_donation_conflicts: AtomicU64::new(0),
+            flash_attention_fusions: AtomicU64::new(0),
+            sparsecore_embedding_fusions: AtomicU64::new(0),
         }
     }
 
@@ -407,6 +466,7 @@ impl SharedTpuRuntimeState {
     ///
     /// * `bytes` - Number of payload bytes transferred from host to HBM.
     pub fn record_dma_h2d(&self, bytes: u64) {
+        let _ = bump_hal_hbm_write_epoch();
         self.dma_h2d_bytes.fetch_add(bytes, Ordering::Relaxed);
         self.dma_transfer_events.fetch_add(1, Ordering::Relaxed);
         if self.is_profiling_active() {
@@ -455,6 +515,7 @@ impl SharedTpuRuntimeState {
     ///
     /// * `bytes` - Number of payload bytes copied between device buffers.
     pub fn record_dma_d2d(&self, bytes: u64) {
+        let _ = bump_hal_hbm_write_epoch();
         self.dma_d2d_bytes.fetch_add(bytes, Ordering::Relaxed);
         self.dma_transfer_events.fetch_add(1, Ordering::Relaxed);
         if self.is_profiling_active() {
@@ -559,6 +620,7 @@ impl SharedTpuRuntimeState {
         flops: u64,
         bytes_accessed: u64,
     ) {
+        let _ = bump_hal_hbm_write_epoch();
         let launch_id = self.execute_count.fetch_add(1, Ordering::Relaxed) + 1;
         self.execute_cycles
             .fetch_add(cycles.max(1), Ordering::Relaxed);
@@ -858,6 +920,275 @@ impl SharedTpuRuntimeState {
     #[must_use]
     pub fn snapshot_trace_spans(&self) -> Vec<RecordedTraceSpan> {
         self.trace_events.lock().clone()
+    }
+
+    /// Computes a collision-resistant 32-byte `Blake3` cache key for [`TfnpdExecutableCache`]
+    /// incorporating format, program payload, serialized `CompileOptionsProto`, target generation,
+    /// and dead-output elision policy.
+    ///
+    /// # Arguments
+    ///
+    /// * `format` - Canonical lowercase program format (`"mlir"`, `"hlo"`, `"hlo_with_config"`).
+    /// * `code` - Raw program payload bytes.
+    /// * `compile_options` - Raw serialized `CompileOptionsProto` bytes.
+    /// * `generation_tag` - Target [`crate::types::TpuGeneration`] byte tag.
+    /// * `disable_dead_output_elision` - Active dead-output elision override flag.
+    #[must_use]
+    pub fn compute_tfnpd_cache_key(
+        format: &str,
+        code: &[u8],
+        compile_options: &[u8],
+        generation_tag: u8,
+        disable_dead_output_elision: bool,
+    ) -> [u8; 32] {
+        let mut hasher = blake3::Hasher::new();
+        hasher.update(&(format.len() as u64).to_le_bytes());
+        hasher.update(format.as_bytes());
+        hasher.update(&(code.len() as u64).to_le_bytes());
+        hasher.update(code);
+        hasher.update(&(compile_options.len() as u64).to_le_bytes());
+        hasher.update(compile_options);
+        hasher.update(&[
+            generation_tag,
+            u8::from(disable_dead_output_elision),
+            crate::compiler::global_autotune_level() as u8,
+        ]);
+        let active_passes = crate::compiler::global_xla_transform_registry().list_transforms();
+        hasher.update(&(active_passes.len() as u64).to_le_bytes());
+        for p in &active_passes {
+            hasher.update(&(p.len() as u64).to_le_bytes());
+            hasher.update(p.as_bytes());
+        }
+        *hasher.finalize().as_bytes()
+    }
+
+    /// Queries [`TfnpdExecutableCache`] for a previously compiled [`crate::compiler::CompiledProgram`]
+    /// matching `key`, updating hit/miss telemetry atomically.
+    ///
+    /// # Arguments
+    ///
+    /// * `key` - 32-byte `Blake3` digest produced by [`Self::compute_tfnpd_cache_key`].
+    #[must_use]
+    pub fn lookup_cached_executable(
+        &self,
+        key: &[u8; 32],
+    ) -> Option<Arc<crate::compiler::CompiledProgram>> {
+        let found = self.tfnpd_executable_cache.lock().entries.get(key).cloned();
+        if found.is_some() {
+            self.tfnpd_cache_hits.fetch_add(1, Ordering::Relaxed);
+        } else {
+            self.tfnpd_cache_misses.fetch_add(1, Ordering::Relaxed);
+        }
+        found
+    }
+
+    /// Inserts a compiled [`crate::compiler::CompiledProgram`] into [`TfnpdExecutableCache`]
+    /// under `key`, evicting the oldest entry if capacity (`256`) is reached.
+    ///
+    /// # Arguments
+    ///
+    /// * `key` - 32-byte `Blake3` digest produced by [`Self::compute_tfnpd_cache_key`].
+    /// * `program` - Shared [`crate::compiler::CompiledProgram`] to cache.
+    pub fn insert_cached_executable(
+        &self,
+        key: [u8; 32],
+        program: Arc<crate::compiler::CompiledProgram>,
+    ) {
+        let mut guard = self.tfnpd_executable_cache.lock();
+        if let std::collections::btree_map::Entry::Occupied(mut occ) = guard.entries.entry(key) {
+            occ.insert(program);
+            return;
+        }
+        if guard.entries.len() >= MAX_TFNPD_EXECUTABLE_CACHE_ENTRIES
+            && !guard.insertion_order.is_empty()
+        {
+            let evicted = guard.insertion_order.remove(0);
+            guard.entries.remove(&evicted);
+        }
+        guard.insertion_order.push(key);
+        guard.entries.insert(key, program);
+    }
+
+    /// Clears all cached executables from [`TfnpdExecutableCache`].
+    pub fn clear_executable_cache(&self) {
+        let mut guard = self.tfnpd_executable_cache.lock();
+        guard.entries.clear();
+        guard.insertion_order.clear();
+    }
+
+    /// Returns `(cache_hits, cache_misses, resident_entries)` for [`TfnpdExecutableCache`].
+    #[must_use]
+    pub fn executable_cache_stats(&self) -> (u64, u64, usize) {
+        let resident = self.tfnpd_executable_cache.lock().len();
+        (
+            self.tfnpd_cache_hits.load(Ordering::Relaxed),
+            self.tfnpd_cache_misses.load(Ordering::Relaxed),
+            resident,
+        )
+    }
+
+    /// Records a successful zero-copy in-place `PJRT_Buffer` `input_output_alias` donation.
+    pub fn record_buffer_donation_hit(&self) {
+        self.buffer_donation_hits.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Records a rejected or conflicting `PJRT_Buffer` `input_output_alias` donation attempt.
+    pub fn record_buffer_donation_conflict(&self) {
+        self.buffer_donation_conflicts
+            .fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Returns `(donation_hits, donation_conflicts)` across `PJRT_LoadedExecutable_Execute` calls.
+    #[must_use]
+    pub fn buffer_donation_stats(&self) -> (u64, u64) {
+        (
+            self.buffer_donation_hits.load(Ordering::Relaxed),
+            self.buffer_donation_conflicts.load(Ordering::Relaxed),
+        )
+    }
+
+    /// Records `count` subgraphs fused by `FlashAttentionPatternFusionPass`.
+    ///
+    /// # Arguments
+    ///
+    /// * `count` - Number of `FlashAttention` subgraphs fused during compilation.
+    pub fn record_flash_attention_fusions(&self, count: u64) {
+        if count > 0 {
+            self.flash_attention_fusions
+                .fetch_add(count, Ordering::Relaxed);
+        }
+    }
+
+    /// Records `count` subgraphs fused by `SparseCoreEmbeddingUpdateFusionPass`.
+    ///
+    /// # Arguments
+    ///
+    /// * `count` - Number of `SparseCore` embedding update chains fused during compilation.
+    pub fn record_sparsecore_embedding_fusions(&self, count: u64) {
+        if count > 0 {
+            self.sparsecore_embedding_fusions
+                .fetch_add(count, Ordering::Relaxed);
+        }
+    }
+
+    /// Returns `(flash_attention_fusions, sparsecore_embedding_fusions)` cumulative pass counters.
+    #[must_use]
+    pub fn fusion_pass_stats(&self) -> (u64, u64) {
+        (
+            self.flash_attention_fusions.load(Ordering::Relaxed),
+            self.sparsecore_embedding_fusions.load(Ordering::Relaxed),
+        )
+    }
+
+    /// Captures a `64`-byte [`GraduationTelemetrySnapshot`] combining hardware dispatch policy,
+    /// host NUMA SIMD worker pool topology, compilation cache hit/miss counters, `FlashAttention` /
+    /// `SparseCore` fusion counts, and zero-copy buffer-donation telemetry.
+    #[must_use]
+    pub fn graduation_telemetry_snapshot(&self) -> GraduationTelemetrySnapshot {
+        let cfg = crate::config::global_init_config();
+        let (hw_mode_raw, grad_policy_raw) =
+            encode_dispatch_mode_and_policy(cfg.hw_dispatch_mode());
+        let flr_state_raw = if self.phase5_telemetry_snapshot().sequencer_ready_mask != 0 {
+            crate::types::VfioFlrResetState::PreInitializedReady as u8
+        } else {
+            crate::types::VfioFlrResetState::CleanColdBoot as u8
+        };
+        let isa_raw = crate::hal::SimdIsaLevel::detect_host().as_raw();
+        let workers_u16 =
+            u16::try_from(crate::hal::global_gemm_worker_pool().worker_count()).unwrap_or(1);
+        let (cache_hits, cache_misses, cache_entries) = self.executable_cache_stats();
+        let (fa_fusions, sc_fusions) = self.fusion_pass_stats();
+        let (don_hits, don_conflicts) = self.buffer_donation_stats();
+        GraduationTelemetrySnapshot {
+            graduation_policy: grad_policy_raw,
+            vfio_flr_reset_state: flr_state_raw,
+            hw_dispatch_mode: hw_mode_raw,
+            host_simd_isa_level: isa_raw,
+            numa_gemm_workers: workers_u16,
+            executable_cache_entries: u16::try_from(cache_entries).unwrap_or(u16::MAX),
+            executable_cache_hits: cache_hits,
+            executable_cache_misses: cache_misses,
+            flash_attention_fusions: fa_fusions,
+            sparsecore_embedding_fusions: sc_fusions,
+            buffer_donation_hits: don_hits,
+            buffer_donation_conflicts: don_conflicts,
+            hbm_write_epoch: current_hal_hbm_write_epoch(),
+        }
+    }
+}
+
+/// Monotonic process-wide epoch incremented whenever any HAL mutates device HBM memory,
+/// invalidating stale [`crate::pjrt::PjrtCoreBuffer`] `<= 64`-byte inline caches.
+static GLOBAL_HAL_HBM_WRITE_EPOCH: AtomicU64 = AtomicU64::new(1);
+
+/// Returns the current process-wide HAL HBM write epoch.
+#[inline]
+#[must_use]
+pub fn current_hal_hbm_write_epoch() -> u64 {
+    GLOBAL_HAL_HBM_WRITE_EPOCH.load(Ordering::Acquire)
+}
+
+/// Advances the process-wide HAL HBM write epoch after an HBM mutation.
+#[inline]
+pub fn bump_hal_hbm_write_epoch() -> u64 {
+    GLOBAL_HAL_HBM_WRITE_EPOCH.fetch_add(1, Ordering::AcqRel) + 1
+}
+
+/// C-ABI `64`-byte silicon graduation, NUMA SIMD worker pool, fusion pass, compilation cache,
+/// and zero-copy buffer-donation telemetry snapshot (`LibTpuGraduationTelemetry`).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct GraduationTelemetrySnapshot {
+    /// Active [`crate::types::SequencerGraduationPolicy`] discriminant (`0..=2`).
+    pub graduation_policy: u8,
+    /// Observed [`crate::types::VfioFlrResetState`] discriminant (`0..=2`).
+    pub vfio_flr_reset_state: u8,
+    /// Active [`crate::config::HardwareDispatchMode`] discriminant (`0..=2`).
+    pub hw_dispatch_mode: u8,
+    /// Host [`crate::hal::SimdIsaLevel`] discriminant (`0..=5`).
+    pub host_simd_isa_level: u8,
+    /// NUMA-capped host `GemmWorkerPool` thread count (`>= 1`).
+    pub numa_gemm_workers: u16,
+    /// Currently resident entries in `TfnpdExecutableCache` (`0..=256`).
+    pub executable_cache_entries: u16,
+    /// Cumulative `TfnpdExecutableCache` hits (`u64`).
+    pub executable_cache_hits: u64,
+    /// Cumulative `TfnpdExecutableCache` misses (`u64`).
+    pub executable_cache_misses: u64,
+    /// Cumulative `FlashAttentionPatternFusionPass` fused subgraphs (`u64`).
+    pub flash_attention_fusions: u64,
+    /// Cumulative `SparseCoreEmbeddingUpdateFusionPass` fused subgraphs (`u64`).
+    pub sparsecore_embedding_fusions: u64,
+    /// Cumulative zero-copy in-place `PJRT_Buffer` `input_output_alias` donation hits (`u64`).
+    pub buffer_donation_hits: u64,
+    /// Cumulative rejected or conflicting `PJRT_Buffer` donation attempts (`u64`).
+    pub buffer_donation_conflicts: u64,
+    /// Monotonic process-wide HAL HBM write epoch (`u64`).
+    pub hbm_write_epoch: u64,
+}
+
+const _: () = assert!(size_of::<GraduationTelemetrySnapshot>() == 64);
+
+/// Encodes a [`crate::config::HardwareDispatchMode`] into `(hw_mode_raw, graduation_policy_raw)`.
+///
+/// # Arguments
+///
+/// * `mode` - Active hardware dispatch mode.
+#[must_use]
+const fn encode_dispatch_mode_and_policy(mode: crate::config::HardwareDispatchMode) -> (u8, u8) {
+    match mode {
+        crate::config::HardwareDispatchMode::ForceDisable => (
+            0_u8,
+            crate::types::SequencerGraduationPolicy::ConservativeHostFallback as u8,
+        ),
+        crate::config::HardwareDispatchMode::Auto => (
+            1_u8,
+            crate::types::SequencerGraduationPolicy::VerifiedTraceAuto as u8,
+        ),
+        crate::config::HardwareDispatchMode::ForceEnable => (
+            2_u8,
+            crate::types::SequencerGraduationPolicy::ForcedSilicon as u8,
+        ),
     }
 }
 
@@ -1939,5 +2270,43 @@ mod tests {
         };
         assert!(decode_and_format_megascale_error_digest(11, &wrong_outer.encode_proto()).is_err());
         assert!(decode_and_format_megascale_error_digest(11, &[0x78, 0x01]).is_err());
+    }
+
+    #[test]
+    fn test_graduation_telemetry_snapshot_all_modes_and_flr_states() {
+        assert_eq!(
+            encode_dispatch_mode_and_policy(crate::config::HardwareDispatchMode::ForceDisable),
+            (
+                0,
+                crate::types::SequencerGraduationPolicy::ConservativeHostFallback as u8,
+            )
+        );
+        assert_eq!(
+            encode_dispatch_mode_and_policy(crate::config::HardwareDispatchMode::Auto),
+            (
+                1,
+                crate::types::SequencerGraduationPolicy::VerifiedTraceAuto as u8,
+            )
+        );
+        assert_eq!(
+            encode_dispatch_mode_and_policy(crate::config::HardwareDispatchMode::ForceEnable),
+            (
+                2,
+                crate::types::SequencerGraduationPolicy::ForcedSilicon as u8,
+            )
+        );
+        let state = SharedTpuRuntimeState::new();
+        let cold = state.graduation_telemetry_snapshot();
+        assert_eq!(
+            cold.vfio_flr_reset_state,
+            crate::types::VfioFlrResetState::CleanColdBoot as u8
+        );
+        state.record_sequencer_readiness(DeviceId(0), true);
+        let ready = state.graduation_telemetry_snapshot();
+        assert_eq!(
+            ready.vfio_flr_reset_state,
+            crate::types::VfioFlrResetState::PreInitializedReady as u8
+        );
+        assert!(ready.numa_gemm_workers >= 1);
     }
 }

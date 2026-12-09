@@ -322,6 +322,15 @@ def test_dry_run_all_lifecycle_actions(tmp_path: Path) -> None:
         ["watch-sync", "--dry-run", f"--host-log-dir={host_logs}"],
     )
     assert watch_res.returncode == 0
+    hib_res = _run_runner(
+        [
+            "capture-hib-trace",
+            "--dry-run",
+            "--size=v4-8",
+            f"--host-log-dir={host_logs}",
+        ],
+    )
+    assert hib_res.returncode == 0
     assert (host_logs / "status" / "sync_from.log").is_file()
     meta_files = list((host_logs / "streams").glob("*.meta.json"))
     assert len(meta_files) >= 4

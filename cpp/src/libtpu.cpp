@@ -269,6 +269,10 @@ Status Buffer::copy_to_device(PJRT_Client *client, uint32_t dst_device_id,
   return pjrt_error_to_status(err);
 }
 
+bool Buffer::is_deleted() const noexcept {
+  return libtpu_rs_buffer_is_deleted(handle_);
+}
+
 const PJRT_Buffer *Buffer::raw() const noexcept { return handle_; }
 
 PJRT_Buffer *Buffer::raw_mut() noexcept { return handle_; }
@@ -329,6 +333,17 @@ Status LoadedExecutable::execute(uint32_t device_id,
       target_dev};
   return pjrt_error_to_status(
       GetPjrtApi()->pjrt_loaded_executable_execute(&ex_args));
+}
+
+Status LoadedExecutable::execute_with_options(
+    uint32_t device_id, std::span<const PJRT_Buffer *const> inputs,
+    std::span<const int64_t> non_donatable_indices,
+    std::span<PJRT_Buffer *> outputs_out) const noexcept {
+  LibTpuCStatus st = libtpu_rs_execute_with_options(
+      handle_, device_id, inputs.data(), inputs.size(),
+      non_donatable_indices.data(), non_donatable_indices.size(),
+      outputs_out.data(), outputs_out.size());
+  return Status(st, "");
 }
 
 Status LoadedExecutable::execute_binary(uint32_t device_id,
@@ -2467,6 +2482,12 @@ inspect_megascale_error_digest(int64_t callback_id,
       raw.first_error_timestamp_ms};
   return Result<MegascaleErrorDigestEvent>(
       static_cast<MegascaleErrorDigestEvent &&>(ev));
+}
+
+Result<GraduationTelemetry> query_graduation_telemetry() noexcept {
+  GraduationTelemetry snap{};
+  (void)libtpu_rs_query_graduation_telemetry(&snap);
+  return Result<GraduationTelemetry>(snap);
 }
 
 } // namespace libtpu

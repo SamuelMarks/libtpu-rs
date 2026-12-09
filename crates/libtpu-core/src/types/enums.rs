@@ -1014,6 +1014,155 @@ impl DebugCallbackEventKind {
     }
 }
 
+/// Masking topology applied to fused `FlashAttention` / Scaled Dot-Product Attention score tiles (`AttentionMaskKind`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Display)]
+pub enum AttentionMaskKind {
+    /// Bidirectional unmasked full attention (`Unmasked`).
+    #[default]
+    #[display("unmasked")]
+    Unmasked,
+    /// Autoregressive causal lower-triangular mask (`q_idx >= k_idx`) (`CausalLowerTriangular`).
+    #[display("causal_lower_triangular")]
+    CausalLowerTriangular,
+    /// Local sliding-window causal attention with `window_size` tokens (`SlidingWindow`).
+    #[display("sliding_window({window_size})")]
+    SlidingWindow {
+        /// Maximum backward token distance (`q_idx - k_idx < window_size`).
+        window_size: u32,
+    },
+    /// User-supplied explicit boolean or additive bias mask tensor (`ExplicitBooleanMask`).
+    #[display("explicit_boolean_mask")]
+    ExplicitBooleanMask,
+}
+
+/// Validated Grouped-Query Attention (`GQA`) query-to-KV head ratio (`GqaHeadRatio`, `H_q / H_kv`).
+#[repr(transparent)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Display, From, Into)]
+#[display("{_0}:1")]
+pub struct GqaHeadRatio(pub u16);
+
+impl GqaHeadRatio {
+    /// Validates and computes `num_q_heads / num_kv_heads`.
+    ///
+    /// # Arguments
+    ///
+    /// * `num_q_heads` - Number of query heads (`>= 1`).
+    /// * `num_kv_heads` - Number of key/value heads (`>= 1`, must divide `num_q_heads` evenly).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LibTpuError::FlashAttentionTilingError`] if `num_kv_heads == 0`,
+    /// `num_q_heads % num_kv_heads != 0`, or the ratio exceeds `u16::MAX`.
+    pub fn new(num_q_heads: usize, num_kv_heads: usize) -> LibTpuResult<Self> {
+        if num_kv_heads == 0 || num_q_heads == 0 || (num_q_heads % num_kv_heads) != 0 {
+            return Err(LibTpuError::flash_attention_tiling_error(
+                String::from("gqa_head_ratio"),
+                num_q_heads,
+                num_kv_heads,
+                0,
+                String::from("num_q_heads must be a positive multiple of num_kv_heads"),
+            ));
+        }
+        let ratio = num_q_heads / num_kv_heads;
+        let ratio_u16 = u16::try_from(ratio).map_err(|_| {
+            LibTpuError::flash_attention_tiling_error(
+                String::from("gqa_head_ratio"),
+                num_q_heads,
+                num_kv_heads,
+                0,
+                format!("GQA ratio {ratio} exceeds u16::MAX"),
+            )
+        })?;
+        Ok(Self(ratio_u16))
+    }
+
+    /// Returns the GQA head ratio widened to `usize`.
+    #[must_use]
+    pub const fn as_usize(self) -> usize {
+        self.0 as usize
+    }
+}
+
+/// 8-bit floating-point representation classification for `MXU` and SIMD contractions (`Fp8FormatKind`).
+#[repr(u8)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Display)]
+pub enum Fp8FormatKind {
+    /// `F8E4M3FN` (4 exponent bits, 3 mantissa bits, finite-only, NaN = `0x7F`/`0xFF`).
+    #[display("f8e4m3fn")]
+    E4M3Fn = 0,
+    /// `F8E5M2` (5 exponent bits, 2 mantissa bits, IEEE-like Inf/NaN).
+    #[display("f8e5m2")]
+    E5M2 = 1,
+    /// `F8E4M3FNUZ` (4 exponent bits, 3 mantissa bits, unsigned zero).
+    #[display("f8e4m3fnuz")]
+    E4M3FnUz = 2,
+    /// `F8E5M2FNUZ` (5 exponent bits, 2 mantissa bits, unsigned zero).
+    #[display("f8e5m2fnuz")]
+    E5M2FnUz = 3,
+    /// `F8E4M3B11FNUZ` (bias-11 unsigned-zero TPU/Graphcore FP8 variant).
+    #[display("f8e4m3b11fnuz")]
+    E4M3B11FnUz = 4,
+}
+
+impl Fp8FormatKind {
+    /// Classifies an [`ElementType`] into [`Fp8FormatKind`] if it is an 8-bit float format.
+    ///
+    /// # Arguments
+    ///
+    /// * `elem_type` - Candidate tensor [`ElementType`].
+    #[must_use]
+    pub const fn from_element_type(elem_type: ElementType) -> Option<Self> {
+        match elem_type {
+            ElementType::F8E4M3Fn => Some(Self::E4M3Fn),
+            ElementType::F8E5M2 => Some(Self::E5M2),
+            ElementType::F8E4M3Fnuz => Some(Self::E4M3FnUz),
+            ElementType::F8E5M2Fnuz => Some(Self::E5M2FnUz),
+            ElementType::F8E4M3B11Fnuz => Some(Self::E4M3B11FnUz),
+            _ => None,
+        }
+    }
+
+    /// Converts this [`Fp8FormatKind`] back to its canonical [`ElementType`].
+    #[must_use]
+    pub const fn to_element_type(self) -> ElementType {
+        match self {
+            Self::E4M3Fn => ElementType::F8E4M3Fn,
+            Self::E5M2 => ElementType::F8E5M2,
+            Self::E4M3FnUz => ElementType::F8E4M3Fnuz,
+            Self::E5M2FnUz => ElementType::F8E5M2Fnuz,
+            Self::E4M3B11FnUz => ElementType::F8E4M3B11Fnuz,
+        }
+    }
+}
+
+/// `K`-dimension inner-product reduction tree topology for systolic `MXU` numerical parity (`AccumulationTreeOrder`).
+#[repr(u8)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Display)]
+pub enum AccumulationTreeOrder {
+    /// Single sequential accumulator across all `K` elements (`LinearSequential`).
+    #[display("linear_sequential")]
+    LinearSequential = 0,
+    /// `128`-deep systolic `MXU` tile sub-accumulators (`v2`–`v5p` `128x128` systolic array) (`SystolicTile128`).
+    #[default]
+    #[display("systolic_tile_128")]
+    SystolicTile128 = 1,
+    /// `256`-deep systolic `MXU` tile sub-accumulators (`v6e`/`v7x` `256x256` systolic array) (`SystolicTile256`).
+    #[display("systolic_tile_256")]
+    SystolicTile256 = 2,
+}
+
+impl AccumulationTreeOrder {
+    /// Returns the systolic `K`-chunk reduction width (`Some(128)` or `Some(256)`), or `None` for sequential accumulation.
+    #[must_use]
+    pub const fn tile_width(self) -> Option<usize> {
+        match self {
+            Self::LinearSequential => None,
+            Self::SystolicTile128 => Some(128),
+            Self::SystolicTile256 => Some(256),
+        }
+    }
+}
+
 #[cfg(test)]
 #[allow(clippy::cognitive_complexity, clippy::too_many_lines)]
 #[cfg_attr(coverage_nightly, coverage(off))]
@@ -1286,5 +1435,62 @@ mod tests {
             assert_ne!(format!("{kind:?}"), "");
         }
         assert!(DebugCallbackEventKind::from_flag_name("is_unknown_event").is_err());
+
+        assert_eq!(AttentionMaskKind::default(), AttentionMaskKind::Unmasked);
+        for mask in [
+            AttentionMaskKind::Unmasked,
+            AttentionMaskKind::CausalLowerTriangular,
+            AttentionMaskKind::SlidingWindow { window_size: 128 },
+            AttentionMaskKind::ExplicitBooleanMask,
+        ] {
+            assert_ne!(mask.to_string(), "");
+            assert_ne!(format!("{mask:?}"), "");
+        }
+
+        assert!(GqaHeadRatio::new(0, 2).is_err());
+        assert!(GqaHeadRatio::new(8, 0).is_err());
+        assert!(GqaHeadRatio::new(8, 3).is_err());
+        assert!(GqaHeadRatio::new(usize::from(u16::MAX) + 2, 1).is_err());
+        let gqa = GqaHeadRatio::new(8, 2).unwrap_or(GqaHeadRatio(1));
+        assert_eq!(gqa.as_usize(), 4);
+        assert_eq!(u16::from(gqa), 4);
+        assert_eq!(GqaHeadRatio::from(4_u16), gqa);
+        assert_eq!(gqa.to_string(), "4:1");
+
+        for (fp8_kind, et) in [
+            (Fp8FormatKind::E4M3Fn, ElementType::F8E4M3Fn),
+            (Fp8FormatKind::E5M2, ElementType::F8E5M2),
+            (Fp8FormatKind::E4M3FnUz, ElementType::F8E4M3Fnuz),
+            (Fp8FormatKind::E5M2FnUz, ElementType::F8E5M2Fnuz),
+            (Fp8FormatKind::E4M3B11FnUz, ElementType::F8E4M3B11Fnuz),
+        ] {
+            assert_eq!(Fp8FormatKind::from_element_type(et), Some(fp8_kind));
+            assert_eq!(fp8_kind.to_element_type(), et);
+            assert_ne!(fp8_kind.to_string(), "");
+            assert_ne!(format!("{fp8_kind:?}"), "");
+        }
+        assert_eq!(Fp8FormatKind::from_element_type(ElementType::F32), None);
+
+        assert_eq!(
+            AccumulationTreeOrder::default(),
+            AccumulationTreeOrder::SystolicTile128
+        );
+        assert_eq!(AccumulationTreeOrder::LinearSequential.tile_width(), None);
+        assert_eq!(
+            AccumulationTreeOrder::SystolicTile128.tile_width(),
+            Some(128)
+        );
+        assert_eq!(
+            AccumulationTreeOrder::SystolicTile256.tile_width(),
+            Some(256)
+        );
+        for order in [
+            AccumulationTreeOrder::LinearSequential,
+            AccumulationTreeOrder::SystolicTile128,
+            AccumulationTreeOrder::SystolicTile256,
+        ] {
+            assert_ne!(order.to_string(), "");
+            assert_ne!(format!("{order:?}"), "");
+        }
     }
 }

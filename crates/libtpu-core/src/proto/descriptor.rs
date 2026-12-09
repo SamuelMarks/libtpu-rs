@@ -8,10 +8,7 @@ use prost_reflect::{DescriptorPool, DynamicMessage, MessageDescriptor};
 use sha2::{Digest, Sha256};
 use std::sync::OnceLock;
 
-/// Raw wire-encoded `google.protobuf.FileDescriptorSet` compiled at build time by `protox` + `prost-build`
-/// from all 738 `.proto` files in `docs/reverse_engineering/protos/`.
-pub const EMBEDDED_FILE_DESCRIPTOR_SET_BYTES: &[u8] =
-    include_bytes!(concat!(env!("OUT_DIR"), "/libtpu_file_descriptor_set.bin"));
+include!(concat!(env!("OUT_DIR"), "/generated_fds_prefix_len.rs"));
 
 /// Combined wire-encoded `google.protobuf.FileDescriptorSet` compiled at build time from all 738
 /// `docs/reverse_engineering/protos/` schemas plus the `protos/libtpu_ext/` extension schemas.
@@ -19,6 +16,14 @@ pub const EMBEDDED_COMBINED_FILE_DESCRIPTOR_SET_BYTES: &[u8] = include_bytes!(co
     env!("OUT_DIR"),
     "/libtpu_combined_file_descriptor_set.bin"
 ));
+
+/// Raw wire-encoded `google.protobuf.FileDescriptorSet` for all 738 `protodesc_cold` `.proto` files.
+///
+/// Represented as a zero-copy prefix slice of [`EMBEDDED_COMBINED_FILE_DESCRIPTOR_SET_BYTES`],
+/// eliminating `6.68 MiB` of duplicate `.rodata` embedding.
+pub const EMBEDDED_FILE_DESCRIPTOR_SET_BYTES: &[u8] = EMBEDDED_COMBINED_FILE_DESCRIPTOR_SET_BYTES
+    .split_at(EMBEDDED_GOLDEN_FDS_PREFIX_LEN)
+    .0;
 
 /// Directly compiled `prost-build` generated Rust structs and enums from `OUT_DIR`
 /// covering all 738 `.proto` files in `docs/reverse_engineering/protos/` and `protos/libtpu_ext/`.

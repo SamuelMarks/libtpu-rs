@@ -385,6 +385,12 @@ impl PjrtCoreTopology {
     }
 }
 
+/// Maximum unpadded tensor byte size (`64` B) stored inline inside [`PjrtCoreBuffer`].
+///
+/// Uses `SmallVec<[u8; 64]>` so scalar and small 1D vectors (`#4` `rem_mod_f32`, `#5` `rem_mod_i32`)
+/// incur zero heap allocations on `ToHostBuffer` readbacks.
+pub const MAX_INLINE_SMALL_TENSOR_BYTES: usize = 64;
+
 /// Core representation of a `PJRT_Buffer` on-device tensor allocation.
 #[derive(Debug)]
 pub struct PjrtCoreBuffer {
@@ -400,6 +406,9 @@ pub struct PjrtCoreBuffer {
     pub address: DeviceAddress,
     /// Reference to the backing HAL for DMA reads and writes.
     pub hal: Arc<dyn TpuHal>,
+    /// Optional `(hbm_write_epoch, inline_bytes)` `<= 64`-byte cache avoiding HAL mutex locks on small readbacks.
+    inline_small_bytes:
+        Mutex<Option<(u64, smallvec::SmallVec<[u8; MAX_INLINE_SMALL_TENSOR_BYTES]>)>>,
     /// Optional error status recorded on this buffer (`PJRT_Client_CreateErrorBuffer`).
     ready_error: Mutex<Option<LibTpuError>>,
     /// Atomic deletion flag (`PJRT_Buffer_Delete` / `PJRT_Buffer_IsDeleted`).
@@ -434,11 +443,43 @@ impl PjrtCoreBuffer {
             shape,
             address,
             hal,
+            inline_small_bytes: Mutex::new(None),
             ready_error: Mutex::new(None),
             deleted: AtomicBool::new(false),
             fulfilled: AtomicBool::new(false),
             external_ref_count: AtomicI64::new(1),
         }
+    }
+
+    /// Populates the inline `SmallVec<[u8; 64]>` cache when `shape.unpadded_byte_size() <= 64`.
+    ///
+    /// # Arguments
+    ///
+    /// * `host_data` - Host payload bytes written to this buffer.
+    pub fn cache_inline_small_bytes(&self, host_data: &[u8]) {
+        let unpadded = self.shape.unpadded_byte_size().0;
+        if unpadded <= MAX_INLINE_SMALL_TENSOR_BYTES {
+            let mut inline = smallvec::SmallVec::<[u8; MAX_INLINE_SMALL_TENSOR_BYTES]>::from_elem(
+                0_u8, unpadded,
+            );
+            let copy_len = unpadded.min(host_data.len());
+            if let (Some(d), Some(s)) = (inline.get_mut(..copy_len), host_data.get(..copy_len)) {
+                d.copy_from_slice(s);
+            }
+            let epoch = crate::runtime_state::current_hal_hbm_write_epoch();
+            *self.inline_small_bytes.lock() = Some((epoch, inline));
+        }
+    }
+
+    /// Clears any cached inline `<= 64`-byte payload (used when a buffer's backing HBM is mutated).
+    pub fn clear_inline_small_bytes(&self) {
+        *self.inline_small_bytes.lock() = None;
+    }
+
+    /// Returns `true` if this buffer currently holds an inline `SmallVec<[u8; 64]>` small-tensor cache.
+    #[must_use]
+    pub fn has_inline_small_bytes(&self) -> bool {
+        self.inline_small_bytes.lock().is_some()
     }
 
     /// Records a readiness error on this buffer (`PJRT_Client_CreateErrorBuffer`).
@@ -484,7 +525,9 @@ impl PjrtCoreBuffer {
         let copy_len = self.shape.unpadded_byte_size().0.min(bytes.len());
         let slice = bytes.get(..copy_len).unwrap_or(&bytes);
         self.hal
-            .write_device_memory(self.device_id, self.address, slice)
+            .write_device_memory(self.device_id, self.address, slice)?;
+        self.cache_inline_small_bytes(slice);
+        Ok(())
     }
 
     /// Marks this buffer as deleted and frees its underlying HBM allocation (`PJRT_Buffer_Delete`).
@@ -494,6 +537,7 @@ impl PjrtCoreBuffer {
     /// Returns [`LibTpuError`] if deallocation fails.
     pub fn delete(&self) -> LibTpuResult<()> {
         if !self.deleted.swap(true, Ordering::AcqRel) {
+            self.clear_inline_small_bytes();
             self.hal
                 .deallocate_device_memory(self.device_id, self.address)?;
         }
@@ -503,6 +547,51 @@ impl PjrtCoreBuffer {
     /// Returns whether this buffer has been deleted (`PJRT_Buffer_IsDeleted`).
     pub fn is_deleted(&self) -> bool {
         self.deleted.load(Ordering::Acquire)
+    }
+
+    /// Copies up to `dst.len()` unpadded tensor bytes directly into `dst` without allocating an
+    /// intermediate `Vec<u8>` (`PJRT_Buffer_ToHostBuffer` zero-allocation fast path).
+    ///
+    /// # Arguments
+    ///
+    /// * `dst` - Destination host byte slice.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LibTpuError::BufferDeleted`] if deleted or [`LibTpuError`] on HAL read failure.
+    pub fn read_into_host_slice(&self, dst: &mut [u8]) -> LibTpuResult<usize> {
+        if self.is_deleted() {
+            return Err(LibTpuError::BufferDeleted {
+                buffer_id: self.id.0,
+            });
+        }
+        let sz = self.shape.unpadded_byte_size().0;
+        let copy_len = dst.len().min(sz);
+        if copy_len == 0 {
+            return Ok(0);
+        }
+        let cur_epoch = crate::runtime_state::current_hal_hbm_write_epoch();
+        {
+            let guard = self.inline_small_bytes.lock();
+            if let Some((ep, ref inline)) = *guard
+                && ep == cur_epoch
+            {
+                let avail = copy_len.min(inline.len());
+                if let (Some(d), Some(s)) = (dst.get_mut(..avail), inline.get(..avail)) {
+                    d.copy_from_slice(s);
+                }
+                drop(guard);
+                return Ok(avail);
+            }
+        }
+        if let Some(dst_sub) = dst.get_mut(..copy_len) {
+            self.hal
+                .read_device_memory(self.device_id, self.address, dst_sub)?;
+            if copy_len == sz {
+                self.cache_inline_small_bytes(dst_sub);
+            }
+        }
+        Ok(copy_len)
     }
 
     /// Copies the buffer contents to a host byte vector (`PJRT_Buffer_ToHostBuffer`).
@@ -517,9 +606,21 @@ impl PjrtCoreBuffer {
             });
         }
         let sz = self.shape.unpadded_byte_size().0;
+        let cur_epoch = crate::runtime_state::current_hal_hbm_write_epoch();
+        {
+            let guard = self.inline_small_bytes.lock();
+            if let Some((ep, ref inline)) = *guard
+                && ep == cur_epoch
+            {
+                let out = inline.to_vec();
+                drop(guard);
+                return Ok(out);
+            }
+        }
         let mut out = vec![0_u8; sz];
         self.hal
             .read_device_memory(self.device_id, self.address, &mut out)?;
+        self.cache_inline_small_bytes(&out);
         Ok(out)
     }
 
@@ -615,6 +716,224 @@ impl PjrtCoreBuffer {
     pub fn dec_external_ref(&self) -> i64 {
         self.external_ref_count.fetch_sub(1, Ordering::Relaxed) - 1
     }
+
+    /// Returns the current external reference count on this buffer (`>= 1` while unshared).
+    #[must_use]
+    pub fn external_ref_count(&self) -> i64 {
+        self.external_ref_count.load(Ordering::Acquire)
+    }
+
+    /// Validates whether this buffer can donate its underlying HBM [`DeviceAddress`] in place
+    /// to aliased output `out_idx` of `executable_name`.
+    ///
+    /// # Arguments
+    ///
+    /// * `executable_name` - Name of the compiled executable requesting donation.
+    /// * `param_idx` - Zero-based parameter slot index being donated.
+    /// * `out_idx` - Zero-based output slot index receiving the donated storage.
+    /// * `expected_bytes` - Required on-device byte size of the aliased output tensor.
+    /// * `must_alias` - Whether the alias contract is mandatory (`tf.aliasing_output` / `MUST_ALIAS`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LibTpuError::BufferDonationAliasConflict`] if the buffer is already deleted,
+    /// its on-device byte size differs from `expected_bytes`, or `external_ref_count > 1` under `must_alias`.
+    pub fn validate_for_donation(
+        &self,
+        executable_name: &str,
+        param_idx: usize,
+        out_idx: usize,
+        expected_bytes: ByteSize,
+        must_alias: bool,
+    ) -> LibTpuResult<bool> {
+        if self.is_deleted() {
+            crate::runtime_state::global_shared_runtime_state().record_buffer_donation_conflict();
+            return Err(LibTpuError::BufferDonationAliasConflict(Box::new(
+                crate::error::BufferDonationConflictDetail {
+                    executable_name: String::from(executable_name),
+                    input_parameter_index: param_idx,
+                    output_index: out_idx,
+                    reason: format!("Donated input buffer {} is already deleted", self.id.0),
+                },
+            )));
+        }
+        let actual_bytes = self.shape.on_device_byte_size();
+        if actual_bytes != expected_bytes {
+            crate::runtime_state::global_shared_runtime_state().record_buffer_donation_conflict();
+            return Err(LibTpuError::BufferDonationAliasConflict(Box::new(
+                crate::error::BufferDonationConflictDetail {
+                    executable_name: String::from(executable_name),
+                    input_parameter_index: param_idx,
+                    output_index: out_idx,
+                    reason: format!(
+                        "Donated input on-device byte size ({}) does not match output byte size ({})",
+                        actual_bytes.0, expected_bytes.0
+                    ),
+                },
+            )));
+        }
+        if self.external_ref_count() > 1 {
+            if must_alias {
+                crate::runtime_state::global_shared_runtime_state()
+                    .record_buffer_donation_conflict();
+                return Err(LibTpuError::BufferDonationAliasConflict(Box::new(
+                    crate::error::BufferDonationConflictDetail {
+                        executable_name: String::from(executable_name),
+                        input_parameter_index: param_idx,
+                        output_index: out_idx,
+                        reason: String::from(
+                            "Mandatory alias buffer has active external references (external_ref_count > 1)",
+                        ),
+                    },
+                )));
+            }
+            return Ok(false);
+        }
+        Ok(true)
+    }
+
+    /// Transfers sole ownership of `self.address` to an aliased output buffer without freeing HBM,
+    /// marking `self` logically deleted (`PJRT_Buffer_IsDeleted == true`) per `PJRT_Api` `v0.119`.
+    ///
+    /// # Arguments
+    ///
+    /// * `executable_name` - Name of the compiled executable completing donation.
+    /// * `param_idx` - Zero-based parameter slot index being donated.
+    /// * `out_idx` - Zero-based output slot index receiving the donated storage.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LibTpuError::BufferDonationAliasConflict`] if another thread concurrently deleted `self`.
+    pub fn claim_donated_storage_in_place(
+        &self,
+        executable_name: &str,
+        param_idx: usize,
+        out_idx: usize,
+    ) -> LibTpuResult<DeviceAddress> {
+        if self
+            .deleted
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            crate::runtime_state::global_shared_runtime_state().record_buffer_donation_conflict();
+            return Err(LibTpuError::BufferDonationAliasConflict(Box::new(
+                crate::error::BufferDonationConflictDetail {
+                    executable_name: String::from(executable_name),
+                    input_parameter_index: param_idx,
+                    output_index: out_idx,
+                    reason: format!(
+                        "Donated input buffer {} was concurrently deleted during execution",
+                        self.id.0
+                    ),
+                },
+            )));
+        }
+        crate::runtime_state::global_shared_runtime_state().record_buffer_donation_hit();
+        Ok(self.address)
+    }
+}
+
+/// Cache-line-aligned (`64`-byte) atomic epoch counter backing [`SpmdDeviceWorkerPool`].
+#[repr(align(64))]
+#[derive(Debug)]
+struct AlignedCollectiveEpochCell {
+    /// Monotonic collective rendezvous epoch counter.
+    epoch: AtomicU64,
+}
+
+/// Cache-line-aligned (`64`-byte) per-device VM execution state eliminating false sharing across
+/// multi-chip SPMD worker threads during [`PjrtCoreLoadedExecutable::execute_all_devices_with_options`].
+#[repr(align(64))]
+#[derive(Debug)]
+struct AlignedSpmdDeviceShardState {
+    /// Device-local `TensorCore` / `SparseCore` VM interpreter state.
+    vm: crate::hal::TpuCoreVmState,
+    /// Device-local register slot bank.
+    registers: Vec<Vec<u8>>,
+    /// Most recent bundle evaluation output bytes.
+    last_result: Vec<u8>,
+}
+
+/// Persistent pre-warmed multi-device SPMD dispatch coordinator with cache-line-aligned
+/// [`crate::types::CollectiveBarrierEpoch`] barriers (`SpmdDeviceWorkerPool`).
+#[derive(Debug)]
+pub struct SpmdDeviceWorkerPool {
+    /// Cache-line-aligned atomic collective rendezvous epoch counter.
+    barrier_epoch: AlignedCollectiveEpochCell,
+    /// Dedicated persistent multi-device worker pool disjoint from [`crate::hal::global_gemm_worker_pool`]
+    /// so nested device-local parallel GEMMs never self-deadlock on re-entrant pool dispatch.
+    device_pool: std::sync::OnceLock<crate::hal::GemmWorkerPool>,
+}
+
+impl Default for SpmdDeviceWorkerPool {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl SpmdDeviceWorkerPool {
+    /// Creates a new [`SpmdDeviceWorkerPool`] with epoch initialized to `0`.
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            barrier_epoch: AlignedCollectiveEpochCell {
+                epoch: AtomicU64::new(0),
+            },
+            device_pool: std::sync::OnceLock::new(),
+        }
+    }
+
+    /// Returns the most recently completed [`crate::types::CollectiveBarrierEpoch`].
+    #[must_use]
+    pub fn current_epoch(&self) -> crate::types::CollectiveBarrierEpoch {
+        crate::types::CollectiveBarrierEpoch(self.barrier_epoch.epoch.load(Ordering::Acquire))
+    }
+
+    /// Atomically advances the collective barrier epoch and returns the new [`crate::types::CollectiveBarrierEpoch`].
+    pub fn advance_epoch(&self) -> crate::types::CollectiveBarrierEpoch {
+        let next = self
+            .barrier_epoch
+            .epoch
+            .fetch_add(1, Ordering::AcqRel)
+            .wrapping_add(1);
+        crate::types::CollectiveBarrierEpoch(next)
+    }
+
+    /// Executes `shard_fn(device_index)` across `0..num_devices` concurrently on the dedicated
+    /// persistent multi-device worker pool when `num_devices > 1`, or inline when `num_devices <= 1`.
+    ///
+    /// # Arguments
+    ///
+    /// * `num_devices` - Number of participating addressable TPU shards (`0..num_devices`).
+    /// * `shard_fn` - Thread-safe per-device closure invoked once per `device_index`.
+    pub fn execute_device_shards<F>(&self, num_devices: usize, shard_fn: F)
+    where
+        F: Fn(usize) + Sync,
+    {
+        if num_devices <= 1 {
+            for idx in 0..num_devices {
+                shard_fn(idx);
+            }
+        } else {
+            self.device_pool
+                .get_or_init(|| crate::hal::GemmWorkerPool::new(7))
+                .execute_parallel_items(num_devices, 1, |start, count| {
+                    for idx in start..start.saturating_add(count) {
+                        shard_fn(idx);
+                    }
+                });
+        }
+    }
+}
+
+/// Process-lifetime [`SpmdDeviceWorkerPool`] singleton.
+static GLOBAL_SPMD_DEVICE_WORKER_POOL: std::sync::OnceLock<SpmdDeviceWorkerPool> =
+    std::sync::OnceLock::new();
+
+/// Returns a reference to the process-wide pre-warmed [`SpmdDeviceWorkerPool`].
+#[must_use]
+pub fn global_spmd_device_worker_pool() -> &'static SpmdDeviceWorkerPool {
+    GLOBAL_SPMD_DEVICE_WORKER_POOL.get_or_init(SpmdDeviceWorkerPool::new)
 }
 
 /// Core representation of `PJRT_CopyToDeviceStream` for chunked host-to-device streaming.
@@ -825,12 +1144,105 @@ impl PjrtCoreLoadedExecutable {
         memory_id: MemorySpaceId,
         inputs: &[&PjrtCoreBuffer],
     ) -> LibTpuResult<Vec<PjrtCoreBuffer>> {
+        self.execute_on_device_with_options(device_id, memory_id, inputs, &[])
+    }
+
+    /// Resolves validated `(output_index -> donated_parameter_index)` mappings for `inputs`,
+    /// honoring `PJRT_ExecuteOptions::non_donatable_input_indices`.
+    ///
+    /// # Arguments
+    ///
+    /// * `inputs` - Ordered input [`PjrtCoreBuffer`] slice for one device.
+    /// * `non_donatable_input_indices` - Caller-specified parameter indices excluded from donation.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LibTpuError::BufferDonationAliasConflict`] if a donated buffer is deleted,
+    /// size-mismatched, aliased twice in the same call, or externally shared under `must_alias`.
+    fn resolve_device_donation_plan(
+        &self,
+        inputs: &[&PjrtCoreBuffer],
+        non_donatable_input_indices: &[usize],
+    ) -> LibTpuResult<smallvec::SmallVec<[Option<usize>; 8]>> {
+        let prog = &self.executable.program;
+        let mut out_to_donor: smallvec::SmallVec<[Option<usize>; 8]> =
+            smallvec::smallvec![None; prog.output_shapes.len()];
+        if prog.buffer_donations.is_empty() {
+            return Ok(out_to_donor);
+        }
+        let mut claimed_input_ids: smallvec::SmallVec<[u64; 8]> = smallvec::SmallVec::new();
+        for pair in &prog.buffer_donations {
+            let p_idx = pair.param.as_usize();
+            let o_idx = pair.output.as_usize();
+            if non_donatable_input_indices.contains(&p_idx) {
+                continue;
+            }
+            let (Some(&in_buf), Some(out_shape)) =
+                (inputs.get(p_idx), prog.output_shapes.get(o_idx))
+            else {
+                continue;
+            };
+            if claimed_input_ids.contains(&in_buf.id.0) {
+                crate::runtime_state::global_shared_runtime_state()
+                    .record_buffer_donation_conflict();
+                return Err(LibTpuError::BufferDonationAliasConflict(Box::new(
+                    crate::error::BufferDonationConflictDetail {
+                        executable_name: prog.name.clone(),
+                        input_parameter_index: p_idx,
+                        output_index: o_idx,
+                        reason: format!(
+                            "Buffer {} passed to multiple donated parameter slots simultaneously",
+                            in_buf.id.0
+                        ),
+                    },
+                )));
+            }
+            if in_buf.validate_for_donation(
+                &prog.name,
+                p_idx,
+                o_idx,
+                out_shape.on_device_byte_size(),
+                pair.must_alias,
+            )? && let Some(slot) = out_to_donor.get_mut(o_idx)
+                && slot.is_none()
+            {
+                *slot = Some(p_idx);
+                claimed_input_ids.push(in_buf.id.0);
+            }
+        }
+        Ok(out_to_donor)
+    }
+
+    /// Executes the loaded program on `device_id` honoring `non_donatable_input_indices` and performing
+    /// zero-copy in-place HBM [`DeviceAddress`] transfer for eligible [`CompiledProgram::buffer_donations`].
+    ///
+    /// # Arguments
+    ///
+    /// * `device_id` - Target logical TPU device.
+    /// * `memory_id` - Default output memory space ID.
+    /// * `inputs` - Input [`PjrtCoreBuffer`] references.
+    /// * `non_donatable_input_indices` - Parameter indices excluded from buffer donation for this launch.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LibTpuError`] if the executable or any non-donated input buffer is deleted,
+    /// [`LibTpuError::BufferDonationAliasConflict`] on donation conflicts, or if execution fails.
+    pub fn execute_on_device_with_options(
+        &self,
+        device_id: DeviceId,
+        memory_id: MemorySpaceId,
+        inputs: &[&PjrtCoreBuffer],
+        non_donatable_input_indices: &[usize],
+    ) -> LibTpuResult<Vec<PjrtCoreBuffer>> {
         if self.is_deleted() {
             return Err(LibTpuError::ExecutableDeleted {
                 executable_id: self.executable.id.0,
             });
         }
-        let mut in_addrs = Vec::with_capacity(inputs.len());
+        let out_to_donor =
+            self.resolve_device_donation_plan(inputs, non_donatable_input_indices)?;
+        let mut in_addrs: smallvec::SmallVec<[DeviceAddress; 8]> =
+            smallvec::SmallVec::with_capacity(inputs.len());
         for &buf in inputs {
             if buf.is_deleted() {
                 return Err(LibTpuError::BufferDeleted {
@@ -840,14 +1252,37 @@ impl PjrtCoreLoadedExecutable {
             in_addrs.push(buf.address);
         }
 
-        let mut out_addrs = Vec::with_capacity(self.executable.program.output_shapes.len());
-        let mut out_buffers = Vec::with_capacity(self.executable.program.output_shapes.len());
-        for out_shape in &self.executable.program.output_shapes {
-            let sz = out_shape.on_device_byte_size();
-            let addr = self
-                .hal
-                .allocate_device_memory(device_id, MemoryKind::DeviceHbm, sz)?;
+        let prog = &self.executable.program;
+        let mut out_addrs: smallvec::SmallVec<[DeviceAddress; 8]> =
+            smallvec::SmallVec::with_capacity(prog.output_shapes.len());
+        for (out_idx, out_shape) in prog.output_shapes.iter().enumerate() {
+            let addr = if let Some(Some(donor_p_idx)) = out_to_donor.get(out_idx).copied()
+                && let Some(&donor_buf) = inputs.get(donor_p_idx)
+                && donor_buf.device_id == device_id
+            {
+                donor_buf.address
+            } else {
+                let sz = out_shape.on_device_byte_size();
+                self.hal
+                    .allocate_device_memory(device_id, MemoryKind::DeviceHbm, sz)?
+            };
             out_addrs.push(addr);
+        }
+
+        self.hal
+            .execute_program(device_id, prog, &in_addrs, &out_addrs)?;
+
+        let mut out_buffers = Vec::with_capacity(prog.output_shapes.len());
+        for (out_idx, (out_shape, &addr)) in
+            prog.output_shapes.iter().zip(out_addrs.iter()).enumerate()
+        {
+            if let Some(Some(donor_p_idx)) = out_to_donor.get(out_idx).copied()
+                && let Some(&donor_buf) = inputs.get(donor_p_idx)
+                && donor_buf.device_id == device_id
+            {
+                let _ =
+                    donor_buf.claim_donated_storage_in_place(&prog.name, donor_p_idx, out_idx)?;
+            }
             out_buffers.push(PjrtCoreBuffer::new(
                 device_id,
                 memory_id,
@@ -856,9 +1291,6 @@ impl PjrtCoreLoadedExecutable {
                 Arc::clone(&self.hal),
             ));
         }
-
-        self.hal
-            .execute_program(device_id, &self.executable.program, &in_addrs, &out_addrs)?;
         Ok(out_buffers)
     }
 
@@ -881,6 +1313,45 @@ impl PjrtCoreLoadedExecutable {
         device_id: DeviceId,
         memory_id: MemorySpaceId,
         inputs: &[&PjrtCoreBuffer],
+        send_fn: FS,
+        recv_fn: FR,
+    ) -> LibTpuResult<Vec<PjrtCoreBuffer>>
+    where
+        FS: FnMut(i64, &[u8]) -> LibTpuResult<()>,
+        FR: FnMut(i64) -> LibTpuResult<Vec<u8>>,
+    {
+        self.execute_on_device_with_host_io_and_options(
+            device_id,
+            memory_id,
+            inputs,
+            &[],
+            send_fn,
+            recv_fn,
+        )
+    }
+
+    /// Executes the loaded program on `device_id` with host `Send`/`Recv` callbacks and
+    /// `non_donatable_input_indices` zero-copy buffer donation support.
+    ///
+    /// # Arguments
+    ///
+    /// * `device_id` - Target device ID.
+    /// * `memory_id` - Default output memory space ID.
+    /// * `inputs` - Input [`PjrtCoreBuffer`] references.
+    /// * `non_donatable_input_indices` - Parameter indices excluded from buffer donation.
+    /// * `send_fn` - Host callback invoked with `(channel_id, device_bytes)` on `Send`.
+    /// * `recv_fn` - Host callback invoked with `channel_id` returning host bytes on `Recv`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LibTpuError`] if the executable or any input buffer is deleted, donation conflicts,
+    /// or host I/O / execution fails.
+    pub fn execute_on_device_with_host_io_and_options<FS, FR>(
+        &self,
+        device_id: DeviceId,
+        memory_id: MemorySpaceId,
+        inputs: &[&PjrtCoreBuffer],
+        non_donatable_input_indices: &[usize],
         mut send_fn: FS,
         mut recv_fn: FR,
     ) -> LibTpuResult<Vec<PjrtCoreBuffer>>
@@ -892,18 +1363,20 @@ impl PjrtCoreLoadedExecutable {
             device_id,
             memory_id,
             inputs,
+            non_donatable_input_indices,
             &mut send_fn,
             &mut recv_fn,
         )
     }
 
-    /// Non-generic host-I/O execution body invoked by [`Self::execute_on_device_with_host_io`].
+    /// Non-generic host-I/O execution body invoked by [`Self::execute_on_device_with_host_io_and_options`].
     ///
     /// # Arguments
     ///
     /// * `device_id` - Target [`DeviceId`].
     /// * `memory_id` - Output [`MemorySpaceId`].
     /// * `inputs` - Ordered slice of input [`PjrtCoreBuffer`] references.
+    /// * `non_donatable_input_indices` - Parameter indices excluded from buffer donation.
     /// * `send_fn` - Dynamic device-to-host `Send` callback.
     /// * `recv_fn` - Dynamic host-to-device `Recv` callback.
     fn execute_on_device_with_host_io_dyn(
@@ -911,6 +1384,7 @@ impl PjrtCoreLoadedExecutable {
         device_id: DeviceId,
         memory_id: MemorySpaceId,
         inputs: &[&PjrtCoreBuffer],
+        non_donatable_input_indices: &[usize],
         send_fn: &mut dyn FnMut(i64, &[u8]) -> LibTpuResult<()>,
         recv_fn: &mut dyn FnMut(i64) -> LibTpuResult<Vec<u8>>,
     ) -> LibTpuResult<Vec<PjrtCoreBuffer>> {
@@ -919,6 +1393,8 @@ impl PjrtCoreLoadedExecutable {
                 executable_id: self.executable.id.0,
             });
         }
+        let out_to_donor =
+            self.resolve_device_donation_plan(inputs, non_donatable_input_indices)?;
         let mut host_inputs = Vec::with_capacity(inputs.len());
         for &buf in inputs {
             if buf.is_deleted() {
@@ -965,10 +1441,16 @@ impl PjrtCoreLoadedExecutable {
         }
         let mut out_buffers = Vec::with_capacity(prog.output_shapes.len());
         for (out_idx, out_shape) in prog.output_shapes.iter().enumerate() {
-            let sz = out_shape.on_device_byte_size();
-            let addr = self
-                .hal
-                .allocate_device_memory(device_id, MemoryKind::DeviceHbm, sz)?;
+            let addr = if let Some(Some(donor_p_idx)) = out_to_donor.get(out_idx).copied()
+                && let Some(&donor_buf) = inputs.get(donor_p_idx)
+                && donor_buf.device_id == device_id
+            {
+                donor_buf.claim_donated_storage_in_place(&prog.name, donor_p_idx, out_idx)?
+            } else {
+                let sz = out_shape.on_device_byte_size();
+                self.hal
+                    .allocate_device_memory(device_id, MemoryKind::DeviceHbm, sz)?
+            };
             let raw_bytes = prog
                 .output_slots
                 .get(out_idx)
@@ -1225,7 +1707,7 @@ impl PjrtCoreLoadedExecutable {
     /// Executes the loaded program across all `addressable_devices` (`PJRT_LoadedExecutable_Execute`),
     /// returning one `Vec<PjrtCoreBuffer>` output list per addressable device, and synchronizing
     /// cross-replica collective operations (`AllReduce`, `AllGather`, `ReduceScatter`, `AllToAll`,
-    /// `CollectivePermute`) via [`crate::hal::SpmdCollectiveRendezvousEngine`] and [`crate::distributed::TorusIciRouter`].
+    /// `CollectivePermute`) via [`crate::hal::SpmdCollectiveRendezvousEngine`] and [`SpmdDeviceWorkerPool`].
     ///
     /// # Arguments
     ///
@@ -1235,11 +1717,34 @@ impl PjrtCoreLoadedExecutable {
     /// # Errors
     ///
     /// Returns [`LibTpuError`] if the executable or any input buffer is deleted or if execution fails.
-    #[allow(clippy::too_many_lines)]
     pub fn execute_all_devices(
         &self,
         memory_id: MemorySpaceId,
         per_device_inputs: &[&[&PjrtCoreBuffer]],
+    ) -> LibTpuResult<Vec<Vec<PjrtCoreBuffer>>> {
+        self.execute_all_devices_with_options(memory_id, per_device_inputs, &[])
+    }
+
+    /// Executes the loaded program across all `addressable_devices` honoring `non_donatable_input_indices`,
+    /// dispatching contiguous per-device compute spans in parallel on [`SpmdDeviceWorkerPool`]
+    /// synchronized by cache-line-aligned [`crate::types::CollectiveBarrierEpoch`] barriers.
+    ///
+    /// # Arguments
+    ///
+    /// * `memory_id` - Default output memory space ID.
+    /// * `per_device_inputs` - Slice of input buffer slices, one per addressable device.
+    /// * `non_donatable_input_indices` - Parameter indices excluded from zero-copy buffer donation.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LibTpuError`] if the executable or any non-donated input buffer is deleted,
+    /// [`LibTpuError::BufferDonationAliasConflict`] on donation conflicts, or if execution fails.
+    #[allow(clippy::too_many_lines)]
+    pub fn execute_all_devices_with_options(
+        &self,
+        memory_id: MemorySpaceId,
+        per_device_inputs: &[&[&PjrtCoreBuffer]],
+        non_donatable_input_indices: &[usize],
     ) -> LibTpuResult<Vec<Vec<PjrtCoreBuffer>>> {
         if self.is_deleted() {
             return Err(LibTpuError::ExecutableDeleted {
@@ -1262,6 +1767,12 @@ impl PjrtCoreLoadedExecutable {
             && !prog.explicit_parameter_shardings.is_empty()
             && !has_manual_spmd_body
         {
+            let mut per_dev_donations = Vec::with_capacity(num_devs);
+            for dev_idx in 0..num_devs {
+                let dev_in = per_device_inputs.get(dev_idx).copied().unwrap_or(&[]);
+                per_dev_donations
+                    .push(self.resolve_device_donation_plan(dev_in, non_donatable_input_indices)?);
+            }
             let mut per_param_dev_bytes: Vec<Vec<Vec<u8>>> =
                 vec![Vec::with_capacity(num_devs); prog.global_parameter_shapes.len()];
             for dev_idx in 0..num_devs {
@@ -1298,6 +1809,8 @@ impl PjrtCoreLoadedExecutable {
                 vm.execute_compiled_program(prog, global_inputs, prog.output_shapes.len());
             let mut all_dev_outputs = Vec::with_capacity(num_devs);
             for (dev_idx, &dev_id) in self.addressable_devices.iter().enumerate() {
+                let dev_in = per_device_inputs.get(dev_idx).copied().unwrap_or(&[]);
+                let out_to_donor = per_dev_donations.get(dev_idx);
                 let mut dev_out_bufs = Vec::with_capacity(prog.output_shapes.len());
                 for (out_idx, local_sh) in prog.output_shapes.iter().enumerate() {
                     let glob_sh = prog.global_output_shapes.get(out_idx).unwrap_or(local_sh);
@@ -1316,11 +1829,23 @@ impl PjrtCoreLoadedExecutable {
                     );
                     let unpadded = local_sh.unpadded_byte_size().0;
                     shard_bytes.resize(unpadded, 0);
-                    let addr = self.hal.allocate_device_memory(
-                        dev_id,
-                        MemoryKind::DeviceHbm,
-                        local_sh.on_device_byte_size(),
-                    )?;
+                    let addr = if let Some(Some(donor_p_idx)) =
+                        out_to_donor.and_then(|plan| plan.get(out_idx).copied())
+                        && let Some(&donor_buf) = dev_in.get(donor_p_idx)
+                        && donor_buf.device_id == dev_id
+                    {
+                        donor_buf.claim_donated_storage_in_place(
+                            &prog.name,
+                            donor_p_idx,
+                            out_idx,
+                        )?
+                    } else {
+                        self.hal.allocate_device_memory(
+                            dev_id,
+                            MemoryKind::DeviceHbm,
+                            local_sh.on_device_byte_size(),
+                        )?
+                    };
                     self.hal.write_device_memory(dev_id, addr, &shard_bytes)?;
                     dev_out_bufs.push(PjrtCoreBuffer::new(
                         dev_id,
@@ -1335,9 +1860,10 @@ impl PjrtCoreLoadedExecutable {
             return Ok(all_dev_outputs);
         }
 
-        let has_collective = has_manual_spmd_body
-            || prog.instruction_bundles.iter().any(|b| {
-                matches!(
+        let is_collective_or_spmd_barrier = |b: &crate::compiler::TpuInstructionBundle| -> bool {
+            b.attrs.custom_call_target == "SPMDFullToShardShape"
+                || b.attrs.custom_call_target == "SPMDShardToFullShape"
+                || matches!(
                     b.opcode,
                     crate::compiler::TpuOpCode::AllReduceSumF32
                         | crate::compiler::TpuOpCode::AllGather
@@ -1347,15 +1873,56 @@ impl PjrtCoreLoadedExecutable {
                         | crate::compiler::TpuOpCode::ReplicaId
                         | crate::compiler::TpuOpCode::PartitionId
                 )
-            });
-        let num_devs = self.addressable_devices.len();
+        };
+        let has_collective = has_manual_spmd_body
+            || prog
+                .instruction_bundles
+                .iter()
+                .any(is_collective_or_spmd_barrier);
         if !has_collective || num_devs <= 1 {
+            if num_devs <= 1 {
+                let mut all_outputs = Vec::with_capacity(num_devs);
+                for (idx, &dev_id) in self.addressable_devices.iter().enumerate() {
+                    let dev_inputs = per_device_inputs.get(idx).copied().unwrap_or(&[]);
+                    all_outputs.push(self.execute_on_device_with_options(
+                        dev_id,
+                        memory_id,
+                        dev_inputs,
+                        non_donatable_input_indices,
+                    )?);
+                }
+                return Ok(all_outputs);
+            }
+            let result_slots: Vec<Mutex<Option<LibTpuResult<Vec<PjrtCoreBuffer>>>>> =
+                (0..num_devs).map(|_| Mutex::new(None)).collect();
+            global_spmd_device_worker_pool().execute_device_shards(num_devs, |idx| {
+                if let Some(&dev_id) = self.addressable_devices.get(idx) {
+                    let dev_inputs = per_device_inputs.get(idx).copied().unwrap_or(&[]);
+                    let res = self.execute_on_device_with_options(
+                        dev_id,
+                        memory_id,
+                        dev_inputs,
+                        non_donatable_input_indices,
+                    );
+                    if let Some(slot) = result_slots.get(idx) {
+                        *slot.lock() = Some(res);
+                    }
+                }
+            });
             let mut all_outputs = Vec::with_capacity(num_devs);
-            for (idx, &dev_id) in self.addressable_devices.iter().enumerate() {
-                let dev_inputs = per_device_inputs.get(idx).copied().unwrap_or(&[]);
-                all_outputs.push(self.execute_on_device(dev_id, memory_id, dev_inputs)?);
+            for slot in result_slots {
+                if let Some(res) = slot.into_inner() {
+                    all_outputs.push(res?);
+                }
             }
             return Ok(all_outputs);
+        }
+
+        let mut per_dev_donations = Vec::with_capacity(num_devs);
+        for dev_idx in 0..num_devs {
+            let dev_in = per_device_inputs.get(dev_idx).copied().unwrap_or(&[]);
+            per_dev_donations
+                .push(self.resolve_device_donation_plan(dev_in, non_donatable_input_indices)?);
         }
 
         let default_elem_type = prog
@@ -1364,12 +1931,11 @@ impl PjrtCoreLoadedExecutable {
             .map_or(ElementType::F32, |s| s.element_type);
         let max_slot = crate::hal::TpuCoreVmState::max_slot_in_bundles(&prog.instruction_bundles)
             .max(prog.output_slots.iter().copied().max().unwrap_or(0));
-        let mut vms = Vec::with_capacity(num_devs);
-        let mut reg_files = Vec::with_capacity(num_devs);
-        let mut last_results = Vec::with_capacity(num_devs);
-        for (idx, &_dev_id) in self.addressable_devices.iter().enumerate() {
+        let mut shard_states: Vec<Mutex<AlignedSpmdDeviceShardState>> =
+            Vec::with_capacity(num_devs);
+        for idx in 0..num_devs {
             let dev_inputs = per_device_inputs.get(idx).copied().unwrap_or(&[]);
-            let mut in_vecs = Vec::with_capacity(dev_inputs.len());
+            let mut in_vecs = Vec::with_capacity((max_slot + 2).max(dev_inputs.len()));
             for &buf in dev_inputs {
                 if buf.is_deleted() {
                     return Err(LibTpuError::BufferDeleted {
@@ -1380,32 +1946,61 @@ impl PjrtCoreLoadedExecutable {
             }
             let first = in_vecs.first().cloned().unwrap_or_default();
             in_vecs.resize_with((max_slot + 2).max(in_vecs.len()), Vec::new);
-            vms.push(crate::hal::TpuCoreVmState::new());
-            reg_files.push(in_vecs);
-            last_results.push(first);
+            shard_states.push(Mutex::new(AlignedSpmdDeviceShardState {
+                vm: crate::hal::TpuCoreVmState::new(),
+                registers: in_vecs,
+                last_result: first,
+            }));
         }
 
-        for bundle in &prog.instruction_bundles {
-            let is_coll = matches!(
-                bundle.opcode,
-                crate::compiler::TpuOpCode::AllReduceSumF32
-                    | crate::compiler::TpuOpCode::AllGather
-                    | crate::compiler::TpuOpCode::ReduceScatter
-                    | crate::compiler::TpuOpCode::AllToAll
-                    | crate::compiler::TpuOpCode::CollectivePermute
-                    | crate::compiler::TpuOpCode::ReplicaId
-                    | crate::compiler::TpuOpCode::PartitionId
-            );
+        let spmd_pool = global_spmd_device_worker_pool();
+        let total_bundles = prog.instruction_bundles.len();
+        let mut cursor = 0_usize;
+        while cursor < total_bundles {
+            let mut span_end = cursor;
+            while let Some(b) = prog.instruction_bundles.get(span_end) {
+                if is_collective_or_spmd_barrier(b) {
+                    break;
+                }
+                span_end += 1;
+            }
+            if span_end > cursor
+                && let Some(bundle_span) = prog.instruction_bundles.get(cursor..span_end)
+            {
+                spmd_pool.execute_device_shards(num_devs, |dev_idx| {
+                    if let Some(shard_mtx) = shard_states.get(dev_idx) {
+                        let mut st = shard_mtx.lock();
+                        {
+                            let AlignedSpmdDeviceShardState {
+                                vm,
+                                registers,
+                                last_result,
+                            } = &mut *st;
+                            vm.step_bundles_on_registers(
+                                bundle_span,
+                                default_elem_type,
+                                registers,
+                                last_result,
+                            );
+                        }
+                        drop(st);
+                    }
+                });
+                cursor = span_end;
+                continue;
+            }
+
+            let Some(bundle) = prog.instruction_bundles.get(cursor) else {
+                break;
+            };
+            let _epoch = spmd_pool.advance_epoch();
             if bundle.attrs.custom_call_target == "SPMDFullToShardShape" {
                 let src_slot = bundle.operand_slots.first().copied().unwrap_or(0);
                 let out_sh_opt = bundle.attrs.output_shape.as_ref();
                 let out_bytes = out_sh_opt.map_or(0, |s| s.unpadded_byte_size().0);
-                for (dev_idx, (rf, lr)) in reg_files
-                    .iter_mut()
-                    .zip(last_results.iter_mut())
-                    .enumerate()
-                {
-                    let src_bytes = rf.get(src_slot).cloned().unwrap_or_default();
+                for (dev_idx, shard_mtx) in shard_states.iter_mut().enumerate() {
+                    let st = shard_mtx.get_mut();
+                    let src_bytes = st.registers.get(src_slot).cloned().unwrap_or_default();
                     let shard_b = if let Some(out_sh) = out_sh_opt
                         && out_bytes > 0
                         && src_bytes.len() > out_bytes
@@ -1443,14 +2038,20 @@ impl PjrtCoreLoadedExecutable {
                     } else {
                         src_bytes
                     };
-                    lr.clone_from(&shard_b);
-                    Self::write_register_slot(rf, bundle.output_slot, shard_b);
+                    st.last_result.clone_from(&shard_b);
+                    Self::write_register_slot(&mut st.registers, bundle.output_slot, shard_b);
                 }
             } else if bundle.attrs.custom_call_target == "SPMDShardToFullShape" {
                 let src_slot = bundle.operand_slots.first().copied().unwrap_or(0);
-                let per_dev_shards: Vec<Vec<u8>> = reg_files
-                    .iter()
-                    .map(|rf| rf.get(src_slot).cloned().unwrap_or_default())
+                let per_dev_shards: Vec<Vec<u8>> = shard_states
+                    .iter_mut()
+                    .map(|m| {
+                        m.get_mut()
+                            .registers
+                            .get(src_slot)
+                            .cloned()
+                            .unwrap_or_default()
+                    })
                     .collect();
                 let first_len = per_dev_shards.first().map_or(0, Vec::len);
                 if let Some(out_sh) = bundle.attrs.output_shape.as_ref()
@@ -1473,30 +2074,38 @@ impl PjrtCoreLoadedExecutable {
                     let mut full_b =
                         Self::stitch_global_input_from_shards(out_sh, &sh_proto, &per_dev_shards);
                     full_b.resize(out_bytes, 0);
-                    for (rf, lr) in reg_files.iter_mut().zip(last_results.iter_mut()) {
-                        lr.clone_from(&full_b);
-                        Self::write_register_slot(rf, bundle.output_slot, full_b.clone());
+                    for shard_mtx in &mut shard_states {
+                        let st = shard_mtx.get_mut();
+                        st.last_result.clone_from(&full_b);
+                        Self::write_register_slot(
+                            &mut st.registers,
+                            bundle.output_slot,
+                            full_b.clone(),
+                        );
                     }
                 } else {
-                    for ((rf, lr), shard_b) in reg_files
-                        .iter_mut()
-                        .zip(last_results.iter_mut())
-                        .zip(per_dev_shards)
-                    {
-                        lr.clone_from(&shard_b);
-                        Self::write_register_slot(rf, bundle.output_slot, shard_b);
+                    for (shard_mtx, shard_b) in shard_states.iter_mut().zip(per_dev_shards) {
+                        let st = shard_mtx.get_mut();
+                        st.last_result.clone_from(&shard_b);
+                        Self::write_register_slot(&mut st.registers, bundle.output_slot, shard_b);
                     }
                 }
-            } else if is_coll {
+            } else {
                 let elem_ty = bundle
                     .attrs
                     .output_shape
                     .as_ref()
                     .map_or(default_elem_type, |s| s.element_type);
                 let src_slot = bundle.operand_slots.first().copied().unwrap_or(0);
-                let replica_bytes: Vec<Vec<u8>> = reg_files
-                    .iter()
-                    .map(|rf| rf.get(src_slot).cloned().unwrap_or_default())
+                let replica_bytes: Vec<Vec<u8>> = shard_states
+                    .iter_mut()
+                    .map(|m| {
+                        m.get_mut()
+                            .registers
+                            .get(src_slot)
+                            .cloned()
+                            .unwrap_or_default()
+                    })
                     .collect();
                 let synced = crate::hal::SpmdCollectiveRendezvousEngine::execute_rendezvous(
                     bundle.opcode,
@@ -1504,53 +2113,44 @@ impl PjrtCoreLoadedExecutable {
                     &replica_bytes,
                     &bundle.attrs,
                 );
-                for ((rf, lr), out_b) in reg_files
-                    .iter_mut()
-                    .zip(last_results.iter_mut())
-                    .zip(synced)
-                {
-                    lr.clone_from(&out_b);
-                    Self::write_register_slot(rf, bundle.output_slot, out_b);
-                }
-            } else {
-                for ((vm, rf), lr) in vms
-                    .iter_mut()
-                    .zip(reg_files.iter_mut())
-                    .zip(last_results.iter_mut())
-                {
-                    vm.step_bundles_on_registers(
-                        std::slice::from_ref(bundle),
-                        default_elem_type,
-                        rf,
-                        lr,
-                    );
+                for (shard_mtx, out_b) in shard_states.iter_mut().zip(synced) {
+                    let st = shard_mtx.get_mut();
+                    st.last_result.clone_from(&out_b);
+                    Self::write_register_slot(&mut st.registers, bundle.output_slot, out_b);
                 }
             }
+            cursor += 1;
         }
 
-        let router = crate::distributed::TorusIciRouter::new(
-            crate::types::ChipCoordinates::new(u32::try_from(num_devs).unwrap_or(1), 1, 1),
-            true,
-        );
-        let _ = router.compute_fault_tolerant_route(
-            crate::types::ChipCoordinates::new(0, 0, 0),
-            crate::types::ChipCoordinates::new(1, 0, 0),
-        );
-
         let mut all_outputs = Vec::with_capacity(num_devs);
-        for (idx, &dev_id) in self.addressable_devices.iter().enumerate() {
+        for (idx, (&dev_id, shard_mtx)) in self
+            .addressable_devices
+            .iter()
+            .zip(shard_states.iter_mut())
+            .enumerate()
+        {
+            let st = shard_mtx.get_mut();
+            let dev_in = per_device_inputs.get(idx).copied().unwrap_or(&[]);
+            let out_to_donor = per_dev_donations.get(idx);
             let mut dev_outs = Vec::with_capacity(prog.output_shapes.len());
             for (out_idx, out_shape) in prog.output_shapes.iter().enumerate() {
-                let sz = out_shape.on_device_byte_size();
-                let addr = self
-                    .hal
-                    .allocate_device_memory(dev_id, MemoryKind::DeviceHbm, sz)?;
+                let addr = if let Some(Some(donor_p_idx)) =
+                    out_to_donor.and_then(|plan| plan.get(out_idx).copied())
+                    && let Some(&donor_buf) = dev_in.get(donor_p_idx)
+                    && donor_buf.device_id == dev_id
+                {
+                    donor_buf.claim_donated_storage_in_place(&prog.name, donor_p_idx, out_idx)?
+                } else {
+                    let sz = out_shape.on_device_byte_size();
+                    self.hal
+                        .allocate_device_memory(dev_id, MemoryKind::DeviceHbm, sz)?
+                };
                 let raw_bytes = prog
                     .output_slots
                     .get(out_idx)
-                    .and_then(|&s| reg_files.get(idx).and_then(|rf| rf.get(s)))
-                    .or_else(|| last_results.get(idx))
-                    .map_or_else(Vec::new, Vec::clone);
+                    .and_then(|&s| st.registers.get(s))
+                    .unwrap_or(&st.last_result)
+                    .clone();
                 let unpadded = out_shape.unpadded_byte_size().0;
                 let mut clipped = if unpadded > 0 && raw_bytes.len() > unpadded {
                     let inferred_glob;
@@ -2063,13 +2663,17 @@ impl PjrtCoreClient {
         if !host_data.is_empty() {
             self.hal.write_device_memory(device_id, addr, host_data)?;
         }
-        Ok(PjrtCoreBuffer::new(
+        let buf = PjrtCoreBuffer::new(
             device_id,
             dev.default_memory_id,
             shape,
             addr,
             Arc::clone(&self.hal),
-        ))
+        );
+        if !host_data.is_empty() {
+            buf.cache_inline_small_bytes(host_data);
+        }
+        Ok(buf)
     }
 
     /// Resolves the ordered addressable [`DeviceId`] list for a compiled [`CompiledProgram`]

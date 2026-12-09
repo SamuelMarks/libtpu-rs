@@ -13,15 +13,21 @@
 //!   [`GlobalDecreasingSizeBestFitHeapSimulator`], and [`MiddleEndCostModelEvaluator`].
 
 pub mod dag_fusion;
+pub mod flash_attention_fusion;
 pub mod layout_and_fusion;
 pub mod legalize_and_simplify;
 pub mod memory_space_assignment;
 pub mod prng_fusion;
+pub mod sparsecore_fusion;
 pub mod spmd;
 
 pub use self::dag_fusion::{
     encode_fused_cmp_dir, eval_fused_cmp_f32, fuse_elementwise_dags_in_bundles,
-    simplify_algebraic_basis_and_linalg_bundles,
+    fuse_fp8_converts_and_sliced_diagonal_dots, simplify_algebraic_basis_and_linalg_bundles,
+};
+pub use self::flash_attention_fusion::{
+    FLASH_ATTN_BLOCK_KV, FLASH_ATTN_BLOCK_Q, FlashAttentionFusionReport,
+    FlashAttentionPatternFusionPass, prune_dead_pure_bundles, validate_flash_attention_tiling,
 };
 
 pub use self::layout_and_fusion::{
@@ -36,7 +42,8 @@ pub use self::legalize_and_simplify::{
     BroadcastSimplifierPass, ConstantFoldingPass, ConvolutionLegalizerPass,
     ConvolutionLegalizerReport, DotDecomposerPass, DotDecomposerReport, HloCsePass, HloDcePass,
     LatencyHidingScheduleReport, LatencyHidingSchedulerPass, ReshapeMoverPass,
-    TransposeFoldingPass, TupleSimplifierPass, WhileLoopInvariantCodeMotionPass,
+    SlicedDiagonalDotPass, SlicedDiagonalDotReport, TransposeFoldingPass, TupleSimplifierPass,
+    WhileLoopInvariantCodeMotionPass,
 };
 pub use self::memory_space_assignment::{
     GlobalDecreasingSizeBestFitHeapSimulator, HeapSimulationResult,
@@ -46,6 +53,9 @@ pub use self::memory_space_assignment::{
 pub use self::prng_fusion::{
     PHILOX4X32_M0, PHILOX4X32_M1, PrngAstAnalysis, PrngBitwiseFusionPass, PrngFusionReport,
     THREEFRY_ROT_EVEN, THREEFRY_ROT_ODD,
+};
+pub use self::sparsecore_fusion::{
+    MIN_SPARSECORE_FUSION_TABLE_ROWS, SparseCoreEmbeddingUpdateFusionPass, SparseCoreFusionReport,
 };
 pub use self::spmd::{
     GspmdPartitionReport, GspmdPartitionerPass, SDY_SHARDING_ATTR_KEY, SPMD_HALO_SHIFT_ATTR_KEY,

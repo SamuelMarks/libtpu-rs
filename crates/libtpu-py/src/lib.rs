@@ -1236,6 +1236,11 @@ mod tests {
                         p5_f.call0().and_then(|v| v.extract()).unwrap_or_default();
                     let _ = p5_tup.0;
                 }
+                if let Ok(grad_f) = sdk_mod.getattr("get_graduation_telemetry") {
+                    let grad_arr: [u64; 13] =
+                        grad_f.call0().and_then(|v| v.extract()).unwrap_or_default();
+                    let _ = grad_arr[0];
+                }
                 if let (Ok(build_md), Ok(dec_md)) = (
                     sdk_mod.getattr("build_megascale_error_digest_test_event"),
                     sdk_mod.getattr("decode_megascale_error_digest"),

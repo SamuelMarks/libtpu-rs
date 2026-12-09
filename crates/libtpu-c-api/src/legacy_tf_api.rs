@@ -36,6 +36,7 @@ mod tests {
     fn test_legacy_tf_and_tpu_driver_api_lifecycle() {
         // SAFETY: Testing all legacy TensorFlow TPU and TpuDriver C API entrypoints.
         unsafe {
+            let compiler_lock = crate::TEST_GLOBAL_COMPILER_LOCK.lock();
             TfTpu_Initialize(false, 0, ptr::null());
             let cli_ptrs: [*const c_char; 2] = [c"--tpu_generation=v5e".as_ptr(), ptr::null()];
             TfTpu_Initialize(true, 2, cli_ptrs.as_ptr());
@@ -117,6 +118,7 @@ mod tests {
                 SetGlobalTPUArrayOp_DoWork(1, c"\xff".as_ptr(), ptr::null_mut()),
                 0
             );
+            drop(compiler_lock);
             assert_eq!(
                 InitializeCreateMeshGlobalState(0, ptr::null(), ptr::null_mut()),
                 0
@@ -1687,6 +1689,8 @@ module @jax_0_12_1_pallas {
             assert!((api.tfnpd_device_allocator_allocates_opaque_handle)(alloc));
             assert!((api.tfnpd_device_allocate_raw)(alloc, 64, 0).is_null());
             assert!((api.tfnpd_device_allocate_raw)(alloc, 64, usize::MAX).is_null());
+            assert!((api.tfnpd_device_allocate_raw)(alloc, usize::MAX, 64).is_null());
+            assert!((api.tfnpd_device_allocate_raw)(alloc, 1_usize << 63, 64).is_null());
             let mem_raw = (api.tfnpd_device_allocate_raw)(alloc, 64, 256);
             assert!(!mem_raw.is_null());
             (api.tfnpd_device_deallocate_raw)(alloc, mem_raw);

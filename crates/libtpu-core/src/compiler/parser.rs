@@ -497,7 +497,7 @@ pub fn classify_ast_operation(
     match (dialect, clean_mnemonic) {
         (DialectKind::Func | DialectKind::Sdy, "return")
         | (DialectKind::Scf, "yield" | "condition") => return AstOpKind::Return,
-        (DialectKind::Func, "call") => {
+        (DialectKind::Func | DialectKind::StableHlo, "call") => {
             let callee = attrs
                 .get("callee")
                 .and_then(MlirAttribute::as_str)
@@ -1722,7 +1722,7 @@ impl<'a> MlirModuleParser<'a> {
         }
         // Check dialect-qualified operation (`func.return`, `"stablehlo.all_reduce"`, etc.) or `return`
         if let Some(HloToken::Ident(id) | HloToken::StringLiteral(id)) = self.cursor.peek_token()
-            && (id.contains('.') || id == "return")
+            && (id.contains('.') || matches!(id.as_str(), "return" | "call"))
         {
             return true;
         }

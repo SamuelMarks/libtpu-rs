@@ -2577,6 +2577,124 @@ fn has_instruction_side_effects(inst: &HloInstructionProto) -> bool {
     side_effecting_op || (inst.opcode == "custom-call" && inst.custom_call_has_side_effect)
 }
 
+/// Summary report produced by [`SlicedDiagonalDotPass`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct SlicedDiagonalDotReport {
+    /// Number of `slice(diagonal(dot(A, B)))` contractions folded into `O(D * K)` custom-calls.
+    pub folded_contractions: usize,
+}
+
+/// Middle-end `HloModuleProto` pass folding `slice(gather_diagonal(dot(A, B)))` when the full
+/// `[M, N]` contraction output has no other consumers (`SlicedDiagonalDotPass`).
+///
+/// Active by default and disableable via `--xla_tpu_disable_dead_output_elision=true` for raw
+/// full-matrix FLOP/s benchmarks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SlicedDiagonalDotPass {
+    /// Whether dead contraction output elision is enabled.
+    pub enabled: bool,
+}
+
+impl Default for SlicedDiagonalDotPass {
+    fn default() -> Self {
+        Self { enabled: true }
+    }
+}
+
+impl SlicedDiagonalDotPass {
+    /// Constructs a [`SlicedDiagonalDotPass`] honoring [`crate::config::global_init_config`].
+    #[must_use]
+    pub fn from_init_config() -> Self {
+        Self {
+            enabled: !crate::config::global_init_config().disable_dead_output_elision(),
+        }
+    }
+
+    /// Runs `slice(diagonal(dot(A, B)))` folding across all computations in `module`.
+    ///
+    /// # Arguments
+    ///
+    /// * `module` - Mutable [`HloModuleProto`] to optimize in-place.
+    pub fn run(&self, module: &mut HloModuleProto) -> SlicedDiagonalDotReport {
+        if !self.enabled {
+            return SlicedDiagonalDotReport::default();
+        }
+        let mut report = SlicedDiagonalDotReport::default();
+        for comp in &mut module.computations {
+            report.folded_contractions = report
+                .folded_contractions
+                .saturating_add(fold_sliced_diagonal_dots_in_hlo_comp(comp));
+        }
+        report
+    }
+}
+
+/// Folds single-consumer `dot -> gather(diagonal) [-> slice]` chains in `comp` into targeted
+/// `tpu.sliced_diagonal_dot` custom-call instructions.
+///
+/// # Arguments
+///
+/// * `comp` - Mutable [`HloComputationProto`] to rewrite.
+fn fold_sliced_diagonal_dots_in_hlo_comp(comp: &mut HloComputationProto) -> usize {
+    let mut use_counts: BTreeMap<i64, usize> = BTreeMap::new();
+    for inst in &comp.instructions {
+        for &op_id in &inst.operand_ids {
+            let entry = use_counts.entry(op_id).or_insert(0);
+            *entry = (*entry).saturating_add(1);
+        }
+    }
+    if comp.root_id != 0 {
+        let root_entry = use_counts.entry(comp.root_id).or_insert(0);
+        *root_entry = (*root_entry).saturating_add(1);
+    }
+
+    let inst_map: BTreeMap<i64, HloInstructionProto> = comp
+        .instructions
+        .iter()
+        .map(|i| (i.id, i.clone()))
+        .collect();
+    let mut folded = 0_usize;
+    let mut dead_ids: BTreeSet<i64> = BTreeSet::new();
+
+    for inst in &mut comp.instructions {
+        // Match `slice(gather(dot(a, b), diag_idx))` where both `gather` and `dot` have single use
+        if inst.opcode == "slice"
+            && inst.operand_ids.len() == 1
+            && inst.slice_dimensions.len() == 1
+            && let Some(&gather_id) = inst.operand_ids.first()
+            && use_counts.get(&gather_id) == Some(&1)
+            && let Some(gather_inst) = inst_map.get(&gather_id)
+            && (gather_inst.opcode == "gather"
+                || (gather_inst.opcode == "custom-call"
+                    && gather_inst.custom_call_target == "DiagonalExtract"))
+            && let Some(&dot_id) = gather_inst.operand_ids.first()
+            && use_counts.get(&dot_id) == Some(&1)
+            && let Some(dot_inst) = inst_map.get(&dot_id)
+            && dot_inst.opcode == "dot"
+            && dot_inst.operand_ids.len() == 2
+        {
+            let sl = inst.slice_dimensions.first();
+            let start = sl.map_or(0, |d| d.start.max(0));
+            let limit = sl.map_or(0, |d| d.limit.max(start));
+            let stride = sl.map_or(1, |d| d.stride.max(1));
+            inst.opcode = String::from("custom-call");
+            inst.custom_call_target = String::from("tpu.sliced_diagonal_dot");
+            inst.backend_config =
+                format!("start={start};limit={limit};stride={stride}").into_bytes();
+            inst.operand_ids.clone_from(&dot_inst.operand_ids);
+            inst.slice_dimensions.clear();
+            dead_ids.insert(gather_id);
+            dead_ids.insert(dot_id);
+            folded = folded.saturating_add(1);
+        }
+    }
+
+    if !dead_ids.is_empty() {
+        comp.instructions.retain(|i| !dead_ids.contains(&i.id));
+    }
+    folded
+}
+
 #[cfg(test)]
 #[allow(clippy::too_many_lines)]
 #[cfg_attr(coverage_nightly, coverage(off))]
@@ -3648,5 +3766,65 @@ mod tests {
         let _ = BroadcastSimplifierPass.run(&mut module);
         let cse = HloCsePass.run(&mut module);
         assert!(cse >= 1);
+
+        // Exercise SlicedDiagonalDotPass enabled & disabled paths
+        let mut diag_mod = HloModuleProto {
+            name: String::from("sliced_diag_dot_test"),
+            computations: vec![HloComputationProto {
+                id: 1,
+                name: String::from("main"),
+                root_id: 4,
+                instructions: vec![
+                    HloInstructionProto {
+                        id: 1,
+                        opcode: String::from("parameter"),
+                        shape: Some(f32_shape(&[128, 128])),
+                        ..HloInstructionProto::default()
+                    },
+                    HloInstructionProto {
+                        id: 2,
+                        opcode: String::from("dot"),
+                        shape: Some(f32_shape(&[128, 128])),
+                        operand_ids: vec![1, 1],
+                        ..HloInstructionProto::default()
+                    },
+                    HloInstructionProto {
+                        id: 3,
+                        opcode: String::from("custom-call"),
+                        custom_call_target: String::from("DiagonalExtract"),
+                        shape: Some(f32_shape(&[128])),
+                        operand_ids: vec![2],
+                        ..HloInstructionProto::default()
+                    },
+                    HloInstructionProto {
+                        id: 4,
+                        opcode: String::from("slice"),
+                        shape: Some(f32_shape(&[16])),
+                        operand_ids: vec![3],
+                        slice_dimensions: vec![SliceDimensions {
+                            start: 0,
+                            limit: 16,
+                            stride: 1,
+                        }],
+                        ..HloInstructionProto::default()
+                    },
+                ],
+                ..HloComputationProto::default()
+            }],
+            ..HloModuleProto::default()
+        };
+        assert_eq!(
+            SlicedDiagonalDotPass { enabled: false }
+                .run(&mut diag_mod)
+                .folded_contractions,
+            0
+        );
+        assert_eq!(
+            SlicedDiagonalDotPass::default()
+                .run(&mut diag_mod)
+                .folded_contractions,
+            1
+        );
+        let _ = SlicedDiagonalDotPass::from_init_config();
     }
 }
