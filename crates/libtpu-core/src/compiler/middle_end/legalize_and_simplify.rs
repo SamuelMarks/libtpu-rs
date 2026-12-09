@@ -2659,9 +2659,8 @@ fn fold_sliced_diagonal_dots_in_hlo_comp(comp: &mut HloComputationProto) -> usiz
     for inst in &mut comp.instructions {
         // Match `slice(gather(dot(a, b), diag_idx))` where both `gather` and `dot` have single use
         if inst.opcode == "slice"
-            && inst.operand_ids.len() == 1
             && inst.slice_dimensions.len() == 1
-            && let Some(&gather_id) = inst.operand_ids.first()
+            && let [gather_id] = *inst.operand_ids.as_slice()
             && use_counts.get(&gather_id) == Some(&1)
             && let Some(gather_inst) = inst_map.get(&gather_id)
             && (gather_inst.opcode == "gather"
@@ -3825,6 +3824,270 @@ mod tests {
                 .folded_contractions,
             1
         );
+        // Second run on already-folded computation hits `!dead_ids.is_empty()` false branch (`2692:8 F`)
+        assert_eq!(
+            SlicedDiagonalDotPass::default()
+                .run(&mut diag_mod)
+                .folded_contractions,
+            0
+        );
         let _ = SlicedDiagonalDotPass::from_init_config();
+
+        // Exercise every rejection guard in `fold_sliced_diagonal_dots_in_hlo_comp` plus `DiagonalExtract` custom-call
+        let mut guard_comp = HloComputationProto {
+            name: String::from("main"),
+            root_id: 0, // `2646:8 F`
+            instructions: vec![
+                HloInstructionProto {
+                    id: 1,
+                    opcode: String::from("parameter"),
+                    ..HloInstructionProto::default()
+                },
+                HloInstructionProto {
+                    id: 2,
+                    opcode: String::from("dot"),
+                    operand_ids: vec![1], // `dot_inst.operand_ids.len() != 2` (`2674:16 F`)
+                    ..HloInstructionProto::default()
+                },
+                HloInstructionProto {
+                    id: 3,
+                    opcode: String::from("gather"),
+                    operand_ids: vec![2],
+                    ..HloInstructionProto::default()
+                },
+                HloInstructionProto {
+                    id: 4,
+                    opcode: String::from("slice"),
+                    operand_ids: vec![3],
+                    slice_dimensions: vec![SliceDimensions {
+                        start: 0,
+                        limit: 4,
+                        stride: 1,
+                    }],
+                    ..HloInstructionProto::default()
+                },
+                HloInstructionProto {
+                    id: 5,
+                    opcode: String::from("slice"),
+                    operand_ids: vec![1, 2], // `operand_ids.len() != 1` (`2662:16 F`)
+                    ..HloInstructionProto::default()
+                },
+                HloInstructionProto {
+                    id: 6,
+                    opcode: String::from("slice"),
+                    operand_ids: vec![1],
+                    slice_dimensions: Vec::new(), // `slice_dimensions.len() != 1` (`2663:16 F`)
+                    ..HloInstructionProto::default()
+                },
+                HloInstructionProto {
+                    id: 7,
+                    opcode: String::from("slice"),
+                    operand_ids: vec![999], // `use_counts.get(&999) == Some(&1)` (`2666:20 F` missing inst_map)
+                    slice_dimensions: vec![SliceDimensions {
+                        start: 0,
+                        limit: 2,
+                        stride: 1,
+                    }],
+                    ..HloInstructionProto::default()
+                },
+                HloInstructionProto {
+                    id: 8,
+                    opcode: String::from("slice"),
+                    operand_ids: vec![1], // `use_counts` for id=1 is > 1 (`2665:16 F`)
+                    slice_dimensions: vec![SliceDimensions {
+                        start: 0,
+                        limit: 2,
+                        stride: 1,
+                    }],
+                    ..HloInstructionProto::default()
+                },
+                HloInstructionProto {
+                    id: 9,
+                    opcode: String::from("custom-call"),
+                    custom_call_target: String::from("NotDiag"), // `2669:24 F`
+                    operand_ids: vec![1],
+                    ..HloInstructionProto::default()
+                },
+                HloInstructionProto {
+                    id: 10,
+                    opcode: String::from("slice"),
+                    operand_ids: vec![9],
+                    slice_dimensions: vec![SliceDimensions {
+                        start: 0,
+                        limit: 2,
+                        stride: 1,
+                    }],
+                    ..HloInstructionProto::default()
+                },
+                HloInstructionProto {
+                    id: 11,
+                    opcode: String::from("gather"),
+                    operand_ids: Vec::new(), // `2670:20 F`
+                    ..HloInstructionProto::default()
+                },
+                HloInstructionProto {
+                    id: 12,
+                    opcode: String::from("slice"),
+                    operand_ids: vec![11],
+                    slice_dimensions: vec![SliceDimensions {
+                        start: 0,
+                        limit: 2,
+                        stride: 1,
+                    }],
+                    ..HloInstructionProto::default()
+                },
+                HloInstructionProto {
+                    id: 13,
+                    opcode: String::from("gather"),
+                    operand_ids: vec![1], // `dot_id = 1` has `use_counts > 1` (`2671:16 F`)
+                    ..HloInstructionProto::default()
+                },
+                HloInstructionProto {
+                    id: 14,
+                    opcode: String::from("slice"),
+                    operand_ids: vec![13],
+                    slice_dimensions: vec![SliceDimensions {
+                        start: 0,
+                        limit: 2,
+                        stride: 1,
+                    }],
+                    ..HloInstructionProto::default()
+                },
+                HloInstructionProto {
+                    id: 15,
+                    opcode: String::from("gather"),
+                    operand_ids: vec![888], // missing in `inst_map` (`2672:20 F`)
+                    ..HloInstructionProto::default()
+                },
+                HloInstructionProto {
+                    id: 16,
+                    opcode: String::from("slice"),
+                    operand_ids: vec![15],
+                    slice_dimensions: vec![SliceDimensions {
+                        start: 0,
+                        limit: 2,
+                        stride: 1,
+                    }],
+                    ..HloInstructionProto::default()
+                },
+                HloInstructionProto {
+                    id: 17,
+                    opcode: String::from("negate"), // `dot_inst.opcode != "dot"` (`2673:16 F`)
+                    operand_ids: vec![1],
+                    ..HloInstructionProto::default()
+                },
+                HloInstructionProto {
+                    id: 18,
+                    opcode: String::from("gather"),
+                    operand_ids: vec![17],
+                    ..HloInstructionProto::default()
+                },
+                HloInstructionProto {
+                    id: 19,
+                    opcode: String::from("slice"),
+                    operand_ids: vec![18],
+                    slice_dimensions: vec![SliceDimensions {
+                        start: 0,
+                        limit: 2,
+                        stride: 1,
+                    }],
+                    ..HloInstructionProto::default()
+                },
+                HloInstructionProto {
+                    id: 20,
+                    opcode: String::from("dot"),
+                    operand_ids: vec![1, 1],
+                    ..HloInstructionProto::default()
+                },
+                HloInstructionProto {
+                    id: 21,
+                    opcode: String::from("gather"), // direct `opcode == "gather"` (`2667:17 T`)
+                    operand_ids: vec![20],
+                    ..HloInstructionProto::default()
+                },
+                HloInstructionProto {
+                    id: 22,
+                    opcode: String::from("slice"),
+                    operand_ids: vec![21],
+                    slice_dimensions: vec![SliceDimensions {
+                        start: 0,
+                        limit: 2,
+                        stride: 1,
+                    }],
+                    ..HloInstructionProto::default()
+                },
+            ],
+            ..HloComputationProto::default()
+        };
+        assert_eq!(fold_sliced_diagonal_dots_in_hlo_comp(&mut guard_comp), 1);
+        let mut empty_slice_ops = HloComputationProto {
+            name: String::from("empty_slice"),
+            root_id: 0,
+            instructions: vec![HloInstructionProto {
+                id: 1,
+                opcode: String::from("slice"),
+                operand_ids: Vec::new(),
+                slice_dimensions: vec![SliceDimensions {
+                    start: 0,
+                    limit: 1,
+                    stride: 1,
+                }],
+                ..HloInstructionProto::default()
+            }],
+            ..HloComputationProto::default()
+        };
+        // Note: `let [gather_id]` rejects empty/multi-operand slice, non-gather/non-custom-call, and unary dot cleanly
+        assert_eq!(
+            fold_sliced_diagonal_dots_in_hlo_comp(&mut empty_slice_ops),
+            0
+        );
+        let mut extra_guards = HloComputationProto {
+            name: String::from("extra_guards"),
+            root_id: 6,
+            instructions: vec![
+                HloInstructionProto {
+                    id: 1,
+                    opcode: String::from("negate"),
+                    operand_ids: vec![0],
+                    ..HloInstructionProto::default()
+                },
+                HloInstructionProto {
+                    id: 2,
+                    opcode: String::from("slice"),
+                    operand_ids: vec![1],
+                    slice_dimensions: vec![SliceDimensions {
+                        start: 0,
+                        limit: 1,
+                        stride: 1,
+                    }],
+                    ..HloInstructionProto::default()
+                },
+                HloInstructionProto {
+                    id: 3,
+                    opcode: String::from("dot"),
+                    operand_ids: vec![0], // `dot_inst.operand_ids.len() != 2`
+                    ..HloInstructionProto::default()
+                },
+                HloInstructionProto {
+                    id: 4,
+                    opcode: String::from("gather"),
+                    operand_ids: vec![3],
+                    ..HloInstructionProto::default()
+                },
+                HloInstructionProto {
+                    id: 6,
+                    opcode: String::from("slice"),
+                    operand_ids: vec![4],
+                    slice_dimensions: vec![SliceDimensions {
+                        start: 0,
+                        limit: 1,
+                        stride: 1,
+                    }],
+                    ..HloInstructionProto::default()
+                },
+            ],
+            ..HloComputationProto::default()
+        };
+        assert_eq!(fold_sliced_diagonal_dots_in_hlo_comp(&mut extra_guards), 0);
     }
 }

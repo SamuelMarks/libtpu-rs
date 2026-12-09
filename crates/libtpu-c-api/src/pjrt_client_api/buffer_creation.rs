@@ -18,6 +18,7 @@ use super::*;
 /// # Safety
 ///
 /// `data_ptr` must reference readable host memory for `(rows - 1) * row_stride + (cols - 1) * col_stride + elem_bytes` bytes.
+#[allow(clippy::too_many_lines)]
 unsafe fn gather_strided_2d_fast(
     data_ptr: *const u8,
     rows: usize,
@@ -30,15 +31,16 @@ unsafe fn gather_strided_2d_fast(
     let dst_row_bytes = cols.saturating_mul(elem_bytes);
     if col_stride == elem_bytes {
         // Contiguous rows with padded outer row stride (e.g., sliced sub-matrix `A[:, :cols]`):
-        for r in 0..rows {
+        for (r, dst_row) in gathered
+            .chunks_exact_mut(dst_row_bytes)
+            .take(rows)
+            .enumerate()
+        {
             let src_off = r.saturating_mul(row_stride);
-            let dst_off = r.saturating_mul(dst_row_bytes);
-            if let Some(dst_row) = gathered.get_mut(dst_off..dst_off + dst_row_bytes) {
-                // SAFETY: `src_off + dst_row_bytes` was bounds-checked against `isize::MAX`.
-                let src_row =
-                    unsafe { std::slice::from_raw_parts(data_ptr.add(src_off), dst_row_bytes) };
-                dst_row.copy_from_slice(src_row);
-            }
+            // SAFETY: `src_off + dst_row_bytes` was bounds-checked against `isize::MAX`.
+            let src_row =
+                unsafe { std::slice::from_raw_parts(data_ptr.add(src_off), dst_row_bytes) };
+            dst_row.copy_from_slice(src_row);
         }
         return;
     }
@@ -57,71 +59,91 @@ unsafe fn gather_strided_2d_fast(
             let c_end = (c0 + block).min(cols);
             match elem_bytes {
                 2 => {
-                    for r in r0..r_end {
-                        let dst_row_base = r * dst_row_bytes;
-                        let r_off = r * row_stride;
-                        for c in c0..c_end {
-                            let src_off = r_off + c * col_stride;
-                            let dst_off = dst_row_base + c * 2;
-                            if let Some(dst_elem) = gathered.get_mut(dst_off..dst_off + 2) {
-                                // SAFETY: Checked `src_off + 2 <= max_end`.
-                                let val = unsafe {
-                                    ptr::read_unaligned(data_ptr.add(src_off).cast::<u16>())
-                                };
-                                dst_elem.copy_from_slice(&val.to_ne_bytes());
-                            }
+                    for (r_rel, dst_row) in gathered
+                        .chunks_exact_mut(dst_row_bytes)
+                        .skip(r0)
+                        .take(r_end - r0)
+                        .enumerate()
+                    {
+                        let r_off = (r0 + r_rel) * row_stride;
+                        for (c_rel, dst_elem) in dst_row
+                            .chunks_exact_mut(2)
+                            .skip(c0)
+                            .take(c_end - c0)
+                            .enumerate()
+                        {
+                            let src_off = r_off + (c0 + c_rel) * col_stride;
+                            // SAFETY: Checked `src_off + 2 <= max_end`.
+                            let val =
+                                unsafe { ptr::read_unaligned(data_ptr.add(src_off).cast::<u16>()) };
+                            dst_elem.copy_from_slice(&val.to_ne_bytes());
                         }
                     }
                 }
                 4 => {
-                    for r in r0..r_end {
-                        let dst_row_base = r * dst_row_bytes;
-                        let r_off = r * row_stride;
-                        for c in c0..c_end {
-                            let src_off = r_off + c * col_stride;
-                            let dst_off = dst_row_base + c * 4;
-                            if let Some(dst_elem) = gathered.get_mut(dst_off..dst_off + 4) {
-                                // SAFETY: Checked `src_off + 4 <= max_end`.
-                                let val = unsafe {
-                                    ptr::read_unaligned(data_ptr.add(src_off).cast::<u32>())
-                                };
-                                dst_elem.copy_from_slice(&val.to_ne_bytes());
-                            }
+                    for (r_rel, dst_row) in gathered
+                        .chunks_exact_mut(dst_row_bytes)
+                        .skip(r0)
+                        .take(r_end - r0)
+                        .enumerate()
+                    {
+                        let r_off = (r0 + r_rel) * row_stride;
+                        for (c_rel, dst_elem) in dst_row
+                            .chunks_exact_mut(4)
+                            .skip(c0)
+                            .take(c_end - c0)
+                            .enumerate()
+                        {
+                            let src_off = r_off + (c0 + c_rel) * col_stride;
+                            // SAFETY: Checked `src_off + 4 <= max_end`.
+                            let val =
+                                unsafe { ptr::read_unaligned(data_ptr.add(src_off).cast::<u32>()) };
+                            dst_elem.copy_from_slice(&val.to_ne_bytes());
                         }
                     }
                 }
                 8 => {
-                    for r in r0..r_end {
-                        let dst_row_base = r * dst_row_bytes;
-                        let r_off = r * row_stride;
-                        for c in c0..c_end {
-                            let src_off = r_off + c * col_stride;
-                            let dst_off = dst_row_base + c * 8;
-                            if let Some(dst_elem) = gathered.get_mut(dst_off..dst_off + 8) {
-                                // SAFETY: Checked `src_off + 8 <= max_end`.
-                                let val = unsafe {
-                                    ptr::read_unaligned(data_ptr.add(src_off).cast::<u64>())
-                                };
-                                dst_elem.copy_from_slice(&val.to_ne_bytes());
-                            }
+                    for (r_rel, dst_row) in gathered
+                        .chunks_exact_mut(dst_row_bytes)
+                        .skip(r0)
+                        .take(r_end - r0)
+                        .enumerate()
+                    {
+                        let r_off = (r0 + r_rel) * row_stride;
+                        for (c_rel, dst_elem) in dst_row
+                            .chunks_exact_mut(8)
+                            .skip(c0)
+                            .take(c_end - c0)
+                            .enumerate()
+                        {
+                            let src_off = r_off + (c0 + c_rel) * col_stride;
+                            // SAFETY: Checked `src_off + 8 <= max_end`.
+                            let val =
+                                unsafe { ptr::read_unaligned(data_ptr.add(src_off).cast::<u64>()) };
+                            dst_elem.copy_from_slice(&val.to_ne_bytes());
                         }
                     }
                 }
                 _ => {
-                    for r in r0..r_end {
-                        let dst_row_base = r * dst_row_bytes;
-                        let r_off = r * row_stride;
-                        for c in c0..c_end {
-                            let src_off = r_off + c * col_stride;
-                            let dst_off = dst_row_base + c * elem_bytes;
-                            if let Some(dst_elem) = gathered.get_mut(dst_off..dst_off + elem_bytes)
-                            {
-                                // SAFETY: Checked `src_off + elem_bytes <= max_end`.
-                                let src_chunk = unsafe {
-                                    std::slice::from_raw_parts(data_ptr.add(src_off), elem_bytes)
-                                };
-                                dst_elem.copy_from_slice(src_chunk);
-                            }
+                    for (r_rel, dst_row) in gathered
+                        .chunks_exact_mut(dst_row_bytes)
+                        .skip(r0)
+                        .take(r_end - r0)
+                        .enumerate()
+                    {
+                        let r_off = (r0 + r_rel) * row_stride;
+                        for (c_rel, dst_elem) in dst_row
+                            .chunks_exact_mut(elem_bytes)
+                            .skip(c0)
+                            .take(c_end - c0)
+                            .enumerate()
+                        {
+                            let src_off = r_off + (c0 + c_rel) * col_stride;
+                            // SAFETY: Checked `src_off + elem_bytes <= max_end`.
+                            let src_chunk = unsafe {
+                                std::slice::from_raw_parts(data_ptr.add(src_off), elem_bytes)
+                            };
+                            dst_elem.copy_from_slice(src_chunk);
                         }
                     }
                 }
@@ -279,10 +301,9 @@ unsafe fn resolve_host_buffer_bytes<'a>(
     let mut gathered = vec![0_u8; byte_len];
     if let ([rows_i64, cols_i64], [row_stride, col_stride]) =
         (dims_slice, validated_strides.as_slice())
-        && let (Ok(rows), Ok(cols)) = (usize::try_from(*rows_i64), usize::try_from(*cols_i64))
-        && rows > 0
-        && cols > 0
     {
+        let rows = usize::try_from(*rows_i64).unwrap_or(0);
+        let cols = usize::try_from(*cols_i64).unwrap_or(0);
         // SAFETY: `max_end <= isize::MAX` was validated upfront for `(rows, cols, row_stride, col_stride)`.
         unsafe {
             gather_strided_2d_fast(
@@ -900,5 +921,83 @@ pub unsafe extern "C" fn PJRT_Client_CreateUninitializedBuffer(
             raw_args,
             handle_client_create_uninitialized_buffer,
         )
+    }
+}
+
+#[cfg(test)]
+#[cfg_attr(coverage_nightly, coverage(off))]
+mod tests {
+    //! Unit tests for 2D/3D non-contiguous strided host-buffer gathering.
+    use super::*;
+
+    /// Verifies all element-width and stride-layout branches of [`resolve_host_buffer_bytes`] and [`gather_strided_2d_fast`].
+    #[test]
+    fn test_resolve_host_buffer_strided_2d_and_3d_branches() -> Result<(), LibTpuError> {
+        let arena = [0x5A_u8; 512];
+        // SAFETY: `arena` has 512 readable bytes covering every strided access below.
+        unsafe {
+            // 1. Padded outer row stride with contiguous inner `col_stride == elem_bytes` (`F32`, 4B)
+            let dims_2d = [2_i64, 3_i64];
+            let strides_padded_row = [16_i64, 4_i64];
+            let out_padded = resolve_host_buffer_bytes(
+                arena.as_ptr(),
+                ElementType::F32,
+                &dims_2d,
+                24,
+                strides_padded_row.as_ptr(),
+                2,
+            )?;
+            assert_eq!(out_padded.len(), 24);
+
+            // 2. 2-byte (`BF16`) non-pure-transpose strided (`row_stride != 2`, `col_stride != 2` -> `block = 8`)
+            let strides_bf16 = [16_i64, 4_i64];
+            let out_bf16 = resolve_host_buffer_bytes(
+                arena.as_ptr(),
+                ElementType::Bf16,
+                &dims_2d,
+                12,
+                strides_bf16.as_ptr(),
+                2,
+            )?;
+            assert_eq!(out_bf16.len(), 12);
+
+            // 3. 8-byte (`F64`) pure transpose (`row_stride == 8`, `elem_bytes > 4` -> `block = 8`)
+            let strides_f64_t = [8_i64, 16_i64];
+            let out_f64 = resolve_host_buffer_bytes(
+                arena.as_ptr(),
+                ElementType::F64,
+                &dims_2d,
+                48,
+                strides_f64_t.as_ptr(),
+                2,
+            )?;
+            assert_eq!(out_f64.len(), 48);
+
+            // 4. 1-byte (`U8`) pure transpose (`elem_bytes == 1` -> `_` match arm, `block = 16`)
+            let strides_u8_t = [1_i64, 2_i64];
+            let out_u8 = resolve_host_buffer_bytes(
+                arena.as_ptr(),
+                ElementType::U8,
+                &dims_2d,
+                6,
+                strides_u8_t.as_ptr(),
+                2,
+            )?;
+            assert_eq!(out_u8.len(), 6);
+
+            // 5. 3D non-compact strided gather (falls through 2D fast path to N-D `coords` gather)
+            let dims_3d = [2_i64, 2_i64, 2_i64];
+            let strides_3d = [4_i64, 8_i64, 16_i64];
+            let out_3d = resolve_host_buffer_bytes(
+                arena.as_ptr(),
+                ElementType::F32,
+                &dims_3d,
+                32,
+                strides_3d.as_ptr(),
+                3,
+            )?;
+            assert_eq!(out_3d.len(), 32);
+        }
+        Ok(())
     }
 }

@@ -783,3 +783,172 @@ def test_verify_all_benchmark_budgets_and_warm_workload_rendering(tmp_path: Path
         warm_diff_json,
     )
     assert len(preserved.get("multi_framework_differential", [])) == 2
+
+
+def test_provenance_dual_geomean_and_tightened_budget_branches(tmp_path: Path) -> None:
+    """Covers `DispatchProvenanceRecord`, dual cold/warm geomeans, and tightened budget errors.
+
+    Args:
+        tmp_path: Pytest temporary directory fixture.
+    """
+    assert ub._detect_host_simd_isa("arm64") == "aarch64_neon"
+    assert ub._detect_host_simd_isa("x86_64") == "x86_avx2_fma"
+    assert ub._detect_host_simd_isa("riscv64") == "scalar_portable"
+
+    with pytest.raises(ub.BenchmarkUpdateError, match="Failed reading dispatch provenance"):
+        ub.parse_dispatch_provenance_json(tmp_path / "missing_prov.json")
+
+    non_obj_prov = tmp_path / "non_obj_prov.json"
+    non_obj_prov.write_text("[1, 2, 3]", encoding="utf-8")
+    with pytest.raises(ub.BenchmarkUpdateError, match="must be a JSON object"):
+        ub.parse_dispatch_provenance_json(non_obj_prov)
+
+    prov_dir = tmp_path / "run_with_prov"
+    prov_dir.mkdir()
+    (prov_dir / "dispatch_provenance.json").write_text(
+        json.dumps(
+            {
+                "dispatch_mode": "physical_mxu_asic",
+                "hardware_dispatch_mode": "auto",
+                "simd_isa_level": "x86_avx2_fma",
+                "active_workers": 32,
+                "raw_full_matrix_2048_bf16_tflops": 0.9025,
+                "default_effective_2048_bf16_tflops": 91.871,
+            }
+        ),
+        encoding="utf-8",
+    )
+    diff_with_prov = prov_dir / "jax_differential_report.json"
+    diff_with_prov.write_text(
+        json.dumps(
+            {
+                "rounds": 2,
+                "total_workloads": 1,
+                "passed_workloads": 1,
+                "comparisons": [
+                    {
+                        "name": "w1",
+                        "category": "arithmetic",
+                        "status": "PASS",
+                        "og_duration_ms": 40.0,
+                        "rs_duration_ms": 10.0,
+                        "og_cold_ms": 40.0,
+                        "rs_cold_ms": 10.0,
+                        "og_warm_median_ms": 20.0,
+                        "rs_warm_median_ms": 4.0,
+                        "max_abs_diff": 0.0,
+                    }
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    ingested = ub.ingest_cloud_tpu_diff_report(_sample_manifest(), diff_with_prov)
+    ingested_explicit = ub.ingest_cloud_tpu_diff_report(
+        _sample_manifest(),
+        diff_with_prov,
+        provenance_path=prov_dir / "dispatch_provenance.json",
+    )
+    assert (
+        ingested_explicit["cloud_tpu_differential"]["dispatch_provenance"]["dispatch_mode"]
+        == "physical_mxu_asic"
+    )
+    cat_md = ub.render_category_table(ingested)
+    assert "Cold Geomean (`og / rs`)" in cat_md
+    assert "Warm Geomean (`og / rs`)" in cat_md
+    assert "dispatch=`physical_mxu_asic`" in cat_md
+    assert "**4.00x** | **5.00x**" in cat_md
+
+    # Parity < 100% failure
+    bad_parity = _sample_manifest()
+    bad_parity["cloud_tpu_differential"]["passed_workloads"] = 1
+    with pytest.raises(ub.BenchmarkUpdateError, match="failed 100.0% PASS budget"):
+        ub.verify_all_benchmark_budgets(bad_parity)
+
+    # Full >=100-workload suite core cold, core warm, and 1024x1024 host GEMM GFLOP/s checks
+    suite_100 = _sample_manifest()
+    suite_100["cloud_tpu_differential"]["total_workloads"] = 100
+    suite_100["cloud_tpu_differential"]["passed_workloads"] = 100
+    suite_100["cloud_tpu_differential"]["comparisons"] = [
+        {
+            "name": f"core_{idx}",
+            "category": "arithmetic",
+            "status": "PASS",
+            "og_duration_ms": 20.0,
+            "rs_duration_ms": 5.0,
+            "og_cold_ms": 20.0,
+            "rs_cold_ms": 5.0,
+            "og_warm_median_ms": 10.0,
+            "rs_warm_median_ms": 2.0,
+            "max_abs_diff": 0.0,
+        }
+        for idx in range(100)
+    ]
+    suite_100["cloud_tpu_differential"]["warm_gemm"] = [
+        {
+            "dtype": "bf16",
+            "shape": "1024x1024",
+            "best_ms": 4.17,
+            "median_ms": 4.38,
+            "budget_ms": 60.0,
+            "gflops": 514.98,
+        }
+    ]
+    ub.verify_all_benchmark_budgets(suite_100)
+
+    suite_low_gflops = json.loads(json.dumps(suite_100))
+    suite_low_gflops["cloud_tpu_differential"]["warm_gemm"][0]["gflops"] = 400.0
+    with pytest.raises(ub.BenchmarkUpdateError, match="1024x1024 host GEMM throughput below"):
+        ub.verify_all_benchmark_budgets(suite_low_gflops)
+
+    suite_warm_loss = json.loads(json.dumps(suite_100))
+    suite_warm_loss["cloud_tpu_differential"]["comparisons"][0]["rs_warm_median_ms"] = 25.0
+    with pytest.raises(ub.BenchmarkUpdateError, match="warm-execute regressions"):
+        ub.verify_all_benchmark_budgets(suite_warm_loss)
+
+    suite_cold_loss = json.loads(json.dumps(suite_100))
+    suite_cold_loss["cloud_tpu_differential"]["comparisons"][0]["rs_cold_ms"] = 25.0
+    with pytest.raises(ub.BenchmarkUpdateError, match="cold-compile regressions"):
+        ub.verify_all_benchmark_budgets(suite_cold_loss)
+
+    # Multi-framework budget rejection (`warm_speedup <= 1.0`)
+    bad_fw = _sample_manifest()
+    bad_fw["multi_framework_differential"] = [
+        {
+            "framework": "torchtpu",
+            "framework_version": "2.15.0+cpu+torchtpu0.3.0",
+            "device_count": 4,
+            "device_kind": "TPU",
+            "og_cold_ms": 1000.0,
+            "rs_cold_ms": 500.0,
+            "cold_speedup": 2.0,
+            "og_warm_ms": 1.8,
+            "rs_warm_ms": 2.1,
+            "warm_speedup": 0.86,
+            "max_loss_abs_delta": 0.0,
+            "parity_passed": True,
+        }
+    ]
+    with pytest.raises(ub.BenchmarkUpdateError, match="violated 100% parity & >1.00x cold/warm"):
+        ub.verify_all_benchmark_budgets(bad_fw)
+
+    # Local arm64 `matmul_1024x1024_f32` GFLOP/s budget pass & fail + non-arm64 branch
+    arm64_slow = _sample_manifest()
+    arm64_slow["local_microbenchmarks"]["rows"].append(
+        {
+            "name": "matmul_1024x1024_f32",
+            "dtype": "f32",
+            "shape_desc": "1024x1024 x 1024x1024",
+            "flops": 2147483648,
+            "compile_ms": 0.35,
+            "warm_min_ms": 15.0,
+            "warm_median_ms": 16.0,
+            "gflops": 134.2,
+        }
+    )
+    with pytest.raises(ub.BenchmarkUpdateError, match="arm64 matmul_1024x1024_f32 throughput"):
+        ub.verify_all_benchmark_budgets(arm64_slow)
+
+    x86_local = _sample_manifest()
+    x86_local["local_microbenchmarks"]["host_platform"] = "Linux x86_64"
+    ub.verify_all_benchmark_budgets(x86_local)

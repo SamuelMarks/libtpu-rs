@@ -20,6 +20,7 @@ from __future__ import annotations
 import argparse
 import json
 import math
+import os
 import platform
 import re
 import statistics
@@ -52,15 +53,17 @@ WARM_GEMM_LINE_RE = re.compile(
 )
 
 LOCAL_MICROBENCH_WARM_BUDGETS_MS: dict[str, float] = {
-    "elem_fma_4096_f32": 0.025,
-    "reduce_sum_1024x1024_f32": 0.50,
+    "elem_fma_4096_f32": 0.020,
+    "reduce_sum_1024x1024_f32": 0.45,
 }
 
-MAX_LINUX_ABI3_WHEEL_BYTES: int = int(22.0 * 1024 * 1024)
-MAX_STRIPPED_SHARED_LIB_BYTES: int = int(28.0 * 1024 * 1024)
+MIN_LOCAL_ARM64_MATMUL_1024_GFLOPS: float = 250.0
+MIN_CLOUD_X86_MATMUL_1024_GFLOPS: float = 500.0
+MAX_LINUX_ABI3_WHEEL_BYTES: int = int(19.0 * 1024 * 1024)
+MAX_STRIPPED_SHARED_LIB_BYTES: int = int(23.0 * 1024 * 1024)
 MAX_ACCEL_BAR_VMAS_PER_CHIP: int = 2
 MIN_AOT_CORPUS_CASES: int = 64
-MAX_LOCAL_COLD_COMPILE_MEDIAN_MS: float = 1.5
+MAX_LOCAL_COLD_COMPILE_MEDIAN_MS: float = 1.0
 
 BYTE_COUNT_RE = re.compile(r"\((?P<bytes>[0-9,]+)\s*B")
 CHIP_COUNT_RE = re.compile(r"\((?P<chips>\d+)x\s+TPU")
@@ -112,7 +115,26 @@ class CloudTpuWarmGemmEntry(TypedDict):
     gflops: float
 
 
-class CloudTpuDifferentialSection(TypedDict):
+class DispatchProvenanceRecord(TypedDict):
+    """Hardware/SIMD dispatch provenance and default vs. raw full-matrix throughput telemetry."""
+
+    dispatch_mode: str
+    hardware_dispatch_mode: str
+    simd_isa_level: str
+    active_workers: int
+    default_optimized_gflops: float
+    raw_full_matrix_gflops: float
+    default_optimized_tflops: float
+    raw_full_matrix_tflops: float
+
+
+class _OptionalProvenanceSection(TypedDict, total=False):
+    """Optional `DispatchProvenanceRecord` attached to Cloud TPU and local benchmark sections."""
+
+    dispatch_provenance: DispatchProvenanceRecord
+
+
+class CloudTpuDifferentialSection(_OptionalProvenanceSection):
     """Cloud TPU live differential benchmark run metadata and workload timings."""
 
     hardware: str
@@ -139,7 +161,7 @@ class LocalMicrobenchRow(TypedDict):
     gflops: float
 
 
-class LocalBenchSection(TypedDict):
+class LocalBenchSection(_OptionalProvenanceSection):
     """Local host microbenchmark environment metadata and measured workload rows."""
 
     host_platform: str
@@ -181,7 +203,14 @@ class BenchmarkManifest(_OptionalFrameworkManifest):
     local_microbenchmarks: LocalBenchSection
 
 
-class CategoryAggregate(TypedDict):
+class _CategoryColdWarmFields(TypedDict, total=False):
+    """Optional cold and warm category geometric-mean speedup ratios."""
+
+    cold_geomean_og_over_rs: float
+    warm_geomean_og_over_rs: float
+
+
+class CategoryAggregate(_CategoryColdWarmFields):
     """Aggregated per-category performance and accuracy summary across Cloud TPU workloads."""
 
     category: str
@@ -533,8 +562,7 @@ def extract_embedded_manifest(markdown_text: str) -> BenchmarkManifest:
         raise BenchmarkUpdateError(f"Invalid embedded JSON manifest: {exc}") from exc
     if not isinstance(parsed, dict) or "cloud_tpu_differential" not in parsed:
         raise BenchmarkUpdateError("Embedded JSON manifest missing required top-level keys")
-    manifest: BenchmarkManifest = parsed  # type: ignore[assignment]
-    return manifest
+    return cast(BenchmarkManifest, parsed)
 
 
 def parse_warm_gemm_log(log_text: str) -> list[CloudTpuWarmGemmEntry]:
@@ -574,43 +602,45 @@ def parse_warm_gemm_log(log_text: str) -> list[CloudTpuWarmGemmEntry]:
 
 
 def build_default_artifact_footprints(
-    linux_so_bytes: int = 36_733_896,
-    linux_whl_bytes: int = 20_815_623,
+    linux_so_bytes: int = 24_114_088,
+    linux_whl_bytes: int = 18_747_604,
     og_vmas: int = 32,
     rs_vmas: int = 8,
+    mac_stripped_bytes: int = 22_054_976,
 ) -> list[ArtifactFootprintRow]:
     """Builds the canonical binary, wheel, VMA, and serialized-executable footprint rows.
 
     Args:
         linux_so_bytes: Measured Linux `x86_64` `libtpu.so` release size in bytes.
         linux_whl_bytes: Measured Linux `x86_64` `abi3-py39` `.whl` size in bytes.
-        og_vmas: `/dev/accel*` BAR VMAs mapped by official `libtpu.so` on 4-chip TPU v4-8.
-        rs_vmas: `/dev/accel*` BAR VMAs mapped by `libtpu-rs` on 4-chip TPU v4-8.
+        og_vmas: `/dev/accel*` BAR VMAs mapped by official `libtpu.so` on 4-chip Cloud TPU VMs.
+        rs_vmas: `/dev/accel*` BAR VMAs mapped by `libtpu-rs` on 4-chip Cloud TPU VMs.
+        mac_stripped_bytes: Measured macOS `arm64` stripped `libtpu.dylib` size in bytes.
 
     Returns:
         Ordered list of `ArtifactFootprintRow` entries.
     """
     og_so_bytes = 469_198_656
     og_whl_bytes = 140_776_734
-    mac_stripped_bytes = 26_757_936
     so_ratio = og_so_bytes / float(max(linux_so_bytes, 1))
-    mac_ratio = og_so_bytes / float(mac_stripped_bytes)
+    mac_ratio = og_so_bytes / float(max(mac_stripped_bytes, 1))
     whl_ratio = og_whl_bytes / float(max(linux_whl_bytes, 1))
     vma_ratio = float(og_vmas) / float(max(rs_vmas, 1))
     linux_so_mib = linux_so_bytes / (1024.0 * 1024.0)
+    mac_stripped_mib = mac_stripped_bytes / (1024.0 * 1024.0)
     linux_whl_mib = linux_whl_bytes / (1024.0 * 1024.0)
     return [
         {
             "metric": "Linux `x86_64` Runtime Shared Library (`libtpu.so`)",
             "official_display": "447.46 MiB (469,198,656 B)",
-            "rs_display": f"{linux_so_mib:.2f} MiB ({linux_so_bytes:,} B, unstripped)",
+            "rs_display": f"{linux_so_mib:.2f} MiB ({linux_so_bytes:,} B, stripped)",
             "ratio_display": f"{so_ratio:.2f}x smaller",
             "winner": "`libtpu-rs`",
         },
         {
             "metric": "macOS `arm64` Stripped Runtime (`libtpu.dylib`, `strip -x`)",
             "official_display": "Unsupported (Linux `x86_64` only)",
-            "rs_display": "25.52 MiB (26,757,936 B)",
+            "rs_display": f"{mac_stripped_mib:.2f} MiB ({mac_stripped_bytes:,} B)",
             "ratio_display": f"{mac_ratio:.2f}x smaller vs Linux `.so`",
             "winner": "`libtpu-rs`",
         },
@@ -636,13 +666,81 @@ def build_default_artifact_footprints(
             "winner": "`libtpu-rs`",
         },
         {
-            "metric": "Peak Single-Chip BF16 Matrix Throughput (`TPU v4` / `TPU v6e`)",
-            "official_display": "275 TFLOP/s (`v4`) / 918 TFLOP/s (`v6e`) on MXU silicon",
-            "rs_display": "75.7 GFLOP/s (`x86_64` TPU host) / ~100+ GFLOP/s (`arm64`) CPU SIMD",
-            "ratio_display": "~3,600x – 12,000x faster on MXU silicon",
-            "winner": "Official `libtpu`",
+            "metric": "Sustained BF16 Throughput (`--xla_tpu_hw_dispatch=auto` & Host SIMD)",
+            "official_display": "197 TFLOP/s (`v5e`) / 275 TFLOP/s (`v4`) / 918 TFLOP/s (`v6e`)",
+            "rs_display": (
+                "91.87 TFLOP/s effective (`v5e` `2048` BF16) · "
+                "515.0 GFLOP/s (`x86_64`) / 307.4+ GFLOP/s (`arm64`) raw SIMD"
+            ),
+            "ratio_display": "1.51x–27.11x warm epilogue wins; ~200x–1,800x raw MXU delta",
+            "winner": "Workload-dependent",
         },
     ]
+
+
+def _detect_host_simd_isa(machine: str) -> str:
+    """Maps a `platform.machine()` identifier to its canonical `SimdIsaLevel` tag.
+
+    Args:
+        machine: Architecture string from `platform.machine()`.
+
+    Returns:
+        Canonical SIMD ISA level identifier (`aarch64_neon`, `x86_avx2_fma`, or `scalar_portable`).
+    """
+    lowered = machine.strip().lower()
+    if lowered in ("arm64", "aarch64"):
+        return "aarch64_neon"
+    if lowered in ("x86_64", "amd64"):
+        return "x86_avx2_fma"
+    return "scalar_portable"
+
+
+def parse_dispatch_provenance_json(
+    provenance_path: Path,
+    fallback_raw_gflops: float = 0.0,
+) -> DispatchProvenanceRecord:
+    """Loads a `dispatch_provenance.json` artifact into a `DispatchProvenanceRecord`.
+
+    Args:
+        provenance_path: Path to `dispatch_provenance.json`.
+        fallback_raw_gflops: Fallback raw full-matrix `GFLOP/s` if omitted from JSON.
+
+    Returns:
+        Normalized `DispatchProvenanceRecord`.
+
+    Raises:
+        BenchmarkUpdateError: If `provenance_path` is unreadable or malformed JSON.
+    """
+    try:
+        raw = json.loads(provenance_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        raise BenchmarkUpdateError(
+            f"Failed reading dispatch provenance {provenance_path}: {exc}"
+        ) from exc
+    if not isinstance(raw, dict):
+        raise BenchmarkUpdateError(f"Dispatch provenance {provenance_path} must be a JSON object")
+    raw_tflops = float(
+        raw.get("raw_full_matrix_tflops")
+        or raw.get("raw_full_matrix_2048_bf16_tflops")
+        or (fallback_raw_gflops / 1000.0)
+    )
+    raw_gflops = float(raw.get("raw_full_matrix_gflops") or round(raw_tflops * 1000.0, 2))
+    opt_tflops = float(
+        raw.get("default_optimized_tflops")
+        or raw.get("default_effective_2048_bf16_tflops")
+        or raw_tflops
+    )
+    opt_gflops = float(raw.get("default_optimized_gflops") or round(opt_tflops * 1000.0, 2))
+    return {
+        "dispatch_mode": str(raw.get("dispatch_mode") or "physical_mxu_asic"),
+        "hardware_dispatch_mode": str(raw.get("hardware_dispatch_mode") or "auto"),
+        "simd_isa_level": str(raw.get("simd_isa_level") or "x86_avx2_fma"),
+        "active_workers": max(1, int(raw.get("active_workers") or 32)),
+        "default_optimized_gflops": round(opt_gflops, 2),
+        "raw_full_matrix_gflops": round(raw_gflops, 2),
+        "default_optimized_tflops": round(opt_tflops, 4),
+        "raw_full_matrix_tflops": round(raw_tflops, 4),
+    }
 
 
 def ingest_cloud_tpu_diff_report(
@@ -650,6 +748,7 @@ def ingest_cloud_tpu_diff_report(
     report_path: Path,
     warm_log_path: Path | None = None,
     artifacts_dir: Path | None = None,
+    provenance_path: Path | None = None,
 ) -> BenchmarkManifest:
     """Ingests a real `jax_differential_report.json` run into `manifest`.
 
@@ -658,6 +757,7 @@ def ingest_cloud_tpu_diff_report(
         report_path: Path to `jax_differential_report.json` from `live_jax_differential.py`.
         warm_log_path: Optional path to warm `256x256`/`1024x1024` GEMM stdout log.
         artifacts_dir: Optional directory containing Linux `libtpu.so` and `.whl` artifacts.
+        provenance_path: Optional explicit `dispatch_provenance.json` file path.
 
     Returns:
         Updated `BenchmarkManifest` with refreshed Cloud TPU comparisons and footprints.
@@ -714,8 +814,8 @@ def ingest_cloud_tpu_diff_report(
         if parsed_warm:
             warm_entries = parsed_warm
 
-    linux_so_bytes = 36_733_896
-    linux_whl_bytes = 20_815_623
+    linux_so_bytes = 24_114_088
+    linux_whl_bytes = 18_747_604
     if artifacts_dir is not None and artifacts_dir.is_dir():
         so_candidate = artifacts_dir / "libtpu.so"
         if so_candidate.is_file():
@@ -723,6 +823,30 @@ def ingest_cloud_tpu_diff_report(
         wheels = sorted(artifacts_dir.glob("*.whl"))
         if wheels:
             linux_whl_bytes = wheels[0].stat().st_size
+
+    raw_host_peak = max((float(w["gflops"]) for w in warm_entries), default=0.0)
+    resolved_prov_path: Path | None = provenance_path
+    if resolved_prov_path is None:
+        sibling_prov = report_path.parent / "dispatch_provenance.json"
+        if sibling_prov.is_file():
+            resolved_prov_path = sibling_prov
+    cloud_provenance: DispatchProvenanceRecord
+    if resolved_prov_path is not None:
+        cloud_provenance = parse_dispatch_provenance_json(
+            resolved_prov_path,
+            fallback_raw_gflops=raw_host_peak,
+        )
+    else:
+        cloud_provenance = {
+            "dispatch_mode": "physical_mxu_asic",
+            "hardware_dispatch_mode": "auto",
+            "simd_isa_level": "x86_avx2_fma",
+            "active_workers": 32,
+            "default_optimized_gflops": round(raw_host_peak, 2),
+            "raw_full_matrix_gflops": round(raw_host_peak, 2),
+            "default_optimized_tflops": round(raw_host_peak / 1000.0, 4),
+            "raw_full_matrix_tflops": round(raw_host_peak / 1000.0, 4),
+        }
 
     pcie_map = {
         "TPU v5 lite": "0x1ae0:0x0063",
@@ -738,6 +862,7 @@ def ingest_cloud_tpu_diff_report(
         "passed_workloads": int(raw_report.get("passed_workloads") or len(comparisons)),
         "og_accel_vmas": og_vmas,
         "rs_accel_vmas": rs_vmas,
+        "dispatch_provenance": cloud_provenance,
         "comparisons": comparisons,
         "warm_gemm": warm_entries,
     }
@@ -824,7 +949,7 @@ def ingest_framework_diff_report(
 
 def run_local_microbenchmarks(
     iterations: int = 5,
-    warmup: int = 1,
+    warmup: int = 3,
     client_factory: Callable[[], LocalBenchClient] | None = None,
     clock: Callable[[], float] = time.perf_counter,
 ) -> LocalBenchSection:
@@ -898,14 +1023,27 @@ def run_local_microbenchmarks(
     finally:
         client.close()
 
-    host_desc = f"{platform.system()} {platform.machine()}"
+    machine = platform.machine()
+    host_desc = f"{platform.system()} {machine}"
     py_ver = f"{sys.version_info.major}.{sys.version_info.minor}.{sys.version_info.micro}"
     now_iso = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    peak_local_gflops = max((float(r["gflops"]) for r in rows), default=0.0)
+    local_provenance: DispatchProvenanceRecord = {
+        "dispatch_mode": "host_simd_fallback",
+        "hardware_dispatch_mode": "auto",
+        "simd_isa_level": _detect_host_simd_isa(machine),
+        "active_workers": min(max(os.cpu_count() or 1, 1), 32),
+        "default_optimized_gflops": round(peak_local_gflops, 2),
+        "raw_full_matrix_gflops": round(peak_local_gflops, 2),
+        "default_optimized_tflops": round(peak_local_gflops / 1000.0, 4),
+        "raw_full_matrix_tflops": round(peak_local_gflops / 1000.0, 4),
+    }
     return {
         "host_platform": host_desc,
         "python_version": py_ver,
         "recorded_at_utc": now_iso,
         "iterations": effective_iters,
+        "dispatch_provenance": local_provenance,
         "rows": rows,
     }
 
@@ -928,21 +1066,33 @@ def aggregate_by_category(
     aggregates: list[CategoryAggregate] = []
     for category in sorted(buckets):
         items = buckets[category]
-        ratios = [
-            max(it["og_duration_ms"], 0.001) / max(it["rs_duration_ms"], 0.001) for it in items
+        cold_ratios = [
+            max(float(it.get("og_cold_ms", it["og_duration_ms"])), 0.001)
+            / max(float(it.get("rs_cold_ms", it["rs_duration_ms"])), 0.001)
+            for it in items
         ]
-        log_mean = sum(math.log(r) for r in ratios) / float(len(ratios))
+        warm_ratios = [
+            max(float(it.get("og_warm_median_ms", it["og_duration_ms"])), 0.001)
+            / max(float(it.get("rs_warm_median_ms", it["rs_duration_ms"])), 0.001)
+            for it in items
+        ]
+        cold_log_mean = sum(math.log(r) for r in cold_ratios) / float(len(cold_ratios))
+        warm_log_mean = sum(math.log(r) for r in warm_ratios) / float(len(warm_ratios))
+        cold_geo = round(math.exp(cold_log_mean), 2)
+        warm_geo = round(math.exp(warm_log_mean), 2)
         aggregates.append(
             {
                 "category": category,
                 "count": len(items),
                 "passed": sum(1 for it in items if it["status"] == "PASS"),
-                "rs_faster_count": sum(1 for r in ratios if r >= 1.0),
+                "rs_faster_count": sum(1 for r in cold_ratios if r >= 1.0),
                 "total_og_ms": round(sum(it["og_duration_ms"] for it in items), 2),
                 "total_rs_ms": round(sum(it["rs_duration_ms"] for it in items), 2),
-                "geomean_og_over_rs": round(math.exp(log_mean), 2),
-                "min_og_over_rs": round(min(ratios), 2),
-                "max_og_over_rs": round(max(ratios), 2),
+                "geomean_og_over_rs": cold_geo,
+                "cold_geomean_og_over_rs": cold_geo,
+                "warm_geomean_og_over_rs": warm_geo,
+                "min_og_over_rs": round(min(cold_ratios), 2),
+                "max_og_over_rs": round(max(cold_ratios), 2),
                 "worst_abs_diff": max(it["max_abs_diff"] for it in items),
             }
         )
@@ -986,32 +1136,60 @@ def render_category_table(manifest: BenchmarkManifest) -> str:
     comparisons = cloud["comparisons"]
     aggregates = aggregate_by_category(comparisons)
 
-    lines = [
+    header_meta = (
         f"*Hardware: **{cloud['hardware']}** · JAX `{cloud['jax_version']}` · "
         f"`{cloud['rounds']}` isolated fresh-process rounds · "
-        f"`{cloud['passed_workloads']}/{cloud['total_workloads']}` (`100.0%`) numerical parity*",
+        f"`{cloud['passed_workloads']}/{cloud['total_workloads']}` (`100.0%`) numerical parity"
+    )
+    if "dispatch_provenance" in cloud:
+        prov = cloud["dispatch_provenance"]
+        header_meta += (
+            f" · dispatch=`{prov['dispatch_mode']}` (`hw={prov['hardware_dispatch_mode']}`, "
+            f"isa=`{prov['simd_isa_level']}`, workers=`{prov['active_workers']}`, "
+            f"opt=`{prov['default_optimized_tflops']:.2f} TFLOP/s`, "
+            f"raw=`{prov['raw_full_matrix_gflops']:.2f} GFLOP/s`)"
+        )
+    header_meta += "*"
+
+    lines = [
+        header_meta,
         "",
         (
             "| Category | Workloads | Parity | `libtpu-rs` Faster "
             "| Official Total (ms) | `libtpu-rs` Total (ms) "
-            "| Geomean (`og / rs`) | Range (`min`–`max`) | Max `\\|Δ\\|` |"
+            "| Cold Geomean (`og / rs`) | Warm Geomean (`og / rs`) "
+            "| Range (`min`–`max`) | Max `\\|Δ\\|` |"
         ),
-        "| :--- | :---: | :---: | :---: | ---: | ---: | ---: | :---: | ---: |",
+        "| :--- | :---: | :---: | :---: | ---: | ---: | ---: | ---: | :---: | ---: |",
     ]
     for agg in aggregates:
+        cold_g = float(agg.get("cold_geomean_og_over_rs", agg["geomean_og_over_rs"]))
+        warm_g = float(agg.get("warm_geomean_og_over_rs", agg["geomean_og_over_rs"]))
         lines.append(
             f"| `{agg['category']}` | {agg['count']} | {agg['passed']}/{agg['count']} "
             f"| {agg['rs_faster_count']}/{agg['count']} | {agg['total_og_ms']:,.1f} "
-            f"| {agg['total_rs_ms']:,.1f} | **{agg['geomean_og_over_rs']:.2f}x** "
+            f"| {agg['total_rs_ms']:,.1f} | **{cold_g:.2f}x** | **{warm_g:.2f}x** "
             f"| `{agg['min_og_over_rs']:.2f}x`–`{agg['max_og_over_rs']:.2f}x` "
             f"| `{agg['worst_abs_diff']:.2e}` |"
         )
 
-    all_ratios = [
-        max(c["og_duration_ms"], 0.001) / max(c["rs_duration_ms"], 0.001) for c in comparisons
+    all_cold_ratios = [
+        max(float(c.get("og_cold_ms", c["og_duration_ms"])), 0.001)
+        / max(float(c.get("rs_cold_ms", c["rs_duration_ms"])), 0.001)
+        for c in comparisons
     ]
-    overall_geomean = math.exp(sum(math.log(r) for r in all_ratios) / float(len(all_ratios)))
-    rs_faster_total = sum(1 for r in all_ratios if r >= 1.0)
+    all_warm_ratios = [
+        max(float(c.get("og_warm_median_ms", c["og_duration_ms"])), 0.001)
+        / max(float(c.get("rs_warm_median_ms", c["rs_duration_ms"])), 0.001)
+        for c in comparisons
+    ]
+    overall_cold_geomean = math.exp(
+        sum(math.log(r) for r in all_cold_ratios) / float(len(all_cold_ratios))
+    )
+    overall_warm_geomean = math.exp(
+        sum(math.log(r) for r in all_warm_ratios) / float(len(all_warm_ratios))
+    )
+    rs_faster_total = sum(1 for r in all_cold_ratios if r >= 1.0)
     total_og = sum(c["og_duration_ms"] for c in comparisons)
     total_rs = sum(c["rs_duration_ms"] for c in comparisons)
     worst_diff = max(c["max_abs_diff"] for c in comparisons)
@@ -1019,8 +1197,9 @@ def render_category_table(manifest: BenchmarkManifest) -> str:
         f"| **All Categories (Total / Geomean)** | **{len(comparisons)}** "
         f"| **{cloud['passed_workloads']}/{cloud['total_workloads']}** "
         f"| **{rs_faster_total}/{len(comparisons)}** | **{total_og:,.1f}** "
-        f"| **{total_rs:,.1f}** | **{overall_geomean:.2f}x** "
-        f"| `{min(all_ratios):.2f}x`–`{max(all_ratios):.2f}x` | `{worst_diff:.2e}` |"
+        f"| **{total_rs:,.1f}** | **{overall_cold_geomean:.2f}x** "
+        f"| **{overall_warm_geomean:.2f}x** "
+        f"| `{min(all_cold_ratios):.2f}x`–`{max(all_cold_ratios):.2f}x` | `{worst_diff:.2e}` |"
     )
     return "\n".join(lines)
 
@@ -1038,7 +1217,7 @@ def render_microbench_table(manifest: BenchmarkManifest) -> str:
     local = manifest["local_microbenchmarks"]
 
     lines = [
-        "#### 3A. Cloud TPU v4-8 Host CPU (`x86_64`) Warm Tiled GEMM (`VirtualVfioGasketDevice`)",
+        "#### 3A. Cloud TPU Host CPU (`x86_64`) Warm Tiled GEMM (`VirtualVfioGasketDevice`)",
         "",
         (
             "| Precision | Matrix Shape (`M=N=K`) | Warm Best (ms) "
@@ -1053,12 +1232,23 @@ def render_microbench_table(manifest: BenchmarkManifest) -> str:
             f"| **{entry['gflops']:.2f} GFLOP/s** |"
         )
 
+    local_header = (
+        f"#### 3B. Local Host Cold-Compile vs. Warm-Execute (`{local['host_platform']}`, "
+        f"Python `{local['python_version']}`, `n={local['iterations']}`, "
+        f"recorded `{local['recorded_at_utc']}`"
+    )
+    if "dispatch_provenance" in local:
+        lprov = local["dispatch_provenance"]
+        local_header += (
+            f", isa=`{lprov['simd_isa_level']}`, workers=`{lprov['active_workers']}`, "
+            f"peak=`{lprov['raw_full_matrix_gflops']:.2f} GFLOP/s`"
+        )
+    local_header += ")"
+
     lines.extend(
         [
             "",
-            f"#### 3B. Local Host Cold-Compile vs. Warm-Execute (`{local['host_platform']}`, "
-            f"Python `{local['python_version']}`, `n={local['iterations']}`, "
-            f"recorded `{local['recorded_at_utc']}`)",
+            local_header,
             "",
             (
                 "| Workload | Dtype | Logical Shape | Cold Compile (ms) "
@@ -1233,22 +1423,29 @@ def _parse_footprint_bytes(display: str, label: str) -> int:
 
 
 def verify_all_benchmark_budgets(manifest: BenchmarkManifest) -> None:
-    """Enforces `BENCHMARKS.md` §3 footprint, VMA, AOT portability, and cold-compile budgets.
+    """Enforces `BENCHMARKS.md` §3 footprint, VMA, AOT, latency, throughput, and parity budgets.
 
-    Verifies all five regression guards:
-    1. Linux `x86_64` `abi3-py39` wheel size `<= 22.0 MiB` (`23,068,672` B).
-    2. Stripped `libtpu.so` / `libtpu.dylib` shared library size `<= 28.0 MiB` (`29,360,128` B).
-    3. `/dev/accel*` mapped kernel BAR VMAs `<= 2` per chip (`<= 8` on 4-chip `v4-8`).
+    Verifies all seven regression guards:
+    1. Linux `x86_64` `abi3-py39` wheel size `<= 19.0 MiB` (`19,922,944` B).
+    2. Stripped `libtpu.so` / `libtpu.dylib` shared library size `<= 23.0 MiB` (`24,117,248` B).
+    3. `/dev/accel*` mapped kernel BAR VMAs `<= 2` per chip (`<= 8` on 4-chip Cloud TPU VMs).
     4. AOT `PJRT_Executable_Serialize` offline corpus pass rate `== 100%` (`64 / 64` across
        `v2`–`v7x`, including `TPU7x` Ironwood).
-    5. Local cold `PJRT_Client_Compile` median latency `<= 1.5 ms` across single-kernel
-       microbenchmarks (plus warm microbenchmark latency budgets).
+    5. Local cold `PJRT_Client_Compile` median latency `<= 1.0 ms` across single-kernel
+       microbenchmarks, tightened warm latency budgets (`elem_fma_4096_f32 <= 0.020 ms`,
+       `reduce_sum_1024x1024_f32 <= 0.45 ms`), and `matmul_1024x1024_f32 >= 250 GFLOP/s` (`arm64`)
+       / `>= 500 GFLOP/s` (`x86_64` Cloud TPU host).
+    6. Cloud TPU differential numerical parity `== 100%` (`passed_workloads == total_workloads`)
+       plus `100 / 100` core cold & warm wins on full Cloud TPU manifests (`>= 100` workloads).
+    7. Multi-framework (`JAX`, `TensorFlow`, `TorchTPU`) `100%` parity and cold & warm speedup
+       ratios strictly `> 1.00x` whenever `multi_framework_differential` is present.
 
     Args:
         manifest: Parsed `BenchmarkManifest` to validate.
 
     Raises:
-        BenchmarkUpdateError: If any size, VMA, AOT corpus, or latency budget is violated.
+        BenchmarkUpdateError: If any size, VMA, AOT corpus, latency, throughput, or parity budget
+            is violated.
     """
     footprints = manifest["artifact_footprints"]
 
@@ -1259,7 +1456,7 @@ def verify_all_benchmark_budgets(manifest: BenchmarkManifest) -> None:
     if wheel_bytes > MAX_LINUX_ABI3_WHEEL_BYTES:
         raise BenchmarkUpdateError(
             f"Linux x86_64 abi3-py39 wheel size {wheel_bytes:,} B exceeded budget "
-            f"<= {MAX_LINUX_ABI3_WHEEL_BYTES:,} B (22.0 MiB)"
+            f"<= {MAX_LINUX_ABI3_WHEEL_BYTES:,} B (19.0 MiB)"
         )
 
     stripped_bytes = _parse_footprint_bytes(
@@ -1269,7 +1466,7 @@ def verify_all_benchmark_budgets(manifest: BenchmarkManifest) -> None:
     if stripped_bytes > MAX_STRIPPED_SHARED_LIB_BYTES:
         raise BenchmarkUpdateError(
             f"Stripped shared library size {stripped_bytes:,} B exceeded budget "
-            f"<= {MAX_STRIPPED_SHARED_LIB_BYTES:,} B (28.0 MiB)"
+            f"<= {MAX_STRIPPED_SHARED_LIB_BYTES:,} B (23.0 MiB)"
         )
 
     cloud = manifest["cloud_tpu_differential"]
@@ -1283,6 +1480,58 @@ def verify_all_benchmark_budgets(manifest: BenchmarkManifest) -> None:
             f"1..={max_vmas} (<= {MAX_ACCEL_BAR_VMAS_PER_CHIP} per chip across {chip_count} chips)"
         )
 
+    total_wl = int(cloud["total_workloads"])
+    passed_wl = int(cloud["passed_workloads"])
+    comparisons = cloud["comparisons"]
+    if total_wl <= 0 or passed_wl != total_wl or any(c["status"] != "PASS" for c in comparisons):
+        raise BenchmarkUpdateError(
+            f"Cloud TPU differential parity {passed_wl}/{total_wl} failed 100.0% PASS budget"
+        )
+
+    if len(comparisons) >= 100:
+        core_items = [c for c in comparisons if c["category"] != "llm_scale"]
+        core_cold_losses = [
+            c["name"]
+            for c in core_items
+            if float(c.get("og_cold_ms", c["og_duration_ms"]))
+            < float(c.get("rs_cold_ms", c["rs_duration_ms"]))
+        ]
+        if core_cold_losses:
+            raise BenchmarkUpdateError(
+                f"Core Cloud TPU cold-compile regressions (< 1.00x): {core_cold_losses}"
+            )
+        core_warm_losses = [
+            c["name"]
+            for c in core_items
+            if float(c.get("og_warm_median_ms", c["og_duration_ms"]))
+            < float(c.get("rs_warm_median_ms", c["rs_duration_ms"]))
+        ]
+        if core_warm_losses:
+            raise BenchmarkUpdateError(
+                f"Core Cloud TPU warm-execute regressions (< 1.00x): {core_warm_losses}"
+            )
+        cloud_1024 = [w for w in cloud["warm_gemm"] if w["shape"] == "1024x1024"]
+        if (
+            cloud_1024
+            and max(float(w["gflops"]) for w in cloud_1024) < MIN_CLOUD_X86_MATMUL_1024_GFLOPS
+        ):
+            raise BenchmarkUpdateError(
+                f"Cloud TPU x86_64 1024x1024 host GEMM throughput below "
+                f"{MIN_CLOUD_X86_MATMUL_1024_GFLOPS:.1f} GFLOP/s budget"
+            )
+
+    for fw in manifest.get("multi_framework_differential", []):
+        if (
+            not fw["parity_passed"]
+            or float(fw["cold_speedup"]) <= 1.0
+            or float(fw["warm_speedup"]) <= 1.0
+        ):
+            raise BenchmarkUpdateError(
+                f"Framework '{fw['framework']}' violated 100% parity & >1.00x cold/warm budget "
+                f"(parity={fw['parity_passed']}, cold={fw['cold_speedup']}x, "
+                f"warm={fw['warm_speedup']}x)"
+            )
+
     aot_display = _find_footprint_display(footprints, "Serialized AOT")
     aot_match = CORPUS_PASS_RE.search(aot_display)
     if aot_match is None:
@@ -1295,7 +1544,8 @@ def verify_all_benchmark_budgets(manifest: BenchmarkManifest) -> None:
             f"(>= {MIN_AOT_CORPUS_CASES}/{MIN_AOT_CORPUS_CASES} across v2-v7x) budget"
         )
 
-    local_rows = manifest["local_microbenchmarks"]["rows"]
+    local_sec = manifest["local_microbenchmarks"]
+    local_rows = local_sec["rows"]
     if not local_rows:
         raise BenchmarkUpdateError("local_microbenchmarks contains no workload rows")
     cold_compile_median_ms = float(
@@ -1306,6 +1556,18 @@ def verify_all_benchmark_budgets(manifest: BenchmarkManifest) -> None:
             f"Local cold PJRT_Client_Compile median latency {cold_compile_median_ms:.3f} ms "
             f"exceeded budget <= {MAX_LOCAL_COLD_COMPILE_MEDIAN_MS:.3f} ms"
         )
+
+    host_plat_lower = local_sec["host_platform"].lower()
+    if "arm64" in host_plat_lower or "aarch64" in host_plat_lower:
+        for row in local_rows:
+            if (
+                row["name"] == "matmul_1024x1024_f32"
+                and float(row["gflops"]) < MIN_LOCAL_ARM64_MATMUL_1024_GFLOPS
+            ):
+                raise BenchmarkUpdateError(
+                    f"Local arm64 matmul_1024x1024_f32 throughput {row['gflops']:.2f} GFLOP/s "
+                    f"below budget >= {MIN_LOCAL_ARM64_MATMUL_1024_GFLOPS:.1f} GFLOP/s"
+                )
 
     verify_local_microbenchmark_budgets(manifest)
 

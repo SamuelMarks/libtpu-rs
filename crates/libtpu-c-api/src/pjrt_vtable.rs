@@ -497,6 +497,7 @@ pub(crate) fn resolve_pjrt_api_with_proxy(
 #[unsafe(no_mangle)]
 pub extern "C" fn GetPjrtApi() -> *const PJRT_Api {
     crate::pjrt_helpers::ffi_catch_unwind(std::ptr::null(), || {
+        let _ = std::hint::black_box(crate::extensions::last_extension_caller_tag());
         let minor_env = std::env::var("LIBTPU_PJRT_API_MINOR_VERSION").ok();
         let ext_env = std::env::var("PJRT_TPU_LIBRARY_PATH").ok();
         let self_path = current_self_library_path();

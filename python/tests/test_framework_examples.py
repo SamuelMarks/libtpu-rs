@@ -1647,7 +1647,6 @@ def test_symmetric_pjrt_step_session_all_branches(
 
     destroyed_errors: list[int] = []
 
-    @tensorflow_tpu_showcase._PJRT_ERR_VOID_FN
     def _err_destroy(raw_args: int) -> None:
         """Records `PJRT_Error*` handle passed to `PJRT_Error_Destroy`.
 
@@ -1657,7 +1656,6 @@ def test_symmetric_pjrt_step_session_all_branches(
         arg_obj = tensorflow_tpu_showcase._PjrtHandleDestroyArgs.from_address(raw_args)
         destroyed_errors.append(int(arg_obj.handle or 0))
 
-    @tensorflow_tpu_showcase._PJRT_STEP_FN
     def _ok_noop(_raw_args: int) -> int:
         """Returns `NULL` (`PJRT_Error* == 0`) without mutating output fields.
 
@@ -1669,7 +1667,6 @@ def test_symmetric_pjrt_step_session_all_branches(
         """
         return 0
 
-    @tensorflow_tpu_showcase._PJRT_STEP_FN
     def _fail_fn(_raw_args: int) -> int:
         """Returns a non-null synthetic `PJRT_Error*` pointer (`0xCAFE`).
 
@@ -1681,7 +1678,6 @@ def test_symmetric_pjrt_step_session_all_branches(
         """
         return 0xCAFE
 
-    @tensorflow_tpu_showcase._PJRT_STEP_FN
     def _create_ok(raw_args: int) -> int:
         """Writes a non-zero synthetic `PJRT_Client*` handle (`0x1111`) and returns `OK`.
 
@@ -1695,11 +1691,15 @@ def test_symmetric_pjrt_step_session_all_branches(
         c_args.client = 0x1111
         return 0
 
+    cb_err_destroy = tensorflow_tpu_showcase._PJRT_ERR_VOID_FN(_err_destroy)
+    cb_ok_noop = tensorflow_tpu_showcase._PJRT_STEP_FN(_ok_noop)
+    cb_fail_fn = tensorflow_tpu_showcase._PJRT_STEP_FN(_fail_fn)
+    cb_create_ok = tensorflow_tpu_showcase._PJRT_STEP_FN(_create_ok)
     vtable = (ctypes.c_void_p * 145)()
-    ok_addr = ctypes.cast(_ok_noop, ctypes.c_void_p).value or 0
-    err_del_addr = ctypes.cast(_err_destroy, ctypes.c_void_p).value or 0
-    fail_addr = ctypes.cast(_fail_fn, ctypes.c_void_p).value or 0
-    create_ok_addr = ctypes.cast(_create_ok, ctypes.c_void_p).value or 0
+    ok_addr = ctypes.cast(cb_ok_noop, ctypes.c_void_p).value or 0
+    err_del_addr = ctypes.cast(cb_err_destroy, ctypes.c_void_p).value or 0
+    fail_addr = ctypes.cast(cb_fail_fn, ctypes.c_void_p).value or 0
+    create_ok_addr = ctypes.cast(cb_create_ok, ctypes.c_void_p).value or 0
     for idx in range(145):
         vtable[idx] = ok_addr
     vtable[0x028 // 8] = err_del_addr
@@ -1724,19 +1724,15 @@ def test_symmetric_pjrt_step_session_all_branches(
             """
             return self._addr
 
-    class _FakeCdll(ctypes.CDLL):
-        """`ctypes.CDLL` subclass returning an in-memory synthetic `PJRT_Api` vtable."""
-
-        GetPjrtApi: _CallableGetApi
+    class _FakeCdll:
+        """Synthetic `CDLL` stand-in exposing an in-memory `PJRT_Api` vtable."""
 
         def __init__(self, api_addr: int) -> None:
-            """Initializes synthetic `GetPjrtApi` attribute without invoking `dlopen`.
+            """Initializes synthetic `GetPjrtApi` attribute.
 
             Args:
                 api_addr: Base memory address of `vtable`.
             """
-            self._handle = 0
-            self._name = "synthetic_pjrt"
             self.GetPjrtApi = _CallableGetApi(api_addr)
 
     fake_cdll = _FakeCdll(ctypes.addressof(vtable))

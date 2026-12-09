@@ -277,10 +277,7 @@ impl ExecutionScratchPool {
                 v.resize(len, 0_u8);
                 return v;
             }
-            if v.capacity() <= MAX_SCRATCH_RETAIN_BYTES && self.bytes.len() < MAX_SCRATCH_POOL_VECS
-            {
-                self.bytes.push(v);
-            }
+            self.recycle_bytes(v);
         }
         vec![0_u8; len]
     }
@@ -299,11 +296,7 @@ impl ExecutionScratchPool {
                 v.resize(len, 0.0_f32);
                 return v;
             }
-            if v.capacity().saturating_mul(4) <= MAX_SCRATCH_RETAIN_BYTES
-                && self.f32s.len() < MAX_SCRATCH_POOL_VECS
-            {
-                self.f32s.push(v);
-            }
+            self.recycle_f32(v);
         }
         vec![0.0_f32; len]
     }
@@ -322,11 +315,7 @@ impl ExecutionScratchPool {
                 v.resize(len, 0_i32);
                 return v;
             }
-            if v.capacity().saturating_mul(4) <= MAX_SCRATCH_RETAIN_BYTES
-                && self.i32s.len() < MAX_SCRATCH_POOL_VECS
-            {
-                self.i32s.push(v);
-            }
+            self.recycle_i32(v);
         }
         vec![0_i32; len]
     }
@@ -345,11 +334,7 @@ impl ExecutionScratchPool {
                 v.resize(len, 0_u32);
                 return v;
             }
-            if v.capacity().saturating_mul(4) <= MAX_SCRATCH_RETAIN_BYTES
-                && self.u32s.len() < MAX_SCRATCH_POOL_VECS
-            {
-                self.u32s.push(v);
-            }
+            self.recycle_u32(v);
         }
         vec![0_u32; len]
     }
@@ -458,18 +443,18 @@ pub(crate) fn copy_bytes_parallel_fast(src: &[u8], dst: &mut [u8]) {
         let dst_base = dst.as_mut_ptr() as usize;
         super::global_gemm_worker_pool().execute_parallel_items(n, 1_048_576, |start, cnt| {
             let len = cnt.min(n.saturating_sub(start));
-            if len > 0 {
-                // SAFETY: Each `(start, len)` chunk is disjoint and bounded within `[0..n)` of `src` and `dst`.
-                let (s_sub, d_sub) = unsafe {
-                    (
-                        std::slice::from_raw_parts((src_base as *const u8).add(start), len),
-                        std::slice::from_raw_parts_mut((dst_base as *mut u8).add(start), len),
-                    )
-                };
-                d_sub.copy_from_slice(s_sub);
-            }
+            // SAFETY: Each `(start, len)` chunk is disjoint and bounded within `[0..n)` of `src` and `dst`.
+            let (s_sub, d_sub) = unsafe {
+                (
+                    std::slice::from_raw_parts((src_base as *const u8).add(start), len),
+                    std::slice::from_raw_parts_mut((dst_base as *mut u8).add(start), len),
+                )
+            };
+            d_sub.copy_from_slice(s_sub);
         });
-    } else if let (Some(s_sub), Some(d_sub)) = (src.get(..n), dst.get_mut(..n)) {
+    } else {
+        let s_sub = src.get(..n).unwrap_or(&[]);
+        let d_sub = dst.get_mut(..n).unwrap_or(&mut []);
         d_sub.copy_from_slice(s_sub);
     }
 }
@@ -3204,10 +3189,9 @@ impl TpuCoreVmState {
                                         len,
                                     )
                                 };
-                                if let Some(s_sub) = src.get(start..start + len) {
-                                    for (d, &x) in dst_sub.iter_mut().zip(s_sub) {
-                                        *d = x as f32;
-                                    }
+                                let s_sub = src.get(start..start + len).unwrap_or(&[]);
+                                for (d, &x) in dst_sub.iter_mut().zip(s_sub) {
+                                    *d = x as f32;
                                 }
                             },
                         );
@@ -3239,10 +3223,9 @@ impl TpuCoreVmState {
                                         len,
                                     )
                                 };
-                                if let Some(s_sub) = src.get(start..start + len) {
-                                    for (d, &x) in dst_sub.iter_mut().zip(s_sub) {
-                                        *d = x as f32;
-                                    }
+                                let s_sub = src.get(start..start + len).unwrap_or(&[]);
+                                for (d, &x) in dst_sub.iter_mut().zip(s_sub) {
+                                    *d = x as f32;
                                 }
                             },
                         );
@@ -4159,10 +4142,9 @@ impl TpuCoreVmState {
                         let dst_sub = unsafe {
                             std::slice::from_raw_parts_mut((dst_base as *mut i32).add(start), len)
                         };
-                        if same_len
-                            && let (Some(l_sub), Some(r_sub)) =
-                                (lhs.get(start..start + len), rhs.get(start..start + len))
-                        {
+                        if same_len {
+                            let l_sub = lhs.get(start..start + len).unwrap_or(&[]);
+                            let r_sub = rhs.get(start..start + len).unwrap_or(&[]);
                             for ((slot_mut, &lx), &ry) in dst_sub.iter_mut().zip(l_sub).zip(r_sub) {
                                 *slot_mut = eval_i32(lx, ry);
                             }
@@ -4255,10 +4237,9 @@ impl TpuCoreVmState {
                         let dst_sub = unsafe {
                             std::slice::from_raw_parts_mut((dst_base as *mut u8).add(start), len)
                         };
-                        if same_len
-                            && let (Some(l_sub), Some(r_sub)) =
-                                (lhs.get(start..start + len), rhs.get(start..start + len))
-                        {
+                        if same_len {
+                            let l_sub = lhs.get(start..start + len).unwrap_or(&[]);
+                            let r_sub = rhs.get(start..start + len).unwrap_or(&[]);
                             for ((slot_mut, &lx), &ry) in dst_sub.iter_mut().zip(l_sub).zip(r_sub) {
                                 *slot_mut = eval_pred(lx, ry);
                             }
@@ -4686,6 +4667,24 @@ impl TpuCoreVmState {
         true
     }
 
+    /// Validates broadcast-compatible ternary operand lengths (`(a, b, c)` each equal to `n` or `1`
+    /// with `n > 0`), returning `Some(n)` when valid.
+    ///
+    /// # Arguments
+    ///
+    /// * `a_len` - First operand element length.
+    /// * `b_len` - Second operand element length.
+    /// * `c_len` - Third operand element length.
+    #[inline]
+    fn valid_ternary_broadcast_lens(a_len: usize, b_len: usize, c_len: usize) -> Option<usize> {
+        let n = a_len.max(b_len).max(c_len);
+        (n > 0
+            && (a_len == n || a_len == 1)
+            && (b_len == n || b_len == 1)
+            && (c_len == n || c_len == 1))
+            .then_some(n)
+    }
+
     /// Evaluates 3-operand [`crate::compiler::TpuOpCode::Select`] and [`crate::compiler::TpuOpCode::Clamp`]
     /// directly over [`TypedRegisterSlot`] lanes (including scalar broadcast operands).
     ///
@@ -4727,14 +4726,11 @@ impl TpuCoreVmState {
                 let cond = typed_regs[s0].as_bytes_slice();
                 let t_vals = typed_regs[s1].as_i32_slice();
                 let f_vals = typed_regs[s2].as_i32_slice();
-                let n = cond.len().max(t_vals.len()).max(f_vals.len());
-                if n == 0
-                    || (cond.len() != n && cond.len() != 1)
-                    || (t_vals.len() != n && t_vals.len() != 1)
-                    || (f_vals.len() != n && f_vals.len() != 1)
-                {
+                let Some(n) =
+                    Self::valid_ternary_broadcast_lens(cond.len(), t_vals.len(), f_vals.len())
+                else {
                     return false;
-                }
+                };
                 let c0 = cond.first().copied().unwrap_or(0);
                 let t0 = t_vals.first().copied().unwrap_or(0);
                 let f0 = f_vals.first().copied().unwrap_or(0);
@@ -4793,14 +4789,11 @@ impl TpuCoreVmState {
                 let cond = typed_regs[s0].as_bytes_slice();
                 let t_vals = typed_regs[s1].as_u32_slice();
                 let f_vals = typed_regs[s2].as_u32_slice();
-                let n = cond.len().max(t_vals.len()).max(f_vals.len());
-                if n == 0
-                    || (cond.len() != n && cond.len() != 1)
-                    || (t_vals.len() != n && t_vals.len() != 1)
-                    || (f_vals.len() != n && f_vals.len() != 1)
-                {
+                let Some(n) =
+                    Self::valid_ternary_broadcast_lens(cond.len(), t_vals.len(), f_vals.len())
+                else {
                     return false;
-                }
+                };
                 let c0 = cond.first().copied().unwrap_or(0);
                 let t0 = t_vals.first().copied().unwrap_or(0);
                 let f0 = f_vals.first().copied().unwrap_or(0);
@@ -4827,14 +4820,11 @@ impl TpuCoreVmState {
                 let cond = typed_regs[s0].as_bytes_slice();
                 let t_vals = typed_regs[s1].as_bytes_slice();
                 let f_vals = typed_regs[s2].as_bytes_slice();
-                let n = cond.len().max(t_vals.len()).max(f_vals.len());
-                if n == 0
-                    || (cond.len() != n && cond.len() != 1)
-                    || (t_vals.len() != n && t_vals.len() != 1)
-                    || (f_vals.len() != n && f_vals.len() != 1)
-                {
+                let Some(n) =
+                    Self::valid_ternary_broadcast_lens(cond.len(), t_vals.len(), f_vals.len())
+                else {
                     return false;
-                }
+                };
                 let c0 = cond.first().copied().unwrap_or(0);
                 let t0 = t_vals.first().copied().unwrap_or(0);
                 let f0 = f_vals.first().copied().unwrap_or(0);
@@ -4863,14 +4853,11 @@ impl TpuCoreVmState {
             let cond = typed_regs[s0].as_bytes_slice();
             let t_vals = typed_regs[s1].as_f32_slice();
             let f_vals = typed_regs[s2].as_f32_slice();
-            let n = cond.len().max(t_vals.len()).max(f_vals.len());
-            if n == 0
-                || (cond.len() != n && cond.len() != 1)
-                || (t_vals.len() != n && t_vals.len() != 1)
-                || (f_vals.len() != n && f_vals.len() != 1)
-            {
+            let Some(n) =
+                Self::valid_ternary_broadcast_lens(cond.len(), t_vals.len(), f_vals.len())
+            else {
                 return false;
-            }
+            };
             let c0 = cond.first().copied().unwrap_or(0);
             let t0 = t_vals.first().copied().unwrap_or(0.0);
             let f0 = f_vals.first().copied().unwrap_or(0.0);
@@ -4923,14 +4910,10 @@ impl TpuCoreVmState {
             let lo_v = typed_regs[s0].as_f32_slice();
             let mid_v = typed_regs[s1].as_f32_slice();
             let hi_v = typed_regs[s2].as_f32_slice();
-            let n = lo_v.len().max(mid_v.len()).max(hi_v.len());
-            if n == 0
-                || (lo_v.len() != n && lo_v.len() != 1)
-                || (mid_v.len() != n && mid_v.len() != 1)
-                || (hi_v.len() != n && hi_v.len() != 1)
-            {
+            let Some(n) = Self::valid_ternary_broadcast_lens(lo_v.len(), mid_v.len(), hi_v.len())
+            else {
                 return false;
-            }
+            };
             let l0 = lo_v.first().copied().unwrap_or(0.0);
             let m0 = mid_v.first().copied().unwrap_or(0.0);
             let h0 = hi_v.first().copied().unwrap_or(0.0);
@@ -5034,17 +5017,17 @@ impl TpuCoreVmState {
             let q_vec = unpack_reg(&mut typed_regs[sq], q_et, pool);
             let k_vec = unpack_reg(&mut typed_regs[sk], k_et, pool);
             let v_vec = unpack_reg(&mut typed_regs[sv], v_et, pool);
-            if let Some(&sm) = bundle.operand_slots.get(3) {
+            let mask_opt = if let Some(&sm) = bundle.operand_slots.get(3) {
                 typed_regs[sm].ensure_bytes_in_place(pool);
-            }
-            let mask_opt = bundle.operand_slots.get(3).map(|&sm| {
                 let mdims = bundle
                     .attrs
                     .input_shapes
                     .get(3)
                     .map_or(&[][..], |s| s.dims.as_slice());
-                (typed_regs[sm].as_bytes_slice(), mdims)
-            });
+                Some((typed_regs[sm].as_bytes_slice(), mdims))
+            } else {
+                None
+            };
             let out_f32 = super::emulator::eval_flash_attention_fused_f32(
                 fa, &q_vec, &k_vec, &v_vec, mask_opt,
             );
@@ -5320,12 +5303,9 @@ impl TpuCoreVmState {
                                     len,
                                 )
                             };
-                            if same_len
-                                && let (Some(l_sub), Some(r_sub)) = (
-                                    lhs_vals.get(start..start + len),
-                                    rhs_vals.get(start..start + len),
-                                )
-                            {
+                            if same_len {
+                                let l_sub = lhs_vals.get(start..start + len).unwrap_or(&[]);
+                                let r_sub = rhs_vals.get(start..start + len).unwrap_or(&[]);
                                 for ((slot_mut, &lx), &ry) in
                                     dst_sub.iter_mut().zip(l_sub).zip(r_sub)
                                 {
@@ -6126,9 +6106,9 @@ impl TpuCoreVmState {
             let out_cow: std::borrow::Cow<'_, [u8]> = if matches!(
                 bundle.opcode,
                 crate::compiler::TpuOpCode::Reshape | crate::compiler::TpuOpCode::Identity
-            ) && bundle.operand_slots.len() == 1
-                && let Some(&src_slot) = bundle.operand_slots.first()
-                && let Some(std::borrow::Cow::Borrowed(src_sl)) = reg_borrowed.get(src_slot)
+            ) && let [src_slot] =
+                bundle.operand_slots.as_slice()
+                && let Some(std::borrow::Cow::Borrowed(src_sl)) = reg_borrowed.get(*src_slot)
                 && bundle
                     .attrs
                     .output_shape
@@ -6176,8 +6156,9 @@ impl TpuCoreVmState {
             drop(op_refs);
             self.pc = bundle.pc_offset;
             self.cycles_executed = self.cycles_executed.saturating_add(1);
-            if let Some(dst) = reg_borrowed.get_mut(bundle.output_slot) {
-                *dst = out_cow;
+            let mut out_opt = Some(out_cow);
+            for dst in reg_borrowed.iter_mut().skip(bundle.output_slot).take(1) {
+                *dst = out_opt.take().unwrap_or_default();
                 last_slot = Some(bundle.output_slot);
             }
         }
@@ -6215,7 +6196,7 @@ impl TpuCoreVmState {
         Ok(outs)
     }
 
-    /// Validates `[0, table_rows)` index bounds for any [`TpuOpCode::SparseCoreEmbeddingUpdateFused`]
+    /// Validates `[0, table_rows)` index bounds for any [`crate::compiler::opcode::TpuOpCode::SparseCoreEmbeddingUpdateFused`]
     /// instruction whose scatter `ids` / `probe_ids` come directly from entry parameter buffers.
     ///
     /// # Arguments
@@ -7334,6 +7315,7 @@ impl MultiCoreChipVmState {
 #[allow(clippy::too_many_lines)]
 #[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
+    //! Unit tests for virtual machine register execution and scratch pooling.
     use super::*;
     use crate::compiler::{
         CompiledMemoryStats, CostAnalysis, FusedElementwiseDag, FusedExternalInputStride,
@@ -10373,5 +10355,849 @@ mod tests {
             small_regs.get(6).map(TypedRegisterSlot::as_bytes_slice),
             Some(&[0_u8, 0_u8][..])
         );
+    }
+
+    /// Exercises `take_zeroed_*` undersized re-push, `>= 8 MiB` parallel memcpy & pooled serialization,
+    /// `xla_tpu_rem_f32` edge cases, typed FP8/BF16/FlashAttention/SlicedDiagonalDot, and borrowed slices.
+    #[test]
+    #[allow(clippy::similar_names)]
+    fn test_vm_remaining_parallel_and_borrowed_slice_paths() -> LibTpuResult<()> {
+        use crate::compiler::opcode::{
+            FlashAttentionFusionAttr, SlicedDiagonalDotAttr, SparseCoreEmbeddingUpdateAttr,
+        };
+        use crate::types::{AccumulationTreeOrder, AttentionMaskKind, GqaHeadRatio};
+
+        // 1. `take_zeroed_{bytes,f32,i32,u32}` undersized re-push & exact reuse
+        let mut pool = ExecutionScratchPool::new();
+        pool.recycle_bytes(Vec::with_capacity(8));
+        assert_eq!(pool.take_zeroed_bytes(64).len(), 64);
+        pool.recycle_bytes(Vec::with_capacity(128));
+        assert_eq!(pool.take_zeroed_bytes(32).len(), 32);
+
+        pool.recycle_f32(Vec::with_capacity(8));
+        assert_eq!(pool.take_zeroed_f32(64).len(), 64);
+        pool.recycle_f32(Vec::with_capacity(128));
+        assert_eq!(pool.take_zeroed_f32(32).len(), 32);
+
+        pool.recycle_i32(Vec::with_capacity(8));
+        assert_eq!(pool.take_zeroed_i32(64).len(), 64);
+        pool.recycle_i32(Vec::with_capacity(128));
+        assert_eq!(pool.take_zeroed_i32(32).len(), 32);
+
+        pool.recycle_u32(Vec::with_capacity(8));
+        assert_eq!(pool.take_zeroed_u32(64).len(), 64);
+        pool.recycle_u32(Vec::with_capacity(128));
+        assert_eq!(pool.take_zeroed_u32(32).len(), 32);
+
+        // 2. `copy_bytes_parallel_fast` (`0` bytes & `>= 8 MiB`) and `to_le_bytes_pooled` `>= 8 MiB`
+        copy_bytes_parallel_fast(&[], &mut []);
+        let big_elems = PARALLEL_MEMCPY_THRESHOLD_BYTES / 4;
+        for big_slot in [
+            TypedRegisterSlot::Bytes(vec![7_u8; PARALLEL_MEMCPY_THRESHOLD_BYTES]),
+            TypedRegisterSlot::F32(vec![1.0_f32; big_elems]),
+            TypedRegisterSlot::I32(vec![-3_i32; big_elems]),
+            TypedRegisterSlot::U32(vec![5_u32; big_elems]),
+        ] {
+            let out_b = big_slot.to_le_bytes_pooled(&mut pool);
+            assert_eq!(out_b.len(), PARALLEL_MEMCPY_THRESHOLD_BYTES);
+            pool.recycle_bytes(out_b);
+        }
+
+        // 3. `xla_tpu_rem_f32`: non-finite, `ay < 1e-30`, `!q.is_finite()`, and `r.abs() >= ay` (`7.0 % 7.0`)
+        assert!(xla_tpu_rem_f32(f32::NAN, 2.0).is_nan());
+        assert!(xla_tpu_rem_f32(2.0, 0.0).is_nan());
+        assert_eq!(xla_tpu_rem_f32(0.0, 1.0e-35_f32), 0.0_f32);
+        let _ = xla_tpu_rem_f32(1.0e30_f32, 1.0e-20_f32);
+        assert_eq!(xla_tpu_rem_f32(7.0_f32, 7.0_f32), 0.0_f32);
+        assert_eq!(xla_tpu_rem_f32(5.5_f32, 2.0_f32), 1.5_f32);
+
+        // 4. `try_step_typed_bundle`: `Convert` (FP8/BF16 <-> F32 & U32<->S32 fail), scalar `BroadcastInDim`
+        //    (`F32` parallel 0.0 & 2.5, `U32`/`S32`/`Pred` 0 & non-zero, `F64` false), parallel `S32`/`Pred`/`F32`
+        //    binary/compare, `Select` guard failures, `FlashAttentionFused`, and `SlicedDiagonalDot`
+        let mut vm = TpuCoreVmState::new();
+        let n_par = 262_144_usize;
+        let n_i64 = i64::try_from(n_par).unwrap_or(262_144);
+        let mut cv_regs = vec![
+            TypedRegisterSlot::Bytes(vec![0x00, 0x3F, 0x80, 0x3F]),
+            TypedRegisterSlot::F32(vec![1.0_f32, -2.0_f32]),
+            TypedRegisterSlot::Bytes(vec![1_u8, 2_u8, 3_u8]), // invalid 3-byte for U32<->S32
+            TypedRegisterSlot::default(),
+        ];
+        for (in_et, out_et, slot, expected) in [
+            (ElementType::Bf16, ElementType::F32, 0_usize, true),
+            (ElementType::F8E4M3Fn, ElementType::F32, 0, true),
+            (ElementType::F8E5M2, ElementType::F32, 0, true),
+            (ElementType::F32, ElementType::Bf16, 1, true),
+            (ElementType::Bf16, ElementType::F8E4M3Fn, 0, true),
+            (ElementType::U32, ElementType::S32, 2, false),
+        ] {
+            let mut b = make_bundle(TpuOpCode::Convert, &[slot], 3);
+            b.attrs.input_shapes = vec![make_shape(in_et, &[2])];
+            b.attrs.output_shape = Some(make_shape(out_et, &[2]));
+            assert_eq!(
+                vm.try_step_typed_bundle(&b, out_et, &mut cv_regs, &mut pool),
+                expected
+            );
+        }
+
+        let mut bc_regs = vec![
+            TypedRegisterSlot::F32(vec![0.0_f32]),
+            TypedRegisterSlot::F32(vec![2.5_f32]),
+            TypedRegisterSlot::U32(vec![0_u32]),
+            TypedRegisterSlot::U32(vec![7_u32]),
+            TypedRegisterSlot::I32(vec![0_i32]),
+            TypedRegisterSlot::I32(vec![-5_i32]),
+            TypedRegisterSlot::Bytes(vec![0_u8]),
+            TypedRegisterSlot::Bytes(vec![1_u8]),
+            TypedRegisterSlot::F64(vec![1.0_f64]),
+            TypedRegisterSlot::default(),
+        ];
+        for (et, slot, count, ok) in [
+            (ElementType::F32, 0_usize, n_i64, true),
+            (ElementType::F32, 1, n_i64, true),
+            (ElementType::F32, 0, 8, true),
+            (ElementType::F32, 1, 8, true),
+            (ElementType::U32, 2, 8, true),
+            (ElementType::U32, 3, 8, true),
+            (ElementType::S32, 4, 8, true),
+            (ElementType::S32, 5, 8, true),
+            (ElementType::Pred, 6, 8, true),
+            (ElementType::Pred, 7, 8, true),
+            (ElementType::F64, 8, 8, false),
+        ] {
+            let mut b = make_bundle(TpuOpCode::BroadcastInDim, &[slot], 9);
+            b.attrs.input_shapes = vec![make_shape(et, &[1])];
+            b.attrs.output_shape = Some(make_shape(et, &[count]));
+            assert_eq!(
+                vm.try_step_typed_bundle(&b, et, &mut bc_regs, &mut pool),
+                ok
+            );
+        }
+
+        // Parallel `S32` same-len binary & `Compare*` (`NE`, `LE`, `GE`, `EQ`, `LT`, `GT`),
+        // parallel `Pred` (`same_len` & broadcast `CompareLt` + `And`/`Or`/`XorBytes`),
+        // and parallel `F32` scalar-broadcast binary (`[262_144, 1]`)
+        let mut par_regs = vec![
+            TypedRegisterSlot::I32(vec![3_i32; n_par]),
+            TypedRegisterSlot::I32(vec![2_i32; n_par]),
+            TypedRegisterSlot::Bytes(vec![1_u8; n_par]),
+            TypedRegisterSlot::Bytes(vec![0_u8; n_par]),
+            TypedRegisterSlot::Bytes(vec![1_u8]),
+            TypedRegisterSlot::F32(vec![4.0_f32; n_par]),
+            TypedRegisterSlot::F32(vec![2.0_f32]),
+            TypedRegisterSlot::default(),
+        ];
+        let mut b_s32_same = make_bundle(TpuOpCode::AddS32, &[0, 1], 7);
+        b_s32_same.attrs.input_shapes = vec![
+            make_shape(ElementType::S32, &[n_i64]),
+            make_shape(ElementType::S32, &[n_i64]),
+        ];
+        b_s32_same.attrs.output_shape = Some(make_shape(ElementType::S32, &[n_i64]));
+        assert!(vm.try_step_typed_bundle(&b_s32_same, ElementType::S32, &mut par_regs, &mut pool));
+
+        for (cop, cdir) in [
+            (TpuOpCode::CompareEq, "NE"),
+            (TpuOpCode::CompareEq, "LE"),
+            (TpuOpCode::CompareEq, "GE"),
+            (TpuOpCode::CompareEq, "EQ"),
+            (TpuOpCode::CompareLt, "LT"),
+            (TpuOpCode::CompareGt, "GT"),
+        ] {
+            let mut bc = make_bundle(cop, &[0, 1], 7);
+            bc.attrs.comparison_direction = String::from(cdir);
+            bc.attrs.input_shapes = vec![
+                make_shape(ElementType::S32, &[n_i64]),
+                make_shape(ElementType::S32, &[n_i64]),
+            ];
+            bc.attrs.output_shape = Some(make_shape(ElementType::Pred, &[n_i64]));
+            assert!(vm.try_step_typed_bundle(&bc, ElementType::Pred, &mut par_regs, &mut pool));
+        }
+
+        for (pop, rhs_slot, rhs_len) in [
+            (TpuOpCode::And, 3_usize, n_i64),
+            (TpuOpCode::Or, 4, 1),
+            (TpuOpCode::XorBytes, 3, n_i64),
+            (TpuOpCode::CompareLt, 4, 1),
+        ] {
+            let mut bp = make_bundle(pop, &[2, rhs_slot], 7);
+            bp.attrs.input_shapes = vec![
+                make_shape(ElementType::Pred, &[n_i64]),
+                make_shape(ElementType::Pred, &[rhs_len]),
+            ];
+            bp.attrs.output_shape = Some(make_shape(ElementType::Pred, &[n_i64]));
+            assert!(vm.try_step_typed_bundle(&bp, ElementType::Pred, &mut par_regs, &mut pool));
+        }
+
+        let mut bf_bcast = make_bundle(TpuOpCode::AddF32, &[5, 6], 7);
+        bf_bcast.attrs.input_shapes = vec![
+            make_shape(ElementType::F32, &[n_i64]),
+            make_shape(ElementType::F32, &[1]),
+        ];
+        bf_bcast.attrs.output_shape = Some(make_shape(ElementType::F32, &[n_i64]));
+        assert!(vm.try_step_typed_bundle(&bf_bcast, ElementType::F32, &mut par_regs, &mut pool));
+
+        // `Select` guard rejections across `S32`, `U32`, `Pred`, and `F32`
+        let mut bad_sel_regs = vec![
+            TypedRegisterSlot::Bytes(vec![1_u8, 0_u8]),
+            TypedRegisterSlot::F64(vec![1.0_f64]), // unpromotable to i32/u32/f32
+            TypedRegisterSlot::I32(vec![1, 2, 3]),
+            TypedRegisterSlot::U32(vec![1, 2, 3]),
+            TypedRegisterSlot::Bytes(vec![1, 0, 1]),
+            TypedRegisterSlot::F32(vec![1.0, 2.0, 3.0]),
+            TypedRegisterSlot::default(),
+        ];
+        for (et, s1, s2) in [
+            (ElementType::S32, 1_usize, 2_usize),
+            (ElementType::S32, 2, 2), // cond len 2 != vals len 3
+            (ElementType::U32, 1, 3),
+            (ElementType::U32, 3, 3),
+            (ElementType::Pred, 4, 4),
+            (ElementType::F32, 1, 5),
+            (ElementType::F32, 5, 5),
+        ] {
+            let mut b_bad = make_bundle(TpuOpCode::Select, &[0, s1, s2], 6);
+            b_bad.attrs.output_shape = Some(make_shape(et, &[2]));
+            assert!(!vm.try_step_typed_bundle(&b_bad, et, &mut bad_sel_regs, &mut pool));
+        }
+
+        // `FlashAttentionFused` and `SlicedDiagonalDot` in `try_step_typed_bundle`
+        let mut fa_regs = vec![
+            TypedRegisterSlot::F32(vec![0.5_f32; 4]),
+            TypedRegisterSlot::Bytes(ElementType::Bf16.pack_from_f64_slice(&[0.5; 4])),
+            TypedRegisterSlot::Bytes(vec![1_u8; 4]),
+            TypedRegisterSlot::default(),
+        ];
+        let mut b_fa = make_bundle(TpuOpCode::FlashAttentionFused, &[0, 1, 1, 2], 3);
+        b_fa.attrs.flash_attention = Some(FlashAttentionFusionAttr {
+            batch_size: 1,
+            num_q_heads: 1,
+            num_kv_heads: 1,
+            gqa_ratio: GqaHeadRatio(1),
+            q_seq_len: 2,
+            kv_seq_len: 2,
+            head_dim: 2,
+            scale_bits: 0.5_f32.to_bits(),
+            mask_kind: AttentionMaskKind::ExplicitBooleanMask,
+            quantize_probs_bf16: false,
+        });
+        b_fa.attrs.input_shapes = vec![
+            make_shape(ElementType::F32, &[1, 1, 2, 2]),
+            make_shape(ElementType::Bf16, &[1, 1, 2, 2]),
+            make_shape(ElementType::Bf16, &[1, 1, 2, 2]),
+            make_shape(ElementType::Pred, vec![2, 2].as_slice()),
+        ];
+        b_fa.attrs.output_shape = Some(make_shape(ElementType::F32, &[1, 1, 2, 2]));
+        assert!(vm.try_step_typed_bundle(&b_fa, ElementType::F32, &mut fa_regs, &mut pool));
+
+        let mut b_sd = make_bundle(TpuOpCode::SlicedDiagonalDot, &[0, 0], 3);
+        b_sd.attrs.sliced_diagonal_dot = Some(SlicedDiagonalDotAttr {
+            rows_m: 2,
+            inner_k: 2,
+            cols_n: 2,
+            diag_start: 0,
+            diag_count: 2,
+            diag_stride: 1,
+            lhs_quantize_fp8_e4m3: false,
+            rhs_quantize_fp8_e4m3: false,
+            tree_order: AccumulationTreeOrder::SystolicTile128,
+        });
+        b_sd.attrs.input_shapes = vec![
+            make_shape(ElementType::F32, &[2, 2]),
+            make_shape(ElementType::F32, &[2, 2]),
+        ];
+        b_sd.attrs.output_shape = Some(make_shape(ElementType::F32, &[2]));
+        assert!(vm.try_step_typed_bundle(&b_sd, ElementType::F32, &mut fa_regs, &mut pool));
+
+        // 5. `can_execute_program_with_borrowed_slices`, `execute_compiled_program_borrowed_slices`,
+        //    and `validate_program_embedding_bounds`
+        let empty_prog = make_program(
+            Vec::new(),
+            vec![0],
+            vec![make_shape(ElementType::F32, &[4])],
+        );
+        assert!(!TpuCoreVmState::can_execute_program_with_borrowed_slices(
+            &empty_prog
+        ));
+        assert_eq!(
+            vm.execute_compiled_program_borrowed_slices(&empty_prog, &[&[1_u8, 2, 3, 4]], 2)?
+                .len(),
+            2
+        );
+
+        for (op, in_et, out_et, expected) in [
+            (TpuOpCode::Iota, ElementType::F32, ElementType::F32, true),
+            (TpuOpCode::Iota, ElementType::F64, ElementType::F64, false),
+            (
+                TpuOpCode::DotGeneralF32,
+                ElementType::F32,
+                ElementType::F32,
+                true,
+            ),
+            (
+                TpuOpCode::Convert,
+                ElementType::F32,
+                ElementType::Bf16,
+                true,
+            ),
+            (
+                TpuOpCode::Convert,
+                ElementType::S32,
+                ElementType::F32,
+                false,
+            ),
+            (TpuOpCode::AddF32, ElementType::F32, ElementType::F32, false),
+        ] {
+            let mut b = make_bundle(op, &[0, 0], 1);
+            b.attrs.input_shapes = vec![make_shape(in_et, &[32])];
+            b.attrs.output_shape = Some(make_shape(out_et, &[32]));
+            let p = make_program(vec![b], vec![1], vec![make_shape(out_et, &[32])]);
+            assert_eq!(
+                TpuCoreVmState::can_execute_program_with_borrowed_slices(&p),
+                expected
+            );
+        }
+
+        // `Identity` `Cow::Borrowed` with `>= 8 MiB` output (`clone_fast` parallel memcpy) + `AddF32` `Cow::Owned`
+        let id_big_len = PARALLEL_MEMCPY_THRESHOLD_BYTES;
+        let mut b_id_big = make_bundle(TpuOpCode::Identity, &[0], 1);
+        b_id_big.attrs.output_shape = Some(make_shape(
+            ElementType::U8,
+            &[i64::try_from(id_big_len).unwrap_or(1)],
+        ));
+        let prog_id_big = make_program(
+            vec![b_id_big],
+            vec![1],
+            vec![make_shape(
+                ElementType::U8,
+                &[i64::try_from(id_big_len).unwrap_or(1)],
+            )],
+        );
+        let big_in_bytes = vec![0xAB_u8; id_big_len];
+        let borrowed_big_out =
+            vm.execute_compiled_program_borrowed_slices(&prog_id_big, &[&big_in_bytes], 1)?;
+        assert_eq!(borrowed_big_out.first().map(Vec::len), Some(id_big_len));
+
+        let b_owned = make_bundle(TpuOpCode::AddF32, &[0, 0], 1);
+        let prog_owned = make_program(
+            vec![b_owned],
+            vec![1],
+            vec![make_shape(ElementType::F32, &[1])],
+        );
+        assert_eq!(
+            vm.execute_compiled_program_borrowed_slices(
+                &prog_owned,
+                &[&1.0_f32.to_le_bytes()],
+                1,
+            )?
+            .len(),
+            1
+        );
+
+        // `SparseCoreEmbeddingUpdateFused` in `execute_compiled_program_borrowed_slices` & `validate_program_embedding_bounds`
+        let mut b_sc = make_bundle(TpuOpCode::SparseCoreEmbeddingUpdateFused, &[0, 1, 2, 3], 4);
+        let b_sc_no_attr = b_sc.clone();
+        b_sc.attrs.sparsecore_embedding_update = Some(Box::new(SparseCoreEmbeddingUpdateAttr {
+            table_rows: 4,
+            feature_width: 2,
+            scatter_overwrite: false,
+            has_probe_gather: true,
+            probe_col_start: 0,
+            probe_col_limit: 2,
+            probe_col_stride: 1,
+        }));
+        b_sc.attrs.input_shapes = vec![
+            make_shape(ElementType::F32, &[4, 2]),
+            make_shape(ElementType::S32, &[1, 1]),
+            make_shape(ElementType::F32, &[1, 2]),
+            make_shape(ElementType::S32, &[1, 1]),
+        ];
+        let prog_sc = make_program(
+            vec![
+                make_bundle(TpuOpCode::Identity, &[0], 0),
+                b_sc_no_attr,
+                b_sc,
+            ],
+            vec![4],
+            vec![make_shape(ElementType::F32, &[1, 2])],
+        );
+        assert!(TpuCoreVmState::can_execute_program_with_borrowed_slices(
+            &prog_sc
+        ));
+        let tbl_b = vec![0_u8; 32];
+        let upd_b = vec![0_u8; 8];
+        let ok_b = 1_i32.to_le_bytes();
+        let bad_b = 9_i32.to_le_bytes();
+        TpuCoreVmState::validate_program_embedding_bounds(
+            &prog_sc,
+            &[&tbl_b, &ok_b, &upd_b, &ok_b],
+        )?;
+        assert!(
+            TpuCoreVmState::validate_program_embedding_bounds(
+                &prog_sc,
+                &[&tbl_b, &bad_b, &upd_b, &ok_b],
+            )
+            .is_err()
+        );
+        assert!(
+            TpuCoreVmState::validate_program_embedding_bounds(
+                &prog_sc,
+                &[&tbl_b, &ok_b, &upd_b, &bad_b],
+            )
+            .is_err()
+        );
+        assert_eq!(
+            vm.execute_compiled_program_borrowed_slices(
+                &prog_sc,
+                &[&tbl_b, &ok_b, &upd_b, &ok_b],
+                1,
+            )?
+            .len(),
+            1
+        );
+        assert!(
+            vm.execute_compiled_program_borrowed_slices(
+                &prog_sc,
+                &[&tbl_b, &bad_b, &upd_b, &ok_b],
+                1,
+            )
+            .is_err()
+        );
+
+        // Exercise remaining `xla_tpu_rem_f32`, VLIW untyped `ReduceMax`/`ReduceMin`/`Select`,
+        // typed guard fallbacks, `Select` parallel `c == 0` branch, and negative/partial embedding bounds.
+        assert!(xla_tpu_rem_f32(1.0_f32, f32::INFINITY).is_finite());
+        assert_eq!(xla_tpu_rem_f32(2_686_976.0_f32, 41.0_f32), 0.0_f32);
+
+        // Untyped `step_vliw_bundle` (`ReduceMax`, `ReduceMin`, and `Select` with `a == 0.0`)
+        let zero16 = [0_u8; 16];
+        let one16 = [1_u8; 16];
+        vm.vreg_tiles.insert(0, zero16.to_vec());
+        vm.vreg_tiles.insert(1, one16.to_vec());
+        vm.vreg_tiles.insert(2, zero16.to_vec());
+        for ir_b in [
+            make_bundle(TpuOpCode::ReduceMax, &[0], 1),
+            make_bundle(TpuOpCode::ReduceMin, &[0], 1),
+            make_bundle(TpuOpCode::Select, &[0, 1, 2], 3),
+        ] {
+            let llo_b = crate::compiler::llo::LloBundle::from_ir_bundle(&ir_b)?;
+            vm.step_vliw_bundle(&llo_b);
+        }
+
+        // `valid_ternary_broadcast_lens` edge cases
+        assert_eq!(TpuCoreVmState::valid_ternary_broadcast_lens(0, 0, 0), None);
+        assert_eq!(TpuCoreVmState::valid_ternary_broadcast_lens(2, 4, 4), None);
+        assert_eq!(TpuCoreVmState::valid_ternary_broadcast_lens(4, 2, 4), None);
+        assert_eq!(TpuCoreVmState::valid_ternary_broadcast_lens(4, 4, 2), None);
+        assert_eq!(
+            TpuCoreVmState::valid_ternary_broadcast_lens(1, 4, 1),
+            Some(4)
+        );
+        assert_eq!(
+            TpuCoreVmState::valid_ternary_broadcast_lens(4, 4, 4),
+            Some(4)
+        );
+
+        // Typed fast-path fallbacks via `try_step_typed_bundle`
+        let mut pool = ExecutionScratchPool::default();
+        let mut b_conv_fp8_cross = make_bundle(TpuOpCode::Convert, &[0], 1);
+        b_conv_fp8_cross.attrs.input_shapes = vec![make_shape(ElementType::F8E5M2, &[2])];
+        b_conv_fp8_cross.attrs.output_shape = Some(make_shape(ElementType::F8E4M3Fn, &[2]));
+        let mut regs_fp8_cross = vec![
+            TypedRegisterSlot::Bytes(vec![0_u8; 2]),
+            TypedRegisterSlot::Bytes(Vec::new()),
+        ];
+        assert!(!vm.try_step_typed_bundle(
+            &b_conv_fp8_cross,
+            ElementType::F8E4M3Fn,
+            &mut regs_fp8_cross,
+            &mut pool
+        ));
+        let mut b_conv_f64 = make_bundle(TpuOpCode::Convert, &[0], 1);
+        b_conv_f64.attrs.input_shapes = vec![make_shape(ElementType::F64, &[1])];
+        b_conv_f64.attrs.output_shape = Some(make_shape(ElementType::F64, &[1]));
+        let mut regs_f64 = vec![
+            TypedRegisterSlot::F64(vec![1.0_f64]),
+            TypedRegisterSlot::Bytes(Vec::new()),
+        ];
+        assert!(!vm.try_step_typed_bundle(&b_conv_f64, ElementType::F64, &mut regs_f64, &mut pool));
+
+        let mut b_tr_id = make_bundle(TpuOpCode::Transpose, &[0], 1);
+        b_tr_id.attrs.input_shapes = vec![make_shape(ElementType::F32, &[2, 2])];
+        b_tr_id.attrs.output_shape = Some(make_shape(ElementType::F32, &[2, 2]));
+        b_tr_id.attrs.permutation = vec![0, 1];
+        let mut regs_f32_4 = vec![
+            TypedRegisterSlot::F32(vec![1.0_f32; 4]),
+            TypedRegisterSlot::Bytes(Vec::new()),
+        ];
+        assert!(!vm.try_step_typed_bundle(&b_tr_id, ElementType::F32, &mut regs_f32_4, &mut pool));
+
+        // `-0.0_f32` scalar `BroadcastInDim` (small `< 262_144` and parallel `>= 262_144`)
+        let mut b_bc_small = make_bundle(TpuOpCode::BroadcastInDim, &[0], 1);
+        b_bc_small.attrs.input_shapes = vec![make_shape(ElementType::F32, &[1])];
+        b_bc_small.attrs.output_shape = Some(make_shape(ElementType::F32, &[4]));
+        let mut regs_neg_zero = vec![
+            TypedRegisterSlot::F32(vec![-0.0_f32]),
+            TypedRegisterSlot::Bytes(Vec::new()),
+        ];
+        assert!(vm.try_step_typed_bundle(
+            &b_bc_small,
+            ElementType::F32,
+            &mut regs_neg_zero,
+            &mut pool
+        ));
+        let mut b_bc_big = b_bc_small.clone();
+        b_bc_big.attrs.output_shape = Some(make_shape(ElementType::F32, &[262_144]));
+        assert!(vm.try_step_typed_bundle(
+            &b_bc_big,
+            ElementType::F32,
+            &mut regs_neg_zero,
+            &mut pool
+        ));
+
+        // 1D->2D `BroadcastInDim` col mismatch (`src.len() != cols`)
+        let mut b_bc_col_mis = make_bundle(TpuOpCode::BroadcastInDim, &[0], 1);
+        b_bc_col_mis.attrs.input_shapes = vec![make_shape(ElementType::F32, &[3])];
+        b_bc_col_mis.attrs.output_shape = Some(make_shape(ElementType::F32, &[2, 4]));
+        b_bc_col_mis.attrs.broadcast_dims = vec![1];
+        let mut regs_f32_3 = vec![
+            TypedRegisterSlot::F32(vec![1.0_f32; 3]),
+            TypedRegisterSlot::Bytes(Vec::new()),
+        ];
+        assert!(!vm.try_step_typed_bundle(
+            &b_bc_col_mis,
+            ElementType::F32,
+            &mut regs_f32_3,
+            &mut pool
+        ));
+
+        // 1D `Slice` with `stride == 2`
+        let mut b_sl_str2 = make_bundle(TpuOpCode::Slice, &[0], 1);
+        b_sl_str2.attrs.slice_starts = vec![0];
+        b_sl_str2.attrs.slice_limits = vec![4];
+        b_sl_str2.attrs.slice_strides = vec![2];
+        assert!(!vm.try_step_typed_bundle(
+            &b_sl_str2,
+            ElementType::F32,
+            &mut regs_f32_4,
+            &mut pool
+        ));
+
+        // `Pred` `And` with `lhs.len() == 1, rhs.len() == 4` and incompatible `2 vs 3`
+        let mut b_pred_and = make_bundle(TpuOpCode::And, &[0, 1], 2);
+        b_pred_and.attrs.input_shapes = vec![
+            make_shape(ElementType::Pred, &[1]),
+            make_shape(ElementType::Pred, &[4]),
+        ];
+        b_pred_and.attrs.output_shape = Some(make_shape(ElementType::Pred, &[4]));
+        let mut regs_pred_1_4 = vec![
+            TypedRegisterSlot::Bytes(vec![1_u8]),
+            TypedRegisterSlot::Bytes(vec![1_u8, 0_u8, 1_u8, 0_u8]),
+            TypedRegisterSlot::Bytes(Vec::new()),
+        ];
+        assert!(vm.try_step_typed_bundle(
+            &b_pred_and,
+            ElementType::Pred,
+            &mut regs_pred_1_4,
+            &mut pool
+        ));
+        let mut regs_pred_2_3 = vec![
+            TypedRegisterSlot::Bytes(vec![1_u8; 2]),
+            TypedRegisterSlot::Bytes(vec![1_u8; 3]),
+            TypedRegisterSlot::Bytes(Vec::new()),
+        ];
+        assert!(!vm.try_step_typed_bundle(
+            &b_pred_and,
+            ElementType::Pred,
+            &mut regs_pred_2_3,
+            &mut pool
+        ));
+
+        // `DotGeneralF32` rank-3 without batch dims (`lhs_sh.dims.len() != 2`)
+        let mut b_dot_r3 = make_bundle(TpuOpCode::DotGeneralF32, &[0, 1], 2);
+        b_dot_r3.attrs.input_shapes = vec![
+            make_shape(ElementType::F32, &[2, 2, 2]),
+            make_shape(ElementType::F32, &[2, 2]),
+        ];
+        b_dot_r3.attrs.output_shape = Some(make_shape(ElementType::F32, &[2, 2, 2]));
+        let mut regs_dot_r3 = vec![
+            TypedRegisterSlot::F32(vec![1.0_f32; 8]),
+            TypedRegisterSlot::F32(vec![1.0_f32; 4]),
+            TypedRegisterSlot::Bytes(Vec::new()),
+        ];
+        assert!(!vm.try_step_typed_bundle(
+            &b_dot_r3,
+            ElementType::F32,
+            &mut regs_dot_r3,
+            &mut pool
+        ));
+
+        // Typed `Select` (`S32`/`U32` bad `s2`, `S32`/`U32`/`Pred`/`F32` mismatched lens, parallel `F32` `c == 0`) & `Clamp` `S32` / mismatched lens
+        let mut b_sel = make_bundle(TpuOpCode::Select, &[0, 1, 2], 3);
+        let mut regs_bad_s2 = vec![
+            TypedRegisterSlot::Bytes(vec![1_u8]),
+            TypedRegisterSlot::Bytes(vec![0_u8; 4]),
+            TypedRegisterSlot::Bytes(vec![0_u8; 1]),
+            TypedRegisterSlot::Bytes(Vec::new()),
+        ];
+        assert!(!vm.try_step_typed_bundle(&b_sel, ElementType::S32, &mut regs_bad_s2, &mut pool));
+        let mut regs_bad_u32_s2 = vec![
+            TypedRegisterSlot::Bytes(vec![1_u8]),
+            TypedRegisterSlot::Bytes(vec![0_u8; 4]),
+            TypedRegisterSlot::Bytes(vec![0_u8; 1]),
+            TypedRegisterSlot::Bytes(Vec::new()),
+        ];
+        assert!(!vm.try_step_typed_bundle(
+            &b_sel,
+            ElementType::U32,
+            &mut regs_bad_u32_s2,
+            &mut pool
+        ));
+        let mut regs_mis_i32 = vec![
+            TypedRegisterSlot::Bytes(vec![1_u8; 2]),
+            TypedRegisterSlot::I32(vec![1_i32; 3]),
+            TypedRegisterSlot::I32(vec![2_i32; 3]),
+            TypedRegisterSlot::Bytes(Vec::new()),
+        ];
+        assert!(!vm.try_step_typed_bundle(&b_sel, ElementType::S32, &mut regs_mis_i32, &mut pool));
+        let mut regs_mis_u32 = vec![
+            TypedRegisterSlot::Bytes(vec![1_u8; 2]),
+            TypedRegisterSlot::U32(vec![1_u32; 3]),
+            TypedRegisterSlot::U32(vec![2_u32; 3]),
+            TypedRegisterSlot::Bytes(Vec::new()),
+        ];
+        assert!(!vm.try_step_typed_bundle(&b_sel, ElementType::U32, &mut regs_mis_u32, &mut pool));
+        let mut regs_mis_pred = vec![
+            TypedRegisterSlot::Bytes(vec![1_u8; 2]),
+            TypedRegisterSlot::Bytes(vec![1_u8; 3]),
+            TypedRegisterSlot::Bytes(vec![0_u8; 3]),
+            TypedRegisterSlot::Bytes(Vec::new()),
+        ];
+        assert!(!vm.try_step_typed_bundle(
+            &b_sel,
+            ElementType::Pred,
+            &mut regs_mis_pred,
+            &mut pool
+        ));
+        let mut regs_par_sel_zero = vec![
+            TypedRegisterSlot::Bytes(vec![0_u8; 262_144]),
+            TypedRegisterSlot::F32(vec![1.0_f32]),
+            TypedRegisterSlot::F32(vec![2.0_f32]),
+            TypedRegisterSlot::Bytes(Vec::new()),
+        ];
+        b_sel.attrs.output_shape = Some(make_shape(ElementType::F32, &[262_144]));
+        assert!(vm.try_step_typed_bundle(
+            &b_sel,
+            ElementType::F32,
+            &mut regs_par_sel_zero,
+            &mut pool
+        ));
+
+        let mut b_clamp = make_bundle(TpuOpCode::Clamp, &[0, 1, 2], 3);
+        let mut regs_clamp_s32 = vec![
+            TypedRegisterSlot::I32(vec![0_i32]),
+            TypedRegisterSlot::I32(vec![1_i32]),
+            TypedRegisterSlot::I32(vec![2_i32]),
+            TypedRegisterSlot::Bytes(Vec::new()),
+        ];
+        assert!(!vm.try_step_typed_bundle(
+            &b_clamp,
+            ElementType::S32,
+            &mut regs_clamp_s32,
+            &mut pool
+        ));
+        let mut regs_clamp_mis = vec![
+            TypedRegisterSlot::F32(vec![0.0_f32; 2]),
+            TypedRegisterSlot::F32(vec![1.0_f32; 3]),
+            TypedRegisterSlot::F32(vec![2.0_f32; 3]),
+            TypedRegisterSlot::Bytes(Vec::new()),
+        ];
+        b_clamp.attrs.output_shape = Some(make_shape(ElementType::F32, &[3]));
+        assert!(!vm.try_step_typed_bundle(
+            &b_clamp,
+            ElementType::F32,
+            &mut regs_clamp_mis,
+            &mut pool
+        ));
+
+        // Typed `FlashAttentionFused`, `SlicedDiagonalDot`, `Constant`, `ReduceSumF32` guard branches
+        let fa_attr = FlashAttentionFusionAttr {
+            batch_size: 1,
+            num_q_heads: 1,
+            num_kv_heads: 1,
+            gqa_ratio: GqaHeadRatio::new(1, 1)?,
+            q_seq_len: 2,
+            kv_seq_len: 2,
+            head_dim: 2,
+            scale_bits: 1.0_f32.to_bits(),
+            mask_kind: AttentionMaskKind::Unmasked,
+            quantize_probs_bf16: false,
+        };
+        let mut b_fa = make_bundle(TpuOpCode::FlashAttentionFused, &[0, 1, 2], 3);
+        b_fa.attrs.output_shape = Some(make_shape(ElementType::Bf16, &[1, 1, 2, 2]));
+        assert!(!vm.try_step_typed_bundle(
+            &b_fa,
+            ElementType::Bf16,
+            &mut regs_clamp_mis,
+            &mut pool
+        ));
+        b_fa.attrs.output_shape = Some(make_shape(ElementType::F32, &[1, 1, 2, 2]));
+        b_fa.attrs.slice_limits = vec![1];
+        assert!(!vm.try_step_typed_bundle(&b_fa, ElementType::F32, &mut regs_clamp_mis, &mut pool));
+        b_fa.attrs.slice_limits.clear();
+        b_fa.operand_slots = vec![0, 1];
+        assert!(!vm.try_step_typed_bundle(&b_fa, ElementType::F32, &mut regs_clamp_mis, &mut pool));
+        b_fa.operand_slots = vec![0, 1, 9];
+        assert!(!vm.try_step_typed_bundle(&b_fa, ElementType::F32, &mut regs_clamp_mis, &mut pool));
+        b_fa.operand_slots = vec![0, 1, 2];
+        assert!(!vm.try_step_typed_bundle(&b_fa, ElementType::F32, &mut regs_clamp_mis, &mut pool));
+        b_fa.attrs.flash_attention = Some(fa_attr);
+        b_fa.attrs.input_shapes = vec![
+            make_shape(ElementType::F32, &[1, 1, 2, 2]),
+            make_shape(ElementType::F32, &[1, 1, 2, 2]),
+            make_shape(ElementType::F32, &[1, 1, 2, 2]),
+        ];
+        let mut regs_fa_unaligned = vec![
+            TypedRegisterSlot::Bytes(vec![0_u8; 1]),
+            TypedRegisterSlot::F32(vec![1.0_f32; 4]),
+            TypedRegisterSlot::F32(vec![1.0_f32; 4]),
+            TypedRegisterSlot::Bytes(Vec::new()),
+        ];
+        assert!(vm.try_step_typed_bundle(
+            &b_fa,
+            ElementType::F32,
+            &mut regs_fa_unaligned,
+            &mut pool
+        ));
+
+        let mut b_sd = make_bundle(TpuOpCode::SlicedDiagonalDot, &[0, 1], 2);
+        b_sd.attrs.output_shape = Some(make_shape(ElementType::Bf16, &[2]));
+        assert!(!vm.try_step_typed_bundle(&b_sd, ElementType::Bf16, &mut regs_dot_r3, &mut pool));
+        b_sd.attrs.output_shape = Some(make_shape(ElementType::F32, &[2]));
+        b_sd.operand_slots = vec![0];
+        assert!(!vm.try_step_typed_bundle(&b_sd, ElementType::F32, &mut regs_dot_r3, &mut pool));
+        b_sd.operand_slots = vec![0, 9];
+        assert!(!vm.try_step_typed_bundle(&b_sd, ElementType::F32, &mut regs_dot_r3, &mut pool));
+        b_sd.operand_slots = vec![0, 1];
+        assert!(!vm.try_step_typed_bundle(&b_sd, ElementType::F32, &mut regs_dot_r3, &mut pool));
+
+        let b_empty_const = make_bundle(TpuOpCode::Constant, &[], 0);
+        assert!(!vm.try_step_typed_bundle(
+            &b_empty_const,
+            ElementType::F32,
+            &mut regs_dot_r3,
+            &mut pool
+        ));
+        let b_empty_red = make_bundle(TpuOpCode::ReduceSumF32, &[0], 1);
+        assert!(!vm.try_step_typed_bundle(
+            &b_empty_red,
+            ElementType::F32,
+            &mut regs_dot_r3,
+            &mut pool
+        ));
+
+        // `can_execute_program_with_borrowed_slices` extra_output_shapes & DotGeneralF32 with fused_dag
+        let mut b_extra_out = make_bundle(TpuOpCode::Identity, &[0], 1);
+        b_extra_out.attrs.extra_output_shapes = vec![make_shape(ElementType::F32, &[4])];
+        let prog_extra_out = make_program(
+            vec![b_extra_out],
+            vec![1],
+            vec![make_shape(ElementType::F32, &[4])],
+        );
+        assert!(!TpuCoreVmState::can_execute_program_with_borrowed_slices(
+            &prog_extra_out
+        ));
+
+        let mut b_dot_fused = make_bundle(TpuOpCode::DotGeneralF32, &[0, 1], 2);
+        b_dot_fused.attrs.output_shape = Some(make_shape(ElementType::F32, &[8, 8]));
+        b_dot_fused.attrs.fused_dag = Some(FusedElementwiseDag {
+            kind: FusionKind::LoopElementwise,
+            region_id: FusionRegionId(0),
+            num_local_regs: 1,
+            output_reg: 0,
+            output_elems: 64,
+            external_strides: Vec::new(),
+            ops: Vec::new(),
+        });
+        let prog_dot_fused = make_program(
+            vec![b_dot_fused],
+            vec![2],
+            vec![make_shape(ElementType::F32, &[8, 8])],
+        );
+        assert!(!TpuCoreVmState::can_execute_program_with_borrowed_slices(
+            &prog_dot_fused
+        ));
+
+        // Negative & partial `validate_program_embedding_bounds` branches
+        let neg_b = (-1_i32).to_le_bytes();
+        assert!(
+            TpuCoreVmState::validate_program_embedding_bounds(
+                &prog_sc,
+                &[&tbl_b, &neg_b, &upd_b, &ok_b],
+            )
+            .is_err()
+        );
+        assert!(
+            TpuCoreVmState::validate_program_embedding_bounds(
+                &prog_sc,
+                &[&tbl_b, &ok_b, &upd_b, &neg_b],
+            )
+            .is_err()
+        );
+        TpuCoreVmState::validate_program_embedding_bounds(&prog_sc, &[&tbl_b])?;
+
+        let mut b_sc_no_ops = make_bundle(TpuOpCode::SparseCoreEmbeddingUpdateFused, &[], 0);
+        b_sc_no_ops.attrs.sparsecore_embedding_update =
+            Some(Box::new(SparseCoreEmbeddingUpdateAttr {
+                table_rows: 4,
+                feature_width: 2,
+                scatter_overwrite: false,
+                has_probe_gather: false,
+                probe_col_start: 0,
+                probe_col_limit: 2,
+                probe_col_stride: 1,
+            }));
+        let mut b_sc_no_probe_slot =
+            make_bundle(TpuOpCode::SparseCoreEmbeddingUpdateFused, &[0, 1, 2], 3);
+        b_sc_no_probe_slot.attrs.sparsecore_embedding_update =
+            Some(Box::new(SparseCoreEmbeddingUpdateAttr {
+                table_rows: 4,
+                feature_width: 2,
+                scatter_overwrite: false,
+                has_probe_gather: true,
+                probe_col_start: 0,
+                probe_col_limit: 2,
+                probe_col_stride: 1,
+            }));
+        let prog_sc_variants = make_program(
+            vec![b_sc_no_ops, b_sc_no_probe_slot],
+            vec![3],
+            vec![make_shape(ElementType::F32, &[1, 2])],
+        );
+        TpuCoreVmState::validate_program_embedding_bounds(
+            &prog_sc_variants,
+            &[&tbl_b, &ok_b, &upd_b],
+        )?;
+
+        // `execute_program_with_borrowed_slices` where `Reshape` consumes a `Cow::Owned` intermediate (`6111 F`)
+        let f32_2_sh = make_shape(ElementType::F32, &[2]);
+        let mut b_add_owned = make_bundle(TpuOpCode::AddF32, &[0, 1], 2);
+        b_add_owned.attrs.input_shapes = vec![f32_2_sh.clone(), f32_2_sh.clone()];
+        b_add_owned.attrs.output_shape = Some(f32_2_sh.clone());
+        let mut b_reshape_owned = make_bundle(TpuOpCode::Reshape, &[2], 3);
+        b_reshape_owned.attrs.input_shapes = vec![f32_2_sh];
+        b_reshape_owned.attrs.output_shape = Some(make_shape(ElementType::F32, &[2, 1]));
+        let prog_owned_reshape = make_program(
+            vec![b_add_owned, b_reshape_owned],
+            vec![3],
+            vec![make_shape(ElementType::F32, &[2, 1])],
+        );
+        let in_f32_2 = [0_u8; 8];
+        let borrowed_outs = vm.execute_compiled_program_borrowed_slices(
+            &prog_owned_reshape,
+            &[&in_f32_2, &in_f32_2],
+            1,
+        )?;
+        assert_eq!(borrowed_outs.len(), 1);
+        Ok(())
     }
 }

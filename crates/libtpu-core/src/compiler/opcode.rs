@@ -951,3 +951,57 @@ pub struct TpuInstructionBundle {
     /// Parsed operation attributes and shape metadata.
     pub attrs: InstructionAttrs,
 }
+
+#[cfg(test)]
+#[cfg_attr(coverage_nightly, coverage(off))]
+mod tests {
+    //! Unit tests for [`DotFp8QuantizeOperands`] operand flags and transitions.
+    use super::*;
+
+    /// Verifies all operand combinations and transitions on [`DotFp8QuantizeOperands`].
+    #[test]
+    fn test_dot_fp8_quantize_operands_methods() {
+        assert!(!DotFp8QuantizeOperands::None.lhs());
+        assert!(!DotFp8QuantizeOperands::None.rhs());
+        assert!(!DotFp8QuantizeOperands::None.any());
+        assert_eq!(
+            DotFp8QuantizeOperands::None.with_lhs(),
+            DotFp8QuantizeOperands::LhsOnly
+        );
+        assert_eq!(
+            DotFp8QuantizeOperands::LhsOnly.with_lhs(),
+            DotFp8QuantizeOperands::LhsOnly
+        );
+        assert_eq!(
+            DotFp8QuantizeOperands::RhsOnly.with_lhs(),
+            DotFp8QuantizeOperands::Both
+        );
+        assert_eq!(
+            DotFp8QuantizeOperands::Both.with_lhs(),
+            DotFp8QuantizeOperands::Both
+        );
+        assert_eq!(
+            DotFp8QuantizeOperands::None.with_rhs(),
+            DotFp8QuantizeOperands::RhsOnly
+        );
+        assert_eq!(
+            DotFp8QuantizeOperands::RhsOnly.with_rhs(),
+            DotFp8QuantizeOperands::RhsOnly
+        );
+        assert_eq!(
+            DotFp8QuantizeOperands::LhsOnly.with_rhs(),
+            DotFp8QuantizeOperands::Both
+        );
+        assert_eq!(
+            DotFp8QuantizeOperands::Both.with_rhs(),
+            DotFp8QuantizeOperands::Both
+        );
+        assert!(DotFp8QuantizeOperands::LhsOnly.lhs());
+        assert!(!DotFp8QuantizeOperands::LhsOnly.rhs());
+        assert!(!DotFp8QuantizeOperands::RhsOnly.lhs());
+        assert!(DotFp8QuantizeOperands::RhsOnly.rhs());
+        assert!(DotFp8QuantizeOperands::Both.lhs());
+        assert!(DotFp8QuantizeOperands::Both.rhs());
+        assert!(DotFp8QuantizeOperands::Both.any());
+    }
+}

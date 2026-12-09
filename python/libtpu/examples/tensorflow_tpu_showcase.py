@@ -262,6 +262,27 @@ class _PjrtClientCompileArgs(ctypes.Structure):
     ]
 
 
+class _PjrtExecuteOptions(ctypes.Structure):
+    """`PJRT_ExecuteOptions` (`136` bytes, `PJRT_Api` `v0.119`)."""
+
+    _fields_ = [
+        ("struct_size", ctypes.c_size_t),
+        ("extension_start", ctypes.c_void_p),
+        ("send_callbacks", ctypes.c_void_p),
+        ("recv_callbacks", ctypes.c_void_p),
+        ("num_send_ops", ctypes.c_size_t),
+        ("num_recv_ops", ctypes.c_size_t),
+        ("launch_id", ctypes.c_int32),
+        ("non_donatable_input_indices", ctypes.c_void_p),
+        ("num_non_donatable_input_indices", ctypes.c_size_t),
+        ("context", ctypes.c_void_p),
+        ("call_location", ctypes.c_char_p),
+        ("num_tasks", ctypes.c_size_t),
+        ("task_ids", ctypes.c_void_p),
+        ("incarnation_ids", ctypes.c_void_p),
+    ]
+
+
 class _PjrtExecuteArgs(ctypes.Structure):
     """`PJRT_LoadedExecutable_Execute_Args` (`80` bytes)."""
 
@@ -275,6 +296,7 @@ class _PjrtExecuteArgs(ctypes.Structure):
         ("num_args", ctypes.c_size_t),
         ("output_lists", ctypes.c_void_p),
         ("device_complete_events", ctypes.c_void_p),
+        ("execute_device", ctypes.c_void_p),
     ]
 
 
@@ -304,6 +326,7 @@ class _SymmetricPjrtStepSession:
         self._api_ptr = 0
         self._client_ptr = 0
         self._exec_ptr = 0
+        self._dev_count = 1
 
     def _invoke(self, slot_offset: int, args: ctypes.Structure) -> bool:
         """Calls a `PJRT_Error* (*)(Args*)` slot on `self._api_ptr`, freeing any returned error.
@@ -331,9 +354,9 @@ class _SymmetricPjrtStepSession:
             Number of addressable TPU devices discovered by `PJRT_Client_AddressableDevices`.
         """
         cdll_obj = ctypes.CDLL(self._library_path)
-        if not isinstance(cdll_obj, ctypes.CDLL):
+        get_api = getattr(cdll_obj, "GetPjrtApi", None)
+        if not callable(get_api):
             return 1
-        get_api = cdll_obj.GetPjrtApi
         get_api.restype = ctypes.c_void_p
         self._api_ptr = int(get_api() or 0)
         self._invoke(0x040, _PjrtInitArgs(ctypes.sizeof(_PjrtInitArgs), None))
@@ -354,49 +377,62 @@ class _SymmetricPjrtStepSession:
             b"mlir",
             4,
         )
-        opts_bytes = b"\x1a\x04\x20\x01\x28\x01"
+        opts_bytes = b""
         comp_args = _PjrtClientCompileArgs(
             ctypes.sizeof(_PjrtClientCompileArgs),
             None,
             self._client_ptr,
             ctypes.pointer(prog),
             opts_bytes,
-            len(opts_bytes),
+            0,
             None,
         )
         if self._invoke(0x0C8, comp_args):
             self._exec_ptr = int(comp_args.executable or 0)
+        self._dev_count = dev_count
         return dev_count
 
     def execute_step(self) -> None:
         """Dispatches one `PJRT_LoadedExecutable_Execute` call and releases output/event handles."""
         if self._exec_ptr == 0:
             return
-        out_buf = ctypes.c_void_p(0)
-        out_row_ptr = ctypes.c_void_p(ctypes.addressof(out_buf))
-        ev_ptr = ctypes.c_void_p(0)
+        n_devs = max(1, self._dev_count)
+        row_arr_ty = ctypes.c_void_p * n_devs
+        in_rows = row_arr_ty()
+        out_bufs = row_arr_ty()
+        out_rows = row_arr_ty(
+            *(
+                ctypes.addressof(out_bufs) + i * ctypes.sizeof(ctypes.c_void_p)
+                for i in range(n_devs)
+            )
+        )
+        events = row_arr_ty()
+        exec_opts = _PjrtExecuteOptions(ctypes.sizeof(_PjrtExecuteOptions))
         exec_args = _PjrtExecuteArgs(
             ctypes.sizeof(_PjrtExecuteArgs),
             None,
             self._exec_ptr,
-            None,
-            None,
-            1,
+            ctypes.addressof(exec_opts),
+            ctypes.addressof(in_rows),
+            n_devs,
             0,
-            ctypes.addressof(out_row_ptr),
-            ctypes.addressof(ev_ptr),
+            ctypes.addressof(out_rows),
+            ctypes.addressof(events),
         )
         self._invoke(0x1E0, exec_args)
-        if ev_ptr.value:
-            self._invoke(
-                0x050,
-                _PjrtHandleDestroyArgs(ctypes.sizeof(_PjrtHandleDestroyArgs), None, ev_ptr.value),
-            )
-        if out_buf.value:
-            self._invoke(
-                0x1F8,
-                _PjrtHandleDestroyArgs(ctypes.sizeof(_PjrtHandleDestroyArgs), None, out_buf.value),
-            )
+        for idx in range(n_devs):
+            ev_val = int(events[idx] or 0)
+            if ev_val != 0:
+                self._invoke(
+                    0x050,
+                    _PjrtHandleDestroyArgs(ctypes.sizeof(_PjrtHandleDestroyArgs), None, ev_val),
+                )
+            buf_val = int(out_bufs[idx] or 0)
+            if buf_val != 0:
+                self._invoke(
+                    0x1F8,
+                    _PjrtHandleDestroyArgs(ctypes.sizeof(_PjrtHandleDestroyArgs), None, buf_val),
+                )
 
     def close(self) -> None:
         """Destroys `PJRT_LoadedExecutable` and `PJRT_Client` cleanly (`0 -> 1 -> 0` ownership)."""

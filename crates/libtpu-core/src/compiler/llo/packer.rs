@@ -333,3 +333,64 @@ impl LloVliwBundlePacker {
         }
     }
 }
+
+#[cfg(test)]
+#[cfg_attr(coverage_nightly, coverage(off))]
+mod tests {
+    //! Unit tests for [`LloVliwBundlePacker`] MXU precision mode packing.
+    use super::*;
+    use crate::compiler::llo::ir::{
+        LloBasicBlock, LloFunctionalUnit, LloIr, LloMicroOp, LloRegOperand,
+    };
+    use crate::compiler::opcode::TpuOpCode;
+    use crate::proto::LloOpcodeProto;
+    use crate::types::{ElementType, MatmulAccIndex, TpuGeneration, VregIndex};
+
+    /// Verifies `MatrixMxu` precision mode packing for `F8E4M3Fn`, `F8E5M2`, and `S8` operands.
+    #[test]
+    fn test_packer_mxu_fp8_and_int8_precision_modes() {
+        let packer = LloVliwBundlePacker::new(TpuGeneration::V6e);
+        for (et, expected_prec) in [
+            (ElementType::F8E4M3Fn, 3_u8),
+            (ElementType::F8E5M2, 4_u8),
+            (ElementType::S8, 2_u8),
+        ] {
+            let ir = LloIr {
+                module_name: String::from("mxu_prec"),
+                generation: TpuGeneration::V6e,
+                blocks: vec![LloBasicBlock {
+                    label: String::from("entry"),
+                    is_loop_body: false,
+                    trip_count: None,
+                    ops: vec![LloMicroOp {
+                        id: 0,
+                        llo_opcode: LloOpcodeProto::OpcodeNone,
+                        tpu_opcode: TpuOpCode::DotGeneralF32,
+                        unit: LloFunctionalUnit::MatrixMxu0,
+                        element_type: et,
+                        predicate: None,
+                        negate_predicate: false,
+                        defs: vec![LloRegOperand::PhysicalMreg(MatmulAccIndex(0))],
+                        uses: vec![
+                            LloRegOperand::PhysicalVreg(VregIndex(0)),
+                            LloRegOperand::PhysicalVreg(VregIndex(1)),
+                        ],
+                        imm_value: 0,
+                        latency_cycles: 8,
+                        memory_space: 0,
+                        hlo_source_name: String::new(),
+                    }],
+                }],
+                next_vreg_id: 1,
+            };
+            let vliw_out = packer.pack_ir(&ir);
+            assert_eq!(
+                vliw_out
+                    .bundles
+                    .first()
+                    .map(|b| b.matrix_slots[0].precision_mode),
+                Some(expected_prec)
+            );
+        }
+    }
+}

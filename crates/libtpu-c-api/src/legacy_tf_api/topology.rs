@@ -4,6 +4,26 @@
 
 use super::*;
 
+/// Applies `/sys/bus/pci/devices` hardware topology defaults to `effective_cfg` when neither
+/// `TPU_CHIPS_PER_HOST_BOUNDS` nor `LIBTPU_INIT_ARGS` is set in the host environment.
+///
+/// # Arguments
+///
+/// * `effective_cfg` - Mutable runtime initialization configuration to update in place.
+/// * `sysfs_pci` - Filesystem path to the PCI sysfs directory (e.g. `/sys/bus/pci/devices`).
+/// * `has_bounds_env` - Whether `TPU_CHIPS_PER_HOST_BOUNDS` is present in the environment.
+/// * `has_init_args_env` - Whether `LIBTPU_INIT_ARGS` is present in the environment.
+fn apply_default_sysfs_topology_if_unconfigured(
+    effective_cfg: &mut TpuInitConfig,
+    sysfs_pci: &std::path::Path,
+    has_bounds_env: bool,
+    has_init_args_env: bool,
+) {
+    if !has_bounds_env && !has_init_args_env && sysfs_pci.exists() {
+        effective_cfg.apply_sysfs_hardware_defaults(sysfs_pci);
+    }
+}
+
 /// Builds a [`TpuTopology`] from a [`TpuInitConfig`].
 ///
 /// # Arguments
@@ -11,14 +31,12 @@ use super::*;
 /// * `cfg` - Runtime configuration describing generation and host/chip bounds.
 fn build_topology_from_config(cfg: &TpuInitConfig) -> TpuTopology {
     let mut effective_cfg = cfg.clone();
-    if std::env::var_os("TPU_CHIPS_PER_HOST_BOUNDS").is_none()
-        && std::env::var_os("LIBTPU_INIT_ARGS").is_none()
-    {
-        let sysfs_pci = std::path::Path::new("/sys/bus/pci/devices");
-        if sysfs_pci.exists() {
-            effective_cfg.apply_sysfs_hardware_defaults(sysfs_pci);
-        }
-    }
+    apply_default_sysfs_topology_if_unconfigured(
+        &mut effective_cfg,
+        std::path::Path::new("/sys/bus/pci/devices"),
+        std::env::var_os("TPU_CHIPS_PER_HOST_BOUNDS").is_some(),
+        std::env::var_os("LIBTPU_INIT_ARGS").is_some(),
+    );
     let hal = SimulatedTpuHal::new(&effective_cfg);
     let spec = hal.topology_spec();
     let core_locations: Vec<TpuCoreLocation> = spec
@@ -1038,4 +1056,25 @@ pub unsafe extern "C" fn TpuTopology_HostLocations(
         // SAFETY: Delegates directly to `TpuHostLocation_Cores`.
         unsafe { TpuHostLocation_Cores(host, core_type, cores_out) }
     });
+}
+
+#[cfg(test)]
+#[cfg_attr(coverage_nightly, coverage(off))]
+mod tests {
+    //! Unit tests for sysfs topology default application branches.
+    use super::*;
+
+    /// Verifies all environment-override and sysfs directory branches in [`apply_default_sysfs_topology_if_unconfigured`].
+    #[test]
+    fn test_apply_default_sysfs_topology_branches() {
+        let mut cfg = TpuInitConfig::default();
+        let existing_dir = std::env::temp_dir();
+        let missing_dir = existing_dir.join("libtpu_rs_nonexistent_sysfs_pci_dir_99999");
+
+        apply_default_sysfs_topology_if_unconfigured(&mut cfg, &existing_dir, true, false);
+        apply_default_sysfs_topology_if_unconfigured(&mut cfg, &existing_dir, false, true);
+        apply_default_sysfs_topology_if_unconfigured(&mut cfg, &missing_dir, false, false);
+        apply_default_sysfs_topology_if_unconfigured(&mut cfg, &existing_dir, false, false);
+        assert!(cfg.chips_per_host_bounds.x >= 1);
+    }
 }

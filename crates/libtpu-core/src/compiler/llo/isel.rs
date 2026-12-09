@@ -1083,7 +1083,14 @@ mod tests {
     use crate::types::Shape;
 
     #[test]
+    #[allow(clippy::too_many_lines)]
     fn test_bitwise_chain_fusion_erf_and_integer_fallback_isel() -> LibTpuResult<()> {
+        use crate::compiler::ast::{
+            AstBlock, AstFunction, AstFunctionType, AstModule, AstOpKind, AstOpResult,
+            AstOperation, AstRegion, DialectKind, MlirAttribute, MosaicDialectAttr, TpuMemorySpace,
+            Visibility,
+        };
+        use crate::compiler::lexer::TokenSpan;
         let u32_attrs = InstructionAttrs {
             output_shape: Some(Shape::new(ElementType::U32, vec![128], None, None)?),
             ..InstructionAttrs::default()
@@ -1164,6 +1171,189 @@ mod tests {
             LloInstructionSelector::map_hlo_mnemonic_to_tpu_opcode("outer_product_f32"),
             TpuOpCode::OuterProductF32
         );
+
+        // Cover `DotGeneralF32` / `SlicedDiagonalDot` FP8 quantize flags, `FlashAttentionFused`,
+        // `DotGeneralF32` FP8 matprep on `V7x` vs `V4`, and Mosaic memory spaces + micro-ops:
+        let fp8_and_fa_bundles = vec![
+            TpuInstructionBundle {
+                pc_offset: 0,
+                opcode: TpuOpCode::DotGeneralF32,
+                operand_slots: vec![0, 1],
+                output_slot: 2,
+                sync_flag_id: 0,
+                attrs: InstructionAttrs {
+                    dot_fp8_quantize: crate::compiler::opcode::DotFp8QuantizeOperands::LhsOnly,
+                    output_shape: Some(Shape::new(ElementType::F32, vec![16, 16], None, None)?),
+                    ..InstructionAttrs::default()
+                },
+            },
+            TpuInstructionBundle {
+                pc_offset: 1,
+                opcode: TpuOpCode::SlicedDiagonalDot,
+                operand_slots: vec![0, 1],
+                output_slot: 3,
+                sync_flag_id: 0,
+                attrs: InstructionAttrs {
+                    sliced_diagonal_dot: Some(crate::compiler::opcode::SlicedDiagonalDotAttr {
+                        rows_m: 16,
+                        inner_k: 16,
+                        cols_n: 16,
+                        diag_start: 0,
+                        diag_count: 8,
+                        diag_stride: 1,
+                        lhs_quantize_fp8_e4m3: false,
+                        rhs_quantize_fp8_e4m3: true,
+                        tree_order: crate::types::AccumulationTreeOrder::SystolicTile128,
+                    }),
+                    output_shape: Some(Shape::new(ElementType::F32, vec![8], None, None)?),
+                    ..InstructionAttrs::default()
+                },
+            },
+            TpuInstructionBundle {
+                pc_offset: 2,
+                opcode: TpuOpCode::SlicedDiagonalDot,
+                operand_slots: vec![0, 1],
+                output_slot: 4,
+                sync_flag_id: 0,
+                attrs: InstructionAttrs {
+                    sliced_diagonal_dot: Some(crate::compiler::opcode::SlicedDiagonalDotAttr {
+                        rows_m: 16,
+                        inner_k: 16,
+                        cols_n: 16,
+                        diag_start: 0,
+                        diag_count: 8,
+                        diag_stride: 1,
+                        lhs_quantize_fp8_e4m3: true,
+                        rhs_quantize_fp8_e4m3: false,
+                        tree_order: crate::types::AccumulationTreeOrder::SystolicTile128,
+                    }),
+                    output_shape: Some(Shape::new(ElementType::F32, vec![8], None, None)?),
+                    ..InstructionAttrs::default()
+                },
+            },
+            TpuInstructionBundle {
+                pc_offset: 3,
+                opcode: TpuOpCode::SlicedDiagonalDot,
+                operand_slots: vec![0, 1],
+                output_slot: 5,
+                sync_flag_id: 0,
+                attrs: InstructionAttrs {
+                    sliced_diagonal_dot: Some(crate::compiler::opcode::SlicedDiagonalDotAttr {
+                        rows_m: 16,
+                        inner_k: 16,
+                        cols_n: 16,
+                        diag_start: 0,
+                        diag_count: 8,
+                        diag_stride: 1,
+                        lhs_quantize_fp8_e4m3: false,
+                        rhs_quantize_fp8_e4m3: false,
+                        tree_order: crate::types::AccumulationTreeOrder::SystolicTile128,
+                    }),
+                    output_shape: Some(Shape::new(ElementType::F32, vec![8], None, None)?),
+                    ..InstructionAttrs::default()
+                },
+            },
+            TpuInstructionBundle {
+                pc_offset: 4,
+                opcode: TpuOpCode::FlashAttentionFused,
+                operand_slots: vec![0, 1, 2],
+                output_slot: 6,
+                sync_flag_id: 0,
+                attrs: InstructionAttrs {
+                    output_shape: Some(Shape::new(ElementType::F32, vec![16, 16], None, None)?),
+                    ..InstructionAttrs::default()
+                },
+            },
+        ];
+        let ir_v7 = selector.select_from_bundles("fp8_fa_v7", &fp8_and_fa_bundles);
+        assert!(ir_v7.blocks.first().map_or(0, |b| b.ops.len()) >= 10);
+        let ir_v4 = LloInstructionSelector::new(TpuGeneration::V4)
+            .select_from_bundles("fp8_fa_v4", &fp8_and_fa_bundles);
+        assert!(ir_v4.blocks.first().map_or(0, |b| b.ops.len()) >= 9);
+
+        // Cover `extract_mosaic_mem_attrs` (`Hbm`, `Vmem`, `Smem`, `Cmem`, `SemaphoreMem`, `TiledLayout`, other)
+        // and `lower_mosaic_ast_op` (`semaphore_wait`, `exp2`, `vector_load`, `vector_store`)
+        let mk_mosaic_op =
+            |mnemonic: &str, attrs: std::collections::BTreeMap<String, MlirAttribute>| {
+                AstOperation {
+                    results: vec![AstOpResult {
+                        name: String::from("%r"),
+                        count: 1,
+                    }],
+                    dialect: DialectKind::TpuMosaic,
+                    mnemonic: String::from(mnemonic),
+                    op_kind: AstOpKind::BarrierOrToken,
+                    operands: Vec::new(),
+                    regions: Vec::new(),
+                    successors: Vec::new(),
+                    attributes: attrs,
+                    signature: AstFunctionType::default(),
+                    location: None,
+                    span: TokenSpan::default(),
+                }
+            };
+        let mut mosaic_ops_list = Vec::new();
+        for (mnem, sp) in [
+            ("tpu.semaphore_wait", TpuMemorySpace::Hbm),
+            ("tpu.exp2", TpuMemorySpace::Vmem),
+            ("tpu.vector_load", TpuMemorySpace::Smem),
+            ("tpu.vector_store", TpuMemorySpace::Cmem),
+            ("tpu.semaphore_signal", TpuMemorySpace::SemaphoreMem),
+        ] {
+            let mut attrs = std::collections::BTreeMap::new();
+            attrs.insert(String::from("tag"), MlirAttribute::Bool(true));
+            attrs.insert(
+                String::from("mem"),
+                MlirAttribute::MosaicAttr(MosaicDialectAttr::MemorySpace(sp)),
+            );
+            attrs.insert(
+                String::from("layout"),
+                MlirAttribute::MosaicAttr(MosaicDialectAttr::TiledLayout {
+                    tiles: vec![vec![8, 128]],
+                    tile_strides: vec![1, 1],
+                }),
+            );
+            mosaic_ops_list.push(mk_mosaic_op(mnem, attrs));
+        }
+        let mosaic_mod = AstModule {
+            name: Some(String::from("m_cov")),
+            functions: vec![AstFunction {
+                name: String::from("kernel"),
+                visibility: Visibility::Public,
+                arguments: Vec::new(),
+                results: Vec::new(),
+                function_attrs: std::collections::BTreeMap::new(),
+                body: AstRegion {
+                    blocks: vec![AstBlock {
+                        label: None,
+                        arguments: Vec::new(),
+                        operations: mosaic_ops_list,
+                        span: TokenSpan::default(),
+                    }],
+                    span: TokenSpan::default(),
+                },
+                span: TokenSpan::default(),
+            }],
+            ..AstModule::default()
+        };
+        let mosaic_ir =
+            selector.select_from_hlo_and_mosaic(&HloModuleProto::default(), Some(&mosaic_mod))?;
+        assert_ne!(mosaic_ir.blocks.len(), 0);
+
+        let bf16_dot = TpuInstructionBundle {
+            pc_offset: 0,
+            opcode: TpuOpCode::DotGeneralF32,
+            operand_slots: vec![0, 1],
+            output_slot: 2,
+            sync_flag_id: 0,
+            attrs: InstructionAttrs {
+                input_shapes: vec![Shape::new(ElementType::Bf16, vec![4, 4], None, None)?],
+                output_shape: Some(Shape::new(ElementType::F32, vec![4, 4], None, None)?),
+                ..InstructionAttrs::default()
+            },
+        };
+        let dot_ir = selector.select_from_bundles("bf16_dot", &[bf16_dot]);
+        assert_ne!(dot_ir.blocks.len(), 0);
         Ok(())
     }
 }

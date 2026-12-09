@@ -3885,4 +3885,123 @@ module @adamw_donate {
             assert!(PJRT_Client_Destroy(ptr::addr_of_mut!(destroy_cli).cast()).is_null());
         }
     }
+
+    /// Verifies `extract_non_donatable_indices` boundary branches and `execute_multi_device_spmd` null-buffer rejection.
+    #[test]
+    fn test_extract_non_donatable_and_spmd_null_buffer_branches() {
+        use crate::pjrt_types::{PJRT_ExecuteOptions, PJRT_LoadedExecutable_Execute_Args};
+        // SAFETY: Valid stack `PJRT_ExecuteOptions` pointers and test C-API handles.
+        unsafe {
+            let opts_small = PJRT_ExecuteOptions {
+                struct_size: 8,
+                extension_start: ptr::null_mut(),
+                send_callbacks: ptr::null(),
+                recv_callbacks: ptr::null(),
+                num_send_ops: 0,
+                num_recv_ops: 0,
+                launch_id: 0,
+                pad: 0,
+                non_donatable_input_indices: ptr::null(),
+                num_non_donatable_input_indices: 0,
+                context: ptr::null_mut(),
+            };
+            assert!(extract_non_donatable_indices(ptr::addr_of!(opts_small)).is_empty());
+
+            let raw_indices = [-1_i64, 2_i64];
+            let mut opts_zero_len = opts_small;
+            opts_zero_len.struct_size = size_of::<PJRT_ExecuteOptions>();
+            opts_zero_len.non_donatable_input_indices = raw_indices.as_ptr();
+            opts_zero_len.num_non_donatable_input_indices = 0;
+            assert!(extract_non_donatable_indices(ptr::addr_of!(opts_zero_len)).is_empty());
+
+            opts_zero_len.num_non_donatable_input_indices = raw_indices.len();
+            assert_eq!(
+                extract_non_donatable_indices(ptr::addr_of!(opts_zero_len)).as_slice(),
+                &[2_usize]
+            );
+
+            // Multi-device SPMD execution with a null input buffer pointer inside `argument_lists`
+            let cfg_opt = CString::new("chips_per_host_bounds").unwrap_or_default();
+            let cfg_val = CString::new("2,1,1").unwrap_or_default();
+            let create_opt = crate::pjrt_types::PJRT_NamedValue {
+                struct_size: size_of::<crate::pjrt_types::PJRT_NamedValue>(),
+                extension_start: ptr::null_mut(),
+                name: cfg_opt.as_ptr(),
+                name_size: cfg_opt.as_bytes().len(),
+                value_type_and_pad: 0,
+                value_payload: cfg_val.as_ptr() as usize,
+                value_size: cfg_val.as_bytes().len(),
+            };
+            let mut cli_args = PJRT_Client_Create_Args {
+                struct_size: size_of::<PJRT_Client_Create_Args>(),
+                extension_start: ptr::null_mut(),
+                create_options: ptr::addr_of!(create_opt).cast(),
+                num_options: 1,
+                kv_get_callback: ptr::null(),
+                kv_get_user_arg: ptr::null_mut(),
+                kv_put_callback: None,
+                kv_put_user_arg: ptr::null_mut(),
+                client: ptr::null_mut(),
+                kv_try_get_callback: ptr::null(),
+                kv_try_get_user_arg: ptr::null_mut(),
+            };
+            assert!(PJRT_Client_Create(ptr::addr_of_mut!(cli_args).cast()).is_null());
+            let client = cli_args.client;
+            let mlir = b"module { func.func @main(%x: tensor<4xf32>) -> tensor<4xf32> { return %x : tensor<4xf32> } }";
+            let fmt = b"mlir";
+            let prog = crate::pjrt_types::PJRT_Program {
+                struct_size: size_of::<crate::pjrt_types::PJRT_Program>(),
+                extension_start: ptr::null_mut(),
+                code: mlir.as_ptr().cast::<std::ffi::c_char>().cast_mut(),
+                code_size: mlir.len(),
+                format: fmt.as_ptr().cast::<std::ffi::c_char>(),
+                format_size: fmt.len(),
+            };
+            let mut comp_args = PJRT_Client_Compile_Args {
+                struct_size: size_of::<PJRT_Client_Compile_Args>(),
+                extension_start: ptr::null_mut(),
+                client,
+                program: ptr::addr_of!(prog),
+                compile_options: ptr::null(),
+                compile_options_size: 0,
+                executable: ptr::null_mut(),
+            };
+            assert!(PJRT_Client_Compile(ptr::addr_of_mut!(comp_args).cast()).is_null());
+            let loaded = comp_args.executable;
+            let n_devs = (*loaded).device_ptrs.len();
+            let null_arg_row: [*const PJRT_Buffer; 1] = [ptr::null()];
+            let arg_rows: Vec<*const *const PJRT_Buffer> = vec![null_arg_row.as_ptr(); n_devs];
+            let mut out_slots: Vec<[*mut PJRT_Buffer; 1]> = vec![[ptr::null_mut()]; n_devs];
+            let mut out_rows: Vec<*mut *mut PJRT_Buffer> =
+                out_slots.iter_mut().map(|r| r.as_mut_ptr()).collect();
+            let mut exec_args = PJRT_LoadedExecutable_Execute_Args {
+                struct_size: size_of::<PJRT_LoadedExecutable_Execute_Args>(),
+                extension_start: ptr::null_mut(),
+                executable: loaded,
+                options: ptr::null_mut(),
+                argument_lists: arg_rows.as_ptr(),
+                num_devices: n_devs,
+                num_args: 1,
+                output_lists: out_rows.as_mut_ptr(),
+                device_complete_events: ptr::null_mut(),
+                execute_device: ptr::null_mut(),
+            };
+            let err_ptr = PJRT_LoadedExecutable_Execute(ptr::addr_of_mut!(exec_args).cast());
+            assert!(!err_ptr.is_null());
+            drop(Box::from_raw(err_ptr));
+
+            let mut del_exec = PJRT_LoadedExecutable_Destroy_Args {
+                struct_size: size_of::<PJRT_LoadedExecutable_Destroy_Args>(),
+                extension_start: ptr::null_mut(),
+                executable: loaded,
+            };
+            assert!(PJRT_LoadedExecutable_Destroy(ptr::addr_of_mut!(del_exec).cast()).is_null());
+            let mut destroy_cli = PJRT_Client_Destroy_Args {
+                struct_size: size_of::<PJRT_Client_Destroy_Args>(),
+                extension_start: ptr::null_mut(),
+                client,
+            };
+            assert!(PJRT_Client_Destroy(ptr::addr_of_mut!(destroy_cli).cast()).is_null());
+        }
+    }
 }

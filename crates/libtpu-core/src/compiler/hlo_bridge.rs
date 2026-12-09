@@ -2025,8 +2025,9 @@ pub fn extract_buffer_donations_from_hlo_proto(
                 && p_sh.on_device_byte_size() == o_sh.on_device_byte_size()
                 && !claimed_params.contains(&p_idx)
                 && !claimed_outputs.contains(&o_idx)
-                && let (Ok(p_u32), Ok(o_u32)) = (u32::try_from(p_idx), u32::try_from(o_idx))
             {
+                let p_u32 = u32::try_from(p_idx).unwrap_or(u32::MAX);
+                let o_u32 = u32::try_from(o_idx).unwrap_or(u32::MAX);
                 claimed_params.insert(p_idx);
                 claimed_outputs.insert(o_idx);
                 pairs.push(BufferDonationPair::new(
@@ -2051,10 +2052,9 @@ pub fn extract_buffer_donations_from_hlo_proto(
             };
             let p_bytes = p_sh.on_device_byte_size();
             for (o_idx, o_sh) in output_shapes.iter().enumerate() {
-                if !claimed_outputs.contains(&o_idx)
-                    && o_sh.on_device_byte_size() == p_bytes
-                    && let (Ok(p_u32), Ok(o_u32)) = (u32::try_from(p_idx), u32::try_from(o_idx))
-                {
+                if !claimed_outputs.contains(&o_idx) && o_sh.on_device_byte_size() == p_bytes {
+                    let p_u32 = u32::try_from(p_idx).unwrap_or(u32::MAX);
+                    let o_u32 = u32::try_from(o_idx).unwrap_or(u32::MAX);
                     claimed_params.insert(p_idx);
                     claimed_outputs.insert(o_idx);
                     pairs.push(BufferDonationPair::new(
@@ -2070,14 +2070,13 @@ pub fn extract_buffer_donations_from_hlo_proto(
 
     if alias_passthrough_params {
         for (o_idx, &slot) in output_slots.iter().enumerate() {
-            if slot < parameter_shapes.len()
+            if let (Some(p_sh), Some(o_sh)) = (parameter_shapes.get(slot), output_shapes.get(o_idx))
                 && !claimed_params.contains(&slot)
                 && !claimed_outputs.contains(&o_idx)
-                && let (Some(p_sh), Some(o_sh)) =
-                    (parameter_shapes.get(slot), output_shapes.get(o_idx))
                 && p_sh.on_device_byte_size() == o_sh.on_device_byte_size()
-                && let (Ok(p_u32), Ok(o_u32)) = (u32::try_from(slot), u32::try_from(o_idx))
             {
+                let p_u32 = u32::try_from(slot).unwrap_or(u32::MAX);
+                let o_u32 = u32::try_from(o_idx).unwrap_or(u32::MAX);
                 claimed_params.insert(slot);
                 claimed_outputs.insert(o_idx);
                 pairs.push(BufferDonationPair::new(

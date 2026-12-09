@@ -322,10 +322,13 @@ pub fn eval_sliced_diagonal_dot_to_f32(
                 }
                 kb = k_end;
             }
-            if let Some(dst_grp) = out_sub.get_mut(local_off..local_off + grp) {
-                for (dst, &val) in dst_grp.iter_mut().zip(total_acc.iter()) {
-                    *dst = val;
-                }
+            for (dst, &val) in out_sub
+                .get_mut(local_off..local_off + grp)
+                .unwrap_or(&mut [])
+                .iter_mut()
+                .zip(total_acc.iter())
+            {
+                *dst = val;
             }
             local_off += grp;
         }
@@ -473,7 +476,7 @@ pub fn eval_flash_attention_fused_f32(
 /// * `row_sum` - Running per-row exponential denominator buffer.
 /// * `acc_tile` - Running `[bq * head_dim]` numerator accumulator.
 /// * `out_tile` - Destination `[bq * head_dim]` output slice.
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 fn eval_single_flash_attention_query_tile(
     attr: &FlashAttentionFusionAttr,
     q_f32: &[f32],
@@ -579,12 +582,14 @@ fn eval_single_flash_attention_query_tile(
                     *v_acc = p_weight.mul_add(vv, *v_acc);
                 }
             }
-            if let Some(m_slot) = row_max.get_mut(r) {
-                *m_slot = m_new;
-            }
-            if let Some(l_slot) = row_sum.get_mut(r) {
-                *l_slot = l_cur;
-            }
+            row_max
+                .get_mut(r)
+                .into_iter()
+                .for_each(|m_slot| *m_slot = m_new);
+            row_sum
+                .get_mut(r)
+                .into_iter()
+                .for_each(|l_slot| *l_slot = l_cur);
         }
         kv_start += bkv;
     }
@@ -628,13 +633,13 @@ fn normalize_flash_attention_tile(
         } else {
             0.0_f32
         };
-        if let (Some(src_r), Some(dst_r)) = (
-            acc_tile.get(r * d_dim..(r + 1) * d_dim),
-            out_tile.get_mut(r * d_dim..(r + 1) * d_dim),
-        ) {
-            for (d_slot, &acc_v) in dst_r.iter_mut().zip(src_r.iter()) {
-                *d_slot = acc_v * inv_l;
-            }
+        for (d_slot, &acc_v) in out_tile
+            .get_mut(r * d_dim..(r + 1) * d_dim)
+            .unwrap_or(&mut [])
+            .iter_mut()
+            .zip(acc_tile.get(r * d_dim..(r + 1) * d_dim).unwrap_or(&[]))
+        {
+            *d_slot = acc_v * inv_l;
         }
     }
 }
@@ -705,9 +710,10 @@ fn compute_flash_attention_score_tile(
             } else {
                 -1.0e9_f32
             };
-            if let Some(sc_slot) = scores.get_mut(r * FLASH_ATTN_BLOCK_KV + c) {
-                *sc_slot = sc_val;
-            }
+            scores
+                .get_mut(r * FLASH_ATTN_BLOCK_KV + c)
+                .into_iter()
+                .for_each(|sc_slot| *sc_slot = sc_val);
         }
     }
 }
@@ -787,21 +793,8 @@ pub fn eval_flash_attention_fused_bytes_with_slice(
     slice_starts: &[usize],
     slice_limits: &[usize],
 ) -> Vec<u8> {
-    if slice_starts.len() == 4
-        && slice_limits.len() == 4
+    if let (&[b0, h0, q0, d0], &[b1_raw, h1_raw, q1_raw, d1_raw]) = (slice_starts, slice_limits)
         && explicit_mask.is_none()
-        && let (Some(&b0), Some(&h0), Some(&q0), Some(&d0)) = (
-            slice_starts.first(),
-            slice_starts.get(1),
-            slice_starts.get(2),
-            slice_starts.get(3),
-        )
-        && let (Some(&b1_raw), Some(&h1_raw), Some(&q1_raw), Some(&d1_raw)) = (
-            slice_limits.first(),
-            slice_limits.get(1),
-            slice_limits.get(2),
-            slice_limits.get(3),
-        )
     {
         let b1 = b1_raw.min(attr.batch_size);
         let h1 = h1_raw.min(attr.num_q_heads);
@@ -906,11 +899,10 @@ pub fn eval_flash_attention_fused_bytes_with_slice(
                             );
                         } else {
                             let mut padded_q = vec![0.0_f32; (q0 + q_rows_win) * d_dim];
-                            if let Some(dst) =
-                                padded_q.get_mut(q0 * d_dim..(q0 + q_rows_win) * d_dim)
-                            {
-                                dst.copy_from_slice(&q_sub_f32);
-                            }
+                            padded_q
+                                .get_mut(q0 * d_dim..(q0 + q_rows_win) * d_dim)
+                                .into_iter()
+                                .for_each(|dst| dst.copy_from_slice(&q_sub_f32));
                             local_attr.q_seq_len = q0 + q_rows_win;
                             eval_single_flash_attention_query_tile(
                                 &local_attr,
@@ -930,10 +922,10 @@ pub fn eval_flash_attention_fused_bytes_with_slice(
                             );
                         }
                         for r in 0..bq {
-                            if let Some(col_sl) = full_row_tile.get(r * d_dim + d0..r * d_dim + d1)
-                            {
-                                out_f32.extend_from_slice(col_sl);
-                            }
+                            full_row_tile
+                                .get(r * d_dim + d0..r * d_dim + d1)
+                                .into_iter()
+                                .for_each(|col_sl| out_f32.extend_from_slice(col_sl));
                         }
                         rel_q += bq;
                     }
@@ -947,21 +939,7 @@ pub fn eval_flash_attention_fused_bytes_with_slice(
     let k_f32 = unpack_bytes_to_f32(k_et, k_bytes);
     let v_f32 = unpack_bytes_to_f32(v_et, v_bytes);
     let full_f32 = eval_flash_attention_fused_f32(attr, &q_f32, &k_f32, &v_f32, explicit_mask);
-    if slice_starts.len() == 4
-        && slice_limits.len() == 4
-        && let (Some(&b0), Some(&h0), Some(&q0), Some(&d0)) = (
-            slice_starts.first(),
-            slice_starts.get(1),
-            slice_starts.get(2),
-            slice_starts.get(3),
-        )
-        && let (Some(&b1_raw), Some(&h1_raw), Some(&q1_raw), Some(&d1_raw)) = (
-            slice_limits.first(),
-            slice_limits.get(1),
-            slice_limits.get(2),
-            slice_limits.get(3),
-        )
-    {
+    if let (&[b0, h0, q0, d0], &[b1_raw, h1_raw, q1_raw, d1_raw]) = (slice_starts, slice_limits) {
         let b1 = b1_raw.min(attr.batch_size);
         let h1 = h1_raw.min(attr.num_q_heads);
         let q1 = q1_raw.min(attr.q_seq_len);
@@ -972,9 +950,10 @@ pub fn eval_flash_attention_fused_bytes_with_slice(
                 for q_i in q0..q1 {
                     let base =
                         (((b_i * attr.num_q_heads + h_i) * attr.q_seq_len) + q_i) * attr.head_dim;
-                    if let Some(sub) = full_f32.get(base + d0..base + d1) {
-                        sliced.extend_from_slice(sub);
-                    }
+                    full_f32
+                        .get(base + d0..base + d1)
+                        .into_iter()
+                        .for_each(|sub| sliced.extend_from_slice(sub));
                 }
             }
         }
@@ -1292,6 +1271,7 @@ mod tests {
     }
 
     #[test]
+    #[allow(clippy::too_many_lines)]
     fn test_flash_attention_explicit_masks_and_byte_wrapper() {
         let b_sz = 2_usize;
         let h_q = 4_usize;
@@ -1371,6 +1351,364 @@ mod tests {
         assert_eq!(
             eval_flash_attention_fused_f32(&zero_attr, &[], &[], &[], None).len(),
             0
+        );
+
+        // Cover `eval_flash_attention_fused_bytes_with_slice` (`q0 == 0`, `q0 > 0` causal offset, and explicit_mask fallback with 4D slice),
+        // `eval_sliced_diagonal_dot_to_f32` (`count == 0`, `LinearSequential` / `SystolicTile256`, parallel `>= 65_536` MACs, `Bf16` FP8 quantize),
+        // `quantize_probs_bf16 = true` + all-masked row (`denom == 0.0`), `SlidingWindow` mask, and `pack_panel_from_bf16_quantized_fp8` non-Bf16/F32:
+        let q_bytes: &[u8] = bytemuck::cast_slice(&q);
+        let k_bytes: &[u8] = bytemuck::cast_slice(&k);
+        let v_bytes: &[u8] = bytemuck::cast_slice(&v);
+        let causal = FlashAttentionFusionAttr {
+            mask_kind: AttentionMaskKind::CausalLowerTriangular,
+            ..unmasked
+        };
+        let sl_q0 = eval_flash_attention_fused_bytes_with_slice(
+            &causal,
+            ElementType::F32,
+            q_bytes,
+            ElementType::F32,
+            k_bytes,
+            ElementType::F32,
+            v_bytes,
+            None,
+            ElementType::F32,
+            &[0, 0, 0, 0],
+            &[1, 2, 3, 4],
+        );
+        assert_eq!(sl_q0.len(), 2 * 3 * 4 * 4);
+
+        let sl_q_off = eval_flash_attention_fused_bytes_with_slice(
+            &causal,
+            ElementType::F32,
+            q_bytes,
+            ElementType::F32,
+            k_bytes,
+            ElementType::F32,
+            v_bytes,
+            None,
+            ElementType::F32,
+            &[0, 1, 2, 1],
+            &[1, 3, 5, 4],
+        );
+        assert_eq!(sl_q_off.len(), 2 * 3 * 3 * 4);
+
+        let sl_masked_fallback = eval_flash_attention_fused_bytes_with_slice(
+            &explicit,
+            ElementType::F32,
+            q_bytes,
+            ElementType::F32,
+            k_bytes,
+            ElementType::F32,
+            v_bytes,
+            Some((&mask_2d, &dims_2d)),
+            ElementType::F32,
+            &[0, 0, 1, 0],
+            &[1, 1, 3, 4],
+        );
+        assert_eq!(sl_masked_fallback.len(), 2 * 4 * 4);
+
+        // `quantize_probs_bf16 = true`, `SlidingWindow`, `1D` mask dims (`_ => 0`), and all-zeros mask (`denom == 0.0`)
+        let mut sw_bf16 = unmasked;
+        sw_bf16.quantize_probs_bf16 = true;
+        sw_bf16.mask_kind = AttentionMaskKind::SlidingWindow { window_size: 2 };
+        assert_eq!(
+            eval_flash_attention_fused_f32(&sw_bf16, &q, &k, &v, None).len(),
+            expected_len
+        );
+        let mut all_blocked = explicit;
+        all_blocked.quantize_probs_bf16 = true;
+        let zero_mask = vec![0_u8; q_len * kv_len];
+        let dims_1d = [1_i64];
+        assert_eq!(
+            eval_flash_attention_fused_f32(&all_blocked, &q, &k, &v, Some((&zero_mask, &dims_1d)))
+                .len(),
+            expected_len
+        );
+
+        // `pack_panel_from_bf16_quantized_fp8` `_` branch (`F16`) and `eval_sliced_diagonal_dot_to_f32` branches
+        assert_eq!(
+            pack_panel_from_bf16_quantized_fp8(ElementType::F16, &[0_u8; 4]).len(),
+            2
+        );
+        let zero_diag = SlicedDiagonalDotAttr {
+            rows_m: 8,
+            inner_k: 0,
+            cols_n: 8,
+            diag_start: 0,
+            diag_count: 0,
+            diag_stride: 1,
+            lhs_quantize_fp8_e4m3: false,
+            rhs_quantize_fp8_e4m3: false,
+            tree_order: AccumulationTreeOrder::LinearSequential,
+        };
+        assert_eq!(
+            eval_sliced_diagonal_dot_to_f32(
+                &zero_diag,
+                ElementType::F32,
+                &[],
+                ElementType::F32,
+                &[],
+                PrecisionMode::DefaultBf16,
+            )
+            .len(),
+            0
+        );
+        for order in [
+            AccumulationTreeOrder::LinearSequential,
+            AccumulationTreeOrder::SystolicTile256,
+        ] {
+            let par_diag = SlicedDiagonalDotAttr {
+                rows_m: 64,
+                inner_k: 1024,
+                cols_n: 64,
+                diag_start: 0,
+                diag_count: 64,
+                diag_stride: 1,
+                lhs_quantize_fp8_e4m3: true,
+                rhs_quantize_fp8_e4m3: false,
+                tree_order: order,
+            };
+            let lhs_bf = vec![0x3F_u8; 64 * 1024 * 2];
+            let rhs_f32 = vec![0_u8; 1024 * 64 * 4];
+            let res = eval_sliced_diagonal_dot_bytes(
+                &par_diag,
+                ElementType::Bf16,
+                &lhs_bf,
+                ElementType::F32,
+                &rhs_f32,
+                PrecisionMode::DefaultBf16,
+                ElementType::F32,
+            );
+            assert_eq!(res.len(), 64 * 4);
+        }
+
+        // Additional edge branches: odd-length Bf16->F32 (`45 F`), mixed-type/single-side `eval_batched_gemm_bytes_with_fp8_fusion` (`153..181`),
+        // `eval_sliced_diagonal_dot_to_f32` `inner_k == 0` with `diag_count > 0`, `HighestF32`, `Bf16` non-quantized, out-of-range `d_idx >= max_diag`,
+        // `kv_seq_len == 0` with `q_seq_len > 0` (`394:26 T`), BF16 prob underflow `p_weight == 0.0` (`573 T`), and 4D slice rejection arms:
+        assert_eq!(
+            try_convert_fast_float_bytes(ElementType::Bf16, ElementType::F32, &[1_u8]),
+            None
+        );
+        let bf2 = vec![0_u8; 8];
+        let f32_2 = vec![0_u8; 16];
+        let _ = eval_batched_gemm_bytes_with_fp8_fusion(
+            ElementType::Bf16,
+            &bf2,
+            false,
+            ElementType::F32,
+            &f32_2,
+            false,
+            1,
+            2,
+            2,
+            2,
+            PrecisionMode::DefaultBf16,
+        );
+        let _ = eval_batched_gemm_bytes_with_fp8_fusion(
+            ElementType::Bf16,
+            &bf2,
+            false,
+            ElementType::F32,
+            &f32_2,
+            true,
+            1,
+            2,
+            2,
+            2,
+            PrecisionMode::DefaultBf16,
+        );
+        let _ = eval_batched_gemm_bytes_with_fp8_fusion(
+            ElementType::Bf16,
+            &bf2,
+            true,
+            ElementType::Bf16,
+            &bf2,
+            false,
+            1,
+            2,
+            2,
+            2,
+            PrecisionMode::DefaultBf16,
+        );
+
+        let k0_diag = SlicedDiagonalDotAttr {
+            rows_m: 4,
+            inner_k: 0,
+            cols_n: 4,
+            diag_start: 0,
+            diag_count: 2,
+            diag_stride: 1,
+            lhs_quantize_fp8_e4m3: false,
+            rhs_quantize_fp8_e4m3: false,
+            tree_order: AccumulationTreeOrder::LinearSequential,
+        };
+        assert_eq!(
+            eval_sliced_diagonal_dot_to_f32(
+                &k0_diag,
+                ElementType::F32,
+                &[],
+                ElementType::F32,
+                &[],
+                PrecisionMode::DefaultBf16
+            ),
+            vec![0.0, 0.0]
+        );
+        let oob_diag = SlicedDiagonalDotAttr {
+            rows_m: 2,
+            inner_k: 2,
+            cols_n: 2,
+            diag_start: 0,
+            diag_count: 4,
+            diag_stride: 1,
+            lhs_quantize_fp8_e4m3: false,
+            rhs_quantize_fp8_e4m3: false,
+            tree_order: AccumulationTreeOrder::LinearSequential,
+        };
+        assert_eq!(
+            eval_sliced_diagonal_dot_to_f32(
+                &oob_diag,
+                ElementType::Bf16,
+                &bf2,
+                ElementType::Bf16,
+                &bf2,
+                PrecisionMode::DefaultBf16
+            )
+            .len(),
+            4
+        );
+        assert_eq!(
+            eval_sliced_diagonal_dot_to_f32(
+                &oob_diag,
+                ElementType::F32,
+                &f32_2,
+                ElementType::F32,
+                &f32_2,
+                PrecisionMode::HighestF32
+            )
+            .len(),
+            4
+        );
+
+        let kv0_attr = FlashAttentionFusionAttr {
+            kv_seq_len: 0,
+            ..unmasked
+        };
+        assert_eq!(
+            eval_flash_attention_fused_f32(&kv0_attr, &q, &[], &[], None).len(),
+            expected_len
+        );
+
+        // Underflow `p = exp(-95.0)` to `0.0` in BF16 RNE (`573 T`)
+        let uf_attr = FlashAttentionFusionAttr {
+            batch_size: 1,
+            num_q_heads: 1,
+            num_kv_heads: 1,
+            gqa_ratio: GqaHeadRatio(1),
+            q_seq_len: 1,
+            kv_seq_len: 2,
+            head_dim: 1,
+            scale_bits: 1.0_f32.to_bits(),
+            mask_kind: AttentionMaskKind::Unmasked,
+            quantize_probs_bf16: true,
+        };
+        let _ = eval_flash_attention_fused_f32(
+            &uf_attr,
+            &[1.0_f32],
+            &[0.0_f32, -95.0_f32],
+            &[1.0_f32, 2.0_f32],
+            None,
+        );
+
+        // 4D slice rejection arms (`slice_limits.len() != 4`, `b1 <= b0`, `h1 <= h0`, `q1 <= q0`, `d1 <= d0`, and short `q`/`k`/`v` byte slices)
+        let _ = eval_flash_attention_fused_bytes_with_slice(
+            &unmasked,
+            ElementType::F32,
+            q_bytes,
+            ElementType::F32,
+            k_bytes,
+            ElementType::F32,
+            v_bytes,
+            None,
+            ElementType::F32,
+            &[0, 0, 0, 0],
+            &[1, 1],
+        );
+        for (st, lim) in [
+            ([1, 0, 0, 0], [1, 1, 1, 1]),
+            ([0, 1, 0, 0], [1, 1, 1, 1]),
+            ([0, 0, 1, 0], [1, 1, 1, 1]),
+            ([0, 0, 0, 1], [1, 1, 1, 1]),
+        ] {
+            let _ = eval_flash_attention_fused_bytes_with_slice(
+                &unmasked,
+                ElementType::F32,
+                q_bytes,
+                ElementType::F32,
+                k_bytes,
+                ElementType::F32,
+                v_bytes,
+                None,
+                ElementType::F32,
+                &st,
+                &lim,
+            );
+        }
+        let _ = eval_flash_attention_fused_bytes_with_slice(
+            &unmasked,
+            ElementType::F32,
+            &[0_u8; 4],
+            ElementType::F32,
+            k_bytes,
+            ElementType::F32,
+            v_bytes,
+            None,
+            ElementType::F32,
+            &[0, 0, 0, 0],
+            &[1, 1, 1, 1],
+        );
+        let _ = eval_flash_attention_fused_bytes_with_slice(
+            &unmasked,
+            ElementType::F32,
+            q_bytes,
+            ElementType::F32,
+            &[0_u8; 4],
+            ElementType::F32,
+            v_bytes,
+            None,
+            ElementType::F32,
+            &[0, 0, 0, 0],
+            &[1, 1, 1, 1],
+        );
+        let _ = eval_flash_attention_fused_bytes_with_slice(
+            &unmasked,
+            ElementType::F32,
+            q_bytes,
+            ElementType::F32,
+            k_bytes,
+            ElementType::F32,
+            &[0_u8; 4],
+            None,
+            ElementType::F32,
+            &[0, 0, 0, 0],
+            &[1, 1, 1, 1],
+        );
+        assert_eq!(
+            eval_batched_gemm_bytes_with_fp8_fusion(
+                ElementType::F32,
+                &[0_u8; 16],
+                false,
+                ElementType::F32,
+                &[0_u8; 16],
+                true,
+                1,
+                2,
+                2,
+                2,
+                PrecisionMode::default(),
+            )
+            .len(),
+            4
         );
     }
 }

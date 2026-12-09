@@ -4489,6 +4489,100 @@ mod tests {
 
             libtpu_rs_executable_destroy(rem_exec);
             libtpu_rs_client_destroy(rem_client);
+
+            // Cover `libtpu_rs_buffer_is_deleted` non-null branch and `libtpu_rs_execute_with_options`
+            // zero-input and non-donatable index branches:
+            let mut opt_client: *mut PJRT_Client = ptr::null_mut();
+            assert_eq!(
+                libtpu_rs_client_create(ptr::addr_of_mut!(opt_client)).code,
+                0
+            );
+            let host_f32 = [1.0_f32];
+            let dims_1 = [1_i64];
+            let mut live_buf: *mut PJRT_Buffer = ptr::null_mut();
+            assert_eq!(
+                libtpu_rs_buffer_from_host(
+                    opt_client,
+                    0,
+                    11,
+                    dims_1.as_ptr(),
+                    1,
+                    host_f32.as_ptr().cast(),
+                    4,
+                    ptr::addr_of_mut!(live_buf),
+                )
+                .code,
+                0
+            );
+            assert!(!libtpu_rs_buffer_is_deleted(live_buf));
+
+            let zero_arg_mlir = b"module { func.func @main() -> tensor<1xf32> { %c = stablehlo.constant dense<[7.0]> : tensor<1xf32> return %c : tensor<1xf32> } }";
+            let mut zero_exec: *mut PJRT_LoadedExecutable = ptr::null_mut();
+            assert_eq!(
+                libtpu_rs_compile(
+                    opt_client,
+                    c"mlir".as_ptr(),
+                    zero_arg_mlir.as_ptr(),
+                    zero_arg_mlir.len(),
+                    ptr::addr_of_mut!(zero_exec),
+                )
+                .code,
+                0
+            );
+            let mut zero_out: *mut PJRT_Buffer = ptr::null_mut();
+            let non_donatable = [0_i64, -1_i64];
+            assert_eq!(
+                libtpu_rs_execute_with_options(
+                    zero_exec,
+                    0,
+                    ptr::null(),
+                    0,
+                    non_donatable.as_ptr(),
+                    0,
+                    ptr::addr_of_mut!(zero_out),
+                    1,
+                )
+                .code,
+                0
+            );
+            libtpu_rs_buffer_destroy(zero_out);
+
+            let mut zero_out2: *mut PJRT_Buffer = ptr::null_mut();
+            assert_eq!(
+                libtpu_rs_execute_with_options(
+                    zero_exec,
+                    0,
+                    ptr::null(),
+                    0,
+                    non_donatable.as_ptr(),
+                    non_donatable.len(),
+                    ptr::addr_of_mut!(zero_out2),
+                    1,
+                )
+                .code,
+                0
+            );
+            libtpu_rs_buffer_destroy(zero_out2);
+            let mut zero_out3: *mut PJRT_Buffer = ptr::null_mut();
+            let live_inputs = [live_buf.cast_const()];
+            assert_eq!(
+                libtpu_rs_execute_with_options(
+                    zero_exec,
+                    0,
+                    live_inputs.as_ptr(),
+                    0,
+                    non_donatable.as_ptr(),
+                    0,
+                    ptr::addr_of_mut!(zero_out3),
+                    1,
+                )
+                .code,
+                0
+            );
+            libtpu_rs_buffer_destroy(zero_out3);
+            libtpu_rs_executable_destroy(zero_exec);
+            libtpu_rs_buffer_destroy(live_buf);
+            libtpu_rs_client_destroy(opt_client);
         }
     }
 }

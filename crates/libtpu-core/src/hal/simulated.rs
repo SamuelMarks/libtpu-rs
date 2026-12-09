@@ -587,8 +587,10 @@ impl TpuHal for SimulatedTpuHal {
             });
         }
         for &in_addr in inputs {
-            if let Some(&cap) = dev.allocation_sizes.get(&in_addr)
-                && let Some(buf) = dev.allocations.get_mut(&in_addr)
+            if let Some((&cap, buf)) = dev
+                .allocation_sizes
+                .get(&in_addr)
+                .zip(dev.allocations.get_mut(&in_addr))
                 && buf.len() < cap
             {
                 buf.resize(cap, 0_u8);
@@ -654,11 +656,11 @@ impl TpuHal for SimulatedTpuHal {
                     out_buf.resize(target_len, 0_u8);
                 }
                 let copy_len = out_buf.len().min(src_bytes.len());
-                if let (Some(dst), Some(src)) =
-                    (out_buf.get_mut(..copy_len), src_bytes.get(..copy_len))
-                {
-                    super::vm::copy_bytes_parallel_fast(src, dst);
-                }
+                out_buf
+                    .get_mut(..copy_len)
+                    .zip(src_bytes.get(..copy_len))
+                    .into_iter()
+                    .for_each(|(dst, src)| super::vm::copy_bytes_parallel_fast(src, dst));
             }
         }
         self.mmio.set_csr(BAR0_CSR_TENSORCORE_PC, u64::from(vm_pc));
@@ -758,6 +760,104 @@ impl TpuHal for SimulatedTpuHal {
                 device_id: device_id.0,
             })?
             .poison_reason = Some(reason);
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+#[cfg_attr(coverage_nightly, coverage(off))]
+mod tests {
+    //! Unit tests for [`SimulatedTpuHal`] non-zero-copy execution fallback.
+    use super::*;
+
+    /// Verifies `SimulatedTpuHal::execute_program` non-zero-copy (`has_zero_copy_op == false`) execution path.
+    #[test]
+    fn test_simulated_hal_non_borrowed_execution_branch() -> LibTpuResult<()> {
+        let hal = SimulatedTpuHal::new(&TpuInitConfig::default());
+        let mut prog = CompiledProgram::compile(
+            "mlir",
+            b"module { func.func @main(%x: tensor<2xf32>) -> tensor<2xf32> { return %x : tensor<2xf32> } }",
+            &[],
+        )?;
+        // Force `can_execute_program_with_borrowed_slices` to return `false` via a `Sort` bundle
+        prog.instruction_bundles
+            .push(crate::compiler::opcode::TpuInstructionBundle {
+                pc_offset: 1,
+                opcode: crate::compiler::opcode::TpuOpCode::Sort,
+                operand_slots: vec![0],
+                output_slot: 0,
+                sync_flag_id: 0,
+                attrs: crate::compiler::opcode::InstructionAttrs {
+                    custom_call_target: String::from("NoOp"),
+                    output_shape: Some(crate::types::Shape::new(
+                        crate::types::ElementType::F32,
+                        vec![2],
+                        None,
+                        None,
+                    )?),
+                    ..crate::compiler::opcode::InstructionAttrs::default()
+                },
+            });
+        assert!(!TpuCoreVmState::can_execute_program_with_borrowed_slices(
+            &prog
+        ));
+        let in_buf = hal.allocate_device_memory(DeviceId(0), MemoryKind::DeviceHbm, ByteSize(8))?;
+        let out_buf =
+            hal.allocate_device_memory(DeviceId(0), MemoryKind::DeviceHbm, ByteSize(8))?;
+        hal.write_device_memory(DeviceId(0), in_buf, &[0_u8; 8])?;
+        hal.execute_program(DeviceId(0), &prog, &[in_buf], &[out_buf])?;
+        hal.deallocate_device_memory(DeviceId(0), in_buf)?;
+        hal.deallocate_device_memory(DeviceId(0), out_buf)?;
+
+        let wide_in =
+            hal.allocate_device_memory(DeviceId(0), MemoryKind::DeviceHbm, ByteSize(8))?;
+        let lazy_mismatch_out =
+            hal.allocate_device_memory(DeviceId(0), MemoryKind::DeviceHbm, ByteSize(16_777_216))?;
+        hal.execute_program(DeviceId(0), &prog, &[wide_in], &[lazy_mismatch_out])?;
+        hal.deallocate_device_memory(DeviceId(0), wide_in)?;
+        hal.deallocate_device_memory(DeviceId(0), lazy_mismatch_out)?;
+
+        // Exercise `>= 16 MiB` lazy HBM allocation paths (`339..351`, `404..413`, `456..457`, `592..594`, `625..627`, `653..654`):
+        let lazy_len = 16_777_216_usize;
+        let lazy_a =
+            hal.allocate_device_memory(DeviceId(0), MemoryKind::DeviceHbm, ByteSize(lazy_len))?;
+        let mut small_read = [1_u8; 16];
+        hal.read_device_memory(DeviceId(0), lazy_a, &mut small_read)?;
+        assert_eq!(small_read, [0_u8; 16]);
+        let mut oversize_read = vec![0_u8; lazy_len + 1];
+        assert!(
+            hal.read_device_memory(DeviceId(0), lazy_a, &mut oversize_read)
+                .is_err()
+        );
+        assert!(
+            hal.write_device_memory(DeviceId(0), lazy_a, &vec![0_u8; lazy_len + 1])
+                .is_err()
+        );
+        hal.write_device_memory(DeviceId(0), lazy_a, &vec![3_u8; lazy_len])?;
+        hal.deallocate_device_memory(DeviceId(0), lazy_a)?;
+
+        let lazy_b =
+            hal.allocate_device_memory(DeviceId(0), MemoryKind::DeviceHbm, ByteSize(lazy_len))?;
+        hal.write_device_memory(DeviceId(0), lazy_b, &[7_u8; 16])?;
+        hal.deallocate_device_memory(DeviceId(0), lazy_b)?;
+
+        // Untouched lazy input (`592 T -> 594`), untouched lazy output (`653 T -> 654`), and invalid input (`625..627`)
+        let lazy_in =
+            hal.allocate_device_memory(DeviceId(0), MemoryKind::DeviceHbm, ByteSize(lazy_len))?;
+        let lazy_out =
+            hal.allocate_device_memory(DeviceId(0), MemoryKind::DeviceHbm, ByteSize(lazy_len))?;
+        assert!(
+            hal.execute_program(
+                DeviceId(0),
+                &prog,
+                &[DeviceAddress(0xDEAD_BEEF)],
+                &[lazy_out]
+            )
+            .is_err()
+        );
+        hal.execute_program(DeviceId(0), &prog, &[lazy_in], &[lazy_out])?;
+        hal.deallocate_device_memory(DeviceId(0), lazy_in)?;
+        hal.deallocate_device_memory(DeviceId(0), lazy_out)?;
         Ok(())
     }
 }

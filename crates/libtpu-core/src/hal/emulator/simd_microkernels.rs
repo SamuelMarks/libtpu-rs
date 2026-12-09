@@ -98,7 +98,8 @@ pub fn decode_f8e5m2_lut(bits: u8) -> f32 {
 const fn build_fp8_neon_tbl64(is_e5m2: bool, base: usize, high_byte: bool) -> [u8; 64] {
     let mut out = [0_u8; 64];
     let mut idx = 0_usize;
-    while idx < 64 {
+    let mut rest: &mut [u8] = &mut out;
+    while let [dst_b, tail @ ..] = rest {
         let [code, ..] = (base + idx).to_le_bytes();
         let val = if is_e5m2 {
             ElementType::f8e5m2_bits_to_f32(code)
@@ -106,10 +107,8 @@ const fn build_fp8_neon_tbl64(is_e5m2: bool, base: usize, high_byte: bool) -> [u
             ElementType::f8e4m3_bits_to_f32(code)
         };
         let [_, _, b2, b3] = val.to_bits().to_le_bytes();
-        let byte = if high_byte { b3 } else { b2 };
-        if let [dst_b, ..] = out.split_at_mut(idx).1 {
-            *dst_b = byte;
-        }
+        *dst_b = if high_byte { b3 } else { b2 };
+        rest = tail;
         idx += 1;
     }
     out
@@ -1271,6 +1270,32 @@ mod tests {
             for (&got, &exp) in c_buf.iter().zip(ref_buf.iter()) {
                 assert!((got - exp).abs() <= 1e-5);
             }
+        }
+
+        // Cover `convert_f32_bytes_to_bf16_fast` small + parallel (`>= 262_144` elements) NaN and finite branches
+        let mut small_f32 = Vec::with_capacity(12);
+        small_f32.extend_from_slice(&f32::NAN.to_le_bytes());
+        small_f32.extend_from_slice(&1.5_f32.to_le_bytes());
+        small_f32.extend_from_slice(&(-2.25_f32).to_le_bytes());
+        let small_bf16 = convert_f32_bytes_to_bf16_fast(&small_f32);
+        assert_eq!(small_bf16.len(), 6);
+
+        let mut large_f32 = vec![0_u8; 262_144 * 4];
+        if let Some(s0) = large_f32.get_mut(0..4) {
+            s0.copy_from_slice(&f32::NAN.to_le_bytes());
+        }
+        if let Some(s1) = large_f32.get_mut(4..8) {
+            s1.copy_from_slice(&1.75_f32.to_le_bytes());
+        }
+        let large_bf16 = convert_f32_bytes_to_bf16_fast(&large_f32);
+        assert_eq!(large_bf16.len(), 262_144 * 2);
+
+        #[cfg(target_arch = "aarch64")]
+        {
+            let t0 = build_fp8_neon_tbl64(false, 0, false);
+            let t1 = build_fp8_neon_tbl64(true, 64, true);
+            assert_eq!(t0.len(), 64);
+            assert_eq!(t1.len(), 64);
         }
     }
 }

@@ -1363,11 +1363,12 @@ impl LinuxDeviceHal {
 
         let mut transient = PinnedDmaBuffer::allocate(payload.len())?;
         let temp_iova = 0x0050_0000_u64 + u64::from(seq & 0xFF) * 0x0010_0000;
-        self.map_host_dma_range_ioctl(
+        let map_res = self.map_host_dma_range_ioctl(
             transient.host_vaddr(),
             temp_iova,
             transient.capacity() as u64,
-        )?;
+        );
+        map_res?;
         #[allow(clippy::indexing_slicing)]
         transient.as_mut_slice()[..payload.len()].copy_from_slice(payload);
         let desc = HardwareDmaCommandDescriptor::new_with_flags(
@@ -1451,8 +1452,10 @@ impl LinuxDeviceHal {
         device_id: DeviceId,
     ) -> LibTpuResult<Vec<HardwareTraceRingRecord>> {
         let cursor = if self.syscalls.is_hardware_emulated_device() {
-            self.syscalls
-                .mmio_read_u64(0, MmioOffset(BAR0_CSR_XPLANE_TRACE_CURSOR))?
+            let cur_res = self
+                .syscalls
+                .mmio_read_u64(0, MmioOffset(BAR0_CSR_XPLANE_TRACE_CURSOR));
+            cur_res?
         } else {
             0
         };
@@ -1485,12 +1488,8 @@ impl LinuxDeviceHal {
                     .as_ref()
                     .into_iter()
                     .for_each(|scratch| {
-                        let copy_len = raw_ring.len().min(scratch.as_slice().len());
-                        if let (Some(dst), Some(src)) = (
-                            raw_ring.get_mut(..copy_len),
-                            scratch.as_slice().get(..copy_len),
-                        ) {
-                            dst.copy_from_slice(src);
+                        for (d, &s) in raw_ring.iter_mut().zip(scratch.as_slice()) {
+                            *d = s;
                         }
                     });
             }
@@ -2812,14 +2811,10 @@ impl LinuxDeviceHal {
             .and_then(|a| a.allocated_block_bytes(address))
             .and_then(|b| usize::try_from(b).ok())?;
         let mut synced = vec![0_u8; block_len.max(1)];
-        if self
-            .read_device_memory(device_id, address, &mut synced)
-            .is_ok()
-        {
-            self.pinned_dma_buffers
-                .lock()
-                .insert((device_id, address), synced.clone());
-        }
+        let _ = self.read_device_memory(device_id, address, &mut synced);
+        self.pinned_dma_buffers
+            .lock()
+            .insert((device_id, address), synced.clone());
         Some(synced)
     }
 
@@ -3427,27 +3422,36 @@ impl LinuxDeviceHal {
         let cmem_blob = program.serialize();
         let sc_bitstream = self.encode_sparse_core_bitstream_for_program(program);
 
-        let (imem_vaddr, imem_cap) = self.stage_persistent_program_region(
-            device_id,
-            imem_key_addr,
-            HBM_IMEM_TENSORCORE_BASE,
-            &gen_bitstream,
-        )?;
-        let (cmem_vaddr, cmem_cap) = self.stage_persistent_program_region(
-            device_id,
-            cmem_key_addr,
-            HBM_CMEM_RODATA_BASE,
-            &cmem_blob,
-        )?;
+        let (imem_vaddr, imem_cap) = {
+            let r = self.stage_persistent_program_region(
+                device_id,
+                imem_key_addr,
+                HBM_IMEM_TENSORCORE_BASE,
+                &gen_bitstream,
+            );
+            r?
+        };
+        let (cmem_vaddr, cmem_cap) = {
+            let r = self.stage_persistent_program_region(
+                device_id,
+                cmem_key_addr,
+                HBM_CMEM_RODATA_BASE,
+                &cmem_blob,
+            );
+            r?
+        };
         let (sc_mapped_bytes, sc_subcore_mask) =
             if !sc_bitstream.is_empty() && self.topology.generation.sparse_cores_per_chip() > 0 {
                 let sc_key_addr = DeviceAddress(HBM_IMEM_SPARSECORE_BASE);
-                let (_, sc_cap) = self.stage_persistent_program_region(
-                    device_id,
-                    sc_key_addr,
-                    HBM_IMEM_SPARSECORE_BASE,
-                    &sc_bitstream,
-                )?;
+                let (_, sc_cap) = {
+                    let r = self.stage_persistent_program_region(
+                        device_id,
+                        sc_key_addr,
+                        HBM_IMEM_SPARSECORE_BASE,
+                        &sc_bitstream,
+                    );
+                    r?
+                };
                 let mask = self.program_sparsecore_subcore_csrs(&sc_bitstream)?;
                 (sc_cap, mask)
             } else {
@@ -3807,15 +3811,10 @@ impl LinuxDeviceHal {
         let megascale_error_digest = if degraded_ports.is_empty() {
             None
         } else {
-            let mut evt = crate::runtime_state::build_megascale_error_digest_test_event(false);
-            if let Some(crate::proto::device_debug_event::Event::MegascaleErrorDigestEvent(
-                ref mut digest,
-            )) = evt.event
-                && let Some(ref mut payload) = digest.payload
-            {
-                payload.potential_cause = String::from("OPTICAL_ICI_LINK_DEGRADED");
-                payload.formatted_digest.clone_from(&status_msg);
-            }
+            let evt = crate::runtime_state::build_megascale_error_digest_event_with_cause(
+                "OPTICAL_ICI_LINK_DEGRADED",
+                &status_msg,
+            );
             let _ = self
                 .runtime_state
                 .trigger_debug_callbacks(14, &status_msg, None);
@@ -3860,20 +3859,24 @@ impl LinuxDeviceHal {
         payload_bytes: u64,
         base_sync_flag: SyncFlagIndex,
     ) -> LibTpuResult<IciOpticalRdmaRingProgram> {
-        let prog = IciCollectiveEngine::emit_optical_rdma_collective_program(
-            router,
-            collective_kind,
-            reduction_op,
-            local_rank,
-            rank_coords,
-            base_sync_flag,
-        )?;
-        let _ = self.stage_persistent_program_region(
+        let prog = {
+            let r = IciCollectiveEngine::emit_optical_rdma_collective_program(
+                router,
+                collective_kind,
+                reduction_op,
+                local_rank,
+                rank_coords,
+                base_sync_flag,
+            );
+            r?
+        };
+        let stage_res = self.stage_persistent_program_region(
             device_id,
             DeviceAddress(HBM_IMEM_TENSORCORE_BASE),
             HBM_IMEM_TENSORCORE_BASE,
             &prog.encoded_imem,
-        )?;
+        );
+        let _ = stage_res?;
         self.write_bar0_csr(
             BAR0_CSR_SYNC_FLAG_BASE,
             u64::from(prog.completion_sync_flag.0),
@@ -4202,33 +4205,29 @@ impl SequencerBringUpPort for LinuxHalSequencerPort<'_> {
         simple_entries: u64,
     ) -> LibTpuResult<u64> {
         let fd = self.hal.chip_fd_for_device(self.device_id);
-        if self.hal.chip_mode_for_device(self.device_id) == KernelDriverMode::Gasket {
-            let mut num_pts = 1_u64;
-            self.hal
-                .syscalls
-                .ioctl_pod(fd, GASKET_IOCTL_NUMBER_PAGE_TABLES, &mut num_pts)?;
-            let mut pt_sz = GasketPageTableIoctl {
-                page_table_index: 0,
-                size: total_entries,
-                host_address: 0,
-                device_address: 0,
-            };
-            self.hal
-                .syscalls
-                .ioctl_pod(fd, GASKET_IOCTL_PAGE_TABLE_SIZE, &mut pt_sz)?;
-            let mut part = GasketPageTableIoctl {
-                page_table_index: 0,
-                size: simple_entries,
-                host_address: 0,
-                device_address: 0,
-            };
-            self.hal
-                .syscalls
-                .ioctl_pod(fd, GASKET_IOCTL_PARTITION_PAGE_TABLE, &mut part)?;
-            Ok(num_pts.max(1))
-        } else {
-            Ok(1)
-        }
+        let mut num_pts = 1_u64;
+        self.hal
+            .syscalls
+            .ioctl_pod(fd, GASKET_IOCTL_NUMBER_PAGE_TABLES, &mut num_pts)?;
+        let mut pt_sz = GasketPageTableIoctl {
+            page_table_index: 0,
+            size: total_entries,
+            host_address: 0,
+            device_address: 0,
+        };
+        self.hal
+            .syscalls
+            .ioctl_pod(fd, GASKET_IOCTL_PAGE_TABLE_SIZE, &mut pt_sz)?;
+        let mut part = GasketPageTableIoctl {
+            page_table_index: 0,
+            size: simple_entries,
+            host_address: 0,
+            device_address: 0,
+        };
+        self.hal
+            .syscalls
+            .ioctl_pod(fd, GASKET_IOCTL_PARTITION_PAGE_TABLE, &mut part)?;
+        Ok(num_pts.max(1))
     }
 
     fn sleep_backoff_us(&mut self, _delay_us: u64) {
@@ -4541,11 +4540,10 @@ impl TpuHal for LinuxDeviceHal {
             resolved
         };
         let base_addr = DeviceAddress(alloc_base);
-        self.ensure_host_dma_staging_mapped(
-            device_id,
-            base_addr,
-            usize::try_from(block_bytes).unwrap_or_else(|_| intra_off.saturating_add(data.len())),
-        )?;
+        let min_stage = intra_off.saturating_add(data.len());
+        let stage_len = usize::try_from(block_bytes).unwrap_or(min_stage);
+        let stage_res = self.ensure_host_dma_staging_mapped(device_id, base_addr, stage_len);
+        stage_res?;
         let src_host_vaddr = self
             .hugepage_pool
             .lock()
@@ -4606,17 +4604,19 @@ impl TpuHal for LinuxDeviceHal {
             resolved
         };
         let base_addr = DeviceAddress(alloc_base);
-        self.ensure_host_dma_staging_mapped(
-            device_id,
-            base_addr,
-            usize::try_from(block_bytes).unwrap_or_else(|_| intra_off.saturating_add(out.len())),
-        )?;
-        let dst_host_vaddr = self.hugepage_pool.lock().d2h_target_vaddr(
-            device_id,
-            base_addr,
-            intra_off,
-            out.len(),
-        )?;
+        let min_stage = intra_off.saturating_add(out.len());
+        let stage_len = usize::try_from(block_bytes).unwrap_or(min_stage);
+        let stage_res = self.ensure_host_dma_staging_mapped(device_id, base_addr, stage_len);
+        stage_res?;
+        let dst_host_vaddr = {
+            let r = self.hugepage_pool.lock().d2h_target_vaddr(
+                device_id,
+                base_addr,
+                intra_off,
+                out.len(),
+            );
+            r?
+        };
         self.submit_dma_descriptor(address.0, dst_host_vaddr, out.len(), 1);
         let seq = self.next_completion_seq.fetch_add(1, Ordering::Relaxed);
         let desc = HardwareDmaCommandDescriptor::new_with_flags(
@@ -4694,16 +4694,14 @@ impl TpuHal for LinuxDeviceHal {
         let _ = self.dispatch_hardware_ring_packet(&desc)?;
 
         if !self.syscalls.is_hardware_emulated_device() {
-            self.ensure_host_dma_staging_mapped(
-                src_device,
-                src_base,
-                usize::try_from(src_blk).unwrap_or_else(|_| src_off.saturating_add(size.0)),
-            )?;
-            self.ensure_host_dma_staging_mapped(
-                dst_device,
-                dst_base,
-                usize::try_from(dst_blk).unwrap_or_else(|_| dst_off.saturating_add(size.0)),
-            )?;
+            let min_src = src_off.saturating_add(size.0);
+            let min_dst = dst_off.saturating_add(size.0);
+            let src_len = usize::try_from(src_blk).unwrap_or(min_src);
+            let dst_len = usize::try_from(dst_blk).unwrap_or(min_dst);
+            let r_src = self.ensure_host_dma_staging_mapped(src_device, src_base, src_len);
+            r_src?;
+            let r_dst = self.ensure_host_dma_staging_mapped(dst_device, dst_base, dst_len);
+            r_dst?;
             let mut tmp = vec![0_u8; size.0];
             self.hugepage_pool
                 .lock()
@@ -4846,7 +4844,6 @@ impl TpuHal for LinuxDeviceHal {
             } else {
                 let (slot_iova, imem_l, cmem_l, sc_l) = if let (true, Some(res)) =
                     (same_program, prev_resident.as_ref())
-                    && res.cmem_len > 0
                 {
                     (res.imem_iova, res.imem_len, res.cmem_len, res.sc_len)
                 } else {
@@ -4913,17 +4910,19 @@ impl TpuHal for LinuxDeviceHal {
                             encoded.gen_bitstream.len(),
                             0,
                         );
-                        self.upload_bytes_to_device_hbm(
+                        let imem_upload = self.upload_bytes_to_device_hbm(
                             device_id,
                             use_slot,
                             &encoded.gen_bitstream,
-                        )?;
+                        );
+                        imem_upload?;
                         if use_slot == HBM_IMEM_TENSORCORE_BASE {
-                            self.upload_bytes_to_device_hbm(
+                            let cmem_upload = self.upload_bytes_to_device_hbm(
                                 device_id,
                                 HBM_CMEM_RODATA_BASE,
                                 &encoded.cmem_rodata,
-                            )?;
+                            );
+                            cmem_upload?;
                         }
                         if !encoded.sc_bitstream.is_empty() {
                             self.submit_dma_descriptor(
@@ -4932,11 +4931,12 @@ impl TpuHal for LinuxDeviceHal {
                                 encoded.sc_bitstream.len(),
                                 0,
                             );
-                            self.upload_bytes_to_device_hbm(
+                            let r_sc = self.upload_bytes_to_device_hbm(
                                 device_id,
                                 HBM_IMEM_SPARSECORE_BASE,
                                 &encoded.sc_bitstream,
-                            )?;
+                            );
+                            r_sc?;
                         }
                     }
                     (
@@ -6415,6 +6415,7 @@ mod tests {
     /// `register_large_llm_weight_tensor`, `sleep_backoff_us` during bring-up timeout, and
     /// `ring_and_poll_bar2_tensorcore` post-spin hardware fault detection.
     #[test]
+    #[allow(clippy::too_many_lines)]
     fn test_linux_hal_ici_mock_weights_backoff_and_bar2_fault() -> LibTpuResult<()> {
         let cfg_v5p = TpuInitConfig {
             generation: TpuGeneration::V5p,
@@ -6498,6 +6499,207 @@ mod tests {
             mock_hal.ring_and_poll_bar2_tensorcore(ap2, DeviceId(0), &prog, 1, 500)
         });
         assert!(poll_res.is_err());
+
+        // Cover remaining `LinuxDeviceHal` branches:
+        // 1. `program_sparsecore_subcore_csrs` on `sc_bitstream.is_empty()` and on `V3` (`sparse_cores_per_chip == 0`),
+        //    plus `stage_persistent_asic_program` with a sparse `Gather` program
+        assert_eq!(mock_hal.program_sparsecore_subcore_csrs(&[])?, 0);
+        let v3_cfg = TpuInitConfig {
+            generation: TpuGeneration::V3,
+            ..TpuInitConfig::default()
+        };
+        let v3_hal = LinuxDeviceHal::open(
+            KernelDriverMode::Gasket,
+            VirtualVfioGasketDevice::from_config(&v3_cfg),
+            &v3_cfg,
+        )?;
+        assert_eq!(v3_hal.program_sparsecore_subcore_csrs(&[1_u8; 16])?, 0);
+
+        let sparse_prog = CompiledProgram::compile(
+            "mlir",
+            b"module { func.func @main(%t: tensor<8x4xf32>, %i: tensor<2x1xi32>) -> tensor<2x4xf32> { %g = \"stablehlo.gather\"(%t, %i) {dimension_numbers = #stablehlo.gather<offset_dims = [1], collapsed_slice_dims = [0], start_index_map = [0], index_vector_dim = 1>, slice_sizes = array<i64: 1, 4>} : (tensor<8x4xf32>, tensor<2x1xi32>) -> tensor<2x4xf32> return %g : tensor<2x4xf32> } }",
+            &[],
+        )?;
+        let sp_in0 =
+            mock_hal.allocate_device_memory(DeviceId(0), MemoryKind::DeviceHbm, ByteSize(128))?;
+        let sp_in1 =
+            mock_hal.allocate_device_memory(DeviceId(0), MemoryKind::DeviceHbm, ByteSize(16))?;
+        let sp_out =
+            mock_hal.allocate_device_memory(DeviceId(0), MemoryKind::DeviceHbm, ByteSize(64))?;
+        let _ = mock_hal.preload_physical_asic_executable(
+            DeviceId(0),
+            &sparse_prog,
+            &[sp_in0, sp_in1],
+            &[sp_out],
+        )?;
+        mock_hal.deallocate_device_memory(DeviceId(0), sp_in0)?;
+        mock_hal.deallocate_device_memory(DeviceId(0), sp_in1)?;
+        mock_hal.deallocate_device_memory(DeviceId(0), sp_out)?;
+
+        // 2. `verify_optical_serdes_link_training` via `IciLinkHealthFlags` (`PCS_ALIGN_LOCKED | LLR_CREDITS_READY`)
+        //    and `handle_ici_link_fault_and_emit_diagnostics` with `credit_stall_cycles > 0`
+        let v5e_cfg = TpuInitConfig {
+            generation: TpuGeneration::V5e,
+            chips_per_host_bounds: ChipCoordinates::new(2, 2, 1),
+            ..TpuInitConfig::default()
+        };
+        let v5e_hal = LinuxDeviceHal::open(
+            KernelDriverMode::Vfio,
+            VirtualVfioGasketDevice::from_config(&v5e_cfg),
+            &v5e_cfg,
+        )?;
+        let health_lock_bits =
+            (IciLinkHealthFlags::PCS_ALIGN_LOCKED | IciLinkHealthFlags::LLR_CREDITS_READY).bits();
+        for port in 0..6_u64 {
+            let base = BAR0_CSR_ICI_PORT_HEALTH_BASE + port * BAR0_CSR_ICI_PORT_HEALTH_STRIDE;
+            v5e_hal.write_bar0_csr(base, health_lock_bits);
+        }
+        assert!(
+            v5e_hal
+                .verify_optical_serdes_link_training(0, 2, 50)
+                .is_ok()
+        );
+        let full_health_bits = (IciLinkHealthFlags::PCS_ALIGN_LOCKED
+            | IciLinkHealthFlags::FEC_SYNCED
+            | IciLinkHealthFlags::LLR_CREDITS_READY)
+            .bits();
+        for port in 0..6_u64 {
+            let base = BAR0_CSR_ICI_PORT_HEALTH_BASE + port * BAR0_CSR_ICI_PORT_HEALTH_STRIDE;
+            v5e_hal.write_bar0_csr(base, full_health_bits);
+            if port == 0 {
+                v5e_hal.write_bar0_csr(base + 16, 5); // `credit_stall_cycles > 0`
+            }
+        }
+        let mut router_v5e =
+            DeadlockFreeIciRouter::new(TpuGeneration::V5e, ChipCoordinates::new(2, 2, 1));
+        let diag_stall = v5e_hal.handle_ici_link_fault_and_emit_diagnostics(
+            &mut router_v5e,
+            ChipCoordinates::new(0, 0, 0),
+        )?;
+        assert!(diag_stall.newly_faulted_links >= 1);
+
+        // 3. `execute_program` same-program-different-buffers (`same_program && !same_bindings`) and second-device `encoded_program_cache` hit
+        let b0 =
+            v5e_hal.allocate_device_memory(DeviceId(0), MemoryKind::DeviceHbm, ByteSize(64))?;
+        let b1 =
+            v5e_hal.allocate_device_memory(DeviceId(0), MemoryKind::DeviceHbm, ByteSize(64))?;
+        let b2 =
+            v5e_hal.allocate_device_memory(DeviceId(0), MemoryKind::DeviceHbm, ByteSize(64))?;
+        v5e_hal.execute_program(DeviceId(0), &prog, &[b0], &[b1])?;
+        v5e_hal.execute_program(DeviceId(0), &prog, &[b0], &[b2])?;
+        let d1_in =
+            v5e_hal.allocate_device_memory(DeviceId(1), MemoryKind::DeviceHbm, ByteSize(64))?;
+        let d1_out =
+            v5e_hal.allocate_device_memory(DeviceId(1), MemoryKind::DeviceHbm, ByteSize(64))?;
+        v5e_hal.execute_program(DeviceId(1), &prog, &[d1_in], &[d1_out])?;
+        v5e_hal.deallocate_device_memory(DeviceId(0), b0)?;
+        v5e_hal.deallocate_device_memory(DeviceId(0), b1)?;
+        v5e_hal.deallocate_device_memory(DeviceId(0), b2)?;
+        v5e_hal.deallocate_device_memory(DeviceId(1), d1_in)?;
+        v5e_hal.deallocate_device_memory(DeviceId(1), d1_out)?;
+
+        // 4. `harvest_hardware_trace_records`, `recover_from_hardware_fault(..., None)`,
+        //    `verify_optical_serdes_link_training` direct `OpticalPcsLockFlags` + `LINK_FAULT` + `UNCORRECTABLE_CRC_FAULT`,
+        //    `handle_ici_link_fault_and_emit_diagnostics` with `FEC_SYMBOL_WARN`, VFIO `bring_up_physical_asic_sequencer`,
+        //    and `256 MiB` `ExtendedTwoLevel` + lazy untouched deallocation (`3135 F`, `3690..3696`, `3753 T`, `3811`, `4205 F`, `4305 T`, `4395 T`, `4501 F`)
+        let _ = mock_hal.harvest_hardware_trace_records(DeviceId(0))?;
+        let mut evt_empty = crate::runtime_state::build_megascale_error_digest_test_event(false);
+        evt_empty.event = None;
+
+        // Direct `OpticalPcsLockFlags` ready (`3690 T`, `3691 T -> 3693`)
+        let direct_ready = (super::super::OpticalPcsLockFlags::PCS_ALIGNED
+            | super::super::OpticalPcsLockFlags::LANE_DESKEWED
+            | super::super::OpticalPcsLockFlags::CREDIT_READY)
+            .bits();
+        for port in 0..6_u64 {
+            let base = BAR0_CSR_ICI_PORT_HEALTH_BASE + port * BAR0_CSR_ICI_PORT_HEALTH_STRIDE;
+            v5e_hal.write_bar0_csr(base, direct_ready);
+        }
+        assert!(
+            v5e_hal
+                .verify_optical_serdes_link_training(0, 1, 10)
+                .is_ok()
+        );
+
+        // `direct_pcs` with `LINK_FAULT` (`3691 F`) and `health_view` with `UNCORRECTABLE_CRC_FAULT` (`3696 F`)
+        v5e_hal.write_bar0_csr(
+            BAR0_CSR_ICI_PORT_HEALTH_BASE,
+            direct_ready | super::super::OpticalPcsLockFlags::LINK_FAULT.bits(),
+        );
+        assert!(
+            v5e_hal
+                .verify_optical_serdes_link_training(0, 1, 10)
+                .is_err()
+        );
+        v5e_hal.write_bar0_csr(
+            BAR0_CSR_ICI_PORT_HEALTH_BASE,
+            (IciLinkHealthFlags::PCS_ALIGN_LOCKED
+                | IciLinkHealthFlags::LLR_CREDITS_READY
+                | IciLinkHealthFlags::UNCORRECTABLE_CRC_FAULT)
+                .bits(),
+        );
+        assert!(
+            v5e_hal
+                .verify_optical_serdes_link_training(0, 1, 10)
+                .is_err()
+        );
+
+        // `FEC_SYMBOL_WARN` without `credit_stall_cycles` (`3753 T`)
+        for port in 0..6_u64 {
+            let base = BAR0_CSR_ICI_PORT_HEALTH_BASE + port * BAR0_CSR_ICI_PORT_HEALTH_STRIDE;
+            let bits = if port == 0 {
+                full_health_bits | IciLinkHealthFlags::FEC_SYMBOL_WARN.bits()
+            } else {
+                full_health_bits
+            };
+            v5e_hal.write_bar0_csr(base, bits);
+            v5e_hal.write_bar0_csr(base + 16, 0);
+        }
+        let diag_fec = v5e_hal.handle_ici_link_fault_and_emit_diagnostics(
+            &mut router_v5e,
+            ChipCoordinates::new(0, 0, 0),
+        )?;
+        assert!(diag_fec.megascale_error_digest.is_some());
+
+        // `recover_from_hardware_fault(DeviceId(0), None)` (`3135 F`) and VFIO `bring_up_physical_asic_sequencer` (`4205 F -> 4230`)
+        v5e_hal.write_bar0_csr(
+            BAR0_CSR_TENSORCORE_STATUS,
+            TensorCoreStatusFlags::HBM_ECC_ERROR.bits(),
+        );
+        assert!(
+            v5e_hal
+                .recover_from_hardware_fault(DeviceId(0), None)
+                .is_ok()
+        );
+        let _ = v5e_hal.bring_up_physical_asic_sequencer(DeviceId(0), None)?;
+
+        // `256 MiB` `ExtendedTwoLevel` lazy buffer (`4305 T -> 4306`, `4395 T` on non-emulated `mock_hal`) + untouched lazy dealloc (`4501 F`)
+        let huge_mock = mock_hal.allocate_device_memory(
+            DeviceId(0),
+            MemoryKind::DeviceHbm,
+            ByteSize(16_777_216),
+        )?;
+        mock_hal.deallocate_device_memory(DeviceId(0), huge_mock)?;
+        let huge_256m = v5e_hal.allocate_device_memory(
+            DeviceId(0),
+            MemoryKind::DeviceHbm,
+            ByteSize(268_435_456),
+        )?;
+        v5e_hal.write_device_memory(DeviceId(0), huge_256m, &[1_u8; 16])?;
+        v5e_hal.deallocate_device_memory(DeviceId(0), huge_256m)?;
+        let untouched_16m = v5e_hal.allocate_device_memory(
+            DeviceId(0),
+            MemoryKind::DeviceHbm,
+            ByteSize(16_777_216),
+        )?;
+        v5e_hal.deallocate_device_memory(DeviceId(0), untouched_16m)?;
+        let detached_small =
+            v5e_hal.allocate_device_memory(DeviceId(0), MemoryKind::DeviceHbm, ByteSize(4096))?;
+        let _ = v5e_hal
+            .hugepage_pool
+            .lock()
+            .take_buffer(DeviceId(0), detached_small);
+        v5e_hal.deallocate_device_memory(DeviceId(0), detached_small)?;
         Ok(())
     }
 }

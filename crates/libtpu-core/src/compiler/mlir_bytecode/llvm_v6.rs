@@ -7331,7 +7331,7 @@ module @mesh_axes_and_bcast {
                 RawV6Attr::Str(String::from("jax.buffer_donor")),
                 RawV6Attr::Int(-1),
                 RawV6Attr::Int(0),
-                RawV6Attr::Dict(vec![(0, 1), (2, 3), (2, 4), (1, 1)]),
+                RawV6Attr::Dict(vec![(0, 1), (0, 0), (2, 3), (2, 4), (1, 1)]),
                 RawV6Attr::Array(vec![5]),
                 RawV6Attr::Str(String::from("arg_attrs")),
                 RawV6Attr::Dict(vec![(7, 6)]),
@@ -7421,5 +7421,55 @@ module @mesh_axes_and_bcast {
                 RawV6Type::Float(expected)
             );
         }
+
+        // Cover `tag == 20` scalable vector type branch (`283:16 T`) and non-custom Section 3 type (`3354:12 F`)
+        let mut scalable_vec_payload = uv(20);
+        scalable_vec_payload.extend(uv(0));
+        scalable_vec_payload.extend(uv(1));
+        scalable_vec_payload.extend(uv(8));
+        scalable_vec_payload.extend(uv(0));
+        assert_eq!(
+            decode_v6_type("builtin", &scalable_vec_payload),
+            RawV6Type::Tensor(vec![4], 0)
+        );
+
+        let mut non_cust_ty = MLIR_BYTECODE_MAGIC.to_vec();
+        non_cust_ty.extend(uv(5));
+        non_cust_ty.extend_from_slice(b"MLIR20\0");
+        let s0_nc = {
+            let mut b = uv(2);
+            b.extend(uv(15));
+            b.extend(uv(8));
+            b.extend_from_slice(b"builtin\0builtin.module\0");
+            b
+        };
+        let s1_nc = {
+            let mut b = uv(1);
+            b.extend(uv(0));
+            b.extend(uv(1));
+            b.extend(uv(0));
+            b.extend(uv(1));
+            b.extend(uv(2));
+            b
+        };
+        let s2_nc = b"f8E4M3FN\0".to_vec();
+        let s3_nc = {
+            let mut b = uv(0);
+            b.extend(uv(1));
+            b.extend(uv(0));
+            b.extend(uv(1));
+            b.extend(uv((s2_nc.len() as u64) << 1)); // `is_cust == false`
+            b
+        };
+        let mut s4_nc = uv(0);
+        s4_nc.extend(uv(0));
+        s4_nc.push(0x00);
+        s4_nc.extend(uv(0));
+        non_cust_ty.extend(build_section(0, &s0_nc, None));
+        non_cust_ty.extend(build_section(1, &s1_nc, None));
+        non_cust_ty.extend(build_section(2, &s2_nc, None));
+        non_cust_ty.extend(build_section(3, &s3_nc, None));
+        non_cust_ty.extend(build_section(4, &s4_nc, None));
+        assert!(decode_llvm_mlir_v6_to_text(&non_cust_ty).is_some());
     }
 }

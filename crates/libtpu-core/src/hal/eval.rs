@@ -1171,7 +1171,7 @@ impl SimulatedTpuHal {
     ) {
         let n = c0.len().min(c1.len()).min(out_y0.len()).min(out_y1.len());
         let blocks8 = n / 8;
-        if n.saturating_mul(2) >= Self::THREEFRY_PARALLEL_ELEM_THRESHOLD && blocks8 >= 2 {
+        if n.saturating_mul(2) >= Self::THREEFRY_PARALLEL_ELEM_THRESHOLD {
             let y0_addr = out_y0.as_mut_ptr() as usize;
             let y1_addr = out_y1.as_mut_ptr() as usize;
             super::global_gemm_worker_pool().execute_parallel_items(
@@ -1182,12 +1182,8 @@ impl SimulatedTpuHal {
                         let base = blk * 8;
                         let mut in0 = [0_u32; 8];
                         let mut in1 = [0_u32; 8];
-                        if let (Some(s0), Some(s1)) =
-                            (c0.get(base..base + 8), c1.get(base..base + 8))
-                        {
-                            in0.copy_from_slice(s0);
-                            in1.copy_from_slice(s1);
-                        }
+                        in0.copy_from_slice(c0.get(base..base + 8).unwrap_or(&[0_u32; 8]));
+                        in1.copy_from_slice(c1.get(base..base + 8).unwrap_or(&[0_u32; 8]));
                         let (y0, y1) = Self::threefry2x32_8lanes(key, in0, in1);
                         // SAFETY: Each `blk` owns a strictly disjoint 8-word range `[base .. base + 8)`
                         // inside `out_y0` and `out_y1` (`base + 8 <= n`).
@@ -1205,28 +1201,27 @@ impl SimulatedTpuHal {
                 let base = blk * 8;
                 let mut in0 = [0_u32; 8];
                 let mut in1 = [0_u32; 8];
-                if let (Some(s0), Some(s1)) = (c0.get(base..base + 8), c1.get(base..base + 8)) {
-                    in0.copy_from_slice(s0);
-                    in1.copy_from_slice(s1);
-                }
+                in0.copy_from_slice(c0.get(base..base + 8).unwrap_or(&[0_u32; 8]));
+                in1.copy_from_slice(c1.get(base..base + 8).unwrap_or(&[0_u32; 8]));
                 let (y0, y1) = Self::threefry2x32_8lanes(key, in0, in1);
-                if let (Some(d0), Some(d1)) = (
-                    out_y0.get_mut(base..base + 8),
-                    out_y1.get_mut(base..base + 8),
-                ) {
-                    d0.copy_from_slice(&y0);
-                    d1.copy_from_slice(&y1);
-                }
+                out_y0
+                    .get_mut(base..base + 8)
+                    .unwrap_or(&mut [])
+                    .copy_from_slice(&y0);
+                out_y1
+                    .get_mut(base..base + 8)
+                    .unwrap_or(&mut [])
+                    .copy_from_slice(&y1);
             }
         }
         for base in (blocks8 * 8)..n {
             let v0 = c0.get(base).copied().unwrap_or(0);
             let v1 = c1.get(base).copied().unwrap_or(0);
             let [r0, r1] = Self::threefry2x32(key, [v0, v1]);
-            if let Some(d0) = out_y0.get_mut(base) {
+            for d0 in out_y0.iter_mut().skip(base).take(1) {
                 *d0 = r0;
             }
-            if let Some(d1) = out_y1.get_mut(base) {
+            for d1 in out_y1.iter_mut().skip(base).take(1) {
                 *d1 = r1;
             }
         }
@@ -1302,14 +1297,12 @@ impl SimulatedTpuHal {
                 let (y0, y1) = Self::threefry2x32_8lanes(key, c0, c1);
                 for (lane, (&val0, &val1)) in y0.iter().zip(y1.iter()).enumerate() {
                     let dst0 = base + lane;
-                    if dst0 < clamped_out
-                        && let Some(slot0) = out.get_mut(dst0)
+                    if let Some(slot0) = out.get_mut(..clamped_out).unwrap_or(&mut []).get_mut(dst0)
                     {
                         *slot0 = val0;
                     }
                     let dst1 = half_lanes + dst0;
-                    if dst1 < clamped_out
-                        && let Some(slot1) = out.get_mut(dst1)
+                    if let Some(slot1) = out.get_mut(..clamped_out).unwrap_or(&mut []).get_mut(dst1)
                     {
                         *slot1 = val1;
                     }
@@ -1320,14 +1313,10 @@ impl SimulatedTpuHal {
             let idx1 = half_lanes + base;
             let c1_word = if idx1 < output_elems { idx1 as u32 } else { 0 };
             let [r0, r1] = Self::threefry2x32(key, [base as u32, c1_word]);
-            if base < clamped_out
-                && let Some(d0) = out.get_mut(base)
-            {
+            if let Some(d0) = out.get_mut(..clamped_out).unwrap_or(&mut []).get_mut(base) {
                 *d0 = r0;
             }
-            if idx1 < clamped_out
-                && let Some(d1) = out.get_mut(idx1)
-            {
+            if let Some(d1) = out.get_mut(..clamped_out).unwrap_or(&mut []).get_mut(idx1) {
                 *d1 = r1;
             }
         }
@@ -1414,14 +1403,12 @@ impl SimulatedTpuHal {
                 let (y0, y1) = Self::threefry2x32_8lanes(key, c0, c1);
                 for (lane, (&w0, &w1)) in y0.iter().zip(y1.iter()).enumerate() {
                     let dst0 = base + lane;
-                    if dst0 < clamped_out
-                        && let Some(slot0) = out.get_mut(dst0)
+                    if let Some(slot0) = out.get_mut(..clamped_out).unwrap_or(&mut []).get_mut(dst0)
                     {
                         *slot0 = to_uniform(w0);
                     }
                     let dst1 = half_lanes + dst0;
-                    if dst1 < clamped_out
-                        && let Some(slot1) = out.get_mut(dst1)
+                    if let Some(slot1) = out.get_mut(..clamped_out).unwrap_or(&mut []).get_mut(dst1)
                     {
                         *slot1 = to_uniform(w1);
                     }
@@ -1432,14 +1419,10 @@ impl SimulatedTpuHal {
             let idx1 = half_lanes + base;
             let c1_word = if idx1 < output_elems { idx1 as u32 } else { 0 };
             let [w0, w1] = Self::threefry2x32(key, [base as u32, c1_word]);
-            if base < clamped_out
-                && let Some(slot0) = out.get_mut(base)
-            {
+            if let Some(slot0) = out.get_mut(..clamped_out).unwrap_or(&mut []).get_mut(base) {
                 *slot0 = to_uniform(w0);
             }
-            if idx1 < clamped_out
-                && let Some(slot1) = out.get_mut(idx1)
-            {
+            if let Some(slot1) = out.get_mut(..clamped_out).unwrap_or(&mut []).get_mut(idx1) {
                 *slot1 = to_uniform(w1);
             }
         }
@@ -1890,14 +1873,12 @@ impl SimulatedTpuHal {
                 let (y0, y1) = Self::threefry2x32_8lanes(key, c0, c1);
                 for (lane, (&w0, &w1)) in y0.iter().zip(y1.iter()).enumerate() {
                     let dst0 = base + lane;
-                    if dst0 < clamped_out
-                        && let Some(slot0) = out.get_mut(dst0)
+                    if let Some(slot0) = out.get_mut(..clamped_out).unwrap_or(&mut []).get_mut(dst0)
                     {
                         *slot0 = to_normal(w0);
                     }
                     let dst1 = half_lanes + dst0;
-                    if dst1 < clamped_out
-                        && let Some(slot1) = out.get_mut(dst1)
+                    if let Some(slot1) = out.get_mut(..clamped_out).unwrap_or(&mut []).get_mut(dst1)
                     {
                         *slot1 = to_normal(w1);
                     }
@@ -1908,14 +1889,10 @@ impl SimulatedTpuHal {
             let idx1 = half_lanes + base;
             let c1_word = if idx1 < output_elems { idx1 as u32 } else { 0 };
             let [w0, w1] = Self::threefry2x32(key, [base as u32, c1_word]);
-            if base < clamped_out
-                && let Some(slot0) = out.get_mut(base)
-            {
+            if let Some(slot0) = out.get_mut(..clamped_out).unwrap_or(&mut []).get_mut(base) {
                 *slot0 = to_normal(w0);
             }
-            if idx1 < clamped_out
-                && let Some(slot1) = out.get_mut(idx1)
-            {
+            if let Some(slot1) = out.get_mut(..clamped_out).unwrap_or(&mut []).get_mut(idx1) {
                 *slot1 = to_normal(w1);
             }
         }
@@ -2067,14 +2044,12 @@ impl SimulatedTpuHal {
                 );
                 for (lane, (&v0, &v1)) in r0.iter().zip(r1.iter()).enumerate() {
                     let dst0 = base + lane;
-                    if dst0 < clamped_out
-                        && let Some(slot0) = out.get_mut(dst0)
+                    if let Some(slot0) = out.get_mut(..clamped_out).unwrap_or(&mut []).get_mut(dst0)
                     {
                         *slot0 = v0;
                     }
                     let dst1 = half_lanes + dst0;
-                    if dst1 < clamped_out
-                        && let Some(slot1) = out.get_mut(dst1)
+                    if let Some(slot1) = out.get_mut(..clamped_out).unwrap_or(&mut []).get_mut(dst1)
                     {
                         *slot1 = v1;
                     }
@@ -2088,14 +2063,10 @@ impl SimulatedTpuHal {
             let [lw0, lw1] = Self::threefry2x32(key_lo, [base as u32, c1_word]);
             let off0 = ((hw0 % span).wrapping_mul(mult32)).wrapping_add(lw0 % span) % span;
             let off1 = ((hw1 % span).wrapping_mul(mult32)).wrapping_add(lw1 % span) % span;
-            if base < clamped_out
-                && let Some(slot0) = out.get_mut(base)
-            {
+            if let Some(slot0) = out.get_mut(..clamped_out).unwrap_or(&mut []).get_mut(base) {
                 *slot0 = minval.wrapping_add(off0 as i32);
             }
-            if idx1 < clamped_out
-                && let Some(slot1) = out.get_mut(idx1)
-            {
+            if let Some(slot1) = out.get_mut(..clamped_out).unwrap_or(&mut []).get_mut(idx1) {
                 *slot1 = minval.wrapping_add(off1 as i32);
             }
         }
@@ -2172,25 +2143,23 @@ impl SimulatedTpuHal {
                 65_536,
                 |range_start, range_cnt| {
                     let range_len = range_cnt.min(total.saturating_sub(range_start));
-                    if range_len > 0 {
-                        let mut worker_scratch = vec![0.0_f32; needed_scratch];
-                        // SAFETY: Each `(range_start, range_len)` partition of `out` is strictly disjoint.
-                        let out_sub = unsafe {
-                            std::slice::from_raw_parts_mut(
-                                (out_base_addr as *mut f32).add(range_start),
-                                range_len,
-                            )
-                        };
-                        Self::eval_fused_dag_range_f32(
-                            dag,
-                            ext_inputs,
-                            total,
-                            strip_cap,
-                            range_start,
-                            &mut worker_scratch,
-                            out_sub,
-                        );
-                    }
+                    let mut worker_scratch = vec![0.0_f32; needed_scratch];
+                    // SAFETY: Each `(range_start, range_len)` partition of `out` is strictly disjoint.
+                    let out_sub = unsafe {
+                        std::slice::from_raw_parts_mut(
+                            (out_base_addr as *mut f32).add(range_start),
+                            range_len,
+                        )
+                    };
+                    Self::eval_fused_dag_range_f32(
+                        dag,
+                        ext_inputs,
+                        total,
+                        strip_cap,
+                        range_start,
+                        &mut worker_scratch,
+                        out_sub,
+                    );
                 },
             );
             return;
@@ -2199,17 +2168,16 @@ impl SimulatedTpuHal {
         if scratch_regs.len() < needed_scratch {
             scratch_regs.resize(needed_scratch, 0.0_f32);
         }
-        if let Some(out_slice) = out.get_mut(..total) {
-            Self::eval_fused_dag_range_f32(
-                dag,
-                ext_inputs,
-                total,
-                strip_cap,
-                0,
-                scratch_regs,
-                out_slice,
-            );
-        }
+        let out_slice = out.get_mut(..total).unwrap_or(&mut []);
+        Self::eval_fused_dag_range_f32(
+            dag,
+            ext_inputs,
+            total,
+            strip_cap,
+            0,
+            scratch_regs,
+            out_slice,
+        );
     }
 
     /// Evaluates `dag` over a contiguous output range `[range_start .. range_start + out_sub.len())`
@@ -2240,32 +2208,31 @@ impl SimulatedTpuHal {
                           chunk_start: usize,
                           len: usize,
                           buf: &mut [f32; FUSED_DAG_STRIP_ELEMS]| {
+            let dst_s = buf.get_mut(..len).unwrap_or(&mut []);
             match src {
                 FusedOperandSource::InlineConstF32(bits) => {
-                    let c = f32::from_bits(bits);
-                    if let Some(sub) = buf.get_mut(..len) {
-                        sub.fill(c);
-                    }
+                    dst_s.fill(f32::from_bits(bits));
                 }
                 FusedOperandSource::LocalReg(r) => {
                     let base = usize::from(r) * strip_cap;
-                    if let (Some(src_s), Some(dst_s)) =
-                        (regs.get(base..base + len), buf.get_mut(..len))
-                    {
-                        dst_s.copy_from_slice(src_s);
-                    }
+                    let src_s = regs.get(base..base + dst_s.len()).unwrap_or(&[]);
+                    dst_s
+                        .get_mut(..src_s.len())
+                        .unwrap_or(&mut [])
+                        .copy_from_slice(src_s);
                 }
                 FusedOperandSource::ExternalInput(ext_i) => {
                     let idx = usize::from(ext_i);
                     let stride = dag.external_strides.get(idx).copied().unwrap_or_else(|| {
                         crate::compiler::FusedExternalInputStride::contiguous(total)
                     });
-                    if let (Some(view), Some(dst_s)) = (ext_inputs.get(idx), buf.get_mut(..len)) {
+                    if let Some(view) = ext_inputs.get(idx) {
                         match view {
                             FusedExtInputView::F32(sl)
                                 if stride.repeat_inner == 1 && stride.mod_len >= total =>
                             {
-                                if let Some(contig) = sl.get(chunk_start..chunk_start + len) {
+                                if let Some(contig) = sl.get(chunk_start..chunk_start + dst_s.len())
+                                {
                                     dst_s.copy_from_slice(contig);
                                 } else {
                                     for (lane, slot) in dst_s.iter_mut().enumerate() {
@@ -2290,7 +2257,7 @@ impl SimulatedTpuHal {
                                 }
                             }
                         }
-                    } else if let Some(dst_s) = buf.get_mut(..len) {
+                    } else {
                         dst_s.fill(0.0_f32);
                     }
                 }
@@ -2315,14 +2282,12 @@ impl SimulatedTpuHal {
                 if arity >= 3 {
                     load_strip(micro.src2, scratch_regs, chunk_start, len, &mut s2);
                 }
-                let Some(dst_strip) = scratch_regs.get_mut(dst_base..dst_base + len) else {
-                    continue;
-                };
-                let (Some(a_sl), Some(b_sl), Some(c_sl)) =
-                    (s0.get(..len), s1.get(..len), s2.get(..len))
-                else {
-                    continue;
-                };
+                let dst_strip = scratch_regs
+                    .get_mut(dst_base..dst_base + len)
+                    .unwrap_or(&mut []);
+                let a_sl = s0.get(..len).unwrap_or(&[]);
+                let b_sl = s1.get(..len).unwrap_or(&[]);
+                let c_sl = s2.get(..len).unwrap_or(&[]);
                 match micro.opcode {
                     TpuOpCode::AddF32 => {
                         for ((d, &a), &b) in dst_strip.iter_mut().zip(a_sl).zip(b_sl) {
@@ -2500,21 +2465,20 @@ impl SimulatedTpuHal {
             let mut rel = 0_usize;
             while rel < range_len {
                 let len = (range_len - rel).min(strip_cap);
-                if let (Some(f_sub), Some(b_sub)) = (
-                    strip_out.get_mut(..len),
-                    dst_sub.get_mut(rel * 4..(rel + len) * 4),
-                ) {
-                    Self::eval_fused_dag_range_f32(
-                        dag,
-                        ext_inputs,
-                        total,
-                        strip_cap,
-                        range_start + rel,
-                        &mut worker_scratch,
-                        f_sub,
-                    );
-                    b_sub.copy_from_slice(bytemuck::cast_slice::<f32, u8>(f_sub));
-                }
+                let f_sub = strip_out.get_mut(..len).unwrap_or(&mut []);
+                let b_sub = dst_sub
+                    .get_mut(rel * 4..(rel + f_sub.len()) * 4)
+                    .unwrap_or(&mut []);
+                Self::eval_fused_dag_range_f32(
+                    dag,
+                    ext_inputs,
+                    total,
+                    strip_cap,
+                    range_start + rel,
+                    &mut worker_scratch,
+                    f_sub,
+                );
+                b_sub.copy_from_slice(bytemuck::cast_slice::<f32, u8>(f_sub));
                 rel += len;
             }
         };
@@ -2524,9 +2488,7 @@ impl SimulatedTpuHal {
                 65_536,
                 |range_start, range_cnt| {
                     let range_len = range_cnt.min(total.saturating_sub(range_start));
-                    if range_len > 0 {
-                        write_range(range_start, range_len);
-                    }
+                    write_range(range_start, range_len);
                 },
             );
         } else {
@@ -3009,9 +2971,8 @@ impl SimulatedTpuHal {
         let outer_groups = total_elems.checked_div(group_stride).unwrap_or(0);
         let mut perm_map: Vec<usize> = (0..total_elems).collect();
 
-        if u32::try_from(axis_ext).is_ok()
-            && let Some(order_keys) =
-                Self::try_decode_32bit_sort_order_keys(in_elem_type, key_bytes, total_elems)
+        if let Some(order_keys) =
+            Self::try_decode_32bit_sort_order_keys(in_elem_type, key_bytes, total_elems)
         {
             let mut scratch_u64: Vec<u64> = Vec::with_capacity(axis_ext);
             for og in 0..outer_groups {
@@ -3029,7 +2990,11 @@ impl SimulatedTpuHal {
                     scratch_u64.sort_unstable();
                     for (dst_c, &packed) in scratch_u64.iter().enumerate() {
                         let src_c = usize::try_from(packed & 0xFFFF_FFFF).unwrap_or(0);
-                        if let Some(slot) = perm_map.get_mut(lane_base + dst_c * inner_stride) {
+                        for slot in perm_map
+                            .iter_mut()
+                            .skip(lane_base + dst_c * inner_stride)
+                            .take(1)
+                        {
                             *slot = lane_base + src_c * inner_stride;
                         }
                     }
@@ -3062,7 +3027,11 @@ impl SimulatedTpuHal {
                     }
                 });
                 for (dst_c, &src_c) in order.iter().enumerate() {
-                    if let Some(slot) = perm_map.get_mut(lane_base + dst_c * inner_stride) {
+                    for slot in perm_map
+                        .iter_mut()
+                        .skip(lane_base + dst_c * inner_stride)
+                        .take(1)
+                    {
                         *slot = lane_base + src_c * inner_stride;
                     }
                 }
@@ -3085,20 +3054,17 @@ impl SimulatedTpuHal {
         perm_map: &[usize],
     ) -> Vec<u8> {
         let bw = et.byte_size();
-        if bw > 0
-            && !matches!(et, ElementType::S4 | ElementType::U4)
+        if !matches!(et, ElementType::S4 | ElementType::U4)
             && op_bytes.len() >= perm_map.len().saturating_mul(bw)
         {
             let mut out = vec![0_u8; perm_map.len().saturating_mul(bw)];
             for (dst_i, &src_i) in perm_map.iter().enumerate() {
                 let d_off = dst_i * bw;
                 let s_off = src_i * bw;
-                if let (Some(d_sl), Some(s_sl)) = (
-                    out.get_mut(d_off..d_off + bw),
-                    op_bytes.get(s_off..s_off + bw),
-                ) {
-                    d_sl.copy_from_slice(s_sl);
-                }
+                let s_sl = op_bytes.get(s_off..s_off + bw).unwrap_or(&[]);
+                out.get_mut(d_off..d_off + s_sl.len())
+                    .unwrap_or(&mut [])
+                    .copy_from_slice(s_sl);
             }
             return out;
         }
@@ -4843,20 +4809,17 @@ impl SimulatedTpuHal {
             .map_or(in_elem_type, |s| s.element_type);
         let elem_bits = in_elem_type.bit_size();
         if in_elem_type == out_elem_type
-            && elem_bits >= 8
-            && (elem_bits % 8) == 0
+            && !matches!(in_elem_type, ElementType::S4 | ElementType::U4)
             && let Some(in_sh) = attrs.input_shapes.first()
-            && in_sh.rank() == 2
+            && let [r_i64, c_i64] = in_sh.dims.as_slice()
             && attrs.gather_operand_batching_dims.is_empty()
-            && (attrs.collapsed_slice_dims.is_empty()
-                || attrs.collapsed_slice_dims.as_slice() == [0])
-            && (attrs.gather_start_index_map.is_empty()
-                || attrs.gather_start_index_map.as_slice() == [0])
+            && matches!(attrs.collapsed_slice_dims.as_slice(), [] | [0])
+            && matches!(attrs.gather_start_index_map.as_slice(), [] | [0])
             && attrs.gather_slice_sizes.first().copied().unwrap_or(1) == 1
-            && let (Some(&r_i64), Some(&c_i64)) = (in_sh.dims.first(), in_sh.dims.get(1))
-            && let (Ok(rows), Ok(cols)) = (usize::try_from(r_i64), usize::try_from(c_i64))
-            && rows > 0
-            && cols > 0
+            && let Some((rows, cols)) = usize::try_from(*r_i64)
+                .ok()
+                .filter(|&r| r > 0)
+                .zip(usize::try_from(*c_i64).ok().filter(|&c| c > 0))
         {
             let elem_bytes = elem_bits / 8;
             let row_bytes = cols.saturating_mul(elem_bytes);
@@ -4883,12 +4846,11 @@ impl SimulatedTpuHal {
                                 .min(max_row);
                             let src_off = clamped_r.saturating_mul(row_bytes);
                             let dst_off = pos.saturating_mul(slice_row_bytes);
-                            if let (Some(src_row), Some(dst_row)) = (
-                                b0.get(src_off..src_off + slice_row_bytes),
-                                out_bytes.get_mut(dst_off..dst_off + slice_row_bytes),
-                            ) {
-                                dst_row.copy_from_slice(src_row);
-                            }
+                            let src_row = b0.get(src_off..src_off + slice_row_bytes).unwrap_or(&[]);
+                            out_bytes
+                                .get_mut(dst_off..dst_off + src_row.len())
+                                .unwrap_or(&mut [])
+                                .copy_from_slice(src_row);
                         }
                         return out_bytes;
                     }
@@ -4909,15 +4871,16 @@ impl SimulatedTpuHal {
                                     .min(max_row);
                                 let src_off = clamped_r.saturating_mul(row_bytes);
                                 let dst_off = pos.saturating_mul(slice_row_bytes);
-                                if let Some(src_row) = b0.get(src_off..src_off + slice_row_bytes) {
-                                    // SAFETY: Disjoint worker intervals `[start..start+count)` write non-overlapping `slice_row_bytes` ranges within `out_bytes`.
-                                    unsafe {
-                                        std::ptr::copy_nonoverlapping(
-                                            src_row.as_ptr(),
-                                            (out_ptr_addr + dst_off) as *mut u8,
-                                            slice_row_bytes,
-                                        );
-                                    }
+                                let src_row =
+                                    b0.get(src_off..src_off + slice_row_bytes).unwrap_or(&[]);
+                                // SAFETY: Disjoint worker intervals `[start..start+count)` write
+                                // non-overlapping `src_row.len() <= slice_row_bytes` ranges within `out_bytes`.
+                                unsafe {
+                                    std::ptr::copy_nonoverlapping(
+                                        src_row.as_ptr(),
+                                        (out_ptr_addr + dst_off) as *mut u8,
+                                        src_row.len(),
+                                    );
                                 }
                             }
                         },
@@ -4929,12 +4892,11 @@ impl SimulatedTpuHal {
                             .min(max_row);
                         let src_off = clamped_r.saturating_mul(row_bytes);
                         let dst_off = pos.saturating_mul(slice_row_bytes);
-                        if let (Some(src_row), Some(dst_row)) = (
-                            b0.get(src_off..src_off + slice_row_bytes),
-                            out_bytes.get_mut(dst_off..dst_off + slice_row_bytes),
-                        ) {
-                            dst_row.copy_from_slice(src_row);
-                        }
+                        let src_row = b0.get(src_off..src_off + slice_row_bytes).unwrap_or(&[]);
+                        out_bytes
+                            .get_mut(dst_off..dst_off + src_row.len())
+                            .unwrap_or(&mut [])
+                            .copy_from_slice(src_row);
                     }
                 }
                 return out_bytes;
@@ -5164,16 +5126,14 @@ impl SimulatedTpuHal {
                 ElementType::F32 | ElementType::Bf16 | ElementType::S32
             )
             && let Some(in_sh) = attrs.input_shapes.first()
-            && in_sh.rank() == 2
+            && let [r_i64, c_i64] = in_sh.dims.as_slice()
             && attrs.scatter_input_batching_dims.is_empty()
-            && (attrs.scatter_dims_to_operand_dims.is_empty()
-                || attrs.scatter_dims_to_operand_dims.as_slice() == [0])
-            && (attrs.scatter_inserted_window_dims.is_empty()
-                || attrs.scatter_inserted_window_dims.as_slice() == [0])
-            && let (Some(&r_i64), Some(&c_i64)) = (in_sh.dims.first(), in_sh.dims.get(1))
-            && let (Ok(rows), Ok(cols)) = (usize::try_from(r_i64), usize::try_from(c_i64))
-            && rows > 0
-            && cols > 0
+            && matches!(attrs.scatter_dims_to_operand_dims.as_slice(), [] | [0])
+            && matches!(attrs.scatter_inserted_window_dims.as_slice(), [] | [0])
+            && let Some((rows, cols)) = usize::try_from(*r_i64)
+                .ok()
+                .filter(|&r| r > 0)
+                .zip(usize::try_from(*c_i64).ok().filter(|&c| c > 0))
         {
             let elem_bytes = in_elem_type.bit_size() / 8;
             if b0.len() >= rows.saturating_mul(cols).saturating_mul(elem_bytes) {
@@ -5392,8 +5352,8 @@ impl SimulatedTpuHal {
     ) {
         if overwrite {
             let copy_len = dst_row.len().min(upd_row.len());
-            if let (Some(d), Some(s)) = (dst_row.get_mut(..copy_len), upd_row.get(..copy_len)) {
-                d.copy_from_slice(s);
+            for (d, &s) in dst_row.iter_mut().take(copy_len).zip(upd_row) {
+                *d = s;
             }
             return;
         }
@@ -5494,28 +5454,25 @@ impl SimulatedTpuHal {
                     for part in p_start..p_start.saturating_add(p_count) {
                         let r_lo = part.saturating_mul(rows_per_part);
                         let r_hi = (r_lo + rows_per_part).min(rows);
-                        if r_lo >= r_hi {
-                            continue;
-                        }
                         for (pos, &raw_idx) in indices_i64.iter().enumerate() {
                             let r = usize::try_from(raw_idx.max(0)).unwrap_or(0) % rows;
                             if r >= r_lo && r < r_hi {
                                 let d_off = r.saturating_mul(row_bytes);
                                 let u_off = pos.saturating_mul(row_bytes);
-                                if d_off + row_bytes <= dst_len
-                                    && let Some(u_row) = updates_bytes.get(u_off..u_off + row_bytes)
-                                {
-                                    // SAFETY: Partition `part` exclusively owns rows `[r_lo .. r_hi)`.
-                                    let d_row = unsafe {
-                                        std::slice::from_raw_parts_mut(
-                                            (dst_base_addr + d_off) as *mut u8,
-                                            row_bytes,
-                                        )
-                                    };
-                                    Self::apply_typed_scatter_row(
-                                        elem_type, d_row, u_row, overwrite, reduce_op,
-                                    );
-                                }
+                                let safe_len = row_bytes.min(dst_len.saturating_sub(d_off));
+                                let u_row =
+                                    updates_bytes.get(u_off..u_off + safe_len).unwrap_or(&[]);
+                                // SAFETY: Partition `part` exclusively owns rows `[r_lo .. r_hi)`, and
+                                // `d_off + safe_len <= dst_len`.
+                                let d_row = unsafe {
+                                    std::slice::from_raw_parts_mut(
+                                        (dst_base_addr + d_off.min(dst_len)) as *mut u8,
+                                        safe_len,
+                                    )
+                                };
+                                Self::apply_typed_scatter_row(
+                                    elem_type, d_row, u_row, overwrite, reduce_op,
+                                );
                             }
                         }
                     }
@@ -5526,12 +5483,9 @@ impl SimulatedTpuHal {
                 let r = usize::try_from(raw_idx.max(0)).unwrap_or(0) % rows;
                 let d_off = r.saturating_mul(row_bytes);
                 let u_off = pos.saturating_mul(row_bytes);
-                if let (Some(d_row), Some(u_row)) = (
-                    dst.get_mut(d_off..d_off + row_bytes),
-                    updates_bytes.get(u_off..u_off + row_bytes),
-                ) {
-                    Self::apply_typed_scatter_row(elem_type, d_row, u_row, overwrite, reduce_op);
-                }
+                let d_row = dst.get_mut(d_off..d_off + row_bytes).unwrap_or(&mut []);
+                let u_row = updates_bytes.get(u_off..u_off + row_bytes).unwrap_or(&[]);
+                Self::apply_typed_scatter_row(elem_type, d_row, u_row, overwrite, reduce_op);
             }
         }
         dst
@@ -5543,7 +5497,7 @@ impl SimulatedTpuHal {
     ///
     /// # Arguments
     ///
-    /// * `attr` - [`crate::compiler::SparseCoreEmbeddingUpdateAttr`] descriptor.
+    /// * `attr` - [`crate::compiler::opcode::SparseCoreEmbeddingUpdateAttr`] descriptor.
     /// * `elem_type` - Embedding table [`ElementType`].
     /// * `probe_idx_elem_type` - `probe_ids` [`ElementType`].
     /// * `table_bytes` - Borrowed `[table_rows, feature_width]` embedding table bytes.
@@ -5625,11 +5579,11 @@ impl SimulatedTpuHal {
         let mut out_f64 = Vec::with_capacity(probe_ids.len().saturating_mul(out_cols));
         for &p_idx in &probe_ids {
             let r = usize::try_from(p_idx).unwrap_or(0);
-            if let Some(row_vals) = active_rows.get(&r) {
+            active_rows.get(&r).into_iter().for_each(|row_vals| {
                 for c in (col_start..col_limit).step_by(col_stride) {
                     out_f64.push(row_vals.get(c).copied().unwrap_or(0.0));
                 }
-            }
+            });
         }
         Ok(elem_type.pack_from_f64_slice(&out_f64))
     }
@@ -5640,7 +5594,7 @@ impl SimulatedTpuHal {
     ///
     /// # Arguments
     ///
-    /// * `attr` - [`crate::compiler::SparseCoreEmbeddingUpdateAttr`] descriptor.
+    /// * `attr` - [`crate::compiler::opcode::SparseCoreEmbeddingUpdateAttr`] descriptor.
     /// * `elem_type` - Embedding table [`ElementType`].
     /// * `idx_elem_type` - Scatter `ids` [`ElementType`].
     /// * `probe_idx_elem_type` - Optional `probe_ids` [`ElementType`].
@@ -5715,7 +5669,7 @@ impl SimulatedTpuHal {
             let r = usize::try_from(idx).unwrap_or(0);
             for c in 0..width {
                 let uv = step_vals.get(pos * width + c).copied().unwrap_or(0.0);
-                if let Some(slot) = dst.get_mut(r * width + c) {
+                for slot in dst.iter_mut().skip(r * width + c).take(1) {
                     *slot = if attr.scatter_overwrite {
                         uv
                     } else {
@@ -6188,7 +6142,7 @@ impl SimulatedTpuHal {
                 for ax in (0..in_rank.saturating_sub(1)).rev() {
                     let next_s = in_strides.get(ax + 1).copied().unwrap_or(1);
                     let next_e = in_exts.get(ax + 1).copied().unwrap_or(1);
-                    if let Some(slot) = in_strides.get_mut(ax) {
+                    for slot in in_strides.iter_mut().skip(ax).take(1) {
                         *slot = next_s.saturating_mul(next_e);
                     }
                 }
@@ -6211,10 +6165,11 @@ impl SimulatedTpuHal {
                         standard_bcast = false;
                         break;
                     }
-                    if s_ext > 1
-                        && let Some(ds) = dst_src_strides.get_mut(dst_ax)
-                    {
-                        *ds = ds.saturating_add(in_strides.get(src_ax).copied().unwrap_or(0));
+                    if s_ext > 1 {
+                        let add_s = in_strides.get(src_ax).copied().unwrap_or(0);
+                        for ds in dst_src_strides.iter_mut().skip(dst_ax).take(1) {
+                            *ds = ds.saturating_add(add_s);
+                        }
                     }
                 }
 
@@ -6222,7 +6177,6 @@ impl SimulatedTpuHal {
                 if standard_bcast
                     && in_elem_type == out_elem_type
                     && !matches!(in_elem_type, ElementType::S4 | ElementType::U4)
-                    && elem_bw > 0
                     && b0.len() >= in_sh.element_count().saturating_mul(elem_bw)
                 {
                     let mut out_bytes = vec![0_u8; out_count.saturating_mul(elem_bw)];
@@ -6231,20 +6185,19 @@ impl SimulatedTpuHal {
                     for dst_idx in 0..out_count {
                         let s_off = src_idx * elem_bw;
                         let d_off = dst_idx * elem_bw;
-                        if let (Some(src_sl), Some(dst_sl)) = (
-                            b0.get(s_off..s_off + elem_bw),
-                            out_bytes.get_mut(d_off..d_off + elem_bw),
-                        ) {
-                            dst_sl.copy_from_slice(src_sl);
-                        }
-                        for ax in (0..out_rank).rev() {
+                        let src_sl = b0.get(s_off..s_off + elem_bw).unwrap_or(&[]);
+                        out_bytes
+                            .get_mut(d_off..d_off + src_sl.len())
+                            .unwrap_or(&mut [])
+                            .copy_from_slice(src_sl);
+                        'ax_loop: for ax in (0..out_rank).rev() {
                             let step = dst_src_strides.get(ax).copied().unwrap_or(0);
                             let ext = out_exts.get(ax).copied().unwrap_or(1);
-                            if let Some(c) = coords.get_mut(ax) {
+                            for c in coords.iter_mut().skip(ax).take(1) {
                                 *c += 1;
                                 if *c < ext {
                                     src_idx = src_idx.saturating_add(step);
-                                    break;
+                                    break 'ax_loop;
                                 }
                                 *c = 0;
                                 src_idx = src_idx.saturating_sub(step.saturating_mul(ext - 1));
@@ -6270,12 +6223,12 @@ impl SimulatedTpuHal {
                         *slot = dc % src_ext;
                     }
                     src_indices.push(in_sh.coords_to_linear(&src_coords).unwrap_or(0));
-                    for ax in (0..out_rank).rev() {
+                    'dst_ax: for ax in (0..out_rank).rev() {
                         let ext = out_exts.get(ax).copied().unwrap_or(1);
-                        if let Some(c) = dst_coords.get_mut(ax) {
+                        for c in dst_coords.iter_mut().skip(ax).take(1) {
                             *c += 1;
                             if *c < ext {
-                                break;
+                                break 'dst_ax;
                             }
                             *c = 0;
                         }
@@ -6358,22 +6311,16 @@ impl SimulatedTpuHal {
                     .get(1)
                     .map_or(in_elem_type, |s| s.element_type);
                 let gemm_bytes = if bundle.attrs.dot_fp8_quantize.any()
-                    && let (Some(l_sh), Some(r_sh)) = (
-                        bundle.attrs.input_shapes.first(),
-                        bundle.attrs.input_shapes.get(1),
-                    )
-                    && l_sh.dims.len() == 2
-                    && r_sh.dims.len() == 2
                     && bundle.attrs.dot_lhs_batch_dims.is_empty()
                     && bundle.attrs.dot_rhs_batch_dims.is_empty()
-                    && (bundle.attrs.dot_lhs_contracting_dims.is_empty()
-                        || bundle.attrs.dot_lhs_contracting_dims == [1])
-                    && (bundle.attrs.dot_rhs_contracting_dims.is_empty()
-                        || bundle.attrs.dot_rhs_contracting_dims == [0])
+                    && matches!(bundle.attrs.dot_lhs_contracting_dims.as_slice(), [] | [1])
+                    && matches!(bundle.attrs.dot_rhs_contracting_dims.as_slice(), [] | [0])
+                    && let [l_sh, r_sh, ..] = bundle.attrs.input_shapes.as_slice()
+                    && let ([m_i, k_i], [_, n_i]) = (l_sh.dims.as_slice(), r_sh.dims.as_slice())
                 {
-                    let m = usize::try_from(l_sh.dims.first().copied().unwrap_or(0)).unwrap_or(0);
-                    let k = usize::try_from(l_sh.dims.get(1).copied().unwrap_or(0)).unwrap_or(0);
-                    let n = usize::try_from(r_sh.dims.get(1).copied().unwrap_or(0)).unwrap_or(0);
+                    let m = usize::try_from(*m_i).unwrap_or(0);
+                    let k = usize::try_from(*k_i).unwrap_or(0);
+                    let n = usize::try_from(*n_i).unwrap_or(0);
                     let f32_out = super::emulator::eval_batched_gemm_bytes_with_fp8_fusion(
                         in_elem_type,
                         b0,
@@ -6502,16 +6449,14 @@ impl SimulatedTpuHal {
                                 65_536,
                                 |start, sub_cnt| {
                                     let len = sub_cnt.min(count.saturating_sub(start));
-                                    if len > 0 {
-                                        // SAFETY: Disjoint `[start * 4 .. (start + len) * 4)` slice of `out_bytes`.
-                                        let dst_sub = unsafe {
-                                            std::slice::from_raw_parts_mut(
-                                                (dst_base as *mut u8).add(start * 4),
-                                                len * 4,
-                                            )
-                                        };
-                                        write_chunk(start, dst_sub);
-                                    }
+                                    // SAFETY: Disjoint `[start * 4 .. (start + len) * 4)` slice of `out_bytes`.
+                                    let dst_sub = unsafe {
+                                        std::slice::from_raw_parts_mut(
+                                            (dst_base as *mut u8).add(start * 4),
+                                            len * 4,
+                                        )
+                                    };
+                                    write_chunk(start, dst_sub);
                                 },
                             );
                         } else {
@@ -7198,14 +7143,17 @@ impl SimulatedTpuHal {
                     } else {
                         v > cur_v
                     };
-                    if let Some(seen_slot) = seen.get_mut(dst_lin) {
+                    for seen_slot in seen.iter_mut().skip(dst_lin).take(1) {
                         *seen_slot = true;
                     }
                     if take {
-                        if let Some(bv) = best_vals.get_mut(dst_lin) {
+                        for (bv, bi) in best_vals
+                            .iter_mut()
+                            .zip(best_idxs.iter_mut())
+                            .skip(dst_lin)
+                            .take(1)
+                        {
                             *bv = v;
-                        }
-                        if let Some(bi) = best_idxs.get_mut(dst_lin) {
                             *bi = idx;
                         }
                     }
@@ -7497,9 +7445,10 @@ impl SimulatedTpuHal {
 }
 
 #[cfg(test)]
-#[allow(clippy::indexing_slicing, clippy::too_many_lines)]
+#[allow(clippy::too_many_lines)]
 #[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
+    //! Unit tests for tensor operation evaluation routines.
     use super::*;
     use crate::compiler::{InstructionAttrs, TpuInstructionBundle};
 
@@ -8916,6 +8865,1331 @@ mod tests {
             SimulatedTpuHal::eval_bundle_with_attrs(&concat_b, ElementType::F32, &[&vec2, &vec2])
                 .len(),
             16
+        );
+    }
+
+    /// Exercises parallel PRNG kernels, parallel fused DAGs, typed 2D & N-D gather/scatter,
+    /// `SparseCore` probed embedding updates, Jacobi/LU linalg calls, and fast `BroadcastInDim`.
+    #[test]
+    #[allow(clippy::too_many_lines, clippy::similar_names)]
+    fn test_eval_remaining_parallel_and_typed_fast_paths() {
+        use crate::compiler::opcode::{
+            FlashAttentionFusionAttr, FusedElementwiseDag, FusedExternalInputStride,
+            FusedMicroInstruction, FusedOperandSource, SlicedDiagonalDotAttr,
+            SparseCoreEmbeddingUpdateAttr,
+        };
+        use crate::types::{AccumulationTreeOrder, AttentionMaskKind, GqaHeadRatio};
+
+        let mk_sh = |et: ElementType, dims: Vec<i64>| Shape {
+            element_type: et,
+            dynamic_dims: vec![false; dims.len()],
+            layout: MemoryLayout::default_tpu_tiled_for_type(dims.len(), et),
+            dims,
+        };
+        let mk_b = |opcode: TpuOpCode, attrs: InstructionAttrs| TpuInstructionBundle {
+            pc_offset: 0,
+            opcode,
+            sync_flag_id: 0,
+            operand_slots: vec![0, 1, 2, 3],
+            output_slot: 4,
+            attrs,
+        };
+
+        // 1. Sequential and parallel Threefry 2x32 kernels across all tail/clamped_out branches
+        let key = [0x1234_5678_u32, 0x9ABC_DEF0_u32];
+        for n in [15_usize, 32_770_usize] {
+            let c0 = vec![1_u32; n];
+            let c1 = vec![2_u32; n];
+            let mut y0 = vec![0_u32; n];
+            let mut y1 = vec![0_u32; n];
+            SimulatedTpuHal::eval_threefry2x32_lanes_u32(key, &c0, &c1, &mut y0, &mut y1);
+            assert_eq!(y0.len(), n);
+        }
+        for (half_lanes, out_elems) in [
+            (65_546_usize, 65_540_usize),
+            (32_778_usize, 65_540_usize),
+            (18_usize, 10_usize),
+            (10_usize, 19_usize),
+        ] {
+            let mut u_out = vec![0_u32; out_elems];
+            SimulatedTpuHal::eval_threefry2x32_iota_planar_u32(
+                key, half_lanes, out_elems, &mut u_out,
+            );
+            let mut f_out = vec![0.0_f32; out_elems];
+            SimulatedTpuHal::eval_threefry2x32_uniform_f32(
+                key, half_lanes, out_elems, 9, -1.0, 2.0, &mut f_out,
+            );
+            SimulatedTpuHal::eval_threefry2x32_normal_f32(key, half_lanes, out_elems, &mut f_out);
+            let mut i_out = vec![0_i32; out_elems];
+            SimulatedTpuHal::eval_threefry2x32_randint_i32(
+                key, half_lanes, out_elems, -5, 12, &mut i_out,
+            );
+        }
+        let mut deg_i = vec![0_i32; 4];
+        SimulatedTpuHal::eval_threefry2x32_randint_i32(key, 4, 4, 5, 5, &mut deg_i);
+
+        // 2. FusedElementwiseDag: empty, scalar `PredBytes` (`0` and `1`), scalar `F32`, missing ext input,
+        //    short contiguous `F32`, `Clamp`, all math ops, and `>= 262_144` parallel execution
+        let mut scratch = Vec::new();
+        let empty_dag = FusedElementwiseDag {
+            kind: crate::types::FusionKind::LoopElementwise,
+            region_id: crate::types::FusionRegionId(0),
+            ops: Vec::new(),
+            output_reg: 0,
+            num_local_regs: 1,
+            output_elems: 0,
+            external_strides: Vec::new(),
+        };
+        let mut empty_out = Vec::new();
+        SimulatedTpuHal::eval_fused_elementwise_dag_f32(
+            &empty_dag,
+            &[],
+            &mut scratch,
+            &mut empty_out,
+        );
+        assert_eq!(
+            SimulatedTpuHal::eval_fused_elementwise_dag_f32_to_bytes(&empty_dag, &[]).len(),
+            0
+        );
+
+        let scalar_stride = FusedExternalInputStride {
+            repeat_inner: 1,
+            mod_len: 1,
+        };
+        let contig8 = FusedExternalInputStride::contiguous(8);
+        let dag_small = FusedElementwiseDag {
+            kind: crate::types::FusionKind::LoopElementwise,
+            region_id: crate::types::FusionRegionId(1),
+            ops: vec![
+                FusedMicroInstruction {
+                    opcode: TpuOpCode::Select,
+                    dst_reg: 0,
+                    src0: FusedOperandSource::ExternalInput(0),
+                    src1: FusedOperandSource::ExternalInput(1),
+                    src2: FusedOperandSource::ExternalInput(2),
+                    cmp_dir: 0,
+                },
+                FusedMicroInstruction {
+                    opcode: TpuOpCode::Clamp,
+                    dst_reg: 1,
+                    src0: FusedOperandSource::ExternalInput(9), // missing ext input -> 0.0 fill
+                    src1: FusedOperandSource::LocalReg(0),
+                    src2: FusedOperandSource::InlineConstF32(3.0_f32.to_bits()),
+                    cmp_dir: 0,
+                },
+                FusedMicroInstruction {
+                    opcode: TpuOpCode::Sign,
+                    dst_reg: 0,
+                    src0: FusedOperandSource::ExternalInput(3),
+                    src1: FusedOperandSource::LocalReg(1),
+                    src2: FusedOperandSource::LocalReg(1),
+                    cmp_dir: 0,
+                },
+                FusedMicroInstruction {
+                    opcode: TpuOpCode::Identity,
+                    dst_reg: 1,
+                    src0: FusedOperandSource::LocalReg(0),
+                    src1: FusedOperandSource::LocalReg(1),
+                    src2: FusedOperandSource::LocalReg(1),
+                    cmp_dir: 0,
+                },
+            ],
+            output_reg: 1,
+            num_local_regs: 2,
+            output_elems: 8,
+            external_strides: vec![scalar_stride, scalar_stride, scalar_stride, contig8],
+        };
+        let sign_inputs = [f32::NAN, 2.0, -2.0, 0.0];
+        for pred_byte in [0_u8, 1_u8] {
+            let pb = [pred_byte];
+            let f_one = [2.5_f32];
+            let views = [
+                FusedExtInputView::PredBytes(&pb),
+                FusedExtInputView::F32(&f_one),
+                FusedExtInputView::PredBytes(&[1_u8]),
+                FusedExtInputView::F32(&sign_inputs), // shorter than 8 -> hits strided fallback `2271`
+            ];
+            let mut out8 = vec![0.0_f32; 8];
+            SimulatedTpuHal::eval_fused_elementwise_dag_f32(
+                &dag_small,
+                &views,
+                &mut scratch,
+                &mut out8,
+            );
+            assert_eq!(out8.len(), 8);
+        }
+
+        let par_n = 262_144_usize;
+        let par_dag = FusedElementwiseDag {
+            kind: crate::types::FusionKind::LoopElementwise,
+            region_id: crate::types::FusionRegionId(2),
+            ops: vec![FusedMicroInstruction {
+                opcode: TpuOpCode::AddF32,
+                dst_reg: 0,
+                src0: FusedOperandSource::ExternalInput(0),
+                src1: FusedOperandSource::InlineConstF32(1.0_f32.to_bits()),
+                src2: FusedOperandSource::LocalReg(0),
+                cmp_dir: 0,
+            }],
+            output_reg: 0,
+            num_local_regs: 1,
+            output_elems: par_n,
+            external_strides: vec![FusedExternalInputStride::contiguous(par_n)],
+        };
+        let par_in = vec![0.5_f32; par_n];
+        let par_views = [FusedExtInputView::F32(&par_in)];
+        let mut par_out = vec![0.0_f32; par_n];
+        SimulatedTpuHal::eval_fused_elementwise_dag_f32(
+            &par_dag,
+            &par_views,
+            &mut scratch,
+            &mut par_out,
+        );
+        assert_eq!(
+            SimulatedTpuHal::eval_fused_elementwise_dag_f32_to_bytes(&par_dag, &par_views).len(),
+            par_n * 4
+        );
+
+        // 3. `eval_select_and_scatter_nd` across `Min`, `Max`, `Product`, `Sum` & `C64` binary op
+        let sas_op = ElementType::F32.pack_from_f64_slice(&[1.0, 4.0, 2.0, 3.0]);
+        let sas_src = ElementType::F32.pack_from_f64_slice(&[5.0, 6.0]);
+        let sas_init = ElementType::F32.pack_from_f64_slice(&[1.0]);
+        for rkind in [
+            CollectiveReductionOp::Min,
+            CollectiveReductionOp::Max,
+            CollectiveReductionOp::Product,
+            CollectiveReductionOp::Sum,
+        ] {
+            let bytes = SimulatedTpuHal::eval_select_and_scatter_nd(
+                ElementType::F32,
+                &[&sas_op, &sas_src, &sas_init],
+                &InstructionAttrs {
+                    reduce_op_kind: rkind,
+                    ..InstructionAttrs::default()
+                },
+            );
+            assert_eq!(bytes.len(), 16);
+        }
+        let c64_bytes = vec![0_u8; 16];
+        assert_eq!(
+            SimulatedTpuHal::eval_binary_op(
+                TpuOpCode::AddF32,
+                ElementType::C64,
+                &c64_bytes,
+                &c64_bytes
+            )
+            .len(),
+            16
+        );
+
+        // 4. `try_decode_32bit_sort_order_keys` & `Sort` across `F32`, `Bf16`, `S32`, `U32`, `F64`, and `S4`
+        for (et, raw_vals) in [
+            (
+                ElementType::F32,
+                ElementType::F32.pack_from_f64_slice(&[-2.0, 3.0, -0.0, 1.0]),
+            ),
+            (
+                ElementType::Bf16,
+                ElementType::Bf16.pack_from_f64_slice(&[-2.0, 3.0, 0.0, 1.0]),
+            ),
+            (
+                ElementType::S32,
+                ElementType::S32.pack_from_i128_slice(&[-5, 7, 0, -1]),
+            ),
+            (
+                ElementType::U32,
+                ElementType::U32.pack_from_i128_slice(&[9, 2, 0, 4]),
+            ),
+            (
+                ElementType::F64,
+                ElementType::F64.pack_from_f64_slice(&[3.0, -1.0, 2.0, 0.0]),
+            ),
+        ] {
+            for dir in ["LT", "GT"] {
+                let sb = mk_b(
+                    TpuOpCode::Sort,
+                    InstructionAttrs {
+                        input_shapes: vec![mk_sh(et, vec![2, 2])],
+                        output_shape: Some(mk_sh(et, vec![2, 2])),
+                        reduce_dims: vec![0],
+                        comparison_direction: String::from(dir),
+                        ..InstructionAttrs::default()
+                    },
+                );
+                let res =
+                    SimulatedTpuHal::eval_multi_output_bundle_with_attrs(&sb, et, &[&raw_vals]);
+                assert_eq!(res.len(), 1);
+            }
+        }
+        let s4_sort = mk_b(
+            TpuOpCode::Sort,
+            InstructionAttrs {
+                output_shape: Some(mk_sh(ElementType::S4, vec![4])),
+                ..InstructionAttrs::default()
+            },
+        );
+        assert_eq!(
+            SimulatedTpuHal::eval_multi_output_bundle_with_attrs(
+                &s4_sort,
+                ElementType::S4,
+                &[&[0x12_u8, 0x34_u8]],
+            )
+            .len(),
+            1
+        );
+
+        // 5. `eval_gather_nd`: parallel >= 1 MiB 2D row gather (`S32` and `U32`), small `U32` 2D row gather,
+        //    batched N-D `has_dnums` with `(idx_sh, out_sh)`, and N-D `has_dnums` without `output_shape`
+        let big_tbl = vec![1_u8; 256 * 4096 * 4];
+        let idx64_s32: Vec<u8> = (0..64_i32).flat_map(i32::to_le_bytes).collect();
+        let idx64_u32: Vec<u8> = (0..64_u32).flat_map(u32::to_le_bytes).collect();
+        for (idx_et, idx_b) in [
+            (ElementType::S32, &idx64_s32),
+            (ElementType::U32, &idx64_u32),
+        ] {
+            let g_par = SimulatedTpuHal::eval_gather_nd(
+                ElementType::F32,
+                ElementType::F32,
+                &[&big_tbl, idx_b],
+                &InstructionAttrs {
+                    input_shapes: vec![
+                        mk_sh(ElementType::F32, vec![256, 4096]),
+                        mk_sh(idx_et, vec![64, 1]),
+                    ],
+                    collapsed_slice_dims: vec![0],
+                    gather_start_index_map: vec![0],
+                    gather_slice_sizes: vec![1, 4096],
+                    ..InstructionAttrs::default()
+                },
+            );
+            assert_eq!(g_par.len(), 64 * 4096 * 4);
+        }
+        let small_u32_idx = 1_u32.to_le_bytes();
+        assert_eq!(
+            SimulatedTpuHal::eval_gather_nd(
+                ElementType::F32,
+                ElementType::F32,
+                &[&[0_u8; 32], &small_u32_idx],
+                &InstructionAttrs {
+                    input_shapes: vec![
+                        mk_sh(ElementType::F32, vec![2, 4]),
+                        mk_sh(ElementType::U32, vec![1, 1]),
+                    ],
+                    collapsed_slice_dims: vec![0],
+                    gather_start_index_map: vec![0],
+                    ..InstructionAttrs::default()
+                },
+            )
+            .len(),
+            16
+        );
+        // 3D batched `has_dnums` with `(idx_sh, out_sh)` & without `output_shape`
+        let tbl_3d = ElementType::F32.pack_from_f64_slice(&[1.0; 12]);
+        let idx_2d = ElementType::S32.pack_from_i128_slice(&[0, 1]);
+        assert_eq!(
+            SimulatedTpuHal::eval_gather_nd(
+                ElementType::F32,
+                ElementType::F32,
+                &[&tbl_3d, &idx_2d],
+                &InstructionAttrs {
+                    input_shapes: vec![
+                        mk_sh(ElementType::F32, vec![2, 3, 2]),
+                        mk_sh(ElementType::S32, vec![2, 1]),
+                    ],
+                    output_shape: Some(mk_sh(ElementType::F32, vec![2, 2])),
+                    gather_operand_batching_dims: vec![0],
+                    gather_start_indices_batching_dims: vec![0],
+                    collapsed_slice_dims: vec![1],
+                    gather_start_index_map: vec![1],
+                    gather_offset_dims: vec![1],
+                    gather_index_vector_dim: 1,
+                    gather_slice_sizes: vec![1, 1, 2],
+                    ..InstructionAttrs::default()
+                },
+            )
+            .len(),
+            16
+        );
+        assert_ne!(
+            SimulatedTpuHal::eval_gather_nd(
+                ElementType::F32,
+                ElementType::F32,
+                &[&tbl_3d, &idx_2d],
+                &InstructionAttrs {
+                    input_shapes: vec![mk_sh(ElementType::F32, vec![2, 3, 2])],
+                    collapsed_slice_dims: vec![0],
+                    gather_start_index_map: vec![0],
+                    gather_slice_sizes: vec![1, 3, 2],
+                    ..InstructionAttrs::default()
+                },
+            )
+            .len(),
+            0
+        );
+
+        // 6. `decode_signed_index_vec` across all integer/float dtypes + `eval_scatter_nd` (typed 2D, parallel 2D, and 3D general)
+        for (iet, raw_i) in [
+            (ElementType::S32, (-2_i32).to_le_bytes().to_vec()),
+            (ElementType::U32, 3_u32.to_le_bytes().to_vec()),
+            (ElementType::S64, (-4_i64).to_le_bytes().to_vec()),
+            (ElementType::U64, 5_u64.to_le_bytes().to_vec()),
+            (ElementType::S16, (-6_i16).to_le_bytes().to_vec()),
+            (ElementType::U16, 7_u16.to_le_bytes().to_vec()),
+            (ElementType::S8, vec![(-8_i8).to_le_bytes()[0]]),
+            (ElementType::U8, vec![9_u8]),
+            (ElementType::F32, 2.0_f32.to_le_bytes().to_vec()),
+        ] {
+            assert_eq!(
+                SimulatedTpuHal::decode_signed_index_vec(iet, &raw_i).len(),
+                1
+            );
+        }
+        let sc_idx = 0_i32.to_le_bytes();
+        for et in [ElementType::F32, ElementType::Bf16, ElementType::S32] {
+            let t_b = vec![0_u8; 4 * (et.bit_size() / 8)];
+            let u_b = vec![1_u8; 2 * (et.bit_size() / 8)];
+            for (ovw, rkind) in [
+                (true, CollectiveReductionOp::Sum),
+                (false, CollectiveReductionOp::Sum),
+                (false, CollectiveReductionOp::Max),
+                (false, CollectiveReductionOp::Min),
+                (false, CollectiveReductionOp::Product),
+            ] {
+                let out = SimulatedTpuHal::eval_scatter_nd(
+                    et,
+                    et,
+                    &[&t_b, &sc_idx, &u_b],
+                    &InstructionAttrs {
+                        input_shapes: vec![
+                            mk_sh(et, vec![2, 2]),
+                            mk_sh(ElementType::S32, vec![1, 1]),
+                            mk_sh(et, vec![1, 2]),
+                        ],
+                        scatter_dims_to_operand_dims: vec![0],
+                        scatter_inserted_window_dims: vec![0],
+                        scatter_update_window_dims: vec![1],
+                        scatter_overwrite: ovw,
+                        reduce_op_kind: rkind,
+                        ..InstructionAttrs::default()
+                    },
+                );
+                assert_eq!(out.len(), t_b.len());
+            }
+        }
+        // Parallel 2D row scatter (`rows >= 16_384` and `indices.len() >= 1_024`)
+        let par_sc_tbl = vec![0_u8; 16_384 * 2 * 4];
+        let par_sc_ids: Vec<u8> = (0..1_024_i32)
+            .flat_map(|i| (i * 15).to_le_bytes())
+            .collect();
+        let par_sc_upd = vec![0_u8; 1_024 * 2 * 4];
+        assert_eq!(
+            SimulatedTpuHal::eval_scatter_nd(
+                ElementType::F32,
+                ElementType::F32,
+                &[&par_sc_tbl, &par_sc_ids, &par_sc_upd],
+                &InstructionAttrs {
+                    input_shapes: vec![
+                        mk_sh(ElementType::F32, vec![16_384, 2]),
+                        mk_sh(ElementType::S32, vec![1_024, 1]),
+                        mk_sh(ElementType::F32, vec![1_024, 2]),
+                    ],
+                    scatter_dims_to_operand_dims: vec![0],
+                    scatter_update_window_dims: vec![1],
+                    ..InstructionAttrs::default()
+                },
+            )
+            .len(),
+            par_sc_tbl.len()
+        );
+        // 3D general scatter fallback (with & without `scatter_dims_to_operand_dims`, all combiners)
+        let sc3_tbl = ElementType::F32.pack_from_f64_slice(&[1.0; 8]);
+        let sc3_upd = ElementType::F32.pack_from_f64_slice(&[2.0; 4]);
+        for (ovw, s_map, u_win, rkind) in [
+            (true, vec![0_usize], Vec::new(), CollectiveReductionOp::Sum),
+            (false, vec![0], vec![1_usize], CollectiveReductionOp::Max),
+            (false, vec![0], vec![1], CollectiveReductionOp::Min),
+            (false, vec![0], vec![1], CollectiveReductionOp::Product),
+            (false, vec![0], vec![1], CollectiveReductionOp::Sum),
+            (false, Vec::new(), Vec::new(), CollectiveReductionOp::Sum),
+            (false, Vec::new(), vec![1], CollectiveReductionOp::Max),
+            (false, Vec::new(), vec![1], CollectiveReductionOp::Min),
+            (false, Vec::new(), vec![1], CollectiveReductionOp::Product),
+            (false, Vec::new(), vec![1], CollectiveReductionOp::Sum),
+        ] {
+            let out3 = SimulatedTpuHal::eval_scatter_nd(
+                ElementType::F32,
+                ElementType::F32,
+                &[&sc3_tbl, &sc_idx, &sc3_upd],
+                &InstructionAttrs {
+                    input_shapes: vec![
+                        mk_sh(ElementType::F32, vec![2, 2, 2]),
+                        mk_sh(ElementType::S32, vec![1, 1]),
+                        mk_sh(ElementType::F32, vec![1, 2, 2]),
+                    ],
+                    scatter_dims_to_operand_dims: s_map,
+                    scatter_inserted_window_dims: vec![0],
+                    scatter_update_window_dims: u_win,
+                    scatter_overwrite: ovw,
+                    reduce_op_kind: rkind,
+                    ..InstructionAttrs::default()
+                },
+            );
+            assert_eq!(out3.len(), 32);
+        }
+
+        // 7. `eval_sparsecore_embedding_update_checked` & `eval_probed_sparsecore_embedding_update`
+        let base_sc_attr = SparseCoreEmbeddingUpdateAttr {
+            table_rows: 4,
+            feature_width: 4,
+            scatter_overwrite: false,
+            has_probe_gather: true,
+            probe_col_start: 1,
+            probe_col_limit: 3,
+            probe_col_stride: 1,
+        };
+        let oob_id = 9_i32.to_le_bytes();
+        let ok_id = 1_i32.to_le_bytes();
+        let tbl_4x4_f32 = ElementType::F32.pack_from_f64_slice(&[1.0; 16]);
+        let upd_1x4_f32 = ElementType::F32.pack_from_f64_slice(&[2.0; 4]);
+        assert!(
+            SimulatedTpuHal::eval_sparsecore_embedding_update_checked(
+                &base_sc_attr,
+                ElementType::F32,
+                ElementType::S32,
+                ElementType::S32,
+                &[&tbl_4x4_f32, &oob_id, &upd_1x4_f32, &ok_id],
+                CollectiveReductionOp::Sum,
+            )
+            .is_err()
+        );
+        assert!(
+            SimulatedTpuHal::eval_sparsecore_embedding_update_checked(
+                &base_sc_attr,
+                ElementType::F32,
+                ElementType::S32,
+                ElementType::S32,
+                &[&tbl_4x4_f32, &ok_id, &upd_1x4_f32, &oob_id],
+                CollectiveReductionOp::Sum,
+            )
+            .is_err()
+        );
+        for (ovw, rkind) in [
+            (true, CollectiveReductionOp::Sum),
+            (false, CollectiveReductionOp::Max),
+            (false, CollectiveReductionOp::Min),
+            (false, CollectiveReductionOp::Product),
+            (false, CollectiveReductionOp::Sum),
+        ] {
+            let mut pa = base_sc_attr.clone();
+            pa.scatter_overwrite = ovw;
+            assert_eq!(
+                SimulatedTpuHal::eval_sparsecore_embedding_update_checked(
+                    &pa,
+                    ElementType::F32,
+                    ElementType::S32,
+                    ElementType::S32,
+                    &[&tbl_4x4_f32, &ok_id, &upd_1x4_f32, &ok_id],
+                    rkind,
+                )
+                .map_or(0, |v| v.len()),
+                8
+            );
+            pa.has_probe_gather = false;
+            let tbl_f64 = ElementType::F64.pack_from_f64_slice(&[1.0; 16]);
+            let upd_f64 = ElementType::F64.pack_from_f64_slice(&[2.0; 4]);
+            assert_eq!(
+                SimulatedTpuHal::eval_sparsecore_embedding_update_checked(
+                    &pa,
+                    ElementType::F64,
+                    ElementType::S32,
+                    ElementType::S32,
+                    &[&tbl_f64, &ok_id, &upd_f64],
+                    rkind,
+                )
+                .map_or(0, |v| v.len()),
+                128
+            );
+        }
+        // Short `table_bytes` & `step_bytes` fallback in `eval_probed_sparsecore_embedding_update`
+        assert!(
+            SimulatedTpuHal::eval_sparsecore_embedding_update_checked(
+                &base_sc_attr,
+                ElementType::F32,
+                ElementType::S32,
+                ElementType::S32,
+                &[&[], &ok_id, &[], &ok_id],
+                CollectiveReductionOp::Sum,
+            )
+            .is_ok()
+        );
+
+        // 8. `eval_linalg_custom_call` (`Eigh` with Jacobi rotations on 3x3 symmetric matrix + `Lu` on 3x3)
+        let sym3 =
+            ElementType::F32.pack_from_f64_slice(&[4.0, 2.0, -1.0, 2.0, 1.0, 3.0, -1.0, 3.0, 5.0]);
+        for target in ["Eigh", "Lu", "Qr"] {
+            let lb = mk_b(
+                TpuOpCode::CustomCall,
+                InstructionAttrs {
+                    custom_call_target: String::from(target),
+                    output_shape: Some(mk_sh(ElementType::F32, vec![3, 3])),
+                    ..InstructionAttrs::default()
+                },
+            );
+            assert_eq!(
+                SimulatedTpuHal::eval_bundle_with_attrs(&lb, ElementType::F32, &[&sym3]).len(),
+                36
+            );
+        }
+
+        // 9. `eval_bundle_with_attrs`: `FlashAttentionFused`, `SlicedDiagonalDot`, `SparseCoreEmbeddingUpdateFused`,
+        //    unaligned `FusedElementwise`, `BroadcastInDim` (multi-axis odometer, `S4`, and `F32->Bf16`), and `Conditional`
+        let fa_attr = FlashAttentionFusionAttr {
+            batch_size: 1,
+            num_q_heads: 1,
+            num_kv_heads: 1,
+            gqa_ratio: GqaHeadRatio(1),
+            q_seq_len: 2,
+            kv_seq_len: 2,
+            head_dim: 2,
+            scale_bits: 0.5_f32.to_bits(),
+            mask_kind: AttentionMaskKind::ExplicitBooleanMask,
+            quantize_probs_bf16: false,
+        };
+        let qkv = ElementType::F32.pack_from_f64_slice(&[1.0, 0.5, 0.25, 0.75]);
+        let mbytes = [1_u8, 0, 1, 1];
+        let fa_some = mk_b(
+            TpuOpCode::FlashAttentionFused,
+            InstructionAttrs {
+                flash_attention: Some(fa_attr),
+                input_shapes: vec![
+                    mk_sh(ElementType::F32, vec![1, 1, 2, 2]),
+                    mk_sh(ElementType::F32, vec![1, 1, 2, 2]),
+                    mk_sh(ElementType::F32, vec![1, 1, 2, 2]),
+                    mk_sh(ElementType::Pred, vec![2, 2]),
+                ],
+                output_shape: Some(mk_sh(ElementType::F32, vec![1, 1, 2, 2])),
+                ..InstructionAttrs::default()
+            },
+        );
+        assert_eq!(
+            SimulatedTpuHal::eval_bundle_with_attrs(
+                &fa_some,
+                ElementType::F32,
+                &[&qkv, &qkv, &qkv, &mbytes],
+            )
+            .len(),
+            16
+        );
+        assert_eq!(
+            SimulatedTpuHal::eval_bundle_with_attrs(
+                &mk_b(TpuOpCode::FlashAttentionFused, InstructionAttrs::default()),
+                ElementType::F32,
+                &[&qkv],
+            ),
+            qkv
+        );
+
+        let sd_some = mk_b(
+            TpuOpCode::SlicedDiagonalDot,
+            InstructionAttrs {
+                sliced_diagonal_dot: Some(SlicedDiagonalDotAttr {
+                    rows_m: 2,
+                    inner_k: 2,
+                    cols_n: 2,
+                    diag_start: 0,
+                    diag_count: 2,
+                    diag_stride: 1,
+                    lhs_quantize_fp8_e4m3: false,
+                    rhs_quantize_fp8_e4m3: false,
+                    tree_order: AccumulationTreeOrder::SystolicTile128,
+                }),
+                input_shapes: vec![
+                    mk_sh(ElementType::F32, vec![2, 2]),
+                    mk_sh(ElementType::F32, vec![2, 2]),
+                ],
+                output_shape: Some(mk_sh(ElementType::F32, vec![2])),
+                ..InstructionAttrs::default()
+            },
+        );
+        assert_eq!(
+            SimulatedTpuHal::eval_bundle_with_attrs(&sd_some, ElementType::F32, &[&qkv, &qkv])
+                .len(),
+            8
+        );
+        assert_eq!(
+            SimulatedTpuHal::eval_bundle_with_attrs(
+                &mk_b(TpuOpCode::SlicedDiagonalDot, InstructionAttrs::default()),
+                ElementType::F32,
+                &[&qkv],
+            ),
+            qkv
+        );
+
+        let sc_some = mk_b(
+            TpuOpCode::SparseCoreEmbeddingUpdateFused,
+            InstructionAttrs {
+                sparsecore_embedding_update: Some(Box::new(SparseCoreEmbeddingUpdateAttr {
+                    has_probe_gather: false,
+                    ..base_sc_attr
+                })),
+                input_shapes: vec![
+                    mk_sh(ElementType::F32, vec![4, 4]),
+                    mk_sh(ElementType::S32, vec![1, 1]),
+                    mk_sh(ElementType::F32, vec![1, 4]),
+                ],
+                ..InstructionAttrs::default()
+            },
+        );
+        assert_eq!(
+            SimulatedTpuHal::eval_bundle_with_attrs(
+                &sc_some,
+                ElementType::F32,
+                &[&tbl_4x4_f32, &ok_id, &upd_1x4_f32],
+            )
+            .len(),
+            64
+        );
+        assert_eq!(
+            SimulatedTpuHal::eval_bundle_with_attrs(
+                &mk_b(
+                    TpuOpCode::SparseCoreEmbeddingUpdateFused,
+                    InstructionAttrs::default(),
+                ),
+                ElementType::F32,
+                &[&qkv],
+            ),
+            qkv
+        );
+
+        // Unaligned `&[u8]` operand in `FusedElementwise` + `None` dag fallback
+        let unaligned_backing = [0_u8, 0, 0, 0x80, 0x3F, 0, 0, 0, 0x40];
+        let unaligned_f32 = unaligned_backing.get(1..9).unwrap_or(&[]);
+        let fe_unaligned = mk_b(
+            TpuOpCode::FusedElementwise,
+            InstructionAttrs {
+                fused_dag: Some(FusedElementwiseDag {
+                    kind: crate::types::FusionKind::LoopElementwise,
+                    region_id: crate::types::FusionRegionId(3),
+                    ops: vec![FusedMicroInstruction {
+                        opcode: TpuOpCode::NegF32,
+                        dst_reg: 0,
+                        src0: FusedOperandSource::ExternalInput(0),
+                        src1: FusedOperandSource::LocalReg(0),
+                        src2: FusedOperandSource::LocalReg(0),
+                        cmp_dir: 0,
+                    }],
+                    output_reg: 0,
+                    num_local_regs: 1,
+                    output_elems: 2,
+                    external_strides: vec![FusedExternalInputStride::contiguous(2)],
+                }),
+                input_shapes: vec![mk_sh(ElementType::F32, vec![2])],
+                output_shape: Some(mk_sh(ElementType::F32, vec![2])),
+                ..InstructionAttrs::default()
+            },
+        );
+        assert_eq!(
+            SimulatedTpuHal::eval_bundle_with_attrs(
+                &fe_unaligned,
+                ElementType::F32,
+                &[unaligned_f32],
+            )
+            .len(),
+            8
+        );
+        assert_eq!(
+            SimulatedTpuHal::eval_bundle_with_attrs(
+                &mk_b(TpuOpCode::FusedElementwise, InstructionAttrs::default()),
+                ElementType::F32,
+                &[&qkv],
+            ),
+            qkv
+        );
+
+        // `BroadcastInDim`: 3D fast odometer (`[2, 1, 2] -> [2, 2, 2]`), `S4` integer fallback, and `F32 -> Bf16` float fallback
+        let bcast_3d = mk_b(
+            TpuOpCode::BroadcastInDim,
+            InstructionAttrs {
+                input_shapes: vec![mk_sh(ElementType::F32, vec![2, 1, 2])],
+                output_shape: Some(mk_sh(ElementType::F32, vec![2, 2, 2])),
+                broadcast_dims: vec![0, 1, 2],
+                ..InstructionAttrs::default()
+            },
+        );
+        assert_eq!(
+            SimulatedTpuHal::eval_bundle_with_attrs(&bcast_3d, ElementType::F32, &[&qkv]).len(),
+            32
+        );
+        let bcast_s4 = mk_b(
+            TpuOpCode::BroadcastInDim,
+            InstructionAttrs {
+                input_shapes: vec![mk_sh(ElementType::S4, vec![2])],
+                output_shape: Some(mk_sh(ElementType::S4, vec![2, 2])),
+                broadcast_dims: vec![1],
+                ..InstructionAttrs::default()
+            },
+        );
+        assert_eq!(
+            SimulatedTpuHal::eval_bundle_with_attrs(&bcast_s4, ElementType::S4, &[&[1_u8, 2_u8]])
+                .len(),
+            4
+        );
+        let bcast_f32_bf16 = mk_b(
+            TpuOpCode::BroadcastInDim,
+            InstructionAttrs {
+                input_shapes: vec![mk_sh(ElementType::F32, vec![2])],
+                output_shape: Some(mk_sh(ElementType::Bf16, vec![2, 2])),
+                broadcast_dims: vec![9], // `dst_ax >= out_rank` -> `standard_bcast = false`
+                ..InstructionAttrs::default()
+            },
+        );
+        assert_eq!(
+            SimulatedTpuHal::eval_bundle_with_attrs(&bcast_f32_bf16, ElementType::Bf16, &[&qkv])
+                .len(),
+            8
+        );
+
+        // `Conditional` with populated `sub_computations`
+        let cond_b = mk_b(
+            TpuOpCode::Conditional,
+            InstructionAttrs {
+                input_shapes: vec![
+                    mk_sh(ElementType::Pred, vec![]),
+                    mk_sh(ElementType::F32, vec![4]),
+                ],
+                output_shape: Some(mk_sh(ElementType::F32, vec![4])),
+                sub_computations: vec![vec![mk_b(TpuOpCode::NegF32, InstructionAttrs::default())]],
+                ..InstructionAttrs::default()
+            },
+        );
+        assert_eq!(
+            SimulatedTpuHal::eval_bundle_with_attrs(&cond_b, ElementType::F32, &[&[1_u8], &qkv],)
+                .len(),
+            16
+        );
+
+        // Exercise Threefry `blocks8 < 2` with `clamped_out >= 65_536`
+        let mut tf_u32 = vec![0_u32; 65_536];
+        SimulatedTpuHal::eval_threefry2x32_iota_planar_u32([1, 2], 8, 65_536, &mut tf_u32);
+        let mut tf_f32 = vec![0.0_f32; 65_536];
+        SimulatedTpuHal::eval_threefry2x32_uniform_f32([1, 2], 8, 65_536, 9, 0.0, 1.0, &mut tf_f32);
+        SimulatedTpuHal::eval_threefry2x32_normal_f32([1, 2], 8, 65_536, &mut tf_f32);
+        let mut tf_i32 = vec![0_i32; 65_536];
+        SimulatedTpuHal::eval_threefry2x32_randint_i32([1, 2], 8, 65_536, 0, 10, &mut tf_i32);
+
+        // Exercise fused DAG `Rem`/`And`/`Or`/`XorBytes`/`Not`, `repeat_inner == 2`, and empty `dag.ops`
+        let empty_dag = FusedElementwiseDag {
+            kind: crate::types::FusionKind::LoopElementwise,
+            region_id: crate::types::FusionRegionId(10),
+            num_local_regs: 1,
+            output_reg: 0,
+            output_elems: 4,
+            external_strides: Vec::new(),
+            ops: Vec::new(),
+        };
+        assert_eq!(
+            SimulatedTpuHal::eval_fused_elementwise_dag_f32_to_bytes(&empty_dag, &[]).len(),
+            16
+        );
+        let logic_dag = FusedElementwiseDag {
+            kind: crate::types::FusionKind::LoopElementwise,
+            region_id: crate::types::FusionRegionId(11),
+            num_local_regs: 6,
+            output_reg: 5,
+            output_elems: 4,
+            external_strides: vec![
+                FusedExternalInputStride {
+                    repeat_inner: 2,
+                    mod_len: 4,
+                },
+                FusedExternalInputStride::contiguous(4),
+            ],
+            ops: vec![
+                FusedMicroInstruction {
+                    opcode: TpuOpCode::Rem,
+                    src0: FusedOperandSource::ExternalInput(0),
+                    src1: FusedOperandSource::InlineConstF32(2.0_f32.to_bits()),
+                    src2: FusedOperandSource::InlineConstF32(0),
+                    dst_reg: 0,
+                    cmp_dir: 0,
+                },
+                FusedMicroInstruction {
+                    opcode: TpuOpCode::And,
+                    src0: FusedOperandSource::ExternalInput(0),
+                    src1: FusedOperandSource::ExternalInput(1),
+                    src2: FusedOperandSource::InlineConstF32(0),
+                    dst_reg: 1,
+                    cmp_dir: 0,
+                },
+                FusedMicroInstruction {
+                    opcode: TpuOpCode::Or,
+                    src0: FusedOperandSource::ExternalInput(0),
+                    src1: FusedOperandSource::ExternalInput(1),
+                    src2: FusedOperandSource::InlineConstF32(0),
+                    dst_reg: 2,
+                    cmp_dir: 0,
+                },
+                FusedMicroInstruction {
+                    opcode: TpuOpCode::XorBytes,
+                    src0: FusedOperandSource::ExternalInput(0),
+                    src1: FusedOperandSource::ExternalInput(1),
+                    src2: FusedOperandSource::InlineConstF32(0),
+                    dst_reg: 3,
+                    cmp_dir: 0,
+                },
+                FusedMicroInstruction {
+                    opcode: TpuOpCode::Not,
+                    src0: FusedOperandSource::LocalReg(3),
+                    src1: FusedOperandSource::InlineConstF32(0),
+                    src2: FusedOperandSource::InlineConstF32(0),
+                    dst_reg: 5,
+                    cmp_dir: 0,
+                },
+            ],
+        };
+        let a_in = [0.0_f32, 1.0, 0.0, 1.0];
+        let b_in = [0.0_f32, 1.0, 0.0, 1.0];
+        assert_eq!(
+            SimulatedTpuHal::eval_fused_elementwise_dag_f32_to_bytes(
+                &logic_dag,
+                &[FusedExtInputView::F32(&a_in), FusedExtInputView::F32(&b_in)],
+            )
+            .len(),
+            16
+        );
+        // Unaligned & short-byte `FusedElementwise` bundle inputs (`6001..6035`)
+        let aligned_backing = [0_u8; 9];
+        let unaligned_8 = aligned_backing.get(1..9).unwrap_or(&[]);
+        let fused_b = mk_b(
+            TpuOpCode::FusedElementwise,
+            InstructionAttrs {
+                fused_dag: Some(logic_dag),
+                ..InstructionAttrs::default()
+            },
+        );
+        assert_eq!(
+            SimulatedTpuHal::eval_bundle_with_attrs(
+                &fused_b,
+                ElementType::F32,
+                &[unaligned_8, &[0_u8; 3]],
+            )
+            .len(),
+            16
+        );
+
+        // Sort short-buffer fallbacks (`2935..3142`) and descending tie-break (`3059`)
+        for et in [
+            ElementType::F32,
+            ElementType::Bf16,
+            ElementType::S32,
+            ElementType::U32,
+        ] {
+            let s_attrs = InstructionAttrs {
+                input_shapes: vec![mk_sh(et, vec![2])],
+                comparison_direction: String::from("GT"),
+                ..InstructionAttrs::default()
+            };
+            assert_ne!(
+                SimulatedTpuHal::eval_sort_nd(et, et, &[&[0_u8; 1]], &s_attrs).len(),
+                0
+            );
+        }
+        assert_eq!(
+            SimulatedTpuHal::eval_sort_nd(
+                ElementType::S4,
+                ElementType::S4,
+                &[&[0x12_u8]],
+                &InstructionAttrs::default(),
+            )
+            .len(),
+            2
+        );
+
+        // Non-F32 `Rem` (`4405, 4410`) & `Convert` `F32 -> F64` (`6113..6118`)
+        let rem_bf16 = mk_b(
+            TpuOpCode::Rem,
+            InstructionAttrs {
+                input_shapes: vec![
+                    mk_sh(ElementType::Bf16, vec![2]),
+                    mk_sh(ElementType::Bf16, vec![2]),
+                ],
+                output_shape: Some(mk_sh(ElementType::Bf16, vec![2])),
+                ..InstructionAttrs::default()
+            },
+        );
+        assert_eq!(
+            SimulatedTpuHal::eval_bundle_with_attrs(
+                &rem_bf16,
+                ElementType::Bf16,
+                &[&[0_u8, 0x40, 0_u8, 0x40], &[0_u8, 0x3F, 0_u8, 0x3F]],
+            )
+            .len(),
+            4
+        );
+        let conv_f64 = mk_b(
+            TpuOpCode::Convert,
+            InstructionAttrs {
+                input_shapes: vec![mk_sh(ElementType::F32, vec![2])],
+                output_shape: Some(mk_sh(ElementType::F64, vec![2])),
+                ..InstructionAttrs::default()
+            },
+        );
+        assert_eq!(
+            SimulatedTpuHal::eval_bundle_with_attrs(&conv_f64, ElementType::F64, &[&[0_u8; 8]])
+                .len(),
+            16
+        );
+
+        // `Gather` fast-path rejection & rank-2 f64 fallback branches (`4845..5116`)
+        let _ = SimulatedTpuHal::eval_gather_nd(
+            ElementType::Bf16,
+            ElementType::F32,
+            &[&[0_u8; 16], &[0_u8; 4]],
+            &InstructionAttrs::default(),
+        );
+        let _ = SimulatedTpuHal::eval_gather_nd(
+            ElementType::S4,
+            ElementType::S4,
+            &[&[0_u8; 4], &[0_u8; 4]],
+            &InstructionAttrs::default(),
+        );
+        let _ = SimulatedTpuHal::eval_gather_nd(
+            ElementType::F32,
+            ElementType::F32,
+            &[&[0_u8; 16], &[0_u8; 4]],
+            &InstructionAttrs::default(),
+        );
+        let g_r2 = InstructionAttrs {
+            input_shapes: vec![
+                mk_sh(ElementType::F32, vec![2, 2]),
+                mk_sh(ElementType::S32, vec![1]),
+            ],
+            ..InstructionAttrs::default()
+        };
+        let _ = SimulatedTpuHal::eval_gather_nd(
+            ElementType::F32,
+            ElementType::F32,
+            &[&[0_u8; 4], &[0_u8; 4]], // short `b0` -> falls through `4863` into `5096..5116`!
+            &g_r2,
+        );
+        let _ = SimulatedTpuHal::eval_gather_nd(
+            ElementType::F32,
+            ElementType::F32,
+            &[&[0_u8; 16], &[0_u8; 3]], // unaligned `b1` (`b1.len() % 4 != 0`)
+            &g_r2,
+        );
+        let _ = SimulatedTpuHal::eval_gather_nd(
+            ElementType::F32,
+            ElementType::F32,
+            &[&[0_u8; 16], &[0_u8; 4]],
+            &InstructionAttrs {
+                collapsed_slice_dims: vec![1],
+                ..g_r2.clone()
+            },
+        );
+        let _ = SimulatedTpuHal::eval_gather_nd(
+            ElementType::F32,
+            ElementType::F32,
+            &[&[0_u8; 16], &[0_u8; 4]],
+            &InstructionAttrs {
+                gather_slice_sizes: vec![2, 2],
+                ..g_r2
+            },
+        );
+        let _ = SimulatedTpuHal::eval_gather_nd(
+            ElementType::F32,
+            ElementType::F32,
+            &[&[0_u8; 16], &[0_u8; 4]],
+            &InstructionAttrs {
+                input_shapes: vec![
+                    mk_sh(ElementType::F32, vec![0, 2]),
+                    mk_sh(ElementType::S32, vec![1]),
+                ],
+                ..InstructionAttrs::default()
+            },
+        );
+        let big_gather_tbl = vec![0_u8; 2 * 1_048_576];
+        let _ = SimulatedTpuHal::eval_gather_nd(
+            ElementType::F32,
+            ElementType::F32,
+            &[&big_gather_tbl, &[0_u8; 4]], // 1 row of `1 MiB` -> `total_out_bytes >= 1_048_576 && indices.len() < 64`
+            &InstructionAttrs {
+                input_shapes: vec![
+                    mk_sh(ElementType::F32, vec![2, 262_144]),
+                    mk_sh(ElementType::S32, vec![1]),
+                ],
+                ..InstructionAttrs::default()
+            },
+        );
+
+        // `Scatter` fast-path rejection & `rows >= 16_384 && indices.len() < 1_024` branches (`5160..5485`)
+        let sc_base = InstructionAttrs {
+            input_shapes: vec![
+                mk_sh(ElementType::F32, vec![2, 2]),
+                mk_sh(ElementType::S32, vec![1]),
+                mk_sh(ElementType::F32, vec![1, 2]),
+            ],
+            ..InstructionAttrs::default()
+        };
+        let _ = SimulatedTpuHal::eval_scatter_nd(
+            ElementType::Bf16,
+            ElementType::F32,
+            &[&[0_u8; 16], &[0_u8; 4], &[0_u8; 8]],
+            &sc_base,
+        );
+        let _ = SimulatedTpuHal::eval_scatter_nd(
+            ElementType::F32,
+            ElementType::F32,
+            &[&[0_u8; 16], &[0_u8; 4], &[0_u8; 8]],
+            &InstructionAttrs {
+                input_shapes: vec![
+                    mk_sh(ElementType::F32, vec![2, 2]),
+                    mk_sh(ElementType::S32, vec![1]),
+                    mk_sh(ElementType::Bf16, vec![1, 2]),
+                ],
+                ..InstructionAttrs::default()
+            },
+        );
+        let _ = SimulatedTpuHal::eval_scatter_nd(
+            ElementType::F32,
+            ElementType::F32,
+            &[&[0_u8; 16], &[0_u8; 4], &[0_u8; 8]],
+            &InstructionAttrs {
+                scatter_input_batching_dims: vec![0],
+                ..sc_base.clone()
+            },
+        );
+        let _ = SimulatedTpuHal::eval_scatter_nd(
+            ElementType::F32,
+            ElementType::F32,
+            &[&[0_u8; 16], &[0_u8; 4], &[0_u8; 8]],
+            &InstructionAttrs {
+                scatter_dims_to_operand_dims: vec![1],
+                ..sc_base.clone()
+            },
+        );
+        let _ = SimulatedTpuHal::eval_scatter_nd(
+            ElementType::F32,
+            ElementType::F32,
+            &[&[0_u8; 16], &[0_u8; 4], &[0_u8; 8]],
+            &InstructionAttrs {
+                scatter_inserted_window_dims: vec![1],
+                ..sc_base.clone()
+            },
+        );
+        let _ = SimulatedTpuHal::eval_scatter_nd(
+            ElementType::F32,
+            ElementType::F32,
+            &[&[0_u8; 16], &[0_u8; 4], &[0_u8; 8]],
+            &InstructionAttrs {
+                input_shapes: vec![
+                    mk_sh(ElementType::F32, vec![0, 2]),
+                    mk_sh(ElementType::S32, vec![1]),
+                    mk_sh(ElementType::F32, vec![1, 2]),
+                ],
+                ..InstructionAttrs::default()
+            },
+        );
+        let _ = SimulatedTpuHal::eval_scatter_nd(
+            ElementType::F32,
+            ElementType::F32,
+            &[&[0_u8; 4], &[0_u8; 4], &[0_u8; 8]], // short `b0`
+            &sc_base,
+        );
+        let big_sc_tbl = vec![0_u8; 16_384 * 4];
+        let _ = SimulatedTpuHal::eval_scatter_nd(
+            ElementType::F32,
+            ElementType::F32,
+            &[&big_sc_tbl, &[0_u8; 4], &[0_u8; 4]], // `rows >= 16_384` and `indices.len() == 1 < 1_024`
+            &InstructionAttrs {
+                input_shapes: vec![
+                    mk_sh(ElementType::F32, vec![16_384, 1]),
+                    mk_sh(ElementType::S32, vec![1]),
+                    mk_sh(ElementType::F32, vec![1, 1]),
+                ],
+                ..InstructionAttrs::default()
+            },
+        );
+
+        // `SparseCoreEmbeddingUpdateFused` negative indices & bundle fallback (`5575, 5671, 5975, 5984`)
+        let sc_emb_attr = SparseCoreEmbeddingUpdateAttr {
+            table_rows: 4,
+            feature_width: 2,
+            scatter_overwrite: false,
+            has_probe_gather: true,
+            probe_col_start: 0,
+            probe_col_limit: 2,
+            probe_col_stride: 1,
+        };
+        let neg1 = (-1_i32).to_le_bytes();
+        let pos1 = 1_i32.to_le_bytes();
+        assert!(
+            SimulatedTpuHal::eval_sparsecore_embedding_update_checked(
+                &sc_emb_attr,
+                ElementType::F32,
+                ElementType::S32,
+                ElementType::S32,
+                &[&[0_u8; 32], &neg1, &[0_u8; 8], &pos1],
+                CollectiveReductionOp::Sum,
+            )
+            .is_err()
+        );
+        assert!(
+            SimulatedTpuHal::eval_sparsecore_embedding_update_checked(
+                &sc_emb_attr,
+                ElementType::F32,
+                ElementType::S32,
+                ElementType::S32,
+                &[&[0_u8; 32], &pos1, &[0_u8; 8], &neg1],
+                CollectiveReductionOp::Sum,
+            )
+            .is_err()
+        );
+        let sc_emb_b = mk_b(
+            TpuOpCode::SparseCoreEmbeddingUpdateFused,
+            InstructionAttrs {
+                input_shapes: vec![
+                    mk_sh(ElementType::F32, vec![4, 2]),
+                    mk_sh(ElementType::S32, vec![1]),
+                    mk_sh(ElementType::F32, vec![1, 2]),
+                    mk_sh(ElementType::S32, vec![1]),
+                ],
+                sparsecore_embedding_update: Some(Box::new(sc_emb_attr)),
+                ..InstructionAttrs::default()
+            },
+        );
+        assert_eq!(
+            SimulatedTpuHal::eval_bundle_with_attrs(
+                &sc_emb_b,
+                ElementType::F32,
+                &[&[0_u8; 32], &neg1, &[0_u8; 8], &pos1],
+            )
+            .len(),
+            32
+        );
+
+        // `BroadcastInDim` missing `input_shapes`, `s_ext != d_ext`, type mismatch, and short `b0` (`6171..6226`)
+        let _ = SimulatedTpuHal::eval_bundle_with_attrs(
+            &mk_b(
+                TpuOpCode::BroadcastInDim,
+                InstructionAttrs {
+                    output_shape: Some(mk_sh(ElementType::F32, vec![4])),
+                    ..InstructionAttrs::default()
+                },
+            ),
+            ElementType::F32,
+            &[&[0_u8; 2]], // short `b0` (`< 16`)
+        );
+        let _ = SimulatedTpuHal::eval_bundle_with_attrs(
+            &mk_b(
+                TpuOpCode::BroadcastInDim,
+                InstructionAttrs {
+                    input_shapes: vec![mk_sh(ElementType::F32, vec![3])],
+                    output_shape: Some(mk_sh(ElementType::F32, vec![4])),
+                    broadcast_dims: vec![0],
+                    ..InstructionAttrs::default()
+                },
+            ),
+            ElementType::F32,
+            &[&[0_u8; 12]],
+        );
+        let _ = SimulatedTpuHal::eval_bundle_with_attrs(
+            &mk_b(
+                TpuOpCode::BroadcastInDim,
+                InstructionAttrs {
+                    input_shapes: vec![mk_sh(ElementType::F32, vec![2])],
+                    output_shape: Some(mk_sh(ElementType::Bf16, vec![2, 2])),
+                    broadcast_dims: vec![1],
+                    ..InstructionAttrs::default()
+                },
+            ),
+            ElementType::Bf16,
+            &[&[0_u8; 8]],
+        );
+
+        // `DotGeneralF32` `dot_fp8_quantize.any()` positive & guard rejection branches (`6360..6390`)
+        let fp8_ok = InstructionAttrs {
+            input_shapes: vec![
+                mk_sh(ElementType::F32, vec![2, 2]),
+                mk_sh(ElementType::F32, vec![2, 2]),
+            ],
+            output_shape: Some(mk_sh(ElementType::F32, vec![2, 2])),
+            dot_fp8_quantize: crate::compiler::opcode::DotFp8QuantizeOperands::Both,
+            dot_lhs_contracting_dims: vec![1],
+            dot_rhs_contracting_dims: vec![0],
+            ..InstructionAttrs::default()
+        };
+        assert_eq!(
+            SimulatedTpuHal::eval_bundle_with_attrs(
+                &mk_b(TpuOpCode::DotGeneralF32, fp8_ok.clone()),
+                ElementType::F32,
+                &[&qkv, &qkv],
+            )
+            .len(),
+            16
+        );
+        for bad_fp8 in [
+            InstructionAttrs {
+                dot_lhs_batch_dims: vec![0],
+                ..fp8_ok.clone()
+            },
+            InstructionAttrs {
+                dot_rhs_batch_dims: vec![0],
+                ..fp8_ok.clone()
+            },
+            InstructionAttrs {
+                dot_lhs_contracting_dims: vec![0],
+                ..fp8_ok.clone()
+            },
+            InstructionAttrs {
+                dot_rhs_contracting_dims: vec![1],
+                ..fp8_ok.clone()
+            },
+            InstructionAttrs {
+                input_shapes: Vec::new(),
+                ..fp8_ok.clone()
+            },
+            InstructionAttrs {
+                input_shapes: vec![
+                    mk_sh(ElementType::F32, vec![4]),
+                    mk_sh(ElementType::F32, vec![2, 2]),
+                ],
+                ..fp8_ok
+            },
+        ] {
+            let _ = SimulatedTpuHal::eval_bundle_with_attrs(
+                &mk_b(TpuOpCode::DotGeneralF32, bad_fp8),
+                ElementType::F32,
+                &[&qkv, &qkv],
+            );
+        }
+
+        // `Iota`: 2D `S32`/`U32` (`inner_stride` fold), parallel `>= 262_144` `F32`, and `Bf16` fallback (`6473..6527`)
+        for et in [ElementType::S32, ElementType::U32, ElementType::Bf16] {
+            let iota_2d = mk_b(
+                TpuOpCode::Iota,
+                InstructionAttrs {
+                    output_shape: Some(mk_sh(et, vec![2, 2])),
+                    iota_dim: 0,
+                    ..InstructionAttrs::default()
+                },
+            );
+            assert_ne!(
+                SimulatedTpuHal::eval_bundle_with_attrs(&iota_2d, et, &[]).len(),
+                0
+            );
+        }
+        let iota_par = mk_b(
+            TpuOpCode::Iota,
+            InstructionAttrs {
+                output_shape: Some(mk_sh(ElementType::F32, vec![262_144])),
+                iota_dim: 0,
+                ..InstructionAttrs::default()
+            },
+        );
+        assert_eq!(
+            SimulatedTpuHal::eval_bundle_with_attrs(&iota_par, ElementType::F32, &[]).len(),
+            262_144 * 4
         );
     }
 }

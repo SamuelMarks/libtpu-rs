@@ -590,6 +590,20 @@ pub fn verify_sysfs_devices_unowned(sysfs_accel_root: &Path, chip_count: u32) ->
     Ok(())
 }
 
+/// Reads a little-endian `u16` at `offset` from a PCI configuration space byte buffer.
+///
+/// # Arguments
+///
+/// * `raw` - Raw PCI configuration space bytes.
+/// * `offset` - Byte offset into `raw`.
+#[must_use]
+fn read_pci_config_le_u16(raw: &[u8], offset: usize) -> Option<u16> {
+    let [lo, hi, ..] = *raw.get(offset..)? else {
+        return None;
+    };
+    Some(u16::from_le_bytes([lo, hi]))
+}
+
 /// Reads the 16-bit `PCIe` Express Capability `Device Status` register from `<sysfs_pci_device_dir>/config`.
 ///
 /// Walks the standard `PCI` capability pointer list starting at offset `0x34` until locating
@@ -601,21 +615,18 @@ pub fn verify_sysfs_devices_unowned(sysfs_accel_root: &Path, chip_count: u32) ->
 #[must_use]
 pub fn read_sysfs_pcie_device_status(sysfs_pci_device_dir: &Path) -> Option<u16> {
     let raw = std::fs::read(sysfs_pci_device_dir.join("config")).ok()?;
-    let status_reg = u16::from_le_bytes(*raw.get(0x06..0x08)?.first_chunk::<2>()?);
+    let status_reg = read_pci_config_le_u16(&raw, 0x06)?;
     if (status_reg & 0x0010) == 0 {
         return Some(0);
     }
     let mut cap_ptr = usize::from(*raw.get(0x34)? & 0xFC);
     for _ in 0..48_usize {
-        if cap_ptr < 0x40 || cap_ptr + 0x0C > raw.len() {
+        if cap_ptr < 0x40 {
             break;
         }
         let cap_id = *raw.get(cap_ptr)?;
         if cap_id == PCI_CAP_ID_EXP {
-            let dev_sta = raw
-                .get(cap_ptr + 0x0A..cap_ptr + 0x0C)?
-                .first_chunk::<2>()?;
-            return Some(u16::from_le_bytes(*dev_sta));
+            return read_pci_config_le_u16(&raw, cap_ptr + 0x0A);
         }
         cap_ptr = usize::from(*raw.get(cap_ptr + 1)? & 0xFC);
     }
@@ -847,6 +858,7 @@ pub struct GoldenCsrTraceStep {
 ///
 /// * `generation` - Target [`TpuGeneration`].
 #[must_use]
+#[allow(clippy::too_many_lines)]
 pub fn golden_csr_trace_fixture(generation: TpuGeneration) -> Vec<GoldenCsrTraceStep> {
     use GoldenCsrTraceStepKind::{PollBar0Mask, PollBar2Mask, ReadBar0Mask, WriteBar0, WriteBar2};
     let rmap = ChipRegisterMap::for_generation(generation);
@@ -1023,9 +1035,9 @@ impl AsicSequencerBringUpMachine {
     ///
     /// Returns [`LibTpuError::ClockIslandUngateTimeout`] if `required_mask` does not settle within
     /// `poll_max_attempts`, or [`LibTpuError`] if BAR0 MMIO fails.
-    fn poll_bar0_mask_with_backoff<P: SequencerBringUpPort>(
+    fn poll_bar0_mask_with_backoff(
         &self,
-        port: &mut P,
+        port: &mut dyn SequencerBringUpPort,
         status_csr: MmioOffset,
         required_mask: u64,
         total_backoff_us: &mut u64,
@@ -1067,9 +1079,9 @@ impl AsicSequencerBringUpMachine {
     ///
     /// Returns [`LibTpuError::HibSequencerHandshakeFailed`] if `tc0_run_status_csr` is not `0x1`,
     /// or [`LibTpuError`] if BAR0/BAR2 MMIO fails.
-    fn deassert_resets_and_verify_ready<P: SequencerBringUpPort>(
+    fn deassert_resets_and_verify_ready(
         &self,
-        port: &mut P,
+        port: &mut dyn SequencerBringUpPort,
         rmap: &ChipRegisterMap,
         hib_ctrl_bits: u64,
         observed_pll_raw: u64,
@@ -1113,10 +1125,22 @@ impl AsicSequencerBringUpMachine {
     /// Returns [`LibTpuError::HibSequencerHandshakeFailed`] on invalid BAR0 HIB revision or
     /// non-ready `TensorCore` `RUN_STATUS`, [`LibTpuError::ClockIslandUngateTimeout`] if PLL lock
     /// or clock-island power bits fail to settle within budget, or [`LibTpuError`] on MMIO/`ioctl` fault.
-    #[allow(clippy::cast_possible_truncation, clippy::too_many_lines)]
     pub fn execute<P: SequencerBringUpPort>(
         &self,
         port: &mut P,
+    ) -> LibTpuResult<AsicSequencerBringUpReport> {
+        self.execute_dyn(port)
+    }
+
+    /// Non-generic 4-stage bring-up state machine invoked by [`Self::execute`].
+    ///
+    /// # Arguments
+    ///
+    /// * `port` - Dynamic [`SequencerBringUpPort`] implementation.
+    #[allow(clippy::cast_possible_truncation, clippy::too_many_lines)]
+    fn execute_dyn(
+        &self,
+        port: &mut dyn SequencerBringUpPort,
     ) -> LibTpuResult<AsicSequencerBringUpReport> {
         let cfg = self.config;
         let rmap = ChipRegisterMap::for_generation(cfg.generation);
@@ -1335,5 +1359,112 @@ impl AsicSequencerBringUpMachine {
             ));
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+#[cfg_attr(coverage_nightly, coverage(off))]
+mod tests {
+    //! Unit tests for `PCIe` capability list bounds and [`SequencerBringUpPort`] defaults.
+    use super::*;
+
+    /// Minimal [`SequencerBringUpPort`] stub exercising default trait methods and `read_pcie_device_status_u16` error propagation.
+    struct FailingPcieStatusPort;
+
+    impl SequencerBringUpPort for FailingPcieStatusPort {
+        fn read_reset_on_open(&self) -> LibTpuResult<bool> {
+            Ok(false)
+        }
+
+        fn read_pcie_device_status_u16(&self) -> LibTpuResult<u16> {
+            Err(LibTpuError::DeviceNotFound { device_id: 0 })
+        }
+
+        fn read_bar0_u64(&self, _offset: MmioOffset) -> LibTpuResult<u64> {
+            Ok(u64::MAX)
+        }
+
+        fn write_bar0_u64(&mut self, _offset: MmioOffset, _value: u64) -> LibTpuResult<()> {
+            Ok(())
+        }
+
+        fn read_bar2_u64(&self, _offset: MmioOffset) -> LibTpuResult<u64> {
+            Ok(u64::MAX)
+        }
+
+        fn write_bar2_u64(&mut self, _offset: MmioOffset, _value: u64) -> LibTpuResult<()> {
+            Ok(())
+        }
+
+        fn partition_gasket_page_tables(
+            &mut self,
+            _total_entries: u64,
+            _simple_entries: u64,
+        ) -> LibTpuResult<u64> {
+            Ok(1)
+        }
+
+        fn sleep_backoff_us(&mut self, _delay_us: u64) {}
+    }
+
+    /// Verifies capability-pointer bounds in [`read_sysfs_pcie_device_status`], default `SequencerBringUpPort` methods,
+    /// and `read_pcie_device_status_u16` error propagation in [`AsicSequencerBringUpMachine::execute`].
+    #[test]
+    fn test_pcie_cap_bounds_and_port_error_propagation() {
+        let dir =
+            std::env::temp_dir().join(format!("libtpu_pcie_unit_bounds_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).ok();
+
+        // 1. `cap_ptr < 0x40` (`0x20`) -> breaks and returns `None`
+        let mut low_cap = vec![0_u8; 96];
+        if let Some(st) = low_cap.get_mut(0x06..0x08) {
+            st.copy_from_slice(&0x0010_u16.to_le_bytes());
+        }
+        if let Some(p) = low_cap.get_mut(0x34) {
+            *p = 0x20;
+        }
+        std::fs::write(dir.join("config"), &low_cap).ok();
+        assert_eq!(read_sysfs_pcie_device_status(&dir), None);
+
+        // 2. Out-of-bounds cap pointer and 1-byte truncated `PCI_CAP_ID_EXP` `Device Status`
+        if let Some(p) = low_cap.get_mut(0x34) {
+            *p = 0x70;
+        }
+        std::fs::write(dir.join("config"), &low_cap).ok();
+        assert_eq!(read_sysfs_pcie_device_status(&dir), None);
+        let mut trunc_exp = vec![0_u8; 0x4B];
+        if let Some(st) = trunc_exp.get_mut(0x06..0x08) {
+            st.copy_from_slice(&0x0010_u16.to_le_bytes());
+        }
+        if let Some(p) = trunc_exp.get_mut(0x34) {
+            *p = 0x40;
+        }
+        if let Some(cid) = trunc_exp.get_mut(0x40) {
+            *cid = PCI_CAP_ID_EXP;
+        }
+        std::fs::write(dir.join("config"), &trunc_exp).ok();
+        assert_eq!(read_sysfs_pcie_device_status(&dir), None);
+        std::fs::remove_dir_all(&dir).ok();
+
+        // 3. Default `configure_vfio_bus_master_and_msix`, `read_pcie_device_status_u16` `Err` propagation,
+        //    and `verify_against_golden_trace` `obs.kind != exp.kind` mismatch
+        let mut port = FailingPcieStatusPort;
+        assert_eq!(port.driver_mode(), KernelDriverMode::Gasket);
+        assert_eq!(port.configure_vfio_bus_master_and_msix().ok(), Some(1));
+        let machine = AsicSequencerBringUpMachine::new(AsicSequencerBringUpConfig::for_device(
+            DeviceId(0),
+            TpuGeneration::V5e,
+        ));
+        assert!(machine.execute(&mut port).is_err());
+        let expected_trace = golden_csr_trace_fixture(TpuGeneration::V5e);
+        let mut bad_kind_trace = expected_trace.clone();
+        if let Some(first) = bad_kind_trace.first_mut() {
+            first.kind = GoldenCsrTraceStepKind::WriteBar2;
+        }
+        assert!(
+            machine
+                .verify_against_golden_trace(&bad_kind_trace, &expected_trace)
+                .is_err()
+        );
     }
 }

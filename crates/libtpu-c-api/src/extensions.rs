@@ -62,6 +62,12 @@ pub fn extension_call_count() -> u64 {
     EXTENSION_CALL_COUNTER.load(Ordering::Relaxed)
 }
 
+/// Returns the last recorded caller location tag across extension entrypoints.
+#[must_use]
+pub(crate) fn last_extension_caller_tag() -> u64 {
+    LAST_EXTENSION_CALLER_TAG.load(Ordering::Relaxed)
+}
+
 /// Validates a PJRT extension argument structure (`PJRT_Extension_ValidateArgs`).
 ///
 /// # Arguments
@@ -76,6 +82,7 @@ pub unsafe extern "C" fn PJRT_Extension_ValidateArgs(
     raw_args: *mut std::ffi::c_void,
 ) -> *mut PJRT_Error {
     ffi_catch_unwind(ptr::null_mut(), || {
+        let _ = std::hint::black_box(LAST_EXTENSION_CALLER_TAG.load(Ordering::Relaxed));
         // SAFETY: Caller upholds `raw_args` contract.
         unsafe { validate_extension_args_size(raw_args, size_of::<usize>()) }
     })
@@ -307,7 +314,8 @@ const fn fnv1a_u32(bytes: &[u8]) -> u32 {
 /// # Safety
 ///
 /// `raw_args` must be null or point to a valid extension `_Args` struct of type `T`.
-#[inline]
+#[allow(clippy::inline_always)]
+#[inline(always)]
 #[track_caller]
 pub(super) unsafe fn dispatch_typed_extension_args<T: ExtensionArgsStruct>(
     raw_args: *mut std::ffi::c_void,
@@ -338,7 +346,8 @@ pub(super) unsafe fn dispatch_typed_extension_args<T: ExtensionArgsStruct>(
 /// # Safety
 ///
 /// `raw_args` must be null or point to a valid extension `_Args` struct of type `T`.
-#[inline]
+#[allow(clippy::inline_always)]
+#[inline(always)]
 #[track_caller]
 pub(super) unsafe fn dispatch_typed_fallible_extension_args<T: ExtensionArgsStruct>(
     raw_args: *mut std::ffi::c_void,

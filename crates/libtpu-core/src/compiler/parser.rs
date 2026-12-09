@@ -3017,3 +3017,23 @@ pub fn parse_mlir_ast_module(src: &str) -> LibTpuResult<AstModule> {
     let spanned = HloLexer::tokenize_spanned(src);
     parse_mlir_ast_from_spanned(&spanned)
 }
+
+#[cfg(test)]
+#[cfg_attr(coverage_nightly, coverage(off))]
+mod tests {
+    //! Unit tests for MLIR AST parser EOF and bracket edge cases.
+    use super::*;
+
+    /// Verifies graceful EOF termination when parsing an unclosed bracketed operand list via [`parse_mlir_ast_from_spanned`].
+    #[test]
+    fn test_unclosed_bracket_operand_list_eof_termination() {
+        let spanned = HloLexer::tokenize_spanned(
+            "module { func.func @main(%a: tensor<2xf32>) { %0 = custom.op[%a, [ }",
+        );
+        let _ = parse_mlir_ast_from_spanned(&spanned);
+        let spanned_eof = HloLexer::tokenize_spanned(
+            "module { func.func @main(%a: tensor<2xf32>) { %0 = custom.op %a[",
+        );
+        let _ = parse_mlir_ast_from_spanned(&spanned_eof);
+    }
+}

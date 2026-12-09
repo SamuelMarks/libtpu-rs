@@ -1185,3 +1185,120 @@ pub unsafe extern "C" fn PJRT_Buffer_Bitcast(raw_args: *mut std::ffi::c_void) ->
         )
     }
 }
+
+#[cfg(test)]
+#[cfg_attr(coverage_nightly, coverage(off))]
+mod tests {
+    //! Unit tests for `PJRT_Buffer_ToHostBuffer` edge and error-buffer paths.
+    use super::*;
+    use crate::pjrt_types::{
+        PJRT_Buffer_Destroy_Args, PJRT_Buffer_ToHostBuffer_Args, PJRT_Client_Create_Args,
+        PJRT_Client_CreateErrorBuffer_Args, PJRT_Client_Destroy_Args,
+    };
+    use std::ffi::CString;
+
+    /// Verifies `PJRT_Buffer_ToHostBuffer` zero-byte destination and error-buffer read failure branches.
+    #[test]
+    fn test_to_host_buffer_zero_len_and_error_buffer() {
+        let mut create_cli = PJRT_Client_Create_Args {
+            struct_size: size_of::<PJRT_Client_Create_Args>(),
+            extension_start: ptr::null_mut(),
+            create_options: ptr::null(),
+            num_options: 0,
+            kv_get_callback: ptr::null(),
+            kv_get_user_arg: ptr::null_mut(),
+            kv_put_callback: None,
+            kv_put_user_arg: ptr::null_mut(),
+            client: ptr::null_mut(),
+            kv_try_get_callback: ptr::null(),
+            kv_try_get_user_arg: ptr::null_mut(),
+        };
+        // SAFETY: Valid C-API struct pointers.
+        unsafe {
+            assert!(
+                crate::pjrt_client_api::PJRT_Client_Create(ptr::addr_of_mut!(create_cli).cast())
+                    .is_null()
+            );
+            let client = create_cli.client;
+            let dev_ptr = (*client)
+                .device_ptrs
+                .first()
+                .copied()
+                .unwrap_or(ptr::null_mut());
+            let mem_ptr = (*dev_ptr).default_memory_ptr;
+            let msg = CString::new("synthetic buffer error").unwrap_or_default();
+            let dims = [4_i64];
+            let mut err_buf_args = PJRT_Client_CreateErrorBuffer_Args {
+                struct_size: size_of::<PJRT_Client_CreateErrorBuffer_Args>(),
+                extension_start: ptr::null_mut(),
+                client,
+                dims: dims.as_ptr(),
+                num_dims: dims.len(),
+                element_type: 11,
+                error_code: 3,
+                error_message: msg.as_ptr(),
+                error_message_size: msg.as_bytes().len(),
+                memory: mem_ptr,
+                layout: ptr::null(),
+                device: dev_ptr,
+                reserved: 0,
+                reserved1: 0,
+                buffer: ptr::null_mut(),
+            };
+            assert!(
+                crate::pjrt_client_api::PJRT_Client_CreateErrorBuffer(
+                    ptr::addr_of_mut!(err_buf_args).cast()
+                )
+                .is_null()
+            );
+            let mut scratch = [0_u8; 16];
+
+            // Branch 1: `copy_len == 0` (`dst` non-null, `dst_size == 0`)
+            let mut zero_to_host = PJRT_Buffer_ToHostBuffer_Args {
+                struct_size: size_of::<PJRT_Buffer_ToHostBuffer_Args>(),
+                extension_start: ptr::null_mut(),
+                src: err_buf_args.buffer,
+                host_layout: ptr::null_mut(),
+                dst: scratch.as_mut_ptr().cast(),
+                dst_size: 0,
+                event: ptr::null_mut(),
+            };
+            assert!(PJRT_Buffer_ToHostBuffer(ptr::addr_of_mut!(zero_to_host).cast()).is_null());
+
+            // Branch 2: `copy_len > 0` when underlying HBM allocation is missing -> `read_into_host_slice` returns `Err`
+            let _ = (*client).inner.hal.deallocate_device_memory(
+                (*err_buf_args.buffer).inner.device_id,
+                (*err_buf_args.buffer).inner.address,
+            );
+            let mut fail_to_host = PJRT_Buffer_ToHostBuffer_Args {
+                struct_size: size_of::<PJRT_Buffer_ToHostBuffer_Args>(),
+                extension_start: ptr::null_mut(),
+                src: err_buf_args.buffer,
+                host_layout: ptr::null_mut(),
+                dst: scratch.as_mut_ptr().cast(),
+                dst_size: scratch.len(),
+                event: ptr::null_mut(),
+            };
+            let err_ptr = PJRT_Buffer_ToHostBuffer(ptr::addr_of_mut!(fail_to_host).cast());
+            assert!(!err_ptr.is_null());
+            drop(Box::from_raw(err_ptr));
+
+            let mut del_buf = PJRT_Buffer_Destroy_Args {
+                struct_size: size_of::<PJRT_Buffer_Destroy_Args>(),
+                extension_start: ptr::null_mut(),
+                buffer: err_buf_args.buffer,
+            };
+            assert!(PJRT_Buffer_Destroy(ptr::addr_of_mut!(del_buf).cast()).is_null());
+
+            let mut del_cli = PJRT_Client_Destroy_Args {
+                struct_size: size_of::<PJRT_Client_Destroy_Args>(),
+                extension_start: ptr::null_mut(),
+                client,
+            };
+            assert!(
+                crate::pjrt_client_api::PJRT_Client_Destroy(ptr::addr_of_mut!(del_cli).cast())
+                    .is_null()
+            );
+        }
+    }
+}

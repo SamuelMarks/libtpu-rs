@@ -2157,12 +2157,15 @@ impl CompiledProgram {
                     .enumerate()
                     .any(|(j, sh)| j != idx && sh.element_count() == out_elems);
                 if other_has_full_extent {
-                    if let Some(slot_mut) = b.operand_slots.get_mut(idx) {
-                        *slot_mut = src_slot;
-                    }
-                    if let Some(sh_mut) = b.attrs.input_shapes.get_mut(idx) {
-                        *sh_mut = scalar_sh;
-                    }
+                    b.operand_slots
+                        .get_mut(idx)
+                        .into_iter()
+                        .for_each(|slot_mut| *slot_mut = src_slot);
+                    b.attrs
+                        .input_shapes
+                        .get_mut(idx)
+                        .into_iter()
+                        .for_each(|sh_mut| *sh_mut = scalar_sh.clone());
                     forwarded = forwarded.saturating_add(1);
                 }
             }
@@ -3362,5 +3365,174 @@ impl CompiledProgram {
         self.pass_llo_vliw_bundle_scheduling();
         self.pass_vliw_bundle_packing();
         self.pass_binary_emission();
+    }
+}
+
+#[cfg(test)]
+#[cfg_attr(coverage_nightly, coverage(off))]
+mod tests {
+    //! Unit tests for scalar splat broadcast forwarding guards.
+    use super::*;
+
+    /// Verifies every shape, dtype, arity, and extent guard in `CompiledProgram::forward_scalar_splat_broadcasts`.
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn test_forward_scalar_splat_broadcasts_all_guards() -> LibTpuResult<()> {
+        let f32_1 = Shape::new(ElementType::F32, vec![1], None, None)?;
+        let f32_4 = Shape::new(ElementType::F32, vec![4], None, None)?;
+        let f32_8 = Shape::new(ElementType::F32, vec![8], None, None)?;
+        let bf16_1 = Shape::new(ElementType::Bf16, vec![1], None, None)?;
+        let bf16_4 = Shape::new(ElementType::Bf16, vec![4], None, None)?;
+
+        let mut bundles = vec![
+            // 1. BroadcastInDim with empty `operand_slots` (`2088 F`)
+            TpuInstructionBundle {
+                pc_offset: 0,
+                opcode: TpuOpCode::BroadcastInDim,
+                operand_slots: Vec::new(),
+                output_slot: 10,
+                sync_flag_id: 0,
+                attrs: InstructionAttrs::default(),
+            },
+            // 2. BroadcastInDim with missing shapes (`2089 F`)
+            TpuInstructionBundle {
+                pc_offset: 1,
+                opcode: TpuOpCode::BroadcastInDim,
+                operand_slots: vec![0],
+                output_slot: 11,
+                sync_flag_id: 0,
+                attrs: InstructionAttrs::default(),
+            },
+            // 3. BroadcastInDim with mismatched `element_type` (`2091 F`)
+            TpuInstructionBundle {
+                pc_offset: 2,
+                opcode: TpuOpCode::BroadcastInDim,
+                operand_slots: vec![0],
+                output_slot: 12,
+                sync_flag_id: 0,
+                attrs: InstructionAttrs {
+                    input_shapes: vec![f32_1.clone()],
+                    output_shape: Some(bf16_4.clone()),
+                    ..InstructionAttrs::default()
+                },
+            },
+            // 4. BroadcastInDim with unsupported `Bf16` element type (`2093 F`)
+            TpuInstructionBundle {
+                pc_offset: 3,
+                opcode: TpuOpCode::BroadcastInDim,
+                operand_slots: vec![0],
+                output_slot: 13,
+                sync_flag_id: 0,
+                attrs: InstructionAttrs {
+                    input_shapes: vec![bf16_1],
+                    output_shape: Some(bf16_4),
+                    ..InstructionAttrs::default()
+                },
+            },
+            // 5. Valid scalar splat `slot 0 -> slot 20` (`4` elems)
+            TpuInstructionBundle {
+                pc_offset: 4,
+                opcode: TpuOpCode::BroadcastInDim,
+                operand_slots: vec![0],
+                output_slot: 20,
+                sync_flag_id: 0,
+                attrs: InstructionAttrs {
+                    input_shapes: vec![f32_1.clone()],
+                    output_shape: Some(f32_4.clone()),
+                    ..InstructionAttrs::default()
+                },
+            },
+            // 6. Consumer with mismatched `input_shapes.len() != operand_slots.len()` (`2134 T`)
+            TpuInstructionBundle {
+                pc_offset: 5,
+                opcode: TpuOpCode::AddF32,
+                operand_slots: vec![20, 1],
+                output_slot: 21,
+                sync_flag_id: 0,
+                attrs: InstructionAttrs {
+                    input_shapes: vec![f32_4.clone()],
+                    output_shape: Some(f32_4.clone()),
+                    ..InstructionAttrs::default()
+                },
+            },
+            // 7. Consumer with `out_elems <= 1` (`2141 T`)
+            TpuInstructionBundle {
+                pc_offset: 6,
+                opcode: TpuOpCode::AddF32,
+                operand_slots: vec![0, 1],
+                output_slot: 22,
+                sync_flag_id: 0,
+                attrs: InstructionAttrs {
+                    input_shapes: vec![f32_1.clone(), f32_1.clone()],
+                    output_shape: Some(f32_1),
+                    ..InstructionAttrs::default()
+                },
+            },
+            // 8. Consumer with `bcast_elems != out_elems` (`4 != 8`, `2150 T`)
+            TpuInstructionBundle {
+                pc_offset: 7,
+                opcode: TpuOpCode::AddF32,
+                operand_slots: vec![20, 2],
+                output_slot: 23,
+                sync_flag_id: 0,
+                attrs: InstructionAttrs {
+                    input_shapes: vec![f32_4.clone(), f32_8.clone()],
+                    output_shape: Some(f32_8),
+                    ..InstructionAttrs::default()
+                },
+            },
+            // 9. Consumer where both operands are splats, so first forwards and second sees `!other_has_full_extent` (`2159 F`)
+            TpuInstructionBundle {
+                pc_offset: 8,
+                opcode: TpuOpCode::AddF32,
+                operand_slots: vec![20, 20],
+                output_slot: 24,
+                sync_flag_id: 0,
+                attrs: InstructionAttrs {
+                    input_shapes: vec![f32_4.clone(), f32_4.clone()],
+                    output_shape: Some(f32_4),
+                    ..InstructionAttrs::default()
+                },
+            },
+        ];
+        assert_eq!(
+            CompiledProgram::forward_scalar_splat_broadcasts(&mut bundles, &[21, 22, 23, 24]),
+            1
+        );
+
+        // Exercise `out_sh.element_count() == 1` (`2097 F`) and `forwarded == 0` when `splat_defs` is non-empty (`2170 F`)
+        let f32_scalar = Shape::new(ElementType::F32, vec![1], None, None)?;
+        let f32_vec4 = Shape::new(ElementType::F32, vec![4], None, None)?;
+        let mut no_fwd_bundles = vec![
+            TpuInstructionBundle {
+                pc_offset: 0,
+                opcode: TpuOpCode::BroadcastInDim,
+                operand_slots: vec![0],
+                output_slot: 10,
+                sync_flag_id: 0,
+                attrs: InstructionAttrs {
+                    input_shapes: vec![f32_scalar.clone()],
+                    output_shape: Some(f32_scalar.clone()),
+                    ..InstructionAttrs::default()
+                },
+            },
+            TpuInstructionBundle {
+                pc_offset: 1,
+                opcode: TpuOpCode::BroadcastInDim,
+                operand_slots: vec![0],
+                output_slot: 11,
+                sync_flag_id: 0,
+                attrs: InstructionAttrs {
+                    input_shapes: vec![f32_scalar],
+                    output_shape: Some(f32_vec4),
+                    ..InstructionAttrs::default()
+                },
+            },
+        ];
+        assert_eq!(
+            CompiledProgram::forward_scalar_splat_broadcasts(&mut no_fwd_bundles, &[11]),
+            0
+        );
+        Ok(())
     }
 }

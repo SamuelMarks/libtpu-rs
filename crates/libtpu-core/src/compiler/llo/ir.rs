@@ -1067,3 +1067,95 @@ impl LloBundle {
         crate::compiler::isa::decode_bundle_for_generation(generation, bitstream)
     }
 }
+
+#[cfg(test)]
+#[cfg_attr(coverage_nightly, coverage(off))]
+mod tests {
+    //! Unit tests for [`LloBundle`] MXU FP8 precision mode encoding.
+    use super::*;
+    use crate::compiler::opcode::{
+        InstructionAttrs, SlicedDiagonalDotAttr, TpuInstructionBundle, TpuOpCode,
+    };
+    use crate::types::Shape;
+
+    /// Verifies MXU FP8 precision selection across `sliced_diagonal_dot`, `F8E5M2` inputs, and `F8E4M3Fn`/`F8E5M2` outputs.
+    #[test]
+    fn test_llo_bundle_from_tpu_bundle_fp8_precision_branches() -> LibTpuResult<()> {
+        let mut diag_rhs_fp8 = TpuInstructionBundle {
+            pc_offset: 0,
+            opcode: TpuOpCode::DotGeneralF32,
+            operand_slots: vec![0, 1],
+            output_slot: 2,
+            sync_flag_id: 0,
+            attrs: InstructionAttrs {
+                input_shapes: vec![Shape::new(ElementType::Bf16, vec![4, 4], None, None)?],
+                output_shape: Some(Shape::new(ElementType::F32, vec![4, 4], None, None)?),
+                sliced_diagonal_dot: Some(SlicedDiagonalDotAttr {
+                    rows_m: 4,
+                    inner_k: 4,
+                    cols_n: 4,
+                    diag_start: 0,
+                    diag_count: 4,
+                    diag_stride: 1,
+                    lhs_quantize_fp8_e4m3: false,
+                    rhs_quantize_fp8_e4m3: true,
+                    tree_order: crate::types::AccumulationTreeOrder::SystolicTile128,
+                }),
+                ..InstructionAttrs::default()
+            },
+        };
+        assert_eq!(
+            LloBundle::from_ir_bundle(&diag_rhs_fp8)?.matrix_slots[0].precision_mode,
+            3
+        );
+
+        if let Some(sd) = diag_rhs_fp8.attrs.sliced_diagonal_dot.as_mut() {
+            sd.lhs_quantize_fp8_e4m3 = true;
+            sd.rhs_quantize_fp8_e4m3 = false;
+        }
+        assert_eq!(
+            LloBundle::from_ir_bundle(&diag_rhs_fp8)?.matrix_slots[0].precision_mode,
+            3
+        );
+
+        if let Some(sd) = diag_rhs_fp8.attrs.sliced_diagonal_dot.as_mut() {
+            sd.lhs_quantize_fp8_e4m3 = false;
+        }
+        diag_rhs_fp8.attrs.input_shapes =
+            vec![Shape::new(ElementType::F8E5M2, vec![4, 4], None, None)?];
+        assert_eq!(
+            LloBundle::from_ir_bundle(&diag_rhs_fp8)?.matrix_slots[0].precision_mode,
+            4
+        );
+
+        diag_rhs_fp8.attrs.input_shapes.clear();
+        diag_rhs_fp8.attrs.output_shape =
+            Some(Shape::new(ElementType::F8E4M3Fn, vec![4, 4], None, None)?);
+        assert_eq!(
+            LloBundle::from_ir_bundle(&diag_rhs_fp8)?.matrix_slots[0].precision_mode,
+            3
+        );
+
+        diag_rhs_fp8.attrs.output_shape =
+            Some(Shape::new(ElementType::F8E5M2, vec![4, 4], None, None)?);
+        assert_eq!(
+            LloBundle::from_ir_bundle(&diag_rhs_fp8)?.matrix_slots[0].precision_mode,
+            4
+        );
+
+        diag_rhs_fp8.attrs.output_shape =
+            Some(Shape::new(ElementType::S8, vec![4, 4], None, None)?);
+        assert_eq!(
+            LloBundle::from_ir_bundle(&diag_rhs_fp8)?.matrix_slots[0].precision_mode,
+            2
+        );
+
+        diag_rhs_fp8.attrs.dot_fp8_quantize =
+            crate::compiler::opcode::DotFp8QuantizeOperands::LhsOnly;
+        assert_eq!(
+            LloBundle::from_ir_bundle(&diag_rhs_fp8)?.matrix_slots[0].precision_mode,
+            3
+        );
+        Ok(())
+    }
+}

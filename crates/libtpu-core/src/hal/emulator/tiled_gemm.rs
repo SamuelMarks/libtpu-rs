@@ -2,7 +2,7 @@
 //!
 //! Combines NUMA-aware [`GemmWorkerPool`] multi-core parallelism, shared L3 `B`-panel strip
 //! packing, L1/L2 `FP8`/`BF16` lookup codecs, and [`SimdIsaLevel`] register-blocked FMA
-//! micro-kernels ([`super::simd_microkernels`]) with zero `clippy::indexing_slicing` suppressions.
+//! micro-kernels ([`crate::hal::emulator::simd_microkernels`]) with zero `clippy::indexing_slicing` suppressions.
 
 use super::simd_microkernels::{
     decode_f8e4m3fn_lut, decode_f8e5m2_lut, dispatch_packed_microkernel_checked,
@@ -361,22 +361,19 @@ pub struct GemmWorkerPool {
     dispatch_lock: Mutex<()>,
 }
 
-/// Strongly-typed trampoline forwarding `(start_item, item_count)` to a stack-pinned `&F`.
+/// Dynamic trampoline forwarding `(start_item, item_count)` to a stack-pinned
+/// `&(dyn Fn(usize, usize) + Sync)` reference.
 ///
 /// # Arguments
 ///
-/// * `ctx_addr` - Address of stack-pinned `body: F`.
+/// * `ctx_addr` - Address of stack-pinned `&(dyn Fn(usize, usize) + Sync)` fat-pointer reference.
 /// * `start` - Inclusive sub-range start index.
 /// * `len` - Sub-range item count.
-fn parallel_callback_trampoline<F: Fn(usize, usize) + Sync>(
-    ctx_addr: usize,
-    start: usize,
-    len: usize,
-) {
-    let fn_ptr = ctx_addr as *const F;
-    // SAFETY: `ctx_addr` points to `body` on the caller stack of `execute_parallel_items`,
+fn parallel_callback_trampoline_dyn(ctx_addr: usize, start: usize, len: usize) {
+    let fn_ptr = ctx_addr as *const &(dyn Fn(usize, usize) + Sync);
+    // SAFETY: `ctx_addr` points to `body_ref` on the caller stack of `execute_parallel_items_dyn`,
     // which blocks inside `dispatch_descriptor` until all background shards finish.
-    let closure_ref = unsafe { &*fn_ptr };
+    let closure_ref = unsafe { *fn_ptr };
     closure_ref(start, len);
 }
 
@@ -436,6 +433,23 @@ impl GemmWorkerPool {
     where
         F: Fn(usize, usize) + Sync,
     {
+        let body_ref: &(dyn Fn(usize, usize) + Sync) = &body;
+        self.execute_parallel_items_dyn(total_items, min_items_per_shard, body_ref);
+    }
+
+    /// Non-generic parallel shard dispatcher invoked by [`Self::execute_parallel_items`].
+    ///
+    /// # Arguments
+    ///
+    /// * `total_items` - Total logical work items `[0 .. total_items)`.
+    /// * `min_items_per_shard` - Minimum items per active worker thread (`>= 1`).
+    /// * `body_ref` - Dynamic thread-safe closure reference invoked on disjoint sub-ranges.
+    fn execute_parallel_items_dyn(
+        &self,
+        total_items: usize,
+        min_items_per_shard: usize,
+        body_ref: &(dyn Fn(usize, usize) + Sync),
+    ) {
         if total_items == 0 {
             return;
         }
@@ -443,7 +457,7 @@ impl GemmWorkerPool {
         let max_threads = self.workers.len().saturating_add(1);
         let active_shards = (total_items / min_chunk).clamp(1, max_threads);
         if active_shards <= 1 {
-            body(0, total_items);
+            body_ref(0, total_items);
             return;
         }
 
@@ -451,11 +465,11 @@ impl GemmWorkerPool {
         let actual_shards = total_items.div_ceil(items_per_shard);
         let desc = GemmWorkDescriptor {
             kind: GemmWorkKind::ParallelCallback,
-            lhs_addr: std::ptr::from_ref(&body) as usize,
+            lhs_addr: std::ptr::from_ref(&body_ref) as usize,
             total_rows: total_items,
             rows_per_shard: items_per_shard,
             shard_count: actual_shards,
-            callback_fn: Some(parallel_callback_trampoline::<F>),
+            callback_fn: Some(parallel_callback_trampoline_dyn),
             ..GemmWorkDescriptor::default()
         };
         self.dispatch_descriptor(desc);
@@ -660,7 +674,7 @@ impl GemmWorkerPool {
     fn worker_loop(shared: &GemmPoolShared) {
         let mut seen_gen = 0_u64;
         loop {
-            let (batch_gen, desc, first_shard) = {
+            let (desc, first_shard) = {
                 let mut guard = shared.state.lock();
                 while !guard.shutdown
                     && (guard.generation == seen_gen
@@ -675,7 +689,7 @@ impl GemmWorkerPool {
                 seen_gen = guard.generation;
                 let claimed = guard.next_bg_shard;
                 guard.next_bg_shard += 1;
-                (seen_gen, guard.descriptor, claimed)
+                (guard.descriptor, claimed)
             };
 
             let mut current_shard = first_shard;
@@ -686,9 +700,7 @@ impl GemmWorkerPool {
                     guard.pending_bg_shards = guard.pending_bg_shards.saturating_sub(1);
                     let outcome = if guard.pending_bg_shards == 0 {
                         (true, None)
-                    } else if guard.generation == batch_gen
-                        && guard.next_bg_shard < desc.shard_count
-                    {
+                    } else if guard.next_bg_shard < desc.shard_count {
                         let idx = guard.next_bg_shard;
                         guard.next_bg_shard += 1;
                         (false, Some(idx))
@@ -778,9 +790,10 @@ pub fn global_gemm_worker_pool() -> &'static GemmWorkerPool {
             .map(String::as_str);
         let host_threads =
             std::thread::available_parallelism().map_or(4, std::num::NonZeroUsize::get);
+        let default_workers = host_threads.clamp(2, 32);
         let resolved =
             resolve_numa_gemm_worker_count(sysfs_cpulist.as_deref(), explicit_ov, host_threads)
-                .map_or_else(|_| host_threads.clamp(2, 32), WorkerThreadCount::as_usize);
+                .map_or(default_workers, WorkerThreadCount::as_usize);
         GemmWorkerPool::new(resolved.saturating_sub(1).max(1))
     })
 }
@@ -1284,11 +1297,11 @@ fn multiply_packed_panels_into_c(
     out_slice: &mut [f32],
 ) {
     let (mr, nr) = isa.microkernel_tile_mr_nr();
-    let a_panel_len = kc_len * mr;
-    let b_panel_len = kc_len * nr;
-    if a_panel_len == 0 || b_panel_len == 0 {
+    if kc_len == 0 {
         return;
     }
+    let a_panel_len = kc_len * mr;
+    let b_panel_len = kc_len * nr;
     let m_panels = mc_len.div_ceil(mr);
     let n_panels = nc_len.div_ceil(nr);
     let mut c_tile = [0.0_f32; 192];
@@ -1306,13 +1319,13 @@ fn multiply_packed_panels_into_c(
 
             for (r, tile_row) in c_tile.chunks_exact(nr).take(rows_valid).enumerate() {
                 let c_row_off = (local_row_base + ir + r) * n_total + (n0 + jr);
-                if let (Some(dst_c), Some(src_c)) = (
-                    out_slice.get_mut(c_row_off..c_row_off + cols_valid),
-                    tile_row.get(..cols_valid),
-                ) {
-                    for (dst_elem, &tile_sum) in dst_c.iter_mut().zip(src_c.iter()) {
-                        *dst_elem += tile_sum;
-                    }
+                for (dst_elem, &tile_sum) in out_slice
+                    .iter_mut()
+                    .skip(c_row_off)
+                    .take(cols_valid)
+                    .zip(tile_row.iter())
+                {
+                    *dst_elem += tile_sum;
                 }
             }
         }
@@ -1352,7 +1365,7 @@ fn multiply_all_pc_panels_into_c(
     out_slice: &mut [f32],
 ) {
     let (mr, nr) = isa.microkernel_tile_mr_nr();
-    if mr == 0 || nr == 0 || k == 0 {
+    if k == 0 {
         return;
     }
     let m_panels = mc_len.div_ceil(mr);
@@ -1370,8 +1383,8 @@ fn multiply_all_pc_panels_into_c(
         for ip in 0..m_panels {
             let ir = ip * mr;
             let rows_valid = (mc_len - ir).min(mr);
-            if let Some(acc_sub) = acc_tile.get_mut(..tile_elems) {
-                acc_sub.fill(0.0_f32);
+            for v in acc_tile.iter_mut().take(tile_elems) {
+                *v = 0.0_f32;
             }
             for pc_blk in 0..num_pc {
                 let pc = pc_blk * GEMM_KC;
@@ -1380,36 +1393,33 @@ fn multiply_all_pc_panels_into_c(
                 let b_panel_len = kc_len * nr;
                 let a_off = pc_blk * a_block_stride + ip * a_panel_len;
                 let b_off = pc_blk * b_block_stride + jp * b_panel_len;
-                if let (Some(lhs_micro), Some(rhs_micro)) = (
-                    pack_a_all.get(a_off..a_off + a_panel_len),
-                    packed_b_strip.get(b_off..b_off + b_panel_len),
-                ) {
-                    if let Some(c_sub) = c_tile.get_mut(..tile_elems) {
-                        c_sub.fill(0.0_f32);
-                    }
-                    let _ = dispatch_packed_microkernel_checked(
-                        isa,
-                        lhs_micro,
-                        rhs_micro,
-                        kc_len,
-                        &mut c_tile,
-                    );
-                    if let (Some(acc_sub), Some(c_sub)) =
-                        (acc_tile.get_mut(..tile_elems), c_tile.get(..tile_elems))
-                    {
-                        for (acc_v, &step_v) in acc_sub.iter_mut().zip(c_sub.iter()) {
-                            *acc_v += step_v;
-                        }
-                    }
+                let lhs_micro = pack_a_all.get(a_off..a_off + a_panel_len).unwrap_or(&[]);
+                let rhs_micro = packed_b_strip
+                    .get(b_off..b_off + b_panel_len)
+                    .unwrap_or(&[]);
+                for v in c_tile.iter_mut().take(tile_elems) {
+                    *v = 0.0_f32;
+                }
+                let _ = dispatch_packed_microkernel_checked(
+                    isa,
+                    lhs_micro,
+                    rhs_micro,
+                    kc_len,
+                    &mut c_tile,
+                );
+                for (acc_v, &step_v) in acc_tile.iter_mut().take(tile_elems).zip(c_tile.iter()) {
+                    *acc_v += step_v;
                 }
             }
             for (r, tile_row) in acc_tile.chunks_exact(nr).take(rows_valid).enumerate() {
                 let c_row_off = (local_row_base + ir + r) * n_total + (jc_offset + jr);
-                if let (Some(dst_c), Some(src_c)) = (
-                    out_slice.get_mut(c_row_off..c_row_off + cols_valid),
-                    tile_row.get(..cols_valid),
-                ) {
-                    dst_c.copy_from_slice(src_c);
+                for (dst_elem, &src_elem) in out_slice
+                    .iter_mut()
+                    .skip(c_row_off)
+                    .take(cols_valid)
+                    .zip(tile_row.iter())
+                {
+                    *dst_elem = src_elem;
                 }
             }
         }
@@ -1466,8 +1476,8 @@ fn compute_rows_against_shared_packed_b_f32(
                 let lhs_view = lhs.get(lhs_origin..).unwrap_or(&[]);
                 pack_panel_a(lhs_view, k, 1, mc_len, kc_len, mr, &mut pack_a_tmp);
                 let dst_off = pc_blk * a_block_stride;
-                if let Some(dst_sub) = pack_a_all.get_mut(dst_off..dst_off + pack_a_tmp.len()) {
-                    dst_sub.copy_from_slice(&pack_a_tmp);
+                for (d, &s) in pack_a_all.iter_mut().skip(dst_off).zip(pack_a_tmp.iter()) {
+                    *d = s;
                 }
             }
             multiply_all_pc_panels_into_c(
@@ -1500,20 +1510,19 @@ fn compute_rows_against_shared_packed_b_f32(
             pack_panel_a(lhs_view, k, 1, mc_len, kc_len, mr, &mut pack_a);
             let b_off = pc_blk * b_block_stride;
             let b_len = n_panels * kc_len * nr;
-            if let Some(b_panel) = packed_b_strip.get(b_off..b_off + b_len) {
-                multiply_packed_panels_into_c(
-                    &pack_a,
-                    b_panel,
-                    mc_len,
-                    kc_len,
-                    nc_strip_len,
-                    n,
-                    ic,
-                    jc_offset,
-                    isa,
-                    out_slice,
-                );
-            }
+            let b_panel = packed_b_strip.get(b_off..b_off + b_len).unwrap_or(&[]);
+            multiply_packed_panels_into_c(
+                &pack_a,
+                b_panel,
+                mc_len,
+                kc_len,
+                nc_strip_len,
+                n,
+                ic,
+                jc_offset,
+                isa,
+                out_slice,
+            );
             pc += kc_len;
             pc_blk += 1;
         }
@@ -1600,8 +1609,8 @@ fn compute_byte_rows_against_shared_packed_b_f32(
                     &mut pack_a_tmp,
                 );
                 let dst_off = pc_blk * a_block_stride;
-                if let Some(dst_sub) = pack_a_all.get_mut(dst_off..dst_off + pack_a_tmp.len()) {
-                    dst_sub.copy_from_slice(&pack_a_tmp);
+                for (d, &s) in pack_a_all.iter_mut().skip(dst_off).zip(pack_a_tmp.iter()) {
+                    *d = s;
                 }
             }
             multiply_all_pc_panels_into_c(
@@ -1644,20 +1653,19 @@ fn compute_byte_rows_against_shared_packed_b_f32(
             );
             let b_off = pc_blk * b_block_stride;
             let b_len = n_panels * kc_len * nr;
-            if let Some(b_panel) = packed_b_strip.get(b_off..b_off + b_len) {
-                multiply_packed_panels_into_c(
-                    &pack_a,
-                    b_panel,
-                    mc_len,
-                    kc_len,
-                    nc_strip_len,
-                    n,
-                    ic,
-                    jc_offset,
-                    isa,
-                    out_slice,
-                );
-            }
+            let b_panel = packed_b_strip.get(b_off..b_off + b_len).unwrap_or(&[]);
+            multiply_packed_panels_into_c(
+                &pack_a,
+                b_panel,
+                mc_len,
+                kc_len,
+                nc_strip_len,
+                n,
+                ic,
+                jc_offset,
+                isa,
+                out_slice,
+            );
             pc += kc_len;
             pc_blk += 1;
         }
@@ -1925,27 +1933,25 @@ pub fn pack_f32_to_bytes(elem_type: ElementType, values: &[f32]) -> Vec<u8> {
             let mut out = vec![0_u8; values.len().saturating_mul(2)];
             if values.len() >= 32_768 {
                 let out_addr = out.as_mut_ptr() as usize;
-                let out_total = out.len();
                 global_gemm_worker_pool().execute_parallel_items(
                     values.len(),
                     32_768,
                     |start, len| {
+                        let src_sub = values.get(start..start + len).unwrap_or(&[]);
                         let byte_start = start * 2;
-                        let byte_len = len * 2;
-                        if byte_start.saturating_add(byte_len) <= out_total
-                            && let Some(src_sub) = values.get(start..start + len)
-                        {
-                            // SAFETY: Each parallel shard `(start, len)` writes to a strictly
-                            // disjoint `[start * 2 .. (start + len) * 2)` sub-slice of `out`.
-                            let dst_sub = unsafe {
-                                std::slice::from_raw_parts_mut(
-                                    (out_addr as *mut u8).add(byte_start),
-                                    byte_len,
-                                )
-                            };
-                            for (dst_pair, &v) in dst_sub.chunks_exact_mut(2).zip(src_sub.iter()) {
-                                dst_pair.copy_from_slice(&f32_to_bf16_rne_bits(v).to_le_bytes());
-                            }
+                        let byte_len = src_sub.len() * 2;
+                        // SAFETY: `src_sub` is a sub-slice `[start .. start + src_sub.len())` of
+                        // `values`, and `out` has exact length `values.len() * 2`, so each shard
+                        // writes to a strictly disjoint `[start * 2 .. (start + src_sub.len()) * 2)`
+                        // sub-slice of `out`.
+                        let dst_sub = unsafe {
+                            std::slice::from_raw_parts_mut(
+                                (out_addr as *mut u8).add(byte_start),
+                                byte_len,
+                            )
+                        };
+                        for (dst_pair, &v) in dst_sub.chunks_exact_mut(2).zip(src_sub.iter()) {
+                            dst_pair.copy_from_slice(&f32_to_bf16_rne_bits(v).to_le_bytes());
                         }
                     },
                 );
@@ -2022,17 +2028,15 @@ fn compute_gemm_rows_f64(
                 for r_off in 0..rows_in_tile {
                     let lhs_off = lhs_batch_base + (m0 + r_off) * k + k0;
                     let out_off = (local_row + r_off) * n + n0;
-                    if let (Some(lhs_k_slice), Some(out_tile)) = (
-                        lhs.get(lhs_off..lhs_off + k_len),
-                        out_slice.get_mut(out_off..out_off + n_len),
-                    ) {
-                        for (ki, &a_val) in lhs_k_slice.iter().enumerate() {
-                            let rhs_off = rhs_batch_base + (k0 + ki) * n + n0;
-                            if let Some(rhs_tile) = rhs.get(rhs_off..rhs_off + n_len) {
-                                for (c_slot, &b_val) in out_tile.iter_mut().zip(rhs_tile.iter()) {
-                                    *c_slot += a_val * b_val;
-                                }
-                            }
+                    let lhs_k_slice = lhs.get(lhs_off..lhs_off + k_len).unwrap_or(&[]);
+                    let out_tile = out_slice
+                        .get_mut(out_off..out_off + n_len)
+                        .unwrap_or(&mut []);
+                    for (ki, &a_val) in lhs_k_slice.iter().enumerate() {
+                        let rhs_off = rhs_batch_base + (k0 + ki) * n + n0;
+                        let rhs_tile = rhs.get(rhs_off..rhs_off + n_len).unwrap_or(&[]);
+                        for (c_slot, &b_val) in out_tile.iter_mut().zip(rhs_tile.iter()) {
+                            *c_slot += a_val * b_val;
                         }
                     }
                 }
@@ -4483,6 +4487,7 @@ mod tests {
     }
 
     #[test]
+    #[allow(clippy::too_many_lines)]
     fn test_grouped_depthwise_convolution_branches() {
         let mk_shape = |dims: &[i64]| Shape {
             element_type: ElementType::F32,
@@ -4566,5 +4571,166 @@ mod tests {
             }
         });
         assert_eq!(visits.load(std::sync::atomic::Ordering::Relaxed), 9);
+
+        // Cover remaining edge branches: `execute_parallel_items(0, ...)`, `Idle` / `None` callback / out-of-range shard,
+        // `kc_len == 0` / `k == 0` panel helpers, `num_pc > 16` (`K = 2176`) + `k * n > 2_097_152` streaming L2 window fallback,
+        // parallel `pack_f32_to_bytes(Bf16)` (`>= 32_768` + `NaN`), and `batched_tiled_gemm_f32_with_precision` short-slice fallbacks:
+        nested_pool.execute_parallel_items(0, 1, |_, _| {});
+        GemmWorkerPool::run_descriptor_shard(
+            &GemmWorkDescriptor {
+                kind: GemmWorkKind::Idle,
+                total_rows: 4,
+                rows_per_shard: 2,
+                ..GemmWorkDescriptor::default()
+            },
+            0,
+        );
+        GemmWorkerPool::run_descriptor_shard(
+            &GemmWorkDescriptor {
+                kind: GemmWorkKind::ParallelCallback,
+                total_rows: 4,
+                rows_per_shard: 2,
+                callback_fn: None,
+                ..GemmWorkDescriptor::default()
+            },
+            0,
+        );
+        GemmWorkerPool::run_descriptor_shard(
+            &GemmWorkDescriptor {
+                kind: GemmWorkKind::Idle,
+                total_rows: 2,
+                rows_per_shard: 2,
+                ..GemmWorkDescriptor::default()
+            },
+            3,
+        );
+
+        let mut zero_out = [0.0_f32; 16];
+        multiply_packed_panels_into_c(
+            &[],
+            &[],
+            4,
+            0,
+            4,
+            4,
+            0,
+            0,
+            SimdIsaLevel::ScalarPortable,
+            &mut zero_out,
+        );
+        multiply_all_pc_panels_into_c(
+            &[],
+            &[],
+            4,
+            0,
+            4,
+            4,
+            0,
+            0,
+            SimdIsaLevel::ScalarPortable,
+            &mut zero_out,
+        );
+
+        // `K = 2176` (`num_pc = 17 > 16`, `!in_l2_window`) and `K * N = 2176 * 1024 > 2_097_152`
+        let m_big = 24_usize;
+        let k_big = 2176_usize;
+        let n_big = 1024_usize;
+        let a_big = vec![0.5_f32; m_big * k_big];
+        let b_big = vec![0.25_f32; k_big * n_big];
+        let out_f32_big = batched_tiled_gemm_f32_with_isa(
+            &a_big,
+            &b_big,
+            1,
+            m_big,
+            k_big,
+            n_big,
+            Some(SimdIsaLevel::ScalarPortable),
+        );
+        assert_eq!(out_f32_big.len(), m_big * n_big);
+
+        let out_strided_big = batched_strided_gemm_bytes_with_precision(
+            ElementType::F32,
+            bytemuck::cast_slice(&a_big),
+            bytemuck::cast_slice(&b_big),
+            1,
+            m_big,
+            k_big,
+            n_big,
+            [m_big * k_big, k_big, 1],
+            [k_big * n_big, n_big, 1],
+            PrecisionMode::HighestF32,
+            Some(SimdIsaLevel::ScalarPortable),
+        );
+        assert_eq!(out_strided_big.len(), m_big * n_big);
+
+        // Short-slice & `k = 1` precision fallbacks
+        let short_prec = batched_tiled_gemm_f32_with_precision(
+            &[1.0_f32; 4],
+            &[1.0_f32; 4],
+            1,
+            64,
+            64,
+            64,
+            PrecisionMode::HighestF32,
+            Some(SimdIsaLevel::ScalarPortable),
+        );
+        assert_eq!(short_prec.len(), 64 * 64);
+        let full_lhs_short_rhs_prec = batched_tiled_gemm_f32_with_precision(
+            &[1.0_f32; 64 * 64],
+            &[1.0_f32; 4],
+            1,
+            64,
+            64,
+            64,
+            PrecisionMode::HighestF32,
+            Some(SimdIsaLevel::ScalarPortable),
+        );
+        assert_eq!(full_lhs_short_rhs_prec.len(), 64 * 64);
+        let full_prec_par = batched_tiled_gemm_f32_with_precision(
+            &[1.0_f32; 64 * 64],
+            &[1.0_f32; 64 * 64],
+            1,
+            64,
+            64,
+            64,
+            PrecisionMode::HighestF32,
+            Some(SimdIsaLevel::ScalarPortable),
+        );
+        assert_eq!(full_prec_par.len(), 64 * 64);
+        assert!(!in_l2_window(0));
+        assert!(in_l2_window(1));
+        assert!(!in_l2_window(17));
+        let k1_bf16 = batched_tiled_gemm_f32_with_precision(
+            &[1.0_f32; 4],
+            &[2.0_f32; 4],
+            1,
+            4,
+            1,
+            4,
+            PrecisionMode::DefaultBf16,
+            Some(SimdIsaLevel::ScalarPortable),
+        );
+        assert_eq!(k1_bf16.len(), 16);
+        let short_bf16 = batched_tiled_gemm_f32_with_precision(
+            &[1.0_f32; 2],
+            &[1.0_f32; 2],
+            1,
+            4,
+            4,
+            4,
+            PrecisionMode::DefaultBf16,
+            Some(SimdIsaLevel::ScalarPortable),
+        );
+        assert_eq!(short_bf16.len(), 16);
+
+        // `pack_f32_to_bytes(ElementType::Bf16)` small + parallel (`>= 32_768`) with `NaN`
+        let small_bf16_packed = pack_f32_to_bytes(ElementType::Bf16, &[f32::NAN, 1.5_f32]);
+        assert_eq!(small_bf16_packed.len(), 4);
+        let mut large_vals = vec![1.25_f32; 65_536];
+        if let Some(first) = large_vals.first_mut() {
+            *first = f32::NAN;
+        }
+        let large_bf16_packed = pack_f32_to_bytes(ElementType::Bf16, &large_vals);
+        assert_eq!(large_bf16_packed.len(), 131_072);
     }
 }

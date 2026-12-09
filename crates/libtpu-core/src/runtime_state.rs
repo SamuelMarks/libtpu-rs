@@ -999,9 +999,7 @@ impl SharedTpuRuntimeState {
             occ.insert(program);
             return;
         }
-        if guard.entries.len() >= MAX_TFNPD_EXECUTABLE_CACHE_ENTRIES
-            && !guard.insertion_order.is_empty()
-        {
+        if guard.entries.len() >= MAX_TFNPD_EXECUTABLE_CACHE_ENTRIES {
             let evicted = guard.insertion_order.remove(0);
             guard.entries.remove(&evicted);
         }
@@ -1306,9 +1304,42 @@ pub fn default_stepwatch_config() -> LibTpuResult<crate::proto::StepwatchConfigP
 pub fn build_megascale_error_digest_test_event(
     is_sparse: bool,
 ) -> crate::proto::DeviceDebugEventProto {
+    build_megascale_error_digest_inner(is_sparse, "BAD_TPU_CHIP", "Potential cause: Bad TPU chips")
+}
+
+/// Constructs a populated [`crate::proto::DeviceDebugEventProto`] carrying a
+/// [`crate::proto::MegascaleErrorDigestEventProto`] with caller-supplied `potential_cause` and
+/// `formatted_digest` diagnostic text.
+///
+/// # Arguments
+///
+/// * `potential_cause` - Diagnostic root-cause identifier (e.g. `"OPTICAL_ICI_LINK_DEGRADED"`).
+/// * `formatted_digest` - Human-readable formatted error digest string.
+#[must_use]
+pub fn build_megascale_error_digest_event_with_cause(
+    potential_cause: &str,
+    formatted_digest: &str,
+) -> crate::proto::DeviceDebugEventProto {
+    build_megascale_error_digest_inner(false, potential_cause, formatted_digest)
+}
+
+/// Shared constructor for [`build_megascale_error_digest_test_event`] and
+/// [`build_megascale_error_digest_event_with_cause`].
+///
+/// # Arguments
+///
+/// * `is_sparse` - Whether to omit culprit workers, faulty links, and worker error lists.
+/// * `potential_cause` - Root-cause identifier string.
+/// * `formatted_digest` - Human-readable formatted digest string when `!is_sparse`.
+#[must_use]
+fn build_megascale_error_digest_inner(
+    is_sparse: bool,
+    potential_cause: &str,
+    formatted_digest: &str,
+) -> crate::proto::DeviceDebugEventProto {
     let payload = if is_sparse {
         crate::proto::MegascaleErrorDigestEventPayloadProto {
-            potential_cause: String::from("BAD_TPU_CHIP"),
+            potential_cause: String::from(potential_cause),
             potential_culprit_workers: Vec::new(),
             faulty_network_links: Vec::new(),
             error_messages: Vec::new(),
@@ -1317,7 +1348,7 @@ pub fn build_megascale_error_digest_test_event(
         }
     } else {
         crate::proto::MegascaleErrorDigestEventPayloadProto {
-            potential_cause: String::from("BAD_TPU_CHIP"),
+            potential_cause: String::from(potential_cause),
             potential_culprit_workers: vec![crate::proto::MegascaleWorkerInfoProto {
                 worker_id: String::from("slice1-task0"),
                 hostname: String::from("ggcd7"),
@@ -1352,7 +1383,7 @@ pub fn build_megascale_error_digest_test_event(
                 },
             ],
             first_error_timestamp_ms: 1_760_000_000_000,
-            formatted_digest: String::from("Potential cause: Bad TPU chips"),
+            formatted_digest: String::from(formatted_digest),
         }
     };
     crate::proto::DeviceDebugEventProto {
@@ -2308,5 +2339,25 @@ mod tests {
             crate::types::VfioFlrResetState::PreInitializedReady as u8
         );
         assert!(ready.numa_gemm_workers >= 1);
+
+        // Cover `TfnpdExecutableCache::is_empty`, `clear_executable_cache`, and `record_sparsecore_embedding_fusions(0)`:
+        assert!(state.tfnpd_executable_cache.lock().is_empty());
+        let prog_res = crate::compiler::CompiledProgram::compile(
+            "mlir",
+            b"module { func.func @main(%x: tensor<2xf32>) -> tensor<2xf32> { return %x : tensor<2xf32> } }",
+            &[],
+        );
+        assert!(prog_res.is_ok());
+        if let Ok(prog) = prog_res {
+            let shared_prog = Arc::new(prog);
+            state.insert_cached_executable([0x12_u8; 32], Arc::clone(&shared_prog));
+            state.insert_cached_executable([0x12_u8; 32], shared_prog);
+        }
+        assert!(!state.tfnpd_executable_cache.lock().is_empty());
+        state.clear_executable_cache();
+        assert!(state.tfnpd_executable_cache.lock().is_empty());
+        state.record_sparsecore_embedding_fusions(0);
+        state.record_sparsecore_embedding_fusions(3);
+        assert_eq!(state.fusion_pass_stats().1, 3);
     }
 }

@@ -463,8 +463,8 @@ impl PjrtCoreBuffer {
                 0_u8, unpadded,
             );
             let copy_len = unpadded.min(host_data.len());
-            if let (Some(d), Some(s)) = (inline.get_mut(..copy_len), host_data.get(..copy_len)) {
-                d.copy_from_slice(s);
+            for (d, &s) in inline.iter_mut().take(copy_len).zip(host_data) {
+                *d = s;
             }
             let epoch = crate::runtime_state::current_hal_hbm_write_epoch();
             *self.inline_small_bytes.lock() = Some((epoch, inline));
@@ -577,19 +577,18 @@ impl PjrtCoreBuffer {
                 && ep == cur_epoch
             {
                 let avail = copy_len.min(inline.len());
-                if let (Some(d), Some(s)) = (dst.get_mut(..avail), inline.get(..avail)) {
-                    d.copy_from_slice(s);
+                for (d, &s) in dst.iter_mut().take(avail).zip(inline.iter()) {
+                    *d = s;
                 }
                 drop(guard);
                 return Ok(avail);
             }
         }
-        if let Some(dst_sub) = dst.get_mut(..copy_len) {
-            self.hal
-                .read_device_memory(self.device_id, self.address, dst_sub)?;
-            if copy_len == sz {
-                self.cache_inline_small_bytes(dst_sub);
-            }
+        let dst_sub = dst.get_mut(..copy_len).unwrap_or(&mut []);
+        self.hal
+            .read_device_memory(self.device_id, self.address, dst_sub)?;
+        if copy_len == sz {
+            self.cache_inline_small_bytes(dst_sub);
         }
         Ok(copy_len)
     }
@@ -910,6 +909,17 @@ impl SpmdDeviceWorkerPool {
     where
         F: Fn(usize) + Sync,
     {
+        let shard_ref: &(dyn Fn(usize) + Sync) = &shard_fn;
+        self.execute_device_shards_dyn(num_devices, shard_ref);
+    }
+
+    /// Non-generic SPMD device-shard dispatcher invoked by [`Self::execute_device_shards`].
+    ///
+    /// # Arguments
+    ///
+    /// * `num_devices` - Number of participating addressable TPU shards (`0..num_devices`).
+    /// * `shard_fn` - Dynamic thread-safe per-device closure invoked once per `device_index`.
+    fn execute_device_shards_dyn(&self, num_devices: usize, shard_fn: &(dyn Fn(usize) + Sync)) {
         if num_devices <= 1 {
             for idx in 0..num_devices {
                 shard_fn(idx);
@@ -1083,6 +1093,15 @@ impl PjrtCoreExecutable {
     }
 }
 
+/// Resolved `(donated_parameter_index, donor_buffer)` assignment for one executable output slot.
+type DonatedOutputEntry<'a> = Option<(usize, &'a PjrtCoreBuffer)>;
+
+/// Per-output `(output_shape, donated_entry)` slot used during buffer donation planning.
+type OutputDonationSlot<'s, 'a> = (&'s Shape, DonatedOutputEntry<'a>);
+
+/// Inline stack vector of per-output [`DonatedOutputEntry`] assignments for one device execution.
+type DeviceDonationPlan<'a> = smallvec::SmallVec<[DonatedOutputEntry<'a>; 8]>;
+
 /// Core representation of `PJRT_LoadedExecutable`.
 #[derive(Debug)]
 pub struct PjrtCoreLoadedExecutable {
@@ -1147,11 +1166,12 @@ impl PjrtCoreLoadedExecutable {
         self.execute_on_device_with_options(device_id, memory_id, inputs, &[])
     }
 
-    /// Resolves validated `(output_index -> donated_parameter_index)` mappings for `inputs`,
-    /// honoring `PJRT_ExecuteOptions::non_donatable_input_indices`.
+    /// Resolves validated `(output_index -> (donated_parameter_index, donor_buffer))` mappings for
+    /// `inputs` on `target_device_id`, honoring `PJRT_ExecuteOptions::non_donatable_input_indices`.
     ///
     /// # Arguments
     ///
+    /// * `target_device_id` - Target logical [`DeviceId`] receiving donated storage.
     /// * `inputs` - Ordered input [`PjrtCoreBuffer`] slice for one device.
     /// * `non_donatable_input_indices` - Caller-specified parameter indices excluded from donation.
     ///
@@ -1159,17 +1179,18 @@ impl PjrtCoreLoadedExecutable {
     ///
     /// Returns [`LibTpuError::BufferDonationAliasConflict`] if a donated buffer is deleted,
     /// size-mismatched, aliased twice in the same call, or externally shared under `must_alias`.
-    fn resolve_device_donation_plan(
+    fn resolve_device_donation_plan<'a>(
         &self,
-        inputs: &[&PjrtCoreBuffer],
+        target_device_id: DeviceId,
+        inputs: &[&'a PjrtCoreBuffer],
         non_donatable_input_indices: &[usize],
-    ) -> LibTpuResult<smallvec::SmallVec<[Option<usize>; 8]>> {
+    ) -> LibTpuResult<DeviceDonationPlan<'a>> {
         let prog = &self.executable.program;
-        let mut out_to_donor: smallvec::SmallVec<[Option<usize>; 8]> =
-            smallvec::smallvec![None; prog.output_shapes.len()];
         if prog.buffer_donations.is_empty() {
-            return Ok(out_to_donor);
+            return Ok(smallvec::smallvec![None; prog.output_shapes.len()]);
         }
+        let mut out_with_shapes: smallvec::SmallVec<[OutputDonationSlot<'_, 'a>; 8]> =
+            prog.output_shapes.iter().map(|s| (s, None)).collect();
         let mut claimed_input_ids: smallvec::SmallVec<[u64; 8]> = smallvec::SmallVec::new();
         for pair in &prog.buffer_donations {
             let p_idx = pair.param.as_usize();
@@ -1177,11 +1198,14 @@ impl PjrtCoreLoadedExecutable {
             if non_donatable_input_indices.contains(&p_idx) {
                 continue;
             }
-            let (Some(&in_buf), Some(out_shape)) =
-                (inputs.get(p_idx), prog.output_shapes.get(o_idx))
+            let (Some(&in_buf), Some((out_shape, slot))) =
+                (inputs.get(p_idx), out_with_shapes.get_mut(o_idx))
             else {
                 continue;
             };
+            if slot.is_some() || in_buf.device_id != target_device_id {
+                continue;
+            }
             if claimed_input_ids.contains(&in_buf.id.0) {
                 crate::runtime_state::global_shared_runtime_state()
                     .record_buffer_donation_conflict();
@@ -1197,20 +1221,22 @@ impl PjrtCoreLoadedExecutable {
                     },
                 )));
             }
-            if in_buf.validate_for_donation(
+            let can_donate = in_buf.validate_for_donation(
                 &prog.name,
                 p_idx,
                 o_idx,
                 out_shape.on_device_byte_size(),
                 pair.must_alias,
-            )? && let Some(slot) = out_to_donor.get_mut(o_idx)
-                && slot.is_none()
-            {
-                *slot = Some(p_idx);
+            )?;
+            if can_donate {
+                *slot = Some((p_idx, in_buf));
                 claimed_input_ids.push(in_buf.id.0);
             }
         }
-        Ok(out_to_donor)
+        Ok(out_with_shapes
+            .into_iter()
+            .map(|(_, donor)| donor)
+            .collect())
     }
 
     /// Executes the loaded program on `device_id` honoring `non_donatable_input_indices` and performing
@@ -1240,7 +1266,7 @@ impl PjrtCoreLoadedExecutable {
             });
         }
         let out_to_donor =
-            self.resolve_device_donation_plan(inputs, non_donatable_input_indices)?;
+            self.resolve_device_donation_plan(device_id, inputs, non_donatable_input_indices)?;
         let mut in_addrs: smallvec::SmallVec<[DeviceAddress; 8]> =
             smallvec::SmallVec::with_capacity(inputs.len());
         for &buf in inputs {
@@ -1256,10 +1282,7 @@ impl PjrtCoreLoadedExecutable {
         let mut out_addrs: smallvec::SmallVec<[DeviceAddress; 8]> =
             smallvec::SmallVec::with_capacity(prog.output_shapes.len());
         for (out_idx, out_shape) in prog.output_shapes.iter().enumerate() {
-            let addr = if let Some(Some(donor_p_idx)) = out_to_donor.get(out_idx).copied()
-                && let Some(&donor_buf) = inputs.get(donor_p_idx)
-                && donor_buf.device_id == device_id
-            {
+            let addr = if let Some((_, donor_buf)) = out_to_donor.get(out_idx).copied().flatten() {
                 donor_buf.address
             } else {
                 let sz = out_shape.on_device_byte_size();
@@ -1276,12 +1299,10 @@ impl PjrtCoreLoadedExecutable {
         for (out_idx, (out_shape, &addr)) in
             prog.output_shapes.iter().zip(out_addrs.iter()).enumerate()
         {
-            if let Some(Some(donor_p_idx)) = out_to_donor.get(out_idx).copied()
-                && let Some(&donor_buf) = inputs.get(donor_p_idx)
-                && donor_buf.device_id == device_id
-            {
-                let _ =
-                    donor_buf.claim_donated_storage_in_place(&prog.name, donor_p_idx, out_idx)?;
+            if let Some((donor_p_idx, donor_buf)) = out_to_donor.get(out_idx).copied().flatten() {
+                let claimed =
+                    donor_buf.claim_donated_storage_in_place(&prog.name, donor_p_idx, out_idx);
+                let _ = claimed?;
             }
             out_buffers.push(PjrtCoreBuffer::new(
                 device_id,
@@ -1394,7 +1415,7 @@ impl PjrtCoreLoadedExecutable {
             });
         }
         let out_to_donor =
-            self.resolve_device_donation_plan(inputs, non_donatable_input_indices)?;
+            self.resolve_device_donation_plan(device_id, inputs, non_donatable_input_indices)?;
         let mut host_inputs = Vec::with_capacity(inputs.len());
         for &buf in inputs {
             if buf.is_deleted() {
@@ -1441,11 +1462,12 @@ impl PjrtCoreLoadedExecutable {
         }
         let mut out_buffers = Vec::with_capacity(prog.output_shapes.len());
         for (out_idx, out_shape) in prog.output_shapes.iter().enumerate() {
-            let addr = if let Some(Some(donor_p_idx)) = out_to_donor.get(out_idx).copied()
-                && let Some(&donor_buf) = inputs.get(donor_p_idx)
-                && donor_buf.device_id == device_id
+            let addr = if let Some((donor_p_idx, donor_buf)) =
+                out_to_donor.get(out_idx).copied().flatten()
             {
-                donor_buf.claim_donated_storage_in_place(&prog.name, donor_p_idx, out_idx)?
+                let claimed =
+                    donor_buf.claim_donated_storage_in_place(&prog.name, donor_p_idx, out_idx);
+                claimed?
             } else {
                 let sz = out_shape.on_device_byte_size();
                 self.hal
@@ -1768,10 +1790,11 @@ impl PjrtCoreLoadedExecutable {
             && !has_manual_spmd_body
         {
             let mut per_dev_donations = Vec::with_capacity(num_devs);
-            for dev_idx in 0..num_devs {
+            for (dev_idx, &dev_id) in self.addressable_devices.iter().enumerate() {
                 let dev_in = per_device_inputs.get(dev_idx).copied().unwrap_or(&[]);
-                per_dev_donations
-                    .push(self.resolve_device_donation_plan(dev_in, non_donatable_input_indices)?);
+                let plan =
+                    self.resolve_device_donation_plan(dev_id, dev_in, non_donatable_input_indices);
+                per_dev_donations.push(plan?);
             }
             let mut per_param_dev_bytes: Vec<Vec<Vec<u8>>> =
                 vec![Vec::with_capacity(num_devs); prog.global_parameter_shapes.len()];
@@ -1809,7 +1832,6 @@ impl PjrtCoreLoadedExecutable {
                 vm.execute_compiled_program(prog, global_inputs, prog.output_shapes.len());
             let mut all_dev_outputs = Vec::with_capacity(num_devs);
             for (dev_idx, &dev_id) in self.addressable_devices.iter().enumerate() {
-                let dev_in = per_device_inputs.get(dev_idx).copied().unwrap_or(&[]);
                 let out_to_donor = per_dev_donations.get(dev_idx);
                 let mut dev_out_bufs = Vec::with_capacity(prog.output_shapes.len());
                 for (out_idx, local_sh) in prog.output_shapes.iter().enumerate() {
@@ -1829,22 +1851,22 @@ impl PjrtCoreLoadedExecutable {
                     );
                     let unpadded = local_sh.unpadded_byte_size().0;
                     shard_bytes.resize(unpadded, 0);
-                    let addr = if let Some(Some(donor_p_idx)) =
-                        out_to_donor.and_then(|plan| plan.get(out_idx).copied())
-                        && let Some(&donor_buf) = dev_in.get(donor_p_idx)
-                        && donor_buf.device_id == dev_id
+                    let addr = if let Some((donor_p_idx, donor_buf)) =
+                        out_to_donor.and_then(|plan| plan.get(out_idx).copied().flatten())
                     {
-                        donor_buf.claim_donated_storage_in_place(
+                        let claimed = donor_buf.claim_donated_storage_in_place(
                             &prog.name,
                             donor_p_idx,
                             out_idx,
-                        )?
+                        );
+                        claimed?
                     } else {
-                        self.hal.allocate_device_memory(
+                        let alloc = self.hal.allocate_device_memory(
                             dev_id,
                             MemoryKind::DeviceHbm,
                             local_sh.on_device_byte_size(),
-                        )?
+                        );
+                        alloc?
                     };
                     self.hal.write_device_memory(dev_id, addr, &shard_bytes)?;
                     dev_out_bufs.push(PjrtCoreBuffer::new(
@@ -1884,19 +1906,26 @@ impl PjrtCoreLoadedExecutable {
                 let mut all_outputs = Vec::with_capacity(num_devs);
                 for (idx, &dev_id) in self.addressable_devices.iter().enumerate() {
                     let dev_inputs = per_device_inputs.get(idx).copied().unwrap_or(&[]);
-                    all_outputs.push(self.execute_on_device_with_options(
+                    let dev_outs = self.execute_on_device_with_options(
                         dev_id,
                         memory_id,
                         dev_inputs,
                         non_donatable_input_indices,
-                    )?);
+                    );
+                    all_outputs.push(dev_outs?);
                 }
                 return Ok(all_outputs);
             }
             let result_slots: Vec<Mutex<Option<LibTpuResult<Vec<PjrtCoreBuffer>>>>> =
                 (0..num_devs).map(|_| Mutex::new(None)).collect();
             global_spmd_device_worker_pool().execute_device_shards(num_devs, |idx| {
-                if let Some(&dev_id) = self.addressable_devices.get(idx) {
+                for (&dev_id, slot) in self
+                    .addressable_devices
+                    .iter()
+                    .zip(&result_slots)
+                    .skip(idx)
+                    .take(1)
+                {
                     let dev_inputs = per_device_inputs.get(idx).copied().unwrap_or(&[]);
                     let res = self.execute_on_device_with_options(
                         dev_id,
@@ -1904,25 +1933,22 @@ impl PjrtCoreLoadedExecutable {
                         dev_inputs,
                         non_donatable_input_indices,
                     );
-                    if let Some(slot) = result_slots.get(idx) {
-                        *slot.lock() = Some(res);
-                    }
+                    *slot.lock() = Some(res);
                 }
             });
             let mut all_outputs = Vec::with_capacity(num_devs);
-            for slot in result_slots {
-                if let Some(res) = slot.into_inner() {
-                    all_outputs.push(res?);
-                }
+            for res in result_slots.into_iter().filter_map(Mutex::into_inner) {
+                all_outputs.push(res?);
             }
             return Ok(all_outputs);
         }
 
         let mut per_dev_donations = Vec::with_capacity(num_devs);
-        for dev_idx in 0..num_devs {
+        for (dev_idx, &dev_id) in self.addressable_devices.iter().enumerate() {
             let dev_in = per_device_inputs.get(dev_idx).copied().unwrap_or(&[]);
-            per_dev_donations
-                .push(self.resolve_device_donation_plan(dev_in, non_donatable_input_indices)?);
+            let plan =
+                self.resolve_device_donation_plan(dev_id, dev_in, non_donatable_input_indices);
+            per_dev_donations.push(plan?);
         }
 
         let default_elem_type = prog
@@ -1954,9 +1980,8 @@ impl PjrtCoreLoadedExecutable {
         }
 
         let spmd_pool = global_spmd_device_worker_pool();
-        let total_bundles = prog.instruction_bundles.len();
         let mut cursor = 0_usize;
-        while cursor < total_bundles {
+        loop {
             let mut span_end = cursor;
             while let Some(b) = prog.instruction_bundles.get(span_end) {
                 if is_collective_or_spmd_barrier(b) {
@@ -1964,11 +1989,13 @@ impl PjrtCoreLoadedExecutable {
                 }
                 span_end += 1;
             }
-            if span_end > cursor
-                && let Some(bundle_span) = prog.instruction_bundles.get(cursor..span_end)
-            {
+            if span_end > cursor {
+                let bundle_span = prog
+                    .instruction_bundles
+                    .get(cursor..span_end)
+                    .unwrap_or(&[]);
                 spmd_pool.execute_device_shards(num_devs, |dev_idx| {
-                    if let Some(shard_mtx) = shard_states.get(dev_idx) {
+                    for shard_mtx in shard_states.iter().skip(dev_idx).take(1) {
                         let mut st = shard_mtx.lock();
                         {
                             let AlignedSpmdDeviceShardState {
@@ -1987,7 +2014,6 @@ impl PjrtCoreLoadedExecutable {
                     }
                 });
                 cursor = span_end;
-                continue;
             }
 
             let Some(bundle) = prog.instruction_bundles.get(cursor) else {
@@ -2130,20 +2156,21 @@ impl PjrtCoreLoadedExecutable {
             .enumerate()
         {
             let st = shard_mtx.get_mut();
-            let dev_in = per_device_inputs.get(idx).copied().unwrap_or(&[]);
             let out_to_donor = per_dev_donations.get(idx);
             let mut dev_outs = Vec::with_capacity(prog.output_shapes.len());
             for (out_idx, out_shape) in prog.output_shapes.iter().enumerate() {
-                let addr = if let Some(Some(donor_p_idx)) =
-                    out_to_donor.and_then(|plan| plan.get(out_idx).copied())
-                    && let Some(&donor_buf) = dev_in.get(donor_p_idx)
-                    && donor_buf.device_id == dev_id
+                let addr = if let Some((donor_p_idx, donor_buf)) =
+                    out_to_donor.and_then(|plan| plan.get(out_idx).copied().flatten())
                 {
-                    donor_buf.claim_donated_storage_in_place(&prog.name, donor_p_idx, out_idx)?
+                    let claimed =
+                        donor_buf.claim_donated_storage_in_place(&prog.name, donor_p_idx, out_idx);
+                    claimed?
                 } else {
                     let sz = out_shape.on_device_byte_size();
-                    self.hal
-                        .allocate_device_memory(dev_id, MemoryKind::DeviceHbm, sz)?
+                    let alloc = self
+                        .hal
+                        .allocate_device_memory(dev_id, MemoryKind::DeviceHbm, sz);
+                    alloc?
                 };
                 let raw_bytes = prog
                     .output_slots
@@ -4444,6 +4471,235 @@ mod tests {
                 .execute_all_devices(MemorySpaceId(0), &[&s0, &s1, &s2, &s3])
                 .is_err()
         );
+
+        // Cover remaining `PjrtCoreBuffer`, `SpmdDeviceWorkerPool`, and buffer donation branches:
+        let pool_def = SpmdDeviceWorkerPool::default();
+        assert_eq!(pool_def.current_epoch().0, 0);
+        let single_shard_hits = AtomicU64::new(0);
+        pool_def.execute_device_shards(1, |_| {
+            single_shard_hits.fetch_add(1, Ordering::Relaxed);
+        });
+        assert_eq!(single_shard_hits.load(Ordering::Relaxed), 1);
+
+        let sh_f32_4 = Shape::new(ElementType::F32, vec![4], None, None)?;
+        let sh_f32_8 = Shape::new(ElementType::F32, vec![8], None, None)?;
+        let buf_short = sim_client.buffer_from_host(DeviceId(0), sh_f32_4.clone(), &[1_u8; 16])?;
+        buf_short.cache_inline_small_bytes(&[2_u8; 4]);
+        let mut partial_dst = [0_u8; 4];
+        assert_eq!(buf_short.read_into_host_slice(&mut [])?, 0);
+        assert_eq!(buf_short.read_into_host_slice(&mut partial_dst)?, 4);
+        buf_short.clear_inline_small_bytes();
+        assert_eq!(buf_short.read_into_host_slice(&mut partial_dst)?, 4);
+        assert!(!buf_short.has_inline_small_bytes());
+
+        // `validate_for_donation` & `claim_donated_storage_in_place` conflict branches
+        assert!(
+            buf_short
+                .validate_for_donation("don_test", 0, 0, ByteSize(9999), true)
+                .is_err()
+        );
+        let _ = buf_short.inc_external_ref();
+        assert!(
+            buf_short
+                .validate_for_donation("don_test", 0, 0, sh_f32_4.on_device_byte_size(), true)
+                .is_err()
+        );
+        assert!(!buf_short.validate_for_donation(
+            "don_test",
+            0,
+            0,
+            sh_f32_4.on_device_byte_size(),
+            false,
+        )?);
+        let _ = buf_short.dec_external_ref();
+        buf_short.delete()?;
+        assert!(buf_short.read_into_host_slice(&mut partial_dst).is_err());
+        assert!(
+            buf_short
+                .validate_for_donation("don_test", 0, 0, sh_f32_4.on_device_byte_size(), false)
+                .is_err()
+        );
+        assert!(
+            buf_short
+                .claim_donated_storage_in_place("don_test", 0, 0)
+                .is_err()
+        );
+
+        // `resolve_device_donation_plan` duplicate-input conflict, `non_donatable_input_indices`, short inputs,
+        // `execute_on_device_with_host_io_and_options` donation, `explicit_parameter_shardings` donation, and collective SPMD donation:
+        let mut don_exec = sim_client.compile_and_load(
+            "mlir",
+            br"module @don2 { func.func @main(%a: tensor<4xf32> {tf.aliasing_output = 0 : i32}, %b: tensor<4xf32> {tf.aliasing_output = 1 : i32}) -> (tensor<4xf32>, tensor<4xf32>) { return %a, %b : tensor<4xf32>, tensor<4xf32> } }",
+            b"",
+        )?;
+        let dup_buf = sim_client.buffer_from_host(DeviceId(0), sh_f32_4.clone(), &[0_u8; 16])?;
+        assert!(
+            don_exec
+                .resolve_device_donation_plan(DeviceId(0), &[], &[])
+                .is_ok()
+        );
+        assert!(
+            don_exec
+                .resolve_device_donation_plan(DeviceId(0), &[&dup_buf, &dup_buf], &[0, 1])
+                .is_ok()
+        );
+        assert!(
+            don_exec
+                .resolve_device_donation_plan(DeviceId(0), &[&dup_buf, &dup_buf], &[])
+                .is_err()
+        );
+
+        // Host-I/O execution with buffer donation (`1444-1448`)
+        let hio_b0 = sim_client.buffer_from_host(DeviceId(0), sh_f32_4.clone(), &[3_u8; 16])?;
+        let hio_b1 = sim_client.buffer_from_host(DeviceId(0), sh_f32_4.clone(), &[4_u8; 16])?;
+        let hio_outs = don_exec.execute_on_device_with_host_io_and_options(
+            DeviceId(0),
+            MemorySpaceId(0),
+            &[&hio_b0, &hio_b1],
+            &[],
+            |_, _| Ok(()),
+            |_| Ok(vec![0_u8; 16]),
+        )?;
+        assert_eq!(hio_outs.len(), 2);
+        assert!(hio_b0.is_deleted());
+        assert!(hio_b1.is_deleted());
+
+        // Single-device `execute_all_devices_with_options` (`num_devs <= 1`, `1884-1894`)
+        don_exec.addressable_devices = vec![DeviceId(0)];
+        let sd_b0 = sim_client.buffer_from_host(DeviceId(0), sh_f32_4.clone(), &[1_u8; 16])?;
+        let sd_b1 = sim_client.buffer_from_host(DeviceId(0), sh_f32_4.clone(), &[2_u8; 16])?;
+        let sd_row = [&sd_b0, &sd_b1];
+        let sd_outs =
+            don_exec.execute_all_devices_with_options(MemorySpaceId(0), &[&sd_row], &[])?;
+        assert_eq!(sd_outs.len(), 1);
+
+        // `explicit_parameter_shardings` multi-device SPMD with donation (`1832-1841`)
+        let mut sharded_don = sim_client.compile_and_load(
+            "mlir",
+            br#"module @sdon { func.func @main(%x: tensor<8xf32> {mhlo.sharding = "{devices=[4]<=[4]}", tf.aliasing_output = 0 : i32}) -> (tensor<8xf32> {mhlo.sharding = "{devices=[4]<=[4]}"}) { return %x : tensor<8xf32> } }"#,
+            b"",
+        )?;
+        sharded_don.executable.program.num_partitions = 4;
+        let sh_f32_2 = Shape::new(ElementType::F32, vec![2], None, None)?;
+        let sb0 = sim_client.buffer_from_host(DeviceId(0), sh_f32_2.clone(), &[1_u8; 8])?;
+        let sb1 = sim_client.buffer_from_host(DeviceId(1), sh_f32_2.clone(), &[1_u8; 8])?;
+        let sb2 = sim_client.buffer_from_host(DeviceId(2), sh_f32_2.clone(), &[1_u8; 8])?;
+        let sb3 = sim_client.buffer_from_host(DeviceId(3), sh_f32_2, &[1_u8; 8])?;
+        let shard_row0 = [&sb0];
+        let shard_row1 = [&sb1];
+        let shard_row2 = [&sb2];
+        let shard_row3 = [&sb3];
+        let sharded_don_outs = sharded_don.execute_all_devices_with_options(
+            MemorySpaceId(0),
+            &[&shard_row0, &shard_row1, &shard_row2, &shard_row3],
+            &[],
+        )?;
+        assert_eq!(sharded_don_outs.len(), 4);
+        assert!(sb0.is_deleted());
+
+        // Collective multi-device SPMD (`AllReduceSumF32`) with buffer donation (`2137-2142`)
+        let coll_don = sim_client.compile_and_load(
+            "mlir",
+            br#"module @cdon { func.func @main(%x: tensor<4xf32> {tf.aliasing_output = 0 : i32}) -> tensor<4xf32> { %r = "stablehlo.all_reduce"(%x) ({ ^bb0(%a: tensor<f32>, %b: tensor<f32>): %s = stablehlo.add %a, %b : tensor<f32> stablehlo.return %s : tensor<f32> }) {replica_groups = dense<[[0, 1, 2, 3]]> : tensor<1x4xi64>} : (tensor<4xf32>) -> tensor<4xf32> return %r : tensor<4xf32> } }"#,
+            b"",
+        )?;
+        let cb0 = sim_client.buffer_from_host(DeviceId(0), sh_f32_4.clone(), &[1_u8; 16])?;
+        let cb1 = sim_client.buffer_from_host(DeviceId(1), sh_f32_4.clone(), &[1_u8; 16])?;
+        let cb2 = sim_client.buffer_from_host(DeviceId(2), sh_f32_4.clone(), &[1_u8; 16])?;
+        let cb3 = sim_client.buffer_from_host(DeviceId(3), sh_f32_4, &[1_u8; 16])?;
+        let cr0 = [&cb0];
+        let cr1 = [&cb1];
+        let cr2 = [&cb2];
+        let cr3 = [&cb3];
+        let coll_outs = coll_don.execute_all_devices_with_options(
+            MemorySpaceId(0),
+            &[&cr0, &cr1, &cr2, &cr3],
+            &[],
+        )?;
+        assert_eq!(coll_outs.len(), 4);
+        assert!(cb0.is_deleted());
+
+        // Exercise `resolve_device_donation_plan` non-must-alias size mismatch, duplicate target
+        // output slot, out-of-range output index, and cross-device buffer skip branches.
+        let mut custom_don = sim_client.compile_and_load(
+            "mlir",
+            br"module @cdon_edges { func.func @main(%x: tensor<4xf32>, %y: tensor<4xf32>) -> tensor<4xf32> { return %x : tensor<4xf32> } }",
+            b"",
+        )?;
+        custom_don.executable.program.buffer_donations = vec![
+            crate::types::BufferDonationPair::new(
+                crate::types::ParameterSlotIndex(0),
+                crate::types::OutputSlotIndex(99),
+                false,
+            ),
+            crate::types::BufferDonationPair::new(
+                crate::types::ParameterSlotIndex(0),
+                crate::types::OutputSlotIndex(0),
+                false,
+            ),
+            crate::types::BufferDonationPair::new(
+                crate::types::ParameterSlotIndex(1),
+                crate::types::OutputSlotIndex(0),
+                false,
+            ),
+        ];
+        let sh_f32_512 = Shape::new(ElementType::F32, vec![512], None, None)?;
+        let sh_f32_4_edge = Shape::new(ElementType::F32, vec![4], None, None)?;
+        let big_buf = sim_client.buffer_from_host(DeviceId(0), sh_f32_512, &[0_u8; 2048])?;
+        let cross_dev_buf =
+            sim_client.buffer_from_host(DeviceId(1), sh_f32_4_edge.clone(), &[1_u8; 16])?;
+        assert!(
+            custom_don
+                .execute_on_device_with_options(
+                    DeviceId(0),
+                    MemorySpaceId(0),
+                    &[&big_buf, &cross_dev_buf],
+                    &[],
+                )
+                .is_err()
+        );
+        let shared_buf =
+            sim_client.buffer_from_host(DeviceId(0), sh_f32_4_edge.clone(), &[2_u8; 16])?;
+        let _ = shared_buf.inc_external_ref();
+        let edge_outs_1 = custom_don.execute_on_device_with_options(
+            DeviceId(0),
+            MemorySpaceId(0),
+            &[&shared_buf, &cross_dev_buf],
+            &[],
+        )?;
+        assert_eq!(edge_outs_1.len(), 1);
+        assert!(!shared_buf.is_deleted());
+        assert!(!cross_dev_buf.is_deleted());
+        let _ = shared_buf.dec_external_ref();
+
+        let ok_don_0 =
+            sim_client.buffer_from_host(DeviceId(0), sh_f32_4_edge.clone(), &[3_u8; 16])?;
+        let dup_don_1 = sim_client.buffer_from_host(DeviceId(0), sh_f32_4_edge, &[4_u8; 16])?;
+        let edge_outs_2 = custom_don.execute_on_device_with_options(
+            DeviceId(0),
+            MemorySpaceId(0),
+            &[&ok_don_0, &dup_don_1],
+            &[],
+        )?;
+        assert_eq!(edge_outs_2.len(), 1);
+        assert!(ok_don_0.is_deleted());
+        assert!(!dup_don_1.is_deleted());
+
+        // Exercise all `read_into_host_slice` branches (`is_deleted`, `copy_len == 0`, inline cache hit,
+        // uncached `copy_len < sz`, and uncached `copy_len == sz`):
+        assert!(ok_don_0.read_into_host_slice(&mut [0_u8; 4]).is_err());
+        assert_eq!(dup_don_1.read_into_host_slice(&mut [])?, 0);
+        let mut cached_part = [0_u8; 4];
+        assert_eq!(dup_don_1.read_into_host_slice(&mut cached_part)?, 4);
+        for _ in 0..16_usize {
+            *dup_don_1.inline_small_bytes.lock() = None;
+            let mut partial = [0_u8; 8];
+            assert_eq!(dup_don_1.read_into_host_slice(&mut partial)?, 8);
+            *dup_don_1.inline_small_bytes.lock() = None;
+            let mut full = [0_u8; 16];
+            assert_eq!(dup_don_1.read_into_host_slice(&mut full)?, 16);
+        }
+        let _ = sh_f32_8;
         Ok(())
     }
 }

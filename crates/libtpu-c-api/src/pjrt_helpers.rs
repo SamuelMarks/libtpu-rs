@@ -1041,4 +1041,46 @@ mod tests {
             );
         }
     }
+
+    /// Verifies slab capacity overflow drop paths in [`recycle_pooled_pjrt_buffer`] and [`recycle_pooled_pjrt_event`].
+    #[test]
+    fn test_pooled_slab_capacity_overflow_branches() -> Result<(), LibTpuError> {
+        let client = libtpu_core::pjrt::PjrtCoreClient::from_simulated(
+            &libtpu_core::config::TpuInitConfig::default(),
+        );
+        let shape = libtpu_core::types::Shape::new(
+            libtpu_core::types::ElementType::F32,
+            vec![1],
+            None,
+            None,
+        )?;
+        let mut buf_ptrs = Vec::with_capacity(MAX_TLS_POOL_HANDLES + 4);
+        let mut ev_ptrs = Vec::with_capacity(MAX_TLS_POOL_HANDLES + 4);
+        for _ in 0..(MAX_TLS_POOL_HANDLES + 4) {
+            let core_buf = client.buffer_from_host(
+                libtpu_core::types::DeviceId(0),
+                shape.clone(),
+                &[0_u8; 4],
+            )?;
+            buf_ptrs.push(alloc_pooled_pjrt_buffer(PJRT_Buffer::new(
+                core_buf,
+                ptr::null_mut(),
+                ptr::null_mut(),
+            )));
+            ev_ptrs.push(box_ready_event());
+        }
+        // SAFETY: Every pointer in `buf_ptrs` and `ev_ptrs` was uniquely allocated above.
+        unsafe {
+            for b in buf_ptrs {
+                recycle_pooled_pjrt_buffer(b);
+            }
+            for e in ev_ptrs {
+                recycle_pooled_pjrt_event(e);
+            }
+        }
+        let (buf_cnt, ev_cnt) = pooled_handle_slab_counts();
+        assert_eq!(buf_cnt, MAX_TLS_POOL_HANDLES);
+        assert_eq!(ev_cnt, MAX_TLS_POOL_HANDLES);
+        Ok(())
+    }
 }

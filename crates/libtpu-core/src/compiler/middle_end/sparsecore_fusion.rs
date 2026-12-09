@@ -67,23 +67,31 @@ impl SparseCoreEmbeddingUpdateFusionPass {
             else {
                 continue;
             };
-            if let Some(target_bundle) = bundles.get_mut(cand.target_bundle_idx) {
-                target_bundle.opcode = TpuOpCode::SparseCoreEmbeddingUpdateFused;
-                target_bundle.operand_slots = cand.new_operands;
-                target_bundle.attrs.input_shapes = cand.new_input_shapes;
-                target_bundle.attrs.reduce_op_kind = cand.reduce_op_kind;
-                target_bundle.attrs.scatter_overwrite = cand.attr.scatter_overwrite;
-                target_bundle.attrs.sparsecore_embedding_update = Some(Box::new(cand.attr));
-                report.fused_updates += 1;
-                if cand.elided_clone {
-                    report.probed_table_clones_elided += 1;
-                }
-                for dead_idx in cand.subsumed_indices {
-                    if let Some(flag) = skip_indices.get_mut(dead_idx) {
-                        *flag = true;
+            bundles
+                .get_mut(cand.target_bundle_idx)
+                .into_iter()
+                .for_each(|target_bundle| {
+                    target_bundle.opcode = TpuOpCode::SparseCoreEmbeddingUpdateFused;
+                    target_bundle.operand_slots.clone_from(&cand.new_operands);
+                    target_bundle
+                        .attrs
+                        .input_shapes
+                        .clone_from(&cand.new_input_shapes);
+                    target_bundle.attrs.reduce_op_kind = cand.reduce_op_kind;
+                    target_bundle.attrs.scatter_overwrite = cand.attr.scatter_overwrite;
+                    target_bundle.attrs.sparsecore_embedding_update =
+                        Some(Box::new(cand.attr.clone()));
+                    report.fused_updates += 1;
+                    if cand.elided_clone {
+                        report.probed_table_clones_elided += 1;
                     }
-                }
-            }
+                    for &dead_idx in &cand.subsumed_indices {
+                        skip_indices
+                            .get_mut(dead_idx)
+                            .into_iter()
+                            .for_each(|flag| *flag = true);
+                    }
+                });
         }
 
         if report.fused_updates > 0 {
@@ -136,18 +144,8 @@ impl SparseCoreEmbeddingUpdateFusionPass {
         let table_slot = *sc.operand_slots.first()?;
         let ids_slot = *sc.operand_slots.get(1)?;
         let step_slot = *sc.operand_slots.get(2)?;
-        let ids_sh = sc
-            .attrs
-            .input_shapes
-            .get(1)
-            .cloned()
-            .unwrap_or_else(|| tbl_sh.clone());
-        let step_sh = sc
-            .attrs
-            .input_shapes
-            .get(2)
-            .cloned()
-            .unwrap_or_else(|| tbl_sh.clone());
+        let ids_sh = sc.attrs.input_shapes.get(1).unwrap_or(tbl_sh).clone();
+        let step_sh = sc.attrs.input_shapes.get(2).unwrap_or(tbl_sh).clone();
         let ctx = ScatterBaseContext {
             sc_idx,
             table_rows,
@@ -229,9 +227,9 @@ impl SparseCoreEmbeddingUpdateFusionPass {
             && let Some(g_consumers) = consumer_map.get(&gather_out_slot)
             && let [slice_idx] = g_consumers.as_slice()
             && *slice_idx > *gather_idx
-            && let Some(sb) = bundles.get(*slice_idx)
-            && let Some((col_start, col_limit, col_stride)) =
-                Self::match_full_row_column_slice(sb, gb, gather_cols)
+            && let Some((col_start, col_limit, col_stride)) = bundles
+                .get(*slice_idx)
+                .and_then(|sb| Self::match_full_row_column_slice(sb, gb, gather_cols))
         {
             return Some(MatchedSparseCoreUpdate {
                 target_bundle_idx: *slice_idx,
@@ -326,12 +324,7 @@ impl SparseCoreEmbeddingUpdateFusionPass {
         let raw_idx_slot = *gb.operand_slots.get(1)?;
         let s_map = gb.attrs.gather_start_index_map.as_slice();
         if s_map.is_empty() || s_map == [0] {
-            let probe_ids_sh = gb
-                .attrs
-                .input_shapes
-                .get(1)
-                .cloned()
-                .unwrap_or_else(|| ctx.ids_sh.clone());
+            let probe_ids_sh = gb.attrs.input_shapes.get(1).unwrap_or(&ctx.ids_sh).clone();
             return Some((raw_idx_slot, probe_ids_sh, 0, gather_cols));
         }
         if s_map == [0, 1] {
@@ -352,8 +345,8 @@ impl SparseCoreEmbeddingUpdateFusionPass {
                 .attrs
                 .input_shapes
                 .first()
-                .cloned()
-                .unwrap_or_else(|| ctx.ids_sh.clone());
+                .unwrap_or(&ctx.ids_sh)
+                .clone();
             return Some((row_ids_slot, row_ids_sh, col_start, gather_cols));
         }
         None
@@ -635,6 +628,7 @@ mod tests {
     /// Verifies JAX `0.12` 2D `start_index_map = [0, 1]` probed gather (`Concatenate(row_ids, BroadcastInDim(Constant))`)
     /// elides the full-table clone into [`TpuOpCode::SparseCoreEmbeddingUpdateFused`].
     #[test]
+    #[allow(clippy::too_many_lines)]
     fn test_sparsecore_fusion_jax12_2d_start_index_map_probed_gather() -> LibTpuResult<()> {
         let pass = SparseCoreEmbeddingUpdateFusionPass;
         // JAX 0.12 2D `start_index_map = [0, 1]` probed gather over `Concatenate(row_ids, BroadcastInDim(Constant(2)))`
@@ -708,6 +702,601 @@ mod tests {
                 fused_updates: 1,
                 probed_table_clones_elided: 1,
             }
+        );
+
+        // Cover `Scatter + Gather + Slice` fusion (subsuming two instructions + `skip_indices`)
+        // and every guard branch across `match_scatter_candidate`, `try_match_probed_gather_epilogue`,
+        // `resolve_probed_row_gather`, `resolve_splat_nonneg_int_const`, and `match_full_row_column_slice`:
+        let tbl_16 = Shape::new(ElementType::F32, vec![4096, 8], None, None)?;
+        let ids_4 = Shape::new(ElementType::S32, vec![4], None, None)?;
+        let upd_4x8 = Shape::new(ElementType::F32, vec![4, 8], None, None)?;
+        let g_4x8 = Shape::new(ElementType::F32, vec![4, 8], None, None)?;
+        let sl_4x4 = Shape::new(ElementType::F32, vec![4, 4], None, None)?;
+        let mut sc_gather_slice = vec![
+            mk_bundle(
+                TpuOpCode::Scatter,
+                vec![0, 1, 2],
+                4,
+                InstructionAttrs {
+                    input_shapes: Vec::new(), // falls back to `output_shape` (`126, 144, 150`)
+                    output_shape: Some(tbl_16.clone()),
+                    ..InstructionAttrs::default()
+                },
+            ),
+            mk_bundle(
+                TpuOpCode::Gather,
+                vec![4, 3],
+                5,
+                InstructionAttrs {
+                    input_shapes: vec![tbl_16.clone()], // missing index shape -> falls back (`334`)
+                    output_shape: Some(g_4x8.clone()),
+                    ..InstructionAttrs::default()
+                },
+            ),
+            mk_bundle(
+                TpuOpCode::Slice,
+                vec![5],
+                6,
+                InstructionAttrs {
+                    input_shapes: vec![g_4x8.clone()],
+                    output_shape: Some(sl_4x4),
+                    slice_starts: vec![0, 2],
+                    slice_limits: vec![4, 6],
+                    slice_strides: vec![1, 1],
+                    ..InstructionAttrs::default()
+                },
+            ),
+        ];
+        let rep_sgs = pass.fuse_instruction_bundles(&mut sc_gather_slice, &[6]);
+        assert_eq!(rep_sgs.fused_updates, 1);
+        assert_eq!(rep_sgs.probed_table_clones_elided, 1);
+
+        // Guard rejection sweep
+        for bad_scatter_attrs in [
+            InstructionAttrs {
+                scatter_dims_to_operand_dims: vec![1],
+                output_shape: Some(tbl_16.clone()),
+                ..InstructionAttrs::default()
+            },
+            InstructionAttrs {
+                scatter_inserted_window_dims: vec![1],
+                output_shape: Some(tbl_16.clone()),
+                ..InstructionAttrs::default()
+            },
+            InstructionAttrs {
+                scatter_input_batching_dims: vec![0],
+                output_shape: Some(tbl_16.clone()),
+                ..InstructionAttrs::default()
+            },
+            InstructionAttrs {
+                output_shape: Some(Shape::new(ElementType::F32, vec![16], None, None)?), // rank != 2
+                ..InstructionAttrs::default()
+            },
+            InstructionAttrs {
+                output_shape: Some(Shape::new(ElementType::F32, vec![2, 8], None, None)?), // rows < MIN
+                ..InstructionAttrs::default()
+            },
+            InstructionAttrs {
+                output_shape: Some(Shape::new(ElementType::F32, vec![4096, 0], None, None)?), // width == 0
+                ..InstructionAttrs::default()
+            },
+        ] {
+            let mut v = vec![mk_bundle(
+                TpuOpCode::Scatter,
+                vec![0, 1, 2],
+                4,
+                bad_scatter_attrs,
+            )];
+            assert_eq!(pass.fuse_instruction_bundles(&mut v, &[4]).fused_updates, 0);
+        }
+
+        // Epilogue rejection branches: live-out `table_next_slot`, 2 consumers, prior consumer, non-Gather consumer,
+        // Gather batching/collapsed/slice_sizes/rank1/start_index_map rejections, and Slice rejections:
+        for epilogue_case in [
+            // 1. `gather_idx <= sc_idx` (`215`)
+            vec![
+                mk_bundle(
+                    TpuOpCode::Gather,
+                    vec![4, 3],
+                    5,
+                    InstructionAttrs {
+                        output_shape: Some(g_4x8.clone()),
+                        ..InstructionAttrs::default()
+                    },
+                ),
+                mk_bundle(
+                    TpuOpCode::Scatter,
+                    vec![0, 1, 2],
+                    4,
+                    InstructionAttrs {
+                        input_shapes: vec![tbl_16.clone(), ids_4.clone(), upd_4x8],
+                        output_shape: Some(tbl_16.clone()),
+                        ..InstructionAttrs::default()
+                    },
+                ),
+            ],
+            // 2. Non-Gather single consumer (`219`)
+            vec![
+                mk_bundle(
+                    TpuOpCode::Scatter,
+                    vec![0, 1, 2],
+                    4,
+                    InstructionAttrs {
+                        output_shape: Some(tbl_16.clone()),
+                        ..InstructionAttrs::default()
+                    },
+                ),
+                mk_bundle(TpuOpCode::NegF32, vec![4], 5, InstructionAttrs::default()),
+            ],
+            // 3. Multiple consumers (`212`)
+            vec![
+                mk_bundle(
+                    TpuOpCode::Scatter,
+                    vec![0, 1, 2],
+                    4,
+                    InstructionAttrs {
+                        output_shape: Some(tbl_16.clone()),
+                        ..InstructionAttrs::default()
+                    },
+                ),
+                mk_bundle(TpuOpCode::NegF32, vec![4], 5, InstructionAttrs::default()),
+                mk_bundle(TpuOpCode::NegF32, vec![4], 6, InstructionAttrs::default()),
+            ],
+        ] {
+            let mut case_v = epilogue_case;
+            let rep = pass.fuse_instruction_bundles(&mut case_v, &[99]);
+            assert_eq!(rep.probed_table_clones_elided, 0);
+        }
+
+        for bad_gather_attrs in [
+            InstructionAttrs {
+                gather_operand_batching_dims: vec![0],
+                output_shape: Some(g_4x8.clone()),
+                ..InstructionAttrs::default()
+            },
+            InstructionAttrs {
+                collapsed_slice_dims: vec![1],
+                output_shape: Some(g_4x8.clone()),
+                ..InstructionAttrs::default()
+            },
+            InstructionAttrs {
+                gather_slice_sizes: vec![2, 8],
+                output_shape: Some(g_4x8.clone()),
+                ..InstructionAttrs::default()
+            },
+            InstructionAttrs {
+                gather_slice_sizes: vec![1, 0],
+                output_shape: Some(g_4x8.clone()),
+                ..InstructionAttrs::default()
+            },
+            InstructionAttrs {
+                output_shape: Some(ids_4), // rank != 2
+                ..InstructionAttrs::default()
+            },
+            InstructionAttrs {
+                gather_start_index_map: vec![1], // unsupported `s_map`
+                output_shape: Some(g_4x8.clone()),
+                ..InstructionAttrs::default()
+            },
+        ] {
+            let mut v = vec![
+                mk_bundle(
+                    TpuOpCode::Scatter,
+                    vec![0, 1, 2],
+                    4,
+                    InstructionAttrs {
+                        output_shape: Some(tbl_16.clone()),
+                        ..InstructionAttrs::default()
+                    },
+                ),
+                mk_bundle(TpuOpCode::Gather, vec![4, 3], 5, bad_gather_attrs),
+            ];
+            assert_eq!(
+                pass.fuse_instruction_bundles(&mut v, &[5])
+                    .probed_table_clones_elided,
+                0
+            );
+        }
+
+        // `s_map == [0, 1]` non-Concatenate, out-of-range `col_start`, negative constant, non-const producer, and 7-hop chain
+        let neg_const = (-2_i32).to_le_bytes().to_vec();
+        let big_const = 20_i32.to_le_bytes().to_vec();
+        for (const_bytes, use_non_cat, chain_hops) in [
+            (neg_const, false, 0_usize),
+            (big_const, false, 0_usize),
+            (0_i32.to_le_bytes().to_vec(), true, 0_usize),
+            (0_i32.to_le_bytes().to_vec(), false, 7_usize),
+        ] {
+            let mut v = vec![mk_bundle(
+                TpuOpCode::Constant,
+                Vec::new(),
+                10,
+                InstructionAttrs {
+                    constant_bytes: const_bytes,
+                    ..InstructionAttrs::default()
+                },
+            )];
+            let mut cur_slot = 10_usize;
+            for h in 0..chain_hops {
+                let nxt = 11 + h;
+                v.push(mk_bundle(
+                    TpuOpCode::Identity,
+                    vec![cur_slot],
+                    nxt,
+                    InstructionAttrs::default(),
+                ));
+                cur_slot = nxt;
+            }
+            v.push(mk_bundle(
+                if use_non_cat {
+                    TpuOpCode::AddS32
+                } else {
+                    TpuOpCode::Concatenate
+                },
+                vec![3, cur_slot],
+                30,
+                InstructionAttrs {
+                    concat_dim: 1,
+                    ..InstructionAttrs::default()
+                },
+            ));
+            v.push(mk_bundle(
+                TpuOpCode::Scatter,
+                vec![0, 1, 2],
+                4,
+                InstructionAttrs {
+                    output_shape: Some(tbl_16.clone()),
+                    ..InstructionAttrs::default()
+                },
+            ));
+            v.push(mk_bundle(
+                TpuOpCode::Gather,
+                vec![4, 30],
+                31,
+                InstructionAttrs {
+                    output_shape: Some(g_4x8.clone()),
+                    gather_start_index_map: vec![0, 1],
+                    ..InstructionAttrs::default()
+                },
+            ));
+            assert_eq!(
+                pass.fuse_instruction_bundles(&mut v, &[31])
+                    .probed_table_clones_elided,
+                0
+            );
+        }
+
+        // `resolve_splat_nonneg_int_const` encountering non-const/non-peelable op (`Negate`)
+        assert_eq!(
+            SparseCoreEmbeddingUpdateFusionPass::resolve_splat_nonneg_int_const(
+                &[mk_bundle(
+                    TpuOpCode::NegF32,
+                    vec![0],
+                    1,
+                    InstructionAttrs::default()
+                )],
+                1,
+            ),
+            None
+        );
+
+        // `match_full_row_column_slice` rejection guards
+        let gb_ref = mk_bundle(
+            TpuOpCode::Gather,
+            vec![4, 3],
+            5,
+            InstructionAttrs {
+                output_shape: Some(g_4x8),
+                ..InstructionAttrs::default()
+            },
+        );
+        for bad_sb in [
+            mk_bundle(TpuOpCode::NegF32, vec![5], 6, InstructionAttrs::default()),
+            mk_bundle(TpuOpCode::Slice, vec![99], 6, InstructionAttrs::default()),
+            mk_bundle(
+                TpuOpCode::Slice,
+                vec![5],
+                6,
+                InstructionAttrs {
+                    slice_starts: vec![0, 0],
+                    slice_limits: vec![4],
+                    ..InstructionAttrs::default()
+                },
+            ),
+            mk_bundle(
+                TpuOpCode::Slice,
+                vec![5],
+                6,
+                InstructionAttrs {
+                    slice_starts: vec![0],
+                    slice_limits: vec![4],
+                    ..InstructionAttrs::default()
+                },
+            ),
+            mk_bundle(
+                TpuOpCode::Slice,
+                vec![5],
+                6,
+                InstructionAttrs {
+                    slice_starts: vec![1, 0],
+                    slice_limits: vec![4, 4],
+                    ..InstructionAttrs::default()
+                },
+            ),
+            mk_bundle(
+                TpuOpCode::Slice,
+                vec![5],
+                6,
+                InstructionAttrs {
+                    slice_starts: vec![0, 0],
+                    slice_limits: vec![4, 4],
+                    slice_strides: vec![2, 1],
+                    ..InstructionAttrs::default()
+                },
+            ),
+            mk_bundle(
+                TpuOpCode::Slice,
+                vec![5],
+                6,
+                InstructionAttrs {
+                    slice_starts: vec![0, 4],
+                    slice_limits: vec![4, 2],
+                    ..InstructionAttrs::default()
+                },
+            ),
+        ] {
+            assert_eq!(
+                SparseCoreEmbeddingUpdateFusionPass::match_full_row_column_slice(
+                    &bad_sb, &gb_ref, 8
+                ),
+                None
+            );
+        }
+
+        // Additional guard branches: `< 3` scatter operands, missing scatter shape, `< 2` gather operands,
+        // `gb.operand_slots[0] != table_next_slot`, `sl_c > feature_width`, gather output with 0 / 2 / earlier-slice consumers,
+        // `concat_dim != 1`, `cat_b.operand_slots.len() != 2`, empty constant bytes, and non-uniform constant vector:
+        let mut short_sc = vec![mk_bundle(
+            TpuOpCode::Scatter,
+            vec![0, 1],
+            4,
+            InstructionAttrs::default(),
+        )];
+        assert_eq!(
+            pass.fuse_instruction_bundles(&mut short_sc, &[4])
+                .fused_updates,
+            0
+        );
+        let mut shapeless_sc = vec![mk_bundle(
+            TpuOpCode::Scatter,
+            vec![0, 1, 2],
+            4,
+            InstructionAttrs::default(),
+        )];
+        assert_eq!(
+            pass.fuse_instruction_bundles(&mut shapeless_sc, &[4])
+                .fused_updates,
+            0
+        );
+
+        let g_4x8_2 = Shape::new(ElementType::F32, vec![4, 8], None, None)?;
+        for extra_case in [
+            vec![
+                mk_bundle(
+                    TpuOpCode::Scatter,
+                    vec![0, 1, 2],
+                    4,
+                    InstructionAttrs {
+                        output_shape: Some(tbl_16.clone()),
+                        ..InstructionAttrs::default()
+                    },
+                ),
+                mk_bundle(
+                    TpuOpCode::Gather,
+                    vec![4],
+                    5,
+                    InstructionAttrs {
+                        output_shape: Some(g_4x8_2.clone()),
+                        ..InstructionAttrs::default()
+                    },
+                ),
+            ],
+            vec![
+                mk_bundle(
+                    TpuOpCode::Scatter,
+                    vec![0, 1, 2],
+                    4,
+                    InstructionAttrs {
+                        output_shape: Some(tbl_16.clone()),
+                        ..InstructionAttrs::default()
+                    },
+                ),
+                mk_bundle(
+                    TpuOpCode::Gather,
+                    vec![99, 4],
+                    5,
+                    InstructionAttrs {
+                        output_shape: Some(g_4x8_2.clone()),
+                        ..InstructionAttrs::default()
+                    },
+                ),
+            ],
+            vec![
+                mk_bundle(
+                    TpuOpCode::Scatter,
+                    vec![0, 1, 2],
+                    4,
+                    InstructionAttrs {
+                        output_shape: Some(tbl_16.clone()),
+                        ..InstructionAttrs::default()
+                    },
+                ),
+                mk_bundle(
+                    TpuOpCode::Gather,
+                    vec![4, 3],
+                    5,
+                    InstructionAttrs {
+                        gather_slice_sizes: vec![1, 99],
+                        output_shape: Some(g_4x8_2.clone()),
+                        ..InstructionAttrs::default()
+                    },
+                ),
+            ],
+            // `gather_out_slot` not in `program_output_slots`, 0 consumers (`229 F`)
+            vec![
+                mk_bundle(
+                    TpuOpCode::Scatter,
+                    vec![0, 1, 2],
+                    4,
+                    InstructionAttrs {
+                        output_shape: Some(tbl_16.clone()),
+                        ..InstructionAttrs::default()
+                    },
+                ),
+                mk_bundle(
+                    TpuOpCode::Gather,
+                    vec![4, 3],
+                    5,
+                    InstructionAttrs {
+                        output_shape: Some(g_4x8_2.clone()),
+                        ..InstructionAttrs::default()
+                    },
+                ),
+            ],
+            // `gather_out_slot` not in `program_output_slots`, 2 consumers (`230 F`)
+            vec![
+                mk_bundle(
+                    TpuOpCode::Scatter,
+                    vec![0, 1, 2],
+                    4,
+                    InstructionAttrs {
+                        output_shape: Some(tbl_16.clone()),
+                        ..InstructionAttrs::default()
+                    },
+                ),
+                mk_bundle(
+                    TpuOpCode::Gather,
+                    vec![4, 3],
+                    5,
+                    InstructionAttrs {
+                        output_shape: Some(g_4x8_2.clone()),
+                        ..InstructionAttrs::default()
+                    },
+                ),
+                mk_bundle(TpuOpCode::NegF32, vec![5], 6, InstructionAttrs::default()),
+                mk_bundle(TpuOpCode::NegF32, vec![5], 7, InstructionAttrs::default()),
+            ],
+            // `slice_idx <= gather_idx` (`231 F`)
+            vec![
+                mk_bundle(TpuOpCode::Slice, vec![5], 6, InstructionAttrs::default()),
+                mk_bundle(
+                    TpuOpCode::Scatter,
+                    vec![0, 1, 2],
+                    4,
+                    InstructionAttrs {
+                        output_shape: Some(tbl_16.clone()),
+                        ..InstructionAttrs::default()
+                    },
+                ),
+                mk_bundle(
+                    TpuOpCode::Gather,
+                    vec![4, 3],
+                    5,
+                    InstructionAttrs {
+                        output_shape: Some(g_4x8_2.clone()),
+                        ..InstructionAttrs::default()
+                    },
+                ),
+            ],
+            // `concat_dim != 1` (`340 T`) and `cat_b.operand_slots.len() != 2` (`341 T`)
+            vec![
+                mk_bundle(
+                    TpuOpCode::Concatenate,
+                    vec![3, 10],
+                    30,
+                    InstructionAttrs {
+                        concat_dim: 0,
+                        ..InstructionAttrs::default()
+                    },
+                ),
+                mk_bundle(
+                    TpuOpCode::Scatter,
+                    vec![0, 1, 2],
+                    4,
+                    InstructionAttrs {
+                        output_shape: Some(tbl_16.clone()),
+                        ..InstructionAttrs::default()
+                    },
+                ),
+                mk_bundle(
+                    TpuOpCode::Gather,
+                    vec![4, 30],
+                    5,
+                    InstructionAttrs {
+                        gather_start_index_map: vec![0, 1],
+                        output_shape: Some(g_4x8_2.clone()),
+                        ..InstructionAttrs::default()
+                    },
+                ),
+            ],
+            vec![
+                mk_bundle(
+                    TpuOpCode::Concatenate,
+                    vec![3],
+                    30,
+                    InstructionAttrs {
+                        concat_dim: 1,
+                        ..InstructionAttrs::default()
+                    },
+                ),
+                mk_bundle(
+                    TpuOpCode::Scatter,
+                    vec![0, 1, 2],
+                    4,
+                    InstructionAttrs {
+                        output_shape: Some(tbl_16),
+                        ..InstructionAttrs::default()
+                    },
+                ),
+                mk_bundle(
+                    TpuOpCode::Gather,
+                    vec![4, 30],
+                    5,
+                    InstructionAttrs {
+                        gather_start_index_map: vec![0, 1],
+                        output_shape: Some(g_4x8_2),
+                        ..InstructionAttrs::default()
+                    },
+                ),
+            ],
+        ] {
+            let mut cv = extra_case;
+            let _ = pass.fuse_instruction_bundles(&mut cv, &[99]);
+        }
+
+        // `resolve_splat_nonneg_int_const`: empty `constant_bytes` (`379 F`) and non-uniform `[0, 1]` (`387 F`)
+        let empty_const = vec![mk_bundle(
+            TpuOpCode::Constant,
+            Vec::new(),
+            10,
+            InstructionAttrs::default(),
+        )];
+        assert_eq!(
+            SparseCoreEmbeddingUpdateFusionPass::resolve_splat_nonneg_int_const(&empty_const, 10),
+            None
+        );
+        let non_unif = vec![mk_bundle(
+            TpuOpCode::Constant,
+            Vec::new(),
+            10,
+            InstructionAttrs {
+                constant_bytes: [0_i32.to_le_bytes(), 1_i32.to_le_bytes()].concat(),
+                ..InstructionAttrs::default()
+            },
+        )];
+        assert_eq!(
+            SparseCoreEmbeddingUpdateFusionPass::resolve_splat_nonneg_int_const(&non_unif, 10),
+            None
         );
         Ok(())
     }
