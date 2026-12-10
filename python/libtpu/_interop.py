@@ -862,7 +862,6 @@ def _resolve_libtpu_dtype_from_numpy(np_dtype: npt.DTypeLike) -> libtpu.DataType
     Raises:
         TpuError: If `np_dtype` is unsupported.
     """
-    import ml_dtypes
     import numpy as np
 
     reverse_map: list[tuple[np.dtype[np.generic], libtpu.DataType]] = [
@@ -878,9 +877,21 @@ def _resolve_libtpu_dtype_from_numpy(np_dtype: npt.DTypeLike) -> libtpu.DataType
         (np.dtype(np.float16), libtpu.DataType.F16),
         (np.dtype(np.float32), libtpu.DataType.F32),
         (np.dtype(np.float64), libtpu.DataType.F64),
-        (np.dtype(ml_dtypes.bfloat16), libtpu.DataType.BF16),
         (np.dtype(np.complex64), libtpu.DataType.C64),
         (np.dtype(np.complex128), libtpu.DataType.C128),
+    ]
+    target = np.dtype(np_dtype)
+    for candidate_dt, tpu_dt in reverse_map:
+        if target == candidate_dt:
+            return tpu_dt
+
+    try:
+        import ml_dtypes
+    except ImportError as exc:
+        raise libtpu.TpuError(3, f"Unsupported NumPy dtype: {target}") from exc
+
+    ml_reverse_map: list[tuple[np.dtype[np.generic], libtpu.DataType]] = [
+        (np.dtype(ml_dtypes.bfloat16), libtpu.DataType.BF16),
         (np.dtype(ml_dtypes.float8_e5m2), libtpu.DataType.F8E5M2),
         (np.dtype(ml_dtypes.float8_e4m3fn), libtpu.DataType.F8E4M3FN),
         (np.dtype(ml_dtypes.float8_e4m3b11fnuz), libtpu.DataType.F8E4M3B11FNUZ),
@@ -893,8 +904,7 @@ def _resolve_libtpu_dtype_from_numpy(np_dtype: npt.DTypeLike) -> libtpu.DataType
         (np.dtype(ml_dtypes.float4_e2m1fn), libtpu.DataType.F4E2M1FN),
         (np.dtype(ml_dtypes.float8_e8m0fnu), libtpu.DataType.F8E8M0FNU),
     ]
-    target = np.dtype(np_dtype)
-    for candidate_dt, tpu_dt in reverse_map:
+    for candidate_dt, tpu_dt in ml_reverse_map:
         if target == candidate_dt:
             return tpu_dt
     raise libtpu.TpuError(3, f"Unsupported NumPy dtype: {target}")

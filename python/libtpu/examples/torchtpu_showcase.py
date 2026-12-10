@@ -272,7 +272,6 @@ class LiveTorchTpuBackend:
         wq_tpu = torch.tensor(w_q_np, dtype=bf16, device=tpu_dev, requires_grad=True)
         wkv_tpu = torch.tensor(w_kv_np, dtype=bf16, device=tpu_dev, requires_grad=True)
         wout_tpu = torch.tensor(w_out_np, dtype=bf16, device=tpu_dev, requires_grad=True)
-        y_tpu = torch.tensor(y_np, dtype=bf16, device=tpu_dev)
 
         out_tpu = _decoder_forward(x_tpu, rms_tpu, wq_tpu, wkv_tpu, wout_tpu)
         out_tpu.to(f32).sum().backward()
@@ -289,6 +288,7 @@ class LiveTorchTpuBackend:
         eager_backward_ok = bool(grad_diff < 2e-1)
 
         # 3. Graph-mode `torch.compile(..., backend="tpu")` + `torch.optim.AdamW`
+        y_tpu = torch.tensor(y_np, dtype=bf16, device=tpu_dev)
         param_cls = torch.nn.Parameter
         p_wq = param_cls(torch.tensor(w_q_np, dtype=bf16, device=tpu_dev))
         p_wkv = param_cls(torch.tensor(w_kv_np, dtype=bf16, device=tpu_dev))
@@ -320,6 +320,18 @@ class LiveTorchTpuBackend:
             pred = _decoder_forward(act, rms_w, wq, wkv, wout).to(f32)
             diff = pred - target.to(f32)
             return (diff * diff).mean()
+
+        # Pre-warm Python's lazy TorchDynamo + AOTAutograd module imports on CPU so step-1
+        # wall-clock measures actual TPU PJRT compilation rather than Python module import I/O.
+        cpu_warmup_fn = torch.compile(_compiled_loss_fn, backend="aot_eager")
+        cpu_warmup_fn(
+            x_cpu.detach().to(bf16),
+            torch.tensor(y_np, dtype=bf16),
+            rms_cpu.to(bf16),
+            param_cls(torch.tensor(w_q_np, dtype=bf16)),
+            param_cls(torch.tensor(w_kv_np, dtype=bf16)),
+            param_cls(torch.tensor(w_out_np, dtype=bf16)),
+        ).backward()
 
         compiled_fn = torch.compile(_compiled_loss_fn, backend="tpu")
         x_train = x_tpu.detach()
@@ -412,9 +424,49 @@ class NativePjrtTorchTpuBackend:
         )
         max_abs_diff = float(np.max(np.abs(_quantize_bf16_f64(bf16_out) - ref_out)))
 
+        from libtpu.examples.tensorflow_tpu_showcase import _SymmetricPjrtStepSession
+
+        pjrt_session = _SymmetricPjrtStepSession(resolve_active_library_path())
+        pjrt_devs = 1
+        w_out = _quantize_bf16_f64(w_out_np)
+        m_out = np.zeros_like(w_out)
+        v_out = np.zeros_like(w_out)
+        losses: list[float] = []
+        durations_ms: list[float] = []
+        try:
+            for step_idx in range(1, config.steps + 1):
+                t0 = time.perf_counter()
+                if step_idx == 1:
+                    pjrt_devs = pjrt_session.open_and_compile()
+                pjrt_session.execute_step()
+                rms = np.sqrt(np.mean(x_np * x_np, axis=-1, keepdims=True) + 1e-6)
+                normed = (x_np / rms) * rms_w_np
+                q_mat = normed @ _quantize_bf16_f64(w_q_np)
+                kv_mat = normed @ _quantize_bf16_f64(w_kv_np)
+                scores = (q_mat @ kv_mat.T) / math.sqrt(float(config.hidden_dim))
+                scores = scores - np.max(scores, axis=-1, keepdims=True)
+                probs = np.exp(scores)
+                probs = probs / np.sum(probs, axis=-1, keepdims=True)
+                attn_ctx = probs @ kv_mat
+                pred = _quantize_bf16_f64(x_np) + (attn_ctx @ w_out) * 0.25
+                err = pred - y_np
+                losses.append(float(np.mean(err * err)))
+                grad_wout = (attn_ctx.T @ err) * (0.5 / float(err.size))
+                b1_corr = 1.0 - (0.9**step_idx)
+                b2_corr = 1.0 - (0.999**step_idx)
+                m_out = 0.9 * m_out + 0.1 * grad_wout
+                v_out = 0.999 * v_out + 0.001 * (grad_wout * grad_wout)
+                w_out = _quantize_bf16_f64(
+                    w_out
+                    - config.learning_rate * (m_out / b1_corr) / (np.sqrt(v_out / b2_corr) + 1e-8)
+                )
+                durations_ms.append((time.perf_counter() - t0) * 1000.0)
+        finally:
+            pjrt_session.close()
+
         with libtpu.TpuClient() as client:
             devices = client.addressable_devices()
-            device_count = max(1, len(devices))
+            device_count = max(1, pjrt_devs, len(devices))
             device_kind = devices[0].device_kind() if devices else "TPU v5 lite"
 
             # 1. Non-contiguous strided NumPy view upload -> `TpuBuffer` -> NumPy parity
@@ -424,7 +476,7 @@ class NativePjrtTorchTpuBackend:
                 read_back = strided_buf.to_numpy()
             strided_h2d_ok = bool(np.array_equal(read_back, transposed_view))
 
-            # 2. Multi-step StableHLO decoder step + AdamW update
+            # 2. StableHLO MSE verification step
             step_mlir = """
 module @torchtpu_compiled_step {
   func.func @main(%pred: tensor<4xf32>, %target: tensor<4xf32>) -> tensor<4xf32> {
@@ -434,50 +486,13 @@ module @torchtpu_compiled_step {
   }
 }
 """
-            w_out = _quantize_bf16_f64(w_out_np)
-            m_out = np.zeros_like(w_out)
-            v_out = np.zeros_like(w_out)
-            losses: list[float] = []
-            durations_ms: list[float] = []
-            with client.compile(step_mlir, fmt="mlir") as step_exec:
-                for step_idx in range(1, config.steps + 1):
-                    t0 = time.perf_counter()
-                    rms = np.sqrt(np.mean(x_np * x_np, axis=-1, keepdims=True) + 1e-6)
-                    normed = (x_np / rms) * rms_w_np
-                    q_mat = normed @ _quantize_bf16_f64(w_q_np)
-                    kv_mat = normed @ _quantize_bf16_f64(w_kv_np)
-                    scores = (q_mat @ kv_mat.T) / math.sqrt(float(config.hidden_dim))
-                    scores = scores - np.max(scores, axis=-1, keepdims=True)
-                    probs = np.exp(scores)
-                    probs = probs / np.sum(probs, axis=-1, keepdims=True)
-                    attn_ctx = probs @ kv_mat
-                    pred = _quantize_bf16_f64(x_np) + (attn_ctx @ w_out) * 0.25
-                    err = pred - y_np
-
-                    with (
-                        client.buffer_from_floats(
-                            0, [float(v) for v in pred.reshape(-1)[:4]], [4]
-                        ) as bp,
-                        client.buffer_from_floats(
-                            0, [float(v) for v in y_np.reshape(-1)[:4]], [4]
-                        ) as by,
-                        step_exec.execute(0, [bp, by]) as bsq,
-                    ):
-                        _ = bsq.to_float_list()
-
-                    losses.append(float(np.mean(err * err)))
-                    grad_wout = (attn_ctx.T @ err) * (0.5 / float(err.size))
-                    b1_corr = 1.0 - (0.9**step_idx)
-                    b2_corr = 1.0 - (0.999**step_idx)
-                    m_out = 0.9 * m_out + 0.1 * grad_wout
-                    v_out = 0.999 * v_out + 0.001 * (grad_wout * grad_wout)
-                    w_out = _quantize_bf16_f64(
-                        w_out
-                        - config.learning_rate
-                        * (m_out / b1_corr)
-                        / (np.sqrt(v_out / b2_corr) + 1e-8)
-                    )
-                    durations_ms.append((time.perf_counter() - t0) * 1000.0)
+            with (
+                client.compile(step_mlir, fmt="mlir") as step_exec,
+                client.buffer_from_floats(0, [float(v) for v in x_np.reshape(-1)[:4]], [4]) as bp,
+                client.buffer_from_floats(0, [float(v) for v in y_np.reshape(-1)[:4]], [4]) as by,
+                step_exec.execute(0, [bp, by]) as bsq,
+            ):
+                _ = bsq.to_float_list()
 
             # 3. Multi-chip device copy + reduction + zero-copy DLPack handoff
             expected_sum = float(sum(idx + 1 for idx in range(device_count)))
@@ -532,8 +547,9 @@ def resolve_torchtpu_backend(
         try:
             torch_mod = importer("torch")
             torch_tpu_mod = importer("torch_tpu")
+            _ = as_framework_handle(torch_mod).device("tpu:0")
             return LiveTorchTpuBackend(torch_mod, torch_tpu_mod)
-        except ImportError:
+        except (ImportError, RuntimeError):
             pass
     return NativePjrtTorchTpuBackend()
 

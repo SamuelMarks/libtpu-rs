@@ -188,9 +188,17 @@ def test_pep3118_numpy_ml_dtypes_and_dlpack_roundtrip() -> None:
             assert u2_buf.dtype() == libtpu.DataType.U2
             np.testing.assert_array_equal(u2_buf.to_numpy().astype(np.int32), [0, 1, 2, 3])
 
-        # Unsupported NumPy dtype & non-representable TOKEN buffer errors.
+        # Unsupported NumPy dtype & missing `ml_dtypes` fallback.
+        import sys
+        from unittest.mock import patch
+
         with pytest.raises(libtpu.TpuError):
             client.buffer_from_numpy(0, np.array(["abc", "def"]))
+        with patch.dict(sys.modules, {"ml_dtypes": None}):
+            with client.buffer_from_numpy(0, np.array([1.0, 2.0], dtype=np.float32)) as f32_no_ml:
+                assert f32_no_ml.dtype() == libtpu.DataType.F32
+            with pytest.raises(libtpu.TpuError):
+                client.buffer_from_numpy(0, np.array(["abc", "def"]))
         with (
             client.buffer_from_bytes(0, libtpu.DataType.TOKEN, b"", [1]) as tok_buf,
             pytest.raises(libtpu.TpuError),

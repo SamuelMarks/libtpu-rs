@@ -1,11 +1,15 @@
 //! Swing Modulo Scheduler (`SwingModuloPipeliner`) constructing software-pipelined loop
 //! prologs, steady-state kernels, and epilogs respecting hardware slot hazards and MXU/VMEM/DMA latencies.
 
-use super::ir::{LloBasicBlock, LloFunctionalUnit, LloMicroOp, LloRegClass, LloRegOperand};
+use super::super::isa::encode_bundle_for_generation;
+use super::ir::{
+    LloBasicBlock, LloBundle, LloFunctionalUnit, LloIr, LloMicroOp, LloRegClass, LloRegOperand,
+};
+use super::packer::LloVliwBundlePacker;
 use crate::compiler::TpuOpCode;
 use crate::error::{LibTpuError, LibTpuResult};
 use crate::proto::{LloModuloStageProto, LloOpcodeProto, LloSoftwarePipelineScheduleProto};
-use crate::types::{ElementType, PregIndex, TpuGeneration};
+use crate::types::{ElementType, PregIndex, SyncFlagId, SyncFlagIndex, TpuGeneration};
 use std::collections::BTreeMap;
 
 /// Software-pipelined loop lowering output (`SoftwarePipelinedLoop`).
@@ -27,6 +31,47 @@ pub struct SoftwarePipelinedLoop {
     pub active_mxu_units: u32,
     /// Structured software pipeline schedule summary (`LloSoftwarePipelineScheduleProto`).
     pub schedule_proto: LloSoftwarePipelineScheduleProto,
+}
+
+/// Multi-tile double-buffered HBM <-> VMEM ping-pong `AsyncDmaSlot` execution plan.
+///
+/// Schedules un-elided (`--xla_tpu_disable_dead_output_elision=true`) full-matrix
+/// `[M, K] x [K, N] -> [M, N]` contractions (`UnelidedFullMatrixPipelinePlan`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UnelidedFullMatrixPipelinePlan {
+    /// Target Cloud TPU hardware generation (`V2..=V7x`).
+    pub generation: TpuGeneration,
+    /// LHS outer row extent (`M`, e.g., `2048..=16384`).
+    pub m: usize,
+    /// RHS outer column extent (`N`, e.g., `2048..=16384`).
+    pub n: usize,
+    /// Shared contracting extent (`K`, e.g., `2048..=16384`).
+    pub k: usize,
+    /// Systolic input operand element type (`BF16`, `F8E4M3FN`, `F8E5M2`, or `F32`) accumulated in `F32`.
+    pub operand_dtype: ElementType,
+    /// Generation systolic tile edge (`128` on `v2`–`v5p`, `256` on `v6e`/`v7x`).
+    pub tile_dim: usize,
+    /// Total output tile count across the `M x N` output grid.
+    pub output_tile_count: usize,
+    /// Contracting inner `K`-step count per output tile.
+    pub k_tile_steps: usize,
+    /// Active `TensorCore`s per physical chip (`2` for `TC0 + TC1` on `v4`/`v5p`/`v7x`, `1` on `v5e`/`v6e`).
+    pub tensor_cores_per_chip: u8,
+    /// Number of physical chips participating in hugepage IOVA grid partitioning (`1..=4`).
+    pub active_chips: u8,
+    /// Maximum `/dev/accel*` / `vfio-pci` BAR VMAs mapped per chip (`<= 2`, i.e., `<= 8` across 4 chips).
+    pub max_bar_vmas_per_chip: u8,
+    /// Hardware [`SyncFlagIndex`] synchronizing `Tile(t + 1)` HBM -> VMEM `A`/`B` prefetch DMAs.
+    pub prefetch_sync_flag: SyncFlagIndex,
+    /// Hardware [`SyncFlagIndex`] synchronizing `Tile(t - 1)` VMEM -> HBM `C` writeback DMAs.
+    pub writeback_sync_flag: SyncFlagIndex,
+    /// Modulo-scheduled prolog, steady-state kernel, and epilog loop representation.
+    pub pipelined_loop: SoftwarePipelinedLoop,
+    /// Packed multi-slot [`LloBundle`] sequence with `AsyncDmaSlot` + `MatrixMxuSlot` co-issue.
+    pub packed_bundles: Vec<LloBundle>,
+    /// Generation-exact binary VLIW bitstream (`PufferfishIsaCodec`, `ViperfishIsaCodec`,
+    /// `GhostfishIsaCodec`, `IronwoodIsaCodec`, or `Jellyfish`/`Dragonfish`).
+    pub encoded_isa_bitstream: Vec<u8>,
 }
 
 /// Swing Modulo Scheduler (`SwingModuloPipeliner`) for `TensorCore` inner loop bodies.
@@ -465,6 +510,190 @@ impl SwingModuloPipeliner {
         };
         self.pipeline_loop(&block)
     }
+
+    /// Schedules a double-buffered HBM <-> VMEM ping-pong `AsyncDmaSlot` + `MXU0..3` VLIW pipeline
+    /// for an un-elided (`--xla_tpu_disable_dead_output_elision=true`) `[M, K] x [K, N] -> [M, N]`
+    /// full-matrix contraction across `active_chips` chips (`TC0` + `TC1` where present).
+    ///
+    /// Overlaps `Tile(t + 1)` HBM -> VMEM `A`/`B` prefetch (`prefetch_sync_flag`) and `Tile(t - 1)`
+    /// VMEM -> HBM `C` writeback (`writeback_sync_flag`) with `Tile(t)` `MXU0..3` systolic accumulation
+    /// (`BF16` -> `F32` or `F8E4M3FN` / `F8E5M2` -> `F32`), and encodes native VLIW bundles via
+    /// [`encode_bundle_for_generation`].
+    ///
+    /// # Arguments
+    ///
+    /// * `m` - LHS row dimension (`>= 1`).
+    /// * `n` - RHS column dimension (`>= 1`).
+    /// * `k` - Contracting inner dimension (`>= 1`).
+    /// * `operand_dtype` - Systolic input element type (`BF16`, `F8E4M3FN`, `F8E5M2`, `F32`).
+    /// * `active_chips` - Number of physical chips partitioning the output grid (`1..=8`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LibTpuError::LloSchedulingError`] if any matrix dimension or `active_chips` is `0`.
+    #[allow(clippy::too_many_lines)]
+    pub fn schedule_unelided_full_matrix_gemm(
+        &self,
+        m: usize,
+        n: usize,
+        k: usize,
+        operand_dtype: ElementType,
+        active_chips: u8,
+    ) -> LibTpuResult<UnelidedFullMatrixPipelinePlan> {
+        if m == 0 || n == 0 || k == 0 || active_chips == 0 {
+            return Err(LibTpuError::LloSchedulingError {
+                bundle_pc: 0,
+                slot_name: "MXU0",
+                reason: format!(
+                    "Un-elided full-matrix GEMM requires positive M/N/K and active_chips (got M={m}, N={n}, K={k}, chips={active_chips})"
+                ),
+            });
+        }
+        let tile_dim: usize = if matches!(self.generation, TpuGeneration::V6e | TpuGeneration::V7x)
+        {
+            256
+        } else {
+            128
+        };
+        let m_tiles = m.div_ceil(tile_dim);
+        let n_tiles = n.div_ceil(tile_dim);
+        let output_tile_count = m_tiles.saturating_mul(n_tiles);
+        let k_tile_steps = k.div_ceil(tile_dim);
+        let tensor_cores_per_chip =
+            u8::try_from(self.generation.tensor_cores_per_chip().clamp(1, 2)).unwrap_or(1);
+        let prefetch_sync_flag: SyncFlagIndex = SyncFlagId(1);
+        let writeback_sync_flag: SyncFlagIndex = SyncFlagId(2);
+        let mxu_cap = self.generation.mxu_count_per_core().clamp(1, 4);
+        let mxu_units = [
+            LloFunctionalUnit::MatrixMxu0,
+            LloFunctionalUnit::MatrixMxu1,
+            LloFunctionalUnit::MatrixMxu2,
+            LloFunctionalUnit::MatrixMxu3,
+        ];
+
+        let mut ops = Vec::with_capacity((mxu_cap as usize) + 2);
+        // Stage A: Tile(t + 1) HBM -> VMEM ping-pong A/B prefetch DMA
+        ops.push(LloMicroOp {
+            id: 0,
+            llo_opcode: LloOpcodeProto::OpcodeNone,
+            tpu_opcode: TpuOpCode::Identity,
+            unit: LloFunctionalUnit::AsyncDma,
+            element_type: operand_dtype,
+            predicate: None,
+            negate_predicate: false,
+            defs: vec![
+                LloRegOperand::Virtual {
+                    id: 2,
+                    class: LloRegClass::Vreg,
+                },
+                LloRegOperand::PhysicalSyncFlag(prefetch_sync_flag),
+            ],
+            uses: Vec::new(),
+            imm_value: u64::from(prefetch_sync_flag.0),
+            latency_cycles: LloFunctionalUnit::AsyncDma.default_latency_cycles(self.generation),
+            memory_space: 0,
+            hlo_source_name: String::from("dma.hbm_to_vmem.prefetch_next_tile"),
+        });
+
+        // Stage B: Tile(t) MXU0..3 systolic accumulation (BF16 / FP8 -> F32 accumulator)
+        for u_idx in 0..mxu_cap {
+            let unit = mxu_units
+                .get(u_idx as usize)
+                .copied()
+                .unwrap_or(LloFunctionalUnit::MatrixMxu0);
+            ops.push(LloMicroOp {
+                id: u_idx + 1,
+                llo_opcode: LloOpcodeProto::OpcodeNone,
+                tpu_opcode: TpuOpCode::DotGeneralF32,
+                unit,
+                element_type: operand_dtype,
+                predicate: None,
+                negate_predicate: false,
+                defs: vec![LloRegOperand::Virtual {
+                    id: u_idx,
+                    class: LloRegClass::Mreg,
+                }],
+                uses: vec![
+                    LloRegOperand::Virtual {
+                        id: 0,
+                        class: LloRegClass::Vreg,
+                    },
+                    LloRegOperand::Virtual {
+                        id: 1,
+                        class: LloRegClass::Vreg,
+                    },
+                ],
+                imm_value: u64::try_from(tile_dim).unwrap_or(128),
+                latency_cycles: unit.default_latency_cycles(self.generation),
+                memory_space: 1,
+                hlo_source_name: format!("mxu.unelided_contract_{}", unit.slot_name()),
+            });
+        }
+
+        // Stage C: Tile(t - 1) VMEM -> HBM C output tile writeback DMA
+        ops.push(LloMicroOp {
+            id: mxu_cap + 1,
+            llo_opcode: LloOpcodeProto::OpcodeNone,
+            tpu_opcode: TpuOpCode::Identity,
+            unit: LloFunctionalUnit::AsyncDma,
+            element_type: ElementType::F32,
+            predicate: None,
+            negate_predicate: false,
+            defs: vec![LloRegOperand::PhysicalSyncFlag(writeback_sync_flag)],
+            uses: vec![LloRegOperand::Virtual {
+                id: 0,
+                class: LloRegClass::Mreg,
+            }],
+            imm_value: u64::from(writeback_sync_flag.0),
+            latency_cycles: LloFunctionalUnit::AsyncDma.default_latency_cycles(self.generation),
+            memory_space: 1,
+            hlo_source_name: String::from("dma.vmem_to_hbm.writeback_prev_tile"),
+        });
+
+        let loop_block = LloBasicBlock {
+            label: format!("unelided_gemm_{m}x{n}x{k}"),
+            is_loop_body: true,
+            trip_count: Some(u32::try_from(k_tile_steps).unwrap_or(1)),
+            ops,
+        };
+        let pipelined_loop = self.pipeline_loop(&loop_block)?;
+        let ir = LloIr {
+            module_name: format!("unelided_full_matrix_{m}x{n}x{k}"),
+            generation: self.generation,
+            blocks: vec![LloBasicBlock {
+                label: String::from("steady_state_kernel"),
+                is_loop_body: true,
+                trip_count: Some(u32::try_from(output_tile_count).unwrap_or(1)),
+                ops: pipelined_loop.kernel_ops.clone(),
+            }],
+            next_vreg_id: 16,
+        };
+        let packed = LloVliwBundlePacker::new(self.generation).pack_ir(&ir);
+        let mut encoded_isa_bitstream = Vec::with_capacity(packed.bundles.len() * 64);
+        for b in &packed.bundles {
+            encoded_isa_bitstream
+                .extend_from_slice(&encode_bundle_for_generation(self.generation, b));
+        }
+
+        Ok(UnelidedFullMatrixPipelinePlan {
+            generation: self.generation,
+            m,
+            n,
+            k,
+            operand_dtype,
+            tile_dim,
+            output_tile_count,
+            k_tile_steps,
+            tensor_cores_per_chip,
+            active_chips,
+            max_bar_vmas_per_chip: 2,
+            prefetch_sync_flag,
+            writeback_sync_flag,
+            pipelined_loop,
+            packed_bundles: packed.bundles,
+            encoded_isa_bitstream,
+        })
+    }
 }
 
 #[cfg(test)]
@@ -487,6 +716,46 @@ mod tests {
         assert!(
             pipeliner
                 .pipeline_multi_tile_mxu_dma_loop("invalid_zero_tiles", 0, false)
+                .is_err()
+        );
+
+        for (generation, expected_tile, expected_tcs, dtype) in [
+            (TpuGeneration::V4, 128_usize, 2_u8, ElementType::Bf16),
+            (TpuGeneration::V5e, 128_usize, 1_u8, ElementType::F8E4M3Fn),
+            (TpuGeneration::V5p, 128_usize, 2_u8, ElementType::F8E5M2),
+            (TpuGeneration::V6e, 256_usize, 1_u8, ElementType::Bf16),
+            (TpuGeneration::V7x, 256_usize, 2_u8, ElementType::F8E4M3Fn),
+        ] {
+            let gp = SwingModuloPipeliner::new(generation);
+            let plan = gp.schedule_unelided_full_matrix_gemm(16_384, 16_384, 16_384, dtype, 4)?;
+            assert_eq!(plan.tile_dim, expected_tile);
+            assert_eq!(plan.tensor_cores_per_chip, expected_tcs);
+            assert_eq!(plan.active_chips, 4);
+            assert!(plan.max_bar_vmas_per_chip <= 2);
+            assert_eq!(plan.prefetch_sync_flag, SyncFlagId(1));
+            assert_eq!(plan.writeback_sync_flag, SyncFlagId(2));
+            assert_eq!(plan.pipelined_loop.overlapped_dma_ops, 2);
+            assert_ne!(plan.packed_bundles.len(), 0);
+            assert_ne!(plan.encoded_isa_bitstream.len(), 0);
+        }
+        assert!(
+            pipeliner
+                .schedule_unelided_full_matrix_gemm(0, 2048, 2048, ElementType::Bf16, 4)
+                .is_err()
+        );
+        assert!(
+            pipeliner
+                .schedule_unelided_full_matrix_gemm(2048, 0, 2048, ElementType::Bf16, 4)
+                .is_err()
+        );
+        assert!(
+            pipeliner
+                .schedule_unelided_full_matrix_gemm(2048, 2048, 0, ElementType::Bf16, 4)
+                .is_err()
+        );
+        assert!(
+            pipeliner
+                .schedule_unelided_full_matrix_gemm(2048, 2048, 2048, ElementType::Bf16, 0)
                 .is_err()
         );
         Ok(())

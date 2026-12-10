@@ -1594,8 +1594,14 @@ impl<'a> MlirModuleParser<'a> {
                 let _ = self.cursor.consume_punct(',');
                 continue;
             }
-            // Symbol callee `@func` (in `func.call @callee(%a)`)
+            // Symbol callee `@func` (in `func.call @callee(%a)` or `stablehlo.custom_call @Target(%a)`)
             if let Some(sym) = self.cursor.consume_symbol_str() {
+                if mnemonic == "custom_call" {
+                    attributes.insert(
+                        String::from("call_target_name"),
+                        MlirAttribute::String(String::from(sym.trim_start_matches('@'))),
+                    );
+                }
                 attributes.insert(String::from("callee"), MlirAttribute::SymbolRef(vec![sym]));
                 continue;
             }

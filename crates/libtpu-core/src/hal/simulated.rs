@@ -337,8 +337,10 @@ impl SimulatedTpuHal {
             })?;
         let logical_cap = expected_cap.unwrap_or(buf.len());
         if buf.len() < logical_cap && data.len() <= logical_cap {
+            super::emulator::core_engine::remove_slab_token(buf);
             if data.len() == logical_cap {
                 *buf = data.to_vec();
+                super::emulator::core_engine::refresh_slab_token(buf);
                 let next_tail = self
                     .mmio
                     .get_csr(BAR0_CSR_HBM_DMA_RING_TAIL)
@@ -361,6 +363,7 @@ impl SimulatedTpuHal {
             });
         };
         target.copy_from_slice(data);
+        super::emulator::core_engine::refresh_slab_token(buf);
         let next_tail = self
             .mmio
             .get_csr(BAR0_CSR_HBM_DMA_RING_TAIL)
@@ -456,7 +459,9 @@ impl TpuHal for SimulatedTpuHal {
         let init_vec = if alloc_size >= 16_777_216 {
             Vec::new()
         } else {
-            vec![0_u8; alloc_size]
+            let v = vec![0_u8; alloc_size];
+            super::emulator::core_engine::refresh_slab_token(&v);
+            v
         };
         dev.allocations.insert(addr, init_vec);
         dev.allocation_sizes.insert(addr, alloc_size);
@@ -498,6 +503,7 @@ impl TpuHal for SimulatedTpuHal {
             .allocation_sizes
             .remove(&address)
             .unwrap_or(removed.len());
+        super::emulator::core_engine::recycle_large_hbm_slab(removed);
         let _ = dev.region_allocator.deallocate(address);
         dev.allocation_kinds.remove(&address);
         dev.bytes_in_use = dev.bytes_in_use.saturating_sub(removed_len);
@@ -593,7 +599,9 @@ impl TpuHal for SimulatedTpuHal {
                 .zip(dev.allocations.get_mut(&in_addr))
                 && buf.len() < cap
             {
+                super::emulator::core_engine::remove_slab_token(buf);
                 buf.resize(cap, 0_u8);
+                super::emulator::core_engine::refresh_slab_token(buf);
             }
         }
         let has_zero_copy_op = TpuCoreVmState::can_execute_program_with_borrowed_slices(program);
@@ -649,6 +657,7 @@ impl TpuHal for SimulatedTpuHal {
                         reason: format!("Output address {out_addr} not found"),
                     })?;
             let target_len = expected_len.unwrap_or(out_buf.len());
+            super::emulator::core_engine::remove_slab_token(out_buf);
             if src_bytes.len() == target_len {
                 *out_buf = src_bytes;
             } else {
@@ -662,6 +671,7 @@ impl TpuHal for SimulatedTpuHal {
                     .into_iter()
                     .for_each(|(dst, src)| super::vm::copy_bytes_parallel_fast(src, dst));
             }
+            super::emulator::core_engine::refresh_slab_token(out_buf);
         }
         self.mmio.set_csr(BAR0_CSR_TENSORCORE_PC, u64::from(vm_pc));
         self.mmio.set_csr(BAR0_CSR_TENSORCORE_RUN_CONTROL, 1);

@@ -121,6 +121,33 @@ pub fn effective_global_init_config() -> LibTpuResult<TpuInitConfig> {
     )
 }
 
+/// Overlays `env_map` and optional `sysfs_pci_dir` onto [`global_init_config`], falling back to
+/// [`global_init_config`] if `env_map` contains malformed flags.
+///
+/// # Arguments
+///
+/// * `env_map` - Key-value map of environment variables (`TPU_*`, `MEGASCALE_*`, `LIBTPU_INIT_ARGS`).
+/// * `sysfs_pci_dir` - Optional path to `/sys/bus/pci/devices` for hardware auto-discovery.
+#[must_use]
+pub fn resolved_init_config_from_env_and_sysfs(
+    env_map: &BTreeMap<String, String>,
+    sysfs_pci_dir: Option<&std::path::Path>,
+) -> TpuInitConfig {
+    effective_init_config_from_env_and_sysfs(env_map, sysfs_pci_dir)
+        .unwrap_or_else(|_| global_init_config())
+}
+
+/// Returns [`effective_global_init_config`], falling back to [`global_init_config`] if process
+/// environment variables contain malformed flags.
+#[must_use]
+pub fn resolved_global_init_config() -> TpuInitConfig {
+    let env_map: BTreeMap<String, String> = std::env::vars().collect();
+    resolved_init_config_from_env_and_sysfs(
+        &env_map,
+        Some(std::path::Path::new("/sys/bus/pci/devices")),
+    )
+}
+
 /// Applies CLI flag tokens to the process-wide [`TpuInitConfig`] (`TfTpu_Initialize`).
 ///
 /// # Arguments
@@ -1031,6 +1058,16 @@ mod tests {
             assert!(effective_init_config_from_env_map(&bad_env).is_err());
         }
         assert!(effective_global_init_config().is_ok());
+        assert_eq!(
+            resolved_global_init_config().generation,
+            global_init_config().generation
+        );
+        let mut bad_resolved_env = BTreeMap::new();
+        bad_resolved_env.insert(String::from("LIBTPU_INIT_ARGS"), String::from("---"));
+        assert_eq!(
+            resolved_init_config_from_env_and_sysfs(&bad_resolved_env, None).generation,
+            TpuGeneration::V5e
+        );
         let mut alias_env = BTreeMap::new();
         alias_env.insert(
             String::from("LIBTPU_INIT_ARGS"),

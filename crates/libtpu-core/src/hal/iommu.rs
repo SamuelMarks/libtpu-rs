@@ -419,6 +419,42 @@ const PLATFORM_MAP_HUGETLB_FLAG: libc::c_int = libc::MAP_HUGETLB;
 #[cfg(all(unix, not(target_os = "linux")))]
 const PLATFORM_MAP_HUGETLB_FLAG: libc::c_int = 0;
 
+/// Advises the Linux kernel to back the `4096`-byte page-aligned interior of `[ptr, ptr + size_bytes)`
+/// with `2 MiB` transparent hugepages (`MADV_HUGEPAGE`), allowing worker threads to fault `2 MiB` PMDs
+/// concurrently across NUMA/CCX memory channels.
+///
+/// # Arguments
+///
+/// * `ptr` - Base virtual address of a writable host mapping.
+/// * `size_bytes` - Byte length of the mapping.
+#[cfg(target_os = "linux")]
+pub(crate) fn advise_transparent_hugepages(ptr: *mut std::ffi::c_void, size_bytes: usize) {
+    if !ptr.is_null() && ptr != DMA_MAP_FAILED && size_bytes >= 2_105_344 {
+        let raw = ptr as usize;
+        let aligned = raw.saturating_add(4095) & !4095;
+        let lost = aligned.saturating_sub(raw);
+        let adj_len = size_bytes.saturating_sub(lost) & !4095;
+        // SAFETY: `[aligned, aligned + adj_len)` is a `4096`-byte page-aligned sub-span inside
+        // `[ptr, ptr + size_bytes)`, and `libc::madvise(..., MADV_HUGEPAGE)` is advisory.
+        unsafe {
+            let _ = libc::madvise(
+                aligned as *mut std::ffi::c_void,
+                adj_len,
+                libc::MADV_HUGEPAGE,
+            );
+        }
+    }
+}
+
+/// Portable no-op transparent-hugepage hint on non-Linux targets.
+///
+/// # Arguments
+///
+/// * `_ptr` - Base virtual address of a writable host mapping.
+/// * `_size_bytes` - Byte length of the mapping.
+#[cfg(not(target_os = "linux"))]
+pub(crate) const fn advise_transparent_hugepages(_ptr: *mut std::ffi::c_void, _size_bytes: usize) {}
+
 /// Invokes anonymous private `libc::mmap` with optional `MAP_HUGETLB` hint on Unix targets.
 ///
 /// # Arguments
@@ -433,7 +469,7 @@ pub(crate) fn os_mmap_anonymous(size_bytes: usize, request_hugetlb: bool) -> *mu
         0
     };
     // SAFETY: Anonymous private mmap with read/write permissions and `fd = -1`.
-    unsafe {
+    let mapped = unsafe {
         libc::mmap(
             std::ptr::null_mut(),
             size_bytes,
@@ -442,7 +478,11 @@ pub(crate) fn os_mmap_anonymous(size_bytes: usize, request_hugetlb: bool) -> *mu
             -1,
             0,
         )
+    };
+    if !request_hugetlb {
+        advise_transparent_hugepages(mapped, size_bytes);
     }
+    mapped
 }
 
 /// Allocates a 4096-byte page-aligned zeroed host DMA buffer on non-Unix targets.
@@ -595,8 +635,14 @@ impl Drop for PinnedDmaBuffer {
     }
 }
 
-/// Maximum number of recycled [`PinnedDmaBuffer`] slabs retained per capacity class in [`HugepageStagingPool`].
+/// Maximum number of recycled [`PinnedDmaBuffer`] slabs retained per `< 64 MiB` capacity class in [`HugepageStagingPool`].
 const MAX_RECYCLED_BUFFERS_PER_CLASS: usize = 16;
+
+/// Byte threshold (`64 MiB`) above which recycled [`PinnedDmaBuffer`] slabs use [`MAX_RECYCLED_LARGE_SLABS_PER_CLASS`].
+const LARGE_STAGING_SLAB_THRESHOLD_BYTES: usize = 67_108_864;
+
+/// Maximum number of `>= 64 MiB` hugepage staging slabs retained per capacity class in [`HugepageStagingPool`].
+const MAX_RECYCLED_LARGE_SLABS_PER_CLASS: usize = 4;
 
 /// Pool of host-pinned page-aligned DMA staging buffers keyed by `(DeviceId, DeviceAddress)` (`HugepageStagingPool`).
 #[derive(Debug, Default)]
@@ -636,7 +682,12 @@ impl HugepageStagingPool {
         size_bytes: usize,
     ) -> LibTpuResult<(u64, usize)> {
         let page_aligned = size_bytes.max(4096).div_ceil(4096) * 4096;
-        let reused = self.recycled.get_mut(&page_aligned).and_then(Vec::pop);
+        let huge_aligned = page_aligned.div_ceil(2_097_152) * 2_097_152;
+        let reused = self
+            .recycled
+            .get_mut(&page_aligned)
+            .and_then(Vec::pop)
+            .or_else(|| self.recycled.get_mut(&huge_aligned).and_then(Vec::pop));
         let buf = if let Some(existing) = reused {
             existing
         } else {
@@ -648,14 +699,20 @@ impl HugepageStagingPool {
     }
 
     /// Returns a previously unmapped [`PinnedDmaBuffer`] to the pool's capacity-keyed freelist
-    /// (retaining up to `16` buffers per capacity class to eliminate steady-state `mmap`/`munmap` churn).
+    /// (retaining up to `16` buffers for `< 64 MiB` classes and `4` slabs for `>= 64 MiB` classes).
     ///
     /// # Arguments
     ///
     /// * `buf` - Unmapped [`PinnedDmaBuffer`] ready for reuse.
     pub fn recycle_buffer(&mut self, buf: PinnedDmaBuffer) {
-        let list = self.recycled.entry(buf.capacity()).or_default();
-        if list.len() < MAX_RECYCLED_BUFFERS_PER_CLASS {
+        let cap = buf.capacity();
+        let max_keep = if cap >= LARGE_STAGING_SLAB_THRESHOLD_BYTES {
+            MAX_RECYCLED_LARGE_SLABS_PER_CLASS
+        } else {
+            MAX_RECYCLED_BUFFERS_PER_CLASS
+        };
+        let list = self.recycled.entry(cap).or_default();
+        if list.len() < max_keep {
             list.push(buf);
         }
     }
@@ -748,7 +805,7 @@ impl HugepageStagingPool {
             .ok_or_else(|| LibTpuError::DmaMappingNotFound {
                 host_address: alloc_base.0.saturating_add(offset_in_alloc as u64),
             })?;
-        dst.copy_from_slice(src);
+        crate::hal::vm::copy_bytes_parallel_fast(src, dst);
         Ok(base_vaddr.saturating_add(offset_in_alloc as u64))
     }
 
@@ -816,7 +873,7 @@ impl HugepageStagingPool {
                 host_address: alloc_base.0.saturating_add(offset_in_alloc as u64),
             }
         })?;
-        dst.copy_from_slice(src);
+        crate::hal::vm::copy_bytes_parallel_fast(src, dst);
         Ok(())
     }
 
@@ -1338,5 +1395,30 @@ mod tests {
             pool.recycled.get(&4096).map(Vec::len),
             Some(MAX_RECYCLED_BUFFERS_PER_CLASS)
         );
+
+        // Verify `>= 64 MiB` large slab recycling cap (`MAX_RECYCLED_LARGE_SLABS_PER_CLASS = 4`)
+        for idx in 0_u64..=(MAX_RECYCLED_LARGE_SLABS_PER_CLASS as u64) {
+            let iova =
+                DeviceAddress(0x8000_0000 + idx * (LARGE_STAGING_SLAB_THRESHOLD_BYTES as u64));
+            let reg = pool.register_buffer(DeviceId(0), iova, LARGE_STAGING_SLAB_THRESHOLD_BYTES);
+            assert!(reg.is_ok());
+        }
+        for (_dev, _addr, buf) in pool.take_all_active_buffers() {
+            pool.recycle_buffer(buf);
+        }
+        assert_eq!(
+            pool.recycled
+                .get(&LARGE_STAGING_SLAB_THRESHOLD_BYTES)
+                .map(Vec::len),
+            Some(MAX_RECYCLED_LARGE_SLABS_PER_CLASS)
+        );
+        // Verify reuse of a `2 MiB`-aligned hugepage slab on a non-`2 MiB` request
+        let huge_reused = pool.register_buffer(
+            DeviceId(0),
+            DeviceAddress(0x9000_0000),
+            LARGE_STAGING_SLAB_THRESHOLD_BYTES - 4096,
+        );
+        assert!(huge_reused.is_ok());
+        advise_transparent_hugepages(std::ptr::null_mut(), 0);
     }
 }

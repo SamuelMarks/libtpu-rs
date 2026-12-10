@@ -1241,6 +1241,13 @@ mod tests {
                         grad_f.call0().and_then(|v| v.extract()).unwrap_or_default();
                     let _ = grad_arr[0];
                 }
+                if let Ok(front_f) = sdk_mod.getattr("get_silicon_frontier_telemetry") {
+                    let front_arr: [u64; 13] = front_f
+                        .call0()
+                        .and_then(|v| v.extract())
+                        .unwrap_or_default();
+                    let _ = front_arr[0];
+                }
                 if let (Ok(build_md), Ok(dec_md)) = (
                     sdk_mod.getattr("build_megascale_error_digest_test_event"),
                     sdk_mod.getattr("decode_megascale_error_digest"),

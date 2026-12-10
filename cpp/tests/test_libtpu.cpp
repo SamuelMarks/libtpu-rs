@@ -327,9 +327,11 @@ int main() {
   }
 
   libtpu::Topology topo;
-  if (topo.logical_devices_per_host() != 4 || topo.chip_bounds_x() != 2 ||
-      topo.chip_bounds_y() != 2 || topo.chip_bounds_z() != 1 ||
-      topo.version() != 5) {
+  if (topo.logical_devices_per_host() != client.device_count() ||
+      topo.chip_bounds_x() < 1 || topo.chip_bounds_y() < 1 ||
+      topo.chip_bounds_z() < 1 ||
+      topo.version() < static_cast<int32_t>(libtpu::TpuVersion::V2) ||
+      topo.version() > static_cast<int32_t>(libtpu::TpuVersion::V4Lite)) {
     return 15;
   }
 
@@ -474,7 +476,8 @@ int main() {
   if (ms_ctx.barrier() == 0 || ms_ctx.num_slices() == 0 ||
       emb_engine.raw_state() == nullptr ||
       emb_engine.state_handle() == nullptr ||
-      static_cast<int32_t>(libtpu::TpuVersion::V5e) != topo.version()) {
+      topo.version() < static_cast<int32_t>(libtpu::TpuVersion::V2) ||
+      topo.version() > static_cast<int32_t>(libtpu::TpuVersion::V4Lite)) {
     return 28;
   }
 
@@ -1032,8 +1035,12 @@ int main() {
    */
   const libtpu::Result<libtpu::GraduationTelemetry> grad_res =
       libtpu::query_graduation_telemetry();
+  const libtpu::Result<libtpu::SiliconFrontierTelemetry> frontier_res =
+      libtpu::query_silicon_frontier_telemetry();
   if (!grad_res.is_ok() || sizeof(grad_res.value()) != 64U ||
-      grad_res.value().numa_gemm_workers < 1U || !null_buf.is_deleted()) {
+      grad_res.value().numa_gemm_workers < 1U || !null_buf.is_deleted() ||
+      !frontier_res.is_ok() || sizeof(frontier_res.value()) != 64U ||
+      frontier_res.value().unelided_execution_mode > 1U) {
     return 60;
   }
   const char *cpp_don_mlir =

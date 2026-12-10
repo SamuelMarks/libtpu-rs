@@ -385,15 +385,20 @@ fn main() -> std::io::Result<()> {
     combined_wire_bytes.extend_from_slice(&ext_only_fds.encode_to_vec());
     write_protodesc_catalog(&golden_fds, &out_dir)?;
 
+    let mut compressed_fds = Vec::new();
+    {
+        let mut writer = brotli::CompressorWriter::new(&mut compressed_fds, 4096, 9, 20);
+        std::io::Write::write_all(&mut writer, &combined_wire_bytes)?;
+    }
     std::fs::write(
-        out_dir.join("libtpu_combined_file_descriptor_set.bin"),
-        &combined_wire_bytes,
+        out_dir.join("libtpu_combined_file_descriptor_set.bin.br"),
+        &compressed_fds,
     )?;
     let prefix_hex = fmt_hex_u64(u64::try_from(golden_prefix_len).unwrap_or(0));
     std::fs::write(
         out_dir.join("generated_fds_prefix_len.rs"),
         format!(
-            "/// Byte length of the base 738-file `protodesc_cold` prefix inside [`EMBEDDED_COMBINED_FILE_DESCRIPTOR_SET_BYTES`].\npub const EMBEDDED_GOLDEN_FDS_PREFIX_LEN: usize = {prefix_hex};\n"
+            "/// Byte length of the base 738-file `protodesc_cold` prefix inside [`embedded_combined_file_descriptor_set_bytes`].\npub const EMBEDDED_GOLDEN_FDS_PREFIX_LEN: usize = {prefix_hex};\n"
         ),
     )?;
     generate_interned_csr_catalog(&manifest_dir, &out_dir)?;

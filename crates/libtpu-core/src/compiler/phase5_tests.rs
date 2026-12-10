@@ -2201,6 +2201,14 @@ fn test_end_to_end_xla_tpu_middle_end_pipeline() -> LibTpuResult<()> {
         0
     );
     assert!(artifacts.cost_report.estimated_time_ns > 0.0);
+
+    // Non-power-of-two (`3`) and `> 256` (`512`) partition counts skip Megatron TP block fusion cleanly
+    let mut empty_m = HloModuleProto::default();
+    let art_3 = XlaTpuMiddleEndPipeline::for_generation(TpuGeneration::V5e, 3).run(&mut empty_m)?;
+    assert_eq!(art_3.megatron_tp_report.fused_swiglu_projections, 0);
+    let art_512 =
+        XlaTpuMiddleEndPipeline::for_generation(TpuGeneration::V5e, 512).run(&mut empty_m)?;
+    assert_eq!(art_512.megatron_tp_report.fused_swiglu_projections, 0);
     Ok(())
 }
 

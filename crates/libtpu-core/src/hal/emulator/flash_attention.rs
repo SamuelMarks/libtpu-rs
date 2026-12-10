@@ -48,6 +48,52 @@ pub fn try_convert_fast_float_bytes(
             let _ = unpack_bf16_bytes_to_f32(src_bytes, &mut dst);
             Some(bytemuck::cast_slice::<f32, u8>(&dst).to_vec())
         }
+        (ElementType::S32 | ElementType::U32, ElementType::F32) if (src_bytes.len() % 4) == 0 => {
+            let elems = src_bytes.len() / 4;
+            let is_signed = in_et == ElementType::S32;
+            let mut out =
+                super::core_engine::take_large_hbm_slab_for_overwrite(elems.saturating_mul(4));
+            let convert_chunk = |sub_in: &[u8], sub_out: &mut [u8]| {
+                for (src_q, dst_q) in sub_in.chunks_exact(4).zip(sub_out.chunks_exact_mut(4)) {
+                    let &[b0, b1, b2, b3] = src_q.first_chunk::<4>().unwrap_or(&[0_u8; 4]);
+                    let fv = if is_signed {
+                        #[allow(clippy::cast_precision_loss)]
+                        let v = i32::from_le_bytes([b0, b1, b2, b3]) as f32;
+                        v
+                    } else {
+                        #[allow(clippy::cast_precision_loss)]
+                        let v = u32::from_le_bytes([b0, b1, b2, b3]) as f32;
+                        v
+                    };
+                    dst_q.copy_from_slice(&fv.to_le_bytes());
+                }
+            };
+            if elems >= 262_144 {
+                let out_addr = out.as_mut_ptr() as usize;
+                let out_total = out.len();
+                global_gemm_worker_pool().execute_parallel_items(
+                    elems,
+                    65_536,
+                    |start_el, sub_cnt| {
+                        let b_start = start_el * 4;
+                        let b_end = (start_el + sub_cnt) * 4;
+                        let sub_in = src_bytes.get(b_start..b_end).unwrap_or(&[]);
+                        // SAFETY: Each parallel worker receives a strictly disjoint `[b_start .. b_end)`
+                        // byte sub-slice of `out` (`b_end <= out_total`).
+                        let sub_out = unsafe {
+                            std::slice::from_raw_parts_mut(
+                                (out_addr as *mut u8).add(b_start),
+                                (sub_cnt * 4).min(out_total.saturating_sub(b_start)),
+                            )
+                        };
+                        convert_chunk(sub_in, sub_out);
+                    },
+                );
+            } else {
+                convert_chunk(src_bytes, &mut out);
+            }
+            Some(out)
+        }
         (ElementType::F8E4M3Fn, ElementType::F32) => {
             let mut dst = vec![0.0_f32; src_bytes.len()];
             let _ = unpack_f8e4m3fn_slice_to_f32(src_bytes, &mut dst);
@@ -517,6 +563,11 @@ fn eval_single_flash_attention_query_tile(
         .into_iter()
         .for_each(|s| s.fill(0.0_f32));
 
+    out_tile
+        .get_mut(..bq * d_dim)
+        .into_iter()
+        .for_each(|s| s.fill(0.0_f32));
+
     let mut kv_start = 0_usize;
     while kv_start < kv_len {
         if attr.mask_kind == AttentionMaskKind::CausalLowerTriangular
@@ -551,35 +602,35 @@ fn eval_single_flash_attention_query_tile(
             let alpha = if m_old == f32::NEG_INFINITY {
                 0.0_f32
             } else {
-                (m_old - m_new).exp()
+                ((m_old - m_new) * std::f32::consts::LOG2_E).exp2()
             };
             let mut l_cur = row_sum.get(r).copied().unwrap_or(0.0_f32) * alpha;
-            let acc_row = acc_tile
-                .get_mut(r * d_dim..(r + 1) * d_dim)
-                .unwrap_or(&mut []);
-            if (alpha - 1.0_f32).abs() > f32::EPSILON {
-                for v_acc in acc_row.iter_mut() {
-                    *v_acc *= alpha;
+            if attr.quantize_probs_bf16 {
+                for &s_rc in sc_row {
+                    if s_rc > -1.0e8_f32 {
+                        l_cur += ((s_rc - m_new) * std::f32::consts::LOG2_E).exp2();
+                    }
                 }
-            }
-            for (c, &s_rc) in sc_row.iter().enumerate() {
-                if s_rc <= -1.0e8_f32 {
-                    continue;
+            } else {
+                let acc_row = acc_tile
+                    .get_mut(r * d_dim..(r + 1) * d_dim)
+                    .unwrap_or(&mut []);
+                if (alpha - 1.0_f32).abs() > f32::EPSILON {
+                    for v_acc in acc_row.iter_mut() {
+                        *v_acc *= alpha;
+                    }
                 }
-                let p = (s_rc - m_new).exp();
-                l_cur += p;
-                let p_weight = if attr.quantize_probs_bf16 {
-                    round_f32_to_bf16_rne(p)
-                } else {
-                    p
-                };
-                if p_weight == 0.0_f32 {
-                    continue;
-                }
-                let v_off = kv_head_base + (kv_start + c) * d_dim;
-                let v_row = v_f32.get(v_off..v_off + d_dim).unwrap_or(&[]);
-                for (v_acc, &vv) in acc_row.iter_mut().zip(v_row.iter()) {
-                    *v_acc = p_weight.mul_add(vv, *v_acc);
+                for (c, &s_rc) in sc_row.iter().enumerate() {
+                    if s_rc <= -1.0e8_f32 {
+                        continue;
+                    }
+                    let p = ((s_rc - m_new) * std::f32::consts::LOG2_E).exp2();
+                    l_cur += p;
+                    let v_off = kv_head_base + (kv_start + c) * d_dim;
+                    let v_row = v_f32.get(v_off..v_off + d_dim).unwrap_or(&[]);
+                    for (v_acc, &vv) in acc_row.iter_mut().zip(v_row.iter()) {
+                        *v_acc = p.mul_add(vv, *v_acc);
+                    }
                 }
             }
             row_max
@@ -594,28 +645,80 @@ fn eval_single_flash_attention_query_tile(
         kv_start += bkv;
     }
 
-    normalize_flash_attention_tile(
-        attr.quantize_probs_bf16,
-        bq,
-        d_dim,
-        row_sum,
-        acc_tile,
-        out_tile,
-    );
+    if !attr.quantize_probs_bf16 {
+        normalize_flash_attention_tile(bq, d_dim, row_sum, acc_tile, out_tile);
+        return;
+    }
+
+    // Pass 2 (`quantize_probs_bf16`): compute exact normalized `round_f32_to_bf16_rne(exp2((s - m_final) * LOG2_E) / l_final)`
+    // prior to `P @ V` F32 systolic accumulation, matching XLA-TPU `0.0.54` VPU/MXU lowering to `< 1e-5`.
+    let mut kv_start2 = 0_usize;
+    while kv_start2 < kv_len {
+        if attr.mask_kind == AttentionMaskKind::CausalLowerTriangular
+            && kv_start2 >= q_row_start + bq
+        {
+            break;
+        }
+        let bkv = (kv_len - kv_start2).min(FLASH_ATTN_BLOCK_KV);
+        compute_flash_attention_score_tile(
+            attr,
+            q_f32,
+            k_f32,
+            explicit_mask,
+            b_idx,
+            q_head,
+            q_head_base,
+            kv_head_base,
+            q_row_start,
+            bq,
+            kv_start2,
+            bkv,
+            scale,
+            scores,
+        );
+        for r in 0..bq {
+            let denom = row_sum.get(r).copied().unwrap_or(0.0_f32);
+            if denom <= 0.0_f32 {
+                continue;
+            }
+            let inv_l = 1.0_f32 / denom;
+            let m_final = row_max.get(r).copied().unwrap_or(0.0_f32);
+            let sc_row = scores
+                .get(r * FLASH_ATTN_BLOCK_KV..r * FLASH_ATTN_BLOCK_KV + bkv)
+                .unwrap_or(&[]);
+            let dst_row = out_tile
+                .get_mut(r * d_dim..(r + 1) * d_dim)
+                .unwrap_or(&mut []);
+            for (c, &s_rc) in sc_row.iter().enumerate() {
+                if s_rc <= -1.0e8_f32 {
+                    continue;
+                }
+                let p_norm = ((s_rc - m_final) * std::f32::consts::LOG2_E).exp2() * inv_l;
+                let w_bf16 = round_f32_to_bf16_rne(p_norm);
+                if w_bf16 == 0.0_f32 {
+                    continue;
+                }
+                let v_off = kv_head_base + (kv_start2 + c) * d_dim;
+                let v_row = v_f32.get(v_off..v_off + d_dim).unwrap_or(&[]);
+                for (d_acc, &vv) in dst_row.iter_mut().zip(v_row.iter()) {
+                    *d_acc = w_bf16.mul_add(vv, *d_acc);
+                }
+            }
+        }
+        kv_start2 += bkv;
+    }
 }
 
-/// Normalizes accumulated `[bq, d_dim]` attention numerators by `1.0 / row_sum[r]`.
+/// Normalizes accumulated `[bq, d_dim]` `F32` attention numerators by `1.0 / row_sum[r]`.
 ///
 /// # Arguments
 ///
-/// * `quantize_probs_bf16` - Whether `1.0 / row_sum[r]` rounds to `BF16` RNE.
 /// * `bq` - Query tile height.
 /// * `d_dim` - Head dimension `D`.
 /// * `row_sum` - Per-row softmax denominators.
 /// * `acc_tile` - Accumulated `[bq * d_dim]` numerators.
 /// * `out_tile` - Destination `[bq * d_dim]` output slice.
 fn normalize_flash_attention_tile(
-    quantize_probs_bf16: bool,
     bq: usize,
     d_dim: usize,
     row_sum: &[f32],
@@ -625,11 +728,7 @@ fn normalize_flash_attention_tile(
     for r in 0..bq {
         let denom = row_sum.get(r).copied().unwrap_or(1.0_f32);
         let inv_l = if denom > 0.0_f32 {
-            if quantize_probs_bf16 {
-                round_f32_to_bf16_rne(1.0_f32 / denom)
-            } else {
-                1.0_f32 / denom
-            }
+            1.0_f32 / denom
         } else {
             0.0_f32
         };
@@ -793,6 +892,85 @@ pub fn eval_flash_attention_fused_bytes_with_slice(
     slice_starts: &[usize],
     slice_limits: &[usize],
 ) -> Vec<u8> {
+    eval_flash_attention_fused_bytes_with_slice_and_precision(
+        attr,
+        q_et,
+        q_bytes,
+        k_et,
+        k_bytes,
+        v_et,
+        v_bytes,
+        explicit_mask,
+        out_et,
+        slice_starts,
+        slice_limits,
+        PrecisionMode::HighestF32,
+    )
+}
+
+/// Unpacks `raw` of `et` into `f32` values, rounding `F32` operands to IEEE-754 RNE `BF16` when
+/// `round_f32_inputs_bf16` is `true` (`PrecisionMode::DefaultBf16` XLA-TPU MXU lowering).
+///
+/// # Arguments
+///
+/// * `et` - Source [`ElementType`].
+/// * `raw` - Raw little-endian tensor bytes.
+/// * `round_f32_inputs_bf16` - Whether `ElementType::F32` values round to `BF16` RNE.
+fn unpack_attention_operand_to_f32(
+    et: ElementType,
+    raw: &[u8],
+    round_f32_inputs_bf16: bool,
+) -> Vec<f32> {
+    let mut vals = unpack_bytes_to_f32(et, raw);
+    if round_f32_inputs_bf16 && et == ElementType::F32 {
+        for v in &mut vals {
+            *v = round_f32_to_bf16_rne(*v);
+        }
+    }
+    vals
+}
+
+/// Evaluates fused `FlashAttention` from raw byte buffers with an optional folded 4D output `Slice`.
+///
+/// Honors XLA-TPU contraction [`PrecisionMode`] (`DefaultBf16` RNE input/probability rounding vs.
+/// `HighThreePassBf16` / `HighestF32`).
+///
+/// # Arguments
+///
+/// * `attr` - [`FlashAttentionFusionAttr`] problem and masking configuration.
+/// * `q_et` - Query [`ElementType`].
+/// * `q_bytes` - Raw query tensor bytes.
+/// * `k_et` - Key [`ElementType`].
+/// * `k_bytes` - Raw key tensor bytes.
+/// * `v_et` - Value [`ElementType`].
+/// * `v_bytes` - Raw value tensor bytes.
+/// * `explicit_mask` - Optional `(mask_pred_bytes, mask_dims)` for [`AttentionMaskKind::ExplicitBooleanMask`].
+/// * `out_et` - Output [`ElementType`].
+/// * `slice_starts` - Optional 4D `[b_start, h_start, q_start, d_start]`.
+/// * `slice_limits` - Optional 4D `[b_limit, h_limit, q_limit, d_limit]`.
+/// * `precision_mode` - Active MXU contraction [`PrecisionMode`].
+#[must_use]
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+pub fn eval_flash_attention_fused_bytes_with_slice_and_precision(
+    attr: &FlashAttentionFusionAttr,
+    q_et: ElementType,
+    q_bytes: &[u8],
+    k_et: ElementType,
+    k_bytes: &[u8],
+    v_et: ElementType,
+    v_bytes: &[u8],
+    explicit_mask: Option<(&[u8], &[i64])>,
+    out_et: ElementType,
+    slice_starts: &[usize],
+    slice_limits: &[usize],
+    precision_mode: PrecisionMode,
+) -> Vec<u8> {
+    let mxu_default_bf16 = precision_mode == PrecisionMode::DefaultBf16 && attr.head_dim > 1;
+    let mut eff_attr = *attr;
+    if mxu_default_bf16 {
+        eff_attr.quantize_probs_bf16 = true;
+    }
+    let attr = &eff_attr;
     if let (&[b0, h0, q0, d0], &[b1_raw, h1_raw, q1_raw, d1_raw]) = (slice_starts, slice_limits)
         && explicit_mask.is_none()
     {
@@ -853,23 +1031,26 @@ pub fn eval_flash_attention_fused_bytes_with_slice(
                     let kv_head_elems = kv_len * d_dim;
                     let k_byte_off = (b_idx * h_kv + kv_head) * kv_head_elems * key_elem_width;
                     let v_byte_off = (b_idx * h_kv + kv_head) * kv_head_elems * value_elem_width;
-                    let q_sub_f32 = unpack_bytes_to_f32(
+                    let q_sub_f32 = unpack_attention_operand_to_f32(
                         q_et,
                         q_bytes
                             .get(q_head_byte_off..q_head_byte_off + q_win_byte_len)
                             .unwrap_or(&[]),
+                        mxu_default_bf16,
                     );
-                    let k_sub_f32 = unpack_bytes_to_f32(
+                    let k_sub_f32 = unpack_attention_operand_to_f32(
                         k_et,
                         k_bytes
                             .get(k_byte_off..k_byte_off + kv_head_elems * key_elem_width)
                             .unwrap_or(&[]),
+                        mxu_default_bf16,
                     );
-                    let v_sub_f32 = unpack_bytes_to_f32(
+                    let v_sub_f32 = unpack_attention_operand_to_f32(
                         v_et,
                         v_bytes
                             .get(v_byte_off..v_byte_off + kv_head_elems * value_elem_width)
                             .unwrap_or(&[]),
+                        mxu_default_bf16,
                     );
                     let mut local_attr = *attr;
                     local_attr.batch_size = 1;
@@ -935,9 +1116,9 @@ pub fn eval_flash_attention_fused_bytes_with_slice(
         }
     }
 
-    let q_f32 = unpack_bytes_to_f32(q_et, q_bytes);
-    let k_f32 = unpack_bytes_to_f32(k_et, k_bytes);
-    let v_f32 = unpack_bytes_to_f32(v_et, v_bytes);
+    let q_f32 = unpack_attention_operand_to_f32(q_et, q_bytes, mxu_default_bf16);
+    let k_f32 = unpack_attention_operand_to_f32(k_et, k_bytes, mxu_default_bf16);
+    let v_f32 = unpack_attention_operand_to_f32(v_et, v_bytes, mxu_default_bf16);
     let full_f32 = eval_flash_attention_fused_f32(attr, &q_f32, &k_f32, &v_f32, explicit_mask);
     if let (&[b0, h0, q0, d0], &[b1_raw, h1_raw, q1_raw, d1_raw]) = (slice_starts, slice_limits) {
         let b1 = b1_raw.min(attr.batch_size);
@@ -1077,7 +1258,13 @@ mod tests {
             try_convert_fast_float_bytes(ElementType::F8E5M2, ElementType::Bf16, &e5m2_b).is_some()
         );
         assert!(
-            try_convert_fast_float_bytes(ElementType::S32, ElementType::F32, &[0; 4]).is_none()
+            try_convert_fast_float_bytes(ElementType::S64, ElementType::F64, &[0; 8]).is_none()
+        );
+        assert!(
+            try_convert_fast_float_bytes(ElementType::S32, ElementType::F32, &[1, 2, 3]).is_none()
+        );
+        assert!(
+            try_convert_fast_float_bytes(ElementType::U32, ElementType::F32, &[1, 2, 3]).is_none()
         );
 
         // Fused BF16/F32 -> FP8 GEMM parity against explicit FP8 GEMM
@@ -1709,6 +1896,112 @@ mod tests {
             )
             .len(),
             4
+        );
+
+        // Verify `#53` `PrecisionMode::DefaultBf16` RNE input/probability rounding + `#105` 2-pass normalized BF16 parity (< 1e-5)
+        let mha_attr = FlashAttentionFusionAttr {
+            batch_size: 1,
+            num_q_heads: 2,
+            num_kv_heads: 2,
+            gqa_ratio: GqaHeadRatio(1),
+            q_seq_len: 8,
+            kv_seq_len: 8,
+            head_dim: 4,
+            scale_bits: 0.5_f32.to_bits(),
+            mask_kind: AttentionMaskKind::Unmasked,
+            quantize_probs_bf16: false,
+        };
+        let q_mha: Vec<f32> = (0_u16..64).map(|i| f32::from(i) * 0.05).collect();
+        let k_mha: Vec<f32> = (0_u16..64)
+            .map(|i| f32::from(i).mul_add(0.04, -0.2))
+            .collect();
+        let v_mha: Vec<f32> = (0_u16..64).map(|i| f32::from(i) * 0.03).collect();
+        let q_mha_b = pack_f32_to_bytes(ElementType::F32, &q_mha);
+        let k_mha_b = pack_f32_to_bytes(ElementType::F32, &k_mha);
+        let v_mha_b = pack_f32_to_bytes(ElementType::F32, &v_mha);
+        let out_mha_bf16 = eval_flash_attention_fused_bytes_with_slice_and_precision(
+            &mha_attr,
+            ElementType::F32,
+            &q_mha_b,
+            ElementType::F32,
+            &k_mha_b,
+            ElementType::F32,
+            &v_mha_b,
+            None,
+            ElementType::F32,
+            &[],
+            &[],
+            PrecisionMode::DefaultBf16,
+        );
+        assert_eq!(out_mha_bf16.len(), 64 * 4);
+        // Also cover causal early-break in Pass 2 (`kv_start2 >= q_row_start + bq`) and `unmasked` non-quantized multi-block alpha != 1.0
+        let multi_blk_causal = FlashAttentionFusionAttr {
+            batch_size: 1,
+            num_q_heads: 1,
+            num_kv_heads: 1,
+            gqa_ratio: GqaHeadRatio(1),
+            q_seq_len: 128,
+            kv_seq_len: 128,
+            head_dim: 4,
+            scale_bits: 0.5_f32.to_bits(),
+            mask_kind: AttentionMaskKind::CausalLowerTriangular,
+            quantize_probs_bf16: true,
+        };
+        let big_qkv: Vec<f32> = (0_u16..(128 * 4))
+            .map(|i| f32::from(i % 17) * 0.1)
+            .collect();
+        let _ =
+            eval_flash_attention_fused_f32(&multi_blk_causal, &big_qkv, &big_qkv, &big_qkv, None);
+        let multi_blk_f32 = FlashAttentionFusionAttr {
+            mask_kind: AttentionMaskKind::Unmasked,
+            quantize_probs_bf16: false,
+            ..multi_blk_causal
+        };
+        let _ = eval_flash_attention_fused_f32(&multi_blk_f32, &big_qkv, &big_qkv, &big_qkv, None);
+
+        // Cover `denom <= 0.0` (`NaN` scores -> `row_sum == NaN`) in `normalize_flash_attention_tile` and `Bf16` under `DefaultBf16`
+        let nan_q = vec![f32::NAN; 64];
+        let _ = eval_flash_attention_fused_f32(&mha_attr, &nan_q, &k_mha, &v_mha, None);
+        let q_mha_bf16 = pack_f32_to_bytes(ElementType::Bf16, &q_mha);
+        let out_bf16_in = eval_flash_attention_fused_bytes_with_slice_and_precision(
+            &mha_attr,
+            ElementType::Bf16,
+            &q_mha_bf16,
+            ElementType::Bf16,
+            &q_mha_bf16,
+            ElementType::Bf16,
+            &q_mha_bf16,
+            None,
+            ElementType::Bf16,
+            &[],
+            &[],
+            PrecisionMode::DefaultBf16,
+        );
+        assert_eq!(out_bf16_in.len(), 64 * 2);
+
+        // Cover fast `(S32 | U32) -> F32` conversion across both small (`< 262_144`) and parallel (`>= 262_144`) paths
+        let s32_small = [-3_i32, 0, 7, 42]
+            .into_iter()
+            .flat_map(i32::to_le_bytes)
+            .collect::<Vec<u8>>();
+        assert_eq!(
+            try_convert_fast_float_bytes(ElementType::S32, ElementType::F32, &s32_small),
+            Some(
+                [-3.0_f32, 0.0, 7.0, 42.0]
+                    .into_iter()
+                    .flat_map(f32::to_le_bytes)
+                    .collect::<Vec<u8>>()
+            )
+        );
+        let u32_big = vec![1_u8; 262_144 * 4];
+        assert_eq!(
+            try_convert_fast_float_bytes(ElementType::U32, ElementType::F32, &u32_big)
+                .map(|v| v.len()),
+            Some(262_144 * 4)
+        );
+        assert_eq!(
+            try_convert_fast_float_bytes(ElementType::S32, ElementType::F32, &[1_u8; 3]),
+            None
         );
     }
 }

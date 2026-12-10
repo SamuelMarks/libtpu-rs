@@ -910,6 +910,53 @@ impl LibTpuReleaseVersion {
     }
 }
 
+/// Monotonic hardware Inter-Chip Interconnect (`ICI`) collective ring execution epoch (`IciRingEpochId`).
+#[repr(transparent)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Display, From, Into, Add, Sub,
+)]
+#[display("ici_epoch_{_0}")]
+pub struct IciRingEpochId(pub u64);
+
+impl IciRingEpochId {
+    /// Checked increment returning the next sequential [`IciRingEpochId`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LibTpuError::NumericOverflow`] if `self.0 == u64::MAX`.
+    pub const fn checked_next(self) -> LibTpuResult<Self> {
+        match self.0.checked_add(1) {
+            Some(next) => Ok(Self(next)),
+            None => Err(LibTpuError::NumericOverflow {
+                context: "IciRingEpochId",
+            }),
+        }
+    }
+}
+
+/// Strongly-typed remote hardware `SyncFlag` increment target on an ICI peer chip (`RemoteSyncFlagTarget`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Display)]
+#[display("chip_{peer_chip}:sflag_{flag}")]
+pub struct RemoteSyncFlagTarget {
+    /// Target remote peer [`ChipId`] on the ICI torus ring.
+    pub peer_chip: ChipId,
+    /// Target architectural [`SyncFlagIndex`] incremented upon remote DMA arrival.
+    pub flag: SyncFlagIndex,
+}
+
+impl RemoteSyncFlagTarget {
+    /// Creates a new [`RemoteSyncFlagTarget`] addressing `flag` on `peer_chip`.
+    ///
+    /// # Arguments
+    ///
+    /// * `peer_chip` - Target remote peer [`ChipId`].
+    /// * `flag` - Target architectural [`SyncFlagIndex`].
+    #[must_use]
+    pub const fn new(peer_chip: ChipId, flag: SyncFlagIndex) -> Self {
+        Self { peer_chip, flag }
+    }
+}
+
 #[cfg(test)]
 #[allow(clippy::cognitive_complexity, clippy::too_many_lines)]
 #[cfg_attr(coverage_nightly, coverage(off))]
@@ -1354,5 +1401,19 @@ mod tests {
                 .is_err()
         );
         assert_eq!(epoch.to_string(), "epoch_9");
+
+        let ici_ep = IciRingEpochId::from(41_u64);
+        assert_eq!(ici_ep.checked_next(), Ok(IciRingEpochId(42)));
+        assert!(IciRingEpochId(u64::MAX).checked_next().is_err());
+        assert_eq!(u64::from(ici_ep), 41);
+        assert_eq!(IciRingEpochId(5) + IciRingEpochId(2), IciRingEpochId(7));
+        assert_eq!(IciRingEpochId(5) - IciRingEpochId(2), IciRingEpochId(3));
+        assert_eq!(ici_ep.to_string(), "ici_epoch_41");
+
+        let r_target = RemoteSyncFlagTarget::new(ChipId(2), SyncFlagId(7));
+        assert_eq!(r_target.peer_chip, ChipId(2));
+        assert_eq!(r_target.flag, SyncFlagId(7));
+        assert_eq!(r_target.to_string(), "chip_2:sflag_7");
+        assert_ne!(format!("{r_target:?}"), "");
     }
 }

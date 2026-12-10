@@ -275,3 +275,78 @@ class GraduationTelemetry:
 def get_graduation_telemetry() -> GraduationTelemetry:
     """Queries an atomic `GraduationTelemetry` snapshot from `SharedTpuRuntimeState`."""
     ...
+
+class SiliconFrontierTelemetry:
+    """Atomic post-FLR microcode, hugepage H2D, ICI ring, SparseCore DMA, and FLOPs snapshot.
+
+    Attributes:
+        microcode_handshake_state: Post-FLR microcode state (`0=Cold`, `1=Skip`, `2=Uploaded`).
+        active_hib_firmware_slot: Active HIB firmware slot ordinal (`0` or `1`).
+        unelided_execution_mode: Dead-output elision mode (`0=Optimized`, `1=UnelidedFullSilicon`).
+        active_sparsecore_subcore_mask: Active `SparseCore` subcore bitmask (`0x0F=SC0..SC3`).
+        hugepage_active_slabs: Resident hugepage H2D staging slab count.
+        ici_active_ring_channels: Active bidirectional hardware ICI ring channels.
+        hugepage_h2d_staging_hits: Cumulative hugepage H2D staging slab hit count.
+        hugepage_h2d_staged_bytes: Cumulative hugepage H2D staged byte count.
+        hardware_ici_ring_collectives: Cumulative hardware HBM-to-HBM ICI ring collective launches.
+        sparsecore_coo_dma_batches: Cumulative `SC0..SC3` un-elided COO/CSR DMA batches executed.
+        megatron_tp_fusions: Cumulative `MegatronTpBlockFusionPass` fused subgraphs.
+        unelided_silicon_flops_retired: Cumulative un-elided silicon FLOPs retired.
+        elided_algebraic_flops_retired: Cumulative algebraically-elided FLOPs retired.
+    """
+
+    microcode_handshake_state: int
+    active_hib_firmware_slot: int
+    unelided_execution_mode: int
+    active_sparsecore_subcore_mask: int
+    hugepage_active_slabs: int
+    ici_active_ring_channels: int
+    hugepage_h2d_staging_hits: int
+    hugepage_h2d_staged_bytes: int
+    hardware_ici_ring_collectives: int
+    sparsecore_coo_dma_batches: int
+    megatron_tp_fusions: int
+    unelided_silicon_flops_retired: int
+    elided_algebraic_flops_retired: int
+    def __init__(
+        self,
+        microcode_handshake_state: int,
+        active_hib_firmware_slot: int,
+        unelided_execution_mode: int,
+        active_sparsecore_subcore_mask: int,
+        hugepage_active_slabs: int,
+        ici_active_ring_channels: int,
+        hugepage_h2d_staging_hits: int,
+        hugepage_h2d_staged_bytes: int,
+        hardware_ici_ring_collectives: int,
+        sparsecore_coo_dma_batches: int,
+        megatron_tp_fusions: int,
+        unelided_silicon_flops_retired: int,
+        elided_algebraic_flops_retired: int,
+    ) -> None:
+        """Initializes a `SiliconFrontierTelemetry` snapshot.
+
+        Args:
+            microcode_handshake_state: Post-FLR microcode handshake state ordinal.
+            active_hib_firmware_slot: Active HIB firmware slot ordinal (`0` or `1`).
+            unelided_execution_mode: Dead-output elision mode (`0` or `1`).
+            active_sparsecore_subcore_mask: Active `SparseCore` subcore bitmask.
+            hugepage_active_slabs: Resident hugepage H2D staging slab count.
+            ici_active_ring_channels: Active bidirectional hardware ICI ring channels.
+            hugepage_h2d_staging_hits: Cumulative hugepage H2D staging slab hit count.
+            hugepage_h2d_staged_bytes: Cumulative hugepage H2D staged byte count.
+            hardware_ici_ring_collectives: Cumulative hardware ICI ring collective dispatches.
+            sparsecore_coo_dma_batches: Cumulative `SC0..SC3` COO/CSR DMA batches executed.
+            megatron_tp_fusions: Cumulative `MegatronTpBlockFusionPass` fused subgraphs.
+            unelided_silicon_flops_retired: Cumulative un-elided silicon FLOPs retired.
+            elided_algebraic_flops_retired: Cumulative algebraically-elided FLOPs retired.
+        """
+        ...
+
+    def unelided_flops_share_pct(self) -> float:
+        """Computes the percentage (`0.0..=100.0`) of total FLOPs executed un-elided on silicon."""
+        ...
+
+def get_silicon_frontier_telemetry() -> SiliconFrontierTelemetry:
+    """Queries an atomic `SiliconFrontierTelemetry` snapshot from `SharedTpuRuntimeState`."""
+    ...

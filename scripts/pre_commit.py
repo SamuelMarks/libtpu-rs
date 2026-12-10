@@ -2144,6 +2144,97 @@ def hook_proto_sync(repo_root: Path, check_only: bool = False) -> int:
     return 0
 
 
+SANCTIONED_DYNAMIC_SYMBOL_PREFIXES: tuple[str, ...] = (
+    "GetPjrtApi",
+    "PJRT_",
+    "pjrt_",
+    "GetLibtpuSdkApi",
+    "LibtpuSdk_",
+    "PyInit_",
+    "TpuDriver_",
+    "libtpu_rs_",
+    "libtpu_",
+    "TfTpu",
+    "TF_",
+    "TFNPD_",
+    "Tpu",
+    "PLUGIN_",
+    "ConfigureDistributedTpuOp",
+    "DisconnectDistributedTpuChipsOp",
+    "InitializeCreateMeshGlobalState",
+    "InitializeHostForDistributedTpuOp",
+    "SetGlobalTPUArrayOp",
+    "ShutdownDistributedTpuOp",
+    "SparseCore_",
+    "WaitForDistributedTpuOp",
+)
+
+
+def is_sanctioned_exported_symbol(raw_symbol: str) -> bool:
+    """Checks whether `raw_symbol` belongs to the sanctioned `libtpu` C11 dynamic export surface.
+
+    Args:
+        raw_symbol: Raw symbol token from `nm` (with optional Mach-O leading `'_'` or ELF `@VER`).
+
+    Returns:
+        `True` if `raw_symbol` is an approved C ABI or linker-bookkeeping symbol, `False` otherwise.
+    """
+    sym = raw_symbol.split("@", 1)[0]
+    if sym in ("_edata", "_end", "__bss_start", "_fini", "_init", "edata", "end", "bss_start"):
+        return True
+    if sym.startswith("_") and not sym.startswith(("__ZN", "_ZN", "__R", "_R")):
+        sym = sym[1:]
+    return sym.startswith(SANCTIONED_DYNAMIC_SYMBOL_PREFIXES)
+
+
+def verify_dynamic_symbol_exports(
+    cdylib_path: Path,
+    nm_output_override: str | None = None,
+) -> list[str]:
+    """Audits exported global symbols in `cdylib_path` against `SANCTIONED_DYNAMIC_SYMBOL_PREFIXES`.
+
+    Args:
+        cdylib_path: Path to the compiled `libtpu.so` / `libtpu.dylib` / `tpu.dll` binary.
+        nm_output_override: Optional pre-captured `nm` text output for deterministic unit tests.
+
+    Returns:
+        List of unsanctioned leaked symbol violation strings (empty when 100% clean).
+    """
+    if nm_output_override is not None:
+        raw_out = nm_output_override
+    else:
+        if sys.platform == "win32":
+            return []
+        nm_bin = shutil.which("nm")
+        if nm_bin is None:
+            return []
+        nm_flags = ["-gU"] if sys.platform == "darwin" else ["-D", "--defined-only"]
+        proc = subprocess.run(
+            [nm_bin, *nm_flags, str(cdylib_path)],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if proc.returncode != 0:
+            return []
+        raw_out = proc.stdout
+
+    unsanctioned: list[str] = []
+    for raw_line in raw_out.splitlines():
+        parts = raw_line.strip().split()
+        if len(parts) >= 2 and parts[-2] in ("T", "D", "R", "S", "B"):
+            sym_name = parts[-1]
+            if not is_sanctioned_exported_symbol(sym_name):
+                unsanctioned.append(sym_name)
+    if unsanctioned:
+        sample = ", ".join(unsanctioned[:8])
+        return [
+            f"Unsanctioned global symbols exported by {cdylib_path.name} "
+            f"({len(unsanctioned)} leaked, e.g. {sample})"
+        ]
+    return []
+
+
 def verify_binary_vtable_abi(cdylib_path: Path) -> list[str]:
     """Loads `cdylib_path` via `ctypes.CDLL` and verifies `libtpu.so` binary ABI invariants.
 
@@ -2259,7 +2350,7 @@ def hook_abi(
         print("ABI Error: Compiled libtpu cdylib not found", file=sys.stderr)
         return 1
 
-    bin_errors = verify_binary_vtable_abi(cdylib_path)
+    bin_errors = verify_binary_vtable_abi(cdylib_path) + verify_dynamic_symbol_exports(cdylib_path)
     if bin_errors:
         for err_msg in bin_errors:
             print(f"ABI Error: {err_msg}", file=sys.stderr)

@@ -619,6 +619,368 @@ impl SequencerGraduationPolicy {
     }
 }
 
+/// Maximum number of BAR0/HIB management-controller firmware staging slots (`0..8`).
+pub const MAX_HIB_FIRMWARE_SLOTS: u8 = 8;
+
+/// Minimum valid `PCIe` completion timeout threshold in microseconds (`10 µs`).
+pub const MIN_PCIE_COMPLETION_TIMEOUT_US: u32 = 10;
+
+/// Maximum valid `PCIe` completion timeout threshold in microseconds (`5,000,000 µs` = `5 s`).
+pub const MAX_PCIE_COMPLETION_TIMEOUT_US: u32 = 5_000_000;
+
+/// Maximum parallel host-to-device (`H2D`) hugepage staging worker channels (`64`).
+pub const MAX_H2D_CHANNEL_COUNT: u16 = 64;
+
+/// Maximum hardware `SparseCore` COO/CSR DMA descriptor queues per chip (`8`).
+pub const MAX_SPARSECORE_DMA_QUEUES: u8 = 8;
+
+/// Minimum power-of-two hardware COO/CSR key-deduplication hash bucket count (`16`).
+pub const MIN_COO_DEDUP_BUCKETS: u32 = 16;
+
+/// Strongly-typed BAR0/HIB firmware upload slot identifier (`HibFirmwareSlotId`, `0..8`).
+#[repr(transparent)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Display, From, Into)]
+#[display("fw_slot_{_0}")]
+pub struct HibFirmwareSlotId(pub u8);
+
+impl HibFirmwareSlotId {
+    /// Constructs a bounds-checked [`HibFirmwareSlotId`] in `0..MAX_HIB_FIRMWARE_SLOTS`.
+    ///
+    /// # Arguments
+    ///
+    /// * `slot` - Zero-based firmware mailbox/IMEM staging slot ordinal (`0..8`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LibTpuError::InvalidArgument`] if `slot >= MAX_HIB_FIRMWARE_SLOTS`.
+    pub fn new(slot: u8) -> LibTpuResult<Self> {
+        if slot >= MAX_HIB_FIRMWARE_SLOTS {
+            return Err(LibTpuError::InvalidArgument {
+                parameter: "hib_firmware_slot_id",
+                reason: format!(
+                    "HIB firmware slot {slot} >= MAX_HIB_FIRMWARE_SLOTS ({MAX_HIB_FIRMWARE_SLOTS})"
+                ),
+            });
+        }
+        Ok(Self(slot))
+    }
+
+    /// Returns the raw 8-bit firmware slot index.
+    #[must_use]
+    pub const fn as_u8(self) -> u8 {
+        self.0
+    }
+}
+
+/// Strongly-typed post-FLR management-controller microcode image version (`MicrocodeImageVersion`).
+#[repr(transparent)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Display, From, Into)]
+#[display("ucode_v{_0:#010x}")]
+pub struct MicrocodeImageVersion(pub u32);
+
+impl MicrocodeImageVersion {
+    /// Constructs a validated [`MicrocodeImageVersion`], rejecting `0` and `u32::MAX`.
+    ///
+    /// # Arguments
+    ///
+    /// * `raw` - 32-bit firmware microcode build/version word.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LibTpuError::InvalidArgument`] if `raw == 0` or `raw == u32::MAX`.
+    pub fn new(raw: u32) -> LibTpuResult<Self> {
+        if raw == 0 || raw == u32::MAX {
+            return Err(LibTpuError::InvalidArgument {
+                parameter: "microcode_image_version",
+                reason: format!("invalid microcode image version {raw:#010x}"),
+            });
+        }
+        Ok(Self(raw))
+    }
+
+    /// Returns the raw 32-bit microcode version word.
+    #[must_use]
+    pub const fn as_u32(self) -> u32 {
+        self.0
+    }
+}
+
+/// Strongly-typed 256-bit `Blake3` cryptographic digest of a post-FLR microcode image (`MicrocodeDigestBlake3`).
+#[repr(transparent)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, From, Into)]
+pub struct MicrocodeDigestBlake3(pub [u8; 32]);
+
+impl MicrocodeDigestBlake3 {
+    /// Computes the [`MicrocodeDigestBlake3`] of a raw microcode payload slice.
+    ///
+    /// # Arguments
+    ///
+    /// * `payload` - Raw firmware microcode image bytes.
+    #[must_use]
+    pub fn compute(payload: &[u8]) -> Self {
+        Self(*blake3::hash(payload).as_bytes())
+    }
+
+    /// Returns the underlying 32-byte digest array reference.
+    #[must_use]
+    pub const fn as_bytes(&self) -> &[u8; 32] {
+        &self.0
+    }
+
+    /// Formats the 32-byte `Blake3` digest as a 64-character lowercase hexadecimal string.
+    #[must_use]
+    pub fn to_lower_hex(&self) -> String {
+        use std::fmt::Write as _;
+        let mut out = String::with_capacity(64);
+        for byte in &self.0 {
+            let _ = write!(out, "{byte:02x}");
+        }
+        out
+    }
+}
+
+impl std::fmt::Display for MicrocodeDigestBlake3 {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.to_lower_hex())
+    }
+}
+
+/// Strongly-typed `PXC_CSRS` (`0x0403_A000..`) post-FLR clock-island bitmask (`PxcClockIslandMask`).
+#[repr(transparent)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Display, From, Into)]
+#[display("pxc_{_0:#018x}")]
+pub struct PxcClockIslandMask(pub u64);
+
+impl PxcClockIslandMask {
+    /// Constructs a non-zero [`PxcClockIslandMask`].
+    ///
+    /// # Arguments
+    ///
+    /// * `mask` - Non-zero 64-bit `PXC_CSRS` clock-island readiness bitmask.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LibTpuError::InvalidArgument`] if `mask == 0`.
+    pub fn new(mask: u64) -> LibTpuResult<Self> {
+        if mask == 0 {
+            return Err(LibTpuError::InvalidArgument {
+                parameter: "pxc_clock_island_mask",
+                reason: String::from("PXC clock island mask must be non-zero"),
+            });
+        }
+        Ok(Self(mask))
+    }
+
+    /// Returns `true` when all bits set in `required` are set in `self`.
+    ///
+    /// # Arguments
+    ///
+    /// * `required` - Target [`PxcClockIslandMask`] whose islands must all be ungated.
+    #[must_use]
+    pub const fn contains_all(self, required: Self) -> bool {
+        (self.0 & required.0) == required.0
+    }
+}
+
+/// Strongly-typed `PCIe` Device Control 2 completion timeout budget in microseconds (`PcieCompletionTimeoutUs`).
+#[repr(transparent)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Display, From, Into)]
+#[display("{_0}us")]
+pub struct PcieCompletionTimeoutUs(pub u32);
+
+impl PcieCompletionTimeoutUs {
+    /// Constructs a validated [`PcieCompletionTimeoutUs`] within `[10, 5_000_000]` microseconds.
+    ///
+    /// # Arguments
+    ///
+    /// * `micros` - Completion timeout budget in microseconds.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LibTpuError::InvalidArgument`] if `micros` is outside `[MIN_PCIE_COMPLETION_TIMEOUT_US, MAX_PCIE_COMPLETION_TIMEOUT_US]`.
+    pub fn new(micros: u32) -> LibTpuResult<Self> {
+        if !(MIN_PCIE_COMPLETION_TIMEOUT_US..=MAX_PCIE_COMPLETION_TIMEOUT_US).contains(&micros) {
+            return Err(LibTpuError::InvalidArgument {
+                parameter: "pcie_completion_timeout_us",
+                reason: format!("PCIe completion timeout {micros} us out of valid range"),
+            });
+        }
+        Ok(Self(micros))
+    }
+
+    /// Returns the timeout value in microseconds.
+    #[must_use]
+    pub const fn as_u32(self) -> u32 {
+        self.0
+    }
+}
+
+/// Strongly-typed parallel host-to-device (`H2D`) hugepage staging channel count (`H2dChannelCount`).
+#[repr(transparent)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Display, From, Into)]
+#[display("{_0}_ch")]
+pub struct H2dChannelCount(pub u16);
+
+impl H2dChannelCount {
+    /// Constructs a validated [`H2dChannelCount`] in `1..=MAX_H2D_CHANNEL_COUNT`.
+    ///
+    /// # Arguments
+    ///
+    /// * `channels` - Parallel H2D worker channel count (`1..=64`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LibTpuError::InvalidArgument`] if `channels == 0` or `channels > MAX_H2D_CHANNEL_COUNT`.
+    pub fn new(channels: u16) -> LibTpuResult<Self> {
+        if channels == 0 || channels > MAX_H2D_CHANNEL_COUNT {
+            return Err(LibTpuError::InvalidArgument {
+                parameter: "h2d_channel_count",
+                reason: format!(
+                    "H2D channel count {channels} must be in 1..={MAX_H2D_CHANNEL_COUNT}"
+                ),
+            });
+        }
+        Ok(Self(channels))
+    }
+
+    /// Returns the H2D channel count widened to `usize`.
+    #[must_use]
+    pub const fn as_usize(self) -> usize {
+        self.0 as usize
+    }
+}
+
+bitflags::bitflags! {
+    /// Strongly-typed bitmask selecting active physical `SparseCore` subcores (`SC0..SC3`).
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+    pub struct SparseCoreSubcoreMask: u8 {
+        /// Physical `SparseCore` subcore `SC0` (`1 << 0`).
+        const SC0 = 1 << 0;
+        /// Physical `SparseCore` subcore `SC1` (`1 << 1`).
+        const SC1 = 1 << 1;
+        /// Physical `SparseCore` subcore `SC2` (`1 << 2`).
+        const SC2 = 1 << 2;
+        /// Physical `SparseCore` subcore `SC3` (`1 << 3`).
+        const SC3 = 1 << 3;
+        /// All four physical `SparseCore` subcores (`SC0 | SC1 | SC2 | SC3`).
+        const ALL_FOUR = Self::SC0.bits() | Self::SC1.bits() | Self::SC2.bits() | Self::SC3.bits();
+    }
+}
+
+impl SparseCoreSubcoreMask {
+    /// Returns the number of active `SparseCore` subcores enabled in this mask (`0..=4`).
+    #[must_use]
+    pub const fn active_subcore_count(self) -> u32 {
+        self.bits().count_ones()
+    }
+}
+
+/// Strongly-typed physical `SparseCore` COO/CSR hardware DMA queue identifier (`SparseCoreDmaQueueId`).
+#[repr(transparent)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Display, From, Into)]
+#[display("sc_dma_q{_0}")]
+pub struct SparseCoreDmaQueueId(pub u8);
+
+impl SparseCoreDmaQueueId {
+    /// Constructs a bounds-checked [`SparseCoreDmaQueueId`] in `0..MAX_SPARSECORE_DMA_QUEUES`.
+    ///
+    /// # Arguments
+    ///
+    /// * `queue_id` - Zero-based `SparseCore` COO/CSR DMA queue index (`0..8`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LibTpuError::InvalidArgument`] if `queue_id >= MAX_SPARSECORE_DMA_QUEUES`.
+    pub fn new(queue_id: u8) -> LibTpuResult<Self> {
+        if queue_id >= MAX_SPARSECORE_DMA_QUEUES {
+            return Err(LibTpuError::InvalidArgument {
+                parameter: "sparsecore_dma_queue_id",
+                reason: format!(
+                    "SparseCore DMA queue {queue_id} >= MAX_SPARSECORE_DMA_QUEUES ({MAX_SPARSECORE_DMA_QUEUES})"
+                ),
+            });
+        }
+        Ok(Self(queue_id))
+    }
+
+    /// Returns the raw 8-bit `SparseCore` DMA queue ordinal.
+    #[must_use]
+    pub const fn as_u8(self) -> u8 {
+        self.0
+    }
+}
+
+/// Strongly-typed power-of-two bucket count for hardware `SparseCore` COO/CSR key deduplication (`CooDedupBucketCount`).
+#[repr(transparent)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Display, From, Into)]
+#[display("{_0}_buckets")]
+pub struct CooDedupBucketCount(pub u32);
+
+impl CooDedupBucketCount {
+    /// Constructs a power-of-two [`CooDedupBucketCount`] `>= MIN_COO_DEDUP_BUCKETS`.
+    ///
+    /// # Arguments
+    ///
+    /// * `buckets` - Power-of-two hash/radix deduplication bucket count (`>= 16`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LibTpuError::InvalidArgument`] if `buckets < MIN_COO_DEDUP_BUCKETS` or is not a power of two.
+    pub fn new(buckets: u32) -> LibTpuResult<Self> {
+        if buckets < MIN_COO_DEDUP_BUCKETS || !buckets.is_power_of_two() {
+            return Err(LibTpuError::InvalidArgument {
+                parameter: "coo_dedup_bucket_count",
+                reason: format!("COO dedup bucket count {buckets} must be a power of two >= 16"),
+            });
+        }
+        Ok(Self(buckets))
+    }
+
+    /// Returns the bucket count widened to `usize`.
+    #[must_use]
+    pub const fn as_usize(self) -> usize {
+        self.0 as usize
+    }
+}
+
+/// Execution and memory-residency mode for `1M+`-row `SparseCore` embedding mutations (`EmbeddingMutationResidency`).
+#[repr(u8)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Display)]
+pub enum EmbeddingMutationResidency {
+    /// Downstream `gather`/`slice` probe elides full-table `64 MiB+` clone (`ProbedDeltaElided`).
+    #[default]
+    #[display("probed_delta_elided")]
+    ProbedDeltaElided = 0,
+    /// Un-elided full table mutated zero-copy in-place via `BufferDonationPair` (`InPlaceDonatedHbm`).
+    #[display("in_place_donated_hbm")]
+    InPlaceDonatedHbm = 1,
+    /// Un-elided full table mutated via physical `SC0..SC3` COO/CSR sort-and-dedup DMA queues (`PhysicalSparseCoreDma`).
+    #[display("physical_sparsecore_dma")]
+    PhysicalSparseCoreDma = 2,
+}
+
+impl EmbeddingMutationResidency {
+    /// Converts a raw 8-bit discriminant into [`EmbeddingMutationResidency`].
+    ///
+    /// # Arguments
+    ///
+    /// * `raw` - Raw residency discriminant (`0..=2`).
+    #[must_use]
+    pub const fn from_raw(raw: u8) -> Self {
+        match raw {
+            0 => Self::ProbedDeltaElided,
+            1 => Self::InPlaceDonatedHbm,
+            _ => Self::PhysicalSparseCoreDma,
+        }
+    }
+
+    /// Returns the raw 8-bit discriminant of this [`EmbeddingMutationResidency`].
+    #[must_use]
+    pub const fn as_raw(self) -> u8 {
+        self as u8
+    }
+}
+
 /// Type alias representing a 2D TPU tile shape (`TileShape`).
 pub type TileShape = (i64, i64);
 
@@ -1546,6 +1908,86 @@ mod tests {
             assert!(pol.as_raw() <= 2);
             assert_ne!(pol.to_string(), "");
             assert_ne!(format!("{pol:?}"), "");
+        }
+
+        assert!(HibFirmwareSlotId::new(8).is_err());
+        let fw_slot = HibFirmwareSlotId::new(3).unwrap_or(HibFirmwareSlotId(0));
+        assert_eq!(fw_slot.as_u8(), 3);
+        assert_eq!(u8::from(fw_slot), 3);
+        assert_eq!(HibFirmwareSlotId::from(3_u8), fw_slot);
+        assert_eq!(fw_slot.to_string(), "fw_slot_3");
+
+        assert!(MicrocodeImageVersion::new(0).is_err());
+        assert!(MicrocodeImageVersion::new(u32::MAX).is_err());
+        let uver = MicrocodeImageVersion::new(0x0054_0119).unwrap_or(MicrocodeImageVersion(1));
+        assert_eq!(uver.as_u32(), 0x0054_0119);
+        assert_eq!(u32::from(uver), 0x0054_0119);
+        assert_eq!(MicrocodeImageVersion::from(0x0054_0119_u32), uver);
+        assert_ne!(uver.to_string(), "");
+
+        let digest = MicrocodeDigestBlake3::compute(b"viperfish_post_flr_ucode");
+        assert_eq!(digest.as_bytes().len(), 32);
+        assert_eq!(digest.to_lower_hex().len(), 64);
+        assert_eq!(digest.to_string(), digest.to_lower_hex());
+        let raw_bytes: [u8; 32] = digest.into();
+        assert_eq!(MicrocodeDigestBlake3::from(raw_bytes), digest);
+        assert_ne!(format!("{digest:?}"), "");
+
+        assert!(PxcClockIslandMask::new(0).is_err());
+        let pxc_all = PxcClockIslandMask::new(0b1111).unwrap_or(PxcClockIslandMask(1));
+        let pxc_sub = PxcClockIslandMask::new(0b0011).unwrap_or(PxcClockIslandMask(1));
+        assert!(pxc_all.contains_all(pxc_sub));
+        assert!(!pxc_sub.contains_all(pxc_all));
+        assert_eq!(u64::from(pxc_all), 0b1111);
+        assert_eq!(PxcClockIslandMask::from(0b1111_u64), pxc_all);
+        assert_ne!(pxc_all.to_string(), "");
+
+        assert!(PcieCompletionTimeoutUs::new(5).is_err());
+        assert!(PcieCompletionTimeoutUs::new(9_000_000).is_err());
+        let cto = PcieCompletionTimeoutUs::new(50_000).unwrap_or(PcieCompletionTimeoutUs(10));
+        assert_eq!(cto.as_u32(), 50_000);
+        assert_eq!(u32::from(cto), 50_000);
+        assert_eq!(PcieCompletionTimeoutUs::from(50_000_u32), cto);
+        assert_eq!(cto.to_string(), "50000us");
+
+        assert!(H2dChannelCount::new(0).is_err());
+        assert!(H2dChannelCount::new(128).is_err());
+        let h2d_ch = H2dChannelCount::new(8).unwrap_or(H2dChannelCount(1));
+        assert_eq!(h2d_ch.as_usize(), 8);
+        assert_eq!(u16::from(h2d_ch), 8);
+        assert_eq!(H2dChannelCount::from(8_u16), h2d_ch);
+        assert_eq!(h2d_ch.to_string(), "8_ch");
+
+        assert_eq!(SparseCoreSubcoreMask::ALL_FOUR.active_subcore_count(), 4);
+        assert_eq!(
+            (SparseCoreSubcoreMask::SC0 | SparseCoreSubcoreMask::SC2).active_subcore_count(),
+            2
+        );
+
+        assert!(SparseCoreDmaQueueId::new(8).is_err());
+        let sc_q = SparseCoreDmaQueueId::new(3).unwrap_or(SparseCoreDmaQueueId(0));
+        assert_eq!(sc_q.as_u8(), 3);
+        assert_eq!(u8::from(sc_q), 3);
+        assert_eq!(SparseCoreDmaQueueId::from(3_u8), sc_q);
+        assert_eq!(sc_q.to_string(), "sc_dma_q3");
+
+        assert!(CooDedupBucketCount::new(8).is_err());
+        assert!(CooDedupBucketCount::new(24).is_err());
+        let buckets = CooDedupBucketCount::new(1024).unwrap_or(CooDedupBucketCount(16));
+        assert_eq!(buckets.as_usize(), 1024);
+        assert_eq!(u32::from(buckets), 1024);
+        assert_eq!(CooDedupBucketCount::from(1024_u32), buckets);
+        assert_eq!(buckets.to_string(), "1024_buckets");
+
+        assert_eq!(
+            EmbeddingMutationResidency::default(),
+            EmbeddingMutationResidency::ProbedDeltaElided
+        );
+        for raw_res in 0_u8..=3 {
+            let res = EmbeddingMutationResidency::from_raw(raw_res);
+            assert!(res.as_raw() <= 2);
+            assert_ne!(res.to_string(), "");
+            assert_ne!(format!("{res:?}"), "");
         }
     }
 }

@@ -338,16 +338,74 @@ def test_orchestrator_default_subprocess_runner_and_dunder_main(
     assert rep["overall_parity_passed"] is True
     assert out_json.is_file()
 
-    # Also test `output_json=None` branch and CLI error exit code `1`
+    # Also test `output_json=None`, `--llm-hidden-dim` override + error branch, and CLI exit `1`
+    observed_hidden_dims: list[str] = []
+
+    def _capturing_mock_runner(
+        cmd: Sequence[str],
+        env: dict[str, str],
+        cwd: Path,
+    ) -> subprocess.CompletedProcess[str]:
+        """Captures `--hidden-dim` argument passed to showcase scripts while returning JSON.
+
+        Args:
+            cmd: Command argv sequence.
+            env: Environment mapping.
+            cwd: Working directory.
+
+        Returns:
+            Simulated CompletedProcess.
+        """
+        if "--hidden-dim" in cmd:
+            idx = list(cmd).index("--hidden-dim")
+            observed_hidden_dims.append(cmd[idx + 1])
+        return _mock_runner(cmd, env, cwd)
+
     rep_no_file = lfd.run_multi_framework_differential(
         repo_root=repo_root,
         rs_lib=rs_lib,
         official_lib=rs_lib,
         frameworks=("interop",),
+        llm_hidden_dim=8192,
         output_json=None,
-        runner=_mock_runner,
+        runner=_capturing_mock_runner,
     )
     assert rep_no_file["overall_parity_passed"] is True
+    assert rep_no_file["effective_hidden_dim"] == 8192
+    assert rep_no_file["llm_hidden_dim"] == 8192
+    assert observed_hidden_dims == ["8192", "8192"]
+
+    with pytest.raises(lfd.FrameworkDifferentialError, match="Unsupported llm_hidden_dim"):
+        lfd.run_multi_framework_differential(
+            repo_root=repo_root,
+            rs_lib=rs_lib,
+            official_lib=rs_lib,
+            frameworks=("jax",),
+            llm_hidden_dim=1024,
+            output_json=None,
+            runner=_mock_runner,
+        )
+
+    llm_cli_out = tmp_path / "llm_cli_diff.json"
+    assert (
+        lfd.main(
+            [
+                "--rs-lib",
+                rs_lib,
+                "--official-lib",
+                rs_lib,
+                "--frameworks",
+                "jax,tensorflow,torchtpu",
+                "--llm-hidden-dim",
+                "16384",
+                "--output",
+                str(llm_cli_out),
+            ],
+            runner=_capturing_mock_runner,
+        )
+        == 0
+    )
+    assert observed_hidden_dims[-6:] == ["16384"] * 6
 
     assert (
         lfd.main(

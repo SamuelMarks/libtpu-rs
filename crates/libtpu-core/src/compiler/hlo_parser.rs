@@ -2014,10 +2014,13 @@ fn lower_single_mlir_operation(
         .get("call_target_name")
         .and_then(MlirAttribute::as_str)
         .unwrap_or("");
-    let is_gspmd_annotation = matches!(
-        custom_target_preview,
-        "Sharding" | "SPMDFullToShardShape" | "SPMDShardToFullShape"
-    );
+    let canonical_gspmd_target = match custom_target_preview {
+        "Sharding" => Some("Sharding"),
+        "SPMDFullToShardShape" | "xla.sdy.GlobalToLocalShape" => Some("SPMDFullToShardShape"),
+        "SPMDShardToFullShape" | "xla.sdy.LocalToGlobalShape" => Some("SPMDShardToFullShape"),
+        _ => None,
+    };
+    let is_gspmd_annotation = canonical_gspmd_target.is_some();
     let mut opcode = if is_gspmd_annotation {
         TpuOpCode::Identity
     } else {
@@ -2065,6 +2068,9 @@ fn lower_single_mlir_operation(
         .unwrap_or_else(default_f32_vec4_shape);
 
     let mut attrs = build_instruction_attrs_from_ast(op, sdy_meshes, &in_shapes, &out_shape);
+    if let Some(canon_target) = canonical_gspmd_target {
+        attrs.custom_call_target = String::from(canon_target);
+    }
     if opcode == TpuOpCode::ReduceMax {
         attrs.reduce_op_kind = crate::types::CollectiveReductionOp::Max;
     } else if opcode == TpuOpCode::ReduceMin {
@@ -2162,29 +2168,68 @@ fn lower_single_mlir_operation(
         attrs.input_shapes = vec![out_shape.clone(), out_shape.clone()];
     }
 
-    let first_out_slot = *next_slot;
-    let pc = u32::try_from(bundles.len()).unwrap_or(0);
-    bundles.push(TpuInstructionBundle {
-        pc_offset: pc,
-        opcode,
-        operand_slots,
-        output_slot: first_out_slot,
-        sync_flag_id: pc + 1,
-        attrs,
-    });
-
     let mut allocated_slots = Vec::with_capacity(total_results);
-    for r_idx in 0..total_results {
-        let out_slot = *next_slot;
-        *next_slot += 1;
-        let r_shape = op
-            .signature
-            .results
-            .get(r_idx)
-            .and_then(MlirType::to_shape)
-            .unwrap_or_else(|| out_shape.clone());
-        slot_shapes.push(r_shape);
-        allocated_slots.push(out_slot);
+    if let Some(canon_target) = canonical_gspmd_target.filter(|_| total_results > 1) {
+        let shared_sharding = attrs.sharding_spec;
+        for r_idx in 0..total_results {
+            let out_slot = *next_slot;
+            *next_slot += 1;
+            let r_shape = op
+                .signature
+                .results
+                .get(r_idx)
+                .and_then(MlirType::to_shape)
+                .unwrap_or_else(|| out_shape.clone());
+            let src_slot = operand_slots
+                .get(r_idx)
+                .or_else(|| operand_slots.first())
+                .copied()
+                .unwrap_or(0);
+            let src_shape = in_shapes
+                .get(r_idx)
+                .cloned()
+                .unwrap_or_else(|| r_shape.clone());
+            let pc = u32::try_from(bundles.len()).unwrap_or(0);
+            bundles.push(TpuInstructionBundle {
+                pc_offset: pc,
+                opcode: TpuOpCode::Identity,
+                operand_slots: vec![src_slot],
+                output_slot: out_slot,
+                sync_flag_id: pc + 1,
+                attrs: InstructionAttrs {
+                    input_shapes: vec![src_shape],
+                    output_shape: Some(r_shape.clone()),
+                    custom_call_target: String::from(canon_target),
+                    sharding_spec: shared_sharding.clone(),
+                    ..InstructionAttrs::default()
+                },
+            });
+            slot_shapes.push(r_shape);
+            allocated_slots.push(out_slot);
+        }
+    } else {
+        let first_out_slot = *next_slot;
+        let pc = u32::try_from(bundles.len()).unwrap_or(0);
+        bundles.push(TpuInstructionBundle {
+            pc_offset: pc,
+            opcode,
+            operand_slots,
+            output_slot: first_out_slot,
+            sync_flag_id: pc + 1,
+            attrs,
+        });
+        for r_idx in 0..total_results {
+            let out_slot = *next_slot;
+            *next_slot += 1;
+            let r_shape = op
+                .signature
+                .results
+                .get(r_idx)
+                .and_then(MlirType::to_shape)
+                .unwrap_or_else(|| out_shape.clone());
+            slot_shapes.push(r_shape);
+            allocated_slots.push(out_slot);
+        }
     }
 
     let mut cursor_idx = 0_usize;
@@ -2224,6 +2269,58 @@ fn attr_usize(attrs: &BTreeMap<String, MlirAttribute>, key: &str) -> usize {
         .get(key)
         .and_then(MlirAttribute::as_usize)
         .unwrap_or(0)
+}
+
+/// Recognizes canonical `stablehlo.compare` (`LT`/`LE` ascending or `GT`/`GE` descending) total-order
+/// comparator regions inside `stablehlo.sort` directly from the parsed [`AstRegion`], avoiding nested
+/// `sub_computations` lowering and middle-end pass traversal overhead.
+///
+/// # Arguments
+///
+/// * `region` - Nested comparator [`AstRegion`] attached to a `stablehlo.sort` operation.
+fn detect_canonical_sort_comparator_kind(
+    region: &AstRegion,
+) -> Option<super::opcode::SortComparatorKind> {
+    let entry_blk = region.blocks.first()?;
+    let mut saw_compare = false;
+    let mut descending = false;
+    let mut decided = false;
+    for sub_op in &entry_blk.operations {
+        let is_cmp = sub_op.mnemonic == "compare"
+            || matches!(
+                sub_op.op_kind,
+                AstOpKind::HardwareOp(
+                    TpuOpCode::CompareLt | TpuOpCode::CompareGt | TpuOpCode::CompareEq
+                )
+            );
+        if is_cmp {
+            saw_compare = true;
+            if !decided {
+                if let Some(MlirAttribute::ComparisonDirection(dir)) =
+                    sub_op.attributes.get("comparison_direction")
+                {
+                    if matches!(dir.as_str(), "GT" | "GE") {
+                        descending = true;
+                        decided = true;
+                    } else if matches!(dir.as_str(), "LT" | "LE") {
+                        descending = false;
+                        decided = true;
+                    }
+                } else if matches!(sub_op.op_kind, AstOpKind::HardwareOp(TpuOpCode::CompareGt)) {
+                    descending = true;
+                    decided = true;
+                } else if matches!(sub_op.op_kind, AstOpKind::HardwareOp(TpuOpCode::CompareLt)) {
+                    descending = false;
+                    decided = true;
+                }
+            }
+        }
+    }
+    saw_compare.then_some(if descending {
+        super::opcode::SortComparatorKind::DescendingTotalOrder
+    } else {
+        super::opcode::SortComparatorKind::AscendingTotalOrder
+    })
 }
 
 /// Extracts [`InstructionAttrs`] from a parsed [`AstOperation`]'s strongly-typed [`MlirAttribute`]s.
@@ -2331,8 +2428,18 @@ fn build_instruction_attrs_from_ast(
         ..InstructionAttrs::default()
     };
 
+    let is_sort_op = matches!(op.op_kind, AstOpKind::HardwareOp(TpuOpCode::Sort));
     let empty_fn_map: BTreeMap<&str, &AstFunction> = BTreeMap::new();
     for nested_reg in &op.regions {
+        if is_sort_op && let Some(comp_kind) = detect_canonical_sort_comparator_kind(nested_reg) {
+            attrs.sort_comparator = Some(comp_kind);
+            attrs.comparison_direction = String::from(if comp_kind.is_descending() {
+                "GT"
+            } else {
+                "LT"
+            });
+            continue;
+        }
         let mut sub_ssa = BTreeMap::new();
         let mut sub_tuples = BTreeMap::new();
         let mut sub_shapes = in_shapes.to_vec();
@@ -2979,5 +3086,153 @@ pub fn parse_unified_ast_module(text: &str) -> LibTpuResult<AstModule> {
         hlo_parser.parse_hlo_module()
     } else {
         super::parser::parse_mlir_ast_from_spanned(&spanned)
+    }
+}
+
+#[cfg(test)]
+mod sort_comparator_tests {
+    //! Unit tests covering canonical `stablehlo.sort` comparator detection and fallback lowering.
+
+    use super::*;
+    use crate::compiler::ast::{AstBlock, AstFunctionType, AstOpKind, AstOperation, AstRegion};
+    use crate::compiler::lexer::TokenSpan;
+    use crate::compiler::opcode::SortComparatorKind;
+
+    #[test]
+    fn test_detect_canonical_sort_comparator_all_branches() -> LibTpuResult<()> {
+        // 1. Empty region -> None
+        assert_eq!(
+            detect_canonical_sort_comparator_kind(&AstRegion::default()),
+            None
+        );
+
+        // 2. Non-compare op in region -> None (falls back to generic sub_computations lowering)
+        let non_cmp_mlir = r#"module @s_non_cmp {
+          func.func @main(%x: tensor<4xf32>) -> tensor<4xf32> {
+            %0 = "stablehlo.sort"(%x) ({
+            ^bb0(%a: tensor<f32>, %b: tensor<f32>):
+              %c = stablehlo.constant dense<true> : tensor<i1>
+              stablehlo.return %c : tensor<i1>
+            }) {dimension = 0 : i64} : (tensor<4xf32>) -> tensor<4xf32>
+            return %0 : tensor<4xf32>
+          }
+        }"#;
+        let ast_nc = parse_unified_ast_module(non_cmp_mlir)?;
+        let lowered_nc = lower_ast_module_to_parsed_hlo(&ast_nc)?;
+        assert_eq!(
+            lowered_nc
+                .bundles
+                .first()
+                .and_then(|b| b.attrs.sort_comparator),
+            None
+        );
+
+        // 3. Ascending (`LT`) + secondary `EQ` tie-breaker (`decided == true` skip) and Descending (`GT`)
+        for (dir_str, expected_kind, expected_dir) in [
+            ("LT", SortComparatorKind::AscendingTotalOrder, "LT"),
+            ("GT", SortComparatorKind::DescendingTotalOrder, "GT"),
+            ("EQ", SortComparatorKind::AscendingTotalOrder, "LT"),
+        ] {
+            let sort_mlir = format!(
+                r#"module @s_cmp {{
+                  func.func @main(%x: tensor<4xf32>) -> tensor<4xf32> {{
+                    %0 = "stablehlo.sort"(%x) ({{
+                    ^bb0(%a: tensor<f32>, %b: tensor<f32>):
+                      %p0 = stablehlo.compare {dir_str}, %a, %b : (tensor<f32>, tensor<f32>) -> tensor<i1>
+                      %p1 = stablehlo.compare LT, %a, %b : (tensor<f32>, tensor<f32>) -> tensor<i1>
+                      stablehlo.return %p0 : tensor<i1>
+                    }}) {{dimension = 0 : i64}} : (tensor<4xf32>) -> tensor<4xf32>
+                    return %0 : tensor<4xf32>
+                  }}
+                }}"#
+            );
+            let ast_s = parse_unified_ast_module(&sort_mlir)?;
+            let lowered_s = lower_ast_module_to_parsed_hlo(&ast_s)?;
+            assert_eq!(
+                lowered_s
+                    .bundles
+                    .first()
+                    .and_then(|b| b.attrs.sort_comparator),
+                Some(expected_kind)
+            );
+            assert_eq!(
+                lowered_s
+                    .bundles
+                    .first()
+                    .map(|b| b.attrs.comparison_direction.as_str()),
+                Some(expected_dir)
+            );
+        }
+
+        // 4. HardwareOp CompareGt / CompareLt / CompareEq without `comparison_direction` attribute
+        for (op_code, expected) in [
+            (
+                TpuOpCode::CompareGt,
+                SortComparatorKind::DescendingTotalOrder,
+            ),
+            (
+                TpuOpCode::CompareLt,
+                SortComparatorKind::AscendingTotalOrder,
+            ),
+            (
+                TpuOpCode::CompareEq,
+                SortComparatorKind::AscendingTotalOrder,
+            ),
+        ] {
+            let reg = AstRegion {
+                blocks: vec![AstBlock {
+                    label: Some(String::from("^bb0")),
+                    arguments: Vec::new(),
+                    operations: vec![AstOperation {
+                        results: Vec::new(),
+                        dialect: DialectKind::StableHlo,
+                        mnemonic: String::from("hw_cmp"),
+                        op_kind: AstOpKind::HardwareOp(op_code),
+                        operands: Vec::new(),
+                        regions: Vec::new(),
+                        successors: Vec::new(),
+                        attributes: BTreeMap::new(),
+                        signature: AstFunctionType {
+                            inputs: Vec::new(),
+                            results: Vec::new(),
+                        },
+                        location: None,
+                        span: TokenSpan::default(),
+                    }],
+                    span: TokenSpan::default(),
+                }],
+                span: TokenSpan::default(),
+            };
+            assert_eq!(detect_canonical_sort_comparator_kind(&reg), Some(expected));
+        }
+        Ok(())
+    }
+
+    /// Verifies variadic and single-result Shardy `xla.sdy.GlobalToLocalShape` / `LocalToGlobalShape` lowering.
+    #[test]
+    fn test_variadic_sdy_global_local_shape_lowering() -> LibTpuResult<()> {
+        let sdy_mlir = r#"
+          module @sdy_var {
+            func.func @main(%a: tensor<8xf32>) -> tensor<8xf32> {
+              %pre = stablehlo.add %a, %a : tensor<8xf32>
+              %sh = "stablehlo.custom_call"(%pre) {call_target_name = "Sharding"} : (tensor<8xf32>) -> tensor<8xf32>
+              %0:2 = "stablehlo.custom_call"(%sh) {call_target_name = "xla.sdy.GlobalToLocalShape"} : (tensor<8xf32>) -> (tensor<2xf32>)
+              %1 = stablehlo.add %0#0, %0#1 : tensor<2xf32>
+              %2 = "stablehlo.custom_call"(%1) {call_target_name = "xla.sdy.LocalToGlobalShape"} : (tensor<2xf32>) -> tensor<8xf32>
+              return %2 : tensor<8xf32>
+            }
+          }
+        "#;
+        let sdy_ast = parse_unified_ast_module(sdy_mlir)?;
+        let sdy_parsed = lower_ast_module_to_parsed_hlo(&sdy_ast)?;
+        assert!(sdy_parsed.bundles.iter().any(|b| {
+            b.opcode == TpuOpCode::Identity
+                && b.attrs.custom_call_target == "SPMDFullToShardShape"
+                && b.attrs.extra_output_shapes.is_empty()
+        }));
+        assert!(sdy_parsed.bundles.iter().any(|b| {
+            b.opcode == TpuOpCode::Identity && b.attrs.custom_call_target == "SPMDShardToFullShape"
+        }));
+        Ok(())
     }
 }

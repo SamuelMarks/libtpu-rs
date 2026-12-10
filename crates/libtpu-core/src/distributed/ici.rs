@@ -31,8 +31,8 @@ use crate::proto::{
     superpod_toroidal_topology,
 };
 use crate::types::{
-    ChipCoordinates, CollectiveReductionOp, ElementType, IciPortId, SyncFlagId, SyncFlagIndex,
-    TpuGeneration, VirtualChannelId,
+    ChipCoordinates, ChipId, CollectiveReductionOp, ElementType, IciPortId, IciRingEpochId,
+    RemoteSyncFlagTarget, SyncFlagId, SyncFlagIndex, TpuGeneration, VirtualChannelId,
 };
 
 /// Subslice coordinate clamping window (`[origin, origin + bounds)`).
@@ -1875,6 +1875,208 @@ impl IciCollectiveEngine {
             completion_sync_flag: SyncFlagId(final_sf),
         })
     }
+
+    /// Lowers an intra-host or multi-host collective (`AllReduce`, `ReduceScatter`, `AllGather`,
+    /// `AllToAll`, `CollectivePermute`, `RaggedAllToAll`) into pipelined HBM-to-HBM `AsyncDmaSlot`
+    /// peer-IOVA (`dma-buf` / `VFIO` P2P) ring descriptors synchronized via remote `BAR0_CSR_SYNC_FLAG_BASE`
+    /// (`RemoteSyncFlagTarget`) atomic increments.
+    ///
+    /// For `AllReduce` across `N > 1` ranks, emits `N - 1` `ReduceScatter` chunks (`is_all_gather_phase = false`)
+    /// followed by `N - 1` `AllGather` chunks (`is_all_gather_phase = true`) with VPU in-flight chunk accumulation.
+    ///
+    /// # Arguments
+    ///
+    /// * `router` - Active [`DeadlockFreeIciRouter`].
+    /// * `collective_kind` - Target [`IciHardwareCollectiveKind`].
+    /// * `reduction_op` - VPU combiner [`CollectiveReductionOp`] (`Sum`, `Product`, `Min`, `Max`).
+    /// * `ring_epoch` - Monotonic [`IciRingEpochId`] for barrier tracking.
+    /// * `local_rank` - Zero-based rank of the local chip inside `rank_coords`.
+    /// * `rank_coords` - Ordered 3D [`ChipCoordinates`] of all participating chips.
+    /// * `peer_base_iovas` - Per-rank peer HBM / `dma-buf` base IOVAs (`len == rank_coords.len()`).
+    /// * `payload_bytes` - Total input/output tensor byte size per rank.
+    /// * `base_sync_flag` - Starting hardware [`SyncFlagIndex`] counter.
+    /// * `dma_status_csr` - Observed BAR0 DMA ring status CSR (`!= 0` indicates hardware ring fault).
+    /// * `sync_deadline_expired` - Whether the remote `SyncFlag` poll deadline expired.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LibTpuError::IciHardwareRingCollectiveError`] on empty/mismatched rank topology,
+    /// DMA ring fault (`dma_status_csr != 0`), or remote `SyncFlag` deadline expiration.
+    #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+    pub fn build_hardware_ring_schedule(
+        router: &DeadlockFreeIciRouter,
+        collective_kind: IciHardwareCollectiveKind,
+        reduction_op: CollectiveReductionOp,
+        ring_epoch: IciRingEpochId,
+        local_rank: usize,
+        rank_coords: &[ChipCoordinates],
+        peer_base_iovas: &[u64],
+        payload_bytes: u64,
+        base_sync_flag: SyncFlagIndex,
+        dma_status_csr: u64,
+        sync_deadline_expired: bool,
+    ) -> LibTpuResult<IciHardwareRingSchedule> {
+        let collective_label = match collective_kind {
+            IciHardwareCollectiveKind::AllReduce => "all_reduce",
+            IciHardwareCollectiveKind::ReduceScatter => "reduce_scatter",
+            IciHardwareCollectiveKind::AllGather => "all_gather",
+            IciHardwareCollectiveKind::AllToAll => "all_to_all",
+            IciHardwareCollectiveKind::CollectivePermute => "collective_permute",
+            IciHardwareCollectiveKind::RaggedAllToAll => "ragged_all_to_all",
+        };
+        let local_chip_u32 = u32::try_from(local_rank).unwrap_or(0);
+        if rank_coords.is_empty()
+            || local_rank >= rank_coords.len()
+            || peer_base_iovas.len() != rank_coords.len()
+        {
+            return Err(LibTpuError::ici_hardware_ring_collective_error(
+                collective_label,
+                ring_epoch.0,
+                local_chip_u32,
+                local_chip_u32,
+                base_sync_flag.0,
+                dma_status_csr,
+                format!(
+                    "Invalid hardware ICI ring rank configuration (local_rank={local_rank}, ranks={}, iovas={})",
+                    rank_coords.len(),
+                    peer_base_iovas.len()
+                ),
+            ));
+        }
+        let n = rank_coords.len();
+        let next_peer_rank = (local_rank + 1) % n;
+        let peer_chip_u32 = u32::try_from(next_peer_rank).unwrap_or(0);
+        if dma_status_csr != 0 {
+            return Err(LibTpuError::ici_hardware_ring_collective_error(
+                collective_label,
+                ring_epoch.0,
+                local_chip_u32,
+                peer_chip_u32,
+                base_sync_flag.0,
+                dma_status_csr,
+                format!(
+                    "Hardware ICI AsyncDmaSlot ring fault CSR latched ({dma_status_csr:#018x})"
+                ),
+            ));
+        }
+        if sync_deadline_expired {
+            return Err(LibTpuError::ici_hardware_ring_collective_error(
+                collective_label,
+                ring_epoch.0,
+                local_chip_u32,
+                peer_chip_u32,
+                base_sync_flag.0,
+                0,
+                String::from("Remote BAR0_CSR_SYNC_FLAG_BASE completion deadline expired"),
+            ));
+        }
+
+        let rdma_program = Self::emit_optical_rdma_collective_program(
+            router,
+            collective_kind,
+            reduction_op,
+            local_rank,
+            rank_coords,
+            base_sync_flag,
+        )?;
+        let (rs_steps, ag_steps) = if n <= 1 {
+            (1_u32, 0_u32)
+        } else {
+            let nm1 = u32::try_from(n - 1).unwrap_or(1);
+            match collective_kind {
+                IciHardwareCollectiveKind::AllReduce => (nm1, nm1),
+                IciHardwareCollectiveKind::ReduceScatter => (nm1, 0),
+                IciHardwareCollectiveKind::AllGather
+                | IciHardwareCollectiveKind::AllToAll
+                | IciHardwareCollectiveKind::RaggedAllToAll => (0, nm1),
+                IciHardwareCollectiveKind::CollectivePermute => (0, 1),
+            }
+        };
+        let total_steps = rs_steps.saturating_add(ag_steps).max(1);
+        let n_u64 = u64::try_from(n).unwrap_or(1).max(1);
+        let chunk_bytes = payload_bytes.div_ceil(n_u64).max(4);
+        let start_sf = base_sync_flag.0.max(1);
+        let mut chunk_descriptors = Vec::with_capacity(total_steps as usize);
+
+        for step in 0..total_steps {
+            let is_ag = step >= rs_steps;
+            let phase_ord = if is_ag { step - rs_steps } else { step } as usize;
+            let target_rank = if n > 1 {
+                (local_rank + 1 + (phase_ord % (n - 1))) % n
+            } else {
+                local_rank
+            };
+            let peer_iova_base = peer_base_iovas.get(target_rank).copied().unwrap_or(0);
+            let chunk_idx = u64::try_from((local_rank + n - (phase_ord % n)) % n).unwrap_or(0);
+            let chunk_off = (chunk_idx.saturating_mul(chunk_bytes)).min(payload_bytes);
+            let dst_chip = ChipId(u32::try_from(target_rank).unwrap_or(0));
+            let sf = SyncFlagId((start_sf.saturating_add(step)).min(4095));
+            chunk_descriptors.push(IciP2pRingChunkDescriptor {
+                ring_epoch,
+                step_index: step,
+                is_all_gather_phase: is_ag,
+                src_chip: ChipId(local_chip_u32),
+                dst_chip,
+                peer_dmabuf_iova: peer_iova_base.saturating_add(chunk_off),
+                chunk_offset_bytes: chunk_off,
+                chunk_len_bytes: chunk_bytes,
+                reduction_op,
+                remote_sync_target: RemoteSyncFlagTarget::new(dst_chip, sf),
+            });
+        }
+
+        Ok(IciHardwareRingSchedule {
+            collective_kind,
+            ring_epoch,
+            reduce_scatter_steps: rs_steps,
+            all_gather_steps: ag_steps,
+            chunk_descriptors,
+            rdma_program,
+        })
+    }
+}
+
+/// Single peer-IOVA (`dma-buf` / `VFIO` P2P) HBM-to-HBM ring step descriptor (`IciP2pRingChunkDescriptor`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct IciP2pRingChunkDescriptor {
+    /// Monotonic ICI ring collective epoch identifier.
+    pub ring_epoch: IciRingEpochId,
+    /// Zero-based ring phase step ordinal.
+    pub step_index: u32,
+    /// `false` during `ReduceScatter` VPU accumulation steps, `true` during `AllGather` / P2P broadcast steps.
+    pub is_all_gather_phase: bool,
+    /// Source [`ChipId`] pushing this chunk.
+    pub src_chip: ChipId,
+    /// Destination peer [`ChipId`] receiving this chunk in HBM.
+    pub dst_chip: ChipId,
+    /// Target peer HBM / `dma-buf` IOVA (`base + chunk_offset_bytes`).
+    pub peer_dmabuf_iova: u64,
+    /// Intra-tensor byte offset of this ring chunk.
+    pub chunk_offset_bytes: u64,
+    /// Byte length of this ring chunk.
+    pub chunk_len_bytes: u64,
+    /// VPU in-flight reduction combiner (`Sum`, `Product`, `Min`, `Max`).
+    pub reduction_op: CollectiveReductionOp,
+    /// Remote `BAR0_CSR_SYNC_FLAG_BASE` atomic completion target (`RemoteSyncFlagTarget`).
+    pub remote_sync_target: RemoteSyncFlagTarget,
+}
+
+/// Complete pipelined `N - 1` `ReduceScatter` + `N - 1` `AllGather` hardware ICI ring schedule
+/// (`IciHardwareRingSchedule`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IciHardwareRingSchedule {
+    /// Collective operation kind (`AllReduce`, `ReduceScatter`, `AllGather`, `AllToAll`, `CollectivePermute`, `RaggedAllToAll`).
+    pub collective_kind: IciHardwareCollectiveKind,
+    /// Monotonic collective epoch ID.
+    pub ring_epoch: IciRingEpochId,
+    /// Number of pipelined `ReduceScatter` steps (`N - 1` for `AllReduce` and `ReduceScatter`).
+    pub reduce_scatter_steps: u32,
+    /// Number of pipelined `AllGather` / P2P steps (`N - 1` for `AllReduce` / `AllGather` / `AllToAll`).
+    pub all_gather_steps: u32,
+    /// Per-step peer-IOVA HBM-to-HBM DMA descriptors with remote `SyncFlag` targets.
+    pub chunk_descriptors: Vec<IciP2pRingChunkDescriptor>,
+    /// Encoded BAR2 `AsyncDmaSlot` VLIW ring program.
+    pub rdma_program: IciOpticalRdmaRingProgram,
 }
 
 #[cfg(test)]
@@ -1883,6 +2085,7 @@ mod tests {
     use super::*;
 
     #[test]
+    #[allow(clippy::too_many_lines)]
     fn test_neighbor_along_port_wraps_subslice_and_health_edge_cases() -> LibTpuResult<()> {
         let mut router_3d =
             DeadlockFreeIciRouter::new(TpuGeneration::V7x, ChipCoordinates::new(4, 4, 4));
@@ -1968,6 +2171,139 @@ mod tests {
             SyncFlagId(1),
         )?;
         assert_eq!(single_prog.bundles.len(), 1);
+
+        // Exercise `build_hardware_ring_schedule` across 4-chip mesh (`AllReduce` 3+3, `ReduceScatter`,
+        // `AllGather`, `AllToAll`, `CollectivePermute`, `RaggedAllToAll`), single-rank, and all fault branches
+        let router_4 =
+            DeadlockFreeIciRouter::new(TpuGeneration::V5e, ChipCoordinates::new(2, 2, 1));
+        let coords_4 = [
+            ChipCoordinates::new(0, 0, 0),
+            ChipCoordinates::new(1, 0, 0),
+            ChipCoordinates::new(1, 1, 0),
+            ChipCoordinates::new(0, 1, 0),
+        ];
+        let iovas_4 = [0x1000_0000_u64, 0x2000_0000, 0x3000_0000, 0x4000_0000];
+        for kind in [
+            IciHardwareCollectiveKind::AllReduce,
+            IciHardwareCollectiveKind::ReduceScatter,
+            IciHardwareCollectiveKind::AllGather,
+            IciHardwareCollectiveKind::AllToAll,
+            IciHardwareCollectiveKind::CollectivePermute,
+            IciHardwareCollectiveKind::RaggedAllToAll,
+        ] {
+            let sched = IciCollectiveEngine::build_hardware_ring_schedule(
+                &router_4,
+                kind,
+                CollectiveReductionOp::Sum,
+                IciRingEpochId(1),
+                0,
+                &coords_4,
+                &iovas_4,
+                65_536,
+                SyncFlagId(4),
+                0,
+                false,
+            )?;
+            if kind == IciHardwareCollectiveKind::AllReduce {
+                assert_eq!(sched.reduce_scatter_steps, 3);
+                assert_eq!(sched.all_gather_steps, 3);
+                assert_eq!(sched.chunk_descriptors.len(), 6);
+            }
+        }
+        let single_sched = IciCollectiveEngine::build_hardware_ring_schedule(
+            &single_chip,
+            IciHardwareCollectiveKind::AllReduce,
+            CollectiveReductionOp::Max,
+            IciRingEpochId(2),
+            0,
+            &[ChipCoordinates::new(0, 0, 0)],
+            &[0x1000_0000],
+            1024,
+            SyncFlagId(1),
+            0,
+            false,
+        )?;
+        assert_eq!(single_sched.chunk_descriptors.len(), 1);
+        assert!(matches!(
+            IciCollectiveEngine::build_hardware_ring_schedule(
+                &router_4,
+                IciHardwareCollectiveKind::AllReduce,
+                CollectiveReductionOp::Sum,
+                IciRingEpochId(3),
+                9,
+                &coords_4,
+                &iovas_4,
+                4096,
+                SyncFlagId(1),
+                0,
+                false,
+            ),
+            Err(LibTpuError::IciHardwareRingCollectiveError(_))
+        ));
+        assert!(matches!(
+            IciCollectiveEngine::build_hardware_ring_schedule(
+                &router_4,
+                IciHardwareCollectiveKind::AllReduce,
+                CollectiveReductionOp::Sum,
+                IciRingEpochId(3),
+                0,
+                &[],
+                &[],
+                4096,
+                SyncFlagId(1),
+                0,
+                false,
+            ),
+            Err(LibTpuError::IciHardwareRingCollectiveError(_))
+        ));
+        assert!(matches!(
+            IciCollectiveEngine::build_hardware_ring_schedule(
+                &router_4,
+                IciHardwareCollectiveKind::AllReduce,
+                CollectiveReductionOp::Sum,
+                IciRingEpochId(3),
+                0,
+                &coords_4,
+                &[0x1000],
+                4096,
+                SyncFlagId(1),
+                0,
+                false,
+            ),
+            Err(LibTpuError::IciHardwareRingCollectiveError(_))
+        ));
+        assert!(matches!(
+            IciCollectiveEngine::build_hardware_ring_schedule(
+                &router_4,
+                IciHardwareCollectiveKind::AllReduce,
+                CollectiveReductionOp::Min,
+                IciRingEpochId(4),
+                0,
+                &coords_4,
+                &iovas_4,
+                4096,
+                SyncFlagId(1),
+                0xDEAD,
+                false,
+            ),
+            Err(LibTpuError::IciHardwareRingCollectiveError(_))
+        ));
+        assert!(matches!(
+            IciCollectiveEngine::build_hardware_ring_schedule(
+                &router_4,
+                IciHardwareCollectiveKind::AllReduce,
+                CollectiveReductionOp::Product,
+                IciRingEpochId(5),
+                0,
+                &coords_4,
+                &iovas_4,
+                4096,
+                SyncFlagId(1),
+                0,
+                true,
+            ),
+            Err(LibTpuError::IciHardwareRingCollectiveError(_))
+        ));
         Ok(())
     }
 }

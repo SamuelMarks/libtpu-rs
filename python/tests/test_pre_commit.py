@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import shutil
 import subprocess
 import sys
 import xml.etree.ElementTree as ET
@@ -1724,3 +1725,78 @@ def test_examples_and_version_anchor_pre_commit_gates(
         "{}\n", encoding="utf-8"
     )
     assert pc.verify_version_anchors(no_ver_ws) == []
+
+
+def test_dynamic_symbol_export_manifest_auditor(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verifies `is_sanctioned_exported_symbol` and `verify_dynamic_symbol_exports` across OS paths.
+
+    Args:
+        tmp_path: Temporary directory fixture provided by pytest.
+        monkeypatch: Pytest monkeypatch fixture for platform and subprocess overrides.
+    """
+    dummy_lib = tmp_path / "libtpu.so"
+    dummy_lib.write_bytes(b"\x7fELF")
+
+    assert pc.is_sanctioned_exported_symbol("_GetPjrtApi")
+    assert pc.is_sanctioned_exported_symbol("GetPjrtApi@@LIBTPU_0.0.54")
+    assert pc.is_sanctioned_exported_symbol("libtpu_rs_version")
+    assert pc.is_sanctioned_exported_symbol("__bss_start")
+    assert not pc.is_sanctioned_exported_symbol("_ZN6libtpu8internal4leakE")
+    assert not pc.is_sanctioned_exported_symbol("__RNCNvCs123_6libtpu4leak")
+
+    clean_nm = (
+        "0000000000001000 T _GetPjrtApi\n"
+        "0000000000001010 T _libtpu_rs_version\n"
+        "                 U _memcpy\n"
+        "malformed_single_token\n"
+    )
+    assert pc.verify_dynamic_symbol_exports(dummy_lib, nm_output_override=clean_nm) == []
+
+    leaked_nm = "0000000000001000 T GetPjrtApi\n0000000000002000 T _ZN6libtpu8internal4leakE\n"
+    leaked_errs = pc.verify_dynamic_symbol_exports(dummy_lib, nm_output_override=leaked_nm)
+    assert len(leaked_errs) == 1
+    assert "_ZN6libtpu8internal4leakE" in leaked_errs[0]
+
+    monkeypatch.setattr(sys, "platform", "win32")
+    assert pc.verify_dynamic_symbol_exports(dummy_lib) == []
+
+    monkeypatch.setattr(sys, "platform", "linux")
+    monkeypatch.setattr(shutil, "which", lambda _name: None)
+    assert pc.verify_dynamic_symbol_exports(dummy_lib) == []
+
+    monkeypatch.setattr(shutil, "which", lambda _name: "/usr/bin/nm")
+
+    def fake_nm_fail(*_args: object, **_kwargs: object) -> subprocess.CompletedProcess[str]:
+        """Simulates a failing `nm` invocation (`returncode == 1`).
+
+        Args:
+            *_args: Ignored positional arguments.
+            **_kwargs: Ignored keyword arguments.
+
+        Returns:
+            Failed `CompletedProcess`.
+        """
+        return subprocess.CompletedProcess(["nm"], 1, stdout="", stderr="err")
+
+    monkeypatch.setattr(subprocess, "run", fake_nm_fail)
+    assert pc.verify_dynamic_symbol_exports(dummy_lib) == []
+
+    def fake_nm_ok(*_args: object, **_kwargs: object) -> subprocess.CompletedProcess[str]:
+        """Simulates a clean `nm` invocation (`returncode == 0`).
+
+        Args:
+            *_args: Ignored positional arguments.
+            **_kwargs: Ignored keyword arguments.
+
+        Returns:
+            Successful `CompletedProcess`.
+        """
+        return subprocess.CompletedProcess(["nm"], 0, stdout=clean_nm, stderr="")
+
+    monkeypatch.setattr(subprocess, "run", fake_nm_ok)
+    assert pc.verify_dynamic_symbol_exports(dummy_lib) == []
+    monkeypatch.setattr(sys, "platform", "darwin")
+    assert pc.verify_dynamic_symbol_exports(dummy_lib) == []

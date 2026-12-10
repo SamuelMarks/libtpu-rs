@@ -91,7 +91,7 @@ mod tests {
         assert_eq!(recompiled_fds.file.len(), expected_proto_count);
 
         let embedded_fds = prost_types::FileDescriptorSet::decode(
-            EMBEDDED_FILE_DESCRIPTOR_SET_BYTES,
+            embedded_file_descriptor_set_bytes(),
         )
         .map_err(|e| crate::error::LibTpuError::BinaryFormatError {
             reason: e.to_string(),

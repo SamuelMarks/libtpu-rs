@@ -1585,7 +1585,7 @@ module @bf16_fma {
     assert!(crate::hal::embedded_csr_register_map_json().contains("\"V6e\""));
     assert!(crate::hal::global_csr_register_catalog().len() > 2_000);
     let base_pool =
-        crate::proto::decode_descriptor_pool(crate::proto::EMBEDDED_FILE_DESCRIPTOR_SET_BYTES)?;
+        crate::proto::decode_descriptor_pool(crate::proto::embedded_file_descriptor_set_bytes())?;
     assert!(base_pool.files().count() >= 735);
     Ok(())
 }

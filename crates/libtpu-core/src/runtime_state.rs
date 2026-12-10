@@ -215,6 +215,28 @@ pub struct SharedTpuRuntimeState {
     flash_attention_fusions: AtomicU64,
     /// Cumulative `SparseCoreEmbeddingUpdateFusionPass` subgraph fusion count.
     sparsecore_embedding_fusions: AtomicU64,
+    /// Post-FLR microcode handshake state (`0` = Cold, `1` = `PreInitializedSkip`, `2` = `UploadedPostFlr`).
+    microcode_handshake_state: AtomicU64,
+    /// Active HIB firmware slot ordinal (`0` or `1`).
+    active_hib_firmware_slot: AtomicU64,
+    /// Resident hugepage staging slab count (`0..=64`).
+    hugepage_active_slabs: AtomicU64,
+    /// Active hardware ICI ring channels (`0..=16`).
+    ici_active_ring_channels: AtomicU64,
+    /// Cumulative hugepage H2D staging slab hit count.
+    hugepage_h2d_staging_hits: AtomicU64,
+    /// Cumulative hugepage H2D staged byte count.
+    hugepage_h2d_staged_bytes: AtomicU64,
+    /// Cumulative hardware HBM-to-HBM ICI ring collective dispatches.
+    hardware_ici_ring_collectives: AtomicU64,
+    /// Cumulative `SC0..SC3` un-elided COO/CSR DMA batches executed.
+    sparsecore_coo_dma_batches: AtomicU64,
+    /// Cumulative `MegatronTpBlockFusionPass` fused subgraphs.
+    megatron_tp_fusions: AtomicU64,
+    /// Cumulative un-elided physical/emulated silicon FLOPs retired.
+    unelided_silicon_flops_retired: AtomicU64,
+    /// Cumulative algebraically-optimized FLOPs retired.
+    elided_algebraic_flops_retired: AtomicU64,
 }
 
 impl Default for SharedTpuRuntimeState {
@@ -264,6 +286,17 @@ impl SharedTpuRuntimeState {
             buffer_donation_conflicts: AtomicU64::new(0),
             flash_attention_fusions: AtomicU64::new(0),
             sparsecore_embedding_fusions: AtomicU64::new(0),
+            microcode_handshake_state: AtomicU64::new(0),
+            active_hib_firmware_slot: AtomicU64::new(0),
+            hugepage_active_slabs: AtomicU64::new(0),
+            ici_active_ring_channels: AtomicU64::new(0),
+            hugepage_h2d_staging_hits: AtomicU64::new(0),
+            hugepage_h2d_staged_bytes: AtomicU64::new(0),
+            hardware_ici_ring_collectives: AtomicU64::new(0),
+            sparsecore_coo_dma_batches: AtomicU64::new(0),
+            megatron_tp_fusions: AtomicU64::new(0),
+            unelided_silicon_flops_retired: AtomicU64::new(0),
+            elided_algebraic_flops_retired: AtomicU64::new(0),
         }
     }
 
@@ -1083,7 +1116,7 @@ impl SharedTpuRuntimeState {
     /// `SparseCore` fusion counts, and zero-copy buffer-donation telemetry.
     #[must_use]
     pub fn graduation_telemetry_snapshot(&self) -> GraduationTelemetrySnapshot {
-        let cfg = crate::config::global_init_config();
+        let cfg = crate::config::resolved_global_init_config();
         let (hw_mode_raw, grad_policy_raw) =
             encode_dispatch_mode_and_policy(cfg.hw_dispatch_mode());
         let flr_state_raw = if self.phase5_telemetry_snapshot().sequencer_ready_mask != 0 {
@@ -1111,6 +1144,120 @@ impl SharedTpuRuntimeState {
             buffer_donation_hits: don_hits,
             buffer_donation_conflicts: don_conflicts,
             hbm_write_epoch: current_hal_hbm_write_epoch(),
+        }
+    }
+
+    /// Records the latest post-FLR microcode handshake outcome and active HIB firmware slot.
+    ///
+    /// # Arguments
+    ///
+    /// * `handshake_state` - Handshake state ordinal (`1` = `PreInitializedSkip`, `2` = `UploadedPostFlr`).
+    /// * `firmware_slot` - Active HIB firmware slot index (`0` or `1`).
+    pub fn record_post_flr_microcode_handshake(&self, handshake_state: u8, firmware_slot: u8) {
+        self.microcode_handshake_state
+            .store(u64::from(handshake_state), Ordering::Relaxed);
+        self.active_hib_firmware_slot
+            .store(u64::from(firmware_slot), Ordering::Relaxed);
+    }
+
+    /// Records a hugepage H2D staging slab transfer and active resident slab count.
+    ///
+    /// # Arguments
+    ///
+    /// * `active_slabs` - Number of currently resident hugepage staging slabs.
+    /// * `staged_bytes` - Payload bytes staged through hugepage DMA memory.
+    pub fn record_hugepage_h2d_staging(&self, active_slabs: u16, staged_bytes: u64) {
+        self.hugepage_active_slabs
+            .store(u64::from(active_slabs), Ordering::Relaxed);
+        self.hugepage_h2d_staging_hits
+            .fetch_add(1, Ordering::Relaxed);
+        self.hugepage_h2d_staged_bytes
+            .fetch_add(staged_bytes, Ordering::Relaxed);
+    }
+
+    /// Records a hardware HBM-to-HBM ICI ring collective launch across `active_channels` links.
+    ///
+    /// # Arguments
+    ///
+    /// * `active_channels` - Number of active bidirectional ICI ring links (`>= 1`).
+    pub fn record_hardware_ici_ring_collective(&self, active_channels: u16) {
+        self.ici_active_ring_channels
+            .store(u64::from(active_channels), Ordering::Relaxed);
+        self.hardware_ici_ring_collectives
+            .fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Records an un-elided `SC0..SC3` COO/CSR DMA batch dispatch.
+    ///
+    /// # Arguments
+    ///
+    /// * `subcore_mask` - Active `SparseCore` subcore bitmask (`0x0F` = `SC0..SC3`).
+    pub fn record_sparsecore_coo_dma_batch(&self, subcore_mask: u8) {
+        self.sparsecore_subcore_active_mask
+            .store(u64::from(subcore_mask), Ordering::Relaxed);
+        self.sparsecore_coo_dma_batches
+            .fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Records `count` fused `MegatronTpBlockFusionPass` subgraphs.
+    ///
+    /// # Arguments
+    ///
+    /// * `count` - Number of fused Megatron-TP subgraphs emitted during middle-end compilation.
+    pub fn record_megatron_tp_fusions(&self, count: u64) {
+        self.megatron_tp_fusions.fetch_add(count, Ordering::Relaxed);
+    }
+
+    /// Records retired FLOPs under either un-elided full-silicon or algebraically-elided provenance.
+    ///
+    /// # Arguments
+    ///
+    /// * `unelided` - `true` when `--xla_tpu_disable_dead_output_elision=true` is active.
+    /// * `flops` - Retired floating-point operation count.
+    pub fn record_silicon_flops_provenance(&self, unelided: bool, flops: u64) {
+        if unelided {
+            self.unelided_silicon_flops_retired
+                .fetch_add(flops, Ordering::Relaxed);
+        } else {
+            self.elided_algebraic_flops_retired
+                .fetch_add(flops, Ordering::Relaxed);
+        }
+    }
+
+    /// Captures a `64`-byte [`SiliconFrontierTelemetrySnapshot`] summarizing post-FLR microcode
+    /// handshake state, hugepage H2D staging counters, hardware ICI ring & `SC0..SC3` DMA counters,
+    /// `MegatronTpBlockFusionPass` counts, and un-elided vs. algebraically-elided FLOPs provenance.
+    #[must_use]
+    #[allow(clippy::cast_possible_truncation)]
+    pub fn silicon_frontier_telemetry_snapshot(&self) -> SiliconFrontierTelemetrySnapshot {
+        let cfg = crate::config::resolved_global_init_config();
+        let unelided_mode = u8::from(cfg.disable_dead_output_elision());
+        let subcore_mask =
+            (self.sparsecore_subcore_active_mask.load(Ordering::Relaxed) & 0xFF) as u8;
+        SiliconFrontierTelemetrySnapshot {
+            microcode_handshake_state: (self.microcode_handshake_state.load(Ordering::Relaxed)
+                & 0xFF) as u8,
+            active_hib_firmware_slot: (self.active_hib_firmware_slot.load(Ordering::Relaxed) & 0xFF)
+                as u8,
+            unelided_execution_mode: unelided_mode,
+            active_sparsecore_subcore_mask: subcore_mask,
+            hugepage_active_slabs: (self.hugepage_active_slabs.load(Ordering::Relaxed) & 0xFFFF)
+                as u16,
+            ici_active_ring_channels: (self.ici_active_ring_channels.load(Ordering::Relaxed)
+                & 0xFFFF) as u16,
+            hugepage_h2d_staging_hits: self.hugepage_h2d_staging_hits.load(Ordering::Relaxed),
+            hugepage_h2d_staged_bytes: self.hugepage_h2d_staged_bytes.load(Ordering::Relaxed),
+            hardware_ici_ring_collectives: self
+                .hardware_ici_ring_collectives
+                .load(Ordering::Relaxed),
+            sparsecore_coo_dma_batches: self.sparsecore_coo_dma_batches.load(Ordering::Relaxed),
+            megatron_tp_fusions: self.megatron_tp_fusions.load(Ordering::Relaxed),
+            unelided_silicon_flops_retired: self
+                .unelided_silicon_flops_retired
+                .load(Ordering::Relaxed),
+            elided_algebraic_flops_retired: self
+                .elided_algebraic_flops_retired
+                .load(Ordering::Relaxed),
         }
     }
 }
@@ -1166,6 +1313,43 @@ pub struct GraduationTelemetrySnapshot {
 }
 
 const _: () = assert!(size_of::<GraduationTelemetrySnapshot>() == 64);
+
+/// C-ABI `64`-byte silicon frontier telemetry snapshot (`LibTpuSiliconFrontierTelemetry`).
+///
+/// Summarizes post-FLR microcode handshake state, hugepage H2D staging, hardware ICI ring,
+/// `SC0..SC3` COO DMA, Megatron-TP fusion, and un-elided vs. algebraically-elided FLOPs telemetry.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct SiliconFrontierTelemetrySnapshot {
+    /// Post-FLR microcode handshake state (`0` = Cold, `1` = `PreInitializedSkip`, `2` = `UploadedPostFlr`).
+    pub microcode_handshake_state: u8,
+    /// Active HIB firmware slot ordinal (`0` or `1`).
+    pub active_hib_firmware_slot: u8,
+    /// Active dead-output elision override (`0` = `AlgebraicallyOptimized`, `1` = `UnelidedFullSilicon`).
+    pub unelided_execution_mode: u8,
+    /// Active `SparseCore` subcore bitmask (`0x0F` = `SC0..SC3`).
+    pub active_sparsecore_subcore_mask: u8,
+    /// Currently resident hugepage H2D staging slabs (`0..=64`).
+    pub hugepage_active_slabs: u16,
+    /// Active bidirectional hardware ICI ring channels (`0..=16`).
+    pub ici_active_ring_channels: u16,
+    /// Cumulative hugepage H2D staging slab hits (`u64`).
+    pub hugepage_h2d_staging_hits: u64,
+    /// Cumulative hugepage H2D staged byte volume (`u64`).
+    pub hugepage_h2d_staged_bytes: u64,
+    /// Cumulative hardware HBM-to-HBM ICI ring collective dispatches (`u64`).
+    pub hardware_ici_ring_collectives: u64,
+    /// Cumulative `SC0..SC3` un-elided COO/CSR DMA batches executed (`u64`).
+    pub sparsecore_coo_dma_batches: u64,
+    /// Cumulative `MegatronTpBlockFusionPass` fused subgraphs (`u64`).
+    pub megatron_tp_fusions: u64,
+    /// Cumulative un-elided physical/emulated silicon FLOPs retired (`u64`).
+    pub unelided_silicon_flops_retired: u64,
+    /// Cumulative algebraically-elided FLOPs retired (`u64`).
+    pub elided_algebraic_flops_retired: u64,
+}
+
+const _: () = assert!(size_of::<SiliconFrontierTelemetrySnapshot>() == 64);
 
 /// Encodes a [`crate::config::HardwareDispatchMode`] into `(hw_mode_raw, graduation_policy_raw)`.
 ///
@@ -2359,5 +2543,26 @@ mod tests {
         state.record_sparsecore_embedding_fusions(0);
         state.record_sparsecore_embedding_fusions(3);
         assert_eq!(state.fusion_pass_stats().1, 3);
+
+        state.record_post_flr_microcode_handshake(2, 1);
+        state.record_hugepage_h2d_staging(4, 1_073_741_824);
+        state.record_hardware_ici_ring_collective(4);
+        state.record_sparsecore_coo_dma_batch(0x0F);
+        state.record_megatron_tp_fusions(2);
+        state.record_silicon_flops_provenance(true, 8_796_093_022_208);
+        state.record_silicon_flops_provenance(false, 2_147_483_648);
+        let frontier = state.silicon_frontier_telemetry_snapshot();
+        assert_eq!(frontier.microcode_handshake_state, 2);
+        assert_eq!(frontier.active_hib_firmware_slot, 1);
+        assert_eq!(frontier.active_sparsecore_subcore_mask, 0x0F);
+        assert_eq!(frontier.hugepage_active_slabs, 4);
+        assert_eq!(frontier.ici_active_ring_channels, 4);
+        assert_eq!(frontier.hugepage_h2d_staging_hits, 1);
+        assert_eq!(frontier.hugepage_h2d_staged_bytes, 1_073_741_824);
+        assert_eq!(frontier.hardware_ici_ring_collectives, 1);
+        assert_eq!(frontier.sparsecore_coo_dma_batches, 1);
+        assert_eq!(frontier.megatron_tp_fusions, 2);
+        assert_eq!(frontier.unelided_silicon_flops_retired, 8_796_093_022_208);
+        assert_eq!(frontier.elided_algebraic_flops_retired, 2_147_483_648);
     }
 }

@@ -9,7 +9,9 @@ use super::optimizers::SparseCoreOptimizerConfig;
 use crate::error::{LibTpuError, LibTpuResult};
 use crate::proto::SparseCoreTileExecutionScheduleProto;
 use crate::types::{
-    ElementType, SpMemAddress, SpmemAddress, SyncFlagId, SyncFlagIndex, TpuGeneration,
+    CooDedupBucketCount, ElementType, EmbeddingMutationResidency, SpMemAddress,
+    SparseCoreDmaQueueId, SparseCoreSubcoreMask, SpmemAddress, SyncFlagId, SyncFlagIndex,
+    TpuGeneration,
 };
 
 /// Single sparse coordinate lookup entry `(sample_id, row_id, weight)` (`CooSparseEntry`).
@@ -440,6 +442,326 @@ impl EmbeddingGatherDedupEngine {
                 }
             }
         }
+    }
+}
+
+/// Per-subcore (`SC0..SC3`) hardware COO/CSR bucket-sort, key-dedup, and double-buffered `SPMEM`
+/// DMA descriptor (`SubcoreCooDmaDescriptor`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct SubcoreCooDmaDescriptor {
+    /// Physical `SparseCore` subcore index (`0..4`, sharded via `row_id % active_subcores`).
+    pub subcore_index: u8,
+    /// Hardware COO/CSR DMA queue identifier (`0..8`).
+    pub dma_queue_id: SparseCoreDmaQueueId,
+    /// Primary (`ping`) scratchpad `SPMEM` window base offset.
+    pub spmem_ping_window: SpmemAddress,
+    /// Secondary (`pong`) scratchpad `SPMEM` window base offset for double-buffered overlap.
+    pub spmem_pong_window: SpmemAddress,
+    /// Active `SPMEM` byte requirement per double-buffered tile on this subcore.
+    pub spmem_tile_bytes: usize,
+    /// Hardware radix/hash bucket count used for COO key deduplication.
+    pub dedup_bucket_count: CooDedupBucketCount,
+    /// Sorted unique vocabulary row IDs assigned to this subcore (`row_id % active_subcores == subcore_index`).
+    pub unique_row_ids: Vec<u32>,
+    /// Coalesced `[unique_row_ids.len() * embedding_dim]` gradient slice for single-write optimizer updates.
+    pub coalesced_gradients: Vec<f32>,
+    /// Binary `SparseCoreV2Codec` (`16` B) or `SparseCoreV3Codec` (`24` B) instruction bundle stream.
+    pub encoded_bitstream: Vec<u8>,
+}
+
+/// Complete multi-subcore (`SC0..SC3`) un-elided `1M+`-row embedding mutation & `SyncFlag` overlap
+/// schedule (`UnelidedSparseCoreDmaPlan`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct UnelidedSparseCoreDmaPlan {
+    /// Target Cloud TPU generation (`V4`, `V5e`, `V5p`, `V6e`, `V7x`).
+    pub generation: TpuGeneration,
+    /// Table mutation residency mode (`InPlaceDonatedHbm` or `PhysicalSparseCoreDma`).
+    pub residency: EmbeddingMutationResidency,
+    /// Active `SC0..SC3` subcore bitmask.
+    pub active_subcore_mask: SparseCoreSubcoreMask,
+    /// Per-subcore COO/CSR sort-and-dedup DMA descriptors (`SC0..SC3`).
+    pub subcore_descriptors: Vec<SubcoreCooDmaDescriptor>,
+    /// Hardware `SyncFlag` signaled when `SparseCore` forward gather completes for `TC0`/`TC1`.
+    pub forward_tc_sync_flag: SyncFlagIndex,
+    /// Hardware `SyncFlag` signaled when `TC0`/`TC1` dense backward gradients arrive for `SC0..SC3`.
+    pub backward_sc_sync_flag: SyncFlagIndex,
+    /// Hardware `SyncFlag` enabling step `t + 1` embedding lookup prefetch overlap with step `t` scatter.
+    pub next_step_prefetch_sync_flag: SyncFlagIndex,
+    /// Total full-table clone bytes allocated (`0` for un-elided donated / physical DMA mutations).
+    pub cloned_table_bytes: usize,
+}
+
+/// Bare-metal `SC0..SC3` COO/CSR bucket-sort, key-deduplication, and double-buffered `SPMEM`
+/// optimizer update engine (`SparseCoreCooDmaQueueEngine`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SparseCoreCooDmaQueueEngine {
+    /// Target Cloud TPU generation (`V4`..`V7x`).
+    pub generation: TpuGeneration,
+    /// Logical TPU device ordinal for diagnostic attribution.
+    pub device_id: u32,
+    /// Per-subcore `SPMEM` scratchpad capacity in bytes (`262_144` or `524_288`).
+    pub spmem_capacity_bytes: usize,
+}
+
+impl SparseCoreCooDmaQueueEngine {
+    /// Constructs a [`SparseCoreCooDmaQueueEngine`] for `generation` and `device_id`.
+    ///
+    /// # Arguments
+    ///
+    /// * `generation` - Target [`TpuGeneration`].
+    /// * `device_id` - Logical TPU device ordinal.
+    #[must_use]
+    pub const fn new(generation: TpuGeneration, device_id: u32) -> Self {
+        let cap = if matches!(generation, TpuGeneration::V6e | TpuGeneration::V7x) {
+            524_288
+        } else {
+            262_144
+        };
+        Self {
+            generation,
+            device_id,
+            spmem_capacity_bytes: cap,
+        }
+    }
+
+    /// Partitions `entries` across physical subcores `SC0..SC3` (`row_id % num_subcores`), performs
+    /// hardware-equivalent COO bucket-sort and key deduplication (`dedup_buckets`), double-buffers
+    /// ping/pong `SpmemAddress` scratchpad windows across any of the 19
+    /// [`crate::compiler::sparsecore::SparseCoreGradientOptimizer`] schedules, emits `16`-byte V2 or
+    /// `24`-byte V3 descriptors with bidirectional `SyncFlag` overlap, and mutates `table` +
+    /// `slot0..2` directly in-place with **zero** full-table clones.
+    ///
+    /// # Arguments
+    ///
+    /// * `table_rows` - Total vocabulary row count (`>= 1`, e.g., `1_000_000+`).
+    /// * `embedding_dim` - Embedding vector width (`>= 1`).
+    /// * `unsplit_tile_rows` - Requested unsplit tile row count prior to `SpmemScratchpadTiler` splitting (`>= 1`).
+    /// * `dedup_buckets` - Validated [`CooDedupBucketCount`] power-of-two bucket count.
+    /// * `base_dma_queue` - Base [`SparseCoreDmaQueueId`] (`0..8`).
+    /// * `residency` - [`EmbeddingMutationResidency`] (`InPlaceDonatedHbm` or `PhysicalSparseCoreDma`).
+    /// * `entries` - COO sparse lookup/update entries `(sample_id, row_id, weight)`.
+    /// * `upstream_grad` - Upstream `[batch_size * embedding_dim]` activation gradients.
+    /// * `batch_size` - Number of samples in `upstream_grad` (`>= 1`).
+    /// * `opt_config` - [`SparseCoreOptimizerConfig`] selecting any of the 19 optimizer schedules.
+    /// * `table` - Mutable `[table_rows * embedding_dim]` HBM embedding table updated in place.
+    /// * `slot0` - Mutable primary optimizer state buffer updated in place.
+    /// * `slot1` - Mutable secondary optimizer state buffer updated in place.
+    /// * `slot2` - Mutable tertiary optimizer state buffer updated in place.
+    /// * `base_sync_flag` - Base [`SyncFlagIndex`] (`fwd = base`, `bwd = base + 1`, `prefetch_next = base + 2`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LibTpuError::SparseCoreCooDmaQueueError`] if `generation` lacks `SparseCore` units,
+    /// `table_rows == 0`, `embedding_dim == 0`, `batch_size == 0`, any COO entry is out of bounds,
+    /// `base_sync_flag` is invalid, or the unsplit tile `spmem_required_bytes` exceeds the subcore's
+    /// double-buffered `spmem_capacity_bytes`.
+    #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+    pub fn plan_and_execute_unelided_update(
+        &self,
+        table_rows: usize,
+        embedding_dim: usize,
+        unsplit_tile_rows: usize,
+        dedup_buckets: CooDedupBucketCount,
+        base_dma_queue: SparseCoreDmaQueueId,
+        residency: EmbeddingMutationResidency,
+        entries: &[CooSparseEntry],
+        upstream_grad: &[f32],
+        batch_size: usize,
+        opt_config: &SparseCoreOptimizerConfig,
+        table: &mut [f32],
+        slot0: &mut [f32],
+        slot1: &mut [f32],
+        slot2: &mut [f32],
+        base_sync_flag: SyncFlagIndex,
+    ) -> LibTpuResult<UnelidedSparseCoreDmaPlan> {
+        let sc_per_chip = self.generation.sparse_cores_per_chip();
+        if sc_per_chip == 0 {
+            return Err(LibTpuError::sparse_core_coo_dma_queue_error(
+                self.device_id,
+                0,
+                table_rows,
+                entries.len(),
+                0,
+                self.spmem_capacity_bytes,
+                format!("Generation {} has zero SparseCore units", self.generation),
+            ));
+        }
+        if table_rows == 0 || embedding_dim == 0 || batch_size == 0 {
+            return Err(LibTpuError::sparse_core_coo_dma_queue_error(
+                self.device_id,
+                0,
+                table_rows,
+                entries.len(),
+                0,
+                self.spmem_capacity_bytes,
+                String::from("table_rows, embedding_dim, and batch_size must all be >= 1"),
+            ));
+        }
+        if base_sync_flag.0 == 0 || base_sync_flag.0 > u32::from(u16::MAX - 2) {
+            return Err(LibTpuError::sparse_core_coo_dma_queue_error(
+                self.device_id,
+                0,
+                table_rows,
+                entries.len(),
+                0,
+                self.spmem_capacity_bytes,
+                format!("Invalid base SyncFlagIndex {}", base_sync_flag.0),
+            ));
+        }
+        if upstream_grad.len() < batch_size.saturating_mul(embedding_dim) {
+            return Err(LibTpuError::sparse_core_coo_dma_queue_error(
+                self.device_id,
+                0,
+                table_rows,
+                entries.len(),
+                0,
+                self.spmem_capacity_bytes,
+                format!(
+                    "upstream_grad length {} < batch_size * embedding_dim ({})",
+                    upstream_grad.len(),
+                    batch_size.saturating_mul(embedding_dim)
+                ),
+            ));
+        }
+
+        let opt_slots = opt_config.optimizer.state_slot_count() as usize;
+        let bytes_per_row = embedding_dim
+            .saturating_mul(4)
+            .saturating_mul(1_usize.saturating_add(opt_slots));
+        // Double-buffering reserves half of `spmem_capacity_bytes` for `ping` and half for `pong`.
+        let half_spmem_cap = (self.spmem_capacity_bytes / 2).max(1);
+        let spmem_required_bytes = unsplit_tile_rows.max(1).saturating_mul(bytes_per_row);
+        if spmem_required_bytes > half_spmem_cap {
+            return Err(LibTpuError::sparse_core_coo_dma_queue_error(
+                self.device_id,
+                0,
+                table_rows,
+                entries.len(),
+                spmem_required_bytes,
+                half_spmem_cap,
+                format!(
+                    "Unsplit tile ({unsplit_tile_rows} rows x {bytes_per_row} B = {spmem_required_bytes} B) exceeds double-buffered SPMEM window ({half_spmem_cap} B) before SpmemScratchpadTiler splitting"
+                ),
+            ));
+        }
+
+        // Physical SparseCore architectures partition across `SC0..SC3` (4 subcores on V4/V5p/V7x, 2 on V5e/V6e -> up to 4 subcore queues).
+        let num_subcores = if sc_per_chip >= 4 { 4_usize } else { 2_usize };
+        let mut sharded_entries: Vec<Vec<CooSparseEntry>> = vec![Vec::new(); num_subcores];
+        for entry in entries {
+            if (entry.sample_id as usize) >= batch_size || (entry.row_id as usize) >= table_rows {
+                return Err(LibTpuError::sparse_core_coo_dma_queue_error(
+                    self.device_id,
+                    0,
+                    table_rows,
+                    entries.len(),
+                    spmem_required_bytes,
+                    half_spmem_cap,
+                    format!(
+                        "COO entry (sample={}, row={}) out of bounds (batch_size={batch_size}, table_rows={table_rows})",
+                        entry.sample_id, entry.row_id
+                    ),
+                ));
+            }
+            let sc_slot = (entry.row_id as usize) % num_subcores;
+            sharded_entries
+                .get_mut(sc_slot)
+                .into_iter()
+                .for_each(|bucket| bucket.push(*entry));
+        }
+
+        let fwd_sync = base_sync_flag;
+        let bwd_sync = SyncFlagId(base_sync_flag.0 + 1);
+        let prefetch_sync = SyncFlagId(base_sync_flag.0 + 2);
+        let pipe = SparseCoreTensorCoreSyncPipeline::new(self.generation);
+        let vocab_u32 = u32::try_from(table_rows).unwrap_or(u32::MAX);
+        let pong_offset_u32 = u32::try_from(half_spmem_cap).unwrap_or(131_072);
+
+        let mut active_mask = SparseCoreSubcoreMask::empty();
+        let mut descriptors = Vec::with_capacity(num_subcores);
+
+        for (sc_idx, sub_entries) in sharded_entries.iter().enumerate() {
+            #[allow(clippy::cast_possible_truncation)]
+            let sc_u8 = sc_idx as u8;
+            let mask_bit = match sc_idx {
+                0 => SparseCoreSubcoreMask::SC0,
+                1 => SparseCoreSubcoreMask::SC1,
+                2 => SparseCoreSubcoreMask::SC2,
+                _ => SparseCoreSubcoreMask::SC3,
+            };
+            active_mask |= mask_bit;
+            let q_raw = (base_dma_queue.as_u8().saturating_add(sc_u8)) % 8;
+            let dma_q = SparseCoreDmaQueueId(q_raw);
+
+            // Bucket-sort by `(row_id % dedup_buckets, row_id, sample_id)` then build CSR & coalesce
+            let bucket_mod = dedup_buckets.0;
+            let mut bucketed = sub_entries.clone();
+            bucketed.sort_by_key(|e| (e.row_id % bucket_mod, e.row_id, e.sample_id));
+            let csr = CooCsrSorter::sort_and_dedup(batch_size, vocab_u32, &bucketed)?;
+            let coalesced = EmbeddingGatherDedupEngine::backward_coalesce_gradients(
+                upstream_grad,
+                embedding_dim,
+                &csr,
+            );
+
+            SparseCoreTensorCoreSyncPipeline::apply_dedup_optimizer_updates(
+                embedding_dim,
+                &csr,
+                upstream_grad,
+                opt_config,
+                table,
+                slot0,
+                slot1,
+                slot2,
+            );
+
+            let tile_bytes = csr
+                .unique_row_ids
+                .len()
+                .max(1)
+                .saturating_mul(bytes_per_row)
+                .min(half_spmem_cap);
+            let spmem_window_a = SpmemAddress(0);
+            let spmem_window_b = SpmemAddress(pong_offset_u32);
+            let bitstream = pipe.encode_coupled_bitstream(
+                opt_config.optimizer.opcode_id(),
+                spmem_window_a,
+                u32::try_from(tile_bytes).unwrap_or(4096),
+                fwd_sync,
+                bwd_sync,
+                prefetch_sync,
+            );
+
+            descriptors.push(SubcoreCooDmaDescriptor {
+                subcore_index: sc_u8,
+                dma_queue_id: dma_q,
+                spmem_ping_window: spmem_window_a,
+                spmem_pong_window: spmem_window_b,
+                spmem_tile_bytes: tile_bytes,
+                dedup_bucket_count: dedup_buckets,
+                unique_row_ids: csr.unique_row_ids,
+                coalesced_gradients: coalesced,
+                encoded_bitstream: bitstream,
+            });
+        }
+
+        let effective_residency = match residency {
+            EmbeddingMutationResidency::ProbedDeltaElided => {
+                EmbeddingMutationResidency::InPlaceDonatedHbm
+            }
+            other => other,
+        };
+
+        Ok(UnelidedSparseCoreDmaPlan {
+            generation: self.generation,
+            residency: effective_residency,
+            active_subcore_mask: active_mask,
+            subcore_descriptors: descriptors,
+            forward_tc_sync_flag: fwd_sync,
+            backward_sc_sync_flag: bwd_sync,
+            next_step_prefetch_sync_flag: prefetch_sync,
+            cloned_table_bytes: 0,
+        })
     }
 }
 
@@ -998,6 +1320,303 @@ mod tests {
                 )
                 .is_err()
         );
+        Ok(())
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn test_unelided_sc0_sc3_coo_dma_queue_engine_all_optimizers_and_errors() -> LibTpuResult<()> {
+        let buckets = CooDedupBucketCount::new(64)?;
+        let dma_q = SparseCoreDmaQueueId::new(1)?;
+        let entries = [
+            CooSparseEntry {
+                sample_id: 0,
+                row_id: 0,
+                weight: 1.0,
+            },
+            CooSparseEntry {
+                sample_id: 0,
+                row_id: 1,
+                weight: 0.5,
+            },
+            CooSparseEntry {
+                sample_id: 1,
+                row_id: 2,
+                weight: 1.0,
+            },
+            CooSparseEntry {
+                sample_id: 1,
+                row_id: 3,
+                weight: 1.0,
+            },
+            CooSparseEntry {
+                sample_id: 1,
+                row_id: 1,
+                weight: 1.5,
+            },
+        ];
+        let upstream_grad = vec![0.25_f32; 2 * 4];
+
+        // 1. Generation without SparseCore (V2) -> SparseCoreCooDmaQueueError
+        let v2_eng = SparseCoreCooDmaQueueEngine::new(TpuGeneration::V2, 0);
+        let mut tbl = vec![1.0_f32; 8 * 4];
+        let mut s0 = vec![0.1_f32; 8 * 4];
+        let mut s1 = vec![0.1_f32; 8 * 4];
+        let mut s2 = vec![0.1_f32; 8 * 4];
+        let adagrad_cfg = SparseCoreOptimizerConfig::new(
+            SparseCoreGradientOptimizer::Adagrad { epsilon: 1.0e-8 },
+            0.05,
+        );
+        assert!(matches!(
+            v2_eng.plan_and_execute_unelided_update(
+                8,
+                4,
+                4,
+                buckets,
+                dma_q,
+                EmbeddingMutationResidency::InPlaceDonatedHbm,
+                &entries,
+                &upstream_grad,
+                2,
+                &adagrad_cfg,
+                &mut tbl,
+                &mut s0,
+                &mut s1,
+                &mut s2,
+                SyncFlagId(4),
+            ),
+            Err(LibTpuError::SparseCoreCooDmaQueueError(_))
+        ));
+
+        // 2. Validation errors: zero dims, bad SyncFlag, short upstream_grad, SPMEM overflow, OOB COO entry
+        let v5p_eng = SparseCoreCooDmaQueueEngine::new(TpuGeneration::V5p, 0);
+        for (rows, dim, bsz, sf, grad_len, tile_rows, oob_row) in [
+            (
+                0_usize,
+                4_usize,
+                2_usize,
+                SyncFlagId(4),
+                8_usize,
+                4_usize,
+                0_u32,
+            ),
+            (8, 0, 2, SyncFlagId(4), 8, 4, 0),
+            (8, 4, 0, SyncFlagId(4), 8, 4, 0),
+            (8, 4, 2, SyncFlagId(0), 8, 4, 0),
+            (8, 4, 2, SyncFlagId(u32::from(u16::MAX)), 8, 4, 0),
+            (8, 4, 2, SyncFlagId(4), 2, 4, 0),
+            (8, 4, 2, SyncFlagId(4), 8, 50_000, 0),
+            (8, 4, 2, SyncFlagId(4), 8, 4, 99),
+        ] {
+            let bad_entries = [CooSparseEntry {
+                sample_id: 0,
+                row_id: oob_row,
+                weight: 1.0,
+            }];
+            let bad_grad = vec![0.1_f32; grad_len];
+            assert!(matches!(
+                v5p_eng.plan_and_execute_unelided_update(
+                    rows,
+                    dim,
+                    tile_rows,
+                    buckets,
+                    dma_q,
+                    EmbeddingMutationResidency::PhysicalSparseCoreDma,
+                    &bad_entries,
+                    &bad_grad,
+                    bsz,
+                    &adagrad_cfg,
+                    &mut tbl,
+                    &mut s0,
+                    &mut s1,
+                    &mut s2,
+                    sf,
+                ),
+                Err(LibTpuError::SparseCoreCooDmaQueueError(_))
+            ));
+        }
+
+        // OOB sample_id branch
+        let oob_sample = [CooSparseEntry {
+            sample_id: 5,
+            row_id: 0,
+            weight: 1.0,
+        }];
+        assert!(matches!(
+            v5p_eng.plan_and_execute_unelided_update(
+                8,
+                4,
+                4,
+                buckets,
+                dma_q,
+                EmbeddingMutationResidency::PhysicalSparseCoreDma,
+                &oob_sample,
+                &upstream_grad,
+                2,
+                &adagrad_cfg,
+                &mut tbl,
+                &mut s0,
+                &mut s1,
+                &mut s2,
+                SyncFlagId(4),
+            ),
+            Err(LibTpuError::SparseCoreCooDmaQueueError(_))
+        ));
+
+        // 3. Execute V2 (4-subcore V5p & 2-subcore V5e) and V3 (2-subcore V6e & 4-subcore V7x) across all 19 optimizers
+        for (tpu_gen, expected_subcores, bundle_bytes, res_mode) in [
+            (
+                TpuGeneration::V5p,
+                4_usize,
+                16_usize,
+                EmbeddingMutationResidency::PhysicalSparseCoreDma,
+            ),
+            (
+                TpuGeneration::V5e,
+                2_usize,
+                16_usize,
+                EmbeddingMutationResidency::ProbedDeltaElided,
+            ),
+            (
+                TpuGeneration::V6e,
+                2_usize,
+                24_usize,
+                EmbeddingMutationResidency::InPlaceDonatedHbm,
+            ),
+            (
+                TpuGeneration::V7x,
+                4_usize,
+                24_usize,
+                EmbeddingMutationResidency::PhysicalSparseCoreDma,
+            ),
+        ] {
+            let eng = SparseCoreCooDmaQueueEngine::new(tpu_gen, 0);
+            let all_19 = [
+                SparseCoreGradientOptimizer::Sgd,
+                SparseCoreGradientOptimizer::Adagrad { epsilon: 1.0e-8 },
+                SparseCoreGradientOptimizer::AdagradMomentum {
+                    momentum: 0.9,
+                    use_nesterov: true,
+                    exponent: 2.0,
+                    beta2: 0.99,
+                    epsilon: 1.0e-8,
+                },
+                SparseCoreGradientOptimizer::BoundedAdagrad {
+                    update_accumulator_first: true,
+                    max_var_update: 1.0,
+                    max_accumulator: 10.0,
+                },
+                SparseCoreGradientOptimizer::MdlAdagradLight {
+                    l2: 1.0e-4,
+                    lr_power: -0.5,
+                    min_servable_mdl_benefit: 0.01,
+                    mdl_benefit_rampup_coeff: 0.5,
+                },
+                SparseCoreGradientOptimizer::FrequencyAwareAdagrad {
+                    l1_regularization_strength: 1.0e-4,
+                    l2_regularization_strength: 1.0e-4,
+                    probability_exponent: 0.5,
+                    max_lr_multiplier: 4.0,
+                    accumulator_decay: 0.99,
+                },
+                SparseCoreGradientOptimizer::ProximalAdagrad {
+                    l1: 1.0e-4,
+                    l2: 1.0e-4,
+                },
+                SparseCoreGradientOptimizer::Adam {
+                    beta1: 0.9,
+                    beta2: 0.999,
+                    epsilon: 1.0e-8,
+                    use_non_lazy_adam: false,
+                    use_sum_inside_sqrt: true,
+                },
+                SparseCoreGradientOptimizer::Ftrl {
+                    l1: 1.0e-4,
+                    l2: 1.0e-4,
+                    lr_power: -0.5,
+                    beta: 1.0,
+                    multiply_linear_by_lr: false,
+                },
+                SparseCoreGradientOptimizer::Lion {
+                    beta1: 0.9,
+                    beta2: 0.99,
+                },
+                SparseCoreGradientOptimizer::Momentum {
+                    momentum: 0.9,
+                    use_nesterov: true,
+                },
+                SparseCoreGradientOptimizer::RmsProp {
+                    rho: 0.9,
+                    momentum: 0.0,
+                    epsilon: 1.0e-8,
+                },
+                SparseCoreGradientOptimizer::CenteredRmsProp {
+                    rho: 0.9,
+                    momentum: 0.0,
+                    epsilon: 1.0e-8,
+                },
+                SparseCoreGradientOptimizer::OnlineYogi {
+                    l1: 1.0e-4,
+                    l2: 1.0e-4,
+                    beta2: 0.999,
+                },
+                SparseCoreGradientOptimizer::ProximalYogi {
+                    l1: 1.0e-4,
+                    l2: 1.0e-4,
+                    beta1: 0.9,
+                    beta2: 0.999,
+                    epsilon: 1.0e-8,
+                },
+                SparseCoreGradientOptimizer::Assign,
+                SparseCoreGradientOptimizer::FrequencyEstimator {
+                    tau: 10.0,
+                    max_delta: 5.0,
+                    outlier_threshold: 100.0,
+                    weight_exponent: 0.5,
+                },
+                SparseCoreGradientOptimizer::UserDefinedProgram {
+                    program: Box::default(),
+                },
+                SparseCoreGradientOptimizer::Adadelta {
+                    rho: 0.95,
+                    epsilon: 1.0e-6,
+                },
+            ];
+            for opt in all_19 {
+                let cfg = SparseCoreOptimizerConfig::new(opt, 0.01);
+                let mut w_buf = vec![1.0_f32; 8 * 4];
+                let mut a_buf = vec![0.1_f32; 8 * 4];
+                let mut b_buf = vec![0.1_f32; 8 * 4];
+                let mut c_buf = vec![0.1_f32; 8 * 4];
+                let plan = eng.plan_and_execute_unelided_update(
+                    8,
+                    4,
+                    4,
+                    buckets,
+                    dma_q,
+                    res_mode,
+                    &entries,
+                    &upstream_grad,
+                    2,
+                    &cfg,
+                    &mut w_buf,
+                    &mut a_buf,
+                    &mut b_buf,
+                    &mut c_buf,
+                    SyncFlagId(10),
+                )?;
+                assert_eq!(plan.cloned_table_bytes, 0);
+                assert_eq!(plan.subcore_descriptors.len(), expected_subcores);
+                assert_eq!(
+                    plan.active_subcore_mask.active_subcore_count() as usize,
+                    expected_subcores
+                );
+                for desc in &plan.subcore_descriptors {
+                    assert_eq!(desc.encoded_bitstream.len() % bundle_bytes, 0);
+                    assert_ne!(desc.spmem_pong_window.0, desc.spmem_ping_window.0);
+                }
+            }
+        }
         Ok(())
     }
 }

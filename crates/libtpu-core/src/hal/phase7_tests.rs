@@ -939,6 +939,7 @@ module @hw_add {
         )?;
         assert_eq!(acks.len(), 2);
 
+        hal.execute_program(DeviceId(0), &prog, &[a, b], &[out])?;
         assert!(
             hal.execute_program(DeviceId(0), &prog, &[a, b], &[])
                 .is_err()
@@ -981,13 +982,63 @@ module @hw_add {
         hal.deallocate_device_memory(DeviceId(0), out)?;
         hal.deallocate_device_memory(DeviceId(0), d2d_dst)?;
 
-        let _ = BAR2_INPUT_ADDR_TABLE_OFFSET;
-        let _ = BAR2_INPUT_COUNT_CSR_OFFSET;
-        let _ = BAR2_INPUT_LEN_TABLE_OFFSET;
-        let _ = BAR2_OUTPUT_ADDR_TABLE_OFFSET;
-        let _ = BAR2_OUTPUT_COUNT_CSR_OFFSET;
-        let _ = BAR2_OUTPUT_LEN_TABLE_OFFSET;
-        let _ = BAR2_SC_IMEM_LEN_CSR_OFFSET;
+        // Exercise `VirtualVfioGasketDevice` BAR2 `ExecuteImem` (`opcode = 3`) input/output table & SparseCore CSR branch
+        let vdev_sc =
+            VirtualVfioGasketDevice::new(TpuGeneration::V5p, 1, VirtualIciTorusFabric::new());
+        let nop_bundle = LloBundle {
+            generation: TpuGeneration::V5p,
+            ..LloBundle::default()
+        };
+        let tc_bytes = encode_bundle_for_generation(TpuGeneration::V5p, &nop_bundle);
+        let sc_bytes = SparseCoreV2Codec::encode(&SparseCoreV2Instruction {
+            subcore: SparseCoreSubcoreKind::Tec,
+            op: SparseCoreOp::SpmemGatherDma,
+            optimizer_id: 0,
+            spmem_offset: 0,
+            hbm_page_offset: 0,
+            transfer_bytes: 16,
+            sync_flag_id: 1,
+        });
+        {
+            let hbm0 = vdev_sc.chip_hbm(DeviceId(0));
+            let mut g = hbm0.lock();
+            g.write_bytes(HBM_IMEM_TENSORCORE_BASE, &tc_bytes);
+            g.write_bytes(HBM_IMEM_SPARSECORE_BASE, &sc_bytes);
+        }
+        vdev_sc.mmio_write_u64(2, MmioOffset(BAR2_INPUT_COUNT_CSR_OFFSET), 1)?;
+        vdev_sc.mmio_write_u64(2, MmioOffset(BAR2_INPUT_ADDR_TABLE_OFFSET), 0x10_0000)?;
+        vdev_sc.mmio_write_u64(2, MmioOffset(BAR2_INPUT_LEN_TABLE_OFFSET), 16)?;
+        vdev_sc.mmio_write_u64(2, MmioOffset(BAR2_OUTPUT_COUNT_CSR_OFFSET), 1)?;
+        vdev_sc.mmio_write_u64(2, MmioOffset(BAR2_OUTPUT_ADDR_TABLE_OFFSET), 0x20_0000)?;
+        vdev_sc.mmio_write_u64(2, MmioOffset(BAR2_OUTPUT_LEN_TABLE_OFFSET), 16)?;
+        vdev_sc.mmio_write_u64(
+            2,
+            MmioOffset(BAR2_SC_IMEM_LEN_CSR_OFFSET),
+            u64::try_from(sc_bytes.len()).unwrap_or(0),
+        )?;
+        let exec_desc = HardwareDmaCommandDescriptor::new(
+            3,
+            0,
+            1,
+            0,
+            0,
+            u64::try_from(tc_bytes.len()).unwrap_or(0),
+            0,
+            1,
+            1,
+        );
+        for (w_idx, chunk) in exec_desc.to_bytes().chunks_exact(8).enumerate() {
+            let mut b8 = [0_u8; 8];
+            b8.copy_from_slice(chunk);
+            vdev_sc.mmio_write_u64(
+                2,
+                MmioOffset(
+                    BAR2_DMA_RING_OFFSET + u64::try_from(w_idx).unwrap_or(0).saturating_mul(8),
+                ),
+                u64::from_le_bytes(b8),
+            )?;
+        }
+        vdev_sc.mmio_write_u64(0, MmioOffset(BAR0_CSR_HBM_DMA_RING_TAIL), 1)?;
         let _ = HBM_XPLANE_TRACE_RING_BASE;
     }
 
@@ -1105,6 +1156,10 @@ impl SyscallProvider for StepFaultSyscalls {
     fn is_hardware_emulated_device(&self) -> bool {
         true
     }
+
+    fn is_real_posix_kernel_driver(&self) -> bool {
+        self.fail_at_step == 0
+    }
 }
 
 #[test]
@@ -1115,6 +1170,19 @@ fn phase7_100_percent_branch_and_line_closure() -> LibTpuResult<()> {
     assert_eq!(sim.allocated_block_size(DeviceId(0), DeviceAddress(0)), 256);
     assert_eq!(ZeroDevFdSyscalls.mmio_read_u64(0, MmioOffset(0))?, 0);
     ZeroDevFdSyscalls.mmio_write_u64(0, MmioOffset(0), 1)?;
+    assert_eq!(
+        ZeroDevFdSyscalls.try_fast_dma_h2d(DeviceId(0), 0, &[], 0),
+        None
+    );
+    let mut zero_dma_out = [];
+    assert_eq!(
+        ZeroDevFdSyscalls.try_fast_dma_d2h(DeviceId(0), 0, &mut zero_dma_out, 0),
+        None
+    );
+    assert_eq!(
+        ZeroDevFdSyscalls.try_fast_dma_d2d(DeviceId(0), 0, DeviceId(0), 0, 0, 0),
+        None
+    );
 
     // 2. pcie.rs remaining branches (`start == 0 && end != 0`, `"0X..."`, plain `iommu_group`, `vfio_candidate`, `link_up = false`)
     assert!(
@@ -1614,6 +1682,26 @@ module @hw_add2 {
             let _ = fhal.harvest_hardware_xplane_traces(DeviceId(0));
         }
     }
+    let direct_fallback_hal = LinuxDeviceHal::open(
+        KernelDriverMode::Gasket,
+        StepFaultSyscalls::new(0),
+        &TpuInitConfig::default(),
+    )?;
+    let dfa = direct_fallback_hal.allocate_device_memory(
+        DeviceId(0),
+        MemoryKind::DeviceHbm,
+        ByteSize(16),
+    )?;
+    let dfb = direct_fallback_hal.allocate_device_memory(
+        DeviceId(0),
+        MemoryKind::DeviceHbm,
+        ByteSize(16),
+    )?;
+    direct_fallback_hal.write_device_memory(DeviceId(0), dfa, &[7_u8; 16])?;
+    direct_fallback_hal.copy_device_to_device(DeviceId(0), dfa, DeviceId(0), dfb, ByteSize(16))?;
+    let mut df_out = [0_u8; 16];
+    direct_fallback_hal.read_device_memory(DeviceId(0), dfb, &mut df_out)?;
+    assert_eq!(df_out, [7_u8; 16]);
 
     // 7. Remaining branch arms across `core_engine.rs`, `device.rs`, `pcie.rs`, and `linux.rs`
     let nop_coll_hbm = Arc::new(Mutex::new(SparseHbmStore::new()));
@@ -1872,6 +1960,17 @@ module @hw_add2 {
     ));
     hybrid_hal.claimed_posix_path = Some(String::from("/dev/synthetic_accel_claim_0"));
     hybrid_hal.attach_emulated_hardware_resources()?;
+    let h_buf_a =
+        hybrid_hal.allocate_device_memory(DeviceId(0), MemoryKind::DeviceHbm, ByteSize(16))?;
+    let h_buf_b =
+        hybrid_hal.allocate_device_memory(DeviceId(0), MemoryKind::DeviceHbm, ByteSize(16))?;
+    hybrid_hal.write_device_memory(DeviceId(0), h_buf_a, &[9_u8; 16])?;
+    hybrid_hal.copy_device_to_device(DeviceId(0), h_buf_a, DeviceId(0), h_buf_b, ByteSize(16))?;
+    let mut h_read_out = [0_u8; 16];
+    hybrid_hal.read_device_memory(DeviceId(0), h_buf_b, &mut h_read_out)?;
+    assert_eq!(h_read_out, [9_u8; 16]);
+    hybrid_hal.deallocate_device_memory(DeviceId(0), h_buf_a)?;
+    hybrid_hal.deallocate_device_memory(DeviceId(0), h_buf_b)?;
     hybrid_hal.release_hardware_resources();
     // Second release is idempotent (`close_device` early-return branch) and node can be reclaimed.
     hybrid_hal.release_hardware_resources();
@@ -2734,6 +2833,22 @@ fn test_phase8_hal_linux_pci_memory_syscall_vm_exhaustive() -> LibTpuResult<()> 
     );
     let r_small_rw = vfio_hal.probe_physical_hardware_readiness(DeviceId(0));
     assert!(r_small_rw.has_chip_handle && !r_small_rw.sequencer_ready);
+    assert_eq!(vfio_hal.active_bar_vmas_per_chip(DeviceId(0)), 1);
+    let v2_empty_sc = crate::compiler::sparsecore::UnelidedSparseCoreDmaPlan {
+        generation: TpuGeneration::V2,
+        residency: crate::types::EmbeddingMutationResidency::PhysicalSparseCoreDma,
+        active_subcore_mask: crate::types::SparseCoreSubcoreMask::empty(),
+        subcore_descriptors: Vec::new(),
+        forward_tc_sync_flag: crate::types::SyncFlagId(0),
+        backward_sc_sync_flag: crate::types::SyncFlagId(0),
+        next_step_prefetch_sync_flag: crate::types::SyncFlagId(0),
+        cloned_table_bytes: 0,
+    };
+    assert!(
+        vfio_hal
+            .stage_unelided_sparsecore_coo_dma_plan(&v2_empty_sc)
+            .is_err()
+    );
     small_ro_ap.writable = false;
     if let Some(h) = vfio_hal.chip_handles.lock().get_mut(&DeviceId(0)) {
         h.bar2_aperture = Some(small_ro_ap);

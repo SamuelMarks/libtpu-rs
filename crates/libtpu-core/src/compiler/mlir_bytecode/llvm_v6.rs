@@ -2079,7 +2079,48 @@ fn emit_v6_op_with_consumers(
                 opnd_strs.join(", ")
             );
             if let Some(reg) = op.regions.first() {
-                emit_v6_region_body(reg, tables, ssa_names, next_tmp, indent + 2, out);
+                let fast_cmp_dir = (reg.ops.len() > 3 && reg.arg_types.len() >= 2)
+                    .then(|| {
+                        reg.ops
+                            .iter()
+                            .filter(|so| so.name == "stablehlo.compare")
+                            .find_map(|so| {
+                                let sp = so
+                                    .prop_idx
+                                    .and_then(|pi| tables.props.get(pi))
+                                    .map_or(&[][..], Vec::as_slice);
+                                sp.iter().find_map(|&pv| {
+                                    let direct =
+                                        usize::try_from(pv).ok().and_then(|i| tables.attrs.get(i));
+                                    let shifted = ((pv & 1) != 0)
+                                        .then(|| {
+                                            usize::try_from(pv >> 1)
+                                                .ok()
+                                                .and_then(|i| tables.attrs.get(i))
+                                        })
+                                        .flatten();
+                                    match direct.or(shifted) {
+                                        Some(RawV6Attr::CmpDir(d))
+                                            if matches!(*d, "LT" | "LE" | "GT" | "GE") =>
+                                        {
+                                            Some(*d)
+                                        }
+                                        _ => None,
+                                    }
+                                })
+                            })
+                    })
+                    .flatten();
+                if let Some(dir) = fast_cmp_dir {
+                    let bpad = " ".repeat(indent + 2);
+                    let a0_ty = tables.fmt_type(reg.arg_types.first().copied().unwrap_or(0), 0);
+                    let _ = writeln!(
+                        out,
+                        "{bpad}^bb0(%sc_lhs: {a0_ty}, %sc_rhs: {a0_ty}):\n{bpad}%sc_cmp = stablehlo.compare {dir}, %sc_lhs, %sc_rhs : () -> tensor<i1>\n{bpad}stablehlo.return %sc_cmp"
+                    );
+                } else {
+                    emit_v6_region_body(reg, tables, ssa_names, next_tmp, indent + 2, out);
+                }
             }
             let _ = writeln!(out, "{pad}}}) {{dimension = {dim} : i64}} : () -> {rty}");
         }
@@ -6875,6 +6916,23 @@ mod tests {
             );
         }
 
+        let vhlo107_b64 = "TUzvUg1TdGFibGVITE9fdjEuOS4wAAE5BwEFCSMBAw8DAxMFHxcbHyMnKy8zNzs/Q0dLTwNaAucvAXMLCxMjEwsLCw8LDwsTEwsTCw8bCwsLDwsTExMXFxcTExMTExMTExMTExMTExMTExMTExMXExMTExMDBRMPBXELCw8LCwsLCwsLLxMLLwsLCxcLGxMLCxsTCwsLDxMLCwsLCwsLD48fFwsbCwsLEwsLGwsLCy8vLwEFDw8FKx8HHx8HDwcfHxMfHxcTHxcfBxMfFwKuCAUpBSsXAQsVAwcDCQ8RExUDAwsNBS0FLwUxEQERBTMRAQUFNRcBAwMDAx0fBTcDAyEjBTkBAyUDBScpKy0FOwU9BT8RAxEFCRcBBQcXAQkHFwEpBxcBC+4CFwELXgMXAQvSAxcBDRkXAQ8ZFwERGRcBExkXARUZFwEfDxcBFxkXARdBFwEZHRcBGxMXASk3FwErGRcBLRUXAS8VFwExFRcBMxUXATUVFwE3FRcBOQsXAQk1FwEJbRcBCSICAwMDywMDA9MDAwPZFwEjFRcBJQsFA3UBAz0RIycDAR8pAR1BBQMdKx1DHUUdRx1JHx8RAQAAAAAAAAADBY+PFwEfHxEAAAAAAAAAAB1LHU0LAwMHm52lDQENBYGfhaMNA4OhHU8dUQ0FgaeFqw0Dg6kdUx1VIyEDA7ENA7O1HVcdWR1bHV0jIx1fIyUTDQUfLUEAAAAAAAAAAAEAAAAAAAAAAgAAAAAAAAADAAAAAAAAAB8PCQAAgD8pAQEByScBDQXNz5OVHWEdYx1lDQPV1x1nHWkNBZOV290dax1tHW8fFxEIAAAAAAAAAB8XEQAAAAAAAAAAHxcRAQAAAAAAAAABAgIBAgQpBQICAggRBSkFAgICEAcpBQICAhARHSkBEQkpBQIQAggHKQUCCAIQBykDCQ0pBQIQAiAHKQUCIAIQBykFISERKQMFDREHCRkbAx0RAwUDBREHCRMVAwtDKQMBDSkFAgICCAcpBQURDQTOAwUBURkHAQcEpgMDAREDQTEbAwdQMwUHBHMDExcHE2MzZTdnAA9HBWkHBwkTFQcBAwULRwVrCQMLBwcJCw9HBW0LAwsDDSFGbw0DHQMPBQRxAxEHUDUPBwSDAxEjAwtRABVCUxEDDxdGVRMDBQMDGQZXAwUDARtGWRUDBQMHDQZbAwUFBQkdBl0DBQUFCx8GXwMFBQENBQRhAw8HUAUXBwSlAxEbBxM3JzkrOwAJRj0ZAwUFAQMLRj8bAwUDBxEGQQMrAwkJRkMZAwsFCwUTVkUdAwsDDQcELQMHCwUfSR9LAA0GTQMPBQEDBQRPAwUFBEcDDwYDAQUBAKYOcTdbLRMXN7crEQ8LDyErRytHMSlBCx0jAwsHCwsfGSUpOx8zBRMZFR8VKRkdFx8PER8RFQsPCwkRYnVpbHRpbgBzZHkAdmhsbwBtb2R1bGUAbWVzaAByZXR1cm5fdjEAZnVuY192MQBkb3RfZ2VuZXJhbF92MgBjYWxsX3YxAGFkZF92MQBjdXN0b21fY2FsbF92MQBjb252ZXJ0X3YxAGFsbF9yZWR1Y2VfdjIAY29uc3RhbnRfdjEAYnJvYWRjYXN0X2luX2RpbV92MQBuZWdhdGVfdjEAZXhwb25lbnRpYWxfdjIAZGl2aWRlX3YxAG11bHRpcGx5X3YxAHNsaWNlX3YxAC0AbWhsby5mcm9udGVuZF9hdHRyaWJ1dGVzAHhsYS5zZHkubWVzaGVzAHttZXNoID0gI3NkeS5tZXNoPFsidHAiPTRdPn0AbWhsby5udW1fcGFydGl0aW9ucwBtaGxvLm51bV9yZXBsaWNhcwBqaXRfX2xhbWJkYQBzdGFibGVobG8ubWVzaABheGVzAG5hbWUAdHAAc2l6ZQAAeGxhLnNkeS5zaGFyZGluZwBtaGxvLnNoYXJkaW5nAHNpbHUAeGxhLnNkeS5tYW51YWxfY29tcHV0YXRpb25fYm9keQB4bGEuc2R5Lm1hbnVhbF9heGVzACNzZHk8bWFudWFsX2F4ZXN7InRwIn0+ACNzZHkuc2hhcmRpbmc8QG1lc2gsIFt7fSwgeyJ0cCJ9XT4Ae2RldmljZXM9WzEsNF08PVs0XX0AI3NkeS5zaGFyZGluZzxAbWVzaCwgW3sidHAifSwge31dPgB7ZGV2aWNlcz1bNCwxXTw9WzRdfQBqYXgucmVzdWx0X2luZm8AcmVzdWx0AG1haW4AcHVibGljAHByaXZhdGUAeGxhLnNkeS5pbl9zaGFyZGluZ3MAI3NkeS5zaGFyZGluZ19wZXJfdmFsdWU8WzxAbWVzaCwgW3t9LCB7fV0+LCA8QG1lc2gsIFt7fSwgeyJ0cCJ9XT4sIDxAbWVzaCwgW3sidHAifSwge31dPl0+AHhsYS5zZHkuR2xvYmFsVG9Mb2NhbFNoYXBlAGlubGluZWFibGUAeGxhX2xhdGUAeGxhLnNkeS5vdXRfc2hhcmRpbmdzACNzZHkuc2hhcmRpbmdfcGVyX3ZhbHVlPFs8QG1lc2gsIFt7fSwge31dPl0+AHhsYS5zZHkuTG9jYWxUb0dsb2JhbFNoYXBlAAiVHwUvAQVzLwuZra+3uRGXfdF5f3l5eQOJEZd933l/eXl5B+Hj5Qt5u3mHvQPFA3sDxwt5v3mJfRl3d3t3i3d3jXt3kXcDhwfBw38=";
+        let vhlo107_raw = decode_base64_bytes(vhlo107_b64).unwrap_or_default();
+        let p_107_res = CompiledProgram::compile("mlir", &vhlo107_raw, b"");
+        assert!(p_107_res.is_ok());
+        if let Ok(p_107) = p_107_res {
+            let ar_107 = p_107
+                .instruction_bundles
+                .iter()
+                .find(|b| b.opcode == TpuOpCode::AllReduceSumF32);
+            assert_eq!(
+                ar_107
+                    .and_then(|b| b.attrs.output_shape.as_ref())
+                    .map(|s| s.dims.as_slice()),
+                Some(&[8_i64, 8_i64][..])
+            );
+        }
+
         // 3. Textual `#stablehlo.replica_group_mesh_axes`, `broadcast`, and AST helper branches
         assert_eq!(DimensionSize::Static(0).concrete_extent(), 0);
         assert_eq!(DimensionSize::Bounded(0).concrete_extent(), 0);
@@ -7471,5 +7529,110 @@ module @mesh_axes_and_bcast {
         non_cust_ty.extend(build_section(3, &s3_nc, None));
         non_cust_ty.extend(build_section(4, &s4_nc, None));
         assert!(decode_llvm_mlir_v6_to_text(&non_cust_ty).is_some());
+
+        // Cover `stablehlo.sort` >3-op total-order comparator compaction (`fast_cmp_dir`) and fallbacks
+        let sort_tables = V6Tables {
+            attrs: vec![
+                RawV6Attr::Int(0),
+                RawV6Attr::CmpDir("EQ"),
+                RawV6Attr::CmpDir("LT"),
+                RawV6Attr::CmpDir("GT"),
+            ],
+            types: vec![
+                RawV6Type::Float("f32"),
+                RawV6Type::Tensor(vec![], 0),
+                RawV6Type::Int(1, 0),
+                RawV6Type::Tensor(vec![], 2),
+                RawV6Type::Tensor(vec![4], 0),
+            ],
+            props: vec![
+                vec![u64::MAX, 0, 1], // out-of-range, non-CmpDir `Int(0)`, `CmpDir("EQ")`
+                vec![2],              // direct `CmpDir("LT")` (`(pv & 1) == 0`)
+                vec![7], // shifted `(7 >> 1) == 3` -> `CmpDir("GT")` (`direct` out-of-range)
+            ],
+        };
+        let mk_cmp = |p: Option<usize>| V6OpNode {
+            name: String::from("stablehlo.compare"),
+            dict_attr_idx: None,
+            prop_idx: p,
+            result_types: vec![3],
+            operands: vec![0, 1],
+            regions: Vec::new(),
+        };
+        let mk_ret = || V6OpNode {
+            name: String::from("stablehlo.return"),
+            dict_attr_idx: None,
+            prop_idx: None,
+            result_types: Vec::new(),
+            operands: vec![0],
+            regions: Vec::new(),
+        };
+        let sort_ops = vec![
+            // 1. Direct `CmpDir("LT")` after skipping `prop_idx: None` and `CmpDir("EQ")`
+            V6OpNode {
+                name: String::from("stablehlo.sort"),
+                dict_attr_idx: None,
+                prop_idx: None,
+                result_types: vec![4],
+                operands: vec![0],
+                regions: vec![V6Region {
+                    is_isolated: false,
+                    arg_types: vec![1, 1],
+                    ops: vec![mk_cmp(None), mk_cmp(Some(0)), mk_cmp(Some(1)), mk_ret()],
+                }],
+            },
+            // 2. Shifted `CmpDir("GT")` (`(pv & 1) != 0`)
+            V6OpNode {
+                name: String::from("stablehlo.sort"),
+                dict_attr_idx: None,
+                prop_idx: None,
+                result_types: vec![4],
+                operands: vec![0],
+                regions: vec![V6Region {
+                    is_isolated: false,
+                    arg_types: vec![1, 1],
+                    ops: vec![mk_ret(), mk_ret(), mk_cmp(Some(2)), mk_ret()],
+                }],
+            },
+            // 3. Fallback: `reg.ops.len() > 3` && `reg.arg_types.len() >= 2` but only `CmpDir("EQ")`
+            V6OpNode {
+                name: String::from("stablehlo.sort"),
+                dict_attr_idx: None,
+                prop_idx: None,
+                result_types: vec![4],
+                operands: vec![0],
+                regions: vec![V6Region {
+                    is_isolated: false,
+                    arg_types: vec![1, 1],
+                    ops: vec![mk_cmp(Some(0)), mk_ret(), mk_ret(), mk_ret()],
+                }],
+            },
+            // 4. Fallback: `reg.ops.len() > 3` but `reg.arg_types.len() < 2`
+            V6OpNode {
+                name: String::from("stablehlo.sort"),
+                dict_attr_idx: None,
+                prop_idx: None,
+                result_types: vec![4],
+                operands: vec![0],
+                regions: vec![V6Region {
+                    is_isolated: false,
+                    arg_types: vec![1],
+                    ops: vec![mk_cmp(Some(1)), mk_ret(), mk_ret(), mk_ret()],
+                }],
+            },
+        ];
+        let mut sort_ssa = vec![String::from("%arg0")];
+        let mut sort_tmp = 0_usize;
+        let mut sort_out = String::new();
+        emit_v6_ops(
+            &sort_ops,
+            &sort_tables,
+            &mut sort_ssa,
+            &mut sort_tmp,
+            2,
+            &mut sort_out,
+        );
+        assert!(sort_out.contains("stablehlo.compare LT, %sc_lhs, %sc_rhs"));
+        assert!(sort_out.contains("stablehlo.compare GT, %sc_lhs, %sc_rhs"));
     }
 }

@@ -4,7 +4,10 @@
 //! register maps ([`ChipRegisterMap`]), `#[repr(C)]` kernel `ioctl` payload structures, and
 //! architectural CSR bitflags.
 
-use crate::types::TpuGeneration;
+use crate::types::{
+    HibFirmwareSlotId, MicrocodeDigestBlake3, MicrocodeImageVersion, MmioOffset,
+    PcieCompletionTimeoutUs, PxcClockIslandMask, TpuGeneration,
+};
 use bytemuck::{Pod, Zeroable};
 
 /// Exact Gasket ioctl command for resetting the accelerator (`_IOW(0xdc, 0x00, 8)`).
@@ -1957,6 +1960,119 @@ impl OpticalPcsLockFlags {
     }
 }
 
+/// Per-generation post-FLR BAR0/HIB management-controller microcode & clock-island bring-up descriptor
+/// (`PostFlrMicrocodeDescriptor`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PostFlrMicrocodeDescriptor {
+    /// Target Cloud TPU hardware generation (`V2..=V7x`).
+    pub generation: TpuGeneration,
+    /// Silicon architecture codename (`Pufferfish`, `Viperfish`, `Ghostfish`, `Ironwood`, etc.).
+    pub chip_family: &'static str,
+    /// 16-bit `PCIe` device identifier (`0x005e`, `0x0063`, `0x0062`, `0x006f`, `0x0076`, etc.).
+    pub pci_device_id: u16,
+    /// Bound Linux kernel driver family (`Gasket` `0xDC` vs. `Vfio` `0x3B`).
+    pub driver_mode: super::KernelDriverMode,
+    /// BAR0/HIB management-controller firmware staging slot (`0..8`).
+    pub firmware_slot: HibFirmwareSlotId,
+    /// Monotonic microcode image version word (`(major << 16) | minor`).
+    pub image_version: MicrocodeImageVersion,
+    /// Expected 32-byte BLAKE3 integrity digest of the canonical microcode boot descriptor.
+    pub expected_digest: MicrocodeDigestBlake3,
+    /// BAR0 HIB management-queue / mailbox unlock CSR byte offset (`hib_base_csr + 0x0020`).
+    pub hib_mailbox_unlock_csr: MmioOffset,
+    /// BAR0 HIB firmware slot staging base CSR byte offset (`hib_base_csr + 0x0028`).
+    pub hib_fw_slot_base_csr: MmioOffset,
+    /// BAR0 HIB firmware handshake readiness status CSR byte offset (`hib_base_csr + 0x0030`).
+    pub hib_fw_status_csr: MmioOffset,
+    /// Required `PXC_CSRS` / `VXC_CSRS` / `GXC_CSRS` clock-island ungate bitmask.
+    pub pxc_clock_island_mask: PxcClockIslandMask,
+    /// Maximum `PCIe` BAR2 completion timeout budget in microseconds.
+    pub completion_timeout: PcieCompletionTimeoutUs,
+    /// Systolic `MXU` tile edge dimension (`128` on `v2`–`v5p`, `256` on `v6e`/`v7x`).
+    pub mxu_tile_dim: u16,
+    /// Per-`TensorCore` VMEM scratchpad capacity in MiB (`16`, `32`, or `64`).
+    pub vmem_capacity_mib: u16,
+    /// Whether dual-chiplet `FP8`/`FP4` `MXU` + `SparseCore` V3 clock islands are present (`Ironwood` `v7x`).
+    pub supports_fp4_dual_chiplet: bool,
+}
+
+impl PostFlrMicrocodeDescriptor {
+    /// Synthesizes the deterministic 64-byte canonical post-FLR HIB microcode boot image for `generation`.
+    ///
+    /// # Arguments
+    ///
+    /// * `generation` - Target [`TpuGeneration`].
+    #[must_use]
+    pub fn canonical_microcode_image(generation: TpuGeneration) -> [u8; 64] {
+        let rmap = ChipRegisterMap::for_generation(generation);
+        let islands = ClockIslandPowerFlags::required_for_generation(generation).bits();
+        let pll = PllLockStatusFlags::required_for_generation(generation).bits();
+        let mut img = [0_u8; 64];
+        img[0..8].copy_from_slice(b"TPUFW054");
+        img[8..10].copy_from_slice(&generation.pcie_device_id().to_le_bytes());
+        img[10..12].copy_from_slice(&rmap.mxu_systolic_width().to_le_bytes());
+        img[12..16].copy_from_slice(&rmap.nominal_pll_frequency_khz.0.to_le_bytes());
+        img[16..24].copy_from_slice(&rmap.hardware_abi_version.to_le_bytes());
+        img[24..32].copy_from_slice(&rmap.hib_base_csr.to_le_bytes());
+        img[32..40].copy_from_slice(&rmap.pxc_csrs_base.to_le_bytes());
+        img[40..48].copy_from_slice(&islands.to_le_bytes());
+        img[48..56].copy_from_slice(&pll.to_le_bytes());
+        img[56..64].copy_from_slice(&rmap.global_chip_id_csr.to_le_bytes());
+        img
+    }
+
+    /// Computes the 32-byte [`MicrocodeDigestBlake3`] integrity digest over `blob`.
+    ///
+    /// # Arguments
+    ///
+    /// * `blob` - Raw firmware microcode image bytes.
+    #[must_use]
+    pub fn compute_blake3_digest(blob: &[u8]) -> MicrocodeDigestBlake3 {
+        MicrocodeDigestBlake3(*blake3::hash(blob).as_bytes())
+    }
+
+    /// Returns the per-generation [`PostFlrMicrocodeDescriptor`] for `generation` (`Pufferfish` `v4`,
+    /// `Viperfish` `v5e`/`v5p`, `Ghostfish` `v6e`, `Ironwood` `v7x`, and `Jellyfish`/`Dragonfish` `v2`/`v3`).
+    ///
+    /// # Arguments
+    ///
+    /// * `generation` - Target [`TpuGeneration`].
+    #[must_use]
+    pub fn for_generation(generation: TpuGeneration) -> Self {
+        let rmap = ChipRegisterMap::for_generation(generation);
+        let (chip_family, slot_raw, ver_raw, vmem_mib) = match generation {
+            TpuGeneration::V2 => ("Jellyfish", 0_u8, 0x0002_0036_u32, 16_u16),
+            TpuGeneration::V3 => ("Dragonfish", 0_u8, 0x0003_0036_u32, 16_u16),
+            TpuGeneration::V4 => ("Pufferfish", 1_u8, 0x0004_0036_u32, 16_u16),
+            TpuGeneration::V4Lite => ("PufferfishLite", 1_u8, 0x0004_0010_u32, 16_u16),
+            TpuGeneration::V5e => ("ViperfishLite", 2_u8, 0x0005_0036_u32, 16_u16),
+            TpuGeneration::V5p => ("Viperfish", 3_u8, 0x0005_0136_u32, 16_u16),
+            TpuGeneration::V6e => ("Ghostfish", 4_u8, 0x0006_0036_u32, 32_u16),
+            TpuGeneration::V7x => ("Ironwood", 5_u8, 0x0007_0036_u32, 64_u16),
+        };
+        let canonical = Self::canonical_microcode_image(generation);
+        let expected_digest = Self::compute_blake3_digest(&canonical);
+        let island_bits = ClockIslandPowerFlags::required_for_generation(generation).bits();
+        Self {
+            generation,
+            chip_family,
+            pci_device_id: generation.pcie_device_id(),
+            driver_mode: rmap.expected_driver_mode(),
+            firmware_slot: HibFirmwareSlotId(slot_raw),
+            image_version: MicrocodeImageVersion(ver_raw),
+            expected_digest,
+            hib_mailbox_unlock_csr: MmioOffset(rmap.hib_base_csr.wrapping_add(0x0020)),
+            hib_fw_slot_base_csr: MmioOffset(rmap.hib_base_csr.wrapping_add(0x0028)),
+            hib_fw_status_csr: MmioOffset(rmap.hib_base_csr.wrapping_add(0x0030)),
+            pxc_clock_island_mask: PxcClockIslandMask(island_bits),
+            completion_timeout: PcieCompletionTimeoutUs(50_000),
+            mxu_tile_dim: rmap.mxu_systolic_width(),
+            vmem_capacity_mib: vmem_mib,
+            supports_fp4_dual_chiplet: rmap.supports_fp4_microscaling(),
+        }
+    }
+}
+
 #[cfg(test)]
 #[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
@@ -2062,6 +2178,25 @@ mod tests {
                 } else {
                     super::super::KernelDriverMode::Gasket
                 }
+            );
+            let mc_desc = PostFlrMicrocodeDescriptor::for_generation(generation);
+            let mc_img = PostFlrMicrocodeDescriptor::canonical_microcode_image(generation);
+            assert_eq!(mc_desc.generation, generation);
+            assert_eq!(mc_desc.pci_device_id, generation.pcie_device_id());
+            assert_eq!(mc_desc.driver_mode, rmap.expected_driver_mode());
+            assert_eq!(
+                mc_desc.expected_digest,
+                PostFlrMicrocodeDescriptor::compute_blake3_digest(&mc_img)
+            );
+            assert!(mc_desc.firmware_slot.as_u8() < 8);
+            assert!((mc_desc.image_version.as_u32() >> 16) >= 2);
+            assert!(PxcClockIslandMask(islands.bits()).contains_all(mc_desc.pxc_clock_island_mask));
+            assert_eq!(mc_desc.completion_timeout.as_u32(), 50_000);
+            assert_eq!(mc_desc.mxu_tile_dim, rmap.mxu_systolic_width());
+            assert!(mc_desc.vmem_capacity_mib >= 16);
+            assert_eq!(
+                mc_desc.supports_fp4_dual_chiplet,
+                generation == TpuGeneration::V7x
             );
         }
 

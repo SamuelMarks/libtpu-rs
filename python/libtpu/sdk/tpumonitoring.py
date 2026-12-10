@@ -724,3 +724,134 @@ def get_graduation_telemetry() -> GraduationTelemetry:
         buffer_donation_conflicts=int(c_snap.buffer_donation_conflicts) + int(raw[11]),
         hbm_write_epoch=max(int(c_snap.hbm_write_epoch), int(raw[12])),
     )
+
+
+class SiliconFrontierTelemetry:
+    """Atomic post-FLR microcode, hugepage H2D, ICI ring, SparseCore DMA, and FLOPs snapshot.
+
+    Attributes:
+        microcode_handshake_state: Post-FLR microcode state (`0=Cold`, `1=Skip`, `2=Uploaded`).
+        active_hib_firmware_slot: Active HIB firmware slot ordinal (`0` or `1`).
+        unelided_execution_mode: Dead-output elision mode (`0=Optimized`, `1=UnelidedFullSilicon`).
+        active_sparsecore_subcore_mask: Active `SparseCore` subcore bitmask (`0x0F=SC0..SC3`).
+        hugepage_active_slabs: Resident hugepage H2D staging slab count.
+        ici_active_ring_channels: Active bidirectional hardware ICI ring channels.
+        hugepage_h2d_staging_hits: Cumulative hugepage H2D staging slab hit count.
+        hugepage_h2d_staged_bytes: Cumulative hugepage H2D staged byte count.
+        hardware_ici_ring_collectives: Cumulative hardware HBM-to-HBM ICI ring collective launches.
+        sparsecore_coo_dma_batches: Cumulative `SC0..SC3` un-elided COO/CSR DMA batches executed.
+        megatron_tp_fusions: Cumulative `MegatronTpBlockFusionPass` fused subgraphs.
+        unelided_silicon_flops_retired: Cumulative un-elided silicon FLOPs retired.
+        elided_algebraic_flops_retired: Cumulative algebraically-elided FLOPs retired.
+    """
+
+    def __init__(
+        self,
+        microcode_handshake_state: int,
+        active_hib_firmware_slot: int,
+        unelided_execution_mode: int,
+        active_sparsecore_subcore_mask: int,
+        hugepage_active_slabs: int,
+        ici_active_ring_channels: int,
+        hugepage_h2d_staging_hits: int,
+        hugepage_h2d_staged_bytes: int,
+        hardware_ici_ring_collectives: int,
+        sparsecore_coo_dma_batches: int,
+        megatron_tp_fusions: int,
+        unelided_silicon_flops_retired: int,
+        elided_algebraic_flops_retired: int,
+    ) -> None:
+        """Initializes a `SiliconFrontierTelemetry` snapshot.
+
+        Args:
+            microcode_handshake_state: Post-FLR microcode handshake state ordinal.
+            active_hib_firmware_slot: Active HIB firmware slot ordinal (`0` or `1`).
+            unelided_execution_mode: Dead-output elision mode (`0` or `1`).
+            active_sparsecore_subcore_mask: Active `SparseCore` subcore bitmask.
+            hugepage_active_slabs: Resident hugepage H2D staging slab count.
+            ici_active_ring_channels: Active bidirectional hardware ICI ring channels.
+            hugepage_h2d_staging_hits: Cumulative hugepage H2D staging slab hit count.
+            hugepage_h2d_staged_bytes: Cumulative hugepage H2D staged byte count.
+            hardware_ici_ring_collectives: Cumulative hardware ICI ring collective dispatches.
+            sparsecore_coo_dma_batches: Cumulative `SC0..SC3` COO/CSR DMA batches executed.
+            megatron_tp_fusions: Cumulative `MegatronTpBlockFusionPass` fused subgraphs.
+            unelided_silicon_flops_retired: Cumulative un-elided silicon FLOPs retired.
+            elided_algebraic_flops_retired: Cumulative algebraically-elided FLOPs retired.
+        """
+        self.microcode_handshake_state: int = microcode_handshake_state
+        self.active_hib_firmware_slot: int = active_hib_firmware_slot
+        self.unelided_execution_mode: int = unelided_execution_mode
+        self.active_sparsecore_subcore_mask: int = active_sparsecore_subcore_mask
+        self.hugepage_active_slabs: int = hugepage_active_slabs
+        self.ici_active_ring_channels: int = ici_active_ring_channels
+        self.hugepage_h2d_staging_hits: int = hugepage_h2d_staging_hits
+        self.hugepage_h2d_staged_bytes: int = hugepage_h2d_staged_bytes
+        self.hardware_ici_ring_collectives: int = hardware_ici_ring_collectives
+        self.sparsecore_coo_dma_batches: int = sparsecore_coo_dma_batches
+        self.megatron_tp_fusions: int = megatron_tp_fusions
+        self.unelided_silicon_flops_retired: int = unelided_silicon_flops_retired
+        self.elided_algebraic_flops_retired: int = elided_algebraic_flops_retired
+
+    def unelided_flops_share_pct(self) -> float:
+        """Computes the percentage (`0.0..=100.0`) of total FLOPs executed un-elided on silicon.
+
+        Returns:
+            Percentage (`0.0..=100.0`) of retired FLOPs attributed to un-elided execution.
+        """
+        total = max(
+            self.unelided_silicon_flops_retired + self.elided_algebraic_flops_retired,
+            1,
+        )
+        return (float(self.unelided_silicon_flops_retired) / float(total)) * 100.0
+
+
+class _CSiliconFrontierTelemetry(ctypes.Structure):
+    """C ABI structure matching `LibTpuSiliconFrontierTelemetry` (`64` bytes)."""
+
+    _fields_ = [
+        ("microcode_handshake_state", ctypes.c_uint8),
+        ("active_hib_firmware_slot", ctypes.c_uint8),
+        ("unelided_execution_mode", ctypes.c_uint8),
+        ("active_sparsecore_subcore_mask", ctypes.c_uint8),
+        ("hugepage_active_slabs", ctypes.c_uint16),
+        ("ici_active_ring_channels", ctypes.c_uint16),
+        ("hugepage_h2d_staging_hits", ctypes.c_uint64),
+        ("hugepage_h2d_staged_bytes", ctypes.c_uint64),
+        ("hardware_ici_ring_collectives", ctypes.c_uint64),
+        ("sparsecore_coo_dma_batches", ctypes.c_uint64),
+        ("megatron_tp_fusions", ctypes.c_uint64),
+        ("unelided_silicon_flops_retired", ctypes.c_uint64),
+        ("elided_algebraic_flops_retired", ctypes.c_uint64),
+    ]
+
+
+def get_silicon_frontier_telemetry() -> SiliconFrontierTelemetry:
+    """Queries an atomic `SiliconFrontierTelemetry` snapshot across CDLL and PyO3 runtime states.
+
+    Returns:
+        Populated `SiliconFrontierTelemetry` snapshot instance.
+    """
+    sdk_mod = libtpu.load_native_sdk_module()
+    raw: list[int] = list(sdk_mod.get_silicon_frontier_telemetry())
+    cdll = ctypes.CDLL(libtpu.get_library_path())
+    cdll.libtpu_rs_query_silicon_frontier_telemetry.argtypes = [
+        ctypes.POINTER(_CSiliconFrontierTelemetry)
+    ]
+    cdll.libtpu_rs_query_silicon_frontier_telemetry.restype = ctypes.c_uint64
+    c_snap = _CSiliconFrontierTelemetry()
+    cdll.libtpu_rs_query_silicon_frontier_telemetry(ctypes.byref(c_snap))
+    return SiliconFrontierTelemetry(
+        microcode_handshake_state=max(int(c_snap.microcode_handshake_state), int(raw[0])),
+        active_hib_firmware_slot=max(int(c_snap.active_hib_firmware_slot), int(raw[1])),
+        unelided_execution_mode=max(int(c_snap.unelided_execution_mode), int(raw[2])),
+        active_sparsecore_subcore_mask=int(c_snap.active_sparsecore_subcore_mask) | int(raw[3]),
+        hugepage_active_slabs=max(int(c_snap.hugepage_active_slabs), int(raw[4])),
+        ici_active_ring_channels=max(int(c_snap.ici_active_ring_channels), int(raw[5])),
+        hugepage_h2d_staging_hits=int(c_snap.hugepage_h2d_staging_hits) + int(raw[6]),
+        hugepage_h2d_staged_bytes=int(c_snap.hugepage_h2d_staged_bytes) + int(raw[7]),
+        hardware_ici_ring_collectives=int(c_snap.hardware_ici_ring_collectives) + int(raw[8]),
+        sparsecore_coo_dma_batches=int(c_snap.sparsecore_coo_dma_batches) + int(raw[9]),
+        megatron_tp_fusions=int(c_snap.megatron_tp_fusions) + int(raw[10]),
+        unelided_silicon_flops_retired=int(c_snap.unelided_silicon_flops_retired) + int(raw[11]),
+        elided_algebraic_flops_retired=int(c_snap.elided_algebraic_flops_retired) + int(raw[12]),
+    )

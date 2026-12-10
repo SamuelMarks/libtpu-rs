@@ -37,6 +37,9 @@ from libtpu.sdk.tpumonitoring import (
     SdkClient as SdkClient,
 )
 from libtpu.sdk.tpumonitoring import (
+    SiliconFrontierTelemetry as SiliconFrontierTelemetry,
+)
+from libtpu.sdk.tpumonitoring import (
     get_chip_coordinates as get_chip_coordinates,
 )
 from libtpu.sdk.tpumonitoring import (
@@ -52,6 +55,9 @@ from libtpu.sdk.tpumonitoring import (
     get_phase5_telemetry as get_phase5_telemetry,
 )
 from libtpu.sdk.tpumonitoring import (
+    get_silicon_frontier_telemetry as get_silicon_frontier_telemetry,
+)
+from libtpu.sdk.tpumonitoring import (
     list_supported_metrics as list_supported_metrics,
 )
 
@@ -63,6 +69,7 @@ __all__ = [
     "LibtpuSdkMetric",
     "Phase5Telemetry",
     "SdkClient",
+    "SiliconFrontierTelemetry",
     "__version__",
     "debug",
     "diagnostics",
@@ -72,6 +79,7 @@ __all__ = [
     "get_metric",
     "get_phase5_telemetry",
     "get_sdk_c_api_capsule",
+    "get_silicon_frontier_telemetry",
     "list_supported_metrics",
     "load_native_sdk_module",
     "sdk_slice",

@@ -2602,11 +2602,11 @@ impl Default for SlicedDiagonalDotPass {
 }
 
 impl SlicedDiagonalDotPass {
-    /// Constructs a [`SlicedDiagonalDotPass`] honoring [`crate::config::global_init_config`].
+    /// Constructs a [`SlicedDiagonalDotPass`] honoring [`crate::config::resolved_global_init_config`].
     #[must_use]
     pub fn from_init_config() -> Self {
         Self {
-            enabled: !crate::config::global_init_config().disable_dead_output_elision(),
+            enabled: !crate::config::resolved_global_init_config().disable_dead_output_elision(),
         }
     }
 

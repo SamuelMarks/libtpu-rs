@@ -247,7 +247,7 @@ unsafe fn execute_single_device_slot(
         // SAFETY: `dev_args_ptr` is non-null and points to `num_args` input buffer pointers.
         unsafe { std::slice::from_raw_parts(dev_args_ptr, num_args) }
     };
-    let mut core_inputs: smallvec::SmallVec<[&libtpu_core::pjrt::PjrtCoreBuffer; 16]> =
+    let mut core_inputs: smallvec::SmallVec<[&libtpu_core::pjrt::PjrtCoreBuffer; 8]> =
         smallvec::SmallVec::with_capacity(arg_slice.len());
     for &b_ptr in arg_slice {
         if b_ptr.is_null() {
@@ -399,6 +399,7 @@ unsafe fn execute_multi_device_spmd(
 /// # Safety
 ///
 /// `args` must be a valid [`crate::pjrt_types::PJRT_LoadedExecutable_Execute_Args`].
+#[allow(clippy::too_many_lines)]
 unsafe fn handle_loaded_executable_execute(
     args: &mut crate::pjrt_types::PJRT_LoadedExecutable_Execute_Args,
 ) -> Result<(), LibTpuError> {
@@ -447,7 +448,41 @@ unsafe fn handle_loaded_executable_execute(
             });
         }
         let n_devs = args.num_devices.max(1);
-        if n_devs > 1 && n_devs == loaded_ref.addressable_devices.len() {
+        if n_devs == 1 {
+            let dev_id = loaded_ref
+                .addressable_devices
+                .first()
+                .copied()
+                .unwrap_or(libtpu_core::types::DeviceId(0));
+            let dev_ptr = loaded
+                .device_ptrs
+                .first()
+                .copied()
+                .unwrap_or(ptr::null_mut());
+            let dev_args_ptr = if num_args == 0 {
+                ptr::null()
+            } else {
+                // SAFETY: `args.argument_lists` points to device 0's input buffer pointer array.
+                unsafe { *args.argument_lists }
+            };
+            // SAFETY: `args.output_lists` points to device 0's output buffer pointer array.
+            let dev_outs_ptr = unsafe { *args.output_lists };
+            // SAFETY: Pointers validated above for single-device fast path.
+            return unsafe {
+                execute_single_device_slot(
+                    loaded_ref,
+                    0,
+                    dev_id,
+                    dev_ptr,
+                    num_args,
+                    dev_args_ptr,
+                    dev_outs_ptr,
+                    args.device_complete_events,
+                    args.options,
+                )
+            };
+        }
+        if n_devs == loaded_ref.addressable_devices.len() {
             // SAFETY: Pointers validated for `n_devs` devices above.
             return unsafe { execute_multi_device_spmd(loaded, args, n_devs, num_args) };
         }
@@ -3990,6 +4025,14 @@ module @adamw_donate {
             assert!(!err_ptr.is_null());
             drop(Box::from_raw(err_ptr));
 
+            // Subset multi-device (`1 < num_devices < addressable_devices.len()`) with non-null `device_complete_events`
+            let mut sub_ev_ptrs: [*mut crate::pjrt_types::PJRT_Event; 2] = [ptr::null_mut(); 2];
+            exec_args.num_devices = 2;
+            exec_args.device_complete_events = sub_ev_ptrs.as_mut_ptr();
+            let sub_err = PJRT_LoadedExecutable_Execute(ptr::addr_of_mut!(exec_args).cast());
+            assert!(!sub_err.is_null());
+            drop(Box::from_raw(sub_err));
+
             let mut del_exec = PJRT_LoadedExecutable_Destroy_Args {
                 struct_size: size_of::<PJRT_LoadedExecutable_Destroy_Args>(),
                 extension_start: ptr::null_mut(),
@@ -4002,6 +4045,20 @@ module @adamw_donate {
                 client,
             };
             assert!(PJRT_Client_Destroy(ptr::addr_of_mut!(destroy_cli).cast()).is_null());
+
+            let reg_ev =
+                crate::pjrt_helpers::box_registered_handle(crate::pjrt_types::PJRT_Event {
+                    inner: libtpu_core::pjrt::PjrtCoreEvent::ready_ok(),
+                });
+            let pooled_ev = crate::pjrt_helpers::box_ready_event();
+            let mut ev_del = crate::pjrt_types::PJRT_Event_Destroy_Args {
+                struct_size: size_of::<crate::pjrt_types::PJRT_Event_Destroy_Args>(),
+                extension_start: ptr::null_mut(),
+                event: pooled_ev,
+            };
+            assert!(crate::PJRT_Event_Destroy(ptr::addr_of_mut!(ev_del).cast()).is_null());
+            ev_del.event = reg_ev;
+            assert!(crate::PJRT_Event_Destroy(ptr::addr_of_mut!(ev_del).cast()).is_null());
         }
     }
 }

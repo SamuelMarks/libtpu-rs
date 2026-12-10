@@ -2,7 +2,7 @@
 
 `libtpu-rs` is a clean-room, pure-Rust drop-in replacement for the Google Cloud TPU runtime library (`libtpu` v0.0.54). It exports the exact C11 binary ABI expected by OpenXLA PJRT (`GetPjrtApi` v0.119 + `PJRT_TPU_LIBRARY_PATH` external proxy + 18 chained TPU extensions), the TPU monitoring SDK (`GetLibtpuSdkApi`, including `0.0.54` `MegascaleErrorDigestEvent`), TensorFlow `NextPluggableDevice` & `StreamExecutor` TPU symbols (`TFNPD_InitPlugin`, `TfTpu_*`, `TpuDriver_*`, `TpuProfiler_*`, `TpuEmbeddingEngine_*`), a zero-exception C++20 RAII + `Result<T>` SDK, and `PyO3` (`abi3-py39` + PEP 703 `cp314t`/`cp315t` free-threaded) native Python extensions (`libtpu._C` and `libtpu/sdk.so`) with unified `SharedTpuRuntimeState` telemetry and zero-copy NumPy / PEP 3118 / DLPack interop.
 
-By default, both `PJRT_Client_Create` and `PjrtCoreClient::from_config` (`create_default_hal()`) automatically scan `/sys/bus/pci/devices` and `/dev` on Linux to bind physical Cloud TPU PCIe (`0x1ae0`) `/dev/accel*` and `/dev/vfio/*` device nodes via `HybridPosixHardwareBackend` (acquiring multi-chip ownership, mapping BAR0/BAR2 apertures, and pinning IOMMU buffers via `GASKET_IOCTL_MAP_BUFFER`), falling back cleanly to `LinuxDeviceHal<VirtualVfioGasketDevice>` across **Linux, macOS, and Windows** when physical TPU nodes are absent (or `SimulatedTpuHal` when `--tpu_driver_mode=simulated` is set). Physical BAR2 `TensorCore` doorbell dispatch on bare-metal `/dev/accel*` is gated behind `--xla_tpu_hw_dispatch=true`; see [`BENCHMARKS.md`](BENCHMARKS.md) for live Cloud TPU vs. official `libtpu.so` benchmarks.
+By default, both `PJRT_Client_Create` and `PjrtCoreClient::from_config` (`create_default_hal()`) automatically scan `/sys/bus/pci/devices` and `/dev` on Linux to bind physical Cloud TPU PCIe (`0x1ae0`) `/dev/accel*` and `/dev/vfio/*` device nodes via `HybridPosixHardwareBackend` (acquiring multi-chip ownership, mapping BAR0/BAR2 apertures, and pinning IOMMU buffers via `GASKET_IOCTL_MAP_BUFFER`), falling back cleanly to `LinuxDeviceHal<VirtualVfioGasketDevice>` across **Linux, macOS, and Windows** when physical TPU nodes are absent (or `SimulatedTpuHal` when `--tpu_driver_mode=simulated` is set). `--xla_tpu_hw_dispatch` defaults to `auto` (`HardwareDispatchMode::Auto` with PCIe completion-timeout safety guards); see [`BENCHMARKS.md`](BENCHMARKS.md) for live 4-generation Cloud TPU vs. official `libtpu.so` benchmarks.
 
 ---
 
@@ -65,7 +65,7 @@ pip install .
 | `TF_NEXT_PLUGGABLE_DEVICE_LIBRARY_PATH` | `TPU_LIBRARY_PATH` | Shared library path loaded by TensorFlow `NextPluggableDevice` (`TFNPD_InitPlugin`). |
 | `PJRT_NAMES_AND_LIBRARY_PATHS` | `tpu:<path>` | OpenXLA PJRT plugin registration mapping (`<platform>:<library_path>`). |
 | `LIBTPU_WARN_TCMALLOC` | `"0"` | When set to `"1"` on Linux, `libtpu._suggest_tcmalloc_preload()` emits `0.0.54`'s `UserWarning` tip if `libtcmalloc` is absent from `/proc/self/maps`. |
-| `LIBTPU_INIT_ARGS` | `""` | Space-separated `--flag=value` flags (including `--tpu_generation`, `--tpu_chips_per_host_bounds` / `--chips_per_host`, `--tpu_host_bounds` / `--host_bounds`, `--tpu_driver_mode=simulated`, `--xla_tpu_hw_dispatch=true`, `--xla_tpu_hw_timeout_ms=<ms>`, and `--xla_tpu_*`). |
+| `LIBTPU_INIT_ARGS` | `""` | Space-separated `--flag=value` flags (including `--tpu_generation`, `--tpu_chips_per_host_bounds` / `--chips_per_host`, `--tpu_host_bounds` / `--host_bounds`, `--tpu_driver_mode=simulated`, `--xla_tpu_hw_dispatch={auto,true,false}`, `--xla_tpu_disable_dead_output_elision={false,true}`, `--xla_tpu_hw_timeout_ms=<ms>`, and `--xla_tpu_*`). |
 | `TPU_ACCELERATOR_TYPE` | Auto / `"v5e"` | Target generation (`v2`, `v3`, `v4`, `v4lite`, `v5e`/`v5lite`, `v5p`, `v6e`/`trillium`, `v7x`/`tpu7x`/`ironwood`); auto-detected from Linux `sysfs`/`TPU_ENV` when `0x1ae0` hardware is present. |
 | `TPU_CHIPS_PER_HOST_BOUNDS` | `"2,2,1"` | 3D torus chip mesh dimensions per host (`X,Y,Z` or `XxYxZ`). |
 | `TPU_HOST_BOUNDS` | `"1,1,1"` | Global 3D host mesh dimensions across the slice (`X,Y,Z`). |
@@ -183,7 +183,7 @@ from libtpu.sdk import debug, diagnostics, slice as sdk_slice, tpumonitoring, tp
 
 # Native PyO3 module inspection (libtpu._C & libtpu/sdk.so)
 c_ext = libtpu.load_native_c_module()
-print("Embedded protodesc_cold schemas:", c_ext.protodesc_cold_count())  # 738
+print("Embedded protodesc_cold schemas:", c_ext.protodesc_cold_count())  # 735
 
 # Runtime metrics (HBM usage, TensorCore duty cycle, ICI bandwidth, DMA throughput)
 for name in tpumonitoring.list_supported_metrics():
@@ -317,7 +317,7 @@ int verify_pjrt_c11_lifecycle(void) {
     16. `PJRT_Layouts_Extension` (`ext_type = 4`, `80` B)
     17. `PJRT_RawBuffer_Extension` (`ext_type = 8`, `80` B)
     18. `PJRT_Profiler_Extension` (`ext_type = 1`, `40` B) + `PLUGIN_Profiler_Api` (`104` B)
-- **TPU SDK, Driver & Legacy TensorFlow C Symbols**: `GetLibtpuSdkApi()` (`144` B, `17` slots), `TpuDriver_Open` (`TpuDriverFn`, `224` B, `28` slots), `TfTpu_*`, `TpuTopology_*`, `TpuProfiler_*`, `TpuEmbeddingEngine_*` (all `75` Google `libtpu.so` `.dynsym` exports + `3` legacy `TpuDriver_*`), and `45` ergonomic `libtpu_rs_*` C helpers (`522` exported C symbols total in `libtpu-c-api`).
+- **TPU SDK, Driver & Legacy TensorFlow C Symbols**: `GetLibtpuSdkApi()` (`144` B, `17` slots), `TpuDriver_Open` (`TpuDriverFn`, `224` B, `28` slots), `TfTpu_*`, `TpuTopology_*`, `TpuProfiler_*`, `TpuEmbeddingEngine_*` (all `75` Google `libtpu.so` `.dynsym` exports + `3` legacy `TpuDriver_*`), and `55` ergonomic `libtpu_rs_*` C helpers (`532` exported C symbols total in `libtpu-c-api`).
 
 ---
 
@@ -403,4 +403,4 @@ Run all formatting, compilation, Clippy/Rustdoc/Ruff/Mypy/Doxygen lints, binary 
 python3 scripts/pre_commit.py all --check
 ```
 
-Individual stages can also be run directly (`fmt`, `build`, `clippy`, `abi`, `proto-sync`, `test`, `shields`). To rerun local or Cloud TPU benchmarks and refresh [`BENCHMARKS.md`](BENCHMARKS.md), use `python3 scripts/update_benchmarks.py --run-local` or `./scripts/experiment_runner.sh diff-jax` (verified via `python3 scripts/update_benchmarks.py --check`).
+Individual stages can also be run directly (`fmt`, `build`, `clippy`, `abi`, `proto-sync`, `benchmarks`, `test`, `shields`). To rerun local or Cloud TPU benchmarks and refresh [`BENCHMARKS.md`](BENCHMARKS.md), use `python3 scripts/update_benchmarks.py --run-local` or `./scripts/experiment_runner.sh diff-jax` (verified via `python3 scripts/update_benchmarks.py --check --assert-budgets`).

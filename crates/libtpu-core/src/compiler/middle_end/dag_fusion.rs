@@ -466,6 +466,510 @@ pub fn simplify_algebraic_basis_and_linalg_bundles(
     rewrites
 }
 
+/// Returns `(m, k, n)` when `bundle` is a canonical 2-operand rank-2 `DotGeneralF32`
+/// (`[M, K] x [K, N] -> [M, N]`) with no batch dimensions and contracting dimensions `(1, 0)`.
+///
+/// # Arguments
+///
+/// * `bundle` - Candidate [`TpuInstructionBundle`].
+fn canonical_rank2_dot_dims(bundle: &TpuInstructionBundle) -> Option<(usize, usize, usize)> {
+    if bundle.opcode != TpuOpCode::DotGeneralF32
+        || bundle.operand_slots.len() != 2
+        || !bundle.attrs.dot_lhs_batch_dims.is_empty()
+        || !bundle.attrs.dot_rhs_batch_dims.is_empty()
+        || !(bundle.attrs.dot_lhs_contracting_dims.is_empty()
+            || bundle.attrs.dot_lhs_contracting_dims == [1])
+        || !(bundle.attrs.dot_rhs_contracting_dims.is_empty()
+            || bundle.attrs.dot_rhs_contracting_dims == [0])
+    {
+        return None;
+    }
+    let l_sh = bundle.attrs.input_shapes.first()?;
+    let r_sh = bundle.attrs.input_shapes.get(1)?;
+    let o_sh = bundle.attrs.output_shape.as_ref()?;
+    if l_sh.dims.len() != 2 || r_sh.dims.len() != 2 || o_sh.dims.len() != 2 {
+        return None;
+    }
+    let m = usize::try_from(l_sh.dims.first().copied().unwrap_or(0)).unwrap_or(0);
+    let k_l = usize::try_from(l_sh.dims.get(1).copied().unwrap_or(0)).unwrap_or(0);
+    let k_r = usize::try_from(r_sh.dims.first().copied().unwrap_or(0)).unwrap_or(0);
+    let n = usize::try_from(r_sh.dims.get(1).copied().unwrap_or(0)).unwrap_or(0);
+    (m > 0 && n > 0 && k_l > 0 && k_l == k_r).then_some((m, k_l, n))
+}
+
+/// Builds a rank-2 [`Shape`] with `element_type` and extents `[rows, cols]`.
+///
+/// # Arguments
+///
+/// * `element_type` - Tensor [`ElementType`].
+/// * `rows` - Outer dimension extent.
+/// * `cols` - Inner dimension extent.
+fn make_rank2_shape(element_type: ElementType, rows: usize, cols: usize) -> Shape {
+    Shape {
+        element_type,
+        dims: vec![
+            i64::try_from(rows).unwrap_or(1),
+            i64::try_from(cols).unwrap_or(1),
+        ],
+        dynamic_dims: vec![false, false],
+        layout: crate::types::MemoryLayout::default_tpu_tiled_for_type(2, element_type),
+    }
+}
+
+/// Builds a stride-1 2D prefix [`TpuOpCode::Slice`] bundle `[0..r_lim, 0..c_lim]` on `src_slot`.
+///
+/// # Arguments
+///
+/// * `src_slot` - Source SSA slot.
+/// * `in_shape` - Input rank-2 [`Shape`].
+/// * `r_lim` - Row slice upper bound (`> 0`).
+/// * `c_lim` - Column slice upper bound (`> 0`).
+/// * `out_slot` - Fresh destination SSA slot.
+fn make_rank2_prefix_slice_bundle(
+    src_slot: usize,
+    in_shape: Shape,
+    r_lim: usize,
+    c_lim: usize,
+    out_slot: usize,
+) -> TpuInstructionBundle {
+    let out_shape = make_rank2_shape(in_shape.element_type, r_lim, c_lim);
+    TpuInstructionBundle {
+        pc_offset: 0,
+        opcode: TpuOpCode::Slice,
+        operand_slots: vec![src_slot],
+        output_slot: out_slot,
+        sync_flag_id: 0,
+        attrs: InstructionAttrs {
+            input_shapes: vec![in_shape],
+            output_shape: Some(out_shape),
+            slice_starts: vec![0, 0],
+            slice_limits: vec![r_lim, c_lim],
+            slice_strides: vec![1, 1],
+            ..InstructionAttrs::default()
+        },
+    }
+}
+
+/// Returns `true` when `opcode` is pointwise elementwise across an `[M, K]` rank-2 matrix.
+///
+/// # Arguments
+///
+/// * `opcode` - Candidate [`TpuOpCode`].
+const fn is_rank2_pointwise_opcode(opcode: TpuOpCode) -> bool {
+    matches!(
+        opcode,
+        TpuOpCode::AddF32
+            | TpuOpCode::AddS32
+            | TpuOpCode::SubF32
+            | TpuOpCode::MulF32
+            | TpuOpCode::DivF32
+            | TpuOpCode::Rem
+            | TpuOpCode::MaxF32
+            | TpuOpCode::MinF32
+            | TpuOpCode::TanhF32
+            | TpuOpCode::ExpF32
+            | TpuOpCode::Log
+            | TpuOpCode::Sine
+            | TpuOpCode::Cosine
+            | TpuOpCode::Sqrt
+            | TpuOpCode::Rsqrt
+            | TpuOpCode::Abs
+            | TpuOpCode::NegF32
+            | TpuOpCode::Logistic
+            | TpuOpCode::Erf
+            | TpuOpCode::Convert
+            | TpuOpCode::Identity
+            | TpuOpCode::FusedElementwise
+    )
+}
+
+/// Discovers a single-exit `[m, k]` pointwise elementwise cone (such as `BF16`/`F32` `GeLU` or
+/// `SwiGLU` activation DAGs with scalar-splat `BroadcastInDim` constants) rooted at a canonical
+/// rank-2 `DotGeneralF32` (`d1`) and exiting solely into `h_slot` (`d2`'s LHS operand).
+///
+/// # Arguments
+///
+/// * `bundles` - Instruction stream being rewritten.
+/// * `slot_def_idx` - Map from register slot to defining bundle index.
+/// * `use_counts` - Total consumer reference count per register slot (including program outputs).
+/// * `d2_idx` - Bundle index of downstream `DotGeneralF32` `d2`.
+/// * `h_slot` - Register slot feeding `d2`'s LHS (`[m, k]`).
+/// * `m` - Original row count `M` of `d2`'s LHS.
+/// * `k` - Contracting column count `K` of `d2`'s LHS.
+fn collect_upstream_rank2_dot_cone(
+    bundles: &[TpuInstructionBundle],
+    slot_def_idx: &BTreeMap<usize, usize>,
+    use_counts: &BTreeMap<usize, usize>,
+    d2_idx: usize,
+    h_slot: usize,
+    m: usize,
+    k: usize,
+) -> Option<(usize, usize, usize, Shape, ElementType, Vec<usize>)> {
+    let mk_dims = [i64::try_from(m).unwrap_or(0), i64::try_from(k).unwrap_or(0)];
+    let mut stack = vec![h_slot];
+    let mut cone_indices = BTreeSet::new();
+    let mut found_d1: Option<(usize, usize)> = None;
+
+    while let Some(slot) = stack.pop() {
+        let def_idx = slot_def_idx.get(&slot).copied().filter(|&i| i < d2_idx)?;
+        if cone_indices.contains(&def_idx) || found_d1.is_some_and(|(d1_i, _)| d1_i == def_idx) {
+            continue;
+        }
+        for b in bundles.iter().skip(def_idx).take(1) {
+            if let Some((m1, k0, k1)) = canonical_rank2_dot_dims(b) {
+                if (m1, k1) != (m, k) || found_d1.is_some() {
+                    return None;
+                }
+                found_d1 = Some((def_idx, k0));
+            } else if b.opcode == TpuOpCode::BroadcastInDim
+                && b.operand_slots.len() == 1
+                && b.attrs.broadcast_dims.is_empty()
+                && b.attrs
+                    .input_shapes
+                    .first()
+                    .is_some_and(|s| s.element_count() == 1)
+                && b.attrs
+                    .output_shape
+                    .as_ref()
+                    .is_some_and(|s| s.dims.as_slice() == mk_dims)
+            {
+                cone_indices.insert(def_idx);
+            } else if is_rank2_pointwise_opcode(b.opcode)
+                && !b.operand_slots.is_empty()
+                && b.attrs
+                    .output_shape
+                    .as_ref()
+                    .is_some_and(|s| s.dims.as_slice() == mk_dims)
+                && b.attrs.input_shapes.len() == b.operand_slots.len()
+                && b.attrs
+                    .input_shapes
+                    .iter()
+                    .all(|s| s.dims.as_slice() == mk_dims)
+            {
+                cone_indices.insert(def_idx);
+                stack.extend(b.operand_slots.iter().copied());
+            } else {
+                return None;
+            }
+        }
+    }
+
+    let (d1_idx, k0) = found_d1?;
+    let mut internal_uses: BTreeMap<usize, usize> = BTreeMap::new();
+    bundles
+        .get(d2_idx)
+        .and_then(|b| b.operand_slots.first())
+        .into_iter()
+        .for_each(|&d2_lhs| {
+            *internal_uses.entry(d2_lhs).or_insert(0) += 1;
+        });
+    for &c_idx in &cone_indices {
+        let mut c_reads = BTreeSet::new();
+        for cb in bundles.iter().skip(c_idx).take(1) {
+            collect_all_read_slots(cb, &mut c_reads);
+        }
+        for op_s in c_reads {
+            *internal_uses.entry(op_s).or_insert(0) += 1;
+        }
+    }
+    for idx in cone_indices.iter().copied().chain(std::iter::once(d1_idx)) {
+        let out_s = bundles.get(idx).map_or(0, |b| b.output_slot);
+        if internal_uses.get(&out_s) != use_counts.get(&out_s) {
+            return None;
+        }
+    }
+
+    let mut out_res = None;
+    for d1 in bundles.iter().skip(d1_idx).take(1) {
+        for (&xf_s, xf_sh) in d1
+            .operand_slots
+            .iter()
+            .take(1)
+            .zip(d1.attrs.input_shapes.iter().take(1))
+        {
+            let d1_et = d1
+                .attrs
+                .output_shape
+                .as_ref()
+                .map_or(xf_sh.element_type, |s| s.element_type);
+            out_res = Some((
+                d1_idx,
+                k0,
+                xf_s,
+                xf_sh.clone(),
+                d1_et,
+                cone_indices.iter().copied().collect(),
+            ));
+        }
+    }
+    out_res
+}
+
+/// Pushes trailing stride-1 2D prefix slices (`[:R, :C]`) upstream across rank-2 contractions.
+///
+/// Propagates slices through `AllReduceSumF32`, replicated `SPMDShardToFullShape`, and 2-layer
+/// Megatron column-parallel -> activation -> row-parallel TP blocks when dead-output elision is enabled.
+///
+/// # Arguments
+///
+/// * `bundles` - Mutable lowered [`TpuInstructionBundle`] sequence.
+/// * `output_slots` - Live-out program result slots.
+#[allow(clippy::too_many_lines)]
+pub fn pushdown_rank2_dot_prefix_slices(
+    bundles: &mut Vec<TpuInstructionBundle>,
+    output_slots: &[usize],
+) -> usize {
+    if bundles.len() < 2 {
+        return 0;
+    }
+    let mut use_counts: BTreeMap<usize, usize> = BTreeMap::new();
+    let mut slot_def_idx: BTreeMap<usize, usize> = BTreeMap::new();
+    let mut max_slot = 0_usize;
+    for (idx, b) in bundles.iter().enumerate() {
+        max_slot = max_slot.max(b.output_slot);
+        slot_def_idx.insert(b.output_slot, idx);
+        let mut reads = BTreeSet::new();
+        collect_all_read_slots(b, &mut reads);
+        for s in reads {
+            max_slot = max_slot.max(s);
+            let entry = use_counts.entry(s).or_insert(0);
+            *entry = (*entry).saturating_add(1);
+        }
+    }
+    for &out_s in output_slots {
+        max_slot = max_slot.max(out_s);
+        let entry = use_counts.entry(out_s).or_insert(0);
+        *entry = (*entry).saturating_add(1);
+    }
+    let mut next_slot = max_slot.saturating_add(1);
+    let mut insertions: Vec<(usize, TpuInstructionBundle)> = Vec::new();
+    let mut rewrites = 0_usize;
+
+    for s_idx in 0..bundles.len() {
+        let Some((mut cur_slot, r_lim, c_lim)) = bundles.get(s_idx).and_then(|sb| {
+            let valid_strides =
+                sb.attrs.slice_strides.is_empty() || sb.attrs.slice_strides == [1, 1];
+            if sb.opcode == TpuOpCode::Slice
+                && sb.operand_slots.len() == 1
+                && sb.attrs.slice_starts == [0, 0]
+                && sb.attrs.slice_limits.len() == 2
+                && valid_strides
+            {
+                let r = sb.attrs.slice_limits.first().copied().unwrap_or(0);
+                let c = sb.attrs.slice_limits.get(1).copied().unwrap_or(0);
+                let src = sb.operand_slots.first().copied().unwrap_or(0);
+                (r > 0 && c > 0).then_some((src, r, c))
+            } else {
+                None
+            }
+        }) else {
+            continue;
+        };
+
+        let mut passthrough_indices: Vec<usize> = Vec::new();
+        while use_counts.get(&cur_slot) == Some(&1)
+            && let Some((p_idx, pb)) = slot_def_idx
+                .get(&cur_slot)
+                .copied()
+                .filter(|&i| i < s_idx)
+                .and_then(|i| bundles.get(i).map(|b| (i, b)))
+        {
+            let same_2d = pb
+                .attrs
+                .input_shapes
+                .first()
+                .zip(pb.attrs.output_shape.as_ref())
+                .is_some_and(|(i_sh, o_sh)| i_sh.dims.len() == 2 && i_sh.dims == o_sh.dims);
+            let is_pass = same_2d
+                && pb.operand_slots.len() == 1
+                && (pb.opcode == TpuOpCode::Identity
+                    || pb.opcode == TpuOpCode::Convert
+                    || pb.opcode == TpuOpCode::FusedElementwise
+                    || (pb.opcode == TpuOpCode::AllReduceSumF32
+                        && (pb.attrs.custom_call_target.is_empty()
+                            || pb.attrs.custom_call_target == "sum"))
+                    || (pb.opcode == TpuOpCode::CustomCall
+                        && matches!(
+                            pb.attrs.custom_call_target.as_str(),
+                            "SPMDShardToFullShape"
+                                | "Sharding"
+                                | "SPMDFullToShardShape"
+                                | "xla.sdy.LocalToGlobalShape"
+                                | "xla.sdy.GlobalToLocalShape"
+                        )));
+            if is_pass {
+                passthrough_indices.push(p_idx);
+                cur_slot = pb.operand_slots.first().copied().unwrap_or(0);
+            } else {
+                break;
+            }
+        }
+
+        let Some(&d2_idx) = slot_def_idx
+            .get(&cur_slot)
+            .filter(|&&i| i < s_idx && use_counts.get(&cur_slot) == Some(&1))
+        else {
+            continue;
+        };
+        let Some((m, k, n, h_slot, wr_slot, h_sh, wr_sh, d2_out_et)) =
+            bundles.get(d2_idx).and_then(|d2| {
+                let (m, k, n) = canonical_rank2_dot_dims(d2)?;
+                if d2.attrs.fused_dag.is_some()
+                    || r_lim > m
+                    || c_lim > n
+                    || r_lim.saturating_mul(c_lim) >= m.saturating_mul(n)
+                {
+                    return None;
+                }
+                let h_s = d2.operand_slots.first().copied()?;
+                let wr_s = d2.operand_slots.get(1).copied()?;
+                let h_shape = d2.attrs.input_shapes.first()?.clone();
+                let wr_shape = d2.attrs.input_shapes.get(1)?.clone();
+                let out_et = d2.attrs.output_shape.as_ref()?.element_type;
+                Some((m, k, n, h_s, wr_s, h_shape, wr_shape, out_et))
+            })
+        else {
+            continue;
+        };
+
+        // Check for upstream single-exit `[M, K]` pointwise cone (e.g. `GeLU`/`SwiGLU` + `Convert`) rooted at `d1`
+        let upstream_d1 = if r_lim < m {
+            collect_upstream_rank2_dot_cone(
+                bundles,
+                &slot_def_idx,
+                &use_counts,
+                d2_idx,
+                h_slot,
+                m,
+                k,
+            )
+        } else {
+            None
+        };
+
+        if let Some((d1_idx, k0, xf_slot, xf_sh, d1_et, mid_cone_indices)) = upstream_d1 {
+            let xf_sliced_slot = next_slot;
+            next_slot = next_slot.saturating_add(1);
+            let xf_new_sh = make_rank2_shape(xf_sh.element_type, r_lim, k0);
+            insertions.push((
+                d1_idx,
+                make_rank2_prefix_slice_bundle(xf_slot, xf_sh, r_lim, k0, xf_sliced_slot),
+            ));
+            let new_mk_elems = r_lim.saturating_mul(k);
+            bundles.get_mut(d1_idx).into_iter().for_each(|d1| {
+                d1.operand_slots
+                    .first_mut()
+                    .into_iter()
+                    .for_each(|s0| *s0 = xf_sliced_slot);
+                d1.attrs
+                    .input_shapes
+                    .first_mut()
+                    .into_iter()
+                    .for_each(|sh0| *sh0 = xf_new_sh.clone());
+                d1.attrs.output_shape = Some(make_rank2_shape(d1_et, r_lim, k));
+                d1.attrs.fused_dag.as_mut().into_iter().for_each(|dag| {
+                    dag.output_elems = new_mk_elems;
+                    dag.external_strides = vec![FusedExternalInputStride::contiguous(new_mk_elems)];
+                });
+            });
+            for u_idx in mid_cone_indices {
+                bundles.get_mut(u_idx).into_iter().for_each(|ub| {
+                    if ub.opcode != TpuOpCode::BroadcastInDim {
+                        for in_sh in &mut ub.attrs.input_shapes {
+                            *in_sh = make_rank2_shape(in_sh.element_type, r_lim, k);
+                        }
+                    }
+                    ub.attrs
+                        .output_shape
+                        .as_mut()
+                        .into_iter()
+                        .for_each(|out0| *out0 = make_rank2_shape(out0.element_type, r_lim, k));
+                    ub.attrs.fused_dag.as_mut().into_iter().for_each(|dag| {
+                        dag.output_elems = new_mk_elems;
+                        dag.external_strides =
+                            vec![FusedExternalInputStride::contiguous(new_mk_elems)];
+                    });
+                });
+            }
+        } else if r_lim < m {
+            let h_sliced_slot = next_slot;
+            next_slot = next_slot.saturating_add(1);
+            insertions.push((
+                d2_idx,
+                make_rank2_prefix_slice_bundle(h_slot, h_sh.clone(), r_lim, k, h_sliced_slot),
+            ));
+            bundles.get_mut(d2_idx).into_iter().for_each(|d2| {
+                d2.operand_slots
+                    .first_mut()
+                    .into_iter()
+                    .for_each(|s0| *s0 = h_sliced_slot);
+            });
+        }
+
+        if c_lim < n {
+            let wr_sliced_slot = next_slot;
+            next_slot = next_slot.saturating_add(1);
+            insertions.push((
+                d2_idx,
+                make_rank2_prefix_slice_bundle(wr_slot, wr_sh.clone(), k, c_lim, wr_sliced_slot),
+            ));
+            bundles.get_mut(d2_idx).into_iter().for_each(|d2| {
+                d2.operand_slots
+                    .get_mut(1)
+                    .into_iter()
+                    .for_each(|s1| *s1 = wr_sliced_slot);
+            });
+        }
+
+        let new_h_sh = make_rank2_shape(h_sh.element_type, r_lim, k);
+        let new_wr_sh = make_rank2_shape(wr_sh.element_type, k, c_lim);
+        let new_out_sh = make_rank2_shape(d2_out_et, r_lim, c_lim);
+        bundles.get_mut(d2_idx).into_iter().for_each(|d2| {
+            d2.attrs.input_shapes = vec![new_h_sh.clone(), new_wr_sh.clone()];
+            d2.attrs.output_shape = Some(new_out_sh.clone());
+        });
+        let new_rc_elems = r_lim.saturating_mul(c_lim);
+        let mut cur_pass_et = d2_out_et;
+        for &p_idx in passthrough_indices.iter().rev() {
+            bundles.get_mut(p_idx).into_iter().for_each(|pb| {
+                let pb_in_et = pb
+                    .attrs
+                    .input_shapes
+                    .first()
+                    .map_or(cur_pass_et, |s| s.element_type);
+                let pb_out_et = pb
+                    .attrs
+                    .output_shape
+                    .as_ref()
+                    .map_or(pb_in_et, |s| s.element_type);
+                pb.attrs.input_shapes = vec![make_rank2_shape(pb_in_et, r_lim, c_lim)];
+                pb.attrs.output_shape = Some(make_rank2_shape(pb_out_et, r_lim, c_lim));
+                pb.attrs.fused_dag.as_mut().into_iter().for_each(|dag| {
+                    dag.output_elems = new_rc_elems;
+                    dag.external_strides = vec![FusedExternalInputStride::contiguous(new_rc_elems)];
+                });
+                cur_pass_et = pb_out_et;
+            });
+        }
+        let final_slice_sh = make_rank2_shape(cur_pass_et, r_lim, c_lim);
+        bundles.get_mut(s_idx).into_iter().for_each(|sb| {
+            sb.opcode = TpuOpCode::Identity;
+            sb.attrs.input_shapes = vec![final_slice_sh.clone()];
+            sb.attrs.output_shape = Some(final_slice_sh.clone());
+            sb.attrs.slice_starts.clear();
+            sb.attrs.slice_limits.clear();
+            sb.attrs.slice_strides.clear();
+        });
+        rewrites = rewrites.saturating_add(1);
+    }
+
+    insertions.sort_by_key(|a| std::cmp::Reverse(a.0));
+    for (ins_idx, b) in insertions {
+        bundles.insert(ins_idx.min(bundles.len()), b);
+    }
+    rewrites
+}
+
 /// Captured rank-2 `DotGeneralF32` producer metadata for `SlicedDiagonalDot` folding.
 #[derive(Debug, Clone)]
 struct Rank2DotCandidate {
@@ -4432,5 +4936,1135 @@ mod tests {
             ),
             0
         );
+
+        // Cover `pushdown_rank2_dot_prefix_slices` across 2-layer Megatron TP (`d1 + fused_dag -> FusedElementwise -> Convert -> d2 -> AllReduce -> ShardToFull -> Slice`)
+        // plus single-layer `d2 -> Slice`, guard rejections, and `< 2` early return:
+        assert_eq!(pushdown_rank2_dot_prefix_slices(&mut Vec::new(), &[]), 0);
+        let bf16_64x32 = make_rank2_shape(ElementType::Bf16, 64, 32);
+        let bf16_32x16 = make_rank2_shape(ElementType::Bf16, 32, 16);
+        let bf16_64x16 = make_rank2_shape(ElementType::Bf16, 64, 16);
+        let bf16_16x64 = make_rank2_shape(ElementType::Bf16, 16, 64);
+        let f32_64x16 = make_rank2_shape(ElementType::F32, 64, 16);
+        let f32_64x64 = make_rank2_shape(ElementType::F32, 64, 64);
+        let f32_8x8 = make_rank2_shape(ElementType::F32, 8, 8);
+        let dummy_dag = FusedElementwiseDag {
+            kind: FusionKind::OutputDotEpilogue,
+            region_id: FusionRegionId(1),
+            output_elems: 64 * 16,
+            num_local_regs: 1,
+            output_reg: 0,
+            external_strides: vec![FusedExternalInputStride::contiguous(64 * 16)],
+            ops: Vec::new(),
+        };
+        let mut tp_bundles = vec![
+            TpuInstructionBundle {
+                pc_offset: 0,
+                opcode: TpuOpCode::DotGeneralF32,
+                operand_slots: vec![0, 1],
+                output_slot: 10,
+                sync_flag_id: 0,
+                attrs: InstructionAttrs {
+                    input_shapes: vec![bf16_64x32.clone(), bf16_32x16],
+                    output_shape: Some(f32_64x16.clone()),
+                    fused_dag: Some(dummy_dag.clone()),
+                    ..InstructionAttrs::default()
+                },
+            },
+            TpuInstructionBundle {
+                pc_offset: 1,
+                opcode: TpuOpCode::FusedElementwise,
+                operand_slots: vec![10],
+                output_slot: 11,
+                sync_flag_id: 0,
+                attrs: InstructionAttrs {
+                    input_shapes: vec![f32_64x16.clone()],
+                    output_shape: Some(f32_64x16.clone()),
+                    fused_dag: Some(dummy_dag.clone()),
+                    ..InstructionAttrs::default()
+                },
+            },
+            TpuInstructionBundle {
+                pc_offset: 2,
+                opcode: TpuOpCode::Convert,
+                operand_slots: vec![11],
+                output_slot: 12,
+                sync_flag_id: 0,
+                attrs: InstructionAttrs {
+                    input_shapes: vec![f32_64x16],
+                    output_shape: Some(bf16_64x16.clone()),
+                    ..InstructionAttrs::default()
+                },
+            },
+            TpuInstructionBundle {
+                pc_offset: 3,
+                opcode: TpuOpCode::DotGeneralF32,
+                operand_slots: vec![12, 2],
+                output_slot: 13,
+                sync_flag_id: 0,
+                attrs: InstructionAttrs {
+                    input_shapes: vec![bf16_64x16.clone(), bf16_16x64.clone()],
+                    output_shape: Some(f32_64x64.clone()),
+                    ..InstructionAttrs::default()
+                },
+            },
+            TpuInstructionBundle {
+                pc_offset: 4,
+                opcode: TpuOpCode::AllReduceSumF32,
+                operand_slots: vec![13],
+                output_slot: 14,
+                sync_flag_id: 0,
+                attrs: InstructionAttrs {
+                    input_shapes: vec![f32_64x64.clone()],
+                    output_shape: Some(f32_64x64.clone()),
+                    custom_call_target: String::from("sum"),
+                    ..InstructionAttrs::default()
+                },
+            },
+            TpuInstructionBundle {
+                pc_offset: 5,
+                opcode: TpuOpCode::CustomCall,
+                operand_slots: vec![14],
+                output_slot: 15,
+                sync_flag_id: 0,
+                attrs: InstructionAttrs {
+                    input_shapes: vec![f32_64x64.clone()],
+                    output_shape: Some(f32_64x64.clone()),
+                    custom_call_target: String::from("SPMDShardToFullShape"),
+                    ..InstructionAttrs::default()
+                },
+            },
+            TpuInstructionBundle {
+                pc_offset: 6,
+                opcode: TpuOpCode::Identity,
+                operand_slots: vec![15],
+                output_slot: 16,
+                sync_flag_id: 0,
+                attrs: InstructionAttrs {
+                    input_shapes: vec![f32_64x64.clone()],
+                    output_shape: Some(f32_64x64.clone()),
+                    ..InstructionAttrs::default()
+                },
+            },
+            TpuInstructionBundle {
+                pc_offset: 7,
+                opcode: TpuOpCode::Slice,
+                operand_slots: vec![16],
+                output_slot: 17,
+                sync_flag_id: 0,
+                attrs: InstructionAttrs {
+                    input_shapes: vec![f32_64x64.clone()],
+                    output_shape: Some(f32_8x8.clone()),
+                    slice_starts: vec![0, 0],
+                    slice_limits: vec![8, 8],
+                    slice_strides: vec![1, 1],
+                    ..InstructionAttrs::default()
+                },
+            },
+            // Single-layer `DotGeneralF32 -> Slice` (`upstream_d1 == None`, empty `slice_strides`, `c_lim == n`)
+            TpuInstructionBundle {
+                pc_offset: 8,
+                opcode: TpuOpCode::DotGeneralF32,
+                operand_slots: vec![3, 2],
+                output_slot: 18,
+                sync_flag_id: 0,
+                attrs: InstructionAttrs {
+                    input_shapes: vec![bf16_64x16.clone(), bf16_16x64.clone()],
+                    output_shape: Some(f32_64x64.clone()),
+                    dot_lhs_contracting_dims: vec![1],
+                    dot_rhs_contracting_dims: vec![0],
+                    ..InstructionAttrs::default()
+                },
+            },
+            TpuInstructionBundle {
+                pc_offset: 9,
+                opcode: TpuOpCode::Slice,
+                operand_slots: vec![18],
+                output_slot: 19,
+                sync_flag_id: 0,
+                attrs: InstructionAttrs {
+                    input_shapes: vec![f32_64x64.clone()],
+                    output_shape: Some(make_rank2_shape(ElementType::F32, 8, 64)),
+                    slice_starts: vec![0, 0],
+                    slice_limits: vec![8, 64],
+                    ..InstructionAttrs::default()
+                },
+            },
+            // `r_lim == m && c_lim < n` + rejected slices (stride != 1, full extent, external slot, 3D shape, batch dot, d2 with fused_dag)
+            TpuInstructionBundle {
+                pc_offset: 10,
+                opcode: TpuOpCode::DotGeneralF32,
+                operand_slots: vec![3, 2],
+                output_slot: 20,
+                sync_flag_id: 0,
+                attrs: InstructionAttrs {
+                    input_shapes: vec![bf16_64x16, bf16_16x64],
+                    output_shape: Some(f32_64x64.clone()),
+                    ..InstructionAttrs::default()
+                },
+            },
+            TpuInstructionBundle {
+                pc_offset: 11,
+                opcode: TpuOpCode::Slice,
+                operand_slots: vec![20],
+                output_slot: 21,
+                sync_flag_id: 0,
+                attrs: InstructionAttrs {
+                    input_shapes: vec![f32_64x64.clone()],
+                    output_shape: Some(make_rank2_shape(ElementType::F32, 64, 8)),
+                    slice_starts: vec![0, 0],
+                    slice_limits: vec![64, 8],
+                    slice_strides: vec![1, 1],
+                    ..InstructionAttrs::default()
+                },
+            },
+            TpuInstructionBundle {
+                pc_offset: 12,
+                opcode: TpuOpCode::Slice,
+                operand_slots: vec![99],
+                output_slot: 22,
+                sync_flag_id: 0,
+                attrs: InstructionAttrs {
+                    slice_starts: vec![0, 0],
+                    slice_limits: vec![4, 4],
+                    ..InstructionAttrs::default()
+                },
+            },
+            TpuInstructionBundle {
+                pc_offset: 13,
+                opcode: TpuOpCode::Slice,
+                operand_slots: vec![0],
+                output_slot: 23,
+                sync_flag_id: 0,
+                attrs: InstructionAttrs {
+                    slice_starts: vec![0, 0],
+                    slice_limits: vec![0, 4],
+                    ..InstructionAttrs::default()
+                },
+            },
+            TpuInstructionBundle {
+                pc_offset: 14,
+                opcode: TpuOpCode::DotGeneralF32,
+                operand_slots: vec![0, 1],
+                output_slot: 24,
+                sync_flag_id: 0,
+                attrs: InstructionAttrs {
+                    input_shapes: vec![bf16_64x32, f32_8x8.clone()],
+                    output_shape: Some(f32_64x64),
+                    ..InstructionAttrs::default()
+                },
+            },
+            TpuInstructionBundle {
+                pc_offset: 15,
+                opcode: TpuOpCode::Slice,
+                operand_slots: vec![24],
+                output_slot: 25,
+                sync_flag_id: 0,
+                attrs: InstructionAttrs {
+                    slice_starts: vec![0, 0],
+                    slice_limits: vec![4, 4],
+                    ..InstructionAttrs::default()
+                },
+            },
+            TpuInstructionBundle {
+                pc_offset: 16,
+                opcode: TpuOpCode::DotGeneralF32,
+                operand_slots: vec![0, 0],
+                output_slot: 26,
+                sync_flag_id: 0,
+                attrs: InstructionAttrs {
+                    input_shapes: vec![f32_8x8.clone(), f32_8x8.clone()],
+                    output_shape: Some(f32_8x8.clone()),
+                    fused_dag: Some(dummy_dag.clone()),
+                    ..InstructionAttrs::default()
+                },
+            },
+            TpuInstructionBundle {
+                pc_offset: 17,
+                opcode: TpuOpCode::Slice,
+                operand_slots: vec![26],
+                output_slot: 27,
+                sync_flag_id: 0,
+                attrs: InstructionAttrs {
+                    slice_starts: vec![0, 0],
+                    slice_limits: vec![8, 8],
+                    ..InstructionAttrs::default()
+                },
+            },
+        ];
+        let rank1_sh = Shape {
+            element_type: ElementType::F32,
+            dims: vec![8],
+            dynamic_dims: vec![false],
+            layout: crate::types::MemoryLayout::default_tpu_tiled(1),
+        };
+        assert_eq!(
+            canonical_rank2_dot_dims(&mk_bundle(
+                TpuOpCode::AddF32,
+                vec![0, 1],
+                1,
+                vec![f32_8x8.clone(), f32_8x8.clone()],
+                Some(f32_8x8.clone()),
+            )),
+            None
+        );
+        assert_eq!(
+            canonical_rank2_dot_dims(&TpuInstructionBundle {
+                pc_offset: 0,
+                opcode: TpuOpCode::DotGeneralF32,
+                operand_slots: vec![0, 1],
+                output_slot: 1,
+                sync_flag_id: 0,
+                attrs: InstructionAttrs {
+                    input_shapes: vec![rank1_sh.clone(), f32_8x8.clone()],
+                    output_shape: Some(rank1_sh.clone()),
+                    ..InstructionAttrs::default()
+                },
+            }),
+            None
+        );
+        assert_eq!(
+            canonical_rank2_dot_dims(&TpuInstructionBundle {
+                pc_offset: 0,
+                opcode: TpuOpCode::DotGeneralF32,
+                operand_slots: vec![0, 1],
+                output_slot: 1,
+                sync_flag_id: 0,
+                attrs: InstructionAttrs {
+                    input_shapes: vec![f32_8x8.clone(), rank1_sh.clone()],
+                    output_shape: Some(rank1_sh.clone()),
+                    ..InstructionAttrs::default()
+                },
+            }),
+            None
+        );
+        assert_eq!(
+            canonical_rank2_dot_dims(&TpuInstructionBundle {
+                pc_offset: 0,
+                opcode: TpuOpCode::DotGeneralF32,
+                operand_slots: vec![0, 1],
+                output_slot: 1,
+                sync_flag_id: 0,
+                attrs: InstructionAttrs {
+                    input_shapes: vec![f32_8x8.clone(), f32_8x8.clone()],
+                    output_shape: Some(rank1_sh),
+                    ..InstructionAttrs::default()
+                },
+            }),
+            None
+        );
+        for bad_attrs in [
+            InstructionAttrs {
+                dot_lhs_batch_dims: vec![0],
+                ..InstructionAttrs::default()
+            },
+            InstructionAttrs {
+                dot_rhs_batch_dims: vec![0],
+                ..InstructionAttrs::default()
+            },
+            InstructionAttrs {
+                dot_lhs_contracting_dims: vec![0],
+                ..InstructionAttrs::default()
+            },
+            InstructionAttrs {
+                dot_rhs_contracting_dims: vec![1],
+                ..InstructionAttrs::default()
+            },
+            InstructionAttrs::default(),
+            InstructionAttrs {
+                input_shapes: vec![f32_8x8.clone()],
+                ..InstructionAttrs::default()
+            },
+            InstructionAttrs {
+                input_shapes: vec![f32_8x8.clone(), f32_8x8],
+                ..InstructionAttrs::default()
+            },
+        ] {
+            assert_eq!(
+                canonical_rank2_dot_dims(&TpuInstructionBundle {
+                    pc_offset: 0,
+                    opcode: TpuOpCode::DotGeneralF32,
+                    operand_slots: vec![0, 1],
+                    output_slot: 1,
+                    sync_flag_id: 0,
+                    attrs: bad_attrs,
+                }),
+                None
+            );
+        }
+        assert_eq!(
+            pushdown_rank2_dot_prefix_slices(&mut tp_bundles, &[17, 19, 21, 22, 23, 25, 27]),
+            3
+        );
+
+        // Exhaustive guard & passthrough branch coverage for `canonical_rank2_dot_dims` and
+        // `pushdown_rank2_dot_prefix_slices`
+        let f32_8x8 = make_rank2_shape(ElementType::F32, 8, 8);
+        let f32_8x4 = make_rank2_shape(ElementType::F32, 8, 4);
+        let f32_4x8 = make_rank2_shape(ElementType::F32, 4, 8);
+        let f32_0x8 = make_rank2_shape(ElementType::F32, 0, 8);
+        let f32_8x0 = make_rank2_shape(ElementType::F32, 8, 0);
+        let f32_0x0 = make_rank2_shape(ElementType::F32, 0, 0);
+        assert_eq!(
+            canonical_rank2_dot_dims(&mk_bundle(
+                TpuOpCode::DotGeneralF32,
+                vec![0, 1, 2],
+                3,
+                vec![f32_8x8.clone(), f32_8x8.clone()],
+                Some(f32_8x8.clone()),
+            )),
+            None
+        );
+        for (l_bad, r_bad) in [
+            (f32_0x8.clone(), f32_8x8.clone()),
+            (f32_8x8.clone(), f32_8x0.clone()),
+            (f32_8x0.clone(), f32_0x8),
+            (f32_8x0, f32_0x0),
+            (f32_8x4.clone(), f32_8x8.clone()),
+        ] {
+            assert_eq!(
+                canonical_rank2_dot_dims(&mk_bundle(
+                    TpuOpCode::DotGeneralF32,
+                    vec![0, 1],
+                    2,
+                    vec![l_bad, r_bad],
+                    Some(f32_8x8.clone()),
+                )),
+                None
+            );
+        }
+
+        let mut edge_bundles = vec![
+            // 0: Slice with 2 operands (`operand_slots.len() != 1`), limits len != 2, stride != 1
+            TpuInstructionBundle {
+                pc_offset: 0,
+                opcode: TpuOpCode::Slice,
+                operand_slots: vec![0, 1],
+                output_slot: 10,
+                sync_flag_id: 0,
+                attrs: InstructionAttrs {
+                    slice_starts: vec![0, 0],
+                    slice_limits: vec![4, 4],
+                    ..InstructionAttrs::default()
+                },
+            },
+            TpuInstructionBundle {
+                pc_offset: 1,
+                opcode: TpuOpCode::Slice,
+                operand_slots: vec![0],
+                output_slot: 11,
+                sync_flag_id: 0,
+                attrs: InstructionAttrs {
+                    slice_starts: vec![0, 0],
+                    slice_limits: vec![4],
+                    ..InstructionAttrs::default()
+                },
+            },
+            TpuInstructionBundle {
+                pc_offset: 2,
+                opcode: TpuOpCode::Slice,
+                operand_slots: vec![0],
+                output_slot: 12,
+                sync_flag_id: 0,
+                attrs: InstructionAttrs {
+                    slice_starts: vec![0, 0],
+                    slice_limits: vec![4, 4],
+                    slice_strides: vec![2, 1],
+                    ..InstructionAttrs::default()
+                },
+            },
+            // 3: Out-of-order slice referencing slot 14 defined AFTER it (`i < s_idx` false)
+            TpuInstructionBundle {
+                pc_offset: 3,
+                opcode: TpuOpCode::Slice,
+                operand_slots: vec![14],
+                output_slot: 13,
+                sync_flag_id: 0,
+                attrs: InstructionAttrs {
+                    slice_starts: vec![0, 0],
+                    slice_limits: vec![4, 4],
+                    ..InstructionAttrs::default()
+                },
+            },
+            mk_bundle(
+                TpuOpCode::Identity,
+                vec![0],
+                14,
+                vec![f32_8x8.clone()],
+                Some(f32_8x8.clone()),
+            ),
+            // 5: Passthroughs with mismatched shape, empty-target AllReduceSumF32, "max" AllReduceSumF32, and non-SPMD CustomCall
+            mk_bundle(
+                TpuOpCode::DotGeneralF32,
+                vec![0, 1],
+                20,
+                vec![f32_8x8.clone(), f32_8x8.clone()],
+                Some(f32_8x8.clone()),
+            ),
+            mk_bundle(
+                TpuOpCode::Identity,
+                vec![20],
+                21,
+                vec![f32_8x4.clone()],
+                Some(f32_8x8.clone()),
+            ),
+            TpuInstructionBundle {
+                pc_offset: 7,
+                opcode: TpuOpCode::Slice,
+                operand_slots: vec![21],
+                output_slot: 22,
+                sync_flag_id: 0,
+                attrs: InstructionAttrs {
+                    slice_starts: vec![0, 0],
+                    slice_limits: vec![4, 4],
+                    ..InstructionAttrs::default()
+                },
+            },
+            mk_bundle(
+                TpuOpCode::DotGeneralF32,
+                vec![0, 1],
+                23,
+                vec![f32_8x8.clone(), f32_8x8.clone()],
+                Some(f32_8x8.clone()),
+            ),
+            mk_bundle(
+                TpuOpCode::AllReduceSumF32,
+                vec![23],
+                24,
+                vec![f32_8x8.clone()],
+                Some(f32_8x8.clone()),
+            ),
+            TpuInstructionBundle {
+                pc_offset: 10,
+                opcode: TpuOpCode::Slice,
+                operand_slots: vec![24],
+                output_slot: 25,
+                sync_flag_id: 0,
+                attrs: InstructionAttrs {
+                    slice_starts: vec![0, 0],
+                    slice_limits: vec![4, 4],
+                    ..InstructionAttrs::default()
+                },
+            },
+            TpuInstructionBundle {
+                pc_offset: 11,
+                opcode: TpuOpCode::AllReduceSumF32,
+                operand_slots: vec![0],
+                output_slot: 26,
+                sync_flag_id: 0,
+                attrs: InstructionAttrs {
+                    input_shapes: vec![f32_8x8.clone()],
+                    output_shape: Some(f32_8x8.clone()),
+                    custom_call_target: String::from("max"),
+                    ..InstructionAttrs::default()
+                },
+            },
+            TpuInstructionBundle {
+                pc_offset: 12,
+                opcode: TpuOpCode::Slice,
+                operand_slots: vec![26],
+                output_slot: 27,
+                sync_flag_id: 0,
+                attrs: InstructionAttrs {
+                    slice_starts: vec![0, 0],
+                    slice_limits: vec![4, 4],
+                    ..InstructionAttrs::default()
+                },
+            },
+            TpuInstructionBundle {
+                pc_offset: 13,
+                opcode: TpuOpCode::CustomCall,
+                operand_slots: vec![0],
+                output_slot: 28,
+                sync_flag_id: 0,
+                attrs: InstructionAttrs {
+                    input_shapes: vec![f32_8x8.clone()],
+                    output_shape: Some(f32_8x8.clone()),
+                    custom_call_target: String::from("OtherTarget"),
+                    ..InstructionAttrs::default()
+                },
+            },
+            TpuInstructionBundle {
+                pc_offset: 14,
+                opcode: TpuOpCode::Slice,
+                operand_slots: vec![28],
+                output_slot: 29,
+                sync_flag_id: 0,
+                attrs: InstructionAttrs {
+                    slice_starts: vec![0, 0],
+                    slice_limits: vec![4, 4],
+                    ..InstructionAttrs::default()
+                },
+            },
+            // Multi-use d2 (`use_counts == 2`) + `r_lim > m`, `c_lim > n`, `r_lim * c_lim == m * n`
+            mk_bundle(
+                TpuOpCode::DotGeneralF32,
+                vec![0, 1],
+                30,
+                vec![f32_8x8.clone(), f32_8x8.clone()],
+                Some(f32_8x8.clone()),
+            ),
+            TpuInstructionBundle {
+                pc_offset: 16,
+                opcode: TpuOpCode::Slice,
+                operand_slots: vec![30],
+                output_slot: 31,
+                sync_flag_id: 0,
+                attrs: InstructionAttrs {
+                    slice_starts: vec![0, 0],
+                    slice_limits: vec![4, 4],
+                    ..InstructionAttrs::default()
+                },
+            },
+            mk_bundle(
+                TpuOpCode::DotGeneralF32,
+                vec![0, 1],
+                32,
+                vec![f32_8x8.clone(), f32_8x8.clone()],
+                Some(f32_8x8.clone()),
+            ),
+            TpuInstructionBundle {
+                pc_offset: 18,
+                opcode: TpuOpCode::Slice,
+                operand_slots: vec![32],
+                output_slot: 33,
+                sync_flag_id: 0,
+                attrs: InstructionAttrs {
+                    slice_starts: vec![0, 0],
+                    slice_limits: vec![9, 4],
+                    ..InstructionAttrs::default()
+                },
+            },
+            mk_bundle(
+                TpuOpCode::DotGeneralF32,
+                vec![0, 1],
+                34,
+                vec![f32_8x8.clone(), f32_8x8.clone()],
+                Some(f32_8x8.clone()),
+            ),
+            TpuInstructionBundle {
+                pc_offset: 20,
+                opcode: TpuOpCode::Slice,
+                operand_slots: vec![34],
+                output_slot: 35,
+                sync_flag_id: 0,
+                attrs: InstructionAttrs {
+                    slice_starts: vec![0, 0],
+                    slice_limits: vec![4, 9],
+                    ..InstructionAttrs::default()
+                },
+            },
+            mk_bundle(
+                TpuOpCode::DotGeneralF32,
+                vec![0, 1],
+                36,
+                vec![f32_8x8.clone(), f32_8x8.clone()],
+                Some(f32_8x8.clone()),
+            ),
+            TpuInstructionBundle {
+                pc_offset: 22,
+                opcode: TpuOpCode::Slice,
+                operand_slots: vec![36],
+                output_slot: 37,
+                sync_flag_id: 0,
+                attrs: InstructionAttrs {
+                    slice_starts: vec![0, 0],
+                    slice_limits: vec![8, 8],
+                    ..InstructionAttrs::default()
+                },
+            },
+            // 2-layer chain with non-unary producer (`AddF32` -> `break;`), mismatched `d1` (`k1 != k`), and out-of-order `u_idx > d2_idx`
+            mk_bundle(
+                TpuOpCode::AddF32,
+                vec![0, 1],
+                40,
+                vec![f32_8x8.clone(), f32_8x8.clone()],
+                Some(f32_8x8.clone()),
+            ),
+            mk_bundle(
+                TpuOpCode::Convert,
+                vec![40],
+                41,
+                vec![f32_8x8.clone()],
+                Some(f32_8x4),
+            ),
+            mk_bundle(
+                TpuOpCode::DotGeneralF32,
+                vec![41, 1],
+                42,
+                vec![f32_8x8.clone(), f32_8x8.clone()],
+                Some(f32_8x8.clone()),
+            ),
+            TpuInstructionBundle {
+                pc_offset: 26,
+                opcode: TpuOpCode::Slice,
+                operand_slots: vec![42],
+                output_slot: 43,
+                sync_flag_id: 0,
+                attrs: InstructionAttrs {
+                    slice_starts: vec![0, 0],
+                    slice_limits: vec![4, 8],
+                    ..InstructionAttrs::default()
+                },
+            },
+            mk_bundle(
+                TpuOpCode::DotGeneralF32,
+                vec![0, 1],
+                44,
+                vec![f32_4x8.clone(), f32_8x8.clone()],
+                Some(f32_4x8),
+            ),
+            mk_bundle(
+                TpuOpCode::DotGeneralF32,
+                vec![44, 1],
+                45,
+                vec![f32_8x8.clone(), f32_8x8.clone()],
+                Some(f32_8x8.clone()),
+            ),
+            TpuInstructionBundle {
+                pc_offset: 29,
+                opcode: TpuOpCode::Slice,
+                operand_slots: vec![45],
+                output_slot: 46,
+                sync_flag_id: 0,
+                attrs: InstructionAttrs {
+                    slice_starts: vec![0, 0],
+                    slice_limits: vec![2, 8],
+                    ..InstructionAttrs::default()
+                },
+            },
+            // Out-of-order upstream producer `u_idx > d2_idx` (`48` defined after `47`)
+            mk_bundle(
+                TpuOpCode::DotGeneralF32,
+                vec![48, 1],
+                47,
+                vec![f32_8x8.clone(), f32_8x8.clone()],
+                Some(f32_8x8.clone()),
+            ),
+            mk_bundle(
+                TpuOpCode::Convert,
+                vec![0],
+                48,
+                vec![f32_8x8.clone()],
+                Some(f32_8x8.clone()),
+            ),
+            TpuInstructionBundle {
+                pc_offset: 32,
+                opcode: TpuOpCode::Slice,
+                operand_slots: vec![47],
+                output_slot: 49,
+                sync_flag_id: 0,
+                attrs: InstructionAttrs {
+                    slice_starts: vec![0, 0],
+                    slice_limits: vec![4, 8],
+                    ..InstructionAttrs::default()
+                },
+            },
+            // Passthrough Convert -> FusedElementwise -> CustomCall("Sharding") -> CustomCall("SPMDFullToShardShape") -> Slice
+            mk_bundle(
+                TpuOpCode::DotGeneralF32,
+                vec![0, 1],
+                50,
+                vec![f32_8x8.clone(), f32_8x8.clone()],
+                Some(make_rank2_shape(ElementType::Bf16, 8, 8)),
+            ),
+            mk_bundle(
+                TpuOpCode::Convert,
+                vec![50],
+                51,
+                vec![make_rank2_shape(ElementType::Bf16, 8, 8)],
+                Some(f32_8x8.clone()),
+            ),
+            TpuInstructionBundle {
+                pc_offset: 35,
+                opcode: TpuOpCode::FusedElementwise,
+                operand_slots: vec![51],
+                output_slot: 52,
+                sync_flag_id: 0,
+                attrs: InstructionAttrs {
+                    input_shapes: vec![f32_8x8.clone()],
+                    output_shape: Some(f32_8x8.clone()),
+                    fused_dag: Some(dummy_dag),
+                    ..InstructionAttrs::default()
+                },
+            },
+            TpuInstructionBundle {
+                pc_offset: 36,
+                opcode: TpuOpCode::CustomCall,
+                operand_slots: vec![52],
+                output_slot: 53,
+                sync_flag_id: 0,
+                attrs: InstructionAttrs {
+                    input_shapes: vec![f32_8x8.clone()],
+                    output_shape: Some(f32_8x8.clone()),
+                    custom_call_target: String::from("Sharding"),
+                    ..InstructionAttrs::default()
+                },
+            },
+            TpuInstructionBundle {
+                pc_offset: 37,
+                opcode: TpuOpCode::CustomCall,
+                operand_slots: vec![53],
+                output_slot: 54,
+                sync_flag_id: 0,
+                attrs: InstructionAttrs {
+                    input_shapes: vec![f32_8x8.clone()],
+                    output_shape: Some(f32_8x8),
+                    custom_call_target: String::from("SPMDFullToShardShape"),
+                    ..InstructionAttrs::default()
+                },
+            },
+            TpuInstructionBundle {
+                pc_offset: 38,
+                opcode: TpuOpCode::Slice,
+                operand_slots: vec![54],
+                output_slot: 55,
+                sync_flag_id: 0,
+                attrs: InstructionAttrs {
+                    slice_starts: vec![0, 0],
+                    slice_limits: vec![4, 4],
+                    ..InstructionAttrs::default()
+                },
+            },
+            // Rank-1 Identity passthrough (`i_sh.dims.len() == 2` false)
+            mk_bundle(
+                TpuOpCode::Identity,
+                vec![0],
+                56,
+                vec![Shape {
+                    element_type: ElementType::F32,
+                    dims: vec![8],
+                    dynamic_dims: vec![false],
+                    layout: crate::types::MemoryLayout::default_tpu_tiled(1),
+                }],
+                Some(Shape {
+                    element_type: ElementType::F32,
+                    dims: vec![8],
+                    dynamic_dims: vec![false],
+                    layout: crate::types::MemoryLayout::default_tpu_tiled(1),
+                }),
+            ),
+            TpuInstructionBundle {
+                pc_offset: 40,
+                opcode: TpuOpCode::Slice,
+                operand_slots: vec![56],
+                output_slot: 57,
+                sync_flag_id: 0,
+                attrs: InstructionAttrs {
+                    slice_starts: vec![0, 0],
+                    slice_limits: vec![4, 4],
+                    ..InstructionAttrs::default()
+                },
+            },
+        ];
+        assert!(
+            pushdown_rank2_dot_prefix_slices(
+                &mut edge_bundles,
+                &[
+                    10, 11, 12, 13, 22, 25, 27, 29, 30, 31, 33, 35, 37, 43, 46, 49, 55, 57
+                ],
+            ) >= 5
+        );
+
+        // Cover diamond GeLU-style `[M, K]` cone + scalar-splat `BroadcastInDim` + all cone rejection guards
+        let f8 = make_rank2_shape(ElementType::Bf16, 8, 8);
+        let f1 = Shape {
+            element_type: ElementType::Bf16,
+            dims: Vec::new(),
+            dynamic_dims: Vec::new(),
+            layout: crate::types::MemoryLayout::default_tpu_tiled(0),
+        };
+        let mut gelu_cone = vec![
+            mk_bundle(
+                TpuOpCode::DotGeneralF32,
+                vec![0, 1],
+                10,
+                vec![f8.clone(), f8.clone()],
+                Some(f8.clone()),
+            ),
+            mk_bundle(
+                TpuOpCode::MulF32,
+                vec![10, 10],
+                11,
+                vec![f8.clone(), f8.clone()],
+                Some(f8.clone()),
+            ),
+            mk_bundle(
+                TpuOpCode::BroadcastInDim,
+                vec![2],
+                12,
+                vec![f1.clone()],
+                Some(f8.clone()),
+            ),
+            mk_bundle(
+                TpuOpCode::MulF32,
+                vec![11, 12],
+                13,
+                vec![f8.clone(), f8.clone()],
+                Some(f8.clone()),
+            ),
+            mk_bundle(
+                TpuOpCode::AddF32,
+                vec![10, 11],
+                14,
+                vec![f8.clone(), f8.clone()],
+                Some(f8.clone()),
+            ),
+            mk_bundle(
+                TpuOpCode::TanhF32,
+                vec![14],
+                15,
+                vec![f8.clone()],
+                Some(f8.clone()),
+            ),
+            mk_bundle(
+                TpuOpCode::MulF32,
+                vec![13, 15],
+                16,
+                vec![f8.clone(), f8.clone()],
+                Some(f8.clone()),
+            ),
+            mk_bundle(
+                TpuOpCode::DotGeneralF32,
+                vec![16, 1],
+                17,
+                vec![f8.clone(), f8.clone()],
+                Some(f8.clone()),
+            ),
+            TpuInstructionBundle {
+                pc_offset: 8,
+                opcode: TpuOpCode::Slice,
+                operand_slots: vec![17],
+                output_slot: 18,
+                sync_flag_id: 0,
+                attrs: InstructionAttrs {
+                    slice_starts: vec![0, 0],
+                    slice_limits: vec![4, 4],
+                    ..InstructionAttrs::default()
+                },
+            },
+        ];
+        assert_eq!(pushdown_rank2_dot_prefix_slices(&mut gelu_cone, &[18]), 1);
+        let mut leak_cone = vec![
+            mk_bundle(
+                TpuOpCode::DotGeneralF32,
+                vec![0, 1],
+                10,
+                vec![f8.clone(), f8.clone()],
+                Some(f8.clone()),
+            ),
+            mk_bundle(
+                TpuOpCode::TanhF32,
+                vec![10],
+                11,
+                vec![f8.clone()],
+                Some(f8.clone()),
+            ),
+            mk_bundle(
+                TpuOpCode::DotGeneralF32,
+                vec![11, 1],
+                12,
+                vec![f8.clone(), f8.clone()],
+                Some(f8.clone()),
+            ),
+            TpuInstructionBundle {
+                pc_offset: 3,
+                opcode: TpuOpCode::Slice,
+                operand_slots: vec![12],
+                output_slot: 13,
+                sync_flag_id: 0,
+                attrs: InstructionAttrs {
+                    slice_starts: vec![0, 0],
+                    slice_limits: vec![4, 4],
+                    ..InstructionAttrs::default()
+                },
+            },
+            mk_bundle(
+                TpuOpCode::DotGeneralF32,
+                vec![0, 1],
+                20,
+                vec![f8.clone(), f8.clone()],
+                Some(f8.clone()),
+            ),
+            mk_bundle(
+                TpuOpCode::DotGeneralF32,
+                vec![0, 1],
+                21,
+                vec![f8.clone(), f8.clone()],
+                Some(f8.clone()),
+            ),
+            mk_bundle(
+                TpuOpCode::AddF32,
+                vec![20, 21],
+                22,
+                vec![f8.clone(), f8.clone()],
+                Some(f8.clone()),
+            ),
+            mk_bundle(
+                TpuOpCode::DotGeneralF32,
+                vec![22, 1],
+                23,
+                vec![f8.clone(), f8.clone()],
+                Some(f8.clone()),
+            ),
+            TpuInstructionBundle {
+                pc_offset: 8,
+                opcode: TpuOpCode::Slice,
+                operand_slots: vec![23],
+                output_slot: 24,
+                sync_flag_id: 0,
+                attrs: InstructionAttrs {
+                    slice_starts: vec![0, 0],
+                    slice_limits: vec![4, 4],
+                    ..InstructionAttrs::default()
+                },
+            },
+            mk_bundle(
+                TpuOpCode::BroadcastInDim,
+                vec![2],
+                30,
+                vec![f1.clone()],
+                Some(f8.clone()),
+            ),
+            mk_bundle(
+                TpuOpCode::DotGeneralF32,
+                vec![30, 1],
+                31,
+                vec![f8.clone(), f8.clone()],
+                Some(f8.clone()),
+            ),
+            TpuInstructionBundle {
+                pc_offset: 11,
+                opcode: TpuOpCode::Slice,
+                operand_slots: vec![31],
+                output_slot: 32,
+                sync_flag_id: 0,
+                attrs: InstructionAttrs {
+                    slice_starts: vec![0, 0],
+                    slice_limits: vec![4, 4],
+                    ..InstructionAttrs::default()
+                },
+            },
+        ];
+        assert_eq!(
+            pushdown_rank2_dot_prefix_slices(&mut leak_cone, &[11, 13, 24, 32]),
+            3
+        );
+        for bad_mid in [
+            mk_bundle(
+                TpuOpCode::BroadcastInDim,
+                vec![0, 1],
+                10,
+                vec![f1.clone()],
+                Some(f8.clone()),
+            ),
+            TpuInstructionBundle {
+                pc_offset: 0,
+                opcode: TpuOpCode::BroadcastInDim,
+                operand_slots: vec![0],
+                output_slot: 10,
+                sync_flag_id: 0,
+                attrs: InstructionAttrs {
+                    broadcast_dims: vec![0],
+                    input_shapes: vec![f1.clone()],
+                    output_shape: Some(f8.clone()),
+                    ..InstructionAttrs::default()
+                },
+            },
+            mk_bundle(
+                TpuOpCode::BroadcastInDim,
+                vec![0],
+                10,
+                vec![f8.clone()],
+                Some(f8.clone()),
+            ),
+            mk_bundle(
+                TpuOpCode::BroadcastInDim,
+                vec![0],
+                10,
+                vec![f1],
+                Some(make_rank2_shape(ElementType::Bf16, 4, 8)),
+            ),
+            mk_bundle(
+                TpuOpCode::AllToAll,
+                vec![0],
+                10,
+                vec![f8.clone()],
+                Some(f8.clone()),
+            ),
+            mk_bundle(
+                TpuOpCode::TanhF32,
+                Vec::new(),
+                10,
+                Vec::new(),
+                Some(f8.clone()),
+            ),
+            mk_bundle(
+                TpuOpCode::TanhF32,
+                vec![0],
+                10,
+                vec![f8.clone()],
+                Some(make_rank2_shape(ElementType::Bf16, 4, 8)),
+            ),
+            mk_bundle(
+                TpuOpCode::TanhF32,
+                vec![0],
+                10,
+                Vec::new(),
+                Some(f8.clone()),
+            ),
+            mk_bundle(
+                TpuOpCode::TanhF32,
+                vec![0],
+                10,
+                vec![make_rank2_shape(ElementType::Bf16, 4, 8)],
+                Some(f8.clone()),
+            ),
+            mk_bundle(
+                TpuOpCode::DotGeneralF32,
+                vec![0, 1],
+                10,
+                vec![make_rank2_shape(ElementType::Bf16, 4, 8), f8.clone()],
+                Some(make_rank2_shape(ElementType::Bf16, 4, 8)),
+            ),
+        ] {
+            let d2_b = mk_bundle(
+                TpuOpCode::DotGeneralF32,
+                vec![10, 1],
+                11,
+                vec![f8.clone(), f8.clone()],
+                Some(f8.clone()),
+            );
+            let stream = [bad_mid, d2_b];
+            let mut defs = BTreeMap::new();
+            defs.insert(10, 0);
+            defs.insert(11, 1);
+            let mut uses = BTreeMap::new();
+            uses.insert(10, 1);
+            uses.insert(11, 1);
+            assert!(collect_upstream_rank2_dot_cone(&stream, &defs, &uses, 1, 10, 8, 8).is_none());
+        }
+
+        // End-to-end `#107` MLIR check: pretty-printed `stablehlo.custom_call @Sharding` + `BF16` GeLU cone
+        let mlir_107 = br#"module @jit_tp_step attributes {mhlo.num_partitions = 4 : i32, mhlo.num_replicas = 1 : i32} {
+          func.func public @main(%arg0: tensor<64x1024xbf16> {mhlo.sharding = "{replicated}"}, %arg1: tensor<1024x4096xbf16> {mhlo.sharding = "{devices=[1,4]<=[4]}"}, %arg2: tensor<4096x1024xbf16> {mhlo.sharding = "{devices=[4,1]<=[4]}"}) -> tensor<4x4xf32> {
+            %0 = stablehlo.dot_general %arg0, %arg1, contracting_dims = [1] x [0] : (tensor<64x1024xbf16>, tensor<1024x4096xbf16>) -> tensor<64x4096xbf16>
+            %1 = stablehlo.multiply %0, %0 : tensor<64x4096xbf16>
+            %cst = stablehlo.constant dense<5.000000e-01> : tensor<bf16>
+            %2 = stablehlo.broadcast_in_dim %cst, dims = [] : (tensor<bf16>) -> tensor<64x4096xbf16>
+            %3 = stablehlo.tanh %1 : tensor<64x4096xbf16>
+            %4 = stablehlo.multiply %2, %3 : tensor<64x4096xbf16>
+            %5 = stablehlo.multiply %0, %4 : tensor<64x4096xbf16>
+            %6 = stablehlo.dot_general %5, %arg2, contracting_dims = [1] x [0] : (tensor<64x4096xbf16>, tensor<4096x1024xbf16>) -> tensor<64x1024xbf16>
+            %7 = stablehlo.custom_call @Sharding(%6) {mhlo.sharding = "{replicated}"} : (tensor<64x1024xbf16>) -> tensor<64x1024xbf16>
+            %8 = stablehlo.convert %7 : (tensor<64x1024xbf16>) -> tensor<64x1024xf32>
+            %9 = stablehlo.slice %8 [0:4, 0:4] : (tensor<64x1024xf32>) -> tensor<4x4xf32>
+            return %9 : tensor<4x4xf32>
+          }
+        }"#;
+        let compiled_107 = CompiledProgram::compile("mlir", mlir_107, &[]);
+        assert!(compiled_107.is_ok());
+        if let Ok(prog_107) = compiled_107 {
+            assert_eq!(prog_107.cost_analysis.transcendentals, 16_384.0);
+        }
     }
 }

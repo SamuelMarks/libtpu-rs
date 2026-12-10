@@ -652,6 +652,24 @@ impl DotFp8QuantizeOperands {
     }
 }
 
+/// Canonical total-order comparator direction recognized directly on `stablehlo.sort` regions
+/// without constructing or traversing nested `sub_computations` (`SortComparatorKind`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum SortComparatorKind {
+    /// Canonical ascending IEEE-754 total-order comparator (`LT` / `LE`).
+    AscendingTotalOrder,
+    /// Canonical descending IEEE-754 total-order comparator (`GT` / `GE`).
+    DescendingTotalOrder,
+}
+
+impl SortComparatorKind {
+    /// Returns `true` when this comparator orders keys in descending (`GT` / `GE`) order.
+    #[must_use]
+    pub const fn is_descending(self) -> bool {
+        matches!(self, Self::DescendingTotalOrder)
+    }
+}
+
 /// Strongly-typed targeted diagonal contraction descriptor attached to [`TpuOpCode::SlicedDiagonalDot`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SlicedDiagonalDotAttr {
@@ -812,6 +830,8 @@ pub struct InstructionAttrs {
     pub sliced_diagonal_dot: Option<SlicedDiagonalDotAttr>,
     /// Optional fused `SparseCore` large-table embedding scatter-update descriptor for [`TpuOpCode::SparseCoreEmbeddingUpdateFused`].
     pub sparsecore_embedding_update: Option<Box<SparseCoreEmbeddingUpdateAttr>>,
+    /// Optional canonical `stablehlo.sort` comparator direction recognized at parse time.
+    pub sort_comparator: Option<SortComparatorKind>,
 }
 
 /// Fused `SparseCore` large-table (`rows >= 4,096`) embedding scatter-update + optional probed-row
@@ -1003,5 +1023,7 @@ mod tests {
         assert!(DotFp8QuantizeOperands::Both.lhs());
         assert!(DotFp8QuantizeOperands::Both.rhs());
         assert!(DotFp8QuantizeOperands::Both.any());
+        assert!(!SortComparatorKind::AscendingTotalOrder.is_descending());
+        assert!(SortComparatorKind::DescendingTotalOrder.is_descending());
     }
 }

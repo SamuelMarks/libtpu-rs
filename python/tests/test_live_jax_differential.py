@@ -509,6 +509,9 @@ def test_spawn_worker_orchestrator_and_cli_entrypoints(
     parsed_summary = json.loads(out_report.read_text(encoding="utf-8"))
     assert parsed_summary["failed_workloads"] == 0
     assert parsed_summary["total_workloads"] == len(ljd.get_workload_catalog(True))
+    donated_spec = ljd.build_unelided_donated_sparsecore_spec(8192, 16, 3)
+    assert donated_spec["name"] == "sparsecore_unelided_donated_adagrad_multistep"
+    assert "donate_argnums=(0, 1)" in donated_spec["stmt"]
 
     first_name = ljd.WORKLOAD_CATALOG[0]["name"]
     bad_workloads = dict(sample_pass["workloads"])

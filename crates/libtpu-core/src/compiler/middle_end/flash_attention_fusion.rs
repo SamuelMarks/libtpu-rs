@@ -547,7 +547,7 @@ impl FlashAttentionPatternFusionPass {
             bundles,
             output_slots,
             scoped_vmem_limit_kib,
-            !crate::config::global_init_config().disable_dead_output_elision(),
+            !crate::config::resolved_global_init_config().disable_dead_output_elision(),
         )
     }
 
@@ -619,11 +619,13 @@ impl FlashAttentionPatternFusionPass {
                     .saturating_add(m.elided_repeats);
                 report.fused_attention_ops = report.fused_attention_ops.saturating_add(1);
 
+                let prev_precision_mode = target.attrs.precision_mode;
                 target.opcode = TpuOpCode::FlashAttentionFused;
                 target.operand_slots = operands;
                 target.attrs = InstructionAttrs {
                     input_shapes: in_shapes,
                     output_shape: Some(out_sh),
+                    precision_mode: prev_precision_mode,
                     custom_call_target: String::from("tpu.flash_attention_vmem_fused"),
                     flash_attention: Some(m.attr),
                     ..InstructionAttrs::default()

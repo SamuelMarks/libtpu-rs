@@ -327,6 +327,25 @@ class _SymmetricPjrtStepSession:
         self._client_ptr = 0
         self._exec_ptr = 0
         self._dev_count = 1
+        one_ptr_arr = ctypes.c_void_p * 1
+        self._in_rows = one_ptr_arr()
+        self._out_bufs = one_ptr_arr()
+        self._out_rows = one_ptr_arr(ctypes.addressof(self._out_bufs))
+        self._events = one_ptr_arr()
+        self._exec_opts = _PjrtExecuteOptions(ctypes.sizeof(_PjrtExecuteOptions))
+        self._exec_args = _PjrtExecuteArgs(
+            ctypes.sizeof(_PjrtExecuteArgs),
+            None,
+            0,
+            ctypes.addressof(self._exec_opts),
+            ctypes.addressof(self._in_rows),
+            1,
+            0,
+            ctypes.addressof(self._out_rows),
+            ctypes.addressof(self._events),
+        )
+        self._destroy_args = _PjrtHandleDestroyArgs(ctypes.sizeof(_PjrtHandleDestroyArgs), None, 0)
+        self._slot_fns: dict[int, Callable[[object], int | None]] = {}
 
     def _invoke(self, slot_offset: int, args: ctypes.Structure) -> bool:
         """Calls a `PJRT_Error* (*)(Args*)` slot on `self._api_ptr`, freeing any returned error.
@@ -338,8 +357,12 @@ class _SymmetricPjrtStepSession:
         Returns:
             `True` when the PJRT call returned `NULL` (`OK`), `False` if an error occurred.
         """
-        fn_addr = int(ctypes.c_void_p.from_address(self._api_ptr + slot_offset).value or 0)
-        err_ptr = int(_PJRT_STEP_FN(fn_addr)(ctypes.byref(args)) or 0)
+        fn_obj = self._slot_fns.get(slot_offset)
+        if fn_obj is None:
+            fn_addr = int(ctypes.c_void_p.from_address(self._api_ptr + slot_offset).value or 0)
+            fn_obj = _PJRT_STEP_FN(fn_addr)
+            self._slot_fns[slot_offset] = fn_obj
+        err_ptr = int(fn_obj(ctypes.byref(args)) or 0)
         if err_ptr != 0:
             del_addr = int(ctypes.c_void_p.from_address(self._api_ptr + 0x028).value or 0)
             err_del = _PjrtHandleDestroyArgs(ctypes.sizeof(_PjrtHandleDestroyArgs), None, err_ptr)
@@ -377,14 +400,16 @@ class _SymmetricPjrtStepSession:
             b"mlir",
             4,
         )
-        opts_bytes = b""
+        # Protobuf wire encoding of `CompileOptionsProto.executable_build_options` (field 3):
+        # `num_replicas = 1` (field 4: 0x20, 0x01), `num_partitions = 1` (field 5: 0x28, 0x01).
+        opts_bytes = b"\x1a\x04\x20\x01\x28\x01"
         comp_args = _PjrtClientCompileArgs(
             ctypes.sizeof(_PjrtClientCompileArgs),
             None,
             self._client_ptr,
             ctypes.pointer(prog),
             opts_bytes,
-            0,
+            len(opts_bytes),
             None,
         )
         if self._invoke(0x0C8, comp_args):
@@ -393,46 +418,22 @@ class _SymmetricPjrtStepSession:
         return dev_count
 
     def execute_step(self) -> None:
-        """Dispatches one `PJRT_LoadedExecutable_Execute` call and releases output/event handles."""
+        """Dispatches per-replica `PJRT_LoadedExecutable_Execute` calls and releases handles."""
         if self._exec_ptr == 0:
             return
-        n_devs = max(1, self._dev_count)
-        row_arr_ty = ctypes.c_void_p * n_devs
-        in_rows = row_arr_ty()
-        out_bufs = row_arr_ty()
-        out_rows = row_arr_ty(
-            *(
-                ctypes.addressof(out_bufs) + i * ctypes.sizeof(ctypes.c_void_p)
-                for i in range(n_devs)
-            )
-        )
-        events = row_arr_ty()
-        exec_opts = _PjrtExecuteOptions(ctypes.sizeof(_PjrtExecuteOptions))
-        exec_args = _PjrtExecuteArgs(
-            ctypes.sizeof(_PjrtExecuteArgs),
-            None,
-            self._exec_ptr,
-            ctypes.addressof(exec_opts),
-            ctypes.addressof(in_rows),
-            n_devs,
-            0,
-            ctypes.addressof(out_rows),
-            ctypes.addressof(events),
-        )
-        self._invoke(0x1E0, exec_args)
-        for idx in range(n_devs):
-            ev_val = int(events[idx] or 0)
+        for _ in range(self._dev_count):
+            self._out_bufs[0] = None
+            self._events[0] = None
+            self._exec_args.executable = self._exec_ptr
+            self._invoke(0x1E0, self._exec_args)
+            ev_val = int(self._events[0] or 0)
             if ev_val != 0:
-                self._invoke(
-                    0x050,
-                    _PjrtHandleDestroyArgs(ctypes.sizeof(_PjrtHandleDestroyArgs), None, ev_val),
-                )
-            buf_val = int(out_bufs[idx] or 0)
+                self._destroy_args.handle = ev_val
+                self._invoke(0x050, self._destroy_args)
+            buf_val = int(self._out_bufs[0] or 0)
             if buf_val != 0:
-                self._invoke(
-                    0x1F8,
-                    _PjrtHandleDestroyArgs(ctypes.sizeof(_PjrtHandleDestroyArgs), None, buf_val),
-                )
+                self._destroy_args.handle = buf_val
+                self._invoke(0x1F8, self._destroy_args)
 
     def close(self) -> None:
         """Destroys `PJRT_LoadedExecutable` and `PJRT_Client` cleanly (`0 -> 1 -> 0` ownership)."""
@@ -564,10 +565,21 @@ class LiveTensorFlowBackend:
                 0.5, bf16_dtype
             )
 
+        tf_prof_exp = getattr(tf.profiler, "experimental", None)
+        tf_prof_started = False
+        if tf_prof_exp is not None:
+            try:
+                tf_prof_exp.start(str(trace_dir))
+                tf_prof_started = True
+            except Exception:
+                tf_prof_started = False
+
         eval_pred = np.asarray(
             tf.cast(_forward_bf16(x_tf, ids_tf), f32_dtype).numpy(),
             dtype=np.float64,
         )
+        if tf_prof_started and tf_prof_exp is not None:
+            tf_prof_exp.stop()
         max_abs_diff = float(np.max(np.abs(eval_pred - ref_out)))
 
         def _replica_step() -> FrameworkHandleProtocol:
@@ -601,15 +613,6 @@ class LiveTensorFlowBackend:
 
         compiled_train_step = tf_function(jit_compile=use_jit)(_distributed_train_step)
 
-        tf_prof_exp = getattr(tf.profiler, "experimental", None)
-        tf_prof_started = False
-        if tf_prof_exp is not None:
-            try:
-                tf_prof_exp.start(str(trace_dir))
-                tf_prof_started = True
-            except Exception:
-                tf_prof_started = False
-
         active_lib = resolve_active_library_path()
         if is_libtpu_rs_binary(active_lib):
             c_emb_ok, xspace_bytes = verify_c_abi_embedding_and_profiler()
@@ -640,8 +643,6 @@ class LiveTensorFlowBackend:
                 losses.append(step_loss)
         finally:
             pjrt_session.close()
-            if tf_prof_started and tf_prof_exp is not None:
-                tf_prof_exp.stop()
         return TensorFlowWorkloadOutcome(
             framework_version=version_str,
             backend_mode="live",

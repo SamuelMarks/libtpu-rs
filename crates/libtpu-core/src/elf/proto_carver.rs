@@ -3149,7 +3149,7 @@ mod tests {
     #[test]
     fn test_decompile_all_738_file_descriptors_and_editions_edge_cases() -> LibTpuResult<()> {
         let embedded = prost_types::FileDescriptorSet::decode(
-            crate::proto::EMBEDDED_FILE_DESCRIPTOR_SET_BYTES,
+            crate::proto::embedded_file_descriptor_set_bytes(),
         )
         .map_err(|e| LibTpuError::BinaryFormatError {
             reason: e.to_string(),

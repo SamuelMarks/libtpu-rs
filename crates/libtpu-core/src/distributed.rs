@@ -42,12 +42,15 @@ pub use coordination::{
 };
 pub use ici::{
     DeadlockFreeIciRouter, IciCollectiveAlgorithm, IciCollectiveEngine, IciCollectiveSchedule,
-    IciHardwareCollectiveKind, IciOpticalRdmaRingProgram, IciPortHealthTelemetry, IciRoutedHop,
-    IciSchedulePhase, IciSwitchCsrWord, SubsliceWindow, TwistedTorusMeshSpec,
+    IciHardwareCollectiveKind, IciHardwareRingSchedule, IciOpticalRdmaRingProgram,
+    IciP2pRingChunkDescriptor, IciPortHealthTelemetry, IciRoutedHop, IciSchedulePhase,
+    IciSwitchCsrWord, SubsliceWindow, TwistedTorusMeshSpec,
 };
 pub use megascale::{
-    HierarchicalDcnIciRuntime, MegaScaleFullActionGraphRunner, MegaScaleMultiSocketTransport,
-    MegascaleCongestionController, RapidEyeTelemetryBuilder, compute_megascale_payload_checksum,
+    HierarchicalDcnIciRuntime, HybridOpticalIciPodReport, HybridOpticalIciPodRuntime,
+    IciPortHardwareStatus, MegaScaleFullActionGraphRunner, MegaScaleMultiSocketTransport,
+    MegascaleCongestionController, MultiHostPodCollectiveOp, MultiHostTransportSelection,
+    RapidEyeTelemetryBuilder, compute_megascale_payload_checksum,
 };
 
 use crate::error::{LibTpuError, LibTpuResult};

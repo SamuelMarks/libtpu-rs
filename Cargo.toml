@@ -170,3 +170,16 @@ opt-level = "z"
 [profile.release.package.brotli]
 opt-level = "z"
 
+[profile.release.package.cpp_demangle]
+opt-level = "z"
+
+[profile.release.package.object]
+opt-level = "z"
+
+[profile.release.package.prost-types]
+opt-level = "z"
+
+[profile.release.package.winnow]
+opt-level = "z"
+
+

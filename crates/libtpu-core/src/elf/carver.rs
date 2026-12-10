@@ -1287,7 +1287,7 @@ pub fn verify_protodesc_cold_293_catalog_closure(
 #[must_use]
 pub fn synthesize_protodesc_cold_293_section_bytes() -> Vec<u8> {
     let fds = prost_types::FileDescriptorSet::decode(
-        crate::proto::descriptor::EMBEDDED_FILE_DESCRIPTOR_SET_BYTES,
+        crate::proto::descriptor::embedded_file_descriptor_set_bytes(),
     )
     .unwrap_or_default();
     let by_name: BTreeMap<String, FileDescriptorProto> = fds

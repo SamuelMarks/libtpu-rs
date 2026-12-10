@@ -10,20 +10,39 @@ use std::sync::OnceLock;
 
 include!(concat!(env!("OUT_DIR"), "/generated_fds_prefix_len.rs"));
 
-/// Combined wire-encoded `google.protobuf.FileDescriptorSet` compiled at build time from all 738
-/// `docs/reverse_engineering/protos/` schemas plus the `protos/libtpu_ext/` extension schemas.
-pub const EMBEDDED_COMBINED_FILE_DESCRIPTOR_SET_BYTES: &[u8] = include_bytes!(concat!(
+/// Brotli-compressed wire-encoded `google.protobuf.FileDescriptorSet` compiled at build time from
+/// all 738 `docs/reverse_engineering/protos/` schemas plus the `protos/libtpu_ext/` extension schemas.
+///
+/// Compresses the `6.68 MiB` raw reflection payload down to `< 900 KiB` in `.rodata` and decodes
+/// lazily on first reflection query via [`embedded_combined_file_descriptor_set_bytes`].
+pub const EMBEDDED_COMBINED_FILE_DESCRIPTOR_SET_BROTLI: &[u8] = include_bytes!(concat!(
     env!("OUT_DIR"),
-    "/libtpu_combined_file_descriptor_set.bin"
+    "/libtpu_combined_file_descriptor_set.bin.br"
 ));
 
-/// Raw wire-encoded `google.protobuf.FileDescriptorSet` for all 738 `protodesc_cold` `.proto` files.
-///
-/// Represented as a zero-copy prefix slice of [`EMBEDDED_COMBINED_FILE_DESCRIPTOR_SET_BYTES`],
-/// eliminating `6.68 MiB` of duplicate `.rodata` embedding.
-pub const EMBEDDED_FILE_DESCRIPTOR_SET_BYTES: &[u8] = EMBEDDED_COMBINED_FILE_DESCRIPTOR_SET_BYTES
-    .split_at(EMBEDDED_GOLDEN_FDS_PREFIX_LEN)
-    .0;
+/// Lazily decompressed wire-encoded `FileDescriptorSet` bytes decoded from [`EMBEDDED_COMBINED_FILE_DESCRIPTOR_SET_BROTLI`].
+static DECOMPRESSED_COMBINED_FDS_BYTES: OnceLock<Vec<u8>> = OnceLock::new();
+
+/// Decompresses and returns the combined wire-encoded `google.protobuf.FileDescriptorSet` slice
+/// covering all 738 `docs/reverse_engineering/protos/` schemas plus `protos/libtpu_ext/`.
+#[must_use]
+pub fn embedded_combined_file_descriptor_set_bytes() -> &'static [u8] {
+    DECOMPRESSED_COMBINED_FDS_BYTES.get_or_init(|| {
+        let mut out = Vec::with_capacity(EMBEDDED_GOLDEN_FDS_PREFIX_LEN + 65_536);
+        let mut dec = brotli::Decompressor::new(EMBEDDED_COMBINED_FILE_DESCRIPTOR_SET_BROTLI, 4096);
+        let _ = std::io::Read::read_to_end(&mut dec, &mut out);
+        out
+    })
+}
+
+/// Returns the wire-encoded `google.protobuf.FileDescriptorSet` prefix for all 738
+/// `protodesc_cold` `.proto` files as a zero-copy slice of [`embedded_combined_file_descriptor_set_bytes`].
+#[must_use]
+pub fn embedded_file_descriptor_set_bytes() -> &'static [u8] {
+    embedded_combined_file_descriptor_set_bytes()
+        .split_at(EMBEDDED_GOLDEN_FDS_PREFIX_LEN)
+        .0
+}
 
 /// Directly compiled `prost-build` generated Rust structs and enums from `OUT_DIR`
 /// covering all 738 `.proto` files in `docs/reverse_engineering/protos/` and `protos/libtpu_ext/`.
@@ -55,7 +74,7 @@ include!(concat!(env!("OUT_DIR"), "/generated_proto_traits.rs"));
 /// [`global_descriptor_pool`] across all compiled `.proto` schemas.
 pub const ALL_REGISTERED_PROTO_MESSAGE_NAMES: &[&str] = ALL_GENERATED_PROTO_MESSAGE_NAMES;
 
-/// Global cached [`DescriptorPool`] decoded from [`EMBEDDED_COMBINED_FILE_DESCRIPTOR_SET_BYTES`].
+/// Global cached [`DescriptorPool`] decoded from [`embedded_combined_file_descriptor_set_bytes`].
 static GLOBAL_DESCRIPTOR_POOL: OnceLock<DescriptorPool> = OnceLock::new();
 
 /// Decodes a [`DescriptorPool`] from a wire-encoded `google.protobuf.FileDescriptorSet` slice.
@@ -77,7 +96,7 @@ pub fn decode_descriptor_pool(bytes: &[u8]) -> LibTpuResult<DescriptorPool> {
 ///
 /// Returns [`LibTpuError::ProstReflectDescriptorFailed`] if the embedded descriptor set is malformed.
 pub fn try_global_descriptor_pool() -> LibTpuResult<&'static DescriptorPool> {
-    let _ = decode_descriptor_pool(EMBEDDED_COMBINED_FILE_DESCRIPTOR_SET_BYTES)?;
+    let _ = decode_descriptor_pool(embedded_combined_file_descriptor_set_bytes())?;
     Ok(global_descriptor_pool())
 }
 
@@ -87,7 +106,7 @@ pub fn try_global_descriptor_pool() -> LibTpuResult<&'static DescriptorPool> {
 pub fn global_descriptor_pool() -> &'static DescriptorPool {
     GLOBAL_DESCRIPTOR_POOL.get_or_init(|| {
         let mut pool = DescriptorPool::new();
-        let _ = pool.decode_file_descriptor_set(EMBEDDED_COMBINED_FILE_DESCRIPTOR_SET_BYTES);
+        let _ = pool.decode_file_descriptor_set(embedded_combined_file_descriptor_set_bytes());
         pool
     })
 }

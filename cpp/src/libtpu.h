@@ -5235,6 +5235,52 @@ LibTpuCStatus libtpu_rs_execute_with_options(
 LibTpuCStatus
 libtpu_rs_query_graduation_telemetry(LibTpuGraduationTelemetry *out_telemetry);
 
+/**
+ * @brief Fixed-layout 64-byte post-FLR microcode handshake, hugepage H2D
+ * staging, hardware ICI ring, `SC0..SC3` COO DMA, Megatron-TP fusion, and
+ * un-elided vs. algebraically-elided FLOPs provenance snapshot
+ * (`LibTpuSiliconFrontierTelemetry`).
+ */
+typedef struct LibTpuSiliconFrontierTelemetry {
+  /** @brief Post-FLR microcode handshake state (`0` = Cold, `1` = Skip, `2` =
+   * Uploaded). */
+  uint8_t microcode_handshake_state;
+  /** @brief Active HIB firmware slot ordinal (`0` or `1`). */
+  uint8_t active_hib_firmware_slot;
+  /** @brief Dead-output elision mode (`0` = AlgebraicallyOptimized, `1` =
+   * UnelidedFullSilicon). */
+  uint8_t unelided_execution_mode;
+  /** @brief Active `SparseCore` subcore bitmask (`0x0F` = `SC0..SC3`). */
+  uint8_t active_sparsecore_subcore_mask;
+  /** @brief Currently resident hugepage H2D staging slabs (`0..=64`). */
+  uint16_t hugepage_active_slabs;
+  /** @brief Active bidirectional hardware ICI ring channels (`0..=16`). */
+  uint16_t ici_active_ring_channels;
+  /** @brief Cumulative hugepage H2D staging slab hits. */
+  uint64_t hugepage_h2d_staging_hits;
+  /** @brief Cumulative hugepage H2D staged byte volume. */
+  uint64_t hugepage_h2d_staged_bytes;
+  /** @brief Cumulative hardware HBM-to-HBM ICI ring collective dispatches. */
+  uint64_t hardware_ici_ring_collectives;
+  /** @brief Cumulative `SC0..SC3` un-elided COO/CSR DMA batches executed. */
+  uint64_t sparsecore_coo_dma_batches;
+  /** @brief Cumulative `MegatronTpBlockFusionPass` fused subgraphs. */
+  uint64_t megatron_tp_fusions;
+  /** @brief Cumulative un-elided physical/emulated silicon FLOPs retired. */
+  uint64_t unelided_silicon_flops_retired;
+  /** @brief Cumulative algebraically-elided FLOPs retired. */
+  uint64_t elided_algebraic_flops_retired;
+} LibTpuSiliconFrontierTelemetry;
+
+/**
+ * @brief Copies a 64-byte `LibTpuSiliconFrontierTelemetry` snapshot into
+ * `out_telemetry` (`libtpu_rs_query_silicon_frontier_telemetry`).
+ * @param out_telemetry Writable pointer to `LibTpuSiliconFrontierTelemetry`.
+ * @return `LibTpuCStatus` (`code == 0` on success).
+ */
+LibTpuCStatus libtpu_rs_query_silicon_frontier_telemetry(
+    LibTpuSiliconFrontierTelemetry *out_telemetry);
+
 /** @cond INTERNAL */
 #if defined(__cplusplus)
 static_assert(sizeof(PJRT_Extension_Base) == 24, "PJRT_Extension_Base == 24");
@@ -5359,6 +5405,8 @@ static_assert(sizeof(LibTpuMegascaleErrorDigestSummary) == 256,
               "LibTpuMegascaleErrorDigestSummary == 256");
 static_assert(sizeof(LibTpuGraduationTelemetry) == 64,
               "LibTpuGraduationTelemetry == 64");
+static_assert(sizeof(LibTpuSiliconFrontierTelemetry) == 64,
+              "LibTpuSiliconFrontierTelemetry == 64");
 #elif defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L
 _Static_assert(sizeof(PJRT_Extension_Base) == 24, "PJRT_Extension_Base == 24");
 _Static_assert(sizeof(PJRT_Api_Version) == 24, "PJRT_Api_Version == 24");
@@ -5394,6 +5442,8 @@ _Static_assert(sizeof(LibTpuMegascaleErrorDigestSummary) == 256,
                "LibTpuMegascaleErrorDigestSummary == 256");
 _Static_assert(sizeof(LibTpuGraduationTelemetry) == 64,
                "LibTpuGraduationTelemetry == 64");
+_Static_assert(sizeof(LibTpuSiliconFrontierTelemetry) == 64,
+               "LibTpuSiliconFrontierTelemetry == 64");
 #endif
 /** @endcond */
 

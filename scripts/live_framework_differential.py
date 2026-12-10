@@ -26,6 +26,8 @@ from pathlib import Path
 
 DEFAULT_FRAMEWORKS: tuple[str, ...] = ("jax", "tensorflow", "torchtpu", "interop")
 
+LLM_HIDDEN_DIM_CHOICES: tuple[int, ...] = (4096, 8192, 16384)
+
 FRAMEWORK_SCRIPTS: dict[str, str] = {
     "jax": "examples/jax_tpu_showcase.py",
     "tensorflow": "examples/tensorflow_tpu_showcase.py",
@@ -454,6 +456,7 @@ def run_multi_framework_differential(
     steps: int = 4,
     batch_size: int = 8,
     hidden_dim: int = 32,
+    llm_hidden_dim: int | None = None,
     loss_tolerance: float = 5e-2,
     output_json: Path | None = None,
     sysfs_accel_root: Path = Path("/sys/class/accel"),
@@ -471,6 +474,7 @@ def run_multi_framework_differential(
         steps: Training steps per showcase subprocess.
         batch_size: Batch size per showcase subprocess.
         hidden_dim: Even hidden dimension per showcase subprocess.
+        llm_hidden_dim: Optional LLM-scale hidden dimension override (`4096`, `8192`, or `16384`).
         loss_tolerance: Maximum allowed `|Δ loss|` between official and `libtpu-rs`.
         output_json: Optional output path for `framework_differential_0_0_54.json`.
         sysfs_accel_root: Optional `/sys/class/accel` root for `is_device_owned` checks.
@@ -479,6 +483,11 @@ def run_multi_framework_differential(
     Returns:
         Complete JSON-compatible differential report dictionary.
     """
+    if llm_hidden_dim is not None and llm_hidden_dim not in LLM_HIDDEN_DIM_CHOICES:
+        raise FrameworkDifferentialError(
+            f"Unsupported llm_hidden_dim={llm_hidden_dim}; expected one of {LLM_HIDDEN_DIM_CHOICES}"
+        )
+    effective_hidden_dim = llm_hidden_dim if llm_hidden_dim is not None else hidden_dim
     bins = dict(python_bins) if python_bins is not None else {}
     summaries: list[FrameworkComparisonSummary] = []
 
@@ -497,7 +506,7 @@ def run_multi_framework_differential(
             repo_root=repo_root,
             steps=steps,
             batch_size=batch_size,
-            hidden_dim=hidden_dim,
+            hidden_dim=effective_hidden_dim,
             sysfs_accel_root=sysfs_accel_root,
             runner=runner,
         )
@@ -509,7 +518,7 @@ def run_multi_framework_differential(
             repo_root=repo_root,
             steps=steps,
             batch_size=batch_size,
-            hidden_dim=hidden_dim,
+            hidden_dim=effective_hidden_dim,
             sysfs_accel_root=sysfs_accel_root,
             runner=runner,
         )
@@ -521,6 +530,8 @@ def run_multi_framework_differential(
         "pjrt_api_version": "0.119",
         "rs_library_path": rs_lib,
         "frameworks_tested": list(frameworks),
+        "effective_hidden_dim": effective_hidden_dim,
+        "llm_hidden_dim": llm_hidden_dim,
         "overall_parity_passed": overall_passed,
         "results": [item.to_dict() for item in summaries],
     }
@@ -579,6 +590,13 @@ def main(
     parser.add_argument("--batch-size", type=int, default=8, help="Batch size per showcase.")
     parser.add_argument("--hidden-dim", type=int, default=32, help="Even hidden dim >= 4.")
     parser.add_argument(
+        "--llm-hidden-dim",
+        type=int,
+        choices=LLM_HIDDEN_DIM_CHOICES,
+        default=None,
+        help="Opt-in LLM-scale dense hidden dim override (4096, 8192, or 16384).",
+    )
+    parser.add_argument(
         "--loss-tolerance",
         type=float,
         default=5e-2,
@@ -614,6 +632,7 @@ def main(
             steps=int(ns.steps),
             batch_size=int(ns.batch_size),
             hidden_dim=int(ns.hidden_dim),
+            llm_hidden_dim=int(ns.llm_hidden_dim) if ns.llm_hidden_dim is not None else None,
             loss_tolerance=float(ns.loss_tolerance),
             output_json=Path(ns.output),
             runner=runner,

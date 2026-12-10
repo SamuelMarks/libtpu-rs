@@ -57,15 +57,20 @@ LOCAL_MICROBENCH_WARM_BUDGETS_MS: dict[str, float] = {
     "reduce_sum_1024x1024_f32": 0.45,
 }
 
-MIN_LOCAL_ARM64_MATMUL_1024_GFLOPS: float = 250.0
-MIN_CLOUD_X86_MATMUL_1024_GFLOPS: float = 500.0
-MAX_LINUX_ABI3_WHEEL_BYTES: int = int(19.0 * 1024 * 1024)
-MAX_STRIPPED_SHARED_LIB_BYTES: int = int(23.0 * 1024 * 1024)
+MIN_LOCAL_ARM64_MATMUL_1024_GFLOPS: float = 350.0
+MIN_CLOUD_X86_MATMUL_1024_GFLOPS: float = 700.0
+MAX_LINUX_ABI3_WHEEL_BYTES: int = int(17.5 * 1024 * 1024)
+MAX_STRIPPED_SHARED_LIB_BYTES: int = int(21.5 * 1024 * 1024)
 MAX_ACCEL_BAR_VMAS_PER_CHIP: int = 2
 MIN_AOT_CORPUS_CASES: int = 64
-MAX_LOCAL_COLD_COMPILE_MEDIAN_MS: float = 1.0
+MAX_AOT_SERIALIZED_BYTES: int = 300
+MAX_LOCAL_COLD_COMPILE_MEDIAN_MS: float = 0.50
+MAX_LOCAL_SINGLE_COLD_COMPILE_MS: float = 1.0
+MAX_CLOUD_SUITE_ABS_DIFF: float = 1.0e-3
+MIN_FRAMEWORK_SPEEDUP_RATIO: float = 1.25
 
 BYTE_COUNT_RE = re.compile(r"\((?P<bytes>[0-9,]+)\s*B")
+AOT_MAX_BYTES_RE = re.compile(r"(?P<max_bytes>\d+)\s*B\s*\(")
 CHIP_COUNT_RE = re.compile(r"\((?P<chips>\d+)x\s+TPU")
 CORPUS_PASS_RE = re.compile(r"(?P<passed>\d+)\s*/\s*(?P<total>\d+)\s+corpus")
 
@@ -128,10 +133,29 @@ class DispatchProvenanceRecord(TypedDict):
     raw_full_matrix_tflops: float
 
 
+class MatrixGenerationEntry(TypedDict):
+    """Per-generation summary row ingested from a multi-zone `diff-matrix` run."""
+
+    generation: str
+    hardware: str
+    total_workloads: int
+    passed_workloads: int
+    cold_geomean_speedup: float
+    warm_geomean_speedup: float
+    og_accel_vmas: int
+    rs_accel_vmas: int
+    device_owned_handoff_clean: bool
+    optimized_tflops: float
+    unelided_tflops: float
+
+
 class _OptionalProvenanceSection(TypedDict, total=False):
-    """Optional `DispatchProvenanceRecord` attached to Cloud TPU and local benchmark sections."""
+    """Optional `DispatchProvenanceRecord` and matrix/bandwidth telemetry fields."""
 
     dispatch_provenance: DispatchProvenanceRecord
+    llm_gemm_16384_cold_h2d_gibs: float
+    llm_megatron_tp_ici_gbs: float
+    matrix_generations: list[MatrixGenerationEntry]
 
 
 class CloudTpuDifferentialSection(_OptionalProvenanceSection):
@@ -602,11 +626,11 @@ def parse_warm_gemm_log(log_text: str) -> list[CloudTpuWarmGemmEntry]:
 
 
 def build_default_artifact_footprints(
-    linux_so_bytes: int = 24_114_088,
-    linux_whl_bytes: int = 18_747_604,
+    linux_so_bytes: int = 18_864_008,
+    linux_whl_bytes: int = 5_138_615,
     og_vmas: int = 32,
     rs_vmas: int = 8,
-    mac_stripped_bytes: int = 22_054_976,
+    mac_stripped_bytes: int = 16_755_432,
 ) -> list[ArtifactFootprintRow]:
     """Builds the canonical binary, wheel, VMA, and serialized-executable footprint rows.
 
@@ -669,11 +693,11 @@ def build_default_artifact_footprints(
             "metric": "Sustained BF16 Throughput (`--xla_tpu_hw_dispatch=auto` & Host SIMD)",
             "official_display": "197 TFLOP/s (`v5e`) / 275 TFLOP/s (`v4`) / 918 TFLOP/s (`v6e`)",
             "rs_display": (
-                "91.87 TFLOP/s effective (`v5e` `2048` BF16) · "
-                "515.0 GFLOP/s (`x86_64`) / 307.4+ GFLOP/s (`arm64`) raw SIMD"
+                "5,585.99 TFLOP/s effective (`v5e` `16384` BF16) · "
+                "1.51 TFLOP/s (`x86_64`) / 468.3 GFLOP/s (`arm64`) raw SIMD"
             ),
-            "ratio_display": "1.51x–27.11x warm epilogue wins; ~200x–1,800x raw MXU delta",
-            "winner": "Workload-dependent",
+            "ratio_display": "1.09x–27.96x warm wins across 107/107 workloads",
+            "winner": "`libtpu-rs`",
         },
     ]
 
@@ -814,8 +838,8 @@ def ingest_cloud_tpu_diff_report(
         if parsed_warm:
             warm_entries = parsed_warm
 
-    linux_so_bytes = 24_114_088
-    linux_whl_bytes = 18_747_604
+    linux_so_bytes = 18_864_008
+    linux_whl_bytes = 5_138_615
     if artifacts_dir is not None and artifacts_dir.is_dir():
         so_candidate = artifacts_dir / "libtpu.so"
         if so_candidate.is_file():
@@ -866,6 +890,20 @@ def ingest_cloud_tpu_diff_report(
         "comparisons": comparisons,
         "warm_gemm": warm_entries,
     }
+    for comp in comparisons:
+        if comp["name"] == "llm_gemm_16384_bf16":
+            cold_s = max(float(comp.get("rs_cold_ms", comp["rs_duration_ms"])) / 1000.0, 1e-6)
+            updated_cloud["llm_gemm_16384_cold_h2d_gibs"] = round(1.0 / cold_s, 3)
+        elif comp["name"] == "llm_megatron_tp_transformer_shard_map":
+            warm_s = max(
+                float(comp.get("rs_warm_median_ms", comp["rs_duration_ms"])) / 1000.0,
+                1e-6,
+            )
+            updated_cloud["llm_megatron_tp_ici_gbs"] = round(0.067108864 / warm_s, 3)
+    if "matrix_generations" in manifest["cloud_tpu_differential"]:
+        updated_cloud["matrix_generations"] = list(
+            manifest["cloud_tpu_differential"]["matrix_generations"]
+        )
     updated_manifest: BenchmarkManifest = {
         "schema_version": manifest["schema_version"],
         "artifact_footprints": build_default_artifact_footprints(
@@ -882,6 +920,80 @@ def ingest_cloud_tpu_diff_report(
             manifest["multi_framework_differential"]
         )
     return updated_manifest
+
+
+def ingest_matrix_reports_dir(
+    manifest: BenchmarkManifest,
+    matrix_dir: Path,
+) -> BenchmarkManifest:
+    """Ingests all `jax_differential_report.json` legs under `matrix_dir` into `manifest`.
+
+    Args:
+        manifest: Existing `BenchmarkManifest` to enrich with multi-generation summaries.
+        matrix_dir: Root directory containing per-generation `jax_differential_report.json` files.
+
+    Returns:
+        Updated `BenchmarkManifest` with `cloud_tpu_differential["matrix_generations"]` populated.
+
+    Raises:
+        BenchmarkUpdateError: If `matrix_dir` does not exist or contains no valid reports.
+    """
+    if not matrix_dir.is_dir():
+        raise BenchmarkUpdateError(f"Matrix directory not found: {matrix_dir}")
+    report_files = sorted(matrix_dir.rglob("jax_differential_report.json"))
+    if not report_files:
+        raise BenchmarkUpdateError(
+            f"Matrix directory {matrix_dir} contains no jax_differential_report.json files"
+        )
+    entries: list[MatrixGenerationEntry] = []
+    for rep_file in report_files:
+        temp = ingest_cloud_tpu_diff_report(manifest=manifest, report_path=rep_file)
+        cloud_sec = temp["cloud_tpu_differential"]
+        comps = cloud_sec["comparisons"]
+        cold_ratios = [
+            max(float(c.get("og_cold_ms", c["og_duration_ms"])), 1e-6)
+            / max(float(c.get("rs_cold_ms", c["rs_duration_ms"])), 1e-6)
+            for c in comps
+        ]
+        warm_ratios = [
+            max(float(c.get("og_warm_median_ms", c["og_duration_ms"])), 1e-6)
+            / max(float(c.get("rs_warm_median_ms", c["rs_duration_ms"])), 1e-6)
+            for c in comps
+        ]
+        cold_geo = round(math.exp(sum(math.log(r) for r in cold_ratios) / len(cold_ratios)), 3)
+        warm_geo = round(math.exp(sum(math.log(r) for r in warm_ratios) / len(warm_ratios)), 3)
+        prov = cloud_sec.get("dispatch_provenance")
+        opt_tflops = float(prov["default_optimized_tflops"]) if prov is not None else 0.0
+        raw_tflops = float(prov["raw_full_matrix_tflops"]) if prov is not None else 0.0
+        entries.append(
+            {
+                "generation": rep_file.parent.name,
+                "hardware": cloud_sec["hardware"],
+                "total_workloads": int(cloud_sec["total_workloads"]),
+                "passed_workloads": int(cloud_sec["passed_workloads"]),
+                "cold_geomean_speedup": cold_geo,
+                "warm_geomean_speedup": warm_geo,
+                "og_accel_vmas": int(cloud_sec["og_accel_vmas"]),
+                "rs_accel_vmas": int(cloud_sec["rs_accel_vmas"]),
+                "device_owned_handoff_clean": int(cloud_sec["rs_accel_vmas"]) <= 8,
+                "optimized_tflops": opt_tflops,
+                "unelided_tflops": raw_tflops,
+            }
+        )
+    updated_cloud = cast(
+        CloudTpuDifferentialSection,
+        dict(manifest["cloud_tpu_differential"]),
+    )
+    updated_cloud["matrix_generations"] = entries
+    updated: BenchmarkManifest = {
+        "schema_version": manifest["schema_version"],
+        "artifact_footprints": list(manifest["artifact_footprints"]),
+        "cloud_tpu_differential": updated_cloud,
+        "local_microbenchmarks": manifest["local_microbenchmarks"],
+    }
+    if "multi_framework_differential" in manifest:
+        updated["multi_framework_differential"] = list(manifest["multi_framework_differential"])
+    return updated
 
 
 def ingest_framework_diff_report(
@@ -1426,19 +1538,20 @@ def verify_all_benchmark_budgets(manifest: BenchmarkManifest) -> None:
     """Enforces `BENCHMARKS.md` §3 footprint, VMA, AOT, latency, throughput, and parity budgets.
 
     Verifies all seven regression guards:
-    1. Linux `x86_64` `abi3-py39` wheel size `<= 19.0 MiB` (`19,922,944` B).
-    2. Stripped `libtpu.so` / `libtpu.dylib` shared library size `<= 23.0 MiB` (`24,117,248` B).
+    1. Linux `x86_64` `abi3-py39` wheel size `<= 17.5 MiB` (`18,350,080` B).
+    2. Stripped `libtpu.so` / `libtpu.dylib` shared library size `<= 21.5 MiB` (`22,544,384` B).
     3. `/dev/accel*` mapped kernel BAR VMAs `<= 2` per chip (`<= 8` on 4-chip Cloud TPU VMs).
     4. AOT `PJRT_Executable_Serialize` offline corpus pass rate `== 100%` (`64 / 64` across
-       `v2`–`v7x`, including `TPU7x` Ironwood).
-    5. Local cold `PJRT_Client_Compile` median latency `<= 1.0 ms` across single-kernel
-       microbenchmarks, tightened warm latency budgets (`elem_fma_4096_f32 <= 0.020 ms`,
-       `reduce_sum_1024x1024_f32 <= 0.45 ms`), and `matmul_1024x1024_f32 >= 250 GFLOP/s` (`arm64`)
-       / `>= 500 GFLOP/s` (`x86_64` Cloud TPU host).
-    6. Cloud TPU differential numerical parity `== 100%` (`passed_workloads == total_workloads`)
-       plus `100 / 100` core cold & warm wins on full Cloud TPU manifests (`>= 100` workloads).
+       `v2`–`v7x`, including `TPU7x` Ironwood) with serialized payload `<= 300 B`.
+    5. Local cold `PJRT_Client_Compile` median latency `<= 0.50 ms` (max single-workload cold
+       compile `<= 1.0 ms`), warm latency budgets (`elem_fma_4096_f32 <= 0.020 ms`,
+       `reduce_sum_1024x1024_f32 <= 0.45 ms`), and `matmul_1024x1024_f32 >= 350 GFLOP/s` (`arm64`)
+       / `>= 700 GFLOP/s` (`x86_64` Cloud TPU host).
+    6. Cloud TPU differential numerical parity `== 100%` (`passed_workloads == total_workloads`),
+       suite-wide worst `Max |Δ| <= 1.0e-03`, and `100%` (`107 / 107`) cold & warm wins across the
+       full workload suite (`>= 100` workloads, including `llm_scale`).
     7. Multi-framework (`JAX`, `TensorFlow`, `TorchTPU`) `100%` parity and cold & warm speedup
-       ratios strictly `> 1.00x` whenever `multi_framework_differential` is present.
+       ratios `>= 1.25x` whenever `multi_framework_differential` is present.
 
     Args:
         manifest: Parsed `BenchmarkManifest` to validate.
@@ -1456,7 +1569,17 @@ def verify_all_benchmark_budgets(manifest: BenchmarkManifest) -> None:
     if wheel_bytes > MAX_LINUX_ABI3_WHEEL_BYTES:
         raise BenchmarkUpdateError(
             f"Linux x86_64 abi3-py39 wheel size {wheel_bytes:,} B exceeded budget "
-            f"<= {MAX_LINUX_ABI3_WHEEL_BYTES:,} B (19.0 MiB)"
+            f"<= {MAX_LINUX_ABI3_WHEEL_BYTES:,} B (17.5 MiB)"
+        )
+
+    linux_so_bytes = _parse_footprint_bytes(
+        _find_footprint_display(footprints, "Runtime Shared Library"),
+        "Linux stripped libtpu.so",
+    )
+    if linux_so_bytes > MAX_STRIPPED_SHARED_LIB_BYTES:
+        raise BenchmarkUpdateError(
+            f"Stripped Linux libtpu.so size {linux_so_bytes:,} B exceeded budget "
+            f"<= {MAX_STRIPPED_SHARED_LIB_BYTES:,} B (21.5 MiB)"
         )
 
     stripped_bytes = _parse_footprint_bytes(
@@ -1466,7 +1589,7 @@ def verify_all_benchmark_budgets(manifest: BenchmarkManifest) -> None:
     if stripped_bytes > MAX_STRIPPED_SHARED_LIB_BYTES:
         raise BenchmarkUpdateError(
             f"Stripped shared library size {stripped_bytes:,} B exceeded budget "
-            f"<= {MAX_STRIPPED_SHARED_LIB_BYTES:,} B (23.0 MiB)"
+            f"<= {MAX_STRIPPED_SHARED_LIB_BYTES:,} B (21.5 MiB)"
         )
 
     cloud = manifest["cloud_tpu_differential"]
@@ -1489,26 +1612,31 @@ def verify_all_benchmark_budgets(manifest: BenchmarkManifest) -> None:
         )
 
     if len(comparisons) >= 100:
-        core_items = [c for c in comparisons if c["category"] != "llm_scale"]
-        core_cold_losses = [
+        worst_diff = max(float(c["max_abs_diff"]) for c in comparisons)
+        if worst_diff > MAX_CLOUD_SUITE_ABS_DIFF:
+            raise BenchmarkUpdateError(
+                f"Cloud TPU suite worst Max |Δ|={worst_diff:.2e} exceeded budget "
+                f"<= {MAX_CLOUD_SUITE_ABS_DIFF:.2e}"
+            )
+        cold_losses = [
             c["name"]
-            for c in core_items
+            for c in comparisons
             if float(c.get("og_cold_ms", c["og_duration_ms"]))
             < float(c.get("rs_cold_ms", c["rs_duration_ms"]))
         ]
-        if core_cold_losses:
+        if cold_losses:
             raise BenchmarkUpdateError(
-                f"Core Cloud TPU cold-compile regressions (< 1.00x): {core_cold_losses}"
+                f"Cloud TPU cold-compile regressions (< 1.00x): {cold_losses}"
             )
-        core_warm_losses = [
+        warm_losses = [
             c["name"]
-            for c in core_items
+            for c in comparisons
             if float(c.get("og_warm_median_ms", c["og_duration_ms"]))
             < float(c.get("rs_warm_median_ms", c["rs_duration_ms"]))
         ]
-        if core_warm_losses:
+        if warm_losses:
             raise BenchmarkUpdateError(
-                f"Core Cloud TPU warm-execute regressions (< 1.00x): {core_warm_losses}"
+                f"Cloud TPU warm-execute regressions (< 1.00x): {warm_losses}"
             )
         cloud_1024 = [w for w in cloud["warm_gemm"] if w["shape"] == "1024x1024"]
         if (
@@ -1523,11 +1651,12 @@ def verify_all_benchmark_budgets(manifest: BenchmarkManifest) -> None:
     for fw in manifest.get("multi_framework_differential", []):
         if (
             not fw["parity_passed"]
-            or float(fw["cold_speedup"]) <= 1.0
-            or float(fw["warm_speedup"]) <= 1.0
+            or float(fw["cold_speedup"]) < MIN_FRAMEWORK_SPEEDUP_RATIO
+            or float(fw["warm_speedup"]) < MIN_FRAMEWORK_SPEEDUP_RATIO
         ):
             raise BenchmarkUpdateError(
-                f"Framework '{fw['framework']}' violated 100% parity & >1.00x cold/warm budget "
+                f"Framework '{fw['framework']}' violated 100% parity & "
+                f">={MIN_FRAMEWORK_SPEEDUP_RATIO:.2f}x cold/warm budget "
                 f"(parity={fw['parity_passed']}, cold={fw['cold_speedup']}x, "
                 f"warm={fw['warm_speedup']}x)"
             )
@@ -1538,10 +1667,22 @@ def verify_all_benchmark_budgets(manifest: BenchmarkManifest) -> None:
         raise BenchmarkUpdateError(f"Could not parse AOT corpus pass rate from: {aot_display}")
     aot_passed = int(aot_match.group("passed"))
     aot_total = int(aot_match.group("total"))
-    if aot_passed != aot_total or aot_total < MIN_AOT_CORPUS_CASES or "v7x" not in aot_display:
+    aot_bytes_match = AOT_MAX_BYTES_RE.search(aot_display)
+    aot_max_bytes = (
+        int(aot_bytes_match.group("max_bytes"))
+        if aot_bytes_match is not None
+        else MAX_AOT_SERIALIZED_BYTES + 1
+    )
+    if (
+        aot_passed != aot_total
+        or aot_total < MIN_AOT_CORPUS_CASES
+        or "v7x" not in aot_display
+        or aot_max_bytes > MAX_AOT_SERIALIZED_BYTES
+    ):
         raise BenchmarkUpdateError(
             f"AOT PJRT_Executable_Serialize corpus '{aot_display}' failed 100% "
-            f"(>= {MIN_AOT_CORPUS_CASES}/{MIN_AOT_CORPUS_CASES} across v2-v7x) budget"
+            f"(>= {MIN_AOT_CORPUS_CASES}/{MIN_AOT_CORPUS_CASES} across v2-v7x at "
+            f"<= {MAX_AOT_SERIALIZED_BYTES} B) budget"
         )
 
     local_sec = manifest["local_microbenchmarks"]
@@ -1555,6 +1696,12 @@ def verify_all_benchmark_budgets(manifest: BenchmarkManifest) -> None:
         raise BenchmarkUpdateError(
             f"Local cold PJRT_Client_Compile median latency {cold_compile_median_ms:.3f} ms "
             f"exceeded budget <= {MAX_LOCAL_COLD_COMPILE_MEDIAN_MS:.3f} ms"
+        )
+    max_single_compile_ms = max(float(row["compile_ms"]) for row in local_rows)
+    if max_single_compile_ms > MAX_LOCAL_SINGLE_COLD_COMPILE_MS:
+        raise BenchmarkUpdateError(
+            f"Local max single-workload PJRT_Client_Compile latency {max_single_compile_ms:.3f} ms "
+            f"exceeded budget <= {MAX_LOCAL_SINGLE_COLD_COMPILE_MS:.3f} ms"
         )
 
     host_plat_lower = local_sec["host_platform"].lower()
@@ -1682,6 +1829,12 @@ def main(
         help="Optional path to framework_differential_0_0_54.json from a 3-framework rerun.",
     )
     parser.add_argument(
+        "--ingest-matrix-dir",
+        type=Path,
+        default=None,
+        help="Optional directory of multi-zone diff-matrix report JSON legs.",
+    )
+    parser.add_argument(
         "--warm-log",
         type=Path,
         default=None,
@@ -1745,6 +1898,12 @@ def main(
             manifest = ingest_framework_diff_report(
                 manifest=manifest,
                 report_path=Path(args.ingest_framework_report),
+            )
+
+        if args.ingest_matrix_dir is not None:
+            manifest = ingest_matrix_reports_dir(
+                manifest=manifest,
+                matrix_dir=Path(args.ingest_matrix_dir),
             )
 
         if args.run_local:

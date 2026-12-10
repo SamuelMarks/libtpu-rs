@@ -730,6 +730,34 @@ pub(crate) fn populate_sdk_module(py: Python<'_>, module: &Bound<'_, PyAny>) -> 
         register_closure(
             py,
             module,
+            "get_silicon_frontier_telemetry",
+            c"get_silicon_frontier_telemetry",
+            c"Returns the 13-element post-FLR microcode, hugepage H2D, ICI ring, SparseCore DMA, and FLOPs provenance telemetry array.",
+            |_args, _kwargs| {
+                let f = libtpu_core::runtime_state::global_shared_runtime_state()
+                    .silicon_frontier_telemetry_snapshot();
+                Ok([
+                    u64::from(f.microcode_handshake_state),
+                    u64::from(f.active_hib_firmware_slot),
+                    u64::from(f.unelided_execution_mode),
+                    u64::from(f.active_sparsecore_subcore_mask),
+                    u64::from(f.hugepage_active_slabs),
+                    u64::from(f.ici_active_ring_channels),
+                    f.hugepage_h2d_staging_hits,
+                    f.hugepage_h2d_staged_bytes,
+                    f.hardware_ici_ring_collectives,
+                    f.sparsecore_coo_dma_batches,
+                    f.megatron_tp_fusions,
+                    f.unelided_silicon_flops_retired,
+                    f.elided_algebraic_flops_retired,
+                ])
+            },
+        )
+    });
+    res = res.and_then(|()| {
+        register_closure(
+            py,
+            module,
             "build_megascale_error_digest_test_event",
             c"build_megascale_error_digest_test_event",
             c"Serializes a synthetic `0.0.54` `DeviceDebugEvent` carrying a `MegascaleErrorDigestEvent`.",

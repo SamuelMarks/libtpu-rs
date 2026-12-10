@@ -163,6 +163,44 @@ pub enum HostBufferSemantics {
     MutableZeroCopy = 3,
 }
 
+impl HostBufferSemantics {
+    /// Converts a raw `PJRT_HostBufferSemantics` discriminant (`0..=3`) into [`HostBufferSemantics`].
+    ///
+    /// # Arguments
+    ///
+    /// * `raw` - Raw `i32` semantics discriminant from `PJRT_Client_BufferFromHostBuffer_Args`.
+    #[must_use]
+    pub const fn from_raw(raw: i32) -> Self {
+        match raw {
+            1 => Self::ImmutableUntilTransferCompletes,
+            2 => Self::ImmutableZeroCopy,
+            3 => Self::MutableZeroCopy,
+            _ => Self::ImmutableOnlyDuringCall,
+        }
+    }
+
+    /// Selects the [`crate::types::HostBufferPinMode`] for an H2D transfer of `byte_len` bytes.
+    ///
+    /// # Arguments
+    ///
+    /// * `byte_len` - Unpadded tensor byte size.
+    /// * `is_contiguous_page_aligned` - Whether the host buffer is compact row-major and `4 KiB`-aligned.
+    #[must_use]
+    pub const fn select_pin_mode(
+        self,
+        byte_len: usize,
+        is_contiguous_page_aligned: bool,
+    ) -> crate::types::HostBufferPinMode {
+        match self {
+            Self::ImmutableZeroCopy | Self::MutableZeroCopy if is_contiguous_page_aligned => {
+                crate::types::HostBufferPinMode::ZeroCopyBorrowed
+            }
+            _ if byte_len >= 16_777_216 => crate::types::HostBufferPinMode::ParallelHugepagePinned,
+            _ => crate::types::HostBufferPinMode::BounceSlabStaged,
+        }
+    }
+}
+
 /// PJRT extension type discriminant (`PJRT_Extension_Type`).
 #[repr(i32)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Display)]
@@ -1163,6 +1201,144 @@ impl AccumulationTreeOrder {
     }
 }
 
+/// Maximum supported Megatron-LM tensor-parallel mesh shard degree (`256`).
+pub const MAX_MEGATRON_TP_SHARD_DEGREE: u16 = 256;
+
+/// Validated power-of-two Megatron-LM tensor-parallel shard degree (`MegatronTpShardDegree`, `1..=256`).
+#[repr(transparent)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Display, From, Into)]
+#[display("tp_{_0}")]
+pub struct MegatronTpShardDegree(pub u16);
+
+impl MegatronTpShardDegree {
+    /// Validates a power-of-two tensor-parallel shard degree in `1..=MAX_MEGATRON_TP_SHARD_DEGREE`.
+    ///
+    /// # Arguments
+    ///
+    /// * `degree` - Tensor-parallel mesh shard degree (`1`, `2`, `4`, `8`, ..., `256`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LibTpuError::MegatronTpFusionError`] if `degree == 0`, `degree > 256`, or is not a power of two.
+    pub fn new(degree: u16) -> LibTpuResult<Self> {
+        if degree == 0 || degree > MAX_MEGATRON_TP_SHARD_DEGREE || !degree.is_power_of_two() {
+            return Err(LibTpuError::megatron_tp_fusion_error(
+                String::from("megatron_tp_shard_degree"),
+                degree,
+                0,
+                0,
+                format!("Megatron TP degree {degree} must be a power of two in 1..=256"),
+            ));
+        }
+        Ok(Self(degree))
+    }
+
+    /// Returns the shard degree widened to `usize`.
+    #[must_use]
+    pub const fn as_usize(self) -> usize {
+        self.0 as usize
+    }
+}
+
+/// Weight layout classification for fused `SwiGLU` (`silu(x @ W_gate) * (x @ W_up)`) FFN projections (`SwiGluGateLayout`).
+#[repr(u8)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Display)]
+pub enum SwiGluGateLayout {
+    /// Separate `W_gate` and `W_up` contraction operands (`SplitGateUp`).
+    #[default]
+    #[display("split_gate_up")]
+    SplitGateUp = 0,
+    /// Pre-concatenated `[W_gate | W_up]` weight matrix along the output feature axis (`ConcatenatedGateUp`).
+    #[display("concatenated_gate_up")]
+    ConcatenatedGateUp = 1,
+}
+
+impl SwiGluGateLayout {
+    /// Converts a raw 8-bit discriminant into [`SwiGluGateLayout`].
+    ///
+    /// # Arguments
+    ///
+    /// * `raw` - Raw layout discriminant (`0..=1`).
+    #[must_use]
+    pub const fn from_raw(raw: u8) -> Self {
+        match raw {
+            0 => Self::SplitGateUp,
+            _ => Self::ConcatenatedGateUp,
+        }
+    }
+
+    /// Returns the raw 8-bit discriminant of this [`SwiGluGateLayout`].
+    #[must_use]
+    pub const fn as_raw(self) -> u8 {
+        self as u8
+    }
+}
+
+/// Sanctioned dynamic-symbol export namespace category for `libtpu.so` / `libtpu.dylib` / `tpu.dll` (`ExportedSymbolCategory`).
+#[repr(u8)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Display)]
+pub enum ExportedSymbolCategory {
+    /// Core `OpenXLA` PJRT entrypoint (`GetPjrtApi`).
+    #[display("google_pjrt_core")]
+    GooglePjrtCore = 0,
+    /// Official `LibtpuSdk` & `PyInit_sdk` telemetry entrypoint (`GetLibtpuSdkApi`, `PyInit_sdk`).
+    #[display("google_libtpu_sdk")]
+    GoogleLibtpuSdk = 1,
+    /// Official TensorFlow `NextPluggableDevice` / `TfTpu_*` / `TpuTopology_*` / `TpuEmbedding*` C ABI symbol.
+    #[display("google_legacy_tf")]
+    GoogleLegacyTf = 2,
+    /// Official `TpuDriver_*` C ABI symbol (`TpuDriver_Initialize`, `TpuDriver_Open`, `TpuDriver_Close`).
+    #[display("google_tpu_driver")]
+    GoogleTpuDriver = 3,
+    /// Strongly-typed `libtpu-rs` C11 ergonomic SDK extension (`libtpu_rs_*`).
+    #[display("libtpu_rs_c11_extension")]
+    LibtpuRsC11Extension = 4,
+}
+
+impl ExportedSymbolCategory {
+    /// Classifies a dynamic symbol name (stripping an optional Mach-O leading `'_'`) into its
+    /// sanctioned [`ExportedSymbolCategory`], or returns `None` if unsanctioned.
+    ///
+    /// # Arguments
+    ///
+    /// * `symbol` - Exported dynamic symbol name from `nm` / `objdump` / version script.
+    #[must_use]
+    pub fn classify_symbol(symbol: &str) -> Option<Self> {
+        let normalized = symbol.strip_prefix('_').unwrap_or(symbol);
+        if normalized == "GetPjrtApi"
+            || normalized.starts_with("PJRT_")
+            || normalized.starts_with("pjrt_")
+        {
+            return Some(Self::GooglePjrtCore);
+        }
+        if normalized == "GetLibtpuSdkApi"
+            || normalized.starts_with("LibtpuSdk_")
+            || normalized.starts_with("PyInit_")
+        {
+            return Some(Self::GoogleLibtpuSdk);
+        }
+        if normalized.starts_with("TpuDriver_") {
+            return Some(Self::GoogleTpuDriver);
+        }
+        if normalized.starts_with("libtpu_rs_") || normalized.starts_with("libtpu_") {
+            return Some(Self::LibtpuRsC11Extension);
+        }
+        if normalized.starts_with("TfTpu")
+            || normalized.starts_with("TF_")
+            || normalized.starts_with("TFNPD_")
+            || normalized.starts_with("Tpu")
+            || normalized.starts_with("PLUGIN_")
+            || normalized.contains("DistributedTpu")
+            || normalized == "InitializeCreateMeshGlobalState"
+            || normalized == "SetGlobalTPUArrayOp_DoWork"
+            || normalized == "SparseCore_GetMaxIdsAndUniques"
+        {
+            return Some(Self::GoogleLegacyTf);
+        }
+        None
+    }
+}
+
 #[cfg(test)]
 #[allow(clippy::cognitive_complexity, clippy::too_many_lines)]
 #[cfg_attr(coverage_nightly, coverage(off))]
@@ -1492,5 +1668,137 @@ mod tests {
             assert_ne!(order.to_string(), "");
             assert_ne!(format!("{order:?}"), "");
         }
+
+        assert!(MegatronTpShardDegree::new(0).is_err());
+        assert!(MegatronTpShardDegree::new(3).is_err());
+        assert!(MegatronTpShardDegree::new(512).is_err());
+        let tp = MegatronTpShardDegree::new(4).unwrap_or(MegatronTpShardDegree(1));
+        assert_eq!(tp.as_usize(), 4);
+        assert_eq!(u16::from(tp), 4);
+        assert_eq!(MegatronTpShardDegree::from(4_u16), tp);
+        assert_eq!(tp.to_string(), "tp_4");
+
+        assert_eq!(SwiGluGateLayout::default(), SwiGluGateLayout::SplitGateUp);
+        for raw_sw in 0_u8..=2 {
+            let sw = SwiGluGateLayout::from_raw(raw_sw);
+            assert!(sw.as_raw() <= 1);
+            assert_ne!(sw.to_string(), "");
+            assert_ne!(format!("{sw:?}"), "");
+        }
+
+        for (sym, expected_cat) in [
+            ("GetPjrtApi", Some(ExportedSymbolCategory::GooglePjrtCore)),
+            ("_GetPjrtApi", Some(ExportedSymbolCategory::GooglePjrtCore)),
+            (
+                "GetLibtpuSdkApi",
+                Some(ExportedSymbolCategory::GoogleLibtpuSdk),
+            ),
+            ("PyInit_sdk", Some(ExportedSymbolCategory::GoogleLibtpuSdk)),
+            (
+                "TpuDriver_Open",
+                Some(ExportedSymbolCategory::GoogleTpuDriver),
+            ),
+            (
+                "TFNPD_InitPlugin",
+                Some(ExportedSymbolCategory::GoogleLegacyTf),
+            ),
+            (
+                "TF_InitKernel",
+                Some(ExportedSymbolCategory::GoogleLegacyTf),
+            ),
+            (
+                "TfTpu_Initialize",
+                Some(ExportedSymbolCategory::GoogleLegacyTf),
+            ),
+            (
+                "TpuStatus_New",
+                Some(ExportedSymbolCategory::GoogleLegacyTf),
+            ),
+            (
+                "SetGlobalTPUArrayOp_DoWork",
+                Some(ExportedSymbolCategory::GoogleLegacyTf),
+            ),
+            (
+                "SparseCore_GetMaxIdsAndUniques",
+                Some(ExportedSymbolCategory::GoogleLegacyTf),
+            ),
+            (
+                "PJRT_Client_Create",
+                Some(ExportedSymbolCategory::GooglePjrtCore),
+            ),
+            (
+                "pjrt_tpu_Topology_Create",
+                Some(ExportedSymbolCategory::GooglePjrtCore),
+            ),
+            (
+                "LibtpuSdk_Client_Create",
+                Some(ExportedSymbolCategory::GoogleLibtpuSdk),
+            ),
+            (
+                "PLUGIN_Profiler_Create",
+                Some(ExportedSymbolCategory::GoogleLegacyTf),
+            ),
+            (
+                "ConfigureDistributedTpuOp_DoWork",
+                Some(ExportedSymbolCategory::GoogleLegacyTf),
+            ),
+            (
+                "InitializeCreateMeshGlobalState",
+                Some(ExportedSymbolCategory::GoogleLegacyTf),
+            ),
+            (
+                "libtpu_rs_get_version",
+                Some(ExportedSymbolCategory::LibtpuRsC11Extension),
+            ),
+            (
+                "libtpu_get_version",
+                Some(ExportedSymbolCategory::LibtpuRsC11Extension),
+            ),
+            ("_ZN6libtpu8internal4leakE", None),
+        ] {
+            let cat = ExportedSymbolCategory::classify_symbol(sym);
+            assert_eq!(cat, expected_cat);
+            if let Some(c) = cat {
+                assert_ne!(c.to_string(), "");
+                assert_ne!(format!("{c:?}"), "");
+            }
+        }
+
+        assert_eq!(
+            HostBufferSemantics::from_raw(0),
+            HostBufferSemantics::ImmutableOnlyDuringCall
+        );
+        assert_eq!(
+            HostBufferSemantics::from_raw(1),
+            HostBufferSemantics::ImmutableUntilTransferCompletes
+        );
+        assert_eq!(
+            HostBufferSemantics::from_raw(2),
+            HostBufferSemantics::ImmutableZeroCopy
+        );
+        assert_eq!(
+            HostBufferSemantics::from_raw(3),
+            HostBufferSemantics::MutableZeroCopy
+        );
+        assert_eq!(
+            HostBufferSemantics::ImmutableZeroCopy.select_pin_mode(4096, true),
+            crate::types::HostBufferPinMode::ZeroCopyBorrowed
+        );
+        assert_eq!(
+            HostBufferSemantics::MutableZeroCopy.select_pin_mode(4096, true),
+            crate::types::HostBufferPinMode::ZeroCopyBorrowed
+        );
+        assert_eq!(
+            HostBufferSemantics::ImmutableZeroCopy.select_pin_mode(4096, false),
+            crate::types::HostBufferPinMode::BounceSlabStaged
+        );
+        assert_eq!(
+            HostBufferSemantics::MutableZeroCopy.select_pin_mode(4096, false),
+            crate::types::HostBufferPinMode::BounceSlabStaged
+        );
+        assert_eq!(
+            HostBufferSemantics::ImmutableOnlyDuringCall.select_pin_mode(16_777_216, true),
+            crate::types::HostBufferPinMode::ParallelHugepagePinned
+        );
     }
 }

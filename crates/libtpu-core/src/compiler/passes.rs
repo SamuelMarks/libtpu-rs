@@ -1857,7 +1857,10 @@ impl CompiledProgram {
             || self.instruction_bundles.iter().any(|b| {
                 matches!(
                     b.attrs.custom_call_target.as_str(),
-                    "SPMDFullToShardShape" | "SPMDShardToFullShape"
+                    "SPMDFullToShardShape"
+                        | "SPMDShardToFullShape"
+                        | "xla.sdy.GlobalToLocalShape"
+                        | "xla.sdy.LocalToGlobalShape"
                 )
             })
         {
@@ -1977,6 +1980,15 @@ impl CompiledProgram {
     /// converts, `SlicedDiagonalDot`, and `FlashAttention` (`Q @ K^T -> Exp -> ReduceSum -> Div -> @ V`) patterns.
     pub fn pass_hlo_operator_fusion(&mut self) {
         let cfg = crate::config::global_init_config();
+        self.pass_hlo_operator_fusion_with_config(&cfg);
+    }
+
+    /// Executes Pass 4 HLO operator fusion under an explicit [`crate::config::TpuInitConfig`].
+    ///
+    /// # Arguments
+    ///
+    /// * `cfg` - Active compiler initialization configuration controlling dead-output elision and VMEM limits.
+    pub fn pass_hlo_operator_fusion_with_config(&mut self, cfg: &crate::config::TpuInitConfig) {
         let fp8_and_diag_count = super::middle_end::fuse_fp8_converts_and_sliced_diagonal_dots(
             &mut self.instruction_bundles,
             &self.output_slots,
@@ -2048,11 +2060,19 @@ impl CompiledProgram {
             }
             bundle.pc_offset = u32::try_from(idx).unwrap_or(0);
         }
-        let fused_count = super::middle_end::fuse_elementwise_dags_in_bundles(
+        let slice_pushdowns = if cfg.disable_dead_output_elision() {
+            0
+        } else {
+            super::middle_end::pushdown_rank2_dot_prefix_slices(
+                &mut self.instruction_bundles,
+                &self.output_slots,
+            )
+        };
+        let splat_forwarded = Self::forward_scalar_splat_broadcasts(
             &mut self.instruction_bundles,
             &self.output_slots,
         );
-        let splat_forwarded = Self::forward_scalar_splat_broadcasts(
+        let fused_count = super::middle_end::fuse_elementwise_dags_in_bundles(
             &mut self.instruction_bundles,
             &self.output_slots,
         );
@@ -2060,6 +2080,7 @@ impl CompiledProgram {
             || flash_rep.fused_attention_ops > 0
             || fused_count > 0
             || splat_forwarded > 0
+            || slice_pushdowns > 0
         {
             self.opcode = self
                 .instruction_bundles
@@ -3533,6 +3554,61 @@ mod tests {
             CompiledProgram::forward_scalar_splat_broadcasts(&mut no_fwd_bundles, &[11]),
             0
         );
+
+        // Exercise `pass_hlo_operator_fusion_with_config` both with dead-output elision enabled
+        // (`slice_pushdowns > 0` alone updating `self.opcode`) and disabled (`slice_pushdowns == 0`).
+        let mut prog_elide = CompiledProgram::compile(
+            "mlir",
+            b"module @m {\n\
+              func.func public @main(%a: tensor<16x16xf32>, %b: tensor<16x16xf32>) -> tensor<4x4xf32> {\n\
+                %0 = \"stablehlo.dot_general\"(%a, %b) {dot_dimension_numbers = #stablehlo.dot<lhs_contracting_dimensions = [1], rhs_contracting_dimensions = [0]>} : (tensor<16x16xf32>, tensor<16x16xf32>) -> tensor<16x16xf32>\n\
+                %1 = \"stablehlo.slice\"(%0) {start_indices = array<i64: 0, 0>, limit_indices = array<i64: 4, 4>, strides = array<i64: 1, 1>} : (tensor<16x16xf32>) -> tensor<4x4xf32>\n\
+                return %1 : tensor<4x4xf32>\n\
+              }\n\
+              }\n",
+            b"",
+        )?;
+        let f32_16x16 = Shape::new(ElementType::F32, vec![16, 16], None, None)?;
+        let f32_4x4 = Shape::new(ElementType::F32, vec![4, 4], None, None)?;
+        let raw_dot_slice = vec![
+            TpuInstructionBundle {
+                pc_offset: 0,
+                opcode: TpuOpCode::DotGeneralF32,
+                operand_slots: vec![0, 1],
+                output_slot: 2,
+                sync_flag_id: 0,
+                attrs: InstructionAttrs {
+                    input_shapes: vec![f32_16x16.clone(), f32_16x16.clone()],
+                    output_shape: Some(f32_16x16.clone()),
+                    ..InstructionAttrs::default()
+                },
+            },
+            TpuInstructionBundle {
+                pc_offset: 1,
+                opcode: TpuOpCode::Slice,
+                operand_slots: vec![2],
+                output_slot: 3,
+                sync_flag_id: 0,
+                attrs: InstructionAttrs {
+                    input_shapes: vec![f32_16x16],
+                    output_shape: Some(f32_4x4),
+                    slice_starts: vec![0, 0],
+                    slice_limits: vec![4, 4],
+                    slice_strides: vec![1, 1],
+                    ..InstructionAttrs::default()
+                },
+            },
+        ];
+        prog_elide.instruction_bundles = raw_dot_slice.clone();
+        prog_elide.output_slots = vec![3];
+        let mut cfg_no_elide = crate::config::TpuInitConfig::default();
+        cfg_no_elide.apply_init_args("--xla_tpu_disable_dead_output_elision=true")?;
+        prog_elide.pass_hlo_operator_fusion_with_config(&cfg_no_elide);
+        assert_eq!(prog_elide.instruction_bundles.len(), 2);
+
+        prog_elide.instruction_bundles = raw_dot_slice;
+        prog_elide.pass_hlo_operator_fusion_with_config(&crate::config::TpuInitConfig::default());
+        assert_eq!(prog_elide.opcode, TpuOpCode::Identity);
         Ok(())
     }
 }

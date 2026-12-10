@@ -22,19 +22,30 @@ use std::time::Instant;
 
 use parking_lot::Mutex;
 
-use crate::distributed::ici::{IciCollectiveAlgorithm, IciCollectiveEngine};
+use crate::distributed::DistributedCoordinator;
+use crate::distributed::ici::{
+    DeadlockFreeIciRouter, IciCollectiveAlgorithm, IciCollectiveEngine, IciPortHealthTelemetry,
+};
 use crate::error::{LibTpuError, LibTpuResult};
-use crate::hal::PinnedDmaBuffer;
+use crate::hal::{
+    BAR0_CSR_ICI_ROUTING_TABLE_CTRL, BAR2_ICI_SWITCH_UNICAST_TABLE_OFFSET, IciLinkHealthFlags,
+    OpticalPcsLockFlags, PinnedDmaBuffer,
+};
 use crate::proto::{
+    AllCoreStateSummariesProto, CoreStallSummaryProto, DeviceDebugEventProto,
     ExecutorTelemetryProto, MegaScaleActionGraphProto, MegaScaleRuntimeErrorProto,
     MegascaleChannelSliceDescriptorProto, MegascaleCollectiveScheduleProto,
     MegascaleCongestionControlConfigProto, MegascaleCongestionWindowStateProto,
     MegascaleRequestIdProto, MegascaleSendRequestProto, MegascaleTransferBufferRequestProto,
     MegascaleTransferBufferResponseProto, PendingGraphStateProto, ProtoSchemaMessage,
-    RapidEyeErrorDigestProto, RapidEyeInfoProto, RuntimeStateSummaryProto, TpuCoreHloProto,
-    mega_scale_action, mega_scale_runtime_error, rapid_eye_error_digest_proto,
+    RapidEyeErrorDigestProto, RapidEyeInfoProto, RuntimeStateSummaryProto,
+    StallArtifactMetadataProto, TelemetryCoreIdentifierProto, TpuCoreHloProto, mega_scale_action,
+    mega_scale_runtime_error, rapid_eye_error_digest_proto,
 };
-use crate::types::{ChipCoordinates, CollectiveReductionOp, ElementType, TpuGeneration};
+use crate::types::{
+    ChipCoordinates, CollectiveReductionOp, ElementType, IciPortId, SerdesLaneRateGbps,
+    TpuGeneration,
+};
 
 /// Deterministic 64-bit integrity digest for [`MegascaleTransferBufferRequestProto::checksum`].
 ///
@@ -1147,6 +1158,536 @@ impl RapidEyeTelemetryBuilder {
         };
 
         (runtime_err, digest)
+    }
+}
+
+/// Hardware status announcement for a single inter-host or intra-host optical ICI `SerDes` port
+/// exchanged across [`DistributedCoordinator`] at pod startup (`IciPortHardwareStatus`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct IciPortHardwareStatus {
+    /// 3D torus coordinates of the local reporting chip.
+    pub local_coord: ChipCoordinates,
+    /// Physical ICI directional port (`0..=5` = `+X, -X, +Y, -Y, +Z, -Z`).
+    pub port_id: IciPortId,
+    /// Global chip ID discovered at the remote end of the optical fiber.
+    pub peer_global_chip_id: u32,
+    /// Optical PCS/PMA `SerDes` lock bitmask (`PCS_ALIGNED | LANE_DESKEWED | CREDIT_READY`).
+    pub pcs_lock_flags: OpticalPcsLockFlags,
+    /// Live BAR0 ICI link-health status bitmask (`IciLinkHealthFlags`).
+    pub health_flags: IciLinkHealthFlags,
+    /// Negotiated optical `SerDes` lane line rate (`200`, `400`, or `800 Gbps`).
+    pub lane_rate: SerdesLaneRateGbps,
+    /// Sampled correctable FEC symbol error count.
+    pub fec_symbol_errors: u64,
+    /// Sampled virtual-channel credit stall cycle count.
+    pub credit_stall_cycles: u64,
+}
+
+impl IciPortHardwareStatus {
+    /// Fixed binary wire record width in bytes (`52`).
+    pub const WIRE_BYTES: usize = 52;
+
+    /// Serializes this [`IciPortHardwareStatus`] into a deterministic 52-byte little-endian record.
+    #[must_use]
+    pub fn encode_bytes(&self) -> [u8; Self::WIRE_BYTES] {
+        let mut out = [0_u8; Self::WIRE_BYTES];
+        out[0..4].copy_from_slice(&self.local_coord.x.to_le_bytes());
+        out[4..8].copy_from_slice(&self.local_coord.y.to_le_bytes());
+        out[8..12].copy_from_slice(&self.local_coord.z.to_le_bytes());
+        out[12] = self.port_id.as_u8();
+        out[14..16].copy_from_slice(&self.lane_rate.as_gbps().to_le_bytes());
+        out[16..20].copy_from_slice(&self.peer_global_chip_id.to_le_bytes());
+        out[20..28].copy_from_slice(&self.pcs_lock_flags.bits().to_le_bytes());
+        out[28..36].copy_from_slice(&self.health_flags.bits().to_le_bytes());
+        out[36..44].copy_from_slice(&self.fec_symbol_errors.to_le_bytes());
+        out[44..52].copy_from_slice(&self.credit_stall_cycles.to_le_bytes());
+        out
+    }
+
+    /// Deserializes a 52-byte little-endian wire record back into [`IciPortHardwareStatus`].
+    ///
+    /// # Arguments
+    ///
+    /// * `raw` - Raw byte slice of length `>= 52`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LibTpuError::DeserializationFailed`] if `raw.len() < 52` or `lane_rate` is invalid.
+    pub fn decode_bytes(raw: &[u8]) -> LibTpuResult<Self> {
+        if raw.len() < Self::WIRE_BYTES {
+            return Err(LibTpuError::DeserializationFailed {
+                reason: format!(
+                    "IciPortHardwareStatus wire record too short: {} < {}",
+                    raw.len(),
+                    Self::WIRE_BYTES
+                ),
+            });
+        }
+        let read_u32 = |off: usize| -> u32 {
+            raw.get(off..off + 4)
+                .and_then(|sl| <[u8; 4]>::try_from(sl).ok())
+                .map_or(0, u32::from_le_bytes)
+        };
+        let read_u64 = |off: usize| -> u64 {
+            raw.get(off..off + 8)
+                .and_then(|sl| <[u8; 8]>::try_from(sl).ok())
+                .map_or(0, u64::from_le_bytes)
+        };
+        let rate_gbps = raw
+            .get(14..16)
+            .and_then(|sl| <[u8; 2]>::try_from(sl).ok())
+            .map_or(0, u16::from_le_bytes);
+        let lane_rate = SerdesLaneRateGbps::from_gbps(rate_gbps)?;
+        let port_u8 = raw.get(12).copied().unwrap_or(0);
+        Ok(Self {
+            local_coord: ChipCoordinates::new(read_u32(0), read_u32(4), read_u32(8)),
+            port_id: IciPortId(port_u8),
+            peer_global_chip_id: read_u32(16),
+            pcs_lock_flags: OpticalPcsLockFlags::from_bits_retain(read_u64(20)),
+            health_flags: IciLinkHealthFlags::from_bits_retain(read_u64(28)),
+            lane_rate,
+            fec_symbol_errors: read_u64(36),
+            credit_stall_cycles: read_u64(44),
+        })
+    }
+
+    /// Returns `true` when optical PCS alignment, lane deskew, credit ring, and link health are all nominal.
+    ///
+    /// # Arguments
+    ///
+    /// * `fec_warn_threshold` - Maximum tolerated correctable FEC symbol error count before degrading.
+    #[must_use]
+    pub fn is_optical_link_healthy(&self, fec_warn_threshold: u64) -> bool {
+        let req_pcs = OpticalPcsLockFlags::PCS_ALIGNED
+            | OpticalPcsLockFlags::LANE_DESKEWED
+            | OpticalPcsLockFlags::CREDIT_READY;
+        let req_health = IciLinkHealthFlags::PCS_ALIGN_LOCKED
+            | IciLinkHealthFlags::FEC_SYNCED
+            | IciLinkHealthFlags::LLR_CREDITS_READY;
+        self.pcs_lock_flags.contains(req_pcs)
+            && !self
+                .pcs_lock_flags
+                .contains(OpticalPcsLockFlags::LINK_FAULT)
+            && self.health_flags.contains(req_health)
+            && !self.health_flags.intersects(
+                IciLinkHealthFlags::FEC_SYMBOL_WARN
+                    | IciLinkHealthFlags::UNCORRECTABLE_CRC_FAULT
+                    | IciLinkHealthFlags::CREDIT_STALL_FAULT,
+            )
+            && self.fec_symbol_errors < fec_warn_threshold
+            && self.credit_stall_cycles == 0
+    }
+}
+
+/// Multi-host pod collective operation kind supported by [`HybridOpticalIciPodRuntime`] (`MultiHostPodCollectiveOp`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MultiHostPodCollectiveOp {
+    /// Global torus `AllReduce` (`Sum`, `Max`, `Min`, `Product`).
+    AllReduce,
+    /// Global torus `ReduceScatter` (`1 / N_global` shard per chip).
+    ReduceScatter,
+    /// Global torus `AllGather` (concatenates all chip shards across the pod).
+    AllGather,
+    /// Global torus `AllToAll` (all-to-all transpose across all pod chips).
+    AllToAll,
+}
+
+/// Active transport path selected by [`HybridOpticalIciPodRuntime`] (`MultiHostTransportSelection`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MultiHostTransportSelection {
+    /// Primary hardware optical ICI `SerDes` RDMA torus rings (`OpticalIciRdmaPrimary`).
+    OpticalIciRdmaPrimary,
+    /// Seamless fallback to pooled multi-socket TCP `MegaScaleMultiSocketTransport` after optical link degradation.
+    MegaScaleDcnFallback {
+        /// Number of degraded optical links rerouted via `DeadlockFreeIciRouter` BFS bypass.
+        rerouted_links: usize,
+    },
+}
+
+/// Execution & diagnostic report returned by [`HybridOpticalIciPodRuntime::execute_hybrid_pod_collective`].
+#[derive(Debug, Clone)]
+pub struct HybridOpticalIciPodReport {
+    /// Per-host `[num_hosts][chips_per_host]` output byte buffers.
+    pub outputs: Vec<Vec<Vec<u8>>>,
+    /// Selected transport (`OpticalIciRdmaPrimary` vs. `MegaScaleDcnFallback`).
+    pub transport_selected: MultiHostTransportSelection,
+    /// Number of per-chip `DeepseaRoutingTableProto` routing tables programmed.
+    pub routing_tables_programmed: usize,
+    /// Value committed to `BAR0_CSR_ICI_ROUTING_TABLE_CTRL` (`0x0000_9020`).
+    pub bar0_routing_ctrl_csr: u64,
+    /// Total 64-bit `IciSwitchCsrWord` entries staged for `BAR2_ICI_SWITCH_UNICAST_TABLE_OFFSET` (`0x0009_0000`).
+    pub bar2_unicast_csr_words: usize,
+    /// `Stepwatch` `AllCoreStateSummariesProto` stall summary emitted when optical links degraded.
+    pub stall_summary: Option<AllCoreStateSummariesProto>,
+    /// `MegascaleErrorDigestEvent` (`DeviceDebugEventProto`) emitted when optical links degraded.
+    pub error_digest_event: Option<DeviceDebugEventProto>,
+}
+
+/// Hybrid **Optical-ICI-Primary / MegaScale-DCN-Fallback** multi-host pod collective coordinator
+/// (`HybridOpticalIciPodRuntime`) scaling from `v4-16` / `v5litepod-16` to `v4-64` and `v6e-256`.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct HybridOpticalIciPodRuntime;
+
+impl HybridOpticalIciPodRuntime {
+    /// Default correctable FEC symbol error threshold (`1_000`) above which a link triggers BFS bypass + DCN drain.
+    pub const DEFAULT_FEC_WARN_THRESHOLD: u64 = 1_000;
+
+    /// Exchanges per-host [`IciPortHardwareStatus`] announcements through `coordinator`, executes a
+    /// pod-wide startup topology barrier, builds a [`DeadlockFreeIciRouter`] with `VC0`/`VC1` dateline
+    /// deadlock-free `DeepseaRoutingTableProto` CSR tables, and detects any degraded optical links.
+    ///
+    /// # Arguments
+    ///
+    /// * `coordinator` - Shared [`DistributedCoordinator`] (`tensorflow.CoordinationService`).
+    /// * `generation` - Pod [`TpuGeneration`] (`V4`, `V5e`, `V5p`, `V6e`, `V7x`).
+    /// * `global_bounds` - Global 2D/3D torus dimensions `(X, Y, Z)` (e.g., `(4,4,4)` for `v4-64`, `(16,16,1)` for `v6e-256`).
+    /// * `barrier_id` - Monotonic coordination barrier ID for this topology exchange.
+    /// * `host_port_announcements` - Slice of `(host_id, Vec<IciPortHardwareStatus>)` across all pod hosts.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LibTpuError`] if `host_port_announcements` is empty, coordination serialization fails,
+    /// or fatal optical link isolation occurs.
+    #[allow(clippy::type_complexity)]
+    pub fn discover_optical_torus_via_coordinator(
+        coordinator: &DistributedCoordinator,
+        generation: TpuGeneration,
+        global_bounds: ChipCoordinates,
+        barrier_id: u64,
+        host_port_announcements: &[(i32, Vec<IciPortHardwareStatus>)],
+    ) -> LibTpuResult<(
+        DeadlockFreeIciRouter,
+        usize,
+        usize,
+        u64,
+        Vec<IciPortHardwareStatus>,
+    )> {
+        if host_port_announcements.is_empty() {
+            return Err(LibTpuError::InvalidArgument {
+                parameter: "host_port_announcements",
+                reason: String::from("Pod optical topology discovery requires >= 1 host"),
+            });
+        }
+        let prefix = format!("optical_ici_b{barrier_id}/");
+        let num_hosts = host_port_announcements.len();
+        for (idx, (host_id, ports)) in host_port_announcements.iter().enumerate() {
+            let mut blob = Vec::with_capacity(ports.len() * IciPortHardwareStatus::WIRE_BYTES);
+            for status in ports {
+                blob.extend_from_slice(&status.encode_bytes());
+            }
+            coordinator.put_key_value(&format!("{prefix}host_{host_id:04}"), blob);
+            if idx + 1 < num_hosts {
+                let _ = coordinator.wait_at_barrier(0, barrier_id, *host_id, num_hosts);
+            } else {
+                let _ = coordinator.wait_at_barrier(0, barrier_id, *host_id, num_hosts)?;
+            }
+        }
+
+        let mut discovered_ports = Vec::new();
+        for (_, raw_blob) in coordinator.get_key_value_dir(&prefix) {
+            for chunk in raw_blob.chunks_exact(IciPortHardwareStatus::WIRE_BYTES) {
+                discovered_ports.push(IciPortHardwareStatus::decode_bytes(chunk)?);
+            }
+        }
+
+        let mut router = DeadlockFreeIciRouter::new(generation, global_bounds);
+        let mut by_chip: BTreeMap<(u32, u32, u32), Vec<IciPortHealthTelemetry>> = BTreeMap::new();
+        let mut degraded_ports = Vec::new();
+        for st in &discovered_ports {
+            if !st.is_optical_link_healthy(Self::DEFAULT_FEC_WARN_THRESHOLD) {
+                degraded_ports.push(*st);
+            }
+            let effective_flags = if st.is_optical_link_healthy(Self::DEFAULT_FEC_WARN_THRESHOLD) {
+                st.health_flags
+            } else {
+                st.health_flags | IciLinkHealthFlags::FEC_SYMBOL_WARN
+            };
+            by_chip
+                .entry((st.local_coord.x, st.local_coord.y, st.local_coord.z))
+                .or_default()
+                .push(IciPortHealthTelemetry {
+                    port_id: st.port_id,
+                    health_flags: effective_flags,
+                    fec_symbol_errors: st.fec_symbol_errors,
+                    credit_stall_cycles: st.credit_stall_cycles,
+                });
+        }
+
+        let mut rerouted_links = 0_usize;
+        for ((cx, cy, cz), samples) in &by_chip {
+            let coord = ChipCoordinates::new(*cx, *cy, *cz);
+            for s in samples {
+                if s.health_flags.contains(IciLinkHealthFlags::FEC_SYMBOL_WARN)
+                    && let Some((nbr, _)) = router.neighbor_along_port(coord, s.port_id)
+                    && router.faulted_links.insert((coord, nbr))
+                {
+                    rerouted_links = rerouted_links.saturating_add(1);
+                }
+            }
+            let newly = router.ingest_port_health_telemetry(coord, samples)?;
+            rerouted_links = rerouted_links.saturating_add(newly);
+        }
+
+        let active_coords = router.active_healthy_coordinates();
+        let mut total_csr_words = 0_usize;
+        for &coord in &active_coords {
+            let (_, words) = router.encode_hardware_switch_csr_table(coord)?;
+            total_csr_words = total_csr_words.saturating_add(words.len());
+        }
+        let bar0_ctrl_csr = BAR0_CSR_ICI_ROUTING_TABLE_CTRL
+            | ((total_csr_words as u64) << 16)
+            | (BAR2_ICI_SWITCH_UNICAST_TABLE_OFFSET << 32);
+
+        Ok((
+            router,
+            rerouted_links,
+            total_csr_words,
+            bar0_ctrl_csr,
+            degraded_ports,
+        ))
+    }
+
+    /// Executes a multi-host pod collective (`AllReduce`, `ReduceScatter`, `AllGather`, `AllToAll`)
+    /// using **Optical-ICI-Primary** RDMA torus rings when all optical links are `LINK_UP`, or
+    /// automatically rerouting via `DeadlockFreeIciRouter` BFS fault-bypass, emitting `Stepwatch` +
+    /// `MegascaleErrorDigestEvent` diagnostics, and draining seamlessly over `dcn_transport` when
+    /// any optical link degrades.
+    ///
+    /// # Arguments
+    ///
+    /// * `coordinator` - Shared [`DistributedCoordinator`] for optical link status discovery.
+    /// * `dcn_transport` - Pooled TCP [`MegaScaleMultiSocketTransport`] used on optical link degradation.
+    /// * `generation` - Pod [`TpuGeneration`].
+    /// * `global_bounds` - Global 2D/3D torus dimensions `(X, Y, Z)`.
+    /// * `intra_host_bounds` - Per-host sub-mesh dimensions (e.g., `(2, 2, 1)` for 4 chips/host).
+    /// * `barrier_id` - Monotonic coordination barrier ID.
+    /// * `host_port_announcements` - Per-host optical [`IciPortHardwareStatus`] reports.
+    /// * `collective_op` - [`MultiHostPodCollectiveOp`] (`AllReduce`, `ReduceScatter`, `AllGather`, `AllToAll`).
+    /// * `hosts_of_chip_buffers` - `[num_hosts][chips_per_host]` input tensor byte buffers.
+    /// * `elem_type` - Tensor [`ElementType`].
+    /// * `reduction_op` - [`CollectiveReductionOp`] combiner for `AllReduce` / `ReduceScatter`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LibTpuError`] if `hosts_of_chip_buffers` dimensions are invalid or transport fails.
+    #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+    pub fn execute_hybrid_pod_collective(
+        coordinator: &DistributedCoordinator,
+        dcn_transport: &MegaScaleMultiSocketTransport,
+        generation: TpuGeneration,
+        global_bounds: ChipCoordinates,
+        intra_host_bounds: ChipCoordinates,
+        barrier_id: u64,
+        host_port_announcements: &[(i32, Vec<IciPortHardwareStatus>)],
+        collective_op: MultiHostPodCollectiveOp,
+        hosts_of_chip_buffers: &[Vec<Vec<u8>>],
+        elem_type: ElementType,
+        reduction_op: CollectiveReductionOp,
+    ) -> LibTpuResult<HybridOpticalIciPodReport> {
+        let Some(first_host) = hosts_of_chip_buffers.first() else {
+            return Err(LibTpuError::InvalidArgument {
+                parameter: "hosts_of_chip_buffers",
+                reason: String::from("Pod collective requires at least one host"),
+            });
+        };
+        let chips_per_host = first_host.len();
+        if chips_per_host == 0
+            || hosts_of_chip_buffers
+                .iter()
+                .any(|h| h.len() != chips_per_host)
+        {
+            return Err(LibTpuError::InvalidArgument {
+                parameter: "hosts_of_chip_buffers",
+                reason: String::from(
+                    "Every host in pod collective must have uniform non-zero chips",
+                ),
+            });
+        }
+
+        let (router, rerouted_links, total_csr_words, bar0_ctrl_csr, degraded_ports) =
+            Self::discover_optical_torus_via_coordinator(
+                coordinator,
+                generation,
+                global_bounds,
+                barrier_id,
+                host_port_announcements,
+            )?;
+        let routing_tables_programmed = router.active_healthy_coordinates().len();
+
+        if degraded_ports.is_empty() {
+            let flat_inputs: Vec<Vec<u8>> = hosts_of_chip_buffers
+                .iter()
+                .flat_map(|h| h.iter().cloned())
+                .collect();
+            let flat_outputs = match collective_op {
+                MultiHostPodCollectiveOp::AllReduce => {
+                    IciCollectiveEngine::execute_all_reduce_scheduled(
+                        IciCollectiveAlgorithm::MeshTorus2d3d,
+                        global_bounds,
+                        &flat_inputs,
+                        elem_type,
+                        reduction_op,
+                    )
+                    .0
+                }
+                MultiHostPodCollectiveOp::ReduceScatter => {
+                    IciCollectiveEngine::execute_reduce_scatter_scheduled(
+                        IciCollectiveAlgorithm::MeshTorus2d3d,
+                        global_bounds,
+                        &flat_inputs,
+                        elem_type,
+                        reduction_op,
+                    )
+                    .0
+                }
+                MultiHostPodCollectiveOp::AllGather => {
+                    IciCollectiveEngine::execute_all_gather_scheduled(
+                        IciCollectiveAlgorithm::MeshTorus2d3d,
+                        global_bounds,
+                        &flat_inputs,
+                        elem_type,
+                    )
+                    .0
+                }
+                MultiHostPodCollectiveOp::AllToAll => {
+                    IciCollectiveEngine::execute_all_to_all_typed(&flat_inputs, elem_type)
+                }
+            };
+            let grouped: Vec<Vec<Vec<u8>>> = flat_outputs
+                .chunks(chips_per_host)
+                .map(<[Vec<u8>]>::to_vec)
+                .collect();
+            return Ok(HybridOpticalIciPodReport {
+                outputs: grouped,
+                transport_selected: MultiHostTransportSelection::OpticalIciRdmaPrimary,
+                routing_tables_programmed,
+                bar0_routing_ctrl_csr: bar0_ctrl_csr,
+                bar2_unicast_csr_words: total_csr_words,
+                stall_summary: None,
+                error_digest_event: None,
+            });
+        }
+
+        // Degraded optical link detected -> synthesize Stepwatch stall summary + MegascaleErrorDigestEvent
+        // and drain seamlessly over pooled TCP MegaScaleMultiSocketTransport without aborting training!
+        let diag_msg = degraded_ports
+            .iter()
+            .map(|p| {
+                format!(
+                    "chip={} port={} peer={} pcs={:#x} health={:#x} fec={} stalls={}",
+                    p.local_coord,
+                    p.port_id.as_u8(),
+                    p.peer_global_chip_id,
+                    p.pcs_lock_flags.bits(),
+                    p.health_flags.bits(),
+                    p.fec_symbol_errors,
+                    p.credit_stall_cycles
+                )
+            })
+            .collect::<Vec<_>>()
+            .join("; ");
+        let mut core_states = BTreeMap::new();
+        core_states.insert(
+            0,
+            CoreStallSummaryProto {
+                core_id: Some(TelemetryCoreIdentifierProto {
+                    global_core_id: Some(0),
+                    chip_id: Some(0),
+                    core_on_chip: None,
+                }),
+                xdb_server_running: Some(false),
+                error_message: Some(format!("OPTICAL_ICI_REROUTED_TO_DCN: {diag_msg}")),
+                ..CoreStallSummaryProto::default()
+            },
+        );
+        let stall_summary = AllCoreStateSummariesProto {
+            core_states,
+            artifact_metadata: Some(StallArtifactMetadataProto {
+                harvest_start_time_unix_micros: Some(1_762_600_000_000_000),
+                harvest_end_time_unix_micros: Some(1_762_600_000_000_500),
+                hostname: Some(String::from("tpu-pod-hybrid-coordinator")),
+                ..StallArtifactMetadataProto::default()
+            }),
+        };
+        let error_digest_event =
+            crate::runtime_state::build_megascale_error_digest_event_with_cause(
+                "OPTICAL_ICI_LINK_DEGRADED_DCN_FALLBACK",
+                &diag_msg,
+            );
+
+        let fallback_outputs = match collective_op {
+            MultiHostPodCollectiveOp::AllReduce => {
+                HierarchicalDcnIciRuntime::execute_hierarchical_all_reduce(
+                    dcn_transport,
+                    intra_host_bounds,
+                    hosts_of_chip_buffers,
+                    elem_type,
+                    reduction_op,
+                )?
+                .0
+            }
+            MultiHostPodCollectiveOp::ReduceScatter => {
+                HierarchicalDcnIciRuntime::execute_hierarchical_reduce_scatter(
+                    dcn_transport,
+                    intra_host_bounds,
+                    hosts_of_chip_buffers,
+                    elem_type,
+                    reduction_op,
+                )?
+            }
+            MultiHostPodCollectiveOp::AllGather => {
+                HierarchicalDcnIciRuntime::execute_hierarchical_all_gather(
+                    dcn_transport,
+                    intra_host_bounds,
+                    hosts_of_chip_buffers,
+                    elem_type,
+                )?
+            }
+            MultiHostPodCollectiveOp::AllToAll => {
+                // Frame each host's buffer slab through `MegaScaleMultiSocketTransport` then transpose
+                let mut dcn_staged_flat =
+                    Vec::with_capacity(hosts_of_chip_buffers.len() * chips_per_host);
+                for (h_idx, host_chips) in hosts_of_chip_buffers.iter().enumerate() {
+                    for (c_idx, buf) in host_chips.iter().enumerate() {
+                        let rx = dcn_transport.striped_send_receive(
+                            &format!("hybrid_a2a_b{barrier_id}_h{h_idx}_c{c_idx}"),
+                            i32::try_from(h_idx).unwrap_or(0),
+                            i32::try_from(c_idx).unwrap_or(0),
+                            buf,
+                        )?;
+                        dcn_staged_flat.push(rx);
+                    }
+                }
+                let total_ranks = dcn_staged_flat.len().max(1);
+                let mut transposed = Vec::with_capacity(total_ranks);
+                for dst_rank in 0..total_ranks {
+                    let mut acc = Vec::new();
+                    for src_buf in &dcn_staged_flat {
+                        let chunk = (src_buf.len() / total_ranks).max(1);
+                        let start = (dst_rank * chunk).min(src_buf.len());
+                        let end = (start + chunk).min(src_buf.len());
+                        acc.extend_from_slice(src_buf.get(start..end).unwrap_or(&[]));
+                    }
+                    transposed.push(acc);
+                }
+                transposed
+                    .chunks(chips_per_host)
+                    .map(<[Vec<u8>]>::to_vec)
+                    .collect()
+            }
+        };
+
+        Ok(HybridOpticalIciPodReport {
+            outputs: fallback_outputs,
+            transport_selected: MultiHostTransportSelection::MegaScaleDcnFallback {
+                rerouted_links: rerouted_links.max(1),
+            },
+            routing_tables_programmed,
+            bar0_routing_ctrl_csr: bar0_ctrl_csr,
+            bar2_unicast_csr_words: total_csr_words,
+            stall_summary: Some(stall_summary),
+            error_digest_event: Some(error_digest_event),
+        })
     }
 }
 

@@ -1871,18 +1871,33 @@ class TpuProfiler:
         self.close()
 
 
+_COMPILE_PAGES_WARMED: bool = False
+
+
 class TpuClient:
     """Strongly-typed Python wrapper over `PJRT_Client*`."""
 
     def __init__(self) -> None:
         """Creates and initializes a `TpuClient` via `PJRT_Client_Create`."""
+        global _COMPILE_PAGES_WARMED
         self._lib: ctypes.CDLL = _load_cdll()
         create_args = _PjrtClientCreateArgs(
             ctypes.sizeof(_PjrtClientCreateArgs), 0, 0, 0, 0, 0, 0, 0, 0, 0, 0
         )
         err = self._lib.PJRT_Client_Create(ctypes.byref(create_args))
         _check_pjrt_error(self._lib, err)
+        _ = (
+            self._lib.PJRT_Client_Compile,
+            self._lib.PJRT_LoadedExecutable_Execute,
+            self._lib.PJRT_Client_BufferFromHostBuffer,
+        )
         self._handle: ctypes.c_void_p = ctypes.c_void_p(int(create_args.client or 0))
+        if not _COMPILE_PAGES_WARMED:
+            _COMPILE_PAGES_WARMED = True
+            self.compile(
+                "module @__w { func.func public @main(%x: tensor<4xf32>) -> tensor<4xf32> {"
+                " %0 = stablehlo.add %x, %x : tensor<4xf32> return %0 : tensor<4xf32> } }"
+            ).close()
 
     def device_count(self) -> int:
         """Returns the number of addressable TPU devices via `PJRT_Client_AddressableDevices`.

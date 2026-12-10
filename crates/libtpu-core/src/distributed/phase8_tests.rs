@@ -1864,3 +1864,313 @@ fn phase8_exhaustive_wire_and_router_branch_edges() -> LibTpuResult<()> {
 
     Ok(())
 }
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn phase8_hybrid_optical_ici_rdma_and_dcn_fallback_16_64_256_chips() -> LibTpuResult<()> {
+    use super::DistributedCoordinator;
+    use super::megascale::{
+        HybridOpticalIciPodRuntime, IciPortHardwareStatus, MultiHostPodCollectiveOp,
+        MultiHostTransportSelection,
+    };
+    use crate::hal::{IciLinkHealthFlags, OpticalPcsLockFlags};
+    use crate::types::{IciPortId, SerdesLaneRateGbps};
+
+    // 1. Wire codec roundtrip + short buffer error + invalid lane rate error
+    assert!(IciPortHardwareStatus::decode_bytes(&[0_u8; 12]).is_err());
+    let mut bad_rate_raw = [0_u8; IciPortHardwareStatus::WIRE_BYTES];
+    bad_rate_raw[14..16].copy_from_slice(&75_u16.to_le_bytes());
+    assert!(IciPortHardwareStatus::decode_bytes(&bad_rate_raw).is_err());
+
+    let coord_svc = DistributedCoordinator::new();
+    let dcn_tx =
+        MegaScaleMultiSocketTransport::new(2, false, MegascaleCongestionController::default());
+
+    // Empty host announcements and empty/mismatched host buffer validation errors
+    assert!(
+        HybridOpticalIciPodRuntime::discover_optical_torus_via_coordinator(
+            &coord_svc,
+            TpuGeneration::V4,
+            ChipCoordinates::new(2, 2, 4),
+            9001,
+            &[],
+        )
+        .is_err()
+    );
+    assert!(
+        HybridOpticalIciPodRuntime::execute_hybrid_pod_collective(
+            &coord_svc,
+            &dcn_tx,
+            TpuGeneration::V4,
+            ChipCoordinates::new(2, 2, 4),
+            ChipCoordinates::new(2, 2, 1),
+            9002,
+            &[],
+            MultiHostPodCollectiveOp::AllReduce,
+            &[],
+            ElementType::F32,
+            CollectiveReductionOp::Sum,
+        )
+        .is_err()
+    );
+    assert!(
+        HybridOpticalIciPodRuntime::execute_hybrid_pod_collective(
+            &coord_svc,
+            &dcn_tx,
+            TpuGeneration::V4,
+            ChipCoordinates::new(2, 2, 4),
+            ChipCoordinates::new(2, 2, 1),
+            9003,
+            &[],
+            MultiHostPodCollectiveOp::AllReduce,
+            &[vec![vec![0_u8; 16], vec![0_u8; 16]], vec![vec![0_u8; 16]]],
+            ElementType::F32,
+            CollectiveReductionOp::Sum,
+        )
+        .is_err()
+    );
+
+    let healthy_pcs = OpticalPcsLockFlags::PCS_ALIGNED
+        | OpticalPcsLockFlags::LANE_DESKEWED
+        | OpticalPcsLockFlags::CREDIT_READY;
+
+    let build_healthy_announcements = |tpu_gen: TpuGeneration,
+                                       bounds: ChipCoordinates,
+                                       chips_per_host: usize,
+                                       rate_gbps: u16|
+     -> LibTpuResult<Vec<(i32, Vec<IciPortHardwareStatus>)>> {
+        let router = DeadlockFreeIciRouter::new(tpu_gen, bounds);
+        let coords = router.active_healthy_coordinates();
+        let lane_rate = SerdesLaneRateGbps::from_gbps(rate_gbps)?;
+        let nominal_health = IciLinkHealthFlags::nominal_healthy_for_generation(tpu_gen);
+        let num_ports = tpu_gen.ici_link_count().min(6);
+        let mut hosts = Vec::new();
+        for (h_idx, chunk) in coords.chunks(chips_per_host).enumerate() {
+            let mut ports = Vec::new();
+            for &c in chunk {
+                for p in 0..num_ports {
+                    #[allow(clippy::cast_possible_truncation)]
+                    let pid = IciPortId(p as u8);
+                    let peer_id = router
+                        .neighbor_along_port(c, pid)
+                        .map_or(0, |(nbr, _)| router.chip_id_of(nbr));
+                    ports.push(IciPortHardwareStatus {
+                        local_coord: c,
+                        port_id: pid,
+                        peer_global_chip_id: peer_id,
+                        pcs_lock_flags: healthy_pcs,
+                        health_flags: nominal_health,
+                        lane_rate,
+                        fec_symbol_errors: 0,
+                        credit_stall_cycles: 0,
+                    });
+                }
+            }
+            hosts.push((i32::try_from(h_idx).unwrap_or(0), ports));
+        }
+        Ok(hosts)
+    };
+
+    // 2. Simulate `v4-16` (4 hosts x 4 chips, `(2,2,4)`), `v5litepod-16` (4 hosts x 4 chips, `(4,4,1)`),
+    //    `v4-64` (16 hosts x 4 chips, `(4,4,4)` 3D twisted torus with VC0/VC1 dateline wrap),
+    //    and `v6e-256` (64 hosts x 4 chips, `(16,16,1)` 2D torus at 800 Gbps)!
+    let mut barrier_seq = 10_000_u64;
+    for (tpu_gen, global_bounds, rate_gbps, expected_chips) in [
+        (
+            TpuGeneration::V4,
+            ChipCoordinates::new(2, 2, 4),
+            200_u16,
+            16_usize,
+        ),
+        (
+            TpuGeneration::V5e,
+            ChipCoordinates::new(4, 4, 1),
+            400_u16,
+            16_usize,
+        ),
+        (
+            TpuGeneration::V4,
+            ChipCoordinates::new(4, 4, 4),
+            200_u16,
+            64_usize,
+        ),
+        (
+            TpuGeneration::V6e,
+            ChipCoordinates::new(16, 16, 1),
+            800_u16,
+            256_usize,
+        ),
+    ] {
+        let chips_per_host = 4_usize;
+        let num_hosts = expected_chips / chips_per_host;
+        let announcements =
+            build_healthy_announcements(tpu_gen, global_bounds, chips_per_host, rate_gbps)?;
+        assert_eq!(announcements.len(), num_hosts);
+
+        // Input tensor per chip: `expected_chips` `f32` elements (`1.0_f32` per element) so ReduceScatter/AllToAll divide evenly
+        let chip_payload: Vec<u8> = vec![1.0_f32; expected_chips]
+            .into_iter()
+            .flat_map(f32::to_le_bytes)
+            .collect();
+        let host_buffers: Vec<Vec<Vec<u8>>> = vec![vec![chip_payload; chips_per_host]; num_hosts];
+
+        // Exercise primary Optical ICI RDMA across AllReduce, ReduceScatter, AllGather, and AllToAll on 16-chip & AllReduce on 64/256-chip
+        let ops: &[MultiHostPodCollectiveOp] = if expected_chips == 16 {
+            &[
+                MultiHostPodCollectiveOp::AllReduce,
+                MultiHostPodCollectiveOp::ReduceScatter,
+                MultiHostPodCollectiveOp::AllGather,
+                MultiHostPodCollectiveOp::AllToAll,
+            ]
+        } else {
+            &[MultiHostPodCollectiveOp::AllReduce]
+        };
+
+        for &op in ops {
+            barrier_seq += 1;
+            let rep = HybridOpticalIciPodRuntime::execute_hybrid_pod_collective(
+                &coord_svc,
+                &dcn_tx,
+                tpu_gen,
+                global_bounds,
+                ChipCoordinates::new(2, 2, 1),
+                barrier_seq,
+                &announcements,
+                op,
+                &host_buffers,
+                ElementType::F32,
+                CollectiveReductionOp::Sum,
+            )?;
+            assert_eq!(
+                rep.transport_selected,
+                MultiHostTransportSelection::OpticalIciRdmaPrimary
+            );
+            assert_eq!(rep.routing_tables_programmed, expected_chips);
+            assert!(rep.bar2_unicast_csr_words >= expected_chips);
+            assert_ne!(rep.bar0_routing_ctrl_csr, 0);
+            assert!(rep.stall_summary.is_none());
+            assert!(rep.error_digest_event.is_none());
+            assert_eq!(rep.outputs.len(), num_hosts);
+        }
+    }
+
+    // 3. Inject live optical link degradations (PCS link down, FEC symbol warn > threshold, credit stall timeout)
+    //    on `v4-16` and verify BFS fault-bypass rerouting + Stepwatch stall summary + MegascaleErrorDigestEvent +
+    //    seamless pooled TCP `MegaScaleMultiSocketTransport` drain across all 4 collective ops!
+    let v4_16_bounds = ChipCoordinates::new(2, 2, 4);
+    let base_v4_16 = build_healthy_announcements(TpuGeneration::V4, v4_16_bounds, 4, 200)?;
+    let chip_16_f32: Vec<u8> = vec![1.0_f32; 16]
+        .into_iter()
+        .flat_map(f32::to_le_bytes)
+        .collect();
+    let v4_16_bufs = vec![vec![chip_16_f32; 4]; 4];
+
+    for (fault_idx, op) in [
+        (0_usize, MultiHostPodCollectiveOp::AllReduce),
+        (1_usize, MultiHostPodCollectiveOp::ReduceScatter),
+        (2_usize, MultiHostPodCollectiveOp::AllGather),
+        (3_usize, MultiHostPodCollectiveOp::AllToAll),
+    ] {
+        let mut degraded = base_v4_16.clone();
+        if let Some((_, first_host_ports)) = degraded.first_mut()
+            && let Some(p0) = first_host_ports.first_mut()
+        {
+            match fault_idx {
+                0 => {
+                    // PCS link down + LINK_FAULT
+                    p0.pcs_lock_flags = OpticalPcsLockFlags::LINK_FAULT;
+                    p0.health_flags.remove(IciLinkHealthFlags::PCS_ALIGN_LOCKED);
+                }
+                1 => {
+                    // FEC symbol errors exceeding DEFAULT_FEC_WARN_THRESHOLD
+                    p0.fec_symbol_errors =
+                        HybridOpticalIciPodRuntime::DEFAULT_FEC_WARN_THRESHOLD + 50;
+                }
+                2 => {
+                    // Credit stall cycle timeout
+                    p0.credit_stall_cycles = 5_000;
+                }
+                _ => {
+                    // Explicit CREDIT_STALL_FAULT flag
+                    p0.health_flags |= IciLinkHealthFlags::CREDIT_STALL_FAULT;
+                }
+            }
+        }
+        barrier_seq += 1;
+        let fb_rep = HybridOpticalIciPodRuntime::execute_hybrid_pod_collective(
+            &coord_svc,
+            &dcn_tx,
+            TpuGeneration::V4,
+            v4_16_bounds,
+            ChipCoordinates::new(2, 2, 1),
+            barrier_seq,
+            &degraded,
+            op,
+            &v4_16_bufs,
+            ElementType::F32,
+            CollectiveReductionOp::Sum,
+        )?;
+        assert!(matches!(
+            fb_rep.transport_selected,
+            MultiHostTransportSelection::MegaScaleDcnFallback { rerouted_links } if rerouted_links >= 1
+        ));
+        assert!(fb_rep.stall_summary.is_some());
+        assert!(fb_rep.error_digest_event.is_some());
+        assert_eq!(fb_rep.outputs.len(), 4);
+    }
+
+    // Cover `is_optical_link_healthy` (`LINK_FAULT` with `req_pcs` set, and missing `req_health` with `req_pcs` set),
+    // `chips_per_host == 0` error branch, and duplicate/unknown-port degraded announcements:
+    let sample_healthy = base_v4_16
+        .first()
+        .and_then(|(_, ps)| ps.first())
+        .copied()
+        .ok_or_else(|| LibTpuError::InvalidArgument {
+            parameter: "base_v4_16",
+            reason: String::from("empty healthy announcements"),
+        })?;
+    let mut link_fault_only = sample_healthy;
+    link_fault_only.pcs_lock_flags |= OpticalPcsLockFlags::LINK_FAULT;
+    assert!(!link_fault_only.is_optical_link_healthy(1_000));
+
+    let mut missing_health_lock = sample_healthy;
+    missing_health_lock.health_flags = IciLinkHealthFlags::empty();
+    assert!(!missing_health_lock.is_optical_link_healthy(1_000));
+
+    assert!(
+        HybridOpticalIciPodRuntime::execute_hybrid_pod_collective(
+            &coord_svc,
+            &dcn_tx,
+            TpuGeneration::V4,
+            v4_16_bounds,
+            ChipCoordinates::new(2, 2, 1),
+            999_001,
+            &base_v4_16,
+            MultiHostPodCollectiveOp::AllReduce,
+            &[Vec::new()],
+            ElementType::F32,
+            CollectiveReductionOp::Sum,
+        )
+        .is_err()
+    );
+
+    let mut dup_and_oob_ports = base_v4_16;
+    if let Some((_, first_ports)) = dup_and_oob_ports.first_mut() {
+        let mut degraded_dup = sample_healthy;
+        degraded_dup.fec_symbol_errors = 5_000;
+        first_ports.push(degraded_dup);
+        first_ports.push(degraded_dup);
+        let mut degraded_oob = degraded_dup;
+        degraded_oob.port_id = IciPortId(99);
+        first_ports.push(degraded_oob);
+    }
+    let _ = HybridOpticalIciPodRuntime::discover_optical_torus_via_coordinator(
+        &coord_svc,
+        TpuGeneration::V4,
+        v4_16_bounds,
+        999_002,
+        &dup_and_oob_ports,
+    )?;
+
+    Ok(())
+}

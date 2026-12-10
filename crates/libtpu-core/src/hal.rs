@@ -31,13 +31,17 @@ pub mod vm;
 mod phase7_tests;
 
 pub use self::emulator::{
-    ArchitecturalBitStreamEngine, BitstreamExecutionSummary, DEFAULT_IMEM_PROGRAM_CACHE_CAPACITY,
+    ArchitecturalBitStreamEngine, BitstreamExecutionSummary, CacheBlockingParams,
+    DEFAULT_IMEM_PROGRAM_CACHE_CAPACITY, DEFAULT_PACKED_PANEL_CACHE_CAPACITY,
     DecodedImemCacheEntry, DecodedImemCacheKey, DecodedImemProgramCache, GEMM_KC, GEMM_MC, GEMM_NC,
     GemmWorkDescriptor, GemmWorkerPool, HBM_CMEM_RODATA_BASE, HBM_IMEM_SPARSECORE_BASE,
     HBM_IMEM_TENSORCORE_BASE, HBM_SLAB_MIN_BYTES, HBM_XPLANE_TRACE_RING_BASE,
-    HardwareTraceRingRecord, SimdIsaLevel, SparseHbmStore, VirtualIciTorusFabric,
-    VirtualVfioGasketDevice, global_gemm_worker_pool, pack_panel_a, pack_panel_a_bytes,
-    pack_panel_b, pack_panel_b_bytes,
+    HardwareTraceRingRecord, LARGE_HBM_SLAB_RECYCLE_THRESHOLD_BYTES, PackedPanelCache,
+    PackedPanelCacheKey, SimdIsaLevel, SparseHbmStore, SpmdWorkerSubteamScope,
+    VirtualIciTorusFabric, VirtualVfioGasketDevice, active_gemm_worker_pool,
+    global_gemm_worker_pool, global_packed_panel_cache, lookup_immutable_hbm_slab_token,
+    pack_panel_a, pack_panel_a_bytes, pack_panel_b, pack_panel_b_bytes, recycle_large_hbm_slab,
+    spmd_subteam_gemm_worker_pool, take_large_hbm_slab_for_overwrite,
 };
 pub use self::eval::{
     CustomCallHandlerFn, FUSED_DAG_STRIP_ELEMS, FusedExtInputView, MAX_WHILE_ITERATIONS,
@@ -66,10 +70,10 @@ pub use self::pci::{
 pub use self::pcie::{
     AsicSequencerBringUpConfig, AsicSequencerBringUpMachine, AsicSequencerBringUpReport,
     Bar0CsrReader, GoldenCsrTraceStep, GoldenCsrTraceStepKind, HardwareCsrProber,
-    IciPortHardwareStatus, PCIE_DEVSTA_FATAL_ERR, PCIE_DEVSTA_UNSUPP_REQ, PcieBarResource,
-    ProbedChipCsrIdentity, SequencerBringUpPort, SysfsPcieEnumerator, SysfsTpuPcieFunction,
-    golden_csr_trace_fixture, read_sysfs_accel_flag, read_sysfs_pcie_device_status,
-    verify_sysfs_devices_unowned,
+    IciPortHardwareStatus, MicrocodeUploadPort, PCIE_DEVSTA_FATAL_ERR, PCIE_DEVSTA_UNSUPP_REQ,
+    PcieBarResource, PostFlrMicrocodeHandshakeReport, ProbedChipCsrIdentity, SequencerBringUpPort,
+    SysfsPcieEnumerator, SysfsTpuPcieFunction, golden_csr_trace_fixture, read_sysfs_accel_flag,
+    read_sysfs_pcie_device_status, verify_sysfs_devices_unowned,
 };
 pub use self::registers::{
     BAR0_CSR_DUTY_CYCLE_PERCENT, BAR0_CSR_HBM_DMA_RING_HEAD, BAR0_CSR_HBM_DMA_RING_TAIL,
@@ -88,8 +92,9 @@ pub use self::registers::{
     GASKET_IOCTL_UNREGISTER_INTERRUPT, GasketInterruptEventFd, GasketInterruptMappingIoctl,
     GasketPageTableDmaBuf, GasketPageTableIoctl, HbmDmaRingDescriptor, HibInitControlFlags,
     IciLinkHealthFlags, IciLinkStateFlags, OpticalPcsLockFlags, PllLockStatusFlags,
-    TensorCoreControlFlags, TensorCoreStatusFlags, VFIO_CHECK_EXTENSION, VFIO_DEVICE_GET_INFO,
-    VFIO_DEVICE_GET_IRQ_INFO, VFIO_DEVICE_GET_REGION_INFO, VFIO_DEVICE_RESET, VFIO_DEVICE_SET_IRQS,
+    PostFlrMicrocodeDescriptor, TensorCoreControlFlags, TensorCoreStatusFlags,
+    VFIO_CHECK_EXTENSION, VFIO_DEVICE_GET_INFO, VFIO_DEVICE_GET_IRQ_INFO,
+    VFIO_DEVICE_GET_REGION_INFO, VFIO_DEVICE_RESET, VFIO_DEVICE_SET_IRQS,
     VFIO_DEVICE_SET_IRQS_IOCTL, VFIO_GET_API_VERSION, VFIO_GROUP_GET_DEVICE_FD,
     VFIO_GROUP_GET_STATUS, VFIO_GROUP_SET_CONTAINER, VFIO_IOMMU_MAP_DMA, VFIO_IOMMU_MAP_DMA_IOCTL,
     VFIO_IOMMU_UNMAP_DMA, VFIO_IOMMU_UNMAP_DMA_IOCTL, VFIO_SET_IOMMU, VfioDmaMapFlags,

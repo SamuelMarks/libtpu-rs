@@ -3068,6 +3068,23 @@ using GraduationTelemetry = LibTpuGraduationTelemetry;
  */
 [[nodiscard]] Result<GraduationTelemetry> query_graduation_telemetry() noexcept;
 
+/**
+ * @brief Strongly-typed C++20 alias for the 64-byte
+ * `LibTpuSiliconFrontierTelemetry` snapshot (`SiliconFrontierTelemetry`).
+ */
+using SiliconFrontierTelemetry = LibTpuSiliconFrontierTelemetry;
+
+/**
+ * @brief Queries the 64-byte post-FLR microcode handshake, hugepage H2D
+ * staging, hardware ICI ring, `SC0..SC3` COO DMA, Megatron-TP fusion, and
+ * un-elided FLOPs provenance telemetry snapshot
+ * (`query_silicon_frontier_telemetry`).
+ * @return `Result<SiliconFrontierTelemetry>` containing the live telemetry
+ * snapshot.
+ */
+[[nodiscard]] Result<SiliconFrontierTelemetry>
+query_silicon_frontier_telemetry() noexcept;
+
 } // namespace libtpu
 
 #endif // LIBTPU_HPP_

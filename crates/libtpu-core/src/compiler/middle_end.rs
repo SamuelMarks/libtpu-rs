@@ -16,6 +16,7 @@ pub mod dag_fusion;
 pub mod flash_attention_fusion;
 pub mod layout_and_fusion;
 pub mod legalize_and_simplify;
+pub mod megatron_tp_fusion;
 pub mod memory_space_assignment;
 pub mod prng_fusion;
 pub mod sparsecore_fusion;
@@ -23,7 +24,8 @@ pub mod spmd;
 
 pub use self::dag_fusion::{
     encode_fused_cmp_dir, eval_fused_cmp_f32, fuse_elementwise_dags_in_bundles,
-    fuse_fp8_converts_and_sliced_diagonal_dots, simplify_algebraic_basis_and_linalg_bundles,
+    fuse_fp8_converts_and_sliced_diagonal_dots, pushdown_rank2_dot_prefix_slices,
+    simplify_algebraic_basis_and_linalg_bundles,
 };
 pub use self::flash_attention_fusion::{
     FLASH_ATTN_BLOCK_KV, FLASH_ATTN_BLOCK_Q, FlashAttentionFusionReport,
@@ -44,6 +46,11 @@ pub use self::legalize_and_simplify::{
     LatencyHidingScheduleReport, LatencyHidingSchedulerPass, ReshapeMoverPass,
     SlicedDiagonalDotPass, SlicedDiagonalDotReport, TransposeFoldingPass, TupleSimplifierPass,
     WhileLoopInvariantCodeMotionPass,
+};
+pub use self::megatron_tp_fusion::{
+    MEGATRON_COMPUTE_COLLECTIVE_OVERLAP_ATTR_KEY, MEGATRON_FUSED_RMSNORM_ATTR_KEY,
+    MEGATRON_FUSED_SWIGLU_ATTR_KEY, MegatronTpBlockFusionPass, MegatronTpFusionReport,
+    eval_fused_rmsnorm_swiglu_row_f32, validate_megatron_tp_dimensions,
 };
 pub use self::memory_space_assignment::{
     GlobalDecreasingSizeBestFitHeapSimulator, HeapSimulationResult,
@@ -105,6 +112,8 @@ pub struct XlaTpuMiddleEndArtifacts {
     pub heap_simulation: HeapSimulationResult,
     /// Roofline and learned cost model evaluation report.
     pub cost_report: MiddleEndCostReport,
+    /// Megatron tensor-parallel `RMSNorm`, `SwiGLU`, and row-parallel `AllReduce` overlap report.
+    pub megatron_tp_report: MegatronTpFusionReport,
 }
 
 /// End-to-end XLA-TPU Middle-End optimization pipeline orchestrating Phases 5.1, 5.2, and 5.3.
@@ -184,7 +193,13 @@ impl XlaTpuMiddleEndPipeline {
             .saturating_add(HloCsePass.run(module))
             .saturating_add(HloDcePass.run(module));
 
-        // 5.1d Async collective conversion & latency-hiding overlap schedule
+        // 5.1d Async collective conversion, Megatron TP block fusion & latency-hiding overlap schedule
+        let tp_deg_u16 = u16::try_from(self.num_partitions).unwrap_or(1);
+        let megatron_tp_report = if tp_deg_u16.is_power_of_two() && tp_deg_u16 <= 256 {
+            MegatronTpBlockFusionPass.run_on_hlo_module(module, tp_deg_u16)?
+        } else {
+            MegatronTpFusionReport::default()
+        };
         let async_collective_report = AsyncCollectiveFusionPass::default().run(module);
         let latency_schedule_report = LatencyHidingSchedulerPass.run(module);
 
@@ -223,6 +238,7 @@ impl XlaTpuMiddleEndPipeline {
             msa_report,
             heap_simulation,
             cost_report,
+            megatron_tp_report,
         })
     }
 }

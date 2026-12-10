@@ -133,6 +133,134 @@ pub trait SyscallProvider: Send + Sync + std::fmt::Debug {
     fn is_real_posix_kernel_driver(&self) -> bool {
         false
     }
+
+    /// Executes a resident `IMEM` bitstream directly on a cycle-accurate hardware device emulator
+    /// without serializing across individual BAR0/BAR2 MMIO register mutex writes.
+    ///
+    /// Returns `Ok(Some(observed_sync_flag))` when handled by the emulator, or `Ok(None)` to fall
+    /// back to discrete BAR0/BAR2 MMIO doorbell submission.
+    ///
+    /// # Arguments
+    ///
+    /// * `device_id` - Executing logical [`crate::types::DeviceId`].
+    /// * `imem_base` - Physical HBM base address of the resident VLIW bitstream.
+    /// * `imem_len` - Byte length of the VLIW bitstream.
+    /// * `cmem_len` - Byte length of the CMEM `.rodata` descriptor segment.
+    /// * `sc_len` - Byte length of the `SparseCore` V2/V3 bitstream (`0` if unused).
+    /// * `inputs` - Slice of `(input_hbm_addr, input_byte_len)` bindings.
+    /// * `outputs` - Slice of `(output_hbm_addr, output_byte_len)` bindings.
+    /// * `completion_seq` - Monotonic completion sequence number.
+    /// * `signal_irq` - Whether to signal queue `0`'s registered OS `eventfd` on completion.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LibTpuError`] if architectural bitstream execution fails.
+    #[allow(clippy::too_many_arguments)]
+    fn try_fast_execute_imem(
+        &self,
+        device_id: crate::types::DeviceId,
+        imem_base: u64,
+        imem_len: usize,
+        cmem_len: usize,
+        sc_len: usize,
+        inputs: &[(u64, usize)],
+        outputs: &[(u64, usize)],
+        completion_seq: u32,
+        signal_irq: bool,
+    ) -> LibTpuResult<Option<u64>> {
+        let _ = (
+            device_id,
+            imem_base,
+            imem_len,
+            cmem_len,
+            sc_len,
+            inputs,
+            outputs,
+            completion_seq,
+            signal_irq,
+        );
+        Ok(None)
+    }
+
+    /// Executes an H2D host-to-HBM transfer directly on an emulated hardware device without
+    /// serializing across discrete 64-byte BAR2/BAR0 MMIO descriptor ring mutex writes.
+    ///
+    /// Returns `Some(observed_sync_flag)` when handled directly, or `None` to fall back to
+    /// discrete BAR2/BAR0 MMIO doorbell submission.
+    ///
+    /// # Arguments
+    ///
+    /// * `device_id` - Destination logical [`crate::types::DeviceId`].
+    /// * `dst_hbm_addr` - Destination physical HBM byte address.
+    /// * `data` - Host byte slice to upload.
+    /// * `completion_seq` - Monotonic DMA completion sequence number.
+    fn try_fast_dma_h2d(
+        &self,
+        device_id: crate::types::DeviceId,
+        dst_hbm_addr: u64,
+        data: &[u8],
+        completion_seq: u32,
+    ) -> Option<u64> {
+        let _ = (device_id, dst_hbm_addr, data, completion_seq);
+        None
+    }
+
+    /// Executes a D2H HBM-to-host transfer directly on an emulated hardware device without
+    /// serializing across discrete 64-byte BAR2/BAR0 MMIO descriptor ring mutex writes.
+    ///
+    /// Returns `Some(observed_sync_flag)` when handled directly, or `None` to fall back to
+    /// discrete BAR2/BAR0 MMIO doorbell submission.
+    ///
+    /// # Arguments
+    ///
+    /// * `device_id` - Source logical [`crate::types::DeviceId`].
+    /// * `src_hbm_addr` - Source physical HBM byte address.
+    /// * `out` - Mutable destination host byte slice.
+    /// * `completion_seq` - Monotonic DMA completion sequence number.
+    fn try_fast_dma_d2h(
+        &self,
+        device_id: crate::types::DeviceId,
+        src_hbm_addr: u64,
+        out: &mut [u8],
+        completion_seq: u32,
+    ) -> Option<u64> {
+        let _ = (device_id, src_hbm_addr, out, completion_seq);
+        None
+    }
+
+    /// Executes a D2D intra- or inter-chip HBM-to-HBM RDMA copy directly on an emulated hardware
+    /// device without serializing across discrete 64-byte BAR2/BAR0 MMIO descriptor ring writes.
+    ///
+    /// Returns `Some(observed_sync_flag)` when handled directly, or `None` to fall back to
+    /// discrete BAR2/BAR0 MMIO doorbell submission.
+    ///
+    /// # Arguments
+    ///
+    /// * `src_device` - Source logical [`crate::types::DeviceId`].
+    /// * `src_hbm_addr` - Source physical HBM byte address.
+    /// * `dst_device` - Destination logical [`crate::types::DeviceId`].
+    /// * `dst_hbm_addr` - Destination physical HBM byte address.
+    /// * `byte_len` - Number of bytes to transfer.
+    /// * `completion_seq` - Monotonic DMA completion sequence number.
+    fn try_fast_dma_d2d(
+        &self,
+        src_device: crate::types::DeviceId,
+        src_hbm_addr: u64,
+        dst_device: crate::types::DeviceId,
+        dst_hbm_addr: u64,
+        byte_len: usize,
+        completion_seq: u32,
+    ) -> Option<u64> {
+        let _ = (
+            src_device,
+            src_hbm_addr,
+            dst_device,
+            dst_hbm_addr,
+            byte_len,
+            completion_seq,
+        );
+        None
+    }
 }
 
 impl dyn SyscallProvider + '_ {
@@ -402,6 +530,40 @@ impl EmulatedKernelDriverBackend {
     /// * `cycles` - Total VLIW bundles executed on the core.
     pub fn record_execution_telemetry(&self, cycles: u64) {
         let mut guard = self.bar0_registers.lock();
+        let thermal = 45_000_u64.saturating_add((cycles & 0xFF) * 10);
+        let power = 175_000_u64.saturating_add((cycles & 0xFF) * 50);
+        guard.insert(BAR0_CSR_THERMAL_MILLICELSIUS, thermal);
+        guard.insert(BAR0_CSR_POWER_MILLIWATTS, power);
+        guard.insert(BAR0_CSR_DUTY_CYCLE_PERCENT, 100);
+    }
+
+    /// Commits a batch of BAR0 CSRs, BAR2 input/output address table entries, and execution
+    /// telemetry counters under a single register-map lock acquisition.
+    ///
+    /// # Arguments
+    ///
+    /// * `bar0_pairs` - `(csr_byte_offset, value)` pairs written to BAR0.
+    /// * `bar2_input_addrs` - Input device addresses mirrored at BAR2 `0x1000 + 8 * idx`.
+    /// * `bar2_output_addrs` - Output device addresses mirrored at BAR2 `0x2000 + 8 * idx`.
+    /// * `cycles` - Total VLIW bundles / sync cycles retired.
+    pub fn record_fast_execute_csrs(
+        &self,
+        bar0_pairs: &[(u64, u64)],
+        bar2_input_addrs: &[u64],
+        bar2_output_addrs: &[u64],
+        cycles: u64,
+    ) {
+        const BAR2_TAG: u64 = 2_u64 << 48;
+        let mut guard = self.bar0_registers.lock();
+        for &(off, val) in bar0_pairs {
+            guard.insert(off, val);
+        }
+        for (idx, &addr) in bar2_input_addrs.iter().enumerate() {
+            guard.insert(BAR2_TAG | (0x1000 + (idx as u64) * 8), addr);
+        }
+        for (idx, &addr) in bar2_output_addrs.iter().enumerate() {
+            guard.insert(BAR2_TAG | (0x2000 + (idx as u64) * 8), addr);
+        }
         let thermal = 45_000_u64.saturating_add((cycles & 0xFF) * 10);
         let power = 175_000_u64.saturating_add((cycles & 0xFF) * 50);
         guard.insert(BAR0_CSR_THERMAL_MILLICELSIUS, thermal);

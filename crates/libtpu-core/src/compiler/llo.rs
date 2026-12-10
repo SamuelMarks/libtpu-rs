@@ -21,5 +21,7 @@ pub use self::isel::{
     THREEFRY2X32_ROTATIONS, eval_threefry2x32_counter,
 };
 pub use self::packer::{LloPackedProgram, LloVliwBundlePacker};
-pub use self::pipeliner::{SoftwarePipelinedLoop, SwingModuloPipeliner};
+pub use self::pipeliner::{
+    SoftwarePipelinedLoop, SwingModuloPipeliner, UnelidedFullMatrixPipelinePlan,
+};
 pub use self::regalloc::{LloBankCapacities, LloRegisterAllocator};

@@ -758,6 +758,12 @@ fn live_typed_handles()
     LIVE_TYPED_HANDLES.get_or_init(|| parking_lot::Mutex::new(std::collections::BTreeSet::new()))
 }
 
+/// Fast atomic count of registered `PJRT_Event` handles in [`LIVE_TYPED_HANDLES`] so synchronous
+/// [`PJRT_Event_Destroy`](crate::pjrt_error_api::PJRT_Event_Destroy) avoids locking [`LIVE_TYPED_HANDLES`]
+/// when no cross-host async `PJRT_Event` handles are active.
+static LIVE_REGISTERED_EVENT_COUNT: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
 /// Inserts `(type_id, addr)` into [`LIVE_TYPED_HANDLES`].
 ///
 /// # Arguments
@@ -766,6 +772,9 @@ fn live_typed_handles()
 /// * `addr` - Heap pointer address cast to `usize`.
 fn register_live_handle_entry(type_id: std::any::TypeId, addr: usize) {
     live_typed_handles().lock().insert((type_id, addr));
+    if type_id == std::any::TypeId::of::<PJRT_Event>() {
+        LIVE_REGISTERED_EVENT_COUNT.fetch_add(1, std::sync::atomic::Ordering::Release);
+    }
 }
 
 /// Checks whether `(type_id, addr)` is non-zero and present in [`LIVE_TYPED_HANDLES`].
@@ -787,7 +796,17 @@ fn contains_live_handle_entry(type_id: std::any::TypeId, addr: usize) -> bool {
 /// * `addr` - Candidate pointer address cast to `usize`.
 #[must_use]
 fn remove_live_handle_entry(type_id: std::any::TypeId, addr: usize) -> bool {
-    addr != 0 && live_typed_handles().lock().remove(&(type_id, addr))
+    let is_event = type_id == std::any::TypeId::of::<PJRT_Event>();
+    if addr == 0
+        || (is_event && LIVE_REGISTERED_EVENT_COUNT.load(std::sync::atomic::Ordering::Acquire) == 0)
+    {
+        return false;
+    }
+    let removed = live_typed_handles().lock().remove(&(type_id, addr));
+    if removed && is_event {
+        let _ = LIVE_REGISTERED_EVENT_COUNT.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+    }
+    removed
 }
 
 /// Boxes `value` on the heap, records its typed address in [`LIVE_TYPED_HANDLES`], and returns `*mut T`.

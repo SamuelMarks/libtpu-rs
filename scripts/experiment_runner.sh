@@ -1238,11 +1238,11 @@ def launch_in_zone(zone: str) -> bool:
 
         safe_log(f"[RACE:LAUNCH] tier={cand['tier']} zone={zone} accel={cand['accel']} model={cand['model']} runtime={cand['rver']}")
         try:
-            proc = subprocess.run(cmd, capture_output=True, text=True, timeout=30)
+            proc = subprocess.run(cmd, capture_output=True, text=True, timeout=90)
         except subprocess.TimeoutExpired:
             with state_lock:
                 inflight_pool[cand["pool"]] -= cand["chips"]
-            safe_log(f"[RACE:REJECT] zone={zone} accel={cand['accel']} ({cand['model']}): gcloud create timed out after 30s")
+            safe_log(f"[RACE:REJECT] zone={zone} accel={cand['accel']} ({cand['model']}): gcloud create timed out after 90s")
             continue
 
         if proc.returncode != 0:
@@ -2093,7 +2093,7 @@ er_action_sync_to() {
   if [ "${_st_mode}" = 'local' ]; then
     mkdir -p "${ER_REMOTE_ROOT}/libtpu-rs" "${ER_REMOTE_ROOT}/logs" "${ER_REMOTE_ROOT}/results" "${ER_REMOTE_ROOT}/target"
     # libscript-allow-raw-sync
-    rsync -a --exclude='.git/' --exclude='/.cache/' --exclude='/dist/' --exclude='/target/' --exclude='/logs/' --exclude='.pytest_cache/' --exclude='.mypy_cache/' --exclude='.ruff_cache/' --exclude='__pycache__/' "${ER_REPO_DIR}/" "${ER_REMOTE_ROOT}/libtpu-rs/" > "${_st_out}" 2> "${_st_err}"
+    rsync -a --exclude='.git/' --exclude='/.cache/' --exclude='/dist/' --exclude='/target/' --exclude='/logs/' --exclude='*.abi3.so' --exclude='/python/libtpu/*.so' --exclude='/python/libtpu/*.dylib' --exclude='/python/libtpu/*.pyd' --exclude='.pytest_cache/' --exclude='.mypy_cache/' --exclude='.ruff_cache/' --exclude='__pycache__/' "${ER_REPO_DIR}/" "${ER_REMOTE_ROOT}/libtpu-rs/" > "${_st_out}" 2> "${_st_err}"
     if [ "${ER_SYNC_LIBSCRIPT}" = '1' ] && [ -f "${LIBSCRIPT_ROOT_DIR}/libscript.sh" ]; then
       mkdir -p "${ER_REMOTE_ROOT}/libscript"
       # libscript-allow-raw-sync
@@ -2118,7 +2118,7 @@ er_action_sync_to() {
   if _st_target=$(er_resolve_ssh_endpoint 2>/dev/null) && [ "${_st_target}" != 'local' ]; then
     _st_ssh_opts=$(er_ssh_key_opts)
     # libscript-allow-raw-sync
-    if rsync -az --delete --delete-excluded --filter='P target' --filter='P .venv*' --exclude='.git/' --exclude='/.cache' --exclude='/.cache/' --exclude='/dist' --exclude='/dist/' --exclude='/target' --exclude='/target/' --exclude='/logs' --exclude='/logs/' --exclude='/cpp/build/' --exclude='__pycache__/' --exclude='.pytest_cache/' --exclude='.mypy_cache/' --exclude='.ruff_cache/' -e "ssh ${_st_ssh_opts}" "${ER_REPO_DIR}/" "${_st_target}:${ER_REMOTE_ROOT}/libtpu-rs/" >> "${_st_out}" 2>> "${_st_err}"; then
+    if rsync -az --delete --delete-excluded --filter='P target' --filter='P .venv*' --exclude='.git/' --exclude='/.cache' --exclude='/.cache/' --exclude='/dist' --exclude='/dist/' --exclude='/target' --exclude='/target/' --exclude='/logs' --exclude='/logs/' --exclude='/cpp/build/' --exclude='*.abi3.so' --exclude='/python/libtpu/*.so' --exclude='/python/libtpu/*.dylib' --exclude='/python/libtpu/*.pyd' --exclude='__pycache__/' --exclude='.pytest_cache/' --exclude='.mypy_cache/' --exclude='.ruff_cache/' -e "ssh ${_st_ssh_opts}" "${ER_REPO_DIR}/" "${_st_target}:${ER_REMOTE_ROOT}/libtpu-rs/" >> "${_st_out}" 2>> "${_st_err}"; then
       _st_synced='1'
     elif command -v libscript_sync_app_to_remote >/dev/null 2>&1; then
       if FORCE_UPLOAD="${_st_force}" LIBSCRIPT_SSH_EXTRA_OPTS="${_st_ssh_opts}" libscript_sync_app_to_remote "${ER_REPO_DIR}" "${_st_target}" "${ER_REMOTE_ROOT}/libtpu-rs" "${_st_ssh_opts}" >> "${_st_out}" 2>> "${_st_err}"; then
@@ -2137,7 +2137,7 @@ er_action_sync_to() {
   fi
 
   # Fallback when direct OpenSSH port 22 is blocked: stream tar archive over gcloud ssh.
-  if tar -C "${ER_REPO_DIR}" --exclude='.git' --exclude='./.cache' --exclude='./dist' --exclude='./target' --exclude='./logs' --exclude='./cpp/build' --exclude='__pycache__' --exclude='.pytest_cache' --exclude='.mypy_cache' --exclude='.ruff_cache' -czf - . 2>> "${_st_err}" \
+  if tar -C "${ER_REPO_DIR}" --exclude='.git' --exclude='./.cache' --exclude='./dist' --exclude='./target' --exclude='./logs' --exclude='./cpp/build' --exclude='*.abi3.so' --exclude='./python/libtpu/*.so' --exclude='./python/libtpu/*.dylib' --exclude='./python/libtpu/*.pyd' --exclude='__pycache__' --exclude='.pytest_cache' --exclude='.mypy_cache' --exclude='.ruff_cache' -czf - . 2>> "${_st_err}" \
     | er_run_gcloud_ssh_fallback "mkdir -p '${ER_REMOTE_ROOT}/libtpu-rs' && tar -xzf - -C '${ER_REMOTE_ROOT}/libtpu-rs'" >> "${_st_out}" 2>> "${_st_err}"; then
     if [ "${ER_SYNC_LIBSCRIPT}" = '1' ] && [ -f "${LIBSCRIPT_ROOT_DIR}/libscript.sh" ]; then
       tar -C "${LIBSCRIPT_ROOT_DIR}" --exclude='.git' --exclude='./cache' --exclude='./build' --exclude='./results' --exclude='__pycache__' -czf - . 2>> "${_st_err}" \
@@ -2484,9 +2484,28 @@ if [ '${ER_LOCAL_MODE}' != '1' ] && command -v python3 >/dev/null 2>&1; then
         sudo -n DEBIAN_FRONTEND=noninteractive apt-get update -qq >/dev/null 2>&1 || true
         sudo -n DEBIAN_FRONTEND=noninteractive apt-get install -y -qq python3-venv \"python\${_py_ver}-venv\" python3-pip >/dev/null 2>&1 || true
       fi
-      python3 -m venv '${ER_REMOTE_ROOT}/.venv'
+      if python3 -m venv '${ER_REMOTE_ROOT}/.venv' >/dev/null 2>&1; then
+        '${ER_REMOTE_ROOT}/.venv/bin/pip' install -q --upgrade pip 'maturin>=1.7,<2.0'
+      else
+        rm -rf '${ER_REMOTE_ROOT}/.venv'
+        mkdir -p '${ER_REMOTE_ROOT}/.bin' '${ER_REMOTE_ROOT}/.uv-cache' '${ER_REMOTE_ROOT}/.uv-python'
+        export UV_CACHE_DIR='${ER_REMOTE_ROOT}/.uv-cache'
+        export UV_PYTHON_INSTALL_DIR='${ER_REMOTE_ROOT}/.uv-python'
+        export PATH='${ER_REMOTE_ROOT}/.bin:'\"\${HOME:-/root}/.local/bin:\${PATH}\"
+        if ! command -v uv >/dev/null 2>&1; then
+          curl -LsSf https://astral.sh/uv/install.sh | env UV_INSTALL_DIR='${ER_REMOTE_ROOT}/.bin' sh
+        fi
+        uv python install 3.12
+        uv venv --clear --python 3.12 '${ER_REMOTE_ROOT}/.venv'
+        uv pip install --python '${ER_REMOTE_ROOT}/.venv/bin/python' 'maturin>=1.7,<2.0'
+      fi
+    else
+      if [ -x '${ER_REMOTE_ROOT}/.venv/bin/pip' ]; then
+        '${ER_REMOTE_ROOT}/.venv/bin/pip' install -q --upgrade pip 'maturin>=1.7,<2.0'
+      elif command -v uv >/dev/null 2>&1; then
+        uv pip install --python '${ER_REMOTE_ROOT}/.venv/bin/python' 'maturin>=1.7,<2.0'
+      fi
     fi
-    '${ER_REMOTE_ROOT}/.venv/bin/pip' install -q --upgrade pip 'maturin>=1.7,<2.0'
   fi
 fi
 if [ -x '${ER_REMOTE_ROOT}/.venv/bin/python' ]; then
@@ -2686,10 +2705,24 @@ er_action_diff_matrix() {
     ER_SKIP_SYNC_TO='0'
     er_ensure_host_dirs
     er_log_info "[diff-matrix] Starting matrix leg instance=${ER_INSTANCE} zone=${ER_ZONE} accelerator=${ER_ACCELERATOR_TYPE}"
-    if ! subcommand_provision; then
+    trap 'subcommand_deprovision || true' INT TERM
+    _dm_prov_ok=0
+    for _dm_try in 1 2; do
+      if subcommand_provision; then
+        _dm_prov_ok=1
+        break
+      fi
+      if [ "${ER_DRY_RUN}" = '1' ] || [ "${_dm_try}" -ge 2 ]; then
+        break
+      fi
+      er_log_warn "[diff-matrix] Spot/capacity retry ${_dm_try}/2 for ${ER_INSTANCE} (${ER_ZONE}/${ER_ACCELERATOR_TYPE})..."
+      subcommand_deprovision || true
+    done
+    if [ "${_dm_prov_ok}" -ne 1 ]; then
       er_log_warn "[diff-matrix] Provision failed for ${ER_INSTANCE} (${ER_ZONE}/${ER_ACCELERATOR_TYPE}); continuing cleanup."
       _dm_overall_rc=1
       subcommand_deprovision || true
+      trap - INT TERM
       continue
     fi
     _dm_leg_rc=0
@@ -2703,6 +2736,7 @@ er_action_diff_matrix() {
     fi
     er_action_sync_from || true
     subcommand_deprovision || _dm_leg_rc=1
+    trap - INT TERM
     if [ "${_dm_leg_rc}" -ne 0 ]; then
       _dm_overall_rc=1
     fi

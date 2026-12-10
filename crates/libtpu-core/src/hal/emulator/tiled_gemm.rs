@@ -8,7 +8,7 @@ use super::simd_microkernels::{
     decode_f8e4m3fn_lut, decode_f8e5m2_lut, dispatch_packed_microkernel_checked,
 };
 use crate::compiler::InstructionAttrs;
-use crate::config::global_init_config;
+use crate::config::resolved_global_init_config;
 use crate::error::{LibTpuError, LibTpuResult};
 use crate::types::{ElementType, PhysicalCoreCount, PrecisionMode, Shape, WorkerThreadCount};
 use derive_more::Display;
@@ -206,6 +206,176 @@ pub const GEMM_SHARED_B_NC_STRIP: usize = 512;
 /// [`GemmWorkerPool`] worker threads.
 pub const GEMM_PARALLEL_THRESHOLD: usize = 65_536;
 
+/// Minimum per-shard multiply-accumulate work (`B * M * N * K >= 2_097_152`) before spawning nested
+/// sub-team worker barriers inside an already-parallel [`SpmdWorkerSubteamScope`].
+pub const SPMD_SUBTEAM_GEMM_PARALLEL_THRESHOLD: usize = 2_097_152;
+
+/// Maximum packed `f32` element length (`8,388,608` = `32 MiB`) eligible for [`PackedPanelCache`] retention.
+const MAX_CACHED_PACKED_STRIP_F32_LEN: usize = 8_388_608;
+
+/// Default maximum entry count in [`PackedPanelCache`].
+pub const DEFAULT_PACKED_PANEL_CACHE_CAPACITY: usize = 128;
+
+/// Cache-hierarchy-tuned `(MC, KC, NC)` GotoBLAS/BLIS blocking parameters (`CacheBlockingParams`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CacheBlockingParams {
+    /// L2 row-panel blocking factor (`MC`).
+    pub mc: usize,
+    /// L1 inner-contraction blocking factor (`KC = 128` for TPU `MXU` accumulator parity).
+    pub kc: usize,
+    /// L3 column-panel blocking factor (`NC`).
+    pub nc: usize,
+}
+
+impl CacheBlockingParams {
+    /// Computes `(MC, KC, NC)` blocking dimensions tuned to `isa`, `l2_cache_bytes`, and `l3_cache_bytes`
+    /// (`AMD EPYC` Zen 2/3 `512 KiB` L2, Zen 4/5 `1 MiB` L2 `AVX-512`, and Apple M-series `arm64`).
+    ///
+    /// # Arguments
+    ///
+    /// * `isa` - Active [`SimdIsaLevel`] micro-kernel variant.
+    /// * `l2_cache_bytes` - Per-core L2 data cache size in bytes.
+    /// * `l3_cache_bytes` - Shared CCX / cluster L3 (or SLC) cache size in bytes.
+    #[must_use]
+    pub const fn for_isa_and_caches(
+        isa: SimdIsaLevel,
+        l2_cache_bytes: usize,
+        l3_cache_bytes: usize,
+    ) -> Self {
+        let (mr, nr) = isa.microkernel_tile_mr_nr();
+        let l2_rows_cap = if l2_cache_bytes >= 1_048_576 {
+            192
+        } else if l2_cache_bytes >= 524_288 {
+            128
+        } else {
+            96
+        };
+        let l3_cols_cap = if l3_cache_bytes >= 33_554_432 {
+            512
+        } else {
+            256
+        };
+        let mc = (l2_rows_cap / mr) * mr;
+        let nc = (l3_cols_cap / nr) * nr;
+        Self {
+            mc,
+            kc: GEMM_KC,
+            nc,
+        }
+    }
+}
+
+/// Composite lookup key for stationary packed RHS (`B`) strips in [`PackedPanelCache`] (`PackedPanelCacheKey`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct PackedPanelCacheKey {
+    /// Immutable buffer ID or live [`super::core_engine::SparseHbmStore`] slab mutation token.
+    pub immutable_token: u64,
+    /// Contracting dimension `K`.
+    pub k: usize,
+    /// RHS column dimension `N`.
+    pub n: usize,
+    /// Column strip start offset `jc`.
+    pub jc_offset: usize,
+    /// Valid column count `nc_len` in this strip.
+    pub nc_len: usize,
+    /// RHS row stride in elements.
+    pub rhs_row_stride: usize,
+    /// RHS column stride in elements.
+    pub rhs_col_stride: usize,
+    /// Raw source [`ElementType`] discriminant.
+    pub in_elem_type_raw: i32,
+    /// Whether `F32 -> BF16` RNE input rounding was applied during packing.
+    pub round_f32_to_bf16: bool,
+    /// Raw [`SimdIsaLevel`] discriminant (`0..=5`).
+    pub isa_raw: u8,
+}
+
+/// Thread-safe bounded LRU cache of pre-packed stationary RHS (`B`) micro-panel strips (`PackedPanelCache`).
+#[derive(Debug)]
+pub struct PackedPanelCache {
+    /// Maximum number of cached packed strips (`>= 1`).
+    capacity: usize,
+    /// Ordered `(key, packed_strip)` entries (most-recently-used at the back).
+    entries: Vec<(PackedPanelCacheKey, Arc<Vec<f32>>)>,
+    /// Cumulative cache hit count.
+    hits: u64,
+    /// Cumulative cache miss count.
+    misses: u64,
+}
+
+impl PackedPanelCache {
+    /// Creates a new [`PackedPanelCache`] retaining up to `capacity.max(1)` packed strips.
+    ///
+    /// # Arguments
+    ///
+    /// * `capacity` - Maximum number of cached packed `B` strips (`>= 1`).
+    #[must_use]
+    pub fn new(capacity: usize) -> Self {
+        let cap = capacity.max(1);
+        Self {
+            capacity: cap,
+            entries: Vec::with_capacity(cap),
+            hits: 0,
+            misses: 0,
+        }
+    }
+
+    /// Looks up `key` in the cache, promoting it to most-recently-used on hit.
+    ///
+    /// # Arguments
+    ///
+    /// * `key` - [`PackedPanelCacheKey`] identifying the stationary RHS strip.
+    #[must_use]
+    pub fn get(&mut self, key: &PackedPanelCacheKey) -> Option<Arc<Vec<f32>>> {
+        if let Some(pos) = self.entries.iter().position(|(k, _)| k == key) {
+            let entry = self.entries.remove(pos);
+            let arc = Arc::clone(&entry.1);
+            self.entries.push(entry);
+            self.hits = self.hits.saturating_add(1);
+            Some(arc)
+        } else {
+            self.misses = self.misses.saturating_add(1);
+            None
+        }
+    }
+
+    /// Inserts or updates `(key, strip)` in the cache, evicting the least-recently-used entry if full.
+    ///
+    /// # Arguments
+    ///
+    /// * `key` - [`PackedPanelCacheKey`] identifying the stationary RHS strip.
+    /// * `strip` - Shared packed `f32` panel strip.
+    pub fn insert(&mut self, key: PackedPanelCacheKey, strip: Arc<Vec<f32>>) {
+        if let Some(pos) = self.entries.iter().position(|(k, _)| *k == key) {
+            self.entries.remove(pos);
+        } else if self.entries.len() >= self.capacity {
+            self.entries.remove(0);
+        }
+        self.entries.push((key, strip));
+    }
+
+    /// Returns `(entry_count, hits, misses)` telemetry for this [`PackedPanelCache`].
+    #[must_use]
+    #[allow(clippy::missing_const_for_fn)]
+    pub fn stats(&self) -> (usize, u64, u64) {
+        (self.entries.len(), self.hits, self.misses)
+    }
+
+    /// Clears all cached packed strips and resets hit/miss counters.
+    pub fn clear(&mut self) {
+        self.entries.clear();
+        self.hits = 0;
+        self.misses = 0;
+    }
+}
+
+/// Returns the process-global [`PackedPanelCache`] instance.
+#[must_use]
+pub fn global_packed_panel_cache() -> &'static Mutex<PackedPanelCache> {
+    static CACHE: OnceLock<Mutex<PackedPanelCache>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(PackedPanelCache::new(DEFAULT_PACKED_PANEL_CACHE_CAPACITY)))
+}
+
 /// Resolves the NUMA-aware total host GEMM worker count (including the caller thread).
 ///
 /// Consumes an optional Linux `sysfs` `cpulist`, an optional `--xla_tpu_host_gemm_threads`
@@ -256,8 +426,6 @@ enum GemmWorkKind {
     Idle,
     /// Contiguous `[batch, m, k] x [batch, k, n]` `f32` packed SIMD GEMM (`batch > 1`).
     PackedF32,
-    /// Shared pre-packed `B` strip `[num_pc, nc_panels, kc * nr]` against `[m, k]` `f32` `A`.
-    SharedPackedBF32,
     /// Direct raw-byte strided `[batch, m, k] x [batch, k, n]` packed SIMD GEMM (`batch > 1`).
     StridedBytesToF32,
     /// Parallel `pc`-block packing of a `K x nc_len` `B` strip from raw `&[u8]` into `pack_b_strip`.
@@ -552,31 +720,6 @@ impl GemmWorkerPool {
                     lhs, rhs, desc.m, desc.k, desc.n, start_bm, desc.isa, out_sub,
                 );
             }
-            GemmWorkKind::SharedPackedBF32 => {
-                // SAFETY: `lhs_addr` is `[M * K]` `f32`, `rhs_addr` is shared pre-packed `pack_b_strip`
-                // `[f32]`, and `out_addr + out_elem_offset` is a disjoint mutable row range.
-                let (lhs, packed_b_strip, out_sub) = unsafe {
-                    let l_ptr = desc.lhs_addr as *const f32;
-                    let r_ptr = desc.rhs_addr as *const f32;
-                    let o_ptr = (desc.out_addr as *mut f32).add(out_elem_offset);
-                    (
-                        std::slice::from_raw_parts(l_ptr, desc.lhs_len),
-                        std::slice::from_raw_parts(r_ptr, desc.rhs_len),
-                        std::slice::from_raw_parts_mut(o_ptr, out_elem_len),
-                    )
-                };
-                compute_rows_against_shared_packed_b_f32(
-                    lhs,
-                    packed_b_strip,
-                    desc.k,
-                    desc.n,
-                    desc.jc_offset,
-                    desc.nc_strip_len,
-                    start_bm,
-                    desc.isa,
-                    out_sub,
-                );
-            }
             GemmWorkKind::StridedBytesToF32 => {
                 let elem_ty =
                     ElementType::from_raw(desc.in_elem_type_raw).unwrap_or(ElementType::F32);
@@ -783,7 +926,7 @@ pub fn global_gemm_worker_pool() -> &'static GemmWorkerPool {
     static POOL: OnceLock<GemmWorkerPool> = OnceLock::new();
     POOL.get_or_init(|| {
         let sysfs_cpulist = std::fs::read_to_string("/sys/devices/system/node/node0/cpulist").ok();
-        let cfg = global_init_config();
+        let cfg = resolved_global_init_config();
         let explicit_ov = cfg
             .extra_flags
             .get("xla_tpu_host_gemm_threads")
@@ -796,6 +939,93 @@ pub fn global_gemm_worker_pool() -> &'static GemmWorkerPool {
                 .map_or(default_workers, WorkerThreadCount::as_usize);
         GemmWorkerPool::new(resolved.saturating_sub(1).max(1))
     })
+}
+
+thread_local! {
+    /// Active `(spmd_shard_index, num_active_spmd_devices)` bound on the current thread during
+    /// multi-chip SPMD dispatch (`None` during single-device execution).
+    static CURRENT_SPMD_SUBTEAM: std::cell::Cell<Option<(usize, usize)>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// RAII scope guard binding the calling thread to disjoint NUMA worker sub-team `shard_idx`
+/// during multi-chip SPMD execution (`SpmdWorkerSubteamScope`).
+#[derive(Debug)]
+pub struct SpmdWorkerSubteamScope {
+    /// Previous sub-team binding restored on `Drop`.
+    prev: Option<(usize, usize)>,
+}
+
+impl SpmdWorkerSubteamScope {
+    /// Enters an SPMD worker sub-team scope for `(shard_idx, num_spmd_devices)`, partitioning
+    /// intra-chip GEMM worker threads into disjoint CCX/NUMA sub-teams so 4 SPMD chips never
+    /// contend on [`GemmWorkerPool`]'s dispatch lock or oversubscribe host cores.
+    ///
+    /// # Arguments
+    ///
+    /// * `shard_idx` - Zero-based SPMD device shard ordinal (`0..num_spmd_devices`).
+    /// * `num_spmd_devices` - Total concurrently active SPMD device shards (`>= 1`).
+    #[must_use]
+    pub fn enter(shard_idx: usize, num_spmd_devices: usize) -> Self {
+        let next = if num_spmd_devices > 1 {
+            Some((shard_idx, num_spmd_devices))
+        } else {
+            None
+        };
+        let prev = CURRENT_SPMD_SUBTEAM.with(|cell| cell.replace(next));
+        Self { prev }
+    }
+}
+
+impl Drop for SpmdWorkerSubteamScope {
+    fn drop(&mut self) {
+        CURRENT_SPMD_SUBTEAM.with(|cell| cell.set(self.prev));
+    }
+}
+
+/// Returns the disjoint 4-way SPMD sub-team [`GemmWorkerPool`] for `shard_idx`
+/// (`workers_per_chip = total_physical_workers / 4`).
+///
+/// # Arguments
+///
+/// * `shard_idx` - Zero-based SPMD device shard ordinal.
+#[must_use]
+pub fn spmd_subteam_gemm_worker_pool(shard_idx: usize) -> &'static GemmWorkerPool {
+    static SUBTEAMS: OnceLock<[GemmWorkerPool; 4]> = OnceLock::new();
+    let pools = SUBTEAMS.get_or_init(|| {
+        let total_threads = global_gemm_worker_pool().worker_count().saturating_add(1);
+        let bg_per_chip = (total_threads / 4).saturating_sub(1).max(1);
+        std::array::from_fn(|_| GemmWorkerPool::new(bg_per_chip))
+    });
+    match shard_idx & 3 {
+        0 => &pools[0],
+        1 => &pools[1],
+        2 => &pools[2],
+        _ => &pools[3],
+    }
+}
+
+/// Returns the active [`GemmWorkerPool`] for the calling thread: a disjoint sub-team pool when
+/// inside a multi-device [`SpmdWorkerSubteamScope`], or [`global_gemm_worker_pool`] otherwise.
+#[must_use]
+pub fn active_gemm_worker_pool() -> &'static GemmWorkerPool {
+    CURRENT_SPMD_SUBTEAM
+        .with(std::cell::Cell::get)
+        .map_or_else(global_gemm_worker_pool, |(idx, _)| {
+            spmd_subteam_gemm_worker_pool(idx)
+        })
+}
+
+/// Returns the effective parallel GEMM MAC threshold, raising the threshold inside a multi-device
+/// [`SpmdWorkerSubteamScope`] to avoid nested `Condvar` barrier contention on small per-shard matrices.
+#[must_use]
+#[inline]
+fn effective_gemm_parallel_threshold() -> usize {
+    if CURRENT_SPMD_SUBTEAM.with(std::cell::Cell::get).is_some() {
+        SPMD_SUBTEAM_GEMM_PARALLEL_THRESHOLD
+    } else {
+        GEMM_PARALLEL_THRESHOLD
+    }
 }
 
 /// Rounds an IEEE-754 `f32` scalar to `bf16` (round-to-nearest-even) and widens back to `f32`.
@@ -1393,6 +1623,24 @@ fn multiply_all_pc_panels_into_c(
                 let b_panel_len = kc_len * nr;
                 let a_off = pc_blk * a_block_stride + ip * a_panel_len;
                 let b_off = pc_blk * b_block_stride + jp * b_panel_len;
+                if pc_blk + 1 < num_pc {
+                    pack_a_all
+                        .get(a_off + a_block_stride)
+                        .into_iter()
+                        .for_each(|next_a| {
+                            super::simd_microkernels::prefetch_read_l1(
+                                std::ptr::from_ref(next_a).cast::<u8>(),
+                            );
+                        });
+                    packed_b_strip
+                        .get(b_off + b_block_stride)
+                        .into_iter()
+                        .for_each(|next_b| {
+                            super::simd_microkernels::prefetch_read_l1(
+                                std::ptr::from_ref(next_b).cast::<u8>(),
+                            );
+                        });
+                }
                 let lhs_micro = pack_a_all.get(a_off..a_off + a_panel_len).unwrap_or(&[]);
                 let rhs_micro = packed_b_strip
                     .get(b_off..b_off + b_panel_len)
@@ -1413,120 +1661,13 @@ fn multiply_all_pc_panels_into_c(
             }
             for (r, tile_row) in acc_tile.chunks_exact(nr).take(rows_valid).enumerate() {
                 let c_row_off = (local_row_base + ir + r) * n_total + (jc_offset + jr);
-                for (dst_elem, &src_elem) in out_slice
-                    .iter_mut()
-                    .skip(c_row_off)
-                    .take(cols_valid)
-                    .zip(tile_row.iter())
-                {
-                    *dst_elem = src_elem;
-                }
+                out_slice
+                    .get_mut(c_row_off..c_row_off + cols_valid)
+                    .zip(tile_row.get(..cols_valid))
+                    .into_iter()
+                    .for_each(|(dst_row, src_row)| dst_row.copy_from_slice(src_row));
             }
         }
-    }
-}
-
-/// Multiplies a single-batch `[row_count, k]` `f32` `A` shard against a shared L3-resident
-/// pre-packed `B` column strip (`[num_pc_blocks, n_panels, kc * nr]`).
-///
-/// # Arguments
-///
-/// * `lhs` - Full `[m, k]` row-major left-hand `f32` matrix.
-/// * `packed_b_strip` - Pre-packed shared `B` column strip across all `pc` blocks.
-/// * `k` - Contraction dimension `K`.
-/// * `n` - Output column dimension `N`.
-/// * `jc_offset` - Starting output column of this `B` strip.
-/// * `nc_strip_len` - Column width of this `B` strip.
-/// * `start_row` - Global starting row index in `lhs` for this worker shard.
-/// * `isa` - Active [`SimdIsaLevel`] micro-kernel variant.
-/// * `out_slice` - Mutable `[row_count, n]` output slice owned by this worker shard.
-#[allow(clippy::too_many_arguments)]
-fn compute_rows_against_shared_packed_b_f32(
-    lhs: &[f32],
-    packed_b_strip: &[f32],
-    k: usize,
-    n: usize,
-    jc_offset: usize,
-    nc_strip_len: usize,
-    start_row: usize,
-    isa: SimdIsaLevel,
-    out_slice: &mut [f32],
-) {
-    let (mr, nr) = isa.microkernel_tile_mr_nr();
-    let mc_step = (GEMM_MC / mr).max(1) * mr;
-    let row_count = out_slice.len() / n.max(1);
-    let n_panels = nc_strip_len.div_ceil(nr);
-    let b_block_stride = n_panels * GEMM_KC * nr;
-    let num_pc = k.div_ceil(GEMM_KC);
-
-    if in_l2_window(num_pc) {
-        let max_m_panels = mc_step.div_ceil(mr);
-        let a_max_stride = max_m_panels * GEMM_KC * mr;
-        let mut pack_a_all = vec![0.0_f32; num_pc * a_max_stride];
-        let mut pack_a_tmp = Vec::with_capacity(a_max_stride);
-        let mut ic = 0_usize;
-        while ic < row_count {
-            let mc_len = (row_count - ic).min(mc_step);
-            let m_panels = mc_len.div_ceil(mr);
-            let a_block_stride = m_panels * GEMM_KC * mr;
-            for pc_blk in 0..num_pc {
-                let pc = pc_blk * GEMM_KC;
-                let kc_len = (k - pc).min(GEMM_KC);
-                let lhs_origin = (start_row + ic) * k + pc;
-                let lhs_view = lhs.get(lhs_origin..).unwrap_or(&[]);
-                pack_panel_a(lhs_view, k, 1, mc_len, kc_len, mr, &mut pack_a_tmp);
-                let dst_off = pc_blk * a_block_stride;
-                for (d, &s) in pack_a_all.iter_mut().skip(dst_off).zip(pack_a_tmp.iter()) {
-                    *d = s;
-                }
-            }
-            multiply_all_pc_panels_into_c(
-                &pack_a_all,
-                packed_b_strip,
-                mc_len,
-                k,
-                nc_strip_len,
-                n,
-                ic,
-                jc_offset,
-                isa,
-                out_slice,
-            );
-            ic += mc_len;
-        }
-        return;
-    }
-
-    let mut pack_a = Vec::with_capacity(mc_step * GEMM_KC);
-    let mut ic = 0_usize;
-    while ic < row_count {
-        let mc_len = (row_count - ic).min(mc_step);
-        let mut pc = 0_usize;
-        let mut pc_blk = 0_usize;
-        while pc < k {
-            let kc_len = (k - pc).min(GEMM_KC);
-            let lhs_origin = (start_row + ic) * k + pc;
-            let lhs_view = lhs.get(lhs_origin..).unwrap_or(&[]);
-            pack_panel_a(lhs_view, k, 1, mc_len, kc_len, mr, &mut pack_a);
-            let b_off = pc_blk * b_block_stride;
-            let b_len = n_panels * kc_len * nr;
-            let b_panel = packed_b_strip.get(b_off..b_off + b_len).unwrap_or(&[]);
-            multiply_packed_panels_into_c(
-                &pack_a,
-                b_panel,
-                mc_len,
-                kc_len,
-                nc_strip_len,
-                n,
-                ic,
-                jc_offset,
-                isa,
-                out_slice,
-            );
-            pc += kc_len;
-            pc_blk += 1;
-        }
-        ic += mc_len;
     }
 }
 
@@ -1609,9 +1750,10 @@ fn compute_byte_rows_against_shared_packed_b_f32(
                     &mut pack_a_tmp,
                 );
                 let dst_off = pc_blk * a_block_stride;
-                for (d, &s) in pack_a_all.iter_mut().skip(dst_off).zip(pack_a_tmp.iter()) {
-                    *d = s;
-                }
+                pack_a_all
+                    .get_mut(dst_off..dst_off + pack_a_tmp.len())
+                    .into_iter()
+                    .for_each(|dst_sub| dst_sub.copy_from_slice(&pack_a_tmp));
             }
             multiply_all_pc_panels_into_c(
                 &pack_a_all,
@@ -1750,6 +1892,80 @@ fn compute_packed_gemm_rows_f32(
     }
 }
 
+/// Looks up or populates an immutable [`PackedPanelCache`] entry for a single `(jc, pc)` `B` block.
+///
+/// # Arguments
+///
+/// * `slab_token` - Monotonic immutable HBM slab token for `rhs_bytes`.
+/// * `in_elem_type` - Source element data type (`F32`, `Bf16`, `F16`, `F8*`, `S8`, etc.).
+/// * `rhs_bytes` - Raw right-hand HBM byte buffer.
+/// * `rhs_base` - Starting element offset of the `(jc, pc)` panel inside `rhs_bytes`.
+/// * `rhs_row_stride` - Element stride between `K` rows in `rhs_bytes`.
+/// * `rhs_col_stride` - Element stride between `N` columns in `rhs_bytes`.
+/// * `k` - Total shared contraction dimension (`K`).
+/// * `n` - Total output columns per batch matrix (`N`).
+/// * `jc` - Column block offset along `N`.
+/// * `pc` - Depth block offset along `K`.
+/// * `kc_len` - Active panel depth (`<= GEMM_KC`).
+/// * `nc_len` - Active panel column count (`<= nc_step`).
+/// * `nc_step` - Maximum column block capacity.
+/// * `nr` - Register micro-tile column width.
+/// * `round_f32_to_bf16` - Whether `F32` inputs round to `BF16` RNE during packing.
+/// * `isa` - Selected [`SimdIsaLevel`] micro-kernel variant.
+#[allow(clippy::too_many_arguments)]
+fn lookup_or_cache_strided_b_panel(
+    slab_token: u64,
+    in_elem_type: ElementType,
+    rhs_bytes: &[u8],
+    rhs_base: usize,
+    rhs_row_stride: usize,
+    rhs_col_stride: usize,
+    k: usize,
+    n: usize,
+    jc: usize,
+    pc: usize,
+    kc_len: usize,
+    nc_len: usize,
+    nc_step: usize,
+    nr: usize,
+    round_f32_to_bf16: bool,
+    isa: SimdIsaLevel,
+) -> Arc<Vec<f32>> {
+    let cache_key = PackedPanelCacheKey {
+        immutable_token: slab_token,
+        k,
+        n,
+        jc_offset: jc.wrapping_add(pc << 32),
+        nc_len,
+        rhs_row_stride,
+        rhs_col_stride,
+        in_elem_type_raw: in_elem_type.as_raw(),
+        round_f32_to_bf16,
+        isa_raw: isa.as_raw(),
+    };
+    let hit = global_packed_panel_cache().lock().get(&cache_key);
+    hit.unwrap_or_else(|| {
+        let mut fresh_panel = Vec::with_capacity(GEMM_KC * nc_step);
+        pack_panel_b_bytes_with_rounding(
+            in_elem_type,
+            rhs_bytes,
+            rhs_base,
+            rhs_row_stride,
+            rhs_col_stride,
+            kc_len,
+            nc_len,
+            nr,
+            round_f32_to_bf16,
+            &mut fresh_panel,
+        );
+        let arc = Arc::new(fresh_panel);
+        global_packed_panel_cache()
+            .lock()
+            .insert(cache_key, Arc::clone(&arc));
+        arc
+    })
+}
+
 /// GotoBLAS/BLIS 5-loop packed SIMD GEMM driver streaming directly from raw `&[u8]` HBM slices.
 ///
 /// # Arguments
@@ -1804,6 +2020,9 @@ fn compute_strided_bytes_gemm_rows_f32(
         let batch_rows = (m - m_in_batch).min(row_count - local_row);
         let lhs_b_base = b_idx * lhs_batch_stride;
         let rhs_b_base = b_idx * rhs_batch_stride;
+        let slab_token = (b_idx == 0)
+            .then(|| super::core_engine::lookup_immutable_hbm_slab_token(rhs_bytes))
+            .flatten();
 
         let mut jc = 0_usize;
         while jc < n {
@@ -1812,17 +2031,43 @@ fn compute_strided_bytes_gemm_rows_f32(
             while pc < k {
                 let kc_len = (k - pc).min(GEMM_KC);
                 let rhs_base = rhs_b_base + pc * rhs_row_stride + jc * rhs_col_stride;
-                pack_panel_b_bytes_with_rounding(
-                    in_elem_type,
-                    rhs_bytes,
-                    rhs_base,
-                    rhs_row_stride,
-                    rhs_col_stride,
-                    kc_len,
-                    nc_len,
-                    nr,
-                    round_f32_to_bf16,
-                    &mut pack_b,
+                let cached_panel = slab_token.map(|tok| {
+                    lookup_or_cache_strided_b_panel(
+                        tok,
+                        in_elem_type,
+                        rhs_bytes,
+                        rhs_base,
+                        rhs_row_stride,
+                        rhs_col_stride,
+                        k,
+                        n,
+                        jc,
+                        pc,
+                        kc_len,
+                        nc_len,
+                        nc_step,
+                        nr,
+                        round_f32_to_bf16,
+                        isa,
+                    )
+                });
+                let active_pack_b: &[f32] = cached_panel.as_ref().map_or_else(
+                    || {
+                        pack_panel_b_bytes_with_rounding(
+                            in_elem_type,
+                            rhs_bytes,
+                            rhs_base,
+                            rhs_row_stride,
+                            rhs_col_stride,
+                            kc_len,
+                            nc_len,
+                            nr,
+                            round_f32_to_bf16,
+                            &mut pack_b,
+                        );
+                        pack_b.as_slice()
+                    },
+                    |arc| arc.as_slice(),
                 );
 
                 let mut ic = 0_usize;
@@ -1844,7 +2089,7 @@ fn compute_strided_bytes_gemm_rows_f32(
                     );
                     multiply_packed_panels_into_c(
                         &pack_a,
-                        &pack_b,
+                        active_pack_b,
                         mc_len,
                         kc_len,
                         nc_len,
@@ -2130,9 +2375,9 @@ pub fn batched_tiled_gemm_f32_with_isa(
 
     let total_rows = batch.saturating_mul(m);
     let total_work = out_len.saturating_mul(k);
-    let pool = global_gemm_worker_pool();
-    if total_work >= GEMM_PARALLEL_THRESHOLD && total_rows >= 2 {
-        let (mr, nr) = isa.microkernel_tile_mr_nr();
+    let pool = active_gemm_worker_pool();
+    if total_work >= effective_gemm_parallel_threshold() && total_rows >= 2 {
+        let (mr, _nr) = isa.microkernel_tile_mr_nr();
         let max_shards = (total_work / 2_097_152)
             .clamp(2, pool.worker_count() + 1)
             .min(total_rows);
@@ -2140,67 +2385,20 @@ pub fn batched_tiled_gemm_f32_with_isa(
         let rows_per_shard = (raw_rps.div_ceil(mr) * mr).min(total_rows).max(1);
         let active_shards = total_rows.div_ceil(rows_per_shard);
 
-        if batch == 1 && active_shards >= 3 {
-            let target_strip = if k.saturating_mul(n) <= 2_097_152 {
-                n.max(GEMM_SHARED_B_NC_STRIP)
-            } else {
-                GEMM_SHARED_B_NC_STRIP
-            };
-            let nc_strip_step = target_strip.div_ceil(nr).max(1) * nr;
-            let num_pc = k.div_ceil(GEMM_KC);
-            let max_panels = nc_strip_step.div_ceil(nr);
-            let mut shared_b = vec![0.0_f32; num_pc * max_panels * GEMM_KC * nr];
-            let mut scratch_b = Vec::with_capacity(max_panels * GEMM_KC * nr);
-
-            let mut jc = 0_usize;
-            while jc < n {
-                let nc_len = (n - jc).min(nc_strip_step);
-                let n_panels = nc_len.div_ceil(nr);
-                let b_block_stride = n_panels * GEMM_KC * nr;
-                let mut pc = 0_usize;
-                let mut pc_blk = 0_usize;
-                while pc < k {
-                    let kc_len = (k - pc).min(GEMM_KC);
-                    let rhs_view = rhs_buf.get(pc * n + jc..).unwrap_or(&[]);
-                    pack_panel_b(rhs_view, n, 1, kc_len, nc_len, nr, &mut scratch_b);
-                    let dst_off = pc_blk * b_block_stride;
-                    shared_b
-                        .get_mut(dst_off..dst_off + scratch_b.len())
-                        .into_iter()
-                        .for_each(|sub| sub.copy_from_slice(&scratch_b));
-                    pc += kc_len;
-                    pc_blk += 1;
-                }
-                let desc = GemmWorkDescriptor {
-                    kind: GemmWorkKind::SharedPackedBF32,
-                    in_elem_type_raw: ElementType::F32.as_raw(),
-                    isa,
-                    round_f32_to_bf16: false,
-                    lhs_addr: lhs_buf.as_ptr() as usize,
-                    lhs_len: lhs_buf.len(),
-                    rhs_addr: shared_b.as_ptr() as usize,
-                    rhs_len: num_pc * b_block_stride,
-                    out_addr: out.as_mut_ptr() as usize,
-                    m,
-                    k,
-                    n,
-                    jc_offset: jc,
-                    nc_strip_len: nc_len,
-                    lhs_batch_stride: m * k,
-                    lhs_row_stride: k,
-                    lhs_col_stride: 1,
-                    rhs_batch_stride: k * n,
-                    rhs_row_stride: n,
-                    rhs_col_stride: 1,
-                    total_rows,
-                    rows_per_shard,
-                    shard_count: active_shards,
-                    callback_fn: None,
-                };
-                pool.dispatch_descriptor(desc);
-                jc += nc_len;
-            }
-            return out;
+        if batch == 1 && active_shards >= 2 {
+            return batched_strided_gemm_bytes_with_precision(
+                ElementType::F32,
+                bytemuck::cast_slice(&lhs_buf),
+                bytemuck::cast_slice(&rhs_buf),
+                1,
+                m,
+                k,
+                n,
+                [m.saturating_mul(k), k, 1],
+                [k.saturating_mul(n), n, 1],
+                PrecisionMode::HighestF32,
+                Some(isa),
+            );
         }
 
         let desc = GemmWorkDescriptor {
@@ -2270,7 +2468,7 @@ pub fn batched_tiled_gemm_f32_with_precision(
     let total_work = batch.saturating_mul(m).saturating_mul(n).saturating_mul(k);
     match precision_mode {
         PrecisionMode::HighestF32 => {
-            if total_work >= GEMM_PARALLEL_THRESHOLD
+            if total_work >= effective_gemm_parallel_threshold()
                 && lhs.len() >= lhs_needed
                 && rhs.len() >= rhs_needed
             {
@@ -2414,7 +2612,7 @@ pub fn batched_strided_gemm_bytes_with_isa(
 /// * `precision_mode` - Contraction [`PrecisionMode`] (`DefaultBf16` rounds `F32` inputs in-stream).
 /// * `isa_override` - Optional [`SimdIsaLevel`] override.
 #[must_use]
-#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+#[allow(clippy::too_many_arguments)]
 pub fn batched_strided_gemm_bytes_with_precision(
     in_elem_type: ElementType,
     lhs_bytes: &[u8],
@@ -2428,21 +2626,71 @@ pub fn batched_strided_gemm_bytes_with_precision(
     precision_mode: PrecisionMode,
     isa_override: Option<SimdIsaLevel>,
 ) -> Vec<f32> {
+    let out_len = batch.saturating_mul(m).saturating_mul(n);
+    let mut out = vec![0.0_f32; out_len];
+    batched_strided_gemm_bytes_into_f32(
+        in_elem_type,
+        lhs_bytes,
+        rhs_bytes,
+        batch,
+        m,
+        k,
+        n,
+        lhs_strides,
+        rhs_strides,
+        precision_mode,
+        isa_override,
+        &mut out,
+    );
+    out
+}
+
+/// Computes batched strided byte-streamed GEMM directly into a pre-allocated `out` `[batch * m * n]`
+/// `f32` destination buffer, eliminating intermediate `Vec<f32>` -> `Vec<u8>` output copies.
+///
+/// # Arguments
+///
+/// * `in_elem_type` - Operand [`ElementType`].
+/// * `lhs_bytes` - Raw little-endian LHS operand bytes.
+/// * `rhs_bytes` - Raw little-endian RHS operand bytes.
+/// * `batch` - Batch dimension extent (`B`).
+/// * `m` - LHS row extent (`M`).
+/// * `k` - Shared contraction extent (`K`).
+/// * `n` - RHS column extent (`N`).
+/// * `lhs_strides` - Element strides `[batch_stride, row_stride, col_stride]` for `lhs_bytes`.
+/// * `rhs_strides` - Element strides `[batch_stride, row_stride, col_stride]` for `rhs_bytes`.
+/// * `precision_mode` - Requested XLA-TPU [`PrecisionMode`].
+/// * `isa_override` - Optional [`SimdIsaLevel`] override.
+/// * `out` - Pre-zeroed output `f32` slice of length `batch * m * n`.
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+pub fn batched_strided_gemm_bytes_into_f32(
+    in_elem_type: ElementType,
+    lhs_bytes: &[u8],
+    rhs_bytes: &[u8],
+    batch: usize,
+    m: usize,
+    k: usize,
+    n: usize,
+    lhs_strides: [usize; 3],
+    rhs_strides: [usize; 3],
+    precision_mode: PrecisionMode,
+    isa_override: Option<SimdIsaLevel>,
+    out: &mut [f32],
+) {
     let [lbs, lrs, lcs] = lhs_strides;
     let [rbs, rrs, rcs] = rhs_strides;
     let round_f32_to_bf16 =
         in_elem_type == ElementType::F32 && precision_mode == PrecisionMode::DefaultBf16 && k > 1;
     let isa = SimdIsaLevel::detect_with_override(isa_override);
     let out_len = batch.saturating_mul(m).saturating_mul(n);
-    let mut out = vec![0.0_f32; out_len];
-    if out_len == 0 || k == 0 {
-        return out;
+    if out_len == 0 || k == 0 || out.len() < out_len {
+        return;
     }
 
     let total_rows = batch.saturating_mul(m);
     let total_work = out_len.saturating_mul(k);
-    let pool = global_gemm_worker_pool();
-    if total_work >= GEMM_PARALLEL_THRESHOLD && total_rows >= 2 {
+    let pool = active_gemm_worker_pool();
+    if total_work >= effective_gemm_parallel_threshold() && total_rows >= 2 {
         let (mr, nr) = isa.microkernel_tile_mr_nr();
         let max_shards = (total_work / 2_097_152)
             .clamp(2, pool.worker_count() + 1)
@@ -2451,7 +2699,7 @@ pub fn batched_strided_gemm_bytes_with_precision(
         let rows_per_shard = (raw_rps.div_ceil(mr) * mr).min(total_rows).max(1);
         let active_shards = total_rows.div_ceil(rows_per_shard);
 
-        if batch == 1 && active_shards >= 3 {
+        if batch == 1 && active_shards >= 2 {
             let target_strip = if k.saturating_mul(n) <= 2_097_152 {
                 n.max(GEMM_SHARED_B_NC_STRIP)
             } else {
@@ -2460,7 +2708,17 @@ pub fn batched_strided_gemm_bytes_with_precision(
             let nc_strip_step = target_strip.div_ceil(nr).max(1) * nr;
             let num_pc = k.div_ceil(GEMM_KC);
             let max_panels = nc_strip_step.div_ceil(nr);
-            let mut shared_b = vec![0.0_f32; num_pc * max_panels * GEMM_KC * nr];
+            let max_strip_elems = num_pc * max_panels * GEMM_KC * nr;
+            let slab_token = if max_strip_elems <= MAX_CACHED_PACKED_STRIP_F32_LEN {
+                super::core_engine::lookup_immutable_hbm_slab_token(rhs_bytes)
+            } else {
+                None
+            };
+            let mut shared_b = if slab_token.is_none() {
+                vec![0.0_f32; max_strip_elems]
+            } else {
+                Vec::new()
+            };
             let pc_shards = num_pc.min(pool.worker_count() + 1).max(1);
             let pc_per_shard = num_pc.div_ceil(pc_shards).max(1);
             let active_pc_shards = num_pc.div_ceil(pc_per_shard);
@@ -2470,33 +2728,91 @@ pub fn batched_strided_gemm_bytes_with_precision(
                 let nc_len = (n - jc).min(nc_strip_step);
                 let n_panels = nc_len.div_ceil(nr);
                 let b_block_stride = n_panels * GEMM_KC * nr;
-                let pack_b_desc = GemmWorkDescriptor {
-                    kind: GemmWorkKind::PackBStripBytes,
-                    in_elem_type_raw: in_elem_type.as_raw(),
-                    isa,
-                    round_f32_to_bf16,
-                    lhs_addr: 0,
-                    lhs_len: 0,
-                    rhs_addr: rhs_bytes.as_ptr() as usize,
-                    rhs_len: rhs_bytes.len(),
-                    out_addr: shared_b.as_mut_ptr() as usize,
-                    m: num_pc,
-                    k,
-                    n,
-                    jc_offset: jc,
-                    nc_strip_len: nc_len,
-                    lhs_batch_stride: lbs,
-                    lhs_row_stride: lrs,
-                    lhs_col_stride: lcs,
-                    rhs_batch_stride: rbs,
-                    rhs_row_stride: rrs,
-                    rhs_col_stride: rcs,
-                    total_rows: num_pc,
-                    rows_per_shard: pc_per_shard,
-                    shard_count: active_pc_shards,
-                    callback_fn: None,
-                };
-                pool.dispatch_descriptor(pack_b_desc);
+                let strip_len = num_pc * b_block_stride;
+                let cached_arc: Option<Arc<Vec<f32>>> = slab_token.map(|tok| {
+                    let cache_key = PackedPanelCacheKey {
+                        immutable_token: tok,
+                        k,
+                        n,
+                        jc_offset: jc,
+                        nc_len,
+                        rhs_row_stride: rrs,
+                        rhs_col_stride: rcs,
+                        in_elem_type_raw: in_elem_type.as_raw(),
+                        round_f32_to_bf16,
+                        isa_raw: isa.as_raw(),
+                    };
+                    let hit = global_packed_panel_cache().lock().get(&cache_key);
+                    hit.unwrap_or_else(|| {
+                        let mut packed_vec = vec![0.0_f32; strip_len];
+                        let pack_b_desc = GemmWorkDescriptor {
+                            kind: GemmWorkKind::PackBStripBytes,
+                            in_elem_type_raw: in_elem_type.as_raw(),
+                            isa,
+                            round_f32_to_bf16,
+                            lhs_addr: 0,
+                            lhs_len: 0,
+                            rhs_addr: rhs_bytes.as_ptr() as usize,
+                            rhs_len: rhs_bytes.len(),
+                            out_addr: packed_vec.as_mut_ptr() as usize,
+                            m: num_pc,
+                            k,
+                            n,
+                            jc_offset: jc,
+                            nc_strip_len: nc_len,
+                            lhs_batch_stride: lbs,
+                            lhs_row_stride: lrs,
+                            lhs_col_stride: lcs,
+                            rhs_batch_stride: rbs,
+                            rhs_row_stride: rrs,
+                            rhs_col_stride: rcs,
+                            total_rows: num_pc,
+                            rows_per_shard: pc_per_shard,
+                            shard_count: active_pc_shards,
+                            callback_fn: None,
+                        };
+                        pool.dispatch_descriptor(pack_b_desc);
+                        let arc = Arc::new(packed_vec);
+                        global_packed_panel_cache()
+                            .lock()
+                            .insert(cache_key, Arc::clone(&arc));
+                        arc
+                    })
+                });
+
+                let rhs_strip_ptr = cached_arc.as_ref().map_or_else(
+                    || {
+                        let pack_b_desc = GemmWorkDescriptor {
+                            kind: GemmWorkKind::PackBStripBytes,
+                            in_elem_type_raw: in_elem_type.as_raw(),
+                            isa,
+                            round_f32_to_bf16,
+                            lhs_addr: 0,
+                            lhs_len: 0,
+                            rhs_addr: rhs_bytes.as_ptr() as usize,
+                            rhs_len: rhs_bytes.len(),
+                            out_addr: shared_b.as_mut_ptr() as usize,
+                            m: num_pc,
+                            k,
+                            n,
+                            jc_offset: jc,
+                            nc_strip_len: nc_len,
+                            lhs_batch_stride: lbs,
+                            lhs_row_stride: lrs,
+                            lhs_col_stride: lcs,
+                            rhs_batch_stride: rbs,
+                            rhs_row_stride: rrs,
+                            rhs_col_stride: rcs,
+                            total_rows: num_pc,
+                            rows_per_shard: pc_per_shard,
+                            shard_count: active_pc_shards,
+                            callback_fn: None,
+                        };
+                        pool.dispatch_descriptor(pack_b_desc);
+                        shared_b.as_ptr() as usize
+                    },
+                    |arc| arc.as_ptr() as usize,
+                );
 
                 let mul_desc = GemmWorkDescriptor {
                     kind: GemmWorkKind::SharedPackedBBytes,
@@ -2505,8 +2821,8 @@ pub fn batched_strided_gemm_bytes_with_precision(
                     round_f32_to_bf16,
                     lhs_addr: lhs_bytes.as_ptr() as usize,
                     lhs_len: lhs_bytes.len(),
-                    rhs_addr: shared_b.as_ptr() as usize,
-                    rhs_len: num_pc * b_block_stride,
+                    rhs_addr: rhs_strip_ptr,
+                    rhs_len: strip_len,
                     out_addr: out.as_mut_ptr() as usize,
                     m,
                     k,
@@ -2527,7 +2843,7 @@ pub fn batched_strided_gemm_bytes_with_precision(
                 pool.dispatch_descriptor(mul_desc);
                 jc += nc_len;
             }
-            return out;
+            return;
         }
 
         let desc = GemmWorkDescriptor {
@@ -2574,10 +2890,9 @@ pub fn batched_strided_gemm_bytes_with_precision(
             0,
             isa,
             round_f32_to_bf16,
-            &mut out,
+            out,
         );
     }
-    out
 }
 
 /// Computes batched `f64` matrix multiplication `C[b, m, n] = sum_k A[b, m, k] * B[b, k, n]`.
@@ -2635,8 +2950,8 @@ pub fn batched_tiled_gemm_f64(
 
     let total_rows = batch.saturating_mul(m);
     let total_work = out_len.saturating_mul(k);
-    let pool = global_gemm_worker_pool();
-    if total_work >= GEMM_PARALLEL_THRESHOLD && total_rows >= 2 {
+    let pool = active_gemm_worker_pool();
+    if total_work >= effective_gemm_parallel_threshold() && total_rows >= 2 {
         let max_shards = (total_work / 2_097_152)
             .clamp(2, pool.worker_count() + 1)
             .min(total_rows);
@@ -2958,6 +3273,29 @@ pub fn eval_dot_general_bytes_fast(
                 .first()
                 .and_then(|&ax| rhs_st.get(ax).copied())
                 .unwrap_or(0);
+            let out_len = batch.saturating_mul(m).saturating_mul(n);
+            if out_elem_type == ElementType::F32 {
+                let mut out_bytes = super::core_engine::take_large_hbm_slab_for_overwrite(
+                    out_len.saturating_mul(4),
+                );
+                if let Ok(out_f32) = bytemuck::try_cast_slice_mut::<u8, f32>(&mut out_bytes) {
+                    batched_strided_gemm_bytes_into_f32(
+                        in_elem_type,
+                        b0,
+                        b1,
+                        batch,
+                        m,
+                        k,
+                        n,
+                        [lhs_batch_st, lhs_row_st, lhs_col_st],
+                        [rhs_batch_st, rhs_row_st, rhs_col_st],
+                        eff_mode,
+                        None,
+                        out_f32,
+                    );
+                    return Some(out_bytes);
+                }
+            }
             let c_vals = batched_strided_gemm_bytes_with_precision(
                 in_elem_type,
                 b0,
@@ -4732,5 +5070,213 @@ mod tests {
         }
         let large_bf16_packed = pack_f32_to_bytes(ElementType::Bf16, &large_vals);
         assert_eq!(large_bf16_packed.len(), 131_072);
+
+        // Exercise `CacheBlockingParams` across L2/L3 cache hierarchies and `PackedPanelCache` LRU + HBM slab hit/miss
+        let blk_zen4 = CacheBlockingParams::for_isa_and_caches(
+            SimdIsaLevel::X86Avx512Bf16,
+            1_048_576,
+            33_554_432,
+        );
+        let blk_zen3 =
+            CacheBlockingParams::for_isa_and_caches(SimdIsaLevel::X86Avx2Fma, 524_288, 16_777_216);
+        let blk_arm =
+            CacheBlockingParams::for_isa_and_caches(SimdIsaLevel::Aarch64Neon, 131_072, 16_777_216);
+        assert!(blk_zen4.mc >= blk_zen3.mc && blk_zen3.mc >= blk_arm.mc);
+        assert_eq!(blk_zen4.kc, GEMM_KC);
+        assert!(blk_zen4.nc >= blk_zen3.nc);
+
+        let mut pcache = PackedPanelCache::new(1);
+        let k1 = PackedPanelCacheKey {
+            immutable_token: 1,
+            k: 128,
+            n: 128,
+            jc_offset: 0,
+            nc_len: 128,
+            rhs_row_stride: 128,
+            rhs_col_stride: 1,
+            in_elem_type_raw: ElementType::F32.as_raw(),
+            round_f32_to_bf16: false,
+            isa_raw: SimdIsaLevel::ScalarPortable.as_raw(),
+        };
+        let k2 = PackedPanelCacheKey {
+            immutable_token: 2,
+            ..k1
+        };
+        assert!(pcache.get(&k1).is_none());
+        pcache.insert(k1, Arc::new(vec![1.0_f32; 16]));
+        pcache.insert(k1, Arc::new(vec![2.0_f32; 16]));
+        assert!(pcache.get(&k1).is_some());
+        pcache.insert(k2, Arc::new(vec![3.0_f32; 16]));
+        assert!(pcache.get(&k1).is_none());
+        assert_eq!(pcache.stats().0, 1);
+        pcache.clear();
+        assert_eq!(pcache.stats(), (0, 0, 0));
+
+        // Exercise HBM slab token `PackedPanelCache` miss -> hit across consecutive warm GEMMs
+        global_packed_panel_cache().lock().clear();
+        let mut hbm = crate::hal::SparseHbmStore::new();
+        let m_dim = 128_usize;
+        let k_dim = 128_usize;
+        let n_dim = 128_usize;
+        let a_f32 = vec![0.5_f32; m_dim * k_dim];
+        let b_f32 = vec![0.25_f32; k_dim * n_dim];
+        hbm.write_owned_bytes(0x2000_0000, bytemuck::cast_slice(&b_f32).to_vec());
+        if let Some(b_slice) = hbm.contiguous_slice(0x2000_0000, k_dim * n_dim * 4) {
+            let out_miss = batched_strided_gemm_bytes_with_precision(
+                ElementType::F32,
+                bytemuck::cast_slice(&a_f32),
+                b_slice,
+                1,
+                m_dim,
+                k_dim,
+                n_dim,
+                [m_dim * k_dim, k_dim, 1],
+                [k_dim * n_dim, n_dim, 1],
+                PrecisionMode::HighestF32,
+                Some(SimdIsaLevel::ScalarPortable),
+            );
+            let out_hit = batched_strided_gemm_bytes_with_precision(
+                ElementType::F32,
+                bytemuck::cast_slice(&a_f32),
+                b_slice,
+                1,
+                m_dim,
+                k_dim,
+                n_dim,
+                [m_dim * k_dim, k_dim, 1],
+                [k_dim * n_dim, n_dim, 1],
+                PrecisionMode::HighestF32,
+                Some(SimdIsaLevel::ScalarPortable),
+            );
+            assert_eq!(out_miss, out_hit);
+            assert!(global_packed_panel_cache().lock().stats().1 >= 1);
+            let out_seq_miss = batched_strided_gemm_bytes_with_precision(
+                ElementType::F32,
+                bytemuck::cast_slice(&a_f32),
+                b_slice,
+                1,
+                4,
+                8,
+                8,
+                [32, 8, 1],
+                [64, 8, 1],
+                PrecisionMode::HighestF32,
+                Some(SimdIsaLevel::ScalarPortable),
+            );
+            let out_seq_hit = batched_strided_gemm_bytes_with_precision(
+                ElementType::F32,
+                bytemuck::cast_slice(&a_f32),
+                b_slice,
+                1,
+                4,
+                8,
+                8,
+                [32, 8, 1],
+                [64, 8, 1],
+                PrecisionMode::HighestF32,
+                Some(SimdIsaLevel::ScalarPortable),
+            );
+            assert_eq!(out_seq_miss, out_seq_hit);
+        }
+
+        // Exercise `SpmdWorkerSubteamScope` across all 4 sub-team slots (`0..4`) + single-device scope (`num_spmd_devices == 1`)
+        for shard_id in 0..4 {
+            let _scope = SpmdWorkerSubteamScope::enter(shard_id, 4);
+            assert!(!std::ptr::eq(
+                active_gemm_worker_pool(),
+                global_gemm_worker_pool()
+            ));
+            let sub_out = batched_tiled_gemm_f32(&a_f32, &b_f32, 1, m_dim, k_dim, n_dim);
+            assert_eq!(sub_out.len(), m_dim * n_dim);
+        }
+        let mut short_out = [0.0_f32; 1];
+        batched_strided_gemm_bytes_into_f32(
+            ElementType::F32,
+            &[0_u8; 16],
+            &[0_u8; 16],
+            1,
+            2,
+            2,
+            2,
+            [4, 2, 1],
+            [4, 2, 1],
+            PrecisionMode::HighestF32,
+            None,
+            &mut short_out,
+        );
+        let empty_dot_attrs = InstructionAttrs {
+            input_shapes: vec![
+                Shape {
+                    element_type: ElementType::F32,
+                    dims: vec![0, 4],
+                    dynamic_dims: vec![false, false],
+                    layout: MemoryLayout::default_tpu_tiled(2),
+                },
+                Shape {
+                    element_type: ElementType::F32,
+                    dims: vec![4, 2],
+                    dynamic_dims: vec![false, false],
+                    layout: MemoryLayout::default_tpu_tiled(2),
+                },
+            ],
+            dot_lhs_contracting_dims: vec![1],
+            dot_rhs_contracting_dims: vec![0],
+            ..InstructionAttrs::default()
+        };
+        assert_eq!(
+            eval_dot_general_bytes_fast(
+                ElementType::F32,
+                ElementType::F32,
+                &[],
+                &[0_u8; 32],
+                &empty_dot_attrs
+            ),
+            Some(Vec::new())
+        );
+        let _single_scope = SpmdWorkerSubteamScope::enter(0, 1);
+        assert!(std::ptr::eq(
+            active_gemm_worker_pool(),
+            global_gemm_worker_pool()
+        ));
+
+        // Cover `batch == 1 && active_shards < 2` (`m = 2` two-row matrix above `GEMM_PARALLEL_THRESHOLD`)
+        // and `max_strip_elems > MAX_CACHED_PACKED_STRIP_F32_LEN` (`k = 16_512, n = 512`)
+        let vec_lhs = vec![1.0_f32; 2 * 2048];
+        let mat_rhs = vec![0.5_f32; 2048 * 2048];
+        let vm_out = batched_tiled_gemm_f32(&vec_lhs, &mat_rhs, 1, 2, 2048, 2048);
+        assert_eq!(vm_out.len(), 2 * 2048);
+        let vm_bytes_out = batched_strided_gemm_bytes_with_precision(
+            ElementType::Pred,
+            &vec![1_u8; 2 * 2048],
+            &vec![1_u8; 2048 * 2048],
+            1,
+            2,
+            2048,
+            2048,
+            [2 * 2048, 2048, 1],
+            [2048 * 2048, 2048, 1],
+            PrecisionMode::HighestF32,
+            Some(SimdIsaLevel::ScalarPortable),
+        );
+        assert_eq!(vm_bytes_out.len(), 2 * 2048);
+
+        let tall_k = 16_512_usize;
+        let strip_n = 512_usize;
+        let tall_lhs = vec![1_u8; 8 * tall_k];
+        let tall_rhs = vec![1_u8; tall_k * strip_n];
+        let tall_out = batched_strided_gemm_bytes_with_precision(
+            ElementType::Pred,
+            &tall_lhs,
+            &tall_rhs,
+            1,
+            8,
+            tall_k,
+            strip_n,
+            [8 * tall_k, tall_k, 1],
+            [tall_k * strip_n, strip_n, 1],
+            PrecisionMode::HighestF32,
+            Some(SimdIsaLevel::ScalarPortable),
+        );
+        assert_eq!(tall_out.len(), 8 * strip_n);
     }
 }

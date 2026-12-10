@@ -416,6 +416,132 @@ pub struct EmbeddingScatterBoundsDetail {
     pub reason: String,
 }
 
+/// Boxed diagnostic payload for [`LibTpuError::PostFlrMicrocodeHandshakeFailed`] keeping
+/// `size_of::<LibTpuError>() <= 96` under `variant_size_differences = "deny"`.
+#[derive(Debug, Clone, PartialEq, Eq, Display)]
+#[display(
+    "Post-FLR microcode handshake failed on device {device_id} ({generation}, flr={flr_state}, hib_fw={hib_fw_status_csr:#018x}, pxc_gate={pxc_clock_gate_csr:#018x}, digest={expected_digest_hex}): {reason}"
+)]
+pub struct PostFlrMicrocodeHandshakeDetail {
+    /// Logical or physical TPU device ordinal.
+    pub device_id: u32,
+    /// Short TPU generation identifier (`"v4"`, `"v5e"`, `"v5p"`, `"v6e"`, `"v7x"`).
+    pub generation: &'static str,
+    /// Observed post-open / VFIO FLR reset classification string.
+    pub flr_state: &'static str,
+    /// Observed BAR0 HIB management-controller firmware status CSR word.
+    pub hib_fw_status_csr: u64,
+    /// Observed BAR0/BAR2 `PXC_CSRS` clock-island gate status CSR word.
+    pub pxc_clock_gate_csr: u64,
+    /// Expected lowercase hexadecimal `Blake3` microcode digest.
+    pub expected_digest_hex: String,
+    /// Human-readable post-FLR microcode handshake failure explanation.
+    pub reason: String,
+}
+
+/// Boxed diagnostic payload for [`LibTpuError::HugepageH2dStagingError`] keeping
+/// `size_of::<LibTpuError>() <= 96` under `variant_size_differences = "deny"`.
+#[derive(Debug, Clone, PartialEq, Eq, Display)]
+#[display(
+    "Hugepage H2D staging failed on device {device_id} ({requested_bytes} B across {channel_count} channels, align={alignment_bytes}, errno={os_errno:?}): {reason}"
+)]
+pub struct HugepageH2dStagingDetail {
+    /// Target logical TPU device ordinal.
+    pub device_id: u32,
+    /// Total H2D transfer byte size requested.
+    pub requested_bytes: usize,
+    /// Number of parallel H2D worker channels configured.
+    pub channel_count: u16,
+    /// Required hugepage / DMA byte alignment.
+    pub alignment_bytes: usize,
+    /// Optional underlying OS `errno` value from `mmap` / `madvise` / `ioctl`.
+    pub os_errno: Option<i32>,
+    /// Detailed staging or IOMMU pinning failure explanation.
+    pub reason: String,
+}
+
+/// Boxed diagnostic payload for [`LibTpuError::IciHardwareRingCollectiveError`] keeping
+/// `size_of::<LibTpuError>() <= 96` under `variant_size_differences = "deny"`.
+#[derive(Debug, Clone, PartialEq, Eq, Display)]
+#[display(
+    "Hardware ICI ring collective '{collective_kind}' failed at epoch {ring_epoch} (chip {local_chip_id} -> peer {peer_chip_id}, sflag={sync_flag_index}, dma_csr={dma_status_csr:#018x}): {reason}"
+)]
+pub struct IciHardwareRingCollectiveDetail {
+    /// Hardware ICI collective kind (`"AllReduce"`, `"ReduceScatter"`, `"AllGather"`, `"AllToAll"`).
+    pub collective_kind: &'static str,
+    /// Monotonic ICI ring execution epoch identifier.
+    pub ring_epoch: u64,
+    /// Local participating TPU chip identifier.
+    pub local_chip_id: u32,
+    /// Target peer TPU chip identifier on the ICI ring.
+    pub peer_chip_id: u32,
+    /// Hardware `SyncFlag` register index used for remote ring completion.
+    pub sync_flag_index: u32,
+    /// Observed BAR0/BAR2 `AsyncDmaSlot` ring status CSR value.
+    pub dma_status_csr: u64,
+    /// Detailed hardware collective ring failure diagnostic.
+    pub reason: String,
+}
+
+/// Boxed diagnostic payload for [`LibTpuError::SparseCoreCooDmaQueueError`] keeping
+/// `size_of::<LibTpuError>() <= 96` under `variant_size_differences = "deny"`.
+#[derive(Debug, Clone, PartialEq, Eq, Display)]
+#[display(
+    "SparseCore COO/CSR DMA queue error on device {device_id} subcore SC{subcore_id} (rows={table_rows}, nnz={batch_nnz}, spmem={spmem_required_bytes}/{spmem_capacity_bytes} B): {reason}"
+)]
+pub struct SparseCoreCooDmaQueueDetail {
+    /// Logical TPU device ordinal.
+    pub device_id: u32,
+    /// Physical `SparseCore` subcore index (`0..4`).
+    pub subcore_id: u8,
+    /// Vocabulary row count of the target embedding table.
+    pub table_rows: usize,
+    /// Active non-zero lookup/update IDs in the current batch tile.
+    pub batch_nnz: usize,
+    /// Scratchpad `SPMEM` bytes required by the unsplit tile.
+    pub spmem_required_bytes: usize,
+    /// Available `SPMEM` byte capacity on the subcore.
+    pub spmem_capacity_bytes: usize,
+    /// Detailed COO/CSR sort-and-dedup DMA failure explanation.
+    pub reason: String,
+}
+
+/// Boxed diagnostic payload for [`LibTpuError::MegatronTpFusionError`] keeping
+/// `size_of::<LibTpuError>() <= 96` under `variant_size_differences = "deny"`.
+#[derive(Debug, Clone, PartialEq, Eq, Display)]
+#[display(
+    "Megatron TP fusion failed in '{computation_name}' (tp_degree={shard_degree}, hidden={hidden_size}, ffn={intermediate_size}): {reason}"
+)]
+pub struct MegatronTpFusionDetail {
+    /// Enclosing MLIR / HLO computation name.
+    pub computation_name: String,
+    /// Tensor-parallel mesh shard degree (`1..=256`).
+    pub shard_degree: u16,
+    /// Model hidden dimension (`D`).
+    pub hidden_size: usize,
+    /// `SwiGLU` / FFN intermediate projection dimension (`D_ff`).
+    pub intermediate_size: usize,
+    /// Detailed Megatron block fusion validation diagnostic.
+    pub reason: String,
+}
+
+/// Boxed diagnostic payload for [`LibTpuError::SymbolExportManifestError`] keeping
+/// `size_of::<LibTpuError>() <= 96` under `variant_size_differences = "deny"`.
+#[derive(Debug, Clone, PartialEq, Eq, Display)]
+#[display(
+    "Dynamic symbol export manifest error in '{artifact_path}' (unexpected={unexpected_symbol_count}, missing={missing_required_symbol:?}): {reason}"
+)]
+pub struct SymbolExportManifestDetail {
+    /// Filesystem path or identifier of the inspected shared library artifact.
+    pub artifact_path: String,
+    /// Count of unsanctioned leaked global symbols detected in `.dynsym` / export table.
+    pub unexpected_symbol_count: usize,
+    /// First missing required ABI-gated Google or C11 SDK symbol, if any.
+    pub missing_required_symbol: Option<String>,
+    /// Detailed dynamic linker export audit diagnostic.
+    pub reason: String,
+}
+
 /// Structured diagnostic payload attached to a [`LibTpuError`] for `PJRT_Error_ForEachPayload`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ErrorPayload {
@@ -1885,6 +2011,30 @@ pub enum LibTpuError {
     #[display("{_0}")]
     #[from(ignore)]
     EmbeddingScatterBoundsError(#[error(not(source))] Box<EmbeddingScatterBoundsDetail>),
+
+    /// Post-FLR BAR0/HIB management-controller microcode upload or clock-island ungate handshake failure (`PostFlrMicrocodeHandshakeFailed`).
+    #[display("{_0}")]
+    PostFlrMicrocodeHandshakeFailed(#[error(not(source))] Box<PostFlrMicrocodeHandshakeDetail>),
+
+    /// Multi-channel `2 MiB` hugepage pinning or IOMMU/BAR2 H2D staging failure (`HugepageH2dStagingError`).
+    #[display("{_0}")]
+    HugepageH2dStagingError(#[error(not(source))] Box<HugepageH2dStagingDetail>),
+
+    /// Bare-metal HBM-to-HBM `AsyncDmaSlot` Inter-Chip Interconnect (`ICI`) ring collective failure (`IciHardwareRingCollectiveError`).
+    #[display("{_0}")]
+    IciHardwareRingCollectiveError(#[error(not(source))] Box<IciHardwareRingCollectiveDetail>),
+
+    /// Physical `SparseCore` (`SC0..SC3`) COO/CSR sort-and-dedup DMA queue or `SPMEM` budget failure (`SparseCoreCooDmaQueueError`).
+    #[display("{_0}")]
+    SparseCoreCooDmaQueueError(#[error(not(source))] Box<SparseCoreCooDmaQueueDetail>),
+
+    /// Sharded Megatron-LM tensor-parallel Transformer block fusion validation failure (`MegatronTpFusionError`).
+    #[display("{_0}")]
+    MegatronTpFusionError(#[error(not(source))] Box<MegatronTpFusionDetail>),
+
+    /// Dynamic shared-library linker export-script or `.dynsym` visibility manifest failure (`SymbolExportManifestError`).
+    #[display("{_0}")]
+    SymbolExportManifestError(#[error(not(source))] Box<SymbolExportManifestDetail>),
 }
 
 /// Compile-time size guard ensuring `LibTpuError` remains compact (`<= 96` bytes) under
@@ -2025,7 +2175,8 @@ impl LibTpuError {
             | Self::StepwatchConfigError { .. }
             | Self::FrameworkInteropError { .. }
             | Self::FlashAttentionTilingError(_)
-            | Self::NumaWorkerTopologyError(_) => PjrtErrorCode::InvalidArgument,
+            | Self::NumaWorkerTopologyError(_)
+            | Self::MegatronTpFusionError(_) => PjrtErrorCode::InvalidArgument,
             Self::UnsupportedApiVersion { .. }
             | Self::UnimplementedOperation { .. }
             | Self::AbiVersionMismatch(_) => PjrtErrorCode::Unimplemented,
@@ -2057,7 +2208,9 @@ impl LibTpuError {
             | Self::RegisterIndexOverflow { .. }
             | Self::VmemHeapAllocationFailed { .. }
             | Self::MemorySpaceAssignmentOom { .. }
-            | Self::DmaMappingFailed { .. } => PjrtErrorCode::ResourceExhausted,
+            | Self::DmaMappingFailed { .. }
+            | Self::HugepageH2dStagingError(_)
+            | Self::SparseCoreCooDmaQueueError(_) => PjrtErrorCode::ResourceExhausted,
             Self::NumericOverflow { .. }
             | Self::IntegerOverflow { .. }
             | Self::StreamOverflow { .. }
@@ -2101,7 +2254,8 @@ impl LibTpuError {
             | Self::DmaRingSubmissionError { .. }
             | Self::PatternFusionError { .. }
             | Self::SparseCoreDispatchFailed { .. }
-            | Self::AutotuneFailure { .. } => PjrtErrorCode::Internal,
+            | Self::AutotuneFailure { .. }
+            | Self::SymbolExportManifestError(_) => PjrtErrorCode::Internal,
             Self::HardwareIoError { .. }
             | Self::EventFdError { .. }
             | Self::SysfsDiscoveryFailed { .. }
@@ -2110,7 +2264,9 @@ impl LibTpuError {
             | Self::IciRoutingError { .. }
             | Self::HibSequencerHandshakeFailed { .. }
             | Self::FirmwareTraceReplayMismatch(_)
+            | Self::PostFlrMicrocodeHandshakeFailed(_)
             | Self::IciOpticalLinkError { .. }
+            | Self::IciHardwareRingCollectiveError(_)
             | Self::ExternalPjrtProxyLoadFailed(_)
             | Self::IoError { .. }
             | Self::IoFailed(_) => PjrtErrorCode::Unavailable,
@@ -2180,7 +2336,8 @@ impl LibTpuError {
             Self::CollectiveError { .. }
             | Self::DevicePoisoned { .. }
             | Self::MegascaleDigestDecodeError { .. }
-            | Self::IciRoutingError { .. } => 2,
+            | Self::IciRoutingError { .. }
+            | Self::IciHardwareRingCollectiveError(_) => 2,
             Self::HardwareFault { .. }
             | Self::EccUncorrectableFault { .. }
             | Self::HardwareIoError { .. }
@@ -2188,9 +2345,12 @@ impl LibTpuError {
             | Self::VfioIommuError { .. }
             | Self::HibSequencerHandshakeFailed { .. }
             | Self::FirmwareTraceReplayMismatch(_)
+            | Self::PostFlrMicrocodeHandshakeFailed(_)
+            | Self::HugepageH2dStagingError(_)
             | Self::DmaRingSubmissionError { .. }
             | Self::IciOpticalLinkError { .. }
-            | Self::SparseCoreDispatchFailed { .. } => 3,
+            | Self::SparseCoreDispatchFailed { .. }
+            | Self::SparseCoreCooDmaQueueError(_) => 3,
             _ => 0,
         }
     }
@@ -2679,6 +2839,96 @@ impl LibTpuError {
                     .into_bytes(),
                 ));
             }
+            Self::PostFlrMicrocodeHandshakeFailed(detail) => {
+                out.push(ErrorPayload::new(
+                    String::from("type.googleapis.com/xla.TpuHardwareSequencerPayload"),
+                    format!(
+                        "device={},gen={},flr={},hib_fw={:#x},pxc_gate={:#x},digest={},reason={}",
+                        detail.device_id,
+                        detail.generation,
+                        detail.flr_state,
+                        detail.hib_fw_status_csr,
+                        detail.pxc_clock_gate_csr,
+                        detail.expected_digest_hex,
+                        detail.reason
+                    )
+                    .into_bytes(),
+                ));
+            }
+            Self::HugepageH2dStagingError(detail) => {
+                out.push(ErrorPayload::new(
+                    String::from("type.googleapis.com/xla.TpuDmaErrorPayload"),
+                    format!(
+                        "device={},bytes={},channels={},align={},errno={:?},reason={}",
+                        detail.device_id,
+                        detail.requested_bytes,
+                        detail.channel_count,
+                        detail.alignment_bytes,
+                        detail.os_errno,
+                        detail.reason
+                    )
+                    .into_bytes(),
+                ));
+            }
+            Self::IciHardwareRingCollectiveError(detail) => {
+                out.push(ErrorPayload::new(
+                    String::from("type.googleapis.com/xla.TpuIciLinkPayload"),
+                    format!(
+                        "collective={},epoch={},local_chip={},peer_chip={},sflag={},dma_csr={:#x},reason={}",
+                        detail.collective_kind,
+                        detail.ring_epoch,
+                        detail.local_chip_id,
+                        detail.peer_chip_id,
+                        detail.sync_flag_index,
+                        detail.dma_status_csr,
+                        detail.reason
+                    )
+                    .into_bytes(),
+                ));
+            }
+            Self::SparseCoreCooDmaQueueError(detail) => {
+                out.push(ErrorPayload::new(
+                    String::from("type.googleapis.com/xla.TpuSparseCoreScatterPayload"),
+                    format!(
+                        "device={},subcore={},rows={},nnz={},spmem_req={},spmem_cap={},reason={}",
+                        detail.device_id,
+                        detail.subcore_id,
+                        detail.table_rows,
+                        detail.batch_nnz,
+                        detail.spmem_required_bytes,
+                        detail.spmem_capacity_bytes,
+                        detail.reason
+                    )
+                    .into_bytes(),
+                ));
+            }
+            Self::MegatronTpFusionError(detail) => {
+                out.push(ErrorPayload::new(
+                    String::from("type.googleapis.com/tensorflow.tpu.CompilationResultProto"),
+                    format!(
+                        "megatron_tp={},degree={},hidden={},ffn={},reason={}",
+                        detail.computation_name,
+                        detail.shard_degree,
+                        detail.hidden_size,
+                        detail.intermediate_size,
+                        detail.reason
+                    )
+                    .into_bytes(),
+                ));
+            }
+            Self::SymbolExportManifestError(detail) => {
+                out.push(ErrorPayload::new(
+                    String::from("type.googleapis.com/xla.PjrtAbiVersionPayload"),
+                    format!(
+                        "artifact={},unexpected={},missing={:?},reason={}",
+                        detail.artifact_path,
+                        detail.unexpected_symbol_count,
+                        detail.missing_required_symbol,
+                        detail.reason
+                    )
+                    .into_bytes(),
+                ));
+            }
             _ => {}
         }
         out
@@ -3042,6 +3292,183 @@ impl LibTpuError {
             table_rows,
             feature_width,
             offending_index,
+            reason,
+        }))
+    }
+
+    /// Constructs a [`LibTpuError::PostFlrMicrocodeHandshakeFailed`] with a boxed payload.
+    ///
+    /// # Arguments
+    ///
+    /// * `device_id` - Logical or physical TPU device ordinal.
+    /// * `generation` - Short TPU generation identifier (`"v4"`, `"v5e"`, `"v5p"`, `"v6e"`, `"v7x"`).
+    /// * `flr_state` - Post-open / VFIO FLR reset classification string.
+    /// * `hib_fw_status_csr` - Observed BAR0 HIB firmware status CSR word.
+    /// * `pxc_clock_gate_csr` - Observed BAR0/BAR2 `PXC_CSRS` clock-gate CSR word.
+    /// * `expected_digest_hex` - Expected lowercase hexadecimal `Blake3` microcode digest.
+    /// * `reason` - Detailed post-FLR handshake failure explanation.
+    #[must_use]
+    #[allow(clippy::too_many_arguments)]
+    pub fn post_flr_microcode_handshake_failed(
+        device_id: u32,
+        generation: &'static str,
+        flr_state: &'static str,
+        hib_fw_status_csr: u64,
+        pxc_clock_gate_csr: u64,
+        expected_digest_hex: String,
+        reason: String,
+    ) -> Self {
+        Self::from(Box::new(PostFlrMicrocodeHandshakeDetail {
+            device_id,
+            generation,
+            flr_state,
+            hib_fw_status_csr,
+            pxc_clock_gate_csr,
+            expected_digest_hex,
+            reason,
+        }))
+    }
+
+    /// Constructs a [`LibTpuError::HugepageH2dStagingError`] with a boxed payload.
+    ///
+    /// # Arguments
+    ///
+    /// * `device_id` - Target logical TPU device ordinal.
+    /// * `requested_bytes` - Total H2D staging byte size requested.
+    /// * `channel_count` - Number of parallel H2D worker channels configured.
+    /// * `alignment_bytes` - Required hugepage / DMA byte alignment.
+    /// * `os_errno` - Optional OS `errno` value from `mmap` / `madvise` / `ioctl`.
+    /// * `reason` - Detailed hugepage staging failure diagnostic.
+    #[must_use]
+    pub fn hugepage_h2d_staging_error(
+        device_id: u32,
+        requested_bytes: usize,
+        channel_count: u16,
+        alignment_bytes: usize,
+        os_errno: Option<i32>,
+        reason: String,
+    ) -> Self {
+        Self::from(Box::new(HugepageH2dStagingDetail {
+            device_id,
+            requested_bytes,
+            channel_count,
+            alignment_bytes,
+            os_errno,
+            reason,
+        }))
+    }
+
+    /// Constructs a [`LibTpuError::IciHardwareRingCollectiveError`] with a boxed payload.
+    ///
+    /// # Arguments
+    ///
+    /// * `collective_kind` - Hardware ICI collective name (`"AllReduce"`, `"ReduceScatter"`, etc.).
+    /// * `ring_epoch` - Monotonic ICI ring execution epoch identifier.
+    /// * `local_chip_id` - Local participating TPU chip ordinal.
+    /// * `peer_chip_id` - Peer TPU chip ordinal on the ICI ring.
+    /// * `sync_flag_index` - Hardware `SyncFlag` register index awaited.
+    /// * `dma_status_csr` - Observed BAR0/BAR2 `AsyncDmaSlot` ring status CSR value.
+    /// * `reason` - Detailed hardware collective ring failure diagnostic.
+    #[must_use]
+    #[allow(clippy::too_many_arguments)]
+    pub fn ici_hardware_ring_collective_error(
+        collective_kind: &'static str,
+        ring_epoch: u64,
+        local_chip_id: u32,
+        peer_chip_id: u32,
+        sync_flag_index: u32,
+        dma_status_csr: u64,
+        reason: String,
+    ) -> Self {
+        Self::from(Box::new(IciHardwareRingCollectiveDetail {
+            collective_kind,
+            ring_epoch,
+            local_chip_id,
+            peer_chip_id,
+            sync_flag_index,
+            dma_status_csr,
+            reason,
+        }))
+    }
+
+    /// Constructs a [`LibTpuError::SparseCoreCooDmaQueueError`] with a boxed payload.
+    ///
+    /// # Arguments
+    ///
+    /// * `device_id` - Logical TPU device ordinal.
+    /// * `subcore_id` - Physical `SparseCore` subcore index (`0..4`).
+    /// * `table_rows` - Vocabulary row count of the target embedding table.
+    /// * `batch_nnz` - Active non-zero lookup/update IDs in the current batch tile.
+    /// * `spmem_required_bytes` - Scratchpad `SPMEM` bytes required by the unsplit tile.
+    /// * `spmem_capacity_bytes` - Available `SPMEM` byte capacity on the subcore.
+    /// * `reason` - Detailed COO/CSR sort-and-dedup DMA failure explanation.
+    #[must_use]
+    #[allow(clippy::too_many_arguments)]
+    pub fn sparse_core_coo_dma_queue_error(
+        device_id: u32,
+        subcore_id: u8,
+        table_rows: usize,
+        batch_nnz: usize,
+        spmem_required_bytes: usize,
+        spmem_capacity_bytes: usize,
+        reason: String,
+    ) -> Self {
+        Self::from(Box::new(SparseCoreCooDmaQueueDetail {
+            device_id,
+            subcore_id,
+            table_rows,
+            batch_nnz,
+            spmem_required_bytes,
+            spmem_capacity_bytes,
+            reason,
+        }))
+    }
+
+    /// Constructs a [`LibTpuError::MegatronTpFusionError`] with a boxed payload.
+    ///
+    /// # Arguments
+    ///
+    /// * `computation_name` - Enclosing MLIR / HLO computation name.
+    /// * `shard_degree` - Tensor-parallel mesh shard degree (`1..=256`).
+    /// * `hidden_size` - Model hidden dimension (`D`).
+    /// * `intermediate_size` - `SwiGLU` / FFN intermediate projection dimension (`D_ff`).
+    /// * `reason` - Detailed Megatron block fusion validation diagnostic.
+    #[must_use]
+    pub fn megatron_tp_fusion_error(
+        computation_name: String,
+        shard_degree: u16,
+        hidden_size: usize,
+        intermediate_size: usize,
+        reason: String,
+    ) -> Self {
+        Self::from(Box::new(MegatronTpFusionDetail {
+            computation_name,
+            shard_degree,
+            hidden_size,
+            intermediate_size,
+            reason,
+        }))
+    }
+
+    /// Constructs a [`LibTpuError::SymbolExportManifestError`] with a boxed payload.
+    ///
+    /// # Arguments
+    ///
+    /// * `artifact_path` - Path or identifier of the inspected shared library artifact.
+    /// * `unexpected_symbol_count` - Count of unsanctioned leaked global symbols detected.
+    /// * `missing_required_symbol` - First missing required ABI-gated Google or C11 SDK symbol.
+    /// * `reason` - Detailed dynamic linker export audit diagnostic.
+    #[must_use]
+    pub fn symbol_export_manifest_error(
+        artifact_path: String,
+        unexpected_symbol_count: usize,
+        missing_required_symbol: Option<String>,
+        reason: String,
+    ) -> Self {
+        Self::from(Box::new(SymbolExportManifestDetail {
+            artifact_path,
+            unexpected_symbol_count,
+            missing_required_symbol,
             reason,
         }))
     }
@@ -4292,6 +4719,72 @@ mod tests {
                     String::from("row index >= table_rows"),
                 ),
                 PjrtErrorCode::OutOfRange,
+            ),
+            (
+                LibTpuError::post_flr_microcode_handshake_failed(
+                    0,
+                    "v5e",
+                    "reset_on_open_triggered",
+                    0x0000_0010,
+                    0x0403_a000,
+                    String::from("0123456789abcdef"),
+                    String::from("PXC clock island remained gated after FLR"),
+                ),
+                PjrtErrorCode::Unavailable,
+            ),
+            (
+                LibTpuError::hugepage_h2d_staging_error(
+                    1,
+                    1_073_741_824,
+                    8,
+                    2_097_152,
+                    Some(12),
+                    String::from("2 MiB hugepage slab pool exhausted"),
+                ),
+                PjrtErrorCode::ResourceExhausted,
+            ),
+            (
+                LibTpuError::ici_hardware_ring_collective_error(
+                    "AllReduce",
+                    42,
+                    0,
+                    1,
+                    7,
+                    0xdead_0001,
+                    String::from("peer SyncFlag 7 did not increment"),
+                ),
+                PjrtErrorCode::Unavailable,
+            ),
+            (
+                LibTpuError::sparse_core_coo_dma_queue_error(
+                    0,
+                    2,
+                    1_000_000,
+                    65_536,
+                    524_288,
+                    262_144,
+                    String::from("unsplit COO tile exceeds SPMEM window"),
+                ),
+                PjrtErrorCode::ResourceExhausted,
+            ),
+            (
+                LibTpuError::megatron_tp_fusion_error(
+                    String::from("megatron_layer_0"),
+                    3,
+                    4096,
+                    11_008,
+                    String::from("tp_degree must divide hidden_size"),
+                ),
+                PjrtErrorCode::InvalidArgument,
+            ),
+            (
+                LibTpuError::symbol_export_manifest_error(
+                    String::from("target/release/libtpu.so"),
+                    4,
+                    Some(String::from("GetPjrtApi")),
+                    String::from("unsanctioned global symbols leaked"),
+                ),
+                PjrtErrorCode::Internal,
             ),
         ];
 

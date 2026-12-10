@@ -2220,6 +2220,51 @@ pub unsafe extern "C" fn libtpu_rs_query_graduation_telemetry(
     )
 }
 
+/// C-ABI `64`-byte silicon frontier telemetry snapshot (`LibTpuSiliconFrontierTelemetry`).
+///
+/// Summarizes post-FLR microcode handshake, hugepage H2D staging, hardware ICI ring,
+/// `SC0..SC3` COO DMA, Megatron-TP fusion, and un-elided FLOPs provenance telemetry.
+pub type LibTpuSiliconFrontierTelemetry =
+    libtpu_core::runtime_state::SiliconFrontierTelemetrySnapshot;
+
+const _: () = assert!(size_of::<LibTpuSiliconFrontierTelemetry>() == 64);
+
+/// Copies a `64`-byte [`LibTpuSiliconFrontierTelemetry`] snapshot into `out_telemetry`
+/// (`libtpu_rs_query_silicon_frontier_telemetry`).
+///
+/// # Arguments
+///
+/// * `out_telemetry` - Output pointer receiving the `64`-byte [`LibTpuSiliconFrontierTelemetry`] snapshot.
+///
+/// # Safety
+///
+/// `out_telemetry` must be null or point to a writable [`LibTpuSiliconFrontierTelemetry`] value.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn libtpu_rs_query_silicon_frontier_telemetry(
+    out_telemetry: *mut LibTpuSiliconFrontierTelemetry,
+) -> LibTpuCStatus {
+    crate::pjrt_helpers::ffi_catch_unwind(
+        LibTpuCStatus {
+            code: 13,
+            message: std::ptr::null_mut(),
+        },
+        || {
+            if out_telemetry.is_null() {
+                return c_status_err(&LibTpuError::NullPointer {
+                    parameter: "out_telemetry",
+                });
+            }
+            let snap = libtpu_core::runtime_state::global_shared_runtime_state()
+                .silicon_frontier_telemetry_snapshot();
+            // SAFETY: `out_telemetry` was verified non-null above.
+            unsafe {
+                *out_telemetry = snap;
+            }
+            c_status_ok()
+        },
+    )
+}
+
 /// C-ABI `88`-byte Phase 5 telemetry snapshot (`LibTpuPhase5Telemetry`).
 pub type LibTpuPhase5Telemetry = libtpu_core::runtime_state::Phase5TelemetrySnapshot;
 
@@ -4325,6 +4370,12 @@ mod tests {
                 0
             );
             assert!(grad_snap.numa_gemm_workers >= 1);
+            libtpu_rs_status_free(libtpu_rs_query_silicon_frontier_telemetry(ptr::null_mut()));
+            let mut frontier_snap = LibTpuSiliconFrontierTelemetry::default();
+            assert_eq!(
+                libtpu_rs_query_silicon_frontier_telemetry(ptr::addr_of_mut!(frontier_snap)).code,
+                0
+            );
             assert!(libtpu_rs_buffer_is_deleted(ptr::null()));
             let compiler_lock = crate::TEST_GLOBAL_COMPILER_LOCK.lock();
             let bad_lvl = libtpu_rs_set_autotune_level(99);

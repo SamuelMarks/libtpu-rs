@@ -44,7 +44,9 @@ mod phase5_tests;
 #[cfg(test)]
 mod phase6_tests;
 
-use crate::proto::{CompileOptionsProtoExt as _, ProtoSchemaMessage as _};
+use crate::proto::CompileOptionsProtoExt as _;
+#[cfg(test)]
+use crate::proto::{HloModuleProtoWithConfig, ProtoSchemaMessage as _};
 
 pub use self::transform_registry::{
     XlaTransformEntry, XlaTransformHook, XlaTransformRegistry, global_xla_transform_registry,
@@ -170,7 +172,7 @@ pub use self::vliw::{
 };
 
 use crate::error::{LibTpuError, LibTpuResult};
-use crate::proto::{CompileOptionsProto, HloModuleProto, HloModuleProtoWithConfig};
+use crate::proto::{CompileOptionsProto, HloModuleProto};
 use crate::types::{MemoryKind, Shape};
 
 /// Strongly-typed program input format supported by [`CompiledProgram::compile`].
@@ -282,6 +284,8 @@ pub struct CompiledProgram {
     pub buffer_assignment_proto: crate::proto::BufferAssignmentProto,
     /// Validated `input_output_alias` / `jax.buffer_donor` zero-copy buffer donation mappings.
     pub buffer_donations: Vec<crate::types::BufferDonationPair>,
+    /// Precomputed 64-bit `IMEM` resident cache digest (`0` when unsealed/mutable).
+    pub(crate) sealed_resident_hash64: u64,
 }
 
 impl CompiledProgram {
@@ -299,6 +303,31 @@ impl CompiledProgram {
     /// `compile_options` is malformed, or lexical/syntactic validation fails.
     #[allow(clippy::too_many_lines, clippy::cast_precision_loss)]
     pub fn compile(format: &str, code: &[u8], compile_options: &[u8]) -> LibTpuResult<Self> {
+        Self::compile_with_telemetry(format, code, compile_options, true)
+    }
+
+    /// Compiles an HLO or `StableHLO` MLIR program into a [`CompiledProgram`], optionally recording
+    /// compilation counters and executable cache entries in [`crate::runtime_state::SharedTpuRuntimeState`].
+    ///
+    /// # Arguments
+    ///
+    /// * `format` - Program format identifier (`"mlir"`, `"hlo"`, or `"hlo_with_config"`).
+    /// * `code` - Raw program bytes (textual MLIR/HLO or binary `HloModuleProto`).
+    /// * `compile_options` - Raw serialized `CompileOptionsProto` bytes.
+    /// * `record_telemetry` - Whether to consult/populate the global executable cache and increment
+    ///   global compilation counters (`false` during one-time client pre-warming).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LibTpuError::CompilationFailed`] if `code` is empty, `format` is unsupported,
+    /// `compile_options` is malformed, or lexical/syntactic validation fails.
+    #[allow(clippy::too_many_lines, clippy::cast_precision_loss)]
+    fn compile_with_telemetry(
+        format: &str,
+        code: &[u8],
+        compile_options: &[u8],
+        record_telemetry: bool,
+    ) -> LibTpuResult<Self> {
         let compile_start = std::time::Instant::now();
         let program_format = ProgramFormat::from_str_checked(format)?;
         let fmt_lower = String::from(program_format.as_str());
@@ -315,7 +344,7 @@ impl CompiledProgram {
             .is_some_and(|b| b.alias_passthrough_params);
 
         let can_use_cache = !global_xla_transform_registry().has_active_hooks();
-        let init_cfg = crate::config::global_init_config();
+        let init_cfg = crate::config::resolved_global_init_config();
         let cache_key = crate::runtime_state::SharedTpuRuntimeState::compute_tfnpd_cache_key(
             &fmt_lower,
             code,
@@ -323,7 +352,8 @@ impl CompiledProgram {
             init_cfg.generation as u8,
             init_cfg.disable_dead_output_elision(),
         );
-        if can_use_cache
+        if record_telemetry
+            && can_use_cache
             && let Some(cached) = crate::runtime_state::global_shared_runtime_state()
                 .lookup_cached_executable(&cache_key)
         {
@@ -386,7 +416,8 @@ impl CompiledProgram {
             )
         } else {
             let llvm_v6_text = mlir_bytecode::decode_llvm_mlir_v6_to_text(code);
-            let decoded_bc = if llvm_v6_text.is_some() {
+            let has_llvm_v6 = llvm_v6_text.is_some();
+            let decoded_bc = if has_llvm_v6 {
                 None
             } else {
                 MlirBytecodeHeader::decode(code).ok()
@@ -438,39 +469,7 @@ impl CompiledProgram {
                 }
             }
 
-            let decoded_hlo = HloModuleProto::decode_proto(stripped_code)
-                .ok()
-                .filter(|m| !m.computations.is_empty())
-                .or_else(|| {
-                    HloModuleProtoWithConfig::decode_proto(stripped_code)
-                        .ok()
-                        .and_then(|w| w.hlo_module)
-                        .filter(|m| !m.computations.is_empty())
-                });
-            if let Some(hlo_proto) = decoded_hlo {
-                let (h_name, h_op, h_params, h_outs, h_bundles, h_slots) =
-                    Self::lower_from_hlo_proto(&hlo_proto)?;
-                let donations = hlo_bridge::extract_buffer_donations_from_hlo_proto(
-                    &hlo_proto,
-                    &h_params,
-                    &h_outs,
-                    &h_slots,
-                    alias_passthrough_params,
-                );
-                (
-                    h_name,
-                    h_op,
-                    h_params,
-                    h_outs,
-                    h_bundles,
-                    h_slots,
-                    mosaic_meta,
-                    ast_opt,
-                    hlo_proto,
-                    donations,
-                )
-            } else if let Some(bc_hdr) = decoded_bc.as_ref().filter(|h| !h.ir_op_records.is_empty())
-            {
+            if let Some(bc_hdr) = decoded_bc.as_ref().filter(|h| !h.ir_op_records.is_empty()) {
                 let ast_mod = UpstreamMlirIrSectionReader::read_ast_module(bc_hdr)?;
                 let parsed = lower_ast_module_to_parsed_hlo(&ast_mod)?;
                 let donations = Self::extract_mlir_buffer_donations(
@@ -659,6 +658,7 @@ impl CompiledProgram {
             hlo_module_proto: retained_hlo_proto,
             buffer_assignment_proto: crate::proto::BufferAssignmentProto::default(),
             buffer_donations,
+            sealed_resident_hash64: 0,
         };
         compiled.run_all_passes();
         let fa_count = u64::try_from(
@@ -669,20 +669,65 @@ impl CompiledProgram {
                 .count(),
         )
         .unwrap_or(0);
-        crate::runtime_state::global_shared_runtime_state()
-            .record_flash_attention_fusions(fa_count);
         let _ = global_xla_transform_registry().apply_registered_transforms(
             parsed_ast_for_transforms.as_mut(),
             &mut compiled.hlo_module_proto,
         )?;
-        if can_use_cache {
+        if record_telemetry {
             crate::runtime_state::global_shared_runtime_state()
-                .insert_cached_executable(cache_key, std::sync::Arc::new(compiled.clone()));
+                .record_flash_attention_fusions(fa_count);
+            if can_use_cache {
+                crate::runtime_state::global_shared_runtime_state()
+                    .insert_cached_executable(cache_key, std::sync::Arc::new(compiled.clone()));
+            }
+            let elapsed_ns = u64::try_from(compile_start.elapsed().as_nanos()).unwrap_or(1);
+            crate::runtime_state::global_shared_runtime_state()
+                .record_compilation(&compiled.name, elapsed_ns.max(1));
         }
-        let elapsed_ns = u64::try_from(compile_start.elapsed().as_nanos()).unwrap_or(1);
-        crate::runtime_state::global_shared_runtime_state()
-            .record_compilation(&compiled.name, elapsed_ns.max(1));
         Ok(compiled)
+    }
+
+    /// Computes the 64-bit `Blake3` resident `IMEM` digest over [`Self::serialize`] (`>= 1`).
+    #[must_use]
+    pub fn compute_unsealed_resident_hash64(&self) -> u64 {
+        let wire = self.serialize();
+        let digest = blake3::hash(&wire);
+        let &[b0, b1, b2, b3, b4, b5, b6, b7, ..] = digest.as_bytes();
+        u64::from_le_bytes([b0, b1, b2, b3, b4, b5, b6, b7]).max(1)
+    }
+
+    /// Seals and caches the immutable 64-bit `IMEM` resident cache digest so warm `execute_program`
+    /// dispatches avoid re-serializing and re-hashing [`Self`].
+    pub fn seal_resident_hash64(&mut self) {
+        self.sealed_resident_hash64 = self.compute_unsealed_resident_hash64();
+    }
+
+    /// Pre-warms one-time static lookup tables (`FP8`/`BF16` LUTs, runtime config, transform
+    /// registries, and MLIR/middle-end/LLO instruction pages) during `PJRT_Client_Create` so even
+    /// the very first `PJRT_Client_Compile` executes without lazy cold-initialization spikes (`< 0.80 ms`).
+    pub fn prewarm_compiler_tables() {
+        const PREWARM_MLIR: &[u8] = b"module @__libtpu_prewarm {\n\
+  func.func public @main(%a: tensor<4xf32>, %b: tensor<4xf32>) -> tensor<4xf32> {\n\
+    %0 = stablehlo.multiply %a, %b : tensor<4xf32>\n\
+    %1 = stablehlo.add %0, %a : tensor<4xf32>\n\
+    return %1 : tensor<4xf32>\n\
+  }\n\
+}\n";
+        static PREWARM_ONCE: std::sync::Once = std::sync::Once::new();
+        PREWARM_ONCE.call_once(|| {
+            let _ = crate::config::global_init_config();
+            let _ = crate::runtime_state::global_shared_runtime_state();
+            let _ = global_xla_transform_registry().has_active_hooks();
+            let _ = crate::hal::emulator::f8e4m3fn_to_f32_lut();
+            let _ = crate::hal::emulator::f8e5m2_to_f32_lut();
+            let _ = crate::hal::emulator::bf16_to_f8e4m3fn_lut();
+            let _ = crate::hal::SimdIsaLevel::detect_host();
+            let _ = global_autotune_cache();
+            let _ = Self::compile_with_telemetry("mlir", PREWARM_MLIR, &[], false).map(|mut p| {
+                p.seal_resident_hash64();
+                std::hint::black_box(p)
+            });
+        });
     }
 
     /// Extracts validated [`crate::types::BufferDonationPair`] mappings from `StableHLO` MLIR
@@ -7071,6 +7116,51 @@ ENTRY %main (x: f32[4]) -> f32[4] {
             true,
         );
         assert_eq!(hlo_pairs.len(), 3);
+
+        // Compile `HloModuleProtoWithConfig` wire bytes passed under `"mlir"` format
+        let wrapped_hlo = HloModuleProtoWithConfig {
+            hlo_module: Some(HloModuleProto {
+                name: String::from("wrapped_mlir_hlo"),
+                entry_computation_name: String::from("main"),
+                computations: vec![HloComputationProto {
+                    name: String::from("main"),
+                    id: 1,
+                    root_id: 2,
+                    instructions: vec![
+                        HloInstructionProto {
+                            name: String::from("p0"),
+                            opcode: String::from("parameter"),
+                            id: 1,
+                            parameter_number: 0,
+                            shape: Some(ShapeProto {
+                                element_type: 11,
+                                dimensions: vec![4],
+                                ..ShapeProto::default()
+                            }),
+                            ..HloInstructionProto::default()
+                        },
+                        HloInstructionProto {
+                            name: String::from("root"),
+                            opcode: String::from("negate"),
+                            id: 2,
+                            operand_ids: vec![1],
+                            shape: Some(ShapeProto {
+                                element_type: 11,
+                                dimensions: vec![4],
+                                ..ShapeProto::default()
+                            }),
+                            ..HloInstructionProto::default()
+                        },
+                    ],
+                    ..HloComputationProto::default()
+                }],
+                ..HloModuleProto::default()
+            }),
+            ..HloModuleProtoWithConfig::default()
+        };
+        let wrapped_bytes = prost::Message::encode_to_vec(&wrapped_hlo);
+        let compiled_wrapped = CompiledProgram::compile("mlir", &wrapped_bytes, b"")?;
+        assert_eq!(compiled_wrapped.name, "wrapped_mlir_hlo");
         Ok(())
     }
 }

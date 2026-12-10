@@ -661,6 +661,134 @@ impl ExternalPjrtLibraryPath {
     }
 }
 
+/// Minimum parallel H2D staging stripe size in bytes (`4 KiB` base page).
+pub const MIN_STAGING_STRIPE_BYTES: usize = 4 * 1024;
+
+/// Host virtual-memory page granularity classification for hugepage H2D staging (`HugepageSizeKind`).
+#[repr(u8)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default, Display)]
+pub enum HugepageSizeKind {
+    /// Standard `4 KiB` base OS virtual-memory page (`Standard4KiB`).
+    #[default]
+    #[display("4KiB")]
+    Standard4KiB = 0,
+    /// Transparent `2 MiB` hugepage (`madvise(MADV_HUGEPAGE)`) (`Transparent2MiB`).
+    #[display("thp_2MiB")]
+    Transparent2MiB = 1,
+    /// Explicit `MAP_HUGETLB` `2 MiB` hugepage (`Explicit2MiB`).
+    #[display("hugetlb_2MiB")]
+    Explicit2MiB = 2,
+    /// Explicit `MAP_HUGETLB` `1 GiB` hugepage (`Explicit1GiB`).
+    #[display("hugetlb_1GiB")]
+    Explicit1GiB = 3,
+}
+
+impl HugepageSizeKind {
+    /// Converts a raw 8-bit discriminant into [`HugepageSizeKind`].
+    ///
+    /// # Arguments
+    ///
+    /// * `raw` - Raw hugepage discriminant (`0..=3`).
+    #[must_use]
+    pub const fn from_raw(raw: u8) -> Self {
+        match raw {
+            0 => Self::Standard4KiB,
+            1 => Self::Transparent2MiB,
+            2 => Self::Explicit2MiB,
+            _ => Self::Explicit1GiB,
+        }
+    }
+
+    /// Returns the raw 8-bit discriminant of this [`HugepageSizeKind`].
+    #[must_use]
+    pub const fn as_raw(self) -> u8 {
+        self as u8
+    }
+
+    /// Returns the physical page byte size corresponding to `self`.
+    #[must_use]
+    pub const fn byte_size(self) -> usize {
+        match self {
+            Self::Standard4KiB => 4 * 1024,
+            Self::Transparent2MiB | Self::Explicit2MiB => 2 * 1024 * 1024,
+            Self::Explicit1GiB => 1024 * 1024 * 1024,
+        }
+    }
+}
+
+/// Strongly-typed `4 KiB`-aligned parallel H2D transfer stripe length in bytes (`StagingStripeBytes`).
+#[repr(transparent)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Display, From, Into)]
+#[display("{_0}B")]
+pub struct StagingStripeBytes(pub usize);
+
+impl StagingStripeBytes {
+    /// Constructs a validated `4 KiB`-aligned [`StagingStripeBytes`] `>= MIN_STAGING_STRIPE_BYTES`.
+    ///
+    /// # Arguments
+    ///
+    /// * `bytes` - Per-channel H2D stripe chunk byte size (`>= 4096`, multiple of `4096`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LibTpuError::InvalidArgument`] if `bytes < MIN_STAGING_STRIPE_BYTES` or not `4096`-byte aligned.
+    pub fn new(bytes: usize) -> LibTpuResult<Self> {
+        if bytes < MIN_STAGING_STRIPE_BYTES || (bytes % MIN_STAGING_STRIPE_BYTES) != 0 {
+            return Err(LibTpuError::InvalidArgument {
+                parameter: "staging_stripe_bytes",
+                reason: format!(
+                    "H2D staging stripe {bytes} B must be a positive multiple of {MIN_STAGING_STRIPE_BYTES}"
+                ),
+            });
+        }
+        Ok(Self(bytes))
+    }
+
+    /// Returns the stripe byte size as `usize`.
+    #[must_use]
+    pub const fn as_usize(self) -> usize {
+        self.0
+    }
+}
+
+/// Host-to-device (`PJRT_Client_BufferFromHostBuffer`) pinning and staging execution mode (`HostBufferPinMode`).
+#[repr(u8)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Display)]
+pub enum HostBufferPinMode {
+    /// Caller buffer borrowed directly without host-to-host duplication (`ZeroCopyBorrowed`).
+    #[display("zero_copy_borrowed")]
+    ZeroCopyBorrowed = 0,
+    /// Multi-channel `2 MiB` hugepage-backed parallel striped staging (`ParallelHugepagePinned`).
+    #[default]
+    #[display("parallel_hugepage_pinned")]
+    ParallelHugepagePinned = 1,
+    /// Small/medium bounce-slab copy into inline or pooled storage (`BounceSlabStaged`).
+    #[display("bounce_slab_staged")]
+    BounceSlabStaged = 2,
+}
+
+impl HostBufferPinMode {
+    /// Converts a raw 8-bit discriminant into [`HostBufferPinMode`].
+    ///
+    /// # Arguments
+    ///
+    /// * `raw` - Raw pin-mode discriminant (`0..=2`).
+    #[must_use]
+    pub const fn from_raw(raw: u8) -> Self {
+        match raw {
+            0 => Self::ZeroCopyBorrowed,
+            1 => Self::ParallelHugepagePinned,
+            _ => Self::BounceSlabStaged,
+        }
+    }
+
+    /// Returns the raw 8-bit discriminant of this [`HostBufferPinMode`].
+    #[must_use]
+    pub const fn as_raw(self) -> u8 {
+        self as u8
+    }
+}
+
 impl_checked_newtype_arith!(
     DeviceAddress,
     HostVirtualAddress,
@@ -1100,5 +1228,40 @@ mod tests {
             std::path::Path::new("/same"),
             std::path::Path::new("/same"),
         ));
+
+        assert_eq!(HugepageSizeKind::default(), HugepageSizeKind::Standard4KiB);
+        for (raw_hp, expected_bytes) in [
+            (0_u8, 4 * 1024),
+            (1_u8, 2 * 1024 * 1024),
+            (2_u8, 2 * 1024 * 1024),
+            (3_u8, 1024 * 1024 * 1024),
+            (9_u8, 1024 * 1024 * 1024),
+        ] {
+            let hp = HugepageSizeKind::from_raw(raw_hp);
+            assert!(hp.as_raw() <= 3);
+            assert_eq!(hp.byte_size(), expected_bytes);
+            assert_ne!(hp.to_string(), "");
+            assert_ne!(format!("{hp:?}"), "");
+        }
+
+        assert!(StagingStripeBytes::new(0).is_err());
+        assert!(StagingStripeBytes::new(5000).is_err());
+        let stripe =
+            StagingStripeBytes::new(2 * 1024 * 1024).unwrap_or(StagingStripeBytes(4 * 1024));
+        assert_eq!(stripe.as_usize(), 2 * 1024 * 1024);
+        assert_eq!(usize::from(stripe), 2 * 1024 * 1024);
+        assert_eq!(StagingStripeBytes::from(2 * 1024 * 1024_usize), stripe);
+        assert_ne!(stripe.to_string(), "");
+
+        assert_eq!(
+            HostBufferPinMode::default(),
+            HostBufferPinMode::ParallelHugepagePinned
+        );
+        for raw_pm in 0_u8..=3 {
+            let pm = HostBufferPinMode::from_raw(raw_pm);
+            assert!(pm.as_raw() <= 2);
+            assert_ne!(pm.to_string(), "");
+            assert_ne!(format!("{pm:?}"), "");
+        }
     }
 }

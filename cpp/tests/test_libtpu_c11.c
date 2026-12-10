@@ -777,6 +777,18 @@ int main(void) {
       grad_snap.numa_gemm_workers < 1U) {
     return 19;
   }
+  LibTpuCStatus null_frontier =
+      libtpu_rs_query_silicon_frontier_telemetry(NULL);
+  if (null_frontier.code == 0) {
+    return 19;
+  }
+  libtpu_rs_status_free(null_frontier);
+  LibTpuSiliconFrontierTelemetry frontier_snap;
+  memset(&frontier_snap, 0, sizeof(frontier_snap));
+  if (libtpu_rs_query_silicon_frontier_telemetry(&frontier_snap).code != 0 ||
+      frontier_snap.unelided_execution_mode > 1U) {
+    return 19;
+  }
 
   PJRT_Client *don_cli = NULL;
   if (libtpu_rs_client_create(&don_cli).code != 0 || don_cli == NULL) {

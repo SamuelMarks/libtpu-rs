@@ -333,16 +333,20 @@ impl VirtualDeviceState {
             let byte_len = usize::try_from(desc.byte_length).unwrap_or(0);
             match desc.opcode {
                 1 => {
-                    // Host-to-Device (H2D) DMA over IOMMU
+                    // Host-to-Device (H2D) DMA over IOMMU (or direct in-process `flags & 0x02` hugepage streaming)
                     let (dst_dev, dst_hbm) = unpack_device_hbm_iova(desc.dst_iova);
                     let hbm = self.ensure_chip_hbm(dst_dev);
                     if byte_len > 0 {
-                        let host_ptr = self.resolve_host_dma_ptr(desc.src_iova, byte_len).ok_or(
-                            LibTpuError::DmaMappingNotFound {
-                                host_address: desc.src_iova,
-                            },
-                        )?;
-                        // SAFETY: `host_ptr` was validated against an active `PinnedDmaBuffer` mapping in `iommu_by_vaddr` / `iommu_by_iova`.
+                        let host_ptr = if (desc.flags & 0x02) != 0 {
+                            usize::try_from(desc.src_iova).unwrap_or(0)
+                        } else {
+                            self.resolve_host_dma_ptr(desc.src_iova, byte_len).ok_or(
+                                LibTpuError::DmaMappingNotFound {
+                                    host_address: desc.src_iova,
+                                },
+                            )?
+                        };
+                        // SAFETY: `host_ptr` is either an active `PinnedDmaBuffer` mapping or a live caller host slice (`flags & 0x02`).
                         let host_slice =
                             unsafe { std::slice::from_raw_parts(host_ptr as *const u8, byte_len) };
                         hbm.lock().write_bytes(dst_hbm, host_slice);
@@ -364,16 +368,20 @@ impl VirtualDeviceState {
                     self.trace_cursor = self.trace_cursor.wrapping_add(1);
                 }
                 2 => {
-                    // Device-to-Host (D2H) DMA over IOMMU
+                    // Device-to-Host (D2H) DMA over IOMMU (or direct in-process `flags & 0x02` hugepage streaming)
                     let (src_dev, src_hbm) = unpack_device_hbm_iova(desc.src_iova);
                     let hbm = self.ensure_chip_hbm(src_dev);
                     if byte_len > 0 {
-                        let host_ptr = self.resolve_host_dma_ptr(desc.dst_iova, byte_len).ok_or(
-                            LibTpuError::DmaMappingNotFound {
-                                host_address: desc.dst_iova,
-                            },
-                        )?;
-                        // SAFETY: `host_ptr` was validated against an active `PinnedDmaBuffer` mapping in `iommu_by_vaddr` / `iommu_by_iova`.
+                        let host_ptr = if (desc.flags & 0x02) != 0 {
+                            usize::try_from(desc.dst_iova).unwrap_or(0)
+                        } else {
+                            self.resolve_host_dma_ptr(desc.dst_iova, byte_len).ok_or(
+                                LibTpuError::DmaMappingNotFound {
+                                    host_address: desc.dst_iova,
+                                },
+                            )?
+                        };
+                        // SAFETY: `host_ptr` is either an active `PinnedDmaBuffer` mapping or a live caller destination slice (`flags & 0x02`).
                         let host_dst = unsafe {
                             std::slice::from_raw_parts_mut(host_ptr as *mut u8, byte_len)
                         };
@@ -519,6 +527,13 @@ impl VirtualDeviceState {
                     src_store.lock().write_bytes(ring_off, &rec.to_le_bytes());
                     self.trace_cursor = self.trace_cursor.wrapping_add(1);
                 }
+                5 => {
+                    // Release HBM slab range on `deallocate_device_memory` for hugepage slab recycling
+                    let (free_dev, free_hbm) = unpack_device_hbm_iova(desc.dst_iova);
+                    self.ensure_chip_hbm(free_dev)
+                        .lock()
+                        .deallocate_range(free_hbm, byte_len);
+                }
                 _ => {}
             }
 
@@ -543,6 +558,58 @@ impl VirtualDeviceState {
             self.bar0_csrs.insert(BAR0_CSR_HBM_DMA_RING_HEAD, head);
         }
         Ok(())
+    }
+
+    /// Advances the hardware cycle counter, `XPlane` trace ring cursor, and BAR0 DMA completion CSRs
+    /// for a fast-path DMA transfer, returning `(trace_ring_hbm_offset, trace_record_le_bytes, merged_sync_flag)`.
+    ///
+    /// # Arguments
+    ///
+    /// * `dma_cycles` - Simulated hardware DMA cycles elapsed.
+    /// * `byte_len` - Number of HBM bytes transferred.
+    /// * `unit_tag` - `XPlane` hardware trace unit tag (`3` = `PCIe` DMA, `4` = ICI RDMA).
+    /// * `completion_seq` - Monotonic DMA completion sequence number.
+    fn record_fast_dma_completion(
+        &mut self,
+        dma_cycles: u64,
+        byte_len: usize,
+        unit_tag: u32,
+        completion_seq: u32,
+    ) -> (u64, [u8; 32], u64) {
+        let start_c = self.cycle_counter;
+        self.cycle_counter = start_c.saturating_add(dma_cycles);
+        let cur_trace = self.trace_cursor;
+        let next_trace = cur_trace.wrapping_add(1);
+        self.trace_cursor = next_trace;
+        let rec = HardwareTraceRingRecord {
+            start_cycle: start_c,
+            duration_cycles: u32::try_from(dma_cycles).unwrap_or(1),
+            pc_offset: 0,
+            flops_retired: 0,
+            hbm_bytes_transferred: u32::try_from(byte_len).unwrap_or(u32::MAX),
+            unit_tag,
+        };
+        let head = self
+            .bar0_csrs
+            .get(&BAR0_CSR_HBM_DMA_RING_HEAD)
+            .copied()
+            .unwrap_or(0)
+            .wrapping_add(1);
+        let cur_sync = self
+            .bar0_csrs
+            .get(&BAR0_CSR_SYNC_FLAG_BASE)
+            .copied()
+            .unwrap_or(1);
+        let merged_sync = cur_sync.max(u64::from(completion_seq)).max(head);
+        self.bar0_csrs.insert(BAR0_CSR_HBM_DMA_RING_HEAD, head);
+        self.bar0_csrs.insert(BAR0_CSR_HBM_DMA_RING_TAIL, head);
+        self.bar0_csrs.insert(BAR0_CSR_SYNC_FLAG_BASE, merged_sync);
+        self.bar0_csrs
+            .insert(BAR0_CSR_TENSORCORE_SYNC_FLAG, merged_sync);
+        self.bar0_csrs
+            .insert(BAR0_CSR_XPLANE_TRACE_CURSOR, u64::from(next_trace));
+        let ring_off = HBM_XPLANE_TRACE_RING_BASE + u64::from(cur_trace & 1023) * 32;
+        (ring_off, rec.to_le_bytes(), merged_sync)
     }
 }
 
@@ -915,5 +982,167 @@ impl SyscallProvider for VirtualVfioGasketDevice {
 
     fn is_hardware_emulated_device(&self) -> bool {
         true
+    }
+
+    fn try_fast_execute_imem(
+        &self,
+        device_id: DeviceId,
+        imem_base: u64,
+        imem_len: usize,
+        cmem_len: usize,
+        sc_len: usize,
+        inputs: &[(u64, usize)],
+        outputs: &[(u64, usize)],
+        completion_seq: u32,
+        signal_irq: bool,
+    ) -> LibTpuResult<Option<u64>> {
+        let actual_imem = imem_base.max(HBM_IMEM_TENSORCORE_BASE);
+        let (generation, hbm, fabric, base_cycle, initial_cursor) = {
+            let mut st = self.state.lock();
+            let g = st.generation;
+            let h = st.ensure_chip_hbm(device_id);
+            let f = Arc::clone(&st.ici_fabric);
+            let bc = st.cycle_counter;
+            let tc = st.trace_cursor;
+            drop(st);
+            (g, h, f, bc, tc)
+        };
+        let mut cursor_copy = initial_cursor;
+        let summary = ArchitecturalBitStreamEngine::execute_from_hbm(
+            generation,
+            device_id,
+            &hbm,
+            Some(&fabric),
+            actual_imem,
+            imem_len,
+            cmem_len,
+            sc_len,
+            inputs,
+            outputs,
+            base_cycle,
+            &mut cursor_copy,
+        )?;
+        let trace_delta = cursor_copy.wrapping_sub(initial_cursor);
+        let mut st = self.state.lock();
+        let next_cursor = st.trace_cursor.wrapping_add(trace_delta);
+        st.trace_cursor = next_cursor;
+        st.cycle_counter = st.cycle_counter.saturating_add(summary.cycles_elapsed);
+        let rmap = ChipRegisterMap::for_generation(generation);
+        let pc_end = imem_len as u64;
+        let head = st
+            .bar0_csrs
+            .get(&BAR0_CSR_HBM_DMA_RING_HEAD)
+            .copied()
+            .unwrap_or(0)
+            .wrapping_add(1);
+        let cur_sync = st
+            .bar0_csrs
+            .get(&BAR0_CSR_SYNC_FLAG_BASE)
+            .copied()
+            .unwrap_or(1);
+        let merged_sync = cur_sync.max(u64::from(completion_seq)).max(head);
+        st.bar0_csrs
+            .insert(rmap.tc0_program_location_csr, actual_imem);
+        st.bar0_csrs.insert(rmap.tc0_pc_csr, pc_end);
+        st.bar0_csrs.insert(rmap.tc0_run_status_csr, 2);
+        st.bar0_csrs
+            .insert(rmap.tc1_program_location_csr(), actual_imem);
+        st.bar0_csrs.insert(rmap.tc1_pc_csr(), pc_end);
+        st.bar0_csrs.insert(rmap.tc1_run_status_csr(), 2);
+        st.bar0_csrs.insert(
+            rmap.sc0_run_status_csr,
+            1_u64 + u64::from(((summary.sc_instructions_retired as usize) | sc_len) > 0),
+        );
+        st.bar0_csrs
+            .insert(rmap.tc0_vwait_sync_flag_state_csr, merged_sync);
+        st.bar0_csrs.insert(BAR0_CSR_TENSORCORE_RUN_CONTROL, 1);
+        st.bar0_csrs.insert(BAR0_CSR_TENSORCORE_PC, pc_end);
+        st.bar0_csrs.insert(BAR0_CSR_TENSORCORE_STATUS, 1);
+        st.bar0_csrs.insert(BAR0_CSR_HBM_DMA_RING_HEAD, head);
+        st.bar0_csrs.insert(BAR0_CSR_HBM_DMA_RING_TAIL, head);
+        st.bar0_csrs.insert(BAR0_CSR_SYNC_FLAG_BASE, merged_sync);
+        st.bar0_csrs
+            .insert(BAR0_CSR_TENSORCORE_SYNC_FLAG, merged_sync);
+        st.bar0_csrs
+            .insert(BAR0_CSR_XPLANE_TRACE_CURSOR, u64::from(next_cursor));
+        if signal_irq {
+            st.signal_queue_os_eventfd(0);
+        }
+        drop(st);
+        Ok(Some(merged_sync))
+    }
+
+    fn try_fast_dma_h2d(
+        &self,
+        device_id: DeviceId,
+        dst_hbm_addr: u64,
+        data: &[u8],
+        completion_seq: u32,
+    ) -> Option<u64> {
+        let dma_cycles = ((data.len() as u64) / 4096).saturating_add(1);
+        let (hbm, ring_off, rec_bytes, merged_sync) = {
+            let mut st = self.state.lock();
+            let h = st.ensure_chip_hbm(device_id);
+            let (ro, rb, ms) =
+                st.record_fast_dma_completion(dma_cycles, data.len(), 3, completion_seq);
+            drop(st);
+            (h, ro, rb, ms)
+        };
+        let mut hbm_guard = hbm.lock();
+        hbm_guard.write_bytes(dst_hbm_addr, data);
+        hbm_guard.write_bytes(ring_off, &rec_bytes);
+        drop(hbm_guard);
+        Some(merged_sync)
+    }
+
+    fn try_fast_dma_d2h(
+        &self,
+        device_id: DeviceId,
+        src_hbm_addr: u64,
+        out: &mut [u8],
+        completion_seq: u32,
+    ) -> Option<u64> {
+        let dma_cycles = ((out.len() as u64) / 4096).saturating_add(1);
+        let (hbm, ring_off, rec_bytes, merged_sync) = {
+            let mut st = self.state.lock();
+            let h = st.ensure_chip_hbm(device_id);
+            let (ro, rb, ms) =
+                st.record_fast_dma_completion(dma_cycles, out.len(), 3, completion_seq);
+            drop(st);
+            (h, ro, rb, ms)
+        };
+        let mut hbm_guard = hbm.lock();
+        hbm_guard.read_into(src_hbm_addr, out);
+        hbm_guard.write_bytes(ring_off, &rec_bytes);
+        drop(hbm_guard);
+        Some(merged_sync)
+    }
+
+    fn try_fast_dma_d2d(
+        &self,
+        src_device: DeviceId,
+        src_hbm_addr: u64,
+        dst_device: DeviceId,
+        dst_hbm_addr: u64,
+        byte_len: usize,
+        completion_seq: u32,
+    ) -> Option<u64> {
+        let (src_store, dst_store, ring_off, rec_bytes, merged_sync) = {
+            let mut st = self.state.lock();
+            let s = st.ensure_chip_hbm(src_device);
+            let d = st.ensure_chip_hbm(dst_device);
+            let (ro, rb, ms) = st.record_fast_dma_completion(2, byte_len, 4, completion_seq);
+            drop(st);
+            (s, d, ro, rb, ms)
+        };
+        let payload = {
+            let mut src_guard = src_store.lock();
+            let bytes = src_guard.read_bytes(src_hbm_addr, byte_len);
+            src_guard.write_bytes(ring_off, &rec_bytes);
+            drop(src_guard);
+            bytes
+        };
+        dst_store.lock().write_owned_bytes(dst_hbm_addr, payload);
+        Some(merged_sync)
     }
 }

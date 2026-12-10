@@ -416,9 +416,17 @@ pub(super) unsafe fn handle_client_buffer_from_host_buffer(
                 .unwrap_or(ptr::null_mut());
             (DeviceId(0), d_ptr, m_ptr)
         };
-        let core_buf = client_ref
-            .inner
-            .buffer_from_host(dev_id, shape, &host_bytes)?;
+        let semantics =
+            libtpu_core::types::HostBufferSemantics::from_raw(args.host_buffer_semantics);
+        let is_contiguous_aligned = matches!(host_bytes, std::borrow::Cow::Borrowed(_))
+            && (args.data as usize).trailing_zeros() >= 12;
+        let core_buf = client_ref.inner.buffer_from_host_with_semantics(
+            dev_id,
+            shape,
+            &host_bytes,
+            semantics,
+            is_contiguous_aligned,
+        )?;
         args.done_with_host_buffer = ptr::null_mut();
         args.out_buffer = crate::pjrt_helpers::alloc_pooled_pjrt_buffer(PJRT_Buffer::new(
             core_buf, dev_ptr, mem_ptr,

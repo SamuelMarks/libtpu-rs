@@ -1302,3 +1302,11 @@ def test_graduation_telemetry_and_buffer_donation_options() -> None:
     assert 0.0 <= grad.cache_hit_rate_pct() <= 100.0
     synth_grad = tpumonitoring.GraduationTelemetry(1, 0, 0, 1, 8, 4, 3, 1, 2, 1, 5, 1, 9)
     assert synth_grad.cache_hit_rate_pct() == 75.0
+    frontier = libtpu.sdk.get_silicon_frontier_telemetry()
+    assert isinstance(frontier, libtpu.sdk.SiliconFrontierTelemetry)
+    assert frontier.unelided_execution_mode in (0, 1)
+    assert 0.0 <= frontier.unelided_flops_share_pct() <= 100.0
+    synth_frontier = tpumonitoring.SiliconFrontierTelemetry(
+        2, 1, 1, 0x0F, 4, 4, 3, 1024, 2, 5, 1, 300, 100
+    )
+    assert synth_frontier.unelided_flops_share_pct() == 75.0

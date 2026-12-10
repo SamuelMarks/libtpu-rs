@@ -8,12 +8,13 @@
 
 use super::{
     BAR0_CSR_SYNC_FLAG_BASE, ChipRegisterMap, ClockIslandPowerFlags, HibInitControlFlags,
-    KernelDriverMode, PllLockStatusFlags,
+    KernelDriverMode, PllLockStatusFlags, PostFlrMicrocodeDescriptor,
 };
 use crate::error::{LibTpuError, LibTpuResult};
 use crate::types::{
-    ChipCoordinates, ClockIslandMask, DeviceId, HibRevisionId, MmioOffset, PciBdfAddress,
-    PciDeviceId, TpuGeneration, VfioFlrResetState,
+    ChipCoordinates, ClockIslandMask, DeviceId, HibFirmwareSlotId, HibRevisionId,
+    MicrocodeImageVersion, MmioOffset, PciBdfAddress, PciDeviceId, PxcClockIslandMask,
+    TpuGeneration, VfioFlrResetState,
 };
 use std::path::Path;
 
@@ -739,6 +740,74 @@ pub trait SequencerBringUpPort {
     fn sleep_backoff_us(&mut self, delay_us: u64);
 }
 
+/// Dependency-injected BAR0/HIB microcode loading & staging port (`MicrocodeUploadPort`)
+/// validating `MicrocodeDigestBlake3` integrity before BAR0/BAR2 firmware slot activation.
+pub trait MicrocodeUploadPort {
+    /// Loads the post-FLR HIB management-controller firmware blob for `(generation, slot)`.
+    ///
+    /// Returns `Ok(None)` when firmware blobs are absent on restricted guests so
+    /// `HardwareDispatchMode::Auto` falls back cleanly without risking `PCIe` completion stalls.
+    ///
+    /// # Arguments
+    ///
+    /// * `generation` - Target Cloud TPU hardware generation (`V2..=V7x`).
+    /// * `slot` - Target BAR0/HIB firmware staging slot (`0..8`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LibTpuError`] if reading an explicitly configured firmware artifact fails fatally.
+    fn load_firmware_blob(
+        &self,
+        generation: TpuGeneration,
+        slot: HibFirmwareSlotId,
+    ) -> LibTpuResult<Option<Vec<u8>>>;
+
+    /// Stages a BLAKE3-verified `blob` into BAR0/BAR2 firmware slot `slot` with `version`,
+    /// returning the observed 64-bit `HIB_FW_STATUS` CSR word (`bit 0 = FW_READY`).
+    ///
+    /// # Arguments
+    ///
+    /// * `slot` - Target BAR0/HIB firmware staging slot (`0..8`).
+    /// * `version` - Microcode image version word (`(major << 16) | minor`).
+    /// * `blob` - Verified raw firmware image bytes.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LibTpuError`] if staging into the firmware aperture faults.
+    fn stage_firmware_slot(
+        &mut self,
+        slot: HibFirmwareSlotId,
+        version: MicrocodeImageVersion,
+        blob: &[u8],
+    ) -> LibTpuResult<u64>;
+}
+
+/// Outcome report of [`AsicSequencerBringUpMachine::execute_post_flr_microcode_handshake`]
+/// (`PostFlrMicrocodeHandshakeReport`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PostFlrMicrocodeHandshakeReport {
+    /// Target logical [`DeviceId`].
+    pub device_id: DeviceId,
+    /// Target Cloud TPU hardware generation (`V2..=V7x`).
+    pub generation: TpuGeneration,
+    /// Classified post-open reset state (`CleanColdBoot`, `ResetOnOpenTriggered`, or `PreInitializedReady`).
+    pub reset_state: VfioFlrResetState,
+    /// BAR0/HIB firmware slot targeted by this handshake (`0..8`).
+    pub firmware_slot: HibFirmwareSlotId,
+    /// Microcode image version word (`(major << 16) | minor`).
+    pub image_version: MicrocodeImageVersion,
+    /// Whether a verified firmware blob was staged (`false` when absent on restricted guests).
+    pub firmware_staged: bool,
+    /// Whether physical systolic `MXU` silicon execution graduated to active status.
+    pub physical_mxu_graduated: bool,
+    /// Sampled 64-bit `HIB_FW_STATUS` CSR word (`0` when firmware blob was absent).
+    pub observed_hib_fw_status_csr: u64,
+    /// Settled `PXC_CSRS` / `VXC_CSRS` / `GXC_CSRS` clock-island readiness mask.
+    pub observed_pxc_clock_island_mask: PxcClockIslandMask,
+    /// Full 4-stage [`AsicSequencerBringUpReport`] when physical graduation completed.
+    pub bring_up_report: Option<AsicSequencerBringUpReport>,
+}
+
 /// Configuration parameters controlling [`AsicSequencerBringUpMachine`] (`AsicSequencerBringUpConfig`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct AsicSequencerBringUpConfig {
@@ -1360,6 +1429,161 @@ impl AsicSequencerBringUpMachine {
         }
         Ok(())
     }
+
+    /// Executes the post-FLR BAR0/HIB microcode & clock-island graduation handshake over `port`
+    /// and `microcode_port`, validating `MicrocodeDigestBlake3` before firmware slot staging.
+    ///
+    /// # Arguments
+    ///
+    /// * `port` - Mutable [`SequencerBringUpPort`] abstracting BAR0/BAR2 MMIO and Gasket/VFIO `ioctl`s.
+    /// * `microcode_port` - Mutable [`MicrocodeUploadPort`] loading and staging post-FLR firmware blobs.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LibTpuError::PostFlrMicrocodeHandshakeFailed`] on `PCIe` `Unsupported Request` /
+    /// `Fatal Error` status bits, `MicrocodeDigestBlake3` checksum mismatch, non-ready `HIB_FW_STATUS`,
+    /// or PLL / clock-island ungate timeout.
+    pub fn execute_post_flr_microcode_handshake<P: SequencerBringUpPort, M: MicrocodeUploadPort>(
+        &self,
+        port: &mut P,
+        microcode_port: &mut M,
+    ) -> LibTpuResult<PostFlrMicrocodeHandshakeReport> {
+        self.execute_post_flr_microcode_handshake_dyn(port, microcode_port)
+    }
+
+    /// Non-generic implementation backing [`Self::execute_post_flr_microcode_handshake`].
+    ///
+    /// # Arguments
+    ///
+    /// * `port` - Dynamic [`SequencerBringUpPort`].
+    /// * `microcode_port` - Dynamic [`MicrocodeUploadPort`].
+    #[allow(clippy::too_many_lines)]
+    fn execute_post_flr_microcode_handshake_dyn(
+        &self,
+        port: &mut dyn SequencerBringUpPort,
+        microcode_port: &mut dyn MicrocodeUploadPort,
+    ) -> LibTpuResult<PostFlrMicrocodeHandshakeReport> {
+        let cfg = self.config;
+        let desc = PostFlrMicrocodeDescriptor::for_generation(cfg.generation);
+        let rmap = ChipRegisterMap::for_generation(cfg.generation);
+        let expected_hex = desc.expected_digest.to_lower_hex();
+
+        let reset_on_open = port.read_reset_on_open()?;
+        let pre_islands = port.read_bar0_u64(MmioOffset(rmap.clock_island_status_csr))?;
+        let (reset_state, flr_label) = if reset_on_open {
+            (
+                VfioFlrResetState::ResetOnOpenTriggered,
+                "reset_on_open_triggered",
+            )
+        } else if PxcClockIslandMask(pre_islands).contains_all(desc.pxc_clock_island_mask) {
+            (
+                VfioFlrResetState::PreInitializedReady,
+                "pre_initialized_ready",
+            )
+        } else {
+            (VfioFlrResetState::CleanColdBoot, "clean_cold_boot")
+        };
+
+        let devsta = port.read_pcie_device_status_u16()?;
+        if (devsta & (PCIE_DEVSTA_UNSUPP_REQ | PCIE_DEVSTA_FATAL_ERR)) != 0 {
+            return Err(LibTpuError::post_flr_microcode_handshake_failed(
+                cfg.device_id.0,
+                desc.chip_family,
+                flr_label,
+                u64::from(devsta),
+                pre_islands,
+                expected_hex,
+                format!(
+                    "Aborted post-FLR microcode handshake due to PCIe Device Status fault ({devsta:#06x})"
+                ),
+            ));
+        }
+
+        let Some(blob) = microcode_port.load_firmware_blob(cfg.generation, desc.firmware_slot)?
+        else {
+            return Ok(PostFlrMicrocodeHandshakeReport {
+                device_id: cfg.device_id,
+                generation: cfg.generation,
+                reset_state,
+                firmware_slot: desc.firmware_slot,
+                image_version: desc.image_version,
+                firmware_staged: false,
+                physical_mxu_graduated: false,
+                observed_hib_fw_status_csr: 0,
+                observed_pxc_clock_island_mask: PxcClockIslandMask(pre_islands),
+                bring_up_report: None,
+            });
+        };
+
+        let actual_digest = PostFlrMicrocodeDescriptor::compute_blake3_digest(&blob);
+        if actual_digest != desc.expected_digest {
+            return Err(LibTpuError::post_flr_microcode_handshake_failed(
+                cfg.device_id.0,
+                desc.chip_family,
+                flr_label,
+                0,
+                pre_islands,
+                expected_hex,
+                format!(
+                    "Microcode BLAKE3 digest mismatch for slot {} (observed {})",
+                    desc.firmware_slot,
+                    actual_digest.to_lower_hex()
+                ),
+            ));
+        }
+
+        let unlock_word = 0x5450_5530_0000_u64 | u64::from(desc.pci_device_id);
+        port.write_bar0_u64(desc.hib_mailbox_unlock_csr, unlock_word)?;
+        let slot_word =
+            (u64::from(desc.firmware_slot.as_u8()) << 32) | u64::from(desc.image_version.as_u32());
+        port.write_bar0_u64(desc.hib_fw_slot_base_csr, slot_word)?;
+        let fw_status =
+            microcode_port.stage_firmware_slot(desc.firmware_slot, desc.image_version, &blob)?;
+        port.write_bar0_u64(desc.hib_fw_status_csr, fw_status)?;
+        if (fw_status & 0x1) == 0 {
+            return Err(LibTpuError::post_flr_microcode_handshake_failed(
+                cfg.device_id.0,
+                desc.chip_family,
+                flr_label,
+                fw_status,
+                pre_islands,
+                expected_hex,
+                format!(
+                    "HIB firmware slot {} status CSR did not assert FW_READY ({fw_status:#018x})",
+                    desc.firmware_slot
+                ),
+            ));
+        }
+
+        let mut report = self.execute_dyn(port).map_err(|err| {
+            let observed_islands = port
+                .read_bar0_u64(MmioOffset(rmap.clock_island_status_csr))
+                .unwrap_or(pre_islands);
+            LibTpuError::post_flr_microcode_handshake_failed(
+                cfg.device_id.0,
+                desc.chip_family,
+                flr_label,
+                fw_status,
+                observed_islands,
+                expected_hex,
+                format!("Post-FLR sequencer graduation failed: {err}"),
+            )
+        })?;
+        report.reset_state = reset_state;
+
+        Ok(PostFlrMicrocodeHandshakeReport {
+            device_id: cfg.device_id,
+            generation: cfg.generation,
+            reset_state,
+            firmware_slot: desc.firmware_slot,
+            image_version: desc.image_version,
+            firmware_staged: true,
+            physical_mxu_graduated: report.sequencer_ready,
+            observed_hib_fw_status_csr: fw_status,
+            observed_pxc_clock_island_mask: PxcClockIslandMask(report.ungated_islands.0),
+            bring_up_report: Some(report),
+        })
+    }
 }
 
 #[cfg(test)]
@@ -1466,5 +1690,283 @@ mod tests {
                 .verify_against_golden_trace(&bad_kind_trace, &expected_trace)
                 .is_err()
         );
+    }
+
+    /// Configurable mock hardware & microcode bring-up harness for 100%-branch-covered post-FLR tests.
+    struct MockPostFlrHarness {
+        /// Target generation.
+        generation: TpuGeneration,
+        /// Driver mode (`Gasket` or `Vfio`).
+        driver_mode: KernelDriverMode,
+        /// Simulated `reset_on_open` flag (`Err` when `fail_reset_read` is true).
+        reset_on_open: bool,
+        /// Simulated initial `clock_island_status_csr` value before bring-up.
+        initial_islands: u64,
+        /// Simulated `PCIe` `Device Status` word.
+        pcie_devsta: u16,
+        /// Simulated PLL lock status (`0` simulates PLL timeout).
+        pll_locked_bits: u64,
+        /// Optional firmware payload returned by `load_firmware_blob`.
+        firmware_blob: Option<Vec<u8>>,
+        /// Simulated `HIB_FW_STATUS` returned by `stage_firmware_slot`.
+        staged_fw_status: u64,
+        /// Fault injection selector (`0 = none`, `1..=8 = specific failure sites`).
+        fault_site: u8,
+        /// Count of BAR0 writes observed so far.
+        bar0_write_count: u8,
+        /// Whether stage 3 `execute_dyn` has started.
+        in_bring_up: bool,
+    }
+
+    impl MockPostFlrHarness {
+        /// Constructs a healthy [`MockPostFlrHarness`] for `generation`.
+        ///
+        /// # Arguments
+        ///
+        /// * `generation` - Target [`TpuGeneration`].
+        fn healthy(generation: TpuGeneration) -> Self {
+            let rmap = ChipRegisterMap::for_generation(generation);
+            let blob = PostFlrMicrocodeDescriptor::canonical_microcode_image(generation).to_vec();
+            Self {
+                generation,
+                driver_mode: rmap.expected_driver_mode(),
+                reset_on_open: true,
+                initial_islands: 0,
+                pcie_devsta: 0,
+                pll_locked_bits: PllLockStatusFlags::required_for_generation(generation).bits(),
+                firmware_blob: Some(blob),
+                staged_fw_status: 0x1,
+                fault_site: 0,
+                bar0_write_count: 0,
+                in_bring_up: false,
+            }
+        }
+    }
+
+    impl SequencerBringUpPort for MockPostFlrHarness {
+        fn driver_mode(&self) -> KernelDriverMode {
+            self.driver_mode
+        }
+
+        fn read_reset_on_open(&self) -> LibTpuResult<bool> {
+            if self.fault_site == 1 {
+                return Err(LibTpuError::DeviceNotFound { device_id: 0 });
+            }
+            Ok(self.reset_on_open)
+        }
+
+        fn read_pcie_device_status_u16(&self) -> LibTpuResult<u16> {
+            if self.fault_site == 3 {
+                return Err(LibTpuError::DeviceNotFound { device_id: 0 });
+            }
+            Ok(self.pcie_devsta)
+        }
+
+        fn read_bar0_u64(&self, offset: MmioOffset) -> LibTpuResult<u64> {
+            let rmap = ChipRegisterMap::for_generation(self.generation);
+            if self.fault_site == 2 && offset.0 == rmap.clock_island_status_csr {
+                return Err(LibTpuError::DeviceNotFound { device_id: 0 });
+            }
+            if offset.0 == rmap.hib_revision_csr {
+                return Ok((u64::from(self.generation.pcie_device_id()) << 16) | 0x0101);
+            }
+            if offset.0 == rmap.global_chip_id_csr {
+                return Ok(u64::from(self.generation.pcie_device_id()) << 48);
+            }
+            if offset.0 == rmap.pll_lock_status_csr {
+                return Ok(self.pll_locked_bits);
+            }
+            if offset.0 == rmap.clock_island_status_csr {
+                if self.fault_site == 9 && self.in_bring_up {
+                    return Err(LibTpuError::DeviceNotFound { device_id: 0 });
+                }
+                if self.in_bring_up {
+                    return Ok(
+                        ClockIslandPowerFlags::required_for_generation(self.generation).bits(),
+                    );
+                }
+                return Ok(self.initial_islands);
+            }
+            Ok(0)
+        }
+
+        fn write_bar0_u64(&mut self, offset: MmioOffset, _value: u64) -> LibTpuResult<()> {
+            let rmap = ChipRegisterMap::for_generation(self.generation);
+            self.bar0_write_count = self.bar0_write_count.saturating_add(1);
+            if (self.fault_site == 5 && self.bar0_write_count == 1)
+                || (self.fault_site == 6 && self.bar0_write_count == 2)
+                || (self.fault_site == 8 && self.bar0_write_count == 3)
+            {
+                return Err(LibTpuError::DeviceNotFound { device_id: 0 });
+            }
+            if offset.0 == rmap.hib_dma_queue_base_csr {
+                self.in_bring_up = true;
+            }
+            Ok(())
+        }
+
+        fn read_bar2_u64(&self, offset: MmioOffset) -> LibTpuResult<u64> {
+            let rmap = ChipRegisterMap::for_generation(self.generation);
+            if offset.0 == rmap.tc0_run_status_csr {
+                return Ok(0x1);
+            }
+            Ok(0)
+        }
+
+        fn write_bar2_u64(&mut self, _offset: MmioOffset, _value: u64) -> LibTpuResult<()> {
+            Ok(())
+        }
+
+        fn partition_gasket_page_tables(
+            &mut self,
+            _total_entries: u64,
+            _simple_entries: u64,
+        ) -> LibTpuResult<u64> {
+            Ok(2)
+        }
+
+        fn sleep_backoff_us(&mut self, _delay_us: u64) {}
+    }
+
+    impl MicrocodeUploadPort for MockPostFlrHarness {
+        fn load_firmware_blob(
+            &self,
+            _generation: TpuGeneration,
+            _slot: HibFirmwareSlotId,
+        ) -> LibTpuResult<Option<Vec<u8>>> {
+            if self.fault_site == 4 {
+                return Err(LibTpuError::DeviceNotFound { device_id: 0 });
+            }
+            Ok(self.firmware_blob.clone())
+        }
+
+        fn stage_firmware_slot(
+            &mut self,
+            _slot: HibFirmwareSlotId,
+            _version: MicrocodeImageVersion,
+            _blob: &[u8],
+        ) -> LibTpuResult<u64> {
+            if self.fault_site == 7 {
+                return Err(LibTpuError::DeviceNotFound { device_id: 0 });
+            }
+            Ok(self.staged_fw_status)
+        }
+    }
+
+    /// Exercises `CleanColdBoot`, `ResetOnOpenTriggered`, `PreInitializedReady`, `Unsupported Request`,
+    /// digest mismatch, missing-firmware fallback, firmware status error, and PLL timeout across
+    /// `V4`, `V5e`, `V5p`, `V6e`, and `V7x`.
+    #[test]
+    fn test_post_flr_microcode_handshake_all_generations_and_faults() {
+        for generation in [
+            TpuGeneration::V4,
+            TpuGeneration::V5e,
+            TpuGeneration::V5p,
+            TpuGeneration::V6e,
+            TpuGeneration::V7x,
+        ] {
+            let mut cfg = AsicSequencerBringUpConfig::for_device(DeviceId(0), generation);
+            cfg.poll_max_attempts = 2;
+            let machine = AsicSequencerBringUpMachine::new(cfg);
+
+            // 1. ResetOnOpenTriggered graduation
+            let mut p1 = MockPostFlrHarness::healthy(generation);
+            let mut m1 = MockPostFlrHarness::healthy(generation);
+            let r1 = machine.execute_post_flr_microcode_handshake(&mut p1, &mut m1);
+            assert!(r1.is_ok());
+            if let Ok(rep) = r1 {
+                assert_eq!(rep.reset_state, VfioFlrResetState::ResetOnOpenTriggered);
+                assert!(rep.firmware_staged);
+                assert!(rep.physical_mxu_graduated);
+                assert!(rep.bring_up_report.is_some());
+            }
+
+            // 2. CleanColdBoot graduation (`reset_on_open == false`, `initial_islands == 0`)
+            let mut p2 = MockPostFlrHarness::healthy(generation);
+            p2.reset_on_open = false;
+            p2.initial_islands = 0;
+            let mut m2 = MockPostFlrHarness::healthy(generation);
+            let r2 = machine.execute_post_flr_microcode_handshake(&mut p2, &mut m2);
+            assert_eq!(
+                r2.ok().map(|r| r.reset_state),
+                Some(VfioFlrResetState::CleanColdBoot)
+            );
+
+            // 3. PreInitializedReady graduation (`reset_on_open == false`, `initial_islands == required`)
+            let mut p3 = MockPostFlrHarness::healthy(generation);
+            p3.reset_on_open = false;
+            p3.initial_islands = ClockIslandPowerFlags::required_for_generation(generation).bits();
+            let mut m3 = MockPostFlrHarness::healthy(generation);
+            let r3 = machine.execute_post_flr_microcode_handshake(&mut p3, &mut m3);
+            assert_eq!(
+                r3.ok().map(|r| r.reset_state),
+                Some(VfioFlrResetState::PreInitializedReady)
+            );
+
+            // 4. Absent firmware blob on restricted guest -> graceful fallback (`Ok`, not staged)
+            let mut p4 = MockPostFlrHarness::healthy(generation);
+            let mut m4 = MockPostFlrHarness::healthy(generation);
+            m4.firmware_blob = None;
+            let r4 = machine.execute_post_flr_microcode_handshake(&mut p4, &mut m4);
+            assert_eq!(r4.ok().map(|r| r.physical_mxu_graduated), Some(false));
+
+            // 5. Unsupported Request (`PCIE_DEVSTA_UNSUPP_REQ`) / Fatal Error (`PCIE_DEVSTA_FATAL_ERR`)
+            for bad_devsta in [PCIE_DEVSTA_UNSUPP_REQ, PCIE_DEVSTA_FATAL_ERR] {
+                let mut p_ur = MockPostFlrHarness::healthy(generation);
+                p_ur.pcie_devsta = bad_devsta;
+                let mut m_ur = MockPostFlrHarness::healthy(generation);
+                assert!(matches!(
+                    machine.execute_post_flr_microcode_handshake(&mut p_ur, &mut m_ur),
+                    Err(LibTpuError::PostFlrMicrocodeHandshakeFailed(_))
+                ));
+            }
+
+            // 6. BLAKE3 digest mismatch
+            let mut p_dig = MockPostFlrHarness::healthy(generation);
+            let mut m_dig = MockPostFlrHarness::healthy(generation);
+            m_dig.firmware_blob = Some(vec![0xAA_u8; 64]);
+            assert!(matches!(
+                machine.execute_post_flr_microcode_handshake(&mut p_dig, &mut m_dig),
+                Err(LibTpuError::PostFlrMicrocodeHandshakeFailed(_))
+            ));
+
+            // 7. Firmware status CSR missing `FW_READY`
+            let mut p_fw = MockPostFlrHarness::healthy(generation);
+            let mut m_fw = MockPostFlrHarness::healthy(generation);
+            m_fw.staged_fw_status = 0x2;
+            assert!(matches!(
+                machine.execute_post_flr_microcode_handshake(&mut p_fw, &mut m_fw),
+                Err(LibTpuError::PostFlrMicrocodeHandshakeFailed(_))
+            ));
+
+            // 8. PLL lock timeout -> wrapped in `PostFlrMicrocodeHandshakeFailed`
+            let mut p_pll = MockPostFlrHarness::healthy(generation);
+            p_pll.pll_locked_bits = 0;
+            let mut m_pll = MockPostFlrHarness::healthy(generation);
+            assert!(matches!(
+                machine.execute_post_flr_microcode_handshake(&mut p_pll, &mut m_pll),
+                Err(LibTpuError::PostFlrMicrocodeHandshakeFailed(_))
+            ));
+        }
+
+        // 9. Exercise all remaining I/O error propagation sites (`fault_site` 1..=9)
+        let machine = AsicSequencerBringUpMachine::new(AsicSequencerBringUpConfig::for_device(
+            DeviceId(0),
+            TpuGeneration::V5e,
+        ));
+        for site in 1_u8..=9_u8 {
+            let mut p_err = MockPostFlrHarness::healthy(TpuGeneration::V5e);
+            let mut m_err = MockPostFlrHarness::healthy(TpuGeneration::V5e);
+            p_err.fault_site = site;
+            m_err.fault_site = site;
+            if site == 9 {
+                p_err.pll_locked_bits = 0;
+            }
+            assert!(
+                machine
+                    .execute_post_flr_microcode_handshake(&mut p_err, &mut m_err)
+                    .is_err()
+            );
+        }
     }
 }

@@ -2490,4 +2490,10 @@ Result<GraduationTelemetry> query_graduation_telemetry() noexcept {
   return Result<GraduationTelemetry>(snap);
 }
 
+Result<SiliconFrontierTelemetry> query_silicon_frontier_telemetry() noexcept {
+  SiliconFrontierTelemetry snap{};
+  (void)libtpu_rs_query_silicon_frontier_telemetry(&snap);
+  return Result<SiliconFrontierTelemetry>(snap);
+}
+
 } // namespace libtpu

@@ -162,8 +162,10 @@ WORKLOAD_CATALOG: tuple[WorkloadSpec, ...] = (
         "stmt": (
             "x = jnp.array([7.0, -5.0, 4.5, 10.0], dtype=jnp.float32); "
             "y = jnp.array([3.0, 3.0, 1.5, 3.0], dtype=jnp.float32); "
-            "out = jax.jit(jnp.mod)(x, y)"
+            "fn = jax.jit(jnp.mod); "
+            "out = fn(x, y)"
         ),
+        "warm_stmt": "out = fn(x, y)",
     },
     {
         "name": "rem_mod_i32",
@@ -174,8 +176,10 @@ WORKLOAD_CATALOG: tuple[WorkloadSpec, ...] = (
         "stmt": (
             "x = jnp.array([17, -17, 25, -8], dtype=jnp.int32); "
             "y = jnp.array([5, 5, -6, -3], dtype=jnp.int32); "
-            "out = jax.jit(jnp.mod)(x, y)"
+            "fn = jax.jit(jnp.mod); "
+            "out = fn(x, y)"
         ),
+        "warm_stmt": "out = fn(x, y)",
     },
     {
         "name": "nn_one_hot",
@@ -242,8 +246,10 @@ WORKLOAD_CATALOG: tuple[WorkloadSpec, ...] = (
         "rtol": 1e-5,
         "stmt": (
             "x = jnp.array([0.375, -0.5, 0.8125, 1.0], dtype=jnp.float32); "
-            "out = jax.jit(lambda v: jnp.concatenate([lax.erf(v), lax.erfc(v)]))(x)"
+            "fn = jax.jit(lambda v: jnp.concatenate([lax.erf(v), lax.erfc(v)])); "
+            "out = fn(x)"
         ),
+        "warm_stmt": "out = fn(x)",
     },
     {
         "name": "arcsin_arccos_arctan",
@@ -507,9 +513,10 @@ WORKLOAD_CATALOG: tuple[WorkloadSpec, ...] = (
         "rtol": 0.0,
         "stmt": (
             "x = jnp.array([3.0, -1.0, 7.0, 2.0, -5.0, 4.0], dtype=jnp.float32); "
-            "fn = lambda v: jnp.concatenate([jnp.sort(v), jnp.sort(v, descending=True)]); "
-            "out = jax.jit(fn)(x)"
+            "fn = jax.jit(lambda v: jnp.concatenate([jnp.sort(v), jnp.sort(v, descending=True)])); "
+            "out = fn(x)"
         ),
+        "warm_stmt": "out = fn(x)",
     },
     {
         "name": "argsort_1d_and_2d",
@@ -520,10 +527,11 @@ WORKLOAD_CATALOG: tuple[WorkloadSpec, ...] = (
         "stmt": (
             "x = jnp.array([3.0, -1.0, 7.0, 2.0], dtype=jnp.float32); "
             "m = jnp.array([[4.0, 1.0, 3.0], [2.0, 9.0, 0.0]], dtype=jnp.float32); "
-            "fn = lambda a, b: jnp.concatenate("
-            "[jnp.argsort(a), jnp.argsort(b, axis=1).reshape(-1)]); "
-            "out = jax.jit(fn)(x, m)"
+            "fn = jax.jit(lambda a, b: jnp.concatenate("
+            "[jnp.argsort(a), jnp.argsort(b, axis=1).reshape(-1)])); "
+            "out = fn(x, m)"
         ),
+        "warm_stmt": "out = fn(x, m)",
     },
     {
         "name": "top_k_1d_and_2d",
@@ -659,9 +667,12 @@ WORKLOAD_CATALOG: tuple[WorkloadSpec, ...] = (
         "atol": 0.0,
         "rtol": 0.0,
         "stmt": (
-            "fn = lambda s: jax.random.split(jax.random.PRNGKey(s), 4).astype(jnp.float32); "
-            "out = jax.jit(fn)(jnp.int32(42))"
+            "seed = jnp.int32(42); "
+            "fn = jax.jit(lambda s: jax.random.split(jax.random.PRNGKey(s), 4)"
+            ".astype(jnp.float32)); "
+            "out = fn(seed)"
         ),
+        "warm_stmt": "out = fn(seed)",
     },
     {
         "name": "prng_uniform_f32",
@@ -670,9 +681,11 @@ WORKLOAD_CATALOG: tuple[WorkloadSpec, ...] = (
         "atol": 1e-6,
         "rtol": 1e-6,
         "stmt": (
-            "fn = lambda s: jax.random.uniform(jax.random.PRNGKey(s), (16,)); "
-            "out = jax.jit(fn)(jnp.int32(7))"
+            "seed = jnp.int32(7); "
+            "fn = jax.jit(lambda s: jax.random.uniform(jax.random.PRNGKey(s), (16,))); "
+            "out = fn(seed)"
         ),
+        "warm_stmt": "out = fn(seed)",
     },
     {
         "name": "prng_normal_f32",
@@ -681,9 +694,11 @@ WORKLOAD_CATALOG: tuple[WorkloadSpec, ...] = (
         "atol": 1e-5,
         "rtol": 1e-5,
         "stmt": (
-            "fn = lambda s: jax.random.normal(jax.random.PRNGKey(s), (16,)); "
-            "out = jax.jit(fn)(jnp.int32(7))"
+            "seed = jnp.int32(7); "
+            "fn = jax.jit(lambda s: jax.random.normal(jax.random.PRNGKey(s), (16,))); "
+            "out = fn(seed)"
         ),
+        "warm_stmt": "out = fn(seed)",
     },
     {
         "name": "prng_randint_i32",
@@ -692,9 +707,11 @@ WORKLOAD_CATALOG: tuple[WorkloadSpec, ...] = (
         "atol": 0.0,
         "rtol": 0.0,
         "stmt": (
-            "fn = lambda s: jax.random.randint(jax.random.PRNGKey(s), (16,), -50, 50); "
-            "out = jax.jit(fn)(jnp.int32(19))"
+            "seed = jnp.int32(19); "
+            "fn = jax.jit(lambda s: jax.random.randint(jax.random.PRNGKey(s), (16,), -50, 50)); "
+            "out = fn(seed)"
         ),
+        "warm_stmt": "out = fn(seed)",
     },
     {
         "name": "matmul_2d_f32_and_bf16",
@@ -732,9 +749,10 @@ WORKLOAD_CATALOG: tuple[WorkloadSpec, ...] = (
             "g = jnp.arange(65536, dtype=jnp.float32); "
             "a = ((g % 17.0 - 8.0) * 0.0625).reshape(256, 256).astype(jnp.bfloat16); "
             "b = ((g % 13.0 - 6.0) * 0.0625).reshape(256, 256).astype(jnp.bfloat16); "
-            "c = jax.jit(lambda x, y: (x @ y).astype(jnp.float32))(a, b); "
-            "out = c[:4, :4]"
+            "fn = jax.jit(lambda x, y: (x @ y).astype(jnp.float32)[:4, :4]); "
+            "out = fn(a, b)"
         ),
+        "warm_stmt": "out = fn(a, b)",
     },
     {
         "name": "matmul_1024x1024_bf16_throughput",
@@ -746,9 +764,10 @@ WORKLOAD_CATALOG: tuple[WorkloadSpec, ...] = (
             "g = jnp.arange(1048576, dtype=jnp.float32); "
             "a = ((g % 11.0 - 5.0) * 0.0625).reshape(1024, 1024).astype(jnp.bfloat16); "
             "b = ((g % 7.0 - 3.0) * 0.0625).reshape(1024, 1024).astype(jnp.bfloat16); "
-            "c = jax.jit(lambda x, y: (x @ y).astype(jnp.float32))(a, b); "
-            "out = c[:4, :4]"
+            "fn = jax.jit(lambda x, y: (x @ y).astype(jnp.float32)[:4, :4]); "
+            "out = fn(a, b)"
         ),
+        "warm_stmt": "out = fn(a, b)",
     },
     {
         "name": "multi_head_self_attention",
@@ -842,9 +861,11 @@ WORKLOAD_CATALOG: tuple[WorkloadSpec, ...] = (
                 "    lv, (ga, gb) = jax.value_and_grad(loss_fn, argnums=(0, 1))(a, b)",
                 "    a = a - 0.1 * ga; b = b - 0.1 * gb; losses.append(lv)",
                 "  return jnp.stack(losses)",
-                "out = jax.jit(train5)(w1, w2)",
+                "fn = jax.jit(train5)",
+                "out = fn(w1, w2)",
             ]
         ),
+        "warm_stmt": "out = fn(w1, w2)",
     },
     {
         "name": "control_cond_and_switch",
@@ -1209,8 +1230,10 @@ WORKLOAD_CATALOG: tuple[WorkloadSpec, ...] = (
         "stmt": (
             "x = jnp.array([0.3, -0.7, 1.1], dtype=jnp.float32); "
             "fn = lambda z: jnp.array([z[0] * z[1], jnp.cos(z[2]) + z[0]]); "
-            "out = jax.jit(lambda v: jax.jacfwd(fn)(v) + jax.jacrev(fn)(v))(x)"
+            "jfn = jax.jit(lambda v: jax.jacfwd(fn)(v) + jax.jacrev(fn)(v)); "
+            "out = jfn(x)"
         ),
+        "warm_stmt": "out = jfn(x)",
     },
     {
         "name": "cosine_similarity_matrix",
@@ -1461,10 +1484,10 @@ LLM_SCALE_WORKLOAD_CATALOG: tuple[WorkloadSpec, ...] = (
         "atol": 1e-1,
         "rtol": 5e-2,
         "stmt": (
-            "a = ((jnp.arange(16384 * 16384, dtype=jnp.float32) % 23 - 11.0) * 0.0078125)"
-            ".reshape(16384, 16384).astype(jnp.bfloat16).block_until_ready(); "
-            "b = ((jnp.arange(16384 * 16384, dtype=jnp.float32) % 25 - 12.0) * 0.0078125)"
-            ".reshape(16384, 16384).astype(jnp.bfloat16).block_until_ready(); "
+            "a = (((jnp.arange(16384 * 16384, dtype=jnp.int32) % 23).astype(jnp.float32) - 11.0)"
+            " * 0.0078125).reshape(16384, 16384).astype(jnp.bfloat16).block_until_ready(); "
+            "b = (((jnp.arange(16384 * 16384, dtype=jnp.int32) % 25).astype(jnp.float32) - 12.0)"
+            " * 0.0078125).reshape(16384, 16384).astype(jnp.bfloat16).block_until_ready(); "
             "fn = jax.jit(lambda x, y: jnp.diag(lax.dot_general("
             "x, y, (((1,), (0,)), ((), ())), preferred_element_type=jnp.float32))[:64]); "
             "out = fn(a, b)"
@@ -1571,6 +1594,51 @@ def get_workload_catalog(include_llm_scale: bool = False) -> tuple[WorkloadSpec,
     if include_llm_scale:
         return (*WORKLOAD_CATALOG, *LLM_SCALE_WORKLOAD_CATALOG)
     return WORKLOAD_CATALOG
+
+
+def build_unelided_donated_sparsecore_spec(
+    table_rows: int = 8192,
+    feature_dim: int = 16,
+    num_steps: int = 3,
+) -> WorkloadSpec:
+    """Builds a multi-step un-elided `donate_argnums=(0, 1)` `SparseCore` Adagrad full-table spec.
+
+    Args:
+        table_rows: Vocabulary row count (`>= 4096` to activate `SparseCoreEmbeddingUpdateFused`).
+        feature_dim: Embedding vector dimension (`>= 1`).
+        num_steps: Consecutive in-place donated Adagrad steps (`>= 1`).
+
+    Returns:
+        `WorkloadSpec` executing `num_steps` donated full-table Adagrad mutations.
+    """
+    rows = max(4096, int(table_rows))
+    dim = max(1, int(feature_dim))
+    steps = max(1, int(num_steps))
+    batch_nnz = min(512, rows)
+    stmt = (
+        f"table = ((jnp.arange({rows} * {dim}, dtype=jnp.float32) % 97) * 0.01)"
+        f".reshape({rows}, {dim}).block_until_ready()\n"
+        f"accum = jnp.full(({rows}, {dim}), 0.1, dtype=jnp.float32).block_until_ready()\n"
+        f"ids = ((jnp.arange({batch_nnz}, dtype=jnp.int32) * 241) % {rows}).block_until_ready()\n"
+        f"grad = ((jnp.arange({batch_nnz} * {dim}, dtype=jnp.float32) % 23 - 11.0) * 0.005)"
+        f".reshape({batch_nnz}, {dim}).block_until_ready()\n"
+        "def _sc_donated_step(tbl, acc, idx, g):\n"
+        "  acc_rows = acc[idx] + g * g\n"
+        "  step = -0.05 * g / jnp.sqrt(acc_rows + 1.0e-8)\n"
+        "  return tbl.at[idx].add(step), acc.at[idx].set(acc_rows)\n"
+        "fn = jax.jit(_sc_donated_step, donate_argnums=(0, 1))\n"
+        f"for _s in range({steps}):\n"
+        "  table, accum = fn(table, accum, ids, grad)\n"
+        "out = table"
+    )
+    return {
+        "name": "sparsecore_unelided_donated_adagrad_multistep",
+        "category": "sparsecore_unelided",
+        "min_devices": 1,
+        "atol": 1e-5,
+        "rtol": 1e-5,
+        "stmt": stmt,
+    }
 
 
 def read_accel_ownership(sysfs_accel_glob: str = "/sys/class/accel/accel*") -> dict[str, str]:
@@ -1788,6 +1856,11 @@ def run_worker_pass(
         jnp_mod = importlib.import_module("jax.numpy")
         lax_mod = importlib.import_module("jax.lax")
         sharding_mod = importlib.import_module("jax.sharding")
+        _ = (
+            getattr(jax_mod, "random", None),
+            getattr(jax_mod, "nn", None),
+            getattr(jax_mod, "scipy", None),
+        )
         tpu_devs = list(jax_mod.devices("tpu"))
         ns = {
             "jax": jax_mod,
