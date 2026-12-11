@@ -1248,6 +1248,34 @@ mod tests {
                         .unwrap_or_default();
                     let _ = front_arr[0];
                 }
+                if let Ok(pmu_f) = sdk_mod.getattr("get_pmu_telemetry_snapshot") {
+                    let pmu_default: [u64; 21] =
+                        pmu_f.call0().and_then(|v| v.extract()).unwrap_or([0; 21]);
+                    assert_eq!(pmu_default[0], 0);
+                    let pmu_dev1: [u64; 21] = pmu_f
+                        .call1((1_u32,))
+                        .and_then(|v| v.extract())
+                        .unwrap_or([0; 21]);
+                    assert_eq!(pmu_dev1[0], 1);
+                    assert!(pmu_f.call1((64_u32,)).is_err());
+                    assert!(pmu_f.call1(("bad_dev",)).is_err());
+                }
+                if let Ok(bar2_f) = sdk_mod.getattr("get_vfio_bar2_stats") {
+                    let bar2_arr: [u64; 7] =
+                        bar2_f.call0().and_then(|v| v.extract()).unwrap_or([0; 7]);
+                    let _ = bar2_arr[0];
+                }
+                if let Ok(pmu_md) = sdk_mod.getattr("build_pmu_stall_megascale_error_digest") {
+                    let wire: Vec<u8> = pmu_md
+                        .call1((
+                            "PMU_ICI_CREDIT_BACKPRESSURE",
+                            "ici_credit_stall_cycles=50000",
+                        ))
+                        .and_then(|v| v.extract())
+                        .unwrap_or_default();
+                    assert_ne!(wire, [] as [u8; 0]);
+                    assert!(pmu_md.call0().is_err());
+                }
                 if let (Ok(build_md), Ok(dec_md)) = (
                     sdk_mod.getattr("build_megascale_error_digest_test_event"),
                     sdk_mod.getattr("decode_megascale_error_digest"),

@@ -104,7 +104,7 @@ pub(crate) fn remove_slab_token_addr_len(addr: usize, len: usize) {
     }
 }
 
-/// Looks up the unique immutable generation token of `slice` if it borrows a live [`SparseHbmStore`] slab.
+/// Looks up the unique immutable generation token of `slice` if it borrows (or sub-slices) a live [`SparseHbmStore`] slab.
 ///
 /// # Arguments
 ///
@@ -114,10 +114,14 @@ pub fn lookup_immutable_hbm_slab_token(slice: &[u8]) -> Option<u64> {
     if slice.len() < HBM_TOKEN_MIN_BYTES {
         return None;
     }
-    immutable_slab_token_map()
-        .read()
-        .get(&(slice.as_ptr() as usize, slice.len()))
-        .copied()
+    let ptr = slice.as_ptr() as usize;
+    let end = ptr.saturating_add(slice.len());
+    let guard = immutable_slab_token_map().read();
+    guard
+        .range(..=(ptr, usize::MAX))
+        .next_back()
+        .filter(|&(&(slab_ptr, slab_len), _)| end <= slab_ptr.saturating_add(slab_len))
+        .map(|(_, &tok)| tok)
 }
 
 /// Zero-fills `dst` in parallel `2 MiB` stripes across [`super::tiled_gemm::global_gemm_worker_pool`]
@@ -269,6 +273,61 @@ pub fn take_uninit_large_hbm_slab_capacity(byte_len: usize) -> Vec<u8> {
             .record_hugepage_h2d_staging(1, u64::try_from(byte_len).unwrap_or(0));
     }
     fresh
+}
+
+/// Copies `src` directly into an uninitialized [`take_uninit_large_hbm_slab_capacity`] slab.
+///
+/// Avoids pre-zeroing `src.len()` bytes first and overlaps stripe `k + 1` host read pre-faulting
+/// with stripe `k` parallel hugepage writes for `>= 16 MiB` payloads.
+///
+/// # Arguments
+///
+/// * `src` - Contiguous source byte slice.
+#[must_use]
+pub fn copy_slice_to_uninit_large_hbm_slab(src: &[u8]) -> Vec<u8> {
+    let byte_len = src.len();
+    if byte_len == 0 {
+        return Vec::new();
+    }
+    let mut out = take_uninit_large_hbm_slab_capacity(byte_len);
+    let out_addr = out.as_mut_ptr() as usize;
+    if byte_len >= 16_777_216 {
+        super::tiled_gemm::global_gemm_worker_pool().execute_parallel_items(
+            byte_len,
+            2_097_152,
+            |start, cnt| {
+                let len = cnt.min(byte_len.saturating_sub(start));
+                let next_start = start.saturating_add(len);
+                let next_end = next_start.saturating_add(2_097_152).min(byte_len);
+                if next_start < next_end {
+                    let next_slice = src.get(next_start..next_end).unwrap_or(&[]);
+                    let _ =
+                        crate::hal::VfioBar2ApertureRegistry::prefault_next_host_stripe(next_slice);
+                }
+                let src_sub = src.get(start..start + len).unwrap_or(&[]);
+                // SAFETY: Each `(start, len)` worker stripe writes a strictly disjoint
+                // `[start .. start + len)` range inside `out`'s allocated capacity (`>= byte_len`).
+                let dst_sub = unsafe {
+                    std::slice::from_raw_parts_mut((out_addr as *mut u8).add(start), len)
+                };
+                super::simd_microkernels::stream_copy_bytes_chunk_with_isa(
+                    src_sub,
+                    dst_sub,
+                    super::tiled_gemm::SimdIsaLevel::detect_host(),
+                );
+            },
+        );
+    } else {
+        // SAFETY: `out.capacity() >= byte_len` and `src` has `byte_len` readable bytes.
+        unsafe {
+            std::ptr::copy_nonoverlapping(src.as_ptr(), out_addr as *mut u8, byte_len);
+        }
+    }
+    // SAFETY: Every byte in `[0 .. byte_len)` was initialized from `src` above.
+    unsafe {
+        out.set_len(byte_len);
+    }
+    out
 }
 
 /// Returns a freed `>= 64 MiB` `Vec<u8>` HBM slab to the bounded hugepage slab recycler.
@@ -547,11 +606,8 @@ impl SparseHbmStore {
             for p in covered_pages {
                 self.pages.remove(&p);
             }
-            let mut new_slab = take_large_hbm_slab_for_overwrite(slab_len);
-            crate::hal::vm::copy_bytes_parallel_fast(
-                &data[head_len..head_len + slab_len],
-                &mut new_slab,
-            );
+            let new_slab =
+                copy_slice_to_uninit_large_hbm_slab(&data[head_len..head_len + slab_len]);
             refresh_slab_token(&new_slab);
             self.slabs.insert(aligned_start, new_slab);
             let tail_off = head_len + slab_len;
@@ -679,9 +735,7 @@ impl SparseHbmStore {
         {
             #[allow(clippy::cast_possible_truncation)]
             let off = (phys_addr - slab_base) as usize;
-            let mut out = take_large_hbm_slab_for_overwrite(len);
-            crate::hal::vm::copy_bytes_parallel_fast(&slab_vec[off..off + len], &mut out);
-            return out;
+            return copy_slice_to_uninit_large_hbm_slab(&slab_vec[off..off + len]);
         }
         let mut out = take_large_hbm_slab_for_overwrite(len);
         out.fill(0);
@@ -854,6 +908,29 @@ pub struct DecodedImemCacheEntry {
     pub precomputed_bundle_cycles: u64,
     /// Precomputed maximum bundle `sync_flag_id` (`>= 1`) across `bundles`.
     pub precomputed_max_sync_flag: u64,
+    /// Pre-indexed nested `Cond`/`Case`/`Switch` and `While` sub-computation count inside `rodata_prog`.
+    pub preindexed_control_subprograms: usize,
+}
+
+/// Counts nested `Cond`/`Case`/`Switch` and `While` sub-programs recursively inside `bundles`
+/// when populating [`DecodedImemProgramCache`].
+///
+/// # Arguments
+///
+/// * `bundles` - Slice of [`crate::compiler::TpuInstructionBundle`]s to index.
+#[must_use]
+pub fn count_preindexed_control_branches(
+    bundles: &[crate::compiler::TpuInstructionBundle],
+) -> usize {
+    let mut total = 0_usize;
+    for b in bundles {
+        for sub in &b.attrs.sub_computations {
+            total = total
+                .saturating_add(1)
+                .saturating_add(count_preindexed_control_branches(sub));
+        }
+    }
+    total
 }
 
 /// LRU/fingerprint-keyed cache of decoded `IMEM` VLIW bundles and deserialized `CMEM` programs
@@ -1057,12 +1134,15 @@ pub fn register_resident_imem_slot_entry(
         .iter()
         .map(|&s| u8::try_from(s & 255).unwrap_or(0))
         .collect();
+    let preindexed_control_subprograms =
+        count_preindexed_control_branches(&program.instruction_bundles);
     let entry = Arc::new(DecodedImemCacheEntry {
         bundles,
         rodata_prog: Some(Arc::new(program.clone())),
         cmem_output_slots,
         precomputed_bundle_cycles,
         precomputed_max_sync_flag,
+        preindexed_control_subprograms,
     });
     global_resident_imem_slot_cache()
         .lock()
@@ -1700,12 +1780,16 @@ impl ArchitecturalBitStreamEngine {
                             precomputed_max_sync_flag.max(u64::from(b.dma_slot.sync_flag_id));
                     }
                 }
+                let preindexed_control_subprograms = rodata_prog.as_ref().map_or(0, |p| {
+                    count_preindexed_control_branches(&p.instruction_bundles)
+                });
                 let entry = Arc::new(DecodedImemCacheEntry {
                     bundles,
                     rodata_prog,
                     cmem_output_slots,
                     precomputed_bundle_cycles,
                     precomputed_max_sync_flag,
+                    preindexed_control_subprograms,
                 });
                 global_imem_program_cache()
                     .lock()
@@ -2197,6 +2281,7 @@ mod tests {
             cmem_output_slots: Vec::new(),
             precomputed_bundle_cycles: 1,
             precomputed_max_sync_flag: 1,
+            preindexed_control_subprograms: 0,
         });
         let k1 = DecodedImemCacheKey {
             imem_iova: 0x80_0000,
@@ -2221,6 +2306,19 @@ mod tests {
 
         ArchitecturalBitStreamEngine::clear_program_cache();
         assert_eq!(ArchitecturalBitStreamEngine::program_cache_stats().0, 0);
+
+        let leaf_b = crate::compiler::TpuInstructionBundle {
+            pc_offset: 0,
+            opcode: crate::compiler::TpuOpCode::AddF32,
+            operand_slots: vec![0, 0],
+            output_slot: 1,
+            sync_flag_id: 0,
+            attrs: crate::compiler::InstructionAttrs::default(),
+        };
+        let mut cond_b = leaf_b.clone();
+        cond_b.opcode = crate::compiler::TpuOpCode::Conditional;
+        cond_b.attrs.sub_computations = vec![vec![leaf_b.clone()], vec![leaf_b]];
+        assert_eq!(count_preindexed_control_branches(&[cond_b]), 2);
 
         let add_mlir = b"module @m { func.func public @main(%arg0: tensor<4xf32>) -> tensor<4xf32> { %0 = stablehlo.add %arg0, %arg0 : tensor<4xf32> return %0 : tensor<4xf32> } }";
         let prog = CompiledProgram::compile("mlir", add_mlir, b"")?;

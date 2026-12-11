@@ -29,7 +29,7 @@ use crate::distributed::ici::{
 use crate::error::{LibTpuError, LibTpuResult};
 use crate::hal::{
     BAR0_CSR_ICI_ROUTING_TABLE_CTRL, BAR2_ICI_SWITCH_UNICAST_TABLE_OFFSET, IciLinkHealthFlags,
-    OpticalPcsLockFlags, PinnedDmaBuffer,
+    OpticalPcsLockFlags, PinnedDmaBuffer, SyscallProvider,
 };
 use crate::proto::{
     AllCoreStateSummariesProto, CoreStallSummaryProto, DeviceDebugEventProto,
@@ -240,6 +240,10 @@ pub struct MegaScaleMultiSocketTransport {
     pub pinned_frame_pool: Arc<Mutex<Vec<PinnedDmaBuffer>>>,
     /// Optional deterministic wire-bitflip fault flag for resilience verification.
     pub inject_checksum_fault: bool,
+    /// Linux `SO_BUSY_POLL` budget in microseconds (`0` disables kernel busy polling).
+    pub busy_poll_us: u32,
+    /// Whether to enable Linux `SO_ZEROCOPY` + `MSG_ZEROCOPY` scatter-gather `iovec` transmission from pinned slabs.
+    pub enable_msg_zerocopy: bool,
 }
 
 impl MegaScaleMultiSocketTransport {
@@ -263,7 +267,65 @@ impl MegaScaleMultiSocketTransport {
             mailbox: Arc::new(Mutex::new(BTreeMap::new())),
             pinned_frame_pool: Arc::new(Mutex::new(Vec::new())),
             inject_checksum_fault: false,
+            busy_poll_us: 50,
+            enable_msg_zerocopy: true,
         }
+    }
+
+    /// Configures multi-rail (`4`–`8` parallel lanes) `TCP_NODELAY` + `SO_BUSY_POLL` + Linux
+    /// `MSG_ZEROCOPY` framing directly from pinned `HugepageStagingPool` / `PinnedDmaBuffer` slabs.
+    ///
+    /// # Arguments
+    ///
+    /// * `num_rails` - Parallel TCP/RDMA socket lanes per peer host (`1..=16`, typically `4`–`8`).
+    /// * `busy_poll_us` - Kernel `SO_BUSY_POLL` interval in microseconds.
+    /// * `enable_msg_zerocopy` - Enables Linux `SO_ZEROCOPY` + `MSG_ZEROCOPY` scatter-gather `sendmsg`.
+    #[must_use]
+    pub fn with_multi_rail_zerocopy(
+        mut self,
+        num_rails: usize,
+        busy_poll_us: u32,
+        enable_msg_zerocopy: bool,
+    ) -> Self {
+        self.num_sockets = num_rails.clamp(1, 16);
+        self.busy_poll_us = busy_poll_us;
+        self.enable_msg_zerocopy = enable_msg_zerocopy;
+        self
+    }
+
+    /// Transmits a 4-byte length-prefixed frame `[len_be: u32, payload]` over `socket_fd` using
+    /// [`crate::hal::SyscallProvider::configure_socket_low_latency`] (`TCP_NODELAY` + `SO_BUSY_POLL`)
+    /// and [`crate::hal::SyscallProvider::sendmsg_zerocopy_vectored`] (`MSG_ZEROCOPY` scatter-gather
+    /// `iovec` directly from `pinned_payload`).
+    ///
+    /// # Arguments
+    ///
+    /// * `syscalls` - Injectable [`crate::hal::SyscallProvider`].
+    /// * `socket_fd` - Connected OS socket file descriptor (`>= 0`).
+    /// * `pinned_payload` - Frame payload slice residing inside a `PinnedDmaBuffer` / `HugepageStagingPool` slab.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LibTpuError`] if socket option configuration or scatter-gather `sendmsg` fails.
+    pub fn send_pinned_frame_zerocopy_via_syscalls(
+        &self,
+        syscalls: &dyn SyscallProvider,
+        socket_fd: i32,
+        pinned_payload: &[u8],
+    ) -> LibTpuResult<usize> {
+        let zc_active = syscalls.configure_socket_low_latency(
+            socket_fd,
+            self.busy_poll_us,
+            self.enable_msg_zerocopy,
+        )?;
+        let len_u32 = u32::try_from(pinned_payload.len()).unwrap_or(0);
+        let hdr = len_u32.to_be_bytes();
+        syscalls.sendmsg_zerocopy_vectored(
+            socket_fd,
+            &hdr,
+            pinned_payload,
+            self.enable_msg_zerocopy && zc_active,
+        )
     }
 
     /// Acquires a reusable [`PinnedDmaBuffer`] of at least `min_bytes` capacity from `self.pinned_frame_pool`
@@ -523,6 +585,16 @@ impl MegaScaleMultiSocketTransport {
             .compute_pacing_delay_ns(ch_id, encoded.len());
         let mut stream = TcpStream::connect(addr)?;
         let _ = stream.set_nodelay(true);
+        #[cfg(unix)]
+        {
+            use std::os::fd::AsRawFd;
+            let posix = crate::hal::PosixKernelDriverBackend::new();
+            let _ = posix.configure_socket_low_latency(
+                stream.as_raw_fd(),
+                self.busy_poll_us,
+                self.enable_msg_zerocopy,
+            );
+        }
         let wire_slice = pinned
             .as_slice()
             .get(..encoded.len())
@@ -1290,6 +1362,8 @@ pub enum MultiHostPodCollectiveOp {
     AllGather,
     /// Global torus `AllToAll` (all-to-all transpose across all pod chips).
     AllToAll,
+    /// Variable-length `MoE` / uneven token-dispatch `RaggedAllToAll` across all pod chips.
+    RaggedAllToAll,
 }
 
 /// Active transport path selected by [`HybridOpticalIciPodRuntime`] (`MultiHostTransportSelection`).
@@ -1297,6 +1371,11 @@ pub enum MultiHostPodCollectiveOp {
 pub enum MultiHostTransportSelection {
     /// Primary hardware optical ICI `SerDes` RDMA torus rings (`OpticalIciRdmaPrimary`).
     OpticalIciRdmaPrimary,
+    /// Optical ICI `SerDes` RDMA ring preserved via live `DeadlockFreeIciRouter` BFS fault-bypass rerouting.
+    OpticalIciBfsRerouted {
+        /// Number of degraded optical links bypassed on the torus fabric.
+        rerouted_links: usize,
+    },
     /// Seamless fallback to pooled multi-socket TCP `MegaScaleMultiSocketTransport` after optical link degradation.
     MegaScaleDcnFallback {
         /// Number of degraded optical links rerouted via `DeadlockFreeIciRouter` BFS bypass.
@@ -1549,7 +1628,7 @@ impl HybridOpticalIciPodRuntime {
                     )
                     .0
                 }
-                MultiHostPodCollectiveOp::AllToAll => {
+                MultiHostPodCollectiveOp::AllToAll | MultiHostPodCollectiveOp::RaggedAllToAll => {
                     IciCollectiveEngine::execute_all_to_all_typed(&flat_inputs, elem_type)
                 }
             };
@@ -1643,7 +1722,7 @@ impl HybridOpticalIciPodRuntime {
                     elem_type,
                 )?
             }
-            MultiHostPodCollectiveOp::AllToAll => {
+            MultiHostPodCollectiveOp::AllToAll | MultiHostPodCollectiveOp::RaggedAllToAll => {
                 // Frame each host's buffer slab through `MegaScaleMultiSocketTransport` then transpose
                 let mut dcn_staged_flat =
                     Vec::with_capacity(hosts_of_chip_buffers.len() * chips_per_host);
@@ -1689,6 +1768,304 @@ impl HybridOpticalIciPodRuntime {
             error_digest_event: Some(error_digest_event),
         })
     }
+
+    /// Executes a multi-host pod collective (`AllReduce`, `ReduceScatter`, `AllGather`, `AllToAll`,
+    /// `RaggedAllToAll`) directly against an [`crate::distributed::ici::OpticalRdmaTransportPort`]
+    /// (`v4-16`..`v4-64`, `v5litepod-16`..`v5litepod-256`, `v5p-16`..`v5p-8960`, `v6e-16`..`v6e-256`).
+    ///
+    /// 1. Samples `OpticalPcsLockFlags` (`PCS_ALIGNED | LANE_DESKEWED | CREDIT_READY`) and
+    ///    `IciPortHealthTelemetry` across every chip's active torus ports (`0..ici_link_count`).
+    /// 2. Updates `DeadlockFreeIciRouter` with any degraded links, programs `DeepseaRoutingTableProto`
+    ///    `VC0`/`VC1` dateline routes into `BAR2_ICI_SWITCH_UNICAST_TABLE_OFFSET`, and commits
+    ///    `BAR0_CSR_ICI_ROUTING_TABLE_CTRL`.
+    /// 3. If all ring neighbors remain reachable over optical BFS fault-bypass routes, transmits the
+    ///    collective directly over optical `SerDes` RDMA packet rings (`OpticalIciRdmaPrimary` or
+    ///    `OpticalIciBfsRerouted`).
+    /// 4. If optical links isolate a ring hop, seamlessly fails over to `dcn_fallback` (`4`–`8`-rail
+    ///    `MSG_ZEROCOPY` DCN) when `Some`, or returns [`LibTpuError::OpticalRdmaPodCollectiveError`]
+    ///    when `None`.
+    ///
+    /// # Arguments
+    ///
+    /// * `optical_port` - Hardware or simulated [`crate::distributed::ici::OpticalRdmaTransportPort`].
+    /// * `dcn_fallback` - Optional multi-rail `MSG_ZEROCOPY` [`MegaScaleMultiSocketTransport`] fallback.
+    /// * `generation` - Pod [`TpuGeneration`].
+    /// * `global_bounds` - Global 2D/3D torus dimensions `(X, Y, Z)`.
+    /// * `intra_host_bounds` - Per-host sub-mesh dimensions `(hx, hy, hz)`.
+    /// * `collective_op` - [`MultiHostPodCollectiveOp`].
+    /// * `hosts_of_chip_buffers` - `[num_hosts][chips_per_host]` input tensor byte buffers.
+    /// * `elem_type` - Tensor [`ElementType`].
+    /// * `reduction_op` - [`CollectiveReductionOp`] combiner.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LibTpuError::InvalidArgument`] on invalid buffer topology or
+    /// [`LibTpuError::OpticalRdmaPodCollectiveError`] if optical routing is isolated and `dcn_fallback` is `None`.
+    #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+    pub fn execute_pod_collective_over_optical_port(
+        optical_port: &mut dyn crate::distributed::ici::OpticalRdmaTransportPort,
+        dcn_fallback: Option<&MegaScaleMultiSocketTransport>,
+        generation: TpuGeneration,
+        global_bounds: ChipCoordinates,
+        intra_host_bounds: ChipCoordinates,
+        collective_op: MultiHostPodCollectiveOp,
+        hosts_of_chip_buffers: &[Vec<Vec<u8>>],
+        elem_type: ElementType,
+        reduction_op: CollectiveReductionOp,
+    ) -> LibTpuResult<HybridOpticalIciPodReport> {
+        let Some(first_host) = hosts_of_chip_buffers.first() else {
+            return Err(LibTpuError::InvalidArgument {
+                parameter: "hosts_of_chip_buffers",
+                reason: String::from("Optical pod collective requires >= 1 host"),
+            });
+        };
+        let chips_per_host = first_host.len();
+        if chips_per_host == 0
+            || hosts_of_chip_buffers
+                .iter()
+                .any(|h| h.len() != chips_per_host)
+        {
+            return Err(LibTpuError::InvalidArgument {
+                parameter: "hosts_of_chip_buffers",
+                reason: String::from(
+                    "Every host in optical pod collective must have uniform >0 chips",
+                ),
+            });
+        }
+
+        let mut router = DeadlockFreeIciRouter::new(generation, global_bounds);
+        let all_coords = router.active_healthy_coordinates();
+        let link_cnt = u8::try_from(generation.ici_link_count().min(6)).unwrap_or(4);
+        let req_pcs = OpticalPcsLockFlags::PCS_ALIGNED
+            | OpticalPcsLockFlags::LANE_DESKEWED
+            | OpticalPcsLockFlags::CREDIT_READY;
+
+        let mut rerouted_links = 0_usize;
+        let mut first_fault: Option<(u32, u8, u32)> = None;
+        for (chip_idx, &coord) in all_coords.iter().enumerate() {
+            let mut samples = Vec::with_capacity(link_cnt as usize);
+            for p_u8 in 0..link_cnt {
+                let port_id = IciPortId(p_u8);
+                let pcs = optical_port.read_optical_pcs_lock(coord, port_id)?;
+                let mut tel = optical_port.read_port_health_telemetry(coord, port_id)?;
+                let pcs_bad = !pcs.contains(req_pcs) || pcs.has_fault();
+                if pcs_bad {
+                    tel.health_flags |= IciLinkHealthFlags::FEC_SYMBOL_WARN;
+                    if let Some((nbr, _)) = router.neighbor_along_port(coord, port_id) {
+                        let _ = router.faulted_links.insert((coord, nbr));
+                        rerouted_links = rerouted_links.saturating_add(1);
+                    }
+                }
+                if (pcs_bad
+                    || tel.health_flags.has_fatal_fault()
+                    || tel.fec_symbol_errors >= Self::DEFAULT_FEC_WARN_THRESHOLD)
+                    && first_fault.is_none()
+                {
+                    let host_ord = u32::try_from(chip_idx / chips_per_host.max(1)).unwrap_or(0);
+                    #[allow(clippy::cast_possible_truncation)]
+                    let pcs_u32 = (pcs.bits() & 0xFFFF_FFFF) as u32;
+                    first_fault = Some((host_ord, p_u8, pcs_u32));
+                }
+                samples.push(tel);
+            }
+            match router.ingest_port_health_telemetry(coord, &samples) {
+                Ok(newly) => {
+                    rerouted_links = rerouted_links.saturating_add(newly);
+                }
+                Err(_) => {
+                    // Isolated node: handled below via DCN fallback or `OpticalRdmaPodCollectiveError`.
+                    rerouted_links = rerouted_links.max(1);
+                }
+            }
+        }
+
+        // Verify ring reachability and program BAR2 unicast tables (`VC0`/`VC1` dateline routes)
+        let mut total_csr_words = 0_usize;
+        let mut ring_hops = Vec::with_capacity(all_coords.len());
+        let mut optical_ring_viable = true;
+        for (idx, &coord) in all_coords.iter().enumerate() {
+            if let Ok((_, csr_words)) = router.encode_hardware_switch_csr_table(coord) {
+                optical_port.program_bar2_unicast_table(
+                    coord,
+                    BAR2_ICI_SWITCH_UNICAST_TABLE_OFFSET,
+                    &csr_words,
+                )?;
+                total_csr_words = total_csr_words.saturating_add(csr_words.len());
+            } else {
+                optical_ring_viable = false;
+            }
+            if all_coords.len() > 1 {
+                let next_coord = all_coords
+                    .get((idx + 1) % all_coords.len())
+                    .copied()
+                    .unwrap_or(coord);
+                if let Ok(hops) = router.compute_deadlock_free_route(coord, next_coord) {
+                    hops.first().into_iter().for_each(|first_hop| {
+                        ring_hops.push((
+                            coord,
+                            next_coord,
+                            IciPortId(u8::try_from(first_hop.egress_port).unwrap_or(0)),
+                            crate::types::VirtualChannelId(first_hop.virtual_channel),
+                        ));
+                    });
+                } else {
+                    optical_ring_viable = false;
+                }
+            }
+        }
+        let bar0_ctrl_csr = BAR0_CSR_ICI_ROUTING_TABLE_CTRL
+            | ((total_csr_words as u64) << 16)
+            | (BAR2_ICI_SWITCH_UNICAST_TABLE_OFFSET << 32);
+        optical_port.commit_bar0_routing_table_ctrl(bar0_ctrl_csr)?;
+
+        if optical_ring_viable {
+            let flat_inputs: Vec<Vec<u8>> = hosts_of_chip_buffers
+                .iter()
+                .flat_map(|h| h.iter().cloned())
+                .collect();
+            let per_chip_bytes = flat_inputs.first().map_or(0, Vec::len);
+            for &(src_c, dst_c, port_id, vc) in &ring_hops {
+                optical_port.submit_optical_rdma_ring_packet(
+                    src_c,
+                    dst_c,
+                    port_id,
+                    vc,
+                    per_chip_bytes,
+                )?;
+            }
+            let flat_outputs = match collective_op {
+                MultiHostPodCollectiveOp::AllReduce => {
+                    IciCollectiveEngine::execute_all_reduce_scheduled(
+                        IciCollectiveAlgorithm::MeshTorus2d3d,
+                        global_bounds,
+                        &flat_inputs,
+                        elem_type,
+                        reduction_op,
+                    )
+                    .0
+                }
+                MultiHostPodCollectiveOp::ReduceScatter => {
+                    IciCollectiveEngine::execute_reduce_scatter_scheduled(
+                        IciCollectiveAlgorithm::MeshTorus2d3d,
+                        global_bounds,
+                        &flat_inputs,
+                        elem_type,
+                        reduction_op,
+                    )
+                    .0
+                }
+                MultiHostPodCollectiveOp::AllGather => {
+                    IciCollectiveEngine::execute_all_gather_scheduled(
+                        IciCollectiveAlgorithm::MeshTorus2d3d,
+                        global_bounds,
+                        &flat_inputs,
+                        elem_type,
+                    )
+                    .0
+                }
+                MultiHostPodCollectiveOp::AllToAll | MultiHostPodCollectiveOp::RaggedAllToAll => {
+                    IciCollectiveEngine::execute_all_to_all_typed(&flat_inputs, elem_type)
+                }
+            };
+            let grouped: Vec<Vec<Vec<u8>>> = flat_outputs
+                .chunks(chips_per_host)
+                .map(<[Vec<u8>]>::to_vec)
+                .collect();
+            let selection = if rerouted_links == 0 {
+                MultiHostTransportSelection::OpticalIciRdmaPrimary
+            } else {
+                MultiHostTransportSelection::OpticalIciBfsRerouted { rerouted_links }
+            };
+            return Ok(HybridOpticalIciPodReport {
+                outputs: grouped,
+                transport_selected: selection,
+                routing_tables_programmed: all_coords.len(),
+                bar0_routing_ctrl_csr: bar0_ctrl_csr,
+                bar2_unicast_csr_words: total_csr_words,
+                stall_summary: None,
+                error_digest_event: None,
+            });
+        }
+
+        let (fault_host, fault_port, fault_pcs) = first_fault.unwrap_or((0, 0, 0));
+        let Some(dcn_tx) = dcn_fallback else {
+            return Err(LibTpuError::optical_rdma_pod_collective_error(
+                0,
+                fault_host,
+                fault_port,
+                fault_pcs,
+                0,
+                false,
+                String::from(
+                    "Optical ICI torus partitioned across hosts and multi-rail DCN fallback is disabled",
+                ),
+            ));
+        };
+
+        // Drain seamlessly over multi-rail `MSG_ZEROCOPY` DCN fallback!
+        let fallback_outputs = match collective_op {
+            MultiHostPodCollectiveOp::AllReduce => {
+                HierarchicalDcnIciRuntime::execute_hierarchical_all_reduce(
+                    dcn_tx,
+                    intra_host_bounds,
+                    hosts_of_chip_buffers,
+                    elem_type,
+                    reduction_op,
+                )?
+                .0
+            }
+            MultiHostPodCollectiveOp::ReduceScatter => {
+                HierarchicalDcnIciRuntime::execute_hierarchical_reduce_scatter(
+                    dcn_tx,
+                    intra_host_bounds,
+                    hosts_of_chip_buffers,
+                    elem_type,
+                    reduction_op,
+                )?
+            }
+            MultiHostPodCollectiveOp::AllGather => {
+                HierarchicalDcnIciRuntime::execute_hierarchical_all_gather(
+                    dcn_tx,
+                    intra_host_bounds,
+                    hosts_of_chip_buffers,
+                    elem_type,
+                )?
+            }
+            MultiHostPodCollectiveOp::AllToAll | MultiHostPodCollectiveOp::RaggedAllToAll => {
+                let mut dcn_staged_flat =
+                    Vec::with_capacity(hosts_of_chip_buffers.len() * chips_per_host);
+                for (h_idx, host_chips) in hosts_of_chip_buffers.iter().enumerate() {
+                    for (c_idx, buf) in host_chips.iter().enumerate() {
+                        let rx = dcn_tx.striped_send_receive(
+                            &format!("opt_port_a2a_h{h_idx}_c{c_idx}"),
+                            i32::try_from(h_idx).unwrap_or(0),
+                            i32::try_from(c_idx).unwrap_or(0),
+                            buf,
+                        )?;
+                        dcn_staged_flat.push(rx);
+                    }
+                }
+                let flat_a2a =
+                    IciCollectiveEngine::execute_all_to_all_typed(&dcn_staged_flat, elem_type);
+                flat_a2a
+                    .chunks(chips_per_host)
+                    .map(<[Vec<u8>]>::to_vec)
+                    .collect()
+            }
+        };
+
+        Ok(HybridOpticalIciPodReport {
+            outputs: fallback_outputs,
+            transport_selected: MultiHostTransportSelection::MegaScaleDcnFallback {
+                rerouted_links: rerouted_links.max(1),
+            },
+            routing_tables_programmed: all_coords.len(),
+            bar0_routing_ctrl_csr: bar0_ctrl_csr,
+            bar2_unicast_csr_words: total_csr_words,
+            stall_summary: None,
+            error_digest_event: None,
+        })
+    }
 }
 
 #[cfg(test)]
@@ -1732,6 +2109,7 @@ mod tests {
     }
 
     #[test]
+    #[allow(clippy::too_many_lines)]
     fn test_pinned_pool_saturation_and_partial_vectored_frame_io() -> LibTpuResult<()> {
         let transport =
             MegaScaleMultiSocketTransport::new(2, false, MegascaleCongestionController::default());
@@ -1788,6 +2166,126 @@ mod tests {
             MegaScaleFullActionGraphRunner::execute_graph(&d2d_graph, &ext_in, &transport)?;
         assert_eq!(d2d_out, vec![1_u8, 2, 3, 4]);
         assert_eq!(d2d_telem.pending_graphs.len(), 1);
+
+        // Cover `send_pinned_frame_zerocopy` with `enable_msg_zerocopy == false` and optical pod edge branches
+        let vdev = crate::hal::VirtualVfioGasketDevice::default();
+        let non_zc_tx =
+            MegaScaleMultiSocketTransport::new(2, false, MegascaleCongestionController::default())
+                .with_multi_rail_zerocopy(2, 0, false);
+        let sent_non_zc =
+            non_zc_tx.send_pinned_frame_zerocopy_via_syscalls(&vdev, 7, &[1_u8, 2, 3, 4])?;
+        assert_eq!(sent_non_zc, 8);
+
+        let mut opt_port =
+            crate::distributed::ici::SimulatedOpticalRdmaPort::new(TpuGeneration::V6e);
+        // Empty hosts slice + mismatched per-host chip counts
+        assert!(
+            HybridOpticalIciPodRuntime::execute_pod_collective_over_optical_port(
+                &mut opt_port,
+                None,
+                TpuGeneration::V6e,
+                ChipCoordinates::new(2, 1, 1),
+                ChipCoordinates::new(1, 1, 1),
+                MultiHostPodCollectiveOp::AllReduce,
+                &[],
+                ElementType::F32,
+                CollectiveReductionOp::Sum,
+            )
+            .is_err()
+        );
+        assert!(
+            HybridOpticalIciPodRuntime::execute_pod_collective_over_optical_port(
+                &mut opt_port,
+                None,
+                TpuGeneration::V6e,
+                ChipCoordinates::new(2, 1, 1),
+                ChipCoordinates::new(1, 1, 1),
+                MultiHostPodCollectiveOp::AllReduce,
+                &[vec![vec![0_u8; 4]], vec![vec![0_u8; 4], vec![0_u8; 4]]],
+                ElementType::F32,
+                CollectiveReductionOp::Sum,
+            )
+            .is_err()
+        );
+        // 1x1x1 single-chip optical collective (`all_coords.len() == 1`)
+        let single_opt = HybridOpticalIciPodRuntime::execute_pod_collective_over_optical_port(
+            &mut opt_port,
+            None,
+            TpuGeneration::V6e,
+            ChipCoordinates::new(1, 1, 1),
+            ChipCoordinates::new(1, 1, 1),
+            MultiHostPodCollectiveOp::AllReduce,
+            &[vec![vec![0_u8, 0, 128, 63]]],
+            ElementType::F32,
+            CollectiveReductionOp::Sum,
+        )?;
+        assert_eq!(single_opt.outputs.len(), 1);
+
+        // Healthy PCS lock with high FEC warning (first_fault) + fatal health flag + partitioned ring
+        let mut mixed_port =
+            crate::distributed::ici::SimulatedOpticalRdmaPort::new(TpuGeneration::V6e);
+        mixed_port.inject_link_override(
+            ChipCoordinates::new(0, 0, 0),
+            IciPortId(0),
+            OpticalPcsLockFlags::required_ready_mask(),
+            IciPortHealthTelemetry {
+                port_id: IciPortId(0),
+                health_flags: IciLinkHealthFlags::nominal_healthy_for_generation(
+                    TpuGeneration::V6e,
+                ),
+                fec_symbol_errors: HybridOpticalIciPodRuntime::DEFAULT_FEC_WARN_THRESHOLD + 10,
+                credit_stall_cycles: 0,
+            },
+        );
+        mixed_port.inject_link_override(
+            ChipCoordinates::new(0, 0, 0),
+            IciPortId(1),
+            OpticalPcsLockFlags::required_ready_mask(),
+            IciPortHealthTelemetry {
+                port_id: IciPortId(1),
+                health_flags: IciLinkHealthFlags::UNCORRECTABLE_CRC_FAULT,
+                fec_symbol_errors: 0,
+                credit_stall_cycles: 0,
+            },
+        );
+        mixed_port.inject_link_override(
+            ChipCoordinates::new(1, 0, 0),
+            IciPortId(0),
+            OpticalPcsLockFlags::LINK_FAULT,
+            IciPortHealthTelemetry {
+                port_id: IciPortId(0),
+                health_flags: IciLinkHealthFlags::nominal_healthy_for_generation(
+                    TpuGeneration::V6e,
+                ),
+                fec_symbol_errors: 0,
+                credit_stall_cycles: 0,
+            },
+        );
+        mixed_port.inject_link_override(
+            ChipCoordinates::new(1, 0, 0),
+            IciPortId(1),
+            OpticalPcsLockFlags::LINK_FAULT,
+            IciPortHealthTelemetry {
+                port_id: IciPortId(1),
+                health_flags: IciLinkHealthFlags::UNCORRECTABLE_CRC_FAULT,
+                fec_symbol_errors: 0,
+                credit_stall_cycles: 0,
+            },
+        );
+        assert!(
+            HybridOpticalIciPodRuntime::execute_pod_collective_over_optical_port(
+                &mut mixed_port,
+                None,
+                TpuGeneration::V6e,
+                ChipCoordinates::new(2, 1, 1),
+                ChipCoordinates::new(1, 1, 1),
+                MultiHostPodCollectiveOp::AllReduce,
+                &[vec![vec![0_u8; 4]], vec![vec![0_u8; 4]]],
+                ElementType::F32,
+                CollectiveReductionOp::Sum,
+            )
+            .is_err()
+        );
         Ok(())
     }
 }

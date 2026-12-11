@@ -1339,6 +1339,94 @@ impl ExportedSymbolCategory {
     }
 }
 
+/// Pipelining granularity for overlapping `MXU` contractions with Inter-Chip Interconnect (`ICI`) collectives (`ComputeCollectiveOverlapGranularity`).
+#[repr(u8)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Display)]
+pub enum ComputeCollectiveOverlapGranularity {
+    /// Complete full contraction before launching collective ring (`FullTensorBarrier`).
+    #[default]
+    #[display("full_tensor_barrier")]
+    FullTensorBarrier = 0,
+    /// Stream N-panel contraction chunks into software/SPMD ring reduction (`TilePanelPipelined`).
+    #[display("tile_panel_pipelined")]
+    TilePanelPipelined = 1,
+    /// Trigger BAR2 `AsyncDmaSlot` HBM-to-HBM ICI ring chunks per `MXU` panel (`HardwareAsyncDmaRing`).
+    #[display("hardware_async_dma_ring")]
+    HardwareAsyncDmaRing = 2,
+}
+
+impl ComputeCollectiveOverlapGranularity {
+    /// Converts a raw 8-bit discriminant into [`ComputeCollectiveOverlapGranularity`].
+    ///
+    /// # Arguments
+    ///
+    /// * `raw` - Raw overlap granularity discriminant (`0..=2`).
+    #[must_use]
+    pub const fn from_raw(raw: u8) -> Self {
+        match raw {
+            0 => Self::FullTensorBarrier,
+            1 => Self::TilePanelPipelined,
+            _ => Self::HardwareAsyncDmaRing,
+        }
+    }
+
+    /// Returns the raw 8-bit discriminant of this [`ComputeCollectiveOverlapGranularity`].
+    #[must_use]
+    pub const fn as_raw(self) -> u8 {
+        self as u8
+    }
+}
+
+/// Fused in-place multi-tensor parameter update schedule (`FusedOptimizerKind`).
+#[repr(u8)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Display)]
+pub enum FusedOptimizerKind {
+    /// Stochastic Gradient Descent with optional Nesterov momentum (`SgdMomentum`).
+    #[display("sgd_momentum")]
+    SgdMomentum = 0,
+    /// Diagonal `Adagrad` accumulator update (`Adagrad`).
+    #[display("adagrad")]
+    Adagrad = 1,
+    /// L2-coupled `Adam` moment update (`Adam`).
+    #[display("adam")]
+    Adam = 2,
+    /// Decoupled weight-decay `AdamW` update (`AdamW`).
+    #[default]
+    #[display("adamw")]
+    AdamW = 3,
+    /// Sign-momentum `Lion` update (`Lion`).
+    #[display("lion")]
+    Lion = 4,
+    /// Factored second-moment `Adafactor` update (`Adafactor`).
+    #[display("adafactor")]
+    Adafactor = 5,
+}
+
+impl FusedOptimizerKind {
+    /// Converts a raw 8-bit discriminant into [`FusedOptimizerKind`].
+    ///
+    /// # Arguments
+    ///
+    /// * `raw` - Raw optimizer discriminant (`0..=5`).
+    #[must_use]
+    pub const fn from_raw(raw: u8) -> Self {
+        match raw {
+            0 => Self::SgdMomentum,
+            1 => Self::Adagrad,
+            2 => Self::Adam,
+            3 => Self::AdamW,
+            4 => Self::Lion,
+            _ => Self::Adafactor,
+        }
+    }
+
+    /// Returns the raw 8-bit discriminant of this [`FusedOptimizerKind`].
+    #[must_use]
+    pub const fn as_raw(self) -> u8 {
+        self as u8
+    }
+}
+
 #[cfg(test)]
 #[allow(clippy::cognitive_complexity, clippy::too_many_lines)]
 #[cfg_attr(coverage_nightly, coverage(off))]
@@ -1800,5 +1888,24 @@ mod tests {
             HostBufferSemantics::ImmutableOnlyDuringCall.select_pin_mode(16_777_216, true),
             crate::types::HostBufferPinMode::ParallelHugepagePinned
         );
+
+        assert_eq!(
+            ComputeCollectiveOverlapGranularity::default(),
+            ComputeCollectiveOverlapGranularity::FullTensorBarrier
+        );
+        for raw_ov in 0_u8..=3 {
+            let ov = ComputeCollectiveOverlapGranularity::from_raw(raw_ov);
+            assert!(ov.as_raw() <= 2);
+            assert_ne!(ov.to_string(), "");
+            assert_ne!(format!("{ov:?}"), "");
+        }
+
+        assert_eq!(FusedOptimizerKind::default(), FusedOptimizerKind::AdamW);
+        for raw_opt in 0_u8..=6 {
+            let opt = FusedOptimizerKind::from_raw(raw_opt);
+            assert!(opt.as_raw() <= 5);
+            assert_ne!(opt.to_string(), "");
+            assert_ne!(format!("{opt:?}"), "");
+        }
     }
 }

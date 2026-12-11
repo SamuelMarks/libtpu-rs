@@ -1047,6 +1047,37 @@ def test_phase6_diff_matrix_multi_zone_multi_accelerator_parity(tmp_path: Path) 
         stream_txt = diff_streams[0].read_text(encoding="utf-8")
         assert "--warm-runs 5 --include-llm-scale" in stream_txt
         assert "jax_differential_report.json" in stream_txt
+        assert "dispatch_provenance.json" in stream_txt
+        assert "warm_gemm.log" in stream_txt
+    for slug in ("v4-8", "v5e-4", "v5p-8", "v6e-8"):
+        assert (matrix_logs / "diff-matrix" / slug).is_dir()
+
+    # Also verify `--with-frameworks` + `--llm-hidden-dim=4096` dry-run matrix leg orchestration
+    matrix_fw_logs = tmp_path / "matrix_fw_logs"
+    res_fw = _run_runner(
+        [
+            "diff-matrix",
+            "--project-id=multiml",
+            "--vm-name=tpu-matfw",
+            "--matrix=europe-west4-b:v5litepod-4",
+            "--include-llm-scale",
+            "--with-frameworks",
+            "--llm-hidden-dim=4096",
+            "--warm-runs=3",
+            "--dry-run",
+            f"--host-log-dir={matrix_fw_logs}",
+        ]
+    )
+    assert res_fw.returncode == 0, res_fw.stderr
+    fw_vm_dir = matrix_fw_logs / "tpu-matfw-v5litepod-4"
+    assert (matrix_fw_logs / "diff-matrix" / "v5litepod-4").is_dir()
+    df_streams = list((fw_vm_dir / "streams").glob("*_diff_frameworks.stdout.log"))
+    assert len(df_streams) == 1
+    df_stream_txt = df_streams[0].read_text(encoding="utf-8")
+    assert "--llm-hidden-dim 4096" in df_stream_txt
+    assert "framework_differential_llm_4096.json" in df_stream_txt
+    assert "dispatch_provenance.json" in df_stream_txt
+    assert "warm_gemm.log" in df_stream_txt
 
 
 def test_0_0_54_setup_frameworks_run_examples_and_diff_frameworks_parity(tmp_path: Path) -> None:

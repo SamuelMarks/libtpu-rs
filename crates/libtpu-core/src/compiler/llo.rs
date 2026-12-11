@@ -22,6 +22,8 @@ pub use self::isel::{
 };
 pub use self::packer::{LloPackedProgram, LloVliwBundlePacker};
 pub use self::pipeliner::{
-    SoftwarePipelinedLoop, SwingModuloPipeliner, UnelidedFullMatrixPipelinePlan,
+    FlashAttentionBackwardVliwPlan, SoftwarePipelinedLoop, SwingModuloPipeliner,
+    UnelidedFullMatrixPipelinePlan, UnelidedOutputDowncastKind, UnelidedVpuEpilogueKind,
+    evaluate_unelided_mxu_pipeline_reference,
 };
 pub use self::regalloc::{LloBankCapacities, LloRegisterAllocator};

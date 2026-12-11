@@ -576,6 +576,53 @@ impl TypedRegisterSlot {
         }
     }
 
+    /// Reads the leading scalar lane of this [`TypedRegisterSlot`] as `i64` in `O(1)` without
+    /// serializing bytes or allocating intermediate vectors (accelerating `Case`/`Switch` selectors).
+    ///
+    /// # Arguments
+    ///
+    /// * `elem_ty` - Declared selector [`ElementType`] used when `self` stores raw little-endian bytes.
+    #[inline]
+    #[must_use]
+    #[allow(clippy::cast_possible_truncation)]
+    pub fn first_i64_scalar(&self, elem_ty: ElementType) -> i64 {
+        match self {
+            Self::I32(v) => i64::from(v.first().copied().unwrap_or(0)),
+            Self::I64(v) => v.first().copied().unwrap_or(0),
+            Self::U32(v) => i64::from(v.first().copied().unwrap_or(0)),
+            Self::F32(v) => v.first().copied().unwrap_or(0.0) as i64,
+            Self::F64(v) => v.first().copied().unwrap_or(0.0) as i64,
+            Self::Bytes(b) => match elem_ty {
+                ElementType::Pred | ElementType::U8 => i64::from(b.first().copied().unwrap_or(0)),
+                ElementType::S8 => {
+                    #[allow(clippy::cast_possible_wrap)]
+                    let v = b.first().copied().unwrap_or(0) as i8;
+                    i64::from(v)
+                }
+                ElementType::S16 => b
+                    .get(..2)
+                    .and_then(|s| <[u8; 2]>::try_from(s).ok())
+                    .map_or(0, |arr| i64::from(i16::from_le_bytes(arr))),
+                ElementType::U16 => b
+                    .get(..2)
+                    .and_then(|s| <[u8; 2]>::try_from(s).ok())
+                    .map_or(0, |arr| i64::from(u16::from_le_bytes(arr))),
+                ElementType::U32 => b
+                    .get(..4)
+                    .and_then(|s| <[u8; 4]>::try_from(s).ok())
+                    .map_or(0, |arr| i64::from(u32::from_le_bytes(arr))),
+                ElementType::S64 | ElementType::U64 => b
+                    .get(..8)
+                    .and_then(|s| <[u8; 8]>::try_from(s).ok())
+                    .map_or(0, i64::from_le_bytes),
+                _ => b
+                    .get(..4)
+                    .and_then(|s| <[u8; 4]>::try_from(s).ok())
+                    .map_or(0, |arr| i64::from(i32::from_le_bytes(arr))),
+            },
+        }
+    }
+
     /// Serializes this [`TypedRegisterSlot`] into its canonical little-endian `Vec<u8>`.
     #[must_use]
     pub fn to_le_bytes_vec(&self) -> Vec<u8> {
@@ -5258,21 +5305,23 @@ impl TpuCoreVmState {
                         let r = f64::from(v).exp() as f32;
                         r
                     })),
-                    TpuOpCode::Expm1 => out.extend(src.iter().map(|&v| {
-                        #[allow(clippy::cast_possible_truncation)]
-                        let r = f64::from(v).exp_m1() as f32;
-                        r
-                    })),
-                    TpuOpCode::Log => out.extend(src.iter().map(|&v| {
-                        #[allow(clippy::cast_possible_truncation)]
-                        let r = f64::from(v.max(1e-12)).ln() as f32;
-                        r
-                    })),
-                    TpuOpCode::Log1p => out.extend(src.iter().map(|&v| {
-                        #[allow(clippy::cast_possible_truncation)]
-                        let r = f64::from(v.max(-0.999_999)).ln_1p() as f32;
-                        r
-                    })),
+                    TpuOpCode::Expm1 => {
+                        out.extend(
+                            src.iter()
+                                .copied()
+                                .map(SimulatedTpuHal::eval_expm1_taylor_pade_f32),
+                        );
+                    }
+                    TpuOpCode::Log => {
+                        out.extend(src.iter().copied().map(SimulatedTpuHal::eval_log_ieee_f32));
+                    }
+                    TpuOpCode::Log1p => {
+                        out.extend(
+                            src.iter()
+                                .copied()
+                                .map(SimulatedTpuHal::eval_log1p_taylor_pade_f32),
+                        );
+                    }
                     TpuOpCode::TanhF32 => out.extend(src.iter().map(|&v| {
                         #[allow(clippy::cast_possible_truncation)]
                         let r = f64::from(v).tanh() as f32;
@@ -5329,6 +5378,8 @@ impl TpuCoreVmState {
                         | TpuOpCode::MulF32
                         | TpuOpCode::DivF32
                         | TpuOpCode::Rem
+                        | TpuOpCode::Pow
+                        | TpuOpCode::Atan2
                         | TpuOpCode::MaxF32
                         | TpuOpCode::MinF32
                 ) =>
@@ -5352,6 +5403,8 @@ impl TpuCoreVmState {
                         TpuOpCode::MulF32 => lx * ry,
                         TpuOpCode::DivF32 => lx / ry,
                         TpuOpCode::Rem => xla_tpu_rem_f32(lx, ry),
+                        TpuOpCode::Pow => SimulatedTpuHal::eval_cody_waite_pow_f32(lx, ry),
+                        TpuOpCode::Atan2 => lx.atan2(ry),
                         TpuOpCode::MaxF32 => lx.max(ry),
                         _ => lx.min(ry),
                     }
@@ -5560,7 +5613,8 @@ impl TpuCoreVmState {
         pool: &mut ExecutionScratchPool,
         last_result: &mut Vec<u8>,
     ) {
-        let mut init_slots = Vec::with_capacity(bundle.attrs.while_state_slots.len());
+        let mut init_slots: smallvec::SmallVec<[TypedRegisterSlot; 16]> =
+            smallvec::SmallVec::with_capacity(bundle.attrs.while_state_slots.len());
         for &in_slot in &bundle.operand_slots {
             let cloned = typed_regs
                 .get(in_slot)
@@ -5580,7 +5634,18 @@ impl TpuCoreVmState {
             .sub_computations
             .get(1)
             .map_or(&[][..], Vec::as_slice);
-        for _ in 0..1024_usize {
+        let body_slots = &bundle.attrs.while_body_slots;
+        let state_slots = &bundle.attrs.while_state_slots;
+        let can_ping_pong_move = body_slots.iter().enumerate().all(|(idx, &bs)| {
+            !state_slots.contains(&bs)
+                && body_slots
+                    .iter()
+                    .enumerate()
+                    .all(|(other_idx, &other_bs)| idx == other_idx || bs != other_bs)
+        });
+        let mut next_vals: smallvec::SmallVec<[TypedRegisterSlot; 16]> =
+            smallvec::SmallVec::with_capacity(body_slots.len());
+        for _ in 0..super::MAX_WHILE_ITERATIONS {
             self.step_typed_bundle_list(
                 cond_bundles,
                 default_elem_type,
@@ -5603,21 +5668,27 @@ impl TpuCoreVmState {
                 pool,
                 last_result,
             );
-            let next_vals: Vec<TypedRegisterSlot> = bundle
-                .attrs
-                .while_body_slots
-                .iter()
-                .map(|&bs| {
-                    typed_regs
+            next_vals.clear();
+            if can_ping_pong_move {
+                for &bs in body_slots {
+                    let moved = typed_regs
+                        .get_mut(bs)
+                        .map_or_else(TypedRegisterSlot::default, std::mem::take);
+                    next_vals.push(moved);
+                }
+            } else {
+                for &bs in body_slots {
+                    let cloned = typed_regs
                         .get(bs)
-                        .map_or_else(TypedRegisterSlot::default, |r| r.clone_pooled(pool))
-                })
-                .collect();
-            for (&st_slot, next_val) in bundle.attrs.while_state_slots.iter().zip(next_vals) {
+                        .map_or_else(TypedRegisterSlot::default, |r| r.clone_pooled(pool));
+                    next_vals.push(cloned);
+                }
+            }
+            for (&st_slot, next_val) in state_slots.iter().zip(next_vals.drain(..)) {
                 Self::store_typed_slot(typed_regs, st_slot, next_val, pool);
             }
         }
-        if let Some(&last_st) = bundle.attrs.while_state_slots.last()
+        if let Some(&last_st) = state_slots.last()
             && let Some(reg) = typed_regs.get(last_st)
         {
             let prev = std::mem::replace(last_result, reg.to_le_bytes_pooled(pool));
@@ -5625,7 +5696,8 @@ impl TpuCoreVmState {
         }
     }
 
-    /// Executes a `Conditional` branch bundle in-place across [`TypedRegisterSlot`] registers backed by `pool`.
+    /// Executes a `Conditional` branch bundle in-place across [`TypedRegisterSlot`] registers backed by `pool`
+    /// with `O(1)` scalar branch selector indexing and stack-inline `SmallVec` result marshaling.
     ///
     /// # Arguments
     ///
@@ -5649,17 +5721,11 @@ impl TpuCoreVmState {
                 .input_shapes
                 .first()
                 .map_or(ElementType::S32, |s| s.element_type);
-            let sel_bytes = bundle
+            let raw_i = bundle
                 .operand_slots
                 .first()
                 .and_then(|&s| typed_regs.get(s))
-                .map_or_else(Vec::new, |r| r.to_le_bytes_pooled(pool));
-            let raw_i = sel_ty
-                .unpack_to_i128_vec(&sel_bytes)
-                .first()
-                .copied()
-                .unwrap_or(0);
-            pool.recycle_bytes(sel_bytes);
+                .map_or(0_i64, |r| r.first_i64_scalar(sel_ty));
             if raw_i < 0 {
                 num_br.saturating_sub(1)
             } else {
@@ -5683,7 +5749,8 @@ impl TpuCoreVmState {
             .map_or(&[][..], Vec::as_slice);
         self.step_typed_bundle_list(chosen, default_elem_type, typed_regs, pool, last_result);
         if let Some(br_outs) = bundle.attrs.branch_output_slots.get(branch_idx) {
-            let mut vals = Vec::with_capacity(br_outs.len());
+            let mut vals: smallvec::SmallVec<[TypedRegisterSlot; 16]> =
+                smallvec::SmallVec::with_capacity(br_outs.len());
             for &s in br_outs {
                 vals.push(
                     typed_regs
@@ -6433,9 +6500,7 @@ impl TpuCoreVmState {
 
         let clone_fast = |sl: &[u8]| -> Vec<u8> {
             if sl.len() >= PARALLEL_MEMCPY_THRESHOLD_BYTES {
-                let mut v = super::emulator::take_large_hbm_slab_for_overwrite(sl.len());
-                copy_bytes_parallel_fast(sl, &mut v);
-                v
+                super::emulator::copy_slice_to_uninit_large_hbm_slab(sl)
             } else {
                 sl.to_vec()
             }
@@ -11911,6 +11976,118 @@ mod tests {
         vm.step_v0_tile(
             &crate::compiler::VectorAluSlot::default(),
             Some(TpuOpCode::ReduceSumF32),
+        );
+
+        // Exercise `TypedRegisterSlot::first_i64_scalar` across all variants and byte integer widths
+        assert_eq!(
+            TypedRegisterSlot::I32(vec![-7]).first_i64_scalar(ElementType::S32),
+            -7
+        );
+        assert_eq!(
+            TypedRegisterSlot::I64(vec![42]).first_i64_scalar(ElementType::S64),
+            42
+        );
+        assert_eq!(
+            TypedRegisterSlot::U32(vec![99]).first_i64_scalar(ElementType::U32),
+            99
+        );
+        assert_eq!(
+            TypedRegisterSlot::F32(vec![3.0]).first_i64_scalar(ElementType::F32),
+            3
+        );
+        assert_eq!(
+            TypedRegisterSlot::F64(vec![5.0]).first_i64_scalar(ElementType::F64),
+            5
+        );
+        assert_eq!(
+            TypedRegisterSlot::Bytes(vec![1]).first_i64_scalar(ElementType::Pred),
+            1
+        );
+        assert_eq!(
+            TypedRegisterSlot::Bytes(vec![0xFE]).first_i64_scalar(ElementType::S8),
+            -2
+        );
+        assert_eq!(
+            TypedRegisterSlot::Bytes((-3_i16).to_le_bytes().to_vec())
+                .first_i64_scalar(ElementType::S16),
+            -3
+        );
+        assert_eq!(
+            TypedRegisterSlot::Bytes(9_u16.to_le_bytes().to_vec())
+                .first_i64_scalar(ElementType::U16),
+            9
+        );
+        assert_eq!(
+            TypedRegisterSlot::Bytes(11_u32.to_le_bytes().to_vec())
+                .first_i64_scalar(ElementType::U32),
+            11
+        );
+        assert_eq!(
+            TypedRegisterSlot::Bytes((-13_i64).to_le_bytes().to_vec())
+                .first_i64_scalar(ElementType::S64),
+            -13
+        );
+        assert_eq!(
+            TypedRegisterSlot::Bytes(17_i32.to_le_bytes().to_vec())
+                .first_i64_scalar(ElementType::S32),
+            17
+        );
+
+        // Exercise typed `Pow` and `Atan2` fast paths and ping-pong vs aliased `While` state moves
+        let mut pool = ExecutionScratchPool::default();
+        let sh_f32_2 = make_shape(ElementType::F32, &[2]);
+        let mut typed_regs = vec![
+            TypedRegisterSlot::F32(vec![2.0, 9.0]),
+            TypedRegisterSlot::F32(vec![3.0, 0.5]),
+            TypedRegisterSlot::default(),
+            TypedRegisterSlot::default(),
+            TypedRegisterSlot::default(),
+        ];
+        let mut pow_b = make_bundle(TpuOpCode::Pow, &[0, 1], 2);
+        pow_b.attrs.input_shapes = vec![sh_f32_2.clone(), sh_f32_2.clone()];
+        pow_b.attrs.output_shape = Some(sh_f32_2.clone());
+        assert!(vm.try_step_typed_bundle(&pow_b, ElementType::F32, &mut typed_regs, &mut pool));
+        assert_eq!(
+            typed_regs.get(2).map(TypedRegisterSlot::as_f32_slice),
+            Some(&[8.0_f32, 3.0_f32][..])
+        );
+        let mut atan2_b = make_bundle(TpuOpCode::Atan2, &[0, 1], 3);
+        atan2_b.attrs.input_shapes = vec![sh_f32_2.clone(), sh_f32_2.clone()];
+        atan2_b.attrs.output_shape = Some(sh_f32_2);
+        assert!(vm.try_step_typed_bundle(&atan2_b, ElementType::F32, &mut typed_regs, &mut pool));
+
+        // Aliased `while_body_slots` overlapping `while_state_slots` (`can_ping_pong_move == false`)
+        let sh_i32_1 = make_shape(ElementType::S32, &[1]);
+        let sh_pred_1 = make_shape(ElementType::Pred, &[1]);
+        let mut cond_lt = make_bundle(TpuOpCode::CompareLt, &[1, 2], 3);
+        cond_lt.attrs.input_shapes = vec![sh_i32_1.clone(), sh_i32_1.clone()];
+        cond_lt.attrs.output_shape = Some(sh_pred_1);
+        let mut body_inc = make_bundle(TpuOpCode::AddS32, &[1, 4], 1);
+        body_inc.attrs.input_shapes = vec![sh_i32_1.clone(), sh_i32_1.clone()];
+        body_inc.attrs.output_shape = Some(sh_i32_1);
+        let mut aliased_while = make_bundle(TpuOpCode::While, &[0], 1);
+        aliased_while.attrs.while_state_slots = vec![1];
+        aliased_while.attrs.while_body_slots = vec![1];
+        aliased_while.attrs.while_cond_slot = Some(3);
+        aliased_while.attrs.sub_computations = vec![vec![cond_lt], vec![body_inc]];
+        let mut w_regs = vec![
+            TypedRegisterSlot::I32(vec![0]),
+            TypedRegisterSlot::I32(vec![0]),
+            TypedRegisterSlot::I32(vec![3]),
+            TypedRegisterSlot::Bytes(vec![0]),
+            TypedRegisterSlot::I32(vec![1]),
+        ];
+        let mut last_res = Vec::new();
+        vm.step_while_bundle_typed(
+            &aliased_while,
+            ElementType::S32,
+            &mut w_regs,
+            &mut pool,
+            &mut last_res,
+        );
+        assert_eq!(
+            w_regs.get(1).map(TypedRegisterSlot::as_i32_slice),
+            Some(&[3_i32][..])
         );
         Ok(())
     }

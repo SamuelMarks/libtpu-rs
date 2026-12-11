@@ -94,10 +94,12 @@ import jax.numpy as jnp
 tpu_devs = jax.devices("tpu")
 print("TPU devices:", tpu_devs)
 
+
 # Standard JAX transformations: jit, grad, vmap, scan, shard_map, pallas_call, profiler
 @jax.jit
 def block_step(x: jax.Array, w: jax.Array) -> jax.Array:
     return jax.nn.relu(jnp.matmul(x, w))
+
 
 x = jax.device_put(jnp.ones((4, 4), dtype=jnp.bfloat16), tpu_devs[0])
 w = jax.device_put(jnp.eye(4, dtype=jnp.bfloat16) * 2.0, tpu_devs[0])

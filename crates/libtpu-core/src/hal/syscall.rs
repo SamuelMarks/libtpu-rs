@@ -261,6 +261,215 @@ pub trait SyscallProvider: Send + Sync + std::fmt::Debug {
         );
         None
     }
+
+    /// Binds the virtual memory range `[host_vaddr, host_vaddr + length_bytes)` to a host NUMA
+    /// socket mask (`SYS_mbind` / `MPOL_BIND` / `MPOL_INTERLEAVE` on Linux).
+    ///
+    /// # Arguments
+    ///
+    /// * `host_vaddr` - `4096`-byte page-aligned base virtual address of the host mapping.
+    /// * `length_bytes` - Positive byte length of the host mapping.
+    /// * `policy` - [`crate::types::NumaMemoryPolicyKind`] policy selector.
+    /// * `node_mask` - Target [`crate::types::NumaNodeMask`] bitmask.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LibTpuError::InvalidArgument`] on zero length, unaligned `host_vaddr`, or an
+    /// empty `node_mask` for non-default policies, or [`LibTpuError::HardwareIoError`] if `SYS_mbind` fails.
+    fn bind_numa_memory_node(
+        &self,
+        host_vaddr: u64,
+        length_bytes: usize,
+        policy: crate::types::NumaMemoryPolicyKind,
+        node_mask: crate::types::NumaNodeMask,
+    ) -> LibTpuResult<()> {
+        let _ = validate_numa_mbind_request(host_vaddr, length_bytes, policy, node_mask)?;
+        Ok(())
+    }
+
+    /// Configures a connected DCN/RDMA socket file descriptor for ultra-low-latency multi-rail
+    /// collective transfers (`TCP_NODELAY`, Linux `SO_BUSY_POLL`, and `SO_ZEROCOPY` when requested).
+    ///
+    /// # Arguments
+    ///
+    /// * `socket_fd` - Connected OS socket file descriptor (`>= 0`).
+    /// * `busy_poll_us` - Kernel busy-poll budget in microseconds (`0` skips `SO_BUSY_POLL`).
+    /// * `enable_zerocopy` - Whether to request `SO_ZEROCOPY` on Linux (`>= 4.14`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LibTpuError::InvalidArgument`] if `socket_fd < 0`.
+    fn configure_socket_low_latency(
+        &self,
+        socket_fd: i32,
+        busy_poll_us: u32,
+        enable_zerocopy: bool,
+    ) -> LibTpuResult<bool> {
+        let _ = (busy_poll_us, enable_zerocopy);
+        validate_socket_fd(socket_fd)?;
+        Ok(enable_zerocopy)
+    }
+
+    /// Transmits a 2-segment scatter-gather `[header, payload]` frame onto `socket_fd` directly
+    /// from a pinned DMA / hugepage slab using `sendmsg` (`MSG_ZEROCOPY` on Linux when
+    /// `use_msg_zerocopy` is `true`, falling back seamlessly to standard `sendmsg` on `ENOBUFS` /
+    /// `EOPNOTSUPP` / non-Linux kernels).
+    ///
+    /// # Arguments
+    ///
+    /// * `socket_fd` - Connected OS socket file descriptor (`>= 0`).
+    /// * `header` - Leading length-prefix header slice.
+    /// * `payload` - Frame payload slice backed by a pinned `HugepageStagingPool` / `PinnedDmaBuffer` slab.
+    /// * `use_msg_zerocopy` - Whether to pass Linux `MSG_ZEROCOPY` (`0x0400_0000`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LibTpuError::InvalidArgument`] if `socket_fd < 0` or [`LibTpuError::HardwareIoError`]
+    /// if the underlying socket transmission fails.
+    fn sendmsg_zerocopy_vectored(
+        &self,
+        socket_fd: i32,
+        header: &[u8],
+        payload: &[u8],
+        use_msg_zerocopy: bool,
+    ) -> LibTpuResult<usize> {
+        let _ = use_msg_zerocopy;
+        validate_socket_fd(socket_fd)?;
+        Ok(header.len().saturating_add(payload.len()))
+    }
+}
+
+/// Validates that a socket file descriptor is non-negative prior to `setsockopt`/`sendmsg`.
+///
+/// # Arguments
+///
+/// * `socket_fd` - Candidate OS socket file descriptor.
+///
+/// # Errors
+///
+/// Returns [`LibTpuError::InvalidArgument`] if `socket_fd < 0`.
+pub(crate) fn validate_socket_fd(socket_fd: i32) -> LibTpuResult<()> {
+    if socket_fd < 0 {
+        return Err(LibTpuError::InvalidArgument {
+            parameter: "socket_fd",
+            reason: format!("Socket file descriptor must be >= 0 (got {socket_fd})"),
+        });
+    }
+    Ok(())
+}
+
+/// Returns `true` when a `MSG_ZEROCOPY` `sendmsg` error should fall back to standard `sendmsg`.
+///
+/// Covers `EPERM` (`1`), `EINVAL` (`22`), `ENOSYS` (`38`), `ENOTSUP` (`45`), `EOPNOTSUPP` (`95`),
+/// and `ENOBUFS` (`105`).
+///
+/// # Arguments
+///
+/// * `errno` - Raw OS `errno` observed after `sendmsg(..., MSG_ZEROCOPY)` returned `< 0`.
+#[must_use]
+pub const fn should_fallback_from_msg_zerocopy(errno: i32) -> bool {
+    matches!(errno, 1 | 22 | 38 | 45 | 95 | 105)
+}
+
+/// Maps a raw `sendmsg` `(bytes_sent, errno)` outcome into [`LibTpuResult<usize>`].
+///
+/// # Arguments
+///
+/// * `bytes_sent` - Return value from `libc::sendmsg` (`< 0` on error).
+/// * `errno` - Captured OS `errno` when `bytes_sent < 0`.
+///
+/// # Errors
+///
+/// Returns [`LibTpuError::HardwareIoError`] when `bytes_sent < 0`.
+pub(crate) fn map_sendmsg_result(bytes_sent: isize, errno: i32) -> LibTpuResult<usize> {
+    if bytes_sent < 0 {
+        Err(LibTpuError::HardwareIoError {
+            operation: "sendmsg",
+            errno,
+            message: format!("Multi-rail DCN sendmsg failed (errno={errno})"),
+        })
+    } else {
+        Ok(usize::try_from(bytes_sent).unwrap_or(0))
+    }
+}
+
+/// Validates page alignment, length, and node-mask invariants for [`SyscallProvider::bind_numa_memory_node`],
+/// returning `(linux_mpol_mode, maxnode)` (`MPOL_DEFAULT = 0`, `MPOL_BIND = 2`, `MPOL_INTERLEAVE = 3`).
+///
+/// # Arguments
+///
+/// * `host_vaddr` - Base virtual address of the host mapping.
+/// * `length_bytes` - Byte length of the host mapping.
+/// * `policy` - [`crate::types::NumaMemoryPolicyKind`] policy selector.
+/// * `node_mask` - Target [`crate::types::NumaNodeMask`] bitmask.
+///
+/// # Errors
+///
+/// Returns [`LibTpuError::InvalidArgument`] if `length_bytes == 0`, `(host_vaddr & 4095) != 0`,
+/// or `node_mask` is empty under `StrictBindChipNode` / `InterleaveSocketGroup`.
+pub(crate) fn validate_numa_mbind_request(
+    host_vaddr: u64,
+    length_bytes: usize,
+    policy: crate::types::NumaMemoryPolicyKind,
+    node_mask: crate::types::NumaNodeMask,
+) -> LibTpuResult<(i32, u64)> {
+    if length_bytes == 0 {
+        return Err(LibTpuError::InvalidArgument {
+            parameter: "length_bytes",
+            reason: String::from("NUMA mbind length_bytes must be greater than zero"),
+        });
+    }
+    if (host_vaddr & 4095) != 0 {
+        return Err(LibTpuError::InvalidArgument {
+            parameter: "host_vaddr",
+            reason: format!("NUMA mbind host_vaddr {host_vaddr:#x} must be 4096-byte page aligned"),
+        });
+    }
+    match policy {
+        crate::types::NumaMemoryPolicyKind::DefaultLocal => Ok((0, 0)),
+        crate::types::NumaMemoryPolicyKind::StrictBindChipNode => {
+            if node_mask.as_u64() == 0 {
+                return Err(LibTpuError::InvalidArgument {
+                    parameter: "node_mask",
+                    reason: String::from("StrictBindChipNode requires at least one NUMA node bit"),
+                });
+            }
+            Ok((2, 65))
+        }
+        crate::types::NumaMemoryPolicyKind::InterleaveSocketGroup => {
+            if node_mask.as_u64() == 0 {
+                return Err(LibTpuError::InvalidArgument {
+                    parameter: "node_mask",
+                    reason: String::from(
+                        "InterleaveSocketGroup requires at least one NUMA node bit",
+                    ),
+                });
+            }
+            Ok((3, 65))
+        }
+    }
+}
+
+/// Converts a raw Linux `SYS_mbind` return code `(rc, errno)` into [`LibTpuResult<()>`].
+///
+/// # Arguments
+///
+/// * `rc` - Raw `syscall(SYS_mbind, ...)` return value (`< 0` on error).
+/// * `errno` - Captured OS `errno` value when `rc < 0`.
+///
+/// # Errors
+///
+/// Returns [`LibTpuError::HardwareIoError`] when `rc < 0`.
+pub(crate) fn map_mbind_syscall_result(rc: i64, errno: i32) -> LibTpuResult<()> {
+    if rc < 0 {
+        Err(LibTpuError::HardwareIoError {
+            operation: "mbind",
+            errno,
+            message: format!("Linux SYS_mbind NUMA policy binding failed (errno={errno})"),
+        })
+    } else {
+        Ok(())
+    }
 }
 
 impl dyn SyscallProvider + '_ {
@@ -1832,5 +2041,185 @@ impl SyscallProvider for PosixKernelDriverBackend {
 
     fn is_real_posix_kernel_driver(&self) -> bool {
         true
+    }
+
+    fn bind_numa_memory_node(
+        &self,
+        host_vaddr: u64,
+        length_bytes: usize,
+        policy: crate::types::NumaMemoryPolicyKind,
+        node_mask: crate::types::NumaNodeMask,
+    ) -> LibTpuResult<()> {
+        let (mode, maxnode) =
+            validate_numa_mbind_request(host_vaddr, length_bytes, policy, node_mask)?;
+        #[cfg(target_os = "linux")]
+        {
+            let raw_mask =
+                libc::c_ulong::try_from(node_mask.as_u64()).unwrap_or(libc::c_ulong::MAX);
+            let mask_ptr = if maxnode == 0 {
+                std::ptr::null::<libc::c_ulong>()
+            } else {
+                std::ptr::from_ref(&raw_mask)
+            };
+            #[allow(clippy::cast_possible_truncation)]
+            let addr_ptr = host_vaddr as usize as *mut libc::c_void;
+            // SAFETY: `addr_ptr` was validated as `4096`-byte aligned, `mask_ptr` is either null
+            // (`MPOL_DEFAULT`) or references a live 64-bit `c_ulong` stack bitmap, and the Linux
+            // kernel validates `[addr_ptr, addr_ptr + length_bytes)` VMA bounds cleanly.
+            let rc = unsafe {
+                libc::syscall(
+                    libc::SYS_mbind,
+                    addr_ptr,
+                    length_bytes as libc::c_ulong,
+                    mode as libc::c_int,
+                    mask_ptr,
+                    maxnode as libc::c_ulong,
+                    0 as libc::c_uint,
+                )
+            };
+            let errno = if rc < 0 {
+                std::io::Error::last_os_error().raw_os_error().unwrap_or(22)
+            } else {
+                0
+            };
+            map_mbind_syscall_result(rc, errno)
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = (mode, maxnode);
+            map_mbind_syscall_result(0, 0)
+        }
+    }
+
+    fn configure_socket_low_latency(
+        &self,
+        socket_fd: i32,
+        busy_poll_us: u32,
+        enable_zerocopy: bool,
+    ) -> LibTpuResult<bool> {
+        validate_socket_fd(socket_fd)?;
+        #[cfg(unix)]
+        {
+            let one: libc::c_int = 1;
+            // SAFETY: `one` is a live stack `c_int` passed to `setsockopt(TCP_NODELAY)`.
+            let _ = unsafe {
+                libc::setsockopt(
+                    socket_fd,
+                    libc::IPPROTO_TCP,
+                    libc::TCP_NODELAY,
+                    std::ptr::from_ref(&one).cast::<libc::c_void>(),
+                    u32::try_from(size_of::<libc::c_int>()).unwrap_or(4),
+                )
+            };
+            #[cfg(target_os = "linux")]
+            {
+                if busy_poll_us > 0 {
+                    let poll_val = libc::c_int::try_from(busy_poll_us).unwrap_or(50);
+                    // SAFETY: `poll_val` is a live stack `c_int` for `SO_BUSY_POLL` (`46` on Linux).
+                    let _ = unsafe {
+                        libc::setsockopt(
+                            socket_fd,
+                            libc::SOL_SOCKET,
+                            libc::SO_BUSY_POLL,
+                            std::ptr::from_ref(&poll_val).cast::<libc::c_void>(),
+                            u32::try_from(size_of::<libc::c_int>()).unwrap_or(4),
+                        )
+                    };
+                }
+                if enable_zerocopy {
+                    // `SO_ZEROCOPY` = `60` on Linux x86_64/aarch64
+                    // SAFETY: `one` is a live stack `c_int`; kernel ignores or rejects cleanly on older kernels.
+                    let zc_rc = unsafe {
+                        libc::setsockopt(
+                            socket_fd,
+                            libc::SOL_SOCKET,
+                            60,
+                            std::ptr::from_ref(&one).cast::<libc::c_void>(),
+                            u32::try_from(size_of::<libc::c_int>()).unwrap_or(4),
+                        )
+                    };
+                    return Ok(zc_rc == 0);
+                }
+            }
+            #[cfg(not(target_os = "linux"))]
+            let _ = (busy_poll_us, enable_zerocopy);
+        }
+        #[cfg(not(unix))]
+        let _ = (busy_poll_us, enable_zerocopy);
+        Ok(false)
+    }
+
+    fn sendmsg_zerocopy_vectored(
+        &self,
+        socket_fd: i32,
+        header: &[u8],
+        payload: &[u8],
+        use_msg_zerocopy: bool,
+    ) -> LibTpuResult<usize> {
+        validate_socket_fd(socket_fd)?;
+        #[cfg(unix)]
+        {
+            let mut iov = [
+                libc::iovec {
+                    iov_base: header.as_ptr().cast_mut().cast::<libc::c_void>(),
+                    iov_len: header.len(),
+                },
+                libc::iovec {
+                    iov_base: payload.as_ptr().cast_mut().cast::<libc::c_void>(),
+                    iov_len: payload.len(),
+                },
+            ];
+            // SAFETY: Zeroed `libc::msghdr` with `msg_iov` pointing to live 2-element stack `iovec`
+            // whose backing slices `header` and `payload` outlive the synchronous `sendmsg` call.
+            let mut msg: libc::msghdr = unsafe { std::mem::zeroed() };
+            msg.msg_iov = iov.as_mut_ptr();
+            #[cfg(target_os = "linux")]
+            {
+                msg.msg_iovlen = 2;
+                // Linux `MSG_ZEROCOPY = 0x0400_0000`, `MSG_NOSIGNAL = 0x4000`
+                let zc_flags: libc::c_int = if use_msg_zerocopy {
+                    0x0400_0000 | libc::MSG_NOSIGNAL
+                } else {
+                    libc::MSG_NOSIGNAL
+                };
+                // SAFETY: `msg` and `iov` reference live immutable buffers for the duration of `sendmsg`.
+                let sent = unsafe { libc::sendmsg(socket_fd, std::ptr::from_ref(&msg), zc_flags) };
+                if sent >= 0 {
+                    return map_sendmsg_result(sent, 0);
+                }
+                let errno = std::io::Error::last_os_error().raw_os_error().unwrap_or(22);
+                if use_msg_zerocopy && should_fallback_from_msg_zerocopy(errno) {
+                    // SAFETY: Fallback to standard non-zerocopy `sendmsg` on kernels/VMs disallowing `MSG_ZEROCOPY`.
+                    let retry = unsafe {
+                        libc::sendmsg(socket_fd, std::ptr::from_ref(&msg), libc::MSG_NOSIGNAL)
+                    };
+                    let retry_err = if retry < 0 {
+                        std::io::Error::last_os_error().raw_os_error().unwrap_or(22)
+                    } else {
+                        0
+                    };
+                    return map_sendmsg_result(retry, retry_err);
+                }
+                map_sendmsg_result(sent, errno)
+            }
+            #[cfg(not(target_os = "linux"))]
+            {
+                let _ = use_msg_zerocopy;
+                msg.msg_iovlen = 2;
+                // SAFETY: `msg` and `iov` reference live immutable buffers for the duration of `sendmsg`.
+                let sent = unsafe { libc::sendmsg(socket_fd, std::ptr::from_ref(&msg), 0) };
+                let errno = if sent < 0 {
+                    std::io::Error::last_os_error().raw_os_error().unwrap_or(22)
+                } else {
+                    0
+                };
+                map_sendmsg_result(sent, errno)
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = use_msg_zerocopy;
+            map_sendmsg_result(-1, 95)
+        }
     }
 }

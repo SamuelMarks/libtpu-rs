@@ -24,7 +24,10 @@ use super::{
     VfioIrqSetIoctl, VfioRegionInfoIoctl,
 };
 use crate::error::{LibTpuError, LibTpuResult};
-use crate::types::{ByteSize, DeviceAddress, DeviceId, FileDescriptor};
+use crate::types::{
+    Bar2PinnedApertureOffset, ByteSize, DeviceAddress, DeviceId, FileDescriptor,
+    NumaMemoryPolicyKind, NumaNodeMask, VfioDmaMapFlags,
+};
 use std::collections::{BTreeMap, BTreeSet};
 
 /// Minimum buddy page size in bytes (`4096` B / `4 KiB`).
@@ -877,6 +880,41 @@ impl HugepageStagingPool {
         Ok(())
     }
 
+    /// Allocates (or reuses) a [`PinnedDmaBuffer`] for `(device_id, iova)` and binds its host pages
+    /// to `numa_node` via [`SyscallProvider::bind_numa_memory_node`] when `numa_node >= 0`,
+    /// eliminating cross-socket UPI / Infinity-Fabric staging traffic on dual-socket `v5p-8` / `v4-8` hosts.
+    ///
+    /// # Arguments
+    ///
+    /// * `device_id` - Target [`DeviceId`].
+    /// * `iova` - Device HBM IOVA [`DeviceAddress`].
+    /// * `size_bytes` - Minimum staging size in bytes.
+    /// * `numa_node` - Host NUMA socket index (`>= 0` for `StrictBindChipNode`, `< 0` for `DefaultLocal`).
+    /// * `syscalls` - [`SyscallProvider`] issuing `SYS_mbind`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LibTpuError`] if anonymous `mmap` fails when no recycled buffer is available.
+    pub fn register_buffer_numa_bound(
+        &mut self,
+        device_id: DeviceId,
+        iova: DeviceAddress,
+        size_bytes: usize,
+        numa_node: i32,
+        syscalls: &dyn SyscallProvider,
+    ) -> LibTpuResult<(u64, usize, bool)> {
+        let (vaddr, cap) = self.register_buffer(device_id, iova, size_bytes)?;
+        let mask = NumaNodeMask::from_node_id(numa_node);
+        let bound = if mask.as_u64() != 0 {
+            syscalls
+                .bind_numa_memory_node(vaddr, cap, NumaMemoryPolicyKind::StrictBindChipNode, mask)
+                .is_ok()
+        } else {
+            false
+        };
+        Ok((vaddr, cap, bound))
+    }
+
     /// Returns a cloned byte vector of the staging buffer at `(device_id, alloc_base)`, if present.
     ///
     /// # Arguments
@@ -892,6 +930,582 @@ impl HugepageStagingPool {
         self.buffers
             .get(&(device_id, alloc_base))
             .map(|b| b.as_slice().to_vec())
+    }
+}
+
+/// Required `2 MiB` hugepage alignment (`2,097,152` B) for persistent BAR2 P2P DMA windows.
+pub const BAR2_HUGEPAGE_ALIGNMENT_BYTES: u64 = 2_097_152;
+
+/// Maximum BAR VMAs permitted per physical Cloud TPU chip (`<= 2`, i.e. `8` across 4 chips vs. `32` official).
+pub const MAX_PINNED_BAR_VMAS_PER_CHIP: u32 = 2;
+
+/// Minimum payload threshold (`16 MiB`) routed through double-striped direct BAR2 P2P hugepage windows.
+pub const DIRECT_BAR2_P2P_THRESHOLD_BYTES: usize = 16_777_216;
+
+/// Persistent `2 MiB`-hugepage-aligned IOMMU-pinned BAR2 DMA window (`VfioBar2PinnedWindow`).
+#[derive(Debug)]
+pub struct VfioBar2PinnedWindow {
+    /// Owning logical [`DeviceId`].
+    pub device_id: DeviceId,
+    /// Open kernel character device or VFIO container descriptor.
+    pub target_fd: i32,
+    /// Active kernel driver protocol (`Vfio` for `v5e`/`v5p`/`v6e`, `Gasket` for `v4`).
+    pub driver_mode: super::KernelDriverMode,
+    /// Numeric Linux IOMMU group ID.
+    pub iommu_group: u32,
+    /// Bound host NUMA node (`-1` when unspecified).
+    pub numa_node: i32,
+    /// `2 MiB`-aligned BAR2 peer aperture offset.
+    pub bar2_offset: Bar2PinnedApertureOffset,
+    /// Pinned device IOVA base address.
+    pub base_iova: DeviceAddress,
+    /// Active [`VfioDmaMapFlags`] permissions.
+    pub flags: VfioDmaMapFlags,
+    /// Active [`NumaMemoryPolicyKind`] applied to `staging_buffer`.
+    pub numa_policy: NumaMemoryPolicyKind,
+    /// Underlying `2 MiB`-hugepage-aligned host [`PinnedDmaBuffer`].
+    pub staging_buffer: PinnedDmaBuffer,
+}
+
+/// Telemetry counters for persistent `VFIO_IOMMU_MAP_DMA` / `GASKET_IOCTL_MAP_BUFFER` BAR2 hugepage pinning
+/// (`VfioBar2PinningStats`, `#[repr(C)]` `48`-byte layout).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
+pub struct VfioBar2PinningStats {
+    /// Number of active pinned BAR2 hugepage windows across all chips.
+    pub pinned_windows_active: u32,
+    /// Number of per-chip arenas bound strictly to chip-local NUMA sockets via `MPOL_BIND`.
+    pub numa_bound_arenas: u32,
+    /// Peak BAR VMA count observed on any single chip (`<= 2`).
+    pub max_bar_vmas_per_chip: u32,
+    /// Explicit 4-byte alignment padding (`0`) preserving zero implicit C11 padding.
+    pub reserved_pad: u32,
+    /// Total bytes currently pinned across active BAR2 windows.
+    pub pinned_bytes_total: u64,
+    /// Count of `>= 16 MiB` H2D transfers routed through direct BAR2 P2P windows.
+    pub direct_p2p_transfers: u64,
+    /// Cumulative payload bytes transferred via direct BAR2 P2P windows.
+    pub direct_p2p_bytes: u64,
+    /// Count of H2D transfers that fell back cleanly to [`HugepageStagingPool`].
+    pub hugepage_fallback_transfers: u64,
+}
+
+const _: () = assert!(size_of::<VfioBar2PinningStats>() == 48);
+
+/// Dependency-injected port for persistent `VFIO_IOMMU_MAP_DMA` & `GASKET_IOCTL_MAP_BUFFER` BAR2 hugepage pinning
+/// (`VfioP2pDmaPort`).
+pub trait VfioP2pDmaPort: Send + Sync + std::fmt::Debug {
+    /// Pre-registers a `2 MiB`-hugepage-aligned pinned IOVA window for `device_id`, returning the pinned host `vaddr`.
+    ///
+    /// # Arguments
+    ///
+    /// * `syscalls` - [`SyscallProvider`] issuing `VFIO_IOMMU_MAP_DMA`, `GASKET_IOCTL_MAP_BUFFER`, and `SYS_mbind`.
+    /// * `device_id` - Target [`DeviceId`].
+    /// * `target_fd` - Open VFIO container or `/dev/accel*` descriptor.
+    /// * `driver_mode` - [`super::KernelDriverMode`] (`Vfio` or `Gasket`).
+    /// * `iommu_group` - Numeric IOMMU group ID.
+    /// * `numa_node` - Host NUMA socket index (`-1` when unspecified).
+    /// * `bar2_offset` - `2 MiB`-aligned [`Bar2PinnedApertureOffset`].
+    /// * `base_iova` - Target [`DeviceAddress`] IOVA window base.
+    /// * `length_bytes` - Window capacity in bytes (rounded up to `2 MiB`).
+    /// * `flags` - [`VfioDmaMapFlags`] access & P2P permissions.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LibTpuError::VfioBar2P2pPinningError`] on zero size, non-`2 MiB` BAR2 alignment,
+    /// per-chip BAR VMA cap (`> 2`) violation, or kernel IOMMU mapping failure.
+    #[allow(clippy::too_many_arguments)]
+    fn pin_bar2_hugepage_window(
+        &mut self,
+        syscalls: &dyn SyscallProvider,
+        device_id: DeviceId,
+        target_fd: i32,
+        driver_mode: super::KernelDriverMode,
+        iommu_group: u32,
+        numa_node: i32,
+        bar2_offset: Bar2PinnedApertureOffset,
+        base_iova: DeviceAddress,
+        length_bytes: usize,
+        flags: VfioDmaMapFlags,
+    ) -> LibTpuResult<u64>;
+
+    /// Streams a `>= 16 MiB` contiguous tensor payload through `device_id`'s pinned BAR2 hugepage window,
+    /// overlapping stripe `k + 1` host read pre-faulting with stripe `k` pinned staging writes.
+    ///
+    /// Returns `Ok(Some((bar2_offset, pinned_host_vaddr)))` when handled by a pinned window, or `Ok(None)`
+    /// to fall back seamlessly to [`HugepageStagingPool`].
+    ///
+    /// # Arguments
+    ///
+    /// * `device_id` - Target [`DeviceId`].
+    /// * `src_bytes` - Contiguous source host tensor bytes.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LibTpuError::VfioBar2P2pPinningError`] if the pinned window lacks `WRITE` permission.
+    fn stage_direct_bar2_p2p(
+        &mut self,
+        device_id: DeviceId,
+        src_bytes: &[u8],
+    ) -> LibTpuResult<Option<(Bar2PinnedApertureOffset, u64)>>;
+
+    /// Unmaps and releases all pinned BAR2 hugepage windows via `VFIO_IOMMU_UNMAP_DMA` / `GASKET_IOCTL_UNMAP_BUFFER`.
+    ///
+    /// # Arguments
+    ///
+    /// * `syscalls` - [`SyscallProvider`] issuing the IOMMU unmap `ioctl`s before `munmap`.
+    ///
+    /// # Errors
+    ///
+    /// Returns the first [`LibTpuError::VfioBar2P2pPinningError`] encountered if any kernel unmap `ioctl` fails.
+    fn unpin_all_bar2_windows(&mut self, syscalls: &dyn SyscallProvider) -> LibTpuResult<usize>;
+
+    /// Returns a snapshot of [`VfioBar2PinningStats`].
+    fn pinning_stats(&self) -> VfioBar2PinningStats;
+}
+
+/// Concrete per-HAL registry managing persistent `2 MiB`-hugepage-aligned BAR2 DMA windows across chips
+/// (`VfioBar2ApertureRegistry`).
+#[derive(Debug, Default)]
+pub struct VfioBar2ApertureRegistry {
+    /// Active pinned windows keyed by [`DeviceId`].
+    windows: BTreeMap<DeviceId, VfioBar2PinnedWindow>,
+    /// Per-chip active BAR VMA count (`<= 2` per chip).
+    bar_vmas_per_chip: BTreeMap<DeviceId, u32>,
+    /// Cumulative telemetry snapshot.
+    stats: VfioBar2PinningStats,
+}
+
+impl VfioBar2ApertureRegistry {
+    /// Creates an empty [`VfioBar2ApertureRegistry`].
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            windows: BTreeMap::new(),
+            bar_vmas_per_chip: BTreeMap::new(),
+            stats: VfioBar2PinningStats {
+                pinned_windows_active: 0,
+                numa_bound_arenas: 0,
+                max_bar_vmas_per_chip: 0,
+                reserved_pad: 0,
+                pinned_bytes_total: 0,
+                direct_p2p_transfers: 0,
+                direct_p2p_bytes: 0,
+                hugepage_fallback_transfers: 0,
+            },
+        }
+    }
+
+    /// Pre-touches the first byte of every `2 MiB` hugepage stride in `next_stripe` into L2/TLB
+    /// ahead of the subsequent DMA copy stripe.
+    ///
+    /// # Arguments
+    ///
+    /// * `next_stripe` - Upcoming source host byte slice.
+    #[inline]
+    #[must_use]
+    pub fn prefault_next_host_stripe(next_stripe: &[u8]) -> u8 {
+        let mut acc = 0_u8;
+        let mut cursor = 0_usize;
+        while let Some(&b) = next_stripe.get(cursor) {
+            acc ^= b;
+            cursor = cursor.saturating_add(2_097_152);
+        }
+        if let Some(&last) = next_stripe.last() {
+            acc ^= last;
+        }
+        std::hint::black_box(acc)
+    }
+
+    /// Streams a `>= 16 MiB` payload through `device_id`'s pinned BAR2 hugepage window one `<= win_cap`
+    /// stripe at a time, overlapping stripe `k + 1` host pre-faulting with stripe `k` staging + `submit_stripe`
+    /// hardware DMA submission.
+    ///
+    /// # Arguments
+    ///
+    /// * `device_id` - Target [`DeviceId`].
+    /// * `src_bytes` - Full source host tensor slice.
+    /// * `submit_stripe` - Callback `(stripe_byte_offset, stripe_byte_len, bar2_offset, pinned_host_vaddr)`
+    ///   invoked immediately after each stripe is staged into the pinned window.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LibTpuError::VfioBar2P2pPinningError`] if the window lacks `WRITE` permission, or
+    /// propagates any [`LibTpuError`] returned by `submit_stripe`.
+    pub fn stage_direct_bar2_p2p_striped(
+        &mut self,
+        device_id: DeviceId,
+        src_bytes: &[u8],
+        submit_stripe: &mut dyn FnMut(
+            usize,
+            usize,
+            Bar2PinnedApertureOffset,
+            u64,
+        ) -> LibTpuResult<()>,
+    ) -> LibTpuResult<Option<(Bar2PinnedApertureOffset, u64)>> {
+        if src_bytes.len() < DIRECT_BAR2_P2P_THRESHOLD_BYTES {
+            self.stats.hugepage_fallback_transfers =
+                self.stats.hugepage_fallback_transfers.saturating_add(1);
+            crate::runtime_state::global_shared_runtime_state()
+                .record_vfio_bar2_pinning_stats(self.stats);
+            return Ok(None);
+        }
+        let Some(win) = self.windows.get_mut(&device_id) else {
+            self.stats.hugepage_fallback_transfers =
+                self.stats.hugepage_fallback_transfers.saturating_add(1);
+            crate::runtime_state::global_shared_runtime_state()
+                .record_vfio_bar2_pinning_stats(self.stats);
+            return Ok(None);
+        };
+        if !win.flags.contains(VfioDmaMapFlags::WRITE) {
+            return Err(LibTpuError::vfio_bar2_p2p_pinning_error(
+                device_id.0,
+                win.iommu_group,
+                win.numa_node,
+                win.bar2_offset.0,
+                src_bytes.len(),
+                Some(13),
+                String::from("Pinned BAR2 DMA window lacks VfioDmaMapFlags::WRITE permission"),
+            ));
+        }
+        let win_cap = win.staging_buffer.capacity().max(2_097_152);
+        let pinned_vaddr = win.staging_buffer.host_vaddr();
+        let bar2_off = win.bar2_offset;
+        let mut cursor = 0_usize;
+        while cursor < src_bytes.len() {
+            let stripe_end = (cursor + win_cap).min(src_bytes.len());
+            let stripe_len = stripe_end - cursor;
+            let next_end = (stripe_end + win_cap).min(src_bytes.len());
+            if stripe_end < next_end {
+                let next_slice = src_bytes.get(stripe_end..next_end).unwrap_or(&[]);
+                let _ = Self::prefault_next_host_stripe(next_slice);
+            }
+            let cur_slice = src_bytes.get(cursor..stripe_end).unwrap_or(&[]);
+            win.staging_buffer
+                .as_mut_slice()
+                .get_mut(..cur_slice.len())
+                .into_iter()
+                .for_each(|dst_slice| {
+                    crate::hal::vm::copy_bytes_parallel_fast(cur_slice, dst_slice);
+                });
+            submit_stripe(cursor, stripe_len, bar2_off, pinned_vaddr)?;
+            cursor = stripe_end;
+        }
+        self.stats.direct_p2p_transfers = self.stats.direct_p2p_transfers.saturating_add(1);
+        self.stats.direct_p2p_bytes = self
+            .stats
+            .direct_p2p_bytes
+            .saturating_add(src_bytes.len() as u64);
+        crate::runtime_state::global_shared_runtime_state()
+            .record_vfio_bar2_pinning_stats(self.stats);
+        Ok(Some((bar2_off, pinned_vaddr)))
+    }
+}
+
+/// Issues the kernel `VFIO_IOMMU_MAP_DMA` or `GASKET_IOCTL_MAP_BUFFER` syscall for a BAR2 window.
+///
+/// # Arguments
+///
+/// * `syscalls` - [`SyscallProvider`] implementation.
+/// * `target_fd` - Open VFIO container or `/dev/accel*` descriptor.
+/// * `driver_mode` - [`super::KernelDriverMode`] (`Vfio` or `Gasket`).
+/// * `host_vaddr` - Mapped host staging virtual address.
+/// * `base_iova` - Target device IOVA base address.
+/// * `mapped_cap` - Mapped byte length.
+/// * `flags` - [`VfioDmaMapFlags`] access permissions.
+fn issue_bar2_window_map_ioctl(
+    syscalls: &dyn SyscallProvider,
+    target_fd: i32,
+    driver_mode: super::KernelDriverMode,
+    host_vaddr: u64,
+    base_iova: DeviceAddress,
+    mapped_cap: usize,
+    flags: VfioDmaMapFlags,
+) -> LibTpuResult<i32> {
+    match driver_mode {
+        super::KernelDriverMode::Vfio => {
+            let mut req = VfioDmaMapIoctl {
+                argsz: 32,
+                flags: flags.bits() & 0x3,
+                vaddr: host_vaddr,
+                iova: base_iova.0,
+                size: mapped_cap as u64,
+            };
+            syscalls.ioctl_pod(target_fd, VFIO_IOMMU_MAP_DMA_IOCTL, &mut req)
+        }
+        super::KernelDriverMode::Gasket => {
+            let mut req = GasketPageTableIoctl {
+                page_table_index: 0,
+                size: mapped_cap as u64,
+                host_address: host_vaddr,
+                device_address: base_iova.0,
+            };
+            syscalls.ioctl_pod(target_fd, GASKET_IOCTL_MAP_BUFFER, &mut req)
+        }
+    }
+}
+
+/// Validates non-zero length, `2 MiB` hugepage BAR2 alignment, and per-chip BAR VMA cap (`<= 2`).
+///
+/// # Arguments
+///
+/// * `device_id` - Target [`DeviceId`].
+/// * `iommu_group` - Numeric IOMMU group ID.
+/// * `numa_node` - Host NUMA node index.
+/// * `bar2_offset` - Requested [`Bar2PinnedApertureOffset`].
+/// * `length_bytes` - Requested window byte length.
+/// * `has_existing_window` - Whether `device_id` already has a registered window.
+/// * `current_vmas` - Current BAR VMA count on `device_id`.
+fn validate_bar2_window_pin_args(
+    device_id: DeviceId,
+    iommu_group: u32,
+    numa_node: i32,
+    bar2_offset: Bar2PinnedApertureOffset,
+    length_bytes: usize,
+    has_existing_window: bool,
+    current_vmas: u32,
+) -> LibTpuResult<()> {
+    if length_bytes == 0 {
+        return Err(LibTpuError::vfio_bar2_p2p_pinning_error(
+            device_id.0,
+            iommu_group,
+            numa_node,
+            bar2_offset.0,
+            length_bytes,
+            Some(22),
+            String::from("BAR2 pinned hugepage window length_bytes must be greater than zero"),
+        ));
+    }
+    if !bar2_offset.is_hugepage_aligned() {
+        return Err(LibTpuError::vfio_bar2_p2p_pinning_error(
+            device_id.0,
+            iommu_group,
+            numa_node,
+            bar2_offset.0,
+            length_bytes,
+            Some(22),
+            format!(
+                "BAR2 aperture offset {bar2_offset} must be 2 MiB ({BAR2_HUGEPAGE_ALIGNMENT_BYTES:#x}) aligned"
+            ),
+        ));
+    }
+    if !has_existing_window && current_vmas >= MAX_PINNED_BAR_VMAS_PER_CHIP {
+        return Err(LibTpuError::vfio_bar2_p2p_pinning_error(
+            device_id.0,
+            iommu_group,
+            numa_node,
+            bar2_offset.0,
+            length_bytes,
+            Some(12),
+            format!(
+                "Refusing BAR2 VMA registration exceeding {MAX_PINNED_BAR_VMAS_PER_CHIP} BAR VMAs per chip"
+            ),
+        ));
+    }
+    Ok(())
+}
+
+/// Extracts an OS `errno` code from a low-level [`LibTpuError`] ioctl or I/O failure.
+///
+/// # Arguments
+///
+/// * `err` - Low-level [`LibTpuError`] returned by an IOMMU or Gasket mapping syscall.
+const fn extract_bar2_pin_errno(err: &LibTpuError) -> Option<i32> {
+    match err {
+        LibTpuError::IoctlFailed { errno, .. } | LibTpuError::HardwareIoError { errno, .. } => {
+            Some(*errno)
+        }
+        _ => None,
+    }
+}
+
+impl VfioBar2ApertureRegistry {
+    /// Commits a newly mapped [`VfioBar2PinnedWindow`] into the registry and updates VMA counters.
+    ///
+    /// # Arguments
+    ///
+    /// * `window` - Newly pinned [`VfioBar2PinnedWindow`] to insert.
+    /// * `current_vmas` - Previously recorded BAR VMA count for `window.device_id`.
+    fn commit_pinned_bar2_window(&mut self, window: VfioBar2PinnedWindow, current_vmas: u32) {
+        let device_id = window.device_id;
+        let mapped_cap = window.staging_buffer.capacity() as u64;
+        if let Some(prev) = self.windows.remove(&device_id) {
+            self.stats.pinned_bytes_total = self
+                .stats
+                .pinned_bytes_total
+                .saturating_sub(prev.staging_buffer.capacity() as u64);
+        } else {
+            let updated_vmas = current_vmas.saturating_add(1);
+            self.bar_vmas_per_chip.insert(device_id, updated_vmas);
+            self.stats.pinned_windows_active = self.stats.pinned_windows_active.saturating_add(1);
+            self.stats.max_bar_vmas_per_chip = self.stats.max_bar_vmas_per_chip.max(updated_vmas);
+        }
+        self.stats.pinned_bytes_total = self.stats.pinned_bytes_total.saturating_add(mapped_cap);
+        self.windows.insert(device_id, window);
+        crate::runtime_state::global_shared_runtime_state()
+            .record_vfio_bar2_pinning_stats(self.stats);
+    }
+}
+
+impl VfioP2pDmaPort for VfioBar2ApertureRegistry {
+    fn pin_bar2_hugepage_window(
+        &mut self,
+        syscalls: &dyn SyscallProvider,
+        device_id: DeviceId,
+        target_fd: i32,
+        driver_mode: super::KernelDriverMode,
+        iommu_group: u32,
+        numa_node: i32,
+        bar2_offset: Bar2PinnedApertureOffset,
+        base_iova: DeviceAddress,
+        length_bytes: usize,
+        flags: VfioDmaMapFlags,
+    ) -> LibTpuResult<u64> {
+        let current_vmas = self.bar_vmas_per_chip.get(&device_id).copied().unwrap_or(0);
+        validate_bar2_window_pin_args(
+            device_id,
+            iommu_group,
+            numa_node,
+            bar2_offset,
+            length_bytes,
+            self.windows.contains_key(&device_id),
+            current_vmas,
+        )?;
+        if let Some(existing) = self.windows.get(&device_id)
+            && existing.staging_buffer.capacity() >= length_bytes
+        {
+            return Ok(existing.staging_buffer.host_vaddr());
+        }
+
+        let huge_bytes = length_bytes.div_ceil(2_097_152).saturating_mul(2_097_152);
+        let staging_buffer = PinnedDmaBuffer::allocate(huge_bytes).map_err(|err| {
+            LibTpuError::vfio_bar2_p2p_pinning_error(
+                device_id.0,
+                iommu_group,
+                numa_node,
+                bar2_offset.0,
+                huge_bytes,
+                Some(12),
+                format!("Failed to allocate 2 MiB-aligned host staging buffer: {err}"),
+            )
+        })?;
+        let (host_vaddr, mapped_cap) = (staging_buffer.host_vaddr(), staging_buffer.capacity());
+        let mask = NumaNodeMask::from_node_id(numa_node);
+        let numa_ok = mask.as_u64() != 0
+            && syscalls
+                .bind_numa_memory_node(
+                    host_vaddr,
+                    mapped_cap,
+                    NumaMemoryPolicyKind::StrictBindChipNode,
+                    mask,
+                )
+                .is_ok();
+        let numa_policy = if numa_ok {
+            self.stats.numa_bound_arenas = self.stats.numa_bound_arenas.saturating_add(1);
+            NumaMemoryPolicyKind::StrictBindChipNode
+        } else {
+            NumaMemoryPolicyKind::DefaultLocal
+        };
+        issue_bar2_window_map_ioctl(
+            syscalls,
+            target_fd,
+            driver_mode,
+            host_vaddr,
+            base_iova,
+            mapped_cap,
+            flags,
+        )
+        .map_err(|err| {
+            LibTpuError::vfio_bar2_p2p_pinning_error(
+                device_id.0,
+                iommu_group,
+                numa_node,
+                bar2_offset.0,
+                mapped_cap,
+                extract_bar2_pin_errno(&err),
+                format!("IOMMU BAR2 hugepage pin ioctl failed: {err}"),
+            )
+        })?;
+
+        self.commit_pinned_bar2_window(
+            VfioBar2PinnedWindow {
+                device_id,
+                target_fd,
+                driver_mode,
+                iommu_group,
+                numa_node,
+                bar2_offset,
+                base_iova,
+                flags,
+                numa_policy,
+                staging_buffer,
+            },
+            current_vmas,
+        );
+        Ok(host_vaddr)
+    }
+
+    fn stage_direct_bar2_p2p(
+        &mut self,
+        device_id: DeviceId,
+        src_bytes: &[u8],
+    ) -> LibTpuResult<Option<(Bar2PinnedApertureOffset, u64)>> {
+        self.stage_direct_bar2_p2p_striped(device_id, src_bytes, &mut |_, _, _, _| Ok(()))
+    }
+
+    fn unpin_all_bar2_windows(&mut self, syscalls: &dyn SyscallProvider) -> LibTpuResult<usize> {
+        let taken = std::mem::take(&mut self.windows);
+        let count = taken.len();
+        self.bar_vmas_per_chip.clear();
+        self.stats.pinned_windows_active = 0;
+        self.stats.pinned_bytes_total = 0;
+        crate::runtime_state::global_shared_runtime_state()
+            .record_vfio_bar2_pinning_stats(self.stats);
+        let mut first_err: Option<LibTpuError> = None;
+        for (_dev, win) in taken {
+            let cap_u64 = win.staging_buffer.capacity() as u64;
+            let unmap_res = match win.driver_mode {
+                super::KernelDriverMode::Vfio => {
+                    let mut req = VfioDmaUnmapIoctl {
+                        argsz: 24,
+                        flags: 0,
+                        iova: win.base_iova.0,
+                        size: cap_u64,
+                    };
+                    syscalls.ioctl_pod(win.target_fd, VFIO_IOMMU_UNMAP_DMA_IOCTL, &mut req)
+                }
+                super::KernelDriverMode::Gasket => {
+                    let mut req = GasketPageTableIoctl {
+                        page_table_index: 0,
+                        size: cap_u64,
+                        host_address: win.staging_buffer.host_vaddr(),
+                        device_address: win.base_iova.0,
+                    };
+                    syscalls.ioctl_pod(win.target_fd, GASKET_IOCTL_UNMAP_BUFFER, &mut req)
+                }
+            };
+            if let Err(err) = unmap_res
+                && first_err.is_none()
+            {
+                first_err = Some(LibTpuError::vfio_bar2_p2p_pinning_error(
+                    win.device_id.0,
+                    win.iommu_group,
+                    win.numa_node,
+                    win.bar2_offset.0,
+                    win.staging_buffer.capacity(),
+                    None,
+                    format!("IOMMU BAR2 hugepage unpin ioctl failed: {err}"),
+                ));
+            }
+        }
+        if let Some(err) = first_err {
+            return Err(err);
+        }
+        Ok(count)
+    }
+
+    fn pinning_stats(&self) -> VfioBar2PinningStats {
+        self.stats
     }
 }
 
@@ -1420,5 +2034,410 @@ mod tests {
         );
         assert!(huge_reused.is_ok());
         advise_transparent_hugepages(std::ptr::null_mut(), 0);
+    }
+
+    /// Mock [`SyscallProvider`] with configurable `ioctl` and `bind_numa_memory_node` failures.
+    #[derive(Debug, Default)]
+    struct MockBar2SyscallProvider {
+        /// Whether `ioctl_bytes` should fail.
+        fail_ioctl: bool,
+        /// Whether `ioctl_bytes` should return a non-errno [`LibTpuError::Internal`].
+        fail_ioctl_internal: bool,
+        /// Whether `bind_numa_memory_node` should fail.
+        fail_numa: bool,
+    }
+
+    impl SyscallProvider for MockBar2SyscallProvider {
+        fn open_device(&self, _path: &str) -> LibTpuResult<i32> {
+            Ok(42)
+        }
+
+        fn ioctl_device(&self, _fd: i32, request: u64, _payload_size: usize) -> LibTpuResult<i32> {
+            if self.fail_ioctl_internal {
+                return Err(LibTpuError::DeviceNotFound { device_id: 99 });
+            }
+            if self.fail_ioctl {
+                return Err(LibTpuError::IoctlFailed {
+                    request,
+                    errno: 12,
+                    message: String::from("mock IOMMU quota exceeded"),
+                });
+            }
+            Ok(0)
+        }
+
+        fn close_device(&self, _fd: i32) -> LibTpuResult<()> {
+            Ok(())
+        }
+
+        fn bind_numa_memory_node(
+            &self,
+            host_vaddr: u64,
+            length_bytes: usize,
+            policy: NumaMemoryPolicyKind,
+            node_mask: NumaNodeMask,
+        ) -> LibTpuResult<()> {
+            let _ = super::super::syscall::validate_numa_mbind_request(
+                host_vaddr,
+                length_bytes,
+                policy,
+                node_mask,
+            )?;
+            if self.fail_numa {
+                return super::super::syscall::map_mbind_syscall_result(-1, 22);
+            }
+            super::super::syscall::map_mbind_syscall_result(0, 0)
+        }
+    }
+
+    /// Exercises `VfioBar2ApertureRegistry`, `VfioP2pDmaPort`, `register_buffer_numa_bound`,
+    /// `validate_numa_mbind_request`, `map_mbind_syscall_result`, and `LinuxDeviceHal::pre_pin_bar2_hugepage_windows`
+    /// across all `Ok` and `Err` branches.
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn test_vfio_bar2_aperture_registry_and_numa_mbind_exhaustive() -> LibTpuResult<()> {
+        use super::super::syscall::{
+            EmulatedKernelDriverBackend, map_mbind_syscall_result, validate_numa_mbind_request,
+        };
+        let mask0 = NumaNodeMask::from_node_id(0);
+        assert!(
+            validate_numa_mbind_request(0x1000, 0, NumaMemoryPolicyKind::DefaultLocal, mask0)
+                .is_err()
+        );
+        assert!(
+            validate_numa_mbind_request(0x1001, 4096, NumaMemoryPolicyKind::DefaultLocal, mask0)
+                .is_err()
+        );
+        assert_eq!(
+            validate_numa_mbind_request(
+                0x1000,
+                4096,
+                NumaMemoryPolicyKind::DefaultLocal,
+                NumaNodeMask(0)
+            )?,
+            (0, 0)
+        );
+        assert!(
+            validate_numa_mbind_request(
+                0x1000,
+                4096,
+                NumaMemoryPolicyKind::StrictBindChipNode,
+                NumaNodeMask(0)
+            )
+            .is_err()
+        );
+        assert_eq!(
+            validate_numa_mbind_request(
+                0x1000,
+                4096,
+                NumaMemoryPolicyKind::StrictBindChipNode,
+                mask0
+            )?,
+            (2, 65)
+        );
+        assert!(
+            validate_numa_mbind_request(
+                0x1000,
+                4096,
+                NumaMemoryPolicyKind::InterleaveSocketGroup,
+                NumaNodeMask(0)
+            )
+            .is_err()
+        );
+        assert_eq!(
+            validate_numa_mbind_request(
+                0x1000,
+                4096,
+                NumaMemoryPolicyKind::InterleaveSocketGroup,
+                mask0
+            )?,
+            (3, 65)
+        );
+        assert!(map_mbind_syscall_result(0, 0).is_ok());
+        assert!(map_mbind_syscall_result(-1, 1).is_err());
+
+        let emu_sys = EmulatedKernelDriverBackend::default();
+        emu_sys.bind_numa_memory_node(
+            0x2000,
+            4096,
+            NumaMemoryPolicyKind::StrictBindChipNode,
+            mask0,
+        )?;
+        let posix_sys = PosixKernelDriverBackend::new();
+        let _ = posix_sys.bind_numa_memory_node(
+            0x2000,
+            4096,
+            NumaMemoryPolicyKind::DefaultLocal,
+            NumaNodeMask(0),
+        );
+
+        let mut pool = HugepageStagingPool::new();
+        let (_, _, bound_ok) =
+            pool.register_buffer_numa_bound(DeviceId(0), DeviceAddress(0x1000), 4096, 0, &emu_sys)?;
+        assert!(bound_ok);
+        let (_, _, bound_neg) = pool.register_buffer_numa_bound(
+            DeviceId(0),
+            DeviceAddress(0x2000),
+            4096,
+            -1,
+            &emu_sys,
+        )?;
+        assert!(!bound_neg);
+        let fail_numa_sys = MockBar2SyscallProvider {
+            fail_numa: true,
+            ..MockBar2SyscallProvider::default()
+        };
+        let (_, _, bound_fail) = pool.register_buffer_numa_bound(
+            DeviceId(0),
+            DeviceAddress(0x3000),
+            4096,
+            1,
+            &fail_numa_sys,
+        )?;
+        assert!(!bound_fail);
+
+        let ok_sys = MockBar2SyscallProvider::default();
+        let mut reg = VfioBar2ApertureRegistry::new();
+        let rw_flags =
+            VfioDmaMapFlags::READ | VfioDmaMapFlags::WRITE | VfioDmaMapFlags::P2P_BAR_PEER;
+
+        // Zero length & unaligned BAR2 offset rejection
+        assert!(matches!(
+            reg.pin_bar2_hugepage_window(
+                &ok_sys,
+                DeviceId(0),
+                10,
+                super::super::KernelDriverMode::Vfio,
+                0,
+                0,
+                Bar2PinnedApertureOffset(0),
+                DeviceAddress(0x0400_0000),
+                0,
+                rw_flags,
+            ),
+            Err(LibTpuError::VfioBar2P2pPinningError(_))
+        ));
+        assert!(matches!(
+            reg.pin_bar2_hugepage_window(
+                &ok_sys,
+                DeviceId(0),
+                10,
+                super::super::KernelDriverMode::Vfio,
+                0,
+                0,
+                Bar2PinnedApertureOffset(4096),
+                DeviceAddress(0x0400_0000),
+                2_097_152,
+                rw_flags,
+            ),
+            Err(LibTpuError::VfioBar2P2pPinningError(_))
+        ));
+
+        // IOMMU map ioctl failure (`IoctlFailed` + non-errno `Internal`)
+        let fail_ioctl_sys = MockBar2SyscallProvider {
+            fail_ioctl: true,
+            ..MockBar2SyscallProvider::default()
+        };
+        assert!(matches!(
+            reg.pin_bar2_hugepage_window(
+                &fail_ioctl_sys,
+                DeviceId(0),
+                10,
+                super::super::KernelDriverMode::Vfio,
+                0,
+                -1,
+                Bar2PinnedApertureOffset(0),
+                DeviceAddress(0x0400_0000),
+                2_097_152,
+                rw_flags,
+            ),
+            Err(LibTpuError::VfioBar2P2pPinningError(_))
+        ));
+        let fail_int_sys = MockBar2SyscallProvider {
+            fail_ioctl_internal: true,
+            ..MockBar2SyscallProvider::default()
+        };
+        assert!(matches!(
+            reg.pin_bar2_hugepage_window(
+                &fail_int_sys,
+                DeviceId(0),
+                10,
+                super::super::KernelDriverMode::Gasket,
+                0,
+                0,
+                Bar2PinnedApertureOffset(0),
+                DeviceAddress(0x0400_0000),
+                2_097_152,
+                rw_flags,
+            ),
+            Err(LibTpuError::VfioBar2P2pPinningError(_))
+        ));
+
+        // Fallback before pin (`< 16 MiB` and `>= 16 MiB` unpinned)
+        let big_payload = vec![0x5A_u8; DIRECT_BAR2_P2P_THRESHOLD_BYTES + 2_097_152];
+        assert_eq!(reg.stage_direct_bar2_p2p(DeviceId(0), &[1_u8; 64])?, None);
+        assert_eq!(reg.stage_direct_bar2_p2p(DeviceId(0), &big_payload)?, None);
+
+        // Pin `DeviceId(0)` (`Vfio`), idempotent re-pin, growth re-pin, and `DeviceId(1)` (`Gasket` read-only)
+        let v0 = reg.pin_bar2_hugepage_window(
+            &ok_sys,
+            DeviceId(0),
+            10,
+            super::super::KernelDriverMode::Vfio,
+            3,
+            0,
+            Bar2PinnedApertureOffset(0),
+            DeviceAddress(0x0400_0000),
+            2_097_152,
+            rw_flags,
+        )?;
+        let v0_same = reg.pin_bar2_hugepage_window(
+            &ok_sys,
+            DeviceId(0),
+            10,
+            super::super::KernelDriverMode::Vfio,
+            3,
+            0,
+            Bar2PinnedApertureOffset(0),
+            DeviceAddress(0x0400_0000),
+            2_097_152,
+            rw_flags,
+        )?;
+        assert_eq!(v0, v0_same);
+        let _v0_grown = reg.pin_bar2_hugepage_window(
+            &ok_sys,
+            DeviceId(0),
+            10,
+            super::super::KernelDriverMode::Vfio,
+            3,
+            0,
+            Bar2PinnedApertureOffset(0),
+            DeviceAddress(0x0400_0000),
+            4_194_304,
+            rw_flags,
+        )?;
+        let _v1 = reg.pin_bar2_hugepage_window(
+            &ok_sys,
+            DeviceId(1),
+            11,
+            super::super::KernelDriverMode::Gasket,
+            4,
+            -1,
+            Bar2PinnedApertureOffset(BAR2_HUGEPAGE_ALIGNMENT_BYTES),
+            DeviceAddress(0x0800_0000),
+            2_097_152,
+            VfioDmaMapFlags::READ,
+        )?;
+
+        // Multi-stripe `stage_direct_bar2_p2p` on `DeviceId(0)` + read-only rejection on `DeviceId(1)`
+        let staged_ok = reg.stage_direct_bar2_p2p(DeviceId(0), &big_payload)?;
+        assert!(staged_ok.is_some());
+        assert!(matches!(
+            reg.stage_direct_bar2_p2p(DeviceId(1), &big_payload),
+            Err(LibTpuError::VfioBar2P2pPinningError(_))
+        ));
+
+        // VMA cap overflow (`bar_vmas_per_chip >= 2` without active window)
+        reg.bar_vmas_per_chip
+            .insert(DeviceId(9), MAX_PINNED_BAR_VMAS_PER_CHIP);
+        assert!(matches!(
+            reg.pin_bar2_hugepage_window(
+                &ok_sys,
+                DeviceId(9),
+                19,
+                super::super::KernelDriverMode::Vfio,
+                9,
+                0,
+                Bar2PinnedApertureOffset(0),
+                DeviceAddress(0x0C00_0000),
+                2_097_152,
+                rw_flags,
+            ),
+            Err(LibTpuError::VfioBar2P2pPinningError(_))
+        ));
+
+        assert_eq!(reg.pinning_stats().direct_p2p_transfers, 1);
+        assert_eq!(reg.unpin_all_bar2_windows(&ok_sys)?, 2);
+
+        // Unpin ioctl error branch across 2 windows (`first_err.is_none()` true then false)
+        // plus empty prefault and oversized `PinnedDmaBuffer::allocate` error closure.
+        assert_eq!(VfioBar2ApertureRegistry::prefault_next_host_stripe(&[]), 0);
+        assert!(matches!(
+            reg.pin_bar2_hugepage_window(
+                &ok_sys,
+                DeviceId(7),
+                17,
+                super::super::KernelDriverMode::Vfio,
+                7,
+                0,
+                Bar2PinnedApertureOffset(0),
+                DeviceAddress(0x0400_0000),
+                (isize::MAX as usize) & !2_097_151,
+                rw_flags,
+            ),
+            Err(LibTpuError::VfioBar2P2pPinningError(_))
+        ));
+        let _ = reg.pin_bar2_hugepage_window(
+            &ok_sys,
+            DeviceId(0),
+            10,
+            super::super::KernelDriverMode::Vfio,
+            3,
+            0,
+            Bar2PinnedApertureOffset(0),
+            DeviceAddress(0x0400_0000),
+            2_097_152,
+            rw_flags,
+        )?;
+        let _ = reg.pin_bar2_hugepage_window(
+            &ok_sys,
+            DeviceId(1),
+            11,
+            super::super::KernelDriverMode::Gasket,
+            4,
+            0,
+            Bar2PinnedApertureOffset(0),
+            DeviceAddress(0x0800_0000),
+            2_097_152,
+            rw_flags,
+        )?;
+        assert!(matches!(
+            reg.unpin_all_bar2_windows(&fail_ioctl_sys),
+            Err(LibTpuError::VfioBar2P2pPinningError(_))
+        ));
+
+        // End-to-end `LinuxDeviceHal::pre_pin_bar2_hugepage_windows` + `>= 16 MiB` pinned H2D + teardown
+        let cfg = crate::config::TpuInitConfig::default();
+        let hal = crate::hal::LinuxDeviceHal::open(
+            super::super::KernelDriverMode::Vfio,
+            crate::hal::VirtualVfioGasketDevice::from_config(&cfg),
+            &cfg,
+        )?;
+        let _ = hal.graduate_post_flr_sequencer_with_policy(
+            DeviceId(0),
+            crate::types::SequencerGraduationPolicy::VerifiedTraceAuto,
+            None,
+            None,
+        )?;
+        let pinned_cnt = hal.pre_pin_bar2_hugepage_windows(4_194_304)?;
+        assert!(pinned_cnt >= 1);
+        let addr = crate::hal::TpuHal::allocate_device_memory(
+            &hal,
+            DeviceId(0),
+            crate::types::MemoryKind::DeviceHbm,
+            ByteSize(DIRECT_BAR2_P2P_THRESHOLD_BYTES),
+        )?;
+        let h2d_data = vec![0x3C_u8; DIRECT_BAR2_P2P_THRESHOLD_BYTES];
+        crate::hal::TpuHal::write_device_memory(&hal, DeviceId(0), addr, &h2d_data)?;
+        let mut readback = vec![0_u8; DIRECT_BAR2_P2P_THRESHOLD_BYTES];
+        crate::hal::TpuHal::read_device_memory(&hal, DeviceId(0), addr, &mut readback)?;
+        assert_eq!(readback.first().copied(), Some(0x3C));
+        assert_eq!(readback.last().copied(), Some(0x3C));
+        let stats = hal.vfio_bar2_pinning_stats();
+        assert_eq!(stats.direct_p2p_transfers, 1);
+        assert!(stats.max_bar_vmas_per_chip <= MAX_PINNED_BAR_VMAS_PER_CHIP);
+        crate::hal::TpuHal::deallocate_device_memory(&hal, DeviceId(0), addr)?;
+        let _ = hal.graceful_teardown_with_sysfs(None)?;
+        Ok(())
     }
 }

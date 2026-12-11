@@ -789,10 +789,131 @@ impl HostBufferPinMode {
     }
 }
 
+/// `2 MiB` hugepage alignment boundary used for pinned BAR2 DMA windows (`BAR2_HUGEPAGE_ALIGNMENT_BYTES`).
+pub const BAR2_HUGEPAGE_ALIGNMENT_BYTES: u64 = 2 * 1024 * 1024;
+
+/// Physical or IOMMU-mapped `BAR2` hugepage-pinned aperture byte offset (`Bar2PinnedApertureOffset`).
+#[repr(transparent)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Display, From, Into, Add, Sub,
+)]
+#[display("{_0:#014x}")]
+pub struct Bar2PinnedApertureOffset(pub u64);
+
+impl Bar2PinnedApertureOffset {
+    /// Returns `true` if this BAR2 aperture offset is aligned to a `2 MiB` hugepage boundary.
+    #[must_use]
+    pub const fn is_hugepage_aligned(self) -> bool {
+        (self.0 & (BAR2_HUGEPAGE_ALIGNMENT_BYTES - 1)) == 0
+    }
+
+    /// Returns the raw 64-bit byte offset inside the BAR2 aperture.
+    #[must_use]
+    pub const fn as_u64(self) -> u64 {
+        self.0
+    }
+}
+
+bitflags::bitflags! {
+    /// Strongly-typed `VFIO_IOMMU_MAP_DMA` / `GASKET_IOCTL_MAP_BUFFER` protection and P2P flags (`VfioDmaMapFlags`).
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+    pub struct VfioDmaMapFlags: u32 {
+        /// Device read access to pinned host/BAR2 memory (`VFIO_DMA_MAP_FLAG_READ = 1 << 0`).
+        const READ = 1 << 0;
+        /// Device write access to pinned host/BAR2 memory (`VFIO_DMA_MAP_FLAG_WRITE = 1 << 1`).
+        const WRITE = 1 << 1;
+        /// Peer-to-peer PCIe BAR2 aperture mapping (`1 << 2`).
+        const P2P_BAR_PEER = 1 << 2;
+        /// Bidirectional read/write DMA permission (`READ | WRITE`).
+        const READ_WRITE = Self::READ.bits() | Self::WRITE.bits();
+    }
+}
+
+/// 64-node host NUMA socket affinity bitmask for `mbind` / `MPOL_BIND` (`NumaNodeMask`).
+#[repr(transparent)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Display, From, Into)]
+#[display("{_0:#018x}")]
+pub struct NumaNodeMask(pub u64);
+
+impl NumaNodeMask {
+    /// Constructs a [`NumaNodeMask`] targeting `numa_node` (`0..64`), or `0` (any node) when `< 0` or `>= 64`.
+    ///
+    /// # Arguments
+    ///
+    /// * `numa_node` - Signed Linux `sysfs` NUMA node index (`-1` when uniform).
+    #[must_use]
+    pub const fn from_node_id(numa_node: i32) -> Self {
+        if numa_node < 0 || numa_node >= 64 {
+            Self(0)
+        } else {
+            Self(1_u64 << numa_node.unsigned_abs())
+        }
+    }
+
+    /// Returns `true` if `node` (`0..64`) is enabled in this NUMA bitmask.
+    ///
+    /// # Arguments
+    ///
+    /// * `node` - Zero-based NUMA socket index (`0..64`).
+    #[must_use]
+    pub const fn contains_node(self, node: u8) -> bool {
+        if node >= 64 {
+            false
+        } else {
+            (self.0 & (1_u64 << (node as u32))) != 0
+        }
+    }
+
+    /// Returns the raw 64-bit Linux `nodemask` word.
+    #[must_use]
+    pub const fn as_u64(self) -> u64 {
+        self.0
+    }
+}
+
+/// Host NUMA memory-placement policy for hugepage H2D staging arenas (`NumaMemoryPolicyKind`).
+#[repr(u8)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Display)]
+pub enum NumaMemoryPolicyKind {
+    /// Kernel first-touch local socket allocation (`MPOL_LOCAL` / `DefaultLocal`).
+    #[default]
+    #[display("default_local")]
+    DefaultLocal = 0,
+    /// Strict `MPOL_BIND` to the TPU `PCIe` root-complex NUMA socket (`StrictBindChipNode`).
+    #[display("strict_bind_chip_node")]
+    StrictBindChipNode = 1,
+    /// Interleaved `MPOL_INTERLEAVE` across dual-socket HBM3 host groups (`InterleaveSocketGroup`).
+    #[display("interleave_socket_group")]
+    InterleaveSocketGroup = 2,
+}
+
+impl NumaMemoryPolicyKind {
+    /// Converts a raw 8-bit policy discriminant into [`NumaMemoryPolicyKind`].
+    ///
+    /// # Arguments
+    ///
+    /// * `raw` - Raw NUMA policy discriminant (`0..=2`).
+    #[must_use]
+    pub const fn from_raw(raw: u8) -> Self {
+        match raw {
+            0 => Self::DefaultLocal,
+            1 => Self::StrictBindChipNode,
+            _ => Self::InterleaveSocketGroup,
+        }
+    }
+
+    /// Returns the raw 8-bit discriminant of this [`NumaMemoryPolicyKind`].
+    #[must_use]
+    pub const fn as_raw(self) -> u8 {
+        self as u8
+    }
+}
+
 impl_checked_newtype_arith!(
     DeviceAddress,
     HostVirtualAddress,
     IovaAddress,
+    Bar2PinnedApertureOffset,
     VmemAddress,
     SmemAddress,
     CmemAddress,
@@ -1262,6 +1383,59 @@ mod tests {
             assert!(pm.as_raw() <= 2);
             assert_ne!(pm.to_string(), "");
             assert_ne!(format!("{pm:?}"), "");
+        }
+
+        let bar2_off = Bar2PinnedApertureOffset::from(BAR2_HUGEPAGE_ALIGNMENT_BYTES)
+            + Bar2PinnedApertureOffset(0)
+            - Bar2PinnedApertureOffset(0);
+        assert!(bar2_off.is_hugepage_aligned());
+        assert!(!Bar2PinnedApertureOffset(4096).is_hugepage_aligned());
+        assert_eq!(bar2_off.as_u64(), BAR2_HUGEPAGE_ALIGNMENT_BYTES);
+        assert_eq!(u64::from(bar2_off), BAR2_HUGEPAGE_ALIGNMENT_BYTES);
+        assert_ne!(bar2_off.to_string(), "");
+        assert_eq!(
+            Bar2PinnedApertureOffset(2).checked_add(Bar2PinnedApertureOffset(3)),
+            Ok(Bar2PinnedApertureOffset(5))
+        );
+        assert!(
+            Bar2PinnedApertureOffset(u64::MAX)
+                .checked_add(Bar2PinnedApertureOffset(1))
+                .is_err()
+        );
+        assert_eq!(
+            Bar2PinnedApertureOffset(5).checked_sub(Bar2PinnedApertureOffset(3)),
+            Ok(Bar2PinnedApertureOffset(2))
+        );
+        assert!(
+            Bar2PinnedApertureOffset(0)
+                .checked_sub(Bar2PinnedApertureOffset(1))
+                .is_err()
+        );
+
+        let vfio_flags = VfioDmaMapFlags::READ_WRITE | VfioDmaMapFlags::P2P_BAR_PEER;
+        assert!(vfio_flags.contains(VfioDmaMapFlags::READ));
+        assert!(vfio_flags.contains(VfioDmaMapFlags::WRITE));
+        assert!(vfio_flags.contains(VfioDmaMapFlags::P2P_BAR_PEER));
+
+        assert_eq!(NumaNodeMask::from_node_id(-1).as_u64(), 0);
+        assert_eq!(NumaNodeMask::from_node_id(64).as_u64(), 0);
+        let nmask = NumaNodeMask::from_node_id(1);
+        assert!(nmask.contains_node(1));
+        assert!(!nmask.contains_node(0));
+        assert!(!nmask.contains_node(64));
+        assert_eq!(u64::from(nmask), 2);
+        assert_eq!(NumaNodeMask::from(2_u64), nmask);
+        assert_ne!(nmask.to_string(), "");
+
+        assert_eq!(
+            NumaMemoryPolicyKind::default(),
+            NumaMemoryPolicyKind::DefaultLocal
+        );
+        for raw_np in 0_u8..=3 {
+            let np = NumaMemoryPolicyKind::from_raw(raw_np);
+            assert!(np.as_raw() <= 2);
+            assert_ne!(np.to_string(), "");
+            assert_ne!(format!("{np:?}"), "");
         }
     }
 }

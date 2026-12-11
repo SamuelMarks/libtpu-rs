@@ -71,22 +71,26 @@ jobs:
             target: x86_64-unknown-linux-gnu
             os_name: linux
             arch: x86_64
-            whl_plat: manylinux_2_31_x86_64
+            whl_plat: manylinux_2_28_x86_64
+            manylinux_image: quay.io/pypa/manylinux_2_28_x86_64
           - runner: ubuntu-22.04-arm
             target: aarch64-unknown-linux-gnu
             os_name: linux
             arch: aarch64
-            whl_plat: manylinux_2_31_aarch64
-          - runner: macos-latest
+            whl_plat: manylinux_2_28_aarch64
+            manylinux_image: quay.io/pypa/manylinux_2_28_aarch64
+          - runner: macos-14
             target: aarch64-apple-darwin
             os_name: macos
             arch: arm64
-            whl_plat: macosx_11_0_arm64
+            whl_plat: macosx_14_0_arm64
+            manylinux_image: ""
           - runner: windows-latest
             target: x86_64-pc-windows-msvc
             os_name: windows
             arch: x86_64
             whl_plat: win_amd64
+            manylinux_image: ""
 
     env:
       MACOSX_DEPLOYMENT_TARGET: "11.0"
@@ -110,7 +114,34 @@ jobs:
         with:
           key: release-${{ matrix.target }}
 
-      - name: Build Rust release artifacts (libtpu-c-api & libtpu-py)
+      - name: Build Rust release artifacts (Linux manylinux_2_28 container)
+        if: matrix.os_name == 'linux'
+        run: |
+          docker run --rm \
+            -v "${{ github.workspace }}:/io" \
+            -w /io \
+            "${{ matrix.manylinux_image }}" \
+            bash -lc '
+              set -euo pipefail
+              curl https://sh.rustup.rs -sSf | sh -s -- -y --default-toolchain stable --profile minimal
+              source "$HOME/.cargo/env"
+              cargo build --release --workspace --target ${{ matrix.target }}
+              cp "target/${{ matrix.target }}/release/libtpu.so" "python/libtpu/libtpu.so"
+              /opt/python/cp312-cp312/bin/python -m pip install --upgrade pip build wheel maturin auditwheel
+              LIBTPU_WHEEL_COMPATIBILITY=manylinux_2_28 /opt/python/cp312-cp312/bin/python -m build --wheel --no-isolation --outdir dist/raw-wheels
+              mkdir -p dist/artifacts
+              for whl in dist/raw-wheels/*.whl; do
+                /opt/python/cp312-cp312/bin/auditwheel show "$whl"
+                /opt/python/cp312-cp312/bin/auditwheel repair --plat "${{ matrix.whl_plat }}" -w dist/artifacts "$whl"
+              done
+              for rep in dist/artifacts/*.whl; do
+                /opt/python/cp312-cp312/bin/python -c "import pathlib, scripts.maturin_backend as mb; mb.inject_dropin_binaries_into_wheel(pathlib.Path(\"$rep\"), pathlib.Path(\".\")); print(mb.verify_built_wheel_release_budgets(pathlib.Path(\"$rep\")))"
+                /opt/python/cp312-cp312/bin/auditwheel show "$rep"
+              done
+            '
+
+      - name: Build Rust release artifacts (macOS & Windows)
+        if: matrix.os_name != 'linux'
         run: cargo build --release --workspace --target ${{ matrix.target }}
 
       - name: Build C/C++ static library (Unix)
@@ -155,13 +186,37 @@ jobs:
 
           tar -C dist -czf "dist/artifacts/${ARCHIVE_BASENAME}.tar.gz" "${ARCHIVE_BASENAME}"
 
-          python -m pip install --upgrade pip build wheel maturin
-          python -m build --wheel --no-isolation --outdir dist/artifacts
+          if [[ "${{ matrix.os_name }}" != "linux" ]]; then
+            python -m pip install --upgrade pip build wheel maturin delocate
+            python -m build --wheel --no-isolation --outdir dist/artifacts
+            otool -L "target/${{ matrix.target }}/release/libtpu.dylib"
+            otool -L "target/${{ matrix.target }}/release/liblibtpu_py.dylib"
+            for whl in dist/artifacts/*.whl; do
+              delocate-listdeps --all "$whl"
+              # Emit both macosx_11_0_arm64 and macosx_14_0_arm64 universal-compatible abi3 tags
+              if [[ "$whl" == *"macosx_11_0_arm64.whl" ]]; then
+                cp "$whl" "${whl/macosx_11_0_arm64.whl/macosx_14_0_arm64.whl}"
+              fi
+            done
+          fi
+
+          # Enforce automated <= 6.5 MiB wheel, <= 19.0 MiB shared library, and dynamic symbol hygiene gates
+          python -m pip install --upgrade pyelftools
+          python -c "
+          import pathlib, scripts.maturin_backend as mb, scripts.pre_commit as pc
+          for whl in sorted(pathlib.Path('dist/artifacts').glob('*.whl')):
+              stats = mb.verify_built_wheel_release_budgets(whl)
+              assert stats['wheel_bytes'] <= int(6.5 * 1024 * 1024), stats
+              assert stats['shared_lib_bytes'] <= int(19.0 * 1024 * 1024), stats
+          lib_path = pathlib.Path('python/libtpu/libtpu.so' if '${{ matrix.os_name }}' == 'linux' else 'python/libtpu/libtpu.dylib')
+          assert lib_path.stat().st_size <= int(19.0 * 1024 * 1024), lib_path.stat().st_size
+          assert pc.check_symbol_export_hygiene(lib_path) == [], 'Leaked unsanctioned dynamic symbols'
+          "
 
           # Smoke-test the built abi3-py39 (>=3.9) wheel in an isolated virtual environment
           python -m venv /tmp/test-venv
-          /tmp/test-venv/bin/pip install dist/artifacts/*.whl
-          /tmp/test-venv/bin/python -c "import libtpu, libtpu._C, pathlib; p = libtpu.get_library_path(); assert pathlib.Path(p).exists(), p; assert (pathlib.Path(libtpu.__file__).parent / 'sdk.so').exists(); c = libtpu.TpuClient(); assert c.device_count() == 4; c.close()"
+          /tmp/test-venv/bin/pip install $(ls dist/artifacts/*.whl | head -n 1)
+          /tmp/test-venv/bin/python -c "import libtpu, libtpu._C, libtpu.sdk, pathlib; p = libtpu.get_library_path(); assert pathlib.Path(p).exists(), p; assert (pathlib.Path(libtpu.__file__).parent / 'sdk.so').exists(); c = libtpu.TpuClient(); assert c.device_count() == 4; pmu = libtpu.sdk.get_pmu_telemetry_snapshot(0); assert pmu.total_step_cycles >= 1000; c.close()"
 
           cd dist/artifacts
           shasum -a 256 * > "SHA256SUMS-${{ matrix.os_name }}-${{ matrix.arch }}.txt"
@@ -194,10 +249,23 @@ jobs:
           python -m pip install --upgrade pip build wheel maturin
           python -m build --wheel --no-isolation --outdir dist/artifacts
 
+          # Verify zero non-system DLL dependencies and sanctioned symbol exports on Windows MSVC
+          if command -v dumpbin.exe >/dev/null 2>&1; then
+            dumpbin.exe /DEPENDENTS "target/${{ matrix.target }}/release/tpu.dll"
+            dumpbin.exe /EXPORTS "target/${{ matrix.target }}/release/tpu.dll"
+          fi
+          python -c "
+          import pathlib, scripts.maturin_backend as mb
+          for whl in sorted(pathlib.Path('dist/artifacts').glob('*.whl')):
+              stats = mb.verify_built_wheel_release_budgets(whl)
+              assert stats['wheel_bytes'] <= int(6.5 * 1024 * 1024), stats
+              assert stats['shared_lib_bytes'] <= int(19.0 * 1024 * 1024), stats
+          "
+
           # Smoke-test the built abi3-py39 (>=3.9) wheel in an isolated virtual environment
           python -m venv "${RUNNER_TEMP}/test-venv"
           "${RUNNER_TEMP}/test-venv/Scripts/pip.exe" install dist/artifacts/*.whl
-          "${RUNNER_TEMP}/test-venv/Scripts/python.exe" -c "import libtpu, libtpu._C, pathlib; p = libtpu.get_library_path(); assert pathlib.Path(p).exists(), p; assert (pathlib.Path(libtpu.__file__).parent / 'sdk.so').exists(); c = libtpu.TpuClient(); assert c.device_count() == 4; c.close()"
+          "${RUNNER_TEMP}/test-venv/Scripts/python.exe" -c "import libtpu, libtpu._C, libtpu.sdk, pathlib; p = libtpu.get_library_path(); assert pathlib.Path(p).exists(), p; assert (pathlib.Path(libtpu.__file__).parent / 'sdk.so').exists(); c = libtpu.TpuClient(); assert c.device_count() == 4; pmu = libtpu.sdk.get_pmu_telemetry_snapshot(0); assert pmu.total_step_cycles >= 1000; c.close()"
 
           cd dist/artifacts
           sha256sum * > "SHA256SUMS-${{ matrix.os_name }}-${{ matrix.arch }}.txt"
@@ -229,15 +297,35 @@ jobs:
             os_name: linux
             arch: x86_64
             python_version: "3.15t"
-          - runner: macos-latest
+          - runner: ubuntu-22.04-arm
+            target: aarch64-unknown-linux-gnu
+            os_name: linux
+            arch: aarch64
+            python_version: "3.14t"
+          - runner: ubuntu-22.04-arm
+            target: aarch64-unknown-linux-gnu
+            os_name: linux
+            arch: aarch64
+            python_version: "3.15t"
+          - runner: macos-14
             target: aarch64-apple-darwin
             os_name: macos
             arch: arm64
             python_version: "3.14t"
-          - runner: macos-latest
+          - runner: macos-14
             target: aarch64-apple-darwin
             os_name: macos
             arch: arm64
+            python_version: "3.15t"
+          - runner: windows-latest
+            target: x86_64-pc-windows-msvc
+            os_name: windows
+            arch: x86_64
+            python_version: "3.14t"
+          - runner: windows-latest
+            target: x86_64-pc-windows-msvc
+            os_name: windows
+            arch: x86_64
             python_version: "3.15t"
     steps:
       - name: Checkout repository
@@ -259,7 +347,7 @@ jobs:
         with:
           key: release-ft-${{ matrix.target }}-${{ matrix.python_version }}
 
-      - name: Build libtpu-c-api and free-threaded wheel + smoke-test GIL disabled
+      - name: Build libtpu-c-api and free-threaded wheel + multi-threaded smoke-test GIL disabled
         shell: bash
         run: |
           set -euo pipefail
@@ -267,18 +355,50 @@ jobs:
           mkdir -p dist/ft-artifacts
           if [[ "${{ matrix.os_name }}" == "linux" ]]; then
             cp "target/${{ matrix.target }}/release/libtpu.so" "python/libtpu/libtpu.so"
-          else
+          elif [[ "${{ matrix.os_name }}" == "macos" ]]; then
             cp "target/${{ matrix.target }}/release/libtpu.dylib" "python/libtpu/libtpu.dylib"
+          else
+            cp "target/${{ matrix.target }}/release/tpu.dll" "python/libtpu/tpu.dll"
           fi
           python -m pip install --upgrade pip build wheel maturin
           python -m build --wheel --no-isolation --outdir dist/ft-artifacts
+          python -c "
+          import pathlib, scripts.maturin_backend as mb
+          for whl in sorted(pathlib.Path('dist/ft-artifacts').glob('*.whl')):
+              stats = mb.verify_built_wheel_release_budgets(whl)
+              assert stats['wheel_bytes'] <= int(6.5 * 1024 * 1024), stats
+              assert stats['shared_lib_bytes'] <= int(19.0 * 1024 * 1024), stats
+          "
 
-          python -m venv /tmp/ft-venv
-          /tmp/ft-venv/bin/pip install dist/ft-artifacts/*.whl
-          /tmp/ft-venv/bin/python -X gil=0 -c "import sys, libtpu, libtpu._C, libtpu.sdk; assert hasattr(sys, '_is_gil_enabled') and not sys._is_gil_enabled(); c = libtpu.TpuClient(); assert c.device_count() == 4; c.close()"
+          FT_VENV="${RUNNER_TEMP:-/tmp}/ft-venv"
+          python -m venv "${FT_VENV}"
+          if [[ "${{ matrix.os_name }}" == "windows" ]]; then
+            VENV_PIP="${FT_VENV}/Scripts/pip.exe"
+            VENV_PY="${FT_VENV}/Scripts/python.exe"
+            HASH_CMD="sha256sum"
+          else
+            VENV_PIP="${FT_VENV}/bin/pip"
+            VENV_PY="${FT_VENV}/bin/python"
+            HASH_CMD="shasum -a 256"
+          fi
+          "${VENV_PIP}" install dist/ft-artifacts/*.whl
+          "${VENV_PY}" -X gil=0 -c "
+          import concurrent.futures, sys, libtpu, libtpu._C, libtpu.sdk
+          assert hasattr(sys, '_is_gil_enabled') and not sys._is_gil_enabled()
+          def _worker(tid: int) -> list[float]:
+              with libtpu.TpuClient() as c:
+                  assert c.device_count() == 4
+                  with c.compile('module @ft { stablehlo.add }', fmt='mlir') as ex:
+                      with c.buffer_from_floats(tid % 4, [1.0, 2.0, 3.0, 4.0]) as b:
+                          with ex.execute(tid % 4, [b, b]) as out:
+                              return out.to_float_list()
+          with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
+              results = list(pool.map(_worker, range(8)))
+          assert all(r == [2.0, 4.0, 6.0, 8.0] for r in results), results
+          "
 
           cd dist/ft-artifacts
-          shasum -a 256 * > "SHA256SUMS-${{ matrix.os_name }}-${{ matrix.arch }}-${{ matrix.python_version }}.txt"
+          ${HASH_CMD} * > "SHA256SUMS-${{ matrix.os_name }}-${{ matrix.arch }}-${{ matrix.python_version }}.txt"
 
       - name: Upload free-threaded wheel artifacts
         uses: actions/upload-artifact@v7

@@ -2156,4 +2156,47 @@ impl MultiHostTopologyHandshake {
         let raw_bytes = kv_resp.kv.map(|e| e.value).unwrap_or_default();
         GlobalTopologyProto::decode(&raw_bytes)
     }
+
+    /// Infers canonical 2D/3D twisted-torus [`crate::types::ChipCoordinates`] bounds for multi-host
+    /// Cloud TPU pod slices (`v4-16`..`v4-64`, `v5litepod-16`..`v5litepod-256`, `v5p-16`..`v5p-8960`,
+    /// `v6e-16`..`v6e-256`, and `v7x`).
+    ///
+    /// # Arguments
+    ///
+    /// * `generation` - Target [`crate::types::TpuGeneration`].
+    /// * `total_chips` - Global chip count across all participating worker hosts (`>= 1`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LibTpuError::InvalidArgument`] if `total_chips == 0`.
+    pub fn infer_pod_torus_bounds_for_slice(
+        generation: crate::types::TpuGeneration,
+        total_chips: usize,
+    ) -> LibTpuResult<crate::types::ChipCoordinates> {
+        use crate::types::{ChipCoordinates, TpuGeneration};
+        if total_chips == 0 {
+            return Err(LibTpuError::InvalidArgument {
+                parameter: "total_chips",
+                reason: String::from("Pod slice total_chips must be >= 1"),
+            });
+        }
+        let is_2d = matches!(generation, TpuGeneration::V5e | TpuGeneration::V6e);
+        let coords = match (is_2d, total_chips) {
+            (_, 1) => ChipCoordinates::new(1, 1, 1),
+            (_, 4) => ChipCoordinates::new(2, 2, 1),
+            (true, 16) => ChipCoordinates::new(4, 4, 1),
+            (false, 16) => ChipCoordinates::new(2, 2, 4),
+            (true, 64) => ChipCoordinates::new(8, 8, 1),
+            (false, 64) => ChipCoordinates::new(4, 4, 4),
+            (true, 256) => ChipCoordinates::new(16, 16, 1),
+            (false, 256) => ChipCoordinates::new(4, 8, 8),
+            (false, 1024) => ChipCoordinates::new(8, 8, 16),
+            (false, 8960) => ChipCoordinates::new(16, 20, 28),
+            _ => {
+                let x_u32 = u32::try_from(total_chips).unwrap_or(1);
+                ChipCoordinates::new(x_u32, 1, 1)
+            }
+        };
+        Ok(coords)
+    }
 }

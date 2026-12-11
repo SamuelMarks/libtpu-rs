@@ -928,24 +928,39 @@ unsafe fn handle_buffer_copy_raw_to_host(
     if !any_null(&[args.buffer as usize, args.dst as usize]) {
         // SAFETY: `args.buffer` is non-null.
         let b = unsafe { &*args.buffer };
-        let bytes = b.inner.to_host_bytes()?;
+        if b.inner.is_deleted() {
+            return Err(LibTpuError::BufferDeleted {
+                buffer_id: b.inner.id.0,
+            });
+        }
+        let total_len = b.inner.shape.unpadded_byte_size().0;
         let off = usize::try_from(args.offset).map_err(|_| LibTpuError::BufferSizeMismatch {
-            expected_bytes: bytes.len(),
+            expected_bytes: total_len,
             actual_bytes: usize::MAX,
         })?;
         let req =
             usize::try_from(args.transfer_size).map_err(|_| LibTpuError::BufferSizeMismatch {
-                expected_bytes: bytes.len(),
+                expected_bytes: total_len,
                 actual_bytes: usize::MAX,
             })?;
         let end = off.saturating_add(req);
-        let slice = bytes.get(off..end).ok_or(LibTpuError::BufferSizeMismatch {
-            expected_bytes: bytes.len(),
-            actual_bytes: end,
-        })?;
-        // SAFETY: Caller's `dst` has capacity for at least `req` bytes.
-        unsafe {
-            ptr::copy_nonoverlapping(slice.as_ptr(), args.dst.cast::<u8>(), slice.len());
+        if end > total_len {
+            return Err(LibTpuError::BufferSizeMismatch {
+                expected_bytes: total_len,
+                actual_bytes: end,
+            });
+        }
+        if off == 0 && req > 0 {
+            // SAFETY: Caller's `dst` has capacity for at least `req` bytes.
+            let dst_slice = unsafe { std::slice::from_raw_parts_mut(args.dst.cast::<u8>(), req) };
+            let _ = b.inner.read_into_host_slice(dst_slice)?;
+        } else if req > 0 {
+            let bytes = b.inner.to_host_bytes()?;
+            let slice = bytes.get(off..end).unwrap_or(&[]);
+            // SAFETY: `end <= total_len == bytes.len()`, and caller's `dst` holds at least `req` bytes.
+            unsafe {
+                ptr::copy_nonoverlapping(slice.as_ptr(), args.dst.cast::<u8>(), slice.len());
+            }
         }
     }
     args.event = Box::into_raw(Box::new(crate::pjrt_types::PJRT_Event {
@@ -1199,6 +1214,7 @@ mod tests {
 
     /// Verifies `PJRT_Buffer_ToHostBuffer` zero-byte destination and error-buffer read failure branches.
     #[test]
+    #[allow(clippy::too_many_lines)]
     fn test_to_host_buffer_zero_len_and_error_buffer() {
         let mut create_cli = PJRT_Client_Create_Args {
             struct_size: size_of::<PJRT_Client_Create_Args>(),
@@ -1289,6 +1305,85 @@ mod tests {
                 buffer: err_buf_args.buffer,
             };
             assert!(PJRT_Buffer_Destroy(ptr::addr_of_mut!(del_buf).cast()).is_null());
+
+            // Cover PJRT_Buffer_CopyRawToHost zero-offset fast path, non-zero offset, zero-size,
+            // out-of-bounds, and deleted-buffer error branches.
+            let host_vals = [10.0_f32, 20.0, 30.0, 40.0];
+            let mut h2d_args = crate::pjrt_types::PJRT_Client_BufferFromHostBuffer_Args {
+                struct_size: size_of::<crate::pjrt_types::PJRT_Client_BufferFromHostBuffer_Args>(),
+                extension_start: ptr::null_mut(),
+                client,
+                data: host_vals.as_ptr().cast(),
+                element_type: 11,
+                pad0: 0,
+                dims: dims.as_ptr(),
+                num_dims: dims.len(),
+                byte_strides: ptr::null(),
+                num_byte_strides: 0,
+                host_buffer_semantics: 0,
+                pad1: 0,
+                device: dev_ptr,
+                memory: mem_ptr,
+                device_layout: ptr::null(),
+                done_with_host_buffer: ptr::null_mut(),
+                out_buffer: ptr::null_mut(),
+            };
+            assert!(
+                crate::pjrt_client_api::PJRT_Client_BufferFromHostBuffer(
+                    ptr::addr_of_mut!(h2d_args).cast()
+                )
+                .is_null()
+            );
+            let mut raw_dst = [0_u8; 16];
+            let mut copy_raw = crate::pjrt_types::PJRT_Buffer_CopyRawToHost_Args {
+                struct_size: size_of::<crate::pjrt_types::PJRT_Buffer_CopyRawToHost_Args>(),
+                extension_start: ptr::null_mut(),
+                buffer: h2d_args.out_buffer,
+                dst: raw_dst.as_mut_ptr().cast(),
+                offset: 0,
+                transfer_size: 16,
+                event: ptr::null_mut(),
+            };
+            assert!(PJRT_Buffer_CopyRawToHost(ptr::addr_of_mut!(copy_raw).cast()).is_null());
+            drop(Box::from_raw(copy_raw.event));
+
+            copy_raw.offset = 4;
+            copy_raw.transfer_size = 8;
+            copy_raw.event = ptr::null_mut();
+            assert!(PJRT_Buffer_CopyRawToHost(ptr::addr_of_mut!(copy_raw).cast()).is_null());
+            drop(Box::from_raw(copy_raw.event));
+
+            copy_raw.offset = 0;
+            copy_raw.transfer_size = 0;
+            copy_raw.event = ptr::null_mut();
+            assert!(PJRT_Buffer_CopyRawToHost(ptr::addr_of_mut!(copy_raw).cast()).is_null());
+            drop(Box::from_raw(copy_raw.event));
+
+            copy_raw.offset = 8;
+            copy_raw.transfer_size = 16;
+            copy_raw.event = ptr::null_mut();
+            let oob_err = PJRT_Buffer_CopyRawToHost(ptr::addr_of_mut!(copy_raw).cast());
+            assert!(!oob_err.is_null());
+            drop(Box::from_raw(oob_err));
+
+            let mut del_live = crate::pjrt_types::PJRT_Buffer_Delete_Args {
+                struct_size: size_of::<crate::pjrt_types::PJRT_Buffer_Delete_Args>(),
+                extension_start: ptr::null_mut(),
+                buffer: h2d_args.out_buffer,
+            };
+            assert!(PJRT_Buffer_Delete(ptr::addr_of_mut!(del_live).cast()).is_null());
+            copy_raw.offset = 0;
+            copy_raw.transfer_size = 0;
+            let del_err = PJRT_Buffer_CopyRawToHost(ptr::addr_of_mut!(copy_raw).cast());
+            assert!(!del_err.is_null());
+            drop(Box::from_raw(del_err));
+
+            let mut destroy_h2d = PJRT_Buffer_Destroy_Args {
+                struct_size: size_of::<PJRT_Buffer_Destroy_Args>(),
+                extension_start: ptr::null_mut(),
+                buffer: h2d_args.out_buffer,
+            };
+            assert!(PJRT_Buffer_Destroy(ptr::addr_of_mut!(destroy_h2d).cast()).is_null());
 
             let mut del_cli = PJRT_Client_Destroy_Args {
                 struct_size: size_of::<PJRT_Client_Destroy_Args>(),

@@ -18,12 +18,15 @@ import sysconfig
 import zipfile
 from collections.abc import Mapping, Sequence
 from pathlib import Path
-from typing import Union
+from typing import Final, Union
 
 import maturin
 
 ConfigSettingValue = Union[str, list[str]]
 ConfigSettings = Mapping[str, ConfigSettingValue]
+
+MAX_RELEASE_WHEEL_BYTES: Final[int] = int(6.5 * 1024 * 1024)
+MAX_RELEASE_SHARED_LIB_BYTES: Final[int] = int(19.0 * 1024 * 1024)
 
 
 def _is_free_threaded_python() -> bool:
@@ -38,9 +41,10 @@ def _is_free_threaded_python() -> bool:
 def _effective_config_settings(
     config_settings: ConfigSettings | None,
 ) -> dict[str, ConfigSettingValue] | None:
-    """Injects `--no-default-features --features=extension-module,freethreaded` when free-threaded.
+    """Injects free-threaded (`freethreaded`) and `LIBTPU_WHEEL_COMPATIBILITY` flags into `maturin`.
 
-    Standard GIL builds (`>=3.9`) return `config_settings` unchanged so `abi3-py39` remains active.
+    Standard GIL builds (`>=3.9`) without `LIBTPU_WHEEL_COMPATIBILITY` return `config_settings`
+    unchanged so `abi3-py39` remains active.
 
     Args:
         config_settings: Optional PEP 517 configuration dictionary supplied by the frontend.
@@ -48,13 +52,19 @@ def _effective_config_settings(
     Returns:
         Normalized configuration settings dictionary or `None`.
     """
-    if not _is_free_threaded_python():
+    compat_tag = os.environ.get("LIBTPU_WHEEL_COMPATIBILITY", "").strip()
+    free_threaded = _is_free_threaded_python()
+    if not free_threaded and not compat_tag:
         return dict(config_settings) if config_settings is not None else None
+    extra_flags: list[str] = []
+    if compat_tag:
+        extra_flags.extend(["--compatibility", compat_tag])
+    if free_threaded:
+        extra_flags.extend(["--no-default-features", "--features=extension-module,freethreaded"])
     merged: dict[str, ConfigSettingValue] = (
         dict(config_settings) if config_settings is not None else {}
     )
     existing = merged.get("build-args")
-    extra_flags = ["--no-default-features", "--features=extension-module,freethreaded"]
     if isinstance(existing, str):
         merged["build-args"] = f"{existing} {' '.join(extra_flags)}".strip()
     elif isinstance(existing, Sequence):
@@ -200,6 +210,71 @@ def inject_dropin_binaries_into_wheel(wheel_path: Path, repo_root: Path) -> None
         for arc_name in sorted(entries):
             zout.writestr(arc_name, entries[arc_name])
     tmp_wheel.replace(wheel_path)
+
+
+def verify_built_wheel_release_budgets(
+    wheel_path: Path,
+    *,
+    max_wheel_bytes: int = MAX_RELEASE_WHEEL_BYTES,
+    max_shared_lib_bytes: int = MAX_RELEASE_SHARED_LIB_BYTES,
+) -> dict[str, int]:
+    """Verifies wheel (`<= 6.5 MiB`), shared library (`<= 19.0 MiB`), and PEP 427 `RECORD` budgets.
+
+    Args:
+        wheel_path: Path to the built `.whl` archive to audit.
+        max_wheel_bytes: Maximum permitted compressed `.whl` size in bytes (`6.5 MiB` default).
+        max_shared_lib_bytes: Maximum permitted uncompressed `libtpu.so` size in bytes (`19.0 MiB`).
+
+    Returns:
+        Dictionary summarizing `wheel_bytes`, `shared_lib_bytes`, `sdk_bytes`, and `entry_count`.
+
+    Raises:
+        RuntimeError: If `wheel_path` is missing, exceeds byte budgets, omits required drop-in
+            binaries, or has an inconsistent `.dist-info/RECORD` manifest.
+    """
+    if not wheel_path.is_file():
+        raise RuntimeError(f"Wheel file does not exist: {wheel_path}")
+    wheel_bytes = wheel_path.stat().st_size
+    if wheel_bytes > max_wheel_bytes:
+        raise RuntimeError(
+            f"Wheel {wheel_path.name} ({wheel_bytes} B) exceeds budget ({max_wheel_bytes} B)"
+        )
+    with zipfile.ZipFile(wheel_path, "r") as zf:
+        entries: dict[str, bytes] = {name: zf.read(name) for name in zf.namelist()}
+
+    record_name = next((n for n in entries if n.endswith(".dist-info/RECORD")), None)
+    if record_name is None:
+        raise RuntimeError(f"Wheel {wheel_path.name} is missing .dist-info/RECORD")
+    if "libtpu/libtpu.so" not in entries or "libtpu/sdk.so" not in entries:
+        raise RuntimeError(f"Wheel {wheel_path.name} is missing libtpu/libtpu.so or libtpu/sdk.so")
+
+    shared_lib_bytes = len(entries["libtpu/libtpu.so"])
+    if shared_lib_bytes > max_shared_lib_bytes:
+        raise RuntimeError(
+            f"Bundled libtpu/libtpu.so ({shared_lib_bytes} B) exceeds budget "
+            f"({max_shared_lib_bytes} B)"
+        )
+    sdk_bytes = len(entries["libtpu/sdk.so"])
+
+    record_text = entries[record_name].decode("utf-8")
+    for row in csv.reader(io.StringIO(record_text)):
+        if not row or row[0] == record_name:
+            continue
+        arc_name, expected_digest, expected_size = row[0], row[1], row[2]
+        blob = entries.get(arc_name)
+        if (
+            blob is None
+            or _urlsafe_sha256_digest(blob) != expected_digest
+            or str(len(blob)) != expected_size
+        ):
+            raise RuntimeError(f"RECORD digest/size mismatch for entry {arc_name}")
+
+    return {
+        "wheel_bytes": wheel_bytes,
+        "shared_lib_bytes": shared_lib_bytes,
+        "sdk_bytes": sdk_bytes,
+        "entry_count": len(entries),
+    }
 
 
 def get_requires_for_build_wheel(config_settings: ConfigSettings | None = None) -> list[str]:

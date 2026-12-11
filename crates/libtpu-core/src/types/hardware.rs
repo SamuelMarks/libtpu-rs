@@ -1480,6 +1480,278 @@ impl TpuGeneration {
     }
 }
 
+/// Maximum basis-points utilization (`10_000` = `100.00%`).
+pub const MAX_BASIS_POINTS_UTILIZATION: u16 = 10_000;
+
+/// Device `reset_on_open` preservation policy during `/dev/accel*` or `vfio-pci` attach (`ResetOnOpenPolicy`).
+#[repr(u8)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Display)]
+pub enum ResetOnOpenPolicy {
+    /// Preserve pre-initialized ungated `PXC_CSRS` clock islands when already locked (`PreserveUngatedClockIslands`).
+    #[default]
+    #[display("preserve_ungated_clock_islands")]
+    PreserveUngatedClockIslands = 0,
+    /// Force a clean kernel FLR / `reset_on_open == 1` cycle before microcode upload (`TriggerKernelReset`).
+    #[display("trigger_kernel_reset")]
+    TriggerKernelReset = 1,
+    /// Guest `sysfs` `reset_on_open` attribute is read-only or hypervisor-locked (`ReadOnlySysfsLocked`).
+    #[display("read_only_sysfs_locked")]
+    ReadOnlySysfsLocked = 2,
+}
+
+impl ResetOnOpenPolicy {
+    /// Converts a raw 8-bit discriminant into [`ResetOnOpenPolicy`].
+    ///
+    /// # Arguments
+    ///
+    /// * `raw` - Raw policy discriminant (`0..=2`).
+    #[must_use]
+    pub const fn from_raw(raw: u8) -> Self {
+        match raw {
+            0 => Self::PreserveUngatedClockIslands,
+            1 => Self::TriggerKernelReset,
+            _ => Self::ReadOnlySysfsLocked,
+        }
+    }
+
+    /// Returns the raw 8-bit discriminant of this [`ResetOnOpenPolicy`].
+    #[must_use]
+    pub const fn as_raw(self) -> u8 {
+        self as u8
+    }
+}
+
+/// Provenance classification of the active BAR0/HIB microcode state (`FirmwareBlobSourceKind`).
+#[repr(u8)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Display)]
+pub enum FirmwareBlobSourceKind {
+    /// Hardware clock islands were already ungated by host boot firmware (`PreUngatedHardware`).
+    #[default]
+    #[display("pre_ungated_hardware")]
+    PreUngatedHardware = 0,
+    /// Firmware image loaded from `/lib/firmware/google/` via Linux firmware class (`SysfsFirmwareClass`).
+    #[display("sysfs_firmware_class")]
+    SysfsFirmwareClass = 1,
+    /// Firmware image resident in BAR0 HIB management-controller mailbox (`HibMailboxResident`).
+    #[display("hib_mailbox_resident")]
+    HibMailboxResident = 2,
+    /// Deterministic test microcode image supplied via `MicrocodeUploadPort` (`InjectedTestImage`).
+    #[display("injected_test_image")]
+    InjectedTestImage = 3,
+}
+
+impl FirmwareBlobSourceKind {
+    /// Converts a raw 8-bit discriminant into [`FirmwareBlobSourceKind`].
+    ///
+    /// # Arguments
+    ///
+    /// * `raw` - Raw firmware provenance discriminant (`0..=3`).
+    #[must_use]
+    pub const fn from_raw(raw: u8) -> Self {
+        match raw {
+            0 => Self::PreUngatedHardware,
+            1 => Self::SysfsFirmwareClass,
+            2 => Self::HibMailboxResident,
+            _ => Self::InjectedTestImage,
+        }
+    }
+
+    /// Returns the raw 8-bit discriminant of this [`FirmwareBlobSourceKind`].
+    #[must_use]
+    pub const fn as_raw(self) -> u8 {
+        self as u8
+    }
+}
+
+/// Hardware performance-monitoring unit (`PMU`) counter plane classification (`PmuCounterDomain`).
+#[repr(u8)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default, Display)]
+pub enum PmuCounterDomain {
+    /// `TensorCore` `MXU` systolic multiply-accumulate array (`MxuSystolicArray`).
+    #[default]
+    #[display("mxu_systolic_array")]
+    MxuSystolicArray = 0,
+    /// `TensorCore` `VPU` / `EUP` vector pipeline (`VpuVectorPipeline`).
+    #[display("vpu_vector_pipeline")]
+    VpuVectorPipeline = 1,
+    /// On-package HBM2e/HBM3/HBM3e memory controller channels (`HbmMemoryController`).
+    #[display("hbm_memory_controller")]
+    HbmMemoryController = 2,
+    /// Scoped `VMEM` scratchpad SRAM banks (`VmemScratchpadBanks`).
+    #[display("vmem_scratchpad_banks")]
+    VmemScratchpadBanks = 3,
+    /// Physical `SparseCore` (`SC0..SC3`) COO/CSR sort-and-dedup queues (`SparseCoreSortDedup`).
+    #[display("sparsecore_sort_dedup")]
+    SparseCoreSortDedup = 4,
+    /// Optical / electrical Inter-Chip Interconnect (`ICI`) router ports (`OpticalIciRouter`).
+    #[display("optical_ici_router")]
+    OpticalIciRouter = 5,
+}
+
+impl PmuCounterDomain {
+    /// Ordered array of all six hardware `PMU` counter domains.
+    pub const ALL: [Self; 6] = [
+        Self::MxuSystolicArray,
+        Self::VpuVectorPipeline,
+        Self::HbmMemoryController,
+        Self::VmemScratchpadBanks,
+        Self::SparseCoreSortDedup,
+        Self::OpticalIciRouter,
+    ];
+
+    /// Converts a raw 8-bit domain discriminant into [`PmuCounterDomain`].
+    ///
+    /// # Arguments
+    ///
+    /// * `raw` - Raw `PMU` domain discriminant (`0..=5`).
+    #[must_use]
+    pub const fn from_raw(raw: u8) -> Self {
+        match raw {
+            0 => Self::MxuSystolicArray,
+            1 => Self::VpuVectorPipeline,
+            2 => Self::HbmMemoryController,
+            3 => Self::VmemScratchpadBanks,
+            4 => Self::SparseCoreSortDedup,
+            _ => Self::OpticalIciRouter,
+        }
+    }
+
+    /// Returns the raw 8-bit discriminant of this [`PmuCounterDomain`].
+    #[must_use]
+    pub const fn as_raw(self) -> u8 {
+        self as u8
+    }
+
+    /// Returns the canonical `tensorflow.profiler.XStatMetadata` key prefix for this `PMU` domain.
+    #[must_use]
+    pub const fn xstat_prefix(self) -> &'static str {
+        match self {
+            Self::MxuSystolicArray => "pmu_mxu",
+            Self::VpuVectorPipeline => "pmu_vpu",
+            Self::HbmMemoryController => "pmu_hbm",
+            Self::VmemScratchpadBanks => "pmu_vmem",
+            Self::SparseCoreSortDedup => "pmu_sc",
+            Self::OpticalIciRouter => "pmu_ici",
+        }
+    }
+}
+
+/// Hardware `PMU` elapsed or active clock cycle counter (`PmuCycleCount`).
+#[repr(transparent)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default, Display, From, Into,
+)]
+#[display("{_0}_cycles")]
+pub struct PmuCycleCount(pub u64);
+
+impl PmuCycleCount {
+    /// Saturating cycle accumulation returning the summed [`PmuCycleCount`].
+    ///
+    /// # Arguments
+    ///
+    /// * `rhs` - Additional cycle count to accumulate.
+    #[must_use]
+    pub const fn saturating_add(self, rhs: Self) -> Self {
+        Self(self.0.saturating_add(rhs.0))
+    }
+
+    /// Returns the raw 64-bit cycle count.
+    #[must_use]
+    pub const fn as_u64(self) -> u64 {
+        self.0
+    }
+}
+
+/// Exact integer basis-points utilization (`0..=10_000` = `0.00%..=100.00%`) (`BasisPointsUtilization`).
+#[repr(transparent)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default, Display, From, Into,
+)]
+#[display("{_0}_bps")]
+pub struct BasisPointsUtilization(pub u16);
+
+impl BasisPointsUtilization {
+    /// Constructs a validated [`BasisPointsUtilization`] in `0..=MAX_BASIS_POINTS_UTILIZATION`.
+    ///
+    /// # Arguments
+    ///
+    /// * `bps` - Basis points value (`0..=10_000`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LibTpuError::InvalidArgument`] if `bps > 10_000`.
+    pub fn new(bps: u16) -> LibTpuResult<Self> {
+        if bps > MAX_BASIS_POINTS_UTILIZATION {
+            return Err(LibTpuError::InvalidArgument {
+                parameter: "basis_points_utilization",
+                reason: format!("Basis points {bps} exceeds 10000 (100.00%)"),
+            });
+        }
+        Ok(Self(bps))
+    }
+
+    /// Computes clamped integer basis points (`0..=10_000`) from `(numerator, denominator)`.
+    ///
+    /// # Arguments
+    ///
+    /// * `numerator` - Active cycles or achieved bandwidth numerator.
+    /// * `denominator` - Total elapsed cycles or peak bandwidth denominator.
+    #[must_use]
+    pub fn from_ratio(numerator: u64, denominator: u64) -> Self {
+        if denominator == 0 {
+            return Self(0);
+        }
+        let scaled = u128::from(numerator).saturating_mul(u128::from(MAX_BASIS_POINTS_UTILIZATION))
+            / u128::from(denominator);
+        let clamped = scaled.min(u128::from(MAX_BASIS_POINTS_UTILIZATION));
+        Self(u16::try_from(clamped).unwrap_or(MAX_BASIS_POINTS_UTILIZATION))
+    }
+
+    /// Returns the basis-points value (`0..=10_000`).
+    #[must_use]
+    pub const fn as_u16(self) -> u16 {
+        self.0
+    }
+
+    /// Converts basis points into a `[0.0, 100.0]` percentage `f64` for human-readable `XSpace` stats.
+    #[must_use]
+    pub fn as_percentage_f64(self) -> f64 {
+        f64::from(self.0) / 100.0
+    }
+}
+
+/// Hardware `VMEM` scratchpad SRAM bank-conflict stall cycle counter (`VmemBankConflictStalls`).
+#[repr(transparent)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default, Display, From, Into,
+)]
+#[display("{_0}_vmem_stalls")]
+pub struct VmemBankConflictStalls(pub u64);
+
+impl VmemBankConflictStalls {
+    /// Returns the raw 64-bit `VMEM` bank-conflict stall cycle count.
+    #[must_use]
+    pub const fn as_u64(self) -> u64 {
+        self.0
+    }
+}
+
+/// Hardware optical/electrical `ICI` credit backpressure stall cycle counter (`IciCreditBackpressureCycles`).
+#[repr(transparent)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default, Display, From, Into,
+)]
+#[display("{_0}_ici_credit_stalls")]
+pub struct IciCreditBackpressureCycles(pub u64);
+
+impl IciCreditBackpressureCycles {
+    /// Returns the raw 64-bit `ICI` credit backpressure stall cycle count.
+    #[must_use]
+    pub const fn as_u64(self) -> u64 {
+        self.0
+    }
+}
+
 #[cfg(test)]
 #[allow(clippy::cognitive_complexity, clippy::too_many_lines)]
 #[cfg_attr(coverage_nightly, coverage(off))]
@@ -1989,5 +2261,68 @@ mod tests {
             assert_ne!(res.to_string(), "");
             assert_ne!(format!("{res:?}"), "");
         }
+
+        assert_eq!(
+            ResetOnOpenPolicy::default(),
+            ResetOnOpenPolicy::PreserveUngatedClockIslands
+        );
+        for raw_ro in 0_u8..=3 {
+            let ro = ResetOnOpenPolicy::from_raw(raw_ro);
+            assert!(ro.as_raw() <= 2);
+            assert_ne!(ro.to_string(), "");
+            assert_ne!(format!("{ro:?}"), "");
+        }
+
+        assert_eq!(
+            FirmwareBlobSourceKind::default(),
+            FirmwareBlobSourceKind::PreUngatedHardware
+        );
+        for raw_fb in 0_u8..=4 {
+            let fb = FirmwareBlobSourceKind::from_raw(raw_fb);
+            assert!(fb.as_raw() <= 3);
+            assert_ne!(fb.to_string(), "");
+            assert_ne!(format!("{fb:?}"), "");
+        }
+
+        assert_eq!(
+            PmuCounterDomain::default(),
+            PmuCounterDomain::MxuSystolicArray
+        );
+        assert_eq!(PmuCounterDomain::ALL.len(), 6);
+        for raw_pmu in 0_u8..=6 {
+            let dom = PmuCounterDomain::from_raw(raw_pmu);
+            assert!(dom.as_raw() <= 5);
+            assert!(dom.xstat_prefix().starts_with("pmu_"));
+            assert_ne!(dom.to_string(), "");
+            assert_ne!(format!("{dom:?}"), "");
+        }
+
+        let cyc = PmuCycleCount::from(100_u64).saturating_add(PmuCycleCount(250));
+        assert_eq!(cyc.as_u64(), 350);
+        assert_eq!(u64::from(cyc), 350);
+        assert_eq!(cyc.to_string(), "350_cycles");
+
+        assert!(BasisPointsUtilization::new(10_001).is_err());
+        assert_eq!(BasisPointsUtilization::from_ratio(50, 0).as_u16(), 0);
+        assert_eq!(
+            BasisPointsUtilization::from_ratio(200, 100).as_u16(),
+            10_000
+        );
+        let bps = BasisPointsUtilization::new(7_525).unwrap_or_default();
+        assert_eq!(bps.as_u16(), 7_525);
+        assert_eq!(u16::from(bps), 7_525);
+        assert_eq!(BasisPointsUtilization::from_ratio(7_525, 10_000), bps);
+        assert!((bps.as_percentage_f64() - 75.25).abs() < 1e-9);
+        assert_eq!(bps.to_string(), "7525_bps");
+
+        let vstalls = VmemBankConflictStalls::from(42_u64);
+        assert_eq!(vstalls.as_u64(), 42);
+        assert_eq!(u64::from(vstalls), 42);
+        assert_eq!(vstalls.to_string(), "42_vmem_stalls");
+
+        let istalls = IciCreditBackpressureCycles::from(19_u64);
+        assert_eq!(istalls.as_u64(), 19);
+        assert_eq!(u64::from(istalls), 19);
+        assert_eq!(istalls.to_string(), "19_ici_credit_stalls");
     }
 }

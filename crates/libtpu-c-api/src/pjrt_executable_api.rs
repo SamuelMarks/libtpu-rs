@@ -210,6 +210,9 @@ unsafe fn extract_non_donatable_indices(
     out
 }
 
+/// Stack-marshaled FFI output buffer pointer slot used on the multi-output `SmallVec` fast path.
+pub type PjrtOutputSlot = *mut PJRT_Buffer;
+
 /// Executes a loaded program on a single device slot, writing output buffers and completion event.
 ///
 /// # Arguments
@@ -247,7 +250,7 @@ unsafe fn execute_single_device_slot(
         // SAFETY: `dev_args_ptr` is non-null and points to `num_args` input buffer pointers.
         unsafe { std::slice::from_raw_parts(dev_args_ptr, num_args) }
     };
-    let mut core_inputs: smallvec::SmallVec<[&libtpu_core::pjrt::PjrtCoreBuffer; 8]> =
+    let mut core_inputs: smallvec::SmallVec<[&libtpu_core::pjrt::PjrtCoreBuffer; 16]> =
         smallvec::SmallVec::with_capacity(arg_slice.len());
     for &b_ptr in arg_slice {
         if b_ptr.is_null() {
@@ -264,31 +267,34 @@ unsafe fn execute_single_device_slot(
     // SAFETY: `exec_options` is null or a valid `PJRT_ExecuteOptions*`.
     let opts_opt = unsafe { exec_options.as_ref() };
     let has_host_cb = opts_opt.is_some_and(|o| o.num_send_ops > 0 || o.num_recv_ops > 0);
-    let outs = if let Some(opts) = opts_opt.filter(|_| has_host_cb) {
-        loaded_ref.execute_on_device_with_host_io_and_options(
-            dev_id,
-            mem_space,
-            &core_inputs,
-            &non_donatable,
-            // SAFETY: `opts` was validated as a live `PJRT_ExecuteOptions` reference.
-            |channel_id, bytes| unsafe {
-                invoke_pjrt_host_send_callback(opts, dev_idx, channel_id, bytes)
-            },
-            // SAFETY: `opts` was validated as a live `PJRT_ExecuteOptions` reference.
-            |channel_id| unsafe { invoke_pjrt_host_recv_callback(opts, dev_idx, channel_id) },
-        )?
+    let outs: libtpu_core::pjrt::PjrtCoreOutputVec = if let Some(opts) =
+        opts_opt.filter(|_| has_host_cb)
+    {
+        loaded_ref
+            .execute_on_device_with_host_io_and_options(
+                dev_id,
+                mem_space,
+                &core_inputs,
+                &non_donatable,
+                // SAFETY: `opts` was validated as a live `PJRT_ExecuteOptions` reference.
+                |channel_id, bytes| unsafe {
+                    invoke_pjrt_host_send_callback(opts, dev_idx, channel_id, bytes)
+                },
+                // SAFETY: `opts` was validated as a live `PJRT_ExecuteOptions` reference.
+                |channel_id| unsafe { invoke_pjrt_host_recv_callback(opts, dev_idx, channel_id) },
+            )?
+            .into()
     } else {
-        loaded_ref.execute_on_device_with_options(
-            dev_id,
-            mem_space,
-            &core_inputs,
-            &non_donatable,
-        )?
+        loaded_ref.execute_on_device_fast_slots(dev_id, mem_space, &core_inputs, &non_donatable)?
     };
-    for (idx, out_buf) in outs.into_iter().enumerate() {
-        let out_handle = crate::pjrt_helpers::alloc_pooled_pjrt_buffer(PJRT_Buffer::new(
-            out_buf, dev_ptr, mem_ptr,
+    let mut staged_out_handles: smallvec::SmallVec<[PjrtOutputSlot; 16]> =
+        smallvec::SmallVec::with_capacity(outs.len());
+    for out_buf in outs {
+        staged_out_handles.push(crate::pjrt_helpers::alloc_pooled_pjrt_buffer(
+            PJRT_Buffer::new(out_buf, dev_ptr, mem_ptr),
         ));
+    }
+    for (idx, out_handle) in staged_out_handles.into_iter().enumerate() {
         // SAFETY: Writing output buffer handle at `idx`.
         unsafe {
             *dev_outs_ptr.add(idx) = out_handle;
@@ -370,10 +376,14 @@ unsafe fn execute_multi_device_spmd(
         let mem_ptr = unsafe { (*dev_ptr).default_memory_ptr };
         // SAFETY: `args.output_lists` has `n_devs` rows.
         let dev_outs_ptr = unsafe { *args.output_lists.add(dev_idx) };
-        for (o_idx, out_buf) in dev_outs.into_iter().enumerate() {
-            let out_handle = crate::pjrt_helpers::alloc_pooled_pjrt_buffer(PJRT_Buffer::new(
-                out_buf, dev_ptr, mem_ptr,
+        let mut staged_out_handles: smallvec::SmallVec<[PjrtOutputSlot; 16]> =
+            smallvec::SmallVec::with_capacity(dev_outs.len());
+        for out_buf in dev_outs {
+            staged_out_handles.push(crate::pjrt_helpers::alloc_pooled_pjrt_buffer(
+                PJRT_Buffer::new(out_buf, dev_ptr, mem_ptr),
             ));
+        }
+        for (o_idx, out_handle) in staged_out_handles.into_iter().enumerate() {
             // SAFETY: Writing output buffer handle at `o_idx`.
             unsafe {
                 *dev_outs_ptr.add(o_idx) = out_handle;

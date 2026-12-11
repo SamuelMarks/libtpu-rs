@@ -8,7 +8,12 @@ from dataclasses import dataclass
 from typing import cast
 
 import libtpu.sdk as _sdk_pkg
-from libtpu.sdk.tpumonitoring import SdkClient, _check_sdk_error
+from libtpu.sdk.tpumonitoring import (
+    PmuTelemetrySnapshot,
+    SdkClient,
+    _check_sdk_error,
+    get_pmu_telemetry_snapshot,
+)
 
 
 @dataclass(frozen=True)
@@ -339,6 +344,42 @@ def get_last_triggered_megascale_digest() -> MegascaleErrorDigestEvent | None:
         Most recent `MegascaleErrorDigestEvent` or `None`.
     """
     return _LAST_MEGASCALE_DIGEST
+
+
+def synthesize_pmu_stall_megascale_digest(
+    snapshot: PmuTelemetrySnapshot | None = None,
+    *,
+    vmem_conflict_stall_threshold: int = 10_000,
+    ici_credit_stall_threshold: int = 10_000,
+) -> MegascaleErrorDigestEvent | None:
+    """Synthesizes a `0.0.54` `MegascaleErrorDigestEvent` when hardware `PMU` stall thresholds trip.
+
+    Args:
+        snapshot: Optional pre-sampled `PmuTelemetrySnapshot` (samples device `0` when `None`).
+        vmem_conflict_stall_threshold: Minimum `vmem_bank_conflict_stalls` classifying a VMEM stall.
+        ici_credit_stall_threshold: Minimum `ici_credit_stall_cycles` classifying an ICI stall.
+
+    Returns:
+        Decoded `MegascaleErrorDigestEvent` if any `PMU` stall threshold was exceeded, else `None`.
+    """
+    snap = snapshot if snapshot is not None else get_pmu_telemetry_snapshot(0)
+    if snap.ici_credit_stall_cycles >= ici_credit_stall_threshold:
+        cause = "PMU_ICI_CREDIT_BACKPRESSURE"
+        detail = (
+            f"Device {snap.device_id} optical ICI credit stall cycles "
+            f"({snap.ici_credit_stall_cycles}) >= {ici_credit_stall_threshold}"
+        )
+    elif snap.vmem_bank_conflict_stalls >= vmem_conflict_stall_threshold:
+        cause = "PMU_VMEM_BANK_CONFLICT_STALL"
+        detail = (
+            f"Device {snap.device_id} VMEM SRAM bank-conflict stalls "
+            f"({snap.vmem_bank_conflict_stalls}) >= {vmem_conflict_stall_threshold}"
+        )
+    else:
+        return None
+    sdk_mod = _sdk_pkg.load_native_sdk_module()
+    wire = cast(bytes, sdk_mod.build_pmu_stall_megascale_error_digest(cause, detail))
+    return decode_megascale_error_digest(wire)
 
 
 def _trigger_debug_callback_for_test(

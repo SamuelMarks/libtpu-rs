@@ -64,6 +64,8 @@ class SubprocessRunRecord:
         max_accel_bar_vmas: Maximum `/dev/accel*` BAR VMA count observed in `/proc/self/maps`.
         bar_vmas_within_budget: Whether `max_accel_bar_vmas <= 2` per `/dev/accel*` chip.
         estimated_gflops_per_sec: Steady-state throughput in GFLOP/s during warm steps.
+        tokens_per_sec: Steady-state LLM token/sample throughput (`tokens/s`) during warm steps.
+        mfu_percent: Estimated Model FLOPs Utilization (`MFU %`) against SKU peak BF16 TFLOP/s.
         hbm_usage_chip0: Chip-0 HBM memory usage reading from `telemetry_snapshot`.
     """
 
@@ -86,6 +88,8 @@ class SubprocessRunRecord:
     max_accel_bar_vmas: int = 0
     bar_vmas_within_budget: bool = True
     estimated_gflops_per_sec: float = 0.0
+    tokens_per_sec: float = 0.0
+    mfu_percent: float = 0.0
     hbm_usage_chip0: str = "0"
 
     def to_dict(self) -> dict[str, object]:
@@ -114,6 +118,8 @@ class SubprocessRunRecord:
             "max_accel_bar_vmas": self.max_accel_bar_vmas,
             "bar_vmas_within_budget": self.bar_vmas_within_budget,
             "estimated_gflops_per_sec": self.estimated_gflops_per_sec,
+            "tokens_per_sec": self.tokens_per_sec,
+            "mfu_percent": self.mfu_percent,
             "hbm_usage_chip0": self.hbm_usage_chip0,
         }
 
@@ -253,6 +259,28 @@ def discover_official_libtpu_for_python(
     return resolved[0].strip()
 
 
+def _lookup_sku_bf16_peak_tflops_per_chip(device_kind: str) -> float:
+    """Returns per-chip peak BF16 systolic TFLOP/s for `MFU %` estimation.
+
+    Args:
+        device_kind: Hardware SKU string reported by the framework worker.
+
+    Returns:
+        Per-chip peak BF16 TFLOP/s (`275.0` for `v4`, `197.0` for `v5e`, `459.0` for
+        `v5p`, `918.0` for `v6e`, `4614.0` for `v7x`, or `197.0` fallback).
+    """
+    normalized = device_kind.lower()
+    if "v7" in normalized or "ironwood" in normalized:
+        return 4614.0
+    if "v6" in normalized or "trillium" in normalized:
+        return 918.0
+    if "v5p" in normalized:
+        return 459.0
+    if "v4" in normalized:
+        return 275.0
+    return 197.0
+
+
 def _verify_maps_isolation(expected_library: str, observed_maps_library: str) -> bool:
     """Checks whether `/proc/self/maps` confirmed binary isolation for `expected_library`.
 
@@ -337,9 +365,11 @@ def run_single_framework_pass(
     proc = runner(cmd, env, repo_root)
     owned_after = read_accel_ownership_snapshot(sysfs_accel_root)
     if proc.returncode != 0:
+        combined_diag = "\n".join(
+            part for part in (proc.stderr.strip(), proc.stdout.strip()) if part
+        )
         raise FrameworkDifferentialError(
-            f"[{framework}:{label}] subprocess exited {proc.returncode}: "
-            f"{proc.stderr.strip() or proc.stdout.strip()}"
+            f"[{framework}:{label}] subprocess exited {proc.returncode}: {combined_diag}"
         )
     raw_out = proc.stdout.strip()
     json_start = raw_out.find("{")
@@ -365,8 +395,15 @@ def run_single_framework_pass(
     max_vmas = int(raw_vmas) if raw_vmas.isdigit() else 0
     hbm_chip0 = str(telemetry_dict.get("hbm_usage_chip0", "0"))
     warm_ms = float(payload.get("warm_step_median_ms", 0.0))
+    device_count = int(payload.get("device_count", 0))
+    device_kind = str(payload.get("device_kind", "unknown"))
     step_flops = float(12 * batch_size * hidden_dim * hidden_dim)
     gflops_per_s = (step_flops / (warm_ms * 1e6)) if warm_ms > 0.0 else 0.0
+    tokens_per_s = (float(batch_size) * 1000.0 / warm_ms) if warm_ms > 0.0 else 0.0
+    peak_gflops = (
+        _lookup_sku_bf16_peak_tflops_per_chip(device_kind) * 1000.0 * float(max(device_count, 1))
+    )
+    mfu_pct = min(100.0, (gflops_per_s / peak_gflops) * 100.0)
 
     return SubprocessRunRecord(
         label=label,
@@ -378,8 +415,8 @@ def run_single_framework_pass(
         ownership_released_cleanly=released_ok,
         framework_version=str(payload.get("framework_version", "unknown")),
         backend_mode=str(payload.get("backend_mode", "unknown")),
-        device_count=int(payload.get("device_count", 0)),
-        device_kind=str(payload.get("device_kind", "unknown")),
+        device_count=device_count,
+        device_kind=device_kind,
         loss_history=losses,
         max_abs_diff_vs_ref=float(payload.get("max_abs_diff_vs_ref", 0.0)),
         cold_compile_ms=float(payload.get("cold_compile_ms", 0.0)),
@@ -388,6 +425,8 @@ def run_single_framework_pass(
         max_accel_bar_vmas=max_vmas,
         bar_vmas_within_budget=max_vmas <= 2,
         estimated_gflops_per_sec=gflops_per_s,
+        tokens_per_sec=tokens_per_s,
+        mfu_percent=mfu_pct,
         hbm_usage_chip0=hbm_chip0,
     )
 

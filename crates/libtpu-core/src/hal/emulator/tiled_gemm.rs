@@ -5,7 +5,9 @@
 //! micro-kernels ([`crate::hal::emulator::simd_microkernels`]) with zero `clippy::indexing_slicing` suppressions.
 
 use super::simd_microkernels::{
-    decode_f8e4m3fn_lut, decode_f8e5m2_lut, dispatch_packed_microkernel_checked,
+    decode_f8e4m3fn_lut, decode_f8e5m2_lut, dispatch_packed_bf16_pair_microkernel_checked,
+    dispatch_packed_microkernel_checked, quantize_f32_slice_to_bf16_bytes_with_isa,
+    unpack_bf16_bytes_to_f32, unpack_f8e4m3fn_slice_to_f32, unpack_fp8_to_bf16_u16_with_isa,
 };
 use crate::compiler::InstructionAttrs;
 use crate::config::resolved_global_init_config;
@@ -38,10 +40,10 @@ pub enum SimdIsaLevel {
     /// `x86_64` `AVX2` + `FMA` `256`-bit (`_mm256_fmadd_ps`) `6x16` micro-kernel (`3`).
     #[display("x86_avx2_fma")]
     X86Avx2Fma = 3,
-    /// `x86_64` `AVX-512F` + `AVX512_BF16` `512`-bit `6x32` micro-kernel (`4`).
+    /// `x86_64` `AVX-512F` + `AVX512_BF16` `512`-bit `12x32` micro-kernel (`4`).
     #[display("x86_avx512_bf16")]
     X86Avx512Bf16 = 4,
-    /// `x86_64` `AVX-512F` + `AVX-512BW/VL` + `BF16/FP16/FP8` `6x32` micro-kernel (`5`).
+    /// `x86_64` `AVX-512F` + `AVX-512BW/VL` + `BF16/FP16/FP8` `12x32` micro-kernel (`5`).
     #[display("x86_avx512_fp16_fp8")]
     X86Avx512Fp16Fp8 = 5,
 }
@@ -66,7 +68,7 @@ fn probe_host_cpu_features() -> (&'static str, bool, bool, bool) {
     (
         "x86_64",
         has_avx2 & has_fma,
-        has_avx512f & has_avx512_bf16,
+        has_avx512f,
         has_avx512f & has_avx512_bf16 & has_avx512_bw_vl,
     )
 }
@@ -108,7 +110,7 @@ impl SimdIsaLevel {
             Self::ScalarPortable => (4, 8),
             Self::Aarch64Neon | Self::Aarch64NeonBf16 => (8, 12),
             Self::X86Avx2Fma => (6, 16),
-            Self::X86Avx512Bf16 | Self::X86Avx512Fp16Fp8 => (6, 32),
+            Self::X86Avx512Bf16 | Self::X86Avx512Fp16Fp8 => (12, 32),
         }
     }
 
@@ -1209,7 +1211,7 @@ pub fn pack_panel_a_bytes(
 /// * `mr` - Register micro-kernel row height (`4`, `6`, or `8`).
 /// * `round_f32_to_bf16` - When `true` and `elem_type == ElementType::F32`, applies [`round_f32_to_bf16_rne`].
 /// * `dst` - Reusable destination `f32` micro-panel buffer.
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 fn pack_panel_a_bytes_with_rounding(
     elem_type: ElementType,
     raw: &[u8],
@@ -1255,32 +1257,94 @@ fn pack_panel_a_bytes_with_rounding(
             }
         }
         ElementType::Bf16 => {
-            for (p, panel_dst) in dst.chunks_exact_mut(panel_elems).enumerate() {
-                let r_base = p * mr_safe;
-                let r_valid = (mc_len - r_base).min(mr_safe);
-                for (ki, dst_step) in panel_dst.chunks_exact_mut(mr_safe).enumerate() {
-                    let k_off = ki * col_stride;
-                    for (r, slot) in dst_step.iter_mut().take(r_valid).enumerate() {
-                        let off = (base_elem + (r_base + r) * row_stride + k_off) * 2;
-                        if let Some(&[b0, b1]) = raw.get(off..).and_then(|s| s.first_chunk::<2>()) {
-                            *slot = f32::from_bits(u32::from(u16::from_le_bytes([b0, b1])) << 16);
+            if col_stride == 1 {
+                let mut row_tmp = vec![0.0_f32; kc_len];
+                for (p, panel_dst) in dst.chunks_exact_mut(panel_elems).enumerate() {
+                    let r_base = p * mr_safe;
+                    let r_valid = (mc_len - r_base).min(mr_safe);
+                    for r in 0..r_valid {
+                        let byte_off = (base_elem + (r_base + r) * row_stride) * 2;
+                        let byte_end = byte_off + kc_len * 2;
+                        if let Some(src_bytes) = raw.get(byte_off..byte_end) {
+                            let _ = unpack_bf16_bytes_to_f32(src_bytes, &mut row_tmp);
+                            for (dst_step, &val) in
+                                panel_dst.chunks_exact_mut(mr_safe).zip(row_tmp.iter())
+                            {
+                                dst_step.get_mut(r).into_iter().for_each(|slot| *slot = val);
+                            }
+                        } else {
+                            for (ki, dst_step) in panel_dst.chunks_exact_mut(mr_safe).enumerate() {
+                                let off = byte_off + ki * 2;
+                                if let Some(&[b0, b1]) =
+                                    raw.get(off..).and_then(|s| s.first_chunk::<2>())
+                                {
+                                    let val = f32::from_bits(
+                                        u32::from(u16::from_le_bytes([b0, b1])) << 16,
+                                    );
+                                    dst_step.get_mut(r).into_iter().for_each(|slot| *slot = val);
+                                }
+                            }
+                        }
+                    }
+                }
+            } else {
+                for (p, panel_dst) in dst.chunks_exact_mut(panel_elems).enumerate() {
+                    let r_base = p * mr_safe;
+                    let r_valid = (mc_len - r_base).min(mr_safe);
+                    for (ki, dst_step) in panel_dst.chunks_exact_mut(mr_safe).enumerate() {
+                        let k_off = ki * col_stride;
+                        for (r, slot) in dst_step.iter_mut().take(r_valid).enumerate() {
+                            let off = (base_elem + (r_base + r) * row_stride + k_off) * 2;
+                            if let Some(&[b0, b1]) =
+                                raw.get(off..).and_then(|s| s.first_chunk::<2>())
+                            {
+                                *slot =
+                                    f32::from_bits(u32::from(u16::from_le_bytes([b0, b1])) << 16);
+                            }
                         }
                     }
                 }
             }
         }
         ElementType::F8E4M3Fn => {
-            for (p, panel_dst) in dst.chunks_exact_mut(panel_elems).enumerate() {
-                let r_base = p * mr_safe;
-                let r_valid = (mc_len - r_base).min(mr_safe);
-                for (ki, dst_step) in panel_dst.chunks_exact_mut(mr_safe).enumerate() {
-                    let k_off = ki * col_stride;
-                    for (r, slot) in dst_step.iter_mut().take(r_valid).enumerate() {
-                        let elem_idx = base_elem + (r_base + r) * row_stride + k_off;
-                        *slot = raw
-                            .get(elem_idx)
-                            .copied()
-                            .map_or(0.0_f32, decode_f8e4m3fn_lut);
+            if col_stride == 1 {
+                let mut row_tmp = vec![0.0_f32; kc_len];
+                for (p, panel_dst) in dst.chunks_exact_mut(panel_elems).enumerate() {
+                    let r_base = p * mr_safe;
+                    let r_valid = (mc_len - r_base).min(mr_safe);
+                    for r in 0..r_valid {
+                        let elem_off = base_elem + (r_base + r) * row_stride;
+                        if let Some(src_bytes) = raw.get(elem_off..elem_off + kc_len) {
+                            let _ = unpack_f8e4m3fn_slice_to_f32(src_bytes, &mut row_tmp);
+                            for (dst_step, &val) in
+                                panel_dst.chunks_exact_mut(mr_safe).zip(row_tmp.iter())
+                            {
+                                dst_step.get_mut(r).into_iter().for_each(|slot| *slot = val);
+                            }
+                        } else {
+                            for (ki, dst_step) in panel_dst.chunks_exact_mut(mr_safe).enumerate() {
+                                let val = raw
+                                    .get(elem_off + ki)
+                                    .copied()
+                                    .map_or(0.0_f32, decode_f8e4m3fn_lut);
+                                dst_step.get_mut(r).into_iter().for_each(|slot| *slot = val);
+                            }
+                        }
+                    }
+                }
+            } else {
+                for (p, panel_dst) in dst.chunks_exact_mut(panel_elems).enumerate() {
+                    let r_base = p * mr_safe;
+                    let r_valid = (mc_len - r_base).min(mr_safe);
+                    for (ki, dst_step) in panel_dst.chunks_exact_mut(mr_safe).enumerate() {
+                        let k_off = ki * col_stride;
+                        for (r, slot) in dst_step.iter_mut().take(r_valid).enumerate() {
+                            let elem_idx = base_elem + (r_base + r) * row_stride + k_off;
+                            *slot = raw
+                                .get(elem_idx)
+                                .copied()
+                                .map_or(0.0_f32, decode_f8e4m3fn_lut);
+                        }
                     }
                 }
             }
@@ -1406,7 +1470,7 @@ pub fn pack_panel_b_bytes(
 /// * `nr` - Register micro-kernel column width (`8`, `12`, `16`, or `32`).
 /// * `round_f32_to_bf16` - When `true` and `elem_type == ElementType::F32`, applies [`round_f32_to_bf16_rne`].
 /// * `dst` - Reusable destination `f32` micro-panel buffer.
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 fn pack_panel_b_bytes_with_rounding(
     elem_type: ElementType,
     raw: &[u8],
@@ -1433,19 +1497,40 @@ fn pack_panel_b_bytes_with_rounding(
             for (p, panel_dst) in dst.chunks_exact_mut(panel_elems).enumerate() {
                 let c_base = p * nr_safe;
                 let c_valid = (nc_len - c_base).min(nr_safe);
-                for (ki, dst_row) in panel_dst.chunks_exact_mut(nr_safe).enumerate() {
-                    let r_off = base_elem + ki * row_stride;
-                    for (c, slot) in dst_row.iter_mut().take(c_valid).enumerate() {
-                        let off = (r_off + (c_base + c) * col_stride) * 4;
-                        if let Some(&[b0, b1, b2, b3]) =
-                            raw.get(off..).and_then(|s| s.first_chunk::<4>())
+                if col_stride == 1 && !round_f32_to_bf16 {
+                    for (ki, dst_row) in panel_dst.chunks_exact_mut(nr_safe).enumerate() {
+                        let byte_off = (base_elem + ki * row_stride + c_base) * 4;
+                        let byte_end = byte_off + c_valid * 4;
+                        if let (Some(src_b), Some(dst_sub)) =
+                            (raw.get(byte_off..byte_end), dst_row.get_mut(..c_valid))
                         {
-                            let v = f32::from_le_bytes([b0, b1, b2, b3]);
-                            *slot = if round_f32_to_bf16 {
-                                round_f32_to_bf16_rne(v)
-                            } else {
-                                v
-                            };
+                            bytemuck::cast_slice_mut::<f32, u8>(dst_sub).copy_from_slice(src_b);
+                        } else {
+                            for (c, slot) in dst_row.iter_mut().take(c_valid).enumerate() {
+                                let off = byte_off + c * 4;
+                                if let Some(&[b0, b1, b2, b3]) =
+                                    raw.get(off..).and_then(|s| s.first_chunk::<4>())
+                                {
+                                    *slot = f32::from_le_bytes([b0, b1, b2, b3]);
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    for (ki, dst_row) in panel_dst.chunks_exact_mut(nr_safe).enumerate() {
+                        let r_off = base_elem + ki * row_stride;
+                        for (c, slot) in dst_row.iter_mut().take(c_valid).enumerate() {
+                            let off = (r_off + (c_base + c) * col_stride) * 4;
+                            if let Some(&[b0, b1, b2, b3]) =
+                                raw.get(off..).and_then(|s| s.first_chunk::<4>())
+                            {
+                                let v = f32::from_le_bytes([b0, b1, b2, b3]);
+                                *slot = if round_f32_to_bf16 {
+                                    round_f32_to_bf16_rne(v)
+                                } else {
+                                    v
+                                };
+                            }
                         }
                     }
                 }
@@ -1455,12 +1540,38 @@ fn pack_panel_b_bytes_with_rounding(
             for (p, panel_dst) in dst.chunks_exact_mut(panel_elems).enumerate() {
                 let c_base = p * nr_safe;
                 let c_valid = (nc_len - c_base).min(nr_safe);
-                for (ki, dst_row) in panel_dst.chunks_exact_mut(nr_safe).enumerate() {
-                    let r_off = base_elem + ki * row_stride;
-                    for (c, slot) in dst_row.iter_mut().take(c_valid).enumerate() {
-                        let off = (r_off + (c_base + c) * col_stride) * 2;
-                        if let Some(&[b0, b1]) = raw.get(off..).and_then(|s| s.first_chunk::<2>()) {
-                            *slot = f32::from_bits(u32::from(u16::from_le_bytes([b0, b1])) << 16);
+                if col_stride == 1 {
+                    for (ki, dst_row) in panel_dst.chunks_exact_mut(nr_safe).enumerate() {
+                        let byte_off = (base_elem + ki * row_stride + c_base) * 2;
+                        let byte_end = byte_off + c_valid * 2;
+                        if let (Some(src_b), Some(dst_sub)) =
+                            (raw.get(byte_off..byte_end), dst_row.get_mut(..c_valid))
+                        {
+                            let _ = unpack_bf16_bytes_to_f32(src_b, dst_sub);
+                        } else {
+                            for (c, slot) in dst_row.iter_mut().take(c_valid).enumerate() {
+                                let off = byte_off + c * 2;
+                                if let Some(&[b0, b1]) =
+                                    raw.get(off..).and_then(|s| s.first_chunk::<2>())
+                                {
+                                    *slot = f32::from_bits(
+                                        u32::from(u16::from_le_bytes([b0, b1])) << 16,
+                                    );
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    for (ki, dst_row) in panel_dst.chunks_exact_mut(nr_safe).enumerate() {
+                        let r_off = base_elem + ki * row_stride;
+                        for (c, slot) in dst_row.iter_mut().take(c_valid).enumerate() {
+                            let off = (r_off + (c_base + c) * col_stride) * 2;
+                            if let Some(&[b0, b1]) =
+                                raw.get(off..).and_then(|s| s.first_chunk::<2>())
+                            {
+                                *slot =
+                                    f32::from_bits(u32::from(u16::from_le_bytes([b0, b1])) << 16);
+                            }
                         }
                     }
                 }
@@ -1470,14 +1581,33 @@ fn pack_panel_b_bytes_with_rounding(
             for (p, panel_dst) in dst.chunks_exact_mut(panel_elems).enumerate() {
                 let c_base = p * nr_safe;
                 let c_valid = (nc_len - c_base).min(nr_safe);
-                for (ki, dst_row) in panel_dst.chunks_exact_mut(nr_safe).enumerate() {
-                    let r_off = base_elem + ki * row_stride;
-                    for (c, slot) in dst_row.iter_mut().take(c_valid).enumerate() {
-                        let elem_idx = r_off + (c_base + c) * col_stride;
-                        *slot = raw
-                            .get(elem_idx)
-                            .copied()
-                            .map_or(0.0_f32, decode_f8e4m3fn_lut);
+                if col_stride == 1 {
+                    for (ki, dst_row) in panel_dst.chunks_exact_mut(nr_safe).enumerate() {
+                        let elem_off = base_elem + ki * row_stride + c_base;
+                        if let (Some(src_b), Some(dst_sub)) = (
+                            raw.get(elem_off..elem_off + c_valid),
+                            dst_row.get_mut(..c_valid),
+                        ) {
+                            let _ = unpack_f8e4m3fn_slice_to_f32(src_b, dst_sub);
+                        } else {
+                            for (c, slot) in dst_row.iter_mut().take(c_valid).enumerate() {
+                                *slot = raw
+                                    .get(elem_off + c)
+                                    .copied()
+                                    .map_or(0.0_f32, decode_f8e4m3fn_lut);
+                            }
+                        }
+                    }
+                } else {
+                    for (ki, dst_row) in panel_dst.chunks_exact_mut(nr_safe).enumerate() {
+                        let r_off = base_elem + ki * row_stride;
+                        for (c, slot) in dst_row.iter_mut().take(c_valid).enumerate() {
+                            let elem_idx = r_off + (c_base + c) * col_stride;
+                            *slot = raw
+                                .get(elem_idx)
+                                .copied()
+                                .map_or(0.0_f32, decode_f8e4m3fn_lut);
+                        }
                     }
                 }
             }
@@ -1534,7 +1664,7 @@ fn multiply_packed_panels_into_c(
     let b_panel_len = kc_len * nr;
     let m_panels = mc_len.div_ceil(mr);
     let n_panels = nc_len.div_ceil(nr);
-    let mut c_tile = [0.0_f32; 192];
+    let mut c_tile = [0.0_f32; 384];
 
     for (jp, rhs_micro) in pack_b.chunks_exact(b_panel_len).take(n_panels).enumerate() {
         let jr = jp * nr;
@@ -1603,9 +1733,9 @@ fn multiply_all_pc_panels_into_c(
     let num_pc = k.div_ceil(GEMM_KC);
     let a_block_stride = m_panels * GEMM_KC * mr;
     let b_block_stride = n_panels * GEMM_KC * nr;
-    let mut acc_tile = [0.0_f32; 192];
-    let mut c_tile = [0.0_f32; 192];
-    let tile_elems = (mr * nr).min(192);
+    let mut acc_tile = [0.0_f32; 384];
+    let mut c_tile = [0.0_f32; 384];
+    let tile_elems = (mr * nr).min(384);
 
     for jp in 0..n_panels {
         let jr = jp * nr;
@@ -2143,24 +2273,6 @@ pub fn unpack_bytes_to_f32(elem_type: ElementType, bytes: &[u8]) -> Vec<f32> {
     }
 }
 
-/// Converts a single IEEE-754 `f32` value into round-to-nearest-even `bf16` raw bits.
-///
-/// # Arguments
-///
-/// * `v` - Source `f32` value.
-#[inline]
-const fn f32_to_bf16_rne_bits(v: f32) -> u16 {
-    if v.is_nan() {
-        0x7FC0_u16
-    } else {
-        let bits = v.to_bits();
-        let round_bias = 0x7FFF_u32.wrapping_add((bits >> 16) & 1);
-        #[allow(clippy::cast_possible_truncation)]
-        let hi = (bits.wrapping_add(round_bias) >> 16) as u16;
-        hi
-    }
-}
-
 /// Packs native `f32` accumulation results directly into raw little-endian tensor bytes.
 ///
 /// Handles `F32` and IEEE-754 round-to-nearest-even `BF16` natively (parallelizing large outputs
@@ -2175,8 +2287,10 @@ pub fn pack_f32_to_bytes(elem_type: ElementType, values: &[f32]) -> Vec<u8> {
     match elem_type {
         ElementType::F32 => bytemuck::cast_slice::<f32, u8>(values).to_vec(),
         ElementType::Bf16 => {
-            let mut out = vec![0_u8; values.len().saturating_mul(2)];
+            let isa = SimdIsaLevel::detect_host();
+            let out_total = values.len().saturating_mul(2);
             if values.len() >= 32_768 {
+                let mut out = super::core_engine::take_uninit_large_hbm_slab_capacity(out_total);
                 let out_addr = out.as_mut_ptr() as usize;
                 global_gemm_worker_pool().execute_parallel_items(
                     values.len(),
@@ -2186,7 +2300,7 @@ pub fn pack_f32_to_bytes(elem_type: ElementType, values: &[f32]) -> Vec<u8> {
                         let byte_start = start * 2;
                         let byte_len = src_sub.len() * 2;
                         // SAFETY: `src_sub` is a sub-slice `[start .. start + src_sub.len())` of
-                        // `values`, and `out` has exact length `values.len() * 2`, so each shard
+                        // `values`, and `out` has capacity `>= values.len() * 2`, so each shard
                         // writes to a strictly disjoint `[start * 2 .. (start + src_sub.len()) * 2)`
                         // sub-slice of `out`.
                         let dst_sub = unsafe {
@@ -2195,17 +2309,19 @@ pub fn pack_f32_to_bytes(elem_type: ElementType, values: &[f32]) -> Vec<u8> {
                                 byte_len,
                             )
                         };
-                        for (dst_pair, &v) in dst_sub.chunks_exact_mut(2).zip(src_sub.iter()) {
-                            dst_pair.copy_from_slice(&f32_to_bf16_rne_bits(v).to_le_bytes());
-                        }
+                        quantize_f32_slice_to_bf16_bytes_with_isa(src_sub, dst_sub, isa);
                     },
                 );
-            } else {
-                for (dst_pair, &v) in out.chunks_exact_mut(2).zip(values.iter()) {
-                    dst_pair.copy_from_slice(&f32_to_bf16_rne_bits(v).to_le_bytes());
+                // SAFETY: Every byte in `[0 .. out_total)` was written across disjoint worker shards.
+                unsafe {
+                    out.set_len(out_total);
                 }
+                out
+            } else {
+                let mut out = vec![0_u8; out_total];
+                quantize_f32_slice_to_bf16_bytes_with_isa(values, &mut out, isa);
+                out
             }
-            out
         }
         _ => {
             let vals_f64: Vec<f64> = values.iter().map(|&v| f64::from(v)).collect();
@@ -2645,6 +2761,513 @@ pub fn batched_strided_gemm_bytes_with_precision(
     out
 }
 
+/// Decodes a single `BF16`, `F8E4M3FN`, or `F8E5M2` element at `elem_idx` in `raw` into raw `bf16` (`u16`) bits.
+///
+/// # Arguments
+///
+/// * `elem_type` - Source [`ElementType`] (`Bf16`, `F8E4M3Fn`, or `F8E5M2`).
+/// * `raw` - Raw little-endian byte slice.
+/// * `elem_idx` - Zero-based logical element index.
+#[inline]
+fn decode_raw_elem_to_bf16_bits(elem_type: ElementType, raw: &[u8], elem_idx: usize) -> u16 {
+    match elem_type {
+        ElementType::Bf16 => {
+            let off = elem_idx * 2;
+            raw.get(off..)
+                .and_then(|s| s.first_chunk::<2>())
+                .copied()
+                .map_or(0_u16, u16::from_le_bytes)
+        }
+        ElementType::F8E4M3Fn => raw
+            .get(elem_idx)
+            .and_then(|&b| {
+                super::simd_microkernels::f8e4m3fn_to_bf16_u16_lut()
+                    .get(usize::from(b))
+                    .copied()
+            })
+            .unwrap_or(0_u16),
+        _ => raw
+            .get(elem_idx)
+            .and_then(|&b| {
+                super::simd_microkernels::f8e5m2_to_bf16_u16_lut()
+                    .get(usize::from(b))
+                    .copied()
+            })
+            .unwrap_or(0_u16),
+    }
+}
+
+/// Packs an `mc_len x kc_len` LHS block (`Bf16`, `F8E4M3Fn`, or `F8E5M2`) into interleaved
+/// `[ceil(mc_len / 12), ceil(kc_len / 2), 12]` `bf16x2` (`u32`) panels (`2` bytes/element)
+/// for [`dispatch_packed_bf16_pair_microkernel_checked`].
+///
+/// # Arguments
+///
+/// * `elem_type` - Source [`ElementType`] (`Bf16`, `F8E4M3Fn`, or `F8E5M2`).
+/// * `raw` - Raw little-endian LHS tensor bytes.
+/// * `base_elem` - Starting element offset in `raw`.
+/// * `row_stride` - Element stride between `M` rows.
+/// * `col_stride` - Element stride between `K` columns.
+/// * `mc_len` - Valid row count in this `MC` block.
+/// * `kc_len` - Contracting `K` depth in this `KC` block.
+/// * `isa` - Selected [`SimdIsaLevel`] for `FP8 -> BF16` vector table unpacking.
+/// * `dst_pairs` - Destination `bf16x2` (`u32`) panel buffer.
+#[allow(clippy::too_many_arguments)]
+fn pack_panel_a_bf16_pairs(
+    elem_type: ElementType,
+    raw: &[u8],
+    base_elem: usize,
+    row_stride: usize,
+    col_stride: usize,
+    mc_len: usize,
+    kc_len: usize,
+    isa: SimdIsaLevel,
+    dst_pairs: &mut Vec<u32>,
+) {
+    let m_panels = mc_len.div_ceil(12);
+    let kc_pairs = kc_len.div_ceil(2);
+    let panel_words = kc_pairs * 12;
+    dst_pairs.clear();
+    dst_pairs.resize(m_panels * panel_words, 0_u32);
+    if panel_words == 0 {
+        return;
+    }
+    let mut row_u16 = vec![0_u16; kc_pairs * 2];
+    for (p, panel_dst) in dst_pairs.chunks_exact_mut(panel_words).enumerate() {
+        let r_base = p * 12;
+        let r_valid = (mc_len - r_base).min(12);
+        for r in 0..r_valid {
+            row_u16.fill(0_u16);
+            let r_elem = base_elem + (r_base + r) * row_stride;
+            if col_stride == 1 && elem_type == ElementType::Bf16 {
+                let b_off = r_elem * 2;
+                if let (Some(src_b), Some(dst_sub)) = (
+                    raw.get(b_off..b_off + kc_len * 2),
+                    row_u16.get_mut(..kc_len),
+                ) {
+                    bytemuck::cast_slice_mut::<u16, u8>(dst_sub).copy_from_slice(src_b);
+                } else {
+                    for (ki, slot16) in row_u16.iter_mut().take(kc_len).enumerate() {
+                        *slot16 = decode_raw_elem_to_bf16_bits(elem_type, raw, r_elem + ki);
+                    }
+                }
+            } else if col_stride == 1
+                && matches!(elem_type, ElementType::F8E4M3Fn | ElementType::F8E5M2)
+                && let (Some(src_b), Some(dst_sub)) =
+                    (raw.get(r_elem..r_elem + kc_len), row_u16.get_mut(..kc_len))
+            {
+                unpack_fp8_to_bf16_u16_with_isa(
+                    src_b,
+                    elem_type == ElementType::F8E5M2,
+                    dst_sub,
+                    isa,
+                );
+            } else {
+                for (ki, slot16) in row_u16.iter_mut().take(kc_len).enumerate() {
+                    *slot16 =
+                        decode_raw_elem_to_bf16_bits(elem_type, raw, r_elem + ki * col_stride);
+                }
+            }
+            for (pair_chunk, dst_step) in
+                row_u16.chunks_exact(2).zip(panel_dst.chunks_exact_mut(12))
+            {
+                let &[lo16, hi16] = pair_chunk.first_chunk::<2>().unwrap_or(&[0_u16; 2]);
+                let packed_pair = u32::from(lo16) | (u32::from(hi16) << 16);
+                dst_step
+                    .get_mut(r)
+                    .into_iter()
+                    .for_each(|slot32| *slot32 = packed_pair);
+            }
+        }
+    }
+}
+
+/// Packs a `kc_len x nc_len` RHS block (`Bf16`, `F8E4M3Fn`, or `F8E5M2`) into interleaved
+/// `[ceil(nc_len / 32), ceil(kc_len / 2), 32]` `bf16x2` (`u32`) panels (`2` bytes/element)
+/// for [`dispatch_packed_bf16_pair_microkernel_checked`].
+///
+/// # Arguments
+///
+/// * `elem_type` - Source [`ElementType`] (`Bf16`, `F8E4M3Fn`, or `F8E5M2`).
+/// * `raw` - Raw little-endian RHS tensor bytes.
+/// * `base_elem` - Starting element offset in `raw`.
+/// * `row_stride` - Element stride between `K` rows.
+/// * `col_stride` - Element stride between `N` columns.
+/// * `kc_len` - Contracting `K` depth in this `KC` block.
+/// * `nc_len` - Valid column count in this `NC` block.
+/// * `isa` - Selected [`SimdIsaLevel`] for `FP8 -> BF16` vector table unpacking.
+/// * `dst_pairs` - Destination `bf16x2` (`u32`) panel buffer.
+#[allow(clippy::too_many_arguments)]
+fn pack_panel_b_bf16_pairs(
+    elem_type: ElementType,
+    raw: &[u8],
+    base_elem: usize,
+    row_stride: usize,
+    col_stride: usize,
+    kc_len: usize,
+    nc_len: usize,
+    isa: SimdIsaLevel,
+    dst_pairs: &mut Vec<u32>,
+) {
+    let n_panels = nc_len.div_ceil(32);
+    let kc_pairs = kc_len.div_ceil(2);
+    let panel_words = kc_pairs * 32;
+    dst_pairs.clear();
+    dst_pairs.resize(n_panels * panel_words, 0_u32);
+    if panel_words == 0 {
+        return;
+    }
+    let mut row_even = [0_u16; 32];
+    let mut row_odd = [0_u16; 32];
+    for (p, panel_dst) in dst_pairs.chunks_exact_mut(panel_words).enumerate() {
+        let c_base = p * 32;
+        let c_valid = (nc_len - c_base).min(32);
+        for (kp, dst_row) in panel_dst.chunks_exact_mut(32).enumerate() {
+            let k_even = kp * 2;
+            let k_odd = k_even + 1;
+            row_even.fill(0_u16);
+            row_odd.fill(0_u16);
+            for (k_idx, row_buf) in [(k_even, &mut row_even), (k_odd, &mut row_odd)] {
+                if k_idx >= kc_len {
+                    continue;
+                }
+                let r_off = base_elem + k_idx * row_stride;
+                if col_stride == 1 && elem_type == ElementType::Bf16 {
+                    let b_off = (r_off + c_base) * 2;
+                    if let (Some(src_b), Some(dst_sub)) = (
+                        raw.get(b_off..b_off + c_valid * 2),
+                        row_buf.get_mut(..c_valid),
+                    ) {
+                        bytemuck::cast_slice_mut::<u16, u8>(dst_sub).copy_from_slice(src_b);
+                    } else {
+                        for (c, slot16) in row_buf.iter_mut().take(c_valid).enumerate() {
+                            *slot16 =
+                                decode_raw_elem_to_bf16_bits(elem_type, raw, r_off + c_base + c);
+                        }
+                    }
+                } else if col_stride == 1
+                    && matches!(elem_type, ElementType::F8E4M3Fn | ElementType::F8E5M2)
+                    && let (Some(src_b), Some(dst_sub)) = (
+                        raw.get(r_off + c_base..r_off + c_base + c_valid),
+                        row_buf.get_mut(..c_valid),
+                    )
+                {
+                    unpack_fp8_to_bf16_u16_with_isa(
+                        src_b,
+                        elem_type == ElementType::F8E5M2,
+                        dst_sub,
+                        isa,
+                    );
+                } else {
+                    for (c, slot16) in row_buf.iter_mut().take(c_valid).enumerate() {
+                        *slot16 = decode_raw_elem_to_bf16_bits(
+                            elem_type,
+                            raw,
+                            r_off + (c_base + c) * col_stride,
+                        );
+                    }
+                }
+            }
+            for ((slot32, &e16), &o16) in dst_row
+                .iter_mut()
+                .take(c_valid)
+                .zip(row_even.iter())
+                .zip(row_odd.iter())
+            {
+                *slot32 = u32::from(e16) | (u32::from(o16) << 16);
+            }
+        }
+    }
+}
+
+/// Executes a cache-blocked `[batch, m, k] x [batch, k, n]` `BF16`/`FP8` GEMM over `bf16x2` panels.
+///
+/// Uses `2`-byte/element interleaved `bf16x2` (`u32`) panels, [`PackedPanelCache`] stationary RHS
+/// caching, and [`dispatch_packed_bf16_pair_microkernel_checked`] (`12x32` `vdpbf16ps` or portable twin).
+///
+/// # Arguments
+///
+/// * `in_elem_type` - Operand [`ElementType`] (`Bf16`, `F8E4M3Fn`, or `F8E5M2`).
+/// * `lhs_bytes` - Raw little-endian LHS operand bytes.
+/// * `rhs_bytes` - Raw little-endian RHS operand bytes.
+/// * `batch` - Batch dimension extent (`B`).
+/// * `m` - LHS row extent (`M`).
+/// * `k` - Shared contraction extent (`K`).
+/// * `n` - RHS column extent (`N`).
+/// * `lhs_strides` - Element strides `[batch_stride, row_stride, col_stride]` for `lhs_bytes`.
+/// * `rhs_strides` - Element strides `[batch_stride, row_stride, col_stride]` for `rhs_bytes`.
+/// * `isa` - Selected [`SimdIsaLevel`] (`ScalarPortable` or `X86Avx512*`).
+/// * `out` - Pre-zeroed output `f32` slice of length `batch * m * n`.
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+pub fn batched_bf16_pair_gemm_bytes_into_f32(
+    in_elem_type: ElementType,
+    lhs_bytes: &[u8],
+    rhs_bytes: &[u8],
+    batch: usize,
+    m: usize,
+    k: usize,
+    n: usize,
+    lhs_strides: [usize; 3],
+    rhs_strides: [usize; 3],
+    isa: SimdIsaLevel,
+    out: &mut [f32],
+) {
+    let [lbs, lrs, lcs] = lhs_strides;
+    let [rbs, rrs, rcs] = rhs_strides;
+    let out_len = batch.saturating_mul(m).saturating_mul(n);
+    if out_len == 0 || k == 0 || out.len() < out_len {
+        return;
+    }
+    let mr = 12_usize;
+    let nr = 32_usize;
+    let kc_pairs_max = GEMM_KC / 2;
+    let mc_step = (GEMM_MC / mr).max(1) * mr;
+    let nc_strip_step = n.clamp(GEMM_SHARED_B_NC_STRIP, 2048).div_ceil(nr).max(1) * nr;
+    let num_pc = k.div_ceil(GEMM_KC);
+    let total_rows = batch.saturating_mul(m);
+    let total_work = out_len.saturating_mul(k);
+    let pool = active_gemm_worker_pool();
+
+    let eval_row_range = |b_idx: usize,
+                          row_start: usize,
+                          row_cnt: usize,
+                          jc: usize,
+                          nc_len: usize,
+                          b_strip: &[u32],
+                          out_sub: &mut [f32]| {
+        let n_panels = nc_len.div_ceil(nr);
+        let b_blk_stride = n_panels * kc_pairs_max * nr;
+        let mut pack_a = Vec::with_capacity((mc_step / mr) * kc_pairs_max * mr);
+        let mut c_tile = [0.0_f32; 384];
+        let mut acc_tile = [0.0_f32; 384];
+        let mut ic = 0_usize;
+        while ic < row_cnt {
+            let mc_len = (row_cnt - ic).min(mc_step);
+            let m_panels = mc_len.div_ceil(mr);
+            if in_l2_window(num_pc) {
+                let a_blk_stride = m_panels * kc_pairs_max * mr;
+                let mut pack_a_all = vec![0_u32; num_pc * a_blk_stride];
+                for pc_blk in 0..num_pc {
+                    let pc = pc_blk * GEMM_KC;
+                    let kc_len = (k - pc).min(GEMM_KC);
+                    let lhs_base = b_idx * lbs + (row_start + ic) * lrs + pc * lcs;
+                    pack_panel_a_bf16_pairs(
+                        in_elem_type,
+                        lhs_bytes,
+                        lhs_base,
+                        lrs,
+                        lcs,
+                        mc_len,
+                        kc_len,
+                        isa,
+                        &mut pack_a,
+                    );
+                    let dst_off = pc_blk * a_blk_stride;
+                    pack_a_all
+                        .get_mut(dst_off..dst_off + pack_a.len())
+                        .into_iter()
+                        .for_each(|sub| sub.copy_from_slice(&pack_a));
+                }
+                for jp in 0..n_panels {
+                    let jr = jp * nr;
+                    let cols_valid = (nc_len - jr).min(nr);
+                    for ip in 0..m_panels {
+                        let ir = ip * mr;
+                        let rows_valid = (mc_len - ir).min(mr);
+                        acc_tile.fill(0.0_f32);
+                        for pc_blk in 0..num_pc {
+                            let pc = pc_blk * GEMM_KC;
+                            let kc_pairs = (k - pc).min(GEMM_KC).div_ceil(2);
+                            let a_p_len = kc_pairs * mr;
+                            let b_p_len = kc_pairs * nr;
+                            let a_off = pc_blk * a_blk_stride + ip * a_p_len;
+                            let b_off = pc_blk * b_blk_stride + jp * b_p_len;
+                            let lhs_m = pack_a_all.get(a_off..a_off + a_p_len).unwrap_or(&[]);
+                            let rhs_m = b_strip.get(b_off..b_off + b_p_len).unwrap_or(&[]);
+                            c_tile.fill(0.0_f32);
+                            let _ = dispatch_packed_bf16_pair_microkernel_checked(
+                                isa,
+                                lhs_m,
+                                rhs_m,
+                                kc_pairs,
+                                &mut c_tile,
+                            );
+                            for (acc_v, &cv) in acc_tile.iter_mut().zip(c_tile.iter()) {
+                                *acc_v += cv;
+                            }
+                        }
+                        for (r, tile_row) in acc_tile.chunks_exact(nr).take(rows_valid).enumerate()
+                        {
+                            let c_off = (ic + ir + r) * n + (jc + jr);
+                            let src_r = tile_row.get(..cols_valid).unwrap_or(&[]);
+                            out_sub
+                                .get_mut(c_off..c_off + cols_valid)
+                                .into_iter()
+                                .for_each(|dst_r| dst_r.copy_from_slice(src_r));
+                        }
+                    }
+                }
+            } else {
+                for pc_blk in 0..num_pc {
+                    let pc = pc_blk * GEMM_KC;
+                    let kc_len = (k - pc).min(GEMM_KC);
+                    let kc_pairs = kc_len.div_ceil(2);
+                    let lhs_base = b_idx * lbs + (row_start + ic) * lrs + pc * lcs;
+                    pack_panel_a_bf16_pairs(
+                        in_elem_type,
+                        lhs_bytes,
+                        lhs_base,
+                        lrs,
+                        lcs,
+                        mc_len,
+                        kc_len,
+                        isa,
+                        &mut pack_a,
+                    );
+                    let a_p_len = kc_pairs * mr;
+                    let b_p_len = kc_pairs * nr;
+                    for jp in 0..n_panels {
+                        let jr = jp * nr;
+                        let cols_valid = (nc_len - jr).min(nr);
+                        let b_off = pc_blk * b_blk_stride + jp * b_p_len;
+                        let rhs_m = b_strip.get(b_off..b_off + b_p_len).unwrap_or(&[]);
+                        for (ip, lhs_m) in pack_a.chunks_exact(a_p_len).take(m_panels).enumerate() {
+                            let ir = ip * mr;
+                            let rows_valid = (mc_len - ir).min(mr);
+                            c_tile.fill(0.0_f32);
+                            let _ = dispatch_packed_bf16_pair_microkernel_checked(
+                                isa,
+                                lhs_m,
+                                rhs_m,
+                                kc_pairs,
+                                &mut c_tile,
+                            );
+                            for (r, tile_row) in
+                                c_tile.chunks_exact(nr).take(rows_valid).enumerate()
+                            {
+                                let c_off = (ic + ir + r) * n + (jc + jr);
+                                for (d, &s) in out_sub
+                                    .iter_mut()
+                                    .skip(c_off)
+                                    .take(cols_valid)
+                                    .zip(tile_row.iter())
+                                {
+                                    *d += s;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            ic += mc_len;
+        }
+    };
+
+    for b_idx in 0..batch {
+        let slab_token = (b_idx == 0
+            && num_pc * (nc_strip_step / nr) * kc_pairs_max * nr
+                <= MAX_CACHED_PACKED_STRIP_F32_LEN)
+            .then(|| super::core_engine::lookup_immutable_hbm_slab_token(rhs_bytes))
+            .flatten();
+        let mut jc = 0_usize;
+        while jc < n {
+            let nc_len = (n - jc).min(nc_strip_step);
+            let n_panels = nc_len.div_ceil(nr);
+            let b_blk_stride = n_panels * kc_pairs_max * nr;
+            let strip_words = num_pc * b_blk_stride;
+            let (cache_key, cached_arc) = slab_token.map_or((None, None), |tok| {
+                let ck = PackedPanelCacheKey {
+                    immutable_token: tok,
+                    k,
+                    n,
+                    jc_offset: jc,
+                    nc_len,
+                    rhs_row_stride: rrs,
+                    rhs_col_stride: rcs,
+                    in_elem_type_raw: in_elem_type.as_raw(),
+                    round_f32_to_bf16: false,
+                    isa_raw: isa.as_raw() | 0x80,
+                };
+                let hit = global_packed_panel_cache().lock().get(&ck);
+                (Some(ck), hit)
+            });
+            let held_arc: Arc<Vec<f32>>;
+            let local_b_vec: Vec<f32>;
+            let b_strip_u32: &[u32] = if let Some(arc_f32) = cached_arc {
+                held_arc = arc_f32;
+                bytemuck::cast_slice::<f32, u32>(held_arc.as_slice())
+            } else {
+                let mut packed_f32 = vec![0.0_f32; strip_words];
+                let packed_addr = packed_f32.as_mut_ptr() as usize;
+                pool.execute_parallel_items(num_pc, 1, |pc_start, pc_cnt| {
+                    let mut tmp_b = Vec::with_capacity(b_blk_stride);
+                    for local_p in 0..pc_cnt {
+                        let pc_blk = pc_start + local_p;
+                        let pc = pc_blk * GEMM_KC;
+                        let kc_len = (k - pc).min(GEMM_KC);
+                        let rhs_base = b_idx * rbs + pc * rrs + jc * rcs;
+                        pack_panel_b_bf16_pairs(
+                            in_elem_type,
+                            rhs_bytes,
+                            rhs_base,
+                            rrs,
+                            rcs,
+                            kc_len,
+                            nc_len,
+                            isa,
+                            &mut tmp_b,
+                        );
+                        // SAFETY: Each `pc_blk` writes a strictly disjoint `[pc_blk * b_blk_stride .. + b_blk_stride)` block.
+                        let dst_blk = unsafe {
+                            std::slice::from_raw_parts_mut(
+                                (packed_addr as *mut u32).add(pc_blk * b_blk_stride),
+                                b_blk_stride,
+                            )
+                        };
+                        dst_blk
+                            .get_mut(..tmp_b.len())
+                            .into_iter()
+                            .for_each(|sub| sub.copy_from_slice(&tmp_b));
+                    }
+                });
+                if let Some(ck) = cache_key {
+                    let arc_f32 = Arc::new(packed_f32);
+                    global_packed_panel_cache()
+                        .lock()
+                        .insert(ck, Arc::clone(&arc_f32));
+                    held_arc = arc_f32;
+                    bytemuck::cast_slice::<f32, u32>(held_arc.as_slice())
+                } else {
+                    local_b_vec = packed_f32;
+                    bytemuck::cast_slice::<f32, u32>(local_b_vec.as_slice())
+                }
+            };
+
+            let out_batch_off = b_idx * m * n;
+            let out_batch_addr = out.as_mut_ptr() as usize;
+            if total_work >= effective_gemm_parallel_threshold() && total_rows >= 2 {
+                pool.execute_parallel_items(m, mr, |r_start, r_cnt| {
+                    // SAFETY: Disjoint row ranges `[r_start * n .. (r_start + r_cnt) * n)` inside `out`.
+                    let sub_out = unsafe {
+                        std::slice::from_raw_parts_mut(
+                            (out_batch_addr as *mut f32).add(out_batch_off + r_start * n),
+                            r_cnt * n,
+                        )
+                    };
+                    eval_row_range(b_idx, r_start, r_cnt, jc, nc_len, b_strip_u32, sub_out);
+                });
+            } else {
+                out.get_mut(out_batch_off..out_batch_off + m * n)
+                    .into_iter()
+                    .for_each(|sub_out| {
+                        eval_row_range(b_idx, 0, m, jc, nc_len, b_strip_u32, sub_out);
+                    });
+            }
+            jc += nc_len;
+        }
+    }
+}
+
 /// Computes batched strided byte-streamed GEMM directly into a pre-allocated `out` `[batch * m * n]`
 /// `f32` destination buffer, eliminating intermediate `Vec<f32>` -> `Vec<u8>` output copies.
 ///
@@ -2684,6 +3307,28 @@ pub fn batched_strided_gemm_bytes_into_f32(
     let isa = SimdIsaLevel::detect_with_override(isa_override);
     let out_len = batch.saturating_mul(m).saturating_mul(n);
     if out_len == 0 || k == 0 || out.len() < out_len {
+        return;
+    }
+    if matches!(
+        in_elem_type,
+        ElementType::Bf16 | ElementType::F8E4M3Fn | ElementType::F8E5M2
+    ) && matches!(
+        isa,
+        SimdIsaLevel::X86Avx512Bf16 | SimdIsaLevel::X86Avx512Fp16Fp8
+    ) {
+        batched_bf16_pair_gemm_bytes_into_f32(
+            in_elem_type,
+            lhs_bytes,
+            rhs_bytes,
+            batch,
+            m,
+            k,
+            n,
+            lhs_strides,
+            rhs_strides,
+            isa,
+            out,
+        );
         return;
     }
 
@@ -5278,5 +5923,355 @@ mod tests {
             Some(SimdIsaLevel::ScalarPortable),
         );
         assert_eq!(tall_out.len(), 8 * strip_n);
+
+        // Exercise `batched_bf16_pair_gemm_bytes_into_f32` (`bf16x2` interleaved `12x32` panels)
+        // across `Bf16`, `F8E4M3Fn`, `F8E5M2`, strided/unaligned/short slices, `in_l2_window` vs
+        // `K > 2048`, `PackedPanelCache` miss -> hit, and `ScalarPortable` vs `X86Avx512Fp16Fp8`!
+        let mut empty_pair_out = [0.0_f32; 4];
+        batched_bf16_pair_gemm_bytes_into_f32(
+            ElementType::Bf16,
+            &[],
+            &[],
+            1,
+            2,
+            0,
+            2,
+            [0, 0, 1],
+            [0, 0, 1],
+            SimdIsaLevel::ScalarPortable,
+            &mut empty_pair_out,
+        );
+        for dt in [
+            ElementType::Bf16,
+            ElementType::F8E4M3Fn,
+            ElementType::F8E5M2,
+        ] {
+            let bw = dt.byte_size();
+            // 1. Strided small (`col_stride == 2`) + short raw slice fallback
+            let m_s = 13_usize;
+            let k_s = 17_usize;
+            let n_s = 35_usize;
+            let raw_a = vec![0x3C_u8; m_s * k_s * 2 * bw];
+            let raw_b = vec![0x38_u8; k_s * n_s * 2 * bw];
+            let mut out_sc = vec![0.0_f32; m_s * n_s];
+            let mut out_av = vec![0.0_f32; m_s * n_s];
+            batched_bf16_pair_gemm_bytes_into_f32(
+                dt,
+                &raw_a,
+                &raw_b,
+                1,
+                m_s,
+                k_s,
+                n_s,
+                [m_s * k_s * 2, k_s * 2, 2],
+                [k_s * n_s * 2, n_s * 2, 2],
+                SimdIsaLevel::ScalarPortable,
+                &mut out_sc,
+            );
+            batched_bf16_pair_gemm_bytes_into_f32(
+                dt,
+                raw_a.get(..8).unwrap_or(&[]),
+                raw_b.get(..8).unwrap_or(&[]),
+                1,
+                m_s,
+                k_s,
+                n_s,
+                [m_s * k_s, k_s, 1],
+                [k_s * n_s, n_s, 1],
+                SimdIsaLevel::X86Avx512Fp16Fp8,
+                &mut out_av,
+            );
+
+            // 2. Parallel + `SparseHbmStore` `PackedPanelCache` miss -> hit (`64 x 128 x 64`)
+            let mp = 64_usize;
+            let kp = 128_usize;
+            let np = 64_usize;
+            let a_contig = vec![0x3C_u8; mp * kp * bw];
+            let b_contig = vec![0x38_u8; kp * np * bw];
+            let mut hbm_bf = crate::hal::SparseHbmStore::new();
+            hbm_bf.write_owned_bytes(0x3000_0000, b_contig.clone());
+            if let Some(b_hbm) = hbm_bf.contiguous_slice(0x3000_0000, b_contig.len()) {
+                let mut miss_out = vec![0.0_f32; mp * np];
+                let mut hit_out = vec![0.0_f32; mp * np];
+                batched_bf16_pair_gemm_bytes_into_f32(
+                    dt,
+                    &a_contig,
+                    b_hbm,
+                    1,
+                    mp,
+                    kp,
+                    np,
+                    [mp * kp, kp, 1],
+                    [kp * np, np, 1],
+                    SimdIsaLevel::ScalarPortable,
+                    &mut miss_out,
+                );
+                batched_bf16_pair_gemm_bytes_into_f32(
+                    dt,
+                    &a_contig,
+                    b_hbm,
+                    1,
+                    mp,
+                    kp,
+                    np,
+                    [mp * kp, kp, 1],
+                    [kp * np, np, 1],
+                    SimdIsaLevel::ScalarPortable,
+                    &mut hit_out,
+                );
+                assert_eq!(miss_out, hit_out);
+                // Also non-parallel cached miss -> hit (`m = 1, k = 8, n = 8`)
+                let mut sm_miss = [0.0_f32; 8];
+                let mut sm_hit = [0.0_f32; 8];
+                batched_bf16_pair_gemm_bytes_into_f32(
+                    dt,
+                    &a_contig,
+                    b_hbm,
+                    1,
+                    1,
+                    8,
+                    8,
+                    [8, 8, 1],
+                    [64, 8, 1],
+                    SimdIsaLevel::ScalarPortable,
+                    &mut sm_miss,
+                );
+                batched_bf16_pair_gemm_bytes_into_f32(
+                    dt,
+                    &a_contig,
+                    b_hbm,
+                    1,
+                    1,
+                    8,
+                    8,
+                    [8, 8, 1],
+                    [64, 8, 1],
+                    SimdIsaLevel::ScalarPortable,
+                    &mut sm_hit,
+                );
+                assert_eq!(sm_miss, sm_hit);
+            }
+        }
+        // 3. `K > 2048` (`!in_l2_window(num_pc)`, `k = 2176`, uncached parallel)
+        let k_deep = 2176_usize;
+        let a_deep = vec![0x3C_u8; 24 * k_deep * 2];
+        let b_deep = vec![0x3C_u8; k_deep * 32 * 2];
+        let mut out_deep = vec![0.0_f32; 24 * 32];
+        batched_bf16_pair_gemm_bytes_into_f32(
+            ElementType::Bf16,
+            &a_deep,
+            &b_deep,
+            1,
+            24,
+            k_deep,
+            32,
+            [24 * k_deep, k_deep, 1],
+            [k_deep * 32, 32, 1],
+            SimdIsaLevel::X86Avx512Fp16Fp8,
+            &mut out_deep,
+        );
+        assert_eq!(out_deep.len(), 24 * 32);
+
+        // 4. Exercise `batched_strided_gemm_bytes_into_f32` AVX-512 BF16 dispatch, `batch = 2` (`b_idx > 0`),
+        // empty/short early returns, `panel_words == 0`, and strided/truncated `pack_panel_{a,b}_*` branches.
+        let mut routed_out = [0.0_f32; 32];
+        batched_strided_gemm_bytes_into_f32(
+            ElementType::Bf16,
+            &[0x3C_u8; 64],
+            &[0x3C_u8; 64],
+            2,
+            4,
+            4,
+            4,
+            [16, 4, 1],
+            [16, 4, 1],
+            PrecisionMode::DefaultBf16,
+            Some(SimdIsaLevel::X86Avx512Bf16),
+            &mut routed_out,
+        );
+        assert!(routed_out.iter().all(|&v| v > 0.0));
+        batched_bf16_pair_gemm_bytes_into_f32(
+            ElementType::Bf16,
+            &[],
+            &[],
+            0,
+            4,
+            4,
+            4,
+            [16, 4, 1],
+            [16, 4, 1],
+            SimdIsaLevel::ScalarPortable,
+            &mut [],
+        );
+        batched_bf16_pair_gemm_bytes_into_f32(
+            ElementType::Bf16,
+            &[],
+            &[],
+            1,
+            4,
+            0,
+            4,
+            [0, 0, 1],
+            [0, 4, 1],
+            SimdIsaLevel::ScalarPortable,
+            &mut routed_out,
+        );
+        batched_bf16_pair_gemm_bytes_into_f32(
+            ElementType::Bf16,
+            &[],
+            &[],
+            1,
+            8,
+            4,
+            8,
+            [32, 4, 1],
+            [32, 8, 1],
+            SimdIsaLevel::ScalarPortable,
+            &mut [0.0_f32; 4],
+        );
+
+        let mut pair_tmp = Vec::new();
+        pack_panel_a_bf16_pairs(
+            ElementType::Bf16,
+            &[],
+            0,
+            1,
+            1,
+            0,
+            0,
+            SimdIsaLevel::ScalarPortable,
+            &mut pair_tmp,
+        );
+        pack_panel_b_bf16_pairs(
+            ElementType::Bf16,
+            &[],
+            0,
+            1,
+            1,
+            0,
+            0,
+            SimdIsaLevel::ScalarPortable,
+            &mut pair_tmp,
+        );
+        pack_panel_a_bf16_pairs(
+            ElementType::F8E4M3Fn,
+            &[0x38_u8; 2],
+            0,
+            4,
+            1,
+            2,
+            4,
+            SimdIsaLevel::ScalarPortable,
+            &mut pair_tmp,
+        );
+        pack_panel_b_bf16_pairs(
+            ElementType::F8E4M3Fn,
+            &[0x38_u8; 2],
+            0,
+            4,
+            1,
+            2,
+            4,
+            SimdIsaLevel::ScalarPortable,
+            &mut pair_tmp,
+        );
+
+        let mut f32_panel = Vec::new();
+        for dt in [ElementType::F32, ElementType::Bf16, ElementType::F8E4M3Fn] {
+            for col_stride in [1_usize, 2_usize] {
+                for raw in [&[0x3C_u8; 128][..], &[0x3C_u8; 5][..], &[0x3C_u8; 1][..]] {
+                    pack_panel_a_bytes(dt, raw, 0, 4, col_stride, 3, 3, 4, &mut f32_panel);
+                    pack_panel_b_bytes_with_rounding(
+                        dt,
+                        raw,
+                        0,
+                        4,
+                        col_stride,
+                        3,
+                        3,
+                        4,
+                        false,
+                        &mut f32_panel,
+                    );
+                    pack_panel_b_bytes_with_rounding(
+                        dt,
+                        raw,
+                        0,
+                        4,
+                        col_stride,
+                        3,
+                        3,
+                        4,
+                        true,
+                        &mut f32_panel,
+                    );
+                }
+            }
+        }
+
+        // Parallel `total_work >= effective_gemm_parallel_threshold()` with cached HBM slab RHS (miss + hit)
+        let mut hbm_store = super::super::core_engine::SparseHbmStore::new();
+        let big_b_addr = 0x3000_0000_u64;
+        hbm_store.reserve_huge_slab(big_b_addr, 65_536);
+        hbm_store.write_bytes(big_b_addr, &vec![0x3C_u8; 65_536]);
+        let big_b_hbm = hbm_store
+            .contiguous_slice(big_b_addr, 65_536)
+            .unwrap_or(&[]);
+        let big_a = vec![0x3C_u8; 64 * 128 * 2];
+        let mut big_out = vec![0.0_f32; 64 * 256];
+        for _ in 0..2 {
+            batched_bf16_pair_gemm_bytes_into_f32(
+                ElementType::Bf16,
+                &big_a,
+                big_b_hbm,
+                1,
+                64,
+                128,
+                256,
+                [8192, 128, 1],
+                [32768, 256, 1],
+                SimdIsaLevel::ScalarPortable,
+                &mut big_out,
+            );
+        }
+        assert!(big_out.first().copied().unwrap_or(0.0) > 0.0);
+
+        // Sequential `total_work < effective_gemm_parallel_threshold()` with contiguous `F8E4M3Fn` (`col_stride == 1`)
+        let small_fp8_a = [0x38_u8; 16];
+        let small_fp8_b = [0x38_u8; 16];
+        let mut small_fp8_out = [0.0_f32; 16];
+        batched_bf16_pair_gemm_bytes_into_f32(
+            ElementType::F8E4M3Fn,
+            &small_fp8_a,
+            &small_fp8_b,
+            1,
+            4,
+            4,
+            4,
+            [16, 4, 1],
+            [16, 4, 1],
+            SimdIsaLevel::X86Avx512Fp16Fp8,
+            &mut small_fp8_out,
+        );
+        assert_eq!(small_fp8_out.first().copied(), Some(4.0));
+
+        // Large single-row (`m = 1`, `total_work >= threshold` but `total_rows < 2`) sequential fallback
+        let row1_a = vec![0x3C_u8; 1024 * 2];
+        let row1_b = vec![0x3C_u8; 1024 * 1024 * 2];
+        let mut row1_out = vec![0.0_f32; 1024];
+        batched_bf16_pair_gemm_bytes_into_f32(
+            ElementType::Bf16,
+            &row1_a,
+            &row1_b,
+            1,
+            1,
+            1024,
+            1024,
+            [1024, 1024, 1],
+            [1_048_576, 1024, 1],
+            SimdIsaLevel::ScalarPortable,
+            &mut row1_out,
+        );
+        assert!(row1_out.first().copied().unwrap_or(0.0) > 0.1);
     }
 }

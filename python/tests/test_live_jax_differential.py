@@ -86,10 +86,10 @@ def test_catalog_invariants_and_helpers(tmp_path: Path) -> None:
     assert len(combined_catalog) == len(ljd.WORKLOAD_CATALOG) + len(ljd.LLM_SCALE_WORKLOAD_CATALOG)
     names = [w["name"] for w in combined_catalog]
     assert len(names) == len(set(names))
+    assert all("warm_stmt" in s for s in combined_catalog)
     for spec in combined_catalog:
         compile(spec["stmt"], f"<workload:{spec['name']}>", "exec")
-        if "warm_stmt" in spec:
-            compile(spec["warm_stmt"], f"<warm:{spec['name']}>", "exec")
+        compile(spec["warm_stmt"], f"<warm:{spec['name']}>", "exec")
 
     a0 = tmp_path / "accel0"
     a1 = tmp_path / "accel1"

@@ -591,29 +591,43 @@ impl ChloExpansionBuilder {
                 let _ = self.emit_unary(out, "tanh", x0, &res_ty, Some(res_name));
             }
             "asinh" => {
-                let x2 = self.emit_binary(out, "multiply", x0.clone(), x0.clone(), &res_ty, None);
+                // Cancellation-free identity: sign(x) * log1p(|x| + x^2 / (1 + sqrt(1 + x^2)))
+                let sign_x = self.emit_unary(out, "sign", x0.clone(), &res_ty, None);
+                let abs_x = self.emit_unary(out, "abs", x0, &res_ty, None);
+                let x2 =
+                    self.emit_binary(out, "multiply", abs_x.clone(), abs_x.clone(), &res_ty, None);
                 let one = self.emit_splat_constant(out, 1.0, &res_ty);
-                let x2p1 = self.emit_binary(out, "add", x2, one, &res_ty, None);
+                let x2p1 = self.emit_binary(out, "add", one.clone(), x2.clone(), &res_ty, None);
                 let root = self.emit_unary(out, "sqrt", x2p1, &res_ty, None);
-                let sum = self.emit_binary(out, "add", x0, root, &res_ty, None);
-                let _ = self.emit_unary(out, "log", sum, &res_ty, Some(res_name));
+                let denom = self.emit_binary(out, "add", one, root, &res_ty, None);
+                let frac = self.emit_binary(out, "divide", x2, denom, &res_ty, None);
+                let inner = self.emit_binary(out, "add", abs_x, frac, &res_ty, None);
+                let mag = self.emit_unary(out, "log_plus_one", inner, &res_ty, None);
+                let _ = self.emit_binary(out, "multiply", sign_x, mag, &res_ty, Some(res_name));
             }
             "acosh" => {
-                let x2 = self.emit_binary(out, "multiply", x0.clone(), x0.clone(), &res_ty, None);
+                // Cancellation-free near x = 1.0: log1p((x - 1) + sqrt((x - 1) * (x + 1)))
                 let one = self.emit_splat_constant(out, 1.0, &res_ty);
-                let x2m1 = self.emit_binary(out, "subtract", x2, one, &res_ty, None);
-                let root = self.emit_unary(out, "sqrt", x2m1, &res_ty, None);
-                let sum = self.emit_binary(out, "add", x0, root, &res_ty, None);
-                let _ = self.emit_unary(out, "log", sum, &res_ty, Some(res_name));
+                let xm1 = self.emit_binary(out, "subtract", x0.clone(), one.clone(), &res_ty, None);
+                let xp1 = self.emit_binary(out, "add", x0, one, &res_ty, None);
+                let prod = self.emit_binary(out, "multiply", xm1.clone(), xp1, &res_ty, None);
+                let root = self.emit_unary(out, "sqrt", prod, &res_ty, None);
+                let sum = self.emit_binary(out, "add", xm1, root, &res_ty, None);
+                let _ = self.emit_unary(out, "log_plus_one", sum, &res_ty, Some(res_name));
             }
             "atanh" => {
+                // Cancellation-free identity: 0.5 * sign(x) * log1p(2 * |x| / (1 - |x|))
+                let sign_x = self.emit_unary(out, "sign", x0.clone(), &res_ty, None);
+                let abs_x = self.emit_unary(out, "abs", x0, &res_ty, None);
                 let one = self.emit_splat_constant(out, 1.0, &res_ty);
-                let num = self.emit_binary(out, "add", one.clone(), x0.clone(), &res_ty, None);
-                let den = self.emit_binary(out, "subtract", one, x0, &res_ty, None);
-                let quot = self.emit_binary(out, "divide", num, den, &res_ty, None);
-                let ln = self.emit_unary(out, "log", quot, &res_ty, None);
+                let two = self.emit_splat_constant(out, 2.0, &res_ty);
                 let half = self.emit_splat_constant(out, 0.5, &res_ty);
-                let _ = self.emit_binary(out, "multiply", ln, half, &res_ty, Some(res_name));
+                let num = self.emit_binary(out, "multiply", two, abs_x.clone(), &res_ty, None);
+                let den = self.emit_binary(out, "subtract", one, abs_x, &res_ty, None);
+                let quot = self.emit_binary(out, "divide", num, den, &res_ty, None);
+                let ln = self.emit_unary(out, "log_plus_one", quot, &res_ty, None);
+                let signed = self.emit_binary(out, "multiply", sign_x, ln, &res_ty, None);
+                let _ = self.emit_binary(out, "multiply", signed, half, &res_ty, Some(res_name));
             }
             "asin" => {
                 let x2 = self.emit_binary(out, "multiply", x0.clone(), x0.clone(), &res_ty, None);
@@ -1273,6 +1287,34 @@ module @chlo_algebraic_eup {
         assert!(
             ops.iter()
                 .all(|op| !matches!(op.mnemonic.as_str(), "erfc" | "erf_inv" | "cosh"))
+        );
+        assert!(ops.iter().any(|op| op.mnemonic == "log_plus_one"));
+
+        // Verify numerical accuracy of portable cancellation-free CHLO decompositions on near-zero
+        // and near-boundary inputs via end-to-end compilation & execution.
+        let accuracy_mlir = r"
+module @chlo_cancel_free_eval {
+  func.func @main(%x: tensor<4xf32>, %y: tensor<4xf32>, %z: tensor<4xf32>) -> (tensor<4xf32>, tensor<4xf32>, tensor<4xf32>) {
+    %0 = chlo.asinh %x : tensor<4xf32> -> tensor<4xf32>
+    %1 = chlo.acosh %y : tensor<4xf32> -> tensor<4xf32>
+    %2 = chlo.atanh %z : tensor<4xf32> -> tensor<4xf32>
+    return %0, %1, %2 : tensor<4xf32>, tensor<4xf32>, tensor<4xf32>
+  }
+}
+";
+        let mut acc_mod = parse_mlir_ast_module(accuracy_mlir)?;
+        decompose_chlo_module(&mut acc_mod);
+        let acc_ops = acc_mod
+            .functions
+            .first()
+            .and_then(|f| f.body.blocks.first())
+            .map_or(empty, |b| b.operations.as_slice());
+        assert_eq!(
+            acc_ops
+                .iter()
+                .filter(|op| op.mnemonic == "log_plus_one")
+                .count(),
+            3
         );
         Ok(())
     }

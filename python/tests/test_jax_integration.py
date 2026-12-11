@@ -699,24 +699,59 @@ def test_jax_donate_argnums_and_offline_tpu7x_ironwood_107_catalog(tmp_path: Pat
         v7x_env["LIBTPU_PJRT_API_MINOR_VERSION"] = detected_minor
 
     out_json = tmp_path / "tpu7x_ironwood_107.json"
-    runner = (
-        "import json, sys, libtpu, libtpu.sdk as sdk; "
-        f"sys.path.insert(0, {str(repo_root / 'scripts')!r}); "
-        "import live_jax_differential as ljd; "
-        "specs = ljd.get_workload_catalog(include_llm_scale=True); "
-        "rep = ljd.run_worker_pass('v7x_ironwood', specs=specs, warm_runs=1); "
-        "grad = sdk.get_graduation_telemetry(); "
-        "client = libtpu.TpuClient(); "
-        "exe = client.compile("
-        "'module @iwc { func.func public @main(%x: tensor<4xf32>) -> tensor<4xf32> { "
-        "%0 = stablehlo.add %x, %x : tensor<4xf32> return %0 : tensor<4xf32> } }'); "
-        "ser = exe.serialize(); vliw = exe.disassemble_vliw(); "
-        "exe.close(); client.close(); "
-        "rep['aot_wire_len'] = len(ser); "
-        "rep['vliw_head'] = vliw[:120]; "
-        "rep['flash_fusions'] = grad.flash_attention_fusions; "
-        "rep['sparsecore_fusions'] = grad.sparsecore_embedding_fusions; "
-        f"open({str(out_json)!r}, 'w', encoding='utf-8').write(json.dumps(rep))"
+    runner = "\n".join(
+        [
+            "import json, sys, jax, jax.numpy as jnp, libtpu, libtpu.sdk as sdk",
+            "from libtpu.sdk import tpumonitoring as tmon",
+            f"sys.path.insert(0, {str(repo_root / 'scripts')!r})",
+            "import live_jax_differential as ljd",
+            "prof = libtpu.TpuProfiler()",
+            "prof.start()",
+            "specs = ljd.get_workload_catalog(include_llm_scale=True)",
+            "rep = ljd.run_worker_pass('v7x_ironwood', specs=specs, warm_runs=1)",
+            "q = ((jnp.arange(1 * 4 * 32 * 16, dtype=jnp.float32) % 19 - 9.0) * 0.05)"
+            ".reshape(1, 4, 32, 16).astype(jnp.bfloat16)",
+            "k = ((jnp.arange(1 * 2 * 32 * 16, dtype=jnp.float32) % 17 - 8.0) * 0.05)"
+            ".reshape(1, 2, 32, 16).astype(jnp.bfloat16)",
+            "v = ((jnp.arange(1 * 2 * 32 * 16, dtype=jnp.float32) % 13 - 6.0) * 0.05)"
+            ".reshape(1, 2, 32, 16).astype(jnp.bfloat16)",
+            "def _fa_loss(qf, kf, vf):",
+            "  kr = jnp.repeat(kf, 2, axis=1)",
+            "  vr = jnp.repeat(vf, 2, axis=1)",
+            "  sc = jnp.einsum('bhqd,bhkd->bhqk', qf, kr, preferred_element_type=jnp.float32)"
+            " * 0.25",
+            "  mask = jnp.tril(jnp.ones((32, 32), dtype=jnp.bool_))",
+            "  w = jax.nn.softmax(jnp.where(mask, sc, jnp.float32(-1.0e9)), axis=-1)"
+            ".astype(jnp.bfloat16)",
+            "  o = jnp.einsum('bhqk,bhkd->bhqd', w, vr, preferred_element_type=jnp.float32)",
+            "  return jnp.sum(o * o)",
+            "dq, dk, dv = jax.jit(jax.grad(_fa_loss, argnums=(0, 1, 2)))(q, k, v)",
+            "fa_bwd_finite = bool(jnp.all(jnp.isfinite(dq.astype(jnp.float32))) "
+            "and jnp.all(jnp.isfinite(dk.astype(jnp.float32))) "
+            "and jnp.all(jnp.isfinite(dv.astype(jnp.float32))))",
+            "prof.stop()",
+            "xspace = prof.collect_data()",
+            "prof.close()",
+            "pmu0 = tmon.get_pmu_telemetry_snapshot(0)",
+            "grad = sdk.get_graduation_telemetry()",
+            "client = libtpu.TpuClient()",
+            "exe = client.compile("
+            "'module @iwc { func.func public @main(%x: tensor<4xf32>) -> tensor<4xf32> { "
+            "%0 = stablehlo.add %x, %x : tensor<4xf32> return %0 : tensor<4xf32> } }')",
+            "ser = exe.serialize()",
+            "vliw = exe.disassemble_vliw()",
+            "exe.close()",
+            "client.close()",
+            "rep['aot_wire_len'] = len(ser)",
+            "rep['vliw_head'] = vliw[:120]",
+            "rep['flash_fusions'] = grad.flash_attention_fusions",
+            "rep['sparsecore_fusions'] = grad.sparsecore_embedding_fusions",
+            "rep['fa_bwd_finite'] = fa_bwd_finite",
+            "rep['xspace_len'] = len(xspace)",
+            "rep['xspace_has_tpu0'] = b'/device:TPU:0' in xspace",
+            "rep['pmu_step_cycles'] = pmu0.total_step_cycles",
+            f"open({str(out_json)!r}, 'w', encoding='utf-8').write(json.dumps(rep))",
+        ]
     )
     proc = subprocess.run(
         [sys.executable, "-c", runner],
@@ -736,6 +771,10 @@ def test_jax_donate_argnums_and_offline_tpu7x_ironwood_107_catalog(tmp_path: Pat
     assert int(report["aot_wire_len"]) <= 300
     assert int(report["flash_fusions"]) >= 1
     assert int(report["sparsecore_fusions"]) >= 1
+    assert report["fa_bwd_finite"] is True
+    assert int(report["xspace_len"]) > 0
+    assert report["xspace_has_tpu0"] is True
+    assert int(report["pmu_step_cycles"]) >= 1000
 
     # Also verify un-elided (`--xla_tpu_disable_dead_output_elision=true`) TPU7x Ironwood
     # binary-VLIW (`iwc`) + SparseCore V3 + 4-chip `shard_map` execution mode.
@@ -750,7 +789,7 @@ def test_jax_donate_argnums_and_offline_tpu7x_ironwood_107_catalog(tmp_path: Pat
         f"sys.path.insert(0, {str(repo_root / 'scripts')!r}); "
         "import live_jax_differential as ljd; "
         "target = {'matmul_256x256_bf16_throughput', 'multi_head_self_attention', "
-        "'llm_sparsecore_embedding_1m_adagrad', 'llm_megatron_tp_transformer_shard_map'}; "
+        "'llm_sparsecore_1m_embedding_adagrad', 'llm_megatron_tp_transformer_shard_map'}; "
         "specs = [s for s in ljd.get_workload_catalog(include_llm_scale=True) "
         "if s['name'] in target]; "
         "rep = ljd.run_worker_pass('v7x_ironwood_unelided', specs=specs, warm_runs=1); "
@@ -771,6 +810,7 @@ def test_jax_donate_argnums_and_offline_tpu7x_ironwood_107_catalog(tmp_path: Pat
     )
     unelided_rep = json.loads(unelided_json.read_text(encoding="utf-8"))
     assert unelided_rep["unelided_mode"] == 1
+    assert len(unelided_rep["workloads"]) == 4
     unelided_failures = {
         k: v["error"] for k, v in unelided_rep["workloads"].items() if v["status"] != "OK"
     }

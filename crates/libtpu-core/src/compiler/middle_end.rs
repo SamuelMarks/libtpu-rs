@@ -13,9 +13,11 @@
 //!   [`GlobalDecreasingSizeBestFitHeapSimulator`], and [`MiddleEndCostModelEvaluator`].
 
 pub mod dag_fusion;
+pub mod flash_attention_bwd_fusion;
 pub mod flash_attention_fusion;
 pub mod layout_and_fusion;
 pub mod legalize_and_simplify;
+pub mod megatron_tp_bwd_fusion;
 pub mod megatron_tp_fusion;
 pub mod memory_space_assignment;
 pub mod prng_fusion;
@@ -26,6 +28,12 @@ pub use self::dag_fusion::{
     encode_fused_cmp_dir, eval_fused_cmp_f32, fuse_elementwise_dags_in_bundles,
     fuse_fp8_converts_and_sliced_diagonal_dots, pushdown_rank2_dot_prefix_slices,
     simplify_algebraic_basis_and_linalg_bundles,
+};
+pub use self::flash_attention_bwd_fusion::{
+    FLASH_ATTN_BWD_FUSED_ATTR_KEY, FLASH_ATTN_SAVED_LSE_SLOT_ATTR_KEY,
+    FlashAttentionBackwardFusionPass, FlashAttentionBackwardGradients,
+    FlashAttentionBackwardReport, FlashAttentionGradConfig, eval_flash_attention_backward_f32,
+    eval_flash_attention_forward_with_lse_f32,
 };
 pub use self::flash_attention_fusion::{
     FLASH_ATTN_BLOCK_KV, FLASH_ATTN_BLOCK_Q, FlashAttentionFusionReport,
@@ -46,6 +54,13 @@ pub use self::legalize_and_simplify::{
     LatencyHidingScheduleReport, LatencyHidingSchedulerPass, ReshapeMoverPass,
     SlicedDiagonalDotPass, SlicedDiagonalDotReport, TransposeFoldingPass, TupleSimplifierPass,
     WhileLoopInvariantCodeMotionPass,
+};
+pub use self::megatron_tp_bwd_fusion::{
+    FUSED_OPTIMIZER_STEP_ATTR_KEY, FusedOptimizerHyperparams, FusedOptimizerStepPass,
+    FusedOptimizerStepReport, MEGATRON_FUSED_RMSNORM_BWD_ATTR_KEY,
+    MEGATRON_FUSED_SWIGLU_BWD_ATTR_KEY, MegatronTpBackwardFusionPass, MegatronTpBackwardReport,
+    RmsNormBackwardGradients, SwiGluBackwardGradients, apply_fused_optimizer_step_in_place,
+    eval_fused_rmsnorm_backward_residual_f32, eval_fused_swiglu_backward_f32,
 };
 pub use self::megatron_tp_fusion::{
     MEGATRON_COMPUTE_COLLECTIVE_OVERLAP_ATTR_KEY, MEGATRON_FUSED_RMSNORM_ATTR_KEY,
@@ -114,6 +129,12 @@ pub struct XlaTpuMiddleEndArtifacts {
     pub cost_report: MiddleEndCostReport,
     /// Megatron tensor-parallel `RMSNorm`, `SwiGLU`, and row-parallel `AllReduce` overlap report.
     pub megatron_tp_report: MegatronTpFusionReport,
+    /// On-chip `LSE` `FlashAttentionBackwardFusionPass` report.
+    pub flash_attn_bwd_report: FlashAttentionBackwardReport,
+    /// Megatron tensor-parallel `SwiGluGrad` + `RMSNormGrad` backward fusion report.
+    pub megatron_tp_bwd_report: MegatronTpBackwardReport,
+    /// Single-pass donated optimizer step fusion report.
+    pub fused_optimizer_report: FusedOptimizerStepReport,
 }
 
 /// End-to-end XLA-TPU Middle-End optimization pipeline orchestrating Phases 5.1, 5.2, and 5.3.
@@ -200,6 +221,10 @@ impl XlaTpuMiddleEndPipeline {
         } else {
             MegatronTpFusionReport::default()
         };
+        let flash_attn_bwd_report = FlashAttentionBackwardFusionPass.run_on_hlo_module(module)?;
+        let megatron_tp_bwd_report = MegatronTpBackwardFusionPass.run_on_hlo_module(module)?;
+        let fused_optimizer_report = FusedOptimizerStepPass
+            .run_on_hlo_module(module, crate::types::FusedOptimizerKind::AdamW)?;
         let async_collective_report = AsyncCollectiveFusionPass::default().run(module);
         let latency_schedule_report = LatencyHidingSchedulerPass.run(module);
 
@@ -239,6 +264,9 @@ impl XlaTpuMiddleEndPipeline {
             heap_simulation,
             cost_report,
             megatron_tp_report,
+            flash_attn_bwd_report,
+            megatron_tp_bwd_report,
+            fused_optimizer_report,
         })
     }
 }

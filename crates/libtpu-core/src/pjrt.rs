@@ -391,12 +391,213 @@ const INLINE_SMALL_TENSOR_STACK_BYTES: usize = 256;
 /// Reference-counted inline payload buffer cached on [`PjrtCoreBuffer`].
 type InlineSmallBytesArc = Arc<smallvec::SmallVec<[u8; INLINE_SMALL_TENSOR_STACK_BYTES]>>;
 
-/// Maximum unpadded tensor byte size (`65_536` B / `64 KiB`) cached inside [`PjrtCoreBuffer`].
+/// Maximum unpadded tensor byte size (`65_536` B / `64 KiB`) cached inline inside [`PjrtCoreBuffer`].
 ///
 /// Uses `Arc<SmallVec<[u8; 256]>>` (spilling `257..=65_536` B cleanly onto heap and sharing across
 /// `CopyToDevice` and `Bitcast` in `O(1)`) so scalar, 1D, `[32, 32]`, and `[64, 512]` `BF16`
 /// tensors incur zero HAL MMIO doorbell locks on readbacks and SPMD parameter replication.
 pub const MAX_INLINE_SMALL_TENSOR_BYTES: usize = 65_536;
+
+/// Maximum unpadded tensor byte size (`16_777_216` B / `16 MiB`) backed by recycled
+/// [`AlignedTensorSlab`] buffers inside [`AlignedTensorSlabPool`].
+pub const MAX_POOLED_FAST_PATH_SLAB_BYTES: usize = 16 * 1024 * 1024;
+
+/// Number of power-of-two size-class buckets (`128 KiB` ..= `16 MiB`, `8` classes) inside
+/// [`AlignedTensorSlabPool`].
+const ALIGNED_SLAB_POOL_BUCKETS: usize = 8;
+
+/// Maximum retained recycled slabs per size-class bucket inside [`AlignedTensorSlabPool`].
+const MAX_RETAINED_ALIGNED_SLABS_PER_BUCKET: usize = 8;
+
+/// Cache-line-aligned (`64`-byte) reusable host tensor readout slab covering `64 KiB..=16 MiB`
+/// outputs without `SparseHbmStore` page-table splits or `mmap`/`calloc` churn.
+#[repr(C, align(64))]
+#[derive(Debug, Clone)]
+pub struct AlignedTensorSlab {
+    /// Backing contiguous byte buffer whose capacity matches one power-of-two size class.
+    bytes: Vec<u8>,
+}
+
+impl AlignedTensorSlab {
+    /// Creates an [`AlignedTensorSlab`] initialized from `src` with `capacity >= bucket_cap`.
+    ///
+    /// # Arguments
+    ///
+    /// * `bucket_cap` - Power-of-two bucket capacity (`>= src.len()`).
+    /// * `src` - Payload bytes to store in the slab (`0..unpadded_len`).
+    /// * `unpadded_len` - Logical unpadded byte size of the tensor (`>= src.len()`).
+    #[must_use]
+    pub fn from_slice_with_capacity(bucket_cap: usize, src: &[u8], unpadded_len: usize) -> Self {
+        let cap = bucket_cap.max(unpadded_len);
+        let mut bytes = Vec::with_capacity(cap);
+        let copy_len = unpadded_len.min(src.len());
+        bytes.extend_from_slice(src.get(..copy_len).unwrap_or(&[]));
+        if bytes.len() < unpadded_len {
+            bytes.resize(unpadded_len, 0_u8);
+        }
+        Self { bytes }
+    }
+
+    /// Overwrites this slab's logical contents with `src` padded to `unpadded_len`.
+    ///
+    /// # Arguments
+    ///
+    /// * `src` - Source tensor bytes.
+    /// * `unpadded_len` - Logical unpadded byte size of the tensor.
+    pub fn populate_from_slice(&mut self, src: &[u8], unpadded_len: usize) {
+        self.bytes.clear();
+        let copy_len = unpadded_len.min(src.len());
+        self.bytes
+            .extend_from_slice(src.get(..copy_len).unwrap_or(&[]));
+        if self.bytes.len() < unpadded_len {
+            self.bytes.resize(unpadded_len, 0_u8);
+        }
+    }
+
+    /// Returns the logical unpadded byte slice stored in this slab.
+    #[must_use]
+    pub fn as_slice(&self) -> &[u8] {
+        &self.bytes
+    }
+
+    /// Returns the logical byte length of this slab.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.bytes.len()
+    }
+
+    /// Returns `true` if the logical byte length of this slab is zero.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.bytes.is_empty()
+    }
+
+    /// Returns the underlying allocated byte capacity of this slab.
+    #[must_use]
+    pub fn capacity(&self) -> usize {
+        self.bytes.capacity()
+    }
+}
+
+/// Bounded power-of-two size-classed recycler for [`AlignedTensorSlab`] readout buffers
+/// covering `(64 KiB ..= 16 MiB]`.
+#[derive(Debug)]
+pub struct AlignedTensorSlabPool {
+    /// Per-bucket stacks of recycled [`AlignedTensorSlab`] buffers (`128 KiB` ..= `16 MiB`).
+    buckets: [Mutex<Vec<AlignedTensorSlab>>; ALIGNED_SLAB_POOL_BUCKETS],
+    /// Monotonic count of slabs reused from a warm bucket without heap allocation.
+    reuse_hits: AtomicU64,
+    /// Monotonic count of fresh slabs allocated on cold bucket misses.
+    cold_allocs: AtomicU64,
+}
+
+impl Default for AlignedTensorSlabPool {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl AlignedTensorSlabPool {
+    /// Creates an empty [`AlignedTensorSlabPool`].
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            buckets: [
+                Mutex::new(Vec::new()),
+                Mutex::new(Vec::new()),
+                Mutex::new(Vec::new()),
+                Mutex::new(Vec::new()),
+                Mutex::new(Vec::new()),
+                Mutex::new(Vec::new()),
+                Mutex::new(Vec::new()),
+                Mutex::new(Vec::new()),
+            ],
+            reuse_hits: AtomicU64::new(0),
+            cold_allocs: AtomicU64::new(0),
+        }
+    }
+
+    /// Maps `byte_len` in `(64 KiB ..= 16 MiB]` to `(bucket_index, bucket_capacity_bytes)`.
+    ///
+    /// # Arguments
+    ///
+    /// * `byte_len` - Requested unpadded tensor byte size.
+    #[must_use]
+    pub const fn bucket_for_size(byte_len: usize) -> Option<(usize, usize)> {
+        if byte_len <= MAX_INLINE_SMALL_TENSOR_BYTES || byte_len > MAX_POOLED_FAST_PATH_SLAB_BYTES {
+            return None;
+        }
+        let min_bucket = MAX_INLINE_SMALL_TENSOR_BYTES * 2;
+        let ratio = byte_len.div_ceil(min_bucket).next_power_of_two();
+        let idx = ratio.trailing_zeros() as usize;
+        Some((idx, min_bucket << idx))
+    }
+
+    /// Checks out a recycled [`AlignedTensorSlab`] populated with `src` (or allocates one on cold miss).
+    ///
+    /// # Arguments
+    ///
+    /// * `src` - Host tensor payload bytes.
+    /// * `unpadded_len` - Logical unpadded byte length (`64 KiB < unpadded_len <= 16 MiB`).
+    #[must_use]
+    pub fn checkout_populated(&self, src: &[u8], unpadded_len: usize) -> Option<AlignedTensorSlab> {
+        let (bucket_idx, bucket_cap) = Self::bucket_for_size(unpadded_len)?;
+        let reused = self
+            .buckets
+            .get(bucket_idx)
+            .and_then(|mtx| mtx.lock().pop());
+        Some(reused.map_or_else(
+            || {
+                self.cold_allocs.fetch_add(1, Ordering::Relaxed);
+                AlignedTensorSlab::from_slice_with_capacity(bucket_cap, src, unpadded_len)
+            },
+            |mut slab| {
+                self.reuse_hits.fetch_add(1, Ordering::Relaxed);
+                slab.populate_from_slice(src, unpadded_len);
+                slab
+            },
+        ))
+    }
+
+    /// Returns a uniquely-owned [`AlignedTensorSlab`] to its matching power-of-two bucket.
+    ///
+    /// # Arguments
+    ///
+    /// * `slab` - Released [`AlignedTensorSlab`] to recycle.
+    pub fn recycle_slab(&self, mut slab: AlignedTensorSlab) {
+        let cap = slab.capacity();
+        if let Some((bucket_idx, _)) = Self::bucket_for_size(cap) {
+            for mtx in self.buckets.iter().skip(bucket_idx).take(1) {
+                slab.bytes.clear();
+                let mut guard = mtx.lock();
+                if guard.len() < MAX_RETAINED_ALIGNED_SLABS_PER_BUCKET {
+                    guard.push(AlignedTensorSlab {
+                        bytes: std::mem::take(&mut slab.bytes),
+                    });
+                }
+            }
+        }
+    }
+
+    /// Returns `(reuse_hits, cold_allocs)` counters for slab pool reuse verification.
+    #[must_use]
+    pub fn stats(&self) -> (u64, u64) {
+        (
+            self.reuse_hits.load(Ordering::Relaxed),
+            self.cold_allocs.load(Ordering::Relaxed),
+        )
+    }
+}
+
+/// Returns the process-wide [`AlignedTensorSlabPool`] singleton.
+#[must_use]
+pub fn global_aligned_tensor_slab_pool() -> &'static AlignedTensorSlabPool {
+    static POOL: std::sync::OnceLock<AlignedTensorSlabPool> = std::sync::OnceLock::new();
+    POOL.get_or_init(AlignedTensorSlabPool::new)
+}
+
+/// Stack-inline (`<= 16` outputs) output buffer list avoiding heap allocation on multi-output tuples.
+pub type PjrtCoreOutputVec = smallvec::SmallVec<[PjrtCoreBuffer; 16]>;
 
 /// Core representation of a `PJRT_Buffer` on-device tensor allocation.
 #[derive(Debug)]
@@ -418,6 +619,8 @@ pub struct PjrtCoreBuffer {
     pub hal: Arc<dyn TpuHal>,
     /// Optional `(hbm_write_epoch, inline_bytes)` `<= 64 KiB` cache avoiding HAL locks on small readbacks.
     inline_small_bytes: Mutex<Option<(u64, InlineSmallBytesArc)>>,
+    /// Optional `(hbm_write_epoch, Arc<AlignedTensorSlab>)` `(64 KiB..=16 MiB]` pooled slab cache.
+    pooled_fast_slab: Mutex<Option<(u64, Arc<AlignedTensorSlab>)>>,
     /// Optional error status recorded on this buffer (`PJRT_Client_CreateErrorBuffer`).
     ready_error: Mutex<Option<LibTpuError>>,
     /// Atomic deletion flag (`PJRT_Buffer_Delete` / `PJRT_Buffer_IsDeleted`).
@@ -459,6 +662,7 @@ impl PjrtCoreBuffer {
             address,
             hal,
             inline_small_bytes: Mutex::new(None),
+            pooled_fast_slab: Mutex::new(None),
             ready_error: Mutex::new(None),
             deleted: AtomicBool::new(false),
             fulfilled: AtomicBool::new(false),
@@ -468,36 +672,67 @@ impl PjrtCoreBuffer {
         }
     }
 
-    /// Populates the inline `SmallVec` cache when `shape.unpadded_byte_size() <= MAX_INLINE_SMALL_TENSOR_BYTES`.
+    /// Populates the inline `SmallVec` cache (`<= 64 KiB`) or recycled [`AlignedTensorSlab`] cache
+    /// (`64 KiB < unpadded <= 16 MiB`).
     ///
     /// # Arguments
     ///
     /// * `host_data` - Host payload bytes written to this buffer.
     pub fn cache_inline_small_bytes(&self, host_data: &[u8]) {
         let unpadded = self.shape.unpadded_byte_size().0;
+        let epoch = crate::runtime_state::current_hal_hbm_write_epoch();
         if unpadded <= MAX_INLINE_SMALL_TENSOR_BYTES {
             let mut inline = smallvec::SmallVec::<[u8; INLINE_SMALL_TENSOR_STACK_BYTES]>::from_elem(
                 0_u8, unpadded,
             );
-            let copy_len = unpadded.min(host_data.len());
-            for (d, &s) in inline.iter_mut().take(copy_len).zip(host_data) {
-                *d = s;
+            for (dst_b, &src_b) in inline.iter_mut().zip(host_data.iter()) {
+                *dst_b = src_b;
             }
-            let epoch = crate::runtime_state::current_hal_hbm_write_epoch();
             *self.inline_small_bytes.lock() = Some((epoch, Arc::new(inline)));
+            self.recycle_pooled_fast_slab_locked();
+        } else if let Some(slab) =
+            global_aligned_tensor_slab_pool().checkout_populated(host_data, unpadded)
+        {
+            *self.inline_small_bytes.lock() = None;
+            let prev = self
+                .pooled_fast_slab
+                .lock()
+                .replace((epoch, Arc::new(slab)));
+            if let Some((_, old_arc)) = prev
+                && let Ok(owned) = Arc::try_unwrap(old_arc)
+            {
+                global_aligned_tensor_slab_pool().recycle_slab(owned);
+            }
         }
     }
 
-    /// Clears any cached inline payload and advances `content_lineage_id` when backing HBM is mutated.
+    /// Releases and recycles any uniquely-owned [`AlignedTensorSlab`] attached to this buffer.
+    fn recycle_pooled_fast_slab_locked(&self) {
+        let prev = self.pooled_fast_slab.lock().take();
+        if let Some((_, arc_slab)) = prev
+            && let Ok(owned) = Arc::try_unwrap(arc_slab)
+        {
+            global_aligned_tensor_slab_pool().recycle_slab(owned);
+        }
+    }
+
+    /// Clears any cached inline or pooled slab payload and advances `content_lineage_id` when backing HBM is mutated.
     pub fn clear_inline_small_bytes(&self) {
         *self.inline_small_bytes.lock() = None;
+        self.recycle_pooled_fast_slab_locked();
         self.content_lineage_id.store(next_id(), Ordering::Release);
     }
 
-    /// Returns `true` if this buffer currently holds an inline `SmallVec<[u8; 64]>` small-tensor cache.
+    /// Returns `true` if this buffer currently holds an inline `SmallVec` (`<= 64 KiB`) small-tensor cache.
     #[must_use]
     pub fn has_inline_small_bytes(&self) -> bool {
         self.inline_small_bytes.lock().is_some()
+    }
+
+    /// Returns `true` if this buffer currently holds a pooled [`AlignedTensorSlab`] (`64 KiB..=16 MiB`) cache.
+    #[must_use]
+    pub fn has_pooled_fast_slab(&self) -> bool {
+        self.pooled_fast_slab.lock().is_some()
     }
 
     /// Records a readiness error on this buffer (`PJRT_Client_CreateErrorBuffer`).
@@ -598,10 +833,23 @@ impl PjrtCoreBuffer {
                 && ep == cur_epoch
             {
                 let avail = copy_len.min(inline.len());
-                for (d, &s) in dst.iter_mut().take(avail).zip(inline.iter()) {
-                    *d = s;
+                for (dst_b, &src_b) in dst.iter_mut().zip(inline.iter()).take(avail) {
+                    *dst_b = src_b;
                 }
                 drop(guard);
+                return Ok(avail);
+            }
+        }
+        {
+            let slab_guard = self.pooled_fast_slab.lock();
+            if let Some((ep, ref slab)) = *slab_guard
+                && ep == cur_epoch
+            {
+                let avail = copy_len.min(slab.len());
+                for (dst_b, &src_b) in dst.iter_mut().zip(slab.as_slice().iter()).take(avail) {
+                    *dst_b = src_b;
+                }
+                drop(slab_guard);
                 return Ok(avail);
             }
         }
@@ -637,6 +885,16 @@ impl PjrtCoreBuffer {
                 return Ok(out);
             }
         }
+        {
+            let slab_guard = self.pooled_fast_slab.lock();
+            if let Some((ep, ref slab)) = *slab_guard
+                && ep == cur_epoch
+            {
+                let out = slab.as_slice().to_vec();
+                drop(slab_guard);
+                return Ok(out);
+            }
+        }
         let mut out = vec![0_u8; sz];
         self.hal
             .read_device_memory(self.device_id, self.address, &mut out)?;
@@ -664,6 +922,7 @@ impl PjrtCoreBuffer {
                 buffer_id: self.id.0,
             });
         }
+        let pre_copy_epoch = crate::runtime_state::current_hal_hbm_write_epoch();
         let on_dev_size = self.shape.on_device_byte_size();
         let new_addr =
             self.hal
@@ -676,6 +935,7 @@ impl PjrtCoreBuffer {
             new_addr,
             unpadded,
         )?;
+        let post_copy_epoch = crate::runtime_state::current_hal_hbm_write_epoch();
         let copied = Self::new(
             dst_device,
             dst_memory,
@@ -687,8 +947,30 @@ impl PjrtCoreBuffer {
             self.content_lineage_id.load(Ordering::Acquire),
             Ordering::Release,
         );
-        let src_inline = self.inline_small_bytes.lock().clone();
-        *copied.inline_small_bytes.lock() = src_inline;
+        let refreshed_inline = {
+            let mut guard = self.inline_small_bytes.lock();
+            if let Some((ref mut ep, ref arc_b)) = *guard
+                && *ep == pre_copy_epoch
+            {
+                *ep = post_copy_epoch;
+                Some((post_copy_epoch, Arc::clone(arc_b)))
+            } else {
+                guard.clone()
+            }
+        };
+        *copied.inline_small_bytes.lock() = refreshed_inline;
+        let refreshed_slab = {
+            let mut guard = self.pooled_fast_slab.lock();
+            if let Some((ref mut ep, ref arc_s)) = *guard
+                && *ep == pre_copy_epoch
+            {
+                *ep = post_copy_epoch;
+                Some((post_copy_epoch, Arc::clone(arc_s)))
+            } else {
+                guard.clone()
+            }
+        };
+        *copied.pooled_fast_slab.lock() = refreshed_slab;
         Ok(copied)
     }
 
@@ -713,6 +995,7 @@ impl PjrtCoreBuffer {
         if on_dev_size.0 >= 4096 && on_dev_size == self.shape.on_device_byte_size() {
             self.storage_refcount.fetch_add(1, Ordering::Relaxed);
             let cached_inline = self.inline_small_bytes.lock().clone();
+            let cached_slab = self.pooled_fast_slab.lock().clone();
             let lineage = self.content_lineage_id.load(Ordering::Acquire);
             return Ok(Self {
                 id: BufferId(next_id()),
@@ -723,6 +1006,7 @@ impl PjrtCoreBuffer {
                 address: self.address,
                 hal: Arc::clone(&self.hal),
                 inline_small_bytes: Mutex::new(cached_inline),
+                pooled_fast_slab: Mutex::new(cached_slab),
                 ready_error: Mutex::new(None),
                 deleted: AtomicBool::new(false),
                 fulfilled: AtomicBool::new(false),
@@ -877,7 +1161,14 @@ impl PjrtCoreBuffer {
             )));
         }
         crate::runtime_state::global_shared_runtime_state().record_buffer_donation_hit();
+        self.clear_inline_small_bytes();
         Ok(self.address)
+    }
+}
+
+impl Drop for PjrtCoreBuffer {
+    fn drop(&mut self) {
+        self.recycle_pooled_fast_slab_locked();
     }
 }
 
@@ -1432,6 +1723,33 @@ impl PjrtCoreLoadedExecutable {
         inputs: &[&PjrtCoreBuffer],
         non_donatable_input_indices: &[usize],
     ) -> LibTpuResult<Vec<PjrtCoreBuffer>> {
+        self.execute_on_device_fast_slots(device_id, memory_id, inputs, non_donatable_input_indices)
+            .map(smallvec::SmallVec::into_vec)
+    }
+
+    /// Executes the loaded program on `device_id` returning stack-marshaled [`PjrtCoreOutputVec`]
+    /// (`SmallVec<[PjrtCoreBuffer; 16]>`) for single- and multi-output tuple returns (`num_outputs <= 16`)
+    /// without allocating an intermediate heap `Vec<PjrtCoreBuffer>`, while populating recycled
+    /// [`AlignedTensorSlab`] caches (`<= 16 MiB`) on every output buffer.
+    ///
+    /// # Arguments
+    ///
+    /// * `device_id` - Target device ID.
+    /// * `memory_id` - Default output memory space ID.
+    /// * `inputs` - Input [`PjrtCoreBuffer`] references.
+    /// * `non_donatable_input_indices` - Parameter indices excluded from buffer donation for this launch.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LibTpuError`] if the executable or any non-donated input buffer is deleted,
+    /// [`LibTpuError::BufferDonationAliasConflict`] on donation conflicts, or if execution fails.
+    pub fn execute_on_device_fast_slots(
+        &self,
+        device_id: DeviceId,
+        memory_id: MemorySpaceId,
+        inputs: &[&PjrtCoreBuffer],
+        non_donatable_input_indices: &[usize],
+    ) -> LibTpuResult<PjrtCoreOutputVec> {
         if self.is_deleted() {
             return Err(LibTpuError::ExecutableDeleted {
                 executable_id: self.executable.id.0,
@@ -1439,7 +1757,7 @@ impl PjrtCoreLoadedExecutable {
         }
         let out_to_donor =
             self.resolve_device_donation_plan(device_id, inputs, non_donatable_input_indices)?;
-        let mut in_addrs: smallvec::SmallVec<[DeviceAddress; 8]> =
+        let mut in_addrs: smallvec::SmallVec<[DeviceAddress; 16]> =
             smallvec::SmallVec::with_capacity(inputs.len());
         for &buf in inputs {
             if buf.is_deleted() {
@@ -1451,7 +1769,7 @@ impl PjrtCoreLoadedExecutable {
         }
 
         let prog = &self.executable.program;
-        let mut out_addrs: smallvec::SmallVec<[DeviceAddress; 8]> =
+        let mut out_addrs: smallvec::SmallVec<[DeviceAddress; 16]> =
             smallvec::SmallVec::with_capacity(prog.output_shapes.len());
         for (out_idx, out_shape) in prog.output_shapes.iter().enumerate() {
             let addr = if let Some((_, donor_buf)) = out_to_donor.get(out_idx).copied().flatten() {
@@ -1464,10 +1782,16 @@ impl PjrtCoreLoadedExecutable {
             out_addrs.push(addr);
         }
 
-        self.hal
-            .execute_program(device_id, prog, &in_addrs, &out_addrs)?;
+        let cached_outputs = self.hal.execute_program_with_cached_outputs(
+            device_id,
+            prog,
+            &in_addrs,
+            &out_addrs,
+            MAX_POOLED_FAST_PATH_SLAB_BYTES,
+        )?;
 
-        let mut out_buffers = Vec::with_capacity(prog.output_shapes.len());
+        let mut out_buffers: PjrtCoreOutputVec =
+            smallvec::SmallVec::with_capacity(prog.output_shapes.len());
         for (out_idx, (out_shape, &addr)) in
             prog.output_shapes.iter().zip(out_addrs.iter()).enumerate()
         {
@@ -1476,13 +1800,20 @@ impl PjrtCoreLoadedExecutable {
                     donor_buf.claim_donated_storage_in_place(&prog.name, donor_p_idx, out_idx);
                 let _ = claimed?;
             }
-            out_buffers.push(PjrtCoreBuffer::new(
+            let out_buf = PjrtCoreBuffer::new(
                 device_id,
                 memory_id,
                 out_shape.clone(),
                 addr,
                 Arc::clone(&self.hal),
-            ));
+            );
+            if let Some(Some(host_bytes)) = cached_outputs
+                .as_ref()
+                .and_then(|list| list.get(out_idx).map(Option::as_deref))
+            {
+                out_buf.cache_inline_small_bytes(host_bytes);
+            }
+            out_buffers.push(out_buf);
         }
         Ok(out_buffers)
     }
@@ -5536,6 +5867,198 @@ mod tests {
                 )
                 .is_err()
         );
+        Ok(())
+    }
+
+    /// Verifies [`AlignedTensorSlab`], [`AlignedTensorSlabPool`] size-class reuse/eviction,
+    /// `64 KiB..=16 MiB` [`PjrtCoreBuffer`] pooled slab readouts, and multi-output
+    /// [`PjrtCoreLoadedExecutable::execute_on_device_fast_slots`].
+    #[test]
+    fn test_aligned_tensor_slab_pool_and_multi_output_fast_slots() -> LibTpuResult<()> {
+        assert_eq!(AlignedTensorSlabPool::bucket_for_size(0), None);
+        assert_eq!(
+            AlignedTensorSlabPool::bucket_for_size(MAX_INLINE_SMALL_TENSOR_BYTES),
+            None
+        );
+        assert_eq!(
+            AlignedTensorSlabPool::bucket_for_size(MAX_POOLED_FAST_PATH_SLAB_BYTES + 1),
+            None
+        );
+        assert_eq!(
+            AlignedTensorSlabPool::bucket_for_size(MAX_INLINE_SMALL_TENSOR_BYTES + 1),
+            Some((0, MAX_INLINE_SMALL_TENSOR_BYTES * 2))
+        );
+        assert_eq!(
+            AlignedTensorSlabPool::bucket_for_size(MAX_POOLED_FAST_PATH_SLAB_BYTES),
+            Some((7, MAX_POOLED_FAST_PATH_SLAB_BYTES))
+        );
+
+        let empty_slab = AlignedTensorSlab::from_slice_with_capacity(0, &[], 0);
+        assert!(empty_slab.is_empty());
+        assert_eq!(empty_slab.len(), 0);
+
+        let pool = AlignedTensorSlabPool::default();
+        assert!(pool.checkout_populated(&[1, 2], 2).is_none());
+        let len_96k = 96 * 1024;
+        let payload_a = vec![0x5A_u8; len_96k - 16];
+        let mut slab1 = pool
+            .checkout_populated(&payload_a, len_96k)
+            .ok_or_else(|| LibTpuError::InvalidArgument {
+                parameter: "len_96k",
+                reason: String::from("expected 128 KiB bucket"),
+            })?;
+        assert!(!slab1.is_empty());
+        assert_eq!(slab1.len(), len_96k);
+        assert!(slab1.capacity() >= 128 * 1024);
+        assert_eq!(slab1.as_slice().first().copied(), Some(0x5A));
+        assert_eq!(slab1.as_slice().last().copied(), Some(0x00));
+        slab1.populate_from_slice(&[0x3C_u8; 8], 16);
+        assert_eq!(slab1.len(), 16);
+        pool.recycle_slab(slab1);
+
+        let slab2 = pool
+            .checkout_populated(&vec![0xA5_u8; len_96k], len_96k)
+            .ok_or_else(|| LibTpuError::InvalidArgument {
+                parameter: "len_96k",
+                reason: String::from("expected reused 128 KiB slab"),
+            })?;
+        assert_eq!(slab2.as_slice().last().copied(), Some(0xA5));
+        assert_eq!(pool.stats(), (1, 1));
+        pool.recycle_slab(slab2);
+        pool.recycle_slab(empty_slab);
+        for _ in 0..(MAX_RETAINED_ALIGNED_SLABS_PER_BUCKET + 2) {
+            pool.recycle_slab(AlignedTensorSlab::from_slice_with_capacity(
+                128 * 1024,
+                &[1_u8; 4],
+                4,
+            ));
+        }
+
+        let hal = Arc::new(SimulatedTpuHal::new(&TpuInitConfig::default()));
+        let client = PjrtCoreClient::new(hal, ProcessIndex(0))?;
+        let med_shape = Shape::new(ElementType::F32, vec![20_000], None, None)?; // 80,000 B (> 64 KiB)
+        let med_bytes = vec![7_u8; 80_000];
+        let med_buf = client.buffer_from_host(DeviceId(0), med_shape.clone(), &med_bytes)?;
+        assert!(!med_buf.has_inline_small_bytes());
+        assert!(med_buf.has_pooled_fast_slab());
+
+        let mut dst_slice = vec![0_u8; 80_000];
+        assert_eq!(med_buf.read_into_host_slice(&mut dst_slice)?, 80_000);
+        assert_eq!(dst_slice.first().copied(), Some(7));
+        assert_eq!(med_buf.to_host_bytes()?.len(), 80_000);
+
+        // Overwrite HBM + cache with fresh payload to exercise previous-slab replacement + CopyToDevice/Bitcast sharing
+        let updated_bytes = vec![9_u8; 80_000];
+        client
+            .hal
+            .write_device_memory(DeviceId(0), med_buf.address, &updated_bytes)?;
+        med_buf.cache_inline_small_bytes(&updated_bytes);
+        let copied_med = med_buf.copy_to_device(DeviceId(1), MemorySpaceId(3))?;
+        assert!(copied_med.has_pooled_fast_slab());
+        let bitcast_med = med_buf.bitcast(ElementType::S32, vec![20_000])?;
+        assert!(bitcast_med.has_pooled_fast_slab());
+        assert_eq!(bitcast_med.to_host_bytes()?.first().copied(), Some(9));
+        med_buf.delete()?;
+        bitcast_med.delete()?;
+        copied_med.delete()?;
+
+        // Multi-output tuple fast slots (`num_outputs == 2`) with `> 64 KiB` output tensors
+        let multi_mlir = br"
+module @multi_out_fast {
+  func.func @main(%x: tensor<20000xf32>) -> (tensor<20000xf32>, tensor<20000xf32>) {
+    %0 = stablehlo.add %x, %x : tensor<20000xf32>
+    %1 = stablehlo.multiply %x, %0 : tensor<20000xf32>
+    return %0, %1 : tensor<20000xf32>, tensor<20000xf32>
+  }
+}
+";
+        let loaded = client.compile_and_load("mlir", multi_mlir, b"")?;
+        let in_f32 = vec![2.0_f32; 20_000];
+        let in_raw: &[u8] = bytemuck::cast_slice(&in_f32);
+        let in_buf = client.buffer_from_host(DeviceId(0), med_shape, in_raw)?;
+        let fast_outs =
+            loaded.execute_on_device_fast_slots(DeviceId(0), MemorySpaceId(0), &[&in_buf], &[])?;
+        assert_eq!(fast_outs.len(), 2);
+        for out_b in &fast_outs {
+            assert!(out_b.has_pooled_fast_slab());
+        }
+        let out0_bytes = fast_outs
+            .first()
+            .map(PjrtCoreBuffer::to_host_bytes)
+            .transpose()?
+            .unwrap_or_default();
+        let out1_bytes = fast_outs
+            .get(1)
+            .map(PjrtCoreBuffer::to_host_bytes)
+            .transpose()?
+            .unwrap_or_default();
+        assert_eq!(
+            out0_bytes
+                .get(..4)
+                .and_then(|s| <[u8; 4]>::try_from(s).ok())
+                .map(f32::from_le_bytes),
+            Some(4.0_f32)
+        );
+        assert_eq!(
+            out1_bytes
+                .get(..4)
+                .and_then(|s| <[u8; 4]>::try_from(s).ok())
+                .map(f32::from_le_bytes),
+            Some(8.0_f32)
+        );
+
+        // Cover non-pooled small slab recycle (`<= 64 KiB`), `> 16 MiB` `cache_inline_small_bytes`
+        // skip, shared-`Arc` slab replacement, and stale-epoch `read_into_host_slice` / `to_host_bytes`
+        // / `copy_to_device` branches on pooled fast slabs.
+        let pool = AlignedTensorSlabPool::new();
+        pool.recycle_slab(AlignedTensorSlab::from_slice_with_capacity(
+            1024,
+            &[1, 2],
+            2,
+        ));
+        assert_eq!(pool.stats(), (0, 0));
+
+        let huge_shape = Shape::new(ElementType::U8, vec![16_777_220], None, None)?;
+        let huge_addr = client.hal.allocate_device_memory(
+            DeviceId(0),
+            MemoryKind::DeviceHbm,
+            huge_shape.on_device_byte_size(),
+        )?;
+        let huge_buf = PjrtCoreBuffer::new(
+            DeviceId(0),
+            MemorySpaceId(0),
+            huge_shape,
+            huge_addr,
+            Arc::clone(&client.hal),
+        );
+        huge_buf.cache_inline_small_bytes(&[1_u8; 64]);
+        assert!(!huge_buf.has_inline_small_bytes());
+        assert!(!huge_buf.has_pooled_fast_slab());
+        huge_buf.delete()?;
+
+        // Replace `pooled_fast_slab` both when uniquely owned and when shared via `bitcast`,
+        // then bump HBM write epoch to exercise stale-epoch fallbacks.
+        let epoch_shape = Shape::new(ElementType::U8, vec![80_000], None, None)?;
+        let epoch_buf = client.buffer_from_host(DeviceId(0), epoch_shape, &vec![5_u8; 80_000])?;
+        epoch_buf.cache_inline_small_bytes(&vec![6_u8; 80_000]);
+        let shared_view = epoch_buf.bitcast(ElementType::U8, vec![80_000])?;
+        epoch_buf.cache_inline_small_bytes(&vec![7_u8; 80_000]);
+        let _ = crate::runtime_state::bump_hal_hbm_write_epoch();
+        let mut partial_dst = [0_u8; 16];
+        assert_eq!(epoch_buf.read_into_host_slice(&mut partial_dst)?, 16);
+        let _ = crate::runtime_state::bump_hal_hbm_write_epoch();
+        assert_eq!(epoch_buf.to_host_bytes()?.len(), 80_000);
+        let _ = crate::runtime_state::bump_hal_hbm_write_epoch();
+        let copied_stale = epoch_buf.copy_to_device(DeviceId(1), MemorySpaceId(3))?;
+        copied_stale.delete()?;
+        shared_view.delete()?;
+        epoch_buf.delete()?;
+
+        let small_shape = Shape::new(ElementType::F32, vec![4], None, None)?;
+        let small_fresh = client.buffer_from_host(DeviceId(0), small_shape, &[0_u8; 16])?;
+        let small_copied = small_fresh.copy_to_device(DeviceId(1), MemorySpaceId(3))?;
+        small_copied.delete()?;
+        small_fresh.delete()?;
         Ok(())
     }
 }

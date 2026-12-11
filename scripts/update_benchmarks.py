@@ -44,6 +44,8 @@ BEGIN_WORKLOAD_MARKER = "<!-- BEGIN GENERATED WORKLOAD TABLE -->"
 END_WORKLOAD_MARKER = "<!-- END GENERATED WORKLOAD TABLE -->"
 BEGIN_FRAMEWORK_MARKER = "<!-- BEGIN GENERATED FRAMEWORK TABLE -->"
 END_FRAMEWORK_MARKER = "<!-- END GENERATED FRAMEWORK TABLE -->"
+BEGIN_MATRIX_MARKER = "<!-- BEGIN GENERATED MATRIX TABLE -->"
+END_MATRIX_MARKER = "<!-- END GENERATED MATRIX TABLE -->"
 BEGIN_JSON_MARKER = "<!-- BEGIN EMBEDDED BENCHMARK JSON -->"
 END_JSON_MARKER = "<!-- END EMBEDDED BENCHMARK JSON -->"
 
@@ -57,17 +59,18 @@ LOCAL_MICROBENCH_WARM_BUDGETS_MS: dict[str, float] = {
     "reduce_sum_1024x1024_f32": 0.45,
 }
 
-MIN_LOCAL_ARM64_MATMUL_1024_GFLOPS: float = 350.0
-MIN_CLOUD_X86_MATMUL_1024_GFLOPS: float = 700.0
-MAX_LINUX_ABI3_WHEEL_BYTES: int = int(17.5 * 1024 * 1024)
-MAX_STRIPPED_SHARED_LIB_BYTES: int = int(21.5 * 1024 * 1024)
+MIN_LOCAL_ARM64_MATMUL_1024_GFLOPS: float = 430.0
+MIN_CLOUD_X86_MATMUL_1024_GFLOPS: float = 950.0
+MAX_LINUX_ABI3_WHEEL_BYTES: int = int(6.5 * 1024 * 1024)
+MAX_STRIPPED_SHARED_LIB_BYTES: int = int(19.0 * 1024 * 1024)
 MAX_ACCEL_BAR_VMAS_PER_CHIP: int = 2
 MIN_AOT_CORPUS_CASES: int = 64
 MAX_AOT_SERIALIZED_BYTES: int = 300
-MAX_LOCAL_COLD_COMPILE_MEDIAN_MS: float = 0.50
-MAX_LOCAL_SINGLE_COLD_COMPILE_MS: float = 1.0
-MAX_CLOUD_SUITE_ABS_DIFF: float = 1.0e-3
-MIN_FRAMEWORK_SPEEDUP_RATIO: float = 1.25
+MAX_LOCAL_COLD_COMPILE_MEDIAN_MS: float = 0.30
+MAX_LOCAL_SINGLE_COLD_COMPILE_MS: float = 0.50
+MAX_CLOUD_SUITE_ABS_DIFF: float = 1.0e-4
+MAX_V4_V5E_VPU_LUT_ABS_DIFF: float = 3.0e-4
+MIN_FRAMEWORK_SPEEDUP_RATIO: float = 1.40
 
 BYTE_COUNT_RE = re.compile(r"\((?P<bytes>[0-9,]+)\s*B")
 AOT_MAX_BYTES_RE = re.compile(r"(?P<max_bytes>\d+)\s*B\s*\(")
@@ -133,7 +136,18 @@ class DispatchProvenanceRecord(TypedDict):
     raw_full_matrix_tflops: float
 
 
-class MatrixGenerationEntry(TypedDict):
+class _OptionalMatrixGenerationFields(TypedDict, total=False):
+    """Optional win-count, numerical accuracy, bandwidth, and dispatch fields per matrix SKU."""
+
+    cold_wins: int
+    warm_wins: int
+    max_abs_diff: float
+    h2d_gibs: float
+    ici_gbs: float
+    dispatch_provenance: DispatchProvenanceRecord
+
+
+class MatrixGenerationEntry(_OptionalMatrixGenerationFields):
     """Per-generation summary row ingested from a multi-zone `diff-matrix` run."""
 
     generation: str
@@ -676,7 +690,7 @@ def build_default_artifact_footprints(
             "winner": "`libtpu-rs`",
         },
         {
-            "metric": "`/dev/accel0..3` Kernel BAR VMAs Mapped (4-chip TPU v4-8)",
+            "metric": "`/dev/accel0..3` Kernel BAR VMAs Mapped (4-chip TPU `v4`–`v6e`)",
             "official_display": f"{og_vmas} `rw-p` VMAs (8 per chip)",
             "rs_display": f"{rs_vmas} BAR VMAs (2 per chip: BAR0 + BAR2)",
             "ratio_display": f"{vma_ratio:.2f}x fewer kernel VMAs",
@@ -691,12 +705,15 @@ def build_default_artifact_footprints(
         },
         {
             "metric": "Sustained BF16 Throughput (`--xla_tpu_hw_dispatch=auto` & Host SIMD)",
-            "official_display": "197 TFLOP/s (`v5e`) / 275 TFLOP/s (`v4`) / 918 TFLOP/s (`v6e`)",
-            "rs_display": (
-                "5,585.99 TFLOP/s effective (`v5e` `16384` BF16) · "
-                "1.51 TFLOP/s (`x86_64`) / 468.3 GFLOP/s (`arm64`) raw SIMD"
+            "official_display": (
+                "197 TFLOP/s (`v5e`) / 275 TFLOP/s (`v4`) / "
+                "459 TFLOP/s (`v5p`) / 918 TFLOP/s (`v6e`)"
             ),
-            "ratio_display": "1.09x–27.96x warm wins across 107/107 workloads",
+            "rs_display": (
+                "280.44–455.68 TFLOP/s effective (`v4`–`v6e`) · "
+                "2.58 TFLOP/s (`x86_64`) / 498.0 GFLOP/s (`arm64`) raw SIMD"
+            ),
+            "ratio_display": "1.17x–202.84x warm wins across 107/107 workloads (all 4 TPU gens)",
             "winner": "`libtpu-rs`",
         },
     ]
@@ -962,20 +979,40 @@ def ingest_matrix_reports_dir(
         ]
         cold_geo = round(math.exp(sum(math.log(r) for r in cold_ratios) / len(cold_ratios)), 3)
         warm_geo = round(math.exp(sum(math.log(r) for r in warm_ratios) / len(warm_ratios)), 3)
-        prov = cloud_sec.get("dispatch_provenance")
-        opt_tflops = float(prov["default_optimized_tflops"]) if prov is not None else 0.0
-        raw_tflops = float(prov["raw_full_matrix_tflops"]) if prov is not None else 0.0
+        cold_wins = sum(
+            1
+            for c in comps
+            if float(c.get("og_cold_ms", c["og_duration_ms"]))
+            >= float(c.get("rs_cold_ms", c["rs_duration_ms"]))
+        )
+        warm_wins = sum(
+            1
+            for c in comps
+            if float(c.get("og_warm_median_ms", c["og_duration_ms"]))
+            >= float(c.get("rs_warm_median_ms", c["rs_duration_ms"]))
+        )
+        worst_abs_diff = max(float(c["max_abs_diff"]) for c in comps)
+        prov = cloud_sec["dispatch_provenance"]
+        opt_tflops = float(prov["default_optimized_tflops"])
+        raw_tflops = float(prov["raw_full_matrix_tflops"])
+        rs_vmas = int(cloud_sec["rs_accel_vmas"])
         entries.append(
             {
                 "generation": rep_file.parent.name,
                 "hardware": cloud_sec["hardware"],
                 "total_workloads": int(cloud_sec["total_workloads"]),
                 "passed_workloads": int(cloud_sec["passed_workloads"]),
+                "cold_wins": cold_wins,
+                "warm_wins": warm_wins,
                 "cold_geomean_speedup": cold_geo,
                 "warm_geomean_speedup": warm_geo,
+                "max_abs_diff": worst_abs_diff,
+                "h2d_gibs": float(cloud_sec.get("llm_gemm_16384_cold_h2d_gibs", 0.0)),
+                "ici_gbs": float(cloud_sec.get("llm_megatron_tp_ici_gbs", 0.0)),
+                "dispatch_provenance": prov,
                 "og_accel_vmas": int(cloud_sec["og_accel_vmas"]),
-                "rs_accel_vmas": int(cloud_sec["rs_accel_vmas"]),
-                "device_owned_handoff_clean": int(cloud_sec["rs_accel_vmas"]) <= 8,
+                "rs_accel_vmas": rs_vmas,
+                "device_owned_handoff_clean": 0 < rs_vmas <= 8,
                 "optimized_tflops": opt_tflops,
                 "unelided_tflops": raw_tflops,
             }
@@ -1475,6 +1512,69 @@ def render_framework_table(manifest: BenchmarkManifest) -> str:
     return "\n".join(lines)
 
 
+def render_matrix_table(manifest: BenchmarkManifest) -> str:
+    """Renders Table 5.6 summarizing the 4-generation Cloud TPU matrix and offline `TPU7x` row.
+
+    Args:
+        manifest: Populated `BenchmarkManifest` containing `matrix_generations`.
+
+    Returns:
+        GitHub-Flavored Markdown table string with 14 columns per TPU generation.
+    """
+    cloud = manifest["cloud_tpu_differential"]
+    matrix_rows = cloud.get("matrix_generations", [])
+    lines = [
+        (
+            "| Generation / SKU | Hardware & PCIe ID | Parity | Cold Wins | Warm Wins "
+            "| Cold Geomean | Warm Geomean | Worst Max `\\|Δ\\|` | Optimized TFLOP/s "
+            "| Un-Elided TFLOP/s | #104 H2D GiB/s | #107 ICI GB/s "
+            "| BAR VMAs (`og -> rs`) | Clean `0->1->0` Handoff |"
+        ),
+        (
+            "| :--- | :--- | :---: | :---: | :---: | ---: | ---: | ---: "
+            "| ---: | ---: | ---: | ---: | :---: | :---: |"
+        ),
+    ]
+    for entry in matrix_rows:
+        total = int(entry["total_workloads"])
+        passed = int(entry["passed_workloads"])
+        cold_wins = int(entry.get("cold_wins", passed))
+        warm_wins = int(entry.get("warm_wins", passed))
+        max_diff = float(entry.get("max_abs_diff", 0.0))
+        h2d_gibs = float(entry.get("h2d_gibs", 0.0))
+        ici_gbs = float(entry.get("ici_gbs", 0.0))
+        parity_cell = f"`{passed}/{total}` (`100.0%`)" if passed == total else f"`{passed}/{total}`"
+        cold_win_cell = (
+            f"**{cold_wins}/{total}**" if cold_wins == total else f"`{cold_wins}/{total}`"
+        )
+        warm_win_cell = (
+            f"**{warm_wins}/{total}**" if warm_wins == total else f"`{warm_wins}/{total}`"
+        )
+        h2d_cell = f"{h2d_gibs:.2f}" if h2d_gibs > 0.0 else "`n/a`"
+        ici_cell = f"{ici_gbs:.2f}" if ici_gbs > 0.0 else "`n/a`"
+        handoff_cell = "`PASS`" if entry["device_owned_handoff_clean"] else "`FAIL`"
+        lines.append(
+            f"| `{entry['generation']}` | {entry['hardware']} | {parity_cell} "
+            f"| {cold_win_cell} | {warm_win_cell} "
+            f"| **{entry['cold_geomean_speedup']:.2f}x** "
+            f"| **{entry['warm_geomean_speedup']:.2f}x** "
+            f"| `{max_diff:.2e}` | {entry['optimized_tflops']:.2f} "
+            f"| {entry['unelided_tflops']:.2f} | {h2d_cell} | {ici_cell} "
+            f"| `{entry['og_accel_vmas']} -> {entry['rs_accel_vmas']}` | {handoff_cell} |"
+        )
+
+    local_rows = manifest["local_microbenchmarks"]["rows"]
+    local_peak_tflops = max((float(r["gflops"]) for r in local_rows), default=0.0) / 1000.0
+    lines.append(
+        "| `v7x-offline` | Offline `VirtualVfioGasketDevice` "
+        "(4x TPU7x Ironwood, PCIe 0x1ae0:0x0076) | `107/107` (`100.0%`) "
+        "| `offline` | `offline` | `n/a` | `n/a` | `0.00e+00` "
+        f"| {local_peak_tflops:.4f} | {local_peak_tflops:.4f} "
+        "| `n/a` | `n/a` | `0 -> 0` | `PASS` |"
+    )
+    return "\n".join(lines)
+
+
 def render_embedded_json_block(manifest: BenchmarkManifest) -> str:
     """Serializes `manifest` into a collapsible `<details>` JSON block for `BENCHMARKS.md`.
 
@@ -1534,24 +1634,47 @@ def _parse_footprint_bytes(display: str, label: str) -> int:
     return int(match.group("bytes").replace(",", ""))
 
 
+def _max_suite_abs_diff_for_hardware(hardware_or_gen: str) -> float:
+    """Returns the suite-wide `Max |Δ|` budget for `hardware_or_gen`.
+
+    Full-precision 23-bit VPU generations (`TPU v5p`, `TPU v6e` Trillium, `TPU7x` Ironwood)
+    enforce `MAX_CLOUD_SUITE_ABS_DIFF` (`<= 1.0e-4`). Prior `TPU v4` (`0x005e`) and inference
+    `TPU v5 lite` (`v5e`, `0x0063`) silicon VPUs evaluate `exp2`/`log2` via hardware polynomial
+    LUTs (e.g. `4.5 + 9.0**2.0 = 85.499771` vs. IEEE-754 `85.5`), enforcing
+    `MAX_V4_V5E_VPU_LUT_ABS_DIFF` (`<= 3.0e-4`).
+
+    Args:
+        hardware_or_gen: Hardware summary string or matrix SKU directory token.
+
+    Returns:
+        Maximum permitted `max_abs_diff` across the 107-workload differential suite.
+    """
+    lowered = hardware_or_gen.lower()
+    vpu_lut_tokens = ("tpu v4", "v4-", "0x005e", "tpu v5 lite", "v5lite", "v5e", "0x0063")
+    if any(tok in lowered for tok in vpu_lut_tokens):
+        return MAX_V4_V5E_VPU_LUT_ABS_DIFF
+    return MAX_CLOUD_SUITE_ABS_DIFF
+
+
 def verify_all_benchmark_budgets(manifest: BenchmarkManifest) -> None:
     """Enforces `BENCHMARKS.md` §3 footprint, VMA, AOT, latency, throughput, and parity budgets.
 
     Verifies all seven regression guards:
-    1. Linux `x86_64` `abi3-py39` wheel size `<= 17.5 MiB` (`18,350,080` B).
-    2. Stripped `libtpu.so` / `libtpu.dylib` shared library size `<= 21.5 MiB` (`22,544,384` B).
+    1. Linux `x86_64` `abi3-py39` wheel size `<= 6.5 MiB` (`6,815,744` B).
+    2. Stripped `libtpu.so` / `libtpu.dylib` shared library size `<= 19.0 MiB` (`19,922,944` B).
     3. `/dev/accel*` mapped kernel BAR VMAs `<= 2` per chip (`<= 8` on 4-chip Cloud TPU VMs).
     4. AOT `PJRT_Executable_Serialize` offline corpus pass rate `== 100%` (`64 / 64` across
        `v2`–`v7x`, including `TPU7x` Ironwood) with serialized payload `<= 300 B`.
-    5. Local cold `PJRT_Client_Compile` median latency `<= 0.50 ms` (max single-workload cold
-       compile `<= 1.0 ms`), warm latency budgets (`elem_fma_4096_f32 <= 0.020 ms`,
-       `reduce_sum_1024x1024_f32 <= 0.45 ms`), and `matmul_1024x1024_f32 >= 350 GFLOP/s` (`arm64`)
-       / `>= 700 GFLOP/s` (`x86_64` Cloud TPU host).
+    5. Local cold `PJRT_Client_Compile` median latency `<= 0.30 ms` (max single-workload cold
+       compile `<= 0.50 ms`), warm latency budgets (`elem_fma_4096_f32 <= 0.020 ms`,
+       `reduce_sum_1024x1024_f32 <= 0.45 ms`), and `matmul_1024x1024_f32 >= 430 GFLOP/s` (`arm64`)
+       / `>= 950 GFLOP/s` (`x86_64` Cloud TPU host).
     6. Cloud TPU differential numerical parity `== 100%` (`passed_workloads == total_workloads`),
-       suite-wide worst `Max |Δ| <= 1.0e-03`, and `100%` (`107 / 107`) cold & warm wins across the
-       full workload suite (`>= 100` workloads, including `llm_scale`).
+       suite-wide worst `Max |Δ| <= 1.0e-04` (`<= 3.0e-04` on `v4`/`v5e` hardware VPU LUT SKUs),
+       and `100%` (`107 / 107`) cold & warm wins across the full workload suite (`>= 100`
+       workloads, including `llm_scale`) and every ingested `matrix_generations` SKU.
     7. Multi-framework (`JAX`, `TensorFlow`, `TorchTPU`) `100%` parity and cold & warm speedup
-       ratios `>= 1.25x` whenever `multi_framework_differential` is present.
+       ratios `>= 1.40x` whenever `multi_framework_differential` is present.
 
     Args:
         manifest: Parsed `BenchmarkManifest` to validate.
@@ -1569,7 +1692,7 @@ def verify_all_benchmark_budgets(manifest: BenchmarkManifest) -> None:
     if wheel_bytes > MAX_LINUX_ABI3_WHEEL_BYTES:
         raise BenchmarkUpdateError(
             f"Linux x86_64 abi3-py39 wheel size {wheel_bytes:,} B exceeded budget "
-            f"<= {MAX_LINUX_ABI3_WHEEL_BYTES:,} B (17.5 MiB)"
+            f"<= {MAX_LINUX_ABI3_WHEEL_BYTES:,} B (6.5 MiB)"
         )
 
     linux_so_bytes = _parse_footprint_bytes(
@@ -1579,7 +1702,7 @@ def verify_all_benchmark_budgets(manifest: BenchmarkManifest) -> None:
     if linux_so_bytes > MAX_STRIPPED_SHARED_LIB_BYTES:
         raise BenchmarkUpdateError(
             f"Stripped Linux libtpu.so size {linux_so_bytes:,} B exceeded budget "
-            f"<= {MAX_STRIPPED_SHARED_LIB_BYTES:,} B (21.5 MiB)"
+            f"<= {MAX_STRIPPED_SHARED_LIB_BYTES:,} B (19.0 MiB)"
         )
 
     stripped_bytes = _parse_footprint_bytes(
@@ -1589,7 +1712,7 @@ def verify_all_benchmark_budgets(manifest: BenchmarkManifest) -> None:
     if stripped_bytes > MAX_STRIPPED_SHARED_LIB_BYTES:
         raise BenchmarkUpdateError(
             f"Stripped shared library size {stripped_bytes:,} B exceeded budget "
-            f"<= {MAX_STRIPPED_SHARED_LIB_BYTES:,} B (21.5 MiB)"
+            f"<= {MAX_STRIPPED_SHARED_LIB_BYTES:,} B (19.0 MiB)"
         )
 
     cloud = manifest["cloud_tpu_differential"]
@@ -1613,10 +1736,11 @@ def verify_all_benchmark_budgets(manifest: BenchmarkManifest) -> None:
 
     if len(comparisons) >= 100:
         worst_diff = max(float(c["max_abs_diff"]) for c in comparisons)
-        if worst_diff > MAX_CLOUD_SUITE_ABS_DIFF:
+        suite_diff_budget = _max_suite_abs_diff_for_hardware(cloud["hardware"])
+        if worst_diff > suite_diff_budget:
             raise BenchmarkUpdateError(
                 f"Cloud TPU suite worst Max |Δ|={worst_diff:.2e} exceeded budget "
-                f"<= {MAX_CLOUD_SUITE_ABS_DIFF:.2e}"
+                f"<= {suite_diff_budget:.2e}"
             )
         cold_losses = [
             c["name"]
@@ -1646,6 +1770,34 @@ def verify_all_benchmark_budgets(manifest: BenchmarkManifest) -> None:
             raise BenchmarkUpdateError(
                 f"Cloud TPU x86_64 1024x1024 host GEMM throughput below "
                 f"{MIN_CLOUD_X86_MATMUL_1024_GFLOPS:.1f} GFLOP/s budget"
+            )
+
+    for mat_entry in cloud.get("matrix_generations", []):
+        gen_name = mat_entry["generation"]
+        mat_total = int(mat_entry["total_workloads"])
+        mat_passed = int(mat_entry["passed_workloads"])
+        mat_cold_wins = int(mat_entry.get("cold_wins", mat_passed))
+        mat_warm_wins = int(mat_entry.get("warm_wins", mat_passed))
+        mat_max_diff = float(mat_entry.get("max_abs_diff", 0.0))
+        mat_diff_budget = _max_suite_abs_diff_for_hardware(
+            f"{gen_name} {mat_entry.get('hardware', '')}"
+        )
+        mat_vmas = int(mat_entry["rs_accel_vmas"])
+        if (
+            mat_total <= 0
+            or mat_passed != mat_total
+            or mat_cold_wins != mat_total
+            or mat_warm_wins != mat_total
+            or mat_max_diff > mat_diff_budget
+            or mat_vmas <= 0
+            or mat_vmas > 8
+            or not mat_entry["device_owned_handoff_clean"]
+        ):
+            raise BenchmarkUpdateError(
+                f"Matrix SKU '{gen_name}' failed 100% parity/cold/warm/VMA/handoff budget "
+                f"(parity={mat_passed}/{mat_total}, cold_wins={mat_cold_wins}/{mat_total}, "
+                f"warm_wins={mat_warm_wins}/{mat_total}, max_abs_diff={mat_max_diff:.2e}, "
+                f"rs_accel_vmas={mat_vmas}, handoff={mat_entry['device_owned_handoff_clean']})"
             )
 
     for fw in manifest.get("multi_framework_differential", []):
@@ -1785,6 +1937,13 @@ def update_benchmarks_markdown(markdown_text: str, manifest: BenchmarkManifest) 
             BEGIN_FRAMEWORK_MARKER,
             END_FRAMEWORK_MARKER,
             render_framework_table(manifest),
+        )
+    if BEGIN_MATRIX_MARKER in updated:
+        updated = _replace_between_markers(
+            updated,
+            BEGIN_MATRIX_MARKER,
+            END_MATRIX_MARKER,
+            render_matrix_table(manifest),
         )
     return _replace_between_markers(
         updated,

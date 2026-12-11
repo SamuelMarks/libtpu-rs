@@ -7,6 +7,8 @@
 
 pub mod codecs;
 pub mod optimizers;
+/// Bare-metal `SC0..SC3` COO/CSR hardware sort-and-dedup silicon queue graduation.
+pub mod silicon_queue;
 pub mod spmem_coo_gather;
 
 pub use self::codecs::{
@@ -14,6 +16,10 @@ pub use self::codecs::{
     SparseCoreV2Instruction, SparseCoreV3Codec, SparseCoreV3Instruction, compute_sparsecore_tag8,
 };
 pub use self::optimizers::{SparseCoreGradientOptimizer, SparseCoreOptimizerConfig};
+pub use self::silicon_queue::{
+    OverlappedSparseCoreStepSpec, RecordedSparseCoreSiliconPort, SparseCoreSiliconExecutionReport,
+    SparseCoreSiliconQueueExecutor, SparseCoreSiliconQueuePort,
+};
 pub use self::spmem_coo_gather::{
     CooCsrSorter, CooSparseEntry, CsrSparseBatch, EmbeddingCombiner, EmbeddingGatherDedupEngine,
     SparseCoreCooDmaQueueEngine, SparseCoreHandshakeReport, SparseCoreTensorCoreSyncPipeline,

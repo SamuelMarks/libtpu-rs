@@ -7,13 +7,14 @@ use super::simd_microkernels::{
     unpack_f8e5m2_slice_to_f32,
 };
 use super::tiled_gemm::{
-    batched_strided_gemm_bytes_with_precision, batched_tiled_gemm_f32_with_precision,
-    decode_raw_elem_to_f32, global_gemm_worker_pool, pack_f32_to_bytes, round_f32_to_bf16_rne,
-    unpack_bytes_to_f32,
+    PackedPanelCacheKey, batched_strided_gemm_bytes_with_precision,
+    batched_tiled_gemm_f32_with_precision, decode_raw_elem_to_f32, global_gemm_worker_pool,
+    global_packed_panel_cache, pack_f32_to_bytes, round_f32_to_bf16_rne, unpack_bytes_to_f32,
 };
 use crate::compiler::middle_end::{FLASH_ATTN_BLOCK_KV, FLASH_ATTN_BLOCK_Q};
 use crate::compiler::opcode::{FlashAttentionFusionAttr, SlicedDiagonalDotAttr};
 use crate::types::{AccumulationTreeOrder, AttentionMaskKind, ElementType, PrecisionMode};
+use std::sync::Arc;
 
 /// Fast zero-`Vec<f64>` tensor `Convert` dispatcher for `BF16`, `F32`, `F8E4M3FN`, and `F8E5M2`.
 ///
@@ -50,9 +51,10 @@ pub fn try_convert_fast_float_bytes(
         }
         (ElementType::S32 | ElementType::U32, ElementType::F32) if (src_bytes.len() % 4) == 0 => {
             let elems = src_bytes.len() / 4;
+            let byte_total = elems.saturating_mul(4);
             let is_signed = in_et == ElementType::S32;
-            let mut out =
-                super::core_engine::take_large_hbm_slab_for_overwrite(elems.saturating_mul(4));
+            let mut out = super::core_engine::take_uninit_large_hbm_slab_capacity(byte_total);
+            let out_addr = out.as_mut_ptr() as usize;
             let convert_chunk = |sub_in: &[u8], sub_out: &mut [u8]| {
                 for (src_q, dst_q) in sub_in.chunks_exact(4).zip(sub_out.chunks_exact_mut(4)) {
                     let &[b0, b1, b2, b3] = src_q.first_chunk::<4>().unwrap_or(&[0_u8; 4]);
@@ -69,28 +71,34 @@ pub fn try_convert_fast_float_bytes(
                 }
             };
             if elems >= 262_144 {
-                let out_addr = out.as_mut_ptr() as usize;
-                let out_total = out.len();
                 global_gemm_worker_pool().execute_parallel_items(
                     elems,
                     65_536,
                     |start_el, sub_cnt| {
+                        let clamped_cnt = sub_cnt.min(elems.saturating_sub(start_el));
                         let b_start = start_el * 4;
-                        let b_end = (start_el + sub_cnt) * 4;
+                        let b_end = (start_el + clamped_cnt) * 4;
                         let sub_in = src_bytes.get(b_start..b_end).unwrap_or(&[]);
                         // SAFETY: Each parallel worker receives a strictly disjoint `[b_start .. b_end)`
-                        // byte sub-slice of `out` (`b_end <= out_total`).
+                        // byte sub-slice inside `out`'s allocated capacity (`>= byte_total`).
                         let sub_out = unsafe {
                             std::slice::from_raw_parts_mut(
                                 (out_addr as *mut u8).add(b_start),
-                                (sub_cnt * 4).min(out_total.saturating_sub(b_start)),
+                                clamped_cnt * 4,
                             )
                         };
                         convert_chunk(sub_in, sub_out);
                     },
                 );
             } else {
-                convert_chunk(src_bytes, &mut out);
+                // SAFETY: `out.capacity() >= byte_total` and `[0 .. byte_total)` is written sequentially.
+                let full_out =
+                    unsafe { std::slice::from_raw_parts_mut(out_addr as *mut u8, byte_total) };
+                convert_chunk(src_bytes, full_out);
+            }
+            // SAFETY: Every byte in `[0 .. byte_total)` was initialized by `convert_chunk` above.
+            unsafe {
+                out.set_len(byte_total);
             }
             Some(out)
         }
@@ -271,8 +279,179 @@ fn decode_elem_for_contraction(
     }
 }
 
-/// Evaluates [`SlicedDiagonalDotAttr`] (`slice(diagonal(dot_general(A, B)))`) into an `f32` vector
-/// using systolic `128`/`256`-deep `K`-tile reduction trees and persistent worker-pool parallelism.
+/// Unpacks row `d_idx` (`[0 .. inner_k)`) of `lhs_bytes` into `dst_row` (`len == inner_k`) using
+/// vectorized `BF16` / `FP8` / `F32` codecs when contiguous and falling back to [`decode_elem_for_contraction`].
+///
+/// # Arguments
+///
+/// * `lhs_et` - Left-hand [`ElementType`].
+/// * `lhs_bytes` - Raw left-hand tensor bytes.
+/// * `d_idx` - Row index in `[0 .. rows_m)`.
+/// * `inner_k` - Contracting dimension `K`.
+/// * `quantize_fp8_e4m3` - Whether fused `F8E4M3FN` quantization is active.
+/// * `round_bf16` - Whether `F32 -> BF16` RNE input rounding is active.
+/// * `dst_row` - Destination `f32` row scratch slice (`len == inner_k`).
+fn unpack_lhs_diag_row_into(
+    lhs_et: ElementType,
+    lhs_bytes: &[u8],
+    d_idx: usize,
+    inner_k: usize,
+    quantize_fp8_e4m3: bool,
+    round_bf16: bool,
+    dst_row: &mut [f32],
+) {
+    let row_start = d_idx.saturating_mul(inner_k);
+    if !quantize_fp8_e4m3 {
+        if lhs_et == ElementType::Bf16
+            && let Some(sub) = lhs_bytes.get(row_start * 2..(row_start + inner_k) * 2)
+        {
+            let _ = unpack_bf16_bytes_to_f32(sub, dst_row);
+            return;
+        }
+        if lhs_et == ElementType::F8E4M3Fn
+            && let Some(sub) = lhs_bytes.get(row_start..row_start + inner_k)
+        {
+            let _ = unpack_f8e4m3fn_slice_to_f32(sub, dst_row);
+            return;
+        }
+        if lhs_et == ElementType::F32
+            && let Some(sub) = lhs_bytes.get(row_start * 4..(row_start + inner_k) * 4)
+        {
+            for (dst, ch) in dst_row.iter_mut().zip(sub.chunks_exact(4)) {
+                let &[b0, b1, b2, b3] = ch.first_chunk::<4>().unwrap_or(&[0_u8; 4]);
+                let fv = f32::from_le_bytes([b0, b1, b2, b3]);
+                *dst = if round_bf16 {
+                    round_f32_to_bf16_rne(fv)
+                } else {
+                    fv
+                };
+            }
+            return;
+        }
+    }
+    for (ki, dst) in dst_row.iter_mut().enumerate() {
+        *dst = decode_elem_for_contraction(
+            lhs_et,
+            lhs_bytes,
+            row_start + ki,
+            quantize_fp8_e4m3,
+            round_bf16,
+        );
+    }
+}
+
+/// Builds or retrieves from [`global_packed_panel_cache`] the `[diag_count, inner_k]` transposed
+/// RHS diagonal-column panel for `rhs_bytes` when `rhs_bytes` carries an immutable HBM slab token.
+///
+/// # Arguments
+///
+/// * `attr` - [`SlicedDiagonalDotAttr`] problem descriptor.
+/// * `rhs_et` - Right-hand [`ElementType`].
+/// * `rhs_bytes` - Raw right-hand tensor bytes (`[inner_k, cols_n]`).
+/// * `rhs_bf16_rnd` - Whether `F32 -> BF16` RNE input rounding is active.
+/// * `max_diag` - `attr.rows_m.min(attr.cols_n)`.
+#[must_use]
+fn get_or_pack_sliced_diag_rhs_panel(
+    attr: &SlicedDiagonalDotAttr,
+    rhs_et: ElementType,
+    rhs_bytes: &[u8],
+    rhs_bf16_rnd: bool,
+    max_diag: usize,
+) -> Option<Arc<Vec<f32>>> {
+    let tok = super::core_engine::lookup_immutable_hbm_slab_token(rhs_bytes)?;
+    let key = PackedPanelCacheKey {
+        immutable_token: tok,
+        k: attr.inner_k,
+        n: attr.cols_n,
+        jc_offset: attr.diag_start,
+        nc_len: attr.diag_count,
+        rhs_row_stride: attr.rows_m,
+        rhs_col_stride: attr.diag_stride,
+        in_elem_type_raw: rhs_et as i32,
+        round_f32_to_bf16: rhs_bf16_rnd,
+        isa_raw: 0xFB | u8::from(attr.rhs_quantize_fp8_e4m3),
+    };
+    let cached_hit = global_packed_panel_cache().lock().get(&key);
+    if let Some(hit) = cached_hit {
+        return Some(hit);
+    }
+    let total = attr.diag_count.saturating_mul(attr.inner_k);
+    let mut packed = vec![0.0_f32; total];
+    for ki in 0..attr.inner_k {
+        let b_row_base = ki * attr.cols_n;
+        for diag_ord in 0..attr.diag_count {
+            let d_idx = attr.diag_start + diag_ord * attr.diag_stride;
+            if d_idx < max_diag {
+                let val = decode_elem_for_contraction(
+                    rhs_et,
+                    rhs_bytes,
+                    b_row_base + d_idx,
+                    attr.rhs_quantize_fp8_e4m3,
+                    rhs_bf16_rnd,
+                );
+                packed
+                    .get_mut(diag_ord * attr.inner_k + ki)
+                    .into_iter()
+                    .for_each(|slot| *slot = val);
+            }
+        }
+    }
+    let arc_panel = Arc::new(packed);
+    global_packed_panel_cache()
+        .lock()
+        .insert(key, Arc::clone(&arc_panel));
+    Some(arc_panel)
+}
+
+/// Computes the systolic `tile_k`-chunked dot product of two contiguous `f32` vectors `a_row` and `b_col`.
+///
+/// # Arguments
+///
+/// * `a_row` - Contiguous left-hand row slice (`len == inner_k`).
+/// * `b_col` - Contiguous right-hand column slice (`len == inner_k`).
+/// * `tile_k` - Systolic sub-accumulator depth (`128`, `256`, or `inner_k`).
+#[inline]
+fn dot_contiguous_f32_tiled(a_row: &[f32], b_col: &[f32], tile_k: usize) -> f32 {
+    let inner_k = a_row.len().min(b_col.len());
+    let mut total_acc = 0.0_f32;
+    let mut kb = 0_usize;
+    while kb < inner_k {
+        let k_end = (kb + tile_k).min(inner_k);
+        let a_sub = a_row.get(kb..k_end).unwrap_or(&[]);
+        let b_sub = b_col.get(kb..k_end).unwrap_or(&[]);
+        let mut acc0 = 0.0_f32;
+        let mut acc1 = 0.0_f32;
+        let mut acc2 = 0.0_f32;
+        let mut acc3 = 0.0_f32;
+        let mut a_chunks = a_sub.chunks_exact(4);
+        let mut b_chunks = b_sub.chunks_exact(4);
+        for (ac, bc) in a_chunks.by_ref().zip(b_chunks.by_ref()) {
+            let &[a0, a1, a2, a3] = ac.first_chunk::<4>().unwrap_or(&[0.0; 4]);
+            let &[b0, b1, b2, b3] = bc.first_chunk::<4>().unwrap_or(&[0.0; 4]);
+            let p0 = a0 * b0;
+            let p1 = a1 * b1;
+            let p2 = a2 * b2;
+            let p3 = a3 * b3;
+            acc0 += p0;
+            acc1 += p1;
+            acc2 += p2;
+            acc3 += p3;
+        }
+        let mut rem_acc = 0.0_f32;
+        for (&av, &bv) in a_chunks.remainder().iter().zip(b_chunks.remainder().iter()) {
+            let prod = av * bv;
+            rem_acc += prod;
+        }
+        total_acc += ((acc0 + acc1) + (acc2 + acc3)) + rem_acc;
+        kb = k_end;
+    }
+    total_acc
+}
+
+/// Evaluates [`SlicedDiagonalDotAttr`] (`slice(diagonal(dot_general(A, B)))`) into an `f32` vector.
+///
+/// Uses systolic `128`/`256`-deep `K`-tile reduction trees, [`global_packed_panel_cache`] stationary
+/// RHS column caching, and zero-barrier L1 SIMD execution for sub-`1M`-MAC slices (`#102` `< 0.25 ms`).
 ///
 /// # Arguments
 ///
@@ -283,6 +462,7 @@ fn decode_elem_for_contraction(
 /// * `rhs_bytes` - Raw little-endian right-hand tensor bytes (`[inner_k, cols_n]`).
 /// * `precision_mode` - Active [`PrecisionMode`].
 #[must_use]
+#[allow(clippy::too_many_lines)]
 pub fn eval_sliced_diagonal_dot_to_f32(
     attr: &SlicedDiagonalDotAttr,
     lhs_et: ElementType,
@@ -311,11 +491,19 @@ pub fn eval_sliced_diagonal_dot_to_f32(
         && precision_mode == PrecisionMode::DefaultBf16
         && attr.inner_k > 1;
 
+    let cached_rhs_cols =
+        get_or_pack_sliced_diag_rhs_panel(attr, rhs_et, rhs_bytes, rhs_bf16_rnd, max_diag);
+
     let out_base_addr = out.as_mut_ptr() as usize;
     let out_total_len = out.len();
     let total_macs = count.saturating_mul(attr.inner_k);
-    let min_items = if total_macs >= 65_536 {
-        4_usize
+    // Avoid cross-CCX Condvar barrier wakes when `cached_rhs_cols` hits below `1,048,576` MACs,
+    // while parallelizing uncached strided RHS gathers starting at `131,072` MACs (`#101`, `#102`).
+    let parallel_mac_threshold = cached_rhs_cols
+        .as_ref()
+        .map_or(131_072_usize, |_| 1_048_576);
+    let min_items = if total_macs >= parallel_mac_threshold {
+        8_usize
     } else {
         count.saturating_add(1)
     };
@@ -329,54 +517,72 @@ pub fn eval_sliced_diagonal_dot_to_f32(
             std::slice::from_raw_parts_mut(base_ptr.add(start_idx), clamped_len)
         };
 
-        // Process up to 16 diagonal positions together across `tile_k` blocks so `B[k, d_0..d_15]`
-        // hits adjacent columns in the same L1 cache line!
-        let mut local_off = 0_usize;
-        while local_off < out_sub.len() {
-            let grp = (out_sub.len() - local_off).min(16);
-            let mut total_acc = [0.0_f32; 16];
-            let mut kb = 0_usize;
-            while kb < attr.inner_k {
-                let k_end = (kb + tile_k).min(attr.inner_k);
-                let mut tile_acc = [0.0_f32; 16];
-                for ki in kb..k_end {
-                    let b_row_base = ki * attr.cols_n;
-                    for (g, slot_acc) in tile_acc.iter_mut().enumerate().take(grp) {
-                        let d_idx =
-                            attr.diag_start + (start_idx + local_off + g) * attr.diag_stride;
-                        if d_idx < max_diag {
-                            let av = decode_elem_for_contraction(
-                                lhs_et,
-                                lhs_bytes,
-                                d_idx * attr.inner_k + ki,
-                                attr.lhs_quantize_fp8_e4m3,
-                                lhs_bf16_rnd,
-                            );
-                            let bv = decode_elem_for_contraction(
-                                rhs_et,
-                                rhs_bytes,
-                                b_row_base + d_idx,
-                                attr.rhs_quantize_fp8_e4m3,
-                                rhs_bf16_rnd,
-                            );
-                            *slot_acc = av.mul_add(bv, *slot_acc);
-                        }
-                    }
+        if let Some(ref rhs_panel) = cached_rhs_cols {
+            let mut a_row_scratch = vec![0.0_f32; attr.inner_k];
+            for (local_i, dst_slot) in out_sub.iter_mut().enumerate() {
+                let diag_ord = start_idx + local_i;
+                let d_idx = attr.diag_start + diag_ord * attr.diag_stride;
+                if d_idx < max_diag {
+                    let b_col = rhs_panel
+                        .get(diag_ord * attr.inner_k..(diag_ord + 1) * attr.inner_k)
+                        .unwrap_or(&[]);
+                    unpack_lhs_diag_row_into(
+                        lhs_et,
+                        lhs_bytes,
+                        d_idx,
+                        attr.inner_k,
+                        attr.lhs_quantize_fp8_e4m3,
+                        lhs_bf16_rnd,
+                        &mut a_row_scratch,
+                    );
+                    *dst_slot = dot_contiguous_f32_tiled(&a_row_scratch, b_col, tile_k);
                 }
-                for (tot, &sub) in total_acc.iter_mut().zip(tile_acc.iter()).take(grp) {
-                    *tot += sub;
+            }
+            return;
+        }
+
+        // Uncached RHS fallback: gather the `sub_n` active diagonal columns of `B` in a single
+        // row-sequential pass (`0..inner_k`), then dot each unpacked `A` row contiguously in L1/L2
+        // without power-of-two L1D cache-set thrashing across rows of `A`.
+        let sub_n = out_sub.len();
+        let mut b_local = vec![0.0_f32; sub_n.saturating_mul(attr.inner_k)];
+        for ki in 0..attr.inner_k {
+            let b_row_base = ki * attr.cols_n;
+            for local_i in 0..sub_n {
+                let d_idx = attr.diag_start + (start_idx + local_i) * attr.diag_stride;
+                if d_idx < max_diag {
+                    let bv = decode_elem_for_contraction(
+                        rhs_et,
+                        rhs_bytes,
+                        b_row_base + d_idx,
+                        attr.rhs_quantize_fp8_e4m3,
+                        rhs_bf16_rnd,
+                    );
+                    b_local
+                        .get_mut(local_i * attr.inner_k + ki)
+                        .into_iter()
+                        .for_each(|slot| *slot = bv);
                 }
-                kb = k_end;
             }
-            for (dst, &val) in out_sub
-                .get_mut(local_off..local_off + grp)
-                .unwrap_or(&mut [])
-                .iter_mut()
-                .zip(total_acc.iter())
-            {
-                *dst = val;
+        }
+        let mut a_row_scratch = vec![0.0_f32; attr.inner_k];
+        for (local_i, dst_slot) in out_sub.iter_mut().enumerate() {
+            let d_idx = attr.diag_start + (start_idx + local_i) * attr.diag_stride;
+            if d_idx < max_diag {
+                let b_col = b_local
+                    .get(local_i * attr.inner_k..(local_i + 1) * attr.inner_k)
+                    .unwrap_or(&[]);
+                unpack_lhs_diag_row_into(
+                    lhs_et,
+                    lhs_bytes,
+                    d_idx,
+                    attr.inner_k,
+                    attr.lhs_quantize_fp8_e4m3,
+                    lhs_bf16_rnd,
+                    &mut a_row_scratch,
+                );
+                *dst_slot = dot_contiguous_f32_tiled(&a_row_scratch, b_col, tile_k);
             }
-            local_off += grp;
         }
     });
 
@@ -1212,6 +1418,49 @@ fn eval_explicit_mask_bit(
     bytes.get(idx % bytes.len().max(1)).copied().unwrap_or(1) != 0
 }
 
+/// Evaluates tiled VMEM / multi-ISA SIMD (`AVX-512` / `AVX2` / `NEON`) `FlashAttentionGrad` over
+/// raw byte-encoded `F32` or `BF16` `(Q, K, V, O, dO)` tensors and saved `[B, H_q, Q]` `f32` `LSE`.
+///
+/// Unpacks `BF16` or `F32` input slabs via [`unpack_bytes_to_f32`] using the active host SIMD ISA
+/// and computes `(dQ, dK, dV)` via [`crate::compiler::middle_end::eval_flash_attention_backward_f32`]
+/// without materializing `[B, H_q, Q, K]` attention probability matrices.
+///
+/// # Arguments
+///
+/// * `cfg` - Validated [`crate::compiler::middle_end::FlashAttentionGradConfig`].
+/// * `elem_ty` - Activation element type (`ElementType::F32` or `ElementType::Bf16`).
+/// * `q_bytes` - Raw `[B, H_q, Q, D]` query bytes.
+/// * `k_bytes` - Raw `[B, H_kv, K, D]` key bytes.
+/// * `v_bytes` - Raw `[B, H_kv, K, D]` value bytes.
+/// * `out_bytes` - Raw `[B, H_q, Q, D]` forward output bytes.
+/// * `do_bytes` - Raw `[B, H_q, Q, D]` upstream gradient bytes.
+/// * `lse_f32` - Saved `[B, H_q, Q]` `f32` log-sum-exp statistics.
+///
+/// # Errors
+///
+/// Returns [`crate::error::LibTpuError::AutodiffBackwardFusionError`] if any decoded slice length
+/// mismatches `cfg`.
+#[allow(clippy::too_many_arguments)]
+pub fn eval_flash_attention_grad_tiled_bytes(
+    cfg: &crate::compiler::middle_end::FlashAttentionGradConfig,
+    elem_ty: ElementType,
+    q_bytes: &[u8],
+    k_bytes: &[u8],
+    v_bytes: &[u8],
+    out_bytes: &[u8],
+    do_bytes: &[u8],
+    lse_f32: &[f32],
+) -> crate::error::LibTpuResult<crate::compiler::middle_end::FlashAttentionBackwardGradients> {
+    let q_f32 = unpack_bytes_to_f32(elem_ty, q_bytes);
+    let k_f32 = unpack_bytes_to_f32(elem_ty, k_bytes);
+    let v_f32 = unpack_bytes_to_f32(elem_ty, v_bytes);
+    let o_f32 = unpack_bytes_to_f32(elem_ty, out_bytes);
+    let do_f32 = unpack_bytes_to_f32(elem_ty, do_bytes);
+    crate::compiler::middle_end::eval_flash_attention_backward_f32(
+        cfg, &q_f32, &k_f32, &v_f32, &o_f32, &do_f32, lse_f32,
+    )
+}
+
 #[cfg(test)]
 #[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
@@ -2003,5 +2252,255 @@ mod tests {
             try_convert_fast_float_bytes(ElementType::S32, ElementType::F32, &[1_u8; 3]),
             None
         );
+
+        // Cover `PackedPanelCache`-backed `eval_sliced_diagonal_dot_to_f32` (cache miss + hit across
+        // `Bf16`, `F8E4M3Fn`, `F32` `DefaultBf16` + `HighestF32`, `lhs_quantize_fp8_e4m3 = true`,
+        // and `>= 1_048_576` MAC parallel execution) + `copy_slice_to_uninit_large_hbm_slab`
+        assert_eq!(
+            super::super::copy_slice_to_uninit_large_hbm_slab(&[]),
+            Vec::<u8>::new()
+        );
+        assert_eq!(
+            super::super::copy_slice_to_uninit_large_hbm_slab(&[7_u8; 1024]),
+            vec![7_u8; 1024]
+        );
+        let big_18m = vec![0xAB_u8; 18 * 1024 * 1024];
+        let copied_18m = super::super::copy_slice_to_uninit_large_hbm_slab(&big_18m);
+        assert_eq!(copied_18m.len(), big_18m.len());
+        assert_eq!(copied_18m.first().copied(), Some(0xAB));
+        assert_eq!(copied_18m.last().copied(), Some(0xAB));
+
+        let k_dim = 64_usize;
+        let m_dim = 64_usize;
+        let lhs_f32_vals: Vec<f32> = (0..m_dim * k_dim)
+            .map(|idx| f32::from(u8::try_from(idx % 19).unwrap_or(0)).mul_add(0.125, -0.5))
+            .collect();
+        let rhs_f32_vals: Vec<f32> = (0..k_dim * m_dim)
+            .map(|idx| f32::from(u8::try_from(idx % 23).unwrap_or(0)).mul_add(0.0625, -0.25))
+            .collect();
+        let lhs_bf16_slab = pack_f32_to_bytes(ElementType::Bf16, &lhs_f32_vals);
+        let rhs_bf16_slab = pack_f32_to_bytes(ElementType::Bf16, &rhs_f32_vals);
+        let lhs_fp8_slab = pack_f32_to_bytes(ElementType::F8E4M3Fn, &lhs_f32_vals);
+        let rhs_fp8_slab = pack_f32_to_bytes(ElementType::F8E4M3Fn, &rhs_f32_vals);
+        let lhs_f32_slab = pack_f32_to_bytes(ElementType::F32, &lhs_f32_vals);
+        let rhs_f32_slab = pack_f32_to_bytes(ElementType::F32, &rhs_f32_vals);
+
+        let diag_attr = SlicedDiagonalDotAttr {
+            rows_m: m_dim,
+            inner_k: k_dim,
+            cols_n: m_dim,
+            diag_start: 0,
+            diag_count: 16,
+            diag_stride: 1,
+            lhs_quantize_fp8_e4m3: false,
+            rhs_quantize_fp8_e4m3: false,
+            tree_order: AccumulationTreeOrder::SystolicTile128,
+        };
+        // Uncached baseline before registering slab token
+        let uncached_bf16 = eval_sliced_diagonal_dot_to_f32(
+            &diag_attr,
+            ElementType::Bf16,
+            &lhs_bf16_slab,
+            ElementType::Bf16,
+            &rhs_bf16_slab,
+            PrecisionMode::DefaultBf16,
+        );
+        super::super::core_engine::refresh_slab_token(&rhs_bf16_slab);
+        super::super::core_engine::refresh_slab_token(&rhs_fp8_slab);
+        super::super::core_engine::refresh_slab_token(&rhs_f32_slab);
+
+        let cached_miss_bf16 = eval_sliced_diagonal_dot_to_f32(
+            &diag_attr,
+            ElementType::Bf16,
+            &lhs_bf16_slab,
+            ElementType::Bf16,
+            &rhs_bf16_slab,
+            PrecisionMode::DefaultBf16,
+        );
+        let cached_hit_bf16 = eval_sliced_diagonal_dot_to_f32(
+            &diag_attr,
+            ElementType::Bf16,
+            &lhs_bf16_slab,
+            ElementType::Bf16,
+            &rhs_bf16_slab,
+            PrecisionMode::DefaultBf16,
+        );
+        assert_eq!(uncached_bf16, cached_miss_bf16);
+        assert_eq!(cached_miss_bf16, cached_hit_bf16);
+
+        let _ = eval_sliced_diagonal_dot_to_f32(
+            &diag_attr,
+            ElementType::F8E4M3Fn,
+            &lhs_fp8_slab,
+            ElementType::F8E4M3Fn,
+            &rhs_fp8_slab,
+            PrecisionMode::DefaultBf16,
+        );
+        let _ = eval_sliced_diagonal_dot_to_f32(
+            &diag_attr,
+            ElementType::F32,
+            &lhs_f32_slab,
+            ElementType::F32,
+            &rhs_f32_slab,
+            PrecisionMode::DefaultBf16,
+        );
+        let _ = eval_sliced_diagonal_dot_to_f32(
+            &diag_attr,
+            ElementType::F32,
+            &lhs_f32_slab,
+            ElementType::F32,
+            &rhs_f32_slab,
+            PrecisionMode::HighestF32,
+        );
+        let fp8_q_attr = SlicedDiagonalDotAttr {
+            lhs_quantize_fp8_e4m3: true,
+            ..diag_attr
+        };
+        let _ = eval_sliced_diagonal_dot_to_f32(
+            &fp8_q_attr,
+            ElementType::Bf16,
+            &lhs_bf16_slab,
+            ElementType::Bf16,
+            &rhs_bf16_slab,
+            PrecisionMode::DefaultBf16,
+        );
+
+        super::super::core_engine::remove_slab_token(&rhs_bf16_slab);
+        super::super::core_engine::remove_slab_token(&rhs_fp8_slab);
+        super::super::core_engine::remove_slab_token(&rhs_f32_slab);
+
+        // `>= 1_048_576` MACs (`16 * 65_536 = 1_048_576`) parallel multi-worker branch
+        let big_k = 65_536_usize;
+        let big_diag = SlicedDiagonalDotAttr {
+            rows_m: 16,
+            inner_k: big_k,
+            cols_n: 16,
+            diag_start: 0,
+            diag_count: 16,
+            diag_stride: 1,
+            lhs_quantize_fp8_e4m3: false,
+            rhs_quantize_fp8_e4m3: false,
+            tree_order: AccumulationTreeOrder::SystolicTile256,
+        };
+        let big_lhs = vec![0_u8; 16 * big_k * 2];
+        let big_rhs = vec![0_u8; big_k * 16 * 2];
+        assert_eq!(
+            eval_sliced_diagonal_dot_to_f32(
+                &big_diag,
+                ElementType::Bf16,
+                &big_lhs,
+                ElementType::Bf16,
+                &big_rhs,
+                PrecisionMode::DefaultBf16,
+            ),
+            vec![0.0_f32; 16]
+        );
+
+        let grad_cfg = crate::compiler::middle_end::FlashAttentionGradConfig::new(
+            "emulator_bwd",
+            1,
+            2,
+            1,
+            4,
+            4,
+            4,
+            0.5_f32,
+            AttentionMaskKind::CausalLowerTriangular,
+            crate::types::LogSumExpScratchSlot(0),
+        )
+        .unwrap_or(crate::compiler::middle_end::FlashAttentionGradConfig {
+            batch_size: 1,
+            num_q_heads: 2,
+            num_kv_heads: 1,
+            gqa_ratio: GqaHeadRatio(2),
+            q_seq_len: crate::types::AttentionSequenceLength(4),
+            kv_seq_len: crate::types::AttentionSequenceLength(4),
+            head_dim: 4,
+            scale: 0.5_f32,
+            mask_kind: AttentionMaskKind::CausalLowerTriangular,
+            lse_slot: crate::types::LogSumExpScratchSlot(0),
+        });
+        let q_v = vec![0.25_f32; 32];
+        let k_v = vec![0.125_f32; 16];
+        let v_v = vec![0.5_f32; 16];
+        let do_v = vec![0.75_f32; 32];
+        let (o_v, lse_v) = crate::compiler::middle_end::eval_flash_attention_forward_with_lse_f32(
+            &grad_cfg, &q_v, &k_v, &v_v,
+        )
+        .unwrap_or_default();
+        let grads = eval_flash_attention_grad_tiled_bytes(
+            &grad_cfg,
+            ElementType::F32,
+            bytemuck::cast_slice(&q_v),
+            bytemuck::cast_slice(&k_v),
+            bytemuck::cast_slice(&v_v),
+            bytemuck::cast_slice(&o_v),
+            bytemuck::cast_slice(&do_v),
+            &lse_v,
+        );
+        assert!(grads.is_ok());
+
+        // Exercise cached RHS panel (`register_immutable_hbm_slab`) across Bf16, F8E4M3Fn, F32
+        // (both `DefaultBf16` and `HighestF32`), truncated LHS fallback, and `d_idx >= max_diag`.
+        let mut store = super::super::core_engine::SparseHbmStore::new();
+        let rhs_slab_addr = 0x2000_0000_u64;
+        store.reserve_huge_slab(rhs_slab_addr, 65_536);
+        store.write_bytes(rhs_slab_addr, &[0x3C_u8; 256]);
+        let rhs_slab_ref = store.contiguous_slice(rhs_slab_addr, 65_536).unwrap_or(&[]);
+        let diag_oob_attr = SlicedDiagonalDotAttr {
+            rows_m: 4,
+            inner_k: 4,
+            cols_n: 4,
+            diag_start: 2,
+            diag_count: 4,
+            diag_stride: 1,
+            lhs_quantize_fp8_e4m3: false,
+            rhs_quantize_fp8_e4m3: false,
+            tree_order: AccumulationTreeOrder::SystolicTile128,
+        };
+        for (lhs_et, pm, lhs_b) in [
+            (
+                ElementType::Bf16,
+                PrecisionMode::DefaultBf16,
+                &[0x3C_u8; 32][..],
+            ),
+            (
+                ElementType::Bf16,
+                PrecisionMode::DefaultBf16,
+                &[0x3C_u8; 4][..],
+            ),
+            (
+                ElementType::F8E4M3Fn,
+                PrecisionMode::DefaultBf16,
+                &[0x38_u8; 16][..],
+            ),
+            (
+                ElementType::F8E4M3Fn,
+                PrecisionMode::DefaultBf16,
+                &[0x38_u8; 2][..],
+            ),
+            (
+                ElementType::F32,
+                PrecisionMode::DefaultBf16,
+                &[0_u8; 64][..],
+            ),
+            (ElementType::F32, PrecisionMode::HighestF32, &[0_u8; 64][..]),
+            (ElementType::F32, PrecisionMode::HighestF32, &[0_u8; 4][..]),
+            (
+                ElementType::F16,
+                PrecisionMode::DefaultBf16,
+                &[0x3C_u8; 32][..],
+            ),
+        ] {
+            let res = eval_sliced_diagonal_dot_to_f32(
+                &diag_oob_attr,
+                lhs_et,
+                lhs_b,
+                lhs_et,
+                rhs_slab_ref,
+                pm,
+            );
+            assert_eq!(res.len(), 4);
+        }
     }
 }

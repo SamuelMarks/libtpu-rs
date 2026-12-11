@@ -8,6 +8,7 @@ use crate::error::{LibTpuError, LibTpuResult};
 use crate::types::address::{ByteSize, DeviceAddress};
 use crate::types::element::ElementType;
 use crate::types::ids::{BufferId, DeviceId};
+use derive_more::{Add, Display, From, Into};
 use smallvec::SmallVec;
 
 /// Stack-inlined dimension vector capable of storing up to 6 tensor dimensions without heap allocation.
@@ -777,6 +778,86 @@ impl TypedDeviceBuffer<Allocated> {
     }
 }
 
+/// Validated LLM Transformer hidden dimension (`LlmHiddenDimension`, positive multiple of `64`).
+#[repr(transparent)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Display, From, Into)]
+#[display("d_model={_0}")]
+pub struct LlmHiddenDimension(pub usize);
+
+impl LlmHiddenDimension {
+    /// Constructs a validated [`LlmHiddenDimension`] (`dim > 0 && dim % 64 == 0`).
+    ///
+    /// # Arguments
+    ///
+    /// * `dim` - Transformer hidden dimension (`e.g., 4096, 8192, 16384`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LibTpuError::InvalidArgument`] if `dim == 0` or `dim % 64 != 0`.
+    pub fn new(dim: usize) -> LibTpuResult<Self> {
+        if dim == 0 || (dim % 64) != 0 {
+            return Err(LibTpuError::InvalidArgument {
+                parameter: "llm_hidden_dimension",
+                reason: format!("LLM hidden dimension {dim} must be a positive multiple of 64"),
+            });
+        }
+        Ok(Self(dim))
+    }
+
+    /// Returns the raw hidden dimension as `usize`.
+    #[must_use]
+    pub const fn as_usize(self) -> usize {
+        self.0
+    }
+}
+
+/// Validated non-zero attention token sequence length (`AttentionSequenceLength`).
+#[repr(transparent)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Display, From, Into)]
+#[display("seq_len={_0}")]
+pub struct AttentionSequenceLength(pub usize);
+
+impl AttentionSequenceLength {
+    /// Constructs a validated non-zero [`AttentionSequenceLength`].
+    ///
+    /// # Arguments
+    ///
+    /// * `seq_len` - Token sequence length (`>= 1`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LibTpuError::InvalidArgument`] if `seq_len == 0`.
+    pub fn new(seq_len: usize) -> LibTpuResult<Self> {
+        if seq_len == 0 {
+            return Err(LibTpuError::InvalidArgument {
+                parameter: "attention_sequence_length",
+                reason: String::from("Attention sequence length must be >= 1"),
+            });
+        }
+        Ok(Self(seq_len))
+    }
+
+    /// Returns the token sequence length as `usize`.
+    #[must_use]
+    pub const fn as_usize(self) -> usize {
+        self.0
+    }
+}
+
+/// Saved per-row log-sum-exp (`LSE`) scratch slot index bridging forward `FlashAttention` into `FlashAttentionGrad` (`LogSumExpScratchSlot`).
+#[repr(transparent)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Display, From, Into, Add)]
+#[display("lse_slot_{_0}")]
+pub struct LogSumExpScratchSlot(pub u32);
+
+impl LogSumExpScratchSlot {
+    /// Returns the raw 32-bit `LSE` scratch slot index.
+    #[must_use]
+    pub const fn as_u32(self) -> u32 {
+        self.0
+    }
+}
+
 #[cfg(test)]
 #[allow(clippy::cognitive_complexity, clippy::too_many_lines)]
 #[cfg_attr(coverage_nightly, coverage(off))]
@@ -935,5 +1016,25 @@ mod tests {
                 assert_eq!(short_unswizzled.len(), sh.unpadded_byte_size().0);
             }
         }
+
+        assert!(LlmHiddenDimension::new(0).is_err());
+        assert!(LlmHiddenDimension::new(100).is_err());
+        let hdim = LlmHiddenDimension::new(8192).unwrap_or(LlmHiddenDimension(64));
+        assert_eq!(hdim.as_usize(), 8192);
+        assert_eq!(usize::from(hdim), 8192);
+        assert_eq!(LlmHiddenDimension::from(8192_usize), hdim);
+        assert_eq!(hdim.to_string(), "d_model=8192");
+
+        assert!(AttentionSequenceLength::new(0).is_err());
+        let slen = AttentionSequenceLength::new(4096).unwrap_or(AttentionSequenceLength(1));
+        assert_eq!(slen.as_usize(), 4096);
+        assert_eq!(usize::from(slen), 4096);
+        assert_eq!(AttentionSequenceLength::from(4096_usize), slen);
+        assert_eq!(slen.to_string(), "seq_len=4096");
+
+        let lse = LogSumExpScratchSlot::from(3_u32) + LogSumExpScratchSlot(2);
+        assert_eq!(lse.as_u32(), 5);
+        assert_eq!(u32::from(lse), 5);
+        assert_eq!(lse.to_string(), "lse_slot_5");
     }
 }

@@ -3,6 +3,8 @@
 import os
 from typing import TypedDict
 
+from libtpu.sdk.tpumonitoring import PmuTelemetrySnapshot
+
 class CompilerMetadataReport(TypedDict):
     """Sanitized compiler metadata dictionary returned by `read_compiler_metadata`."""
 
@@ -171,11 +173,35 @@ def read_compiler_metadata(path: str | os.PathLike[str]) -> CompilerMetadataRepo
     """
     ...
 
-def read_stall_summaries(path: str | os.PathLike[str]) -> StallSummaryReportDict:
-    """Read an `AllCoreStateSummaries` binary proto from disk.
+def evaluate_stepwatch_pmu_stall_triggers(
+    snapshot: PmuTelemetrySnapshot,
+    *,
+    vmem_conflict_stall_threshold: int = 10_000,
+    ici_credit_stall_threshold: int = 10_000,
+) -> list[StallTriggerInfoDict]:
+    """Evaluates hardware `PMU` stall thresholds into `Stepwatch` `StallTriggerInfoDict` records.
+
+    Args:
+        snapshot: Sampled per-chip `PmuTelemetrySnapshot`.
+        vmem_conflict_stall_threshold: Minimum `vmem_bank_conflict_stalls` to emit a trigger.
+        ici_credit_stall_threshold: Minimum `ici_credit_stall_cycles` to emit a trigger.
+    """
+    ...
+
+def read_stall_summaries(
+    path: str | os.PathLike[str],
+    *,
+    include_live_pmu_triggers: bool = False,
+    vmem_conflict_stall_threshold: int = 10_000,
+    ici_credit_stall_threshold: int = 10_000,
+) -> StallSummaryReportDict:
+    """Read an `AllCoreStateSummaries` proto from disk with optional `Stepwatch` `PMU` checks.
 
     Args:
         path: Path to the `tpu_stall_summary_*.pb` file.
+        include_live_pmu_triggers: Whether to evaluate live hardware `PMU` stall thresholds.
+        vmem_conflict_stall_threshold: Minimum `vmem_bank_conflict_stalls` triggering `Stepwatch`.
+        ici_credit_stall_threshold: Minimum `ici_credit_stall_cycles` triggering `Stepwatch`.
     """
     ...
 
@@ -254,6 +280,7 @@ __all__ = [
     "StallTriggerInfoDict",
     "compute_torus_route_hops",
     "emit_proto_schema",
+    "evaluate_stepwatch_pmu_stall_triggers",
     "invoke_coordination_grpc",
     "protodesc_cold_file_count",
     "read_compiler_metadata",

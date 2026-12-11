@@ -530,6 +530,9 @@ def verify_workspace_ast_invariants(
     banned_rs_pats = (
         r"\banyhow\b",
         r"\bthiserror\b",
+        r"\beyre\b",
+        r"\bmiette\b",
+        r"\bsnafu\b",
         r"Box<dyn\s+(?:std::error::)?Error",
         r"\.unwrap\(\)",
         r"\.expect\(",
@@ -538,6 +541,7 @@ def verify_workspace_ast_invariants(
         r"\btodo!\(",
         r"\bunimplemented!\(",
         r"\bunreachable!\(",
+        r"\bdbg!\(",
     )
     allowed_error_structs = {
         ("handles.rs", "PJRT_Error"),
@@ -637,25 +641,30 @@ def verify_workspace_ast_invariants(
                 if "@file" not in cpp_file.read_text(encoding="utf-8")[:600]:
                     violations.append(f"{cpp_file.name}: missing Doxygen `@file` header")
 
+    untyped_type_ignore_re = re.compile(r"#\s*type:\s*ignore(?!\s*\[)")
     for py_dir_name in ("python", "scripts", "examples"):
         py_dir = repo_root / py_dir_name
         if py_dir.exists():
-            for py_path in sorted(py_dir.rglob("*.py")):
+            for py_path in sorted([*py_dir.rglob("*.py"), *py_dir.rglob("*.pyi")]):
                 py_src = py_path.read_text(encoding="utf-8")
-                if any(
-                    tok.type == tokenize.COMMENT and "no cover" in tok.string
+                comments = [
+                    tok.string
                     for tok in tokenize.generate_tokens(io.StringIO(py_src).readline)
-                ):
+                    if tok.type == tokenize.COMMENT
+                ]
+                if any("no cover" in c for c in comments):
                     violations.append(f"{py_path.name}: forbidden pragma no cover")
+                if any(untyped_type_ignore_re.search(c) for c in comments):
+                    violations.append(f"{py_path.name}: forbidden untyped # type: ignore")
 
     forbidden_push_re = re.compile(r"\bgit" + r"\s+push\b")
-    for script_dir_name in ("scripts", "examples"):
+    for script_dir_name in ("scripts", "examples", ".github"):
         scripts_root = repo_root / script_dir_name
         if scripts_root.exists():
             for script_file in sorted(scripts_root.rglob("*")):
                 if (
                     script_file.is_file()
-                    and script_file.suffix in (".py", ".sh", ".cmd")
+                    and script_file.suffix in (".py", ".sh", ".cmd", ".yml", ".yaml")
                     and forbidden_push_re.search(script_file.read_text(encoding="utf-8"))
                 ):
                     violations.append(f"{script_file.name}: forbidden git remote push invocation")

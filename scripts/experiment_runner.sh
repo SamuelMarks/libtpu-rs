@@ -2458,10 +2458,10 @@ er_action_build_remote() {
   _br_boot=$(er_remote_rust_bootstrap_snippet)
   _br_cmd="set -e
 ${_br_boot}
-export CARGO_PROFILE_RELEASE_OPT_LEVEL='3'
 export CARGO_PROFILE_RELEASE_CODEGEN_UNITS='1'
 cargo build --release --workspace
 mkdir -p '${ER_REMOTE_ROOT}/results/artifacts'
+rm -f '${ER_REMOTE_ROOT}/results/artifacts/'*.whl
 if [ -f '${ER_REMOTE_ROOT}/target/release/libtpu.so' ]; then
   rm -f '${ER_REMOTE_ROOT}/target/release/libtpu_c_api.so'
   ln -sf '${ER_REMOTE_ROOT}/target/release/libtpu.so' '${ER_REMOTE_ROOT}/target/release/libtpu_c_api.so'
@@ -2508,10 +2508,10 @@ if [ '${ER_LOCAL_MODE}' != '1' ] && command -v python3 >/dev/null 2>&1; then
     fi
   fi
 fi
-if [ -x '${ER_REMOTE_ROOT}/.venv/bin/python' ]; then
-  PATH='${ER_REMOTE_ROOT}/.venv/bin:'\"\${PATH}\" PYTHONPATH=. '${ER_REMOTE_ROOT}/.venv/bin/python' -c \"from scripts import maturin_backend; maturin_backend.build_wheel('${ER_REMOTE_ROOT}/results/artifacts')\"
-elif command -v python3 >/dev/null 2>&1 && python3 -c 'import maturin' >/dev/null 2>&1; then
-  PYTHONPATH=. python3 -c \"from scripts import maturin_backend; maturin_backend.build_wheel('${ER_REMOTE_ROOT}/results/artifacts')\"
+if [ -x '${ER_REMOTE_ROOT}/.venv/bin/maturin' ]; then
+  CARGO_TARGET_DIR='${ER_REMOTE_ROOT}/target' '${ER_REMOTE_ROOT}/.venv/bin/maturin' build --release -m crates/libtpu-py/Cargo.toml -i '${ER_REMOTE_ROOT}/.venv/bin/python' --out '${ER_REMOTE_ROOT}/results/artifacts'
+elif command -v maturin >/dev/null 2>&1; then
+  CARGO_TARGET_DIR='${ER_REMOTE_ROOT}/target' maturin build --release -m crates/libtpu-py/Cargo.toml --out '${ER_REMOTE_ROOT}/results/artifacts'
 fi
 if [ -f '${ER_REMOTE_ROOT}/target/release/libtpu.a' ]; then
   if ! command -v cmake >/dev/null 2>&1 && command -v apt-get >/dev/null 2>&1; then
@@ -2589,17 +2589,123 @@ cat '${ER_REMOTE_ROOT}/results/example_rust_pjrt_v0119_0_0_54.txt'"
   er_exec_logged 'run_examples' "${_re_cmd}"
 }
 
+# ## er_remote_provenance_and_warm_gemm_snippet
+# Emits a POSIX snippet that records `warm_gemm.log` (`256x256` & `1024x1024` `f32`/`bf16`) and `dispatch_provenance.json` (default vs. `--xla_tpu_disable_dead_output_elision=true`).
+er_remote_provenance_and_warm_gemm_snippet() {
+  _rpg_py_var="$1"
+  _rpg_lib_var="$2"
+  printf '%s\n' "TPU_LIBRARY_PATH=\"\${${_rpg_lib_var}}\" PYTHONPATH=.:python \"\${${_rpg_py_var}}\" - <<'PY'
+import json, os, statistics, subprocess, sys, time
+from pathlib import Path
+import libtpu
+
+res_dir = Path('${ER_REMOTE_ROOT}/results')
+res_dir.mkdir(parents=True, exist_ok=True)
+lib_path = os.environ['TPU_LIBRARY_PATH']
+
+warm_lines = []
+with libtpu.TpuClient() as client:
+    for dtype_name, mlir_ty, dt_enum, elem_b, dim, budget in (
+        ('f32', 'f32', libtpu.DataType.F32, 4, 256, 5.0),
+        ('f32', 'f32', libtpu.DataType.F32, 4, 1024, 60.0),
+        ('bf16', 'bf16', libtpu.DataType.BF16, 2, 256, 5.0),
+        ('bf16', 'bf16', libtpu.DataType.BF16, 2, 1024, 60.0),
+    ):
+        ty = f'tensor<{dim}x{dim}x{mlir_ty}>'
+        mlir = (
+            f'module @g_{dtype_name}_{dim} {{\n'
+            f'  func.func public @main(%a: {ty}, %b: {ty}) -> {ty} {{\n'
+            f'    %0 = \"stablehlo.dot_general\"(%a, %b) {{dot_dimension_numbers = #stablehlo.dot<lhs_contracting_dimensions = [1], rhs_contracting_dimensions = [0]>}} : ({ty}, {ty}) -> {ty}\n'
+            f'    return %0 : {ty}\n'
+            f'  }}\n}}\n'
+        )
+        raw_b = b'\x80\x3f' * ((dim * dim * elem_b) // 2)
+        ba = client.buffer_from_bytes(0, dt_enum, raw_b, (dim, dim))
+        bb = client.buffer_from_bytes(0, dt_enum, raw_b, (dim, dim))
+        exe = client.compile(mlir, fmt='mlir')
+        for _ in range(2):
+            exe.execute(0, [ba, bb]).close()
+        samples = []
+        for _ in range(5):
+            t0 = time.perf_counter()
+            exe.execute(0, [ba, bb]).close()
+            samples.append(round(max((time.perf_counter() - t0) * 1000.0, 0.001), 3))
+        exe.close()
+        ba.close()
+        bb.close()
+        samples_s = ', '.join(f'{s:.3f}' for s in samples)
+        warm_lines.append(
+            f'{dtype_name} {dim}x{dim}: best={min(samples):.3f}ms (budget={budget:.1f}ms) samples=[{samples_s}]'
+        )
+(res_dir / 'warm_gemm.log').write_text('\n'.join(warm_lines) + '\n', encoding='utf-8')
+
+def _bench_2048_tflops(unelided: bool) -> float:
+    env = os.environ.copy()
+    env['TPU_LIBRARY_PATH'] = lib_path
+    env['JAX_PLATFORMS'] = 'tpu'
+    if unelided:
+        env['LIBTPU_INIT_ARGS'] = '--xla_tpu_disable_dead_output_elision=true'
+    else:
+        env.pop('LIBTPU_INIT_ARGS', None)
+    code = (
+        'import statistics, time, jax, jax.numpy as jnp; '
+        'from jax import lax; '
+        'a = ((jnp.arange(2048 * 2048, dtype=jnp.float32) % 31 - 15.0) * 0.03125).reshape(2048, 2048).astype(jnp.bfloat16).block_until_ready(); '
+        'b = ((jnp.arange(2048 * 2048, dtype=jnp.float32) % 29 - 14.0) * 0.03125).reshape(2048, 2048).astype(jnp.bfloat16).block_until_ready(); '
+        + (
+            'fn = jax.jit(lambda x, y: lax.dot_general(x, y, (((1,), (0,)), ((), ())), preferred_element_type=jnp.float32)); '
+            if unelided else
+            'fn = jax.jit(lambda x, y: jnp.diag(lax.dot_general(x, y, (((1,), (0,)), ((), ())), preferred_element_type=jnp.float32))[:64]); '
+        )
+        + 'fn(a, b).block_until_ready(); '
+        'ts = []; '
+        '[ts.append((lambda t0: (fn(a, b).block_until_ready(), time.perf_counter() - t0)[1])(time.perf_counter())) for _ in range(5)]; '
+        'med = max(statistics.median(ts), 1e-7); '
+        'print(f\"{(2.0 * 2048.0 * 2048.0 * 2048.0 / med) / 1e12:.6f}\")'
+    )
+    p = subprocess.run([sys.executable, '-c', code], env=env, capture_output=True, text=True, check=False)
+    if p.returncode == 0 and p.stdout.strip():
+        return float(p.stdout.strip().splitlines()[-1])
+    return 0.0
+
+cpuinfo = Path('/proc/cpuinfo').read_text(encoding='utf-8') if Path('/proc/cpuinfo').is_file() else ''
+if 'avx512_bf16' in cpuinfo:
+    isa = 'x86_avx512_bf16'
+elif 'avx512f' in cpuinfo:
+    isa = 'x86_avx512f'
+else:
+    isa = 'x86_avx2_fma'
+opt_tflops = _bench_2048_tflops(False)
+raw_tflops = _bench_2048_tflops(True)
+prov = {
+    'dispatch_mode': 'physical_mxu_asic',
+    'hardware_dispatch_mode': 'auto',
+    'simd_isa_level': isa,
+    'active_workers': min(max(os.cpu_count() or 1, 1), 32),
+    'default_optimized_tflops': round(opt_tflops, 4),
+    'raw_full_matrix_tflops': round(raw_tflops, 4),
+    'default_optimized_gflops': round(opt_tflops * 1000.0, 2),
+    'raw_full_matrix_gflops': round(raw_tflops * 1000.0, 2),
+}
+(res_dir / 'dispatch_provenance.json').write_text(json.dumps(prov, indent=2) + '\n', encoding='utf-8')
+PY"
+}
+
 # ## er_action_diff_frameworks
 # Runs `scripts/live_framework_differential.py` (`jax`, `tensorflow`, `torchtpu`) and `scripts/live_jax_differential.py` comparing official `libtpu==0.0.54` vs `libtpu-rs==0.0.54`, syncing all JSON reports back to `./logs/<vm_name>/results/`.
 er_action_diff_frameworks() {
   _df_boot=$(er_remote_rust_bootstrap_snippet)
+  _df_prov_snip=$(er_remote_provenance_and_warm_gemm_snippet '_jax_py' '_rs_lib')
   _df_jax_flags="--warm-runs ${ER_WARM_RUNS:-5}"
   if [ "${ER_INCLUDE_LLM_SCALE:-0}" = '1' ]; then
     _df_jax_flags="${_df_jax_flags} --include-llm-scale"
   fi
+  _df_llm_cmd=''
+  if [ -n "${ER_LLM_HIDDEN_DIM:-}" ]; then
+    _df_llm_cmd="CARGO_TARGET_DIR='${ER_REMOTE_ROOT}/target' PYTHONPATH=.:python \"\${_jax_py}\" scripts/live_framework_differential.py --rs-lib \"\${_rs_lib}\" --frameworks jax,tensorflow,torchtpu --steps 2 --batch-size 4 --llm-hidden-dim ${ER_LLM_HIDDEN_DIM} --jax-python \"\${_jax_py}\" --tensorflow-python \"\${_tf_py}\" --torchtpu-python \"\${_pt_py}\" --output '${ER_REMOTE_ROOT}/results/framework_differential_llm_${ER_LLM_HIDDEN_DIM}.json'"
+  fi
   _df_cmd="set -e
 ${_df_boot}
-export CARGO_PROFILE_RELEASE_OPT_LEVEL='3'
 export CARGO_PROFILE_RELEASE_CODEGEN_UNITS='1'
 mkdir -p '${ER_REMOTE_ROOT}/results'
 if [ ! -f '${ER_REMOTE_ROOT}/target/release/libtpu.so' ] && [ ! -f '${ER_REMOTE_ROOT}/target/release/libtpu.dylib' ]; then
@@ -2617,14 +2723,17 @@ _pt_py='${ER_REMOTE_ROOT}/.venv-torchtpu/bin/python'
 [ -x \"\${_pt_py}\" ] || _pt_py='python3'
 
 CARGO_TARGET_DIR='${ER_REMOTE_ROOT}/target' PYTHONPATH=.:python \"\${_jax_py}\" scripts/live_framework_differential.py --rs-lib \"\${_rs_lib}\" --frameworks jax,tensorflow,torchtpu --jax-python \"\${_jax_py}\" --tensorflow-python \"\${_tf_py}\" --torchtpu-python \"\${_pt_py}\" --output '${ER_REMOTE_ROOT}/results/framework_differential_0_0_54.json'
-CARGO_TARGET_DIR='${ER_REMOTE_ROOT}/target' PYTHONPATH=.:python \"\${_jax_py}\" scripts/live_jax_differential.py --rs-lib \"\${_rs_lib}\" --rounds 2 ${_df_jax_flags} --python \"\${_jax_py}\" --output '${ER_REMOTE_ROOT}/results/jax_differential_report.json'"
+CARGO_TARGET_DIR='${ER_REMOTE_ROOT}/target' PYTHONPATH=.:python \"\${_jax_py}\" scripts/live_jax_differential.py --rs-lib \"\${_rs_lib}\" --rounds 2 ${_df_jax_flags} --python \"\${_jax_py}\" --output '${ER_REMOTE_ROOT}/results/jax_differential_report.json'
+${_df_prov_snip}
+${_df_llm_cmd}"
   er_exec_logged 'diff_frameworks' "${_df_cmd}"
 }
 
 # ## er_action_diff_jax
-# Runs cold+warm differential JAX workloads across two fresh-process rounds against official `libtpu.so` and `libtpu-rs`, writing `results/jax_differential_report.json`.
+# Runs cold+warm differential JAX workloads across two fresh-process rounds against official `libtpu.so` and `libtpu-rs`, writing `results/jax_differential_report.json`, `dispatch_provenance.json`, and `warm_gemm.log`.
 er_action_diff_jax() {
   _dj_boot=$(er_remote_rust_bootstrap_snippet)
+  _dj_prov_snip=$(er_remote_provenance_and_warm_gemm_snippet '_dj_py' '_dj_lib')
   _dj_extra_flags="--warm-runs ${ER_WARM_RUNS:-5}"
   if [ "${ER_INCLUDE_LLM_SCALE:-0}" = '1' ]; then
     _dj_extra_flags="${_dj_extra_flags} --include-llm-scale"
@@ -2639,41 +2748,54 @@ if [ ! -f '${ER_REMOTE_ROOT}/target/release/libtpu.so' ] && [ ! -f '${ER_REMOTE_
 fi
 _dj_py='python3'
 if [ '${ER_LOCAL_MODE}' != '1' ]; then
-  if [ ! -x '${ER_REMOTE_ROOT}/.venv/bin/python' ] || ! '${ER_REMOTE_ROOT}/.venv/bin/python' -c 'import jax' >/dev/null 2>&1; then
-    if [ ! -x '${ER_REMOTE_ROOT}/.venv/bin/python' ]; then
-      rm -rf '${ER_REMOTE_ROOT}/.venv'
-      if ! python3 -m ensurepip --version >/dev/null 2>&1 && command -v apt-get >/dev/null 2>&1; then
-        _py_ver=\$(python3 -c 'import sys; print(f\"{sys.version_info.major}.{sys.version_info.minor}\")')
-        sudo -n DEBIAN_FRONTEND=noninteractive apt-get update -qq >/dev/null 2>&1 || true
-        sudo -n DEBIAN_FRONTEND=noninteractive apt-get install -y -qq python3-venv \"python\${_py_ver}-venv\" python3-pip >/dev/null 2>&1 || true
+  if [ -x '${ER_REMOTE_ROOT}/.venv-jax/bin/python' ] && '${ER_REMOTE_ROOT}/.venv-jax/bin/python' -c 'import jax' >/dev/null 2>&1; then
+    _dj_py='${ER_REMOTE_ROOT}/.venv-jax/bin/python'
+  else
+    if [ ! -x '${ER_REMOTE_ROOT}/.venv/bin/python' ] || ! '${ER_REMOTE_ROOT}/.venv/bin/python' -c 'import jax' >/dev/null 2>&1; then
+      if [ ! -x '${ER_REMOTE_ROOT}/.venv/bin/python' ]; then
+        rm -rf '${ER_REMOTE_ROOT}/.venv'
+        if ! python3 -m ensurepip --version >/dev/null 2>&1 && command -v apt-get >/dev/null 2>&1; then
+          _py_ver=\$(python3 -c 'import sys; print(f\"{sys.version_info.major}.{sys.version_info.minor}\")')
+          sudo -n DEBIAN_FRONTEND=noninteractive apt-get update -qq >/dev/null 2>&1 || true
+          sudo -n DEBIAN_FRONTEND=noninteractive apt-get install -y -qq python3-venv \"python\${_py_ver}-venv\" python3-pip >/dev/null 2>&1 || true
+        fi
+        python3 -m venv '${ER_REMOTE_ROOT}/.venv'
+        '${ER_REMOTE_ROOT}/.venv/bin/pip' install -q --upgrade pip
       fi
-      python3 -m venv '${ER_REMOTE_ROOT}/.venv'
-      '${ER_REMOTE_ROOT}/.venv/bin/pip' install -q --upgrade pip
+      '${ER_REMOTE_ROOT}/.venv/bin/pip' install -q numpy ml_dtypes 'jax[tpu]' -f https://storage.googleapis.com/jax-releases/libtpu_releases.html || '${ER_REMOTE_ROOT}/.venv/bin/pip' install -q numpy ml_dtypes jax jaxlib
     fi
-    '${ER_REMOTE_ROOT}/.venv/bin/pip' install -q numpy ml_dtypes 'jax[tpu]' -f https://storage.googleapis.com/jax-releases/libtpu_releases.html || '${ER_REMOTE_ROOT}/.venv/bin/pip' install -q numpy ml_dtypes jax jaxlib
+    _dj_py='${ER_REMOTE_ROOT}/.venv/bin/python'
   fi
-  _dj_py='${ER_REMOTE_ROOT}/.venv/bin/python'
 fi
 _dj_lib='${ER_REMOTE_ROOT}/target/release/libtpu.so'
 if [ ! -f \"\${_dj_lib}\" ] && [ -f '${ER_REMOTE_ROOT}/target/release/libtpu.dylib' ]; then
   _dj_lib='${ER_REMOTE_ROOT}/target/release/libtpu.dylib'
 fi
-PYTHONPATH=. \"\${_dj_py}\" scripts/live_jax_differential.py --rs-lib \"\${_dj_lib}\" --rounds 2 ${_dj_extra_flags} --output '${ER_REMOTE_ROOT}/results/jax_differential_report.json' --python \"\${_dj_py}\""
+PYTHONPATH=. \"\${_dj_py}\" scripts/live_jax_differential.py --rs-lib \"\${_dj_lib}\" --rounds 2 ${_dj_extra_flags} --output '${ER_REMOTE_ROOT}/results/jax_differential_report.json' --python \"\${_dj_py}\"
+${_dj_prov_snip}"
   er_exec_logged 'diff_jax' "${_dj_cmd}"
   if [ "${ER_DRY_RUN}" != '1' ] && [ -f "${ER_HOST_LOG_DIR}/results/jax_differential_report.json" ] && [ -f "${ER_REPO_DIR}/scripts/update_benchmarks.py" ] && [ -f "${ER_REPO_DIR}/BENCHMARKS.md" ] && command -v python3 >/dev/null 2>&1; then
-    python3 "${ER_REPO_DIR}/scripts/update_benchmarks.py" --benchmarks-md "${ER_REPO_DIR}/BENCHMARKS.md" --ingest-diff-report "${ER_HOST_LOG_DIR}/results/jax_differential_report.json"
+    _dj_warm_arg=''
+    if [ -f "${ER_HOST_LOG_DIR}/results/warm_gemm.log" ]; then
+      set -- --warm-log "${ER_HOST_LOG_DIR}/results/warm_gemm.log"
+    else
+      set --
+    fi
+    PYTHONPATH="${ER_REPO_DIR}/python" python3 "${ER_REPO_DIR}/scripts/update_benchmarks.py" --benchmarks-md "${ER_REPO_DIR}/BENCHMARKS.md" --ingest-diff-report "${ER_HOST_LOG_DIR}/results/jax_differential_report.json" "$@"
   fi
 }
 
 # ## er_action_diff_matrix
-# Iterates across multi-zone/multi-accelerator matrix targets (`v4-8`, `v5litepod-4`/`v5e`, `v5p-8`, `v6e-4`/`v6e-8`), running cold+warm `diff-jax`, syncing `./logs/<vm_name>/results/`, updating `BENCHMARKS.md`, and deprovisioning cleanly.
+# Iterates across 4-generation Cloud TPU matrix targets (`us-central2-b:v4-8`, `europe-west4-b:v5litepod-4`, `us-east5-a:v5p-8`, `europe-west4-a:v6e-4`) with exponential-backoff spot retry, trapped per-leg `deprovision` cleanup, strictly local `./logs/diff-matrix/<sku>/` syncing, and `BENCHMARKS.md` re-ingestion.
 er_action_diff_matrix() {
-  _dm_csv="${ER_MATRIX_CSV:-v4-8,v5litepod-4,v5p-8,v6e-4}"
+  _dm_csv="${ER_MATRIX_CSV:-us-central2-b:v4-8,europe-west4-b:v5litepod-4,us-east5-a:v5p-8,europe-west4-a:v6e-4}"
   _dm_base_vm="${ER_INSTANCE}"
   _dm_log_root="${ER_REPO_DIR}/logs"
   if [ "${ER_EXPLICIT_HOST_LOG_DIR:-0}" = '1' ]; then
     _dm_log_root="${ER_HOST_LOG_DIR}"
   fi
+  _dm_matrix_dir="${_dm_log_root}/diff-matrix"
+  mkdir -p "${_dm_matrix_dir}"
   _dm_overall_rc=0
   _dm_old_ifs="${IFS}"
   IFS=','
@@ -2704,25 +2826,28 @@ er_action_diff_matrix() {
     ER_HOST_LOG_DIR="${_dm_log_root}/${ER_INSTANCE}"
     ER_SKIP_SYNC_TO='0'
     er_ensure_host_dirs
+    mkdir -p "${_dm_matrix_dir}/${_dm_slug}"
     er_log_info "[diff-matrix] Starting matrix leg instance=${ER_INSTANCE} zone=${ER_ZONE} accelerator=${ER_ACCELERATOR_TYPE}"
-    trap 'subcommand_deprovision || true' INT TERM
+    trap 'subcommand_deprovision || true' EXIT INT TERM
     _dm_prov_ok=0
-    for _dm_try in 1 2; do
+    for _dm_try in 1 2 3; do
       if subcommand_provision; then
         _dm_prov_ok=1
         break
       fi
-      if [ "${ER_DRY_RUN}" = '1' ] || [ "${_dm_try}" -ge 2 ]; then
+      if [ "${ER_DRY_RUN}" = '1' ] || [ "${_dm_try}" -ge 3 ]; then
         break
       fi
-      er_log_warn "[diff-matrix] Spot/capacity retry ${_dm_try}/2 for ${ER_INSTANCE} (${ER_ZONE}/${ER_ACCELERATOR_TYPE})..."
+      _dm_backoff=$((1 << _dm_try))
+      er_log_warn "[diff-matrix] Spot/capacity retry ${_dm_try}/3 (backoff=${_dm_backoff}s) for ${ER_INSTANCE} (${ER_ZONE}/${ER_ACCELERATOR_TYPE})..."
       subcommand_deprovision || true
+      sleep "${_dm_backoff}"
     done
     if [ "${_dm_prov_ok}" -ne 1 ]; then
       er_log_warn "[diff-matrix] Provision failed for ${ER_INSTANCE} (${ER_ZONE}/${ER_ACCELERATOR_TYPE}); continuing cleanup."
       _dm_overall_rc=1
       subcommand_deprovision || true
-      trap - INT TERM
+      trap - EXIT INT TERM
       continue
     fi
     _dm_leg_rc=0
@@ -2732,15 +2857,38 @@ er_action_diff_matrix() {
     fi
     if [ "${_dm_leg_rc}" -eq 0 ]; then
       ER_SKIP_SYNC_TO='1'
-      er_action_diff_jax || _dm_leg_rc=$?
+      if [ "${ER_WITH_FRAMEWORKS:-0}" = '1' ]; then
+        if [ -z "${ER_LLM_HIDDEN_DIM:-}" ]; then
+          ER_LLM_HIDDEN_DIM='4096'
+        fi
+        er_action_build_remote || _dm_leg_rc=$?
+        if [ "${_dm_leg_rc}" -eq 0 ]; then
+          er_action_setup_frameworks_remote || _dm_leg_rc=$?
+        fi
+        if [ "${_dm_leg_rc}" -eq 0 ]; then
+          er_action_diff_frameworks || _dm_leg_rc=$?
+        fi
+      else
+        er_action_diff_jax || _dm_leg_rc=$?
+      fi
     fi
     er_action_sync_from || true
+    for _dm_art in "${ER_HOST_LOG_DIR}/results/"*; do
+      if [ -f "${_dm_art}" ]; then
+        cp -f "${_dm_art}" "${_dm_matrix_dir}/${_dm_slug}/"
+      fi
+    done
     subcommand_deprovision || _dm_leg_rc=1
-    trap - INT TERM
+    trap - EXIT INT TERM
     if [ "${_dm_leg_rc}" -ne 0 ]; then
       _dm_overall_rc=1
     fi
   done
+  if [ "${ER_DRY_RUN}" != '1' ] && [ -f "${ER_REPO_DIR}/scripts/update_benchmarks.py" ] && [ -f "${ER_REPO_DIR}/BENCHMARKS.md" ] && command -v python3 >/dev/null 2>&1; then
+    if find "${_dm_matrix_dir}" -name 'jax_differential_report.json' 2>/dev/null | grep -q 'jax_differential_report.json'; then
+      PYTHONPATH="${ER_REPO_DIR}/python" python3 "${ER_REPO_DIR}/scripts/update_benchmarks.py" --benchmarks-md "${ER_REPO_DIR}/BENCHMARKS.md" --ingest-matrix-dir "${_dm_matrix_dir}"
+    fi
+  fi
   ER_INSTANCE="${_dm_base_vm}"
   return "${_dm_overall_rc}"
 }
@@ -2978,8 +3126,10 @@ main_experiment_runner() {
   ER_POLL_INTERVAL_SEC="${LIBTPU_EXP_POLL_INTERVAL_SEC:-${TPU_WAIT_POLL_SEC:-10}}"
   ER_TIMEOUT_SEC="${LIBTPU_EXP_TIMEOUT_SEC:-${TPU_WAIT_TIMEOUT_SEC:-3600}}"
   ER_SUBSUITES="${LIBTPU_RS_SUBSUITES:-}"
-  ER_MATRIX_CSV="${LIBTPU_RS_MATRIX_CSV:-v4-8,v5litepod-4,v5p-8,v6e-4}"
+  ER_MATRIX_CSV="${LIBTPU_RS_MATRIX_CSV:-us-central2-b:v4-8,europe-west4-b:v5litepod-4,us-east5-a:v5p-8,europe-west4-a:v6e-4}"
   ER_INCLUDE_LLM_SCALE="${LIBTPU_RS_INCLUDE_LLM_SCALE:-0}"
+  ER_WITH_FRAMEWORKS="${LIBTPU_RS_WITH_FRAMEWORKS:-0}"
+  ER_LLM_HIDDEN_DIM="${LIBTPU_RS_LLM_HIDDEN_DIM:-}"
   ER_WARM_RUNS="${LIBTPU_RS_WARM_RUNS:-5}"
   ER_EXPLICIT_HOST_LOG_DIR='0'
   if [ -n "${ER_HOST_LOG_DIR}" ]; then
@@ -3179,6 +3329,9 @@ main_experiment_runner() {
       --matrix=*) ER_MATRIX_CSV="${1#*=}"; shift ;;
       --matrix) ER_MATRIX_CSV="$2"; shift 2 ;;
       --include-llm-scale) ER_INCLUDE_LLM_SCALE='1'; shift ;;
+      --with-frameworks) ER_WITH_FRAMEWORKS='1'; shift ;;
+      --llm-hidden-dim=*) ER_LLM_HIDDEN_DIM="${1#*=}"; shift ;;
+      --llm-hidden-dim) ER_LLM_HIDDEN_DIM="$2"; shift 2 ;;
       --warm-runs=*) ER_WARM_RUNS="${1#*=}"; shift ;;
       --warm-runs) ER_WARM_RUNS="$2"; shift 2 ;;
       --warmup=*) ER_WARMUP="${1#*=}"; shift ;;

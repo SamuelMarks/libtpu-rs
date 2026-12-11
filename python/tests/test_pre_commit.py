@@ -1410,8 +1410,13 @@ def test_verify_workspace_ast_invariants(tmp_path: Path) -> None:
 
     py_dir = tmp_path / "python"
     py_dir.mkdir(parents=True)
-    (py_dir / "bad.py").write_text("x = 1  # pragma:" + " no cover\n", encoding="utf-8")
-    (py_dir / "good.py").write_text('"""Doc."""\nx = 2\n', encoding="utf-8")
+    (py_dir / "bad.py").write_text(
+        "x = 1  # pragma:" + " no cover\ny = 2  # type:" + " ignore\n",
+        encoding="utf-8",
+    )
+    (py_dir / "good.py").write_text(
+        '"""Doc."""\nx = 2  # type: ignore[assignment]\n', encoding="utf-8"
+    )
 
     errs = pc.verify_workspace_ast_invariants(tmp_path)
     assert any("banned dependency 'anyhow'" in e for e in errs)
@@ -1423,6 +1428,7 @@ def test_verify_workspace_ast_invariants(tmp_path: Path) -> None:
     assert any("unwrap" in e for e in errs)
     assert any("missing Doxygen `@file` header" in e for e in errs)
     assert any("forbidden pragma no cover" in e for e in errs)
+    assert any("forbidden untyped # type: ignore" in e for e in errs)
     assert pc.hook_clippy(tmp_path) == 1
 
     # Verify unwrap inside #[cfg(test)] is also caught and pointer heuristics are detected

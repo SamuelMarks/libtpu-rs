@@ -49,8 +49,10 @@ pub use self::eval::{
     invoke_custom_call_handler, register_custom_call_handler, unregister_custom_call_handler,
 };
 pub use self::iommu::{
-    BuddySlabHbmAllocator, DmaBufPeerRecord, DmaBufPeerRegistry, GasketIommuSession,
-    HugepageStagingPool, PinnedDmaBuffer, VfioIommuSession,
+    BAR2_HUGEPAGE_ALIGNMENT_BYTES, BuddySlabHbmAllocator, DIRECT_BAR2_P2P_THRESHOLD_BYTES,
+    DmaBufPeerRecord, DmaBufPeerRegistry, GasketIommuSession, HugepageStagingPool,
+    MAX_PINNED_BAR_VMAS_PER_CHIP, PinnedDmaBuffer, VfioBar2ApertureRegistry, VfioBar2PinnedWindow,
+    VfioBar2PinningStats, VfioIommuSession, VfioP2pDmaPort,
 };
 pub use self::linux::{
     AsicTeardownSummary, BAR0_CSR_ERROR_COLLECTOR_SOURCES, Bar2ApertureStatus,
@@ -69,11 +71,17 @@ pub use self::pci::{
 };
 pub use self::pcie::{
     AsicSequencerBringUpConfig, AsicSequencerBringUpMachine, AsicSequencerBringUpReport,
-    Bar0CsrReader, GoldenCsrTraceStep, GoldenCsrTraceStepKind, HardwareCsrProber,
-    IciPortHardwareStatus, MicrocodeUploadPort, PCIE_DEVSTA_FATAL_ERR, PCIE_DEVSTA_UNSUPP_REQ,
-    PcieBarResource, PostFlrMicrocodeHandshakeReport, ProbedChipCsrIdentity, SequencerBringUpPort,
-    SysfsPcieEnumerator, SysfsTpuPcieFunction, golden_csr_trace_fixture, read_sysfs_accel_flag,
-    read_sysfs_pcie_device_status, verify_sysfs_devices_unowned,
+    BAR0_CSR_PMU_HBM_READ_BYTES, BAR0_CSR_PMU_HBM_WRITE_BYTES, BAR0_CSR_PMU_ICI_CREDIT_STALLS,
+    BAR0_CSR_PMU_ICI_FEC_CORRECTED, BAR0_CSR_PMU_ICI_RX_BYTES, BAR0_CSR_PMU_ICI_TX_BYTES,
+    BAR0_CSR_PMU_MXU_BUSY_CYCLES, BAR0_CSR_PMU_SC_COALESCED_UPDATES,
+    BAR0_CSR_PMU_SC_SPMEM_DMA_CYCLES, BAR0_CSR_PMU_SC_UNIQUE_IDS, BAR0_CSR_PMU_TOTAL_STEP_CYCLES,
+    BAR0_CSR_PMU_VMEM_CONFLICT_STALLS, BAR0_CSR_PMU_VMEM_PEAK_BYTES, BAR0_CSR_PMU_VPU_BUSY_CYCLES,
+    Bar0CsrReader, Bar0PmuCounterSampler, GoldenCsrTraceStep, GoldenCsrTraceStepKind,
+    HardwareCsrProber, IciPortHardwareStatus, MicrocodeUploadPort, PCIE_DEVSTA_FATAL_ERR,
+    PCIE_DEVSTA_UNSUPP_REQ, PcieBarResource, PmuCounterReaderPort, PostFlrMicrocodeHandshakeReport,
+    ProbedChipCsrIdentity, SequencerBringUpPort, SysfsPcieEnumerator, SysfsTpuPcieFunction,
+    configure_sysfs_reset_on_open_policy, golden_csr_trace_fixture, read_sysfs_accel_flag,
+    read_sysfs_pcie_device_status, restore_sysfs_reset_on_open, verify_sysfs_devices_unowned,
 };
 pub use self::registers::{
     BAR0_CSR_DUTY_CYCLE_PERCENT, BAR0_CSR_HBM_DMA_RING_HEAD, BAR0_CSR_HBM_DMA_RING_TAIL,
@@ -118,6 +126,10 @@ pub use crate::runtime_state::{SharedTpuRuntimeState, global_shared_runtime_stat
 use crate::compiler::CompiledProgram;
 use crate::error::LibTpuResult;
 use crate::types::{ByteSize, DeviceAddress, DeviceId, MemoryKind};
+
+/// Stack-inline (`<= 16` outputs) optional host-resident output byte buffers returned by
+/// [`TpuHal::execute_program_with_cached_outputs`].
+pub type CachedProgramOutputs = smallvec::SmallVec<[Option<Vec<u8>>; 16]>;
 
 /// Hardware Abstraction Layer trait for TPU device discovery, HBM allocation, DMA transfers,
 /// and program execution.
@@ -240,6 +252,34 @@ pub trait TpuHal: Send + Sync + std::fmt::Debug {
         inputs: &[DeviceAddress],
         outputs: &[DeviceAddress],
     ) -> LibTpuResult<()>;
+
+    /// Executes `program` on `device_id` and optionally returns host-resident output byte slabs
+    /// (`<= max_cached_bytes` per output) so [`crate::pjrt::PjrtCoreBuffer`] can populate its
+    /// lock-free pooled `AlignedTensorSlab` readout cache without a second D2H round-trip.
+    ///
+    /// # Arguments
+    ///
+    /// * `device_id` - Target logical TPU device.
+    /// * `program` - Lowered TPU program.
+    /// * `inputs` - Slice of input buffer [`DeviceAddress`] handles.
+    /// * `outputs` - Slice of output buffer [`DeviceAddress`] handles.
+    /// * `max_cached_bytes` - Maximum byte length per output eligible for inline/pooled slab caching.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`crate::error::LibTpuError::ExecutionFailed`] if the device is poisoned or buffers are invalid.
+    fn execute_program_with_cached_outputs(
+        &self,
+        device_id: DeviceId,
+        program: &CompiledProgram,
+        inputs: &[DeviceAddress],
+        outputs: &[DeviceAddress],
+        max_cached_bytes: usize,
+    ) -> LibTpuResult<Option<CachedProgramOutputs>> {
+        let _ = max_cached_bytes;
+        self.execute_program(device_id, program, inputs, outputs)?;
+        Ok(None)
+    }
 
     /// Queries HBM memory allocation statistics for `device_id`.
     ///

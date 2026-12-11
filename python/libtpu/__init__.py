@@ -403,6 +403,8 @@ def _cargo_target_roots(repo_root: Path) -> list[Path]:
     if env_target:
         roots.append(Path(env_target))
     roots.append(repo_root.parent / "shared-cargo-target" / "global-target")
+    roots.append(repo_root.parent / "target")
+    roots.append(repo_root.parent / "results")
     roots.append(repo_root / "target")
     return roots
 

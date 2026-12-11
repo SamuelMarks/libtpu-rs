@@ -11,6 +11,8 @@ import re
 from pathlib import Path
 from typing import TypedDict
 
+from libtpu.sdk.tpumonitoring import PmuTelemetrySnapshot, get_pmu_telemetry_snapshot
+
 
 class CompilerMetadataReport(TypedDict):
     """Sanitized compiler metadata dictionary returned by `read_compiler_metadata`."""
@@ -819,11 +821,66 @@ def _parse_stall_artifact_metadata(data: bytes) -> StallArtifactMetadataDict:
     return out
 
 
-def read_stall_summaries(path: str | os.PathLike[str]) -> StallSummaryReportDict:
-    """Read an `AllCoreStateSummaries` binary proto from disk.
+def evaluate_stepwatch_pmu_stall_triggers(
+    snapshot: PmuTelemetrySnapshot,
+    *,
+    vmem_conflict_stall_threshold: int = 10_000,
+    ici_credit_stall_threshold: int = 10_000,
+) -> list[StallTriggerInfoDict]:
+    """Evaluates hardware `PMU` stall thresholds into `Stepwatch` `StallTriggerInfoDict` records.
+
+    Args:
+        snapshot: Sampled per-chip `PmuTelemetrySnapshot`.
+        vmem_conflict_stall_threshold: Minimum `vmem_bank_conflict_stalls` to emit a trigger.
+        ici_credit_stall_threshold: Minimum `ici_credit_stall_cycles` to emit a trigger.
+
+    Returns:
+        List of `StallTriggerInfoDict` entries for exceeded hardware `PMU` thresholds.
+    """
+    triggers: list[StallTriggerInfoDict] = []
+    if snapshot.vmem_bank_conflict_stalls >= vmem_conflict_stall_threshold:
+        triggers.append(
+            {
+                "source": "STEPWATCH_PMU_VMEM_BANK_CONFLICT",
+                "description": (
+                    f"Device {snapshot.device_id} VMEM bank-conflict stalls "
+                    f"({snapshot.vmem_bank_conflict_stalls}) >= {vmem_conflict_stall_threshold}"
+                ),
+                "timeout_ms": 0,
+                "posted_host_id": 0,
+                "trigger_time_unix_micros": 0,
+            }
+        )
+    if snapshot.ici_credit_stall_cycles >= ici_credit_stall_threshold:
+        triggers.append(
+            {
+                "source": "STEPWATCH_PMU_ICI_CREDIT_BACKPRESSURE",
+                "description": (
+                    f"Device {snapshot.device_id} ICI credit stall cycles "
+                    f"({snapshot.ici_credit_stall_cycles}) >= {ici_credit_stall_threshold}"
+                ),
+                "timeout_ms": 0,
+                "posted_host_id": 0,
+                "trigger_time_unix_micros": 0,
+            }
+        )
+    return triggers
+
+
+def read_stall_summaries(
+    path: str | os.PathLike[str],
+    *,
+    include_live_pmu_triggers: bool = False,
+    vmem_conflict_stall_threshold: int = 10_000,
+    ici_credit_stall_threshold: int = 10_000,
+) -> StallSummaryReportDict:
+    """Read an `AllCoreStateSummaries` proto from disk with optional `Stepwatch` `PMU` checks.
 
     Args:
         path: Path to the `tpu_stall_summary_*.pb` file.
+        include_live_pmu_triggers: Whether to evaluate live hardware `PMU` stall thresholds.
+        vmem_conflict_stall_threshold: Minimum `vmem_bank_conflict_stalls` triggering `Stepwatch`.
+        ici_credit_stall_threshold: Minimum `ici_credit_stall_cycles` triggering `Stepwatch`.
 
     Returns:
         A dict with per-core sequencer state and stall artifact metadata.
@@ -854,6 +911,28 @@ def read_stall_summaries(path: str | os.PathLike[str]) -> StallSummaryReportDict
                 artifact_metadata = _parse_stall_artifact_metadata(val)
     except ValueError as err:
         raise ValueError(f"Failed to parse AllCoreStateSummaries from {file_path}") from err
+
+    if include_live_pmu_triggers:
+        pmu_triggers = evaluate_stepwatch_pmu_stall_triggers(
+            get_pmu_telemetry_snapshot(0),
+            vmem_conflict_stall_threshold=vmem_conflict_stall_threshold,
+            ici_credit_stall_threshold=ici_credit_stall_threshold,
+        )
+        if pmu_triggers:
+            if artifact_metadata is None:
+                artifact_metadata = {
+                    "harvest_start_time_unix_micros": 0,
+                    "harvest_end_time_unix_micros": 0,
+                    "hostname": "tpu-worker-0",
+                    "pid": os.getpid(),
+                    "local_host_id": 0,
+                    "host_count": 1,
+                    "chips_per_host": 4,
+                    "libtpu_build": "0.0.54",
+                    "triggers": list(pmu_triggers),
+                }
+            else:
+                artifact_metadata["triggers"].extend(pmu_triggers)
 
     out: StallSummaryReportDict = {"core_states": core_states}
     if artifact_metadata is not None:
@@ -1214,6 +1293,7 @@ __all__: list[str] = [
     "StallTriggerInfoDict",
     "compute_torus_route_hops",
     "emit_proto_schema",
+    "evaluate_stepwatch_pmu_stall_triggers",
     "invoke_coordination_grpc",
     "protodesc_cold_file_count",
     "read_compiler_metadata",

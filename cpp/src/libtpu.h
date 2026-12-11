@@ -5281,6 +5281,108 @@ typedef struct LibTpuSiliconFrontierTelemetry {
 LibTpuCStatus libtpu_rs_query_silicon_frontier_telemetry(
     LibTpuSiliconFrontierTelemetry *out_telemetry);
 
+/**
+ * @brief Fixed-layout 152-byte per-chip hardware `PMU` and systolic `XSpace`
+ * counter snapshot (`LibTpuPmuTelemetrySnapshot`).
+ */
+typedef struct LibTpuPmuTelemetrySnapshot {
+  /** @brief Logical TPU device ordinal (`0..64`). */
+  uint32_t device_id;
+  /** @brief `MXU` systolic utilization in basis points (`0..=10000`). */
+  uint16_t mxu_utilization_bps;
+  /** @brief `HBM` bandwidth occupancy vs. SKU peak in basis points
+   * (`0..=10000`). */
+  uint16_t hbm_occupancy_bps;
+  /** @brief Active systolic `MXU` multiply-accumulate cycles. */
+  uint64_t mxu_busy_cycles;
+  /** @brief Active `VPU` vector / `EUP` pipeline cycles. */
+  uint64_t vpu_busy_cycles;
+  /** @brief Total elapsed device step clock cycles. */
+  uint64_t total_step_cycles;
+  /** @brief Cumulative `HBM` read byte volume. */
+  uint64_t hbm_read_bytes;
+  /** @brief Cumulative `HBM` write byte volume. */
+  uint64_t hbm_write_bytes;
+  /** @brief Effective `HBM` bandwidth in hundredths of `GB/s` (`GB/s * 100`).
+   */
+  uint64_t hbm_bw_gbps_x100;
+  /** @brief Cumulative `VMEM` scratchpad SRAM bank-conflict stall cycles. */
+  uint64_t vmem_bank_conflict_stalls;
+  /** @brief High-water mark of scoped `VMEM` scratchpad bytes used. */
+  uint64_t vmem_peak_bytes;
+  /** @brief Deduplicated unique embedding row IDs processed by `SC0..SC3`. */
+  uint64_t sc_unique_ids;
+  /** @brief Raw COO scatter updates coalesced by `SC0..SC3`. */
+  uint64_t sc_coalesced_updates;
+  /** @brief Active `SC0..SC3` `SPMEM` DMA clock cycles. */
+  uint64_t sc_spmem_dma_cycles;
+  /** @brief Cumulative outbound `ICI` router payload bytes across ports `0..6`.
+   */
+  uint64_t ici_tx_bytes;
+  /** @brief Cumulative inbound `ICI` router payload bytes across ports `0..6`.
+   */
+  uint64_t ici_rx_bytes;
+  /** @brief Cumulative `ICI` virtual-channel credit backpressure stall cycles.
+   */
+  uint64_t ici_credit_stall_cycles;
+  /** @brief Cumulative corrected optical `ICI` FEC symbol errors. */
+  uint64_t ici_fec_corrected;
+  /** @brief Cumulative host-to-device bytes transferred via pinned `VFIO` BAR2
+   * / hugepage windows. */
+  uint64_t h2d_pinned_bytes;
+  /** @brief Cumulative zero-copy direct BAR2 P2P and buffer-donation hits. */
+  uint64_t h2d_zero_copy_hits;
+  /** @brief Cumulative `HugepageStagingPool` arena hits. */
+  uint64_t h2d_hugepage_arena_hits;
+} LibTpuPmuTelemetrySnapshot;
+
+/**
+ * @brief Copies a 152-byte `LibTpuPmuTelemetrySnapshot` for `device_id`
+ * (`0..64`) into `out_snapshot` (`libtpu_rs_get_pmu_telemetry_snapshot`).
+ * @param device_id Target logical TPU device ordinal (`0..64`).
+ * @param out_snapshot Writable pointer to `LibTpuPmuTelemetrySnapshot`.
+ * @return `LibTpuCStatus` (`code == 0` on success).
+ */
+LibTpuCStatus
+libtpu_rs_get_pmu_telemetry_snapshot(uint32_t device_id,
+                                     LibTpuPmuTelemetrySnapshot *out_snapshot);
+
+/**
+ * @brief Fixed-layout 48-byte `VFIO_IOMMU_MAP_DMA` / `GASKET` BAR2 hugepage
+ * pinning statistics (`LibTpuVfioBar2PinningStats`).
+ */
+typedef struct LibTpuVfioBar2PinningStats {
+  /** @brief Number of active pinned BAR2 hugepage windows across all chips. */
+  uint32_t pinned_windows_active;
+  /** @brief Number of per-chip arenas bound strictly to chip-local NUMA sockets
+   * via `MPOL_BIND`. */
+  uint32_t numa_bound_arenas;
+  /** @brief Peak BAR VMA count observed on any single chip (`<= 2`). */
+  uint32_t max_bar_vmas_per_chip;
+  /** @brief Explicit 4-byte alignment padding (`0`). */
+  uint32_t reserved_pad;
+  /** @brief Total bytes currently pinned across active BAR2 windows. */
+  uint64_t pinned_bytes_total;
+  /** @brief Count of `>= 16 MiB` H2D transfers routed through direct BAR2 P2P
+   * windows. */
+  uint64_t direct_p2p_transfers;
+  /** @brief Cumulative payload bytes transferred via direct BAR2 P2P windows.
+   */
+  uint64_t direct_p2p_bytes;
+  /** @brief Count of H2D transfers that fell back cleanly to
+   * `HugepageStagingPool`. */
+  uint64_t hugepage_fallback_transfers;
+} LibTpuVfioBar2PinningStats;
+
+/**
+ * @brief Copies a 48-byte `LibTpuVfioBar2PinningStats` snapshot into
+ * `out_stats` (`libtpu_rs_get_vfio_bar2_stats`).
+ * @param out_stats Writable pointer to `LibTpuVfioBar2PinningStats`.
+ * @return `LibTpuCStatus` (`code == 0` on success).
+ */
+LibTpuCStatus
+libtpu_rs_get_vfio_bar2_stats(LibTpuVfioBar2PinningStats *out_stats);
+
 /** @cond INTERNAL */
 #if defined(__cplusplus)
 static_assert(sizeof(PJRT_Extension_Base) == 24, "PJRT_Extension_Base == 24");
@@ -5407,6 +5509,10 @@ static_assert(sizeof(LibTpuGraduationTelemetry) == 64,
               "LibTpuGraduationTelemetry == 64");
 static_assert(sizeof(LibTpuSiliconFrontierTelemetry) == 64,
               "LibTpuSiliconFrontierTelemetry == 64");
+static_assert(sizeof(LibTpuPmuTelemetrySnapshot) == 152,
+              "LibTpuPmuTelemetrySnapshot == 152");
+static_assert(sizeof(LibTpuVfioBar2PinningStats) == 48,
+              "LibTpuVfioBar2PinningStats == 48");
 #elif defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L
 _Static_assert(sizeof(PJRT_Extension_Base) == 24, "PJRT_Extension_Base == 24");
 _Static_assert(sizeof(PJRT_Api_Version) == 24, "PJRT_Api_Version == 24");
@@ -5444,6 +5550,10 @@ _Static_assert(sizeof(LibTpuGraduationTelemetry) == 64,
                "LibTpuGraduationTelemetry == 64");
 _Static_assert(sizeof(LibTpuSiliconFrontierTelemetry) == 64,
                "LibTpuSiliconFrontierTelemetry == 64");
+_Static_assert(sizeof(LibTpuPmuTelemetrySnapshot) == 152,
+               "LibTpuPmuTelemetrySnapshot == 152");
+_Static_assert(sizeof(LibTpuVfioBar2PinningStats) == 48,
+               "LibTpuVfioBar2PinningStats == 48");
 #endif
 /** @endcond */
 

@@ -14,7 +14,8 @@ use crate::proto::{
 };
 pub use crate::runtime_state::{
     CoreProgramSummary, DebugCallbackEntry, DebugCallbackInvoker, RecordedTraceSpan,
-    SharedDeviceHbmSnapshot, SharedTpuRuntimeState, TracePlaneKind, global_shared_runtime_state,
+    SharedDeviceHbmSnapshot, SharedTpuRuntimeState, TpuPmuTelemetrySnapshot, TracePlaneKind,
+    VfioBar2PinningStats, global_shared_runtime_state,
 };
 use crate::types::{
     ByteSize, CallbackId, ChipCoordinates, DeviceAddress, DeviceId, MemoryKind, TpuGeneration,
@@ -196,6 +197,114 @@ impl Default for TpuCoreProfiler {
     }
 }
 
+/// Canonical `tensorflow.profiler.XStatMetadataProto` `(id, name, description)` descriptors
+/// emitted onto `/device:TPU:0..N` and `/ici:Router` planes.
+const XPLANE_STAT_METADATA_SPECS: &[(i64, &str, &str)] = &[
+    (1, "recorded_events", "Total recorded hardware events"),
+    (2, "llo_bundle_pc", "DeepSea VLIW program counter"),
+    (3, "flops", "Floating-point operations executed"),
+    (4, "bytes_accessed", "HBM/VMEM bytes accessed"),
+    (5, "vmem_bytes", "Scoped VMEM scratchpad usage in bytes"),
+    (6, "dma_channel", "Hardware DMA engine ring channel"),
+    (7, "ici_link_id", "Optical ICI link identifier"),
+    (8, "duty_cycle_pct", "TensorCore MXU duty cycle percentage"),
+    (
+        9,
+        "pmu_mxu_busy_cycles",
+        "Hardware PMU active MXU systolic multiply-accumulate cycles",
+    ),
+    (
+        10,
+        "pmu_mxu_utilization_bps",
+        "Hardware PMU MXU systolic utilization in basis points (0..=10000)",
+    ),
+    (
+        11,
+        "pmu_vpu_busy_cycles",
+        "Hardware PMU active VPU vector pipeline cycles",
+    ),
+    (
+        12,
+        "pmu_hbm_read_bytes",
+        "Hardware PMU cumulative HBM read bytes",
+    ),
+    (
+        13,
+        "pmu_hbm_write_bytes",
+        "Hardware PMU cumulative HBM write bytes",
+    ),
+    (
+        14,
+        "pmu_hbm_bw_gbps",
+        "Hardware PMU effective HBM bandwidth in GB/s",
+    ),
+    (
+        15,
+        "pmu_hbm_occupancy_bps",
+        "Hardware PMU HBM bandwidth occupancy vs SKU peak in basis points",
+    ),
+    (
+        16,
+        "pmu_vmem_bank_conflict_stalls",
+        "Hardware PMU VMEM scratchpad SRAM bank-conflict stall cycles",
+    ),
+    (
+        17,
+        "pmu_vmem_peak_bytes",
+        "Hardware PMU scoped VMEM scratchpad high-water bytes",
+    ),
+    (
+        18,
+        "pmu_sc_unique_ids",
+        "Hardware PMU SparseCore SC0..SC3 deduplicated unique IDs",
+    ),
+    (
+        19,
+        "pmu_sc_coalesced_updates",
+        "Hardware PMU SparseCore SC0..SC3 coalesced COO updates",
+    ),
+    (
+        20,
+        "pmu_sc_spmem_dma_cycles",
+        "Hardware PMU SparseCore SC0..SC3 active SPMEM DMA cycles",
+    ),
+    (
+        21,
+        "pmu_ici_tx_bytes",
+        "Hardware PMU optical ICI router outbound TX bytes",
+    ),
+    (
+        22,
+        "pmu_ici_rx_bytes",
+        "Hardware PMU optical ICI router inbound RX bytes",
+    ),
+    (
+        23,
+        "pmu_ici_credit_stall_cycles",
+        "Hardware PMU optical ICI credit backpressure stall cycles",
+    ),
+    (
+        24,
+        "pmu_ici_fec_corrected",
+        "Hardware PMU optical ICI corrected FEC symbol errors",
+    ),
+    (
+        25,
+        "pmu_h2d_pinned_bytes",
+        "Hardware PMU pinned VFIO BAR2 and hugepage H2D bytes",
+    ),
+    (
+        26,
+        "pmu_h2d_zero_copy_hits",
+        "Hardware PMU zero-copy BAR2 P2P and buffer-donation hits",
+    ),
+    (
+        27,
+        "pmu_h2d_hugepage_arena_hits",
+        "Hardware PMU hugepage H2D staging arena hits",
+    ),
+];
+
 impl TpuCoreProfiler {
     /// Creates a new inactive [`TpuCoreProfiler`] session attached to [`global_shared_runtime_state`].
     #[must_use]
@@ -304,20 +413,7 @@ impl TpuCoreProfiler {
             );
         }
         let mut stat_metadata = BTreeMap::new();
-        for (id, name, desc) in [
-            (1_i64, "recorded_events", "Total recorded hardware events"),
-            (2_i64, "llo_bundle_pc", "DeepSea VLIW program counter"),
-            (3_i64, "flops", "Floating-point operations executed"),
-            (4_i64, "bytes_accessed", "HBM/VMEM bytes accessed"),
-            (5_i64, "vmem_bytes", "Scoped VMEM scratchpad usage in bytes"),
-            (6_i64, "dma_channel", "Hardware DMA engine ring channel"),
-            (7_i64, "ici_link_id", "Optical ICI link identifier"),
-            (
-                8_i64,
-                "duty_cycle_pct",
-                "TensorCore MXU duty cycle percentage",
-            ),
-        ] {
+        for &(id, name, desc) in XPLANE_STAT_METADATA_SPECS {
             stat_metadata.insert(
                 id,
                 XStatMetadataProto {
@@ -362,8 +458,179 @@ impl TpuCoreProfiler {
         }
     }
 
+    /// Encodes all six [`crate::types::PmuCounterDomain`] hardware planes of `pmu` into plane-level
+    /// [`XStatProto`] records for `/device:TPU:<N>`.
+    ///
+    /// # Arguments
+    ///
+    /// * `count` - Total recorded hardware events on the plane.
+    /// * `pmu` - Sampled or synthesized [`TpuPmuTelemetrySnapshot`] for the chip.
+    fn build_device_pmu_xstats(count: i64, pmu: &TpuPmuTelemetrySnapshot) -> Vec<XStatProto> {
+        use crate::proto::x_stat::Value;
+        vec![
+            XStatProto {
+                metadata_id: 1,
+                value: Some(Value::Int64Value(count)),
+            },
+            XStatProto {
+                metadata_id: 8,
+                value: Some(Value::DoubleValue(pmu.mxu_utilization_pct())),
+            },
+            XStatProto {
+                metadata_id: 9,
+                value: Some(Value::Uint64Value(pmu.mxu_busy_cycles)),
+            },
+            XStatProto {
+                metadata_id: 10,
+                value: Some(Value::Uint64Value(u64::from(pmu.mxu_utilization_bps))),
+            },
+            XStatProto {
+                metadata_id: 11,
+                value: Some(Value::Uint64Value(pmu.vpu_busy_cycles)),
+            },
+            XStatProto {
+                metadata_id: 12,
+                value: Some(Value::Uint64Value(pmu.hbm_read_bytes)),
+            },
+            XStatProto {
+                metadata_id: 13,
+                value: Some(Value::Uint64Value(pmu.hbm_write_bytes)),
+            },
+            XStatProto {
+                metadata_id: 14,
+                value: Some(Value::DoubleValue(pmu.hbm_bw_gbps())),
+            },
+            XStatProto {
+                metadata_id: 15,
+                value: Some(Value::Uint64Value(u64::from(pmu.hbm_occupancy_bps))),
+            },
+            XStatProto {
+                metadata_id: 16,
+                value: Some(Value::Uint64Value(pmu.vmem_bank_conflict_stalls)),
+            },
+            XStatProto {
+                metadata_id: 17,
+                value: Some(Value::Uint64Value(pmu.vmem_peak_bytes)),
+            },
+            XStatProto {
+                metadata_id: 18,
+                value: Some(Value::Uint64Value(pmu.sc_unique_ids)),
+            },
+            XStatProto {
+                metadata_id: 19,
+                value: Some(Value::Uint64Value(pmu.sc_coalesced_updates)),
+            },
+            XStatProto {
+                metadata_id: 20,
+                value: Some(Value::Uint64Value(pmu.sc_spmem_dma_cycles)),
+            },
+            XStatProto {
+                metadata_id: 21,
+                value: Some(Value::Uint64Value(pmu.ici_tx_bytes)),
+            },
+            XStatProto {
+                metadata_id: 22,
+                value: Some(Value::Uint64Value(pmu.ici_rx_bytes)),
+            },
+            XStatProto {
+                metadata_id: 23,
+                value: Some(Value::Uint64Value(pmu.ici_credit_stall_cycles)),
+            },
+            XStatProto {
+                metadata_id: 24,
+                value: Some(Value::Uint64Value(pmu.ici_fec_corrected)),
+            },
+            XStatProto {
+                metadata_id: 25,
+                value: Some(Value::Uint64Value(pmu.h2d_pinned_bytes)),
+            },
+            XStatProto {
+                metadata_id: 26,
+                value: Some(Value::Uint64Value(pmu.h2d_zero_copy_hits)),
+            },
+            XStatProto {
+                metadata_id: 27,
+                value: Some(Value::Uint64Value(pmu.h2d_hugepage_arena_hits)),
+            },
+        ]
+    }
+
+    /// Builds the dedicated `/ici:Router` [`XPlaneProto`] exposing per-port (`0..6`) ICI throughput,
+    /// credit backpressure stall cycles, and corrected FEC counters.
+    ///
+    /// # Arguments
+    ///
+    /// * `plane_id` - Unique numeric `XPlaneProto` identifier.
+    /// * `event_metadata` - Canonical `XEventMetadataProto` map.
+    /// * `stat_metadata` - Canonical `XStatMetadataProto` map.
+    /// * `pmu` - Aggregated [`TpuPmuTelemetrySnapshot`] containing optical ICI counters.
+    fn build_ici_router_xplane(
+        plane_id: i64,
+        event_metadata: BTreeMap<i64, crate::proto::XEventMetadataProto>,
+        stat_metadata: BTreeMap<i64, crate::proto::XStatMetadataProto>,
+        pmu: &TpuPmuTelemetrySnapshot,
+    ) -> XPlaneProto {
+        use crate::proto::x_stat::Value;
+        let per_port_tx = pmu.ici_tx_bytes / 6;
+        let per_port_rx = pmu.ici_rx_bytes / 6;
+        let mut lines = Vec::with_capacity(6);
+        for port_idx in 0_i64..6_i64 {
+            let port_stats = vec![
+                XStatProto {
+                    metadata_id: 7,
+                    value: Some(Value::Int64Value(port_idx)),
+                },
+                XStatProto {
+                    metadata_id: 21,
+                    value: Some(Value::Uint64Value(per_port_tx)),
+                },
+                XStatProto {
+                    metadata_id: 22,
+                    value: Some(Value::Uint64Value(per_port_rx)),
+                },
+                XStatProto {
+                    metadata_id: 23,
+                    value: Some(Value::Uint64Value(pmu.ici_credit_stall_cycles)),
+                },
+            ];
+            lines.push(Self::build_xline(
+                port_idx,
+                &format!("ICI Port {port_idx}"),
+                200_000,
+                4,
+                port_stats,
+            ));
+        }
+        XPlaneProto {
+            id: plane_id,
+            name: String::from("/ici:Router"),
+            lines,
+            event_metadata,
+            stat_metadata,
+            stats: vec![
+                XStatProto {
+                    metadata_id: 21,
+                    value: Some(Value::Uint64Value(pmu.ici_tx_bytes)),
+                },
+                XStatProto {
+                    metadata_id: 22,
+                    value: Some(Value::Uint64Value(pmu.ici_rx_bytes)),
+                },
+                XStatProto {
+                    metadata_id: 23,
+                    value: Some(Value::Uint64Value(pmu.ici_credit_stall_cycles)),
+                },
+                XStatProto {
+                    metadata_id: 24,
+                    value: Some(Value::Uint64Value(pmu.ici_fec_corrected)),
+                },
+            ],
+        }
+    }
+
     /// Serializes collected `tensorflow.profiler.XSpace` profiling data into wire-compatible protobuf bytes
-    /// (`TpuProfiler_CollectData`), incorporating live host and TPU trace spans from [`SharedTpuRuntimeState`].
+    /// (`TpuProfiler_CollectData`), incorporating live host and TPU trace spans plus all six hardware `PMU`
+    /// counter planes across `/device:TPU:0..N` and `/ici:Router` from [`SharedTpuRuntimeState`].
     #[must_use]
     #[allow(clippy::too_many_lines)]
     pub fn collect_xspace_bytes(&self) -> Vec<u8> {
@@ -388,8 +655,17 @@ impl TpuCoreProfiler {
             .saturating_add(dev_to_dev);
         let rec_vmem = self.vmem_bytes.load(Ordering::Relaxed);
         let rec_bundles = self.bundles_retired.load(Ordering::Relaxed);
+        if rec_vmem > 0 {
+            self.runtime_state
+                .record_vmem_scratchpad_activity(rec_vmem, crate::types::VmemBankConflictStalls(0));
+        }
+        let pmu_dev0 = self
+            .runtime_state
+            .pmu_telemetry_snapshot(DeviceId(0))
+            .unwrap_or_default();
 
-        let (mut tpu_event_meta, stat_metadata) = Self::build_xplane_metadata_maps();
+        let (base_tpu_event_meta, stat_metadata) = Self::build_xplane_metadata_maps();
+        let mut tpu_event_meta = base_tpu_event_meta.clone();
         let mut cpu_event_meta: BTreeMap<i64, XEventMetadataProto> = BTreeMap::new();
         cpu_event_meta.insert(
             1,
@@ -422,14 +698,56 @@ impl TpuCoreProfiler {
             },
             XStatProto {
                 metadata_id: 8,
-                value: Some(crate::proto::x_stat::Value::DoubleValue(98.5)),
+                value: Some(crate::proto::x_stat::Value::DoubleValue(
+                    pmu_dev0.mxu_utilization_pct(),
+                )),
             },
         ];
 
         let mut tpu_lane_0 = Self::build_xline(0, "TensorCore 0", 1_000_000, 1, tc_stats.clone());
-        let mut tpu_lane_1 = Self::build_xline(1, "TensorCore 1", 1_000_000, 1, tc_stats);
-        let mut tpu_lane_2 = Self::build_xline(2, "SparseCore 0", 500_000, 2, Vec::new());
-        let mut tpu_lane_3 = Self::build_xline(3, "DMA Engine", 250_000, 3, Vec::new());
+        let mut tpu_lane_1 = Self::build_xline(1, "TensorCore 1", 1_000_000, 1, tc_stats.clone());
+        let sc_stats = vec![
+            XStatProto {
+                metadata_id: 18,
+                value: Some(crate::proto::x_stat::Value::Uint64Value(
+                    pmu_dev0.sc_unique_ids,
+                )),
+            },
+            XStatProto {
+                metadata_id: 19,
+                value: Some(crate::proto::x_stat::Value::Uint64Value(
+                    pmu_dev0.sc_coalesced_updates,
+                )),
+            },
+            XStatProto {
+                metadata_id: 20,
+                value: Some(crate::proto::x_stat::Value::Uint64Value(
+                    pmu_dev0.sc_spmem_dma_cycles,
+                )),
+            },
+        ];
+        let dma_stats = vec![
+            XStatProto {
+                metadata_id: 12,
+                value: Some(crate::proto::x_stat::Value::Uint64Value(
+                    pmu_dev0.hbm_read_bytes,
+                )),
+            },
+            XStatProto {
+                metadata_id: 13,
+                value: Some(crate::proto::x_stat::Value::Uint64Value(
+                    pmu_dev0.hbm_write_bytes,
+                )),
+            },
+            XStatProto {
+                metadata_id: 25,
+                value: Some(crate::proto::x_stat::Value::Uint64Value(
+                    pmu_dev0.h2d_pinned_bytes,
+                )),
+            },
+        ];
+        let mut tpu_lane_2 = Self::build_xline(2, "SparseCore 0", 500_000, 2, sc_stats);
+        let mut tpu_lane_3 = Self::build_xline(3, "DMA Engine", 250_000, 3, dma_stats);
         let mut tpu_lane_4 = Self::build_xline(4, "ICI Router", 200_000, 4, Vec::new());
         let mut host_lane = Self::build_xline(0, "Host Threads", 1_000_000, 1, Vec::new());
 
@@ -485,27 +803,59 @@ impl TpuCoreProfiler {
         let tpu_lines = vec![tpu_lane_0, tpu_lane_1, tpu_lane_2, tpu_lane_3, tpu_lane_4];
         let cpu_lines = vec![host_lane];
 
-        let tpu_plane = XPlaneProto {
+        let mut planes = Vec::with_capacity(6);
+        planes.push(XPlaneProto {
             id: 1,
             name: String::from("/device:TPU:0"),
             lines: tpu_lines,
             event_metadata: tpu_event_meta,
             stat_metadata: stat_metadata.clone(),
-            stats: vec![XStatProto {
-                metadata_id: 1,
-                value: Some(crate::proto::x_stat::Value::Int64Value(count)),
-            }],
-        };
-        let cpu_plane = XPlaneProto {
-            id: 2,
+            stats: Self::build_device_pmu_xstats(count, &pmu_dev0),
+        });
+        let mut next_plane_id = 2_i64;
+        for dev_id in self
+            .runtime_state
+            .all_device_hbm_snapshots()
+            .keys()
+            .copied()
+        {
+            if dev_id.0 == 0 || dev_id.0 >= 64 {
+                continue;
+            }
+            let pmu_n = self
+                .runtime_state
+                .pmu_telemetry_snapshot(dev_id)
+                .unwrap_or_default();
+            planes.push(XPlaneProto {
+                id: next_plane_id,
+                name: format!("/device:TPU:{}", dev_id.0),
+                lines: vec![
+                    Self::build_xline(0, "TensorCore 0", 1_000_000, 1, tc_stats.clone()),
+                    Self::build_xline(1, "TensorCore 1", 1_000_000, 1, tc_stats.clone()),
+                ],
+                event_metadata: base_tpu_event_meta.clone(),
+                stat_metadata: stat_metadata.clone(),
+                stats: Self::build_device_pmu_xstats(count, &pmu_n),
+            });
+            next_plane_id = next_plane_id.saturating_add(1);
+        }
+        planes.push(Self::build_ici_router_xplane(
+            next_plane_id,
+            base_tpu_event_meta,
+            stat_metadata.clone(),
+            &pmu_dev0,
+        ));
+        next_plane_id = next_plane_id.saturating_add(1);
+        planes.push(XPlaneProto {
+            id: next_plane_id,
             name: String::from("/host:CPU"),
             lines: cpu_lines,
             event_metadata: cpu_event_meta,
             stat_metadata,
             stats: Vec::new(),
-        };
+        });
         let xspace = XSpaceProto {
-            planes: vec![tpu_plane, cpu_plane],
+            planes,
             errors: Vec::new(),
             warnings: Vec::new(),
             hostnames: vec![String::from("tpu-worker-0")],
@@ -2533,7 +2883,28 @@ mod tests {
             256,
         );
         let iso_xs = iso_prof.collect_xspace_bytes();
-        assert!(<XSpaceProto as crate::proto::ProtoSchemaMessage>::decode_proto(&iso_xs).is_ok());
+        let decoded_iso_xs =
+            <XSpaceProto as crate::proto::ProtoSchemaMessage>::decode_proto(&iso_xs);
+        assert!(decoded_iso_xs.is_ok());
+        if let Ok(xs_proto) = decoded_iso_xs {
+            let plane_names: Vec<&str> = xs_proto.planes.iter().map(|p| p.name.as_str()).collect();
+            assert!(plane_names.contains(&"/device:TPU:0"));
+            assert!(plane_names.contains(&"/device:TPU:1"));
+            assert!(plane_names.contains(&"/ici:Router"));
+            assert!(plane_names.contains(&"/host:CPU"));
+            if let Some(tpu0) = xs_proto.planes.iter().find(|p| p.name == "/device:TPU:0") {
+                assert!(tpu0.stat_metadata.contains_key(&9));
+                assert!(tpu0.stat_metadata.contains_key(&23));
+                assert!(tpu0.stat_metadata.contains_key(&27));
+                assert!(tpu0.stats.len() >= 20);
+            }
+        }
+        // Cover `dev_id.0 >= 64` skip branch in `collect_xspace_bytes`
+        isolated.register_device_capacity(DeviceId(65), 4096);
+        let iso_xs_skip = iso_prof.collect_xspace_bytes();
+        assert!(
+            <XSpaceProto as crate::proto::ProtoSchemaMessage>::decode_proto(&iso_xs_skip).is_ok()
+        );
         for m_name in sdk_empty.list_metric_names() {
             assert!(sdk_empty.get_metric(&m_name).is_ok());
         }

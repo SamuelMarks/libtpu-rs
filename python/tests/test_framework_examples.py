@@ -1032,9 +1032,22 @@ def _build_fake_torch_and_torchtpu_modules() -> tuple[ModuleType, ModuleType]:
         arr = np.frombuffer(raw_bytes, dtype=np.float32).reshape(tuple(shape_list)).copy()
         return _FakeTorchTensor(arr)
 
+    def _softmax(t: _FakeTorchTensor, *, dim: int = -1) -> _FakeTorchTensor:
+        """Computes numerically stabilized softmax along `dim`.
+
+        Args:
+            t: Input `_FakeTorchTensor`.
+            dim: Softmax reduction axis.
+
+        Returns:
+            Normalized probability `_FakeTorchTensor`.
+        """
+        shifted = np.exp(t.arr - np.max(t.arr, axis=dim, keepdims=True))
+        return t._wrap(shifted / np.sum(shifted, axis=dim, keepdims=True))
+
     torch_mod.nn = SimpleNamespace(
         Parameter=lambda t: _FakeTorchTensor(t.arr.copy(), device=t.device, requires_grad=True),
-        functional=SimpleNamespace(scaled_dot_product_attention=_sdpa),
+        functional=SimpleNamespace(scaled_dot_product_attention=_sdpa, softmax=_softmax),
     )
     torch_mod.optim = SimpleNamespace(AdamW=_FakeTorchAdamW)
     torch_mod.compile = lambda fn, **_kwargs: fn
@@ -1391,6 +1404,12 @@ def test_torchtpu_showcase_fallback_live_and_cli_entrypoints(
     assert m_live.all_checks_passed()
     assert m_live.backend_mode == "live"
 
+    m_live_large = torchtpu_showcase.run_torchtpu_showcase(
+        ExampleRunConfig(steps=2, batch_size=4, hidden_dim=256),
+        backend=live_torch,
+    )
+    assert m_live_large.all_checks_passed()
+
     cli_args = [
         "--steps",
         "1",
@@ -1615,6 +1634,39 @@ def test_official_binary_isolation_and_bar_vma_inspection(
             maps_path=conflict_maps,
         )
         assert m_pt_sp.all_checks_passed()
+
+        class _StubVtableSession:
+            """Stub `_SymmetricPjrtStepSession` for vtable-only official `libtpu.so` fallback."""
+
+            def __init__(self, _lib_path: str) -> None:
+                """Initializes stub session.
+
+                Args:
+                    _lib_path: Shared library path passed to the session constructor.
+                """
+
+            def open_and_compile(self) -> int:
+                """Returns 4 simulated TPU devices.
+
+                Returns:
+                    Simulated device count (`4`).
+                """
+                return 4
+
+            def execute_step(self) -> None:
+                """Simulates one vtable PJRT execution step."""
+
+            def close(self) -> None:
+                """Closes stub session."""
+
+        mp.setattr(tensorflow_tpu_showcase, "_SymmetricPjrtStepSession", _StubVtableSession)
+        m_pt_vtable_only = torchtpu_showcase.run_torchtpu_showcase(
+            ExampleRunConfig(steps=2, batch_size=4, hidden_dim=8, configure_env=False),
+            backend=torchtpu_showcase.NativePjrtTorchTpuBackend(),
+            maps_path=conflict_maps,
+        )
+        assert m_pt_vtable_only.all_checks_passed()
+        assert m_pt_vtable_only.device_count == 4
 
     # 4-chip `NextPluggableDevice` (`4x TPU` / `MirroredStrategy` when `TPUClusterResolver` fails)
     tf_npd_4chip = _build_fake_tensorflow_module(tpu_cluster_ok=False, logical_tpu_count=4)

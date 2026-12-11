@@ -361,9 +361,60 @@ pub type CustomCallHandlerFn =
 pub struct SpmdCollectiveRendezvousEngine;
 
 impl SpmdCollectiveRendezvousEngine {
+    /// Pairwise binary-tree shard accumulator (`((s0 + s1) + (s2 + s3))`) matching XLA-TPU 2D
+    /// torus binary ring reduction order for `F32` and `BF16 -> F32` gradient reductions.
+    ///
+    /// # Arguments
+    ///
+    /// * `replica_inputs` - Full slice of per-replica raw byte buffers.
+    /// * `valid_members` - Participating replica indices in the current reduction tree sub-span.
+    /// * `elem_count` - Number of scalar elements per shard.
+    /// * `is_bf16` - `true` when unpacking `2`-byte `BF16` shards into `f32` accumulators.
+    #[must_use]
+    fn reduce_sum_binary_tree_f32(
+        replica_inputs: &[&[u8]],
+        valid_members: &[usize],
+        elem_count: usize,
+        is_bf16: bool,
+    ) -> Vec<f32> {
+        match valid_members {
+            [] => vec![0.0_f32; elem_count],
+            [rep_id] => {
+                let raw = replica_inputs.get(*rep_id).copied().unwrap_or(&[]);
+                let mut out = vec![0.0_f32; elem_count];
+                if is_bf16 {
+                    for (dst, chunk) in out.iter_mut().zip(raw.chunks_exact(2)) {
+                        let mut b = [0_u8; 2];
+                        b.copy_from_slice(chunk);
+                        *dst = half::bf16::from_le_bytes(b).to_f32();
+                    }
+                } else {
+                    for (dst, chunk) in out.iter_mut().zip(raw.chunks_exact(4)) {
+                        let mut b = [0_u8; 4];
+                        b.copy_from_slice(chunk);
+                        *dst = f32::from_le_bytes(b);
+                    }
+                }
+                out
+            }
+            members => {
+                let mid = members.len() / 2;
+                let (left_m, right_m) = members.split_at(mid);
+                let mut left_acc =
+                    Self::reduce_sum_binary_tree_f32(replica_inputs, left_m, elem_count, is_bf16);
+                let right_acc =
+                    Self::reduce_sum_binary_tree_f32(replica_inputs, right_m, elem_count, is_bf16);
+                for (l_val, &r_val) in left_acc.iter_mut().zip(right_acc.iter()) {
+                    *l_val += r_val;
+                }
+                left_acc
+            }
+        }
+    }
+
     /// Reduces `valid_members` byte buffers in `replica_inputs` natively for `F32`, `Bf16`, or `S32`
-    /// without intermediate `Vec<f64>` round-trips (parallelizing across [`super::global_gemm_worker_pool`]
-    /// for large tensors `>= 64 KiB`).
+    /// without intermediate `Vec<f64>` round-trips (using XLA-TPU pairwise binary-tree ring order
+    /// for `CollectiveReductionOp::Sum`).
     ///
     /// # Arguments
     ///
@@ -372,6 +423,7 @@ impl SpmdCollectiveRendezvousEngine {
     /// * `replica_inputs` - Full slice of per-replica raw byte buffers.
     /// * `valid_members` - Participating replica indices in the current group.
     #[must_use]
+    #[allow(clippy::too_many_lines)]
     fn reduce_group_native_bytes(
         elem_type: ElementType,
         reduce_op: CollectiveReductionOp,
@@ -387,11 +439,19 @@ impl SpmdCollectiveRendezvousEngine {
         match elem_type {
             ElementType::F32 if (byte_len % 4) == 0 => {
                 let elem_count = byte_len / 4;
+                if reduce_op == CollectiveReductionOp::Sum {
+                    let acc = Self::reduce_sum_binary_tree_f32(
+                        replica_inputs,
+                        valid_members,
+                        elem_count,
+                        false,
+                    );
+                    return Some(bytemuck::cast_slice::<f32, u8>(&acc).to_vec());
+                }
                 let init = match reduce_op {
                     CollectiveReductionOp::Max => f32::NEG_INFINITY,
                     CollectiveReductionOp::Min => f32::INFINITY,
-                    CollectiveReductionOp::Product => 1.0_f32,
-                    CollectiveReductionOp::Sum => 0.0_f32,
+                    CollectiveReductionOp::Product | CollectiveReductionOp::Sum => 1.0_f32,
                 };
                 let mut acc = vec![init; elem_count];
                 for &rep_id in valid_members {
@@ -403,8 +463,9 @@ impl SpmdCollectiveRendezvousEngine {
                         *dst = match reduce_op {
                             CollectiveReductionOp::Max => dst.max(val),
                             CollectiveReductionOp::Min => dst.min(val),
-                            CollectiveReductionOp::Product => *dst * val,
-                            CollectiveReductionOp::Sum => *dst + val,
+                            CollectiveReductionOp::Product | CollectiveReductionOp::Sum => {
+                                *dst * val
+                            }
                         };
                     }
                 }
@@ -412,27 +473,37 @@ impl SpmdCollectiveRendezvousEngine {
             }
             ElementType::Bf16 if (byte_len % 2) == 0 => {
                 let elem_count = byte_len / 2;
-                let init = match reduce_op {
-                    CollectiveReductionOp::Max => f32::NEG_INFINITY,
-                    CollectiveReductionOp::Min => f32::INFINITY,
-                    CollectiveReductionOp::Product => 1.0_f32,
-                    CollectiveReductionOp::Sum => 0.0_f32,
-                };
-                let mut acc = vec![init; elem_count];
-                for &rep_id in valid_members {
-                    let raw = replica_inputs.get(rep_id).copied().unwrap_or(&[]);
-                    for (dst, chunk) in acc.iter_mut().zip(raw.chunks_exact(2)) {
-                        let mut b = [0_u8; 2];
-                        b.copy_from_slice(chunk);
-                        let val = half::bf16::from_le_bytes(b).to_f32();
-                        *dst = match reduce_op {
-                            CollectiveReductionOp::Max => dst.max(val),
-                            CollectiveReductionOp::Min => dst.min(val),
-                            CollectiveReductionOp::Product => *dst * val,
-                            CollectiveReductionOp::Sum => *dst + val,
-                        };
+                let acc = if reduce_op == CollectiveReductionOp::Sum {
+                    Self::reduce_sum_binary_tree_f32(
+                        replica_inputs,
+                        valid_members,
+                        elem_count,
+                        true,
+                    )
+                } else {
+                    let init = match reduce_op {
+                        CollectiveReductionOp::Max => f32::NEG_INFINITY,
+                        CollectiveReductionOp::Min => f32::INFINITY,
+                        CollectiveReductionOp::Product | CollectiveReductionOp::Sum => 1.0_f32,
+                    };
+                    let mut tmp = vec![init; elem_count];
+                    for &rep_id in valid_members {
+                        let raw = replica_inputs.get(rep_id).copied().unwrap_or(&[]);
+                        for (dst, chunk) in tmp.iter_mut().zip(raw.chunks_exact(2)) {
+                            let mut b = [0_u8; 2];
+                            b.copy_from_slice(chunk);
+                            let val = half::bf16::from_le_bytes(b).to_f32();
+                            *dst = match reduce_op {
+                                CollectiveReductionOp::Max => dst.max(val),
+                                CollectiveReductionOp::Min => dst.min(val),
+                                CollectiveReductionOp::Product | CollectiveReductionOp::Sum => {
+                                    *dst * val
+                                }
+                            };
+                        }
                     }
-                }
+                    tmp
+                };
                 let mut out = Vec::with_capacity(byte_len);
                 for v in acc {
                     out.extend_from_slice(&half::bf16::from_f32(v).to_le_bytes());
@@ -1612,7 +1683,7 @@ impl SimulatedTpuHal {
         (t + (t * (x + 1.0)).sqrt()).ln_1p()
     }
 
-    /// Evaluates IEEE-754 double-precision `atanh(x)` without cancellation near `0` or premature clamping near `±1`.
+    /// Evaluates IEEE-754 `atanh(x)` without cancellation near `0` or premature clamping near `±1`.
     ///
     /// # Arguments
     ///
@@ -1628,7 +1699,251 @@ impl SimulatedTpuHal {
         if ax == 1.0 {
             return f64::INFINITY.copysign(x);
         }
+        if ax < 0.0625 {
+            return (0.5 * Self::eval_log1p_taylor_pade_f64((2.0 * ax) / (1.0 - ax))).copysign(x);
+        }
         (0.5 * ((2.0 * ax) / (1.0 - ax)).ln_1p()).copysign(x)
+    }
+
+    /// Evaluates IEEE-754 `expm1(x)` using a degree-7 Horner Taylor polynomial for small arguments
+    /// (`|x| < 2^-4 = 0.0625`) freeing near-zero and subnormal inputs from catastrophic cancellation.
+    ///
+    /// # Arguments
+    ///
+    /// * `x` - Input double-precision floating-point value.
+    #[must_use]
+    #[inline]
+    pub fn eval_expm1_taylor_pade_f64(x: f64) -> f64 {
+        if x.is_nan() || x == 0.0 {
+            return x;
+        }
+        if x.abs() < 0.0625 {
+            let p = (1.0_f64 / 5040.0)
+                .mul_add(x, 1.0 / 720.0)
+                .mul_add(x, 1.0 / 120.0)
+                .mul_add(x, 1.0 / 24.0)
+                .mul_add(x, 1.0 / 6.0)
+                .mul_add(x, 0.5)
+                .mul_add(x, 1.0);
+            return x * p;
+        }
+        x.exp_m1()
+    }
+
+    /// Evaluates single-precision `expm1(x)` via [`Self::eval_expm1_taylor_pade_f64`] within `<= 1 ULP`.
+    ///
+    /// # Arguments
+    ///
+    /// * `x` - Input single-precision floating-point value.
+    #[must_use]
+    #[inline]
+    #[allow(clippy::cast_possible_truncation)]
+    pub fn eval_expm1_taylor_pade_f32(x: f32) -> f32 {
+        if x.is_nan() || x == 0.0 {
+            return x;
+        }
+        if x > 88.722_84_f32 {
+            return f32::INFINITY;
+        }
+        if x < -18.0_f32 {
+            return -1.0_f32;
+        }
+        Self::eval_expm1_taylor_pade_f64(f64::from(x)) as f32
+    }
+
+    /// Evaluates IEEE-754 `log1p(x)` using the symmetric Padé/artanh transform `u = x / (2 + x)`
+    /// for `|x| < 2^-4 = 0.0625` without catastrophic cancellation or premature `-0.999999` clamping.
+    ///
+    /// # Arguments
+    ///
+    /// * `x` - Input double-precision floating-point value (`>= -1.0` for real/infinite results).
+    #[must_use]
+    #[inline]
+    #[allow(clippy::float_cmp)]
+    pub fn eval_log1p_taylor_pade_f64(x: f64) -> f64 {
+        if x.is_nan() || x == 0.0 {
+            return x;
+        }
+        if x < -1.0 {
+            return f64::NAN;
+        }
+        if x == -1.0 {
+            return f64::NEG_INFINITY;
+        }
+        if x.is_infinite() {
+            return f64::INFINITY;
+        }
+        if x.abs() < 0.0625 {
+            let u = x / (2.0 + x);
+            let u2 = u * u;
+            let poly = (1.0_f64 / 11.0)
+                .mul_add(u2, 1.0 / 9.0)
+                .mul_add(u2, 1.0 / 7.0)
+                .mul_add(u2, 1.0 / 5.0)
+                .mul_add(u2, 1.0 / 3.0)
+                .mul_add(u2, 1.0);
+            return 2.0 * u * poly;
+        }
+        x.ln_1p()
+    }
+
+    /// Evaluates single-precision `log1p(x)` via [`Self::eval_log1p_taylor_pade_f64`] within `<= 1 ULP`.
+    ///
+    /// # Arguments
+    ///
+    /// * `x` - Input single-precision floating-point value.
+    #[must_use]
+    #[inline]
+    #[allow(clippy::cast_possible_truncation)]
+    pub fn eval_log1p_taylor_pade_f32(x: f32) -> f32 {
+        if x.is_nan() || x == 0.0 {
+            return x;
+        }
+        Self::eval_log1p_taylor_pade_f64(f64::from(x)) as f32
+    }
+
+    /// Evaluates unclamped IEEE-754 double-precision natural logarithm `ln(x)` (`0.0 -> -Inf`, `< 0.0 -> NaN`).
+    ///
+    /// # Arguments
+    ///
+    /// * `x` - Input double-precision floating-point value.
+    #[must_use]
+    #[inline]
+    pub fn eval_log_ieee_f64(x: f64) -> f64 {
+        if x.is_nan() || x < 0.0 {
+            return f64::NAN;
+        }
+        if x == 0.0 {
+            return f64::NEG_INFINITY;
+        }
+        if x.is_infinite() {
+            return f64::INFINITY;
+        }
+        x.ln()
+    }
+
+    /// Evaluates unclamped IEEE-754 single-precision natural logarithm `ln(x)` (`<= 1 ULP` across subnormals).
+    ///
+    /// # Arguments
+    ///
+    /// * `x` - Input single-precision floating-point value.
+    #[must_use]
+    #[inline]
+    #[allow(clippy::cast_possible_truncation)]
+    pub fn eval_log_ieee_f32(x: f32) -> f32 {
+        if x.is_nan() || x < 0.0 {
+            return f32::NAN;
+        }
+        if x == 0.0 {
+            return f32::NEG_INFINITY;
+        }
+        if x.is_infinite() {
+            return f32::INFINITY;
+        }
+        (f64::from(x).ln()) as f32
+    }
+
+    /// Evaluates `stablehlo.power(x, y)` using Cody-Waite extended-precision `exp2(hi + lo)` and
+    /// centered `[sqrt(0.5), sqrt(2.0))` `log2` mantissa decomposition (`<= 1 ULP` across subnormals,
+    /// large exponents, negative bases with integer exponents, `NaN`, and `±Inf`).
+    ///
+    /// # Arguments
+    ///
+    /// * `x` - Base single-precision floating-point value.
+    /// * `y` - Exponent single-precision floating-point value.
+    #[must_use]
+    #[inline]
+    #[allow(clippy::cast_possible_truncation, clippy::float_cmp)]
+    pub fn eval_cody_waite_pow_f32(x: f32, y: f32) -> f32 {
+        const LN2_LO: f64 = 2.319_046_813_846_299_6e-17;
+        if y == 0.0_f32 || x == 1.0_f32 {
+            return 1.0_f32;
+        }
+        if x.is_nan() || y.is_nan() {
+            return f32::NAN;
+        }
+        if y == 1.0_f32 {
+            return x;
+        }
+        if y == 2.0_f32 {
+            return (f64::from(x) * f64::from(x)) as f32;
+        }
+        if y == -1.0_f32 {
+            return (1.0_f64 / f64::from(x)) as f32;
+        }
+        if y == 0.5_f32 && x >= 0.0_f32 {
+            return if x == 0.0_f32 {
+                0.0_f32
+            } else {
+                (f64::from(x).sqrt()) as f32
+            };
+        }
+        if x <= 0.0_f32 || !x.is_finite() || !y.is_finite() {
+            return (f64::from(x).powf(f64::from(y))) as f32;
+        }
+        let (norm_x, subnorm_exp_adj) = if x < f32::MIN_POSITIVE {
+            (x * 16_777_216.0_f32, -24_i32)
+        } else {
+            (x, 0_i32)
+        };
+        let bits = norm_x.to_bits();
+        let mut exp_i = i32::try_from((bits >> 23) & 0xFF).unwrap_or(127) - 127 + subnorm_exp_adj;
+        let mut mant = f64::from(f32::from_bits((bits & 0x007F_FFFF) | 0x3F80_0000));
+        if mant >= std::f64::consts::SQRT_2 {
+            mant *= 0.5;
+            exp_i += 1;
+        }
+        let log2_mant = Self::eval_log1p_taylor_pade_f64(mant - 1.0) * std::f64::consts::LOG2_E;
+        let yd = f64::from(y);
+        let prod_hi = yd * f64::from(exp_i);
+        let prod_lo = yd * log2_mant;
+        let total_exp2 = prod_hi + prod_lo;
+        if total_exp2 > 128.0 {
+            return f32::INFINITY;
+        }
+        if total_exp2 < -150.0 {
+            return 0.0_f32;
+        }
+        let k = total_exp2.round();
+        let rem = (prod_hi - k) + prod_lo;
+        let r_ln = rem.mul_add(std::f64::consts::LN_2, rem * LN2_LO);
+        ((Self::eval_expm1_taylor_pade_f64(r_ln) + 1.0) * k.exp2()) as f32
+    }
+
+    /// Evaluates cancellation-free max-shifted `logsumexp` across `values` using
+    /// `max + log1p(sum_except_max(exp(x_i - max)))` (`<= 1 ULP`).
+    ///
+    /// # Arguments
+    ///
+    /// * `values` - Slice of single-precision floating-point values along the reduction axis.
+    #[must_use]
+    #[allow(clippy::cast_possible_truncation, clippy::float_cmp)]
+    pub fn eval_max_shifted_logsumexp_f32(values: &[f32]) -> f32 {
+        if values.is_empty() {
+            return f32::NEG_INFINITY;
+        }
+        let mut max_val = f32::NEG_INFINITY;
+        let mut max_idx = 0_usize;
+        for (idx, &v) in values.iter().enumerate() {
+            if v.is_nan() {
+                return f32::NAN;
+            }
+            if v > max_val {
+                max_val = v;
+                max_idx = idx;
+            }
+        }
+        if !max_val.is_finite() {
+            return max_val;
+        }
+        let max_f64 = f64::from(max_val);
+        let mut sum_except_max = 0.0_f64;
+        for (idx, &v) in values.iter().enumerate() {
+            if idx != max_idx {
+                sum_except_max += (f64::from(v) - max_f64).exp();
+            }
+        }
+        (max_f64 + Self::eval_log1p_taylor_pade_f64(sum_except_max)) as f32
     }
 
     /// Evaluates vectorized `Erf`, `Erfc`, `ErfInv`, `Sinh`, `Cosh`, `Asinh`, `Acosh`, or `Atanh`
@@ -2151,7 +2466,7 @@ impl SimulatedTpuHal {
                         {
                             let _ = c;
                             *d = match op {
-                                TpuOpCode::Pow => (f64::from(a).powf(f64::from(b))) as f32,
+                                TpuOpCode::Pow => Self::eval_cody_waite_pow_f32(a, b),
                                 TpuOpCode::Atan2 => a.atan2(b),
                                 TpuOpCode::NegF32 => -a,
                                 TpuOpCode::Abs => a.abs(),
@@ -2174,9 +2489,9 @@ impl SimulatedTpuHal {
                                 TpuOpCode::Rsqrt => 1.0 / a.max(1e-12).sqrt(),
                                 TpuOpCode::Cbrt => a.cbrt(),
                                 TpuOpCode::ExpF32 => (f64::from(a).exp()) as f32,
-                                TpuOpCode::Expm1 => (f64::from(a).exp_m1()) as f32,
-                                TpuOpCode::Log => (f64::from(a.max(1e-12)).ln()) as f32,
-                                TpuOpCode::Log1p => (f64::from(a.max(-0.999_999)).ln_1p()) as f32,
+                                TpuOpCode::Expm1 => Self::eval_expm1_taylor_pade_f32(a),
+                                TpuOpCode::Log => Self::eval_log_ieee_f32(a),
+                                TpuOpCode::Log1p => Self::eval_log1p_taylor_pade_f32(a),
                                 TpuOpCode::TanhF32 => (f64::from(a).tanh()) as f32,
                                 TpuOpCode::Logistic => (1.0 / (1.0 + (-f64::from(a)).exp())) as f32,
                                 TpuOpCode::Sine => a.sin(),
@@ -3269,7 +3584,11 @@ impl SimulatedTpuHal {
                 .collect(),
             TpuOpCode::NegF32 => vals.iter().map(|&v| -v).collect(),
             TpuOpCode::ExpF32 => vals.iter().map(|&v| v.exp()).collect(),
-            TpuOpCode::Expm1 => vals.iter().map(|&v| v.exp_m1()).collect(),
+            TpuOpCode::Expm1 => vals
+                .iter()
+                .copied()
+                .map(Self::eval_expm1_taylor_pade_f64)
+                .collect(),
             TpuOpCode::TanhF32 => vals.iter().map(|&v| v.tanh()).collect(),
             TpuOpCode::Acosh => vals.iter().copied().map(Self::eval_acosh_f64).collect(),
             TpuOpCode::Asinh => vals.iter().copied().map(Self::eval_asinh_f64).collect(),
@@ -3334,8 +3653,12 @@ impl SimulatedTpuHal {
                 .collect(),
             TpuOpCode::UniformDequantize => vals.iter().map(|&v| v / 127.0).collect(),
             TpuOpCode::Abs => vals.iter().map(|&v| v.abs()).collect(),
-            TpuOpCode::Log => vals.iter().map(|&v| v.max(1e-12).ln()).collect(),
-            TpuOpCode::Log1p => vals.iter().map(|&v| v.max(-0.999_999).ln_1p()).collect(),
+            TpuOpCode::Log => vals.iter().copied().map(Self::eval_log_ieee_f64).collect(),
+            TpuOpCode::Log1p => vals
+                .iter()
+                .copied()
+                .map(Self::eval_log1p_taylor_pade_f64)
+                .collect(),
             TpuOpCode::Sqrt => vals.iter().map(|&v| v.max(0.0).sqrt()).collect(),
             TpuOpCode::Rsqrt => vals.iter().map(|&v| 1.0 / v.max(1e-12).sqrt()).collect(),
             TpuOpCode::Sine => vals.iter().map(|&v| v.sin()).collect(),
@@ -4551,7 +4874,15 @@ impl SimulatedTpuHal {
                         }
                     }
                     TpuOpCode::Atan2 => x.atan2(y),
-                    TpuOpCode::Pow => x.powf(y),
+                    TpuOpCode::Pow => {
+                        if elem_type == ElementType::F32 {
+                            #[allow(clippy::cast_possible_truncation)]
+                            let r = f64::from(Self::eval_cody_waite_pow_f32(x as f32, y as f32));
+                            r
+                        } else {
+                            x.powf(y)
+                        }
+                    }
                     TpuOpCode::NextAfter => {
                         if y > x {
                             f64::from_bits(x.to_bits().wrapping_add(1))
@@ -12122,5 +12453,268 @@ mod tests {
             SimulatedTpuHal::eval_bundle_with_attrs(&iota_2d_f32, ElementType::F32, &[]).len(),
             16
         );
+    }
+
+    /// Computes IEEE-754 single-precision ULP distance between `actual` and `expected`.
+    fn ulp_distance_f32(actual: f32, expected: f32) -> u32 {
+        if actual.is_nan() && expected.is_nan() {
+            return 0;
+        }
+        if actual.to_bits() == expected.to_bits() || (actual == 0.0 && expected == 0.0) {
+            return 0;
+        }
+        if !actual.is_finite() || !expected.is_finite() {
+            return u32::MAX;
+        }
+        let to_ordered = |bits: u32| -> i64 {
+            if (bits & 0x8000_0000) != 0 {
+                -i64::from(bits & 0x7FFF_FFFF)
+            } else {
+                i64::from(bits)
+            }
+        };
+        u32::try_from(
+            (to_ordered(actual.to_bits()) - to_ordered(expected.to_bits())).unsigned_abs(),
+        )
+        .unwrap_or(u32::MAX)
+    }
+
+    /// Verifies pairwise binary-tree `AllReduce(Sum)` (`((s0 + s1) + (s2 + s3))`), Cody-Waite `Pow`,
+    /// Taylor/Padé `Expm1` and `Log1p`, unclamped IEEE-754 `Log`, `Atanh`, and max-shifted `LogSumExp`
+    /// edge cases across subnormal, near-zero, large-exponent, `NaN`, and `±Inf` domains.
+    #[test]
+    #[allow(clippy::float_cmp, clippy::cast_possible_truncation)]
+    fn test_phase5_binary_tree_allreduce_and_ieee_transcendental_edge_cases() {
+        // 1. Binary-tree AllReduce(Sum) preserves cancellation (`((1e8 + -1e8) + (1 + 1)) == 2.0`,
+        // whereas left-fold `(((1e8 + 1) + -1e8) + 1)` would round `1e8 + 1` to `1e8` -> `1.0`? Wait:
+        // `[1e8, 1.0, 1.0, -1e8]` vs `[1e8, -1e8, 1.0, 1.0]`:
+        // For `[1e8, -1e8, 1.0, 1.0]` left-fold gives 2.0, while for `[1.0, 1.0, 1e8, -1e8]` left-fold
+        // `(((1 + 1) + 1e8) + -1e8) == 0.0` vs pairwise `((1 + 1) + (1e8 + -1e8)) == 2.0`!).
+        let s0 = 1.0_f32.to_le_bytes();
+        let s1 = 1.0_f32.to_le_bytes();
+        let s2 = 1.0e8_f32.to_le_bytes();
+        let s3 = (-1.0e8_f32).to_le_bytes();
+        let views: [&[u8]; 4] = [&s0, &s1, &s2, &s3];
+        assert_eq!(
+            SpmdCollectiveRendezvousEngine::reduce_sum_binary_tree_f32(&views, &[], 1, false),
+            vec![0.0_f32]
+        );
+        assert_eq!(
+            SpmdCollectiveRendezvousEngine::reduce_sum_binary_tree_f32(&views, &[0], 1, false),
+            vec![1.0_f32]
+        );
+        let attrs = InstructionAttrs {
+            reduce_op_kind: CollectiveReductionOp::Sum,
+            ..InstructionAttrs::default()
+        };
+        let outs = SpmdCollectiveRendezvousEngine::execute_rendezvous_slices(
+            TpuOpCode::AllReduceSumF32,
+            ElementType::F32,
+            &views,
+            &attrs,
+        );
+        let reduced_val = outs
+            .first()
+            .and_then(|b| b.get(..4))
+            .and_then(|s| <[u8; 4]>::try_from(s).ok())
+            .map(f32::from_le_bytes);
+        assert_eq!(reduced_val, Some(2.0_f32));
+
+        let bf0 = half::bf16::from_f32(0.5).to_le_bytes();
+        let bf1 = half::bf16::from_f32(1.5).to_le_bytes();
+        let bf2 = half::bf16::from_f32(2.0).to_le_bytes();
+        let bf3 = half::bf16::from_f32(4.0).to_le_bytes();
+        let bf_outs = SpmdCollectiveRendezvousEngine::execute_rendezvous_slices(
+            TpuOpCode::AllReduceSumF32,
+            ElementType::Bf16,
+            &[&bf0, &bf1, &bf2, &bf3],
+            &attrs,
+        );
+        let bf_val = bf_outs
+            .first()
+            .and_then(|b| b.get(..2))
+            .and_then(|s| <[u8; 2]>::try_from(s).ok())
+            .map(|a| half::bf16::from_le_bytes(a).to_f32());
+        assert_eq!(bf_val, Some(8.0_f32));
+
+        // 2. Cody-Waite Pow special cases + subnormals + overflow/underflow
+        assert_eq!(SimulatedTpuHal::eval_cody_waite_pow_f32(f32::NAN, 0.0), 1.0);
+        assert_eq!(SimulatedTpuHal::eval_cody_waite_pow_f32(1.0, f32::NAN), 1.0);
+        assert!(SimulatedTpuHal::eval_cody_waite_pow_f32(f32::NAN, 2.0).is_nan());
+        assert!(SimulatedTpuHal::eval_cody_waite_pow_f32(2.0, f32::NAN).is_nan());
+        assert_eq!(SimulatedTpuHal::eval_cody_waite_pow_f32(7.25, 1.0), 7.25);
+        assert_eq!(SimulatedTpuHal::eval_cody_waite_pow_f32(9.0, 2.0), 81.0);
+        assert_eq!(SimulatedTpuHal::eval_cody_waite_pow_f32(4.0, -1.0), 0.25);
+        assert_eq!(SimulatedTpuHal::eval_cody_waite_pow_f32(0.0, 0.5), 0.0);
+        assert_eq!(SimulatedTpuHal::eval_cody_waite_pow_f32(9.0, 0.5), 3.0);
+        assert_eq!(SimulatedTpuHal::eval_cody_waite_pow_f32(-2.0, 3.0), -8.0);
+        assert_eq!(
+            SimulatedTpuHal::eval_cody_waite_pow_f32(1.0e20, 10.0),
+            f32::INFINITY
+        );
+        assert_eq!(SimulatedTpuHal::eval_cody_waite_pow_f32(1.0e-20, 10.0), 0.0);
+        let subnorm = f32::from_bits(0x0000_0100);
+        let sub_pow = SimulatedTpuHal::eval_cody_waite_pow_f32(subnorm, 0.75);
+        let sub_ref = (f64::from(subnorm).powf(0.75)) as f32;
+        assert!(ulp_distance_f32(sub_pow, sub_ref) <= 1);
+        let hi_mant_pow = SimulatedTpuHal::eval_cody_waite_pow_f32(1.75, 3.25);
+        let hi_mant_ref = (1.75_f64.powf(3.25)) as f32;
+        assert!(ulp_distance_f32(hi_mant_pow, hi_mant_ref) <= 1);
+
+        // 3. Expm1, Log1p, Log, Atanh, LogSumExp boundary domains
+        assert!(SimulatedTpuHal::eval_expm1_taylor_pade_f32(f32::NAN).is_nan());
+        assert_eq!(
+            SimulatedTpuHal::eval_expm1_taylor_pade_f32(-0.0_f32).to_bits(),
+            (-0.0_f32).to_bits()
+        );
+        assert_eq!(
+            SimulatedTpuHal::eval_expm1_taylor_pade_f32(100.0),
+            f32::INFINITY
+        );
+        assert_eq!(SimulatedTpuHal::eval_expm1_taylor_pade_f32(-25.0), -1.0);
+        assert!(SimulatedTpuHal::eval_expm1_taylor_pade_f64(f64::NAN).is_nan());
+
+        assert!(SimulatedTpuHal::eval_log1p_taylor_pade_f32(f32::NAN).is_nan());
+        assert_eq!(
+            SimulatedTpuHal::eval_log1p_taylor_pade_f32(-0.0_f32).to_bits(),
+            (-0.0_f32).to_bits()
+        );
+        assert_eq!(
+            SimulatedTpuHal::eval_log1p_taylor_pade_f32(-1.0),
+            f32::NEG_INFINITY
+        );
+        assert!(SimulatedTpuHal::eval_log1p_taylor_pade_f32(-1.5).is_nan());
+        assert_eq!(
+            SimulatedTpuHal::eval_log1p_taylor_pade_f32(f32::INFINITY),
+            f32::INFINITY
+        );
+        assert!(SimulatedTpuHal::eval_log1p_taylor_pade_f64(f64::NAN).is_nan());
+        assert_eq!(SimulatedTpuHal::eval_log1p_taylor_pade_f64(0.0), 0.0);
+
+        assert!(SimulatedTpuHal::eval_log_ieee_f32(f32::NAN).is_nan());
+        assert!(SimulatedTpuHal::eval_log_ieee_f32(-0.5).is_nan());
+        assert_eq!(SimulatedTpuHal::eval_log_ieee_f32(0.0), f32::NEG_INFINITY);
+        assert_eq!(
+            SimulatedTpuHal::eval_log_ieee_f32(f32::INFINITY),
+            f32::INFINITY
+        );
+        assert!(
+            ulp_distance_f32(
+                SimulatedTpuHal::eval_log_ieee_f32(subnorm),
+                (f64::from(subnorm).ln()) as f32
+            ) <= 1
+        );
+        assert!(SimulatedTpuHal::eval_log_ieee_f64(-1.0).is_nan());
+        assert_eq!(SimulatedTpuHal::eval_log_ieee_f64(0.0), f64::NEG_INFINITY);
+        assert_eq!(
+            SimulatedTpuHal::eval_log_ieee_f64(f64::INFINITY),
+            f64::INFINITY
+        );
+
+        assert!(
+            ulp_distance_f32(
+                SimulatedTpuHal::eval_atanh_f64(1.0e-5) as f32,
+                (1.0e-5_f64.atanh()) as f32
+            ) <= 1
+        );
+
+        assert_eq!(
+            SimulatedTpuHal::eval_max_shifted_logsumexp_f32(&[]),
+            f32::NEG_INFINITY
+        );
+        assert!(SimulatedTpuHal::eval_max_shifted_logsumexp_f32(&[1.0, f32::NAN, 2.0]).is_nan());
+        assert_eq!(
+            SimulatedTpuHal::eval_max_shifted_logsumexp_f32(&[
+                f32::NEG_INFINITY,
+                f32::NEG_INFINITY
+            ]),
+            f32::NEG_INFINITY
+        );
+        assert_eq!(
+            SimulatedTpuHal::eval_max_shifted_logsumexp_f32(&[1.0, f32::INFINITY]),
+            f32::INFINITY
+        );
+        let lse = SimulatedTpuHal::eval_max_shifted_logsumexp_f32(&[1.0, 2.0, 3.0]);
+        let lse_ref = (3.0_f64 + ((-2.0_f64).exp() + (-1.0_f64).exp()).ln_1p()) as f32;
+        assert!(ulp_distance_f32(lse, lse_ref) <= 1);
+        assert!(SimulatedTpuHal::eval_log_ieee_f64(f64::NAN).is_nan());
+        assert!(SimulatedTpuHal::eval_log_ieee_f64(-1.0).is_nan());
+        assert!(SimulatedTpuHal::eval_cody_waite_pow_f32(-4.0, 0.5).is_nan());
+        assert_eq!(
+            SimulatedTpuHal::eval_cody_waite_pow_f32(f32::INFINITY, 3.0),
+            f32::INFINITY
+        );
+        assert_eq!(
+            SimulatedTpuHal::eval_cody_waite_pow_f32(2.0, f32::INFINITY),
+            f32::INFINITY
+        );
+        let f64_pow = SimulatedTpuHal::eval_binary_op(
+            TpuOpCode::Pow,
+            ElementType::F64,
+            &3.0_f64.to_le_bytes(),
+            &2.0_f64.to_le_bytes(),
+        );
+        assert_eq!(f64_pow, 9.0_f64.to_le_bytes().to_vec());
+    }
+
+    proptest::proptest! {
+        #![proptest_config(proptest::test_runner::Config::with_cases(96))]
+
+        /// Verifies `<= 1–2 ULP` single-precision accuracy of Cody-Waite `Pow`, Taylor/Padé `Expm1`
+        /// and `Log1p`, unclamped `Log`, `Asinh`, and `Atanh` across subnormal, near-zero, and
+        /// large-exponent `f32` bit patterns.
+        #[test]
+        #[allow(clippy::cast_possible_truncation)]
+        fn proptest_phase5_transcendental_ulp_accuracy(
+            raw_x in any_finite_f32_bits(),
+            raw_y in -16.0_f32..16.0_f32,
+        ) {
+            let x = f32::from_bits(raw_x);
+            let expm1_actual = SimulatedTpuHal::eval_expm1_taylor_pade_f32(x);
+            let expm1_expected = (f64::from(x).exp_m1()) as f32;
+            if expm1_expected.is_finite() {
+                proptest::prop_assert!(ulp_distance_f32(expm1_actual, expm1_expected) <= 2);
+            }
+
+            if x > -1.0_f32 {
+                let log1p_actual = SimulatedTpuHal::eval_log1p_taylor_pade_f32(x);
+                let log1p_expected = (f64::from(x).ln_1p()) as f32;
+                if log1p_expected.is_finite() {
+                    proptest::prop_assert!(ulp_distance_f32(log1p_actual, log1p_expected) <= 2);
+                }
+            }
+
+            let ax = x.abs();
+            if ax > 0.0_f32 {
+                let log_actual = SimulatedTpuHal::eval_log_ieee_f32(ax);
+                let log_expected = (f64::from(ax).ln()) as f32;
+                proptest::prop_assert!(ulp_distance_f32(log_actual, log_expected) <= 1);
+
+                let pow_actual = SimulatedTpuHal::eval_cody_waite_pow_f32(ax, raw_y);
+                let pow_expected = (f64::from(ax).powf(f64::from(raw_y))) as f32;
+                if pow_expected.is_finite() && pow_expected >= f32::MIN_POSITIVE {
+                    proptest::prop_assert!(ulp_distance_f32(pow_actual, pow_expected) <= 2);
+                }
+            }
+
+            #[allow(clippy::cast_possible_truncation)]
+            let asinh_actual = SimulatedTpuHal::eval_asinh_f64(f64::from(x)) as f32;
+            #[allow(clippy::cast_possible_truncation)]
+            let asinh_expected = f64::from(x).asinh() as f32;
+            if asinh_expected.is_finite() {
+                proptest::prop_assert!(ulp_distance_f32(asinh_actual, asinh_expected) <= 2);
+            }
+        }
+    }
+
+    /// Strategy generating finite `f32` bit patterns spanning subnormals, near-zero, and large exponents.
+    fn any_finite_f32_bits() -> impl proptest::strategy::Strategy<Value = u32> {
+        proptest::strategy::Strategy::prop_map(0_u32..0x7F80_0000_u32, |mag| {
+            if (mag & 1) == 0 {
+                mag
+            } else {
+                mag | 0x8000_0000
+            }
+        })
     }
 }

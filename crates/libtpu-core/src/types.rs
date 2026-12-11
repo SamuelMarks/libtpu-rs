@@ -19,39 +19,43 @@ pub mod ids;
 pub mod shape;
 
 pub use self::address::{
-    Alignment, AlignmentBytes, BarIndex, BarOffset, BdfAddress, BitWidth, BundlePc, ByteSize,
-    CmemAddress, CmemByteOffset, CmemOffset, CsrAddress, DeviceAddress, DimensionIndex,
-    DimensionSize, DmaBufFd, EventFdHandle, ExternalPjrtLibraryPath, FileDescriptor, GranuleSize,
-    HbmAddress, HbmByteOffset, HbmOffset, HostBufferPinMode, HostVirtualAddress, HugepageSizeKind,
-    ImemAddress, ImemBundleIndex, ImemBundlePc, ImemPc, InterruptVector, IoctlCommand,
-    IommuGroupId, IovaAddr, IovaAddress, LaneCount, MIN_STAGING_STRIPE_BYTES, MmioOffset,
+    Alignment, AlignmentBytes, BAR2_HUGEPAGE_ALIGNMENT_BYTES, Bar2PinnedApertureOffset, BarIndex,
+    BarOffset, BdfAddress, BitWidth, BundlePc, ByteSize, CmemAddress, CmemByteOffset, CmemOffset,
+    CsrAddress, DeviceAddress, DimensionIndex, DimensionSize, DmaBufFd, EventFdHandle,
+    ExternalPjrtLibraryPath, FileDescriptor, GranuleSize, HbmAddress, HbmByteOffset, HbmOffset,
+    HostBufferPinMode, HostVirtualAddress, HugepageSizeKind, ImemAddress, ImemBundleIndex,
+    ImemBundlePc, ImemPc, InterruptVector, IoctlCommand, IommuGroupId, IovaAddr, IovaAddress,
+    LaneCount, MIN_STAGING_STRIPE_BYTES, MmioOffset, NumaMemoryPolicyKind, NumaNodeMask,
     PageTableIndex, PciBdfAddress, PciBdfSlot, PciDeviceId, PciRevisionId, PciVendorId,
     PcieDeviceId, PcieDomainBusDevFn, PcieVendorId, SmOffset, SmemAddress, SmemByteOffset,
     SmemOffset, SpMemAddress, SpmemAddress, StagingStripeBytes, StructSize, SublaneCount,
-    SublaneMask, VmOffset, VmemAddress, VmemByteOffset, VmemOffset,
+    SublaneMask, VfioDmaMapFlags, VmOffset, VmemAddress, VmemByteOffset, VmemOffset,
 };
 pub use self::element::{Bf16Scalar, ElementType, F16Scalar};
 pub use self::enums::{
     AccumulationTreeOrder, AttentionMaskKind, BufferState, CollectiveOpKind, CollectiveReductionOp,
-    CompilationPhase, CoordinationMethodId, CoordinationOpcode, DebugCallbackEventKind,
-    DmaDirection, DmaOpcode, EmbeddingEnginePhase, ExecutableState, ExportedSymbolCategory,
-    Fp8FormatKind, FusionKind, FusionRegionId, GqaHeadRatio, HostBufferSemantics,
-    HostCommandOpcode, IciRoutingStrategy, MAX_MEGATRON_TP_SHARD_DEGREE, MegascaleTransportType,
-    MegatronTpShardDegree, MemoryKind, MemoryLayoutType, MemorySpaceColor, MemorySpaceKind,
-    MxuPrecisionMode, PjrtExtensionType, PjrtValueType, PrecisionMode, ProfilerState,
-    ReductionKind, RoutingStrategy, ScalarAluOpcode, SwiGluGateLayout, TilingKind, TilingSpec,
+    CompilationPhase, ComputeCollectiveOverlapGranularity, CoordinationMethodId,
+    CoordinationOpcode, DebugCallbackEventKind, DmaDirection, DmaOpcode, EmbeddingEnginePhase,
+    ExecutableState, ExportedSymbolCategory, Fp8FormatKind, FusedOptimizerKind, FusionKind,
+    FusionRegionId, GqaHeadRatio, HostBufferSemantics, HostCommandOpcode, IciRoutingStrategy,
+    MAX_MEGATRON_TP_SHARD_DEGREE, MegascaleTransportType, MegatronTpShardDegree, MemoryKind,
+    MemoryLayoutType, MemorySpaceColor, MemorySpaceKind, MxuPrecisionMode, PjrtExtensionType,
+    PjrtValueType, PrecisionMode, ProfilerState, ReductionKind, RoutingStrategy, ScalarAluOpcode,
+    SwiGluGateLayout, TilingKind, TilingSpec,
 };
 pub use self::hardware::{
-    ChipCoordinates, ClockIslandMask, CooDedupBucketCount, CoreType, DmaQueueIndex,
-    EmbeddingMutationResidency, H2dChannelCount, HibFirmwareSlotId, HibRevisionId, IciPortId,
-    L2CacheBytes, L3CacheBytes, MAX_H2D_CHANNEL_COUNT, MAX_HIB_FIRMWARE_SLOTS,
+    BasisPointsUtilization, ChipCoordinates, ClockIslandMask, CooDedupBucketCount, CoreType,
+    DmaQueueIndex, EmbeddingMutationResidency, FirmwareBlobSourceKind, H2dChannelCount,
+    HibFirmwareSlotId, HibRevisionId, IciCreditBackpressureCycles, IciPortId, L2CacheBytes,
+    L3CacheBytes, MAX_BASIS_POINTS_UTILIZATION, MAX_H2D_CHANNEL_COUNT, MAX_HIB_FIRMWARE_SLOTS,
     MAX_ICI_VIRTUAL_CHANNELS, MAX_PCIE_COMPLETION_TIMEOUT_US, MAX_PLL_FREQUENCY_KHZ,
     MAX_SPARSECORE_DMA_QUEUES, MIN_COO_DEDUP_BUCKETS, MIN_L2_CACHE_BYTES, MIN_L3_CACHE_BYTES,
     MIN_PCIE_COMPLETION_TIMEOUT_US, MIN_PLL_FREQUENCY_KHZ, MicrocodeDigestBlake3,
     MicrocodeImageVersion, NumaNodeId, PcieCompletionTimeoutUs, PhysicalCoreCount, PllFrequencyKhz,
-    PxcClockIslandMask, SequencerGraduationPolicy, SerdesLaneRateGbps, SparseCoreDmaQueueId,
-    SparseCoreSubcoreMask, TileShape, TpuCoreType, TpuCoreTypeEnum, TpuGeneration, TpuVersionEnum,
-    VfioFlrResetState, VirtualChannelId, WorkerThreadCount,
+    PmuCounterDomain, PmuCycleCount, PxcClockIslandMask, ResetOnOpenPolicy,
+    SequencerGraduationPolicy, SerdesLaneRateGbps, SparseCoreDmaQueueId, SparseCoreSubcoreMask,
+    TileShape, TpuCoreType, TpuCoreTypeEnum, TpuGeneration, TpuVersionEnum, VfioFlrResetState,
+    VirtualChannelId, VmemBankConflictStalls, WorkerThreadCount,
 };
 pub use self::ids::{
     AbiVersionNumber, BarrierId, BlockId, BufferDonationPair, BufferId, CallbackId, ChannelId,
@@ -68,8 +72,8 @@ pub use self::ids::{
     VregId, VregIndex, WindowId,
 };
 pub use self::shape::{
-    Allocated, DimVec, DynamicDimVec, MemoryLayout, Shape, TensorShape, TypedDeviceBuffer,
-    Unallocated,
+    Allocated, AttentionSequenceLength, DimVec, DynamicDimVec, LlmHiddenDimension,
+    LogSumExpScratchSlot, MemoryLayout, Shape, TensorShape, TypedDeviceBuffer, Unallocated,
 };
 pub use crate::error::LibtpuSdkErrorCode;
 pub use crate::hal::emulator::SimdIsaLevel;

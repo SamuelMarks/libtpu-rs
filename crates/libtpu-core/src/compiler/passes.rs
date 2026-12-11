@@ -1979,7 +1979,7 @@ impl CompiledProgram {
     /// Pass 4: HLO operator fusion across producer-consumer instruction bundles, `FP8` producer
     /// converts, `SlicedDiagonalDot`, and `FlashAttention` (`Q @ K^T -> Exp -> ReduceSum -> Div -> @ V`) patterns.
     pub fn pass_hlo_operator_fusion(&mut self) {
-        let cfg = crate::config::global_init_config();
+        let cfg = crate::config::resolved_global_init_config();
         self.pass_hlo_operator_fusion_with_config(&cfg);
     }
 

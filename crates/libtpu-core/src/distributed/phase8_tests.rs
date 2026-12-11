@@ -2174,3 +2174,258 @@ fn phase8_hybrid_optical_ici_rdma_and_dcn_fallback_16_64_256_chips() -> LibTpuRe
 
     Ok(())
 }
+
+/// Deterministically simulates `16`, `64`, `256`, and `1024`-chip multi-host optical `SerDes` RDMA
+/// pod collectives (`OpticalRdmaTransportPort`), mid-step optical link drop -> live BFS reroute ->
+/// 8-rail `MSG_ZEROCOPY` DCN drain, `RaggedAllToAll`, and `OpticalRdmaPodCollectiveError`.
+#[test]
+#[allow(clippy::too_many_lines)]
+fn phase8_pod_16_64_256_1024_optical_port_bfs_reroute_and_zerocopy_dcn() -> LibTpuResult<()> {
+    use super::ici::{IciPortHealthTelemetry, SimulatedOpticalRdmaPort};
+    use super::megascale::{
+        HybridOpticalIciPodRuntime, MultiHostPodCollectiveOp, MultiHostTransportSelection,
+    };
+    use crate::hal::{EmulatedKernelDriverBackend, IciLinkHealthFlags, OpticalPcsLockFlags};
+    use crate::types::IciPortId;
+
+    // 1. `MultiHostTopologyHandshake::infer_pod_torus_bounds_for_slice` across all slice sizes
+    assert!(
+        MultiHostTopologyHandshake::infer_pod_torus_bounds_for_slice(TpuGeneration::V5p, 0)
+            .is_err()
+    );
+    assert_eq!(
+        MultiHostTopologyHandshake::infer_pod_torus_bounds_for_slice(TpuGeneration::V5p, 1)?,
+        ChipCoordinates::new(1, 1, 1)
+    );
+    assert_eq!(
+        MultiHostTopologyHandshake::infer_pod_torus_bounds_for_slice(TpuGeneration::V5e, 4)?,
+        ChipCoordinates::new(2, 2, 1)
+    );
+    assert_eq!(
+        MultiHostTopologyHandshake::infer_pod_torus_bounds_for_slice(TpuGeneration::V5e, 16)?,
+        ChipCoordinates::new(4, 4, 1)
+    );
+    assert_eq!(
+        MultiHostTopologyHandshake::infer_pod_torus_bounds_for_slice(TpuGeneration::V4, 16)?,
+        ChipCoordinates::new(2, 2, 4)
+    );
+    assert_eq!(
+        MultiHostTopologyHandshake::infer_pod_torus_bounds_for_slice(TpuGeneration::V6e, 64)?,
+        ChipCoordinates::new(8, 8, 1)
+    );
+    assert_eq!(
+        MultiHostTopologyHandshake::infer_pod_torus_bounds_for_slice(TpuGeneration::V4, 64)?,
+        ChipCoordinates::new(4, 4, 4)
+    );
+    assert_eq!(
+        MultiHostTopologyHandshake::infer_pod_torus_bounds_for_slice(TpuGeneration::V6e, 256)?,
+        ChipCoordinates::new(16, 16, 1)
+    );
+    assert_eq!(
+        MultiHostTopologyHandshake::infer_pod_torus_bounds_for_slice(TpuGeneration::V5p, 256)?,
+        ChipCoordinates::new(4, 8, 8)
+    );
+    assert_eq!(
+        MultiHostTopologyHandshake::infer_pod_torus_bounds_for_slice(TpuGeneration::V5p, 1024)?,
+        ChipCoordinates::new(8, 8, 16)
+    );
+    assert_eq!(
+        MultiHostTopologyHandshake::infer_pod_torus_bounds_for_slice(TpuGeneration::V5p, 8960)?,
+        ChipCoordinates::new(16, 20, 28)
+    );
+    assert_eq!(
+        MultiHostTopologyHandshake::infer_pod_torus_bounds_for_slice(TpuGeneration::V5p, 12)?,
+        ChipCoordinates::new(12, 1, 1)
+    );
+
+    // 2. Multi-rail (8 lanes) `MSG_ZEROCOPY` transport configuration & pinned zero-copy framing
+    let dcn_8rail =
+        MegaScaleMultiSocketTransport::new(4, false, MegascaleCongestionController::default())
+            .with_multi_rail_zerocopy(8, 50, true);
+    assert_eq!(dcn_8rail.num_sockets, 8);
+    assert_eq!(dcn_8rail.busy_poll_us, 50);
+    assert!(dcn_8rail.enable_msg_zerocopy);
+    let emu_sys = EmulatedKernelDriverBackend::new(4096);
+    let sent_zc =
+        dcn_8rail.send_pinned_frame_zerocopy_via_syscalls(&emu_sys, 5, b"pinned_hugepage_slab")?;
+    assert_eq!(sent_zc, 4 + b"pinned_hugepage_slab".len());
+
+    // 3. Invalid buffer topology guards on `execute_pod_collective_over_optical_port`
+    let mut port_guard = SimulatedOpticalRdmaPort::new(TpuGeneration::V4);
+    assert!(
+        HybridOpticalIciPodRuntime::execute_pod_collective_over_optical_port(
+            &mut port_guard,
+            None,
+            TpuGeneration::V4,
+            ChipCoordinates::new(2, 2, 4),
+            ChipCoordinates::new(2, 2, 1),
+            MultiHostPodCollectiveOp::AllReduce,
+            &[],
+            ElementType::F32,
+            CollectiveReductionOp::Sum,
+        )
+        .is_err()
+    );
+    assert!(
+        HybridOpticalIciPodRuntime::execute_pod_collective_over_optical_port(
+            &mut port_guard,
+            None,
+            TpuGeneration::V4,
+            ChipCoordinates::new(2, 2, 4),
+            ChipCoordinates::new(2, 2, 1),
+            MultiHostPodCollectiveOp::AllReduce,
+            &[Vec::new()],
+            ElementType::F32,
+            CollectiveReductionOp::Sum,
+        )
+        .is_err()
+    );
+
+    // 4. Deterministic `16`, `64`, `256`, and `1024`-chip optical SerDes RDMA pod collectives!
+    for (gen_pod, slice_chips) in [
+        (TpuGeneration::V4, 16_usize),
+        (TpuGeneration::V4, 64_usize),
+        (TpuGeneration::V6e, 256_usize),
+        (TpuGeneration::V5p, 1024_usize),
+    ] {
+        let bounds =
+            MultiHostTopologyHandshake::infer_pod_torus_bounds_for_slice(gen_pod, slice_chips)?;
+        let chips_per_host = 4_usize;
+        let num_hosts = slice_chips / chips_per_host;
+        // 4 `f32` elements per chip on 1024-chip AllReduce (or `slice_chips` elements on 16-chip all-ops)
+        let elem_cnt = if slice_chips == 16 { 16 } else { 4 };
+        let chip_buf: Vec<u8> = vec![1.0_f32; elem_cnt]
+            .into_iter()
+            .flat_map(f32::to_le_bytes)
+            .collect();
+        let host_bufs = vec![vec![chip_buf; chips_per_host]; num_hosts];
+        let ops: &[MultiHostPodCollectiveOp] = if slice_chips == 16 {
+            &[
+                MultiHostPodCollectiveOp::AllReduce,
+                MultiHostPodCollectiveOp::ReduceScatter,
+                MultiHostPodCollectiveOp::AllGather,
+                MultiHostPodCollectiveOp::AllToAll,
+                MultiHostPodCollectiveOp::RaggedAllToAll,
+            ]
+        } else {
+            &[MultiHostPodCollectiveOp::AllReduce]
+        };
+        for &op in ops {
+            let mut opt_port = SimulatedOpticalRdmaPort::new(gen_pod);
+            let rep = HybridOpticalIciPodRuntime::execute_pod_collective_over_optical_port(
+                &mut opt_port,
+                Some(&dcn_8rail),
+                gen_pod,
+                bounds,
+                ChipCoordinates::new(2, 2, 1),
+                op,
+                &host_bufs,
+                ElementType::F32,
+                CollectiveReductionOp::Sum,
+            )?;
+            assert_eq!(
+                rep.transport_selected,
+                MultiHostTransportSelection::OpticalIciRdmaPrimary
+            );
+            assert_eq!(rep.routing_tables_programmed, slice_chips);
+            assert_eq!(opt_port.programmed_bar2_words, slice_chips * slice_chips);
+            assert_eq!(opt_port.transmitted_rdma_packets, slice_chips);
+            assert_ne!(opt_port.committed_bar0_ctrl, 0);
+        }
+    }
+
+    // 5. Mid-step single optical link drop on `v4-16` -> live BFS fault-bypass reroute (`OpticalIciBfsRerouted`)
+    let v4_16_bounds = ChipCoordinates::new(2, 2, 4);
+    let chip_16_buf: Vec<u8> = vec![1.0_f32; 16]
+        .into_iter()
+        .flat_map(f32::to_le_bytes)
+        .collect();
+    let host_16_bufs = vec![vec![chip_16_buf; 4]; 4];
+    let mut single_drop_port = SimulatedOpticalRdmaPort::new(TpuGeneration::V4);
+    single_drop_port.inject_link_override(
+        ChipCoordinates::new(0, 0, 0),
+        IciPortId(0),
+        OpticalPcsLockFlags::LINK_FAULT,
+        IciPortHealthTelemetry {
+            port_id: IciPortId(0),
+            health_flags: IciLinkHealthFlags::UNCORRECTABLE_CRC_FAULT,
+            fec_symbol_errors: 2_000,
+            credit_stall_cycles: 0,
+        },
+    );
+    let bfs_rep = HybridOpticalIciPodRuntime::execute_pod_collective_over_optical_port(
+        &mut single_drop_port,
+        Some(&dcn_8rail),
+        TpuGeneration::V4,
+        v4_16_bounds,
+        ChipCoordinates::new(2, 2, 1),
+        MultiHostPodCollectiveOp::AllReduce,
+        &host_16_bufs,
+        ElementType::F32,
+        CollectiveReductionOp::Sum,
+    )?;
+    assert!(matches!(
+        bfs_rep.transport_selected,
+        MultiHostTransportSelection::OpticalIciBfsRerouted { rerouted_links } if rerouted_links >= 1
+    ));
+
+    // 6. Complete optical isolation of chip `(0, 0, 0)` across all 6 ports:
+    //    - With `dcn_fallback: None` -> returns `LibTpuError::OpticalRdmaPodCollectiveError`
+    //    - With `dcn_fallback: Some(&dcn_8rail)` -> drains seamlessly across `AllReduce`, `ReduceScatter`,
+    //      `AllGather`, `AllToAll`, and `RaggedAllToAll`!
+    let mut isolated_port = SimulatedOpticalRdmaPort::new(TpuGeneration::V4);
+    for p_u8 in 0..6_u8 {
+        isolated_port.inject_link_override(
+            ChipCoordinates::new(0, 0, 0),
+            IciPortId(p_u8),
+            OpticalPcsLockFlags::LINK_FAULT,
+            IciPortHealthTelemetry {
+                port_id: IciPortId(p_u8),
+                health_flags: IciLinkHealthFlags::UNCORRECTABLE_CRC_FAULT,
+                fec_symbol_errors: 5_000,
+                credit_stall_cycles: 100,
+            },
+        );
+    }
+    let no_fb_err = HybridOpticalIciPodRuntime::execute_pod_collective_over_optical_port(
+        &mut isolated_port,
+        None,
+        TpuGeneration::V4,
+        v4_16_bounds,
+        ChipCoordinates::new(2, 2, 1),
+        MultiHostPodCollectiveOp::AllReduce,
+        &host_16_bufs,
+        ElementType::F32,
+        CollectiveReductionOp::Sum,
+    );
+    assert!(matches!(
+        no_fb_err,
+        Err(LibTpuError::OpticalRdmaPodCollectiveError(_))
+    ));
+
+    for op in [
+        MultiHostPodCollectiveOp::AllReduce,
+        MultiHostPodCollectiveOp::ReduceScatter,
+        MultiHostPodCollectiveOp::AllGather,
+        MultiHostPodCollectiveOp::AllToAll,
+        MultiHostPodCollectiveOp::RaggedAllToAll,
+    ] {
+        let fb_ok = HybridOpticalIciPodRuntime::execute_pod_collective_over_optical_port(
+            &mut isolated_port,
+            Some(&dcn_8rail),
+            TpuGeneration::V4,
+            v4_16_bounds,
+            ChipCoordinates::new(2, 2, 1),
+            op,
+            &host_16_bufs,
+            ElementType::F32,
+            CollectiveReductionOp::Sum,
+        )?;
+        assert!(matches!(
+            fb_ok.transport_selected,
+            MultiHostTransportSelection::MegaScaleDcnFallback { rerouted_links } if rerouted_links >= 1
+        ));
+        assert_eq!(fb_ok.outputs.len(), 4);
+    }
+    Ok(())
+}

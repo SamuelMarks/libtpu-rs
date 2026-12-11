@@ -127,7 +127,11 @@ WORKLOAD_CATALOG: tuple[WorkloadSpec, ...] = (
         "min_devices": 1,
         "atol": 1e-5,
         "rtol": 1e-5,
-        "stmt": ("out = jax.jit(lambda a, b: jnp.sin(a + b))(jnp.float32(0.5), jnp.float32(0.25))"),
+        "stmt": (
+            "a0 = jnp.float32(0.5); b0 = jnp.float32(0.25); "
+            "fn = jax.jit(lambda a, b: jnp.sin(a + b)); out = fn(a0, b0)"
+        ),
+        "warm_stmt": "out = fn(a0, b0)",
     },
     {
         "name": "broadcast_2d_3d_add_mul",
@@ -138,8 +142,9 @@ WORKLOAD_CATALOG: tuple[WorkloadSpec, ...] = (
         "stmt": (
             "a = jnp.arange(12, dtype=jnp.float32).reshape(2, 3, 2); "
             "b = jnp.array([[1.5, -0.5], [2.0, 0.25], [-1.0, 3.0]], dtype=jnp.float32); "
-            "out = jax.jit(lambda x, y: (x + y) * (x - y))(a, b)"
+            "fn = jax.jit(lambda x, y: (x + y) * (x - y)); out = fn(a, b)"
         ),
+        "warm_stmt": "out = fn(a, b)",
     },
     {
         "name": "elem_sub_div_power",
@@ -150,8 +155,9 @@ WORKLOAD_CATALOG: tuple[WorkloadSpec, ...] = (
         "stmt": (
             "x = jnp.array([2.0, 4.0, 9.0, 16.0], dtype=jnp.float32); "
             "y = jnp.array([0.5, 1.5, 2.0, 0.25], dtype=jnp.float32); "
-            "out = jax.jit(lambda a, b: (a / b) + jnp.power(a, b))(x, y)"
+            "fn = jax.jit(lambda a, b: (a / b) + jnp.power(a, b)); out = fn(x, y)"
         ),
+        "warm_stmt": "out = fn(x, y)",
     },
     {
         "name": "rem_mod_f32",
@@ -189,8 +195,9 @@ WORKLOAD_CATALOG: tuple[WorkloadSpec, ...] = (
         "rtol": 0.0,
         "stmt": (
             "idx = jnp.array([0, 3, 1, 4], dtype=jnp.int32); "
-            "out = jax.jit(lambda v: jax.nn.one_hot(v, 5))(idx)"
+            "fn = jax.jit(lambda v: jax.nn.one_hot(v, 5)); out = fn(idx)"
         ),
+        "warm_stmt": "out = fn(idx)",
     },
     {
         "name": "tril_triu_2d",
@@ -200,8 +207,9 @@ WORKLOAD_CATALOG: tuple[WorkloadSpec, ...] = (
         "rtol": 0.0,
         "stmt": (
             "m = jnp.arange(1, 17, dtype=jnp.float32).reshape(4, 4); "
-            "out = jax.jit(lambda x: jnp.tril(x) + 2.0 * jnp.triu(x, k=1))(m)"
+            "fn = jax.jit(lambda x: jnp.tril(x) + 2.0 * jnp.triu(x, k=1)); out = fn(m)"
         ),
+        "warm_stmt": "out = fn(m)",
     },
     {
         "name": "exp_expm1_log_log1p",
@@ -211,8 +219,10 @@ WORKLOAD_CATALOG: tuple[WorkloadSpec, ...] = (
         "rtol": 1e-4,
         "stmt": (
             "x = jnp.array([0.1, 0.5, 1.2, 2.5], dtype=jnp.float32); "
-            "out = jax.jit(lambda v: jnp.exp(v) + jnp.expm1(v) + jnp.log(v) + jnp.log1p(v))(x)"
+            "fn = jax.jit(lambda v: jnp.exp(v) + jnp.expm1(v) + jnp.log(v) + jnp.log1p(v)); "
+            "out = fn(x)"
         ),
+        "warm_stmt": "out = fn(x)",
     },
     {
         "name": "sin_cos_tanh_atan2",
@@ -223,9 +233,10 @@ WORKLOAD_CATALOG: tuple[WorkloadSpec, ...] = (
         "stmt": (
             "x = jnp.array([-1.2, -0.4, 0.3, 1.1], dtype=jnp.float32); "
             "y = jnp.array([0.7, -0.9, 1.3, -0.5], dtype=jnp.float32); "
-            "fn = lambda a, b: jnp.sin(a) + jnp.cos(b) + jnp.tanh(a) + jnp.arctan2(a, b); "
-            "out = jax.jit(fn)(x, y)"
+            "fn = jax.jit(lambda a, b: jnp.sin(a) + jnp.cos(b) + jnp.tanh(a) + jnp.arctan2(a, b)); "
+            "out = fn(x, y)"
         ),
+        "warm_stmt": "out = fn(x, y)",
     },
     {
         "name": "sqrt_rsqrt_cbrt",
@@ -235,8 +246,9 @@ WORKLOAD_CATALOG: tuple[WorkloadSpec, ...] = (
         "rtol": 1e-4,
         "stmt": (
             "x = jnp.array([0.25, 1.0, 8.0, 27.0], dtype=jnp.float32); "
-            "out = jax.jit(lambda v: jnp.sqrt(v) + lax.rsqrt(v) + jnp.cbrt(v))(x)"
+            "fn = jax.jit(lambda v: jnp.sqrt(v) + lax.rsqrt(v) + jnp.cbrt(v)); out = fn(x)"
         ),
+        "warm_stmt": "out = fn(x)",
     },
     {
         "name": "erf_erfc",
@@ -259,8 +271,9 @@ WORKLOAD_CATALOG: tuple[WorkloadSpec, ...] = (
         "rtol": 1e-5,
         "stmt": (
             "x = jnp.array([-0.75, -0.25, 0.25, 0.75], dtype=jnp.float32); "
-            "out = jax.jit(lambda v: jnp.arcsin(v) + jnp.arccos(v) + jnp.arctan(v))(x)"
+            "fn = jax.jit(lambda v: jnp.arcsin(v) + jnp.arccos(v) + jnp.arctan(v)); out = fn(x)"
         ),
+        "warm_stmt": "out = fn(x)",
     },
     {
         "name": "sinh_cosh",
@@ -270,8 +283,9 @@ WORKLOAD_CATALOG: tuple[WorkloadSpec, ...] = (
         "rtol": 1e-4,
         "stmt": (
             "x = jnp.array([-1.0, -0.25, 0.5, 1.25], dtype=jnp.float32); "
-            "out = jax.jit(lambda v: jnp.sinh(v) + jnp.cosh(v))(x)"
+            "fn = jax.jit(lambda v: jnp.sinh(v) + jnp.cosh(v)); out = fn(x)"
         ),
+        "warm_stmt": "out = fn(x)",
     },
     {
         "name": "arcsinh_arccosh_arctanh",
@@ -282,8 +296,10 @@ WORKLOAD_CATALOG: tuple[WorkloadSpec, ...] = (
         "stmt": (
             "x = jnp.array([-0.5, -0.2, 0.3, 0.6], dtype=jnp.float32); "
             "y = jnp.array([1.2, 1.5, 2.0, 3.0], dtype=jnp.float32); "
-            "out = jax.jit(lambda a, b: jnp.arcsinh(a) + jnp.arccosh(b) + jnp.arctanh(a))(x, y)"
+            "fn = jax.jit(lambda a, b: jnp.arcsinh(a) + jnp.arccosh(b) + jnp.arctanh(a)); "
+            "out = fn(x, y)"
         ),
+        "warm_stmt": "out = fn(x, y)",
     },
     {
         "name": "floor_ceil_round_sign",
@@ -293,8 +309,10 @@ WORKLOAD_CATALOG: tuple[WorkloadSpec, ...] = (
         "rtol": 0.0,
         "stmt": (
             "x = jnp.array([-2.7, -1.2, 0.0, 3.6], dtype=jnp.float32); "
-            "out = jax.jit(lambda v: jnp.floor(v) + jnp.ceil(v) + jnp.round(v) + jnp.sign(v))(x)"
+            "fn = jax.jit(lambda v: jnp.floor(v) + jnp.ceil(v) + jnp.round(v) + jnp.sign(v)); "
+            "out = fn(x)"
         ),
+        "warm_stmt": "out = fn(x)",
     },
     {
         "name": "where_clip_minmax",
@@ -305,10 +323,11 @@ WORKLOAD_CATALOG: tuple[WorkloadSpec, ...] = (
         "stmt": (
             "x = jnp.array([-3.0, -0.5, 0.5, 4.0], dtype=jnp.float32); "
             "y = jnp.array([1.0, -1.0, 2.0, -2.0], dtype=jnp.float32); "
-            "fn = lambda a, b: jnp.where("
-            "a > 0, jnp.clip(a, -1.0, 2.0), jnp.maximum(a, b) + jnp.minimum(a, b)); "
-            "out = jax.jit(fn)(x, y)"
+            "fn = jax.jit(lambda a, b: jnp.where("
+            "a > 0, jnp.clip(a, -1.0, 2.0), jnp.maximum(a, b) + jnp.minimum(a, b))); "
+            "out = fn(x, y)"
         ),
+        "warm_stmt": "out = fn(x, y)",
     },
     {
         "name": "bool_comparisons_and_logic",
@@ -319,9 +338,10 @@ WORKLOAD_CATALOG: tuple[WorkloadSpec, ...] = (
         "stmt": (
             "a = jnp.array([1, 2, 3, 4], dtype=jnp.int32); "
             "b = jnp.array([2, 2, 1, 5], dtype=jnp.int32); "
-            "fn = lambda x, y: (((x <= y) & (x != 4)) | (x > y)).astype(jnp.int32); "
-            "out = jax.jit(fn)(a, b)"
+            "fn = jax.jit(lambda x, y: (((x <= y) & (x != 4)) | (x > y)).astype(jnp.int32)); "
+            "out = fn(a, b)"
         ),
+        "warm_stmt": "out = fn(a, b)",
     },
     {
         "name": "bf16_cast_and_arith",
@@ -331,8 +351,9 @@ WORKLOAD_CATALOG: tuple[WorkloadSpec, ...] = (
         "rtol": 1e-2,
         "stmt": (
             "x = jnp.array([1.25, -2.5, 3.75, 0.5], dtype=jnp.bfloat16); "
-            "out = jax.jit(lambda v: (v * v + v).astype(jnp.float32))(x)"
+            "fn = jax.jit(lambda v: (v * v + v).astype(jnp.float32)); out = fn(x)"
         ),
+        "warm_stmt": "out = fn(x)",
     },
     {
         "name": "f16_int8_uint8_casts",
@@ -343,10 +364,11 @@ WORKLOAD_CATALOG: tuple[WorkloadSpec, ...] = (
         "stmt": (
             "x = jnp.array([-4.0, 2.0, 7.0, 12.0], dtype=jnp.float16); "
             "i8 = x.astype(jnp.int8); u8 = jnp.abs(x).astype(jnp.uint8); "
-            "fn = lambda a, b, c: a.astype(jnp.float32) + b.astype(jnp.float32) "
-            "+ c.astype(jnp.float32); "
-            "out = jax.jit(fn)(x, i8, u8)"
+            "fn = jax.jit(lambda a, b, c: a.astype(jnp.float32) + b.astype(jnp.float32) "
+            "+ c.astype(jnp.float32)); "
+            "out = fn(x, i8, u8)"
         ),
+        "warm_stmt": "out = fn(x, i8, u8)",
     },
     {
         "name": "reduce_sum_mean_all_axes",
@@ -356,10 +378,11 @@ WORKLOAD_CATALOG: tuple[WorkloadSpec, ...] = (
         "rtol": 1e-5,
         "stmt": (
             "m = jnp.arange(1, 13, dtype=jnp.float32).reshape(3, 4); "
-            "fn = lambda x: jnp.concatenate("
-            "[jnp.sum(x, axis=0), jnp.mean(x, axis=1), jnp.array([jnp.sum(x)])]); "
-            "out = jax.jit(fn)(m)"
+            "fn = jax.jit(lambda x: jnp.concatenate("
+            "[jnp.sum(x, axis=0), jnp.mean(x, axis=1), jnp.array([jnp.sum(x)])])); "
+            "out = fn(m)"
         ),
+        "warm_stmt": "out = fn(m)",
     },
     {
         "name": "reduce_max_min_keepdims",
@@ -369,9 +392,11 @@ WORKLOAD_CATALOG: tuple[WorkloadSpec, ...] = (
         "rtol": 1e-5,
         "stmt": (
             "m = jnp.array([[3.0, -1.0, 7.0], [2.0, 9.0, -4.0]], dtype=jnp.float32); "
-            "fn = lambda x: jnp.max(x, axis=1, keepdims=True) - jnp.min(x, axis=0, keepdims=True); "
-            "out = jax.jit(fn)(m)"
+            "fn = jax.jit(lambda x: jnp.max(x, axis=1, keepdims=True) "
+            "- jnp.min(x, axis=0, keepdims=True)); "
+            "out = fn(m)"
         ),
+        "warm_stmt": "out = fn(m)",
     },
     {
         "name": "reduce_prod_axis1",
@@ -381,8 +406,9 @@ WORKLOAD_CATALOG: tuple[WorkloadSpec, ...] = (
         "rtol": 1e-4,
         "stmt": (
             "m = jnp.arange(1, 13, dtype=jnp.float32).reshape(3, 4); "
-            "out = jax.jit(lambda x: jnp.prod(x, axis=1))(m)"
+            "fn = jax.jit(lambda x: jnp.prod(x, axis=1)); out = fn(m)"
         ),
+        "warm_stmt": "out = fn(m)",
     },
     {
         "name": "reduce_all_any_bool",
@@ -392,10 +418,11 @@ WORKLOAD_CATALOG: tuple[WorkloadSpec, ...] = (
         "rtol": 0.0,
         "stmt": (
             "m = jnp.array([[True, True, False], [True, True, True], [False, False, False]]); "
-            "fn = lambda x: jnp.concatenate("
-            "[jnp.all(x, axis=1), jnp.any(x, axis=1)]).astype(jnp.int32); "
-            "out = jax.jit(fn)(m)"
+            "fn = jax.jit(lambda x: jnp.concatenate("
+            "[jnp.all(x, axis=1), jnp.any(x, axis=1)]).astype(jnp.int32)); "
+            "out = fn(m)"
         ),
+        "warm_stmt": "out = fn(m)",
     },
     {
         "name": "pad_constant_negative_border",
@@ -405,8 +432,10 @@ WORKLOAD_CATALOG: tuple[WorkloadSpec, ...] = (
         "rtol": 0.0,
         "stmt": (
             "x2d = jnp.arange(1, 13, dtype=jnp.float32).reshape(3, 4); "
-            "out = jax.jit(lambda x: jnp.pad(x, ((1, 2), (3, 0)), constant_values=-1.0))(x2d)"
+            "fn = jax.jit(lambda x: jnp.pad(x, ((1, 2), (3, 0)), constant_values=-1.0)); "
+            "out = fn(x2d)"
         ),
+        "warm_stmt": "out = fn(x2d)",
     },
     {
         "name": "pad_interior_dilation",
@@ -416,8 +445,10 @@ WORKLOAD_CATALOG: tuple[WorkloadSpec, ...] = (
         "rtol": 0.0,
         "stmt": (
             "x2d = jnp.array([[1.0, 2.0, 3.0], [4.0, 5.0, 6.0]], dtype=jnp.float32); "
-            "out = jax.jit(lambda x: lax.pad(x, jnp.float32(-2.0), [(1, 0, 1), (0, 2, 2)]))(x2d)"
+            "fn = jax.jit(lambda x: lax.pad(x, jnp.float32(-2.0), [(1, 0, 1), (0, 2, 2)])); "
+            "out = fn(x2d)"
         ),
+        "warm_stmt": "out = fn(x2d)",
     },
     {
         "name": "flip_axis0_axis1_and_roll",
@@ -427,10 +458,11 @@ WORKLOAD_CATALOG: tuple[WorkloadSpec, ...] = (
         "rtol": 0.0,
         "stmt": (
             "x2d = jnp.arange(12, dtype=jnp.float32).reshape(3, 4); "
-            "fn = lambda x: jnp.flip(x, axis=1) + jnp.flip(x, axis=0) "
-            "+ jnp.roll(x, shift=1, axis=0); "
-            "out = jax.jit(fn)(x2d)"
+            "fn = jax.jit(lambda x: jnp.flip(x, axis=1) + jnp.flip(x, axis=0) "
+            "+ jnp.roll(x, shift=1, axis=0)); "
+            "out = fn(x2d)"
         ),
+        "warm_stmt": "out = fn(x2d)",
     },
     {
         "name": "flip_both_axes_2d",
@@ -440,8 +472,9 @@ WORKLOAD_CATALOG: tuple[WorkloadSpec, ...] = (
         "rtol": 0.0,
         "stmt": (
             "x2d = jnp.arange(12, dtype=jnp.float32).reshape(3, 4); "
-            "out = jax.jit(lambda x: jnp.flip(x, axis=(0, 1)))(x2d)"
+            "fn = jax.jit(lambda x: jnp.flip(x, axis=(0, 1))); out = fn(x2d)"
         ),
+        "warm_stmt": "out = fn(x2d)",
     },
     {
         "name": "broadcasted_iota_3d_axes_0_1_2",
@@ -450,11 +483,14 @@ WORKLOAD_CATALOG: tuple[WorkloadSpec, ...] = (
         "atol": 0.0,
         "rtol": 0.0,
         "stmt": (
-            "out = jax.jit(lambda _: "
+            "z0 = jnp.int32(0); "
+            "fn = jax.jit(lambda _: "
             "lax.broadcasted_iota(jnp.int32, (2, 3, 4), 0).astype(jnp.float32) * 100.0 + "
             "lax.broadcasted_iota(jnp.float32, (2, 3, 4), 1) * 10.0 + "
-            "lax.broadcasted_iota(jnp.bfloat16, (2, 3, 4), 2).astype(jnp.float32))(0)"
+            "lax.broadcasted_iota(jnp.bfloat16, (2, 3, 4), 2).astype(jnp.float32)); "
+            "out = fn(z0)"
         ),
+        "warm_stmt": "out = fn(z0)",
     },
     {
         "name": "concat_2_3_5_8_operands",
@@ -464,10 +500,11 @@ WORKLOAD_CATALOG: tuple[WorkloadSpec, ...] = (
         "rtol": 1e-5,
         "stmt": (
             "xs = [jnp.full((2,), float(i + 1), dtype=jnp.float32) for i in range(8)]; "
-            "fn = lambda ts: jnp.concatenate("
-            "[jnp.concatenate(ts[:3]), jnp.concatenate(ts[:5]), jnp.concatenate(ts)]); "
-            "out = jax.jit(fn)(xs)"
+            "fn = jax.jit(lambda ts: jnp.concatenate("
+            "[jnp.concatenate(ts[:3]), jnp.concatenate(ts[:5]), jnp.concatenate(ts)])); "
+            "out = fn(xs)"
         ),
+        "warm_stmt": "out = fn(xs)",
     },
     {
         "name": "stack_5_tensors_and_split",
@@ -477,8 +514,10 @@ WORKLOAD_CATALOG: tuple[WorkloadSpec, ...] = (
         "rtol": 1e-5,
         "stmt": (
             "xs = [jnp.arange(4, dtype=jnp.float32) + float(i * 10) for i in range(5)]; "
-            "out = jax.jit(lambda ts: jnp.vstack(jnp.split(jnp.stack(ts, axis=0), 5, axis=0)))(xs)"
+            "fn = jax.jit(lambda ts: jnp.vstack(jnp.split(jnp.stack(ts, axis=0), 5, axis=0))); "
+            "out = fn(xs)"
         ),
+        "warm_stmt": "out = fn(xs)",
     },
     {
         "name": "argmax_axis1_and_ties",
@@ -489,8 +528,9 @@ WORKLOAD_CATALOG: tuple[WorkloadSpec, ...] = (
         "stmt": (
             "m = jnp.array([[1.0, 5.0, 5.0, 2.0], [-9.0, -3.0, -4.0, -3.0], "
             "[8.0, 1.0, 2.0, 7.0]], dtype=jnp.float32); "
-            "out = jax.jit(lambda x: jnp.argmax(x, axis=1))(m)"
+            "fn = jax.jit(lambda x: jnp.argmax(x, axis=1)); out = fn(m)"
         ),
+        "warm_stmt": "out = fn(m)",
     },
     {
         "name": "argmin_axis0_and_flat",
@@ -501,9 +541,11 @@ WORKLOAD_CATALOG: tuple[WorkloadSpec, ...] = (
         "stmt": (
             "m = jnp.array([[3.0, -2.0, 4.0], [1.0, -2.0, -5.0], [1.0, 0.0, 2.0]], "
             "dtype=jnp.float32); "
-            "fn = lambda x: jnp.concatenate([jnp.argmin(x, axis=0), jnp.array([jnp.argmin(x)])]); "
-            "out = jax.jit(fn)(m)"
+            "fn = jax.jit(lambda x: jnp.concatenate("
+            "[jnp.argmin(x, axis=0), jnp.array([jnp.argmin(x)])])); "
+            "out = fn(m)"
         ),
+        "warm_stmt": "out = fn(m)",
     },
     {
         "name": "sort_1d_asc_desc",
@@ -541,9 +583,11 @@ WORKLOAD_CATALOG: tuple[WorkloadSpec, ...] = (
         "rtol": 0.0,
         "stmt": (
             "x = jnp.array([3.0, -1.0, 9.0, 2.0, 7.0, 5.0], dtype=jnp.float32); "
-            "vals, idxs = jax.jit(lambda v: lax.top_k(v, 3))(x); "
-            "out = jnp.concatenate([vals, idxs.astype(jnp.float32)])"
+            "fn = jax.jit(lambda v: jnp.concatenate("
+            "[lax.top_k(v, 3)[0], lax.top_k(v, 3)[1].astype(jnp.float32)])); "
+            "out = fn(x)"
         ),
+        "warm_stmt": "out = fn(x)",
     },
     {
         "name": "cumsum_and_cumprod_axis1",
@@ -553,10 +597,11 @@ WORKLOAD_CATALOG: tuple[WorkloadSpec, ...] = (
         "rtol": 1e-4,
         "stmt": (
             "m = jnp.array([[1.0, 2.0, 3.0, 4.0], [2.0, 3.0, 4.0, 5.0]], dtype=jnp.float32); "
-            "fn = lambda x: jnp.concatenate("
-            "[jnp.cumsum(x, axis=1), jnp.cumprod(x, axis=1)], axis=0); "
-            "out = jax.jit(fn)(m)"
+            "fn = jax.jit(lambda x: jnp.concatenate("
+            "[jnp.cumsum(x, axis=1), jnp.cumprod(x, axis=1)], axis=0)); "
+            "out = fn(m)"
         ),
+        "warm_stmt": "out = fn(m)",
     },
     {
         "name": "reduce_window_max_and_sum_pool_2d",
@@ -567,10 +612,12 @@ WORKLOAD_CATALOG: tuple[WorkloadSpec, ...] = (
         "stmt": (
             "x = jnp.arange(1, 17, dtype=jnp.float32).reshape(1, 4, 4, 1); "
             "w = (1, 2, 2, 1); "
-            "mp = jax.jit(lambda v: lax.reduce_window(v, -jnp.inf, lax.max, w, w, 'VALID'))(x); "
-            "sp = jax.jit(lambda v: lax.reduce_window(v, 0.0, lax.add, w, w, 'VALID'))(x); "
-            "out = jnp.concatenate([mp.reshape(-1), sp.reshape(-1)])"
+            "fn = jax.jit(lambda v: jnp.concatenate(["
+            "lax.reduce_window(v, -jnp.inf, lax.max, w, w, 'VALID').reshape(-1), "
+            "lax.reduce_window(v, 0.0, lax.add, w, w, 'VALID').reshape(-1)])); "
+            "out = fn(x)"
         ),
+        "warm_stmt": "out = fn(x)",
     },
     {
         "name": "scatter_set_1d_2d",
@@ -581,8 +628,10 @@ WORKLOAD_CATALOG: tuple[WorkloadSpec, ...] = (
         "stmt": (
             "x = jnp.zeros((3, 4), dtype=jnp.float32); "
             "r = jnp.array([0, 2]); c = jnp.array([1, 3]); v = jnp.array([9.0, -4.0]); "
-            "out = jax.jit(lambda a, ri, ci, uv: a.at[ri, ci].set(uv))(x, r, c, v)"
+            "fn = jax.jit(lambda a, ri, ci, uv: a.at[ri, ci].set(uv)); "
+            "out = fn(x, r, c, v)"
         ),
+        "warm_stmt": "out = fn(x, r, c, v)",
     },
     {
         "name": "scatter_add_duplicate_indices",
@@ -593,8 +642,10 @@ WORKLOAD_CATALOG: tuple[WorkloadSpec, ...] = (
         "stmt": (
             "base = jnp.ones(5, dtype=jnp.float32); "
             "idx = jnp.array([1, 3, 1]); upd = jnp.array([2.0, 5.0, 3.0]); "
-            "out = jax.jit(lambda v, i, u: v.at[i].add(u))(base, idx, upd)"
+            "fn = jax.jit(lambda v, i, u: v.at[i].add(u)); "
+            "out = fn(base, idx, upd)"
         ),
+        "warm_stmt": "out = fn(base, idx, upd)",
     },
     {
         "name": "scatter_mul_max_min_duplicate_indices",
@@ -605,10 +656,11 @@ WORKLOAD_CATALOG: tuple[WorkloadSpec, ...] = (
         "stmt": (
             "base = jnp.full((4,), 2.0, dtype=jnp.float32); "
             "idx = jnp.array([0, 2, 0]); upd = jnp.array([3.0, -5.0, 4.0]); "
-            "fn = lambda b, i, u: jnp.concatenate("
-            "[b.at[i].mul(u), b.at[i].max(u), b.at[i].min(u)]); "
-            "out = jax.jit(fn)(base, idx, upd)"
+            "fn = jax.jit(lambda b, i, u: jnp.concatenate("
+            "[b.at[i].mul(u), b.at[i].max(u), b.at[i].min(u)])); "
+            "out = fn(base, idx, upd)"
         ),
+        "warm_stmt": "out = fn(base, idx, upd)",
     },
     {
         "name": "gather_1d_2d_and_dynamic_slice",
@@ -618,9 +670,11 @@ WORKLOAD_CATALOG: tuple[WorkloadSpec, ...] = (
         "rtol": 0.0,
         "stmt": (
             "m = jnp.arange(20, dtype=jnp.float32).reshape(4, 5); "
-            "fn = lambda x: lax.dynamic_slice(x, (1, 2), (2, 3)) + x[jnp.array([3, 0])][:, :3]; "
-            "out = jax.jit(fn)(m)"
+            "fn = jax.jit(lambda x: lax.dynamic_slice(x, (1, 2), (2, 3)) "
+            "+ x[jnp.array([3, 0])][:, :3]); "
+            "out = fn(m)"
         ),
+        "warm_stmt": "out = fn(m)",
     },
     {
         "name": "dynamic_update_slice_and_transpose_3d",
@@ -631,9 +685,11 @@ WORKLOAD_CATALOG: tuple[WorkloadSpec, ...] = (
         "stmt": (
             "x = jnp.arange(24, dtype=jnp.float32).reshape(2, 3, 4); "
             "u = jnp.full((1, 2, 2), -7.0, dtype=jnp.float32); "
-            "fn = lambda a, b: jnp.transpose(lax.dynamic_update_slice(a, b, (1, 1, 2)), (2, 0, 1));"
-            " out = jax.jit(fn)(x, u)"
+            "fn = jax.jit(lambda a, b: jnp.transpose("
+            "lax.dynamic_update_slice(a, b, (1, 1, 2)), (2, 0, 1))); "
+            "out = fn(x, u)"
         ),
+        "warm_stmt": "out = fn(x, u)",
     },
     {
         "name": "bitwise_u32_and_shift_overflow_semantics",
@@ -644,10 +700,12 @@ WORKLOAD_CATALOG: tuple[WorkloadSpec, ...] = (
         "stmt": (
             "vals = jnp.array([42, -42, 0x12345678, -1], dtype=jnp.int32); "
             "sh = jnp.array([3, 32, 35, 31], dtype=jnp.int32); "
-            "out = jax.jit(lambda v, s: jnp.concatenate(["
+            "fn = jax.jit(lambda v, s: jnp.concatenate(["
             "lax.shift_left(v, s), lax.shift_right_logical(v, s), lax.shift_right_arithmetic(v, s)"
-            "]))(vals, sh)"
+            "])); "
+            "out = fn(vals, sh)"
         ),
+        "warm_stmt": "out = fn(vals, sh)",
     },
     {
         "name": "bitcast_convert_u32_f32",
@@ -657,8 +715,10 @@ WORKLOAD_CATALOG: tuple[WorkloadSpec, ...] = (
         "rtol": 0.0,
         "stmt": (
             "u = jnp.array([0x3F800000, 0x40000000, 0xC0400000, 0x40A00000], dtype=jnp.uint32); "
-            "out = jax.jit(lambda x: lax.bitcast_convert_type(x, jnp.float32))(u)"
+            "fn = jax.jit(lambda x: lax.bitcast_convert_type(x, jnp.float32)); "
+            "out = fn(u)"
         ),
+        "warm_stmt": "out = fn(u)",
     },
     {
         "name": "prng_key_and_split",
@@ -722,10 +782,11 @@ WORKLOAD_CATALOG: tuple[WorkloadSpec, ...] = (
         "stmt": (
             "a = jnp.arange(64, dtype=jnp.float32).reshape(8, 8) * 0.1; "
             "b = jnp.arange(64, dtype=jnp.float32).reshape(8, 8) * 0.05 - 0.5; "
-            "fn = lambda x, y: (x @ y) + "
-            "(x.astype(jnp.bfloat16) @ y.astype(jnp.bfloat16)).astype(jnp.float32); "
-            "out = jax.jit(fn)(a, b)"
+            "fn = jax.jit(lambda x, y: (x @ y) + "
+            "(x.astype(jnp.bfloat16) @ y.astype(jnp.bfloat16)).astype(jnp.float32)); "
+            "out = fn(a, b)"
         ),
+        "warm_stmt": "out = fn(a, b)",
     },
     {
         "name": "matmul_3d_batched_einsum",
@@ -736,8 +797,10 @@ WORKLOAD_CATALOG: tuple[WorkloadSpec, ...] = (
         "stmt": (
             "a = jnp.arange(96, dtype=jnp.float32).reshape(4, 6, 4) * 0.05; "
             "b = jnp.arange(80, dtype=jnp.float32).reshape(4, 4, 5) * 0.05; "
-            "out = jax.jit(lambda x, y: jnp.einsum('bik,bkj->bij', x, y))(a, b)"
+            "fn = jax.jit(lambda x, y: jnp.einsum('bik,bkj->bij', x, y)); "
+            "out = fn(a, b)"
         ),
+        "warm_stmt": "out = fn(a, b)",
     },
     {
         "name": "matmul_256x256_bf16_throughput",
@@ -779,10 +842,11 @@ WORKLOAD_CATALOG: tuple[WorkloadSpec, ...] = (
             "q = jnp.arange(64, dtype=jnp.float32).reshape(1, 2, 8, 4) * 0.05; "
             "k = jnp.arange(64, dtype=jnp.float32).reshape(1, 2, 8, 4) * 0.04 - 0.2; "
             "v = jnp.arange(64, dtype=jnp.float32).reshape(1, 2, 8, 4) * 0.03; "
-            "att = lambda q_, k_, v_: jnp.einsum('bhqk,bhkd->bhqd', "
-            "jax.nn.softmax(jnp.einsum('bhqd,bhkd->bhqk', q_, k_) * 0.5, axis=-1), v_); "
-            "out = jax.jit(att)(q, k, v)"
+            "fn = jax.jit(lambda q_, k_, v_: jnp.einsum('bhqk,bhkd->bhqd', "
+            "jax.nn.softmax(jnp.einsum('bhqd,bhkd->bhqk', q_, k_) * 0.5, axis=-1), v_)); "
+            "out = fn(q, k, v)"
         ),
+        "warm_stmt": "out = fn(q, k, v)",
     },
     {
         "name": "activations_relu_gelu_silu_logsoftmax",
@@ -793,10 +857,11 @@ WORKLOAD_CATALOG: tuple[WorkloadSpec, ...] = (
         "stmt": (
             "import jax.nn; "
             "x = jnp.linspace(-2.5, 2.5, 12, dtype=jnp.float32).reshape(3, 4); "
-            "fn = lambda v: jax.nn.relu(v) + jax.nn.gelu(v) + jax.nn.silu(v) "
-            "+ jax.nn.log_softmax(v, axis=-1); "
-            "out = jax.jit(fn)(x)"
+            "fn = jax.jit(lambda v: jax.nn.relu(v) + jax.nn.gelu(v) + jax.nn.silu(v) "
+            "+ jax.nn.log_softmax(v, axis=-1)); "
+            "out = fn(x)"
         ),
+        "warm_stmt": "out = fn(x)",
     },
     {
         "name": "layernorm_and_linalg_norm",
@@ -806,11 +871,12 @@ WORKLOAD_CATALOG: tuple[WorkloadSpec, ...] = (
         "rtol": 1e-4,
         "stmt": (
             "x = jnp.arange(1, 13, dtype=jnp.float32).reshape(3, 4); "
-            "fn = lambda v: (v - jnp.mean(v, axis=-1, keepdims=True)) * "
+            "fn = jax.jit(lambda v: (v - jnp.mean(v, axis=-1, keepdims=True)) * "
             "lax.rsqrt(jnp.var(v, axis=-1, keepdims=True) + 1e-5) + "
-            "jnp.linalg.norm(v, axis=-1, keepdims=True); "
-            "out = jax.jit(fn)(x)"
+            "jnp.linalg.norm(v, axis=-1, keepdims=True)); "
+            "out = fn(x)"
         ),
+        "warm_stmt": "out = fn(x)",
     },
     {
         "name": "conv2d_same_and_strided_valid",
@@ -822,12 +888,13 @@ WORKLOAD_CATALOG: tuple[WorkloadSpec, ...] = (
             "inp = jnp.arange(72, dtype=jnp.float32).reshape(1, 6, 6, 2) * 0.1; "
             "ker = jnp.arange(36, dtype=jnp.float32).reshape(3, 3, 2, 2) * 0.05 - 0.4; "
             "dn = ('NHWC', 'HWIO', 'NHWC'); "
-            "c1 = jax.jit(lambda x, w: lax.conv_general_dilated(x, w, (1, 1), 'SAME', "
-            "dimension_numbers=dn))(inp, ker); "
-            "c2 = jax.jit(lambda x, w: lax.conv_general_dilated(x, w, (2, 2), 'VALID', "
-            "dimension_numbers=dn))(inp, ker); "
-            "out = jnp.concatenate([c1.reshape(-1)[:16], c2.reshape(-1)])"
+            "fn = jax.jit(lambda x, w: jnp.concatenate(["
+            "lax.conv_general_dilated(x, w, (1, 1), 'SAME', dimension_numbers=dn).reshape(-1)[:16],"
+            " lax.conv_general_dilated(x, w, (2, 2), 'VALID', dimension_numbers=dn).reshape(-1)"
+            "])); "
+            "out = fn(inp, ker)"
         ),
+        "warm_stmt": "out = fn(inp, ker)",
     },
     {
         "name": "autodiff_grad_grad_and_vmap_grad",
@@ -837,10 +904,13 @@ WORKLOAD_CATALOG: tuple[WorkloadSpec, ...] = (
         "rtol": 2e-4,
         "stmt": (
             "xs = jnp.array([0.2, 0.7, 1.1, 1.8], dtype=jnp.float32); "
-            "d2 = jax.jit(jax.vmap(jax.grad(jax.grad(jnp.sin))))(xs); "
-            "vg = jax.jit(jax.vmap(jax.grad(lambda z: jnp.sum(jnp.tanh(z * z)))))(xs.reshape(2,2));"
-            " out = jnp.concatenate([d2, vg.reshape(-1)])"
+            "fn = jax.jit(lambda v: jnp.concatenate(["
+            "jax.vmap(jax.grad(jax.grad(jnp.sin)))(v), "
+            "jax.vmap(jax.grad(lambda z: jnp.sum(jnp.tanh(z * z))))(v.reshape(2, 2)).reshape(-1)"
+            "])); "
+            "out = fn(xs)"
         ),
+        "warm_stmt": "out = fn(xs)",
     },
     {
         "name": "mlp_train_5steps_stacked_losses",
@@ -875,12 +945,13 @@ WORKLOAD_CATALOG: tuple[WorkloadSpec, ...] = (
         "rtol": 1e-5,
         "stmt": (
             "x = jnp.array([1.0, 2.0, 3.0, 4.0], dtype=jnp.float32); "
-            "c = jax.jit(lambda p, v: lax.cond(p, lambda z: z * 2.0, lambda z: z + 5.0, v))"
-            "(jnp.bool_(True), x); "
-            "s = jax.jit(lambda i, v: lax.switch(i, [lambda z: z - 1.0, lambda z: z * 3.0, "
-            "lambda z: z + 10.0], v))(jnp.int32(1), x); "
-            "out = c + s"
+            "pred = jnp.bool_(True); idx = jnp.int32(1); "
+            "fn = jax.jit(lambda p, i, v: "
+            "lax.cond(p, lambda z: z * 2.0, lambda z: z + 5.0, v) + "
+            "lax.switch(i, [lambda z: z - 1.0, lambda z: z * 3.0, lambda z: z + 10.0], v)); "
+            "out = fn(pred, idx, x)"
         ),
+        "warm_stmt": "out = fn(pred, idx, x)",
     },
     {
         "name": "control_fori_scan_while",
@@ -888,16 +959,20 @@ WORKLOAD_CATALOG: tuple[WorkloadSpec, ...] = (
         "min_devices": 1,
         "atol": 1e-5,
         "rtol": 1e-5,
-        "stmt": (
-            "init = jnp.array([1.0, 2.0, 3.0, 4.0], dtype=jnp.float32); "
-            "xs = jnp.ones((3, 4), dtype=jnp.float32); "
-            "fl = jax.jit(lambda v: lax.fori_loop(0, 4, lambda i, c: c + i.astype(jnp.float32), v))"
-            "(init); "
-            "sc_c, sc_y = jax.jit(lambda v: lax.scan(lambda c, e: (c + e, c * 2.0), v, xs))(init); "
-            "wl = jax.jit(lambda v: lax.while_loop(lambda c: jnp.sum(c) < 30.0, "
-            "lambda c: c + 2.0, v))(init); "
-            "out = fl + sc_c + sc_y[-1] + wl"
+        "stmt": _NL.join(
+            [
+                "init = jnp.array([1.0, 2.0, 3.0, 4.0], dtype=jnp.float32)",
+                "xs = jnp.ones((3, 4), dtype=jnp.float32)",
+                "def _cf(v, s):",
+                "  fl = lax.fori_loop(0, 4, lambda i, c: c + i.astype(jnp.float32), v)",
+                "  sc_c, sc_y = lax.scan(lambda c, e: (c + e, c * 2.0), v, s)",
+                "  wl = lax.while_loop(lambda c: jnp.sum(c) < 30.0, lambda c: c + 2.0, v)",
+                "  return fl + sc_c + sc_y[-1] + wl",
+                "fn = jax.jit(_cf)",
+                "out = fn(init, xs)",
+            ]
         ),
+        "warm_stmt": "out = fn(init, xs)",
     },
     {
         "name": "pmap_psum_and_pmean",
@@ -907,8 +982,10 @@ WORKLOAD_CATALOG: tuple[WorkloadSpec, ...] = (
         "rtol": 1e-5,
         "stmt": (
             "nd = len(devs); x = jnp.arange(nd * 4, dtype=jnp.float32).reshape(nd, 4); "
-            "out = jax.pmap(lambda v: lax.psum(v, 'i') + lax.pmean(v, 'i'), axis_name='i')(x)"
+            "fn = jax.pmap(lambda v: lax.psum(v, 'i') + lax.pmean(v, 'i'), axis_name='i'); "
+            "out = fn(x)"
         ),
+        "warm_stmt": "out = fn(x)",
     },
     {
         "name": "pmap_pmax_and_pmin",
@@ -918,10 +995,11 @@ WORKLOAD_CATALOG: tuple[WorkloadSpec, ...] = (
         "rtol": 0.0,
         "stmt": (
             "nd = len(devs); x = jnp.arange(nd * 4, dtype=jnp.float32).reshape(nd, 4); "
-            "out = jnp.concatenate(["
-            "jax.pmap(lambda v: lax.pmax(v, 'i'), axis_name='i')(x), "
-            "jax.pmap(lambda v: lax.pmin(v, 'i'), axis_name='i')(x)], axis=0)"
+            "fn = jax.pmap(lambda v: jnp.concatenate("
+            "[lax.pmax(v, 'i'), lax.pmin(v, 'i')], axis=0), axis_name='i'); "
+            "out = fn(x)"
         ),
+        "warm_stmt": "out = fn(x)",
     },
     {
         "name": "pmap_all_gather_and_psum_scatter",
@@ -933,13 +1011,13 @@ WORKLOAD_CATALOG: tuple[WorkloadSpec, ...] = (
             "import numpy as _np; "
             "nd = len(devs); x = jnp.arange(nd * 4, dtype=jnp.float32).reshape(nd, 4); "
             "sq = jnp.arange(nd * nd, dtype=jnp.float32).reshape(nd, nd); "
-            "ag = jax.pmap(lambda v: lax.all_gather(v, 'i'), axis_name='i')(x); "
-            "rs = jax.pmap(lambda v: lax.psum_scatter(v, 'i', scatter_dimension=0, tiled=True), "
-            "axis_name='i')(sq); "
-            "out = _np.concatenate(["
-            "_np.asarray(jax.device_get(ag)).reshape(-1), "
-            "_np.asarray(jax.device_get(rs)).reshape(-1)])"
+            "fn = jax.pmap(lambda v, s: jnp.concatenate(["
+            "lax.all_gather(v, 'i').reshape(-1), "
+            "lax.psum_scatter(s, 'i', scatter_dimension=0, tiled=True).reshape(-1)]), "
+            "axis_name='i'); "
+            "out = _np.asarray(jax.device_get(fn(x, sq)))"
         ),
+        "warm_stmt": "out = _np.asarray(jax.device_get(fn(x, sq)))",
     },
     {
         "name": "pmap_ppermute_and_all_to_all",
@@ -951,13 +1029,12 @@ WORKLOAD_CATALOG: tuple[WorkloadSpec, ...] = (
             "import numpy as _np; "
             "nd = len(devs); perm = [(i, (i + 1) % nd) for i in range(nd)]; "
             "x = jnp.arange(nd * nd, dtype=jnp.float32).reshape(nd, nd); "
-            "pp = jax.pmap(lambda v: lax.ppermute(v, 'i', perm), axis_name='i')(x); "
-            "a2a = jax.pmap(lambda v: lax.all_to_all(v, 'i', split_axis=0, concat_axis=0), "
-            "axis_name='i')(x); "
-            "out = _np.concatenate(["
-            "_np.asarray(jax.device_get(pp)).reshape(-1), "
-            "_np.asarray(jax.device_get(a2a)).reshape(-1)])"
+            "fn = jax.pmap(lambda v: jnp.concatenate(["
+            "lax.ppermute(v, 'i', perm).reshape(-1), "
+            "lax.all_to_all(v, 'i', split_axis=0, concat_axis=0).reshape(-1)]), axis_name='i'); "
+            "out = _np.asarray(jax.device_get(fn(x)))"
         ),
+        "warm_stmt": "out = _np.asarray(jax.device_get(fn(x)))",
     },
     {
         "name": "named_sharding_dp_matmul_and_replicated_weight",
@@ -972,8 +1049,10 @@ WORKLOAD_CATALOG: tuple[WorkloadSpec, ...] = (
             "NamedSharding(mesh, P('data', None))); "
             "w = jax.device_put(jnp.arange(48, dtype=jnp.float32).reshape(8, 6) * 0.1, "
             "NamedSharding(mesh, P(None, None))); "
-            "out = jax.jit(lambda a, b: a @ b)(x, w)"
+            "fn = jax.jit(lambda a, b: a @ b); "
+            "out = fn(x, w)"
         ),
+        "warm_stmt": "out = fn(x, w)",
     },
     {
         "name": "named_sharding_tp_2x2_mesh",
@@ -987,10 +1066,11 @@ WORKLOAD_CATALOG: tuple[WorkloadSpec, ...] = (
             "raw = jnp.arange(64, dtype=jnp.float32).reshape(8, 8) * 0.05; "
             "a = jax.device_put(raw, NamedSharding(mesh, P('x', None))); "
             "b = jax.device_put(raw, NamedSharding(mesh, P(None, 'y'))); "
-            "out = _np.asarray(jax.device_get("
-            "jax.jit(lambda lhs, rhs: lhs @ rhs, "
-            "out_shardings=NamedSharding(mesh, P('x', 'y')))(a, rhs=b)))"
+            "fn = jax.jit(lambda lhs, rhs: lhs @ rhs, "
+            "out_shardings=NamedSharding(mesh, P('x', 'y'))); "
+            "out = _np.asarray(jax.device_get(fn(a, rhs=b)))"
         ),
+        "warm_stmt": "out = _np.asarray(jax.device_get(fn(a, rhs=b)))",
     },
     {
         "name": "named_sharding_dp_value_and_grad",
@@ -1005,8 +1085,10 @@ WORKLOAD_CATALOG: tuple[WorkloadSpec, ...] = (
             "NamedSharding(mesh, P('data', None))); "
             "w = jax.device_put(jnp.full((4, 2), 0.25, dtype=jnp.float32), "
             "NamedSharding(mesh, P(None, None))); "
-            "out = jax.jit(jax.grad(lambda wt, inp: jnp.sum(jnp.tanh(inp @ wt))))(w, x)"
+            "fn = jax.jit(jax.grad(lambda wt, inp: jnp.sum(jnp.tanh(inp @ wt)))); "
+            "out = fn(w, x)"
         ),
+        "warm_stmt": "out = fn(w, x)",
     },
     {
         "name": "abs_neg_square_reciprocal",
@@ -1016,8 +1098,10 @@ WORKLOAD_CATALOG: tuple[WorkloadSpec, ...] = (
         "rtol": 1e-5,
         "stmt": (
             "x = jnp.array([-4.0, -0.5, 2.0, 8.0], dtype=jnp.float32); "
-            "out = jax.jit(lambda v: jnp.abs(v) + (-v) + jnp.square(v) + jnp.reciprocal(v))(x)"
+            "fn = jax.jit(lambda v: jnp.abs(v) + (-v) + jnp.square(v) + jnp.reciprocal(v)); "
+            "out = fn(x)"
         ),
+        "warm_stmt": "out = fn(x)",
     },
     {
         "name": "tan_and_deg2rad_rad2deg",
@@ -1027,8 +1111,10 @@ WORKLOAD_CATALOG: tuple[WorkloadSpec, ...] = (
         "rtol": 1e-4,
         "stmt": (
             "x = jnp.array([-0.6, -0.2, 0.3, 0.7], dtype=jnp.float32); "
-            "out = jax.jit(lambda v: jnp.tan(v) + jnp.rad2deg(jnp.deg2rad(v)))(x)"
+            "fn = jax.jit(lambda v: jnp.tan(v) + jnp.rad2deg(jnp.deg2rad(v))); "
+            "out = fn(x)"
         ),
+        "warm_stmt": "out = fn(x)",
     },
     {
         "name": "exp2_and_log2_log10",
@@ -1038,8 +1124,10 @@ WORKLOAD_CATALOG: tuple[WorkloadSpec, ...] = (
         "rtol": 1e-4,
         "stmt": (
             "x = jnp.array([0.5, 1.0, 2.0, 8.0], dtype=jnp.float32); "
-            "out = jax.jit(lambda v: jnp.exp2(v) + jnp.log2(v) + jnp.log10(v))(x)"
+            "fn = jax.jit(lambda v: jnp.exp2(v) + jnp.log2(v) + jnp.log10(v)); "
+            "out = fn(x)"
         ),
+        "warm_stmt": "out = fn(x)",
     },
     {
         "name": "sigmoid_softplus_leaky_relu",
@@ -1050,9 +1138,11 @@ WORKLOAD_CATALOG: tuple[WorkloadSpec, ...] = (
         "stmt": (
             "import jax.nn; "
             "x = jnp.array([-3.0, -0.5, 0.5, 2.5], dtype=jnp.float32); "
-            "fn = lambda v: jax.nn.sigmoid(v) + jax.nn.softplus(v) + jax.nn.leaky_relu(v, 0.1); "
-            "out = jax.jit(fn)(x)"
+            "fn = jax.jit(lambda v: jax.nn.sigmoid(v) + jax.nn.softplus(v) "
+            "+ jax.nn.leaky_relu(v, 0.1)); "
+            "out = fn(x)"
         ),
+        "warm_stmt": "out = fn(x)",
     },
     {
         "name": "elu_celu_hard_swish",
@@ -1062,8 +1152,10 @@ WORKLOAD_CATALOG: tuple[WorkloadSpec, ...] = (
         "rtol": 1e-4,
         "stmt": (
             "x = jnp.array([-2.0, -0.5, 0.25, 3.0], dtype=jnp.float32); "
-            "out = jax.jit(lambda v: jax.nn.elu(v) + jax.nn.celu(v) + jax.nn.hard_swish(v))(x)"
+            "fn = jax.jit(lambda v: jax.nn.elu(v) + jax.nn.celu(v) + jax.nn.hard_swish(v)); "
+            "out = fn(x)"
         ),
+        "warm_stmt": "out = fn(x)",
     },
     {
         "name": "outer_product_and_trace_diag",
@@ -1074,9 +1166,10 @@ WORKLOAD_CATALOG: tuple[WorkloadSpec, ...] = (
         "stmt": (
             "a = jnp.array([1.0, 2.0, 3.0, 4.0], dtype=jnp.float32); "
             "b = jnp.array([0.5, -1.0, 1.5, 2.0], dtype=jnp.float32); "
-            "fn = lambda x, y: jnp.diag(jnp.outer(x, y)) + jnp.trace(jnp.outer(x, y)); "
-            "out = jax.jit(fn)(a, b)"
+            "fn = jax.jit(lambda x, y: jnp.diag(jnp.outer(x, y)) + jnp.trace(jnp.outer(x, y))); "
+            "out = fn(a, b)"
         ),
+        "warm_stmt": "out = fn(a, b)",
     },
     {
         "name": "eye_and_diag_construct",
@@ -1086,8 +1179,10 @@ WORKLOAD_CATALOG: tuple[WorkloadSpec, ...] = (
         "rtol": 0.0,
         "stmt": (
             "v = jnp.array([2.0, 4.0, 6.0, 8.0], dtype=jnp.float32); "
-            "out = jax.jit(lambda d: jnp.eye(4, dtype=jnp.float32) + jnp.diag(d))(v)"
+            "fn = jax.jit(lambda d: jnp.eye(4, dtype=jnp.float32) + jnp.diag(d)); "
+            "out = fn(v)"
         ),
+        "warm_stmt": "out = fn(v)",
     },
     {
         "name": "repeat_and_tile_2d",
@@ -1097,8 +1192,10 @@ WORKLOAD_CATALOG: tuple[WorkloadSpec, ...] = (
         "rtol": 0.0,
         "stmt": (
             "m = jnp.array([[1.0, 2.0], [3.0, 4.0]], dtype=jnp.float32); "
-            "out = jax.jit(lambda x: jnp.repeat(x, 2, axis=0) + jnp.tile(x, (2, 1)))(m)"
+            "fn = jax.jit(lambda x: jnp.repeat(x, 2, axis=0) + jnp.tile(x, (2, 1))); "
+            "out = fn(m)"
         ),
+        "warm_stmt": "out = fn(m)",
     },
     {
         "name": "squeeze_expand_dims_swapaxes",
@@ -1108,9 +1205,11 @@ WORKLOAD_CATALOG: tuple[WorkloadSpec, ...] = (
         "rtol": 0.0,
         "stmt": (
             "x = jnp.arange(12, dtype=jnp.float32).reshape(1, 3, 4); "
-            "fn = lambda v: jnp.swapaxes(jnp.expand_dims(jnp.squeeze(v, axis=0), axis=-1), 0, 1); "
-            "out = jax.jit(fn)(x)"
+            "fn = jax.jit(lambda v: jnp.swapaxes("
+            "jnp.expand_dims(jnp.squeeze(v, axis=0), axis=-1), 0, 1)); "
+            "out = fn(x)"
         ),
+        "warm_stmt": "out = fn(x)",
     },
     {
         "name": "meshgrid_and_hypot",
@@ -1121,8 +1220,10 @@ WORKLOAD_CATALOG: tuple[WorkloadSpec, ...] = (
         "stmt": (
             "a = jnp.array([3.0, 5.0, 8.0], dtype=jnp.float32); "
             "b = jnp.array([4.0, 12.0, 15.0], dtype=jnp.float32); "
-            "out = jax.jit(lambda x, y: jnp.hypot(*jnp.meshgrid(x, y)))(a, b)"
+            "fn = jax.jit(lambda x, y: jnp.hypot(*jnp.meshgrid(x, y))); "
+            "out = fn(a, b)"
         ),
+        "warm_stmt": "out = fn(a, b)",
     },
     {
         "name": "diff_1st_and_2nd_order",
@@ -1132,8 +1233,10 @@ WORKLOAD_CATALOG: tuple[WorkloadSpec, ...] = (
         "rtol": 1e-5,
         "stmt": (
             "x = jnp.array([1.0, 4.0, 9.0, 16.0, 25.0], dtype=jnp.float32); "
-            "out = jax.jit(lambda v: jnp.concatenate([jnp.diff(v), jnp.diff(v, n=2)]))(x)"
+            "fn = jax.jit(lambda v: jnp.concatenate([jnp.diff(v), jnp.diff(v, n=2)])); "
+            "out = fn(x)"
         ),
+        "warm_stmt": "out = fn(x)",
     },
     {
         "name": "var_and_std_axis0",
@@ -1143,8 +1246,10 @@ WORKLOAD_CATALOG: tuple[WorkloadSpec, ...] = (
         "rtol": 1e-4,
         "stmt": (
             "m = jnp.arange(12, dtype=jnp.float32).reshape(3, 4); "
-            "out = jax.jit(lambda x: jnp.var(x, axis=0) + jnp.std(x, axis=0))(m)"
+            "fn = jax.jit(lambda x: jnp.var(x, axis=0) + jnp.std(x, axis=0)); "
+            "out = fn(m)"
         ),
+        "warm_stmt": "out = fn(m)",
     },
     {
         "name": "logsumexp_axis1",
@@ -1154,8 +1259,10 @@ WORKLOAD_CATALOG: tuple[WorkloadSpec, ...] = (
         "rtol": 1e-4,
         "stmt": (
             "m = jnp.array([[1.0, 2.0, 3.0], [-1.0, 0.0, 1.0]], dtype=jnp.float32); "
-            "out = jax.jit(lambda x: jax.scipy.special.logsumexp(x, axis=1))(m)"
+            "fn = jax.jit(lambda x: jax.scipy.special.logsumexp(x, axis=1)); "
+            "out = fn(m)"
         ),
+        "warm_stmt": "out = fn(m)",
     },
     {
         "name": "bitwise_and_or_xor_not_i32",
@@ -1166,8 +1273,10 @@ WORKLOAD_CATALOG: tuple[WorkloadSpec, ...] = (
         "stmt": (
             "a = jnp.array([0x0F0F, 0x1234, -7, 255], dtype=jnp.int32); "
             "b = jnp.array([0x00FF, 0x4321, 13, 128], dtype=jnp.int32); "
-            "out = jax.jit(lambda x, y: ((x & y) ^ (x | y)) + (~x))(a, b)"
+            "fn = jax.jit(lambda x, y: ((x & y) ^ (x | y)) + (~x)); "
+            "out = fn(a, b)"
         ),
+        "warm_stmt": "out = fn(a, b)",
     },
     {
         "name": "population_count_and_clz_i32",
@@ -1177,8 +1286,10 @@ WORKLOAD_CATALOG: tuple[WorkloadSpec, ...] = (
         "rtol": 0.0,
         "stmt": (
             "a = jnp.array([0, 1, 7, 255, 0x10101010], dtype=jnp.int32); "
-            "out = jax.jit(lambda x: lax.population_count(x) + lax.clz(x))(a)"
+            "fn = jax.jit(lambda x: lax.population_count(x) + lax.clz(x)); "
+            "out = fn(a)"
         ),
+        "warm_stmt": "out = fn(a)",
     },
     {
         "name": "conv1d_dilated_causal",
@@ -1189,10 +1300,11 @@ WORKLOAD_CATALOG: tuple[WorkloadSpec, ...] = (
         "stmt": (
             "inp = jnp.arange(24, dtype=jnp.float32).reshape(1, 8, 3) * 0.1; "
             "ker = jnp.arange(18, dtype=jnp.float32).reshape(3, 3, 2) * 0.05; "
-            "fn = lambda x, w: lax.conv_general_dilated("
-            "x, w, (1,), [(4, 0)], rhs_dilation=(2,), dimension_numbers=('NWC', 'WIO', 'NWC')); "
-            "out = jax.jit(fn)(inp, ker)"
+            "fn = jax.jit(lambda x, w: lax.conv_general_dilated("
+            "x, w, (1,), [(4, 0)], rhs_dilation=(2,), dimension_numbers=('NWC', 'WIO', 'NWC'))); "
+            "out = fn(inp, ker)"
         ),
+        "warm_stmt": "out = fn(inp, ker)",
     },
     {
         "name": "depthwise_grouped_conv2d",
@@ -1203,10 +1315,11 @@ WORKLOAD_CATALOG: tuple[WorkloadSpec, ...] = (
         "stmt": (
             "inp = jnp.arange(64, dtype=jnp.float32).reshape(1, 4, 4, 4) * 0.1; "
             "ker = jnp.arange(36, dtype=jnp.float32).reshape(3, 3, 1, 4) * 0.05; "
-            "fn = lambda x, w: lax.conv_general_dilated(x, w, (1, 1), 'SAME', "
-            "feature_group_count=4, dimension_numbers=('NHWC', 'HWIO', 'NHWC')); "
-            "out = jax.jit(fn)(inp, ker)"
+            "fn = jax.jit(lambda x, w: lax.conv_general_dilated(x, w, (1, 1), 'SAME', "
+            "feature_group_count=4, dimension_numbers=('NHWC', 'HWIO', 'NHWC'))); "
+            "out = fn(inp, ker)"
         ),
+        "warm_stmt": "out = fn(inp, ker)",
     },
     {
         "name": "jvp_and_linearize",
@@ -1214,12 +1327,18 @@ WORKLOAD_CATALOG: tuple[WorkloadSpec, ...] = (
         "min_devices": 1,
         "atol": 1e-4,
         "rtol": 1e-4,
-        "stmt": (
-            "x = jnp.array([0.5, -1.0, 1.5, 2.0], dtype=jnp.float32); "
-            "v = jnp.array([1.0, 0.5, -0.5, 2.0], dtype=jnp.float32); "
-            "p, t = jax.jit(lambda a, b: jax.jvp(lambda z: jnp.sin(z) * z, (a,), (b,)))(x, v); "
-            "out = p + t"
+        "stmt": _NL.join(
+            [
+                "x = jnp.array([0.5, -1.0, 1.5, 2.0], dtype=jnp.float32)",
+                "v = jnp.array([1.0, 0.5, -0.5, 2.0], dtype=jnp.float32)",
+                "def _jvp_fn(a, b):",
+                "  p, t = jax.jvp(lambda z: jnp.sin(z) * z, (a,), (b,))",
+                "  return p + t",
+                "fn = jax.jit(_jvp_fn)",
+                "out = fn(x, v)",
+            ]
         ),
+        "warm_stmt": "out = fn(x, v)",
     },
     {
         "name": "jacobian_forward_and_reverse",
@@ -1243,11 +1362,12 @@ WORKLOAD_CATALOG: tuple[WorkloadSpec, ...] = (
         "rtol": 1e-4,
         "stmt": (
             "m = jnp.arange(1, 25, dtype=jnp.float32).reshape(6, 4); "
-            "fn = lambda x: (x @ x.T) / ("
+            "fn = jax.jit(lambda x: (x @ x.T) / ("
             "jnp.linalg.norm(x, axis=1, keepdims=True) @ "
-            "jnp.linalg.norm(x, axis=1, keepdims=True).T); "
-            "out = jax.jit(fn)(m)"
+            "jnp.linalg.norm(x, axis=1, keepdims=True).T)); "
+            "out = fn(m)"
         ),
+        "warm_stmt": "out = fn(m)",
     },
     {
         "name": "rms_norm_residual_block",
@@ -1258,9 +1378,11 @@ WORKLOAD_CATALOG: tuple[WorkloadSpec, ...] = (
         "stmt": (
             "x = jnp.linspace(-1.5, 1.5, 32, dtype=jnp.float32).reshape(4, 8); "
             "w = jnp.linspace(0.5, 1.5, 8, dtype=jnp.float32); "
-            "fn = lambda h, g: h + (h * lax.rsqrt(jnp.mean(h * h, axis=-1, keepdims=True) + 1e-6))"
-            " * g; out = jax.jit(fn)(x, w)"
+            "fn = jax.jit(lambda h, g: h + (h * lax.rsqrt("
+            "jnp.mean(h * h, axis=-1, keepdims=True) + 1e-6)) * g); "
+            "out = fn(x, w)"
         ),
+        "warm_stmt": "out = fn(x, w)",
     },
     {
         "name": "swiglu_ffn_block",
@@ -1274,8 +1396,10 @@ WORKLOAD_CATALOG: tuple[WorkloadSpec, ...] = (
             "wg = jnp.arange(64, dtype=jnp.float32).reshape(8, 8) * 0.02 - 0.5; "
             "wu = jnp.arange(64, dtype=jnp.float32).reshape(8, 8) * 0.015; "
             "wd = jnp.arange(64, dtype=jnp.float32).reshape(8, 8) * 0.01; "
-            "out = jax.jit(lambda h, g, u, d: (jax.nn.silu(h @ g) * (h @ u)) @ d)(x, wg, wu, wd)"
+            "fn = jax.jit(lambda h, g, u, d: (jax.nn.silu(h @ g) * (h @ u)) @ d); "
+            "out = fn(x, wg, wu, wd)"
         ),
+        "warm_stmt": "out = fn(x, wg, wu, wd)",
     },
     {
         "name": "rope_rotary_embedding_2d",
@@ -1286,11 +1410,12 @@ WORKLOAD_CATALOG: tuple[WorkloadSpec, ...] = (
         "stmt": (
             "x = jnp.arange(32, dtype=jnp.float32).reshape(4, 8) * 0.1; "
             "theta = jnp.arange(4, dtype=jnp.float32)[None, :] * 0.2; "
-            "fn = lambda q, th: jnp.concatenate(["
+            "fn = jax.jit(lambda q, th: jnp.concatenate(["
             "q[:, :4] * jnp.cos(th) - q[:, 4:] * jnp.sin(th), "
-            "q[:, :4] * jnp.sin(th) + q[:, 4:] * jnp.cos(th)], axis=-1); "
-            "out = jax.jit(fn)(x, theta)"
+            "q[:, :4] * jnp.sin(th) + q[:, 4:] * jnp.cos(th)], axis=-1)); "
+            "out = fn(x, theta)"
         ),
+        "warm_stmt": "out = fn(x, theta)",
     },
     {
         "name": "causal_masked_attention_scores",
@@ -1301,9 +1426,10 @@ WORKLOAD_CATALOG: tuple[WorkloadSpec, ...] = (
         "stmt": (
             "scores = jnp.arange(16, dtype=jnp.float32).reshape(4, 4) * 0.25; "
             "mask = jnp.tril(jnp.ones((4, 4), dtype=jnp.bool_)); "
-            "fn = lambda s, m: jax.nn.softmax(jnp.where(m, s, -1e9), axis=-1); "
-            "out = jax.jit(fn)(scores, mask)"
+            "fn = jax.jit(lambda s, m: jax.nn.softmax(jnp.where(m, s, -1e9), axis=-1)); "
+            "out = fn(scores, mask)"
         ),
+        "warm_stmt": "out = fn(scores, mask)",
     },
     {
         "name": "cross_entropy_loss_and_grad",
@@ -1317,8 +1443,10 @@ WORKLOAD_CATALOG: tuple[WorkloadSpec, ...] = (
             "labels = jnp.array([0, 1], dtype=jnp.int32); "
             "ce = lambda lg, lb: -jnp.mean("
             "jnp.sum(jax.nn.log_softmax(lg, axis=-1) * jax.nn.one_hot(lb, 4), axis=-1)); "
-            "out = jax.jit(jax.grad(ce))(logits, labels)"
+            "fn = jax.jit(jax.grad(ce)); "
+            "out = fn(logits, labels)"
         ),
+        "warm_stmt": "out = fn(logits, labels)",
     },
     {
         "name": "adam_single_step_update",
@@ -1335,9 +1463,11 @@ WORKLOAD_CATALOG: tuple[WorkloadSpec, ...] = (
                 "  m1 = 0.9 * m0 + 0.1 * grad; v1 = 0.999 * v0 + 0.001 * (grad * grad)",
                 "  mh = m1 / 0.1; vh = v1 / 0.001",
                 "  return param - 1e-2 * mh / (jnp.sqrt(vh) + 1e-8)",
-                "out = jax.jit(adam1)(p, g, m, v)",
+                "fn = jax.jit(adam1)",
+                "out = fn(p, g, m, v)",
             ]
         ),
+        "warm_stmt": "out = fn(p, g, m, v)",
     },
     {
         "name": "select_n_three_way",
@@ -1348,8 +1478,10 @@ WORKLOAD_CATALOG: tuple[WorkloadSpec, ...] = (
         "stmt": (
             "which = jnp.array([0, 2, 1, 0], dtype=jnp.int32); "
             "a = jnp.array([10.0, 20.0, 30.0, 40.0], dtype=jnp.float32); "
-            "out = jax.jit(lambda w, x: lax.select_n(w, x, x * 2.0, x + 5.0))(which, a)"
+            "fn = jax.jit(lambda w, x: lax.select_n(w, x, x * 2.0, x + 5.0)); "
+            "out = fn(which, a)"
         ),
+        "warm_stmt": "out = fn(which, a)",
     },
     {
         "name": "clamp_and_integer_pow",
@@ -1359,8 +1491,10 @@ WORKLOAD_CATALOG: tuple[WorkloadSpec, ...] = (
         "rtol": 1e-5,
         "stmt": (
             "x = jnp.array([-3.0, -0.5, 1.5, 4.0], dtype=jnp.float32); "
-            "out = jax.jit(lambda v: lax.clamp(-1.0, lax.integer_pow(v, 3), 5.0))(x)"
+            "fn = jax.jit(lambda v: lax.clamp(-1.0, lax.integer_pow(v, 3), 5.0)); "
+            "out = fn(x)"
         ),
+        "warm_stmt": "out = fn(x)",
     },
     {
         "name": "batch_matmul_transpose_lhs_rhs",
@@ -1371,8 +1505,10 @@ WORKLOAD_CATALOG: tuple[WorkloadSpec, ...] = (
         "stmt": (
             "a = jnp.arange(48, dtype=jnp.float32).reshape(2, 4, 6) * 0.1; "
             "b = jnp.arange(40, dtype=jnp.float32).reshape(2, 5, 4) * 0.1; "
-            "out = jax.jit(lambda x, y: jnp.einsum('bki,bjk->bij', x, y))(a, b)"
+            "fn = jax.jit(lambda x, y: jnp.einsum('bki,bjk->bij', x, y)); "
+            "out = fn(a, b)"
         ),
+        "warm_stmt": "out = fn(a, b)",
     },
     {
         "name": "cumsum_axis0_2d",
@@ -1382,8 +1518,10 @@ WORKLOAD_CATALOG: tuple[WorkloadSpec, ...] = (
         "rtol": 1e-5,
         "stmt": (
             "m = jnp.arange(1, 13, dtype=jnp.float32).reshape(4, 3); "
-            "out = jax.jit(lambda x: jnp.cumsum(x, axis=0))(m)"
+            "fn = jax.jit(lambda x: jnp.cumsum(x, axis=0)); "
+            "out = fn(m)"
         ),
+        "warm_stmt": "out = fn(m)",
     },
     {
         "name": "take_along_axis_2d",
@@ -1394,8 +1532,10 @@ WORKLOAD_CATALOG: tuple[WorkloadSpec, ...] = (
         "stmt": (
             "m = jnp.array([[10.0, 20.0, 30.0], [40.0, 50.0, 60.0]], dtype=jnp.float32); "
             "idx = jnp.array([[2, 0], [1, 2]], dtype=jnp.int32); "
-            "out = jax.jit(lambda x, i: jnp.take_along_axis(x, i, axis=1))(m, idx)"
+            "fn = jax.jit(lambda x, i: jnp.take_along_axis(x, i, axis=1)); "
+            "out = fn(m, idx)"
         ),
+        "warm_stmt": "out = fn(m, idx)",
     },
     {
         "name": "bf16_device_put_matmul_256",
@@ -1406,8 +1546,10 @@ WORKLOAD_CATALOG: tuple[WorkloadSpec, ...] = (
         "stmt": (
             "a = jax.device_put(jnp.ones((256, 256), dtype=jnp.bfloat16), devs[0]); "
             "b = jax.device_put(jnp.full((256, 256), 0.25, dtype=jnp.bfloat16), devs[0]); "
-            "out = jax.jit(lambda x, y: (x @ y)[:4, :4].astype(jnp.float32))(a, b)"
+            "fn = jax.jit(lambda x, y: (x @ y)[:4, :4].astype(jnp.float32)); "
+            "out = fn(a, b)"
         ),
+        "warm_stmt": "out = fn(a, b)",
     },
     {
         "name": "f32_device_put_matmul_256",
@@ -1418,8 +1560,10 @@ WORKLOAD_CATALOG: tuple[WorkloadSpec, ...] = (
         "stmt": (
             "a = jax.device_put(jnp.ones((256, 256), dtype=jnp.float32), devs[0]); "
             "b = jax.device_put(jnp.full((256, 256), 0.25, dtype=jnp.float32), devs[0]); "
-            "out = jax.jit(lambda x, y: (x @ y)[:4, :4])(a, b)"
+            "fn = jax.jit(lambda x, y: (x @ y)[:4, :4]); "
+            "out = fn(a, b)"
         ),
+        "warm_stmt": "out = fn(a, b)",
     },
 )
 

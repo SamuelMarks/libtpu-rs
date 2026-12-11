@@ -167,7 +167,7 @@ def _sample_manifest() -> ub.BenchmarkManifest:
                     "dtype": "f32",
                     "shape_desc": "64x64 x 64x64",
                     "flops": 524288,
-                    "compile_ms": 0.35,
+                    "compile_ms": 0.20,
                     "warm_min_ms": 0.12,
                     "warm_median_ms": 0.14,
                     "gflops": 3.74,
@@ -492,7 +492,7 @@ def test_verify_local_microbenchmark_budgets_pass_and_fail(tmp_path: Path) -> No
             "dtype": "f32",
             "shape_desc": "1024x1024 -> 1024",
             "flops": 1048576,
-            "compile_ms": 0.45,
+            "compile_ms": 0.25,
             "warm_min_ms": 0.12,
             "warm_median_ms": 0.15,
             "gflops": 6.99,
@@ -575,24 +575,24 @@ def test_verify_all_benchmark_budgets_and_warm_workload_rendering(tmp_path: Path
     with pytest.raises(ub.BenchmarkUpdateError, match="Could not parse byte size"):
         ub.verify_all_benchmark_budgets(bad_bytes)
 
-    # Wheel > 22.0 MiB
+    # Wheel > 6.5 MiB
     big_wheel = _sample_manifest()
     big_wheel["artifact_footprints"] = ub.build_default_artifact_footprints(
-        linux_whl_bytes=25_000_000
+        linux_whl_bytes=7_500_000
     )
     with pytest.raises(ub.BenchmarkUpdateError, match="wheel size"):
         ub.verify_all_benchmark_budgets(big_wheel)
 
-    # Linux libtpu.so > 21.5 MiB & Stripped shared library > 21.5 MiB
+    # Linux libtpu.so > 19.0 MiB & Stripped shared library > 19.0 MiB
     big_linux_so = _sample_manifest()
     big_linux_so["artifact_footprints"] = ub.build_default_artifact_footprints(
-        linux_so_bytes=24_000_000
+        linux_so_bytes=20_500_000
     )
     with pytest.raises(ub.BenchmarkUpdateError, match=r"Stripped Linux libtpu\.so size"):
         ub.verify_all_benchmark_budgets(big_linux_so)
 
     big_stripped = _sample_manifest()
-    big_stripped["artifact_footprints"][1]["rs_display"] = "29.50 MiB (30,932,992 B)"
+    big_stripped["artifact_footprints"][1]["rs_display"] = "20.50 MiB (21,495,808 B)"
     with pytest.raises(ub.BenchmarkUpdateError, match="Stripped shared library size"):
         ub.verify_all_benchmark_budgets(big_stripped)
 
@@ -646,7 +646,7 @@ def test_verify_all_benchmark_budgets_and_warm_workload_rendering(tmp_path: Path
         ub.verify_all_benchmark_budgets(empty_local)
 
     slow_compile = _sample_manifest()
-    slow_compile["local_microbenchmarks"]["rows"][0]["compile_ms"] = 2.25
+    slow_compile["local_microbenchmarks"]["rows"][0]["compile_ms"] = 0.40
     with pytest.raises(ub.BenchmarkUpdateError, match="cold PJRT_Client_Compile median latency"):
         ub.verify_all_benchmark_budgets(slow_compile)
 
@@ -668,7 +668,7 @@ def test_verify_all_benchmark_budgets_and_warm_workload_rendering(tmp_path: Path
                 "dtype": "f32",
                 "shape_desc": "4096 (1D)",
                 "flops": 8192,
-                "compile_ms": 1.35,
+                "compile_ms": 0.65,
                 "warm_min_ms": 0.01,
                 "warm_median_ms": 0.01,
                 "gflops": 0.8,
@@ -936,21 +936,38 @@ def test_provenance_dual_geomean_and_tightened_budget_branches(tmp_path: Path) -
         {
             "dtype": "f32",
             "shape": "1024x1024",
-            "best_ms": 2.254,
-            "median_ms": 2.531,
+            "best_ms": 1.800,
+            "median_ms": 1.867,
             "budget_ms": 60.0,
-            "gflops": 848.47,
+            "gflops": 1150.0,
         }
     ]
     ub.verify_all_benchmark_budgets(suite_100)
 
+    assert ub._max_suite_abs_diff_for_hardware("v6e-4 (0x1ae0:0x006f)") == 1.0e-4
+    assert ub._max_suite_abs_diff_for_hardware("v5p-8 (0x1ae0:0x0062)") == 1.0e-4
+    assert ub._max_suite_abs_diff_for_hardware("v5litepod-4 (TPU v5 lite)") == 3.0e-4
+    assert ub._max_suite_abs_diff_for_hardware("v4-8 (TPU v4)") == 3.0e-4
+
+    suite_v5e_vpu_ok = json.loads(json.dumps(suite_100))
+    suite_v5e_vpu_ok["cloud_tpu_differential"]["comparisons"][0]["max_abs_diff"] = 2.73e-4
+    ub.verify_all_benchmark_budgets(suite_v5e_vpu_ok)
+
+    suite_v6e_bad_diff = json.loads(json.dumps(suite_100))
+    suite_v6e_bad_diff["cloud_tpu_differential"]["hardware"] = (
+        "Google Cloud TPU (4x TPU v6 lite, PCIe 0x1ae0:0x006f)"
+    )
+    suite_v6e_bad_diff["cloud_tpu_differential"]["comparisons"][0]["max_abs_diff"] = 2.5e-4
+    with pytest.raises(ub.BenchmarkUpdateError, match=r"suite worst Max \|Δ\|"):
+        ub.verify_all_benchmark_budgets(suite_v6e_bad_diff)
+
     suite_bad_diff = json.loads(json.dumps(suite_100))
-    suite_bad_diff["cloud_tpu_differential"]["comparisons"][0]["max_abs_diff"] = 2.5e-3
+    suite_bad_diff["cloud_tpu_differential"]["comparisons"][0]["max_abs_diff"] = 3.5e-4
     with pytest.raises(ub.BenchmarkUpdateError, match=r"suite worst Max \|Δ\|"):
         ub.verify_all_benchmark_budgets(suite_bad_diff)
 
     suite_low_gflops = json.loads(json.dumps(suite_100))
-    suite_low_gflops["cloud_tpu_differential"]["warm_gemm"][0]["gflops"] = 400.0
+    suite_low_gflops["cloud_tpu_differential"]["warm_gemm"][0]["gflops"] = 900.0
     with pytest.raises(ub.BenchmarkUpdateError, match="1024x1024 host GEMM throughput below"):
         ub.verify_all_benchmark_budgets(suite_low_gflops)
 
@@ -964,7 +981,7 @@ def test_provenance_dual_geomean_and_tightened_budget_branches(tmp_path: Path) -
     with pytest.raises(ub.BenchmarkUpdateError, match="cold-compile regressions"):
         ub.verify_all_benchmark_budgets(suite_cold_loss)
 
-    # Multi-framework budget rejection (`warm_speedup < 1.25`)
+    # Multi-framework budget rejection (`warm_speedup < 1.40`)
     bad_fw = _sample_manifest()
     bad_fw["multi_framework_differential"] = [
         {
@@ -976,13 +993,13 @@ def test_provenance_dual_geomean_and_tightened_budget_branches(tmp_path: Path) -
             "rs_cold_ms": 500.0,
             "cold_speedup": 2.0,
             "og_warm_ms": 1.8,
-            "rs_warm_ms": 1.6,
-            "warm_speedup": 1.12,
+            "rs_warm_ms": 1.35,
+            "warm_speedup": 1.33,
             "max_loss_abs_delta": 0.0,
             "parity_passed": True,
         }
     ]
-    with pytest.raises(ub.BenchmarkUpdateError, match=r"violated 100% parity & >=1\.25x cold/warm"):
+    with pytest.raises(ub.BenchmarkUpdateError, match=r"violated 100% parity & >=1\.40x cold/warm"):
         ub.verify_all_benchmark_budgets(bad_fw)
 
     # Local arm64 `matmul_1024x1024_f32` GFLOP/s budget pass & fail + non-arm64 branch
@@ -993,14 +1010,29 @@ def test_provenance_dual_geomean_and_tightened_budget_branches(tmp_path: Path) -
             "dtype": "f32",
             "shape_desc": "1024x1024 x 1024x1024",
             "flops": 2147483648,
-            "compile_ms": 0.35,
-            "warm_min_ms": 15.0,
-            "warm_median_ms": 16.0,
-            "gflops": 134.2,
+            "compile_ms": 0.20,
+            "warm_min_ms": 5.0,
+            "warm_median_ms": 5.5,
+            "gflops": 390.0,
         }
     )
     with pytest.raises(ub.BenchmarkUpdateError, match="arm64 matmul_1024x1024_f32 throughput"):
         ub.verify_all_benchmark_budgets(arm64_slow)
+
+    arm64_fast = _sample_manifest()
+    arm64_fast["local_microbenchmarks"]["rows"].append(
+        {
+            "name": "matmul_1024x1024_f32",
+            "dtype": "f32",
+            "shape_desc": "1024x1024 x 1024x1024",
+            "flops": 2147483648,
+            "compile_ms": 0.20,
+            "warm_min_ms": 4.1,
+            "warm_median_ms": 4.4,
+            "gflops": 488.0,
+        }
+    )
+    ub.verify_all_benchmark_budgets(arm64_fast)
 
     x86_local = _sample_manifest()
     x86_local["local_microbenchmarks"]["host_platform"] = "Linux x86_64"
@@ -1088,8 +1120,12 @@ def test_provenance_dual_geomean_and_tightened_budget_branches(tmp_path: Path) -
         }
     ]
     mat_md = tmp_path / "MATRIX_BENCH.md"
+    mat_skeleton = (
+        _skeleton_markdown(valid_with_fw)
+        + f"\n{ub.BEGIN_MATRIX_MARKER}\n\n{ub.END_MATRIX_MARKER}\n"
+    )
     mat_md.write_text(
-        ub.update_benchmarks_markdown(_skeleton_markdown(valid_with_fw), valid_with_fw),
+        ub.update_benchmarks_markdown(mat_skeleton, valid_with_fw),
         encoding="utf-8",
     )
     assert (
@@ -1105,10 +1141,46 @@ def test_provenance_dual_geomean_and_tightened_budget_branches(tmp_path: Path) -
         )
         == 0
     )
-    mat_parsed = ub.extract_embedded_manifest(mat_md.read_text(encoding="utf-8"))
+    mat_text = mat_md.read_text(encoding="utf-8")
+    assert "`v5litepod-4`" in mat_text
+    assert "`v7x-offline`" in mat_text
+    assert "**2/2**" in mat_text
+    mat_parsed = ub.extract_embedded_manifest(mat_text)
     assert mat_parsed["cloud_tpu_differential"]["llm_gemm_16384_cold_h2d_gibs"] == 2.0
     assert mat_parsed["cloud_tpu_differential"]["llm_megatron_tp_ici_gbs"] > 200.0
-    assert len(mat_parsed["cloud_tpu_differential"]["matrix_generations"]) == 1
+    mat_entries = mat_parsed["cloud_tpu_differential"]["matrix_generations"]
+    assert len(mat_entries) == 1
+    assert mat_entries[0]["cold_wins"] == 2
+    assert mat_entries[0]["warm_wins"] == 2
+    assert mat_entries[0]["max_abs_diff"] == 0.0
+    assert mat_entries[0]["h2d_gibs"] == 2.0
+    assert mat_entries[0]["ici_gbs"] > 200.0
+    assert "dispatch_provenance" in mat_entries[0]
+    ub.verify_all_benchmark_budgets(mat_parsed)
+
+    # Cover partial/failing matrix rendering cells and matrix budget rejection branches
+    degraded_mat = json.loads(json.dumps(mat_parsed))
+    degraded_mat["cloud_tpu_differential"]["matrix_generations"][0].update(
+        {
+            "passed_workloads": 1,
+            "cold_wins": 1,
+            "warm_wins": 1,
+            "max_abs_diff": 5.0e-4,
+            "h2d_gibs": 0.0,
+            "ici_gbs": 0.0,
+            "rs_accel_vmas": 16,
+            "device_owned_handoff_clean": False,
+        }
+    )
+    degraded_tbl = ub.render_matrix_table(degraded_mat)
+    assert "`1/2`" in degraded_tbl
+    assert "`n/a`" in degraded_tbl
+    assert "`FAIL`" in degraded_tbl
+    with pytest.raises(
+        ub.BenchmarkUpdateError,
+        match="Matrix SKU 'v5litepod-4' failed 100% parity/cold/warm/VMA/handoff budget",
+    ):
+        ub.verify_all_benchmark_budgets(degraded_mat)
 
     with_mat_no_fw = ub.ingest_matrix_reports_dir(_sample_manifest(), mat_root)
     preserved_mat = ub.ingest_cloud_tpu_diff_report(with_mat_no_fw, leg_report)

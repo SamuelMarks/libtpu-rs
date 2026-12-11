@@ -2828,6 +2828,8 @@ fn test_phase8_hal_linux_pci_memory_syscall_vm_exhaustive() -> LibTpuResult<()> 
             bar2_aperture: Some(small_ro_ap),
             bar0_phys_addr: 0,
             bar2_phys_addr: 0,
+            numa_node: 0,
+            iommu_group: 0,
             claimed_path: String::new(),
         },
     );
@@ -3876,6 +3878,50 @@ module @v5e_fp8_diag {
         gasket_recovered,
         LibTpuError::ExecutionFailed { .. }
     ));
+
+    // Exercise `SyscallProvider` multi-rail `TCP_NODELAY` + `SO_BUSY_POLL` + `MSG_ZEROCOPY` helpers
+    assert!(super::syscall::validate_socket_fd(-1).is_err());
+    assert!(super::syscall::validate_socket_fd(0).is_ok());
+    assert!(super::syscall::should_fallback_from_msg_zerocopy(105));
+    assert!(super::syscall::should_fallback_from_msg_zerocopy(95));
+    assert!(!super::syscall::should_fallback_from_msg_zerocopy(32));
+    assert_eq!(super::syscall::map_sendmsg_result(12, 0)?, 12);
+    assert!(super::syscall::map_sendmsg_result(-1, 32).is_err());
+
+    let emu_sys = super::EmulatedKernelDriverBackend::new(4096);
+    assert!(emu_sys.configure_socket_low_latency(3, 50, true)?);
+    assert_eq!(
+        emu_sys.sendmsg_zerocopy_vectored(3, &[0, 0, 0, 4], &[1, 2, 3, 4], true)?,
+        8
+    );
+    assert!(emu_sys.configure_socket_low_latency(-1, 50, true).is_err());
+    assert!(
+        emu_sys
+            .sendmsg_zerocopy_vectored(-1, &[0; 4], &[1; 4], true)
+            .is_err()
+    );
+
+    #[cfg(unix)]
+    {
+        use std::io::Read;
+        use std::os::fd::AsRawFd;
+        let posix_sys = PosixKernelDriverBackend::new();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
+        let addr = listener.local_addr()?;
+        let client = std::net::TcpStream::connect(addr)?;
+        let (mut server, _) = listener.accept()?;
+        let _ = posix_sys.configure_socket_low_latency(client.as_raw_fd(), 50, true)?;
+        let sent = posix_sys.sendmsg_zerocopy_vectored(
+            client.as_raw_fd(),
+            &[0, 0, 0, 4],
+            b"ping",
+            true,
+        )?;
+        assert_eq!(sent, 8);
+        let mut rx = [0_u8; 8];
+        server.read_exact(&mut rx)?;
+        assert_eq!(&rx, b"\x00\x00\x00\x04ping");
+    }
 
     let _ = std::fs::remove_dir_all(&tmp_pci_dir);
     Ok(())

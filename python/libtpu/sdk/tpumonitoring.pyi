@@ -2,6 +2,7 @@
 
 import types
 from collections.abc import Sequence
+from dataclasses import dataclass
 
 class ChipCoordinates:
     """3D torus coordinates and host placement of a physical TPU chip.
@@ -349,4 +350,76 @@ class SiliconFrontierTelemetry:
 
 def get_silicon_frontier_telemetry() -> SiliconFrontierTelemetry:
     """Queries an atomic `SiliconFrontierTelemetry` snapshot from `SharedTpuRuntimeState`."""
+    ...
+
+@dataclass(frozen=True)
+class PmuTelemetrySnapshot:
+    """Hardware `PMU` & systolic `XSpace` snapshot across all 6 `PmuCounterDomain` planes."""
+
+    device_id: int
+    mxu_utilization_bps: int
+    hbm_occupancy_bps: int
+    mxu_busy_cycles: int
+    vpu_busy_cycles: int
+    total_step_cycles: int
+    hbm_read_bytes: int
+    hbm_write_bytes: int
+    hbm_bw_gbps_x100: int
+    vmem_bank_conflict_stalls: int
+    vmem_peak_bytes: int
+    sc_unique_ids: int
+    sc_coalesced_updates: int
+    sc_spmem_dma_cycles: int
+    ici_tx_bytes: int
+    ici_rx_bytes: int
+    ici_credit_stall_cycles: int
+    ici_fec_corrected: int
+    h2d_pinned_bytes: int
+    h2d_zero_copy_hits: int
+    h2d_hugepage_arena_hits: int
+    def mxu_utilization_pct(self) -> float:
+        """Returns `MXU` systolic utilization percentage (`0.0..=100.0`)."""
+        ...
+
+    def hbm_occupancy_pct(self) -> float:
+        """Returns `HBM` bandwidth occupancy percentage (`0.0..=100.0`)."""
+        ...
+
+    def hbm_bw_gbps(self) -> float:
+        """Returns effective `HBM` bandwidth in `GB/s`."""
+        ...
+
+    def sc_dedup_ratio(self) -> float:
+        """Returns the `SparseCore` COO/CSR duplicate-ID coalescing ratio (`>= 1.0`)."""
+        ...
+
+def get_pmu_telemetry_snapshot(device_id: int = 0) -> PmuTelemetrySnapshot:
+    """Queries the 6-domain `PmuTelemetrySnapshot` for `device_id` (`0..64`).
+
+    Args:
+        device_id: Logical TPU device ordinal (`0..64`).
+    """
+    ...
+
+@dataclass(frozen=True)
+class VfioBar2PinningStats:
+    """`VFIO_IOMMU_MAP_DMA` / `GASKET` BAR2 hugepage pinning statistics (`VfioBar2PinningStats`)."""
+
+    pinned_windows_active: int
+    numa_bound_arenas: int
+    max_bar_vmas_per_chip: int
+    pinned_bytes_total: int
+    direct_p2p_transfers: int
+    direct_p2p_bytes: int
+    hugepage_fallback_transfers: int
+    def within_vma_budget(self, max_vmas_per_chip: int = 2) -> bool:
+        """Returns `True` if `max_bar_vmas_per_chip` is within `max_vmas_per_chip`.
+
+        Args:
+            max_vmas_per_chip: Maximum permitted BAR VMAs per chip (defaults to `2`).
+        """
+        ...
+
+def get_vfio_bar2_stats() -> VfioBar2PinningStats:
+    """Queries the `VfioBar2PinningStats` snapshot across CDLL and PyO3 runtime states."""
     ...

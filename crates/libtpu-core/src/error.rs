@@ -542,6 +542,130 @@ pub struct SymbolExportManifestDetail {
     pub reason: String,
 }
 
+/// Boxed diagnostic payload for [`LibTpuError::VfioBar2P2pPinningError`] keeping
+/// `size_of::<LibTpuError>() <= 96` under `variant_size_differences = "deny"`.
+#[derive(Debug, Clone, PartialEq, Eq, Display)]
+#[display(
+    "VFIO/Gasket BAR2 P2P pinning failed on device {device_id} (iommu_group={iommu_group}, numa={numa_node}, iova={bar2_iova:#018x}, bytes={length_bytes}, errno={os_errno:?}): {reason}"
+)]
+pub struct VfioBar2P2pPinningDetail {
+    /// Logical TPU device ordinal.
+    pub device_id: u32,
+    /// Linux IOMMU group identifier (`0` on `Gasket` `/dev/accel*` devices).
+    pub iommu_group: u32,
+    /// Target host NUMA socket node (`-1` when uniform).
+    pub numa_node: i32,
+    /// Target BAR2 / IOVA base address requested for DMA mapping.
+    pub bar2_iova: u64,
+    /// Byte length of the hugepage BAR2 aperture window.
+    pub length_bytes: usize,
+    /// Optional OS error code (`errno`) returned by `VFIO_IOMMU_MAP_DMA` or `GASKET_IOCTL_MAP_BUFFER`.
+    pub os_errno: Option<i32>,
+    /// Detailed BAR2 hugepage pinning failure diagnostic.
+    pub reason: String,
+}
+
+/// Boxed diagnostic payload for [`LibTpuError::MicrocodeFirmwareDiscoveryError`] keeping
+/// `size_of::<LibTpuError>() <= 96` under `variant_size_differences = "deny"`.
+#[derive(Debug, Clone, PartialEq, Eq, Display)]
+#[display(
+    "Post-FLR microcode firmware discovery failed on device {device_id} ({generation}, hib_csr={hib_status_csr:#018x}, paths={searched_paths:?}): {reason}"
+)]
+pub struct MicrocodeFirmwareDiscoveryDetail {
+    /// Logical TPU device ordinal.
+    pub device_id: u32,
+    /// Short TPU generation identifier (`"v4"`, `"v5e"`, `"v5p"`, `"v6e"`, `"v7x"`).
+    pub generation: &'static str,
+    /// Host firmware search paths or mailbox slots inspected.
+    pub searched_paths: Vec<String>,
+    /// Observed BAR0 HIB firmware status CSR value.
+    pub hib_status_csr: u64,
+    /// Detailed firmware discovery or authentication diagnostic.
+    pub reason: String,
+}
+
+/// Boxed diagnostic payload for [`LibTpuError::AutodiffBackwardFusionError`] keeping
+/// `size_of::<LibTpuError>() <= 96` under `variant_size_differences = "deny"`.
+#[derive(Debug, Clone, PartialEq, Eq, Display)]
+#[display(
+    "Autodiff backward fusion failed in pass '{pass_name}' on '{computation_name}' (hidden={hidden_dim}, seq={sequence_len}): {reason}"
+)]
+pub struct AutodiffBackwardFusionDetail {
+    /// Compiler backward/optimizer pass name (e.g., `"FlashAttentionBackwardFusionPass"`).
+    pub pass_name: &'static str,
+    /// Enclosing MLIR / HLO computation name.
+    pub computation_name: String,
+    /// Model hidden or head dimension (`D`).
+    pub hidden_dim: usize,
+    /// Attention or sequence token length (`S`).
+    pub sequence_len: usize,
+    /// Detailed backward graph validation diagnostic.
+    pub reason: String,
+}
+
+/// Boxed diagnostic payload for [`LibTpuError::SparseCoreSiliconQueueTimeout`] keeping
+/// `size_of::<LibTpuError>() <= 96` under `variant_size_differences = "deny"`.
+#[derive(Debug, Clone, PartialEq, Eq, Display)]
+#[display(
+    "SparseCore silicon queue {queue_id} timed out on device {device_id} (subcores={subcore_mask:#04x}, run_ctrl={run_control_csr:#018x}, sync={sync_handshake_csr:#018x}, timeout={timeout_us}us): {reason}"
+)]
+pub struct SparseCoreSiliconQueueDetail {
+    /// Logical TPU device ordinal.
+    pub device_id: u32,
+    /// Active `SC0..SC3` subcore bitmask.
+    pub subcore_mask: u8,
+    /// Hardware `SparseCore` COO/CSR DMA queue index (`0..8`).
+    pub queue_id: u8,
+    /// Observed `BAR0_CSR_SPARSECORE_RUN_CONTROL` register word.
+    pub run_control_csr: u64,
+    /// Observed `BAR0_CSR_SPARSECORE_SYNC_HANDSHAKE` register word.
+    pub sync_handshake_csr: u64,
+    /// Queue completion deadline in microseconds.
+    pub timeout_us: u64,
+    /// Detailed `SparseCore` silicon queue timeout diagnostic.
+    pub reason: String,
+}
+
+/// Boxed diagnostic payload for [`LibTpuError::OpticalRdmaPodCollectiveError`] keeping
+/// `size_of::<LibTpuError>() <= 96` under `variant_size_differences = "deny"`.
+#[derive(Debug, Clone, PartialEq, Eq, Display)]
+#[display(
+    "Optical RDMA pod collective error on slice {slice_id} host {host_id} port {port_index} (pcs={pcs_lock_flags:#06x}, vc=VC{vc_channel}, fallback={fallback_engaged}): {reason}"
+)]
+pub struct OpticalRdmaPodCollectiveDetail {
+    /// Multi-host pod slice identifier.
+    pub slice_id: u32,
+    /// Participating worker host ordinal.
+    pub host_id: u32,
+    /// Physical optical ICI torus port index (`0..6`).
+    pub port_index: u8,
+    /// Observed BAR0 `OpticalPcsLockFlags` bitmask.
+    pub pcs_lock_flags: u32,
+    /// Active torus virtual channel (`0` or `1`).
+    pub vc_channel: u8,
+    /// Whether automatic multi-rail DCN fallback was engaged.
+    pub fallback_engaged: bool,
+    /// Detailed optical RDMA pod collective diagnostic.
+    pub reason: String,
+}
+
+/// Boxed diagnostic payload for [`LibTpuError::HardwarePmuTelemetryError`] keeping
+/// `size_of::<LibTpuError>() <= 96` under `variant_size_differences = "deny"`.
+#[derive(Debug, Clone, PartialEq, Eq, Display)]
+#[display(
+    "Hardware PMU telemetry error on device {device_id} domain '{pmu_domain}' (CSR {csr_offset:#010x}): {reason}"
+)]
+pub struct HardwarePmuTelemetryDetail {
+    /// Logical TPU device ordinal.
+    pub device_id: u32,
+    /// Hardware `PMU` counter domain name (`"mxu"`, `"hbm"`, `"vmem"`, `"sparsecore"`, `"ici"`).
+    pub pmu_domain: &'static str,
+    /// BAR0 CSR byte offset queried during `PMU` sampling.
+    pub csr_offset: u64,
+    /// Detailed `PMU` sampling or `XSpace` serialization diagnostic.
+    pub reason: String,
+}
+
 /// Structured diagnostic payload attached to a [`LibTpuError`] for `PJRT_Error_ForEachPayload`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ErrorPayload {
@@ -2035,6 +2159,30 @@ pub enum LibTpuError {
     /// Dynamic shared-library linker export-script or `.dynsym` visibility manifest failure (`SymbolExportManifestError`).
     #[display("{_0}")]
     SymbolExportManifestError(#[error(not(source))] Box<SymbolExportManifestDetail>),
+
+    /// Direct `VFIO_IOMMU_MAP_DMA` or `GASKET_IOCTL_MAP_BUFFER` hugepage BAR2 aperture pinning failure (`VfioBar2P2pPinningError`).
+    #[display("{_0}")]
+    VfioBar2P2pPinningError(#[error(not(source))] Box<VfioBar2P2pPinningDetail>),
+
+    /// Post-FLR BAR0/HIB firmware microcode blob discovery or authentication failure (`MicrocodeFirmwareDiscoveryError`).
+    #[display("{_0}")]
+    MicrocodeFirmwareDiscoveryError(#[error(not(source))] Box<MicrocodeFirmwareDiscoveryDetail>),
+
+    /// Autodiff backward (`FlashAttentionGrad`, `MegatronTpBackward`) or fused optimizer pass validation failure (`AutodiffBackwardFusionError`).
+    #[display("{_0}")]
+    AutodiffBackwardFusionError(#[error(not(source))] Box<AutodiffBackwardFusionDetail>),
+
+    /// Bare-metal `SparseCore` (`SC0..SC3`) COO/CSR sort-and-dedup silicon queue timeout (`SparseCoreSiliconQueueTimeout`).
+    #[display("{_0}")]
+    SparseCoreSiliconQueueTimeout(#[error(not(source))] Box<SparseCoreSiliconQueueDetail>),
+
+    /// Multi-host optical ICI `SerDes` RDMA pod collective ring or DCN failover error (`OpticalRdmaPodCollectiveError`).
+    #[display("{_0}")]
+    OpticalRdmaPodCollectiveError(#[error(not(source))] Box<OpticalRdmaPodCollectiveDetail>),
+
+    /// BAR0 hardware performance-monitoring unit (`PMU`) sampling or `XSpace` counter streaming failure (`HardwarePmuTelemetryError`).
+    #[display("{_0}")]
+    HardwarePmuTelemetryError(#[error(not(source))] Box<HardwarePmuTelemetryDetail>),
 }
 
 /// Compile-time size guard ensuring `LibTpuError` remains compact (`<= 96` bytes) under
@@ -2176,7 +2324,8 @@ impl LibTpuError {
             | Self::FrameworkInteropError { .. }
             | Self::FlashAttentionTilingError(_)
             | Self::NumaWorkerTopologyError(_)
-            | Self::MegatronTpFusionError(_) => PjrtErrorCode::InvalidArgument,
+            | Self::MegatronTpFusionError(_)
+            | Self::AutodiffBackwardFusionError(_) => PjrtErrorCode::InvalidArgument,
             Self::UnsupportedApiVersion { .. }
             | Self::UnimplementedOperation { .. }
             | Self::AbiVersionMismatch(_) => PjrtErrorCode::Unimplemented,
@@ -2210,7 +2359,8 @@ impl LibTpuError {
             | Self::MemorySpaceAssignmentOom { .. }
             | Self::DmaMappingFailed { .. }
             | Self::HugepageH2dStagingError(_)
-            | Self::SparseCoreCooDmaQueueError(_) => PjrtErrorCode::ResourceExhausted,
+            | Self::SparseCoreCooDmaQueueError(_)
+            | Self::VfioBar2P2pPinningError(_) => PjrtErrorCode::ResourceExhausted,
             Self::NumericOverflow { .. }
             | Self::IntegerOverflow { .. }
             | Self::StreamOverflow { .. }
@@ -2221,7 +2371,8 @@ impl LibTpuError {
             | Self::HardwareRingTimeout { .. }
             | Self::HardwareTimeout { .. }
             | Self::ClockIslandUngateTimeout { .. }
-            | Self::OpticalSerdesTrainingTimeout(_) => PjrtErrorCode::DeadlineExceeded,
+            | Self::OpticalSerdesTrainingTimeout(_)
+            | Self::SparseCoreSiliconQueueTimeout(_) => PjrtErrorCode::DeadlineExceeded,
             Self::EccUncorrectableFault { .. } => PjrtErrorCode::DataLoss,
             Self::CoordinationServiceError { status_code, .. } => {
                 PjrtErrorCode::from_raw(*status_code)
@@ -2265,8 +2416,11 @@ impl LibTpuError {
             | Self::HibSequencerHandshakeFailed { .. }
             | Self::FirmwareTraceReplayMismatch(_)
             | Self::PostFlrMicrocodeHandshakeFailed(_)
+            | Self::MicrocodeFirmwareDiscoveryError(_)
             | Self::IciOpticalLinkError { .. }
             | Self::IciHardwareRingCollectiveError(_)
+            | Self::OpticalRdmaPodCollectiveError(_)
+            | Self::HardwarePmuTelemetryError(_)
             | Self::ExternalPjrtProxyLoadFailed(_)
             | Self::IoError { .. }
             | Self::IoFailed(_) => PjrtErrorCode::Unavailable,
@@ -2331,13 +2485,15 @@ impl LibTpuError {
             | Self::HardwareRingTimeout { .. }
             | Self::HardwareTimeout { .. }
             | Self::ClockIslandUngateTimeout { .. }
-            | Self::OpticalSerdesTrainingTimeout(_) => 1,
+            | Self::OpticalSerdesTrainingTimeout(_)
+            | Self::SparseCoreSiliconQueueTimeout(_) => 1,
             Self::MegascaleRuntimeFault { error_type, .. } => *error_type,
             Self::CollectiveError { .. }
             | Self::DevicePoisoned { .. }
             | Self::MegascaleDigestDecodeError { .. }
             | Self::IciRoutingError { .. }
-            | Self::IciHardwareRingCollectiveError(_) => 2,
+            | Self::IciHardwareRingCollectiveError(_)
+            | Self::OpticalRdmaPodCollectiveError(_) => 2,
             Self::HardwareFault { .. }
             | Self::EccUncorrectableFault { .. }
             | Self::HardwareIoError { .. }
@@ -2346,11 +2502,14 @@ impl LibTpuError {
             | Self::HibSequencerHandshakeFailed { .. }
             | Self::FirmwareTraceReplayMismatch(_)
             | Self::PostFlrMicrocodeHandshakeFailed(_)
+            | Self::MicrocodeFirmwareDiscoveryError(_)
             | Self::HugepageH2dStagingError(_)
+            | Self::VfioBar2P2pPinningError(_)
             | Self::DmaRingSubmissionError { .. }
             | Self::IciOpticalLinkError { .. }
             | Self::SparseCoreDispatchFailed { .. }
-            | Self::SparseCoreCooDmaQueueError(_) => 3,
+            | Self::SparseCoreCooDmaQueueError(_)
+            | Self::HardwarePmuTelemetryError(_) => 3,
             _ => 0,
         }
     }
@@ -2929,6 +3088,92 @@ impl LibTpuError {
                     .into_bytes(),
                 ));
             }
+            Self::VfioBar2P2pPinningError(detail) => {
+                out.push(ErrorPayload::new(
+                    String::from("type.googleapis.com/xla.TpuDmaErrorPayload"),
+                    format!(
+                        "device={},group={},numa={},iova={:#x},bytes={},errno={:?},reason={}",
+                        detail.device_id,
+                        detail.iommu_group,
+                        detail.numa_node,
+                        detail.bar2_iova,
+                        detail.length_bytes,
+                        detail.os_errno,
+                        detail.reason
+                    )
+                    .into_bytes(),
+                ));
+            }
+            Self::MicrocodeFirmwareDiscoveryError(detail) => {
+                out.push(ErrorPayload::new(
+                    String::from("type.googleapis.com/xla.TpuHardwareSequencerPayload"),
+                    format!(
+                        "device={},gen={},hib={:#x},paths={:?},reason={}",
+                        detail.device_id,
+                        detail.generation,
+                        detail.hib_status_csr,
+                        detail.searched_paths,
+                        detail.reason
+                    )
+                    .into_bytes(),
+                ));
+            }
+            Self::AutodiffBackwardFusionError(detail) => {
+                out.push(ErrorPayload::new(
+                    String::from("type.googleapis.com/tensorflow.tpu.CompilationResultProto"),
+                    format!(
+                        "pass={},comp={},hidden={},seq={},reason={}",
+                        detail.pass_name,
+                        detail.computation_name,
+                        detail.hidden_dim,
+                        detail.sequence_len,
+                        detail.reason
+                    )
+                    .into_bytes(),
+                ));
+            }
+            Self::SparseCoreSiliconQueueTimeout(detail) => {
+                out.push(ErrorPayload::new(
+                    String::from("type.googleapis.com/xla.TpuSparseCoreScatterPayload"),
+                    format!(
+                        "device={},subcores={:#x},queue={},run_ctrl={:#x},sync={:#x},timeout_us={},reason={}",
+                        detail.device_id,
+                        detail.subcore_mask,
+                        detail.queue_id,
+                        detail.run_control_csr,
+                        detail.sync_handshake_csr,
+                        detail.timeout_us,
+                        detail.reason
+                    )
+                    .into_bytes(),
+                ));
+            }
+            Self::OpticalRdmaPodCollectiveError(detail) => {
+                out.push(ErrorPayload::new(
+                    String::from("type.googleapis.com/xla.TpuIciLinkPayload"),
+                    format!(
+                        "slice={},host={},port={},pcs={:#x},vc={},fallback={},reason={}",
+                        detail.slice_id,
+                        detail.host_id,
+                        detail.port_index,
+                        detail.pcs_lock_flags,
+                        detail.vc_channel,
+                        detail.fallback_engaged,
+                        detail.reason
+                    )
+                    .into_bytes(),
+                ));
+            }
+            Self::HardwarePmuTelemetryError(detail) => {
+                out.push(ErrorPayload::new(
+                    String::from("type.googleapis.com/xla.TpuHardwarePmuPayload"),
+                    format!(
+                        "device={},domain={},csr={:#x},reason={}",
+                        detail.device_id, detail.pmu_domain, detail.csr_offset, detail.reason
+                    )
+                    .into_bytes(),
+                ));
+            }
             _ => {}
         }
         out
@@ -3469,6 +3714,180 @@ impl LibTpuError {
             artifact_path,
             unexpected_symbol_count,
             missing_required_symbol,
+            reason,
+        }))
+    }
+
+    /// Constructs a [`LibTpuError::VfioBar2P2pPinningError`] with a boxed payload.
+    ///
+    /// # Arguments
+    ///
+    /// * `device_id` - Logical TPU device ordinal.
+    /// * `iommu_group` - Linux IOMMU group identifier (`0` on `Gasket`).
+    /// * `numa_node` - Target host NUMA socket node (`-1` when uniform).
+    /// * `bar2_iova` - Target BAR2 / IOVA base address requested.
+    /// * `length_bytes` - Byte length of the hugepage BAR2 aperture window.
+    /// * `os_errno` - Optional OS error code (`errno`).
+    /// * `reason` - Detailed BAR2 hugepage pinning failure diagnostic.
+    #[must_use]
+    #[allow(clippy::too_many_arguments)]
+    pub fn vfio_bar2_p2p_pinning_error(
+        device_id: u32,
+        iommu_group: u32,
+        numa_node: i32,
+        bar2_iova: u64,
+        length_bytes: usize,
+        os_errno: Option<i32>,
+        reason: String,
+    ) -> Self {
+        Self::from(Box::new(VfioBar2P2pPinningDetail {
+            device_id,
+            iommu_group,
+            numa_node,
+            bar2_iova,
+            length_bytes,
+            os_errno,
+            reason,
+        }))
+    }
+
+    /// Constructs a [`LibTpuError::MicrocodeFirmwareDiscoveryError`] with a boxed payload.
+    ///
+    /// # Arguments
+    ///
+    /// * `device_id` - Logical TPU device ordinal.
+    /// * `generation` - Short TPU generation identifier (`"v4"`, `"v5e"`, `"v5p"`, `"v6e"`, `"v7x"`).
+    /// * `searched_paths` - Host firmware search paths or mailbox slots inspected.
+    /// * `hib_status_csr` - Observed BAR0 HIB firmware status CSR value.
+    /// * `reason` - Detailed firmware discovery or authentication diagnostic.
+    #[must_use]
+    pub fn microcode_firmware_discovery_error(
+        device_id: u32,
+        generation: &'static str,
+        searched_paths: Vec<String>,
+        hib_status_csr: u64,
+        reason: String,
+    ) -> Self {
+        Self::from(Box::new(MicrocodeFirmwareDiscoveryDetail {
+            device_id,
+            generation,
+            searched_paths,
+            hib_status_csr,
+            reason,
+        }))
+    }
+
+    /// Constructs a [`LibTpuError::AutodiffBackwardFusionError`] with a boxed payload.
+    ///
+    /// # Arguments
+    ///
+    /// * `pass_name` - Compiler backward/optimizer pass name.
+    /// * `computation_name` - Enclosing MLIR / HLO computation name.
+    /// * `hidden_dim` - Model hidden or head dimension (`D`).
+    /// * `sequence_len` - Attention or sequence token length (`S`).
+    /// * `reason` - Detailed backward graph validation diagnostic.
+    #[must_use]
+    pub fn autodiff_backward_fusion_error(
+        pass_name: &'static str,
+        computation_name: String,
+        hidden_dim: usize,
+        sequence_len: usize,
+        reason: String,
+    ) -> Self {
+        Self::from(Box::new(AutodiffBackwardFusionDetail {
+            pass_name,
+            computation_name,
+            hidden_dim,
+            sequence_len,
+            reason,
+        }))
+    }
+
+    /// Constructs a [`LibTpuError::SparseCoreSiliconQueueTimeout`] with a boxed payload.
+    ///
+    /// # Arguments
+    ///
+    /// * `device_id` - Logical TPU device ordinal.
+    /// * `subcore_mask` - Active `SC0..SC3` subcore bitmask.
+    /// * `queue_id` - Hardware `SparseCore` COO/CSR DMA queue index (`0..8`).
+    /// * `run_control_csr` - Observed `BAR0_CSR_SPARSECORE_RUN_CONTROL` register word.
+    /// * `sync_handshake_csr` - Observed `BAR0_CSR_SPARSECORE_SYNC_HANDSHAKE` register word.
+    /// * `timeout_us` - Queue completion deadline in microseconds.
+    /// * `reason` - Detailed `SparseCore` silicon queue timeout diagnostic.
+    #[must_use]
+    #[allow(clippy::too_many_arguments)]
+    pub fn sparse_core_silicon_queue_timeout(
+        device_id: u32,
+        subcore_mask: u8,
+        queue_id: u8,
+        run_control_csr: u64,
+        sync_handshake_csr: u64,
+        timeout_us: u64,
+        reason: String,
+    ) -> Self {
+        Self::from(Box::new(SparseCoreSiliconQueueDetail {
+            device_id,
+            subcore_mask,
+            queue_id,
+            run_control_csr,
+            sync_handshake_csr,
+            timeout_us,
+            reason,
+        }))
+    }
+
+    /// Constructs a [`LibTpuError::OpticalRdmaPodCollectiveError`] with a boxed payload.
+    ///
+    /// # Arguments
+    ///
+    /// * `slice_id` - Multi-host pod slice identifier.
+    /// * `host_id` - Participating worker host ordinal.
+    /// * `port_index` - Physical optical ICI torus port index (`0..6`).
+    /// * `pcs_lock_flags` - Observed BAR0 `OpticalPcsLockFlags` bitmask.
+    /// * `vc_channel` - Active torus virtual channel (`0` or `1`).
+    /// * `fallback_engaged` - Whether automatic multi-rail DCN fallback was engaged.
+    /// * `reason` - Detailed optical RDMA pod collective diagnostic.
+    #[must_use]
+    #[allow(clippy::too_many_arguments)]
+    pub fn optical_rdma_pod_collective_error(
+        slice_id: u32,
+        host_id: u32,
+        port_index: u8,
+        pcs_lock_flags: u32,
+        vc_channel: u8,
+        fallback_engaged: bool,
+        reason: String,
+    ) -> Self {
+        Self::from(Box::new(OpticalRdmaPodCollectiveDetail {
+            slice_id,
+            host_id,
+            port_index,
+            pcs_lock_flags,
+            vc_channel,
+            fallback_engaged,
+            reason,
+        }))
+    }
+
+    /// Constructs a [`LibTpuError::HardwarePmuTelemetryError`] with a boxed payload.
+    ///
+    /// # Arguments
+    ///
+    /// * `device_id` - Logical TPU device ordinal.
+    /// * `pmu_domain` - Hardware `PMU` counter domain name.
+    /// * `csr_offset` - BAR0 CSR byte offset queried during `PMU` sampling.
+    /// * `reason` - Detailed `PMU` sampling or `XSpace` serialization diagnostic.
+    #[must_use]
+    pub fn hardware_pmu_telemetry_error(
+        device_id: u32,
+        pmu_domain: &'static str,
+        csr_offset: u64,
+        reason: String,
+    ) -> Self {
+        Self::from(Box::new(HardwarePmuTelemetryDetail {
+            device_id,
+            pmu_domain,
+            csr_offset,
             reason,
         }))
     }
@@ -4785,6 +5204,71 @@ mod tests {
                     String::from("unsanctioned global symbols leaked"),
                 ),
                 PjrtErrorCode::Internal,
+            ),
+            (
+                LibTpuError::vfio_bar2_p2p_pinning_error(
+                    2,
+                    14,
+                    1,
+                    0x0002_0000_0000,
+                    67_108_864,
+                    Some(12),
+                    String::from("VFIO_IOMMU_MAP_DMA quota exceeded"),
+                ),
+                PjrtErrorCode::ResourceExhausted,
+            ),
+            (
+                LibTpuError::microcode_firmware_discovery_error(
+                    0,
+                    "v6e",
+                    vec![String::from("/lib/firmware/google/ghostfish_hib.bin")],
+                    0x0000_0004,
+                    String::from("firmware image absent on guest VM"),
+                ),
+                PjrtErrorCode::Unavailable,
+            ),
+            (
+                LibTpuError::autodiff_backward_fusion_error(
+                    "FlashAttentionBackwardFusionPass",
+                    String::from("attn_bwd"),
+                    4096,
+                    2048,
+                    String::from("missing saved LSE output slot"),
+                ),
+                PjrtErrorCode::InvalidArgument,
+            ),
+            (
+                LibTpuError::sparse_core_silicon_queue_timeout(
+                    1,
+                    0x0f,
+                    0,
+                    0x0000_0001,
+                    0x0000_0000,
+                    50_000,
+                    String::from("SC0..SC3 COO dedup doorbell stalled"),
+                ),
+                PjrtErrorCode::DeadlineExceeded,
+            ),
+            (
+                LibTpuError::optical_rdma_pod_collective_error(
+                    0,
+                    3,
+                    2,
+                    0x0001,
+                    1,
+                    true,
+                    String::from("PCS lane deskew lost; rerouted to multi-rail DCN"),
+                ),
+                PjrtErrorCode::Unavailable,
+            ),
+            (
+                LibTpuError::hardware_pmu_telemetry_error(
+                    0,
+                    "mxu",
+                    0x0401_2000,
+                    String::from("BAR0 PMU counter aperture gated"),
+                ),
+                PjrtErrorCode::Unavailable,
             ),
         ];
 

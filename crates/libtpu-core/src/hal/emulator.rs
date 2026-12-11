@@ -26,8 +26,9 @@ pub use core_engine::{
     DecodedImemCacheEntry, DecodedImemCacheKey, DecodedImemProgramCache, HBM_CMEM_RODATA_BASE,
     HBM_IMEM_SPARSECORE_BASE, HBM_IMEM_TENSORCORE_BASE, HBM_SLAB_MIN_BYTES,
     HBM_XPLANE_TRACE_RING_BASE, HardwareTraceRingRecord, LARGE_HBM_SLAB_RECYCLE_THRESHOLD_BYTES,
-    SparseHbmStore, VirtualIciTorusFabric, lookup_immutable_hbm_slab_token, recycle_large_hbm_slab,
-    take_large_hbm_slab_for_overwrite, take_uninit_large_hbm_slab_capacity,
+    SparseHbmStore, VirtualIciTorusFabric, copy_slice_to_uninit_large_hbm_slab,
+    lookup_immutable_hbm_slab_token, recycle_large_hbm_slab, take_large_hbm_slab_for_overwrite,
+    take_uninit_large_hbm_slab_capacity,
 };
 pub use device::{
     BAR0_CSR_XPLANE_TRACE_CURSOR, BAR2_CMEM_LEN_CSR_OFFSET, BAR2_DMA_RING_OFFSET,
@@ -40,16 +41,21 @@ pub use flash_attention::{
     eval_batched_gemm_bytes_with_fp8_fusion, eval_flash_attention_fused_bytes,
     eval_flash_attention_fused_bytes_with_slice,
     eval_flash_attention_fused_bytes_with_slice_and_precision, eval_flash_attention_fused_f32,
-    eval_sliced_diagonal_dot_bytes, eval_sliced_diagonal_dot_to_f32,
-    pack_panel_from_bf16_quantized_fp8, try_convert_fast_float_bytes,
+    eval_flash_attention_grad_tiled_bytes, eval_sliced_diagonal_dot_bytes,
+    eval_sliced_diagonal_dot_to_f32, pack_panel_from_bf16_quantized_fp8,
+    try_convert_fast_float_bytes,
 };
 pub use simd_microkernels::{
     bf16_to_f8e4m3fn_lut, build_f8e4m3fn_to_f32_lut, build_f8e5m2_to_f32_lut,
     convert_bf16_bytes_to_f8e4m3fn_fast, convert_f32_bytes_to_f8e4m3fn_fast, decode_f8e4m3fn_lut,
-    decode_f8e5m2_lut, dispatch_packed_microkernel_checked, f8e4m3fn_to_f32_lut, f8e5m2_to_f32_lut,
+    decode_f8e5m2_lut, dispatch_packed_bf16_pair_microkernel_checked,
+    dispatch_packed_microkernel_checked, f8e4m3fn_to_bf16_u16_lut, f8e4m3fn_to_f32_lut,
+    f8e5m2_to_bf16_u16_lut, f8e5m2_to_f32_lut, microkernel_bf16_pair_portable_12x32,
     microkernel_generic_portable, microkernel_scalar_portable_4x8,
-    threefry2x32_planar_u32_with_isa, threefry2x32_scalar_pair, unpack_f8e4m3fn_slice_to_f32,
-    unpack_f8e5m2_slice_to_f32, validate_microkernel_panel_bounds,
+    quantize_f32_slice_to_bf16_bytes_with_isa, threefry2x32_planar_u32_with_isa,
+    threefry2x32_scalar_pair, unpack_bf16_bytes_to_f32_with_isa, unpack_f8e4m3fn_slice_to_f32,
+    unpack_f8e5m2_slice_to_f32, unpack_fp8_to_bf16_u16_with_isa,
+    validate_bf16_pair_microkernel_bounds, validate_microkernel_panel_bounds,
 };
 pub use tiled_gemm::{
     CacheBlockingParams, DEFAULT_PACKED_PANEL_CACHE_CAPACITY, GEMM_KC, GEMM_MC, GEMM_NC,

@@ -408,7 +408,7 @@ def _resolve_pyo3_extension_path(prefer_sdk: bool) -> Path:
             return candidate
     cargo_existing: list[Path] = []
     for target_root in libtpu._cargo_target_roots(repo_root):
-        for profile in ("debug", "release"):
+        for profile in ("debug", "release", "artifacts"):
             for name in ("liblibtpu_py.dylib", "liblibtpu_py.so", "libtpu_py.dll"):
                 cand = target_root / profile / name
                 if cand.is_file():

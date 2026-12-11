@@ -265,6 +265,156 @@ unsafe fn unpack_fp8_neon_chunks16(
     vec_end
 }
 
+/// Unpacks 8-byte `F8E5M2` chunks into `f32` via `AVX2` bit-shifts and subnormal `vpermd`.
+///
+/// # Arguments
+///
+/// * `src_ptr` - Source `F8E5M2` byte pointer (`>= vec_end` readable bytes).
+/// * `dst_ptr` - Destination `f32` pointer (`>= vec_end` writable `f32` elements).
+/// * `vec_end` - Multiple-of-8 element count to decode.
+///
+/// # Safety
+///
+/// Caller must verify `avx2` support and ensure `src_ptr` / `dst_ptr` are valid for `vec_end` elements.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+#[clippy::msrv = "1.89"]
+unsafe fn unpack_fp8_e5m2_avx2_loop(src_ptr: *const u8, dst_ptr: *mut f32, vec_end: usize) {
+    use std::arch::x86_64::{
+        _mm_loadl_epi64, _mm256_add_epi32, _mm256_and_si256, _mm256_andnot_si256,
+        _mm256_blendv_epi8, _mm256_castsi256_ps, _mm256_cmpeq_epi32, _mm256_cmpgt_epi32,
+        _mm256_cvtepu8_epi32, _mm256_or_si256, _mm256_permutevar8x32_epi32, _mm256_set1_epi32,
+        _mm256_setr_epi32, _mm256_slli_epi32, _mm256_storeu_ps,
+    };
+    const E5M2_CLEAR_MASK: i32 =
+        if (ElementType::f8e5m2_bits_to_f32(0xFF).to_bits() & 0x8000_0000) == 0 {
+            -1_i32
+        } else {
+            0_i32
+        };
+
+    let abs_mask = _mm256_set1_epi32(0x7F);
+    let sign_bit_mask = _mm256_set1_epi32(0x80);
+    let sub_lut = _mm256_setr_epi32(
+        ElementType::f8e5m2_bits_to_f32(0).to_bits().cast_signed(),
+        ElementType::f8e5m2_bits_to_f32(1).to_bits().cast_signed(),
+        ElementType::f8e5m2_bits_to_f32(2).to_bits().cast_signed(),
+        ElementType::f8e5m2_bits_to_f32(3).to_bits().cast_signed(),
+        0,
+        0,
+        0,
+        0,
+    );
+    let bias_add = _mm256_set1_epi32(112 << 2);
+    let sub_lim = _mm256_set1_epi32(4);
+    let inf_code = _mm256_set1_epi32(0x7C);
+    let inf_bits = _mm256_set1_epi32(0x7F80_0000_u32.cast_signed());
+    let nan_bits = _mm256_set1_epi32(
+        ElementType::f8e5m2_bits_to_f32(0x7F)
+            .to_bits()
+            .cast_signed(),
+    );
+    let nan_clear = _mm256_set1_epi32(E5M2_CLEAR_MASK);
+    let mut offset = 0_usize;
+    while offset < vec_end {
+        // SAFETY: `offset + 8 <= vec_end`; `avx2` was verified at runtime by caller.
+        unsafe {
+            let raw8 = _mm_loadl_epi64(src_ptr.add(offset).cast());
+            let v32 = _mm256_cvtepu8_epi32(raw8);
+            let abs7 = _mm256_and_si256(v32, abs_mask);
+            let is_nan = _mm256_cmpgt_epi32(abs7, inf_code);
+            let sign = _mm256_andnot_si256(
+                _mm256_and_si256(is_nan, nan_clear),
+                _mm256_slli_epi32(_mm256_and_si256(v32, sign_bit_mask), 24),
+            );
+            let norm = _mm256_slli_epi32(_mm256_add_epi32(abs7, bias_add), 21);
+            let sub = _mm256_permutevar8x32_epi32(sub_lut, abs7);
+            let is_sub = _mm256_cmpgt_epi32(sub_lim, abs7);
+            let is_inf = _mm256_cmpeq_epi32(abs7, inf_code);
+            let mag = _mm256_blendv_epi8(
+                _mm256_blendv_epi8(_mm256_blendv_epi8(norm, sub, is_sub), inf_bits, is_inf),
+                nan_bits,
+                is_nan,
+            );
+            let out_ps = _mm256_castsi256_ps(_mm256_or_si256(mag, sign));
+            _mm256_storeu_ps(dst_ptr.add(offset), out_ps);
+        }
+        offset += 8;
+    }
+}
+
+/// Unpacks 8-byte `F8E4M3FN` chunks into `f32` via `AVX2` bit-shifts and subnormal `vpermd`.
+///
+/// # Arguments
+///
+/// * `src_ptr` - Source `F8E4M3FN` byte pointer (`>= vec_end` readable bytes).
+/// * `dst_ptr` - Destination `f32` pointer (`>= vec_end` writable `f32` elements).
+/// * `vec_end` - Multiple-of-8 element count to decode.
+///
+/// # Safety
+///
+/// Caller must verify `avx2` support and ensure `src_ptr` / `dst_ptr` are valid for `vec_end` elements.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+#[clippy::msrv = "1.89"]
+unsafe fn unpack_fp8_e4m3_avx2_loop(src_ptr: *const u8, dst_ptr: *mut f32, vec_end: usize) {
+    use std::arch::x86_64::{
+        _mm_loadl_epi64, _mm256_add_epi32, _mm256_and_si256, _mm256_andnot_si256,
+        _mm256_blendv_epi8, _mm256_castsi256_ps, _mm256_cmpeq_epi32, _mm256_cmpgt_epi32,
+        _mm256_cvtepu8_epi32, _mm256_or_si256, _mm256_permutevar8x32_epi32, _mm256_set1_epi32,
+        _mm256_setr_epi32, _mm256_slli_epi32, _mm256_storeu_ps,
+    };
+    const E4M3_CLEAR_MASK: i32 =
+        if (ElementType::f8e4m3_bits_to_f32(0xFF).to_bits() & 0x8000_0000) == 0 {
+            -1_i32
+        } else {
+            0_i32
+        };
+
+    let abs_mask = _mm256_set1_epi32(0x7F);
+    let sign_bit_mask = _mm256_set1_epi32(0x80);
+    let sub_lut = _mm256_setr_epi32(
+        ElementType::f8e4m3_bits_to_f32(0).to_bits().cast_signed(),
+        ElementType::f8e4m3_bits_to_f32(1).to_bits().cast_signed(),
+        ElementType::f8e4m3_bits_to_f32(2).to_bits().cast_signed(),
+        ElementType::f8e4m3_bits_to_f32(3).to_bits().cast_signed(),
+        ElementType::f8e4m3_bits_to_f32(4).to_bits().cast_signed(),
+        ElementType::f8e4m3_bits_to_f32(5).to_bits().cast_signed(),
+        ElementType::f8e4m3_bits_to_f32(6).to_bits().cast_signed(),
+        ElementType::f8e4m3_bits_to_f32(7).to_bits().cast_signed(),
+    );
+    let bias_add = _mm256_set1_epi32(120 << 3);
+    let sub_lim = _mm256_set1_epi32(8);
+    let nan_code = _mm256_set1_epi32(0x7F);
+    let nan_bits = _mm256_set1_epi32(
+        ElementType::f8e4m3_bits_to_f32(0x7F)
+            .to_bits()
+            .cast_signed(),
+    );
+    let nan_clear = _mm256_set1_epi32(E4M3_CLEAR_MASK);
+    let mut offset = 0_usize;
+    while offset < vec_end {
+        // SAFETY: `offset + 8 <= vec_end`; `avx2` was verified at runtime by caller.
+        unsafe {
+            let raw8 = _mm_loadl_epi64(src_ptr.add(offset).cast());
+            let v32 = _mm256_cvtepu8_epi32(raw8);
+            let abs7 = _mm256_and_si256(v32, abs_mask);
+            let is_nan = _mm256_cmpeq_epi32(abs7, nan_code);
+            let sign = _mm256_andnot_si256(
+                _mm256_and_si256(is_nan, nan_clear),
+                _mm256_slli_epi32(_mm256_and_si256(v32, sign_bit_mask), 24),
+            );
+            let norm = _mm256_slli_epi32(_mm256_add_epi32(abs7, bias_add), 20);
+            let sub = _mm256_permutevar8x32_epi32(sub_lut, abs7);
+            let is_sub = _mm256_cmpgt_epi32(sub_lim, abs7);
+            let mag = _mm256_blendv_epi8(_mm256_blendv_epi8(norm, sub, is_sub), nan_bits, is_nan);
+            let out_ps = _mm256_castsi256_ps(_mm256_or_si256(mag, sign));
+            _mm256_storeu_ps(dst_ptr.add(offset), out_ps);
+        }
+        offset += 8;
+    }
+}
+
 /// `x86_64` `AVX2` register-LUT and exponent-shift decoder unpacking 8 `FP8` bytes per vector step into `f32`.
 ///
 /// # Arguments
@@ -286,118 +436,16 @@ unsafe fn unpack_fp8_avx2_chunks8(
     count: usize,
     is_e5m2: bool,
 ) -> usize {
-    use std::arch::x86_64::{
-        _mm_loadl_epi64, _mm256_add_epi32, _mm256_and_si256, _mm256_andnot_si256,
-        _mm256_blendv_epi8, _mm256_castsi256_ps, _mm256_cmpeq_epi32, _mm256_cmpgt_epi32,
-        _mm256_cvtepu8_epi32, _mm256_or_si256, _mm256_permutevar8x32_epi32, _mm256_set1_epi32,
-        _mm256_setr_epi32, _mm256_slli_epi32, _mm256_storeu_ps,
-    };
-
-    let abs_mask = _mm256_set1_epi32(0x7F);
-    let sign_bit_mask = _mm256_set1_epi32(0x80);
     let vec_end = (count / 8) * 8;
-    let mut offset = 0_usize;
-
     if is_e5m2 {
-        let sub_lut = _mm256_setr_epi32(
-            ElementType::f8e5m2_bits_to_f32(0).to_bits().cast_signed(),
-            ElementType::f8e5m2_bits_to_f32(1).to_bits().cast_signed(),
-            ElementType::f8e5m2_bits_to_f32(2).to_bits().cast_signed(),
-            ElementType::f8e5m2_bits_to_f32(3).to_bits().cast_signed(),
-            0,
-            0,
-            0,
-            0,
-        );
-        let bias_add = _mm256_set1_epi32(112 << 2);
-        let sub_lim = _mm256_set1_epi32(4);
-        let inf_code = _mm256_set1_epi32(0x7C);
-        let inf_bits = _mm256_set1_epi32(0x7F80_0000_u32.cast_signed());
-        let nan_bits = _mm256_set1_epi32(
-            ElementType::f8e5m2_bits_to_f32(0x7F)
-                .to_bits()
-                .cast_signed(),
-        );
-        const E5M2_CLEAR_MASK: i32 =
-            if (ElementType::f8e5m2_bits_to_f32(0xFF).to_bits() & 0x8000_0000) == 0 {
-                -1_i32
-            } else {
-                0_i32
-            };
-        let nan_clear = _mm256_set1_epi32(E5M2_CLEAR_MASK);
-
-        while offset < vec_end {
-            // SAFETY: `offset + 8 <= count`; `avx2` was verified at runtime by caller.
-            unsafe {
-                let raw8 = _mm_loadl_epi64(src_ptr.add(offset).cast());
-                let v32 = _mm256_cvtepu8_epi32(raw8);
-                let abs7 = _mm256_and_si256(v32, abs_mask);
-                let is_nan = _mm256_cmpgt_epi32(abs7, inf_code);
-                let sign = _mm256_andnot_si256(
-                    _mm256_and_si256(is_nan, nan_clear),
-                    _mm256_slli_epi32(_mm256_and_si256(v32, sign_bit_mask), 24),
-                );
-                let norm = _mm256_slli_epi32(_mm256_add_epi32(abs7, bias_add), 21);
-                let sub = _mm256_permutevar8x32_epi32(sub_lut, abs7);
-                let is_sub = _mm256_cmpgt_epi32(sub_lim, abs7);
-                let is_inf = _mm256_cmpeq_epi32(abs7, inf_code);
-                let mag = _mm256_blendv_epi8(
-                    _mm256_blendv_epi8(_mm256_blendv_epi8(norm, sub, is_sub), inf_bits, is_inf),
-                    nan_bits,
-                    is_nan,
-                );
-                let out_ps = _mm256_castsi256_ps(_mm256_or_si256(mag, sign));
-                _mm256_storeu_ps(dst_ptr.add(offset), out_ps);
-            }
-            offset += 8;
+        // SAFETY: `avx2` verified by caller and `vec_end <= count`.
+        unsafe {
+            unpack_fp8_e5m2_avx2_loop(src_ptr, dst_ptr, vec_end);
         }
     } else {
-        let sub_lut = _mm256_setr_epi32(
-            ElementType::f8e4m3_bits_to_f32(0).to_bits().cast_signed(),
-            ElementType::f8e4m3_bits_to_f32(1).to_bits().cast_signed(),
-            ElementType::f8e4m3_bits_to_f32(2).to_bits().cast_signed(),
-            ElementType::f8e4m3_bits_to_f32(3).to_bits().cast_signed(),
-            ElementType::f8e4m3_bits_to_f32(4).to_bits().cast_signed(),
-            ElementType::f8e4m3_bits_to_f32(5).to_bits().cast_signed(),
-            ElementType::f8e4m3_bits_to_f32(6).to_bits().cast_signed(),
-            ElementType::f8e4m3_bits_to_f32(7).to_bits().cast_signed(),
-        );
-        let bias_add = _mm256_set1_epi32(120 << 3);
-        let sub_lim = _mm256_set1_epi32(8);
-        let nan_code = _mm256_set1_epi32(0x7F);
-        let nan_bits = _mm256_set1_epi32(
-            ElementType::f8e4m3_bits_to_f32(0x7F)
-                .to_bits()
-                .cast_signed(),
-        );
-        const E4M3_CLEAR_MASK: i32 =
-            if (ElementType::f8e4m3_bits_to_f32(0xFF).to_bits() & 0x8000_0000) == 0 {
-                -1_i32
-            } else {
-                0_i32
-            };
-        let nan_clear = _mm256_set1_epi32(E4M3_CLEAR_MASK);
-
-        while offset < vec_end {
-            // SAFETY: `offset + 8 <= count`; `avx2` was verified at runtime by caller.
-            unsafe {
-                let raw8 = _mm_loadl_epi64(src_ptr.add(offset).cast());
-                let v32 = _mm256_cvtepu8_epi32(raw8);
-                let abs7 = _mm256_and_si256(v32, abs_mask);
-                let is_nan = _mm256_cmpeq_epi32(abs7, nan_code);
-                let sign = _mm256_andnot_si256(
-                    _mm256_and_si256(is_nan, nan_clear),
-                    _mm256_slli_epi32(_mm256_and_si256(v32, sign_bit_mask), 24),
-                );
-                let norm = _mm256_slli_epi32(_mm256_add_epi32(abs7, bias_add), 20);
-                let sub = _mm256_permutevar8x32_epi32(sub_lut, abs7);
-                let is_sub = _mm256_cmpgt_epi32(sub_lim, abs7);
-                let mag =
-                    _mm256_blendv_epi8(_mm256_blendv_epi8(norm, sub, is_sub), nan_bits, is_nan);
-                let out_ps = _mm256_castsi256_ps(_mm256_or_si256(mag, sign));
-                _mm256_storeu_ps(dst_ptr.add(offset), out_ps);
-            }
-            offset += 8;
+        // SAFETY: `avx2` verified by caller and `vec_end <= count`.
+        unsafe {
+            unpack_fp8_e4m3_avx2_loop(src_ptr, dst_ptr, vec_end);
         }
     }
     vec_end
@@ -505,6 +553,192 @@ pub fn unpack_f8e5m2_slice_to_f32(src: &[u8], dst: &mut [f32]) -> LibTpuResult<(
     Ok(())
 }
 
+/// `aarch64` `NEON` 8-lane `BF16 -> F32` shift-left unpacker (`8` elements per loop step).
+///
+/// # Arguments
+///
+/// * `src_bytes` - Raw little-endian `BF16` byte pointer (`>= elem_count * 2` bytes).
+/// * `dst_f32` - Destination `f32` pointer (`>= elem_count` floats).
+/// * `elem_count` - Total `BF16` elements available.
+///
+/// # Safety
+///
+/// Caller must ensure `neon` is available (mandatory on 64-bit `aarch64`), `src_bytes` is valid
+/// for `elem_count * 2` byte reads, and `dst_f32` is valid for `elem_count` `f32` writes.
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon")]
+unsafe fn unpack_bf16_neon_chunks8(
+    src_bytes: *const u8,
+    dst_f32: *mut f32,
+    elem_count: usize,
+) -> usize {
+    use std::arch::aarch64::{
+        vget_high_u16, vget_low_u16, vld1q_u8, vreinterpretq_f32_u32, vreinterpretq_u16_u8,
+        vshll_n_u16, vst1q_f32,
+    };
+    let vec_elems = elem_count & !7_usize;
+    let mut i = 0_usize;
+    while i < vec_elems {
+        // SAFETY: `i + 8 <= elem_count`, so `src_bytes.add(i * 2)` has 16 readable bytes and `dst_f32.add(i)` has 8 writable floats.
+        unsafe {
+            let raw8 = vld1q_u8(src_bytes.add(i * 2));
+            let u16x8 = vreinterpretq_u16_u8(raw8);
+            let lo_u32 = vshll_n_u16::<16>(vget_low_u16(u16x8));
+            let hi_u32 = vshll_n_u16::<16>(vget_high_u16(u16x8));
+            vst1q_f32(dst_f32.add(i), vreinterpretq_f32_u32(lo_u32));
+            vst1q_f32(dst_f32.add(i + 4), vreinterpretq_f32_u32(hi_u32));
+        }
+        i += 8;
+    }
+    vec_elems
+}
+
+/// `x86_64` `AVX2` 8-lane `BF16 -> F32` zero-extend & shift-left unpacker (`8` elements per loop step).
+///
+/// # Arguments
+///
+/// * `src_bytes` - Raw little-endian `BF16` byte pointer (`>= elem_count * 2` bytes).
+/// * `dst_f32` - Destination `f32` pointer (`>= elem_count` floats).
+/// * `elem_count` - Total `BF16` elements available.
+///
+/// # Safety
+///
+/// Caller must verify `avx2` at runtime and ensure `src_bytes` has `>= elem_count * 2` readable
+/// bytes and `dst_f32` has `>= elem_count` writable `f32` elements.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn unpack_bf16_avx2_chunks8(
+    src_bytes: *const u8,
+    dst_f32: *mut f32,
+    elem_count: usize,
+) -> usize {
+    use std::arch::x86_64::{
+        _mm_loadu_si128, _mm256_castsi256_ps, _mm256_cvtepu16_epi32, _mm256_slli_epi32,
+        _mm256_storeu_ps,
+    };
+    let vec_elems = elem_count & !7_usize;
+    let mut i = 0_usize;
+    while i < vec_elems {
+        // SAFETY: `i + 8 <= elem_count`; `avx2` was verified by caller.
+        unsafe {
+            let raw128 = _mm_loadu_si128(src_bytes.add(i * 2).cast());
+            let wide = _mm256_slli_epi32(_mm256_cvtepu16_epi32(raw128), 16);
+            _mm256_storeu_ps(dst_f32.add(i), _mm256_castsi256_ps(wide));
+        }
+        i += 8;
+    }
+    vec_elems
+}
+
+/// `x86_64` `AVX-512F` 16-lane `BF16 -> F32` zero-extend & shift-left unpacker (`16` elements per loop step).
+///
+/// # Arguments
+///
+/// * `src_bytes` - Raw little-endian `BF16` byte pointer (`>= elem_count * 2` bytes).
+/// * `dst_f32` - Destination `f32` pointer (`>= elem_count` floats).
+/// * `elem_count` - Total `BF16` elements available.
+///
+/// # Safety
+///
+/// Caller must verify `avx512f` at runtime and ensure `src_bytes` has `>= elem_count * 2` readable
+/// bytes and `dst_f32` has `>= elem_count` writable `f32` elements.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f")]
+#[clippy::msrv = "1.89"]
+unsafe fn unpack_bf16_avx512_chunks16(
+    src_bytes: *const u8,
+    dst_f32: *mut f32,
+    elem_count: usize,
+) -> usize {
+    use std::arch::x86_64::{
+        _mm256_loadu_si256, _mm512_castsi512_ps, _mm512_cvtepu16_epi32, _mm512_slli_epi32,
+        _mm512_storeu_ps,
+    };
+    let vec_elems = elem_count & !15_usize;
+    let mut i = 0_usize;
+    while i < vec_elems {
+        // SAFETY: `i + 16 <= elem_count`; `avx512f` was verified by caller.
+        unsafe {
+            let raw256 = _mm256_loadu_si256(src_bytes.add(i * 2).cast());
+            let wide = _mm512_slli_epi32(_mm512_cvtepu16_epi32(raw256), 16);
+            _mm512_storeu_ps(dst_f32.add(i), _mm512_castsi512_ps(wide));
+        }
+        i += 16;
+    }
+    vec_elems
+}
+
+/// Unpacks raw little-endian `BF16` bytes (`2` bytes per element) directly into `dst` `f32` lanes
+/// using `isa` (`AVX-512F`, `AVX2`, `NEON`, or `SimdIsaLevel::ScalarPortable`).
+///
+/// # Arguments
+///
+/// * `bf16_bytes` - Source little-endian `BF16` byte slice (`len == 2 * elems`).
+/// * `dst` - Destination `f32` slice (`len >= elems`).
+/// * `isa` - Selected [`SimdIsaLevel`] dispatch tier.
+///
+/// # Errors
+///
+/// Returns [`LibTpuError::SimdKernelShapeMismatch`] if `bf16_bytes.len() % 2 != 0` or `dst.len() < bf16_bytes.len() / 2`.
+pub fn unpack_bf16_bytes_to_f32_with_isa(
+    bf16_bytes: &[u8],
+    dst: &mut [f32],
+    isa: SimdIsaLevel,
+) -> LibTpuResult<()> {
+    let elem_count = bf16_bytes.len() / 2;
+    if (bf16_bytes.len() % 2) != 0 || dst.len() < elem_count {
+        return Err(LibTpuError::SimdKernelShapeMismatch {
+            kernel_name: "unpack_bf16_bytes_to_f32",
+            expected_bytes: elem_count.saturating_mul(4),
+            actual_bytes: dst.len().saturating_mul(4),
+        });
+    }
+    #[allow(clippy::branches_sharing_code)]
+    let done = if isa == SimdIsaLevel::ScalarPortable {
+        0_usize
+    } else {
+        #[cfg(target_arch = "aarch64")]
+        {
+            // SAFETY: Bounds verified above and `neon` is mandatory on 64-bit `aarch64`.
+            unsafe { unpack_bf16_neon_chunks8(bf16_bytes.as_ptr(), dst.as_mut_ptr(), elem_count) }
+        }
+        #[cfg(target_arch = "x86_64")]
+        {
+            if matches!(
+                isa,
+                SimdIsaLevel::X86Avx512Bf16 | SimdIsaLevel::X86Avx512Fp16Fp8
+            ) && std::arch::is_x86_feature_detected!("avx512f")
+            {
+                // SAFETY: Bounds verified above and `avx512f` detected at runtime.
+                unsafe {
+                    unpack_bf16_avx512_chunks16(bf16_bytes.as_ptr(), dst.as_mut_ptr(), elem_count)
+                }
+            } else if std::arch::is_x86_feature_detected!("avx2") {
+                // SAFETY: Bounds verified above and `avx2` detected at runtime.
+                unsafe {
+                    unpack_bf16_avx2_chunks8(bf16_bytes.as_ptr(), dst.as_mut_ptr(), elem_count)
+                }
+            } else {
+                0_usize
+            }
+        }
+        #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
+        {
+            0_usize
+        }
+    };
+    for (pair, slot) in bf16_bytes
+        .get(done * 2..)
+        .unwrap_or(&[])
+        .chunks_exact(2)
+        .zip(dst.get_mut(done..).unwrap_or(&mut []).iter_mut())
+    {
+        let &[b0, b1] = pair.first_chunk::<2>().unwrap_or(&[0_u8; 2]);
+        *slot = f32::from_bits(u32::from(u16::from_le_bytes([b0, b1])) << 16);
+    }
+    Ok(())
+}
+
 /// Unpacks raw little-endian `BF16` bytes (`2` bytes per element) directly into `dst` `f32` lanes.
 ///
 /// # Arguments
@@ -516,18 +750,408 @@ pub fn unpack_f8e5m2_slice_to_f32(src: &[u8], dst: &mut [f32]) -> LibTpuResult<(
 ///
 /// Returns [`LibTpuError::SimdKernelShapeMismatch`] if `bf16_bytes.len() % 2 != 0` or `dst.len() < bf16_bytes.len() / 2`.
 pub fn unpack_bf16_bytes_to_f32(bf16_bytes: &[u8], dst: &mut [f32]) -> LibTpuResult<()> {
-    if (bf16_bytes.len() % 2) != 0 || dst.len() < bf16_bytes.len() / 2 {
-        return Err(LibTpuError::SimdKernelShapeMismatch {
-            kernel_name: "unpack_bf16_bytes_to_f32",
-            expected_bytes: (bf16_bytes.len() / 2).saturating_mul(4),
-            actual_bytes: dst.len().saturating_mul(4),
-        });
+    unpack_bf16_bytes_to_f32_with_isa(bf16_bytes, dst, SimdIsaLevel::detect_host())
+}
+
+/// `aarch64` `NEON` 8-lane IEEE-754 RNE `F32 -> BF16` quantizer (`8` floats -> `16` bytes/step).
+///
+/// # Arguments
+///
+/// * `src_f32` - Source `f32` pointer (`>= elem_count` floats).
+/// * `dst_bytes` - Destination `BF16` byte pointer (`>= elem_count * 2` bytes).
+/// * `elem_count` - Number of elements to convert.
+///
+/// # Safety
+///
+/// Caller must ensure `neon` is available, `src_f32` has `>= elem_count` readable floats, and
+/// `dst_bytes` has `>= elem_count * 2` writable bytes.
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon")]
+unsafe fn quantize_f32_to_bf16_neon_chunks8(
+    src_f32: *const f32,
+    dst_bytes: *mut u8,
+    elem_count: usize,
+) -> usize {
+    use std::arch::aarch64::{
+        vaddq_u32, vandq_u32, vbslq_u16, vcgtq_u32, vcombine_u16, vdupq_n_u16, vdupq_n_u32,
+        vld1q_f32, vmovn_u32, vreinterpretq_u8_u16, vreinterpretq_u32_f32, vshrn_n_u32,
+        vshrq_n_u32, vst1q_u8,
+    };
+    let abs_mask = vdupq_n_u32(0x7FFF_FFFF);
+    let inf_bits = vdupq_n_u32(0x7F80_0000);
+    let bias_base = vdupq_n_u32(0x0000_7FFF);
+    let one_u32 = vdupq_n_u32(1);
+    let qnan_u16 = vdupq_n_u16(0x7FC0);
+    let vec_elems = elem_count & !7_usize;
+    let mut i = 0_usize;
+    while i < vec_elems {
+        // SAFETY: `i + 8 <= elem_count`, so `src_f32.add(i)` has 8 floats and `dst_bytes.add(i * 2)` has 16 bytes.
+        unsafe {
+            let b0 = vreinterpretq_u32_f32(vld1q_f32(src_f32.add(i)));
+            let b1 = vreinterpretq_u32_f32(vld1q_f32(src_f32.add(i + 4)));
+            let nan0 = vcgtq_u32(vandq_u32(b0, abs_mask), inf_bits);
+            let nan1 = vcgtq_u32(vandq_u32(b1, abs_mask), inf_bits);
+            let r0 = vaddq_u32(
+                b0,
+                vaddq_u32(bias_base, vandq_u32(vshrq_n_u32::<16>(b0), one_u32)),
+            );
+            let r1 = vaddq_u32(
+                b1,
+                vaddq_u32(bias_base, vandq_u32(vshrq_n_u32::<16>(b1), one_u32)),
+            );
+            let rounded16 = vcombine_u16(vshrn_n_u32::<16>(r0), vshrn_n_u32::<16>(r1));
+            let nan_mask16 = vcombine_u16(vmovn_u32(nan0), vmovn_u32(nan1));
+            let out16 = vbslq_u16(nan_mask16, qnan_u16, rounded16);
+            vst1q_u8(dst_bytes.add(i * 2), vreinterpretq_u8_u16(out16));
+        }
+        i += 8;
     }
-    for (pair, slot) in bf16_bytes.chunks_exact(2).zip(dst.iter_mut()) {
-        let &[b0, b1] = pair.first_chunk::<2>().unwrap_or(&[0_u8; 2]);
-        *slot = f32::from_bits(u32::from(u16::from_le_bytes([b0, b1])) << 16);
+    vec_elems
+}
+
+/// `x86_64` `AVX-512_BF16` 32-lane hardware RNE `F32 -> BF16` quantizer (`_mm512_cvtne2ps_pbh`).
+///
+/// # Arguments
+///
+/// * `src_f32` - Source `f32` pointer (`>= elem_count` floats).
+/// * `dst_bytes` - Destination `BF16` byte pointer (`>= elem_count * 2` bytes).
+/// * `elem_count` - Number of elements to convert.
+///
+/// # Safety
+///
+/// Caller must verify `avx512f`, `avx512bw`, `avx512vl`, and `avx512bf16` at runtime and ensure
+/// `src_f32` has `>= elem_count` floats and `dst_bytes` has `>= elem_count * 2` writable bytes.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512bf16")]
+#[clippy::msrv = "1.89"]
+unsafe fn quantize_f32_to_bf16_avx512_chunks32(
+    src_f32: *const f32,
+    dst_bytes: *mut u8,
+    elem_count: usize,
+) -> usize {
+    use std::arch::x86_64::{__m512i, _mm512_cvtne2ps_pbh, _mm512_loadu_ps, _mm512_storeu_si512};
+    let vec_elems = elem_count & !31_usize;
+    let mut i = 0_usize;
+    while i < vec_elems {
+        // SAFETY: `i + 32 <= elem_count` and `avx512bf16` was verified by caller.
+        unsafe {
+            let lo = _mm512_loadu_ps(src_f32.add(i));
+            let hi = _mm512_loadu_ps(src_f32.add(i + 16));
+            let packed_bh = _mm512_cvtne2ps_pbh(hi, lo);
+            let packed_i: __m512i = core::mem::transmute(packed_bh);
+            _mm512_storeu_si512(dst_bytes.add(i * 2).cast(), packed_i);
+        }
+        i += 32;
     }
-    Ok(())
+    vec_elems
+}
+
+/// `x86_64` `AVX2` 8-lane IEEE-754 RNE `F32 -> BF16` quantizer (`8` floats -> `16` bytes/step).
+///
+/// # Arguments
+///
+/// * `src_f32` - Source `f32` pointer (`>= elem_count` floats).
+/// * `dst_bytes` - Destination `BF16` byte pointer (`>= elem_count * 2` bytes).
+/// * `elem_count` - Number of elements to convert.
+///
+/// # Safety
+///
+/// Caller must verify `avx2` at runtime and ensure `src_f32` has `>= elem_count` readable floats
+/// and `dst_bytes` has `>= elem_count * 2` writable bytes.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+#[clippy::msrv = "1.89"]
+unsafe fn quantize_f32_to_bf16_avx2_chunks8(
+    src_f32: *const f32,
+    dst_bytes: *mut u8,
+    elem_count: usize,
+) -> usize {
+    use std::arch::x86_64::{
+        _mm_storeu_si128, _mm256_add_epi32, _mm256_and_si256, _mm256_blendv_epi8,
+        _mm256_castsi256_si128, _mm256_cmpgt_epi32, _mm256_loadu_si256, _mm256_permute4x64_epi64,
+        _mm256_set1_epi32, _mm256_shuffle_epi8, _mm256_srli_epi32,
+    };
+    let abs_mask = _mm256_set1_epi32(0x7FFF_FFFF_u32.cast_signed());
+    let inf_bits = _mm256_set1_epi32(0x7F80_0000_u32.cast_signed());
+    let bias_base = _mm256_set1_epi32(0x0000_7FFF);
+    let one_i32 = _mm256_set1_epi32(1);
+    let qnan_hi = _mm256_set1_epi32(0x7FC0_0000_u32.cast_signed());
+    let shuf_mask = unsafe {
+        // SAFETY: Constant 32-byte shuffle mask in static array.
+        _mm256_loadu_si256(
+            [
+                2_u8, 3, 6, 7, 10, 11, 14, 15, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 2,
+                3, 6, 7, 10, 11, 14, 15, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80,
+            ]
+            .as_ptr()
+            .cast(),
+        )
+    };
+    let vec_elems = elem_count & !7_usize;
+    let mut i = 0_usize;
+    while i < vec_elems {
+        // SAFETY: `i + 8 <= elem_count`; `avx2` was verified by caller.
+        unsafe {
+            let bits = _mm256_loadu_si256(src_f32.add(i).cast());
+            let is_nan = _mm256_cmpgt_epi32(_mm256_and_si256(bits, abs_mask), inf_bits);
+            let lsb = _mm256_and_si256(_mm256_srli_epi32(bits, 16), one_i32);
+            let rounded = _mm256_add_epi32(bits, _mm256_add_epi32(bias_base, lsb));
+            let merged = _mm256_blendv_epi8(rounded, qnan_hi, is_nan);
+            let shuf = _mm256_shuffle_epi8(merged, shuf_mask);
+            let perm = _mm256_permute4x64_epi64(shuf, 0b00_00_10_00);
+            _mm_storeu_si128(dst_bytes.add(i * 2).cast(), _mm256_castsi256_si128(perm));
+        }
+        i += 8;
+    }
+    vec_elems
+}
+
+/// Quantizes `values` (`&[f32]`) into raw little-endian `BF16` bytes (`dst_bytes`, `2` B/element)
+/// using IEEE-754 round-to-nearest-even (`_mm512_cvtne2ps_pbh`, `AVX2`, `NEON`, or `ScalarPortable`).
+///
+/// # Arguments
+///
+/// * `values` - Input `f32` slice.
+/// * `dst_bytes` - Destination byte buffer (`len >= values.len() * 2`).
+/// * `isa` - Selected [`SimdIsaLevel`] (`SimdIsaLevel::ScalarPortable` forces scalar RNE).
+pub fn quantize_f32_slice_to_bf16_bytes_with_isa(
+    values: &[f32],
+    dst_bytes: &mut [u8],
+    isa: SimdIsaLevel,
+) {
+    let elem_count = values.len().min(dst_bytes.len() / 2);
+    #[allow(clippy::branches_sharing_code)]
+    let done = if isa == SimdIsaLevel::ScalarPortable {
+        0_usize
+    } else {
+        #[cfg(target_arch = "aarch64")]
+        {
+            // SAFETY: `elem_count <= values.len()` and `elem_count * 2 <= dst_bytes.len()`, `neon` mandatory on `aarch64`.
+            unsafe {
+                quantize_f32_to_bf16_neon_chunks8(
+                    values.as_ptr(),
+                    dst_bytes.as_mut_ptr(),
+                    elem_count,
+                )
+            }
+        }
+        #[cfg(target_arch = "x86_64")]
+        {
+            if matches!(
+                isa,
+                SimdIsaLevel::X86Avx512Bf16 | SimdIsaLevel::X86Avx512Fp16Fp8
+            ) && std::arch::is_x86_feature_detected!("avx512bf16")
+                && std::arch::is_x86_feature_detected!("avx512bw")
+                && std::arch::is_x86_feature_detected!("avx512vl")
+            {
+                // SAFETY: `avx512bf16` + `avx512bw` + `avx512vl` verified and slice bounds clamped above.
+                unsafe {
+                    quantize_f32_to_bf16_avx512_chunks32(
+                        values.as_ptr(),
+                        dst_bytes.as_mut_ptr(),
+                        elem_count,
+                    )
+                }
+            } else if std::arch::is_x86_feature_detected!("avx2") {
+                // SAFETY: `avx2` verified and slice bounds clamped above.
+                unsafe {
+                    quantize_f32_to_bf16_avx2_chunks8(
+                        values.as_ptr(),
+                        dst_bytes.as_mut_ptr(),
+                        elem_count,
+                    )
+                }
+            } else {
+                0_usize
+            }
+        }
+        #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
+        {
+            0_usize
+        }
+    };
+    for (&v, dst_pair) in values.get(done..elem_count).unwrap_or(&[]).iter().zip(
+        dst_bytes
+            .get_mut(done * 2..elem_count * 2)
+            .unwrap_or(&mut [])
+            .chunks_exact_mut(2),
+    ) {
+        let bf16_bits = if v.is_nan() {
+            0x7FC0_u16
+        } else {
+            let bits = v.to_bits();
+            let rne_bias = 0x7FFF_u32.wrapping_add((bits >> 16) & 1);
+            u16::try_from(bits.wrapping_add(rne_bias) >> 16).unwrap_or(0)
+        };
+        dst_pair.copy_from_slice(&bf16_bits.to_le_bytes());
+    }
+}
+
+/// Returns the static 256-entry `F8E4M3FN -> BF16` (`u16` raw bits) lookup table.
+#[must_use]
+pub fn f8e4m3fn_to_bf16_u16_lut() -> &'static [u16; 256] {
+    static LUT: OnceLock<[u16; 256]> = OnceLock::new();
+    LUT.get_or_init(|| {
+        let f32_lut = f8e4m3fn_to_f32_lut();
+        std::array::from_fn(|idx| {
+            let v = f32_lut.get(idx).copied().unwrap_or(0.0_f32);
+            if v.is_nan() {
+                0x7FC0_u16
+            } else {
+                #[allow(clippy::cast_possible_truncation)]
+                let hi = (v.to_bits() >> 16) as u16;
+                hi
+            }
+        })
+    })
+}
+
+/// Returns the static 256-entry `F8E5M2 -> BF16` (`u16` raw bits) lookup table.
+#[must_use]
+pub fn f8e5m2_to_bf16_u16_lut() -> &'static [u16; 256] {
+    static LUT: OnceLock<[u16; 256]> = OnceLock::new();
+    LUT.get_or_init(|| {
+        let f32_lut = f8e5m2_to_f32_lut();
+        std::array::from_fn(|idx| {
+            let v = f32_lut.get(idx).copied().unwrap_or(0.0_f32);
+            if v.is_nan() {
+                0x7FC0_u16
+            } else {
+                #[allow(clippy::cast_possible_truncation)]
+                let hi = (v.to_bits() >> 16) as u16;
+                hi
+            }
+        })
+    })
+}
+
+/// `x86_64` `AVX-512BW` 32-lane `FP8 -> BF16` (`u16`) register-LUT table-permute unpacker
+/// (`_mm512_permutex2var_epi16` across eight `__m512i` table registers, zero scalar memory loads).
+///
+/// # Arguments
+///
+/// * `src_fp8` - Source `FP8` byte pointer (`>= elem_count` bytes).
+/// * `dst_bf16` - Destination `BF16` `u16` pointer (`>= elem_count` `u16`s).
+/// * `elem_count` - Number of `FP8` elements to unpack.
+/// * `lut256` - 256-entry `FP8 -> BF16` `u16` table.
+///
+/// # Safety
+///
+/// Caller must verify `avx512f`, `avx512bw`, and `avx512vl` at runtime and ensure `src_fp8` has
+/// `>= elem_count` readable bytes and `dst_bf16` has `>= elem_count` writable `u16` elements.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f,avx512bw,avx512vl")]
+#[clippy::msrv = "1.89"]
+unsafe fn unpack_fp8_to_bf16_avx512bw_chunks32(
+    src_fp8: *const u8,
+    dst_bf16: *mut u16,
+    elem_count: usize,
+    lut256: &[u16; 256],
+) -> usize {
+    use std::arch::x86_64::{
+        _mm256_loadu_si256, _mm512_cmpge_epu16_mask, _mm512_cvtepu8_epi16, _mm512_loadu_si512,
+        _mm512_mask_blend_epi16, _mm512_permutex2var_epi16, _mm512_set1_epi16, _mm512_storeu_si512,
+    };
+    let lut_ptr = lut256.as_ptr();
+    // SAFETY: `lut256` has `256` `u16` elements (`8 * 32` `u16` = `512` bytes).
+    let (t0, t1, t2, t3, t4, t5, t6, t7) = unsafe {
+        (
+            _mm512_loadu_si512(lut_ptr.cast()),
+            _mm512_loadu_si512(lut_ptr.add(32).cast()),
+            _mm512_loadu_si512(lut_ptr.add(64).cast()),
+            _mm512_loadu_si512(lut_ptr.add(96).cast()),
+            _mm512_loadu_si512(lut_ptr.add(128).cast()),
+            _mm512_loadu_si512(lut_ptr.add(160).cast()),
+            _mm512_loadu_si512(lut_ptr.add(192).cast()),
+            _mm512_loadu_si512(lut_ptr.add(224).cast()),
+        )
+    };
+    let c64 = _mm512_set1_epi16(64);
+    let c128 = _mm512_set1_epi16(128);
+    let c192 = _mm512_set1_epi16(192);
+    let vec_elems = elem_count & !31_usize;
+    let mut i = 0_usize;
+    while i < vec_elems {
+        // SAFETY: `i + 32 <= elem_count`; `avx512bw` + `avx512vl` verified by caller.
+        unsafe {
+            let raw32 = _mm256_loadu_si256(src_fp8.add(i).cast());
+            let idx = _mm512_cvtepu8_epi16(raw32);
+            let q0 = _mm512_permutex2var_epi16(t0, idx, t1);
+            let q1 = _mm512_permutex2var_epi16(t2, idx, t3);
+            let q2 = _mm512_permutex2var_epi16(t4, idx, t5);
+            let q3 = _mm512_permutex2var_epi16(t6, idx, t7);
+            let m64 = _mm512_cmpge_epu16_mask(idx, c64);
+            let m192 = _mm512_cmpge_epu16_mask(idx, c192);
+            let m128 = _mm512_cmpge_epu16_mask(idx, c128);
+            let lo = _mm512_mask_blend_epi16(m64, q0, q1);
+            let hi = _mm512_mask_blend_epi16(m192, q2, q3);
+            let res = _mm512_mask_blend_epi16(m128, lo, hi);
+            _mm512_storeu_si512(dst_bf16.add(i).cast(), res);
+        }
+        i += 32;
+    }
+    vec_elems
+}
+
+/// Unpacks raw `FP8` (`F8E4M3FN` when `!is_e5m2`, `F8E5M2` when `is_e5m2`) bytes directly into
+/// `BF16` (`u16`) bits using `AVX-512BW` `_mm512_permutex2var_epi16` or L1 LUT fallback.
+///
+/// # Arguments
+///
+/// * `fp8_bytes` - Source `FP8` byte slice.
+/// * `is_e5m2` - `false` for `F8E4M3FN`, `true` for `F8E5M2`.
+/// * `dst_bf16` - Destination `BF16` `u16` slice (`len >= fp8_bytes.len()`).
+/// * `isa` - Selected [`SimdIsaLevel`] (`SimdIsaLevel::ScalarPortable` forces scalar LUT).
+pub fn unpack_fp8_to_bf16_u16_with_isa(
+    fp8_bytes: &[u8],
+    is_e5m2: bool,
+    dst_bf16: &mut [u16],
+    isa: SimdIsaLevel,
+) {
+    let elem_count = fp8_bytes.len().min(dst_bf16.len());
+    let lut = if is_e5m2 {
+        f8e5m2_to_bf16_u16_lut()
+    } else {
+        f8e4m3fn_to_bf16_u16_lut()
+    };
+    #[allow(clippy::branches_sharing_code)]
+    let done = if isa == SimdIsaLevel::ScalarPortable {
+        0_usize
+    } else {
+        #[cfg(target_arch = "x86_64")]
+        {
+            if matches!(
+                isa,
+                SimdIsaLevel::X86Avx512Bf16 | SimdIsaLevel::X86Avx512Fp16Fp8
+            ) && std::arch::is_x86_feature_detected!("avx512bw")
+                && std::arch::is_x86_feature_detected!("avx512vl")
+            {
+                // SAFETY: `avx512bw` + `avx512vl` verified and `elem_count` clamped above.
+                unsafe {
+                    unpack_fp8_to_bf16_avx512bw_chunks32(
+                        fp8_bytes.as_ptr(),
+                        dst_bf16.as_mut_ptr(),
+                        elem_count,
+                        lut,
+                    )
+                }
+            } else {
+                0_usize
+            }
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        {
+            0_usize
+        }
+    };
+    for (&b, slot) in fp8_bytes
+        .get(done..elem_count)
+        .unwrap_or(&[])
+        .iter()
+        .zip(dst_bf16.get_mut(done..elem_count).unwrap_or(&mut []))
+    {
+        *slot = lut.get(usize::from(b)).copied().unwrap_or(0);
+    }
 }
 
 /// Quantizes `F32` raw little-endian bytes (`4` bytes per element) into `BF16` raw little-endian bytes (`2` bytes per element) using IEEE round-to-nearest-even.
@@ -608,7 +1232,7 @@ pub fn stream_copy_bytes_chunk_with_isa(src: &[u8], dst: &mut [u8], isa: SimdIsa
             {
                 if isa != SimdIsaLevel::ScalarPortable
                     && n >= 262_144
-                    && ((d_sub.as_mut_ptr() as usize) & 31) == 0
+                    && (d_sub.as_mut_ptr() as usize).trailing_zeros() >= 5
                     && std::arch::is_x86_feature_detected!("avx2")
                 {
                     // SAFETY: Runtime `avx2` detection succeeded and `d_sub` is `32`-byte aligned.
@@ -1065,31 +1689,32 @@ unsafe fn microkernel_x86_avx2_fma_6x16(
     }
 }
 
-/// `x86_64` `AVX-512F` `6x32` (`12` `__m512` `zmm` accumulators, `384` FLOPs/step) hardware FMA micro-kernel.
+/// `x86_64` `AVX-512F` `12x32` (`24` `__m512` `zmm` accumulators, `768` FLOPs/step) hardware FMA micro-kernel.
 ///
 /// # Arguments
 ///
-/// * `pa` - Pointer to packed `6 x kc` left-hand `f32` micro-panel.
+/// * `pa` - Pointer to packed `12 x kc` left-hand `f32` micro-panel.
 /// * `pb` - Pointer to packed `kc x 32` right-hand `f32` micro-panel.
 /// * `kc` - Inner contraction panel depth.
-/// * `c_tile` - Mutable `6 x 32` (`192`-element) output accumulator tile.
+/// * `c_tile` - Mutable `12 x 32` (`384`-element) output accumulator tile.
 ///
 /// # Safety
 ///
-/// Caller must verify `avx512f` CPU feature support at runtime, `pa` must point to `>= kc * 6`
+/// Caller must verify `avx512f` CPU feature support at runtime, `pa` must point to `>= kc * 12`
 /// readable `f32` elements, and `pb` must point to `>= kc * 32` readable `f32` elements.
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx512f")]
-unsafe fn microkernel_x86_avx512_6x32(
+#[clippy::msrv = "1.89"]
+unsafe fn microkernel_x86_avx512_12x32(
     pa: *const f32,
     pb: *const f32,
     kc: usize,
-    c_tile: &mut [f32; 192],
+    c_tile: &mut [f32; 384],
 ) {
     use std::arch::x86_64::{_mm512_fmadd_ps, _mm512_loadu_ps, _mm512_set1_ps, _mm512_storeu_ps};
 
     let c_ptr = c_tile.as_mut_ptr();
-    // SAFETY: `c_tile` has `192 = 12 * 16` floats; `avx512f` feature precondition was verified by caller.
+    // SAFETY: `c_tile` has `384 = 24 * 16` floats; `avx512f` feature precondition was verified by caller.
     unsafe {
         let mut c00 = _mm512_loadu_ps(c_ptr);
         let mut c01 = _mm512_loadu_ps(c_ptr.add(16));
@@ -1103,9 +1728,21 @@ unsafe fn microkernel_x86_avx512_6x32(
         let mut c41 = _mm512_loadu_ps(c_ptr.add(144));
         let mut c50 = _mm512_loadu_ps(c_ptr.add(160));
         let mut c51 = _mm512_loadu_ps(c_ptr.add(176));
+        let mut c60 = _mm512_loadu_ps(c_ptr.add(192));
+        let mut c61 = _mm512_loadu_ps(c_ptr.add(208));
+        let mut c70 = _mm512_loadu_ps(c_ptr.add(224));
+        let mut c71 = _mm512_loadu_ps(c_ptr.add(240));
+        let mut c80 = _mm512_loadu_ps(c_ptr.add(256));
+        let mut c81 = _mm512_loadu_ps(c_ptr.add(272));
+        let mut c90 = _mm512_loadu_ps(c_ptr.add(288));
+        let mut c91 = _mm512_loadu_ps(c_ptr.add(304));
+        let mut ca0 = _mm512_loadu_ps(c_ptr.add(320));
+        let mut ca1 = _mm512_loadu_ps(c_ptr.add(336));
+        let mut cb0 = _mm512_loadu_ps(c_ptr.add(352));
+        let mut cb1 = _mm512_loadu_ps(c_ptr.add(368));
 
         for ki in 0..kc {
-            let a_ptr = pa.add(ki * 6);
+            let a_ptr = pa.add(ki * 12);
             let b_ptr = pb.add(ki * 32);
             let b0 = _mm512_loadu_ps(b_ptr);
             let b1 = _mm512_loadu_ps(b_ptr.add(16));
@@ -1113,26 +1750,39 @@ unsafe fn microkernel_x86_avx512_6x32(
             let a0 = _mm512_set1_ps(*a_ptr);
             c00 = _mm512_fmadd_ps(a0, b0, c00);
             c01 = _mm512_fmadd_ps(a0, b1, c01);
-
             let a1 = _mm512_set1_ps(*a_ptr.add(1));
             c10 = _mm512_fmadd_ps(a1, b0, c10);
             c11 = _mm512_fmadd_ps(a1, b1, c11);
-
             let a2 = _mm512_set1_ps(*a_ptr.add(2));
             c20 = _mm512_fmadd_ps(a2, b0, c20);
             c21 = _mm512_fmadd_ps(a2, b1, c21);
-
             let a3 = _mm512_set1_ps(*a_ptr.add(3));
             c30 = _mm512_fmadd_ps(a3, b0, c30);
             c31 = _mm512_fmadd_ps(a3, b1, c31);
-
             let a4 = _mm512_set1_ps(*a_ptr.add(4));
             c40 = _mm512_fmadd_ps(a4, b0, c40);
             c41 = _mm512_fmadd_ps(a4, b1, c41);
-
             let a5 = _mm512_set1_ps(*a_ptr.add(5));
             c50 = _mm512_fmadd_ps(a5, b0, c50);
             c51 = _mm512_fmadd_ps(a5, b1, c51);
+            let a6 = _mm512_set1_ps(*a_ptr.add(6));
+            c60 = _mm512_fmadd_ps(a6, b0, c60);
+            c61 = _mm512_fmadd_ps(a6, b1, c61);
+            let a7 = _mm512_set1_ps(*a_ptr.add(7));
+            c70 = _mm512_fmadd_ps(a7, b0, c70);
+            c71 = _mm512_fmadd_ps(a7, b1, c71);
+            let a8 = _mm512_set1_ps(*a_ptr.add(8));
+            c80 = _mm512_fmadd_ps(a8, b0, c80);
+            c81 = _mm512_fmadd_ps(a8, b1, c81);
+            let a9 = _mm512_set1_ps(*a_ptr.add(9));
+            c90 = _mm512_fmadd_ps(a9, b0, c90);
+            c91 = _mm512_fmadd_ps(a9, b1, c91);
+            let aa = _mm512_set1_ps(*a_ptr.add(10));
+            ca0 = _mm512_fmadd_ps(aa, b0, ca0);
+            ca1 = _mm512_fmadd_ps(aa, b1, ca1);
+            let ab = _mm512_set1_ps(*a_ptr.add(11));
+            cb0 = _mm512_fmadd_ps(ab, b0, cb0);
+            cb1 = _mm512_fmadd_ps(ab, b1, cb1);
         }
 
         _mm512_storeu_ps(c_ptr, c00);
@@ -1147,7 +1797,276 @@ unsafe fn microkernel_x86_avx512_6x32(
         _mm512_storeu_ps(c_ptr.add(144), c41);
         _mm512_storeu_ps(c_ptr.add(160), c50);
         _mm512_storeu_ps(c_ptr.add(176), c51);
+        _mm512_storeu_ps(c_ptr.add(192), c60);
+        _mm512_storeu_ps(c_ptr.add(208), c61);
+        _mm512_storeu_ps(c_ptr.add(224), c70);
+        _mm512_storeu_ps(c_ptr.add(240), c71);
+        _mm512_storeu_ps(c_ptr.add(256), c80);
+        _mm512_storeu_ps(c_ptr.add(272), c81);
+        _mm512_storeu_ps(c_ptr.add(288), c90);
+        _mm512_storeu_ps(c_ptr.add(304), c91);
+        _mm512_storeu_ps(c_ptr.add(320), ca0);
+        _mm512_storeu_ps(c_ptr.add(336), ca1);
+        _mm512_storeu_ps(c_ptr.add(352), cb0);
+        _mm512_storeu_ps(c_ptr.add(368), cb1);
     }
+}
+
+/// `x86_64` `AVX-512_BF16` (`_mm512_dpbf16_ps` / `vdpbf16ps`) `12x32` (`24` `__m512` `zmm`
+/// accumulators, `1,536` FLOPs per `k_pair` step) native `BF16` dot-product micro-kernel over
+/// `2`-byte/element interleaved `bf16x2` (`u32`) panels.
+///
+/// # Arguments
+///
+/// * `lhs_pairs` - Pointer to packed `12 x kc_pairs` left-hand `bf16x2` (`u32`) micro-panel.
+/// * `rhs_pairs` - Pointer to packed `kc_pairs x 32` right-hand `bf16x2` (`u32`) micro-panel.
+/// * `kc_pairs` - Number of `bf16x2` contraction pairs (`ceil(kc / 2)`).
+/// * `c_tile` - Mutable `12 x 32` (`384`-element) `f32` output accumulator tile.
+///
+/// # Safety
+///
+/// Caller must verify `avx512f`, `avx512bw`, `avx512vl`, and `avx512bf16` at runtime, `lhs_pairs`
+/// must point to `>= kc_pairs * 12` readable `u32` words, and `rhs_pairs` must point to
+/// `>= kc_pairs * 32` readable `u32` words.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512bf16")]
+#[clippy::msrv = "1.89"]
+#[allow(clippy::cast_possible_wrap)]
+unsafe fn microkernel_x86_avx512_bf16_12x32(
+    lhs_pairs: *const u32,
+    rhs_pairs: *const u32,
+    kc_pairs: usize,
+    c_tile: &mut [f32; 384],
+) {
+    use std::arch::x86_64::{
+        __m512bh, _mm512_dpbf16_ps, _mm512_loadu_ps, _mm512_loadu_si512, _mm512_set1_epi32,
+        _mm512_storeu_ps,
+    };
+
+    let c_ptr = c_tile.as_mut_ptr();
+    // SAFETY: `c_tile` has `384 = 24 * 16` floats; `avx512bf16` feature precondition was verified by caller.
+    unsafe {
+        let mut c00 = _mm512_loadu_ps(c_ptr);
+        let mut c01 = _mm512_loadu_ps(c_ptr.add(16));
+        let mut c10 = _mm512_loadu_ps(c_ptr.add(32));
+        let mut c11 = _mm512_loadu_ps(c_ptr.add(48));
+        let mut c20 = _mm512_loadu_ps(c_ptr.add(64));
+        let mut c21 = _mm512_loadu_ps(c_ptr.add(80));
+        let mut c30 = _mm512_loadu_ps(c_ptr.add(96));
+        let mut c31 = _mm512_loadu_ps(c_ptr.add(112));
+        let mut c40 = _mm512_loadu_ps(c_ptr.add(128));
+        let mut c41 = _mm512_loadu_ps(c_ptr.add(144));
+        let mut c50 = _mm512_loadu_ps(c_ptr.add(160));
+        let mut c51 = _mm512_loadu_ps(c_ptr.add(176));
+        let mut c60 = _mm512_loadu_ps(c_ptr.add(192));
+        let mut c61 = _mm512_loadu_ps(c_ptr.add(208));
+        let mut c70 = _mm512_loadu_ps(c_ptr.add(224));
+        let mut c71 = _mm512_loadu_ps(c_ptr.add(240));
+        let mut c80 = _mm512_loadu_ps(c_ptr.add(256));
+        let mut c81 = _mm512_loadu_ps(c_ptr.add(272));
+        let mut c90 = _mm512_loadu_ps(c_ptr.add(288));
+        let mut c91 = _mm512_loadu_ps(c_ptr.add(304));
+        let mut ca0 = _mm512_loadu_ps(c_ptr.add(320));
+        let mut ca1 = _mm512_loadu_ps(c_ptr.add(336));
+        let mut cb0 = _mm512_loadu_ps(c_ptr.add(352));
+        let mut cb1 = _mm512_loadu_ps(c_ptr.add(368));
+
+        for kp in 0..kc_pairs {
+            let a_ptr = lhs_pairs.add(kp * 12);
+            let b_ptr = rhs_pairs.add(kp * 32);
+            let b0: __m512bh = core::mem::transmute(_mm512_loadu_si512(b_ptr.cast()));
+            let b1: __m512bh = core::mem::transmute(_mm512_loadu_si512(b_ptr.add(16).cast()));
+
+            let a0: __m512bh = core::mem::transmute(_mm512_set1_epi32(*a_ptr as i32));
+            c00 = _mm512_dpbf16_ps(c00, a0, b0);
+            c01 = _mm512_dpbf16_ps(c01, a0, b1);
+            let a1: __m512bh = core::mem::transmute(_mm512_set1_epi32(*a_ptr.add(1) as i32));
+            c10 = _mm512_dpbf16_ps(c10, a1, b0);
+            c11 = _mm512_dpbf16_ps(c11, a1, b1);
+            let a2: __m512bh = core::mem::transmute(_mm512_set1_epi32(*a_ptr.add(2) as i32));
+            c20 = _mm512_dpbf16_ps(c20, a2, b0);
+            c21 = _mm512_dpbf16_ps(c21, a2, b1);
+            let a3: __m512bh = core::mem::transmute(_mm512_set1_epi32(*a_ptr.add(3) as i32));
+            c30 = _mm512_dpbf16_ps(c30, a3, b0);
+            c31 = _mm512_dpbf16_ps(c31, a3, b1);
+            let a4: __m512bh = core::mem::transmute(_mm512_set1_epi32(*a_ptr.add(4) as i32));
+            c40 = _mm512_dpbf16_ps(c40, a4, b0);
+            c41 = _mm512_dpbf16_ps(c41, a4, b1);
+            let a5: __m512bh = core::mem::transmute(_mm512_set1_epi32(*a_ptr.add(5) as i32));
+            c50 = _mm512_dpbf16_ps(c50, a5, b0);
+            c51 = _mm512_dpbf16_ps(c51, a5, b1);
+            let a6: __m512bh = core::mem::transmute(_mm512_set1_epi32(*a_ptr.add(6) as i32));
+            c60 = _mm512_dpbf16_ps(c60, a6, b0);
+            c61 = _mm512_dpbf16_ps(c61, a6, b1);
+            let a7: __m512bh = core::mem::transmute(_mm512_set1_epi32(*a_ptr.add(7) as i32));
+            c70 = _mm512_dpbf16_ps(c70, a7, b0);
+            c71 = _mm512_dpbf16_ps(c71, a7, b1);
+            let a8: __m512bh = core::mem::transmute(_mm512_set1_epi32(*a_ptr.add(8) as i32));
+            c80 = _mm512_dpbf16_ps(c80, a8, b0);
+            c81 = _mm512_dpbf16_ps(c81, a8, b1);
+            let a9: __m512bh = core::mem::transmute(_mm512_set1_epi32(*a_ptr.add(9) as i32));
+            c90 = _mm512_dpbf16_ps(c90, a9, b0);
+            c91 = _mm512_dpbf16_ps(c91, a9, b1);
+            let aa: __m512bh = core::mem::transmute(_mm512_set1_epi32(*a_ptr.add(10) as i32));
+            ca0 = _mm512_dpbf16_ps(ca0, aa, b0);
+            ca1 = _mm512_dpbf16_ps(ca1, aa, b1);
+            let ab: __m512bh = core::mem::transmute(_mm512_set1_epi32(*a_ptr.add(11) as i32));
+            cb0 = _mm512_dpbf16_ps(cb0, ab, b0);
+            cb1 = _mm512_dpbf16_ps(cb1, ab, b1);
+        }
+
+        _mm512_storeu_ps(c_ptr, c00);
+        _mm512_storeu_ps(c_ptr.add(16), c01);
+        _mm512_storeu_ps(c_ptr.add(32), c10);
+        _mm512_storeu_ps(c_ptr.add(48), c11);
+        _mm512_storeu_ps(c_ptr.add(64), c20);
+        _mm512_storeu_ps(c_ptr.add(80), c21);
+        _mm512_storeu_ps(c_ptr.add(96), c30);
+        _mm512_storeu_ps(c_ptr.add(112), c31);
+        _mm512_storeu_ps(c_ptr.add(128), c40);
+        _mm512_storeu_ps(c_ptr.add(144), c41);
+        _mm512_storeu_ps(c_ptr.add(160), c50);
+        _mm512_storeu_ps(c_ptr.add(176), c51);
+        _mm512_storeu_ps(c_ptr.add(192), c60);
+        _mm512_storeu_ps(c_ptr.add(208), c61);
+        _mm512_storeu_ps(c_ptr.add(224), c70);
+        _mm512_storeu_ps(c_ptr.add(240), c71);
+        _mm512_storeu_ps(c_ptr.add(256), c80);
+        _mm512_storeu_ps(c_ptr.add(272), c81);
+        _mm512_storeu_ps(c_ptr.add(288), c90);
+        _mm512_storeu_ps(c_ptr.add(304), c91);
+        _mm512_storeu_ps(c_ptr.add(320), ca0);
+        _mm512_storeu_ps(c_ptr.add(336), ca1);
+        _mm512_storeu_ps(c_ptr.add(352), cb0);
+        _mm512_storeu_ps(c_ptr.add(368), cb1);
+    }
+}
+
+/// Portable safe `12x32` interleaved `bf16x2` (`u32`) dot-product micro-kernel
+/// (`SimdIsaLevel::ScalarPortable` reference twin for `microkernel_x86_avx512_bf16_12x32`).
+///
+/// # Arguments
+///
+/// * `lhs_pairs` - Packed `12 x kc_pairs` left-hand `bf16x2` (`u32`) micro-panel slice.
+/// * `rhs_pairs` - Packed `kc_pairs x 32` right-hand `bf16x2` (`u32`) micro-panel slice.
+/// * `kc_pairs` - Number of `bf16x2` contraction pairs (`ceil(kc / 2)`).
+/// * `c_tile` - Mutable `12 x 32` (`384`-element) `f32` output accumulator tile.
+#[inline]
+pub fn microkernel_bf16_pair_portable_12x32(
+    lhs_pairs: &[u32],
+    rhs_pairs: &[u32],
+    kc_pairs: usize,
+    c_tile: &mut [f32; 384],
+) {
+    for (a_step, b_step) in lhs_pairs
+        .chunks_exact(12)
+        .zip(rhs_pairs.chunks_exact(32))
+        .take(kc_pairs)
+    {
+        for (&a_pair, c_row) in a_step.iter().zip(c_tile.chunks_exact_mut(32)) {
+            let a0 = f32::from_bits(a_pair << 16);
+            let a1 = f32::from_bits(a_pair & 0xFFFF_0000);
+            for (c_slot, &b_pair) in c_row.iter_mut().zip(b_step.iter()) {
+                let b0 = f32::from_bits(b_pair << 16);
+                let b1 = f32::from_bits(b_pair & 0xFFFF_0000);
+                *c_slot += a0.mul_add(b0, a1 * b1);
+            }
+        }
+    }
+}
+
+/// Validates packed `12x32` `bf16x2` (`u32`) micro-panel bounds and `384`-element accumulator slice.
+///
+/// # Arguments
+///
+/// * `lhs_pairs` - Packed `12 x kc_pairs` left-hand `bf16x2` (`u32`) micro-panel slice.
+/// * `rhs_pairs` - Packed `kc_pairs x 32` right-hand `bf16x2` (`u32`) micro-panel slice.
+/// * `kc_pairs` - Number of `bf16x2` contraction pairs (`ceil(kc / 2)`).
+/// * `c_buf` - Output accumulator buffer requiring `>= 384` `f32` elements.
+///
+/// # Errors
+///
+/// Returns [`LibTpuError::SimdKernelShapeMismatch`] if any slice is shorter than required.
+pub const fn validate_bf16_pair_microkernel_bounds(
+    lhs_pairs: &[u32],
+    rhs_pairs: &[u32],
+    kc_pairs: usize,
+    c_buf: &[f32],
+) -> LibTpuResult<()> {
+    let req_lhs = kc_pairs.saturating_mul(12);
+    if lhs_pairs.len() < req_lhs {
+        return Err(LibTpuError::SimdKernelShapeMismatch {
+            kernel_name: "lhs_bf16x2_micro_panel",
+            expected_bytes: req_lhs.saturating_mul(4),
+            actual_bytes: lhs_pairs.len().saturating_mul(4),
+        });
+    }
+    let req_rhs = kc_pairs.saturating_mul(32);
+    if rhs_pairs.len() < req_rhs {
+        return Err(LibTpuError::SimdKernelShapeMismatch {
+            kernel_name: "rhs_bf16x2_micro_panel",
+            expected_bytes: req_rhs.saturating_mul(4),
+            actual_bytes: rhs_pairs.len().saturating_mul(4),
+        });
+    }
+    if c_buf.len() < 384 {
+        return Err(LibTpuError::SimdKernelShapeMismatch {
+            kernel_name: "c_bf16x2_micro_tile",
+            expected_bytes: 384 * 4,
+            actual_bytes: c_buf.len().saturating_mul(4),
+        });
+    }
+    Ok(())
+}
+
+/// Dispatches the checked `12x32` interleaved `bf16x2` (`u32`) dot-product micro-kernel
+/// (`_mm512_dpbf16_ps` on `AVX-512_BF16` hosts, [`microkernel_bf16_pair_portable_12x32`] otherwise).
+///
+/// # Arguments
+///
+/// * `isa` - Selected [`SimdIsaLevel`] micro-kernel variant (`SimdIsaLevel::ScalarPortable` forces portable twin).
+/// * `lhs_pairs` - Packed `12 x kc_pairs` left-hand `bf16x2` (`u32`) micro-panel slice.
+/// * `rhs_pairs` - Packed `kc_pairs x 32` right-hand `bf16x2` (`u32`) micro-panel slice.
+/// * `kc_pairs` - Number of `bf16x2` contraction pairs (`ceil(kc / 2)`).
+/// * `c_buf` - Mutable `384`-element `f32` stack accumulator buffer.
+///
+/// # Errors
+///
+/// Returns [`LibTpuError::SimdKernelShapeMismatch`] if `lhs_pairs` or `rhs_pairs` is shorter than required.
+#[inline]
+pub fn dispatch_packed_bf16_pair_microkernel_checked(
+    isa: SimdIsaLevel,
+    lhs_pairs: &[u32],
+    rhs_pairs: &[u32],
+    kc_pairs: usize,
+    c_buf: &mut [f32; 384],
+) -> LibTpuResult<()> {
+    validate_bf16_pair_microkernel_bounds(lhs_pairs, rhs_pairs, kc_pairs, c_buf)?;
+    #[cfg(target_arch = "x86_64")]
+    {
+        if matches!(
+            isa,
+            SimdIsaLevel::X86Avx512Bf16 | SimdIsaLevel::X86Avx512Fp16Fp8
+        ) && std::arch::is_x86_feature_detected!("avx512f")
+            && std::arch::is_x86_feature_detected!("avx512bw")
+            && std::arch::is_x86_feature_detected!("avx512vl")
+            && std::arch::is_x86_feature_detected!("avx512bf16")
+        {
+            // SAFETY: `avx512bf16` + `avx512f/bw/vl` detected and panel bounds verified above.
+            unsafe {
+                microkernel_x86_avx512_bf16_12x32(
+                    lhs_pairs.as_ptr(),
+                    rhs_pairs.as_ptr(),
+                    kc_pairs,
+                    c_buf,
+                );
+            }
+            return Ok(());
+        }
+    }
+    let _ = isa;
+    microkernel_bf16_pair_portable_12x32(lhs_pairs, rhs_pairs, kc_pairs, c_buf);
+    Ok(())
 }
 
 /// Dispatches the checked `MR x NR` micro-kernel for `isa` over packed panels `lhs_panel` and
@@ -1159,7 +2078,7 @@ unsafe fn microkernel_x86_avx512_6x32(
 /// * `lhs_panel` - Packed `mr x kc` left-hand micro-panel slice.
 /// * `rhs_panel` - Packed `kc x nr` right-hand micro-panel slice.
 /// * `kc` - Inner contraction panel depth.
-/// * `c_buf` - Mutable `192`-element stack accumulator buffer.
+/// * `c_buf` - Mutable `384`-element stack accumulator buffer.
 ///
 /// # Errors
 ///
@@ -1170,7 +2089,7 @@ pub fn dispatch_packed_microkernel_checked(
     lhs_panel: &[f32],
     rhs_panel: &[f32],
     kc: usize,
-    c_buf: &mut [f32; 192],
+    c_buf: &mut [f32; 384],
 ) -> LibTpuResult<()> {
     let _ = validate_microkernel_panel_bounds(isa, lhs_panel, rhs_panel, kc, c_buf)?;
     match isa {
@@ -1223,9 +2142,9 @@ pub fn dispatch_packed_microkernel_checked(
             {
                 if std::arch::is_x86_feature_detected!("avx512f") {
                     // SAFETY: `avx512f` detected and `validate_microkernel_panel_bounds`
-                    // verified `lhs_panel.len() >= kc * 6` and `rhs_panel.len() >= kc * 32`.
+                    // verified `lhs_panel.len() >= kc * 12` and `rhs_panel.len() >= kc * 32`.
                     unsafe {
-                        microkernel_x86_avx512_6x32(
+                        microkernel_x86_avx512_12x32(
                             lhs_panel.as_ptr(),
                             rhs_panel.as_ptr(),
                             kc,
@@ -1235,7 +2154,7 @@ pub fn dispatch_packed_microkernel_checked(
                     return Ok(());
                 }
             }
-            microkernel_generic_portable(lhs_panel, rhs_panel, kc, 6, 32, c_buf);
+            microkernel_generic_portable(lhs_panel, rhs_panel, kc, 12, 32, c_buf);
         }
     }
     Ok(())
@@ -1491,63 +2410,48 @@ unsafe fn threefry2x32_planar_avx2_blocks32(
     #[cfg(target_arch = "x86")]
     use std::arch::x86::{
         __m256i, _mm256_add_epi32, _mm256_loadu_si256, _mm256_or_si256, _mm256_set1_epi32,
-        _mm256_slli_epi32, _mm256_srli_epi32, _mm256_storeu_si256, _mm256_xor_si256,
+        _mm256_slli_epi32, _mm256_srli_epi32, _mm256_xor_si256,
     };
     #[cfg(target_arch = "x86_64")]
     use std::arch::x86_64::{
         __m256i, _mm256_add_epi32, _mm256_loadu_si256, _mm256_or_si256, _mm256_set1_epi32,
-        _mm256_slli_epi32, _mm256_srli_epi32, _mm256_storeu_si256, _mm256_xor_si256,
+        _mm256_slli_epi32, _mm256_srli_epi32, _mm256_xor_si256,
     };
+
+    macro_rules! avx2_pair {
+        ($a:ident, $b:ident, $rot:expr, $rsh:expr) => {
+            $a = _mm256_add_epi32($a, $b);
+            let rl = _mm256_slli_epi32::<$rot>($b);
+            let rr = _mm256_srli_epi32::<$rsh>($b);
+            $b = _mm256_xor_si256(_mm256_or_si256(rl, rr), $a);
+        };
+    }
 
     macro_rules! avx2_round4 {
         ($a0:ident, $b0:ident, $a1:ident, $b1:ident, $a2:ident, $b2:ident, $a3:ident, $b3:ident, $rot:expr, $rsh:expr) => {
-            $a0 = _mm256_add_epi32($a0, $b0);
-            $a1 = _mm256_add_epi32($a1, $b1);
-            $a2 = _mm256_add_epi32($a2, $b2);
-            $a3 = _mm256_add_epi32($a3, $b3);
-            $b0 = _mm256_xor_si256(
-                _mm256_or_si256(
-                    _mm256_slli_epi32::<$rot>($b0),
-                    _mm256_srli_epi32::<$rsh>($b0),
-                ),
-                $a0,
-            );
-            $b1 = _mm256_xor_si256(
-                _mm256_or_si256(
-                    _mm256_slli_epi32::<$rot>($b1),
-                    _mm256_srli_epi32::<$rsh>($b1),
-                ),
-                $a1,
-            );
-            $b2 = _mm256_xor_si256(
-                _mm256_or_si256(
-                    _mm256_slli_epi32::<$rot>($b2),
-                    _mm256_srli_epi32::<$rsh>($b2),
-                ),
-                $a2,
-            );
-            $b3 = _mm256_xor_si256(
-                _mm256_or_si256(
-                    _mm256_slli_epi32::<$rot>($b3),
-                    _mm256_srli_epi32::<$rsh>($b3),
-                ),
-                $a3,
-            );
+            avx2_pair!($a0, $b0, $rot, $rsh);
+            avx2_pair!($a1, $b1, $rot, $rsh);
+            avx2_pair!($a2, $b2, $rot, $rsh);
+            avx2_pair!($a3, $b3, $rot, $rsh);
         };
     }
 
     macro_rules! avx2_inject4 {
         ($a0:ident, $b0:ident, $a1:ident, $b1:ident, $a2:ident, $b2:ident, $a3:ident, $b3:ident, $ka:expr, $kb:expr) => {
-            let va: __m256i = _mm256_set1_epi32($ka as i32);
-            let vb: __m256i = _mm256_set1_epi32($kb as i32);
-            $a0 = _mm256_add_epi32($a0, va);
-            $a1 = _mm256_add_epi32($a1, va);
-            $a2 = _mm256_add_epi32($a2, va);
-            $a3 = _mm256_add_epi32($a3, va);
-            $b0 = _mm256_add_epi32($b0, vb);
-            $b1 = _mm256_add_epi32($b1, vb);
-            $b2 = _mm256_add_epi32($b2, vb);
-            $b3 = _mm256_add_epi32($b3, vb);
+            let (va, vb): (__m256i, __m256i) =
+                (_mm256_set1_epi32($ka as i32), _mm256_set1_epi32($kb as i32));
+            ($a0, $a1, $a2, $a3) = (
+                _mm256_add_epi32($a0, va),
+                _mm256_add_epi32($a1, va),
+                _mm256_add_epi32($a2, va),
+                _mm256_add_epi32($a3, va),
+            );
+            ($b0, $b1, $b2, $b3) = (
+                _mm256_add_epi32($b0, vb),
+                _mm256_add_epi32($b1, vb),
+                _mm256_add_epi32($b2, vb),
+                _mm256_add_epi32($b3, vb),
+            );
         };
     }
 
@@ -1611,47 +2515,91 @@ unsafe fn threefry2x32_planar_avx2_blocks32(
         avx2_round4!(a0, b0, a1, b1, a2, b2, a3, b3, 6, 26);
         avx2_inject4!(a0, b0, a1, b1, a2, b2, a3, b3, ks2, ks0.wrapping_add(5));
 
-        if half_lanes + base + 32 <= output_elems {
-            // SAFETY: Destination lower & upper 32-word ranges are within `output_elems`.
-            unsafe {
-                _mm256_storeu_si256(out_ptr.add(base).cast(), a0);
-                _mm256_storeu_si256(out_ptr.add(base + 8).cast(), a1);
-                _mm256_storeu_si256(out_ptr.add(base + 16).cast(), a2);
-                _mm256_storeu_si256(out_ptr.add(base + 24).cast(), a3);
-                let hi_ptr = out_ptr.add(half_lanes + base);
-                _mm256_storeu_si256(hi_ptr.cast(), b0);
-                _mm256_storeu_si256(hi_ptr.add(8).cast(), b1);
-                _mm256_storeu_si256(hi_ptr.add(16).cast(), b2);
-                _mm256_storeu_si256(hi_ptr.add(24).cast(), b3);
-            }
-        } else {
-            let mut y0_arr = [0_u32; 32];
-            let mut y1_arr = [0_u32; 32];
-            // SAFETY: Stack arrays have length 32 (`4 x __m256i`).
-            unsafe {
-                _mm256_storeu_si256(y0_arr.as_mut_ptr().cast(), a0);
-                _mm256_storeu_si256(y0_arr.as_mut_ptr().add(8).cast(), a1);
-                _mm256_storeu_si256(y0_arr.as_mut_ptr().add(16).cast(), a2);
-                _mm256_storeu_si256(y0_arr.as_mut_ptr().add(24).cast(), a3);
-                _mm256_storeu_si256(y1_arr.as_mut_ptr().cast(), b0);
-                _mm256_storeu_si256(y1_arr.as_mut_ptr().add(8).cast(), b1);
-                _mm256_storeu_si256(y1_arr.as_mut_ptr().add(16).cast(), b2);
-                _mm256_storeu_si256(y1_arr.as_mut_ptr().add(24).cast(), b3);
-            }
-            for (lane, (&v0, &v1)) in y0_arr.iter().zip(y1_arr.iter()).enumerate() {
-                let d0 = base + lane;
-                if d0 < output_elems {
-                    // SAFETY: `d0 < output_elems`.
-                    unsafe {
-                        *out_ptr.add(d0) = v0;
-                    }
+        // SAFETY: `avx2` verified by caller and `out_ptr` is valid for `output_elems` writes.
+        unsafe {
+            store_threefry_avx2_block32(
+                [a0, a1, a2, a3],
+                [b0, b1, b2, b3],
+                base,
+                half_lanes,
+                output_elems,
+                out_ptr,
+            );
+        }
+    }
+}
+
+/// Stores one `32`-counter (`4 x __m256i`) planar Threefry `AVX2` block into `out_ptr`.
+///
+/// # Arguments
+///
+/// * `lo_vecs` - Lower 32 output words (`a0..a3`).
+/// * `hi_vecs` - Upper 32 output words (`b0..b3`).
+/// * `base` - Starting counter offset.
+/// * `half_lanes` - Upper-plane stride (`M`).
+/// * `output_elems` - Clamped output buffer element length.
+/// * `out_ptr` - Base output pointer (`len >= output_elems`).
+///
+/// # Safety
+///
+/// Caller must verify `avx2` support and ensure `out_ptr` is valid for `output_elems` `u32` writes.
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+#[target_feature(enable = "avx2")]
+unsafe fn store_threefry_avx2_block32(
+    lo_vecs: [std::arch::x86_64::__m256i; 4],
+    hi_vecs: [std::arch::x86_64::__m256i; 4],
+    base: usize,
+    half_lanes: usize,
+    output_elems: usize,
+    out_ptr: *mut u32,
+) {
+    #[cfg(target_arch = "x86")]
+    use std::arch::x86::_mm256_storeu_si256;
+    #[cfg(target_arch = "x86_64")]
+    use std::arch::x86_64::_mm256_storeu_si256;
+
+    let [a0, a1, a2, a3] = lo_vecs;
+    let [b0, b1, b2, b3] = hi_vecs;
+    if half_lanes + base + 32 <= output_elems {
+        // SAFETY: Destination lower & upper 32-word ranges are within `output_elems`.
+        unsafe {
+            _mm256_storeu_si256(out_ptr.add(base).cast(), a0);
+            _mm256_storeu_si256(out_ptr.add(base + 8).cast(), a1);
+            _mm256_storeu_si256(out_ptr.add(base + 16).cast(), a2);
+            _mm256_storeu_si256(out_ptr.add(base + 24).cast(), a3);
+            let hi_ptr = out_ptr.add(half_lanes + base);
+            _mm256_storeu_si256(hi_ptr.cast(), b0);
+            _mm256_storeu_si256(hi_ptr.add(8).cast(), b1);
+            _mm256_storeu_si256(hi_ptr.add(16).cast(), b2);
+            _mm256_storeu_si256(hi_ptr.add(24).cast(), b3);
+        }
+    } else {
+        let mut y0_arr = [0_u32; 32];
+        let mut y1_arr = [0_u32; 32];
+        // SAFETY: Stack arrays have length 32 (`4 x __m256i`).
+        unsafe {
+            _mm256_storeu_si256(y0_arr.as_mut_ptr().cast(), a0);
+            _mm256_storeu_si256(y0_arr.as_mut_ptr().add(8).cast(), a1);
+            _mm256_storeu_si256(y0_arr.as_mut_ptr().add(16).cast(), a2);
+            _mm256_storeu_si256(y0_arr.as_mut_ptr().add(24).cast(), a3);
+            _mm256_storeu_si256(y1_arr.as_mut_ptr().cast(), b0);
+            _mm256_storeu_si256(y1_arr.as_mut_ptr().add(8).cast(), b1);
+            _mm256_storeu_si256(y1_arr.as_mut_ptr().add(16).cast(), b2);
+            _mm256_storeu_si256(y1_arr.as_mut_ptr().add(24).cast(), b3);
+        }
+        for (lane, (&v0, &v1)) in y0_arr.iter().zip(y1_arr.iter()).enumerate() {
+            let d0 = base + lane;
+            if d0 < output_elems {
+                // SAFETY: `d0 < output_elems`.
+                unsafe {
+                    *out_ptr.add(d0) = v0;
                 }
-                let d1 = half_lanes + d0;
-                if d1 < output_elems {
-                    // SAFETY: `d1 < output_elems`.
-                    unsafe {
-                        *out_ptr.add(d1) = v1;
-                    }
+            }
+            let d1 = half_lanes + d0;
+            if d1 < output_elems {
+                // SAFETY: `d1 < output_elems`.
+                unsafe {
+                    *out_ptr.add(d1) = v1;
                 }
             }
         }
@@ -1675,6 +2623,7 @@ unsafe fn threefry2x32_planar_avx2_blocks32(
 /// Caller must verify `avx512f` at runtime and ensure `out_ptr` is valid for `output_elems` `u32` writes.
 #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
 #[target_feature(enable = "avx512f")]
+#[clippy::msrv = "1.89"]
 #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
 unsafe fn threefry2x32_planar_avx512_blocks64(
     key: [u32; 2],
@@ -1687,12 +2636,12 @@ unsafe fn threefry2x32_planar_avx512_blocks64(
     #[cfg(target_arch = "x86")]
     use std::arch::x86::{
         __m512i, _mm512_add_epi32, _mm512_loadu_si512, _mm512_rolv_epi32, _mm512_set1_epi32,
-        _mm512_storeu_si512, _mm512_xor_si512,
+        _mm512_xor_si512,
     };
     #[cfg(target_arch = "x86_64")]
     use std::arch::x86_64::{
         __m512i, _mm512_add_epi32, _mm512_loadu_si512, _mm512_rolv_epi32, _mm512_set1_epi32,
-        _mm512_storeu_si512, _mm512_xor_si512,
+        _mm512_xor_si512,
     };
 
     macro_rules! avx512_round4 {
@@ -1784,47 +2733,92 @@ unsafe fn threefry2x32_planar_avx512_blocks64(
         avx512_round4!(a0, b0, a1, b1, a2, b2, a3, b3, 6);
         avx512_inject4!(a0, b0, a1, b1, a2, b2, a3, b3, ks2, ks0.wrapping_add(5));
 
-        if half_lanes + base + 64 <= output_elems {
-            // SAFETY: Destination lower & upper 64-word ranges are within `output_elems`.
-            unsafe {
-                _mm512_storeu_si512(out_ptr.add(base).cast(), a0);
-                _mm512_storeu_si512(out_ptr.add(base + 16).cast(), a1);
-                _mm512_storeu_si512(out_ptr.add(base + 32).cast(), a2);
-                _mm512_storeu_si512(out_ptr.add(base + 48).cast(), a3);
-                let hi_ptr = out_ptr.add(half_lanes + base);
-                _mm512_storeu_si512(hi_ptr.cast(), b0);
-                _mm512_storeu_si512(hi_ptr.add(16).cast(), b1);
-                _mm512_storeu_si512(hi_ptr.add(32).cast(), b2);
-                _mm512_storeu_si512(hi_ptr.add(48).cast(), b3);
-            }
-        } else {
-            let mut y0_arr = [0_u32; 64];
-            let mut y1_arr = [0_u32; 64];
-            // SAFETY: Stack arrays have length 64 (`4 x __m512i`).
-            unsafe {
-                _mm512_storeu_si512(y0_arr.as_mut_ptr().cast(), a0);
-                _mm512_storeu_si512(y0_arr.as_mut_ptr().add(16).cast(), a1);
-                _mm512_storeu_si512(y0_arr.as_mut_ptr().add(32).cast(), a2);
-                _mm512_storeu_si512(y0_arr.as_mut_ptr().add(48).cast(), a3);
-                _mm512_storeu_si512(y1_arr.as_mut_ptr().cast(), b0);
-                _mm512_storeu_si512(y1_arr.as_mut_ptr().add(16).cast(), b1);
-                _mm512_storeu_si512(y1_arr.as_mut_ptr().add(32).cast(), b2);
-                _mm512_storeu_si512(y1_arr.as_mut_ptr().add(48).cast(), b3);
-            }
-            for (lane, (&v0, &v1)) in y0_arr.iter().zip(y1_arr.iter()).enumerate() {
-                let d0 = base + lane;
-                if d0 < output_elems {
-                    // SAFETY: `d0 < output_elems`.
-                    unsafe {
-                        *out_ptr.add(d0) = v0;
-                    }
+        // SAFETY: `avx512f` verified by caller and `out_ptr` is valid for `output_elems` writes.
+        unsafe {
+            store_threefry_avx512_block64(
+                [a0, a1, a2, a3],
+                [b0, b1, b2, b3],
+                base,
+                half_lanes,
+                output_elems,
+                out_ptr,
+            );
+        }
+    }
+}
+
+/// Stores one `64`-counter (`4 x __m512i`) planar Threefry `AVX-512F` block into `out_ptr`.
+///
+/// # Arguments
+///
+/// * `lo_vecs` - Lower 64 output words (`a0..a3`).
+/// * `hi_vecs` - Upper 64 output words (`b0..b3`).
+/// * `base` - Starting counter offset.
+/// * `half_lanes` - Upper-plane stride (`M`).
+/// * `output_elems` - Clamped output buffer element length.
+/// * `out_ptr` - Base output pointer (`len >= output_elems`).
+///
+/// # Safety
+///
+/// Caller must verify `avx512f` support and ensure `out_ptr` is valid for `output_elems` `u32` writes.
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+#[target_feature(enable = "avx512f")]
+#[clippy::msrv = "1.89"]
+unsafe fn store_threefry_avx512_block64(
+    lo_vecs: [std::arch::x86_64::__m512i; 4],
+    hi_vecs: [std::arch::x86_64::__m512i; 4],
+    base: usize,
+    half_lanes: usize,
+    output_elems: usize,
+    out_ptr: *mut u32,
+) {
+    #[cfg(target_arch = "x86")]
+    use std::arch::x86::_mm512_storeu_si512;
+    #[cfg(target_arch = "x86_64")]
+    use std::arch::x86_64::_mm512_storeu_si512;
+
+    let [a0, a1, a2, a3] = lo_vecs;
+    let [b0, b1, b2, b3] = hi_vecs;
+    if half_lanes + base + 64 <= output_elems {
+        // SAFETY: Destination lower & upper 64-word ranges are within `output_elems`.
+        unsafe {
+            _mm512_storeu_si512(out_ptr.add(base).cast(), a0);
+            _mm512_storeu_si512(out_ptr.add(base + 16).cast(), a1);
+            _mm512_storeu_si512(out_ptr.add(base + 32).cast(), a2);
+            _mm512_storeu_si512(out_ptr.add(base + 48).cast(), a3);
+            let hi_ptr = out_ptr.add(half_lanes + base);
+            _mm512_storeu_si512(hi_ptr.cast(), b0);
+            _mm512_storeu_si512(hi_ptr.add(16).cast(), b1);
+            _mm512_storeu_si512(hi_ptr.add(32).cast(), b2);
+            _mm512_storeu_si512(hi_ptr.add(48).cast(), b3);
+        }
+    } else {
+        let mut y0_arr = [0_u32; 64];
+        let mut y1_arr = [0_u32; 64];
+        // SAFETY: Stack arrays have length 64 (`4 x __m512i`).
+        unsafe {
+            _mm512_storeu_si512(y0_arr.as_mut_ptr().cast(), a0);
+            _mm512_storeu_si512(y0_arr.as_mut_ptr().add(16).cast(), a1);
+            _mm512_storeu_si512(y0_arr.as_mut_ptr().add(32).cast(), a2);
+            _mm512_storeu_si512(y0_arr.as_mut_ptr().add(48).cast(), a3);
+            _mm512_storeu_si512(y1_arr.as_mut_ptr().cast(), b0);
+            _mm512_storeu_si512(y1_arr.as_mut_ptr().add(16).cast(), b1);
+            _mm512_storeu_si512(y1_arr.as_mut_ptr().add(32).cast(), b2);
+            _mm512_storeu_si512(y1_arr.as_mut_ptr().add(48).cast(), b3);
+        }
+        for (lane, (&v0, &v1)) in y0_arr.iter().zip(y1_arr.iter()).enumerate() {
+            let d0 = base + lane;
+            if d0 < output_elems {
+                // SAFETY: `d0 < output_elems`.
+                unsafe {
+                    *out_ptr.add(d0) = v0;
                 }
-                let d1 = half_lanes + d0;
-                if d1 < output_elems {
-                    // SAFETY: `d1 < output_elems`.
-                    unsafe {
-                        *out_ptr.add(d1) = v1;
-                    }
+            }
+            let d1 = half_lanes + d0;
+            if d1 < output_elems {
+                // SAFETY: `d1 < output_elems`.
+                unsafe {
+                    *out_ptr.add(d1) = v1;
                 }
             }
         }
@@ -2114,7 +3108,7 @@ mod tests {
     #[test]
     #[allow(clippy::too_many_lines)]
     fn test_microkernel_bounds_validation_and_cross_isa_parity() {
-        let mut c_buf = [0.0_f32; 192];
+        let mut c_buf = [0.0_f32; 384];
         assert!(
             validate_microkernel_panel_bounds(
                 SimdIsaLevel::ScalarPortable,
@@ -2270,5 +3264,114 @@ mod tests {
             Some(SimdIsaLevel::ScalarPortable),
         );
         assert_eq!(short_tf, short_tf_ref);
+
+        // Exercise `bf16x2` (`12x32`) dot-product micro-kernel, `quantize_f32_slice_to_bf16_bytes_with_isa`,
+        // `unpack_bf16_bytes_to_f32_with_isa`, and `unpack_fp8_to_bf16_u16_with_isa` across all ISA selectors!
+        assert!(
+            validate_bf16_pair_microkernel_bounds(&[0_u32; 4], &[0_u32; 32], 1, &c_buf).is_err()
+        );
+        assert!(
+            validate_bf16_pair_microkernel_bounds(&[0_u32; 12], &[0_u32; 16], 1, &c_buf).is_err()
+        );
+        assert!(
+            validate_bf16_pair_microkernel_bounds(&[0_u32; 12], &[0_u32; 32], 1, &[0.0_f32; 32])
+                .is_err()
+        );
+        let kc_pairs = 4_u32;
+        let lhs_pairs: Vec<u32> = (0..(kc_pairs * 12))
+            .map(|i| {
+                let lo = 0x3F80_u32 + ((i % 4) * 0x0010);
+                let hi = 0x3F00_u32 + ((i % 3) * 0x0020);
+                lo | (hi << 16)
+            })
+            .collect();
+        let rhs_pairs: Vec<u32> = (0..(kc_pairs * 32))
+            .map(|i| {
+                let lo = 0x3F00_u32 + ((i % 5) * 0x0010);
+                let hi = 0xBF00_u32 + ((i % 3) * 0x0010);
+                lo | (hi << 16)
+            })
+            .collect();
+        let kc_pairs = kc_pairs as usize;
+        let mut c_bf16_scalar = [0.125_f32; 384];
+        let mut c_bf16_simd = [0.125_f32; 384];
+        assert!(
+            dispatch_packed_bf16_pair_microkernel_checked(
+                SimdIsaLevel::ScalarPortable,
+                &lhs_pairs,
+                &rhs_pairs,
+                kc_pairs,
+                &mut c_bf16_scalar,
+            )
+            .is_ok()
+        );
+        assert!(
+            dispatch_packed_bf16_pair_microkernel_checked(
+                SimdIsaLevel::X86Avx512Fp16Fp8,
+                &lhs_pairs,
+                &rhs_pairs,
+                kc_pairs,
+                &mut c_bf16_simd,
+            )
+            .is_ok()
+        );
+        for (&a, &b) in c_bf16_scalar.iter().zip(c_bf16_simd.iter()) {
+            assert!((a - b).abs() <= 1e-4);
+        }
+
+        let mut test_f32: Vec<f32> = (0_i16..67)
+            .map(|i| (f32::from(i) - 33.0) * 0.1375)
+            .collect();
+        if let Some(nan_slot) = test_f32.get_mut(3) {
+            *nan_slot = f32::NAN;
+        }
+        let mut q_scalar = vec![0_u8; test_f32.len() * 2];
+        let mut q_simd = vec![0_u8; test_f32.len() * 2];
+        quantize_f32_slice_to_bf16_bytes_with_isa(
+            &test_f32,
+            &mut q_scalar,
+            SimdIsaLevel::ScalarPortable,
+        );
+        for isa in [
+            SimdIsaLevel::Aarch64Neon,
+            SimdIsaLevel::X86Avx2Fma,
+            SimdIsaLevel::X86Avx512Fp16Fp8,
+        ] {
+            quantize_f32_slice_to_bf16_bytes_with_isa(&test_f32, &mut q_simd, isa);
+            assert_eq!(q_simd, q_scalar);
+            let mut u_scalar = vec![0.0_f32; test_f32.len()];
+            let mut u_simd = vec![0.0_f32; test_f32.len()];
+            assert!(
+                unpack_bf16_bytes_to_f32_with_isa(
+                    &q_scalar,
+                    &mut u_scalar,
+                    SimdIsaLevel::ScalarPortable,
+                )
+                .is_ok()
+            );
+            assert!(unpack_bf16_bytes_to_f32_with_isa(&q_simd, &mut u_simd, isa).is_ok());
+            for (&x, &y) in u_scalar.iter().zip(u_simd.iter()) {
+                assert!(x.to_bits() == y.to_bits() || (x.is_nan() && y.is_nan()));
+            }
+        }
+
+        let fp8_all: Vec<u8> = (0_u8..=255_u8).collect();
+        for is_e5m2 in [false, true] {
+            let mut bf_scalar = vec![0_u16; 256];
+            let mut bf_simd = vec![0_u16; 256];
+            unpack_fp8_to_bf16_u16_with_isa(
+                &fp8_all,
+                is_e5m2,
+                &mut bf_scalar,
+                SimdIsaLevel::ScalarPortable,
+            );
+            unpack_fp8_to_bf16_u16_with_isa(
+                &fp8_all,
+                is_e5m2,
+                &mut bf_simd,
+                SimdIsaLevel::X86Avx512Fp16Fp8,
+            );
+            assert_eq!(bf_scalar, bf_simd);
+        }
     }
 }

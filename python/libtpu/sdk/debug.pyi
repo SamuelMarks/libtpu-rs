@@ -3,6 +3,8 @@
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 
+from libtpu.sdk.tpumonitoring import PmuTelemetrySnapshot
+
 @dataclass(frozen=True)
 class MegascaleCoreInfo:
     """Physical TPU chip and core location for a MegaScale worker."""
@@ -125,6 +127,24 @@ def get_last_triggered_megascale_digest() -> MegascaleErrorDigestEvent | None:
 
     Returns:
         Most recent `MegascaleErrorDigestEvent` or `None`.
+    """
+    ...
+
+def synthesize_pmu_stall_megascale_digest(
+    snapshot: PmuTelemetrySnapshot | None = None,
+    *,
+    vmem_conflict_stall_threshold: int = 10_000,
+    ici_credit_stall_threshold: int = 10_000,
+) -> MegascaleErrorDigestEvent | None:
+    """Synthesizes a `0.0.54` `MegascaleErrorDigestEvent` when hardware `PMU` stall thresholds trip.
+
+    Args:
+        snapshot: Optional pre-sampled `PmuTelemetrySnapshot` (samples device `0` when `None`).
+        vmem_conflict_stall_threshold: Minimum `vmem_bank_conflict_stalls` classifying a VMEM stall.
+        ici_credit_stall_threshold: Minimum `ici_credit_stall_cycles` classifying an ICI stall.
+
+    Returns:
+        Decoded `MegascaleErrorDigestEvent` if any `PMU` stall threshold was exceeded, else `None`.
     """
     ...
 

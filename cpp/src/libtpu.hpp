@@ -3085,6 +3085,37 @@ using SiliconFrontierTelemetry = LibTpuSiliconFrontierTelemetry;
 [[nodiscard]] Result<SiliconFrontierTelemetry>
 query_silicon_frontier_telemetry() noexcept;
 
+/**
+ * @brief Strongly-typed C++20 alias for the 152-byte
+ * `LibTpuPmuTelemetrySnapshot` hardware `PMU` counter snapshot
+ * (`PmuTelemetrySnapshot`).
+ */
+using PmuTelemetrySnapshot = LibTpuPmuTelemetrySnapshot;
+
+/**
+ * @brief Queries the 152-byte hardware `PMU` and systolic `XSpace` counter
+ * snapshot for `device_id` (`0..64`) (`query_pmu_telemetry_snapshot`).
+ * @param device_id Target logical TPU device ordinal (defaults to `0`).
+ * @return `Result<PmuTelemetrySnapshot>` containing the live `PMU` snapshot on
+ * success, or `ErrorCode::NotFound` when `device_id >= 64`.
+ */
+[[nodiscard]] Result<PmuTelemetrySnapshot>
+query_pmu_telemetry_snapshot(uint32_t device_id = 0U) noexcept;
+
+/**
+ * @brief Strongly-typed C++20 alias for the 48-byte
+ * `LibTpuVfioBar2PinningStats` snapshot (`VfioBar2PinningStats`).
+ */
+using VfioBar2PinningStats = LibTpuVfioBar2PinningStats;
+
+/**
+ * @brief Queries the 48-byte `VFIO_IOMMU_MAP_DMA` / `GASKET` BAR2 hugepage
+ * pinning statistics (`query_vfio_bar2_stats`).
+ * @return `Result<VfioBar2PinningStats>` containing the live BAR2 P2P pinning
+ * statistics.
+ */
+[[nodiscard]] Result<VfioBar2PinningStats> query_vfio_bar2_stats() noexcept;
+
 } // namespace libtpu
 
 #endif // LIBTPU_HPP_

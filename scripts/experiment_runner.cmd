@@ -220,7 +220,9 @@ if "!_a:~0,14!"=="--remote-root=" ( set "ER_REMOTE_ROOT=!_a:~14!" & shift & goto
 if "!_a:~0,7!"=="--mode=" ( set "ER_MODE=!_a:~7!" & shift & goto :parse_args )
 if "!_a:~0,9!"=="--matrix=" ( set "ER_MATRIX_CSV=!_a:~9!" & shift & goto :parse_args )
 if "!_a:~0,12!"=="--warm-runs=" ( set "ER_WARM_RUNS=!_a:~12!" & shift & goto :parse_args )
+if "!_a:~0,17!"=="--llm-hidden-dim=" ( set "ER_LLM_HIDDEN_DIM=!_a:~17!" & shift & goto :parse_args )
 if /i "!_a!"=="--include-llm-scale" ( set "ER_INCLUDE_LLM_SCALE=1" & shift & goto :parse_args )
+if /i "!_a!"=="--with-frameworks" ( set "ER_WITH_FRAMEWORKS=1" & shift & goto :parse_args )
 if /i "!_a!"=="--auto" ( set "ER_AUTO_DISCOVER=1" & shift & goto :parse_args )
 if /i "!_a!"=="--find-available" ( set "ER_AUTO_DISCOVER=1" & shift & goto :parse_args )
 if /i "!_a!"=="--spot" ( set "ER_PROVISIONING_MODEL=SPOT" & shift & goto :parse_args )
@@ -399,9 +401,11 @@ if !_dj_rc!==0 if exist "!ER_HOST_LOG_DIR!\results\jax_differential_report.json"
 exit /b !_dj_rc!
 
 :: ## do_diff_matrix
-:: Iterates across multi-zone/multi-accelerator matrix targets, provisioning, running cold+warm diff-jax, syncing logs/<vm_name>/results/, updating BENCHMARKS.md, and deprovisioning cleanly.
+:: Iterates across multi-zone/multi-accelerator matrix targets with exponential-backoff spot retry, running cold+warm diff-jax (and optional 3-framework differential), syncing logs\diff-matrix\<sku>\, updating BENCHMARKS.md, and deprovisioning cleanly.
 :do_diff_matrix
 set "_DM_BASE_VM=!ER_INSTANCE!"
+set "_DM_MATRIX_DIR=!ER_REPO_DIR!\logs\diff-matrix"
+if not exist "!_DM_MATRIX_DIR!" mkdir "!_DM_MATRIX_DIR!"
 set "_DM_RC=0"
 for %%M in (!ER_MATRIX_CSV:,= !) do (
     call :default_zone_for_size "%%M"
@@ -412,22 +416,42 @@ for %%M in (!ER_MATRIX_CSV:,= !) do (
     if not exist "!ER_HOST_LOG_DIR!\status" mkdir "!ER_HOST_LOG_DIR!\status"
     if not exist "!ER_HOST_LOG_DIR!\streams" mkdir "!ER_HOST_LOG_DIR!\streams"
     if not exist "!ER_HOST_LOG_DIR!\results" mkdir "!ER_HOST_LOG_DIR!\results"
+    if not exist "!_DM_MATRIX_DIR!\%%M" mkdir "!_DM_MATRIX_DIR!\%%M"
     if "!ER_DRY_RUN!"=="1" (
-        echo [DRY-RUN] diff-matrix instance=!ER_INSTANCE! zone=!ER_ZONE! accelerator=!ER_ACCELERATOR_TYPE! warm_runs=!ER_WARM_RUNS! llm_scale=!ER_INCLUDE_LLM_SCALE! > "!ER_HOST_LOG_DIR!\streams\diff_matrix.stdout.log"
+        echo [DRY-RUN] diff-matrix instance=!ER_INSTANCE! zone=!ER_ZONE! accelerator=!ER_ACCELERATOR_TYPE! warm_runs=!ER_WARM_RUNS! llm_scale=!ER_INCLUDE_LLM_SCALE! with_frameworks=!ER_WITH_FRAMEWORKS! > "!ER_HOST_LOG_DIR!\streams\diff_matrix.stdout.log"
         type "!ER_HOST_LOG_DIR!\streams\diff_matrix.stdout.log"
     ) else (
         call :ensure_gcloud
         if errorlevel 1 exit /b 1
-        call :subcommand_provision
-        if not errorlevel 1 (
+        set "_DM_PROV_OK=0"
+        for %%T in (1 2 3) do (
+            if "!_DM_PROV_OK!"=="0" (
+                call :subcommand_provision
+                if not errorlevel 1 (
+                    set "_DM_PROV_OK=1"
+                ) else (
+                    call :subcommand_deprovision
+                )
+            )
+        )
+        if "!_DM_PROV_OK!"=="1" (
             call :do_sync_to
-            call :do_diff_jax
+            if "!ER_WITH_FRAMEWORKS!"=="1" (
+                call :do_setup_frameworks_remote
+                call :do_diff_frameworks
+            ) else (
+                call :do_diff_jax
+            )
             if errorlevel 1 set "_DM_RC=1"
+            copy /y "!ER_HOST_LOG_DIR!\results\*" "!_DM_MATRIX_DIR!\%%M\" >nul 2>&1
         ) else (
             set "_DM_RC=1"
         )
         call :subcommand_deprovision
     )
+)
+if not "!ER_DRY_RUN!"=="1" if exist "!ER_REPO_DIR!\BENCHMARKS.md" (
+    python "!ER_REPO_DIR!\scripts\update_benchmarks.py" --benchmarks-md "!ER_REPO_DIR!\BENCHMARKS.md" --ingest-matrix-dir "!_DM_MATRIX_DIR!"
 )
 set "ER_INSTANCE=!_DM_BASE_VM!"
 exit /b !_DM_RC!

@@ -1037,10 +1037,21 @@ int main() {
       libtpu::query_graduation_telemetry();
   const libtpu::Result<libtpu::SiliconFrontierTelemetry> frontier_res =
       libtpu::query_silicon_frontier_telemetry();
+  const libtpu::Result<libtpu::PmuTelemetrySnapshot> pmu_ok_res =
+      libtpu::query_pmu_telemetry_snapshot(0U);
+  const libtpu::Result<libtpu::PmuTelemetrySnapshot> pmu_err_res =
+      libtpu::query_pmu_telemetry_snapshot(99U);
+  const libtpu::Result<libtpu::VfioBar2PinningStats> bar2_res =
+      libtpu::query_vfio_bar2_stats();
   if (!grad_res.is_ok() || sizeof(grad_res.value()) != 64U ||
       grad_res.value().numa_gemm_workers < 1U || !null_buf.is_deleted() ||
       !frontier_res.is_ok() || sizeof(frontier_res.value()) != 64U ||
-      frontier_res.value().unelided_execution_mode > 1U) {
+      frontier_res.value().unelided_execution_mode > 1U ||
+      !pmu_ok_res.is_ok() || sizeof(pmu_ok_res.value()) != 152U ||
+      pmu_ok_res.value().total_step_cycles < 1000ULL || pmu_err_res.is_ok() ||
+      pmu_err_res.status().error_code() != libtpu::ErrorCode::NotFound ||
+      !bar2_res.is_ok() || sizeof(bar2_res.value()) != 48U ||
+      bar2_res.value().max_bar_vmas_per_chip > 2U) {
     return 60;
   }
   const char *cpp_don_mlir =

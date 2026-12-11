@@ -789,6 +789,34 @@ int main(void) {
       frontier_snap.unelided_execution_mode > 1U) {
     return 19;
   }
+  LibTpuCStatus null_pmu = libtpu_rs_get_pmu_telemetry_snapshot(0U, NULL);
+  if (null_pmu.code == 0) {
+    return 19;
+  }
+  libtpu_rs_status_free(null_pmu);
+  LibTpuPmuTelemetrySnapshot pmu_snap;
+  memset(&pmu_snap, 0, sizeof(pmu_snap));
+  LibTpuCStatus bad_dev_pmu =
+      libtpu_rs_get_pmu_telemetry_snapshot(99U, &pmu_snap);
+  if (bad_dev_pmu.code == 0) {
+    return 19;
+  }
+  libtpu_rs_status_free(bad_dev_pmu);
+  if (libtpu_rs_get_pmu_telemetry_snapshot(0U, &pmu_snap).code != 0 ||
+      pmu_snap.total_step_cycles < 1000ULL) {
+    return 19;
+  }
+  LibTpuCStatus null_bar2 = libtpu_rs_get_vfio_bar2_stats(NULL);
+  if (null_bar2.code == 0) {
+    return 19;
+  }
+  libtpu_rs_status_free(null_bar2);
+  LibTpuVfioBar2PinningStats bar2_snap;
+  memset(&bar2_snap, 0, sizeof(bar2_snap));
+  if (libtpu_rs_get_vfio_bar2_stats(&bar2_snap).code != 0 ||
+      bar2_snap.max_bar_vmas_per_chip > 2U) {
+    return 19;
+  }
 
   PJRT_Client *don_cli = NULL;
   if (libtpu_rs_client_create(&don_cli).code != 0 || don_cli == NULL) {

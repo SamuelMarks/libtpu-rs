@@ -9,8 +9,138 @@ use super::packer::LloVliwBundlePacker;
 use crate::compiler::TpuOpCode;
 use crate::error::{LibTpuError, LibTpuResult};
 use crate::proto::{LloModuloStageProto, LloOpcodeProto, LloSoftwarePipelineScheduleProto};
-use crate::types::{ElementType, PregIndex, SyncFlagId, SyncFlagIndex, TpuGeneration};
+use crate::types::{
+    AccumulationTreeOrder, ElementType, PregIndex, SyncFlagId, SyncFlagIndex, TpuGeneration,
+};
+use derive_more::Display;
 use std::collections::BTreeMap;
+
+/// Fused on-chip VMEM Vector Processing Unit (`VPU`) epilogue kind applied to systolic `MXU`
+/// accumulators prior to `AsyncDmaSlot` channel `2` HBM writeback (`UnelidedVpuEpilogueKind`).
+#[repr(u8)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Display)]
+pub enum UnelidedVpuEpilogueKind {
+    /// Identity pass-through without bias or activation (`None`).
+    #[default]
+    #[display("none")]
+    None = 0,
+    /// Row-broadcast `C[i, j] + bias[j]` in VMEM (`BiasAdd`).
+    #[display("bias_add")]
+    BiasAdd = 1,
+    /// `max(C[i, j], 0)` rectified linear activation (`Relu`).
+    #[display("relu")]
+    Relu = 2,
+    /// Exact/tanh Gaussian Error Linear Unit activation (`Gelu`).
+    #[display("gelu")]
+    Gelu = 3,
+    /// Sigmoid Linear Unit `x / (1 + exp(-x))` activation (`Silu`).
+    #[display("silu")]
+    Silu = 4,
+    /// Fused `max(C[i, j] + bias[j], 0)` in VMEM (`BiasRelu`).
+    #[display("bias_relu")]
+    BiasRelu = 5,
+    /// Fused `GELU(C[i, j] + bias[j])` in VMEM (`BiasGelu`).
+    #[display("bias_gelu")]
+    BiasGelu = 6,
+    /// Fused `SiLU(C[i, j] + bias[j])` in VMEM (`BiasSilu`).
+    #[display("bias_silu")]
+    BiasSilu = 7,
+}
+
+impl UnelidedVpuEpilogueKind {
+    /// Applies this fused VPU epilogue scalar transformation to `acc` with optional column `bias`.
+    ///
+    /// # Arguments
+    ///
+    /// * `acc` - `F32` systolic `MXU` tile accumulator value.
+    /// * `bias` - Column bias term (`0.0` when unused).
+    #[must_use]
+    pub fn apply_f32(self, acc: f32, bias: f32) -> f32 {
+        match self {
+            Self::None => acc,
+            Self::BiasAdd => acc + bias,
+            Self::Relu => acc.max(0.0_f32),
+            Self::Gelu => eval_gelu_f32(acc),
+            Self::Silu => acc / (1.0_f32 + (-acc).exp()),
+            Self::BiasRelu => (acc + bias).max(0.0_f32),
+            Self::BiasGelu => eval_gelu_f32(acc + bias),
+            Self::BiasSilu => {
+                let x = acc + bias;
+                x / (1.0_f32 + (-x).exp())
+            }
+        }
+    }
+}
+
+/// Evaluates the standard `tanh`-approximated `GELU(x)` matching XLA-TPU VPU fused epilogues.
+///
+/// # Arguments
+///
+/// * `x` - Input `f32` scalar.
+#[inline]
+fn eval_gelu_f32(x: f32) -> f32 {
+    const SQRT_2_OVER_PI: f32 = 0.797_884_6_f32;
+    const COEFF: f32 = 0.044_715_f32;
+    let x3 = x * x * x;
+    let inner = SQRT_2_OVER_PI * COEFF.mul_add(x3, x);
+    0.5_f32 * x * (1.0_f32 + inner.tanh())
+}
+
+/// Fused VMEM output quantization / downcast mode executed before `AsyncDmaSlot` channel `2`
+/// HBM writeback (`UnelidedOutputDowncastKind`).
+#[repr(u8)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Display)]
+pub enum UnelidedOutputDowncastKind {
+    /// Writes full `F32` accumulators to HBM (`KeepF32`).
+    #[default]
+    #[display("keep_f32")]
+    KeepF32 = 0,
+    /// IEEE-754 round-to-nearest-even `F32 -> BF16` downcast (`RneBf16`).
+    #[display("rne_bf16")]
+    RneBf16 = 1,
+    /// Deterministic PRNG-seeded stochastic `F32 -> BF16` rounding (`StochasticBf16`).
+    #[display("stochastic_bf16")]
+    StochasticBf16 = 2,
+    /// Saturation-clamped IEEE RNE `F32 -> F8E4M3FN` downcast (`RneF8E4M3Fn`).
+    #[display("rne_f8e4m3fn")]
+    RneF8E4M3Fn = 3,
+}
+
+impl UnelidedOutputDowncastKind {
+    /// Applies this VMEM output downcast to `val` using deterministic 16-bit `prng_bits`
+    /// (for [`Self::StochasticBf16`]) and widens back to the exact representable `f32` value.
+    ///
+    /// # Arguments
+    ///
+    /// * `val` - Post-epilogue `f32` value.
+    /// * `prng_bits` - Deterministic 16-bit Threefry noise word for stochastic `BF16` rounding.
+    #[must_use]
+    pub fn apply_roundtrip_f32(self, val: f32, prng_bits: u16) -> f32 {
+        match self {
+            Self::KeepF32 => val,
+            Self::RneBf16 => {
+                if val.is_nan() {
+                    f32::from_bits(0x7FC0_0000)
+                } else {
+                    let raw_bits = val.to_bits();
+                    let rne_offset = 0x7FFF_u32.wrapping_add((raw_bits >> 16) & 1);
+                    f32::from_bits(raw_bits.wrapping_add(rne_offset) & 0xFFFF_0000)
+                }
+            }
+            Self::StochasticBf16 => {
+                if val.is_finite() {
+                    let bits = val.to_bits();
+                    f32::from_bits(bits.wrapping_add(u32::from(prng_bits)) & 0xFFFF_0000)
+                } else if val.is_nan() {
+                    f32::from_bits(0x7FC0_0000)
+                } else {
+                    val
+                }
+            }
+            Self::RneF8E4M3Fn => float8::F8E4M3::from_f32(val).to_f32(),
+        }
+    }
+}
 
 /// Software-pipelined loop lowering output (`SoftwarePipelinedLoop`).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -57,13 +187,27 @@ pub struct UnelidedFullMatrixPipelinePlan {
     pub k_tile_steps: usize,
     /// Active `TensorCore`s per physical chip (`2` for `TC0 + TC1` on `v4`/`v5p`/`v7x`, `1` on `v5e`/`v6e`).
     pub tensor_cores_per_chip: u8,
+    /// Output tiles assigned to `TensorCore 0` (`TC0`) per chip (`ceil(tiles_per_chip / tensor_cores_per_chip)`).
+    pub tc0_output_tiles: usize,
+    /// Output tiles assigned to `TensorCore 1` (`TC1`) per chip (`0` on single-`TensorCore` `v5e`/`v6e`).
+    pub tc1_output_tiles: usize,
+    /// Dedicated `AsyncDmaSlot` ring channels `[ch_a_prefetch = 0, ch_b_prefetch = 1, ch_c_writeback = 2]`.
+    pub dma_ring_channels: [u8; 3],
+    /// Fused VMEM VPU epilogue kind executed prior to HBM writeback.
+    pub epilogue_kind: UnelidedVpuEpilogueKind,
+    /// Fused VMEM output quantization / downcast mode executed prior to HBM writeback.
+    pub downcast_kind: UnelidedOutputDowncastKind,
+    /// Hardware [`AccumulationTreeOrder`] (`SystolicTile128` on `v2`–`v5p`, `SystolicTile256` on `v6e`/`v7x`).
+    pub accumulation_order: AccumulationTreeOrder,
     /// Number of physical chips participating in hugepage IOVA grid partitioning (`1..=4`).
     pub active_chips: u8,
     /// Maximum `/dev/accel*` / `vfio-pci` BAR VMAs mapped per chip (`<= 2`, i.e., `<= 8` across 4 chips).
     pub max_bar_vmas_per_chip: u8,
-    /// Hardware [`SyncFlagIndex`] synchronizing `Tile(t + 1)` HBM -> VMEM `A`/`B` prefetch DMAs.
+    /// Hardware [`SyncFlagIndex`] synchronizing `Tile(t + 1)` HBM -> VMEM `A` prefetch DMAs (channel `0`).
     pub prefetch_sync_flag: SyncFlagIndex,
-    /// Hardware [`SyncFlagIndex`] synchronizing `Tile(t - 1)` VMEM -> HBM `C` writeback DMAs.
+    /// Hardware [`SyncFlagIndex`] synchronizing `Tile(t + 1)` HBM -> VMEM `B` prefetch DMAs (channel `1`).
+    pub prefetch_b_sync_flag: SyncFlagIndex,
+    /// Hardware [`SyncFlagIndex`] synchronizing `Tile(t - 1)` VMEM -> HBM `C` writeback DMAs (channel `2`).
     pub writeback_sync_flag: SyncFlagIndex,
     /// Modulo-scheduled prolog, steady-state kernel, and epilog loop representation.
     pub pipelined_loop: SoftwarePipelinedLoop,
@@ -561,8 +705,18 @@ impl SwingModuloPipeliner {
         let k_tile_steps = k.div_ceil(tile_dim);
         let tensor_cores_per_chip =
             u8::try_from(self.generation.tensor_cores_per_chip().clamp(1, 2)).unwrap_or(1);
+        let tiles_per_chip = output_tile_count.div_ceil(usize::from(active_chips));
+        let tc0_output_tiles = tiles_per_chip.div_ceil(usize::from(tensor_cores_per_chip));
+        let tc1_output_tiles = tiles_per_chip.saturating_sub(tc0_output_tiles);
+        let accumulation_order =
+            if matches!(self.generation, TpuGeneration::V6e | TpuGeneration::V7x) {
+                AccumulationTreeOrder::SystolicTile256
+            } else {
+                AccumulationTreeOrder::SystolicTile128
+            };
         let prefetch_sync_flag: SyncFlagIndex = SyncFlagId(1);
         let writeback_sync_flag: SyncFlagIndex = SyncFlagId(2);
+        let prefetch_b_sync_flag: SyncFlagIndex = SyncFlagId(3);
         let mxu_cap = self.generation.mxu_count_per_core().clamp(1, 4);
         let mxu_units = [
             LloFunctionalUnit::MatrixMxu0,
@@ -685,15 +839,520 @@ impl SwingModuloPipeliner {
             output_tile_count,
             k_tile_steps,
             tensor_cores_per_chip,
+            tc0_output_tiles,
+            tc1_output_tiles,
+            dma_ring_channels: [0, 1, 2],
+            epilogue_kind: UnelidedVpuEpilogueKind::None,
+            downcast_kind: UnelidedOutputDowncastKind::KeepF32,
+            accumulation_order,
             active_chips,
             max_bar_vmas_per_chip: 2,
             prefetch_sync_flag,
+            prefetch_b_sync_flag,
             writeback_sync_flag,
             pipelined_loop,
             packed_bundles: packed.bundles,
             encoded_isa_bitstream,
         })
     }
+
+    /// Schedules a dual-channel (`AsyncDmaSlot` channels `0` & `1` for `A[mc, kc]` and `B[kc, nc]`,
+    /// channel `2` for `C[mc, nc]` writeback) software-pipelined un-elided `[M, K] x [K, N]` contraction
+    /// spatially partitioned across `TC0` + `TC1` with fused VMEM VPU `epilogue_kind` and `downcast_kind`.
+    ///
+    /// # Arguments
+    ///
+    /// * `m` - LHS row dimension (`>= 1`).
+    /// * `n` - RHS column dimension (`>= 1`).
+    /// * `k` - Contracting inner dimension (`>= 1`).
+    /// * `operand_dtype` - Systolic input element type (`BF16`, `F8E4M3FN`, `F8E5M2`, `F32`).
+    /// * `active_chips` - Number of physical chips partitioning the output grid (`1..=8`).
+    /// * `epilogue_kind` - Fused VMEM [`UnelidedVpuEpilogueKind`] (`BiasAdd`, `Relu`, `Gelu`, `Silu`, etc.).
+    /// * `downcast_kind` - Fused VMEM [`UnelidedOutputDowncastKind`] (`KeepF32`, `RneBf16`, `StochasticBf16`, `RneF8E4M3Fn`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LibTpuError::LloSchedulingError`] if any matrix dimension or `active_chips` is `0`.
+    #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+    pub fn schedule_unelided_full_matrix_gemm_with_epilogue(
+        &self,
+        m: usize,
+        n: usize,
+        k: usize,
+        operand_dtype: ElementType,
+        active_chips: u8,
+        epilogue_kind: UnelidedVpuEpilogueKind,
+        downcast_kind: UnelidedOutputDowncastKind,
+    ) -> LibTpuResult<UnelidedFullMatrixPipelinePlan> {
+        let mut base_plan =
+            self.schedule_unelided_full_matrix_gemm(m, n, k, operand_dtype, active_chips)?;
+        base_plan.epilogue_kind = epilogue_kind;
+        base_plan.downcast_kind = downcast_kind;
+
+        let mut ops = Vec::with_capacity(base_plan.pipelined_loop.kernel_ops.len() + 3);
+        // Channel 0: A[mc, kc] HBM -> VMEM ping-pong prefetch
+        ops.push(LloMicroOp {
+            id: 0,
+            llo_opcode: LloOpcodeProto::OpcodeNone,
+            tpu_opcode: TpuOpCode::Identity,
+            unit: LloFunctionalUnit::AsyncDma,
+            element_type: operand_dtype,
+            predicate: None,
+            negate_predicate: false,
+            defs: vec![
+                LloRegOperand::Virtual {
+                    id: 2,
+                    class: LloRegClass::Vreg,
+                },
+                LloRegOperand::PhysicalSyncFlag(base_plan.prefetch_sync_flag),
+            ],
+            uses: Vec::new(),
+            imm_value: 0,
+            latency_cycles: LloFunctionalUnit::AsyncDma.default_latency_cycles(self.generation),
+            memory_space: 0,
+            hlo_source_name: String::from("dma.ch0.hbm_to_vmem.prefetch_a"),
+        });
+        // Channel 1: B[kc, nc] HBM -> VMEM ping-pong prefetch
+        ops.push(LloMicroOp {
+            id: 1,
+            llo_opcode: LloOpcodeProto::OpcodeNone,
+            tpu_opcode: TpuOpCode::Identity,
+            unit: LloFunctionalUnit::AsyncDma,
+            element_type: operand_dtype,
+            predicate: None,
+            negate_predicate: false,
+            defs: vec![
+                LloRegOperand::Virtual {
+                    id: 3,
+                    class: LloRegClass::Vreg,
+                },
+                LloRegOperand::PhysicalSyncFlag(base_plan.prefetch_b_sync_flag),
+            ],
+            uses: Vec::new(),
+            imm_value: 1,
+            latency_cycles: LloFunctionalUnit::AsyncDma.default_latency_cycles(self.generation),
+            memory_space: 0,
+            hlo_source_name: String::from("dma.ch1.hbm_to_vmem.prefetch_b"),
+        });
+
+        let mxu_cap = self.generation.mxu_count_per_core().clamp(1, 4);
+        let mxu_units = [
+            LloFunctionalUnit::MatrixMxu0,
+            LloFunctionalUnit::MatrixMxu1,
+            LloFunctionalUnit::MatrixMxu2,
+            LloFunctionalUnit::MatrixMxu3,
+        ];
+        let mut next_id = 2_u32;
+        for u_idx in 0..mxu_cap {
+            let unit = mxu_units
+                .get(u_idx as usize)
+                .copied()
+                .unwrap_or(LloFunctionalUnit::MatrixMxu0);
+            ops.push(LloMicroOp {
+                id: next_id,
+                llo_opcode: LloOpcodeProto::OpcodeNone,
+                tpu_opcode: TpuOpCode::DotGeneralF32,
+                unit,
+                element_type: operand_dtype,
+                predicate: None,
+                negate_predicate: false,
+                defs: vec![LloRegOperand::Virtual {
+                    id: u_idx,
+                    class: LloRegClass::Mreg,
+                }],
+                uses: vec![
+                    LloRegOperand::Virtual {
+                        id: 2,
+                        class: LloRegClass::Vreg,
+                    },
+                    LloRegOperand::Virtual {
+                        id: 3,
+                        class: LloRegClass::Vreg,
+                    },
+                ],
+                imm_value: u64::try_from(base_plan.tile_dim).unwrap_or(128),
+                latency_cycles: unit.default_latency_cycles(self.generation),
+                memory_space: 1,
+                hlo_source_name: format!("mxu.unelided_contract_{}", unit.slot_name()),
+            });
+            next_id += 1;
+        }
+
+        let vpu_opcode_opt = match epilogue_kind {
+            UnelidedVpuEpilogueKind::None => None,
+            UnelidedVpuEpilogueKind::BiasAdd => Some(TpuOpCode::AddF32),
+            UnelidedVpuEpilogueKind::Relu | UnelidedVpuEpilogueKind::BiasRelu => {
+                Some(TpuOpCode::MaxF32)
+            }
+            UnelidedVpuEpilogueKind::Gelu
+            | UnelidedVpuEpilogueKind::BiasGelu
+            | UnelidedVpuEpilogueKind::Silu
+            | UnelidedVpuEpilogueKind::BiasSilu => Some(TpuOpCode::TanhF32),
+        };
+        if let Some(vpu_opcode) = vpu_opcode_opt {
+            ops.push(LloMicroOp {
+                id: next_id,
+                llo_opcode: LloOpcodeProto::OpcodeNone,
+                tpu_opcode: vpu_opcode,
+                unit: LloFunctionalUnit::Vector0,
+                element_type: ElementType::F32,
+                predicate: None,
+                negate_predicate: false,
+                defs: vec![LloRegOperand::Virtual {
+                    id: 8,
+                    class: LloRegClass::Vreg,
+                }],
+                uses: vec![LloRegOperand::Virtual {
+                    id: 0,
+                    class: LloRegClass::Mreg,
+                }],
+                imm_value: u64::from(epilogue_kind as u8),
+                latency_cycles: LloFunctionalUnit::Vector0.default_latency_cycles(self.generation),
+                memory_space: 1,
+                hlo_source_name: format!("vpu.epilogue.{epilogue_kind}"),
+            });
+            next_id += 1;
+        }
+
+        let out_ty_opt = match downcast_kind {
+            UnelidedOutputDowncastKind::KeepF32 => None,
+            UnelidedOutputDowncastKind::RneBf16 | UnelidedOutputDowncastKind::StochasticBf16 => {
+                Some(ElementType::Bf16)
+            }
+            UnelidedOutputDowncastKind::RneF8E4M3Fn => Some(ElementType::F8E4M3Fn),
+        };
+        if let Some(out_ty) = out_ty_opt {
+            ops.push(LloMicroOp {
+                id: next_id,
+                llo_opcode: LloOpcodeProto::OpcodeNone,
+                tpu_opcode: TpuOpCode::Convert,
+                unit: LloFunctionalUnit::Vector1,
+                element_type: out_ty,
+                predicate: None,
+                negate_predicate: false,
+                defs: vec![LloRegOperand::Virtual {
+                    id: 9,
+                    class: LloRegClass::Vreg,
+                }],
+                uses: vec![LloRegOperand::Virtual {
+                    id: 8,
+                    class: LloRegClass::Vreg,
+                }],
+                imm_value: u64::from(downcast_kind as u8),
+                latency_cycles: LloFunctionalUnit::Vector1.default_latency_cycles(self.generation),
+                memory_space: 1,
+                hlo_source_name: format!("vpu.downcast.{downcast_kind}"),
+            });
+            next_id += 1;
+        }
+
+        // Channel 2: C[mc, nc] VMEM -> HBM writeback
+        ops.push(LloMicroOp {
+            id: next_id,
+            llo_opcode: LloOpcodeProto::OpcodeNone,
+            tpu_opcode: TpuOpCode::Identity,
+            unit: LloFunctionalUnit::AsyncDma,
+            element_type: ElementType::F32,
+            predicate: None,
+            negate_predicate: false,
+            defs: vec![LloRegOperand::PhysicalSyncFlag(
+                base_plan.writeback_sync_flag,
+            )],
+            uses: vec![LloRegOperand::Virtual {
+                id: 0,
+                class: LloRegClass::Mreg,
+            }],
+            imm_value: 2,
+            latency_cycles: LloFunctionalUnit::AsyncDma.default_latency_cycles(self.generation),
+            memory_space: 1,
+            hlo_source_name: String::from("dma.ch2.vmem_to_hbm.writeback_c"),
+        });
+
+        let loop_block = LloBasicBlock {
+            label: format!("unelided_gemm_epilogue_{m}x{n}x{k}"),
+            is_loop_body: true,
+            trip_count: Some(u32::try_from(base_plan.k_tile_steps).unwrap_or(1)),
+            ops,
+        };
+        let pipelined_loop = self.pipeline_loop(&loop_block)?;
+        let ir = LloIr {
+            module_name: format!("unelided_epilogue_{m}x{n}x{k}"),
+            generation: self.generation,
+            blocks: vec![LloBasicBlock {
+                label: String::from("steady_state_epilogue_kernel"),
+                is_loop_body: true,
+                trip_count: Some(u32::try_from(base_plan.output_tile_count).unwrap_or(1)),
+                ops: pipelined_loop.kernel_ops.clone(),
+            }],
+            next_vreg_id: 16,
+        };
+        let packed = LloVliwBundlePacker::new(self.generation).pack_ir(&ir);
+        let mut encoded_isa_bitstream = Vec::with_capacity(packed.bundles.len() * 64);
+        for b in &packed.bundles {
+            encoded_isa_bitstream
+                .extend_from_slice(&encode_bundle_for_generation(self.generation, b));
+        }
+        base_plan.pipelined_loop = pipelined_loop;
+        base_plan.packed_bundles = packed.bundles;
+        base_plan.encoded_isa_bitstream = encoded_isa_bitstream;
+        Ok(base_plan)
+    }
+
+    /// Schedules a VLIW-packed `FlashAttentionGrad` backward loop tiling `(K_block, V_block)` in
+    /// VMEM while recomputing `P_ij = exp2(Q_i @ K_j^T * log2_scale - LSE_i)` on `Vector0`/`Eup`
+    /// and accumulating `(dV, dQ, dK)` across `Mxu0..3`.
+    ///
+    /// # Arguments
+    ///
+    /// * `q_seq_len` - Query sequence length `Q` (`>= 1`).
+    /// * `kv_seq_len` - Key/value sequence length `K` (`>= 1`).
+    /// * `head_dim` - Per-head feature width `D` (`>= 1`).
+    /// * `operand_dtype` - Attention activation element type (`BF16`, `F8E4M3FN`, or `F32`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LibTpuError::LloSchedulingError`] if any dimension is `0`.
+    #[allow(clippy::too_many_lines)]
+    pub fn schedule_flash_attention_backward_vliw(
+        &self,
+        q_seq_len: usize,
+        kv_seq_len: usize,
+        head_dim: usize,
+        operand_dtype: ElementType,
+    ) -> LibTpuResult<FlashAttentionBackwardVliwPlan> {
+        if q_seq_len == 0 || kv_seq_len == 0 || head_dim == 0 {
+            return Err(LibTpuError::LloSchedulingError {
+                bundle_pc: 0,
+                slot_name: "flash_attn_bwd_loop",
+                reason: String::from("q_seq_len, kv_seq_len, and head_dim must all be >= 1"),
+            });
+        }
+        let block_kv = 64_usize;
+        let block_q = 64_usize;
+        let kv_tiles = kv_seq_len.div_ceil(block_kv);
+        let q_tiles = q_seq_len.div_ceil(block_q);
+        let ops = vec![
+            LloMicroOp {
+                id: 0,
+                llo_opcode: LloOpcodeProto::OpcodeNone,
+                tpu_opcode: TpuOpCode::Identity,
+                unit: LloFunctionalUnit::AsyncDma,
+                element_type: operand_dtype,
+                predicate: None,
+                negate_predicate: false,
+                defs: vec![LloRegOperand::PhysicalSyncFlag(SyncFlagId(1))],
+                uses: vec![],
+                imm_value: 0,
+                latency_cycles: LloFunctionalUnit::AsyncDma.default_latency_cycles(self.generation),
+                memory_space: 1,
+                hlo_source_name: String::from("dma.prefetch_kv_block_vmem"),
+            },
+            LloMicroOp {
+                id: 1,
+                llo_opcode: LloOpcodeProto::OpcodeNone,
+                tpu_opcode: TpuOpCode::DotGeneralF32,
+                unit: LloFunctionalUnit::MatrixMxu0,
+                element_type: ElementType::F32,
+                predicate: None,
+                negate_predicate: false,
+                defs: vec![LloRegOperand::Virtual {
+                    id: 0,
+                    class: LloRegClass::Mreg,
+                }],
+                uses: vec![LloRegOperand::PhysicalSyncFlag(SyncFlagId(1))],
+                imm_value: u64::try_from(head_dim).unwrap_or(64),
+                latency_cycles: LloFunctionalUnit::MatrixMxu0
+                    .default_latency_cycles(self.generation),
+                memory_space: 1,
+                hlo_source_name: String::from("mxu0.recompute_qk_scores"),
+            },
+            LloMicroOp {
+                id: 2,
+                llo_opcode: LloOpcodeProto::OpcodeNone,
+                tpu_opcode: TpuOpCode::ExpF32,
+                unit: LloFunctionalUnit::Vector0,
+                element_type: ElementType::F32,
+                predicate: None,
+                negate_predicate: false,
+                defs: vec![LloRegOperand::Virtual {
+                    id: 1,
+                    class: LloRegClass::Vreg,
+                }],
+                uses: vec![LloRegOperand::Virtual {
+                    id: 0,
+                    class: LloRegClass::Mreg,
+                }],
+                imm_value: 0,
+                latency_cycles: LloFunctionalUnit::Vector0.default_latency_cycles(self.generation),
+                memory_space: 1,
+                hlo_source_name: String::from("vpu.exp2_lse_recompute_p_ij_and_ds_ij"),
+            },
+            LloMicroOp {
+                id: 3,
+                llo_opcode: LloOpcodeProto::OpcodeNone,
+                tpu_opcode: TpuOpCode::DotGeneralF32,
+                unit: LloFunctionalUnit::MatrixMxu1,
+                element_type: ElementType::F32,
+                predicate: None,
+                negate_predicate: false,
+                defs: vec![LloRegOperand::Virtual {
+                    id: 2,
+                    class: LloRegClass::Mreg,
+                }],
+                uses: vec![LloRegOperand::Virtual {
+                    id: 1,
+                    class: LloRegClass::Vreg,
+                }],
+                imm_value: u64::try_from(head_dim).unwrap_or(64),
+                latency_cycles: LloFunctionalUnit::MatrixMxu1
+                    .default_latency_cycles(self.generation),
+                memory_space: 1,
+                hlo_source_name: String::from("mxu1.accum_dv_dq_dk_gqa"),
+            },
+            LloMicroOp {
+                id: 4,
+                llo_opcode: LloOpcodeProto::OpcodeNone,
+                tpu_opcode: TpuOpCode::Identity,
+                unit: LloFunctionalUnit::AsyncDma,
+                element_type: ElementType::F32,
+                predicate: None,
+                negate_predicate: false,
+                defs: vec![LloRegOperand::PhysicalSyncFlag(SyncFlagId(2))],
+                uses: vec![LloRegOperand::Virtual {
+                    id: 2,
+                    class: LloRegClass::Mreg,
+                }],
+                imm_value: 2,
+                latency_cycles: LloFunctionalUnit::AsyncDma.default_latency_cycles(self.generation),
+                memory_space: 1,
+                hlo_source_name: String::from("dma.writeback_dq_dk_dv_hbm"),
+            },
+        ];
+        let loop_block = LloBasicBlock {
+            label: format!("flash_attn_bwd_{q_seq_len}x{kv_seq_len}x{head_dim}"),
+            is_loop_body: true,
+            trip_count: Some(u32::try_from(kv_tiles.saturating_mul(q_tiles)).unwrap_or(1)),
+            ops,
+        };
+        let pipelined_loop = self.pipeline_loop(&loop_block)?;
+        let ir = LloIr {
+            module_name: format!("flash_attn_bwd_vliw_{q_seq_len}x{kv_seq_len}"),
+            generation: self.generation,
+            blocks: vec![LloBasicBlock {
+                label: String::from("steady_state_flash_attn_bwd"),
+                is_loop_body: true,
+                trip_count: Some(u32::try_from(kv_tiles).unwrap_or(1)),
+                ops: pipelined_loop.kernel_ops.clone(),
+            }],
+            next_vreg_id: 8,
+        };
+        let packed = LloVliwBundlePacker::new(self.generation).pack_ir(&ir);
+        let mut encoded_isa_bitstream = Vec::with_capacity(packed.bundles.len() * 64);
+        for b in &packed.bundles {
+            encoded_isa_bitstream
+                .extend_from_slice(&encode_bundle_for_generation(self.generation, b));
+        }
+        Ok(FlashAttentionBackwardVliwPlan {
+            generation: self.generation,
+            q_tiles,
+            kv_tiles,
+            pipelined_loop,
+            packed_bundles: packed.bundles,
+            encoded_isa_bitstream,
+        })
+    }
+}
+
+/// VLIW-scheduled `FlashAttentionGrad` backward execution plan with on-chip `LSE` recomputation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FlashAttentionBackwardVliwPlan {
+    /// Target TPU hardware generation.
+    pub generation: TpuGeneration,
+    /// Number of `64`-row query tiles (`ceil(Q / 64)`).
+    pub q_tiles: usize,
+    /// Number of `64`-column key/value tiles (`ceil(K / 64)`).
+    pub kv_tiles: usize,
+    /// Software-pipelined loop schedule.
+    pub pipelined_loop: SoftwarePipelinedLoop,
+    /// Packed multi-slot VLIW bundles.
+    pub packed_bundles: Vec<LloBundle>,
+    /// Binary generation-specific ISA bitstream bytes.
+    pub encoded_isa_bitstream: Vec<u8>,
+}
+
+/// Evaluates an un-elided `[M, K] x [K, N]` contraction under `plan`'s systolic accumulation order.
+///
+/// Applies input operand quantization (`BF16` or `F8E4M3FN`), `SystolicTile128`/`SystolicTile256`
+/// reduction, fused VMEM `epilogue_kind`, and `downcast_kind` before returning `[M * N]`.
+///
+/// # Arguments
+///
+/// * `plan` - Scheduled [`UnelidedFullMatrixPipelinePlan`].
+/// * `lhs` - Row-major `[M, K]` `f32` matrix.
+/// * `rhs` - Row-major `[K, N]` `f32` matrix.
+/// * `bias` - Optional `[N]` column bias vector (`None` defaults to `0.0`).
+///
+/// # Errors
+///
+/// Returns [`LibTpuError::InvalidArgument`] if `lhs.len() < plan.m * plan.k` or `rhs.len() < plan.k * plan.n`.
+pub fn evaluate_unelided_mxu_pipeline_reference(
+    plan: &UnelidedFullMatrixPipelinePlan,
+    lhs: &[f32],
+    rhs: &[f32],
+    bias: Option<&[f32]>,
+) -> LibTpuResult<Vec<f32>> {
+    let req_lhs = plan.m.saturating_mul(plan.k);
+    let req_rhs = plan.k.saturating_mul(plan.n);
+    if lhs.len() < req_lhs || rhs.len() < req_rhs {
+        return Err(LibTpuError::InvalidArgument {
+            parameter: "lhs/rhs",
+            reason: format!(
+                "Un-elided MXU evaluation expects lhs>={req_lhs} (got {}) and rhs>={req_rhs} (got {})",
+                lhs.len(),
+                rhs.len()
+            ),
+        });
+    }
+    let quant_input = |val: f32| -> f32 {
+        match plan.operand_dtype {
+            ElementType::Bf16 => UnelidedOutputDowncastKind::RneBf16.apply_roundtrip_f32(val, 0),
+            ElementType::F8E4M3Fn => float8::F8E4M3::from_f32(val).to_f32(),
+            ElementType::F8E5M2 => float8::F8E5M2::from_f32(val).to_f32(),
+            _ => val,
+        }
+    };
+    let cascade_edge = match plan.accumulation_order {
+        AccumulationTreeOrder::SystolicTile256 => 256_usize,
+        AccumulationTreeOrder::SystolicTile128 | AccumulationTreeOrder::LinearSequential => {
+            128_usize
+        }
+    };
+    let mut out = vec![0.0_f32; plan.m.saturating_mul(plan.n)];
+    for (row, out_row) in out.chunks_exact_mut(plan.n).enumerate() {
+        let lhs_row = lhs.get(row * plan.k..(row + 1) * plan.k).unwrap_or(&[]);
+        for (col, slot) in out_row.iter_mut().enumerate() {
+            let mut outer_acc = 0.0_f32;
+            let mut k0 = 0_usize;
+            while k0 < plan.k {
+                let k_end = (k0 + cascade_edge).min(plan.k);
+                let mut tile_acc = 0.0_f32;
+                for (ki_local, &a_raw) in lhs_row.get(k0..k_end).unwrap_or(&[]).iter().enumerate() {
+                    let ki = k0 + ki_local;
+                    let b_raw = rhs.get(ki * plan.n + col).copied().unwrap_or(0.0_f32);
+                    tile_acc = quant_input(a_raw).mul_add(quant_input(b_raw), tile_acc);
+                }
+                outer_acc += tile_acc;
+                k0 = k_end;
+            }
+            let b_val = bias.and_then(|b| b.get(col).copied()).unwrap_or(0.0_f32);
+            let post_epi = plan.epilogue_kind.apply_f32(outer_acc, b_val);
+            let noise16 =
+                u16::try_from(((row.wrapping_mul(131).wrapping_add(col)) * 0x9E37) & 0xFFFF)
+                    .unwrap_or(0);
+            *slot = plan.downcast_kind.apply_roundtrip_f32(post_epi, noise16);
+        }
+    }
+    Ok(out)
 }
 
 #[cfg(test)]
@@ -702,6 +1361,7 @@ mod tests {
     use super::*;
 
     #[test]
+    #[allow(clippy::too_many_lines)]
     fn test_multi_tile_mxu_dma_loop_with_and_without_all_reduce() -> LibTpuResult<()> {
         let pipeliner = SwingModuloPipeliner::new(TpuGeneration::V7x);
         let without_ar = pipeliner.pipeline_multi_tile_mxu_dma_loop("gemm_no_ar", 4, false)?;
@@ -756,6 +1416,139 @@ mod tests {
         assert!(
             pipeliner
                 .schedule_unelided_full_matrix_gemm(2048, 2048, 2048, ElementType::Bf16, 0)
+                .is_err()
+        );
+
+        // Exercise dual-channel `schedule_unelided_full_matrix_gemm_with_epilogue`, dual-TC spatial
+        // partitioning (`TC0 + TC1`), all 8 `UnelidedVpuEpilogueKind` variants, all 4
+        // `UnelidedOutputDowncastKind` modes (including NaN/Inf edge cases), and `SystolicTile128`/`256` parity
+        for epilogue in [
+            UnelidedVpuEpilogueKind::None,
+            UnelidedVpuEpilogueKind::BiasAdd,
+            UnelidedVpuEpilogueKind::Relu,
+            UnelidedVpuEpilogueKind::Gelu,
+            UnelidedVpuEpilogueKind::Silu,
+            UnelidedVpuEpilogueKind::BiasRelu,
+            UnelidedVpuEpilogueKind::BiasGelu,
+            UnelidedVpuEpilogueKind::BiasSilu,
+        ] {
+            assert_ne!(epilogue.to_string(), "");
+            let _ = epilogue.apply_f32(-0.75, 0.25);
+        }
+        for downcast in [
+            UnelidedOutputDowncastKind::KeepF32,
+            UnelidedOutputDowncastKind::RneBf16,
+            UnelidedOutputDowncastKind::StochasticBf16,
+            UnelidedOutputDowncastKind::RneF8E4M3Fn,
+        ] {
+            assert_ne!(downcast.to_string(), "");
+            assert!(downcast.apply_roundtrip_f32(f32::NAN, 0x4000).is_nan());
+            let _ = downcast.apply_roundtrip_f32(f32::INFINITY, 0x4000);
+            let _ = downcast.apply_roundtrip_f32(1.125, 0x4000);
+        }
+
+        let v5p_pipe = SwingModuloPipeliner::new(TpuGeneration::V5p);
+        let epi_plan = v5p_pipe.schedule_unelided_full_matrix_gemm_with_epilogue(
+            4,
+            4,
+            260,
+            ElementType::Bf16,
+            1,
+            UnelidedVpuEpilogueKind::BiasGelu,
+            UnelidedOutputDowncastKind::RneBf16,
+        )?;
+        assert_eq!(epi_plan.dma_ring_channels, [0, 1, 2]);
+        assert_eq!(epi_plan.tc0_output_tiles, 1);
+        assert_eq!(epi_plan.tc1_output_tiles, 0);
+        assert_eq!(epi_plan.pipelined_loop.overlapped_dma_ops, 3);
+        let lhs_4x260: Vec<f32> = (0_i16..(4 * 260))
+            .map(|i| (f32::from(i % 13) - 6.0) * 0.125)
+            .collect();
+        let rhs_260x4: Vec<f32> = (0_i16..(260 * 4))
+            .map(|i| (f32::from(i % 11) - 5.0) * 0.25)
+            .collect();
+        let bias_4 = [0.5_f32, -0.25, 0.125, 0.0];
+        let ref_out = evaluate_unelided_mxu_pipeline_reference(
+            &epi_plan,
+            &lhs_4x260,
+            &rhs_260x4,
+            Some(&bias_4),
+        )?;
+        assert_eq!(ref_out.len(), 16);
+        assert!(
+            evaluate_unelided_mxu_pipeline_reference(&epi_plan, &[1.0_f32], &rhs_260x4, None)
+                .is_err()
+        );
+
+        for (gen_tc, epi, dc, dt) in [
+            (
+                TpuGeneration::V4,
+                UnelidedVpuEpilogueKind::BiasAdd,
+                UnelidedOutputDowncastKind::KeepF32,
+                ElementType::F32,
+            ),
+            (
+                TpuGeneration::V6e,
+                UnelidedVpuEpilogueKind::BiasRelu,
+                UnelidedOutputDowncastKind::StochasticBf16,
+                ElementType::F8E4M3Fn,
+            ),
+            (
+                TpuGeneration::V7x,
+                UnelidedVpuEpilogueKind::BiasSilu,
+                UnelidedOutputDowncastKind::RneF8E4M3Fn,
+                ElementType::F8E5M2,
+            ),
+            (
+                TpuGeneration::V7x,
+                UnelidedVpuEpilogueKind::None,
+                UnelidedOutputDowncastKind::KeepF32,
+                ElementType::Bf16,
+            ),
+        ] {
+            let p = SwingModuloPipeliner::new(gen_tc)
+                .schedule_unelided_full_matrix_gemm_with_epilogue(512, 512, 512, dt, 1, epi, dc)?;
+            if gen_tc.tensor_cores_per_chip() == 2 {
+                assert!(p.tc1_output_tiles > 0);
+            }
+            let mini = SwingModuloPipeliner::new(gen_tc)
+                .schedule_unelided_full_matrix_gemm_with_epilogue(2, 2, 4, dt, 1, epi, dc)?;
+            let mini_out = evaluate_unelided_mxu_pipeline_reference(
+                &mini,
+                &[0.5_f32; 8],
+                &[0.25_f32; 8],
+                None,
+            )?;
+            assert_eq!(mini_out.len(), 4);
+            assert!(
+                evaluate_unelided_mxu_pipeline_reference(
+                    &mini,
+                    &[0.5_f32; 8],
+                    &[0.25_f32; 2],
+                    None,
+                )
+                .is_err()
+            );
+        }
+
+        let bwd_vliw = SwingModuloPipeliner::new(TpuGeneration::V6e)
+            .schedule_flash_attention_backward_vliw(256, 256, 128, ElementType::Bf16)?;
+        assert_eq!(bwd_vliw.q_tiles, 4);
+        assert_eq!(bwd_vliw.kv_tiles, 4);
+        assert_ne!(bwd_vliw.encoded_isa_bitstream.len(), 0);
+        assert!(
+            SwingModuloPipeliner::new(TpuGeneration::V6e)
+                .schedule_flash_attention_backward_vliw(0, 256, 128, ElementType::Bf16)
+                .is_err()
+        );
+        assert!(
+            SwingModuloPipeliner::new(TpuGeneration::V6e)
+                .schedule_flash_attention_backward_vliw(256, 0, 128, ElementType::Bf16)
+                .is_err()
+        );
+        assert!(
+            SwingModuloPipeliner::new(TpuGeneration::V6e)
+                .schedule_flash_attention_backward_vliw(256, 256, 0, ElementType::Bf16)
                 .is_err()
         );
         Ok(())

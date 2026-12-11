@@ -2303,6 +2303,95 @@ pub unsafe extern "C" fn libtpu_rs_query_phase5_telemetry(
     )
 }
 
+/// C-ABI `152`-byte per-chip hardware `PMU` & systolic `XSpace` counter snapshot (`LibTpuPmuTelemetrySnapshot`).
+pub type LibTpuPmuTelemetrySnapshot = libtpu_core::runtime_state::TpuPmuTelemetrySnapshot;
+
+const _: () = assert!(size_of::<LibTpuPmuTelemetrySnapshot>() == 152);
+
+/// Copies a `152`-byte [`LibTpuPmuTelemetrySnapshot`] for `device_id` (`0..64`) into `out_snapshot`
+/// (`libtpu_rs_get_pmu_telemetry_snapshot`).
+///
+/// # Arguments
+///
+/// * `device_id` - Target logical TPU device ordinal (`0..64`).
+/// * `out_snapshot` - Output pointer receiving the `152`-byte [`LibTpuPmuTelemetrySnapshot`].
+///
+/// # Safety
+///
+/// `out_snapshot` must be null or point to a writable [`LibTpuPmuTelemetrySnapshot`] value.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn libtpu_rs_get_pmu_telemetry_snapshot(
+    device_id: u32,
+    out_snapshot: *mut LibTpuPmuTelemetrySnapshot,
+) -> LibTpuCStatus {
+    crate::pjrt_helpers::ffi_catch_unwind(
+        LibTpuCStatus {
+            code: 13,
+            message: std::ptr::null_mut(),
+        },
+        || {
+            if out_snapshot.is_null() {
+                return c_status_err(&LibTpuError::NullPointer {
+                    parameter: "out_snapshot",
+                });
+            }
+            match libtpu_core::runtime_state::global_shared_runtime_state()
+                .pmu_telemetry_snapshot(DeviceId(device_id))
+            {
+                Ok(snap) => {
+                    // SAFETY: `out_snapshot` was verified non-null above.
+                    unsafe {
+                        *out_snapshot = snap;
+                    }
+                    c_status_ok()
+                }
+                Err(err) => c_status_err(&err),
+            }
+        },
+    )
+}
+
+/// C-ABI `48`-byte `VFIO_IOMMU_MAP_DMA` / `GASKET` BAR2 hugepage pinning snapshot (`LibTpuVfioBar2PinningStats`).
+pub type LibTpuVfioBar2PinningStats = libtpu_core::runtime_state::VfioBar2PinningStats;
+
+const _: () = assert!(size_of::<LibTpuVfioBar2PinningStats>() == 48);
+
+/// Copies a `48`-byte [`LibTpuVfioBar2PinningStats`] snapshot into `out_stats`
+/// (`libtpu_rs_get_vfio_bar2_stats`).
+///
+/// # Arguments
+///
+/// * `out_stats` - Output pointer receiving the `48`-byte [`LibTpuVfioBar2PinningStats`].
+///
+/// # Safety
+///
+/// `out_stats` must be null or point to a writable [`LibTpuVfioBar2PinningStats`] value.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn libtpu_rs_get_vfio_bar2_stats(
+    out_stats: *mut LibTpuVfioBar2PinningStats,
+) -> LibTpuCStatus {
+    crate::pjrt_helpers::ffi_catch_unwind(
+        LibTpuCStatus {
+            code: 13,
+            message: std::ptr::null_mut(),
+        },
+        || {
+            if out_stats.is_null() {
+                return c_status_err(&LibTpuError::NullPointer {
+                    parameter: "out_stats",
+                });
+            }
+            let stats =
+                libtpu_core::runtime_state::global_shared_runtime_state().vfio_bar2_pinning_stats();
+            // SAFETY: `out_stats` was verified non-null above.
+            unsafe {
+                *out_stats = stats;
+            }
+            c_status_ok()
+        },
+    )
+}
+
 /// Sets the process-wide default [`libtpu_core::compiler::AutotuneLevel`] (`0`, `1`, or `2`)
 /// (`libtpu_rs_set_autotune_level`).
 ///
@@ -4374,6 +4463,23 @@ mod tests {
             let mut frontier_snap = LibTpuSiliconFrontierTelemetry::default();
             assert_eq!(
                 libtpu_rs_query_silicon_frontier_telemetry(ptr::addr_of_mut!(frontier_snap)).code,
+                0
+            );
+            libtpu_rs_status_free(libtpu_rs_get_pmu_telemetry_snapshot(0, ptr::null_mut()));
+            let mut pmu_snap = LibTpuPmuTelemetrySnapshot::default();
+            libtpu_rs_status_free(libtpu_rs_get_pmu_telemetry_snapshot(
+                64,
+                ptr::addr_of_mut!(pmu_snap),
+            ));
+            assert_eq!(
+                libtpu_rs_get_pmu_telemetry_snapshot(0, ptr::addr_of_mut!(pmu_snap)).code,
+                0
+            );
+            assert!(pmu_snap.total_step_cycles >= 1_000);
+            libtpu_rs_status_free(libtpu_rs_get_vfio_bar2_stats(ptr::null_mut()));
+            let mut bar2_stats = LibTpuVfioBar2PinningStats::default();
+            assert_eq!(
+                libtpu_rs_get_vfio_bar2_stats(ptr::addr_of_mut!(bar2_stats)).code,
                 0
             );
             assert!(libtpu_rs_buffer_is_deleted(ptr::null()));

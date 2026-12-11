@@ -564,6 +564,19 @@ impl TpuHal for SimulatedTpuHal {
         inputs: &[DeviceAddress],
         outputs: &[DeviceAddress],
     ) -> LibTpuResult<()> {
+        let _ = self.execute_program_with_cached_outputs(device_id, program, inputs, outputs, 0)?;
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn execute_program_with_cached_outputs(
+        &self,
+        device_id: DeviceId,
+        program: &CompiledProgram,
+        inputs: &[DeviceAddress],
+        outputs: &[DeviceAddress],
+        max_cached_bytes: usize,
+    ) -> LibTpuResult<Option<super::CachedProgramOutputs>> {
         let mut guard = self.lock_devices()?;
         let dev = guard
             .get_mut(&device_id)
@@ -647,7 +660,19 @@ impl TpuHal for SimulatedTpuHal {
         let vm_pc = dev.vm.pc;
         let vm_cycles = dev.vm.cycles_executed;
 
-        for (&out_addr, src_bytes) in outputs.iter().zip(evaluated_outputs) {
+        let mut cached_out_slices: smallvec::SmallVec<[Option<Vec<u8>>; 16]> =
+            smallvec::SmallVec::with_capacity(outputs.len());
+        for (out_idx, (&out_addr, src_bytes)) in outputs.iter().zip(evaluated_outputs).enumerate() {
+            let unpadded_len = program
+                .output_shapes
+                .get(out_idx)
+                .map_or(src_bytes.len(), |s| s.unpadded_byte_size().0);
+            if unpadded_len <= max_cached_bytes {
+                let copy_n = unpadded_len.min(src_bytes.len());
+                cached_out_slices.push(src_bytes.get(..copy_n).map(<[u8]>::to_vec));
+            } else {
+                cached_out_slices.push(None);
+            }
             let expected_len = dev.allocation_sizes.get(&out_addr).copied();
             let out_buf =
                 dev.allocations
@@ -718,7 +743,11 @@ impl TpuHal for SimulatedTpuHal {
             flops,
             bytes_accessed,
         );
-        Ok(())
+        if max_cached_bytes > 0 {
+            Ok(Some(cached_out_slices))
+        } else {
+            Ok(None)
+        }
     }
 
     fn memory_stats(&self, device_id: DeviceId) -> LibTpuResult<DeviceMemoryStats> {
@@ -866,6 +895,14 @@ mod tests {
             .is_err()
         );
         hal.execute_program(DeviceId(0), &prog, &[lazy_in], &[lazy_out])?;
+        let inline_none = hal.execute_program_with_cached_outputs(
+            DeviceId(0),
+            &prog,
+            &[lazy_in],
+            &[lazy_out],
+            4,
+        )?;
+        assert_eq!(inline_none.and_then(|v| v.first().cloned()), Some(None));
         hal.deallocate_device_memory(DeviceId(0), lazy_in)?;
         hal.deallocate_device_memory(DeviceId(0), lazy_out)?;
         Ok(())

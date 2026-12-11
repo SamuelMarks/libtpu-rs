@@ -521,14 +521,27 @@ def test_maturin_backend_hooks_and_wheel_injection(tmp_path: Path) -> None:
         zf.writestr("libtpu-0.0.54.dist-info/RECORD", b"")
     mb.inject_dropin_binaries_into_wheel(linux_whl, tmp_path)
 
-    # Standard GIL vs free-threaded (`Py_GIL_DISABLED == 1`) config settings injection.
-    with patch("sysconfig.get_config_var", return_value=0):
+    # Standard GIL vs free-threaded (`Py_GIL_DISABLED == 1`) + `LIBTPU_WHEEL_COMPATIBILITY` tag.
+    with (
+        patch.dict("os.environ", {"LIBTPU_WHEEL_COMPATIBILITY": ""}, clear=False),
+        patch("sysconfig.get_config_var", return_value=0),
+    ):
         assert mb._is_free_threaded_python() is False
         assert mb._effective_config_settings(None) is None
         assert mb._effective_config_settings({"build-args": "--locked"}) == {
             "build-args": "--locked"
         }
-    with patch("sysconfig.get_config_var", return_value=1):
+    with (
+        patch.dict("os.environ", {"LIBTPU_WHEEL_COMPATIBILITY": "manylinux_2_28"}, clear=False),
+        patch("sysconfig.get_config_var", return_value=0),
+    ):
+        assert mb._effective_config_settings(None) == {
+            "build-args": ["--compatibility", "manylinux_2_28"]
+        }
+    with (
+        patch.dict("os.environ", {"LIBTPU_WHEEL_COMPATIBILITY": ""}, clear=False),
+        patch("sysconfig.get_config_var", return_value=1),
+    ):
         assert mb._is_free_threaded_python() is True
         eff_none = mb._effective_config_settings(None)
         assert eff_none == {
@@ -549,6 +562,32 @@ def test_maturin_backend_hooks_and_wheel_injection(tmp_path: Path) -> None:
                 "--features=extension-module,freethreaded",
             ]
         }
+
+    # Verify `verify_built_wheel_release_budgets` across valid and all failure branches.
+    budget_report = mb.verify_built_wheel_release_budgets(valid_whl)
+    assert budget_report["wheel_bytes"] > 0
+    assert budget_report["shared_lib_bytes"] == len(b"PJRT_BIN")
+    with pytest.raises(RuntimeError, match="does not exist"):
+        mb.verify_built_wheel_release_budgets(tmp_path / "missing.whl")
+    with pytest.raises(RuntimeError, match="exceeds budget"):
+        mb.verify_built_wheel_release_budgets(valid_whl, max_wheel_bytes=1)
+    with pytest.raises(RuntimeError, match="RECORD"):
+        mb.verify_built_wheel_release_budgets(no_rec_whl)
+    with pytest.raises(RuntimeError, match="missing libtpu/libtpu.so"):
+        mb.verify_built_wheel_release_budgets(no_c_whl)
+    with pytest.raises(RuntimeError, match="Bundled libtpu/libtpu.so"):
+        mb.verify_built_wheel_release_budgets(valid_whl, max_shared_lib_bytes=1)
+
+    corrupt_rec_whl = tmp_path / "corrupt_record.whl"
+    with zipfile.ZipFile(corrupt_rec_whl, "w") as zf:
+        zf.writestr("libtpu/libtpu.so", b"SO")
+        zf.writestr("libtpu/sdk.so", b"SDK")
+        zf.writestr(
+            "libtpu-0.0.54.dist-info/RECORD",
+            "\nlibtpu/libtpu.so,sha256=BAD_DIGEST,2\nlibtpu-0.0.54.dist-info/RECORD,,\n",
+        )
+    with pytest.raises(RuntimeError, match="RECORD digest/size mismatch"):
+        mb.verify_built_wheel_release_budgets(corrupt_rec_whl)
 
     # PEP 517 wrapper pass-throughs.
     mock_maturin = MagicMock()
@@ -685,3 +724,119 @@ def test_0_0_54_tcmalloc_configure_and_megascale_error_digest(
     sdk_debug.unregister_debug_callback(digest_cb_id)
     sdk_debug._trigger_debug_callback_for_test(is_megascale_error_digest=True)
     assert len(received) == 2
+
+
+def test_phase6_pmu_telemetry_vfio_bar2_stepwatch_and_megascale_stall(tmp_path: Path) -> None:
+    """Verifies `PmuTelemetrySnapshot`, `VfioBar2PinningStats`, `Stepwatch` PMU, and `sdk.debug`.
+
+    Args:
+        tmp_path: Pytest temporary directory fixture.
+    """
+    import libtpu.sdk.debug as sdk_debug
+    import libtpu.sdk.diagnostics as sdk_diag
+    from libtpu.sdk import tpumonitoring, tpuz
+
+    pmu0 = tpumonitoring.get_pmu_telemetry_snapshot(0)
+    assert pmu0.device_id == 0
+    assert pmu0.total_step_cycles >= 1_000
+    assert 0.0 <= pmu0.mxu_utilization_pct() <= 100.0
+    assert 0.0 <= pmu0.hbm_occupancy_pct() <= 100.0
+    assert pmu0.hbm_bw_gbps() > 0.0
+    assert pmu0.sc_dedup_ratio() >= 1.0
+
+    # Cover active `sc_unique_ids > 0` branch on `sc_dedup_ratio()`
+    active_sc_pmu = tpuz.PmuTelemetrySnapshot(
+        device_id=0,
+        mxu_utilization_bps=9850,
+        hbm_occupancy_bps=7500,
+        mxu_busy_cycles=9850,
+        vpu_busy_cycles=2500,
+        total_step_cycles=10000,
+        hbm_read_bytes=65536,
+        hbm_write_bytes=65536,
+        hbm_bw_gbps_x100=120000,
+        vmem_bank_conflict_stalls=25_000,
+        vmem_peak_bytes=1_048_576,
+        sc_unique_ids=128,
+        sc_coalesced_updates=512,
+        sc_spmem_dma_cycles=600,
+        ici_tx_bytes=262_144,
+        ici_rx_bytes=262_144,
+        ici_credit_stall_cycles=30_000,
+        ici_fec_corrected=1,
+        h2d_pinned_bytes=16_777_216,
+        h2d_zero_copy_hits=2,
+        h2d_hugepage_arena_hits=4,
+    )
+    assert active_sc_pmu.sc_dedup_ratio() == 4.0
+
+    with pytest.raises(libtpu.TpuError):
+        tpumonitoring.get_pmu_telemetry_snapshot(-1)
+    with pytest.raises(libtpu.TpuError):
+        tpuz.get_pmu_telemetry_snapshot(64)
+
+    bar2 = tpuz.get_vfio_bar2_stats()
+    assert bar2.within_vma_budget(2) is True
+
+    # Stepwatch PMU stall trigger evaluation: healthy vs VMEM vs ICI credit stalls
+    healthy_pmu = tpumonitoring.PmuTelemetrySnapshot(
+        device_id=0,
+        mxu_utilization_bps=9500,
+        hbm_occupancy_bps=5000,
+        mxu_busy_cycles=9500,
+        vpu_busy_cycles=2000,
+        total_step_cycles=10000,
+        hbm_read_bytes=4096,
+        hbm_write_bytes=4096,
+        hbm_bw_gbps_x100=10000,
+        vmem_bank_conflict_stalls=0,
+        vmem_peak_bytes=65536,
+        sc_unique_ids=0,
+        sc_coalesced_updates=0,
+        sc_spmem_dma_cycles=0,
+        ici_tx_bytes=0,
+        ici_rx_bytes=0,
+        ici_credit_stall_cycles=0,
+        ici_fec_corrected=0,
+        h2d_pinned_bytes=0,
+        h2d_zero_copy_hits=0,
+        h2d_hugepage_arena_hits=0,
+    )
+    assert sdk_diag.evaluate_stepwatch_pmu_stall_triggers(healthy_pmu) == []
+    both_trigs = sdk_diag.evaluate_stepwatch_pmu_stall_triggers(active_sc_pmu)
+    assert len(both_trigs) == 2
+
+    stall_pb_no_meta = tmp_path / "stall_empty.pb"
+    stall_pb_no_meta.write_bytes(b"")
+    # 1. `include_live_pmu_triggers=True` with healthy PMU -> no `artifact_metadata` synthesized
+    with patch.object(sdk_diag, "get_pmu_telemetry_snapshot", return_value=healthy_pmu):
+        rep_healthy = sdk_diag.read_stall_summaries(
+            stall_pb_no_meta, include_live_pmu_triggers=True
+        )
+        assert "artifact_metadata" not in rep_healthy
+    # 2. `include_live_pmu_triggers=True` with stalled PMU and no prior metadata -> synthesizes it
+    with patch.object(sdk_diag, "get_pmu_telemetry_snapshot", return_value=active_sc_pmu):
+        rep_synth = sdk_diag.read_stall_summaries(stall_pb_no_meta, include_live_pmu_triggers=True)
+        assert "artifact_metadata" in rep_synth
+        assert len(rep_synth["artifact_metadata"]["triggers"]) == 2
+    # 3. `include_live_pmu_triggers=True` with stalled PMU and existing metadata -> extends triggers
+    stall_pb_with_meta = tmp_path / "stall_with_meta.pb"
+    # Field 2 (wire type 2) -> empty StallArtifactMetadata submessage `b"\x12\x02\x08\x01"`
+    stall_pb_with_meta.write_bytes(b"\x12\x02\x08\x01")
+    with patch.object(sdk_diag, "get_pmu_telemetry_snapshot", return_value=active_sc_pmu):
+        rep_ext = sdk_diag.read_stall_summaries(stall_pb_with_meta, include_live_pmu_triggers=True)
+        assert "artifact_metadata" in rep_ext
+        assert len(rep_ext["artifact_metadata"]["triggers"]) == 2
+
+    # MegascaleErrorDigestEvent PMU stall synthesis: healthy (None), ICI stall, and VMEM stall
+    with patch.object(sdk_debug, "get_pmu_telemetry_snapshot", return_value=healthy_pmu):
+        assert sdk_debug.synthesize_pmu_stall_megascale_digest() is None
+    ici_digest = sdk_debug.synthesize_pmu_stall_megascale_digest(active_sc_pmu)
+    assert ici_digest is not None
+    assert ici_digest.payload.potential_cause == "PMU_ICI_CREDIT_BACKPRESSURE"
+    vmem_only_pmu = tpumonitoring.PmuTelemetrySnapshot(
+        **{**healthy_pmu.__dict__, "vmem_bank_conflict_stalls": 25_000}
+    )
+    vmem_digest = sdk_debug.synthesize_pmu_stall_megascale_digest(vmem_only_pmu)
+    assert vmem_digest is not None
+    assert vmem_digest.payload.potential_cause == "PMU_VMEM_BANK_CONFLICT_STALL"

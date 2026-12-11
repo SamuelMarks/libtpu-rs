@@ -60,6 +60,17 @@ static_assert(sizeof(PJRT_RawBuffer_CopyRaw_Args) == 56,
               "PJRT_RawBuffer_CopyRaw_Args must be 56 bytes");
 static_assert(offsetof(PJRT_RawBuffer_CopyRaw_Args, event) == 48,
               "PJRT_RawBuffer_CopyRaw_Args::event offset");
+static_assert(sizeof(LibTpuPmuTelemetrySnapshot) == 152,
+              "LibTpuPmuTelemetrySnapshot must be 152 bytes");
+static_assert(offsetof(LibTpuPmuTelemetrySnapshot, mxu_busy_cycles) == 8,
+              "LibTpuPmuTelemetrySnapshot::mxu_busy_cycles offset");
+static_assert(offsetof(LibTpuPmuTelemetrySnapshot, h2d_hugepage_arena_hits) ==
+                  144,
+              "LibTpuPmuTelemetrySnapshot::h2d_hugepage_arena_hits offset");
+static_assert(sizeof(LibTpuVfioBar2PinningStats) == 48,
+              "LibTpuVfioBar2PinningStats must be 48 bytes");
+static_assert(offsetof(LibTpuVfioBar2PinningStats, pinned_bytes_total) == 16,
+              "LibTpuVfioBar2PinningStats::pinned_bytes_total offset");
 
 /**
  * @brief Constructs a `std::string` safely when `ptr` may be `nullptr` or
@@ -2494,6 +2505,22 @@ Result<SiliconFrontierTelemetry> query_silicon_frontier_telemetry() noexcept {
   SiliconFrontierTelemetry snap{};
   (void)libtpu_rs_query_silicon_frontier_telemetry(&snap);
   return Result<SiliconFrontierTelemetry>(snap);
+}
+
+Result<PmuTelemetrySnapshot>
+query_pmu_telemetry_snapshot(uint32_t device_id) noexcept {
+  PmuTelemetrySnapshot snap{};
+  Status st(libtpu_rs_get_pmu_telemetry_snapshot(device_id, &snap));
+  if (!st.is_ok()) {
+    return Result<PmuTelemetrySnapshot>(static_cast<Status &&>(st));
+  }
+  return Result<PmuTelemetrySnapshot>(snap);
+}
+
+Result<VfioBar2PinningStats> query_vfio_bar2_stats() noexcept {
+  VfioBar2PinningStats stats{};
+  (void)libtpu_rs_get_vfio_bar2_stats(&stats);
+  return Result<VfioBar2PinningStats>(stats);
 }
 
 } // namespace libtpu

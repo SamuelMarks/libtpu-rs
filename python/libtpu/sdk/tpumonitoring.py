@@ -10,6 +10,7 @@ import ctypes
 import os
 import types
 from collections.abc import Sequence
+from dataclasses import dataclass
 from pathlib import Path
 
 import libtpu
@@ -704,7 +705,7 @@ def get_graduation_telemetry() -> GraduationTelemetry:
     """
     sdk_mod = libtpu.load_native_sdk_module()
     raw: list[int] = list(sdk_mod.get_graduation_telemetry())
-    cdll = ctypes.CDLL(libtpu.get_library_path())
+    cdll = _bind_sdk_cdll()
     cdll.libtpu_rs_query_graduation_telemetry.argtypes = [ctypes.POINTER(_CGraduationTelemetry)]
     cdll.libtpu_rs_query_graduation_telemetry.restype = ctypes.c_uint64
     c_snap = _CGraduationTelemetry()
@@ -833,7 +834,7 @@ def get_silicon_frontier_telemetry() -> SiliconFrontierTelemetry:
     """
     sdk_mod = libtpu.load_native_sdk_module()
     raw: list[int] = list(sdk_mod.get_silicon_frontier_telemetry())
-    cdll = ctypes.CDLL(libtpu.get_library_path())
+    cdll = _bind_sdk_cdll()
     cdll.libtpu_rs_query_silicon_frontier_telemetry.argtypes = [
         ctypes.POINTER(_CSiliconFrontierTelemetry)
     ]
@@ -854,4 +855,251 @@ def get_silicon_frontier_telemetry() -> SiliconFrontierTelemetry:
         megatron_tp_fusions=int(c_snap.megatron_tp_fusions) + int(raw[10]),
         unelided_silicon_flops_retired=int(c_snap.unelided_silicon_flops_retired) + int(raw[11]),
         elided_algebraic_flops_retired=int(c_snap.elided_algebraic_flops_retired) + int(raw[12]),
+    )
+
+
+@dataclass(frozen=True)
+class PmuTelemetrySnapshot:
+    """Hardware `PMU` & systolic `XSpace` counter snapshot across all 6 `PmuCounterDomain` planes.
+
+    Attributes:
+        device_id: Logical TPU device ordinal (`0..64`).
+        mxu_utilization_bps: `MXU` systolic utilization in basis points (`0..=10000`).
+        hbm_occupancy_bps: `HBM` bandwidth occupancy vs. SKU peak in basis points (`0..=10000`).
+        mxu_busy_cycles: Active systolic `MXU` multiply-accumulate cycles.
+        vpu_busy_cycles: Active `VPU` vector / `EUP` pipeline cycles.
+        total_step_cycles: Total elapsed device step clock cycles.
+        hbm_read_bytes: Cumulative `HBM` read byte volume.
+        hbm_write_bytes: Cumulative `HBM` write byte volume.
+        hbm_bw_gbps_x100: Effective `HBM` bandwidth in hundredths of `GB/s` (`GB/s * 100`).
+        vmem_bank_conflict_stalls: Cumulative `VMEM` scratchpad SRAM bank-conflict stall cycles.
+        vmem_peak_bytes: High-water mark of scoped `VMEM` scratchpad bytes used.
+        sc_unique_ids: Deduplicated unique embedding row IDs processed by `SC0..SC3`.
+        sc_coalesced_updates: Raw COO scatter updates coalesced by `SC0..SC3`.
+        sc_spmem_dma_cycles: Active `SC0..SC3` `SPMEM` DMA clock cycles.
+        ici_tx_bytes: Cumulative outbound `ICI` router payload bytes across ports `0..6`.
+        ici_rx_bytes: Cumulative inbound `ICI` router payload bytes across ports `0..6`.
+        ici_credit_stall_cycles: Cumulative `ICI` virtual-channel credit backpressure stall cycles.
+        ici_fec_corrected: Cumulative corrected optical `ICI` FEC symbol errors.
+        h2d_pinned_bytes: Cumulative H2D bytes transferred via pinned `VFIO` BAR2 / hugepage slabs.
+        h2d_zero_copy_hits: Cumulative zero-copy direct BAR2 P2P and buffer-donation hits.
+        h2d_hugepage_arena_hits: Cumulative `HugepageStagingPool` arena hits.
+    """
+
+    device_id: int
+    mxu_utilization_bps: int
+    hbm_occupancy_bps: int
+    mxu_busy_cycles: int
+    vpu_busy_cycles: int
+    total_step_cycles: int
+    hbm_read_bytes: int
+    hbm_write_bytes: int
+    hbm_bw_gbps_x100: int
+    vmem_bank_conflict_stalls: int
+    vmem_peak_bytes: int
+    sc_unique_ids: int
+    sc_coalesced_updates: int
+    sc_spmem_dma_cycles: int
+    ici_tx_bytes: int
+    ici_rx_bytes: int
+    ici_credit_stall_cycles: int
+    ici_fec_corrected: int
+    h2d_pinned_bytes: int
+    h2d_zero_copy_hits: int
+    h2d_hugepage_arena_hits: int
+
+    def mxu_utilization_pct(self) -> float:
+        """Returns `MXU` systolic utilization percentage (`0.0..=100.0`).
+
+        Returns:
+            `MXU` utilization percentage (`mxu_utilization_bps / 100.0`).
+        """
+        return float(self.mxu_utilization_bps) / 100.0
+
+    def hbm_occupancy_pct(self) -> float:
+        """Returns `HBM` bandwidth occupancy percentage (`0.0..=100.0`).
+
+        Returns:
+            `HBM` bandwidth occupancy percentage (`hbm_occupancy_bps / 100.0`).
+        """
+        return float(self.hbm_occupancy_bps) / 100.0
+
+    def hbm_bw_gbps(self) -> float:
+        """Returns effective `HBM` bandwidth in `GB/s`.
+
+        Returns:
+            Effective `HBM` bandwidth (`hbm_bw_gbps_x100 / 100.0`).
+        """
+        return float(self.hbm_bw_gbps_x100) / 100.0
+
+    def sc_dedup_ratio(self) -> float:
+        """Returns the `SparseCore` COO/CSR duplicate-ID coalescing ratio (`>= 1.0`).
+
+        Returns:
+            Coalescing ratio (`sc_coalesced_updates / sc_unique_ids`, or `1.0` when idle).
+        """
+        if self.sc_unique_ids <= 0:
+            return 1.0
+        return float(self.sc_coalesced_updates) / float(self.sc_unique_ids)
+
+
+class _CPmuTelemetrySnapshot(ctypes.Structure):
+    """C ABI structure matching `LibTpuPmuTelemetrySnapshot` (`152` bytes)."""
+
+    _fields_ = [
+        ("device_id", ctypes.c_uint32),
+        ("mxu_utilization_bps", ctypes.c_uint16),
+        ("hbm_occupancy_bps", ctypes.c_uint16),
+        ("mxu_busy_cycles", ctypes.c_uint64),
+        ("vpu_busy_cycles", ctypes.c_uint64),
+        ("total_step_cycles", ctypes.c_uint64),
+        ("hbm_read_bytes", ctypes.c_uint64),
+        ("hbm_write_bytes", ctypes.c_uint64),
+        ("hbm_bw_gbps_x100", ctypes.c_uint64),
+        ("vmem_bank_conflict_stalls", ctypes.c_uint64),
+        ("vmem_peak_bytes", ctypes.c_uint64),
+        ("sc_unique_ids", ctypes.c_uint64),
+        ("sc_coalesced_updates", ctypes.c_uint64),
+        ("sc_spmem_dma_cycles", ctypes.c_uint64),
+        ("ici_tx_bytes", ctypes.c_uint64),
+        ("ici_rx_bytes", ctypes.c_uint64),
+        ("ici_credit_stall_cycles", ctypes.c_uint64),
+        ("ici_fec_corrected", ctypes.c_uint64),
+        ("h2d_pinned_bytes", ctypes.c_uint64),
+        ("h2d_zero_copy_hits", ctypes.c_uint64),
+        ("h2d_hugepage_arena_hits", ctypes.c_uint64),
+    ]
+
+
+class _CLibTpuCStatus(ctypes.Structure):
+    """C ABI structure matching `LibTpuCStatus` (`16` bytes on 64-bit)."""
+
+    _fields_ = [
+        ("code", ctypes.c_int32),
+        ("message", ctypes.c_void_p),
+    ]
+
+
+def get_pmu_telemetry_snapshot(device_id: int = 0) -> PmuTelemetrySnapshot:
+    """Queries the 6-domain `PmuTelemetrySnapshot` for `device_id` (`0..64`).
+
+    Args:
+        device_id: Logical TPU device ordinal (`0..64`).
+
+    Returns:
+        Populated `PmuTelemetrySnapshot` instance.
+
+    Raises:
+        libtpu.TpuError: If `device_id < 0` or `device_id >= 64`.
+    """
+    if device_id < 0:
+        raise libtpu.TpuError(3, f"device_id must be non-negative, got {device_id}")
+    sdk_mod = libtpu.load_native_sdk_module()
+    try:
+        raw: list[int] = list(sdk_mod.get_pmu_telemetry_snapshot(device_id))
+    except sdk_mod.TpuError as exc:
+        raise libtpu.TpuError(int(exc.args[0]), str(exc.args[1])) from exc
+    cdll = _bind_sdk_cdll()
+    cdll.libtpu_rs_get_pmu_telemetry_snapshot.argtypes = [
+        ctypes.c_uint32,
+        ctypes.POINTER(_CPmuTelemetrySnapshot),
+    ]
+    cdll.libtpu_rs_get_pmu_telemetry_snapshot.restype = _CLibTpuCStatus
+    c_snap = _CPmuTelemetrySnapshot()
+    cdll.libtpu_rs_get_pmu_telemetry_snapshot(ctypes.c_uint32(device_id), ctypes.byref(c_snap))
+    return PmuTelemetrySnapshot(
+        device_id=device_id,
+        mxu_utilization_bps=max(int(c_snap.mxu_utilization_bps), int(raw[1])),
+        hbm_occupancy_bps=max(int(c_snap.hbm_occupancy_bps), int(raw[2])),
+        mxu_busy_cycles=max(int(c_snap.mxu_busy_cycles), int(raw[3])),
+        vpu_busy_cycles=max(int(c_snap.vpu_busy_cycles), int(raw[4])),
+        total_step_cycles=max(int(c_snap.total_step_cycles), int(raw[5])),
+        hbm_read_bytes=max(int(c_snap.hbm_read_bytes), int(raw[6])),
+        hbm_write_bytes=max(int(c_snap.hbm_write_bytes), int(raw[7])),
+        hbm_bw_gbps_x100=max(int(c_snap.hbm_bw_gbps_x100), int(raw[8])),
+        vmem_bank_conflict_stalls=max(int(c_snap.vmem_bank_conflict_stalls), int(raw[9])),
+        vmem_peak_bytes=max(int(c_snap.vmem_peak_bytes), int(raw[10])),
+        sc_unique_ids=max(int(c_snap.sc_unique_ids), int(raw[11])),
+        sc_coalesced_updates=max(int(c_snap.sc_coalesced_updates), int(raw[12])),
+        sc_spmem_dma_cycles=max(int(c_snap.sc_spmem_dma_cycles), int(raw[13])),
+        ici_tx_bytes=max(int(c_snap.ici_tx_bytes), int(raw[14])),
+        ici_rx_bytes=max(int(c_snap.ici_rx_bytes), int(raw[15])),
+        ici_credit_stall_cycles=max(int(c_snap.ici_credit_stall_cycles), int(raw[16])),
+        ici_fec_corrected=max(int(c_snap.ici_fec_corrected), int(raw[17])),
+        h2d_pinned_bytes=max(int(c_snap.h2d_pinned_bytes), int(raw[18])),
+        h2d_zero_copy_hits=max(int(c_snap.h2d_zero_copy_hits), int(raw[19])),
+        h2d_hugepage_arena_hits=max(int(c_snap.h2d_hugepage_arena_hits), int(raw[20])),
+    )
+
+
+@dataclass(frozen=True)
+class VfioBar2PinningStats:
+    """`VFIO_IOMMU_MAP_DMA` / `GASKET` BAR2 hugepage pinning statistics (`VfioBar2PinningStats`).
+
+    Attributes:
+        pinned_windows_active: Number of active pinned BAR2 hugepage windows across chips.
+        numa_bound_arenas: Number of per-chip arenas bound strictly to chip-local NUMA sockets.
+        max_bar_vmas_per_chip: Peak BAR VMA count observed on any single chip (`<= 2`).
+        pinned_bytes_total: Total bytes currently pinned across active BAR2 windows.
+        direct_p2p_transfers: Count of `>= 16 MiB` H2D transfers routed through direct BAR2 P2P.
+        direct_p2p_bytes: Cumulative payload bytes transferred via direct BAR2 P2P windows.
+        hugepage_fallback_transfers: Count of H2D transfers routed via `HugepageStagingPool`.
+    """
+
+    pinned_windows_active: int
+    numa_bound_arenas: int
+    max_bar_vmas_per_chip: int
+    pinned_bytes_total: int
+    direct_p2p_transfers: int
+    direct_p2p_bytes: int
+    hugepage_fallback_transfers: int
+
+    def within_vma_budget(self, max_vmas_per_chip: int = 2) -> bool:
+        """Returns `True` if `max_bar_vmas_per_chip` is within `max_vmas_per_chip`.
+
+        Args:
+            max_vmas_per_chip: Maximum permitted BAR VMAs per chip (defaults to `2`).
+
+        Returns:
+            `True` when `max_bar_vmas_per_chip <= max_vmas_per_chip`.
+        """
+        return self.max_bar_vmas_per_chip <= max_vmas_per_chip
+
+
+class _CVfioBar2PinningStats(ctypes.Structure):
+    """C ABI structure matching `LibTpuVfioBar2PinningStats` (`48` bytes)."""
+
+    _fields_ = [
+        ("pinned_windows_active", ctypes.c_uint32),
+        ("numa_bound_arenas", ctypes.c_uint32),
+        ("max_bar_vmas_per_chip", ctypes.c_uint32),
+        ("reserved_pad", ctypes.c_uint32),
+        ("pinned_bytes_total", ctypes.c_uint64),
+        ("direct_p2p_transfers", ctypes.c_uint64),
+        ("direct_p2p_bytes", ctypes.c_uint64),
+        ("hugepage_fallback_transfers", ctypes.c_uint64),
+    ]
+
+
+def get_vfio_bar2_stats() -> VfioBar2PinningStats:
+    """Queries the `VfioBar2PinningStats` snapshot across CDLL and PyO3 runtime states.
+
+    Returns:
+        Populated `VfioBar2PinningStats` instance.
+    """
+    sdk_mod = libtpu.load_native_sdk_module()
+    raw: list[int] = list(sdk_mod.get_vfio_bar2_stats())
+    cdll = _bind_sdk_cdll()
+    cdll.libtpu_rs_get_vfio_bar2_stats.argtypes = [ctypes.POINTER(_CVfioBar2PinningStats)]
+    cdll.libtpu_rs_get_vfio_bar2_stats.restype = _CLibTpuCStatus
+    c_stats = _CVfioBar2PinningStats()
+    cdll.libtpu_rs_get_vfio_bar2_stats(ctypes.byref(c_stats))
+    return VfioBar2PinningStats(
+        pinned_windows_active=max(int(c_stats.pinned_windows_active), int(raw[0])),
+        numa_bound_arenas=max(int(c_stats.numa_bound_arenas), int(raw[1])),
+        max_bar_vmas_per_chip=max(int(c_stats.max_bar_vmas_per_chip), int(raw[2])),
+        pinned_bytes_total=max(int(c_stats.pinned_bytes_total), int(raw[3])),
+        direct_p2p_transfers=int(c_stats.direct_p2p_transfers) + int(raw[4]),
+        direct_p2p_bytes=int(c_stats.direct_p2p_bytes) + int(raw[5]),
+        hugepage_fallback_transfers=int(c_stats.hugepage_fallback_transfers) + int(raw[6]),
     )

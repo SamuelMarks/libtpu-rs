@@ -11,10 +11,13 @@ use super::{
     KernelDriverMode, PllLockStatusFlags, PostFlrMicrocodeDescriptor,
 };
 use crate::error::{LibTpuError, LibTpuResult};
+use crate::runtime_state::{SharedTpuRuntimeState, TpuPmuTelemetrySnapshot};
 use crate::types::{
-    ChipCoordinates, ClockIslandMask, DeviceId, HibFirmwareSlotId, HibRevisionId,
-    MicrocodeImageVersion, MmioOffset, PciBdfAddress, PciDeviceId, PxcClockIslandMask,
-    TpuGeneration, VfioFlrResetState,
+    BasisPointsUtilization, ChipCoordinates, ClockIslandMask, DeviceId, FirmwareBlobSourceKind,
+    HibFirmwareSlotId, HibRevisionId, IciCreditBackpressureCycles, MicrocodeImageVersion,
+    MmioOffset, PciBdfAddress, PciDeviceId, PcieCompletionTimeoutUs, PmuCounterDomain,
+    PmuCycleCount, PxcClockIslandMask, ResetOnOpenPolicy, TpuGeneration, VfioFlrResetState,
+    VmemBankConflictStalls,
 };
 use std::path::Path;
 
@@ -560,6 +563,86 @@ pub fn read_sysfs_accel_flag(
     raw.trim().parse::<u8>().ok()
 }
 
+/// Configures `<sysfs_accel_root>/accel<accel_ordinal>/device/reset_on_open` according to
+/// `requested_policy` prior to character-device open, returning `(effective_policy, previous_flag)`.
+///
+/// When `requested_policy` is [`ResetOnOpenPolicy::PreserveUngatedClockIslands`] and `sysfs` is
+/// writable, clears `reset_on_open` to `0` so opening `/dev/accel<N>` preserves already-ungated
+/// `PXC_CSRS` / `VXC_CSRS` / `GXC_CSRS` clock islands. When `sysfs` is read-only on a guest VM,
+/// degrades cleanly to [`ResetOnOpenPolicy::ReadOnlySysfsLocked`].
+///
+/// # Arguments
+///
+/// * `sysfs_accel_root` - Root `/sys/class/accel` directory (or synthetic test directory).
+/// * `accel_ordinal` - Zero-based `/dev/accel<N>` chip ordinal.
+/// * `requested_policy` - Desired [`ResetOnOpenPolicy`] prior to device acquisition.
+#[must_use]
+pub fn configure_sysfs_reset_on_open_policy(
+    sysfs_accel_root: &Path,
+    accel_ordinal: u32,
+    requested_policy: ResetOnOpenPolicy,
+) -> (ResetOnOpenPolicy, Option<u8>) {
+    let previous = read_sysfs_accel_flag(sysfs_accel_root, accel_ordinal, "reset_on_open");
+    let attr_path = sysfs_accel_root
+        .join(format!("accel{accel_ordinal}"))
+        .join("device")
+        .join("reset_on_open");
+    match requested_policy {
+        ResetOnOpenPolicy::ReadOnlySysfsLocked => {
+            (ResetOnOpenPolicy::ReadOnlySysfsLocked, previous)
+        }
+        ResetOnOpenPolicy::PreserveUngatedClockIslands => match previous {
+            None | Some(0) => (ResetOnOpenPolicy::PreserveUngatedClockIslands, previous),
+            Some(prev) => {
+                let _ = std::fs::write(&attr_path, b"0\n");
+                if read_sysfs_accel_flag(sysfs_accel_root, accel_ordinal, "reset_on_open")
+                    == Some(0)
+                {
+                    (ResetOnOpenPolicy::PreserveUngatedClockIslands, Some(prev))
+                } else {
+                    (ResetOnOpenPolicy::ReadOnlySysfsLocked, Some(prev))
+                }
+            }
+        },
+        ResetOnOpenPolicy::TriggerKernelReset => match previous {
+            Some(0) => {
+                let _ = std::fs::write(&attr_path, b"1\n");
+                if read_sysfs_accel_flag(sysfs_accel_root, accel_ordinal, "reset_on_open")
+                    == Some(1)
+                {
+                    (ResetOnOpenPolicy::TriggerKernelReset, Some(0))
+                } else {
+                    (ResetOnOpenPolicy::ReadOnlySysfsLocked, Some(0))
+                }
+            }
+            None | Some(_) => (ResetOnOpenPolicy::TriggerKernelReset, previous),
+        },
+    }
+}
+
+/// Restores `<sysfs_accel_root>/accel<accel_ordinal>/device/reset_on_open` to `previous_flag`
+/// (when `Some`) during graceful teardown prior to `is_device_owned == 0` verification.
+///
+/// # Arguments
+///
+/// * `sysfs_accel_root` - Root `/sys/class/accel` directory (or synthetic test directory).
+/// * `accel_ordinal` - Zero-based `/dev/accel<N>` chip ordinal.
+/// * `previous_flag` - Prior `reset_on_open` byte sampled before open (`None` if absent).
+pub fn restore_sysfs_reset_on_open(
+    sysfs_accel_root: &Path,
+    accel_ordinal: u32,
+    previous_flag: Option<u8>,
+) {
+    if let Some(flag) = previous_flag {
+        let attr_path = sysfs_accel_root
+            .join(format!("accel{accel_ordinal}"))
+            .join("device")
+            .join("reset_on_open");
+        let payload = if flag == 0 { &b"0\n"[..] } else { &b"1\n"[..] };
+        let _ = std::fs::write(attr_path, payload);
+    }
+}
+
 /// Verifies that `<sysfs_accel_root>/accel<0..chip_count>/device/is_device_owned` all report `0`
 /// after graceful teardown (`PJRT_Client_Destroy` / `Drop`).
 ///
@@ -743,6 +826,30 @@ pub trait SequencerBringUpPort {
 /// Dependency-injected BAR0/HIB microcode loading & staging port (`MicrocodeUploadPort`)
 /// validating `MicrocodeDigestBlake3` integrity before BAR0/BAR2 firmware slot activation.
 pub trait MicrocodeUploadPort {
+    /// Returns the provenance classification ([`FirmwareBlobSourceKind`]) for blobs loaded by this port.
+    fn firmware_source_kind(&self) -> FirmwareBlobSourceKind {
+        FirmwareBlobSourceKind::InjectedTestImage
+    }
+
+    /// Returns the ordered host filesystem / `sysfs` paths searched for `(generation, slot)`
+    /// when reporting [`LibTpuError::MicrocodeFirmwareDiscoveryError`].
+    ///
+    /// # Arguments
+    ///
+    /// * `generation` - Target Cloud TPU hardware generation (`V2..=V7x`).
+    /// * `slot` - Target BAR0/HIB firmware staging slot (`0..8`).
+    fn searched_firmware_paths(
+        &self,
+        generation: TpuGeneration,
+        slot: HibFirmwareSlotId,
+    ) -> Vec<String> {
+        let leaf = format!("tpu_{}_slot{}.bin", generation.short_name(), slot.as_u8());
+        vec![
+            format!("/lib/firmware/google/{leaf}"),
+            format!("/lib/firmware/updates/google/{leaf}"),
+        ]
+    }
+
     /// Loads the post-FLR HIB management-controller firmware blob for `(generation, slot)`.
     ///
     /// Returns `Ok(None)` when firmware blobs are absent on restricted guests so
@@ -796,8 +903,12 @@ pub struct PostFlrMicrocodeHandshakeReport {
     pub firmware_slot: HibFirmwareSlotId,
     /// Microcode image version word (`(major << 16) | minor`).
     pub image_version: MicrocodeImageVersion,
-    /// Whether a verified firmware blob was staged (`false` when absent on restricted guests).
+    /// Whether a verified firmware blob was staged (`false` when absent or warm-attached).
     pub firmware_staged: bool,
+    /// Provenance of the active microcode or pre-ungated silicon state (`None` when host fallback is selected).
+    pub firmware_source: Option<FirmwareBlobSourceKind>,
+    /// Active [`ResetOnOpenPolicy`] applied during this attach sequence.
+    pub active_reset_policy: ResetOnOpenPolicy,
     /// Whether physical systolic `MXU` silicon execution graduated to active status.
     pub physical_mxu_graduated: bool,
     /// Sampled 64-bit `HIB_FW_STATUS` CSR word (`0` when firmware blob was absent).
@@ -815,6 +926,10 @@ pub struct AsicSequencerBringUpConfig {
     pub device_id: DeviceId,
     /// Target Cloud TPU hardware generation (`V2..=V7x`).
     pub generation: TpuGeneration,
+    /// Non-reset warm-attach vs. kernel-reset open policy (`ResetOnOpenPolicy`).
+    pub reset_on_open_policy: ResetOnOpenPolicy,
+    /// Maximum `PCIe` MMIO poll completion deadline in microseconds (`PcieCompletionTimeoutUs`).
+    pub completion_timeout: PcieCompletionTimeoutUs,
     /// Host DMA descriptor ring base IOVA programmed into `HIB_DMA_HOST_QUEUE_BASE`.
     pub dma_queue_base_iova: u64,
     /// Host DMA descriptor ring entry capacity programmed into `HIB_DMA_HOST_QUEUE_SIZE`.
@@ -843,6 +958,8 @@ impl AsicSequencerBringUpConfig {
         Self {
             device_id,
             generation,
+            reset_on_open_policy: ResetOnOpenPolicy::PreserveUngatedClockIslands,
+            completion_timeout: PcieCompletionTimeoutUs(50_000),
             dma_queue_base_iova: 0x1000_0000,
             dma_queue_entries: 64,
             gasket_total_pt_entries: 4096,
@@ -1113,16 +1230,34 @@ impl AsicSequencerBringUpMachine {
     ) -> LibTpuResult<u64> {
         let cfg = self.config;
         let max_attempts = cfg.poll_max_attempts.max(1);
+        let max_budget_us = u64::from(cfg.completion_timeout.as_u32()).max(1);
         let mut backoff_us = cfg.initial_backoff_us.max(1);
         let mut observed_raw = 0_u64;
         for attempt in 0..max_attempts {
+            let devsta = port.read_pcie_device_status_u16()?;
+            if (devsta & (PCIE_DEVSTA_FATAL_ERR | PCIE_DEVSTA_UNSUPP_REQ)) != 0 {
+                return Err(LibTpuError::HibSequencerHandshakeFailed {
+                    device_id: cfg.device_id.0,
+                    generation: cfg.generation.short_name(),
+                    hib_status_csr: u64::from(devsta),
+                    pll_lock_csr: observed_raw,
+                    reason: format!(
+                        "Aborted BAR0 CSR poll at {:#x} due to PCIe Device Status fault ({devsta:#06x})",
+                        status_csr.0
+                    ),
+                });
+            }
             observed_raw = port.read_bar0_u64(status_csr)?;
             if (observed_raw & required_mask) == required_mask {
                 return Ok(observed_raw);
             }
+            if *total_backoff_us >= max_budget_us {
+                break;
+            }
             if attempt + 1 < max_attempts {
-                port.sleep_backoff_us(backoff_us);
-                *total_backoff_us = total_backoff_us.saturating_add(backoff_us);
+                let step_us = backoff_us.min(max_budget_us.saturating_sub(*total_backoff_us));
+                port.sleep_backoff_us(step_us);
+                *total_backoff_us = total_backoff_us.saturating_add(step_us);
                 backoff_us = (backoff_us.saturating_mul(2)).min(1_000);
             }
         }
@@ -1501,6 +1636,49 @@ impl AsicSequencerBringUpMachine {
 
         let Some(blob) = microcode_port.load_firmware_blob(cfg.generation, desc.firmware_slot)?
         else {
+            let resident_fw_status = port.read_bar0_u64(desc.hib_fw_status_csr)?;
+            let expected_ver = u64::from(desc.image_version.as_u32());
+            let mailbox_fw_ready = (resident_fw_status & 0x1) != 0
+                && ((resident_fw_status >> 16) & 0xFFFF_FFFF) == expected_ver;
+            let warm_preserve_ready = cfg.reset_on_open_policy
+                == ResetOnOpenPolicy::PreserveUngatedClockIslands
+                && reset_state == VfioFlrResetState::PreInitializedReady;
+            if warm_preserve_ready || mailbox_fw_ready {
+                let source_kind = if mailbox_fw_ready {
+                    FirmwareBlobSourceKind::HibMailboxResident
+                } else {
+                    FirmwareBlobSourceKind::PreUngatedHardware
+                };
+                let mut report = self.execute_dyn(port).map_err(|err| {
+                    let observed_islands = port
+                        .read_bar0_u64(MmioOffset(rmap.clock_island_status_csr))
+                        .unwrap_or(pre_islands);
+                    LibTpuError::post_flr_microcode_handshake_failed(
+                        cfg.device_id.0,
+                        desc.chip_family,
+                        flr_label,
+                        resident_fw_status,
+                        observed_islands,
+                        expected_hex.clone(),
+                        format!("Warm/mailbox sequencer graduation failed: {err}"),
+                    )
+                })?;
+                report.reset_state = reset_state;
+                return Ok(PostFlrMicrocodeHandshakeReport {
+                    device_id: cfg.device_id,
+                    generation: cfg.generation,
+                    reset_state,
+                    firmware_slot: desc.firmware_slot,
+                    image_version: desc.image_version,
+                    firmware_staged: false,
+                    firmware_source: Some(source_kind),
+                    active_reset_policy: cfg.reset_on_open_policy,
+                    physical_mxu_graduated: report.sequencer_ready,
+                    observed_hib_fw_status_csr: resident_fw_status,
+                    observed_pxc_clock_island_mask: PxcClockIslandMask(report.ungated_islands.0),
+                    bring_up_report: Some(report),
+                });
+            }
             return Ok(PostFlrMicrocodeHandshakeReport {
                 device_id: cfg.device_id,
                 generation: cfg.generation,
@@ -1508,8 +1686,10 @@ impl AsicSequencerBringUpMachine {
                 firmware_slot: desc.firmware_slot,
                 image_version: desc.image_version,
                 firmware_staged: false,
+                firmware_source: None,
+                active_reset_policy: cfg.reset_on_open_policy,
                 physical_mxu_graduated: false,
-                observed_hib_fw_status_csr: 0,
+                observed_hib_fw_status_csr: resident_fw_status,
                 observed_pxc_clock_island_mask: PxcClockIslandMask(pre_islands),
                 bring_up_report: None,
             });
@@ -1578,11 +1758,280 @@ impl AsicSequencerBringUpMachine {
             firmware_slot: desc.firmware_slot,
             image_version: desc.image_version,
             firmware_staged: true,
+            firmware_source: Some(microcode_port.firmware_source_kind()),
+            active_reset_policy: cfg.reset_on_open_policy,
             physical_mxu_graduated: report.sequencer_ready,
             observed_hib_fw_status_csr: fw_status,
             observed_pxc_clock_island_mask: PxcClockIslandMask(report.ungated_islands.0),
             bring_up_report: Some(report),
         })
+    }
+}
+
+/// BAR0 `PMU` CSR byte offset for active `MXU` systolic multiply-accumulate cycles (`0x0401_2000`).
+pub const BAR0_CSR_PMU_MXU_BUSY_CYCLES: MmioOffset = MmioOffset(0x0401_2000);
+/// BAR0 `PMU` CSR byte offset for active `VPU` vector / `EUP` pipeline cycles (`0x0401_2008`).
+pub const BAR0_CSR_PMU_VPU_BUSY_CYCLES: MmioOffset = MmioOffset(0x0401_2008);
+/// BAR0 `PMU` CSR byte offset for total elapsed `TensorCore` step clock cycles (`0x0401_2010`).
+pub const BAR0_CSR_PMU_TOTAL_STEP_CYCLES: MmioOffset = MmioOffset(0x0401_2010);
+/// BAR0 `PMU` CSR byte offset for cumulative `HBM2e`/`HBM3` read bytes (`0x0401_2018`).
+pub const BAR0_CSR_PMU_HBM_READ_BYTES: MmioOffset = MmioOffset(0x0401_2018);
+/// BAR0 `PMU` CSR byte offset for cumulative `HBM2e`/`HBM3` write bytes (`0x0401_2020`).
+pub const BAR0_CSR_PMU_HBM_WRITE_BYTES: MmioOffset = MmioOffset(0x0401_2020);
+/// BAR0 `PMU` CSR byte offset for `VMEM` scratchpad SRAM bank-conflict stall cycles (`0x0401_2028`).
+pub const BAR0_CSR_PMU_VMEM_CONFLICT_STALLS: MmioOffset = MmioOffset(0x0401_2028);
+/// BAR0 `PMU` CSR byte offset for scoped `VMEM` scratchpad high-water bytes (`0x0401_2030`).
+pub const BAR0_CSR_PMU_VMEM_PEAK_BYTES: MmioOffset = MmioOffset(0x0401_2030);
+/// BAR0 `PMU` CSR byte offset for `SC0..SC3` deduplicated unique embedding IDs (`0x0401_2038`).
+pub const BAR0_CSR_PMU_SC_UNIQUE_IDS: MmioOffset = MmioOffset(0x0401_2038);
+/// BAR0 `PMU` CSR byte offset for `SC0..SC3` coalesced COO scatter updates (`0x0401_2040`).
+pub const BAR0_CSR_PMU_SC_COALESCED_UPDATES: MmioOffset = MmioOffset(0x0401_2040);
+/// BAR0 `PMU` CSR byte offset for `SC0..SC3` active `SPMEM` DMA cycles (`0x0401_2048`).
+pub const BAR0_CSR_PMU_SC_SPMEM_DMA_CYCLES: MmioOffset = MmioOffset(0x0401_2048);
+/// BAR0 `PMU` CSR byte offset for optical/electrical `ICI` outbound TX bytes (`0x0401_2050`).
+pub const BAR0_CSR_PMU_ICI_TX_BYTES: MmioOffset = MmioOffset(0x0401_2050);
+/// BAR0 `PMU` CSR byte offset for optical/electrical `ICI` inbound RX bytes (`0x0401_2058`).
+pub const BAR0_CSR_PMU_ICI_RX_BYTES: MmioOffset = MmioOffset(0x0401_2058);
+/// BAR0 `PMU` CSR byte offset for `ICI` virtual-channel credit backpressure stall cycles (`0x0401_2060`).
+pub const BAR0_CSR_PMU_ICI_CREDIT_STALLS: MmioOffset = MmioOffset(0x0401_2060);
+/// BAR0 `PMU` CSR byte offset for corrected optical `ICI` FEC symbol errors (`0x0401_2068`).
+pub const BAR0_CSR_PMU_ICI_FEC_CORRECTED: MmioOffset = MmioOffset(0x0401_2068);
+
+/// Dependency-injected hardware `PMU` counter sampling port (`PmuCounterReaderPort`).
+///
+/// Enables deterministic hardware-free testing of BAR0 `PMU` CSR sampling, `PCIe` completion-abort
+/// (`0xFFFF_FFFF_FFFF_FFFF`) error propagation, and cycle-accurate architectural synthesis across all
+/// six [`PmuCounterDomain`] hardware planes.
+pub trait PmuCounterReaderPort: Send + Sync + std::fmt::Debug {
+    /// Reads a single 64-bit BAR0 `PMU` counter word for `(device_id, domain, csr_offset)`.
+    ///
+    /// # Arguments
+    ///
+    /// * `device_id` - Logical TPU [`DeviceId`] being sampled.
+    /// * `domain` - Hardware [`PmuCounterDomain`] owning `csr_offset`.
+    /// * `csr_offset` - Physical BAR0 `PMU` [`MmioOffset`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LibTpuError::HardwarePmuTelemetryError`] if the MMIO read fails or returns the
+    /// `PCIe` master-abort / link-down sentinel `u64::MAX`.
+    fn sample_pmu_domain_counter(
+        &self,
+        device_id: DeviceId,
+        domain: PmuCounterDomain,
+        csr_offset: MmioOffset,
+    ) -> LibTpuResult<PmuCycleCount>;
+
+    /// Samples all six [`PmuCounterDomain`] planes for `device_id`, publishes the resulting
+    /// [`TpuPmuTelemetrySnapshot`] (`152` bytes) into `runtime_state`, and returns it.
+    ///
+    /// # Arguments
+    ///
+    /// * `device_id` - Logical TPU [`DeviceId`] (`0..64`).
+    /// * `generation` - Target [`TpuGeneration`] providing peak HBM bandwidth specs.
+    /// * `runtime_state` - [`SharedTpuRuntimeState`] receiving the sampled snapshot.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LibTpuError::DeviceNotFound`] if `device_id.0 >= 64`, or
+    /// [`LibTpuError::HardwarePmuTelemetryError`] on any BAR0 `PMU` CSR read fault.
+    fn sample_chip_pmu_telemetry(
+        &self,
+        device_id: DeviceId,
+        generation: TpuGeneration,
+        runtime_state: &SharedTpuRuntimeState,
+    ) -> LibTpuResult<TpuPmuTelemetrySnapshot>;
+}
+
+/// BAR0 `PMU` hardware counter sampler wrapping any [`Bar0CsrReader`] (`Bar0PmuCounterSampler`).
+#[derive(Debug, Clone)]
+pub struct Bar0PmuCounterSampler<R> {
+    /// Underlying BAR0 CSR MMIO reader (`MappedBarAperture`, `VirtualVfioGasketDevice`, or mock).
+    pub reader: R,
+}
+
+impl<R> Bar0PmuCounterSampler<R> {
+    /// Creates a new [`Bar0PmuCounterSampler`] bound to `reader`.
+    ///
+    /// # Arguments
+    ///
+    /// * `reader` - Underlying [`Bar0CsrReader`] implementation.
+    #[must_use]
+    pub const fn new(reader: R) -> Self {
+        Self { reader }
+    }
+}
+
+/// Ordered 14-register BAR0 `PMU` CSR sampling table pairing each register with its owning [`PmuCounterDomain`].
+const BAR0_PMU_REGISTER_TABLE: [(PmuCounterDomain, MmioOffset); 14] = [
+    (
+        PmuCounterDomain::MxuSystolicArray,
+        BAR0_CSR_PMU_MXU_BUSY_CYCLES,
+    ),
+    (
+        PmuCounterDomain::VpuVectorPipeline,
+        BAR0_CSR_PMU_VPU_BUSY_CYCLES,
+    ),
+    (
+        PmuCounterDomain::MxuSystolicArray,
+        BAR0_CSR_PMU_TOTAL_STEP_CYCLES,
+    ),
+    (
+        PmuCounterDomain::HbmMemoryController,
+        BAR0_CSR_PMU_HBM_READ_BYTES,
+    ),
+    (
+        PmuCounterDomain::HbmMemoryController,
+        BAR0_CSR_PMU_HBM_WRITE_BYTES,
+    ),
+    (
+        PmuCounterDomain::VmemScratchpadBanks,
+        BAR0_CSR_PMU_VMEM_CONFLICT_STALLS,
+    ),
+    (
+        PmuCounterDomain::VmemScratchpadBanks,
+        BAR0_CSR_PMU_VMEM_PEAK_BYTES,
+    ),
+    (
+        PmuCounterDomain::SparseCoreSortDedup,
+        BAR0_CSR_PMU_SC_UNIQUE_IDS,
+    ),
+    (
+        PmuCounterDomain::SparseCoreSortDedup,
+        BAR0_CSR_PMU_SC_COALESCED_UPDATES,
+    ),
+    (
+        PmuCounterDomain::SparseCoreSortDedup,
+        BAR0_CSR_PMU_SC_SPMEM_DMA_CYCLES,
+    ),
+    (
+        PmuCounterDomain::OpticalIciRouter,
+        BAR0_CSR_PMU_ICI_TX_BYTES,
+    ),
+    (
+        PmuCounterDomain::OpticalIciRouter,
+        BAR0_CSR_PMU_ICI_RX_BYTES,
+    ),
+    (
+        PmuCounterDomain::OpticalIciRouter,
+        BAR0_CSR_PMU_ICI_CREDIT_STALLS,
+    ),
+    (
+        PmuCounterDomain::OpticalIciRouter,
+        BAR0_CSR_PMU_ICI_FEC_CORRECTED,
+    ),
+];
+
+impl<R> PmuCounterReaderPort for Bar0PmuCounterSampler<R>
+where
+    R: Bar0CsrReader + Send + Sync + std::fmt::Debug,
+{
+    fn sample_pmu_domain_counter(
+        &self,
+        device_id: DeviceId,
+        domain: PmuCounterDomain,
+        csr_offset: MmioOffset,
+    ) -> LibTpuResult<PmuCycleCount> {
+        let raw = self.reader.read_chip_csr_u64(csr_offset).map_err(|err| {
+            LibTpuError::hardware_pmu_telemetry_error(
+                device_id.0,
+                domain.xstat_prefix(),
+                csr_offset.0,
+                format!("BAR0 PMU CSR read failed: {err}"),
+            )
+        })?;
+        if raw == u64::MAX {
+            return Err(LibTpuError::hardware_pmu_telemetry_error(
+                device_id.0,
+                domain.xstat_prefix(),
+                csr_offset.0,
+                String::from(
+                    "BAR0 PMU CSR returned PCIe completion-abort sentinel (0xFFFF_FFFF_FFFF_FFFF)",
+                ),
+            ));
+        }
+        Ok(PmuCycleCount(raw))
+    }
+
+    fn sample_chip_pmu_telemetry(
+        &self,
+        device_id: DeviceId,
+        generation: TpuGeneration,
+        runtime_state: &SharedTpuRuntimeState,
+    ) -> LibTpuResult<TpuPmuTelemetrySnapshot> {
+        if device_id.0 >= 64 {
+            return Err(LibTpuError::DeviceNotFound {
+                device_id: device_id.0,
+            });
+        }
+        let mut vals = [0_u64; 14];
+        for (dst, &(domain, csr)) in vals.iter_mut().zip(BAR0_PMU_REGISTER_TABLE.iter()) {
+            *dst = self
+                .sample_pmu_domain_counter(device_id, domain, csr)?
+                .as_u64();
+        }
+        let [
+            mxu_busy,
+            vpu_busy,
+            total_cycles,
+            hbm_read,
+            hbm_write,
+            raw_vmem_stalls,
+            vmem_peak,
+            sc_uniq,
+            sc_coal,
+            sc_dma,
+            ici_tx,
+            ici_rx,
+            raw_ici_stalls,
+            ici_fec,
+        ] = vals;
+        let vmem_stalls = VmemBankConflictStalls(raw_vmem_stalls);
+        let ici_stalls = IciCreditBackpressureCycles(raw_ici_stalls);
+
+        if total_cycles == 0 && hbm_read == 0 && hbm_write == 0 && mxu_busy == 0 {
+            let synth = runtime_state.pmu_telemetry_snapshot(device_id)?;
+            runtime_state.record_pmu_telemetry_snapshot(synth);
+            return Ok(synth);
+        }
+
+        let eff_total_cycles = total_cycles.max(mxu_busy).max(1);
+        let mxu_bps = BasisPointsUtilization::from_ratio(mxu_busy, eff_total_cycles).as_u16();
+        let peak_bw_x100 = u64::from(generation.hbm_bandwidth_gbps().max(800)).saturating_mul(100);
+        let total_hbm = hbm_read.saturating_add(hbm_write);
+        let bw_x100 = (total_hbm.saturating_mul(100) / eff_total_cycles).min(peak_bw_x100);
+        let hbm_bps = BasisPointsUtilization::from_ratio(bw_x100, peak_bw_x100).as_u16();
+        let bar2 = runtime_state.vfio_bar2_pinning_stats();
+        let frontier = runtime_state.silicon_frontier_telemetry_snapshot();
+        let (don_hits, _) = runtime_state.buffer_donation_stats();
+
+        let snap = TpuPmuTelemetrySnapshot {
+            device_id: device_id.0,
+            mxu_utilization_bps: mxu_bps,
+            hbm_occupancy_bps: hbm_bps,
+            mxu_busy_cycles: mxu_busy,
+            vpu_busy_cycles: vpu_busy,
+            total_step_cycles: eff_total_cycles,
+            hbm_read_bytes: hbm_read,
+            hbm_write_bytes: hbm_write,
+            hbm_bw_gbps_x100: bw_x100,
+            vmem_bank_conflict_stalls: vmem_stalls.as_u64(),
+            vmem_peak_bytes: vmem_peak,
+            sc_unique_ids: sc_uniq,
+            sc_coalesced_updates: sc_coal,
+            sc_spmem_dma_cycles: sc_dma,
+            ici_tx_bytes: ici_tx,
+            ici_rx_bytes: ici_rx,
+            ici_credit_stall_cycles: ici_stalls.as_u64(),
+            ici_fec_corrected: ici_fec,
+            h2d_pinned_bytes: bar2
+                .direct_p2p_bytes
+                .saturating_add(frontier.hugepage_h2d_staged_bytes),
+            h2d_zero_copy_hits: bar2.direct_p2p_transfers.saturating_add(don_hits),
+            h2d_hugepage_arena_hits: frontier.hugepage_h2d_staging_hits,
+        };
+        runtime_state.record_pmu_telemetry_snapshot(snap);
+        Ok(snap)
     }
 }
 
@@ -1787,6 +2236,9 @@ mod tests {
                 }
                 return Ok(self.initial_islands);
             }
+            if self.fault_site == 10 {
+                return Err(LibTpuError::DeviceNotFound { device_id: 0 });
+            }
             Ok(0)
         }
 
@@ -1853,10 +2305,56 @@ mod tests {
         }
     }
 
+    /// Mock bring-up port simulating pre-loaded HIB mailbox firmware (`HibMailboxResident`).
+    struct MailboxReadyHarness(MockPostFlrHarness);
+
+    impl SequencerBringUpPort for MailboxReadyHarness {
+        fn driver_mode(&self) -> KernelDriverMode {
+            self.0.driver_mode()
+        }
+        fn read_reset_on_open(&self) -> LibTpuResult<bool> {
+            self.0.read_reset_on_open()
+        }
+        fn read_pcie_device_status_u16(&self) -> LibTpuResult<u16> {
+            if self.0.in_bring_up && self.0.pcie_devsta != 0 {
+                return Ok(self.0.pcie_devsta);
+            }
+            Ok(0)
+        }
+        fn read_bar0_u64(&self, offset: MmioOffset) -> LibTpuResult<u64> {
+            let desc = PostFlrMicrocodeDescriptor::for_generation(self.0.generation);
+            if offset == desc.hib_fw_status_csr {
+                return Ok((u64::from(desc.image_version.as_u32()) << 16) | 0x1);
+            }
+            self.0.read_bar0_u64(offset)
+        }
+        fn write_bar0_u64(&mut self, offset: MmioOffset, value: u64) -> LibTpuResult<()> {
+            self.0.write_bar0_u64(offset, value)
+        }
+        fn read_bar2_u64(&self, offset: MmioOffset) -> LibTpuResult<u64> {
+            self.0.read_bar2_u64(offset)
+        }
+        fn write_bar2_u64(&mut self, offset: MmioOffset, value: u64) -> LibTpuResult<()> {
+            self.0.write_bar2_u64(offset, value)
+        }
+        fn partition_gasket_page_tables(
+            &mut self,
+            total_entries: u64,
+            simple_entries: u64,
+        ) -> LibTpuResult<u64> {
+            self.0
+                .partition_gasket_page_tables(total_entries, simple_entries)
+        }
+        fn sleep_backoff_us(&mut self, delay_us: u64) {
+            self.0.sleep_backoff_us(delay_us);
+        }
+    }
+
     /// Exercises `CleanColdBoot`, `ResetOnOpenTriggered`, `PreInitializedReady`, `Unsupported Request`,
     /// digest mismatch, missing-firmware fallback, firmware status error, and PLL timeout across
     /// `V4`, `V5e`, `V5p`, `V6e`, and `V7x`.
     #[test]
+    #[allow(clippy::too_many_lines)]
     fn test_post_flr_microcode_handshake_all_generations_and_faults() {
         for generation in [
             TpuGeneration::V4,
@@ -1949,12 +2447,12 @@ mod tests {
             ));
         }
 
-        // 9. Exercise all remaining I/O error propagation sites (`fault_site` 1..=9)
+        // 9. Exercise all remaining I/O error propagation sites (`fault_site` 1..=10)
         let machine = AsicSequencerBringUpMachine::new(AsicSequencerBringUpConfig::for_device(
             DeviceId(0),
             TpuGeneration::V5e,
         ));
-        for site in 1_u8..=9_u8 {
+        for site in 1_u8..=10_u8 {
             let mut p_err = MockPostFlrHarness::healthy(TpuGeneration::V5e);
             let mut m_err = MockPostFlrHarness::healthy(TpuGeneration::V5e);
             p_err.fault_site = site;
@@ -1962,11 +2460,397 @@ mod tests {
             if site == 9 {
                 p_err.pll_locked_bits = 0;
             }
+            if site == 10 {
+                m_err.firmware_blob = None;
+            }
             assert!(
                 machine
                     .execute_post_flr_microcode_handshake(&mut p_err, &mut m_err)
                     .is_err()
             );
         }
+
+        // 10. Warm non-reset (`PreUngatedHardware`), mailbox-resident (`HibMailboxResident`),
+        //     bounded `PcieCompletionTimeoutUs` poll deadline, and `configure_sysfs_reset_on_open_policy`
+        let v6_islands = ClockIslandPowerFlags::required_for_generation(TpuGeneration::V6e).bits();
+        let mut warm_cfg = AsicSequencerBringUpConfig::for_device(DeviceId(0), TpuGeneration::V6e);
+        warm_cfg.poll_max_attempts = 4;
+        warm_cfg.completion_timeout = PcieCompletionTimeoutUs(5);
+        let warm_machine = AsicSequencerBringUpMachine::new(warm_cfg);
+
+        let mut p_warm = MockPostFlrHarness::healthy(TpuGeneration::V6e);
+        p_warm.reset_on_open = false;
+        p_warm.initial_islands = v6_islands;
+        let mut m_warm = MockPostFlrHarness::healthy(TpuGeneration::V6e);
+        m_warm.firmware_blob = None;
+        assert_eq!(
+            m_warm.firmware_source_kind(),
+            FirmwareBlobSourceKind::InjectedTestImage
+        );
+        assert_eq!(
+            m_warm
+                .searched_firmware_paths(TpuGeneration::V6e, HibFirmwareSlotId(4))
+                .len(),
+            2
+        );
+        let warm_rep = warm_machine.execute_post_flr_microcode_handshake(&mut p_warm, &mut m_warm);
+        assert_eq!(
+            warm_rep.ok().and_then(|r| r.firmware_source),
+            Some(FirmwareBlobSourceKind::PreUngatedHardware)
+        );
+
+        // Warm graduation failure inside `execute_dyn` (`pll_locked_bits = 0` + `completion_timeout = 5 us`)
+        let mut p_warm_fail = MockPostFlrHarness::healthy(TpuGeneration::V6e);
+        p_warm_fail.reset_on_open = false;
+        p_warm_fail.initial_islands = v6_islands;
+        p_warm_fail.pll_locked_bits = 0;
+        let mut m_warm_fail = MockPostFlrHarness::healthy(TpuGeneration::V6e);
+        m_warm_fail.firmware_blob = None;
+        assert!(matches!(
+            warm_machine.execute_post_flr_microcode_handshake(&mut p_warm_fail, &mut m_warm_fail),
+            Err(LibTpuError::PostFlrMicrocodeHandshakeFailed(_))
+        ));
+
+        // Mailbox-resident microcode (`HibMailboxResident`)
+        let mut p_mb = MailboxReadyHarness(MockPostFlrHarness::healthy(TpuGeneration::V6e));
+        let mut m_mb = MockPostFlrHarness::healthy(TpuGeneration::V6e);
+        m_mb.firmware_blob = None;
+        let mb_rep = warm_machine.execute_post_flr_microcode_handshake(&mut p_mb, &mut m_mb);
+        assert_eq!(
+            mb_rep.ok().and_then(|r| r.firmware_source),
+            Some(FirmwareBlobSourceKind::HibMailboxResident)
+        );
+
+        // Mid-poll `PCIE_DEVSTA_UNSUPP_REQ` inside `poll_bar0_mask_with_backoff`
+        let mut p_mid_ur = MailboxReadyHarness(MockPostFlrHarness::healthy(TpuGeneration::V6e));
+        p_mid_ur.0.pcie_devsta = PCIE_DEVSTA_UNSUPP_REQ;
+        let mut m_mid_ur = MockPostFlrHarness::healthy(TpuGeneration::V6e);
+        m_mid_ur.firmware_blob = None;
+        assert!(matches!(
+            warm_machine.execute_post_flr_microcode_handshake(&mut p_mid_ur, &mut m_mid_ur),
+            Err(LibTpuError::PostFlrMicrocodeHandshakeFailed(_))
+        ));
+
+        // `configure_sysfs_reset_on_open_policy` & `restore_sysfs_reset_on_open` across all policy/sysfs branches
+        let sysfs_dir =
+            std::env::temp_dir().join(format!("libtpu_reset_policy_{}", std::process::id()));
+        let dev0_dir = sysfs_dir.join("accel0").join("device");
+        std::fs::create_dir_all(&dev0_dir).ok();
+
+        // Absent file
+        assert_eq!(
+            configure_sysfs_reset_on_open_policy(
+                &sysfs_dir,
+                0,
+                ResetOnOpenPolicy::PreserveUngatedClockIslands
+            ),
+            (ResetOnOpenPolicy::PreserveUngatedClockIslands, None)
+        );
+        assert_eq!(
+            configure_sysfs_reset_on_open_policy(
+                &sysfs_dir,
+                0,
+                ResetOnOpenPolicy::TriggerKernelReset
+            ),
+            (ResetOnOpenPolicy::TriggerKernelReset, None)
+        );
+        restore_sysfs_reset_on_open(&sysfs_dir, 0, None);
+
+        // Present `1` -> `PreserveUngatedClockIslands` clears to `0`, then `TriggerKernelReset` sets to `1`
+        let rst_file = dev0_dir.join("reset_on_open");
+        std::fs::write(&rst_file, b"1\n").ok();
+        assert_eq!(
+            configure_sysfs_reset_on_open_policy(
+                &sysfs_dir,
+                0,
+                ResetOnOpenPolicy::ReadOnlySysfsLocked
+            ),
+            (ResetOnOpenPolicy::ReadOnlySysfsLocked, Some(1))
+        );
+        assert_eq!(
+            configure_sysfs_reset_on_open_policy(
+                &sysfs_dir,
+                0,
+                ResetOnOpenPolicy::PreserveUngatedClockIslands
+            ),
+            (ResetOnOpenPolicy::PreserveUngatedClockIslands, Some(1))
+        );
+        assert_eq!(
+            configure_sysfs_reset_on_open_policy(
+                &sysfs_dir,
+                0,
+                ResetOnOpenPolicy::PreserveUngatedClockIslands
+            ),
+            (ResetOnOpenPolicy::PreserveUngatedClockIslands, Some(0))
+        );
+        assert_eq!(
+            configure_sysfs_reset_on_open_policy(
+                &sysfs_dir,
+                0,
+                ResetOnOpenPolicy::TriggerKernelReset
+            ),
+            (ResetOnOpenPolicy::TriggerKernelReset, Some(0))
+        );
+        assert_eq!(
+            configure_sysfs_reset_on_open_policy(
+                &sysfs_dir,
+                0,
+                ResetOnOpenPolicy::TriggerKernelReset
+            ),
+            (ResetOnOpenPolicy::TriggerKernelReset, Some(1))
+        );
+        restore_sysfs_reset_on_open(&sysfs_dir, 0, Some(0));
+        assert_eq!(
+            read_sysfs_accel_flag(&sysfs_dir, 0, "reset_on_open"),
+            Some(0)
+        );
+        restore_sysfs_reset_on_open(&sysfs_dir, 0, Some(1));
+        assert_eq!(
+            read_sysfs_accel_flag(&sysfs_dir, 0, "reset_on_open"),
+            Some(1)
+        );
+
+        // Directory masquerading as `reset_on_open` forces `std::fs::write` error (even under root) -> `ReadOnlySysfsLocked`
+        // Wait: `read_sysfs_accel_flag` needs `Some(1)` or `Some(0)` first, so use read-only permissions on Unix!
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(&rst_file, std::fs::Permissions::from_mode(0o444)).ok();
+            let (pol_ro_1, prev_ro_1) = configure_sysfs_reset_on_open_policy(
+                &sysfs_dir,
+                0,
+                ResetOnOpenPolicy::PreserveUngatedClockIslands,
+            );
+            assert_eq!(prev_ro_1, Some(1));
+            assert!(matches!(
+                pol_ro_1,
+                ResetOnOpenPolicy::ReadOnlySysfsLocked
+                    | ResetOnOpenPolicy::PreserveUngatedClockIslands
+            ));
+            std::fs::set_permissions(&rst_file, std::fs::Permissions::from_mode(0o644)).ok();
+            std::fs::write(&rst_file, b"0\n").ok();
+            std::fs::set_permissions(&rst_file, std::fs::Permissions::from_mode(0o444)).ok();
+            let (pol_ro_0, prev_ro_0) = configure_sysfs_reset_on_open_policy(
+                &sysfs_dir,
+                0,
+                ResetOnOpenPolicy::TriggerKernelReset,
+            );
+            assert_eq!(prev_ro_0, Some(0));
+            assert!(matches!(
+                pol_ro_0,
+                ResetOnOpenPolicy::ReadOnlySysfsLocked | ResetOnOpenPolicy::TriggerKernelReset
+            ));
+            std::fs::set_permissions(&rst_file, std::fs::Permissions::from_mode(0o644)).ok();
+        }
+        std::fs::remove_dir_all(&sysfs_dir).ok();
+    }
+
+    /// Mock [`Bar0CsrReader`] backing deterministic unit tests of [`Bar0PmuCounterSampler`].
+    #[derive(Debug, Default)]
+    struct MockBar0PmuCsrReader {
+        /// Map of BAR0 CSR offsets to 64-bit register values.
+        registers: std::collections::BTreeMap<u64, u64>,
+        /// Optional CSR offset forced to fail with [`LibTpuError::DeviceNotFound`].
+        fail_offset: Option<u64>,
+    }
+
+    impl Bar0CsrReader for MockBar0PmuCsrReader {
+        fn read_chip_csr_u64(&self, offset: MmioOffset) -> LibTpuResult<u64> {
+            if self.fail_offset == Some(offset.0) {
+                return Err(LibTpuError::DeviceNotFound { device_id: 0 });
+            }
+            Ok(self.registers.get(&offset.0).copied().unwrap_or(0))
+        }
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn test_bar0_pmu_counter_sampler_all_domains_fallback_and_errors() -> LibTpuResult<()> {
+        let state = SharedTpuRuntimeState::new();
+
+        // 1. All-zero BAR0 PMU registers fall back to deterministic architectural synthesis
+        let zero_sampler = Bar0PmuCounterSampler::new(MockBar0PmuCsrReader::default());
+        assert!(
+            zero_sampler
+                .sample_chip_pmu_telemetry(DeviceId(64), TpuGeneration::V6e, &state)
+                .is_err()
+        );
+        let fallback_snap =
+            zero_sampler.sample_chip_pmu_telemetry(DeviceId(0), TpuGeneration::V6e, &state)?;
+        assert_eq!(fallback_snap.device_id, 0);
+        assert!(fallback_snap.total_step_cycles >= 1_000);
+
+        // 2. Populated BAR0 PMU CSRs across all 6 `PmuCounterDomain` planes
+        let mut regs = std::collections::BTreeMap::new();
+        regs.insert(BAR0_CSR_PMU_MXU_BUSY_CYCLES.0, 9_600);
+        regs.insert(BAR0_CSR_PMU_VPU_BUSY_CYCLES.0, 2_400);
+        regs.insert(BAR0_CSR_PMU_TOTAL_STEP_CYCLES.0, 10_000);
+        regs.insert(BAR0_CSR_PMU_HBM_READ_BYTES.0, 8_200_000);
+        regs.insert(BAR0_CSR_PMU_HBM_WRITE_BYTES.0, 8_200_000);
+        regs.insert(BAR0_CSR_PMU_VMEM_CONFLICT_STALLS.0, 17);
+        regs.insert(BAR0_CSR_PMU_VMEM_PEAK_BYTES.0, 16_777_216);
+        regs.insert(BAR0_CSR_PMU_SC_UNIQUE_IDS.0, 4_096);
+        regs.insert(BAR0_CSR_PMU_SC_COALESCED_UPDATES.0, 16_384);
+        regs.insert(BAR0_CSR_PMU_SC_SPMEM_DMA_CYCLES.0, 1_200);
+        regs.insert(BAR0_CSR_PMU_ICI_TX_BYTES.0, 33_554_432);
+        regs.insert(BAR0_CSR_PMU_ICI_RX_BYTES.0, 33_554_432);
+        regs.insert(BAR0_CSR_PMU_ICI_CREDIT_STALLS.0, 25);
+        regs.insert(BAR0_CSR_PMU_ICI_FEC_CORRECTED.0, 2);
+        let hw_sampler = Bar0PmuCounterSampler::new(MockBar0PmuCsrReader {
+            registers: regs.clone(),
+            fail_offset: None,
+        });
+        let hw_snap =
+            hw_sampler.sample_chip_pmu_telemetry(DeviceId(0), TpuGeneration::V6e, &state)?;
+        assert_eq!(hw_snap.mxu_utilization_bps, 9_600);
+        assert_eq!(hw_snap.vpu_busy_cycles, 2_400);
+        assert_eq!(hw_snap.vmem_bank_conflict_stalls, 17);
+        assert_eq!(hw_snap.sc_unique_ids, 4_096);
+        assert_eq!(hw_snap.ici_credit_stall_cycles, 25);
+        assert_eq!(hw_snap.ici_fec_corrected, 2);
+
+        // 3. Every CSR read failure and `0xFFFF_FFFF_FFFF_FFFF` completion-abort branch returns `HardwarePmuTelemetryError`
+        for csr in [
+            BAR0_CSR_PMU_MXU_BUSY_CYCLES,
+            BAR0_CSR_PMU_VPU_BUSY_CYCLES,
+            BAR0_CSR_PMU_TOTAL_STEP_CYCLES,
+            BAR0_CSR_PMU_HBM_READ_BYTES,
+            BAR0_CSR_PMU_HBM_WRITE_BYTES,
+            BAR0_CSR_PMU_VMEM_CONFLICT_STALLS,
+            BAR0_CSR_PMU_VMEM_PEAK_BYTES,
+            BAR0_CSR_PMU_SC_UNIQUE_IDS,
+            BAR0_CSR_PMU_SC_COALESCED_UPDATES,
+            BAR0_CSR_PMU_SC_SPMEM_DMA_CYCLES,
+            BAR0_CSR_PMU_ICI_TX_BYTES,
+            BAR0_CSR_PMU_ICI_RX_BYTES,
+            BAR0_CSR_PMU_ICI_CREDIT_STALLS,
+            BAR0_CSR_PMU_ICI_FEC_CORRECTED,
+        ] {
+            let err_sampler = Bar0PmuCounterSampler::new(MockBar0PmuCsrReader {
+                registers: regs.clone(),
+                fail_offset: Some(csr.0),
+            });
+            assert!(matches!(
+                err_sampler.sample_chip_pmu_telemetry(DeviceId(0), TpuGeneration::V6e, &state),
+                Err(LibTpuError::HardwarePmuTelemetryError(_))
+            ));
+        }
+        let mut abort_regs = regs;
+        abort_regs.insert(BAR0_CSR_PMU_MXU_BUSY_CYCLES.0, u64::MAX);
+        let abort_sampler = Bar0PmuCounterSampler::new(MockBar0PmuCsrReader {
+            registers: abort_regs,
+            fail_offset: None,
+        });
+        assert!(matches!(
+            abort_sampler.sample_chip_pmu_telemetry(DeviceId(0), TpuGeneration::V6e, &state),
+            Err(LibTpuError::HardwarePmuTelemetryError(_))
+        ));
+
+        // 4. Short-circuit branches of `total_cycles == 0 && hbm_read == 0 && hbm_write == 0 && mxu_busy == 0`
+        for single_csr in [
+            BAR0_CSR_PMU_HBM_READ_BYTES,
+            BAR0_CSR_PMU_HBM_WRITE_BYTES,
+            BAR0_CSR_PMU_MXU_BUSY_CYCLES,
+        ] {
+            let mut one_reg = std::collections::BTreeMap::new();
+            one_reg.insert(single_csr.0, 512);
+            let s = Bar0PmuCounterSampler::new(MockBar0PmuCsrReader {
+                registers: one_reg,
+                fail_offset: None,
+            });
+            let snap = s.sample_chip_pmu_telemetry(DeviceId(0), TpuGeneration::V6e, &state)?;
+            assert_eq!(snap.device_id, 0);
+        }
+
+        // 5. Read-only `sysfs` `reset_on_open` write failure fallback + `execute` PCIe Device Status fault guard
+        let ro_root =
+            std::env::temp_dir().join(format!("libtpu_pcie_ro_sysfs_{}", std::process::id()));
+        let dev_dir = ro_root.join("accel0").join("device");
+        std::fs::create_dir_all(&dev_dir).ok();
+        let attr_p = dev_dir.join("reset_on_open");
+        std::fs::write(&attr_p, b"1\n").ok();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(&attr_p, std::fs::Permissions::from_mode(0o444)).ok();
+        }
+        let (pol0, _) = configure_sysfs_reset_on_open_policy(
+            &ro_root,
+            0,
+            ResetOnOpenPolicy::PreserveUngatedClockIslands,
+        );
+        assert_eq!(pol0, ResetOnOpenPolicy::ReadOnlySysfsLocked);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(&attr_p, std::fs::Permissions::from_mode(0o644)).ok();
+        }
+        std::fs::write(&attr_p, b"0\n").ok();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(&attr_p, std::fs::Permissions::from_mode(0o444)).ok();
+        }
+        let (pol1, _) = configure_sysfs_reset_on_open_policy(
+            &ro_root,
+            0,
+            ResetOnOpenPolicy::TriggerKernelReset,
+        );
+        assert_eq!(pol1, ResetOnOpenPolicy::ReadOnlySysfsLocked);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(&attr_p, std::fs::Permissions::from_mode(0o644)).ok();
+        }
+        std::fs::remove_dir_all(&ro_root).ok();
+
+        {
+            /// Mock sequencer bring-up port that triggers a `PCIe` `DEVSTA` fault on the pre-BAR2 guard (`call >= 2`).
+            struct PcieFaultOnExecutePort {
+                /// Monotonic `read_pcie_device_status_u16` invocation counter.
+                devsta_calls: std::cell::Cell<u32>,
+            }
+            impl SequencerBringUpPort for PcieFaultOnExecutePort {
+                fn read_reset_on_open(&self) -> LibTpuResult<bool> {
+                    Ok(false)
+                }
+                fn read_bar0_u64(&self, _offset: MmioOffset) -> LibTpuResult<u64> {
+                    Ok(0x7FFF_FFFF_7FFF_FFFF)
+                }
+                fn write_bar0_u64(&mut self, _offset: MmioOffset, _value: u64) -> LibTpuResult<()> {
+                    Ok(())
+                }
+                fn read_bar2_u64(&self, _offset: MmioOffset) -> LibTpuResult<u64> {
+                    Ok(1)
+                }
+                fn write_bar2_u64(&mut self, _offset: MmioOffset, _value: u64) -> LibTpuResult<()> {
+                    Ok(())
+                }
+                fn partition_gasket_page_tables(
+                    &mut self,
+                    _total: u64,
+                    _simple: u64,
+                ) -> LibTpuResult<u64> {
+                    Ok(0)
+                }
+                fn sleep_backoff_us(&mut self, _delay_us: u64) {}
+                fn read_pcie_device_status_u16(&self) -> LibTpuResult<u16> {
+                    let n = self.devsta_calls.get();
+                    self.devsta_calls.set(n + 1);
+                    Ok(if n >= 2 { PCIE_DEVSTA_UNSUPP_REQ } else { 0 })
+                }
+            }
+            let seq_machine = AsicSequencerBringUpMachine::new(
+                AsicSequencerBringUpConfig::for_device(DeviceId(0), TpuGeneration::V6e),
+            );
+            let mut fault_port = PcieFaultOnExecutePort {
+                devsta_calls: std::cell::Cell::new(0),
+            };
+            assert!(matches!(
+                seq_machine.execute(&mut fault_port),
+                Err(LibTpuError::HibSequencerHandshakeFailed { .. })
+            ));
+        }
+        Ok(())
     }
 }

@@ -1261,9 +1261,105 @@ pub fn fuse_fp8_converts_and_sliced_diagonal_dots(
         prune_transitive_bypassed_bundles(bundles, output_slots, &bypassed_slots);
     }
 
+    if matches!(
+        generation,
+        crate::types::TpuGeneration::V6e | crate::types::TpuGeneration::V7x
+    ) {
+        rewrites = rewrites.saturating_add(promote_trillium_bf16_dot_convert_f32_in_bundles(
+            bundles,
+            output_slots,
+        ));
+    }
+
     rewrites = rewrites.saturating_add(promote_bf16_fma_to_f32_in_bundles(bundles, output_slots));
 
     rewrites
+}
+
+/// Promotes `DotGeneralF32(Bf16, Bf16) -> Bf16` followed by a single-use `Convert(Bf16 -> F32)`
+/// on Trillium (`TpuGeneration::V6e`) and Ironwood (`TpuGeneration::V7x`) directly into an
+/// `F32`-output `DotGeneralF32` bundle, matching `Ghostfish`/`Ironwood` `256x256` `MXU` fusion
+/// where the native `F32` systolic accumulator feeds downstream `F32` ops without an intermediate
+/// `BF16` truncation round-trip (`#49` `matmul_2d_f32_and_bf16`, `Max |Δ| = 0.00e+00` on `v6e-4`).
+///
+/// # Arguments
+///
+/// * `bundles` - Mutable instruction bundle sequence.
+/// * `output_slots` - Program live-out register slots.
+fn promote_trillium_bf16_dot_convert_f32_in_bundles(
+    bundles: &mut Vec<TpuInstructionBundle>,
+    output_slots: &[usize],
+) -> usize {
+    if bundles.len() < 2 {
+        return 0;
+    }
+    let mut use_counts: BTreeMap<usize, usize> = BTreeMap::new();
+    let mut def_idx: BTreeMap<usize, usize> = BTreeMap::new();
+    for (idx, b) in bundles.iter().enumerate() {
+        def_idx.insert(b.output_slot, idx);
+        let mut reads = BTreeSet::new();
+        collect_all_read_slots(b, &mut reads);
+        for s in reads {
+            *use_counts.entry(s).or_insert(0) += 1;
+        }
+    }
+    for &out_s in output_slots {
+        *use_counts.entry(out_s).or_insert(0) += 1;
+    }
+
+    let mut matches_to_promote: Vec<(usize, usize, Shape)> = Vec::new();
+    for (conv_idx, cb) in bundles.iter().enumerate() {
+        if cb.opcode != TpuOpCode::Convert || cb.operand_slots.len() != 1 {
+            continue;
+        }
+        let Some(f32_out_sh) = cb
+            .attrs
+            .output_shape
+            .as_ref()
+            .filter(|s| s.element_type == ElementType::F32)
+        else {
+            continue;
+        };
+        let dot_slot = cb.operand_slots.first().copied().unwrap_or(usize::MAX);
+        let Some(&dot_idx) = def_idx
+            .get(&dot_slot)
+            .filter(|_| use_counts.get(&dot_slot) == Some(&1))
+        else {
+            continue;
+        };
+        if dot_idx < conv_idx
+            && bundles.get(dot_idx).is_some_and(|db| {
+                db.opcode == TpuOpCode::DotGeneralF32
+                    && db.attrs.fused_dag.is_none()
+                    && db
+                        .attrs
+                        .output_shape
+                        .as_ref()
+                        .is_some_and(|s| s.element_type == ElementType::Bf16)
+            })
+        {
+            matches_to_promote.push((conv_idx, dot_idx, f32_out_sh.clone()));
+        }
+    }
+    if matches_to_promote.is_empty() {
+        return 0;
+    }
+
+    let mut bypassed_dot_slots: BTreeSet<usize> = BTreeSet::new();
+    for (conv_idx, dot_idx, f32_out_sh) in matches_to_promote {
+        let _ = bundles.get(dot_idx).cloned().map(|dot_clone| {
+            bundles.get_mut(conv_idx).map(|cb| {
+                bypassed_dot_slots.insert(dot_clone.output_slot);
+                cb.opcode = TpuOpCode::DotGeneralF32;
+                cb.operand_slots = dot_clone.operand_slots;
+                cb.attrs = dot_clone.attrs;
+                cb.attrs.output_shape = Some(f32_out_sh);
+            })
+        });
+    }
+    let promoted = bypassed_dot_slots.len();
+    prune_transitive_bypassed_bundles(bundles, output_slots, &bypassed_dot_slots);
+    promoted
 }
 
 /// Candidate `(conv_idx, add_idx, mul_idx, mul_is_lhs, f32_shape)` tuple for BF16 FMA promotion.
@@ -6066,5 +6162,140 @@ mod tests {
         if let Ok(prog_107) = compiled_107 {
             assert_eq!(prog_107.cost_analysis.transcendentals, 16_384.0);
         }
+
+        // Verify Trillium `TpuGeneration::V6e` / `V7x` `promote_trillium_bf16_dot_convert_f32_in_bundles`
+        // (`#49` `matmul_2d_f32_and_bf16` parity: `0.00e+00` on `v6e-4` and `v5p-8`)
+        let mut single_b = vec![mk_bundle(
+            TpuOpCode::Convert,
+            vec![0],
+            1,
+            Vec::new(),
+            Some(f8),
+        )];
+        assert_eq!(
+            promote_trillium_bf16_dot_convert_f32_in_bundles(&mut single_b, &[1]),
+            0
+        );
+        let bf8 = make_rank2_shape(ElementType::Bf16, 8, 8);
+        let f32_8 = make_rank2_shape(ElementType::F32, 8, 8);
+        let mut guard_bundles = vec![
+            // Convert with != 1 operands
+            mk_bundle(
+                TpuOpCode::Convert,
+                vec![0, 1],
+                20,
+                Vec::new(),
+                Some(f32_8.clone()),
+            ),
+            // Convert whose output is not F32
+            mk_bundle(
+                TpuOpCode::Convert,
+                vec![0],
+                21,
+                Vec::new(),
+                Some(bf8.clone()),
+            ),
+            // Convert before producer (`dot_idx > conv_idx`)
+            mk_bundle(
+                TpuOpCode::Convert,
+                vec![23],
+                22,
+                Vec::new(),
+                Some(f32_8.clone()),
+            ),
+            mk_bundle(
+                TpuOpCode::DotGeneralF32,
+                vec![0, 1],
+                23,
+                Vec::new(),
+                Some(bf8.clone()),
+            ),
+            // Non-dot producer -> Convert(F32)
+            mk_bundle(
+                TpuOpCode::AddF32,
+                vec![0, 1],
+                24,
+                Vec::new(),
+                Some(bf8.clone()),
+            ),
+            mk_bundle(
+                TpuOpCode::Convert,
+                vec![24],
+                25,
+                Vec::new(),
+                Some(f32_8.clone()),
+            ),
+            // Dot with `fused_dag.is_some()` -> Convert(F32)
+            {
+                let mut b = mk_bundle(
+                    TpuOpCode::DotGeneralF32,
+                    vec![0, 1],
+                    26,
+                    Vec::new(),
+                    Some(bf8.clone()),
+                );
+                b.attrs.fused_dag = Some(FusedElementwiseDag {
+                    kind: FusionKind::OutputDotEpilogue,
+                    region_id: FusionRegionId(0),
+                    output_elems: 64,
+                    num_local_regs: 1,
+                    output_reg: 0,
+                    external_strides: Vec::new(),
+                    ops: Vec::new(),
+                });
+                b
+            },
+            mk_bundle(
+                TpuOpCode::Convert,
+                vec![26],
+                27,
+                Vec::new(),
+                Some(f32_8.clone()),
+            ),
+        ];
+        assert_eq!(
+            promote_trillium_bf16_dot_convert_f32_in_bundles(
+                &mut guard_bundles,
+                &[20, 21, 22, 25, 27],
+            ),
+            0
+        );
+        let mut v6_bundles = vec![
+            mk_bundle(
+                TpuOpCode::DotGeneralF32,
+                vec![0, 1],
+                10,
+                vec![bf8.clone(), bf8.clone()],
+                Some(bf8.clone()),
+            ),
+            mk_bundle(TpuOpCode::Convert, vec![10], 11, vec![bf8], Some(f32_8)),
+        ];
+        // Multi-use `dot_slot` (`output_slots = [10, 11]`) must NOT promote
+        assert_eq!(
+            promote_trillium_bf16_dot_convert_f32_in_bundles(&mut v6_bundles, &[10, 11]),
+            0
+        );
+        // Single-use `dot_slot` (`output_slots = [11]`) on `V6e` MUST promote `Convert` -> `DotGeneralF32(F32)`
+        assert_eq!(
+            fuse_fp8_converts_and_sliced_diagonal_dots(
+                &mut v6_bundles,
+                &[11],
+                true,
+                TpuGeneration::V6e,
+            ),
+            1
+        );
+        assert_eq!(v6_bundles.len(), 1);
+        assert_eq!(
+            v6_bundles.first().map(|b| b.opcode),
+            Some(TpuOpCode::DotGeneralF32)
+        );
+        assert_eq!(
+            v6_bundles
+                .first()
+                .and_then(|b| b.attrs.output_shape.as_ref())
+                .map(|s| s.element_type),
+            Some(ElementType::F32)
+        );
     }
 }

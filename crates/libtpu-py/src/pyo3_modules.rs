@@ -541,6 +541,105 @@ pub(crate) fn populate_c_module(py: Python<'_>, module: &Bound<'_, PyAny>) -> Py
         .and_then(|()| register_c_io_functions(py, module))
 }
 
+/// Populates Phase 6 hardware `PMU` & `VFIO` BAR2 telemetry closures onto `libtpu/sdk.so`.
+///
+/// # Arguments
+///
+/// * `py` - Active `CPython` GIL token.
+/// * `module` - Target `libtpu/sdk.so` module object.
+///
+/// # Errors
+///
+/// Returns [`PyErr`] if attribute binding fails.
+fn register_sdk_pmu_and_bar2_functions(py: Python<'_>, module: &Bound<'_, PyAny>) -> PyResult<()> {
+    let mut res = register_closure(
+        py,
+        module,
+        "get_pmu_telemetry_snapshot",
+        c"get_pmu_telemetry_snapshot",
+        c"Returns the 21-element hardware PMU & systolic XSpace counter array for `device_id` (`0..64`).",
+        |args, _kwargs| {
+            let py_tok = args.py();
+            let device_id = if args.is_empty() {
+                0_u32
+            } else {
+                let (dev,): (u32,) = args.extract()?;
+                dev
+            };
+            let p = libtpu_core::runtime_state::global_shared_runtime_state()
+                .pmu_telemetry_snapshot(DeviceId(device_id))
+                .map_err(|e| lib_tpu_error_to_py_err(py_tok, &e))?;
+            Ok([
+                u64::from(p.device_id),
+                u64::from(p.mxu_utilization_bps),
+                u64::from(p.hbm_occupancy_bps),
+                p.mxu_busy_cycles,
+                p.vpu_busy_cycles,
+                p.total_step_cycles,
+                p.hbm_read_bytes,
+                p.hbm_write_bytes,
+                p.hbm_bw_gbps_x100,
+                p.vmem_bank_conflict_stalls,
+                p.vmem_peak_bytes,
+                p.sc_unique_ids,
+                p.sc_coalesced_updates,
+                p.sc_spmem_dma_cycles,
+                p.ici_tx_bytes,
+                p.ici_rx_bytes,
+                p.ici_credit_stall_cycles,
+                p.ici_fec_corrected,
+                p.h2d_pinned_bytes,
+                p.h2d_zero_copy_hits,
+                p.h2d_hugepage_arena_hits,
+            ])
+        },
+    );
+    res = res.and_then(|()| {
+        register_closure(
+            py,
+            module,
+            "get_vfio_bar2_stats",
+            c"get_vfio_bar2_stats",
+            c"Returns the 7-element `VFIO_IOMMU_MAP_DMA` / `GASKET` BAR2 hugepage pinning statistics array.",
+            |_args, _kwargs| {
+                let b = libtpu_core::runtime_state::global_shared_runtime_state()
+                    .vfio_bar2_pinning_stats();
+                Ok([
+                    u64::from(b.pinned_windows_active),
+                    u64::from(b.numa_bound_arenas),
+                    u64::from(b.max_bar_vmas_per_chip),
+                    b.pinned_bytes_total,
+                    b.direct_p2p_transfers,
+                    b.direct_p2p_bytes,
+                    b.hugepage_fallback_transfers,
+                ])
+            },
+        )
+    });
+    res = res.and_then(|()| {
+        register_closure(
+            py,
+            module,
+            "build_pmu_stall_megascale_error_digest",
+            c"build_pmu_stall_megascale_error_digest",
+            c"Serializes a `0.0.54` `DeviceDebugEvent` carrying a PMU stall-attributed `MegascaleErrorDigestEvent`.",
+            |args, _kwargs| {
+                use libtpu_core::proto::ProtoSchemaMessage as _;
+                let py_tok = args.py();
+                let (potential_cause, formatted_digest): (String, String) = args.extract()?;
+                let wire =
+                    libtpu_core::runtime_state::build_megascale_error_digest_event_with_cause(
+                        &potential_cause,
+                        &formatted_digest,
+                    )
+                    .encode_proto();
+                Ok(PyBytes::new(py_tok, &wire).unbind())
+            },
+        )
+    });
+    res
+}
+
 /// Populates the `libtpu/sdk.so` native module (`PyInit_sdk`).
 ///
 /// # Arguments
@@ -754,6 +853,7 @@ pub(crate) fn populate_sdk_module(py: Python<'_>, module: &Bound<'_, PyAny>) -> 
             },
         )
     });
+    res = res.and_then(|()| register_sdk_pmu_and_bar2_functions(py, module));
     res = res.and_then(|()| {
         register_closure(
             py,

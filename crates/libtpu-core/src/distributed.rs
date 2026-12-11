@@ -44,7 +44,9 @@ pub use ici::{
     DeadlockFreeIciRouter, IciCollectiveAlgorithm, IciCollectiveEngine, IciCollectiveSchedule,
     IciHardwareCollectiveKind, IciHardwareRingSchedule, IciOpticalRdmaRingProgram,
     IciP2pRingChunkDescriptor, IciPortHealthTelemetry, IciRoutedHop, IciSchedulePhase,
-    IciSwitchCsrWord, SubsliceWindow, TwistedTorusMeshSpec,
+    IciSwitchCsrWord, OpticalRdmaTransportPort, PipelinedComputeCollectiveChunk,
+    PipelinedComputeCollectiveSchedule, SimulatedOpticalRdmaPort, SubsliceWindow,
+    TwistedTorusMeshSpec,
 };
 pub use megascale::{
     HierarchicalDcnIciRuntime, HybridOpticalIciPodReport, HybridOpticalIciPodRuntime,

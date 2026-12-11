@@ -96,6 +96,11 @@ def test_sysfs_ownership_maps_isolation_and_official_discovery(tmp_path: Path) -
     assert not lfd._verify_maps_isolation(str(lib_a), str(lib_b))
     assert not lfd._verify_maps_isolation(str(lib_a), "CONFLICT:/a/libtpu.so;/b/libtpu.so")
     assert not lfd._verify_maps_isolation("bad\x00path", "other\x00path")
+    assert lfd._lookup_sku_bf16_peak_tflops_per_chip("TPU7x Ironwood") == 4614.0
+    assert lfd._lookup_sku_bf16_peak_tflops_per_chip("TPU v6 lite") == 918.0
+    assert lfd._lookup_sku_bf16_peak_tflops_per_chip("TPU v5p") == 459.0
+    assert lfd._lookup_sku_bf16_peak_tflops_per_chip("TPU v4") == 275.0
+    assert lfd._lookup_sku_bf16_peak_tflops_per_chip("TPU v5 lite") == 197.0
 
     def _ok_probe(
         cmd: Sequence[str],
