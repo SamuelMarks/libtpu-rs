@@ -667,7 +667,8 @@ pub fn eval_flash_attention_fused_f32(
             let mut scores = [0.0_f32; FLASH_ATTN_BLOCK_Q * FLASH_ATTN_BLOCK_KV];
             let mut row_max = [f32::NEG_INFINITY; FLASH_ATTN_BLOCK_Q];
             let mut row_sum = [0.0_f32; FLASH_ATTN_BLOCK_Q];
-            let mut acc_tile = vec![0.0_f32; FLASH_ATTN_BLOCK_Q * d_dim];
+            let acc_len = usize::from(!attr.quantize_probs_bf16) * FLASH_ATTN_BLOCK_Q * d_dim;
+            let mut acc_tile = vec![0.0_f32; acc_len];
 
             for tile_id in tile_start..tile_start + tile_cnt {
                 let qb_idx = tile_id % q_blocks_per_head;
@@ -697,6 +698,7 @@ pub fn eval_flash_attention_fused_f32(
                     q_head,
                     q_row_start,
                     bq,
+                    (0, d_dim),
                     &mut scores,
                     &mut row_max,
                     &mut row_sum,
@@ -723,11 +725,12 @@ pub fn eval_flash_attention_fused_f32(
 /// * `q_head` - Query head index.
 /// * `q_row_start` - Starting query token index.
 /// * `bq` - Query tile height (`<= FLASH_ATTN_BLOCK_Q`).
+/// * `d_col_range` - Active `[d_col_start, d_col_end)` output head-dimension column window.
 /// * `scores` - L1-resident `[FLASH_ATTN_BLOCK_Q * FLASH_ATTN_BLOCK_KV]` score buffer.
 /// * `row_max` - Running per-row maximum buffer.
 /// * `row_sum` - Running per-row exponential denominator buffer.
-/// * `acc_tile` - Running `[bq * head_dim]` numerator accumulator.
-/// * `out_tile` - Destination `[bq * head_dim]` output slice.
+/// * `acc_tile` - Running `[bq * (d_col_end - d_col_start)]` numerator accumulator.
+/// * `out_tile` - Destination `[bq * (d_col_end - d_col_start)]` output slice.
 #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 fn eval_single_flash_attention_query_tile(
     attr: &FlashAttentionFusionAttr,
@@ -739,6 +742,7 @@ fn eval_single_flash_attention_query_tile(
     q_head: usize,
     q_row_start: usize,
     bq: usize,
+    d_col_range: (usize, usize),
     scores: &mut [f32; FLASH_ATTN_BLOCK_Q * FLASH_ATTN_BLOCK_KV],
     row_max: &mut [f32; FLASH_ATTN_BLOCK_Q],
     row_sum: &mut [f32; FLASH_ATTN_BLOCK_Q],
@@ -751,6 +755,9 @@ fn eval_single_flash_attention_query_tile(
     let q_len = attr.q_seq_len;
     let kv_len = attr.kv_seq_len;
     let d_dim = attr.head_dim;
+    let (d_col_start, d_col_end) = d_col_range;
+    let d_win = d_col_end.saturating_sub(d_col_start);
+    let single_kv_tile = kv_len <= FLASH_ATTN_BLOCK_KV;
     let scale = f32::from_bits(attr.scale_bits);
     let kv_head = (q_head / ratio).min(h_kv - 1);
     let q_head_base = ((b_idx * h_q + q_head) * q_len) * d_dim;
@@ -765,12 +772,12 @@ fn eval_single_flash_attention_query_tile(
         .into_iter()
         .for_each(|s| s.fill(0.0_f32));
     acc_tile
-        .get_mut(..bq * d_dim)
+        .get_mut(..bq * d_win)
         .into_iter()
         .for_each(|s| s.fill(0.0_f32));
 
     out_tile
-        .get_mut(..bq * d_dim)
+        .get_mut(..bq * d_win)
         .into_iter()
         .for_each(|s| s.fill(0.0_f32));
 
@@ -802,8 +809,8 @@ fn eval_single_flash_attention_query_tile(
         for r in 0..bq {
             let m_old = row_max.get(r).copied().unwrap_or(f32::NEG_INFINITY);
             let sc_row = scores
-                .get(r * FLASH_ATTN_BLOCK_KV..r * FLASH_ATTN_BLOCK_KV + bkv)
-                .unwrap_or(&[]);
+                .get_mut(r * FLASH_ATTN_BLOCK_KV..r * FLASH_ATTN_BLOCK_KV + bkv)
+                .unwrap_or(&mut []);
             let m_new = m_old.max(sc_row.iter().copied().fold(f32::NEG_INFINITY, f32::max));
             let alpha = if m_old == f32::NEG_INFINITY {
                 0.0_f32
@@ -812,14 +819,21 @@ fn eval_single_flash_attention_query_tile(
             };
             let mut l_cur = row_sum.get(r).copied().unwrap_or(0.0_f32) * alpha;
             if attr.quantize_probs_bf16 {
-                for &s_rc in sc_row {
-                    if s_rc > -1.0e8_f32 {
-                        l_cur += ((s_rc - m_new) * std::f32::consts::LOG2_E).exp2();
+                for s_slot in sc_row.iter_mut() {
+                    let s_rc = *s_slot;
+                    let p = if s_rc > -1.0e8_f32 {
+                        ((s_rc - m_new) * std::f32::consts::LOG2_E).exp2()
+                    } else {
+                        0.0_f32
+                    };
+                    l_cur += p;
+                    if single_kv_tile {
+                        *s_slot = p;
                     }
                 }
             } else {
                 let acc_row = acc_tile
-                    .get_mut(r * d_dim..(r + 1) * d_dim)
+                    .get_mut(r * d_win..(r + 1) * d_win)
                     .unwrap_or(&mut []);
                 if (alpha - 1.0_f32).abs() > f32::EPSILON {
                     for v_acc in acc_row.iter_mut() {
@@ -833,7 +847,9 @@ fn eval_single_flash_attention_query_tile(
                     let p = ((s_rc - m_new) * std::f32::consts::LOG2_E).exp2();
                     l_cur += p;
                     let v_off = kv_head_base + (kv_start + c) * d_dim;
-                    let v_row = v_f32.get(v_off..v_off + d_dim).unwrap_or(&[]);
+                    let v_row = v_f32
+                        .get(v_off + d_col_start..v_off + d_col_end)
+                        .unwrap_or(&[]);
                     for (v_acc, &vv) in acc_row.iter_mut().zip(v_row.iter()) {
                         *v_acc = p.mul_add(vv, *v_acc);
                     }
@@ -852,7 +868,7 @@ fn eval_single_flash_attention_query_tile(
     }
 
     if !attr.quantize_probs_bf16 {
-        normalize_flash_attention_tile(bq, d_dim, row_sum, acc_tile, out_tile);
+        normalize_flash_attention_tile(bq, d_win, row_sum, acc_tile, out_tile);
         return;
     }
 
@@ -866,22 +882,24 @@ fn eval_single_flash_attention_query_tile(
             break;
         }
         let bkv = (kv_len - kv_start2).min(FLASH_ATTN_BLOCK_KV);
-        compute_flash_attention_score_tile(
-            attr,
-            q_f32,
-            k_f32,
-            explicit_mask,
-            b_idx,
-            q_head,
-            q_head_base,
-            kv_head_base,
-            q_row_start,
-            bq,
-            kv_start2,
-            bkv,
-            scale,
-            scores,
-        );
+        if !single_kv_tile {
+            compute_flash_attention_score_tile(
+                attr,
+                q_f32,
+                k_f32,
+                explicit_mask,
+                b_idx,
+                q_head,
+                q_head_base,
+                kv_head_base,
+                q_row_start,
+                bq,
+                kv_start2,
+                bkv,
+                scale,
+                scores,
+            );
+        }
         for r in 0..bq {
             let denom = row_sum.get(r).copied().unwrap_or(0.0_f32);
             if denom <= 0.0_f32 {
@@ -893,19 +911,24 @@ fn eval_single_flash_attention_query_tile(
                 .get(r * FLASH_ATTN_BLOCK_KV..r * FLASH_ATTN_BLOCK_KV + bkv)
                 .unwrap_or(&[]);
             let dst_row = out_tile
-                .get_mut(r * d_dim..(r + 1) * d_dim)
+                .get_mut(r * d_win..(r + 1) * d_win)
                 .unwrap_or(&mut []);
             for (c, &s_rc) in sc_row.iter().enumerate() {
-                if s_rc <= -1.0e8_f32 {
-                    continue;
-                }
-                let p_norm = ((s_rc - m_final) * std::f32::consts::LOG2_E).exp2() * inv_l;
-                let w_bf16 = round_f32_to_bf16_rne(p_norm);
+                let p_unnorm = if single_kv_tile {
+                    s_rc
+                } else if s_rc <= -1.0e8_f32 {
+                    0.0_f32
+                } else {
+                    ((s_rc - m_final) * std::f32::consts::LOG2_E).exp2()
+                };
+                let w_bf16 = round_f32_to_bf16_rne(p_unnorm * inv_l);
                 if w_bf16 == 0.0_f32 {
                     continue;
                 }
                 let v_off = kv_head_base + (kv_start2 + c) * d_dim;
-                let v_row = v_f32.get(v_off..v_off + d_dim).unwrap_or(&[]);
+                let v_row = v_f32
+                    .get(v_off + d_col_start..v_off + d_col_end)
+                    .unwrap_or(&[]);
                 for (d_acc, &vv) in dst_row.iter_mut().zip(v_row.iter()) {
                     *d_acc = w_bf16.mul_add(vv, *d_acc);
                 }
@@ -1223,8 +1246,10 @@ pub fn eval_flash_attention_fused_bytes_with_slice_and_precision(
             let mut scores = [0.0_f32; FLASH_ATTN_BLOCK_Q * FLASH_ATTN_BLOCK_KV];
             let mut row_max = [f32::NEG_INFINITY; FLASH_ATTN_BLOCK_Q];
             let mut row_sum = [0.0_f32; FLASH_ATTN_BLOCK_Q];
-            let mut acc_tile = vec![0.0_f32; FLASH_ATTN_BLOCK_Q * d_dim];
-            let mut full_row_tile = vec![0.0_f32; FLASH_ATTN_BLOCK_Q * d_dim];
+            let bq_alloc = q_rows_win.clamp(1, FLASH_ATTN_BLOCK_Q);
+            let acc_len = usize::from(!attr.quantize_probs_bf16) * bq_alloc * d_cols_win;
+            let mut acc_tile = vec![0.0_f32; acc_len];
+            let mut full_row_tile = vec![0.0_f32; bq_alloc * d_cols_win];
 
             for b_idx in b0..b1 {
                 for q_head in h0..h1 {
@@ -1235,6 +1260,12 @@ pub fn eval_flash_attention_fused_bytes_with_slice_and_precision(
                         * query_elem_width;
                     let q_win_byte_len = q_rows_win * d_dim * query_elem_width;
                     let kv_head_elems = kv_len * d_dim;
+                    let eff_kv_len = if attr.mask_kind == AttentionMaskKind::CausalLowerTriangular {
+                        kv_len.min(q1.max(1))
+                    } else {
+                        kv_len
+                    };
+                    let eff_kv_elems = eff_kv_len * d_dim;
                     let k_byte_off = (b_idx * h_kv + kv_head) * kv_head_elems * key_elem_width;
                     let v_byte_off = (b_idx * h_kv + kv_head) * kv_head_elems * value_elem_width;
                     let q_sub_f32 = unpack_attention_operand_to_f32(
@@ -1247,14 +1278,14 @@ pub fn eval_flash_attention_fused_bytes_with_slice_and_precision(
                     let k_sub_f32 = unpack_attention_operand_to_f32(
                         k_et,
                         k_bytes
-                            .get(k_byte_off..k_byte_off + kv_head_elems * key_elem_width)
+                            .get(k_byte_off..k_byte_off + eff_kv_elems * key_elem_width)
                             .unwrap_or(&[]),
                         mxu_default_bf16,
                     );
                     let v_sub_f32 = unpack_attention_operand_to_f32(
                         v_et,
                         v_bytes
-                            .get(v_byte_off..v_byte_off + kv_head_elems * value_elem_width)
+                            .get(v_byte_off..v_byte_off + eff_kv_elems * value_elem_width)
                             .unwrap_or(&[]),
                         mxu_default_bf16,
                     );
@@ -1262,10 +1293,12 @@ pub fn eval_flash_attention_fused_bytes_with_slice_and_precision(
                     local_attr.batch_size = 1;
                     local_attr.num_q_heads = 1;
                     local_attr.num_kv_heads = 1;
+                    local_attr.kv_seq_len = eff_kv_len;
 
                     let mut rel_q = 0_usize;
                     while rel_q < q_rows_win {
                         let bq = (q_rows_win - rel_q).min(FLASH_ATTN_BLOCK_Q);
+                        let tile_elems = bq * d_cols_win;
                         if q0 == 0 {
                             local_attr.q_seq_len = q_rows_win;
                             eval_single_flash_attention_query_tile(
@@ -1278,11 +1311,12 @@ pub fn eval_flash_attention_fused_bytes_with_slice_and_precision(
                                 0,
                                 rel_q,
                                 bq,
+                                (d0, d1),
                                 &mut scores,
                                 &mut row_max,
                                 &mut row_sum,
                                 &mut acc_tile,
-                                full_row_tile.get_mut(..bq * d_dim).unwrap_or(&mut []),
+                                full_row_tile.get_mut(..tile_elems).unwrap_or(&mut []),
                             );
                         } else {
                             let mut padded_q = vec![0.0_f32; (q0 + q_rows_win) * d_dim];
@@ -1301,19 +1335,18 @@ pub fn eval_flash_attention_fused_bytes_with_slice_and_precision(
                                 0,
                                 q0 + rel_q,
                                 bq,
+                                (d0, d1),
                                 &mut scores,
                                 &mut row_max,
                                 &mut row_sum,
                                 &mut acc_tile,
-                                full_row_tile.get_mut(..bq * d_dim).unwrap_or(&mut []),
+                                full_row_tile.get_mut(..tile_elems).unwrap_or(&mut []),
                             );
                         }
-                        for r in 0..bq {
-                            full_row_tile
-                                .get(r * d_dim + d0..r * d_dim + d1)
-                                .into_iter()
-                                .for_each(|col_sl| out_f32.extend_from_slice(col_sl));
-                        }
+                        full_row_tile
+                            .get(..tile_elems)
+                            .into_iter()
+                            .for_each(|tile_sl| out_f32.extend_from_slice(tile_sl));
                         rel_q += bq;
                     }
                 }
@@ -2502,5 +2535,66 @@ mod tests {
             );
             assert_eq!(res.len(), 4);
         }
+
+        // Exercise 4D sliced-window fast-path with `AttentionMaskKind::Unmasked` (`1238:41(F=0)` -> `eff_kv_len = kv_len`)
+        let unmasked_slice_attr = FlashAttentionFusionAttr {
+            batch_size: 1,
+            num_q_heads: 1,
+            num_kv_heads: 1,
+            gqa_ratio: GqaHeadRatio(1),
+            q_seq_len: 4,
+            kv_seq_len: 4,
+            head_dim: 4,
+            scale_bits: 0.5_f32.to_bits(),
+            mask_kind: AttentionMaskKind::Unmasked,
+            quantize_probs_bf16: false,
+        };
+        let qkv_bytes = [0_u8; 4 * 4 * 4];
+        let sliced_unmasked = eval_flash_attention_fused_bytes_with_slice_and_precision(
+            &unmasked_slice_attr,
+            ElementType::F32,
+            &qkv_bytes,
+            ElementType::F32,
+            &qkv_bytes,
+            ElementType::F32,
+            &qkv_bytes,
+            None,
+            ElementType::F32,
+            &[0, 0, 0, 0],
+            &[1, 1, 2, 2],
+            PrecisionMode::HighestF32,
+        );
+        assert_eq!(sliced_unmasked.len(), 2 * 2 * 4);
+
+        // Exercise multi-KV-tile (`kv_seq_len > FLASH_ATTN_BLOCK_KV`) `quantize_probs_bf16` Pass 2
+        // across both masked (`s_rc <= -1.0e8`) and unmasked (`s_rc > -1.0e8`) entries.
+        let multi_kv_bf16_attr = FlashAttentionFusionAttr {
+            batch_size: 1,
+            num_q_heads: 1,
+            num_kv_heads: 1,
+            gqa_ratio: GqaHeadRatio(1),
+            q_seq_len: 72,
+            kv_seq_len: 72,
+            head_dim: 4,
+            scale_bits: 0.5_f32.to_bits(),
+            mask_kind: AttentionMaskKind::CausalLowerTriangular,
+            quantize_probs_bf16: true,
+        };
+        let multi_qkv = vec![0x3C_u8; 72 * 4 * 2];
+        let multi_out = eval_flash_attention_fused_bytes_with_slice_and_precision(
+            &multi_kv_bf16_attr,
+            ElementType::Bf16,
+            &multi_qkv,
+            ElementType::Bf16,
+            &multi_qkv,
+            ElementType::Bf16,
+            &multi_qkv,
+            None,
+            ElementType::F32,
+            &[0, 0, 64, 0],
+            &[1, 1, 70, 2],
+            PrecisionMode::DefaultBf16,
+        );
+        assert_eq!(multi_out.len(), 6 * 2 * 4);
     }
 }

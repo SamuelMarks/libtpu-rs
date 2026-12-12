@@ -599,6 +599,9 @@ pub fn global_aligned_tensor_slab_pool() -> &'static AlignedTensorSlabPool {
 /// Stack-inline (`<= 16` outputs) output buffer list avoiding heap allocation on multi-output tuples.
 pub type PjrtCoreOutputVec = smallvec::SmallVec<[PjrtCoreBuffer; 16]>;
 
+/// Sentinel value indicating a [`PjrtCoreBuffer`] does not hold a pooled [`crate::hal::EphemeralSmallHbmPool`] slot.
+const NO_EPHEMERAL_HBM_BUCKET: u8 = u8::MAX;
+
 /// Core representation of a `PJRT_Buffer` on-device tensor allocation.
 #[derive(Debug)]
 pub struct PjrtCoreBuffer {
@@ -627,6 +630,11 @@ pub struct PjrtCoreBuffer {
     deleted: AtomicBool,
     /// Atomic alias-fulfillment flag (`PJRT_Client_FulfillAliasBuffer`).
     fulfilled: AtomicBool,
+    /// Tracks whether `inline_small_bytes` holds an authoritative payload not yet flushed to `address`.
+    hbm_dirty: AtomicBool,
+    /// Size-class bucket (`0..5`) when `address` was checked out from [`TpuHal::checkout_ephemeral_small_hbm`],
+    /// or [`NO_EPHEMERAL_HBM_BUCKET`] when unpooled.
+    ephemeral_hbm_bucket: std::sync::atomic::AtomicU8,
     /// External reference count (`PJRT_Buffer_IncreaseExternalReferenceCount`).
     external_ref_count: AtomicI64,
     /// Shared atomic HBM storage reference count across zero-copy `PJRT_Buffer_Bitcast` views.
@@ -666,10 +674,83 @@ impl PjrtCoreBuffer {
             ready_error: Mutex::new(None),
             deleted: AtomicBool::new(false),
             fulfilled: AtomicBool::new(false),
+            hbm_dirty: AtomicBool::new(false),
+            ephemeral_hbm_bucket: std::sync::atomic::AtomicU8::new(NO_EPHEMERAL_HBM_BUCKET),
             external_ref_count: AtomicI64::new(1),
             storage_refcount: Arc::new(AtomicUsize::new(1)),
             host_pin_mode: crate::types::HostBufferPinMode::BounceSlabStaged,
         }
+    }
+
+    /// Creates a transient small (`<= 64 KiB`) [`PjrtCoreBuffer`] whose authoritative payload is held
+    /// in `inline_arc` and flushed lazily to `address` only if direct HBM access is requested.
+    ///
+    /// # Arguments
+    ///
+    /// * `device_id` - Owning logical TPU device.
+    /// * `memory_id` - Owning memory space ID.
+    /// * `shape` - Validated tensor shape.
+    /// * `address` - Pre-allocated HBM [`DeviceAddress`] from [`TpuHal::checkout_ephemeral_small_hbm`].
+    /// * `ephemeral_bucket` - Optional [`crate::hal::EphemeralSmallHbmPool`] bucket (`0..5`).
+    /// * `lineage_id` - Content-lineage identifier preserved across `CopyToDevice` replication.
+    /// * `epoch` - Observed HBM write epoch at creation.
+    /// * `inline_arc` - Shared `<= 64 KiB` inline byte buffer.
+    /// * `hal` - Backing HAL instance.
+    #[allow(clippy::too_many_arguments)]
+    fn new_ephemeral_inline(
+        device_id: DeviceId,
+        memory_id: MemorySpaceId,
+        shape: Shape,
+        address: DeviceAddress,
+        ephemeral_bucket: Option<u8>,
+        lineage_id: u64,
+        epoch: u64,
+        inline_arc: InlineSmallBytesArc,
+        hal: Arc<dyn TpuHal>,
+    ) -> Self {
+        let raw_id = next_id();
+        Self {
+            id: BufferId(raw_id),
+            content_lineage_id: AtomicU64::new(lineage_id),
+            device_id,
+            memory_id,
+            shape,
+            address,
+            hal,
+            inline_small_bytes: Mutex::new(Some((epoch, inline_arc))),
+            pooled_fast_slab: Mutex::new(None),
+            ready_error: Mutex::new(None),
+            deleted: AtomicBool::new(false),
+            fulfilled: AtomicBool::new(false),
+            hbm_dirty: AtomicBool::new(true),
+            ephemeral_hbm_bucket: std::sync::atomic::AtomicU8::new(
+                ephemeral_bucket.unwrap_or(NO_EPHEMERAL_HBM_BUCKET),
+            ),
+            external_ref_count: AtomicI64::new(1),
+            storage_refcount: Arc::new(AtomicUsize::new(1)),
+            host_pin_mode: crate::types::HostBufferPinMode::BounceSlabStaged,
+        }
+    }
+
+    /// Flushes any deferred inline payload to `self.address` in HBM before direct device-address access.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LibTpuError`] if writing the deferred inline payload to HBM fails.
+    pub fn flush_dirty_hbm_if_needed(&self) -> LibTpuResult<()> {
+        if self.hbm_dirty.swap(false, Ordering::AcqRel) {
+            let payload = self
+                .inline_small_bytes
+                .lock()
+                .as_ref()
+                .map(|(_, arc_b)| Arc::clone(arc_b))
+                .unwrap_or_default();
+            self.hal
+                .write_device_memory(self.device_id, self.address, payload.as_slice())?;
+            let new_ep = crate::runtime_state::current_hal_hbm_write_epoch();
+            *self.inline_small_bytes.lock() = Some((new_ep, payload));
+        }
+        Ok(())
     }
 
     /// Populates the inline `SmallVec` cache (`<= 64 KiB`) or recycled [`AlignedTensorSlab`] cache
@@ -718,6 +799,7 @@ impl PjrtCoreBuffer {
 
     /// Clears any cached inline or pooled slab payload and advances `content_lineage_id` when backing HBM is mutated.
     pub fn clear_inline_small_bytes(&self) {
+        self.hbm_dirty.store(false, Ordering::Release);
         *self.inline_small_bytes.lock() = None;
         self.recycle_pooled_fast_slab_locked();
         self.content_lineage_id.store(next_id(), Ordering::Release);
@@ -792,9 +874,17 @@ impl PjrtCoreBuffer {
     pub fn delete(&self) -> LibTpuResult<()> {
         if !self.deleted.swap(true, Ordering::AcqRel) {
             self.clear_inline_small_bytes();
+            let bucket = self
+                .ephemeral_hbm_bucket
+                .swap(NO_EPHEMERAL_HBM_BUCKET, Ordering::AcqRel);
             if self.storage_refcount.fetch_sub(1, Ordering::AcqRel) == 1 {
-                self.hal
-                    .deallocate_device_memory(self.device_id, self.address)?;
+                if bucket == NO_EPHEMERAL_HBM_BUCKET {
+                    self.hal
+                        .deallocate_device_memory(self.device_id, self.address)?;
+                } else {
+                    self.hal
+                        .recycle_ephemeral_small_hbm(self.device_id, self.address, bucket)?;
+                }
             }
         }
         Ok(())
@@ -826,11 +916,12 @@ impl PjrtCoreBuffer {
         if copy_len == 0 {
             return Ok(0);
         }
+        let is_dirty = self.hbm_dirty.load(Ordering::Acquire);
         let cur_epoch = crate::runtime_state::current_hal_hbm_write_epoch();
         {
             let guard = self.inline_small_bytes.lock();
             if let Some((ep, ref inline)) = *guard
-                && ep == cur_epoch
+                && (is_dirty || ep == cur_epoch)
             {
                 let avail = copy_len.min(inline.len());
                 for (dst_b, &src_b) in dst.iter_mut().zip(inline.iter()).take(avail) {
@@ -874,11 +965,12 @@ impl PjrtCoreBuffer {
             });
         }
         let sz = self.shape.unpadded_byte_size().0;
+        let is_dirty = self.hbm_dirty.load(Ordering::Acquire);
         let cur_epoch = crate::runtime_state::current_hal_hbm_write_epoch();
         {
             let guard = self.inline_small_bytes.lock();
             if let Some((ep, ref inline)) = *guard
-                && ep == cur_epoch
+                && (is_dirty || ep == cur_epoch)
             {
                 let out = inline.to_vec();
                 drop(guard);
@@ -922,12 +1014,49 @@ impl PjrtCoreBuffer {
                 buffer_id: self.id.0,
             });
         }
-        let pre_copy_epoch = crate::runtime_state::current_hal_hbm_write_epoch();
         let on_dev_size = self.shape.on_device_byte_size();
+        let unpadded = self.shape.unpadded_byte_size();
+        if unpadded.0 > 0 && on_dev_size.0 <= MAX_INLINE_SMALL_TENSOR_BYTES {
+            let cur_ep = crate::runtime_state::current_hal_hbm_write_epoch();
+            let is_dirty = self.hbm_dirty.load(Ordering::Acquire);
+            let cached_arc = self
+                .inline_small_bytes
+                .lock()
+                .as_ref()
+                .filter(|(ep, _)| is_dirty || *ep == cur_ep)
+                .map(|(_, arc_b)| Arc::clone(arc_b));
+            let (valid_ep, arc_b) =
+                if let Some(hit) = cached_arc {
+                    (cur_ep, hit)
+                } else {
+                    let refreshed_bytes = self.to_host_bytes()?;
+                    let new_ep = crate::runtime_state::current_hal_hbm_write_epoch();
+                    let arc_new = Arc::new(smallvec::SmallVec::<
+                        [u8; INLINE_SMALL_TENSOR_STACK_BYTES],
+                    >::from_slice(&refreshed_bytes));
+                    *self.inline_small_bytes.lock() = Some((new_ep, Arc::clone(&arc_new)));
+                    (new_ep, arc_new)
+                };
+            let (new_addr, bucket) = self
+                .hal
+                .checkout_ephemeral_small_hbm(dst_device, on_dev_size)?;
+            let lineage = self.content_lineage_id.load(Ordering::Acquire);
+            return Ok(Self::new_ephemeral_inline(
+                dst_device,
+                dst_memory,
+                self.shape.clone(),
+                new_addr,
+                bucket,
+                lineage,
+                valid_ep,
+                arc_b,
+                Arc::clone(&self.hal),
+            ));
+        }
+        let pre_copy_epoch = crate::runtime_state::current_hal_hbm_write_epoch();
         let new_addr =
             self.hal
                 .allocate_device_memory(dst_device, MemoryKind::DeviceHbm, on_dev_size)?;
-        let unpadded = self.shape.unpadded_byte_size();
         self.hal.copy_device_to_device(
             self.device_id,
             self.address,
@@ -990,9 +1119,13 @@ impl PjrtCoreBuffer {
                 buffer_id: self.id.0,
             });
         }
+        self.flush_dirty_hbm_if_needed()?;
         let new_shape = Shape::new(new_type, new_dims, None, None)?;
         let on_dev_size = new_shape.on_device_byte_size();
         if on_dev_size.0 >= 4096 && on_dev_size == self.shape.on_device_byte_size() {
+            let _ = self
+                .ephemeral_hbm_bucket
+                .swap(NO_EPHEMERAL_HBM_BUCKET, Ordering::AcqRel);
             self.storage_refcount.fetch_add(1, Ordering::Relaxed);
             let cached_inline = self.inline_small_bytes.lock().clone();
             let cached_slab = self.pooled_fast_slab.lock().clone();
@@ -1010,6 +1143,8 @@ impl PjrtCoreBuffer {
                 ready_error: Mutex::new(None),
                 deleted: AtomicBool::new(false),
                 fulfilled: AtomicBool::new(false),
+                hbm_dirty: AtomicBool::new(false),
+                ephemeral_hbm_bucket: std::sync::atomic::AtomicU8::new(NO_EPHEMERAL_HBM_BUCKET),
                 external_ref_count: AtomicI64::new(1),
                 storage_refcount: Arc::clone(&self.storage_refcount),
                 host_pin_mode: self.host_pin_mode,
@@ -1161,6 +1296,9 @@ impl PjrtCoreBuffer {
             )));
         }
         crate::runtime_state::global_shared_runtime_state().record_buffer_donation_hit();
+        let _ = self
+            .ephemeral_hbm_bucket
+            .swap(NO_EPHEMERAL_HBM_BUCKET, Ordering::AcqRel);
         self.clear_inline_small_bytes();
         Ok(self.address)
     }
@@ -1755,6 +1893,8 @@ impl PjrtCoreLoadedExecutable {
                 executable_id: self.executable.id.0,
             });
         }
+        let vpu_profile = self.hal.hardware_vpu_transcendental_profile();
+        let _vpu_profile_guard = crate::hal::ScopedVpuTranscendentalProfile::enter(vpu_profile);
         let out_to_donor =
             self.resolve_device_donation_plan(device_id, inputs, non_donatable_input_indices)?;
         let mut in_addrs: smallvec::SmallVec<[DeviceAddress; 16]> =
@@ -1765,6 +1905,7 @@ impl PjrtCoreLoadedExecutable {
                     buffer_id: buf.id.0,
                 });
             }
+            buf.flush_dirty_hbm_if_needed()?;
             in_addrs.push(buf.address);
         }
 
@@ -1917,6 +2058,8 @@ impl PjrtCoreLoadedExecutable {
                 executable_id: self.executable.id.0,
             });
         }
+        let vpu_profile = self.hal.hardware_vpu_transcendental_profile();
+        let _vpu_profile_guard = crate::hal::ScopedVpuTranscendentalProfile::enter(vpu_profile);
         let out_to_donor =
             self.resolve_device_donation_plan(device_id, inputs, non_donatable_input_indices)?;
         let mut host_inputs = Vec::with_capacity(inputs.len());
@@ -2394,7 +2537,7 @@ impl PjrtCoreLoadedExecutable {
         proto
     }
 
-    /// Returns `true` when `bundles` performs lightweight per-shard work (`< 2,097,152` estimated MACs/elements),
+    /// Returns `true` when `bundles` performs lightweight per-shard work (`< 65_536` estimated MACs/elements),
     /// making inline shard stepping faster than cross-thread `Condvar` barrier dispatch.
     ///
     /// # Arguments
@@ -2471,6 +2614,8 @@ impl PjrtCoreLoadedExecutable {
                 executable_id: self.executable.id.0,
             });
         }
+        let vpu_profile = self.hal.hardware_vpu_transcendental_profile();
+        let _vpu_profile_guard = crate::hal::ScopedVpuTranscendentalProfile::enter(vpu_profile);
         let prog = &self.executable.program;
         let num_devs = self.addressable_devices.len();
         let mut has_manual_spmd_body = false;
@@ -2571,7 +2716,8 @@ impl PjrtCoreLoadedExecutable {
                         global_param_arcs.iter().map(|a| a.0.clone()).collect();
                     vm.execute_compiled_program(prog, global_inputs, prog.output_shapes.len())
                 };
-            let mut all_dev_outputs = Vec::with_capacity(num_devs);
+            let mut staged_dev_outputs = Vec::with_capacity(num_devs);
+            let cur_epoch = crate::runtime_state::current_hal_hbm_write_epoch();
             for (dev_idx, &dev_id) in self.addressable_devices.iter().enumerate() {
                 let out_to_donor = per_dev_donations.get(dev_idx);
                 let mut dev_out_bufs = Vec::with_capacity(prog.output_shapes.len());
@@ -2592,37 +2738,21 @@ impl PjrtCoreLoadedExecutable {
                     );
                     let unpadded = local_sh.unpadded_byte_size().0;
                     shard_bytes.resize(unpadded, 0);
-                    let addr = if let Some((donor_p_idx, donor_buf)) =
-                        out_to_donor.and_then(|plan| plan.get(out_idx).copied().flatten())
-                    {
-                        let claimed = donor_buf.claim_donated_storage_in_place(
-                            &prog.name,
-                            donor_p_idx,
-                            out_idx,
-                        );
-                        claimed?
-                    } else {
-                        let alloc = self.hal.allocate_device_memory(
-                            dev_id,
-                            MemoryKind::DeviceHbm,
-                            local_sh.on_device_byte_size(),
-                        );
-                        alloc?
-                    };
-                    self.hal.write_device_memory(dev_id, addr, &shard_bytes)?;
-                    let out_buf = PjrtCoreBuffer::new(
+                    let staged = self.stage_spmd_output_slot(
                         dev_id,
                         memory_id,
-                        local_sh.clone(),
-                        addr,
-                        Arc::clone(&self.hal),
-                    );
-                    out_buf.cache_inline_small_bytes(&shard_bytes);
-                    dev_out_bufs.push(out_buf);
+                        local_sh,
+                        out_to_donor.and_then(|plan| plan.get(out_idx).copied().flatten()),
+                        &prog.name,
+                        out_idx,
+                        shard_bytes,
+                        cur_epoch,
+                    )?;
+                    dev_out_bufs.push(staged);
                 }
-                all_dev_outputs.push(dev_out_bufs);
+                staged_dev_outputs.push(dev_out_bufs);
             }
-            return Ok(all_dev_outputs);
+            return Ok(Self::finalize_staged_spmd_outputs(staged_dev_outputs));
         }
 
         let is_collective_or_spmd_barrier = |b: &crate::compiler::TpuInstructionBundle| -> bool {
@@ -2761,9 +2891,86 @@ impl PjrtCoreLoadedExecutable {
             }
         }
 
+        let is_zero_copy_spmd_alias = |b: &crate::compiler::TpuInstructionBundle| -> bool {
+            !is_collective_or_spmd_barrier(b)
+                && b.operand_slots.len() == 1
+                && b.attrs.extra_output_shapes.is_empty()
+                && b.attrs.fused_dag.is_none()
+                && b.attrs
+                    .input_shapes
+                    .first()
+                    .zip(b.attrs.output_shape.as_ref())
+                    .is_some_and(|(i_sh, o_sh)| {
+                        i_sh.element_type == o_sh.element_type
+                            && i_sh.unpadded_byte_size() == o_sh.unpadded_byte_size()
+                    })
+                && match b.attrs.custom_call_target.as_str() {
+                    "" => matches!(
+                        b.opcode,
+                        crate::compiler::TpuOpCode::Identity | crate::compiler::TpuOpCode::Reshape
+                    ),
+                    "Sharding" | "xla.sdy.GlobalToLocalShape" | "xla.sdy.LocalToGlobalShape" => {
+                        matches!(
+                            b.opcode,
+                            crate::compiler::TpuOpCode::Identity
+                                | crate::compiler::TpuOpCode::CustomCall
+                        )
+                    }
+                    _ => false,
+                }
+        };
         let spmd_pool = global_spmd_device_worker_pool();
         let mut cursor = 0_usize;
         loop {
+            while let Some(alias_b) = prog
+                .instruction_bundles
+                .get(cursor)
+                .filter(|b| is_zero_copy_spmd_alias(b))
+            {
+                let src_slot = alias_b.operand_slots.first().copied().unwrap_or(0);
+                if alias_b.output_slot != src_slot {
+                    for shard_mtx in &mut shard_states {
+                        let st = shard_mtx.get_mut();
+                        let src_bid = st.register_buf_ids.get(src_slot).copied().unwrap_or(0);
+                        if src_bid != 0
+                            && st.register_buf_ids.get(alias_b.output_slot).copied()
+                                == Some(src_bid)
+                        {
+                            continue;
+                        }
+                        st.clear_slot_token(alias_b.output_slot);
+                        let lo = src_slot.min(alias_b.output_slot);
+                        let hi = src_slot.max(alias_b.output_slot);
+                        let (left, right) = st.registers.split_at_mut(hi);
+                        for (lo_vec, hi_vec) in left
+                            .iter_mut()
+                            .skip(lo)
+                            .take(1)
+                            .zip(right.iter_mut().take(1))
+                        {
+                            if src_slot < alias_b.output_slot {
+                                hi_vec.clear();
+                                hi_vec.extend_from_slice(lo_vec);
+                                if prog.output_slots.is_empty() {
+                                    st.last_result.clear();
+                                    st.last_result.extend_from_slice(hi_vec);
+                                }
+                            } else {
+                                lo_vec.clear();
+                                lo_vec.extend_from_slice(hi_vec);
+                                if prog.output_slots.is_empty() {
+                                    st.last_result.clear();
+                                    st.last_result.extend_from_slice(lo_vec);
+                                }
+                            }
+                        }
+                        if src_bid != 0 {
+                            st.record_slot_token(alias_b.output_slot, src_bid);
+                        }
+                    }
+                }
+                cursor += 1;
+            }
             let mut span_end = cursor;
             while let Some(b) = prog.instruction_bundles.get(span_end) {
                 if is_collective_or_spmd_barrier(b) {
@@ -2772,50 +2979,79 @@ impl PjrtCoreLoadedExecutable {
                 span_end += 1;
             }
             if span_end > cursor {
-                let bundle_span = prog
+                let raw_span = prog
                     .instruction_bundles
                     .get(cursor..span_end)
                     .unwrap_or(&[]);
-                for shard_mtx in &mut shard_states {
-                    let st = shard_mtx.get_mut();
-                    for b in bundle_span {
+                let mut written_in_span: smallvec::SmallVec<[usize; 16]> =
+                    smallvec::SmallVec::new();
+                let mut active_span: smallvec::SmallVec<
+                    [crate::compiler::TpuInstructionBundle; 16],
+                > = smallvec::SmallVec::with_capacity(raw_span.len());
+                let mut pending_slice_tokens: smallvec::SmallVec<[(usize, usize, u32); 4]> =
+                    smallvec::SmallVec::new();
+                for (b_pos, b) in raw_span.iter().enumerate() {
+                    let src_s = b.operand_slots.first().copied().unwrap_or(0);
+                    let overwritten_later = raw_span.iter().skip(b_pos + 1).any(|later| {
+                        (0..=later.attrs.extra_output_shapes.len())
+                            .any(|off| later.output_slot.saturating_add(off) == b.output_slot)
+                    });
+                    let stationary_slice = b.opcode == crate::compiler::TpuOpCode::Slice
+                        && b.operand_slots.len() == 1
+                        && b.attrs.extra_output_shapes.is_empty()
+                        && !written_in_span.contains(&src_s)
+                        && !overwritten_later
+                        && shard_states.iter_mut().all(|m| {
+                            m.get_mut()
+                                .register_buf_ids
+                                .get(src_s)
+                                .copied()
+                                .unwrap_or(0)
+                                != 0
+                        });
+                    let derive_slice_bid = |src_bid: u64, pc: u32| -> u64 {
+                        (src_bid
+                            ^ u64::from(pc)
+                                .wrapping_add(1)
+                                .wrapping_mul(0x9E37_79B9_7F4A_7C15))
+                            | 1
+                    };
+                    let already_memoized = stationary_slice
+                        && shard_states.iter_mut().all(|m| {
+                            let st = m.get_mut();
+                            let s_bid = st.register_buf_ids.get(src_s).copied().unwrap_or(0);
+                            st.register_buf_ids.get(b.output_slot).copied()
+                                == Some(derive_slice_bid(s_bid, b.pc_offset))
+                        });
+                    for off in 0..=b.attrs.extra_output_shapes.len() {
+                        written_in_span.push(b.output_slot.saturating_add(off));
+                    }
+                    if already_memoized {
+                        continue;
+                    }
+                    for shard_mtx in &mut shard_states {
+                        let st = shard_mtx.get_mut();
                         for off in 0..=b.attrs.extra_output_shapes.len() {
                             st.clear_slot_token(b.output_slot.saturating_add(off));
                         }
                     }
-                }
-                if Self::is_lightweight_spmd_span(bundle_span) {
-                    for shard_mtx in &mut shard_states {
-                        let st = shard_mtx.get_mut();
-                        {
-                            let AlignedSpmdDeviceShardState {
-                                vm,
-                                registers,
-                                last_result,
-                                ..
-                            } = st;
-                            vm.step_bundles_on_registers_typed(
-                                bundle_span,
-                                default_elem_type,
-                                registers,
-                                last_result,
-                            );
-                        }
-                        st.sync_active_slot_tokens();
+                    if stationary_slice {
+                        pending_slice_tokens.push((b.output_slot, src_s, b.pc_offset));
                     }
-                } else {
-                    spmd_pool.execute_device_shards(num_devs, |dev_idx| {
-                        let _subteam_scope =
-                            crate::hal::SpmdWorkerSubteamScope::enter(dev_idx, num_devs);
-                        for shard_mtx in shard_states.iter().skip(dev_idx).take(1) {
-                            let mut st = shard_mtx.lock();
+                    active_span.push(b.clone());
+                }
+                if !active_span.is_empty() {
+                    let bundle_span = active_span.as_slice();
+                    if Self::is_lightweight_spmd_span(bundle_span) {
+                        for shard_mtx in &mut shard_states {
+                            let st = shard_mtx.get_mut();
                             {
                                 let AlignedSpmdDeviceShardState {
                                     vm,
                                     registers,
                                     last_result,
                                     ..
-                                } = &mut *st;
+                                } = st;
                                 vm.step_bundles_on_registers_typed(
                                     bundle_span,
                                     default_elem_type,
@@ -2824,9 +3060,46 @@ impl PjrtCoreLoadedExecutable {
                                 );
                             }
                             st.sync_active_slot_tokens();
-                            drop(st);
                         }
-                    });
+                    } else {
+                        spmd_pool.execute_device_shards(num_devs, |dev_idx| {
+                            let _worker_vpu_guard =
+                                crate::hal::ScopedVpuTranscendentalProfile::enter(vpu_profile);
+                            let _subteam_scope =
+                                crate::hal::SpmdWorkerSubteamScope::enter(dev_idx, num_devs);
+                            for shard_mtx in shard_states.iter().skip(dev_idx).take(1) {
+                                let mut st = shard_mtx.lock();
+                                {
+                                    let AlignedSpmdDeviceShardState {
+                                        vm,
+                                        registers,
+                                        last_result,
+                                        ..
+                                    } = &mut *st;
+                                    vm.step_bundles_on_registers_typed(
+                                        bundle_span,
+                                        default_elem_type,
+                                        registers,
+                                        last_result,
+                                    );
+                                }
+                                st.sync_active_slot_tokens();
+                                drop(st);
+                            }
+                        });
+                    }
+                    for &(out_s, src_s, pc) in &pending_slice_tokens {
+                        for shard_mtx in &mut shard_states {
+                            let st = shard_mtx.get_mut();
+                            let s_bid = st.register_buf_ids.get(src_s).copied().unwrap_or(0);
+                            let derived = (s_bid
+                                ^ u64::from(pc)
+                                    .wrapping_add(1)
+                                    .wrapping_mul(0x9E37_79B9_7F4A_7C15))
+                                | 1;
+                            st.record_slot_token(out_s, derived);
+                        }
+                    }
                 }
                 cursor = span_end;
             }
@@ -2834,7 +3107,6 @@ impl PjrtCoreLoadedExecutable {
             let Some(bundle) = prog.instruction_bundles.get(cursor) else {
                 break;
             };
-            let _epoch = spmd_pool.advance_epoch();
             if bundle.attrs.custom_call_target == "SPMDFullToShardShape" {
                 let src_slot = bundle.operand_slots.first().copied().unwrap_or(0);
                 let out_sh_opt = bundle.attrs.output_shape.as_ref();
@@ -2911,21 +3183,24 @@ impl PjrtCoreLoadedExecutable {
                 }
             } else if bundle.attrs.custom_call_target == "SPMDShardToFullShape" {
                 let src_slot = bundle.operand_slots.first().copied().unwrap_or(0);
-                let per_dev_shards: Vec<Vec<u8>> = shard_states
-                    .iter_mut()
-                    .map(|m| {
-                        m.get_mut()
-                            .registers
-                            .get(src_slot)
-                            .cloned()
-                            .unwrap_or_default()
-                    })
-                    .collect();
-                let first_len = per_dev_shards.first().map_or(0, Vec::len);
+                let first_len = shard_states
+                    .first_mut()
+                    .and_then(|m| m.get_mut().registers.get(src_slot))
+                    .map_or(0, Vec::len);
                 if let Some(out_sh) = bundle.attrs.output_shape.as_ref()
                     && first_len > 0
                     && out_sh.unpadded_byte_size().0 > first_len
                 {
+                    let per_dev_shards: Vec<Vec<u8>> = shard_states
+                        .iter_mut()
+                        .map(|m| {
+                            m.get_mut()
+                                .registers
+                                .get(src_slot)
+                                .cloned()
+                                .unwrap_or_default()
+                        })
+                        .collect();
                     let out_bytes = out_sh.unpadded_byte_size().0;
                     let local_sh = bundle
                         .attrs
@@ -2953,14 +3228,41 @@ impl PjrtCoreLoadedExecutable {
                         );
                     }
                 } else {
-                    for (shard_mtx, shard_b) in shard_states.iter_mut().zip(per_dev_shards) {
+                    for shard_mtx in &mut shard_states {
                         let st = shard_mtx.get_mut();
+                        if bundle.output_slot == src_slot {
+                            st.last_result.clear();
+                            st.last_result.extend_from_slice(
+                                st.registers.get(src_slot).map_or(&[], Vec::as_slice),
+                            );
+                            continue;
+                        }
                         st.clear_slot_token(bundle.output_slot);
-                        st.last_result.clone_from(&shard_b);
-                        Self::write_register_slot(&mut st.registers, bundle.output_slot, shard_b);
+                        let lo = src_slot.min(bundle.output_slot);
+                        let hi = src_slot.max(bundle.output_slot);
+                        let (left, right) = st.registers.split_at_mut(hi);
+                        for (lo_vec, hi_vec) in left
+                            .iter_mut()
+                            .skip(lo)
+                            .take(1)
+                            .zip(right.iter_mut().take(1))
+                        {
+                            if src_slot < bundle.output_slot {
+                                hi_vec.clear();
+                                hi_vec.extend_from_slice(lo_vec);
+                                st.last_result.clear();
+                                st.last_result.extend_from_slice(hi_vec);
+                            } else {
+                                lo_vec.clear();
+                                lo_vec.extend_from_slice(hi_vec);
+                                st.last_result.clear();
+                                st.last_result.extend_from_slice(lo_vec);
+                            }
+                        }
                     }
                 }
             } else {
+                let _epoch = spmd_pool.advance_epoch();
                 let elem_ty = bundle
                     .attrs
                     .output_shape
@@ -2994,7 +3296,8 @@ impl PjrtCoreLoadedExecutable {
             cursor += 1;
         }
 
-        let mut all_outputs = Vec::with_capacity(num_devs);
+        let mut staged_outputs = Vec::with_capacity(num_devs);
+        let cur_epoch = crate::runtime_state::current_hal_hbm_write_epoch();
         for (idx, (&dev_id, shard_mtx)) in self
             .addressable_devices
             .iter()
@@ -3005,19 +3308,6 @@ impl PjrtCoreLoadedExecutable {
             let out_to_donor = per_dev_donations.get(idx);
             let mut dev_outs = Vec::with_capacity(prog.output_shapes.len());
             for (out_idx, out_shape) in prog.output_shapes.iter().enumerate() {
-                let addr = if let Some((donor_p_idx, donor_buf)) =
-                    out_to_donor.and_then(|plan| plan.get(out_idx).copied().flatten())
-                {
-                    let claimed =
-                        donor_buf.claim_donated_storage_in_place(&prog.name, donor_p_idx, out_idx);
-                    claimed?
-                } else {
-                    let sz = out_shape.on_device_byte_size();
-                    let alloc = self
-                        .hal
-                        .allocate_device_memory(dev_id, MemoryKind::DeviceHbm, sz);
-                    alloc?
-                };
                 let raw_bytes = prog
                     .output_slots
                     .get(out_idx)
@@ -3075,23 +3365,119 @@ impl PjrtCoreLoadedExecutable {
                     raw_bytes
                 };
                 clipped.resize(unpadded, 0);
-                if !clipped.is_empty() {
-                    self.hal.write_device_memory(dev_id, addr, &clipped)?;
-                }
-                let out_buf = PjrtCoreBuffer::new(
+                let staged = match self.stage_spmd_output_slot(
                     dev_id,
                     memory_id,
-                    out_shape.clone(),
-                    addr,
-                    Arc::clone(&self.hal),
-                );
-                out_buf.cache_inline_small_bytes(&clipped);
-                dev_outs.push(out_buf);
+                    out_shape,
+                    out_to_donor.and_then(|plan| plan.get(out_idx).copied().flatten()),
+                    &prog.name,
+                    out_idx,
+                    clipped,
+                    cur_epoch,
+                ) {
+                    Ok(s) => s,
+                    Err(e) => {
+                        *self.spmd_shard_states.lock() = shard_states;
+                        return Err(e);
+                    }
+                };
+                dev_outs.push(staged);
             }
-            all_outputs.push(dev_outs);
+            staged_outputs.push(dev_outs);
         }
+        let all_outputs = Self::finalize_staged_spmd_outputs(staged_outputs);
         *self.spmd_shard_states.lock() = shard_states;
         Ok(all_outputs)
+    }
+
+    /// Allocates (or checks out from [`TpuHal::checkout_ephemeral_small_hbm`] / claims donated storage)
+    /// and stages one per-device SPMD output buffer slot.
+    ///
+    /// # Arguments
+    ///
+    /// * `dev_id` - Target logical TPU [`DeviceId`].
+    /// * `memory_id` - Output [`MemorySpaceId`].
+    /// * `out_shape` - Local per-device output [`Shape`].
+    /// * `donor_opt` - Optional `(donated_param_idx, donor_buffer)` binding.
+    /// * `prog_name` - Compiled program name for donation diagnostics.
+    /// * `out_idx` - Zero-based output tuple index.
+    /// * `clipped` - Unpadded output payload bytes (`len == out_shape.unpadded_byte_size()`).
+    /// * `cur_epoch` - Current HBM write epoch for ephemeral inline buffers.
+    #[allow(clippy::too_many_arguments)]
+    fn stage_spmd_output_slot(
+        &self,
+        dev_id: DeviceId,
+        memory_id: MemorySpaceId,
+        out_shape: &Shape,
+        donor_opt: Option<(usize, &PjrtCoreBuffer)>,
+        prog_name: &str,
+        out_idx: usize,
+        clipped: Vec<u8>,
+        cur_epoch: u64,
+    ) -> LibTpuResult<(PjrtCoreBuffer, Option<Vec<u8>>)> {
+        let on_dev_sz = out_shape.on_device_byte_size();
+        if donor_opt.is_none()
+            && !clipped.is_empty()
+            && on_dev_sz.0 <= MAX_INLINE_SMALL_TENSOR_BYTES
+        {
+            let (addr, bucket) = self.hal.checkout_ephemeral_small_hbm(dev_id, on_dev_sz)?;
+            let inline =
+                smallvec::SmallVec::<[u8; INLINE_SMALL_TENSOR_STACK_BYTES]>::from_slice(&clipped);
+            let out_buf = PjrtCoreBuffer::new_ephemeral_inline(
+                dev_id,
+                memory_id,
+                out_shape.clone(),
+                addr,
+                bucket,
+                next_id(),
+                cur_epoch,
+                Arc::new(inline),
+                Arc::clone(&self.hal),
+            );
+            return Ok((out_buf, None));
+        }
+        let addr = if let Some((donor_p_idx, donor_buf)) = donor_opt {
+            donor_buf.claim_donated_storage_in_place(prog_name, donor_p_idx, out_idx)?
+        } else {
+            self.hal
+                .allocate_device_memory(dev_id, MemoryKind::DeviceHbm, on_dev_sz)?
+        };
+        if !clipped.is_empty() {
+            self.hal.write_device_memory(dev_id, addr, &clipped)?;
+        }
+        let out_buf = PjrtCoreBuffer::new(
+            dev_id,
+            memory_id,
+            out_shape.clone(),
+            addr,
+            Arc::clone(&self.hal),
+        );
+        Ok((out_buf, Some(clipped)))
+    }
+
+    /// Populates deferred inline/slab readout caches on HBM-backed SPMD output buffers after all
+    /// device HBM writes for the step have completed.
+    ///
+    /// # Arguments
+    ///
+    /// * `staged` - Per-device lists of `(output_buffer, optional_deferred_cache_bytes)`.
+    fn finalize_staged_spmd_outputs(
+        staged: Vec<Vec<(PjrtCoreBuffer, Option<Vec<u8>>)>>,
+    ) -> Vec<Vec<PjrtCoreBuffer>> {
+        staged
+            .into_iter()
+            .map(|dev_list| {
+                dev_list
+                    .into_iter()
+                    .map(|(out_buf, deferred_opt)| {
+                        if let Some(bytes) = deferred_opt {
+                            out_buf.cache_inline_small_bytes(&bytes);
+                        }
+                        out_buf
+                    })
+                    .collect()
+            })
+            .collect()
     }
 
     /// Writes `value` into `registers[slot]` when `slot` is in bounds.
@@ -6059,6 +6445,498 @@ module @multi_out_fast {
         let small_copied = small_fresh.copy_to_device(DeviceId(1), MemorySpaceId(3))?;
         small_copied.delete()?;
         small_fresh.delete()?;
+        Ok(())
+    }
+
+    /// Exercises `is_zero_copy_spmd_alias` predicates, warm/cold/forward/reverse/empty-output
+    /// SPMD zero-copy alias propagation, and in-place `SPMDShardToFullShape`.
+    #[test]
+    #[allow(clippy::too_many_lines, clippy::similar_names)]
+    fn test_spmd_zero_copy_alias_and_shard_to_full_in_place_branches() -> LibTpuResult<()> {
+        use crate::compiler::{
+            FusedElementwiseDag, FusedExternalInputStride, FusedMicroInstruction,
+            FusedOperandSource, InstructionAttrs, TpuInstructionBundle, TpuOpCode,
+        };
+        use crate::types::{FusionKind, FusionRegionId};
+
+        let hal = Arc::new(SimulatedTpuHal::new(&TpuInitConfig::default()));
+        let client = PjrtCoreClient::new(hal, ProcessIndex(0))?;
+        let mk_sh = |et: ElementType, n: i64| Shape::new(et, vec![n], None, None);
+        let sh_f32 = mk_sh(ElementType::F32, 4)?;
+        let sh_s32 = mk_sh(ElementType::S32, 4)?;
+        let d0 = client.buffer_from_host(DeviceId(0), sh_f32.clone(), &[1_u8; 16])?;
+        let d1 = client.buffer_from_host(DeviceId(1), sh_f32.clone(), &[2_u8; 16])?;
+        let s0 = [&d0];
+        let s1 = [&d1];
+
+        let mk_b = |opcode: TpuOpCode,
+                    ops: &[usize],
+                    out: usize,
+                    attrs: InstructionAttrs|
+         -> TpuInstructionBundle {
+            TpuInstructionBundle {
+                pc_offset: 0,
+                opcode,
+                operand_slots: ops.to_vec(),
+                output_slot: out,
+                sync_flag_id: 0,
+                attrs,
+            }
+        };
+        let alias_attrs = |target: &str| InstructionAttrs {
+            custom_call_target: String::from(target),
+            input_shapes: vec![sh_f32.clone()],
+            output_shape: Some(sh_f32.clone()),
+            ..InstructionAttrs::default()
+        };
+        let barrier = |slot: usize| {
+            mk_b(
+                TpuOpCode::AllReduceSumF32,
+                &[slot],
+                slot,
+                InstructionAttrs {
+                    input_shapes: vec![sh_f32.clone()],
+                    output_shape: Some(sh_f32.clone()),
+                    ..InstructionAttrs::default()
+                },
+            )
+        };
+        let dummy_dag = FusedElementwiseDag {
+            kind: FusionKind::LoopElementwise,
+            region_id: FusionRegionId(1),
+            output_elems: 4,
+            num_local_regs: 1,
+            output_reg: 0,
+            external_strides: vec![FusedExternalInputStride::contiguous(4)],
+            ops: vec![FusedMicroInstruction {
+                opcode: TpuOpCode::NegF32,
+                dst_reg: 0,
+                src0: FusedOperandSource::ExternalInput(0),
+                src1: FusedOperandSource::InlineConstF32(0),
+                src2: FusedOperandSource::InlineConstF32(0),
+                cmp_dir: 0,
+            }],
+        };
+
+        let base_loaded = client.compile_and_load(
+            "mlir",
+            br"module @spmd_alias { func.func @main(%x: tensor<4xf32>) -> tensor<4xf32> { return %x : tensor<4xf32> } }",
+            b"",
+        )?;
+        let mut p1 = base_loaded.executable.program.clone();
+        p1.explicit_parameter_shardings.clear();
+        p1.output_slots = vec![1];
+        p1.instruction_bundles = vec![
+            mk_b(TpuOpCode::Identity, &[0], 0, alias_attrs("")),
+            mk_b(TpuOpCode::CustomCall, &[0], 2, alias_attrs("Sharding")),
+            mk_b(
+                TpuOpCode::Identity,
+                &[2],
+                3,
+                InstructionAttrs {
+                    extra_output_shapes: vec![sh_f32.clone()],
+                    ..alias_attrs("")
+                },
+            ),
+            barrier(3),
+            mk_b(TpuOpCode::Identity, &[3], 1, alias_attrs("")),
+            mk_b(
+                TpuOpCode::FusedElementwise,
+                &[1],
+                4,
+                InstructionAttrs {
+                    fused_dag: Some(dummy_dag),
+                    ..alias_attrs("")
+                },
+            ),
+            barrier(1),
+            mk_b(TpuOpCode::Identity, &[1], 4, InstructionAttrs::default()),
+            barrier(1),
+            mk_b(
+                TpuOpCode::Convert,
+                &[1],
+                4,
+                InstructionAttrs {
+                    input_shapes: vec![sh_f32.clone()],
+                    output_shape: Some(sh_s32),
+                    ..InstructionAttrs::default()
+                },
+            ),
+            barrier(1),
+            mk_b(
+                TpuOpCode::NegF32,
+                &[1],
+                4,
+                alias_attrs("xla.sdy.GlobalToLocalShape"),
+            ),
+            barrier(1),
+            mk_b(
+                TpuOpCode::CustomCall,
+                &[1],
+                4,
+                alias_attrs("UnknownSpmdCustomTarget"),
+            ),
+            mk_b(
+                TpuOpCode::CustomCall,
+                &[1],
+                1,
+                alias_attrs("SPMDShardToFullShape"),
+            ),
+        ];
+        let exec1 = PjrtCoreLoadedExecutable::new(
+            PjrtCoreExecutable::new(p1),
+            vec![DeviceId(0), DeviceId(1)],
+            Arc::clone(&client.hal),
+        );
+        let r_cold = exec1.execute_all_devices(MemorySpaceId(0), &[&s0, &s1])?;
+        assert_eq!(r_cold.len(), 2);
+        let r_warm = exec1.execute_all_devices(MemorySpaceId(0), &[&s0, &s1])?;
+        assert_eq!(r_warm.len(), 2);
+
+        let mut p2 = base_loaded.executable.program;
+        p2.explicit_parameter_shardings.clear();
+        p2.output_slots.clear();
+        p2.instruction_bundles = vec![
+            mk_b(TpuOpCode::Identity, &[0], 2, alias_attrs("")),
+            barrier(2),
+            mk_b(TpuOpCode::Identity, &[2], 3, alias_attrs("")),
+            barrier(3),
+            mk_b(TpuOpCode::Identity, &[3], 1, alias_attrs("")),
+        ];
+        let exec2 = PjrtCoreLoadedExecutable::new(
+            PjrtCoreExecutable::new(p2),
+            vec![DeviceId(0), DeviceId(1)],
+            Arc::clone(&client.hal),
+        );
+        let r_empty_slots = exec2.execute_all_devices(MemorySpaceId(0), &[&s0, &s1])?;
+        assert_eq!(r_empty_slots.len(), 2);
+
+        // Cover stationary `Slice` memoization across all predicate branches:
+        // 1) Span with ONLY stationary `Slice` (`active_span.is_empty()` on 2nd warm step)
+        // 2) Span with stationary `Slice` + overwritten-later `Slice` + written-in-span `Slice`
+        //    + multi-operand/extra-output `Slice` + donated (`register_buf_ids == 0`) `Slice`
+        let sl_attrs = InstructionAttrs {
+            input_shapes: vec![sh_f32.clone()],
+            output_shape: Some(sh_f32.clone()),
+            slice_starts: vec![0],
+            slice_limits: vec![4],
+            slice_strides: vec![1],
+            ..InstructionAttrs::default()
+        };
+        let mut p_slice_only = exec2.executable.program;
+        p_slice_only.output_slots = vec![5];
+        p_slice_only.instruction_bundles = vec![
+            mk_b(TpuOpCode::Slice, &[0], 4, sl_attrs.clone()),
+            mk_b(
+                TpuOpCode::AllReduceSumF32,
+                &[4],
+                5,
+                InstructionAttrs {
+                    input_shapes: vec![sh_f32.clone()],
+                    output_shape: Some(sh_f32.clone()),
+                    ..InstructionAttrs::default()
+                },
+            ),
+        ];
+        let exec_sl_only = PjrtCoreLoadedExecutable::new(
+            PjrtCoreExecutable::new(p_slice_only),
+            vec![DeviceId(0), DeviceId(1)],
+            Arc::clone(&client.hal),
+        );
+        let _ = exec_sl_only.execute_all_devices(MemorySpaceId(0), &[&s0, &s1])?;
+        let _ = exec_sl_only.execute_all_devices(MemorySpaceId(0), &[&s0, &s1])?;
+
+        let mut sl_extra_attrs = sl_attrs.clone();
+        sl_extra_attrs.extra_output_shapes = vec![sh_f32.clone()];
+        let mut p_slice_edges = exec_sl_only.executable.program;
+        p_slice_edges.parameter_shapes = vec![sh_f32.clone(), sh_f32.clone()];
+        p_slice_edges.buffer_donations = vec![crate::types::BufferDonationPair {
+            param: crate::types::ParameterSlotIndex(1),
+            output: crate::types::OutputSlotIndex(0),
+            must_alias: false,
+        }];
+        p_slice_edges.instruction_bundles = vec![
+            // Overwritten later in same span (`output_slot == 2` overwritten by `NegF32` -> slot 2)
+            mk_b(TpuOpCode::Slice, &[0], 2, sl_attrs.clone()),
+            mk_b(TpuOpCode::NegF32, &[0], 2, alias_attrs("")),
+            // Reads `written_in_span` (`slot 2`)
+            mk_b(TpuOpCode::Slice, &[2], 3, sl_attrs.clone()),
+            // Multi-operand `Slice` (`operand_slots.len() != 1`)
+            mk_b(TpuOpCode::Slice, &[0, 0], 4, sl_attrs.clone()),
+            // Non-empty `extra_output_shapes`
+            mk_b(TpuOpCode::Slice, &[0], 6, sl_extra_attrs),
+            // Stationary `Slice` on immutable slot 0 (`already_memoized` hit on 2nd run while `active_span` non-empty)
+            mk_b(TpuOpCode::Slice, &[0], 8, sl_attrs.clone()),
+            // `Slice` on donated slot 1 (`register_buf_ids[1] == 0`)
+            mk_b(TpuOpCode::Slice, &[1], 9, sl_attrs),
+            mk_b(
+                TpuOpCode::AllReduceSumF32,
+                &[8],
+                5,
+                InstructionAttrs {
+                    input_shapes: vec![sh_f32.clone()],
+                    output_shape: Some(sh_f32.clone()),
+                    ..InstructionAttrs::default()
+                },
+            ),
+        ];
+        let exec_sl_edges = PjrtCoreLoadedExecutable::new(
+            PjrtCoreExecutable::new(p_slice_edges),
+            vec![DeviceId(0), DeviceId(1)],
+            Arc::clone(&client.hal),
+        );
+        let don_a0 = client.buffer_from_host(DeviceId(0), sh_f32.clone(), &[0_u8; 16])?;
+        let don_a1 = client.buffer_from_host(DeviceId(1), sh_f32.clone(), &[0_u8; 16])?;
+        let _ = exec_sl_edges
+            .execute_all_devices(MemorySpaceId(0), &[&[&d0, &don_a0], &[&d1, &don_a1]])?;
+        let don_b0 = client.buffer_from_host(DeviceId(0), sh_f32.clone(), &[0_u8; 16])?;
+        let don_b1 = client.buffer_from_host(DeviceId(1), sh_f32, &[0_u8; 16])?;
+        let _ = exec_sl_edges
+            .execute_all_devices(MemorySpaceId(0), &[&[&d0, &don_b0], &[&d1, &don_b1]])?;
+
+        d0.delete()?;
+        d1.delete()?;
+        Ok(())
+    }
+
+    /// Exercises `ephemeral_small_hbm_bucket`, `EphemeralSmallHbmPool`, `TpuHal`/`LinuxDeviceHal`/
+    /// `HalBackend` ephemeral checkout/recycle, deferred `hbm_dirty` flushes, and SPMD output staging.
+    #[test]
+    #[allow(clippy::too_many_lines, clippy::similar_names)]
+    fn test_ephemeral_small_hbm_pool_and_dirty_flush_branches() -> LibTpuResult<()> {
+        use crate::compiler::{InstructionAttrs, TpuInstructionBundle, TpuOpCode};
+        use crate::hal::{
+            EphemeralSmallHbmPool, HalBackend, KernelDriverMode, LinuxDeviceHal,
+            MockKernelSyscalls, VirtualVfioGasketDevice, ephemeral_small_hbm_bucket,
+        };
+
+        // 1. `ephemeral_small_hbm_bucket` & `EphemeralSmallHbmPool` edge cases.
+        assert_eq!(
+            ephemeral_small_hbm_bucket(ByteSize(128)),
+            Some((0, ByteSize(4096)))
+        );
+        assert_eq!(
+            ephemeral_small_hbm_bucket(ByteSize(8000)),
+            Some((1, ByteSize(8192)))
+        );
+        assert_eq!(
+            ephemeral_small_hbm_bucket(ByteSize(65_536)),
+            Some((4, ByteSize(65_536)))
+        );
+        assert_eq!(ephemeral_small_hbm_bucket(ByteSize(65_537)), None);
+
+        let raw_pool = EphemeralSmallHbmPool::new();
+        assert_eq!(raw_pool.try_checkout(9, DeviceId(0)), None);
+        assert_eq!(raw_pool.try_checkout(0, DeviceId(0)), None);
+        assert!(!raw_pool.try_recycle(9, DeviceId(0), DeviceAddress(0x1000)));
+        assert!(raw_pool.try_recycle(0, DeviceId(1), DeviceAddress(0x2000)));
+        assert_eq!(raw_pool.try_checkout(0, DeviceId(0)), None);
+        for idx in 1..16_u64 {
+            assert!(raw_pool.try_recycle(0, DeviceId(0), DeviceAddress(0x3000 + idx * 0x1000)));
+        }
+        assert!(!raw_pool.try_recycle(0, DeviceId(0), DeviceAddress(0x9_0000)));
+        assert!(raw_pool.try_checkout(0, DeviceId(0)).is_some());
+        assert_eq!(raw_pool.drain_all().len(), 15);
+        assert_eq!(raw_pool.drain_all().len(), 0);
+
+        // 2. Default `TpuHal`, `HalBackend::{Simulated, Linux}`, and non-emulated `LinuxDeviceHal`.
+        let cfg = TpuInitConfig::default();
+        let sim_backend = HalBackend::Simulated(SimulatedTpuHal::new(&cfg));
+        let (sim_a, sim_b) =
+            sim_backend.checkout_ephemeral_small_hbm(DeviceId(0), ByteSize(128))?;
+        assert_eq!(sim_b, None);
+        sim_backend.recycle_ephemeral_small_hbm(DeviceId(0), sim_a, 0)?;
+
+        let vdev = VirtualVfioGasketDevice::from_config(&cfg);
+        let linux_backend =
+            HalBackend::Linux(LinuxDeviceHal::open(KernelDriverMode::Vfio, vdev, &cfg)?);
+        let (lb_a, lb_b) =
+            linux_backend.checkout_ephemeral_small_hbm(DeviceId(0), ByteSize(4096))?;
+        assert_eq!(lb_b, Some(0));
+        linux_backend.recycle_ephemeral_small_hbm(DeviceId(0), lb_a, 0)?;
+        let (lb_reused, _) =
+            linux_backend.checkout_ephemeral_small_hbm(DeviceId(0), ByteSize(4096))?;
+        assert_eq!(lb_reused, lb_a);
+        linux_backend.recycle_ephemeral_small_hbm(DeviceId(0), lb_reused, 0)?;
+        let (lb_large, lb_large_b) =
+            linux_backend.checkout_ephemeral_small_hbm(DeviceId(0), ByteSize(131_072))?;
+        assert_eq!(lb_large_b, None);
+        linux_backend.deallocate_device_memory(DeviceId(0), lb_large)?;
+        assert!(
+            linux_backend
+                .checkout_ephemeral_small_hbm(DeviceId(99), ByteSize(4096))
+                .is_err()
+        );
+        linux_backend.release_hardware_resources();
+
+        let non_emu = LinuxDeviceHal::with_raw_fd(
+            KernelDriverMode::Vfio,
+            MockKernelSyscalls::new(65_536),
+            77,
+            &cfg,
+        );
+        let (ne_a, ne_b) = non_emu.checkout_ephemeral_small_hbm(DeviceId(0), ByteSize(128))?;
+        assert_eq!(ne_b, None);
+        non_emu.deallocate_device_memory(DeviceId(0), ne_a)?;
+
+        // Overflow bucket on `LinuxDeviceHal` + `graceful_teardown_with_sysfs` non-empty drain.
+        let vdev2 = VirtualVfioGasketDevice::from_config(&cfg);
+        let lhal = Arc::new(LinuxDeviceHal::open(KernelDriverMode::Vfio, vdev2, &cfg)?);
+        let mut checked_out = Vec::new();
+        for _ in 0..17 {
+            let (a, b) = lhal.checkout_ephemeral_small_hbm(DeviceId(0), ByteSize(128))?;
+            assert_eq!(b, Some(0));
+            checked_out.push(a);
+        }
+        for a in checked_out {
+            lhal.recycle_ephemeral_small_hbm(DeviceId(0), a, 0)?;
+        }
+        assert!(
+            lhal.recycle_ephemeral_small_hbm(DeviceId(0), DeviceAddress(0xdead_0000), 0)
+                .is_err()
+        );
+
+        // 3. `PjrtCoreBuffer` ephemeral `copy_to_device`, epoch-independent dirty reads, bitcast,
+        // `execute_on_device_fast_slots` flush (`Ok` + `Err`), `delete` (`Ok` + `Err`), and SPMD outputs.
+        let lclient = PjrtCoreClient::new(Arc::clone(&lhal) as Arc<dyn TpuHal>, ProcessIndex(0))?;
+        let sh4 = Shape::new(ElementType::F32, vec![4], None, None)?;
+        let src = lclient.buffer_from_host(DeviceId(0), sh4.clone(), &[1_u8; 16])?;
+        let ep_copy = src.copy_to_device(DeviceId(1), MemorySpaceId(3))?;
+        let _ = crate::runtime_state::bump_hal_hbm_write_epoch();
+        let mut host_sl = [0_u8; 16];
+        assert_eq!(ep_copy.read_into_host_slice(&mut host_sl)?, 16);
+        assert_eq!(host_sl, [1_u8; 16]);
+        assert_eq!(ep_copy.to_host_bytes()?, vec![1_u8; 16]);
+        let ep_chained = ep_copy.copy_to_device(DeviceId(0), MemorySpaceId(0))?;
+        let bc_view = ep_chained.bitcast(ElementType::S32, vec![4])?;
+        bc_view.delete()?;
+        ep_chained.delete()?;
+
+        // Zero-length buffer `copy_to_device` (`unpadded == 0` -> non-ephemeral fallback) + SPMD empty/large outputs.
+        let sh0 = Shape::new(ElementType::F32, vec![0], None, None)?;
+        let zbuf = lclient.buffer_from_host(DeviceId(0), sh0.clone(), &[])?;
+        zbuf.cache_inline_small_bytes(&[]);
+        let zcopy = zbuf.copy_to_device(DeviceId(1), MemorySpaceId(3))?;
+        zcopy.delete()?;
+        let _ = crate::runtime_state::bump_hal_hbm_write_epoch();
+        let zcopy_stale = zbuf.copy_to_device(DeviceId(1), MemorySpaceId(3))?;
+        zcopy_stale.delete()?;
+        let stale_refreshed = src.copy_to_device(DeviceId(1), MemorySpaceId(3))?;
+        stale_refreshed.delete()?;
+
+        let add_exec = lclient.compile_and_load("mlir", b"module @add { stablehlo.add }", b"")?;
+        let _ = src.to_host_bytes()?;
+        let dirty_in0 = src.copy_to_device(DeviceId(0), MemorySpaceId(0))?;
+        let dirty_in1 = src.copy_to_device(DeviceId(0), MemorySpaceId(0))?;
+        let fast_outs = add_exec.execute_on_device_fast_slots(
+            DeviceId(0),
+            MemorySpaceId(0),
+            &[&dirty_in0, &dirty_in1],
+            &[],
+        )?;
+        for o in fast_outs {
+            o.delete()?;
+        }
+        dirty_in0.delete()?;
+        dirty_in1.delete()?;
+
+        // Trigger `flush_dirty_hbm_if_needed` `Err` in `bitcast`, `execute_on_device_fast_slots`, and `delete` `Err`.
+        let _ = src.to_host_bytes()?;
+        let err_bc_buf = src.copy_to_device(DeviceId(0), MemorySpaceId(0))?;
+        lhal.deallocate_device_memory(DeviceId(0), err_bc_buf.address)?;
+        assert!(err_bc_buf.bitcast(ElementType::S32, vec![4]).is_err());
+
+        let err_exec_buf = src.copy_to_device(DeviceId(0), MemorySpaceId(0))?;
+        lhal.deallocate_device_memory(DeviceId(0), err_exec_buf.address)?;
+        assert!(
+            add_exec
+                .execute_on_device_fast_slots(
+                    DeviceId(0),
+                    MemorySpaceId(0),
+                    &[&err_exec_buf, &src],
+                    &[],
+                )
+                .is_err()
+        );
+
+        let err_del_buf = src.copy_to_device(DeviceId(0), MemorySpaceId(0))?;
+        // Fill bucket 0 BEFORE freeing `err_del_buf.address` so `err_del_buf.address` cannot be
+        // re-issued by the buddy allocator and `err_del_buf.delete()` overflows into `Err`.
+        let mut fillers = Vec::new();
+        for _ in 0..16 {
+            let (fa, _) = lhal.checkout_ephemeral_small_hbm(DeviceId(0), ByteSize(128))?;
+            fillers.push(fa);
+        }
+        for fa in fillers {
+            lhal.recycle_ephemeral_small_hbm(DeviceId(0), fa, 0)?;
+        }
+        lhal.deallocate_device_memory(DeviceId(0), err_del_buf.address)?;
+        assert!(err_del_buf.delete().is_err());
+
+        // SPMD output staging: `> 64 KiB` output, `0`-byte output, and invalid-device `checkout_ephemeral_small_hbm` `Err`.
+        let sh_big = Shape::new(ElementType::U8, vec![80_000], None, None)?;
+        let big0 = lclient.buffer_from_host(DeviceId(0), sh_big.clone(), &vec![2_u8; 80_000])?;
+        let big1 = lclient.buffer_from_host(DeviceId(1), sh_big.clone(), &vec![2_u8; 80_000])?;
+        let mk_ar_prog = |sh: &Shape| CompiledProgram {
+            name: String::from("spmd_stage_test"),
+            opcode: TpuOpCode::AllReduceSumF32,
+            parameter_shapes: vec![sh.clone()],
+            output_shapes: vec![sh.clone()],
+            output_slots: vec![1],
+            instruction_bundles: vec![TpuInstructionBundle {
+                pc_offset: 0,
+                opcode: TpuOpCode::AllReduceSumF32,
+                operand_slots: vec![0],
+                output_slot: 1,
+                sync_flag_id: 0,
+                attrs: InstructionAttrs {
+                    input_shapes: vec![sh.clone()],
+                    output_shape: Some(sh.clone()),
+                    ..InstructionAttrs::default()
+                },
+            }],
+            ..add_exec.executable.program.clone()
+        };
+        let exec_big = PjrtCoreLoadedExecutable::new(
+            PjrtCoreExecutable::new(mk_ar_prog(&sh_big)),
+            vec![DeviceId(0), DeviceId(1)],
+            Arc::clone(&lclient.hal),
+        );
+        for dev_outs in exec_big.execute_all_devices(MemorySpaceId(0), &[&[&big0], &[&big1]])? {
+            for b in dev_outs {
+                assert_eq!(b.to_host_bytes()?.len(), 80_000);
+                b.delete()?;
+            }
+        }
+        let z1 = lclient.buffer_from_host(DeviceId(1), sh0.clone(), &[])?;
+        let exec_zero = PjrtCoreLoadedExecutable::new(
+            PjrtCoreExecutable::new(mk_ar_prog(&sh0)),
+            vec![DeviceId(0), DeviceId(1)],
+            Arc::clone(&lclient.hal),
+        );
+        for dev_outs in exec_zero.execute_all_devices(MemorySpaceId(0), &[&[&zbuf], &[&z1]])? {
+            for b in dev_outs {
+                b.delete()?;
+            }
+        }
+        let exec_bad_dev = PjrtCoreLoadedExecutable::new(
+            PjrtCoreExecutable::new(mk_ar_prog(&sh4)),
+            vec![DeviceId(0), DeviceId(99)],
+            Arc::clone(&lclient.hal),
+        );
+        assert!(
+            exec_bad_dev
+                .execute_all_devices(MemorySpaceId(0), &[&[&src], &[&ep_copy]])
+                .is_err()
+        );
+
+        big0.delete()?;
+        big1.delete()?;
+        zbuf.delete()?;
+        z1.delete()?;
+        ep_copy.delete()?;
+        src.delete()?;
+        let _ = lhal.graceful_teardown_with_sysfs(None)?;
         Ok(())
     }
 }

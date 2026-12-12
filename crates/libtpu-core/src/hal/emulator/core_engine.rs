@@ -33,7 +33,7 @@ pub const HBM_XPLANE_TRACE_RING_BASE: u64 = 0x00E0_0000;
 const HBM_PAGE_SHIFT: u32 = 12;
 
 /// Hardware `4 KiB` page byte size (`4096` B).
-const HBM_PAGE_BYTES: usize = 4096;
+pub(super) const HBM_PAGE_BYTES: usize = 4096;
 
 /// Minimum contiguous byte threshold (`64 KiB` / `16` pages) stored as a multi-page slab arena in [`SparseHbmStore`].
 pub const HBM_SLAB_MIN_BYTES: usize = 65_536;
@@ -41,11 +41,11 @@ pub const HBM_SLAB_MIN_BYTES: usize = 65_536;
 /// Minimum contiguous byte threshold (`2 KiB`) tracked in the immutable slab token registry for [`super::PackedPanelCache`].
 const HBM_TOKEN_MIN_BYTES: usize = 2048;
 
-/// Minimum slab capacity (`64 MiB`) recycled in the bounded hugepage HBM slab pool.
-pub const LARGE_HBM_SLAB_RECYCLE_THRESHOLD_BYTES: usize = 67_108_864;
+/// Minimum slab capacity (`2 MiB`) recycled in the bounded hugepage HBM slab pool.
+pub const LARGE_HBM_SLAB_RECYCLE_THRESHOLD_BYTES: usize = 2_097_152;
 
-/// Maximum number of `>= 64 MiB` pre-faulted hugepage HBM slabs retained across temporary tensor lifetimes.
-const MAX_RECYCLED_LARGE_HBM_SLABS: usize = 6;
+/// Maximum number of `>= 2 MiB` pre-faulted hugepage HBM slabs retained across temporary tensor lifetimes.
+const MAX_RECYCLED_LARGE_HBM_SLABS: usize = 16;
 
 /// Bounded LRU pool of recycled `>= 64 MiB` `Vec<u8>` HBM slabs eliminating repeated `mmap` minor-fault
 /// and `munmap` TLB-shootdown storms across large eager tensor operations (`#103`, `#104`).
@@ -355,6 +355,157 @@ static ACTIVE_PROFILER_SESSIONS: AtomicU32 = AtomicU32::new(0);
 /// [`ArchitecturalBitStreamEngine::end_profiler_session`] counter transitions.
 static PROFILER_SESSION_LOCK: Mutex<()> = Mutex::new(());
 
+/// Minimum byte threshold (`16 MiB`) eligible for deferred [`PeriodicHbmSlab`] synthesis.
+const MIN_PERIODIC_SLAB_BYTES: usize = 16_777_216;
+
+/// Compressed periodic representation of a `4 KiB`-aligned multi-megabyte (`>= 16 MiB`) HBM slab.
+///
+/// Captures `Iota`-rooted or scalar-splat elementwise initialization pipelines (`arange -> % d -> cast -> scale`)
+/// as a compact `period_elems`-element tile (`1 <= period_elems <= 4096`) materialized in a single parallel L1 pass.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PeriodicHbmSlab {
+    /// Total logical element count of the slab.
+    pub elem_count: usize,
+    /// Byte width of each element (`1`, `2`, or `4`).
+    pub elem_bytes: usize,
+    /// Fundamental period in elements (`0` denotes an unreduced 32-bit `0..elem_count` `Iota`).
+    pub period_elems: usize,
+    /// Whether an unreduced `period_elems == 0` `Iota` encodes `ElementType::F32` (`false` for `S32`/`U32`).
+    pub root_is_f32: bool,
+    /// Fundamental period bytes (`period_elems * elem_bytes` bytes when `period_elems > 0`).
+    pub period_bytes: Vec<u8>,
+}
+
+impl PeriodicHbmSlab {
+    /// Returns the total logical byte span (`elem_count * elem_bytes`) of this slab.
+    #[must_use]
+    pub const fn byte_len(&self) -> usize {
+        self.elem_count.saturating_mul(self.elem_bytes)
+    }
+
+    /// Fills `dst` with the exact slab bytes starting at `rel_byte_offset` inside `[0 .. byte_len())`.
+    ///
+    /// # Arguments
+    ///
+    /// * `rel_byte_offset` - Starting byte offset relative to the slab base address.
+    /// * `dst` - Destination buffer to populate.
+    pub fn fill_byte_window(&self, rel_byte_offset: usize, dst: &mut [u8]) {
+        if dst.is_empty() {
+            return;
+        }
+        if self.period_elems > 0 && !self.period_bytes.is_empty() {
+            let tile = self.period_bytes.as_slice();
+            let tile_len = tile.len();
+            let mut written = 0_usize;
+            let mut phase = rel_byte_offset % tile_len;
+            while written < dst.len() {
+                let take = (tile_len - phase).min(dst.len() - written);
+                let src_sub = tile.get(phase..phase + take).unwrap_or(&[]);
+                dst.get_mut(written..written + take)
+                    .into_iter()
+                    .for_each(|dst_sub| dst_sub.copy_from_slice(src_sub));
+                written += take;
+                phase = 0;
+            }
+            return;
+        }
+        for (j, slot) in dst.iter_mut().enumerate() {
+            let g = rel_byte_offset.saturating_add(j);
+            let elem_idx = g >> 2;
+            let word = if self.root_is_f32 {
+                #[allow(clippy::cast_precision_loss)]
+                let fv = elem_idx as f32;
+                fv.to_le_bytes()
+            } else {
+                i32::try_from(elem_idx).unwrap_or(i32::MAX).to_le_bytes()
+            };
+            *slot = word.get(g & 3).copied().unwrap_or(0);
+        }
+    }
+
+    /// Materializes the full `byte_len()` slab into an owned hugepage-advised `Vec<u8>` in one parallel pass.
+    #[must_use]
+    pub fn materialize_vec(&self) -> Vec<u8> {
+        let total_bytes = self.byte_len();
+        if total_bytes == 0 {
+            return Vec::new();
+        }
+        let mut out = take_uninit_large_hbm_slab_capacity(total_bytes);
+        let out_addr = out.as_mut_ptr() as usize;
+        if self.period_elems > 0 && !self.period_bytes.is_empty() {
+            let tile = self.period_bytes.as_slice();
+            let tile_len = tile.len();
+            let reps = (65_536 / tile_len).max(1);
+            let pat_len = reps.saturating_mul(tile_len);
+            let mut pattern = Vec::with_capacity(pat_len);
+            for _ in 0..reps {
+                pattern.extend_from_slice(tile);
+            }
+            let pat_slice = pattern.as_slice();
+            super::tiled_gemm::global_gemm_worker_pool().execute_parallel_items(
+                total_bytes,
+                2_097_152,
+                |start, cnt| {
+                    let len = cnt.min(total_bytes.saturating_sub(start));
+                    // SAFETY: Disjoint `[start .. start + len)` sub-ranges within `out`'s capacity.
+                    let dst = unsafe {
+                        std::slice::from_raw_parts_mut((out_addr as *mut u8).add(start), len)
+                    };
+                    let mut pos = 0_usize;
+                    let phase = start % tile_len;
+                    if phase > 0 {
+                        let head = (tile_len - phase).min(len);
+                        let ts = tile.get(phase..phase + head).unwrap_or(&[]);
+                        dst.get_mut(..head)
+                            .into_iter()
+                            .for_each(|ds| ds.copy_from_slice(ts));
+                        pos += head;
+                    }
+                    while pos < len {
+                        let chunk = (len - pos).min(pat_slice.len());
+                        let ps = pat_slice.get(..chunk).unwrap_or(&[]);
+                        dst.get_mut(pos..pos + chunk)
+                            .into_iter()
+                            .for_each(|ds| ds.copy_from_slice(ps));
+                        pos += chunk;
+                    }
+                },
+            );
+        } else {
+            let is_f32 = self.root_is_f32;
+            let count = self.elem_count;
+            super::tiled_gemm::global_gemm_worker_pool().execute_parallel_items(
+                count,
+                65_536,
+                |start, cnt| {
+                    let len = cnt.min(count.saturating_sub(start));
+                    // SAFETY: Disjoint `[start * 4 .. (start + len) * 4)` sub-ranges within `out`'s capacity.
+                    let dst_ptr = unsafe { (out_addr as *mut u8).add(start * 4) };
+                    for rel in 0..len {
+                        let idx = start + rel;
+                        let w = if is_f32 {
+                            #[allow(clippy::cast_precision_loss)]
+                            let fv = idx as f32;
+                            fv.to_le_bytes()
+                        } else {
+                            i32::try_from(idx).unwrap_or(i32::MAX).to_le_bytes()
+                        };
+                        // SAFETY: `rel * 4 + 4 <= len * 4` inside `out`'s disjoint worker stripe.
+                        unsafe {
+                            std::ptr::copy_nonoverlapping(w.as_ptr(), dst_ptr.add(rel * 4), 4);
+                        }
+                    }
+                },
+            );
+        }
+        // SAFETY: Every byte in `0 .. total_bytes` was written across the parallel stripes above.
+        unsafe {
+            out.set_len(total_bytes);
+        }
+        out
+    }
+}
+
 /// Sparse 64-bit `4 KiB`-paged + contiguous multi-page slab physical HBM backing store (`SparseHbmStore`)
 /// supporting up to `192 GiB` (`HBM3e` on Cloud TPU `v7x` Ironwood).
 ///
@@ -367,6 +518,8 @@ pub struct SparseHbmStore {
     pages: BTreeMap<u64, Vec<u8>>,
     /// Contiguous `4 KiB`-page-aligned multi-page slab extents (`>= 64 KiB`) keyed by `slab_base_addr`.
     slabs: BTreeMap<u64, Vec<u8>>,
+    /// Deferred `4 KiB`-aligned periodic slab descriptors (`>= 16 MiB`) keyed by `slab_base_addr`.
+    periodic_slabs: BTreeMap<u64, PeriodicHbmSlab>,
     /// Cached `(imem_iova, imem_len, cmem_len, content_hash64)` invalidated on any overlapping write.
     cached_imem_hash: Option<(u64, usize, usize, u64)>,
 }
@@ -378,8 +531,108 @@ impl SparseHbmStore {
         Self {
             pages: BTreeMap::new(),
             slabs: BTreeMap::new(),
+            periodic_slabs: BTreeMap::new(),
             cached_imem_hash: None,
         }
+    }
+
+    /// Materializes any [`PeriodicHbmSlab`] entries overlapping `[range_start, range_end)` into `self.slabs`.
+    ///
+    /// # Arguments
+    ///
+    /// * `range_start` - Inclusive physical byte start offset.
+    /// * `range_end` - Exclusive physical byte end offset.
+    pub fn materialize_overlapping_periodic_slabs(&mut self, range_start: u64, range_end: u64) {
+        if self.periodic_slabs.is_empty() || range_start >= range_end {
+            return;
+        }
+        let mut hit_keys = Vec::new();
+        if let Some((&pred_base, pred_p)) = self.periodic_slabs.range(..range_start).next_back()
+            && pred_base.saturating_add(pred_p.byte_len() as u64) > range_start
+        {
+            hit_keys.push(pred_base);
+        }
+        for (&base, _) in self.periodic_slabs.range(range_start..range_end) {
+            hit_keys.push(base);
+        }
+        for (base, p_slab) in hit_keys
+            .into_iter()
+            .filter_map(|b| self.periodic_slabs.remove_entry(&b))
+        {
+            let vec = p_slab.materialize_vec();
+            refresh_slab_token(&vec);
+            self.slabs.insert(base, vec);
+        }
+    }
+
+    /// Materializes any [`PeriodicHbmSlab`] referenced by `inputs` so zero-copy borrowed-slice
+    /// kernels can read `self.slabs` directly.
+    ///
+    /// # Arguments
+    ///
+    /// * `inputs` - `(input_hbm_addr, input_byte_len)` parameter extents.
+    pub fn materialize_periodic_inputs(&mut self, inputs: &[(u64, usize)]) {
+        if self.periodic_slabs.is_empty() {
+            return;
+        }
+        for &(addr, len) in inputs {
+            if addr != 0 && len > 0 {
+                self.materialize_overlapping_periodic_slabs(addr, addr.saturating_add(len as u64));
+            }
+        }
+    }
+
+    /// Inserts a deferred [`PeriodicHbmSlab`] at `4 KiB`-aligned `phys_addr`, evicting any covered
+    /// slabs or pages inside `[phys_addr, phys_addr + slab.byte_len())`.
+    ///
+    /// # Arguments
+    ///
+    /// * `phys_addr` - `4 KiB`-aligned physical HBM base address.
+    /// * `slab` - [`PeriodicHbmSlab`] descriptor to record.
+    pub fn insert_periodic_slab(&mut self, phys_addr: u64, slab: PeriodicHbmSlab) {
+        let len = slab.byte_len();
+        if len == 0 {
+            return;
+        }
+        let end = phys_addr.saturating_add(len as u64);
+        self.invalidate_imem_cache_if_overlapping(phys_addr, end);
+        self.evict_covered_periodic_slabs(phys_addr, end);
+        self.demote_overlapping_slabs(phys_addr, end);
+        let first_p = phys_addr >> HBM_PAGE_SHIFT;
+        let last_p = (end - 1) >> HBM_PAGE_SHIFT;
+        let covered_pages: Vec<u64> = self
+            .pages
+            .range(first_p..=last_p)
+            .map(|(&p, _)| p)
+            .collect();
+        for p in covered_pages {
+            self.pages.remove(&p);
+        }
+        self.periodic_slabs.insert(phys_addr, slab);
+    }
+
+    /// Drops completely covered [`PeriodicHbmSlab`] entries in `[range_start, range_end)` and
+    /// materializes any partially overlapping boundary entry.
+    ///
+    /// # Arguments
+    ///
+    /// * `range_start` - Inclusive physical byte start offset.
+    /// * `range_end` - Exclusive physical byte end offset.
+    fn evict_covered_periodic_slabs(&mut self, range_start: u64, range_end: u64) {
+        if self.periodic_slabs.is_empty() || range_start >= range_end {
+            return;
+        }
+        let exact_keys: Vec<u64> = self
+            .periodic_slabs
+            .range(range_start..range_end)
+            .filter_map(|(&base, ps)| {
+                (base.saturating_add(ps.byte_len() as u64) <= range_end).then_some(base)
+            })
+            .collect();
+        for k in exact_keys {
+            self.periodic_slabs.remove(&k);
+        }
+        self.materialize_overlapping_periodic_slabs(range_start, range_end);
     }
 
     /// Returns the number of active contiguous multi-page slab extents (`>= 64 KiB`).
@@ -445,6 +698,7 @@ impl SparseHbmStore {
     /// * `range_end` - Exclusive physical byte end offset.
     #[allow(clippy::indexing_slicing)]
     fn demote_overlapping_slabs(&mut self, range_start: u64, range_end: u64) {
+        self.materialize_overlapping_periodic_slabs(range_start, range_end);
         let mut overlapping_keys = Vec::new();
         if let Some((&pred_base, pred_vec)) = self.slabs.range(..range_start).next_back()
             && pred_base.saturating_add(pred_vec.len() as u64) > range_start
@@ -479,6 +733,7 @@ impl SparseHbmStore {
         }
         let end_addr = phys_addr.saturating_add(byte_len as u64);
         self.invalidate_imem_cache_if_overlapping(phys_addr, end_addr);
+        self.evict_covered_periodic_slabs(phys_addr, end_addr);
         let exact_keys: Vec<u64> = self
             .slabs
             .range(phys_addr..end_addr)
@@ -572,6 +827,7 @@ impl SparseHbmStore {
         }
         let write_end = phys_addr.saturating_add(data.len() as u64);
         self.invalidate_imem_cache_if_overlapping(phys_addr, write_end);
+        self.evict_covered_periodic_slabs(phys_addr, write_end);
         if let Some((&slab_base, slab_vec)) = self.slabs.range_mut(..=phys_addr).next_back()
             && write_end <= slab_base.saturating_add(slab_vec.len() as u64)
         {
@@ -639,6 +895,7 @@ impl SparseHbmStore {
             && data.len() >= HBM_SLAB_MIN_BYTES
         {
             self.invalidate_imem_cache_if_overlapping(phys_addr, write_end);
+            self.evict_covered_periodic_slabs(phys_addr, write_end);
             if let Some((&slab_base, slab_vec)) = self.slabs.range_mut(..=phys_addr).next_back()
                 && write_end <= slab_base.saturating_add(slab_vec.len() as u64)
             {
@@ -708,6 +965,7 @@ impl SparseHbmStore {
             return Some(&mut []);
         }
         let req_end = phys_addr.saturating_add(len as u64);
+        self.materialize_overlapping_periodic_slabs(phys_addr, req_end);
         let (&slab_base, slab_vec) = self.slabs.range_mut(..=phys_addr).next_back()?;
         if req_end <= slab_base.saturating_add(slab_vec.len() as u64) {
             let off = usize::try_from(phys_addr - slab_base).ok()?;
@@ -715,6 +973,20 @@ impl SparseHbmStore {
         } else {
             None
         }
+    }
+
+    /// Returns a cloned [`PeriodicHbmSlab`] when `(phys_addr, byte_len)` matches an active entry.
+    ///
+    /// # Arguments
+    ///
+    /// * `phys_addr` - Physical 64-bit HBM base address.
+    /// * `byte_len` - Exact logical byte length of the slab.
+    #[must_use]
+    pub fn exact_periodic_slab(&self, phys_addr: u64, byte_len: usize) -> Option<PeriodicHbmSlab> {
+        self.periodic_slabs
+            .get(&phys_addr)
+            .filter(|ps| ps.byte_len() == byte_len)
+            .cloned()
     }
 
     /// Reads `len` bytes starting at physical HBM address `phys_addr` (unwritten pages read as `0`).
@@ -728,6 +1000,9 @@ impl SparseHbmStore {
     pub fn read_bytes(&self, phys_addr: u64, len: usize) -> Vec<u8> {
         if len == 0 {
             return Vec::new();
+        }
+        if let Some(p_slab) = self.exact_periodic_slab(phys_addr, len) {
+            return p_slab.materialize_vec();
         }
         let req_end = phys_addr.saturating_add(len as u64);
         if let Some((&slab_base, slab_vec)) = self.slabs.range(..=phys_addr).next_back()
@@ -755,6 +1030,14 @@ impl SparseHbmStore {
             return;
         }
         let req_end = phys_addr.saturating_add(dst.len() as u64);
+        if let Some((&p_base, p_slab)) = self.periodic_slabs.range(..=phys_addr).next_back()
+            && req_end <= p_base.saturating_add(p_slab.byte_len() as u64)
+        {
+            #[allow(clippy::cast_possible_truncation)]
+            let off = (phys_addr - p_base) as usize;
+            p_slab.fill_byte_window(off, dst);
+            return;
+        }
         if let Some((&slab_base, slab_vec)) = self.slabs.range(..=phys_addr).next_back()
             && req_end <= slab_base.saturating_add(slab_vec.len() as u64)
         {
@@ -765,6 +1048,28 @@ impl SparseHbmStore {
         }
 
         dst.fill(0);
+        if !self.periodic_slabs.is_empty() {
+            if let Some((&pred_base, pred_p)) = self.periodic_slabs.range(..phys_addr).next_back() {
+                let pred_end = pred_base.saturating_add(pred_p.byte_len() as u64);
+                let copy_end = req_end.min(pred_end);
+                if copy_end > phys_addr {
+                    #[allow(clippy::cast_possible_truncation)]
+                    let p_off = (phys_addr - pred_base) as usize;
+                    #[allow(clippy::cast_possible_truncation)]
+                    let copy_len = (copy_end - phys_addr) as usize;
+                    pred_p.fill_byte_window(p_off, &mut dst[..copy_len]);
+                }
+            }
+            for (&p_base, p_slab) in self.periodic_slabs.range(phys_addr..req_end) {
+                let p_end = p_base.saturating_add(p_slab.byte_len() as u64);
+                let copy_end = req_end.min(p_end);
+                #[allow(clippy::cast_possible_truncation)]
+                let dst_off = (p_base - phys_addr) as usize;
+                #[allow(clippy::cast_possible_truncation)]
+                let copy_len = (copy_end - p_base) as usize;
+                p_slab.fill_byte_window(0, &mut dst[dst_off..dst_off + copy_len]);
+            }
+        }
         if let Some((&pred_base, pred_vec)) = self.slabs.range(..phys_addr).next_back() {
             let pred_end = pred_base.saturating_add(pred_vec.len() as u64);
             let copy_end = req_end.min(pred_end);
@@ -1532,6 +1837,540 @@ impl ArchitecturalBitStreamEngine {
         global_imem_program_cache().lock().clear();
     }
 
+    /// Returns `true` when every instruction in `prog` is strictly elementwise (or a 1-element scalar
+    /// constant/broadcast) over `elem_count` elements with no cross-element dependencies.
+    ///
+    /// # Arguments
+    ///
+    /// * `prog` - Candidate [`CompiledProgram`].
+    /// * `elem_count` - Full output element count (`>= 1`).
+    #[allow(clippy::too_many_lines)]
+    fn is_pure_periodic_elementwise_program(prog: &CompiledProgram, elem_count: usize) -> bool {
+        use crate::compiler::TpuOpCode;
+        if prog.instruction_bundles.is_empty() || prog.output_shapes.len() != 1 {
+            return false;
+        }
+        prog.instruction_bundles.iter().all(|b| {
+            if matches!(
+                b.opcode,
+                TpuOpCode::OutboundDma
+                    | TpuOpCode::WaitDma
+                    | TpuOpCode::OptimizationBarrier
+                    | TpuOpCode::AfterAll
+            ) {
+                return true;
+            }
+            if !b.attrs.extra_output_shapes.is_empty()
+                || !b.attrs.sub_computations.is_empty()
+                || !b.attrs.reduce_dims.is_empty()
+            {
+                return false;
+            }
+            let shapes_ok = b
+                .attrs
+                .input_shapes
+                .iter()
+                .chain(b.attrs.output_shape.iter())
+                .all(|s| {
+                    let c = s.element_count();
+                    c == 1 || c == elem_count
+                });
+            if !shapes_ok {
+                return false;
+            }
+            match b.opcode {
+                TpuOpCode::Constant
+                | TpuOpCode::Convert
+                | TpuOpCode::BitcastConvert
+                | TpuOpCode::Reshape
+                | TpuOpCode::Identity
+                | TpuOpCode::AddF32
+                | TpuOpCode::AddS32
+                | TpuOpCode::SubF32
+                | TpuOpCode::MulF32
+                | TpuOpCode::DivF32
+                | TpuOpCode::Rem
+                | TpuOpCode::MaxF32
+                | TpuOpCode::MinF32
+                | TpuOpCode::NegF32
+                | TpuOpCode::Abs
+                | TpuOpCode::ExpF32
+                | TpuOpCode::Expm1
+                | TpuOpCode::Log
+                | TpuOpCode::Log1p
+                | TpuOpCode::TanhF32
+                | TpuOpCode::Logistic
+                | TpuOpCode::Sqrt
+                | TpuOpCode::Rsqrt
+                | TpuOpCode::Cbrt
+                | TpuOpCode::Sine
+                | TpuOpCode::Cosine
+                | TpuOpCode::Tan
+                | TpuOpCode::Floor
+                | TpuOpCode::Ceil
+                | TpuOpCode::RoundNearestEven
+                | TpuOpCode::RoundNearestAfz
+                | TpuOpCode::Sign
+                | TpuOpCode::IsFinite
+                | TpuOpCode::Atan2
+                | TpuOpCode::Pow
+                | TpuOpCode::Erf
+                | TpuOpCode::Erfc
+                | TpuOpCode::ErfInv
+                | TpuOpCode::Sinh
+                | TpuOpCode::Cosh
+                | TpuOpCode::Asinh
+                | TpuOpCode::Acosh
+                | TpuOpCode::Atanh
+                | TpuOpCode::Asin
+                | TpuOpCode::Acos
+                | TpuOpCode::Atan
+                | TpuOpCode::NextAfter
+                | TpuOpCode::ShiftLeft
+                | TpuOpCode::ShiftRightArithmetic
+                | TpuOpCode::ShiftRightLogical
+                | TpuOpCode::PopulationCount
+                | TpuOpCode::CountLeadingZeros
+                | TpuOpCode::CompareEq
+                | TpuOpCode::CompareLt
+                | TpuOpCode::CompareGt
+                | TpuOpCode::And
+                | TpuOpCode::Or
+                | TpuOpCode::XorBytes
+                | TpuOpCode::Not
+                | TpuOpCode::Select
+                | TpuOpCode::Clamp => true,
+                TpuOpCode::BroadcastInDim => {
+                    b.attrs.broadcast_dims.is_empty()
+                        && b.attrs
+                            .input_shapes
+                            .first()
+                            .is_some_and(|s| s.element_count() == 1)
+                }
+                TpuOpCode::FusedElementwise => b.attrs.fused_dag.as_ref().is_some_and(|dag| {
+                    dag.output_elems == elem_count
+                        && dag.external_strides.iter().all(|st| {
+                            st.mod_len == 1 || (st.repeat_inner == 1 && st.mod_len == elem_count)
+                        })
+                }),
+                _ => false,
+            }
+        })
+    }
+
+    /// Clones `prog` with every `elem_count`-sized tensor shape and fused stride rewritten to 1D `[period]`.
+    ///
+    /// # Arguments
+    ///
+    /// * `prog` - Source pure-elementwise [`CompiledProgram`].
+    /// * `elem_count` - Full tensor element count being compressed.
+    /// * `period` - Fundamental period element count (`1..=4096`).
+    fn resize_periodic_program(
+        prog: &CompiledProgram,
+        elem_count: usize,
+        period: usize,
+    ) -> CompiledProgram {
+        let p_i64 = i64::try_from(period).unwrap_or(1);
+        let rewrite_shape = |sh: &mut crate::types::Shape| {
+            if sh.element_count() == elem_count {
+                sh.dims = vec![p_i64];
+                sh.dynamic_dims = vec![false];
+                sh.layout =
+                    crate::types::MemoryLayout::default_tpu_tiled_for_type(1, sh.element_type);
+            }
+        };
+        let mut mini = prog.clone();
+        mini.instruction_bundles.retain(|b| {
+            !matches!(
+                b.opcode,
+                crate::compiler::TpuOpCode::OutboundDma
+                    | crate::compiler::TpuOpCode::WaitDma
+                    | crate::compiler::TpuOpCode::OptimizationBarrier
+                    | crate::compiler::TpuOpCode::AfterAll
+            )
+        });
+        for sh in &mut mini.parameter_shapes {
+            rewrite_shape(sh);
+        }
+        for sh in &mut mini.output_shapes {
+            rewrite_shape(sh);
+        }
+        for b in &mut mini.instruction_bundles {
+            for sh in &mut b.attrs.input_shapes {
+                rewrite_shape(sh);
+            }
+            if let Some(ref mut out_sh) = b.attrs.output_shape {
+                rewrite_shape(out_sh);
+            }
+            if let Some(ref mut dag) = b.attrs.fused_dag {
+                dag.output_elems = period;
+                for st in &mut dag.external_strides {
+                    if st.repeat_inner == 1 && st.mod_len == elem_count {
+                        st.mod_len = period;
+                    } else if st.mod_len == 1 && st.repeat_inner == elem_count {
+                        st.repeat_inner = period;
+                    }
+                }
+            }
+        }
+        mini
+    }
+
+    /// Decodes a positive integer divisor in `1..=4096` from raw 32-bit scalar bytes.
+    ///
+    /// # Arguments
+    ///
+    /// * `et` - Scalar [`ElementType`] (`S32`, `U32`, or `F32`).
+    /// * `raw` - Raw little-endian scalar bytes (`>= 4` bytes).
+    fn decode_positive_divisor_scalar(et: ElementType, raw: &[u8]) -> Option<usize> {
+        let &b4 = raw.first_chunk::<4>()?;
+        if matches!(et, ElementType::S32 | ElementType::U32) {
+            return usize::try_from(i32::from_le_bytes(b4))
+                .ok()
+                .filter(|&d| (1..=4096).contains(&d));
+        }
+        if et == ElementType::F32 {
+            let fv = f32::from_le_bytes(b4);
+            if fv.is_finite() && (1.0..=4096.0).contains(&fv) && fv.fract() == 0.0 {
+                #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+                let d = fv as usize;
+                return Some(d);
+            }
+        }
+        None
+    }
+
+    /// Traces `slot` backwards through scalar broadcast/convert/select-guard bundles (or a 1-element
+    /// scalar parameter slot) to a positive integer divisor in `1..=4096`.
+    ///
+    /// # Arguments
+    ///
+    /// * `prog` - Enclosing [`CompiledProgram`].
+    /// * `slot` - Starting RHS divisor register slot.
+    /// * `scalar_params` - Raw bytes for each parameter slot (`empty` for the periodic tensor slot).
+    fn trace_positive_constant_divisor(
+        prog: &CompiledProgram,
+        mut slot: usize,
+        scalar_params: &[Vec<u8>],
+    ) -> Option<usize> {
+        use crate::compiler::TpuOpCode;
+        for _ in 0..8_usize {
+            if slot < prog.parameter_shapes.len()
+                && let (Some(sh), Some(raw)) =
+                    (prog.parameter_shapes.get(slot), scalar_params.get(slot))
+                && sh.element_count() == 1
+                && !raw.is_empty()
+            {
+                return Self::decode_positive_divisor_scalar(sh.element_type, raw);
+            }
+            let b = prog.instruction_bundles.iter().find(|cand| {
+                !matches!(
+                    cand.opcode,
+                    TpuOpCode::OutboundDma
+                        | TpuOpCode::WaitDma
+                        | TpuOpCode::OptimizationBarrier
+                        | TpuOpCode::AfterAll
+                ) && cand.output_slot == slot
+            })?;
+            match b.opcode {
+                TpuOpCode::BroadcastInDim | TpuOpCode::Convert | TpuOpCode::Identity => {
+                    slot = *b.operand_slots.first()?;
+                }
+                TpuOpCode::Select if b.operand_slots.len() == 3 => {
+                    slot = *b.operand_slots.get(2)?;
+                }
+                TpuOpCode::Constant => {
+                    let et = b
+                        .attrs
+                        .output_shape
+                        .as_ref()
+                        .map_or(ElementType::S32, |s| s.element_type);
+                    return Self::decode_positive_divisor_scalar(et, &b.attrs.constant_bytes);
+                }
+                _ => return None,
+            }
+        }
+        None
+    }
+
+    /// Extracts a positive integer modulus `1..=4096` when `prog` computes `param[periodic_slot] % d`
+    /// followed only by elementwise post-processing.
+    ///
+    /// # Arguments
+    ///
+    /// * `prog` - Candidate [`CompiledProgram`].
+    /// * `periodic_slot` - Parameter index holding the unreduced `Iota` [`PeriodicHbmSlab`].
+    /// * `scalar_params` - Raw bytes for 1-element scalar parameter slots.
+    fn extract_positive_rem_divisor(
+        prog: &CompiledProgram,
+        periodic_slot: usize,
+        scalar_params: &[Vec<u8>],
+    ) -> Option<usize> {
+        use crate::compiler::{FusedOperandSource, TpuOpCode};
+        for b in &prog.instruction_bundles {
+            if b.opcode == TpuOpCode::Rem && b.operand_slots.first() == Some(&periodic_slot) {
+                let rhs_slot = *b.operand_slots.get(1)?;
+                return Self::trace_positive_constant_divisor(prog, rhs_slot, scalar_params);
+            }
+            if b.opcode == TpuOpCode::FusedElementwise
+                && let Some(ref dag) = b.attrs.fused_dag
+            {
+                for micro in &dag.ops {
+                    if micro.opcode == TpuOpCode::Rem
+                        && let FusedOperandSource::ExternalInput(ext0) = micro.src0
+                        && b.operand_slots.get(usize::from(ext0)) == Some(&periodic_slot)
+                    {
+                        match micro.src1 {
+                            FusedOperandSource::InlineConstF32(bits) => {
+                                let fv = f32::from_bits(bits);
+                                if fv.is_finite()
+                                    && (1.0..=4096.0).contains(&fv)
+                                    && fv.fract() == 0.0
+                                {
+                                    #[allow(
+                                        clippy::cast_possible_truncation,
+                                        clippy::cast_sign_loss
+                                    )]
+                                    let d = fv as usize;
+                                    return Some(d);
+                                }
+                            }
+                            FusedOperandSource::ExternalInput(ext1) => {
+                                let rhs_slot = *b.operand_slots.get(usize::from(ext1))?;
+                                return Self::trace_positive_constant_divisor(
+                                    prog,
+                                    rhs_slot,
+                                    scalar_params,
+                                );
+                            }
+                            FusedOperandSource::LocalReg(_) => {}
+                        }
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    /// Evaluates or advances a deferred [`PeriodicHbmSlab`] initialization pipeline (`>= 16 MiB`)
+    /// without allocating intermediate full-size DRAM slabs.
+    ///
+    /// # Arguments
+    ///
+    /// * `hbm` - Shared [`SparseHbmStore`].
+    /// * `rodata_prog` - Active `.rodata` [`CompiledProgram`].
+    /// * `inputs` - `(input_hbm_addr, input_byte_len)` parameter extents.
+    /// * `outputs` - `(output_hbm_addr, output_byte_len)` output extents.
+    #[allow(clippy::too_many_lines)]
+    fn try_step_periodic_hbm_slab(
+        hbm: &Arc<Mutex<SparseHbmStore>>,
+        rodata_prog: &CompiledProgram,
+        inputs: &[(u64, usize)],
+        outputs: &[(u64, usize)],
+    ) -> bool {
+        use crate::compiler::TpuOpCode;
+        let &[(out_addr, out_len)] = outputs else {
+            return false;
+        };
+        let [out_sh] = rodata_prog.output_shapes.as_slice() else {
+            return false;
+        };
+        let page_mask = (HBM_PAGE_BYTES as u64) - 1;
+        if out_addr == 0
+            || out_len < MIN_PERIODIC_SLAB_BYTES
+            || (out_addr & page_mask) != 0
+            || (out_len & (HBM_PAGE_BYTES - 1)) != 0
+        {
+            return false;
+        }
+        let out_elem_bytes = out_sh.element_type.byte_size();
+        let elem_count = out_sh.element_count();
+        if !matches!(out_elem_bytes, 1 | 2 | 4)
+            || elem_count == 0
+            || elem_count.saturating_mul(out_elem_bytes) != out_len
+        {
+            return false;
+        }
+
+        if inputs.is_empty() {
+            let mut compute_iter = rodata_prog.instruction_bundles.iter().filter(|b| {
+                !matches!(
+                    b.opcode,
+                    TpuOpCode::OutboundDma
+                        | TpuOpCode::WaitDma
+                        | TpuOpCode::OptimizationBarrier
+                        | TpuOpCode::AfterAll
+                )
+            });
+            if let (Some(b), None) = (compute_iter.next(), compute_iter.next())
+                && b.opcode == TpuOpCode::Iota
+                && matches!(
+                    out_sh.element_type,
+                    ElementType::S32 | ElementType::U32 | ElementType::F32
+                )
+                && i32::try_from(elem_count).is_ok()
+            {
+                let axis = b.attrs.iota_dim.min(out_sh.rank().saturating_sub(1));
+                let axis_len = out_sh
+                    .dims
+                    .get(axis)
+                    .and_then(|&d| usize::try_from(d).ok())
+                    .unwrap_or(elem_count)
+                    .max(1);
+                let inner_stride = out_sh
+                    .dims
+                    .get(axis.saturating_add(1)..)
+                    .unwrap_or(&[])
+                    .iter()
+                    .fold(1_usize, |acc, &d| {
+                        acc.saturating_mul(usize::try_from(d).unwrap_or(1).max(1))
+                    });
+                if inner_stride == 1 && axis_len >= elem_count {
+                    hbm.lock().insert_periodic_slab(
+                        out_addr,
+                        PeriodicHbmSlab {
+                            elem_count,
+                            elem_bytes: 4,
+                            period_elems: 0,
+                            root_is_f32: out_sh.element_type == ElementType::F32,
+                            period_bytes: Vec::new(),
+                        },
+                    );
+                    return true;
+                }
+            }
+            if Self::is_pure_periodic_elementwise_program(rodata_prog, elem_count) {
+                let mini = Self::resize_periodic_program(rodata_prog, elem_count, 1);
+                let tile = THREAD_RODATA_CORE_VM.with(|cell| {
+                    cell.borrow_mut()
+                        .execute_compiled_program_borrowed_slices(&mini, &[], 1)
+                        .ok()
+                        .and_then(|mut outs| outs.pop())
+                        .unwrap_or_default()
+                });
+                if tile.len() == out_elem_bytes {
+                    let next_slab = PeriodicHbmSlab {
+                        elem_count,
+                        elem_bytes: out_elem_bytes,
+                        period_elems: 1,
+                        root_is_f32: false,
+                        period_bytes: tile,
+                    };
+                    if out_elem_bytes <= 2 {
+                        let mat = next_slab.materialize_vec();
+                        hbm.lock().write_owned_bytes(out_addr, mat);
+                    } else {
+                        hbm.lock().insert_periodic_slab(out_addr, next_slab);
+                    }
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        if inputs.len() > 8 || inputs.len() != rodata_prog.parameter_shapes.len() {
+            return false;
+        }
+        if !Self::is_pure_periodic_elementwise_program(rodata_prog, elem_count) {
+            return false;
+        }
+        let mut periodic_slot_opt: Option<(usize, PeriodicHbmSlab)> = None;
+        let mut scalar_params: Vec<Vec<u8>> = Vec::with_capacity(inputs.len());
+        {
+            let guard = hbm.lock();
+            for (p_idx, (&(in_addr, in_len), p_sh)) in
+                inputs.iter().zip(&rodata_prog.parameter_shapes).enumerate()
+            {
+                let p_elems = p_sh.element_count();
+                if p_elems == elem_count {
+                    if periodic_slot_opt.is_some() {
+                        return false;
+                    }
+                    let Some(ps) = guard
+                        .periodic_slabs
+                        .get(&in_addr)
+                        .filter(|ps| ps.byte_len() == in_len && ps.elem_count == elem_count)
+                        .cloned()
+                    else {
+                        return false;
+                    };
+                    periodic_slot_opt = Some((p_idx, ps));
+                    scalar_params.push(Vec::new());
+                } else if p_elems == 1 && in_addr != 0 && (1..=16).contains(&in_len) {
+                    let mut s_buf = vec![0_u8; in_len];
+                    guard.read_into(in_addr, &mut s_buf);
+                    scalar_params.push(s_buf);
+                } else {
+                    return false;
+                }
+            }
+            drop(guard);
+        }
+        let Some((periodic_slot, in_slab)) = periodic_slot_opt else {
+            return false;
+        };
+
+        let (period, seed_bytes) = if in_slab.period_elems == 0 {
+            if in_slab.root_is_f32 && elem_count > 16_777_216 {
+                return false;
+            }
+            let Some(d) =
+                Self::extract_positive_rem_divisor(rodata_prog, periodic_slot, &scalar_params)
+            else {
+                return false;
+            };
+            let mut seed = Vec::with_capacity(d * 4);
+            for i in 0..d {
+                if in_slab.root_is_f32 {
+                    #[allow(clippy::cast_precision_loss)]
+                    let fv = i as f32;
+                    seed.extend_from_slice(&fv.to_le_bytes());
+                } else {
+                    let iv = i32::try_from(i).unwrap_or(0);
+                    seed.extend_from_slice(&iv.to_le_bytes());
+                }
+            }
+            (d, seed)
+        } else {
+            (in_slab.period_elems, in_slab.period_bytes)
+        };
+
+        let mini = Self::resize_periodic_program(rodata_prog, elem_count, period);
+        let mut mini_slices: smallvec::SmallVec<[&[u8]; 8]> =
+            smallvec::SmallVec::with_capacity(inputs.len());
+        for (p_idx, s_raw) in scalar_params.iter().enumerate() {
+            if p_idx == periodic_slot {
+                mini_slices.push(seed_bytes.as_slice());
+            } else {
+                mini_slices.push(s_raw.as_slice());
+            }
+        }
+        let new_tile = THREAD_RODATA_CORE_VM.with(|cell| {
+            cell.borrow_mut()
+                .execute_compiled_program_borrowed_slices(&mini, &mini_slices, 1)
+                .ok()
+                .and_then(|mut outs| outs.pop())
+                .unwrap_or_default()
+        });
+        if new_tile.len() == period.saturating_mul(out_elem_bytes) {
+            let next_slab = PeriodicHbmSlab {
+                elem_count,
+                elem_bytes: out_elem_bytes,
+                period_elems: period,
+                root_is_f32: false,
+                period_bytes: new_tile,
+            };
+            if out_elem_bytes <= 2 {
+                let mat = next_slab.materialize_vec();
+                hbm.lock().write_owned_bytes(out_addr, mat);
+            } else {
+                hbm.lock().insert_periodic_slab(out_addr, next_slab);
+            }
+            return true;
+        }
+        false
+    }
+
     /// Attempts zero-copy execution of `rodata_prog` by borrowing contiguous huge-slab inputs
     /// directly from `hbm` (`SparseHbmStore::contiguous_slice`), avoiding `64 MiB`–`1.07 GiB`
     /// per-step input copies for `SparseCoreEmbeddingUpdateFused` and `SlicedDiagonalDot`.
@@ -1663,11 +2502,7 @@ impl ArchitecturalBitStreamEngine {
     /// # Errors
     ///
     /// Returns [`LibTpuError`] if binary VLIW or `SparseCore` `HighwayHash64` / header decoding fails.
-    #[allow(
-        clippy::too_many_arguments,
-        clippy::too_many_lines,
-        clippy::cast_possible_truncation
-    )]
+    #[allow(clippy::too_many_arguments)]
     pub fn execute_from_hbm(
         generation: TpuGeneration,
         device_id: DeviceId,
@@ -1682,6 +2517,70 @@ impl ArchitecturalBitStreamEngine {
         base_cycle: u64,
         trace_cursor: &mut u32,
     ) -> LibTpuResult<BitstreamExecutionSummary> {
+        Self::execute_from_hbm_with_cached_outputs(
+            generation,
+            device_id,
+            hbm,
+            fabric,
+            imem_iova,
+            imem_byte_len,
+            cmem_byte_len,
+            sc_imem_byte_len,
+            inputs,
+            outputs,
+            base_cycle,
+            trace_cursor,
+            0,
+        )
+        .map(|(summary, _)| summary)
+    }
+
+    /// Executes an HBM-resident VLIW + `SparseCore` bitstream and optionally captures output byte
+    /// vectors (`<= max_cached_bytes`) inline before recycling scratch buffers so immediate host
+    /// readouts (`PJRT_Buffer_ToHostBuffer`) bypass follow-up `D2H` page-table round-trips.
+    ///
+    /// # Arguments
+    ///
+    /// * `generation` - Target [`TpuGeneration`].
+    /// * `device_id` - Executing [`DeviceId`].
+    /// * `hbm` - Shared [`SparseHbmStore`].
+    /// * `fabric` - Optional [`VirtualIciTorusFabric`] for cross-chip collectives.
+    /// * `imem_iova` - Physical HBM base address of the binary VLIW bitstream (`0x0080_0000`).
+    /// * `imem_byte_len` - Byte length of the binary VLIW bitstream.
+    /// * `cmem_byte_len` - Optional byte length of the CMEM `.rodata` descriptor segment at `0x00A0_0000`.
+    /// * `sc_imem_byte_len` - Optional byte length of the `SparseCore` V2/V3 bitstream at `0x00C0_0000`.
+    /// * `inputs` - Slice of `(input_hbm_addr, input_byte_len)` pairs read from BAR2.
+    /// * `outputs` - Slice of `(output_hbm_addr, output_byte_len)` pairs read from BAR2.
+    /// * `base_cycle` - Starting hardware cycle counter.
+    /// * `trace_cursor` - Current write index in the HBM trace ring (`0..1024`).
+    /// * `max_cached_bytes` - Maximum byte size per output eligible for inline host caching (`0` disables caching).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LibTpuError`] if binary VLIW or `SparseCore` `HighwayHash64` / header decoding fails.
+    #[allow(
+        clippy::too_many_arguments,
+        clippy::too_many_lines,
+        clippy::cast_possible_truncation
+    )]
+    pub fn execute_from_hbm_with_cached_outputs(
+        generation: TpuGeneration,
+        device_id: DeviceId,
+        hbm: &Arc<Mutex<SparseHbmStore>>,
+        fabric: Option<&VirtualIciTorusFabric>,
+        imem_iova: u64,
+        imem_byte_len: usize,
+        cmem_byte_len: usize,
+        sc_imem_byte_len: usize,
+        inputs: &[(u64, usize)],
+        outputs: &[(u64, usize)],
+        base_cycle: u64,
+        trace_cursor: &mut u32,
+        max_cached_bytes: usize,
+    ) -> LibTpuResult<(
+        BitstreamExecutionSummary,
+        Option<crate::hal::CachedProgramOutputs>,
+    )> {
         let bundle_width = generation_bundle_byte_width(generation);
         if imem_byte_len == 0 || (imem_byte_len % bundle_width) != 0 {
             return Err(LibTpuError::VliwIsaCodecError {
@@ -1694,7 +2593,7 @@ impl ArchitecturalBitStreamEngine {
         }
 
         // 1. Fast O(1) resident-slot lookup (`imem_iova > HBM_IMEM_TENSORCORE_BASE`) or HBM content fingerprint
-        let slot_fast_hit = (imem_iova > HBM_IMEM_TENSORCORE_BASE && sc_imem_byte_len == 0)
+        let slot_fast_hit = (imem_iova > HBM_IMEM_TENSORCORE_BASE)
             .then(|| {
                 global_resident_imem_slot_cache()
                     .lock()
@@ -1702,6 +2601,7 @@ impl ArchitecturalBitStreamEngine {
                     .cloned()
             })
             .flatten();
+        let used_resident_slot_fast_hit = slot_fast_hit.is_some();
         let decoded_entry = if let Some(slot_hit) = slot_fast_hit {
             slot_hit
         } else {
@@ -1813,6 +2713,24 @@ impl ArchitecturalBitStreamEngine {
         };
         match exec_backend {
             ExecBackend::Rodata(rodata_prog) => {
+                if !record_trace_ring
+                    && sc_imem_byte_len == 0
+                    && Self::try_step_periodic_hbm_slab(hbm, rodata_prog, inputs, outputs)
+                {
+                    let cycles = decoded_entry.precomputed_bundle_cycles;
+                    return Ok((
+                        BitstreamExecutionSummary {
+                            cycles_elapsed: cycles,
+                            tc_bundles_retired: u32::try_from(bundles.len()).unwrap_or(0),
+                            sc_instructions_retired: 0,
+                            final_pc_bytes: imem_byte_len as u64,
+                            final_sync_flag: decoded_entry.precomputed_max_sync_flag,
+                            trace_records_emitted: 0,
+                        },
+                        None,
+                    ));
+                }
+                hbm.lock().materialize_periodic_inputs(inputs);
                 let can_borrow_zero_copy =
                     TpuCoreVmState::can_execute_program_with_borrowed_slices(rodata_prog);
                 if can_borrow_zero_copy {
@@ -1992,118 +2910,133 @@ impl ArchitecturalBitStreamEngine {
         // 4. Fetch & decode optional SparseCore V2 (16 B) or V3 (24 B) binary stream from `HBM[0x00C0_0000]`
         let mut sc_retired = 0_u32;
         if sc_imem_byte_len > 0 {
-            let raw_sc = hbm
-                .lock()
-                .read_bytes(HBM_IMEM_SPARSECORE_BASE, sc_imem_byte_len);
-            let is_v3 = matches!(generation, TpuGeneration::V6e | TpuGeneration::V7x)
-                && (sc_imem_byte_len % SparseCoreV3Codec::BUNDLE_BYTES) == 0
-                && raw_sc.first().copied() == Some(SparseCoreV3Codec::MAGIC);
-            if is_v3 {
-                for (idx, chunk) in raw_sc
-                    .chunks_exact(SparseCoreV3Codec::BUNDLE_BYTES)
-                    .enumerate()
+            if used_resident_slot_fast_hit
+                && matches!(exec_backend, ExecBackend::Rodata(_))
+                && !record_trace_ring
+            {
+                let sc_bw = if matches!(generation, TpuGeneration::V6e | TpuGeneration::V7x)
+                    && (sc_imem_byte_len % SparseCoreV3Codec::BUNDLE_BYTES) == 0
                 {
-                    let inst =
-                        SparseCoreV3Codec::decode(chunk, u32::try_from(idx * 24).unwrap_or(0))?;
-                    let step_start = cur_cycle;
-                    cur_cycle = cur_cycle.saturating_add(4);
-                    max_sync_flag = max_sync_flag.max(u64::from(inst.sync_flag_id));
-                    if let ExecBackend::ArchitecturalVm(ref mut vm) = exec_backend
-                        && inst.op == SparseCoreOp::SpmemGatherDma
-                        && let (Some(&(tbl_addr, tbl_len)), Some(&(idx_addr, idx_len))) =
-                            (inputs.first(), inputs.get(1))
-                    {
-                        let (tbl_bytes, idx_bytes) = {
-                            let g = hbm.lock();
-                            (
-                                g.read_bytes(tbl_addr, tbl_len),
-                                g.read_bytes(idx_addr, idx_len),
-                            )
-                        };
-                        let row_et = if inst.quant_mode == 1 {
-                            ElementType::Bf16
-                        } else {
-                            ElementType::F32
-                        };
-                        let gathered = EmbeddingGatherDedupEngine::forward_gather_raw_rows(
-                            &tbl_bytes, &idx_bytes, row_et, 0,
-                        );
-                        if !gathered.is_empty() {
-                            vm.vreg_tiles.insert(last_written_dst_vreg, gathered);
-                        }
-                    }
-                    if record_trace_ring {
-                        let rec = HardwareTraceRingRecord {
-                            start_cycle: step_start,
-                            duration_cycles: 4,
-                            pc_offset: u32::try_from(idx * 24).unwrap_or(0),
-                            flops_retired: u64::from(inst.vector_lanes) * 4,
-                            hbm_bytes_transferred: 256,
-                            unit_tag: 2,
-                        };
-                        let ring_off =
-                            HBM_XPLANE_TRACE_RING_BASE + u64::from(*trace_cursor & 1023) * 32;
-                        pending_trace_writes.push((ring_off, rec.to_le_bytes()));
-                        *trace_cursor = trace_cursor.wrapping_add(1);
-                        trace_emitted += 1;
-                    }
-                    sc_retired += 1;
-                }
-            } else if (sc_imem_byte_len % SparseCoreV2Codec::BUNDLE_BYTES) == 0 {
-                for (idx, chunk) in raw_sc
-                    .chunks_exact(SparseCoreV2Codec::BUNDLE_BYTES)
-                    .enumerate()
-                {
-                    let inst =
-                        SparseCoreV2Codec::decode(chunk, u32::try_from(idx * 16).unwrap_or(0))?;
-                    let step_start = cur_cycle;
-                    cur_cycle = cur_cycle.saturating_add(4);
-                    max_sync_flag = max_sync_flag.max(u64::from(inst.sync_flag_id));
-                    if let ExecBackend::ArchitecturalVm(ref mut vm) = exec_backend
-                        && inst.op == SparseCoreOp::SpmemGatherDma
-                        && let (Some(&(tbl_addr, tbl_len)), Some(&(idx_addr, idx_len))) =
-                            (inputs.first(), inputs.get(1))
-                    {
-                        let (tbl_bytes, idx_bytes) = {
-                            let g = hbm.lock();
-                            (
-                                g.read_bytes(tbl_addr, tbl_len),
-                                g.read_bytes(idx_addr, idx_len),
-                            )
-                        };
-                        let gathered = EmbeddingGatherDedupEngine::forward_gather_raw_rows(
-                            &tbl_bytes,
-                            &idx_bytes,
-                            ElementType::F32,
-                            0,
-                        );
-                        if !gathered.is_empty() {
-                            vm.vreg_tiles.insert(last_written_dst_vreg, gathered);
-                        }
-                    }
-                    if record_trace_ring {
-                        let rec = HardwareTraceRingRecord {
-                            start_cycle: step_start,
-                            duration_cycles: 4,
-                            pc_offset: u32::try_from(idx * 16).unwrap_or(0),
-                            flops_retired: 256,
-                            hbm_bytes_transferred: 128,
-                            unit_tag: 2,
-                        };
-                        let ring_off =
-                            HBM_XPLANE_TRACE_RING_BASE + u64::from(*trace_cursor & 1023) * 32;
-                        pending_trace_writes.push((ring_off, rec.to_le_bytes()));
-                        *trace_cursor = trace_cursor.wrapping_add(1);
-                        trace_emitted += 1;
-                    }
-                    sc_retired += 1;
-                }
+                    SparseCoreV3Codec::BUNDLE_BYTES
+                } else {
+                    SparseCoreV2Codec::BUNDLE_BYTES
+                };
+                sc_retired = u32::try_from(sc_imem_byte_len / sc_bw).unwrap_or(0);
+                cur_cycle = cur_cycle.saturating_add(u64::from(sc_retired) * 4);
             } else {
-                return Err(LibTpuError::SparseCoreCodecError {
-                    core_id: 0,
-                    pc_offset: 0,
-                    reason: format!("SparseCore IMEM length {sc_imem_byte_len} misaligned"),
-                });
+                let raw_sc = hbm
+                    .lock()
+                    .read_bytes(HBM_IMEM_SPARSECORE_BASE, sc_imem_byte_len);
+                let is_v3 = matches!(generation, TpuGeneration::V6e | TpuGeneration::V7x)
+                    && (sc_imem_byte_len % SparseCoreV3Codec::BUNDLE_BYTES) == 0
+                    && raw_sc.first().copied() == Some(SparseCoreV3Codec::MAGIC);
+                if is_v3 {
+                    for (idx, chunk) in raw_sc
+                        .chunks_exact(SparseCoreV3Codec::BUNDLE_BYTES)
+                        .enumerate()
+                    {
+                        let inst =
+                            SparseCoreV3Codec::decode(chunk, u32::try_from(idx * 24).unwrap_or(0))?;
+                        let step_start = cur_cycle;
+                        cur_cycle = cur_cycle.saturating_add(4);
+                        max_sync_flag = max_sync_flag.max(u64::from(inst.sync_flag_id));
+                        if let ExecBackend::ArchitecturalVm(ref mut vm) = exec_backend
+                            && inst.op == SparseCoreOp::SpmemGatherDma
+                            && let (Some(&(tbl_addr, tbl_len)), Some(&(idx_addr, idx_len))) =
+                                (inputs.first(), inputs.get(1))
+                        {
+                            let (tbl_bytes, idx_bytes) = {
+                                let g = hbm.lock();
+                                (
+                                    g.read_bytes(tbl_addr, tbl_len),
+                                    g.read_bytes(idx_addr, idx_len),
+                                )
+                            };
+                            let row_et = if inst.quant_mode == 1 {
+                                ElementType::Bf16
+                            } else {
+                                ElementType::F32
+                            };
+                            let gathered = EmbeddingGatherDedupEngine::forward_gather_raw_rows(
+                                &tbl_bytes, &idx_bytes, row_et, 0,
+                            );
+                            if !gathered.is_empty() {
+                                vm.vreg_tiles.insert(last_written_dst_vreg, gathered);
+                            }
+                        }
+                        if record_trace_ring {
+                            let rec = HardwareTraceRingRecord {
+                                start_cycle: step_start,
+                                duration_cycles: 4,
+                                pc_offset: u32::try_from(idx * 24).unwrap_or(0),
+                                flops_retired: u64::from(inst.vector_lanes) * 4,
+                                hbm_bytes_transferred: 256,
+                                unit_tag: 2,
+                            };
+                            let ring_off =
+                                HBM_XPLANE_TRACE_RING_BASE + u64::from(*trace_cursor & 1023) * 32;
+                            pending_trace_writes.push((ring_off, rec.to_le_bytes()));
+                            *trace_cursor = trace_cursor.wrapping_add(1);
+                            trace_emitted += 1;
+                        }
+                        sc_retired += 1;
+                    }
+                } else if (sc_imem_byte_len % SparseCoreV2Codec::BUNDLE_BYTES) == 0 {
+                    for (idx, chunk) in raw_sc
+                        .chunks_exact(SparseCoreV2Codec::BUNDLE_BYTES)
+                        .enumerate()
+                    {
+                        let inst =
+                            SparseCoreV2Codec::decode(chunk, u32::try_from(idx * 16).unwrap_or(0))?;
+                        let step_start = cur_cycle;
+                        cur_cycle = cur_cycle.saturating_add(4);
+                        max_sync_flag = max_sync_flag.max(u64::from(inst.sync_flag_id));
+                        if let ExecBackend::ArchitecturalVm(ref mut vm) = exec_backend
+                            && inst.op == SparseCoreOp::SpmemGatherDma
+                            && let (Some(&(tbl_addr, tbl_len)), Some(&(idx_addr, idx_len))) =
+                                (inputs.first(), inputs.get(1))
+                        {
+                            let (tbl_bytes, idx_bytes) = {
+                                let g = hbm.lock();
+                                (
+                                    g.read_bytes(tbl_addr, tbl_len),
+                                    g.read_bytes(idx_addr, idx_len),
+                                )
+                            };
+                            let gathered = EmbeddingGatherDedupEngine::forward_gather_raw_rows(
+                                &tbl_bytes,
+                                &idx_bytes,
+                                ElementType::F32,
+                                0,
+                            );
+                            if !gathered.is_empty() {
+                                vm.vreg_tiles.insert(last_written_dst_vreg, gathered);
+                            }
+                        }
+                        if record_trace_ring {
+                            let rec = HardwareTraceRingRecord {
+                                start_cycle: step_start,
+                                duration_cycles: 4,
+                                pc_offset: u32::try_from(idx * 16).unwrap_or(0),
+                                flops_retired: 256,
+                                hbm_bytes_transferred: 128,
+                                unit_tag: 2,
+                            };
+                            let ring_off =
+                                HBM_XPLANE_TRACE_RING_BASE + u64::from(*trace_cursor & 1023) * 32;
+                            pending_trace_writes.push((ring_off, rec.to_le_bytes()));
+                            *trace_cursor = trace_cursor.wrapping_add(1);
+                            trace_emitted += 1;
+                        }
+                        sc_retired += 1;
+                    }
+                } else {
+                    return Err(LibTpuError::SparseCoreCodecError {
+                        core_id: 0,
+                        pc_offset: 0,
+                        reason: format!("SparseCore IMEM length {sc_imem_byte_len} misaligned"),
+                    });
+                }
             }
         }
         if !pending_trace_writes.is_empty() {
@@ -2114,6 +3047,7 @@ impl ArchitecturalBitStreamEngine {
         }
 
         // 5. Commit output VREG tiles or structured `CompiledProgram` results back to output HBM buffers
+        let mut inline_cached_outs: Option<crate::hal::CachedProgramOutputs> = None;
         match exec_backend {
             ExecBackend::Rodata(rodata_prog) => {
                 let (structured_outs, in_place_mask) =
@@ -2127,30 +3061,61 @@ impl ArchitecturalBitStreamEngine {
                         });
                         (outs, Vec::new())
                     });
+                let mut captured: crate::hal::CachedProgramOutputs =
+                    smallvec::SmallVec::with_capacity(if max_cached_bytes > 0 {
+                        outputs.len()
+                    } else {
+                        0
+                    });
+                let mut any_captured = false;
                 ExecutionScratchPool::with_thread_local(|pool| {
                     let mut hbm_guard = hbm.lock();
                     for (out_idx, (&(out_addr, out_len), mut out_bytes)) in
                         outputs.iter().zip(structured_outs).enumerate()
                     {
                         if in_place_mask.get(out_idx).copied().unwrap_or(false) {
+                            if max_cached_bytes > 0 {
+                                captured.push(None);
+                            }
                             continue;
                         }
                         if out_addr != 0 && out_len > 0 {
                             if out_bytes.len() != out_len {
                                 out_bytes.resize(out_len, 0);
                             }
+                            let cache_this = max_cached_bytes > 0 && out_len <= max_cached_bytes;
                             if out_len >= HBM_SLAB_MIN_BYTES {
+                                if cache_this {
+                                    captured.push(Some(out_bytes.clone()));
+                                    any_captured = true;
+                                } else if max_cached_bytes > 0 {
+                                    captured.push(None);
+                                }
                                 hbm_guard.write_owned_bytes(out_addr, out_bytes);
                             } else {
                                 hbm_guard.write_bytes(out_addr, &out_bytes);
-                                pool.recycle_bytes(out_bytes);
+                                if cache_this {
+                                    captured.push(Some(out_bytes));
+                                    any_captured = true;
+                                } else {
+                                    if max_cached_bytes > 0 {
+                                        captured.push(None);
+                                    }
+                                    pool.recycle_bytes(out_bytes);
+                                }
                             }
                         } else {
+                            if max_cached_bytes > 0 {
+                                captured.push(None);
+                            }
                             pool.recycle_bytes(out_bytes);
                         }
                     }
                     drop(hbm_guard);
                 });
+                if any_captured {
+                    inline_cached_outs = Some(captured);
+                }
             }
             ExecBackend::ArchitecturalVm(ref vm) => {
                 let mut hbm_guard = hbm.lock();
@@ -2182,14 +3147,17 @@ impl ArchitecturalBitStreamEngine {
             }
         }
 
-        Ok(BitstreamExecutionSummary {
-            cycles_elapsed: cur_cycle - base_cycle,
-            tc_bundles_retired: u32::try_from(bundles.len()).unwrap_or(0),
-            sc_instructions_retired: sc_retired,
-            final_pc_bytes: imem_byte_len as u64,
-            final_sync_flag: max_sync_flag,
-            trace_records_emitted: trace_emitted,
-        })
+        Ok((
+            BitstreamExecutionSummary {
+                cycles_elapsed: cur_cycle - base_cycle,
+                tc_bundles_retired: u32::try_from(bundles.len()).unwrap_or(0),
+                sc_instructions_retired: sc_retired,
+                final_pc_bytes: imem_byte_len as u64,
+                final_sync_flag: max_sync_flag,
+                trace_records_emitted: trace_emitted,
+            },
+            inline_cached_outs,
+        ))
     }
 }
 
@@ -2912,13 +3880,1405 @@ mod tests {
         let uninit_oversized = take_uninit_large_hbm_slab_capacity(256 * 1024 * 1024);
         assert_eq!(uninit_oversized.len(), 0);
         assert!(uninit_oversized.capacity() >= 256 * 1024 * 1024);
-        let uninit_reused = take_uninit_large_hbm_slab_capacity(64 * 1024 * 1024);
+        recycle_large_hbm_slab(uninit_oversized);
+        recycle_large_hbm_slab(Vec::with_capacity(112 * 1024 * 1024));
+        let uninit_reused = take_uninit_large_hbm_slab_capacity(80 * 1024 * 1024);
         assert_eq!(uninit_reused.len(), 0);
-        assert!(uninit_reused.capacity() >= 64 * 1024 * 1024);
+        assert!(uninit_reused.capacity() >= 80 * 1024 * 1024);
+        recycled_large_slab_pool().lock().clear();
+        let fresh_16m = take_large_hbm_slab_for_overwrite(16 * 1024 * 1024);
+        assert_eq!(fresh_16m.len(), 16 * 1024 * 1024);
+        let fresh_2m_plus = take_large_hbm_slab_for_overwrite(2_105_344);
+        assert_eq!(fresh_2m_plus.len(), 2_105_344);
+        let fresh_small = take_large_hbm_slab_for_overwrite(1024);
+        assert_eq!(fresh_small.len(), 1024);
         let uninit_16m = take_uninit_large_hbm_slab_capacity(16 * 1024 * 1024);
         assert_eq!(uninit_16m.len(), 0);
+        let uninit_2m_plus = take_uninit_large_hbm_slab_capacity(2_105_344);
+        assert_eq!(uninit_2m_plus.len(), 0);
         let uninit_small = take_uninit_large_hbm_slab_capacity(1024);
         assert_eq!(uninit_small.len(), 0);
+        Ok(())
+    }
+
+    /// Exercises [`PeriodicHbmSlab`] (`byte_len`, `fill_byte_window`, `materialize_vec`) and
+    /// [`SparseHbmStore`] periodic slab eviction, materialization, `exact_periodic_slab`,
+    /// `read_bytes`, and `read_into` boundary-crossing paths.
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn test_periodic_hbm_slab_and_store_windows() {
+        let empty_slab = PeriodicHbmSlab {
+            elem_count: 0,
+            elem_bytes: 4,
+            period_elems: 0,
+            root_is_f32: false,
+            period_bytes: Vec::new(),
+        };
+        assert_eq!(empty_slab.byte_len(), 0);
+        assert_eq!(empty_slab.materialize_vec(), Vec::<u8>::new());
+
+        let mut empty_dst: [u8; 0] = [];
+        empty_slab.fill_byte_window(0, &mut empty_dst);
+
+        // Tiled `period_elems = 3, elem_bytes = 4` (`tile_len = 12`) across `4 MiB` (`2` worker stripes, `2_097_152 % 12 == 8 > 0`)
+        let tiled_slab = PeriodicHbmSlab {
+            elem_count: 1_048_576,
+            elem_bytes: 4,
+            period_elems: 3,
+            root_is_f32: false,
+            period_bytes: vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12],
+        };
+        let mut win = [0_u8; 16];
+        tiled_slab.fill_byte_window(5, &mut win);
+        assert_eq!(win.first().copied(), Some(6));
+        let mat_tiled = tiled_slab.materialize_vec();
+        assert_eq!(mat_tiled.len(), 4_194_304);
+        assert_eq!(mat_tiled.get(2_097_152).copied(), Some(9));
+
+        // `period_elems > 0` with empty `period_bytes` (`root_is_f32 = false`) + `period_elems == 0` (`root_is_f32 = true`)
+        let s32_iota_deg = PeriodicHbmSlab {
+            elem_count: 8,
+            elem_bytes: 4,
+            period_elems: 1,
+            root_is_f32: false,
+            period_bytes: Vec::new(),
+        };
+        let mut deg_win = [0_u8; 8];
+        s32_iota_deg.fill_byte_window(0, &mut deg_win);
+        assert_eq!(deg_win, [0, 0, 0, 0, 1, 0, 0, 0]);
+        assert_eq!(s32_iota_deg.materialize_vec().len(), 32);
+
+        let f32_iota_slab = PeriodicHbmSlab {
+            elem_count: 8,
+            elem_bytes: 4,
+            period_elems: 0,
+            root_is_f32: true,
+            period_bytes: Vec::new(),
+        };
+        let mut f32_win = [0_u8; 8];
+        f32_iota_slab.fill_byte_window(0, &mut f32_win);
+        assert_eq!(f32_win.get(4..8), Some(&1.0_f32.to_le_bytes()[..]));
+        assert_eq!(f32_iota_slab.materialize_vec().len(), 32);
+
+        // `SparseHbmStore` periodic slab insertion, page cleanup, exact/partial eviction, and boundary reads
+        let mut store = SparseHbmStore::new();
+        store.insert_periodic_slab(0x1000_0000, empty_slab);
+        store.write_bytes(0x1000_1000, &[0xEE_u8; 16]);
+        let p64k = PeriodicHbmSlab {
+            elem_count: 16_384,
+            elem_bytes: 4,
+            period_elems: 1,
+            root_is_f32: false,
+            period_bytes: vec![0xAA, 0xBB, 0xCC, 0xDD],
+        };
+        store.insert_periodic_slab(0x1000_0000, p64k.clone());
+        store.insert_periodic_slab(0x2000_0000, p64k.clone());
+
+        // `exact_periodic_slab` miss vs hit + `read_bytes` exact hit
+        assert!(store.exact_periodic_slab(0x1000_0000, 16).is_none());
+        assert_eq!(store.read_bytes(0x1000_0000, 65_536).len(), 65_536);
+
+        // `read_into`: inside periodic slab, crossing end of predecessor, after predecessor, and before first crossing into it
+        let mut inside = [0_u8; 4];
+        store.read_into(0x1000_0004, &mut inside);
+        assert_eq!(inside, [0xAA, 0xBB, 0xCC, 0xDD]);
+
+        let mut cross_end = vec![0_u8; 65_536];
+        store.read_into(0x1000_8000, &mut cross_end);
+        assert_eq!(cross_end.first().copied(), Some(0xAA));
+        assert_eq!(cross_end.last().copied(), Some(0));
+
+        let mut gap_buf = [0_u8; 16];
+        store.read_into(0x1500_0000, &mut gap_buf);
+        assert_eq!(gap_buf, [0_u8; 16]);
+
+        let mut cross_start = vec![0_u8; 8192];
+        store.read_into(0x0FFF_F000, &mut cross_start);
+        assert_eq!(cross_start.first().copied(), Some(0));
+        assert_eq!(cross_start.get(4096).copied(), Some(0xAA));
+
+        // `evict_covered_periodic_slabs` (`range_start >= range_end` + exact covered eviction) & `materialize_*`
+        store.evict_covered_periodic_slabs(0x1000_0000, 0x1000_0000);
+        let p128k = PeriodicHbmSlab {
+            elem_count: 32_768,
+            ..p64k
+        };
+        store.insert_periodic_slab(0x1000_0000, p128k);
+
+        store.materialize_overlapping_periodic_slabs(0x1000_0000, 0x1000_0000);
+        store.materialize_overlapping_periodic_slabs(0x0800_0000, 0x0900_0000);
+        store.materialize_overlapping_periodic_slabs(0x1500_0000, 0x1501_0000);
+        store.materialize_overlapping_periodic_slabs(0x1001_0000, 0x1003_0000);
+        store.materialize_periodic_inputs(&[(0, 16), (0x2000_0000, 0), (0x2000_0000, 4096)]);
+        assert!(store.periodic_slabs.is_empty());
+    }
+
+    /// Exercises `is_pure_periodic_elementwise_program`, `resize_periodic_program`,
+    /// `decode_positive_divisor_scalar`, `trace_positive_constant_divisor`, and
+    /// `extract_positive_rem_divisor` across all branch arms.
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn test_periodic_elementwise_classifiers_and_divisor_tracers() -> LibTpuResult<()> {
+        use crate::compiler::{
+            FusedElementwiseDag, FusedExternalInputStride, FusedMicroInstruction,
+            FusedOperandSource, InstructionAttrs, TpuInstructionBundle, TpuOpCode,
+        };
+        use crate::types::{FusionKind, FusionRegionId, Shape};
+
+        let base = CompiledProgram::compile(
+            "mlir",
+            b"module { func.func @main(%x: tensor<16xf32>) -> tensor<16xf32> { return %x : tensor<16xf32> } }",
+            &[],
+        )?;
+        let sh_1 = Shape::new(ElementType::F32, vec![1], None, None)?;
+        let sh_2 = Shape::new(ElementType::F32, vec![2], None, None)?;
+        let sh_16 = Shape::new(ElementType::F32, vec![16], None, None)?;
+        let sh_1_s32 = Shape::new(ElementType::S32, vec![1], None, None)?;
+
+        let mk_b = |opcode: TpuOpCode, attrs: InstructionAttrs| TpuInstructionBundle {
+            pc_offset: 0,
+            opcode,
+            operand_slots: vec![0],
+            output_slot: 1,
+            sync_flag_id: 0,
+            attrs,
+        };
+
+        // 1. `is_pure_periodic_elementwise_program`
+        let mut p_empty = base.clone();
+        p_empty.instruction_bundles.clear();
+        assert!(!ArchitecturalBitStreamEngine::is_pure_periodic_elementwise_program(&p_empty, 16));
+
+        let mut p_two_outs = base.clone();
+        p_two_outs.output_shapes = vec![sh_16.clone(), sh_16.clone()];
+        assert!(
+            !ArchitecturalBitStreamEngine::is_pure_periodic_elementwise_program(&p_two_outs, 16)
+        );
+
+        for bad_attrs in [
+            InstructionAttrs {
+                extra_output_shapes: vec![sh_1.clone()],
+                ..InstructionAttrs::default()
+            },
+            InstructionAttrs {
+                sub_computations: vec![Vec::new()],
+                ..InstructionAttrs::default()
+            },
+            InstructionAttrs {
+                reduce_dims: vec![0],
+                ..InstructionAttrs::default()
+            },
+            InstructionAttrs {
+                input_shapes: vec![sh_2],
+                ..InstructionAttrs::default()
+            },
+        ] {
+            let mut p = base.clone();
+            p.instruction_bundles = vec![mk_b(TpuOpCode::AddF32, bad_attrs)];
+            assert!(!ArchitecturalBitStreamEngine::is_pure_periodic_elementwise_program(&p, 16));
+        }
+
+        let mut p_bcast_bad_dims = base.clone();
+        p_bcast_bad_dims.instruction_bundles = vec![mk_b(
+            TpuOpCode::BroadcastInDim,
+            InstructionAttrs {
+                broadcast_dims: vec![0],
+                input_shapes: vec![sh_1.clone()],
+                output_shape: Some(sh_16.clone()),
+                ..InstructionAttrs::default()
+            },
+        )];
+        assert!(
+            !ArchitecturalBitStreamEngine::is_pure_periodic_elementwise_program(
+                &p_bcast_bad_dims,
+                16
+            )
+        );
+
+        let mut p_bcast_bad_in = base.clone();
+        p_bcast_bad_in.instruction_bundles = vec![mk_b(
+            TpuOpCode::BroadcastInDim,
+            InstructionAttrs {
+                input_shapes: vec![sh_16.clone()],
+                output_shape: Some(sh_16.clone()),
+                ..InstructionAttrs::default()
+            },
+        )];
+        assert!(
+            !ArchitecturalBitStreamEngine::is_pure_periodic_elementwise_program(
+                &p_bcast_bad_in,
+                16
+            )
+        );
+
+        let mk_dag = |out_elems: usize, strides: Vec<FusedExternalInputStride>| {
+            Some(FusedElementwiseDag {
+                kind: FusionKind::LoopElementwise,
+                region_id: FusionRegionId(0),
+                output_elems: out_elems,
+                num_local_regs: 1,
+                output_reg: 0,
+                external_strides: strides,
+                ops: Vec::new(),
+            })
+        };
+        for bad_dag in [
+            mk_dag(8, vec![FusedExternalInputStride::contiguous(16)]),
+            mk_dag(
+                16,
+                vec![FusedExternalInputStride {
+                    repeat_inner: 2,
+                    mod_len: 2,
+                }],
+            ),
+            mk_dag(
+                16,
+                vec![FusedExternalInputStride {
+                    repeat_inner: 1,
+                    mod_len: 2,
+                }],
+            ),
+        ] {
+            let mut p = base.clone();
+            p.instruction_bundles = vec![mk_b(
+                TpuOpCode::FusedElementwise,
+                InstructionAttrs {
+                    fused_dag: bad_dag,
+                    ..InstructionAttrs::default()
+                },
+            )];
+            assert!(!ArchitecturalBitStreamEngine::is_pure_periodic_elementwise_program(&p, 16));
+        }
+
+        let mut p_dot = base.clone();
+        p_dot.instruction_bundles =
+            vec![mk_b(TpuOpCode::DotGeneralF32, InstructionAttrs::default())];
+        assert!(!ArchitecturalBitStreamEngine::is_pure_periodic_elementwise_program(&p_dot, 16));
+
+        let mut p_good = base.clone();
+        p_good.parameter_shapes = vec![sh_16.clone(), sh_1.clone()];
+        p_good.instruction_bundles = vec![
+            mk_b(TpuOpCode::OutboundDma, InstructionAttrs::default()),
+            mk_b(
+                TpuOpCode::Clamp,
+                InstructionAttrs {
+                    input_shapes: vec![sh_1.clone(), sh_16.clone()],
+                    ..InstructionAttrs::default()
+                },
+            ),
+            mk_b(
+                TpuOpCode::BroadcastInDim,
+                InstructionAttrs {
+                    input_shapes: vec![sh_1],
+                    output_shape: Some(sh_16.clone()),
+                    ..InstructionAttrs::default()
+                },
+            ),
+            mk_b(
+                TpuOpCode::FusedElementwise,
+                InstructionAttrs {
+                    output_shape: Some(sh_16.clone()),
+                    fused_dag: mk_dag(
+                        16,
+                        vec![
+                            FusedExternalInputStride {
+                                repeat_inner: 16,
+                                mod_len: 1,
+                            },
+                            FusedExternalInputStride {
+                                repeat_inner: 1,
+                                mod_len: 16,
+                            },
+                        ],
+                    ),
+                    ..InstructionAttrs::default()
+                },
+            ),
+        ];
+        assert!(ArchitecturalBitStreamEngine::is_pure_periodic_elementwise_program(&p_good, 16));
+
+        // 2. `resize_periodic_program` across all 4 `external_strides` branches
+        let mut p_resize = p_good;
+        p_resize.instruction_bundles.push(mk_b(
+            TpuOpCode::FusedElementwise,
+            InstructionAttrs {
+                fused_dag: mk_dag(
+                    16,
+                    vec![
+                        FusedExternalInputStride {
+                            repeat_inner: 1,
+                            mod_len: 16,
+                        },
+                        FusedExternalInputStride {
+                            repeat_inner: 1,
+                            mod_len: 1,
+                        },
+                        FusedExternalInputStride {
+                            repeat_inner: 16,
+                            mod_len: 1,
+                        },
+                        FusedExternalInputStride {
+                            repeat_inner: 2,
+                            mod_len: 2,
+                        },
+                    ],
+                ),
+                ..InstructionAttrs::default()
+            },
+        ));
+        let mini = ArchitecturalBitStreamEngine::resize_periodic_program(&p_resize, 16, 4);
+        assert_eq!(
+            mini.output_shapes.first().map(Shape::element_count),
+            Some(4)
+        );
+
+        // 3. `decode_positive_divisor_scalar`
+        assert_eq!(
+            ArchitecturalBitStreamEngine::decode_positive_divisor_scalar(ElementType::S32, &[1, 2]),
+            None
+        );
+        assert_eq!(
+            ArchitecturalBitStreamEngine::decode_positive_divisor_scalar(
+                ElementType::S32,
+                &0_i32.to_le_bytes()
+            ),
+            None
+        );
+        assert_eq!(
+            ArchitecturalBitStreamEngine::decode_positive_divisor_scalar(
+                ElementType::S32,
+                &16_i32.to_le_bytes()
+            ),
+            Some(16)
+        );
+        assert_eq!(
+            ArchitecturalBitStreamEngine::decode_positive_divisor_scalar(
+                ElementType::Bf16,
+                &[0, 0, 0, 0]
+            ),
+            None
+        );
+        for bad_f in [f32::NAN, 0.0_f32, 2.5_f32] {
+            assert_eq!(
+                ArchitecturalBitStreamEngine::decode_positive_divisor_scalar(
+                    ElementType::F32,
+                    &bad_f.to_le_bytes()
+                ),
+                None
+            );
+        }
+        assert_eq!(
+            ArchitecturalBitStreamEngine::decode_positive_divisor_scalar(
+                ElementType::F32,
+                &64.0_f32.to_le_bytes()
+            ),
+            Some(64)
+        );
+
+        // 4. `trace_positive_constant_divisor`
+        let mut p_trace = base;
+        p_trace.parameter_shapes = vec![sh_1_s32.clone(), sh_16];
+        p_trace.instruction_bundles = vec![
+            TpuInstructionBundle {
+                pc_offset: 0,
+                opcode: TpuOpCode::OutboundDma,
+                operand_slots: vec![0],
+                output_slot: 4,
+                sync_flag_id: 0,
+                attrs: InstructionAttrs::default(),
+            },
+            TpuInstructionBundle {
+                pc_offset: 0,
+                opcode: TpuOpCode::Constant,
+                operand_slots: Vec::new(),
+                output_slot: 2,
+                sync_flag_id: 0,
+                attrs: InstructionAttrs {
+                    constant_bytes: 32_i32.to_le_bytes().to_vec(),
+                    output_shape: Some(sh_1_s32),
+                    ..InstructionAttrs::default()
+                },
+            },
+            TpuInstructionBundle {
+                pc_offset: 0,
+                opcode: TpuOpCode::Select,
+                operand_slots: vec![0, 1, 2],
+                output_slot: 3,
+                sync_flag_id: 0,
+                attrs: InstructionAttrs::default(),
+            },
+            TpuInstructionBundle {
+                pc_offset: 0,
+                opcode: TpuOpCode::Identity,
+                operand_slots: vec![3],
+                output_slot: 4,
+                sync_flag_id: 0,
+                attrs: InstructionAttrs::default(),
+            },
+            TpuInstructionBundle {
+                pc_offset: 0,
+                opcode: TpuOpCode::Select,
+                operand_slots: vec![0, 1],
+                output_slot: 5,
+                sync_flag_id: 0,
+                attrs: InstructionAttrs::default(),
+            },
+            TpuInstructionBundle {
+                pc_offset: 0,
+                opcode: TpuOpCode::Identity,
+                operand_slots: vec![6],
+                output_slot: 6,
+                sync_flag_id: 0,
+                attrs: InstructionAttrs::default(),
+            },
+        ];
+        assert_eq!(
+            ArchitecturalBitStreamEngine::trace_positive_constant_divisor(&p_trace, 0, &[]),
+            None
+        );
+        assert_eq!(
+            ArchitecturalBitStreamEngine::trace_positive_constant_divisor(
+                &p_trace,
+                0,
+                &[Vec::new(), Vec::new()]
+            ),
+            None
+        );
+        assert_eq!(
+            ArchitecturalBitStreamEngine::trace_positive_constant_divisor(
+                &p_trace,
+                1,
+                &[Vec::new(), vec![1, 0, 0, 0]]
+            ),
+            None
+        );
+        assert_eq!(
+            ArchitecturalBitStreamEngine::trace_positive_constant_divisor(
+                &p_trace,
+                0,
+                &[12_i32.to_le_bytes().to_vec(), Vec::new()]
+            ),
+            Some(12)
+        );
+        assert_eq!(
+            ArchitecturalBitStreamEngine::trace_positive_constant_divisor(&p_trace, 4, &[]),
+            Some(32)
+        );
+        assert_eq!(
+            ArchitecturalBitStreamEngine::trace_positive_constant_divisor(&p_trace, 5, &[]),
+            None
+        );
+        assert_eq!(
+            ArchitecturalBitStreamEngine::trace_positive_constant_divisor(&p_trace, 6, &[]),
+            None
+        );
+
+        // 5. `extract_positive_rem_divisor`
+        let mk_micro = |opcode: TpuOpCode, src0: FusedOperandSource, src1: FusedOperandSource| {
+            FusedMicroInstruction {
+                opcode,
+                dst_reg: 0,
+                src0,
+                src1,
+                src2: FusedOperandSource::LocalReg(0),
+                cmp_dir: 0,
+            }
+        };
+        let mut p_rem = p_trace.clone();
+        p_rem.instruction_bundles.push(TpuInstructionBundle {
+            pc_offset: 0,
+            opcode: TpuOpCode::Rem,
+            operand_slots: vec![99, 2],
+            output_slot: 7,
+            sync_flag_id: 0,
+            attrs: InstructionAttrs::default(),
+        });
+        p_rem.instruction_bundles.push(TpuInstructionBundle {
+            pc_offset: 0,
+            opcode: TpuOpCode::FusedElementwise,
+            operand_slots: vec![0, 2],
+            output_slot: 8,
+            sync_flag_id: 0,
+            attrs: InstructionAttrs::default(),
+        });
+        p_rem.instruction_bundles.push(TpuInstructionBundle {
+            pc_offset: 0,
+            opcode: TpuOpCode::FusedElementwise,
+            operand_slots: vec![0, 2],
+            output_slot: 9,
+            sync_flag_id: 0,
+            attrs: InstructionAttrs {
+                fused_dag: Some(FusedElementwiseDag {
+                    kind: FusionKind::LoopElementwise,
+                    region_id: FusionRegionId(1),
+                    output_elems: 16,
+                    num_local_regs: 1,
+                    output_reg: 0,
+                    external_strides: Vec::new(),
+                    ops: vec![
+                        mk_micro(
+                            TpuOpCode::AddF32,
+                            FusedOperandSource::ExternalInput(0),
+                            FusedOperandSource::LocalReg(0),
+                        ),
+                        mk_micro(
+                            TpuOpCode::Rem,
+                            FusedOperandSource::LocalReg(0),
+                            FusedOperandSource::LocalReg(0),
+                        ),
+                        mk_micro(
+                            TpuOpCode::Rem,
+                            FusedOperandSource::ExternalInput(1),
+                            FusedOperandSource::LocalReg(0),
+                        ),
+                        mk_micro(
+                            TpuOpCode::Rem,
+                            FusedOperandSource::ExternalInput(0),
+                            FusedOperandSource::LocalReg(0),
+                        ),
+                        mk_micro(
+                            TpuOpCode::Rem,
+                            FusedOperandSource::ExternalInput(0),
+                            FusedOperandSource::from_const_f32(f32::NAN),
+                        ),
+                        mk_micro(
+                            TpuOpCode::Rem,
+                            FusedOperandSource::ExternalInput(0),
+                            FusedOperandSource::from_const_f32(0.0),
+                        ),
+                        mk_micro(
+                            TpuOpCode::Rem,
+                            FusedOperandSource::ExternalInput(0),
+                            FusedOperandSource::from_const_f32(3.5),
+                        ),
+                        mk_micro(
+                            TpuOpCode::Rem,
+                            FusedOperandSource::ExternalInput(0),
+                            FusedOperandSource::from_const_f32(16.0),
+                        ),
+                    ],
+                }),
+                ..InstructionAttrs::default()
+            },
+        });
+        assert_eq!(
+            ArchitecturalBitStreamEngine::extract_positive_rem_divisor(&p_rem, 0, &[]),
+            Some(16)
+        );
+
+        let mut p_rem_ext = p_trace.clone();
+        p_rem_ext.instruction_bundles.push(TpuInstructionBundle {
+            pc_offset: 0,
+            opcode: TpuOpCode::FusedElementwise,
+            operand_slots: vec![0, 2],
+            output_slot: 7,
+            sync_flag_id: 0,
+            attrs: InstructionAttrs {
+                fused_dag: Some(FusedElementwiseDag {
+                    kind: FusionKind::LoopElementwise,
+                    region_id: FusionRegionId(2),
+                    output_elems: 16,
+                    num_local_regs: 1,
+                    output_reg: 0,
+                    external_strides: Vec::new(),
+                    ops: vec![mk_micro(
+                        TpuOpCode::Rem,
+                        FusedOperandSource::ExternalInput(0),
+                        FusedOperandSource::ExternalInput(1),
+                    )],
+                }),
+                ..InstructionAttrs::default()
+            },
+        });
+        assert_eq!(
+            ArchitecturalBitStreamEngine::extract_positive_rem_divisor(&p_rem_ext, 0, &[]),
+            Some(32)
+        );
+        assert_eq!(
+            ArchitecturalBitStreamEngine::extract_positive_rem_divisor(&p_trace, 0, &[]),
+            None
+        );
+
+        let mut p_rem_direct = p_trace;
+        p_rem_direct.instruction_bundles.push(TpuInstructionBundle {
+            pc_offset: 0,
+            opcode: TpuOpCode::Rem,
+            operand_slots: vec![0, 2],
+            output_slot: 7,
+            sync_flag_id: 0,
+            attrs: InstructionAttrs::default(),
+        });
+        assert_eq!(
+            ArchitecturalBitStreamEngine::extract_positive_rem_divisor(&p_rem_direct, 0, &[]),
+            Some(32)
+        );
+        Ok(())
+    }
+
+    /// Exercises `try_step_periodic_hbm_slab` across all 0-input (`Iota` + scalar splat) and
+    /// periodic-input (`Rem` + elementwise follow-ups) branches, plus `execute_from_hbm` periodic
+    /// fast-return and `TpuGeneration::V6e` `SparseCore` `.rodata` branches.
+    #[test]
+    #[allow(clippy::too_many_lines, clippy::similar_names)]
+    fn test_try_step_periodic_hbm_slab_and_v6e_sparsecore_branches() -> LibTpuResult<()> {
+        use crate::compiler::{InstructionAttrs, TpuInstructionBundle, TpuOpCode};
+        use crate::types::Shape;
+
+        let base = CompiledProgram::compile(
+            "mlir",
+            b"module { func.func @main() -> tensor<4194304xi32> { %0 = stablehlo.iota dim = 0 : tensor<4194304xi32> return %0 : tensor<4194304xi32> } }",
+            &[],
+        )?;
+        let hbm = Arc::new(Mutex::new(SparseHbmStore::new()));
+        let sh_4m_s32 = Shape::new(ElementType::S32, vec![4_194_304], None, None)?;
+        let sh_4m_f32 = Shape::new(ElementType::F32, vec![4_194_304], None, None)?;
+        let sh_8m_bf16 = Shape::new(ElementType::Bf16, vec![8_388_608], None, None)?;
+        let sh_1_f32 = Shape::new(ElementType::F32, vec![1], None, None)?;
+        let sh_1_bf16 = Shape::new(ElementType::Bf16, vec![1], None, None)?;
+        let sh_2_f32 = Shape::new(ElementType::F32, vec![2], None, None)?;
+
+        // 1. Output descriptor & shape guards
+        assert!(!ArchitecturalBitStreamEngine::try_step_periodic_hbm_slab(
+            &hbm,
+            &base,
+            &[],
+            &[]
+        ));
+        let mut p_no_out_sh = base.clone();
+        p_no_out_sh.output_shapes.clear();
+        assert!(!ArchitecturalBitStreamEngine::try_step_periodic_hbm_slab(
+            &hbm,
+            &p_no_out_sh,
+            &[],
+            &[(0x1000_0000, MIN_PERIODIC_SLAB_BYTES)]
+        ));
+        for bad_out in [
+            (0_u64, MIN_PERIODIC_SLAB_BYTES),
+            (0x1000_0000, 4096),
+            (0x1000_0001, MIN_PERIODIC_SLAB_BYTES),
+            (0x1000_0000, MIN_PERIODIC_SLAB_BYTES + 16),
+        ] {
+            assert!(!ArchitecturalBitStreamEngine::try_step_periodic_hbm_slab(
+                &hbm,
+                &base,
+                &[],
+                &[bad_out]
+            ));
+        }
+        for bad_sh in [
+            Shape::new(ElementType::F64, vec![2_097_152], None, None)?,
+            Shape::new(ElementType::F32, vec![0], None, None)?,
+            Shape::new(ElementType::F32, vec![4], None, None)?,
+        ] {
+            let mut p = base.clone();
+            p.output_shapes = vec![bad_sh];
+            assert!(!ArchitecturalBitStreamEngine::try_step_periodic_hbm_slab(
+                &hbm,
+                &p,
+                &[],
+                &[(0x1000_0000, MIN_PERIODIC_SLAB_BYTES)]
+            ));
+        }
+
+        // 2. 0-input `Iota` guards (`>1` compute bundles, `Bf16` iota, `> i32::MAX` elems, 2D `iota_dim = 0` & `1`)
+        let mut p_two_b = base.clone();
+        p_two_b.instruction_bundles.push(TpuInstructionBundle {
+            pc_offset: 0,
+            opcode: TpuOpCode::DotGeneralF32,
+            operand_slots: Vec::new(),
+            output_slot: 0,
+            sync_flag_id: 0,
+            attrs: InstructionAttrs::default(),
+        });
+        assert!(!ArchitecturalBitStreamEngine::try_step_periodic_hbm_slab(
+            &hbm,
+            &p_two_b,
+            &[],
+            &[(0x1000_0000, MIN_PERIODIC_SLAB_BYTES)]
+        ));
+
+        let mut p_bf16_iota = base.clone();
+        p_bf16_iota.output_shapes = vec![sh_8m_bf16.clone()];
+        assert!(!ArchitecturalBitStreamEngine::try_step_periodic_hbm_slab(
+            &hbm,
+            &p_bf16_iota,
+            &[],
+            &[(0x1000_0000, MIN_PERIODIC_SLAB_BYTES)]
+        ));
+
+        let huge_elems = 2_147_483_648_usize;
+        let mut p_i32_overflow = base.clone();
+        p_i32_overflow.output_shapes = vec![Shape::new(
+            ElementType::S32,
+            vec![2_147_483_648],
+            None,
+            None,
+        )?];
+        assert!(!ArchitecturalBitStreamEngine::try_step_periodic_hbm_slab(
+            &hbm,
+            &p_i32_overflow,
+            &[],
+            &[(0x1000_0000, huge_elems * 4)]
+        ));
+
+        for dim in [0_usize, 1_usize] {
+            let mut p_2d_iota = base.clone();
+            p_2d_iota.output_shapes = vec![Shape::new(
+                ElementType::S32,
+                vec![2, 2_097_152],
+                None,
+                None,
+            )?];
+            p_2d_iota.instruction_bundles = vec![
+                TpuInstructionBundle {
+                    pc_offset: 0,
+                    opcode: TpuOpCode::OutboundDma,
+                    operand_slots: Vec::new(),
+                    output_slot: 0,
+                    sync_flag_id: 0,
+                    attrs: InstructionAttrs::default(),
+                },
+                TpuInstructionBundle {
+                    pc_offset: 0,
+                    opcode: TpuOpCode::Iota,
+                    operand_slots: Vec::new(),
+                    output_slot: 0,
+                    sync_flag_id: 0,
+                    attrs: InstructionAttrs {
+                        iota_dim: dim,
+                        ..InstructionAttrs::default()
+                    },
+                },
+            ];
+            assert!(!ArchitecturalBitStreamEngine::try_step_periodic_hbm_slab(
+                &hbm,
+                &p_2d_iota,
+                &[],
+                &[(0x1000_0000, MIN_PERIODIC_SLAB_BYTES)]
+            ));
+        }
+
+        // Valid 0-input `F32` `Iota` + 0-input `[OutboundDma]` (`tile.len() != out_elem_bytes`) + `F32` & `Bf16` scalar splats
+        let mut p_f32_iota = base.clone();
+        p_f32_iota.output_shapes = vec![sh_4m_f32.clone()];
+        assert!(ArchitecturalBitStreamEngine::try_step_periodic_hbm_slab(
+            &hbm,
+            &p_f32_iota,
+            &[],
+            &[(0x1000_0000, MIN_PERIODIC_SLAB_BYTES)]
+        ));
+
+        let mut p_dma_only = base.clone();
+        p_dma_only.instruction_bundles = vec![TpuInstructionBundle {
+            pc_offset: 0,
+            opcode: TpuOpCode::OutboundDma,
+            operand_slots: Vec::new(),
+            output_slot: 0,
+            sync_flag_id: 0,
+            attrs: InstructionAttrs::default(),
+        }];
+        assert!(!ArchitecturalBitStreamEngine::try_step_periodic_hbm_slab(
+            &hbm,
+            &p_dma_only,
+            &[],
+            &[(0x1100_0000, MIN_PERIODIC_SLAB_BYTES)]
+        ));
+
+        let mut p_single_non_iota = base.clone();
+        p_single_non_iota.instruction_bundles = vec![TpuInstructionBundle {
+            pc_offset: 0,
+            opcode: TpuOpCode::DotGeneralF32,
+            operand_slots: Vec::new(),
+            output_slot: 0,
+            sync_flag_id: 0,
+            attrs: InstructionAttrs::default(),
+        }];
+        assert!(!ArchitecturalBitStreamEngine::try_step_periodic_hbm_slab(
+            &hbm,
+            &p_single_non_iota,
+            &[],
+            &[(0x1100_0000, MIN_PERIODIC_SLAB_BYTES)]
+        ));
+
+        for (out_addr, c_bytes, sh_1, sh_full) in [
+            (
+                0x1100_0000_u64,
+                3.25_f32.to_le_bytes().to_vec(),
+                sh_1_f32.clone(),
+                sh_4m_f32.clone(),
+            ),
+            (
+                0x1300_0000_u64,
+                vec![0x00, 0x40],
+                sh_1_bf16,
+                sh_8m_bf16.clone(),
+            ),
+        ] {
+            let mut p_splat = base.clone();
+            p_splat.parameter_shapes.clear();
+            p_splat.output_shapes = vec![sh_full.clone()];
+            p_splat.output_slots = vec![1];
+            p_splat.instruction_bundles = vec![
+                TpuInstructionBundle {
+                    pc_offset: 0,
+                    opcode: TpuOpCode::Constant,
+                    operand_slots: Vec::new(),
+                    output_slot: 0,
+                    sync_flag_id: 0,
+                    attrs: InstructionAttrs {
+                        constant_bytes: c_bytes,
+                        output_shape: Some(sh_1.clone()),
+                        ..InstructionAttrs::default()
+                    },
+                },
+                TpuInstructionBundle {
+                    pc_offset: 0,
+                    opcode: TpuOpCode::BroadcastInDim,
+                    operand_slots: vec![0],
+                    output_slot: 1,
+                    sync_flag_id: 0,
+                    attrs: InstructionAttrs {
+                        input_shapes: vec![sh_1],
+                        output_shape: Some(sh_full),
+                        ..InstructionAttrs::default()
+                    },
+                },
+            ];
+            assert!(ArchitecturalBitStreamEngine::try_step_periodic_hbm_slab(
+                &hbm,
+                &p_splat,
+                &[],
+                &[(out_addr, MIN_PERIODIC_SLAB_BYTES)]
+            ));
+        }
+
+        // 3. Periodic-input guards and end-to-end `Rem` + `Convert(F32 -> Bf16)` steps
+        assert!(!ArchitecturalBitStreamEngine::try_step_periodic_hbm_slab(
+            &hbm,
+            &base,
+            &[(0x1000_0000, 4); 9],
+            &[(0x2000_0000, MIN_PERIODIC_SLAB_BYTES)]
+        ));
+        assert!(!ArchitecturalBitStreamEngine::try_step_periodic_hbm_slab(
+            &hbm,
+            &base,
+            &[(0x1000_0000, MIN_PERIODIC_SLAB_BYTES)],
+            &[(0x2000_0000, MIN_PERIODIC_SLAB_BYTES)]
+        ));
+
+        let mut p_non_ew = base.clone();
+        p_non_ew.parameter_shapes = vec![sh_4m_s32.clone()];
+        p_non_ew.instruction_bundles = vec![TpuInstructionBundle {
+            pc_offset: 0,
+            opcode: TpuOpCode::DotGeneralF32,
+            operand_slots: vec![0],
+            output_slot: 1,
+            sync_flag_id: 0,
+            attrs: InstructionAttrs::default(),
+        }];
+        assert!(!ArchitecturalBitStreamEngine::try_step_periodic_hbm_slab(
+            &hbm,
+            &p_non_ew,
+            &[(0x1000_0000, MIN_PERIODIC_SLAB_BYTES)],
+            &[(0x2000_0000, MIN_PERIODIC_SLAB_BYTES)]
+        ));
+
+        let mut p_id = base.clone();
+        p_id.parameter_shapes = vec![sh_4m_f32.clone()];
+        p_id.output_shapes = vec![sh_4m_f32.clone()];
+        p_id.output_slots = vec![1];
+        p_id.instruction_bundles = vec![TpuInstructionBundle {
+            pc_offset: 0,
+            opcode: TpuOpCode::Identity,
+            operand_slots: vec![0],
+            output_slot: 1,
+            sync_flag_id: 0,
+            attrs: InstructionAttrs::default(),
+        }];
+        // Missing periodic slab, wrong `in_len`, wrong `ps.elem_count`, and unreduced `period_elems == 0` without `Rem`
+        assert!(!ArchitecturalBitStreamEngine::try_step_periodic_hbm_slab(
+            &hbm,
+            &p_id,
+            &[(0x7777_0000, MIN_PERIODIC_SLAB_BYTES)],
+            &[(0x2000_0000, MIN_PERIODIC_SLAB_BYTES)]
+        ));
+        assert!(!ArchitecturalBitStreamEngine::try_step_periodic_hbm_slab(
+            &hbm,
+            &p_id,
+            &[(0x1000_0000, 4096)],
+            &[(0x2000_0000, MIN_PERIODIC_SLAB_BYTES)]
+        ));
+        hbm.lock().insert_periodic_slab(
+            0x1500_0000,
+            PeriodicHbmSlab {
+                elem_count: 8_388_608,
+                elem_bytes: 2,
+                period_elems: 1,
+                root_is_f32: false,
+                period_bytes: vec![0, 0],
+            },
+        );
+        assert!(!ArchitecturalBitStreamEngine::try_step_periodic_hbm_slab(
+            &hbm,
+            &p_id,
+            &[(0x1500_0000, MIN_PERIODIC_SLAB_BYTES)],
+            &[(0x2000_0000, MIN_PERIODIC_SLAB_BYTES)]
+        ));
+        assert!(!ArchitecturalBitStreamEngine::try_step_periodic_hbm_slab(
+            &hbm,
+            &p_id,
+            &[(0x1000_0000, MIN_PERIODIC_SLAB_BYTES)],
+            &[(0x2000_0000, MIN_PERIODIC_SLAB_BYTES)]
+        ));
+
+        // Duplicate periodic inputs, `p_elems == 2`, scalar `in_addr == 0` / `in_len == 0`, and scalar-only parameter
+        let mut p_two_per = p_id.clone();
+        p_two_per.parameter_shapes = vec![sh_4m_f32.clone(), sh_4m_f32.clone()];
+        assert!(!ArchitecturalBitStreamEngine::try_step_periodic_hbm_slab(
+            &hbm,
+            &p_two_per,
+            &[
+                (0x1000_0000, MIN_PERIODIC_SLAB_BYTES),
+                (0x1000_0000, MIN_PERIODIC_SLAB_BYTES)
+            ],
+            &[(0x2000_0000, MIN_PERIODIC_SLAB_BYTES)]
+        ));
+
+        let mut p_bad_p2 = p_id.clone();
+        p_bad_p2.parameter_shapes = vec![sh_4m_f32.clone(), sh_2_f32];
+        assert!(!ArchitecturalBitStreamEngine::try_step_periodic_hbm_slab(
+            &hbm,
+            &p_bad_p2,
+            &[(0x1000_0000, MIN_PERIODIC_SLAB_BYTES), (0x1200_0000, 8)],
+            &[(0x2000_0000, MIN_PERIODIC_SLAB_BYTES)]
+        ));
+
+        let mut p_with_scalar = p_id.clone();
+        p_with_scalar.parameter_shapes = vec![sh_4m_f32.clone(), sh_1_f32.clone()];
+        for bad_sc in [(0_u64, 4_usize), (0x1200_0000, 0)] {
+            assert!(!ArchitecturalBitStreamEngine::try_step_periodic_hbm_slab(
+                &hbm,
+                &p_with_scalar,
+                &[(0x1000_0000, MIN_PERIODIC_SLAB_BYTES), bad_sc],
+                &[(0x2000_0000, MIN_PERIODIC_SLAB_BYTES)]
+            ));
+        }
+
+        let mut p_scalar_only = p_id.clone();
+        p_scalar_only.parameter_shapes = vec![sh_1_f32.clone()];
+        assert!(!ArchitecturalBitStreamEngine::try_step_periodic_hbm_slab(
+            &hbm,
+            &p_scalar_only,
+            &[(0x1200_0000, 4)],
+            &[(0x2000_0000, MIN_PERIODIC_SLAB_BYTES)]
+        ));
+
+        // `in_slab.root_is_f32 && elem_count > 16_777_216` precision guard (zero heap allocation)
+        let over_f32_elems = 16_778_240_usize;
+        let sh_over_f32 = Shape::new(ElementType::F32, vec![16_778_240], None, None)?;
+        hbm.lock().insert_periodic_slab(
+            0x1600_0000,
+            PeriodicHbmSlab {
+                elem_count: over_f32_elems,
+                elem_bytes: 4,
+                period_elems: 0,
+                root_is_f32: true,
+                period_bytes: Vec::new(),
+            },
+        );
+        let mut p_over_f32 = p_id.clone();
+        p_over_f32.parameter_shapes = vec![sh_over_f32.clone()];
+        p_over_f32.output_shapes = vec![sh_over_f32];
+        assert!(!ArchitecturalBitStreamEngine::try_step_periodic_hbm_slab(
+            &hbm,
+            &p_over_f32,
+            &[(0x1600_0000, over_f32_elems * 4)],
+            &[(0x2000_0000, over_f32_elems * 4)]
+        ));
+
+        // Valid `F32` `Iota + Rem % 8.0` with 1-element scalar param (`root_is_f32 == true`)
+        hbm.lock().write_bytes(0x1200_0000, &8.0_f32.to_le_bytes());
+        let mut p_f32_rem = base.clone();
+        p_f32_rem.parameter_shapes = vec![sh_4m_f32.clone(), sh_1_f32.clone()];
+        p_f32_rem.output_shapes = vec![sh_4m_f32.clone()];
+        p_f32_rem.output_slots = vec![3];
+        p_f32_rem.instruction_bundles = vec![
+            TpuInstructionBundle {
+                pc_offset: 0,
+                opcode: TpuOpCode::BroadcastInDim,
+                operand_slots: vec![1],
+                output_slot: 2,
+                sync_flag_id: 0,
+                attrs: InstructionAttrs {
+                    input_shapes: vec![sh_1_f32],
+                    output_shape: Some(sh_4m_f32.clone()),
+                    ..InstructionAttrs::default()
+                },
+            },
+            TpuInstructionBundle {
+                pc_offset: 0,
+                opcode: TpuOpCode::Rem,
+                operand_slots: vec![0, 2],
+                output_slot: 3,
+                sync_flag_id: 0,
+                attrs: InstructionAttrs {
+                    input_shapes: vec![sh_4m_f32.clone(), sh_4m_f32.clone()],
+                    output_shape: Some(sh_4m_f32),
+                    ..InstructionAttrs::default()
+                },
+            },
+        ];
+        assert!(ArchitecturalBitStreamEngine::try_step_periodic_hbm_slab(
+            &hbm,
+            &p_f32_rem,
+            &[(0x1000_0000, MIN_PERIODIC_SLAB_BYTES), (0x1200_0000, 4)],
+            &[(0x1700_0000, MIN_PERIODIC_SLAB_BYTES)]
+        ));
+
+        // Valid `execute_from_hbm` `.rodata` `S32` `Iota` (`2669:24(T=0)`) + `S32` `Rem % 8` (`root_is_f32 == false`)
+        let iota_cmem = base.serialize();
+        let iota_imem = base.relocate_generation_bitstream(TpuGeneration::V5e, &[], &[]);
+        {
+            let mut g = hbm.lock();
+            g.write_bytes(HBM_IMEM_TENSORCORE_BASE, &iota_imem);
+            g.write_bytes(HBM_CMEM_RODATA_BASE, &iota_cmem);
+        }
+        ArchitecturalBitStreamEngine::clear_program_cache();
+        let mut tc = 0_u32;
+        let iota_sum = ArchitecturalBitStreamEngine::execute_from_hbm(
+            TpuGeneration::V5e,
+            DeviceId(0),
+            &hbm,
+            None,
+            HBM_IMEM_TENSORCORE_BASE,
+            iota_imem.len(),
+            iota_cmem.len(),
+            0,
+            &[],
+            &[(0x1800_0000, MIN_PERIODIC_SLAB_BYTES)],
+            0,
+            &mut tc,
+        )?;
+        assert_eq!(iota_sum.trace_records_emitted, 0);
+
+        let sh_1_s32 = Shape::new(ElementType::S32, vec![1], None, None)?;
+        hbm.lock().write_bytes(0x1200_0100, &8_i32.to_le_bytes());
+        let mut p_s32_rem = base;
+        p_s32_rem.parameter_shapes = vec![sh_4m_s32.clone(), sh_1_s32.clone()];
+        p_s32_rem.output_shapes = vec![sh_4m_s32.clone()];
+        p_s32_rem.output_slots = vec![3];
+        p_s32_rem.instruction_bundles = vec![
+            TpuInstructionBundle {
+                pc_offset: 0,
+                opcode: TpuOpCode::BroadcastInDim,
+                operand_slots: vec![1],
+                output_slot: 2,
+                sync_flag_id: 0,
+                attrs: InstructionAttrs {
+                    input_shapes: vec![sh_1_s32],
+                    output_shape: Some(sh_4m_s32.clone()),
+                    ..InstructionAttrs::default()
+                },
+            },
+            TpuInstructionBundle {
+                pc_offset: 0,
+                opcode: TpuOpCode::Rem,
+                operand_slots: vec![0, 2],
+                output_slot: 3,
+                sync_flag_id: 0,
+                attrs: InstructionAttrs {
+                    input_shapes: vec![sh_4m_s32.clone(), sh_4m_s32.clone()],
+                    output_shape: Some(sh_4m_s32),
+                    ..InstructionAttrs::default()
+                },
+            },
+        ];
+        assert!(ArchitecturalBitStreamEngine::try_step_periodic_hbm_slab(
+            &hbm,
+            &p_s32_rem,
+            &[(0x1800_0000, MIN_PERIODIC_SLAB_BYTES), (0x1200_0100, 4)],
+            &[(0x1900_0000, MIN_PERIODIC_SLAB_BYTES)]
+        ));
+
+        // `period_elems > 0` (`8`): mismatched output byte width (`new_tile.len() != period * 2`) vs `Convert(F32 -> Bf16)` (`out_elem_bytes <= 2`)
+        let sh_8m_f32 = Shape::new(ElementType::F32, vec![8_388_608], None, None)?;
+        hbm.lock().insert_periodic_slab(
+            0x1A00_0000,
+            PeriodicHbmSlab {
+                elem_count: 8_388_608,
+                elem_bytes: 4,
+                period_elems: 8,
+                root_is_f32: false,
+                period_bytes: vec![0_u8; 32],
+            },
+        );
+        let mut p_mismatch_len = p_id;
+        p_mismatch_len.parameter_shapes = vec![sh_8m_f32.clone()];
+        p_mismatch_len.output_shapes = vec![sh_8m_bf16.clone()];
+        assert!(!ArchitecturalBitStreamEngine::try_step_periodic_hbm_slab(
+            &hbm,
+            &p_mismatch_len,
+            &[(0x1A00_0000, 33_554_432)],
+            &[(0x1C00_0000, MIN_PERIODIC_SLAB_BYTES)]
+        ));
+
+        let mut p_conv_bf16 = p_mismatch_len;
+        p_conv_bf16.instruction_bundles = vec![TpuInstructionBundle {
+            pc_offset: 0,
+            opcode: TpuOpCode::Convert,
+            operand_slots: vec![0],
+            output_slot: 1,
+            sync_flag_id: 0,
+            attrs: InstructionAttrs {
+                input_shapes: vec![sh_8m_f32],
+                output_shape: Some(sh_8m_bf16),
+                ..InstructionAttrs::default()
+            },
+        }];
+        assert!(ArchitecturalBitStreamEngine::try_step_periodic_hbm_slab(
+            &hbm,
+            &p_conv_bf16,
+            &[(0x1A00_0000, 33_554_432)],
+            &[(0x1C00_0000, MIN_PERIODIC_SLAB_BYTES)]
+        ));
+
+        // 4. `TpuGeneration::V6e` `.rodata` + `SparseCore` (`2866:24(F=0)` fast-slot 16B V2 & `2891:28(F=0)` non-fast-slot 24B V3)
+        let small_rodata = CompiledProgram::compile(
+            "mlir",
+            b"module { func.func @main(%x: tensor<4xf32>) -> tensor<4xf32> { return %x : tensor<4xf32> } }",
+            &[],
+        )?;
+        let small_cmem = small_rodata.serialize();
+        let v6e_imem = encode_bundle_for_generation(TpuGeneration::V6e, &LloBundle::default());
+        let sc3_inst = SparseCoreV3Codec::encode(&SparseCoreV3Instruction {
+            subcore: SparseCoreSubcoreKind::Tec,
+            op: SparseCoreOp::SpmemGatherDma,
+            optimizer_id: 0,
+            quant_mode: 0,
+            vector_lanes: 16,
+            spmem_offset: 0,
+            hbm3e_byte_address: 0x1000_0000,
+            sync_flag_id: 5,
+        });
+        let fast_v6e_slot = HBM_IMEM_TENSORCORE_BASE + 0x50000;
+        register_resident_imem_slot_entry(
+            fast_v6e_slot,
+            TpuGeneration::V6e,
+            &v6e_imem,
+            &small_rodata,
+        );
+        {
+            let mut g = hbm.lock();
+            g.write_bytes(HBM_IMEM_TENSORCORE_BASE, &v6e_imem);
+            g.write_bytes(HBM_CMEM_RODATA_BASE, &small_cmem);
+            g.write_bytes(HBM_IMEM_SPARSECORE_BASE, &sc3_inst);
+            g.write_bytes(0x2200_0000, &[0_u8; 16]);
+        }
+        ArchitecturalBitStreamEngine::clear_program_cache();
+        let fast_sc16 = ArchitecturalBitStreamEngine::execute_from_hbm(
+            TpuGeneration::V6e,
+            DeviceId(0),
+            &hbm,
+            None,
+            fast_v6e_slot,
+            v6e_imem.len(),
+            0,
+            SparseCoreV2Codec::BUNDLE_BYTES,
+            &[(0x2200_0000, 16)],
+            &[(0x2200_1000, 16)],
+            0,
+            &mut tc,
+        )?;
+        assert_eq!(fast_sc16.sc_instructions_retired, 1);
+
+        let rodata_sc24 = ArchitecturalBitStreamEngine::execute_from_hbm(
+            TpuGeneration::V6e,
+            DeviceId(0),
+            &hbm,
+            None,
+            HBM_IMEM_TENSORCORE_BASE,
+            v6e_imem.len(),
+            small_cmem.len(),
+            SparseCoreV3Codec::BUNDLE_BYTES,
+            &[(0x2200_0000, 16)],
+            &[(0x2200_1000, 16)],
+            0,
+            &mut tc,
+        )?;
+        assert_eq!(rodata_sc24.sc_instructions_retired, 1);
+
+        // Cover all `execute_from_hbm_with_cached_outputs` branches (`< HBM_SLAB_MIN_BYTES`, `>= HBM_SLAB_MIN_BYTES`,
+        // `out_len > max_cached_bytes`, `out_addr == 0`, and `in_place_mask == true`)
+        let (_, cached_small_hit) =
+            ArchitecturalBitStreamEngine::execute_from_hbm_with_cached_outputs(
+                TpuGeneration::V6e,
+                DeviceId(0),
+                &hbm,
+                None,
+                HBM_IMEM_TENSORCORE_BASE,
+                v6e_imem.len(),
+                small_cmem.len(),
+                0,
+                &[(0x2200_0000, 16)],
+                &[(0x2200_1000, 16), (0, 16)],
+                0,
+                &mut tc,
+                64,
+            )?;
+        assert!(cached_small_hit.is_some_and(|v| {
+            v.len() == 2
+                && v.first().is_some_and(Option::is_some)
+                && v.get(1).is_some_and(Option::is_none)
+        }));
+
+        let (_, cached_small_too_big) =
+            ArchitecturalBitStreamEngine::execute_from_hbm_with_cached_outputs(
+                TpuGeneration::V6e,
+                DeviceId(0),
+                &hbm,
+                None,
+                HBM_IMEM_TENSORCORE_BASE,
+                v6e_imem.len(),
+                small_cmem.len(),
+                0,
+                &[(0x2200_0000, 16)],
+                &[(0x2200_1000, 16)],
+                0,
+                &mut tc,
+                8,
+            )?;
+        assert!(cached_small_too_big.is_none());
+
+        let slab_rodata = CompiledProgram::compile(
+            "mlir",
+            b"module { func.func @main(%x: tensor<16384xf32>) -> tensor<16384xf32> { return %x : tensor<16384xf32> } }",
+            &[],
+        )?;
+        let slab_imem = slab_rodata.relocate_generation_bitstream(
+            TpuGeneration::V6e,
+            &[crate::types::DeviceAddress(0x2300_0000)],
+            &[crate::types::DeviceAddress(0x2310_0000)],
+        );
+        let slab_slot = HBM_IMEM_TENSORCORE_BASE + 0x9000;
+        register_resident_imem_slot_entry(slab_slot, TpuGeneration::V6e, &slab_imem, &slab_rodata);
+        hbm.lock()
+            .write_owned_bytes(0x2300_0000, vec![0_u8; HBM_SLAB_MIN_BYTES]);
+        let (_, cached_slab_hit) =
+            ArchitecturalBitStreamEngine::execute_from_hbm_with_cached_outputs(
+                TpuGeneration::V6e,
+                DeviceId(0),
+                &hbm,
+                None,
+                slab_slot,
+                slab_imem.len(),
+                0,
+                0,
+                &[(0x2300_0000, HBM_SLAB_MIN_BYTES)],
+                &[(0x2310_0000, HBM_SLAB_MIN_BYTES)],
+                0,
+                &mut tc,
+                HBM_SLAB_MIN_BYTES,
+            )?;
+        assert!(
+            cached_slab_hit.is_some_and(|v| v.len() == 1 && v.first().is_some_and(Option::is_some))
+        );
+
+        let (_, cached_slab_skip) =
+            ArchitecturalBitStreamEngine::execute_from_hbm_with_cached_outputs(
+                TpuGeneration::V6e,
+                DeviceId(0),
+                &hbm,
+                None,
+                slab_slot,
+                slab_imem.len(),
+                0,
+                0,
+                &[(0x2300_0000, HBM_SLAB_MIN_BYTES)],
+                &[(0x2310_0000, HBM_SLAB_MIN_BYTES)],
+                0,
+                &mut tc,
+                16,
+            )?;
+        assert!(cached_slab_skip.is_none());
+
+        // `in_place_mask == true` with `max_cached_bytes > 0`
+        let mut sc_don_prog = CompiledProgram::compile(
+            "mlir",
+            b"module { func.func @main(%t: tensor<1024x16xf32>, %i: tensor<1xi32>, %u: tensor<1x16xf32>) -> (tensor<1024x16xf32>, tensor<1x16xf32>) { return %t, %u : tensor<1024x16xf32>, tensor<1x16xf32> } }",
+            &[],
+        )?;
+        let tbl_sh = Shape::new(ElementType::F32, vec![1024, 16], None, None)?;
+        let idx_sh = Shape::new(ElementType::S32, vec![1], None, None)?;
+        let upd_sh = Shape::new(ElementType::F32, vec![1, 16], None, None)?;
+        sc_don_prog.instruction_bundles = vec![TpuInstructionBundle {
+            pc_offset: 0,
+            opcode: TpuOpCode::SparseCoreEmbeddingUpdateFused,
+            operand_slots: vec![0, 1, 2],
+            output_slot: 3,
+            sync_flag_id: 1,
+            attrs: InstructionAttrs {
+                input_shapes: vec![tbl_sh.clone(), idx_sh, upd_sh.clone()],
+                output_shape: Some(tbl_sh.clone()),
+                sparsecore_embedding_update: Some(Box::new(
+                    crate::compiler::opcode::SparseCoreEmbeddingUpdateAttr {
+                        table_rows: 1024,
+                        feature_width: 16,
+                        scatter_overwrite: true,
+                        has_probe_gather: false,
+                        probe_col_start: 0,
+                        probe_col_limit: 16,
+                        probe_col_stride: 1,
+                    },
+                )),
+                ..InstructionAttrs::default()
+            },
+        }];
+        sc_don_prog.output_slots = vec![3, 2];
+        sc_don_prog.output_shapes = vec![tbl_sh, upd_sh];
+        let sc_don_imem = sc_don_prog.relocate_generation_bitstream(TpuGeneration::V6e, &[], &[]);
+        let sc_don_slot = HBM_IMEM_TENSORCORE_BASE + 0xA000;
+        register_resident_imem_slot_entry(
+            sc_don_slot,
+            TpuGeneration::V6e,
+            &sc_don_imem,
+            &sc_don_prog,
+        );
+        {
+            let mut g = hbm.lock();
+            g.write_owned_bytes(0x2400_0000, vec![0_u8; HBM_SLAB_MIN_BYTES]);
+            g.write_bytes(0x2410_0000, &[0_u8; 4]);
+            g.write_bytes(0x2420_0000, &[0_u8; 64]);
+        }
+        let (_, cached_don) = ArchitecturalBitStreamEngine::execute_from_hbm_with_cached_outputs(
+            TpuGeneration::V6e,
+            DeviceId(0),
+            &hbm,
+            None,
+            sc_don_slot,
+            sc_don_imem.len(),
+            0,
+            0,
+            &[
+                (0x2400_0000, HBM_SLAB_MIN_BYTES),
+                (0x2410_0000, 4),
+                (0x2420_0000, 64),
+            ],
+            &[(0x2400_0000, HBM_SLAB_MIN_BYTES), (0x2430_0000, 64)],
+            0,
+            &mut tc,
+            256,
+        )?;
+        assert!(cached_don.is_some_and(|v| {
+            v.len() == 2
+                && v.first().is_some_and(Option::is_none)
+                && v.get(1).is_some_and(Option::is_some)
+        }));
+        let probe_cap = LARGE_HBM_SLAB_RECYCLE_THRESHOLD_BYTES + 4096;
+        for _ in 0..4 {
+            recycle_large_hbm_slab(Vec::with_capacity(probe_cap));
+            let popped = take_uninit_large_hbm_slab_capacity(probe_cap);
+            assert!(popped.capacity() >= probe_cap);
+        }
         Ok(())
     }
 }

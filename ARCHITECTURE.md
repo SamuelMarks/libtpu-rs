@@ -65,7 +65,7 @@ flowchart TD
     end
 
     subgraph Core["Pure-Rust Core (crates/libtpu-core & libtpu-proto-s0..s5)"]
-        ErrTypes["error.rs & types/* & config.rs<br/>LibTpuError (151 Variants, <= 96 B, derive_more) + 29 ElementTypes + Newtypes"]
+        ErrTypes["error.rs & types/* & config.rs<br/>LibTpuError (157 Variants, <= 96 B, derive_more) + 29 ElementTypes + Newtypes"]
         Proto["proto/* & crates/libtpu-proto-s0..s5 & protos/libtpu_ext/*<br/>735 + 6 .proto Schemas (stepwatch, llo_pacchetto_trace, calling_convention_config)"]
         Compiler["compiler/*<br/>MLIR v1-v6 / VHLO / StableHLO / Shardy / Mosaic -> Middle-End -> LLO -> VLIW & SparseCore"]
         Dist["distributed/*<br/>HTTP/2 gRPC CoordinationService (19 RPCs) + 2D/3D ICI + MegaScale DCN"]
@@ -86,7 +86,7 @@ flowchart TD
 
 ## 3. Unified Error Model & Strong Domain Typing
 
-- **Single `LibTpuError` (`crates/libtpu-core/src/error.rs`, `151` variants, `size_of::<LibTpuError>() <= 96`)**: Derived solely via `derive_more::{Display, Error, From}`, carrying structured context variants for binary forensics, protobuf wire/reflection errors, MLIR/VHLO/StableHLO/Shardy/Mosaic diagnostics, MSA OOM, LLO scheduling/register allocation, VLIW/SparseCore codecs, `VFIO`/`Gasket`/`dma-buf`/`mmap` syscalls, hardware CSR/ECC/watchdog/timeout faults, `CoordinationService`/ICI/MegaScale errors, `ExternalPjrtProxyLoadFailed` (`PJRT_TPU_LIBRARY_PATH`), `AbiVersionMismatch` (`v0.119`), `MegascaleDigestDecodeError`, `StepwatchConfigError`, `FrameworkInteropError`, and FFI struct-size/null-pointer checks. Converts losslessly to `PjrtErrorCode` (`0..=16`), `LibtpuSdkErrorCode`, `tensorflow.StatusProto`, `MegaScaleRuntimeError`, `MegascaleErrorDigestEvent`, and `PJRT_Error_ForEachPayload`.
+- **Single `LibTpuError` (`crates/libtpu-core/src/error.rs`, `157` variants, `size_of::<LibTpuError>() <= 96`)**: Derived solely via `derive_more::{Display, Error, From}`, carrying structured context variants for binary forensics, protobuf wire/reflection errors, MLIR/VHLO/StableHLO/Shardy/Mosaic diagnostics, MSA OOM, LLO scheduling/register allocation, VLIW/SparseCore codecs, `VFIO`/`Gasket`/`dma-buf`/`mmap` syscalls, hardware CSR/ECC/watchdog/timeout faults, `CoordinationService`/ICI/MegaScale errors, `ExternalPjrtProxyLoadFailed` (`PJRT_TPU_LIBRARY_PATH`), `AbiVersionMismatch` (`v0.119`), `MegascaleDigestDecodeError`, `StepwatchConfigError`, `FrameworkInteropError`, and FFI struct-size/null-pointer checks. Converts losslessly to `PjrtErrorCode` (`0..=16`), `LibtpuSdkErrorCode`, `tensorflow.StatusProto`, `MegaScaleRuntimeError`, `MegascaleErrorDigestEvent`, and `PJRT_Error_ForEachPayload`.
 - **Hardware, Memory & ISA Newtypes (`crates/libtpu-core/src/types/`)**:
   - `#[repr(transparent)]` checked-arithmetic types: `PcieDomainBusDevFn`, `PcieVendorId`, `PcieDeviceId`, `BarIndex`, `MmioOffset`, `IovaAddress`, `HbmAddress`, `VmemAddress`, `SmemAddress`, `CmemAddress`, `SpMemAddress`, `ImemPc`, `SregIndex`, `VregIndex`, `MregIndex`, `PredRegIndex`, `SyncFlagIndex`, `SublaneCount`, `LaneCount`, `CoreId`, `ChipId`, `HostId`, `SliceId`, `TaskId`, `CommunicatorId`, and `ChannelId`.
   - Exact scalar codecs, sub-byte lane packing/unpacking, NaN/Inf handling, and stochastic rounding across all **29 OpenXLA `ElementType`s** (including `S2`/`U2`, `S4`/`U4`, FP4 `F4E2M1FN`, FP8 `F8E4M3FN` / `F8E5M2` / `F8E4M3B11FNUZ` / `F8E4M3FNUZ` / `F8E5M2FNUZ` / `F8E8M0FNU`, `BF16`, `F16`, `F32`, `F64`, `C64`, `C128`).
@@ -172,7 +172,7 @@ flowchart TD
 | 17 | `PJRT_RawBuffer_Extension` | `8` (`0x08`) | `80` | `7` |
 | 18 | `PJRT_Profiler_Extension` | `1` (`0x01`) | `40` | `2` (`PLUGIN_Profiler_Api` `104` B, `11` slots + header) |
 
-- **Additional C Vtables & Unified Telemetry (`SharedTpuRuntimeState`)**: `LibtpuSdk_Api` v0.1 (`144` B, `17` slots), `TpuDriverFn` (`224` B, `28` slots), `TfTpu_*`, `TpuTopology_*`, `TpuProfiler_*`, `TpuEmbeddingEngine_*` (**75** Google `libtpu.so` `.dynsym` exports + `PyInit_sdk` + `3` legacy `TpuDriver_*` = **79** ABI-gated symbols, plus `55` ergonomic `libtpu_rs_*` helpers and directly exported vtable functions totaling **532** `#[unsafe(no_mangle)] extern "C"` symbols enforced via cross-platform linker export lists in `libtpu-c-api`, alongside **3** `PyInit_*` CPython module initializers in `libtpu-py`) — all unified over `libtpu_core::runtime_state::SharedTpuRuntimeState`.
+- **Additional C Vtables & Unified Telemetry (`SharedTpuRuntimeState`)**: `LibtpuSdk_Api` v0.1 (`144` B, `17` slots), `TpuDriverFn` (`224` B, `28` slots), `TfTpu_*`, `TpuTopology_*`, `TpuProfiler_*`, `TpuEmbeddingEngine_*` (**75** Google `libtpu.so` `.dynsym` exports + `PyInit_sdk` + `3` legacy `TpuDriver_*` = **79** ABI-gated symbols, plus `57` ergonomic `libtpu_rs_*` helpers and directly exported vtable functions totaling **534** `#[unsafe(no_mangle)] extern "C"` symbols enforced via cross-platform linker export lists in `libtpu-c-api`, alongside **3** `PyInit_*` CPython module initializers in `libtpu-py`) — all unified over `libtpu_core::runtime_state::SharedTpuRuntimeState`.
 
 ---
 
@@ -204,4 +204,4 @@ Built via two-level CMake (`cpp/CMakeLists.txt` + `cpp/src/CMakeLists.txt`) unde
 5. **`proto-sync`**: Bidirectional AST + `prost-build` verification across all **741** `.proto` files (`735` `protodesc_cold` + `6` `protos/libtpu_ext/`).
 6. **`benchmarks`**: `python3 scripts/update_benchmarks.py --check --assert-budgets` enforcing zero generated-table/JSON drift and hard footprint, latency, throughput, and differential-parity budgets in [`BENCHMARKS.md`](BENCHMARKS.md).
 7. **`test`**: `cargo test --workspace --all-targets`, `pytest --cov=libtpu --cov=scripts --cov=examples --cov-branch --cov-fail-under=100` (including live `jax`, offline `TPU7x`, and all multi-framework showcase examples), and `ctest --test-dir cpp/build` (`test_libtpu` + `test_libtpu_c11`, plus ASan/UBSan in CI).
-8. **`shields`**: Enforces **100.0% doc coverage** (`125,180 / 125,180` items) and **100.0% function, line, and branch/region test coverage** across Rust, Python, and C11/C++20, verifying `README.md` shields are up to date.
+8. **`shields`**: Enforces **100.0% doc coverage** (`126,580 / 126,580` items) and **100.0% function, line, and branch/region test coverage** across Rust, Python, and C11/C++20, verifying `README.md` shields are up to date.

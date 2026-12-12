@@ -182,6 +182,56 @@ pub trait SyscallProvider: Send + Sync + std::fmt::Debug {
         Ok(None)
     }
 
+    /// Executes a resident `IMEM` bitstream directly on a cycle-accurate hardware device emulator
+    /// and optionally returns inline host output byte vectors (`<= max_cached_bytes`) to eliminate
+    /// follow-up `D2H` lock and page-table round-trips on immediate host readout.
+    ///
+    /// # Arguments
+    ///
+    /// * `device_id` - Executing logical [`crate::types::DeviceId`].
+    /// * `imem_base` - Physical HBM base address of the resident VLIW bitstream.
+    /// * `imem_len` - Byte length of the VLIW bitstream.
+    /// * `cmem_len` - Byte length of the CMEM `.rodata` descriptor segment.
+    /// * `sc_len` - Byte length of the `SparseCore` V2/V3 bitstream (`0` if unused).
+    /// * `inputs` - Slice of `(input_hbm_addr, input_byte_len)` bindings.
+    /// * `outputs` - Slice of `(output_hbm_addr, output_byte_len)` bindings.
+    /// * `completion_seq` - Monotonic completion sequence number.
+    /// * `signal_irq` - Whether to signal queue `0`'s registered OS `eventfd` on completion.
+    /// * `max_cached_bytes` - Maximum byte size per output eligible for inline host caching (`0` disables caching).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LibTpuError`] if architectural bitstream execution fails.
+    #[allow(clippy::too_many_arguments)]
+    fn try_fast_execute_imem_with_cached_outputs(
+        &self,
+        device_id: crate::types::DeviceId,
+        imem_base: u64,
+        imem_len: usize,
+        cmem_len: usize,
+        sc_len: usize,
+        inputs: &[(u64, usize)],
+        outputs: &[(u64, usize)],
+        completion_seq: u32,
+        signal_irq: bool,
+        max_cached_bytes: usize,
+    ) -> LibTpuResult<Option<(u64, Option<super::CachedProgramOutputs>)>> {
+        let _ = max_cached_bytes;
+        Ok(self
+            .try_fast_execute_imem(
+                device_id,
+                imem_base,
+                imem_len,
+                cmem_len,
+                sc_len,
+                inputs,
+                outputs,
+                completion_seq,
+                signal_irq,
+            )?
+            .map(|sync| (sync, None)))
+    }
+
     /// Executes an H2D host-to-HBM transfer directly on an emulated hardware device without
     /// serializing across discrete 64-byte BAR2/BAR0 MMIO descriptor ring mutex writes.
     ///

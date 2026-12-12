@@ -919,6 +919,7 @@ unsafe fn handle_raw_buffer_create_alias(
     let buf = unsafe { args.buffer.as_ref() }.ok_or(LibTpuError::NullPointer {
         parameter: "buffer",
     })?;
+    buf.inner.flush_dirty_hbm_if_needed()?;
     args.raw_buffer_out = box_registered_handle(PJRT_RawBuffer {
         buffer_ptr: args.buffer,
         device_id: buf.inner.device_id,

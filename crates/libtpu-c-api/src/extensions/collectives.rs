@@ -305,6 +305,7 @@ fn commit_collective_output(
     out_bytes: &[u8],
     event_out: &mut *mut PJRT_Event,
 ) -> Result<(), LibTpuError> {
+    recv_buf.inner.clear_inline_small_bytes();
     recv_buf.inner.hal.write_device_memory(
         recv_buf.inner.device_id,
         recv_buf.inner.address,

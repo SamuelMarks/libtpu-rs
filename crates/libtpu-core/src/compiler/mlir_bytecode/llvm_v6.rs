@@ -1650,13 +1650,18 @@ fn emit_v6_op_with_consumers(
                 };
                 (fetch_dims(0), fetch_dims(2), fetch_dims(1), fetch_dims(3))
             } else {
-                let d_idx = usize::try_from(prop_vals.first().copied().unwrap_or(0)).unwrap_or(0);
-                match tables.attrs.get(d_idx) {
-                    Some(RawV6Attr::DotDims(a, b, c, d)) => {
-                        (a.clone(), b.clone(), c.clone(), d.clone())
-                    }
-                    _ => (Vec::new(), Vec::new(), vec![1], vec![0]),
-                }
+                prop_vals
+                    .iter()
+                    .find_map(|&pv| {
+                        let d_idx = usize::try_from(pv).unwrap_or(usize::MAX);
+                        match tables.attrs.get(d_idx) {
+                            Some(RawV6Attr::DotDims(a, b, c, d)) => {
+                                Some((a.clone(), b.clone(), c.clone(), d.clone()))
+                            }
+                            _ => None,
+                        }
+                    })
+                    .unwrap_or_else(|| (Vec::new(), Vec::new(), vec![1], vec![0]))
             };
             let precs = if prop_vals.len() >= 12 {
                 tables.extract_precision_config(prop_vals, &[], &[7], op.dict_attr_idx)
@@ -3635,42 +3640,48 @@ fn render_v6_module_text(tables: &V6Tables, root_op: &V6OpNode) -> String {
                     _ => None,
                 }
             });
+            let decode_vis_str = |raw_v: u64| -> Option<&str> {
+                if raw_v == 0 {
+                    return None;
+                }
+                if (raw_v & 1) != 0
+                    && let Some(RawV6Attr::Str(s)) = tables
+                        .attrs
+                        .get(usize::try_from(raw_v >> 1).unwrap_or(usize::MAX))
+                    && matches!(s.as_str(), "private" | "public" | "nested")
+                {
+                    return Some(s.as_str());
+                }
+                match tables
+                    .attrs
+                    .get(usize::try_from(raw_v).unwrap_or(usize::MAX))
+                {
+                    Some(RawV6Attr::Str(s))
+                        if matches!(s.as_str(), "private" | "public" | "nested") =>
+                    {
+                        Some(s.as_str())
+                    }
+                    _ => None,
+                }
+            };
             let (name_slot, vis) = if fp.len() <= 4 {
                 (fp.len().saturating_sub(1), "public ")
             } else {
-                let last_v = fp.last().copied().unwrap_or(0);
-                let prev_v = fp.get(fp.len() - 2).copied().unwrap_or(0);
-                let last_str = if last_v == 0 {
-                    None
-                } else {
-                    let sh = if (last_v & 1) != 0 {
-                        tables
-                            .attrs
-                            .get(usize::try_from(last_v >> 1).unwrap_or(usize::MAX))
-                    } else {
-                        None
-                    };
-                    let dir = tables
-                        .attrs
-                        .get(usize::try_from(last_v).unwrap_or(usize::MAX));
-                    match sh.or(dir) {
-                        Some(RawV6Attr::Str(s)) => Some(s.as_str()),
-                        _ => None,
-                    }
-                };
-                let vis_s = if last_str == Some("private") {
+                let vis_start = if fp.len() >= 6 { 5 } else { 4 };
+                let vis_opt = fp.iter().skip(vis_start).copied().find_map(decode_vis_str);
+                let vis_s = if vis_opt == Some("private") {
                     "private "
                 } else {
                     "public "
                 };
-                if prev_v == 1
-                    && matches!(last_str, Some("private" | "public" | "nested"))
-                    && fp.len() >= 6
-                {
-                    (fp.len() - 3, vis_s)
+                let slot = if fp.len() >= 6 {
+                    4
+                } else if fp.get(3).copied() == Some(1) && vis_opt.is_some() {
+                    2
                 } else {
-                    (fp.len() - 2, vis_s)
-                }
+                    3
+                };
+                (slot, vis_s)
             };
             let fn_name = if let Some(&nv) = fp.get(name_slot)
                 && let Some(RawV6Attr::Str(s)) =
@@ -7634,5 +7645,68 @@ module @mesh_axes_and_bcast {
         );
         assert!(sort_out.contains("stablehlo.compare LT, %sc_lhs, %sc_rhs"));
         assert!(sort_out.contains("stablehlo.compare GT, %sc_lhs, %sc_rhs"));
+
+        // Cover 5/6/7-property `func.func` visibility & `sym_name` layouts + 3-prop `[0, DotDims, 0]` `dot_general`.
+        let fn_vis_tables = V6Tables {
+            attrs: vec![
+                RawV6Attr::Int(0),
+                RawV6Attr::Str(String::from("shadowed_non_vis_at_idx_1")),
+                RawV6Attr::Str(String::from("tril")),
+                RawV6Attr::Str(String::from("private")),
+                RawV6Attr::TypeRef(1),
+                RawV6Attr::Str(String::from("public")),
+                RawV6Attr::Str(String::from("nested")),
+                RawV6Attr::DotDims(vec![0, 1], vec![0, 1], vec![3], vec![3]),
+            ],
+            types: vec![RawV6Type::Float("f32"), RawV6Type::Func(vec![0], vec![0])],
+            props: vec![
+                vec![0, 4, 0, 0, 2, 1, 3],
+                vec![0, 4, 0, 0, 2, (3 << 1) | 1, 0],
+                vec![0, 4, 2, 1, (3 << 1) | 1],
+                vec![0, 4, 0, 2, 3],
+                vec![0, 4, 0, 2, 5],
+                vec![0, 4, 0, 2, 6],
+                vec![0, 4, 0, 2, (6 << 1) | 1],
+                vec![0, 4, 2, 1, 4],
+                vec![0, 7, 0],
+            ],
+        };
+        let mk_fn = |p_idx: usize| V6OpNode {
+            name: String::from("func.func"),
+            dict_attr_idx: None,
+            prop_idx: Some(p_idx),
+            result_types: Vec::new(),
+            operands: Vec::new(),
+            regions: vec![V6Region {
+                is_isolated: true,
+                arg_types: vec![0, 0],
+                ops: vec![
+                    V6OpNode {
+                        name: String::from("stablehlo.dot_general"),
+                        dict_attr_idx: None,
+                        prop_idx: Some(8),
+                        result_types: vec![0],
+                        operands: vec![0, 1],
+                        regions: Vec::new(),
+                    },
+                    mk_ret(),
+                ],
+            }],
+        };
+        let vis_mod = V6OpNode {
+            name: String::from("builtin.module"),
+            dict_attr_idx: None,
+            prop_idx: None,
+            result_types: Vec::new(),
+            operands: Vec::new(),
+            regions: vec![V6Region {
+                is_isolated: true,
+                arg_types: Vec::new(),
+                ops: (0..8).map(mk_fn).collect(),
+            }],
+        };
+        let vis_txt = render_v6_module_text(&fn_vis_tables, &vis_mod);
+        assert!(vis_txt.contains("func.func private @tril("));
+        assert!(vis_txt.contains("lhs_batching_dimensions = [0, 1]"));
     }
 }

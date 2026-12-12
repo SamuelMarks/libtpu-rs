@@ -26,6 +26,8 @@ pub mod simulated;
 pub mod syscall;
 /// Architectural `TensorCore` VLIW execution state machine ([`TpuCoreVmState`]).
 pub mod vm;
+/// Calibrated Cloud TPU VPU Extended Unary Pipeline (`EUP`) hardware polynomial ROM models.
+pub mod vpu_eup_rom;
 
 #[cfg(test)]
 mod phase7_tests;
@@ -63,7 +65,8 @@ pub use self::linux::{
     discover_pcie_tpu_devices_from_sysfs,
 };
 pub use self::memory::{
-    DeviceMemoryStats, HbmRegionAllocator, MappedBarAperture, MmioAperture, VmemRegionAllocator,
+    DeviceMemoryStats, EPHEMERAL_SMALL_HBM_MAX_BYTES, EphemeralSmallHbmPool, HbmRegionAllocator,
+    MappedBarAperture, MmioAperture, VmemRegionAllocator, ephemeral_small_hbm_bucket,
 };
 pub use self::pci::{
     DeviceSpec, DiscoveredPciTpuDevice, KernelDriverMode, PciDeviceEnumerator, PciSysfsScanner,
@@ -120,6 +123,9 @@ pub use self::vm::{
     DeepSeaVm, ExecutionScratchPool, ImemAttributeEntry, MultiCoreChipVmState, SparseCoreOptimizer,
     SparseCoreSubcoreState, SparseCoreVmState, TpuCoreVmState, TypedRegisterSlot,
     VmExecutionReport, VregTile2D,
+};
+pub use self::vpu_eup_rom::{
+    ScopedVpuTranscendentalProfile, VpuTranscendentalProfile, active_vpu_transcendental_profile,
 };
 pub use crate::runtime_state::{SharedTpuRuntimeState, global_shared_runtime_state};
 
@@ -318,6 +324,55 @@ pub trait TpuHal: Send + Sync + std::fmt::Debug {
     /// Releases any underlying OS kernel device file descriptors and MMIO mappings held by this HAL
     /// upon explicit client teardown (`PJRT_Client_Destroy`).
     fn release_hardware_resources(&self) {}
+
+    /// Checks out a transient small (`<= 64 KiB`) HBM [`DeviceAddress`] on `device_id`, returning
+    /// `(address, Some(bucket))` when backed by a per-HAL recycled slot pool or `(address, None)`
+    /// when freshly allocated without pooling.
+    ///
+    /// # Arguments
+    ///
+    /// * `device_id` - Target logical TPU device.
+    /// * `size` - Requested on-device byte size.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`crate::error::LibTpuError`] if `device_id` is invalid or allocation fails.
+    fn checkout_ephemeral_small_hbm(
+        &self,
+        device_id: DeviceId,
+        size: ByteSize,
+    ) -> LibTpuResult<(DeviceAddress, Option<u8>)> {
+        self.allocate_device_memory(device_id, MemoryKind::DeviceHbm, size)
+            .map(|addr| (addr, None))
+    }
+
+    /// Returns a pooled transient small HBM [`DeviceAddress`] checked out via
+    /// [`TpuHal::checkout_ephemeral_small_hbm`], falling back to [`TpuHal::deallocate_device_memory`]
+    /// when the bucket is full or unpooled.
+    ///
+    /// # Arguments
+    ///
+    /// * `device_id` - Owning logical TPU device.
+    /// * `address` - Device address returned by [`TpuHal::checkout_ephemeral_small_hbm`].
+    /// * `bucket` - Size-class bucket index returned at checkout.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`crate::error::LibTpuError`] if fallback deallocation fails.
+    fn recycle_ephemeral_small_hbm(
+        &self,
+        device_id: DeviceId,
+        address: DeviceAddress,
+        bucket: u8,
+    ) -> LibTpuResult<()> {
+        let _ = bucket;
+        self.deallocate_device_memory(device_id, address)
+    }
+
+    /// Returns the hardware [`VpuTranscendentalProfile`] modeled by this HAL during program execution.
+    fn hardware_vpu_transcendental_profile(&self) -> VpuTranscendentalProfile {
+        VpuTranscendentalProfile::Ieee754Full
+    }
 }
 
 #[cfg(test)]

@@ -68,8 +68,8 @@ MIN_AOT_CORPUS_CASES: int = 64
 MAX_AOT_SERIALIZED_BYTES: int = 300
 MAX_LOCAL_COLD_COMPILE_MEDIAN_MS: float = 0.30
 MAX_LOCAL_SINGLE_COLD_COMPILE_MS: float = 0.50
-MAX_CLOUD_SUITE_ABS_DIFF: float = 1.0e-4
-MAX_V4_V5E_VPU_LUT_ABS_DIFF: float = 3.0e-4
+MAX_CLOUD_SUITE_ABS_DIFF: float = 5.0e-5
+MAX_V4_V5E_VPU_LUT_ABS_DIFF: float = 5.0e-5
 MIN_FRAMEWORK_SPEEDUP_RATIO: float = 1.40
 
 BYTE_COUNT_RE = re.compile(r"\((?P<bytes>[0-9,]+)\s*B")
@@ -640,11 +640,11 @@ def parse_warm_gemm_log(log_text: str) -> list[CloudTpuWarmGemmEntry]:
 
 
 def build_default_artifact_footprints(
-    linux_so_bytes: int = 18_864_008,
-    linux_whl_bytes: int = 5_138_615,
+    linux_so_bytes: int = 18_999_088,
+    linux_whl_bytes: int = 5_193_966,
     og_vmas: int = 32,
     rs_vmas: int = 8,
-    mac_stripped_bytes: int = 16_755_432,
+    mac_stripped_bytes: int = 16_987_552,
 ) -> list[ArtifactFootprintRow]:
     """Builds the canonical binary, wheel, VMA, and serialized-executable footprint rows.
 
@@ -710,10 +710,10 @@ def build_default_artifact_footprints(
                 "459 TFLOP/s (`v5p`) / 918 TFLOP/s (`v6e`)"
             ),
             "rs_display": (
-                "280.44–455.68 TFLOP/s effective (`v4`–`v6e`) · "
-                "2.58 TFLOP/s (`x86_64`) / 498.0 GFLOP/s (`arm64`) raw SIMD"
+                "278.40–447.74 TFLOP/s effective (`v4`–`v6e`) · "
+                "2.91 TFLOP/s (`x86_64`) / 598.52 GFLOP/s (`arm64`) raw SIMD"
             ),
-            "ratio_display": "1.17x–202.84x warm wins across 107/107 workloads (all 4 TPU gens)",
+            "ratio_display": "1.31x–281.47x warm wins across 107/107 workloads (all 4 TPU gens)",
             "winner": "`libtpu-rs`",
         },
     ]
@@ -855,8 +855,8 @@ def ingest_cloud_tpu_diff_report(
         if parsed_warm:
             warm_entries = parsed_warm
 
-    linux_so_bytes = 18_864_008
-    linux_whl_bytes = 5_138_615
+    linux_so_bytes = 18_999_088
+    linux_whl_bytes = 5_193_966
     if artifacts_dir is not None and artifacts_dir.is_dir():
         so_candidate = artifacts_dir / "libtpu.so"
         if so_candidate.is_file():
@@ -1637,11 +1637,9 @@ def _parse_footprint_bytes(display: str, label: str) -> int:
 def _max_suite_abs_diff_for_hardware(hardware_or_gen: str) -> float:
     """Returns the suite-wide `Max |Δ|` budget for `hardware_or_gen`.
 
-    Full-precision 23-bit VPU generations (`TPU v5p`, `TPU v6e` Trillium, `TPU7x` Ironwood)
-    enforce `MAX_CLOUD_SUITE_ABS_DIFF` (`<= 1.0e-4`). Prior `TPU v4` (`0x005e`) and inference
-    `TPU v5 lite` (`v5e`, `0x0063`) silicon VPUs evaluate `exp2`/`log2` via hardware polynomial
-    LUTs (e.g. `4.5 + 9.0**2.0 = 85.499771` vs. IEEE-754 `85.5`), enforcing
-    `MAX_V4_V5E_VPU_LUT_ABS_DIFF` (`<= 3.0e-4`).
+    Full-precision 23-bit VPU generations (`TPU v6e` Trillium, `TPU7x` Ironwood) and
+    silicon-calibrated `EUP` polynomial ROM profiles (`TPU v4` `0x005e`, `TPU v5 lite` `0x0063`,
+    and `TPU v5p` `0x0062`) uniformly enforce `MAX_CLOUD_SUITE_ABS_DIFF` (`<= 5.0e-5`).
 
     Args:
         hardware_or_gen: Hardware summary string or matrix SKU directory token.

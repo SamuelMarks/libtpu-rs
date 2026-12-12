@@ -573,11 +573,11 @@ unsafe fn handle_buffer_copy_to_device(
             b.inner
                 .copy_to_device(d.inner.description.spec.device_id, dst_mem_id)
                 .map_or(ptr::null_mut(), |copied| {
-                    Box::into_raw(Box::new(PJRT_Buffer::new(
+                    crate::pjrt_helpers::alloc_pooled_pjrt_buffer(PJRT_Buffer::new(
                         copied,
                         args.dst_device,
                         dst_mem_ptr,
-                    )))
+                    ))
                 })
         }
         _ => ptr::null_mut(),
@@ -705,6 +705,7 @@ unsafe fn handle_buffer_unsafe_pointer(
     let buf = unsafe { args.buffer.as_ref() }.ok_or(LibTpuError::NullPointer {
         parameter: "buffer",
     })?;
+    buf.inner.flush_dirty_hbm_if_needed()?;
     args.buffer_pointer = usize::try_from(buf.inner.address.0).unwrap_or(0);
     Ok(())
 }
@@ -825,6 +826,7 @@ unsafe fn handle_buffer_opaque_ptr(
     let buf = unsafe { args.buffer.as_ref() }.ok_or(LibTpuError::NullPointer {
         parameter: "buffer",
     })?;
+    buf.inner.flush_dirty_hbm_if_needed()?;
     args.device_memory_ptr =
         usize::try_from(buf.inner.address.0).unwrap_or(0) as *mut std::ffi::c_void;
     Ok(())
@@ -880,11 +882,11 @@ unsafe fn handle_buffer_copy_to_memory(
                 .copied()
                 .unwrap_or(b.inner.device_id);
             let copied = b.inner.copy_to_device(dst_dev_id, m.inner.id)?;
-            Box::into_raw(Box::new(PJRT_Buffer::new(
+            crate::pjrt_helpers::alloc_pooled_pjrt_buffer(PJRT_Buffer::new(
                 copied,
                 dst_dev_ptr,
                 args.dst_memory,
-            )))
+            ))
         }
         _ => ptr::null_mut(),
     };
@@ -963,9 +965,9 @@ unsafe fn handle_buffer_copy_raw_to_host(
             }
         }
     }
-    args.event = Box::into_raw(Box::new(crate::pjrt_types::PJRT_Event {
+    args.event = crate::pjrt_helpers::alloc_pooled_pjrt_event(crate::pjrt_types::PJRT_Event {
         inner: libtpu_core::pjrt::PjrtCoreEvent::ready_ok(),
-    }));
+    });
     Ok(())
 }
 
@@ -1049,9 +1051,9 @@ unsafe fn handle_buffer_copy_raw_to_host_future(
         args.future_ready_callback =
             pjrt_copy_raw_to_host_future_ready_cb as *const std::ffi::c_void;
     }
-    args.event = Box::into_raw(Box::new(crate::pjrt_types::PJRT_Event {
+    args.event = crate::pjrt_helpers::alloc_pooled_pjrt_event(crate::pjrt_types::PJRT_Event {
         inner: libtpu_core::pjrt::PjrtCoreEvent::ready_ok(),
-    }));
+    });
     Ok(())
 }
 

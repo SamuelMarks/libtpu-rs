@@ -4,7 +4,7 @@
 //! ([`MappedBarAperture`]), and device memory usage statistics ([`DeviceMemoryStats`]).
 
 use crate::error::{LibTpuError, LibTpuResult};
-use crate::types::{ByteSize, DeviceAddress, MmioOffset};
+use crate::types::{ByteSize, DeviceAddress, DeviceId, MmioOffset};
 use std::collections::BTreeMap;
 
 /// Type alias matching the architectural MMIO aperture name (`MmioAperture`).
@@ -334,4 +334,102 @@ pub struct DeviceMemoryStats {
     pub pool_bytes: i64,
     /// Peak bytes held by the sub-allocator pool.
     pub peak_pool_bytes: i64,
+}
+
+/// Minimum rounded byte size (`4_096` B) for [`EphemeralSmallHbmPool`] size-class bucket `0`.
+const EPHEMERAL_SMALL_HBM_MIN_BYTES: usize = 4_096;
+
+/// Maximum tensor byte size (`65_536` B / `64 KiB`) eligible for [`EphemeralSmallHbmPool`] reuse.
+pub const EPHEMERAL_SMALL_HBM_MAX_BYTES: usize = 65_536;
+
+/// Number of power-of-two size-class buckets (`4 KiB`, `8 KiB`, `16 KiB`, `32 KiB`, `64 KiB`).
+const EPHEMERAL_SMALL_HBM_BUCKETS: usize = 5;
+
+/// Maximum retained recycled `(DeviceId, DeviceAddress)` slots per size-class bucket.
+const MAX_RETAINED_EPHEMERAL_SMALL_HBM_PER_BUCKET: usize = 16;
+
+/// Computes the `(bucket_index, aligned_byte_size)` size class for `size` when `size <= 64 KiB`.
+///
+/// # Arguments
+///
+/// * `size` - Requested on-device HBM allocation size.
+#[must_use]
+pub const fn ephemeral_small_hbm_bucket(size: ByteSize) -> Option<(u8, ByteSize)> {
+    if size.0 > EPHEMERAL_SMALL_HBM_MAX_BYTES {
+        return None;
+    }
+    let rounded = if size.0 <= EPHEMERAL_SMALL_HBM_MIN_BYTES {
+        EPHEMERAL_SMALL_HBM_MIN_BYTES
+    } else {
+        size.0.next_power_of_two()
+    };
+    #[allow(clippy::cast_possible_truncation)]
+    let idx = rounded.trailing_zeros().saturating_sub(12) as u8;
+    Some((idx, ByteSize(rounded)))
+}
+
+/// Inline free-list vector of recycled `(DeviceId, DeviceAddress)` slots for one size-class bucket.
+type EphemeralSmallHbmBucketVec =
+    smallvec::SmallVec<[(DeviceId, DeviceAddress); MAX_RETAINED_EPHEMERAL_SMALL_HBM_PER_BUCKET]>;
+
+/// Per-HAL recycled HBM address pool for transient `<= 64 KiB` buffers.
+///
+/// Accelerates `CopyToDevice` SPMD parameter replication and multi-device `<= 64 KiB` output
+/// handles without buddy-allocator or page-table lock churn on warm steps.
+#[derive(Debug, Default)]
+pub struct EphemeralSmallHbmPool {
+    /// Power-of-two size-class free lists (`4 KiB..=64 KiB`).
+    buckets: [parking_lot::Mutex<EphemeralSmallHbmBucketVec>; EPHEMERAL_SMALL_HBM_BUCKETS],
+}
+
+impl EphemeralSmallHbmPool {
+    /// Creates an empty [`EphemeralSmallHbmPool`].
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Pops a pre-allocated [`DeviceAddress`] on `device_id` from `bucket`, if available.
+    ///
+    /// # Arguments
+    ///
+    /// * `bucket` - Power-of-two bucket index (`0..5`).
+    /// * `device_id` - Target logical TPU [`DeviceId`].
+    #[must_use]
+    pub fn try_checkout(&self, bucket: u8, device_id: DeviceId) -> Option<DeviceAddress> {
+        let mut free_list = self.buckets.get(usize::from(bucket))?.lock();
+        let pos = free_list.iter().rposition(|&(dev, _)| dev == device_id)?;
+        Some(free_list.swap_remove(pos).1)
+    }
+
+    /// Returns `(device_id, address)` to `bucket` when capacity permits (`true` if retained).
+    ///
+    /// # Arguments
+    ///
+    /// * `bucket` - Power-of-two bucket index (`0..5`).
+    /// * `device_id` - Owning logical TPU [`DeviceId`].
+    /// * `address` - Pre-allocated HBM [`DeviceAddress`] to recycle.
+    #[must_use]
+    pub fn try_recycle(&self, bucket: u8, device_id: DeviceId, address: DeviceAddress) -> bool {
+        let Some(mtx) = self.buckets.get(usize::from(bucket)) else {
+            return false;
+        };
+        let mut free_list = mtx.lock();
+        if free_list.len() < MAX_RETAINED_EPHEMERAL_SMALL_HBM_PER_BUCKET {
+            free_list.push((device_id, address));
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Drains all retained `(DeviceId, DeviceAddress)` slots across every bucket for teardown.
+    #[must_use]
+    pub fn drain_all(&self) -> Vec<(DeviceId, DeviceAddress)> {
+        let mut out = Vec::new();
+        for mtx in &self.buckets {
+            out.extend(mtx.lock().drain(..));
+        }
+        out
+    }
 }

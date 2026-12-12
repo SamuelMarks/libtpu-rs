@@ -944,25 +944,25 @@ def test_provenance_dual_geomean_and_tightened_budget_branches(tmp_path: Path) -
     ]
     ub.verify_all_benchmark_budgets(suite_100)
 
-    assert ub._max_suite_abs_diff_for_hardware("v6e-4 (0x1ae0:0x006f)") == 1.0e-4
-    assert ub._max_suite_abs_diff_for_hardware("v5p-8 (0x1ae0:0x0062)") == 1.0e-4
-    assert ub._max_suite_abs_diff_for_hardware("v5litepod-4 (TPU v5 lite)") == 3.0e-4
-    assert ub._max_suite_abs_diff_for_hardware("v4-8 (TPU v4)") == 3.0e-4
+    assert ub._max_suite_abs_diff_for_hardware("v6e-4 (0x1ae0:0x006f)") == 5.0e-5
+    assert ub._max_suite_abs_diff_for_hardware("v5p-8 (0x1ae0:0x0062)") == 5.0e-5
+    assert ub._max_suite_abs_diff_for_hardware("v5litepod-4 (TPU v5 lite)") == 5.0e-5
+    assert ub._max_suite_abs_diff_for_hardware("v4-8 (TPU v4)") == 5.0e-5
 
     suite_v5e_vpu_ok = json.loads(json.dumps(suite_100))
-    suite_v5e_vpu_ok["cloud_tpu_differential"]["comparisons"][0]["max_abs_diff"] = 2.73e-4
+    suite_v5e_vpu_ok["cloud_tpu_differential"]["comparisons"][0]["max_abs_diff"] = 4.5e-5
     ub.verify_all_benchmark_budgets(suite_v5e_vpu_ok)
 
     suite_v6e_bad_diff = json.loads(json.dumps(suite_100))
     suite_v6e_bad_diff["cloud_tpu_differential"]["hardware"] = (
         "Google Cloud TPU (4x TPU v6 lite, PCIe 0x1ae0:0x006f)"
     )
-    suite_v6e_bad_diff["cloud_tpu_differential"]["comparisons"][0]["max_abs_diff"] = 2.5e-4
+    suite_v6e_bad_diff["cloud_tpu_differential"]["comparisons"][0]["max_abs_diff"] = 6.0e-5
     with pytest.raises(ub.BenchmarkUpdateError, match=r"suite worst Max \|Δ\|"):
         ub.verify_all_benchmark_budgets(suite_v6e_bad_diff)
 
     suite_bad_diff = json.loads(json.dumps(suite_100))
-    suite_bad_diff["cloud_tpu_differential"]["comparisons"][0]["max_abs_diff"] = 3.5e-4
+    suite_bad_diff["cloud_tpu_differential"]["comparisons"][0]["max_abs_diff"] = 7.5e-5
     with pytest.raises(ub.BenchmarkUpdateError, match=r"suite worst Max \|Δ\|"):
         ub.verify_all_benchmark_budgets(suite_bad_diff)
 

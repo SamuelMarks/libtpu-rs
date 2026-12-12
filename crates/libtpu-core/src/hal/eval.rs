@@ -1739,6 +1739,10 @@ impl SimulatedTpuHal {
     #[inline]
     #[allow(clippy::cast_possible_truncation)]
     pub fn eval_expm1_taylor_pade_f32(x: f32) -> f32 {
+        let prof = super::vpu_eup_rom::active_vpu_transcendental_profile();
+        if prof != super::vpu_eup_rom::VpuTranscendentalProfile::Ieee754Full {
+            return super::vpu_eup_rom::eval_expm1_with_profile_f32(prof, x);
+        }
         if x.is_nan() || x == 0.0 {
             return x;
         }
@@ -1796,6 +1800,10 @@ impl SimulatedTpuHal {
     #[inline]
     #[allow(clippy::cast_possible_truncation)]
     pub fn eval_log1p_taylor_pade_f32(x: f32) -> f32 {
+        let prof = super::vpu_eup_rom::active_vpu_transcendental_profile();
+        if prof != super::vpu_eup_rom::VpuTranscendentalProfile::Ieee754Full {
+            return super::vpu_eup_rom::eval_log1p_with_profile_f32(prof, x);
+        }
         if x.is_nan() || x == 0.0 {
             return x;
         }
@@ -1831,6 +1839,10 @@ impl SimulatedTpuHal {
     #[inline]
     #[allow(clippy::cast_possible_truncation)]
     pub fn eval_log_ieee_f32(x: f32) -> f32 {
+        let prof = super::vpu_eup_rom::active_vpu_transcendental_profile();
+        if prof != super::vpu_eup_rom::VpuTranscendentalProfile::Ieee754Full {
+            return super::vpu_eup_rom::eval_log_with_profile_f32(prof, x);
+        }
         if x.is_nan() || x < 0.0 {
             return f32::NAN;
         }
@@ -1861,6 +1873,14 @@ impl SimulatedTpuHal {
         }
         if x.is_nan() || y.is_nan() {
             return f32::NAN;
+        }
+        let prof = super::vpu_eup_rom::active_vpu_transcendental_profile();
+        if prof != super::vpu_eup_rom::VpuTranscendentalProfile::Ieee754Full
+            && x > 0.0_f32
+            && x.is_finite()
+            && y.is_finite()
+        {
+            return super::vpu_eup_rom::eval_positive_pow_with_profile_f32(prof, x, y);
         }
         if y == 1.0_f32 {
             return x;
@@ -1936,6 +1956,14 @@ impl SimulatedTpuHal {
         if !max_val.is_finite() {
             return max_val;
         }
+        let prof = super::vpu_eup_rom::active_vpu_transcendental_profile();
+        if prof != super::vpu_eup_rom::VpuTranscendentalProfile::Ieee754Full {
+            let mut sum_exp = 0.0_f32;
+            for &v in values {
+                sum_exp += super::vpu_eup_rom::eval_exp_with_profile_f32(prof, v - max_val);
+            }
+            return max_val + super::vpu_eup_rom::eval_log_with_profile_f32(prof, sum_exp);
+        }
         let max_f64 = f64::from(max_val);
         let mut sum_except_max = 0.0_f64;
         for (idx, &v) in values.iter().enumerate() {
@@ -1978,21 +2006,24 @@ impl SimulatedTpuHal {
                 dst.extend(src.iter().map(|&v| f64::from(v).cosh() as f32));
             }
             TpuOpCode::Asinh => {
+                let prof = super::vpu_eup_rom::active_vpu_transcendental_profile();
                 dst.extend(
                     src.iter()
-                        .map(|&v| Self::eval_asinh_f64(f64::from(v)) as f32),
+                        .map(|&v| super::vpu_eup_rom::eval_asinh_with_profile_f32(prof, v)),
                 );
             }
             TpuOpCode::Acosh => {
+                let prof = super::vpu_eup_rom::active_vpu_transcendental_profile();
                 dst.extend(
                     src.iter()
-                        .map(|&v| Self::eval_acosh_f64(f64::from(v)) as f32),
+                        .map(|&v| super::vpu_eup_rom::eval_acosh_with_profile_f32(prof, v)),
                 );
             }
             _ => {
+                let prof = super::vpu_eup_rom::active_vpu_transcendental_profile();
                 dst.extend(
                     src.iter()
-                        .map(|&v| Self::eval_atanh_f64(f64::from(v)) as f32),
+                        .map(|&v| super::vpu_eup_rom::eval_atanh_with_profile_f32(prof, v)),
                 );
             }
         }
@@ -2358,6 +2389,7 @@ impl SimulatedTpuHal {
             }
         };
 
+        let vpu_prof = super::vpu_eup_rom::active_vpu_transcendental_profile();
         let mut s0 = [0.0_f32; FUSED_DAG_STRIP_ELEMS];
         let mut s1 = [0.0_f32; FUSED_DAG_STRIP_ELEMS];
         let mut s2 = [0.0_f32; FUSED_DAG_STRIP_ELEMS];
@@ -2488,12 +2520,18 @@ impl SimulatedTpuHal {
                                 TpuOpCode::Sqrt => a.max(0.0).sqrt(),
                                 TpuOpCode::Rsqrt => 1.0 / a.max(1e-12).sqrt(),
                                 TpuOpCode::Cbrt => a.cbrt(),
-                                TpuOpCode::ExpF32 => (f64::from(a).exp()) as f32,
+                                TpuOpCode::ExpF32 => {
+                                    super::vpu_eup_rom::eval_exp_with_profile_f32(vpu_prof, a)
+                                }
                                 TpuOpCode::Expm1 => Self::eval_expm1_taylor_pade_f32(a),
                                 TpuOpCode::Log => Self::eval_log_ieee_f32(a),
                                 TpuOpCode::Log1p => Self::eval_log1p_taylor_pade_f32(a),
-                                TpuOpCode::TanhF32 => (f64::from(a).tanh()) as f32,
-                                TpuOpCode::Logistic => (1.0 / (1.0 + (-f64::from(a)).exp())) as f32,
+                                TpuOpCode::TanhF32 => {
+                                    super::vpu_eup_rom::eval_tanh_with_profile_f32(vpu_prof, a)
+                                }
+                                TpuOpCode::Logistic => {
+                                    super::vpu_eup_rom::eval_logistic_with_profile_f32(vpu_prof, a)
+                                }
                                 TpuOpCode::Sine => a.sin(),
                                 TpuOpCode::Cosine => a.cos(),
                                 TpuOpCode::Tan => a.tan(),
@@ -2505,9 +2543,15 @@ impl SimulatedTpuHal {
                                 TpuOpCode::ErfInv => Self::eval_erf_inv_f32(a),
                                 TpuOpCode::Sinh => (f64::from(a).sinh()) as f32,
                                 TpuOpCode::Cosh => (f64::from(a).cosh()) as f32,
-                                TpuOpCode::Asinh => Self::eval_asinh_f64(f64::from(a)) as f32,
-                                TpuOpCode::Acosh => Self::eval_acosh_f64(f64::from(a)) as f32,
-                                TpuOpCode::Atanh => Self::eval_atanh_f64(f64::from(a)) as f32,
+                                TpuOpCode::Asinh => {
+                                    super::vpu_eup_rom::eval_asinh_with_profile_f32(vpu_prof, a)
+                                }
+                                TpuOpCode::Acosh => {
+                                    super::vpu_eup_rom::eval_acosh_with_profile_f32(vpu_prof, a)
+                                }
+                                TpuOpCode::Atanh => {
+                                    super::vpu_eup_rom::eval_atanh_with_profile_f32(vpu_prof, a)
+                                }
                                 _ => a,
                             };
                         }
@@ -3566,6 +3610,12 @@ impl SimulatedTpuHal {
             if !complex_out.is_empty() {
                 return complex_out;
             }
+        }
+        if elem_type == ElementType::F32
+            && let Some(eup_out) =
+                super::vpu_eup_rom::try_eval_active_f32_eup_unary_op(opcode, input_bytes)
+        {
+            return eup_out;
         }
         let vals = elem_type.unpack_to_f64_vec(input_bytes);
         let mapped: Vec<f64> = match opcode {
@@ -6169,8 +6219,8 @@ impl SimulatedTpuHal {
     ///
     /// Returns [`LibTpuError::EmbeddingScatterBoundsError`] if any index in `probe_ids` falls
     /// outside `0 .. attr.table_rows`.
-    #[allow(clippy::too_many_arguments)]
-    fn eval_probed_sparsecore_embedding_update(
+    #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+    pub(super) fn eval_probed_sparsecore_embedding_update(
         attr: &crate::compiler::opcode::SparseCoreEmbeddingUpdateAttr,
         elem_type: ElementType,
         probe_idx_elem_type: ElementType,
@@ -6198,6 +6248,81 @@ impl SimulatedTpuHal {
         }
         let elem_bytes = (elem_type.bit_size() / 8).max(1);
         let row_bytes = width.saturating_mul(elem_bytes);
+        let col_start = attr.probe_col_start.min(width);
+        let col_limit = attr.probe_col_limit.min(width).max(col_start);
+        let col_stride = attr.probe_col_stride.max(1);
+        let out_cols = (col_start..col_limit).step_by(col_stride).count();
+
+        if elem_type == ElementType::F32 && probe_ids.len() <= 32 {
+            let mut row_map: SmallVec<[(usize, usize); 32]> = SmallVec::new();
+            let mut probe_slot_bases: SmallVec<[usize; 32]> = SmallVec::new();
+            let mut row_buf: Vec<f32> = Vec::with_capacity(probe_ids.len().saturating_mul(width));
+            let mut bloom = 0_u64;
+            for &p_idx in &probe_ids {
+                let r = usize::try_from(p_idx).unwrap_or(0);
+                let slot_base = if let Some(&(_, existing_base)) =
+                    row_map.iter().find(|&&(existing_r, _)| existing_r == r)
+                {
+                    existing_base
+                } else {
+                    let base = row_buf.len();
+                    row_map.push((r, base));
+                    bloom |= 1_u64 << ((r.wrapping_mul(0x9E37_79B1)) >> (usize::BITS - 6));
+                    let off = r.saturating_mul(row_bytes);
+                    if let Some(sl) = table_bytes.get(off..off + row_bytes) {
+                        for ch in sl.chunks_exact(4) {
+                            let mut b4 = [0_u8; 4];
+                            b4.copy_from_slice(ch);
+                            row_buf.push(f32::from_le_bytes(b4));
+                        }
+                    } else {
+                        row_buf.resize(base + width, 0.0_f32);
+                    }
+                    base
+                };
+                probe_slot_bases.push(slot_base);
+            }
+            for (pos, &idx) in ids.iter().enumerate() {
+                let r = usize::try_from(idx).unwrap_or(0);
+                let bit = 1_u64 << ((r.wrapping_mul(0x9E37_79B1)) >> (usize::BITS - 6));
+                if (bloom & bit) == 0 {
+                    continue;
+                }
+                if let Some(&(_, slot_base)) = row_map.iter().find(|&&(er, _)| er == r) {
+                    let u_off = pos.saturating_mul(row_bytes);
+                    let u_sl = step_bytes.get(u_off..u_off + row_bytes).unwrap_or(&[]);
+                    let dst_row = row_buf
+                        .get_mut(slot_base..slot_base + width)
+                        .unwrap_or(&mut []);
+                    for (c, dst_cell) in dst_row.iter_mut().enumerate() {
+                        let uv = u_sl
+                            .get(c * 4..c * 4 + 4)
+                            .and_then(|s| s.first_chunk::<4>())
+                            .map_or(0.0_f32, |&b4| f32::from_le_bytes(b4));
+                        *dst_cell = if attr.scatter_overwrite {
+                            uv
+                        } else {
+                            match reduce_op {
+                                CollectiveReductionOp::Max => dst_cell.max(uv),
+                                CollectiveReductionOp::Min => dst_cell.min(uv),
+                                CollectiveReductionOp::Product => *dst_cell * uv,
+                                CollectiveReductionOp::Sum => *dst_cell + uv,
+                            }
+                        };
+                    }
+                }
+            }
+            let mut out_bytes =
+                Vec::with_capacity(probe_ids.len().saturating_mul(out_cols).saturating_mul(4));
+            for &slot_base in &probe_slot_bases {
+                for c in (col_start..col_limit).step_by(col_stride) {
+                    let fv = row_buf.get(slot_base + c).copied().unwrap_or(0.0_f32);
+                    out_bytes.extend_from_slice(&fv.to_le_bytes());
+                }
+            }
+            return Ok(out_bytes);
+        }
+
         let mut active_rows: BTreeMap<usize, Vec<f64>> = BTreeMap::new();
         for &p_idx in &probe_ids {
             let r = usize::try_from(p_idx).unwrap_or(0);
@@ -6231,10 +6356,6 @@ impl SimulatedTpuHal {
                 }
             }
         }
-        let col_start = attr.probe_col_start.min(width);
-        let col_limit = attr.probe_col_limit.min(width).max(col_start);
-        let col_stride = attr.probe_col_stride.max(1);
-        let out_cols = (col_start..col_limit).step_by(col_stride).count();
         let mut out_f64 = Vec::with_capacity(probe_ids.len().saturating_mul(out_cols));
         for &p_idx in &probe_ids {
             let r = usize::try_from(p_idx).unwrap_or(0);
@@ -6826,29 +6947,59 @@ impl SimulatedTpuHal {
                     && !matches!(in_elem_type, ElementType::S4 | ElementType::U4)
                     && b0.len() >= in_sh.element_count().saturating_mul(elem_bw)
                 {
+                    let in_elems = in_sh.element_count();
+                    let mut monotonic_nonunit = true;
+                    let mut prev_dst: Option<usize> = None;
+                    for src_ax in 0..in_rank {
+                        if in_exts.get(src_ax).copied().unwrap_or(1) > 1 {
+                            let dst_ax = bundle
+                                .attrs
+                                .broadcast_dims
+                                .get(src_ax)
+                                .copied()
+                                .unwrap_or(src_ax);
+                            if prev_dst.is_some_and(|p| dst_ax <= p) {
+                                monotonic_nonunit = false;
+                                break;
+                            }
+                            prev_dst = Some(dst_ax);
+                        }
+                    }
+                    if in_elems == out_count && monotonic_nonunit {
+                        return Self::copy_bytes_into_recycled_hbm_slab(
+                            b0,
+                            out_count.saturating_mul(elem_bw),
+                        );
+                    }
                     let mut out_bytes = super::emulator::take_large_hbm_slab_for_overwrite(
                         out_count.saturating_mul(elem_bw),
                     );
-                    if in_sh.element_count() == 1 && out_count >= 262_144 {
+                    if in_elems == 1 {
                         let pat = b0.get(..elem_bw).unwrap_or(&[]);
-                        let out_addr = out_bytes.as_mut_ptr() as usize;
-                        super::global_gemm_worker_pool().execute_parallel_items(
-                            out_count,
-                            65_536,
-                            |start, cnt| {
-                                let len = cnt.min(out_count.saturating_sub(start));
-                                // SAFETY: Disjoint `[start*elem_bw .. (start+len)*elem_bw)` slices of `out_bytes`.
-                                let dst = unsafe {
-                                    std::slice::from_raw_parts_mut(
-                                        (out_addr as *mut u8).add(start * elem_bw),
-                                        len * elem_bw,
-                                    )
-                                };
-                                for slot in dst.chunks_exact_mut(elem_bw) {
-                                    slot.copy_from_slice(pat);
-                                }
-                            },
-                        );
+                        if out_count >= 262_144 {
+                            let out_addr = out_bytes.as_mut_ptr() as usize;
+                            super::global_gemm_worker_pool().execute_parallel_items(
+                                out_count,
+                                65_536,
+                                |start, cnt| {
+                                    let len = cnt.min(out_count.saturating_sub(start));
+                                    // SAFETY: Disjoint `[start*elem_bw .. (start+len)*elem_bw)` slices of `out_bytes`.
+                                    let dst = unsafe {
+                                        std::slice::from_raw_parts_mut(
+                                            (out_addr as *mut u8).add(start * elem_bw),
+                                            len * elem_bw,
+                                        )
+                                    };
+                                    for slot in dst.chunks_exact_mut(elem_bw) {
+                                        slot.copy_from_slice(pat);
+                                    }
+                                },
+                            );
+                        } else {
+                            for slot in out_bytes.chunks_exact_mut(elem_bw) {
+                                slot.copy_from_slice(pat);
+                            }
+                        }
                         return out_bytes;
                     }
                     let mut coords: SmallVec<[usize; 8]> = smallvec::smallvec![0_usize; out_rank];
@@ -7337,7 +7488,7 @@ impl SimulatedTpuHal {
                 }
                 if in_elem_type == ElementType::S32
                     && out_elem_type == ElementType::Pred
-                    && let Some((n0, n1, n)) = Self::check_parallel_32bit_pair(b0, b1)
+                    && let Some((n0, n1, n)) = Self::check_32bit_pair_with_min(b0, b1, 256)
                 {
                     {
                         let s0 = i32::from_le_bytes(*b0.first_chunk::<4>().unwrap_or(&[0_u8; 4]));
@@ -8233,6 +8384,29 @@ impl SimulatedTpuHal {
         Some(out_bytes)
     }
 
+    /// Validates a pair of 32-bit raw byte buffers (`b0`, `b1`) with at least `min_elems` elements
+    /// and optional 1-element scalar broadcasting.
+    ///
+    /// # Arguments
+    ///
+    /// * `b0` - First 32-bit operand byte slice.
+    /// * `b1` - Second 32-bit operand byte slice.
+    /// * `min_elems` - Minimum output element count required (`>= 1`).
+    fn check_32bit_pair_with_min(
+        b0: &[u8],
+        b1: &[u8],
+        min_elems: usize,
+    ) -> Option<(usize, usize, usize)> {
+        if (b0.len() % 4) != 0 || (b1.len() % 4) != 0 {
+            return None;
+        }
+        let n0 = b0.len() / 4;
+        let n1 = b1.len() / 4;
+        let n = n0.max(n1);
+        (n >= min_elems && n0 > 0 && n1 > 0 && (n0 == n || n0 == 1) && (n1 == n || n1 == 1))
+            .then_some((n0, n1, n))
+    }
+
     /// Validates a pair of 32-bit raw byte buffers (`b0`, `b1`) for parallel `>= 262_144`-element
     /// evaluation with optional 1-element scalar broadcasting.
     ///
@@ -8241,14 +8415,7 @@ impl SimulatedTpuHal {
     /// * `b0` - First 32-bit operand byte slice.
     /// * `b1` - Second 32-bit operand byte slice.
     fn check_parallel_32bit_pair(b0: &[u8], b1: &[u8]) -> Option<(usize, usize, usize)> {
-        if (b0.len() % 4) != 0 || (b1.len() % 4) != 0 {
-            return None;
-        }
-        let n0 = b0.len() / 4;
-        let n1 = b1.len() / 4;
-        let n = n0.max(n1);
-        (n >= 262_144 && n0 > 0 && n1 > 0 && (n0 == n || n0 == 1) && (n1 == n || n1 == 1))
-            .then_some((n0, n1, n))
+        Self::check_32bit_pair_with_min(b0, b1, 262_144)
     }
 
     /// Evaluates a ternary `Select` or `Clamp` instruction on raw byte operands.
@@ -8272,7 +8439,7 @@ impl SimulatedTpuHal {
                 elem_type,
                 ElementType::F32 | ElementType::S32 | ElementType::U32
             )
-            && let Some((nt, nf, n)) = Self::check_parallel_32bit_pair(raw_t, raw_f)
+            && let Some((nt, nf, n)) = Self::check_32bit_pair_with_min(raw_t, raw_f, 256)
             && (raw_c.len() == n || raw_c.len() == 1)
         {
             {
@@ -12716,5 +12883,143 @@ mod tests {
                 mag | 0x8000_0000
             }
         })
+    }
+
+    /// Exercises hardware `VpuTranscendentalProfile` delegations across `expm1`, `log1p`, `log`,
+    /// `pow`, `logsumexp`, and `eval_unary_op`, plus duplicate/oversized/non-`F32` probed
+    /// `SparseCore` embedding updates.
+    #[test]
+    fn test_eval_vpu_eup_profile_and_probed_sparsecore_non_f32_fallback() {
+        use crate::compiler::opcode::SparseCoreEmbeddingUpdateAttr;
+        use crate::hal::vpu_eup_rom::{ScopedVpuTranscendentalProfile, VpuTranscendentalProfile};
+
+        {
+            let _guard =
+                ScopedVpuTranscendentalProfile::enter(VpuTranscendentalProfile::V5pHardwareEup);
+            assert!(SimulatedTpuHal::eval_expm1_taylor_pade_f32(0.5_f32).is_finite());
+            assert!(SimulatedTpuHal::eval_log1p_taylor_pade_f32(0.5_f32).is_finite());
+            assert!(SimulatedTpuHal::eval_log_ieee_f32(2.0_f32).is_finite());
+            assert!(
+                (SimulatedTpuHal::eval_cody_waite_pow_f32(2.0_f32, 3.0_f32) - 8.0_f32).abs()
+                    < 1.0e-2
+            );
+            assert!(
+                (SimulatedTpuHal::eval_cody_waite_pow_f32(-2.0_f32, 3.0_f32) + 8.0_f32).abs()
+                    < 1.0e-2
+            );
+            assert!(SimulatedTpuHal::eval_cody_waite_pow_f32(f32::INFINITY, 3.0_f32).is_infinite());
+            assert!(SimulatedTpuHal::eval_cody_waite_pow_f32(2.0_f32, f32::INFINITY).is_infinite());
+            assert!(
+                SimulatedTpuHal::eval_max_shifted_logsumexp_f32(&[1.0_f32, 2.0_f32]).is_finite()
+            );
+            assert_eq!(
+                SimulatedTpuHal::eval_unary_op(
+                    TpuOpCode::ExpF32,
+                    ElementType::F32,
+                    &1.0_f32.to_le_bytes(),
+                )
+                .len(),
+                4
+            );
+        }
+
+        let base_attr = SparseCoreEmbeddingUpdateAttr {
+            table_rows: 4,
+            feature_width: 2,
+            scatter_overwrite: false,
+            has_probe_gather: true,
+            probe_col_start: 0,
+            probe_col_limit: 2,
+            probe_col_stride: 1,
+        };
+        let tbl_f32 = ElementType::F32.pack_from_f64_slice(&[1.0, 2.0, 3.0, 4.0]);
+        let upd_f32 = ElementType::F32.pack_from_f64_slice(&[0.5, 0.5]);
+        let one_id = 0_i32.to_le_bytes();
+
+        // Duplicate `probe_ids` (`[0, 0]`) in `F32 && len <= 32` fast path
+        let dup_probes: Vec<u8> = [0_i32, 0_i32]
+            .into_iter()
+            .flat_map(i32::to_le_bytes)
+            .collect();
+        assert_eq!(
+            SimulatedTpuHal::eval_sparsecore_embedding_update_checked(
+                &base_attr,
+                ElementType::F32,
+                ElementType::S32,
+                ElementType::S32,
+                &[&tbl_f32, &one_id, &upd_f32, &dup_probes],
+                CollectiveReductionOp::Sum,
+            )
+            .map_or(0, |v| v.len()),
+            16
+        );
+
+        // `ElementType::F32` with `probe_ids.len() == 33` (`> 32` -> `6256:45(F)`)
+        let probes_33: Vec<u8> = (0..33_i32)
+            .map(|i| i % 4)
+            .flat_map(i32::to_le_bytes)
+            .collect();
+        assert_eq!(
+            SimulatedTpuHal::eval_sparsecore_embedding_update_checked(
+                &base_attr,
+                ElementType::F32,
+                ElementType::S32,
+                ElementType::S32,
+                &[&tbl_f32, &one_id, &upd_f32, &probes_33],
+                CollectiveReductionOp::Sum,
+            )
+            .map_or(0, |v| v.len()),
+            33 * 2 * 4
+        );
+
+        // Non-`F32` (`ElementType::F64` -> `6256:12(F)`) with short `table_bytes` & `step_bytes`,
+        // duplicate `probe_ids` (`[0, 0, 2]`), probed & non-probed `ids` (`[0, 1, 2]`),
+        // `scatter_overwrite = true`, and all 4 `CollectiveReductionOp` combiner variants.
+        let tbl_1row_f64 = ElementType::F64.pack_from_f64_slice(&[10.0, 20.0]);
+        let step_1row_f64 = ElementType::F64.pack_from_f64_slice(&[3.0, 4.0]);
+        let ids_3: Vec<u8> = [0_i32, 1_i32, 2_i32]
+            .into_iter()
+            .flat_map(i32::to_le_bytes)
+            .collect();
+        let probes_3: Vec<u8> = [0_i32, 0_i32, 2_i32]
+            .into_iter()
+            .flat_map(i32::to_le_bytes)
+            .collect();
+
+        let overwrite_attr = SparseCoreEmbeddingUpdateAttr {
+            scatter_overwrite: true,
+            ..base_attr
+        };
+        assert_eq!(
+            SimulatedTpuHal::eval_sparsecore_embedding_update_checked(
+                &overwrite_attr,
+                ElementType::F64,
+                ElementType::S32,
+                ElementType::S32,
+                &[&tbl_1row_f64, &ids_3, &step_1row_f64, &probes_3],
+                CollectiveReductionOp::Sum,
+            )
+            .map_or(0, |v| v.len()),
+            3 * 2 * 8
+        );
+        for op in [
+            CollectiveReductionOp::Max,
+            CollectiveReductionOp::Min,
+            CollectiveReductionOp::Product,
+            CollectiveReductionOp::Sum,
+        ] {
+            assert_eq!(
+                SimulatedTpuHal::eval_sparsecore_embedding_update_checked(
+                    &base_attr,
+                    ElementType::F64,
+                    ElementType::S32,
+                    ElementType::S32,
+                    &[&tbl_1row_f64, &ids_3, &step_1row_f64, &probes_3],
+                    op,
+                )
+                .map_or(0, |v| v.len()),
+                3 * 2 * 8
+            );
+        }
     }
 }

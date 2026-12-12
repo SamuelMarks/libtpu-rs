@@ -1119,6 +1119,21 @@ pub struct PendingInPlaceSparseCoreMutation {
     pub reduce_op: CollectiveReductionOp,
 }
 
+/// Demand-driven probed-row optimizer step plan pairing a probed
+/// [`crate::compiler::TpuOpCode::SparseCoreEmbeddingUpdateFused`] bundle (`sc_b_idx`) with its
+/// single-consumer `FusedElementwise` step (`step_b_idx`) and optional single-consumer 2D `Gather`s.
+#[derive(Debug, Clone)]
+struct ProbedSparseStepPlan {
+    /// Bundle index of the consuming `SparseCoreEmbeddingUpdateFused` instruction.
+    sc_b_idx: usize,
+    /// Bundle index of the deferred `FusedElementwise` optimizer step instruction.
+    step_b_idx: usize,
+    /// `(step_operand_position, gather_bundle_index)` pairs for deferred 2D `F32` row `Gather`s.
+    deferred_gathers: Vec<(usize, usize)>,
+    /// Embedding row feature width `D`.
+    width: usize,
+}
+
 impl TpuCoreVmState {
     /// Creates a zero-initialized [`TpuCoreVmState`].
     #[must_use]
@@ -5292,6 +5307,7 @@ impl TpuCoreVmState {
                 && typed_regs[s0].promote_to_f32_in_place(pool)
             {
                 let src = typed_regs[s0].as_f32_slice();
+                let vpu_prof = super::vpu_eup_rom::active_vpu_transcendental_profile();
                 let mut out = pool.take_f32(src.len());
                 match bundle.opcode {
                     TpuOpCode::NegF32 => out.extend(src.iter().map(|&v| -v)),
@@ -5300,11 +5316,10 @@ impl TpuCoreVmState {
                     TpuOpCode::Ceil => out.extend(src.iter().map(|&v| v.ceil())),
                     TpuOpCode::Sqrt => out.extend(src.iter().map(|&v| v.max(0.0).sqrt())),
                     TpuOpCode::Rsqrt => out.extend(src.iter().map(|&v| 1.0 / v.max(1e-12).sqrt())),
-                    TpuOpCode::ExpF32 => out.extend(src.iter().map(|&v| {
-                        #[allow(clippy::cast_possible_truncation)]
-                        let r = f64::from(v).exp() as f32;
-                        r
-                    })),
+                    TpuOpCode::ExpF32 => out.extend(
+                        src.iter()
+                            .map(|&v| super::vpu_eup_rom::eval_exp_with_profile_f32(vpu_prof, v)),
+                    ),
                     TpuOpCode::Expm1 => {
                         out.extend(
                             src.iter()
@@ -5322,16 +5337,15 @@ impl TpuCoreVmState {
                                 .map(SimulatedTpuHal::eval_log1p_taylor_pade_f32),
                         );
                     }
-                    TpuOpCode::TanhF32 => out.extend(src.iter().map(|&v| {
-                        #[allow(clippy::cast_possible_truncation)]
-                        let r = f64::from(v).tanh() as f32;
-                        r
-                    })),
-                    _ => out.extend(src.iter().map(|&v| {
-                        #[allow(clippy::cast_possible_truncation)]
-                        let r = (1.0 / (1.0 + (-f64::from(v)).exp())) as f32;
-                        r
-                    })),
+                    TpuOpCode::TanhF32 => out.extend(
+                        src.iter()
+                            .map(|&v| super::vpu_eup_rom::eval_tanh_with_profile_f32(vpu_prof, v)),
+                    ),
+                    _ => {
+                        out.extend(src.iter().map(|&v| {
+                            super::vpu_eup_rom::eval_logistic_with_profile_f32(vpu_prof, v)
+                        }));
+                    }
                 }
                 self.pc = bundle.pc_offset;
                 self.cycles_executed = self.cycles_executed.saturating_add(1);
@@ -5948,8 +5962,18 @@ impl TpuCoreVmState {
                     op_slices.push(slice);
                 }
                 if bundle.attrs.extra_output_shapes.is_empty() {
-                    let evaluated =
-                        self.step_bundle_with_attrs(bundle, default_elem_type, &op_slices);
+                    let evaluated = if bundle.attrs.sub_computations.is_empty() {
+                        let bundle_et = bundle
+                            .attrs
+                            .output_shape
+                            .as_ref()
+                            .map_or(default_elem_type, |s| s.element_type);
+                        self.pc = bundle.pc_offset;
+                        self.cycles_executed = self.cycles_executed.saturating_add(1);
+                        SimulatedTpuHal::eval_bundle_with_attrs(bundle, bundle_et, &op_slices)
+                    } else {
+                        self.step_bundle_with_attrs(bundle, default_elem_type, &op_slices)
+                    };
                     if bundle.output_slot < typed_regs.len() {
                         Self::store_typed_slot(
                             typed_regs,
@@ -6323,10 +6347,13 @@ impl TpuCoreVmState {
         let mut pending_in_place: Vec<PendingInPlaceSparseCoreMutation> = Vec::new();
         let mut in_place_out_mask = vec![false; output_count];
         let mut last_slot: Option<usize> = None;
-        let (elide_splat_bcast, last_use_b_idx) =
+        let (elide_splat_bcast, last_use_b_idx, deferred_b_mask, probed_step_plans) =
             Self::compute_borrowed_exec_plan(program, input_slices.len(), reg_len);
 
         for (b_idx, bundle) in program.instruction_bundles.iter().enumerate() {
+            if deferred_b_mask.get(b_idx).copied().unwrap_or(false) {
+                continue;
+            }
             let is_zero_copy_passthrough = matches!(
                 bundle.opcode,
                 crate::compiler::TpuOpCode::Reshape
@@ -6335,15 +6362,30 @@ impl TpuCoreVmState {
                     | crate::compiler::TpuOpCode::WaitDma
                     | crate::compiler::TpuOpCode::BitcastConvert
             ) || (bundle.opcode
-                == crate::compiler::TpuOpCode::CustomCall
-                && matches!(
-                    bundle.attrs.custom_call_target.as_str(),
-                    "Sharding"
-                        | "SPMDFullToShardShape"
-                        | "SPMDShardToFullShape"
-                        | "xla.sdy.GlobalToLocalShape"
-                        | "xla.sdy.LocalToGlobalShape"
-                ));
+                == crate::compiler::TpuOpCode::BroadcastInDim
+                && bundle
+                    .attrs
+                    .broadcast_dims
+                    .windows(2)
+                    .all(|w| w.first() < w.get(1))
+                && bundle
+                    .attrs
+                    .input_shapes
+                    .first()
+                    .zip(bundle.attrs.output_shape.as_ref())
+                    .is_some_and(|(i_sh, o_sh)| {
+                        i_sh.element_type == o_sh.element_type
+                            && i_sh.element_count() == o_sh.element_count()
+                    }))
+                || (bundle.opcode == crate::compiler::TpuOpCode::CustomCall
+                    && matches!(
+                        bundle.attrs.custom_call_target.as_str(),
+                        "Sharding"
+                            | "SPMDFullToShardShape"
+                            | "SPMDShardToFullShape"
+                            | "xla.sdy.GlobalToLocalShape"
+                            | "xla.sdy.LocalToGlobalShape"
+                    ));
 
             if is_zero_copy_passthrough
                 && let [src_slot] = bundle.operand_slots.as_slice()
@@ -6381,100 +6423,113 @@ impl TpuCoreVmState {
                 let slice_ref: &[u8] = reg_borrowed.get(op_slot).map_or(&[], |c| c.as_ref());
                 op_refs.push(slice_ref);
             }
-            let out_cow: std::borrow::Cow<'_, [u8]> =
-                if elide_splat_bcast.get(b_idx).copied().unwrap_or(false) {
-                    let src_slot = bundle.operand_slots.first().copied().unwrap_or(0);
-                    std::borrow::Cow::Owned(
-                        reg_borrowed
-                            .get(src_slot)
-                            .map_or_else(Vec::new, |c| c.as_ref().to_vec()),
-                    )
-                } else if bundle.opcode
-                    == crate::compiler::TpuOpCode::SparseCoreEmbeddingUpdateFused
-                    && let Some(ref sc_attr) = bundle.attrs.sparsecore_embedding_update
-                {
-                    let in_et = bundle
-                        .attrs
-                        .input_shapes
-                        .first()
-                        .or(bundle.attrs.output_shape.as_ref())
-                        .map_or(default_et, |s| s.element_type);
-                    let idx_et = bundle
-                        .attrs
-                        .input_shapes
-                        .get(1)
-                        .map_or(ElementType::S32, |s| s.element_type);
-                    let probe_et = bundle
-                        .attrs
-                        .input_shapes
-                        .get(3)
-                        .map_or(idx_et, |s| s.element_type);
+            let out_cow: std::borrow::Cow<'_, [u8]> = if elide_splat_bcast
+                .get(b_idx)
+                .copied()
+                .unwrap_or(false)
+            {
+                let src_slot = bundle.operand_slots.first().copied().unwrap_or(0);
+                std::borrow::Cow::Owned(
+                    reg_borrowed
+                        .get(src_slot)
+                        .map_or_else(Vec::new, |c| c.as_ref().to_vec()),
+                )
+            } else if bundle.opcode == crate::compiler::TpuOpCode::SparseCoreEmbeddingUpdateFused
+                && let Some(ref sc_attr) = bundle.attrs.sparsecore_embedding_update
+            {
+                let in_et = bundle
+                    .attrs
+                    .input_shapes
+                    .first()
+                    .or(bundle.attrs.output_shape.as_ref())
+                    .map_or(default_et, |s| s.element_type);
+                let idx_et = bundle
+                    .attrs
+                    .input_shapes
+                    .get(1)
+                    .map_or(ElementType::S32, |s| s.element_type);
+                let probe_et = bundle
+                    .attrs
+                    .input_shapes
+                    .get(3)
+                    .map_or(idx_et, |s| s.element_type);
 
-                    let table_slot_opt = bundle.operand_slots.first().copied();
-                    let donated_out_opt = table_slot_opt
-                        .and_then(|t_slot| donated_param_to_out.get(t_slot).copied().flatten())
-                        .filter(|&o_idx| {
-                            !sc_attr.has_probe_gather
-                                && o_idx < output_count
-                                && program.output_slots.get(o_idx) == Some(&bundle.output_slot)
-                                && program.output_slots.iter().enumerate().all(|(idx, &s)| {
-                                    idx == o_idx
-                                        || (Some(s) != table_slot_opt && s != bundle.output_slot)
-                                })
-                                && program
-                                    .instruction_bundles
-                                    .get((b_idx + 1)..)
-                                    .unwrap_or(&[])
-                                    .iter()
-                                    .all(|later| {
-                                        later.operand_slots.iter().all(|&s| {
-                                            Some(s) != table_slot_opt && s != bundle.output_slot
-                                        })
+                let table_slot_opt = bundle.operand_slots.first().copied();
+                let donated_out_opt = table_slot_opt
+                    .and_then(|t_slot| donated_param_to_out.get(t_slot).copied().flatten())
+                    .filter(|&o_idx| {
+                        !sc_attr.has_probe_gather
+                            && o_idx < output_count
+                            && program.output_slots.get(o_idx) == Some(&bundle.output_slot)
+                            && program.output_slots.iter().enumerate().all(|(idx, &s)| {
+                                idx == o_idx
+                                    || (Some(s) != table_slot_opt && s != bundle.output_slot)
+                            })
+                            && program
+                                .instruction_bundles
+                                .get((b_idx + 1)..)
+                                .unwrap_or(&[])
+                                .iter()
+                                .all(|later| {
+                                    later.operand_slots.iter().all(|&s| {
+                                        Some(s) != table_slot_opt && s != bundle.output_slot
                                     })
-                        });
+                                })
+                    });
 
-                    if let (Some(t_slot), Some(o_idx)) = (table_slot_opt, donated_out_opt) {
-                        let ids_raw = op_refs.get(1).copied().unwrap_or(&[]);
-                        let step_raw = op_refs.get(2).copied().unwrap_or(&[]);
-                        let validated_ids = SimulatedTpuHal::decode_and_validate_sparsecore_ids(
-                            sc_attr, idx_et, ids_raw,
-                        )?;
-                        pending_in_place.push(PendingInPlaceSparseCoreMutation {
-                            donated_output_index: o_idx,
-                            donated_input_param_index: t_slot,
-                            attr: (**sc_attr).clone(),
-                            elem_type: in_et,
-                            validated_ids,
-                            step_bytes: step_raw.to_vec(),
-                            reduce_op: bundle.attrs.reduce_op_kind,
-                        });
-                        in_place_out_mask
-                            .get_mut(o_idx)
-                            .into_iter()
-                            .for_each(|m| *m = true);
-                        std::borrow::Cow::Borrowed(&[][..])
-                    } else {
-                        std::borrow::Cow::Owned(
-                            SimulatedTpuHal::eval_sparsecore_embedding_update_checked(
-                                sc_attr,
-                                in_et,
-                                idx_et,
-                                probe_et,
-                                &op_refs,
-                                bundle.attrs.reduce_op_kind,
-                            )?,
-                        )
-                    }
+                if let (Some(t_slot), Some(o_idx)) = (table_slot_opt, donated_out_opt) {
+                    let ids_raw = op_refs.get(1).copied().unwrap_or(&[]);
+                    let step_raw = op_refs.get(2).copied().unwrap_or(&[]);
+                    let validated_ids = SimulatedTpuHal::decode_and_validate_sparsecore_ids(
+                        sc_attr, idx_et, ids_raw,
+                    )?;
+                    pending_in_place.push(PendingInPlaceSparseCoreMutation {
+                        donated_output_index: o_idx,
+                        donated_input_param_index: t_slot,
+                        attr: (**sc_attr).clone(),
+                        elem_type: in_et,
+                        validated_ids,
+                        step_bytes: step_raw.to_vec(),
+                        reduce_op: bundle.attrs.reduce_op_kind,
+                    });
+                    in_place_out_mask
+                        .get_mut(o_idx)
+                        .into_iter()
+                        .for_each(|m| *m = true);
+                    std::borrow::Cow::Borrowed(&[][..])
+                } else if let Some(plan) = probed_step_plans.iter().find(|p| p.sc_b_idx == b_idx) {
+                    std::borrow::Cow::Owned(Self::eval_probed_sparse_step_plan(
+                        program,
+                        plan,
+                        sc_attr,
+                        idx_et,
+                        probe_et,
+                        &op_refs,
+                        &reg_borrowed,
+                        bundle.attrs.reduce_op_kind,
+                    )?)
                 } else {
-                    let bundle_et = bundle
-                        .attrs
-                        .output_shape
-                        .as_ref()
-                        .map_or(default_et, |s| s.element_type);
-                    std::borrow::Cow::Owned(SimulatedTpuHal::eval_bundle_with_attrs(
-                        bundle, bundle_et, &op_refs,
-                    ))
-                };
+                    std::borrow::Cow::Owned(
+                        SimulatedTpuHal::eval_sparsecore_embedding_update_checked(
+                            sc_attr,
+                            in_et,
+                            idx_et,
+                            probe_et,
+                            &op_refs,
+                            bundle.attrs.reduce_op_kind,
+                        )?,
+                    )
+                }
+            } else {
+                let bundle_et = bundle
+                    .attrs
+                    .output_shape
+                    .as_ref()
+                    .map_or(default_et, |s| s.element_type);
+                std::borrow::Cow::Owned(SimulatedTpuHal::eval_bundle_with_attrs(
+                    bundle, bundle_et, &op_refs,
+                ))
+            };
             drop(op_refs);
             self.pc = bundle.pc_offset;
             self.cycles_executed = self.cycles_executed.saturating_add(1);
@@ -6533,29 +6588,186 @@ impl TpuCoreVmState {
         Ok((outs, pending_in_place))
     }
 
-    /// Computes `(elide_splat_bcast, last_use_bundle_idx)` for [`Self::execute_compiled_program_borrowed_slices_with_donations`]:
-    /// 1. `elide_splat_bcast[b_idx]`: `true` when bundle `b_idx` is a `>= 262_144`-element scalar
+    /// Evaluates a demand-driven [`ProbedSparseStepPlan`], validating all `n_rows` scatter IDs
+    /// upfront while executing the deferred `Gather` + `FusedElementwise` optimizer step strictly
+    /// on scatter positions matching `probe_ids`.
+    ///
+    /// # Arguments
+    ///
+    /// * `program` - Enclosing [`CompiledProgram`].
+    /// * `plan` - Matched [`ProbedSparseStepPlan`] descriptor.
+    /// * `sc_attr` - Fused [`crate::compiler::opcode::SparseCoreEmbeddingUpdateAttr`].
+    /// * `idx_et` - Scatter index [`ElementType`].
+    /// * `probe_et` - Probe index [`ElementType`].
+    /// * `sc_op_refs` - Borrowed `[table, ids, step_placeholder, probe_ids]` slices.
+    /// * `reg_borrowed` - Live borrowed register table.
+    /// * `reduce_op` - Scatter combiner reduction op.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LibTpuError::EmbeddingScatterBoundsError`] if any scatter or probe index falls
+    /// outside `0 .. sc_attr.table_rows`.
+    #[allow(
+        clippy::indexing_slicing,
+        clippy::too_many_arguments,
+        clippy::too_many_lines
+    )]
+    fn eval_probed_sparse_step_plan(
+        program: &CompiledProgram,
+        plan: &ProbedSparseStepPlan,
+        sc_attr: &crate::compiler::opcode::SparseCoreEmbeddingUpdateAttr,
+        idx_et: ElementType,
+        probe_et: ElementType,
+        sc_op_refs: &[&[u8]],
+        reg_borrowed: &[std::borrow::Cow<'_, [u8]>],
+        reduce_op: CollectiveReductionOp,
+    ) -> LibTpuResult<Vec<u8>> {
+        let table_raw = sc_op_refs.first().copied().unwrap_or(&[]);
+        let ids_raw = sc_op_refs.get(1).copied().unwrap_or(&[]);
+        let probe_raw = sc_op_refs.get(3).copied().unwrap_or(&[]);
+        let validated_ids =
+            SimulatedTpuHal::decode_and_validate_sparsecore_ids(sc_attr, idx_et, ids_raw)?;
+        let probe_ids = SimulatedTpuHal::decode_signed_index_vec(probe_et, probe_raw);
+        let mut bloom = 0_u64;
+        for &p in &probe_ids {
+            let h = u64::from_ne_bytes(p.to_ne_bytes()).wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 58;
+            bloom |= 1_u64 << h;
+        }
+        let mut matching_pos: Vec<usize> =
+            Vec::with_capacity(probe_ids.len().min(validated_ids.len()));
+        let mut sub_ids: Vec<i64> = Vec::with_capacity(probe_ids.len().min(validated_ids.len()));
+        for (pos, &id_v) in validated_ids.iter().enumerate() {
+            let h =
+                u64::from_ne_bytes(id_v.to_ne_bytes()).wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 58;
+            if (bloom & (1_u64 << h)) != 0 && probe_ids.contains(&id_v) {
+                matching_pos.push(pos);
+                sub_ids.push(id_v);
+            }
+        }
+        let k_rows = matching_pos.len();
+        let row_bytes = plan.width.saturating_mul(4);
+        let sub_step_bytes = if k_rows == 0 {
+            Vec::new()
+        } else {
+            let step_b = &program.instruction_bundles[plan.step_b_idx];
+            let sub_elems = k_rows.saturating_mul(plan.width);
+            let mut mini_step = step_b.clone();
+            if let Some(ref mut out_sh) = mini_step.attrs.output_shape {
+                out_sh.dims = vec![
+                    i64::try_from(k_rows).unwrap_or(1),
+                    i64::try_from(plan.width).unwrap_or(1),
+                ];
+                out_sh.dynamic_dims = vec![false, false];
+            }
+            if let Some(ref mut dag) = mini_step.attrs.fused_dag {
+                let full_elems = dag.output_elems;
+                dag.output_elems = sub_elems;
+                for st in &mut dag.external_strides {
+                    if st.repeat_inner == 1 && st.mod_len == full_elems {
+                        st.mod_len = sub_elems;
+                    }
+                }
+            }
+            let mut mini_owned_ops: Vec<Vec<u8>> = Vec::with_capacity(step_b.operand_slots.len());
+            for (ext_i, &op_slot) in step_b.operand_slots.iter().enumerate() {
+                if let Some(&(_, g_b_idx)) =
+                    plan.deferred_gathers.iter().find(|&&(ei, _)| ei == ext_i)
+                {
+                    let g_b = &program.instruction_bundles[g_b_idx];
+                    let g_tbl = reg_borrowed[g_b.operand_slots[0]].as_ref();
+                    let g_idx_raw = reg_borrowed[g_b.operand_slots[1]].as_ref();
+                    let g_rows = usize::try_from(g_b.attrs.input_shapes[0].dims[0])
+                        .unwrap_or(1)
+                        .max(1);
+                    let max_r = g_rows.saturating_sub(1);
+                    let mut sub_g_out = vec![0_u8; k_rows.saturating_mul(row_bytes)];
+                    for (d_sl, &src_pos) in sub_g_out.chunks_exact_mut(row_bytes).zip(&matching_pos)
+                    {
+                        let raw_r = g_idx_raw
+                            .get(src_pos * 4..src_pos * 4 + 4)
+                            .and_then(|s| s.first_chunk::<4>())
+                            .map_or(0_i32, |&b4| i32::from_le_bytes(b4));
+                        let clamped_r = usize::try_from(raw_r.max(0)).unwrap_or(max_r).min(max_r);
+                        let s_off = clamped_r.saturating_mul(row_bytes);
+                        if let Some(s_sl) = g_tbl.get(s_off..s_off + row_bytes) {
+                            d_sl.copy_from_slice(s_sl);
+                        }
+                    }
+                    mini_owned_ops.push(sub_g_out);
+                } else {
+                    let full_raw = reg_borrowed[op_slot].as_ref();
+                    let is_scalar = step_b
+                        .attrs
+                        .fused_dag
+                        .as_ref()
+                        .and_then(|d| d.external_strides.get(ext_i))
+                        .is_some_and(|st| st.mod_len == 1);
+                    if is_scalar {
+                        mini_owned_ops.push(full_raw.to_vec());
+                    } else {
+                        let mut sub_op = vec![0_u8; k_rows.saturating_mul(row_bytes)];
+                        for (d_sl, &src_pos) in
+                            sub_op.chunks_exact_mut(row_bytes).zip(&matching_pos)
+                        {
+                            let s_off = src_pos.saturating_mul(row_bytes);
+                            if let Some(s_sl) = full_raw.get(s_off..s_off + row_bytes) {
+                                d_sl.copy_from_slice(s_sl);
+                            }
+                        }
+                        mini_owned_ops.push(sub_op);
+                    }
+                }
+            }
+            let mini_refs: Vec<&[u8]> = mini_owned_ops.iter().map(Vec::as_slice).collect();
+            SimulatedTpuHal::eval_bundle_with_attrs(&mini_step, ElementType::F32, &mini_refs)
+        };
+        SimulatedTpuHal::eval_probed_sparsecore_embedding_update(
+            sc_attr,
+            ElementType::F32,
+            probe_et,
+            table_raw,
+            &sub_ids,
+            &sub_step_bytes,
+            probe_raw,
+            reduce_op,
+        )
+    }
+
+    /// Computes `(elide_splat_bcast, last_use_bundle_idx, deferred_bundle_mask, probed_step_plans)`
+    /// for [`Self::execute_compiled_program_borrowed_slices_with_donations`]:
+    /// 1. `elide_splat_bcast[b_idx]`: `true` when bundle `b_idx` is a `>= 16`-element scalar
     ///    `BroadcastInDim` (`F32 | S32 | U32 | Pred`) whose consumers all natively broadcast `1`-element
-    ///    operands alongside a full-length (`>= 262_144`) non-elided sibling operand.
+    ///    operands alongside a full-length (`>= 16`) non-elided sibling operand.
     /// 2. `last_use_bundle_idx[slot]`: last bundle index reading temporary register `slot` (`>= num_inputs`),
     ///    enabling immediate intra-program `>= 64 MiB` slab recycling.
+    /// 3. `deferred_bundle_mask` & `probed_step_plans`: demand-driven probed-row evaluation of
+    ///    single-consumer `Gather` + `FusedElementwise` optimizer steps feeding a probed
+    ///    `SparseCoreEmbeddingUpdateFused` (`has_probe_gather == true`).
     ///
     /// # Arguments
     ///
     /// * `program` - Lowered [`CompiledProgram`] being evaluated.
     /// * `num_inputs` - Entry parameter count (`0 .. num_inputs` are never recycled early).
     /// * `reg_len` - Total register table capacity.
-    #[allow(clippy::indexing_slicing)]
+    #[allow(
+        clippy::indexing_slicing,
+        clippy::too_many_lines,
+        clippy::type_complexity
+    )]
     fn compute_borrowed_exec_plan(
         program: &CompiledProgram,
         num_inputs: usize,
         reg_len: usize,
-    ) -> (Vec<bool>, Vec<usize>) {
+    ) -> (Vec<bool>, Vec<usize>, Vec<bool>, Vec<ProbedSparseStepPlan>) {
         use crate::compiler::TpuOpCode;
         let bundles = &program.instruction_bundles;
         let mut last_use = vec![usize::MAX; reg_len];
+        let mut use_counts = vec![0_usize; reg_len];
+        let mut def_bundle = vec![None; reg_len];
         for (b_idx, b) in bundles.iter().enumerate() {
+            def_bundle[b.output_slot] = Some(b_idx);
             for &op_s in &b.operand_slots {
+                use_counts[op_s] += 1;
                 if op_s >= num_inputs {
                     last_use[op_s] = b_idx;
                 }
@@ -6580,7 +6792,7 @@ impl TpuCoreVmState {
                     .first()
                     .is_some_and(|s| s.element_count() == 1)
                 && b.attrs.output_shape.as_ref().is_some_and(|s| {
-                    s.element_count() >= 262_144
+                    s.element_count() >= 16
                         && matches!(
                             s.element_type,
                             ElementType::F32
@@ -6622,7 +6834,7 @@ impl TpuCoreVmState {
                                     .attrs
                                     .input_shapes
                                     .get(pos)
-                                    .is_some_and(|sh| sh.element_count() >= 262_144)
+                                    .is_some_and(|sh| sh.element_count() >= 16)
                         });
                     op_ok && sibling_full
                 });
@@ -6632,7 +6844,116 @@ impl TpuCoreVmState {
                 }
             }
         }
-        (elide_splat, last_use)
+
+        let mut deferred_mask = vec![false; bundles.len()];
+        let mut probed_plans: Vec<ProbedSparseStepPlan> = Vec::new();
+        for (sc_idx, sc_b) in bundles.iter().enumerate() {
+            if sc_b.opcode != TpuOpCode::SparseCoreEmbeddingUpdateFused {
+                continue;
+            }
+            let Some(ref sc_attr) = sc_b.attrs.sparsecore_embedding_update else {
+                continue;
+            };
+            let tbl_is_f32 = sc_b
+                .attrs
+                .input_shapes
+                .first()
+                .is_some_and(|s| s.element_type == ElementType::F32);
+            if !sc_attr.has_probe_gather || !tbl_is_f32 || sc_attr.feature_width == 0 {
+                continue;
+            }
+            let width = sc_attr.feature_width;
+            let Some(&step_slot) = sc_b.operand_slots.get(2) else {
+                continue;
+            };
+            if step_slot < num_inputs
+                || program.output_slots.contains(&step_slot)
+                || use_counts.get(step_slot).copied() != Some(1)
+            {
+                continue;
+            }
+            let Some(step_b_idx) = def_bundle.get(step_slot).copied().flatten() else {
+                continue;
+            };
+            if step_b_idx >= sc_idx {
+                continue;
+            }
+            let step_b = &bundles[step_b_idx];
+            if step_b.opcode != TpuOpCode::FusedElementwise
+                || step_b
+                    .attrs
+                    .output_shape
+                    .as_ref()
+                    .is_none_or(|s| s.element_type != ElementType::F32)
+            {
+                continue;
+            }
+            let Some(ref dag) = step_b.attrs.fused_dag else {
+                continue;
+            };
+            if (dag.output_elems % width) != 0 {
+                continue;
+            }
+            let n_rows = dag.output_elems / width;
+            if n_rows < 32
+                || !dag.external_strides.iter().all(|st| {
+                    st.mod_len == 1 || (st.repeat_inner == 1 && st.mod_len == dag.output_elems)
+                })
+                || !step_b.attrs.input_shapes.iter().all(|s| {
+                    s.element_type == ElementType::F32
+                        && (s.element_count() == 1 || s.element_count() == dag.output_elems)
+                })
+            {
+                continue;
+            }
+            let mut deferred_gathers: Vec<(usize, usize)> = Vec::new();
+            for (ext_i, &op_s) in step_b.operand_slots.iter().enumerate() {
+                if op_s >= num_inputs
+                    && !program.output_slots.contains(&op_s)
+                    && use_counts.get(op_s).copied() == Some(1)
+                    && let Some(g_idx) = def_bundle.get(op_s).copied().flatten()
+                    && g_idx < step_b_idx
+                {
+                    let g_b = &bundles[g_idx];
+                    let is_2d_f32_row_gather = g_b.opcode == TpuOpCode::Gather
+                        && g_b.operand_slots.len() == 2
+                        && g_b.attrs.gather_operand_batching_dims.is_empty()
+                        && matches!(g_b.attrs.collapsed_slice_dims.as_slice(), [] | [0])
+                        && matches!(g_b.attrs.gather_start_index_map.as_slice(), [] | [0])
+                        && g_b.attrs.gather_slice_sizes.first().copied().unwrap_or(1) == 1
+                        && g_b
+                            .attrs
+                            .gather_slice_sizes
+                            .get(1)
+                            .copied()
+                            .unwrap_or(width)
+                            == width
+                        && g_b.attrs.input_shapes.first().is_some_and(|s| {
+                            s.element_type == ElementType::F32
+                                && s.dims.len() == 2
+                                && usize::try_from(s.dims.get(1).copied().unwrap_or(0)).ok()
+                                    == Some(width)
+                        })
+                        && g_b.attrs.input_shapes.get(1).is_some_and(|s| {
+                            s.element_type == ElementType::S32 && s.element_count() == n_rows
+                        });
+                    if is_2d_f32_row_gather {
+                        deferred_gathers.push((ext_i, g_idx));
+                    }
+                }
+            }
+            for &(_, g_idx) in &deferred_gathers {
+                deferred_mask[g_idx] = true;
+            }
+            deferred_mask[step_b_idx] = true;
+            probed_plans.push(ProbedSparseStepPlan {
+                sc_b_idx: sc_idx,
+                step_b_idx,
+                deferred_gathers,
+                width,
+            });
+        }
+        (elide_splat, last_use, deferred_mask, probed_plans)
     }
 
     /// Validates `[0, table_rows)` index bounds for any [`crate::compiler::opcode::TpuOpCode::SparseCoreEmbeddingUpdateFused`]
@@ -12088,6 +12409,536 @@ mod tests {
         assert_eq!(
             w_regs.get(1).map(TypedRegisterSlot::as_i32_slice),
             Some(&[3_i32][..])
+        );
+        Ok(())
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn test_probed_sparse_step_plan_and_bcast_passthrough_branches() -> LibTpuResult<()> {
+        use crate::compiler::opcode::SparseCoreEmbeddingUpdateAttr;
+
+        let mut vm = TpuCoreVmState::new();
+
+        // 1. Size-preserving ascending `BroadcastInDim` zero-copy passthrough + rejection branches
+        let sh_2x2 = make_shape(ElementType::F32, &[2, 2]);
+        let sh_1x2x2 = make_shape(ElementType::F32, &[1, 2, 2]);
+        let mut b_asc = make_bundle(TpuOpCode::BroadcastInDim, &[0], 1);
+        b_asc.attrs.broadcast_dims = vec![1, 2];
+        b_asc.attrs.input_shapes = vec![sh_2x2];
+        b_asc.attrs.output_shape = Some(sh_1x2x2.clone());
+        let mut b_desc = b_asc.clone();
+        b_desc.attrs.broadcast_dims = vec![2, 1];
+        b_desc.output_slot = 2;
+        let mut b_et_mismatch = b_asc.clone();
+        b_et_mismatch.attrs.output_shape = Some(make_shape(ElementType::S32, &[1, 2, 2]));
+        b_et_mismatch.output_slot = 3;
+        let raw_4f = [1.0_f32, 2.0, 3.0, 4.0]
+            .into_iter()
+            .flat_map(f32::to_le_bytes)
+            .collect::<Vec<u8>>();
+        let prog_bcast = make_program(vec![b_asc, b_desc, b_et_mismatch], vec![1], vec![sh_1x2x2]);
+        let outs_bcast = vm.execute_compiled_program_borrowed_slices(&prog_bcast, &[&raw_4f], 1)?;
+        assert_eq!(outs_bcast.first(), Some(&raw_4f));
+
+        // 2. Full `ProbedSparseStepPlan` execution (`k_rows > 0`, `k_rows == 0`, bloom collision, OOB errors)
+        let rows = 64_usize;
+        let width = 4_usize;
+        let n_ids = 32_usize;
+        let tbl_sh = make_shape(ElementType::F32, &[64, 4]);
+        let ids_sh = make_shape(ElementType::S32, &[32, 1]);
+        let step_sh = make_shape(ElementType::F32, &[32, 4]);
+        let probe_sh = make_shape(ElementType::S32, &[2]);
+        let scalar_sh = make_shape(ElementType::F32, &[1]);
+        let out_sh = make_shape(ElementType::F32, &[2, 4]);
+
+        let mut g_b = make_bundle(TpuOpCode::Gather, &[1, 2], 6);
+        g_b.attrs.input_shapes = vec![tbl_sh.clone(), ids_sh.clone()];
+        g_b.attrs.output_shape = Some(step_sh.clone());
+        g_b.attrs.collapsed_slice_dims = vec![0];
+        g_b.attrs.gather_start_index_map = vec![0];
+        g_b.attrs.gather_slice_sizes = vec![1, width];
+
+        let dag = FusedElementwiseDag {
+            kind: FusionKind::LoopElementwise,
+            region_id: FusionRegionId(1),
+            ops: vec![
+                FusedMicroInstruction {
+                    opcode: TpuOpCode::AddF32,
+                    dst_reg: 0,
+                    src0: FusedOperandSource::ExternalInput(0),
+                    src1: FusedOperandSource::ExternalInput(1),
+                    src2: FusedOperandSource::InlineConstF32(0),
+                    cmp_dir: 0,
+                },
+                FusedMicroInstruction {
+                    opcode: TpuOpCode::MulF32,
+                    dst_reg: 0,
+                    src0: FusedOperandSource::LocalReg(0),
+                    src1: FusedOperandSource::ExternalInput(2),
+                    src2: FusedOperandSource::InlineConstF32(0),
+                    cmp_dir: 0,
+                },
+            ],
+            num_local_regs: 1,
+            output_reg: 0,
+            output_elems: n_ids * width,
+            external_strides: vec![
+                FusedExternalInputStride::contiguous(n_ids * width),
+                FusedExternalInputStride::contiguous(n_ids * width),
+                FusedExternalInputStride {
+                    repeat_inner: 1,
+                    mod_len: 1,
+                },
+            ],
+        };
+        let mut step_b = make_bundle(TpuOpCode::FusedElementwise, &[6, 3, 5], 7);
+        step_b.attrs.input_shapes = vec![step_sh.clone(), step_sh.clone(), scalar_sh];
+        step_b.attrs.output_shape = Some(step_sh.clone());
+        step_b.attrs.fused_dag = Some(dag);
+
+        let sc_attr = SparseCoreEmbeddingUpdateAttr {
+            table_rows: rows,
+            feature_width: width,
+            scatter_overwrite: false,
+            has_probe_gather: true,
+            probe_col_start: 0,
+            probe_col_limit: width,
+            probe_col_stride: 1,
+        };
+        let mut sc_b = make_bundle(TpuOpCode::SparseCoreEmbeddingUpdateFused, &[0, 2, 7, 4], 8);
+        sc_b.attrs.input_shapes = vec![tbl_sh, ids_sh, step_sh, probe_sh];
+        sc_b.attrs.output_shape = Some(out_sh.clone());
+        sc_b.attrs.sparsecore_embedding_update = Some(Box::new(sc_attr.clone()));
+
+        let prog_sc = make_program(
+            vec![g_b.clone(), step_b.clone(), sc_b.clone()],
+            vec![8],
+            vec![out_sh],
+        );
+        let tbl_bytes: Vec<u8> = (0_u16..256_u16)
+            .flat_map(|i| f32::from(i).to_le_bytes())
+            .collect();
+        let acc_bytes: Vec<u8> = (0_u16..256_u16)
+            .flat_map(|i| (f32::from(i) * 0.5).to_le_bytes())
+            .collect();
+        let ids_match: Vec<u8> = (0..32_i32).flat_map(i32::to_le_bytes).collect();
+        let grad_bytes: Vec<u8> = (0_u16..128_u16)
+            .flat_map(|i| (f32::from(i) * 0.25).to_le_bytes())
+            .collect();
+        let probe_match: Vec<u8> = [3_i32, 17_i32]
+            .into_iter()
+            .flat_map(i32::to_le_bytes)
+            .collect();
+        let scale_bytes = 2.0_f32.to_le_bytes().to_vec();
+
+        let outs_match = vm.execute_compiled_program_borrowed_slices(
+            &prog_sc,
+            &[
+                &tbl_bytes,
+                &acc_bytes,
+                &ids_match,
+                &grad_bytes,
+                &probe_match,
+                &scale_bytes,
+            ],
+            1,
+        )?;
+        assert_eq!(outs_match.first().map(Vec::len), Some(2 * width * 4));
+
+        // Disjoint `probe_ids` (`k_rows == 0`, including bloom hash collision across `0..63`)
+        let ids_low: Vec<u8> = (0..32_i32).flat_map(i32::to_le_bytes).collect();
+        let probe_disjoint: Vec<u8> = [48_i32, 63_i32]
+            .into_iter()
+            .flat_map(i32::to_le_bytes)
+            .collect();
+        let outs_disjoint = vm.execute_compiled_program_borrowed_slices(
+            &prog_sc,
+            &[
+                &tbl_bytes,
+                &acc_bytes,
+                &ids_low,
+                &grad_bytes,
+                &probe_disjoint,
+                &scale_bytes,
+            ],
+            1,
+        )?;
+        assert_eq!(outs_disjoint.first().map(Vec::len), Some(2 * width * 4));
+
+        // Out-of-bounds scatter ID (`99 >= 64`) must still fail upfront
+        let mut ids_oob = ids_match.clone();
+        ids_oob
+            .get_mut(0..4)
+            .into_iter()
+            .for_each(|s| s.copy_from_slice(&99_i32.to_le_bytes()));
+        assert!(
+            vm.execute_compiled_program_borrowed_slices(
+                &prog_sc,
+                &[
+                    &tbl_bytes,
+                    &acc_bytes,
+                    &ids_oob,
+                    &grad_bytes,
+                    &probe_match,
+                    &scale_bytes
+                ],
+                1,
+            )
+            .is_err()
+        );
+
+        // 3. Exercise `compute_borrowed_exec_plan` rejection guards for `ProbedSparseStepPlan`
+        let mut sc_no_attr = sc_b.clone();
+        sc_no_attr.attrs.sparsecore_embedding_update = None;
+        let mut sc_unprobed = sc_b.clone();
+        sc_unprobed.attrs.sparsecore_embedding_update =
+            Some(Box::new(SparseCoreEmbeddingUpdateAttr {
+                has_probe_gather: false,
+                ..sc_attr
+            }));
+        let mut sc_zero_w = sc_b.clone();
+        sc_zero_w.attrs.sparsecore_embedding_update =
+            Some(Box::new(SparseCoreEmbeddingUpdateAttr {
+                feature_width: 0,
+                ..sc_attr
+            }));
+        let mut sc_param_step = sc_b.clone();
+        sc_param_step.operand_slots = vec![0, 2, 3, 4];
+        let mut sc_short_ops = sc_b.clone();
+        sc_short_ops.operand_slots = vec![0, 2];
+        let mut step_non_fused = step_b.clone();
+        step_non_fused.opcode = TpuOpCode::NegF32;
+        step_non_fused.output_slot = 9;
+        let mut sc_non_fused = sc_b.clone();
+        sc_non_fused.operand_slots = vec![0, 2, 9, 4];
+        let mut step_no_dag = step_b.clone();
+        step_no_dag.attrs.fused_dag = None;
+        step_no_dag.output_slot = 10;
+        let mut sc_no_dag = sc_b.clone();
+        sc_no_dag.operand_slots = vec![0, 2, 10, 4];
+        let mut step_unaligned = step_b.clone();
+        if let Some(ref mut d) = step_unaligned.attrs.fused_dag {
+            d.output_elems = 129;
+        }
+        step_unaligned.output_slot = 11;
+        let mut sc_unaligned = sc_b.clone();
+        sc_unaligned.operand_slots = vec![0, 2, 11, 4];
+        let mut step_small = step_b.clone();
+        if let Some(ref mut d) = step_small.attrs.fused_dag {
+            d.output_elems = 16;
+        }
+        step_small.output_slot = 12;
+        let mut sc_small = sc_b.clone();
+        sc_small.operand_slots = vec![0, 2, 12, 4];
+        let mut g_bad_op = g_b;
+        g_bad_op.attrs.gather_operand_batching_dims = vec![0];
+        let guard_prog = make_program(
+            vec![
+                g_bad_op,
+                step_b,
+                sc_no_attr,
+                sc_unprobed,
+                sc_zero_w,
+                sc_param_step,
+                sc_short_ops,
+                step_non_fused,
+                sc_non_fused,
+                step_no_dag,
+                sc_no_dag,
+                step_unaligned,
+                sc_unaligned,
+                step_small,
+                sc_small,
+                sc_b,
+            ],
+            vec![7, 8],
+            vec![
+                make_shape(ElementType::F32, &[32, 4]),
+                make_shape(ElementType::F32, &[2, 4]),
+            ],
+        );
+        let (_, _, def_m, plans) = TpuCoreVmState::compute_borrowed_exec_plan(&guard_prog, 6, 20);
+        assert!(plans.is_empty());
+        assert!(def_m.iter().all(|&b| !b));
+        Ok(())
+    }
+
+    /// Exercises all remaining guard and fallback arms of `eval_probed_sparse_step_plan` and
+    /// `compute_borrowed_exec_plan`.
+    #[test]
+    #[allow(clippy::too_many_lines, clippy::similar_names)]
+    fn test_probed_sparse_step_plan_and_borrowed_exec_plan_exhaustive_guards() -> LibTpuResult<()> {
+        use crate::compiler::opcode::SparseCoreEmbeddingUpdateAttr;
+
+        let width = 4_usize;
+        let n_ids = 32_usize;
+        let sc_attr = SparseCoreEmbeddingUpdateAttr {
+            table_rows: 64,
+            feature_width: width,
+            scatter_overwrite: false,
+            has_probe_gather: true,
+            probe_col_start: 0,
+            probe_col_limit: width,
+            probe_col_stride: 1,
+        };
+
+        // 1. Direct `eval_probed_sparse_step_plan` with `output_shape = None`, `fused_dag = None` (`6642 F`, `6649 F`)
+        let mut bare_step = make_bundle(TpuOpCode::NegF32, &[0], 1);
+        bare_step.attrs.output_shape = None;
+        bare_step.attrs.fused_dag = None;
+        let bare_prog = make_program(vec![bare_step], vec![1], Vec::new());
+        let bare_plan = ProbedSparseStepPlan {
+            sc_b_idx: 0,
+            step_b_idx: 0,
+            deferred_gathers: Vec::new(),
+            width,
+        };
+        let ids_1 = 0_i32.to_le_bytes();
+        let tbl_short: [u8; 0] = [];
+        let reg_borrowed = vec![std::borrow::Cow::Borrowed(&tbl_short[..])];
+        let direct_out = TpuCoreVmState::eval_probed_sparse_step_plan(
+            &bare_prog,
+            &bare_plan,
+            &sc_attr,
+            ElementType::S32,
+            ElementType::S32,
+            &[&tbl_short, &ids_1, &tbl_short, &ids_1],
+            &reg_borrowed,
+            CollectiveReductionOp::Sum,
+        )?;
+        assert_eq!(direct_out.len(), width * 4);
+
+        // 2. End-to-end execution with `repeat_inner != 1` scalar stride (`6653 F`) and empty `acc`/`grad` slices (`6680 None`, `6703 None`)
+        let mut g_base = make_bundle(TpuOpCode::Gather, &[1, 2], 6);
+        g_base.attrs.input_shapes = vec![
+            make_shape(ElementType::F32, &[64, 4]),
+            make_shape(ElementType::S32, &[32, 1]),
+        ];
+        g_base.attrs.output_shape = Some(make_shape(ElementType::F32, &[32, 4]));
+        g_base.attrs.collapsed_slice_dims = vec![0];
+        g_base.attrs.gather_start_index_map = vec![0];
+        g_base.attrs.gather_slice_sizes = vec![1, width];
+
+        let base_dag = FusedElementwiseDag {
+            kind: FusionKind::LoopElementwise,
+            region_id: FusionRegionId(2),
+            ops: vec![
+                FusedMicroInstruction {
+                    opcode: TpuOpCode::AddF32,
+                    dst_reg: 0,
+                    src0: FusedOperandSource::ExternalInput(0),
+                    src1: FusedOperandSource::ExternalInput(1),
+                    src2: FusedOperandSource::InlineConstF32(0),
+                    cmp_dir: 0,
+                },
+                FusedMicroInstruction {
+                    opcode: TpuOpCode::MulF32,
+                    dst_reg: 0,
+                    src0: FusedOperandSource::LocalReg(0),
+                    src1: FusedOperandSource::ExternalInput(2),
+                    src2: FusedOperandSource::InlineConstF32(0),
+                    cmp_dir: 0,
+                },
+            ],
+            num_local_regs: 1,
+            output_reg: 0,
+            output_elems: n_ids * width,
+            external_strides: vec![
+                FusedExternalInputStride::contiguous(n_ids * width),
+                FusedExternalInputStride::contiguous(n_ids * width),
+                FusedExternalInputStride {
+                    repeat_inner: 2,
+                    mod_len: 1,
+                },
+            ],
+        };
+        let mut step_base = make_bundle(TpuOpCode::FusedElementwise, &[6, 3, 5], 7);
+        step_base.attrs.input_shapes = vec![
+            make_shape(ElementType::F32, &[32, 4]),
+            make_shape(ElementType::F32, &[32, 4]),
+            make_shape(ElementType::F32, &[1]),
+        ];
+        step_base.attrs.output_shape = Some(make_shape(ElementType::F32, &[32, 4]));
+        step_base.attrs.fused_dag = Some(base_dag.clone());
+
+        let mut sc_base = make_bundle(TpuOpCode::SparseCoreEmbeddingUpdateFused, &[0, 2, 7, 4], 8);
+        sc_base.attrs.input_shapes = vec![
+            make_shape(ElementType::F32, &[64, 4]),
+            make_shape(ElementType::S32, &[32, 1]),
+            make_shape(ElementType::F32, &[32, 4]),
+            make_shape(ElementType::S32, &[2]),
+        ];
+        sc_base.attrs.output_shape = Some(make_shape(ElementType::F32, &[2, 4]));
+        sc_base.attrs.sparsecore_embedding_update = Some(Box::new(sc_attr));
+
+        let short_prog = make_program(
+            vec![g_base.clone(), step_base.clone(), sc_base.clone()],
+            vec![8],
+            vec![make_shape(ElementType::F32, &[2, 4])],
+        );
+        let ids_32: Vec<u8> = (0..32_i32).flat_map(i32::to_le_bytes).collect();
+        let probes_2: Vec<u8> = [1_i32, 5_i32]
+            .into_iter()
+            .flat_map(i32::to_le_bytes)
+            .collect();
+        let scale_4b = 1.0_f32.to_le_bytes();
+        let mut vm = TpuCoreVmState::new();
+        let short_outs = vm.execute_compiled_program_borrowed_slices(
+            &short_prog,
+            &[&[], &[], &ids_32, &[], &probes_2, &scale_4b],
+            1,
+        )?;
+        assert_eq!(short_outs.first().map(Vec::len), Some(2 * width * 4));
+
+        // 3. `compute_borrowed_exec_plan` step-level rejections (`6850:45 T`, `6859 T`, `6863 F`, `6866 T`, `6871 T`, `6887 T`, `6888 F`, `6890 T`, `6891 F`)
+        let mut sc_bf16_tbl = sc_base.clone();
+        sc_bf16_tbl.attrs.input_shapes = vec![make_shape(ElementType::Bf16, &[64, 4])];
+
+        let mut step_multi_use = step_base.clone();
+        step_multi_use.output_slot = 10;
+        let mut sc_multi_use = sc_base.clone();
+        sc_multi_use.operand_slots = vec![0, 2, 10, 4];
+        let extra_consumer = make_bundle(TpuOpCode::NegF32, &[10], 11);
+
+        let mut sc_undef_step = sc_base.clone();
+        sc_undef_step.operand_slots = vec![0, 2, 12, 4];
+
+        let mut sc_before_step = sc_base.clone();
+        sc_before_step.operand_slots = vec![0, 2, 13, 4];
+        let mut step_after_sc = step_base.clone();
+        step_after_sc.output_slot = 13;
+
+        let mut step_bf16_out = step_base.clone();
+        step_bf16_out.output_slot = 14;
+        step_bf16_out.attrs.output_shape = Some(make_shape(ElementType::Bf16, &[32, 4]));
+        let mut sc_bf16_out = sc_base.clone();
+        sc_bf16_out.operand_slots = vec![0, 2, 14, 4];
+
+        let mut step_bad_stride = step_base.clone();
+        step_bad_stride.output_slot = 15;
+        step_bad_stride.attrs.fused_dag = Some(FusedElementwiseDag {
+            external_strides: vec![FusedExternalInputStride {
+                repeat_inner: 1,
+                mod_len: 64,
+            }],
+            ..base_dag.clone()
+        });
+        let mut sc_bad_stride = sc_base.clone();
+        sc_bad_stride.operand_slots = vec![0, 2, 15, 4];
+
+        let mut step_bad_rep_stride = step_base.clone();
+        step_bad_rep_stride.output_slot = 17;
+        step_bad_rep_stride.attrs.fused_dag = Some(FusedElementwiseDag {
+            external_strides: vec![FusedExternalInputStride {
+                repeat_inner: 2,
+                mod_len: 64,
+            }],
+            ..base_dag.clone()
+        });
+        let mut sc_bad_rep_stride = sc_base.clone();
+        sc_bad_rep_stride.operand_slots = vec![0, 2, 17, 4];
+
+        let mut step_bad_in_et = step_base;
+        step_bad_in_et.output_slot = 16;
+        step_bad_in_et.attrs.input_shapes = vec![make_shape(ElementType::Bf16, &[32, 4])];
+        let mut sc_bad_in_et = sc_base.clone();
+        sc_bad_in_et.operand_slots = vec![0, 2, 16, 4];
+
+        let rej_prog = make_program(
+            vec![
+                sc_bf16_tbl,
+                step_multi_use,
+                sc_multi_use,
+                extra_consumer,
+                sc_undef_step,
+                sc_before_step,
+                step_after_sc,
+                step_bf16_out,
+                sc_bf16_out,
+                step_bad_stride,
+                sc_bad_stride,
+                step_bad_rep_stride,
+                sc_bad_rep_stride,
+                step_bad_in_et,
+                sc_bad_in_et,
+            ],
+            vec![99],
+            Vec::new(),
+        );
+        let (_, _, _, rej_plans) = TpuCoreVmState::compute_borrowed_exec_plan(&rej_prog, 6, 105);
+        assert!(rej_plans.is_empty());
+
+        // 4. `compute_borrowed_exec_plan` gather-level rejections inside a valid `step_b` (`6900..6931`)
+        let mk_g = |out: usize, mutate: fn(&mut TpuInstructionBundle)| -> TpuInstructionBundle {
+            let mut g = g_base.clone();
+            g.output_slot = out;
+            mutate(&mut g);
+            g
+        };
+        let gather_candidates = vec![
+            mk_g(10, |_| {}),
+            mk_g(11, |_| {}),
+            mk_g(14, |g| g.opcode = TpuOpCode::NegF32),
+            mk_g(15, |g| g.operand_slots = vec![1]),
+            mk_g(16, |g| g.attrs.gather_operand_batching_dims = vec![0]),
+            mk_g(17, |g| g.attrs.gather_slice_sizes = vec![2, 4]),
+            mk_g(18, |g| g.attrs.gather_slice_sizes = vec![1, 8]),
+            mk_g(19, |g| g.attrs.input_shapes.clear()),
+            mk_g(20, |g| {
+                g.attrs.input_shapes = vec![
+                    make_shape(ElementType::Bf16, &[64, 4]),
+                    make_shape(ElementType::S32, &[32, 1]),
+                ];
+            }),
+            mk_g(21, |g| {
+                g.attrs.input_shapes = vec![
+                    make_shape(ElementType::F32, &[64, 8]),
+                    make_shape(ElementType::S32, &[32, 1]),
+                ];
+            }),
+            mk_g(22, |g| {
+                g.attrs.input_shapes = vec![
+                    make_shape(ElementType::F32, &[64, 4]),
+                    make_shape(ElementType::S64, &[32, 1]),
+                ];
+            }),
+            mk_g(23, |g| {
+                g.attrs.input_shapes = vec![
+                    make_shape(ElementType::F32, &[64]),
+                    make_shape(ElementType::S32, &[32, 1]),
+                ];
+            }),
+        ];
+        let op_slots: Vec<usize> = (10..=23).collect();
+        let mut step_all = make_bundle(TpuOpCode::FusedElementwise, &op_slots, 30);
+        step_all.attrs.input_shapes = vec![make_shape(ElementType::F32, &[32, 4]); op_slots.len()];
+        step_all.attrs.output_shape = Some(make_shape(ElementType::F32, &[32, 4]));
+        step_all.attrs.fused_dag = Some(FusedElementwiseDag {
+            external_strides: vec![
+                FusedExternalInputStride::contiguous(n_ids * width);
+                op_slots.len()
+            ],
+            ..base_dag
+        });
+        let g_after_step = mk_g(13, |_| {});
+        let extra_g_use = make_bundle(TpuOpCode::NegF32, &[11], 31);
+        let mut sc_valid = sc_base;
+        sc_valid.operand_slots = vec![0, 2, 30, 4];
+        sc_valid.output_slot = 32;
+
+        let mut g_bundles = gather_candidates;
+        g_bundles.push(step_all);
+        g_bundles.push(g_after_step);
+        g_bundles.push(extra_g_use);
+        g_bundles.push(sc_valid);
+        let g_prog = make_program(g_bundles, vec![10, 31, 32], Vec::new());
+        let (_, _, _, g_plans) = TpuCoreVmState::compute_borrowed_exec_plan(&g_prog, 6, 40);
+        assert_eq!(g_plans.len(), 1);
+        assert!(
+            g_plans
+                .first()
+                .is_some_and(|p| p.deferred_gathers.is_empty())
         );
         Ok(())
     }

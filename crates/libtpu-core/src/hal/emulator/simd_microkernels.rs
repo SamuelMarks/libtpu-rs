@@ -1261,7 +1261,30 @@ pub fn stream_copy_bytes_chunk(src: &[u8], dst: &mut [u8]) {
     stream_copy_bytes_chunk_with_isa(src, dst, SimdIsaLevel::detect_host());
 }
 
+/// Converts unaligned little-endian `F32` raw byte chunks into `BF16` RNE raw bytes.
+///
+/// # Arguments
+///
+/// * `src` - Raw little-endian `F32` byte slice (`4` bytes per element).
+/// * `dst` - Destination `BF16` byte slice (`2` bytes per element).
+fn convert_f32_bytes_to_bf16_unaligned_scalar(src: &[u8], dst: &mut [u8]) {
+    for (quad, dst_pair) in src.chunks_exact(4).zip(dst.chunks_exact_mut(2)) {
+        let &[b0, b1, b2, b3] = quad.first_chunk::<4>().unwrap_or(&[0_u8; 4]);
+        let bits = u32::from_le_bytes([b0, b1, b2, b3]);
+        let bf16_bits = if (bits & 0x7FFF_FFFF) > 0x7F80_0000 {
+            u16::try_from((bits >> 16) | 0x0040).unwrap_or(0x7FC0)
+        } else {
+            let rne_bias = 0x7FFF_u32.wrapping_add((bits >> 16) & 1);
+            u16::try_from(bits.wrapping_add(rne_bias) >> 16).unwrap_or(0)
+        };
+        dst_pair.copy_from_slice(&bf16_bits.to_le_bytes());
+    }
+}
+
 /// Converts raw little-endian `F32` tensor bytes directly into `BF16` RNE bytes.
+///
+/// Uses [`quantize_f32_slice_to_bf16_bytes_with_isa`] (`_mm512_cvtne2ps_pbh`, `AVX2`, or `NEON`)
+/// whenever `f32_bytes` is 4-byte aligned, falling back seamlessly on unaligned byte slices.
 ///
 /// # Arguments
 ///
@@ -1270,6 +1293,7 @@ pub fn stream_copy_bytes_chunk(src: &[u8], dst: &mut [u8]) {
 pub fn convert_f32_bytes_to_bf16_fast(f32_bytes: &[u8]) -> Vec<u8> {
     let elem_count = f32_bytes.len() / 4;
     let out_total = elem_count * 2;
+    let isa = SimdIsaLevel::detect_host();
     if elem_count >= 262_144 {
         let mut out = super::core_engine::take_uninit_large_hbm_slab_capacity(out_total);
         let out_addr = out.as_mut_ptr() as usize;
@@ -1288,16 +1312,10 @@ pub fn convert_f32_bytes_to_bf16_fast(f32_bytes: &[u8]) -> Vec<u8> {
                     let len = (sub_cnt * 2).min(out_total.saturating_sub(byte_out_start));
                     std::slice::from_raw_parts_mut(ptr, len)
                 };
-                for (quad, dst_pair) in sub_in.chunks_exact(4).zip(sub_out.chunks_exact_mut(2)) {
-                    let &[b0, b1, b2, b3] = quad.first_chunk::<4>().unwrap_or(&[0_u8; 4]);
-                    let bits = u32::from_le_bytes([b0, b1, b2, b3]);
-                    let bf16_bits = if (bits & 0x7FFF_FFFF) > 0x7F80_0000 {
-                        u16::try_from((bits >> 16) | 0x0040).unwrap_or(0x7FC0)
-                    } else {
-                        let rne_bias = 0x7FFF_u32.wrapping_add((bits >> 16) & 1);
-                        u16::try_from(bits.wrapping_add(rne_bias) >> 16).unwrap_or(0)
-                    };
-                    dst_pair.copy_from_slice(&bf16_bits.to_le_bytes());
+                if let Ok(aligned_f32) = bytemuck::try_cast_slice::<u8, f32>(sub_in) {
+                    quantize_f32_slice_to_bf16_bytes_with_isa(aligned_f32, sub_out, isa);
+                } else {
+                    convert_f32_bytes_to_bf16_unaligned_scalar(sub_in, sub_out);
                 }
             },
         );
@@ -1307,17 +1325,17 @@ pub fn convert_f32_bytes_to_bf16_fast(f32_bytes: &[u8]) -> Vec<u8> {
         }
         return out;
     }
-    let mut out = super::core_engine::take_large_hbm_slab_for_overwrite(out_total);
-    for (quad, dst_pair) in f32_bytes.chunks_exact(4).zip(out.chunks_exact_mut(2)) {
-        let &[b0, b1, b2, b3] = quad.first_chunk::<4>().unwrap_or(&[0_u8; 4]);
-        let bits = u32::from_le_bytes([b0, b1, b2, b3]);
-        let bf16_bits = if (bits & 0x7FFF_FFFF) > 0x7F80_0000 {
-            u16::try_from((bits >> 16) | 0x0040).unwrap_or(0x7FC0)
+    let mut out = super::core_engine::take_uninit_large_hbm_slab_capacity(out_total);
+    let trimmed_in = f32_bytes.get(..elem_count * 4).unwrap_or(&[]);
+    // SAFETY: `out` has capacity `>= out_total`, and every byte in `[0 .. out_total)` is initialized below.
+    unsafe {
+        let dst = std::slice::from_raw_parts_mut(out.as_mut_ptr(), out_total);
+        if let Ok(aligned_f32) = bytemuck::try_cast_slice::<u8, f32>(trimmed_in) {
+            quantize_f32_slice_to_bf16_bytes_with_isa(aligned_f32, dst, isa);
         } else {
-            let rne_bias = 0x7FFF_u32.wrapping_add((bits >> 16) & 1);
-            u16::try_from(bits.wrapping_add(rne_bias) >> 16).unwrap_or(0)
-        };
-        dst_pair.copy_from_slice(&bf16_bits.to_le_bytes());
+            convert_f32_bytes_to_bf16_unaligned_scalar(trimmed_in, dst);
+        }
+        out.set_len(out_total);
     }
     out
 }
@@ -1486,6 +1504,56 @@ pub fn microkernel_generic_portable(
     }
 }
 
+/// Epilogue accumulation behavior for SIMD GEMM micro-kernels (`MicrokernelAccumMode`).
+///
+/// Keeping `KC = 128` systolic block initialization (`0.0_f32`) and post-block accumulation inside
+/// full-width SIMD registers (`__m512`, `__m256`, `float32x4_t`) preserves bit-exact
+/// `SystolicTile128` reduction order while eliminating intermediate `c_tile` zeroing and
+/// narrow-to-wide store-to-load forwarding stalls.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MicrokernelAccumMode {
+    /// Load initial accumulators from `c_tile` and store updated accumulators back (`C += A * B`).
+    DirectAccum,
+    /// Initialize block accumulators to `+0.0` in registers and overwrite `c_tile` (`C = A * B`).
+    BlockOverwrite,
+    /// Initialize block accumulators to `+0.0` in registers and vector-add onto `c_tile` (`C += (0 + A * B)`).
+    BlockAccum,
+}
+
+#[cfg(target_arch = "x86_64")]
+/// Cached `x86_64` CPUID capability bit for `AVX2` + `FMA`.
+const X86_MICROKERNEL_CAP_AVX2_FMA: u8 = 1 << 0;
+#[cfg(target_arch = "x86_64")]
+/// Cached `x86_64` CPUID capability bit for `AVX-512F`.
+const X86_MICROKERNEL_CAP_AVX512F: u8 = 1 << 1;
+#[cfg(target_arch = "x86_64")]
+/// Cached `x86_64` CPUID capability bit for `AVX-512_BF16` (`vdpbf16ps` + `avx512bw/vl`).
+const X86_MICROKERNEL_CAP_AVX512_BF16: u8 = 1 << 2;
+
+/// Returns a once-probed `x86_64` CPUID bitmask so inner micro-tile loops perform zero per-call feature probes.
+#[cfg(target_arch = "x86_64")]
+#[inline]
+fn cached_x86_microkernel_caps() -> u8 {
+    static CAPS: OnceLock<u8> = OnceLock::new();
+    *CAPS.get_or_init(|| {
+        let mut mask = 0_u8;
+        if std::arch::is_x86_feature_detected!("avx2") && std::arch::is_x86_feature_detected!("fma")
+        {
+            mask |= X86_MICROKERNEL_CAP_AVX2_FMA;
+        }
+        if std::arch::is_x86_feature_detected!("avx512f") {
+            mask |= X86_MICROKERNEL_CAP_AVX512F;
+            if std::arch::is_x86_feature_detected!("avx512bw")
+                && std::arch::is_x86_feature_detected!("avx512vl")
+                && std::arch::is_x86_feature_detected!("avx512bf16")
+            {
+                mask |= X86_MICROKERNEL_CAP_AVX512_BF16;
+            }
+        }
+        mask
+    })
+}
+
 /// `aarch64` `NEON` `8x12` (`24` `float32x4_t` accumulators) hardware FMA micro-kernel.
 ///
 /// # Arguments
@@ -1493,6 +1561,7 @@ pub fn microkernel_generic_portable(
 /// * `pa` - Pointer to packed `8 x kc` left-hand `f32` micro-panel.
 /// * `pb` - Pointer to packed `kc x 12` right-hand `f32` micro-panel.
 /// * `kc` - Inner contraction panel depth.
+/// * `mode` - [`MicrokernelAccumMode`] governing register zero-init vs load/add epilogue.
 /// * `c_tile` - Mutable `8 x 12` (`96`-element) output accumulator tile.
 ///
 /// # Safety
@@ -1501,15 +1570,17 @@ pub fn microkernel_generic_portable(
 /// `kc * 8` readable `f32` elements, and `pb` points to at least `kc * 12` readable `f32` elements.
 #[cfg(target_arch = "aarch64")]
 #[target_feature(enable = "neon")]
-unsafe fn microkernel_aarch64_neon_8x12(
+unsafe fn microkernel_aarch64_neon_8x12_mode(
     pa: *const f32,
     pb: *const f32,
     kc: usize,
+    mode: MicrokernelAccumMode,
     c_tile: &mut [f32; 96],
 ) {
-    use std::arch::aarch64::{vfmaq_laneq_f32, vld1q_f32, vst1q_f32};
+    use std::arch::aarch64::{vaddq_f32, vdupq_n_f32, vfmaq_laneq_f32, vld1q_f32, vst1q_f32};
 
     let c_ptr = c_tile.as_mut_ptr();
+    let init_from_dest = mode == MicrokernelAccumMode::DirectAccum;
     // SAFETY: `c_tile` is a stack-owned `[f32; 96]` array (`8 * 3 * 4` floats) and NEON is enabled.
     let [
         mut r0,
@@ -1521,12 +1592,17 @@ unsafe fn microkernel_aarch64_neon_8x12(
         mut r6,
         mut r7,
     ] = std::array::from_fn(|row| unsafe {
-        let base = c_ptr.add(row * 12);
-        [
-            vld1q_f32(base),
-            vld1q_f32(base.add(4)),
-            vld1q_f32(base.add(8)),
-        ]
+        if init_from_dest {
+            let base = c_ptr.add(row * 12);
+            [
+                vld1q_f32(base),
+                vld1q_f32(base.add(4)),
+                vld1q_f32(base.add(8)),
+            ]
+        } else {
+            let z = vdupq_n_f32(0.0);
+            [z, z, z]
+        }
     });
 
     for ki in 0..kc {
@@ -1591,13 +1667,20 @@ unsafe fn microkernel_aarch64_neon_8x12(
         }
     }
 
+    let add_epilogue = mode == MicrokernelAccumMode::BlockAccum;
     for (row, [v0, v1, v2]) in [r0, r1, r2, r3, r4, r5, r6, r7].into_iter().enumerate() {
         // SAFETY: `row < 8`, so `row * 12 + 8 + 4 <= 96 == c_tile.len()`.
         unsafe {
             let base = c_ptr.add(row * 12);
-            vst1q_f32(base, v0);
-            vst1q_f32(base.add(4), v1);
-            vst1q_f32(base.add(8), v2);
+            if add_epilogue {
+                vst1q_f32(base, vaddq_f32(vld1q_f32(base), v0));
+                vst1q_f32(base.add(4), vaddq_f32(vld1q_f32(base.add(4)), v1));
+                vst1q_f32(base.add(8), vaddq_f32(vld1q_f32(base.add(8)), v2));
+            } else {
+                vst1q_f32(base, v0);
+                vst1q_f32(base.add(4), v1);
+                vst1q_f32(base.add(8), v2);
+            }
         }
     }
 }
@@ -1609,6 +1692,7 @@ unsafe fn microkernel_aarch64_neon_8x12(
 /// * `pa` - Pointer to packed `6 x kc` left-hand `f32` micro-panel.
 /// * `pb` - Pointer to packed `kc x 16` right-hand `f32` micro-panel.
 /// * `kc` - Inner contraction panel depth.
+/// * `mode` - [`MicrokernelAccumMode`] governing register zero-init vs load/add epilogue.
 /// * `c_tile` - Mutable `6 x 16` (`96`-element) output accumulator tile.
 ///
 /// # Safety
@@ -1617,31 +1701,53 @@ unsafe fn microkernel_aarch64_neon_8x12(
 /// readable `f32` elements, and `pb` must point to `>= kc * 16` readable `f32` elements.
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2,fma")]
-unsafe fn microkernel_x86_avx2_fma_6x16(
+unsafe fn microkernel_x86_avx2_fma_6x16_mode(
     pa: *const f32,
     pb: *const f32,
     kc: usize,
+    mode: MicrokernelAccumMode,
     c_tile: &mut [f32; 96],
 ) {
     use std::arch::x86_64::{
-        _mm256_broadcast_ss, _mm256_fmadd_ps, _mm256_loadu_ps, _mm256_storeu_ps,
+        _mm256_add_ps, _mm256_broadcast_ss, _mm256_fmadd_ps, _mm256_loadu_ps, _mm256_setzero_ps,
+        _mm256_storeu_ps,
     };
 
     let c_ptr = c_tile.as_mut_ptr();
     // SAFETY: `c_tile` has `96 = 12 * 8` floats; AVX2 + FMA feature preconditions were verified by caller.
     unsafe {
-        let mut c00 = _mm256_loadu_ps(c_ptr);
-        let mut c01 = _mm256_loadu_ps(c_ptr.add(8));
-        let mut c10 = _mm256_loadu_ps(c_ptr.add(16));
-        let mut c11 = _mm256_loadu_ps(c_ptr.add(24));
-        let mut c20 = _mm256_loadu_ps(c_ptr.add(32));
-        let mut c21 = _mm256_loadu_ps(c_ptr.add(40));
-        let mut c30 = _mm256_loadu_ps(c_ptr.add(48));
-        let mut c31 = _mm256_loadu_ps(c_ptr.add(56));
-        let mut c40 = _mm256_loadu_ps(c_ptr.add(64));
-        let mut c41 = _mm256_loadu_ps(c_ptr.add(72));
-        let mut c50 = _mm256_loadu_ps(c_ptr.add(80));
-        let mut c51 = _mm256_loadu_ps(c_ptr.add(88));
+        let (
+            mut c00,
+            mut c01,
+            mut c10,
+            mut c11,
+            mut c20,
+            mut c21,
+            mut c30,
+            mut c31,
+            mut c40,
+            mut c41,
+            mut c50,
+            mut c51,
+        ) = if mode == MicrokernelAccumMode::DirectAccum {
+            (
+                _mm256_loadu_ps(c_ptr),
+                _mm256_loadu_ps(c_ptr.add(8)),
+                _mm256_loadu_ps(c_ptr.add(16)),
+                _mm256_loadu_ps(c_ptr.add(24)),
+                _mm256_loadu_ps(c_ptr.add(32)),
+                _mm256_loadu_ps(c_ptr.add(40)),
+                _mm256_loadu_ps(c_ptr.add(48)),
+                _mm256_loadu_ps(c_ptr.add(56)),
+                _mm256_loadu_ps(c_ptr.add(64)),
+                _mm256_loadu_ps(c_ptr.add(72)),
+                _mm256_loadu_ps(c_ptr.add(80)),
+                _mm256_loadu_ps(c_ptr.add(88)),
+            )
+        } else {
+            let z = _mm256_setzero_ps();
+            (z, z, z, z, z, z, z, z, z, z, z, z)
+        };
 
         for ki in 0..kc {
             let a_ptr = pa.add(ki * 6);
@@ -1674,18 +1780,66 @@ unsafe fn microkernel_x86_avx2_fma_6x16(
             c51 = _mm256_fmadd_ps(a5, b1, c51);
         }
 
-        _mm256_storeu_ps(c_ptr, c00);
-        _mm256_storeu_ps(c_ptr.add(8), c01);
-        _mm256_storeu_ps(c_ptr.add(16), c10);
-        _mm256_storeu_ps(c_ptr.add(24), c11);
-        _mm256_storeu_ps(c_ptr.add(32), c20);
-        _mm256_storeu_ps(c_ptr.add(40), c21);
-        _mm256_storeu_ps(c_ptr.add(48), c30);
-        _mm256_storeu_ps(c_ptr.add(56), c31);
-        _mm256_storeu_ps(c_ptr.add(64), c40);
-        _mm256_storeu_ps(c_ptr.add(72), c41);
-        _mm256_storeu_ps(c_ptr.add(80), c50);
-        _mm256_storeu_ps(c_ptr.add(88), c51);
+        if mode == MicrokernelAccumMode::BlockAccum {
+            _mm256_storeu_ps(c_ptr, _mm256_add_ps(_mm256_loadu_ps(c_ptr), c00));
+            _mm256_storeu_ps(
+                c_ptr.add(8),
+                _mm256_add_ps(_mm256_loadu_ps(c_ptr.add(8)), c01),
+            );
+            _mm256_storeu_ps(
+                c_ptr.add(16),
+                _mm256_add_ps(_mm256_loadu_ps(c_ptr.add(16)), c10),
+            );
+            _mm256_storeu_ps(
+                c_ptr.add(24),
+                _mm256_add_ps(_mm256_loadu_ps(c_ptr.add(24)), c11),
+            );
+            _mm256_storeu_ps(
+                c_ptr.add(32),
+                _mm256_add_ps(_mm256_loadu_ps(c_ptr.add(32)), c20),
+            );
+            _mm256_storeu_ps(
+                c_ptr.add(40),
+                _mm256_add_ps(_mm256_loadu_ps(c_ptr.add(40)), c21),
+            );
+            _mm256_storeu_ps(
+                c_ptr.add(48),
+                _mm256_add_ps(_mm256_loadu_ps(c_ptr.add(48)), c30),
+            );
+            _mm256_storeu_ps(
+                c_ptr.add(56),
+                _mm256_add_ps(_mm256_loadu_ps(c_ptr.add(56)), c31),
+            );
+            _mm256_storeu_ps(
+                c_ptr.add(64),
+                _mm256_add_ps(_mm256_loadu_ps(c_ptr.add(64)), c40),
+            );
+            _mm256_storeu_ps(
+                c_ptr.add(72),
+                _mm256_add_ps(_mm256_loadu_ps(c_ptr.add(72)), c41),
+            );
+            _mm256_storeu_ps(
+                c_ptr.add(80),
+                _mm256_add_ps(_mm256_loadu_ps(c_ptr.add(80)), c50),
+            );
+            _mm256_storeu_ps(
+                c_ptr.add(88),
+                _mm256_add_ps(_mm256_loadu_ps(c_ptr.add(88)), c51),
+            );
+        } else {
+            _mm256_storeu_ps(c_ptr, c00);
+            _mm256_storeu_ps(c_ptr.add(8), c01);
+            _mm256_storeu_ps(c_ptr.add(16), c10);
+            _mm256_storeu_ps(c_ptr.add(24), c11);
+            _mm256_storeu_ps(c_ptr.add(32), c20);
+            _mm256_storeu_ps(c_ptr.add(40), c21);
+            _mm256_storeu_ps(c_ptr.add(48), c30);
+            _mm256_storeu_ps(c_ptr.add(56), c31);
+            _mm256_storeu_ps(c_ptr.add(64), c40);
+            _mm256_storeu_ps(c_ptr.add(72), c41);
+            _mm256_storeu_ps(c_ptr.add(80), c50);
+            _mm256_storeu_ps(c_ptr.add(88), c51);
+        }
     }
 }
 
@@ -1696,6 +1850,7 @@ unsafe fn microkernel_x86_avx2_fma_6x16(
 /// * `pa` - Pointer to packed `12 x kc` left-hand `f32` micro-panel.
 /// * `pb` - Pointer to packed `kc x 32` right-hand `f32` micro-panel.
 /// * `kc` - Inner contraction panel depth.
+/// * `mode` - [`MicrokernelAccumMode`] governing register zero-init vs load/add epilogue.
 /// * `c_tile` - Mutable `12 x 32` (`384`-element) output accumulator tile.
 ///
 /// # Safety
@@ -1705,41 +1860,51 @@ unsafe fn microkernel_x86_avx2_fma_6x16(
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx512f")]
 #[clippy::msrv = "1.89"]
-unsafe fn microkernel_x86_avx512_12x32(
+unsafe fn microkernel_x86_avx512_12x32_mode(
     pa: *const f32,
     pb: *const f32,
     kc: usize,
+    mode: MicrokernelAccumMode,
     c_tile: &mut [f32; 384],
 ) {
-    use std::arch::x86_64::{_mm512_fmadd_ps, _mm512_loadu_ps, _mm512_set1_ps, _mm512_storeu_ps};
+    use std::arch::x86_64::{
+        _mm512_add_ps, _mm512_fmadd_ps, _mm512_loadu_ps, _mm512_set1_ps, _mm512_setzero_ps,
+        _mm512_storeu_ps,
+    };
 
     let c_ptr = c_tile.as_mut_ptr();
     // SAFETY: `c_tile` has `384 = 24 * 16` floats; `avx512f` feature precondition was verified by caller.
     unsafe {
-        let mut c00 = _mm512_loadu_ps(c_ptr);
-        let mut c01 = _mm512_loadu_ps(c_ptr.add(16));
-        let mut c10 = _mm512_loadu_ps(c_ptr.add(32));
-        let mut c11 = _mm512_loadu_ps(c_ptr.add(48));
-        let mut c20 = _mm512_loadu_ps(c_ptr.add(64));
-        let mut c21 = _mm512_loadu_ps(c_ptr.add(80));
-        let mut c30 = _mm512_loadu_ps(c_ptr.add(96));
-        let mut c31 = _mm512_loadu_ps(c_ptr.add(112));
-        let mut c40 = _mm512_loadu_ps(c_ptr.add(128));
-        let mut c41 = _mm512_loadu_ps(c_ptr.add(144));
-        let mut c50 = _mm512_loadu_ps(c_ptr.add(160));
-        let mut c51 = _mm512_loadu_ps(c_ptr.add(176));
-        let mut c60 = _mm512_loadu_ps(c_ptr.add(192));
-        let mut c61 = _mm512_loadu_ps(c_ptr.add(208));
-        let mut c70 = _mm512_loadu_ps(c_ptr.add(224));
-        let mut c71 = _mm512_loadu_ps(c_ptr.add(240));
-        let mut c80 = _mm512_loadu_ps(c_ptr.add(256));
-        let mut c81 = _mm512_loadu_ps(c_ptr.add(272));
-        let mut c90 = _mm512_loadu_ps(c_ptr.add(288));
-        let mut c91 = _mm512_loadu_ps(c_ptr.add(304));
-        let mut ca0 = _mm512_loadu_ps(c_ptr.add(320));
-        let mut ca1 = _mm512_loadu_ps(c_ptr.add(336));
-        let mut cb0 = _mm512_loadu_ps(c_ptr.add(352));
-        let mut cb1 = _mm512_loadu_ps(c_ptr.add(368));
+        let [
+            mut c00,
+            mut c01,
+            mut c10,
+            mut c11,
+            mut c20,
+            mut c21,
+            mut c30,
+            mut c31,
+            mut c40,
+            mut c41,
+            mut c50,
+            mut c51,
+            mut c60,
+            mut c61,
+            mut c70,
+            mut c71,
+            mut c80,
+            mut c81,
+            mut c90,
+            mut c91,
+            mut ca0,
+            mut ca1,
+            mut cb0,
+            mut cb1,
+        ] = if mode == MicrokernelAccumMode::DirectAccum {
+            std::array::from_fn(|i| _mm512_loadu_ps(c_ptr.add(i * 16)))
+        } else {
+            [_mm512_setzero_ps(); 24]
+        };
 
         for ki in 0..kc {
             let a_ptr = pa.add(ki * 12);
@@ -1785,30 +1950,20 @@ unsafe fn microkernel_x86_avx512_12x32(
             cb1 = _mm512_fmadd_ps(ab, b1, cb1);
         }
 
-        _mm512_storeu_ps(c_ptr, c00);
-        _mm512_storeu_ps(c_ptr.add(16), c01);
-        _mm512_storeu_ps(c_ptr.add(32), c10);
-        _mm512_storeu_ps(c_ptr.add(48), c11);
-        _mm512_storeu_ps(c_ptr.add(64), c20);
-        _mm512_storeu_ps(c_ptr.add(80), c21);
-        _mm512_storeu_ps(c_ptr.add(96), c30);
-        _mm512_storeu_ps(c_ptr.add(112), c31);
-        _mm512_storeu_ps(c_ptr.add(128), c40);
-        _mm512_storeu_ps(c_ptr.add(144), c41);
-        _mm512_storeu_ps(c_ptr.add(160), c50);
-        _mm512_storeu_ps(c_ptr.add(176), c51);
-        _mm512_storeu_ps(c_ptr.add(192), c60);
-        _mm512_storeu_ps(c_ptr.add(208), c61);
-        _mm512_storeu_ps(c_ptr.add(224), c70);
-        _mm512_storeu_ps(c_ptr.add(240), c71);
-        _mm512_storeu_ps(c_ptr.add(256), c80);
-        _mm512_storeu_ps(c_ptr.add(272), c81);
-        _mm512_storeu_ps(c_ptr.add(288), c90);
-        _mm512_storeu_ps(c_ptr.add(304), c91);
-        _mm512_storeu_ps(c_ptr.add(320), ca0);
-        _mm512_storeu_ps(c_ptr.add(336), ca1);
-        _mm512_storeu_ps(c_ptr.add(352), cb0);
-        _mm512_storeu_ps(c_ptr.add(368), cb1);
+        let out_regs = [
+            c00, c01, c10, c11, c20, c21, c30, c31, c40, c41, c50, c51, c60, c61, c70, c71, c80,
+            c81, c90, c91, ca0, ca1, cb0, cb1,
+        ];
+        if mode == MicrokernelAccumMode::BlockAccum {
+            for (i, &reg) in out_regs.iter().enumerate() {
+                let dst = c_ptr.add(i * 16);
+                _mm512_storeu_ps(dst, _mm512_add_ps(_mm512_loadu_ps(dst), reg));
+            }
+        } else {
+            for (i, &reg) in out_regs.iter().enumerate() {
+                _mm512_storeu_ps(c_ptr.add(i * 16), reg);
+            }
+        }
     }
 }
 
@@ -1821,6 +1976,7 @@ unsafe fn microkernel_x86_avx512_12x32(
 /// * `lhs_pairs` - Pointer to packed `12 x kc_pairs` left-hand `bf16x2` (`u32`) micro-panel.
 /// * `rhs_pairs` - Pointer to packed `kc_pairs x 32` right-hand `bf16x2` (`u32`) micro-panel.
 /// * `kc_pairs` - Number of `bf16x2` contraction pairs (`ceil(kc / 2)`).
+/// * `mode` - [`MicrokernelAccumMode`] governing register zero-init vs load/add epilogue.
 /// * `c_tile` - Mutable `12 x 32` (`384`-element) `f32` output accumulator tile.
 ///
 /// # Safety
@@ -1832,44 +1988,51 @@ unsafe fn microkernel_x86_avx512_12x32(
 #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512bf16")]
 #[clippy::msrv = "1.89"]
 #[allow(clippy::cast_possible_wrap)]
-unsafe fn microkernel_x86_avx512_bf16_12x32(
+unsafe fn microkernel_x86_avx512_bf16_12x32_mode(
     lhs_pairs: *const u32,
     rhs_pairs: *const u32,
     kc_pairs: usize,
+    mode: MicrokernelAccumMode,
     c_tile: &mut [f32; 384],
 ) {
     use std::arch::x86_64::{
-        __m512bh, _mm512_dpbf16_ps, _mm512_loadu_ps, _mm512_loadu_si512, _mm512_set1_epi32,
-        _mm512_storeu_ps,
+        __m512bh, _mm512_add_ps, _mm512_dpbf16_ps, _mm512_loadu_ps, _mm512_loadu_si512,
+        _mm512_set1_epi32, _mm512_setzero_ps, _mm512_storeu_ps,
     };
 
     let c_ptr = c_tile.as_mut_ptr();
     // SAFETY: `c_tile` has `384 = 24 * 16` floats; `avx512bf16` feature precondition was verified by caller.
     unsafe {
-        let mut c00 = _mm512_loadu_ps(c_ptr);
-        let mut c01 = _mm512_loadu_ps(c_ptr.add(16));
-        let mut c10 = _mm512_loadu_ps(c_ptr.add(32));
-        let mut c11 = _mm512_loadu_ps(c_ptr.add(48));
-        let mut c20 = _mm512_loadu_ps(c_ptr.add(64));
-        let mut c21 = _mm512_loadu_ps(c_ptr.add(80));
-        let mut c30 = _mm512_loadu_ps(c_ptr.add(96));
-        let mut c31 = _mm512_loadu_ps(c_ptr.add(112));
-        let mut c40 = _mm512_loadu_ps(c_ptr.add(128));
-        let mut c41 = _mm512_loadu_ps(c_ptr.add(144));
-        let mut c50 = _mm512_loadu_ps(c_ptr.add(160));
-        let mut c51 = _mm512_loadu_ps(c_ptr.add(176));
-        let mut c60 = _mm512_loadu_ps(c_ptr.add(192));
-        let mut c61 = _mm512_loadu_ps(c_ptr.add(208));
-        let mut c70 = _mm512_loadu_ps(c_ptr.add(224));
-        let mut c71 = _mm512_loadu_ps(c_ptr.add(240));
-        let mut c80 = _mm512_loadu_ps(c_ptr.add(256));
-        let mut c81 = _mm512_loadu_ps(c_ptr.add(272));
-        let mut c90 = _mm512_loadu_ps(c_ptr.add(288));
-        let mut c91 = _mm512_loadu_ps(c_ptr.add(304));
-        let mut ca0 = _mm512_loadu_ps(c_ptr.add(320));
-        let mut ca1 = _mm512_loadu_ps(c_ptr.add(336));
-        let mut cb0 = _mm512_loadu_ps(c_ptr.add(352));
-        let mut cb1 = _mm512_loadu_ps(c_ptr.add(368));
+        let [
+            mut c00,
+            mut c01,
+            mut c10,
+            mut c11,
+            mut c20,
+            mut c21,
+            mut c30,
+            mut c31,
+            mut c40,
+            mut c41,
+            mut c50,
+            mut c51,
+            mut c60,
+            mut c61,
+            mut c70,
+            mut c71,
+            mut c80,
+            mut c81,
+            mut c90,
+            mut c91,
+            mut ca0,
+            mut ca1,
+            mut cb0,
+            mut cb1,
+        ] = if mode == MicrokernelAccumMode::DirectAccum {
+            std::array::from_fn(|i| _mm512_loadu_ps(c_ptr.add(i * 16)))
+        } else {
+            [_mm512_setzero_ps(); 24]
+        };
 
         for kp in 0..kc_pairs {
             let a_ptr = lhs_pairs.add(kp * 12);
@@ -1915,35 +2078,271 @@ unsafe fn microkernel_x86_avx512_bf16_12x32(
             cb1 = _mm512_dpbf16_ps(cb1, ab, b1);
         }
 
-        _mm512_storeu_ps(c_ptr, c00);
-        _mm512_storeu_ps(c_ptr.add(16), c01);
-        _mm512_storeu_ps(c_ptr.add(32), c10);
-        _mm512_storeu_ps(c_ptr.add(48), c11);
-        _mm512_storeu_ps(c_ptr.add(64), c20);
-        _mm512_storeu_ps(c_ptr.add(80), c21);
-        _mm512_storeu_ps(c_ptr.add(96), c30);
-        _mm512_storeu_ps(c_ptr.add(112), c31);
-        _mm512_storeu_ps(c_ptr.add(128), c40);
-        _mm512_storeu_ps(c_ptr.add(144), c41);
-        _mm512_storeu_ps(c_ptr.add(160), c50);
-        _mm512_storeu_ps(c_ptr.add(176), c51);
-        _mm512_storeu_ps(c_ptr.add(192), c60);
-        _mm512_storeu_ps(c_ptr.add(208), c61);
-        _mm512_storeu_ps(c_ptr.add(224), c70);
-        _mm512_storeu_ps(c_ptr.add(240), c71);
-        _mm512_storeu_ps(c_ptr.add(256), c80);
-        _mm512_storeu_ps(c_ptr.add(272), c81);
-        _mm512_storeu_ps(c_ptr.add(288), c90);
-        _mm512_storeu_ps(c_ptr.add(304), c91);
-        _mm512_storeu_ps(c_ptr.add(320), ca0);
-        _mm512_storeu_ps(c_ptr.add(336), ca1);
-        _mm512_storeu_ps(c_ptr.add(352), cb0);
-        _mm512_storeu_ps(c_ptr.add(368), cb1);
+        let out_regs = [
+            c00, c01, c10, c11, c20, c21, c30, c31, c40, c41, c50, c51, c60, c61, c70, c71, c80,
+            c81, c90, c91, ca0, ca1, cb0, cb1,
+        ];
+        if mode == MicrokernelAccumMode::BlockAccum {
+            for (i, &reg) in out_regs.iter().enumerate() {
+                let dst = c_ptr.add(i * 16);
+                _mm512_storeu_ps(dst, _mm512_add_ps(_mm512_loadu_ps(dst), reg));
+            }
+        } else {
+            for (i, &reg) in out_regs.iter().enumerate() {
+                _mm512_storeu_ps(c_ptr.add(i * 16), reg);
+            }
+        }
+    }
+}
+
+/// `x86_64` `AVX-512F` (`_mm512_fmadd_ps`) `12x32` `bf16x2` unpack-FMA micro-kernel for Cascade
+/// Lake / Skylake-X Cloud TPU hosts (`v4-8`) that support `avx512f` without `avx512bf16`.
+///
+/// # Arguments
+///
+/// * `lhs_pairs` - Pointer to packed `12 x kc_pairs` left-hand `bf16x2` (`u32`) micro-panel.
+/// * `rhs_pairs` - Pointer to packed `kc_pairs x 32` right-hand `bf16x2` (`u32`) micro-panel.
+/// * `kc_pairs` - Number of `bf16x2` contraction pairs (`ceil(kc / 2)`).
+/// * `mode` - [`MicrokernelAccumMode`] governing register zero-init vs load/add epilogue.
+/// * `c_tile` - Mutable `12 x 32` (`384`-element) `f32` output accumulator tile.
+///
+/// # Safety
+///
+/// Caller must verify `avx512f` at runtime, `lhs_pairs` must point to `>= kc_pairs * 12` readable
+/// `u32` words, and `rhs_pairs` must point to `>= kc_pairs * 32` readable `u32` words.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f")]
+#[clippy::msrv = "1.89"]
+unsafe fn microkernel_x86_avx512f_bf16_pair_12x32_mode(
+    lhs_pairs: *const u32,
+    rhs_pairs: *const u32,
+    kc_pairs: usize,
+    mode: MicrokernelAccumMode,
+    c_tile: &mut [f32; 384],
+) {
+    use std::arch::x86_64::{
+        _mm512_add_ps, _mm512_and_si512, _mm512_castsi512_ps, _mm512_fmadd_ps, _mm512_loadu_ps,
+        _mm512_loadu_si512, _mm512_set1_epi32, _mm512_set1_ps, _mm512_setzero_ps,
+        _mm512_slli_epi32, _mm512_storeu_ps,
+    };
+
+    let c_ptr = c_tile.as_mut_ptr();
+    let hi_mask = _mm512_set1_epi32(0xFFFF_0000_u32.cast_signed());
+    // SAFETY: `c_tile` has `384` floats; `avx512f` feature precondition was verified by caller.
+    unsafe {
+        let mut rows: [[_; 2]; 12] = if mode == MicrokernelAccumMode::DirectAccum {
+            std::array::from_fn(|r| {
+                [
+                    _mm512_loadu_ps(c_ptr.add(r * 32)),
+                    _mm512_loadu_ps(c_ptr.add(r * 32 + 16)),
+                ]
+            })
+        } else {
+            let z = _mm512_setzero_ps();
+            [[z, z]; 12]
+        };
+
+        for kp in 0..kc_pairs {
+            let a_ptr = lhs_pairs.add(kp * 12);
+            let b_ptr = rhs_pairs.add(kp * 32);
+            let b0_raw = _mm512_loadu_si512(b_ptr.cast());
+            let b1_raw = _mm512_loadu_si512(b_ptr.add(16).cast());
+            let b0_even = _mm512_castsi512_ps(_mm512_slli_epi32(b0_raw, 16));
+            let b0_odd = _mm512_castsi512_ps(_mm512_and_si512(b0_raw, hi_mask));
+            let b1_even = _mm512_castsi512_ps(_mm512_slli_epi32(b1_raw, 16));
+            let b1_odd = _mm512_castsi512_ps(_mm512_and_si512(b1_raw, hi_mask));
+
+            for (r, [c0, c1]) in rows.iter_mut().enumerate() {
+                let ap = *a_ptr.add(r);
+                let a_even = _mm512_set1_ps(f32::from_bits(ap << 16));
+                let a_odd = _mm512_set1_ps(f32::from_bits(ap & 0xFFFF_0000));
+                *c0 = _mm512_fmadd_ps(a_odd, b0_odd, _mm512_fmadd_ps(a_even, b0_even, *c0));
+                *c1 = _mm512_fmadd_ps(a_odd, b1_odd, _mm512_fmadd_ps(a_even, b1_even, *c1));
+            }
+        }
+
+        for (r, &[c0, c1]) in rows.iter().enumerate() {
+            let d0 = c_ptr.add(r * 32);
+            let d1 = c_ptr.add(r * 32 + 16);
+            if mode == MicrokernelAccumMode::BlockAccum {
+                _mm512_storeu_ps(d0, _mm512_add_ps(_mm512_loadu_ps(d0), c0));
+                _mm512_storeu_ps(d1, _mm512_add_ps(_mm512_loadu_ps(d1), c1));
+            } else {
+                _mm512_storeu_ps(d0, c0);
+                _mm512_storeu_ps(d1, c1);
+            }
+        }
+    }
+}
+
+/// `x86_64` `AVX2` + `FMA` (`_mm256_fmadd_ps`) `12x32` `bf16x2` unpack-FMA micro-kernel tiled into
+/// four zero-spill `6x16` (`12` `ymm` accumulator) quadrants for AMD Milan Cloud TPU hosts (`v5litepod-4`).
+///
+/// # Arguments
+///
+/// * `lhs_pairs` - Pointer to packed `12 x kc_pairs` left-hand `bf16x2` (`u32`) micro-panel.
+/// * `rhs_pairs` - Pointer to packed `kc_pairs x 32` right-hand `bf16x2` (`u32`) micro-panel.
+/// * `kc_pairs` - Number of `bf16x2` contraction pairs (`ceil(kc / 2)`).
+/// * `mode` - [`MicrokernelAccumMode`] governing register zero-init vs load/add epilogue.
+/// * `c_tile` - Mutable `12 x 32` (`384`-element) `f32` output accumulator tile.
+///
+/// # Safety
+///
+/// Caller must verify `avx2` and `fma` at runtime, `lhs_pairs` must point to `>= kc_pairs * 12`
+/// readable `u32` words, and `rhs_pairs` must point to `>= kc_pairs * 32` readable `u32` words.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn microkernel_x86_avx2_bf16_pair_12x32_mode(
+    lhs_pairs: *const u32,
+    rhs_pairs: *const u32,
+    kc_pairs: usize,
+    mode: MicrokernelAccumMode,
+    c_tile: &mut [f32; 384],
+) {
+    use std::arch::x86_64::{
+        _mm256_add_ps, _mm256_and_si256, _mm256_castsi256_ps, _mm256_fmadd_ps, _mm256_loadu_ps,
+        _mm256_loadu_si256, _mm256_set1_epi32, _mm256_set1_ps, _mm256_setzero_ps,
+        _mm256_slli_epi32, _mm256_storeu_ps,
+    };
+
+    let c_ptr = c_tile.as_mut_ptr();
+    let hi_mask = _mm256_set1_epi32(0xFFFF_0000_u32.cast_signed());
+    // SAFETY: Each `(row_base, col_base)` quadrant touches 6 rows x 16 cols inside `[f32; 384]`.
+    unsafe {
+        for row_base in [0_usize, 6_usize] {
+            for col_base in [0_usize, 16_usize] {
+                let mut rows: [[_; 2]; 6] = if mode == MicrokernelAccumMode::DirectAccum {
+                    std::array::from_fn(|r| {
+                        let base = (row_base + r) * 32 + col_base;
+                        [
+                            _mm256_loadu_ps(c_ptr.add(base)),
+                            _mm256_loadu_ps(c_ptr.add(base + 8)),
+                        ]
+                    })
+                } else {
+                    let z = _mm256_setzero_ps();
+                    [[z, z]; 6]
+                };
+
+                for kp in 0..kc_pairs {
+                    let a_ptr = lhs_pairs.add(kp * 12 + row_base);
+                    let b_ptr = rhs_pairs.add(kp * 32 + col_base);
+                    let b0_raw = _mm256_loadu_si256(b_ptr.cast());
+                    let b1_raw = _mm256_loadu_si256(b_ptr.add(8).cast());
+                    let b0_even = _mm256_castsi256_ps(_mm256_slli_epi32(b0_raw, 16));
+                    let b0_odd = _mm256_castsi256_ps(_mm256_and_si256(b0_raw, hi_mask));
+                    let b1_even = _mm256_castsi256_ps(_mm256_slli_epi32(b1_raw, 16));
+                    let b1_odd = _mm256_castsi256_ps(_mm256_and_si256(b1_raw, hi_mask));
+
+                    for (r, [c0, c1]) in rows.iter_mut().enumerate() {
+                        let ap = *a_ptr.add(r);
+                        let a_even = _mm256_set1_ps(f32::from_bits(ap << 16));
+                        let a_odd = _mm256_set1_ps(f32::from_bits(ap & 0xFFFF_0000));
+                        *c0 = _mm256_fmadd_ps(a_odd, b0_odd, _mm256_fmadd_ps(a_even, b0_even, *c0));
+                        *c1 = _mm256_fmadd_ps(a_odd, b1_odd, _mm256_fmadd_ps(a_even, b1_even, *c1));
+                    }
+                }
+
+                for (r, &[c0, c1]) in rows.iter().enumerate() {
+                    let base = (row_base + r) * 32 + col_base;
+                    let d0 = c_ptr.add(base);
+                    let d1 = c_ptr.add(base + 8);
+                    if mode == MicrokernelAccumMode::BlockAccum {
+                        _mm256_storeu_ps(d0, _mm256_add_ps(_mm256_loadu_ps(d0), c0));
+                        _mm256_storeu_ps(d1, _mm256_add_ps(_mm256_loadu_ps(d1), c1));
+                    } else {
+                        _mm256_storeu_ps(d0, c0);
+                        _mm256_storeu_ps(d1, c1);
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// `aarch64` `NEON` (`vfmaq_f32`) `12x32` `bf16x2` unpack-FMA micro-kernel tiled into zero-spill
+/// `6x8` (`12` `float32x4_t` accumulator) sub-tiles over `2`-byte/element `bf16x2` panels.
+///
+/// # Arguments
+///
+/// * `lhs_pairs` - Pointer to packed `12 x kc_pairs` left-hand `bf16x2` (`u32`) micro-panel.
+/// * `rhs_pairs` - Pointer to packed `kc_pairs x 32` right-hand `bf16x2` (`u32`) micro-panel.
+/// * `kc_pairs` - Number of `bf16x2` contraction pairs (`ceil(kc / 2)`).
+/// * `mode` - [`MicrokernelAccumMode`] governing register zero-init vs load/add epilogue.
+/// * `c_tile` - Mutable `12 x 32` (`384`-element) `f32` output accumulator tile.
+///
+/// # Safety
+///
+/// Caller must ensure `neon` is available, `lhs_pairs` points to `>= kc_pairs * 12` readable `u32`
+/// words, and `rhs_pairs` points to `>= kc_pairs * 32` readable `u32` words.
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon")]
+unsafe fn microkernel_aarch64_neon_bf16_pair_12x32_mode(
+    lhs_pairs: *const u32,
+    rhs_pairs: *const u32,
+    kc_pairs: usize,
+    mode: MicrokernelAccumMode,
+    c_tile: &mut [f32; 384],
+) {
+    use std::arch::aarch64::{
+        vaddq_f32, vandq_u32, vdupq_n_f32, vdupq_n_u32, vfmaq_n_f32, vld1q_f32, vld1q_u32,
+        vreinterpretq_f32_u32, vshlq_n_u32, vst1q_f32,
+    };
+
+    let c_ptr = c_tile.as_mut_ptr();
+    let hi_mask = vdupq_n_u32(0xFFFF_0000);
+    // SAFETY: Each `(row_base, col_base)` sub-tile touches 6 rows x 8 cols inside `[f32; 384]`.
+    unsafe {
+        for row_base in [0_usize, 6_usize] {
+            for col_base in [0_usize, 8_usize, 16_usize, 24_usize] {
+                let mut rows: [[_; 2]; 6] = if mode == MicrokernelAccumMode::DirectAccum {
+                    std::array::from_fn(|r| {
+                        let base = (row_base + r) * 32 + col_base;
+                        [vld1q_f32(c_ptr.add(base)), vld1q_f32(c_ptr.add(base + 4))]
+                    })
+                } else {
+                    let z = vdupq_n_f32(0.0);
+                    [[z, z]; 6]
+                };
+
+                for kp in 0..kc_pairs {
+                    let a_ptr = lhs_pairs.add(kp * 12 + row_base);
+                    let b_ptr = rhs_pairs.add(kp * 32 + col_base);
+                    let b0_raw = vld1q_u32(b_ptr);
+                    let b1_raw = vld1q_u32(b_ptr.add(4));
+                    let b0_even = vreinterpretq_f32_u32(vshlq_n_u32::<16>(b0_raw));
+                    let b0_odd = vreinterpretq_f32_u32(vandq_u32(b0_raw, hi_mask));
+                    let b1_even = vreinterpretq_f32_u32(vshlq_n_u32::<16>(b1_raw));
+                    let b1_odd = vreinterpretq_f32_u32(vandq_u32(b1_raw, hi_mask));
+
+                    for (r, [c0, c1]) in rows.iter_mut().enumerate() {
+                        let ap = *a_ptr.add(r);
+                        let a_even = f32::from_bits(ap << 16);
+                        let a_odd = f32::from_bits(ap & 0xFFFF_0000);
+                        *c0 = vfmaq_n_f32(vfmaq_n_f32(*c0, b0_even, a_even), b0_odd, a_odd);
+                        *c1 = vfmaq_n_f32(vfmaq_n_f32(*c1, b1_even, a_even), b1_odd, a_odd);
+                    }
+                }
+
+                for (r, &[c0, c1]) in rows.iter().enumerate() {
+                    let base = (row_base + r) * 32 + col_base;
+                    let d0 = c_ptr.add(base);
+                    let d1 = c_ptr.add(base + 4);
+                    if mode == MicrokernelAccumMode::BlockAccum {
+                        vst1q_f32(d0, vaddq_f32(vld1q_f32(d0), c0));
+                        vst1q_f32(d1, vaddq_f32(vld1q_f32(d1), c1));
+                    } else {
+                        vst1q_f32(d0, c0);
+                        vst1q_f32(d1, c1);
+                    }
+                }
+            }
+        }
     }
 }
 
 /// Portable safe `12x32` interleaved `bf16x2` (`u32`) dot-product micro-kernel
-/// (`SimdIsaLevel::ScalarPortable` reference twin for `microkernel_x86_avx512_bf16_12x32`).
+/// (`SimdIsaLevel::ScalarPortable` reference twin).
 ///
 /// # Arguments
 ///
@@ -1970,6 +2369,41 @@ pub fn microkernel_bf16_pair_portable_12x32(
                 let b0 = f32::from_bits(b_pair << 16);
                 let b1 = f32::from_bits(b_pair & 0xFFFF_0000);
                 *c_slot += a0.mul_add(b0, a1 * b1);
+            }
+        }
+    }
+}
+
+/// Executes [`microkernel_bf16_pair_portable_12x32`] under `mode` (`DirectAccum`, `BlockOverwrite`, `BlockAccum`).
+///
+/// # Arguments
+///
+/// * `lhs_pairs` - Packed `12 x kc_pairs` left-hand `bf16x2` (`u32`) micro-panel slice.
+/// * `rhs_pairs` - Packed `kc_pairs x 32` right-hand `bf16x2` (`u32`) micro-panel slice.
+/// * `kc_pairs` - Number of `bf16x2` contraction pairs (`ceil(kc / 2)`).
+/// * `mode` - [`MicrokernelAccumMode`] governing accumulator zeroing vs addition.
+/// * `c_tile` - Mutable `12 x 32` (`384`-element) `f32` output accumulator tile.
+#[inline]
+fn microkernel_bf16_pair_portable_12x32_mode(
+    lhs_pairs: &[u32],
+    rhs_pairs: &[u32],
+    kc_pairs: usize,
+    mode: MicrokernelAccumMode,
+    c_tile: &mut [f32; 384],
+) {
+    match mode {
+        MicrokernelAccumMode::DirectAccum => {
+            microkernel_bf16_pair_portable_12x32(lhs_pairs, rhs_pairs, kc_pairs, c_tile);
+        }
+        MicrokernelAccumMode::BlockOverwrite => {
+            c_tile.fill(0.0_f32);
+            microkernel_bf16_pair_portable_12x32(lhs_pairs, rhs_pairs, kc_pairs, c_tile);
+        }
+        MicrokernelAccumMode::BlockAccum => {
+            let mut step = [0.0_f32; 384];
+            microkernel_bf16_pair_portable_12x32(lhs_pairs, rhs_pairs, kc_pairs, &mut step);
+            for (d, &s) in c_tile.iter_mut().zip(step.iter()) {
+                *d += s;
             }
         }
     }
@@ -2019,8 +2453,132 @@ pub const fn validate_bf16_pair_microkernel_bounds(
     Ok(())
 }
 
+/// Internal mode-parameterized dispatcher for `12x32` `bf16x2` (`u32`) micro-kernels.
+///
+/// # Arguments
+///
+/// * `isa` - Selected [`SimdIsaLevel`].
+/// * `lhs_pairs` - Packed `12 x kc_pairs` left-hand `bf16x2` (`u32`) micro-panel slice.
+/// * `rhs_pairs` - Packed `kc_pairs x 32` right-hand `bf16x2` (`u32`) micro-panel slice.
+/// * `kc_pairs` - Number of `bf16x2` contraction pairs (`ceil(kc / 2)`).
+/// * `mode` - [`MicrokernelAccumMode`] governing register zero-init vs load/add epilogue.
+/// * `c_buf` - Mutable `384`-element `f32` stack accumulator buffer.
+///
+/// # Errors
+///
+/// Returns [`LibTpuError::SimdKernelShapeMismatch`] if `lhs_pairs` or `rhs_pairs` is shorter than required.
+#[inline]
+fn dispatch_bf16_pair_microkernel_mode(
+    isa: SimdIsaLevel,
+    lhs_pairs: &[u32],
+    rhs_pairs: &[u32],
+    kc_pairs: usize,
+    mode: MicrokernelAccumMode,
+    c_buf: &mut [f32; 384],
+) -> LibTpuResult<()> {
+    validate_bf16_pair_microkernel_bounds(lhs_pairs, rhs_pairs, kc_pairs, c_buf)?;
+    match isa {
+        SimdIsaLevel::ScalarPortable => {
+            microkernel_bf16_pair_portable_12x32_mode(lhs_pairs, rhs_pairs, kc_pairs, mode, c_buf);
+        }
+        SimdIsaLevel::Aarch64Neon | SimdIsaLevel::Aarch64NeonBf16 => {
+            #[cfg(target_arch = "aarch64")]
+            {
+                // SAFETY: Panel bounds verified above and `neon` is mandatory on 64-bit `aarch64`.
+                unsafe {
+                    microkernel_aarch64_neon_bf16_pair_12x32_mode(
+                        lhs_pairs.as_ptr(),
+                        rhs_pairs.as_ptr(),
+                        kc_pairs,
+                        mode,
+                        c_buf,
+                    );
+                }
+            }
+            #[cfg(not(target_arch = "aarch64"))]
+            {
+                microkernel_bf16_pair_portable_12x32_mode(
+                    lhs_pairs, rhs_pairs, kc_pairs, mode, c_buf,
+                );
+            }
+        }
+        SimdIsaLevel::X86Avx2Fma => {
+            #[cfg(target_arch = "x86_64")]
+            {
+                if (cached_x86_microkernel_caps() & X86_MICROKERNEL_CAP_AVX2_FMA) != 0 {
+                    // SAFETY: `avx2` + `fma` detected and panel bounds verified above.
+                    unsafe {
+                        microkernel_x86_avx2_bf16_pair_12x32_mode(
+                            lhs_pairs.as_ptr(),
+                            rhs_pairs.as_ptr(),
+                            kc_pairs,
+                            mode,
+                            c_buf,
+                        );
+                    }
+                    return Ok(());
+                }
+            }
+            microkernel_bf16_pair_portable_12x32_mode(lhs_pairs, rhs_pairs, kc_pairs, mode, c_buf);
+        }
+        SimdIsaLevel::X86Avx512Bf16 => {
+            #[cfg(target_arch = "x86_64")]
+            {
+                if (cached_x86_microkernel_caps() & X86_MICROKERNEL_CAP_AVX512F) != 0 {
+                    // SAFETY: `avx512f` detected and panel bounds verified above.
+                    unsafe {
+                        microkernel_x86_avx512f_bf16_pair_12x32_mode(
+                            lhs_pairs.as_ptr(),
+                            rhs_pairs.as_ptr(),
+                            kc_pairs,
+                            mode,
+                            c_buf,
+                        );
+                    }
+                    return Ok(());
+                }
+            }
+            microkernel_bf16_pair_portable_12x32_mode(lhs_pairs, rhs_pairs, kc_pairs, mode, c_buf);
+        }
+        SimdIsaLevel::X86Avx512Fp16Fp8 => {
+            #[cfg(target_arch = "x86_64")]
+            {
+                let caps = cached_x86_microkernel_caps();
+                if (caps & X86_MICROKERNEL_CAP_AVX512_BF16) != 0 {
+                    // SAFETY: `avx512bf16` + `avx512f/bw/vl` detected and panel bounds verified above.
+                    unsafe {
+                        microkernel_x86_avx512_bf16_12x32_mode(
+                            lhs_pairs.as_ptr(),
+                            rhs_pairs.as_ptr(),
+                            kc_pairs,
+                            mode,
+                            c_buf,
+                        );
+                    }
+                    return Ok(());
+                }
+                if (caps & X86_MICROKERNEL_CAP_AVX512F) != 0 {
+                    // SAFETY: `avx512f` detected and panel bounds verified above.
+                    unsafe {
+                        microkernel_x86_avx512f_bf16_pair_12x32_mode(
+                            lhs_pairs.as_ptr(),
+                            rhs_pairs.as_ptr(),
+                            kc_pairs,
+                            mode,
+                            c_buf,
+                        );
+                    }
+                    return Ok(());
+                }
+            }
+            microkernel_bf16_pair_portable_12x32_mode(lhs_pairs, rhs_pairs, kc_pairs, mode, c_buf);
+        }
+    }
+    Ok(())
+}
+
 /// Dispatches the checked `12x32` interleaved `bf16x2` (`u32`) dot-product micro-kernel
-/// (`_mm512_dpbf16_ps` on `AVX-512_BF16` hosts, [`microkernel_bf16_pair_portable_12x32`] otherwise).
+/// (`_mm512_dpbf16_ps`, `_mm512_fmadd_ps`, `_mm256_fmadd_ps`, `vfmaq_f32`, or portable twin).
 ///
 /// # Arguments
 ///
@@ -2028,7 +2586,7 @@ pub const fn validate_bf16_pair_microkernel_bounds(
 /// * `lhs_pairs` - Packed `12 x kc_pairs` left-hand `bf16x2` (`u32`) micro-panel slice.
 /// * `rhs_pairs` - Packed `kc_pairs x 32` right-hand `bf16x2` (`u32`) micro-panel slice.
 /// * `kc_pairs` - Number of `bf16x2` contraction pairs (`ceil(kc / 2)`).
-/// * `c_buf` - Mutable `384`-element `f32` stack accumulator buffer.
+/// * `c_buf` - Mutable `384`-element `f32` stack accumulator buffer (`C += A * B`).
 ///
 /// # Errors
 ///
@@ -2041,31 +2599,173 @@ pub fn dispatch_packed_bf16_pair_microkernel_checked(
     kc_pairs: usize,
     c_buf: &mut [f32; 384],
 ) -> LibTpuResult<()> {
-    validate_bf16_pair_microkernel_bounds(lhs_pairs, rhs_pairs, kc_pairs, c_buf)?;
-    #[cfg(target_arch = "x86_64")]
-    {
-        if matches!(
-            isa,
-            SimdIsaLevel::X86Avx512Bf16 | SimdIsaLevel::X86Avx512Fp16Fp8
-        ) && std::arch::is_x86_feature_detected!("avx512f")
-            && std::arch::is_x86_feature_detected!("avx512bw")
-            && std::arch::is_x86_feature_detected!("avx512vl")
-            && std::arch::is_x86_feature_detected!("avx512bf16")
-        {
-            // SAFETY: `avx512bf16` + `avx512f/bw/vl` detected and panel bounds verified above.
-            unsafe {
-                microkernel_x86_avx512_bf16_12x32(
-                    lhs_pairs.as_ptr(),
-                    rhs_pairs.as_ptr(),
-                    kc_pairs,
-                    c_buf,
-                );
+    dispatch_bf16_pair_microkernel_mode(
+        isa,
+        lhs_pairs,
+        rhs_pairs,
+        kc_pairs,
+        MicrokernelAccumMode::DirectAccum,
+        c_buf,
+    )
+}
+
+/// Evaluates one `KC`-bounded `12x32` `bf16x2` (`u32`) block starting from `+0.0` in registers.
+///
+/// Overwrites (`overwrite_dest == true`) or vector-accumulates (`overwrite_dest == false`) into
+/// `acc_buf` in `SystolicTile128` reduction order with zero `c_tile` stalls.
+///
+/// # Arguments
+///
+/// * `isa` - Selected [`SimdIsaLevel`] micro-kernel variant.
+/// * `lhs_pairs` - Packed `12 x kc_pairs` left-hand `bf16x2` (`u32`) micro-panel slice.
+/// * `rhs_pairs` - Packed `kc_pairs x 32` right-hand `bf16x2` (`u32`) micro-panel slice.
+/// * `kc_pairs` - Number of `bf16x2` contraction pairs (`ceil(kc / 2)`).
+/// * `overwrite_dest` - When `true` (`pc_blk == 0`), overwrites `acc_buf`; when `false`, vector-adds onto `acc_buf`.
+/// * `acc_buf` - Mutable `384`-element `f32` stack accumulator buffer.
+///
+/// # Errors
+///
+/// Returns [`LibTpuError::SimdKernelShapeMismatch`] if `lhs_pairs` or `rhs_pairs` is shorter than required.
+#[inline]
+pub fn accumulate_bf16_pair_block_12x32_checked(
+    isa: SimdIsaLevel,
+    lhs_pairs: &[u32],
+    rhs_pairs: &[u32],
+    kc_pairs: usize,
+    overwrite_dest: bool,
+    acc_buf: &mut [f32; 384],
+) -> LibTpuResult<()> {
+    let mode = if overwrite_dest {
+        MicrokernelAccumMode::BlockOverwrite
+    } else {
+        MicrokernelAccumMode::BlockAccum
+    };
+    dispatch_bf16_pair_microkernel_mode(isa, lhs_pairs, rhs_pairs, kc_pairs, mode, acc_buf)
+}
+
+/// Internal mode-parameterized dispatcher for packed `f32` `MR x NR` micro-kernels.
+///
+/// # Arguments
+///
+/// * `isa` - Selected [`SimdIsaLevel`] micro-kernel variant.
+/// * `lhs_panel` - Packed `mr x kc` left-hand `f32` micro-panel slice.
+/// * `rhs_panel` - Packed `kc x nr` right-hand `f32` micro-panel slice.
+/// * `kc` - Inner contraction panel depth.
+/// * `mode` - [`MicrokernelAccumMode`] governing register zero-init vs load/add epilogue.
+/// * `c_buf` - Mutable `384`-element stack accumulator buffer.
+///
+/// # Errors
+///
+/// Returns [`LibTpuError::SimdKernelShapeMismatch`] if `lhs_panel` or `rhs_panel` is shorter than `kc * mr` / `kc * nr`.
+#[inline]
+fn dispatch_f32_microkernel_mode(
+    isa: SimdIsaLevel,
+    lhs_panel: &[f32],
+    rhs_panel: &[f32],
+    kc: usize,
+    mode: MicrokernelAccumMode,
+    c_buf: &mut [f32; 384],
+) -> LibTpuResult<()> {
+    let (mr, nr) = validate_microkernel_panel_bounds(isa, lhs_panel, rhs_panel, kc, c_buf)?;
+    match isa {
+        SimdIsaLevel::ScalarPortable => {
+            let mut fallback32 = [0.0_f32; 32];
+            let c32 = c_buf.first_chunk_mut::<32>().unwrap_or(&mut fallback32);
+            match mode {
+                MicrokernelAccumMode::DirectAccum => {
+                    microkernel_scalar_portable_4x8(lhs_panel, rhs_panel, kc, c32);
+                }
+                MicrokernelAccumMode::BlockOverwrite => {
+                    c32.fill(0.0_f32);
+                    microkernel_scalar_portable_4x8(lhs_panel, rhs_panel, kc, c32);
+                }
+                MicrokernelAccumMode::BlockAccum => {
+                    let mut step = [0.0_f32; 32];
+                    microkernel_scalar_portable_4x8(lhs_panel, rhs_panel, kc, &mut step);
+                    for (d, &s) in c32.iter_mut().zip(step.iter()) {
+                        *d += s;
+                    }
+                }
             }
             return Ok(());
         }
+        SimdIsaLevel::Aarch64Neon | SimdIsaLevel::Aarch64NeonBf16 => {
+            #[cfg(target_arch = "aarch64")]
+            {
+                let mut fallback96 = [0.0_f32; 96];
+                let c96 = c_buf.first_chunk_mut::<96>().unwrap_or(&mut fallback96);
+                // SAFETY: `validate_microkernel_panel_bounds` verified `lhs_panel.len() >= kc * 8`
+                // and `rhs_panel.len() >= kc * 12`, and `neon` is mandatory on 64-bit `aarch64`.
+                unsafe {
+                    microkernel_aarch64_neon_8x12_mode(
+                        lhs_panel.as_ptr(),
+                        rhs_panel.as_ptr(),
+                        kc,
+                        mode,
+                        c96,
+                    );
+                }
+                return Ok(());
+            }
+        }
+        SimdIsaLevel::X86Avx2Fma => {
+            #[cfg(target_arch = "x86_64")]
+            {
+                if (cached_x86_microkernel_caps() & X86_MICROKERNEL_CAP_AVX2_FMA) != 0 {
+                    let mut fallback96 = [0.0_f32; 96];
+                    let c96 = c_buf.first_chunk_mut::<96>().unwrap_or(&mut fallback96);
+                    // SAFETY: `avx2` + `fma` detected and panel bounds verified above.
+                    unsafe {
+                        microkernel_x86_avx2_fma_6x16_mode(
+                            lhs_panel.as_ptr(),
+                            rhs_panel.as_ptr(),
+                            kc,
+                            mode,
+                            c96,
+                        );
+                    }
+                    return Ok(());
+                }
+            }
+        }
+        SimdIsaLevel::X86Avx512Bf16 | SimdIsaLevel::X86Avx512Fp16Fp8 => {
+            #[cfg(target_arch = "x86_64")]
+            {
+                if (cached_x86_microkernel_caps() & X86_MICROKERNEL_CAP_AVX512F) != 0 {
+                    // SAFETY: `avx512f` detected and panel bounds verified above.
+                    unsafe {
+                        microkernel_x86_avx512_12x32_mode(
+                            lhs_panel.as_ptr(),
+                            rhs_panel.as_ptr(),
+                            kc,
+                            mode,
+                            c_buf,
+                        );
+                    }
+                    return Ok(());
+                }
+            }
+        }
     }
-    let _ = isa;
-    microkernel_bf16_pair_portable_12x32(lhs_pairs, rhs_pairs, kc_pairs, c_buf);
+    let tile_len = mr * nr;
+    match mode {
+        MicrokernelAccumMode::DirectAccum => {
+            microkernel_generic_portable(lhs_panel, rhs_panel, kc, mr, nr, c_buf);
+        }
+        MicrokernelAccumMode::BlockOverwrite => {
+            for v in c_buf.iter_mut().take(tile_len) {
+                *v = 0.0_f32;
+            }
+            microkernel_generic_portable(lhs_panel, rhs_panel, kc, mr, nr, c_buf);
+        }
+        MicrokernelAccumMode::BlockAccum => {
+            let mut step = [0.0_f32; 384];
+            microkernel_generic_portable(lhs_panel, rhs_panel, kc, mr, nr, &mut step);
+            for (d, &s) in c_buf.iter_mut().take(tile_len).zip(step.iter()) {
+                *d += s;
+            }
+        }
+    }
     Ok(())
 }
 
@@ -2091,73 +2791,48 @@ pub fn dispatch_packed_microkernel_checked(
     kc: usize,
     c_buf: &mut [f32; 384],
 ) -> LibTpuResult<()> {
-    let _ = validate_microkernel_panel_bounds(isa, lhs_panel, rhs_panel, kc, c_buf)?;
-    match isa {
-        SimdIsaLevel::ScalarPortable => {
-            let mut fallback32 = [0.0_f32; 32];
-            let c32 = c_buf.first_chunk_mut::<32>().unwrap_or(&mut fallback32);
-            microkernel_scalar_portable_4x8(lhs_panel, rhs_panel, kc, c32);
-        }
-        SimdIsaLevel::Aarch64Neon | SimdIsaLevel::Aarch64NeonBf16 => {
-            let mut fallback96 = [0.0_f32; 96];
-            let c96 = c_buf.first_chunk_mut::<96>().unwrap_or(&mut fallback96);
-            #[cfg(target_arch = "aarch64")]
-            {
-                // SAFETY: `validate_microkernel_panel_bounds` verified `lhs_panel.len() >= kc * 8`
-                // and `rhs_panel.len() >= kc * 12`, and `neon` is mandatory on 64-bit `aarch64`.
-                unsafe {
-                    microkernel_aarch64_neon_8x12(lhs_panel.as_ptr(), rhs_panel.as_ptr(), kc, c96);
-                }
-            }
-            #[cfg(not(target_arch = "aarch64"))]
-            {
-                microkernel_generic_portable(lhs_panel, rhs_panel, kc, 8, 12, c96);
-            }
-        }
-        SimdIsaLevel::X86Avx2Fma => {
-            let mut fallback96 = [0.0_f32; 96];
-            let c96 = c_buf.first_chunk_mut::<96>().unwrap_or(&mut fallback96);
-            #[cfg(target_arch = "x86_64")]
-            {
-                if std::arch::is_x86_feature_detected!("avx2")
-                    && std::arch::is_x86_feature_detected!("fma")
-                {
-                    // SAFETY: `avx2` + `fma` detected and `validate_microkernel_panel_bounds`
-                    // verified `lhs_panel.len() >= kc * 6` and `rhs_panel.len() >= kc * 16`.
-                    unsafe {
-                        microkernel_x86_avx2_fma_6x16(
-                            lhs_panel.as_ptr(),
-                            rhs_panel.as_ptr(),
-                            kc,
-                            c96,
-                        );
-                    }
-                    return Ok(());
-                }
-            }
-            microkernel_generic_portable(lhs_panel, rhs_panel, kc, 6, 16, c96);
-        }
-        SimdIsaLevel::X86Avx512Bf16 | SimdIsaLevel::X86Avx512Fp16Fp8 => {
-            #[cfg(target_arch = "x86_64")]
-            {
-                if std::arch::is_x86_feature_detected!("avx512f") {
-                    // SAFETY: `avx512f` detected and `validate_microkernel_panel_bounds`
-                    // verified `lhs_panel.len() >= kc * 12` and `rhs_panel.len() >= kc * 32`.
-                    unsafe {
-                        microkernel_x86_avx512_12x32(
-                            lhs_panel.as_ptr(),
-                            rhs_panel.as_ptr(),
-                            kc,
-                            c_buf,
-                        );
-                    }
-                    return Ok(());
-                }
-            }
-            microkernel_generic_portable(lhs_panel, rhs_panel, kc, 12, 32, c_buf);
-        }
-    }
-    Ok(())
+    dispatch_f32_microkernel_mode(
+        isa,
+        lhs_panel,
+        rhs_panel,
+        kc,
+        MicrokernelAccumMode::DirectAccum,
+        c_buf,
+    )
+}
+
+/// Evaluates one `KC`-bounded packed `f32` `MR x NR` block starting from `+0.0` in registers.
+///
+/// Overwrites (`overwrite_dest == true`) or vector-accumulates (`overwrite_dest == false`) into
+/// `acc_buf` in `SystolicTile128` reduction order with zero `c_tile` stalls.
+///
+/// # Arguments
+///
+/// * `isa` - Selected [`SimdIsaLevel`] micro-kernel variant.
+/// * `lhs_panel` - Packed `mr x kc` left-hand micro-panel slice.
+/// * `rhs_panel` - Packed `kc x nr` right-hand micro-panel slice.
+/// * `kc` - Inner contraction panel depth.
+/// * `overwrite_dest` - When `true` (`pc_blk == 0`), overwrites `acc_buf`; when `false`, vector-adds onto `acc_buf`.
+/// * `acc_buf` - Mutable `384`-element stack accumulator buffer.
+///
+/// # Errors
+///
+/// Returns [`LibTpuError::SimdKernelShapeMismatch`] if `lhs_panel` or `rhs_panel` is shorter than `kc * mr` / `kc * nr`.
+#[inline]
+pub fn accumulate_f32_block_microkernel_checked(
+    isa: SimdIsaLevel,
+    lhs_panel: &[f32],
+    rhs_panel: &[f32],
+    kc: usize,
+    overwrite_dest: bool,
+    acc_buf: &mut [f32; 384],
+) -> LibTpuResult<()> {
+    let mode = if overwrite_dest {
+        MicrokernelAccumMode::BlockOverwrite
+    } else {
+        MicrokernelAccumMode::BlockAccum
+    };
+    dispatch_f32_microkernel_mode(isa, lhs_panel, rhs_panel, kc, mode, acc_buf)
 }
 
 /// Scalar portable 20-round Threefry `2x32` bijection for a single `(c0, c1)` counter pair
@@ -3182,23 +3857,38 @@ mod tests {
             }
         }
 
-        // Cover `convert_f32_bytes_to_bf16_fast` small + parallel (`>= 262_144` elements) NaN and finite branches
-        let mut small_f32 = Vec::with_capacity(12);
+        // Cover `convert_f32_bytes_to_bf16_fast` small + parallel (`>= 262_144` elements), aligned + unaligned, NaN + finite
+        let mut small_f32 = Vec::with_capacity(13);
+        small_f32.push(0xFF_u8);
         small_f32.extend_from_slice(&f32::NAN.to_le_bytes());
         small_f32.extend_from_slice(&1.5_f32.to_le_bytes());
         small_f32.extend_from_slice(&(-2.25_f32).to_le_bytes());
-        let small_bf16 = convert_f32_bytes_to_bf16_fast(&small_f32);
-        assert_eq!(small_bf16.len(), 6);
+        let small_unaligned_bf16 =
+            convert_f32_bytes_to_bf16_fast(small_f32.get(1..).unwrap_or(&[]));
+        assert_eq!(small_unaligned_bf16.len(), 6);
+        let small_aligned_bf16 =
+            convert_f32_bytes_to_bf16_fast(small_f32.get(4..12).unwrap_or(&[]));
+        assert_eq!(small_aligned_bf16.len(), 4);
 
-        let mut large_f32 = vec![0_u8; 262_144 * 4];
+        let mut large_f32 = vec![0_u8; 262_144 * 4 + 1];
         if let Some(s0) = large_f32.get_mut(0..4) {
             s0.copy_from_slice(&f32::NAN.to_le_bytes());
         }
         if let Some(s1) = large_f32.get_mut(4..8) {
             s1.copy_from_slice(&1.75_f32.to_le_bytes());
         }
-        let large_bf16 = convert_f32_bytes_to_bf16_fast(&large_f32);
+        let large_bf16 =
+            convert_f32_bytes_to_bf16_fast(large_f32.get(..262_144 * 4).unwrap_or(&[]));
         assert_eq!(large_bf16.len(), 262_144 * 2);
+        if let Some(u0) = large_f32.get_mut(1..5) {
+            u0.copy_from_slice(&f32::NAN.to_le_bytes());
+        }
+        if let Some(u1) = large_f32.get_mut(5..9) {
+            u1.copy_from_slice(&1.75_f32.to_le_bytes());
+        }
+        let large_unaligned_bf16 =
+            convert_f32_bytes_to_bf16_fast(large_f32.get(1..).unwrap_or(&[]));
+        assert_eq!(large_unaligned_bf16.len(), 262_144 * 2);
         let fp8_bulk = convert_bf16_bytes_to_f8e4m3fn_fast(&large_bf16);
         assert_eq!(fp8_bulk.len(), 262_144);
 
@@ -3294,7 +3984,6 @@ mod tests {
             .collect();
         let kc_pairs = kc_pairs as usize;
         let mut c_bf16_scalar = [0.125_f32; 384];
-        let mut c_bf16_simd = [0.125_f32; 384];
         assert!(
             dispatch_packed_bf16_pair_microkernel_checked(
                 SimdIsaLevel::ScalarPortable,
@@ -3305,18 +3994,84 @@ mod tests {
             )
             .is_ok()
         );
-        assert!(
-            dispatch_packed_bf16_pair_microkernel_checked(
-                SimdIsaLevel::X86Avx512Fp16Fp8,
-                &lhs_pairs,
-                &rhs_pairs,
-                kc_pairs,
-                &mut c_bf16_simd,
-            )
-            .is_ok()
-        );
-        for (&a, &b) in c_bf16_scalar.iter().zip(c_bf16_simd.iter()) {
-            assert!((a - b).abs() <= 1e-4);
+        for isa in [
+            SimdIsaLevel::ScalarPortable,
+            SimdIsaLevel::Aarch64Neon,
+            SimdIsaLevel::Aarch64NeonBf16,
+            SimdIsaLevel::X86Avx2Fma,
+            SimdIsaLevel::X86Avx512Bf16,
+            SimdIsaLevel::X86Avx512Fp16Fp8,
+        ] {
+            let mut c_bf16_simd = [0.125_f32; 384];
+            assert!(
+                dispatch_packed_bf16_pair_microkernel_checked(
+                    isa,
+                    &lhs_pairs,
+                    &rhs_pairs,
+                    kc_pairs,
+                    &mut c_bf16_simd,
+                )
+                .is_ok()
+            );
+            for (&a, &b) in c_bf16_scalar.iter().zip(c_bf16_simd.iter()) {
+                assert!((a - b).abs() <= 1e-4);
+            }
+
+            let mut acc_blk = [9.0_f32; 384];
+            assert!(
+                accumulate_bf16_pair_block_12x32_checked(
+                    isa,
+                    &lhs_pairs,
+                    &rhs_pairs,
+                    kc_pairs,
+                    true,
+                    &mut acc_blk,
+                )
+                .is_ok()
+            );
+            assert!(
+                accumulate_bf16_pair_block_12x32_checked(
+                    isa,
+                    &lhs_pairs,
+                    &rhs_pairs,
+                    kc_pairs,
+                    false,
+                    &mut acc_blk,
+                )
+                .is_ok()
+            );
+            for (&got, &sc) in acc_blk.iter().zip(c_bf16_scalar.iter()) {
+                let expected = (sc - 0.125_f32) * 2.0_f32;
+                assert!((got - expected).abs() <= 2e-4);
+            }
+
+            let (mr, nr) = isa.microkernel_tile_mr_nr();
+            let f32_a = vec![0.5_f32; 4 * mr];
+            let f32_b = vec![0.25_f32; 4 * nr];
+            let mut f32_acc = [7.0_f32; 384];
+            assert!(
+                accumulate_f32_block_microkernel_checked(
+                    isa,
+                    &f32_a,
+                    &f32_b,
+                    4,
+                    true,
+                    &mut f32_acc
+                )
+                .is_ok()
+            );
+            assert!(
+                accumulate_f32_block_microkernel_checked(
+                    isa,
+                    &f32_a,
+                    &f32_b,
+                    4,
+                    false,
+                    &mut f32_acc,
+                )
+                .is_ok()
+            );
+            assert!((f32_acc.first().copied().unwrap_or(0.0) - 1.0_f32).abs() <= 1e-6);
         }
 
         let mut test_f32: Vec<f32> = (0_i16..67)

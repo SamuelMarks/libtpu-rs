@@ -996,6 +996,35 @@ impl SyscallProvider for VirtualVfioGasketDevice {
         completion_seq: u32,
         signal_irq: bool,
     ) -> LibTpuResult<Option<u64>> {
+        Ok(self
+            .try_fast_execute_imem_with_cached_outputs(
+                device_id,
+                imem_base,
+                imem_len,
+                cmem_len,
+                sc_len,
+                inputs,
+                outputs,
+                completion_seq,
+                signal_irq,
+                0,
+            )?
+            .map(|(sync, _)| sync))
+    }
+
+    fn try_fast_execute_imem_with_cached_outputs(
+        &self,
+        device_id: DeviceId,
+        imem_base: u64,
+        imem_len: usize,
+        cmem_len: usize,
+        sc_len: usize,
+        inputs: &[(u64, usize)],
+        outputs: &[(u64, usize)],
+        completion_seq: u32,
+        signal_irq: bool,
+        max_cached_bytes: usize,
+    ) -> LibTpuResult<Option<(u64, Option<crate::hal::CachedProgramOutputs>)>> {
         let actual_imem = imem_base.max(HBM_IMEM_TENSORCORE_BASE);
         let (generation, hbm, fabric, base_cycle, initial_cursor) = {
             let mut st = self.state.lock();
@@ -1008,20 +1037,22 @@ impl SyscallProvider for VirtualVfioGasketDevice {
             (g, h, f, bc, tc)
         };
         let mut cursor_copy = initial_cursor;
-        let summary = ArchitecturalBitStreamEngine::execute_from_hbm(
-            generation,
-            device_id,
-            &hbm,
-            Some(&fabric),
-            actual_imem,
-            imem_len,
-            cmem_len,
-            sc_len,
-            inputs,
-            outputs,
-            base_cycle,
-            &mut cursor_copy,
-        )?;
+        let (summary, cached_outs) =
+            ArchitecturalBitStreamEngine::execute_from_hbm_with_cached_outputs(
+                generation,
+                device_id,
+                &hbm,
+                Some(&fabric),
+                actual_imem,
+                imem_len,
+                cmem_len,
+                sc_len,
+                inputs,
+                outputs,
+                base_cycle,
+                &mut cursor_copy,
+                max_cached_bytes,
+            )?;
         let trace_delta = cursor_copy.wrapping_sub(initial_cursor);
         let mut st = self.state.lock();
         let next_cursor = st.trace_cursor.wrapping_add(trace_delta);
@@ -1069,7 +1100,7 @@ impl SyscallProvider for VirtualVfioGasketDevice {
             st.signal_queue_os_eventfd(0);
         }
         drop(st);
-        Ok(Some(merged_sync))
+        Ok(Some((merged_sync, cached_outs)))
     }
 
     fn try_fast_dma_h2d(
@@ -1135,6 +1166,22 @@ impl SyscallProvider for VirtualVfioGasketDevice {
             drop(st);
             (s, d, ro, rb, ms)
         };
+        let page_mask = (super::core_engine::HBM_PAGE_BYTES as u64) - 1;
+        let periodic_hit = if (dst_hbm_addr & page_mask) == 0 {
+            let mut src_guard = src_store.lock();
+            let hit = src_guard.exact_periodic_slab(src_hbm_addr, byte_len);
+            if hit.is_some() {
+                src_guard.write_bytes(ring_off, &rec_bytes);
+            }
+            drop(src_guard);
+            hit
+        } else {
+            None
+        };
+        if let Some(ps) = periodic_hit {
+            dst_store.lock().insert_periodic_slab(dst_hbm_addr, ps);
+            return Some(merged_sync);
+        }
         let payload = {
             let mut src_guard = src_store.lock();
             let bytes = src_guard.read_bytes(src_hbm_addr, byte_len);
@@ -1144,5 +1191,51 @@ impl SyscallProvider for VirtualVfioGasketDevice {
         };
         dst_store.lock().write_owned_bytes(dst_hbm_addr, payload);
         Some(merged_sync)
+    }
+}
+
+#[cfg(test)]
+#[cfg_attr(coverage_nightly, coverage(off))]
+mod tests {
+    //! Unit tests for [`VirtualVfioGasketDevice`] fast-path page-aligned D2D DMA transfers.
+
+    use super::*;
+    use crate::hal::emulator::core_engine::PeriodicHbmSlab;
+
+    /// Exercises `try_fast_dma_d2d` when `dst_hbm_addr` is `4 KiB`-page-aligned across both
+    /// non-periodic (`exact_periodic_slab == None`) and periodic (`exact_periodic_slab == Some`) sources.
+    #[test]
+    fn test_fast_dma_d2d_page_aligned_periodic_and_regular() {
+        let dev = VirtualVfioGasketDevice::new(TpuGeneration::V5e, 2, VirtualIciTorusFabric::new());
+
+        // 1. Page-aligned `dst_hbm_addr` without a periodic slab at `src_hbm_addr` (`hit.is_some() == false`)
+        let _ = dev.try_fast_dma_h2d(DeviceId(0), 0x0200_0000, &[0xAB_u8; 64], 1);
+        let sync_reg =
+            dev.try_fast_dma_d2d(DeviceId(0), 0x0200_0000, DeviceId(1), 0x0400_0000, 64, 2);
+        assert_eq!(sync_reg, Some(2));
+        let mut reg_out = [0_u8; 4];
+        let _ = dev.try_fast_dma_d2h(DeviceId(1), 0x0400_0000, &mut reg_out, 3);
+        assert_eq!(reg_out, [0xAB, 0xAB, 0xAB, 0xAB]);
+
+        // 2. Page-aligned `dst_hbm_addr` with an exact `PeriodicHbmSlab` at `src_hbm_addr` (`hit.is_some() == true`)
+        {
+            let hbm0 = dev.chip_hbm(DeviceId(0));
+            hbm0.lock().insert_periodic_slab(
+                0x0500_0000,
+                PeriodicHbmSlab {
+                    elem_count: 1024,
+                    elem_bytes: 4,
+                    period_elems: 1,
+                    root_is_f32: false,
+                    period_bytes: vec![0x11, 0x22, 0x33, 0x44],
+                },
+            );
+        }
+        let sync_per =
+            dev.try_fast_dma_d2d(DeviceId(0), 0x0500_0000, DeviceId(1), 0x0600_0000, 4096, 4);
+        assert_eq!(sync_per, Some(4));
+        let mut per_out = [0_u8; 4];
+        let _ = dev.try_fast_dma_d2h(DeviceId(1), 0x0600_0000, &mut per_out, 5);
+        assert_eq!(per_out, [0x11, 0x22, 0x33, 0x44]);
     }
 }

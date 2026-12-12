@@ -916,7 +916,74 @@ mod tests {
             };
             assert!(PJRT_Buffer_CopyToDevice(ptr::addr_of_mut!(c2d_null_mem).cast()).is_null());
             assert!(!c2d_null_mem.dst_buffer.is_null());
+            let mut ok_uptr = crate::pjrt_types::PJRT_Buffer_UnsafePointer_Args {
+                struct_size: size_of::<crate::pjrt_types::PJRT_Buffer_UnsafePointer_Args>(),
+                extension_start: ptr::null_mut(),
+                buffer: c2d_null_mem.dst_buffer,
+                buffer_pointer: 0,
+            };
+            assert!(PJRT_Buffer_UnsafePointer(ptr::addr_of_mut!(ok_uptr).cast()).is_null());
             libtpu_rs_buffer_destroy(c2d_null_mem.dst_buffer);
+
+            // Exercise `flush_dirty_hbm_if_needed` error propagation across `UnsafePointer`,
+            // `OpaqueDeviceMemoryDataPointer`, and `PJRT_RawBuffer_CreateRawAliasOfBuffer`.
+            for mode in 0..3_u8 {
+                let _ = (*buf_in).inner.to_host_bytes();
+                let mut c2d_err_case = crate::pjrt_types::PJRT_Buffer_CopyToDevice_Args {
+                    struct_size: size_of::<crate::pjrt_types::PJRT_Buffer_CopyToDevice_Args>(),
+                    extension_start: ptr::null_mut(),
+                    buffer: buf_in,
+                    dst_device: first_dev,
+                    dst_buffer: ptr::null_mut(),
+                };
+                assert!(PJRT_Buffer_CopyToDevice(ptr::addr_of_mut!(c2d_err_case).cast()).is_null());
+                let dirty_ptr = c2d_err_case.dst_buffer;
+                let _ = cli_ref.inner.hal.deallocate_device_memory(
+                    (*dirty_ptr).inner.device_id,
+                    (*dirty_ptr).inner.address,
+                );
+                let err_ptr = match mode {
+                    0 => {
+                        let mut u_args = crate::pjrt_types::PJRT_Buffer_UnsafePointer_Args {
+                            struct_size: size_of::<crate::pjrt_types::PJRT_Buffer_UnsafePointer_Args>(
+                            ),
+                            extension_start: ptr::null_mut(),
+                            buffer: dirty_ptr,
+                            buffer_pointer: 0,
+                        };
+                        PJRT_Buffer_UnsafePointer(ptr::addr_of_mut!(u_args).cast())
+                    }
+                    1 => {
+                        let mut o_args =
+                            crate::pjrt_types::PJRT_Buffer_OpaqueDeviceMemoryDataPointer_Args {
+                                struct_size: size_of::<
+                                    crate::pjrt_types::PJRT_Buffer_OpaqueDeviceMemoryDataPointer_Args,
+                                >(),
+                                extension_start: ptr::null_mut(),
+                                buffer: dirty_ptr,
+                                device_memory_ptr: ptr::null_mut(),
+                            };
+                        PJRT_Buffer_OpaqueDeviceMemoryDataPointer(ptr::addr_of_mut!(o_args).cast())
+                    }
+                    _ => {
+                        let mut r_args =
+                            crate::extensions::PJRT_RawBuffer_CreateViewOfDeviceBuffer_Args {
+                                struct_size: size_of::<
+                                    crate::extensions::PJRT_RawBuffer_CreateViewOfDeviceBuffer_Args,
+                                >(),
+                                extension_start: ptr::null_mut(),
+                                buffer: dirty_ptr,
+                                raw_buffer_out: ptr::null_mut(),
+                            };
+                        crate::extensions::PJRT_RawBuffer_CreateRawAliasOfBuffer(
+                            ptr::addr_of_mut!(r_args).cast(),
+                        )
+                    }
+                };
+                assert!(!err_ptr.is_null());
+                drop(Box::from_raw(err_ptr));
+                libtpu_rs_buffer_destroy(dirty_ptr);
+            }
 
             let mut del_b_args = crate::pjrt_types::PJRT_Buffer_Destroy_Args {
                 struct_size: size_of::<crate::pjrt_types::PJRT_Buffer_Destroy_Args>(),
