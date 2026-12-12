@@ -2061,6 +2061,9 @@ fn lower_single_mlir_operation(
             Some(MlirAttribute::DenseElements(de)) => {
                 de.tensor_type.as_ref().map(RankedTensorType::to_shape)
             }
+            Some(MlirAttribute::BorrowedDenseSlab { tensor_type, .. }) => {
+                tensor_type.as_ref().map(RankedTensorType::to_shape)
+            }
             _ => None,
         })
         .or_else(|| op.signature.inputs.last().and_then(MlirType::to_shape))
@@ -2491,26 +2494,49 @@ fn build_instruction_attrs_from_ast(
         attrs.send_recv_channel_id = i64::try_from(cid).unwrap_or(0);
     }
 
-    if let Some(MlirAttribute::DenseElements(de)) = op.attributes.get("value") {
-        let out_sh = de
-            .tensor_type
-            .as_ref()
-            .map_or_else(|| out_shape.clone(), RankedTensorType::to_shape);
-        let elem_type = out_sh.element_type;
-        attrs.output_shape = Some(out_sh.clone());
-        if out_sh.element_count() == 0 {
-            attrs.constant_bytes = Vec::new();
-        } else if let Some(raw) = &de.raw_bytes {
-            attrs.constant_bytes.clone_from(raw);
-        } else {
-            let count = out_sh.element_count().max(de.values_f64.len());
-            let expanded = if de.values_f64.len() == 1 && count > 1 {
-                vec![de.values_f64.first().copied().unwrap_or(0.0); count]
+    match op.attributes.get("value") {
+        Some(MlirAttribute::BorrowedDenseSlab { slab, tensor_type }) => {
+            let out_sh = tensor_type
+                .as_ref()
+                .map_or_else(|| out_shape.clone(), RankedTensorType::to_shape);
+            attrs.output_shape = Some(out_sh.clone());
+            if out_sh.element_count() == 0 {
+                attrs.constant_bytes = Vec::new();
             } else {
-                de.values_f64.clone()
-            };
-            attrs.constant_bytes = elem_type.pack_from_f64_slice(&expanded);
+                attrs.constant_slab = Some(slab.clone());
+            }
         }
+        Some(MlirAttribute::DenseElements(de)) => {
+            let out_sh = de
+                .tensor_type
+                .as_ref()
+                .map_or_else(|| out_shape.clone(), RankedTensorType::to_shape);
+            let elem_type = out_sh.element_type;
+            attrs.output_shape = Some(out_sh.clone());
+            if out_sh.element_count() == 0 {
+                attrs.constant_bytes = Vec::new();
+            } else if let Some(raw) = &de.raw_bytes {
+                if raw.len() >= super::ast::ZERO_COPY_DENSE_SLAB_MIN_BYTES {
+                    attrs.constant_slab = Some(super::ast::AlignedTensorSlab::from_slice(raw));
+                } else {
+                    attrs.constant_bytes.clone_from(raw);
+                }
+            } else {
+                let count = out_sh.element_count().max(de.values_f64.len());
+                let expanded = if de.values_f64.len() == 1 && count > 1 {
+                    vec![de.values_f64.first().copied().unwrap_or(0.0); count]
+                } else {
+                    de.values_f64.clone()
+                };
+                let packed = elem_type.pack_from_f64_slice(&expanded);
+                if packed.len() >= super::ast::ZERO_COPY_DENSE_SLAB_MIN_BYTES {
+                    attrs.constant_slab = Some(super::ast::AlignedTensorSlab::from_vec(packed));
+                } else {
+                    attrs.constant_bytes = packed;
+                }
+            }
+        }
+        _ => {}
     }
     if let Some(MlirAttribute::DotDimensionNumbers(dot)) =
         op.attributes.get("dot_dimension_numbers")
@@ -3063,16 +3089,21 @@ fn verify_region_semantics(
     Ok(())
 }
 
-/// Parses a textual XLA HLO or MLIR source string into a unified [`AstModule`].
+/// Parses a textual XLA HLO or MLIR source string into a unified [`AstModule`], binding any
+/// zero-copy `borrowed_slabs` handles without copying payload bytes.
 ///
 /// # Arguments
 ///
 /// * `text` - Source text (MLIR or XLA HLO).
+/// * `borrowed_slabs` - Zero-copy ref-counted [`super::ast::AlignedTensorSlab`] table.
 ///
 /// # Errors
 ///
-/// Returns [`LibTpuError`] if lexing or recursive-descent parsing fails.
-pub fn parse_unified_ast_module(text: &str) -> LibTpuResult<AstModule> {
+/// Returns [`LibTpuError`] if lexing, recursive-descent parsing, or resource validation fails.
+pub fn parse_unified_ast_module_with_slabs(
+    text: &str,
+    borrowed_slabs: &BTreeMap<String, super::ast::AlignedTensorSlab>,
+) -> LibTpuResult<AstModule> {
     HloLexer::validate_syntax(text)?;
     let spanned = HloLexer::tokenize_spanned(text);
     let is_hlo = spanned.iter().any(|st| {
@@ -3085,8 +3116,21 @@ pub fn parse_unified_ast_module(text: &str) -> LibTpuResult<AstModule> {
         let mut hlo_parser = HloTextParser::new(&spanned);
         hlo_parser.parse_hlo_module()
     } else {
-        super::parser::parse_mlir_ast_from_spanned(&spanned)
+        super::parser::parse_mlir_ast_from_spanned_with_slabs(&spanned, borrowed_slabs)
     }
+}
+
+/// Parses a textual XLA HLO or MLIR source string into a unified [`AstModule`].
+///
+/// # Arguments
+///
+/// * `text` - Source text (MLIR or XLA HLO).
+///
+/// # Errors
+///
+/// Returns [`LibTpuError`] if lexing or recursive-descent parsing fails.
+pub fn parse_unified_ast_module(text: &str) -> LibTpuResult<AstModule> {
+    parse_unified_ast_module_with_slabs(text, &BTreeMap::new())
 }
 
 #[cfg(test)]
@@ -3233,6 +3277,119 @@ mod sort_comparator_tests {
         assert!(sdy_parsed.bundles.iter().any(|b| {
             b.opcode == TpuOpCode::Identity && b.attrs.custom_call_target == "SPMDShardToFullShape"
         }));
+        Ok(())
+    }
+
+    /// Builds a `stablehlo.constant` [`AstOperation`] with an empty result signature for fallback shape tests.
+    ///
+    /// # Arguments
+    ///
+    /// * `name` - SSA result name (e.g., `"%c0"`).
+    /// * `val` - Constant `"value"` [`MlirAttribute`].
+    fn make_untyped_const_op(name: &str, val: MlirAttribute) -> AstOperation {
+        let mut attributes = BTreeMap::new();
+        attributes.insert(String::from("value"), val);
+        AstOperation {
+            results: vec![crate::compiler::ast::AstOpResult {
+                name: String::from(name),
+                count: 1,
+            }],
+            dialect: DialectKind::StableHlo,
+            mnemonic: String::from("constant"),
+            op_kind: AstOpKind::HardwareOp(TpuOpCode::Constant),
+            operands: Vec::new(),
+            regions: Vec::new(),
+            successors: Vec::new(),
+            attributes,
+            signature: AstFunctionType {
+                inputs: Vec::new(),
+                results: Vec::new(),
+            },
+            location: None,
+            span: TokenSpan::default(),
+        }
+    }
+
+    /// Verifies constant lowering across [`MlirAttribute::BorrowedDenseSlab`] (`Some`/`None`/zero-element
+    /// `tensor_type`) and `>= 4 KiB` raw/packed [`MlirAttribute::DenseElements`] payloads.
+    #[test]
+    fn test_constant_slab_and_large_dense_elements_lowering() -> LibTpuResult<()> {
+        use crate::compiler::ast::{
+            AlignedTensorSlab, DenseElementsAttr, ZERO_COPY_DENSE_SLAB_MIN_BYTES,
+        };
+
+        let rt = |dim: i64| RankedTensorType {
+            dims: vec![DimensionSize::Static(dim)],
+            element_type: ElementType::F32,
+            encoding: None,
+            layout: None,
+        };
+        let slab_4k = AlignedTensorSlab::from_vec(vec![0_u8; ZERO_COPY_DENSE_SLAB_MIN_BYTES]);
+        let ops = vec![
+            make_untyped_const_op(
+                "%c0",
+                MlirAttribute::DenseElements(DenseElementsAttr {
+                    values_f64: vec![1.0; 4],
+                    raw_bytes: None,
+                    is_splat: false,
+                    tensor_type: Some(rt(4)),
+                }),
+            ),
+            make_untyped_const_op(
+                "%c1",
+                MlirAttribute::BorrowedDenseSlab {
+                    slab: slab_4k.clone(),
+                    tensor_type: Some(rt(4)),
+                },
+            ),
+            make_untyped_const_op(
+                "%c2",
+                MlirAttribute::BorrowedDenseSlab {
+                    slab: slab_4k.clone(),
+                    tensor_type: None,
+                },
+            ),
+            make_untyped_const_op(
+                "%c3",
+                MlirAttribute::BorrowedDenseSlab {
+                    slab: slab_4k,
+                    tensor_type: Some(rt(0)),
+                },
+            ),
+            make_untyped_const_op(
+                "%c4",
+                MlirAttribute::DenseElements(DenseElementsAttr {
+                    values_f64: vec![1.0],
+                    raw_bytes: Some(vec![0_u8; ZERO_COPY_DENSE_SLAB_MIN_BYTES]),
+                    is_splat: false,
+                    tensor_type: Some(rt(1024)),
+                }),
+            ),
+            make_untyped_const_op(
+                "%c5",
+                MlirAttribute::DenseElements(DenseElementsAttr {
+                    values_f64: vec![2.0],
+                    raw_bytes: None,
+                    is_splat: true,
+                    tensor_type: Some(rt(1024)),
+                }),
+            ),
+        ];
+        let ast = AstModule {
+            name: Some(String::from("slab_constants")),
+            top_level_operations: ops,
+            ..AstModule::default()
+        };
+        let lowered = lower_ast_module_to_parsed_hlo(&ast)?;
+        assert_eq!(lowered.bundles.len(), 6);
+        assert_eq!(
+            lowered
+                .bundles
+                .iter()
+                .filter(|b| b.attrs.constant_slab.is_some())
+                .count(),
+            4
+        );
         Ok(())
     }
 }

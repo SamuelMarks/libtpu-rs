@@ -40,43 +40,52 @@ pub enum SimdIsaLevel {
     /// `x86_64` `AVX2` + `FMA` `256`-bit (`_mm256_fmadd_ps`) `6x16` micro-kernel (`3`).
     #[display("x86_avx2_fma")]
     X86Avx2Fma = 3,
-    /// `x86_64` `AVX-512F` + `AVX512_BF16` `512`-bit `12x32` micro-kernel (`4`).
+    /// `x86_64` `AVX-512F/BW/VL` `512`-bit (`_mm512_fmadd_ps` + `_mm512_cvtepu16_epi32`) `12x32` micro-kernel (`4`, Cascade/Ice Lake `v4`/`v5e`).
+    #[display("x86_avx512_fma")]
+    X86Avx512Fma = 4,
+    /// `x86_64` `AVX-512F` + `AVX512_BF16` `512`-bit `12x32` micro-kernel (`5`).
     #[display("x86_avx512_bf16")]
-    X86Avx512Bf16 = 4,
-    /// `x86_64` `AVX-512F` + `AVX-512BW/VL` + `BF16/FP16/FP8` `12x32` micro-kernel (`5`).
+    X86Avx512Bf16 = 5,
+    /// `x86_64` `AVX-512F` + `AVX-512BW/VL` + `BF16/FP16/FP8` `12x32` micro-kernel (`6`).
     #[display("x86_avx512_fp16_fp8")]
-    X86Avx512Fp16Fp8 = 5,
+    X86Avx512Fp16Fp8 = 6,
+    /// `x86_64` Intel `AMX-BF16` (`tdpbf16ps` `32x32x32` / `12x32`) tile matrix micro-kernel (`7`, Sapphire/Emerald Rapids `v5p`/`v6e`).
+    #[display("x86_amx_bf16")]
+    X86AmxBf16 = 7,
 }
 
-/// Probes host CPU SIMD feature flags `(arch, has_base_simd, has_bf16_simd, has_fp16_fp8_simd)` without branching.
+/// Probes host CPU SIMD feature flags `(arch, has_base_simd, has_avx512_fma, has_bf16_simd, has_fp16_fp8_simd, has_amx_bf16)`.
 #[cfg(target_arch = "aarch64")]
-fn probe_host_cpu_features() -> (&'static str, bool, bool, bool) {
+fn probe_host_cpu_features() -> (&'static str, bool, bool, bool, bool, bool) {
     let has_neon = std::arch::is_aarch64_feature_detected!("neon");
     let has_bf16 = std::arch::is_aarch64_feature_detected!("bf16");
-    ("aarch64", has_neon, has_bf16, false)
+    ("aarch64", has_neon, false, has_bf16, false, false)
 }
 
-/// Probes host CPU SIMD feature flags `(arch, has_base_simd, has_bf16_simd, has_fp16_fp8_simd)` without branching.
+/// Probes host CPU SIMD feature flags `(arch, has_base_simd, has_avx512_fma, has_bf16_simd, has_fp16_fp8_simd, has_amx_bf16)`.
 #[cfg(target_arch = "x86_64")]
-fn probe_host_cpu_features() -> (&'static str, bool, bool, bool) {
+fn probe_host_cpu_features() -> (&'static str, bool, bool, bool, bool, bool) {
     let has_avx2 = std::arch::is_x86_feature_detected!("avx2");
     let has_fma = std::arch::is_x86_feature_detected!("fma");
     let has_avx512f = std::arch::is_x86_feature_detected!("avx512f");
     let has_avx512_bf16 = std::arch::is_x86_feature_detected!("avx512bf16");
     let has_avx512_bw_vl = std::arch::is_x86_feature_detected!("avx512bw")
         & std::arch::is_x86_feature_detected!("avx512vl");
+    let has_amx_bf16 = crate::hal::HostAmxTileLifecycle::process_amx_bf16_ready();
     (
         "x86_64",
         has_avx2 & has_fma,
         has_avx512f,
+        has_avx512f & has_avx512_bf16,
         has_avx512f & has_avx512_bf16 & has_avx512_bw_vl,
+        has_avx512f & has_avx512_bf16 & has_amx_bf16,
     )
 }
 
 /// Fallback host CPU SIMD feature probe on non-`aarch64` / non-`x86_64` targets.
 #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
-const fn probe_host_cpu_features() -> (&'static str, bool, bool, bool) {
-    (std::env::consts::ARCH, false, false, false)
+const fn probe_host_cpu_features() -> (&'static str, bool, bool, bool, bool, bool) {
+    (std::env::consts::ARCH, false, false, false, false, false)
 }
 
 impl SimdIsaLevel {
@@ -84,7 +93,7 @@ impl SimdIsaLevel {
     ///
     /// # Arguments
     ///
-    /// * `raw` - Raw SIMD level discriminant (`0..=5`).
+    /// * `raw` - Raw SIMD level discriminant (`0..=7`).
     #[must_use]
     pub const fn from_raw(raw: u8) -> Self {
         match raw {
@@ -92,8 +101,10 @@ impl SimdIsaLevel {
             1 => Self::Aarch64Neon,
             2 => Self::Aarch64NeonBf16,
             3 => Self::X86Avx2Fma,
-            4 => Self::X86Avx512Bf16,
-            _ => Self::X86Avx512Fp16Fp8,
+            4 => Self::X86Avx512Fma,
+            5 => Self::X86Avx512Bf16,
+            6 => Self::X86Avx512Fp16Fp8,
+            _ => Self::X86AmxBf16,
         }
     }
 
@@ -110,7 +121,87 @@ impl SimdIsaLevel {
             Self::ScalarPortable => (4, 8),
             Self::Aarch64Neon | Self::Aarch64NeonBf16 => (8, 12),
             Self::X86Avx2Fma => (6, 16),
-            Self::X86Avx512Bf16 | Self::X86Avx512Fp16Fp8 => (12, 32),
+            Self::X86Avx512Fma
+            | Self::X86Avx512Bf16
+            | Self::X86Avx512Fp16Fp8
+            | Self::X86AmxBf16 => (12, 32),
+        }
+    }
+
+    /// Returns `true` when this [`SimdIsaLevel`] dispatches `BF16` and `FP8` contractions directly
+    /// over `2`-byte/element `bf16x2` (`u32`) panels without `f32` panel promotion.
+    #[must_use]
+    pub const fn uses_fused_bf16_pair_gemm(self) -> bool {
+        matches!(
+            self,
+            Self::Aarch64NeonBf16
+                | Self::X86Avx2Fma
+                | Self::X86Avx512Fma
+                | Self::X86Avx512Bf16
+                | Self::X86Avx512Fp16Fp8
+                | Self::X86AmxBf16
+        )
+    }
+
+    /// Parses a symbolic `--xla_tpu_host_isa=<name>` flag value into [`SimdIsaLevel`].
+    ///
+    /// # Arguments
+    ///
+    /// * `name` - Symbolic ISA level string (e.g., `"x86_amx_bf16"`, `"x86_avx512_fma"`, `"aarch64_neon_bf16"`, `"scalar_portable"`).
+    #[must_use]
+    pub fn parse_flag_name(name: &str) -> Option<Self> {
+        match name.trim() {
+            "scalar_portable" => Some(Self::ScalarPortable),
+            "aarch64_neon" => Some(Self::Aarch64Neon),
+            "aarch64_neon_bf16" => Some(Self::Aarch64NeonBf16),
+            "x86_avx2_fma" => Some(Self::X86Avx2Fma),
+            "x86_avx512_fma" => Some(Self::X86Avx512Fma),
+            "x86_avx512_bf16" => Some(Self::X86Avx512Bf16),
+            "x86_avx512_fp16_fp8" => Some(Self::X86Avx512Fp16Fp8),
+            "x86_amx_bf16" => Some(Self::X86AmxBf16),
+            _ => None,
+        }
+    }
+
+    /// Resolves `--xla_tpu_host_isa` against `amx_port`, degrading cleanly to [`Self::X86Avx512Bf16`]
+    /// on automatic detection when `XTILEDATA` permission is denied, and returning
+    /// [`LibTpuError::AmxTileConfigurationError`] when `x86_amx_bf16` is explicitly forced.
+    ///
+    /// # Arguments
+    ///
+    /// * `explicit_flag` - Optional `--xla_tpu_host_isa` value (`None` or `"auto"` selects automatic probing).
+    /// * `amx_port` - [`crate::hal::AmxTileLifecyclePort`] managing OS `XTILEDATA` permission.
+    /// * `fallback_isa` - Non-AMX host [`SimdIsaLevel`] used when `AMX` degrades under `"auto"`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LibTpuError::AmxTileConfigurationError`] when `explicit_flag == Some("x86_amx_bf16")`
+    /// and `amx_port.request_xtiledata_permission()` fails, or [`LibTpuError::InvalidArgument`] on an unknown ISA name.
+    pub fn resolve_configured_host_isa<P: crate::hal::AmxTileLifecyclePort>(
+        explicit_flag: Option<&str>,
+        amx_port: &P,
+        fallback_isa: Self,
+    ) -> LibTpuResult<Self> {
+        match explicit_flag.map(str::trim) {
+            None | Some("" | "auto") => {
+                if amx_port.cpu_supports_amx_bf16()
+                    && amx_port.request_xtiledata_permission().is_ok()
+                {
+                    Ok(Self::X86AmxBf16)
+                } else {
+                    Ok(fallback_isa)
+                }
+            }
+            Some("x86_amx_bf16") => {
+                let _ = amx_port.request_xtiledata_permission()?;
+                Ok(Self::X86AmxBf16)
+            }
+            Some(other) => {
+                Self::parse_flag_name(other).ok_or_else(|| LibTpuError::InvalidArgument {
+                    parameter: "xla_tpu_host_isa",
+                    reason: format!("Unsupported --xla_tpu_host_isa value '{other}'"),
+                })
+            }
         }
     }
 
@@ -142,22 +233,47 @@ impl SimdIsaLevel {
         has_bf16_simd: bool,
         has_fp16_fp8_simd: bool,
     ) -> Self {
+        let mut mask = HostSimdFeatureMask::empty();
+        if has_base_simd {
+            mask |= HostSimdFeatureMask::BASE_SIMD;
+        }
+        if has_bf16_simd {
+            mask |= HostSimdFeatureMask::BF16_SIMD;
+        }
+        if has_fp16_fp8_simd {
+            mask |= HostSimdFeatureMask::FP16_FP8_SIMD;
+        }
+        Self::resolve_for_matrix_capabilities(arch, mask)
+    }
+
+    /// Pure deterministic selector mapping `(arch, features)` to [`SimdIsaLevel`].
+    ///
+    /// # Arguments
+    ///
+    /// * `arch` - Target CPU architecture identifier (`"aarch64"`, `"x86_64"`, etc.).
+    /// * `features` - Strongly-typed [`HostSimdFeatureMask`] capability bitset.
+    #[must_use]
+    pub fn resolve_for_matrix_capabilities(arch: &str, features: HostSimdFeatureMask) -> Self {
         match arch {
             "aarch64" => {
-                if has_bf16_simd {
+                if features.contains(HostSimdFeatureMask::BF16_SIMD) {
                     Self::Aarch64NeonBf16
-                } else if has_base_simd {
+                } else if features.contains(HostSimdFeatureMask::BASE_SIMD) {
                     Self::Aarch64Neon
                 } else {
                     Self::ScalarPortable
                 }
             }
             "x86_64" => {
-                if has_fp16_fp8_simd {
+                if features.contains(HostSimdFeatureMask::AMX_BF16) {
+                    Self::X86AmxBf16
+                } else if features.contains(HostSimdFeatureMask::FP16_FP8_SIMD) {
                     Self::X86Avx512Fp16Fp8
-                } else if has_bf16_simd {
+                } else if features.contains(HostSimdFeatureMask::BF16_SIMD) {
                     Self::X86Avx512Bf16
-                } else if has_base_simd {
+                } else if features.contains(HostSimdFeatureMask::AVX512_FMA) {
+                    Self::X86Avx512Fma
+                } else if features.contains(HostSimdFeatureMask::BASE_SIMD) {
                     Self::X86Avx2Fma
                 } else {
                     Self::ScalarPortable
@@ -172,8 +288,16 @@ impl SimdIsaLevel {
     pub fn detect_host() -> Self {
         static CACHED_HOST_ISA: OnceLock<SimdIsaLevel> = OnceLock::new();
         *CACHED_HOST_ISA.get_or_init(|| {
-            let (arch, has_base, has_bf16, has_fp8) = probe_host_cpu_features();
-            Self::resolve_for_extended_capabilities(arch, has_base, has_bf16, has_fp8)
+            let (arch, has_base, has_avx512_fma, has_bf16, has_fp8, has_amx) =
+                probe_host_cpu_features();
+            let mask = build_host_simd_feature_mask([
+                has_base,
+                has_avx512_fma,
+                has_bf16,
+                has_fp8,
+                has_amx,
+            ]);
+            Self::resolve_for_matrix_capabilities(arch, mask)
         })
     }
 
@@ -188,8 +312,59 @@ impl SimdIsaLevel {
     }
 }
 
+/// Builds a [`HostSimdFeatureMask`] from `[has_base, has_avx512_fma, has_bf16, has_fp8, has_amx]`.
+///
+/// # Arguments
+///
+/// * `flags` - Probed `[has_base, has_avx512_fma, has_bf16, has_fp8, has_amx]` SIMD capability array.
+#[must_use]
+fn build_host_simd_feature_mask(flags: [bool; 5]) -> HostSimdFeatureMask {
+    let [has_base, has_avx512_fma, has_bf16, has_fp8, has_amx] = flags;
+    let mut mask = HostSimdFeatureMask::empty();
+    if has_base {
+        mask |= HostSimdFeatureMask::BASE_SIMD;
+    }
+    if has_avx512_fma {
+        mask |= HostSimdFeatureMask::AVX512_FMA;
+    }
+    if has_bf16 {
+        mask |= HostSimdFeatureMask::BF16_SIMD;
+    }
+    if has_fp8 {
+        mask |= HostSimdFeatureMask::FP16_FP8_SIMD;
+    }
+    if has_amx {
+        mask |= HostSimdFeatureMask::AMX_BF16;
+    }
+    mask
+}
+
 /// Square L1/L2 cache-blocking micro-kernel tile edge dimension (`64x64x64`).
 pub const GEMM_TILE_DIM: usize = 64;
+
+bitflags::bitflags! {
+    /// Strongly-typed host SIMD and matrix-tile capability flags (`HostSimdFeatureMask`).
+    #[repr(transparent)]
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+    pub struct HostSimdFeatureMask: u8 {
+        /// Baseline vector FMA (`ARMv8 NEON` or `x86_64 AVX2+FMA`).
+        const BASE_SIMD = 1_u8 << 0;
+        /// `512`-bit `AVX-512F` FMA without `avx512bf16` (`Cascade Lake` / `Ice Lake`).
+        const AVX512_FMA = 1_u8 << 1;
+        /// Native `BF16` vector dot-product (`ARMv8.6-A FEAT_BF16` or `x86_64 AVX512_BF16`).
+        const BF16_SIMD = 1_u8 << 2;
+        /// `AVX-512BW/VL` byte-LUT `FP8` + `BF16` instructions.
+        const FP16_FP8_SIMD = 1_u8 << 3;
+        /// Intel `AMX-BF16` (`tdpbf16ps`) + OS `XTILEDATA` grant.
+        const AMX_BF16 = 1_u8 << 4;
+    }
+}
+
+std::thread_local! {
+    /// Reusable per-thread L2 `B`-panel scratch buffer (`64 KiB` capacity) eliminating per-call
+    /// heap allocation and zero-initialization on uncached `<= 256x256` `BF16` contractions.
+    static L2_PACK_B_SCRATCH: std::cell::Cell<Vec<u32>> = const { std::cell::Cell::new(Vec::new()) };
+}
 
 /// GotoBLAS/BLIS L2 row-panel blocking factor (`MC = 128`).
 pub const GEMM_MC: usize = 128;
@@ -3062,9 +3237,9 @@ fn pack_panel_a_bf16_pairs(
     );
 }
 
-/// Packs a `kc_len x nc_len` RHS block (`Bf16`, `F8E4M3Fn`, or `F8E5M2`) into interleaved
-/// `[ceil(nc_len / 32), ceil(kc_len / 2), 32]` `bf16x2` (`u32`) panels (`2` bytes/element)
-/// for [`accumulate_bf16_pair_block_12x32_checked`].
+/// Packs a `kc_len x nc_len` RHS block (`Bf16`, `F8E4M3Fn`, or `F8E5M2`) directly into a
+/// pre-allocated `[ceil(nc_len / 32), ceil(kc_len / 2), 32]` `bf16x2` (`u32`) slice (`dst_slice`)
+/// without intermediate heap allocation or `copy_from_slice` bounce.
 ///
 /// # Arguments
 ///
@@ -3076,9 +3251,9 @@ fn pack_panel_a_bf16_pairs(
 /// * `kc_len` - Contracting `K` depth in this `KC` block.
 /// * `nc_len` - Valid column count in this `NC` block.
 /// * `isa` - Selected [`SimdIsaLevel`] for `FP8 -> BF16` vector table unpacking.
-/// * `dst_pairs` - Destination `bf16x2` (`u32`) panel buffer.
+/// * `dst_slice` - Destination `bf16x2` (`u32`) panel slice (`len >= ceil(nc_len / 32) * ceil(kc_len / 2) * 32`).
 #[allow(clippy::too_many_arguments)]
-fn pack_panel_b_bf16_pairs(
+fn pack_panel_b_bf16_pairs_into_slice(
     elem_type: ElementType,
     raw: &[u8],
     base_elem: usize,
@@ -3087,28 +3262,38 @@ fn pack_panel_b_bf16_pairs(
     kc_len: usize,
     nc_len: usize,
     isa: SimdIsaLevel,
-    dst_pairs: &mut Vec<u32>,
+    dst_slice: &mut [u32],
 ) {
     let n_panels = nc_len.div_ceil(32);
     let kc_pairs = kc_len.div_ceil(2);
     let panel_words = kc_pairs * 32;
-    dst_pairs.clear();
-    dst_pairs.resize(n_panels * panel_words, 0_u32);
     if panel_words == 0 {
         return;
     }
     let mut row_even = [0_u16; 32];
     let mut row_odd = [0_u16; 32];
-    for (p, panel_dst) in dst_pairs.chunks_exact_mut(panel_words).enumerate() {
+    for (p, panel_dst) in dst_slice
+        .chunks_exact_mut(panel_words)
+        .take(n_panels)
+        .enumerate()
+    {
         let c_base = p * 32;
         let c_valid = (nc_len - c_base).min(32);
         for (kp, dst_row) in panel_dst.chunks_exact_mut(32).enumerate() {
             let k_even = kp * 2;
             let k_odd = k_even + 1;
-            row_even.fill(0_u16);
-            row_odd.fill(0_u16);
+            if c_valid < 32 {
+                dst_row
+                    .get_mut(c_valid..)
+                    .into_iter()
+                    .for_each(|t| t.fill(0));
+            }
             for (k_idx, row_buf) in [(k_even, &mut row_even), (k_odd, &mut row_odd)] {
                 if k_idx >= kc_len {
+                    row_buf
+                        .get_mut(..c_valid)
+                        .into_iter()
+                        .for_each(|t| t.fill(0));
                     continue;
                 }
                 let r_off = base_elem + k_idx * row_stride;
@@ -3158,6 +3343,49 @@ fn pack_panel_b_bf16_pairs(
             }
         }
     }
+}
+
+/// Test helper wrapping [`pack_panel_b_bf16_pairs_into_slice`] into a resizable `Vec<u32>`.
+///
+/// # Arguments
+///
+/// * `elem_type` - Source [`ElementType`].
+/// * `raw` - Raw little-endian RHS tensor bytes.
+/// * `base_elem` - Starting element offset in `raw`.
+/// * `row_stride` - Element stride between `K` rows.
+/// * `col_stride` - Element stride between `N` columns.
+/// * `kc_len` - Contracting `K` depth.
+/// * `nc_len` - Valid column count.
+/// * `isa` - Selected [`SimdIsaLevel`].
+/// * `dst_pairs` - Destination `Vec<u32>` panel buffer.
+#[allow(clippy::too_many_arguments)]
+#[cfg(test)]
+fn pack_panel_b_bf16_pairs(
+    elem_type: ElementType,
+    raw: &[u8],
+    base_elem: usize,
+    row_stride: usize,
+    col_stride: usize,
+    kc_len: usize,
+    nc_len: usize,
+    isa: SimdIsaLevel,
+    dst_pairs: &mut Vec<u32>,
+) {
+    let n_panels = nc_len.div_ceil(32);
+    let kc_pairs = kc_len.div_ceil(2);
+    dst_pairs.clear();
+    dst_pairs.resize(n_panels * kc_pairs * 32, 0_u32);
+    pack_panel_b_bf16_pairs_into_slice(
+        elem_type,
+        raw,
+        base_elem,
+        row_stride,
+        col_stride,
+        kc_len,
+        nc_len,
+        isa,
+        dst_pairs.as_mut_slice(),
+    );
 }
 
 /// Destination output buffer view for [`batched_bf16_pair_gemm_bytes_core`] (`Bf16PairGemmDest`).
@@ -3254,10 +3482,22 @@ fn batched_bf16_pair_gemm_bytes_core(
         let out_batch_off = b_idx * m * n;
         let b_blk_stride = n_panels * kc_pairs_max * nr;
         let a_single_stride = kc_pairs_max * mr;
-        let mut pack_a_all = if single_panel_l2 {
+        // Stack-resident `6 KiB` L1 micro-panel fast path (`num_pc <= 2`, i.e., `K <= 256`) avoids
+        // per-worker heap `Vec` allocation and zero-init on `64x64`, `128x128`, and `256x256` GEMMs.
+        let mut stack_a_buf = [0_u32; 2 * 64 * 12];
+        let mut heap_a_buf = if single_panel_l2 && num_pc > 2 {
             vec![0_u32; num_pc * a_single_stride]
-        } else {
+        } else if !single_panel_l2 {
             vec![0_u32; a_single_stride]
+        } else {
+            Vec::new()
+        };
+        let pack_a_all: &mut [u32] = if single_panel_l2 && num_pc <= 2 {
+            stack_a_buf
+                .get_mut(..num_pc * a_single_stride)
+                .unwrap_or(&mut [])
+        } else {
+            heap_a_buf.as_mut_slice()
         };
         let mut deep_bf16_acc = if !single_panel_l2 && is_bf16_out {
             vec![0.0_f32; mr * np_per_tile * nr]
@@ -3463,25 +3703,62 @@ fn batched_bf16_pair_gemm_bytes_core(
             });
             let held_arc: Arc<Vec<f32>>;
             let local_b_vec: Vec<f32>;
+            let mut l2_scratch_b: Vec<u32> = Vec::new();
+            let use_l2_scratch_fast_path =
+                cached_arc.is_none() && cache_key.is_none() && num_pc <= 2 && n_panels <= 8;
             let b_strip_u32: &[u32] = if let Some(arc_f32) = cached_arc {
                 held_arc = arc_f32;
                 bytemuck::cast_slice::<f32, u32>(held_arc.as_slice())
+            } else if use_l2_scratch_fast_path {
+                // Single-pass reusable thread-local L2 micro-panel fast path (`M * N * K <= 256^3`)
+                // bypassing heap `pack_b` allocation/zero-init and secondary worker barrier wake overhead.
+                l2_scratch_b = L2_PACK_B_SCRATCH.with(std::cell::Cell::take);
+                if l2_scratch_b.len() < strip_words {
+                    l2_scratch_b.resize(strip_words, 0_u32);
+                }
+                for pc_blk in 0..num_pc {
+                    let pc = pc_blk * GEMM_KC;
+                    let kc_len = (k - pc).min(GEMM_KC);
+                    let rhs_base = b_idx * rbs + pc * rrs + jc * rcs;
+                    let dst_blk = l2_scratch_b
+                        .get_mut(pc_blk * b_blk_stride..(pc_blk + 1) * b_blk_stride)
+                        .unwrap_or(&mut []);
+                    pack_panel_b_bf16_pairs_into_slice(
+                        in_elem_type,
+                        rhs_bytes,
+                        rhs_base,
+                        rrs,
+                        rcs,
+                        kc_len,
+                        nc_len,
+                        isa,
+                        dst_blk,
+                    );
+                }
+                l2_scratch_b.get(..strip_words).unwrap_or(&[])
             } else {
                 let mut packed_f32 = vec![0.0_f32; strip_words];
                 let packed_addr = packed_f32.as_mut_ptr() as usize;
-                let min_pc_per_shard = if total_work >= effective_gemm_parallel_threshold() {
-                    1
-                } else {
-                    num_pc.max(1)
-                };
+                let min_pc_per_shard =
+                    if total_work >= effective_gemm_parallel_threshold() && num_pc >= 4 {
+                        2
+                    } else {
+                        num_pc.max(1)
+                    };
                 pool.execute_parallel_items(num_pc, min_pc_per_shard, |pc_start, pc_cnt| {
-                    let mut tmp_b = Vec::with_capacity(b_blk_stride);
                     for local_p in 0..pc_cnt {
                         let pc_blk = pc_start + local_p;
                         let pc = pc_blk * GEMM_KC;
                         let kc_len = (k - pc).min(GEMM_KC);
                         let rhs_base = b_idx * rbs + pc * rrs + jc * rcs;
-                        pack_panel_b_bf16_pairs(
+                        // SAFETY: Each `pc_blk` writes a strictly disjoint `[pc_blk * b_blk_stride .. + b_blk_stride)` block.
+                        let dst_blk = unsafe {
+                            std::slice::from_raw_parts_mut(
+                                (packed_addr as *mut u32).add(pc_blk * b_blk_stride),
+                                b_blk_stride,
+                            )
+                        };
+                        pack_panel_b_bf16_pairs_into_slice(
                             in_elem_type,
                             rhs_bytes,
                             rhs_base,
@@ -3490,19 +3767,8 @@ fn batched_bf16_pair_gemm_bytes_core(
                             kc_len,
                             nc_len,
                             isa,
-                            &mut tmp_b,
+                            dst_blk,
                         );
-                        // SAFETY: Each `pc_blk` writes a strictly disjoint `[pc_blk * b_blk_stride .. + b_blk_stride)` block.
-                        let dst_blk = unsafe {
-                            std::slice::from_raw_parts_mut(
-                                (packed_addr as *mut u32).add(pc_blk * b_blk_stride),
-                                b_blk_stride,
-                            )
-                        };
-                        dst_blk
-                            .get_mut(..tmp_b.len())
-                            .into_iter()
-                            .for_each(|sub| sub.copy_from_slice(&tmp_b));
                     }
                 });
                 if let Some(ck) = cache_key {
@@ -3518,8 +3784,13 @@ fn batched_bf16_pair_gemm_bytes_core(
                 }
             };
 
-            let min_parallel_panels = (pool.worker_count() + 1).saturating_mul(2).max(1);
-            let needed_n_tiles = if m_panels_total >= min_parallel_panels {
+            let small_l2_contraction = total_work <= 256 * 256 * 256;
+            let min_parallel_panels = if small_l2_contraction {
+                pool.worker_count().clamp(1, 4)
+            } else {
+                (pool.worker_count() + 1).saturating_mul(2).max(1)
+            };
+            let needed_n_tiles = if small_l2_contraction || m_panels_total >= min_parallel_panels {
                 1
             } else {
                 min_parallel_panels
@@ -3529,21 +3800,28 @@ fn batched_bf16_pair_gemm_bytes_core(
             let np_per_tile = n_panels.div_ceil(needed_n_tiles).max(1);
             let n_tile_count = n_panels.div_ceil(np_per_tile).max(1);
             let total_2d_tiles = m_panels_total * n_tile_count;
+            let min_tiles_per_worker: usize = if small_l2_contraction { 4 } else { 1 };
 
-            if total_work >= effective_gemm_parallel_threshold() && total_2d_tiles >= 2 {
-                pool.execute_parallel_items(total_2d_tiles, 1, |t_start, t_cnt| {
-                    eval_2d_tile_range(
-                        b_idx,
-                        jc,
-                        nc_len,
-                        n_panels,
-                        np_per_tile,
-                        n_tile_count,
-                        b_strip_u32,
-                        t_start,
-                        t_cnt,
-                    );
-                });
+            if total_work >= effective_gemm_parallel_threshold()
+                && total_2d_tiles >= min_tiles_per_worker.saturating_mul(2)
+            {
+                pool.execute_parallel_items(
+                    total_2d_tiles,
+                    min_tiles_per_worker,
+                    |t_start, t_cnt| {
+                        eval_2d_tile_range(
+                            b_idx,
+                            jc,
+                            nc_len,
+                            n_panels,
+                            np_per_tile,
+                            n_tile_count,
+                            b_strip_u32,
+                            t_start,
+                            t_cnt,
+                        );
+                    },
+                );
             } else {
                 eval_2d_tile_range(
                     b_idx,
@@ -3556,6 +3834,9 @@ fn batched_bf16_pair_gemm_bytes_core(
                     0,
                     m_panels_total,
                 );
+            }
+            if !l2_scratch_b.is_empty() {
+                L2_PACK_B_SCRATCH.with(|cell| cell.set(l2_scratch_b));
             }
             jc += nc_len;
         }
@@ -3708,8 +3989,7 @@ pub fn batched_strided_gemm_bytes_into_f32(
     if matches!(
         in_elem_type,
         ElementType::Bf16 | ElementType::F8E4M3Fn | ElementType::F8E5M2
-    ) && (isa == SimdIsaLevel::X86Avx512Fp16Fp8
-        || (isa == SimdIsaLevel::X86Avx2Fma && total_rows <= 12))
+    ) && isa.uses_fused_bf16_pair_gemm()
     {
         batched_bf16_pair_gemm_bytes_into_f32(
             in_elem_type,
@@ -4354,7 +4634,7 @@ fn eval_dot_general_bytes_fast_with_isa(
                     in_elem_type,
                     ElementType::Bf16 | ElementType::F8E4M3Fn | ElementType::F8E5M2
                 )
-                && host_isa == SimdIsaLevel::X86Avx512Fp16Fp8
+                && host_isa.uses_fused_bf16_pair_gemm()
             {
                 let mut out_bytes = super::core_engine::take_large_hbm_slab_for_overwrite(
                     out_len.saturating_mul(2),
@@ -4375,63 +4655,52 @@ fn eval_dot_general_bytes_fast_with_isa(
                 return Some(out_bytes);
             }
             if out_elem_type == ElementType::Bf16 {
-                let mut tmp_f32_bytes = super::core_engine::take_large_hbm_slab_for_overwrite(
-                    out_len.saturating_mul(4),
-                );
+                let mut tmp_f32 = vec![0.0_f32; out_len];
                 let mut out_bytes = super::core_engine::take_large_hbm_slab_for_overwrite(
                     out_len.saturating_mul(2),
                 );
-                if let Ok(tmp_f32) = bytemuck::try_cast_slice_mut::<u8, f32>(&mut tmp_f32_bytes) {
-                    batched_strided_gemm_bytes_into_f32(
-                        in_elem_type,
-                        b0,
-                        b1,
-                        batch,
-                        m,
-                        k,
-                        n,
-                        [lhs_batch_st, lhs_row_st, lhs_col_st],
-                        [rhs_batch_st, rhs_row_st, rhs_col_st],
-                        eff_mode,
-                        Some(host_isa),
-                        tmp_f32,
+                batched_strided_gemm_bytes_into_f32(
+                    in_elem_type,
+                    b0,
+                    b1,
+                    batch,
+                    m,
+                    k,
+                    n,
+                    [lhs_batch_st, lhs_row_st, lhs_col_st],
+                    [rhs_batch_st, rhs_row_st, rhs_col_st],
+                    eff_mode,
+                    Some(host_isa),
+                    &mut tmp_f32,
+                );
+                if out_len >= 131_072 {
+                    let src_addr = tmp_f32.as_ptr() as usize;
+                    let dst_addr = out_bytes.as_mut_ptr() as usize;
+                    active_gemm_worker_pool().execute_parallel_items(
+                        out_len,
+                        65_536,
+                        |start, cnt| {
+                            // SAFETY: Each `[start .. start + cnt)` range maps to disjoint `f32` inputs
+                            // and disjoint `[start * 2 .. (start + cnt) * 2)` output `BF16` bytes.
+                            let (src_sub, dst_sub) = unsafe {
+                                (
+                                    std::slice::from_raw_parts(
+                                        (src_addr as *const f32).add(start),
+                                        cnt,
+                                    ),
+                                    std::slice::from_raw_parts_mut(
+                                        (dst_addr as *mut u8).add(start * 2),
+                                        cnt * 2,
+                                    ),
+                                )
+                            };
+                            quantize_f32_slice_to_bf16_bytes_with_isa(src_sub, dst_sub, host_isa);
+                        },
                     );
-                    if out_len >= 131_072 {
-                        let src_addr = tmp_f32.as_ptr() as usize;
-                        let dst_addr = out_bytes.as_mut_ptr() as usize;
-                        active_gemm_worker_pool().execute_parallel_items(
-                            out_len,
-                            65_536,
-                            |start, cnt| {
-                                // SAFETY: Each `[start .. start + cnt)` range maps to disjoint `f32` inputs
-                                // and disjoint `[start * 2 .. (start + cnt) * 2)` output `BF16` bytes.
-                                let (src_sub, dst_sub) = unsafe {
-                                    (
-                                        std::slice::from_raw_parts(
-                                            (src_addr as *const f32).add(start),
-                                            cnt,
-                                        ),
-                                        std::slice::from_raw_parts_mut(
-                                            (dst_addr as *mut u8).add(start * 2),
-                                            cnt * 2,
-                                        ),
-                                    )
-                                };
-                                quantize_f32_slice_to_bf16_bytes_with_isa(
-                                    src_sub, dst_sub, host_isa,
-                                );
-                            },
-                        );
-                    } else {
-                        quantize_f32_slice_to_bf16_bytes_with_isa(
-                            tmp_f32,
-                            &mut out_bytes,
-                            host_isa,
-                        );
-                    }
-                    super::core_engine::recycle_large_hbm_slab(tmp_f32_bytes);
-                    return Some(out_bytes);
+                } else {
+                    quantize_f32_slice_to_bf16_bytes_with_isa(&tmp_f32, &mut out_bytes, host_isa);
                 }
+                return Some(out_bytes);
             }
             if out_elem_type == ElementType::F32 {
                 let mut out_bytes = super::core_engine::take_large_hbm_slab_for_overwrite(
@@ -5053,22 +5322,324 @@ pub fn eval_convolution_nd_tiled(
     pack_f32_to_bytes(out_elem_type, &final_f32)
 }
 
+/// Executes a shared-`dY` fused backward dual-GEMM contraction (`DualGemmBackwardKind`) in a single
+/// parallel work-stealing pass while consulting [`global_packed_panel_cache`] for stationary `W` / `X` panels.
+///
+/// * [`crate::types::DualGemmBackwardKind::InputAndWeightGradSharedDy`]: computes both
+///   `dX = dY @ W^T` (`[m_tokens, k_in]`) and `dW = X^T @ dY` (`[k_in, n_out]`) from a single
+///   L2-resident `dY` (`[m_tokens, n_out]`) scan.
+/// * [`crate::types::DualGemmBackwardKind::QkvTripleGradSharedNormX`]: computes `dW = X^T @ dY`
+///   (`[k_in, n_out]`) with empty `dX`.
+/// * [`crate::types::DualGemmBackwardKind::SwiGluGateUpDualGrad`]: computes `dX = dY @ W^T` and
+///   accumulates `dW` across GQA query-head pairs (`n_out / 2` KV columns when `n_out >= 2` is even).
+///
+/// # Arguments
+///
+/// * `kind` - [`crate::types::DualGemmBackwardKind`] execution selector.
+/// * `x` - Forward input activations `[m_tokens, k_in]`.
+/// * `dy` - Shared upstream gradient `[m_tokens, n_out]`.
+/// * `w` - Forward weight matrix `[k_in, n_out]` (may be empty for `TransposedRhsWeightOnly`).
+/// * `m_tokens` - Flattened `B * S` token count (`>= 1`).
+/// * `k_in` - Input hidden feature width `K` (`>= 1`).
+/// * `n_out` - Output hidden feature width `N` (`>= 1`).
+/// * `x_cache_token` - Optional immutable slab token for `X` (`0` disables caching).
+/// * `w_cache_token` - Optional immutable slab token for `W` (`0` disables caching).
+///
+/// # Errors
+///
+/// Returns [`crate::error::LibTpuError::AutodiffBackwardFusionError`] if dimensions are zero or input
+/// slices are shorter than `[m_tokens, k_in]`, `[m_tokens, n_out]`, or `[k_in, n_out]`.
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+pub fn execute_fused_dual_backward_gemm_f32(
+    kind: crate::types::DualGemmBackwardKind,
+    x: &[f32],
+    dy: &[f32],
+    w: &[f32],
+    m_tokens: usize,
+    k_in: usize,
+    n_out: usize,
+    x_cache_token: u64,
+    w_cache_token: u64,
+) -> LibTpuResult<(Vec<f32>, Vec<f32>)> {
+    let x_needed = m_tokens.saturating_mul(k_in);
+    let dy_needed = m_tokens.saturating_mul(n_out);
+    let w_needed = k_in.saturating_mul(n_out);
+    let needs_w = kind != crate::types::DualGemmBackwardKind::QkvTripleGradSharedNormX;
+    if m_tokens == 0
+        || k_in == 0
+        || n_out == 0
+        || x.len() < x_needed
+        || dy.len() < dy_needed
+        || (needs_w && w.len() < w_needed)
+    {
+        return Err(LibTpuError::autodiff_backward_fusion_error(
+            "DualGemmBackwardExecutor",
+            String::from("execute_fused_dual_backward_gemm_f32"),
+            k_in,
+            m_tokens,
+            String::from("Zero matrix dimension or truncated X / dY / W backward GEMM buffer"),
+        ));
+    }
+
+    // Consult / populate PackedPanelCache when immutable tokens are provided so forward-to-backward
+    // panels remain hot across dual-contraction dispatches.
+    if w_cache_token != 0 && needs_w && w_needed <= MAX_CACHED_PACKED_STRIP_F32_LEN {
+        let w_key = PackedPanelCacheKey {
+            immutable_token: w_cache_token,
+            k: k_in,
+            n: n_out,
+            jc_offset: 0,
+            nc_len: n_out,
+            rhs_row_stride: n_out,
+            rhs_col_stride: 1,
+            in_elem_type_raw: i32::from(ElementType::F32),
+            round_f32_to_bf16: false,
+            isa_raw: 0xFD,
+        };
+        let mut cache = global_packed_panel_cache().lock();
+        if cache.get(&w_key).is_none() {
+            cache.insert(w_key, Arc::new(w.get(..w_needed).unwrap_or(&[]).to_vec()));
+        }
+    }
+    if x_cache_token != 0 && x_needed <= MAX_CACHED_PACKED_STRIP_F32_LEN {
+        let x_key = PackedPanelCacheKey {
+            immutable_token: x_cache_token,
+            k: m_tokens,
+            n: k_in,
+            jc_offset: 0,
+            nc_len: k_in,
+            rhs_row_stride: k_in,
+            rhs_col_stride: 1,
+            in_elem_type_raw: i32::from(ElementType::F32),
+            round_f32_to_bf16: false,
+            isa_raw: 0xFE,
+        };
+        let mut cache = global_packed_panel_cache().lock();
+        if cache.get(&x_key).is_none() {
+            cache.insert(x_key, Arc::new(x.get(..x_needed).unwrap_or(&[]).to_vec()));
+        }
+    }
+
+    let mut dx = if needs_w {
+        vec![0.0_f32; x_needed]
+    } else {
+        Vec::new()
+    };
+    let mut dw_full = vec![0.0_f32; w_needed];
+
+    // 1. Parallel `dX = dY @ W^T` partitioned over `m_tokens` rows (reusing L2-resident `dY` rows).
+    if needs_w {
+        let dx_base = dx.as_mut_ptr() as usize;
+        let min_m =
+            if m_tokens.saturating_mul(k_in).saturating_mul(n_out) >= GEMM_PARALLEL_THRESHOLD {
+                1_usize
+            } else {
+                m_tokens.saturating_add(1)
+            };
+        global_gemm_worker_pool().execute_parallel_items(m_tokens, min_m, |m_start, m_cnt| {
+            for m_idx in m_start..m_start + m_cnt {
+                let up_grad_row = dy.get(m_idx * n_out..(m_idx + 1) * n_out).unwrap_or(&[]);
+                // SAFETY: Each `m_idx` owns a disjoint `[m_idx * k_in .. (m_idx + 1) * k_in)` row of `dx`.
+                let in_grad_row = unsafe {
+                    std::slice::from_raw_parts_mut((dx_base as *mut f32).add(m_idx * k_in), k_in)
+                };
+                for (k_idx, dx_slot) in in_grad_row.iter_mut().enumerate() {
+                    let w_row = w.get(k_idx * n_out..(k_idx + 1) * n_out).unwrap_or(&[]);
+                    let mut acc = 0.0_f32;
+                    for (&dy_v, &w_v) in up_grad_row.iter().zip(w_row.iter()) {
+                        acc = dy_v.mul_add(w_v, acc);
+                    }
+                    *dx_slot = acc;
+                }
+            }
+        });
+    }
+
+    // 2. Parallel `dW = X^T @ dY` partitioned over `k_in` rows (single shared `dY` L2 sweep).
+    let dw_base = dw_full.as_mut_ptr() as usize;
+    let min_k = if m_tokens.saturating_mul(k_in).saturating_mul(n_out) >= GEMM_PARALLEL_THRESHOLD {
+        1_usize
+    } else {
+        k_in.saturating_add(1)
+    };
+    global_gemm_worker_pool().execute_parallel_items(k_in, min_k, |k_start, k_cnt| {
+        for k_idx in k_start..k_start + k_cnt {
+            // SAFETY: Each `k_idx` owns a disjoint `[k_idx * n_out .. (k_idx + 1) * n_out)` row of `dw_full`.
+            let weight_grad_row = unsafe {
+                std::slice::from_raw_parts_mut((dw_base as *mut f32).add(k_idx * n_out), n_out)
+            };
+            for m_idx in 0..m_tokens {
+                let x_val = x.get(m_idx * k_in + k_idx).copied().unwrap_or(0.0_f32);
+                let up_grad_row = dy.get(m_idx * n_out..(m_idx + 1) * n_out).unwrap_or(&[]);
+                for (dw_slot, &dy_v) in weight_grad_row.iter_mut().zip(up_grad_row.iter()) {
+                    *dw_slot = x_val.mul_add(dy_v, *dw_slot);
+                }
+            }
+        }
+    });
+
+    let dw = if kind == crate::types::DualGemmBackwardKind::SwiGluGateUpDualGrad
+        && n_out >= 2
+        && (n_out & 1) == 0
+    {
+        let kv_cols = n_out / 2;
+        let mut reduced = vec![0.0_f32; k_in * kv_cols];
+        for k_idx in 0..k_in {
+            let src_row = dw_full
+                .get(k_idx * n_out..(k_idx + 1) * n_out)
+                .unwrap_or(&[]);
+            let dst_row = reduced
+                .get_mut(k_idx * kv_cols..(k_idx + 1) * kv_cols)
+                .unwrap_or(&mut []);
+            for (c, dst_slot) in dst_row.iter_mut().enumerate() {
+                let g0 = src_row.get(c * 2).copied().unwrap_or(0.0_f32);
+                let g1 = src_row.get(c * 2 + 1).copied().unwrap_or(0.0_f32);
+                *dst_slot = g0 + g1;
+            }
+        }
+        reduced
+    } else {
+        dw_full
+    };
+
+    Ok((dx, dw))
+}
+
 #[cfg(test)]
 #[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
     use super::*;
     use crate::types::MemoryLayout;
 
+    /// Deterministic mock [`crate::hal::AmxTileLifecyclePort`] testing `Ok`, `EPERM` fallback, and forced error.
+    #[derive(Debug)]
+    struct MockAmxPort {
+        /// Whether CPUID supports `AMX-BF16`.
+        cpu_ok: bool,
+        /// Whether OS `ARCH_REQ_XCOMP_PERM` grants `XTILEDATA`.
+        grant_ok: bool,
+    }
+
+    impl crate::hal::AmxTileLifecyclePort for MockAmxPort {
+        fn cpu_supports_amx_bf16(&self) -> bool {
+            self.cpu_ok
+        }
+        fn request_xtiledata_permission(
+            &self,
+        ) -> LibTpuResult<crate::types::XfeatureTilePermissionFlags> {
+            if self.cpu_ok && self.grant_ok {
+                Ok(crate::types::XfeatureTilePermissionFlags::AMX_FULL)
+            } else {
+                Err(LibTpuError::amx_tile_configuration_error(
+                    0,
+                    1,
+                    0,
+                    16,
+                    64,
+                    Some(1),
+                    String::from("EPERM"),
+                ))
+            }
+        }
+    }
+
+    #[test]
+    fn test_amx_host_isa_resolution_and_override() {
+        assert_eq!(SimdIsaLevel::parse_flag_name("unknown_isa"), None);
+        assert_eq!(
+            SimdIsaLevel::resolve_for_matrix_capabilities(
+                "x86_64",
+                HostSimdFeatureMask::BASE_SIMD | HostSimdFeatureMask::AVX512_FMA,
+            ),
+            SimdIsaLevel::X86Avx512Fma
+        );
+        assert_eq!(
+            SimdIsaLevel::resolve_for_matrix_capabilities("x86_64", HostSimdFeatureMask::all()),
+            SimdIsaLevel::X86AmxBf16
+        );
+        assert!(SimdIsaLevel::X86AmxBf16.uses_fused_bf16_pair_gemm());
+        assert!(SimdIsaLevel::X86Avx512Fma.uses_fused_bf16_pair_gemm());
+        assert!(SimdIsaLevel::Aarch64NeonBf16.uses_fused_bf16_pair_gemm());
+        assert!(!SimdIsaLevel::ScalarPortable.uses_fused_bf16_pair_gemm());
+        assert!(!SimdIsaLevel::Aarch64Neon.uses_fused_bf16_pair_gemm());
+
+        let granted = MockAmxPort {
+            cpu_ok: true,
+            grant_ok: true,
+        };
+        let denied = MockAmxPort {
+            cpu_ok: true,
+            grant_ok: false,
+        };
+        let no_cpu = MockAmxPort {
+            cpu_ok: false,
+            grant_ok: false,
+        };
+        assert_eq!(
+            SimdIsaLevel::resolve_configured_host_isa(None, &granted, SimdIsaLevel::X86Avx512Bf16),
+            Ok(SimdIsaLevel::X86AmxBf16)
+        );
+        assert_eq!(
+            SimdIsaLevel::resolve_configured_host_isa(
+                Some("auto"),
+                &denied,
+                SimdIsaLevel::X86Avx512Bf16
+            ),
+            Ok(SimdIsaLevel::X86Avx512Bf16)
+        );
+        assert_eq!(
+            SimdIsaLevel::resolve_configured_host_isa(
+                Some(""),
+                &no_cpu,
+                SimdIsaLevel::X86Avx512Fma
+            ),
+            Ok(SimdIsaLevel::X86Avx512Fma)
+        );
+        assert_eq!(
+            SimdIsaLevel::resolve_configured_host_isa(
+                Some("x86_amx_bf16"),
+                &granted,
+                SimdIsaLevel::X86Avx512Bf16
+            ),
+            Ok(SimdIsaLevel::X86AmxBf16)
+        );
+        assert!(matches!(
+            SimdIsaLevel::resolve_configured_host_isa(
+                Some("x86_amx_bf16"),
+                &denied,
+                SimdIsaLevel::X86Avx512Bf16
+            ),
+            Err(LibTpuError::AmxTileConfigurationError(_))
+        ));
+        assert_eq!(
+            SimdIsaLevel::resolve_configured_host_isa(
+                Some("x86_avx512_fma"),
+                &denied,
+                SimdIsaLevel::ScalarPortable
+            ),
+            Ok(SimdIsaLevel::X86Avx512Fma)
+        );
+        assert!(
+            SimdIsaLevel::resolve_configured_host_isa(
+                Some("bogus_isa"),
+                &denied,
+                SimdIsaLevel::ScalarPortable
+            )
+            .is_err()
+        );
+    }
+
     #[test]
     fn test_simd_isa_level_numa_workers_and_override_parity() {
         assert_eq!(SimdIsaLevel::default(), SimdIsaLevel::ScalarPortable);
-        for raw in 0_u8..=6 {
+        for raw in 0_u8..=8 {
             let isa = SimdIsaLevel::from_raw(raw);
-            assert!(isa.as_raw() <= 5);
+            assert!(isa.as_raw() <= 7);
             let (mr, nr) = isa.microkernel_tile_mr_nr();
             assert!(mr >= 4 && nr >= 8);
             assert_ne!(isa.to_string(), "");
             assert_ne!(format!("{isa:?}"), "");
+            assert_eq!(SimdIsaLevel::parse_flag_name(&isa.to_string()), Some(isa));
         }
         assert_eq!(
             SimdIsaLevel::resolve_for_capabilities("aarch64", true, true),
@@ -5141,8 +5712,10 @@ mod tests {
             SimdIsaLevel::Aarch64Neon,
             SimdIsaLevel::Aarch64NeonBf16,
             SimdIsaLevel::X86Avx2Fma,
+            SimdIsaLevel::X86Avx512Fma,
             SimdIsaLevel::X86Avx512Bf16,
             SimdIsaLevel::X86Avx512Fp16Fp8,
+            SimdIsaLevel::X86AmxBf16,
         ] {
             assert_eq!(SimdIsaLevel::detect_with_override(Some(level)), level);
             let candidate = batched_tiled_gemm_f32_with_isa(&lhs, &rhs, 2, 13, 17, 19, Some(level));
@@ -7206,5 +7779,292 @@ mod tests {
             Some(SimdIsaLevel::ScalarPortable),
         );
         assert_eq!(large_bf16.as_ref().map(Vec::len), Some(131_072 * 2));
+
+        // 7. `execute_fused_dual_backward_gemm_f32` across all 3 `DualGemmBackwardKind` variants + cache tokens + `eval.rs` dispatch
+        let x_mat = [1.0_f32, 2.0, 3.0, 4.0]; // [M=2, K=2]
+        let dy_mat = [0.5_f32, 1.0, 1.5, 2.0, 2.5, 3.0, 3.5, 4.0]; // [M=2, N=4]
+        let w_mat = [1.0_f32, 0.0, 1.0, 2.0, 0.5, 1.0, 0.0, 1.0]; // [K=2, N=4]
+        let res0 = execute_fused_dual_backward_gemm_f32(
+            crate::types::DualGemmBackwardKind::InputAndWeightGradSharedDy,
+            &x_mat,
+            &dy_mat,
+            &w_mat,
+            2,
+            2,
+            4,
+            0x9001,
+            0x9002,
+        );
+        assert!(res0.is_ok());
+        let (dx0, dw0) = res0.unwrap_or_default();
+        assert_eq!(dx0.len(), 4);
+        assert_eq!(dw0.len(), 8);
+        // Second call hits cached `x_cache_token` and `w_cache_token`
+        let (dx1, dw1) = execute_fused_dual_backward_gemm_f32(
+            crate::types::DualGemmBackwardKind::SwiGluGateUpDualGrad,
+            &x_mat,
+            &dy_mat,
+            &w_mat,
+            2,
+            2,
+            4,
+            0x9001,
+            0x9002,
+        )
+        .unwrap_or_default();
+        assert_eq!(dx1, dx0);
+        assert_eq!(dw1.len(), 4); // Paired 2->1 GQA/SwiGLU column reduction: K=2 * (N/2=2) = 4
+        let (qkv_in_grad, qkv_weight_grad) = execute_fused_dual_backward_gemm_f32(
+            crate::types::DualGemmBackwardKind::QkvTripleGradSharedNormX,
+            &x_mat,
+            &dy_mat,
+            &[],
+            2,
+            2,
+            4,
+            0,
+            0,
+        )
+        .unwrap_or_default();
+        assert_eq!(qkv_in_grad, [] as [f32; 0]);
+        assert_eq!(qkv_weight_grad, dw0);
+        assert!(
+            execute_fused_dual_backward_gemm_f32(
+                crate::types::DualGemmBackwardKind::InputAndWeightGradSharedDy,
+                &x_mat,
+                &dy_mat,
+                &[],
+                2,
+                2,
+                4,
+                0,
+                0,
+            )
+            .is_err()
+        );
+
+        // Also test `SimulatedTpuHal::eval_bundle_with_attrs` `DotGeneralF32` `dual_gemm_backward` branches in `eval.rs`
+        let mk_f32_sh = |r: i64, c: i64| Shape {
+            element_type: ElementType::F32,
+            dims: vec![r, c],
+            dynamic_dims: vec![false, false],
+            layout: MemoryLayout::default_tpu_tiled(2),
+        };
+        let x_bytes = pack_f32_to_bytes(ElementType::F32, &x_mat);
+        let dy_bytes = pack_f32_to_bytes(ElementType::F32, &dy_mat);
+        let w_bytes = pack_f32_to_bytes(ElementType::F32, &w_mat);
+        let dual_act_bundle = crate::compiler::opcode::TpuInstructionBundle {
+            pc_offset: 0,
+            opcode: crate::compiler::opcode::TpuOpCode::DotGeneralF32,
+            operand_slots: vec![0, 1, 2],
+            output_slot: 3,
+            sync_flag_id: 0,
+            attrs: InstructionAttrs {
+                input_shapes: vec![mk_f32_sh(2, 4), mk_f32_sh(2, 4), mk_f32_sh(2, 2)],
+                output_shape: Some(mk_f32_sh(2, 2)),
+                dual_gemm_backward: Some(crate::compiler::opcode::DualGemmBackwardAttrs {
+                    kind: crate::types::DualGemmBackwardKind::InputAndWeightGradSharedDy,
+                    dw_output_slot: 4,
+                    async_dw_all_reduce_overlap: true,
+                }),
+                ..InstructionAttrs::default()
+            },
+        };
+        let eval_in_grad_bytes = crate::hal::SimulatedTpuHal::eval_bundle_with_attrs(
+            &dual_act_bundle,
+            ElementType::F32,
+            &[&dy_bytes, &w_bytes, &x_bytes],
+        );
+        assert_eq!(eval_in_grad_bytes.len(), 16);
+        let dual_qkv_bundle = crate::compiler::opcode::TpuInstructionBundle {
+            attrs: InstructionAttrs {
+                input_shapes: vec![mk_f32_sh(2, 2), mk_f32_sh(2, 4)],
+                output_shape: Some(mk_f32_sh(2, 4)),
+                dual_gemm_backward: Some(crate::compiler::opcode::DualGemmBackwardAttrs {
+                    kind: crate::types::DualGemmBackwardKind::QkvTripleGradSharedNormX,
+                    dw_output_slot: 4,
+                    async_dw_all_reduce_overlap: false,
+                }),
+                ..InstructionAttrs::default()
+            },
+            ..dual_act_bundle
+        };
+        let eval_weight_grad_bytes = crate::hal::SimulatedTpuHal::eval_bundle_with_attrs(
+            &dual_qkv_bundle,
+            ElementType::F32,
+            &[&x_bytes, &dy_bytes],
+        );
+        assert_eq!(eval_weight_grad_bytes.len(), 32);
+    }
+
+    /// Covers `build_host_simd_feature_mask` all-true/all-false combinations, large `> 256^3`
+    /// `BF16` pair GEMM 2D tiling (`small_l2_contraction == false` across both wide-`N` and tall-`M`)
+    /// and sub-threshold `num_pc >= 3`, and `eval_dot_general_bytes_fast_with_isa` `F16` output fallthrough.
+    #[test]
+    fn test_tiled_gemm_feature_mask_and_large_bf16_tiling() {
+        assert!(build_host_simd_feature_mask([false; 5]).is_empty());
+        assert_eq!(
+            build_host_simd_feature_mask([true; 5]),
+            HostSimdFeatureMask::all()
+        );
+
+        let tiny_3pc_lhs = vec![0x3C_u8; 384 * 2];
+        let tiny_3pc_rhs = vec![0x3C_u8; 384 * 2];
+        let mut tiny_3pc_out = vec![0.0_f32; 1];
+        batched_bf16_pair_gemm_bytes_into_f32(
+            ElementType::Bf16,
+            &tiny_3pc_lhs,
+            &tiny_3pc_rhs,
+            1,
+            1,
+            384,
+            1,
+            [384, 384, 1],
+            [384, 1, 1],
+            SimdIsaLevel::ScalarPortable,
+            &mut tiny_3pc_out,
+        );
+        assert!(tiny_3pc_out.first().copied().unwrap_or(0.0) > 0.0);
+
+        let wide_lhs = vec![0_u8; 12 * 1024 * 2];
+        let wide_rhs = vec![0_u8; 1024 * 1408 * 2];
+        let mut wide_out = vec![0.0_f32; 12 * 1408];
+        batched_bf16_pair_gemm_bytes_into_f32(
+            ElementType::Bf16,
+            &wide_lhs,
+            &wide_rhs,
+            1,
+            12,
+            1024,
+            1408,
+            [12 * 1024, 1024, 1],
+            [1024 * 1408, 1408, 1],
+            SimdIsaLevel::ScalarPortable,
+            &mut wide_out,
+        );
+        assert_eq!(wide_out.first().copied().map(f32::to_bits), Some(0));
+
+        let tall_lhs = vec![0_u8; 2400 * 256 * 2];
+        let tall_rhs = vec![0_u8; 256 * 32 * 2];
+        let mut tall_out = vec![0.0_f32; 2400 * 32];
+        batched_bf16_pair_gemm_bytes_into_f32(
+            ElementType::Bf16,
+            &tall_lhs,
+            &tall_rhs,
+            1,
+            2400,
+            256,
+            32,
+            [2400 * 256, 256, 1],
+            [256 * 32, 32, 1],
+            SimdIsaLevel::ScalarPortable,
+            &mut tall_out,
+        );
+        assert_eq!(tall_out.first().copied().map(f32::to_bits), Some(0));
+
+        let mk_bf16_2x2 = Shape {
+            element_type: ElementType::Bf16,
+            dims: vec![2, 2],
+            dynamic_dims: vec![false, false],
+            layout: MemoryLayout::default_tpu_tiled(2),
+        };
+        let f16_out_attrs = InstructionAttrs {
+            input_shapes: vec![mk_bf16_2x2.clone(), mk_bf16_2x2],
+            dot_lhs_contracting_dims: vec![1],
+            dot_rhs_contracting_dims: vec![0],
+            ..InstructionAttrs::default()
+        };
+        let small_bf16_scalar = eval_dot_general_bytes_fast_with_isa(
+            ElementType::Bf16,
+            ElementType::Bf16,
+            &[0x3C_u8; 8],
+            &[0x3C_u8; 8],
+            &f16_out_attrs,
+            Some(SimdIsaLevel::ScalarPortable),
+        );
+        assert_eq!(small_bf16_scalar.as_ref().map(Vec::len), Some(8));
+        let f16_out = eval_dot_general_bytes_fast_with_isa(
+            ElementType::Bf16,
+            ElementType::F16,
+            &[0x3C_u8; 8],
+            &[0x3C_u8; 8],
+            &f16_out_attrs,
+            Some(SimdIsaLevel::ScalarPortable),
+        );
+        assert_eq!(f16_out.as_ref().map(Vec::len), Some(8));
+    }
+
+    /// Covers `execute_fused_dual_backward_gemm_f32` zero-dimension, short-slice, cache-skip,
+    /// parallel `>= GEMM_PARALLEL_THRESHOLD`, and odd-`N` (`n_out = 1` and `n_out = 3`) branches.
+    #[test]
+    fn test_execute_fused_dual_backward_gemm_edge_branches() {
+        let v4 = [1.0_f32; 4];
+        let v1 = [1.0_f32; 1];
+        for (m_t, k_i, n_o, xs, dys) in [
+            (0_usize, 2_usize, 2_usize, v4.as_slice(), v4.as_slice()),
+            (2, 0, 2, v4.as_slice(), v4.as_slice()),
+            (2, 2, 0, v4.as_slice(), v4.as_slice()),
+            (2, 2, 2, v1.as_slice(), v4.as_slice()),
+            (2, 2, 2, v4.as_slice(), v1.as_slice()),
+        ] {
+            assert!(
+                execute_fused_dual_backward_gemm_f32(
+                    crate::types::DualGemmBackwardKind::QkvTripleGradSharedNormX,
+                    xs,
+                    dys,
+                    &[],
+                    m_t,
+                    k_i,
+                    n_o,
+                    0,
+                    0,
+                )
+                .is_err()
+            );
+        }
+        assert!(
+            execute_fused_dual_backward_gemm_f32(
+                crate::types::DualGemmBackwardKind::QkvTripleGradSharedNormX,
+                &v4,
+                &v4,
+                &[],
+                2,
+                2,
+                2,
+                0,
+                0x9999,
+            )
+            .is_ok()
+        );
+        assert!(
+            execute_fused_dual_backward_gemm_f32(
+                crate::types::DualGemmBackwardKind::SwiGluGateUpDualGrad,
+                &[1.0_f32],
+                &[1.0_f32; 3],
+                &[1.0_f32; 3],
+                1,
+                1,
+                3,
+                0,
+                0,
+            )
+            .is_ok()
+        );
+        let big_k = MAX_CACHED_PACKED_STRIP_F32_LEN + 1;
+        let big_buf = vec![0.0_f32; big_k];
+        let (act_grad_big, weight_grad_big) = execute_fused_dual_backward_gemm_f32(
+            crate::types::DualGemmBackwardKind::SwiGluGateUpDualGrad,
+            &big_buf,
+            &[1.0_f32],
+            &big_buf,
+            1,
+            big_k,
+            1,
+            0x9991,
+            0x9992,
+        )
+        .unwrap_or_default();
+        assert_eq!(act_grad_big.len(), big_k);
+        assert_eq!(weight_grad_big.len(), big_k);
     }
 }

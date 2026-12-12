@@ -504,6 +504,70 @@ pub fn xla_shape_proto_to_mlir_type(sp: &ShapeProto) -> MlirType {
     })
 }
 
+/// Encodes a borrowed [`super::ast::AlignedTensorSlab`] + result [`ShapeProto`] directly into an
+/// `OpenXLA` [`LiteralProto`] without allocating an intermediate `Vec<f64>`.
+///
+/// # Arguments
+///
+/// * `slab` - Source [`super::ast::AlignedTensorSlab`].
+/// * `shape` - Result [`ShapeProto`] describing element type and extents.
+fn borrowed_slab_to_literal_proto(
+    slab: &super::ast::AlignedTensorSlab,
+    shape: &ShapeProto,
+) -> LiteralProto {
+    let elem = ElementType::from_raw(shape.element_type).unwrap_or(ElementType::F32);
+    let raw = slab.as_slice();
+    let mut lit = LiteralProto {
+        shape: Some(shape.clone()),
+        ..LiteralProto::default()
+    };
+    match elem {
+        ElementType::Bf16 => lit.bf16s = raw.to_vec(),
+        ElementType::F16 => lit.f16s = raw.to_vec(),
+        ElementType::F32 => {
+            lit.f32s = raw
+                .chunks_exact(4)
+                .map(|c| {
+                    let mut b = [0_u8; 4];
+                    b.copy_from_slice(c);
+                    f32::from_le_bytes(b)
+                })
+                .collect();
+        }
+        ElementType::F64 => {
+            lit.f64s = raw
+                .chunks_exact(8)
+                .map(|c| {
+                    let mut b = [0_u8; 8];
+                    b.copy_from_slice(c);
+                    f64::from_le_bytes(b)
+                })
+                .collect();
+        }
+        ElementType::S32 => {
+            lit.s32s = raw
+                .chunks_exact(4)
+                .map(|c| {
+                    let mut b = [0_u8; 4];
+                    b.copy_from_slice(c);
+                    i32::from_le_bytes(b)
+                })
+                .collect();
+        }
+        ElementType::U32 => {
+            lit.u32s = raw
+                .chunks_exact(4)
+                .map(|c| {
+                    let mut b = [0_u8; 4];
+                    b.copy_from_slice(c);
+                    u32::from_le_bytes(b)
+                })
+                .collect();
+        }
+        _ => lit.u8s = raw.to_vec(),
+    }
+    lit
+}
 /// Encodes a [`DenseElementsAttr`] + result [`ShapeProto`] into an `OpenXLA` [`LiteralProto`].
 ///
 /// # Arguments
@@ -945,12 +1009,14 @@ impl StableHloToProtoBuilder {
                     .results
                     .first()
                     .cloned()
-                    .or_else(|| {
-                        if let Some(MlirAttribute::DenseElements(de)) = op.attributes.get("value") {
+                    .or_else(|| match op.attributes.get("value") {
+                        Some(MlirAttribute::DenseElements(de)) => {
                             de.tensor_type.clone().map(MlirType::RankedTensor)
-                        } else {
-                            None
                         }
+                        Some(MlirAttribute::BorrowedDenseSlab { tensor_type, .. }) => {
+                            tensor_type.clone().map(MlirType::RankedTensor)
+                        }
+                        _ => None,
                     })
                     .or_else(|| {
                         op.operands
@@ -973,6 +1039,9 @@ impl StableHloToProtoBuilder {
                 op.attributes.get("value").and_then(|a| match a {
                     MlirAttribute::DenseElements(de) => {
                         Some(dense_elements_to_literal_proto(de, &shape_proto))
+                    }
+                    MlirAttribute::BorrowedDenseSlab { slab, .. } => {
+                        Some(borrowed_slab_to_literal_proto(slab, &shape_proto))
                     }
                     _ => None,
                 })
@@ -2089,4 +2158,65 @@ pub fn extract_buffer_donations_from_hlo_proto(
     }
 
     pairs
+}
+
+#[cfg(test)]
+#[cfg_attr(coverage_nightly, coverage(off))]
+mod tests {
+    //! Unit tests for [`stablehlo_to_hlo_module_proto`] type fallback on [`MlirAttribute::BorrowedDenseSlab`].
+    use super::*;
+    use crate::compiler::ast::AlignedTensorSlab;
+
+    /// Verifies [`stablehlo_to_hlo_module_proto`] infers the result tensor shape from
+    /// [`MlirAttribute::BorrowedDenseSlab`] when `op.signature.results` is empty.
+    #[test]
+    fn test_stablehlo_to_hlo_proto_borrowed_dense_slab_type_fallback() -> LibTpuResult<()> {
+        let rt = RankedTensorType {
+            dims: vec![DimensionSize::Static(4)],
+            element_type: ElementType::F32,
+            encoding: None,
+            layout: None,
+        };
+        let mut attrs = BTreeMap::new();
+        attrs.insert(
+            String::from("value"),
+            MlirAttribute::BorrowedDenseSlab {
+                slab: AlignedTensorSlab::from_vec(vec![0_u8; 16]),
+                tensor_type: Some(rt),
+            },
+        );
+        let op = AstOperation {
+            results: vec![AstOpResult {
+                name: String::from("%0"),
+                count: 1,
+            }],
+            dialect: DialectKind::StableHlo,
+            mnemonic: String::from("constant"),
+            op_kind: AstOpKind::HardwareOp(TpuOpCode::Constant),
+            operands: Vec::new(),
+            regions: Vec::new(),
+            successors: Vec::new(),
+            attributes: attrs,
+            signature: AstFunctionType {
+                inputs: Vec::new(),
+                results: Vec::new(),
+            },
+            location: None,
+            span: TokenSpan::default(),
+        };
+        let ast = AstModule {
+            name: Some(String::from("borrowed_slab_bridge")),
+            top_level_operations: vec![op],
+            ..AstModule::default()
+        };
+        let proto = stablehlo_to_hlo_module_proto(&ast)?;
+        let inst_dims = proto
+            .computations
+            .first()
+            .and_then(|c| c.instructions.first())
+            .and_then(|i| i.shape.as_ref())
+            .map(|s| s.dimensions.as_slice());
+        assert_eq!(inst_dims, Some([4_i64].as_slice()));
+        Ok(())
+    }
 }

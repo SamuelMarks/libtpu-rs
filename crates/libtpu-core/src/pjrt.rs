@@ -3601,6 +3601,45 @@ impl PjrtCoreAsyncTransferManager {
             .write_device_memory(buf.device_id, buf.address, payload)
     }
 
+    /// Streams a checkpoint slice `[file_offset_bytes .. +unpadded_bytes)` directly into buffer
+    /// `buffer_index` via [`TpuHal::load_file_slice_to_device_p2p`].
+    ///
+    /// # Arguments
+    ///
+    /// * `buffer_index` - Target buffer index inside this transfer manager.
+    /// * `file_path` - Source Safetensors / Orbax checkpoint filesystem path.
+    /// * `file_offset_bytes` - Byte offset inside `file_path`.
+    /// * `strict_p2p` - When `true`, rejects non-P2P topologies/filesystems with [`LibTpuError::P2pDmaBufTransferError`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LibTpuError::InvalidArgument`] if `buffer_index` is out of range or propagates
+    /// [`LibTpuError::P2pDmaBufTransferError`] on P2P/file failure.
+    pub fn transfer_file_slice_p2p(
+        &self,
+        buffer_index: usize,
+        file_path: &std::path::Path,
+        file_offset_bytes: u64,
+        strict_p2p: bool,
+    ) -> LibTpuResult<crate::hal::P2pTransferReport> {
+        let buf = self
+            .buffers
+            .get(buffer_index)
+            .ok_or_else(|| LibTpuError::InvalidArgument {
+                parameter: "buffer_index",
+                reason: format!("Buffer index {buffer_index} out of range"),
+            })?;
+        let unpadded = buf.shape.unpadded_byte_size().0;
+        buf.hal.load_file_slice_to_device_p2p(
+            buf.device_id,
+            buf.address,
+            file_path,
+            file_offset_bytes,
+            unpadded,
+            strict_p2p,
+        )
+    }
+
     /// Retrieves buffer `buffer_index` (`RetrieveBuffer`).
     ///
     /// # Arguments
@@ -3970,6 +4009,63 @@ impl PjrtCoreClient {
             buf.cache_inline_small_bytes(host_data);
         }
         Ok(buf)
+    }
+
+    /// Allocates a [`PjrtCoreBuffer`] on `device_id` and streams `[file_offset_bytes .. +shape.unpadded_byte_size())`
+    /// from `file_path` directly into HBM via [`TpuHal::load_file_slice_to_device_p2p`] (`Phase 2` §5.2).
+    ///
+    /// # Arguments
+    ///
+    /// * `device_id` - Target logical TPU [`DeviceId`].
+    /// * `shape` - Validated tensor [`Shape`].
+    /// * `file_path` - Source Safetensors / Orbax checkpoint path.
+    /// * `file_offset_bytes` - Byte offset inside `file_path`.
+    /// * `strict_p2p` - When `true`, rejects non-P2P topologies/filesystems with [`LibTpuError::P2pDmaBufTransferError`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LibTpuError`] if `device_id` is invalid, HBM allocation fails, or P2P/NUMA file ingest fails.
+    pub fn load_buffer_from_file_p2p(
+        &self,
+        device_id: DeviceId,
+        shape: Shape,
+        file_path: &std::path::Path,
+        file_offset_bytes: u64,
+        strict_p2p: bool,
+    ) -> LibTpuResult<(PjrtCoreBuffer, crate::hal::P2pTransferReport)> {
+        let dev = self.lookup_device(device_id)?;
+        let on_dev_size = shape.on_device_byte_size();
+        let unpadded = shape.unpadded_byte_size().0;
+        let addr =
+            self.hal
+                .allocate_device_memory(device_id, MemoryKind::DeviceHbm, on_dev_size)?;
+        let report = match self.hal.load_file_slice_to_device_p2p(
+            device_id,
+            addr,
+            file_path,
+            file_offset_bytes,
+            unpadded,
+            strict_p2p,
+        ) {
+            Ok(rep) => rep,
+            Err(err) => {
+                let _ = self.hal.deallocate_device_memory(device_id, addr);
+                return Err(err);
+            }
+        };
+        let mut buf = PjrtCoreBuffer::new(
+            device_id,
+            dev.default_memory_id,
+            shape,
+            addr,
+            Arc::clone(&self.hal),
+        );
+        buf.host_pin_mode = if report.used_zero_copy_p2p {
+            crate::types::HostBufferPinMode::ZeroCopyBorrowed
+        } else {
+            crate::types::HostBufferPinMode::ParallelHugepagePinned
+        };
+        Ok((buf, report))
     }
 
     /// Resolves the ordered addressable [`DeviceId`] list for a compiled [`CompiledProgram`]
@@ -6936,6 +7032,94 @@ module @multi_out_fast {
         z1.delete()?;
         ep_copy.delete()?;
         src.delete()?;
+
+        // Phase 2 §5.2 `load_buffer_from_file_p2p` + `PjrtCoreAsyncTransferManager::transfer_file_slice_p2p`
+        let p2p_tmp = std::env::temp_dir().join(format!("libtpu_pjrt_p2p_{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&p2p_tmp);
+        let p2p_file = p2p_tmp.join("shard.safetensors");
+        let f32_payload: Vec<u8> = [1.5_f32, -2.5_f32, 3.25_f32, 8.0_f32]
+            .into_iter()
+            .flat_map(f32::to_le_bytes)
+            .collect();
+        let mut padded_file = vec![0_u8; 4096];
+        padded_file.extend_from_slice(&f32_payload);
+        let _ = std::fs::write(&p2p_file, &padded_file);
+        let _ = lhal.pre_pin_bar2_hugepage_windows(2_097_152)?;
+        let (p2p_buf, p2p_rep) =
+            lclient.load_buffer_from_file_p2p(DeviceId(0), sh4.clone(), &p2p_file, 4096, false)?;
+        assert_eq!(p2p_rep.bytes_transferred, 16);
+        assert_eq!(p2p_buf.to_host_bytes()?, f32_payload);
+        p2p_buf.delete()?;
+
+        // Strict P2P failure on missing/unaligned file cleans up allocated HBM cleanly
+        assert!(
+            lclient
+                .load_buffer_from_file_p2p(DeviceId(0), sh4.clone(), &p2p_file, 13, true)
+                .is_err()
+        );
+        let tm = PjrtCoreAsyncTransferManager::create(
+            DeviceId(0),
+            MemorySpaceId(0),
+            vec![sh4],
+            &lclient.hal,
+        )?;
+        assert!(
+            tm.transfer_file_slice_p2p(99, &p2p_file, 4096, false)
+                .is_err()
+        );
+        let tm_rep = tm.transfer_file_slice_p2p(0, &p2p_file, 4096, false)?;
+        assert_eq!(tm_rep.bytes_transferred, 16);
+        let tm_buf = tm.retrieve_buffer(0)?;
+        assert_eq!(tm_buf.to_host_bytes()?, f32_payload);
+
+        {
+            /// Mock `SyscallProvider` reporting `SamePciSwitchAcsCleared` for zero-copy `P2P` testing.
+            #[derive(Debug)]
+            struct ZeroCopySyscalls(MockKernelSyscalls);
+            impl crate::hal::SyscallProvider for ZeroCopySyscalls {
+                fn open_device(&self, path: &str) -> LibTpuResult<i32> {
+                    self.0.open_device(path)
+                }
+                fn ioctl_device(
+                    &self,
+                    fd: i32,
+                    request: u64,
+                    payload_size: usize,
+                ) -> LibTpuResult<i32> {
+                    self.0.ioctl_device(fd, request, payload_size)
+                }
+                fn close_device(&self, fd: i32) -> LibTpuResult<()> {
+                    self.0.close_device(fd)
+                }
+                fn probe_sysfs_pci_p2p_topology(
+                    &self,
+                    _sysfs_root: &std::path::Path,
+                    _peer_bdf: &str,
+                    _tpu_bdf: &str,
+                ) -> crate::types::PcieP2pDistanceClass {
+                    crate::types::PcieP2pDistanceClass::SamePciSwitchAcsCleared
+                }
+            }
+            let zc_hal = Arc::new(LinuxDeviceHal::with_raw_fd(
+                KernelDriverMode::Vfio,
+                ZeroCopySyscalls(MockKernelSyscalls::new(65_536)),
+                77,
+                &cfg,
+            ));
+            let zc_client =
+                PjrtCoreClient::new(Arc::clone(&zc_hal) as Arc<dyn TpuHal>, ProcessIndex(0))?;
+            let (zc_buf, zc_rep) =
+                zc_client.load_buffer_from_file_p2p(DeviceId(0), sh0, &p2p_file, 0, true)?;
+            assert!(zc_rep.used_zero_copy_p2p);
+            assert_eq!(
+                zc_buf.host_pin_mode,
+                crate::types::HostBufferPinMode::ZeroCopyBorrowed
+            );
+            zc_buf.delete()?;
+        }
+
+        let _ = std::fs::remove_dir_all(&p2p_tmp);
+
         let _ = lhal.graceful_teardown_with_sysfs(None)?;
         Ok(())
     }

@@ -1427,6 +1427,82 @@ impl FusedOptimizerKind {
     }
 }
 
+/// Fused shared-operand dual/triple backward contraction schedule kind (`DualGemmBackwardKind`).
+#[repr(u8)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Display)]
+pub enum DualGemmBackwardKind {
+    /// Simultaneous `dX = dY @ W^T` and `dW = X^T @ dY` sharing a single L2/VMEM `dY` panel pack (`0`).
+    #[default]
+    #[display("input_and_weight_grad_shared_dy")]
+    InputAndWeightGradSharedDy = 0,
+    /// Simultaneous `dW_q`, `dW_k`, and `dW_v` weight gradients sharing packed normalized `NormX` (`1`).
+    #[display("qkv_triple_grad_shared_norm_x")]
+    QkvTripleGradSharedNormX = 1,
+    /// Simultaneous `SwiGLU` `dW_gate` and `dW_up` contractions sharing post-attention `NormX` (`2`).
+    #[display("swiglu_gate_up_dual_grad")]
+    SwiGluGateUpDualGrad = 2,
+}
+
+impl DualGemmBackwardKind {
+    /// Decodes a raw 8-bit discriminant into [`DualGemmBackwardKind`].
+    ///
+    /// # Arguments
+    ///
+    /// * `raw` - Raw discriminant (`0..=2`).
+    #[must_use]
+    pub const fn from_raw(raw: u8) -> Self {
+        match raw {
+            1 => Self::QkvTripleGradSharedNormX,
+            2 => Self::SwiGluGateUpDualGrad,
+            _ => Self::InputAndWeightGradSharedDy,
+        }
+    }
+
+    /// Returns the raw 8-bit discriminant of this [`DualGemmBackwardKind`].
+    #[must_use]
+    pub const fn as_raw(self) -> u8 {
+        self as u8
+    }
+}
+
+/// Forward-to-backward activation checkpointing and rematerialization policy (`ActivationRematPolicyKind`).
+#[repr(u8)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Display)]
+pub enum ActivationRematPolicyKind {
+    /// Retain all forward intermediate tensors in HBM (`0`).
+    #[display("materialize_all")]
+    MaterializeAll = 0,
+    /// Elide `[B, H, Q, K]` attention scores and retain only compact `[B, H, Q]` `f32` `LSE` (`1`).
+    #[default]
+    #[display("save_on_chip_lse_only")]
+    SaveOnChipLseOnly = 1,
+    /// Recompute `RMSNorm` and `SiLU`/`GELU` elementwise activations on-chip during backward (`2`).
+    #[display("remat_norm_and_activation")]
+    RematNormAndActivation = 2,
+}
+
+impl ActivationRematPolicyKind {
+    /// Decodes a raw 8-bit policy discriminant into [`ActivationRematPolicyKind`].
+    ///
+    /// # Arguments
+    ///
+    /// * `raw` - Raw policy discriminant (`0..=2`).
+    #[must_use]
+    pub const fn from_raw(raw: u8) -> Self {
+        match raw {
+            0 => Self::MaterializeAll,
+            2 => Self::RematNormAndActivation,
+            _ => Self::SaveOnChipLseOnly,
+        }
+    }
+
+    /// Returns the raw 8-bit discriminant of this [`ActivationRematPolicyKind`].
+    #[must_use]
+    pub const fn as_raw(self) -> u8 {
+        self as u8
+    }
+}
+
 #[cfg(test)]
 #[allow(clippy::cognitive_complexity, clippy::too_many_lines)]
 #[cfg_attr(coverage_nightly, coverage(off))]
@@ -1906,6 +1982,28 @@ mod tests {
             assert!(opt.as_raw() <= 5);
             assert_ne!(opt.to_string(), "");
             assert_ne!(format!("{opt:?}"), "");
+        }
+
+        assert_eq!(
+            DualGemmBackwardKind::default(),
+            DualGemmBackwardKind::InputAndWeightGradSharedDy
+        );
+        for raw_dg in 0_u8..=3 {
+            let dg = DualGemmBackwardKind::from_raw(raw_dg);
+            assert!(dg.as_raw() <= 2);
+            assert_ne!(dg.to_string(), "");
+            assert_ne!(format!("{dg:?}"), "");
+        }
+
+        assert_eq!(
+            ActivationRematPolicyKind::default(),
+            ActivationRematPolicyKind::SaveOnChipLseOnly
+        );
+        for raw_rm in 0_u8..=3 {
+            let rm = ActivationRematPolicyKind::from_raw(raw_rm);
+            assert!(rm.as_raw() <= 2);
+            assert_ne!(rm.to_string(), "");
+            assert_ne!(format!("{rm:?}"), "");
         }
     }
 }

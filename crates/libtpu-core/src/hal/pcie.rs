@@ -7,16 +7,18 @@
 //! board/tray coordinates, and 6-port ICI link status CSRs from BAR0 MMIO.
 
 use super::{
-    BAR0_CSR_SYNC_FLAG_BASE, ChipRegisterMap, ClockIslandPowerFlags, HibInitControlFlags,
-    KernelDriverMode, PllLockStatusFlags, PostFlrMicrocodeDescriptor,
+    AuthenticatedHibFirmwareDescriptor, BAR0_CSR_SYNC_FLAG_BASE, ChipRegisterMap,
+    ClockIslandPowerFlags, HIB_AUTH_STATUS_READY_MASK, HibInitControlFlags, KernelDriverMode,
+    PllLockStatusFlags, PostFlrMicrocodeDescriptor,
 };
 use crate::error::{LibTpuError, LibTpuResult};
 use crate::runtime_state::{SharedTpuRuntimeState, TpuPmuTelemetrySnapshot};
 use crate::types::{
     BasisPointsUtilization, ChipCoordinates, ClockIslandMask, DeviceId, FirmwareBlobSourceKind,
-    HibFirmwareSlotId, HibRevisionId, IciCreditBackpressureCycles, MicrocodeImageVersion,
-    MmioOffset, PciBdfAddress, PciDeviceId, PcieCompletionTimeoutUs, PmuCounterDomain,
-    PmuCycleCount, PxcClockIslandMask, ResetOnOpenPolicy, TpuGeneration, VfioFlrResetState,
+    HibFirmwareSlotId, HibMailboxAuthToken, HibRevisionId, HibSiliconSecurityState,
+    IciCreditBackpressureCycles, MicrocodeImageVersion, MmioOffset, PciBdfAddress, PciDeviceId,
+    PcieCompletionTimeoutUs, PmuCounterDomain, PmuCycleCount, PxcClockIslandMask,
+    ResetOnOpenPolicy, SignedHibCertificateDigest, TpuGeneration, VfioFlrResetState,
     VmemBankConflictStalls,
 };
 use std::path::Path;
@@ -887,6 +889,117 @@ pub trait MicrocodeUploadPort {
         version: MicrocodeImageVersion,
         blob: &[u8],
     ) -> LibTpuResult<u64>;
+}
+
+/// Dependency-injected signed bare-metal BAR0/HIB management-controller firmware discovery,
+/// management-queue DMA ring staging, and authenticated doorbell commit port (`AuthenticatedHibAttachPort`).
+pub trait AuthenticatedHibAttachPort {
+    /// Returns the ordered host filesystem and override paths searched for signed HIB firmware.
+    ///
+    /// # Arguments
+    ///
+    /// * `generation` - Target Cloud TPU hardware generation (`V2..=V7x`).
+    /// * `env_override_path` - Optional explicit path from `LIBTPU_HIB_FIRMWARE_PATH`.
+    fn searched_hib_firmware_paths(
+        &self,
+        generation: TpuGeneration,
+        env_override_path: Option<&Path>,
+    ) -> Vec<String> {
+        let desc = AuthenticatedHibFirmwareDescriptor::for_generation(generation);
+        let mut paths = Vec::with_capacity(2);
+        if let Some(p) = env_override_path {
+            paths.push(p.to_string_lossy().into_owned());
+        }
+        paths.push(String::from(desc.default_firmware_path));
+        paths
+    }
+
+    /// Discovers and loads the signed bare-metal HIB firmware blob for `generation`, returning
+    /// `Ok(None)` on multi-tenant hypervisor-gated guests where signed firmware is unavailable.
+    ///
+    /// # Arguments
+    ///
+    /// * `generation` - Target Cloud TPU hardware generation (`V2..=V7x`).
+    /// * `env_override_path` - Optional explicit path from `LIBTPU_HIB_FIRMWARE_PATH`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LibTpuError`] if reading an explicitly configured firmware file fails.
+    fn discover_signed_hib_firmware(
+        &self,
+        generation: TpuGeneration,
+        env_override_path: Option<&Path>,
+    ) -> LibTpuResult<Option<(FirmwareBlobSourceKind, Vec<u8>)>>;
+
+    /// Stages a BLAKE3-authenticated `signed_blob` into the BAR0 HIB management-queue DMA ring
+    /// for `slot` using `auth_token`, returning the 64-bit DMA ring base IOVA.
+    ///
+    /// # Arguments
+    ///
+    /// * `slot` - Target BAR0/HIB firmware staging slot (`0..8`).
+    /// * `auth_token` - Monotonic [`HibMailboxAuthToken`] authorizing this staging transaction.
+    /// * `signed_blob` - Verified signed HIB certificate + microcode payload bytes.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LibTpuError`] if management-queue DMA ring staging fails.
+    fn stage_hib_management_dma_ring(
+        &mut self,
+        slot: HibFirmwareSlotId,
+        auth_token: HibMailboxAuthToken,
+        signed_blob: &[u8],
+    ) -> LibTpuResult<u64>;
+
+    /// Commits the authenticated BAR0 HIB management-queue doorbell for `(slot, ring_iova, auth_token)`
+    /// and returns the resulting 64-bit `HIB_AUTH_STATUS` CSR word.
+    ///
+    /// # Arguments
+    ///
+    /// * `slot` - Target BAR0/HIB firmware staging slot (`0..8`).
+    /// * `ring_iova` - Staged management-queue DMA ring IOVA returned by [`Self::stage_hib_management_dma_ring`].
+    /// * `auth_token` - Monotonic [`HibMailboxAuthToken`] authorizing the doorbell commit.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LibTpuError`] if the authenticated doorbell MMIO commit faults.
+    fn commit_authenticated_hib_doorbell(
+        &mut self,
+        slot: HibFirmwareSlotId,
+        ring_iova: u64,
+        auth_token: HibMailboxAuthToken,
+    ) -> LibTpuResult<u64>;
+}
+
+/// Completed bare-metal BAR0/HIB firmware authentication & `PXC_CSRS` graduation report
+/// (`AuthenticatedHibGraduationReport`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AuthenticatedHibGraduationReport {
+    /// Target logical [`DeviceId`].
+    pub device_id: DeviceId,
+    /// Target Cloud TPU hardware generation (`V2..=V7x`).
+    pub generation: TpuGeneration,
+    /// Initial [`HibSiliconSecurityState`] observed at device open before firmware upload.
+    pub initial_security_state: HibSiliconSecurityState,
+    /// Final [`HibSiliconSecurityState`] after signed HIB firmware graduation or fallback.
+    pub final_security_state: HibSiliconSecurityState,
+    /// Active BAR0/HIB firmware staging slot (`0..8`).
+    pub firmware_slot: HibFirmwareSlotId,
+    /// 32-byte BLAKE3 digest of the active or expected signed HIB certificate (`SignedHibCertificateDigest`).
+    pub certificate_digest: SignedHibCertificateDigest,
+    /// Mailbox authentication token committed to the HIB management queue (`0` when unused).
+    pub auth_token: HibMailboxAuthToken,
+    /// Provenance of the active signed firmware or pre-ungated silicon state (`None` on guest fallback).
+    pub firmware_source: Option<FirmwareBlobSourceKind>,
+    /// Sampled 64-bit BAR0 `HIB_FIRMWARE_VERSION` CSR word.
+    pub observed_hib_firmware_version_csr: u64,
+    /// Sampled 64-bit BAR0 `HIB_AUTH_STATUS` CSR word.
+    pub observed_hib_auth_status_csr: u64,
+    /// Settled `PXC_CSRS` / `VXC_CSRS` / `GXC_CSRS` clock-island power mask.
+    pub ungated_pxc_clock_island_mask: PxcClockIslandMask,
+    /// Provenance dispatch mode label (`"bare_metal_ungated_mxu_asic"`, `"physical_mxu_asic"`, or `"host_simd_fallback"`).
+    pub dispatch_mode_provenance: &'static str,
+    /// Full 4-stage [`AsicSequencerBringUpReport`] when physical `MXU` silicon graduated.
+    pub bring_up_report: Option<AsicSequencerBringUpReport>,
 }
 
 /// Outcome report of [`AsicSequencerBringUpMachine::execute_post_flr_microcode_handshake`]
@@ -1766,6 +1879,311 @@ impl AsicSequencerBringUpMachine {
             bring_up_report: Some(report),
         })
     }
+
+    /// Classifies silicon security and clock-island state at device open into [`HibSiliconSecurityState`]
+    /// by probing `reset_on_open`, BAR0 `HIB_FIRMWARE_VERSION`, BAR0 `HIB_AUTH_STATUS`, and `PXC_CSRS`
+    /// (`0x0403_A000..`) under `PCIE_DEVSTA_UNSUPP_REQ` / `PCIE_DEVSTA_FATAL_ERR` completion-timeout guards.
+    ///
+    /// Returns `(security_state, hib_fw_version_csr, hib_auth_status_csr, pxc_clock_islands)`.
+    ///
+    /// # Arguments
+    ///
+    /// * `port` - [`SequencerBringUpPort`] providing BAR0/BAR2 MMIO and `PCIe` Device Status reads.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LibTpuError::AuthenticatedHibFirmwareError`] if `PCIe` `Device Status` asserts
+    /// `PCIE_DEVSTA_UNSUPP_REQ` or `PCIE_DEVSTA_FATAL_ERR`, or [`LibTpuError`] on MMIO read failure.
+    pub fn classify_hib_silicon_security_state<P: SequencerBringUpPort>(
+        &self,
+        port: &P,
+    ) -> LibTpuResult<(HibSiliconSecurityState, u64, u64, u64)> {
+        self.classify_hib_silicon_security_state_dyn(port)
+    }
+
+    /// Non-generic implementation backing [`Self::classify_hib_silicon_security_state`].
+    ///
+    /// # Arguments
+    ///
+    /// * `port` - Dynamic [`SequencerBringUpPort`].
+    fn classify_hib_silicon_security_state_dyn(
+        &self,
+        port: &dyn SequencerBringUpPort,
+    ) -> LibTpuResult<(HibSiliconSecurityState, u64, u64, u64)> {
+        let cfg = self.config;
+        let desc = AuthenticatedHibFirmwareDescriptor::for_generation(cfg.generation);
+        let rmap = ChipRegisterMap::for_generation(cfg.generation);
+        let pre_devsta = port.read_pcie_device_status_u16()?;
+        if (pre_devsta & (PCIE_DEVSTA_UNSUPP_REQ | PCIE_DEVSTA_FATAL_ERR)) != 0 {
+            return Err(LibTpuError::authenticated_hib_firmware_error(
+                cfg.device_id.0,
+                cfg.generation.short_name(),
+                desc.firmware_slot.as_u8(),
+                desc.expected_certificate_digest.0,
+                u64::from(pre_devsta),
+                0,
+                format!(
+                    "Aborted HIB security state probe due to PCIe Device Status fault ({pre_devsta:#06x})"
+                ),
+            ));
+        }
+        let reset_on_open = port.read_reset_on_open()?;
+        let fw_version_csr = port.read_bar0_u64(desc.hib_firmware_version_csr)?;
+        let auth_status_csr = port.read_bar0_u64(desc.hib_auth_status_csr)?;
+        let clock_islands = port.read_bar0_u64(MmioOffset(rmap.clock_island_status_csr))?;
+        let islands_ungated =
+            PxcClockIslandMask(clock_islands).contains_all(desc.required_clock_islands);
+        if islands_ungated {
+            let pxc_probe = port.read_bar2_u64(MmioOffset(rmap.tc0_run_status_csr))?;
+            let post_devsta = port.read_pcie_device_status_u16()?;
+            if (post_devsta & (PCIE_DEVSTA_UNSUPP_REQ | PCIE_DEVSTA_FATAL_ERR)) != 0 {
+                return Err(LibTpuError::authenticated_hib_firmware_error(
+                    cfg.device_id.0,
+                    cfg.generation.short_name(),
+                    desc.firmware_slot.as_u8(),
+                    desc.expected_certificate_digest.0,
+                    auth_status_csr,
+                    clock_islands,
+                    format!(
+                        "BAR2 PXC_CSRS probe triggered PCIe Device Status fault ({post_devsta:#06x})"
+                    ),
+                ));
+            }
+            let auth_ready = (auth_status_csr & HIB_AUTH_STATUS_READY_MASK)
+                == HIB_AUTH_STATUS_READY_MASK
+                && fw_version_csr != 0
+                && pxc_probe != u64::MAX;
+            if auth_ready {
+                return Ok((
+                    HibSiliconSecurityState::AuthenticatedBareMetal,
+                    fw_version_csr,
+                    auth_status_csr,
+                    clock_islands,
+                ));
+            }
+            if !reset_on_open && pxc_probe != u64::MAX {
+                return Ok((
+                    HibSiliconSecurityState::PreUngatedWarmSilicon,
+                    fw_version_csr,
+                    auth_status_csr,
+                    clock_islands,
+                ));
+            }
+        }
+        Ok((
+            HibSiliconSecurityState::HypervisorGatedGuest,
+            fw_version_csr,
+            auth_status_csr,
+            clock_islands,
+        ))
+    }
+
+    /// Executes authenticated bare-metal BAR0/HIB firmware graduation over `port` and `hib_port`,
+    /// verifying [`SignedHibCertificateDigest`] BLAKE3 integrity, staging the HIB management-queue
+    /// DMA ring, committing the authenticated doorbell, and ungating `TC0`, `TC1` (`v4`/`v5p`/`v7x`),
+    /// `MXU0..3`, `VMEM`, `CMEM`, `SMEM`, and `SC0..SC3` clock islands.
+    ///
+    /// # Arguments
+    ///
+    /// * `port` - Mutable [`SequencerBringUpPort`] abstracting BAR0/BAR2 MMIO and Gasket/VFIO `ioctl`s.
+    /// * `hib_port` - Mutable [`AuthenticatedHibAttachPort`] discovering and staging signed HIB firmware.
+    /// * `env_override_path` - Optional explicit firmware path from `LIBTPU_HIB_FIRMWARE_PATH`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LibTpuError::AuthenticatedHibFirmwareError`] on `PCIe` completion-timeout faults,
+    /// `SignedHibCertificateDigest` BLAKE3 mismatch, non-authenticated `HIB_AUTH_STATUS`, or
+    /// PLL / `PXC_CSRS` clock-island ungate failure.
+    pub fn execute_authenticated_hib_graduation<
+        P: SequencerBringUpPort,
+        A: AuthenticatedHibAttachPort,
+    >(
+        &self,
+        port: &mut P,
+        hib_port: &mut A,
+        env_override_path: Option<&Path>,
+    ) -> LibTpuResult<AuthenticatedHibGraduationReport> {
+        self.execute_authenticated_hib_graduation_dyn(port, hib_port, env_override_path)
+    }
+
+    /// Non-generic implementation backing [`Self::execute_authenticated_hib_graduation`].
+    ///
+    /// # Arguments
+    ///
+    /// * `port` - Dynamic [`SequencerBringUpPort`].
+    /// * `hib_port` - Dynamic [`AuthenticatedHibAttachPort`].
+    /// * `env_override_path` - Optional explicit firmware path.
+    #[allow(clippy::too_many_lines)]
+    fn execute_authenticated_hib_graduation_dyn(
+        &self,
+        port: &mut dyn SequencerBringUpPort,
+        hib_port: &mut dyn AuthenticatedHibAttachPort,
+        env_override_path: Option<&Path>,
+    ) -> LibTpuResult<AuthenticatedHibGraduationReport> {
+        let cfg = self.config;
+        let desc = AuthenticatedHibFirmwareDescriptor::for_generation(cfg.generation);
+        let rmap = ChipRegisterMap::for_generation(cfg.generation);
+        let (initial_state, init_fw_ver, init_auth_status, init_islands) =
+            self.classify_hib_silicon_security_state_dyn(port)?;
+
+        if initial_state == HibSiliconSecurityState::AuthenticatedBareMetal {
+            let report = self.execute_dyn(port).map_err(|err| {
+                LibTpuError::authenticated_hib_firmware_error(
+                    cfg.device_id.0,
+                    cfg.generation.short_name(),
+                    desc.firmware_slot.as_u8(),
+                    desc.expected_certificate_digest.0,
+                    init_auth_status,
+                    init_islands,
+                    format!("Pre-authenticated bare-metal sequencer bring-up failed: {err}"),
+                )
+            })?;
+            return Ok(AuthenticatedHibGraduationReport {
+                device_id: cfg.device_id,
+                generation: cfg.generation,
+                initial_security_state: initial_state,
+                final_security_state: HibSiliconSecurityState::AuthenticatedBareMetal,
+                firmware_slot: desc.firmware_slot,
+                certificate_digest: desc.expected_certificate_digest,
+                auth_token: HibMailboxAuthToken(init_auth_status),
+                firmware_source: Some(FirmwareBlobSourceKind::HibMailboxResident),
+                observed_hib_firmware_version_csr: init_fw_ver,
+                observed_hib_auth_status_csr: init_auth_status,
+                ungated_pxc_clock_island_mask: PxcClockIslandMask(report.ungated_islands.0),
+                dispatch_mode_provenance: "bare_metal_ungated_mxu_asic",
+                bring_up_report: Some(report),
+            });
+        }
+
+        if let Some((source_kind, signed_blob)) =
+            hib_port.discover_signed_hib_firmware(cfg.generation, env_override_path)?
+        {
+            let actual_digest =
+                AuthenticatedHibFirmwareDescriptor::compute_certificate_digest(&signed_blob);
+            if actual_digest != desc.expected_certificate_digest {
+                return Err(LibTpuError::authenticated_hib_firmware_error(
+                    cfg.device_id.0,
+                    cfg.generation.short_name(),
+                    desc.firmware_slot.as_u8(),
+                    actual_digest.0,
+                    init_auth_status,
+                    init_islands,
+                    format!(
+                        "Signed HIB certificate BLAKE3 mismatch for '{}' (expected {}, observed {})",
+                        desc.firmware_filename,
+                        desc.expected_certificate_digest.to_lower_hex(),
+                        actual_digest.to_lower_hex()
+                    ),
+                ));
+            }
+            let ver_word = u64::from(desc.image_version.as_u32());
+            let token_word = 0x4849_4241_0000_0000_u64
+                | (u64::from(desc.pci_device_id) << 16)
+                | u64::from(desc.firmware_slot.as_u8());
+            let auth_token = HibMailboxAuthToken(token_word);
+            port.write_bar0_u64(desc.hib_firmware_version_csr, ver_word)?;
+            let ring_iova = hib_port.stage_hib_management_dma_ring(
+                desc.firmware_slot,
+                auth_token,
+                &signed_blob,
+            )?;
+            port.write_bar0_u64(MmioOffset(rmap.hib_dma_queue_base_csr), ring_iova)?;
+            port.write_bar0_u64(desc.hib_mgmt_doorbell_csr, auth_token.0)?;
+            let committed_auth = hib_port.commit_authenticated_hib_doorbell(
+                desc.firmware_slot,
+                ring_iova,
+                auth_token,
+            )?;
+            port.write_bar0_u64(desc.hib_auth_status_csr, committed_auth)?;
+            if (committed_auth & HIB_AUTH_STATUS_READY_MASK) != HIB_AUTH_STATUS_READY_MASK {
+                return Err(LibTpuError::authenticated_hib_firmware_error(
+                    cfg.device_id.0,
+                    cfg.generation.short_name(),
+                    desc.firmware_slot.as_u8(),
+                    actual_digest.0,
+                    committed_auth,
+                    init_islands,
+                    format!(
+                        "BAR0 HIB_AUTH_STATUS did not assert ready mask {HIB_AUTH_STATUS_READY_MASK:#x} (observed {committed_auth:#018x})"
+                    ),
+                ));
+            }
+            let report = self.execute_dyn(port).map_err(|err| {
+                let obs_islands = port
+                    .read_bar0_u64(MmioOffset(rmap.clock_island_status_csr))
+                    .unwrap_or(init_islands);
+                LibTpuError::authenticated_hib_firmware_error(
+                    cfg.device_id.0,
+                    cfg.generation.short_name(),
+                    desc.firmware_slot.as_u8(),
+                    actual_digest.0,
+                    committed_auth,
+                    obs_islands,
+                    format!("Authenticated HIB clock-island graduation failed: {err}"),
+                )
+            })?;
+            return Ok(AuthenticatedHibGraduationReport {
+                device_id: cfg.device_id,
+                generation: cfg.generation,
+                initial_security_state: initial_state,
+                final_security_state: HibSiliconSecurityState::AuthenticatedBareMetal,
+                firmware_slot: desc.firmware_slot,
+                certificate_digest: actual_digest,
+                auth_token,
+                firmware_source: Some(source_kind),
+                observed_hib_firmware_version_csr: ver_word,
+                observed_hib_auth_status_csr: committed_auth,
+                ungated_pxc_clock_island_mask: PxcClockIslandMask(report.ungated_islands.0),
+                dispatch_mode_provenance: "bare_metal_ungated_mxu_asic",
+                bring_up_report: Some(report),
+            });
+        }
+
+        if initial_state == HibSiliconSecurityState::PreUngatedWarmSilicon {
+            let report = self.execute_dyn(port).map_err(|err| {
+                LibTpuError::authenticated_hib_firmware_error(
+                    cfg.device_id.0,
+                    cfg.generation.short_name(),
+                    desc.firmware_slot.as_u8(),
+                    desc.expected_certificate_digest.0,
+                    init_auth_status,
+                    init_islands,
+                    format!("Pre-ungated warm silicon bring-up failed: {err}"),
+                )
+            })?;
+            return Ok(AuthenticatedHibGraduationReport {
+                device_id: cfg.device_id,
+                generation: cfg.generation,
+                initial_security_state: initial_state,
+                final_security_state: HibSiliconSecurityState::PreUngatedWarmSilicon,
+                firmware_slot: desc.firmware_slot,
+                certificate_digest: desc.expected_certificate_digest,
+                auth_token: HibMailboxAuthToken(0),
+                firmware_source: Some(FirmwareBlobSourceKind::PreUngatedHardware),
+                observed_hib_firmware_version_csr: init_fw_ver,
+                observed_hib_auth_status_csr: init_auth_status,
+                ungated_pxc_clock_island_mask: PxcClockIslandMask(report.ungated_islands.0),
+                dispatch_mode_provenance: "physical_mxu_asic",
+                bring_up_report: Some(report),
+            });
+        }
+
+        Ok(AuthenticatedHibGraduationReport {
+            device_id: cfg.device_id,
+            generation: cfg.generation,
+            initial_security_state: initial_state,
+            final_security_state: HibSiliconSecurityState::HypervisorGatedGuest,
+            firmware_slot: desc.firmware_slot,
+            certificate_digest: desc.expected_certificate_digest,
+            auth_token: HibMailboxAuthToken(0),
+            firmware_source: None,
+            observed_hib_firmware_version_csr: init_fw_ver,
+            observed_hib_auth_status_csr: init_auth_status,
+            ungated_pxc_clock_island_mask: PxcClockIslandMask(init_islands),
+            dispatch_mode_provenance: "host_simd_fallback",
+            bring_up_report: None,
+        })
+    }
 }
 
 /// BAR0 `PMU` CSR byte offset for active `MXU` systolic multiply-accumulate cycles (`0x0401_2000`).
@@ -2004,6 +2422,14 @@ where
         let bar2 = runtime_state.vfio_bar2_pinning_stats();
         let frontier = runtime_state.silicon_frontier_telemetry_snapshot();
         let (don_hits, _) = runtime_state.buffer_donation_stats();
+        let cal = crate::hal::PmuRingCalibrationPort::calibrate_pmu_ring(
+            &crate::hal::SimulatedPmuRingCalibrationPort::default(),
+            device_id,
+            generation,
+        )?;
+        let calibrated_wall_ns = cal
+            .checked_cycles_to_nanoseconds(PmuCycleCount(eff_total_cycles))
+            .unwrap_or(0);
 
         let snap = TpuPmuTelemetrySnapshot {
             device_id: device_id.0,
@@ -2029,6 +2455,9 @@ where
                 .saturating_add(frontier.hugepage_h2d_staged_bytes),
             h2d_zero_copy_hits: bar2.direct_p2p_transfers.saturating_add(don_hits),
             h2d_hugepage_arena_hits: frontier.hugepage_h2d_staging_hits,
+            pll_frequency_khz: cal.pll_frequency_khz.0,
+            ring_overflow_count: cal.ring_overflow_count,
+            calibrated_wall_duration_ns: calibrated_wall_ns,
         };
         runtime_state.record_pmu_telemetry_snapshot(snap);
         Ok(snap)
@@ -2851,6 +3280,352 @@ mod tests {
                 Err(LibTpuError::HibSequencerHandshakeFailed { .. })
             ));
         }
+        Ok(())
+    }
+
+    /// Mock [`AuthenticatedHibAttachPort`] covering signed HIB discovery, certificate mismatch,
+    /// DMA ring staging, doorbell commit, and guest fallback branches.
+    struct MockAuthenticatedHibPort {
+        /// Optional signed firmware payload returned by `discover_signed_hib_firmware`.
+        signed_blob: Option<(FirmwareBlobSourceKind, Vec<u8>)>,
+        /// Value returned by `commit_authenticated_hib_doorbell`.
+        committed_auth_status: u64,
+    }
+
+    impl AuthenticatedHibAttachPort for MockAuthenticatedHibPort {
+        fn discover_signed_hib_firmware(
+            &self,
+            _generation: TpuGeneration,
+            _env_override_path: Option<&Path>,
+        ) -> LibTpuResult<Option<(FirmwareBlobSourceKind, Vec<u8>)>> {
+            Ok(self.signed_blob.clone())
+        }
+
+        fn stage_hib_management_dma_ring(
+            &mut self,
+            slot: HibFirmwareSlotId,
+            auth_token: HibMailboxAuthToken,
+            signed_blob: &[u8],
+        ) -> LibTpuResult<u64> {
+            Ok(0x2000_0000
+                | (u64::from(slot.as_u8()) << 16)
+                | (auth_token.0 & 0xFF)
+                | (signed_blob.len() as u64))
+        }
+
+        fn commit_authenticated_hib_doorbell(
+            &mut self,
+            _slot: HibFirmwareSlotId,
+            _ring_iova: u64,
+            _auth_token: HibMailboxAuthToken,
+        ) -> LibTpuResult<u64> {
+            Ok(self.committed_auth_status)
+        }
+    }
+
+    /// Wrapper over [`MockPostFlrHarness`] providing configurable BAR0 `HIB_FIRMWARE_VERSION`,
+    /// `HIB_AUTH_STATUS`, and BAR2 `tc0_run_status_csr` values for security classification tests.
+    struct AuthStateHarness {
+        /// Wrapped base harness.
+        inner: MockPostFlrHarness,
+        /// Simulated BAR0 `HIB_FIRMWARE_VERSION`.
+        fw_version: u64,
+        /// Simulated BAR0 `HIB_AUTH_STATUS`.
+        auth_status: u64,
+        /// Simulated BAR2 `tc0_run_status_csr` (`u64::MAX` simulates `PCIe` completion abort).
+        bar2_tc0_status: u64,
+    }
+
+    impl SequencerBringUpPort for AuthStateHarness {
+        fn read_reset_on_open(&self) -> LibTpuResult<bool> {
+            self.inner.read_reset_on_open()
+        }
+        fn read_bar0_u64(&self, offset: MmioOffset) -> LibTpuResult<u64> {
+            let desc = AuthenticatedHibFirmwareDescriptor::for_generation(self.inner.generation);
+            if offset == desc.hib_firmware_version_csr {
+                return Ok(self.fw_version);
+            }
+            if offset == desc.hib_auth_status_csr {
+                return Ok(self.auth_status);
+            }
+            self.inner.read_bar0_u64(offset)
+        }
+        fn write_bar0_u64(&mut self, offset: MmioOffset, value: u64) -> LibTpuResult<()> {
+            self.inner.write_bar0_u64(offset, value)
+        }
+        fn read_bar2_u64(&self, offset: MmioOffset) -> LibTpuResult<u64> {
+            let rmap = ChipRegisterMap::for_generation(self.inner.generation);
+            if offset.0 == rmap.tc0_run_status_csr {
+                return Ok(self.bar2_tc0_status);
+            }
+            self.inner.read_bar2_u64(offset)
+        }
+        fn write_bar2_u64(&mut self, offset: MmioOffset, value: u64) -> LibTpuResult<()> {
+            self.inner.write_bar2_u64(offset, value)
+        }
+        fn partition_gasket_page_tables(
+            &mut self,
+            total_entries: u64,
+            simple_entries: u64,
+        ) -> LibTpuResult<u64> {
+            self.inner
+                .partition_gasket_page_tables(total_entries, simple_entries)
+        }
+        fn sleep_backoff_us(&mut self, delay_us: u64) {
+            self.inner.sleep_backoff_us(delay_us);
+        }
+        fn read_pcie_device_status_u16(&self) -> LibTpuResult<u16> {
+            self.inner.read_pcie_device_status_u16()
+        }
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn test_authenticated_hib_attach_port_all_generations_and_fault_branches() -> LibTpuResult<()> {
+        for generation in [
+            TpuGeneration::V2,
+            TpuGeneration::V3,
+            TpuGeneration::V4,
+            TpuGeneration::V4Lite,
+            TpuGeneration::V5e,
+            TpuGeneration::V5p,
+            TpuGeneration::V6e,
+            TpuGeneration::V7x,
+        ] {
+            let cfg = AsicSequencerBringUpConfig::for_device(DeviceId(0), generation);
+            let machine = AsicSequencerBringUpMachine::new(cfg);
+            let signed =
+                AuthenticatedHibFirmwareDescriptor::canonical_signed_firmware_image(generation)
+                    .to_vec();
+            let mut seq_port = MockPostFlrHarness::healthy(generation);
+            let mut hib_port = MockAuthenticatedHibPort {
+                signed_blob: Some((FirmwareBlobSourceKind::SysfsFirmwareClass, signed)),
+                committed_auth_status: HIB_AUTH_STATUS_READY_MASK | 0x0005_0000,
+            };
+            let searched_default = hib_port.searched_hib_firmware_paths(generation, None);
+            assert_eq!(searched_default.len(), 1);
+            let searched_override = hib_port
+                .searched_hib_firmware_paths(generation, Some(Path::new("/tmp/custom_hib.fw")));
+            assert_eq!(searched_override.len(), 2);
+
+            let rep =
+                machine.execute_authenticated_hib_graduation(&mut seq_port, &mut hib_port, None)?;
+            assert_eq!(
+                rep.initial_security_state,
+                HibSiliconSecurityState::HypervisorGatedGuest
+            );
+            assert_eq!(
+                rep.final_security_state,
+                HibSiliconSecurityState::AuthenticatedBareMetal
+            );
+            assert_eq!(rep.dispatch_mode_provenance, "bare_metal_ungated_mxu_asic");
+            assert!(rep.final_security_state.is_silicon_ungated());
+            assert!(rep.bring_up_report.is_some());
+        }
+
+        let v6_cfg = AsicSequencerBringUpConfig {
+            completion_timeout: PcieCompletionTimeoutUs(5),
+            ..AsicSequencerBringUpConfig::for_device(DeviceId(0), TpuGeneration::V6e)
+        };
+        let machine = AsicSequencerBringUpMachine::new(v6_cfg);
+        let v6_desc = AuthenticatedHibFirmwareDescriptor::for_generation(TpuGeneration::V6e);
+        let v6_rmap = ChipRegisterMap::for_generation(TpuGeneration::V6e);
+        let v6_islands = v6_desc.required_clock_islands.0;
+
+        // 1. Pre-authenticated bare-metal silicon (`AuthenticatedBareMetal` at open: Ok + bring-up Err)
+        let mut pre_auth_inner = MockPostFlrHarness::healthy(TpuGeneration::V6e);
+        pre_auth_inner.reset_on_open = false;
+        pre_auth_inner.initial_islands = v6_islands;
+        let mut pre_auth = AuthStateHarness {
+            inner: pre_auth_inner,
+            fw_version: 0x0006_0036,
+            auth_status: HIB_AUTH_STATUS_READY_MASK,
+            bar2_tc0_status: 0x1,
+        };
+        let mut no_fw_port = MockAuthenticatedHibPort {
+            signed_blob: None,
+            committed_auth_status: 0,
+        };
+        let pre_auth_rep =
+            machine.execute_authenticated_hib_graduation(&mut pre_auth, &mut no_fw_port, None)?;
+        assert_eq!(
+            pre_auth_rep.initial_security_state,
+            HibSiliconSecurityState::AuthenticatedBareMetal
+        );
+        assert_eq!(
+            pre_auth_rep.firmware_source,
+            Some(FirmwareBlobSourceKind::HibMailboxResident)
+        );
+        pre_auth.inner.pll_locked_bits = 0;
+        assert!(matches!(
+            machine.execute_authenticated_hib_graduation(&mut pre_auth, &mut no_fw_port, None),
+            Err(LibTpuError::AuthenticatedHibFirmwareError(_))
+        ));
+
+        // 2. Pre-ungated warm silicon (`PreUngatedWarmSilicon` without firmware: Ok + bring-up Err + `reset_on_open=true` gated fallback + `pxc_probe == u64::MAX`)
+        let mut warm_port = MockPostFlrHarness::healthy(TpuGeneration::V6e);
+        warm_port.reset_on_open = false;
+        warm_port.initial_islands = v6_islands;
+        let warm_rep =
+            machine.execute_authenticated_hib_graduation(&mut warm_port, &mut no_fw_port, None)?;
+        assert_eq!(
+            warm_rep.final_security_state,
+            HibSiliconSecurityState::PreUngatedWarmSilicon
+        );
+        assert_eq!(warm_rep.dispatch_mode_provenance, "physical_mxu_asic");
+
+        let mut warm_fail = MockPostFlrHarness::healthy(TpuGeneration::V6e);
+        warm_fail.reset_on_open = false;
+        warm_fail.initial_islands = v6_islands;
+        warm_fail.pll_locked_bits = 0;
+        assert!(matches!(
+            machine.execute_authenticated_hib_graduation(&mut warm_fail, &mut no_fw_port, None),
+            Err(LibTpuError::AuthenticatedHibFirmwareError(_))
+        ));
+
+        let mut reset_gated = MockPostFlrHarness::healthy(TpuGeneration::V6e);
+        reset_gated.reset_on_open = true;
+        reset_gated.initial_islands = v6_islands;
+        let gated_rep = machine.execute_authenticated_hib_graduation(
+            &mut reset_gated,
+            &mut no_fw_port,
+            None,
+        )?;
+        assert_eq!(
+            gated_rep.final_security_state,
+            HibSiliconSecurityState::HypervisorGatedGuest
+        );
+        assert_eq!(gated_rep.dispatch_mode_provenance, "host_simd_fallback");
+
+        let mut sentinel_inner = MockPostFlrHarness::healthy(TpuGeneration::V6e);
+        sentinel_inner.reset_on_open = false;
+        sentinel_inner.initial_islands = v6_islands;
+        let pxc_sentinel = AuthStateHarness {
+            inner: sentinel_inner,
+            fw_version: 0x0006_0036,
+            auth_status: HIB_AUTH_STATUS_READY_MASK,
+            bar2_tc0_status: u64::MAX,
+        };
+        let (sentinel_state, _, _, _) =
+            machine.classify_hib_silicon_security_state(&pxc_sentinel)?;
+        assert_eq!(
+            sentinel_state,
+            HibSiliconSecurityState::HypervisorGatedGuest
+        );
+
+        let mut zero_fw_inner = MockPostFlrHarness::healthy(TpuGeneration::V6e);
+        zero_fw_inner.reset_on_open = true;
+        zero_fw_inner.initial_islands = v6_islands;
+        let zero_fw_harness = AuthStateHarness {
+            inner: zero_fw_inner,
+            fw_version: 0,
+            auth_status: HIB_AUTH_STATUS_READY_MASK,
+            bar2_tc0_status: 0x1,
+        };
+        let (zero_fw_state, observed_fw_ver, _, _) =
+            machine.classify_hib_silicon_security_state(&zero_fw_harness)?;
+        assert_eq!(zero_fw_state, HibSiliconSecurityState::HypervisorGatedGuest);
+        assert_eq!(observed_fw_ver, 0);
+
+        // 3. Fault branches: initial PCIe DEVSTA fault, post-BAR2 PCIe DEVSTA fault, digest mismatch, auth_status not ready, bring-up failure after auth
+        let mut devsta_pre = MockPostFlrHarness::healthy(TpuGeneration::V6e);
+        devsta_pre.pcie_devsta = PCIE_DEVSTA_FATAL_ERR;
+        assert!(matches!(
+            machine.classify_hib_silicon_security_state(&devsta_pre),
+            Err(LibTpuError::AuthenticatedHibFirmwareError(_))
+        ));
+
+        {
+            /// Port asserting `PCIE_DEVSTA_UNSUPP_REQ` on the second `read_pcie_device_status_u16` call (after BAR2 probe).
+            struct PostBar2DevstaFaultPort {
+                /// Wrapped harness.
+                inner: MockPostFlrHarness,
+                /// Call counter.
+                calls: std::cell::Cell<u32>,
+            }
+            impl SequencerBringUpPort for PostBar2DevstaFaultPort {
+                fn read_reset_on_open(&self) -> LibTpuResult<bool> {
+                    self.inner.read_reset_on_open()
+                }
+                fn read_bar0_u64(&self, offset: MmioOffset) -> LibTpuResult<u64> {
+                    self.inner.read_bar0_u64(offset)
+                }
+                fn write_bar0_u64(&mut self, offset: MmioOffset, value: u64) -> LibTpuResult<()> {
+                    self.inner.write_bar0_u64(offset, value)
+                }
+                fn read_bar2_u64(&self, offset: MmioOffset) -> LibTpuResult<u64> {
+                    self.inner.read_bar2_u64(offset)
+                }
+                fn write_bar2_u64(&mut self, offset: MmioOffset, value: u64) -> LibTpuResult<()> {
+                    self.inner.write_bar2_u64(offset, value)
+                }
+                fn partition_gasket_page_tables(
+                    &mut self,
+                    total_entries: u64,
+                    simple_entries: u64,
+                ) -> LibTpuResult<u64> {
+                    self.inner
+                        .partition_gasket_page_tables(total_entries, simple_entries)
+                }
+                fn sleep_backoff_us(&mut self, delay_us: u64) {
+                    self.inner.sleep_backoff_us(delay_us);
+                }
+                fn read_pcie_device_status_u16(&self) -> LibTpuResult<u16> {
+                    let n = self.calls.get();
+                    self.calls.set(n + 1);
+                    Ok(if n >= 1 { PCIE_DEVSTA_UNSUPP_REQ } else { 0 })
+                }
+            }
+            let mut inner = MockPostFlrHarness::healthy(TpuGeneration::V6e);
+            inner.initial_islands = v6_islands;
+            let post_fault = PostBar2DevstaFaultPort {
+                inner,
+                calls: std::cell::Cell::new(0),
+            };
+            assert!(matches!(
+                machine.classify_hib_silicon_security_state(&post_fault),
+                Err(LibTpuError::AuthenticatedHibFirmwareError(_))
+            ));
+        }
+
+        let mut bad_digest_seq = MockPostFlrHarness::healthy(TpuGeneration::V6e);
+        let mut bad_digest_hib = MockAuthenticatedHibPort {
+            signed_blob: Some((FirmwareBlobSourceKind::SysfsFirmwareClass, vec![0xAA; 96])),
+            committed_auth_status: HIB_AUTH_STATUS_READY_MASK,
+        };
+        assert!(matches!(
+            machine.execute_authenticated_hib_graduation(
+                &mut bad_digest_seq,
+                &mut bad_digest_hib,
+                None
+            ),
+            Err(LibTpuError::AuthenticatedHibFirmwareError(_))
+        ));
+
+        let valid_v6 =
+            AuthenticatedHibFirmwareDescriptor::canonical_signed_firmware_image(TpuGeneration::V6e)
+                .to_vec();
+        let mut unauth_seq = MockPostFlrHarness::healthy(TpuGeneration::V6e);
+        let mut unauth_hib = MockAuthenticatedHibPort {
+            signed_blob: Some((FirmwareBlobSourceKind::SysfsFirmwareClass, valid_v6.clone())),
+            committed_auth_status: 0x1,
+        };
+        assert!(matches!(
+            machine.execute_authenticated_hib_graduation(&mut unauth_seq, &mut unauth_hib, None),
+            Err(LibTpuError::AuthenticatedHibFirmwareError(_))
+        ));
+
+        let mut pll_fail_seq = MockPostFlrHarness::healthy(TpuGeneration::V6e);
+        pll_fail_seq.pll_locked_bits = 0;
+        let mut ok_hib = MockAuthenticatedHibPort {
+            signed_blob: Some((FirmwareBlobSourceKind::SysfsFirmwareClass, valid_v6)),
+            committed_auth_status: HIB_AUTH_STATUS_READY_MASK,
+        };
+        let _ = v6_rmap;
+        assert!(matches!(
+            machine.execute_authenticated_hib_graduation(&mut pll_fail_seq, &mut ok_hib, None),
+            Err(LibTpuError::AuthenticatedHibFirmwareError(_))
+        ));
         Ok(())
     }
 }

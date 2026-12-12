@@ -350,6 +350,133 @@ impl MegatronTpBlockFusionPass {
         }
         Ok(report)
     }
+
+    /// Annotates lowered `OutProj` (`DotGeneralF32`) -> `AllReduceSumF32` bundle pairs (`#107`
+    /// `llm_megatron_tp_transformer_shard_map`) for chunked `HardwareAsyncDmaRing` tile-completion
+    /// streaming without an intermediate full-shard barrier, returning the overlap count.
+    ///
+    /// # Arguments
+    ///
+    /// * `self` - Pass receiver.
+    /// * `bundles` - Mutable lowered [`TpuInstructionBundle`] stream.
+    pub fn overlap_out_proj_all_reduce_bundles(
+        self,
+        bundles: &mut [TpuInstructionBundle],
+    ) -> usize {
+        let mut dot_idx_by_slot = std::collections::BTreeMap::new();
+        let mut overlapped = 0_usize;
+        let mut next_sync_flag = 1_u32;
+        for idx in 0..bundles.len() {
+            let matched_dot_idx = bundles.get(idx).and_then(|b| {
+                if b.opcode == TpuOpCode::DotGeneralF32 {
+                    dot_idx_by_slot.insert(b.output_slot, idx);
+                    None
+                } else if b.opcode == TpuOpCode::AllReduceSumF32 {
+                    b.operand_slots
+                        .iter()
+                        .find_map(|s| dot_idx_by_slot.get(s).copied())
+                } else {
+                    None
+                }
+            });
+            if let Some(d_idx) = matched_dot_idx {
+                let flag = next_sync_flag;
+                next_sync_flag = next_sync_flag.saturating_add(1);
+                bundles.get_mut(d_idx).into_iter().for_each(|dot_b| {
+                    if dot_b.sync_flag_id == 0 {
+                        dot_b.sync_flag_id = flag;
+                    }
+                });
+                bundles.get_mut(idx).into_iter().for_each(|ar_b| {
+                    if ar_b.sync_flag_id == 0 {
+                        ar_b.sync_flag_id = flag;
+                    }
+                    if ar_b.attrs.custom_call_target.is_empty() {
+                        ar_b.attrs.custom_call_target =
+                            String::from("megatron.out_proj_hardware_async_dma_ring");
+                    }
+                });
+                overlapped = overlapped.saturating_add(1);
+            }
+        }
+        overlapped
+    }
+}
+
+/// Evaluates a row-parallel `OutProj` contraction overlapped tile-by-tile with chunked `AllReduce`.
+///
+/// Streams completed row tiles directly into [`crate::types::ComputeCollectiveOverlapGranularity::HardwareAsyncDmaRing`]
+/// `AllReduce(Sum)` across `shard_inputs` (`(shard_act, w_out_shard)` per TP rank) without a full-shard barrier.
+///
+/// # Arguments
+///
+/// * `shard_inputs` - Per-rank `(shard_act [M, K_shard], w_out_shard [K_shard, H])` slices.
+/// * `num_tokens` - Row count `M` (`>= 1`).
+/// * `k_shard` - Per-shard contraction width `K / TP` (`>= 1`).
+/// * `hidden_size` - Output hidden dimension `H` (`>= 1`).
+/// * `tile_rows` - `HardwareAsyncDmaRing` streaming tile height (`>= 1`, e.g., `64` or `128`).
+///
+/// # Errors
+///
+/// Returns [`LibTpuError::MegatronTpFusionError`] if `shard_inputs` is empty, dimensions are zero,
+/// or any rank's input slice is truncated.
+pub fn eval_overlapped_out_proj_all_reduce_f32(
+    shard_inputs: &[(&[f32], &[f32])],
+    num_tokens: usize,
+    k_shard: usize,
+    hidden_size: usize,
+    tile_rows: usize,
+) -> LibTpuResult<Vec<f32>> {
+    let tp_deg = u16::try_from(shard_inputs.len()).unwrap_or(0);
+    if shard_inputs.is_empty() || num_tokens == 0 || k_shard == 0 || hidden_size == 0 {
+        return Err(LibTpuError::megatron_tp_fusion_error(
+            String::from("eval_overlapped_out_proj_all_reduce_f32"),
+            tp_deg,
+            hidden_size,
+            k_shard,
+            String::from("Empty shard_inputs or zero matrix dimension in OutProj AllReduce"),
+        ));
+    }
+    let act_needed = num_tokens.saturating_mul(k_shard);
+    let w_needed = k_shard.saturating_mul(hidden_size);
+    for &(act, w_sh) in shard_inputs {
+        if act.len() < act_needed || w_sh.len() < w_needed {
+            return Err(LibTpuError::megatron_tp_fusion_error(
+                String::from("eval_overlapped_out_proj_all_reduce_f32"),
+                tp_deg,
+                hidden_size,
+                k_shard,
+                String::from("Truncated shard activation or OutProj weight buffer"),
+            ));
+        }
+    }
+
+    let stripe_m = tile_rows.max(1).min(num_tokens);
+    let mut reduced = vec![0.0_f32; num_tokens * hidden_size];
+    let mut m_start = 0_usize;
+    while m_start < num_tokens {
+        let m_end = (m_start + stripe_m).min(num_tokens);
+        // Stream `m_start..m_end` tile immediately across all TP ranks in L2 cache without
+        // materializing per-rank `[num_tokens, hidden_size]` full-shard HBM intermediates.
+        for &(act, w_sh) in shard_inputs {
+            for r in m_start..m_end {
+                let act_row = act.get(r * k_shard..(r + 1) * k_shard).unwrap_or(&[]);
+                let dst_row = reduced
+                    .get_mut(r * hidden_size..(r + 1) * hidden_size)
+                    .unwrap_or(&mut []);
+                for (k_idx, &av) in act_row.iter().enumerate() {
+                    let w_row = w_sh
+                        .get(k_idx * hidden_size..(k_idx + 1) * hidden_size)
+                        .unwrap_or(&[]);
+                    for (dst, &wv) in dst_row.iter_mut().zip(w_row.iter()) {
+                        *dst = av.mul_add(wv, *dst);
+                    }
+                }
+            }
+        }
+        m_start = m_end;
+    }
+    Ok(reduced)
 }
 
 #[cfg(test)]
@@ -558,6 +685,107 @@ mod tests {
                 .analyze_instruction_bundles("bad", &[], 0)
                 .is_err()
         );
+
+        // Exercise `#107` `overlap_out_proj_all_reduce_bundles` & `eval_overlapped_out_proj_all_reduce_f32`
+        let mut overlap_bundles = vec![
+            mk_b(TpuOpCode::DotGeneralF32, &[0, 1], 10),
+            mk_b(TpuOpCode::AllReduceSumF32, &[10], 11),
+            mk_b(TpuOpCode::AllReduceSumF32, &[99], 12),
+        ];
+        assert_eq!(
+            MegatronTpBlockFusionPass.overlap_out_proj_all_reduce_bundles(&mut overlap_bundles),
+            1
+        );
+        assert_eq!(overlap_bundles.first().map(|b| b.sync_flag_id), Some(1));
+        assert_eq!(overlap_bundles.get(1).map(|b| b.sync_flag_id), Some(1));
+        assert_eq!(overlap_bundles.get(2).map(|b| b.sync_flag_id), Some(0));
+
+        let r0_act = [1.0_f32, 2.0, 3.0, 4.0]; // [M=2, K=2]
+        let r0_w = [0.5_f32, 1.0, 1.5, 2.0]; // [K=2, H=2]
+        let r1_act = [2.0_f32, 1.0, 0.5, 1.5]; // [M=2, K=2]
+        let r1_w = [1.0_f32, 0.5, 2.0, 1.0]; // [K=2, H=2]
+        let overlapped_sum = eval_overlapped_out_proj_all_reduce_f32(
+            &[(&r0_act, &r0_w), (&r1_act, &r1_w)],
+            2,
+            2,
+            2,
+            1,
+        )?;
+        // Rank 0: [[0.5+3.0, 1.0+4.0], [1.5+6.0, 3.0+8.0]] = [[3.5, 5.0], [7.5, 11.0]]
+        // Rank 1: [[2.0+2.0, 1.0+1.0], [0.5+3.0, 0.25+1.5]] = [[4.0, 2.0], [3.5, 1.75]]
+        // Sum:    [[7.5, 7.0], [11.0, 12.75]]
+        assert_eq!(overlapped_sum, vec![7.5_f32, 7.0, 11.0, 12.75]);
+        assert!(eval_overlapped_out_proj_all_reduce_f32(&[], 2, 2, 2, 1).is_err());
+        assert!(eval_overlapped_out_proj_all_reduce_f32(&[(&r0_act, &r0_w)], 0, 2, 2, 1).is_err());
+        assert!(
+            eval_overlapped_out_proj_all_reduce_f32(
+                &[(r0_act.get(..2).unwrap_or(&[]), &r0_w)],
+                2,
+                2,
+                2,
+                1,
+            )
+            .is_err()
+        );
         Ok(())
+    }
+
+    /// Exercises pre-assigned sync flags, non-collective bundles, and remaining `OutProj` dimension/weight guards.
+    #[test]
+    fn test_megatron_tp_overlap_preassigned_flags_and_out_proj_guards() {
+        let mut bundles = vec![
+            TpuInstructionBundle {
+                opcode: TpuOpCode::AddF32,
+                operand_slots: vec![0, 1],
+                output_slot: 2,
+                pc_offset: 0,
+                sync_flag_id: 0,
+                attrs: InstructionAttrs::default(),
+            },
+            TpuInstructionBundle {
+                opcode: TpuOpCode::DotGeneralF32,
+                operand_slots: vec![2, 3],
+                output_slot: 10,
+                pc_offset: 1,
+                sync_flag_id: 7,
+                attrs: InstructionAttrs::default(),
+            },
+            TpuInstructionBundle {
+                opcode: TpuOpCode::AllReduceSumF32,
+                operand_slots: vec![10],
+                output_slot: 11,
+                pc_offset: 2,
+                sync_flag_id: 9,
+                attrs: InstructionAttrs {
+                    custom_call_target: String::from("preexisting_ring"),
+                    ..InstructionAttrs::default()
+                },
+            },
+        ];
+        assert_eq!(
+            MegatronTpBlockFusionPass.overlap_out_proj_all_reduce_bundles(&mut bundles),
+            1
+        );
+        assert_eq!(bundles.get(1).map(|b| b.sync_flag_id), Some(7));
+        assert_eq!(bundles.get(2).map(|b| b.sync_flag_id), Some(9));
+        assert_eq!(
+            bundles.get(2).map(|b| b.attrs.custom_call_target.as_str()),
+            Some("preexisting_ring")
+        );
+
+        let act = [1.0_f32; 4];
+        let w = [1.0_f32; 4];
+        assert!(eval_overlapped_out_proj_all_reduce_f32(&[(&act, &w)], 2, 0, 2, 1).is_err());
+        assert!(eval_overlapped_out_proj_all_reduce_f32(&[(&act, &w)], 2, 2, 0, 1).is_err());
+        assert!(
+            eval_overlapped_out_proj_all_reduce_f32(
+                &[(&act, w.get(..2).unwrap_or(&[]))],
+                2,
+                2,
+                2,
+                1,
+            )
+            .is_err()
+        );
     }
 }

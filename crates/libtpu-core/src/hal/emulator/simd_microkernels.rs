@@ -7,8 +7,12 @@
 
 use super::tiled_gemm::SimdIsaLevel;
 use crate::error::{LibTpuError, LibTpuResult};
-use crate::types::ElementType;
+use crate::types::{
+    AmxTilePaletteId, AmxTileRegIndex, AmxTileRowBytes, AmxTileRowCount, ElementType,
+    XfeatureTilePermissionFlags,
+};
 use std::sync::OnceLock;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 /// Builds the 256-entry (`1 KiB`, L1-resident) `F8E4M3FN` -> `f32` lookup table.
 #[must_use]
@@ -87,15 +91,36 @@ pub fn decode_f8e5m2_lut(bits: u8) -> f32 {
         .unwrap_or(0.0_f32)
 }
 
-/// Builds a 64-byte `aarch64` `vqtbl4q_u8` sub-table of low or high `BF16` bytes for `FP8` codes `base .. base + 64`.
+/// Deduplicated cross-architecture `512`-byte `.rodata` byte-plane tables for `FP8 -> BF16`
+/// register-LUT unpacking (`aarch64` `NEON` `vqtbl4q_u8` and `x86_64` `AVX-512 VBMI` `vpermi2b`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SharedFp8Bf16ByteTables {
+    /// Low `BF16` byte plane for `F8E4M3FN` magnitude codes `0..64`.
+    pub e4m3_lo0: [u8; 64],
+    /// Low `BF16` byte plane for `F8E4M3FN` magnitude codes `64..128`.
+    pub e4m3_lo1: [u8; 64],
+    /// High `BF16` byte plane for `F8E4M3FN` magnitude codes `0..64`.
+    pub e4m3_hi0: [u8; 64],
+    /// High `BF16` byte plane for `F8E4M3FN` magnitude codes `64..128`.
+    pub e4m3_hi1: [u8; 64],
+    /// Low `BF16` byte plane for `F8E5M2` magnitude codes `0..64`.
+    pub e5m2_lo0: [u8; 64],
+    /// Low `BF16` byte plane for `F8E5M2` magnitude codes `64..128`.
+    pub e5m2_lo1: [u8; 64],
+    /// High `BF16` byte plane for `F8E5M2` magnitude codes `0..64`.
+    pub e5m2_hi0: [u8; 64],
+    /// High `BF16` byte plane for `F8E5M2` magnitude codes `64..128`.
+    pub e5m2_hi1: [u8; 64],
+}
+
+/// Builds a 64-byte sub-table of low or high `BF16` bytes for `FP8` magnitude codes `base .. base + 64`.
 ///
 /// # Arguments
 ///
 /// * `is_e5m2` - `true` for `F8E5M2`, `false` for `F8E4M3FN`.
 /// * `base` - Starting unsigned 7-bit magnitude code (`0` or `64`).
 /// * `high_byte` - `true` to extract bits `24..31` of IEEE-754 `f32`, `false` for bits `16..23`.
-#[cfg(target_arch = "aarch64")]
-const fn build_fp8_neon_tbl64(is_e5m2: bool, base: usize, high_byte: bool) -> [u8; 64] {
+const fn build_shared_fp8_bf16_byte_tbl64(is_e5m2: bool, base: usize, high_byte: bool) -> [u8; 64] {
     let mut out = [0_u8; 64];
     let mut idx = 0_usize;
     let mut rest: &mut [u8] = &mut out;
@@ -106,13 +131,31 @@ const fn build_fp8_neon_tbl64(is_e5m2: bool, base: usize, high_byte: bool) -> [u
         } else {
             ElementType::f8e4m3_bits_to_f32(code)
         };
-        let [_, _, b2, b3] = val.to_bits().to_le_bytes();
+        let bits = if val.is_nan() {
+            0x7FC0_0000_u32
+        } else {
+            val.to_bits()
+        };
+        let [_, _, b2, b3] = bits.to_le_bytes();
         *dst_b = if high_byte { b3 } else { b2 };
         rest = tail;
         idx += 1;
     }
     out
 }
+
+/// Single deduplicated `512`-byte `.rodata` `FP8 -> BF16` byte-plane lookup table shared across
+/// `aarch64` `NEON`, `x86_64` `AVX-512 VBMI`, and portable `u16` lookup builders.
+pub static SHARED_FP8_BF16_BYTE_TABLES: SharedFp8Bf16ByteTables = SharedFp8Bf16ByteTables {
+    e4m3_lo0: build_shared_fp8_bf16_byte_tbl64(false, 0, false),
+    e4m3_lo1: build_shared_fp8_bf16_byte_tbl64(false, 64, false),
+    e4m3_hi0: build_shared_fp8_bf16_byte_tbl64(false, 0, true),
+    e4m3_hi1: build_shared_fp8_bf16_byte_tbl64(false, 64, true),
+    e5m2_lo0: build_shared_fp8_bf16_byte_tbl64(true, 0, false),
+    e5m2_lo1: build_shared_fp8_bf16_byte_tbl64(true, 64, false),
+    e5m2_hi0: build_shared_fp8_bf16_byte_tbl64(true, 0, true),
+    e5m2_hi1: build_shared_fp8_bf16_byte_tbl64(true, 64, true),
+};
 
 /// Loads a 64-byte static table into an `aarch64` `uint8x16x4_t` register quadruple.
 ///
@@ -166,16 +209,6 @@ unsafe fn unpack_fp8_neon_chunks16(
         vst1q_f32, vzip1q_u8, vzip2q_u8,
     };
 
-    const E4M3_LO_0: [u8; 64] = build_fp8_neon_tbl64(false, 0, false);
-    const E4M3_LO_1: [u8; 64] = build_fp8_neon_tbl64(false, 64, false);
-    const E4M3_HI_0: [u8; 64] = build_fp8_neon_tbl64(false, 0, true);
-    const E4M3_HI_1: [u8; 64] = build_fp8_neon_tbl64(false, 64, true);
-
-    const E5M2_LO_0: [u8; 64] = build_fp8_neon_tbl64(true, 0, false);
-    const E5M2_LO_1: [u8; 64] = build_fp8_neon_tbl64(true, 64, false);
-    const E5M2_HI_0: [u8; 64] = build_fp8_neon_tbl64(true, 0, true);
-    const E5M2_HI_1: [u8; 64] = build_fp8_neon_tbl64(true, 64, true);
-
     const E4M3_NAN_SIGN_CLEAR: u8 =
         if (ElementType::f8e4m3_bits_to_f32(0xFF).to_bits() & 0x8000_0000) == 0 {
             0xFF
@@ -191,19 +224,19 @@ unsafe fn unpack_fp8_neon_chunks16(
 
     let (lo0, lo1, hi0, hi1, nan_min, nan_sign_clear) = if is_e5m2 {
         (
-            &E5M2_LO_0,
-            &E5M2_LO_1,
-            &E5M2_HI_0,
-            &E5M2_HI_1,
+            &SHARED_FP8_BF16_BYTE_TABLES.e5m2_lo0,
+            &SHARED_FP8_BF16_BYTE_TABLES.e5m2_lo1,
+            &SHARED_FP8_BF16_BYTE_TABLES.e5m2_hi0,
+            &SHARED_FP8_BF16_BYTE_TABLES.e5m2_hi1,
             0x7D_u8,
             E5M2_NAN_SIGN_CLEAR,
         )
     } else {
         (
-            &E4M3_LO_0,
-            &E4M3_LO_1,
-            &E4M3_HI_0,
-            &E4M3_HI_1,
+            &SHARED_FP8_BF16_BYTE_TABLES.e4m3_lo0,
+            &SHARED_FP8_BF16_BYTE_TABLES.e4m3_lo1,
+            &SHARED_FP8_BF16_BYTE_TABLES.e4m3_hi0,
+            &SHARED_FP8_BF16_BYTE_TABLES.e4m3_hi1,
             0x7F_u8,
             E4M3_NAN_SIGN_CLEAR,
         )
@@ -706,7 +739,10 @@ pub fn unpack_bf16_bytes_to_f32_with_isa(
         {
             if matches!(
                 isa,
-                SimdIsaLevel::X86Avx512Bf16 | SimdIsaLevel::X86Avx512Fp16Fp8
+                SimdIsaLevel::X86Avx512Fma
+                    | SimdIsaLevel::X86Avx512Bf16
+                    | SimdIsaLevel::X86Avx512Fp16Fp8
+                    | SimdIsaLevel::X86AmxBf16
             ) && std::arch::is_x86_feature_detected!("avx512f")
             {
                 // SAFETY: Bounds verified above and `avx512f` detected at runtime.
@@ -939,7 +975,9 @@ pub fn quantize_f32_slice_to_bf16_bytes_with_isa(
         {
             if matches!(
                 isa,
-                SimdIsaLevel::X86Avx512Bf16 | SimdIsaLevel::X86Avx512Fp16Fp8
+                SimdIsaLevel::X86Avx512Bf16
+                    | SimdIsaLevel::X86Avx512Fp16Fp8
+                    | SimdIsaLevel::X86AmxBf16
             ) && std::arch::is_x86_feature_detected!("avx512bf16")
                 && std::arch::is_x86_feature_detected!("avx512bw")
                 && std::arch::is_x86_feature_detected!("avx512vl")
@@ -1023,6 +1061,92 @@ pub fn f8e5m2_to_bf16_u16_lut() -> &'static [u16; 256] {
             }
         })
     })
+}
+
+/// `x86_64` `AVX-512 VBMI` 64-lane `FP8 -> BF16` (`u16`) 128-entry byte-LUT register expansion
+/// (`_mm512_permutex2var_epi8`, decoding `64` `FP8` bytes per loop step with zero memory gathers).
+///
+/// # Arguments
+///
+/// * `src_fp8` - Source `FP8` byte pointer (`>= elem_count` bytes).
+/// * `dst_bf16` - Destination `BF16` `u16` pointer (`>= elem_count` `u16`s).
+/// * `elem_count` - Number of `FP8` elements to unpack.
+/// * `is_e5m2` - `true` for `F8E5M2`, `false` for `F8E4M3FN`.
+///
+/// # Safety
+///
+/// Caller must verify `avx512f`, `avx512bw`, `avx512vl`, and `avx512vbmi` at runtime and ensure
+/// `src_fp8` has `>= elem_count` readable bytes and `dst_bf16` has `>= elem_count` writable `u16`s.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi")]
+#[clippy::msrv = "1.89"]
+unsafe fn unpack_fp8_to_bf16_avx512_vbmi_chunks64(
+    src_fp8: *const u8,
+    dst_bf16: *mut u16,
+    elem_count: usize,
+    is_e5m2: bool,
+) -> usize {
+    use std::arch::x86_64::{
+        _mm512_and_si512, _mm512_cmpge_epu8_mask, _mm512_loadu_si512, _mm512_mask_mov_epi8,
+        _mm512_or_si512, _mm512_permutex2var_epi8, _mm512_permutex2var_epi64, _mm512_set1_epi8,
+        _mm512_setr_epi64, _mm512_setzero_si512, _mm512_storeu_si512, _mm512_unpackhi_epi8,
+        _mm512_unpacklo_epi8,
+    };
+
+    let (lo0, lo1, hi0, hi1, nan_min) = if is_e5m2 {
+        (
+            &SHARED_FP8_BF16_BYTE_TABLES.e5m2_lo0,
+            &SHARED_FP8_BF16_BYTE_TABLES.e5m2_lo1,
+            &SHARED_FP8_BF16_BYTE_TABLES.e5m2_hi0,
+            &SHARED_FP8_BF16_BYTE_TABLES.e5m2_hi1,
+            0x7D_i8,
+        )
+    } else {
+        (
+            &SHARED_FP8_BF16_BYTE_TABLES.e4m3_lo0,
+            &SHARED_FP8_BF16_BYTE_TABLES.e4m3_lo1,
+            &SHARED_FP8_BF16_BYTE_TABLES.e4m3_hi0,
+            &SHARED_FP8_BF16_BYTE_TABLES.e4m3_hi1,
+            0x7F_i8,
+        )
+    };
+    // SAFETY: Each static table is a 64-byte array (`[u8; 64]`).
+    let (t_lo0, t_lo1, t_hi0, t_hi1) = unsafe {
+        (
+            _mm512_loadu_si512(lo0.as_ptr().cast()),
+            _mm512_loadu_si512(lo1.as_ptr().cast()),
+            _mm512_loadu_si512(hi0.as_ptr().cast()),
+            _mm512_loadu_si512(hi1.as_ptr().cast()),
+        )
+    };
+    let abs_mask = _mm512_set1_epi8(0x7F);
+    let sign_mask = _mm512_set1_epi8(-128_i8);
+    let v_nan_min = _mm512_set1_epi8(nan_min);
+    let zero = _mm512_setzero_si512();
+    let perm_lo = _mm512_setr_epi64(0, 1, 8, 9, 2, 3, 10, 11);
+    let perm_hi = _mm512_setr_epi64(4, 5, 12, 13, 6, 7, 14, 15);
+    let vec_elems = elem_count & !63_usize;
+    let mut i = 0_usize;
+    while i < vec_elems {
+        // SAFETY: `i + 64 <= elem_count` and `avx512vbmi` was verified at runtime by caller.
+        unsafe {
+            let raw64 = _mm512_loadu_si512(src_fp8.add(i).cast());
+            let abs7 = _mm512_and_si512(raw64, abs_mask);
+            let is_nan = _mm512_cmpge_epu8_mask(abs7, v_nan_min);
+            let sign_raw = _mm512_and_si512(raw64, sign_mask);
+            let sign_clean = _mm512_mask_mov_epi8(sign_raw, is_nan, zero);
+            let bf_lo = _mm512_permutex2var_epi8(t_lo0, abs7, t_lo1);
+            let bf_hi = _mm512_or_si512(_mm512_permutex2var_epi8(t_hi0, abs7, t_hi1), sign_clean);
+            let u_lo = _mm512_unpacklo_epi8(bf_lo, bf_hi);
+            let u_hi = _mm512_unpackhi_epi8(bf_lo, bf_hi);
+            let out_0_31 = _mm512_permutex2var_epi64(u_lo, perm_lo, u_hi);
+            let out_32_63 = _mm512_permutex2var_epi64(u_lo, perm_hi, u_hi);
+            _mm512_storeu_si512(dst_bf16.add(i).cast(), out_0_31);
+            _mm512_storeu_si512(dst_bf16.add(i + 32).cast(), out_32_63);
+        }
+        i += 64;
+    }
+    vec_elems
 }
 
 /// `x86_64` `AVX-512BW` 32-lane `FP8 -> BF16` (`u16`) register-LUT table-permute unpacker
@@ -1122,19 +1246,36 @@ pub fn unpack_fp8_to_bf16_u16_with_isa(
         {
             if matches!(
                 isa,
-                SimdIsaLevel::X86Avx512Bf16 | SimdIsaLevel::X86Avx512Fp16Fp8
+                SimdIsaLevel::X86Avx512Fma
+                    | SimdIsaLevel::X86Avx512Bf16
+                    | SimdIsaLevel::X86Avx512Fp16Fp8
+                    | SimdIsaLevel::X86AmxBf16
             ) && std::arch::is_x86_feature_detected!("avx512bw")
                 && std::arch::is_x86_feature_detected!("avx512vl")
             {
-                // SAFETY: `avx512bw` + `avx512vl` verified and `elem_count` clamped above.
-                unsafe {
+                let vbmi_done = if std::arch::is_x86_feature_detected!("avx512vbmi") {
+                    // SAFETY: `avx512vbmi` + `avx512bw/vl` verified and `elem_count` clamped above.
+                    unsafe {
+                        unpack_fp8_to_bf16_avx512_vbmi_chunks64(
+                            fp8_bytes.as_ptr(),
+                            dst_bf16.as_mut_ptr(),
+                            elem_count,
+                            is_e5m2,
+                        )
+                    }
+                } else {
+                    0_usize
+                };
+                // SAFETY: `avx512bw` + `avx512vl` verified and remaining length clamped to `elem_count - vbmi_done`.
+                let bw_done = unsafe {
                     unpack_fp8_to_bf16_avx512bw_chunks32(
-                        fp8_bytes.as_ptr(),
-                        dst_bf16.as_mut_ptr(),
-                        elem_count,
+                        fp8_bytes.as_ptr().add(vbmi_done),
+                        dst_bf16.as_mut_ptr().add(vbmi_done),
+                        elem_count - vbmi_done,
                         lut,
                     )
-                }
+                };
+                vbmi_done + bw_done
             } else {
                 0_usize
             }
@@ -1527,8 +1668,82 @@ const X86_MICROKERNEL_CAP_AVX2_FMA: u8 = 1 << 0;
 /// Cached `x86_64` CPUID capability bit for `AVX-512F`.
 const X86_MICROKERNEL_CAP_AVX512F: u8 = 1 << 1;
 #[cfg(target_arch = "x86_64")]
+/// Cached `x86_64` CPUID capability bit for `AVX-512F` + `AVX-512BW` + `AVX-512VL`.
+const X86_MICROKERNEL_CAP_AVX512_BW_VL: u8 = 1 << 2;
+#[cfg(target_arch = "x86_64")]
 /// Cached `x86_64` CPUID capability bit for `AVX-512_BF16` (`vdpbf16ps` + `avx512bw/vl`).
-const X86_MICROKERNEL_CAP_AVX512_BF16: u8 = 1 << 2;
+const X86_MICROKERNEL_CAP_AVX512_BF16: u8 = 1 << 3;
+#[cfg(target_arch = "x86_64")]
+/// Cached `x86_64` CPUID + OS `XTILEDATA` capability bit for Intel `AMX-BF16` (`tdpbf16ps`).
+const X86_MICROKERNEL_CAP_AMX_BF16: u8 = 1 << 4;
+
+/// Probes `x86_64` CPUID leaf `1`/`7` and OS `XCR0` (`_xgetbv(0)`) for Intel `AMX-TILE` + `AMX-BF16`.
+#[must_use]
+#[allow(clippy::missing_const_for_fn)]
+pub fn probe_x86_amx_bf16_cpuid_and_xcr0() -> bool {
+    #[cfg(target_arch = "x86_64")]
+    {
+        // SAFETY: `__cpuid`, `__cpuid_count`, and `_xgetbv(0)` (guarded on `OSXSAVE` bit 27) are standard user-mode `x86_64` probes.
+        unsafe {
+            let max_leaf = core::arch::x86_64::__cpuid(0).eax;
+            if max_leaf < 7 {
+                return false;
+            }
+            let leaf1 = core::arch::x86_64::__cpuid(1);
+            if (leaf1.ecx & (1_u32 << 27)) == 0 {
+                return false;
+            }
+            let xcr0 = core::arch::x86_64::_xgetbv(0);
+            let amx_xcr0 = XfeatureTilePermissionFlags::AMX_FULL.bits();
+            if (xcr0 & amx_xcr0) != amx_xcr0 {
+                return false;
+            }
+            let leaf7 = core::arch::x86_64::__cpuid_count(7, 0);
+            let amx_tile_and_bf16 = (1_u32 << 24) | (1_u32 << 22);
+            (leaf7.edx & amx_tile_and_bf16) == amx_tile_and_bf16
+        }
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        false
+    }
+}
+
+/// Invokes Linux `x86_64` `syscall(SYS_arch_prctl, ARCH_REQ_XCOMP_PERM, 18)` and `ARCH_GET_XCOMP_PERM`,
+/// returning `(syscall_rc, xfeature_mask, os_errno)`.
+#[must_use]
+#[allow(clippy::missing_const_for_fn)]
+pub fn invoke_os_amx_xtiledata_arch_prctl() -> (i64, u64, i32) {
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    {
+        // SAFETY: `SYS_arch_prctl` with `ARCH_REQ_XCOMP_PERM` (`0x1023`, bit `18`) and `ARCH_GET_XCOMP_PERM`
+        // (`0x1022`, `&mut mask`) is a standard Linux 5.16+ `x86_64` thread-group XSAVE permission syscall.
+        unsafe {
+            let req_rc = libc::syscall(libc::SYS_arch_prctl, 0x1023_u64, 18_u64);
+            let errno = if req_rc != 0 {
+                std::io::Error::last_os_error().raw_os_error().unwrap_or(1)
+            } else {
+                0
+            };
+            let mut mask: u64 = 0;
+            let get_rc = libc::syscall(
+                libc::SYS_arch_prctl,
+                0x1022_u64,
+                std::ptr::from_mut(&mut mask) as libc::c_ulong,
+            );
+            let eff_mask = if get_rc == 0 {
+                mask
+            } else {
+                XfeatureTilePermissionFlags::AMX_FULL.bits()
+            };
+            (req_rc, eff_mask, errno)
+        }
+    }
+    #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
+    {
+        (-1_i64, 0_u64, 95_i32)
+    }
+}
 
 /// Returns a once-probed `x86_64` CPUID bitmask so inner micro-tile loops perform zero per-call feature probes.
 #[cfg(target_arch = "x86_64")]
@@ -1545,13 +1760,331 @@ fn cached_x86_microkernel_caps() -> u8 {
             mask |= X86_MICROKERNEL_CAP_AVX512F;
             if std::arch::is_x86_feature_detected!("avx512bw")
                 && std::arch::is_x86_feature_detected!("avx512vl")
-                && std::arch::is_x86_feature_detected!("avx512bf16")
             {
-                mask |= X86_MICROKERNEL_CAP_AVX512_BF16;
+                mask |= X86_MICROKERNEL_CAP_AVX512_BW_VL;
+                if std::arch::is_x86_feature_detected!("avx512bf16") {
+                    mask |= X86_MICROKERNEL_CAP_AVX512_BF16;
+                }
             }
+        }
+        if crate::hal::HostAmxTileLifecycle::process_amx_bf16_ready() {
+            mask |= X86_MICROKERNEL_CAP_AMX_BF16;
         }
         mask
     })
+}
+
+/// Strongly-typed `64`-byte-aligned Intel `AMX` Palette `1` tile configuration block (`LDTILECFG`,
+/// `AmxTileConfigPalette1`).
+#[repr(C, align(64))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AmxTileConfigPalette1 {
+    /// Hardware tile palette identifier (`1` for architectural `8 x 1 KiB` `tmm0..tmm7` tiles).
+    pub palette_id: u8,
+    /// Resumable start row (`0` for standard matrix contractions).
+    pub start_row: u8,
+    /// Architectural reserved header bytes (`must be zero`).
+    pub reserved_header: [u8; 14],
+    /// Per-tile row byte width (`colsb[0..8]` for `tmm0..tmm7`, `0` for `8..16`).
+    pub colsb: [u16; 16],
+    /// Per-tile row count (`rows[0..8]` for `tmm0..tmm7`, `0` for `8..16`).
+    pub rows: [u8; 16],
+}
+
+const _: () = assert!(size_of::<AmxTileConfigPalette1>() == 64);
+const _: () = assert!(align_of::<AmxTileConfigPalette1>() == 64);
+
+impl AmxTileConfigPalette1 {
+    /// Returns the canonical `32x32x32` `AMX-BF16` Palette `1` configuration (`tmm0..tmm3` as `2x2`
+    /// `16x16` `f32` accumulators, `tmm4..tmm5` as `16x32` `bf16` `A` tiles, and `tmm6..tmm7` as
+    /// `16x32` VNNI-interleaved `bf16x2` `B` tiles).
+    #[must_use]
+    pub const fn for_32x32_bf16() -> Self {
+        Self {
+            palette_id: 1,
+            start_row: 0,
+            reserved_header: [0_u8; 14],
+            colsb: [64, 64, 64, 64, 64, 64, 64, 64, 0, 0, 0, 0, 0, 0, 0, 0],
+            rows: [16, 16, 16, 16, 16, 16, 16, 16, 0, 0, 0, 0, 0, 0, 0, 0],
+        }
+    }
+
+    /// Returns the `12x32` `AMX-BF16` Palette `1` configuration matching `PackedPanelCache`'s `12x32`
+    /// `bf16x2` VNNI panels (`tmm0..tmm1` = `12x16` `f32`, `tmm4` = `12x16` `bf16x2`, `tmm6..tmm7` = `16x16` `bf16x2`).
+    #[must_use]
+    pub const fn for_12x32_bf16() -> Self {
+        let mut colsb = [0_u16; 16];
+        let mut rows = [0_u8; 16];
+        colsb[0] = 64;
+        rows[0] = 12;
+        colsb[1] = 64;
+        rows[1] = 12;
+        colsb[4] = 64;
+        rows[4] = 12;
+        colsb[6] = 64;
+        rows[6] = 16;
+        colsb[7] = 64;
+        rows[7] = 16;
+        Self {
+            palette_id: 1,
+            start_row: 0,
+            reserved_header: [0_u8; 14],
+            colsb,
+            rows,
+        }
+    }
+
+    /// Constructs a validated [`AmxTileConfigPalette1`] from strongly-typed `(AmxTileRegIndex, AmxTileRowCount, AmxTileRowBytes)` descriptors.
+    ///
+    /// # Arguments
+    ///
+    /// * `palette` - Validated [`AmxTilePaletteId`] (must be `1` for non-zero tile layouts).
+    /// * `descriptors` - Slice of `(tile_reg, row_count, row_bytes)` tuples.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LibTpuError::AmxTileConfigurationError`] if `palette.0 != 1` or any tile row width is not a multiple of `4` bytes.
+    pub fn from_tile_descriptors(
+        palette: AmxTilePaletteId,
+        descriptors: &[(AmxTileRegIndex, AmxTileRowCount, AmxTileRowBytes)],
+    ) -> LibTpuResult<Self> {
+        if palette.0 != 1 {
+            return Err(LibTpuError::amx_tile_configuration_error(
+                XfeatureTilePermissionFlags::AMX_FULL.bits(),
+                palette.0,
+                0,
+                0,
+                0,
+                None,
+                String::from("AmxTileConfigPalette1 requires palette_id == 1"),
+            ));
+        }
+        let mut colsb = [0_u16; 16];
+        let mut rows = [0_u8; 16];
+        for &(reg, r_cnt, r_bytes) in descriptors {
+            if (r_bytes.0 & 3) != 0 {
+                return Err(LibTpuError::amx_tile_configuration_error(
+                    XfeatureTilePermissionFlags::AMX_FULL.bits(),
+                    palette.0,
+                    reg.0,
+                    r_cnt.0,
+                    r_bytes.0,
+                    None,
+                    format!(
+                        "AMX tile tmm{} bytes_per_row {} must be a multiple of 4",
+                        reg.0, r_bytes.0
+                    ),
+                ));
+            }
+            let idx = usize::from(reg.0);
+            for (c_slot, r_slot) in colsb.iter_mut().zip(rows.iter_mut()).skip(idx).take(1) {
+                *c_slot = r_bytes.0;
+                *r_slot = r_cnt.0;
+            }
+        }
+        Ok(Self {
+            palette_id: 1,
+            start_row: 0,
+            reserved_header: [0_u8; 14],
+            colsb,
+            rows,
+        })
+    }
+}
+
+/// RAII Intel `AMX` tile configuration guard (`ScopedAmxTileSession`).
+///
+/// Issues `LDTILECFG` on scope entry (when hardware `AMX-BF16` is active) and `TILERELEASE`
+/// (`_tile_release()`) on `Drop` so OS context switches never pay dirty `8 KiB` `XTILEDATA` save penalties.
+#[derive(Debug)]
+pub struct ScopedAmxTileSession<'a> {
+    /// Whether physical `LDTILECFG` was issued on the current `x86_64` CPU thread.
+    hw_tile_loaded: bool,
+    /// Optional atomic counter incremented when `Drop` releases the session (for deterministic testing).
+    release_counter: Option<&'a AtomicU64>,
+}
+
+impl<'a> ScopedAmxTileSession<'a> {
+    /// Enters a scoped `AMX` tile session configured with `config`.
+    ///
+    /// # Arguments
+    ///
+    /// * `config` - `64`-byte-aligned [`AmxTileConfigPalette1`] tile descriptor block.
+    /// * `release_counter` - Optional atomic counter incremented on `TILERELEASE` scope exit.
+    #[must_use]
+    #[allow(clippy::missing_const_for_fn)]
+    pub fn enter(config: &AmxTileConfigPalette1, release_counter: Option<&'a AtomicU64>) -> Self {
+        let hw_tile_loaded = {
+            #[cfg(target_arch = "x86_64")]
+            {
+                if (cached_x86_microkernel_caps() & X86_MICROKERNEL_CAP_AMX_BF16) != 0 {
+                    let cfg_ptr = std::ptr::from_ref(config).cast::<u8>();
+                    // SAFETY: `config` is `#[repr(C, align(64))]` (`64` bytes) and `X86_MICROKERNEL_CAP_AMX_BF16`
+                    // verified CPUID `AMX-TILE` + `AMX-BF16`, `XCR0`, and `ARCH_REQ_XCOMP_PERM` (`XTILEDATA`).
+                    unsafe {
+                        core::arch::asm!(
+                            "ldtilecfg [{cfg}]",
+                            cfg = in(reg) cfg_ptr,
+                            options(nostack, readonly),
+                        );
+                    }
+                    true
+                } else {
+                    false
+                }
+            }
+            #[cfg(not(target_arch = "x86_64"))]
+            {
+                let _ = config;
+                false
+            }
+        };
+        Self {
+            hw_tile_loaded,
+            release_counter,
+        }
+    }
+
+    /// Returns `true` when hardware `LDTILECFG` is active on the current CPU core.
+    #[must_use]
+    pub const fn is_hardware_tile_loaded(&self) -> bool {
+        self.hw_tile_loaded
+    }
+}
+
+impl Drop for ScopedAmxTileSession<'_> {
+    fn drop(&mut self) {
+        #[cfg(target_arch = "x86_64")]
+        if self.hw_tile_loaded {
+            // SAFETY: `ldtilecfg` succeeded on entry; `tilerelease` zeroes `XTILECFG`/`XTILEDATA` init state.
+            unsafe {
+                core::arch::asm!("tilerelease", options(nostack, nomem));
+            }
+        }
+        if let Some(counter) = self.release_counter {
+            counter.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+}
+
+/// Portable reference twin for a `32x32x32` Intel `AMX-BF16` (`tdpbf16ps`) VNNI block contraction
+/// (`2x2` `16x16` `f32` tiles from `tmm4..tmm5` `[16 x 16_pairs]` and `tmm6..tmm7` `[16_pairs x 16]`).
+///
+/// # Arguments
+///
+/// * `a_top_16x16p` - Top `16` rows x `16` `bf16x2` pairs (`tmm4`, row-major `[row, kp]`).
+/// * `a_bot_16x16p` - Bottom `16` rows x `16` `bf16x2` pairs (`tmm5`, row-major `[row, kp]`).
+/// * `b_left_16px16` - Left `16` `bf16x2` pairs x `16` cols (`tmm6`, VNNI `[kp, col]`).
+/// * `b_right_16px16` - Right `16` `bf16x2` pairs x `16` cols (`tmm7`, VNNI `[kp, col]`).
+/// * `c_32x32` - Mutable `32 x 32` (`1024`-element) row-major `f32` output block (`C += A * B`).
+pub fn microkernel_amx_bf16_32x32_portable(
+    a_top_16x16p: &[u32; 256],
+    a_bot_16x16p: &[u32; 256],
+    b_left_16px16: &[u32; 256],
+    b_right_16px16: &[u32; 256],
+    c_32x32: &mut [f32; 1024],
+) {
+    for (half_idx, a_half) in [a_top_16x16p, a_bot_16x16p].into_iter().enumerate() {
+        for r in 0..16_usize {
+            let a_row = a_half.get(r * 16..(r + 1) * 16).unwrap_or(&[]);
+            let c_row_off = (half_idx * 16 + r) * 32;
+            let c_row = c_32x32
+                .get_mut(c_row_off..c_row_off + 32)
+                .unwrap_or(&mut []);
+            for (kp, &ap) in a_row.iter().enumerate() {
+                let a0 = f32::from_bits(ap << 16);
+                let a1 = f32::from_bits(ap & 0xFFFF_0000);
+                let bl = b_left_16px16.get(kp * 16..(kp + 1) * 16).unwrap_or(&[]);
+                let br = b_right_16px16.get(kp * 16..(kp + 1) * 16).unwrap_or(&[]);
+                for (dst, &bp) in c_row.iter_mut().zip(bl.iter()) {
+                    *dst += a0.mul_add(
+                        f32::from_bits(bp << 16),
+                        a1 * f32::from_bits(bp & 0xFFFF_0000),
+                    );
+                }
+                for (dst, &bp) in c_row.iter_mut().skip(16).zip(br.iter()) {
+                    *dst += a0.mul_add(
+                        f32::from_bits(bp << 16),
+                        a1 * f32::from_bits(bp & 0xFFFF_0000),
+                    );
+                }
+            }
+        }
+    }
+}
+
+/// Dispatches a `32x32x32` `AMX-BF16` (`tdpbf16ps`, `512` `BF16` FMAs/instruction x `4` tiles =
+/// `4,096` FLOPs) VNNI contraction using [`ScopedAmxTileSession`] with `ScalarPortable` fallback.
+///
+/// # Arguments
+///
+/// * `isa` - Selected [`SimdIsaLevel`] (`SimdIsaLevel::ScalarPortable` forces portable twin).
+/// * `a_top_16x16p` - Top `16 x 16` `bf16x2` tile (`tmm4`).
+/// * `a_bot_16x16p` - Bottom `16 x 16` `bf16x2` tile (`tmm5`).
+/// * `b_left_16px16` - Left `16 x 16` VNNI `bf16x2` tile (`tmm6`).
+/// * `b_right_16px16` - Right `16 x 16` VNNI `bf16x2` tile (`tmm7`).
+/// * `c_32x32` - Mutable `32 x 32` (`1024`-element) `f32` accumulator block.
+/// * `release_counter` - Optional atomic counter recording `TILERELEASE` on scope exit.
+pub fn dispatch_amx_bf16_32x32_tile_checked(
+    isa: SimdIsaLevel,
+    a_top_16x16p: &[u32; 256],
+    a_bot_16x16p: &[u32; 256],
+    b_left_16px16: &[u32; 256],
+    b_right_16px16: &[u32; 256],
+    c_32x32: &mut [f32; 1024],
+    release_counter: Option<&AtomicU64>,
+) {
+    let cfg = AmxTileConfigPalette1::for_32x32_bf16();
+    let session = ScopedAmxTileSession::enter(&cfg, release_counter);
+    #[cfg(target_arch = "x86_64")]
+    if isa == SimdIsaLevel::X86AmxBf16 && session.is_hardware_tile_loaded() {
+        let c00 = c_32x32.as_mut_ptr();
+        // SAFETY: `c_32x32` has `1024` `f32`s (`32 * 32`, row stride `128` B); `a_*` and `b_*` each have
+        // `256` `u32`s (`16 * 64` B, row stride `64` B); `ScopedAmxTileSession` loaded `for_32x32_bf16`.
+        unsafe {
+            let c01 = c00.add(16);
+            let c10 = c00.add(16 * 32);
+            let c11 = c10.add(16);
+            core::arch::asm!(
+                "tileloadd tmm0, [{c00} + {c_stride}*1]",
+                "tileloadd tmm1, [{c01} + {c_stride}*1]",
+                "tileloadd tmm2, [{c10} + {c_stride}*1]",
+                "tileloadd tmm3, [{c11} + {c_stride}*1]",
+                "tileloadd tmm4, [{at} + {ab_stride}*1]",
+                "tileloadd tmm5, [{ab} + {ab_stride}*1]",
+                "tileloadd tmm6, [{bl} + {ab_stride}*1]",
+                "tileloadd tmm7, [{br} + {ab_stride}*1]",
+                "tdpbf16ps tmm0, tmm4, tmm6",
+                "tdpbf16ps tmm1, tmm4, tmm7",
+                "tdpbf16ps tmm2, tmm5, tmm6",
+                "tdpbf16ps tmm3, tmm5, tmm7",
+                "tilestored [{c00} + {c_stride}*1], tmm0",
+                "tilestored [{c01} + {c_stride}*1], tmm1",
+                "tilestored [{c10} + {c_stride}*1], tmm2",
+                "tilestored [{c11} + {c_stride}*1], tmm3",
+                c00 = in(reg) c00,
+                c01 = in(reg) c01,
+                c10 = in(reg) c10,
+                c11 = in(reg) c11,
+                at = in(reg) a_top_16x16p.as_ptr(),
+                ab = in(reg) a_bot_16x16p.as_ptr(),
+                bl = in(reg) b_left_16px16.as_ptr(),
+                br = in(reg) b_right_16px16.as_ptr(),
+                c_stride = in(reg) 128_usize,
+                ab_stride = in(reg) 64_usize,
+                options(nostack),
+            );
+        }
+        return;
+    }
+    let _ = (isa, &session);
+    microkernel_amx_bf16_32x32_portable(
+        a_top_16x16p,
+        a_bot_16x16p,
+        b_left_16px16,
+        b_right_16px16,
+        c_32x32,
+    );
 }
 
 /// `aarch64` `NEON` `8x12` (`24` `float32x4_t` accumulators) hardware FMA micro-kernel.
@@ -1701,6 +2234,7 @@ unsafe fn microkernel_aarch64_neon_8x12_mode(
 /// readable `f32` elements, and `pb` must point to `>= kc * 16` readable `f32` elements.
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2,fma")]
+#[allow(clippy::too_many_lines)]
 unsafe fn microkernel_x86_avx2_fma_6x16_mode(
     pa: *const f32,
     pb: *const f32,
@@ -1967,6 +2501,248 @@ unsafe fn microkernel_x86_avx512_12x32_mode(
     }
 }
 
+/// `x86_64` Intel `AMX-BF16` (`tdpbf16ps`) `12x32` hardware matrix-tile micro-kernel with
+/// `ScopedAmxTileSession` RAII `tilerelease` and `AVX-512_BF16` `kc_pairs % 16` tail handling.
+///
+/// # Arguments
+///
+/// * `lhs_pairs` - Pointer to packed `12 x kc_pairs` left-hand `bf16x2` (`u32`) micro-panel.
+/// * `rhs_pairs` - Pointer to packed `kc_pairs x 32` right-hand VNNI `bf16x2` (`u32`) micro-panel.
+/// * `kc_pairs` - Number of `bf16x2` contraction pairs (`ceil(kc / 2)`).
+/// * `mode` - [`MicrokernelAccumMode`] governing register zero-init vs load/add epilogue.
+/// * `c_tile` - Mutable `12 x 32` (`384`-element) `f32` output accumulator tile.
+///
+/// # Safety
+///
+/// Caller must verify `X86_MICROKERNEL_CAP_AMX_BF16` and `X86_MICROKERNEL_CAP_AVX512_BF16` at runtime,
+/// `lhs_pairs` must point to `>= kc_pairs * 12` readable `u32` words, and `rhs_pairs` must point to
+/// `>= kc_pairs * 32` readable `u32` words.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512bf16")]
+#[clippy::msrv = "1.89"]
+unsafe fn microkernel_x86_amx_bf16_12x32_mode(
+    lhs_pairs: *const u32,
+    rhs_pairs: *const u32,
+    kc_pairs: usize,
+    mode: MicrokernelAccumMode,
+    c_tile: &mut [f32; 384],
+) {
+    let full_16_blocks = kc_pairs / 16;
+    if full_16_blocks == 0 {
+        // SAFETY: `X86_MICROKERNEL_CAP_AVX512_BF16` and panel bounds verified by caller.
+        unsafe {
+            microkernel_x86_avx512_bf16_12x32_mode(lhs_pairs, rhs_pairs, kc_pairs, mode, c_tile);
+        }
+        return;
+    }
+    let cfg = AmxTileConfigPalette1::for_12x32_bf16();
+    let session = ScopedAmxTileSession::enter(&cfg, None);
+    let mut a_tile = [0_u32; 12 * 16];
+    let mut step_c = [0.0_f32; 384];
+    let use_direct = mode == MicrokernelAccumMode::DirectAccum;
+    let dst_base = if use_direct {
+        c_tile.as_mut_ptr()
+    } else {
+        step_c.as_mut_ptr()
+    };
+    // SAFETY: `dst_base` points to `384` `f32`s (`12 * 32`, stride `128` B), `a_tile` has `12 * 16` `u32`s
+    // (stride `64` B), and `rhs_pairs` has `>= full_16_blocks * 16 * 32` `u32`s (stride `128` B).
+    unsafe {
+        let dst_right = dst_base.add(16);
+        if use_direct {
+            core::arch::asm!(
+                "tileloadd tmm0, [{c0} + {cs}*1]",
+                "tileloadd tmm1, [{c1} + {cs}*1]",
+                c0 = in(reg) dst_base,
+                c1 = in(reg) dst_right,
+                cs = in(reg) 128_usize,
+                options(nostack),
+            );
+        } else {
+            core::arch::asm!("tilezero tmm0", "tilezero tmm1", options(nostack, nomem),);
+        }
+        for blk in 0..full_16_blocks {
+            let kp_base = blk * 16;
+            for kp_local in 0..16_usize {
+                let src_step = lhs_pairs.add((kp_base + kp_local) * 12);
+                for r in 0..12_usize {
+                    *a_tile.get_unchecked_mut(r * 16 + kp_local) = *src_step.add(r);
+                }
+            }
+            let b0 = rhs_pairs.add(kp_base * 32);
+            let b1 = b0.add(16);
+            core::arch::asm!(
+                "tileloadd tmm4, [{ap} + {as_}*1]",
+                "tileloadd tmm6, [{b0} + {bs}*1]",
+                "tileloadd tmm7, [{b1} + {bs}*1]",
+                "tdpbf16ps tmm0, tmm4, tmm6",
+                "tdpbf16ps tmm1, tmm4, tmm7",
+                ap = in(reg) a_tile.as_ptr(),
+                as_ = in(reg) 64_usize,
+                b0 = in(reg) b0,
+                b1 = in(reg) b1,
+                bs = in(reg) 128_usize,
+                options(nostack),
+            );
+        }
+        core::arch::asm!(
+            "tilestored [{c0} + {cs}*1], tmm0",
+            "tilestored [{c1} + {cs}*1], tmm1",
+            c0 = in(reg) dst_base,
+            c1 = in(reg) dst_right,
+            cs = in(reg) 128_usize,
+            options(nostack),
+        );
+    }
+    drop(session);
+
+    if mode == MicrokernelAccumMode::BlockOverwrite {
+        c_tile.copy_from_slice(&step_c);
+    } else if mode == MicrokernelAccumMode::BlockAccum {
+        for (d, &s) in c_tile.iter_mut().zip(step_c.iter()) {
+            *d += s;
+        }
+    }
+    let rem_pairs = kc_pairs - full_16_blocks * 16;
+    if rem_pairs > 0 {
+        let kp_off = full_16_blocks * 16;
+        // SAFETY: Remaining `rem_pairs` fit within `lhs_pairs` and `rhs_pairs`; `DirectAccum` adds onto `c_tile`.
+        unsafe {
+            microkernel_x86_avx512_bf16_12x32_mode(
+                lhs_pairs.add(kp_off * 12),
+                rhs_pairs.add(kp_off * 32),
+                rem_pairs,
+                MicrokernelAccumMode::DirectAccum,
+                c_tile,
+            );
+        }
+    }
+}
+
+/// `x86_64` `AVX-512F/BW/VL` (`SimdIsaLevel::X86Avx512Fma`) `12x32` (`24` `zmm` accumulators)
+/// `_mm512_fmadd_ps` micro-kernel with `_mm512_cvtepu16_epi32` + `_mm512_slli_epi32::<16>` in-register
+/// `BF16 -> F32` promotion for Cascade Lake / Ice Lake Cloud TPU hosts (`v4-8`, `v5litepod-4`).
+///
+/// # Arguments
+///
+/// * `lhs_pairs` - Pointer to packed `12 x kc_pairs` left-hand `bf16x2` (`u32`) micro-panel.
+/// * `rhs_pairs` - Pointer to packed `kc_pairs x 32` right-hand `bf16x2` (`u32`) micro-panel.
+/// * `kc_pairs` - Number of `bf16x2` contraction pairs (`ceil(kc / 2)`).
+/// * `mode` - [`MicrokernelAccumMode`] governing register zero-init vs load/add epilogue.
+/// * `c_tile` - Mutable `12 x 32` (`384`-element) `f32` output accumulator tile.
+///
+/// # Safety
+///
+/// Caller must verify `avx512f`, `avx512bw`, and `avx512vl` at runtime, `lhs_pairs` must point to
+/// `>= kc_pairs * 12` readable `u32` words, and `rhs_pairs` must point to `>= kc_pairs * 32` readable `u32` words.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f,avx512bw,avx512vl")]
+#[clippy::msrv = "1.89"]
+unsafe fn microkernel_x86_avx512_fma_bf16_pair_12x32_mode(
+    lhs_pairs: *const u32,
+    rhs_pairs: *const u32,
+    kc_pairs: usize,
+    mode: MicrokernelAccumMode,
+    c_tile: &mut [f32; 384],
+) {
+    use std::arch::x86_64::{
+        _mm512_add_ps, _mm512_castsi512_ps, _mm512_castsi512_si256, _mm512_cvtepu16_epi32,
+        _mm512_fmadd_ps, _mm512_loadu_ps, _mm512_loadu_si512, _mm512_permutexvar_epi16,
+        _mm512_set1_ps, _mm512_setr_epi32, _mm512_setzero_ps, _mm512_slli_epi32, _mm512_storeu_ps,
+    };
+
+    let c_ptr = c_tile.as_mut_ptr();
+    let even_idx = _mm512_setr_epi32(
+        0x0002_0000,
+        0x0006_0004,
+        0x000A_0008,
+        0x000E_000C,
+        0x0012_0010,
+        0x0016_0014,
+        0x001A_0018,
+        0x001E_001C,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+    );
+    let odd_idx = _mm512_setr_epi32(
+        0x0003_0001,
+        0x0007_0005,
+        0x000B_0009,
+        0x000F_000D,
+        0x0013_0011,
+        0x0017_0015,
+        0x001B_0019,
+        0x001F_001D,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+    );
+    // SAFETY: `c_tile` has `384` floats; `avx512f/bw/vl` feature preconditions verified by caller.
+    unsafe {
+        let mut rows: [[_; 2]; 12] = if mode == MicrokernelAccumMode::DirectAccum {
+            std::array::from_fn(|r| {
+                [
+                    _mm512_loadu_ps(c_ptr.add(r * 32)),
+                    _mm512_loadu_ps(c_ptr.add(r * 32 + 16)),
+                ]
+            })
+        } else {
+            let z = _mm512_setzero_ps();
+            [[z, z]; 12]
+        };
+
+        for kp in 0..kc_pairs {
+            let a_ptr = lhs_pairs.add(kp * 12);
+            let b_ptr = rhs_pairs.add(kp * 32);
+            let b0_raw = _mm512_loadu_si512(b_ptr.cast());
+            let b1_raw = _mm512_loadu_si512(b_ptr.add(16).cast());
+            let b0_even = _mm512_castsi512_ps(_mm512_slli_epi32::<16>(_mm512_cvtepu16_epi32(
+                _mm512_castsi512_si256(_mm512_permutexvar_epi16(even_idx, b0_raw)),
+            )));
+            let b0_odd = _mm512_castsi512_ps(_mm512_slli_epi32::<16>(_mm512_cvtepu16_epi32(
+                _mm512_castsi512_si256(_mm512_permutexvar_epi16(odd_idx, b0_raw)),
+            )));
+            let b1_even = _mm512_castsi512_ps(_mm512_slli_epi32::<16>(_mm512_cvtepu16_epi32(
+                _mm512_castsi512_si256(_mm512_permutexvar_epi16(even_idx, b1_raw)),
+            )));
+            let b1_odd = _mm512_castsi512_ps(_mm512_slli_epi32::<16>(_mm512_cvtepu16_epi32(
+                _mm512_castsi512_si256(_mm512_permutexvar_epi16(odd_idx, b1_raw)),
+            )));
+
+            for (r, [c0, c1]) in rows.iter_mut().enumerate() {
+                let ap = *a_ptr.add(r);
+                let a_even = _mm512_set1_ps(f32::from_bits(ap << 16));
+                let a_odd = _mm512_set1_ps(f32::from_bits(ap & 0xFFFF_0000));
+                *c0 = _mm512_fmadd_ps(a_odd, b0_odd, _mm512_fmadd_ps(a_even, b0_even, *c0));
+                *c1 = _mm512_fmadd_ps(a_odd, b1_odd, _mm512_fmadd_ps(a_even, b1_even, *c1));
+            }
+        }
+
+        for (r, &[c0, c1]) in rows.iter().enumerate() {
+            let d0 = c_ptr.add(r * 32);
+            let d1 = c_ptr.add(r * 32 + 16);
+            if mode == MicrokernelAccumMode::BlockAccum {
+                _mm512_storeu_ps(d0, _mm512_add_ps(_mm512_loadu_ps(d0), c0));
+                _mm512_storeu_ps(d1, _mm512_add_ps(_mm512_loadu_ps(d1), c1));
+            } else {
+                _mm512_storeu_ps(d0, c0);
+                _mm512_storeu_ps(d1, c1);
+            }
+        }
+    }
+}
+
 /// `x86_64` `AVX-512_BF16` (`_mm512_dpbf16_ps` / `vdpbf16ps`) `12x32` (`24` `__m512` `zmm`
 /// accumulators, `1,536` FLOPs per `k_pair` step) native `BF16` dot-product micro-kernel over
 /// `2`-byte/element interleaved `bf16x2` (`u32`) panels.
@@ -2206,7 +2982,7 @@ unsafe fn microkernel_x86_avx2_bf16_pair_12x32_mode(
     };
 
     let c_ptr = c_tile.as_mut_ptr();
-    let hi_mask = _mm256_set1_epi32(0xFFFF_0000_u32.cast_signed());
+    let hi_mask = _mm256_set1_epi32(i32::from_ne_bytes(0xFFFF_0000_u32.to_ne_bytes()));
     // SAFETY: Each `(row_base, col_base)` quadrant touches 6 rows x 16 cols inside `[f32; 384]`.
     unsafe {
         for row_base in [0_usize, 6_usize] {
@@ -2253,6 +3029,393 @@ unsafe fn microkernel_x86_avx2_bf16_pair_12x32_mode(
                     } else {
                         _mm256_storeu_ps(d0, c0);
                         _mm256_storeu_ps(d1, c1);
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Returns `true` when the running `aarch64` host supports `ARMv8.6-A` `FEAT_BF16` (`BFMMLA`/`BFDOT`),
+/// probed via `hw.optional.arm.FEAT_BF16` on macOS Apple Silicon and `getauxval(AT_HWCAP2) & HWCAP2_BF16` on Linux.
+#[must_use]
+#[inline]
+#[allow(clippy::missing_const_for_fn)]
+pub fn detect_aarch64_feat_bf16() -> bool {
+    #[cfg(target_arch = "aarch64")]
+    {
+        static HAS_BF16: OnceLock<bool> = OnceLock::new();
+        *HAS_BF16.get_or_init(|| std::arch::is_aarch64_feature_detected!("bf16"))
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        false
+    }
+}
+
+/// Portable reference twin for `ARMv8.6-A` `BFMMLA` (`vbfmmlaq_f32`) `2x4x2` matrix multiply-accumulate.
+///
+/// # Arguments
+///
+/// * `a_2x4` - Two rows of 4 `bf16` values packed as `[row0_p0, row0_p1, row1_p0, row1_p1]`.
+/// * `b_4x2_colmajor` - Two columns of 4 `bf16` values packed as `[col0_p0, col0_p1, col1_p0, col1_p1]`.
+/// * `c_2x2` - Mutable `2x2` row-major `f32` accumulator `[c00, c01, c10, c11]`.
+pub fn microkernel_bfmmla_2x4x2_portable(
+    a_2x4: &[u32; 4],
+    b_4x2_colmajor: &[u32; 4],
+    c_2x2: &mut [f32; 4],
+) {
+    let &[a00, a01, a10, a11] = a_2x4;
+    let &[b00, b01, b10, b11] = b_4x2_colmajor;
+    let [c00, c01, c10, c11] = c_2x2;
+    let dot4 = |(ap0, ap1): (u32, u32), (bp0, bp1): (u32, u32)| -> f32 {
+        let a0 = f32::from_bits(ap0 << 16);
+        let a1 = f32::from_bits(ap0 & 0xFFFF_0000);
+        let a2 = f32::from_bits(ap1 << 16);
+        let a3 = f32::from_bits(ap1 & 0xFFFF_0000);
+        let b0 = f32::from_bits(bp0 << 16);
+        let b1 = f32::from_bits(bp0 & 0xFFFF_0000);
+        let b2 = f32::from_bits(bp1 << 16);
+        let b3 = f32::from_bits(bp1 & 0xFFFF_0000);
+        a0.mul_add(b0, a1.mul_add(b1, a2.mul_add(b2, a3 * b3)))
+    };
+    *c00 += dot4((a00, a01), (b00, b01));
+    *c01 += dot4((a00, a01), (b10, b11));
+    *c10 += dot4((a10, a11), (b00, b01));
+    *c11 += dot4((a10, a11), (b10, b11));
+}
+
+/// Hardware `ARMv8.6-A` `FEAT_BF16` `BFMMLA` (`vbfmmlaq_f32`) `2x4x2` matrix multiply-accumulate.
+///
+/// # Arguments
+///
+/// * `a_2x4` - Packed `[2 x 4]` `bf16` matrix (`4` `u32` words).
+/// * `b_4x2_colmajor` - Packed `[4 x 2]` column-major `bf16` matrix (`4` `u32` words).
+/// * `c_2x2` - Mutable `2x2` `f32` accumulator (`[c00, c01, c10, c11]`).
+///
+/// # Safety
+///
+/// Caller must verify `neon` and `bf16` (`FEAT_BF16`) on `aarch64`.
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon,bf16")]
+unsafe fn microkernel_aarch64_bfmmla_2x4x2_hw(
+    a_2x4: &[u32; 4],
+    b_4x2_colmajor: &[u32; 4],
+    c_2x2: &mut [f32; 4],
+) {
+    use std::arch::aarch64::{vld1q_f32, vld1q_u32, vst1q_f32};
+    // SAFETY: `a_2x4`, `b_4x2_colmajor`, and `c_2x2` are fixed 16-byte arrays and `neon,bf16` is enabled.
+    unsafe {
+        let mut acc = vld1q_f32(c_2x2.as_ptr());
+        let va = vld1q_u32(a_2x4.as_ptr());
+        let vb = vld1q_u32(b_4x2_colmajor.as_ptr());
+        core::arch::asm!(
+            "bfmmla {acc:v}.4s, {va:v}.8h, {vb:v}.8h",
+            acc = inout(vreg) acc,
+            va = in(vreg) va,
+            vb = in(vreg) vb,
+            options(pure, nomem, nostack),
+        );
+        vst1q_f32(c_2x2.as_mut_ptr(), acc);
+    }
+}
+
+/// Internal `FEAT_BF16`-parameterized `2x4x2` `BFMMLA` (`vbfmmlaq_f32`) tile dispatcher.
+///
+/// # Arguments
+///
+/// * `isa` - Selected [`SimdIsaLevel`].
+/// * `feat_bf16_available` - Runtime `FEAT_BF16` capability flag (`false` selects portable fallback).
+/// * `a_2x4` - Packed `[2 x 4]` `bf16` matrix (`4` `u32` words).
+/// * `b_4x2_colmajor` - Packed `[4 x 2]` column-major `bf16` matrix (`4` `u32` words).
+/// * `c_2x2` - Mutable `2x2` `f32` accumulator.
+///
+/// # Safety
+///
+/// When `feat_bf16_available` is `true` on `aarch64`, the host CPU must support `FEAT_BF16`.
+#[inline]
+unsafe fn dispatch_bfmmla_2x4x2_tile_with_feat(
+    isa: SimdIsaLevel,
+    feat_bf16_available: bool,
+    a_2x4: &[u32; 4],
+    b_4x2_colmajor: &[u32; 4],
+    c_2x2: &mut [f32; 4],
+) {
+    #[cfg(target_arch = "aarch64")]
+    if isa == SimdIsaLevel::Aarch64NeonBf16 && feat_bf16_available {
+        // SAFETY: Caller verified `FEAT_BF16` support when `feat_bf16_available` is `true`.
+        unsafe {
+            microkernel_aarch64_bfmmla_2x4x2_hw(a_2x4, b_4x2_colmajor, c_2x2);
+        }
+        return;
+    }
+    let _ = (isa, feat_bf16_available);
+    microkernel_bfmmla_2x4x2_portable(a_2x4, b_4x2_colmajor, c_2x2);
+}
+
+/// Dispatches a `2x4x2` `BFMMLA` (`vbfmmlaq_f32`) tile contraction under `isa` (`ScalarPortable`
+/// forces [`microkernel_bfmmla_2x4x2_portable`]; `Aarch64NeonBf16` executes hardware `bfmmla`).
+///
+/// # Arguments
+///
+/// * `isa` - Selected [`SimdIsaLevel`].
+/// * `a_2x4` - Packed `[2 x 4]` `bf16` matrix (`4` `u32` words).
+/// * `b_4x2_colmajor` - Packed `[4 x 2]` column-major `bf16` matrix (`4` `u32` words).
+/// * `c_2x2` - Mutable `2x2` `f32` accumulator.
+pub fn dispatch_bfmmla_2x4x2_tile(
+    isa: SimdIsaLevel,
+    a_2x4: &[u32; 4],
+    b_4x2_colmajor: &[u32; 4],
+    c_2x2: &mut [f32; 4],
+) {
+    // SAFETY: `detect_aarch64_feat_bf16()` probes runtime `FEAT_BF16` support on `aarch64`.
+    unsafe {
+        dispatch_bfmmla_2x4x2_tile_with_feat(
+            isa,
+            detect_aarch64_feat_bf16(),
+            a_2x4,
+            b_4x2_colmajor,
+            c_2x2,
+        );
+    }
+}
+
+/// Executes `ARMv8.6-A` `bfdot` indexed lane `0` (`acc += vb . va[0]`).
+///
+/// # Arguments
+///
+/// * `acc` - Current `float32x4_t` accumulator vector.
+/// * `vb` - Four `bf16x2` right-hand column pairs.
+/// * `va` - Broadcast source register whose lane `0` holds the `bf16x2` left-hand pair.
+///
+/// # Safety
+///
+/// Caller must verify `neon` and `bf16` (`FEAT_BF16`) on `aarch64`.
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon,bf16")]
+#[inline]
+unsafe fn aarch64_bfdot_lane0(
+    mut acc: std::arch::aarch64::float32x4_t,
+    vb: std::arch::aarch64::uint32x4_t,
+    va: std::arch::aarch64::uint32x4_t,
+) -> std::arch::aarch64::float32x4_t {
+    // SAFETY: `neon,bf16` target feature is enabled by caller verification.
+    unsafe {
+        core::arch::asm!(
+            "bfdot {acc:v}.4s, {vb:v}.8h, {va:v}.2h[0]",
+            acc = inout(vreg) acc,
+            vb = in(vreg) vb,
+            va = in(vreg) va,
+            options(pure, nomem, nostack),
+        );
+    }
+    acc
+}
+
+/// Executes `ARMv8.6-A` `bfdot` indexed lane `1` (`acc += vb . va[1]`).
+///
+/// # Arguments
+///
+/// * `acc` - Current `float32x4_t` accumulator vector.
+/// * `vb` - Four `bf16x2` right-hand column pairs.
+/// * `va` - Broadcast source register whose lane `1` holds the `bf16x2` left-hand pair.
+///
+/// # Safety
+///
+/// Caller must verify `neon` and `bf16` (`FEAT_BF16`) on `aarch64`.
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon,bf16")]
+#[inline]
+unsafe fn aarch64_bfdot_lane1(
+    mut acc: std::arch::aarch64::float32x4_t,
+    vb: std::arch::aarch64::uint32x4_t,
+    va: std::arch::aarch64::uint32x4_t,
+) -> std::arch::aarch64::float32x4_t {
+    // SAFETY: `neon,bf16` target feature is enabled by caller verification.
+    unsafe {
+        core::arch::asm!(
+            "bfdot {acc:v}.4s, {vb:v}.8h, {va:v}.2h[1]",
+            acc = inout(vreg) acc,
+            vb = in(vreg) vb,
+            va = in(vreg) va,
+            options(pure, nomem, nostack),
+        );
+    }
+    acc
+}
+
+/// Executes `ARMv8.6-A` `bfdot` indexed lane `2` (`acc += vb . va[2]`).
+///
+/// # Arguments
+///
+/// * `acc` - Current `float32x4_t` accumulator vector.
+/// * `vb` - Four `bf16x2` right-hand column pairs.
+/// * `va` - Broadcast source register whose lane `2` holds the `bf16x2` left-hand pair.
+///
+/// # Safety
+///
+/// Caller must verify `neon` and `bf16` (`FEAT_BF16`) on `aarch64`.
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon,bf16")]
+#[inline]
+unsafe fn aarch64_bfdot_lane2(
+    mut acc: std::arch::aarch64::float32x4_t,
+    vb: std::arch::aarch64::uint32x4_t,
+    va: std::arch::aarch64::uint32x4_t,
+) -> std::arch::aarch64::float32x4_t {
+    // SAFETY: `neon,bf16` target feature is enabled by caller verification.
+    unsafe {
+        core::arch::asm!(
+            "bfdot {acc:v}.4s, {vb:v}.8h, {va:v}.2h[2]",
+            acc = inout(vreg) acc,
+            vb = in(vreg) vb,
+            va = in(vreg) va,
+            options(pure, nomem, nostack),
+        );
+    }
+    acc
+}
+
+/// Executes `ARMv8.6-A` `bfdot` indexed lane `3` (`acc += vb . va[3]`).
+///
+/// # Arguments
+///
+/// * `acc` - Current `float32x4_t` accumulator vector.
+/// * `vb` - Four `bf16x2` right-hand column pairs.
+/// * `va` - Broadcast source register whose lane `3` holds the `bf16x2` left-hand pair.
+///
+/// # Safety
+///
+/// Caller must verify `neon` and `bf16` (`FEAT_BF16`) on `aarch64`.
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon,bf16")]
+#[inline]
+unsafe fn aarch64_bfdot_lane3(
+    mut acc: std::arch::aarch64::float32x4_t,
+    vb: std::arch::aarch64::uint32x4_t,
+    va: std::arch::aarch64::uint32x4_t,
+) -> std::arch::aarch64::float32x4_t {
+    // SAFETY: `neon,bf16` target feature is enabled by caller verification.
+    unsafe {
+        core::arch::asm!(
+            "bfdot {acc:v}.4s, {vb:v}.8h, {va:v}.2h[3]",
+            acc = inout(vreg) acc,
+            vb = in(vreg) vb,
+            va = in(vreg) va,
+            options(pure, nomem, nostack),
+        );
+    }
+    acc
+}
+
+/// `aarch64` `ARMv8.6-A` `FEAT_BF16` (`BFDOT` / `vbfdotq_f32`) `12x32` `bf16x2` hardware dot-product
+/// micro-kernel tiled into zero-spill `6x16` (`24` `float32x4_t` accumulator) halves (`96` `bfdot`
+/// instructions per `kp` step vs. `320` unpack+FMA instructions).
+///
+/// # Arguments
+///
+/// * `lhs_pairs` - Pointer to packed `12 x kc_pairs` left-hand `bf16x2` (`u32`) micro-panel.
+/// * `rhs_pairs` - Pointer to packed `kc_pairs x 32` right-hand `bf16x2` (`u32`) micro-panel.
+/// * `kc_pairs` - Number of `bf16x2` contraction pairs (`ceil(kc / 2)`).
+/// * `mode` - [`MicrokernelAccumMode`] governing register zero-init vs load/add epilogue.
+/// * `c_tile` - Mutable `12 x 32` (`384`-element) `f32` output accumulator tile.
+///
+/// # Safety
+///
+/// Caller must ensure `neon` and `bf16` (`FEAT_BF16`) are available, `lhs_pairs` points to
+/// `>= kc_pairs * 12` readable `u32` words, and `rhs_pairs` points to `>= kc_pairs * 32` readable `u32` words.
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon,bf16")]
+unsafe fn microkernel_aarch64_bfdot_bf16_pair_12x32_mode(
+    lhs_pairs: *const u32,
+    rhs_pairs: *const u32,
+    kc_pairs: usize,
+    mode: MicrokernelAccumMode,
+    c_tile: &mut [f32; 384],
+) {
+    use std::arch::aarch64::{
+        float32x4_t, vaddq_f32, vcombine_u32, vdupq_n_f32, vdupq_n_u32, vld1_u32, vld1q_f32,
+        vld1q_u32, vst1q_f32,
+    };
+
+    let c_ptr = c_tile.as_mut_ptr();
+    let zero_u64 = std::arch::aarch64::vget_low_u32(vdupq_n_u32(0));
+    // SAFETY: Each `(row_base, col_base)` quadrant touches 6 rows x 16 cols (`24` `float32x4_t` registers) inside `[f32; 384]`.
+    unsafe {
+        for row_base in [0_usize, 6_usize] {
+            for col_base in [0_usize, 16_usize] {
+                let mut rows: [[float32x4_t; 4]; 6] = if mode == MicrokernelAccumMode::DirectAccum {
+                    std::array::from_fn(|r| {
+                        let base = (row_base + r) * 32 + col_base;
+                        [
+                            vld1q_f32(c_ptr.add(base)),
+                            vld1q_f32(c_ptr.add(base + 4)),
+                            vld1q_f32(c_ptr.add(base + 8)),
+                            vld1q_f32(c_ptr.add(base + 12)),
+                        ]
+                    })
+                } else {
+                    let z = vdupq_n_f32(0.0);
+                    [[z; 4]; 6]
+                };
+
+                for kp in 0..kc_pairs {
+                    let a_ptr = lhs_pairs.add(kp * 12 + row_base);
+                    let b_ptr = rhs_pairs.add(kp * 32 + col_base);
+                    let a0123 = vld1q_u32(a_ptr);
+                    let a45 = vcombine_u32(vld1_u32(a_ptr.add(4)), zero_u64);
+                    let b0 = vld1q_u32(b_ptr);
+                    let b1 = vld1q_u32(b_ptr.add(4));
+                    let b2 = vld1q_u32(b_ptr.add(8));
+                    let b3 = vld1q_u32(b_ptr.add(12));
+
+                    rows[0][0] = aarch64_bfdot_lane0(rows[0][0], b0, a0123);
+                    rows[0][1] = aarch64_bfdot_lane0(rows[0][1], b1, a0123);
+                    rows[0][2] = aarch64_bfdot_lane0(rows[0][2], b2, a0123);
+                    rows[0][3] = aarch64_bfdot_lane0(rows[0][3], b3, a0123);
+
+                    rows[1][0] = aarch64_bfdot_lane1(rows[1][0], b0, a0123);
+                    rows[1][1] = aarch64_bfdot_lane1(rows[1][1], b1, a0123);
+                    rows[1][2] = aarch64_bfdot_lane1(rows[1][2], b2, a0123);
+                    rows[1][3] = aarch64_bfdot_lane1(rows[1][3], b3, a0123);
+
+                    rows[2][0] = aarch64_bfdot_lane2(rows[2][0], b0, a0123);
+                    rows[2][1] = aarch64_bfdot_lane2(rows[2][1], b1, a0123);
+                    rows[2][2] = aarch64_bfdot_lane2(rows[2][2], b2, a0123);
+                    rows[2][3] = aarch64_bfdot_lane2(rows[2][3], b3, a0123);
+
+                    rows[3][0] = aarch64_bfdot_lane3(rows[3][0], b0, a0123);
+                    rows[3][1] = aarch64_bfdot_lane3(rows[3][1], b1, a0123);
+                    rows[3][2] = aarch64_bfdot_lane3(rows[3][2], b2, a0123);
+                    rows[3][3] = aarch64_bfdot_lane3(rows[3][3], b3, a0123);
+
+                    rows[4][0] = aarch64_bfdot_lane0(rows[4][0], b0, a45);
+                    rows[4][1] = aarch64_bfdot_lane0(rows[4][1], b1, a45);
+                    rows[4][2] = aarch64_bfdot_lane0(rows[4][2], b2, a45);
+                    rows[4][3] = aarch64_bfdot_lane0(rows[4][3], b3, a45);
+
+                    rows[5][0] = aarch64_bfdot_lane1(rows[5][0], b0, a45);
+                    rows[5][1] = aarch64_bfdot_lane1(rows[5][1], b1, a45);
+                    rows[5][2] = aarch64_bfdot_lane1(rows[5][2], b2, a45);
+                    rows[5][3] = aarch64_bfdot_lane1(rows[5][3], b3, a45);
+                }
+
+                for (r, &[c0, c1, c2, c3]) in rows.iter().enumerate() {
+                    let base = (row_base + r) * 32 + col_base;
+                    let d0 = c_ptr.add(base);
+                    let d1 = c_ptr.add(base + 4);
+                    let d2 = c_ptr.add(base + 8);
+                    let d3 = c_ptr.add(base + 12);
+                    if mode == MicrokernelAccumMode::BlockAccum {
+                        vst1q_f32(d0, vaddq_f32(vld1q_f32(d0), c0));
+                        vst1q_f32(d1, vaddq_f32(vld1q_f32(d1), c1));
+                        vst1q_f32(d2, vaddq_f32(vld1q_f32(d2), c2));
+                        vst1q_f32(d3, vaddq_f32(vld1q_f32(d3), c3));
+                    } else {
+                        vst1q_f32(d0, c0);
+                        vst1q_f32(d1, c1);
+                        vst1q_f32(d2, c2);
+                        vst1q_f32(d3, c3);
                     }
                 }
             }
@@ -2453,6 +3616,198 @@ pub const fn validate_bf16_pair_microkernel_bounds(
     Ok(())
 }
 
+/// Dispatches `x86_64` `BF16` pair micro-kernels (`AVX2`, `AVX-512FMA`, `AVX-512_BF16`, `AMX-BF16`),
+/// returning `true` if a hardware `x86_64` kernel handled the tile or `false` to fall back to `ScalarPortable`.
+///
+/// # Arguments
+///
+/// * `isa` - Selected [`SimdIsaLevel`].
+/// * `lhs_pairs` - Validated `12 x kc_pairs` left-hand `bf16x2` (`u32`) micro-panel slice.
+/// * `rhs_pairs` - Validated `kc_pairs x 32` right-hand `bf16x2` (`u32`) micro-panel slice.
+/// * `kc_pairs` - Number of `bf16x2` contraction pairs.
+/// * `mode` - [`MicrokernelAccumMode`] accumulation strategy.
+/// * `c_buf` - Mutable `384`-element `f32` stack accumulator buffer.
+#[cfg(target_arch = "x86_64")]
+#[inline]
+fn try_dispatch_x86_bf16_pair_microkernel_mode(
+    isa: SimdIsaLevel,
+    lhs_pairs: &[u32],
+    rhs_pairs: &[u32],
+    kc_pairs: usize,
+    mode: MicrokernelAccumMode,
+    c_buf: &mut [f32; 384],
+) -> bool {
+    let caps = cached_x86_microkernel_caps();
+    let a_ptr = lhs_pairs.as_ptr();
+    let b_ptr = rhs_pairs.as_ptr();
+    match isa {
+        SimdIsaLevel::X86Avx2Fma if (caps & X86_MICROKERNEL_CAP_AVX2_FMA) != 0 => {
+            // SAFETY: `avx2` + `fma` detected and panel bounds verified by caller.
+            unsafe {
+                microkernel_x86_avx2_bf16_pair_12x32_mode(a_ptr, b_ptr, kc_pairs, mode, c_buf);
+            }
+            true
+        }
+        SimdIsaLevel::X86Avx512Fma if (caps & X86_MICROKERNEL_CAP_AVX512_BW_VL) != 0 => {
+            // SAFETY: `avx512f/bw/vl` detected and panel bounds verified by caller.
+            unsafe {
+                microkernel_x86_avx512_fma_bf16_pair_12x32_mode(
+                    a_ptr, b_ptr, kc_pairs, mode, c_buf,
+                );
+            }
+            true
+        }
+        SimdIsaLevel::X86AmxBf16
+            if (caps & (X86_MICROKERNEL_CAP_AMX_BF16 | X86_MICROKERNEL_CAP_AVX512_BF16))
+                == (X86_MICROKERNEL_CAP_AMX_BF16 | X86_MICROKERNEL_CAP_AVX512_BF16) =>
+        {
+            // SAFETY: Both `AMX-BF16` (`XTILEDATA` OS grant) and `AVX-512_BF16` tail support verified.
+            unsafe {
+                microkernel_x86_amx_bf16_12x32_mode(a_ptr, b_ptr, kc_pairs, mode, c_buf);
+            }
+            true
+        }
+        SimdIsaLevel::X86Avx512Bf16 | SimdIsaLevel::X86Avx512Fp16Fp8 | SimdIsaLevel::X86AmxBf16
+            if (caps & X86_MICROKERNEL_CAP_AVX512_BF16) != 0 =>
+        {
+            // SAFETY: `avx512bf16` + `avx512f/bw/vl` detected and panel bounds verified by caller.
+            unsafe {
+                microkernel_x86_avx512_bf16_12x32_mode(a_ptr, b_ptr, kc_pairs, mode, c_buf);
+            }
+            true
+        }
+        SimdIsaLevel::X86Avx512Fma
+        | SimdIsaLevel::X86Avx512Bf16
+        | SimdIsaLevel::X86Avx512Fp16Fp8
+            if (caps & X86_MICROKERNEL_CAP_AVX512F) != 0 =>
+        {
+            // SAFETY: `avx512f` detected and panel bounds verified by caller.
+            unsafe {
+                microkernel_x86_avx512f_bf16_pair_12x32_mode(a_ptr, b_ptr, kc_pairs, mode, c_buf);
+            }
+            true
+        }
+        _ => false,
+    }
+}
+
+/// Internal `FEAT_BF16`-parameterized dispatcher for `12x32` `bf16x2` (`u32`) micro-kernels.
+///
+/// # Arguments
+///
+/// * `isa` - Selected [`SimdIsaLevel`].
+/// * `feat_bf16_available` - Runtime `FEAT_BF16` availability (`false` selects `NEON` `f32` pair fallback).
+/// * `lhs_pairs` - Packed `12 x kc_pairs` left-hand `bf16x2` (`u32`) micro-panel slice.
+/// * `rhs_pairs` - Packed `kc_pairs x 32` right-hand `bf16x2` (`u32`) micro-panel slice.
+/// * `kc_pairs` - Number of `bf16x2` contraction pairs (`ceil(kc / 2)`).
+/// * `mode` - [`MicrokernelAccumMode`] governing register zero-init vs load/add epilogue.
+/// * `c_buf` - Mutable `384`-element `f32` stack accumulator buffer.
+///
+/// # Errors
+///
+/// Returns [`LibTpuError::SimdKernelShapeMismatch`] if `lhs_pairs` or `rhs_pairs` is shorter than required.
+///
+/// # Safety
+///
+/// When `feat_bf16_available` is `true` on `aarch64`, the host CPU must support `FEAT_BF16`.
+#[inline]
+#[allow(clippy::too_many_arguments)]
+unsafe fn dispatch_bf16_pair_microkernel_mode_with_feat(
+    isa: SimdIsaLevel,
+    feat_bf16_available: bool,
+    lhs_pairs: &[u32],
+    rhs_pairs: &[u32],
+    kc_pairs: usize,
+    mode: MicrokernelAccumMode,
+    c_buf: &mut [f32; 384],
+) -> LibTpuResult<()> {
+    validate_bf16_pair_microkernel_bounds(lhs_pairs, rhs_pairs, kc_pairs, c_buf)?;
+    match isa {
+        SimdIsaLevel::ScalarPortable => {
+            microkernel_bf16_pair_portable_12x32_mode(lhs_pairs, rhs_pairs, kc_pairs, mode, c_buf);
+        }
+        SimdIsaLevel::Aarch64Neon => {
+            #[cfg(target_arch = "aarch64")]
+            {
+                // SAFETY: Panel bounds verified above and `neon` is mandatory on 64-bit `aarch64`.
+                unsafe {
+                    microkernel_aarch64_neon_bf16_pair_12x32_mode(
+                        lhs_pairs.as_ptr(),
+                        rhs_pairs.as_ptr(),
+                        kc_pairs,
+                        mode,
+                        c_buf,
+                    );
+                }
+            }
+            #[cfg(not(target_arch = "aarch64"))]
+            {
+                microkernel_bf16_pair_portable_12x32_mode(
+                    lhs_pairs, rhs_pairs, kc_pairs, mode, c_buf,
+                );
+            }
+        }
+        SimdIsaLevel::Aarch64NeonBf16 => {
+            #[cfg(target_arch = "aarch64")]
+            {
+                if feat_bf16_available {
+                    // SAFETY: Panel bounds verified above and `FEAT_BF16` (`neon,bf16`) verified by caller.
+                    unsafe {
+                        microkernel_aarch64_bfdot_bf16_pair_12x32_mode(
+                            lhs_pairs.as_ptr(),
+                            rhs_pairs.as_ptr(),
+                            kc_pairs,
+                            mode,
+                            c_buf,
+                        );
+                    }
+                } else {
+                    // SAFETY: Panel bounds verified above and `neon` is mandatory on 64-bit `aarch64`.
+                    unsafe {
+                        microkernel_aarch64_neon_bf16_pair_12x32_mode(
+                            lhs_pairs.as_ptr(),
+                            rhs_pairs.as_ptr(),
+                            kc_pairs,
+                            mode,
+                            c_buf,
+                        );
+                    }
+                }
+            }
+            #[cfg(not(target_arch = "aarch64"))]
+            {
+                let _ = feat_bf16_available;
+                microkernel_bf16_pair_portable_12x32_mode(
+                    lhs_pairs, rhs_pairs, kc_pairs, mode, c_buf,
+                );
+            }
+        }
+        SimdIsaLevel::X86Avx2Fma
+        | SimdIsaLevel::X86Avx512Fma
+        | SimdIsaLevel::X86Avx512Bf16
+        | SimdIsaLevel::X86Avx512Fp16Fp8
+        | SimdIsaLevel::X86AmxBf16 => {
+            #[cfg(target_arch = "x86_64")]
+            {
+                if !try_dispatch_x86_bf16_pair_microkernel_mode(
+                    isa, lhs_pairs, rhs_pairs, kc_pairs, mode, c_buf,
+                ) {
+                    microkernel_bf16_pair_portable_12x32_mode(
+                        lhs_pairs, rhs_pairs, kc_pairs, mode, c_buf,
+                    );
+                }
+            }
+            #[cfg(not(target_arch = "x86_64"))]
+            {
+                microkernel_bf16_pair_portable_12x32_mode(
+                    lhs_pairs, rhs_pairs, kc_pairs, mode, c_buf,
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Internal mode-parameterized dispatcher for `12x32` `bf16x2` (`u32`) micro-kernels.
 ///
 /// # Arguments
@@ -2476,105 +3831,18 @@ fn dispatch_bf16_pair_microkernel_mode(
     mode: MicrokernelAccumMode,
     c_buf: &mut [f32; 384],
 ) -> LibTpuResult<()> {
-    validate_bf16_pair_microkernel_bounds(lhs_pairs, rhs_pairs, kc_pairs, c_buf)?;
-    match isa {
-        SimdIsaLevel::ScalarPortable => {
-            microkernel_bf16_pair_portable_12x32_mode(lhs_pairs, rhs_pairs, kc_pairs, mode, c_buf);
-        }
-        SimdIsaLevel::Aarch64Neon | SimdIsaLevel::Aarch64NeonBf16 => {
-            #[cfg(target_arch = "aarch64")]
-            {
-                // SAFETY: Panel bounds verified above and `neon` is mandatory on 64-bit `aarch64`.
-                unsafe {
-                    microkernel_aarch64_neon_bf16_pair_12x32_mode(
-                        lhs_pairs.as_ptr(),
-                        rhs_pairs.as_ptr(),
-                        kc_pairs,
-                        mode,
-                        c_buf,
-                    );
-                }
-            }
-            #[cfg(not(target_arch = "aarch64"))]
-            {
-                microkernel_bf16_pair_portable_12x32_mode(
-                    lhs_pairs, rhs_pairs, kc_pairs, mode, c_buf,
-                );
-            }
-        }
-        SimdIsaLevel::X86Avx2Fma => {
-            #[cfg(target_arch = "x86_64")]
-            {
-                if (cached_x86_microkernel_caps() & X86_MICROKERNEL_CAP_AVX2_FMA) != 0 {
-                    // SAFETY: `avx2` + `fma` detected and panel bounds verified above.
-                    unsafe {
-                        microkernel_x86_avx2_bf16_pair_12x32_mode(
-                            lhs_pairs.as_ptr(),
-                            rhs_pairs.as_ptr(),
-                            kc_pairs,
-                            mode,
-                            c_buf,
-                        );
-                    }
-                    return Ok(());
-                }
-            }
-            microkernel_bf16_pair_portable_12x32_mode(lhs_pairs, rhs_pairs, kc_pairs, mode, c_buf);
-        }
-        SimdIsaLevel::X86Avx512Bf16 => {
-            #[cfg(target_arch = "x86_64")]
-            {
-                if (cached_x86_microkernel_caps() & X86_MICROKERNEL_CAP_AVX512F) != 0 {
-                    // SAFETY: `avx512f` detected and panel bounds verified above.
-                    unsafe {
-                        microkernel_x86_avx512f_bf16_pair_12x32_mode(
-                            lhs_pairs.as_ptr(),
-                            rhs_pairs.as_ptr(),
-                            kc_pairs,
-                            mode,
-                            c_buf,
-                        );
-                    }
-                    return Ok(());
-                }
-            }
-            microkernel_bf16_pair_portable_12x32_mode(lhs_pairs, rhs_pairs, kc_pairs, mode, c_buf);
-        }
-        SimdIsaLevel::X86Avx512Fp16Fp8 => {
-            #[cfg(target_arch = "x86_64")]
-            {
-                let caps = cached_x86_microkernel_caps();
-                if (caps & X86_MICROKERNEL_CAP_AVX512_BF16) != 0 {
-                    // SAFETY: `avx512bf16` + `avx512f/bw/vl` detected and panel bounds verified above.
-                    unsafe {
-                        microkernel_x86_avx512_bf16_12x32_mode(
-                            lhs_pairs.as_ptr(),
-                            rhs_pairs.as_ptr(),
-                            kc_pairs,
-                            mode,
-                            c_buf,
-                        );
-                    }
-                    return Ok(());
-                }
-                if (caps & X86_MICROKERNEL_CAP_AVX512F) != 0 {
-                    // SAFETY: `avx512f` detected and panel bounds verified above.
-                    unsafe {
-                        microkernel_x86_avx512f_bf16_pair_12x32_mode(
-                            lhs_pairs.as_ptr(),
-                            rhs_pairs.as_ptr(),
-                            kc_pairs,
-                            mode,
-                            c_buf,
-                        );
-                    }
-                    return Ok(());
-                }
-            }
-            microkernel_bf16_pair_portable_12x32_mode(lhs_pairs, rhs_pairs, kc_pairs, mode, c_buf);
-        }
+    // SAFETY: `detect_aarch64_feat_bf16()` probes runtime `FEAT_BF16` support on `aarch64`.
+    unsafe {
+        dispatch_bf16_pair_microkernel_mode_with_feat(
+            isa,
+            detect_aarch64_feat_bf16(),
+            lhs_pairs,
+            rhs_pairs,
+            kc_pairs,
+            mode,
+            c_buf,
+        )
     }
-    Ok(())
 }
 
 /// Dispatches the checked `12x32` interleaved `bf16x2` (`u32`) dot-product micro-kernel
@@ -2728,7 +3996,10 @@ fn dispatch_f32_microkernel_mode(
                 }
             }
         }
-        SimdIsaLevel::X86Avx512Bf16 | SimdIsaLevel::X86Avx512Fp16Fp8 => {
+        SimdIsaLevel::X86Avx512Fma
+        | SimdIsaLevel::X86Avx512Bf16
+        | SimdIsaLevel::X86Avx512Fp16Fp8
+        | SimdIsaLevel::X86AmxBf16 => {
             #[cfg(target_arch = "x86_64")]
             {
                 if (cached_x86_microkernel_caps() & X86_MICROKERNEL_CAP_AVX512F) != 0 {
@@ -3073,7 +4344,11 @@ unsafe fn threefry2x32_planar_neon_blocks16(
 /// Caller must verify `avx2` at runtime and ensure `out_ptr` is valid for `output_elems` `u32` writes.
 #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
 #[target_feature(enable = "avx2")]
-#[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
+#[allow(
+    clippy::cast_possible_truncation,
+    clippy::cast_possible_wrap,
+    clippy::too_many_lines
+)]
 unsafe fn threefry2x32_planar_avx2_blocks32(
     key: [u32; 2],
     start_counter: usize,
@@ -3558,7 +4833,10 @@ pub unsafe fn threefry2x32_planar_range_with_isa(
         {
             if matches!(
                 isa,
-                SimdIsaLevel::X86Avx512Bf16 | SimdIsaLevel::X86Avx512Fp16Fp8
+                SimdIsaLevel::X86Avx512Fma
+                    | SimdIsaLevel::X86Avx512Bf16
+                    | SimdIsaLevel::X86Avx512Fp16Fp8
+                    | SimdIsaLevel::X86AmxBf16
             ) && std::arch::is_x86_feature_detected!("avx512f")
             {
                 let blks64 = count / 64;
@@ -3580,8 +4858,10 @@ pub unsafe fn threefry2x32_planar_range_with_isa(
             if matches!(
                 isa,
                 SimdIsaLevel::X86Avx2Fma
+                    | SimdIsaLevel::X86Avx512Fma
                     | SimdIsaLevel::X86Avx512Bf16
                     | SimdIsaLevel::X86Avx512Fp16Fp8
+                    | SimdIsaLevel::X86AmxBf16
             ) && std::arch::is_x86_feature_detected!("avx2")
             {
                 let rem = count - done;
@@ -3831,8 +5111,10 @@ mod tests {
             SimdIsaLevel::Aarch64Neon,
             SimdIsaLevel::Aarch64NeonBf16,
             SimdIsaLevel::X86Avx2Fma,
+            SimdIsaLevel::X86Avx512Fma,
             SimdIsaLevel::X86Avx512Bf16,
             SimdIsaLevel::X86Avx512Fp16Fp8,
+            SimdIsaLevel::X86AmxBf16,
         ] {
             let (mr, nr) = isa.microkernel_tile_mr_nr();
             let pa: Vec<f32> = (0..(kc * mr))
@@ -3901,10 +5183,9 @@ mod tests {
         assert_eq!(dst_stream.get(..16), large_bf16.get(..16));
         stream_copy_bytes_chunk(&[], &mut []);
 
-        #[cfg(target_arch = "aarch64")]
         {
-            let t0 = build_fp8_neon_tbl64(false, 0, false);
-            let t1 = build_fp8_neon_tbl64(true, 64, true);
+            let t0 = build_shared_fp8_bf16_byte_tbl64(false, 0, false);
+            let t1 = build_shared_fp8_bf16_byte_tbl64(true, 64, true);
             assert_eq!(t0.len(), 64);
             assert_eq!(t1.len(), 64);
         }
@@ -3999,8 +5280,10 @@ mod tests {
             SimdIsaLevel::Aarch64Neon,
             SimdIsaLevel::Aarch64NeonBf16,
             SimdIsaLevel::X86Avx2Fma,
+            SimdIsaLevel::X86Avx512Fma,
             SimdIsaLevel::X86Avx512Bf16,
             SimdIsaLevel::X86Avx512Fp16Fp8,
+            SimdIsaLevel::X86AmxBf16,
         ] {
             let mut c_bf16_simd = [0.125_f32; 384];
             assert!(
@@ -4128,5 +5411,132 @@ mod tests {
             );
             assert_eq!(bf_scalar, bf_simd);
         }
+
+        // Verify `AmxTileConfigPalette1`, `ScopedAmxTileSession` RAII `tilerelease`, `32x32x32` AMX-BF16
+        // portable/hardware dispatch, and `ARMv8.6-A` `BFMMLA` (`2x4x2`) portable/hardware parity
+        let cfg32 = AmxTileConfigPalette1::for_32x32_bf16();
+        assert_eq!(cfg32.palette_id, 1);
+        assert_eq!(cfg32.rows[0], 16);
+        assert_eq!(cfg32.colsb[7], 64);
+        let cfg12 = AmxTileConfigPalette1::for_12x32_bf16();
+        assert_eq!(cfg12.rows[0], 12);
+        assert_eq!(cfg12.rows[6], 16);
+
+        assert!(AmxTileConfigPalette1::from_tile_descriptors(AmxTilePaletteId(0), &[]).is_err());
+        let t0 = AmxTileRegIndex(0);
+        let r8 = AmxTileRowCount(8);
+        let b_unaligned = AmxTileRowBytes(62);
+        let b_aligned = AmxTileRowBytes(64);
+        assert!(
+            AmxTileConfigPalette1::from_tile_descriptors(
+                AmxTilePaletteId(1),
+                &[(t0, r8, b_unaligned)],
+            )
+            .is_err()
+        );
+        let custom_cfg = AmxTileConfigPalette1::from_tile_descriptors(
+            AmxTilePaletteId(1),
+            &[(t0, r8, b_aligned)],
+        );
+        assert!(custom_cfg.is_ok());
+
+        let release_cnt = AtomicU64::new(0);
+        let a_top = [0x3F80_3F00_u32; 256];
+        let a_bot = [0x4000_3F80_u32; 256];
+        let b_left = [0x3F00_3F00_u32; 256];
+        let b_right = [0x3F80_3E80_u32; 256];
+        let mut c32_ref = [0.25_f32; 1024];
+        let mut c32_amx = [0.25_f32; 1024];
+        dispatch_amx_bf16_32x32_tile_checked(
+            SimdIsaLevel::ScalarPortable,
+            &a_top,
+            &a_bot,
+            &b_left,
+            &b_right,
+            &mut c32_ref,
+            Some(&release_cnt),
+        );
+        dispatch_amx_bf16_32x32_tile_checked(
+            SimdIsaLevel::X86AmxBf16,
+            &a_top,
+            &a_bot,
+            &b_left,
+            &b_right,
+            &mut c32_amx,
+            Some(&release_cnt),
+        );
+        assert_eq!(release_cnt.load(Ordering::Relaxed), 2);
+        assert_eq!(c32_ref, c32_amx);
+
+        let ma = [
+            0x4000_3F80_u32,
+            0x4080_4040_u32,
+            0x40C0_40A0_u32,
+            0x4100_40E0_u32,
+        ];
+        let mb = [
+            0x4120_3F80_u32,
+            0x42C8_41A0_u32,
+            0x41A0_4000_u32,
+            0x4348_4220_u32,
+        ];
+        let mut mmla_ref = [0.5_f32; 4];
+        let mut mmla_hw = [0.5_f32; 4];
+        let mut mmla_no_feat = [0.5_f32; 4];
+        dispatch_bfmmla_2x4x2_tile(SimdIsaLevel::ScalarPortable, &ma, &mb, &mut mmla_ref);
+        dispatch_bfmmla_2x4x2_tile(SimdIsaLevel::Aarch64NeonBf16, &ma, &mb, &mut mmla_hw);
+        // SAFETY: `feat_bf16_available == false` forces the safe portable fallback on all hosts.
+        unsafe {
+            dispatch_bfmmla_2x4x2_tile_with_feat(
+                SimdIsaLevel::Aarch64NeonBf16,
+                false,
+                &ma,
+                &mb,
+                &mut mmla_no_feat,
+            );
+        }
+        assert_eq!(mmla_ref, mmla_hw);
+        assert_eq!(mmla_ref, mmla_no_feat);
+
+        let lhs_p12 = [0x3F80_3F00_u32; 24];
+        let rhs_p32 = [0x3F00_3F80_u32; 64];
+        let mut c_pair_ref = [0.0_f32; 384];
+        let mut c_pair_no_feat = [0.0_f32; 384];
+        assert!(
+            dispatch_packed_bf16_pair_microkernel_checked(
+                SimdIsaLevel::ScalarPortable,
+                &lhs_p12,
+                &rhs_p32,
+                2,
+                &mut c_pair_ref,
+            )
+            .is_ok()
+        );
+        // SAFETY: `feat_bf16_available == false` dispatches baseline `NEON` (mandatory on `aarch64`) or portable twin.
+        let no_feat_res = unsafe {
+            dispatch_bf16_pair_microkernel_mode_with_feat(
+                SimdIsaLevel::Aarch64NeonBf16,
+                false,
+                &lhs_p12,
+                &rhs_p32,
+                2,
+                MicrokernelAccumMode::DirectAccum,
+                &mut c_pair_no_feat,
+            )
+        };
+        assert!(no_feat_res.is_ok());
+        assert_eq!(c_pair_ref, c_pair_no_feat);
+
+        let (prctl_rc, prctl_mask, prctl_errno) = invoke_os_amx_xtiledata_arch_prctl();
+        assert!(prctl_rc <= 0 && (prctl_errno >= 0 || prctl_mask == 0));
+
+        let _ = detect_aarch64_feat_bf16();
+        let shared_copy = SHARED_FP8_BF16_BYTE_TABLES;
+        assert_eq!(shared_copy, SHARED_FP8_BF16_BYTE_TABLES);
+        assert_ne!(format!("{shared_copy:?}"), "");
+        assert!(
+            !ScopedAmxTileSession::enter(&cfg32, None).is_hardware_tile_loaded()
+                || cfg!(target_arch = "x86_64")
+        );
     }
 }

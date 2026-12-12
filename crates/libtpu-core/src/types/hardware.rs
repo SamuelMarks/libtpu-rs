@@ -1752,6 +1752,487 @@ impl IciCreditBackpressureCycles {
     }
 }
 
+/// 32-byte `Blake3` digest authenticating a signed bare-metal BAR0/HIB management-controller certificate (`SignedHibCertificateDigest`).
+#[repr(transparent)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, From, Into)]
+pub struct SignedHibCertificateDigest(pub [u8; 32]);
+
+impl SignedHibCertificateDigest {
+    /// Computes the 32-byte `Blake3` [`SignedHibCertificateDigest`] over `certificate_bytes`.
+    ///
+    /// # Arguments
+    ///
+    /// * `certificate_bytes` - Raw signed HIB certificate header and microcode payload bytes.
+    #[must_use]
+    pub fn compute(certificate_bytes: &[u8]) -> Self {
+        Self(*blake3::hash(certificate_bytes).as_bytes())
+    }
+
+    /// Returns the underlying 32-byte digest slice.
+    #[must_use]
+    pub const fn as_bytes(&self) -> &[u8; 32] {
+        &self.0
+    }
+
+    /// Formats this digest as a 64-character lowercase hexadecimal string.
+    #[must_use]
+    pub fn to_lower_hex(&self) -> String {
+        let mut hex = String::with_capacity(64);
+        for &b in &self.0 {
+            let hi = char::from_digit(u32::from(b >> 4), 16).unwrap_or('0');
+            let lo = char::from_digit(u32::from(b & 0x0F), 16).unwrap_or('0');
+            hex.push(hi);
+            hex.push(lo);
+        }
+        hex
+    }
+}
+
+impl std::fmt::Display for SignedHibCertificateDigest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.to_lower_hex())
+    }
+}
+
+/// Classification of the TPU BAR0/HIB management-controller security & systolic clock-island state (`HibSiliconSecurityState`).
+#[repr(u8)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Display)]
+pub enum HibSiliconSecurityState {
+    /// Multi-tenant Cloud TPU guest VM where BAR0 `PXC_CSRS` systolic clock islands are hypervisor-gated (`0`).
+    #[default]
+    #[display("hypervisor_gated_guest")]
+    HypervisorGatedGuest = 0,
+    /// Warm-attached device whose `PXC_CSRS` clock islands were pre-ungated prior to process attach (`1`).
+    #[display("pre_ungated_warm_silicon")]
+    PreUngatedWarmSilicon = 1,
+    /// Bare-metal device unlocked via an authenticated signed HIB firmware mailbox upload (`2`).
+    #[display("authenticated_bare_metal")]
+    AuthenticatedBareMetal = 2,
+}
+
+impl HibSiliconSecurityState {
+    /// Decodes a raw 8-bit discriminant into [`HibSiliconSecurityState`].
+    ///
+    /// # Arguments
+    ///
+    /// * `raw` - Raw 8-bit discriminant (`0..=2`).
+    #[must_use]
+    pub const fn from_raw(raw: u8) -> Self {
+        match raw {
+            1 => Self::PreUngatedWarmSilicon,
+            2 => Self::AuthenticatedBareMetal,
+            _ => Self::HypervisorGatedGuest,
+        }
+    }
+
+    /// Returns the raw 8-bit discriminant.
+    #[must_use]
+    pub const fn as_raw(self) -> u8 {
+        self as u8
+    }
+
+    /// Returns `true` when physical `MXU0..3` and `SC0..SC3` silicon clock islands are active and unlocked.
+    #[must_use]
+    pub const fn is_silicon_ungated(self) -> bool {
+        !matches!(self, Self::HypervisorGatedGuest)
+    }
+}
+
+/// Maximum valid Intel `AMX` `LDTILECFG` palette identifier (`1`).
+pub const MAX_AMX_TILE_PALETTE_ID: u8 = 1;
+
+/// Maximum valid Intel `AMX` `tmm` register index (`7`, covering `tmm0..tmm7`).
+pub const MAX_AMX_TILE_REG_INDEX: u8 = 7;
+
+/// Maximum valid Intel `AMX` tile row count (`16` rows).
+pub const MAX_AMX_TILE_ROWS: u8 = 16;
+
+/// Maximum valid Intel `AMX` bytes per tile row (`64` bytes = `32` `BF16` elements).
+pub const MAX_AMX_TILE_ROW_BYTES: u16 = 64;
+
+/// Intel `AMX` `LDTILECFG` palette identifier (`AmxTilePaletteId`).
+#[repr(transparent)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Display, From, Into)]
+#[display("amx_palette_{_0}")]
+pub struct AmxTilePaletteId(pub u8);
+
+impl AmxTilePaletteId {
+    /// Validates an Intel `AMX` palette identifier (`0..=1`).
+    ///
+    /// # Arguments
+    ///
+    /// * `palette_id` - Candidate AMX palette ID (`0` = cleared/released, `1` = standard 8-tile palette).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LibTpuError::AmxTileConfigurationError`] if `palette_id > MAX_AMX_TILE_PALETTE_ID`.
+    pub fn new(palette_id: u8) -> LibTpuResult<Self> {
+        if palette_id > MAX_AMX_TILE_PALETTE_ID {
+            return Err(LibTpuError::amx_tile_configuration_error(
+                0,
+                palette_id,
+                0,
+                0,
+                0,
+                None,
+                format!("AMX palette_id {palette_id} exceeds {MAX_AMX_TILE_PALETTE_ID}"),
+            ));
+        }
+        Ok(Self(palette_id))
+    }
+
+    /// Returns the raw 8-bit palette identifier.
+    #[must_use]
+    pub const fn as_u8(self) -> u8 {
+        self.0
+    }
+}
+
+/// Checked Intel `AMX` tile row count (`1..=16`, `AmxTileRowCount`).
+#[repr(transparent)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Display, From, Into)]
+#[display("{_0}_rows")]
+pub struct AmxTileRowCount(pub u8);
+
+impl AmxTileRowCount {
+    /// Validates an Intel `AMX` tile row count (`1..=16`).
+    ///
+    /// # Arguments
+    ///
+    /// * `rows` - Candidate tile row count.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LibTpuError::AmxTileConfigurationError`] if `rows == 0 || rows > MAX_AMX_TILE_ROWS`.
+    pub fn new(rows: u8) -> LibTpuResult<Self> {
+        if rows == 0 || rows > MAX_AMX_TILE_ROWS {
+            return Err(LibTpuError::amx_tile_configuration_error(
+                0,
+                1,
+                0,
+                rows,
+                0,
+                None,
+                format!("AMX tile rows {rows} outside 1..={MAX_AMX_TILE_ROWS}"),
+            ));
+        }
+        Ok(Self(rows))
+    }
+
+    /// Returns the tile row count as `u8`.
+    #[must_use]
+    pub const fn as_u8(self) -> u8 {
+        self.0
+    }
+}
+
+/// Checked Intel `AMX` byte stride per tile row (`1..=64`, `AmxTileRowBytes`).
+#[repr(transparent)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Display, From, Into)]
+#[display("{_0}_row_bytes")]
+pub struct AmxTileRowBytes(pub u16);
+
+impl AmxTileRowBytes {
+    /// Validates an Intel `AMX` tile row byte width (`1..=64`, multiple of `4` for `BF16` pairs / `F32`).
+    ///
+    /// # Arguments
+    ///
+    /// * `bytes_per_row` - Candidate byte count per tile row.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LibTpuError::AmxTileConfigurationError`] if `bytes_per_row == 0`, `> 64`, or not 4-byte aligned.
+    pub fn new(bytes_per_row: u16) -> LibTpuResult<Self> {
+        if bytes_per_row == 0 || bytes_per_row > MAX_AMX_TILE_ROW_BYTES || (bytes_per_row & 3) != 0
+        {
+            return Err(LibTpuError::amx_tile_configuration_error(
+                0,
+                1,
+                0,
+                16,
+                bytes_per_row,
+                None,
+                format!(
+                    "AMX bytes_per_row {bytes_per_row} must be a non-zero multiple of 4 <= {MAX_AMX_TILE_ROW_BYTES}"
+                ),
+            ));
+        }
+        Ok(Self(bytes_per_row))
+    }
+
+    /// Returns the tile row width in bytes as `u16`.
+    #[must_use]
+    pub const fn as_u16(self) -> u16 {
+        self.0
+    }
+}
+
+bitflags::bitflags! {
+    /// Linux `XSAVE` / `arch_prctl(ARCH_REQ_XCOMP_PERM)` permission flags for Intel `AMX` (`XfeatureTilePermissionFlags`).
+    #[repr(transparent)]
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+    pub struct XfeatureTilePermissionFlags: u64 {
+        /// `XFEATURE_XTILECFG` (`bit 17`, `64`-byte tile configuration state).
+        const XTILECFG = 1_u64 << 17;
+        /// `XFEATURE_XTILEDATA` (`bit 18`, `8 KiB` `tmm0..tmm7` matrix register state).
+        const XTILEDATA = 1_u64 << 18;
+        /// Combined `XTILECFG | XTILEDATA` state required for `_tile_dpbf16ps`.
+        const AMX_FULL = Self::XTILECFG.bits() | Self::XTILEDATA.bits();
+    }
+}
+
+/// Checked `SparseCore` `SPMEM` scratchpad byte offset (`SpmemByteOffset`).
+#[repr(transparent)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Display, From, Into)]
+#[display("spmem+{_0:#x}")]
+pub struct SpmemByteOffset(pub u32);
+
+impl SpmemByteOffset {
+    /// Returns the raw 32-bit `SPMEM` scratchpad byte offset.
+    #[must_use]
+    pub const fn as_u32(self) -> u32 {
+        self.0
+    }
+}
+
+/// Optical Circuit Switch (`OCS`) unit identifier for 3D twisted-torus multi-host pods (`OcsCircuitSwitchId`).
+#[repr(transparent)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Display, From, Into)]
+#[display("ocs_{_0}")]
+pub struct OcsCircuitSwitchId(pub u16);
+
+impl OcsCircuitSwitchId {
+    /// Returns the raw 16-bit `OCS` switch identifier.
+    #[must_use]
+    pub const fn as_u16(self) -> u16 {
+        self.0
+    }
+}
+
+/// Checked host count in a multi-host Cloud TPU pod slice (`PodHostCount`, `>= 1`).
+#[repr(transparent)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Display, From, Into)]
+#[display("{_0}_hosts")]
+pub struct PodHostCount(pub u32);
+
+impl PodHostCount {
+    /// Validates a non-zero pod host count (`>= 1`).
+    ///
+    /// # Arguments
+    ///
+    /// * `hosts` - Number of worker hosts in the pod slice.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LibTpuError::InvalidArgument`] if `hosts == 0`.
+    pub fn new(hosts: u32) -> LibTpuResult<Self> {
+        if hosts == 0 {
+            return Err(LibTpuError::InvalidArgument {
+                parameter: "pod_host_count",
+                reason: String::from("PodHostCount must be >= 1"),
+            });
+        }
+        Ok(Self(hosts))
+    }
+
+    /// Returns the host count as `u32`.
+    #[must_use]
+    pub const fn as_u32(self) -> u32 {
+        self.0
+    }
+}
+
+/// Generation-specific `TensorCore` VPU subnormal / denormal-flush hardware behavior (`VpuDenormalFlushMode`).
+#[repr(u8)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Display)]
+pub enum VpuDenormalFlushMode {
+    /// Preserve full IEEE-754 gradual underflow subnormals (`0`, default host/reference mode).
+    #[default]
+    #[display("preserve_ieee_subnormals")]
+    PreserveIeeeSubnormals = 0,
+    /// Flush subnormal `f32`/`bf16` inputs and outputs (`|x| < 2^-126`) to canonical `+0.0` (`1`).
+    #[display("flush_to_positive_zero")]
+    FlushInputsAndOutputsToPositiveZero = 1,
+    /// Flush subnormal magnitudes (`|x| < 2^-126`) to sign-preserving `±0.0` (`2`, `FTZ`/`DAZ`).
+    #[display("flush_sign_preserving_zero")]
+    FlushSignPreservingZero = 2,
+}
+
+impl VpuDenormalFlushMode {
+    /// Decodes a raw 8-bit mode discriminant into [`VpuDenormalFlushMode`].
+    ///
+    /// # Arguments
+    ///
+    /// * `raw` - Raw 8-bit mode value (`0..=2`).
+    #[must_use]
+    pub const fn from_raw(raw: u8) -> Self {
+        match raw {
+            1 => Self::FlushInputsAndOutputsToPositiveZero,
+            2 => Self::FlushSignPreservingZero,
+            _ => Self::PreserveIeeeSubnormals,
+        }
+    }
+
+    /// Returns the raw 8-bit discriminant.
+    #[must_use]
+    pub const fn as_raw(self) -> u8 {
+        self as u8
+    }
+
+    /// Selects the hardware-characterized [`VpuDenormalFlushMode`] for custom Pallas VPU ops on `generation`.
+    ///
+    /// # Arguments
+    ///
+    /// * `generation` - Target [`TpuGeneration`] (`V2`..`V7x`).
+    #[must_use]
+    pub const fn for_pallas_vpu_generation(generation: TpuGeneration) -> Self {
+        match generation {
+            TpuGeneration::V2 | TpuGeneration::V3 => Self::FlushInputsAndOutputsToPositiveZero,
+            TpuGeneration::V4 | TpuGeneration::V4Lite | TpuGeneration::V5e | TpuGeneration::V5p => {
+                Self::FlushSignPreservingZero
+            }
+            TpuGeneration::V6e | TpuGeneration::V7x => Self::PreserveIeeeSubnormals,
+        }
+    }
+
+    /// Applies this subnormal flush policy to an IEEE-754 `f32` scalar value.
+    ///
+    /// # Arguments
+    ///
+    /// * `val` - Input `f32` scalar.
+    #[must_use]
+    #[inline]
+    pub const fn apply_f32(self, val: f32) -> f32 {
+        let bits = val.to_bits();
+        let exp_bits = (bits >> 23) & 0xFF;
+        let mant_bits = bits & 0x007F_FFFF;
+        if exp_bits == 0 && mant_bits != 0 {
+            match self {
+                Self::PreserveIeeeSubnormals => val,
+                Self::FlushInputsAndOutputsToPositiveZero => 0.0_f32,
+                Self::FlushSignPreservingZero => f32::from_bits(bits & 0x8000_0000),
+            }
+        } else {
+            val
+        }
+    }
+}
+
+/// Strongly-typed Units-in-the-Last-Place (`ULP`) numerical tolerance bound (`UlpErrorBound`).
+#[repr(transparent)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Display, From, Into)]
+#[display("{_0}_ulp")]
+pub struct UlpErrorBound(pub u32);
+
+impl UlpErrorBound {
+    /// Returns the raw 32-bit ULP bound.
+    #[must_use]
+    pub const fn as_u32(self) -> u32 {
+        self.0
+    }
+}
+
+/// Hardware BAR0 `PMU` CSR ring watermark slot occupancy (`PmuRingWatermarkSlots`).
+#[repr(transparent)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Display, From, Into)]
+#[display("{_0}_ring_slots")]
+pub struct PmuRingWatermarkSlots(pub u32);
+
+impl PmuRingWatermarkSlots {
+    /// Returns the raw 32-bit `PMU` ring slot watermark count.
+    #[must_use]
+    pub const fn as_u32(self) -> u32 {
+        self.0
+    }
+}
+
+/// Numerator of the rational BAR0 `PMU` cycle-to-picosecond calibration factor (`PmuClockScaleNumerator`).
+#[repr(transparent)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Display, From, Into)]
+#[display("{_0}_ps_num")]
+pub struct PmuClockScaleNumerator(pub u64);
+
+impl PmuClockScaleNumerator {
+    /// Standard picoseconds-per-millisecond constant (`1_000_000_000` ps = `1` ms, paired with `PllFrequencyKhz`).
+    pub const PICOS_PER_MILLISECOND: Self = Self(1_000_000_000);
+
+    /// Returns the raw 64-bit numerator.
+    #[must_use]
+    pub const fn as_u64(self) -> u64 {
+        self.0
+    }
+}
+
+/// Non-zero denominator of the rational BAR0 `PMU` cycle-to-picosecond calibration factor (`PmuClockScaleDenominator`).
+#[repr(transparent)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Display, Into)]
+#[display("{_0}_khz_den")]
+pub struct PmuClockScaleDenominator(pub u64);
+
+impl PmuClockScaleDenominator {
+    /// Validates a non-zero `PMU` clock scale denominator (typically `PllFrequencyKhz`).
+    ///
+    /// # Arguments
+    ///
+    /// * `denominator` - Non-zero PLL frequency or clock divider value.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LibTpuError::PmuSiliconRingCalibrationError`] if `denominator == 0`.
+    pub fn new(denominator: u64) -> LibTpuResult<Self> {
+        if denominator == 0 {
+            return Err(LibTpuError::pmu_silicon_ring_calibration_error(
+                0,
+                "clock_divider",
+                0,
+                0,
+                0,
+                String::from("PmuClockScaleDenominator must be non-zero"),
+            ));
+        }
+        Ok(Self(denominator))
+    }
+
+    /// Converts raw hardware `cycles` to calibrated picoseconds (`cycles * num / den`) using checked `u128` integer math.
+    ///
+    /// # Arguments
+    ///
+    /// * `cycles` - Sampled hardware [`PmuCycleCount`].
+    /// * `numerator` - Rational [`PmuClockScaleNumerator`] (e.g. `PICOS_PER_MILLISECOND`).
+    #[must_use]
+    pub const fn cycles_to_picoseconds(
+        self,
+        cycles: PmuCycleCount,
+        numerator: PmuClockScaleNumerator,
+    ) -> u64 {
+        if self.0 == 0 {
+            return 0;
+        }
+        let scaled = (cycles.0 as u128).saturating_mul(numerator.0 as u128) / (self.0 as u128);
+        if scaled > (u64::MAX as u128) {
+            u64::MAX
+        } else {
+            #[allow(clippy::cast_possible_truncation)]
+            let res = scaled as u64;
+            res
+        }
+    }
+
+    /// Returns the raw 64-bit non-zero denominator.
+    #[must_use]
+    pub const fn as_u64(self) -> u64 {
+        self.0
+    }
+}
+
+impl TryFrom<u64> for PmuClockScaleDenominator {
+    type Error = LibTpuError;
+
+    fn try_from(value: u64) -> LibTpuResult<Self> {
+        Self::new(value)
+    }
+}
+
 #[cfg(test)]
 #[allow(clippy::cognitive_complexity, clippy::too_many_lines)]
 #[cfg_attr(coverage_nightly, coverage(off))]
@@ -2324,5 +2805,165 @@ mod tests {
         assert_eq!(istalls.as_u64(), 19);
         assert_eq!(u64::from(istalls), 19);
         assert_eq!(istalls.to_string(), "19_ici_credit_stalls");
+
+        let cert = SignedHibCertificateDigest::compute(b"signed_hib_v5p_cert");
+        assert_eq!(cert.as_bytes().len(), 32);
+        assert_eq!(cert.to_lower_hex().len(), 64);
+        assert_eq!(cert.to_string(), cert.to_lower_hex());
+        let cert_arr: [u8; 32] = cert.into();
+        assert_eq!(SignedHibCertificateDigest::from(cert_arr), cert);
+
+        assert_eq!(
+            HibSiliconSecurityState::default(),
+            HibSiliconSecurityState::HypervisorGatedGuest
+        );
+        assert!(!HibSiliconSecurityState::HypervisorGatedGuest.is_silicon_ungated());
+        assert!(HibSiliconSecurityState::PreUngatedWarmSilicon.is_silicon_ungated());
+        assert!(HibSiliconSecurityState::AuthenticatedBareMetal.is_silicon_ungated());
+        for raw_sec in 0_u8..=3 {
+            let st = HibSiliconSecurityState::from_raw(raw_sec);
+            assert!(st.as_raw() <= 2);
+            assert_ne!(st.to_string(), "");
+        }
+
+        assert!(AmxTilePaletteId::new(2).is_err());
+        let pal = AmxTilePaletteId::new(1).unwrap_or(AmxTilePaletteId(0));
+        assert_eq!(pal.as_u8(), 1);
+        assert_eq!(u8::from(pal), 1);
+        assert_eq!(AmxTilePaletteId::from(1_u8), pal);
+        assert_eq!(pal.to_string(), "amx_palette_1");
+
+        assert!(AmxTileRowCount::new(0).is_err());
+        assert!(AmxTileRowCount::new(17).is_err());
+        let arows = AmxTileRowCount::new(16).unwrap_or(AmxTileRowCount(1));
+        assert_eq!(arows.as_u8(), 16);
+        assert_eq!(u8::from(arows), 16);
+        assert_eq!(AmxTileRowCount::from(16_u8), arows);
+        assert_eq!(arows.to_string(), "16_rows");
+
+        assert!(AmxTileRowBytes::new(0).is_err());
+        assert!(AmxTileRowBytes::new(63).is_err());
+        assert!(AmxTileRowBytes::new(68).is_err());
+        let abytes = AmxTileRowBytes::new(64).unwrap_or(AmxTileRowBytes(4));
+        assert_eq!(abytes.as_u16(), 64);
+        assert_eq!(u16::from(abytes), 64);
+        assert_eq!(AmxTileRowBytes::from(64_u16), abytes);
+        assert_eq!(abytes.to_string(), "64_row_bytes");
+
+        let xfeat = XfeatureTilePermissionFlags::AMX_FULL;
+        assert!(xfeat.contains(XfeatureTilePermissionFlags::XTILECFG));
+        assert!(xfeat.contains(XfeatureTilePermissionFlags::XTILEDATA));
+
+        let sp_off = SpmemByteOffset::from(0x4000_u32);
+        assert_eq!(sp_off.as_u32(), 0x4000);
+        assert_eq!(u32::from(sp_off), 0x4000);
+        assert_eq!(sp_off.to_string(), "spmem+0x4000");
+
+        let ocs = OcsCircuitSwitchId::from(7_u16);
+        assert_eq!(ocs.as_u16(), 7);
+        assert_eq!(u16::from(ocs), 7);
+        assert_eq!(ocs.to_string(), "ocs_7");
+
+        assert!(PodHostCount::new(0).is_err());
+        let phosts = PodHostCount::new(16).unwrap_or(PodHostCount(1));
+        assert_eq!(phosts.as_u32(), 16);
+        assert_eq!(u32::from(phosts), 16);
+        assert_eq!(PodHostCount::from(16_u32), phosts);
+        assert_eq!(phosts.to_string(), "16_hosts");
+
+        assert_eq!(
+            VpuDenormalFlushMode::default(),
+            VpuDenormalFlushMode::PreserveIeeeSubnormals
+        );
+        for raw_df in 0_u8..=3 {
+            let df = VpuDenormalFlushMode::from_raw(raw_df);
+            assert!(df.as_raw() <= 2);
+            assert_ne!(df.to_string(), "");
+        }
+        assert_eq!(
+            VpuDenormalFlushMode::for_pallas_vpu_generation(TpuGeneration::V2),
+            VpuDenormalFlushMode::FlushInputsAndOutputsToPositiveZero
+        );
+        assert_eq!(
+            VpuDenormalFlushMode::for_pallas_vpu_generation(TpuGeneration::V5p),
+            VpuDenormalFlushMode::FlushSignPreservingZero
+        );
+        assert_eq!(
+            VpuDenormalFlushMode::for_pallas_vpu_generation(TpuGeneration::V6e),
+            VpuDenormalFlushMode::PreserveIeeeSubnormals
+        );
+        let neg_sub = f32::from_bits(0x8000_0001);
+        assert_eq!(
+            VpuDenormalFlushMode::PreserveIeeeSubnormals
+                .apply_f32(neg_sub)
+                .to_bits(),
+            0x8000_0001
+        );
+        assert_eq!(
+            VpuDenormalFlushMode::FlushInputsAndOutputsToPositiveZero
+                .apply_f32(neg_sub)
+                .to_bits(),
+            0x0000_0000
+        );
+        assert_eq!(
+            VpuDenormalFlushMode::FlushSignPreservingZero
+                .apply_f32(neg_sub)
+                .to_bits(),
+            0x8000_0000
+        );
+        assert_eq!(
+            VpuDenormalFlushMode::FlushSignPreservingZero.apply_f32(1.5_f32),
+            1.5_f32
+        );
+        assert_eq!(
+            VpuDenormalFlushMode::FlushSignPreservingZero
+                .apply_f32(-0.0_f32)
+                .to_bits(),
+            (-0.0_f32).to_bits()
+        );
+
+        let ulp = UlpErrorBound::from(1_u32);
+        assert_eq!(ulp.as_u32(), 1);
+        assert_eq!(u32::from(ulp), 1);
+        assert_eq!(ulp.to_string(), "1_ulp");
+
+        let wmark = PmuRingWatermarkSlots::from(512_u32);
+        assert_eq!(wmark.as_u32(), 512);
+        assert_eq!(u32::from(wmark), 512);
+        assert_eq!(wmark.to_string(), "512_ring_slots");
+
+        let pnum = PmuClockScaleNumerator::from(1_000_000_000_u64);
+        assert_eq!(
+            pnum.as_u64(),
+            PmuClockScaleNumerator::PICOS_PER_MILLISECOND.as_u64()
+        );
+        assert_eq!(u64::from(pnum), 1_000_000_000);
+        assert_ne!(pnum.to_string(), "");
+
+        assert!(PmuClockScaleDenominator::try_from(0_u64).is_err());
+        assert_eq!(
+            PmuClockScaleDenominator(0).cycles_to_picoseconds(
+                PmuCycleCount(10),
+                PmuClockScaleNumerator::PICOS_PER_MILLISECOND
+            ),
+            0
+        );
+        let pden = PmuClockScaleDenominator::try_from(1_000_000_u64)
+            .unwrap_or(PmuClockScaleDenominator(1));
+        assert_eq!(pden.as_u64(), 1_000_000);
+        assert_eq!(u64::from(pden), 1_000_000);
+        assert_ne!(pden.to_string(), "");
+        assert_eq!(
+            pden.cycles_to_picoseconds(
+                PmuCycleCount(950),
+                PmuClockScaleNumerator::PICOS_PER_MILLISECOND
+            ),
+            950_000
+        );
+        assert_eq!(
+            PmuClockScaleDenominator(1)
+                .cycles_to_picoseconds(PmuCycleCount(u64::MAX), PmuClockScaleNumerator(u64::MAX)),
+            u64::MAX
+        );
     }
 }

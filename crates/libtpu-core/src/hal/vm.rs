@@ -2186,6 +2186,7 @@ impl TpuCoreVmState {
             source_bytes: Vec::new(),
             compile_options_bytes: Vec::new(),
             buffer_donations: Vec::new(),
+            source_slab: None,
             sealed_resident_hash64: 0,
         };
         Ok(self.execute_compiled_program(&synthetic_prog, input_buffers, output_count))
@@ -5212,9 +5213,10 @@ impl TpuCoreVmState {
             return self.try_step_typed_ternary(bundle, out_et, typed_regs, pool);
         }
 
-        if bundle.opcode == TpuOpCode::Constant && !bundle.attrs.constant_bytes.is_empty() {
-            let mut buf = pool.take_bytes(bundle.attrs.constant_bytes.len());
-            buf.extend_from_slice(&bundle.attrs.constant_bytes);
+        if bundle.opcode == TpuOpCode::Constant && bundle.attrs.has_constant_payload() {
+            let c_payload = bundle.attrs.constant_payload();
+            let mut buf = pool.take_bytes(c_payload.len());
+            buf.extend_from_slice(c_payload);
             self.pc = bundle.pc_offset;
             self.cycles_executed = self.cycles_executed.saturating_add(1);
             Self::store_typed_slot(
@@ -8155,6 +8157,7 @@ mod tests {
             hlo_module_proto: HloModuleProto::default(),
             buffer_assignment_proto: BufferAssignmentProto::default(),
             buffer_donations: Vec::new(),
+            source_slab: None,
             sealed_resident_hash64: 0,
         }
     }

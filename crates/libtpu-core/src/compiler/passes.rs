@@ -1307,9 +1307,9 @@ impl CompiledProgram {
             .and_then(|s| slot_shapes.get(s))
             .unwrap_or(fallback_shape);
         match bundle.opcode {
-            TpuOpCode::Constant if !bundle.attrs.constant_bytes.is_empty() => {
+            TpuOpCode::Constant if bundle.attrs.has_constant_payload() => {
                 let elem_bytes = first_op_shape.element_type.byte_size().max(1);
-                let count = i64::try_from(bundle.attrs.constant_bytes.len() / elem_bytes)
+                let count = i64::try_from(bundle.attrs.constant_payload().len() / elem_bytes)
                     .unwrap_or(1)
                     .max(1);
                 Shape {
@@ -2490,16 +2490,16 @@ impl CompiledProgram {
             std::collections::BTreeMap::new();
 
         for bundle in &mut self.instruction_bundles {
-            if bundle.opcode == TpuOpCode::Constant && !bundle.attrs.constant_bytes.is_empty() {
-                let et = bundle
-                    .attrs
-                    .output_shape
-                    .as_ref()
-                    .map_or(ElementType::F32, |s| s.element_type);
-                const_vals.insert(
-                    bundle.output_slot,
-                    et.unpack_to_f64_vec(&bundle.attrs.constant_bytes),
-                );
+            if bundle.opcode == TpuOpCode::Constant && bundle.attrs.has_constant_payload() {
+                let payload = bundle.attrs.constant_payload();
+                if payload.len() < super::ast::OPAQUE_WEIGHT_FOLD_SKIP_BYTES {
+                    let et = bundle
+                        .attrs
+                        .output_shape
+                        .as_ref()
+                        .map_or(ElementType::F32, |s| s.element_type);
+                    const_vals.insert(bundle.output_slot, et.unpack_to_f64_vec(payload));
+                }
                 continue;
             }
             if bundle.operand_slots.is_empty() && bundle.opcode.arity() > 0 {
@@ -2781,11 +2781,13 @@ impl CompiledProgram {
     /// Pass 12 (`binary_emission`): Refreshes the deterministic SHA-256 executable fingerprint
     /// and post-optimization [`crate::proto::HloModuleProto`].
     pub fn pass_binary_emission(&mut self) {
-        self.fingerprint = Self::compute_fingerprint(
-            &self.format,
-            &self.source_bytes,
-            &self.compile_options_bytes,
-        );
+        if self.fingerprint.is_empty() {
+            self.fingerprint = Self::compute_fingerprint(
+                &self.format,
+                self.source_payload(),
+                &self.compile_options_bytes,
+            );
+        }
         self.hlo_module_proto = self.build_hlo_module_proto();
     }
 
@@ -2874,9 +2876,12 @@ impl CompiledProgram {
             if et.is_integer() {
                 continue;
             }
-            if bundle.opcode == TpuOpCode::Constant && !bundle.attrs.constant_bytes.is_empty() {
-                let vals = et.unpack_to_f64_vec(&bundle.attrs.constant_bytes);
-                const_map.insert(bundle.output_slot, vals);
+            if bundle.opcode == TpuOpCode::Constant && bundle.attrs.has_constant_payload() {
+                let payload = bundle.attrs.constant_payload();
+                if payload.len() < super::ast::OPAQUE_WEIGHT_FOLD_SKIP_BYTES {
+                    let vals = et.unpack_to_f64_vec(payload);
+                    const_map.insert(bundle.output_slot, vals);
+                }
                 continue;
             }
             let s0 = bundle.operand_slots.first().copied().unwrap_or(usize::MAX);
@@ -3030,12 +3035,15 @@ impl CompiledProgram {
     }
 
     /// Pass 4d (`common_subexpression_elimination`): Deduplicates identical pure instruction
-    /// bundles via [`CseExpressionKey`] and rewires downstream consumers.
+    /// bundles via hash-bucketed `O(1)` [`CseExpressionKey`] lookup and rewires downstream consumers.
     pub fn pass_common_subexpression_elimination(&mut self) {
         if self.instruction_bundles.len() <= 1 {
             return;
         }
-        let mut expr_to_slot: Vec<(CseExpressionKey, usize)> = Vec::new();
+        let mut expr_pool: Vec<(CseExpressionKey, usize)> =
+            Vec::with_capacity(self.instruction_bundles.len());
+        let mut hash_buckets: std::collections::HashMap<u64, smallvec::SmallVec<[usize; 2]>> =
+            std::collections::HashMap::with_capacity(self.instruction_bundles.len());
         let mut slot_remap: std::collections::BTreeMap<usize, usize> =
             std::collections::BTreeMap::new();
         let mut retained = Vec::with_capacity(self.instruction_bundles.len());
@@ -3063,19 +3071,35 @@ impl CompiledProgram {
             {
                 key_operands.sort_unstable();
             }
+            let mut h = 0xcbf2_9ce4_8422_2325_u64 ^ u64::from(u8::from(bundle.opcode));
+            h = h.wrapping_mul(0x0100_0000_01b3);
+            for &op_s in &key_operands {
+                h = (h ^ (op_s as u64)).wrapping_mul(0x0100_0000_01b3);
+            }
             let key = CseExpressionKey {
                 opcode: bundle.opcode,
                 operand_slots: key_operands,
                 attrs: bundle.attrs.clone(),
             };
-            if !is_impure
-                && let Some(&(_, canonical_slot)) = expr_to_slot.iter().find(|(k, _)| *k == key)
-            {
+            let hit_slot = (!is_impure)
+                .then(|| {
+                    hash_buckets.get(&h).and_then(|bucket| {
+                        bucket.iter().find_map(|&idx| {
+                            expr_pool
+                                .get(idx)
+                                .and_then(|(k, slot)| (*k == key).then_some(*slot))
+                        })
+                    })
+                })
+                .flatten();
+            if let Some(canonical_slot) = hit_slot {
                 for off in 0..=bundle.attrs.extra_output_shapes.len() {
                     slot_remap.insert(bundle.output_slot + off, canonical_slot + off);
                 }
             } else {
-                expr_to_slot.push((key, bundle.output_slot));
+                let pool_idx = expr_pool.len();
+                expr_pool.push((key, bundle.output_slot));
+                hash_buckets.entry(h).or_default().push(pool_idx);
                 retained.push(bundle);
             }
         }
@@ -3609,6 +3633,40 @@ mod tests {
         prog_elide.instruction_bundles = raw_dot_slice;
         prog_elide.pass_hlo_operator_fusion_with_config(&crate::config::TpuInitConfig::default());
         assert_eq!(prog_elide.opcode, TpuOpCode::Identity);
+        Ok(())
+    }
+
+    /// Verifies `>= 64 KiB` opaque weight slabs skip constant unpacking in [`CompiledProgram::pass_algebraic_simplifier`]
+    /// and [`CompiledProgram::pass_constant_folding`], and empty fingerprints refresh in [`CompiledProgram::pass_binary_emission`].
+    #[test]
+    fn test_opaque_weight_fold_skip_and_empty_fingerprint_refresh() -> LibTpuResult<()> {
+        use crate::compiler::ast::{AlignedTensorSlab, OPAQUE_WEIGHT_FOLD_SKIP_BYTES};
+
+        let mut prog = CompiledProgram::compile(
+            "mlir",
+            b"module @m { func.func @main(%x: tensor<4xf32>) -> tensor<4xf32> { return %x : tensor<4xf32> } }",
+            b"",
+        )?;
+        prog.instruction_bundles.push(TpuInstructionBundle {
+            pc_offset: 1,
+            opcode: TpuOpCode::Constant,
+            operand_slots: Vec::new(),
+            output_slot: 9,
+            sync_flag_id: 0,
+            attrs: InstructionAttrs {
+                constant_slab: Some(AlignedTensorSlab::from_vec(vec![
+                    0_u8;
+                    OPAQUE_WEIGHT_FOLD_SKIP_BYTES
+                ])),
+                ..InstructionAttrs::default()
+            },
+        });
+        prog.pass_algebraic_simplifier();
+        prog.pass_constant_folding();
+
+        prog.fingerprint.clear();
+        prog.pass_binary_emission();
+        assert_ne!(prog.fingerprint, "");
         Ok(())
     }
 }

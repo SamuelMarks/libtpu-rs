@@ -1033,56 +1033,75 @@ pub fn fuse_fp8_converts_and_sliced_diagonal_dots(
         *entry = (*entry).saturating_add(1);
     }
 
-    // 1. Producer `Convert(Bf16 | F32 -> F8E4M3Fn)` -> `DotGeneralF32` fusion.
-    let mut fp8_convert_sources: BTreeMap<usize, (usize, Shape)> = BTreeMap::new();
+    // 1. Producer `Convert(Bf16 | F32 -> F8E4M3Fn) [-> Convert(F8E4M3Fn -> Bf16 | F32)]` and
+    //    `Convert(F8E4M3Fn | F8E5M2 -> Bf16 | F32)` -> `DotGeneralF32` fusion (`#103` `8192_fp8`).
+    let mut fp8_convert_sources: BTreeMap<usize, (usize, Shape, Vec<usize>, bool)> =
+        BTreeMap::new();
     for b in bundles.iter() {
         if b.opcode == TpuOpCode::Convert
             && let [src_slot] = *b.operand_slots.as_slice()
             && use_counts.get(&b.output_slot) == Some(&1)
             && !output_slots.contains(&b.output_slot)
-            && b.attrs
-                .output_shape
-                .as_ref()
-                .is_some_and(|s| s.element_type == ElementType::F8E4M3Fn)
-            && let Some(in_sh) = b.attrs.input_shapes.first()
-            && matches!(in_sh.element_type, ElementType::Bf16 | ElementType::F32)
+            && let (Some(in_sh), Some(out_sh)) =
+                (b.attrs.input_shapes.first(), b.attrs.output_shape.as_ref())
         {
-            fp8_convert_sources.insert(b.output_slot, (src_slot, in_sh.clone()));
+            if out_sh.element_type == ElementType::F8E4M3Fn
+                && matches!(in_sh.element_type, ElementType::Bf16 | ElementType::F32)
+            {
+                fp8_convert_sources.insert(
+                    b.output_slot,
+                    (src_slot, in_sh.clone(), vec![b.output_slot], true),
+                );
+            } else if matches!(
+                in_sh.element_type,
+                ElementType::F8E4M3Fn | ElementType::F8E5M2
+            ) && matches!(out_sh.element_type, ElementType::Bf16 | ElementType::F32)
+            {
+                if let Some((orig_slot, orig_sh, prev_bypass, quant_flag)) =
+                    fp8_convert_sources.get(&src_slot).cloned()
+                {
+                    let mut chain = prev_bypass;
+                    chain.push(b.output_slot);
+                    fp8_convert_sources
+                        .insert(b.output_slot, (orig_slot, orig_sh, chain, quant_flag));
+                } else {
+                    fp8_convert_sources.insert(
+                        b.output_slot,
+                        (src_slot, in_sh.clone(), vec![b.output_slot], false),
+                    );
+                }
+            }
         }
     }
 
     if !fp8_convert_sources.is_empty() {
         for b in bundles.iter_mut() {
             if b.opcode == TpuOpCode::DotGeneralF32
-                && let [lhs_s, rhs_s] = *b.operand_slots.as_slice()
-                && b.attrs.input_shapes.len() >= 2
+                && let [op0, op1] = b.operand_slots.as_mut_slice()
+                && let [sh0, sh1, ..] = b.attrs.input_shapes.as_mut_slice()
             {
-                if let Some((orig_lhs, orig_sh)) = fp8_convert_sources.get(&lhs_s).cloned() {
-                    b.operand_slots
-                        .first_mut()
-                        .into_iter()
-                        .for_each(|op0| *op0 = orig_lhs);
-                    b.attrs
-                        .input_shapes
-                        .first_mut()
-                        .into_iter()
-                        .for_each(|sh0| *sh0 = orig_sh.clone());
-                    b.attrs.dot_fp8_quantize = b.attrs.dot_fp8_quantize.with_lhs();
-                    bypassed_slots.insert(lhs_s);
+                let lhs_s = *op0;
+                let rhs_s = *op1;
+                if let Some((orig_lhs, orig_sh, chain, quant_fp8)) =
+                    fp8_convert_sources.get(&lhs_s).cloned()
+                {
+                    *op0 = orig_lhs;
+                    *sh0 = orig_sh;
+                    if quant_fp8 {
+                        b.attrs.dot_fp8_quantize = b.attrs.dot_fp8_quantize.with_lhs();
+                    }
+                    bypassed_slots.extend(chain);
                     rewrites = rewrites.saturating_add(1);
                 }
-                if let Some((orig_rhs, orig_sh)) = fp8_convert_sources.get(&rhs_s).cloned() {
-                    b.operand_slots
-                        .get_mut(1)
-                        .into_iter()
-                        .for_each(|op1| *op1 = orig_rhs);
-                    b.attrs
-                        .input_shapes
-                        .get_mut(1)
-                        .into_iter()
-                        .for_each(|sh1| *sh1 = orig_sh.clone());
-                    b.attrs.dot_fp8_quantize = b.attrs.dot_fp8_quantize.with_rhs();
-                    bypassed_slots.insert(rhs_s);
+                if let Some((orig_rhs, orig_sh, chain, quant_fp8)) =
+                    fp8_convert_sources.get(&rhs_s).cloned()
+                {
+                    *op1 = orig_rhs;
+                    *sh1 = orig_sh;
+                    if quant_fp8 {
+                        b.attrs.dot_fp8_quantize = b.attrs.dot_fp8_quantize.with_rhs();
+                    }
+                    bypassed_slots.extend(chain);
                     rewrites = rewrites.saturating_add(1);
                 }
             }
@@ -6045,7 +6064,7 @@ mod tests {
             pushdown_rank2_dot_prefix_slices(&mut leak_cone, &[11, 13, 24, 32]),
             3
         );
-        for bad_mid in [
+        for bad_mid in vec![
             mk_bundle(
                 TpuOpCode::BroadcastInDim,
                 vec![0, 1],
@@ -6296,6 +6315,142 @@ mod tests {
                 .and_then(|b| b.attrs.output_shape.as_ref())
                 .map(|s| s.element_type),
             Some(ElementType::F32)
+        );
+
+        // Verify 2-step `Convert(BF16 -> F8E4M3Fn) -> Convert(F8E4M3Fn -> BF16)` and 1-step
+        // `Convert(F8E4M3Fn -> BF16)` producer fusion into `DotGeneralF32` (`#103` `llm_gemm_8192_fp8`)
+        let mk_2x2 = |et: ElementType| Shape {
+            element_type: et,
+            dims: vec![2, 2],
+            dynamic_dims: vec![false, false],
+            layout: crate::types::MemoryLayout::default_tpu_tiled(2),
+        };
+        let shape_bf = mk_2x2(ElementType::Bf16);
+        let shape_f8 = mk_2x2(ElementType::F8E4M3Fn);
+        let shape_f32 = mk_2x2(ElementType::F32);
+        let mut two_step_fp8 = vec![
+            mk_bundle(
+                TpuOpCode::Convert,
+                vec![0],
+                10,
+                vec![shape_bf.clone()],
+                Some(shape_f8.clone()),
+            ),
+            mk_bundle(
+                TpuOpCode::Convert,
+                vec![10],
+                11,
+                vec![shape_f8.clone()],
+                Some(shape_bf.clone()),
+            ),
+            mk_bundle(
+                TpuOpCode::Convert,
+                vec![1],
+                12,
+                vec![shape_f8],
+                Some(shape_bf.clone()),
+            ),
+            mk_bundle(
+                TpuOpCode::DotGeneralF32,
+                vec![11, 12],
+                13,
+                vec![shape_bf.clone(), shape_bf],
+                Some(shape_f32),
+            ),
+        ];
+        assert_eq!(
+            fuse_fp8_converts_and_sliced_diagonal_dots(
+                &mut two_step_fp8,
+                &[13],
+                true,
+                TpuGeneration::V6e,
+            ),
+            2
+        );
+        assert_eq!(two_step_fp8.len(), 1);
+        assert_eq!(
+            two_step_fp8.first().map(|b| b.operand_slots.as_slice()),
+            Some([0_usize, 1_usize].as_slice())
+        );
+        assert_eq!(
+            two_step_fp8.first().map(|b| b.attrs.dot_fp8_quantize),
+            Some(crate::compiler::opcode::DotFp8QuantizeOperands::LhsOnly)
+        );
+    }
+
+    /// Exercises pre-quantized `F8E5M2 -> Bf16` `Convert` fusion on `DotGeneralF32` LHS and arity/shape guards.
+    #[test]
+    fn test_fp8_prequantized_lhs_convert_fusion_into_dot() {
+        let mk_2x2 = |et: ElementType| Shape {
+            element_type: et,
+            dims: vec![2, 2],
+            dynamic_dims: vec![false, false],
+            layout: crate::types::MemoryLayout::default_tpu_tiled(2),
+        };
+        let shape_bf = mk_2x2(ElementType::Bf16);
+        let shape_f8 = mk_2x2(ElementType::F8E5M2);
+        let shape_f32 = mk_2x2(ElementType::F32);
+        let mut bundles = vec![
+            TpuInstructionBundle {
+                pc_offset: 0,
+                opcode: TpuOpCode::Convert,
+                operand_slots: vec![0],
+                output_slot: 10,
+                sync_flag_id: 0,
+                attrs: InstructionAttrs {
+                    input_shapes: vec![shape_f8],
+                    output_shape: Some(shape_bf.clone()),
+                    ..InstructionAttrs::default()
+                },
+            },
+            TpuInstructionBundle {
+                pc_offset: 1,
+                opcode: TpuOpCode::DotGeneralF32,
+                operand_slots: vec![2],
+                output_slot: 11,
+                sync_flag_id: 0,
+                attrs: InstructionAttrs::default(),
+            },
+            TpuInstructionBundle {
+                pc_offset: 2,
+                opcode: TpuOpCode::DotGeneralF32,
+                operand_slots: vec![2, 3],
+                output_slot: 12,
+                sync_flag_id: 0,
+                attrs: InstructionAttrs {
+                    input_shapes: vec![shape_bf.clone()],
+                    ..InstructionAttrs::default()
+                },
+            },
+            TpuInstructionBundle {
+                pc_offset: 3,
+                opcode: TpuOpCode::DotGeneralF32,
+                operand_slots: vec![10, 1],
+                output_slot: 13,
+                sync_flag_id: 0,
+                attrs: InstructionAttrs {
+                    input_shapes: vec![shape_bf.clone(), shape_bf],
+                    output_shape: Some(shape_f32),
+                    ..InstructionAttrs::default()
+                },
+            },
+        ];
+        assert_eq!(
+            fuse_fp8_converts_and_sliced_diagonal_dots(
+                &mut bundles,
+                &[11, 12, 13],
+                false,
+                TpuGeneration::V6e,
+            ),
+            1
+        );
+        assert_eq!(
+            bundles.get(2).map(|b| b.operand_slots.as_slice()),
+            Some([0_usize, 1_usize].as_slice())
+        );
+        assert_eq!(
+            bundles.get(2).map(|b| b.attrs.dot_fp8_quantize),
+            Some(crate::compiler::opcode::DotFp8QuantizeOperands::None)
         );
     }
 }

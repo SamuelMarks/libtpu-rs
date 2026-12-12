@@ -3,7 +3,7 @@
 :: ## Overview
 :: Idempotent Windows batch parity counterpart for `experiment_runner.sh`: parameterized Cloud TPU (GCE `ct6e`/`ct5lp`/`ct5p` or Cloud TPU VM) lifecycle (`provision`, `deprovision`, `status`), automatic `gcloud` bootstrap via LibScript (`google-cloud-sdk`), and host-side `stdout`/`stderr` log capture for `libtpu-rs` (`experiments/libtpu-pjrt`).
 :: ## Usage
-:: experiment_runner.cmd <provision|deprovision|status|discover|wait-ready|sync-to|sync-from|probe-hw|exec|build-remote|test-remote|setup-frameworks-remote|run-examples|diff-frameworks|diff-jax|diff-matrix|run-suites|watch-sync|all> [project_id] [zone] [vm_name] [size] [disk_size] [--project-id=<id>] [--zone=<zone>] [--zones=<csv>] [--vm-name=<name>] [--size=<sku_or_slice>] [--matrix=<csv>] [--include-llm-scale] [--warm-runs=<n>] [--disk-size=<gb>] [--provisioning-model=<model>] [--request-valid-for=<dur>] [--max-run-duration=<dur>] [--json] [--short] [--dry-run] [--local] [-- <cmd>...]
+:: experiment_runner.cmd <provision|deprovision|status|provision-pod|diff-pod-collectives|deprovision-pod|discover|wait-ready|sync-to|sync-from|probe-hw|exec|build-remote|test-remote|setup-frameworks-remote|run-examples|diff-frameworks|diff-jax|diff-matrix|run-suites|watch-sync|all> [project_id] [zone] [vm_name] [size] [disk_size] [--project-id=<id>] [--zone=<zone>] [--zones=<csv>] [--vm-name=<name>] [--size=<sku_or_slice>] [--matrix=<csv>] [--include-llm-scale] [--warm-runs=<n>] [--disk-size=<gb>] [--provisioning-model=<model>] [--request-valid-for=<dur>] [--max-run-duration=<dur>] [--json] [--short] [--dry-run] [--local] [-- <cmd>...]
 
 setlocal EnableDelayedExpansion
 set "THIS_FILE=%~f0"
@@ -71,8 +71,8 @@ exit /b 1
 :: ## show_help
 :: Displays CLI usage, top-level subcommands, positional arguments, and options for experiment_runner.cmd.
 :show_help
-echo Usage: experiment_runner.cmd ^<discover^|provision^|deprovision^|status^|wait-ready^|sync-to^|sync-from^|probe-hw^|exec^|build-remote^|test-remote^|setup-frameworks-remote^|run-examples^|diff-frameworks^|diff-jax^|diff-matrix^|run-suites^|watch-sync^|all^> [project_id] [zone] [vm_name] [size] [disk_size] [options] [-- ^<remote_cmd^>...]
-echo Top-Level Subcommands: discover ^| provision ^| deprovision ^| status ^| setup-frameworks-remote ^| run-examples ^| diff-frameworks ^| diff-jax ^| diff-matrix
+echo Usage: experiment_runner.cmd ^<discover^|provision^|deprovision^|status^|provision-pod^|diff-pod-collectives^|deprovision-pod^|wait-ready^|sync-to^|sync-from^|probe-hw^|exec^|build-remote^|test-remote^|setup-frameworks-remote^|run-examples^|diff-frameworks^|diff-jax^|diff-matrix^|run-suites^|watch-sync^|all^> [project_id] [zone] [vm_name] [size] [disk_size] [options] [-- ^<remote_cmd^>...]
+echo Top-Level Subcommands: discover ^| provision ^| deprovision ^| status ^| provision-pod ^| diff-pod-collectives ^| deprovision-pod ^| setup-frameworks-remote ^| run-examples ^| diff-frameworks ^| diff-jax ^| diff-matrix
 echo Options: --project-id=^<id^> --zone=^<zone^> --zones=^<csv^> --vm-name=^<name^> --size=^<sku^> --matrix=^<csv^> --include-llm-scale --warm-runs=^<n^> --mode=^<auto^|tpu-vm^|gce-instance^> --auto --disk-size=^<gb^> --provisioning-model=^<model^> --request-valid-for=^<dur^> --max-run-duration=^<dur^> --json --short --dry-run
 exit /b 0
 
@@ -176,7 +176,7 @@ if /i "!_f1!"=="--help" goto :show_help
 if /i "!_f1!"=="-h" goto :show_help
 if /i "!_f1!"=="/?" goto :show_help
 if /i "!_f1!"=="-?" goto :show_help
-for %%A in (discover provision deprovision status wait-ready sync-to sync-from probe-hw exec build-remote test-remote setup-frameworks-remote run-examples diff-frameworks diff-jax diff-matrix run-suites watch-sync all) do (
+for %%A in (discover provision deprovision status provision-pod diff-pod-collectives deprovision-pod wait-ready sync-to sync-from probe-hw exec build-remote test-remote setup-frameworks-remote run-examples diff-frameworks diff-jax diff-matrix run-suites watch-sync all) do (
     if /i "!_f1!"=="%%A" (
         set "ER_ACTION=%%A"
         shift
@@ -253,6 +253,9 @@ if /i "!ER_ACTION!"=="discover" goto :subcommand_discover
 if /i "!ER_ACTION!"=="provision" goto :subcommand_provision
 if /i "!ER_ACTION!"=="deprovision" goto :subcommand_deprovision
 if /i "!ER_ACTION!"=="status" goto :subcommand_status
+if /i "!ER_ACTION!"=="provision-pod" goto :do_provision_pod
+if /i "!ER_ACTION!"=="diff-pod-collectives" goto :do_diff_pod_collectives
+if /i "!ER_ACTION!"=="deprovision-pod" goto :do_deprovision_pod
 if /i "!ER_ACTION!"=="diff-matrix" goto :do_diff_matrix
 if "!ER_DRY_RUN!"=="1" (
     echo [DRY-RUN] experiment_runner.cmd action=!ER_ACTION! project=!ER_PROJECT! zone=!ER_ZONE! instance=!ER_INSTANCE! size=!ER_MACHINE_TYPE! disk=!ER_BOOT_DISK_SIZE! > "!ER_HOST_LOG_DIR!\streams\dry_run.stdout.log"
@@ -486,3 +489,42 @@ set "_df_rc=!errorlevel!"
 type "!ER_HOST_LOG_DIR!\streams\diff_frameworks.stdout.log"
 call :do_sync_from
 exit /b !_df_rc!
+
+:: ## do_provision_pod
+:: Provisions a multi-host Cloud TPU pod slice (`v4-16`..`v4-64`, `v5p-16`..`v5p-64`, `v6e-16`..`v6e-256`) in `tpu-vm` mode.
+:do_provision_pod
+set "ER_MODE=tpu-vm"
+if "!ER_DRY_RUN!"=="1" (
+    echo [DRY-RUN] provision-pod project=!ER_PROJECT! zone=!ER_ZONE! instance=!ER_INSTANCE! accelerator=!ER_ACCELERATOR_TYPE! > "!ER_HOST_LOG_DIR!\status\provision_pod.log"
+    type "!ER_HOST_LOG_DIR!\status\provision_pod.log"
+    exit /b 0
+)
+call :subcommand_provision
+exit /b !errorlevel!
+
+:: ## do_diff_pod_collectives
+:: Runs multi-host optical ICI and MegaScale two-level pod collective differential validation across `--worker=all`.
+:do_diff_pod_collectives
+set "ER_MODE=tpu-vm"
+if "!ER_DRY_RUN!"=="1" (
+    echo [DRY-RUN] diff-pod-collectives instance=!ER_INSTANCE! accelerator=!ER_ACCELERATOR_TYPE! worker=all > "!ER_HOST_LOG_DIR!\streams\diff_pod_collectives.stdout.log"
+    type "!ER_HOST_LOG_DIR!\streams\diff_pod_collectives.stdout.log"
+    exit /b 0
+)
+set "_DPC_CMD=cd !ER_REMOTE_ROOT!/libtpu-rs && cargo test --release -p libtpu-core --lib -- distributed::ici::tests distributed::megascale::tests"
+gcloud compute tpus tpu-vm ssh "!ER_INSTANCE!" --zone="!ER_ZONE!" --project="!ER_PROJECT!" --worker=all --command="!_DPC_CMD!" > "!ER_HOST_LOG_DIR!\streams\diff_pod_collectives.stdout.log" 2> "!ER_HOST_LOG_DIR!\streams\diff_pod_collectives.stderr.log"
+set "_dpc_rc=!errorlevel!"
+call :do_sync_from
+exit /b !_dpc_rc!
+
+:: ## do_deprovision_pod
+:: Idempotently deletes a multi-host Cloud TPU pod slice.
+:do_deprovision_pod
+set "ER_MODE=tpu-vm"
+if "!ER_DRY_RUN!"=="1" (
+    echo [DRY-RUN] deprovision-pod instance=!ER_INSTANCE! ^(!ER_PROJECT!/!ER_ZONE!^) > "!ER_HOST_LOG_DIR!\status\deprovision_pod.log"
+    type "!ER_HOST_LOG_DIR!\status\deprovision_pod.log"
+    exit /b 0
+)
+call :subcommand_deprovision
+exit /b !errorlevel!

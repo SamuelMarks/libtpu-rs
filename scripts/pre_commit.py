@@ -627,6 +627,21 @@ def verify_workspace_ast_invariants(
     if check_pointer_heuristics:
         violations.extend(verify_no_pointer_guessing_hacks(repo_root))
 
+    cpp_root = repo_root / "cpp"
+    if cpp_root.exists():
+        for root_cpp in sorted(
+            [
+                *cpp_root.glob("*.h"),
+                *cpp_root.glob("*.hpp"),
+                *cpp_root.glob("*.c"),
+                *cpp_root.glob("*.cpp"),
+            ]
+        ):
+            violations.append(
+                f"{root_cpp.name}: C/C++ source/header must live in cpp/src/ or "
+                "cpp/tests/, not cpp/ root"
+            )
+
     for cpp_sub in ("src", "tests"):
         cpp_dir = repo_root / "cpp" / cpp_sub
         if cpp_dir.exists():

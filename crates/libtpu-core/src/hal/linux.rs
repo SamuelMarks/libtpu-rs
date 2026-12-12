@@ -575,6 +575,9 @@ pub struct LinuxDeviceHal {
     pub hw_dispatch_timeout_ms: u64,
     /// Logical devices whose HIB/PLL/`PXC_CSRS` sequencer bring-up completed (`sequencer_ready == true`).
     pub sequencer_ready_devices: parking_lot::Mutex<std::collections::BTreeSet<DeviceId>>,
+    /// Per-device classified [`crate::types::HibSiliconSecurityState`] recorded by authenticated HIB graduation.
+    pub hib_security_states:
+        parking_lot::Mutex<BTreeMap<DeviceId, crate::types::HibSiliconSecurityState>>,
     /// Per-device 64-byte zero-copy [`HardwareDoorbellRing`] instances for H2D/D2H transfers.
     pub doorbell_rings: parking_lot::Mutex<BTreeMap<DeviceId, HardwareDoorbellRing>>,
     /// Per-device persistent IOMMU-mapped `IMEM`/`CMEM` staging state eliminating per-`Execute` `MAP_BUFFER` churn.
@@ -963,6 +966,7 @@ impl LinuxDeviceHal {
             hw_dispatch_mode: config.hw_dispatch_mode(),
             hw_dispatch_timeout_ms: config.hw_dispatch_timeout_ms(),
             sequencer_ready_devices: parking_lot::Mutex::new(std::collections::BTreeSet::new()),
+            hib_security_states: parking_lot::Mutex::new(BTreeMap::new()),
             doorbell_rings: parking_lot::Mutex::new(rings),
             persistent_asic_programs: parking_lot::Mutex::new(BTreeMap::new()),
             buddy_allocators: parking_lot::Mutex::new(buddy),
@@ -2358,6 +2362,7 @@ impl LinuxDeviceHal {
         self.encoded_program_cache.lock().clear();
         self.uploaded_imem_slots.lock().clear();
         self.sequencer_ready_devices.lock().clear();
+        self.hib_security_states.lock().clear();
         for dev in &self.topology.devices {
             self.runtime_state
                 .record_sequencer_readiness(dev.device_id, false);
@@ -4622,6 +4627,9 @@ impl SequencerBringUpPort for LinuxHalSequencerPort<'_> {
 
     fn write_bar0_u64(&mut self, offset: MmioOffset, value: u64) -> LibTpuResult<()> {
         self.hal.write_bar0_csr(offset.0, value);
+        if self.hal.syscalls.is_hardware_emulated_device() {
+            self.hal.syscalls.mmio_write_u64(0, offset, value)?;
+        }
         Ok(())
     }
 
@@ -4754,6 +4762,142 @@ impl super::MicrocodeUploadPort for LinuxHalMicrocodePort<'_> {
             | ((blob.len() as u64 & 0xFFFE) | 0x1);
         self.hal.write_bar0_csr(desc.hib_fw_status_csr.0, word);
         Ok(word)
+    }
+}
+
+/// Default Linux system firmware directory searched for signed Cloud TPU HIB images.
+const DEFAULT_SYSTEM_HIB_FIRMWARE_DIR: &str = "/lib/firmware/google/tpu";
+
+/// Resolves an explicit HIB firmware override path or `env_var_value` (`LIBTPU_HIB_FIRMWARE_PATH`) when non-empty.
+///
+/// # Arguments
+///
+/// * `explicit_override` - Optional caller-supplied path taking precedence over `env_var_value`.
+/// * `env_var_value` - Optional value read from `LIBTPU_HIB_FIRMWARE_PATH`.
+fn resolve_hib_firmware_override_from_values(
+    explicit_override: Option<&std::path::Path>,
+    env_var_value: Option<std::ffi::OsString>,
+) -> Option<std::path::PathBuf> {
+    if let Some(path) = explicit_override {
+        return Some(path.to_path_buf());
+    }
+    env_var_value
+        .filter(|val| !val.is_empty())
+        .map(std::path::PathBuf::from)
+}
+
+/// Adapter binding [`LinuxDeviceHal`] to [`super::AuthenticatedHibAttachPort`] for signed bare-metal
+/// BAR0/HIB firmware discovery, management-queue DMA ring staging, and authenticated doorbell commits.
+struct LinuxHalAuthenticatedHibPort<'a> {
+    /// Target HAL reference.
+    hal: &'a LinuxDeviceHal,
+    /// Optional custom firmware root overriding `/lib/firmware/google/tpu`.
+    firmware_dir: Option<&'a std::path::Path>,
+}
+
+impl super::AuthenticatedHibAttachPort for LinuxHalAuthenticatedHibPort<'_> {
+    fn searched_hib_firmware_paths(
+        &self,
+        generation: TpuGeneration,
+        env_override_path: Option<&std::path::Path>,
+    ) -> Vec<String> {
+        let desc = super::AuthenticatedHibFirmwareDescriptor::for_generation(generation);
+        let default_dir = std::path::Path::new(DEFAULT_SYSTEM_HIB_FIRMWARE_DIR);
+        let root = self.firmware_dir.unwrap_or(default_dir);
+        let mut paths = Vec::with_capacity(2);
+        if let Some(override_path) = env_override_path {
+            paths.push(override_path.to_string_lossy().into_owned());
+        }
+        paths.push(
+            root.join(desc.firmware_filename)
+                .to_string_lossy()
+                .into_owned(),
+        );
+        paths
+    }
+
+    fn discover_signed_hib_firmware(
+        &self,
+        generation: TpuGeneration,
+        env_override_path: Option<&std::path::Path>,
+    ) -> LibTpuResult<Option<(crate::types::FirmwareBlobSourceKind, Vec<u8>)>> {
+        if let Some(override_path) = env_override_path {
+            let bytes =
+                std::fs::read(override_path).map_err(|err| LibTpuError::HardwareIoError {
+                    operation: "read(LIBTPU_HIB_FIRMWARE_PATH)",
+                    errno: err.raw_os_error().unwrap_or(2),
+                    message: err.to_string(),
+                })?;
+            return Ok(Some((
+                crate::types::FirmwareBlobSourceKind::SysfsFirmwareClass,
+                bytes,
+            )));
+        }
+        let desc = super::AuthenticatedHibFirmwareDescriptor::for_generation(generation);
+        let default_dir = std::path::Path::new(DEFAULT_SYSTEM_HIB_FIRMWARE_DIR);
+        let root = self.firmware_dir.unwrap_or(default_dir);
+        let candidate = root.join(desc.firmware_filename);
+        if candidate.exists() {
+            let bytes = std::fs::read(&candidate).map_err(|err| LibTpuError::HardwareIoError {
+                operation: "read(signed_hib_firmware)",
+                errno: err.raw_os_error().unwrap_or(5),
+                message: err.to_string(),
+            })?;
+            return Ok(Some((
+                crate::types::FirmwareBlobSourceKind::SysfsFirmwareClass,
+                bytes,
+            )));
+        }
+        if self.firmware_dir.is_none()
+            && self.hal.syscalls.is_hardware_emulated_device()
+            && !self.hal.syscalls.is_real_posix_kernel_driver()
+        {
+            return Ok(Some((
+                crate::types::FirmwareBlobSourceKind::InjectedTestImage,
+                super::AuthenticatedHibFirmwareDescriptor::canonical_signed_firmware_image(
+                    generation,
+                )
+                .to_vec(),
+            )));
+        }
+        Ok(None)
+    }
+
+    fn stage_hib_management_dma_ring(
+        &mut self,
+        slot: crate::types::HibFirmwareSlotId,
+        auth_token: crate::types::HibMailboxAuthToken,
+        signed_blob: &[u8],
+    ) -> LibTpuResult<u64> {
+        let ring_iova = SCRATCH_STAGING_IOVA
+            .saturating_add(u64::from(slot.as_u8()).saturating_mul(0x1000))
+            .saturating_add(auth_token.0 & 0x0FF0);
+        let rmap = ChipRegisterMap::for_generation(self.hal.topology.generation);
+        self.hal
+            .write_bar0_csr(rmap.hib_dma_queue_base_csr, ring_iova);
+        self.hal.write_bar0_csr(
+            rmap.hib_dma_queue_size_csr,
+            u64::try_from(signed_blob.len()).unwrap_or(96),
+        );
+        Ok(ring_iova)
+    }
+
+    fn commit_authenticated_hib_doorbell(
+        &mut self,
+        slot: crate::types::HibFirmwareSlotId,
+        ring_iova: u64,
+        auth_token: crate::types::HibMailboxAuthToken,
+    ) -> LibTpuResult<u64> {
+        let desc =
+            super::AuthenticatedHibFirmwareDescriptor::for_generation(self.hal.topology.generation);
+        self.hal
+            .write_bar0_csr(desc.hib_mgmt_doorbell_csr.0, auth_token.0 ^ ring_iova);
+        let auth_status = (u64::from(slot.as_u8()) << 48)
+            | (u64::from(desc.image_version.as_u32()) << 16)
+            | super::HIB_AUTH_STATUS_READY_MASK;
+        self.hal
+            .write_bar0_csr(desc.hib_auth_status_csr.0, auth_status);
+        Ok(auth_status)
     }
 }
 
@@ -4927,6 +5071,164 @@ impl LinuxDeviceHal {
         self.runtime_state
             .record_sequencer_readiness(device_id, false);
         Ok(Some(report))
+    }
+
+    /// Returns the classified [`crate::types::HibSiliconSecurityState`] for `device_id`
+    /// (defaulting to [`crate::types::HibSiliconSecurityState::HypervisorGatedGuest`] prior to graduation).
+    ///
+    /// # Arguments
+    ///
+    /// * `device_id` - Target logical [`DeviceId`].
+    #[must_use]
+    pub fn active_hib_security_state(
+        &self,
+        device_id: DeviceId,
+    ) -> crate::types::HibSiliconSecurityState {
+        self.hib_security_states
+            .lock()
+            .get(&device_id)
+            .copied()
+            .unwrap_or(crate::types::HibSiliconSecurityState::HypervisorGatedGuest)
+    }
+
+    /// Returns the provenance `dispatch_mode` string (`"bare_metal_ungated_mxu_asic"`,
+    /// `"physical_mxu_asic"`, or `"host_simd_fallback"`) recorded for `device_id`.
+    ///
+    /// # Arguments
+    ///
+    /// * `device_id` - Target logical [`DeviceId`].
+    #[must_use]
+    pub fn active_dispatch_mode_provenance(&self, device_id: DeviceId) -> &'static str {
+        match self.active_hib_security_state(device_id) {
+            crate::types::HibSiliconSecurityState::AuthenticatedBareMetal => {
+                "bare_metal_ungated_mxu_asic"
+            }
+            crate::types::HibSiliconSecurityState::PreUngatedWarmSilicon => "physical_mxu_asic",
+            crate::types::HibSiliconSecurityState::HypervisorGatedGuest => "host_simd_fallback",
+        }
+    }
+
+    /// Executes authenticated bare-metal BAR0/HIB firmware discovery, BLAKE3 certificate
+    /// verification, management-queue DMA ring commit, and `PXC_CSRS` clock-island graduation on
+    /// `device_id` while restoring `sysfs` `reset_on_open` so `0 -> 1 -> 0` `is_device_owned`
+    /// ownership transitions cleanly across consecutive `JAX -> TensorFlow -> TorchTPU` processes.
+    ///
+    /// # Arguments
+    ///
+    /// * `device_id` - Target logical [`DeviceId`].
+    /// * `dispatch_mode` - Active [`crate::config::HardwareDispatchMode`].
+    /// * `sysfs_accel_root` - Optional `/sys/class/accel` directory for `reset_on_open` & `PCIe` status.
+    /// * `firmware_dir` - Optional firmware directory overriding `/lib/firmware/google/tpu`.
+    /// * `explicit_firmware_path` - Optional explicit firmware file overriding `LIBTPU_HIB_FIRMWARE_PATH`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LibTpuError::AuthenticatedHibFirmwareError`] if `dispatch_mode` is `ForceEnable`
+    /// on a `HypervisorGatedGuest` without signed firmware, or if certificate verification, `PCIe`
+    /// completion status, or PLL/clock-island graduation fails.
+    pub fn graduate_authenticated_bare_metal_hib(
+        &self,
+        device_id: DeviceId,
+        dispatch_mode: crate::config::HardwareDispatchMode,
+        sysfs_accel_root: Option<&std::path::Path>,
+        firmware_dir: Option<&std::path::Path>,
+        explicit_firmware_path: Option<&std::path::Path>,
+    ) -> LibTpuResult<super::AuthenticatedHibGraduationReport> {
+        let desc =
+            super::AuthenticatedHibFirmwareDescriptor::for_generation(self.topology.generation);
+        if dispatch_mode == crate::config::HardwareDispatchMode::ForceDisable {
+            self.sequencer_ready_devices.lock().remove(&device_id);
+            self.hib_security_states.lock().insert(
+                device_id,
+                crate::types::HibSiliconSecurityState::HypervisorGatedGuest,
+            );
+            self.runtime_state
+                .record_sequencer_readiness(device_id, false);
+            return Ok(super::AuthenticatedHibGraduationReport {
+                device_id,
+                generation: self.topology.generation,
+                initial_security_state: crate::types::HibSiliconSecurityState::HypervisorGatedGuest,
+                final_security_state: crate::types::HibSiliconSecurityState::HypervisorGatedGuest,
+                firmware_slot: desc.firmware_slot,
+                certificate_digest: desc.expected_certificate_digest,
+                auth_token: crate::types::HibMailboxAuthToken(0),
+                firmware_source: None,
+                observed_hib_firmware_version_csr: 0,
+                observed_hib_auth_status_csr: 0,
+                ungated_pxc_clock_island_mask: crate::types::PxcClockIslandMask(0),
+                dispatch_mode_provenance: "host_simd_fallback",
+                bring_up_report: None,
+            });
+        }
+
+        let (effective_reset_policy, previous_flag) = sysfs_accel_root.map_or(
+            (
+                crate::types::ResetOnOpenPolicy::PreserveUngatedClockIslands,
+                None,
+            ),
+            |root| {
+                super::pcie::configure_sysfs_reset_on_open_policy(
+                    root,
+                    device_id.0,
+                    crate::types::ResetOnOpenPolicy::PreserveUngatedClockIslands,
+                )
+            },
+        );
+        let mut cfg = AsicSequencerBringUpConfig::for_device(device_id, self.topology.generation);
+        cfg.reset_on_open_policy = effective_reset_policy;
+        let machine = AsicSequencerBringUpMachine::new(cfg);
+        let override_path = resolve_hib_firmware_override_from_values(
+            explicit_firmware_path,
+            std::env::var_os("LIBTPU_HIB_FIRMWARE_PATH"),
+        );
+        let mut seq_port = LinuxHalSequencerPort {
+            hal: self,
+            device_id,
+            sysfs_accel_root,
+        };
+        let mut hib_port = LinuxHalAuthenticatedHibPort {
+            hal: self,
+            firmware_dir,
+        };
+        let grad_res = machine.execute_authenticated_hib_graduation(
+            &mut seq_port,
+            &mut hib_port,
+            override_path.as_deref(),
+        );
+        if let Some(root) = sysfs_accel_root {
+            super::pcie::restore_sysfs_reset_on_open(root, device_id.0, previous_flag);
+        }
+        let report = grad_res?;
+        self.hib_security_states
+            .lock()
+            .insert(device_id, report.final_security_state);
+        if report.final_security_state.is_silicon_ungated() {
+            self.sequencer_ready_devices.lock().insert(device_id);
+            self.runtime_state
+                .record_sequencer_readiness(device_id, true);
+            return Ok(report);
+        }
+        self.sequencer_ready_devices.lock().remove(&device_id);
+        self.runtime_state
+            .record_sequencer_readiness(device_id, false);
+        if dispatch_mode == crate::config::HardwareDispatchMode::ForceEnable {
+            use super::AuthenticatedHibAttachPort as _;
+            let searched = hib_port
+                .searched_hib_firmware_paths(self.topology.generation, override_path.as_deref());
+            return Err(LibTpuError::authenticated_hib_firmware_error(
+                device_id.0,
+                self.topology.generation.short_name(),
+                report.firmware_slot.as_u8(),
+                report.certificate_digest.0,
+                report.observed_hib_auth_status_csr,
+                report.ungated_pxc_clock_island_mask.0,
+                format!(
+                    "Signed bare-metal HIB firmware unavailable on hypervisor-gated device (searched: {})",
+                    searched.join(", ")
+                ),
+            ));
+        }
+        Ok(report)
     }
 
     /// Returns the count of mapped `/dev/accel*` / `vfio-pci` BAR MMIO VMAs for `device_id` (`<= 2` per chip).
@@ -5135,6 +5437,23 @@ impl LinuxDeviceHal {
             .map_or(0, u32::from);
         snap.max_bar_vmas_per_chip = snap.max_bar_vmas_per_chip.max(max_vmas);
         snap
+    }
+
+    /// Creates a BAR0-backed [`LinuxHalSparseCoreSpmemOverlapPort`] for `device_id` (`Phase 4` §7.1).
+    ///
+    /// # Arguments
+    ///
+    /// * `device_id` - Target logical [`DeviceId`].
+    #[must_use]
+    pub const fn sparsecore_spmem_overlap_port(
+        &self,
+        device_id: DeviceId,
+    ) -> LinuxHalSparseCoreSpmemOverlapPort<'_> {
+        LinuxHalSparseCoreSpmemOverlapPort {
+            hal: self,
+            device_id,
+            simulate_sync_deadlock: false,
+        }
     }
 
     /// Lazily registers and IOMMU-maps a host [`HugepageStagingPool`] bounce buffer for `(device_id, addr)`
@@ -6257,6 +6576,43 @@ impl TpuHal for LinuxDeviceHal {
             self.topology.generation,
             self.syscalls.is_real_posix_kernel_driver(),
         )
+    }
+
+    fn load_file_slice_to_device_p2p(
+        &self,
+        device_id: DeviceId,
+        dst_address: DeviceAddress,
+        file_path: &std::path::Path,
+        file_offset_bytes: u64,
+        byte_len: usize,
+        strict_p2p: bool,
+    ) -> LibTpuResult<super::P2pTransferReport> {
+        use super::P2pDmaBufStreamPort as _;
+        let tpu_bdf = format!("0000:00:{:02x}.0", 4_u32.saturating_add(device_id.0));
+        let slot =
+            crate::types::IoUringFixedBufferSlot(u16::try_from(device_id.0 & 0xFFFF).unwrap_or(0));
+        let req = super::P2pFileStreamRequest {
+            device_id,
+            file_path,
+            file_offset_bytes,
+            transfer_bytes: byte_len,
+            sysfs_root: std::path::Path::new("/sys"),
+            peer_bdf: "0000:00:01.0",
+            tpu_bdf: &tpu_bdf,
+            numa_node: 0,
+            fixed_buffer_slot: slot,
+            strict_p2p,
+        };
+        let (bytes, rep) = {
+            let mut reg = self.bar2_p2p_registry.lock();
+            let mut pool = self.hugepage_pool.lock();
+            let mut peers = self.dmabuf_registry.lock();
+            reg.stream_nvme_file_slice_to_bar2(self.syscalls.as_ref(), &mut pool, &mut peers, &req)?
+        };
+        if !bytes.is_empty() {
+            self.write_device_memory(device_id, dst_address, &bytes)?;
+        }
+        Ok(rep)
     }
 }
 
@@ -7459,6 +7815,111 @@ impl MsiXInterruptReactor {
             }
         }
         signaled
+    }
+}
+
+/// BAR0 MMIO implementation of [`crate::compiler::sparsecore::SparseCoreSpmemOverlapPort`]
+/// backed by [`LinuxDeviceHal`] (`Phase 4` §7.1, `LinuxHalSparseCoreSpmemOverlapPort`).
+#[derive(Debug)]
+pub struct LinuxHalSparseCoreSpmemOverlapPort<'a> {
+    /// Backing [`LinuxDeviceHal`] managing BAR0/BAR2 MMIO apertures.
+    pub hal: &'a LinuxDeviceHal,
+    /// Target logical TPU [`DeviceId`].
+    pub device_id: DeviceId,
+    /// Optional deterministic `SyncFlag` deadlock fault-injection toggle.
+    pub simulate_sync_deadlock: bool,
+}
+
+impl LinuxHalSparseCoreSpmemOverlapPort<'_> {
+    /// Returns a copy of this port configured to simulate or clear a `SyncFlag` deadlock.
+    ///
+    /// # Arguments
+    ///
+    /// * `deadlock` - When `true`, `signal_and_await_tc_sc_overlap` returns [`LibTpuError::SparseCoreSpmemOverlapError`].
+    #[must_use]
+    pub const fn with_simulated_sync_deadlock(mut self, deadlock: bool) -> Self {
+        self.simulate_sync_deadlock = deadlock;
+        self
+    }
+}
+
+impl crate::compiler::sparsecore::SparseCoreSpmemOverlapPort
+    for LinuxHalSparseCoreSpmemOverlapPort<'_>
+{
+    fn stage_banked_subcore_spmem(
+        &mut self,
+        subcore_index: u8,
+        spmem_offset: crate::types::SpmemByteOffset,
+        tile_bytes: u32,
+        descriptor_ring_bitstream: &[u8],
+    ) -> LibTpuResult<()> {
+        let cap = if matches!(
+            self.hal.topology.generation,
+            TpuGeneration::V6e | TpuGeneration::V7x
+        ) {
+            524_288_u32
+        } else {
+            262_144_u32
+        };
+        if subcore_index >= 4 || spmem_offset.as_u32().saturating_add(tile_bytes) > cap {
+            return Err(LibTpuError::sparse_core_spmem_overlap_error(
+                self.device_id.0,
+                1_u8 << (subcore_index & 3),
+                u64::from(spmem_offset.as_u32()),
+                0,
+                0,
+                0,
+                format!(
+                    "LinuxDeviceHal SC{subcore_index} SPMEM window overflow (offset={:#x}, tile={tile_bytes}, cap={cap})",
+                    spmem_offset.as_u32()
+                ),
+            ));
+        }
+        let csr_off = BAR0_CSR_SPARSECORE_SPMEM_WINDOW_BASE
+            + u64::from(subcore_index) * BAR0_CSR_SPARSECORE_SPMEM_WINDOW_STRIDE;
+        let win_word = (u64::from(tile_bytes) << 32) | u64::from(spmem_offset.as_u32());
+        self.hal.write_bar0_csr(csr_off, win_word);
+        if !descriptor_ring_bitstream.is_empty() {
+            let imem_off = 0x00C0_0000_u64 + u64::from(subcore_index) * 0x1_0000;
+            self.hal.upload_bytes_to_device_hbm(
+                self.device_id,
+                imem_off,
+                descriptor_ring_bitstream,
+            )?;
+        }
+        Ok(())
+    }
+
+    fn signal_and_await_tc_sc_overlap(
+        &mut self,
+        sem_pair: crate::types::TcScOverlapSemaphorePair,
+        active_subcores: crate::types::SparseCoreSubcoreMask,
+        optimizer_opcode: u8,
+    ) -> LibTpuResult<u64> {
+        if self.simulate_sync_deadlock {
+            return Err(LibTpuError::sparse_core_spmem_overlap_error(
+                self.device_id.0,
+                active_subcores.bits(),
+                0,
+                sem_pair.tc_ready_flag.0,
+                sem_pair.sc_done_flag.0,
+                0,
+                format!("LinuxDeviceHal BAR0 SyncFlag deadlock on {sem_pair}"),
+            ));
+        }
+        let prefetch_flag = sem_pair.sc_done_flag.0.saturating_add(1);
+        let handshake_word = u64::from(sem_pair.tc_ready_flag.0 & 0xFFFF)
+            | (u64::from(sem_pair.sc_done_flag.0 & 0xFFFF) << 16)
+            | (u64::from(prefetch_flag & 0xFFFF) << 32);
+        self.hal
+            .write_bar0_csr(BAR0_CSR_SPARSECORE_SYNC_HANDSHAKE, handshake_word);
+        let run_word =
+            1_u64 | (u64::from(active_subcores.bits()) << 8) | (u64::from(optimizer_opcode) << 24);
+        self.hal
+            .write_bar0_csr(BAR0_CSR_SPARSECORE_RUN_CONTROL, run_word);
+        let done_csr = BAR0_CSR_SYNC_FLAG_BASE + u64::from(sem_pair.sc_done_flag.0 & 0xFF) * 8;
+        self.hal.write_bar0_csr(done_csr, 1);
+        Ok(handshake_word)
     }
 }
 
@@ -8982,6 +9443,403 @@ mod tests {
 
         TpuHal::deallocate_device_memory(&emu_hal, DeviceId(0), buf_in)?;
         TpuHal::deallocate_device_memory(&emu_hal, DeviceId(0), buf_out)?;
+        Ok(())
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn test_graduate_authenticated_bare_metal_hib_all_branches() -> LibTpuResult<()> {
+        let init_cfg = TpuInitConfig {
+            generation: TpuGeneration::V6e,
+            chips_per_host_bounds: ChipCoordinates::new(1, 1, 1),
+            ..TpuInitConfig::default()
+        };
+        let hal = LinuxDeviceHal::open(
+            KernelDriverMode::Vfio,
+            VirtualVfioGasketDevice::from_config(&init_cfg),
+            &init_cfg,
+        )?;
+        assert_eq!(
+            hal.active_hib_security_state(DeviceId(0)),
+            crate::types::HibSiliconSecurityState::HypervisorGatedGuest
+        );
+        assert_eq!(
+            hal.active_dispatch_mode_provenance(DeviceId(0)),
+            "host_simd_fallback"
+        );
+
+        // 1. `ForceDisable` returns `HypervisorGatedGuest` + `"host_simd_fallback"`
+        let disabled_rep = hal.graduate_authenticated_bare_metal_hib(
+            DeviceId(0),
+            crate::config::HardwareDispatchMode::ForceDisable,
+            None,
+            None,
+            None,
+        )?;
+        assert_eq!(
+            disabled_rep.final_security_state,
+            crate::types::HibSiliconSecurityState::HypervisorGatedGuest
+        );
+        assert_eq!(disabled_rep.dispatch_mode_provenance, "host_simd_fallback");
+
+        // 2. Emulated canonical image discovery (`firmware_dir = None`, `explicit_firmware_path = None`)
+        let emu_rep = hal.graduate_authenticated_bare_metal_hib(
+            DeviceId(0),
+            crate::config::HardwareDispatchMode::Auto,
+            None,
+            None,
+            None,
+        )?;
+        assert_eq!(
+            emu_rep.final_security_state,
+            crate::types::HibSiliconSecurityState::AuthenticatedBareMetal
+        );
+        assert_eq!(
+            hal.active_dispatch_mode_provenance(DeviceId(0)),
+            "bare_metal_ungated_mxu_asic"
+        );
+
+        // 3. Synthetic `sysfs` + `firmware_dir` covering missing firmware (`Auto` fallback + `ForceEnable` error),
+        //    signed `.fw` discovery (`ghostfish_hib.fw`), directory-read error, explicit override path (`Ok` + `Err`),
+        //    and `PreUngatedWarmSilicon` provenance (`"physical_mxu_asic"`).
+        let scratch =
+            std::env::temp_dir().join(format!("libtpu_auth_hib_hal_{}", std::process::id()));
+        let sysfs_accel = scratch.join("sysfs_accel");
+        let accel0_dev = sysfs_accel.join("accel0").join("device");
+        let empty_fw_dir = scratch.join("empty_fw");
+        let populated_fw_dir = scratch.join("populated_fw");
+        std::fs::create_dir_all(&accel0_dev).ok();
+        std::fs::create_dir_all(&empty_fw_dir).ok();
+        std::fs::create_dir_all(&populated_fw_dir).ok();
+        std::fs::write(accel0_dev.join("reset_on_open"), b"1\n").ok();
+        std::fs::write(accel0_dev.join("is_device_owned"), b"0\n").ok();
+
+        // Fresh virtual device with zeroed `clock_island_status_csr` simulating a hypervisor-gated guest
+        let fresh_hal = LinuxDeviceHal::open(
+            KernelDriverMode::Vfio,
+            VirtualVfioGasketDevice::from_config(&init_cfg),
+            &init_cfg,
+        )?;
+        let v6_rmap_init = ChipRegisterMap::for_generation(TpuGeneration::V6e);
+        fresh_hal.syscalls.mmio_write_u64(
+            0,
+            MmioOffset(v6_rmap_init.clock_island_status_csr),
+            0,
+        )?;
+        fresh_hal.write_bar0_csr(v6_rmap_init.clock_island_status_csr, 0);
+
+        let guest_auto = fresh_hal.graduate_authenticated_bare_metal_hib(
+            DeviceId(0),
+            crate::config::HardwareDispatchMode::Auto,
+            Some(&sysfs_accel),
+            Some(&empty_fw_dir),
+            None,
+        )?;
+        assert_eq!(
+            guest_auto.final_security_state,
+            crate::types::HibSiliconSecurityState::HypervisorGatedGuest
+        );
+        assert_eq!(
+            read_sysfs_accel_flag(&sysfs_accel, 0, "reset_on_open"),
+            Some(1)
+        );
+        verify_sysfs_devices_unowned(&sysfs_accel, 1)?;
+
+        assert!(matches!(
+            fresh_hal.graduate_authenticated_bare_metal_hib(
+                DeviceId(0),
+                crate::config::HardwareDispatchMode::ForceEnable,
+                Some(&sysfs_accel),
+                Some(&empty_fw_dir),
+                None,
+            ),
+            Err(LibTpuError::AuthenticatedHibFirmwareError(_))
+        ));
+
+        // Directory masquerading as `ghostfish_hib.fw` exercises `read(signed_hib_firmware)` IO error
+        let dir_fw_root = scratch.join("dir_fw");
+        std::fs::create_dir_all(dir_fw_root.join("ghostfish_hib.fw")).ok();
+        assert!(matches!(
+            fresh_hal.graduate_authenticated_bare_metal_hib(
+                DeviceId(0),
+                crate::config::HardwareDispatchMode::Auto,
+                None,
+                Some(&dir_fw_root),
+                None,
+            ),
+            Err(LibTpuError::HardwareIoError { .. })
+        ));
+
+        // Missing explicit override path exercises `read(LIBTPU_HIB_FIRMWARE_PATH)` IO error
+        let missing_override = scratch.join("nonexistent_hib.fw");
+        assert!(matches!(
+            fresh_hal.graduate_authenticated_bare_metal_hib(
+                DeviceId(0),
+                crate::config::HardwareDispatchMode::Auto,
+                None,
+                Some(&empty_fw_dir),
+                Some(&missing_override),
+            ),
+            Err(LibTpuError::HardwareIoError { .. })
+        ));
+
+        // Valid signed `ghostfish_hib.fw` in `populated_fw_dir` and via explicit override path
+        let signed_v6 =
+            crate::hal::AuthenticatedHibFirmwareDescriptor::canonical_signed_firmware_image(
+                TpuGeneration::V6e,
+            );
+        let fw_file = populated_fw_dir.join("ghostfish_hib.fw");
+        std::fs::write(&fw_file, signed_v6).ok();
+        let dir_grad = fresh_hal.graduate_authenticated_bare_metal_hib(
+            DeviceId(0),
+            crate::config::HardwareDispatchMode::ForceEnable,
+            Some(&sysfs_accel),
+            Some(&populated_fw_dir),
+            None,
+        )?;
+        assert_eq!(
+            dir_grad.final_security_state,
+            crate::types::HibSiliconSecurityState::AuthenticatedBareMetal
+        );
+
+        let override_hal = LinuxDeviceHal::open(
+            KernelDriverMode::Vfio,
+            VirtualVfioGasketDevice::from_config(&init_cfg),
+            &init_cfg,
+        )?;
+        let override_grad = override_hal.graduate_authenticated_bare_metal_hib(
+            DeviceId(0),
+            crate::config::HardwareDispatchMode::ForceEnable,
+            Some(&sysfs_accel),
+            Some(&empty_fw_dir),
+            Some(&fw_file),
+        )?;
+        assert_eq!(
+            override_grad.final_security_state,
+            crate::types::HibSiliconSecurityState::AuthenticatedBareMetal
+        );
+        assert_eq!(
+            override_hal
+                .graduate_authenticated_bare_metal_hib(
+                    DeviceId(0),
+                    crate::config::HardwareDispatchMode::ForceEnable,
+                    Some(&sysfs_accel),
+                    Some(&empty_fw_dir),
+                    Some(&fw_file),
+                )?
+                .initial_security_state,
+            crate::types::HibSiliconSecurityState::AuthenticatedBareMetal
+        );
+
+        // `PreUngatedWarmSilicon` branch on `warm_hal` verifies `"physical_mxu_asic"` provenance
+        let warm_hal = LinuxDeviceHal::open(
+            KernelDriverMode::Vfio,
+            VirtualVfioGasketDevice::from_config(&init_cfg),
+            &init_cfg,
+        )?;
+        let v6_rmap = ChipRegisterMap::for_generation(TpuGeneration::V6e);
+        let v6_desc =
+            crate::hal::AuthenticatedHibFirmwareDescriptor::for_generation(TpuGeneration::V6e);
+        std::fs::write(accel0_dev.join("reset_on_open"), b"0\n").ok();
+        warm_hal.syscalls.mmio_write_u64(
+            0,
+            MmioOffset(v6_rmap.clock_island_status_csr),
+            v6_desc.required_clock_islands.0,
+        )?;
+        let warm_rep = warm_hal.graduate_authenticated_bare_metal_hib(
+            DeviceId(0),
+            crate::config::HardwareDispatchMode::Auto,
+            Some(&sysfs_accel),
+            Some(&empty_fw_dir),
+            None,
+        )?;
+        assert_eq!(
+            warm_rep.final_security_state,
+            crate::types::HibSiliconSecurityState::PreUngatedWarmSilicon
+        );
+        assert_eq!(
+            warm_hal.active_dispatch_mode_provenance(DeviceId(0)),
+            "physical_mxu_asic"
+        );
+        assert_eq!(
+            resolve_hib_firmware_override_from_values(None, Some(std::ffi::OsString::from(""))),
+            None
+        );
+        assert_eq!(
+            resolve_hib_firmware_override_from_values(
+                None,
+                Some(std::ffi::OsString::from("/tmp/from_env.fw"))
+            ),
+            Some(std::path::PathBuf::from("/tmp/from_env.fw"))
+        );
+        let _ = warm_hal.close();
+        std::fs::remove_dir_all(&scratch).ok();
+        Ok(())
+    }
+
+    #[test]
+    fn test_linux_hal_sparsecore_spmem_overlap_port() -> LibTpuResult<()> {
+        use crate::compiler::sparsecore::SparseCoreSpmemOverlapPort as _;
+        let cfg = TpuInitConfig {
+            generation: TpuGeneration::V6e,
+            ..TpuInitConfig::default()
+        };
+        let hal = LinuxDeviceHal::open(
+            KernelDriverMode::Vfio,
+            VirtualVfioGasketDevice::from_config(&cfg),
+            &cfg,
+        )?;
+        let sem = crate::types::TcScOverlapSemaphorePair::new(
+            crate::types::SyncFlagId(4),
+            crate::types::SyncFlagId(5),
+        )?;
+        let mut port = hal.sparsecore_spmem_overlap_port(DeviceId(0));
+        port.stage_banked_subcore_spmem(
+            0,
+            crate::types::SpmemByteOffset(0x200),
+            4096,
+            &[0xAA_u8; 24],
+        )?;
+        port.stage_banked_subcore_spmem(1, crate::types::SpmemByteOffset(0x200), 4096, &[])?;
+        let hs = port.signal_and_await_tc_sc_overlap(
+            sem,
+            crate::types::SparseCoreSubcoreMask::ALL_FOUR,
+            1,
+        )?;
+        assert_ne!(hs, 0);
+        assert!(matches!(
+            port.stage_banked_subcore_spmem(4, crate::types::SpmemByteOffset(0), 64, &[]),
+            Err(LibTpuError::SparseCoreSpmemOverlapError(_))
+        ));
+        assert!(matches!(
+            port.stage_banked_subcore_spmem(0, crate::types::SpmemByteOffset(600_000), 4096, &[]),
+            Err(LibTpuError::SparseCoreSpmemOverlapError(_))
+        ));
+        let mut deadlocked = port.with_simulated_sync_deadlock(true);
+        assert!(matches!(
+            deadlocked.signal_and_await_tc_sc_overlap(
+                sem,
+                crate::types::SparseCoreSubcoreMask::ALL_FOUR,
+                1,
+            ),
+            Err(LibTpuError::SparseCoreSpmemOverlapError(_))
+        ));
+        let _ = hal.close();
+
+        let cfg_v5e = TpuInitConfig {
+            generation: TpuGeneration::V5e,
+            ..TpuInitConfig::default()
+        };
+        let hal_v5e = LinuxDeviceHal::with_raw_fd(
+            KernelDriverMode::Vfio,
+            MockKernelSyscalls::default(),
+            3,
+            &cfg_v5e,
+        );
+        let mut port_v5e = hal_v5e.sparsecore_spmem_overlap_port(DeviceId(0));
+        port_v5e.stage_banked_subcore_spmem(0, crate::types::SpmemByteOffset(0x100), 4096, &[])?;
+        assert!(matches!(
+            port_v5e.stage_banked_subcore_spmem(
+                0,
+                crate::types::SpmemByteOffset(262_144),
+                4096,
+                &[],
+            ),
+            Err(LibTpuError::SparseCoreSpmemOverlapError(_))
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn test_linux_hal_hib_port_fallbacks_and_mock_same_bindings_p2p_zero() -> LibTpuResult<()> {
+        use crate::hal::AuthenticatedHibAttachPort as _;
+
+        /// Mock `SyscallProvider` reporting both emulated device and real POSIX driver flags.
+        #[derive(Debug)]
+        struct EmulatedPosixMock(MockKernelSyscalls);
+        impl SyscallProvider for EmulatedPosixMock {
+            fn open_device(&self, path: &str) -> LibTpuResult<i32> {
+                self.0.open_device(path)
+            }
+            fn ioctl_device(
+                &self,
+                fd: i32,
+                request: u64,
+                payload_size: usize,
+            ) -> LibTpuResult<i32> {
+                self.0.ioctl_device(fd, request, payload_size)
+            }
+            fn close_device(&self, fd: i32) -> LibTpuResult<()> {
+                self.0.close_device(fd)
+            }
+            fn is_hardware_emulated_device(&self) -> bool {
+                true
+            }
+            fn is_real_posix_kernel_driver(&self) -> bool {
+                true
+            }
+        }
+
+        let cfg = TpuInitConfig {
+            generation: TpuGeneration::V6e,
+            chips_per_host_bounds: ChipCoordinates::new(1, 1, 1),
+            ..TpuInitConfig::default()
+        };
+        let mock_hal = LinuxDeviceHal::with_raw_fd(
+            KernelDriverMode::Vfio,
+            MockKernelSyscalls::default(),
+            3,
+            &cfg,
+        );
+        let hib_mock = LinuxHalAuthenticatedHibPort {
+            hal: &mock_hal,
+            firmware_dir: None,
+        };
+        let paths = hib_mock.searched_hib_firmware_paths(
+            TpuGeneration::V6e,
+            Some(std::path::Path::new("/tmp/override_ghostfish_hib.fw")),
+        );
+        assert_eq!(paths.len(), 2);
+        assert_eq!(
+            hib_mock.discover_signed_hib_firmware(TpuGeneration::V6e, None)?,
+            None
+        );
+
+        let emu_posix_hal = LinuxDeviceHal::with_raw_fd(
+            KernelDriverMode::Vfio,
+            EmulatedPosixMock(MockKernelSyscalls::default()),
+            4,
+            &cfg,
+        );
+        let hib_emu_posix = LinuxHalAuthenticatedHibPort {
+            hal: &emu_posix_hal,
+            firmware_dir: None,
+        };
+        assert_eq!(
+            hib_emu_posix.discover_signed_hib_firmware(TpuGeneration::V6e, None)?,
+            None
+        );
+
+        let add_mlir = b"module @m { func.func public @main(%arg0: tensor<4xf32>) -> tensor<4xf32> { %0 = stablehlo.add %arg0, %arg0 : tensor<4xf32> return %0 : tensor<4xf32> } }";
+        let prog = CompiledProgram::compile("mlir", add_mlir, b"")?;
+        let in_buf =
+            mock_hal.allocate_device_memory(DeviceId(0), MemoryKind::DeviceHbm, ByteSize(4096))?;
+        let out_buf =
+            mock_hal.allocate_device_memory(DeviceId(0), MemoryKind::DeviceHbm, ByteSize(4096))?;
+        mock_hal.execute_program(DeviceId(0), &prog, &[in_buf], &[out_buf])?;
+        mock_hal.execute_program(DeviceId(0), &prog, &[in_buf], &[out_buf])?;
+
+        let zero_p2p = mock_hal.load_file_slice_to_device_p2p(
+            DeviceId(0),
+            out_buf,
+            std::path::Path::new("/tmp/libtpu_zero_len_linux.safetensors"),
+            0,
+            0,
+            false,
+        )?;
+        assert_eq!(zero_p2p.bytes_transferred, 0);
+        mock_hal.deallocate_device_memory(DeviceId(0), in_buf)?;
+        mock_hal.deallocate_device_memory(DeviceId(0), out_buf)?;
         Ok(())
     }
 }

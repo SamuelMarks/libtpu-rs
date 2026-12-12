@@ -60,13 +60,20 @@ static_assert(sizeof(PJRT_RawBuffer_CopyRaw_Args) == 56,
               "PJRT_RawBuffer_CopyRaw_Args must be 56 bytes");
 static_assert(offsetof(PJRT_RawBuffer_CopyRaw_Args, event) == 48,
               "PJRT_RawBuffer_CopyRaw_Args::event offset");
-static_assert(sizeof(LibTpuPmuTelemetrySnapshot) == 152,
-              "LibTpuPmuTelemetrySnapshot must be 152 bytes");
+static_assert(sizeof(LibTpuPmuTelemetrySnapshot) == 168,
+              "LibTpuPmuTelemetrySnapshot must be 168 bytes");
 static_assert(offsetof(LibTpuPmuTelemetrySnapshot, mxu_busy_cycles) == 8,
               "LibTpuPmuTelemetrySnapshot::mxu_busy_cycles offset");
 static_assert(offsetof(LibTpuPmuTelemetrySnapshot, h2d_hugepage_arena_hits) ==
                   144,
               "LibTpuPmuTelemetrySnapshot::h2d_hugepage_arena_hits offset");
+static_assert(offsetof(LibTpuPmuTelemetrySnapshot, pll_frequency_khz) == 152,
+              "LibTpuPmuTelemetrySnapshot::pll_frequency_khz offset");
+static_assert(offsetof(LibTpuPmuTelemetrySnapshot, ring_overflow_count) == 156,
+              "LibTpuPmuTelemetrySnapshot::ring_overflow_count offset");
+static_assert(offsetof(LibTpuPmuTelemetrySnapshot,
+                       calibrated_wall_duration_ns) == 160,
+              "LibTpuPmuTelemetrySnapshot::calibrated_wall_duration_ns offset");
 static_assert(sizeof(LibTpuVfioBar2PinningStats) == 48,
               "LibTpuVfioBar2PinningStats must be 48 bytes");
 static_assert(offsetof(LibTpuVfioBar2PinningStats, pinned_bytes_total) == 16,
@@ -686,6 +693,19 @@ Status Client::buffer_from_host(uint32_t device_id, DataType dtype,
                                 Buffer *buffer_out) noexcept {
   return buffer_from_host(device_id, dtype, dims.data(), dims.size(),
                           host_data.data(), host_data.size(), buffer_out);
+}
+
+Status Client::load_buffer_p2p(uint32_t device_id, DataType dtype,
+                               std::span<const int64_t> dims,
+                               const char *file_path,
+                               uint64_t file_offset_bytes, bool strict_p2p,
+                               Buffer *buffer_out) noexcept {
+  PJRT_Buffer *raw_buf = nullptr;
+  LibTpuCStatus st = libtpu_rs_load_tensor_from_file_p2p(
+      handle_, device_id, static_cast<int32_t>(dtype), dims.data(), dims.size(),
+      file_path, file_offset_bytes, strict_p2p, &raw_buf);
+  *buffer_out = Buffer(raw_buf);
+  return Status(st, "");
 }
 
 Status Client::compile(const char *format, const uint8_t *code, size_t code_len,

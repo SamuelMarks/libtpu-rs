@@ -76,22 +76,25 @@ pub use self::middle_end::{
 };
 
 pub use self::ast::{
-    AffineMapExpr, AstBlock, AstBlockArg, AstFunction, AstFunctionType, AstModule, AstOpKind,
-    AstOpResult, AstOperand, AstOperation, AstRegion, AstResultType, ComparisonDirection,
-    ComparisonType, ConvDimensionNumbersAttr, DenseElementsAttr, DialectKind, DimensionSize,
-    DotDimensionNumbersAttr, FftKind, GatherDimensionNumbersAttr, HloComputationAst,
+    AffineMapExpr, AlignedTensorSlab, AstBlock, AstBlockArg, AstFunction, AstFunctionType,
+    AstModule, AstOpKind, AstOpResult, AstOperand, AstOperation, AstRegion, AstResultType,
+    ComparisonDirection, ComparisonType, ConvDimensionNumbersAttr, DenseElementsAttr, DialectKind,
+    DimensionSize, DotDimensionNumbersAttr, FftKind, GatherDimensionNumbersAttr, HloComputationAst,
     HloInstructionAst, HloWindowSpec, MemRefLayoutAttr, MemRefType, MlirAttribute, MlirLocation,
-    MlirType, MosaicDialectAttr, PrecisionLevel, QuantizedElementType, RankedTensorType,
-    RngAlgorithmKind, ScatterDimensionNumbersAttr, SdyDimensionSharding, SdyMeshAttr,
-    SdyTensorShardingAttr, TensorEncodingAttr, TpuMemorySpace, TpuSemaphoreKind, TransposeMode,
-    VectorType, Visibility,
+    MlirType, MosaicDialectAttr, OPAQUE_WEIGHT_FOLD_SKIP_BYTES, PrecisionLevel,
+    QuantizedElementType, RankedTensorType, RngAlgorithmKind, ScatterDimensionNumbersAttr,
+    SdyDimensionSharding, SdyMeshAttr, SdyTensorShardingAttr, TensorEncodingAttr, TpuMemorySpace,
+    TpuSemaphoreKind, TransposeMode, VectorType, Visibility, ZERO_COPY_DENSE_SLAB_MIN_BYTES,
 };
 pub use self::autotuner::{
     AUTOTUNE_MICRO_SWEEP_MIN_DIM, AutotuneCache, AutotuneCacheEntry, AutotuneLevel,
     AutotuneProblemKey, AutotuneScheduleCandidate, AutotuneScore, MxuTileScheduleKind,
     TpuScheduleAutotuner, global_autotune_cache, global_autotune_level, set_global_autotune_level,
 };
-pub use self::chlo::{decompose_chlo_module, decompose_chlo_module_with_mode};
+pub use self::chlo::{
+    VPU_DENORMAL_FLUSH_MODE_ATTR_KEY, decompose_chlo_module, decompose_chlo_module_for_generation,
+    decompose_chlo_module_with_mode,
+};
 pub use self::hlo_bridge::{
     are_dimensions_compatible, are_tensor_shapes_compatible, hlo_module_proto_to_stablehlo,
     mlir_type_to_xla_shape_proto, stablehlo_to_hlo_module_proto,
@@ -99,7 +102,7 @@ pub use self::hlo_bridge::{
 };
 pub use self::hlo_parser::{
     HloTextParser, hlo_ast_to_proto, hlo_proto_to_ast, lower_ast_module_to_parsed_hlo,
-    parse_unified_ast_module, verify_ast_module_semantics,
+    parse_unified_ast_module, parse_unified_ast_module_with_slabs, verify_ast_module_semantics,
 };
 pub use self::isa::{
     DragonfishIsaCodec, GenerationIsaCodec, GhostfishIsaCodec, GoldenIsaParityReport,
@@ -157,10 +160,12 @@ pub use self::serialization::{
 };
 pub use self::sparsecore::{
     CooCsrSorter, CooSparseEntry, CsrSparseBatch, EmbeddingCombiner, EmbeddingGatherDedupEngine,
-    SparseCoreBackend, SparseCoreGradientOptimizer, SparseCoreHandshakeReport, SparseCoreOp,
-    SparseCoreOptimizerConfig, SparseCoreSubcoreKind, SparseCoreTensorCoreSyncPipeline,
-    SparseCoreV2Codec, SparseCoreV2Instruction, SparseCoreV3Codec, SparseCoreV3Instruction,
-    SpmemScratchpadTiler, compute_sparsecore_tag8,
+    OverlappedSparseCoreStepSpec, RecordedSparseCoreSiliconPort, SparseCoreBackend,
+    SparseCoreGradientOptimizer, SparseCoreHandshakeReport, SparseCoreOp,
+    SparseCoreOptimizerConfig, SparseCoreSiliconExecutionReport, SparseCoreSiliconQueueExecutor,
+    SparseCoreSiliconQueuePort, SparseCoreSpmemOverlapPort, SparseCoreSubcoreKind,
+    SparseCoreTensorCoreSyncPipeline, SparseCoreV2Codec, SparseCoreV2Instruction,
+    SparseCoreV3Codec, SparseCoreV3Instruction, SpmemScratchpadTiler, compute_sparsecore_tag8,
 };
 pub use self::vliw::{
     AsyncDmaSlot, ExtendedUnarySlot, JfcV2V3BundleWord, LloVliwScheduler, MatrixMxuSlot,
@@ -284,6 +289,8 @@ pub struct CompiledProgram {
     pub buffer_assignment_proto: crate::proto::BufferAssignmentProto,
     /// Validated `input_output_alias` / `jax.buffer_donor` zero-copy buffer donation mappings.
     pub buffer_donations: Vec<crate::types::BufferDonationPair>,
+    /// Optional ref-counted source payload slab (`>= 4 KiB`) avoiding multi-hundred-MiB `CompiledProgram::clone()` copies.
+    pub(crate) source_slab: Option<AlignedTensorSlab>,
     /// Precomputed 64-bit `IMEM` resident cache digest (`0` when unsealed/mutable).
     pub(crate) sealed_resident_hash64: u64,
 }
@@ -415,15 +422,15 @@ impl CompiledProgram {
                 donations,
             )
         } else {
-            let llvm_v6_text = mlir_bytecode::decode_llvm_mlir_v6_to_text(code);
-            let has_llvm_v6 = llvm_v6_text.is_some();
+            let llvm_v6_decoded = mlir_bytecode::decode_llvm_mlir_v6_with_slabs(code)?;
+            let has_llvm_v6 = llvm_v6_decoded.is_some();
             let decoded_bc = if has_llvm_v6 {
                 None
             } else {
                 MlirBytecodeHeader::decode(code).ok()
             };
-            let text = llvm_v6_text.unwrap_or_else(|| {
-                decoded_bc.as_ref().map_or_else(
+            let (text, borrowed_slabs) = llvm_v6_decoded.unwrap_or_else(|| {
+                let txt = decoded_bc.as_ref().map_or_else(
                     || String::from_utf8_lossy(stripped_code).into_owned(),
                     |bc_hdr| {
                         if bc_hdr.string_table.is_empty() {
@@ -432,7 +439,8 @@ impl CompiledProgram {
                             bc_hdr.to_synthesized_mlir_text()
                         }
                     },
-                )
+                );
+                (txt, std::collections::BTreeMap::new())
             });
             let has_syntax_err_tok = text.contains("SYNTAX_ERROR")
                 && HloLexer::tokenize(&text)
@@ -444,7 +452,11 @@ impl CompiledProgram {
                 });
             }
             let mosaic_meta = Self::parse_mosaic_metadata(&text);
-            let ast_opt = parse_unified_ast_module(&text).ok();
+            let ast_opt = match parse_unified_ast_module_with_slabs(&text, &borrowed_slabs) {
+                Ok(ast_m) => Some(ast_m),
+                Err(err @ LibTpuError::MlirDenseResourceBorrowError(_)) => return Err(err),
+                Err(_) => None,
+            };
             if let Some(ast_mod) = ast_opt.as_ref() {
                 if num_partitions == 1
                     && let Some(mesh) = ast_mod.sdy_meshes.values().next()
@@ -619,11 +631,16 @@ impl CompiledProgram {
         let parameter_shardings =
             vec![crate::proto::OpShardingProto::default(); parameter_shapes.len()];
         let output_shardings = vec![crate::proto::OpShardingProto::default(); output_shapes.len()];
+        let (source_bytes, source_slab) = if code.len() >= ZERO_COPY_DENSE_SLAB_MIN_BYTES {
+            (Vec::new(), Some(AlignedTensorSlab::from_slice(code)))
+        } else {
+            (code.to_vec(), None)
+        };
         let mut compiled = Self {
             name,
             program_format,
             format: fmt_lower,
-            source_bytes: code.to_vec(),
+            source_bytes,
             mosaic_metadata,
             num_replicas,
             num_partitions,
@@ -658,6 +675,7 @@ impl CompiledProgram {
             hlo_module_proto: retained_hlo_proto,
             buffer_assignment_proto: crate::proto::BufferAssignmentProto::default(),
             buffer_donations,
+            source_slab,
             sealed_resident_hash64: 0,
         };
         compiled.run_all_passes();
@@ -687,11 +705,45 @@ impl CompiledProgram {
         Ok(compiled)
     }
 
-    /// Computes the 64-bit `Blake3` resident `IMEM` digest over [`Self::serialize`] (`>= 1`).
+    /// Returns the raw program source bytes from `Self::source_slab` when present, or [`Self::source_bytes`].
+    #[inline]
+    #[must_use]
+    pub fn source_payload(&self) -> &[u8] {
+        self.source_slab
+            .as_deref()
+            .unwrap_or(self.source_bytes.as_slice())
+    }
+
+    /// Computes the 64-bit `Blake3` resident `IMEM` digest (`>= 1`) without allocating or copying
+    /// multi-hundred-MiB constant or source slabs.
     #[must_use]
     pub fn compute_unsealed_resident_hash64(&self) -> u64 {
-        let wire = self.serialize();
-        let digest = blake3::hash(&wire);
+        let mut hasher = blake3::Hasher::new();
+        hasher.update(self.format.as_bytes());
+        hasher.update(b":");
+        hasher.update(self.name.as_bytes());
+        hasher.update(b":");
+        hasher.update(self.fingerprint.as_bytes());
+        hasher.update(&[u8::from(self.opcode)]);
+        hasher.update(&self.compile_options_bytes);
+        if let Some(ref s_slab) = self.source_slab {
+            hasher.update(&s_slab.content_hash_blake3());
+        } else {
+            hasher.update(&self.source_bytes);
+        }
+        for b in &self.instruction_bundles {
+            hasher.update(&[u8::from(b.opcode)]);
+            hasher.update(&(b.output_slot as u64).to_le_bytes());
+            for &op_s in &b.operand_slots {
+                hasher.update(&(op_s as u64).to_le_bytes());
+            }
+            if let Some(ref c_slab) = b.attrs.constant_slab {
+                hasher.update(&c_slab.content_hash_blake3());
+            } else if !b.attrs.constant_bytes.is_empty() {
+                hasher.update(&b.attrs.constant_bytes);
+            }
+        }
+        let digest = hasher.finalize();
         let &[b0, b1, b2, b3, b4, b5, b6, b7, ..] = digest.as_bytes();
         u64::from_le_bytes([b0, b1, b2, b3, b4, b5, b6, b7]).max(1)
     }
@@ -7161,6 +7213,61 @@ ENTRY %main (x: f32[4]) -> f32[4] {
         let wrapped_bytes = prost::Message::encode_to_vec(&wrapped_hlo);
         let compiled_wrapped = CompiledProgram::compile("mlir", &wrapped_bytes, b"")?;
         assert_eq!(compiled_wrapped.name, "wrapped_mlir_hlo");
+        Ok(())
+    }
+
+    /// Verifies `MlirDenseResourceBorrowError` propagation during compilation and
+    /// `constant_slab` `Blake3` resident digest hashing in [`CompiledProgram::compute_unsealed_resident_hash64`].
+    #[test]
+    fn test_compile_dense_resource_borrow_error_and_constant_slab_resident_hash() -> LibTpuResult<()>
+    {
+        let truncated_res_mlir = concat!(
+            "module @bad_res {\n",
+            "  func.func @main() -> tensor<16xf32> {\n",
+            "    %0 = stablehlo.constant dense_resource<w> : tensor<16xf32>\n",
+            "    return %0 : tensor<16xf32>\n",
+            "  }\n",
+            "}\n",
+            "{-#\n",
+            "  dialect_resources: {\n",
+            "    builtin: {\n",
+            "      w: \"0x080000000000803F\"\n",
+            "    }\n",
+            "  }\n",
+            "#-}\n",
+        );
+        let err = CompiledProgram::compile("mlir", truncated_res_mlir.as_bytes(), b"");
+        assert!(matches!(
+            err,
+            Err(LibTpuError::MlirDenseResourceBorrowError(_))
+        ));
+
+        let mut hex_blob = String::from("0x08000000");
+        hex_blob.push_str(&"0000803F".repeat(1024));
+        let large_res_mlir = format!(
+            "module @large_slab_res {{\n\
+               func.func @main(%x: tensor<1024xf32>) -> tensor<1024xf32> {{\n\
+                 %w = stablehlo.constant dense_resource<w> : tensor<1024xf32>\n\
+                 %y = stablehlo.add %x, %w : tensor<1024xf32>\n\
+                 return %y : tensor<1024xf32>\n\
+               }}\n\
+             }}\n\
+             {{-#\n\
+               dialect_resources: {{\n\
+                 builtin: {{\n\
+                   w: \"{hex_blob}\"\n\
+                 }}\n\
+               }}\n\
+             #-}}\n"
+        );
+        let mut prog = CompiledProgram::compile("mlir", large_res_mlir.as_bytes(), b"")?;
+        assert!(
+            prog.instruction_bundles
+                .iter()
+                .any(|b| b.attrs.constant_slab.is_some())
+        );
+        prog.seal_resident_hash64();
+        assert!(prog.sealed_resident_hash64 >= 1);
         Ok(())
     }
 }

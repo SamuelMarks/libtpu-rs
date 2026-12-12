@@ -256,6 +256,7 @@ impl LloInstructionSelector {
     /// * `module_name` - Symbolic kernel or module name.
     /// * `bundles` - Ordered [`TpuInstructionBundle`] sequence.
     #[must_use]
+    #[allow(clippy::too_many_lines)]
     pub fn select_from_bundles(
         &self,
         module_name: &str,
@@ -318,6 +319,81 @@ impl LloInstructionSelector {
                 b.sync_flag_id,
                 &format!("hlo_pc_{}", b.pc_offset),
             );
+            if b.opcode == TpuOpCode::DotGeneralF32
+                && let Some(dual_bwd) = b.attrs.dual_gemm_backward
+            {
+                let weight_grad_mreg = ir.alloc_virtual_reg(LloRegClass::Mreg);
+                let weight_grad_out_vreg = LloRegOperand::Virtual {
+                    id: u32::try_from(dual_bwd.dw_output_slot).unwrap_or(0),
+                    class: LloRegClass::Vreg,
+                };
+                ir.next_vreg_id = ir.next_vreg_id.max(weight_grad_out_vreg.raw_index() + 1);
+                let up_grad_vreg = LloRegOperand::Virtual {
+                    id: u32::try_from(b.operand_slots.first().copied().unwrap_or(0)).unwrap_or(0),
+                    class: LloRegClass::Vreg,
+                };
+                let act_in_vreg = LloRegOperand::Virtual {
+                    id: u32::try_from(b.operand_slots.get(2).copied().unwrap_or(0)).unwrap_or(0),
+                    class: LloRegClass::Vreg,
+                };
+                let mat_id = next_id;
+                next_id = next_id.saturating_add(1);
+                ops.push(LloMicroOp {
+                    id: mat_id,
+                    llo_opcode: LloOpcodeProto::OpcodeVectorMatmul,
+                    tpu_opcode: TpuOpCode::DotGeneralF32,
+                    unit: LloFunctionalUnit::MatrixMxu1,
+                    element_type: elem_type,
+                    predicate: None,
+                    negate_predicate: false,
+                    defs: vec![weight_grad_mreg],
+                    uses: vec![act_in_vreg, up_grad_vreg],
+                    imm_value: 2,
+                    latency_cycles: LloFunctionalUnit::MatrixMxu1
+                        .default_latency_cycles(self.generation),
+                    memory_space: 1,
+                    hlo_source_name: format!("dual_bwd_dw_mxu1_pc_{}", b.pc_offset),
+                });
+                let res_id = next_id;
+                next_id = next_id.saturating_add(1);
+                ops.push(LloMicroOp {
+                    id: res_id,
+                    llo_opcode: LloOpcodeProto::OpcodeVectorMatres,
+                    tpu_opcode: TpuOpCode::DotGeneralF32,
+                    unit: LloFunctionalUnit::Vector1,
+                    element_type: out_et,
+                    predicate: None,
+                    negate_predicate: false,
+                    defs: vec![weight_grad_out_vreg],
+                    uses: vec![weight_grad_mreg],
+                    imm_value: 0,
+                    latency_cycles: LloFunctionalUnit::Vector1
+                        .default_latency_cycles(self.generation),
+                    memory_space: 1,
+                    hlo_source_name: format!("dual_bwd_dw_matres_pc_{}", b.pc_offset),
+                });
+                if dual_bwd.async_dw_all_reduce_overlap {
+                    let sf = ir.alloc_virtual_reg(LloRegClass::SyncFlag);
+                    let ar_id = next_id;
+                    next_id = next_id.saturating_add(1);
+                    ops.push(LloMicroOp {
+                        id: ar_id,
+                        llo_opcode: LloOpcodeProto::OpcodeDmaVmemToHbm,
+                        tpu_opcode: TpuOpCode::AllReduceSumF32,
+                        unit: LloFunctionalUnit::AsyncDma,
+                        element_type: out_et,
+                        predicate: None,
+                        negate_predicate: false,
+                        defs: vec![sf],
+                        uses: vec![weight_grad_out_vreg],
+                        imm_value: u64::from(b.sync_flag_id.max(1)),
+                        latency_cycles: LloFunctionalUnit::AsyncDma
+                            .default_latency_cycles(self.generation),
+                        memory_space: 0,
+                        hlo_source_name: format!("dual_bwd_async_dw_ar_pc_{}", b.pc_offset),
+                    });
+                }
+            }
             idx += 1;
         }
         ir.blocks.push(LloBasicBlock {
@@ -1354,6 +1430,49 @@ mod tests {
         };
         let dot_ir = selector.select_from_bundles("bf16_dot", &[bf16_dot]);
         assert_ne!(dot_ir.blocks.len(), 0);
+
+        let dual_bwd_sync = TpuInstructionBundle {
+            pc_offset: 4,
+            opcode: TpuOpCode::DotGeneralF32,
+            operand_slots: vec![0, 1, 2],
+            output_slot: 3,
+            sync_flag_id: 7,
+            attrs: InstructionAttrs {
+                input_shapes: vec![
+                    Shape::new(ElementType::F32, vec![4, 4], None, None)?,
+                    Shape::new(ElementType::F32, vec![4, 4], None, None)?,
+                    Shape::new(ElementType::F32, vec![4, 4], None, None)?,
+                ],
+                output_shape: Some(Shape::new(ElementType::F32, vec![4, 4], None, None)?),
+                dual_gemm_backward: Some(crate::compiler::opcode::DualGemmBackwardAttrs {
+                    kind: crate::types::DualGemmBackwardKind::InputAndWeightGradSharedDy,
+                    dw_output_slot: 8,
+                    async_dw_all_reduce_overlap: true,
+                }),
+                ..InstructionAttrs::default()
+            },
+        };
+        let dual_bwd_nosync = TpuInstructionBundle {
+            pc_offset: 8,
+            attrs: InstructionAttrs {
+                dual_gemm_backward: Some(crate::compiler::opcode::DualGemmBackwardAttrs {
+                    kind: crate::types::DualGemmBackwardKind::SwiGluGateUpDualGrad,
+                    dw_output_slot: 9,
+                    async_dw_all_reduce_overlap: false,
+                }),
+                ..dual_bwd_sync.attrs.clone()
+            },
+            ..dual_bwd_sync.clone()
+        };
+        let dual_ir =
+            selector.select_from_bundles("dual_bwd_dot", &[dual_bwd_sync, dual_bwd_nosync]);
+        let dual_ops = &dual_ir.blocks.first().map(|b| &b.ops);
+        assert!(dual_ops.is_some_and(|ops| {
+            ops.iter().any(|o| o.unit == LloFunctionalUnit::MatrixMxu1)
+                && ops
+                    .iter()
+                    .any(|o| o.tpu_opcode == TpuOpCode::AllReduceSumF32)
+        }));
         Ok(())
     }
 }

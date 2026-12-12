@@ -666,6 +666,180 @@ pub struct HardwarePmuTelemetryDetail {
     pub reason: String,
 }
 
+/// Boxed diagnostic payload for [`LibTpuError::AuthenticatedHibFirmwareError`] keeping
+/// `size_of::<LibTpuError>() <= 96` under `variant_size_differences = "deny"`.
+#[derive(Debug, Clone, PartialEq, Eq, Display)]
+#[display(
+    "Authenticated HIB firmware attach failed on device {device_id} ({generation}, slot={firmware_slot}, auth_csr={hib_auth_status_csr:#018x}, pxc={pxc_clock_mask:#018x}): {reason}"
+)]
+pub struct AuthenticatedHibFirmwareDetail {
+    /// Logical TPU device ordinal.
+    pub device_id: u32,
+    /// Short TPU generation identifier (`"v4"`, `"v5e"`, `"v5p"`, `"v6e"`, `"v7x"`).
+    pub generation: &'static str,
+    /// BAR0 HIB management-controller firmware slot ordinal (`0..8`).
+    pub firmware_slot: u8,
+    /// Expected or observed 32-byte `Blake3` digest of the signed HIB certificate header.
+    pub certificate_blake3: [u8; 32],
+    /// Observed BAR0 `HIB_AUTH_STATUS` CSR word.
+    pub hib_auth_status_csr: u64,
+    /// Observed BAR0 `PXC_CSRS` systolic clock-island mask.
+    pub pxc_clock_mask: u64,
+    /// Detailed signed HIB authentication or clock-ungating diagnostic.
+    pub reason: String,
+}
+
+/// Boxed diagnostic payload for [`LibTpuError::AmxTileConfigurationError`] keeping
+/// `size_of::<LibTpuError>() <= 96` under `variant_size_differences = "deny"`.
+#[derive(Debug, Clone, PartialEq, Eq, Display)]
+#[display(
+    "Intel AMX tile configuration error (xfeature={xfeature_mask:#010x}, palette={palette_id}, tmm{tile_reg}={rows}x{bytes_per_row}B, errno={os_errno:?}): {reason}"
+)]
+pub struct AmxTileConfigurationDetail {
+    /// Requested `XFEATURE` bitmask (`XTILECFG | XTILEDATA`).
+    pub xfeature_mask: u64,
+    /// `LDTILECFG` palette identifier (`1` for standard AMX palette).
+    pub palette_id: u8,
+    /// Offending `tmm0..tmm7` tile register index.
+    pub tile_reg: u8,
+    /// Configured tile row count (`1..=16`).
+    pub rows: u8,
+    /// Configured byte stride per tile row (`1..=64`).
+    pub bytes_per_row: u16,
+    /// Optional OS `errno` returned by `arch_prctl(ARCH_REQ_XCOMP_PERM, XFEATURE_XTILEDATA)`.
+    pub os_errno: Option<i32>,
+    /// Detailed AMX permission or palette validation diagnostic.
+    pub reason: String,
+}
+
+/// Boxed diagnostic payload for [`LibTpuError::P2pDmaBufTransferError`] keeping
+/// `size_of::<LibTpuError>() <= 96` under `variant_size_differences = "deny"`.
+#[derive(Debug, Clone, PartialEq, Eq, Display)]
+#[display(
+    "P2P dma-buf transfer error on device {device_id} (fd={dmabuf_fd}, bar2_off={bar2_offset:#018x}, bytes={transfer_bytes}, p2p={p2p_distance_class}, errno={os_errno:?}): {reason}"
+)]
+pub struct P2pDmaBufTransferDetail {
+    /// Target logical TPU device ordinal.
+    pub device_id: u32,
+    /// Exported or imported Linux `dma-buf` file descriptor (`-1` when unallocated).
+    pub dmabuf_fd: i32,
+    /// Target pinned BAR2 byte offset within the HBM aperture.
+    pub bar2_offset: u64,
+    /// Requested peer-to-peer transfer size in bytes.
+    pub transfer_bytes: usize,
+    /// Classified `PCIe` root-port / ACS peer-to-peer topology distance class.
+    pub p2p_distance_class: &'static str,
+    /// Optional OS `errno` from `VFIO_DEVICE_FEATURE_DMA_BUF`, `GASKET_IOCTL_MAP_DMABUF`, or `io_uring`.
+    pub os_errno: Option<i32>,
+    /// Detailed peer-to-peer DMA failure diagnostic.
+    pub reason: String,
+}
+
+/// Boxed diagnostic payload for [`LibTpuError::MlirDenseResourceBorrowError`] keeping
+/// `size_of::<LibTpuError>() <= 96` under `variant_size_differences = "deny"`.
+#[derive(Debug, Clone, PartialEq, Eq, Display)]
+#[display(
+    "MLIR dense resource borrow error for '{resource_key}' (expected={expected_bytes}B, actual={actual_bytes}B, align={alignment_bytes}B): {reason}"
+)]
+pub struct MlirDenseResourceBorrowDetail {
+    /// MLIR `asm_resource_blob` or `DenseElementsAttr` identifier key.
+    pub resource_key: String,
+    /// Expected tensor payload byte length derived from the static tensor shape.
+    pub expected_bytes: usize,
+    /// Actual byte slice length present in the MLIR bytecode resource section.
+    pub actual_bytes: usize,
+    /// Requested slab alignment in bytes.
+    pub alignment_bytes: usize,
+    /// Detailed zero-copy MLIR constant borrowing diagnostic.
+    pub reason: String,
+}
+
+/// Boxed diagnostic payload for [`LibTpuError::SparseCoreSpmemOverlapError`] keeping
+/// `size_of::<LibTpuError>() <= 96` under `variant_size_differences = "deny"`.
+#[derive(Debug, Clone, PartialEq, Eq, Display)]
+#[display(
+    "SparseCore SPMEM overlap error on device {device_id} (subcores={subcore_mask:#04x}, spmem={spmem_offset:#010x}, tc_sflag={tc_sync_flag}, sc_sflag={sc_sync_flag}, rows={table_rows}): {reason}"
+)]
+pub struct SparseCoreSpmemOverlapDetail {
+    /// Logical TPU device ordinal.
+    pub device_id: u32,
+    /// Active `SC0..SC3` subcore bitmask.
+    pub subcore_mask: u8,
+    /// Target `SPMEM` scratchpad byte offset.
+    pub spmem_offset: u64,
+    /// Producer `TensorCore` hardware `SyncFlag` index.
+    pub tc_sync_flag: u32,
+    /// Consumer `SparseCore` completion `SyncFlag` index.
+    pub sc_sync_flag: u32,
+    /// Total vocabulary row count of the target embedding table.
+    pub table_rows: usize,
+    /// Detailed `TC <-> SC` `SPMEM` overlap diagnostic.
+    pub reason: String,
+}
+
+/// Boxed diagnostic payload for [`LibTpuError::OpticalOcsTopologyReconfigError`] keeping
+/// `size_of::<LibTpuError>() <= 96` under `variant_size_differences = "deny"`.
+#[derive(Debug, Clone, PartialEq, Eq, Display)]
+#[display(
+    "Optical OCS topology reconfiguration error on slice {slice_id} ({num_hosts} hosts, ocs={ocs_switch_id}, link={broken_link_coords:?}, pcs={serdes_pcs_flags:#06x}): {reason}"
+)]
+pub struct OpticalOcsTopologyReconfigDetail {
+    /// Multi-host pod slice identifier.
+    pub slice_id: u32,
+    /// Number of participating hosts in the pod slice.
+    pub num_hosts: u32,
+    /// Optical Circuit Switch (`OCS`) unit identifier.
+    pub ocs_switch_id: u16,
+    /// 3D torus `(x, y, z)` coordinates of the degraded wrap link.
+    pub broken_link_coords: [u16; 3],
+    /// Observed BAR0 `SerDes` PCS lock status flags.
+    pub serdes_pcs_flags: u32,
+    /// Detailed OCS wrap-link rerouting or pod collective diagnostic.
+    pub reason: String,
+}
+
+/// Boxed diagnostic payload for [`LibTpuError::VpuSubnormalCharacterizationError`] keeping
+/// `size_of::<LibTpuError>() <= 96` under `variant_size_differences = "deny"`.
+#[derive(Debug, Clone, PartialEq, Eq, Display)]
+#[display(
+    "VPU subnormal characterization drift on {generation} op '{opcode_name}' (bits={input_bits:#010x}, observed={observed_ulp_delta} ULP > max={max_allowed_ulp} ULP): {reason}"
+)]
+pub struct VpuSubnormalCharacterizationDetail {
+    /// Target TPU generation short name (`"v2"`..`"v7x"`).
+    pub generation: &'static str,
+    /// Custom Pallas / VPU intrinsic mnemonic.
+    pub opcode_name: &'static str,
+    /// Raw IEEE-754 32-bit input pattern triggering subnormal/denormal drift.
+    pub input_bits: u32,
+    /// Observed ULP error relative to hardware silicon characterization.
+    pub observed_ulp_delta: u32,
+    /// Maximum permitted ULP error bound (`0` or `1`).
+    pub max_allowed_ulp: u32,
+    /// Detailed FTZ/DAZ or ROM segment boundary diagnostic.
+    pub reason: String,
+}
+
+/// Boxed diagnostic payload for [`LibTpuError::PmuSiliconRingCalibrationError`] keeping
+/// `size_of::<LibTpuError>() <= 96` under `variant_size_differences = "deny"`.
+#[derive(Debug, Clone, PartialEq, Eq, Display)]
+#[display(
+    "PMU silicon ring calibration error on device {device_id} domain '{pmu_domain}' (CSR {ring_csr_offset:#010x}, pll={pll_frequency_khz}kHz, watermark={watermark_slots}): {reason}"
+)]
+pub struct PmuSiliconRingCalibrationDetail {
+    /// Logical TPU device ordinal.
+    pub device_id: u32,
+    /// Hardware `PMU` counter domain name.
+    pub pmu_domain: &'static str,
+    /// BAR0 PMU ring CSR byte offset.
+    pub ring_csr_offset: u64,
+    /// Sampled PLL frequency in kilohertz (`0` when invalid/unlocked).
+    pub pll_frequency_khz: u32,
+    /// Observed PMU ring watermark slot occupancy.
+    pub watermark_slots: u32,
+    /// Detailed PLL divider or ring watermark calibration diagnostic.
+    pub reason: String,
+}
+
 /// Structured diagnostic payload attached to a [`LibTpuError`] for `PJRT_Error_ForEachPayload`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ErrorPayload {
@@ -2183,6 +2357,40 @@ pub enum LibTpuError {
     /// BAR0 hardware performance-monitoring unit (`PMU`) sampling or `XSpace` counter streaming failure (`HardwarePmuTelemetryError`).
     #[display("{_0}")]
     HardwarePmuTelemetryError(#[error(not(source))] Box<HardwarePmuTelemetryDetail>),
+
+    /// Signed bare-metal BAR0/HIB management-controller microcode authentication or `PXC_CSRS` clock-ungating failure (`AuthenticatedHibFirmwareError`).
+    #[display("{_0}")]
+    AuthenticatedHibFirmwareError(#[error(not(source))] Box<AuthenticatedHibFirmwareDetail>),
+
+    /// Linux `XFEATURE_XTILEDATA` permission or `LDTILECFG` Intel `AMX` matrix tile configuration failure (`AmxTileConfigurationError`).
+    #[display("{_0}")]
+    AmxTileConfigurationError(#[error(not(source))] Box<AmxTileConfigurationDetail>),
+
+    /// Zero-copy `VFIO_DEVICE_FEATURE_DMA_BUF` / `GASKET_IOCTL_MAP_DMABUF` / `io_uring` NVMe-or-NIC-to-BAR2 peer-to-peer DMA failure (`P2pDmaBufTransferError`).
+    #[display("{_0}")]
+    P2pDmaBufTransferError(#[error(not(source))] Box<P2pDmaBufTransferDetail>),
+
+    /// Malformed or truncated MLIR bytecode `dense_resource<...>` / zero-copy constant slab borrow (`MlirDenseResourceBorrowError`).
+    #[display("{_0}")]
+    MlirDenseResourceBorrowError(#[error(not(source))] Box<MlirDenseResourceBorrowDetail>),
+
+    /// Asynchronous `TC0`/`TC1` <-> `SC0..SC3` `SPMEM` scratchpad DMA overlap bounds or `SyncFlag` violation (`SparseCoreSpmemOverlapError`).
+    #[display("{_0}")]
+    SparseCoreSpmemOverlapError(#[error(not(source))] Box<SparseCoreSpmemOverlapDetail>),
+
+    /// Multi-host Optical Circuit Switch (`OCS`) 3D twisted-torus topology reconfiguration or `SerDes` RDMA pod error (`OpticalOcsTopologyReconfigError`).
+    #[display("{_0}")]
+    OpticalOcsTopologyReconfigError(#[error(not(source))] Box<OpticalOcsTopologyReconfigDetail>),
+
+    /// Custom Pallas Mosaic VPU subnormal / denormal-flush (`FTZ`/`DAZ`) ULP characterization mismatch (`VpuSubnormalCharacterizationError`).
+    #[display("{_0}")]
+    VpuSubnormalCharacterizationError(
+        #[error(not(source))] Box<VpuSubnormalCharacterizationDetail>,
+    ),
+
+    /// Bare-metal BAR0 `PMU` ring watermark overflow or PLL clock-ratio calibration error (`PmuSiliconRingCalibrationError`).
+    #[display("{_0}")]
+    PmuSiliconRingCalibrationError(#[error(not(source))] Box<PmuSiliconRingCalibrationDetail>),
 }
 
 /// Compile-time size guard ensuring `LibTpuError` remains compact (`<= 96` bytes) under
@@ -2325,7 +2533,9 @@ impl LibTpuError {
             | Self::FlashAttentionTilingError(_)
             | Self::NumaWorkerTopologyError(_)
             | Self::MegatronTpFusionError(_)
-            | Self::AutodiffBackwardFusionError(_) => PjrtErrorCode::InvalidArgument,
+            | Self::AutodiffBackwardFusionError(_)
+            | Self::AmxTileConfigurationError(_)
+            | Self::MlirDenseResourceBorrowError(_) => PjrtErrorCode::InvalidArgument,
             Self::UnsupportedApiVersion { .. }
             | Self::UnimplementedOperation { .. }
             | Self::AbiVersionMismatch(_) => PjrtErrorCode::Unimplemented,
@@ -2360,12 +2570,14 @@ impl LibTpuError {
             | Self::DmaMappingFailed { .. }
             | Self::HugepageH2dStagingError(_)
             | Self::SparseCoreCooDmaQueueError(_)
-            | Self::VfioBar2P2pPinningError(_) => PjrtErrorCode::ResourceExhausted,
+            | Self::VfioBar2P2pPinningError(_)
+            | Self::SparseCoreSpmemOverlapError(_) => PjrtErrorCode::ResourceExhausted,
             Self::NumericOverflow { .. }
             | Self::IntegerOverflow { .. }
             | Self::StreamOverflow { .. }
             | Self::MmioOutOfBounds { .. }
-            | Self::EmbeddingScatterBoundsError(_) => PjrtErrorCode::OutOfRange,
+            | Self::EmbeddingScatterBoundsError(_)
+            | Self::VpuSubnormalCharacterizationError(_) => PjrtErrorCode::OutOfRange,
             Self::MegascaleBarrierTimeout { .. }
             | Self::SyncFlagTimeout { .. }
             | Self::HardwareRingTimeout { .. }
@@ -2420,7 +2632,11 @@ impl LibTpuError {
             | Self::IciOpticalLinkError { .. }
             | Self::IciHardwareRingCollectiveError(_)
             | Self::OpticalRdmaPodCollectiveError(_)
+            | Self::OpticalOcsTopologyReconfigError(_)
             | Self::HardwarePmuTelemetryError(_)
+            | Self::PmuSiliconRingCalibrationError(_)
+            | Self::AuthenticatedHibFirmwareError(_)
+            | Self::P2pDmaBufTransferError(_)
             | Self::ExternalPjrtProxyLoadFailed(_)
             | Self::IoError { .. }
             | Self::IoFailed(_) => PjrtErrorCode::Unavailable,
@@ -2493,7 +2709,8 @@ impl LibTpuError {
             | Self::MegascaleDigestDecodeError { .. }
             | Self::IciRoutingError { .. }
             | Self::IciHardwareRingCollectiveError(_)
-            | Self::OpticalRdmaPodCollectiveError(_) => 2,
+            | Self::OpticalRdmaPodCollectiveError(_)
+            | Self::OpticalOcsTopologyReconfigError(_) => 2,
             Self::HardwareFault { .. }
             | Self::EccUncorrectableFault { .. }
             | Self::HardwareIoError { .. }
@@ -2503,18 +2720,24 @@ impl LibTpuError {
             | Self::FirmwareTraceReplayMismatch(_)
             | Self::PostFlrMicrocodeHandshakeFailed(_)
             | Self::MicrocodeFirmwareDiscoveryError(_)
+            | Self::AuthenticatedHibFirmwareError(_)
             | Self::HugepageH2dStagingError(_)
             | Self::VfioBar2P2pPinningError(_)
+            | Self::P2pDmaBufTransferError(_)
             | Self::DmaRingSubmissionError { .. }
             | Self::IciOpticalLinkError { .. }
             | Self::SparseCoreDispatchFailed { .. }
             | Self::SparseCoreCooDmaQueueError(_)
-            | Self::HardwarePmuTelemetryError(_) => 3,
+            | Self::SparseCoreSpmemOverlapError(_)
+            | Self::HardwarePmuTelemetryError(_)
+            | Self::PmuSiliconRingCalibrationError(_) => 3,
             _ => 0,
         }
     }
 
     /// Converts this [`LibTpuError`] into a wire-compatible [`crate::proto::MegaScaleRuntimeErrorProto`].
+    #[cold]
+    #[inline(never)]
     #[must_use]
     pub fn to_megascale_runtime_error_proto(&self) -> crate::proto::MegaScaleRuntimeErrorProto {
         let (slice_id, task_id, error_type, hang_type, msg) = match self {
@@ -2587,6 +2810,8 @@ impl LibTpuError {
 
     /// Converts this [`LibTpuError`] into a lossless `tensorflow.StatusProto` carrying its
     /// status code, diagnostic message, and wire-encoded `PJRT_Error_ForEachPayload` dictionary.
+    #[cold]
+    #[inline(never)]
     #[must_use]
     pub fn to_status_proto(&self) -> crate::proto::StatusProto {
         use crate::proto::ProtoSchemaMessage as _;
@@ -2669,6 +2894,8 @@ impl LibTpuError {
     }
 
     /// Returns structured diagnostic [`ErrorPayload`] entries for `PJRT_Error_ForEachPayload`.
+    #[cold]
+    #[inline(never)]
     #[must_use]
     #[allow(clippy::too_many_lines)]
     pub fn payloads(&self) -> Vec<ErrorPayload> {
@@ -3174,6 +3401,128 @@ impl LibTpuError {
                     .into_bytes(),
                 ));
             }
+            Self::AuthenticatedHibFirmwareError(detail) => {
+                out.push(ErrorPayload::new(
+                    String::from("type.googleapis.com/xla.TpuHardwareSequencerPayload"),
+                    format!(
+                        "device={},gen={},slot={},auth={:#x},pxc={:#x},reason={}",
+                        detail.device_id,
+                        detail.generation,
+                        detail.firmware_slot,
+                        detail.hib_auth_status_csr,
+                        detail.pxc_clock_mask,
+                        detail.reason
+                    )
+                    .into_bytes(),
+                ));
+            }
+            Self::AmxTileConfigurationError(detail) => {
+                out.push(ErrorPayload::new(
+                    String::from("type.googleapis.com/xla.TpuSimdKernelPayload"),
+                    format!(
+                        "xfeature={:#x},palette={},tmm{}={}x{}B,errno={:?},reason={}",
+                        detail.xfeature_mask,
+                        detail.palette_id,
+                        detail.tile_reg,
+                        detail.rows,
+                        detail.bytes_per_row,
+                        detail.os_errno,
+                        detail.reason
+                    )
+                    .into_bytes(),
+                ));
+            }
+            Self::P2pDmaBufTransferError(detail) => {
+                out.push(ErrorPayload::new(
+                    String::from("type.googleapis.com/xla.TpuDmaErrorPayload"),
+                    format!(
+                        "device={},fd={},bar2={:#x},bytes={},p2p={},errno={:?},reason={}",
+                        detail.device_id,
+                        detail.dmabuf_fd,
+                        detail.bar2_offset,
+                        detail.transfer_bytes,
+                        detail.p2p_distance_class,
+                        detail.os_errno,
+                        detail.reason
+                    )
+                    .into_bytes(),
+                ));
+            }
+            Self::MlirDenseResourceBorrowError(detail) => {
+                out.push(ErrorPayload::new(
+                    String::from("type.googleapis.com/tensorflow.tpu.CompilationResultProto"),
+                    format!(
+                        "resource={},expected={},actual={},align={},reason={}",
+                        detail.resource_key,
+                        detail.expected_bytes,
+                        detail.actual_bytes,
+                        detail.alignment_bytes,
+                        detail.reason
+                    )
+                    .into_bytes(),
+                ));
+            }
+            Self::SparseCoreSpmemOverlapError(detail) => {
+                out.push(ErrorPayload::new(
+                    String::from("type.googleapis.com/xla.TpuSparseCoreScatterPayload"),
+                    format!(
+                        "device={},subcores={:#x},spmem={:#x},tc_sflag={},sc_sflag={},rows={},reason={}",
+                        detail.device_id,
+                        detail.subcore_mask,
+                        detail.spmem_offset,
+                        detail.tc_sync_flag,
+                        detail.sc_sync_flag,
+                        detail.table_rows,
+                        detail.reason
+                    )
+                    .into_bytes(),
+                ));
+            }
+            Self::OpticalOcsTopologyReconfigError(detail) => {
+                out.push(ErrorPayload::new(
+                    String::from("type.googleapis.com/xla.TpuIciLinkPayload"),
+                    format!(
+                        "slice={},hosts={},ocs={},coords={:?},pcs={:#x},reason={}",
+                        detail.slice_id,
+                        detail.num_hosts,
+                        detail.ocs_switch_id,
+                        detail.broken_link_coords,
+                        detail.serdes_pcs_flags,
+                        detail.reason
+                    )
+                    .into_bytes(),
+                ));
+            }
+            Self::VpuSubnormalCharacterizationError(detail) => {
+                out.push(ErrorPayload::new(
+                    String::from("type.googleapis.com/xla.TpuVpuPrecisionPayload"),
+                    format!(
+                        "gen={},op={},bits={:#x},ulp={},max_ulp={},reason={}",
+                        detail.generation,
+                        detail.opcode_name,
+                        detail.input_bits,
+                        detail.observed_ulp_delta,
+                        detail.max_allowed_ulp,
+                        detail.reason
+                    )
+                    .into_bytes(),
+                ));
+            }
+            Self::PmuSiliconRingCalibrationError(detail) => {
+                out.push(ErrorPayload::new(
+                    String::from("type.googleapis.com/xla.TpuHardwarePmuPayload"),
+                    format!(
+                        "device={},domain={},csr={:#x},pll_khz={},watermark={},reason={}",
+                        detail.device_id,
+                        detail.pmu_domain,
+                        detail.ring_csr_offset,
+                        detail.pll_frequency_khz,
+                        detail.watermark_slots,
+                        detail.reason
+                    )
+                    .into_bytes(),
+                ));
+            }
             _ => {}
         }
         out
@@ -3351,6 +3700,8 @@ impl LibTpuError {
     /// * `library_path` - Path configured in `PJRT_TPU_LIBRARY_PATH`.
     /// * `symbol_name` - Dynamic C symbol name being resolved.
     /// * `reason` - Human-readable `dlopen` / `dlsym` or loop-guard failure reason.
+    #[cold]
+    #[inline(never)]
     #[must_use]
     pub fn external_pjrt_proxy_load_failed(
         library_path: String,
@@ -3372,6 +3723,8 @@ impl LibTpuError {
     /// * `expected_version` - Expected version string.
     /// * `observed_version` - Observed version string.
     /// * `reason` - Compatibility diagnostic explanation.
+    #[cold]
+    #[inline(never)]
     #[must_use]
     pub fn abi_version_mismatch(
         component: &'static str,
@@ -3398,6 +3751,8 @@ impl LibTpuError {
     /// * `expected_mask` - Expected status bitmask.
     /// * `observed_value` - Observed 64-bit register value.
     /// * `reason` - Diagnostic divergence explanation.
+    #[cold]
+    #[inline(never)]
     #[must_use]
     #[allow(clippy::too_many_arguments)]
     pub fn firmware_trace_replay_mismatch(
@@ -3429,6 +3784,8 @@ impl LibTpuError {
     /// * `pcs_status_csr` - Observed BAR0 PCS/PMA status CSR word.
     /// * `fec_uncorrectable_count` - Uncorrectable FEC symbol error counter.
     /// * `timeout_ms` - Training deadline in milliseconds.
+    #[cold]
+    #[inline(never)]
     #[must_use]
     pub fn optical_serdes_training_timeout(
         chip_id: u32,
@@ -3454,6 +3811,8 @@ impl LibTpuError {
     /// * `input_parameter_index` - Zero-based donated input parameter index.
     /// * `output_index` - Zero-based aliased output slot index.
     /// * `reason` - Conflict diagnostic message.
+    #[cold]
+    #[inline(never)]
     #[must_use]
     pub fn buffer_donation_alias_conflict(
         executable_name: String,
@@ -3478,6 +3837,8 @@ impl LibTpuError {
     /// * `num_kv_heads` - Key/value head count.
     /// * `head_dim` - Per-head feature dimension.
     /// * `reason` - Tiling or VMEM scratchpad failure explanation.
+    #[cold]
+    #[inline(never)]
     #[must_use]
     pub fn flash_attention_tiling_error(
         computation_name: String,
@@ -3503,6 +3864,8 @@ impl LibTpuError {
     /// * `requested_workers` - Requested worker thread count.
     /// * `cpulist_raw` - Raw CPU affinity list string.
     /// * `reason` - Topology diagnostic message.
+    #[cold]
+    #[inline(never)]
     #[must_use]
     pub fn numa_worker_topology_error(
         numa_node: i32,
@@ -3526,6 +3889,8 @@ impl LibTpuError {
     /// * `feature_width` - Embedding vector width per row.
     /// * `offending_index` - Out-of-bounds row index encountered.
     /// * `reason` - Bounds failure explanation.
+    #[cold]
+    #[inline(never)]
     #[must_use]
     pub fn embedding_scatter_bounds_error(
         table_rows: usize,
@@ -3552,6 +3917,8 @@ impl LibTpuError {
     /// * `pxc_clock_gate_csr` - Observed BAR0/BAR2 `PXC_CSRS` clock-gate CSR word.
     /// * `expected_digest_hex` - Expected lowercase hexadecimal `Blake3` microcode digest.
     /// * `reason` - Detailed post-FLR handshake failure explanation.
+    #[cold]
+    #[inline(never)]
     #[must_use]
     #[allow(clippy::too_many_arguments)]
     pub fn post_flr_microcode_handshake_failed(
@@ -3584,6 +3951,8 @@ impl LibTpuError {
     /// * `alignment_bytes` - Required hugepage / DMA byte alignment.
     /// * `os_errno` - Optional OS `errno` value from `mmap` / `madvise` / `ioctl`.
     /// * `reason` - Detailed hugepage staging failure diagnostic.
+    #[cold]
+    #[inline(never)]
     #[must_use]
     pub fn hugepage_h2d_staging_error(
         device_id: u32,
@@ -3614,6 +3983,8 @@ impl LibTpuError {
     /// * `sync_flag_index` - Hardware `SyncFlag` register index awaited.
     /// * `dma_status_csr` - Observed BAR0/BAR2 `AsyncDmaSlot` ring status CSR value.
     /// * `reason` - Detailed hardware collective ring failure diagnostic.
+    #[cold]
+    #[inline(never)]
     #[must_use]
     #[allow(clippy::too_many_arguments)]
     pub fn ici_hardware_ring_collective_error(
@@ -3647,6 +4018,8 @@ impl LibTpuError {
     /// * `spmem_required_bytes` - Scratchpad `SPMEM` bytes required by the unsplit tile.
     /// * `spmem_capacity_bytes` - Available `SPMEM` byte capacity on the subcore.
     /// * `reason` - Detailed COO/CSR sort-and-dedup DMA failure explanation.
+    #[cold]
+    #[inline(never)]
     #[must_use]
     #[allow(clippy::too_many_arguments)]
     pub fn sparse_core_coo_dma_queue_error(
@@ -3678,6 +4051,8 @@ impl LibTpuError {
     /// * `hidden_size` - Model hidden dimension (`D`).
     /// * `intermediate_size` - `SwiGLU` / FFN intermediate projection dimension (`D_ff`).
     /// * `reason` - Detailed Megatron block fusion validation diagnostic.
+    #[cold]
+    #[inline(never)]
     #[must_use]
     pub fn megatron_tp_fusion_error(
         computation_name: String,
@@ -3703,6 +4078,8 @@ impl LibTpuError {
     /// * `unexpected_symbol_count` - Count of unsanctioned leaked global symbols detected.
     /// * `missing_required_symbol` - First missing required ABI-gated Google or C11 SDK symbol.
     /// * `reason` - Detailed dynamic linker export audit diagnostic.
+    #[cold]
+    #[inline(never)]
     #[must_use]
     pub fn symbol_export_manifest_error(
         artifact_path: String,
@@ -3729,6 +4106,8 @@ impl LibTpuError {
     /// * `length_bytes` - Byte length of the hugepage BAR2 aperture window.
     /// * `os_errno` - Optional OS error code (`errno`).
     /// * `reason` - Detailed BAR2 hugepage pinning failure diagnostic.
+    #[cold]
+    #[inline(never)]
     #[must_use]
     #[allow(clippy::too_many_arguments)]
     pub fn vfio_bar2_p2p_pinning_error(
@@ -3760,6 +4139,8 @@ impl LibTpuError {
     /// * `searched_paths` - Host firmware search paths or mailbox slots inspected.
     /// * `hib_status_csr` - Observed BAR0 HIB firmware status CSR value.
     /// * `reason` - Detailed firmware discovery or authentication diagnostic.
+    #[cold]
+    #[inline(never)]
     #[must_use]
     pub fn microcode_firmware_discovery_error(
         device_id: u32,
@@ -3786,6 +4167,8 @@ impl LibTpuError {
     /// * `hidden_dim` - Model hidden or head dimension (`D`).
     /// * `sequence_len` - Attention or sequence token length (`S`).
     /// * `reason` - Detailed backward graph validation diagnostic.
+    #[cold]
+    #[inline(never)]
     #[must_use]
     pub fn autodiff_backward_fusion_error(
         pass_name: &'static str,
@@ -3814,6 +4197,8 @@ impl LibTpuError {
     /// * `sync_handshake_csr` - Observed `BAR0_CSR_SPARSECORE_SYNC_HANDSHAKE` register word.
     /// * `timeout_us` - Queue completion deadline in microseconds.
     /// * `reason` - Detailed `SparseCore` silicon queue timeout diagnostic.
+    #[cold]
+    #[inline(never)]
     #[must_use]
     #[allow(clippy::too_many_arguments)]
     pub fn sparse_core_silicon_queue_timeout(
@@ -3847,6 +4232,8 @@ impl LibTpuError {
     /// * `vc_channel` - Active torus virtual channel (`0` or `1`).
     /// * `fallback_engaged` - Whether automatic multi-rail DCN fallback was engaged.
     /// * `reason` - Detailed optical RDMA pod collective diagnostic.
+    #[cold]
+    #[inline(never)]
     #[must_use]
     #[allow(clippy::too_many_arguments)]
     pub fn optical_rdma_pod_collective_error(
@@ -3877,6 +4264,8 @@ impl LibTpuError {
     /// * `pmu_domain` - Hardware `PMU` counter domain name.
     /// * `csr_offset` - BAR0 CSR byte offset queried during `PMU` sampling.
     /// * `reason` - Detailed `PMU` sampling or `XSpace` serialization diagnostic.
+    #[cold]
+    #[inline(never)]
     #[must_use]
     pub fn hardware_pmu_telemetry_error(
         device_id: u32,
@@ -3888,6 +4277,267 @@ impl LibTpuError {
             device_id,
             pmu_domain,
             csr_offset,
+            reason,
+        }))
+    }
+
+    /// Constructs a [`LibTpuError::AuthenticatedHibFirmwareError`] with an outlined boxed payload.
+    ///
+    /// # Arguments
+    ///
+    /// * `device_id` - Logical TPU device ordinal.
+    /// * `generation` - Short TPU generation identifier (`"v4"`, `"v5e"`, `"v5p"`, `"v6e"`, `"v7x"`).
+    /// * `firmware_slot` - BAR0 HIB management-controller firmware slot ordinal (`0..8`).
+    /// * `certificate_blake3` - Expected or observed 32-byte `Blake3` certificate digest.
+    /// * `hib_auth_status_csr` - Observed BAR0 `HIB_AUTH_STATUS` CSR word.
+    /// * `pxc_clock_mask` - Observed BAR0 `PXC_CSRS` systolic clock-island mask.
+    /// * `reason` - Detailed signed HIB authentication or clock-ungating diagnostic.
+    #[cold]
+    #[inline(never)]
+    #[must_use]
+    #[allow(clippy::too_many_arguments)]
+    pub fn authenticated_hib_firmware_error(
+        device_id: u32,
+        generation: &'static str,
+        firmware_slot: u8,
+        certificate_blake3: [u8; 32],
+        hib_auth_status_csr: u64,
+        pxc_clock_mask: u64,
+        reason: String,
+    ) -> Self {
+        Self::from(Box::new(AuthenticatedHibFirmwareDetail {
+            device_id,
+            generation,
+            firmware_slot,
+            certificate_blake3,
+            hib_auth_status_csr,
+            pxc_clock_mask,
+            reason,
+        }))
+    }
+
+    /// Constructs a [`LibTpuError::AmxTileConfigurationError`] with an outlined boxed payload.
+    ///
+    /// # Arguments
+    ///
+    /// * `xfeature_mask` - Requested `XFEATURE` bitmask (`XTILECFG | XTILEDATA`).
+    /// * `palette_id` - `LDTILECFG` palette identifier.
+    /// * `tile_reg` - Offending `tmm0..tmm7` tile register index.
+    /// * `rows` - Configured tile row count (`1..=16`).
+    /// * `bytes_per_row` - Configured byte stride per tile row (`1..=64`).
+    /// * `os_errno` - Optional OS `errno` from `arch_prctl`.
+    /// * `reason` - Detailed AMX permission or palette validation diagnostic.
+    #[cold]
+    #[inline(never)]
+    #[must_use]
+    #[allow(clippy::too_many_arguments)]
+    pub fn amx_tile_configuration_error(
+        xfeature_mask: u64,
+        palette_id: u8,
+        tile_reg: u8,
+        rows: u8,
+        bytes_per_row: u16,
+        os_errno: Option<i32>,
+        reason: String,
+    ) -> Self {
+        Self::from(Box::new(AmxTileConfigurationDetail {
+            xfeature_mask,
+            palette_id,
+            tile_reg,
+            rows,
+            bytes_per_row,
+            os_errno,
+            reason,
+        }))
+    }
+
+    /// Constructs a [`LibTpuError::P2pDmaBufTransferError`] with an outlined boxed payload.
+    ///
+    /// # Arguments
+    ///
+    /// * `device_id` - Target logical TPU device ordinal.
+    /// * `dmabuf_fd` - Exported or imported Linux `dma-buf` file descriptor.
+    /// * `bar2_offset` - Target pinned BAR2 byte offset within the HBM aperture.
+    /// * `transfer_bytes` - Requested peer-to-peer transfer size in bytes.
+    /// * `p2p_distance_class` - Classified `PCIe` peer-to-peer topology distance class.
+    /// * `os_errno` - Optional OS `errno`.
+    /// * `reason` - Detailed peer-to-peer DMA failure diagnostic.
+    #[cold]
+    #[inline(never)]
+    #[must_use]
+    #[allow(clippy::too_many_arguments)]
+    pub fn p2p_dmabuf_transfer_error(
+        device_id: u32,
+        dmabuf_fd: i32,
+        bar2_offset: u64,
+        transfer_bytes: usize,
+        p2p_distance_class: &'static str,
+        os_errno: Option<i32>,
+        reason: String,
+    ) -> Self {
+        Self::from(Box::new(P2pDmaBufTransferDetail {
+            device_id,
+            dmabuf_fd,
+            bar2_offset,
+            transfer_bytes,
+            p2p_distance_class,
+            os_errno,
+            reason,
+        }))
+    }
+
+    /// Constructs a [`LibTpuError::MlirDenseResourceBorrowError`] with an outlined boxed payload.
+    ///
+    /// # Arguments
+    ///
+    /// * `resource_key` - MLIR `asm_resource_blob` or `DenseElementsAttr` identifier key.
+    /// * `expected_bytes` - Expected tensor payload byte length.
+    /// * `actual_bytes` - Actual byte slice length present in the MLIR resource section.
+    /// * `alignment_bytes` - Requested slab alignment in bytes.
+    /// * `reason` - Detailed zero-copy MLIR constant borrowing diagnostic.
+    #[cold]
+    #[inline(never)]
+    #[must_use]
+    pub fn mlir_dense_resource_borrow_error(
+        resource_key: String,
+        expected_bytes: usize,
+        actual_bytes: usize,
+        alignment_bytes: usize,
+        reason: String,
+    ) -> Self {
+        Self::from(Box::new(MlirDenseResourceBorrowDetail {
+            resource_key,
+            expected_bytes,
+            actual_bytes,
+            alignment_bytes,
+            reason,
+        }))
+    }
+
+    /// Constructs a [`LibTpuError::SparseCoreSpmemOverlapError`] with an outlined boxed payload.
+    ///
+    /// # Arguments
+    ///
+    /// * `device_id` - Logical TPU device ordinal.
+    /// * `subcore_mask` - Active `SC0..SC3` subcore bitmask.
+    /// * `spmem_offset` - Target `SPMEM` scratchpad byte offset.
+    /// * `tc_sync_flag` - Producer `TensorCore` hardware `SyncFlag` index.
+    /// * `sc_sync_flag` - Consumer `SparseCore` completion `SyncFlag` index.
+    /// * `table_rows` - Total vocabulary row count of the target embedding table.
+    /// * `reason` - Detailed `TC <-> SC` `SPMEM` overlap diagnostic.
+    #[cold]
+    #[inline(never)]
+    #[must_use]
+    #[allow(clippy::too_many_arguments)]
+    pub fn sparse_core_spmem_overlap_error(
+        device_id: u32,
+        subcore_mask: u8,
+        spmem_offset: u64,
+        tc_sync_flag: u32,
+        sc_sync_flag: u32,
+        table_rows: usize,
+        reason: String,
+    ) -> Self {
+        Self::from(Box::new(SparseCoreSpmemOverlapDetail {
+            device_id,
+            subcore_mask,
+            spmem_offset,
+            tc_sync_flag,
+            sc_sync_flag,
+            table_rows,
+            reason,
+        }))
+    }
+
+    /// Constructs a [`LibTpuError::OpticalOcsTopologyReconfigError`] with an outlined boxed payload.
+    ///
+    /// # Arguments
+    ///
+    /// * `slice_id` - Multi-host pod slice identifier.
+    /// * `num_hosts` - Number of participating hosts in the pod slice.
+    /// * `ocs_switch_id` - Optical Circuit Switch (`OCS`) unit identifier.
+    /// * `broken_link_coords` - 3D torus `(x, y, z)` coordinates of the degraded wrap link.
+    /// * `serdes_pcs_flags` - Observed BAR0 `SerDes` PCS lock status flags.
+    /// * `reason` - Detailed OCS wrap-link rerouting or pod collective diagnostic.
+    #[cold]
+    #[inline(never)]
+    #[must_use]
+    pub fn optical_ocs_topology_reconfig_error(
+        slice_id: u32,
+        num_hosts: u32,
+        ocs_switch_id: u16,
+        broken_link_coords: [u16; 3],
+        serdes_pcs_flags: u32,
+        reason: String,
+    ) -> Self {
+        Self::from(Box::new(OpticalOcsTopologyReconfigDetail {
+            slice_id,
+            num_hosts,
+            ocs_switch_id,
+            broken_link_coords,
+            serdes_pcs_flags,
+            reason,
+        }))
+    }
+
+    /// Constructs a [`LibTpuError::VpuSubnormalCharacterizationError`] with an outlined boxed payload.
+    ///
+    /// # Arguments
+    ///
+    /// * `generation` - Target TPU generation short name (`"v2"`..`"v7x"`).
+    /// * `opcode_name` - Custom Pallas / VPU intrinsic mnemonic.
+    /// * `input_bits` - Raw IEEE-754 32-bit input pattern triggering drift.
+    /// * `observed_ulp_delta` - Observed ULP error relative to hardware silicon characterization.
+    /// * `max_allowed_ulp` - Maximum permitted ULP error bound (`0` or `1`).
+    /// * `reason` - Detailed FTZ/DAZ or ROM segment boundary diagnostic.
+    #[cold]
+    #[inline(never)]
+    #[must_use]
+    pub fn vpu_subnormal_characterization_error(
+        generation: &'static str,
+        opcode_name: &'static str,
+        input_bits: u32,
+        observed_ulp_delta: u32,
+        max_allowed_ulp: u32,
+        reason: String,
+    ) -> Self {
+        Self::from(Box::new(VpuSubnormalCharacterizationDetail {
+            generation,
+            opcode_name,
+            input_bits,
+            observed_ulp_delta,
+            max_allowed_ulp,
+            reason,
+        }))
+    }
+
+    /// Constructs a [`LibTpuError::PmuSiliconRingCalibrationError`] with an outlined boxed payload.
+    ///
+    /// # Arguments
+    ///
+    /// * `device_id` - Logical TPU device ordinal.
+    /// * `pmu_domain` - Hardware `PMU` counter domain name.
+    /// * `ring_csr_offset` - BAR0 PMU ring CSR byte offset.
+    /// * `pll_frequency_khz` - Sampled PLL frequency in kilohertz.
+    /// * `watermark_slots` - Observed PMU ring watermark slot occupancy.
+    /// * `reason` - Detailed PLL divider or ring watermark calibration diagnostic.
+    #[cold]
+    #[inline(never)]
+    #[must_use]
+    pub fn pmu_silicon_ring_calibration_error(
+        device_id: u32,
+        pmu_domain: &'static str,
+        ring_csr_offset: u64,
+        pll_frequency_khz: u32,
+        watermark_slots: u32,
+        reason: String,
+    ) -> Self {
+        Self::from(Box::new(PmuSiliconRingCalibrationDetail {
+            device_id,
+            pmu_domain,
+            ring_csr_offset,
+            pll_frequency_khz,
+            watermark_slots,
             reason,
         }))
     }
@@ -5267,6 +5917,97 @@ mod tests {
                     "mxu",
                     0x0401_2000,
                     String::from("BAR0 PMU counter aperture gated"),
+                ),
+                PjrtErrorCode::Unavailable,
+            ),
+            (
+                LibTpuError::authenticated_hib_firmware_error(
+                    0,
+                    "v5p",
+                    1,
+                    [0xAB; 32],
+                    0x0000_0008,
+                    0x0000_0000,
+                    String::from("signed HIB certificate absent on multi-tenant guest"),
+                ),
+                PjrtErrorCode::Unavailable,
+            ),
+            (
+                LibTpuError::amx_tile_configuration_error(
+                    1_u64 << 18,
+                    1,
+                    4,
+                    16,
+                    64,
+                    Some(1),
+                    String::from("ARCH_REQ_XCOMP_PERM denied XTILEDATA"),
+                ),
+                PjrtErrorCode::InvalidArgument,
+            ),
+            (
+                LibTpuError::p2p_dmabuf_transfer_error(
+                    0,
+                    -1,
+                    0x0020_0000,
+                    4_194_304,
+                    "CrossSocketHostBounceRequired",
+                    Some(95),
+                    String::from("VFIO_DEVICE_FEATURE_DMA_BUF unsupported on host kernel"),
+                ),
+                PjrtErrorCode::Unavailable,
+            ),
+            (
+                LibTpuError::mlir_dense_resource_borrow_error(
+                    String::from("w_qkv_16384"),
+                    536_870_912,
+                    1024,
+                    64,
+                    String::from("truncated asm_resource_blob section"),
+                ),
+                PjrtErrorCode::InvalidArgument,
+            ),
+            (
+                LibTpuError::sparse_core_spmem_overlap_error(
+                    0,
+                    0x0f,
+                    0x0004_0000,
+                    4,
+                    5,
+                    16_777_216,
+                    String::from("subcore SPMEM scratchpad window exceeded"),
+                ),
+                PjrtErrorCode::ResourceExhausted,
+            ),
+            (
+                LibTpuError::optical_ocs_topology_reconfig_error(
+                    0,
+                    16,
+                    3,
+                    [3, 3, 3],
+                    0x0002,
+                    String::from("OCS wrap link open without DCN failover"),
+                ),
+                PjrtErrorCode::Unavailable,
+            ),
+            (
+                LibTpuError::vpu_subnormal_characterization_error(
+                    "v5p",
+                    "pallas.vpu.exp2",
+                    0x0040_0000,
+                    2,
+                    1,
+                    String::from("subnormal output not flushed to +0.0"),
+                ),
+                PjrtErrorCode::OutOfRange,
+            ),
+            (
+                LibTpuError::pmu_silicon_ring_calibration_error(
+                    0,
+                    "mxu",
+                    0x0401_2010,
+                    0,
+                    4096,
+                    String::from("PLL reference divider reported zero kHz"),
                 ),
                 PjrtErrorCode::Unavailable,
             ),

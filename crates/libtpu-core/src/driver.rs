@@ -303,6 +303,21 @@ const XPLANE_STAT_METADATA_SPECS: &[(i64, &str, &str)] = &[
         "pmu_h2d_hugepage_arena_hits",
         "Hardware PMU hugepage H2D staging arena hits",
     ),
+    (
+        28,
+        "pmu_pll_frequency_khz",
+        "Hardware PMU calibrated BAR0 reference PLL frequency in kHz",
+    ),
+    (
+        29,
+        "pmu_ring_overflow_count",
+        "Hardware PMU trace ring overflow counter",
+    ),
+    (
+        30,
+        "pmu_calibrated_wall_duration_ns",
+        "Exact rational u128-calibrated step wall duration in nanoseconds",
+    ),
 ];
 
 impl TpuCoreProfiler {
@@ -551,6 +566,18 @@ impl TpuCoreProfiler {
             XStatProto {
                 metadata_id: 27,
                 value: Some(Value::Uint64Value(pmu.h2d_hugepage_arena_hits)),
+            },
+            XStatProto {
+                metadata_id: 28,
+                value: Some(Value::Uint64Value(u64::from(pmu.pll_frequency_khz))),
+            },
+            XStatProto {
+                metadata_id: 29,
+                value: Some(Value::Uint64Value(u64::from(pmu.ring_overflow_count))),
+            },
+            XStatProto {
+                metadata_id: 30,
+                value: Some(Value::Uint64Value(pmu.calibrated_wall_duration_ns)),
             },
         ]
     }
@@ -854,12 +881,26 @@ impl TpuCoreProfiler {
             stat_metadata,
             stats: Vec::new(),
         });
-        let xspace = XSpaceProto {
+        let mut xspace = XSpaceProto {
             planes,
             errors: Vec::new(),
             warnings: Vec::new(),
             hostnames: vec![String::from("tpu-worker-0")],
         };
+        let cfg = crate::config::resolved_global_init_config();
+        let cal = crate::hal::PmuRingCalibrationSnapshot::default_for_generation(
+            DeviceId(0),
+            cfg.generation,
+        );
+        let (exec_cnt, _, _) = self.runtime_state.execution_counters();
+        let _ = crate::proto::xplane::correlate_xspace_timelines_with_stepwatch_and_megascale(
+            &mut xspace,
+            &cal,
+            exec_cnt,
+            crate::types::PmuCycleCount(1_000),
+            crate::types::PmuCycleCount(pmu_dev0.total_step_cycles.max(1)),
+            None,
+        );
         xspace.encode_proto()
     }
 
@@ -2172,6 +2213,21 @@ impl LibtpuSdkCoreClient {
                 "Cumulative Blake3 schedule autotuner cache miss count",
                 vec![0.0],
             ),
+            (
+                "tpu.runtime.pmu.pll_frequency_khz",
+                "Calibrated BAR0 PMU reference PLL clock frequency in kHz",
+                vec![750_000.0],
+            ),
+            (
+                "tpu.runtime.pmu.ring_overflow_count",
+                "Cumulative BAR0 PMU trace ring overflow count",
+                vec![0.0],
+            ),
+            (
+                "tpu.runtime.pmu.calibrated_wall_duration_ns",
+                "Exact rational u128-calibrated step wall duration in nanoseconds",
+                vec![0.0],
+            ),
         ] {
             metrics.insert(String::from(name), (String::from(desc), defaults));
         }
@@ -2318,6 +2374,27 @@ impl LibtpuSdkCoreClient {
             "tpu.runtime.sparsecore.dispatches" => vec![p5.sparsecore_dispatches as f64],
             "tpu.runtime.autotuner.cache_hits" => vec![p5.autotuner_cache_hits as f64],
             "tpu.runtime.autotuner.cache_misses" => vec![p5.autotuner_cache_misses as f64],
+            "tpu.runtime.pmu.pll_frequency_khz" => {
+                let pmu = self
+                    .runtime_state
+                    .pmu_telemetry_snapshot(DeviceId(0))
+                    .unwrap_or_default();
+                vec![f64::from(pmu.pll_frequency_khz); num_chips]
+            }
+            "tpu.runtime.pmu.ring_overflow_count" => {
+                let pmu = self
+                    .runtime_state
+                    .pmu_telemetry_snapshot(DeviceId(0))
+                    .unwrap_or_default();
+                vec![f64::from(pmu.ring_overflow_count); num_chips]
+            }
+            "tpu.runtime.pmu.calibrated_wall_duration_ns" => {
+                let pmu = self
+                    .runtime_state
+                    .pmu_telemetry_snapshot(DeviceId(0))
+                    .unwrap_or_default();
+                vec![pmu.calibrated_wall_duration_ns as f64; num_chips]
+            }
             _ => base_vals,
         };
         Ok((desc, live_vals))
@@ -2789,7 +2866,7 @@ mod tests {
             sdk.chip_index_for_coords(ChipCoordinates::new(9, 9, 9))
                 .is_err()
         );
-        assert_eq!(sdk.list_metric_names().len(), 22);
+        assert_eq!(sdk.list_metric_names().len(), 25);
         assert!(sdk.refresh_from_hal(&*drv.hal).is_ok());
         let mut sdk_bad = LibtpuSdkCoreClient::new();
         sdk_bad.chip_coordinates.push(ChipCoordinates::new(9, 9, 9));

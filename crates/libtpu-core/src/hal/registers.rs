@@ -4,9 +4,12 @@
 //! register maps ([`ChipRegisterMap`]), `#[repr(C)]` kernel `ioctl` payload structures, and
 //! architectural CSR bitflags.
 
+use crate::error::{LibTpuError, LibTpuResult};
 use crate::types::{
-    HibFirmwareSlotId, MicrocodeDigestBlake3, MicrocodeImageVersion, MmioOffset,
-    PcieCompletionTimeoutUs, PxcClockIslandMask, TpuGeneration,
+    DeviceId, HibFirmwareSlotId, MicrocodeDigestBlake3, MicrocodeImageVersion, MmioOffset,
+    PcieCompletionTimeoutUs, PllFrequencyKhz, PmuClockScaleDenominator, PmuClockScaleNumerator,
+    PmuCycleCount, PmuRingWatermarkSlots, PxcClockIslandMask, SignedHibCertificateDigest,
+    TpuGeneration,
 };
 use bytemuck::{Pod, Zeroable};
 
@@ -96,6 +99,30 @@ pub const VFIO_IOMMU_UNMAP_DMA_IOCTL: u64 = 0x0000_3b72;
 
 /// Alias for [`VFIO_IOMMU_UNMAP_DMA_IOCTL`] (`0x3b72`).
 pub const VFIO_IOMMU_UNMAP_DMA: u64 = VFIO_IOMMU_UNMAP_DMA_IOCTL;
+
+/// Exact Linux `>= 6.2` VFIO ioctl command for querying/exporting device features (`_IO(0x3b, 117) = 0x3b75`).
+pub const VFIO_DEVICE_FEATURE_IOCTL: u64 = 0x0000_3b75;
+
+/// `VFIO_DEVICE_FEATURE` flag requesting feature retrieval/export (`VFIO_DEVICE_FEATURE_GET = 1 << 16`).
+pub const VFIO_DEVICE_FEATURE_GET: u32 = 1_u32 << 16;
+
+/// `VFIO_DEVICE_FEATURE` flag requesting feature mutation (`VFIO_DEVICE_FEATURE_SET = 1 << 17`).
+pub const VFIO_DEVICE_FEATURE_SET: u32 = 1_u32 << 17;
+
+/// `VFIO_DEVICE_FEATURE` flag probing feature availability (`VFIO_DEVICE_FEATURE_PROBE = 1 << 18`).
+pub const VFIO_DEVICE_FEATURE_PROBE: u32 = 1_u32 << 18;
+
+/// `VFIO_DEVICE_FEATURE` code exporting a `PCIe` BAR sub-range as a zero-copy `dma-buf` FD (`VFIO_DEVICE_FEATURE_DMA_BUF = 10`).
+pub const VFIO_DEVICE_FEATURE_DMA_BUF: u32 = 0x000A;
+
+/// `PCIe` Extended Capability ID for Access Control Services (`PCI_EXT_CAP_ID_ACS = 0x000D`).
+pub const PCI_EXT_CAP_ID_ACS: u16 = 0x000D;
+
+/// `PCIe` ACS Control register bit forcing P2P Request Redirect (`PCI_ACS_CTRL_REQ_REDIRECT = 1 << 2`).
+pub const PCI_ACS_CTRL_REQ_REDIRECT: u16 = 1_u16 << 2;
+
+/// `PCIe` ACS Control register bit forcing P2P Upstream Forwarding (`PCI_ACS_CTRL_UPSTREAM_FWD = 1 << 3`).
+pub const PCI_ACS_CTRL_UPSTREAM_FWD: u16 = 1_u16 << 3;
 
 /// Hardware CSR access permission classification from `asic_sw.tools.RegisterTranslatorData`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -358,7 +385,7 @@ pub struct ChipRegisterMap {
     /// BAR2 `PXC_CSRS` (or `vf`/`gf`/`iw` `TensorCore` 0) block base byte offset (`0x0403_A000` on `Pufferfish`).
     pub pxc_csrs_base: u64,
     /// Nominal silicon compute PLL frequency in kilohertz (`PllFrequencyKhz`).
-    pub nominal_pll_frequency_khz: crate::types::PllFrequencyKhz,
+    pub nominal_pll_frequency_khz: PllFrequencyKhz,
 }
 
 impl ChipRegisterMap {
@@ -409,7 +436,7 @@ impl ChipRegisterMap {
             clock_island_status_csr: hib_base_csr.wrapping_add(0x0118),
             hbm_ecc_scrub_csr: hib_base_csr.wrapping_add(0x0120),
             pxc_csrs_base: csrs[0] & !0xFFF_u64,
-            nominal_pll_frequency_khz: crate::types::PllFrequencyKhz(nominal_pll_khz),
+            nominal_pll_frequency_khz: PllFrequencyKhz(nominal_pll_khz),
         }
     }
 
@@ -887,6 +914,24 @@ impl ChipRegisterMap {
                 super::KernelDriverMode::Vfio
             }
         }
+    }
+
+    /// Returns the BAR0 MMIO byte offset of `HIB_FIRMWARE_VERSION` (`hib_base_csr + 0x0038`).
+    #[must_use]
+    pub const fn hib_firmware_version_csr(&self) -> MmioOffset {
+        MmioOffset(self.hib_base_csr.wrapping_add(0x0038))
+    }
+
+    /// Returns the BAR0 MMIO byte offset of `HIB_AUTH_STATUS` (`hib_base_csr + 0x0040`).
+    #[must_use]
+    pub const fn hib_auth_status_csr(&self) -> MmioOffset {
+        MmioOffset(self.hib_base_csr.wrapping_add(0x0040))
+    }
+
+    /// Returns the BAR0 MMIO byte offset of the authenticated HIB management-queue doorbell (`hib_base_csr + 0x0048`).
+    #[must_use]
+    pub const fn hib_mgmt_doorbell_csr(&self) -> MmioOffset {
+        MmioOffset(self.hib_base_csr.wrapping_add(0x0048))
     }
 
     /// Returns the `TensorCore` 0 and 1 [`CsrRegisterDescriptor`] list for this chip generation.
@@ -1629,6 +1674,38 @@ pub struct VfioRegionInfoIoctl {
     pub offset: u64,
 }
 
+/// Linux `>= 6.2` 40-byte `VFIO_DEVICE_FEATURE_DMA_BUF` single-range BAR export payload
+/// (`vfio_device_feature` + `vfio_region_dma_buf` + 1 `vfio_region_dma_range`).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Pod, Zeroable)]
+pub struct VfioDeviceFeatureDmaBufIoctl {
+    /// Total structure size in bytes (`40`).
+    pub argsz: u32,
+    /// Feature command flags (`VFIO_DEVICE_FEATURE_GET | VFIO_DEVICE_FEATURE_DMA_BUF`).
+    pub flags: u32,
+    /// Target `PCIe` BAR region index (`2` for Cloud TPU BAR2 HBM aperture).
+    pub region_index: u32,
+    /// File status open flags for the exported `dma-buf` descriptor (`O_RDWR | O_CLOEXEC`).
+    pub open_flags: u32,
+    /// Number of `vfio_region_dma_range` entries following this header (`1`).
+    pub nr_ranges: u32,
+    /// Explicit 4-byte ABI alignment padding before 64-bit range fields.
+    pub reserved_pad: u32,
+    /// Byte offset within `region_index` (`Bar2PinnedApertureOffset`).
+    pub offset: u64,
+    /// Byte length of the exported BAR sub-range (`ByteSize`).
+    pub length: u64,
+}
+
+const _: () = assert!(size_of::<VfioDeviceFeatureDmaBufIoctl>() == 40);
+const _: () = assert!(std::mem::offset_of!(VfioDeviceFeatureDmaBufIoctl, argsz) == 0);
+const _: () = assert!(std::mem::offset_of!(VfioDeviceFeatureDmaBufIoctl, flags) == 4);
+const _: () = assert!(std::mem::offset_of!(VfioDeviceFeatureDmaBufIoctl, region_index) == 8);
+const _: () = assert!(std::mem::offset_of!(VfioDeviceFeatureDmaBufIoctl, open_flags) == 12);
+const _: () = assert!(std::mem::offset_of!(VfioDeviceFeatureDmaBufIoctl, nr_ranges) == 16);
+const _: () = assert!(std::mem::offset_of!(VfioDeviceFeatureDmaBufIoctl, offset) == 24);
+const _: () = assert!(std::mem::offset_of!(VfioDeviceFeatureDmaBufIoctl, length) == 32);
+
 const _: () = assert!(size_of::<VfioRegionInfoIoctl>() == 32);
 const _: () = assert!(std::mem::offset_of!(VfioRegionInfoIoctl, argsz) == 0);
 const _: () = assert!(std::mem::offset_of!(VfioRegionInfoIoctl, flags) == 4);
@@ -2073,6 +2150,426 @@ impl PostFlrMicrocodeDescriptor {
     }
 }
 
+/// Bitmask (`AUTH_VERIFIED | CERT_CHAIN_VALID | PXC_FIREWALL_OPEN = 0x7`) asserted in BAR0
+/// `HIB_AUTH_STATUS` once signed bare-metal HIB management-controller firmware authenticates.
+pub const HIB_AUTH_STATUS_READY_MASK: u64 = 0x7;
+
+/// Per-generation signed bare-metal BAR0/HIB management-controller firmware certificate and
+/// clock-island graduation descriptor (`AuthenticatedHibFirmwareDescriptor`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AuthenticatedHibFirmwareDescriptor {
+    /// Target Cloud TPU hardware generation (`V2..=V7x`).
+    pub generation: TpuGeneration,
+    /// 16-bit `PCIe` device identifier (`0x005e`, `0x0063`, `0x0062`, `0x006f`, `0x0076`, etc.).
+    pub pci_device_id: u16,
+    /// Canonical firmware leaf filename (`{pufferfish,viperfish,ghostfish,ironwood}_hib.fw`).
+    pub firmware_filename: &'static str,
+    /// Default Linux firmware discovery path under `/lib/firmware/google/tpu/`.
+    pub default_firmware_path: &'static str,
+    /// BAR0/HIB firmware slot index (`0..8`).
+    pub firmware_slot: HibFirmwareSlotId,
+    /// Monotonic signed HIB microcode image version (`(major << 16) | minor`).
+    pub image_version: MicrocodeImageVersion,
+    /// Expected 32-byte BLAKE3 digest over the signed HIB certificate + microcode payload.
+    pub expected_certificate_digest: SignedHibCertificateDigest,
+    /// BAR0 `HIB_FIRMWARE_VERSION` CSR byte offset (`hib_base_csr + 0x0038`).
+    pub hib_firmware_version_csr: MmioOffset,
+    /// BAR0 `HIB_AUTH_STATUS` CSR byte offset (`hib_base_csr + 0x0040`).
+    pub hib_auth_status_csr: MmioOffset,
+    /// BAR0 HIB management-queue authenticated doorbell CSR byte offset (`hib_base_csr + 0x0048`).
+    pub hib_mgmt_doorbell_csr: MmioOffset,
+    /// Required `PXC_CSRS` / `VXC_CSRS` / `GXC_CSRS` clock-island power mask.
+    pub required_clock_islands: PxcClockIslandMask,
+}
+
+impl AuthenticatedHibFirmwareDescriptor {
+    /// Synthesizes the deterministic 96-byte canonical signed bare-metal HIB firmware image for `generation`.
+    ///
+    /// # Arguments
+    ///
+    /// * `generation` - Target [`TpuGeneration`].
+    #[must_use]
+    pub fn canonical_signed_firmware_image(generation: TpuGeneration) -> [u8; 96] {
+        let base_mc = PostFlrMicrocodeDescriptor::canonical_microcode_image(generation);
+        let mc_hash = blake3::hash(&base_mc);
+        let mut img = [0_u8; 96];
+        img[0..8].copy_from_slice(b"TPUHIBAU");
+        img[8..64].copy_from_slice(&base_mc[8..64]);
+        img[64..96].copy_from_slice(mc_hash.as_bytes());
+        img
+    }
+
+    /// Computes the 32-byte [`SignedHibCertificateDigest`] BLAKE3 digest over `signed_blob`.
+    ///
+    /// # Arguments
+    ///
+    /// * `signed_blob` - Raw signed HIB firmware image bytes.
+    #[must_use]
+    pub fn compute_certificate_digest(signed_blob: &[u8]) -> SignedHibCertificateDigest {
+        SignedHibCertificateDigest(*blake3::hash(signed_blob).as_bytes())
+    }
+
+    /// Returns the per-generation [`AuthenticatedHibFirmwareDescriptor`] covering `v4` (`0x005e`),
+    /// `v5e` (`0x0063`), `v5p` (`0x0062`), `v6e` (`0x006f`), `v7x` (`0x0076`), and `v2`–`v4lite`.
+    ///
+    /// # Arguments
+    ///
+    /// * `generation` - Target [`TpuGeneration`].
+    #[must_use]
+    pub fn for_generation(generation: TpuGeneration) -> Self {
+        let rmap = ChipRegisterMap::for_generation(generation);
+        let post_flr = PostFlrMicrocodeDescriptor::for_generation(generation);
+        let (firmware_filename, default_firmware_path) = match generation {
+            TpuGeneration::V2 => (
+                "jellyfish_hib.fw",
+                "/lib/firmware/google/tpu/jellyfish_hib.fw",
+            ),
+            TpuGeneration::V3 => (
+                "dragonfish_hib.fw",
+                "/lib/firmware/google/tpu/dragonfish_hib.fw",
+            ),
+            TpuGeneration::V4 | TpuGeneration::V4Lite => (
+                "pufferfish_hib.fw",
+                "/lib/firmware/google/tpu/pufferfish_hib.fw",
+            ),
+            TpuGeneration::V5e | TpuGeneration::V5p => (
+                "viperfish_hib.fw",
+                "/lib/firmware/google/tpu/viperfish_hib.fw",
+            ),
+            TpuGeneration::V6e => (
+                "ghostfish_hib.fw",
+                "/lib/firmware/google/tpu/ghostfish_hib.fw",
+            ),
+            TpuGeneration::V7x => (
+                "ironwood_hib.fw",
+                "/lib/firmware/google/tpu/ironwood_hib.fw",
+            ),
+        };
+        let signed_img = Self::canonical_signed_firmware_image(generation);
+        let expected_certificate_digest = Self::compute_certificate_digest(&signed_img);
+        Self {
+            generation,
+            pci_device_id: generation.pcie_device_id(),
+            firmware_filename,
+            default_firmware_path,
+            firmware_slot: post_flr.firmware_slot,
+            image_version: post_flr.image_version,
+            expected_certificate_digest,
+            hib_firmware_version_csr: rmap.hib_firmware_version_csr(),
+            hib_auth_status_csr: rmap.hib_auth_status_csr(),
+            hib_mgmt_doorbell_csr: rmap.hib_mgmt_doorbell_csr(),
+            required_clock_islands: post_flr.pxc_clock_island_mask,
+        }
+    }
+}
+
+/// BAR0 PMU ring buffer capacity CSR byte offset (`BAR0_CSR_PMU_RING_WATERMARK`).
+pub const BAR0_CSR_PMU_RING_WATERMARK: u64 = 0x000F_A010;
+
+/// BAR0 PMU ring overflow counter CSR byte offset (`BAR0_CSR_PMU_RING_OVERFLOW_COUNT`).
+pub const BAR0_CSR_PMU_RING_OVERFLOW_COUNT: u64 = 0x000F_A018;
+
+/// Default hardware BAR0 PMU trace ring slot capacity (`4096` slots).
+pub const DEFAULT_PMU_RING_CAPACITY_SLOTS: u32 = 4_096;
+
+/// Computes the Euclidean greatest common divisor of two 64-bit unsigned integers.
+///
+/// # Arguments
+///
+/// * `a` - First unsigned integer.
+/// * `b` - Second unsigned integer.
+const fn gcd_u64(mut a: u64, mut b: u64) -> u64 {
+    while b != 0 {
+        let r = a % b;
+        a = b;
+        b = r;
+    }
+    a
+}
+
+/// Calibrated BAR0 `PMU` reference PLL divider, ring watermark, and exact rational picosecond scale.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PmuRingCalibrationSnapshot {
+    /// Target logical TPU [`DeviceId`].
+    pub device_id: DeviceId,
+    /// Sampled BAR0 reference PLL clock frequency (`700_000` `v4`, `750_000` `v5e`, `950_000` `v5p`, `1_150_000` `v6e`, `1_300_000` `v7x`).
+    pub pll_frequency_khz: PllFrequencyKhz,
+    /// Sampled active hardware PMU ring occupancy (`PmuRingWatermarkSlots`).
+    pub ring_watermark: PmuRingWatermarkSlots,
+    /// Hardware PMU ring slot capacity (`PmuRingWatermarkSlots`).
+    pub ring_capacity: PmuRingWatermarkSlots,
+    /// Cumulative BAR0 PMU ring overflow count (`u32`).
+    pub ring_overflow_count: u32,
+    /// Reduced rational picoseconds-per-cycle numerator (`PmuClockScaleNumerator`).
+    pub scale_numerator: PmuClockScaleNumerator,
+    /// Reduced rational picoseconds-per-cycle denominator (`PmuClockScaleDenominator`).
+    pub scale_denominator: PmuClockScaleDenominator,
+    /// Synchronized host monotonic timestamp anchor in nanoseconds.
+    pub host_monotonic_anchor_ns: u64,
+    /// Synchronized BAR0 hardware cycle counter anchor at `host_monotonic_anchor_ns`.
+    pub bar0_cycle_anchor: PmuCycleCount,
+}
+
+impl PmuRingCalibrationSnapshot {
+    /// Returns the architectural BAR0 `PMU` reference PLL clock (`PllFrequencyKhz`) for `generation`
+    /// (`700_000` `v2`/`v3`/`v4`/`v4lite`, `750_000` `v5e`, `950_000` `v5p`, `1_150_000` `v6e`, `1_300_000` `v7x`).
+    ///
+    /// # Arguments
+    ///
+    /// * `generation` - Target [`TpuGeneration`].
+    #[must_use]
+    pub const fn reference_pll_for_generation(generation: TpuGeneration) -> PllFrequencyKhz {
+        let khz = match generation {
+            TpuGeneration::V2 | TpuGeneration::V3 | TpuGeneration::V4 | TpuGeneration::V4Lite => {
+                700_000
+            }
+            TpuGeneration::V5e => 750_000,
+            TpuGeneration::V5p => 950_000,
+            TpuGeneration::V6e => 1_150_000,
+            TpuGeneration::V7x => 1_300_000,
+        };
+        PllFrequencyKhz(khz)
+    }
+
+    /// Constructs an infallible reference [`PmuRingCalibrationSnapshot`] for `device_id` on
+    /// `generation` using [`Self::reference_pll_for_generation`] and default BAR0 ring anchors.
+    ///
+    /// # Arguments
+    ///
+    /// * `device_id` - Target logical TPU [`DeviceId`].
+    /// * `generation` - Target [`TpuGeneration`].
+    #[must_use]
+    pub fn default_for_generation(device_id: DeviceId, generation: TpuGeneration) -> Self {
+        let pll = Self::reference_pll_for_generation(generation);
+        let raw_num = PmuClockScaleNumerator::PICOS_PER_MILLISECOND.as_u64();
+        let raw_den = u64::from(pll.0);
+        let g = gcd_u64(raw_num, raw_den).max(1);
+        Self {
+            device_id,
+            pll_frequency_khz: pll,
+            ring_watermark: PmuRingWatermarkSlots(64),
+            ring_capacity: PmuRingWatermarkSlots(DEFAULT_PMU_RING_CAPACITY_SLOTS),
+            ring_overflow_count: 0,
+            scale_numerator: PmuClockScaleNumerator(raw_num / g),
+            scale_denominator: PmuClockScaleDenominator((raw_den / g).max(1)),
+            host_monotonic_anchor_ns: 1_000_000,
+            bar0_cycle_anchor: PmuCycleCount(1_000),
+        }
+    }
+
+    /// Constructs a validated [`PmuRingCalibrationSnapshot`] with exact reduced rational
+    /// `(PmuClockScaleNumerator, PmuClockScaleDenominator)` picosecond scaling.
+    ///
+    /// # Arguments
+    ///
+    /// * `device_id` - Target logical TPU [`DeviceId`].
+    /// * `raw_pll_khz` - Sampled BAR0 PLL frequency in kilohertz.
+    /// * `ring_watermark` - Active PMU ring occupancy in slots.
+    /// * `ring_capacity` - Total PMU ring capacity in slots.
+    /// * `ring_overflow_count` - Observed ring overflow count.
+    /// * `host_monotonic_anchor_ns` - Synchronized host monotonic clock anchor in nanoseconds.
+    /// * `bar0_cycle_anchor` - Synchronized BAR0 cycle counter anchor.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LibTpuError::PmuSiliconRingCalibrationError`] if `raw_pll_khz == 0`,
+    /// `raw_pll_khz` is outside `[100_000, 5_000_000]` kHz, `ring_capacity == 0`, or
+    /// `ring_watermark > ring_capacity`.
+    pub fn from_bar0_sample(
+        device_id: DeviceId,
+        raw_pll_khz: u32,
+        ring_watermark: PmuRingWatermarkSlots,
+        ring_capacity: PmuRingWatermarkSlots,
+        ring_overflow_count: u32,
+        host_monotonic_anchor_ns: u64,
+        bar0_cycle_anchor: PmuCycleCount,
+    ) -> LibTpuResult<Self> {
+        let Ok(pll) = PllFrequencyKhz::new(raw_pll_khz) else {
+            return Err(LibTpuError::pmu_silicon_ring_calibration_error(
+                device_id.0,
+                "bar0_pll_divider",
+                BAR0_CSR_PMU_RING_WATERMARK,
+                raw_pll_khz,
+                ring_watermark.as_u32(),
+                format!("invalid BAR0 PMU PLL divider frequency {raw_pll_khz} kHz"),
+            ));
+        };
+        if ring_capacity.as_u32() == 0 || ring_watermark.as_u32() > ring_capacity.as_u32() {
+            return Err(LibTpuError::pmu_silicon_ring_calibration_error(
+                device_id.0,
+                "bar0_pmu_ring_watermark",
+                BAR0_CSR_PMU_RING_WATERMARK,
+                raw_pll_khz,
+                ring_watermark.as_u32(),
+                format!(
+                    "PMU ring watermark {} exceeds capacity {}",
+                    ring_watermark.as_u32(),
+                    ring_capacity.as_u32()
+                ),
+            ));
+        }
+        let raw_num = PmuClockScaleNumerator::PICOS_PER_MILLISECOND.as_u64();
+        let raw_den = u64::from(pll.0);
+        let g = gcd_u64(raw_num, raw_den).max(1);
+        let scale_numerator = PmuClockScaleNumerator(raw_num / g);
+        let scale_denominator = PmuClockScaleDenominator((raw_den / g).max(1));
+        Ok(Self {
+            device_id,
+            pll_frequency_khz: pll,
+            ring_watermark,
+            ring_capacity,
+            ring_overflow_count,
+            scale_numerator,
+            scale_denominator,
+            host_monotonic_anchor_ns,
+            bar0_cycle_anchor,
+        })
+    }
+
+    /// Converts `cycles` to exact picoseconds via checked `u128` rational arithmetic (`zero` float drift).
+    ///
+    /// # Arguments
+    ///
+    /// * `cycles` - Hardware [`PmuCycleCount`] to convert.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LibTpuError::PmuSiliconRingCalibrationError`] if `scale_denominator == 0` or
+    /// the converted picosecond duration overflows `u64::MAX`.
+    pub fn checked_cycles_to_picoseconds(&self, cycles: PmuCycleCount) -> LibTpuResult<u64> {
+        let den = u128::from(self.scale_denominator.as_u64());
+        if den == 0 {
+            return Err(LibTpuError::pmu_silicon_ring_calibration_error(
+                self.device_id.0,
+                "cycles_to_picoseconds",
+                BAR0_CSR_PMU_RING_WATERMARK,
+                self.pll_frequency_khz.0,
+                self.ring_watermark.as_u32(),
+                String::from("PMU clock scale denominator is zero"),
+            ));
+        }
+        let prod =
+            u128::from(cycles.as_u64()).saturating_mul(u128::from(self.scale_numerator.as_u64()));
+        let ps_u128 = prod / den;
+        u64::try_from(ps_u128).map_err(|_| {
+            LibTpuError::pmu_silicon_ring_calibration_error(
+                self.device_id.0,
+                "cycles_to_picoseconds",
+                BAR0_CSR_PMU_RING_WATERMARK,
+                self.pll_frequency_khz.0,
+                self.ring_watermark.as_u32(),
+                format!("calibrated picoseconds {ps_u128} overflows u64"),
+            )
+        })
+    }
+
+    /// Converts `cycles` to calibrated wall-clock nanoseconds (`checked_cycles_to_picoseconds / 1_000`).
+    ///
+    /// # Arguments
+    ///
+    /// * `cycles` - Hardware [`PmuCycleCount`] to convert.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LibTpuError::PmuSiliconRingCalibrationError`] on zero denominator or overflow.
+    pub fn checked_cycles_to_nanoseconds(&self, cycles: PmuCycleCount) -> LibTpuResult<u64> {
+        Ok(self.checked_cycles_to_picoseconds(cycles)? / 1_000)
+    }
+
+    /// Anchors a BAR0 hardware cycle timestamp `event_cycle` onto a synchronized picosecond
+    /// `XEventProto::offset_ps` timeline relative to `self.bar0_cycle_anchor`.
+    ///
+    /// # Arguments
+    ///
+    /// * `event_cycle` - Hardware BAR0 cycle counter at event start.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LibTpuError::PmuSiliconRingCalibrationError`] if conversion overflows.
+    pub fn calibrated_event_offset_ps(&self, event_cycle: PmuCycleCount) -> LibTpuResult<i64> {
+        let delta_cycles = PmuCycleCount(
+            event_cycle
+                .as_u64()
+                .saturating_sub(self.bar0_cycle_anchor.as_u64()),
+        );
+        let delta_ps = self.checked_cycles_to_picoseconds(delta_cycles)?;
+        let anchor_ps = u128::from(self.host_monotonic_anchor_ns)
+            .saturating_mul(1_000)
+            .saturating_add(u128::from(delta_ps));
+        Ok(i64::try_from(anchor_ps).unwrap_or(i64::MAX))
+    }
+}
+
+/// Hardware/emulated BAR0 `PMU` CSR ring calibration port (`Phase 5` §8.2, `PmuRingCalibrationPort`).
+pub trait PmuRingCalibrationPort: Send + Sync {
+    /// Samples BAR0 PLL divider, PMU ring watermark, and overflow CSRs for `device_id` on `generation`.
+    ///
+    /// # Arguments
+    ///
+    /// * `device_id` - Logical TPU [`DeviceId`].
+    /// * `generation` - Target [`TpuGeneration`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LibTpuError::PmuSiliconRingCalibrationError`] on invalid PLL or ring overflow fault.
+    fn calibrate_pmu_ring(
+        &self,
+        device_id: DeviceId,
+        generation: TpuGeneration,
+    ) -> LibTpuResult<PmuRingCalibrationSnapshot>;
+}
+
+/// Deterministic BAR0 [`PmuRingCalibrationPort`] implementation supporting fault-injection for tests.
+#[derive(Debug, Clone, Copy)]
+pub struct SimulatedPmuRingCalibrationPort {
+    /// Optional explicit PLL frequency override in kHz (`None` uses generation reference PLL).
+    pub pll_override_khz: Option<u32>,
+    /// Simulated PMU ring watermark in slots.
+    pub watermark_slots: PmuRingWatermarkSlots,
+    /// Simulated PMU ring capacity in slots.
+    pub capacity_slots: PmuRingWatermarkSlots,
+    /// Simulated cumulative ring overflow count.
+    pub overflow_count: u32,
+    /// Synchronized host monotonic clock anchor in nanoseconds.
+    pub host_anchor_ns: u64,
+    /// Synchronized BAR0 cycle anchor.
+    pub bar0_anchor_cycles: PmuCycleCount,
+}
+
+impl Default for SimulatedPmuRingCalibrationPort {
+    fn default() -> Self {
+        Self {
+            pll_override_khz: None,
+            watermark_slots: PmuRingWatermarkSlots(64),
+            capacity_slots: PmuRingWatermarkSlots(DEFAULT_PMU_RING_CAPACITY_SLOTS),
+            overflow_count: 0,
+            host_anchor_ns: 1_000_000,
+            bar0_anchor_cycles: PmuCycleCount(1_000),
+        }
+    }
+}
+
+impl PmuRingCalibrationPort for SimulatedPmuRingCalibrationPort {
+    fn calibrate_pmu_ring(
+        &self,
+        device_id: DeviceId,
+        generation: TpuGeneration,
+    ) -> LibTpuResult<PmuRingCalibrationSnapshot> {
+        let raw_pll = self.pll_override_khz.unwrap_or_else(|| {
+            PmuRingCalibrationSnapshot::reference_pll_for_generation(generation).0
+        });
+        PmuRingCalibrationSnapshot::from_bar0_sample(
+            device_id,
+            raw_pll,
+            self.watermark_slots,
+            self.capacity_slots,
+            self.overflow_count,
+            self.host_anchor_ns,
+            self.bar0_anchor_cycles,
+        )
+    }
+}
+
 #[cfg(test)]
 #[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
@@ -2198,6 +2695,30 @@ mod tests {
                 mc_desc.supports_fp4_dual_chiplet,
                 generation == TpuGeneration::V7x
             );
+            let auth_desc = AuthenticatedHibFirmwareDescriptor::for_generation(generation);
+            let auth_img =
+                AuthenticatedHibFirmwareDescriptor::canonical_signed_firmware_image(generation);
+            assert_eq!(auth_desc.generation, generation);
+            assert_eq!(auth_desc.pci_device_id, generation.pcie_device_id());
+            assert!(
+                auth_desc
+                    .default_firmware_path
+                    .ends_with(auth_desc.firmware_filename)
+            );
+            assert_eq!(
+                auth_desc.expected_certificate_digest,
+                AuthenticatedHibFirmwareDescriptor::compute_certificate_digest(&auth_img)
+            );
+            assert_eq!(
+                auth_desc.hib_firmware_version_csr,
+                rmap.hib_firmware_version_csr()
+            );
+            assert_eq!(auth_desc.hib_auth_status_csr, rmap.hib_auth_status_csr());
+            assert_eq!(
+                auth_desc.hib_mgmt_doorbell_csr,
+                rmap.hib_mgmt_doorbell_csr()
+            );
+            assert_eq!(HIB_AUTH_STATUS_READY_MASK, 0x7);
         }
 
         let warn_only = IciLinkHealthFlags::PCS_ALIGN_LOCKED | IciLinkHealthFlags::FEC_SYMBOL_WARN;
@@ -2216,5 +2737,122 @@ mod tests {
         assert!(!pcs_fault.is_link_ready());
         assert!(pcs_fault.has_fault());
         assert_ne!(format!("{pcs_fault:?}"), "");
+
+        let dmabuf_feat = VfioDeviceFeatureDmaBufIoctl {
+            argsz: 40,
+            flags: VFIO_DEVICE_FEATURE_GET | VFIO_DEVICE_FEATURE_DMA_BUF,
+            region_index: 2,
+            open_flags: 0x2,
+            nr_ranges: 1,
+            reserved_pad: 0,
+            offset: 0x0020_0000,
+            length: 0x0040_0000,
+        };
+        assert_eq!(dmabuf_feat.flags, 0x0001_000A);
+        assert_eq!(VFIO_DEVICE_FEATURE_IOCTL, 0x3b75);
+        assert_eq!(PCI_EXT_CAP_ID_ACS, 0x000D);
+        assert_eq!(
+            PCI_ACS_CTRL_REQ_REDIRECT | PCI_ACS_CTRL_UPSTREAM_FWD,
+            0x000C
+        );
+
+        // Phase 5 §8.2: Verify `PmuRingCalibrationPort` exact u128 rational calibration & error branches
+        let sim_port = SimulatedPmuRingCalibrationPort::default();
+        for (tpu_gen, expected_khz) in [
+            (TpuGeneration::V2, 700_000_u32),
+            (TpuGeneration::V3, 700_000),
+            (TpuGeneration::V4, 700_000),
+            (TpuGeneration::V4Lite, 700_000),
+            (TpuGeneration::V5e, 750_000),
+            (TpuGeneration::V5p, 950_000),
+            (TpuGeneration::V6e, 1_150_000),
+            (TpuGeneration::V7x, 1_300_000),
+        ] {
+            let cal = sim_port.calibrate_pmu_ring(DeviceId(0), tpu_gen).unwrap_or(
+                PmuRingCalibrationSnapshot {
+                    device_id: DeviceId(0),
+                    pll_frequency_khz: PllFrequencyKhz(expected_khz),
+                    ring_watermark: PmuRingWatermarkSlots(0),
+                    ring_capacity: PmuRingWatermarkSlots(DEFAULT_PMU_RING_CAPACITY_SLOTS),
+                    ring_overflow_count: 0,
+                    scale_numerator: PmuClockScaleNumerator(1),
+                    scale_denominator: PmuClockScaleDenominator(1),
+                    host_monotonic_anchor_ns: 0,
+                    bar0_cycle_anchor: PmuCycleCount(0),
+                },
+            );
+            assert_eq!(cal.pll_frequency_khz.0, expected_khz);
+            // `expected_khz` cycles == exactly `1_000_000_000` picoseconds (`1` ms = `1_000_000` ns)!
+            assert_eq!(
+                cal.checked_cycles_to_picoseconds(PmuCycleCount(u64::from(expected_khz))),
+                Ok(1_000_000_000)
+            );
+            assert_eq!(
+                cal.checked_cycles_to_nanoseconds(PmuCycleCount(u64::from(expected_khz))),
+                Ok(1_000_000)
+            );
+            assert!(
+                cal.calibrated_event_offset_ps(PmuCycleCount(1_000 + u64::from(expected_khz)))
+                    .is_ok()
+            );
+        }
+
+        // Error branches: zero PLL, watermark > capacity, zero denominator, and u64 picosecond overflow
+        let bad_pll_port = SimulatedPmuRingCalibrationPort {
+            pll_override_khz: Some(0),
+            ..SimulatedPmuRingCalibrationPort::default()
+        };
+        assert!(matches!(
+            bad_pll_port.calibrate_pmu_ring(DeviceId(0), TpuGeneration::V5p),
+            Err(LibTpuError::PmuSiliconRingCalibrationError(_))
+        ));
+        let zero_cap_port = SimulatedPmuRingCalibrationPort {
+            watermark_slots: PmuRingWatermarkSlots(0),
+            capacity_slots: PmuRingWatermarkSlots(0),
+            ..SimulatedPmuRingCalibrationPort::default()
+        };
+        assert!(matches!(
+            zero_cap_port.calibrate_pmu_ring(DeviceId(0), TpuGeneration::V6e),
+            Err(LibTpuError::PmuSiliconRingCalibrationError(_))
+        ));
+        let overflow_ring_port = SimulatedPmuRingCalibrationPort {
+            watermark_slots: PmuRingWatermarkSlots(8_192),
+            capacity_slots: PmuRingWatermarkSlots(4_096),
+            ..SimulatedPmuRingCalibrationPort::default()
+        };
+        assert!(matches!(
+            overflow_ring_port.calibrate_pmu_ring(DeviceId(0), TpuGeneration::V6e),
+            Err(LibTpuError::PmuSiliconRingCalibrationError(_))
+        ));
+        assert_eq!(
+            Ok(PmuRingCalibrationSnapshot::default_for_generation(
+                DeviceId(0),
+                TpuGeneration::V6e,
+            )),
+            sim_port.calibrate_pmu_ring(DeviceId(0), TpuGeneration::V6e)
+        );
+        let zero_den_snap = PmuRingCalibrationSnapshot {
+            device_id: DeviceId(0),
+            pll_frequency_khz: PllFrequencyKhz(950_000),
+            ring_watermark: PmuRingWatermarkSlots(1),
+            ring_capacity: PmuRingWatermarkSlots(4096),
+            ring_overflow_count: 0,
+            scale_numerator: PmuClockScaleNumerator(u64::MAX),
+            scale_denominator: PmuClockScaleDenominator(0),
+            host_monotonic_anchor_ns: 0,
+            bar0_cycle_anchor: PmuCycleCount(0),
+        };
+        assert!(matches!(
+            zero_den_snap.checked_cycles_to_picoseconds(PmuCycleCount(10)),
+            Err(LibTpuError::PmuSiliconRingCalibrationError(_))
+        ));
+        let u64_ovf_snap = PmuRingCalibrationSnapshot {
+            scale_denominator: PmuClockScaleDenominator(1),
+            ..zero_den_snap
+        };
+        assert!(matches!(
+            u64_ovf_snap.checked_cycles_to_picoseconds(PmuCycleCount(u64::MAX)),
+            Err(LibTpuError::PmuSiliconRingCalibrationError(_))
+        ));
     }
 }

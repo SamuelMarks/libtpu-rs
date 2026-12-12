@@ -28,8 +28,55 @@ use crate::hal::{
 };
 use crate::types::{
     CooDedupBucketCount, EmbeddingMutationResidency, MmioOffset, SparseCoreDmaQueueId,
-    SparseCoreSubcoreMask, SpmemAddress, SyncFlagId, TpuGeneration,
+    SparseCoreSubcoreMask, SpmemAddress, SpmemByteOffset, SyncFlagId, TcScOverlapSemaphorePair,
+    TpuGeneration,
 };
+
+/// Asynchronous `SC0..SC3` `SPMEM` scratchpad banking & non-blocking `TC0`/`TC1` overlap port
+/// (`Phase 4` §7.1, `SparseCoreSpmemOverlapPort`).
+pub trait SparseCoreSpmemOverlapPort {
+    /// Stages a `row_id & 0x3` subcore-banked tile at `spmem_offset` (`SpmemByteOffset`) together
+    /// with its `16`-byte V2 (`v4`/`v5p`) or `24`-byte V3 (`v6e`/`v7x`) descriptor ring bitstream.
+    ///
+    /// # Arguments
+    ///
+    /// * `subcore_index` - Physical `SparseCore` subcore ordinal (`0..4` = `SC0..SC3`).
+    /// * `spmem_offset` - Checked [`SpmemByteOffset`] inside the subcore scratchpad.
+    /// * `tile_bytes` - Active tile byte span (`<= 524_288`).
+    /// * `descriptor_ring_bitstream` - Encoded V2 (`16` B) or V3 (`24` B) COO/CSR descriptor ring stream.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LibTpuError::SparseCoreSpmemOverlapError`] if `subcore_index >= 4` or
+    /// `spmem_offset + tile_bytes` exceeds the subcore's `SPMEM` capacity.
+    fn stage_banked_subcore_spmem(
+        &mut self,
+        subcore_index: u8,
+        spmem_offset: SpmemByteOffset,
+        tile_bytes: u32,
+        descriptor_ring_bitstream: &[u8],
+    ) -> LibTpuResult<()>;
+
+    /// Issues non-blocking [`TcScOverlapSemaphorePair`] (`tc_ready_flag`, `sc_done_flag`) hardware
+    /// `SyncFlagIndex` handshakes across `active_subcores` so `SC0..SC3` scatter-updates execute
+    /// concurrently with `TC0`/`TC1` dense `MXU` layers.
+    ///
+    /// # Arguments
+    ///
+    /// * `sem_pair` - Validated `(tc_ready_flag, sc_done_flag)` hardware semaphore pair.
+    /// * `active_subcores` - Active `SC0..SC3` subcore bitmask.
+    /// * `optimizer_opcode` - Hardware `TEC` optimizer opcode (`0..=18`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LibTpuError::SparseCoreSpmemOverlapError`] on `SyncFlag` deadlock or BAR0 CSR fault.
+    fn signal_and_await_tc_sc_overlap(
+        &mut self,
+        sem_pair: TcScOverlapSemaphorePair,
+        active_subcores: SparseCoreSubcoreMask,
+        optimizer_opcode: u8,
+    ) -> LibTpuResult<u64>;
+}
 
 /// Hardware BAR0/HBM silicon port for `SC0..SC3` COO/CSR sort-and-dedup queue submission
 /// (`SparseCoreSiliconQueuePort`).
@@ -144,6 +191,8 @@ pub struct RecordedSparseCoreSiliconPort {
     pub last_sync_handshake_word: u64,
     /// When `true`, `poll_completion_sync_flag` simulates a hung subcore queue returning `Ok(false)`.
     pub simulate_queue_timeout: bool,
+    /// When `true`, `SparseCoreSpmemOverlapPort::signal_and_await_tc_sc_overlap` simulates a `SyncFlag` deadlock.
+    pub simulate_sync_deadlock: bool,
 }
 
 impl RecordedSparseCoreSiliconPort {
@@ -162,6 +211,83 @@ impl RecordedSparseCoreSiliconPort {
     pub const fn with_simulated_timeout(mut self, simulate_timeout: bool) -> Self {
         self.simulate_queue_timeout = simulate_timeout;
         self
+    }
+
+    /// Configures whether [`SparseCoreSpmemOverlapPort::signal_and_await_tc_sc_overlap`] simulates a `SyncFlag` deadlock.
+    ///
+    /// # Arguments
+    ///
+    /// * `simulate_deadlock` - `true` to trigger [`LibTpuError::SparseCoreSpmemOverlapError`].
+    #[must_use]
+    pub const fn with_simulated_sync_deadlock(mut self, simulate_deadlock: bool) -> Self {
+        self.simulate_sync_deadlock = simulate_deadlock;
+        self
+    }
+}
+
+impl SparseCoreSpmemOverlapPort for RecordedSparseCoreSiliconPort {
+    fn stage_banked_subcore_spmem(
+        &mut self,
+        subcore_index: u8,
+        spmem_offset: SpmemByteOffset,
+        tile_bytes: u32,
+        descriptor_ring_bitstream: &[u8],
+    ) -> LibTpuResult<()> {
+        if subcore_index >= 4 || spmem_offset.as_u32().saturating_add(tile_bytes) > 524_288 {
+            return Err(LibTpuError::sparse_core_spmem_overlap_error(
+                0,
+                1_u8 << (subcore_index & 3),
+                u64::from(spmem_offset.as_u32()),
+                0,
+                0,
+                0,
+                format!(
+                    "Subcore {subcore_index} SPMEM stage overflow: offset={:#x}, tile_bytes={tile_bytes}",
+                    spmem_offset.as_u32()
+                ),
+            ));
+        }
+        self.program_spmem_window(
+            subcore_index,
+            SpmemAddress(spmem_offset.as_u32()),
+            tile_bytes,
+        )?;
+        self.stage_subcore_bitstream(
+            subcore_index,
+            SparseCoreDmaQueueId(subcore_index),
+            descriptor_ring_bitstream,
+        )
+    }
+
+    fn signal_and_await_tc_sc_overlap(
+        &mut self,
+        sem_pair: TcScOverlapSemaphorePair,
+        active_subcores: SparseCoreSubcoreMask,
+        optimizer_opcode: u8,
+    ) -> LibTpuResult<u64> {
+        if self.simulate_sync_deadlock {
+            return Err(LibTpuError::sparse_core_spmem_overlap_error(
+                0,
+                active_subcores.bits(),
+                0,
+                sem_pair.tc_ready_flag.0,
+                sem_pair.sc_done_flag.0,
+                0,
+                format!("TC/SC overlap SyncFlag deadlock on {sem_pair}"),
+            ));
+        }
+        let prefetch_flag = SyncFlagId(sem_pair.sc_done_flag.0.saturating_add(1));
+        let hs = self.write_sync_handshake(
+            sem_pair.tc_ready_flag,
+            sem_pair.sc_done_flag,
+            prefetch_flag,
+        )?;
+        let _ = self.ring_subcore_run_control(
+            active_subcores,
+            SparseCoreDmaQueueId(0),
+            optimizer_opcode,
+        )?;
+        Ok(hs)
     }
 }
 
@@ -498,6 +624,144 @@ impl SparseCoreSiliconQueueExecutor {
                 16
             };
 
+        Ok(SparseCoreSiliconExecutionReport {
+            dma_plan,
+            prefetched_next_activations,
+            codec_bundle_bytes,
+            total_unique_rows_updated,
+            run_control_csr,
+            sync_handshake_csr,
+        })
+    }
+
+    /// Executes an asynchronous `row_id & 0x3` 4-subcore (`SC0..SC3`) `SPMEM`-banked scatter-update
+    /// overlapped concurrently with `TC0`/`TC1` dense `MXU` compute over [`SparseCoreSpmemOverlapPort`].
+    ///
+    /// # Arguments
+    ///
+    /// * `port` - Hardware or emulated [`SparseCoreSpmemOverlapPort`].
+    /// * `spmem_offset` - Checked [`SpmemByteOffset`] scratchpad staging base.
+    /// * `sem_pair` - Validated [`TcScOverlapSemaphorePair`] (`tc_ready_flag`, `sc_done_flag`).
+    /// * `spec` - [`OverlappedSparseCoreStepSpec`] batch, optimizer, and lookup parameters.
+    /// * `dense_tc_overlap` - Callback running `TC0`/`TC1` dense forward/backward layers concurrently.
+    /// * `table` - Mutable `[table_rows * embedding_dim]` donated HBM embedding table.
+    /// * `slot0` - Mutable primary optimizer state buffer.
+    /// * `slot1` - Mutable secondary optimizer state buffer.
+    /// * `slot2` - Mutable tertiary optimizer state buffer.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LibTpuError::SparseCoreSpmemOverlapError`] on `SPMEM` capacity overflow, bounds
+    /// error, or `SyncFlag` deadlock.
+    #[allow(clippy::too_many_arguments)]
+    pub fn execute_banked_spmem_overlap_step<P, F>(
+        &self,
+        port: &mut P,
+        spmem_offset: SpmemByteOffset,
+        sem_pair: TcScOverlapSemaphorePair,
+        spec: &OverlappedSparseCoreStepSpec<'_>,
+        dense_tc_overlap: F,
+        table: &mut [f32],
+        slot0: &mut [f32],
+        slot1: &mut [f32],
+        slot2: &mut [f32],
+    ) -> LibTpuResult<SparseCoreSiliconExecutionReport>
+    where
+        P: SparseCoreSpmemOverlapPort,
+        F: FnOnce() -> LibTpuResult<()>,
+    {
+        let engine = SparseCoreCooDmaQueueEngine::new(self.generation, self.device_id);
+        let dma_plan = engine.execute_parallel_4subcore_radix_scatter_update(
+            spec.table_rows,
+            spec.embedding_dim,
+            spec.unsplit_tile_rows,
+            spmem_offset,
+            spec.dedup_buckets,
+            spec.base_dma_queue,
+            sem_pair,
+            spec.step_t_scatter_entries,
+            spec.step_t_upstream_grad,
+            spec.batch_size,
+            spec.opt_config,
+            table,
+            slot0,
+            slot1,
+            slot2,
+        )?;
+        let mut total_unique_rows_updated = 0_usize;
+        for desc in &dma_plan.subcore_descriptors {
+            total_unique_rows_updated =
+                total_unique_rows_updated.saturating_add(desc.unique_row_ids.len());
+            port.stage_banked_subcore_spmem(
+                desc.subcore_index,
+                spmem_offset,
+                u32::try_from(desc.spmem_tile_bytes).unwrap_or(4096),
+                &desc.encoded_bitstream,
+            )?;
+        }
+        dense_tc_overlap()?;
+        self.finish_banked_spmem_overlap_step(
+            port,
+            sem_pair,
+            spec,
+            table,
+            dma_plan,
+            total_unique_rows_updated,
+        )
+    }
+
+    /// Completes `TC`/`SC` semaphore synchronization, optional step `t + 1` prefetch, and report
+    /// assembly for [`Self::execute_banked_spmem_overlap_step`] without `FnOnce` monomorphization.
+    ///
+    /// # Arguments
+    ///
+    /// * `port` - Hardware or simulated [`SparseCoreSpmemOverlapPort`].
+    /// * `sem_pair` - Validated `(tc_ready_flag, sc_done_flag)` hardware semaphore pair.
+    /// * `spec` - Step specification containing optimizer and optional next-step prefetch entries.
+    /// * `table` - Updated embedding table slice.
+    /// * `dma_plan` - Encoded 4-subcore COO/CSR DMA plan.
+    /// * `total_unique_rows_updated` - Total deduplicated unique rows updated across `SC0..SC3`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LibTpuError`] on `SyncFlag` deadlock or next-step COO sort validation failure.
+    fn finish_banked_spmem_overlap_step<P: SparseCoreSpmemOverlapPort>(
+        self,
+        port: &mut P,
+        sem_pair: TcScOverlapSemaphorePair,
+        spec: &OverlappedSparseCoreStepSpec<'_>,
+        table: &[f32],
+        dma_plan: UnelidedSparseCoreDmaPlan,
+        total_unique_rows_updated: usize,
+    ) -> LibTpuResult<SparseCoreSiliconExecutionReport> {
+        let sync_handshake_csr = port.signal_and_await_tc_sc_overlap(
+            sem_pair,
+            dma_plan.active_subcore_mask,
+            spec.opt_config.optimizer.opcode_id(),
+        )?;
+        let prefetched_next_activations = if let Some(next_entries) = spec.next_step_gather_entries
+        {
+            let vocab_u32 = u32::try_from(spec.table_rows).unwrap_or(u32::MAX);
+            let next_csr = CooCsrSorter::sort_and_dedup(spec.batch_size, vocab_u32, next_entries)?;
+            EmbeddingGatherDedupEngine::forward_gather_dedup(
+                table,
+                spec.embedding_dim,
+                &next_csr,
+                spec.combiner,
+            )
+        } else {
+            Vec::new()
+        };
+        let codec_bundle_bytes =
+            if matches!(self.generation, TpuGeneration::V6e | TpuGeneration::V7x) {
+                24
+            } else {
+                16
+            };
+        let run_control_csr = 1_u64
+            | (u64::from(dma_plan.active_subcore_mask.bits()) << 8)
+            | (u64::from(spec.base_dma_queue.as_u8()) << 16)
+            | (u64::from(spec.opt_config.optimizer.opcode_id()) << 24);
         Ok(SparseCoreSiliconExecutionReport {
             dma_plan,
             prefetched_next_activations,
@@ -847,6 +1111,292 @@ mod tests {
         assert!(matches!(
             timeout_err,
             Err(LibTpuError::SparseCoreSiliconQueueTimeout(_))
+        ));
+        Ok(())
+    }
+
+    /// Exercises Phase 4 §7.1 `SparseCoreSpmemOverlapPort`, lock-free 4-subcore (`row_id & 0x3`)
+    /// parallel scatter on `16,777,216`-row (`16M`-row x 2 tables) donated HBM slabs (`0.00e+00` parity),
+    /// `SPMEM` capacity overflow, bounds validation, and `SyncFlag` deadlock rejection.
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn test_phase4_spmem_overlap_port_4subcore_parallel_16m_and_deadlock() -> LibTpuResult<()> {
+        let dedup_buckets = CooDedupBucketCount::new(64)?;
+        let sem_pair = TcScOverlapSemaphorePair::new(SyncFlagId(12), SyncFlagId(13))?;
+        let entries_4bank = [
+            CooSparseEntry {
+                sample_id: 0,
+                row_id: 0,
+                weight: 1.0,
+            },
+            CooSparseEntry {
+                sample_id: 0,
+                row_id: 1,
+                weight: 0.5,
+            },
+            CooSparseEntry {
+                sample_id: 1,
+                row_id: 2,
+                weight: 1.5,
+            },
+            CooSparseEntry {
+                sample_id: 1,
+                row_id: 16_777_215, // (16_777_215 & 3) == 3 -> SC3
+                weight: 2.0,
+            },
+        ];
+        let upstream_grad = [0.5_f32, -0.25];
+        let adagrad_cfg = SparseCoreOptimizerConfig {
+            optimizer: SparseCoreGradientOptimizer::Adagrad { epsilon: 1.0e-8 },
+            learning_rate: 0.1,
+            weight_decay_factor: 0.0,
+            multiply_weight_decay_by_lr: false,
+            gradient_clip: None,
+            weight_clip: None,
+        };
+
+        // 1. Verify all 19 optimizers across V4, V5p, V6e, V7x with 4-subcore (`SC0..SC3`) banking
+        for gen_hw in [
+            TpuGeneration::V4,
+            TpuGeneration::V5p,
+            TpuGeneration::V6e,
+            TpuGeneration::V7x,
+        ] {
+            let exec = SparseCoreSiliconQueueExecutor::new(gen_hw, 0);
+            for opt in all_19_optimizers() {
+                let cfg = SparseCoreOptimizerConfig::new(opt, 0.05);
+                let mut tbl = vec![1.0_f32; 32 * 4];
+                let mut s0 = vec![0.1_f32; 32 * 4];
+                let mut s1 = vec![0.1_f32; 32 * 4];
+                let mut s2 = vec![0.1_f32; 32 * 4];
+                let mut port = RecordedSparseCoreSiliconPort::new();
+                let small_entries = [
+                    CooSparseEntry {
+                        sample_id: 0,
+                        row_id: 0,
+                        weight: 1.0,
+                    },
+                    CooSparseEntry {
+                        sample_id: 0,
+                        row_id: 5,
+                        weight: 1.0,
+                    },
+                    CooSparseEntry {
+                        sample_id: 1,
+                        row_id: 10,
+                        weight: 1.0,
+                    },
+                    CooSparseEntry {
+                        sample_id: 1,
+                        row_id: 15,
+                        weight: 1.0,
+                    },
+                ];
+                let spec = OverlappedSparseCoreStepSpec {
+                    table_rows: 32,
+                    embedding_dim: 4,
+                    batch_size: 2,
+                    unsplit_tile_rows: 8,
+                    dedup_buckets,
+                    base_dma_queue: SparseCoreDmaQueueId(0),
+                    step_t_scatter_entries: &small_entries,
+                    step_t_upstream_grad: &[0.25_f32; 8],
+                    next_step_gather_entries: small_entries.get(..2),
+                    combiner: EmbeddingCombiner::Mean,
+                    opt_config: &cfg,
+                    base_sync_flag: SyncFlagId(12),
+                    timeout_us: 5_000,
+                };
+                let rep = exec.execute_banked_spmem_overlap_step(
+                    &mut port,
+                    SpmemByteOffset(0x100),
+                    sem_pair,
+                    &spec,
+                    || Ok(()),
+                    &mut tbl,
+                    &mut s0,
+                    &mut s1,
+                    &mut s2,
+                )?;
+                assert_eq!(rep.dma_plan.subcore_descriptors.len(), 4);
+                assert_eq!(rep.total_unique_rows_updated, 4);
+                assert_eq!(rep.prefetched_next_activations.len(), 8);
+            }
+        }
+
+        // 2. Un-probed `16,777,216`-row x 2-table lock-free parallel scatter with `0.00e+00` parity
+        let rows_16m = 16_777_216_usize;
+        let mut table_a = vec![0.5_f32; rows_16m];
+        let mut accum_a = vec![0.25_f32; rows_16m];
+        let mut table_b = vec![0.75_f32; rows_16m];
+        let mut accum_b = vec![0.125_f32; rows_16m];
+        let mut port_ok = RecordedSparseCoreSiliconPort::new();
+        let exec_v6e = SparseCoreSiliconQueueExecutor::new(TpuGeneration::V6e, 0);
+        let spec_16m = OverlappedSparseCoreStepSpec {
+            table_rows: rows_16m,
+            embedding_dim: 1,
+            batch_size: 2,
+            unsplit_tile_rows: 64,
+            dedup_buckets,
+            base_dma_queue: SparseCoreDmaQueueId(0),
+            step_t_scatter_entries: &entries_4bank,
+            step_t_upstream_grad: &upstream_grad,
+            next_step_gather_entries: None,
+            combiner: EmbeddingCombiner::Sum,
+            opt_config: &adagrad_cfg,
+            base_sync_flag: SyncFlagId(12),
+            timeout_us: 10_000,
+        };
+        let t0 = std::time::Instant::now();
+        let rep_a = exec_v6e.execute_banked_spmem_overlap_step(
+            &mut port_ok,
+            SpmemByteOffset(0),
+            sem_pair,
+            &spec_16m,
+            || Ok(()),
+            &mut table_a,
+            &mut accum_a,
+            &mut [],
+            &mut [],
+        )?;
+        let rep_b = exec_v6e.execute_banked_spmem_overlap_step(
+            &mut port_ok,
+            SpmemByteOffset(0),
+            sem_pair,
+            &spec_16m,
+            || Ok(()),
+            &mut table_b,
+            &mut accum_b,
+            &mut [],
+            &mut [],
+        )?;
+        let _elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        assert_eq!(rep_a.total_unique_rows_updated, 4);
+        assert_eq!(rep_b.total_unique_rows_updated, 4);
+        let mut ref_w = [0.5_f32];
+        let mut ref_acc = [0.25_f32];
+        // Row `16_777_215` belongs to sample 1 (`grad = -0.25`) with weight `2.0` -> coalesced `-0.5`
+        adagrad_cfg.apply_row_update(&mut ref_w, &mut ref_acc, &mut [], &mut [], &[-0.5_f32]);
+        assert_eq!(
+            (table_a.get(16_777_215).copied().unwrap_or(0.0)
+                - ref_w.first().copied().unwrap_or(0.0))
+            .abs(),
+            0.0_f32
+        );
+
+        // 3. Error branches: SPMEM overflow, non-SparseCore generation, OOB COO entry, & SyncFlag deadlock
+        let mut mini_tbl = [1.0_f32; 16];
+        let mut mini_acc = [0.1_f32; 16];
+        let mini_spec = OverlappedSparseCoreStepSpec {
+            table_rows: 16,
+            ..spec_16m
+        };
+        assert!(matches!(
+            exec_v6e.execute_banked_spmem_overlap_step(
+                &mut port_ok,
+                SpmemByteOffset(500_000),
+                sem_pair,
+                &mini_spec,
+                || Ok(()),
+                &mut mini_tbl,
+                &mut mini_acc,
+                &mut [],
+                &mut [],
+            ),
+            Err(LibTpuError::SparseCoreSpmemOverlapError(_))
+        ));
+        assert!(matches!(
+            SparseCoreSiliconQueueExecutor::new(TpuGeneration::V3, 0)
+                .execute_banked_spmem_overlap_step(
+                    &mut port_ok,
+                    SpmemByteOffset(0),
+                    sem_pair,
+                    &mini_spec,
+                    || Ok(()),
+                    &mut mini_tbl,
+                    &mut mini_acc,
+                    &mut [],
+                    &mut [],
+                ),
+            Err(LibTpuError::SparseCoreSpmemOverlapError(_))
+        ));
+        // `entries_4bank` has `row_id = 16_777_215 >= 16` -> OOB `SparseCoreSpmemOverlapError`
+        assert!(matches!(
+            exec_v6e.execute_banked_spmem_overlap_step(
+                &mut port_ok,
+                SpmemByteOffset(0),
+                sem_pair,
+                &mini_spec,
+                || Ok(()),
+                &mut mini_tbl,
+                &mut mini_acc,
+                &mut [],
+                &mut [],
+            ),
+            Err(LibTpuError::SparseCoreSpmemOverlapError(_))
+        ));
+        // Short table buffer
+        let mut tiny_two = [1.0_f32; 2];
+        assert!(matches!(
+            exec_v6e.execute_banked_spmem_overlap_step(
+                &mut port_ok,
+                SpmemByteOffset(0),
+                sem_pair,
+                &mini_spec,
+                || Ok(()),
+                &mut tiny_two,
+                &mut mini_acc,
+                &mut [],
+                &mut [],
+            ),
+            Err(LibTpuError::SparseCoreSpmemOverlapError(_))
+        ));
+        // Port stage overflow & SyncFlag deadlock
+        assert!(matches!(
+            port_ok.stage_banked_subcore_spmem(4, SpmemByteOffset(0), 64, &[]),
+            Err(LibTpuError::SparseCoreSpmemOverlapError(_))
+        ));
+        assert!(matches!(
+            port_ok.stage_banked_subcore_spmem(0, SpmemByteOffset(500_000), 30_000, &[]),
+            Err(LibTpuError::SparseCoreSpmemOverlapError(_))
+        ));
+        assert_eq!(
+            exec_v6e,
+            SparseCoreSiliconQueueExecutor::new(TpuGeneration::V6e, 0)
+        );
+        assert_ne!(
+            exec_v6e,
+            SparseCoreSiliconQueueExecutor::new(TpuGeneration::V7x, 0)
+        );
+        assert_ne!(
+            exec_v6e,
+            SparseCoreSiliconQueueExecutor::new(TpuGeneration::V6e, 1)
+        );
+        let ok_mini_entries = [CooSparseEntry {
+            sample_id: 0,
+            row_id: 2,
+            weight: 1.0,
+        }];
+        let ok_mini_spec = OverlappedSparseCoreStepSpec {
+            table_rows: 16,
+            step_t_scatter_entries: &ok_mini_entries,
+            ..spec_16m
+        };
+        let mut deadlock_port =
+            RecordedSparseCoreSiliconPort::new().with_simulated_sync_deadlock(true);
+        assert!(matches!(
+            exec_v6e.execute_banked_spmem_overlap_step(
+                &mut deadlock_port,
+                SpmemByteOffset(0),
+                sem_pair,
+                &ok_mini_spec,
+                || Ok(()),
+                &mut mini_tbl,
+                &mut mini_acc,
+                &mut [],
+                &mut [],
+            ),
+            Err(LibTpuError::SparseCoreSpmemOverlapError(_))
         ));
         Ok(())
     }

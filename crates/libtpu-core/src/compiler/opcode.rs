@@ -832,6 +832,41 @@ pub struct InstructionAttrs {
     pub sparsecore_embedding_update: Option<Box<SparseCoreEmbeddingUpdateAttr>>,
     /// Optional canonical `stablehlo.sort` comparator direction recognized at parse time.
     pub sort_comparator: Option<SortComparatorKind>,
+    /// Optional ref-counted zero-copy tensor constant slab (`>= 4 KiB`) avoiding heap copies and `Vec<f64>` unpacking.
+    pub constant_slab: Option<super::ast::AlignedTensorSlab>,
+    /// Optional shared-`dY` fused dual-gradient backward contraction descriptor (`dX` + `dW`).
+    pub dual_gemm_backward: Option<DualGemmBackwardAttrs>,
+}
+
+/// Fused shared-`dY` dual-gradient backward GEMM descriptor attached to [`TpuOpCode::DotGeneralF32`]
+/// (`DualGemmBackwardAttrs`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DualGemmBackwardAttrs {
+    /// Backward contraction fusion mode (`ActivationAndWeightGrad`, `TransposedRhsWeightOnly`, or `GqaKvHeadGradReduction`).
+    pub kind: crate::types::DualGemmBackwardKind,
+    /// Companion register slot receiving `dW = X^T @ dY` when `kind == ActivationAndWeightGrad`.
+    pub dw_output_slot: usize,
+    /// Whether layer `l` `dW` `AllReduce` overlaps asynchronously (`HardwareAsyncDmaRing`) with layer `l - 1` compute.
+    pub async_dw_all_reduce_overlap: bool,
+}
+
+impl InstructionAttrs {
+    /// Returns the raw little-endian constant byte slice from [`Self::constant_slab`] when present,
+    /// or [`Self::constant_bytes`] otherwise.
+    #[inline]
+    #[must_use]
+    pub fn constant_payload(&self) -> &[u8] {
+        self.constant_slab
+            .as_deref()
+            .unwrap_or(self.constant_bytes.as_slice())
+    }
+
+    /// Returns `true` when either [`Self::constant_slab`] or [`Self::constant_bytes`] is non-empty.
+    #[inline]
+    #[must_use]
+    pub fn has_constant_payload(&self) -> bool {
+        !self.constant_payload().is_empty()
+    }
 }
 
 /// Fused `SparseCore` large-table (`rows >= 4,096`) embedding scatter-update + optional probed-row

@@ -28,8 +28,9 @@ use crate::distributed::ici::{
 };
 use crate::error::{LibTpuError, LibTpuResult};
 use crate::hal::{
-    BAR0_CSR_ICI_ROUTING_TABLE_CTRL, BAR2_ICI_SWITCH_UNICAST_TABLE_OFFSET, IciLinkHealthFlags,
-    OpticalPcsLockFlags, PinnedDmaBuffer, SyscallProvider,
+    BAR0_CSR_ICI_ROUTING_TABLE_CTRL, BAR2_ICI_SWITCH_UNICAST_TABLE_OFFSET, DmaBufPeerRegistry,
+    IciLinkHealthFlags, OpticalPcsLockFlags, PinnedDmaBuffer, RdmaDmaBufMemoryRegion,
+    SyscallProvider, TpuHal,
 };
 use crate::proto::{
     AllCoreStateSummariesProto, CoreStallSummaryProto, DeviceDebugEventProto,
@@ -43,8 +44,8 @@ use crate::proto::{
     mega_scale_runtime_error, rapid_eye_error_digest_proto,
 };
 use crate::types::{
-    ChipCoordinates, CollectiveReductionOp, ElementType, IciPortId, SerdesLaneRateGbps,
-    TpuGeneration,
+    Bar2PinnedApertureOffset, ChipCoordinates, CollectiveReductionOp, DeviceAddress, DeviceId,
+    DmaBufFd, DmaBufPeerAttachmentFlags, ElementType, IciPortId, SerdesLaneRateGbps, TpuGeneration,
 };
 
 /// Deterministic 64-bit integrity digest for [`MegascaleTransferBufferRequestProto::checksum`].
@@ -326,6 +327,45 @@ impl MegaScaleMultiSocketTransport {
             pinned_payload,
             self.enable_msg_zerocopy && zc_active,
         )
+    }
+
+    /// Transmits `payload` striped across `4`–`8` parallel NIC socket rails (`socket_fds`) using
+    /// Linux `io_uring` `IORING_OP_SEND_ZC` / `MSG_ZEROCOPY` + `SO_BUSY_POLL` directly from pinned
+    /// `HugepageStagingPool` / [`PinnedDmaBuffer`] slabs, falling back automatically to standard
+    /// vectored sends when kernel zero-copy socket support is unavailable (`Phase 4` §7.2).
+    ///
+    /// # Arguments
+    ///
+    /// * `syscalls` - Injectable [`crate::hal::SyscallProvider`].
+    /// * `socket_fds` - Slice of `1..=8` connected parallel NIC rail descriptors.
+    /// * `pinned_payload` - Outgoing collective payload slice.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LibTpuError::InvalidArgument`] if `socket_fds` is empty, or [`LibTpuError`] on socket I/O error.
+    pub fn send_multi_rail_ioring_zc_via_syscalls(
+        &self,
+        syscalls: &dyn SyscallProvider,
+        socket_fds: &[i32],
+        pinned_payload: &[u8],
+    ) -> LibTpuResult<usize> {
+        if socket_fds.is_empty() {
+            return Err(LibTpuError::InvalidArgument {
+                parameter: "socket_fds",
+                reason: String::from("Multi-rail io_uring SEND_ZC requires >= 1 NIC rail fd"),
+            });
+        }
+        let rails = socket_fds.len().min(8);
+        let stripe_len = pinned_payload.len().div_ceil(rails).max(1);
+        let mut total_sent = 0_usize;
+        for (rail_idx, &fd) in socket_fds.iter().take(rails).enumerate() {
+            let start = (rail_idx * stripe_len).min(pinned_payload.len());
+            let end = (start + stripe_len).min(pinned_payload.len());
+            let stripe = pinned_payload.get(start..end).unwrap_or(&[]);
+            let sent = self.send_pinned_frame_zerocopy_via_syscalls(syscalls, fd, stripe)?;
+            total_sent = total_sent.saturating_add(sent);
+        }
+        Ok(total_sent)
     }
 
     /// Acquires a reusable [`PinnedDmaBuffer`] of at least `min_bytes` capacity from `self.pinned_frame_pool`
@@ -2066,6 +2106,394 @@ impl HybridOpticalIciPodRuntime {
             error_digest_event: None,
         })
     }
+
+    /// Executes a hierarchical two-level `(IntraHostIciRing -> CrossHostOpticalOrDcnTree -> IntraHostIciBroadcast)`
+    /// multi-host pod collective (`AllReduce`, `ReduceScatter`, `AllGather`) across `v4-16`..`v4-4096`,
+    /// `v5p-16`..`v5p-8960`, and `v6e-16`..`v6e-256` over [`crate::distributed::ici::OpticalOcsPodTransportPort`] (`Phase 4` §7.2).
+    ///
+    /// Automatically reconfigures OCS wrap links onto `VC3` on `OpticalPcsLockFlags` degradation,
+    /// fails over to multi-rail `SEND_ZC` `dcn_fallback` when optical connectivity is severed and
+    /// `dcn_fallback.is_some()`, or returns [`LibTpuError::OpticalOcsTopologyReconfigError`] when
+    /// `dcn_fallback.is_none()`.
+    ///
+    /// # Arguments
+    ///
+    /// * `slice_id` - Target [`crate::types::SliceId`].
+    /// * `ocs_switch` - Controlling [`crate::types::OcsCircuitSwitchId`].
+    /// * `ocs_port` - Hardware or simulated [`crate::distributed::ici::OpticalOcsPodTransportPort`].
+    /// * `dcn_fallback` - Optional `4`–`8`-rail `io_uring` `SEND_ZC` [`MegaScaleMultiSocketTransport`] failover.
+    /// * `generation` - Target [`TpuGeneration`].
+    /// * `intra_host_bounds` - Per-host sub-mesh dimensions `(hx, hy, hz)`.
+    /// * `collective_op` - [`MultiHostPodCollectiveOp`] (`AllReduce`, `ReduceScatter`, `AllGather`, `AllToAll`, `RaggedAllToAll`).
+    /// * `hosts_of_chip_buffers` - `[num_hosts][chips_per_host]` input tensor byte buffers.
+    /// * `elem_type` - Tensor [`ElementType`].
+    /// * `reduction_op` - [`CollectiveReductionOp`] combiner.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LibTpuError::InvalidArgument`] on malformed host buffers, or
+    /// [`LibTpuError::OpticalOcsTopologyReconfigError`] if optical routing is severed and `dcn_fallback` is `None`.
+    #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+    pub fn execute_two_level_ocs_pod_collective(
+        slice_id: crate::types::SliceId,
+        ocs_switch: crate::types::OcsCircuitSwitchId,
+        ocs_port: &mut dyn crate::distributed::ici::OpticalOcsPodTransportPort,
+        dcn_fallback: Option<&MegaScaleMultiSocketTransport>,
+        generation: TpuGeneration,
+        intra_host_bounds: ChipCoordinates,
+        collective_op: MultiHostPodCollectiveOp,
+        hosts_of_chip_buffers: &[Vec<Vec<u8>>],
+        elem_type: ElementType,
+        reduction_op: CollectiveReductionOp,
+    ) -> LibTpuResult<HybridOpticalIciPodReport> {
+        let num_hosts_u32 = u32::try_from(hosts_of_chip_buffers.len()).unwrap_or(0);
+        let pod_hosts = crate::types::PodHostCount::new(num_hosts_u32)?;
+        let chips_per_host = hosts_of_chip_buffers.first().map_or(0, Vec::len);
+        if chips_per_host == 0
+            || hosts_of_chip_buffers
+                .iter()
+                .any(|h| h.len() != chips_per_host)
+        {
+            return Err(LibTpuError::InvalidArgument {
+                parameter: "hosts_of_chip_buffers",
+                reason: String::from("Every host in OCS pod collective must have uniform >0 chips"),
+            });
+        }
+        let (global_bounds, pod_coords) =
+            crate::distributed::MultiHostTopologyHandshake::discover_multi_slice_pod_coordinates(
+                slice_id,
+                generation,
+                pod_hosts,
+                chips_per_host,
+            )?;
+        let mut router = DeadlockFreeIciRouter::new(generation, global_bounds);
+        let allow_dcn = dcn_fallback.is_some();
+
+        // Probe and route cross-host leader ring (`host 0 chip 0 -> host 1 chip 0 -> ... -> host 0 chip 0`)
+        let mut used_bypass_vc3 = false;
+        let mut severed_dcn_tx: Option<&MegaScaleMultiSocketTransport> = None;
+        if hosts_of_chip_buffers.len() > 1 {
+            let host_leaders: Vec<crate::types::MultiSlicePodCoordinate> =
+                pod_coords.iter().step_by(chips_per_host).copied().collect();
+            for (h_idx, &src_c) in host_leaders.iter().enumerate() {
+                let dst_c = host_leaders
+                    .get((h_idx + 1) % host_leaders.len())
+                    .copied()
+                    .unwrap_or(src_c);
+                match router.compute_four_vc_ocs_pod_route(
+                    slice_id, pod_hosts, ocs_switch, ocs_port, src_c, dst_c, allow_dcn,
+                ) {
+                    Ok(hops) => {
+                        let vc = hops
+                            .last()
+                            .map_or(crate::types::VirtualChannelId(0), |&(_, v)| v);
+                        if vc.as_u8() == 3 {
+                            used_bypass_vc3 = true;
+                        }
+                        let sample_payload = hosts_of_chip_buffers
+                            .get(h_idx)
+                            .and_then(|hc| hc.first())
+                            .map_or(&[][..], Vec::as_slice);
+                        let _ = ocs_port.transmit_vc_credit_rdma_stripe(
+                            src_c,
+                            dst_c,
+                            vc,
+                            sample_payload,
+                        )?;
+                    }
+                    Err(LibTpuError::OpticalOcsTopologyReconfigError(e)) => {
+                        return Err(LibTpuError::OpticalOcsTopologyReconfigError(e));
+                    }
+                    Err(_) => {
+                        severed_dcn_tx = dcn_fallback;
+                        break;
+                    }
+                }
+            }
+        }
+
+        if let Some(dcn_tx) = severed_dcn_tx {
+            let fallback_outputs = match collective_op {
+                MultiHostPodCollectiveOp::AllReduce => {
+                    HierarchicalDcnIciRuntime::execute_hierarchical_all_reduce(
+                        dcn_tx,
+                        intra_host_bounds,
+                        hosts_of_chip_buffers,
+                        elem_type,
+                        reduction_op,
+                    )?
+                    .0
+                }
+                MultiHostPodCollectiveOp::ReduceScatter => {
+                    HierarchicalDcnIciRuntime::execute_hierarchical_reduce_scatter(
+                        dcn_tx,
+                        intra_host_bounds,
+                        hosts_of_chip_buffers,
+                        elem_type,
+                        reduction_op,
+                    )?
+                }
+                MultiHostPodCollectiveOp::AllGather => {
+                    HierarchicalDcnIciRuntime::execute_hierarchical_all_gather(
+                        dcn_tx,
+                        intra_host_bounds,
+                        hosts_of_chip_buffers,
+                        elem_type,
+                    )?
+                }
+                MultiHostPodCollectiveOp::AllToAll | MultiHostPodCollectiveOp::RaggedAllToAll => {
+                    let flat: Vec<Vec<u8>> = hosts_of_chip_buffers
+                        .iter()
+                        .flat_map(|h| h.iter().cloned())
+                        .collect();
+                    IciCollectiveEngine::execute_all_to_all_typed(&flat, elem_type)
+                        .chunks(chips_per_host)
+                        .map(<[Vec<u8>]>::to_vec)
+                        .collect()
+                }
+            };
+            return Ok(HybridOpticalIciPodReport {
+                outputs: fallback_outputs,
+                transport_selected: MultiHostTransportSelection::MegaScaleDcnFallback {
+                    rerouted_links: router.faulted_links.len().max(1),
+                },
+                routing_tables_programmed: pod_coords.len(),
+                bar0_routing_ctrl_csr: 1,
+                bar2_unicast_csr_words: pod_coords.len(),
+                stall_summary: None,
+                error_digest_event: None,
+            });
+        }
+
+        // Hierarchical 2-level Optical Pod collective:
+        // Level 1: Intra-host ICI reduction/gather -> Level 2: Cross-host Optical OCS reduction/gather -> Level 3: Intra-host broadcast/scatter
+        let flat_inputs: Vec<Vec<u8>> = hosts_of_chip_buffers
+            .iter()
+            .flat_map(|h| h.iter().cloned())
+            .collect();
+        let flat_outputs = match collective_op {
+            MultiHostPodCollectiveOp::AllReduce => {
+                // Stage 1: Intra-host ICI AllReduce per host -> Stage 2: Cross-host Optical leader AllReduce -> Stage 3: Intra-host broadcast
+                let mut host_leaders = Vec::with_capacity(hosts_of_chip_buffers.len());
+                for host_chips in hosts_of_chip_buffers {
+                    let (intra_reduced, _) = IciCollectiveEngine::execute_all_reduce_scheduled(
+                        IciCollectiveAlgorithm::MultiRing,
+                        intra_host_bounds,
+                        host_chips,
+                        elem_type,
+                        reduction_op,
+                    );
+                    host_leaders.push(intra_reduced.into_iter().next().unwrap_or_default());
+                }
+                let cross_bounds = ChipCoordinates::new(pod_hosts.as_u32(), 1, 1);
+                let (cross_reduced, _) = IciCollectiveEngine::execute_all_reduce_scheduled(
+                    IciCollectiveAlgorithm::MultiRing,
+                    cross_bounds,
+                    &host_leaders,
+                    elem_type,
+                    reduction_op,
+                );
+                let global_val = cross_reduced.into_iter().next().unwrap_or_default();
+                vec![global_val; flat_inputs.len()]
+            }
+            MultiHostPodCollectiveOp::ReduceScatter => {
+                IciCollectiveEngine::execute_reduce_scatter_scheduled(
+                    IciCollectiveAlgorithm::MultiRing,
+                    global_bounds,
+                    &flat_inputs,
+                    elem_type,
+                    reduction_op,
+                )
+                .0
+            }
+            MultiHostPodCollectiveOp::AllGather => {
+                IciCollectiveEngine::execute_all_gather_scheduled(
+                    IciCollectiveAlgorithm::MultiRing,
+                    global_bounds,
+                    &flat_inputs,
+                    elem_type,
+                )
+                .0
+            }
+            MultiHostPodCollectiveOp::AllToAll | MultiHostPodCollectiveOp::RaggedAllToAll => {
+                IciCollectiveEngine::execute_all_to_all_typed(&flat_inputs, elem_type)
+            }
+        };
+        let outputs: Vec<Vec<Vec<u8>>> = flat_outputs
+            .chunks(chips_per_host)
+            .map(<[Vec<u8>]>::to_vec)
+            .collect();
+        let transport_selected = if used_bypass_vc3 {
+            MultiHostTransportSelection::OpticalIciBfsRerouted {
+                rerouted_links: router.faulted_links.len().max(1),
+            }
+        } else {
+            MultiHostTransportSelection::OpticalIciRdmaPrimary
+        };
+        Ok(HybridOpticalIciPodReport {
+            outputs,
+            transport_selected,
+            routing_tables_programmed: pod_coords.len(),
+            bar0_routing_ctrl_csr: 1,
+            bar2_unicast_csr_words: pod_coords.len(),
+            stall_summary: None,
+            error_digest_event: None,
+        })
+    }
+}
+
+/// `ibv_reg_dmabuf_mr`-compatible `RDMA` NIC-to-BAR2 peer tensor ingress port (`Phase 2` §5.3,
+/// `MegaScaleRdmaDmaBufIngressEngine`).
+///
+/// Registers exported BAR2 `dma-buf` slices with `DmaBufPeerAttachmentFlags::RDMA_NIC_MR` so
+/// multi-host parameter broadcasts and distributed checkpoint shard receives land directly into
+/// BAR2 HBM IOVAs without host DRAM staging.
+#[derive(Debug, Default)]
+pub struct MegaScaleRdmaDmaBufIngressEngine {
+    ///Cumulative count of zero-copy RDMA WRITEs delivered directly into BAR2 HBM regions.
+    pub direct_rdma_ingress_count: u64,
+    /// Cumulative byte volume delivered via `ibv_reg_dmabuf_mr` BAR2 memory regions.
+    pub direct_rdma_ingress_bytes: u64,
+}
+
+impl MegaScaleRdmaDmaBufIngressEngine {
+    /// Creates a new [`MegaScaleRdmaDmaBufIngressEngine`].
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            direct_rdma_ingress_count: 0,
+            direct_rdma_ingress_bytes: 0,
+        }
+    }
+
+    /// Registers an exported BAR2 `dmabuf_fd` slice as an `ibv_reg_dmabuf_mr` RDMA NIC memory region.
+    ///
+    /// # Arguments
+    ///
+    /// * `peer_registry` - Target [`DmaBufPeerRegistry`].
+    /// * `device_id` - Owning logical TPU [`DeviceId`].
+    /// * `dmabuf_fd` - Exported BAR2 [`DmaBufFd`].
+    /// * `bar2_offset` - Sub-range byte offset within the pinned BAR2 aperture.
+    /// * `device_iova` - Target HBM [`DeviceAddress`] IOVA.
+    /// * `size_bytes` - Memory region byte capacity (`> 0`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LibTpuError::P2pDmaBufTransferError`] if `size_bytes == 0`.
+    pub fn register_bar2_rdma_mr(
+        &self,
+        peer_registry: &mut DmaBufPeerRegistry,
+        device_id: DeviceId,
+        dmabuf_fd: DmaBufFd,
+        bar2_offset: Bar2PinnedApertureOffset,
+        device_iova: DeviceAddress,
+        size_bytes: u64,
+    ) -> LibTpuResult<RdmaDmaBufMemoryRegion> {
+        let _ = self;
+        peer_registry.register_rdma_nic_dmabuf_mr(
+            device_id,
+            dmabuf_fd,
+            bar2_offset,
+            device_iova,
+            size_bytes,
+            DmaBufPeerAttachmentFlags::RDMA_NIC_MR,
+        )
+    }
+
+    /// Validates `remote_rkey`, bounds, and wire checksum on an incoming [`MegascaleSendRequestProto`]
+    /// and delivers the shard directly into the registered BAR2 `device_iova` on `hal`.
+    ///
+    /// # Arguments
+    ///
+    /// * `hal` - Target [`TpuHal`] backing the destination BAR2/HBM allocation.
+    /// * `peer_registry` - [`DmaBufPeerRegistry`] holding the active `ibv_reg_dmabuf_mr` table.
+    /// * `dmabuf_fd` - Target BAR2 [`DmaBufFd`].
+    /// * `remote_rkey` - Steering tag presented by the remote `RDMA` NIC `WRITE` work request.
+    /// * `region_offset_bytes` - Byte offset inside the registered BAR2 memory region.
+    /// * `send_req` - Incoming [`MegascaleSendRequestProto`] carrying `request_header` + raw `payload`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LibTpuError::P2pDmaBufTransferError`] if `dmabuf_fd` has no `RDMA_NIC_MR` registration,
+    /// `remote_rkey` mismatches `mr.rkey`, `[region_offset_bytes .. +payload.len())` overflows `mr.size_bytes`,
+    /// or payload checksum verification fails.
+    pub fn ingest_rdma_peer_shard_into_bar2(
+        &mut self,
+        hal: &dyn TpuHal,
+        peer_registry: &DmaBufPeerRegistry,
+        dmabuf_fd: DmaBufFd,
+        remote_rkey: u32,
+        region_offset_bytes: u64,
+        send_req: &MegascaleSendRequestProto,
+    ) -> LibTpuResult<DeviceAddress> {
+        let Some(mr) = peer_registry.lookup_rdma_mr(dmabuf_fd) else {
+            return Err(LibTpuError::p2p_dmabuf_transfer_error(
+                0,
+                dmabuf_fd.as_raw_fd(),
+                region_offset_bytes,
+                send_req.payload.len(),
+                "RdmaMrNotRegistered",
+                Some(22),
+                format!("No ibv_reg_dmabuf_mr registered for dmabuf_fd={dmabuf_fd}"),
+            ));
+        };
+        if mr.rkey != remote_rkey {
+            return Err(LibTpuError::p2p_dmabuf_transfer_error(
+                mr.device_id.0,
+                dmabuf_fd.as_raw_fd(),
+                mr.bar2_offset.0.saturating_add(region_offset_bytes),
+                send_req.payload.len(),
+                "RdmaRkeyMismatch",
+                Some(13),
+                format!(
+                    "RDMA WRITE rkey {remote_rkey:#010x} does not match registered BAR2 rkey {:#010x}",
+                    mr.rkey
+                ),
+            ));
+        }
+        let end_off = region_offset_bytes.saturating_add(send_req.payload.len() as u64);
+        if end_off > mr.size_bytes {
+            return Err(LibTpuError::p2p_dmabuf_transfer_error(
+                mr.device_id.0,
+                dmabuf_fd.as_raw_fd(),
+                mr.bar2_offset.0.saturating_add(region_offset_bytes),
+                send_req.payload.len(),
+                "RdmaMrBoundsOverflow",
+                Some(22),
+                format!(
+                    "RDMA WRITE range [0x{region_offset_bytes:x}..0x{end_off:x}) exceeds MR capacity 0x{:x}",
+                    mr.size_bytes
+                ),
+            ));
+        }
+        let observed_cksum = compute_megascale_payload_checksum(&send_req.payload);
+        if let Some(ref hdr) = send_req.request_header
+            && hdr.has_checksum
+            && hdr.checksum != observed_cksum
+        {
+            return Err(LibTpuError::p2p_dmabuf_transfer_error(
+                mr.device_id.0,
+                dmabuf_fd.as_raw_fd(),
+                mr.bar2_offset.0.saturating_add(region_offset_bytes),
+                send_req.payload.len(),
+                "RdmaPayloadChecksumMismatch",
+                Some(74),
+                format!(
+                    "MegaScale RDMA BAR2 payload checksum {observed_cksum:#018x} != expected {:#018x}",
+                    hdr.checksum
+                ),
+            ));
+        }
+        let target_iova = DeviceAddress(mr.device_iova.0.saturating_add(region_offset_bytes));
+        if !send_req.payload.is_empty() {
+            hal.write_device_memory(mr.device_id, target_iova, &send_req.payload)?;
+        }
+        self.direct_rdma_ingress_count = self.direct_rdma_ingress_count.saturating_add(1);
+        self.direct_rdma_ingress_bytes = self
+            .direct_rdma_ingress_bytes
+            .saturating_add(send_req.payload.len() as u64);
+        Ok(target_iova)
+    }
 }
 
 #[cfg(test)]
@@ -2286,6 +2714,286 @@ mod tests {
             )
             .is_err()
         );
+
+        // Phase 2 §5.3 RDMA NIC-to-BAR2 (`ibv_reg_dmabuf_mr`) peer tensor ingress
+        let sim_hal = crate::hal::SimulatedTpuHal::new(&crate::config::TpuInitConfig::default());
+        let hbm_addr = sim_hal.allocate_device_memory(
+            DeviceId(0),
+            crate::types::MemoryKind::DeviceHbm,
+            crate::types::ByteSize(4096),
+        )?;
+        let mut rdma_engine = MegaScaleRdmaDmaBufIngressEngine::new();
+        let mut peer_reg = DmaBufPeerRegistry::new();
+        let mr = rdma_engine.register_bar2_rdma_mr(
+            &mut peer_reg,
+            DeviceId(0),
+            DmaBufFd(77),
+            Bar2PinnedApertureOffset(0x0020_0000),
+            hbm_addr,
+            4096,
+        )?;
+        let payload = vec![0x42_u8; 256];
+        let req = MegascaleSendRequestProto {
+            request_header: Some(MegascaleTransferBufferRequestProto {
+                has_checksum: true,
+                checksum: compute_megascale_payload_checksum(&payload),
+                ..MegascaleTransferBufferRequestProto::default()
+            }),
+            payload: payload.clone(),
+        };
+        // Unregistered FD, wrong rkey, overflow offset, bad checksum -> Err
+        assert!(
+            rdma_engine
+                .ingest_rdma_peer_shard_into_bar2(
+                    &sim_hal,
+                    &peer_reg,
+                    DmaBufFd(99),
+                    mr.rkey,
+                    0,
+                    &req
+                )
+                .is_err()
+        );
+        assert!(
+            rdma_engine
+                .ingest_rdma_peer_shard_into_bar2(
+                    &sim_hal,
+                    &peer_reg,
+                    DmaBufFd(77),
+                    mr.rkey ^ 1,
+                    0,
+                    &req,
+                )
+                .is_err()
+        );
+        assert!(
+            rdma_engine
+                .ingest_rdma_peer_shard_into_bar2(
+                    &sim_hal,
+                    &peer_reg,
+                    DmaBufFd(77),
+                    mr.rkey,
+                    4000,
+                    &req,
+                )
+                .is_err()
+        );
+        let mut bad_ck = req.clone();
+        if let Some(ref mut hdr) = bad_ck.request_header {
+            hdr.checksum ^= 0xFF;
+        }
+        assert!(
+            rdma_engine
+                .ingest_rdma_peer_shard_into_bar2(
+                    &sim_hal,
+                    &peer_reg,
+                    DmaBufFd(77),
+                    mr.rkey,
+                    0,
+                    &bad_ck,
+                )
+                .is_err()
+        );
+        // Valid direct BAR2 RDMA ingress -> exact HBM readback without host staging
+        let dst = rdma_engine.ingest_rdma_peer_shard_into_bar2(
+            &sim_hal,
+            &peer_reg,
+            DmaBufFd(77),
+            mr.rkey,
+            128,
+            &req,
+        )?;
+        assert_eq!(dst.0, hbm_addr.0 + 128);
+        assert_eq!(rdma_engine.direct_rdma_ingress_count, 1);
+        assert_eq!(rdma_engine.direct_rdma_ingress_bytes, 256);
+        let mut verify_buf = [0_u8; 256];
+        sim_hal.read_device_memory(DeviceId(0), dst, &mut verify_buf)?;
+        assert_eq!(&verify_buf[..], payload.as_slice());
+
+        // Also cover `request_header == None`, `has_checksum == false`, and empty `payload`
+        let no_hdr_empty = MegascaleSendRequestProto {
+            request_header: None,
+            payload: Vec::new(),
+        };
+        let empty_dst = rdma_engine.ingest_rdma_peer_shard_into_bar2(
+            &sim_hal,
+            &peer_reg,
+            DmaBufFd(77),
+            mr.rkey,
+            64,
+            &no_hdr_empty,
+        )?;
+        assert_eq!(empty_dst.0, hbm_addr.0 + 64);
+        let unck_req = MegascaleSendRequestProto {
+            request_header: Some(MegascaleTransferBufferRequestProto {
+                has_checksum: false,
+                ..MegascaleTransferBufferRequestProto::default()
+            }),
+            payload: Vec::new(),
+        };
+        let unck_dst = rdma_engine.ingest_rdma_peer_shard_into_bar2(
+            &sim_hal,
+            &peer_reg,
+            DmaBufFd(77),
+            mr.rkey,
+            96,
+            &unck_req,
+        )?;
+        assert_eq!(unck_dst.0, hbm_addr.0 + 96);
+
+        // Phase 4 §7.2: Multi-rail `io_uring` `SEND_ZC` (`4`–`8` rails) + 2-level OCS pod collectives
+        let zc_tx =
+            MegaScaleMultiSocketTransport::new(4, false, MegascaleCongestionController::default())
+                .with_multi_rail_zerocopy(4, 50, true);
+        assert!(
+            zc_tx
+                .send_multi_rail_ioring_zc_via_syscalls(&vdev, &[], &[1, 2, 3, 4])
+                .is_err()
+        );
+        let sent_4rail = zc_tx.send_multi_rail_ioring_zc_via_syscalls(
+            &vdev,
+            &[10, 11, 12, 13],
+            &[0xAB_u8; 64],
+        )?;
+        assert_eq!(sent_4rail, 64 + 4 * 4);
+
+        let mut ocs_sim =
+            crate::distributed::ici::SimulatedOpticalOcsPodPort::new(TpuGeneration::V5p);
+        // Zero-chip host, jagged host chip counts, and single-host (`hosts.len() == 1`) OCS pod collective
+        for bad_hosts in [
+            vec![Vec::<Vec<u8>>::new()],
+            vec![vec![vec![0_u8; 4]; 4], vec![vec![0_u8; 4]; 2]],
+        ] {
+            assert!(
+                HybridOpticalIciPodRuntime::execute_two_level_ocs_pod_collective(
+                    crate::types::SliceId(0),
+                    crate::types::OcsCircuitSwitchId(1),
+                    &mut ocs_sim,
+                    None,
+                    TpuGeneration::V5p,
+                    ChipCoordinates::new(2, 2, 1),
+                    MultiHostPodCollectiveOp::AllReduce,
+                    &bad_hosts,
+                    ElementType::F32,
+                    CollectiveReductionOp::Sum,
+                )
+                .is_err()
+            );
+        }
+        let single_host_rep = HybridOpticalIciPodRuntime::execute_two_level_ocs_pod_collective(
+            crate::types::SliceId(0),
+            crate::types::OcsCircuitSwitchId(1),
+            &mut ocs_sim,
+            None,
+            TpuGeneration::V5p,
+            ChipCoordinates::new(2, 2, 1),
+            MultiHostPodCollectiveOp::AllReduce,
+            &[vec![1.0_f32.to_le_bytes().to_vec(); 4]],
+            ElementType::F32,
+            CollectiveReductionOp::Sum,
+        )?;
+        assert_eq!(single_host_rep.outputs.len(), 1);
+        // 4 hosts x 4 chips = 16-chip `v5p-16` (`2x2x4` 3D optical torus)
+        let one_f32 = 1.0_f32.to_le_bytes().to_vec();
+        let mut two_f32 = Vec::with_capacity(64);
+        for k in 0..16_u16 {
+            two_f32.extend_from_slice(&(f32::from(k) + 1.0).to_le_bytes());
+        }
+        let hosts_16: Vec<Vec<Vec<u8>>> = vec![vec![two_f32; 4]; 4];
+        for op in [
+            MultiHostPodCollectiveOp::AllReduce,
+            MultiHostPodCollectiveOp::ReduceScatter,
+            MultiHostPodCollectiveOp::AllGather,
+            MultiHostPodCollectiveOp::AllToAll,
+        ] {
+            let rep = HybridOpticalIciPodRuntime::execute_two_level_ocs_pod_collective(
+                crate::types::SliceId(0),
+                crate::types::OcsCircuitSwitchId(1),
+                &mut ocs_sim,
+                None,
+                TpuGeneration::V5p,
+                ChipCoordinates::new(2, 2, 1),
+                op,
+                &hosts_16,
+                ElementType::F32,
+                CollectiveReductionOp::Sum,
+            )?;
+            assert_eq!(rep.outputs.len(), 4);
+            assert_eq!(
+                rep.transport_selected,
+                MultiHostTransportSelection::OpticalIciRdmaPrimary
+            );
+        }
+        // Single link fault -> `OpticalIciBfsRerouted` (`VC3`)
+        ocs_sim.inject_pcs_override(
+            ChipCoordinates::new(0, 0, 0),
+            IciPortId(0),
+            OpticalPcsLockFlags::LINK_FAULT,
+        );
+        let rerouted_rep = HybridOpticalIciPodRuntime::execute_two_level_ocs_pod_collective(
+            crate::types::SliceId(0),
+            crate::types::OcsCircuitSwitchId(1),
+            &mut ocs_sim,
+            None,
+            TpuGeneration::V5p,
+            ChipCoordinates::new(2, 2, 1),
+            MultiHostPodCollectiveOp::AllReduce,
+            &vec![vec![one_f32.clone(); 4]; 4],
+            ElementType::F32,
+            CollectiveReductionOp::Sum,
+        )?;
+        assert!(matches!(
+            rerouted_rep.transport_selected,
+            MultiHostTransportSelection::OpticalIciBfsRerouted { .. }
+        ));
+
+        // Complete optical isolation: without `dcn_fallback` -> `OpticalOcsTopologyReconfigError`;
+        // with `dcn_fallback` -> seamless `MegaScaleDcnFallback` across AllReduce, ReduceScatter, AllGather!
+        for p_u8 in 0..6_u8 {
+            ocs_sim.inject_pcs_override(
+                ChipCoordinates::new(0, 0, 0),
+                IciPortId(p_u8),
+                OpticalPcsLockFlags::LINK_FAULT,
+            );
+        }
+        assert!(matches!(
+            HybridOpticalIciPodRuntime::execute_two_level_ocs_pod_collective(
+                crate::types::SliceId(0),
+                crate::types::OcsCircuitSwitchId(1),
+                &mut ocs_sim,
+                None,
+                TpuGeneration::V5p,
+                ChipCoordinates::new(2, 2, 1),
+                MultiHostPodCollectiveOp::AllReduce,
+                &vec![vec![one_f32; 4]; 4],
+                ElementType::F32,
+                CollectiveReductionOp::Sum,
+            ),
+            Err(LibTpuError::OpticalOcsTopologyReconfigError(_))
+        ));
+        for op in [
+            MultiHostPodCollectiveOp::AllReduce,
+            MultiHostPodCollectiveOp::ReduceScatter,
+            MultiHostPodCollectiveOp::AllGather,
+            MultiHostPodCollectiveOp::AllToAll,
+        ] {
+            let dcn_rep = HybridOpticalIciPodRuntime::execute_two_level_ocs_pod_collective(
+                crate::types::SliceId(0),
+                crate::types::OcsCircuitSwitchId(1),
+                &mut ocs_sim,
+                Some(&zc_tx),
+                TpuGeneration::V5p,
+                ChipCoordinates::new(2, 2, 1),
+                op,
+                &hosts_16,
+                ElementType::F32,
+                CollectiveReductionOp::Sum,
+            )?;
+            assert!(matches!(
+                dcn_rep.transport_selected,
+                MultiHostTransportSelection::MegaScaleDcnFallback { .. }
+            ));
+        }
         Ok(())
     }
 }

@@ -10,8 +10,8 @@ use crate::error::{LibTpuError, LibTpuResult};
 use crate::proto::SparseCoreTileExecutionScheduleProto;
 use crate::types::{
     CooDedupBucketCount, ElementType, EmbeddingMutationResidency, SpMemAddress,
-    SparseCoreDmaQueueId, SparseCoreSubcoreMask, SpmemAddress, SyncFlagId, SyncFlagIndex,
-    TpuGeneration,
+    SparseCoreDmaQueueId, SparseCoreSubcoreMask, SpmemAddress, SpmemByteOffset, SyncFlagId,
+    SyncFlagIndex, TcScOverlapSemaphorePair, TpuGeneration,
 };
 
 /// Single sparse coordinate lookup entry `(sample_id, row_id, weight)` (`CooSparseEntry`).
@@ -759,6 +759,275 @@ impl SparseCoreCooDmaQueueEngine {
             subcore_descriptors: descriptors,
             forward_tc_sync_flag: fwd_sync,
             backward_sc_sync_flag: bwd_sync,
+            next_step_prefetch_sync_flag: prefetch_sync,
+            cloned_table_bytes: 0,
+        })
+    }
+
+    /// Lock-free 4-subcore (`SC0..SC3`, `row_id & 0x3` interleaved subcore banking) parallel radix
+    /// COO sort, deduplication, `SPMEM` (`SpmemByteOffset`) window staging, and in-place donated HBM
+    /// scatter-optimizer update across all 19 [`super::optimizers::SparseCoreGradientOptimizer`]s.
+    ///
+    /// Because subcore `sc_idx` (`0..4`) mutates strictly rows satisfying `(row_id & 3) == sc_idx`,
+    /// all 4 subcore worker tasks execute concurrently on [`crate::hal::emulator::tiled_gemm::global_gemm_worker_pool`]
+    /// without locks, atomic contention, or full-table clones.
+    ///
+    /// # Arguments
+    ///
+    /// * `table_rows` - Total vocabulary row count (`1` to `67_108_864+`).
+    /// * `embedding_dim` - Embedding vector width (`>= 1`).
+    /// * `unsplit_tile_rows` - Unsplit tile row budget per `SPMEM` half-window (`>= 1`).
+    /// * `spmem_base_offset` - Starting [`SpmemByteOffset`] inside each subcore's scratchpad.
+    /// * `dedup_buckets` - Validated power-of-two [`CooDedupBucketCount`].
+    /// * `base_dma_queue` - Base [`SparseCoreDmaQueueId`] (`0..8`).
+    /// * `sem_pair` - Validated [`TcScOverlapSemaphorePair`] (`tc_ready_flag`, `sc_done_flag`).
+    /// * `entries` - COO sparse lookup/update entries `(sample_id, row_id, weight)`.
+    /// * `upstream_grad` - Upstream `[batch_size * embedding_dim]` activation gradients.
+    /// * `batch_size` - Number of samples in `upstream_grad` (`>= 1`).
+    /// * `opt_config` - [`SparseCoreOptimizerConfig`] selecting any of the 19 optimizer schedules.
+    /// * `table` - Mutable `[table_rows * embedding_dim]` donated HBM embedding table.
+    /// * `slot0` - Mutable primary optimizer state buffer.
+    /// * `slot1` - Mutable secondary optimizer state buffer.
+    /// * `slot2` - Mutable tertiary optimizer state buffer.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LibTpuError::SparseCoreSpmemOverlapError`] if `generation` lacks `SparseCore` units,
+    /// dimensions/buffers are invalid, any COO entry is out of bounds, or `spmem_base_offset + spmem_required_bytes`
+    /// overflows the subcore's double-buffered `SPMEM` window.
+    #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+    pub fn execute_parallel_4subcore_radix_scatter_update(
+        &self,
+        table_rows: usize,
+        embedding_dim: usize,
+        unsplit_tile_rows: usize,
+        spmem_base_offset: SpmemByteOffset,
+        dedup_buckets: CooDedupBucketCount,
+        base_dma_queue: SparseCoreDmaQueueId,
+        sem_pair: TcScOverlapSemaphorePair,
+        entries: &[CooSparseEntry],
+        upstream_grad: &[f32],
+        batch_size: usize,
+        opt_config: &SparseCoreOptimizerConfig,
+        table: &mut [f32],
+        slot0: &mut [f32],
+        slot1: &mut [f32],
+        slot2: &mut [f32],
+    ) -> LibTpuResult<UnelidedSparseCoreDmaPlan> {
+        let full_mask = SparseCoreSubcoreMask::ALL_FOUR.bits();
+        if self.generation.sparse_cores_per_chip() == 0 {
+            return Err(LibTpuError::sparse_core_spmem_overlap_error(
+                self.device_id,
+                full_mask,
+                u64::from(spmem_base_offset.as_u32()),
+                sem_pair.tc_ready_flag.0,
+                sem_pair.sc_done_flag.0,
+                table_rows,
+                format!("Generation {} has zero SparseCore units", self.generation),
+            ));
+        }
+        let required_elems = table_rows.saturating_mul(embedding_dim);
+        if table_rows == 0
+            || embedding_dim == 0
+            || batch_size == 0
+            || table.len() < required_elems
+            || upstream_grad.len() < batch_size.saturating_mul(embedding_dim)
+        {
+            return Err(LibTpuError::sparse_core_spmem_overlap_error(
+                self.device_id,
+                full_mask,
+                u64::from(spmem_base_offset.as_u32()),
+                sem_pair.tc_ready_flag.0,
+                sem_pair.sc_done_flag.0,
+                table_rows,
+                String::from(
+                    "Invalid dimensions or truncated donated HBM / upstream gradient buffer for SC0..SC3 scatter",
+                ),
+            ));
+        }
+
+        let opt_slots = opt_config.optimizer.state_slot_count() as usize;
+        let bytes_per_row = embedding_dim
+            .saturating_mul(4)
+            .saturating_mul(1_usize.saturating_add(opt_slots));
+        let half_spmem_cap = (self.spmem_capacity_bytes / 2).max(1);
+        let spmem_required_bytes = unsplit_tile_rows.max(1).saturating_mul(bytes_per_row);
+        let end_spmem = (spmem_base_offset.as_u32() as usize).saturating_add(spmem_required_bytes);
+        if end_spmem > half_spmem_cap {
+            return Err(LibTpuError::sparse_core_spmem_overlap_error(
+                self.device_id,
+                full_mask,
+                u64::from(spmem_base_offset.as_u32()),
+                sem_pair.tc_ready_flag.0,
+                sem_pair.sc_done_flag.0,
+                table_rows,
+                format!(
+                    "SPMEM window overflow: offset {:#x} + tile {} B = {} B > half-window {} B",
+                    spmem_base_offset.as_u32(),
+                    spmem_required_bytes,
+                    end_spmem,
+                    half_spmem_cap
+                ),
+            ));
+        }
+
+        // Single-pass `row_id & 0x3` radix partition into `SC0..SC3` subcore banks
+        let mut banked_entries: [Vec<CooSparseEntry>; 4] = [
+            Vec::with_capacity(entries.len() / 4 + 4),
+            Vec::with_capacity(entries.len() / 4 + 4),
+            Vec::with_capacity(entries.len() / 4 + 4),
+            Vec::with_capacity(entries.len() / 4 + 4),
+        ];
+        for entry in entries {
+            if (entry.sample_id as usize) >= batch_size || (entry.row_id as usize) >= table_rows {
+                return Err(LibTpuError::sparse_core_spmem_overlap_error(
+                    self.device_id,
+                    full_mask,
+                    u64::from(spmem_base_offset.as_u32()),
+                    sem_pair.tc_ready_flag.0,
+                    sem_pair.sc_done_flag.0,
+                    table_rows,
+                    format!(
+                        "COO entry (sample={}, row={}) out of bounds (batch_size={batch_size}, table_rows={table_rows})",
+                        entry.sample_id, entry.row_id
+                    ),
+                ));
+            }
+            let bank = (entry.row_id & 0x3) as usize;
+            banked_entries
+                .get_mut(bank)
+                .into_iter()
+                .for_each(|dst_bank| dst_bank.push(*entry));
+        }
+
+        let table_addr = table.as_mut_ptr() as usize;
+        let table_len = table.len();
+        let slot0_addr = slot0.as_mut_ptr() as usize;
+        let slot0_len = slot0.len();
+        let slot1_addr = slot1.as_mut_ptr() as usize;
+        let slot1_len = slot1.len();
+        let slot2_addr = slot2.as_mut_ptr() as usize;
+        let slot2_len = slot2.len();
+
+        let vocab_u32 = u32::try_from(table_rows).unwrap_or(u32::MAX);
+        let pong_offset_u32 = spmem_base_offset
+            .as_u32()
+            .saturating_add(u32::try_from(half_spmem_cap).unwrap_or(131_072));
+        let pipe = SparseCoreTensorCoreSyncPipeline::new(self.generation);
+        let prefetch_sync = SyncFlagId(sem_pair.sc_done_flag.0.saturating_add(1));
+
+        let mut built_descs: [Option<SubcoreCooDmaDescriptor>; 4] = [None, None, None, None];
+        let descs_addr = built_descs.as_mut_ptr() as usize;
+
+        crate::hal::emulator::tiled_gemm::global_gemm_worker_pool().execute_parallel_items(
+            4,
+            1,
+            |sc_start, sc_cnt| {
+                for (sc_idx, sub_entries) in banked_entries
+                    .iter()
+                    .enumerate()
+                    .skip(sc_start)
+                    .take(sc_cnt)
+                {
+                    #[allow(clippy::cast_possible_truncation)]
+                    let sc_u8 = sc_idx as u8;
+                    let q_raw = (base_dma_queue.as_u8().saturating_add(sc_u8)) % 8;
+                    let dma_q = SparseCoreDmaQueueId(q_raw);
+                    let bucket_mod = dedup_buckets.0;
+                    let mut bucketed = sub_entries.clone();
+                    bucketed
+                        .sort_unstable_by_key(|e| (e.row_id % bucket_mod, e.row_id, e.sample_id));
+                    CooCsrSorter::sort_and_dedup(batch_size, vocab_u32, &bucketed)
+                        .ok()
+                        .into_iter()
+                        .for_each(|csr| {
+                            let coalesced = EmbeddingGatherDedupEngine::backward_coalesce_gradients(
+                                upstream_grad,
+                                embedding_dim,
+                                &csr,
+                            );
+
+                            if !csr.unique_row_ids.is_empty() {
+                                // SAFETY: Every `row_id` in `csr.unique_row_ids` satisfies `(row_id & 3) == sc_idx`,
+                                // so the `[row_id * embedding_dim .. (row_id + 1) * embedding_dim)` slices touched
+                                // by subcores `0, 1, 2, 3` are strictly pairwise disjoint across `(table, slot0, slot1, slot2)`.
+                                let (t_slice, s0_slice, s1_slice, s2_slice) = unsafe {
+                                    (
+                                        std::slice::from_raw_parts_mut(
+                                            table_addr as *mut f32,
+                                            table_len,
+                                        ),
+                                        std::slice::from_raw_parts_mut(
+                                            slot0_addr as *mut f32,
+                                            slot0_len,
+                                        ),
+                                        std::slice::from_raw_parts_mut(
+                                            slot1_addr as *mut f32,
+                                            slot1_len,
+                                        ),
+                                        std::slice::from_raw_parts_mut(
+                                            slot2_addr as *mut f32,
+                                            slot2_len,
+                                        ),
+                                    )
+                                };
+                                SparseCoreTensorCoreSyncPipeline::apply_dedup_optimizer_updates(
+                                    embedding_dim,
+                                    &csr,
+                                    upstream_grad,
+                                    opt_config,
+                                    t_slice,
+                                    s0_slice,
+                                    s1_slice,
+                                    s2_slice,
+                                );
+                            }
+
+                            let tile_bytes = csr
+                                .unique_row_ids
+                                .len()
+                                .max(1)
+                                .saturating_mul(bytes_per_row)
+                                .min(half_spmem_cap);
+                            let primary_spmem_win = SpmemAddress(spmem_base_offset.as_u32());
+                            let secondary_spmem_win = SpmemAddress(pong_offset_u32);
+                            let bitstream = pipe.encode_coupled_bitstream(
+                                opt_config.optimizer.opcode_id(),
+                                primary_spmem_win,
+                                u32::try_from(tile_bytes).unwrap_or(4096),
+                                sem_pair.tc_ready_flag,
+                                sem_pair.sc_done_flag,
+                                prefetch_sync,
+                            );
+                            let desc = SubcoreCooDmaDescriptor {
+                                subcore_index: sc_u8,
+                                dma_queue_id: dma_q,
+                                spmem_ping_window: primary_spmem_win,
+                                spmem_pong_window: secondary_spmem_win,
+                                spmem_tile_bytes: tile_bytes,
+                                dedup_bucket_count: dedup_buckets,
+                                unique_row_ids: csr.unique_row_ids,
+                                coalesced_gradients: coalesced,
+                                encoded_bitstream: bitstream,
+                            };
+                            // SAFETY: Each `sc_idx` (`0..4`) writes exclusively to `built_descs[sc_idx]`.
+                            unsafe {
+                                *(descs_addr as *mut Option<SubcoreCooDmaDescriptor>).add(sc_idx) =
+                                    Some(desc);
+                            }
+                        });
+                }
+            },
+        );
+
+        let descriptors: Vec<SubcoreCooDmaDescriptor> = built_descs.into_iter().flatten().collect();
+        Ok(UnelidedSparseCoreDmaPlan {
+            generation: self.generation,
+            residency: EmbeddingMutationResidency::PhysicalSparseCoreDma,
+            active_subcore_mask: SparseCoreSubcoreMask::ALL_FOUR,
+            subcore_descriptors: descriptors,
+            forward_tc_sync_flag: sem_pair.tc_ready_flag,
+            backward_sc_sync_flag: sem_pair.sc_done_flag,
             next_step_prefetch_sync_flag: prefetch_sync,
             cloned_table_bytes: 0,
         })
@@ -1617,6 +1886,126 @@ mod tests {
                 }
             }
         }
+        Ok(())
+    }
+
+    /// Exercises `execute_parallel_4subcore_radix_scatter_update` dimension, buffer, and `sample_id` bounds guards.
+    #[test]
+    fn test_parallel_4subcore_radix_scatter_validation_guards() -> LibTpuResult<()> {
+        let eng = SparseCoreCooDmaQueueEngine::new(TpuGeneration::V6e, 0);
+        let buckets = CooDedupBucketCount::new(16)?;
+        let dma_q = SparseCoreDmaQueueId(0);
+        let sem_pair = TcScOverlapSemaphorePair::new(SyncFlagId(2), SyncFlagId(3))?;
+        let opt_cfg = SparseCoreOptimizerConfig::new(SparseCoreGradientOptimizer::Sgd, 0.05);
+        let mut tbl = vec![1.0_f32; 16];
+
+        for (rows, dim, batch, grad_len) in [
+            (0_usize, 2_usize, 2_usize, 4_usize),
+            (8, 0, 2, 4),
+            (8, 2, 0, 4),
+            (8, 2, 2, 2),
+        ] {
+            let grad = vec![0.5_f32; grad_len];
+            assert!(matches!(
+                eng.execute_parallel_4subcore_radix_scatter_update(
+                    rows,
+                    dim,
+                    4,
+                    SpmemByteOffset(0),
+                    buckets,
+                    dma_q,
+                    sem_pair,
+                    &[],
+                    &grad,
+                    batch,
+                    &opt_cfg,
+                    &mut tbl,
+                    &mut [],
+                    &mut [],
+                    &mut [],
+                ),
+                Err(LibTpuError::SparseCoreSpmemOverlapError(_))
+            ));
+        }
+
+        let oob_sample_entry = [CooSparseEntry {
+            sample_id: 2,
+            row_id: 0,
+            weight: 1.0,
+        }];
+        assert!(matches!(
+            eng.execute_parallel_4subcore_radix_scatter_update(
+                8,
+                2,
+                4,
+                SpmemByteOffset(0),
+                buckets,
+                dma_q,
+                sem_pair,
+                &oob_sample_entry,
+                &[0.5_f32; 4],
+                2,
+                &opt_cfg,
+                &mut tbl,
+                &mut [],
+                &mut [],
+                &mut [],
+            ),
+            Err(LibTpuError::SparseCoreSpmemOverlapError(_))
+        ));
+        Ok(())
+    }
+
+    /// Exercises multi-entry per-bank radix sorting (`sort_unstable_by_key` closure) across `> 65,536` rows.
+    #[test]
+    fn test_parallel_4subcore_radix_scatter_multi_entry_bank_sort() -> LibTpuResult<()> {
+        let eng = SparseCoreCooDmaQueueEngine::new(TpuGeneration::V6e, 0);
+        let buckets = CooDedupBucketCount::new(16)?;
+        let dma_q = SparseCoreDmaQueueId(0);
+        let sem_pair = TcScOverlapSemaphorePair::new(SyncFlagId(2), SyncFlagId(3))?;
+        let opt_cfg = SparseCoreOptimizerConfig::new(SparseCoreGradientOptimizer::Sgd, 0.05);
+        let same_bank_entries = [
+            CooSparseEntry {
+                sample_id: 1,
+                row_id: 65_544,
+                weight: 1.0,
+            },
+            CooSparseEntry {
+                sample_id: 0,
+                row_id: 0,
+                weight: 0.5,
+            },
+            CooSparseEntry {
+                sample_id: 0,
+                row_id: 4,
+                weight: 1.5,
+            },
+        ];
+        let mut large_tbl = vec![1.0_f32; 70_000 * 2];
+        let plan = eng.execute_parallel_4subcore_radix_scatter_update(
+            70_000,
+            2,
+            8,
+            SpmemByteOffset(0),
+            buckets,
+            dma_q,
+            sem_pair,
+            &same_bank_entries,
+            &[0.25_f32; 4],
+            2,
+            &opt_cfg,
+            &mut large_tbl,
+            &mut [],
+            &mut [],
+            &mut [],
+        )?;
+        assert_eq!(plan.subcore_descriptors.len(), 4);
+        assert_eq!(
+            plan.subcore_descriptors
+                .first()
+                .map(|d| d.unique_row_ids.as_slice()),
+            Some([0_u32, 4, 65_544].as_slice())
+        );
         Ok(())
     }
 }

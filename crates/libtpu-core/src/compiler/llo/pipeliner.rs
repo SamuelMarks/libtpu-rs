@@ -11,6 +11,7 @@ use crate::error::{LibTpuError, LibTpuResult};
 use crate::proto::{LloModuloStageProto, LloOpcodeProto, LloSoftwarePipelineScheduleProto};
 use crate::types::{
     AccumulationTreeOrder, ElementType, PregIndex, SyncFlagId, SyncFlagIndex, TpuGeneration,
+    UlpErrorBound,
 };
 use derive_more::Display;
 use std::collections::BTreeMap;
@@ -216,6 +217,118 @@ pub struct UnelidedFullMatrixPipelinePlan {
     /// Generation-exact binary VLIW bitstream (`PufferfishIsaCodec`, `ViperfishIsaCodec`,
     /// `GhostfishIsaCodec`, `IronwoodIsaCodec`, or `Jellyfish`/`Dragonfish`).
     pub encoded_isa_bitstream: Vec<u8>,
+}
+
+/// Disjoint `[M, N]` spatial output sub-matrix assignment across `TensorCore 0` (`TC0`) and
+/// `TensorCore 1` (`TC1`) for a single physical chip (`DualTensorCoreSpatialPartition`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DualTensorCoreSpatialPartition {
+    /// Zero-based chip ordinal within `0..active_chips`.
+    pub chip_ordinal: u8,
+    /// `TC0` inclusive row start index within `[0..M)`.
+    pub tc0_row_start: usize,
+    /// `TC0` exclusive row end index within `[0..=M]`.
+    pub tc0_row_end: usize,
+    /// `TC0` inclusive column start index within `[0..N)`.
+    pub tc0_col_start: usize,
+    /// `TC0` exclusive column end index within `[0..=N]`.
+    pub tc0_col_end: usize,
+    /// `TC1` inclusive row start index within `[0..M)` (`tc1_row_start == tc1_row_end` when inactive).
+    pub tc1_row_start: usize,
+    /// `TC1` exclusive row end index within `[0..=M]`.
+    pub tc1_row_end: usize,
+    /// `TC1` inclusive column start index within `[0..N)`.
+    pub tc1_col_start: usize,
+    /// `TC1` exclusive column end index within `[0..=N]`.
+    pub tc1_col_end: usize,
+    /// Double-buffered ping-pong `AsyncDmaSlot` VMEM scratchpad footprint per `TensorCore` in bytes.
+    pub vmem_double_buffer_bytes_per_core: u64,
+}
+
+impl UnelidedFullMatrixPipelinePlan {
+    /// Computes the disjoint `TC0` + `TC1` `[M, N]` spatial output partition and double-buffered
+    /// VMEM footprint for `chip_ordinal` (`0..self.active_chips`).
+    ///
+    /// # Arguments
+    ///
+    /// * `chip_ordinal` - Zero-based physical chip ordinal (`< self.active_chips`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LibTpuError::InvalidArgument`] if `chip_ordinal >= self.active_chips`.
+    pub fn spatial_partition_for_chip(
+        &self,
+        chip_ordinal: u8,
+    ) -> LibTpuResult<DualTensorCoreSpatialPartition> {
+        if chip_ordinal >= self.active_chips {
+            return Err(LibTpuError::InvalidArgument {
+                parameter: "chip_ordinal",
+                reason: format!(
+                    "chip_ordinal {chip_ordinal} must be < active_chips {}",
+                    self.active_chips
+                ),
+            });
+        }
+        let elem_bytes: u64 = match self.operand_dtype {
+            ElementType::F8E4M3Fn | ElementType::F8E5M2 => 1,
+            ElementType::Bf16 | ElementType::F16 => 2,
+            _ => 4,
+        };
+        let tile_elems = u64::try_from(self.tile_dim.saturating_mul(self.tile_dim)).unwrap_or(0);
+        let vmem_double_buffer_bytes_per_core =
+            2_u64.saturating_mul(tile_elems.saturating_mul(elem_bytes.saturating_mul(2) + 4));
+
+        let rows_per_chip = self.m.div_ceil(usize::from(self.active_chips));
+        let chip_row_start = usize::from(chip_ordinal)
+            .saturating_mul(rows_per_chip)
+            .min(self.m);
+        let chip_row_end = chip_row_start.saturating_add(rows_per_chip).min(self.m);
+        let chip_rows = chip_row_end.saturating_sub(chip_row_start);
+
+        if self.tensor_cores_per_chip >= 2 && chip_rows > 1 {
+            let tc0_rows = chip_rows.div_ceil(2);
+            let split_row = chip_row_start.saturating_add(tc0_rows);
+            return Ok(DualTensorCoreSpatialPartition {
+                chip_ordinal,
+                tc0_row_start: chip_row_start,
+                tc0_row_end: split_row,
+                tc0_col_start: 0,
+                tc0_col_end: self.n,
+                tc1_row_start: split_row,
+                tc1_row_end: chip_row_end,
+                tc1_col_start: 0,
+                tc1_col_end: self.n,
+                vmem_double_buffer_bytes_per_core,
+            });
+        }
+        if self.tensor_cores_per_chip >= 2 && chip_rows == 1 && self.n > 1 {
+            let split_col = self.n.div_ceil(2);
+            return Ok(DualTensorCoreSpatialPartition {
+                chip_ordinal,
+                tc0_row_start: chip_row_start,
+                tc0_row_end: chip_row_end,
+                tc0_col_start: 0,
+                tc0_col_end: split_col,
+                tc1_row_start: chip_row_start,
+                tc1_row_end: chip_row_end,
+                tc1_col_start: split_col,
+                tc1_col_end: self.n,
+                vmem_double_buffer_bytes_per_core,
+            });
+        }
+        Ok(DualTensorCoreSpatialPartition {
+            chip_ordinal,
+            tc0_row_start: chip_row_start,
+            tc0_row_end: chip_row_end,
+            tc0_col_start: 0,
+            tc0_col_end: self.n,
+            tc1_row_start: chip_row_end,
+            tc1_row_end: chip_row_end,
+            tc1_col_start: 0,
+            tc1_col_end: 0,
+            vmem_double_buffer_bytes_per_core,
+        })
+    }
 }
 
 /// Swing Modulo Scheduler (`SwingModuloPipeliner`) for `TensorCore` inner loop bodies.
@@ -1355,6 +1468,200 @@ pub fn evaluate_unelided_mxu_pipeline_reference(
     Ok(out)
 }
 
+/// Computes the IEEE-754 `f32` ULP distance between `observed` and `reference`.
+///
+/// # Arguments
+///
+/// * `observed` - Evaluated `f32` output element.
+/// * `reference` - Oracle `f32` reference element.
+#[inline]
+fn f32_ulp_distance(observed: f32, reference: f32) -> u32 {
+    if observed.is_nan() && reference.is_nan() {
+        return 0;
+    }
+    let obs_bits = observed.to_bits();
+    let ref_bits = reference.to_bits();
+    if obs_bits == ref_bits || (obs_bits.trailing_zeros() >= 31 && ref_bits.trailing_zeros() >= 31)
+    {
+        return 0;
+    }
+    let to_ordered = |bits: u32| -> i64 {
+        if (bits & 0x8000_0000) != 0 {
+            -i64::from(bits & 0x7FFF_FFFF)
+        } else {
+            i64::from(bits)
+        }
+    };
+    let diff = (to_ordered(observed.to_bits()) - to_ordered(reference.to_bits())).unsigned_abs();
+    u32::try_from(diff).unwrap_or(u32::MAX)
+}
+
+/// Evaluates a single `TensorCore` (`TC0` or `TC1`) spatial `[row_start..row_end, col_start..col_end]`
+/// output slice of `plan` into `out` using `SystolicTile128` / `SystolicTile256` tile cascades.
+///
+/// # Arguments
+///
+/// * `plan` - Scheduled [`UnelidedFullMatrixPipelinePlan`].
+/// * `lhs` - Row-major `[M, K]` `f32` matrix.
+/// * `rhs` - Row-major `[K, N]` `f32` matrix.
+/// * `bias` - Optional `[N]` column bias slice.
+/// * `bounds` - `(row_start, row_end, col_start, col_end)` sub-matrix rectangle.
+/// * `out` - Destination `[M * N]` output slice.
+fn eval_spatial_tc_submatrix(
+    plan: &UnelidedFullMatrixPipelinePlan,
+    lhs: &[f32],
+    rhs: &[f32],
+    bias: Option<&[f32]>,
+    bounds: (usize, usize, usize, usize),
+    out: &mut [f32],
+) {
+    let (row_start, row_end, col_start, col_end) = bounds;
+    if row_start >= row_end || col_start >= col_end {
+        return;
+    }
+    let quant_input = |val: f32| -> f32 {
+        match plan.operand_dtype {
+            ElementType::Bf16 => UnelidedOutputDowncastKind::RneBf16.apply_roundtrip_f32(val, 0),
+            ElementType::F8E4M3Fn => float8::F8E4M3::from_f32(val).to_f32(),
+            ElementType::F8E5M2 => float8::F8E5M2::from_f32(val).to_f32(),
+            _ => val,
+        }
+    };
+    let cascade_edge = match plan.accumulation_order {
+        AccumulationTreeOrder::SystolicTile256 => 256_usize,
+        AccumulationTreeOrder::SystolicTile128 | AccumulationTreeOrder::LinearSequential => {
+            128_usize
+        }
+    };
+    for row in row_start..row_end {
+        let lhs_row = lhs.get(row * plan.k..(row + 1) * plan.k).unwrap_or(&[]);
+        for col in col_start..col_end {
+            let mut outer_acc = 0.0_f32;
+            let mut k0 = 0_usize;
+            while k0 < plan.k {
+                let k_end = (k0 + cascade_edge).min(plan.k);
+                let mut tile_acc = 0.0_f32;
+                for (ki_local, &a_raw) in lhs_row.get(k0..k_end).unwrap_or(&[]).iter().enumerate() {
+                    let ki = k0 + ki_local;
+                    let b_raw = rhs.get(ki * plan.n + col).copied().unwrap_or(0.0_f32);
+                    tile_acc = quant_input(a_raw).mul_add(quant_input(b_raw), tile_acc);
+                }
+                outer_acc += tile_acc;
+                k0 = k_end;
+            }
+            let b_val = bias.and_then(|b| b.get(col).copied()).unwrap_or(0.0_f32);
+            let post_epi = plan.epilogue_kind.apply_f32(outer_acc, b_val);
+            let noise16 =
+                u16::try_from(((row.wrapping_mul(131).wrapping_add(col)) * 0x9E37) & 0xFFFF)
+                    .unwrap_or(0);
+            if let Some(dst) = out.get_mut(row * plan.n + col) {
+                *dst = plan.downcast_kind.apply_roundtrip_f32(post_epi, noise16);
+            }
+        }
+    }
+}
+
+/// Verifies that every element in `observed` matches `reference` within `max_allowed_ulp` (`UlpErrorBound`).
+///
+/// # Arguments
+///
+/// * `observed` - Evaluated `[M * N]` `f32` output tensor.
+/// * `reference` - Golden `[M * N]` `f32` reference tensor.
+/// * `max_allowed_ulp` - Maximum permitted IEEE-754 `f32` ULP distance.
+///
+/// # Errors
+///
+/// Returns [`LibTpuError::InvalidArgument`] if slice lengths differ or any element exceeds `max_allowed_ulp`.
+pub fn verify_dual_tc_ulp_parity(
+    observed: &[f32],
+    reference: &[f32],
+    max_allowed_ulp: UlpErrorBound,
+) -> LibTpuResult<u32> {
+    if observed.len() != reference.len() {
+        return Err(LibTpuError::InvalidArgument {
+            parameter: "observed/reference",
+            reason: format!(
+                "Dual-TC ULP parity slice length mismatch (observed={}, reference={})",
+                observed.len(),
+                reference.len()
+            ),
+        });
+    }
+    let mut max_ulp = 0_u32;
+    for (&obs, &exp) in observed.iter().zip(reference.iter()) {
+        max_ulp = max_ulp.max(f32_ulp_distance(obs, exp));
+    }
+    if max_ulp > max_allowed_ulp.0 {
+        return Err(LibTpuError::InvalidArgument {
+            parameter: "max_allowed_ulp",
+            reason: format!(
+                "Dual-TC spatial partition observed {max_ulp} ULP > allowed {} ULP",
+                max_allowed_ulp.0
+            ),
+        });
+    }
+    Ok(max_ulp)
+}
+
+/// Executes a spatially partitioned un-elided `[M, K] x [K, N]` contraction across `TC0` + `TC1`.
+///
+/// Partitions output tiles across `active_chips` and dual `TensorCore`s, verifying
+/// `max_ulp <= max_allowed_ulp` against [`evaluate_unelided_mxu_pipeline_reference`].
+///
+/// # Arguments
+///
+/// * `plan` - Scheduled [`UnelidedFullMatrixPipelinePlan`].
+/// * `lhs` - Row-major `[M, K]` `f32` matrix.
+/// * `rhs` - Row-major `[K, N]` `f32` matrix.
+/// * `bias` - Optional `[N]` column bias vector.
+/// * `max_allowed_ulp` - Maximum permitted ULP divergence (`UlpErrorBound`, e.g., `UlpErrorBound(1)`).
+///
+/// # Errors
+///
+/// Returns [`LibTpuError::InvalidArgument`] if operand slices are undersized or if any element exceeds
+/// `max_allowed_ulp`.
+pub fn execute_dual_tc_partitioned_unelided_gemm(
+    plan: &UnelidedFullMatrixPipelinePlan,
+    lhs: &[f32],
+    rhs: &[f32],
+    bias: Option<&[f32]>,
+    max_allowed_ulp: UlpErrorBound,
+) -> LibTpuResult<(Vec<f32>, u32)> {
+    let reference = evaluate_unelided_mxu_pipeline_reference(plan, lhs, rhs, bias)?;
+    let mut out = vec![0.0_f32; plan.m.saturating_mul(plan.n)];
+    for chip in 0..plan.active_chips {
+        let part = plan.spatial_partition_for_chip(chip)?;
+        eval_spatial_tc_submatrix(
+            plan,
+            lhs,
+            rhs,
+            bias,
+            (
+                part.tc0_row_start,
+                part.tc0_row_end,
+                part.tc0_col_start,
+                part.tc0_col_end,
+            ),
+            &mut out,
+        );
+        eval_spatial_tc_submatrix(
+            plan,
+            lhs,
+            rhs,
+            bias,
+            (
+                part.tc1_row_start,
+                part.tc1_row_end,
+                part.tc1_col_start,
+                part.tc1_col_end,
+            ),
+            &mut out,
+        );
+    }
+    let max_ulp = verify_dual_tc_ulp_parity(&out, &reference, max_allowed_ulp)?;
+    Ok((out, max_ulp))
+}
+
 #[cfg(test)]
 #[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
@@ -1551,6 +1858,123 @@ mod tests {
                 .schedule_flash_attention_backward_vliw(256, 256, 0, ElementType::Bf16)
                 .is_err()
         );
+
+        // Verify `spatial_partition_for_chip` & `execute_dual_tc_partitioned_unelided_gemm` (`0–1 ULP` parity)
+        assert!(epi_plan.spatial_partition_for_chip(1).is_err());
+        let p_dual = SwingModuloPipeliner::new(TpuGeneration::V5p)
+            .schedule_unelided_full_matrix_gemm_with_epilogue(
+                6,
+                4,
+                132,
+                ElementType::Bf16,
+                2,
+                UnelidedVpuEpilogueKind::BiasSilu,
+                UnelidedOutputDowncastKind::RneBf16,
+            )?;
+        let part0 = p_dual.spatial_partition_for_chip(0)?;
+        let part1 = p_dual.spatial_partition_for_chip(1)?;
+        assert_eq!(part0.tc0_row_start, 0);
+        assert_eq!(part0.tc1_row_end, 3);
+        assert_eq!(part1.tc0_row_start, 3);
+        assert_eq!(part1.tc1_row_end, 6);
+        assert!(
+            part0.vmem_double_buffer_bytes_per_core
+                <= crate::hal::ChipRegisterMap::for_generation(TpuGeneration::V5p)
+                    .vmem_capacity_bytes()
+        );
+        let lhs_6x132: Vec<f32> = (0_i16..(6 * 132))
+            .map(|i| (f32::from(i % 17) - 8.0) * 0.125)
+            .collect();
+        let rhs_132x4: Vec<f32> = (0_i16..(132 * 4))
+            .map(|i| (f32::from(i % 13) - 6.0) * 0.125)
+            .collect();
+        let (dual_out, max_ulp) = execute_dual_tc_partitioned_unelided_gemm(
+            &p_dual,
+            &lhs_6x132,
+            &rhs_132x4,
+            Some(&bias_4),
+            UlpErrorBound(1),
+        )?;
+        assert_eq!(dual_out.len(), 24);
+        assert_eq!(max_ulp, 0);
+
+        // Single-row (`M = 1, N = 4`) dual-TC column-split branch + single-TC (`V6e`) inactive `TC1` branch + NaN/sign ULP helper branches
+        let p_row1 = SwingModuloPipeliner::new(TpuGeneration::V4)
+            .schedule_unelided_full_matrix_gemm(1, 4, 4, ElementType::F8E4M3Fn, 1)?;
+        let part_row1 = p_row1.spatial_partition_for_chip(0)?;
+        assert_eq!(part_row1.tc0_col_end, 2);
+        assert_eq!(part_row1.tc1_col_start, 2);
+        let (_, ulp_row1) = execute_dual_tc_partitioned_unelided_gemm(
+            &p_row1,
+            &[0.5_f32; 4],
+            &[0.25_f32; 16],
+            None,
+            UlpErrorBound(0),
+        )?;
+        assert_eq!(ulp_row1, 0);
+
+        let p_1x1 = SwingModuloPipeliner::new(TpuGeneration::V6e)
+            .schedule_unelided_full_matrix_gemm(1, 1, 2, ElementType::F32, 1)?;
+        let (_, ulp_1x1) = execute_dual_tc_partitioned_unelided_gemm(
+            &p_1x1,
+            &[f32::NAN, 1.0],
+            &[1.0, 1.0],
+            None,
+            UlpErrorBound(0),
+        )?;
+        assert_eq!(ulp_1x1, 0);
+        assert!(f32_ulp_distance(1.0, -1.0) > 0);
+        assert_eq!(
+            f32_ulp_distance(f32::from_bits(1.0_f32.to_bits() + 1), 1.0),
+            1
+        );
+        assert!(verify_dual_tc_ulp_parity(&[1.0], &[1.0, 2.0], UlpErrorBound(1)).is_err());
+        assert!(verify_dual_tc_ulp_parity(&[1.0], &[2.0], UlpErrorBound(1)).is_err());
+        Ok(())
+    }
+
+    /// Exercises `1x1` dual-`TensorCore` `F8E5M2` partitions, empty sub-tile bounds, and `NaN`/signed-zero ULP checks.
+    #[test]
+    fn test_dual_tc_edge_partitions_and_ulp_zero_nan_branches() -> LibTpuResult<()> {
+        let p_1x1_dual_f8e5m2 = SwingModuloPipeliner::new(TpuGeneration::V7x)
+            .schedule_unelided_full_matrix_gemm(1, 1, 2, ElementType::F8E5M2, 2)?;
+        let part_chip0 = p_1x1_dual_f8e5m2.spatial_partition_for_chip(0)?;
+        let part_chip1 = p_1x1_dual_f8e5m2.spatial_partition_for_chip(1)?;
+        assert_eq!(part_chip0.tc0_row_end, 1);
+        assert_eq!(part_chip0.tc1_col_end, 0);
+        assert_eq!(part_chip1.tc0_row_start, 1);
+        assert_eq!(part_chip1.tc0_row_end, 1);
+
+        let (_, ulp_f8e5m2) = execute_dual_tc_partitioned_unelided_gemm(
+            &p_1x1_dual_f8e5m2,
+            &[0.5_f32, -0.25_f32],
+            &[0.25_f32, 0.5_f32],
+            None,
+            UlpErrorBound(0),
+        )?;
+        assert_eq!(ulp_f8e5m2, 0);
+
+        let mut empty_out: [f32; 0] = [];
+        eval_spatial_tc_submatrix(
+            &p_1x1_dual_f8e5m2,
+            &[0.5_f32, -0.25_f32],
+            &[0.25_f32, 0.5_f32],
+            None,
+            (0, 1, 1, 1),
+            &mut empty_out,
+        );
+        eval_spatial_tc_submatrix(
+            &p_1x1_dual_f8e5m2,
+            &[0.5_f32, -0.25_f32],
+            &[0.25_f32, 0.5_f32],
+            None,
+            (0, 1, 0, 1),
+            &mut empty_out,
+        );
+
+        assert!(f32_ulp_distance(f32::NAN, 1.0) > 0);
+        assert_eq!(f32_ulp_distance(0.0, -0.0), 0);
+        assert!(f32_ulp_distance(-0.0, 1.0) > 0);
         Ok(())
     }
 }

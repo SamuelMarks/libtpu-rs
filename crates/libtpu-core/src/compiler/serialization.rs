@@ -69,6 +69,21 @@ impl CompiledProgram {
     #[must_use]
     pub fn compute_fingerprint(format: &str, code: &[u8], options: &[u8]) -> String {
         use sha2::{Digest, Sha256};
+        use std::fmt::Write;
+        if code.len() >= super::ast::ZERO_COPY_DENSE_SLAB_MIN_BYTES {
+            let mut hasher = blake3::Hasher::new();
+            hasher.update(format.as_bytes());
+            hasher.update(b":");
+            hasher.update(code);
+            hasher.update(b":");
+            hasher.update(options);
+            let digest = hasher.finalize();
+            let mut hex = String::with_capacity(32);
+            for &b in digest.as_bytes().iter().take(16) {
+                let _ = write!(hex, "{b:02x}");
+            }
+            return hex;
+        }
         let mut hasher = Sha256::new();
         hasher.update(format.as_bytes());
         hasher.update(b":");
@@ -78,7 +93,6 @@ impl CompiledProgram {
         let digest = hasher.finalize();
         let mut hex = String::with_capacity(32);
         for &b in digest.iter().take(16) {
-            use std::fmt::Write;
             let _ = write!(hex, "{b:02x}");
         }
         hex
@@ -140,8 +154,9 @@ impl CompiledProgram {
         next_idx += 1;
 
         for bundle in &self.instruction_bundles {
-            if !bundle.attrs.constant_bytes.is_empty() {
-                let c_size = i64::try_from(bundle.attrs.constant_bytes.len().max(16)).unwrap_or(16);
+            let c_payload = bundle.attrs.constant_payload();
+            if !c_payload.is_empty() {
+                let c_size = i64::try_from(c_payload.len().max(16)).unwrap_or(16);
                 allocations.push(crate::proto::BufferAllocationProto {
                     index: next_idx,
                     size: c_size,
@@ -227,7 +242,7 @@ impl CompiledProgram {
             instruction_opcodes,
             output_shapes,
             compile_options_bytes: self.compile_options_bytes.clone(),
-            hlo_module_bytes: self.source_bytes.clone(),
+            hlo_module_bytes: self.source_payload().to_vec(),
         }
     }
 
@@ -803,7 +818,7 @@ impl CompiledProgram {
 
         let mut cst_bytes = vec![0_u8; 16];
         for b in &self.instruction_bundles {
-            cst_bytes.extend_from_slice(&b.attrs.constant_bytes);
+            cst_bytes.extend_from_slice(b.attrs.constant_payload());
         }
         let cst_off = buf.len();
         buf.extend_from_slice(&cst_bytes);
@@ -993,12 +1008,9 @@ impl CompiledProgram {
         out.extend_from_slice(&u32::try_from(fmt_bytes.len()).unwrap_or(0).to_le_bytes());
         out.extend_from_slice(fmt_bytes);
 
-        out.extend_from_slice(
-            &u32::try_from(self.source_bytes.len())
-                .unwrap_or(0)
-                .to_le_bytes(),
-        );
-        out.extend_from_slice(&self.source_bytes);
+        let src_bytes = self.source_payload();
+        out.extend_from_slice(&u32::try_from(src_bytes.len()).unwrap_or(0).to_le_bytes());
+        out.extend_from_slice(src_bytes);
 
         out.extend_from_slice(
             &u32::try_from(self.compile_options_bytes.len())

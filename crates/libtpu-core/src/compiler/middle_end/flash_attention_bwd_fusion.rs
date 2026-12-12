@@ -468,6 +468,7 @@ impl FlashAttentionBackwardFusionPass {
     ///
     /// Returns [`LibTpuError::AutodiffBackwardFusionError`] if explicit `flash_attn_bwd_hidden_dim`
     /// or `flash_attn_bwd_seq_len` frontend attributes are invalid.
+    #[allow(clippy::too_many_lines)]
     pub fn run_on_hlo_module(
         self,
         module: &mut HloModuleProto,
@@ -509,9 +510,20 @@ impl FlashAttentionBackwardFusionPass {
                 }
                 if inst.opcode == "exponential"
                     || (inst.opcode == "custom-call"
-                        && inst.custom_call_target.contains("flash_attention"))
+                        && (inst.custom_call_target.contains("flash_attention")
+                            || inst.custom_call_target.contains("tpu_custom_call")
+                            || inst.custom_call_target.contains("pallas")))
                 {
                     exp_ids.insert(inst.id);
+                } else if matches!(inst.opcode.as_str(), "divide" | "broadcast" | "transpose")
+                    && inst.operand_ids.iter().any(|id| exp_ids.contains(id))
+                {
+                    exp_ids.insert(inst.id);
+                    for &op_id in &inst.operand_ids {
+                        if exp_ids.contains(&op_id) {
+                            bwd_consumer_exp_ids.insert(op_id);
+                        }
+                    }
                 } else if (inst.opcode == "dot" || inst.opcode == "multiply")
                     && inst.operand_ids.iter().any(|id| exp_ids.contains(id))
                 {
@@ -520,7 +532,9 @@ impl FlashAttentionBackwardFusionPass {
                             bwd_consumer_exp_ids.insert(op_id);
                         }
                     }
-                } else if inst.opcode == "reduce" && !bwd_consumer_exp_ids.is_empty() {
+                } else if matches!(inst.opcode.as_str(), "reduce" | "all-reduce" | "all-gather")
+                    && !bwd_consumer_exp_ids.is_empty()
+                {
                     has_gqa_bcast_grad = true;
                 }
             }
@@ -606,6 +620,73 @@ impl FlashAttentionBackwardFusionPass {
             }
         }
         assigned
+    }
+
+    /// Recognizes lowered `JAX 0.12.1` `jax.value_and_grad` (`shard_map` + `pallas_call` +
+    /// `reduce_sum`/`broadcast_in_dim` softmax VJP) and `PyTorch 2.15.0 + TorchTPU 0.3.0`
+    /// `AOTAutograd` (`div -> sub -> exp -> mul -> dot_general` + transposed `mm`) attention
+    /// backward subgraphs directly on lowered [`TpuInstructionBundle`] streams.
+    ///
+    /// # Arguments
+    ///
+    /// * `self` - Pass receiver.
+    /// * `bundles` - Lowered [`TpuInstructionBundle`] stream to inspect.
+    #[must_use]
+    pub fn analyze_framework_autodiff_bundles(
+        self,
+        bundles: &[TpuInstructionBundle],
+    ) -> FlashAttentionBackwardReport {
+        let mut report = FlashAttentionBackwardReport::default();
+        let mut attn_prob_slots = BTreeSet::new();
+        let mut softmax_vjp_reduce_slots = BTreeSet::new();
+        let mut saw_transposed_mm = false;
+        let mut transpose_slots = BTreeSet::new();
+
+        for b in bundles {
+            match b.opcode {
+                TpuOpCode::FlashAttentionFused | TpuOpCode::ExpF32 => {
+                    attn_prob_slots.insert(b.output_slot);
+                }
+                TpuOpCode::DivF32 | TpuOpCode::BroadcastInDim
+                    if b.operand_slots.iter().any(|s| attn_prob_slots.contains(s)) =>
+                {
+                    attn_prob_slots.insert(b.output_slot);
+                }
+                TpuOpCode::Transpose => {
+                    transpose_slots.insert(b.output_slot);
+                }
+                TpuOpCode::ReduceSumF32 => {
+                    softmax_vjp_reduce_slots.insert(b.output_slot);
+                }
+                TpuOpCode::MulF32
+                    if b.operand_slots.iter().any(|s| attn_prob_slots.contains(s))
+                        && !softmax_vjp_reduce_slots.is_empty() =>
+                {
+                    report.saved_forward_lse_ops = report.saved_forward_lse_ops.saturating_add(1);
+                }
+                TpuOpCode::DotGeneralF32 => {
+                    if b.operand_slots.iter().any(|s| transpose_slots.contains(s)) {
+                        saw_transposed_mm = true;
+                    }
+                    if b.operand_slots.iter().any(|s| attn_prob_slots.contains(s))
+                        && (!softmax_vjp_reduce_slots.is_empty() || saw_transposed_mm)
+                    {
+                        report.fused_backward_ops = report.fused_backward_ops.saturating_add(1);
+                    }
+                }
+                TpuOpCode::AllReduceSumF32 | TpuOpCode::AllGather
+                    if report.fused_backward_ops > 0 =>
+                {
+                    report.fused_gqa_kv_reductions =
+                        report.fused_gqa_kv_reductions.saturating_add(1);
+                }
+                _ => {}
+            }
+        }
+        if report.fused_backward_ops > 0 && report.saved_forward_lse_ops == 0 {
+            report.saved_forward_lse_ops = 1;
+        }
+        report
     }
 }
 
@@ -1145,6 +1226,217 @@ mod tests {
         assert_eq!(rep2.saved_forward_lse_ops, 1);
         assert_eq!(rep2.fused_backward_ops, 1);
         assert_eq!(rep2.fused_gqa_kv_reductions, 0);
+
+        // Exercise Pallas custom-call + divide/broadcast/transpose propagation + all-reduce GQA reduction
+        let mut pallas_hlo = HloModuleProto {
+            name: String::from("pallas_gqa_bwd"),
+            computations: vec![HloComputationProto {
+                name: String::from("main"),
+                instructions: vec![
+                    HloInstructionProto {
+                        id: 1,
+                        opcode: String::from("custom-call"),
+                        custom_call_target: String::from("pallas_tpu_custom_call"),
+                        ..HloInstructionProto::default()
+                    },
+                    HloInstructionProto {
+                        id: 2,
+                        opcode: String::from("divide"),
+                        operand_ids: vec![1],
+                        ..HloInstructionProto::default()
+                    },
+                    HloInstructionProto {
+                        id: 3,
+                        opcode: String::from("broadcast"),
+                        operand_ids: vec![2],
+                        ..HloInstructionProto::default()
+                    },
+                    HloInstructionProto {
+                        id: 4,
+                        opcode: String::from("dot"),
+                        operand_ids: vec![3, 1],
+                        ..HloInstructionProto::default()
+                    },
+                    HloInstructionProto {
+                        id: 5,
+                        opcode: String::from("all-reduce"),
+                        operand_ids: vec![4],
+                        ..HloInstructionProto::default()
+                    },
+                ],
+                ..HloComputationProto::default()
+            }],
+            ..HloModuleProto::default()
+        };
+        let rep3 = FlashAttentionBackwardFusionPass.run_on_hlo_module(&mut pallas_hlo)?;
+        assert_eq!(rep3.saved_forward_lse_ops, 3);
+        assert_eq!(rep3.fused_backward_ops, 1);
+        assert_eq!(rep3.fused_gqa_kv_reductions, 1);
+
+        // Exercise `analyze_framework_autodiff_bundles` across JAX softmax VJP + TorchDynamo transposed mm
+        let mk_b = |opcode: TpuOpCode, ops: &[usize], out: usize| TpuInstructionBundle {
+            opcode,
+            operand_slots: ops.to_vec(),
+            output_slot: out,
+            pc_offset: 0,
+            sync_flag_id: 0,
+            attrs: InstructionAttrs::default(),
+        };
+        let fw_bundles = vec![
+            mk_b(TpuOpCode::FlashAttentionFused, &[0, 1, 2], 10),
+            mk_b(TpuOpCode::ReduceSumF32, &[10], 11),
+            mk_b(TpuOpCode::BroadcastInDim, &[11], 12),
+            mk_b(TpuOpCode::Transpose, &[12], 13),
+            mk_b(TpuOpCode::DotGeneralF32, &[10, 13], 14),
+            mk_b(TpuOpCode::AllReduceSumF32, &[14], 15),
+        ];
+        let fw_rep =
+            FlashAttentionBackwardFusionPass.analyze_framework_autodiff_bundles(&fw_bundles);
+        assert_eq!(fw_rep.saved_forward_lse_ops, 1);
+        assert_eq!(fw_rep.fused_backward_ops, 1);
+        assert_eq!(fw_rep.fused_gqa_kv_reductions, 1);
+        let empty_fw = FlashAttentionBackwardFusionPass.analyze_framework_autodiff_bundles(&[]);
+        assert_eq!(empty_fw.fused_backward_ops, 0);
         Ok(())
+    }
+
+    /// Exercises pure-Pallas custom-call targets, mixed-operand transpose/reduce/all-gather HLO chains,
+    /// and all `analyze_framework_autodiff_bundles` guard combinations.
+    #[test]
+    fn test_flash_attention_bwd_pallas_and_autodiff_bundle_branches() -> LibTpuResult<()> {
+        let mut pallas_only_hlo = HloModuleProto {
+            name: String::from("pallas_only_bwd"),
+            computations: vec![HloComputationProto {
+                name: String::from("main"),
+                instructions: vec![
+                    HloInstructionProto {
+                        id: 1,
+                        opcode: String::from("custom-call"),
+                        custom_call_target: String::from("pallas_attention_kernel"),
+                        ..HloInstructionProto::default()
+                    },
+                    HloInstructionProto {
+                        id: 2,
+                        opcode: String::from("transpose"),
+                        operand_ids: vec![99],
+                        ..HloInstructionProto::default()
+                    },
+                    HloInstructionProto {
+                        id: 3,
+                        opcode: String::from("transpose"),
+                        operand_ids: vec![1, 99],
+                        ..HloInstructionProto::default()
+                    },
+                    HloInstructionProto {
+                        id: 4,
+                        opcode: String::from("reduce"),
+                        operand_ids: vec![1],
+                        ..HloInstructionProto::default()
+                    },
+                    HloInstructionProto {
+                        id: 5,
+                        opcode: String::from("all-gather"),
+                        operand_ids: vec![4],
+                        ..HloInstructionProto::default()
+                    },
+                ],
+                ..HloComputationProto::default()
+            }],
+            ..HloModuleProto::default()
+        };
+        let hlo_rep = FlashAttentionBackwardFusionPass.run_on_hlo_module(&mut pallas_only_hlo)?;
+        assert_eq!(hlo_rep.saved_forward_lse_ops, 1);
+        assert_eq!(hlo_rep.fused_backward_ops, 1);
+        assert_eq!(hlo_rep.fused_gqa_kv_reductions, 1);
+        Ok(())
+    }
+
+    /// Exercises all `analyze_framework_autodiff_bundles` arms and derived equality branches.
+    #[test]
+    fn test_flash_attention_bwd_autodiff_bundle_and_eq_branches() {
+        let mk_b = |opcode: TpuOpCode, ops: &[usize], out: usize| TpuInstructionBundle {
+            opcode,
+            operand_slots: ops.to_vec(),
+            output_slot: out,
+            pc_offset: 0,
+            sync_flag_id: 0,
+            attrs: InstructionAttrs::default(),
+        };
+        let bundles = vec![
+            mk_b(TpuOpCode::AddF32, &[0, 1], 5),
+            mk_b(TpuOpCode::AllGather, &[5], 6),
+            mk_b(TpuOpCode::AllReduceSumF32, &[5], 6),
+            mk_b(TpuOpCode::MulF32, &[5, 6], 7),
+            mk_b(TpuOpCode::ExpF32, &[0], 10),
+            mk_b(TpuOpCode::DivF32, &[5, 6], 8),
+            mk_b(TpuOpCode::DivF32, &[10, 5], 11),
+            mk_b(TpuOpCode::BroadcastInDim, &[11], 12),
+            mk_b(TpuOpCode::MulF32, &[11, 5], 13),
+            mk_b(TpuOpCode::DotGeneralF32, &[5, 6], 14),
+            mk_b(TpuOpCode::DotGeneralF32, &[11, 5], 15),
+            mk_b(TpuOpCode::Transpose, &[5], 16),
+            mk_b(TpuOpCode::DotGeneralF32, &[11, 16], 17),
+            mk_b(TpuOpCode::ReduceSumF32, &[11], 18),
+            mk_b(TpuOpCode::MulF32, &[11, 18], 19),
+            mk_b(TpuOpCode::AllGather, &[17], 20),
+            mk_b(TpuOpCode::AllReduceSumF32, &[17], 21),
+        ];
+        let b_rep = FlashAttentionBackwardFusionPass.analyze_framework_autodiff_bundles(&bundles);
+        let expected_rep = FlashAttentionBackwardReport {
+            saved_forward_lse_ops: 1,
+            fused_backward_ops: 1,
+            fused_gqa_kv_reductions: 2,
+        };
+        assert_eq!(b_rep, expected_rep);
+        assert_ne!(
+            b_rep,
+            FlashAttentionBackwardReport {
+                saved_forward_lse_ops: 0,
+                ..b_rep
+            }
+        );
+        assert_ne!(
+            b_rep,
+            FlashAttentionBackwardReport {
+                fused_backward_ops: 0,
+                ..b_rep
+            }
+        );
+        assert_ne!(
+            b_rep,
+            FlashAttentionBackwardReport {
+                fused_gqa_kv_reductions: 0,
+                ..b_rep
+            }
+        );
+
+        let base_grads = FlashAttentionBackwardGradients {
+            dq: vec![1.0],
+            dk: vec![2.0],
+            dv: vec![3.0],
+        };
+        let same_grads = base_grads.clone();
+        assert_eq!(base_grads, same_grads);
+        assert_ne!(
+            base_grads,
+            FlashAttentionBackwardGradients {
+                dq: vec![9.0],
+                ..base_grads.clone()
+            }
+        );
+        assert_ne!(
+            base_grads,
+            FlashAttentionBackwardGradients {
+                dk: vec![9.0],
+                ..base_grads.clone()
+            }
+        );
+        assert_ne!(
+            base_grads,
+            FlashAttentionBackwardGradients {
+                dv: vec![9.0],
+                ..base_grads.clone()
+            }
+        );
     }
 }

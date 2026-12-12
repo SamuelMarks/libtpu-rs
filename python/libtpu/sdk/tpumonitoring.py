@@ -884,6 +884,9 @@ class PmuTelemetrySnapshot:
         h2d_pinned_bytes: Cumulative H2D bytes transferred via pinned `VFIO` BAR2 / hugepage slabs.
         h2d_zero_copy_hits: Cumulative zero-copy direct BAR2 P2P and buffer-donation hits.
         h2d_hugepage_arena_hits: Cumulative `HugepageStagingPool` arena hits.
+        pll_frequency_khz: Calibrated BAR0 `PMU` reference PLL clock frequency in kHz.
+        ring_overflow_count: Cumulative BAR0 `PMU` hardware trace ring overflow count.
+        calibrated_wall_duration_ns: Exact rational `u128`-calibrated step wall duration in ns.
     """
 
     device_id: int
@@ -907,6 +910,9 @@ class PmuTelemetrySnapshot:
     h2d_pinned_bytes: int
     h2d_zero_copy_hits: int
     h2d_hugepage_arena_hits: int
+    pll_frequency_khz: int = 750_000
+    ring_overflow_count: int = 0
+    calibrated_wall_duration_ns: int = 0
 
     def mxu_utilization_pct(self) -> float:
         """Returns `MXU` systolic utilization percentage (`0.0..=100.0`).
@@ -944,7 +950,7 @@ class PmuTelemetrySnapshot:
 
 
 class _CPmuTelemetrySnapshot(ctypes.Structure):
-    """C ABI structure matching `LibTpuPmuTelemetrySnapshot` (`152` bytes)."""
+    """C ABI structure matching `LibTpuPmuTelemetrySnapshot` (`168` bytes)."""
 
     _fields_ = [
         ("device_id", ctypes.c_uint32),
@@ -968,6 +974,9 @@ class _CPmuTelemetrySnapshot(ctypes.Structure):
         ("h2d_pinned_bytes", ctypes.c_uint64),
         ("h2d_zero_copy_hits", ctypes.c_uint64),
         ("h2d_hugepage_arena_hits", ctypes.c_uint64),
+        ("pll_frequency_khz", ctypes.c_uint32),
+        ("ring_overflow_count", ctypes.c_uint32),
+        ("calibrated_wall_duration_ns", ctypes.c_uint64),
     ]
 
 
@@ -1029,6 +1038,9 @@ def get_pmu_telemetry_snapshot(device_id: int = 0) -> PmuTelemetrySnapshot:
         h2d_pinned_bytes=max(int(c_snap.h2d_pinned_bytes), int(raw[18])),
         h2d_zero_copy_hits=max(int(c_snap.h2d_zero_copy_hits), int(raw[19])),
         h2d_hugepage_arena_hits=max(int(c_snap.h2d_hugepage_arena_hits), int(raw[20])),
+        pll_frequency_khz=max(int(c_snap.pll_frequency_khz), int(raw[21])),
+        ring_overflow_count=max(int(c_snap.ring_overflow_count), int(raw[22])),
+        calibrated_wall_duration_ns=max(int(c_snap.calibrated_wall_duration_ns), int(raw[23])),
     )
 
 

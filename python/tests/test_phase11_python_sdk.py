@@ -739,6 +739,9 @@ def test_phase6_pmu_telemetry_vfio_bar2_stepwatch_and_megascale_stall(tmp_path: 
     pmu0 = tpumonitoring.get_pmu_telemetry_snapshot(0)
     assert pmu0.device_id == 0
     assert pmu0.total_step_cycles >= 1_000
+    assert pmu0.pll_frequency_khz >= 700_000
+    assert pmu0.ring_overflow_count >= 0
+    assert pmu0.calibrated_wall_duration_ns > 0
     assert 0.0 <= pmu0.mxu_utilization_pct() <= 100.0
     assert 0.0 <= pmu0.hbm_occupancy_pct() <= 100.0
     assert pmu0.hbm_bw_gbps() > 0.0

@@ -549,6 +549,38 @@ pub struct EventFdHandle(pub i32);
 #[display("{_0}")]
 pub struct DmaBufFd(pub i32);
 
+impl DmaBufFd {
+    /// Validates a non-negative Linux `dma-buf` file descriptor.
+    ///
+    /// # Arguments
+    ///
+    /// * `fd` - Candidate raw POSIX file descriptor (`>= 0`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LibTpuError::P2pDmaBufTransferError`] if `fd < 0`.
+    pub fn new_valid(fd: i32) -> LibTpuResult<Self> {
+        if fd < 0 {
+            return Err(LibTpuError::p2p_dmabuf_transfer_error(
+                0,
+                fd,
+                0,
+                0,
+                "InvalidDmaBufFd",
+                Some(9),
+                format!("dma-buf file descriptor must be >= 0 (got {fd})"),
+            ));
+        }
+        Ok(Self(fd))
+    }
+
+    /// Returns the underlying raw POSIX `dma-buf` file descriptor.
+    #[must_use]
+    pub const fn as_raw_fd(self) -> i32 {
+        self.0
+    }
+}
+
 /// Kernel `ioctl` request command code (`IoctlCommand`).
 #[repr(transparent)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Display, From, Into)]
@@ -928,6 +960,118 @@ impl_checked_newtype_arith!(
     BarIndex,
     PcieDomainBusDevFn,
 );
+
+/// Minimum `O_DIRECT` / `NVMe` logical block alignment (`4096` bytes).
+pub const NVME_DIRECT_BLOCK_ALIGN_BYTES: u64 = 4096;
+
+/// `4 KiB`-aligned `NVMe` block byte offset for `io_uring` `O_DIRECT` BAR2 P2P checkpoint reads (`NvmeDirectBlockOffset`).
+#[repr(transparent)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Display, From, Into, Add, Sub,
+)]
+#[display("nvme_off_{_0:#014x}")]
+pub struct NvmeDirectBlockOffset(pub u64);
+
+impl NvmeDirectBlockOffset {
+    /// Validates a `4 KiB`-block-aligned `NVMe` `O_DIRECT` file offset.
+    ///
+    /// # Arguments
+    ///
+    /// * `offset_bytes` - Candidate byte offset inside a Safetensors / Orbax checkpoint file.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LibTpuError::DmaAlignmentError`] if `offset_bytes` is not a multiple of `4096`.
+    pub const fn new_block_aligned(offset_bytes: u64) -> LibTpuResult<Self> {
+        if (offset_bytes & (NVME_DIRECT_BLOCK_ALIGN_BYTES - 1)) != 0 {
+            return Err(LibTpuError::DmaAlignmentError {
+                address: offset_bytes,
+                required_alignment: 4096,
+            });
+        }
+        Ok(Self(offset_bytes))
+    }
+
+    /// Returns the raw 64-bit byte offset.
+    #[must_use]
+    pub const fn as_u64(self) -> u64 {
+        self.0
+    }
+}
+
+/// Registered fixed-buffer ring slot index for Linux `io_uring` (`IORING_REGISTER_BUFFERS`, `IoUringFixedBufferSlot`).
+#[repr(transparent)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Display, From, Into)]
+#[display("uring_buf_{_0}")]
+pub struct IoUringFixedBufferSlot(pub u16);
+
+impl IoUringFixedBufferSlot {
+    /// Returns the raw 16-bit `io_uring` fixed buffer slot index.
+    #[must_use]
+    pub const fn as_u16(self) -> u16 {
+        self.0
+    }
+}
+
+bitflags::bitflags! {
+    /// Linux `dma-buf` peer-to-peer BAR2 export/import attachment capability flags (`DmaBufPeerAttachmentFlags`).
+    #[repr(transparent)]
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+    pub struct DmaBufPeerAttachmentFlags: u32 {
+        /// Exported from a `VFIO_DEVICE_FEATURE_DMA_BUF` or `GASKET_IOCTL_MAP_DMABUF` BAR2 HBM slice.
+        const BAR2_EXPORT = 1_u32 << 0;
+        /// Eligible for direct NVMe `io_uring` `O_DIRECT` peer-to-BAR2 block read transfers.
+        const NVME_P2P_READ = 1_u32 << 1;
+        /// Registered as an RDMA NIC `ibv_reg_dmabuf_mr` peer memory region.
+        const RDMA_NIC_MR = 1_u32 << 2;
+        /// Backed by an IOMMU hardware-coherent PCIe root-complex mapping.
+        const IOMMU_COHERENT = 1_u32 << 3;
+    }
+}
+
+/// `PCIe` root-port and Access Control Services (`ACS`) peer-to-peer distance classification (`PcieP2pDistanceClass`).
+#[repr(u8)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Display)]
+pub enum PcieP2pDistanceClass {
+    /// Source NVMe/NIC and target TPU share a `PCIe` switch with ACS P2P redirect cleared (`0`, direct line-rate P2P).
+    #[display("SamePciSwitchAcsCleared")]
+    SamePciSwitchAcsCleared = 0,
+    /// Source and target share a NUMA socket `PCIe` root complex (`1`, root-complex P2P DMA).
+    #[display("SameRootComplexPeer")]
+    SameRootComplexPeer = 1,
+    /// Cross-socket UPI / ACS-blocked topology requiring NUMA-pinned `HugepageStagingPool` bounce (`2`).
+    #[default]
+    #[display("CrossSocketHostBounceRequired")]
+    CrossSocketHostBounceRequired = 2,
+}
+
+impl PcieP2pDistanceClass {
+    /// Decodes a raw 8-bit topology distance code into [`PcieP2pDistanceClass`].
+    ///
+    /// # Arguments
+    ///
+    /// * `raw` - Raw distance discriminant (`0..=2`).
+    #[must_use]
+    pub const fn from_raw(raw: u8) -> Self {
+        match raw {
+            0 => Self::SamePciSwitchAcsCleared,
+            1 => Self::SameRootComplexPeer,
+            _ => Self::CrossSocketHostBounceRequired,
+        }
+    }
+
+    /// Returns the raw 8-bit discriminant.
+    #[must_use]
+    pub const fn as_raw(self) -> u8 {
+        self as u8
+    }
+
+    /// Returns `true` when zero-CPU-copy direct BAR2 `dma-buf` peer-to-peer DMA is topologically permitted.
+    #[must_use]
+    pub const fn supports_direct_bar2_p2p(self) -> bool {
+        !matches!(self, Self::CrossSocketHostBounceRequired)
+    }
+}
 
 #[cfg(test)]
 #[allow(clippy::cognitive_complexity, clippy::too_many_lines)]
@@ -1437,5 +1581,42 @@ mod tests {
             assert_ne!(np.to_string(), "");
             assert_ne!(format!("{np:?}"), "");
         }
+
+        assert!(NvmeDirectBlockOffset::new_block_aligned(512).is_err());
+        let nvme_off = NvmeDirectBlockOffset::new_block_aligned(8192)
+            .unwrap_or(NvmeDirectBlockOffset(0))
+            + NvmeDirectBlockOffset(4096)
+            - NvmeDirectBlockOffset(4096);
+        assert_eq!(nvme_off.as_u64(), 8192);
+        assert_eq!(u64::from(nvme_off), 8192);
+        assert_eq!(NvmeDirectBlockOffset::from(8192_u64), nvme_off);
+        assert_ne!(nvme_off.to_string(), "");
+
+        let uslot = IoUringFixedBufferSlot::from(5_u16);
+        assert_eq!(uslot.as_u16(), 5);
+        assert_eq!(u16::from(uslot), 5);
+        assert_eq!(uslot.to_string(), "uring_buf_5");
+
+        let db_flags = DmaBufPeerAttachmentFlags::BAR2_EXPORT
+            | DmaBufPeerAttachmentFlags::NVME_P2P_READ
+            | DmaBufPeerAttachmentFlags::RDMA_NIC_MR
+            | DmaBufPeerAttachmentFlags::IOMMU_COHERENT;
+        assert!(db_flags.contains(DmaBufPeerAttachmentFlags::NVME_P2P_READ));
+        assert!(db_flags.contains(DmaBufPeerAttachmentFlags::RDMA_NIC_MR));
+
+        assert_eq!(
+            PcieP2pDistanceClass::default(),
+            PcieP2pDistanceClass::CrossSocketHostBounceRequired
+        );
+        assert!(PcieP2pDistanceClass::SamePciSwitchAcsCleared.supports_direct_bar2_p2p());
+        assert!(PcieP2pDistanceClass::SameRootComplexPeer.supports_direct_bar2_p2p());
+        assert!(!PcieP2pDistanceClass::CrossSocketHostBounceRequired.supports_direct_bar2_p2p());
+        for raw_p2p in 0_u8..=3 {
+            let cls = PcieP2pDistanceClass::from_raw(raw_p2p);
+            assert!(cls.as_raw() <= 2);
+            assert_ne!(cls.to_string(), "");
+        }
+        assert!(DmaBufFd::new_valid(-1).is_err());
+        assert_eq!(DmaBufFd::new_valid(7).map(DmaBufFd::as_raw_fd), Ok(7));
     }
 }

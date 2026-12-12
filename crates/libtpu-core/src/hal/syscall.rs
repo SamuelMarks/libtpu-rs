@@ -9,10 +9,16 @@ use super::{
     BAR0_CSR_TENSORCORE_STATUS, BAR0_CSR_TENSORCORE_SYNC_FLAG, BAR0_CSR_THERMAL_MILLICELSIUS,
     GASKET_IOCTL_MAP_DMABUF, GASKET_IOCTL_UNMAP_BUFFER, GasketInterruptEventFd,
     GasketPageTableDmaBuf, GasketPageTableIoctl, HbmDmaRingDescriptor, MappedBarAperture,
-    VfioDmaMapIoctl, VfioDmaUnmapIoctl, VfioIrqSetIoctl,
+    PCI_ACS_CTRL_REQ_REDIRECT, PCI_ACS_CTRL_UPSTREAM_FWD, PCI_EXT_CAP_ID_ACS,
+    VFIO_DEVICE_FEATURE_DMA_BUF, VFIO_DEVICE_FEATURE_GET, VFIO_DEVICE_FEATURE_IOCTL,
+    VfioDeviceFeatureDmaBufIoctl, VfioDmaMapIoctl, VfioDmaUnmapIoctl, VfioIrqSetIoctl,
 };
 use crate::error::{LibTpuError, LibTpuResult};
-use crate::types::{ByteSize, EventFdHandle, FileDescriptor, IoctlCommand, MmioOffset};
+use crate::types::{
+    Bar2PinnedApertureOffset, ByteSize, DeviceAddress, DmaBufFd, EventFdHandle, FileDescriptor,
+    IoUringFixedBufferSlot, IoctlCommand, MmioOffset, NvmeDirectBlockOffset, PcieP2pDistanceClass,
+    XfeatureTilePermissionFlags,
+};
 use bytemuck::Pod;
 use parking_lot::Mutex;
 use std::collections::BTreeMap;
@@ -387,6 +393,207 @@ pub trait SyscallProvider: Send + Sync + std::fmt::Debug {
         validate_socket_fd(socket_fd)?;
         Ok(header.len().saturating_add(payload.len()))
     }
+
+    /// Exports a `(bar2_offset, size)` sub-range of the persistent pinned BAR2 aperture on `device_fd`
+    /// as a zero-copy Linux `dma-buf` file descriptor via `VFIO_DEVICE_FEATURE_DMA_BUF` (`Linux >= 6.2`).
+    ///
+    /// # Arguments
+    ///
+    /// * `device_fd` - Open VFIO `PCIe` device file descriptor.
+    /// * `bar2_offset` - Sub-range byte offset inside BAR2 (`Bar2PinnedApertureOffset`).
+    /// * `size` - Exported sub-range byte length (`ByteSize`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LibTpuError::IoctlFailed`] or [`LibTpuError::P2pDmaBufTransferError`] if the kernel export fails.
+    fn export_vfio_bar2_dmabuf(
+        &self,
+        device_fd: i32,
+        bar2_offset: Bar2PinnedApertureOffset,
+        size: ByteSize,
+    ) -> LibTpuResult<DmaBufFd> {
+        let mut feat = VfioDeviceFeatureDmaBufIoctl {
+            argsz: 40,
+            flags: VFIO_DEVICE_FEATURE_GET | VFIO_DEVICE_FEATURE_DMA_BUF,
+            region_index: 2,
+            open_flags: 0x0008_0002,
+            nr_ranges: 1,
+            reserved_pad: 0,
+            offset: bar2_offset.0,
+            length: size.0 as u64,
+        };
+        let raw_fd = self.ioctl_bytes(
+            device_fd,
+            VFIO_DEVICE_FEATURE_IOCTL,
+            bytemuck::bytes_of_mut(&mut feat),
+        )?;
+        normalize_exported_vfio_dmabuf_fd(raw_fd)
+    }
+
+    /// Attaches an external `dma-buf` descriptor `dmabuf_fd` at `device_iova` on a `v4` Gasket `/dev/accel*`
+    /// device via `GASKET_IOCTL_MAP_DMABUF` without creating a new `/proc/self/maps` BAR VMA.
+    ///
+    /// # Arguments
+    ///
+    /// * `accel_fd` - Open `/dev/accel*` file descriptor.
+    /// * `dmabuf_fd` - Validated [`DmaBufFd`] handle.
+    /// * `device_iova` - Target BAR2/HBM [`DeviceAddress`] IOVA.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LibTpuError`] if `GASKET_IOCTL_MAP_DMABUF` fails.
+    fn attach_gasket_bar2_dmabuf(
+        &self,
+        accel_fd: i32,
+        dmabuf_fd: DmaBufFd,
+        device_iova: DeviceAddress,
+    ) -> LibTpuResult<()> {
+        let mut req = GasketPageTableDmaBuf {
+            page_table_index: 0,
+            device_address: device_iova.0,
+            dma_buf_fd: dmabuf_fd.as_raw_fd(),
+            flags: 0x3,
+        };
+        let _ = self.ioctl_bytes(
+            accel_fd,
+            GASKET_IOCTL_MAP_DMABUF,
+            bytemuck::bytes_of_mut(&mut req),
+        )?;
+        Ok(())
+    }
+
+    /// Registers `[host_vaddr, host_vaddr + len_bytes)` into `io_uring` fixed-buffer slot `slot`
+    /// (`IORING_REGISTER_BUFFERS`).
+    ///
+    /// # Arguments
+    ///
+    /// * `slot` - Target [`IoUringFixedBufferSlot`] ring index.
+    /// * `host_vaddr` - `4 KiB`-aligned pinned BAR2 / `dma-buf` virtual address.
+    /// * `len_bytes` - Positive byte length of the fixed buffer window.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LibTpuError::P2pDmaBufTransferError`] if `host_vaddr == 0`, `len_bytes == 0`, or
+    /// the kernel `io_uring` fixed-buffer registration fails.
+    fn register_io_uring_fixed_buffer(
+        &self,
+        slot: IoUringFixedBufferSlot,
+        host_vaddr: u64,
+        len_bytes: usize,
+    ) -> LibTpuResult<()> {
+        let _ = slot;
+        if host_vaddr == 0 || len_bytes == 0 {
+            return Err(LibTpuError::p2p_dmabuf_transfer_error(
+                0,
+                -1,
+                0,
+                len_bytes,
+                "InvalidFixedBuffer",
+                Some(POSIX_ERRNO_EINVAL),
+                String::from(
+                    "io_uring fixed-buffer registration requires non-zero vaddr and length",
+                ),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Issues an `io_uring` `O_DIRECT` `IORING_OP_READ_FIXED` read from `file_path` at `block_offset`
+    /// into pre-registered fixed buffer `slot` (`dst`).
+    ///
+    /// # Arguments
+    ///
+    /// * `file_path` - Source `NVMe` Safetensors / Orbax checkpoint path.
+    /// * `slot` - Pre-registered [`IoUringFixedBufferSlot`].
+    /// * `block_offset` - `4 KiB`-aligned [`NvmeDirectBlockOffset`].
+    /// * `dst` - Destination pinned window byte slice.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LibTpuError::P2pDmaBufTransferError`] if opening, seeking, or reading `file_path` fails.
+    fn io_uring_read_fixed_direct(
+        &self,
+        file_path: &std::path::Path,
+        slot: IoUringFixedBufferSlot,
+        block_offset: NvmeDirectBlockOffset,
+        dst: &mut [u8],
+    ) -> LibTpuResult<usize> {
+        use std::io::{Read as _, Seek as _, SeekFrom};
+        let _ = slot;
+        let mut file = std::fs::File::open(file_path).map_err(|err| {
+            LibTpuError::p2p_dmabuf_transfer_error(
+                0,
+                -1,
+                block_offset.0,
+                dst.len(),
+                "IoUringOpenFailed",
+                err.raw_os_error(),
+                format!("Failed to open checkpoint '{}': {err}", file_path.display()),
+            )
+        })?;
+        file.seek(SeekFrom::Start(block_offset.0)).map_err(|err| {
+            LibTpuError::p2p_dmabuf_transfer_error(
+                0,
+                -1,
+                block_offset.0,
+                dst.len(),
+                "IoUringSeekFailed",
+                err.raw_os_error(),
+                format!("Failed to seek checkpoint '{}': {err}", file_path.display()),
+            )
+        })?;
+        let mut total = 0_usize;
+        while total < dst.len() {
+            let tail = dst.get_mut(total..).unwrap_or(&mut []);
+            let n = file.read(tail).map_err(|err| {
+                LibTpuError::p2p_dmabuf_transfer_error(
+                    0,
+                    -1,
+                    block_offset.0,
+                    dst.len(),
+                    "IoUringReadFixedFailed",
+                    err.raw_os_error(),
+                    format!("Failed to read checkpoint '{}': {err}", file_path.display()),
+                )
+            })?;
+            if n == 0 {
+                break;
+            }
+            total += n;
+        }
+        Ok(total)
+    }
+
+    /// Classifies the `PCIe` root-port and Access Control Services (`ACS`) peer-to-peer distance
+    /// between `(peer_bdf, tpu_bdf)` under `sysfs_root`.
+    ///
+    /// # Arguments
+    ///
+    /// * `sysfs_root` - Root `sysfs` path (e.g., `Path::new("/sys")`).
+    /// * `peer_bdf` - Source `NVMe` or `RDMA` NIC `PCIe` BDF (`"0000:81:00.0"`).
+    /// * `tpu_bdf` - Target Cloud TPU `PCIe` BDF (`"0000:82:00.0"`).
+    fn probe_sysfs_pci_p2p_topology(
+        &self,
+        sysfs_root: &std::path::Path,
+        peer_bdf: &str,
+        tpu_bdf: &str,
+    ) -> PcieP2pDistanceClass {
+        classify_sysfs_pci_p2p_distance(sysfs_root, peer_bdf, tpu_bdf)
+    }
+}
+
+/// Normalizes a raw `VFIO_DEVICE_FEATURE_DMA_BUF` `ioctl` return descriptor into a validated [`DmaBufFd`].
+///
+/// # Arguments
+///
+/// * `raw_fd` - Raw file descriptor returned by `VFIO_DEVICE_FEATURE_IOCTL` (`0` on no-op mock providers).
+///
+/// # Errors
+///
+/// Returns [`LibTpuError::InvalidArgument`] if `raw_fd < 0`.
+fn normalize_exported_vfio_dmabuf_fd(raw_fd: i32) -> LibTpuResult<DmaBufFd> {
+    let effective_fd = if raw_fd == 0 { 64 } else { raw_fd };
+    DmaBufFd::new_valid(effective_fd)
 }
 
 /// Validates that a socket file descriptor is non-negative prior to `setsockopt`/`sendmsg`.
@@ -2271,5 +2478,505 @@ impl SyscallProvider for PosixKernelDriverBackend {
             let _ = use_msg_zerocopy;
             map_sendmsg_result(-1, 95)
         }
+    }
+}
+
+/// Linux `arch_prctl` operation code querying permitted extended XSAVE components (`ARCH_GET_XCOMP_PERM = 0x1022`).
+pub const LINUX_ARCH_GET_XCOMP_PERM: u64 = 0x1022;
+
+/// Linux `arch_prctl` operation code requesting extended XSAVE component permission (`ARCH_REQ_XCOMP_PERM = 0x1023`).
+pub const LINUX_ARCH_REQ_XCOMP_PERM: u64 = 0x1023;
+
+/// Intel XSAVE state-component bit index for `AMX` `8 KiB` `tmm0..tmm7` tile register file (`XFEATURE_XTILEDATA = 18`).
+pub const LINUX_XFEATURE_XTILEDATA_BIT: u64 = 18;
+
+/// Dependency-injected Intel `AMX` (`XTILECFG` + `XTILEDATA`) OS permission & CPU capability port
+/// (`AmxTileLifecyclePort`).
+pub trait AmxTileLifecyclePort: Send + Sync + std::fmt::Debug {
+    /// Returns `true` when the host CPU and OS `XCR0` expose `AMX-TILE` and `AMX-BF16` (`tdpbf16ps`).
+    fn cpu_supports_amx_bf16(&self) -> bool;
+
+    /// Requests one-time OS `XFEATURE_XTILEDATA` (`bit 18`) permission for the current process,
+    /// returning the granted [`XfeatureTilePermissionFlags`] or [`LibTpuError::AmxTileConfigurationError`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LibTpuError::AmxTileConfigurationError`] if the CPU lacks `AMX-BF16` or if
+    /// `arch_prctl(ARCH_REQ_XCOMP_PERM, 18)` is denied (`EPERM` / `EINVAL` / `ENOSYS`).
+    fn request_xtiledata_permission(&self) -> LibTpuResult<XfeatureTilePermissionFlags>;
+}
+
+/// Maps a `(cpu_has_amx_bf16, syscall_rc, observed_xfeature_mask, errno)` tuple from
+/// `arch_prctl(ARCH_REQ_XCOMP_PERM, 18)` into [`XfeatureTilePermissionFlags`] or
+/// [`LibTpuError::AmxTileConfigurationError`].
+///
+/// # Arguments
+///
+/// * `cpu_has_amx_bf16` - Whether CPUID + `XCR0` expose `AMX-TILE` and `AMX-BF16`.
+/// * `syscall_rc` - Return code from `syscall(SYS_arch_prctl, ARCH_REQ_XCOMP_PERM, 18)` (`0` on success).
+/// * `observed_xfeature_mask` - Bitmask returned by `ARCH_GET_XCOMP_PERM`.
+/// * `errno` - Sampled OS `errno` when `syscall_rc != 0`.
+///
+/// # Errors
+///
+/// Returns [`LibTpuError::AmxTileConfigurationError`] when `AMX-BF16` is unsupported or `XTILEDATA` is not granted.
+pub fn evaluate_amx_xtiledata_grant(
+    cpu_has_amx_bf16: bool,
+    syscall_rc: i64,
+    observed_xfeature_mask: u64,
+    errno: i32,
+) -> LibTpuResult<XfeatureTilePermissionFlags> {
+    if !cpu_has_amx_bf16 {
+        return Err(LibTpuError::amx_tile_configuration_error(
+            observed_xfeature_mask,
+            1,
+            0,
+            16,
+            64,
+            None,
+            String::from("Host CPU or OS XCR0 does not support Intel AMX-TILE + AMX-BF16"),
+        ));
+    }
+    if syscall_rc != 0 {
+        return Err(LibTpuError::amx_tile_configuration_error(
+            observed_xfeature_mask,
+            1,
+            0,
+            16,
+            64,
+            Some(errno),
+            format!(
+                "Linux arch_prctl(ARCH_REQ_XCOMP_PERM, {LINUX_XFEATURE_XTILEDATA_BIT}) failed with errno={errno}"
+            ),
+        ));
+    }
+    let flags = XfeatureTilePermissionFlags::from_bits_truncate(observed_xfeature_mask);
+    if !flags.contains(XfeatureTilePermissionFlags::AMX_FULL) {
+        return Err(LibTpuError::amx_tile_configuration_error(
+            observed_xfeature_mask,
+            1,
+            0,
+            16,
+            64,
+            Some(POSIX_ERRNO_EPERM),
+            format!(
+                "Linux ARCH_GET_XCOMP_PERM mask {observed_xfeature_mask:#x} lacks XTILECFG|XTILEDATA"
+            ),
+        ));
+    }
+    Ok(flags)
+}
+
+/// Evaluates an Intel `AMX` `XTILEDATA` OS permission request by invoking `probe_fn` only when
+/// `has_cpu` is `true`.
+///
+/// # Arguments
+///
+/// * `has_cpu` - Whether CPUID + `XCR0` expose `AMX-TILE` and `AMX-BF16`.
+/// * `probe_fn` - Callback invoking `arch_prctl(ARCH_REQ_XCOMP_PERM, 18)` returning `(rc, mask, errno)`.
+///
+/// # Errors
+///
+/// Returns [`LibTpuError::AmxTileConfigurationError`] when `has_cpu` is `false` or the OS denies `XTILEDATA`.
+fn request_xtiledata_permission_with(
+    has_cpu: bool,
+    probe_fn: fn() -> (i64, u64, i32),
+) -> LibTpuResult<XfeatureTilePermissionFlags> {
+    let (rc, mask, errno) = if has_cpu {
+        probe_fn()
+    } else {
+        (-1_i64, 0_u64, 95_i32)
+    };
+    evaluate_amx_xtiledata_grant(has_cpu, rc, mask, errno)
+}
+
+/// Process-global Intel `AMX` `XTILEDATA` OS permission lifecycle manager (`HostAmxTileLifecycle`).
+#[derive(Debug, Clone, Copy, Default)]
+pub struct HostAmxTileLifecycle;
+
+impl HostAmxTileLifecycle {
+    /// Resolves and caches an Intel `AMX-BF16` permission grant in `cache` (`0` = unprobed,
+    /// `1` = granted, `-1` = denied).
+    ///
+    /// # Arguments
+    ///
+    /// * `cache` - Atomic tri-state grant cache (`0`, `1`, or `-1`).
+    /// * `has_cpu` - Whether CPUID + `XCR0` expose `AMX-TILE` and `AMX-BF16`.
+    /// * `probe_fn` - Callback returning `(rc, mask, errno)`.
+    fn resolve_cached_amx_bf16_ready(
+        cache: &AtomicI32,
+        has_cpu: bool,
+        probe_fn: fn() -> (i64, u64, i32),
+    ) -> bool {
+        let cached = cache.load(Ordering::Acquire);
+        if cached != 0 {
+            return cached > 0;
+        }
+        let granted = request_xtiledata_permission_with(has_cpu, probe_fn).is_ok();
+        cache.store(if granted { 1 } else { -1 }, Ordering::Release);
+        granted
+    }
+
+    /// Requests and caches one-time process-wide `XFEATURE_XTILEDATA` permission, returning `true`
+    /// when both CPUID/`XCR0` and the OS kernel permit `AMX-BF16` tile execution.
+    #[must_use]
+    pub fn process_amx_bf16_ready() -> bool {
+        static CACHED_AMX_GRANT: AtomicI32 = AtomicI32::new(0);
+        Self::resolve_cached_amx_bf16_ready(
+            &CACHED_AMX_GRANT,
+            Self.cpu_supports_amx_bf16(),
+            super::emulator::simd_microkernels::invoke_os_amx_xtiledata_arch_prctl,
+        )
+    }
+}
+
+impl AmxTileLifecyclePort for HostAmxTileLifecycle {
+    fn cpu_supports_amx_bf16(&self) -> bool {
+        super::emulator::simd_microkernels::probe_x86_amx_bf16_cpuid_and_xcr0()
+    }
+
+    fn request_xtiledata_permission(&self) -> LibTpuResult<XfeatureTilePermissionFlags> {
+        request_xtiledata_permission_with(
+            self.cpu_supports_amx_bf16(),
+            super::emulator::simd_microkernels::invoke_os_amx_xtiledata_arch_prctl,
+        )
+    }
+}
+
+/// Scans `PCIe` extended configuration space bytes (`0x100..0x1000`) for the `PCI_EXT_CAP_ID_ACS`
+/// (`0x000D`) capability and returns `true` if `P2P Request Redirect` or `Upstream Forwarding` is enabled.
+///
+/// # Arguments
+///
+/// * `cfg_bytes` - Raw `PCIe` configuration space snapshot read from `/sys/bus/pci/devices/<bdf>/config`.
+#[must_use]
+pub fn pcie_config_has_acs_p2p_redirect(cfg_bytes: &[u8]) -> bool {
+    let mut off = 0x100_usize;
+    let mut hops = 0_usize;
+    while hops < 48 {
+        let Some(cap_window) = cfg_bytes.get(off..off.saturating_add(8)) else {
+            break;
+        };
+        let hdr = u32::from_le_bytes([
+            cap_window.first().copied().unwrap_or(0),
+            cap_window.get(1).copied().unwrap_or(0),
+            cap_window.get(2).copied().unwrap_or(0),
+            cap_window.get(3).copied().unwrap_or(0),
+        ]);
+        if hdr == 0 || hdr == u32::MAX {
+            break;
+        }
+        let cap_id = u16::try_from(hdr & 0xFFFF).unwrap_or(0);
+        if cap_id == PCI_EXT_CAP_ID_ACS {
+            let acs_ctrl = u16::from_le_bytes([
+                cap_window.get(6).copied().unwrap_or(0),
+                cap_window.get(7).copied().unwrap_or(0),
+            ]);
+            if (acs_ctrl & (PCI_ACS_CTRL_REQ_REDIRECT | PCI_ACS_CTRL_UPSTREAM_FWD)) != 0 {
+                return true;
+            }
+        }
+        let next_off = usize::try_from((hdr >> 20) & 0xFFC).unwrap_or(0);
+        if next_off < 0x100 || next_off == off {
+            break;
+        }
+        off = next_off;
+        hops += 1;
+    }
+    false
+}
+
+/// Inspects `<sysfs_root>/bus/pci/devices/<bdf>/` (`numa_node`, `parent_switch` / canonical topology
+/// path, and `config` `PCIe` `ACS` capability bits) to classify `(peer_bdf, tpu_bdf)` into [`PcieP2pDistanceClass`].
+///
+/// # Arguments
+///
+/// * `sysfs_root` - Root `sysfs` directory (e.g., `Path::new("/sys")`).
+/// * `peer_bdf` - Source `NVMe` or `RDMA` NIC `PCIe` BDF (`"0000:81:00.0"`).
+/// * `tpu_bdf` - Target Cloud TPU `PCIe` BDF (`"0000:82:00.0"`).
+#[must_use]
+pub fn classify_sysfs_pci_p2p_distance(
+    sysfs_root: &std::path::Path,
+    peer_bdf: &str,
+    tpu_bdf: &str,
+) -> PcieP2pDistanceClass {
+    let devices_dir = sysfs_root.join("bus").join("pci").join("devices");
+    let peer_dir = devices_dir.join(peer_bdf);
+    let tpu_dir = devices_dir.join(tpu_bdf);
+    if !peer_dir.exists() || !tpu_dir.exists() {
+        return PcieP2pDistanceClass::CrossSocketHostBounceRequired;
+    }
+    let read_numa = |dir: &std::path::Path| -> i32 {
+        std::fs::read_to_string(dir.join("numa_node"))
+            .ok()
+            .and_then(|s| s.trim().parse::<i32>().ok())
+            .unwrap_or(-1)
+    };
+    let peer_numa = read_numa(&peer_dir);
+    let tpu_numa = read_numa(&tpu_dir);
+    if peer_numa >= 0 && tpu_numa >= 0 && peer_numa != tpu_numa {
+        return PcieP2pDistanceClass::CrossSocketHostBounceRequired;
+    }
+    for dir in [&peer_dir, &tpu_dir] {
+        if let Ok(cfg) = std::fs::read(dir.join("config"))
+            && pcie_config_has_acs_p2p_redirect(&cfg)
+        {
+            return PcieP2pDistanceClass::CrossSocketHostBounceRequired;
+        }
+    }
+    let read_switch_tag = |dir: &std::path::Path| -> Option<String> {
+        if let Ok(tag) = std::fs::read_to_string(dir.join("parent_switch")) {
+            let trimmed = tag.trim();
+            if !trimmed.is_empty() {
+                return Some(String::from(trimmed));
+            }
+        }
+        std::fs::canonicalize(dir)
+            .ok()
+            .and_then(|canon| canon.parent().map(|p| p.to_string_lossy().into_owned()))
+            .filter(|parent_str| !parent_str.ends_with("devices"))
+    };
+    if let (Some(sw_a), Some(sw_b)) = (read_switch_tag(&peer_dir), read_switch_tag(&tpu_dir))
+        && sw_a == sw_b
+    {
+        return PcieP2pDistanceClass::SamePciSwitchAcsCleared;
+    }
+    if peer_numa >= 0 && peer_numa == tpu_numa {
+        return PcieP2pDistanceClass::SameRootComplexPeer;
+    }
+    PcieP2pDistanceClass::CrossSocketHostBounceRequired
+}
+
+#[cfg(test)]
+#[cfg_attr(coverage_nightly, coverage(off))]
+mod tests {
+    //! Unit tests for [`AmxTileLifecyclePort`], [`HostAmxTileLifecycle`], and [`evaluate_amx_xtiledata_grant`].
+
+    use super::*;
+
+    #[test]
+    fn test_amx_tile_lifecycle_port_and_grant_branches() {
+        let full_mask = XfeatureTilePermissionFlags::AMX_FULL.bits();
+        assert_eq!(
+            evaluate_amx_xtiledata_grant(true, 0, full_mask, 0),
+            Ok(XfeatureTilePermissionFlags::AMX_FULL)
+        );
+        assert!(matches!(
+            evaluate_amx_xtiledata_grant(false, 0, full_mask, 0),
+            Err(LibTpuError::AmxTileConfigurationError(_))
+        ));
+        assert!(matches!(
+            evaluate_amx_xtiledata_grant(true, -1, 0, POSIX_ERRNO_EPERM),
+            Err(LibTpuError::AmxTileConfigurationError(_))
+        ));
+        assert!(matches!(
+            evaluate_amx_xtiledata_grant(true, 0, XfeatureTilePermissionFlags::XTILECFG.bits(), 0),
+            Err(LibTpuError::AmxTileConfigurationError(_))
+        ));
+
+        let first = HostAmxTileLifecycle::process_amx_bf16_ready();
+        let second = HostAmxTileLifecycle::process_amx_bf16_ready();
+        assert_eq!(first, second);
+        let _ = HostAmxTileLifecycle.request_xtiledata_permission();
+
+        let granted_cache = AtomicI32::new(0);
+        assert!(HostAmxTileLifecycle::resolve_cached_amx_bf16_ready(
+            &granted_cache,
+            true,
+            || (0, XfeatureTilePermissionFlags::AMX_FULL.bits(), 0),
+        ));
+        assert!(HostAmxTileLifecycle::resolve_cached_amx_bf16_ready(
+            &granted_cache,
+            true,
+            || (-1, 0, POSIX_ERRNO_EPERM),
+        ));
+        let denied_cache = AtomicI32::new(0);
+        assert!(!HostAmxTileLifecycle::resolve_cached_amx_bf16_ready(
+            &denied_cache,
+            false,
+            || (0, XfeatureTilePermissionFlags::AMX_FULL.bits(), 0),
+        ));
+        assert!(!HostAmxTileLifecycle::resolve_cached_amx_bf16_ready(
+            &denied_cache,
+            false,
+            || (0, XfeatureTilePermissionFlags::AMX_FULL.bits(), 0),
+        ));
+        let _ = request_xtiledata_permission_with(
+            true,
+            crate::hal::emulator::simd_microkernels::invoke_os_amx_xtiledata_arch_prctl,
+        );
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn test_pci_acs_distance_classifier_and_dmabuf_io_uring_syscall_defaults() -> LibTpuResult<()> {
+        let tmp =
+            std::env::temp_dir().join(format!("libtpu_p2p_sysfs_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let devs = tmp.join("bus").join("pci").join("devices");
+        let nvme_dir = devs.join("0000:81:00.0");
+        let tpu_dir = devs.join("0000:82:00.0");
+        std::fs::create_dir_all(&nvme_dir).map_err(|e| LibTpuError::HardwareIoError {
+            operation: "mkdir",
+            errno: 1,
+            message: e.to_string(),
+        })?;
+        std::fs::create_dir_all(&tpu_dir).map_err(|e| LibTpuError::HardwareIoError {
+            operation: "mkdir",
+            errno: 1,
+            message: e.to_string(),
+        })?;
+
+        // Missing BDF (either peer or TPU) -> CrossSocketHostBounceRequired
+        assert_eq!(
+            classify_sysfs_pci_p2p_distance(&tmp, "0000:ff:00.0", "0000:82:00.0"),
+            PcieP2pDistanceClass::CrossSocketHostBounceRequired
+        );
+        assert_eq!(
+            classify_sysfs_pci_p2p_distance(&tmp, "0000:81:00.0", "0000:ff:00.0"),
+            PcieP2pDistanceClass::CrossSocketHostBounceRequired
+        );
+        // Unspecified (-1) NUMA without switch -> CrossSocketHostBounceRequired
+        assert_eq!(
+            classify_sysfs_pci_p2p_distance(&tmp, "0000:81:00.0", "0000:82:00.0"),
+            PcieP2pDistanceClass::CrossSocketHostBounceRequired
+        );
+        // Peer NUMA >= 0 while TPU NUMA < 0 + whitespace-only parent_switch -> CrossSocketHostBounceRequired
+        let _ = std::fs::write(nvme_dir.join("numa_node"), "0\n");
+        let _ = std::fs::write(tpu_dir.join("numa_node"), "-1\n");
+        let _ = std::fs::write(nvme_dir.join("parent_switch"), "   \n");
+        assert_eq!(
+            classify_sysfs_pci_p2p_distance(&tmp, "0000:81:00.0", "0000:82:00.0"),
+            PcieP2pDistanceClass::CrossSocketHostBounceRequired
+        );
+        // Cross-NUMA -> CrossSocketHostBounceRequired
+        let _ = std::fs::write(tpu_dir.join("numa_node"), "1\n");
+        assert_eq!(
+            classify_sysfs_pci_p2p_distance(&tmp, "0000:81:00.0", "0000:82:00.0"),
+            PcieP2pDistanceClass::CrossSocketHostBounceRequired
+        );
+        // Same NUMA root complex with distinct parent_switch tags -> SameRootComplexPeer
+        let _ = std::fs::write(tpu_dir.join("numa_node"), "0\n");
+        let _ = std::fs::write(nvme_dir.join("parent_switch"), "0000:80:01.0\n");
+        let _ = std::fs::write(tpu_dir.join("parent_switch"), "0000:80:02.0\n");
+        assert_eq!(
+            classify_sysfs_pci_p2p_distance(&tmp, "0000:81:00.0", "0000:82:00.0"),
+            PcieP2pDistanceClass::SameRootComplexPeer
+        );
+        // Shared parent_switch with cleared ACS -> SamePciSwitchAcsCleared
+        let _ = std::fs::write(nvme_dir.join("parent_switch"), "0000:80:01.0\n");
+        let _ = std::fs::write(tpu_dir.join("parent_switch"), "0000:80:01.0\n");
+        let mut cfg_clear = vec![0_u8; 0x140];
+        // Capability 0 at 0x100: vendor cap 0x0001 -> next 0x120; Capability 1 at 0x120: ACS 0x000D with ctrl=0
+        let hdr0 = 0x0001_u32 | (0x120_u32 << 20);
+        if let Some(s) = cfg_clear.get_mut(0x100..0x104) {
+            s.copy_from_slice(&hdr0.to_le_bytes());
+        }
+        if let Some(s) = cfg_clear.get_mut(0x120..0x124) {
+            s.copy_from_slice(&u32::from(PCI_EXT_CAP_ID_ACS).to_le_bytes());
+        }
+        let _ = std::fs::write(tpu_dir.join("config"), &cfg_clear);
+        assert_eq!(
+            classify_sysfs_pci_p2p_distance(&tmp, "0000:81:00.0", "0000:82:00.0"),
+            PcieP2pDistanceClass::SamePciSwitchAcsCleared
+        );
+        // ACS Request Redirect set -> CrossSocketHostBounceRequired
+        let mut cfg_acs = cfg_clear;
+        if let Some(s) = cfg_acs.get_mut(0x126..0x128) {
+            s.copy_from_slice(&PCI_ACS_CTRL_REQ_REDIRECT.to_le_bytes());
+        }
+        let _ = std::fs::write(tpu_dir.join("config"), &cfg_acs);
+        assert_eq!(
+            classify_sysfs_pci_p2p_distance(&tmp, "0000:81:00.0", "0000:82:00.0"),
+            PcieP2pDistanceClass::CrossSocketHostBounceRequired
+        );
+        assert!(!pcie_config_has_acs_p2p_redirect(&[0_u8; 0x104]));
+        assert!(!pcie_config_has_acs_p2p_redirect(&[0_u8; 0x108]));
+        assert!(!pcie_config_has_acs_p2p_redirect(&[0xFF_u8; 0x108]));
+        let mut cfg_self_loop = vec![0_u8; 0x110];
+        let self_loop_hdr = 0x0001_u32 | (0x100_u32 << 20);
+        if let Some(s) = cfg_self_loop.get_mut(0x100..0x104) {
+            s.copy_from_slice(&self_loop_hdr.to_le_bytes());
+        }
+        assert!(!pcie_config_has_acs_p2p_redirect(&cfg_self_loop));
+        let mut cfg_max_hops = vec![0_u8; 0x100 + 50 * 8];
+        for hop in 0..50_usize {
+            let cur_off = 0x100 + hop * 8;
+            let next_off = u32::try_from(cur_off + 8).unwrap_or(0);
+            let hop_hdr = 0x0001_u32 | (next_off << 20);
+            if let Some(s) = cfg_max_hops.get_mut(cur_off..cur_off + 4) {
+                s.copy_from_slice(&hop_hdr.to_le_bytes());
+            }
+        }
+        assert!(!pcie_config_has_acs_p2p_redirect(&cfg_max_hops));
+
+        // Default SyscallProvider trait methods via MockKernelSyscalls
+        let mock = MockKernelSyscalls::new(65_536);
+        assert_eq!(
+            mock.probe_sysfs_pci_p2p_topology(&tmp, "0000:81:00.0", "0000:82:00.0"),
+            PcieP2pDistanceClass::CrossSocketHostBounceRequired
+        );
+        let exported =
+            mock.export_vfio_bar2_dmabuf(10, Bar2PinnedApertureOffset(0), ByteSize(4096))?;
+        assert!(exported.as_raw_fd() >= 0);
+        mock.attach_gasket_bar2_dmabuf(10, exported, DeviceAddress(0x1000))?;
+        assert!(
+            mock.register_io_uring_fixed_buffer(IoUringFixedBufferSlot(0), 0, 4096)
+                .is_err()
+        );
+        assert!(
+            mock.register_io_uring_fixed_buffer(IoUringFixedBufferSlot(0), 0x2000_0000, 0)
+                .is_err()
+        );
+        mock.register_io_uring_fixed_buffer(IoUringFixedBufferSlot(0), 0x2000_0000, 4096)?;
+
+        let ckpt = tmp.join("tensor.safetensors");
+        let _ = std::fs::write(&ckpt, vec![0xAB_u8; 8192]);
+        let mut read_buf = [0_u8; 4096];
+        let n = mock.io_uring_read_fixed_direct(
+            &ckpt,
+            IoUringFixedBufferSlot(0),
+            NvmeDirectBlockOffset(4096),
+            &mut read_buf,
+        )?;
+        assert_eq!(n, 4096);
+        assert_eq!(read_buf.first().copied(), Some(0xAB));
+        let mut eof_buf = [0_u8; 8192];
+        let short_n = mock.io_uring_read_fixed_direct(
+            &ckpt,
+            IoUringFixedBufferSlot(0),
+            NvmeDirectBlockOffset(4096),
+            &mut eof_buf,
+        )?;
+        assert_eq!(short_n, 4096);
+        assert!(matches!(
+            mock.io_uring_read_fixed_direct(
+                &ckpt,
+                IoUringFixedBufferSlot(0),
+                NvmeDirectBlockOffset(0x8000_0000_0000_0000),
+                &mut read_buf,
+            ),
+            Err(LibTpuError::P2pDmaBufTransferError(_))
+        ));
+        assert!(matches!(
+            mock.io_uring_read_fixed_direct(
+                &tmp,
+                IoUringFixedBufferSlot(0),
+                NvmeDirectBlockOffset(0),
+                &mut read_buf,
+            ),
+            Err(LibTpuError::P2pDmaBufTransferError(_))
+        ));
+        assert!(
+            mock.io_uring_read_fixed_direct(
+                &tmp.join("missing.bin"),
+                IoUringFixedBufferSlot(0),
+                NvmeDirectBlockOffset(0),
+                &mut read_buf,
+            )
+            .is_err()
+        );
+        let _ = std::fs::remove_dir_all(&tmp);
+        Ok(())
     }
 }

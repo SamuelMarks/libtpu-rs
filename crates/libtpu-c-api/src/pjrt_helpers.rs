@@ -25,6 +25,7 @@ pub(crate) fn any_null(addrs: &[usize]) -> bool {
 /// # Arguments
 ///
 /// * `text` - Input UTF-8 string.
+#[inline(never)]
 pub(crate) fn to_c_string(text: &str) -> CString {
     let sanitized: Vec<u8> = text.bytes().filter(|&b| b != 0).collect();
     // SAFETY: `sanitized` contains no zero bytes because `filter(|&b| b != 0)` removed them.
@@ -36,10 +37,46 @@ pub(crate) fn to_c_string(text: &str) -> CString {
 /// # Arguments
 ///
 /// * `error` - The domain error to wrap.
+#[cold]
+#[inline(never)]
 #[must_use]
 pub fn box_pjrt_error(error: LibTpuError) -> *mut PJRT_Error {
     let c_message = to_c_string(&error.to_string());
     Box::into_raw(Box::new(PJRT_Error { error, c_message }))
+}
+
+/// Outlined cold helper allocating a [`LibTpuError::NullPointer`] [`PJRT_Error`].
+///
+/// # Arguments
+///
+/// * `parameter` - Static name of the null FFI parameter.
+#[cold]
+#[inline(never)]
+#[must_use]
+pub(crate) fn box_null_pjrt_error(parameter: &'static str) -> *mut PJRT_Error {
+    box_pjrt_error(LibTpuError::NullPointer { parameter })
+}
+
+/// Outlined cold helper allocating a [`LibTpuError::InvalidStructSize`] [`PJRT_Error`].
+///
+/// # Arguments
+///
+/// * `struct_name` - Static name of the `#[repr(C)]` argument struct.
+/// * `expected_min` - Minimum required `struct_size` in bytes.
+/// * `actual` - Caller-supplied `struct_size` in bytes.
+#[cold]
+#[inline(never)]
+#[must_use]
+pub(crate) fn box_invalid_struct_size_pjrt_error(
+    struct_name: &'static str,
+    expected_min: usize,
+    actual: usize,
+) -> *mut PJRT_Error {
+    box_pjrt_error(LibTpuError::InvalidStructSize {
+        struct_name,
+        expected_min,
+        actual,
+    })
 }
 
 /// Maximum number of recycled handles retained per thread in [`TLS_PJRT_BUFFER_SLAB`] and [`TLS_PJRT_EVENT_SLAB`].
@@ -173,6 +210,8 @@ pub(crate) fn box_ready_event() -> *mut PJRT_Event {
 /// # Arguments
 ///
 /// * `error` - The domain error to wrap.
+#[cold]
+#[inline(never)]
 #[must_use]
 pub fn box_sdk_error(error: &LibTpuError) -> *mut LibtpuSdk_Error {
     let c_message = to_c_string(&error.to_string());
@@ -206,6 +245,8 @@ pub(crate) fn ffi_catch_unwind<T, F: FnOnce() -> T>(fallback: T, f: F) -> T {
 }
 
 /// Allocates a [`PJRT_Error`] representing a caught FFI boundary panic (`InternalError`).
+#[cold]
+#[inline(never)]
 pub(crate) fn ffi_panic_pjrt_error() -> *mut PJRT_Error {
     box_pjrt_error(LibTpuError::InternalError {
         context: String::from("Rust panic caught at C ABI boundary"),
@@ -227,16 +268,16 @@ pub unsafe extern "C" fn PJRT_CheckMatchingStructSizes(
 ) -> *mut PJRT_Error {
     ffi_catch_unwind(ptr::null_mut(), || {
         if raw_args.is_null() {
-            return box_pjrt_error(LibTpuError::NullPointer { parameter: "args" });
+            return box_null_pjrt_error("args");
         }
         // SAFETY: `raw_args` is non-null and starts with `usize struct_size`.
         let actual_size = unsafe { *raw_args.cast::<usize>() };
         if actual_size < size_of::<usize>() {
-            return box_pjrt_error(LibTpuError::InvalidStructSize {
-                struct_name: "PJRT_Args",
-                expected_min: size_of::<usize>(),
-                actual: actual_size,
-            });
+            return box_invalid_struct_size_pjrt_error(
+                "PJRT_Args",
+                size_of::<usize>(),
+                actual_size,
+            );
         }
         PJRT_SLOT_DISPATCH_COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         ptr::null_mut()
@@ -398,11 +439,7 @@ pub(crate) unsafe fn dispatch_erased_pjrt_args(
             actual_size,
         );
         if actual_size < expected_size {
-            return box_pjrt_error(LibTpuError::InvalidStructSize {
-                struct_name,
-                expected_min: expected_size,
-                actual: actual_size,
-            });
+            return box_invalid_struct_size_pjrt_error(struct_name, expected_size, actual_size);
         }
         // SAFETY: `raw_args` is non-null and has at least `expected_size` bytes.
         match unsafe { invoker(raw_args, handler_ref) } {
@@ -420,6 +457,8 @@ pub(crate) unsafe fn dispatch_erased_pjrt_args(
 /// * `trace_enabled` - Whether `LIBTPU_TRACE_PJRT` is set in the process environment.
 /// * `struct_name` - Rust type name of the dispatched `PJRT_*_Args` structure.
 /// * `actual_size` - Caller-supplied `struct_size` byte count.
+#[cold]
+#[inline(never)]
 pub(crate) fn maybe_trace_pjrt_dispatch(
     trace_enabled: bool,
     struct_name: &str,

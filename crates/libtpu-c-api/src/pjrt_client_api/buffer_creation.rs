@@ -606,6 +606,41 @@ unsafe fn handle_client_create_buffers_for_async_h2d(
     Ok(())
 }
 
+/// Streams a checkpoint slice directly into an async host-to-device buffer slot via BAR2 P2P.
+///
+/// Uses zero-copy `dma-buf` + `io_uring` `O_DIRECT` BAR2 P2P when supported, or falls back
+/// transparently to chip-local NUMA `HugepageStagingPool` stripes when `strict_p2p` is `false`.
+///
+/// # Arguments
+///
+/// * `transfer_manager` - Non-null [`crate::pjrt_types::PJRT_AsyncHostToDeviceTransferManager`] handle.
+/// * `buffer_index` - Zero-based buffer slot index inside `transfer_manager`.
+/// * `file_path` - Source checkpoint filesystem path.
+/// * `file_offset_bytes` - Byte offset inside `file_path`.
+/// * `strict_p2p` - When `true`, returns [`LibTpuError::P2pDmaBufTransferError`] if direct P2P is unavailable.
+///
+/// # Errors
+///
+/// Returns [`LibTpuError::NullPointer`] if `transfer_manager` is null, or propagates [`LibTpuError`] on transfer failure.
+///
+/// # Safety
+///
+/// `transfer_manager` must be null or a valid live pointer returned by [`PJRT_Client_CreateBuffersForAsyncHostToDevice`].
+pub unsafe fn ingest_async_h2d_file_slice_p2p(
+    transfer_manager: *const crate::pjrt_types::PJRT_AsyncHostToDeviceTransferManager,
+    buffer_index: usize,
+    file_path: &std::path::Path,
+    file_offset_bytes: u64,
+    strict_p2p: bool,
+) -> Result<libtpu_core::hal::P2pTransferReport, LibTpuError> {
+    // SAFETY: Caller guarantees `transfer_manager` is null or a valid `PJRT_AsyncHostToDeviceTransferManager*`.
+    let tm = unsafe { transfer_manager.as_ref() }.ok_or(LibTpuError::NullPointer {
+        parameter: "transfer_manager",
+    })?;
+    tm.inner
+        .transfer_file_slice_p2p(buffer_index, file_path, file_offset_bytes, strict_p2p)
+}
+
 /// Creates an async host-to-device transfer manager (`PJRT_Client_CreateBuffersForAsyncHostToDevice`).
 ///
 /// # Arguments
@@ -1005,6 +1040,53 @@ mod tests {
                 3,
             )?;
             assert_eq!(out_3d.len(), 32);
+        }
+
+        // Phase 2 §5.2 `ingest_async_h2d_file_slice_p2p` null + valid file slice ingestion
+        // SAFETY: Testing null pointer guard and valid owned `PJRT_AsyncHostToDeviceTransferManager`.
+        unsafe {
+            assert!(
+                ingest_async_h2d_file_slice_p2p(
+                    ptr::null(),
+                    0,
+                    std::path::Path::new("/nonexistent"),
+                    0,
+                    false
+                )
+                .is_err()
+            );
+            let mut create_args =
+                crate::pjrt_types::PJRT_Client_CreateBuffersForAsyncHostToDevice_Args {
+                    struct_size: size_of::<
+                        crate::pjrt_types::PJRT_Client_CreateBuffersForAsyncHostToDevice_Args,
+                    >(),
+                    extension_start: ptr::null_mut(),
+                    client: ptr::null_mut(),
+                    shape_specs: ptr::null(),
+                    num_shape_specs: 0,
+                    device_layouts: ptr::null(),
+                    num_device_layouts: 0,
+                    memory: ptr::null_mut(),
+                    transfer_manager: ptr::null_mut(),
+                };
+            let err = PJRT_Client_CreateBuffersForAsyncHostToDevice(
+                ptr::addr_of_mut!(create_args).cast(),
+            );
+            assert!(err.is_null());
+            assert!(!create_args.transfer_manager.is_null());
+            let tmp_file =
+                std::env::temp_dir().join(format!("libtpu_capi_p2p_{}.bin", std::process::id()));
+            let _ = std::fs::write(&tmp_file, [0x11_u8; 64]);
+            let rep = ingest_async_h2d_file_slice_p2p(
+                create_args.transfer_manager,
+                0,
+                &tmp_file,
+                0,
+                false,
+            )?;
+            assert_eq!(rep.bytes_transferred, 16);
+            let _ = std::fs::remove_file(&tmp_file);
+            drop(Box::from_raw(create_args.transfer_manager));
         }
         Ok(())
     }

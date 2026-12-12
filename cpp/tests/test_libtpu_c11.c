@@ -7,6 +7,7 @@
 #include "libtpu.h"
 #include <stddef.h>
 #include <stdint.h>
+#include <stdio.h>
 #include <string.h>
 
 /** @cond INTERNAL */
@@ -803,7 +804,9 @@ int main(void) {
   }
   libtpu_rs_status_free(bad_dev_pmu);
   if (libtpu_rs_get_pmu_telemetry_snapshot(0U, &pmu_snap).code != 0 ||
-      pmu_snap.total_step_cycles < 1000ULL) {
+      pmu_snap.total_step_cycles < 1000ULL ||
+      pmu_snap.pll_frequency_khz < 700000U ||
+      pmu_snap.calibrated_wall_duration_ns == 0ULL) {
     return 19;
   }
   LibTpuCStatus null_bar2 = libtpu_rs_get_vfio_bar2_stats(NULL);
@@ -892,6 +895,41 @@ int main(void) {
   libtpu_rs_buffer_destroy(b_param);
   libtpu_rs_buffer_destroy(b_grad);
   libtpu_rs_executable_destroy(don_exec);
+
+  /* Phase 2 §5.2 C11 `libtpu_rs_load_tensor_from_file_p2p` */
+  const char *c11_ckpt_path = "/tmp/libtpu_c11_p2p_test.safetensors";
+  FILE *ckpt_fp = fopen(c11_ckpt_path, "wb");
+  if (ckpt_fp == NULL) {
+    return 27;
+  }
+  const float p2p_src[4] = {2.5F, 5.0F, 7.5F, 10.0F};
+  if (fwrite(p2p_src, sizeof(float), 4U, ckpt_fp) != 4U) {
+    fclose(ckpt_fp);
+    return 27;
+  }
+  fclose(ckpt_fp);
+  PJRT_Buffer *p2p_buf = NULL;
+  LibTpuCStatus p2p_strict_err = libtpu_rs_load_tensor_from_file_p2p(
+      don_cli, 0U, 11, vec_dims, 1U, c11_ckpt_path, 0ULL, true, &p2p_buf);
+  if (p2p_strict_err.code == 0) {
+    return 28;
+  }
+  libtpu_rs_status_free(p2p_strict_err);
+  if (libtpu_rs_load_tensor_from_file_p2p(don_cli, 0U, 11, vec_dims, 1U,
+                                          c11_ckpt_path, 0ULL, false, &p2p_buf)
+              .code != 0 ||
+      p2p_buf == NULL) {
+    return 29;
+  }
+  float p2p_dst[4] = {0.0F, 0.0F, 0.0F, 0.0F};
+  if (libtpu_rs_buffer_to_host(p2p_buf, (uint8_t *)p2p_dst, sizeof(p2p_dst))
+              .code != 0 ||
+      p2p_dst[0] != 2.5F || p2p_dst[3] != 10.0F) {
+    return 30;
+  }
+  libtpu_rs_buffer_destroy(p2p_buf);
+  (void)remove(c11_ckpt_path);
+
   libtpu_rs_client_destroy(don_cli);
   return 0;
 }

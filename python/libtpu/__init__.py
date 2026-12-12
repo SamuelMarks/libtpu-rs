@@ -1092,6 +1092,19 @@ def _load_cdll() -> ctypes.CDLL:
     ]
     lib.libtpu_rs_execute_with_options.restype = _LibTpuCStatus
 
+    lib.libtpu_rs_load_tensor_from_file_p2p.argtypes = [
+        ctypes.c_void_p,
+        ctypes.c_uint32,
+        ctypes.c_int32,
+        ctypes.c_void_p,
+        ctypes.c_size_t,
+        ctypes.c_char_p,
+        ctypes.c_uint64,
+        ctypes.c_bool,
+        ctypes.c_void_p,
+    ]
+    lib.libtpu_rs_load_tensor_from_file_p2p.restype = _LibTpuCStatus
+
     _CDLL_CACHE[lib_path] = lib
     return lib
 
@@ -2056,6 +2069,68 @@ class TpuClient:
         for dim in dims:
             num_elements *= dim
         return self._buffer_from_packed(device_id, int(dtype.value), raw_bytes, num_elements, dims)
+
+    def buffer_from_file_p2p(
+        self,
+        device_id: int,
+        dtype: DataType,
+        dims: Sequence[int],
+        file_path: str | os.PathLike[str],
+        file_offset_bytes: int = 0,
+        *,
+        strict_p2p: bool = False,
+    ) -> TpuBuffer:
+        """Streams a Safetensors / Orbax checkpoint file slice into a `TpuBuffer` via BAR2 P2P.
+
+        Uses Linux `VFIO_DEVICE_FEATURE_DMA_BUF` + `io_uring` `O_DIRECT` `IORING_OP_READ_FIXED`
+        when available, falling back transparently to chip-local NUMA `HugepageStagingPool`
+        stripes unless `strict_p2p=True`.
+
+        Args:
+            device_id: Target logical TPU device ID.
+            dtype: Tensor element `DataType`.
+            dims: Logical tensor dimensions.
+            file_path: Filesystem path to the Safetensors / Orbax checkpoint file.
+            file_offset_bytes: Byte offset inside `file_path` (defaults to `0`).
+            strict_p2p: When `True`, raises `TpuError` if direct P2P is unavailable.
+
+        Returns:
+            Allocated `TpuBuffer` on `device_id` populated from `file_path`.
+
+        Raises:
+            TpuError: If `file_offset_bytes < 0`, `file_path` is unreadable/short, or
+                `strict_p2p` fails.
+        """
+        if file_offset_bytes < 0:
+            raise TpuError(3, "file_offset_bytes must be non-negative")
+        num_elements = 1
+        for dim in dims:
+            num_elements *= dim
+        c_dims = (ctypes.c_int64 * len(dims))(*dims)
+        c_path = os.fsencode(os.fspath(file_path))
+        out_buf = ctypes.c_void_p(0)
+        st: _LibTpuCStatus = self._lib.libtpu_rs_load_tensor_from_file_p2p(
+            self._handle,
+            device_id,
+            int(dtype.value),
+            ctypes.addressof(c_dims),
+            len(dims),
+            c_path,
+            file_offset_bytes,
+            strict_p2p,
+            ctypes.byref(out_buf),
+        )
+        if int(st.code) != 0:
+            msg = ctypes.string_at(int(st.message or 0)).decode("utf-8", errors="replace")
+            code = int(st.code)
+            self._lib.libtpu_rs_status_free(st)
+            raise TpuError(code, msg)
+        return TpuBuffer(
+            self._lib,
+            ctypes.c_void_p(int(out_buf.value or 0)),
+            num_elements,
+            device_id=device_id,
+        )
 
     def buffer_from_floats(
         self,
@@ -3513,17 +3588,7 @@ class _PjrtMultiSliceDevicesArgs(ctypes.Structure):
     ]
 
 
-class _PjrtMultiSliceSerializeArgs(ctypes.Structure):
-    """C ABI structure matching `PJRT_MultiSlice_Config_Serialize_Args` (`48` bytes)."""
-
-    _fields_ = [
-        ("struct_size", ctypes.c_size_t),
-        ("extension_start", ctypes.c_void_p),
-        ("config", ctypes.c_void_p),
-        ("serialized_bytes", ctypes.c_void_p),
-        ("serialized_bytes_size", ctypes.c_size_t),
-        ("serialized_config", ctypes.c_void_p),
-    ]
+_PjrtMultiSliceSerializeArgs = _PjrtMultiSliceConfigSerializeArgs
 
 
 class _PjrtMultiSliceDestroyArgs(ctypes.Structure):

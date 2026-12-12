@@ -5274,10 +5274,14 @@ mod tests {
                 && v.get(1).is_some_and(Option::is_some)
         }));
         let probe_cap = LARGE_HBM_SLAB_RECYCLE_THRESHOLD_BYTES + 4096;
-        for _ in 0..4 {
-            recycle_large_hbm_slab(Vec::with_capacity(probe_cap));
+        for _ in 0..8 {
+            recycled_large_slab_pool().lock().clear();
+            let mut seeded = Vec::with_capacity(probe_cap);
+            seeded.push(0x7F_u8);
+            recycle_large_hbm_slab(seeded);
             let popped = take_uninit_large_hbm_slab_capacity(probe_cap);
             assert!(popped.capacity() >= probe_cap);
+            assert_eq!(popped.len(), 0);
         }
         Ok(())
     }

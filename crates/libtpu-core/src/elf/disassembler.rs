@@ -527,218 +527,58 @@ pub struct IsaBitfieldSpecTable {
     pub slots: Vec<IsaBitfieldSpec>,
 }
 
+/// Ordered functional unit slots across every `BundleEncoder` VLIW generation (`9` slots).
+const CANONICAL_ISA_SLOTS: [IsaSlotKind; 9] = [
+    IsaSlotKind::Header,
+    IsaSlotKind::S0,
+    IsaSlotKind::S1,
+    IsaSlotKind::V0,
+    IsaSlotKind::V1,
+    IsaSlotKind::M0,
+    IsaSlotKind::M1,
+    IsaSlotKind::X0,
+    IsaSlotKind::D0,
+];
+
+/// Packed `.rodata` bit-width table (`36` bytes total across all 4 ISA bundle-width tiers).
+const PACKED_ISA_SLOT_BIT_WIDTHS: [[u16; 9]; 4] = [
+    [32, 32, 32, 32, 32, 16, 8, 8, 64],
+    [64, 32, 32, 32, 32, 32, 16, 16, 64],
+    [64, 32, 32, 64, 32, 32, 32, 32, 96],
+    [64, 32, 32, 64, 64, 32, 32, 64, 128],
+];
+
 impl IsaBitfieldSpecTable {
     /// Constructs the canonical `BundleEncoder` bitfield specification table for `generation`.
     ///
     /// # Arguments
     ///
     /// * `generation` - Target Cloud TPU generation.
+    #[cold]
+    #[inline(never)]
     #[must_use]
-    #[allow(clippy::too_many_lines)]
     pub fn for_generation(generation: crate::types::TpuGeneration) -> Self {
         use crate::types::TpuGeneration;
-        let (bundle_width_bits, slots) = match generation {
-            TpuGeneration::V2 | TpuGeneration::V3 => (
-                256,
-                vec![
-                    IsaBitfieldSpec {
-                        slot: IsaSlotKind::Header,
-                        bit_offset: 0,
-                        bit_width: 32,
-                    },
-                    IsaBitfieldSpec {
-                        slot: IsaSlotKind::S0,
-                        bit_offset: 32,
-                        bit_width: 32,
-                    },
-                    IsaBitfieldSpec {
-                        slot: IsaSlotKind::S1,
-                        bit_offset: 64,
-                        bit_width: 32,
-                    },
-                    IsaBitfieldSpec {
-                        slot: IsaSlotKind::V0,
-                        bit_offset: 96,
-                        bit_width: 32,
-                    },
-                    IsaBitfieldSpec {
-                        slot: IsaSlotKind::V1,
-                        bit_offset: 128,
-                        bit_width: 32,
-                    },
-                    IsaBitfieldSpec {
-                        slot: IsaSlotKind::M0,
-                        bit_offset: 160,
-                        bit_width: 16,
-                    },
-                    IsaBitfieldSpec {
-                        slot: IsaSlotKind::M1,
-                        bit_offset: 176,
-                        bit_width: 8,
-                    },
-                    IsaBitfieldSpec {
-                        slot: IsaSlotKind::X0,
-                        bit_offset: 184,
-                        bit_width: 8,
-                    },
-                    IsaBitfieldSpec {
-                        slot: IsaSlotKind::D0,
-                        bit_offset: 192,
-                        bit_width: 64,
-                    },
-                ],
-            ),
-            TpuGeneration::V4 | TpuGeneration::V4Lite => (
-                320,
-                vec![
-                    IsaBitfieldSpec {
-                        slot: IsaSlotKind::Header,
-                        bit_offset: 0,
-                        bit_width: 64,
-                    },
-                    IsaBitfieldSpec {
-                        slot: IsaSlotKind::S0,
-                        bit_offset: 64,
-                        bit_width: 32,
-                    },
-                    IsaBitfieldSpec {
-                        slot: IsaSlotKind::S1,
-                        bit_offset: 96,
-                        bit_width: 32,
-                    },
-                    IsaBitfieldSpec {
-                        slot: IsaSlotKind::V0,
-                        bit_offset: 128,
-                        bit_width: 32,
-                    },
-                    IsaBitfieldSpec {
-                        slot: IsaSlotKind::V1,
-                        bit_offset: 160,
-                        bit_width: 32,
-                    },
-                    IsaBitfieldSpec {
-                        slot: IsaSlotKind::M0,
-                        bit_offset: 192,
-                        bit_width: 32,
-                    },
-                    IsaBitfieldSpec {
-                        slot: IsaSlotKind::M1,
-                        bit_offset: 224,
-                        bit_width: 16,
-                    },
-                    IsaBitfieldSpec {
-                        slot: IsaSlotKind::X0,
-                        bit_offset: 240,
-                        bit_width: 16,
-                    },
-                    IsaBitfieldSpec {
-                        slot: IsaSlotKind::D0,
-                        bit_offset: 256,
-                        bit_width: 64,
-                    },
-                ],
-            ),
-            TpuGeneration::V5e | TpuGeneration::V5p => (
-                416,
-                vec![
-                    IsaBitfieldSpec {
-                        slot: IsaSlotKind::Header,
-                        bit_offset: 0,
-                        bit_width: 64,
-                    },
-                    IsaBitfieldSpec {
-                        slot: IsaSlotKind::S0,
-                        bit_offset: 64,
-                        bit_width: 32,
-                    },
-                    IsaBitfieldSpec {
-                        slot: IsaSlotKind::S1,
-                        bit_offset: 96,
-                        bit_width: 32,
-                    },
-                    IsaBitfieldSpec {
-                        slot: IsaSlotKind::V0,
-                        bit_offset: 128,
-                        bit_width: 64,
-                    },
-                    IsaBitfieldSpec {
-                        slot: IsaSlotKind::V1,
-                        bit_offset: 192,
-                        bit_width: 32,
-                    },
-                    IsaBitfieldSpec {
-                        slot: IsaSlotKind::M0,
-                        bit_offset: 224,
-                        bit_width: 32,
-                    },
-                    IsaBitfieldSpec {
-                        slot: IsaSlotKind::M1,
-                        bit_offset: 256,
-                        bit_width: 32,
-                    },
-                    IsaBitfieldSpec {
-                        slot: IsaSlotKind::X0,
-                        bit_offset: 288,
-                        bit_width: 32,
-                    },
-                    IsaBitfieldSpec {
-                        slot: IsaSlotKind::D0,
-                        bit_offset: 320,
-                        bit_width: 96,
-                    },
-                ],
-            ),
-            TpuGeneration::V6e | TpuGeneration::V7x => (
-                512,
-                vec![
-                    IsaBitfieldSpec {
-                        slot: IsaSlotKind::Header,
-                        bit_offset: 0,
-                        bit_width: 64,
-                    },
-                    IsaBitfieldSpec {
-                        slot: IsaSlotKind::S0,
-                        bit_offset: 64,
-                        bit_width: 32,
-                    },
-                    IsaBitfieldSpec {
-                        slot: IsaSlotKind::S1,
-                        bit_offset: 96,
-                        bit_width: 32,
-                    },
-                    IsaBitfieldSpec {
-                        slot: IsaSlotKind::V0,
-                        bit_offset: 128,
-                        bit_width: 64,
-                    },
-                    IsaBitfieldSpec {
-                        slot: IsaSlotKind::V1,
-                        bit_offset: 192,
-                        bit_width: 64,
-                    },
-                    IsaBitfieldSpec {
-                        slot: IsaSlotKind::M0,
-                        bit_offset: 256,
-                        bit_width: 32,
-                    },
-                    IsaBitfieldSpec {
-                        slot: IsaSlotKind::M1,
-                        bit_offset: 288,
-                        bit_width: 32,
-                    },
-                    IsaBitfieldSpec {
-                        slot: IsaSlotKind::X0,
-                        bit_offset: 320,
-                        bit_width: 64,
-                    },
-                    IsaBitfieldSpec {
-                        slot: IsaSlotKind::D0,
-                        bit_offset: 384,
-                        bit_width: 128,
-                    },
-                ],
-            ),
+        let (tier_idx, bundle_width_bits) = match generation {
+            TpuGeneration::V2 | TpuGeneration::V3 => (0_usize, 256_u16),
+            TpuGeneration::V4 | TpuGeneration::V4Lite => (1, 320),
+            TpuGeneration::V5e | TpuGeneration::V5p => (2, 416),
+            TpuGeneration::V6e | TpuGeneration::V7x => (3, 512),
         };
+        let widths = PACKED_ISA_SLOT_BIT_WIDTHS
+            .get(tier_idx)
+            .copied()
+            .unwrap_or([64, 32, 32, 64, 64, 32, 32, 64, 128]);
+        let mut running_offset = 0_u16;
+        let mut slots = Vec::with_capacity(9);
+        for (&slot, &bit_width) in CANONICAL_ISA_SLOTS.iter().zip(widths.iter()) {
+            slots.push(IsaBitfieldSpec {
+                slot,
+                bit_offset: running_offset,
+                bit_width,
+            });
+            running_offset = running_offset.saturating_add(bit_width);
+        }
         Self {
             generation,
             bundle_width_bits,

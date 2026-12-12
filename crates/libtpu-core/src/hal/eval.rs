@@ -361,6 +361,73 @@ pub type CustomCallHandlerFn =
 pub struct SpmdCollectiveRendezvousEngine;
 
 impl SpmdCollectiveRendezvousEngine {
+    /// Pairwise intra-replica VPU reduction-tree accumulator (`((s0 + s1) + (s2 + s3))`) matching
+    /// XLA-TPU's 2D torus + VPU lane reduction tree and enforcing `flush_mode` FTZ/DAZ semantics.
+    ///
+    /// # Arguments
+    ///
+    /// * `replica_inputs` - Full slice of per-replica raw byte buffers.
+    /// * `valid_members` - Participating replica indices in the current reduction tree sub-span.
+    /// * `elem_count` - Number of scalar elements per shard.
+    /// * `is_bf16` - `true` when unpacking `2`-byte `BF16` shards into `f32` accumulators.
+    /// * `flush_mode` - Architectural [`crate::types::VpuDenormalFlushMode`] applied per VPU tree stage.
+    #[must_use]
+    pub fn reduce_sum_intra_replica_vpu_tree_f32(
+        replica_inputs: &[&[u8]],
+        valid_members: &[usize],
+        elem_count: usize,
+        is_bf16: bool,
+        flush_mode: crate::types::VpuDenormalFlushMode,
+    ) -> Vec<f32> {
+        match valid_members {
+            [] => vec![0.0_f32; elem_count],
+            [rep_id] => {
+                let raw = replica_inputs.get(*rep_id).copied().unwrap_or(&[]);
+                let mut out = vec![0.0_f32; elem_count];
+                if is_bf16 {
+                    for (dst, chunk) in out.iter_mut().zip(raw.chunks_exact(2)) {
+                        let mut b = [0_u8; 2];
+                        b.copy_from_slice(chunk);
+                        let flushed = crate::hal::vpu_eup_rom::flush_vpu_subnormal_bf16(
+                            flush_mode,
+                            half::bf16::from_le_bytes(b),
+                        );
+                        *dst = flush_mode.apply_f32(flushed.to_f32());
+                    }
+                } else {
+                    for (dst, chunk) in out.iter_mut().zip(raw.chunks_exact(4)) {
+                        let mut b = [0_u8; 4];
+                        b.copy_from_slice(chunk);
+                        *dst = flush_mode.apply_f32(f32::from_le_bytes(b));
+                    }
+                }
+                out
+            }
+            members => {
+                let mid = members.len() / 2;
+                let (left_m, right_m) = members.split_at(mid);
+                let mut left_acc = Self::reduce_sum_intra_replica_vpu_tree_f32(
+                    replica_inputs,
+                    left_m,
+                    elem_count,
+                    is_bf16,
+                    flush_mode,
+                );
+                let right_acc = Self::reduce_sum_intra_replica_vpu_tree_f32(
+                    replica_inputs,
+                    right_m,
+                    elem_count,
+                    is_bf16,
+                    flush_mode,
+                );
+                for (l_val, &r_val) in left_acc.iter_mut().zip(right_acc.iter()) {
+                    *l_val = flush_mode.apply_f32(*l_val + r_val);
+                }
+                left_acc
+            }
+        }
+    }
+
     /// Pairwise binary-tree shard accumulator (`((s0 + s1) + (s2 + s3))`) matching XLA-TPU 2D
     /// torus binary ring reduction order for `F32` and `BF16 -> F32` gradient reductions.
     ///
@@ -377,39 +444,13 @@ impl SpmdCollectiveRendezvousEngine {
         elem_count: usize,
         is_bf16: bool,
     ) -> Vec<f32> {
-        match valid_members {
-            [] => vec![0.0_f32; elem_count],
-            [rep_id] => {
-                let raw = replica_inputs.get(*rep_id).copied().unwrap_or(&[]);
-                let mut out = vec![0.0_f32; elem_count];
-                if is_bf16 {
-                    for (dst, chunk) in out.iter_mut().zip(raw.chunks_exact(2)) {
-                        let mut b = [0_u8; 2];
-                        b.copy_from_slice(chunk);
-                        *dst = half::bf16::from_le_bytes(b).to_f32();
-                    }
-                } else {
-                    for (dst, chunk) in out.iter_mut().zip(raw.chunks_exact(4)) {
-                        let mut b = [0_u8; 4];
-                        b.copy_from_slice(chunk);
-                        *dst = f32::from_le_bytes(b);
-                    }
-                }
-                out
-            }
-            members => {
-                let mid = members.len() / 2;
-                let (left_m, right_m) = members.split_at(mid);
-                let mut left_acc =
-                    Self::reduce_sum_binary_tree_f32(replica_inputs, left_m, elem_count, is_bf16);
-                let right_acc =
-                    Self::reduce_sum_binary_tree_f32(replica_inputs, right_m, elem_count, is_bf16);
-                for (l_val, &r_val) in left_acc.iter_mut().zip(right_acc.iter()) {
-                    *l_val += r_val;
-                }
-                left_acc
-            }
-        }
+        Self::reduce_sum_intra_replica_vpu_tree_f32(
+            replica_inputs,
+            valid_members,
+            elem_count,
+            is_bf16,
+            crate::hal::vpu_eup_rom::active_vpu_denormal_flush_mode(),
+        )
     }
 
     /// Reduces `valid_members` byte buffers in `replica_inputs` natively for `F32`, `Bf16`, or `S32`
@@ -6810,8 +6851,9 @@ impl SimulatedTpuHal {
                 return out_elem_type.pack_from_f64_slice(&out_vals);
             }
             TpuOpCode::Constant => {
-                if !bundle.attrs.constant_bytes.is_empty() {
-                    return bundle.attrs.constant_bytes.clone();
+                let c_payload = bundle.attrs.constant_payload();
+                if !c_payload.is_empty() {
+                    return Self::copy_bytes_into_recycled_hbm_slab(c_payload, c_payload.len());
                 }
                 return vec![0_u8; 16];
             }
@@ -7141,6 +7183,75 @@ impl SimulatedTpuHal {
                     .input_shapes
                     .get(1)
                     .map_or(in_elem_type, |s| s.element_type);
+                if let Some(dual_bwd) = bundle.attrs.dual_gemm_backward
+                    && let [sh0, sh1, ..] = bundle.attrs.input_shapes.as_slice()
+                    && sh0.dims.len() == 2
+                    && sh1.dims.len() == 2
+                {
+                    let (x_f32, dy_f32, w_f32, m_tok, k_in, n_out) = match dual_bwd.kind {
+                        crate::types::DualGemmBackwardKind::QkvTripleGradSharedNormX => {
+                            let m = usize::try_from(sh0.dims.first().copied().unwrap_or(1))
+                                .unwrap_or(1);
+                            let k =
+                                usize::try_from(sh0.dims.get(1).copied().unwrap_or(1)).unwrap_or(1);
+                            let n =
+                                usize::try_from(sh1.dims.get(1).copied().unwrap_or(1)).unwrap_or(1);
+                            (
+                                super::emulator::unpack_bytes_to_f32(in_elem_type, b0),
+                                super::emulator::unpack_bytes_to_f32(rhs_et, b1),
+                                Vec::new(),
+                                m,
+                                k,
+                                n,
+                            )
+                        }
+                        crate::types::DualGemmBackwardKind::InputAndWeightGradSharedDy
+                        | crate::types::DualGemmBackwardKind::SwiGluGateUpDualGrad => {
+                            let b2 = operands.get(2).copied().unwrap_or(b0);
+                            let x_et = bundle
+                                .attrs
+                                .input_shapes
+                                .get(2)
+                                .map_or(in_elem_type, |s| s.element_type);
+                            let m = usize::try_from(sh0.dims.first().copied().unwrap_or(1))
+                                .unwrap_or(1);
+                            let n =
+                                usize::try_from(sh0.dims.get(1).copied().unwrap_or(1)).unwrap_or(1);
+                            let k = usize::try_from(sh1.dims.first().copied().unwrap_or(1))
+                                .unwrap_or(1);
+                            (
+                                super::emulator::unpack_bytes_to_f32(x_et, b2),
+                                super::emulator::unpack_bytes_to_f32(in_elem_type, b0),
+                                super::emulator::unpack_bytes_to_f32(rhs_et, b1),
+                                m,
+                                k,
+                                n,
+                            )
+                        }
+                    };
+                    if let Ok((dx, dw)) =
+                        super::emulator::tiled_gemm::execute_fused_dual_backward_gemm_f32(
+                            dual_bwd.kind,
+                            &x_f32,
+                            &dy_f32,
+                            &w_f32,
+                            m_tok,
+                            k_in,
+                            n_out,
+                            0,
+                            0,
+                        )
+                    {
+                        let primary = if dual_bwd.kind
+                            == crate::types::DualGemmBackwardKind::QkvTripleGradSharedNormX
+                        {
+                            &dw
+                        } else {
+                            &dx
+                        };
+                        return super::emulator::pack_f32_to_bytes(out_elem_type, primary);
+                    }
+                }
                 let gemm_bytes = if bundle.attrs.dot_fp8_quantize.any()
                     && bundle.attrs.dot_lhs_batch_dims.is_empty()
                     && bundle.attrs.dot_rhs_batch_dims.is_empty()
@@ -13020,6 +13131,95 @@ mod tests {
                 .map_or(0, |v| v.len()),
                 3 * 2 * 8
             );
+        }
+
+        // Phase 5 §8.1: Verify `reduce_sum_intra_replica_vpu_tree_f32` across empty, bf16 subnormal, and 4-shard f32 trees
+        assert!(
+            SpmdCollectiveRendezvousEngine::reduce_sum_intra_replica_vpu_tree_f32(
+                &[],
+                &[],
+                2,
+                false,
+                crate::types::VpuDenormalFlushMode::FlushSignPreservingZero,
+            )
+            .iter()
+            .all(|&v| v == 0.0_f32)
+        );
+        let sub_bf16 = half::bf16::from_bits(0x0001).to_le_bytes();
+        let norm_bf16 = half::bf16::from_f32(0.5).to_le_bytes();
+        let mut s_bf16 = Vec::from(sub_bf16);
+        s_bf16.extend_from_slice(&norm_bf16);
+        let bf16_refs: [&[u8]; 4] = [&s_bf16, &s_bf16, &s_bf16, &s_bf16];
+        let red_ftz = SpmdCollectiveRendezvousEngine::reduce_sum_intra_replica_vpu_tree_f32(
+            &bf16_refs,
+            &[0, 1, 2, 3],
+            2,
+            true,
+            crate::types::VpuDenormalFlushMode::FlushSignPreservingZero,
+        );
+        assert_eq!(red_ftz.first().copied(), Some(0.0_f32));
+        assert_eq!(red_ftz.get(1).copied(), Some(2.0_f32));
+    }
+
+    /// Exercises `DotGeneralF32` `dual_gemm_backward` guard fallbacks when `input_shapes` has
+    /// fewer than 2 tensors, non-2D ranks, or truncated operand buffers returning `Err`.
+    #[test]
+    fn test_eval_dual_gemm_backward_shape_and_error_fallbacks() {
+        use crate::compiler::TpuInstructionBundle;
+        use crate::compiler::opcode::DualGemmBackwardAttrs;
+        use crate::types::DualGemmBackwardKind;
+
+        let mk_sh = |dims: &[i64]| Shape {
+            element_type: ElementType::F32,
+            dims: dims.to_vec(),
+            dynamic_dims: vec![false; dims.len()],
+            layout: MemoryLayout::default_tpu_tiled(dims.len()),
+        };
+        let dual_attr = Some(DualGemmBackwardAttrs {
+            kind: DualGemmBackwardKind::InputAndWeightGradSharedDy,
+            dw_output_slot: 4,
+            async_dw_all_reduce_overlap: false,
+        });
+        let sh_1d = mk_sh(&[4]);
+        let sh_2d = mk_sh(&[2, 2]);
+        let sh_3d = mk_sh(&[1, 2, 2]);
+        let out_sh = mk_sh(&[2, 2]);
+        let full_buf = vec![0_u8; 16];
+        let empty_buf: [u8; 0] = [];
+
+        for (shapes, ops) in [
+            (
+                vec![sh_2d.clone()],
+                [full_buf.as_slice(), full_buf.as_slice()],
+            ),
+            (
+                vec![sh_1d, sh_2d.clone()],
+                [full_buf.as_slice(), full_buf.as_slice()],
+            ),
+            (
+                vec![sh_2d.clone(), sh_3d],
+                [full_buf.as_slice(), full_buf.as_slice()],
+            ),
+            (
+                vec![sh_2d.clone(), sh_2d],
+                [empty_buf.as_slice(), empty_buf.as_slice()],
+            ),
+        ] {
+            let bundle = TpuInstructionBundle {
+                pc_offset: 0,
+                opcode: TpuOpCode::DotGeneralF32,
+                operand_slots: vec![0, 1],
+                output_slot: 2,
+                sync_flag_id: 0,
+                attrs: InstructionAttrs {
+                    input_shapes: shapes,
+                    output_shape: Some(out_sh.clone()),
+                    dual_gemm_backward: dual_attr,
+                    ..InstructionAttrs::default()
+                },
+            };
+            let out = SimulatedTpuHal::eval_bundle_with_attrs(&bundle, ElementType::F32, &ops);
+            assert_eq!(out.len(), 16);
         }
     }
 }

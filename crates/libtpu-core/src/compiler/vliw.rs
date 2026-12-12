@@ -346,6 +346,8 @@ pub fn pack_slot_bitfield(
 ///
 /// * `bundle` - Architectural [`LloBundle`].
 /// * `pc` - Positional bundle index in `IMEM`.
+#[cold]
+#[inline(never)]
 #[must_use]
 pub fn disassemble_llo_bundle(bundle: &LloBundle, pc: usize) -> String {
     let stalls = bundle.stall_cycles;
@@ -411,6 +413,8 @@ pub fn disassemble_llo_bundle(bundle: &LloBundle, pc: usize) -> String {
 /// # Errors
 ///
 /// Returns [`LibTpuError::CompilationFailed`] if syntax or opcode mnemonic parsing fails.
+#[cold]
+#[inline(never)]
 #[allow(clippy::too_many_lines)]
 pub fn assemble_llo_bundle(mnemonic_line: &str) -> LibTpuResult<LloBundle> {
     let trimmed = mnemonic_line.trim();
@@ -607,6 +611,8 @@ pub fn assemble_llo_bundle(mnemonic_line: &str) -> LibTpuResult<LloBundle> {
 /// # Arguments
 ///
 /// * `bundles` - Slice of [`LloBundle`]s to format.
+#[cold]
+#[inline(never)]
 #[must_use]
 pub fn format_llo_assembly(bundles: &[LloBundle]) -> String {
     use std::fmt::Write as _;
@@ -632,6 +638,8 @@ pub fn format_llo_assembly(bundles: &[LloBundle]) -> String {
 /// # Errors
 ///
 /// Returns [`LibTpuError::CompilationFailed`] if any non-empty, non-comment line fails to assemble.
+#[cold]
+#[inline(never)]
 pub fn parse_llo_assembly(listing: &str) -> LibTpuResult<Vec<LloBundle>> {
     let mut bundles = Vec::new();
     for raw_line in listing.lines() {

@@ -711,6 +711,27 @@ public:
                                         Buffer *buffer_out) noexcept;
 
   /**
+   * @brief Streams a Safetensors / Orbax checkpoint file slice into a device
+   * `Buffer` via zero-CPU-copy Linux `dma-buf` + `io_uring` `O_DIRECT` BAR2 P2P
+   * (with transparent NUMA hugepage fallback when `strict_p2p == false`).
+   * @param device_id Target logical TPU device ID.
+   * @param dtype Element data type.
+   * @param dims Span of dimension extents.
+   * @param file_path Null-terminated UTF-8 path to the checkpoint file.
+   * @param file_offset_bytes Byte offset inside `file_path`.
+   * @param strict_p2p When `true`, returns an error if direct P2P is
+   * unavailable.
+   * @param buffer_out Output `Buffer` receiving the loaded tensor.
+   * @return `Status` indicating P2P load success or failure.
+   */
+  [[nodiscard]] Status load_buffer_p2p(uint32_t device_id, DataType dtype,
+                                       std::span<const int64_t> dims,
+                                       const char *file_path,
+                                       uint64_t file_offset_bytes,
+                                       bool strict_p2p,
+                                       Buffer *buffer_out) noexcept;
+
+  /**
    * @brief Compiles and loads an HLO or `StableHLO` program.
    * @param format Null-terminated format string (`"mlir"` or `"hlo"`).
    * @param code Pointer to program source bytes.
@@ -3086,14 +3107,14 @@ using SiliconFrontierTelemetry = LibTpuSiliconFrontierTelemetry;
 query_silicon_frontier_telemetry() noexcept;
 
 /**
- * @brief Strongly-typed C++20 alias for the 152-byte
+ * @brief Strongly-typed C++20 alias for the 168-byte
  * `LibTpuPmuTelemetrySnapshot` hardware `PMU` counter snapshot
  * (`PmuTelemetrySnapshot`).
  */
 using PmuTelemetrySnapshot = LibTpuPmuTelemetrySnapshot;
 
 /**
- * @brief Queries the 152-byte hardware `PMU` and systolic `XSpace` counter
+ * @brief Queries the 168-byte hardware `PMU` and systolic `XSpace` counter
  * snapshot for `device_id` (`0..64`) (`query_pmu_telemetry_snapshot`).
  * @param device_id Target logical TPU device ordinal (defaults to `0`).
  * @return `Result<PmuTelemetrySnapshot>` containing the live `PMU` snapshot on

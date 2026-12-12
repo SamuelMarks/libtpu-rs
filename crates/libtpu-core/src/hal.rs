@@ -53,8 +53,10 @@ pub use self::eval::{
 pub use self::iommu::{
     BAR2_HUGEPAGE_ALIGNMENT_BYTES, BuddySlabHbmAllocator, DIRECT_BAR2_P2P_THRESHOLD_BYTES,
     DmaBufPeerRecord, DmaBufPeerRegistry, GasketIommuSession, HugepageStagingPool,
-    MAX_PINNED_BAR_VMAS_PER_CHIP, PinnedDmaBuffer, VfioBar2ApertureRegistry, VfioBar2PinnedWindow,
-    VfioBar2PinningStats, VfioIommuSession, VfioP2pDmaPort,
+    IO_URING_P2P_STRIPE_BYTES, MAX_PINNED_BAR_VMAS_PER_CHIP, P2pDmaBufStreamPort,
+    P2pFileStreamRequest, P2pTransferReport, PinnedDmaBuffer, RdmaDmaBufMemoryRegion,
+    VfioBar2ApertureRegistry, VfioBar2PinnedWindow, VfioBar2PinningStats, VfioIommuSession,
+    VfioP2pDmaPort, p2p_distance_class_label,
 };
 pub use self::linux::{
     AsicTeardownSummary, BAR0_CSR_ERROR_COLLECTOR_SOURCES, Bar2ApertureStatus,
@@ -74,50 +76,60 @@ pub use self::pci::{
 };
 pub use self::pcie::{
     AsicSequencerBringUpConfig, AsicSequencerBringUpMachine, AsicSequencerBringUpReport,
-    BAR0_CSR_PMU_HBM_READ_BYTES, BAR0_CSR_PMU_HBM_WRITE_BYTES, BAR0_CSR_PMU_ICI_CREDIT_STALLS,
-    BAR0_CSR_PMU_ICI_FEC_CORRECTED, BAR0_CSR_PMU_ICI_RX_BYTES, BAR0_CSR_PMU_ICI_TX_BYTES,
-    BAR0_CSR_PMU_MXU_BUSY_CYCLES, BAR0_CSR_PMU_SC_COALESCED_UPDATES,
-    BAR0_CSR_PMU_SC_SPMEM_DMA_CYCLES, BAR0_CSR_PMU_SC_UNIQUE_IDS, BAR0_CSR_PMU_TOTAL_STEP_CYCLES,
-    BAR0_CSR_PMU_VMEM_CONFLICT_STALLS, BAR0_CSR_PMU_VMEM_PEAK_BYTES, BAR0_CSR_PMU_VPU_BUSY_CYCLES,
-    Bar0CsrReader, Bar0PmuCounterSampler, GoldenCsrTraceStep, GoldenCsrTraceStepKind,
-    HardwareCsrProber, IciPortHardwareStatus, MicrocodeUploadPort, PCIE_DEVSTA_FATAL_ERR,
-    PCIE_DEVSTA_UNSUPP_REQ, PcieBarResource, PmuCounterReaderPort, PostFlrMicrocodeHandshakeReport,
-    ProbedChipCsrIdentity, SequencerBringUpPort, SysfsPcieEnumerator, SysfsTpuPcieFunction,
+    AuthenticatedHibAttachPort, AuthenticatedHibGraduationReport, BAR0_CSR_PMU_HBM_READ_BYTES,
+    BAR0_CSR_PMU_HBM_WRITE_BYTES, BAR0_CSR_PMU_ICI_CREDIT_STALLS, BAR0_CSR_PMU_ICI_FEC_CORRECTED,
+    BAR0_CSR_PMU_ICI_RX_BYTES, BAR0_CSR_PMU_ICI_TX_BYTES, BAR0_CSR_PMU_MXU_BUSY_CYCLES,
+    BAR0_CSR_PMU_SC_COALESCED_UPDATES, BAR0_CSR_PMU_SC_SPMEM_DMA_CYCLES,
+    BAR0_CSR_PMU_SC_UNIQUE_IDS, BAR0_CSR_PMU_TOTAL_STEP_CYCLES, BAR0_CSR_PMU_VMEM_CONFLICT_STALLS,
+    BAR0_CSR_PMU_VMEM_PEAK_BYTES, BAR0_CSR_PMU_VPU_BUSY_CYCLES, Bar0CsrReader,
+    Bar0PmuCounterSampler, GoldenCsrTraceStep, GoldenCsrTraceStepKind, HardwareCsrProber,
+    IciPortHardwareStatus, MicrocodeUploadPort, PCIE_DEVSTA_FATAL_ERR, PCIE_DEVSTA_UNSUPP_REQ,
+    PcieBarResource, PmuCounterReaderPort, PostFlrMicrocodeHandshakeReport, ProbedChipCsrIdentity,
+    SequencerBringUpPort, SysfsPcieEnumerator, SysfsTpuPcieFunction,
     configure_sysfs_reset_on_open_policy, golden_csr_trace_fixture, read_sysfs_accel_flag,
     read_sysfs_pcie_device_status, restore_sysfs_reset_on_open, verify_sysfs_devices_unowned,
 };
 pub use self::registers::{
-    BAR0_CSR_DUTY_CYCLE_PERCENT, BAR0_CSR_HBM_DMA_RING_HEAD, BAR0_CSR_HBM_DMA_RING_TAIL,
-    BAR0_CSR_ICI_PORT_HEALTH_BASE, BAR0_CSR_ICI_PORT_HEALTH_STRIDE, BAR0_CSR_ICI_ROUTER_LINK_STATE,
-    BAR0_CSR_ICI_ROUTING_TABLE_CTRL, BAR0_CSR_POWER_MILLIWATTS, BAR0_CSR_SPARSECORE_RUN_CONTROL,
-    BAR0_CSR_SPARSECORE_SPMEM_WINDOW_BASE, BAR0_CSR_SPARSECORE_SPMEM_WINDOW_STRIDE,
-    BAR0_CSR_SPARSECORE_SYNC_HANDSHAKE, BAR0_CSR_SYNC_FLAG_BASE, BAR0_CSR_TENSORCORE_PC,
-    BAR0_CSR_TENSORCORE_RUN_CONTROL, BAR0_CSR_TENSORCORE_STATUS, BAR0_CSR_TENSORCORE_SYNC_FLAG,
-    BAR0_CSR_THERMAL_MILLICELSIUS, BAR2_ICI_SWITCH_UNICAST_TABLE_OFFSET, ChipRegisterMap,
-    ClockIslandPowerFlags, CsrAccessPermission, CsrBitfieldSpec, CsrCatalogEntry,
-    CsrRegisterDescriptor, DmaRingDescriptor, EMBEDDED_CSR_REGISTER_MAP_BROTLI,
+    AuthenticatedHibFirmwareDescriptor, BAR0_CSR_DUTY_CYCLE_PERCENT, BAR0_CSR_HBM_DMA_RING_HEAD,
+    BAR0_CSR_HBM_DMA_RING_TAIL, BAR0_CSR_ICI_PORT_HEALTH_BASE, BAR0_CSR_ICI_PORT_HEALTH_STRIDE,
+    BAR0_CSR_ICI_ROUTER_LINK_STATE, BAR0_CSR_ICI_ROUTING_TABLE_CTRL,
+    BAR0_CSR_PMU_RING_OVERFLOW_COUNT, BAR0_CSR_PMU_RING_WATERMARK, BAR0_CSR_POWER_MILLIWATTS,
+    BAR0_CSR_SPARSECORE_RUN_CONTROL, BAR0_CSR_SPARSECORE_SPMEM_WINDOW_BASE,
+    BAR0_CSR_SPARSECORE_SPMEM_WINDOW_STRIDE, BAR0_CSR_SPARSECORE_SYNC_HANDSHAKE,
+    BAR0_CSR_SYNC_FLAG_BASE, BAR0_CSR_TENSORCORE_PC, BAR0_CSR_TENSORCORE_RUN_CONTROL,
+    BAR0_CSR_TENSORCORE_STATUS, BAR0_CSR_TENSORCORE_SYNC_FLAG, BAR0_CSR_THERMAL_MILLICELSIUS,
+    BAR2_ICI_SWITCH_UNICAST_TABLE_OFFSET, ChipRegisterMap, ClockIslandPowerFlags,
+    CsrAccessPermission, CsrBitfieldSpec, CsrCatalogEntry, CsrRegisterDescriptor,
+    DEFAULT_PMU_RING_CAPACITY_SLOTS, DmaRingDescriptor, EMBEDDED_CSR_REGISTER_MAP_BROTLI,
     GASKET_IOCTL_CLEAR_EVENTFD, GASKET_IOCTL_CLEAR_INTERRUPT_COUNTS, GASKET_IOCTL_MAP_BUFFER,
     GASKET_IOCTL_MAP_DMABUF, GASKET_IOCTL_NUMBER_PAGE_TABLES, GASKET_IOCTL_PAGE_TABLE_SIZE,
     GASKET_IOCTL_PARTITION_PAGE_TABLE, GASKET_IOCTL_REGISTER_INTERRUPT, GASKET_IOCTL_RESET,
     GASKET_IOCTL_SET_EVENTFD, GASKET_IOCTL_SIMPLE_PAGE_TABLE_SIZE, GASKET_IOCTL_UNMAP_BUFFER,
     GASKET_IOCTL_UNREGISTER_INTERRUPT, GasketInterruptEventFd, GasketInterruptMappingIoctl,
-    GasketPageTableDmaBuf, GasketPageTableIoctl, HbmDmaRingDescriptor, HibInitControlFlags,
-    IciLinkHealthFlags, IciLinkStateFlags, OpticalPcsLockFlags, PllLockStatusFlags,
-    PostFlrMicrocodeDescriptor, TensorCoreControlFlags, TensorCoreStatusFlags,
-    VFIO_CHECK_EXTENSION, VFIO_DEVICE_GET_INFO, VFIO_DEVICE_GET_IRQ_INFO,
-    VFIO_DEVICE_GET_REGION_INFO, VFIO_DEVICE_RESET, VFIO_DEVICE_SET_IRQS,
-    VFIO_DEVICE_SET_IRQS_IOCTL, VFIO_GET_API_VERSION, VFIO_GROUP_GET_DEVICE_FD,
-    VFIO_GROUP_GET_STATUS, VFIO_GROUP_SET_CONTAINER, VFIO_IOMMU_MAP_DMA, VFIO_IOMMU_MAP_DMA_IOCTL,
-    VFIO_IOMMU_UNMAP_DMA, VFIO_IOMMU_UNMAP_DMA_IOCTL, VFIO_SET_IOMMU, VfioDmaMapFlags,
-    VfioDmaMapIoctl, VfioDmaUnmapIoctl, VfioIrqSetFlags, VfioIrqSetIoctl, VfioRegionInfoIoctl,
-    embedded_csr_register_map_json, global_csr_register_catalog,
+    GasketPageTableDmaBuf, GasketPageTableIoctl, HIB_AUTH_STATUS_READY_MASK, HbmDmaRingDescriptor,
+    HibInitControlFlags, IciLinkHealthFlags, IciLinkStateFlags, OpticalPcsLockFlags,
+    PCI_ACS_CTRL_REQ_REDIRECT, PCI_ACS_CTRL_UPSTREAM_FWD, PCI_EXT_CAP_ID_ACS, PllLockStatusFlags,
+    PmuRingCalibrationPort, PmuRingCalibrationSnapshot, PostFlrMicrocodeDescriptor,
+    SimulatedPmuRingCalibrationPort, TensorCoreControlFlags, TensorCoreStatusFlags,
+    VFIO_CHECK_EXTENSION, VFIO_DEVICE_FEATURE_DMA_BUF, VFIO_DEVICE_FEATURE_GET,
+    VFIO_DEVICE_FEATURE_IOCTL, VFIO_DEVICE_FEATURE_PROBE, VFIO_DEVICE_FEATURE_SET,
+    VFIO_DEVICE_GET_INFO, VFIO_DEVICE_GET_IRQ_INFO, VFIO_DEVICE_GET_REGION_INFO, VFIO_DEVICE_RESET,
+    VFIO_DEVICE_SET_IRQS, VFIO_DEVICE_SET_IRQS_IOCTL, VFIO_GET_API_VERSION,
+    VFIO_GROUP_GET_DEVICE_FD, VFIO_GROUP_GET_STATUS, VFIO_GROUP_SET_CONTAINER, VFIO_IOMMU_MAP_DMA,
+    VFIO_IOMMU_MAP_DMA_IOCTL, VFIO_IOMMU_UNMAP_DMA, VFIO_IOMMU_UNMAP_DMA_IOCTL, VFIO_SET_IOMMU,
+    VfioDeviceFeatureDmaBufIoctl, VfioDmaMapFlags, VfioDmaMapIoctl, VfioDmaUnmapIoctl,
+    VfioIrqSetFlags, VfioIrqSetIoctl, VfioRegionInfoIoctl, embedded_csr_register_map_json,
+    global_csr_register_catalog,
 };
 pub use self::simulated::SimulatedTpuHal;
 pub use self::syscall::{
-    DiscoveredPciDevice, EmulatedKernelDriverBackend, IoctlPayload, KernelDriverOps,
-    MockKernelSyscalls, POSIX_ERRNO_EACCES, POSIX_ERRNO_EINVAL, POSIX_ERRNO_EPERM,
-    POSIX_FIOCLEX_IOCTL, PosixKernelDriverBackend, RealLinuxSyscalls, SimulatedKernelDriverBackend,
-    SyscallProvider, VirtualTpuKernelDevice, discover_sysfs_tpu_pci_devices,
+    AmxTileLifecyclePort, DiscoveredPciDevice, EmulatedKernelDriverBackend, HostAmxTileLifecycle,
+    IoctlPayload, KernelDriverOps, LINUX_ARCH_GET_XCOMP_PERM, LINUX_ARCH_REQ_XCOMP_PERM,
+    LINUX_XFEATURE_XTILEDATA_BIT, MockKernelSyscalls, POSIX_ERRNO_EACCES, POSIX_ERRNO_EINVAL,
+    POSIX_ERRNO_EPERM, POSIX_FIOCLEX_IOCTL, PosixKernelDriverBackend, RealLinuxSyscalls,
+    SimulatedKernelDriverBackend, SyscallProvider, VirtualTpuKernelDevice,
+    classify_sysfs_pci_p2p_distance, discover_sysfs_tpu_pci_devices, evaluate_amx_xtiledata_grant,
+    pcie_config_has_acs_p2p_redirect,
 };
 pub use self::vm::{
     DeepSeaVm, ExecutionScratchPool, ImemAttributeEntry, MultiCoreChipVmState, SparseCoreOptimizer,
@@ -125,7 +137,11 @@ pub use self::vm::{
     VmExecutionReport, VregTile2D,
 };
 pub use self::vpu_eup_rom::{
-    ScopedVpuTranscendentalProfile, VpuTranscendentalProfile, active_vpu_transcendental_profile,
+    PallasVpuSubnormalProfile, ScopedVpuDenormalFlushMode, ScopedVpuTranscendentalProfile,
+    VpuSubnormalCharacterizationReport, VpuTranscendentalProfile, active_vpu_denormal_flush_mode,
+    active_vpu_transcendental_profile, characterize_pallas_vpu_subnormals_for_generation,
+    eval_pallas_vpu_div_f32, eval_pallas_vpu_exp2_f32, eval_pallas_vpu_mul_f32,
+    eval_pallas_vpu_rcp_f32, eval_pallas_vpu_rsqrt_f32, flush_vpu_subnormal_bf16, ulp_distance_f32,
 };
 pub use crate::runtime_state::{SharedTpuRuntimeState, global_shared_runtime_state};
 
@@ -372,6 +388,54 @@ pub trait TpuHal: Send + Sync + std::fmt::Debug {
     /// Returns the hardware [`VpuTranscendentalProfile`] modeled by this HAL during program execution.
     fn hardware_vpu_transcendental_profile(&self) -> VpuTranscendentalProfile {
         VpuTranscendentalProfile::Ieee754Full
+    }
+
+    /// Streams `[file_offset_bytes .. +byte_len)` from a Safetensors / Orbax checkpoint `file_path`
+    /// into `dst_address` on `device_id` using zero-copy `dma-buf` + `io_uring` `O_DIRECT` BAR2 P2P
+    /// (or chip-local NUMA `HugepageStagingPool` fallback when `strict_p2p` is `false`).
+    ///
+    /// # Arguments
+    ///
+    /// * `device_id` - Target logical TPU [`DeviceId`].
+    /// * `dst_address` - Allocated HBM [`DeviceAddress`].
+    /// * `file_path` - Source checkpoint filesystem path.
+    /// * `file_offset_bytes` - Byte offset inside `file_path`.
+    /// * `byte_len` - Number of bytes to load into `dst_address`.
+    /// * `strict_p2p` - Whether to reject non-P2P topologies/filesystems with [`crate::error::LibTpuError::P2pDmaBufTransferError`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`crate::error::LibTpuError`] if reading `file_path`, strict P2P validation, or HBM transfer fails.
+    fn load_file_slice_to_device_p2p(
+        &self,
+        device_id: DeviceId,
+        dst_address: DeviceAddress,
+        file_path: &std::path::Path,
+        file_offset_bytes: u64,
+        byte_len: usize,
+        strict_p2p: bool,
+    ) -> LibTpuResult<P2pTransferReport> {
+        let mut reg = VfioBar2ApertureRegistry::new();
+        let mut pool = HugepageStagingPool::new();
+        let mut peers = DmaBufPeerRegistry::new();
+        let sys = MockKernelSyscalls::new(65_536);
+        let req = P2pFileStreamRequest {
+            device_id,
+            file_path,
+            file_offset_bytes,
+            transfer_bytes: byte_len,
+            sysfs_root: std::path::Path::new("/sys"),
+            peer_bdf: "0000:00:00.0",
+            tpu_bdf: "0000:00:04.0",
+            numa_node: 0,
+            fixed_buffer_slot: crate::types::IoUringFixedBufferSlot(0),
+            strict_p2p,
+        };
+        let (bytes, rep) = reg.stream_nvme_file_slice_to_bar2(&sys, &mut pool, &mut peers, &req)?;
+        if !bytes.is_empty() {
+            self.write_device_memory(device_id, dst_address, &bytes)?;
+        }
+        Ok(rep)
     }
 }
 
@@ -4945,5 +5009,31 @@ ENTRY main {
                 Vec::<u8>::new()
             );
         }
+    }
+
+    #[test]
+    fn test_load_file_slice_to_device_p2p_zero_length_transfer() -> LibTpuResult<()> {
+        let hal = SimulatedTpuHal::new(&TpuInitConfig::default());
+        let dyn_hal: &dyn TpuHal = &hal;
+        let dst = hal.allocate_device_memory(DeviceId(0), MemoryKind::DeviceHbm, ByteSize(64))?;
+        let zero_path = std::path::Path::new("/tmp/libtpu_nonexistent_zero_len.safetensors");
+        let rep = hal.load_file_slice_to_device_p2p(DeviceId(0), dst, zero_path, 0, 0, false)?;
+        assert_eq!(rep.bytes_transferred, 0);
+        let rep_dyn_zero =
+            dyn_hal.load_file_slice_to_device_p2p(DeviceId(0), dst, zero_path, 0, 0, false)?;
+        assert_eq!(rep_dyn_zero.bytes_transferred, 0);
+
+        let tmp = std::env::temp_dir().join(format!("libtpu_hal_p2p_{}.bin", std::process::id()));
+        std::fs::write(&tmp, [0x42_u8; 16]).map_err(|err| LibTpuError::HardwareIoError {
+            operation: "write(libtpu_hal_p2p)",
+            errno: err.raw_os_error().unwrap_or(5),
+            message: err.to_string(),
+        })?;
+        let rep_nonempty =
+            hal.load_file_slice_to_device_p2p(DeviceId(0), dst, &tmp, 0, 16, false)?;
+        assert_eq!(rep_nonempty.bytes_transferred, 16);
+        let _ = std::fs::remove_file(&tmp);
+        hal.deallocate_device_memory(DeviceId(0), dst)?;
+        Ok(())
     }
 }

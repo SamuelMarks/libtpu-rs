@@ -1172,3 +1172,92 @@ def test_0_0_54_setup_frameworks_run_examples_and_diff_frameworks_parity(tmp_pat
     assert "framework_differential_0_0_54.json" in df_txt
     assert "scripts/live_jax_differential.py" in df_txt
     assert "--warm-runs 3 --include-llm-scale" in df_txt
+
+
+def test_phase4_pod_orchestration_subcommands_and_windows_parity(tmp_path: Path) -> None:
+    """Verifies `provision-pod`, `diff-pod-collectives`, and `deprovision-pod` (`Phase 4` §7.2).
+
+    Args:
+        tmp_path: Pytest temporary directory fixture.
+    """
+    sh_text = RUNNER_SH.read_text(encoding="utf-8")
+    cmd_text = RUNNER_CMD.read_text(encoding="utf-8")
+    assert "git push" not in sh_text
+    assert "git push" not in cmd_text
+
+    for sh_doc in (
+        "# ## er_action_provision_pod",
+        "# ## er_action_diff_pod_collectives",
+        "# ## er_action_deprovision_pod",
+    ):
+        assert sh_doc in sh_text
+    for cmd_doc in (
+        ":: ## do_provision_pod",
+        ":: ## do_diff_pod_collectives",
+        ":: ## do_deprovision_pod",
+    ):
+        assert cmd_doc in cmd_text
+
+    help_res = _run_runner(["--help"])
+    assert help_res.returncode == 0
+    for subcmd in ("provision-pod", "diff-pod-collectives", "deprovision-pod"):
+        assert subcmd in help_res.stdout
+
+    pod_logs = tmp_path / "pod_phase4_logs"
+    # 1. Default size (`v4-16` in `us-central2-b`) `provision-pod --dry-run`
+    prov_default = _run_runner(
+        [
+            "provision-pod",
+            "--project-id=multiml",
+            "--vm-name=tpu-v4-16-pod",
+            "--dry-run",
+            f"--host-log-dir={pod_logs}",
+        ]
+    )
+    assert prov_default.returncode == 0, prov_default.stderr
+    assert "v4-16" in prov_default.stdout or "DRY_RUN" in prov_default.stdout
+
+    # 2. Explicit `v6e-16` `provision-pod`, `diff-pod-collectives`, and `deprovision-pod`
+    prov_v6e16 = _run_runner(
+        [
+            "provision-pod",
+            "multiml",
+            "us-east5-a",
+            "tpu-v6e-16-pod",
+            "v6e-16",
+            "--dry-run",
+            f"--host-log-dir={pod_logs}",
+        ]
+    )
+    assert prov_v6e16.returncode == 0, prov_v6e16.stderr
+
+    diff_pod = _run_runner(
+        [
+            "diff-pod-collectives",
+            "multiml",
+            "us-east5-a",
+            "tpu-v6e-16-pod",
+            "v6e-16",
+            "--dry-run",
+            f"--host-log-dir={pod_logs}",
+        ]
+    )
+    assert diff_pod.returncode == 0, diff_pod.stderr
+    pod_streams = list((pod_logs / "streams").glob("*_diff_pod_collectives.stdout.log"))
+    assert len(pod_streams) == 1
+    pod_stream_txt = pod_streams[0].read_text(encoding="utf-8")
+    assert "pod_collectives_report.json" in pod_stream_txt
+    assert "optical_ocs_pod_transport_port" in pod_stream_txt
+
+    deprov_pod = _run_runner(
+        [
+            "deprovision-pod",
+            "multiml",
+            "us-east5-a",
+            "tpu-v6e-16-pod",
+            "v6e-16",
+            "--dry-run",
+            f"--host-log-dir={pod_logs}",
+        ]
+    )
+    assert deprov_pod.returncode == 0, deprov_pod.stderr

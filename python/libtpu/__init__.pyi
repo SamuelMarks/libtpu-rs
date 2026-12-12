@@ -1,6 +1,7 @@
 """Type stubs for the `libtpu` Python package."""
 
 import enum
+import os
 import types
 from collections.abc import Sequence
 from pathlib import Path
@@ -718,6 +719,28 @@ class TpuClient:
             dtype: Tensor element `DataType`.
             raw_bytes: Raw little-endian host byte buffer.
             dims: Logical tensor dimensions.
+        """
+        ...
+
+    def buffer_from_file_p2p(
+        self,
+        device_id: int,
+        dtype: DataType,
+        dims: Sequence[int],
+        file_path: str | os.PathLike[str],
+        file_offset_bytes: int = 0,
+        *,
+        strict_p2p: bool = False,
+    ) -> TpuBuffer:
+        """Streams a Safetensors / Orbax checkpoint slice into a `TpuBuffer` via BAR2 P2P.
+
+        Args:
+            device_id: Target logical TPU device ordinal.
+            dtype: Tensor element `DataType`.
+            dims: Logical tensor dimensions.
+            file_path: Filesystem path to the Safetensors / Orbax checkpoint file.
+            file_offset_bytes: Byte offset inside `file_path`.
+            strict_p2p: When `True`, raises `TpuError` if direct P2P is unavailable.
         """
         ...
 

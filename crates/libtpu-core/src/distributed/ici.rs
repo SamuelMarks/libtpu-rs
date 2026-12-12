@@ -32,7 +32,8 @@ use crate::proto::{
 };
 use crate::types::{
     ChipCoordinates, ChipId, CollectiveReductionOp, ElementType, IciPortId, IciRingEpochId,
-    RemoteSyncFlagTarget, SyncFlagId, SyncFlagIndex, TpuGeneration, VirtualChannelId,
+    MultiSlicePodCoordinate, OcsCircuitSwitchId, PodHostCount, RemoteSyncFlagTarget, SliceId,
+    SyncFlagId, SyncFlagIndex, TpuGeneration, VirtualChannelId,
 };
 
 /// Subslice coordinate clamping window (`[origin, origin + bounds)`).
@@ -434,6 +435,121 @@ impl DeadlockFreeIciRouter {
             });
         }
         Ok(hops)
+    }
+
+    /// Computes a 4-Virtual-Channel (`VirtualChannelId` `0..=3`) deadlock-free pod route across
+    /// Optical Circuit Switch (`OcsCircuitSwitchId`) 2D/3D twisted-torus links (`Phase 4` §7.2).
+    ///
+    /// Assigns `VC0` to pre-dateline hops, `VC1` to X/Y wrap-around crossings, `VC2` to Z-axis
+    /// twisted-torus OCS wrap crossings, and `VC3` to BFS wrap-link bypass reroutes when
+    /// `OpticalPcsLockFlags` reports link degradation.
+    ///
+    /// # Arguments
+    ///
+    /// * `slice_id` - Enclosing [`SliceId`].
+    /// * `num_hosts` - Participating [`PodHostCount`].
+    /// * `ocs_switch` - Controlling [`OcsCircuitSwitchId`].
+    /// * `ocs_port` - Hardware or simulated [`OpticalOcsPodTransportPort`].
+    /// * `src` - Source [`MultiSlicePodCoordinate`].
+    /// * `dst` - Destination [`MultiSlicePodCoordinate`].
+    /// * `allow_dcn_failover` - When `false`, returns [`LibTpuError::OpticalOcsTopologyReconfigError`] if severed.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LibTpuError::OpticalOcsTopologyReconfigError`] when OCS link faults sever
+    /// topological connectivity between `src` and `dst` and `!allow_dcn_failover`, or
+    /// [`LibTpuError::IciRoutingError`] when `allow_dcn_failover` is `true` so callers trigger DCN failover.
+    #[allow(clippy::too_many_arguments)]
+    pub fn compute_four_vc_ocs_pod_route(
+        &mut self,
+        slice_id: SliceId,
+        num_hosts: PodHostCount,
+        ocs_switch: OcsCircuitSwitchId,
+        ocs_port: &mut dyn OpticalOcsPodTransportPort,
+        src: MultiSlicePodCoordinate,
+        dst: MultiSlicePodCoordinate,
+        allow_dcn_failover: bool,
+    ) -> LibTpuResult<Vec<(IciRoutedHop, VirtualChannelId)>> {
+        let link_cnt = u8::try_from(self.spec.generation.ici_link_count().min(6)).unwrap_or(4);
+        let req_pcs = crate::hal::OpticalPcsLockFlags::required_ready_mask();
+        let mut first_broken: Option<([u16; 3], u32)> = None;
+
+        for p_u8 in 0..link_cnt {
+            let port_id = IciPortId(p_u8);
+            let pcs = ocs_port.query_ocs_wrap_link_pcs_status(ocs_switch, src, port_id)?;
+            if (!pcs.contains(req_pcs) || pcs.has_fault())
+                && let Some((nbr, _)) = self.neighbor_along_port(src.torus_xyz, port_id)
+            {
+                let newly_marked = self.faulted_links.insert((src.torus_xyz, nbr));
+                if newly_marked {
+                    let _ = ocs_port.reconfigure_ocs_wrap_bypass(
+                        ocs_switch,
+                        src.torus_xyz,
+                        nbr,
+                        VirtualChannelId(3),
+                    )?;
+                }
+                if first_broken.is_none() {
+                    let coords16 = [
+                        u16::try_from(src.torus_xyz.x).unwrap_or(u16::MAX),
+                        u16::try_from(src.torus_xyz.y).unwrap_or(u16::MAX),
+                        u16::try_from(src.torus_xyz.z).unwrap_or(u16::MAX),
+                    ];
+                    #[allow(clippy::cast_possible_truncation)]
+                    let pcs_u32 = (pcs.bits() & 0xFFFF_FFFF) as u32;
+                    first_broken = Some((coords16, pcs_u32));
+                }
+            }
+        }
+
+        let had_faults = !self.faulted_links.is_empty() || !self.faulted_chips.is_empty();
+        let Ok(base_hops) = self.compute_deadlock_free_route(src.torus_xyz, dst.torus_xyz) else {
+            if !allow_dcn_failover {
+                let fallback_broken = (
+                    [
+                        u16::try_from(src.torus_xyz.x).unwrap_or(0),
+                        u16::try_from(src.torus_xyz.y).unwrap_or(0),
+                        u16::try_from(src.torus_xyz.z).unwrap_or(0),
+                    ],
+                    0_u32,
+                );
+                let (broken_xyz, pcs_raw) = first_broken.unwrap_or(fallback_broken);
+                return Err(LibTpuError::optical_ocs_topology_reconfig_error(
+                    slice_id.0,
+                    num_hosts.as_u32(),
+                    ocs_switch.as_u16(),
+                    broken_xyz,
+                    pcs_raw,
+                    format!(
+                        "OCS {ocs_switch} topology severed between {src} and {dst} with DCN failover disabled"
+                    ),
+                ));
+            }
+            return Err(LibTpuError::IciRoutingError {
+                src_chip: self.chip_id_of(src.torus_xyz),
+                dst_chip: self.chip_id_of(dst.torus_xyz),
+                reason: format!(
+                    "Optical route severed between {src} and {dst}; trigger DCN failover"
+                ),
+            });
+        };
+
+        let mut vc_hops = Vec::with_capacity(base_hops.len());
+        let mut active_vc = 0_u8;
+        for mut hop in base_hops {
+            if had_faults {
+                active_vc = active_vc.max(3);
+            } else if hop.is_wrap_around {
+                if hop.egress_port >= 4 {
+                    active_vc = active_vc.max(2);
+                } else {
+                    active_vc = active_vc.max(1);
+                }
+            }
+            hop.virtual_channel = active_vc;
+            vc_hops.push((hop, VirtualChannelId(active_vc)));
+        }
+        Ok(vc_hops)
     }
 
     /// Synthesizes a complete [`IciRoutingTableProto`] across all active healthy chips in this
@@ -2524,6 +2640,169 @@ impl OpticalRdmaTransportPort for SimulatedOpticalRdmaPort {
     }
 }
 
+/// Multi-host Optical Circuit Switch (`OCS`) 3D twisted-torus reconfiguration & 4-VC `SerDes`
+/// RDMA transport port (`Phase 4` §7.2, `OpticalOcsPodTransportPort`).
+pub trait OpticalOcsPodTransportPort {
+    /// Queries BAR0 `SerDes` PCS/PMA lock flags on `port_id` of `wrap_src` routed through `ocs_switch`.
+    ///
+    /// # Arguments
+    ///
+    /// * `ocs_switch` - Controlling [`OcsCircuitSwitchId`].
+    /// * `wrap_src` - Source [`MultiSlicePodCoordinate`].
+    /// * `port_id` - Physical optical [`IciPortId`] (`0..6`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LibTpuError`] if reading optical PCS status fails.
+    fn query_ocs_wrap_link_pcs_status(
+        &self,
+        ocs_switch: OcsCircuitSwitchId,
+        wrap_src: MultiSlicePodCoordinate,
+        port_id: IciPortId,
+    ) -> LibTpuResult<crate::hal::OpticalPcsLockFlags>;
+
+    /// Reconfigures `ocs_switch` MEMS mirrors / switch tables to bypass degraded link
+    /// `(degraded_src -> degraded_dst)` onto `virtual_channel` (`VC0..=VC3`).
+    ///
+    /// # Arguments
+    ///
+    /// * `ocs_switch` - Target [`OcsCircuitSwitchId`].
+    /// * `degraded_src` - Source 3D [`ChipCoordinates`] of the degraded optical link.
+    /// * `degraded_dst` - Destination 3D [`ChipCoordinates`] of the degraded optical link.
+    /// * `virtual_channel` - Deadlock-free bypass [`VirtualChannelId`] (`0..=3`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LibTpuError`] if programming the OCS bypass fails.
+    fn reconfigure_ocs_wrap_bypass(
+        &mut self,
+        ocs_switch: OcsCircuitSwitchId,
+        degraded_src: ChipCoordinates,
+        degraded_dst: ChipCoordinates,
+        virtual_channel: VirtualChannelId,
+    ) -> LibTpuResult<usize>;
+
+    /// Transmits a credit-controlled optical `SerDes` RDMA payload stripe from `src` to `dst` on `vc`.
+    ///
+    /// # Arguments
+    ///
+    /// * `src` - Source [`MultiSlicePodCoordinate`].
+    /// * `dst` - Destination [`MultiSlicePodCoordinate`].
+    /// * `vc` - Credit-controlled [`VirtualChannelId`] (`0..=3`).
+    /// * `payload` - Outgoing RDMA payload slice.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LibTpuError`] if `vc.as_u8() >= 4` or optical RDMA credit submission fails.
+    fn transmit_vc_credit_rdma_stripe(
+        &mut self,
+        src: MultiSlicePodCoordinate,
+        dst: MultiSlicePodCoordinate,
+        vc: VirtualChannelId,
+        payload: &[u8],
+    ) -> LibTpuResult<usize>;
+}
+
+/// Deterministic in-memory [`OpticalOcsPodTransportPort`] simulating `16`-chip to `8960`-chip
+/// multi-host 2D & 3D twisted-torus OCS fabrics (`SimulatedOpticalOcsPodPort`).
+#[derive(Debug, Clone)]
+pub struct SimulatedOpticalOcsPodPort {
+    /// Target Cloud TPU hardware generation.
+    pub generation: TpuGeneration,
+    /// Programmable PCS lock overrides keyed by `(x, y, z, port_id)`.
+    pub pcs_overrides: BTreeMap<(u32, u32, u32, u8), crate::hal::OpticalPcsLockFlags>,
+    /// Recorded `(ocs_switch, src, dst, vc)` OCS bypass reconfigurations.
+    pub ocs_reconfigurations: Vec<(
+        OcsCircuitSwitchId,
+        ChipCoordinates,
+        ChipCoordinates,
+        VirtualChannelId,
+    )>,
+    /// Per-virtual-channel (`VC0..=VC3`) cumulative transmitted RDMA bytes.
+    pub vc_transmitted_bytes: [usize; 4],
+}
+
+impl SimulatedOpticalOcsPodPort {
+    /// Creates a healthy [`SimulatedOpticalOcsPodPort`] for `generation`.
+    ///
+    /// # Arguments
+    ///
+    /// * `generation` - Target [`TpuGeneration`].
+    #[must_use]
+    pub const fn new(generation: TpuGeneration) -> Self {
+        Self {
+            generation,
+            pcs_overrides: BTreeMap::new(),
+            ocs_reconfigurations: Vec::new(),
+            vc_transmitted_bytes: [0; 4],
+        }
+    }
+
+    /// Injects an [`crate::hal::OpticalPcsLockFlags`] override on `(coord, port_id)`.
+    ///
+    /// # Arguments
+    ///
+    /// * `coord` - 3D [`ChipCoordinates`] of the source chip.
+    /// * `port_id` - Physical [`IciPortId`] (`0..6`).
+    /// * `flags` - Overridden [`crate::hal::OpticalPcsLockFlags`].
+    pub fn inject_pcs_override(
+        &mut self,
+        coord: ChipCoordinates,
+        port_id: IciPortId,
+        flags: crate::hal::OpticalPcsLockFlags,
+    ) {
+        self.pcs_overrides
+            .insert((coord.x, coord.y, coord.z, port_id.as_u8()), flags);
+    }
+}
+
+impl OpticalOcsPodTransportPort for SimulatedOpticalOcsPodPort {
+    fn query_ocs_wrap_link_pcs_status(
+        &self,
+        _ocs_switch: OcsCircuitSwitchId,
+        wrap_src: MultiSlicePodCoordinate,
+        port_id: IciPortId,
+    ) -> LibTpuResult<crate::hal::OpticalPcsLockFlags> {
+        let c = wrap_src.torus_xyz;
+        if let Some(&flags) = self.pcs_overrides.get(&(c.x, c.y, c.z, port_id.as_u8())) {
+            return Ok(flags);
+        }
+        Ok(crate::hal::OpticalPcsLockFlags::required_ready_mask())
+    }
+
+    fn reconfigure_ocs_wrap_bypass(
+        &mut self,
+        ocs_switch: OcsCircuitSwitchId,
+        degraded_src: ChipCoordinates,
+        degraded_dst: ChipCoordinates,
+        virtual_channel: VirtualChannelId,
+    ) -> LibTpuResult<usize> {
+        let _ = VirtualChannelId::new(virtual_channel.as_u8())?;
+        self.ocs_reconfigurations
+            .push((ocs_switch, degraded_src, degraded_dst, virtual_channel));
+        Ok(self.ocs_reconfigurations.len())
+    }
+
+    fn transmit_vc_credit_rdma_stripe(
+        &mut self,
+        _src: MultiSlicePodCoordinate,
+        _dst: MultiSlicePodCoordinate,
+        vc: VirtualChannelId,
+        payload: &[u8],
+    ) -> LibTpuResult<usize> {
+        let checked_vc = VirtualChannelId::new(vc.as_u8())?;
+        for slot in self
+            .vc_transmitted_bytes
+            .iter_mut()
+            .skip(usize::from(checked_vc.as_u8()))
+            .take(1)
+        {
+            *slot = slot.saturating_add(payload.len());
+        }
+        Ok(payload.len())
+    }
+}
+
 #[cfg(test)]
 #[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
@@ -2929,6 +3208,125 @@ mod tests {
                 )
                 .is_err()
         );
+
+        // Phase 4 §7.2: 16/64/256/4096-chip multi-host OCS 4-VC routing, wrap-link BFS rerouting, and severed `OpticalOcsTopologyReconfigError`
+        let (b64, pod_64_list) =
+            crate::distributed::MultiHostTopologyHandshake::discover_multi_slice_pod_coordinates(
+                SliceId(0),
+                TpuGeneration::V4,
+                PodHostCount::new(16)?,
+                4,
+            )?;
+        assert_eq!(b64, ChipCoordinates::new(4, 4, 4));
+        assert_eq!(pod_64_list.len(), 64);
+
+        let (b256_2d, pod_256_list) =
+            crate::distributed::MultiHostTopologyHandshake::discover_multi_slice_pod_coordinates(
+                SliceId(1),
+                TpuGeneration::V6e,
+                PodHostCount::new(64)?,
+                4,
+            )?;
+        assert_eq!(b256_2d, ChipCoordinates::new(16, 16, 1));
+        assert_eq!(pod_256_list.len(), 256);
+
+        let mut ocs_router = DeadlockFreeIciRouter::new(TpuGeneration::V4, b64);
+        let mut ocs_port = SimulatedOpticalOcsPodPort::new(TpuGeneration::V4);
+        let c_src = pod_64_list
+            .first()
+            .copied()
+            .unwrap_or(MultiSlicePodCoordinate::new(
+                SliceId(0),
+                crate::types::HostId(0),
+                ChipCoordinates::new(0, 0, 0),
+            ));
+        let c_zwrap = MultiSlicePodCoordinate::new(
+            SliceId(0),
+            crate::types::HostId(15),
+            ChipCoordinates::new(0, 0, 3),
+        );
+        // Nominal Z-wrap across 4x4x4 twisted torus promotes VC0 -> VC2
+        let nom_route = ocs_router.compute_four_vc_ocs_pod_route(
+            SliceId(0),
+            PodHostCount::new(16)?,
+            OcsCircuitSwitchId(2),
+            &mut ocs_port,
+            c_zwrap,
+            c_src,
+            false,
+        )?;
+        assert!(nom_route.iter().any(|(_, vc)| vc.as_u8() == 2));
+        let tx_bytes = ocs_port.transmit_vc_credit_rdma_stripe(
+            c_zwrap,
+            c_src,
+            VirtualChannelId(2),
+            &[0x55_u8; 128],
+        )?;
+        assert_eq!(tx_bytes, 128);
+        assert!(
+            ocs_port
+                .transmit_vc_credit_rdma_stripe(c_zwrap, c_src, VirtualChannelId(7), &[1])
+                .is_err()
+        );
+
+        // Inject single optical PCS link fault WITH ready mask set on `+X` port (`port 0`) ->
+        // exercises `!pcs.contains(req_pcs) == false` && `pcs.has_fault() == true`, rerouting on `VC3`
+        ocs_port.inject_pcs_override(
+            c_src.torus_xyz,
+            IciPortId(0),
+            crate::hal::OpticalPcsLockFlags::required_ready_mask()
+                | crate::hal::OpticalPcsLockFlags::LINK_FAULT,
+        );
+        let c_x1 = MultiSlicePodCoordinate::new(
+            SliceId(0),
+            crate::types::HostId(0),
+            ChipCoordinates::new(1, 0, 0),
+        );
+        let bypass_route = ocs_router.compute_four_vc_ocs_pod_route(
+            SliceId(0),
+            PodHostCount::new(16)?,
+            OcsCircuitSwitchId(2),
+            &mut ocs_port,
+            c_src,
+            c_x1,
+            false,
+        )?;
+        assert_eq!(ocs_port.ocs_reconfigurations.len(), 1);
+        assert!(bypass_route.iter().all(|(_, vc)| vc.as_u8() == 3));
+
+        // Sever all 6 outgoing links from `c_src`: `!allow_dcn_failover` -> `OpticalOcsTopologyReconfigError`,
+        // `allow_dcn_failover` -> `IciRoutingError`
+        for p_u8 in 0..6_u8 {
+            ocs_port.inject_pcs_override(
+                c_src.torus_xyz,
+                IciPortId(p_u8),
+                crate::hal::OpticalPcsLockFlags::LINK_FAULT,
+            );
+        }
+        assert!(matches!(
+            ocs_router.compute_four_vc_ocs_pod_route(
+                SliceId(0),
+                PodHostCount::new(16)?,
+                OcsCircuitSwitchId(2),
+                &mut ocs_port,
+                c_src,
+                c_x1,
+                false,
+            ),
+            Err(LibTpuError::OpticalOcsTopologyReconfigError(_))
+        ));
+        assert!(matches!(
+            ocs_router.compute_four_vc_ocs_pod_route(
+                SliceId(0),
+                PodHostCount::new(16)?,
+                OcsCircuitSwitchId(2),
+                &mut ocs_port,
+                c_src,
+                c_x1,
+                true,
+            ),
+            Err(LibTpuError::IciRoutingError { .. })
+        ));
         Ok(())
     }
 }

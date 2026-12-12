@@ -1,6 +1,8 @@
 //! HLO dot/convolution legalization, algebraic/constant/graph simplifiers, LICM, CSE, DCE,
 //! async collective Start/Done conversion, and latency-hiding overlap scheduling.
 
+use crate::compiler::ast::OPAQUE_WEIGHT_FOLD_SKIP_BYTES;
+use crate::compiler::opcode::TpuInstructionBundle;
 use crate::error::{LibTpuError, LibTpuResult};
 use crate::proto::{
     AlgebraicSimplifierOptionsProto, ConvolutionDimensionNumbers, DotDimensionNumbers,
@@ -8,7 +10,261 @@ use crate::proto::{
     HloScheduleProto, LiteralProto, PaddingConfig, PaddingConfigDimension, PrimitiveType,
     ShapeProto, SourceTarget,
 };
+use crate::types::SsaValueId;
 use std::collections::{BTreeMap, BTreeSet};
+
+/// Maximum dense SSA / HLO instruction ID (`65,536`) backed by flat `O(1)` CSR arrays before
+/// spilling sparse high-ID outliers into a compact fallback map.
+const MAX_DENSE_CSR_SSA_ID: usize = 65_536;
+
+/// Flat `O(N)` [`SsaValueId`]-indexed definition-and-use Compressed Sparse Row (`CSR`) table over
+/// lowered [`TpuInstructionBundle`] streams (`SsaSlotDefUseCsr`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SsaSlotDefUseCsr {
+    /// Direct `slot -> defining_bundle_idx` lookup table (`u32::MAX` when undefined).
+    def_bundle_by_slot: Vec<u32>,
+    /// CSR row-pointer array of length `def_bundle_by_slot.len() + 1`.
+    use_offsets: Vec<u32>,
+    /// Contiguous flat array of consumer bundle indices partitioned by `use_offsets`.
+    use_flat_bundles: Vec<u32>,
+}
+
+impl SsaSlotDefUseCsr {
+    /// Builds a flat `O(N)` [`SsaSlotDefUseCsr`] in two linear sweeps over `bundles`.
+    ///
+    /// # Arguments
+    ///
+    /// * `bundles` - Lowered [`TpuInstructionBundle`] stream to index.
+    #[must_use]
+    pub fn from_bundles(bundles: &[TpuInstructionBundle]) -> Self {
+        let mut max_slot = 0_usize;
+        let mut total_uses = 0_usize;
+        for b in bundles {
+            max_slot = max_slot.max(b.output_slot);
+            for &st in &b.attrs.while_state_slots {
+                max_slot = max_slot.max(st);
+            }
+            for &op_s in &b.operand_slots {
+                max_slot = max_slot.max(op_s);
+            }
+            total_uses = total_uses.saturating_add(b.operand_slots.len());
+        }
+        let num_slots = max_slot.saturating_add(1).min(MAX_DENSE_CSR_SSA_ID);
+        let mut def_bundle_by_slot = vec![u32::MAX; num_slots];
+        let mut counts = vec![0_u32; num_slots];
+
+        for (b_idx, b) in bundles.iter().enumerate() {
+            let b_u32 = u32::try_from(b_idx).unwrap_or(u32::MAX);
+            if let Some(slot_ref) = def_bundle_by_slot.get_mut(b.output_slot) {
+                *slot_ref = b_u32;
+            }
+            for &st in &b.attrs.while_state_slots {
+                if let Some(st_ref) = def_bundle_by_slot.get_mut(st) {
+                    *st_ref = b_u32;
+                }
+            }
+            for &op_s in &b.operand_slots {
+                if let Some(c_ref) = counts.get_mut(op_s) {
+                    *c_ref = c_ref.saturating_add(1);
+                }
+            }
+        }
+
+        let mut use_offsets = Vec::with_capacity(num_slots + 1);
+        let mut running = 0_u32;
+        use_offsets.push(0);
+        for &c in &counts {
+            running = running.saturating_add(c);
+            use_offsets.push(running);
+        }
+        let mut cursors = use_offsets.clone();
+        let mut use_flat_bundles = vec![0_u32; total_uses.min(running as usize)];
+        for (b_idx, b) in bundles.iter().enumerate() {
+            let b_u32 = u32::try_from(b_idx).unwrap_or(0);
+            for &op_s in &b.operand_slots {
+                if let Some(cur) = cursors.get_mut(op_s) {
+                    use_flat_bundles
+                        .get_mut(*cur as usize)
+                        .into_iter()
+                        .for_each(|dst| *dst = b_u32);
+                    *cur = cur.saturating_add(1);
+                }
+            }
+        }
+
+        Self {
+            def_bundle_by_slot,
+            use_offsets,
+            use_flat_bundles,
+        }
+    }
+
+    /// Returns the defining bundle index for `ssa_id` in `O(1)` time.
+    ///
+    /// # Arguments
+    ///
+    /// * `ssa_id` - Strongly-typed [`SsaValueId`] register slot.
+    #[inline]
+    #[must_use]
+    pub fn def_bundle_index(&self, ssa_id: SsaValueId) -> Option<usize> {
+        let raw = *self.def_bundle_by_slot.get(ssa_id.0 as usize)?;
+        (raw != u32::MAX).then_some(raw as usize)
+    }
+
+    /// Returns the defining bundle index for raw `slot` in `O(1)` time.
+    ///
+    /// # Arguments
+    ///
+    /// * `slot` - Raw register slot index reference.
+    #[inline]
+    #[must_use]
+    pub fn get_def(&self, slot: usize) -> Option<usize> {
+        let raw = *self.def_bundle_by_slot.get(slot)?;
+        (raw != u32::MAX).then_some(raw as usize)
+    }
+
+    /// Returns the contiguous slice of consumer bundle indices reading `ssa_id` in `O(1)` time.
+    ///
+    /// # Arguments
+    ///
+    /// * `ssa_id` - Strongly-typed [`SsaValueId`] register slot.
+    #[inline]
+    #[must_use]
+    pub fn consumers_of(&self, ssa_id: SsaValueId) -> &[u32] {
+        let idx = ssa_id.0 as usize;
+        let start = self.use_offsets.get(idx).copied().unwrap_or(0) as usize;
+        let end = self.use_offsets.get(idx + 1).copied().unwrap_or(0) as usize;
+        self.use_flat_bundles.get(start..end).unwrap_or(&[])
+    }
+}
+
+/// Flat `O(N)` [`SsaValueId`]-indexed instruction definition-and-use CSR table for an
+/// [`HloComputationProto`], eliminating `BTreeMap<i64, HloInstructionProto>` deep instruction clones.
+#[derive(Debug, Clone)]
+pub struct HloDefUseCsrTable {
+    /// Dense `instruction_id -> instruction_index` table (`u32::MAX` when absent).
+    dense_inst_idx: Vec<u32>,
+    /// Sparse fallback map for negative or `>= MAX_DENSE_CSR_SSA_ID` instruction IDs.
+    sparse_inst_idx: BTreeMap<i64, usize>,
+    /// CSR row-pointer array over dense `0..dense_inst_idx.len()` IDs.
+    use_offsets: Vec<u32>,
+    /// Contiguous flat array of consumer instruction indices.
+    use_flat_insts: Vec<u32>,
+}
+
+impl HloDefUseCsrTable {
+    /// Builds an [`HloDefUseCsrTable`] in `O(N)` time over `instructions` without cloning instructions.
+    ///
+    /// # Arguments
+    ///
+    /// * `instructions` - Computation instruction slice to index.
+    #[must_use]
+    pub fn from_instructions(instructions: &[HloInstructionProto]) -> Self {
+        let mut max_dense_id = 0_usize;
+        let mut total_dense_uses = 0_usize;
+        for inst in instructions {
+            if let Ok(uid) = usize::try_from(inst.id)
+                && uid < MAX_DENSE_CSR_SSA_ID
+            {
+                max_dense_id = max_dense_id.max(uid);
+            }
+            for &op_id in &inst.operand_ids {
+                if let Ok(uid) = usize::try_from(op_id)
+                    && uid < MAX_DENSE_CSR_SSA_ID
+                {
+                    max_dense_id = max_dense_id.max(uid);
+                    total_dense_uses = total_dense_uses.saturating_add(1);
+                }
+            }
+        }
+        let dense_len = if instructions.is_empty() {
+            0
+        } else {
+            max_dense_id.saturating_add(1)
+        };
+        let mut dense_inst_idx = vec![u32::MAX; dense_len];
+        let mut sparse_inst_idx = BTreeMap::new();
+        let mut counts = vec![0_u32; dense_len];
+
+        for (idx, inst) in instructions.iter().enumerate() {
+            if let Ok(uid) = usize::try_from(inst.id)
+                && let Some(slot) = dense_inst_idx.get_mut(uid)
+            {
+                *slot = u32::try_from(idx).unwrap_or(u32::MAX);
+            } else {
+                sparse_inst_idx.insert(inst.id, idx);
+            }
+            for &op_id in &inst.operand_ids {
+                if let Ok(uid) = usize::try_from(op_id)
+                    && let Some(c_ref) = counts.get_mut(uid)
+                {
+                    *c_ref = c_ref.saturating_add(1);
+                }
+            }
+        }
+
+        let mut use_offsets = Vec::with_capacity(dense_len + 1);
+        let mut running = 0_u32;
+        use_offsets.push(0);
+        for &c in &counts {
+            running = running.saturating_add(c);
+            use_offsets.push(running);
+        }
+        let mut cursors = use_offsets.clone();
+        let mut use_flat_insts = vec![0_u32; total_dense_uses.min(running as usize)];
+        for (idx, inst) in instructions.iter().enumerate() {
+            let idx_u32 = u32::try_from(idx).unwrap_or(0);
+            for &op_id in &inst.operand_ids {
+                if let Ok(uid) = usize::try_from(op_id)
+                    && let Some(cur) = cursors.get_mut(uid)
+                {
+                    use_flat_insts
+                        .get_mut(*cur as usize)
+                        .into_iter()
+                        .for_each(|dst| *dst = idx_u32);
+                    *cur = cur.saturating_add(1);
+                }
+            }
+        }
+
+        Self {
+            dense_inst_idx,
+            sparse_inst_idx,
+            use_offsets,
+            use_flat_insts,
+        }
+    }
+
+    /// Resolves an HLO instruction `id` to its 0-based index in `instructions` in `O(1)` time.
+    ///
+    /// # Arguments
+    ///
+    /// * `id` - HLO instruction identifier.
+    #[inline]
+    #[must_use]
+    pub fn instruction_index(&self, id: i64) -> Option<usize> {
+        if let Ok(uid) = usize::try_from(id)
+            && let Some(&raw) = self.dense_inst_idx.get(uid)
+        {
+            return (raw != u32::MAX).then_some(raw as usize);
+        }
+        self.sparse_inst_idx.get(&id).copied()
+    }
+
+    /// Returns the contiguous slice of consumer instruction indices reading `ssa_id` in `O(1)` time.
+    ///
+    /// # Arguments
+    ///
+    /// * `ssa_id` - Strongly-typed [`SsaValueId`] corresponding to a non-negative HLO instruction ID.
+    #[inline]
+    #[must_use]
+    pub fn consumers_of(&self, ssa_id: SsaValueId) -> &[u32] {
+        let idx = ssa_id.0 as usize;
+        let start = self.use_offsets.get(idx).copied().unwrap_or(0) as usize;
+        let end = self.use_offsets.get(idx + 1).copied().unwrap_or(0) as usize;
+        self.use_flat_insts.get(start..end).unwrap_or(&[])
+    }
+}
 
 /// Canonicalization summary produced by [`DotDecomposerPass`].
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -1090,9 +1346,13 @@ fn fold_constants_in_computation(comp: &mut HloComputationProto) -> usize {
     for inst in &mut comp.instructions {
         if inst.opcode == "constant" {
             inst.literal.as_ref().into_iter().for_each(|lit| {
-                if !lit.f32s.is_empty() {
+                if !lit.f32s.is_empty()
+                    && lit.f32s.len().saturating_mul(4) < OPAQUE_WEIGHT_FOLD_SKIP_BYTES
+                {
                     float_literals.insert(inst.id, lit.f32s.clone());
-                } else if !lit.s32s.is_empty() {
+                } else if !lit.s32s.is_empty()
+                    && lit.s32s.len().saturating_mul(4) < OPAQUE_WEIGHT_FOLD_SKIP_BYTES
+                {
                     int_literals.insert(inst.id, lit.s32s.clone());
                 }
             });
@@ -1961,13 +2221,12 @@ impl HloDcePass {
 ///
 /// * `comp` - Mutable computation to prune.
 fn dce_computation(comp: &mut HloComputationProto) -> usize {
-    let id_map: BTreeMap<i64, &HloInstructionProto> =
-        comp.instructions.iter().map(|i| (i.id, i)).collect();
+    let csr = HloDefUseCsrTable::from_instructions(&comp.instructions);
     let mut live: BTreeSet<i64> = BTreeSet::new();
     let mut stack: Vec<i64> = Vec::new();
-    let seed_root = id_map
-        .get(&comp.root_id)
-        .map(|i| i.id)
+    let seed_root = csr
+        .instruction_index(comp.root_id)
+        .and_then(|idx| comp.instructions.get(idx).map(|i| i.id))
         .or_else(|| comp.instructions.last().map(|i| i.id));
     stack.extend(seed_root);
 
@@ -1978,11 +2237,13 @@ fn dce_computation(comp: &mut HloComputationProto) -> usize {
         }
     }
     while let Some(id) = stack.pop() {
-        if live.insert(id) {
-            id_map.get(&id).into_iter().for_each(|inst| {
-                stack.extend(inst.operand_ids.iter().copied());
-                stack.extend(inst.control_predecessor_ids.iter().copied());
-            });
+        if live.insert(id)
+            && let Some(inst) = csr
+                .instruction_index(id)
+                .and_then(|idx| comp.instructions.get(idx))
+        {
+            stack.extend(inst.operand_ids.iter().copied());
+            stack.extend(inst.control_predecessor_ids.iter().copied());
         }
     }
     let before = comp.instructions.len();
@@ -4089,5 +4350,138 @@ mod tests {
             ..HloComputationProto::default()
         };
         assert_eq!(fold_sliced_diagonal_dots_in_hlo_comp(&mut extra_guards), 0);
+
+        // Exercise `SsaSlotDefUseCsr` and `HloDefUseCsrTable` (dense + sparse IDs + `>= 64 KiB` constant fold skip)
+        let csr_bundles = vec![
+            TpuInstructionBundle {
+                pc_offset: 0,
+                opcode: crate::compiler::opcode::TpuOpCode::Constant,
+                operand_slots: Vec::new(),
+                output_slot: 2,
+                sync_flag_id: 0,
+                attrs: crate::compiler::opcode::InstructionAttrs {
+                    while_state_slots: vec![5],
+                    ..crate::compiler::opcode::InstructionAttrs::default()
+                },
+            },
+            TpuInstructionBundle {
+                pc_offset: 1,
+                opcode: crate::compiler::opcode::TpuOpCode::AddF32,
+                operand_slots: vec![2, 5],
+                output_slot: 7,
+                sync_flag_id: 0,
+                attrs: crate::compiler::opcode::InstructionAttrs::default(),
+            },
+        ];
+        let slot_csr = SsaSlotDefUseCsr::from_bundles(&csr_bundles);
+        assert_eq!(slot_csr.def_bundle_index(SsaValueId(2)), Some(0));
+        assert_eq!(slot_csr.get_def(5), Some(0));
+        assert_eq!(slot_csr.def_bundle_index(SsaValueId(3)), None);
+        assert_eq!(slot_csr.def_bundle_index(SsaValueId(99)), None);
+        assert_eq!(slot_csr.consumers_of(SsaValueId(2)), &[1]);
+        assert_eq!(slot_csr.consumers_of(SsaValueId(5)).len(), 1);
+        assert_eq!(slot_csr.consumers_of(SsaValueId(99)), [] as [u32; 0]);
+
+        let mut sparse_hlo = HloComputationProto {
+            name: String::from("sparse_csr"),
+            root_id: 2_000_002,
+            instructions: vec![
+                HloInstructionProto {
+                    id: 10,
+                    opcode: String::from("constant"),
+                    literal: Some(LiteralProto {
+                        u8s: vec![1_u8; 70_000],
+                        ..LiteralProto::default()
+                    }),
+                    ..HloInstructionProto::default()
+                },
+                HloInstructionProto {
+                    id: 2_000_001,
+                    opcode: String::from("negate"),
+                    operand_ids: vec![10],
+                    ..HloInstructionProto::default()
+                },
+                HloInstructionProto {
+                    id: 2_000_002,
+                    opcode: String::from("negate"),
+                    operand_ids: vec![2_000_001],
+                    ..HloInstructionProto::default()
+                },
+                HloInstructionProto {
+                    id: 2_000_003,
+                    opcode: String::from("negate"),
+                    operand_ids: vec![10],
+                    ..HloInstructionProto::default()
+                },
+            ],
+            ..HloComputationProto::default()
+        };
+        let hlo_csr = HloDefUseCsrTable::from_instructions(&sparse_hlo.instructions);
+        assert_eq!(hlo_csr.instruction_index(10), Some(0));
+        assert_eq!(hlo_csr.instruction_index(2_000_001), Some(1));
+        assert_eq!(hlo_csr.instruction_index(-5), None);
+        assert_eq!(hlo_csr.consumers_of(SsaValueId(10)), &[1, 3]);
+        assert_eq!(hlo_csr.consumers_of(SsaValueId(2_000_001)), [] as [u32; 0]);
+        assert_eq!(hlo_csr.consumers_of(SsaValueId(2_000_003)), [] as [u32; 0]);
+        // `>= 64 KiB` constant is skipped by `fold_constants_in_computation`, and `dce_computation` prunes `2_000_003`
+        assert_eq!(fold_constants_in_computation(&mut sparse_hlo), 0);
+        assert_eq!(dce_computation(&mut sparse_hlo), 1);
+    }
+
+    /// Exercises `>= MAX_DENSE_CSR_SSA_ID` slots, negative HLO IDs, `>= 64 KiB` `f32`/`s32` literals, and dangling DCE operands.
+    #[test]
+    fn test_csr_high_slots_negative_ids_large_literals_and_dangling_dce() {
+        let high_bundles = [TpuInstructionBundle {
+            pc_offset: 0,
+            opcode: crate::compiler::opcode::TpuOpCode::AddF32,
+            operand_slots: vec![70_002],
+            output_slot: 70_000,
+            sync_flag_id: 0,
+            attrs: crate::compiler::opcode::InstructionAttrs {
+                while_state_slots: vec![70_001],
+                ..crate::compiler::opcode::InstructionAttrs::default()
+            },
+        }];
+        let high_csr = SsaSlotDefUseCsr::from_bundles(&high_bundles);
+        assert_eq!(high_csr.get_def(70_000), None);
+        assert_eq!(high_csr.get_def(70_001), None);
+        assert_eq!(high_csr.consumers_of(SsaValueId(70_002)), [] as [u32; 0]);
+
+        let mut neg_and_large_comp = HloComputationProto {
+            name: String::from("neg_and_large"),
+            root_id: -6,
+            instructions: vec![
+                HloInstructionProto {
+                    id: -5,
+                    opcode: String::from("constant"),
+                    literal: Some(LiteralProto {
+                        f32s: vec![1.0_f32; OPAQUE_WEIGHT_FOLD_SKIP_BYTES / 4],
+                        ..LiteralProto::default()
+                    }),
+                    ..HloInstructionProto::default()
+                },
+                HloInstructionProto {
+                    id: 1,
+                    opcode: String::from("constant"),
+                    literal: Some(LiteralProto {
+                        s32s: vec![1_i32; OPAQUE_WEIGHT_FOLD_SKIP_BYTES / 4],
+                        ..LiteralProto::default()
+                    }),
+                    ..HloInstructionProto::default()
+                },
+                HloInstructionProto {
+                    id: -6,
+                    opcode: String::from("add"),
+                    operand_ids: vec![-5, 999_999],
+                    ..HloInstructionProto::default()
+                },
+            ],
+            ..HloComputationProto::default()
+        };
+        let neg_csr = HloDefUseCsrTable::from_instructions(&neg_and_large_comp.instructions);
+        assert_eq!(neg_csr.instruction_index(-5), Some(0));
+        assert_eq!(neg_csr.instruction_index(-6), Some(2));
+        assert_eq!(fold_constants_in_computation(&mut neg_and_large_comp), 0);
+        assert_eq!(dce_computation(&mut neg_and_large_comp), 1);
     }
 }

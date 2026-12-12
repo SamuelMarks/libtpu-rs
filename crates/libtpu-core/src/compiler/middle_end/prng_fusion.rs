@@ -11,11 +11,12 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use crate::compiler::ast::{AstModule, AstOpKind, AstOperation, AstRegion};
 use crate::compiler::llo::{THREEFRY2X32_PARITY, THREEFRY2X32_ROTATIONS};
+use crate::compiler::middle_end::legalize_and_simplify::SsaSlotDefUseCsr;
 use crate::compiler::opcode::{
     InstructionAttrs, PrngKeyInputMode, RngDistributionFusionAttr, TpuInstructionBundle, TpuOpCode,
 };
 use crate::proto::HloModuleProto;
-use crate::types::ElementType;
+use crate::types::{ElementType, SsaValueId};
 
 /// First 4-round Threefry `2x32` rotation constant vector (`[13, 15, 26, 6]`).
 pub const THREEFRY_ROT_EVEN: [u32; 4] = [13, 15, 26, 6];
@@ -281,6 +282,7 @@ impl PrngBitwiseFusionPass {
     ///
     /// * `bundles` - Mutable lowered [`TpuInstructionBundle`] list.
     /// * `output_slots` - Live-out register slot indices of the program.
+    #[allow(clippy::too_many_lines)]
     pub fn fuse_instruction_bundles(
         &self,
         bundles: &mut Vec<TpuInstructionBundle>,
@@ -288,6 +290,19 @@ impl PrngBitwiseFusionPass {
     ) -> PrngFusionReport {
         let mut report = PrngFusionReport::default();
         if bundles.len() < 2 {
+            return report;
+        }
+        let has_prng_candidate = bundles.iter().any(|b| {
+            matches!(
+                b.opcode,
+                TpuOpCode::While | TpuOpCode::XorBytes | TpuOpCode::RngBitGenerator
+            ) || (b.opcode == TpuOpCode::CustomCall
+                && b.attrs
+                    .custom_call_target
+                    .to_ascii_lowercase()
+                    .contains("philox"))
+        });
+        if !has_prng_candidate {
             return report;
         }
         let orig_len = bundles.len();
@@ -352,7 +367,7 @@ impl PrngBitwiseFusionPass {
             if claimed_uniforms.contains(&u_slot) {
                 continue;
             }
-            if let Some(&u_b_idx) = def_map.get(&u_slot).filter(|&&idx| {
+            if let Some(u_b_idx) = def_map.get_def(u_slot).filter(|&idx| {
                 bundles
                     .get(idx)
                     .is_some_and(|b| !matches!(b.opcode, TpuOpCode::Reshape | TpuOpCode::Identity))
@@ -407,7 +422,7 @@ impl PrngBitwiseFusionPass {
     /// * `out_cores` - Output map from planar output slot to [`ThreefryCoreMatch`].
     fn find_rolled_threefry_cores(
         bundles: &[TpuInstructionBundle],
-        def_map: &BTreeMap<usize, usize>,
+        def_map: &SsaSlotDefUseCsr,
         out_cores: &mut BTreeMap<usize, ThreefryCoreMatch>,
     ) {
         for b in bundles {
@@ -466,7 +481,7 @@ impl PrngBitwiseFusionPass {
     /// * `out_cores` - Output map from planar output slot to [`ThreefryCoreMatch`].
     fn find_unrolled_threefry_cores(
         bundles: &[TpuInstructionBundle],
-        def_map: &BTreeMap<usize, usize>,
+        def_map: &SsaSlotDefUseCsr,
         out_cores: &mut BTreeMap<usize, ThreefryCoreMatch>,
     ) {
         let ks2_to_pair = collect_ks2_key_pairs(bundles, def_map);
@@ -520,10 +535,9 @@ impl PrngBitwiseFusionPass {
                 continue;
             }
             let start_idx = def_map
-                .get(&k0_slot)
-                .copied()
+                .get_def(k0_slot)
                 .unwrap_or(0)
-                .min(def_map.get(&k1_slot).copied().unwrap_or(0))
+                .min(def_map.get_def(k1_slot).unwrap_or(0))
                 .min(cat_idx);
             let mut init_c0 = None;
             let mut init_c1 = None;
@@ -574,7 +588,7 @@ impl PrngBitwiseFusionPass {
     /// * `cores` - Matched Threefry cores indexed by output slot.
     fn find_uniform_epilogues(
         bundles: &[TpuInstructionBundle],
-        def_map: &BTreeMap<usize, usize>,
+        def_map: &SsaSlotDefUseCsr,
         cores: &BTreeMap<usize, ThreefryCoreMatch>,
     ) -> BTreeMap<usize, UniformCoreMatch> {
         let mut uniforms = BTreeMap::new();
@@ -657,7 +671,7 @@ impl PrngBitwiseFusionPass {
     /// * `uniforms` - Output map receiving scaled/clamped [`UniformCoreMatch`] entries.
     fn extend_scaled_uniform_matches(
         bundles: &[TpuInstructionBundle],
-        def_map: &BTreeMap<usize, usize>,
+        def_map: &SsaSlotDefUseCsr,
         u01_map: &BTreeMap<usize, (ThreefryCoreMatch, u32)>,
         uniforms: &mut BTreeMap<usize, UniformCoreMatch>,
     ) {
@@ -712,9 +726,11 @@ impl PrngBitwiseFusionPass {
                     maxval_slot: max_root,
                 };
                 uniforms.insert(b.output_slot, matched.clone());
-                // Also match JAX's trailing `maximum(bcast(minval), scaled_add)`.
-                for clamp_b in bundles {
-                    if clamp_b.opcode == TpuOpCode::MaxF32
+                // Also match JAX's trailing `maximum(bcast(minval), scaled_add)` via O(1) CSR consumer lookup.
+                let out_ssa = SsaValueId(u32::try_from(b.output_slot).unwrap_or(u32::MAX));
+                for &clamp_idx in def_map.consumers_of(out_ssa) {
+                    if let Some(clamp_b) = bundles.get(clamp_idx as usize)
+                        && clamp_b.opcode == TpuOpCode::MaxF32
                         && let [c0, c1] = *clamp_b.operand_slots.as_slice()
                     {
                         let matches_clamp = (c0 == b.output_slot
@@ -739,7 +755,7 @@ impl PrngBitwiseFusionPass {
     /// * `uniforms` - Matched [`UniformCoreMatch`] entries indexed by output slot.
     fn find_normal_epilogues(
         bundles: &[TpuInstructionBundle],
-        def_map: &BTreeMap<usize, usize>,
+        def_map: &SsaSlotDefUseCsr,
         uniforms: &BTreeMap<usize, UniformCoreMatch>,
     ) -> Vec<(usize, usize, UniformCoreMatch)> {
         let mut out = Vec::new();
@@ -790,7 +806,7 @@ impl PrngBitwiseFusionPass {
     #[allow(clippy::type_complexity)]
     fn find_randint_epilogues(
         bundles: &[TpuInstructionBundle],
-        def_map: &BTreeMap<usize, usize>,
+        def_map: &SsaSlotDefUseCsr,
         cores: &BTreeMap<usize, ThreefryCoreMatch>,
     ) -> Vec<(
         usize,
@@ -926,35 +942,28 @@ impl PrngBitwiseFusionPass {
     }
 }
 
-/// Builds a map from defined register slot index to bundle index.
+/// Builds a flat `O(N)` [`SsaSlotDefUseCsr`] table from defined and consumed register slots.
 ///
 /// # Arguments
 ///
 /// * `bundles` - Slice of [`TpuInstructionBundle`]s.
-fn build_slot_def_map(bundles: &[TpuInstructionBundle]) -> BTreeMap<usize, usize> {
-    let mut map = BTreeMap::new();
-    for (idx, b) in bundles.iter().enumerate() {
-        map.insert(b.output_slot, idx);
-        for &st in &b.attrs.while_state_slots {
-            map.insert(st, idx);
-        }
-    }
-    map
+fn build_slot_def_map(bundles: &[TpuInstructionBundle]) -> SsaSlotDefUseCsr {
+    SsaSlotDefUseCsr::from_bundles(bundles)
 }
 
-/// Looks up the defining [`TpuInstructionBundle`] for `slot` via `def_map`.
+/// Looks up the defining [`TpuInstructionBundle`] for `slot` via `def_map` in `O(1)` time.
 ///
 /// # Arguments
 ///
 /// * `bundles` - Slice of [`TpuInstructionBundle`]s.
-/// * `def_map` - Slot definition map.
+/// * `def_map` - Flat [`SsaSlotDefUseCsr`] def-use table.
 /// * `slot` - Register slot index to resolve.
 fn def_bundle<'a>(
     bundles: &'a [TpuInstructionBundle],
-    def_map: &BTreeMap<usize, usize>,
+    def_map: &SsaSlotDefUseCsr,
     slot: usize,
 ) -> Option<&'a TpuInstructionBundle> {
-    def_map.get(&slot).and_then(|&idx| bundles.get(idx))
+    def_map.get_def(slot).and_then(|idx| bundles.get(idx))
 }
 
 /// Decodes a little-endian byte slice into 32-bit unsigned integers.
@@ -980,14 +989,14 @@ fn decode_le_u32_vec(raw: &[u8]) -> Vec<u32> {
 /// * `slot` - Candidate constant slot.
 fn const_u32_vec(
     bundles: &[TpuInstructionBundle],
-    def_map: &BTreeMap<usize, usize>,
+    def_map: &SsaSlotDefUseCsr,
     slot: usize,
 ) -> Option<Vec<u32>> {
     let b = def_bundle(bundles, def_map, slot)?;
-    if b.opcode != TpuOpCode::Constant || b.attrs.constant_bytes.is_empty() {
+    if b.opcode != TpuOpCode::Constant || !b.attrs.has_constant_payload() {
         return None;
     }
-    Some(decode_le_u32_vec(&b.attrs.constant_bytes))
+    Some(decode_le_u32_vec(b.attrs.constant_payload()))
 }
 
 /// Extracts a uniform scalar `u32` constant from `slot` if all lanes match.
@@ -999,7 +1008,7 @@ fn const_u32_vec(
 /// * `slot` - Candidate constant slot.
 fn const_u32_scalar(
     bundles: &[TpuInstructionBundle],
-    def_map: &BTreeMap<usize, usize>,
+    def_map: &SsaSlotDefUseCsr,
     slot: usize,
 ) -> Option<u32> {
     let vals = const_u32_vec(bundles, def_map, slot)?;
@@ -1016,7 +1025,7 @@ fn const_u32_scalar(
 /// * `slot` - Candidate constant slot.
 fn const_i32_scalar(
     bundles: &[TpuInstructionBundle],
-    def_map: &BTreeMap<usize, usize>,
+    def_map: &SsaSlotDefUseCsr,
     slot: usize,
 ) -> Option<i32> {
     #[allow(clippy::cast_possible_wrap)]
@@ -1032,7 +1041,7 @@ fn const_i32_scalar(
 /// * `slot` - Candidate constant slot.
 fn const_f32_scalar(
     bundles: &[TpuInstructionBundle],
-    def_map: &BTreeMap<usize, usize>,
+    def_map: &SsaSlotDefUseCsr,
     slot: usize,
 ) -> Option<f32> {
     const_u32_scalar(bundles, def_map, slot).map(f32::from_bits)
@@ -1047,7 +1056,7 @@ fn const_f32_scalar(
 /// * `slot` - Starting register slot.
 fn peel_views(
     bundles: &[TpuInstructionBundle],
-    def_map: &BTreeMap<usize, usize>,
+    def_map: &SsaSlotDefUseCsr,
     mut slot: usize,
 ) -> usize {
     for _ in 0..16 {
@@ -1076,7 +1085,7 @@ fn peel_views(
 /// * `slot` - Starting register slot.
 fn peel_bitcast_and_views(
     bundles: &[TpuInstructionBundle],
-    def_map: &BTreeMap<usize, usize>,
+    def_map: &SsaSlotDefUseCsr,
     mut slot: usize,
 ) -> usize {
     for _ in 0..16 {
@@ -1118,7 +1127,10 @@ fn while_cond_has_trip_count_five(while_bundle: &TpuInstructionBundle) -> bool {
     };
     let has_five = cond_bundles.iter().any(|b| {
         b.opcode == TpuOpCode::Constant
-            && decode_le_u32_vec(&b.attrs.constant_bytes).first().copied() == Some(5)
+            && decode_le_u32_vec(b.attrs.constant_payload())
+                .first()
+                .copied()
+                == Some(5)
     });
     let has_lt = cond_bundles
         .iter()
@@ -1137,7 +1149,7 @@ fn while_cond_has_trip_count_five(while_bundle: &TpuInstructionBundle) -> bool {
 /// * `k1_slot` - Second key word slot.
 fn is_threefry_parity_xor(
     bundles: &[TpuInstructionBundle],
-    def_map: &BTreeMap<usize, usize>,
+    def_map: &SsaSlotDefUseCsr,
     ks2_slot: usize,
     k0_slot: usize,
     k1_slot: usize,
@@ -1184,7 +1196,7 @@ fn is_threefry_parity_xor(
 /// * `k_slot` - Expected key word slot (`k0` or `k1`).
 fn extract_counter_addend(
     bundles: &[TpuInstructionBundle],
-    def_map: &BTreeMap<usize, usize>,
+    def_map: &SsaSlotDefUseCsr,
     add_slot: usize,
     k_slot: usize,
 ) -> Option<usize> {
@@ -1215,7 +1227,7 @@ fn extract_counter_addend(
 /// * `k1_slot` - Second 32-bit key word slot.
 fn resolve_key_source(
     bundles: &[TpuInstructionBundle],
-    def_map: &BTreeMap<usize, usize>,
+    def_map: &SsaSlotDefUseCsr,
     k0_slot: usize,
     k1_slot: usize,
 ) -> (PrngKeyInputMode, Vec<usize>) {
@@ -1250,7 +1262,7 @@ fn resolve_key_source(
 /// * `key_vec_slot` - Candidate `tensor<2xui32>` slot.
 fn match_prng_key_from_seed(
     bundles: &[TpuInstructionBundle],
-    def_map: &BTreeMap<usize, usize>,
+    def_map: &SsaSlotDefUseCsr,
     key_vec_slot: usize,
 ) -> Option<usize> {
     let cat_b = def_bundle(bundles, def_map, key_vec_slot)?;
@@ -1305,7 +1317,7 @@ fn match_prng_key_from_seed(
 /// * `c1_slot` - Second counter vector slot.
 fn recognize_iota_planar_counters(
     bundles: &[TpuInstructionBundle],
-    def_map: &BTreeMap<usize, usize>,
+    def_map: &SsaSlotDefUseCsr,
     c0_slot: usize,
     c1_slot: usize,
 ) -> Option<(usize, usize)> {
@@ -1349,7 +1361,7 @@ fn recognize_iota_planar_counters(
 /// * `def_map` - Slot definition map.
 fn collect_ks2_key_pairs(
     bundles: &[TpuInstructionBundle],
-    def_map: &BTreeMap<usize, usize>,
+    def_map: &SsaSlotDefUseCsr,
 ) -> BTreeMap<usize, (usize, usize)> {
     let mut ks2_to_pair = BTreeMap::new();
     for b in bundles {
@@ -1392,7 +1404,7 @@ fn collect_ks2_key_pairs(
 /// * `y1_slot` - Second half operand of `Concatenate(y0, y1)`.
 fn match_unrolled_round20_outputs(
     bundles: &[TpuInstructionBundle],
-    def_map: &BTreeMap<usize, usize>,
+    def_map: &SsaSlotDefUseCsr,
     ks2_to_pair: &BTreeMap<usize, (usize, usize)>,
     y0_slot: usize,
     y1_slot: usize,
@@ -1449,7 +1461,7 @@ fn match_unrolled_round20_outputs(
 #[allow(clippy::too_many_arguments)]
 fn register_planar_consumers(
     bundles: &[TpuInstructionBundle],
-    def_map: &BTreeMap<usize, usize>,
+    def_map: &SsaSlotDefUseCsr,
     k0_slot: usize,
     k1_slot: usize,
     c0_slot: usize,
@@ -1461,7 +1473,12 @@ fn register_planar_consumers(
 ) {
     let (key_mode, key_operands) = resolve_key_source(bundles, def_map, k0_slot, k1_slot);
     let iota_info = recognize_iota_planar_counters(bundles, def_map, c0_slot, c1_slot);
-    for (cat_idx, cat_b) in bundles.iter().enumerate() {
+    let y0_ssa = SsaValueId(u32::try_from(y0_slot).unwrap_or(u32::MAX));
+    for &cat_u32 in def_map.consumers_of(y0_ssa) {
+        let cat_idx = cat_u32 as usize;
+        let Some(cat_b) = bundles.get(cat_idx) else {
+            continue;
+        };
         if cat_b.opcode != TpuOpCode::Concatenate
             || cat_b.operand_slots.as_slice() != [y0_slot, y1_slot]
         {
@@ -1489,10 +1506,13 @@ fn register_planar_consumers(
         };
         out_cores.insert(cat_b.output_slot, base_core.clone());
 
-        // If JAX emitted an odd-shape tail slice `Slice [0:valid_elems](cat)`, register it too.
+        // If JAX emitted an odd-shape tail slice `Slice [0:valid_elems](cat)`, register it via O(1) CSR lookup.
         if iota_counters && valid_elems < cat_elems {
-            for (sl_idx, sl_b) in bundles.iter().enumerate() {
-                if sl_b.opcode == TpuOpCode::Slice
+            let cat_ssa = SsaValueId(u32::try_from(cat_b.output_slot).unwrap_or(u32::MAX));
+            for &sl_u32 in def_map.consumers_of(cat_ssa) {
+                let sl_idx = sl_u32 as usize;
+                if let Some(sl_b) = bundles.get(sl_idx)
+                    && sl_b.opcode == TpuOpCode::Slice
                     && sl_b.operand_slots.as_slice() == [cat_b.output_slot]
                     && sl_b.attrs.slice_starts.as_slice() == [0]
                     && sl_b.attrs.slice_limits.as_slice() == [valid_elems]
@@ -1557,7 +1577,7 @@ fn propagate_uniform_view_aliases(
 /// * `rem_outer_slot` - Candidate outer `Rem` register slot.
 fn match_dual_stream_mod_reduction(
     bundles: &[TpuInstructionBundle],
-    def_map: &BTreeMap<usize, usize>,
+    def_map: &SsaSlotDefUseCsr,
     cores: &BTreeMap<usize, ThreefryCoreMatch>,
     rem_outer_slot: usize,
 ) -> Option<(ThreefryCoreMatch, ThreefryCoreMatch, usize)> {
@@ -1626,7 +1646,7 @@ fn match_dual_stream_mod_reduction(
 /// * `lo_core` - Low-32-bit stream Threefry core.
 fn match_two_way_split_parent(
     bundles: &[TpuInstructionBundle],
-    def_map: &BTreeMap<usize, usize>,
+    def_map: &SsaSlotDefUseCsr,
     cores: &BTreeMap<usize, ThreefryCoreMatch>,
     hi_core: &ThreefryCoreMatch,
     lo_core: &ThreefryCoreMatch,
@@ -1666,7 +1686,7 @@ fn match_two_way_split_parent(
 /// * `slot` - Clipped/broadcasted `i32` bound slot.
 fn peel_i32_clip(
     bundles: &[TpuInstructionBundle],
-    def_map: &BTreeMap<usize, usize>,
+    def_map: &SsaSlotDefUseCsr,
     mut slot: usize,
 ) -> usize {
     for _ in 0..8 {
@@ -1713,7 +1733,7 @@ fn peel_i32_clip(
 /// * `span_slot` - `Select` slot computing `span = max(1, hi - lo)`.
 fn extract_randint_min_max_slots(
     bundles: &[TpuInstructionBundle],
-    def_map: &BTreeMap<usize, usize>,
+    def_map: &SsaSlotDefUseCsr,
     min_bcast_cand: usize,
     span_slot: usize,
 ) -> Option<(usize, usize)> {
@@ -4115,5 +4135,89 @@ module @ast_prng_edge {
             PrngBitwiseFusionPass::find_rolled_threefry_cores(&seq, &r_def, &mut r_cores);
             assert!(r_cores.is_empty());
         }
+    }
+
+    /// Exercises non-`Concatenate`, mismatched-operand, non-`Slice`, and truncated-CSR consumer lookup guards.
+    #[test]
+    fn test_planar_consumer_and_uniform_clamp_csr_guard_branches() {
+        let mk_slice = |ops: Vec<usize>, out: usize, start: usize, limit: usize| {
+            let mut b = mk_test_bundle(TpuOpCode::Slice, ops, out, None);
+            b.attrs.slice_starts = vec![start];
+            b.attrs.slice_limits = vec![limit];
+            b
+        };
+        let bundles = vec![
+            mk_test_bundle(TpuOpCode::Iota, Vec::new(), 1, None),
+            mk_u32_const(0, 2),
+            mk_test_bundle(TpuOpCode::Concatenate, vec![1, 2], 3, None),
+            mk_slice(vec![3], 4, 0, 2),
+            mk_slice(vec![3], 5, 2, 4),
+            mk_test_bundle(TpuOpCode::AddS32, vec![6, 7], 8, None),
+            mk_test_bundle(TpuOpCode::Concatenate, vec![6, 99], 9, None),
+            mk_test_bundle(
+                TpuOpCode::Concatenate,
+                vec![6, 7],
+                10,
+                Some(mk_test_shape(ElementType::U32, &[4])),
+            ),
+            mk_test_bundle(TpuOpCode::AddS32, vec![10, 1], 11, None),
+            mk_slice(vec![10, 1], 12, 0, 3),
+            mk_slice(vec![10], 13, 0, 3),
+        ];
+        let def_map = build_slot_def_map(&bundles);
+        let mut cores = BTreeMap::new();
+        register_planar_consumers(&bundles, &def_map, 20, 21, 4, 5, 6, 7, false, &mut cores);
+        assert!(cores.contains_key(&10));
+        assert!(cores.contains_key(&13));
+
+        let mut truncated_cores = BTreeMap::new();
+        register_planar_consumers(
+            bundles.get(..10).unwrap_or(&[]),
+            &def_map,
+            20,
+            21,
+            4,
+            5,
+            6,
+            7,
+            false,
+            &mut truncated_cores,
+        );
+        assert!(truncated_cores.contains_key(&10));
+        assert!(!truncated_cores.contains_key(&13));
+
+        let mut empty_cores = BTreeMap::new();
+        register_planar_consumers(&[], &def_map, 20, 21, 4, 5, 6, 7, false, &mut empty_cores);
+        assert!(empty_cores.is_empty());
+
+        let base_core = ThreefryCoreMatch {
+            key_mode: PrngKeyInputMode::SplitKeyWords,
+            key_operands: vec![20, 21],
+            c0_slot: 4,
+            c1_slot: 5,
+            half_lanes: 2,
+            output_elems: 4,
+            iota_counters: false,
+            planar_bundle_idx: 0,
+            is_rolled: false,
+        };
+        let mut u01_map = BTreeMap::new();
+        u01_map.insert(30, (base_core, 9_u32));
+        let u_bundles = vec![
+            mk_test_bundle(TpuOpCode::SubF32, vec![21, 20], 10, None),
+            mk_test_bundle(TpuOpCode::MulF32, vec![30, 10], 11, None),
+            mk_test_bundle(TpuOpCode::AddF32, vec![11, 20], 12, None),
+            mk_test_bundle(TpuOpCode::MaxF32, vec![12, 20], 13, None),
+        ];
+        let u_def = build_slot_def_map(&u_bundles);
+        let mut uniforms = BTreeMap::new();
+        PrngBitwiseFusionPass::extend_scaled_uniform_matches(
+            u_bundles.get(..3).unwrap_or(&[]),
+            &u_def,
+            &u01_map,
+            &mut uniforms,
+        );
+        assert!(uniforms.contains_key(&12));
+        assert!(!uniforms.contains_key(&13));
     }
 }

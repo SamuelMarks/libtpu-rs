@@ -1355,7 +1355,40 @@ impl SharedTpuRuntimeState {
             .insert(DeviceId(snapshot.device_id), snapshot);
     }
 
-    /// Queries or deterministically synthesizes the 6-domain [`TpuPmuTelemetrySnapshot`] (`152` bytes)
+    /// Enriches a previously recorded [`TpuPmuTelemetrySnapshot`] with H2D counters and default
+    /// calibrated PLL/wall-duration fields when omitted by a legacy caller.
+    ///
+    /// # Arguments
+    ///
+    /// * `recorded` - Recorded [`TpuPmuTelemetrySnapshot`] value to enrich.
+    /// * `h2d_pinned` - Cumulative pinned H2D byte total.
+    /// * `h2d_zero_copy` - Cumulative zero-copy H2D hit count.
+    /// * `h2d_arena_hits` - Cumulative hugepage staging arena hit count.
+    fn enrich_recorded_pmu_snapshot(
+        mut recorded: TpuPmuTelemetrySnapshot,
+        h2d_pinned: u64,
+        h2d_zero_copy: u64,
+        h2d_arena_hits: u64,
+    ) -> TpuPmuTelemetrySnapshot {
+        recorded.h2d_pinned_bytes = recorded.h2d_pinned_bytes.max(h2d_pinned);
+        recorded.h2d_zero_copy_hits = recorded.h2d_zero_copy_hits.max(h2d_zero_copy);
+        recorded.h2d_hugepage_arena_hits = recorded.h2d_hugepage_arena_hits.max(h2d_arena_hits);
+        if recorded.pll_frequency_khz == 0 {
+            let cfg = crate::config::resolved_global_init_config();
+            let cal_pll = crate::hal::PmuRingCalibrationSnapshot::reference_pll_for_generation(
+                cfg.generation,
+            );
+            recorded.pll_frequency_khz = cal_pll.0;
+        }
+        if recorded.calibrated_wall_duration_ns == 0 {
+            let ps = (u128::from(recorded.total_step_cycles) * 1_000_000_000_u128)
+                / u128::from(recorded.pll_frequency_khz.max(1));
+            recorded.calibrated_wall_duration_ns = u64::try_from(ps / 1_000).unwrap_or(u64::MAX);
+        }
+        recorded
+    }
+
+    /// Queries or deterministically synthesizes the 6-domain [`TpuPmuTelemetrySnapshot`] (`168` bytes)
     /// for `device_id` (`0..64`).
     ///
     /// When physical BAR0 `PMU` counters have been sampled via [`Self::record_pmu_telemetry_snapshot`],
@@ -1388,14 +1421,21 @@ impl SharedTpuRuntimeState {
         let h2d_arena_hits = self.hugepage_h2d_staging_hits.load(Ordering::Relaxed);
 
         let recorded_opt = self.pmu_snapshots.lock().get(&device_id).copied();
-        if let Some(mut recorded) = recorded_opt {
-            recorded.h2d_pinned_bytes = recorded.h2d_pinned_bytes.max(h2d_pinned);
-            recorded.h2d_zero_copy_hits = recorded.h2d_zero_copy_hits.max(h2d_zero_copy);
-            recorded.h2d_hugepage_arena_hits = recorded.h2d_hugepage_arena_hits.max(h2d_arena_hits);
-            return Ok(recorded);
+        if let Some(recorded) = recorded_opt {
+            return Ok(Self::enrich_recorded_pmu_snapshot(
+                recorded,
+                h2d_pinned,
+                h2d_zero_copy,
+                h2d_arena_hits,
+            ));
         }
 
         let cfg = crate::config::resolved_global_init_config();
+        let cal = crate::hal::PmuRingCalibrationPort::calibrate_pmu_ring(
+            &crate::hal::SimulatedPmuRingCalibrationPort::default(),
+            device_id,
+            cfg.generation,
+        )?;
         let peak_bw_gbps = u64::from(cfg.generation.hbm_bandwidth_gbps().max(800));
         let (_, exec_cycles, exec_flops) = self.execution_counters();
         let (host_to_dev, dev_to_host, dev_to_dev, _) = self.dma_counters();
@@ -1436,6 +1476,9 @@ impl SharedTpuRuntimeState {
             .sc_coalesced_updates
             .load(Ordering::Relaxed)
             .max(sc_uniq.saturating_mul(2));
+        let calibrated_wall_ns = cal
+            .checked_cycles_to_nanoseconds(PmuCycleCount(total_cycles))
+            .unwrap_or(0);
 
         Ok(TpuPmuTelemetrySnapshot {
             device_id: device_id.0,
@@ -1459,6 +1502,9 @@ impl SharedTpuRuntimeState {
             h2d_pinned_bytes: h2d_pinned,
             h2d_zero_copy_hits: h2d_zero_copy,
             h2d_hugepage_arena_hits: h2d_arena_hits,
+            pll_frequency_khz: cal.pll_frequency_khz.0,
+            ring_overflow_count: cal.ring_overflow_count,
+            calibrated_wall_duration_ns: calibrated_wall_ns,
         })
     }
 }
@@ -1491,7 +1537,7 @@ pub struct GraduationTelemetrySnapshot {
     pub vfio_flr_reset_state: u8,
     /// Active [`crate::config::HardwareDispatchMode`] discriminant (`0..=2`).
     pub hw_dispatch_mode: u8,
-    /// Host [`crate::hal::SimdIsaLevel`] discriminant (`0..=5`).
+    /// Host [`crate::hal::SimdIsaLevel`] discriminant (`0..=7`).
     pub host_simd_isa_level: u8,
     /// NUMA-capped host `GemmWorkerPool` thread count (`>= 1`).
     pub numa_gemm_workers: u16,
@@ -1552,11 +1598,12 @@ pub struct SiliconFrontierTelemetrySnapshot {
 
 const _: () = assert!(size_of::<SiliconFrontierTelemetrySnapshot>() == 64);
 
-/// C-ABI `152`-byte per-chip hardware `PMU` & systolic `XSpace` counter snapshot (`TpuPmuTelemetrySnapshot`).
+/// C-ABI `168`-byte per-chip hardware `PMU` & systolic `XSpace` counter snapshot (`TpuPmuTelemetrySnapshot`).
 ///
 /// Covers all six [`crate::types::PmuCounterDomain`] hardware monitoring planes (`MXU` systolic array,
 /// `VPU` vector pipeline, `HBM` memory controllers, `VMEM` scratchpad SRAM banks, `SparseCore` `SC0..SC3`
-/// sort/dedup queues, and optical `ICI` router ports) plus host hugepage / `VFIO` BAR2 P2P staging counters.
+/// sort/dedup queues, and optical `ICI` router ports), host hugepage / `VFIO` BAR2 P2P staging counters,
+/// and calibrated BAR0 PLL / PMU ring wall-clock telemetry.
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct TpuPmuTelemetrySnapshot {
@@ -1602,9 +1649,15 @@ pub struct TpuPmuTelemetrySnapshot {
     pub h2d_zero_copy_hits: u64,
     /// Cumulative `HugepageStagingPool` arena hit count.
     pub h2d_hugepage_arena_hits: u64,
+    /// Calibrated BAR0 `PMU` reference PLL clock frequency in kilohertz (`PllFrequencyKhz`).
+    pub pll_frequency_khz: u32,
+    /// Cumulative BAR0 `PMU` hardware trace ring overflow count.
+    pub ring_overflow_count: u32,
+    /// Exact rational `u128`-calibrated step wall-clock duration in nanoseconds.
+    pub calibrated_wall_duration_ns: u64,
 }
 
-const _: () = assert!(size_of::<TpuPmuTelemetrySnapshot>() == 152);
+const _: () = assert!(size_of::<TpuPmuTelemetrySnapshot>() == 168);
 
 impl TpuPmuTelemetrySnapshot {
     /// Returns `MXU` systolic utilization as a `[0.0, 100.0]` percentage `f64`.
@@ -2907,6 +2960,8 @@ mod tests {
         custom_pmu.total_step_cycles = 10_000;
         custom_pmu.mxu_utilization_bps = 9_900;
         custom_pmu.h2d_pinned_bytes = 0;
+        custom_pmu.pll_frequency_khz = 0;
+        custom_pmu.calibrated_wall_duration_ns = 0;
         state.record_pmu_telemetry_snapshot(custom_pmu);
         let fetched_dev1 = state
             .pmu_telemetry_snapshot(DeviceId(1))
@@ -2914,5 +2969,18 @@ mod tests {
         assert_eq!(fetched_dev1.device_id, 1);
         assert_eq!(fetched_dev1.mxu_busy_cycles, 9_900);
         assert!(fetched_dev1.h2d_pinned_bytes >= 50_331_648);
+        assert!(fetched_dev1.pll_frequency_khz >= 700_000);
+        assert!(fetched_dev1.calibrated_wall_duration_ns > 0);
+
+        let mut pre_calibrated = custom_pmu;
+        pre_calibrated.device_id = 2;
+        pre_calibrated.pll_frequency_khz = 1_150_000;
+        pre_calibrated.calibrated_wall_duration_ns = 12_345;
+        state.record_pmu_telemetry_snapshot(pre_calibrated);
+        let fetched_dev2 = state
+            .pmu_telemetry_snapshot(DeviceId(2))
+            .unwrap_or_default();
+        assert_eq!(fetched_dev2.pll_frequency_khz, 1_150_000);
+        assert_eq!(fetched_dev2.calibrated_wall_duration_ns, 12_345);
     }
 }

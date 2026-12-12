@@ -957,6 +957,135 @@ impl RemoteSyncFlagTarget {
     }
 }
 
+/// 64-bit authentication session token returned by BAR0 HIB management-controller mailbox handshake (`HibMailboxAuthToken`).
+#[repr(transparent)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Display, From, Into)]
+#[display("hib_auth_{_0:#018x}")]
+pub struct HibMailboxAuthToken(pub u64);
+
+impl HibMailboxAuthToken {
+    /// Returns the raw 64-bit HIB authentication token.
+    #[must_use]
+    pub const fn as_u64(self) -> u64 {
+        self.0
+    }
+}
+
+/// Checked Intel `AMX` matrix tile register index (`0..=7` for `tmm0..tmm7`, `AmxTileRegIndex`).
+#[repr(transparent)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Display, From, Into)]
+#[display("tmm{_0}")]
+pub struct AmxTileRegIndex(pub u8);
+
+impl AmxTileRegIndex {
+    /// Validates an Intel `AMX` tile register index (`0..=7`).
+    ///
+    /// # Arguments
+    ///
+    /// * `reg` - Candidate `tmm` register index.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LibTpuError::AmxTileConfigurationError`] if `reg > 7`.
+    pub fn new(reg: u8) -> LibTpuResult<Self> {
+        if reg > 7 {
+            return Err(LibTpuError::amx_tile_configuration_error(
+                0,
+                1,
+                reg,
+                16,
+                64,
+                None,
+                format!("AMX tile register tmm{reg} exceeds tmm0..tmm7"),
+            ));
+        }
+        Ok(Self(reg))
+    }
+
+    /// Returns the raw 8-bit `tmm` register index.
+    #[must_use]
+    pub const fn as_u8(self) -> u8 {
+        self.0
+    }
+}
+
+/// Hardware `SyncFlag` producer/consumer pair coordinating asynchronous `TC0`/`TC1` <-> `SC0..SC3` `SPMEM` overlap (`TcScOverlapSemaphorePair`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Display)]
+#[display("tc_ready={tc_ready_flag}->sc_done={sc_done_flag}")]
+pub struct TcScOverlapSemaphorePair {
+    /// `SyncFlag` signaled by `TensorCore` when input indices/gradients are staged in HBM/`SPMEM`.
+    pub tc_ready_flag: SyncFlagIndex,
+    /// `SyncFlag` signaled by `SparseCore` (`SC0..SC3`) when scatter-update writes retire.
+    pub sc_done_flag: SyncFlagIndex,
+}
+
+impl TcScOverlapSemaphorePair {
+    /// Validates a distinct `(tc_ready_flag, sc_done_flag)` hardware semaphore pair.
+    ///
+    /// # Arguments
+    ///
+    /// * `tc_ready_flag` - Producer `TensorCore` readiness [`SyncFlagIndex`].
+    /// * `sc_done_flag` - Consumer `SparseCore` completion [`SyncFlagIndex`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LibTpuError::SparseCoreSpmemOverlapError`] if both endpoints alias the same `SyncFlagIndex`.
+    pub fn new(tc_ready_flag: SyncFlagIndex, sc_done_flag: SyncFlagIndex) -> LibTpuResult<Self> {
+        if tc_ready_flag == sc_done_flag {
+            return Err(LibTpuError::sparse_core_spmem_overlap_error(
+                0,
+                0x0f,
+                0,
+                tc_ready_flag.0,
+                sc_done_flag.0,
+                0,
+                format!(
+                    "TC/SC overlap SyncFlags must be distinct (both were sflag_{})",
+                    tc_ready_flag.0
+                ),
+            ));
+        }
+        Ok(Self {
+            tc_ready_flag,
+            sc_done_flag,
+        })
+    }
+}
+
+/// Full multi-host pod address tuple `(SliceId, HostId, ChipCoordinates)` for optical ICI & `MegaScale` (`MultiSlicePodCoordinate`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Display)]
+#[display("slice_{slice_id}:host_{host_id}:{torus_xyz}")]
+pub struct MultiSlicePodCoordinate {
+    /// Logical `MegaScale` pod [`SliceId`].
+    pub slice_id: SliceId,
+    /// Worker [`HostId`] within the pod slice.
+    pub host_id: HostId,
+    /// Physical 3D torus [`crate::types::ChipCoordinates`] `(x, y, z)`.
+    pub torus_xyz: crate::types::ChipCoordinates,
+}
+
+impl MultiSlicePodCoordinate {
+    /// Constructs a new [`MultiSlicePodCoordinate`].
+    ///
+    /// # Arguments
+    ///
+    /// * `slice_id` - Logical `MegaScale` pod [`SliceId`].
+    /// * `host_id` - Worker [`HostId`] within the slice.
+    /// * `torus_xyz` - Physical 3D torus [`crate::types::ChipCoordinates`].
+    #[must_use]
+    pub const fn new(
+        slice_id: SliceId,
+        host_id: HostId,
+        torus_xyz: crate::types::ChipCoordinates,
+    ) -> Self {
+        Self {
+            slice_id,
+            host_id,
+            torus_xyz,
+        }
+    }
+}
+
 #[cfg(test)]
 #[allow(clippy::cognitive_complexity, clippy::too_many_lines)]
 #[cfg_attr(coverage_nightly, coverage(off))]
@@ -1415,5 +1544,37 @@ mod tests {
         assert_eq!(r_target.flag, SyncFlagId(7));
         assert_eq!(r_target.to_string(), "chip_2:sflag_7");
         assert_ne!(format!("{r_target:?}"), "");
+
+        let htok = HibMailboxAuthToken::from(0xCAFE_BABE_u64);
+        assert_eq!(htok.as_u64(), 0xCAFE_BABE);
+        assert_eq!(u64::from(htok), 0xCAFE_BABE);
+        assert_ne!(htok.to_string(), "");
+
+        assert!(AmxTileRegIndex::new(8).is_err());
+        let treg = AmxTileRegIndex::new(7).unwrap_or(AmxTileRegIndex(0));
+        assert_eq!(treg.as_u8(), 7);
+        assert_eq!(u8::from(treg), 7);
+        assert_eq!(AmxTileRegIndex::from(7_u8), treg);
+        assert_eq!(treg.to_string(), "tmm7");
+
+        assert!(TcScOverlapSemaphorePair::new(SyncFlagId(3), SyncFlagId(3)).is_err());
+        let sem = TcScOverlapSemaphorePair::new(SyncFlagId(2), SyncFlagId(5)).unwrap_or(
+            TcScOverlapSemaphorePair {
+                tc_ready_flag: SyncFlagId(0),
+                sc_done_flag: SyncFlagId(1),
+            },
+        );
+        assert_eq!(sem.tc_ready_flag, SyncFlagId(2));
+        assert_eq!(sem.sc_done_flag, SyncFlagId(5));
+        assert_ne!(sem.to_string(), "");
+
+        let pod_coord = MultiSlicePodCoordinate::new(
+            SliceId(1),
+            HostId(4),
+            crate::types::ChipCoordinates::new(2, 3, 1),
+        );
+        assert_eq!(pod_coord.slice_id, SliceId(1));
+        assert_eq!(pod_coord.host_id, HostId(4));
+        assert_eq!(pod_coord.to_string(), "slice_1:host_4:(2, 3, 1)");
     }
 }

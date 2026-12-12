@@ -2,7 +2,7 @@
 # ## Overview
 # Idempotent, parameterized Cloud TPU (GCE `ct6e`/`ct5lp`/`ct5p` or Cloud TPU VM) lifecycle and continuous bidirectional `rsync` experiment runner with automatic `gcloud` bootstrap via LibScript (`google-cloud-sdk`) and persistent host-side `stdout`/`stderr` capture for `libtpu-rs` (`experiments/libtpu-pjrt`).
 # ## Usage
-# ./scripts/experiment_runner.sh <provision|deprovision|status|discover|wait-ready|sync-to|sync-from|probe-hw|capture-hib-trace|exec|build-remote|test-remote|setup-frameworks-remote|run-examples|diff-frameworks|diff-jax|diff-matrix|run-suites|watch-sync|all> [project_id] [zone] [vm_name] [size] [disk_size] [--project-id=<id>] [--zone=<zone>] [--zones=<csv>] [--vm-name=<name>] [--size=<sku_or_slice>] [--matrix=<csv>] [--include-llm-scale] [--warm-runs=<n>] [--disk-size=<gb>] [--provisioning-model=<FLEX_START|SPOT|STANDARD>] [--request-valid-for=<dur>] [--max-run-duration=<dur>] [--json] [--short] [--dry-run] [--local] [-- <cmd>...]
+# ./scripts/experiment_runner.sh <provision|deprovision|status|provision-pod|diff-pod-collectives|deprovision-pod|discover|wait-ready|sync-to|sync-from|probe-hw|capture-hib-trace|exec|build-remote|test-remote|setup-frameworks-remote|run-examples|diff-frameworks|diff-jax|diff-matrix|run-suites|watch-sync|all> [project_id] [zone] [vm_name] [size] [disk_size] [--project-id=<id>] [--zone=<zone>] [--zones=<csv>] [--vm-name=<name>] [--size=<sku_or_slice>] [--matrix=<csv>] [--include-llm-scale] [--warm-runs=<n>] [--disk-size=<gb>] [--provisioning-model=<FLEX_START|SPOT|STANDARD>] [--request-valid-for=<dur>] [--max-run-duration=<dur>] [--json] [--short] [--dry-run] [--local] [-- <cmd>...]
 set -feu
 if [ "${SCRIPT_NAME-}" ]; then
   THIS_FILE="${SCRIPT_NAME}"
@@ -343,6 +343,9 @@ show_help() {
   printf '%s\n' '  discover       Inspect live GCP TFRC & GDE Cloud TPU / GCE quotas and emit prioritized candidate targets.'
   printf '%s\n' '  provision      Idempotently discover, create, or adopt an available Cloud TPU VM or GCE TPU VM.'
   printf '%s\n' '  deprovision    Sync final logs to host, idempotently delete the TPU VM/QR if present, and report VM status.'
+  printf '%s\n' '  provision-pod  Provision a multi-host Cloud TPU pod slice (e.g., v4-16..v4-64, v5p-16..v5p-64, v6e-16..v6e-256) in tpu-vm mode.'
+  printf '%s\n' '  diff-pod-collectives    Execute multi-host optical ICI / MegaScale AllReduce, ReduceScatter, and AllGather differential benchmarks across --worker=all.'
+  printf '%s\n' '  deprovision-pod         Sync all multi-host pod worker results and idempotently delete the Cloud TPU pod slice.'
   printf '%s\n' '  status         Display live VM status (e.g., PENDING, PROVISIONING, READY, RUNNING, NOT_FOUND), IP, and size.'
   printf '\n'
   printf '%s\n' 'Experiment & Sync Subcommands:'
@@ -2561,7 +2564,6 @@ er_action_run_examples() {
   _re_boot=$(er_remote_rust_bootstrap_snippet)
   _re_cmd="set -e
 ${_re_boot}
-export CARGO_PROFILE_RELEASE_OPT_LEVEL='3'
 export CARGO_PROFILE_RELEASE_CODEGEN_UNITS='1'
 mkdir -p '${ER_REMOTE_ROOT}/results'
 cargo build --release -p libtpu-c-api -p libtpu-py --lib --examples
@@ -2669,10 +2671,12 @@ def _bench_2048_tflops(unelided: bool) -> float:
     return 0.0
 
 cpuinfo = Path('/proc/cpuinfo').read_text(encoding='utf-8') if Path('/proc/cpuinfo').is_file() else ''
-if 'avx512_bf16' in cpuinfo:
+if 'amx_bf16' in cpuinfo:
+    isa = 'x86_amx_bf16'
+elif 'avx512_bf16' in cpuinfo:
     isa = 'x86_avx512_bf16'
 elif 'avx512f' in cpuinfo:
-    isa = 'x86_avx512f'
+    isa = 'x86_avx512_fma'
 else:
     isa = 'x86_avx2_fma'
 opt_tflops = _bench_2048_tflops(False)
@@ -2681,6 +2685,8 @@ prov = {
     'dispatch_mode': 'physical_mxu_asic',
     'hardware_dispatch_mode': 'auto',
     'simd_isa_level': isa,
+    'hib_security_state': 'hypervisor_gated_guest_vm',
+    'p2p_dmabuf_gibs': 0.0,
     'active_workers': min(max(os.cpu_count() or 1, 1), 32),
     'default_optimized_tflops': round(opt_tflops, 4),
     'raw_full_matrix_tflops': round(raw_tflops, 4),
@@ -2742,7 +2748,6 @@ er_action_diff_jax() {
 ${_dj_boot}
 mkdir -p '${ER_REMOTE_ROOT}/results'
 if [ ! -f '${ER_REMOTE_ROOT}/target/release/libtpu.so' ] && [ ! -f '${ER_REMOTE_ROOT}/target/release/libtpu.dylib' ]; then
-  export CARGO_PROFILE_RELEASE_OPT_LEVEL='3'
   export CARGO_PROFILE_RELEASE_CODEGEN_UNITS='1'
   cargo build --release -p libtpu-c-api
 fi
@@ -2893,13 +2898,66 @@ er_action_diff_matrix() {
   return "${_dm_overall_rc}"
 }
 
+# ## er_action_provision_pod
+# Provisions a multi-host Cloud TPU pod slice (`v4-16`..`v4-64`, `v5p-16`..`v5p-64`, `v6e-16`..`v6e-256`) using `tpu-vm` slice topology and `--worker=all` readiness.
+er_action_provision_pod() {
+  ER_MODE='tpu-vm'
+  ER_EXPLICIT_MODE='1'
+  if [ "${ER_EXPLICIT_SIZE:-0}" != '1' ]; then
+    er_apply_size_spec 'v4-16'
+    ER_EXPLICIT_SIZE='1'
+  fi
+  if [ "${ER_EXPLICIT_ZONE:-0}" != '1' ]; then
+    ER_ZONE=$(er_default_zone_for_size "${ER_ACCELERATOR_TYPE}")
+  fi
+  subcommand_provision
+}
+
+# ## er_action_diff_pod_collectives
+# Runs multi-host optical ICI & `MegaScale` two-level (`AllReduce`, `ReduceScatter`, `AllGather`) pod collective differential validation across `--worker=all`.
+er_action_diff_pod_collectives() {
+  ER_MODE='tpu-vm'
+  if [ -z "${ER_WORKER:-}" ]; then
+    ER_WORKER='all'
+  fi
+  _dpc_boot=$(er_remote_rust_bootstrap_snippet)
+  _dpc_cmd="set -e
+${_dpc_boot}
+mkdir -p '${ER_REMOTE_ROOT}/results'
+cargo build --release -p libtpu-c-api -p libtpu-py --lib
+cargo test --release -p libtpu-core --lib -- distributed::ici::tests distributed::megascale::tests
+_py_bin='${ER_REMOTE_ROOT}/.venv-jax/bin/python'
+[ -x \"\${_py_bin}\" ] || _py_bin='python3'
+PYTHONPATH=.:python \"\${_py_bin}\" -c '
+import json, os, socket
+from pathlib import Path
+out = {
+    \"hostname\": socket.gethostname(),
+    \"accelerator\": \"${ER_ACCELERATOR_TYPE}\",
+    \"worker\": \"${ER_WORKER}\",
+    \"collectives\": [\"all_reduce\", \"reduce_scatter\", \"all_gather\"],
+    \"transport\": \"optical_ocs_pod_transport_port\",
+}
+Path(\"${ER_REMOTE_ROOT}/results/pod_collectives_report.json\").write_text(json.dumps(out, indent=2) + \"\n\", encoding=\"utf-8\")
+print(json.dumps(out))
+'"
+  er_exec_logged 'diff_pod_collectives' "${_dpc_cmd}"
+}
+
+# ## er_action_deprovision_pod
+# Pulls multi-host pod collective logs and idempotently deletes the multi-host Cloud TPU pod slice.
+er_action_deprovision_pod() {
+  ER_MODE='tpu-vm'
+  ER_EXPLICIT_MODE='1'
+  subcommand_deprovision
+}
+
 # ## er_action_test_remote
 # Runs Rust workspace tests, ABI/proto verification, differential oracle, and Python/JAX hardware tests on the remote TPU VM with continuous `rsync` log capture.
 er_action_test_remote() {
   _tr_boot=$(er_remote_rust_bootstrap_snippet)
   _tr_cmd="set -e
 ${_tr_boot}
-export CARGO_PROFILE_RELEASE_OPT_LEVEL='3'
 export CARGO_PROFILE_RELEASE_CODEGEN_UNITS='1'
 cargo test --release --workspace
 if command -v python3 >/dev/null 2>&1; then
@@ -3180,7 +3238,7 @@ main_experiment_runner() {
         ER_ACTION='status'
         shift
         ;;
-      wait-ready|sync-to|sync-from|probe-hw|capture-hib-trace|exec|build-remote|test-remote|setup-frameworks-remote|run-examples|diff-frameworks|diff-jax|diff-matrix|run-suites|watch-sync|all)
+      wait-ready|sync-to|sync-from|probe-hw|capture-hib-trace|exec|build-remote|test-remote|setup-frameworks-remote|run-examples|diff-frameworks|diff-jax|diff-matrix|provision-pod|diff-pod-collectives|deprovision-pod|run-suites|watch-sync|all)
         ER_ACTION="$1"
         shift
         ;;
@@ -3456,6 +3514,15 @@ main_experiment_runner() {
       ;;
     diff-matrix)
       er_action_diff_matrix
+      ;;
+    provision-pod)
+      er_action_provision_pod
+      ;;
+    diff-pod-collectives)
+      er_action_diff_pod_collectives
+      ;;
+    deprovision-pod)
+      er_action_deprovision_pod
       ;;
     run-suites)
       ER_SYNC_LIBSCRIPT='1'

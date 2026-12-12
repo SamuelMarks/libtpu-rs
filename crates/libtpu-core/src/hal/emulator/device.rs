@@ -961,7 +961,17 @@ impl SyscallProvider for VirtualVfioGasketDevice {
         match bar_index {
             0 => {
                 let mut st = self.state.lock();
+                let rmap = ChipRegisterMap::for_generation(st.generation);
                 st.bar0_csrs.insert(offset.0, value);
+                if offset.0 == rmap.clock_island_control_csr {
+                    let prev = st
+                        .bar0_csrs
+                        .get(&rmap.clock_island_status_csr)
+                        .copied()
+                        .unwrap_or(0);
+                    st.bar0_csrs
+                        .insert(rmap.clock_island_status_csr, prev | value);
+                }
                 if offset.0 == BAR0_CSR_HBM_DMA_RING_TAIL {
                     st.process_dma_ring_doorbell(value)?;
                 }

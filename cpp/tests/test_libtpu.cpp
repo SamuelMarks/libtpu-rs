@@ -1047,8 +1047,11 @@ int main() {
       grad_res.value().numa_gemm_workers < 1U || !null_buf.is_deleted() ||
       !frontier_res.is_ok() || sizeof(frontier_res.value()) != 64U ||
       frontier_res.value().unelided_execution_mode > 1U ||
-      !pmu_ok_res.is_ok() || sizeof(pmu_ok_res.value()) != 152U ||
-      pmu_ok_res.value().total_step_cycles < 1000ULL || pmu_err_res.is_ok() ||
+      !pmu_ok_res.is_ok() || sizeof(pmu_ok_res.value()) != 168U ||
+      pmu_ok_res.value().total_step_cycles < 1000ULL ||
+      pmu_ok_res.value().pll_frequency_khz < 700000U ||
+      pmu_ok_res.value().calibrated_wall_duration_ns == 0ULL ||
+      pmu_err_res.is_ok() ||
       pmu_err_res.status().error_code() != libtpu::ErrorCode::NotFound ||
       !bar2_res.is_ok() || sizeof(bar2_res.value()) != 48U ||
       bar2_res.value().max_bar_vmas_per_chip > 2U) {
@@ -1128,6 +1131,43 @@ int main() {
           .is_ok()) {
     return 66;
   }
+
+  const char *cpp_ckpt_path = "/tmp/libtpu_cpp20_p2p_test.safetensors";
+  std::FILE *cpp_fp = std::fopen(cpp_ckpt_path, "wb");
+  if (cpp_fp == nullptr) {
+    return 67;
+  }
+  const float cpp_p2p_src[4] = {1.25F, 2.5F, 3.75F, 5.0F};
+  if (std::fwrite(cpp_p2p_src, sizeof(float), 4U, cpp_fp) != 4U) {
+    std::fclose(cpp_fp);
+    return 67;
+  }
+  std::fclose(cpp_fp);
+  libtpu::Buffer cpp_p2p_err;
+  if (client
+          .load_buffer_p2p(0U, libtpu::DataType::F32,
+                           std::span<const int64_t>(ddims, 1U), cpp_ckpt_path,
+                           0ULL, true, &cpp_p2p_err)
+          .is_ok()) {
+    return 68;
+  }
+  libtpu::Buffer cpp_p2p_ok;
+  if (!client
+           .load_buffer_p2p(0U, libtpu::DataType::F32,
+                            std::span<const int64_t>(ddims, 1U), cpp_ckpt_path,
+                            0ULL, false, &cpp_p2p_ok)
+           .is_ok()) {
+    return 69;
+  }
+  float cpp_p2p_dst[4] = {0.0F, 0.0F, 0.0F, 0.0F};
+  if (!cpp_p2p_ok
+           .to_host(reinterpret_cast<uint8_t *>(cpp_p2p_dst),
+                    sizeof(cpp_p2p_dst))
+           .is_ok() ||
+      cpp_p2p_dst[0] != 1.25F || cpp_p2p_dst[3] != 5.0F) {
+    return 70;
+  }
+  (void)std::remove(cpp_ckpt_path);
 
   return 0;
 }

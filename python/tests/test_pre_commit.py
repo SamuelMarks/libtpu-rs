@@ -1806,3 +1806,19 @@ def test_dynamic_symbol_export_manifest_auditor(
     assert pc.verify_dynamic_symbol_exports(dummy_lib) == []
     monkeypatch.setattr(sys, "platform", "darwin")
     assert pc.verify_dynamic_symbol_exports(dummy_lib) == []
+
+
+def test_cpp_root_stray_source_invariant_gate(tmp_path: Path) -> None:
+    """Verifies `verify_workspace_ast_invariants` rejects C/C++ sources placed directly in `cpp/`.
+
+    Args:
+        tmp_path: Temporary directory fixture provided by pytest.
+    """
+    ws = tmp_path / "ws"
+    (ws / "cpp" / "src").mkdir(parents=True)
+    (ws / "cpp" / "src" / "ok.hpp").write_text("/** @file ok.hpp */\n", encoding="utf-8")
+    assert pc.verify_workspace_ast_invariants(ws) == []
+
+    (ws / "cpp" / "stray_root.hpp").write_text("/** @file stray_root.hpp */\n", encoding="utf-8")
+    errs = pc.verify_workspace_ast_invariants(ws)
+    assert any("stray_root.hpp" in e and "cpp/src/" in e for e in errs)

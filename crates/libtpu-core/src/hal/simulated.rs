@@ -327,18 +327,33 @@ impl SimulatedTpuHal {
             .ok_or(LibTpuError::DeviceNotFound {
                 device_id: device_id.0,
             })?;
-        let expected_cap = dev.allocation_sizes.get(&address).copied();
-        let buf = dev
-            .allocations
-            .get_mut(&address)
-            .ok_or_else(|| LibTpuError::TransferFailed {
-                direction: "H2D",
-                reason: format!("Invalid HBM address {address} on device {device_id}"),
-            })?;
+        let (base_addr, sub_offset) = if dev.allocations.contains_key(&address) {
+            (address, 0_usize)
+        } else {
+            dev.allocations
+                .range(..address)
+                .next_back()
+                .and_then(|(&base, _)| {
+                    let cap = dev.allocation_sizes.get(&base).copied().unwrap_or(0);
+                    let delta =
+                        usize::try_from(address.0.saturating_sub(base.0)).unwrap_or(usize::MAX);
+                    (delta < cap).then_some((base, delta))
+                })
+                .unwrap_or((address, 0_usize))
+        };
+        let expected_cap = dev.allocation_sizes.get(&base_addr).copied();
+        let buf =
+            dev.allocations
+                .get_mut(&base_addr)
+                .ok_or_else(|| LibTpuError::TransferFailed {
+                    direction: "H2D",
+                    reason: format!("Invalid HBM address {address} on device {device_id}"),
+                })?;
         let logical_cap = expected_cap.unwrap_or(buf.len());
-        if buf.len() < logical_cap && data.len() <= logical_cap {
+        let end_offset = sub_offset.saturating_add(data.len());
+        if buf.len() < logical_cap && end_offset <= logical_cap {
             super::emulator::core_engine::remove_slab_token(buf);
-            if data.len() == logical_cap {
+            if sub_offset == 0 && data.len() == logical_cap {
                 *buf = data.to_vec();
                 super::emulator::core_engine::refresh_slab_token(buf);
                 let next_tail = self
@@ -352,12 +367,13 @@ impl SimulatedTpuHal {
             }
             buf.resize(logical_cap, 0_u8);
         }
-        let Some(target) = buf.get_mut(..data.len()) else {
+        let Some(target) = buf.get_mut(sub_offset..end_offset) else {
             return Err(LibTpuError::TransferFailed {
                 direction: "H2D",
                 reason: format!(
-                    "Host payload ({} bytes) exceeds HBM buffer ({} bytes)",
+                    "Host payload ({} bytes at +{}) exceeds HBM buffer ({} bytes)",
                     data.len(),
+                    sub_offset,
                     buf.len()
                 ),
             });
@@ -395,16 +411,31 @@ impl SimulatedTpuHal {
         let dev = guard.get(&device_id).ok_or(LibTpuError::DeviceNotFound {
             device_id: device_id.0,
         })?;
-        let expected_cap = dev.allocation_sizes.get(&address).copied();
+        let (base_addr, sub_offset) = if dev.allocations.contains_key(&address) {
+            (address, 0_usize)
+        } else {
+            dev.allocations
+                .range(..address)
+                .next_back()
+                .and_then(|(&base, _)| {
+                    let cap = dev.allocation_sizes.get(&base).copied().unwrap_or(0);
+                    let delta =
+                        usize::try_from(address.0.saturating_sub(base.0)).unwrap_or(usize::MAX);
+                    (delta < cap).then_some((base, delta))
+                })
+                .unwrap_or((address, 0_usize))
+        };
+        let expected_cap = dev.allocation_sizes.get(&base_addr).copied();
         let buf = dev
             .allocations
-            .get(&address)
+            .get(&base_addr)
             .ok_or_else(|| LibTpuError::TransferFailed {
                 direction: "D2H",
                 reason: format!("Invalid HBM address {address} on device {device_id}"),
             })?;
         let logical_cap = expected_cap.unwrap_or(buf.len());
-        if buf.is_empty() && out.len() <= logical_cap {
+        let end_offset = sub_offset.saturating_add(out.len());
+        if buf.is_empty() && end_offset <= logical_cap {
             out.fill(0_u8);
             let next_tail = self
                 .mmio
@@ -415,12 +446,13 @@ impl SimulatedTpuHal {
             drop(guard);
             return Ok(());
         }
-        let Some(src) = buf.get(..out.len()) else {
+        let Some(src) = buf.get(sub_offset..end_offset) else {
             return Err(LibTpuError::TransferFailed {
                 direction: "D2H",
                 reason: format!(
-                    "Requested read ({} bytes) exceeds HBM buffer ({} bytes)",
+                    "Requested read ({} bytes at +{}) exceeds HBM buffer ({} bytes)",
                     out.len(),
+                    sub_offset,
                     buf.len()
                 ),
             });
@@ -811,6 +843,7 @@ mod tests {
 
     /// Verifies `SimulatedTpuHal::execute_program` non-zero-copy (`has_zero_copy_op == false`) execution path.
     #[test]
+    #[allow(clippy::too_many_lines)]
     fn test_simulated_hal_non_borrowed_execution_branch() -> LibTpuResult<()> {
         let hal = SimulatedTpuHal::new(&TpuInitConfig::default());
         let mut prog = CompiledProgram::compile(
@@ -880,6 +913,15 @@ mod tests {
         hal.write_device_memory(DeviceId(0), lazy_b, &[7_u8; 16])?;
         hal.deallocate_device_memory(DeviceId(0), lazy_b)?;
 
+        let lazy_sub =
+            hal.allocate_device_memory(DeviceId(0), MemoryKind::DeviceHbm, ByteSize(lazy_len))?;
+        let lazy_sub_interior = DeviceAddress(lazy_sub.0 + 64);
+        hal.write_device_memory(DeviceId(0), lazy_sub_interior, &[5_u8; 16])?;
+        let mut lazy_sub_rd = [0_u8; 16];
+        hal.read_device_memory(DeviceId(0), lazy_sub_interior, &mut lazy_sub_rd)?;
+        assert_eq!(lazy_sub_rd, [5_u8; 16]);
+        hal.deallocate_device_memory(DeviceId(0), lazy_sub)?;
+
         // Untouched lazy input (`592 T -> 594`), untouched lazy output (`653 T -> 654`), and invalid input (`625..627`)
         let lazy_in =
             hal.allocate_device_memory(DeviceId(0), MemoryKind::DeviceHbm, ByteSize(lazy_len))?;
@@ -903,6 +945,36 @@ mod tests {
             4,
         )?;
         assert_eq!(inline_none.and_then(|v| v.first().cloned()), Some(None));
+        // Exercise interior sub-offset read/write & out-of-range invalid address fallback
+        let interior = DeviceAddress(lazy_in.0 + 128);
+        hal.write_device_memory(DeviceId(0), interior, &[9_u8; 16])?;
+        let mut interior_rd = [0_u8; 16];
+        hal.read_device_memory(DeviceId(0), interior, &mut interior_rd)?;
+        assert_eq!(interior_rd, [9_u8; 16]);
+        assert!(
+            hal.read_device_memory(DeviceId(0), DeviceAddress(0x10), &mut interior_rd)
+                .is_err()
+        );
+        assert!(
+            hal.write_device_memory(DeviceId(0), DeviceAddress(0x10), &[1_u8; 4])
+                .is_err()
+        );
+        assert!(
+            hal.read_device_memory(
+                DeviceId(0),
+                DeviceAddress(lazy_out.0 + (lazy_len as u64) + 64),
+                &mut interior_rd
+            )
+            .is_err()
+        );
+        assert!(
+            hal.write_device_memory(
+                DeviceId(0),
+                DeviceAddress(lazy_out.0 + (lazy_len as u64) + 64),
+                &[1_u8; 4]
+            )
+            .is_err()
+        );
         hal.deallocate_device_memory(DeviceId(0), lazy_in)?;
         hal.deallocate_device_memory(DeviceId(0), lazy_out)?;
         Ok(())

@@ -2184,13 +2184,22 @@ impl MultiHostTopologyHandshake {
         let coords = match (is_2d, total_chips) {
             (_, 1) => ChipCoordinates::new(1, 1, 1),
             (_, 4) => ChipCoordinates::new(2, 2, 1),
+            (true, 8) => ChipCoordinates::new(2, 4, 1),
+            (false, 8) => ChipCoordinates::new(2, 2, 2),
             (true, 16) => ChipCoordinates::new(4, 4, 1),
             (false, 16) => ChipCoordinates::new(2, 2, 4),
+            (true, 32) => ChipCoordinates::new(4, 8, 1),
+            (false, 32) => ChipCoordinates::new(2, 4, 4),
             (true, 64) => ChipCoordinates::new(8, 8, 1),
             (false, 64) => ChipCoordinates::new(4, 4, 4),
+            (true, 128) => ChipCoordinates::new(8, 16, 1),
+            (false, 128) => ChipCoordinates::new(4, 4, 8),
             (true, 256) => ChipCoordinates::new(16, 16, 1),
             (false, 256) => ChipCoordinates::new(4, 8, 8),
+            (false, 512) => ChipCoordinates::new(8, 8, 8),
             (false, 1024) => ChipCoordinates::new(8, 8, 16),
+            (false, 2048) => ChipCoordinates::new(8, 16, 16),
+            (false, 4096) => ChipCoordinates::new(16, 16, 16),
             (false, 8960) => ChipCoordinates::new(16, 20, 28),
             _ => {
                 let x_u32 = u32::try_from(total_chips).unwrap_or(1);
@@ -2198,5 +2207,100 @@ impl MultiHostTopologyHandshake {
             }
         };
         Ok(coords)
+    }
+
+    /// Computes canonical [`crate::types::MultiSlicePodCoordinate`] (`SliceId`, `HostId`, 3D `ChipCoordinates`)
+    /// assignments across multi-host pod slices (`v4-16`..`v4-4096`, `v5p-16`..`v5p-8960`, `v6e-16`..`v6e-256`).
+    ///
+    /// # Arguments
+    ///
+    /// * `slice_id` - Logical `MegaScale` pod [`crate::types::SliceId`].
+    /// * `generation` - Target [`crate::types::TpuGeneration`].
+    /// * `num_hosts` - Validated [`crate::types::PodHostCount`] (`>= 1`).
+    /// * `chips_per_host` - Physical TPU chips per worker host (`>= 1`, typically `4`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LibTpuError::InvalidArgument`] if `chips_per_host == 0`.
+    pub fn discover_multi_slice_pod_coordinates(
+        slice_id: crate::types::SliceId,
+        generation: crate::types::TpuGeneration,
+        num_hosts: crate::types::PodHostCount,
+        chips_per_host: usize,
+    ) -> LibTpuResult<(
+        crate::types::ChipCoordinates,
+        Vec<crate::types::MultiSlicePodCoordinate>,
+    )> {
+        if chips_per_host == 0 {
+            return Err(LibTpuError::InvalidArgument {
+                parameter: "chips_per_host",
+                reason: String::from("chips_per_host must be >= 1"),
+            });
+        }
+        let hosts_usize = num_hosts.as_u32() as usize;
+        let total_chips = hosts_usize.saturating_mul(chips_per_host);
+        let bounds = Self::infer_pod_torus_bounds_for_slice(generation, total_chips)?;
+        let lx = bounds.x.max(1);
+        let ly = bounds.y.max(1);
+        let mut pod_coords = Vec::with_capacity(total_chips);
+        for host_idx in 0..hosts_usize {
+            let host_id = crate::types::HostId(u32::try_from(host_idx).unwrap_or(0));
+            for local_idx in 0..chips_per_host {
+                let global_linear =
+                    u32::try_from(host_idx.saturating_mul(chips_per_host) + local_idx).unwrap_or(0);
+                let x = global_linear % lx;
+                let yz = global_linear / lx;
+                let y = yz % ly;
+                let z = yz / ly;
+                pod_coords.push(crate::types::MultiSlicePodCoordinate::new(
+                    slice_id,
+                    host_id,
+                    crate::types::ChipCoordinates::new(x, y, z),
+                ));
+            }
+        }
+        Ok((bounds, pod_coords))
+    }
+}
+
+#[cfg(test)]
+#[cfg_attr(coverage_nightly, coverage(off))]
+mod tests {
+    use super::*;
+    use crate::types::{ChipCoordinates, PodHostCount, SliceId, TpuGeneration};
+
+    /// Exercises all 2D (`V5e`/`V6e`) and 3D (`V4`/`V5p`) pod torus dimension inference tiers
+    /// (`8`, `32`, `128`, `512`, `2048`, `4096`) and `chips_per_host == 0` validation.
+    #[test]
+    fn test_infer_pod_torus_bounds_all_tiers_and_zero_chips_guard() -> LibTpuResult<()> {
+        for (tpu_gen, total_chips, expected) in [
+            (TpuGeneration::V6e, 8, ChipCoordinates::new(2, 4, 1)),
+            (TpuGeneration::V5p, 8, ChipCoordinates::new(2, 2, 2)),
+            (TpuGeneration::V6e, 32, ChipCoordinates::new(4, 8, 1)),
+            (TpuGeneration::V5p, 32, ChipCoordinates::new(2, 4, 4)),
+            (TpuGeneration::V6e, 128, ChipCoordinates::new(8, 16, 1)),
+            (TpuGeneration::V5p, 128, ChipCoordinates::new(4, 4, 8)),
+            (TpuGeneration::V5p, 512, ChipCoordinates::new(8, 8, 8)),
+            (TpuGeneration::V5p, 2048, ChipCoordinates::new(8, 16, 16)),
+            (TpuGeneration::V5p, 4096, ChipCoordinates::new(16, 16, 16)),
+        ] {
+            let got =
+                MultiHostTopologyHandshake::infer_pod_torus_bounds_for_slice(tpu_gen, total_chips)?;
+            assert_eq!(got, expected);
+        }
+        let err = MultiHostTopologyHandshake::discover_multi_slice_pod_coordinates(
+            SliceId(0),
+            TpuGeneration::V5p,
+            PodHostCount::new(1)?,
+            0,
+        );
+        assert!(matches!(
+            err,
+            Err(LibTpuError::InvalidArgument {
+                parameter: "chips_per_host",
+                ..
+            })
+        ));
+        Ok(())
     }
 }

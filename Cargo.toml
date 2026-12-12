@@ -130,9 +130,21 @@ incremental = false
 codegen-units = 16
 
 [profile.release]
-lto = "thin"
+lto = "fat"
 codegen-units = 1
 strip = "symbols"
+
+[profile.release.package.libtpu-c-api]
+opt-level = "z"
+
+[profile.release.package.prost]
+opt-level = "z"
+
+[profile.release.package.petgraph]
+opt-level = "z"
+
+[profile.release.package.serde_json]
+opt-level = "z"
 
 [profile.release.package.libtpu-proto-s0]
 opt-level = "z"

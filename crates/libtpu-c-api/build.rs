@@ -131,6 +131,7 @@ fn main() -> io::Result<()> {
     let (map_path, sym_path, def_path) = write_export_manifests(&out_dir, &symbols)?;
     let target_os = std::env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
     let target_env = std::env::var("CARGO_CFG_TARGET_ENV").unwrap_or_default();
+    let profile = std::env::var("PROFILE").unwrap_or_default();
     let under_llvm_cov = std::env::var_os("CARGO_LLVM_COV").is_some();
 
     if target_os == "linux" || target_os == "android" {
@@ -141,6 +142,9 @@ fn main() -> io::Result<()> {
                 map_path.display()
             );
             println!("cargo:rustc-cdylib-link-arg=-Wl,--gc-sections");
+            if profile == "release" {
+                println!("cargo:rustc-cdylib-link-arg=-Wl,--strip-all");
+            }
         }
     } else if target_os == "macos" {
         println!("cargo:rustc-cdylib-link-arg=-Wl,-install_name,@rpath/libtpu.dylib");

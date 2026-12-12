@@ -1310,3 +1310,26 @@ def test_graduation_telemetry_and_buffer_donation_options() -> None:
         2, 1, 1, 0x0F, 4, 4, 3, 1024, 2, 5, 1, 300, 100
     )
     assert synth_frontier.unelided_flops_share_pct() == 75.0
+
+
+def test_buffer_from_file_p2p_ingest_and_error_branches(tmp_path: Path) -> None:
+    """Verifies `TpuClient.buffer_from_file_p2p` slice loading and strict P2P error branches.
+
+    Args:
+        tmp_path: Temporary pytest directory for checkpoint fixture files.
+    """
+    ckpt = tmp_path / "weights.safetensors"
+    header_pad = b"HEADER16________"
+    tensor_bytes = struct.pack("<4f", 3.5, -1.25, 7.0, 9.5)
+    ckpt.write_bytes(header_pad + tensor_bytes)
+    with libtpu.TpuClient() as client:
+        with pytest.raises(libtpu.TpuError):
+            client.buffer_from_file_p2p(0, libtpu.DataType.F32, [4], ckpt, -1)
+        with pytest.raises(libtpu.TpuError):
+            client.buffer_from_file_p2p(
+                0, libtpu.DataType.F32, [4], ckpt, len(header_pad), strict_p2p=True
+            )
+        with client.buffer_from_file_p2p(
+            0, libtpu.DataType.F32, [4], ckpt, len(header_pad), strict_p2p=False
+        ) as loaded:
+            assert loaded.to_float_list() == [3.5, -1.25, 7.0, 9.5]

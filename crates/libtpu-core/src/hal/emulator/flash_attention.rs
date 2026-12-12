@@ -403,6 +403,64 @@ fn get_or_pack_sliced_diag_rhs_panel(
     Some(arc_panel)
 }
 
+/// Builds or retrieves from [`global_packed_panel_cache`] the `[diag_count, inner_k]` pre-decoded
+/// LHS diagonal-row panel (`FP8` / `BF16` / `F32` -> `f32`) when `lhs_bytes` carries an immutable HBM slab token.
+///
+/// # Arguments
+///
+/// * `attr` - [`SlicedDiagonalDotAttr`] problem descriptor.
+/// * `lhs_et` - Left-hand [`ElementType`].
+/// * `lhs_bytes` - Raw left-hand tensor bytes (`[rows_m, inner_k]`).
+/// * `lhs_bf16_rnd` - Whether `F32 -> BF16` RNE input rounding is active.
+/// * `max_diag` - `attr.rows_m.min(attr.cols_n)`.
+#[must_use]
+fn get_or_pack_sliced_diag_lhs_panel(
+    attr: &SlicedDiagonalDotAttr,
+    lhs_et: ElementType,
+    lhs_bytes: &[u8],
+    lhs_bf16_rnd: bool,
+    max_diag: usize,
+) -> Option<Arc<Vec<f32>>> {
+    let tok = super::core_engine::lookup_immutable_hbm_slab_token(lhs_bytes)?;
+    let key = PackedPanelCacheKey {
+        immutable_token: tok,
+        k: attr.inner_k,
+        n: attr.rows_m,
+        jc_offset: attr.diag_start,
+        nc_len: attr.diag_count,
+        rhs_row_stride: attr.cols_n,
+        rhs_col_stride: attr.diag_stride,
+        in_elem_type_raw: lhs_et as i32,
+        round_f32_to_bf16: lhs_bf16_rnd,
+        isa_raw: 0xFD | u8::from(attr.lhs_quantize_fp8_e4m3),
+    };
+    let cached_hit = global_packed_panel_cache().lock().get(&key);
+    if let Some(hit) = cached_hit {
+        return Some(hit);
+    }
+    let total = attr.diag_count.saturating_mul(attr.inner_k);
+    let mut packed = vec![0.0_f32; total];
+    for (diag_ord, dst_row) in packed.chunks_exact_mut(attr.inner_k).enumerate() {
+        let d_idx = attr.diag_start + diag_ord * attr.diag_stride;
+        if d_idx < max_diag {
+            unpack_lhs_diag_row_into(
+                lhs_et,
+                lhs_bytes,
+                d_idx,
+                attr.inner_k,
+                attr.lhs_quantize_fp8_e4m3,
+                lhs_bf16_rnd,
+                dst_row,
+            );
+        }
+    }
+    let arc_panel = Arc::new(packed);
+    global_packed_panel_cache()
+        .lock()
+        .insert(key, Arc::clone(&arc_panel));
+    Some(arc_panel)
+}
+
 /// Computes the systolic `tile_k`-chunked dot product of two contiguous `f32` vectors `a_row` and `b_col`.
 ///
 /// # Arguments
@@ -491,6 +549,8 @@ pub fn eval_sliced_diagonal_dot_to_f32(
         && precision_mode == PrecisionMode::DefaultBf16
         && attr.inner_k > 1;
 
+    let cached_lhs_rows =
+        get_or_pack_sliced_diag_lhs_panel(attr, lhs_et, lhs_bytes, lhs_bf16_rnd, max_diag);
     let cached_rhs_cols =
         get_or_pack_sliced_diag_rhs_panel(attr, rhs_et, rhs_bytes, rhs_bf16_rnd, max_diag);
 
@@ -518,6 +578,22 @@ pub fn eval_sliced_diagonal_dot_to_f32(
         };
 
         if let Some(ref rhs_panel) = cached_rhs_cols {
+            if let Some(ref lhs_panel) = cached_lhs_rows {
+                for (local_i, dst_slot) in out_sub.iter_mut().enumerate() {
+                    let diag_ord = start_idx + local_i;
+                    let d_idx = attr.diag_start + diag_ord * attr.diag_stride;
+                    if d_idx < max_diag {
+                        let a_row = lhs_panel
+                            .get(diag_ord * attr.inner_k..(diag_ord + 1) * attr.inner_k)
+                            .unwrap_or(&[]);
+                        let b_col = rhs_panel
+                            .get(diag_ord * attr.inner_k..(diag_ord + 1) * attr.inner_k)
+                            .unwrap_or(&[]);
+                        *dst_slot = dot_contiguous_f32_tiled(a_row, b_col, tile_k);
+                    }
+                }
+                return;
+            }
             let mut a_row_scratch = vec![0.0_f32; attr.inner_k];
             for (local_i, dst_slot) in out_sub.iter_mut().enumerate() {
                 let diag_ord = start_idx + local_i;
@@ -1242,115 +1318,170 @@ pub fn eval_flash_attention_fused_bytes_with_slice_and_precision(
             let kv_len = attr.kv_seq_len;
             let h_kv = attr.num_kv_heads.max(1);
             let ratio = attr.gqa_ratio.as_usize().max(1);
-            let mut out_f32 = Vec::with_capacity((b1 - b0) * (h1 - h0) * q_rows_win * d_cols_win);
-            let mut scores = [0.0_f32; FLASH_ATTN_BLOCK_Q * FLASH_ATTN_BLOCK_KV];
-            let mut row_max = [f32::NEG_INFINITY; FLASH_ATTN_BLOCK_Q];
-            let mut row_sum = [0.0_f32; FLASH_ATTN_BLOCK_Q];
-            let bq_alloc = q_rows_win.clamp(1, FLASH_ATTN_BLOCK_Q);
-            let acc_len = usize::from(!attr.quantize_probs_bf16) * bq_alloc * d_cols_win;
-            let mut acc_tile = vec![0.0_f32; acc_len];
-            let mut full_row_tile = vec![0.0_f32; bq_alloc * d_cols_win];
+            let b_win = b1 - b0;
+            let h_win = h1 - h0;
+            let q_blocks_win = q_rows_win.div_ceil(FLASH_ATTN_BLOCK_Q);
+            let total_win_tiles = b_win.saturating_mul(h_win).saturating_mul(q_blocks_win);
+            let total_out_elems = b_win * h_win * q_rows_win * d_cols_win;
+            let mut out_f32 = vec![0.0_f32; total_out_elems];
+            let eff_kv_len = if attr.mask_kind == AttentionMaskKind::CausalLowerTriangular {
+                kv_len.min(q1.max(1))
+            } else {
+                kv_len
+            };
+            let eff_kv_elems = eff_kv_len * d_dim;
+            let kv_head_elems = kv_len * d_dim;
 
-            for b_idx in b0..b1 {
+            // Pre-unpack only the touched `(b_idx, kv_head)` K/V slices once per GQA KV group
+            // rather than `GqaHeadRatio` times per query head.
+            let mut kv_cache: Vec<(bool, Vec<f32>, Vec<f32>)> =
+                vec![(false, Vec::new(), Vec::new()); b_win * h_kv];
+            for b_rel in 0..b_win {
+                let b_idx = b0 + b_rel;
                 for q_head in h0..h1 {
                     let kv_head = (q_head / ratio).min(h_kv - 1);
-                    let q_head_byte_off = (((b_idx * attr.num_q_heads + q_head) * attr.q_seq_len)
-                        + q0)
-                        * d_dim
-                        * query_elem_width;
-                    let q_win_byte_len = q_rows_win * d_dim * query_elem_width;
-                    let kv_head_elems = kv_len * d_dim;
-                    let eff_kv_len = if attr.mask_kind == AttentionMaskKind::CausalLowerTriangular {
-                        kv_len.min(q1.max(1))
-                    } else {
-                        kv_len
-                    };
-                    let eff_kv_elems = eff_kv_len * d_dim;
-                    let k_byte_off = (b_idx * h_kv + kv_head) * kv_head_elems * key_elem_width;
-                    let v_byte_off = (b_idx * h_kv + kv_head) * kv_head_elems * value_elem_width;
-                    let q_sub_f32 = unpack_attention_operand_to_f32(
-                        q_et,
-                        q_bytes
-                            .get(q_head_byte_off..q_head_byte_off + q_win_byte_len)
-                            .unwrap_or(&[]),
-                        mxu_default_bf16,
-                    );
-                    let k_sub_f32 = unpack_attention_operand_to_f32(
-                        k_et,
-                        k_bytes
-                            .get(k_byte_off..k_byte_off + eff_kv_elems * key_elem_width)
-                            .unwrap_or(&[]),
-                        mxu_default_bf16,
-                    );
-                    let v_sub_f32 = unpack_attention_operand_to_f32(
-                        v_et,
-                        v_bytes
-                            .get(v_byte_off..v_byte_off + eff_kv_elems * value_elem_width)
-                            .unwrap_or(&[]),
-                        mxu_default_bf16,
-                    );
-                    let mut local_attr = *attr;
-                    local_attr.batch_size = 1;
-                    local_attr.num_q_heads = 1;
-                    local_attr.num_kv_heads = 1;
-                    local_attr.kv_seq_len = eff_kv_len;
-
-                    let mut rel_q = 0_usize;
-                    while rel_q < q_rows_win {
-                        let bq = (q_rows_win - rel_q).min(FLASH_ATTN_BLOCK_Q);
-                        let tile_elems = bq * d_cols_win;
-                        if q0 == 0 {
-                            local_attr.q_seq_len = q_rows_win;
-                            eval_single_flash_attention_query_tile(
-                                &local_attr,
-                                &q_sub_f32,
-                                &k_sub_f32,
-                                &v_sub_f32,
-                                None,
-                                0,
-                                0,
-                                rel_q,
-                                bq,
-                                (d0, d1),
-                                &mut scores,
-                                &mut row_max,
-                                &mut row_sum,
-                                &mut acc_tile,
-                                full_row_tile.get_mut(..tile_elems).unwrap_or(&mut []),
+                    let slot_idx = b_rel * h_kv + kv_head;
+                    for slot in kv_cache.iter_mut().skip(slot_idx).take(1) {
+                        if !slot.0 {
+                            let k_byte_off =
+                                (b_idx * h_kv + kv_head) * kv_head_elems * key_elem_width;
+                            let v_byte_off =
+                                (b_idx * h_kv + kv_head) * kv_head_elems * value_elem_width;
+                            let k_sub = unpack_attention_operand_to_f32(
+                                k_et,
+                                k_bytes
+                                    .get(k_byte_off..k_byte_off + eff_kv_elems * key_elem_width)
+                                    .unwrap_or(&[]),
+                                mxu_default_bf16,
                             );
-                        } else {
-                            let mut padded_q = vec![0.0_f32; (q0 + q_rows_win) * d_dim];
-                            padded_q
-                                .get_mut(q0 * d_dim..(q0 + q_rows_win) * d_dim)
-                                .into_iter()
-                                .for_each(|dst| dst.copy_from_slice(&q_sub_f32));
-                            local_attr.q_seq_len = q0 + q_rows_win;
-                            eval_single_flash_attention_query_tile(
-                                &local_attr,
-                                &padded_q,
-                                &k_sub_f32,
-                                &v_sub_f32,
-                                None,
-                                0,
-                                0,
-                                q0 + rel_q,
-                                bq,
-                                (d0, d1),
-                                &mut scores,
-                                &mut row_max,
-                                &mut row_sum,
-                                &mut acc_tile,
-                                full_row_tile.get_mut(..tile_elems).unwrap_or(&mut []),
+                            let v_sub = unpack_attention_operand_to_f32(
+                                v_et,
+                                v_bytes
+                                    .get(v_byte_off..v_byte_off + eff_kv_elems * value_elem_width)
+                                    .unwrap_or(&[]),
+                                mxu_default_bf16,
                             );
+                            *slot = (true, k_sub, v_sub);
                         }
-                        full_row_tile
-                            .get(..tile_elems)
-                            .into_iter()
-                            .for_each(|tile_sl| out_f32.extend_from_slice(tile_sl));
-                        rel_q += bq;
                     }
                 }
             }
+
+            let out_base_addr = out_f32.as_mut_ptr() as usize;
+            let flops_est = total_out_elems.saturating_mul(eff_kv_len).saturating_mul(4);
+            let min_win_tiles = if flops_est >= 32_768 && total_win_tiles >= 2 {
+                1_usize
+            } else {
+                total_win_tiles.saturating_add(1)
+            };
+
+            global_gemm_worker_pool().execute_parallel_items(
+                total_win_tiles,
+                min_win_tiles,
+                |tile_start, tile_cnt| {
+                    let mut scores = [0.0_f32; FLASH_ATTN_BLOCK_Q * FLASH_ATTN_BLOCK_KV];
+                    let mut row_max = [f32::NEG_INFINITY; FLASH_ATTN_BLOCK_Q];
+                    let mut row_sum = [0.0_f32; FLASH_ATTN_BLOCK_Q];
+                    let bq_alloc = q_rows_win.clamp(1, FLASH_ATTN_BLOCK_Q);
+                    let acc_len = usize::from(!attr.quantize_probs_bf16) * bq_alloc * d_cols_win;
+                    let mut acc_tile = vec![0.0_f32; acc_len];
+
+                    for tile_id in tile_start..tile_start + tile_cnt {
+                        let qb_idx = tile_id % q_blocks_win;
+                        let batch_head_idx = tile_id / q_blocks_win;
+                        let h_rel = batch_head_idx % h_win;
+                        let rel_batch_idx = batch_head_idx / h_win;
+                        let b_idx = b0 + rel_batch_idx;
+                        let q_head = h0 + h_rel;
+                        let kv_head = (q_head / ratio).min(h_kv - 1);
+                        let rel_q = qb_idx * FLASH_ATTN_BLOCK_Q;
+                        let bq = (q_rows_win - rel_q).min(FLASH_ATTN_BLOCK_Q);
+                        let tile_elems = bq * d_cols_win;
+                        let dst_off =
+                            ((rel_batch_idx * h_win + h_rel) * q_rows_win + rel_q) * d_cols_win;
+
+                        // SAFETY: Each `tile_id` maps bijectively to `(rel_batch_idx, h_rel, qb_idx)` and writes
+                        // exclusively to `[dst_off .. dst_off + tile_elems)` inside `out_f32`.
+                        let out_tile = unsafe {
+                            let ptr = (out_base_addr as *mut f32).add(dst_off);
+                            std::slice::from_raw_parts_mut(
+                                ptr,
+                                tile_elems.min(total_out_elems.saturating_sub(dst_off)),
+                            )
+                        };
+
+                        let q_tile_byte_off =
+                            (((b_idx * attr.num_q_heads + q_head) * attr.q_seq_len) + q0 + rel_q)
+                                * d_dim
+                                * query_elem_width;
+                        let q_tile_byte_len = bq * d_dim * query_elem_width;
+                        let q_tile_f32 = unpack_attention_operand_to_f32(
+                            q_et,
+                            q_bytes
+                                .get(q_tile_byte_off..q_tile_byte_off + q_tile_byte_len)
+                                .unwrap_or(&[]),
+                            mxu_default_bf16,
+                        );
+                        let empty_kv: &[f32] = &[];
+                        let (k_sub_f32, v_sub_f32) = kv_cache
+                            .get(rel_batch_idx * h_kv + kv_head)
+                            .map_or((empty_kv, empty_kv), |(_, k_vec, v_vec)| {
+                                (k_vec.as_slice(), v_vec.as_slice())
+                            });
+                        let mut local_attr = *attr;
+                        local_attr.batch_size = 1;
+                        local_attr.num_q_heads = 1;
+                        local_attr.num_kv_heads = 1;
+                        local_attr.kv_seq_len = eff_kv_len;
+
+                        if q0 + rel_q == 0 {
+                            local_attr.q_seq_len = bq;
+                            eval_single_flash_attention_query_tile(
+                                &local_attr,
+                                &q_tile_f32,
+                                k_sub_f32,
+                                v_sub_f32,
+                                None,
+                                0,
+                                0,
+                                0,
+                                bq,
+                                (d0, d1),
+                                &mut scores,
+                                &mut row_max,
+                                &mut row_sum,
+                                &mut acc_tile,
+                                out_tile,
+                            );
+                        } else {
+                            let global_q_start = q0 + rel_q;
+                            let mut padded_q = vec![0.0_f32; (global_q_start + bq) * d_dim];
+                            padded_q
+                                .get_mut(global_q_start * d_dim..(global_q_start + bq) * d_dim)
+                                .into_iter()
+                                .for_each(|dst| dst.copy_from_slice(&q_tile_f32));
+                            local_attr.q_seq_len = global_q_start + bq;
+                            eval_single_flash_attention_query_tile(
+                                &local_attr,
+                                &padded_q,
+                                k_sub_f32,
+                                v_sub_f32,
+                                None,
+                                0,
+                                0,
+                                global_q_start,
+                                bq,
+                                (d0, d1),
+                                &mut scores,
+                                &mut row_max,
+                                &mut row_sum,
+                                &mut acc_tile,
+                                out_tile,
+                            );
+                        }
+                    }
+                },
+            );
             return pack_f32_to_bytes(out_et, &out_f32);
         }
     }
@@ -2596,5 +2727,91 @@ mod tests {
             PrecisionMode::DefaultBf16,
         );
         assert_eq!(multi_out.len(), 6 * 2 * 4);
+
+        // Exercise `get_or_pack_sliced_diag_lhs_panel` & `get_or_pack_sliced_diag_rhs_panel`
+        // both with both LHS+RHS immutable HBM slab tokens (cold + warm hit) and with RHS-only token
+        let mut hbm_store = super::super::core_engine::SparseHbmStore::new();
+        hbm_store.reserve_huge_slab(0x3000_0000, 65_536);
+        hbm_store.reserve_huge_slab(0x4000_0000, 65_536);
+        hbm_store.write_bytes(0x3000_0000, &[0x3C_u8; 256]);
+        hbm_store.write_bytes(0x4000_0000, &[0x3C_u8; 256]);
+        let slab_l = hbm_store
+            .contiguous_slice(0x3000_0000, 65_536)
+            .unwrap_or(&[]);
+        let slab_r = hbm_store
+            .contiguous_slice(0x4000_0000, 65_536)
+            .unwrap_or(&[]);
+        let uncached_l = vec![0x3C_u8; 256];
+        let diag_attr = SlicedDiagonalDotAttr {
+            rows_m: 4,
+            inner_k: 4,
+            cols_n: 4,
+            diag_start: 2,
+            diag_count: 4,
+            diag_stride: 1,
+            lhs_quantize_fp8_e4m3: true,
+            rhs_quantize_fp8_e4m3: true,
+            tree_order: AccumulationTreeOrder::SystolicTile128,
+        };
+        let cold = eval_sliced_diagonal_dot_to_f32(
+            &diag_attr,
+            ElementType::Bf16,
+            slab_l,
+            ElementType::Bf16,
+            slab_r,
+            PrecisionMode::DefaultBf16,
+        );
+        let warm = eval_sliced_diagonal_dot_to_f32(
+            &diag_attr,
+            ElementType::Bf16,
+            slab_l,
+            ElementType::Bf16,
+            slab_r,
+            PrecisionMode::DefaultBf16,
+        );
+        assert_eq!(cold, warm);
+        let rhs_only = eval_sliced_diagonal_dot_to_f32(
+            &diag_attr,
+            ElementType::Bf16,
+            &uncached_l,
+            ElementType::Bf16,
+            slab_r,
+            PrecisionMode::DefaultBf16,
+        );
+        assert_eq!(cold, rhs_only);
+
+        // Exercise `flops_est >= 32_768` sliced FlashAttention dispatch with `total_win_tiles == 1`
+        // (`total_win_tiles >= 2` false) and `total_win_tiles == 2` (`total_win_tiles >= 2` true + GQA).
+        for (q_heads, ratio_raw) in [(1_usize, 1_u16), (2_usize, 2_u16)] {
+            let hi_flops_attr = FlashAttentionFusionAttr {
+                batch_size: 1,
+                num_q_heads: q_heads,
+                num_kv_heads: 1,
+                gqa_ratio: GqaHeadRatio(ratio_raw),
+                q_seq_len: 1,
+                kv_seq_len: 64,
+                head_dim: 128,
+                scale_bits: 0.125_f32.to_bits(),
+                mask_kind: AttentionMaskKind::Unmasked,
+                quantize_probs_bf16: false,
+            };
+            let q_hi = vec![0x3C_u8; q_heads * 128 * 2];
+            let kv_hi = vec![0x3C_u8; 64 * 128 * 2];
+            let hi_out = eval_flash_attention_fused_bytes_with_slice_and_precision(
+                &hi_flops_attr,
+                ElementType::Bf16,
+                &q_hi,
+                ElementType::Bf16,
+                &kv_hi,
+                ElementType::Bf16,
+                &kv_hi,
+                None,
+                ElementType::F32,
+                &[0, 0, 0, 0],
+                &[1, q_heads, 1, 128],
+                PrecisionMode::HighestF32,
+            );
+            assert_eq!(hi_out.len(), q_heads * 128 * 4);
+        }
     }
 }

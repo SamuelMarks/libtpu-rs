@@ -103,18 +103,16 @@ unsafe fn validate_extension_args_size(
     min_size: usize,
 ) -> *mut PJRT_Error {
     if raw_args.is_null() {
-        return box_pjrt_error(LibTpuError::NullPointer {
-            parameter: "extension_args",
-        });
+        return crate::pjrt_helpers::box_null_pjrt_error("extension_args");
     }
     // SAFETY: `raw_args` is non-null and starts with `usize struct_size`.
     let actual_size = unsafe { *raw_args.cast::<usize>() };
     if actual_size < min_size {
-        return box_pjrt_error(LibTpuError::InvalidStructSize {
-            struct_name: "PJRT_Extension_Base",
-            expected_min: min_size,
-            actual: actual_size,
-        });
+        return crate::pjrt_helpers::box_invalid_struct_size_pjrt_error(
+            "PJRT_Extension_Base",
+            min_size,
+            actual_size,
+        );
     }
     EXTENSION_CALL_COUNTER.fetch_add(1, Ordering::Relaxed);
     ptr::null_mut()

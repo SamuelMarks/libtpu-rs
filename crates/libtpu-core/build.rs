@@ -275,7 +275,7 @@ fn generate_interned_csr_catalog(manifest_dir: &Path, out_dir: &Path) -> std::io
 
     let mut compressed = Vec::new();
     {
-        let mut writer = brotli::CompressorWriter::new(&mut compressed, 4096, 9, 20);
+        let mut writer = brotli::CompressorWriter::new(&mut compressed, 4096, 11, 22);
         std::io::Write::write_all(&mut writer, raw_json.as_bytes())?;
     }
     std::fs::write(out_dir.join("csr_register_map.json.br"), compressed)?;
@@ -387,7 +387,7 @@ fn main() -> std::io::Result<()> {
 
     let mut compressed_fds = Vec::new();
     {
-        let mut writer = brotli::CompressorWriter::new(&mut compressed_fds, 4096, 9, 20);
+        let mut writer = brotli::CompressorWriter::new(&mut compressed_fds, 4096, 11, 22);
         std::io::Write::write_all(&mut writer, &combined_wire_bytes)?;
     }
     std::fs::write(

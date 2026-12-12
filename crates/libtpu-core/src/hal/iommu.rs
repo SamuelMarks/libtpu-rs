@@ -25,8 +25,9 @@ use super::{
 };
 use crate::error::{LibTpuError, LibTpuResult};
 use crate::types::{
-    Bar2PinnedApertureOffset, ByteSize, DeviceAddress, DeviceId, FileDescriptor,
-    NumaMemoryPolicyKind, NumaNodeMask, VfioDmaMapFlags,
+    Bar2PinnedApertureOffset, ByteSize, DeviceAddress, DeviceId, DmaBufFd,
+    DmaBufPeerAttachmentFlags, FileDescriptor, IoUringFixedBufferSlot, NumaMemoryPolicyKind,
+    NumaNodeMask, NvmeDirectBlockOffset, PcieP2pDistanceClass, VfioDmaMapFlags,
 };
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -1524,11 +1525,37 @@ pub struct DmaBufPeerRecord {
     pub is_exported: bool,
 }
 
+/// Registered `ibv_reg_dmabuf_mr`-compatible `RDMA` NIC peer memory region over a BAR2 `dma-buf`
+/// (`RdmaDmaBufMemoryRegion`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RdmaDmaBufMemoryRegion {
+    /// Target logical TPU [`DeviceId`].
+    pub device_id: DeviceId,
+    /// Backing exported BAR2 [`DmaBufFd`].
+    pub dmabuf_fd: DmaBufFd,
+    /// Sub-range byte offset within the pinned BAR2 aperture.
+    pub bar2_offset: Bar2PinnedApertureOffset,
+    /// Target device HBM [`DeviceAddress`] IOVA.
+    pub device_iova: DeviceAddress,
+    /// Registered memory region byte length.
+    pub size_bytes: u64,
+    /// Deterministic `ibv_mr` local steering tag (`lkey`).
+    pub lkey: u32,
+    /// Deterministic `ibv_mr` remote RDMA WRITE/READ steering tag (`rkey`).
+    pub rkey: u32,
+    /// Capability flags (`DmaBufPeerAttachmentFlags::RDMA_NIC_MR`).
+    pub attachment_flags: DmaBufPeerAttachmentFlags,
+}
+
 /// Peer-to-peer NIC/GPU `dma-buf` zero-copy FD registry (`DmaBufPeerRegistry`).
 #[derive(Debug, Clone, Default)]
 pub struct DmaBufPeerRegistry {
     /// Active `dma-buf` peer records keyed by `dmabuf_fd`.
     records: BTreeMap<i32, DmaBufPeerRecord>,
+    /// Per-`dmabuf_fd` attachment capability flags (`BAR2_EXPORT`, `NVME_P2P_READ`, `RDMA_NIC_MR`, `IOMMU_COHERENT`).
+    peer_flags: BTreeMap<i32, DmaBufPeerAttachmentFlags>,
+    /// Active `ibv_reg_dmabuf_mr`-compatible `RDMA` NIC peer memory regions keyed by `dmabuf_fd`.
+    rdma_mrs: BTreeMap<i32, RdmaDmaBufMemoryRegion>,
 }
 
 impl DmaBufPeerRegistry {
@@ -1537,6 +1564,8 @@ impl DmaBufPeerRegistry {
     pub const fn new() -> Self {
         Self {
             records: BTreeMap::new(),
+            peer_flags: BTreeMap::new(),
+            rdma_mrs: BTreeMap::new(),
         }
     }
 
@@ -1546,7 +1575,27 @@ impl DmaBufPeerRegistry {
     ///
     /// * `record` - [`DmaBufPeerRecord`] to insert.
     pub fn insert(&mut self, record: DmaBufPeerRecord) {
+        let default_flags = if record.is_exported {
+            DmaBufPeerAttachmentFlags::BAR2_EXPORT | DmaBufPeerAttachmentFlags::IOMMU_COHERENT
+        } else {
+            DmaBufPeerAttachmentFlags::IOMMU_COHERENT
+        };
+        self.insert_with_flags(record, default_flags);
+    }
+
+    /// Records a `dma-buf` peer mapping annotated with explicit [`DmaBufPeerAttachmentFlags`].
+    ///
+    /// # Arguments
+    ///
+    /// * `record` - [`DmaBufPeerRecord`] to insert.
+    /// * `flags` - [`DmaBufPeerAttachmentFlags`] capabilities attached to `record.dmabuf_fd`.
+    pub fn insert_with_flags(
+        &mut self,
+        record: DmaBufPeerRecord,
+        flags: DmaBufPeerAttachmentFlags,
+    ) {
         self.records.insert(record.dmabuf_fd, record);
+        self.peer_flags.insert(record.dmabuf_fd, flags);
     }
 
     /// Looks up a [`DmaBufPeerRecord`] by `dmabuf_fd`.
@@ -1559,6 +1608,95 @@ impl DmaBufPeerRegistry {
         self.records.get(&dmabuf_fd).copied()
     }
 
+    /// Returns the [`DmaBufPeerAttachmentFlags`] registered for `dmabuf_fd`, if present.
+    ///
+    /// # Arguments
+    ///
+    /// * `dmabuf_fd` - Linux `dma-buf` file descriptor.
+    #[must_use]
+    pub fn attachment_flags(&self, dmabuf_fd: i32) -> Option<DmaBufPeerAttachmentFlags> {
+        self.peer_flags.get(&dmabuf_fd).copied()
+    }
+
+    /// Registers an `ibv_reg_dmabuf_mr`-compatible `RDMA` NIC memory region over `dmabuf_fd`
+    /// (`DmaBufPeerAttachmentFlags::RDMA_NIC_MR`) so multi-host parameter broadcasts and checkpoint
+    /// shard receives land directly in BAR2 HBM slices without host DRAM staging.
+    ///
+    /// # Arguments
+    ///
+    /// * `device_id` - Owning logical TPU [`DeviceId`].
+    /// * `dmabuf_fd` - Exported BAR2 [`DmaBufFd`].
+    /// * `bar2_offset` - Sub-range byte offset within the pinned BAR2 aperture.
+    /// * `device_iova` - Target BAR2/HBM [`DeviceAddress`] IOVA.
+    /// * `size_bytes` - Positive memory region byte size.
+    /// * `flags` - [`DmaBufPeerAttachmentFlags`] (must include [`DmaBufPeerAttachmentFlags::RDMA_NIC_MR`]).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LibTpuError::P2pDmaBufTransferError`] if `size_bytes == 0` or `flags` lacks `RDMA_NIC_MR`.
+    pub fn register_rdma_nic_dmabuf_mr(
+        &mut self,
+        device_id: DeviceId,
+        dmabuf_fd: DmaBufFd,
+        bar2_offset: Bar2PinnedApertureOffset,
+        device_iova: DeviceAddress,
+        size_bytes: u64,
+        flags: DmaBufPeerAttachmentFlags,
+    ) -> LibTpuResult<RdmaDmaBufMemoryRegion> {
+        let raw_fd = dmabuf_fd.as_raw_fd();
+        if size_bytes == 0 || !flags.contains(DmaBufPeerAttachmentFlags::RDMA_NIC_MR) {
+            return Err(LibTpuError::p2p_dmabuf_transfer_error(
+                device_id.0,
+                raw_fd,
+                bar2_offset.0,
+                usize::try_from(size_bytes).unwrap_or(usize::MAX),
+                "RdmaNicMrRegistrationInvalid",
+                Some(22),
+                String::from(
+                    "ibv_reg_dmabuf_mr registration requires size_bytes > 0 and DmaBufPeerAttachmentFlags::RDMA_NIC_MR",
+                ),
+            ));
+        }
+        let combined_flags = flags
+            | DmaBufPeerAttachmentFlags::BAR2_EXPORT
+            | DmaBufPeerAttachmentFlags::IOMMU_COHERENT;
+        self.insert_with_flags(
+            DmaBufPeerRecord {
+                dmabuf_fd: raw_fd,
+                device_id,
+                device_iova,
+                size_bytes,
+                is_exported: true,
+            },
+            combined_flags,
+        );
+        let fd_u32 = u32::try_from(raw_fd).unwrap_or(0);
+        let lkey = 0x5244_0000_u32 ^ (device_id.0 << 8) ^ fd_u32;
+        let rkey = lkey ^ 0x00AA_55FF_u32;
+        let mr = RdmaDmaBufMemoryRegion {
+            device_id,
+            dmabuf_fd,
+            bar2_offset,
+            device_iova,
+            size_bytes,
+            lkey,
+            rkey,
+            attachment_flags: combined_flags,
+        };
+        self.rdma_mrs.insert(raw_fd, mr);
+        Ok(mr)
+    }
+
+    /// Looks up a registered [`RdmaDmaBufMemoryRegion`] by `dmabuf_fd`.
+    ///
+    /// # Arguments
+    ///
+    /// * `dmabuf_fd` - Exported BAR2 [`DmaBufFd`].
+    #[must_use]
+    pub fn lookup_rdma_mr(&self, dmabuf_fd: DmaBufFd) -> Option<RdmaDmaBufMemoryRegion> {
+        self.rdma_mrs.get(&dmabuf_fd.as_raw_fd()).copied()
+    }
+
     /// Returns the total number of active peer `dma-buf` bindings.
     #[must_use]
     pub fn len(&self) -> usize {
@@ -1569,6 +1707,559 @@ impl DmaBufPeerRegistry {
     #[must_use]
     pub fn is_empty(&self) -> bool {
         self.records.is_empty()
+    }
+}
+
+/// Canonical `4 MiB` (`4,194,304` B) `io_uring` `O_DIRECT` `IORING_OP_READ_FIXED` P2P stripe width.
+pub const IO_URING_P2P_STRIPE_BYTES: usize = 4 * 1024 * 1024;
+
+/// Parameters describing an `NVMe` Safetensors / Orbax checkpoint file-slice P2P ingest request
+/// (`P2pFileStreamRequest`).
+#[derive(Debug, Clone)]
+pub struct P2pFileStreamRequest<'a> {
+    /// Target logical TPU [`DeviceId`].
+    pub device_id: DeviceId,
+    /// Source Safetensors / Orbax checkpoint filesystem path.
+    pub file_path: &'a std::path::Path,
+    /// Byte offset inside `file_path` (`4 KiB`-aligned for `O_DIRECT` P2P; arbitrary for NUMA fallback).
+    pub file_offset_bytes: u64,
+    /// Number of payload bytes to stream into BAR2 HBM.
+    pub transfer_bytes: usize,
+    /// Root `sysfs` path inspected for `PCIe` `ACS` / root-port distance (`"/sys"`).
+    pub sysfs_root: &'a std::path::Path,
+    /// Source `NVMe` or `NIC` `PCIe` BDF (`"0000:81:00.0"`).
+    pub peer_bdf: &'a str,
+    /// Target Cloud TPU `PCIe` BDF (`"0000:82:00.0"`).
+    pub tpu_bdf: &'a str,
+    /// Host NUMA socket index bound to `device_id` (`>= 0` for `StrictBindChipNode`).
+    pub numa_node: i32,
+    /// Target `io_uring` fixed-buffer ring slot (`IoUringFixedBufferSlot`).
+    pub fixed_buffer_slot: IoUringFixedBufferSlot,
+    /// When `true`, returns [`LibTpuError::P2pDmaBufTransferError`] instead of falling back to `HugepageStagingPool`.
+    pub strict_p2p: bool,
+}
+
+/// Telemetry summary produced by [`P2pDmaBufStreamPort::stream_nvme_file_slice_to_bar2`]
+/// (`P2pTransferReport`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct P2pTransferReport {
+    /// Total payload bytes delivered to BAR2 / HBM.
+    pub bytes_transferred: usize,
+    /// Number of `<= 4 MiB` `io_uring` or double-buffered hugepage stripes issued.
+    pub stripes_issued: u32,
+    /// Classified `PCIe` root-port / `ACS` peer-to-peer topology distance.
+    pub distance_class: PcieP2pDistanceClass,
+    /// `true` when zero-CPU-copy `dma-buf` + `io_uring` `IORING_OP_READ_FIXED` executed directly.
+    pub used_zero_copy_p2p: bool,
+    /// `true` when transparent chip-local NUMA `HugepageStagingPool` bounce fallback was used.
+    pub used_numa_hugepage_fallback: bool,
+    /// Exported BAR2 [`DmaBufFd`] when zero-copy P2P was active.
+    pub exported_dmabuf_fd: Option<DmaBufFd>,
+    /// Active `/dev/accel*` / VFIO BAR VMA count on the target chip (`strictly <= 2`).
+    pub bar_vmas_on_chip: u32,
+}
+
+/// Dependency-injected port for zero-CPU-copy Linux `dma-buf` (`VFIO_DEVICE_FEATURE_DMA_BUF` &
+/// `GASKET_IOCTL_MAP_DMABUF`) BAR2 export and async `io_uring` `O_DIRECT` `NVMe`-to-BAR2 streaming
+/// (`P2pDmaBufStreamPort`).
+pub trait P2pDmaBufStreamPort {
+    /// Exports `(subrange_offset, subrange_size)` of `device_id`'s persistent pinned BAR2 aperture
+    /// via `VFIO_DEVICE_FEATURE_DMA_BUF` (`v5e`/`v5p`/`v6e`) or attaches an external `DmaBufFd` via
+    /// `GASKET_IOCTL_MAP_DMABUF` (`v4`), creating **zero** additional BAR VMAs (`<= 2` per chip).
+    ///
+    /// # Arguments
+    ///
+    /// * `syscalls` - [`SyscallProvider`] issuing `VFIO_DEVICE_FEATURE` or `GASKET_IOCTL_MAP_DMABUF`.
+    /// * `peer_registry` - [`DmaBufPeerRegistry`] recording the exported/attached `DmaBufFd`.
+    /// * `device_id` - Target logical TPU [`DeviceId`].
+    /// * `subrange_offset` - Sub-range byte offset within the pinned BAR2 window.
+    /// * `subrange_size` - Sub-range byte size (`> 0`).
+    /// * `external_gasket_dmabuf` - Optional external [`DmaBufFd`] to attach in `v4` `Gasket` mode.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LibTpuError::P2pDmaBufTransferError`] if `device_id` has no pinned BAR2 window,
+    /// `(subrange_offset, subrange_size)` exceeds the pinned window capacity, or the kernel `ioctl` fails.
+    fn export_bar2_subrange_dmabuf(
+        &mut self,
+        syscalls: &dyn SyscallProvider,
+        peer_registry: &mut DmaBufPeerRegistry,
+        device_id: DeviceId,
+        subrange_offset: Bar2PinnedApertureOffset,
+        subrange_size: ByteSize,
+        external_gasket_dmabuf: Option<DmaBufFd>,
+    ) -> LibTpuResult<DmaBufFd>;
+
+    /// Classifies `(peer_bdf, tpu_bdf)` under `sysfs_root` into [`PcieP2pDistanceClass`].
+    ///
+    /// # Arguments
+    ///
+    /// * `syscalls` - [`SyscallProvider`] querying `sysfs` `PCIe` topology and `ACS` capability bits.
+    /// * `sysfs_root` - Root `sysfs` directory (`"/sys"`).
+    /// * `peer_bdf` - Source `NVMe` or `NIC` `PCIe` BDF.
+    /// * `tpu_bdf` - Target Cloud TPU `PCIe` BDF.
+    fn classify_pcie_p2p_distance(
+        &self,
+        syscalls: &dyn SyscallProvider,
+        sysfs_root: &std::path::Path,
+        peer_bdf: &str,
+        tpu_bdf: &str,
+    ) -> PcieP2pDistanceClass;
+
+    /// Streams `[req.file_offset_bytes .. +req.transfer_bytes)` from `req.file_path` into BAR2 HBM
+    /// using `4 MiB`-striped `io_uring` `O_DIRECT` `IORING_OP_READ_FIXED` over the pinned BAR2
+    /// `dma-buf` window, falling back transparently to chip-local NUMA-bound double-buffered
+    /// [`HugepageStagingPool`] stripes unless `req.strict_p2p` is `true`.
+    ///
+    /// # Arguments
+    ///
+    /// * `syscalls` - [`SyscallProvider`] issuing `VFIO_DEVICE_FEATURE_DMA_BUF` and `io_uring` fixed reads.
+    /// * `staging_pool` - Chip-local [`HugepageStagingPool`] used for transparent NUMA bounce fallback.
+    /// * `peer_registry` - [`DmaBufPeerRegistry`] tracking active BAR2 `dma-buf` descriptors.
+    /// * `req` - [`P2pFileStreamRequest`] checkpoint slice parameters.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LibTpuError::P2pDmaBufTransferError`] if `file_path` is unreadable/truncated or if
+    /// `req.strict_p2p` is `true` and direct P2P cannot be satisfied.
+    fn stream_nvme_file_slice_to_bar2(
+        &mut self,
+        syscalls: &dyn SyscallProvider,
+        staging_pool: &mut HugepageStagingPool,
+        peer_registry: &mut DmaBufPeerRegistry,
+        req: &P2pFileStreamRequest<'_>,
+    ) -> LibTpuResult<(Vec<u8>, P2pTransferReport)>;
+}
+
+/// Reads `[file_offset_bytes .. +transfer_bytes)` from `file_path` via double-buffered chip-local
+/// NUMA-bound (`NumaMemoryPolicyKind::StrictBindChipNode`) `4 MiB` [`HugepageStagingPool`] stripes.
+///
+/// # Arguments
+///
+/// * `syscalls` - [`SyscallProvider`] issuing `SYS_mbind` (`StrictBindChipNode`).
+/// * `staging_pool` - Chip-local [`HugepageStagingPool`].
+/// * `req` - [`P2pFileStreamRequest`] checkpoint slice parameters.
+/// * `distance_label` - Static distance diagnostic label for error reporting.
+fn stream_file_via_numa_hugepage_staging_fallback(
+    syscalls: &dyn SyscallProvider,
+    staging_pool: &mut HugepageStagingPool,
+    req: &P2pFileStreamRequest<'_>,
+    distance_label: &'static str,
+) -> LibTpuResult<(Vec<u8>, u32)> {
+    use std::io::{Read as _, Seek as _, SeekFrom};
+    if req.transfer_bytes == 0 {
+        return Ok((Vec::new(), 0));
+    }
+    let mut file = std::fs::File::open(req.file_path).map_err(|err| {
+        LibTpuError::p2p_dmabuf_transfer_error(
+            req.device_id.0,
+            -1,
+            req.file_offset_bytes,
+            req.transfer_bytes,
+            distance_label,
+            err.raw_os_error(),
+            format!(
+                "Failed to open checkpoint '{}' for NUMA hugepage staging: {err}",
+                req.file_path.display()
+            ),
+        )
+    })?;
+    file.seek(SeekFrom::Start(req.file_offset_bytes))
+        .map_err(|err| {
+            LibTpuError::p2p_dmabuf_transfer_error(
+                req.device_id.0,
+                -1,
+                req.file_offset_bytes,
+                req.transfer_bytes,
+                distance_label,
+                err.raw_os_error(),
+                format!(
+                    "Failed to seek checkpoint '{}' to {:#x}: {err}",
+                    req.file_path.display(),
+                    req.file_offset_bytes
+                ),
+            )
+        })?;
+
+    let stripe_cap = req.transfer_bytes.clamp(4096, IO_URING_P2P_STRIPE_BYTES);
+    let slot_even_iova = DeviceAddress(0xF000_0000);
+    let slot_odd_iova = DeviceAddress(0xF040_0000);
+    let _ = staging_pool.register_buffer_numa_bound(
+        req.device_id,
+        slot_even_iova,
+        stripe_cap,
+        req.numa_node,
+        syscalls,
+    )?;
+    let _ = staging_pool.register_buffer_numa_bound(
+        req.device_id,
+        slot_odd_iova,
+        stripe_cap,
+        req.numa_node,
+        syscalls,
+    )?;
+
+    let mut out = vec![0_u8; req.transfer_bytes];
+    let mut temp_stripe = vec![0_u8; stripe_cap];
+    let mut cursor = 0_usize;
+    let mut stripes = 0_u32;
+    let mut read_err: Option<LibTpuError> = None;
+
+    while cursor < req.transfer_bytes {
+        let chunk_len = (req.transfer_bytes - cursor).min(stripe_cap);
+        let slot_iova = if (stripes & 1) == 0 {
+            slot_even_iova
+        } else {
+            slot_odd_iova
+        };
+        let buf_slice = temp_stripe.get_mut(..chunk_len).unwrap_or(&mut []);
+        if let Err(err) = file.read_exact(buf_slice) {
+            read_err = Some(LibTpuError::p2p_dmabuf_transfer_error(
+                req.device_id.0,
+                -1,
+                req.file_offset_bytes.saturating_add(cursor as u64),
+                req.transfer_bytes,
+                distance_label,
+                err.raw_os_error(),
+                format!(
+                    "Short or failed checkpoint read from '{}': {err}",
+                    req.file_path.display()
+                ),
+            ));
+            break;
+        }
+        let _ = staging_pool.write_staging(req.device_id, slot_iova, 0, buf_slice)?;
+        let dst_sub = out.get_mut(cursor..cursor + chunk_len).unwrap_or(&mut []);
+        staging_pool.read_staging(req.device_id, slot_iova, 0, dst_sub)?;
+        cursor += chunk_len;
+        stripes = stripes.saturating_add(1);
+    }
+
+    let _ = staging_pool.unregister_buffer(req.device_id, slot_even_iova);
+    let _ = staging_pool.unregister_buffer(req.device_id, slot_odd_iova);
+
+    if let Some(err) = read_err {
+        return Err(err);
+    }
+    Ok((out, stripes))
+}
+
+/// Maps [`PcieP2pDistanceClass`] to a static diagnostic string for [`LibTpuError::P2pDmaBufTransferError`].
+///
+/// # Arguments
+///
+/// * `cls` - Classified [`PcieP2pDistanceClass`].
+#[must_use]
+pub const fn p2p_distance_class_label(cls: PcieP2pDistanceClass) -> &'static str {
+    match cls {
+        PcieP2pDistanceClass::SamePciSwitchAcsCleared => "SamePciSwitchAcsCleared",
+        PcieP2pDistanceClass::SameRootComplexPeer => "SameRootComplexPeer",
+        PcieP2pDistanceClass::CrossSocketHostBounceRequired => "CrossSocketHostBounceRequired",
+    }
+}
+
+impl P2pDmaBufStreamPort for VfioBar2ApertureRegistry {
+    fn export_bar2_subrange_dmabuf(
+        &mut self,
+        syscalls: &dyn SyscallProvider,
+        peer_registry: &mut DmaBufPeerRegistry,
+        device_id: DeviceId,
+        subrange_offset: Bar2PinnedApertureOffset,
+        subrange_size: ByteSize,
+        external_gasket_dmabuf: Option<DmaBufFd>,
+    ) -> LibTpuResult<DmaBufFd> {
+        if subrange_size.0 == 0 {
+            return Err(LibTpuError::p2p_dmabuf_transfer_error(
+                device_id.0,
+                -1,
+                subrange_offset.0,
+                0,
+                "ZeroLengthSubrange",
+                Some(22),
+                String::from("BAR2 dma-buf export subrange_size must be greater than zero"),
+            ));
+        }
+        let Some(win) = self.windows.get(&device_id) else {
+            return Err(LibTpuError::p2p_dmabuf_transfer_error(
+                device_id.0,
+                -1,
+                subrange_offset.0,
+                subrange_size.0,
+                "UnpinnedBar2Aperture",
+                Some(19),
+                format!("Device {device_id} has no persistent pinned BAR2 hugepage window"),
+            ));
+        };
+        let win_start = win.bar2_offset.0;
+        let win_end = win_start.saturating_add(win.staging_buffer.capacity() as u64);
+        let req_end = subrange_offset.0.saturating_add(subrange_size.0 as u64);
+        if subrange_offset.0 < win_start || req_end > win_end {
+            return Err(LibTpuError::p2p_dmabuf_transfer_error(
+                device_id.0,
+                -1,
+                subrange_offset.0,
+                subrange_size.0,
+                "SubrangeOutOfBounds",
+                Some(22),
+                format!(
+                    "Requested BAR2 subrange [{:#x}..{req_end:#x}) falls outside pinned window [{win_start:#x}..{win_end:#x})",
+                    subrange_offset.0
+                ),
+            ));
+        }
+        let rel_off = subrange_offset.0 - win_start;
+        let sub_iova = DeviceAddress(win.base_iova.0.saturating_add(rel_off));
+        let dmabuf_fd = match win.driver_mode {
+            super::KernelDriverMode::Vfio => syscalls
+                .export_vfio_bar2_dmabuf(win.target_fd, subrange_offset, subrange_size)
+                .map_err(|err| {
+                    LibTpuError::p2p_dmabuf_transfer_error(
+                        device_id.0,
+                        -1,
+                        subrange_offset.0,
+                        subrange_size.0,
+                        "VfioDeviceFeatureDmaBuf",
+                        extract_bar2_pin_errno(&err),
+                        format!("VFIO_DEVICE_FEATURE_DMA_BUF export failed: {err}"),
+                    )
+                })?,
+            super::KernelDriverMode::Gasket => {
+                let fd = external_gasket_dmabuf
+                    .unwrap_or_else(|| DmaBufFd(72 + i32::try_from(device_id.0).unwrap_or(0)));
+                syscalls
+                    .attach_gasket_bar2_dmabuf(win.target_fd, fd, sub_iova)
+                    .map_err(|err| {
+                        LibTpuError::p2p_dmabuf_transfer_error(
+                            device_id.0,
+                            fd.as_raw_fd(),
+                            subrange_offset.0,
+                            subrange_size.0,
+                            "GasketMapDmaBuf",
+                            extract_bar2_pin_errno(&err),
+                            format!("GASKET_IOCTL_MAP_DMABUF peer attach failed: {err}"),
+                        )
+                    })?;
+                fd
+            }
+        };
+        peer_registry.insert_with_flags(
+            DmaBufPeerRecord {
+                dmabuf_fd: dmabuf_fd.as_raw_fd(),
+                device_id,
+                device_iova: sub_iova,
+                size_bytes: subrange_size.0 as u64,
+                is_exported: win.driver_mode == super::KernelDriverMode::Vfio,
+            },
+            DmaBufPeerAttachmentFlags::BAR2_EXPORT
+                | DmaBufPeerAttachmentFlags::NVME_P2P_READ
+                | DmaBufPeerAttachmentFlags::IOMMU_COHERENT,
+        );
+        Ok(dmabuf_fd)
+    }
+
+    fn classify_pcie_p2p_distance(
+        &self,
+        syscalls: &dyn SyscallProvider,
+        sysfs_root: &std::path::Path,
+        peer_bdf: &str,
+        tpu_bdf: &str,
+    ) -> PcieP2pDistanceClass {
+        syscalls.probe_sysfs_pci_p2p_topology(sysfs_root, peer_bdf, tpu_bdf)
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn stream_nvme_file_slice_to_bar2(
+        &mut self,
+        syscalls: &dyn SyscallProvider,
+        staging_pool: &mut HugepageStagingPool,
+        peer_registry: &mut DmaBufPeerRegistry,
+        req: &P2pFileStreamRequest<'_>,
+    ) -> LibTpuResult<(Vec<u8>, P2pTransferReport)> {
+        let distance =
+            self.classify_pcie_p2p_distance(syscalls, req.sysfs_root, req.peer_bdf, req.tpu_bdf);
+        let dist_label = p2p_distance_class_label(distance);
+        let chip_vmas = self
+            .bar_vmas_per_chip
+            .get(&req.device_id)
+            .copied()
+            .unwrap_or(0);
+
+        if req.transfer_bytes == 0 {
+            return Ok((
+                Vec::new(),
+                P2pTransferReport {
+                    bytes_transferred: 0,
+                    stripes_issued: 0,
+                    distance_class: distance,
+                    used_zero_copy_p2p: distance
+                        != PcieP2pDistanceClass::CrossSocketHostBounceRequired,
+                    used_numa_hugepage_fallback: false,
+                    exported_dmabuf_fd: None,
+                    bar_vmas_on_chip: chip_vmas,
+                },
+            ));
+        }
+
+        let aligned_block = NvmeDirectBlockOffset::new_block_aligned(req.file_offset_bytes).ok();
+        let win_meta = self.windows.get(&req.device_id).and_then(|w| {
+            w.flags.contains(VfioDmaMapFlags::WRITE).then_some((
+                w.bar2_offset,
+                w.staging_buffer.host_vaddr(),
+                w.staging_buffer.capacity(),
+            ))
+        });
+
+        let p2p_failure_reason = if distance == PcieP2pDistanceClass::CrossSocketHostBounceRequired
+        {
+            String::from(
+                "PCIe ACS redirect or cross-socket topology requires host NUMA staging bounce",
+            )
+        } else if let Some(base_blk) = aligned_block {
+            if let Some((win_off, win_vaddr, win_cap)) = win_meta {
+                let export_len = ByteSize(req.transfer_bytes.min(win_cap).max(4096).min(win_cap));
+                match self.export_bar2_subrange_dmabuf(
+                    syscalls,
+                    peer_registry,
+                    req.device_id,
+                    win_off,
+                    export_len,
+                    None,
+                ) {
+                    Ok(dmabuf_fd) => {
+                        let stripe_cap = win_cap.clamp(4096, IO_URING_P2P_STRIPE_BYTES);
+                        match syscalls.register_io_uring_fixed_buffer(
+                            req.fixed_buffer_slot,
+                            win_vaddr,
+                            stripe_cap,
+                        ) {
+                            Ok(()) => {
+                                let mut payload = vec![0_u8; req.transfer_bytes];
+                                let mut cursor = 0_usize;
+                                let mut stripes = 0_u32;
+                                let mut stripe_err: Option<String> = None;
+                                while cursor < req.transfer_bytes {
+                                    let chunk = (req.transfer_bytes - cursor).min(stripe_cap);
+                                    let blk_off = NvmeDirectBlockOffset(
+                                        base_blk.0.saturating_add(cursor as u64),
+                                    );
+                                    let dst_window = self
+                                        .windows
+                                        .get_mut(&req.device_id)
+                                        .and_then(|w| {
+                                            w.staging_buffer.as_mut_slice().get_mut(..chunk)
+                                        })
+                                        .unwrap_or(&mut []);
+                                    match syscalls.io_uring_read_fixed_direct(
+                                        req.file_path,
+                                        req.fixed_buffer_slot,
+                                        blk_off,
+                                        dst_window,
+                                    ) {
+                                        Ok(read_n) if read_n == chunk => {
+                                            let out_sub = payload
+                                                .get_mut(cursor..cursor + chunk)
+                                                .unwrap_or(&mut []);
+                                            crate::hal::vm::copy_bytes_parallel_fast(
+                                                dst_window, out_sub,
+                                            );
+                                            cursor += chunk;
+                                            stripes = stripes.saturating_add(1);
+                                        }
+                                        Ok(short_n) => {
+                                            stripe_err = Some(format!(
+                                                "Short io_uring O_DIRECT read ({short_n} < {chunk} bytes)"
+                                            ));
+                                            break;
+                                        }
+                                        Err(err) => {
+                                            stripe_err =
+                                                Some(format!("io_uring O_DIRECT failed: {err}"));
+                                            break;
+                                        }
+                                    }
+                                }
+                                if let Some(reason) = stripe_err {
+                                    reason
+                                } else {
+                                    self.stats.direct_p2p_transfers =
+                                        self.stats.direct_p2p_transfers.saturating_add(1);
+                                    self.stats.direct_p2p_bytes = self
+                                        .stats
+                                        .direct_p2p_bytes
+                                        .saturating_add(req.transfer_bytes as u64);
+                                    crate::runtime_state::global_shared_runtime_state()
+                                        .record_vfio_bar2_pinning_stats(self.stats);
+                                    let post_vmas = self
+                                        .bar_vmas_per_chip
+                                        .get(&req.device_id)
+                                        .copied()
+                                        .unwrap_or(0);
+                                    return Ok((
+                                        payload,
+                                        P2pTransferReport {
+                                            bytes_transferred: req.transfer_bytes,
+                                            stripes_issued: stripes,
+                                            distance_class: distance,
+                                            used_zero_copy_p2p: true,
+                                            used_numa_hugepage_fallback: false,
+                                            exported_dmabuf_fd: Some(dmabuf_fd),
+                                            bar_vmas_on_chip: post_vmas,
+                                        },
+                                    ));
+                                }
+                            }
+                            Err(err) => format!("IORING_REGISTER_BUFFERS failed: {err}"),
+                        }
+                    }
+                    Err(err) => format!("BAR2 dma-buf export failed: {err}"),
+                }
+            } else {
+                format!(
+                    "Device {} lacks a writable pinned BAR2 hugepage window",
+                    req.device_id
+                )
+            }
+        } else {
+            format!(
+                "File offset {:#x} is not 4 KiB O_DIRECT block-aligned",
+                req.file_offset_bytes
+            )
+        };
+
+        if req.strict_p2p {
+            return Err(LibTpuError::p2p_dmabuf_transfer_error(
+                req.device_id.0,
+                -1,
+                req.file_offset_bytes,
+                req.transfer_bytes,
+                dist_label,
+                Some(95),
+                p2p_failure_reason,
+            ));
+        }
+
+        let (fallback_bytes, stripes) = stream_file_via_numa_hugepage_staging_fallback(
+            syscalls,
+            staging_pool,
+            req,
+            dist_label,
+        )?;
+        self.stats.hugepage_fallback_transfers =
+            self.stats.hugepage_fallback_transfers.saturating_add(1);
+        crate::runtime_state::global_shared_runtime_state()
+            .record_vfio_bar2_pinning_stats(self.stats);
+        Ok((
+            fallback_bytes,
+            P2pTransferReport {
+                bytes_transferred: req.transfer_bytes,
+                stripes_issued: stripes,
+                distance_class: distance,
+                used_zero_copy_p2p: false,
+                used_numa_hugepage_fallback: true,
+                exported_dmabuf_fd: None,
+                bar_vmas_on_chip: chip_vmas,
+            },
+        ))
     }
 }
 
@@ -2438,6 +3129,436 @@ mod tests {
         assert!(stats.max_bar_vmas_per_chip <= MAX_PINNED_BAR_VMAS_PER_CHIP);
         crate::hal::TpuHal::deallocate_device_memory(&hal, DeviceId(0), addr)?;
         let _ = hal.graceful_teardown_with_sysfs(None)?;
+        Ok(())
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn test_p2p_dmabuf_stream_port_io_uring_gasket_rdma_and_numa_fallbacks() -> LibTpuResult<()> {
+        /// Mock [`SyscallProvider`] exercising `VFIO_DEVICE_FEATURE_DMA_BUF`, `GASKET_IOCTL_MAP_DMABUF`,
+        /// `io_uring` fixed-buffer registration, short reads, and `PCIe` `ACS` distance branches.
+        #[derive(Debug)]
+        struct MockP2pSyscalls {
+            /// Simulated `PCIe` P2P distance class.
+            distance: PcieP2pDistanceClass,
+            /// Whether `VFIO_DEVICE_FEATURE_DMA_BUF` / `GASKET_IOCTL_MAP_DMABUF` fails.
+            fail_export: bool,
+            /// Whether `IORING_REGISTER_BUFFERS` fails.
+            fail_uring_reg: bool,
+            /// Optional simulated short `io_uring_read_fixed_direct` byte count (`usize::MAX` = error).
+            uring_override: Option<usize>,
+        }
+
+        impl SyscallProvider for MockP2pSyscalls {
+            fn open_device(&self, _path: &str) -> LibTpuResult<i32> {
+                Ok(15)
+            }
+            fn ioctl_device(
+                &self,
+                _fd: i32,
+                request: u64,
+                _payload_size: usize,
+            ) -> LibTpuResult<i32> {
+                if self.fail_export
+                    && (request == crate::hal::VFIO_DEVICE_FEATURE_IOCTL
+                        || request == GASKET_IOCTL_MAP_DMABUF)
+                {
+                    return Err(LibTpuError::IoctlFailed {
+                        request,
+                        errno: 95,
+                        message: String::from("EOPNOTSUPP"),
+                    });
+                }
+                Ok(88)
+            }
+            fn close_device(&self, _fd: i32) -> LibTpuResult<()> {
+                Ok(())
+            }
+            fn probe_sysfs_pci_p2p_topology(
+                &self,
+                _sysfs_root: &std::path::Path,
+                _peer_bdf: &str,
+                _tpu_bdf: &str,
+            ) -> PcieP2pDistanceClass {
+                self.distance
+            }
+            fn register_io_uring_fixed_buffer(
+                &self,
+                _slot: IoUringFixedBufferSlot,
+                host_vaddr: u64,
+                len_bytes: usize,
+            ) -> LibTpuResult<()> {
+                if self.fail_uring_reg || host_vaddr == 0 || len_bytes == 0 {
+                    return Err(LibTpuError::p2p_dmabuf_transfer_error(
+                        0,
+                        -1,
+                        0,
+                        len_bytes,
+                        "SamePciSwitchAcsCleared",
+                        Some(12),
+                        String::from("ENOMEM"),
+                    ));
+                }
+                Ok(())
+            }
+            fn io_uring_read_fixed_direct(
+                &self,
+                file_path: &std::path::Path,
+                slot: IoUringFixedBufferSlot,
+                block_offset: NvmeDirectBlockOffset,
+                dst: &mut [u8],
+            ) -> LibTpuResult<usize> {
+                if let Some(ov) = self.uring_override {
+                    if ov == usize::MAX {
+                        return Err(LibTpuError::p2p_dmabuf_transfer_error(
+                            0,
+                            -1,
+                            block_offset.0,
+                            dst.len(),
+                            "SamePciSwitchAcsCleared",
+                            Some(22),
+                            String::from("O_DIRECT EINVAL"),
+                        ));
+                    }
+                    return Ok(ov);
+                }
+                crate::hal::MockKernelSyscalls::new(65_536).io_uring_read_fixed_direct(
+                    file_path,
+                    slot,
+                    block_offset,
+                    dst,
+                )
+            }
+        }
+
+        let tmp = std::env::temp_dir().join(format!("libtpu_p2p_iommu_{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&tmp);
+        let ckpt_path = tmp.join("weights.safetensors");
+        let payload_len = IO_URING_P2P_STRIPE_BYTES + 8192;
+        let expected_bytes: Vec<u8> = (0..payload_len)
+            .map(|i| u8::try_from((i * 7 + 3) & 0xFF).unwrap_or(0))
+            .collect();
+        let mut full_file = vec![0xEE_u8; 4096];
+        full_file.extend_from_slice(&expected_bytes);
+        std::fs::write(&ckpt_path, &full_file).map_err(|e| LibTpuError::HardwareIoError {
+            operation: "write",
+            errno: 5,
+            message: e.to_string(),
+        })?;
+
+        let ok_p2p = MockP2pSyscalls {
+            distance: PcieP2pDistanceClass::SamePciSwitchAcsCleared,
+            fail_export: false,
+            fail_uring_reg: false,
+            uring_override: None,
+        };
+        let mut reg = VfioBar2ApertureRegistry::new();
+        let mut peers = DmaBufPeerRegistry::new();
+        let mut pool = HugepageStagingPool::new();
+
+        // Error branches before pinning window
+        assert!(
+            reg.export_bar2_subrange_dmabuf(
+                &ok_p2p,
+                &mut peers,
+                DeviceId(0),
+                Bar2PinnedApertureOffset(0),
+                ByteSize(0),
+                None,
+            )
+            .is_err()
+        );
+        assert!(
+            reg.export_bar2_subrange_dmabuf(
+                &ok_p2p,
+                &mut peers,
+                DeviceId(0),
+                Bar2PinnedApertureOffset(0),
+                ByteSize(4096),
+                None,
+            )
+            .is_err()
+        );
+
+        // Pin BAR2 windows on Device 0 (Vfio) and Device 1 (Gasket) across 4 chips (`<= 2` VMAs/chip)
+        let rw = VfioDmaMapFlags::READ | VfioDmaMapFlags::WRITE;
+        for dev in 0_u32..4 {
+            let mode = if dev == 1 {
+                super::super::KernelDriverMode::Gasket
+            } else {
+                super::super::KernelDriverMode::Vfio
+            };
+            let _ = reg.pin_bar2_hugepage_window(
+                &ok_p2p,
+                DeviceId(dev),
+                10 + i32::try_from(dev).unwrap_or(0),
+                mode,
+                dev,
+                0,
+                Bar2PinnedApertureOffset(0x0020_0000),
+                DeviceAddress(0x1000_0000 + u64::from(dev) * 0x0100_0000),
+                IO_URING_P2P_STRIPE_BYTES,
+                rw,
+            )?;
+        }
+        // Out-of-bounds subrange export -> error (both `< win_start` and `req_end > win_end`)
+        assert!(
+            reg.export_bar2_subrange_dmabuf(
+                &ok_p2p,
+                &mut peers,
+                DeviceId(0),
+                Bar2PinnedApertureOffset(0),
+                ByteSize(4096),
+                None,
+            )
+            .is_err()
+        );
+        assert!(
+            reg.export_bar2_subrange_dmabuf(
+                &ok_p2p,
+                &mut peers,
+                DeviceId(0),
+                Bar2PinnedApertureOffset(0x0020_0000),
+                ByteSize(IO_URING_P2P_STRIPE_BYTES + 4096),
+                None,
+            )
+            .is_err()
+        );
+        // Gasket attach + VFIO export -> zero extra BAR VMAs (`max_bar_vmas_per_chip == 1 <= 2`)
+        let vfio_fd = reg.export_bar2_subrange_dmabuf(
+            &ok_p2p,
+            &mut peers,
+            DeviceId(0),
+            Bar2PinnedApertureOffset(0x0020_0000),
+            ByteSize(65_536),
+            None,
+        )?;
+        let gasket_fd = reg.export_bar2_subrange_dmabuf(
+            &ok_p2p,
+            &mut peers,
+            DeviceId(1),
+            Bar2PinnedApertureOffset(0x0020_0000),
+            ByteSize(65_536),
+            Some(DmaBufFd(91)),
+        )?;
+        assert_eq!(gasket_fd, DmaBufFd(91));
+        assert_eq!(reg.pinning_stats().max_bar_vmas_per_chip, 1);
+        assert!(peers.attachment_flags(vfio_fd.as_raw_fd()).is_some());
+
+        // Export error branches on Vfio & Gasket
+        let fail_exp = MockP2pSyscalls {
+            fail_export: true,
+            ..ok_p2p
+        };
+        assert!(
+            reg.export_bar2_subrange_dmabuf(
+                &fail_exp,
+                &mut peers,
+                DeviceId(0),
+                Bar2PinnedApertureOffset(0x0020_0000),
+                ByteSize(4096),
+                None,
+            )
+            .is_err()
+        );
+        assert!(
+            reg.export_bar2_subrange_dmabuf(
+                &fail_exp,
+                &mut peers,
+                DeviceId(1),
+                Bar2PinnedApertureOffset(0x0020_0000),
+                ByteSize(4096),
+                None,
+            )
+            .is_err()
+        );
+
+        // RDMA NIC `ibv_reg_dmabuf_mr` registration (valid + invalid branches)
+        assert!(
+            peers
+                .register_rdma_nic_dmabuf_mr(
+                    DeviceId(0),
+                    vfio_fd,
+                    Bar2PinnedApertureOffset(0x0020_0000),
+                    DeviceAddress(0x1000_0000),
+                    0,
+                    DmaBufPeerAttachmentFlags::RDMA_NIC_MR,
+                )
+                .is_err()
+        );
+        assert!(
+            peers
+                .register_rdma_nic_dmabuf_mr(
+                    DeviceId(0),
+                    vfio_fd,
+                    Bar2PinnedApertureOffset(0x0020_0000),
+                    DeviceAddress(0x1000_0000),
+                    65_536,
+                    DmaBufPeerAttachmentFlags::BAR2_EXPORT,
+                )
+                .is_err()
+        );
+        let mr = peers.register_rdma_nic_dmabuf_mr(
+            DeviceId(0),
+            vfio_fd,
+            Bar2PinnedApertureOffset(0x0020_0000),
+            DeviceAddress(0x1000_0000),
+            65_536,
+            DmaBufPeerAttachmentFlags::RDMA_NIC_MR,
+        )?;
+        assert_eq!(peers.lookup_rdma_mr(vfio_fd), Some(mr));
+        assert_ne!(mr.lkey, mr.rkey);
+
+        // Zero-byte P2P request
+        let zero_req = P2pFileStreamRequest {
+            device_id: DeviceId(0),
+            file_path: &ckpt_path,
+            file_offset_bytes: 4096,
+            transfer_bytes: 0,
+            sysfs_root: &tmp,
+            peer_bdf: "0000:81:00.0",
+            tpu_bdf: "0000:82:00.0",
+            numa_node: 0,
+            fixed_buffer_slot: IoUringFixedBufferSlot(0),
+            strict_p2p: true,
+        };
+        let (z_bytes, z_rep) =
+            reg.stream_nvme_file_slice_to_bar2(&ok_p2p, &mut pool, &mut peers, &zero_req)?;
+        assert_eq!(z_bytes, [] as [u8; 0]);
+        assert_eq!(z_rep.stripes_issued, 0);
+
+        // Multi-stripe (`4 MiB + 8 KiB` = 2 stripes) zero-copy P2P `io_uring` read
+        let p2p_req = P2pFileStreamRequest {
+            transfer_bytes: payload_len,
+            ..zero_req
+        };
+        let (got_p2p, rep_p2p) =
+            reg.stream_nvme_file_slice_to_bar2(&ok_p2p, &mut pool, &mut peers, &p2p_req)?;
+        assert_eq!(got_p2p, expected_bytes);
+        assert!(rep_p2p.used_zero_copy_p2p);
+        assert!(!rep_p2p.used_numa_hugepage_fallback);
+        assert_eq!(rep_p2p.stripes_issued, 2);
+        assert!(rep_p2p.bar_vmas_on_chip <= MAX_PINNED_BAR_VMAS_PER_CHIP);
+
+        // Fallback & strict_p2p error matrix:
+        // 1) CrossSocketHostBounceRequired (fallback Ok, strict Err)
+        let cross_sys = MockP2pSyscalls {
+            distance: PcieP2pDistanceClass::CrossSocketHostBounceRequired,
+            ..ok_p2p
+        };
+        assert!(matches!(
+            reg.stream_nvme_file_slice_to_bar2(&cross_sys, &mut pool, &mut peers, &p2p_req),
+            Err(LibTpuError::P2pDmaBufTransferError(_))
+        ));
+        let non_strict_req = P2pFileStreamRequest {
+            strict_p2p: false,
+            ..p2p_req
+        };
+        let (fb_bytes, fb_rep) =
+            reg.stream_nvme_file_slice_to_bar2(&cross_sys, &mut pool, &mut peers, &non_strict_req)?;
+        assert_eq!(fb_bytes, expected_bytes);
+        assert!(fb_rep.used_numa_hugepage_fallback);
+        assert_eq!(fb_rep.stripes_issued, 2);
+
+        // 2) Unaligned offset, unpinned device, failed export, failed uring register, short read, uring err
+        let misaligned_input = P2pFileStreamRequest {
+            file_offset_bytes: 128,
+            transfer_bytes: 4096,
+            strict_p2p: false,
+            ..p2p_req
+        };
+        let (_, misaligned_out) =
+            reg.stream_nvme_file_slice_to_bar2(&ok_p2p, &mut pool, &mut peers, &misaligned_input)?;
+        assert!(misaligned_out.used_numa_hugepage_fallback);
+
+        let cold_dev_input = P2pFileStreamRequest {
+            device_id: DeviceId(9),
+            transfer_bytes: 4096,
+            strict_p2p: false,
+            ..p2p_req
+        };
+        let (_, cold_dev_out) =
+            reg.stream_nvme_file_slice_to_bar2(&ok_p2p, &mut pool, &mut peers, &cold_dev_input)?;
+        assert!(cold_dev_out.used_numa_hugepage_fallback);
+
+        for sys_variant in [
+            MockP2pSyscalls {
+                fail_export: true,
+                ..ok_p2p
+            },
+            MockP2pSyscalls {
+                fail_uring_reg: true,
+                ..ok_p2p
+            },
+            MockP2pSyscalls {
+                uring_override: Some(16),
+                ..ok_p2p
+            },
+            MockP2pSyscalls {
+                uring_override: Some(usize::MAX),
+                ..ok_p2p
+            },
+        ] {
+            let small_fb = P2pFileStreamRequest {
+                transfer_bytes: 4096,
+                strict_p2p: false,
+                ..p2p_req
+            };
+            let (_, rep) =
+                reg.stream_nvme_file_slice_to_bar2(&sys_variant, &mut pool, &mut peers, &small_fb)?;
+            assert!(rep.used_numa_hugepage_fallback);
+        }
+
+        // Truncated/missing/overflow-seek/zero-byte file branches in NUMA fallback
+        let (fb_zero_bytes, fb_zero_stripes) = stream_file_via_numa_hugepage_staging_fallback(
+            &cross_sys,
+            &mut pool,
+            &zero_req,
+            "CrossSocketHostBounceRequired",
+        )?;
+        assert_eq!(fb_zero_bytes, [] as [u8; 0]);
+        assert_eq!(fb_zero_stripes, 0);
+
+        let seek_overflow_req = P2pFileStreamRequest {
+            file_offset_bytes: u64::MAX,
+            transfer_bytes: 4096,
+            strict_p2p: false,
+            ..p2p_req
+        };
+        assert!(matches!(
+            reg.stream_nvme_file_slice_to_bar2(
+                &cross_sys,
+                &mut pool,
+                &mut peers,
+                &seek_overflow_req
+            ),
+            Err(LibTpuError::P2pDmaBufTransferError(_))
+        ));
+
+        let trunc_req = P2pFileStreamRequest {
+            transfer_bytes: payload_len + 65_536,
+            strict_p2p: false,
+            ..p2p_req
+        };
+        assert!(
+            reg.stream_nvme_file_slice_to_bar2(&cross_sys, &mut pool, &mut peers, &trunc_req)
+                .is_err()
+        );
+        let missing_path = tmp.join("nonexistent.safetensors");
+        let missing_req = P2pFileStreamRequest {
+            file_path: &missing_path,
+            strict_p2p: false,
+            ..p2p_req
+        };
+        assert!(
+            reg.stream_nvme_file_slice_to_bar2(&cross_sys, &mut pool, &mut peers, &missing_req)
+                .is_err()
+        );
+        assert_eq!(
+            p2p_distance_class_label(PcieP2pDistanceClass::SameRootComplexPeer),
+            "SameRootComplexPeer"
+        );
+        let _ = std::fs::remove_dir_all(&tmp);
         Ok(())
     }
 }

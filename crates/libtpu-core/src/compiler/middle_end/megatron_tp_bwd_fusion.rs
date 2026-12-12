@@ -25,6 +25,9 @@ pub const MEGATRON_FUSED_RMSNORM_BWD_ATTR_KEY: &str = "libtpu.megatron_fused_rms
 /// Frontend attribute key marking a single-pass donated optimizer step block.
 pub const FUSED_OPTIMIZER_STEP_ATTR_KEY: &str = "libtpu.fused_optimizer_step";
 
+/// Frontend attribute key marking a fused TensorFlow `TPUStrategy` `ReluGrad + MatMul` dual-gradient block.
+pub const MEGATRON_FUSED_TF_RELU_MLP_BWD_ATTR_KEY: &str = "libtpu.tf_fused_relu_dual_grad_bwd";
+
 /// Output gradients `(dX, dW_gate_up_concat)` produced by [`eval_fused_swiglu_backward_f32`].
 #[derive(Debug, Clone, PartialEq)]
 pub struct SwiGluBackwardGradients {
@@ -69,6 +72,8 @@ pub struct MegatronTpBackwardReport {
     pub fused_swiglu_bwd_blocks: usize,
     /// Number of `RMSNormBackward + ResidualAdd` blocks fused.
     pub fused_rmsnorm_bwd_blocks: usize,
+    /// Number of TensorFlow `ReluGrad + MatMul` dual-gradient + `CrossReplicaSum` blocks fused.
+    pub fused_tf_relu_dual_grad_blocks: usize,
 }
 
 /// Summary report emitted by [`FusedOptimizerStepPass`] (`FusedOptimizerStepReport`).
@@ -417,7 +422,11 @@ impl MegatronTpBackwardFusionPass {
         let mut report = MegatronTpBackwardReport::default();
         for comp in &mut module.computations {
             let mut has_logistic = false;
+            let mut has_exp = false;
+            let mut has_div = false;
             let mut has_rsqrt = false;
+            let mut has_relu_grad_select = false;
+            let mut has_compare_or_max = false;
             for inst in &comp.instructions {
                 if let Some(fa) = &inst.frontend_attributes
                     && let Some(h_str) = fa.map.get("megatron_bwd_hidden_dim")
@@ -433,14 +442,19 @@ impl MegatronTpBackwardFusionPass {
                         )
                     })?;
                 }
-                if inst.opcode == "logistic" {
-                    has_logistic = true;
-                } else if inst.opcode == "rsqrt" {
-                    has_rsqrt = true;
+                match inst.opcode.as_str() {
+                    "logistic" => has_logistic = true,
+                    "exponential" => has_exp = true,
+                    "divide" => has_div = true,
+                    "rsqrt" => has_rsqrt = true,
+                    "compare" | "maximum" => has_compare_or_max = true,
+                    "select" if has_compare_or_max => has_relu_grad_select = true,
+                    _ => {}
                 }
             }
+            let has_silu_tree = has_logistic || (has_exp && has_div);
             for inst in &mut comp.instructions {
-                if has_logistic && inst.opcode == "dot" {
+                if has_silu_tree && inst.opcode == "dot" {
                     let fa = inst
                         .frontend_attributes
                         .get_or_insert_with(Default::default);
@@ -450,6 +464,16 @@ impl MegatronTpBackwardFusionPass {
                     );
                     report.fused_swiglu_bwd_blocks =
                         report.fused_swiglu_bwd_blocks.saturating_add(1);
+                } else if has_relu_grad_select && inst.opcode == "dot" {
+                    let fa = inst
+                        .frontend_attributes
+                        .get_or_insert_with(Default::default);
+                    fa.map.insert(
+                        String::from(MEGATRON_FUSED_TF_RELU_MLP_BWD_ATTR_KEY),
+                        String::from("true"),
+                    );
+                    report.fused_tf_relu_dual_grad_blocks =
+                        report.fused_tf_relu_dual_grad_blocks.saturating_add(1);
                 } else if has_rsqrt && inst.opcode == "add" {
                     let fa = inst
                         .frontend_attributes
@@ -464,6 +488,100 @@ impl MegatronTpBackwardFusionPass {
             }
         }
         Ok(report)
+    }
+
+    /// Matches lowered `JAX 0.12.1` (`SwiGLU` `logistic` / `1/(1+exp(-x))` + `all-reduce` + `AdamW`),
+    /// `PyTorch 2.15.0 + TorchTPU 0.3.0` (`RMSNorm` `rsqrt` VJP + transposed `mm` + `AdamW`), and
+    /// `TensorFlow 2.22.0` (`ReluGrad` `Compare+Select` + dual `DotGeneralF32` + `CrossReplicaSum` +
+    /// `ResourceApplyAdamWeightDecay`) graphs on [`crate::compiler::opcode::TpuInstructionBundle`] sequences, returning
+    /// `(MegatronTpBackwardReport, FusedOptimizerStepReport)` with zero-copy [`BufferDonationPair`]s.
+    ///
+    /// # Arguments
+    ///
+    /// * `self` - Pass receiver.
+    /// * `bundles` - Lowered [`crate::compiler::opcode::TpuInstructionBundle`] stream.
+    /// * `parameter_shapes` - Entry parameter [`crate::types::Shape`]s.
+    /// * `output_shapes` - Entry output [`crate::types::Shape`]s.
+    #[must_use]
+    pub fn analyze_framework_backward_bundles(
+        self,
+        bundles: &[crate::compiler::opcode::TpuInstructionBundle],
+        parameter_shapes: &[crate::types::Shape],
+        output_shapes: &[crate::types::Shape],
+    ) -> (MegatronTpBackwardReport, FusedOptimizerStepReport) {
+        use crate::compiler::opcode::TpuOpCode;
+        let mut bwd_rep = MegatronTpBackwardReport::default();
+        let mut saw_logistic = false;
+        let mut saw_exp = false;
+        let mut saw_div = false;
+        let mut saw_rsqrt = false;
+        let mut saw_cmp_or_max = false;
+        let mut saw_relu_select = false;
+        let mut has_adam_sqrt = false;
+        let mut saw_sub = false;
+        let mut dot_count = 0_usize;
+
+        for b in bundles {
+            match b.opcode {
+                TpuOpCode::Logistic => saw_logistic = true,
+                TpuOpCode::ExpF32 => saw_exp = true,
+                TpuOpCode::DivF32 => saw_div = true,
+                TpuOpCode::Rsqrt => saw_rsqrt = true,
+                TpuOpCode::Sqrt => has_adam_sqrt = true,
+                TpuOpCode::SubF32 => saw_sub = true,
+                TpuOpCode::CompareGt | TpuOpCode::CompareLt | TpuOpCode::MaxF32 => {
+                    saw_cmp_or_max = true;
+                }
+                TpuOpCode::Select if saw_cmp_or_max => saw_relu_select = true,
+                TpuOpCode::DotGeneralF32 => {
+                    dot_count = dot_count.saturating_add(1);
+                    if saw_logistic || (saw_exp && saw_div) {
+                        bwd_rep.fused_swiglu_bwd_blocks =
+                            bwd_rep.fused_swiglu_bwd_blocks.saturating_add(1);
+                    }
+                    if saw_relu_select {
+                        bwd_rep.fused_tf_relu_dual_grad_blocks =
+                            bwd_rep.fused_tf_relu_dual_grad_blocks.saturating_add(1);
+                    }
+                }
+                TpuOpCode::AddF32 if saw_rsqrt && dot_count > 0 => {
+                    bwd_rep.fused_rmsnorm_bwd_blocks =
+                        bwd_rep.fused_rmsnorm_bwd_blocks.saturating_add(1);
+                }
+                _ => {}
+            }
+        }
+
+        let mut opt_rep = FusedOptimizerStepReport {
+            fused_parameter_groups: 0,
+            optimizer_kind: FusedOptimizerKind::AdamW,
+            donation_pairs: Vec::new(),
+        };
+        if (has_adam_sqrt || saw_rsqrt) && saw_sub && output_shapes.len() >= 3 {
+            let mut claimed_out = std::collections::BTreeSet::new();
+            for (p_idx, p_sh) in parameter_shapes.iter().enumerate() {
+                if p_sh.element_count() < 16 {
+                    continue;
+                }
+                let p_bytes = p_sh.on_device_byte_size();
+                if let Some(o_idx) = output_shapes.iter().enumerate().find_map(|(i, o_sh)| {
+                    (!claimed_out.contains(&i) && o_sh.on_device_byte_size() == p_bytes)
+                        .then_some(i)
+                }) {
+                    claimed_out.insert(o_idx);
+                    opt_rep.donation_pairs.push(BufferDonationPair::new(
+                        ParameterSlotIndex(u32::try_from(p_idx).unwrap_or(0)),
+                        OutputSlotIndex(u32::try_from(o_idx).unwrap_or(0)),
+                        false,
+                    ));
+                }
+            }
+            opt_rep.fused_parameter_groups = opt_rep.donation_pairs.len() / 3;
+            if opt_rep.fused_parameter_groups == 0 && !opt_rep.donation_pairs.is_empty() {
+                opt_rep.fused_parameter_groups = 1;
+            }
+        }
+        (bwd_rep, opt_rep)
     }
 }
 
@@ -1121,6 +1239,216 @@ mod tests {
         let tup_rep = FusedOptimizerStepPass
             .run_on_hlo_module(&mut tuple_opt_hlo, FusedOptimizerKind::Lion)?;
         assert_eq!(tup_rep.fused_parameter_groups, 1);
+
+        // Exercise HLO `1/(1+exp(-x))` SiLU + TensorFlow `ReluGrad` `compare -> select -> dot`
+        let mut tf_silu_hlo = HloModuleProto {
+            name: String::from("tf_relu_and_decomp_silu"),
+            computations: vec![
+                HloComputationProto {
+                    name: String::from("decomp_silu"),
+                    instructions: vec![
+                        HloInstructionProto {
+                            id: 1,
+                            opcode: String::from("exponential"),
+                            ..HloInstructionProto::default()
+                        },
+                        HloInstructionProto {
+                            id: 2,
+                            opcode: String::from("divide"),
+                            operand_ids: vec![1],
+                            ..HloInstructionProto::default()
+                        },
+                        HloInstructionProto {
+                            id: 3,
+                            opcode: String::from("multiply"),
+                            operand_ids: vec![2],
+                            ..HloInstructionProto::default()
+                        },
+                        HloInstructionProto {
+                            id: 4,
+                            opcode: String::from("dot"),
+                            operand_ids: vec![3],
+                            ..HloInstructionProto::default()
+                        },
+                    ],
+                    ..HloComputationProto::default()
+                },
+                HloComputationProto {
+                    name: String::from("tf_relu_grad"),
+                    instructions: vec![
+                        HloInstructionProto {
+                            id: 10,
+                            opcode: String::from("compare"),
+                            ..HloInstructionProto::default()
+                        },
+                        HloInstructionProto {
+                            id: 11,
+                            opcode: String::from("select"),
+                            operand_ids: vec![10],
+                            ..HloInstructionProto::default()
+                        },
+                        HloInstructionProto {
+                            id: 12,
+                            opcode: String::from("dot"),
+                            operand_ids: vec![11],
+                            ..HloInstructionProto::default()
+                        },
+                    ],
+                    ..HloComputationProto::default()
+                },
+            ],
+            ..HloModuleProto::default()
+        };
+        let tf_rep = MegatronTpBackwardFusionPass.run_on_hlo_module(&mut tf_silu_hlo)?;
+        assert_eq!(tf_rep.fused_swiglu_bwd_blocks, 1);
+        assert_eq!(tf_rep.fused_tf_relu_dual_grad_blocks, 1);
+
+        // Exercise `analyze_framework_backward_bundles` across JAX/TorchDynamo/TF + AdamW donation pairs
+        let mk_b = |opcode: crate::compiler::opcode::TpuOpCode| {
+            crate::compiler::opcode::TpuInstructionBundle {
+                opcode,
+                operand_slots: Vec::new(),
+                output_slot: 0,
+                pc_offset: 0,
+                sync_flag_id: 0,
+                attrs: crate::compiler::opcode::InstructionAttrs::default(),
+            }
+        };
+        let fw_bundles = vec![
+            mk_b(crate::compiler::opcode::TpuOpCode::ExpF32),
+            mk_b(crate::compiler::opcode::TpuOpCode::DivF32),
+            mk_b(crate::compiler::opcode::TpuOpCode::CompareGt),
+            mk_b(crate::compiler::opcode::TpuOpCode::Select),
+            mk_b(crate::compiler::opcode::TpuOpCode::Rsqrt),
+            mk_b(crate::compiler::opcode::TpuOpCode::DotGeneralF32),
+            mk_b(crate::compiler::opcode::TpuOpCode::AddF32),
+            mk_b(crate::compiler::opcode::TpuOpCode::Sqrt),
+            mk_b(crate::compiler::opcode::TpuOpCode::SubF32),
+        ];
+        let small_sh =
+            crate::types::Shape::new(crate::types::ElementType::F32, vec![4], None, None)?;
+        let weight_sh =
+            crate::types::Shape::new(crate::types::ElementType::F32, vec![256, 256], None, None)?;
+        let (fw_bwd_rep, opt_fw) = MegatronTpBackwardFusionPass.analyze_framework_backward_bundles(
+            &fw_bundles,
+            &[
+                small_sh,
+                weight_sh.clone(),
+                weight_sh.clone(),
+                weight_sh.clone(),
+            ],
+            &[weight_sh.clone(), weight_sh.clone(), weight_sh.clone()],
+        );
+        assert_eq!(fw_bwd_rep.fused_swiglu_bwd_blocks, 1);
+        assert_eq!(fw_bwd_rep.fused_tf_relu_dual_grad_blocks, 1);
+        assert_eq!(fw_bwd_rep.fused_rmsnorm_bwd_blocks, 1);
+        assert_eq!(opt_fw.fused_parameter_groups, 1);
+        assert_eq!(opt_fw.donation_pairs.len(), 3);
+
+        let (_, single_pair_opt) = MegatronTpBackwardFusionPass.analyze_framework_backward_bundles(
+            &[
+                mk_b(crate::compiler::opcode::TpuOpCode::Logistic),
+                mk_b(crate::compiler::opcode::TpuOpCode::DotGeneralF32),
+                mk_b(crate::compiler::opcode::TpuOpCode::Sqrt),
+                mk_b(crate::compiler::opcode::TpuOpCode::SubF32),
+            ],
+            std::slice::from_ref(&weight_sh),
+            &[
+                weight_sh.clone(),
+                crate::types::Shape::new(crate::types::ElementType::F32, vec![2], None, None)?,
+                crate::types::Shape::new(crate::types::ElementType::F32, vec![2], None, None)?,
+            ],
+        );
+        assert_eq!(single_pair_opt.fused_parameter_groups, 1);
+        assert_eq!(single_pair_opt.donation_pairs.len(), 1);
+        Ok(())
+    }
+
+    /// Exercises remaining guard combinations in `run_on_hlo_module` and `analyze_framework_backward_bundles`.
+    #[test]
+    fn test_megatron_tp_bwd_select_rsqrt_and_donation_guard_branches() -> LibTpuResult<()> {
+        let mut hlo = HloModuleProto {
+            name: String::from("select_before_max"),
+            computations: vec![HloComputationProto {
+                name: String::from("main"),
+                instructions: vec![
+                    HloInstructionProto {
+                        id: 1,
+                        opcode: String::from("select"),
+                        ..HloInstructionProto::default()
+                    },
+                    HloInstructionProto {
+                        id: 2,
+                        opcode: String::from("maximum"),
+                        ..HloInstructionProto::default()
+                    },
+                ],
+                ..HloComputationProto::default()
+            }],
+            ..HloModuleProto::default()
+        };
+        let hlo_rep = MegatronTpBackwardFusionPass.run_on_hlo_module(&mut hlo)?;
+        assert_eq!(hlo_rep.fused_tf_relu_dual_grad_blocks, 0);
+
+        let mk_b = |opcode: crate::compiler::opcode::TpuOpCode| {
+            crate::compiler::opcode::TpuInstructionBundle {
+                opcode,
+                operand_slots: Vec::new(),
+                output_slot: 0,
+                pc_offset: 0,
+                sync_flag_id: 0,
+                attrs: crate::compiler::opcode::InstructionAttrs::default(),
+            }
+        };
+        let (rep_a, opt_a) = MegatronTpBackwardFusionPass.analyze_framework_backward_bundles(
+            &[
+                mk_b(crate::compiler::opcode::TpuOpCode::Select),
+                mk_b(crate::compiler::opcode::TpuOpCode::AddF32),
+                mk_b(crate::compiler::opcode::TpuOpCode::DotGeneralF32),
+                mk_b(crate::compiler::opcode::TpuOpCode::ExpF32),
+                mk_b(crate::compiler::opcode::TpuOpCode::DotGeneralF32),
+                mk_b(crate::compiler::opcode::TpuOpCode::MulF32),
+            ],
+            &[],
+            &[],
+        );
+        assert_eq!(rep_a.fused_swiglu_bwd_blocks, 0);
+        assert_eq!(rep_a.fused_tf_relu_dual_grad_blocks, 0);
+        assert_eq!(opt_a.fused_parameter_groups, 0);
+
+        let (rep_b, opt_b) = MegatronTpBackwardFusionPass.analyze_framework_backward_bundles(
+            &[
+                mk_b(crate::compiler::opcode::TpuOpCode::Rsqrt),
+                mk_b(crate::compiler::opcode::TpuOpCode::AddF32),
+            ],
+            &[],
+            &[],
+        );
+        assert_eq!(rep_b.fused_rmsnorm_bwd_blocks, 0);
+        assert_eq!(opt_b.fused_parameter_groups, 0);
+
+        let small_sh =
+            crate::types::Shape::new(crate::types::ElementType::F32, vec![4], None, None)?;
+        let weight_sh =
+            crate::types::Shape::new(crate::types::ElementType::F32, vec![256, 256], None, None)?;
+        let rsqrt_sub = [
+            mk_b(crate::compiler::opcode::TpuOpCode::Rsqrt),
+            mk_b(crate::compiler::opcode::TpuOpCode::SubF32),
+        ];
+        let (_, opt_short_out) = MegatronTpBackwardFusionPass.analyze_framework_backward_bundles(
+            &rsqrt_sub,
+            std::slice::from_ref(&weight_sh),
+            std::slice::from_ref(&weight_sh),
+        );
+        assert_eq!(opt_short_out.fused_parameter_groups, 0);
+
+        let (_, opt_no_match) = MegatronTpBackwardFusionPass.analyze_framework_backward_bundles(
+            &rsqrt_sub,
+            std::slice::from_ref(&weight_sh),
+            &[small_sh.clone(), small_sh.clone(), small_sh],
+        );
+        assert_eq!(opt_no_match.fused_parameter_groups, 0);
+        assert_eq!(opt_no_match.donation_pairs.len(), 0);
         Ok(())
     }
 }

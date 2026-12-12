@@ -7,6 +7,138 @@ use super::lexer::TokenSpan;
 use super::opcode::TpuOpCode;
 use crate::types::{ElementType, MemoryLayout, Shape};
 use std::collections::BTreeMap;
+use std::ops::Deref;
+use std::sync::{Arc, OnceLock};
+
+/// Minimum byte threshold (`4 KiB`) for zero-copy [`AlignedTensorSlab`] constant backing.
+///
+/// Non-splat `DenseElementsAttr` and `DenseResourceElementsAttr` constants at or above this size
+/// are backed by a ref-counted byte slab rather than `Vec<f64>` literals or ASCII MLIR arrays.
+pub const ZERO_COPY_DENSE_SLAB_MIN_BYTES: usize = 4096;
+
+/// Minimum byte threshold (`64 KiB`) above which opaque weight slabs bypass element-by-element
+/// `f64` constant folding unless consumed by scalar or shape-metadata operations.
+pub const OPAQUE_WEIGHT_FOLD_SKIP_BYTES: usize = 65_536;
+
+/// Ref-counted raw tensor byte slab with lazy `Blake3` content hashing (`AlignedTensorSlab`).
+///
+/// Eliminates multi-hundred-MiB constant copying, ASCII text formatting, `Vec<f64>` unpacking,
+/// and deep `InstructionAttrs` cloning during `PJRT_Client_Compile` on multi-billion-parameter
+/// LLM training graphs (`--llm-hidden-dim={4096,8192,16384}`).
+#[derive(Clone, Default)]
+pub struct AlignedTensorSlab {
+    /// Shared immutable little-endian tensor byte storage.
+    bytes: Arc<Vec<u8>>,
+    /// Lazily computed 256-bit `Blake3` content hash for `O(1)` CSE and resident hashing.
+    blake3_digest: Arc<OnceLock<[u8; 32]>>,
+}
+
+impl AlignedTensorSlab {
+    /// Wraps an owned `Vec<u8>` buffer in a ref-counted [`AlignedTensorSlab`] without copying.
+    ///
+    /// # Arguments
+    ///
+    /// * `bytes` - Owned little-endian tensor payload bytes.
+    #[must_use]
+    pub fn from_vec(bytes: Vec<u8>) -> Self {
+        Self {
+            bytes: Arc::new(bytes),
+            blake3_digest: Arc::new(OnceLock::new()),
+        }
+    }
+
+    /// Copies `slice` once into a ref-counted [`AlignedTensorSlab`].
+    ///
+    /// # Arguments
+    ///
+    /// * `slice` - Borrowed little-endian tensor payload bytes.
+    #[must_use]
+    pub fn from_slice(slice: &[u8]) -> Self {
+        Self::from_vec(slice.to_vec())
+    }
+
+    /// Returns the underlying tensor payload byte slice.
+    #[inline]
+    #[must_use]
+    pub fn as_slice(&self) -> &[u8] {
+        self.bytes.as_slice()
+    }
+
+    /// Returns the byte length of this tensor slab.
+    #[inline]
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.bytes.len()
+    }
+
+    /// Returns `true` when this tensor slab contains zero bytes.
+    #[inline]
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.bytes.is_empty()
+    }
+
+    /// Returns `true` when `self` and `other` share the exact same `Arc<Vec<u8>>` allocation.
+    ///
+    /// # Arguments
+    ///
+    /// * `other` - Other [`AlignedTensorSlab`] to compare pointers against.
+    #[inline]
+    #[must_use]
+    pub fn arc_ptr_eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.bytes, &other.bytes)
+    }
+
+    /// Computes (or returns the cached) 256-bit `Blake3` content hash of this slab.
+    #[must_use]
+    pub fn content_hash_blake3(&self) -> [u8; 32] {
+        *self
+            .blake3_digest
+            .get_or_init(|| *blake3::hash(self.bytes.as_slice()).as_bytes())
+    }
+}
+
+impl Deref for AlignedTensorSlab {
+    type Target = [u8];
+
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        self.as_slice()
+    }
+}
+
+impl AsRef<[u8]> for AlignedTensorSlab {
+    #[inline]
+    fn as_ref(&self) -> &[u8] {
+        self.as_slice()
+    }
+}
+
+impl std::fmt::Debug for AlignedTensorSlab {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AlignedTensorSlab")
+            .field("len", &self.bytes.len())
+            .field("hash_initialized", &self.blake3_digest.get().is_some())
+            .finish()
+    }
+}
+
+impl PartialEq for AlignedTensorSlab {
+    fn eq(&self, other: &Self) -> bool {
+        if Arc::ptr_eq(&self.bytes, &other.bytes) {
+            return true;
+        }
+        if self.bytes.len() != other.bytes.len() {
+            return false;
+        }
+        if self.bytes.len() >= ZERO_COPY_DENSE_SLAB_MIN_BYTES {
+            return self.content_hash_blake3() == other.content_hash_blake3();
+        }
+        self.bytes == other.bytes
+    }
+}
+
+impl Eq for AlignedTensorSlab {}
 
 /// Supported MLIR and XLA HLO dialect namespaces recognized by the recursive-descent AST parser.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -938,6 +1070,13 @@ pub enum MlirAttribute {
     DenseBoolArray(Vec<bool>),
     /// Dense multi-dimensional tensor literal (`dense<...>`).
     DenseElements(DenseElementsAttr),
+    /// Zero-copy ref-counted constant slab (`>= 4 KiB`) borrowed from MLIR bytecode or `asm_resource_blob`.
+    BorrowedDenseSlab {
+        /// Shared immutable little-endian tensor byte slab with lazy `Blake3` content digest.
+        slab: AlignedTensorSlab,
+        /// Optional ranked tensor type attached to the constant attribute.
+        tensor_type: Option<RankedTensorType>,
+    },
     /// External dense resource handle (`dense_resource<__elided__>`).
     DenseResource(String),
     /// Nested attribute dictionary (`{key = val, ...}`).
@@ -1177,6 +1316,9 @@ impl MlirAttribute {
                         .join(", ");
                     format!("dense<[{joined}]>")
                 }
+            }
+            Self::BorrowedDenseSlab { slab, .. } => {
+                format!("dense_resource<__libtpu_slab_len_{}>", slab.len())
             }
             Self::Dictionary(map) => {
                 let entries = map
@@ -1513,4 +1655,39 @@ pub struct AstModule {
     pub hlo_computations: Vec<HloComputationAst>,
     /// Source span of the module.
     pub span: TokenSpan,
+}
+
+#[cfg(test)]
+#[cfg_attr(coverage_nightly, coverage(off))]
+mod tests {
+    //! Unit tests for [`AlignedTensorSlab`] equality, `AsRef`, and [`MlirAttribute::BorrowedDenseSlab`] formatting.
+    use super::*;
+
+    /// Verifies [`AlignedTensorSlab`] `AsRef<[u8]>`, `PartialEq` across unequal, small, and `>= 4 KiB` slabs,
+    /// and [`MlirAttribute::to_mlir_string`] on [`MlirAttribute::BorrowedDenseSlab`].
+    #[test]
+    fn test_aligned_tensor_slab_traits_and_borrowed_attr_formatting() {
+        let small_a = AlignedTensorSlab::from_slice(&[1, 2, 3, 4]);
+        let small_b = AlignedTensorSlab::from_slice(&[1, 2, 3, 4]);
+        let small_c = AlignedTensorSlab::from_slice(&[1, 2, 3, 5]);
+        let diff_len = AlignedTensorSlab::from_slice(&[1, 2, 3]);
+        assert_eq!(
+            <AlignedTensorSlab as AsRef<[u8]>>::as_ref(&small_a),
+            &[1, 2, 3, 4]
+        );
+        assert_eq!(small_a.clone(), small_a);
+        assert_eq!(small_a, small_b);
+        assert_ne!(small_a, small_c);
+        assert_ne!(small_a, diff_len);
+
+        let large_a = AlignedTensorSlab::from_vec(vec![7_u8; ZERO_COPY_DENSE_SLAB_MIN_BYTES]);
+        let large_b = AlignedTensorSlab::from_vec(vec![7_u8; ZERO_COPY_DENSE_SLAB_MIN_BYTES]);
+        assert_eq!(large_a, large_b);
+
+        let attr = MlirAttribute::BorrowedDenseSlab {
+            slab: small_a,
+            tensor_type: None,
+        };
+        assert_eq!(attr.to_mlir_string(), "dense_resource<__libtpu_slab_len_4>");
+    }
 }

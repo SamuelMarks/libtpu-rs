@@ -46,15 +46,18 @@ pub use flash_attention::{
     try_convert_fast_float_bytes,
 };
 pub use simd_microkernels::{
-    bf16_to_f8e4m3fn_lut, build_f8e4m3fn_to_f32_lut, build_f8e5m2_to_f32_lut,
-    convert_bf16_bytes_to_f8e4m3fn_fast, convert_f32_bytes_to_f8e4m3fn_fast, decode_f8e4m3fn_lut,
-    decode_f8e5m2_lut, dispatch_packed_bf16_pair_microkernel_checked,
-    dispatch_packed_microkernel_checked, f8e4m3fn_to_bf16_u16_lut, f8e4m3fn_to_f32_lut,
-    f8e5m2_to_bf16_u16_lut, f8e5m2_to_f32_lut, microkernel_bf16_pair_portable_12x32,
+    AmxTileConfigPalette1, ScopedAmxTileSession, bf16_to_f8e4m3fn_lut, build_f8e4m3fn_to_f32_lut,
+    build_f8e5m2_to_f32_lut, convert_bf16_bytes_to_f8e4m3fn_fast,
+    convert_f32_bytes_to_f8e4m3fn_fast, decode_f8e4m3fn_lut, decode_f8e5m2_lut,
+    detect_aarch64_feat_bf16, dispatch_amx_bf16_32x32_tile_checked, dispatch_bfmmla_2x4x2_tile,
+    dispatch_packed_bf16_pair_microkernel_checked, dispatch_packed_microkernel_checked,
+    f8e4m3fn_to_bf16_u16_lut, f8e4m3fn_to_f32_lut, f8e5m2_to_bf16_u16_lut, f8e5m2_to_f32_lut,
+    invoke_os_amx_xtiledata_arch_prctl, microkernel_amx_bf16_32x32_portable,
+    microkernel_bf16_pair_portable_12x32, microkernel_bfmmla_2x4x2_portable,
     microkernel_generic_portable, microkernel_scalar_portable_4x8,
-    quantize_f32_slice_to_bf16_bytes_with_isa, threefry2x32_planar_u32_with_isa,
-    threefry2x32_scalar_pair, unpack_bf16_bytes_to_f32_with_isa, unpack_f8e4m3fn_slice_to_f32,
-    unpack_f8e5m2_slice_to_f32, unpack_fp8_to_bf16_u16_with_isa,
+    probe_x86_amx_bf16_cpuid_and_xcr0, quantize_f32_slice_to_bf16_bytes_with_isa,
+    threefry2x32_planar_u32_with_isa, threefry2x32_scalar_pair, unpack_bf16_bytes_to_f32_with_isa,
+    unpack_f8e4m3fn_slice_to_f32, unpack_f8e5m2_slice_to_f32, unpack_fp8_to_bf16_u16_with_isa,
     validate_bf16_pair_microkernel_bounds, validate_microkernel_panel_bounds,
 };
 pub use tiled_gemm::{

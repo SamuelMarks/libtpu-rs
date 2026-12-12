@@ -112,6 +112,40 @@ pub(crate) unsafe fn alloc_multislice_config_handle(
     })
 }
 
+/// Computes `(global_torus_bounds, pod_coordinates)` for a [`PJRT_MultiSlice_Config`] snapshot
+/// and [`libtpu_core::types::TpuGeneration`] (`Phase 4` §7.2).
+///
+/// # Arguments
+///
+/// * `ms` - Resolved [`PJRT_MultiSlice_Config`] snapshot.
+/// * `generation` - Target [`libtpu_core::types::TpuGeneration`].
+///
+/// # Errors
+///
+/// Returns [`LibTpuError`] if host or per-host chip counts are zero.
+pub(crate) fn discover_pod_coordinates_for_config(
+    ms: &PJRT_MultiSlice_Config,
+    generation: libtpu_core::types::TpuGeneration,
+) -> Result<
+    (
+        libtpu_core::types::ChipCoordinates,
+        Vec<libtpu_core::types::MultiSlicePodCoordinate>,
+    ),
+    LibTpuError,
+> {
+    let hosts_u32 = u32::try_from(ms.num_hosts.max(1)).unwrap_or(1);
+    let pod_hosts = libtpu_core::types::PodHostCount::new(hosts_u32)?;
+    let total_devs = ms.num_devices_per_slice.max(hosts_u32) as usize;
+    let chips_per_host = (total_devs / (hosts_u32 as usize)).max(1);
+    let sid = libtpu_core::types::SliceId(ms.slice_id);
+    libtpu_core::distributed::MultiHostTopologyHandshake::discover_multi_slice_pod_coordinates(
+        sid,
+        generation,
+        pod_hosts,
+        chips_per_host,
+    )
+}
+
 /// Strongly-typed handler for [`PJRT_MultiSlice_Config_Destroy`].
 ///
 /// # Arguments
@@ -1482,8 +1516,12 @@ unsafe fn handle_megascale_discover_slices(
             reason: String::from("unregistered PJRT_Megascale_ClientContext handle"),
         });
     }
-    // SAFETY: Passing null topology uses global defaults.
-    args.multi_slice_config = unsafe { alloc_multislice_config_handle(ptr::null()) };
+    // SAFETY: Passing null topology uses global defaults, returning a valid live handle.
+    let handle = unsafe { alloc_multislice_config_handle(ptr::null()) };
+    // SAFETY: `handle` was freshly allocated by `alloc_multislice_config_handle` and is valid.
+    let _ =
+        discover_pod_coordinates_for_config(unsafe { &*handle }, global_init_config().generation)?;
+    args.multi_slice_config = handle;
     Ok(())
 }
 
@@ -1686,5 +1724,49 @@ pub unsafe extern "C" fn PJRT_Megascale_GlobalBarrier(
             raw_args,
             handle_megascale_global_barrier,
         )
+    }
+}
+
+#[cfg(test)]
+#[cfg_attr(coverage_nightly, coverage(off))]
+mod phase4_pod_tests {
+    use super::*;
+
+    #[test]
+    fn test_discover_pod_coordinates_for_multislice_configs() -> Result<(), LibTpuError> {
+        for (gen_hw, hosts, devs, exp_bounds) in [
+            (
+                libtpu_core::types::TpuGeneration::V4,
+                16_i32,
+                64_u32,
+                libtpu_core::types::ChipCoordinates::new(4, 4, 4),
+            ),
+            (
+                libtpu_core::types::TpuGeneration::V5p,
+                16_i32,
+                64_u32,
+                libtpu_core::types::ChipCoordinates::new(4, 4, 4),
+            ),
+            (
+                libtpu_core::types::TpuGeneration::V6e,
+                64_i32,
+                256_u32,
+                libtpu_core::types::ChipCoordinates::new(16, 16, 1),
+            ),
+        ] {
+            let ms = PJRT_MultiSlice_Config {
+                num_slices: 2,
+                slice_id: 1,
+                num_devices_per_slice: devs,
+                incarnation_id: 77,
+                local_host_id: 0,
+                num_hosts: hosts,
+            };
+            let (bounds, coords) = discover_pod_coordinates_for_config(&ms, gen_hw)?;
+            assert_eq!(bounds, exp_bounds);
+            assert_eq!(coords.len(), devs as usize);
+        }
+        assert!(resolve_multislice_config(ptr::dangling::<PJRT_MultiSlice_Config>()).is_err());
+        Ok(())
     }
 }

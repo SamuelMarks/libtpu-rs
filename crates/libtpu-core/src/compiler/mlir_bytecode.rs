@@ -13,7 +13,7 @@ pub mod vhlo;
 
 pub use builtin::{BuiltinAttrCode, BuiltinCustomAttr, BuiltinCustomType, BuiltinTypeCode};
 pub use dialects::{SdyAttrCode, SdyCustomAttr, TpuMosaicBytecodeCode, TpuMosaicCustomEntry};
-pub use llvm_v6::decode_llvm_mlir_v6_to_text;
+pub use llvm_v6::{decode_llvm_mlir_v6_to_text, decode_llvm_mlir_v6_with_slabs};
 pub use stream::{
     DialectBytecodeReader, DialectBytecodeWriter, MLIR_ALIGNMENT_BYTE, MLIR_MAX_BYTECODE_VERSION,
     MLIR_MIN_BYTECODE_VERSION, MlirSectionId, OpEncodingMask,
@@ -3533,28 +3533,36 @@ impl BuiltinDialectAttrTypeDecoder {
                 is_splat,
                 raw_bytes,
             } => {
-                let mut values_f64: Vec<f64> = raw_bytes
-                    .chunks_exact(4)
-                    .map(|chunk| {
-                        let mut arr = [0_u8; 4];
-                        arr.copy_from_slice(chunk);
-                        f64::from(f32::from_le_bytes(arr))
+                let tensor_type = Some(RankedTensorType {
+                    dims: dims.iter().map(|&d| DimensionSize::Static(d)).collect(),
+                    element_type: *element_type,
+                    encoding: None,
+                    layout: None,
+                });
+                if !*is_splat && raw_bytes.len() >= super::ast::ZERO_COPY_DENSE_SLAB_MIN_BYTES {
+                    Some(MlirAttribute::BorrowedDenseSlab {
+                        slab: super::ast::AlignedTensorSlab::from_slice(raw_bytes),
+                        tensor_type,
                     })
-                    .collect();
-                if values_f64.is_empty() {
-                    values_f64.push(0.0);
+                } else {
+                    let mut values_f64: Vec<f64> = raw_bytes
+                        .chunks_exact(4)
+                        .map(|chunk| {
+                            let mut arr = [0_u8; 4];
+                            arr.copy_from_slice(chunk);
+                            f64::from(f32::from_le_bytes(arr))
+                        })
+                        .collect();
+                    if values_f64.is_empty() {
+                        values_f64.push(0.0);
+                    }
+                    Some(MlirAttribute::DenseElements(DenseElementsAttr {
+                        values_f64,
+                        raw_bytes: Some(raw_bytes.clone()),
+                        is_splat: *is_splat,
+                        tensor_type,
+                    }))
                 }
-                Some(MlirAttribute::DenseElements(DenseElementsAttr {
-                    values_f64,
-                    raw_bytes: Some(raw_bytes.clone()),
-                    is_splat: *is_splat,
-                    tensor_type: Some(RankedTensorType {
-                        dims: dims.iter().map(|&d| DimensionSize::Static(d)).collect(),
-                        element_type: *element_type,
-                        encoding: None,
-                        layout: None,
-                    }),
-                }))
             }
             BinaryAttrTypeEntry::DenseResourceAttr { resource_index, .. } => Some(
                 MlirAttribute::DenseResource(format!("res_{resource_index}")),
@@ -3924,5 +3932,46 @@ impl UpstreamMlirIrSectionWriter {
     #[must_use]
     pub fn write_ast_module(module: &super::ast::AstModule, version: u64) -> Vec<u8> {
         MlirBytecodeHeader::encode_from_ast(module, version)
+    }
+}
+
+#[cfg(test)]
+#[cfg_attr(coverage_nightly, coverage(off))]
+mod tests {
+    //! Unit tests for void-result AST bytecode encoding and `>= 4 KiB` `DenseElementsAttr` slab decoding.
+    use super::*;
+    use crate::compiler::ast::{MlirAttribute, ZERO_COPY_DENSE_SLAB_MIN_BYTES};
+    use crate::compiler::parser::parse_mlir_ast_module;
+    use crate::types::ElementType;
+
+    /// Verifies [`MlirBytecodeHeader::encode_from_ast_module`] handles zero-result operations and
+    /// [`BuiltinDialectAttrTypeDecoder::decode_attribute`] yields [`MlirAttribute::BorrowedDenseSlab`]
+    /// for non-splat `>= 4 KiB` `DenseElementsAttr` payloads.
+    #[test]
+    fn test_void_result_encoding_and_large_dense_elements_slab_decode() -> LibTpuResult<()> {
+        let mlir = r#"
+module @void_op_bc {
+  func.func public @main(%x: tensor<4xf32>) -> tensor<4xf32> {
+    "stablehlo.custom_call"(%x) {call_target_name = "side_effect"} : (tensor<4xf32>) -> ()
+    return %x : tensor<4xf32>
+  }
+}
+"#;
+        let ast = parse_mlir_ast_module(mlir)?;
+        let encoded = MlirBytecodeHeader::encode_from_ast_module(&ast);
+        assert!(encoded.starts_with(b"ML\xefR"));
+
+        let entry = BinaryAttrTypeEntry::DenseElementsAttr {
+            dims: vec![1024],
+            element_type: ElementType::F32,
+            is_splat: false,
+            raw_bytes: vec![0x3F_u8; ZERO_COPY_DENSE_SLAB_MIN_BYTES],
+        };
+        let decoded = BuiltinDialectAttrTypeDecoder::decode_attribute(&entry, &[], &[]);
+        assert!(matches!(
+            decoded,
+            Some(MlirAttribute::BorrowedDenseSlab { .. })
+        ));
+        Ok(())
     }
 }

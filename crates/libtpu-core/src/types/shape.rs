@@ -858,6 +858,56 @@ impl LogSumExpScratchSlot {
     }
 }
 
+/// Byte offset into an MLIR bytecode `asm_resource_blob` / `DenseElementsAttr` payload section (`DenseResourceBlobOffset`).
+#[repr(transparent)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Display, From, Into, Add)]
+#[display("mlir_blob+{_0:#x}")]
+pub struct DenseResourceBlobOffset(pub usize);
+
+impl DenseResourceBlobOffset {
+    /// Returns the raw byte offset as `usize`.
+    #[must_use]
+    pub const fn as_usize(self) -> usize {
+        self.0
+    }
+}
+
+/// Power-of-two byte alignment declaration inside an MLIR `dense_resource<...>` blob header (`DenseResourceAlignment`).
+#[repr(transparent)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Display, From, Into)]
+#[display("align_{_0}B")]
+pub struct DenseResourceAlignment(pub usize);
+
+impl DenseResourceAlignment {
+    /// Validates a non-zero power-of-two MLIR resource alignment (`1..=4096`).
+    ///
+    /// # Arguments
+    ///
+    /// * `align_bytes` - Declared byte alignment from the MLIR resource header.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LibTpuError::MlirDenseResourceBorrowError`] if `align_bytes` is zero, not a power of two, or `> 4096`.
+    pub fn new(align_bytes: usize) -> LibTpuResult<Self> {
+        if align_bytes == 0 || !align_bytes.is_power_of_two() || align_bytes > 4096 {
+            return Err(LibTpuError::mlir_dense_resource_borrow_error(
+                String::from("<alignment>"),
+                64,
+                align_bytes,
+                align_bytes,
+                format!("DenseResourceAlignment {align_bytes} must be a power of two in 1..=4096"),
+            ));
+        }
+        Ok(Self(align_bytes))
+    }
+
+    /// Returns the validated byte alignment as `usize`.
+    #[must_use]
+    pub const fn as_usize(self) -> usize {
+        self.0
+    }
+}
+
 #[cfg(test)]
 #[allow(clippy::cognitive_complexity, clippy::too_many_lines)]
 #[cfg_attr(coverage_nightly, coverage(off))]
@@ -1036,5 +1086,19 @@ mod tests {
         assert_eq!(lse.as_u32(), 5);
         assert_eq!(u32::from(lse), 5);
         assert_eq!(lse.to_string(), "lse_slot_5");
+
+        let boff = DenseResourceBlobOffset::from(64_usize) + DenseResourceBlobOffset(64);
+        assert_eq!(boff.as_usize(), 128);
+        assert_eq!(usize::from(boff), 128);
+        assert_eq!(boff.to_string(), "mlir_blob+0x80");
+
+        assert!(DenseResourceAlignment::new(0).is_err());
+        assert!(DenseResourceAlignment::new(3).is_err());
+        assert!(DenseResourceAlignment::new(8192).is_err());
+        let dalign = DenseResourceAlignment::new(64).unwrap_or(DenseResourceAlignment(1));
+        assert_eq!(dalign.as_usize(), 64);
+        assert_eq!(usize::from(dalign), 64);
+        assert_eq!(DenseResourceAlignment::from(64_usize), dalign);
+        assert_eq!(dalign.to_string(), "align_64B");
     }
 }

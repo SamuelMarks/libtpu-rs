@@ -22,8 +22,9 @@ pub use self::isel::{
 };
 pub use self::packer::{LloPackedProgram, LloVliwBundlePacker};
 pub use self::pipeliner::{
-    FlashAttentionBackwardVliwPlan, SoftwarePipelinedLoop, SwingModuloPipeliner,
-    UnelidedFullMatrixPipelinePlan, UnelidedOutputDowncastKind, UnelidedVpuEpilogueKind,
-    evaluate_unelided_mxu_pipeline_reference,
+    DualTensorCoreSpatialPartition, FlashAttentionBackwardVliwPlan, SoftwarePipelinedLoop,
+    SwingModuloPipeliner, UnelidedFullMatrixPipelinePlan, UnelidedOutputDowncastKind,
+    UnelidedVpuEpilogueKind, evaluate_unelided_mxu_pipeline_reference,
+    execute_dual_tc_partitioned_unelided_gemm,
 };
 pub use self::regalloc::{LloBankCapacities, LloRegisterAllocator};

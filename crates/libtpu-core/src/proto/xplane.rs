@@ -247,3 +247,234 @@ impl TpuInputPipelineAnalysisResultProto {
         Self::decode_proto(bytes)
     }
 }
+
+/// Ensures `/sparsecore:SC:0..3` planes exist in `xspace` with calibrated PLL frequency metadata.
+///
+/// # Arguments
+///
+/// * `xspace` - Mutable [`XSpaceProto`] receiving any missing `/sparsecore:SC:0..3` planes.
+/// * `calibration` - BAR0 [`crate::hal::PmuRingCalibrationSnapshot`] providing monotonic & PLL anchors.
+/// * `step_id` - Monotonic `Stepwatch` training step identifier.
+/// * `duration_ps` - Calibrated step duration in picoseconds.
+fn ensure_sparsecore_planes(
+    xspace: &mut XSpaceProto,
+    calibration: &crate::hal::PmuRingCalibrationSnapshot,
+    step_id: u64,
+    duration_ps: i64,
+) {
+    let mut next_plane_id = xspace
+        .planes
+        .iter()
+        .map(|p| p.id)
+        .max()
+        .unwrap_or(0)
+        .saturating_add(1);
+    for sc_idx in 0_u8..4_u8 {
+        let sc_plane_name = format!("/sparsecore:SC:{sc_idx}");
+        if !xspace.planes.iter().any(|p| p.name == sc_plane_name) {
+            let mut event_metadata = std::collections::BTreeMap::new();
+            event_metadata.insert(
+                500,
+                XEventMetadataProto {
+                    id: 500,
+                    name: format!("stepwatch_step_{step_id}"),
+                    metadata: Vec::new(),
+                    display_name: format!("Stepwatch Step {step_id}"),
+                    stats: Vec::new(),
+                    child_id: Vec::new(),
+                },
+            );
+            let mut stat_metadata = std::collections::BTreeMap::new();
+            stat_metadata.insert(
+                501,
+                XStatMetadataProto {
+                    id: 501,
+                    name: String::from("pmu_pll_frequency_khz"),
+                    description: String::from("Calibrated BAR0 PLL frequency in kHz"),
+                },
+            );
+            xspace.planes.push(XPlaneProto {
+                id: next_plane_id,
+                name: sc_plane_name.clone(),
+                lines: vec![XLineProto {
+                    id: i64::from(sc_idx),
+                    display_id: i64::from(sc_idx),
+                    name: sc_plane_name,
+                    display_name: format!("SparseCore Subcore {sc_idx}"),
+                    timestamp_ns: i64::try_from(calibration.host_monotonic_anchor_ns)
+                        .unwrap_or(i64::MAX),
+                    duration_ps,
+                    events: Vec::new(),
+                }],
+                event_metadata,
+                stat_metadata,
+                stats: vec![XStatProto {
+                    metadata_id: 501,
+                    value: Some(x_stat::Value::Uint64Value(u64::from(
+                        calibration.pll_frequency_khz.0,
+                    ))),
+                }],
+            });
+            next_plane_id = next_plane_id.saturating_add(1);
+        }
+    }
+}
+
+/// Correlates multi-slice TPU, `SparseCore`, and ICI timelines with `Stepwatch` and `MegaScale`.
+///
+/// Synchronizes `/device:TPU:0..N`, `/sparsecore:SC:0..3`, and `/ici:Router` [`XPlaneProto`]
+/// timelines inside `xspace` with `Stepwatch` step markers and an optional
+/// `MegascaleErrorDigestEvent` using a calibrated BAR0 [`crate::hal::PmuRingCalibrationSnapshot`].
+///
+/// # Arguments
+///
+/// * `xspace` - Mutable [`XSpaceProto`] receiving calibrated `/sparsecore:SC:0..3` planes and step markers.
+/// * `calibration` - BAR0 [`crate::hal::PmuRingCalibrationSnapshot`] providing rational picosecond anchors.
+/// * `step_id` - Monotonic `Stepwatch` training step identifier.
+/// * `step_start_cycle` - BAR0 cycle counter at `Stepwatch` step entry.
+/// * `step_duration_cycles` - BAR0 cycle duration of the step.
+/// * `megascale_digest_cause` - Optional `MegascaleErrorDigestEvent` `potential_cause` annotation.
+///
+/// # Errors
+///
+/// Returns [`crate::error::LibTpuError::PmuSiliconRingCalibrationError`] if rational picosecond
+/// conversion overflows or `calibration` has a zero denominator.
+pub fn correlate_xspace_timelines_with_stepwatch_and_megascale(
+    xspace: &mut XSpaceProto,
+    calibration: &crate::hal::PmuRingCalibrationSnapshot,
+    step_id: u64,
+    step_start_cycle: crate::types::PmuCycleCount,
+    step_duration_cycles: crate::types::PmuCycleCount,
+    megascale_digest_cause: Option<&str>,
+) -> LibTpuResult<()> {
+    let offset_ps = calibration.calibrated_event_offset_ps(step_start_cycle)?;
+    let duration_ps_u64 = calibration.checked_cycles_to_picoseconds(step_duration_cycles)?;
+    let duration_ps = i64::try_from(duration_ps_u64).unwrap_or(i64::MAX);
+    ensure_sparsecore_planes(xspace, calibration, step_id, duration_ps);
+
+    for plane in &mut xspace.planes {
+        let is_correlated_target = plane.name.starts_with("/device:TPU:")
+            || plane.name.starts_with("/sparsecore:SC:")
+            || plane.name == "/ici:Router";
+        if !is_correlated_target {
+            continue;
+        }
+        plane
+            .event_metadata
+            .entry(500)
+            .or_insert_with(|| XEventMetadataProto {
+                id: 500,
+                name: format!("stepwatch_step_{step_id}"),
+                metadata: Vec::new(),
+                display_name: format!("Stepwatch Step {step_id}"),
+                stats: Vec::new(),
+                child_id: Vec::new(),
+            });
+        plane
+            .stat_metadata
+            .entry(502)
+            .or_insert_with(|| XStatMetadataProto {
+                id: 502,
+                name: String::from("megascale_error_cause"),
+                description: String::from("Correlated MegascaleErrorDigestEvent potential_cause"),
+            });
+        let mut ev_stats = Vec::new();
+        if let Some(cause) = megascale_digest_cause {
+            ev_stats.push(XStatProto {
+                metadata_id: 502,
+                value: Some(x_stat::Value::StrValue(String::from(cause))),
+            });
+        }
+        if let Some(first_line) = plane.lines.first_mut() {
+            first_line.events.push(XEventProto {
+                metadata_id: 500,
+                duration_ps,
+                stats: ev_stats,
+                data: Some(x_event::Data::OffsetPs(offset_ps)),
+            });
+            first_line.duration_ps = first_line.duration_ps.max(duration_ps);
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+#[cfg_attr(coverage_nightly, coverage(off))]
+mod tests {
+    use super::*;
+    use crate::hal::{PmuRingCalibrationPort, SimulatedPmuRingCalibrationPort};
+    use crate::types::{DeviceId, PmuCycleCount, TpuGeneration};
+
+    #[test]
+    fn test_phase5_correlate_xspace_timelines_with_stepwatch_and_megascale() -> LibTpuResult<()> {
+        let port = SimulatedPmuRingCalibrationPort::default();
+        let cal = port.calibrate_pmu_ring(DeviceId(0), TpuGeneration::V5p)?;
+        let mut xspace = XSpaceProto {
+            planes: vec![
+                XPlaneProto {
+                    id: 1,
+                    name: String::from("/device:TPU:0"),
+                    lines: vec![XLineProto {
+                        id: 0,
+                        display_id: 0,
+                        name: String::from("TensorCore 0"),
+                        display_name: String::from("TensorCore 0"),
+                        timestamp_ns: 1_000_000,
+                        duration_ps: 0,
+                        events: Vec::new(),
+                    }],
+                    ..XPlaneProto::default()
+                },
+                XPlaneProto {
+                    id: 2,
+                    name: String::from("/ici:Router"),
+                    lines: vec![XLineProto {
+                        id: 0,
+                        display_id: 0,
+                        name: String::from("ICI Port 0"),
+                        display_name: String::from("ICI Port 0"),
+                        timestamp_ns: 1_000_000,
+                        duration_ps: 0,
+                        events: Vec::new(),
+                    }],
+                    ..XPlaneProto::default()
+                },
+                XPlaneProto {
+                    id: 3,
+                    name: String::from("/host:CPU"),
+                    lines: Vec::new(),
+                    ..XPlaneProto::default()
+                },
+                XPlaneProto {
+                    id: 4,
+                    name: String::from("/device:TPU:1"),
+                    lines: Vec::new(),
+                    ..XPlaneProto::default()
+                },
+            ],
+            errors: Vec::new(),
+            warnings: Vec::new(),
+            hostnames: Vec::new(),
+        };
+        correlate_xspace_timelines_with_stepwatch_and_megascale(
+            &mut xspace,
+            &cal,
+            7,
+            PmuCycleCount(1_950),
+            PmuCycleCount(950_000),
+            Some("OPTICAL_ICI_LINK_DEGRADED"),
+        )?;
+        // Repeat call exercises existing `/sparsecore:SC:0..3` branch + `None` cause branch
+        correlate_xspace_timelines_with_stepwatch_and_megascale(
+            &mut xspace,
+            &cal,
+            8,
+            PmuCycleCount(2_900),
+            PmuCycleCount(950),
+            None,
+        )?;
+        assert!(xspace.planes.iter().any(|p| p.name == "/sparsecore:SC:0"));
+        assert!(xspace.planes.iter().any(|p| p.name == "/sparsecore:SC:3"));
+        Ok(())
+    }
+}

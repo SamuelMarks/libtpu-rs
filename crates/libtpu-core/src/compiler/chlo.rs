@@ -13,7 +13,7 @@ use super::ast::{
 use super::lexer::TokenSpan;
 use super::opcode::TpuOpCode;
 use super::parser::classify_ast_operation;
-use crate::types::ElementType;
+use crate::types::{ElementType, TpuGeneration, VpuDenormalFlushMode};
 use std::collections::BTreeMap;
 
 /// Monotonic SSA temporary counter used during `chlo` -> `stablehlo` multi-op expansion.
@@ -1238,6 +1238,81 @@ pub fn decompose_chlo_module_with_mode(module: &mut AstModule, direct_eup_loweri
     }
 }
 
+/// Canonical MLIR attribute key recording the generation's [`VpuDenormalFlushMode`] on lowered
+/// CHLO and custom Pallas Mosaic VPU operations (`mhlo.vpu_denormal_flush_mode`).
+pub const VPU_DENORMAL_FLUSH_MODE_ATTR_KEY: &str = "mhlo.vpu_denormal_flush_mode";
+
+/// Legalizes `chlo.*` operations and stamps custom Pallas Mosaic / EUP transcendental operations
+/// in `module` with `generation`'s architectural [`VpuDenormalFlushMode`] (`v2`–`v7x`).
+///
+/// # Arguments
+///
+/// * `module` - Mutable [`AstModule`] to legalize and annotate in place.
+/// * `generation` - Target [`TpuGeneration`] (`V2` through `V7x`).
+/// * `direct_eup_lowering` - Whether transcendental `chlo` ops lower directly to single EUP opcodes.
+pub fn decompose_chlo_module_for_generation(
+    module: &mut AstModule,
+    generation: TpuGeneration,
+    direct_eup_lowering: bool,
+) {
+    decompose_chlo_module_with_mode(module, direct_eup_lowering);
+    let flush_mode = VpuDenormalFlushMode::for_pallas_vpu_generation(generation);
+    let attr_val = MlirAttribute::String(flush_mode.to_string());
+    for func in &mut module.functions {
+        stamp_region_vpu_denormal_mode(&mut func.body, &attr_val);
+    }
+    for op in &mut module.top_level_operations {
+        stamp_op_vpu_denormal_mode(op, &attr_val);
+    }
+}
+
+/// Recursively stamps transcendental EUP and `pallas_call` / `tpu_custom_call` operations in `region`
+/// with `flush_attr`.
+///
+/// # Arguments
+///
+/// * `region` - Mutable [`AstRegion`] whose operations are inspected.
+/// * `flush_attr` - Pre-formatted [`MlirAttribute::String`] encoding [`VpuDenormalFlushMode`].
+fn stamp_region_vpu_denormal_mode(region: &mut AstRegion, flush_attr: &MlirAttribute) {
+    for block in &mut region.blocks {
+        for op in &mut block.operations {
+            stamp_op_vpu_denormal_mode(op, flush_attr);
+        }
+    }
+}
+
+/// Stamps `op` (and any nested regions) with [`VPU_DENORMAL_FLUSH_MODE_ATTR_KEY`] when `op` is a
+/// VPU transcendental or custom Pallas Mosaic `custom_call`.
+///
+/// # Arguments
+///
+/// * `op` - Mutable [`AstOperation`] to inspect.
+/// * `flush_attr` - [`MlirAttribute::String`] encoding [`VpuDenormalFlushMode`].
+fn stamp_op_vpu_denormal_mode(op: &mut AstOperation, flush_attr: &MlirAttribute) {
+    for nested in &mut op.regions {
+        stamp_region_vpu_denormal_mode(nested, flush_attr);
+    }
+    let is_vpu_or_pallas = matches!(
+        op.mnemonic.as_str(),
+        "exponential"
+            | "exponential_minus_one"
+            | "log"
+            | "log_plus_one"
+            | "tanh"
+            | "logistic"
+            | "rsqrt"
+            | "divide"
+            | "power"
+            | "custom_call"
+    );
+    if is_vpu_or_pallas {
+        op.attributes.insert(
+            String::from(VPU_DENORMAL_FLUSH_MODE_ATTR_KEY),
+            flush_attr.clone(),
+        );
+    }
+}
+
 /// Decomposes every `chlo.*` operation across all functions, blocks, nested regions, and
 /// top-level operations in `module` into canonical pure-`stablehlo` multi-op sequences.
 ///
@@ -1316,6 +1391,88 @@ module @chlo_cancel_free_eval {
                 .count(),
             3
         );
+
+        // Phase 5 §8.1: Verify `decompose_chlo_module_for_generation` across all 8 generations (V2..=V7x)
+        let pallas_mlir = r#"
+module @pallas_vpu_ftz {
+  func.func @main(%x: tensor<4xf32>) -> tensor<4xf32> {
+    %0 = chlo.asinh %x : tensor<4xf32> -> tensor<4xf32>
+    %1 = "stablehlo.custom_call"(%0) {call_target_name = "tpu_custom_call"} : (tensor<4xf32>) -> tensor<4xf32>
+    return %1 : tensor<4xf32>
+  }
+}
+"#;
+        for tpu_gen in [
+            TpuGeneration::V2,
+            TpuGeneration::V3,
+            TpuGeneration::V4,
+            TpuGeneration::V4Lite,
+            TpuGeneration::V5e,
+            TpuGeneration::V5p,
+            TpuGeneration::V6e,
+            TpuGeneration::V7x,
+        ] {
+            let mut m = parse_mlir_ast_module(pallas_mlir)?;
+            decompose_chlo_module_for_generation(&mut m, tpu_gen, false);
+            let expected_str = VpuDenormalFlushMode::for_pallas_vpu_generation(tpu_gen).to_string();
+            let f_ops = m
+                .functions
+                .first()
+                .and_then(|f| f.body.blocks.first())
+                .map_or(empty, |b| b.operations.as_slice());
+            assert!(f_ops.iter().any(|o| {
+                o.attributes.get(VPU_DENORMAL_FLUSH_MODE_ATTR_KEY)
+                    == Some(&MlirAttribute::String(expected_str.clone()))
+            }));
+        }
+        Ok(())
+    }
+
+    /// Verifies [`decompose_chlo_module_for_generation`] stamps VPU denormal flush mode on
+    /// top-level module operations and operations inside nested regions.
+    #[test]
+    fn test_vpu_denormal_mode_stamping_on_nested_regions_and_top_level_ops() -> LibTpuResult<()> {
+        let nested_mlir = r#"
+module @nested_vpu_ftz {
+  func.func @main(%x: tensor<4xf32>) -> tensor<4xf32> {
+    %0 = "stablehlo.custom_call"(%x) ({
+    ^bb0(%arg: tensor<4xf32>):
+      %e = stablehlo.exponential %arg : tensor<4xf32>
+      stablehlo.return %e : tensor<4xf32>
+    }) {call_target_name = "tpu_custom_call"} : (tensor<4xf32>) -> tensor<4xf32>
+    return %0 : tensor<4xf32>
+  }
+}
+"#;
+        let mut m = parse_mlir_ast_module(nested_mlir)?;
+        if let Some(sample_op) = m
+            .functions
+            .first()
+            .and_then(|f| f.body.blocks.first())
+            .and_then(|b| b.operations.first())
+            .cloned()
+        {
+            m.top_level_operations.push(sample_op);
+        }
+        decompose_chlo_module_for_generation(&mut m, TpuGeneration::V6e, false);
+        let expected = MlirAttribute::String(
+            VpuDenormalFlushMode::for_pallas_vpu_generation(TpuGeneration::V6e).to_string(),
+        );
+        let top_stamped = m
+            .top_level_operations
+            .first()
+            .and_then(|o| o.attributes.get(VPU_DENORMAL_FLUSH_MODE_ATTR_KEY));
+        assert_eq!(top_stamped, Some(&expected));
+        let nested_stamped = m
+            .functions
+            .first()
+            .and_then(|f| f.body.blocks.first())
+            .and_then(|b| b.operations.first())
+            .and_then(|o| o.regions.first())
+            .and_then(|r| r.blocks.first())
+            .and_then(|b| b.operations.first())
+            .and_then(|o| o.attributes.get(VPU_DENORMAL_FLUSH_MODE_ATTR_KEY));
+        assert_eq!(nested_stamped, Some(&expected));
         Ok(())
     }
 }

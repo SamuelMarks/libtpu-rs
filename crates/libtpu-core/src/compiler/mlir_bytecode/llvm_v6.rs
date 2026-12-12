@@ -6,6 +6,9 @@
 //! Section `4` (`kIR`) encodes isolated vs inline region sub-sections.
 
 use super::{MLIR_ALIGNMENT_BYTE, MLIR_BYTECODE_MAGIC, decode_mlir_prefix_varint};
+use crate::compiler::ast::{AlignedTensorSlab, ZERO_COPY_DENSE_SLAB_MIN_BYTES};
+use crate::error::{LibTpuError, LibTpuResult};
+use crate::types::DenseResourceBlobOffset;
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
 
@@ -57,6 +60,10 @@ enum RawV6Attr {
     DenseArray(usize, Vec<u8>),
     /// Raw dense tensor literal (`shaped_ty_idx`, `raw_bytes`).
     DenseElements(usize, Vec<u8>),
+    /// Zero-copy ref-counted dense tensor or `asm_resource_blob` slab (`>= 4 KiB`) (`shaped_ty_idx`, `slab`).
+    DenseSlab(usize, AlignedTensorSlab),
+    /// Unresolved `builtin::DenseResourceElementsAttr` (`shaped_ty_idx`, `resource_handle_idx`).
+    DenseResourceRef(usize, usize),
     /// `stablehlo` comparison direction (`"EQ"`, `"NE"`, `"GE"`, `"GT"`, `"LE"`, `"LT"`).
     CmpDir(&'static str),
     /// `stablehlo` / `vhlo` contraction operand precision (`"DEFAULT"`, `"HIGH"`, `"HIGHEST"`).
@@ -344,8 +351,8 @@ fn read_dict_pairs(cur: &mut &[u8]) -> Option<Vec<(usize, usize)>> {
 /// * `tag` - `VHLO` attribute discriminant tag.
 /// * `cur` - Remaining attribute payload bytes after `tag`.
 /// * `strings` - Decoded Section-0 string table.
-fn decode_vhlo_attr(tag: u64, mut cur: &[u8], strings: &[String]) -> RawV6Attr {
-    match tag {
+fn decode_vhlo_attr(tag: u64, mut cur: &[u8], strings: &[String]) -> LibTpuResult<RawV6Attr> {
+    Ok(match tag {
         1 => RawV6Attr::Array(read_uvarint_list(&mut cur).unwrap_or_default()),
         3 => {
             let d = match decode_mlir_prefix_varint(&mut cur).unwrap_or(0) {
@@ -381,8 +388,21 @@ fn decode_vhlo_attr(tag: u64, mut cur: &[u8], strings: &[String]) -> RawV6Attr {
                 usize::try_from(decode_mlir_prefix_varint(&mut cur).unwrap_or(0)).unwrap_or(0);
             let blen =
                 usize::try_from(decode_mlir_prefix_varint(&mut cur).unwrap_or(0)).unwrap_or(0);
+            if blen >= ZERO_COPY_DENSE_SLAB_MIN_BYTES && cur.len() < blen {
+                return Err(LibTpuError::mlir_dense_resource_borrow_error(
+                    format!("vhlo.tensor_v1_attr[ty={tidx}]"),
+                    0,
+                    blen,
+                    cur.len(),
+                    String::from("Truncated VHLO TensorV1Attr >= 4 KiB constant payload"),
+                ));
+            }
             let raw = cur.get(..blen.min(cur.len())).unwrap_or_default().to_vec();
-            RawV6Attr::DenseElements(tidx, raw)
+            if raw.len() >= ZERO_COPY_DENSE_SLAB_MIN_BYTES {
+                RawV6Attr::DenseSlab(tidx, AlignedTensorSlab::from_vec(raw))
+            } else {
+                RawV6Attr::DenseElements(tidx, raw)
+            }
         }
         17 => {
             let tidx =
@@ -405,7 +425,7 @@ fn decode_vhlo_attr(tag: u64, mut cur: &[u8], strings: &[String]) -> RawV6Attr {
             }
         }
         _ => RawV6Attr::Opaque,
-    }
+    })
 }
 
 /// Decodes a `sdy` custom attribute slice from Section `2`.
@@ -506,22 +526,22 @@ fn decode_stablehlo_attr(tag: u64, mut cur: &[u8]) -> RawV6Attr {
 /// * `dialect` - Dialect name owning the attribute (`"builtin"`, `"vhlo"`, `"sdy"`, `"stablehlo"`).
 /// * `slice` - Raw custom-encoded byte slice for one attribute.
 /// * `strings` - Decoded Section-0 string table.
-fn decode_v6_attr(dialect: &str, slice: &[u8], strings: &[String]) -> RawV6Attr {
+fn decode_v6_attr(dialect: &str, slice: &[u8], strings: &[String]) -> LibTpuResult<RawV6Attr> {
     let mut cur = slice;
     let Ok(tag) = decode_mlir_prefix_varint(&mut cur) else {
-        return RawV6Attr::Opaque;
+        return Ok(RawV6Attr::Opaque);
     };
     if dialect == "vhlo" {
         return decode_vhlo_attr(tag, cur, strings);
     }
     if dialect == "sdy" {
-        return decode_sdy_attr(tag, cur, strings);
+        return Ok(decode_sdy_attr(tag, cur, strings));
     }
     if dialect == "stablehlo" || dialect == "mhlo" {
-        return decode_stablehlo_attr(tag, cur);
+        return Ok(decode_stablehlo_attr(tag, cur));
     }
 
-    match tag {
+    Ok(match tag {
         0 => RawV6Attr::Array(read_uvarint_list(&mut cur).unwrap_or_default()),
         1 => RawV6Attr::Dict(read_dict_pairs(&mut cur).unwrap_or_default()),
         2 | 3 => {
@@ -552,6 +572,13 @@ fn decode_v6_attr(dialect: &str, slice: &[u8], strings: &[String]) -> RawV6Attr 
             let bits = read_svarint(&mut cur).unwrap_or(0) as u64;
             RawV6Attr::FloatBits(tidx, bits)
         }
+        16 => {
+            let tidx =
+                usize::try_from(decode_mlir_prefix_varint(&mut cur).unwrap_or(0)).unwrap_or(0);
+            let ridx =
+                usize::try_from(decode_mlir_prefix_varint(&mut cur).unwrap_or(0)).unwrap_or(0);
+            RawV6Attr::DenseResourceRef(tidx, ridx)
+        }
         17 => {
             let _tidx = decode_mlir_prefix_varint(&mut cur).unwrap_or(0);
             let count =
@@ -566,11 +593,24 @@ fn decode_v6_attr(dialect: &str, slice: &[u8], strings: &[String]) -> RawV6Attr 
                 usize::try_from(decode_mlir_prefix_varint(&mut cur).unwrap_or(0)).unwrap_or(0);
             let blen =
                 usize::try_from(decode_mlir_prefix_varint(&mut cur).unwrap_or(0)).unwrap_or(0);
+            if blen >= ZERO_COPY_DENSE_SLAB_MIN_BYTES && cur.len() < blen {
+                return Err(LibTpuError::mlir_dense_resource_borrow_error(
+                    format!("builtin.dense_elements[ty={tidx}]"),
+                    0,
+                    blen,
+                    cur.len(),
+                    String::from("Truncated builtin DenseElementsAttr >= 4 KiB constant payload"),
+                ));
+            }
             let raw = cur.get(..blen.min(cur.len())).unwrap_or_default().to_vec();
-            RawV6Attr::DenseElements(tidx, raw)
+            if raw.len() >= ZERO_COPY_DENSE_SLAB_MIN_BYTES {
+                RawV6Attr::DenseSlab(tidx, AlignedTensorSlab::from_vec(raw))
+            } else {
+                RawV6Attr::DenseElements(tidx, raw)
+            }
         }
         _ => RawV6Attr::Opaque,
-    }
+    })
 }
 
 impl V6Tables {
@@ -1142,17 +1182,35 @@ impl V6Tables {
         Vec::new()
     }
 
-    /// Formats a `DenseElementsAttr` (`attrs[idx]`) into canonical `dense<...> : tensor<...>` syntax.
+    /// Formats a `DenseElementsAttr` or `DenseSlab` (`attrs[idx]`) into canonical `dense<...>` or
+    /// zero-copy `dense_resource<__libtpu_slab_N> : tensor<...>` syntax.
     ///
     /// # Arguments
     ///
     /// * `idx` - Attribute index in `self.attrs`.
     fn fmt_dense_elements(&self, idx: usize) -> Option<(String, String)> {
-        let RawV6Attr::DenseElements(ty_idx, raw) = self.attrs.get(idx)? else {
-            return None;
-        };
-        let (lit, ty) = self.fmt_dense_payload(*ty_idx, raw);
-        Some((format!("dense<{lit}>"), ty))
+        match self.attrs.get(idx)? {
+            RawV6Attr::DenseElements(ty_idx, raw) => {
+                let (lit, ty) = self.fmt_dense_payload(*ty_idx, raw);
+                Some((format!("dense<{lit}>"), ty))
+            }
+            RawV6Attr::DenseSlab(ty_idx, slab) => {
+                let ty = self.fmt_type(*ty_idx, 0);
+                let num_elems = match self.types.get(*ty_idx) {
+                    Some(RawV6Type::Tensor(d, _)) => d.iter().fold(1_usize, |acc, &x| {
+                        acc.saturating_mul(usize::try_from(x.max(1)).unwrap_or(1))
+                    }),
+                    _ => 1,
+                };
+                if num_elems > 1 && slab.len() >= ZERO_COPY_DENSE_SLAB_MIN_BYTES {
+                    Some((format!("dense_resource<__libtpu_slab_{idx}>"), ty))
+                } else {
+                    let (lit, ty_str) = self.fmt_dense_payload(*ty_idx, slab.as_slice());
+                    Some((format!("dense<{lit}>"), ty_str))
+                }
+            }
+            _ => None,
+        }
     }
 
     /// Formats a `(ty_idx, raw)` dense tensor payload into `(literal_text, tensor_type_text)`.
@@ -3002,6 +3060,7 @@ fn format_mosaic_arith_constant(mop: &V6OpNode, tables: &V6Tables) -> (String, S
             (format!("{f_val:.8e}"), format!("tensor<{elem}>"))
         }
         Some(RawV6Attr::DenseElements(ti, raw)) => tables.fmt_dense_payload(*ti, raw),
+        Some(RawV6Attr::DenseSlab(ti, slab)) => tables.fmt_dense_payload(*ti, slab.as_slice()),
         Some(RawV6Attr::Int(v)) => {
             let raw_ty = mop
                 .result_types
@@ -3241,6 +3300,86 @@ fn try_emit_mosaic_custom_call(
     Some(true)
 }
 
+/// Decodes Section `5` (`kResource`) `asm_resource_blob` entries starting at each
+/// [`DenseResourceBlobOffset`] into ref-counted [`AlignedTensorSlab`] payloads.
+///
+/// # Arguments
+///
+/// * `s5_raw` - Raw Section-5 (`kResource`) byte slice.
+/// * `strings` - Decoded Section-0 string table.
+///
+/// # Errors
+///
+/// Returns [`LibTpuError::MlirDenseResourceBorrowError`] if an `asm_resource_blob` header declares
+/// a byte length exceeding the remaining bytes in Section `5`.
+fn decode_v6_resource_section_blobs(
+    s5_raw: &[u8],
+    strings: &[String],
+) -> LibTpuResult<Vec<AlignedTensorSlab>> {
+    let mut cur = s5_raw;
+    let mut blobs = Vec::new();
+    while !cur.is_empty() {
+        while cur.first() == Some(&MLIR_ALIGNMENT_BYTE) {
+            cur = cur.get(1..).unwrap_or(&[]);
+        }
+        if cur.is_empty() {
+            break;
+        }
+        let Ok(key_sidx_u64) = decode_mlir_prefix_varint(&mut cur) else {
+            break;
+        };
+        let key_sidx = usize::try_from(key_sidx_u64).unwrap_or(0);
+        let key_name = strings
+            .get(key_sidx)
+            .cloned()
+            .unwrap_or_else(|| format!("resource_{}", blobs.len()));
+        let Some((&kind_byte, after_kind)) = cur.split_first() else {
+            break;
+        };
+        cur = after_kind;
+        match kind_byte {
+            0 => {
+                let Ok(blob_len_u64) = decode_mlir_prefix_varint(&mut cur) else {
+                    break;
+                };
+                let blob_len = usize::try_from(blob_len_u64).unwrap_or(0);
+                let align_u64 = decode_mlir_prefix_varint(&mut cur).unwrap_or(1);
+                let align = usize::try_from(align_u64).unwrap_or(1);
+                if align > 1 && align.is_power_of_two() {
+                    while (s5_raw.len().saturating_sub(cur.len()) & (align - 1)) != 0
+                        && cur.first() == Some(&MLIR_ALIGNMENT_BYTE)
+                    {
+                        cur = cur.get(1..).unwrap_or(&[]);
+                    }
+                }
+                let blob_offset = DenseResourceBlobOffset(s5_raw.len().saturating_sub(cur.len()));
+                if cur.len() < blob_len {
+                    return Err(LibTpuError::mlir_dense_resource_borrow_error(
+                        key_name,
+                        blob_len,
+                        cur.len(),
+                        align,
+                        format!(
+                            "Truncated MLIR Section 5 asm_resource_blob payload at offset {blob_offset}"
+                        ),
+                    ));
+                }
+                let (payload, rest) = cur.split_at(blob_len);
+                cur = rest;
+                blobs.push(AlignedTensorSlab::from_slice(payload));
+            }
+            1 => {
+                cur = cur.get(1..).unwrap_or(&[]);
+            }
+            2 => {
+                let _ = decode_mlir_prefix_varint(&mut cur);
+            }
+            _ => break,
+        }
+    }
+    Ok(blobs)
+}
+
 /// Parses an LLVM MLIR bytecode container (`v0` Mosaic or `v5`/`v6` `StableHLO`/`VHLO`) into `(version, V6Tables, root_op)`.
 ///
 /// # Arguments
@@ -3252,94 +3391,189 @@ fn parse_mlir_bytecode_container(
     bytes: &[u8],
     allow_v0_mosaic: bool,
 ) -> Option<(u64, V6Tables, V6OpNode)> {
-    let mut cur = bytes.strip_prefix(MLIR_BYTECODE_MAGIC)?;
-    let ver = decode_mlir_prefix_varint(&mut cur).ok()?;
-    let nul = cur.iter().position(|&b| b == 0)?;
-    let prod = std::str::from_utf8(cur.get(..nul)?).ok()?;
+    parse_mlir_bytecode_container_checked(bytes, allow_v0_mosaic)
+        .ok()
+        .flatten()
+}
+
+/// Strictly parses an LLVM MLIR bytecode container (`v0` Mosaic or `v5`/`v6` `StableHLO`/`VHLO`),
+/// propagating [`LibTpuError::MlirDenseResourceBorrowError`] on truncated `DenseElementsAttr` or
+/// `DenseResourceElementsAttr` (`asm_resource_blob`) constant slabs.
+///
+/// # Arguments
+///
+/// * `bytes` - Raw `ML\xefR` bytecode slice.
+/// * `allow_v0_mosaic` - If `true`, accepts `ver == 0` when producer starts with `"MLIR"`.
+///
+/// # Errors
+///
+/// Returns [`LibTpuError::MlirDenseResourceBorrowError`] if a `>= 4 KiB` dense constant or Section-5
+/// `asm_resource_blob` payload is truncated.
+#[allow(clippy::too_many_lines)]
+fn parse_mlir_bytecode_container_checked(
+    bytes: &[u8],
+    allow_v0_mosaic: bool,
+) -> LibTpuResult<Option<(u64, V6Tables, V6OpNode)>> {
+    let Some(mut cur) = bytes.strip_prefix(MLIR_BYTECODE_MAGIC) else {
+        return Ok(None);
+    };
+    let Ok(ver) = decode_mlir_prefix_varint(&mut cur) else {
+        return Ok(None);
+    };
+    let Some(nul) = cur.iter().position(|&b| b == 0) else {
+        return Ok(None);
+    };
+    let Some(prod) = cur.get(..nul).and_then(|s| std::str::from_utf8(s).ok()) else {
+        return Ok(None);
+    };
     if ver < 5 && !(allow_v0_mosaic && (prod.starts_with("MLIR19") || prod.starts_with("MLIR2"))) {
-        return None;
+        return Ok(None);
     }
     if !prod.starts_with("StableHLO")
         && !prod.starts_with("MLIR19")
         && !prod.starts_with("MLIR2")
         && !prod.starts_with("LLVM")
     {
-        return None;
+        return Ok(None);
     }
-    cur = cur.get(nul + 1..)?;
+    cur = cur.get(nul + 1..).unwrap_or(&[]);
 
     let mut secs: BTreeMap<u8, &[u8]> = BTreeMap::new();
     while let Some((&id_b, rest)) = cur.split_first() {
         cur = rest;
         let sid = id_b & 0x7F;
         let has_align = (id_b & 0x80) != 0;
-        let slen = usize::try_from(decode_mlir_prefix_varint(&mut cur).ok()?).ok()?;
+        let Ok(slen_u64) = decode_mlir_prefix_varint(&mut cur) else {
+            return Ok(None);
+        };
+        let slen = usize::try_from(slen_u64).unwrap_or(usize::MAX);
         if has_align {
-            let align = usize::try_from(decode_mlir_prefix_varint(&mut cur).ok()?).ok()?;
+            let Ok(align_u64) = decode_mlir_prefix_varint(&mut cur) else {
+                return Ok(None);
+            };
+            let align = usize::try_from(align_u64).unwrap_or(usize::MAX);
             if align > 1 && align.is_power_of_two() {
-                while (bytes.len().saturating_sub(cur.len())) % align != 0
+                while ((bytes.len().saturating_sub(cur.len())) & (align - 1)) != 0
                     && cur.first() == Some(&MLIR_ALIGNMENT_BYTE)
                 {
-                    cur = cur.get(1..)?;
+                    cur = cur.get(1..).unwrap_or(&[]);
                 }
             }
         }
-        let (sdata, after) = cur.split_at_checked(slen)?;
+        if sid == 5 && cur.len() < slen {
+            return Err(LibTpuError::mlir_dense_resource_borrow_error(
+                String::from("kResource"),
+                slen,
+                cur.len(),
+                1,
+                String::from("Truncated MLIR Section 5 kResource container section"),
+            ));
+        }
+        let Some((sdata, after)) = cur.split_at_checked(slen) else {
+            return Ok(None);
+        };
         cur = after;
         secs.insert(sid, sdata);
     }
 
     // 1. Section 0: Strings
-    let mut s0 = *secs.get(&0)?;
-    let n_str = usize::try_from(decode_mlir_prefix_varint(&mut s0).ok()?).ok()?;
+    let Some(&s0_init) = secs.get(&0) else {
+        return Ok(None);
+    };
+    let mut s0 = s0_init;
+    let Ok(n_str_u64) = decode_mlir_prefix_varint(&mut s0) else {
+        return Ok(None);
+    };
+    let n_str = usize::try_from(n_str_u64).unwrap_or(usize::MAX);
     let mut rev_lens = Vec::with_capacity(n_str.min(4096));
     for _ in 0..n_str {
-        rev_lens.push(usize::try_from(decode_mlir_prefix_varint(&mut s0).ok()?).ok()?);
+        let Ok(rl_u64) = decode_mlir_prefix_varint(&mut s0) else {
+            return Ok(None);
+        };
+        rev_lens.push(usize::try_from(rl_u64).unwrap_or(usize::MAX));
     }
     let mut strings = Vec::with_capacity(n_str.min(4096));
     for &ln in rev_lens.iter().rev() {
-        let chunk = s0.get(..ln)?;
-        s0 = s0.get(ln..)?;
+        let Some((chunk, next_s0)) = s0.split_at_checked(ln) else {
+            return Ok(None);
+        };
+        s0 = next_s0;
         let trimmed = chunk.strip_suffix(&[0]).unwrap_or(chunk);
         strings.push(String::from_utf8_lossy(trimmed).into_owned());
     }
 
+    let resource_blobs = match secs.get(&5) {
+        Some(&s5) => decode_v6_resource_section_blobs(s5, &strings)?,
+        None => Vec::new(),
+    };
+
     // 2. Section 1: Dialects & Registered Operations
-    let mut s1 = *secs.get(&1)?;
-    let n_dial = usize::try_from(decode_mlir_prefix_varint(&mut s1).ok()?).ok()?;
+    let Some(&s1_init) = secs.get(&1) else {
+        return Ok(None);
+    };
+    let mut s1 = s1_init;
+    let Ok(n_dial_u64) = decode_mlir_prefix_varint(&mut s1) else {
+        return Ok(None);
+    };
+    let n_dial = usize::try_from(n_dial_u64).unwrap_or(usize::MAX);
     let mut raw_dialects = Vec::with_capacity(n_dial.min(64));
     for _ in 0..n_dial {
-        let dv = decode_mlir_prefix_varint(&mut s1).ok()?;
-        let sidx = if ver >= 1 {
-            usize::try_from(dv >> 1).ok()?
-        } else {
-            usize::try_from(dv).ok()?
+        let Ok(dv) = decode_mlir_prefix_varint(&mut s1) else {
+            return Ok(None);
         };
-        let raw_d = strings.get(sidx)?.clone();
+        let sidx = if ver >= 1 {
+            usize::try_from(dv >> 1).unwrap_or(usize::MAX)
+        } else {
+            usize::try_from(dv).unwrap_or(usize::MAX)
+        };
+        let Some(raw_d) = strings.get(sidx).cloned() else {
+            return Ok(None);
+        };
         if ver >= 1 && (dv & 1) != 0 {
-            let vlen = usize::try_from(decode_mlir_prefix_varint(&mut s1).ok()?).ok()?;
-            s1 = s1.get(vlen..)?;
+            let Ok(vlen_u64) = decode_mlir_prefix_varint(&mut s1) else {
+                return Ok(None);
+            };
+            let vlen = usize::try_from(vlen_u64).unwrap_or(usize::MAX);
+            let Some(next_s1) = s1.get(vlen..) else {
+                return Ok(None);
+            };
+            s1 = next_s1;
         }
         raw_dialects.push(raw_d);
     }
     let n_ops = if ver >= 1 {
-        usize::try_from(decode_mlir_prefix_varint(&mut s1).ok()?).ok()?
+        let Ok(n_u64) = decode_mlir_prefix_varint(&mut s1) else {
+            return Ok(None);
+        };
+        usize::try_from(n_u64).unwrap_or(usize::MAX)
     } else {
         usize::MAX
     };
     let mut ops = Vec::with_capacity(n_ops.min(1024));
     while ops.len() < n_ops && !s1.is_empty() {
-        let did = usize::try_from(decode_mlir_prefix_varint(&mut s1).ok()?).ok()?;
-        let cnt = usize::try_from(decode_mlir_prefix_varint(&mut s1).ok()?).ok()?;
-        let raw_d = raw_dialects.get(did)?.as_str();
+        let Ok(did_u64) = decode_mlir_prefix_varint(&mut s1) else {
+            return Ok(None);
+        };
+        let Ok(cnt_u64) = decode_mlir_prefix_varint(&mut s1) else {
+            return Ok(None);
+        };
+        let did = usize::try_from(did_u64).unwrap_or(usize::MAX);
+        let cnt = usize::try_from(cnt_u64).unwrap_or(usize::MAX);
+        let Some(raw_d) = raw_dialects.get(did).map(String::as_str) else {
+            return Ok(None);
+        };
         for _ in 0..cnt {
-            let ov = decode_mlir_prefix_varint(&mut s1).ok()?;
-            let oidx = if ver >= 2 {
-                usize::try_from(ov >> 1).ok()?
-            } else {
-                usize::try_from(ov).ok()?
+            let Ok(ov) = decode_mlir_prefix_varint(&mut s1) else {
+                return Ok(None);
             };
-            let oname = strings.get(oidx)?.as_str();
+            let oidx = if ver >= 2 {
+                usize::try_from(ov >> 1).unwrap_or(usize::MAX)
+            } else {
+                usize::try_from(ov).unwrap_or(usize::MAX)
+            };
+            let Some(oname) = strings.get(oidx).map(String::as_str) else {
+                return Ok(None);
+            };
             let stem = oname
                 .rsplit_once("_v")
                 .filter(|(_, ver_s)| ver_s.bytes().all(|b| b.is_ascii_digit()))
@@ -3356,46 +3590,96 @@ fn parse_mlir_bytecode_container(
     }
 
     // 3. Section 3 & 2: AttrTypeOffsets & AttrType payloads
-    let mut s3 = *secs.get(&3)?;
-    let s2 = *secs.get(&2)?;
-    let n_attr = usize::try_from(decode_mlir_prefix_varint(&mut s3).ok()?).ok()?;
-    let n_ty = usize::try_from(decode_mlir_prefix_varint(&mut s3).ok()?).ok()?;
-    let mut items = Vec::with_capacity((n_attr + n_ty).min(8192));
-    while items.len() < n_attr + n_ty && !s3.is_empty() {
-        let did = usize::try_from(decode_mlir_prefix_varint(&mut s3).ok()?).ok()?;
-        let cnt = usize::try_from(decode_mlir_prefix_varint(&mut s3).ok()?).ok()?;
+    let Some(&s3_init) = secs.get(&3) else {
+        return Ok(None);
+    };
+    let Some(&s2) = secs.get(&2) else {
+        return Ok(None);
+    };
+    let mut s3 = s3_init;
+    let Ok(attr_count_u64) = decode_mlir_prefix_varint(&mut s3) else {
+        return Ok(None);
+    };
+    let Ok(type_count_u64) = decode_mlir_prefix_varint(&mut s3) else {
+        return Ok(None);
+    };
+    let n_attr = usize::try_from(attr_count_u64).unwrap_or(usize::MAX);
+    let n_ty = usize::try_from(type_count_u64).unwrap_or(usize::MAX);
+    let total_items = n_attr.saturating_add(n_ty);
+    let mut items = Vec::with_capacity(total_items.min(8192));
+    while items.len() < total_items && !s3.is_empty() {
+        let Ok(did_u64) = decode_mlir_prefix_varint(&mut s3) else {
+            return Ok(None);
+        };
+        let Ok(cnt_u64) = decode_mlir_prefix_varint(&mut s3) else {
+            return Ok(None);
+        };
+        let did = usize::try_from(did_u64).unwrap_or(usize::MAX);
+        let cnt = usize::try_from(cnt_u64).unwrap_or(usize::MAX);
         for _ in 0..cnt {
-            let sz_f = decode_mlir_prefix_varint(&mut s3).ok()?;
-            let sz = usize::try_from(sz_f >> 1).ok()?;
+            let Ok(sz_f) = decode_mlir_prefix_varint(&mut s3) else {
+                return Ok(None);
+            };
+            let sz = usize::try_from(sz_f >> 1).unwrap_or(usize::MAX);
             items.push((did, sz, (sz_f & 1) != 0));
         }
     }
+    let Some((attr_items, type_items)) = items.split_at_checked(n_attr) else {
+        return Ok(None);
+    };
     let mut off = 0_usize;
     let mut attrs = Vec::with_capacity(n_attr);
-    for &(did, sz, is_cust) in items.get(..n_attr)? {
-        let slice = s2.get(off..off.saturating_add(sz))?;
+    for &(did, sz, is_cust) in attr_items {
+        let Some(slice) = s2.get(off..off.saturating_add(sz)) else {
+            return Ok(None);
+        };
         off = off.saturating_add(sz);
         let dname = raw_dialects.get(did).map_or("builtin", String::as_str);
         if is_cust {
-            attrs.push(decode_v6_attr(dname, slice, &strings));
+            attrs.push(decode_v6_attr(dname, slice, &strings)?);
         } else {
             attrs.push(RawV6Attr::Opaque);
         }
     }
-    let resolved_attrs: Vec<RawV6Attr> = attrs
-        .iter()
-        .map(|attr| match attr {
-            RawV6Attr::SymRefAttrIdx(target_idx) => match attrs.get(*target_idx) {
-                Some(RawV6Attr::Str(s)) => RawV6Attr::SymRef(s.clone()),
-                _ => RawV6Attr::SymRef(strings.get(*target_idx).cloned().unwrap_or_default()),
-            },
-            other => other.clone(),
-        })
-        .collect();
+    let mut resolved_attrs = Vec::with_capacity(attrs.len());
+    for attr in &attrs {
+        match attr {
+            RawV6Attr::SymRefAttrIdx(target_idx) => {
+                let sym = match attrs.get(*target_idx) {
+                    Some(RawV6Attr::Str(s)) => s.clone(),
+                    _ => strings.get(*target_idx).cloned().unwrap_or_default(),
+                };
+                resolved_attrs.push(RawV6Attr::SymRef(sym));
+            }
+            RawV6Attr::DenseResourceRef(ty_idx, res_idx) => {
+                let Some(slab) = resource_blobs.get(*res_idx) else {
+                    return Err(LibTpuError::mlir_dense_resource_borrow_error(
+                        format!("resource_handle_{res_idx}"),
+                        0,
+                        1,
+                        0,
+                        format!(
+                            "DenseResourceElementsAttr references missing Section 5 resource index {res_idx} (available={})",
+                            resource_blobs.len()
+                        ),
+                    ));
+                };
+                if slab.len() >= ZERO_COPY_DENSE_SLAB_MIN_BYTES {
+                    resolved_attrs.push(RawV6Attr::DenseSlab(*ty_idx, slab.clone()));
+                } else {
+                    resolved_attrs
+                        .push(RawV6Attr::DenseElements(*ty_idx, slab.as_slice().to_vec()));
+                }
+            }
+            other => resolved_attrs.push(other.clone()),
+        }
+    }
     let attrs = resolved_attrs;
     let mut types = Vec::with_capacity(n_ty);
-    for &(did, sz, is_cust) in items.get(n_attr..)? {
-        let slice = s2.get(off..off.saturating_add(sz))?;
+    for &(did, sz, is_cust) in type_items {
+        let Some(slice) = s2.get(off..off.saturating_add(sz)) else {
+            return Ok(None);
+        };
         off = off.saturating_add(sz);
         if is_cust {
             let dname = raw_dialects.get(did).map_or("builtin", String::as_str);
@@ -3431,12 +3715,18 @@ fn parse_mlir_bytecode_container(
     }
 
     // 5. Section 4: Top-level builtin.module IR walk
-    let s4 = *secs.get(&4)?;
+    let Some(&s4) = secs.get(&4) else {
+        return Ok(None);
+    };
     let mut s4_hdr = s4;
-    let _ = decode_mlir_prefix_varint(&mut s4_hdr).ok()?;
+    if decode_mlir_prefix_varint(&mut s4_hdr).is_err() {
+        return Ok(None);
+    }
     let start_pos = s4.len().saturating_sub(s4_hdr.len());
-    let (_, root_op) = parse_ir_op(s4, start_pos, &ops, ver)?;
-    Some((
+    let Some((_, root_op)) = parse_ir_op(s4, start_pos, &ops, ver) else {
+        return Ok(None);
+    };
+    Ok(Some((
         ver,
         V6Tables {
             attrs,
@@ -3444,7 +3734,7 @@ fn parse_mlir_bytecode_container(
             props,
         },
         root_op,
-    ))
+    )))
 }
 
 /// Disassembles an upstream LLVM `ML\xefR` v5/v6 (`MLIR19`+) binary container into canonical
@@ -3460,6 +3750,43 @@ fn parse_mlir_bytecode_container(
 pub fn decode_llvm_mlir_v6_to_text(bytes: &[u8]) -> Option<String> {
     let (_ver, tables, root_op) = parse_mlir_bytecode_container(bytes, false)?;
     Some(render_v6_module_text(&tables, &root_op))
+}
+
+/// Disassembles an LLVM `ML\xefR` v5/v6 container into textual `StableHLO` plus zero-copy slabs.
+///
+/// Emits canonical MLIR paired with a `BTreeMap<String, AlignedTensorSlab>` table for every
+/// non-splat `>= 4 KiB` `DenseElementsAttr` and Section-5 `DenseResourceElementsAttr`.
+///
+/// # Arguments
+///
+/// * `bytes` - Raw `ML\xefR` bytecode slice.
+///
+/// # Errors
+///
+/// Returns [`LibTpuError::MlirDenseResourceBorrowError`] if a `>= 4 KiB` dense constant or
+/// Section-5 `asm_resource_blob` payload is truncated or references a missing resource index.
+pub fn decode_llvm_mlir_v6_with_slabs(
+    bytes: &[u8],
+) -> LibTpuResult<Option<(String, BTreeMap<String, AlignedTensorSlab>)>> {
+    let Some((_ver, tables, root_op)) = parse_mlir_bytecode_container_checked(bytes, false)? else {
+        return Ok(None);
+    };
+    let mut slabs = BTreeMap::new();
+    for (idx, attr) in tables.attrs.iter().enumerate() {
+        if let RawV6Attr::DenseSlab(ty_idx, slab) = attr {
+            let num_elems = match tables.types.get(*ty_idx) {
+                Some(RawV6Type::Tensor(d, _)) => d.iter().fold(1_usize, |acc, &x| {
+                    acc.saturating_mul(usize::try_from(x.max(1)).unwrap_or(1))
+                }),
+                _ => 1,
+            };
+            if num_elems > 1 {
+                slabs.insert(format!("__libtpu_slab_{idx}"), slab.clone());
+            }
+        }
+    }
+    let text = render_v6_module_text(&tables, &root_op);
+    Ok(Some((text, slabs)))
 }
 
 /// Renders a decoded [`V6OpNode`] `builtin.module` and [`V6Tables`] into canonical textual MLIR.
@@ -3908,7 +4235,7 @@ mod tests {
         let strings = vec![String::from("alpha"), String::from("beta")];
         assert!(matches!(
             decode_v6_attr("builtin", &[], &strings),
-            RawV6Attr::Opaque
+            Ok(RawV6Attr::Opaque)
         ));
         for dir_code in 0..=6_u64 {
             let mut p1 = uv(3);
@@ -5811,20 +6138,20 @@ mod tests {
     fn test_v6_shardy_sdy_attrs_dot_general_v2_and_mlir24_func() {
         let strs = vec![String::from("x"), String::from("mesh")];
         let a_axis = decode_v6_attr("sdy", &[uv(1), uv(0), sv(4)].concat(), &strs);
-        assert!(matches!(a_axis, RawV6Attr::SdyMeshAxis(_, 4)));
+        assert!(matches!(a_axis, Ok(RawV6Attr::SdyMeshAxis(_, 4))));
         let a_mesh = decode_v6_attr("sdy", &[uv(2), ulist(&[0])].concat(), &strs);
-        assert!(matches!(a_mesh, RawV6Attr::SdyMesh(_)));
+        assert!(matches!(a_mesh, Ok(RawV6Attr::SdyMesh(_))));
         let a_ref = decode_v6_attr("sdy", &[uv(4), uv(0)].concat(), &strs);
-        assert!(matches!(a_ref, RawV6Attr::SdyAxisRef(_)));
+        assert!(matches!(a_ref, Ok(RawV6Attr::SdyAxisRef(_))));
         let a_dim = decode_v6_attr("sdy", &[uv(5), ulist(&[2])].concat(), &strs);
-        assert!(matches!(a_dim, RawV6Attr::SdyDimSharding(_)));
+        assert!(matches!(a_dim, Ok(RawV6Attr::SdyDimSharding(_))));
         let a_ts = decode_v6_attr("sdy", &[uv(6), uv(1), ulist(&[3])].concat(), &strs);
-        assert!(matches!(a_ts, RawV6Attr::SdyTensorSharding(1, _)));
+        assert!(matches!(a_ts, Ok(RawV6Attr::SdyTensorSharding(1, _))));
         let a_pv = decode_v6_attr("sdy", &[uv(7), ulist(&[4])].concat(), &strs);
-        assert!(matches!(a_pv, RawV6Attr::SdyShardingPerValue(_)));
+        assert!(matches!(a_pv, Ok(RawV6Attr::SdyShardingPerValue(_))));
         assert!(matches!(
             decode_v6_attr("sdy", &uv(99), &strs),
-            RawV6Attr::Opaque
+            Ok(RawV6Attr::Opaque)
         ));
 
         let sdy_tables = V6Tables {
@@ -6599,11 +6926,11 @@ mod tests {
         for (code, expected) in [(0_u64, "DEFAULT"), (1, "HIGH"), (2, "HIGHEST")] {
             assert!(matches!(
                 decode_v6_attr("vhlo", &[uv(11), uv(code)].concat(), &strs),
-                RawV6Attr::Precision(p) if p == expected
+                Ok(RawV6Attr::Precision(p)) if p == expected
             ));
             assert!(matches!(
                 decode_v6_attr("stablehlo", &[uv(8), uv(code)].concat(), &strs),
-                RawV6Attr::Precision(p) if p == expected
+                Ok(RawV6Attr::Precision(p)) if p == expected
             ));
         }
 
@@ -7708,5 +8035,509 @@ module @mesh_axes_and_bcast {
         let vis_txt = render_v6_module_text(&fn_vis_tables, &vis_mod);
         assert!(vis_txt.contains("func.func private @tril("));
         assert!(vis_txt.contains("lhs_batching_dimensions = [0, 1]"));
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn test_phase3_zero_copy_aligned_tensor_slabs_and_resource_borrowing() -> LibTpuResult<()> {
+        use crate::compiler::ast::{AlignedTensorSlab, MlirAttribute};
+        use crate::compiler::opcode::InstructionAttrs;
+        use crate::compiler::{
+            CompiledProgram, parse_unified_ast_module_with_slabs, stablehlo_to_hlo_module_proto,
+        };
+
+        // 1. `AlignedTensorSlab` methods, lazy `Blake3` caching, equality, Debug, Deref, and `InstructionAttrs` helpers
+        let empty_slab = AlignedTensorSlab::default();
+        assert!(empty_slab.is_empty());
+        assert_eq!(empty_slab.len(), 0);
+        assert_eq!(empty_slab.as_slice(), &[] as &[u8]);
+
+        let raw_4k = vec![0x3F_u8; 4096];
+        let slab_a = AlignedTensorSlab::from_vec(raw_4k.clone());
+        let slab_b = AlignedTensorSlab::from_slice(&raw_4k);
+        let slab_clone = slab_a.clone();
+        assert!(!slab_a.is_empty());
+        assert_eq!(slab_a.len(), 4096);
+        assert!(slab_a.arc_ptr_eq(&slab_clone));
+        assert!(!slab_a.arc_ptr_eq(&slab_b));
+        assert_eq!(&*slab_a, raw_4k.as_slice());
+        assert_eq!(slab_a, slab_clone);
+        assert_eq!(slab_a, slab_b);
+        let h1 = slab_a.content_hash_blake3();
+        let h2 = slab_a.content_hash_blake3();
+        assert_eq!(h1, h2);
+        assert_eq!(slab_a, slab_b);
+        assert!(format!("{slab_a:?}").contains("AlignedTensorSlab"));
+
+        let mut iattrs = InstructionAttrs::default();
+        assert!(!iattrs.has_constant_payload());
+        assert_eq!(iattrs.constant_payload(), &[] as &[u8]);
+        iattrs.constant_slab = Some(slab_a.clone());
+        assert!(iattrs.has_constant_payload());
+        assert_eq!(iattrs.constant_payload().len(), 4096);
+
+        // 2. `decode_v6_attr` `>= 4 KiB` `DenseSlab` (`builtin` tag=18, `vhlo` tag=15), `DenseResourceRef` (`builtin` tag=16), and truncated error
+        let strs = vec![String::from("w_slab")];
+        let mut dense_4k_pl = uv(18);
+        dense_4k_pl.extend(uv(0));
+        dense_4k_pl.extend(uv(4096));
+        dense_4k_pl.extend_from_slice(&raw_4k);
+        assert!(matches!(
+            decode_v6_attr("builtin", &dense_4k_pl, &strs),
+            Ok(RawV6Attr::DenseSlab(0, ref s)) if s.len() == 4096
+        ));
+
+        let mut vhlo_4k_pl = uv(15);
+        vhlo_4k_pl.extend(uv(0));
+        vhlo_4k_pl.extend(uv(4096));
+        vhlo_4k_pl.extend_from_slice(&raw_4k);
+        assert!(matches!(
+            decode_v6_attr("vhlo", &vhlo_4k_pl, &strs),
+            Ok(RawV6Attr::DenseSlab(0, ref s)) if s.len() == 4096
+        ));
+
+        let mut trunc_4k_pl = uv(18);
+        trunc_4k_pl.extend(uv(0));
+        trunc_4k_pl.extend(uv(4096));
+        trunc_4k_pl.extend_from_slice(&[0_u8; 64]);
+        assert!(matches!(
+            decode_v6_attr("builtin", &trunc_4k_pl, &strs),
+            Err(LibTpuError::MlirDenseResourceBorrowError(_))
+        ));
+
+        let mut res_ref_pl = uv(16);
+        res_ref_pl.extend(uv(0));
+        res_ref_pl.extend(uv(0));
+        assert!(matches!(
+            decode_v6_attr("builtin", &res_ref_pl, &strs),
+            Ok(RawV6Attr::DenseResourceRef(0, 0))
+        ));
+
+        // 3. `decode_v6_resource_section_blobs` happy path (with alignment byte + kind 1 + kind 2) and truncated error
+        let mut s5_ok = vec![MLIR_ALIGNMENT_BYTE];
+        s5_ok.extend(uv(0)); // key index 0
+        s5_ok.push(0); // kind = blob
+        s5_ok.extend(uv(4096)); // blob_len
+        s5_ok.extend(uv(4)); // align = 4
+        while (s5_ok.len() & 3) != 0 {
+            s5_ok.push(MLIR_ALIGNMENT_BYTE);
+        }
+        s5_ok.extend_from_slice(&raw_4k);
+        s5_ok.extend(uv(0));
+        s5_ok.push(1); // kind = bool
+        s5_ok.push(1);
+        s5_ok.extend(uv(0));
+        s5_ok.push(2); // kind = string varint
+        s5_ok.extend(uv(0));
+        let blobs = decode_v6_resource_section_blobs(&s5_ok, &strs)?;
+        assert_eq!(blobs.len(), 1);
+        assert_eq!(blobs.first().map(AlignedTensorSlab::len), Some(4096));
+
+        let mut s5_trunc = Vec::new();
+        s5_trunc.extend(uv(0));
+        s5_trunc.push(0);
+        s5_trunc.extend(uv(4096));
+        s5_trunc.extend(uv(1));
+        s5_trunc.extend_from_slice(&[0_u8; 32]);
+        assert!(matches!(
+            decode_v6_resource_section_blobs(&s5_trunc, &strs),
+            Err(LibTpuError::MlirDenseResourceBorrowError(_))
+        ));
+
+        // Truncated Section-5 container header inside `decode_llvm_mlir_v6_with_slabs`
+        let mut trunc_container = Vec::from(MLIR_BYTECODE_MAGIC.as_slice());
+        trunc_container.extend(uv(6));
+        trunc_container.extend_from_slice(b"MLIR20.0.0\0");
+        trunc_container.push(5); // Section 5 (kResource)
+        trunc_container.extend(uv(512)); // declares 512 bytes, only 4 follow
+        trunc_container.extend_from_slice(&[1, 2, 3, 4]);
+        assert!(matches!(
+            decode_llvm_mlir_v6_with_slabs(&trunc_container),
+            Err(LibTpuError::MlirDenseResourceBorrowError(_))
+        ));
+        assert!(decode_llvm_mlir_v6_with_slabs(b"not mlir bytecode")?.is_none());
+
+        // `render_v6_module_text` emits `dense_resource<__libtpu_slab_2>` for `RawV6Attr::DenseSlab`
+        let slab_tables = V6Tables {
+            attrs: vec![
+                RawV6Attr::Str(String::from("main")),
+                RawV6Attr::TypeRef(2),
+                RawV6Attr::DenseSlab(1, slab_a.clone()),
+            ],
+            types: vec![
+                RawV6Type::Float("f32"),
+                RawV6Type::Tensor(vec![1024], 0),
+                RawV6Type::Func(Vec::new(), vec![1]),
+            ],
+            props: vec![vec![0, 1, 0, 0], vec![2]],
+        };
+        let const_mod = V6OpNode {
+            name: String::from("builtin.module"),
+            dict_attr_idx: None,
+            prop_idx: None,
+            result_types: Vec::new(),
+            operands: Vec::new(),
+            regions: vec![V6Region {
+                is_isolated: true,
+                arg_types: Vec::new(),
+                ops: vec![V6OpNode {
+                    name: String::from("func.func"),
+                    dict_attr_idx: None,
+                    prop_idx: Some(0),
+                    result_types: Vec::new(),
+                    operands: Vec::new(),
+                    regions: vec![V6Region {
+                        is_isolated: true,
+                        arg_types: Vec::new(),
+                        ops: vec![
+                            V6OpNode {
+                                name: String::from("stablehlo.constant"),
+                                dict_attr_idx: None,
+                                prop_idx: Some(1),
+                                result_types: vec![1],
+                                operands: Vec::new(),
+                                regions: Vec::new(),
+                            },
+                            V6OpNode {
+                                name: String::from("func.return"),
+                                dict_attr_idx: None,
+                                prop_idx: None,
+                                result_types: Vec::new(),
+                                operands: vec![0],
+                                regions: Vec::new(),
+                            },
+                        ],
+                    }],
+                }],
+            }],
+        };
+        let txt_ds = render_v6_module_text(&slab_tables, &const_mod);
+        assert!(txt_ds.contains("dense_resource<__libtpu_slab_2>"));
+        let mut borrowed_map = BTreeMap::new();
+        borrowed_map.insert(String::from("__libtpu_slab_2"), slab_a.clone());
+
+        // 4. `parser.rs` & `hlo_bridge.rs` across `borrowed_slabs`, inline `>= 4 KiB` hex, `dialect_resources` truncation, and multi-dtype `LiteralProto`
+        let parsed_ok = parse_unified_ast_module_with_slabs(&txt_ds, &borrowed_map)?;
+        let hlo_ok = stablehlo_to_hlo_module_proto(&parsed_ok)?;
+        assert_ne!(hlo_ok.computations.len(), 0);
+
+        // Missing borrowed slab error, undersized borrowed slab error, & truncated `dialect_resources` error
+        assert!(matches!(
+            parse_unified_ast_module_with_slabs(&txt_ds, &BTreeMap::new()),
+            Err(LibTpuError::MlirDenseResourceBorrowError(_))
+        ));
+        let mut tiny_borrowed = BTreeMap::new();
+        tiny_borrowed.insert(
+            String::from("__libtpu_slab_2"),
+            AlignedTensorSlab::from_slice(&[0_u8; 16]),
+        );
+        assert!(matches!(
+            parse_unified_ast_module_with_slabs(&txt_ds, &tiny_borrowed),
+            Err(LibTpuError::MlirDenseResourceBorrowError(_))
+        ));
+        let trunc_res_mlir = r#"
+module {
+  func.func @main() -> tensor<4xf32> {
+    %0 = stablehlo.constant dense_resource<w0> : tensor<4xf32>
+    return %0 : tensor<4xf32>
+  }
+}
+{-#
+  dialect_resources: {
+    builtin: {
+      w0: "0x400000000000803F"
+    }
+  }
+#-}
+"#;
+        assert!(matches!(
+            parse_unified_ast_module_with_slabs(trunc_res_mlir, &BTreeMap::new()),
+            Err(LibTpuError::MlirDenseResourceBorrowError(_))
+        ));
+
+        // Multi-dtype `BorrowedDenseSlab` lowering (`bf16`, `f16`, `f64`, `i32`, `ui32`, `ui8`) + inline `>= 4 KiB` hex
+        let hex_8k = "00".repeat(4096);
+        let multi_dtype_mlir = format!(
+            r#"
+module {{
+  func.func @main() -> tensor<2048xbf16> {{
+    %0 = stablehlo.constant dense<"0x{hex_8k}"> : tensor<2048xbf16>
+    %1 = stablehlo.constant dense_resource<s_f16> : tensor<2048xf16>
+    %2 = stablehlo.constant dense_resource<s_f64> : tensor<512xf64>
+    %3 = stablehlo.constant dense_resource<s_i32> : tensor<1024xi32>
+    %4 = stablehlo.constant dense_resource<s_u32> : tensor<1024xui32>
+    %5 = stablehlo.constant dense_resource<s_u8> : tensor<4096xui8>
+    return %0 : tensor<2048xbf16>
+  }}
+}}
+"#
+        );
+        let mut dtype_slabs = BTreeMap::new();
+        dtype_slabs.insert(String::from("s_f16"), slab_a.clone());
+        dtype_slabs.insert(String::from("s_f64"), slab_a.clone());
+        dtype_slabs.insert(String::from("s_i32"), slab_a.clone());
+        dtype_slabs.insert(String::from("s_u32"), slab_a.clone());
+        dtype_slabs.insert(String::from("s_u8"), slab_a);
+        let multi_ast = parse_unified_ast_module_with_slabs(&multi_dtype_mlir, &dtype_slabs)?;
+        assert!(matches!(
+            multi_ast
+                .functions
+                .first()
+                .and_then(|f| f.body.blocks.first())
+                .and_then(|b| b.operations.first())
+                .and_then(|op| op.attributes.values().next()),
+            Some(MlirAttribute::BorrowedDenseSlab { .. })
+        ));
+        let multi_hlo = stablehlo_to_hlo_module_proto(&multi_ast)?;
+        assert_eq!(
+            multi_hlo.computations.first().map(|c| c.instructions.len()),
+            Some(6)
+        );
+
+        // 5. End-to-end `CompiledProgram::compile` on a `>= 64 KiB` weight constant exercising `OPAQUE_WEIGHT_FOLD_SKIP_BYTES`,
+        // `source_slab`, `Blake3` `compute_fingerprint`, and zero-copy `seal_resident_hash64`
+        let hex_64k = "0000803f".repeat(16_384); // 16,384 f32s = 65,536 bytes
+        let large_mlir = format!(
+            r#"
+module {{
+  func.func @main(%x: tensor<16384xf32>) -> tensor<16384xf32> {{
+    %w = stablehlo.constant dense<"0x{hex_64k}"> : tensor<16384xf32>
+    %nw = stablehlo.negate %w : tensor<16384xf32>
+    %y = stablehlo.add %x, %nw : tensor<16384xf32>
+    return %y : tensor<16384xf32>
+  }}
+}}
+"#
+        );
+        let mut prog = CompiledProgram::compile("mlir", large_mlir.as_bytes(), &[])?;
+        prog.seal_resident_hash64();
+        assert!(prog.source_slab.is_some());
+        assert_eq!(prog.source_payload().len(), large_mlir.len());
+        assert_ne!(prog.sealed_resident_hash64, 0);
+        Ok(())
+    }
+
+    /// Verifies truncated `VHLO` `TensorV1Attr` (`>= 4 KiB`), `DenseSlab` scalar/small formatting,
+    /// Mosaic `arith.constant` `DenseSlab`, and Section-5 `asm_resource_blob` edge cases.
+    #[test]
+    fn test_v6_dense_slab_formatting_and_section5_resource_edges() -> LibTpuResult<()> {
+        let strs = vec![String::from("w0")];
+        let mut trunc_vhlo = uv(15);
+        trunc_vhlo.extend(uv(0));
+        trunc_vhlo.extend(uv(4096));
+        trunc_vhlo.extend_from_slice(&[0_u8; 32]);
+        assert!(matches!(
+            decode_v6_attr("vhlo", &trunc_vhlo, &strs),
+            Err(LibTpuError::MlirDenseResourceBorrowError(_))
+        ));
+
+        let small_slab = AlignedTensorSlab::from_slice(&[0_u8, 0, 0x80, 0x3F, 0, 0, 0, 0x40]);
+        let tables = V6Tables {
+            attrs: vec![
+                RawV6Attr::DenseSlab(0, small_slab.clone()),
+                RawV6Attr::DenseSlab(1, small_slab),
+            ],
+            types: vec![RawV6Type::Float("f32"), RawV6Type::Tensor(vec![2], 0)],
+            props: vec![vec![1]],
+        };
+        assert!(
+            tables
+                .fmt_dense_elements(0)
+                .is_some_and(|(lit, _)| lit.starts_with("dense<"))
+        );
+        assert!(
+            tables
+                .fmt_dense_elements(1)
+                .is_some_and(|(lit, _)| lit.starts_with("dense<"))
+        );
+        let mop = V6OpNode {
+            name: String::from("arith.constant"),
+            dict_attr_idx: None,
+            prop_idx: Some(0),
+            result_types: vec![1],
+            operands: Vec::new(),
+            regions: Vec::new(),
+        };
+        let (m_lit, m_ty) = format_mosaic_arith_constant(&mop, &tables);
+        assert_ne!(m_lit, "");
+        assert_eq!(m_ty, "tensor<2xf32>");
+
+        assert_eq!(
+            decode_v6_resource_section_blobs(&[MLIR_ALIGNMENT_BYTE], &strs)?.len(),
+            0
+        );
+        assert_eq!(decode_v6_resource_section_blobs(&[0x00], &strs)?.len(), 0);
+        assert_eq!(decode_v6_resource_section_blobs(&uv(99), &strs)?.len(), 0);
+        assert_eq!(
+            decode_v6_resource_section_blobs(&[uv(0), vec![0, 0x00]].concat(), &strs)?.len(),
+            0
+        );
+        assert_eq!(
+            decode_v6_resource_section_blobs(&[uv(0), vec![9]].concat(), &strs)?.len(),
+            0
+        );
+
+        let s5_non_pow2 = [uv(0), vec![0], uv(4), uv(3), vec![1, 2, 3, 4]].concat();
+        assert_eq!(
+            decode_v6_resource_section_blobs(&s5_non_pow2, &strs)?.len(),
+            1
+        );
+        let s5_unaligned_non_pad = [uv(0), vec![0], uv(4), uv(8), vec![1, 2, 3, 4]].concat();
+        assert_eq!(
+            decode_v6_resource_section_blobs(&s5_unaligned_non_pad, &strs)?.len(),
+            1
+        );
+        Ok(())
+    }
+
+    /// Verifies Section-5 `DenseResourceElementsAttr` resolution (`< 4 KiB`, `>= 4 KiB`, scalar, and missing resource)
+    /// via [`decode_llvm_mlir_v6_with_slabs`].
+    #[test]
+    fn test_v6_dense_resource_elements_attr_resolution_and_missing_blob_error() -> LibTpuResult<()>
+    {
+        let strings = ["builtin", "module", "r0"];
+        let dialects: &[DialectTestSpec<'_>] = &[("builtin", None, &["module"])];
+        let types = vec![
+            (0, uv(99)),
+            (0, [uv(13), slist(&[1024]), uv(0)].concat()),
+            (0, [uv(13), slist(&[4]), uv(0)].concat()),
+        ];
+        let attrs = vec![
+            (0, true, [uv(16), uv(1), uv(0)].concat()),
+            (0, true, [uv(16), uv(2), uv(1)].concat()),
+            (0, true, [uv(16), uv(0), uv(2)].concat()),
+        ];
+        let root_ir = [uv(0), vec![0x00], uv(0)].concat();
+        let no_s5 = build_container(
+            6,
+            "MLIR20.0.0",
+            &strings,
+            dialects,
+            &attrs,
+            &types,
+            &[],
+            &root_ir,
+            false,
+        );
+        assert!(matches!(
+            decode_llvm_mlir_v6_with_slabs(&no_s5),
+            Err(LibTpuError::MlirDenseResourceBorrowError(_))
+        ));
+
+        let raw_4k = vec![0x3F_u8; 4096];
+        let mut s5 = Vec::new();
+        for payload in [raw_4k.as_slice(), &[0_u8; 16], raw_4k.as_slice()] {
+            s5.extend(uv(2));
+            s5.push(0);
+            s5.extend(uv(payload.len() as u64));
+            s5.extend(uv(1));
+            s5.extend_from_slice(payload);
+        }
+        let mut with_s5 = no_s5;
+        with_s5.extend(build_section(5, &s5, None));
+        let decoded = decode_llvm_mlir_v6_with_slabs(&with_s5)?;
+        assert!(decoded.is_some());
+        if let Some((_txt, slabs)) = decoded {
+            assert_eq!(slabs.len(), 1);
+            assert!(slabs.contains_key("__libtpu_slab_0"));
+        }
+        Ok(())
+    }
+
+    /// Verifies graceful `Ok(None)` returns across truncated Sections `0..=4` in [`decode_llvm_mlir_v6_with_slabs`].
+    #[test]
+    fn test_v6_container_truncated_sections_graceful_none() -> LibTpuResult<()> {
+        let hdr = || -> Vec<u8> {
+            let mut b = MLIR_BYTECODE_MAGIC.to_vec();
+            b.extend(uv(6));
+            b.extend_from_slice(b"MLIR20.0.0\0");
+            b
+        };
+        let valid_s0 = [
+            uv(2),
+            uv(7),
+            uv(8),
+            b"builtin\0".to_vec(),
+            b"module\0".to_vec(),
+        ]
+        .concat();
+        let valid_s1 = [uv(1), uv(0), uv(1), uv(0), uv(1), uv(1 << 1)].concat();
+        let valid_s2 = uv(99);
+        let valid_s3 = [
+            uv(0),
+            uv(1),
+            uv(0),
+            uv(1),
+            uv(((valid_s2.len() as u64) << 1) | 1),
+        ]
+        .concat();
+
+        let mut bad_align = hdr();
+        bad_align.extend([0x80]);
+        bad_align.extend(uv(0));
+        assert!(decode_llvm_mlir_v6_with_slabs(&bad_align)?.is_none());
+
+        for bad_s0 in [Vec::new(), uv(1), [uv(1), uv(10), b"hi".to_vec()].concat()] {
+            let mut c = hdr();
+            c.extend(build_section(0, &bad_s0, None));
+            assert!(decode_llvm_mlir_v6_with_slabs(&c)?.is_none());
+        }
+
+        let mut no_s1 = hdr();
+        no_s1.extend(build_section(0, &valid_s0, None));
+        assert!(decode_llvm_mlir_v6_with_slabs(&no_s1)?.is_none());
+
+        for bad_s1 in [
+            Vec::new(),
+            uv(1),
+            [uv(1), uv(99 << 1)].concat(),
+            [uv(1), uv(1)].concat(),
+            [uv(1), uv(1), uv(10), vec![0]].concat(),
+            uv(0),
+            [uv(0), uv(1), vec![0x00]].concat(),
+            [uv(1), uv(0), uv(1), uv(0)].concat(),
+            [uv(1), uv(0), uv(1), uv(9), uv(1)].concat(),
+            [uv(1), uv(0), uv(1), uv(0), uv(1)].concat(),
+            [uv(1), uv(0), uv(1), uv(0), uv(1), uv(99 << 1)].concat(),
+        ] {
+            let mut c = no_s1.clone();
+            c.extend(build_section(1, &bad_s1, None));
+            assert!(decode_llvm_mlir_v6_with_slabs(&c)?.is_none());
+        }
+
+        let mut s01 = no_s1;
+        s01.extend(build_section(1, &valid_s1, None));
+        assert!(decode_llvm_mlir_v6_with_slabs(&s01)?.is_none());
+
+        let mut s013_no_s2 = s01.clone();
+        s013_no_s2.extend(build_section(3, &valid_s3, None));
+        assert!(decode_llvm_mlir_v6_with_slabs(&s013_no_s2)?.is_none());
+
+        for (s2, s3) in [
+            (Vec::new(), Vec::new()),
+            (Vec::new(), uv(0)),
+            (Vec::new(), [uv(1), uv(0), vec![0x00]].concat()),
+            (Vec::new(), [uv(1), uv(0), uv(0)].concat()),
+            (Vec::new(), [uv(1), uv(0), uv(0), uv(1)].concat()),
+            (vec![0], [uv(1), uv(0), uv(0), uv(1), uv(10 << 1)].concat()),
+            (vec![0], [uv(0), uv(1), uv(0), uv(1), uv(10 << 1)].concat()),
+        ] {
+            let mut c = s01.clone();
+            c.extend(build_section(2, &s2, None));
+            c.extend(build_section(3, &s3, None));
+            assert!(decode_llvm_mlir_v6_with_slabs(&c)?.is_none());
+        }
+
+        let mut s0123 = s01;
+        s0123.extend(build_section(2, &valid_s2, None));
+        s0123.extend(build_section(3, &valid_s3, None));
+        assert!(decode_llvm_mlir_v6_with_slabs(&s0123)?.is_none());
+
+        for bad_s4 in [Vec::new(), uv(0)] {
+            let mut c = s0123.clone();
+            c.extend(build_section(4, &bad_s4, None));
+            assert!(decode_llvm_mlir_v6_with_slabs(&c)?.is_none());
+        }
+        Ok(())
     }
 }

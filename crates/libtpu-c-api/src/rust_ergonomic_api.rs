@@ -233,6 +233,107 @@ pub unsafe extern "C" fn libtpu_rs_buffer_from_host(
     )
 }
 
+/// Loads a checkpoint tensor slice directly into a [`PJRT_Buffer`] via BAR2 P2P (`libtpu_rs_load_tensor_from_file_p2p`).
+///
+/// Uses zero-CPU-copy `dma-buf` + `io_uring` `O_DIRECT` BAR2 P2P when supported, falling back
+/// transparently to chip-local NUMA `HugepageStagingPool` stripes when `strict_p2p == false`.
+///
+/// # Arguments
+///
+/// * `client` - Pointer to [`PJRT_Client`].
+/// * `device_id` - Target logical TPU device ID.
+/// * `element_type` - Raw `PJRT_Buffer_Type` integer (`11` = `F32`, `13` = `BF16`, etc.).
+/// * `dims` - Pointer to `num_dims` signed 64-bit dimension extents (`NULL` for scalar when `num_dims == 0`).
+/// * `num_dims` - Number of dimensions.
+/// * `file_path` - Null-terminated UTF-8 path to the Safetensors / Orbax checkpoint file.
+/// * `file_offset_bytes` - Byte offset inside `file_path`.
+/// * `strict_p2p` - When `true`, returns an error instead of falling back to NUMA host hugepage staging.
+/// * `buffer_out` - Output pointer receiving the created [`PJRT_Buffer`].
+///
+/// # Safety
+///
+/// `client`, `dims`, `file_path`, and `buffer_out` must be null or valid pointers for their respective types.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn libtpu_rs_load_tensor_from_file_p2p(
+    client: *mut PJRT_Client,
+    device_id: u32,
+    element_type: i32,
+    dims: *const i64,
+    num_dims: usize,
+    file_path: *const std::ffi::c_char,
+    file_offset_bytes: u64,
+    strict_p2p: bool,
+    buffer_out: *mut *mut PJRT_Buffer,
+) -> LibTpuCStatus {
+    crate::pjrt_helpers::ffi_catch_unwind(
+        LibTpuCStatus {
+            code: 13,
+            message: std::ptr::null_mut(),
+        },
+        || {
+            if any_null(&[client as usize, file_path as usize, buffer_out as usize])
+                || (num_dims > 0 && dims.is_null())
+            {
+                return c_status_err(&LibTpuError::NullPointer {
+                    parameter: "client_file_path_dims_or_buffer_out",
+                });
+            }
+            let elem = match ElementType::from_raw(element_type) {
+                Ok(t) => t,
+                Err(e) => return c_status_err(&e),
+            };
+            let dims_vec = if num_dims == 0 {
+                Vec::new()
+            } else {
+                // SAFETY: `dims` is non-null with `num_dims` elements.
+                unsafe { std::slice::from_raw_parts(dims, num_dims).to_vec() }
+            };
+            let shape = match Shape::new(elem, dims_vec, None, None) {
+                Ok(s) => s,
+                Err(e) => return c_status_err(&e),
+            };
+            // SAFETY: `file_path` was checked non-null and points to a NUL-terminated C string.
+            let Ok(path_str) = unsafe { CStr::from_ptr(file_path) }.to_str() else {
+                return c_status_err(&LibTpuError::InvalidArgument {
+                    parameter: "file_path",
+                    reason: String::from("Checkpoint file_path is not valid UTF-8"),
+                });
+            };
+            // SAFETY: `client` was checked non-null.
+            let client_ref = unsafe { &*client };
+            match client_ref.inner.load_buffer_from_file_p2p(
+                DeviceId(device_id),
+                shape,
+                std::path::Path::new(path_str),
+                file_offset_bytes,
+                strict_p2p,
+            ) {
+                Ok((core_buf, _report)) => {
+                    let dev_ptr = client_ref
+                        .device_ptrs
+                        .get(device_id as usize)
+                        .copied()
+                        .unwrap_or(ptr::null_mut());
+                    let mem_ptr = client_ref
+                        .memory_ptrs
+                        .first()
+                        .copied()
+                        .unwrap_or(ptr::null_mut());
+                    let handle = crate::pjrt_helpers::alloc_pooled_pjrt_buffer(PJRT_Buffer::new(
+                        core_buf, dev_ptr, mem_ptr,
+                    ));
+                    // SAFETY: `buffer_out` was checked non-null.
+                    unsafe {
+                        *buffer_out = handle;
+                    }
+                    c_status_ok()
+                }
+                Err(e) => c_status_err(&e),
+            }
+        },
+    )
+}
+
 /// Copies a [`PJRT_Buffer`] from device HBM into `host_out` (`libtpu_rs_buffer_to_host`).
 ///
 /// # Arguments
@@ -2303,18 +2404,18 @@ pub unsafe extern "C" fn libtpu_rs_query_phase5_telemetry(
     )
 }
 
-/// C-ABI `152`-byte per-chip hardware `PMU` & systolic `XSpace` counter snapshot (`LibTpuPmuTelemetrySnapshot`).
+/// C-ABI `168`-byte per-chip hardware `PMU` & systolic `XSpace` counter snapshot (`LibTpuPmuTelemetrySnapshot`).
 pub type LibTpuPmuTelemetrySnapshot = libtpu_core::runtime_state::TpuPmuTelemetrySnapshot;
 
-const _: () = assert!(size_of::<LibTpuPmuTelemetrySnapshot>() == 152);
+const _: () = assert!(size_of::<LibTpuPmuTelemetrySnapshot>() == 168);
 
-/// Copies a `152`-byte [`LibTpuPmuTelemetrySnapshot`] for `device_id` (`0..64`) into `out_snapshot`
+/// Copies a `168`-byte [`LibTpuPmuTelemetrySnapshot`] for `device_id` (`0..64`) into `out_snapshot`
 /// (`libtpu_rs_get_pmu_telemetry_snapshot`).
 ///
 /// # Arguments
 ///
 /// * `device_id` - Target logical TPU device ordinal (`0..64`).
-/// * `out_snapshot` - Output pointer receiving the `152`-byte [`LibTpuPmuTelemetrySnapshot`].
+/// * `out_snapshot` - Output pointer receiving the `168`-byte [`LibTpuPmuTelemetrySnapshot`].
 ///
 /// # Safety
 ///
@@ -4739,6 +4840,120 @@ mod tests {
             libtpu_rs_buffer_destroy(zero_out3);
             libtpu_rs_executable_destroy(zero_exec);
             libtpu_rs_buffer_destroy(live_buf);
+
+            // Phase 2 §5.2 `libtpu_rs_load_tensor_from_file_p2p` all branches
+            let mut p2p_out: *mut PJRT_Buffer = ptr::null_mut();
+            let null_st = libtpu_rs_load_tensor_from_file_p2p(
+                ptr::null_mut(),
+                0,
+                11,
+                dims_1.as_ptr(),
+                1,
+                c"/tmp/x".as_ptr(),
+                0,
+                false,
+                ptr::addr_of_mut!(p2p_out),
+            );
+            assert_ne!(null_st.code, 0);
+            libtpu_rs_status_free(null_st);
+
+            let null_dims_st = libtpu_rs_load_tensor_from_file_p2p(
+                opt_client,
+                0,
+                11,
+                ptr::null(),
+                1,
+                c"/tmp/x".as_ptr(),
+                0,
+                false,
+                ptr::addr_of_mut!(p2p_out),
+            );
+            assert_ne!(null_dims_st.code, 0);
+            libtpu_rs_status_free(null_dims_st);
+
+            let bad_type_st = libtpu_rs_load_tensor_from_file_p2p(
+                opt_client,
+                0,
+                999,
+                dims_1.as_ptr(),
+                1,
+                c"/tmp/x".as_ptr(),
+                0,
+                false,
+                ptr::addr_of_mut!(p2p_out),
+            );
+            assert_ne!(bad_type_st.code, 0);
+            libtpu_rs_status_free(bad_type_st);
+
+            let neg_dim = [-1_i64];
+            let bad_shape_st = libtpu_rs_load_tensor_from_file_p2p(
+                opt_client,
+                0,
+                11,
+                neg_dim.as_ptr(),
+                1,
+                c"/tmp/x".as_ptr(),
+                0,
+                false,
+                ptr::addr_of_mut!(p2p_out),
+            );
+            assert_ne!(bad_shape_st.code, 0);
+            libtpu_rs_status_free(bad_shape_st);
+
+            let bad_utf8: [u8; 2] = [0xFF, 0x00];
+            let utf8_st = libtpu_rs_load_tensor_from_file_p2p(
+                opt_client,
+                0,
+                11,
+                ptr::null(),
+                0,
+                bad_utf8.as_ptr().cast(),
+                0,
+                false,
+                ptr::addr_of_mut!(p2p_out),
+            );
+            assert_ne!(utf8_st.code, 0);
+            libtpu_rs_status_free(utf8_st);
+
+            let ckpt_file = std::env::temp_dir()
+                .join(format!("libtpu_erg_p2p_{}.safetensors", std::process::id()));
+            let _ = std::fs::write(&ckpt_file, 42.5_f32.to_le_bytes());
+            let c_ckpt = CString::new(ckpt_file.to_string_lossy().as_bytes()).unwrap_or_default();
+            let strict_fail = libtpu_rs_load_tensor_from_file_p2p(
+                opt_client,
+                0,
+                11,
+                dims_1.as_ptr(),
+                1,
+                c_ckpt.as_ptr(),
+                0,
+                true,
+                ptr::addr_of_mut!(p2p_out),
+            );
+            assert_ne!(strict_fail.code, 0);
+            libtpu_rs_status_free(strict_fail);
+
+            let ok_st = libtpu_rs_load_tensor_from_file_p2p(
+                opt_client,
+                0,
+                11,
+                dims_1.as_ptr(),
+                1,
+                c_ckpt.as_ptr(),
+                0,
+                false,
+                ptr::addr_of_mut!(p2p_out),
+            );
+            assert_eq!(ok_st.code, 0);
+            let mut read_f32 = 0.0_f32;
+            assert_eq!(
+                libtpu_rs_buffer_to_host(p2p_out, ptr::addr_of_mut!(read_f32).cast(), 4).code,
+                0
+            );
+            assert!((read_f32 - 42.5_f32).abs() < 1e-6);
+            libtpu_rs_buffer_destroy(p2p_out);
+            let _ = std::fs::remove_file(&ckpt_file);
+
             libtpu_rs_client_destroy(opt_client);
         }
     }

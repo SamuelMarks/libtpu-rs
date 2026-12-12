@@ -840,8 +840,35 @@ def test_provenance_dual_geomean_and_tightened_budget_branches(tmp_path: Path) -
         tmp_path: Pytest temporary directory fixture.
     """
     assert ub._detect_host_simd_isa("arm64") == "aarch64_neon"
+    assert ub._detect_host_simd_isa("arm64", "feat_bf16") == "aarch64_neon_bf16"
     assert ub._detect_host_simd_isa("x86_64") == "x86_avx2_fma"
+    assert ub._detect_host_simd_isa("x86_64", "amx_bf16") == "x86_amx_bf16"
+    assert ub._detect_host_simd_isa("x86_64", "avx512_bf16") == "x86_avx512_bf16"
+    assert ub._detect_host_simd_isa("x86_64", "avx512f") == "x86_avx512_fma"
     assert ub._detect_host_simd_isa("riscv64") == "scalar_portable"
+
+    cpuinfo_file = tmp_path / "fake_cpuinfo"
+    cpuinfo_file.write_text("flags : fpu avx512f avx512_bf16 amx_bf16\n", encoding="utf-8")
+    assert "amx_bf16" in ub._probe_host_cpu_flags(proc_cpuinfo=cpuinfo_file)
+    assert (
+        ub._probe_host_cpu_flags(
+            proc_cpuinfo=tmp_path / "no_cpuinfo",
+            darwin_bf16_override=True,
+        )
+        == "feat_bf16"
+    )
+    assert (
+        ub._probe_host_cpu_flags(
+            proc_cpuinfo=tmp_path / "no_cpuinfo",
+            darwin_bf16_override=False,
+        )
+        == ""
+    )
+    assert isinstance(ub._probe_host_cpu_flags(proc_cpuinfo=tmp_path / "no_cpuinfo"), str)
+    from unittest.mock import patch as _patch_os
+
+    with _patch_os.object(Path, "read_text", side_effect=OSError("unreadable")):
+        assert ub._probe_host_cpu_flags(proc_cpuinfo=cpuinfo_file) == ""
 
     with pytest.raises(ub.BenchmarkUpdateError, match="Failed reading dispatch provenance"):
         ub.parse_dispatch_provenance_json(tmp_path / "missing_prov.json")
@@ -936,22 +963,29 @@ def test_provenance_dual_geomean_and_tightened_budget_branches(tmp_path: Path) -
         {
             "dtype": "f32",
             "shape": "1024x1024",
-            "best_ms": 1.800,
-            "median_ms": 1.867,
+            "best_ms": 1.600,
+            "median_ms": 1.640,
             "budget_ms": 60.0,
-            "gflops": 1150.0,
+            "gflops": 1350.0,
         }
     ]
     ub.verify_all_benchmark_budgets(suite_100)
 
-    assert ub._max_suite_abs_diff_for_hardware("v6e-4 (0x1ae0:0x006f)") == 5.0e-5
-    assert ub._max_suite_abs_diff_for_hardware("v5p-8 (0x1ae0:0x0062)") == 5.0e-5
-    assert ub._max_suite_abs_diff_for_hardware("v5litepod-4 (TPU v5 lite)") == 5.0e-5
-    assert ub._max_suite_abs_diff_for_hardware("v4-8 (TPU v4)") == 5.0e-5
+    assert ub._max_suite_abs_diff_for_hardware("v6e-4 (0x1ae0:0x006f)") == 1.0e-5
+    assert ub._max_suite_abs_diff_for_hardware("v5p-8 (0x1ae0:0x0062)") == 1.0e-5
+    assert ub._max_suite_abs_diff_for_hardware("v5litepod-4 (TPU v5 lite)") == 1.0e-5
+    assert ub._max_suite_abs_diff_for_hardware("v4-8 (TPU v4)") == 1.0e-5
 
     suite_v5e_vpu_ok = json.loads(json.dumps(suite_100))
-    suite_v5e_vpu_ok["cloud_tpu_differential"]["comparisons"][0]["max_abs_diff"] = 4.5e-5
+    suite_v5e_vpu_ok["cloud_tpu_differential"]["comparisons"][0]["max_abs_diff"] = 9.5e-6
     ub.verify_all_benchmark_budgets(suite_v5e_vpu_ok)
+
+    suite_low_cold_geo = json.loads(json.dumps(suite_100))
+    for comp_item in suite_low_cold_geo["cloud_tpu_differential"]["comparisons"]:
+        comp_item["og_cold_ms"] = 10.0
+        comp_item["rs_cold_ms"] = 5.0
+    with pytest.raises(ub.BenchmarkUpdateError, match="cold geomean speedup"):
+        ub.verify_all_benchmark_budgets(suite_low_cold_geo)
 
     suite_v6e_bad_diff = json.loads(json.dumps(suite_100))
     suite_v6e_bad_diff["cloud_tpu_differential"]["hardware"] = (
@@ -999,7 +1033,7 @@ def test_provenance_dual_geomean_and_tightened_budget_branches(tmp_path: Path) -
             "parity_passed": True,
         }
     ]
-    with pytest.raises(ub.BenchmarkUpdateError, match=r"violated 100% parity & >=1\.40x cold/warm"):
+    with pytest.raises(ub.BenchmarkUpdateError, match=r"violated 100% parity & >=1\.60x cold/warm"):
         ub.verify_all_benchmark_budgets(bad_fw)
 
     # Local arm64 `matmul_1024x1024_f32` GFLOP/s budget pass & fail + non-arm64 branch
@@ -1013,7 +1047,7 @@ def test_provenance_dual_geomean_and_tightened_budget_branches(tmp_path: Path) -
             "compile_ms": 0.20,
             "warm_min_ms": 5.0,
             "warm_median_ms": 5.5,
-            "gflops": 390.0,
+            "gflops": 485.0,
         }
     )
     with pytest.raises(ub.BenchmarkUpdateError, match="arm64 matmul_1024x1024_f32 throughput"):
@@ -1027,9 +1061,9 @@ def test_provenance_dual_geomean_and_tightened_budget_branches(tmp_path: Path) -
             "shape_desc": "1024x1024 x 1024x1024",
             "flops": 2147483648,
             "compile_ms": 0.20,
-            "warm_min_ms": 4.1,
-            "warm_median_ms": 4.4,
-            "gflops": 488.0,
+            "warm_min_ms": 4.0,
+            "warm_median_ms": 4.1,
+            "gflops": 523.0,
         }
     )
     ub.verify_all_benchmark_budgets(arm64_fast)
@@ -1077,9 +1111,9 @@ def test_provenance_dual_geomean_and_tightened_budget_branches(tmp_path: Path) -
                         "name": "llm_gemm_16384_bf16",
                         "category": "llm_scale",
                         "status": "PASS",
-                        "og_duration_ms": 1463.0,
+                        "og_duration_ms": 1800.0,
                         "rs_duration_ms": 500.0,
-                        "og_cold_ms": 1463.0,
+                        "og_cold_ms": 1800.0,
                         "rs_cold_ms": 500.0,
                         "og_warm_median_ms": 0.48,
                         "rs_warm_median_ms": 0.17,
@@ -1185,3 +1219,249 @@ def test_provenance_dual_geomean_and_tightened_budget_branches(tmp_path: Path) -
     with_mat_no_fw = ub.ingest_matrix_reports_dir(_sample_manifest(), mat_root)
     preserved_mat = ub.ingest_cloud_tpu_diff_report(with_mat_no_fw, leg_report)
     assert len(preserved_mat["cloud_tpu_differential"]["matrix_generations"]) == 1
+
+
+def test_phase6_llm_scale_training_and_sparsecore_16m_table_and_budgets(
+    tmp_path: Path,
+) -> None:
+    """Covers Table 5.7 (`ingest_llm_training_dir`, `render_llm_training_table`, and budgets).
+
+    Args:
+        tmp_path: Pytest temporary directory fixture.
+    """
+    with pytest.raises(ub.BenchmarkUpdateError, match="LLM training directory not found"):
+        ub.ingest_llm_training_dir(_sample_manifest(), tmp_path / "missing_llm_dir")
+
+    empty_llm_dir = tmp_path / "empty_llm_dir"
+    empty_llm_dir.mkdir()
+    with pytest.raises(ub.BenchmarkUpdateError, match="contains no framework_differential_llm_"):
+        ub.ingest_llm_training_dir(_sample_manifest(), empty_llm_dir)
+
+    bad_llm_dir = tmp_path / "bad_llm_dir"
+    (bad_llm_dir / "v6e-4").mkdir(parents=True)
+    (bad_llm_dir / "v6e-4" / "framework_differential_llm_4096.json").write_text(
+        "{not_json", encoding="utf-8"
+    )
+    with pytest.raises(ub.BenchmarkUpdateError, match="Failed reading LLM scale report"):
+        ub.ingest_llm_training_dir(_sample_manifest(), bad_llm_dir)
+
+    empty_res_dir = tmp_path / "empty_res_dir"
+    (empty_res_dir / "v6e-4").mkdir(parents=True)
+    (empty_res_dir / "v6e-4" / "framework_differential_llm_4096.json").write_text(
+        json.dumps({"llm_hidden_dim": 4096, "results": []}),
+        encoding="utf-8",
+    )
+    with pytest.raises(ub.BenchmarkUpdateError, match="contains no framework results"):
+        ub.ingest_llm_training_dir(_sample_manifest(), empty_res_dir)
+
+    bad_sc_dir = tmp_path / "bad_sc_dir"
+    (bad_sc_dir / "v6e-4").mkdir(parents=True)
+    (bad_sc_dir / "v6e-4" / "sparsecore_16m_parity.json").write_text("{bad", encoding="utf-8")
+    with pytest.raises(ub.BenchmarkUpdateError, match="Failed reading SparseCore 16M report"):
+        ub.ingest_llm_training_dir(_sample_manifest(), bad_sc_dir)
+
+    list_sc_dir = tmp_path / "list_sc_dir"
+    (list_sc_dir / "v6e-4").mkdir(parents=True)
+    (list_sc_dir / "v6e-4" / "sparsecore_16m_parity.json").write_text("[1, 2]", encoding="utf-8")
+    with pytest.raises(ub.BenchmarkUpdateError, match="must be a JSON object"):
+        ub.ingest_llm_training_dir(_sample_manifest(), list_sc_dir)
+
+    # Valid multi-SKU directory with both LLM scale training (4096/16384) and 16M SparseCore
+    llm_root = tmp_path / "llm_matrix"
+    sku_dir = llm_root / "v6e-4"
+    sku_dir.mkdir(parents=True)
+    (sku_dir / "jax_differential_report.json").write_text(
+        json.dumps(
+            {
+                "rounds": 2,
+                "total_workloads": 1,
+                "passed_workloads": 1,
+                "comparisons": [
+                    {
+                        "name": "llm_gemm_16384_bf16",
+                        "category": "llm_scale",
+                        "status": "PASS",
+                        "og_duration_ms": 1000.0,
+                        "rs_duration_ms": 100.0,
+                        "og_cold_ms": 1000.0,
+                        "rs_cold_ms": 100.0,
+                        "og_warm_median_ms": 20.0,
+                        "rs_warm_median_ms": 0.1,
+                        "max_abs_diff": 0.0,
+                    }
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    (sku_dir / "framework_differential_llm_16384.json").write_text(
+        json.dumps(
+            {
+                "llm_hidden_dim": 16384,
+                "results": [
+                    {
+                        "framework": "tensorflow",
+                        "official": {
+                            "framework_version": "2.22.0",
+                            "device_count": 4,
+                            "device_kind": "XLA_TPU_JIT",
+                            "cold_compile_ms": 5216.0,
+                            "warm_step_median_ms": 300.0,
+                            "tokens_per_sec": 13.8,
+                            "mfu_percent": 0.0057,
+                        },
+                        "libtpu_rs": {
+                            "framework_version": "2.22.0",
+                            "device_count": 4,
+                            "device_kind": "XLA_TPU_JIT",
+                            "cold_compile_ms": 1020.0,
+                            "warm_step_median_ms": 250.0,
+                            "tokens_per_sec": 16.5,
+                            "mfu_percent": 0.0068,
+                        },
+                        "cold_speedup_vs_official": 5.1137,
+                        "warm_speedup_vs_official": 1.2000,
+                        "max_loss_abs_delta": 0.0,
+                        "parity_passed": True,
+                    },
+                    {
+                        "framework": "jax",
+                        "official": {
+                            "framework_version": "0.12.1",
+                            "device_count": 4,
+                            "device_kind": "TPU v6 lite",
+                            "cold_compile_ms": 1844.0,
+                            "warm_step_median_ms": 1596.7,
+                            "tokens_per_sec": 2.51,
+                            "mfu_percent": 0.00022,
+                        },
+                        "libtpu_rs": {
+                            "framework_version": "0.12.1",
+                            "device_count": 4,
+                            "device_kind": "TPU v6 lite",
+                            "cold_compile_ms": 208008.0,
+                            "warm_step_median_ms": 100561.3,
+                            "tokens_per_sec": 0.04,
+                            "mfu_percent": 0.000003,
+                        },
+                        "cold_speedup_vs_official": 0.0089,
+                        "warm_speedup_vs_official": 0.0159,
+                        "max_loss_abs_delta": 3.55e-6,
+                        "parity_passed": True,
+                    },
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    (sku_dir / "sparsecore_16m_parity.json").write_text(
+        json.dumps(
+            {
+                "rows_per_table": 16777216,
+                "tables": 2,
+                "dead_output_elision_disabled": True,
+                "rs_warm_ms": 0.412,
+                "max_abs_diff_probed_updated_rows": 0.0,
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    base = _sample_manifest()
+    base["multi_framework_differential"] = [
+        {
+            "framework": "jax",
+            "framework_version": "0.12.1",
+            "device_count": 4,
+            "device_kind": "TPU v6 lite",
+            "og_cold_ms": 900.0,
+            "rs_cold_ms": 200.0,
+            "cold_speedup": 4.5,
+            "og_warm_ms": 18.0,
+            "rs_warm_ms": 8.0,
+            "warm_speedup": 2.25,
+            "max_loss_abs_delta": 0.0,
+            "parity_passed": True,
+        }
+    ]
+    md_path = tmp_path / "LLM_BENCHMARKS.md"
+    llm_skeleton = (
+        _skeleton_markdown(base)
+        + f"\n{ub.BEGIN_MATRIX_MARKER}\n\n{ub.END_MATRIX_MARKER}\n"
+        + f"\n{ub.BEGIN_LLM_TRAINING_MARKER}\n\n{ub.END_LLM_TRAINING_MARKER}\n"
+    )
+    md_path.write_text(ub.update_benchmarks_markdown(llm_skeleton, base), encoding="utf-8")
+
+    # Test automatic ingestion via `--ingest-matrix-dir` and explicit `--ingest-llm-training-dir`
+    assert (
+        ub.main(
+            [
+                "--benchmarks-md",
+                str(md_path),
+                "--ingest-matrix-dir",
+                str(llm_root),
+                "--ingest-llm-training-dir",
+                str(llm_root),
+                "--run-local",
+                "--iterations",
+                "1",
+            ],
+            client_factory=_FakeClient,
+        )
+        == 0
+    )
+    rendered = md_path.read_text(encoding="utf-8")
+    assert "#### 7A. Un-Elided Multi-Framework LLM Scale Training" in rendered
+    assert "#### 7B. Un-Elided `16M`-Row" in rendered
+    assert "**5.11x**" in rendered
+    assert "0.009x" in rendered
+    assert "0.412 ms" in rendered
+    parsed = ub.extract_embedded_manifest(rendered)
+    assert len(parsed.get("llm_scale_training", [])) == 2
+    assert len(parsed.get("sparsecore_16m_parity", [])) == 1
+    ub.verify_all_benchmark_budgets(parsed)
+
+    # Preserve existing `llm_scale_training` when ingesting a SparseCore-only directory
+    sc_only_dir = tmp_path / "sc_only"
+    sc_only_dir.mkdir()
+    (sc_only_dir / "sparsecore_16m_parity.json").write_text(
+        json.dumps(
+            {
+                "sku": "v5litepod-4",
+                "rows_per_table": 16777216,
+                "tables": 2,
+                "dead_output_elision_disabled": False,
+                "max_abs_diff_probed_updated_rows": 0.0,
+            }
+        ),
+        encoding="utf-8",
+    )
+    merged_sc = ub.ingest_llm_training_dir(parsed, sc_only_dir)
+    assert len(merged_sc.get("llm_scale_training", [])) == 2
+    assert "`unprobed`" in ub.render_llm_training_table(merged_sc)
+    assert "`false`" in ub.render_llm_training_table(merged_sc)
+
+    # Preserve existing `sparsecore_16m_parity` when ingesting an LLM-only directory
+    llm_only_dir = tmp_path / "llm_only"
+    llm_only_dir.mkdir()
+    (llm_only_dir / "framework_differential_llm_4096.json").write_text(
+        (sku_dir / "framework_differential_llm_16384.json").read_text(encoding="utf-8"),
+        encoding="utf-8",
+    )
+    merged_llm = ub.ingest_llm_training_dir(parsed, llm_only_dir)
+    assert len(merged_llm.get("sparsecore_16m_parity", [])) == 1
+
+    # Budget failure branches for LLM scale training and SparseCore 16M parity
+    bad_llm = json.loads(json.dumps(parsed))
+    bad_llm["llm_scale_training"][0]["max_loss_abs_delta"] = 2.5e-5
+    bad_llm["llm_scale_training"][0]["parity_passed"] = False
+    assert "`FAIL`" in ub.render_llm_training_table(bad_llm)
+    with pytest.raises(ub.BenchmarkUpdateError, match="LLM scale training"):
+        ub.verify_all_benchmark_budgets(bad_llm)
+
+    bad_sc = json.loads(json.dumps(parsed))
+    bad_sc["sparsecore_16m_parity"][0]["max_abs_diff"] = 2.0e-5
+    bad_sc["sparsecore_16m_parity"][0]["parity_passed"] = False
+    assert "`FAIL`" in ub.render_llm_training_table(bad_sc)
+    with pytest.raises(ub.BenchmarkUpdateError, match="SparseCore 16M parity"):
+        ub.verify_all_benchmark_budgets(bad_sc)

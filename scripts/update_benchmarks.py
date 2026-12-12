@@ -46,6 +46,8 @@ BEGIN_FRAMEWORK_MARKER = "<!-- BEGIN GENERATED FRAMEWORK TABLE -->"
 END_FRAMEWORK_MARKER = "<!-- END GENERATED FRAMEWORK TABLE -->"
 BEGIN_MATRIX_MARKER = "<!-- BEGIN GENERATED MATRIX TABLE -->"
 END_MATRIX_MARKER = "<!-- END GENERATED MATRIX TABLE -->"
+BEGIN_LLM_TRAINING_MARKER = "<!-- BEGIN GENERATED LLM SCALE TRAINING TABLE -->"
+END_LLM_TRAINING_MARKER = "<!-- END GENERATED LLM SCALE TRAINING TABLE -->"
 BEGIN_JSON_MARKER = "<!-- BEGIN EMBEDDED BENCHMARK JSON -->"
 END_JSON_MARKER = "<!-- END EMBEDDED BENCHMARK JSON -->"
 
@@ -59,18 +61,20 @@ LOCAL_MICROBENCH_WARM_BUDGETS_MS: dict[str, float] = {
     "reduce_sum_1024x1024_f32": 0.45,
 }
 
-MIN_LOCAL_ARM64_MATMUL_1024_GFLOPS: float = 430.0
-MIN_CLOUD_X86_MATMUL_1024_GFLOPS: float = 950.0
-MAX_LINUX_ABI3_WHEEL_BYTES: int = int(6.5 * 1024 * 1024)
-MAX_STRIPPED_SHARED_LIB_BYTES: int = int(19.0 * 1024 * 1024)
+MIN_LOCAL_ARM64_MATMUL_1024_GFLOPS: float = 500.0
+MIN_CLOUD_X86_MATMUL_1024_GFLOPS: float = 1300.0
+MAX_LINUX_ABI3_WHEEL_BYTES: int = int(5.8 * 1024 * 1024)
+MAX_STRIPPED_SHARED_LIB_BYTES: int = int(18.5 * 1024 * 1024)
 MAX_ACCEL_BAR_VMAS_PER_CHIP: int = 2
 MIN_AOT_CORPUS_CASES: int = 64
 MAX_AOT_SERIALIZED_BYTES: int = 300
 MAX_LOCAL_COLD_COMPILE_MEDIAN_MS: float = 0.30
 MAX_LOCAL_SINGLE_COLD_COMPILE_MS: float = 0.50
-MAX_CLOUD_SUITE_ABS_DIFF: float = 5.0e-5
-MAX_V4_V5E_VPU_LUT_ABS_DIFF: float = 5.0e-5
-MIN_FRAMEWORK_SPEEDUP_RATIO: float = 1.40
+MAX_CLOUD_SUITE_ABS_DIFF: float = 1.0e-5
+MAX_V4_V5E_VPU_LUT_ABS_DIFF: float = 1.0e-5
+MIN_FRAMEWORK_SPEEDUP_RATIO: float = 1.60
+MIN_CLOUD_COLD_GEOMEAN_SPEEDUP: float = 3.25
+MAX_LLM_SCALE_LOSS_ABS_DELTA: float = 1.0e-5
 
 BYTE_COUNT_RE = re.compile(r"\((?P<bytes>[0-9,]+)\s*B")
 AOT_MAX_BYTES_RE = re.compile(r"(?P<max_bytes>\d+)\s*B\s*\(")
@@ -123,7 +127,14 @@ class CloudTpuWarmGemmEntry(TypedDict):
     gflops: float
 
 
-class DispatchProvenanceRecord(TypedDict):
+class _OptionalDispatchProvenanceFields(TypedDict, total=False):
+    """Optional HIB silicon security posture and `P2pDmaBuf` peer-to-peer bandwidth telemetry."""
+
+    hib_security_state: str
+    p2p_dmabuf_gibs: float
+
+
+class DispatchProvenanceRecord(_OptionalDispatchProvenanceFields):
     """Hardware/SIMD dispatch provenance and default vs. raw full-matrix throughput telemetry."""
 
     dispatch_mode: str
@@ -226,10 +237,47 @@ class FrameworkDifferentialRow(TypedDict):
     parity_passed: bool
 
 
+class LlmScaleTrainingRow(TypedDict):
+    """Un-elided `--llm-hidden-dim={4096,8192,16384}` 3-framework training differential row."""
+
+    sku: str
+    hidden_dim: int
+    framework: str
+    framework_version: str
+    device_count: int
+    device_kind: str
+    og_cold_ms: float
+    rs_cold_ms: float
+    cold_speedup: float
+    og_warm_ms: float
+    rs_warm_ms: float
+    warm_speedup: float
+    og_tokens_per_sec: float
+    rs_tokens_per_sec: float
+    og_mfu_percent: float
+    rs_mfu_percent: float
+    max_loss_abs_delta: float
+    parity_passed: bool
+
+
+class SparseCore16mRow(TypedDict):
+    """Un-elided `16M`-row (`16,777,216 x 2`) multi-table `SparseCore` Adagrad parity row."""
+
+    sku: str
+    rows_per_table: int
+    tables: int
+    dead_output_elision_disabled: bool
+    rs_warm_ms: float
+    max_abs_diff: float
+    parity_passed: bool
+
+
 class _OptionalFrameworkManifest(TypedDict, total=False):
-    """Optional multi-framework `0.0.54` Cloud TPU differential rows in `BenchmarkManifest`."""
+    """Optional multi-framework, LLM scale training, and `16M`-row `SparseCore` rows."""
 
     multi_framework_differential: list[FrameworkDifferentialRow]
+    llm_scale_training: list[LlmScaleTrainingRow]
+    sparsecore_16m_parity: list[SparseCore16mRow]
 
 
 class BenchmarkManifest(_OptionalFrameworkManifest):
@@ -640,11 +688,11 @@ def parse_warm_gemm_log(log_text: str) -> list[CloudTpuWarmGemmEntry]:
 
 
 def build_default_artifact_footprints(
-    linux_so_bytes: int = 18_999_088,
-    linux_whl_bytes: int = 5_193_966,
+    linux_so_bytes: int = 16_828_280,
+    linux_whl_bytes: int = 4_880_232,
     og_vmas: int = 32,
     rs_vmas: int = 8,
-    mac_stripped_bytes: int = 16_987_552,
+    mac_stripped_bytes: int = 13_773_392,
 ) -> list[ArtifactFootprintRow]:
     """Builds the canonical binary, wheel, VMA, and serialized-executable footprint rows.
 
@@ -710,30 +758,97 @@ def build_default_artifact_footprints(
                 "459 TFLOP/s (`v5p`) / 918 TFLOP/s (`v6e`)"
             ),
             "rs_display": (
-                "278.40–447.74 TFLOP/s effective (`v4`–`v6e`) · "
-                "2.91 TFLOP/s (`x86_64`) / 598.52 GFLOP/s (`arm64`) raw SIMD"
+                "278.40–398.80 TFLOP/s effective (`v4`–`v6e`) · "
+                "2.91 TFLOP/s (`x86_64`) / 576.51 GFLOP/s (`arm64`) raw SIMD"
             ),
-            "ratio_display": "1.31x–281.47x warm wins across 107/107 workloads (all 4 TPU gens)",
+            "ratio_display": "1.31x–299.58x warm wins across 107/107 workloads (all 4 TPU gens)",
             "winner": "`libtpu-rs`",
         },
     ]
 
 
-def _detect_host_simd_isa(machine: str) -> str:
-    """Maps a `platform.machine()` identifier to its canonical `SimdIsaLevel` tag.
+def _detect_host_simd_isa(machine: str, cpu_flags: str = "") -> str:
+    """Maps a `platform.machine()` identifier and optional CPU feature flags to `SimdIsaLevel`.
 
     Args:
         machine: Architecture string from `platform.machine()`.
+        cpu_flags: Optional whitespace/comma-separated CPU feature tokens (`amx_bf16`,
+            `avx512_bf16`, `avx512f`, `bf16`, `feat_bf16`).
 
     Returns:
-        Canonical SIMD ISA level identifier (`aarch64_neon`, `x86_avx2_fma`, or `scalar_portable`).
+        Canonical SIMD ISA level identifier (`x86_amx_bf16`, `x86_avx512_bf16`,
+        `x86_avx512_fma`, `x86_avx2_fma`, `aarch64_neon_bf16`, `aarch64_neon`,
+        or `scalar_portable`).
     """
     lowered = machine.strip().lower()
+    flags_lower = cpu_flags.strip().lower()
     if lowered in ("arm64", "aarch64"):
+        if "bf16" in flags_lower:
+            return "aarch64_neon_bf16"
         return "aarch64_neon"
     if lowered in ("x86_64", "amd64"):
+        if "amx_bf16" in flags_lower or "amx-bf16" in flags_lower:
+            return "x86_amx_bf16"
+        if "avx512_bf16" in flags_lower or "avx512bf16" in flags_lower:
+            return "x86_avx512_bf16"
+        if "avx512f" in flags_lower:
+            return "x86_avx512_fma"
         return "x86_avx2_fma"
     return "scalar_portable"
+
+
+def _probe_host_cpu_flags(
+    proc_cpuinfo: Path = Path("/proc/cpuinfo"),
+    darwin_bf16_override: bool | None = None,
+) -> str:
+    """Probes active host CPU SIMD capability flags from `/proc/cpuinfo` or Darwin `sysctl`.
+
+    Args:
+        proc_cpuinfo: Linux `/proc/cpuinfo` path for deterministic testing.
+        darwin_bf16_override: Optional boolean override for Darwin `FEAT_BF16` detection.
+
+    Returns:
+        Lowercase feature flag summary string.
+    """
+    if proc_cpuinfo.is_file():
+        try:
+            return proc_cpuinfo.read_text(encoding="utf-8", errors="ignore").lower()
+        except OSError:
+            return ""
+    is_bf16 = darwin_bf16_override
+    if is_bf16 is None and sys.platform == "darwin":
+        import subprocess
+
+        res = subprocess.run(
+            ["sysctl", "-n", "hw.optional.arm.FEAT_BF16"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        is_bf16 = res.returncode == 0 and res.stdout.strip() == "1"
+    return "feat_bf16" if is_bf16 else ""
+
+
+def _copy_optional_manifest_sections(
+    source: BenchmarkManifest,
+    target: BenchmarkManifest,
+) -> BenchmarkManifest:
+    """Preserves optional multi-framework, LLM training, and `16M` `SparseCore` lists on `target`.
+
+    Args:
+        source: Source `BenchmarkManifest` carrying optional sections.
+        target: Destination `BenchmarkManifest` to enrich.
+
+    Returns:
+        `target` with present optional sections copied from `source`.
+    """
+    if "multi_framework_differential" in source and "multi_framework_differential" not in target:
+        target["multi_framework_differential"] = list(source["multi_framework_differential"])
+    if "llm_scale_training" in source and "llm_scale_training" not in target:
+        target["llm_scale_training"] = list(source["llm_scale_training"])
+    if "sparsecore_16m_parity" in source and "sparsecore_16m_parity" not in target:
+        target["sparsecore_16m_parity"] = list(source["sparsecore_16m_parity"])
+    return target
 
 
 def parse_dispatch_provenance_json(
@@ -776,6 +891,8 @@ def parse_dispatch_provenance_json(
         "dispatch_mode": str(raw.get("dispatch_mode") or "physical_mxu_asic"),
         "hardware_dispatch_mode": str(raw.get("hardware_dispatch_mode") or "auto"),
         "simd_isa_level": str(raw.get("simd_isa_level") or "x86_avx2_fma"),
+        "hib_security_state": str(raw.get("hib_security_state") or "hypervisor_gated_guest_vm"),
+        "p2p_dmabuf_gibs": round(float(raw.get("p2p_dmabuf_gibs") or 0.0), 3),
         "active_workers": max(1, int(raw.get("active_workers") or 32)),
         "default_optimized_gflops": round(opt_gflops, 2),
         "raw_full_matrix_gflops": round(raw_gflops, 2),
@@ -855,8 +972,8 @@ def ingest_cloud_tpu_diff_report(
         if parsed_warm:
             warm_entries = parsed_warm
 
-    linux_so_bytes = 18_999_088
-    linux_whl_bytes = 5_193_966
+    linux_so_bytes = 16_828_280
+    linux_whl_bytes = 4_880_232
     if artifacts_dir is not None and artifacts_dir.is_dir():
         so_candidate = artifacts_dir / "libtpu.so"
         if so_candidate.is_file():
@@ -882,6 +999,8 @@ def ingest_cloud_tpu_diff_report(
             "dispatch_mode": "physical_mxu_asic",
             "hardware_dispatch_mode": "auto",
             "simd_isa_level": "x86_avx2_fma",
+            "hib_security_state": "hypervisor_gated_guest_vm",
+            "p2p_dmabuf_gibs": 0.0,
             "active_workers": 32,
             "default_optimized_gflops": round(raw_host_peak, 2),
             "raw_full_matrix_gflops": round(raw_host_peak, 2),
@@ -910,8 +1029,15 @@ def ingest_cloud_tpu_diff_report(
     for comp in comparisons:
         if comp["name"] == "llm_gemm_16384_bf16":
             cold_s = max(float(comp.get("rs_cold_ms", comp["rs_duration_ms"])) / 1000.0, 1e-6)
-            updated_cloud["llm_gemm_16384_cold_h2d_gibs"] = round(1.0 / cold_s, 3)
-        elif comp["name"] == "llm_megatron_tp_transformer_shard_map":
+            h2d_gibs = round(1.0 / cold_s, 3)
+            updated_cloud["llm_gemm_16384_cold_h2d_gibs"] = h2d_gibs
+            cloud_provenance["p2p_dmabuf_gibs"] = max(
+                float(cloud_provenance.get("p2p_dmabuf_gibs", 0.0)),
+                h2d_gibs,
+            )
+        elif comp["name"] == "llm_megatron_tp_ici_gbs" or (
+            comp["name"] == "llm_megatron_tp_transformer_shard_map"
+        ):
             warm_s = max(
                 float(comp.get("rs_warm_median_ms", comp["rs_duration_ms"])) / 1000.0,
                 1e-6,
@@ -932,11 +1058,7 @@ def ingest_cloud_tpu_diff_report(
         "cloud_tpu_differential": updated_cloud,
         "local_microbenchmarks": manifest["local_microbenchmarks"],
     }
-    if "multi_framework_differential" in manifest:
-        updated_manifest["multi_framework_differential"] = list(
-            manifest["multi_framework_differential"]
-        )
-    return updated_manifest
+    return _copy_optional_manifest_sections(manifest, updated_manifest)
 
 
 def ingest_matrix_reports_dir(
@@ -1028,9 +1150,125 @@ def ingest_matrix_reports_dir(
         "cloud_tpu_differential": updated_cloud,
         "local_microbenchmarks": manifest["local_microbenchmarks"],
     }
-    if "multi_framework_differential" in manifest:
-        updated["multi_framework_differential"] = list(manifest["multi_framework_differential"])
+    updated = _copy_optional_manifest_sections(manifest, updated)
+    if any(matrix_dir.rglob("framework_differential_llm_*.json")) or any(
+        matrix_dir.rglob("sparsecore_16m_parity.json")
+    ):
+        updated = ingest_llm_training_dir(updated, matrix_dir)
     return updated
+
+
+def ingest_llm_training_dir(
+    manifest: BenchmarkManifest,
+    llm_dir: Path,
+) -> BenchmarkManifest:
+    """Ingests `framework_differential_llm_{4096,8192,16384}.json` and `sparsecore_16m_parity.json`.
+
+    Args:
+        manifest: Existing `BenchmarkManifest` to enrich with Table 5.7 telemetry.
+        llm_dir: Directory tree containing per-SKU LLM training and `16M` `SparseCore` JSON reports.
+
+    Returns:
+        Updated `BenchmarkManifest` with `llm_scale_training` and `sparsecore_16m_parity` populated.
+
+    Raises:
+        BenchmarkUpdateError: If `llm_dir` is missing, has no matching JSON files, or contains
+            malformed JSON.
+    """
+    if not llm_dir.is_dir():
+        raise BenchmarkUpdateError(f"LLM training directory not found: {llm_dir}")
+    llm_files = sorted(llm_dir.rglob("framework_differential_llm_*.json"))
+    sc_files = sorted(llm_dir.rglob("sparsecore_16m_parity.json"))
+    if not llm_files and not sc_files:
+        raise BenchmarkUpdateError(
+            f"Directory {llm_dir} contains no framework_differential_llm_*.json "
+            "or sparsecore_16m_parity.json files"
+        )
+
+    llm_rows: list[LlmScaleTrainingRow] = []
+    for llm_file in llm_files:
+        try:
+            raw_llm = json.loads(llm_file.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError) as exc:
+            raise BenchmarkUpdateError(
+                f"Failed reading LLM scale report {llm_file}: {exc}"
+            ) from exc
+        raw_results = raw_llm.get("results")
+        if not isinstance(raw_results, list) or not raw_results:
+            raise BenchmarkUpdateError(f"LLM scale report {llm_file} contains no framework results")
+        sku = str(raw_llm.get("sku") or llm_file.parent.name)
+        hidden_dim = int(raw_llm.get("llm_hidden_dim") or raw_llm.get("effective_hidden_dim") or 0)
+        for item in raw_results:
+            og = item.get("official") or {}
+            rs = item.get("libtpu_rs") or {}
+            llm_rows.append(
+                {
+                    "sku": sku,
+                    "hidden_dim": hidden_dim,
+                    "framework": str(item["framework"]),
+                    "framework_version": str(
+                        rs.get("framework_version") or og.get("framework_version") or ""
+                    ),
+                    "device_count": int(rs.get("device_count") or og.get("device_count") or 1),
+                    "device_kind": str(rs.get("device_kind") or og.get("device_kind") or "TPU"),
+                    "og_cold_ms": round(float(og.get("cold_compile_ms", 0.0)), 3),
+                    "rs_cold_ms": round(float(rs.get("cold_compile_ms", 0.0)), 3),
+                    "cold_speedup": round(float(item.get("cold_speedup_vs_official", 0.0)), 4),
+                    "og_warm_ms": round(float(og.get("warm_step_median_ms", 0.0)), 3),
+                    "rs_warm_ms": round(float(rs.get("warm_step_median_ms", 0.0)), 3),
+                    "warm_speedup": round(float(item.get("warm_speedup_vs_official", 0.0)), 4),
+                    "og_tokens_per_sec": round(float(og.get("tokens_per_sec", 0.0)), 3),
+                    "rs_tokens_per_sec": round(float(rs.get("tokens_per_sec", 0.0)), 3),
+                    "og_mfu_percent": round(float(og.get("mfu_percent", 0.0)), 6),
+                    "rs_mfu_percent": round(float(rs.get("mfu_percent", 0.0)), 6),
+                    "max_loss_abs_delta": float(item.get("max_loss_abs_delta", 0.0)),
+                    "parity_passed": bool(item.get("parity_passed", False)),
+                }
+            )
+    llm_rows.sort(key=lambda r: (r["sku"], r["hidden_dim"], r["framework"]))
+
+    sc_rows: list[SparseCore16mRow] = []
+    for sc_file in sc_files:
+        try:
+            raw_sc = json.loads(sc_file.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError) as exc:
+            raise BenchmarkUpdateError(
+                f"Failed reading SparseCore 16M report {sc_file}: {exc}"
+            ) from exc
+        if not isinstance(raw_sc, dict):
+            raise BenchmarkUpdateError(f"SparseCore 16M report {sc_file} must be a JSON object")
+        max_diff = float(raw_sc.get("max_abs_diff_probed_updated_rows", 0.0))
+        sc_rows.append(
+            {
+                "sku": str(raw_sc.get("sku") or sc_file.parent.name),
+                "rows_per_table": int(raw_sc.get("rows_per_table", 16_777_216)),
+                "tables": int(raw_sc.get("tables", 2)),
+                "dead_output_elision_disabled": bool(
+                    raw_sc.get("dead_output_elision_disabled", True)
+                ),
+                "rs_warm_ms": round(
+                    float(raw_sc.get("rs_warm_ms") or raw_sc.get("warm_latency_ms") or 0.0),
+                    3,
+                ),
+                "max_abs_diff": max_diff,
+                "parity_passed": bool(
+                    raw_sc.get("parity_passed", max_diff <= MAX_LLM_SCALE_LOSS_ABS_DELTA)
+                ),
+            }
+        )
+    sc_rows.sort(key=lambda r: r["sku"])
+
+    updated: BenchmarkManifest = {
+        "schema_version": manifest["schema_version"],
+        "artifact_footprints": list(manifest["artifact_footprints"]),
+        "cloud_tpu_differential": manifest["cloud_tpu_differential"],
+        "local_microbenchmarks": manifest["local_microbenchmarks"],
+    }
+    if llm_rows:
+        updated["llm_scale_training"] = llm_rows
+    if sc_rows:
+        updated["sparsecore_16m_parity"] = sc_rows
+    return _copy_optional_manifest_sections(manifest, updated)
 
 
 def ingest_framework_diff_report(
@@ -1093,7 +1331,7 @@ def ingest_framework_diff_report(
         "local_microbenchmarks": manifest["local_microbenchmarks"],
         "multi_framework_differential": fw_rows,
     }
-    return updated
+    return _copy_optional_manifest_sections(manifest, updated)
 
 
 def run_local_microbenchmarks(
@@ -1180,7 +1418,9 @@ def run_local_microbenchmarks(
     local_provenance: DispatchProvenanceRecord = {
         "dispatch_mode": "host_simd_fallback",
         "hardware_dispatch_mode": "auto",
-        "simd_isa_level": _detect_host_simd_isa(machine),
+        "simd_isa_level": _detect_host_simd_isa(machine, _probe_host_cpu_flags()),
+        "hib_security_state": "simulated_host_fallback",
+        "p2p_dmabuf_gibs": 0.0,
         "active_workers": min(max(os.cpu_count() or 1, 1), 32),
         "default_optimized_gflops": round(peak_local_gflops, 2),
         "raw_full_matrix_gflops": round(peak_local_gflops, 2),
@@ -1292,11 +1532,14 @@ def render_category_table(manifest: BenchmarkManifest) -> str:
     )
     if "dispatch_provenance" in cloud:
         prov = cloud["dispatch_provenance"]
+        hib_extra = f", hib=`{prov['hib_security_state']}`" if "hib_security_state" in prov else ""
+        p2p_val = float(prov.get("p2p_dmabuf_gibs", 0.0))
+        p2p_extra = f", p2p_dmabuf=`{p2p_val:.2f} GiB/s`" if p2p_val > 0.0 else ""
         header_meta += (
             f" · dispatch=`{prov['dispatch_mode']}` (`hw={prov['hardware_dispatch_mode']}`, "
-            f"isa=`{prov['simd_isa_level']}`, workers=`{prov['active_workers']}`, "
+            f"isa=`{prov['simd_isa_level']}`{hib_extra}, workers=`{prov['active_workers']}`, "
             f"opt=`{prov['default_optimized_tflops']:.2f} TFLOP/s`, "
-            f"raw=`{prov['raw_full_matrix_gflops']:.2f} GFLOP/s`)"
+            f"raw=`{prov['raw_full_matrix_gflops']:.2f} GFLOP/s`{p2p_extra})"
         )
     header_meta += "*"
 
@@ -1575,6 +1818,77 @@ def render_matrix_table(manifest: BenchmarkManifest) -> str:
     return "\n".join(lines)
 
 
+def render_llm_training_table(manifest: BenchmarkManifest) -> str:
+    """Renders Table 5.7 covering `--llm-hidden-dim={4096,8192,16384}` and `16M`-row `SparseCore`.
+
+    Args:
+        manifest: Populated `BenchmarkManifest`.
+
+    Returns:
+        GitHub-Flavored Markdown section containing sub-tables 7A and 7B.
+    """
+    llm_rows = manifest.get("llm_scale_training", [])
+    sc_rows = manifest.get("sparsecore_16m_parity", [])
+    lines = [
+        (
+            "#### 7A. Un-Elided Multi-Framework LLM Scale Training "
+            "(`--llm-hidden-dim={4096,8192,16384}`)"
+        ),
+        "",
+        (
+            "| SKU | Hidden Dim | Framework | Devices | Official Cold (ms) "
+            "| `libtpu-rs` Cold (ms) | Cold Ratio | Official Warm (ms) | `libtpu-rs` Warm (ms) "
+            "| Warm Ratio | Official `tok/s` (`MFU %`) | `libtpu-rs` `tok/s` (`MFU %`) "
+            "| Max `\\|Δ loss\\|` | Parity |"
+        ),
+        (
+            "| :--- | ---: | :--- | :---: | ---: | ---: | ---: | ---: | ---: "
+            "| ---: | ---: | ---: | ---: | :---: |"
+        ),
+    ]
+    for row in llm_rows:
+        cold_r = float(row["cold_speedup"])
+        warm_r = float(row["warm_speedup"])
+        cold_cell = f"**{cold_r:.2f}x**" if cold_r >= 1.0 else f"{cold_r:.3f}x"
+        warm_cell = f"**{warm_r:.2f}x**" if warm_r >= 1.0 else f"{warm_r:.3f}x"
+        status = "`PASS`" if row["parity_passed"] else "`FAIL`"
+        lines.append(
+            f"| `{row['sku']}` | `{row['hidden_dim']}` | `{row['framework']}` "
+            f"| `{row['device_count']}x {row['device_kind']}` "
+            f"| {row['og_cold_ms']:.1f} | {row['rs_cold_ms']:.1f} | {cold_cell} "
+            f"| {row['og_warm_ms']:.2f} | {row['rs_warm_ms']:.2f} | {warm_cell} "
+            f"| {row['og_tokens_per_sec']:.2f} (`{row['og_mfu_percent']:.4f}%`) "
+            f"| {row['rs_tokens_per_sec']:.2f} (`{row['rs_mfu_percent']:.4f}%`) "
+            f"| `{row['max_loss_abs_delta']:.2e}` | {status} |"
+        )
+
+    lines.extend(
+        [
+            "",
+            (
+                "#### 7B. Un-Elided `16M`-Row (`16,777,216 x 2`) "
+                "Multi-Table `SparseCore` Adagrad Parity"
+            ),
+            "",
+            (
+                "| SKU | Rows / Table | Tables "
+                "| Un-Elided (`--xla_tpu_disable_dead_output_elision`) "
+                "| Warm Latency | Max `\\|Δ\\|` | Parity |"
+            ),
+            "| :--- | ---: | :---: | :---: | ---: | ---: | :---: |",
+        ]
+    )
+    for sc in sc_rows:
+        unelided_cell = "`true`" if sc["dead_output_elision_disabled"] else "`false`"
+        warm_cell = f"{sc['rs_warm_ms']:.3f} ms" if sc["rs_warm_ms"] > 0.0 else "`unprobed`"
+        sc_status = "`PASS`" if sc["parity_passed"] else "`FAIL`"
+        lines.append(
+            f"| `{sc['sku']}` | `{sc['rows_per_table']:,}` | `{sc['tables']}` "
+            f"| {unelided_cell} | {warm_cell} | `{sc['max_abs_diff']:.2e}` | {sc_status} |"
+        )
+    return "\n".join(lines)
+
+
 def render_embedded_json_block(manifest: BenchmarkManifest) -> str:
     """Serializes `manifest` into a collapsible `<details>` JSON block for `BENCHMARKS.md`.
 
@@ -1690,7 +2004,7 @@ def verify_all_benchmark_budgets(manifest: BenchmarkManifest) -> None:
     if wheel_bytes > MAX_LINUX_ABI3_WHEEL_BYTES:
         raise BenchmarkUpdateError(
             f"Linux x86_64 abi3-py39 wheel size {wheel_bytes:,} B exceeded budget "
-            f"<= {MAX_LINUX_ABI3_WHEEL_BYTES:,} B (6.5 MiB)"
+            f"<= {MAX_LINUX_ABI3_WHEEL_BYTES:,} B (5.8 MiB)"
         )
 
     linux_so_bytes = _parse_footprint_bytes(
@@ -1700,7 +2014,7 @@ def verify_all_benchmark_budgets(manifest: BenchmarkManifest) -> None:
     if linux_so_bytes > MAX_STRIPPED_SHARED_LIB_BYTES:
         raise BenchmarkUpdateError(
             f"Stripped Linux libtpu.so size {linux_so_bytes:,} B exceeded budget "
-            f"<= {MAX_STRIPPED_SHARED_LIB_BYTES:,} B (19.0 MiB)"
+            f"<= {MAX_STRIPPED_SHARED_LIB_BYTES:,} B (18.5 MiB)"
         )
 
     stripped_bytes = _parse_footprint_bytes(
@@ -1710,7 +2024,7 @@ def verify_all_benchmark_budgets(manifest: BenchmarkManifest) -> None:
     if stripped_bytes > MAX_STRIPPED_SHARED_LIB_BYTES:
         raise BenchmarkUpdateError(
             f"Stripped shared library size {stripped_bytes:,} B exceeded budget "
-            f"<= {MAX_STRIPPED_SHARED_LIB_BYTES:,} B (19.0 MiB)"
+            f"<= {MAX_STRIPPED_SHARED_LIB_BYTES:,} B (18.5 MiB)"
         )
 
     cloud = manifest["cloud_tpu_differential"]
@@ -1760,6 +2074,17 @@ def verify_all_benchmark_budgets(manifest: BenchmarkManifest) -> None:
             raise BenchmarkUpdateError(
                 f"Cloud TPU warm-execute regressions (< 1.00x): {warm_losses}"
             )
+        suite_cold_ratios = [
+            max(float(c.get("og_cold_ms", c["og_duration_ms"])), 1e-6)
+            / max(float(c.get("rs_cold_ms", c["rs_duration_ms"])), 1e-6)
+            for c in comparisons
+        ]
+        suite_cold_geo = math.exp(sum(math.log(r) for r in suite_cold_ratios) / len(comparisons))
+        if suite_cold_geo < MIN_CLOUD_COLD_GEOMEAN_SPEEDUP:
+            raise BenchmarkUpdateError(
+                f"Cloud TPU cold geomean speedup {suite_cold_geo:.2f}x below "
+                f"{MIN_CLOUD_COLD_GEOMEAN_SPEEDUP:.2f}x budget"
+            )
         cloud_1024 = [w for w in cloud["warm_gemm"] if w["shape"] == "1024x1024"]
         if (
             cloud_1024
@@ -1776,6 +2101,7 @@ def verify_all_benchmark_budgets(manifest: BenchmarkManifest) -> None:
         mat_passed = int(mat_entry["passed_workloads"])
         mat_cold_wins = int(mat_entry.get("cold_wins", mat_passed))
         mat_warm_wins = int(mat_entry.get("warm_wins", mat_passed))
+        mat_cold_geo = float(mat_entry.get("cold_geomean_speedup", 0.0))
         mat_max_diff = float(mat_entry.get("max_abs_diff", 0.0))
         mat_diff_budget = _max_suite_abs_diff_for_hardware(
             f"{gen_name} {mat_entry.get('hardware', '')}"
@@ -1786,6 +2112,7 @@ def verify_all_benchmark_budgets(manifest: BenchmarkManifest) -> None:
             or mat_passed != mat_total
             or mat_cold_wins != mat_total
             or mat_warm_wins != mat_total
+            or mat_cold_geo < MIN_CLOUD_COLD_GEOMEAN_SPEEDUP
             or mat_max_diff > mat_diff_budget
             or mat_vmas <= 0
             or mat_vmas > 8
@@ -1794,7 +2121,8 @@ def verify_all_benchmark_budgets(manifest: BenchmarkManifest) -> None:
             raise BenchmarkUpdateError(
                 f"Matrix SKU '{gen_name}' failed 100% parity/cold/warm/VMA/handoff budget "
                 f"(parity={mat_passed}/{mat_total}, cold_wins={mat_cold_wins}/{mat_total}, "
-                f"warm_wins={mat_warm_wins}/{mat_total}, max_abs_diff={mat_max_diff:.2e}, "
+                f"warm_wins={mat_warm_wins}/{mat_total}, cold_geo={mat_cold_geo:.2f}x, "
+                f"max_abs_diff={mat_max_diff:.2e}, "
                 f"rs_accel_vmas={mat_vmas}, handoff={mat_entry['device_owned_handoff_clean']})"
             )
 
@@ -1809,6 +2137,29 @@ def verify_all_benchmark_budgets(manifest: BenchmarkManifest) -> None:
                 f">={MIN_FRAMEWORK_SPEEDUP_RATIO:.2f}x cold/warm budget "
                 f"(parity={fw['parity_passed']}, cold={fw['cold_speedup']}x, "
                 f"warm={fw['warm_speedup']}x)"
+            )
+
+    for llm_row in manifest.get("llm_scale_training", []):
+        if (
+            not llm_row["parity_passed"]
+            or float(llm_row["max_loss_abs_delta"]) > MAX_LLM_SCALE_LOSS_ABS_DELTA
+        ):
+            raise BenchmarkUpdateError(
+                f"LLM scale training '{llm_row['sku']}' (hidden_dim={llm_row['hidden_dim']}, "
+                f"framework={llm_row['framework']}) violated 100% parity / <= "
+                f"{MAX_LLM_SCALE_LOSS_ABS_DELTA:.2e} budget "
+                f"(parity={llm_row['parity_passed']}, delta={llm_row['max_loss_abs_delta']:.2e})"
+            )
+
+    for sc_row in manifest.get("sparsecore_16m_parity", []):
+        if (
+            not sc_row["parity_passed"]
+            or float(sc_row["max_abs_diff"]) > MAX_LLM_SCALE_LOSS_ABS_DELTA
+        ):
+            raise BenchmarkUpdateError(
+                f"SparseCore 16M parity '{sc_row['sku']}' violated 100% parity / <= "
+                f"{MAX_LLM_SCALE_LOSS_ABS_DELTA:.2e} budget "
+                f"(parity={sc_row['parity_passed']}, max_abs_diff={sc_row['max_abs_diff']:.2e})"
             )
 
     aot_display = _find_footprint_display(footprints, "Serialized AOT")
@@ -1943,6 +2294,13 @@ def update_benchmarks_markdown(markdown_text: str, manifest: BenchmarkManifest) 
             END_MATRIX_MARKER,
             render_matrix_table(manifest),
         )
+    if BEGIN_LLM_TRAINING_MARKER in updated:
+        updated = _replace_between_markers(
+            updated,
+            BEGIN_LLM_TRAINING_MARKER,
+            END_LLM_TRAINING_MARKER,
+            render_llm_training_table(manifest),
+        )
     return _replace_between_markers(
         updated,
         BEGIN_JSON_MARKER,
@@ -1990,6 +2348,15 @@ def main(
         type=Path,
         default=None,
         help="Optional directory of multi-zone diff-matrix report JSON legs.",
+    )
+    parser.add_argument(
+        "--ingest-llm-training-dir",
+        type=Path,
+        default=None,
+        help=(
+            "Optional directory containing framework_differential_llm_{4096,8192,16384}.json "
+            "and sparsecore_16m_parity.json artifacts."
+        ),
     )
     parser.add_argument(
         "--warm-log",
@@ -2063,6 +2430,12 @@ def main(
                 matrix_dir=Path(args.ingest_matrix_dir),
             )
 
+        if args.ingest_llm_training_dir is not None:
+            manifest = ingest_llm_training_dir(
+                manifest=manifest,
+                llm_dir=Path(args.ingest_llm_training_dir),
+            )
+
         if args.run_local:
             new_local: BenchmarkManifest = {
                 "schema_version": manifest["schema_version"],
@@ -2073,11 +2446,7 @@ def main(
                     client_factory=client_factory,
                 ),
             }
-            if "multi_framework_differential" in manifest:
-                new_local["multi_framework_differential"] = list(
-                    manifest["multi_framework_differential"]
-                )
-            manifest = new_local
+            manifest = _copy_optional_manifest_sections(manifest, new_local)
             if client_factory is None:
                 verify_local_microbenchmark_budgets(manifest)
 

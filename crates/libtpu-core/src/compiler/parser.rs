@@ -1042,6 +1042,22 @@ impl<'a> MlirModuleParser<'a> {
     ///
     /// Returns [`LibTpuError`] if lexical, syntactic, or alias verification fails.
     pub fn parse_module(&mut self) -> LibTpuResult<AstModule> {
+        self.parse_module_with_slabs(&BTreeMap::new())
+    }
+
+    /// Parses a complete MLIR [`AstModule`] from the token stream while binding zero-copy `borrowed_slabs`.
+    ///
+    /// # Arguments
+    ///
+    /// * `borrowed_slabs` - Zero-copy ref-counted [`super::ast::AlignedTensorSlab`] table.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LibTpuError`] if lexical, syntactic, alias, or dense-resource verification fails.
+    pub fn parse_module_with_slabs(
+        &mut self,
+        borrowed_slabs: &BTreeMap<String, super::ast::AlignedTensorSlab>,
+    ) -> LibTpuResult<AstModule> {
         let start_span = self.cursor.current_span();
         let mut module = AstModule {
             span: start_span,
@@ -1120,7 +1136,7 @@ impl<'a> MlirModuleParser<'a> {
         }
 
         module.locations.clone_from(&self.locations);
-        resolve_module_locations_and_resources(&mut module);
+        resolve_module_locations_and_resources(&mut module, borrowed_slabs)?;
         Ok(module)
     }
 
@@ -1573,12 +1589,31 @@ impl<'a> MlirModuleParser<'a> {
                 }
                 continue;
             }
-            // `dense<...>` constant literal
-            if self.cursor.peek_token() == Some(&HloToken::Ident(String::from("dense")))
-                || self.cursor.peek_token()
-                    == Some(&HloToken::Ident(String::from("dense_resource")))
-            {
+            // `dense<...>` or `dense_resource<...>` constant literal in custom assembly
+            if self.cursor.peek_token() == Some(&HloToken::Ident(String::from("dense_resource"))) {
+                self.cursor.next_token();
+                let handle = self.consume_balanced_angle_brackets();
+                attributes.insert(String::from("value"), MlirAttribute::DenseResource(handle));
+                continue;
+            }
+            if self.cursor.peek_token() == Some(&HloToken::Ident(String::from("dense"))) {
                 let attr = self.parse_attribute()?;
+                if signature.results.is_empty() {
+                    match &attr {
+                        MlirAttribute::DenseElements(d) => {
+                            if let Some(ref rt) = d.tensor_type {
+                                signature.results.push(MlirType::RankedTensor(rt.clone()));
+                            }
+                        }
+                        MlirAttribute::BorrowedDenseSlab {
+                            tensor_type: Some(rt),
+                            ..
+                        } => {
+                            signature.results.push(MlirType::RankedTensor(rt.clone()));
+                        }
+                        _ => {}
+                    }
+                }
                 attributes.insert(String::from("value"), attr);
                 continue;
             }
@@ -2397,7 +2432,9 @@ impl<'a> MlirModuleParser<'a> {
             match self.cursor.next_token().map(|st| &st.token) {
                 Some(HloToken::Punct('[')) => bracket_count += 1,
                 Some(HloToken::HexBlob(bytes)) => {
-                    values_f64 = ElementType::F32.unpack_to_f64_vec(bytes);
+                    if bytes.len() < super::ast::ZERO_COPY_DENSE_SLAB_MIN_BYTES {
+                        values_f64 = ElementType::F32.unpack_to_f64_vec(bytes);
+                    }
                     raw_bytes = Some(bytes.clone());
                 }
                 Some(HloToken::Number(s) | HloToken::Ident(s)) => {
@@ -2415,6 +2452,15 @@ impl<'a> MlirModuleParser<'a> {
             None
         };
         let is_splat = bracket_count == 0 && values_f64.len() == 1 && raw_bytes.is_none();
+        if raw_bytes
+            .as_ref()
+            .is_some_and(|raw| raw.len() >= super::ast::ZERO_COPY_DENSE_SLAB_MIN_BYTES)
+        {
+            return MlirAttribute::BorrowedDenseSlab {
+                slab: super::ast::AlignedTensorSlab::from_vec(raw_bytes.unwrap_or_default()),
+                tensor_type,
+            };
+        }
         MlirAttribute::DenseElements(DenseElementsAttr {
             values_f64,
             raw_bytes,
@@ -2905,11 +2951,18 @@ fn resolve_single_location(
 /// * `region` - Mutable [`AstRegion`] to update.
 /// * `loc_table` - Top-level `#loc` alias definitions.
 /// * `resources` - Decoded binary resource map from `{-# dialect_resources #-}`.
+/// * `borrowed_slabs` - Zero-copy ref-counted [`super::ast::AlignedTensorSlab`] table from MLIR bytecode.
+///
+/// # Errors
+///
+/// Returns [`LibTpuError::MlirDenseResourceBorrowError`] if a `dialect_resources` blob is smaller
+/// than the static tensor byte footprint required by its [`RankedTensorType`].
 fn resolve_region_locations_and_resources(
     region: &mut AstRegion,
     loc_table: &BTreeMap<String, MlirLocation>,
     resources: &BTreeMap<String, Vec<u8>>,
-) {
+    borrowed_slabs: &BTreeMap<String, super::ast::AlignedTensorSlab>,
+) -> LibTpuResult<()> {
     for block in &mut region.blocks {
         for arg in &mut block.arguments {
             if let Some(loc) = &arg.location {
@@ -2920,44 +2973,128 @@ fn resolve_region_locations_and_resources(
             if let Some(loc) = &op.location {
                 op.location = Some(resolve_single_location(loc, loc_table, 8));
             }
-            if !resources.is_empty()
-                && let Some(MlirAttribute::DenseResource(handle)) =
-                    op.attributes.get("value").cloned()
-                && let Some(raw_bytes) = resources.get(&handle)
+            if let Some(MlirAttribute::DenseResource(handle)) = op.attributes.get("value").cloned()
             {
                 let ranked = match op.signature.results.first() {
                     Some(MlirType::RankedTensor(rt)) => Some(rt.clone()),
                     _ => None,
                 };
-                let elem_ty = ranked
-                    .as_ref()
-                    .map_or(ElementType::F32, |rt| rt.element_type);
-                let values_f64 = elem_ty.unpack_to_f64_vec(raw_bytes);
-                op.attributes.insert(
-                    String::from("value"),
-                    MlirAttribute::DenseElements(DenseElementsAttr {
-                        values_f64,
-                        raw_bytes: Some(raw_bytes.clone()),
-                        is_splat: false,
-                        tensor_type: ranked,
-                    }),
-                );
+                if let Some(slab) = borrowed_slabs.get(&handle) {
+                    if let Some(ref rt) = ranked {
+                        let sh = rt.to_shape();
+                        let needed = sh.unpadded_byte_size().0;
+                        if sh.element_count() > 1 && slab.len() < needed {
+                            return Err(LibTpuError::mlir_dense_resource_borrow_error(
+                                handle,
+                                needed,
+                                slab.len(),
+                                1,
+                                String::from(
+                                    "Borrowed MLIR DenseResource slab is smaller than static tensor byte size",
+                                ),
+                            ));
+                        }
+                    }
+                    op.attributes.insert(
+                        String::from("value"),
+                        MlirAttribute::BorrowedDenseSlab {
+                            slab: slab.clone(),
+                            tensor_type: ranked,
+                        },
+                    );
+                } else if let Some(raw_bytes) = resources.get(&handle) {
+                    if let Some(ref rt) = ranked {
+                        let sh = rt.to_shape();
+                        let needed = sh.unpadded_byte_size().0;
+                        if sh.element_count() > 1 && raw_bytes.len() < needed {
+                            return Err(LibTpuError::mlir_dense_resource_borrow_error(
+                                handle,
+                                needed,
+                                raw_bytes.len(),
+                                1,
+                                String::from(
+                                    "Truncated dialect_resources DenseResourceElementsAttr blob",
+                                ),
+                            ));
+                        }
+                    }
+                    if raw_bytes.len() >= super::ast::ZERO_COPY_DENSE_SLAB_MIN_BYTES {
+                        op.attributes.insert(
+                            String::from("value"),
+                            MlirAttribute::BorrowedDenseSlab {
+                                slab: super::ast::AlignedTensorSlab::from_slice(raw_bytes),
+                                tensor_type: ranked,
+                            },
+                        );
+                    } else {
+                        let elem_ty = ranked
+                            .as_ref()
+                            .map_or(ElementType::F32, |rt| rt.element_type);
+                        let values_f64 = elem_ty.unpack_to_f64_vec(raw_bytes);
+                        op.attributes.insert(
+                            String::from("value"),
+                            MlirAttribute::DenseElements(DenseElementsAttr {
+                                values_f64,
+                                raw_bytes: Some(raw_bytes.clone()),
+                                is_splat: false,
+                                tensor_type: ranked,
+                            }),
+                        );
+                    }
+                } else if handle.starts_with("__libtpu_slab_") {
+                    return Err(LibTpuError::mlir_dense_resource_borrow_error(
+                        handle,
+                        0,
+                        0,
+                        1,
+                        String::from("Missing borrowed zero-copy MLIR constant slab"),
+                    ));
+                }
             }
             for nested in &mut op.regions {
-                resolve_region_locations_and_resources(nested, loc_table, resources);
+                resolve_region_locations_and_resources(
+                    nested,
+                    loc_table,
+                    resources,
+                    borrowed_slabs,
+                )?;
             }
         }
     }
+    Ok(())
 }
 
-/// Resolves bottom-of-file `#loc` aliases and `{-# dialect_resources #-}` handles across `module`.
+/// Resolves bottom-of-file `#loc` aliases, `{-# dialect_resources #-}` handles, and zero-copy
+/// `borrowed_slabs` across `module`.
 ///
 /// # Arguments
 ///
 /// * `module` - Mutable [`AstModule`] to resolve in place.
-fn resolve_module_locations_and_resources(module: &mut AstModule) {
-    if module.locations.is_empty() && module.dialect_resources.is_empty() {
-        return;
+/// * `borrowed_slabs` - Zero-copy ref-counted [`super::ast::AlignedTensorSlab`] table.
+///
+/// # Errors
+///
+/// Returns [`LibTpuError::MlirDenseResourceBorrowError`] if any `DenseResourceElementsAttr` blob is truncated.
+pub fn resolve_module_locations_and_resources(
+    module: &mut AstModule,
+    borrowed_slabs: &BTreeMap<String, super::ast::AlignedTensorSlab>,
+) -> LibTpuResult<()> {
+    let has_slab_ref = module.functions.iter().any(|f| {
+        f.body.blocks.iter().any(|b| {
+            b.operations.iter().any(|op| {
+                matches!(
+                    op.attributes.get("value"),
+                    Some(MlirAttribute::DenseResource(h)) if h.starts_with("__libtpu_slab_")
+                )
+            })
+        })
+    });
+    if module.locations.is_empty()
+        && module.dialect_resources.is_empty()
+        && borrowed_slabs.is_empty()
+        && !has_slab_ref
+    {
+        return Ok(());
     }
     let loc_table = module.locations.clone();
     let resources = module.dialect_resources.clone();
@@ -2967,16 +3104,22 @@ fn resolve_module_locations_and_resources(module: &mut AstModule) {
                 arg.location = Some(resolve_single_location(loc, &loc_table, 8));
             }
         }
-        resolve_region_locations_and_resources(&mut func.body, &loc_table, &resources);
+        resolve_region_locations_and_resources(
+            &mut func.body,
+            &loc_table,
+            &resources,
+            borrowed_slabs,
+        )?;
     }
     for op in &mut module.top_level_operations {
         if let Some(loc) = &op.location {
             op.location = Some(resolve_single_location(loc, &loc_table, 8));
         }
         for nested in &mut op.regions {
-            resolve_region_locations_and_resources(nested, &loc_table, &resources);
+            resolve_region_locations_and_resources(nested, &loc_table, &resources, borrowed_slabs)?;
         }
     }
+    Ok(())
 }
 
 /// Legalizes `chlo.*` operations in `module` for runtime execution.
@@ -2992,6 +3135,28 @@ pub fn legalize_chlo_in_ast_module(module: &mut AstModule) {
     super::chlo::decompose_chlo_module_with_mode(module, true);
 }
 
+/// Parses a pre-lexed [`SpannedToken`] slice into a verified, VHLO-upgraded, CHLO-legalized [`AstModule`],
+/// binding any zero-copy `borrowed_slabs` handles without copying payload bytes.
+///
+/// # Arguments
+///
+/// * `spanned` - Pre-tokenized [`SpannedToken`] stream.
+/// * `borrowed_slabs` - Zero-copy ref-counted [`super::ast::AlignedTensorSlab`] table.
+///
+/// # Errors
+///
+/// Returns [`LibTpuError`] if recursive-descent parsing, dense-resource validation, or VHLO upgrade fails.
+pub fn parse_mlir_ast_from_spanned_with_slabs(
+    spanned: &[SpannedToken],
+    borrowed_slabs: &BTreeMap<String, super::ast::AlignedTensorSlab>,
+) -> LibTpuResult<AstModule> {
+    let mut parser = MlirModuleParser::new(spanned);
+    let mut module = parser.parse_module_with_slabs(borrowed_slabs)?;
+    super::mlir_bytecode::upgrade_vhlo_to_stablehlo(&mut module)?;
+    legalize_chlo_in_ast_module(&mut module);
+    Ok(module)
+}
+
 /// Parses a pre-lexed [`SpannedToken`] slice into a verified, VHLO-upgraded, CHLO-legalized [`AstModule`].
 ///
 /// # Arguments
@@ -3002,11 +3167,7 @@ pub fn legalize_chlo_in_ast_module(module: &mut AstModule) {
 ///
 /// Returns [`LibTpuError`] if recursive-descent parsing or VHLO version upgrade fails.
 pub fn parse_mlir_ast_from_spanned(spanned: &[SpannedToken]) -> LibTpuResult<AstModule> {
-    let mut parser = MlirModuleParser::new(spanned);
-    let mut module = parser.parse_module()?;
-    super::mlir_bytecode::upgrade_vhlo_to_stablehlo(&mut module)?;
-    legalize_chlo_in_ast_module(&mut module);
-    Ok(module)
+    parse_mlir_ast_from_spanned_with_slabs(spanned, &BTreeMap::new())
 }
 
 /// Parses an MLIR source string into a verified, VHLO-upgraded, CHLO-legalized [`AstModule`].
@@ -3041,5 +3202,60 @@ mod tests {
             "module { func.func @main(%a: tensor<2xf32>) { %0 = custom.op %a[",
         );
         let _ = parse_mlir_ast_from_spanned(&spanned_eof);
+    }
+
+    /// Verifies untyped `dense<...>`, `>= 4 KiB` untyped hex slabs, attribute-dict `dense_resource<...> : type`,
+    /// single-element `dense_resource`, untyped `dense_resource`, and `>= 4 KiB` `dialect_resources` blobs.
+    #[test]
+    fn test_untyped_dense_and_dense_resource_resolution_variants() -> LibTpuResult<()> {
+        use crate::compiler::ast::{AlignedTensorSlab, ZERO_COPY_DENSE_SLAB_MIN_BYTES};
+
+        let hex_4k = "00".repeat(ZERO_COPY_DENSE_SLAB_MIN_BYTES);
+        let res_4k = format!("0x08000000{hex_4k}");
+        let src = format!(
+            "module @res_variants {{\n\
+               func.func @main() -> tensor<1024xf32> {{\n\
+                 %0 = stablehlo.constant dense<[1.0, 2.0]>\n\
+                 %1 = stablehlo.constant dense<\"0x{hex_4k}\">\n\
+                 %2 = \"stablehlo.constant\"() {{value = dense_resource<r_1elem> : tensor<1xf32>}} : () -> tensor<1xf32>\n\
+                 %3 = stablehlo.constant dense_resource<b_untyped>\n\
+                 %4 = stablehlo.constant dense_resource<r_untyped>\n\
+                 %5 = stablehlo.constant dense_resource<b_1elem> : tensor<1xf32>\n\
+                 %6 = stablehlo.constant dense_resource<r_4k> : tensor<1024xf32>\n\
+                 return %6 : tensor<1024xf32>\n\
+               }}\n\
+             }}\n\
+             {{-#\n\
+               dialect_resources: {{\n\
+                 builtin: {{\n\
+                   r_1elem: \"0x080000000000803F\",\n\
+                   r_untyped: \"0x080000000000803F\",\n\
+                   r_4k: \"{res_4k}\"\n\
+                 }}\n\
+               }}\n\
+             #-}}\n"
+        );
+        let mut borrowed = BTreeMap::new();
+        borrowed.insert(
+            String::from("b_untyped"),
+            AlignedTensorSlab::from_slice(&[0_u8; 4]),
+        );
+        borrowed.insert(
+            String::from("b_1elem"),
+            AlignedTensorSlab::from_slice(&[0_u8; 4]),
+        );
+        let spanned = HloLexer::tokenize_spanned(&src);
+        let ast = parse_mlir_ast_from_spanned_with_slabs(&spanned, &borrowed)?;
+        let ops = ast
+            .functions
+            .first()
+            .and_then(|f| f.body.blocks.first())
+            .map_or(&[] as &[AstOperation], |b| b.operations.as_slice());
+        assert_eq!(ops.len(), 8);
+        assert!(matches!(
+            ops.get(6).and_then(|o| o.attributes.get("value")),
+            Some(MlirAttribute::BorrowedDenseSlab { .. })
+        ));
+        Ok(())
     }
 }

@@ -51,21 +51,23 @@ pub use self::legalize_and_simplify::{
     AlgebraicSimplifierPass, AsyncCollectiveFusionPass, AsyncCollectiveReport,
     BroadcastSimplifierPass, ConstantFoldingPass, ConvolutionLegalizerPass,
     ConvolutionLegalizerReport, DotDecomposerPass, DotDecomposerReport, HloCsePass, HloDcePass,
-    LatencyHidingScheduleReport, LatencyHidingSchedulerPass, ReshapeMoverPass,
-    SlicedDiagonalDotPass, SlicedDiagonalDotReport, TransposeFoldingPass, TupleSimplifierPass,
-    WhileLoopInvariantCodeMotionPass,
+    HloDefUseCsrTable, LatencyHidingScheduleReport, LatencyHidingSchedulerPass, ReshapeMoverPass,
+    SlicedDiagonalDotPass, SlicedDiagonalDotReport, SsaSlotDefUseCsr, TransposeFoldingPass,
+    TupleSimplifierPass, WhileLoopInvariantCodeMotionPass,
 };
 pub use self::megatron_tp_bwd_fusion::{
     FUSED_OPTIMIZER_STEP_ATTR_KEY, FusedOptimizerHyperparams, FusedOptimizerStepPass,
     FusedOptimizerStepReport, MEGATRON_FUSED_RMSNORM_BWD_ATTR_KEY,
-    MEGATRON_FUSED_SWIGLU_BWD_ATTR_KEY, MegatronTpBackwardFusionPass, MegatronTpBackwardReport,
-    RmsNormBackwardGradients, SwiGluBackwardGradients, apply_fused_optimizer_step_in_place,
+    MEGATRON_FUSED_SWIGLU_BWD_ATTR_KEY, MEGATRON_FUSED_TF_RELU_MLP_BWD_ATTR_KEY,
+    MegatronTpBackwardFusionPass, MegatronTpBackwardReport, RmsNormBackwardGradients,
+    SwiGluBackwardGradients, apply_fused_optimizer_step_in_place,
     eval_fused_rmsnorm_backward_residual_f32, eval_fused_swiglu_backward_f32,
 };
 pub use self::megatron_tp_fusion::{
     MEGATRON_COMPUTE_COLLECTIVE_OVERLAP_ATTR_KEY, MEGATRON_FUSED_RMSNORM_ATTR_KEY,
     MEGATRON_FUSED_SWIGLU_ATTR_KEY, MegatronTpBlockFusionPass, MegatronTpFusionReport,
-    eval_fused_rmsnorm_swiglu_row_f32, validate_megatron_tp_dimensions,
+    eval_fused_rmsnorm_swiglu_row_f32, eval_overlapped_out_proj_all_reduce_f32,
+    validate_megatron_tp_dimensions,
 };
 pub use self::memory_space_assignment::{
     GlobalDecreasingSizeBestFitHeapSimulator, HeapSimulationResult,

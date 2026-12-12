@@ -5227,6 +5227,30 @@ LibTpuCStatus libtpu_rs_execute_with_options(
     PJRT_Buffer **outputs_out, size_t num_outputs);
 
 /**
+ * @brief Streams a Safetensors / Orbax checkpoint slice directly into a
+ * `PJRT_Buffer` on `device_id` via zero-CPU-copy `dma-buf` + `io_uring`
+ * `O_DIRECT` BAR2 P2P (or transparent NUMA hugepage fallback when
+ * `strict_p2p == false`) (`libtpu_rs_load_tensor_from_file_p2p`).
+ * @param client Pointer to `PJRT_Client`.
+ * @param device_id Target logical TPU device ID.
+ * @param element_type Raw `PJRT_Buffer_Type` integer (`11` = `F32`, `13` =
+ * `BF16`).
+ * @param dims Pointer to `num_dims` 64-bit dimension extents (`NULL` for
+ * scalars).
+ * @param num_dims Number of dimensions.
+ * @param file_path Null-terminated UTF-8 filesystem path to checkpoint file.
+ * @param file_offset_bytes Byte offset inside `file_path`.
+ * @param strict_p2p When `true`, rejects non-P2P topologies instead of NUMA
+ * staging fallback.
+ * @param buffer_out Output pointer receiving the allocated `PJRT_Buffer*`.
+ * @return `LibTpuCStatus` (`code == 0` on success).
+ */
+LibTpuCStatus libtpu_rs_load_tensor_from_file_p2p(
+    PJRT_Client *client, uint32_t device_id, int32_t element_type,
+    const int64_t *dims, size_t num_dims, const char *file_path,
+    uint64_t file_offset_bytes, bool strict_p2p, PJRT_Buffer **buffer_out);
+
+/**
  * @brief Copies a 64-byte `LibTpuGraduationTelemetry` snapshot into
  * `out_telemetry` (`libtpu_rs_query_graduation_telemetry`).
  * @param out_telemetry Writable pointer to `LibTpuGraduationTelemetry`.
@@ -5334,10 +5358,18 @@ typedef struct LibTpuPmuTelemetrySnapshot {
   uint64_t h2d_zero_copy_hits;
   /** @brief Cumulative `HugepageStagingPool` arena hits. */
   uint64_t h2d_hugepage_arena_hits;
+  /** @brief Calibrated BAR0 `PMU` reference PLL clock frequency in kilohertz.
+   */
+  uint32_t pll_frequency_khz;
+  /** @brief Cumulative BAR0 `PMU` hardware trace ring overflow count. */
+  uint32_t ring_overflow_count;
+  /** @brief Exact rational `u128`-calibrated step wall-clock duration in
+   * nanoseconds. */
+  uint64_t calibrated_wall_duration_ns;
 } LibTpuPmuTelemetrySnapshot;
 
 /**
- * @brief Copies a 152-byte `LibTpuPmuTelemetrySnapshot` for `device_id`
+ * @brief Copies a 168-byte `LibTpuPmuTelemetrySnapshot` for `device_id`
  * (`0..64`) into `out_snapshot` (`libtpu_rs_get_pmu_telemetry_snapshot`).
  * @param device_id Target logical TPU device ordinal (`0..64`).
  * @param out_snapshot Writable pointer to `LibTpuPmuTelemetrySnapshot`.
@@ -5509,8 +5541,8 @@ static_assert(sizeof(LibTpuGraduationTelemetry) == 64,
               "LibTpuGraduationTelemetry == 64");
 static_assert(sizeof(LibTpuSiliconFrontierTelemetry) == 64,
               "LibTpuSiliconFrontierTelemetry == 64");
-static_assert(sizeof(LibTpuPmuTelemetrySnapshot) == 152,
-              "LibTpuPmuTelemetrySnapshot == 152");
+static_assert(sizeof(LibTpuPmuTelemetrySnapshot) == 168,
+              "LibTpuPmuTelemetrySnapshot == 168");
 static_assert(sizeof(LibTpuVfioBar2PinningStats) == 48,
               "LibTpuVfioBar2PinningStats == 48");
 #elif defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L
@@ -5550,8 +5582,8 @@ _Static_assert(sizeof(LibTpuGraduationTelemetry) == 64,
                "LibTpuGraduationTelemetry == 64");
 _Static_assert(sizeof(LibTpuSiliconFrontierTelemetry) == 64,
                "LibTpuSiliconFrontierTelemetry == 64");
-_Static_assert(sizeof(LibTpuPmuTelemetrySnapshot) == 152,
-               "LibTpuPmuTelemetrySnapshot == 152");
+_Static_assert(sizeof(LibTpuPmuTelemetrySnapshot) == 168,
+               "LibTpuPmuTelemetrySnapshot == 168");
 _Static_assert(sizeof(LibTpuVfioBar2PinningStats) == 48,
                "LibTpuVfioBar2PinningStats == 48");
 #endif
