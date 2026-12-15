@@ -2823,12 +2823,19 @@ impl PjrtCoreLoadedExecutable {
                 .first()
                 .and_then(|&s| slot_lens.get(s).copied())
                 .unwrap_or(0);
-            let out_bytes = b
-                .attrs
-                .output_shape
-                .as_ref()
-                .map_or(src_len, |sh| sh.unpadded_byte_size().0);
             let target = b.attrs.custom_call_target.as_str();
+            let is_sharding_alias = matches!(
+                target,
+                "Sharding" | "xla.sdy.GlobalToLocalShape" | "xla.sdy.LocalToGlobalShape"
+            );
+            let out_bytes = if is_sharding_alias && src_len > 0 {
+                src_len
+            } else {
+                b.attrs
+                    .output_shape
+                    .as_ref()
+                    .map_or(src_len, |sh| sh.unpadded_byte_size().0)
+            };
             if (target == "SPMDFullToShardShape" && out_bytes > 0 && src_len > out_bytes)
                 || (target == "SPMDShardToFullShape" && src_len > 0 && out_bytes > src_len)
             {
@@ -9056,15 +9063,36 @@ module @multi_out_fast {
         let mat64_128_bytes = vec![0_u8; 8 * 16 * 4];
         let hfull0 =
             client.buffer_from_host(DeviceId(0), sh_mat_64_128.clone(), &mat64_128_bytes)?;
-        let hfull1 = client.buffer_from_host(DeviceId(1), sh_mat_64_128, &mat64_128_bytes)?;
+        let hfull1 =
+            client.buffer_from_host(DeviceId(1), sh_mat_64_128.clone(), &mat64_128_bytes)?;
         assert_eq!(
             exec_manual_reshard
                 .execute_all_devices(MemorySpaceId(0), &[&[&hfull0], &[&hfull1]])?
                 .len(),
             2
         );
+        let sharding_alias_bundle = TpuInstructionBundle {
+            pc_offset: 0,
+            opcode: TpuOpCode::CustomCall,
+            operand_slots: vec![0],
+            output_slot: 0,
+            sync_flag_id: 0,
+            attrs: InstructionAttrs {
+                custom_call_target: String::from("Sharding"),
+                output_shape: Some(sh_mat_64_128),
+                ..InstructionAttrs::default()
+            },
+        };
+        assert!(!PjrtCoreLoadedExecutable::needs_manual_spmd_reshard(
+            std::slice::from_ref(&sharding_alias_bundle),
+            std::slice::from_ref(&mat64_bytes),
+        ));
+        assert!(!PjrtCoreLoadedExecutable::needs_manual_spmd_reshard(
+            &[sharding_alias_bundle],
+            &[],
+        ));
 
-        // (l) Sub-`768K` (`65_536 <= span_work < 786_432`) single-thread fused SPMD fast path:
+        // (l) Sub-`786K` (`65_536 <= span_work < 786_432`) single-thread fused SPMD fast path:
         // exercises both trailing non-collective (`bundles.get(cur) == None` break) and
         // collective-terminated (`cur == bundles.len()` loop exit) schedules.
         let med_dot = TpuInstructionBundle {

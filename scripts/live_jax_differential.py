@@ -36,7 +36,6 @@ class _LoweredStageableProtocol(Protocol):
         Returns:
             Compiled PJRT callable.
         """
-        ...
 
 
 class _OptionalWarmStmt(TypedDict, total=False):

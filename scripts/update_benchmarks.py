@@ -86,6 +86,12 @@ MAX_LLM_SCALE_LOSS_ABS_DELTA: float = 1.0e-5
 MAX_SPARSECORE_16M_WARM_MS: float = 0.50
 MAX_SPARSECORE_16M_ABS_DIFF: float = 1.0e-9
 MAX_POD_COLLECTIVES_ABS_DIFF: float = 5.0e-6
+MIN_MATRIX_GENERATION_SKUS: int = 2
+MIN_DEFAULT_FRAMEWORK_ROWS: int = 3
+MIN_LLM_SCALE_TRAINING_ROWS: int = 36
+MIN_SPARSECORE_16M_SKUS: int = 4
+MAX_LLM_JAX_COLD_COMPILE_MS: float = 1200.0
+MAX_LLM_TORCHTPU_COLD_COMPILE_MS: float = 1100.0
 
 BYTE_COUNT_RE = re.compile(r"\((?P<bytes>[0-9,]+)\s*B")
 AOT_MAX_BYTES_RE = re.compile(r"(?P<max_bytes>\d+)\s*B\s*\(")
@@ -791,7 +797,7 @@ def build_default_artifact_footprints(
             ),
             "rs_display": (
                 "278.40–512.00 TFLOP/s effective (`v4`–`v6e`) · "
-                "5.19 TFLOP/s (`x86_64`) / 1.18 TFLOP/s (`arm64`) raw SIMD"
+                "6.00 TFLOP/s (`x86_64`) / 1.42 TFLOP/s (`arm64`) raw SIMD"
             ),
             "ratio_display": (
                 ">=2.00x warm & >=3.25x cold wins across 107/107 workloads (4 TPU gens)"
@@ -2171,8 +2177,10 @@ def verify_all_benchmark_budgets(manifest: BenchmarkManifest) -> None:
        `>= 3.25x` (`107 / 107`), cold geomean `>= 4.75x`, and per-workload warm speedup `>= 2.00x`
        (`107 / 107`) across the full workload suite and every ingested `matrix_generations` SKU.
     7. Multi-framework (`JAX`, `TensorFlow`, `TorchTPU`) `100%` parity, `Max |Δ loss| <= 1.0e-05`,
-       and cold & warm speedup ratios `>= 2.00x` across Table 5.5, plus Table 5.7A
-       `Max |Δ loss| <= 1.0e-05` and Table 5.7B `0.0 < rs_warm_ms < 0.50 ms` & `Max |Δ| <= 1.0e-09`.
+       and cold & warm speedup ratios `>= 2.00x` across all `3 / 3` Table 5.5 showcases, plus all
+       `36 / 36` Table 5.7A rows (`Max |Δ loss| <= 1.0e-05`, `JAX` cold `< 1,200 ms`, and
+       `TorchTPU` cold `< 1,100 ms` across ingested `matrix_generations` SKUs) and all `4 / 4`
+       Table 5.7B SKUs (`0.0 < rs_warm_ms < 0.50 ms` & `Max |Δ| <= 1.0e-09`).
 
     Args:
         manifest: Parsed `BenchmarkManifest` to validate.
@@ -2301,6 +2309,58 @@ def verify_all_benchmark_budgets(manifest: BenchmarkManifest) -> None:
             raise BenchmarkUpdateError(
                 f"Cloud TPU x86_64 1024x1024 BF16 host GEMM throughput below "
                 f"{MIN_CLOUD_X86_MATMUL_1024_BF16_GFLOPS:.1f} GFLOP/s budget"
+            )
+
+    if len(comparisons) >= 107:
+        if len(cloud.get("matrix_generations", [])) < MIN_MATRIX_GENERATION_SKUS:
+            raise BenchmarkUpdateError(
+                f"Table 5.6 matrix_generations requires >= {MIN_MATRIX_GENERATION_SKUS} Cloud TPU "
+                f"SKUs, found {len(cloud.get('matrix_generations', []))}"
+            )
+        if len(manifest.get("multi_framework_differential", [])) < MIN_DEFAULT_FRAMEWORK_ROWS:
+            raise BenchmarkUpdateError(
+                f"Table 5.5 multi_framework_differential requires >= {MIN_DEFAULT_FRAMEWORK_ROWS} "
+                f"frameworks, found {len(manifest.get('multi_framework_differential', []))}"
+            )
+        llm_suite_rows = manifest.get("llm_scale_training", [])
+        if len(llm_suite_rows) < MIN_LLM_SCALE_TRAINING_ROWS:
+            raise BenchmarkUpdateError(
+                f"Table 5.7A llm_scale_training requires >= {MIN_LLM_SCALE_TRAINING_ROWS} rows, "
+                f"found {len(llm_suite_rows)}"
+            )
+        matrix_skus = {str(m["generation"]) for m in cloud.get("matrix_generations", [])}
+        for llm_item in llm_suite_rows:
+            fw_key = llm_item["framework"]
+            rs_cold = float(llm_item["rs_cold_ms"])
+            c_speedup = float(llm_item["cold_speedup"])
+            if fw_key == "jax" and (
+                rs_cold <= 0.0 or rs_cold >= MAX_LLM_JAX_COLD_COMPILE_MS or c_speedup <= 1.0
+            ):
+                raise BenchmarkUpdateError(
+                    f"Table 5.7A JAX cold compile '{llm_item['sku']}' "
+                    f"(hidden_dim={llm_item['hidden_dim']}) rs_cold_ms={rs_cold:.2f} ms / "
+                    f"speedup={c_speedup:.2f}x violated < {MAX_LLM_JAX_COLD_COMPILE_MS:.1f} ms & "
+                    "> 1.0x budget"
+                )
+            if (
+                fw_key == "torchtpu"
+                and str(llm_item["sku"]) in matrix_skus
+                and (
+                    rs_cold <= 0.0
+                    or rs_cold >= MAX_LLM_TORCHTPU_COLD_COMPILE_MS
+                    or c_speedup <= 1.0
+                )
+            ):
+                raise BenchmarkUpdateError(
+                    f"Table 5.7A TorchTPU cold compile '{llm_item['sku']}' "
+                    f"(hidden_dim={llm_item['hidden_dim']}) rs_cold_ms={rs_cold:.2f} ms / "
+                    f"speedup={c_speedup:.2f}x violated < "
+                    f"{MAX_LLM_TORCHTPU_COLD_COMPILE_MS:.1f} ms & > 1.0x budget"
+                )
+        if len(manifest.get("sparsecore_16m_parity", [])) < MIN_SPARSECORE_16M_SKUS:
+            raise BenchmarkUpdateError(
+                f"Table 5.7B sparsecore_16m_parity requires >= {MIN_SPARSECORE_16M_SKUS} Cloud TPU "
+                f"SKUs, found {len(manifest.get('sparsecore_16m_parity', []))}"
             )
 
     for mat_entry in cloud.get("matrix_generations", []):

@@ -1689,6 +1689,47 @@ def test_torchtpu_showcase_fallback_live_and_cli_entrypoints(
         _ = (fake_mode, target_device)
         return meta_tensor
 
+    class _StubFakeConverter:
+        """Stub `FakeTensorConverter` providing `from_meta_and_device`."""
+
+        def from_meta_and_device(
+            self,
+            fake_mode: object,
+            meta_tensor: object,
+            target_device: object,
+        ) -> object:
+            """Wraps `meta_tensor` for `target_device` without storage access.
+
+            Args:
+                fake_mode: Active `FakeTensorMode` stand-in.
+                meta_tensor: Raw `"meta"` tensor stand-in.
+                target_device: Target TPU device descriptor.
+
+            Returns:
+                `meta_tensor` stand-in.
+            """
+            _ = (fake_mode, target_device)
+            return meta_tensor
+
+    class _FakeTensorModeWithConverter(_FakeTensorModeNoStorage):
+        """Stub `FakeTensorMode` exposing `fake_tensor_converter.from_meta_and_device`."""
+
+        def __init__(
+            self,
+            *,
+            allow_non_fake_inputs: bool = False,
+            shape_env: object | None = None,
+        ) -> None:
+            """Records `allow_non_fake_inputs`, `shape_env`, and attaches `_StubFakeConverter`.
+
+            Args:
+                allow_non_fake_inputs: Flag mirroring PyTorch `FakeTensorMode`.
+                shape_env: Optional symbolic `ShapeEnv` instance.
+            """
+            super().__init__(allow_non_fake_inputs=allow_non_fake_inputs)
+            self.shape_env = shape_env
+            self.fake_tensor_converter = _StubFakeConverter()
+
     class _FakeTensorModeErr:
         """Stub `FakeTensorMode` raising `RuntimeError` to exercise fallback branch."""
 
@@ -1707,6 +1748,10 @@ def test_torchtpu_showcase_fallback_live_and_cli_entrypoints(
     fake_ft_mod = _SyntheticModule("torch._subclasses.fake_tensor")
     fake_ft_mod.FakeTensorMode = _FakeTensorModeOk
     fake_ft_mod.FakeTensor = _stub_fake_tensor_ctor
+    fake_sym_mod = _SyntheticModule("torch.fx.experimental.symbolic_shapes")
+    fake_sym_mod.ShapeEnv = object
+    fake_sym_none_mod = _SyntheticModule("torch.fx.experimental.symbolic_shapes")
+    fake_sym_none_mod.ShapeEnv = None
     with monkeypatch.context() as mp:
         mp.setitem(sys.modules, "torch._subclasses.fake_tensor", fake_ft_mod)
         mp.setitem(sys.modules, "torch", torch_mod)
@@ -1719,11 +1764,97 @@ def test_torchtpu_showcase_fallback_live_and_cli_entrypoints(
             ExampleRunConfig(steps=1, batch_size=4, hidden_dim=8, configure_env=False),
             backend=live_torch,
         ).all_checks_passed()
+        fake_ft_mod.FakeTensorMode = _FakeTensorModeWithConverter
+        mp.setattr(
+            "libtpu.examples.torchtpu_showcase.importlib.import_module",
+            lambda _name: fake_sym_mod,
+        )
+        assert torchtpu_showcase.run_torchtpu_showcase(
+            ExampleRunConfig(steps=1, batch_size=4, hidden_dim=8, configure_env=False),
+            backend=live_torch,
+        ).all_checks_passed()
+        mp.setattr(
+            "libtpu.examples.torchtpu_showcase.importlib.import_module",
+            lambda _name: fake_sym_none_mod,
+        )
+        assert torchtpu_showcase.run_torchtpu_showcase(
+            ExampleRunConfig(steps=1, batch_size=4, hidden_dim=8, configure_env=False),
+            backend=live_torch,
+        ).all_checks_passed()
+
+        # Direct test of `_compile_fx_graph_on_backend` retry inside `with fake_mode:`
+        attempts = {"count": 0}
+
+        def _flaky_backend(gm: object, args: object) -> object:
+            """Fails on first call outside `with fake_mode:` and succeeds on context retry.
+
+            Args:
+                gm: Graph module stand-in.
+                args: Argument list stand-in.
+
+            Returns:
+                `gm` stand-in on second call.
+
+            Raises:
+                RuntimeError: On first invocation.
+            """
+            _ = args
+            attempts["count"] += 1
+            if attempts["count"] == 1:
+                raise RuntimeError("require active FakeTensorMode context")
+            return gm
+
+        from libtpu.examples import as_framework_handle
+
+        compiled_retry = torchtpu_showcase._compile_fx_graph_on_backend(
+            as_framework_handle(_flaky_backend),
+            as_framework_handle(lambda: None),
+            [],
+        )
+        assert callable(compiled_retry)
+        assert attempts["count"] == 2
+
         fake_ft_mod.FakeTensorMode = _FakeTensorModeErr
         assert torchtpu_showcase.run_torchtpu_showcase(
             ExampleRunConfig(steps=1, batch_size=4, hidden_dim=8, configure_env=False),
             backend=live_torch,
         ).all_checks_passed()
+        mp.delitem(sys.modules, "torch._subclasses.fake_tensor", raising=False)
+        fake_ft_mod.FakeTensorMode = _FakeTensorModeOk
+        mp.setattr(
+            "libtpu.examples.torchtpu_showcase.importlib.import_module",
+            lambda name: fake_ft_mod if "fake_tensor" in name else fake_sym_none_mod,
+        )
+        assert torchtpu_showcase.run_torchtpu_showcase(
+            ExampleRunConfig(steps=1, batch_size=4, hidden_dim=8, configure_env=False),
+            backend=live_torch,
+        ).all_checks_passed()
+
+        def _raise_import_err(name: str) -> ModuleType:
+            """Raises `ImportError` for missing `fake_tensor` module tests.
+
+            Args:
+                name: Requested dotted module path.
+
+            Raises:
+                ImportError: Always raised.
+            """
+            raise ImportError(name)
+
+        mp.delitem(sys.modules, "torch._subclasses.fake_tensor", raising=False)
+        mp.setattr(
+            "libtpu.examples.torchtpu_showcase.importlib.import_module",
+            _raise_import_err,
+        )
+        assert torchtpu_showcase.run_torchtpu_showcase(
+            ExampleRunConfig(steps=1, batch_size=4, hidden_dim=8, configure_env=False),
+            backend=live_torch,
+        ).all_checks_passed()
+
+    assert torchtpu_showcase.run_torchtpu_showcase(
+        ExampleRunConfig(steps=1, batch_size=2, hidden_dim=132, configure_env=False),
+        backend=torchtpu_showcase.NativePjrtTorchTpuBackend(),
+    ).all_checks_passed()
 
     cli_args = [
         "--steps",

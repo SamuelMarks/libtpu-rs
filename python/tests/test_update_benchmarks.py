@@ -1651,6 +1651,170 @@ def test_phase6_tightened_ci_budget_constants() -> None:
         "MIN_FRAMEWORK_SPEEDUP_RATIO": 2.00,
         "MAX_SPARSECORE_16M_WARM_MS": 0.50,
         "MAX_SPARSECORE_16M_ABS_DIFF": 1.0e-9,
+        "MIN_MATRIX_GENERATION_SKUS": 2,
+        "MIN_DEFAULT_FRAMEWORK_ROWS": 3,
+        "MIN_LLM_SCALE_TRAINING_ROWS": 36,
+        "MIN_SPARSECORE_16M_SKUS": 4,
+        "MAX_LLM_JAX_COLD_COMPILE_MS": 1200.0,
+        "MAX_LLM_TORCHTPU_COLD_COMPILE_MS": 1100.0,
     }
     observed_budgets = {name: getattr(ub, name) for name in expected_budgets}
     assert observed_budgets == expected_budgets
+
+
+def test_full_107_workload_matrix_completeness_and_llm_cold_budgets() -> None:
+    """Covers `len(comparisons) >= 107` 4-SKU / 3-framework / 36-row / LLM-cold budget branches."""
+    full_107 = _sample_manifest()
+    full_107["cloud_tpu_differential"]["total_workloads"] = 107
+    full_107["cloud_tpu_differential"]["passed_workloads"] = 107
+    full_107["cloud_tpu_differential"]["comparisons"] = [
+        {
+            "name": f"wl_{idx}",
+            "category": "arithmetic",
+            "status": "PASS",
+            "og_duration_ms": 30.0,
+            "rs_duration_ms": 5.0,
+            "og_cold_ms": 30.0,
+            "rs_cold_ms": 5.0,
+            "og_warm_median_ms": 10.0,
+            "rs_warm_median_ms": 2.0,
+            "max_abs_diff": 0.0,
+        }
+        for idx in range(107)
+    ]
+    skus = ("v4-8", "v5litepod-4", "v5p-8", "v6e-4")
+    prov: ub.DispatchProvenanceRecord = {
+        "dispatch_mode": "physical_mxu_asic",
+        "hardware_dispatch_mode": "auto",
+        "simd_isa_level": "x86_amx_bf16",
+        "hib_security_state": "hypervisor_gated_guest_vm",
+        "p2p_dmabuf_gibs": 55.0,
+        "active_workers": 32,
+        "default_optimized_gflops": 350000.0,
+        "raw_full_matrix_gflops": 4500.0,
+        "default_optimized_tflops": 350.0,
+        "raw_full_matrix_tflops": 4.5,
+    }
+    full_107["cloud_tpu_differential"]["matrix_generations"] = [
+        {
+            "generation": sku,
+            "hardware": f"Google Cloud TPU (4x {sku})",
+            "total_workloads": 107,
+            "passed_workloads": 107,
+            "cold_wins": 107,
+            "warm_wins": 107,
+            "min_cold_speedup": 3.80,
+            "min_warm_speedup": 2.25,
+            "cold_geomean_speedup": 8.00,
+            "warm_geomean_speedup": 6.00,
+            "max_abs_diff": 3.81e-6,
+            "h2d_gibs": 40.0,
+            "ici_gbs": 600.0,
+            "dispatch_provenance": prov,
+            "og_accel_vmas": 32,
+            "rs_accel_vmas": 8,
+            "device_owned_handoff_clean": True,
+            "optimized_tflops": 350.0,
+            "unelided_tflops": 4.5,
+        }
+        for sku in skus
+    ]
+    full_107["multi_framework_differential"] = [
+        {
+            "framework": fw,
+            "framework_version": "0.0.54",
+            "device_count": 4,
+            "device_kind": "TPU v6 lite",
+            "og_cold_ms": 900.0,
+            "rs_cold_ms": 200.0,
+            "cold_speedup": 4.50,
+            "og_warm_ms": 10.0,
+            "rs_warm_ms": 3.0,
+            "warm_speedup": 3.33,
+            "max_loss_abs_delta": 1.5e-6,
+            "parity_passed": True,
+        }
+        for fw in ("jax", "tensorflow", "torchtpu")
+    ]
+    full_107["llm_scale_training"] = [
+        {
+            "sku": sku,
+            "hidden_dim": hdim,
+            "framework": fw,
+            "framework_version": "0.0.54",
+            "device_count": 4,
+            "device_kind": "TPU",
+            "og_cold_ms": 1800.0,
+            "rs_cold_ms": 120.0 if fw == "jax" else (300.0 if fw == "torchtpu" else 800.0),
+            "cold_speedup": 15.0 if fw == "jax" else (6.0 if fw == "torchtpu" else 2.25),
+            "og_warm_ms": 20.0,
+            "rs_warm_ms": 15.0,
+            "warm_speedup": 1.33,
+            "og_tokens_per_sec": 200.0,
+            "rs_tokens_per_sec": 266.0,
+            "og_mfu_percent": 0.05,
+            "rs_mfu_percent": 0.06,
+            "max_loss_abs_delta": 3.5e-6,
+            "parity_passed": True,
+        }
+        for sku in skus
+        for hdim in (4096, 8192, 16384)
+        for fw in ("jax", "tensorflow", "torchtpu")
+    ]
+    full_107["sparsecore_16m_parity"] = [
+        {
+            "sku": sku,
+            "rows_per_table": 16_777_216,
+            "tables": 2,
+            "dead_output_elision_disabled": True,
+            "rs_warm_ms": 0.120,
+            "max_abs_diff": 4.66e-10,
+            "parity_passed": True,
+        }
+        for sku in skus
+    ]
+    ub.verify_all_benchmark_budgets(full_107)
+
+    missing_mat = json.loads(json.dumps(full_107))
+    missing_mat["cloud_tpu_differential"]["matrix_generations"] = missing_mat[
+        "cloud_tpu_differential"
+    ]["matrix_generations"][:1]
+    with pytest.raises(ub.BenchmarkUpdateError, match="matrix_generations requires >= 2"):
+        ub.verify_all_benchmark_budgets(missing_mat)
+
+    stocked_out_pt = json.loads(json.dumps(full_107))
+    stocked_out_pt["cloud_tpu_differential"]["matrix_generations"] = [
+        m
+        for m in stocked_out_pt["cloud_tpu_differential"]["matrix_generations"]
+        if m["generation"] != "v5p-8"
+    ]
+    for row in stocked_out_pt["llm_scale_training"]:
+        if row["sku"] == "v5p-8" and row["framework"] == "torchtpu":
+            row["rs_cold_ms"] = 2099.1
+            row["cold_speedup"] = 0.382
+    ub.verify_all_benchmark_budgets(stocked_out_pt)
+
+    missing_fw = json.loads(json.dumps(full_107))
+    missing_fw["multi_framework_differential"] = missing_fw["multi_framework_differential"][:2]
+    with pytest.raises(ub.BenchmarkUpdateError, match="multi_framework_differential requires >= 3"):
+        ub.verify_all_benchmark_budgets(missing_fw)
+
+    missing_llm = json.loads(json.dumps(full_107))
+    missing_llm["llm_scale_training"] = missing_llm["llm_scale_training"][:30]
+    with pytest.raises(ub.BenchmarkUpdateError, match="llm_scale_training requires >= 36"):
+        ub.verify_all_benchmark_budgets(missing_llm)
+
+    slow_jax_llm = json.loads(json.dumps(full_107))
+    slow_jax_llm["llm_scale_training"][0]["rs_cold_ms"] = 1350.0
+    with pytest.raises(ub.BenchmarkUpdateError, match="Table 5.7A JAX cold compile"):
+        ub.verify_all_benchmark_budgets(slow_jax_llm)
+
+    slow_pt_llm = json.loads(json.dumps(full_107))
+    slow_pt_llm["llm_scale_training"][2]["rs_cold_ms"] = 1250.0
+    with pytest.raises(ub.BenchmarkUpdateError, match="Table 5.7A TorchTPU cold compile"):
+        ub.verify_all_benchmark_budgets(slow_pt_llm)
+
+    missing_sc = json.loads(json.dumps(full_107))
+    missing_sc["sparsecore_16m_parity"] = missing_sc["sparsecore_16m_parity"][:3]
+    with pytest.raises(ub.BenchmarkUpdateError, match="sparsecore_16m_parity requires >= 4"):
+        ub.verify_all_benchmark_budgets(missing_sc)

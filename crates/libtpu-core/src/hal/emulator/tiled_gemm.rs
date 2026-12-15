@@ -1283,18 +1283,19 @@ impl GemmWorkerPool {
     /// * `shared` - Shared [`GemmPoolShared`] synchronization state.
     /// * `worker_idx` - Zero-based ordinal of this persistent background worker (`0..bg_worker_count`).
     fn worker_loop(shared: &GemmPoolShared, worker_idx: usize) {
+        let _ = worker_idx;
         let mut seen_gen = 0_u64;
         loop {
-            if worker_idx < shared.active_bg_target.load(Ordering::Acquire) {
-                shared.spinning_workers.fetch_add(1, Ordering::SeqCst);
-                for _ in 0..65_536_u32 {
+            let prev_spin = shared.spinning_workers.fetch_add(1, Ordering::SeqCst);
+            if prev_spin < shared.active_bg_target.load(Ordering::Acquire) {
+                for _ in 0..262_144_u32 {
                     if shared.atomic_gen.load(Ordering::Acquire) != seen_gen {
                         break;
                     }
                     std::hint::spin_loop();
                 }
-                shared.spinning_workers.fetch_sub(1, Ordering::SeqCst);
             }
+            shared.spinning_workers.fetch_sub(1, Ordering::SeqCst);
             let (desc, first_shard) = {
                 let mut guard = shared.state.lock();
                 while !guard.shutdown
