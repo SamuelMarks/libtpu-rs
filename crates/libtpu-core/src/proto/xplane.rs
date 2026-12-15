@@ -398,6 +398,96 @@ pub fn correlate_xspace_timelines_with_stepwatch_and_megascale(
     Ok(())
 }
 
+/// Aligns multi-slice `/device:TPU:0..N`, `/sparsecore:SC:0..3`, and `/ici:Router` timelines.
+///
+/// Adjusts [`XEventProto`] `offset_ps` across worker hosts via
+/// [`crate::runtime_state::PtpOcsClockCorrelationPort`] within `skew_budget`, attaching
+/// `Stepwatch`, `MegascaleErrorDigestEvent`, `ptp_clock_offset_ns`, and `ocs_sync_epoch` metadata.
+///
+/// # Arguments
+///
+/// * `xspace` - Mutable [`XSpaceProto`] to align in place.
+/// * `calibration` - BAR0 [`crate::hal::PmuRingCalibrationSnapshot`] providing PLL rational ratios.
+/// * `ptp_port` - [`crate::runtime_state::PtpOcsClockCorrelationPort`] implementation.
+/// * `slice_id` - Multi-host pod slice ordinal.
+/// * `host_id` - Worker host ordinal within `slice_id`.
+/// * `skew_budget` - Maximum tolerated cross-host skew ([`crate::types::PtpMaxSkewBudgetNs`]).
+/// * `step_id` - Monotonic `Stepwatch` training step identifier.
+/// * `step_start_cycle` - BAR0 cycle counter at `Stepwatch` step entry.
+/// * `step_duration_cycles` - BAR0 cycle duration of the step.
+/// * `megascale_digest_cause` - Optional `MegascaleErrorDigestEvent` `potential_cause` annotation.
+///
+/// # Errors
+///
+/// Returns [`crate::error::LibTpuError::MultiSlicePtpClockSyncError`] if the sampled PTP offset
+/// exceeds `skew_budget`, or [`crate::error::LibTpuError::PmuSiliconRingCalibrationError`] on invalid PLL ratios.
+#[allow(clippy::too_many_arguments)]
+pub fn align_multi_slice_xspace_with_ptp_ocs(
+    xspace: &mut XSpaceProto,
+    calibration: &crate::hal::PmuRingCalibrationSnapshot,
+    ptp_port: &dyn crate::runtime_state::PtpOcsClockCorrelationPort,
+    slice_id: u32,
+    host_id: u32,
+    skew_budget: crate::types::PtpMaxSkewBudgetNs,
+    step_id: u64,
+    step_start_cycle: crate::types::PmuCycleCount,
+    step_duration_cycles: crate::types::PmuCycleCount,
+    megascale_digest_cause: Option<&str>,
+) -> LibTpuResult<crate::runtime_state::PtpOcsClockCorrelationSample> {
+    let sample = ptp_port.sample_ptp_ocs_clock_correlation(slice_id, host_id, skew_budget)?;
+    correlate_xspace_timelines_with_stepwatch_and_megascale(
+        xspace,
+        calibration,
+        step_id,
+        step_start_cycle,
+        step_duration_cycles,
+        megascale_digest_cause,
+    )?;
+    let ptp_offset_ps = sample.ptp_clock_offset_ns.as_i64().saturating_mul(1_000);
+    for plane in &mut xspace.planes {
+        let is_target = plane.name.starts_with("/device:TPU:")
+            || plane.name.starts_with("/sparsecore:SC:")
+            || plane.name == "/ici:Router";
+        if !is_target {
+            continue;
+        }
+        plane
+            .stat_metadata
+            .entry(503)
+            .or_insert_with(|| XStatMetadataProto {
+                id: 503,
+                name: String::from("ptp_clock_offset_ns"),
+                description: String::from("Signed IEEE-1588 PTP host-to-OCS clock offset in ns"),
+            });
+        plane
+            .stat_metadata
+            .entry(504)
+            .or_insert_with(|| XStatMetadataProto {
+                id: 504,
+                name: String::from("ocs_sync_epoch"),
+                description: String::from("Optical Circuit Switch global sync beacon epoch"),
+            });
+        plane.stats.push(XStatProto {
+            metadata_id: 503,
+            value: Some(x_stat::Value::Int64Value(
+                sample.ptp_clock_offset_ns.as_i64(),
+            )),
+        });
+        plane.stats.push(XStatProto {
+            metadata_id: 504,
+            value: Some(x_stat::Value::Uint64Value(sample.ocs_sync_epoch.as_u64())),
+        });
+        for line in &mut plane.lines {
+            for ev in &mut line.events {
+                if let Some(x_event::Data::OffsetPs(ref mut off_ps)) = ev.data {
+                    *off_ps = (*off_ps).saturating_add(ptp_offset_ps).max(0);
+                }
+            }
+        }
+    }
+    Ok(sample)
+}
+
 #[cfg(test)]
 #[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
@@ -406,6 +496,7 @@ mod tests {
     use crate::types::{DeviceId, PmuCycleCount, TpuGeneration};
 
     #[test]
+    #[allow(clippy::too_many_lines)]
     fn test_phase5_correlate_xspace_timelines_with_stepwatch_and_megascale() -> LibTpuResult<()> {
         let port = SimulatedPmuRingCalibrationPort::default();
         let cal = port.calibrate_pmu_ring(DeviceId(0), TpuGeneration::V5p)?;
@@ -475,6 +566,112 @@ mod tests {
         )?;
         assert!(xspace.planes.iter().any(|p| p.name == "/sparsecore:SC:0"));
         assert!(xspace.planes.iter().any(|p| p.name == "/sparsecore:SC:3"));
+
+        let ptp_ok = crate::runtime_state::DefaultPtpOcsClockCorrelationPort {
+            configured_offset_ns: crate::types::PtpClockOffsetNs(-120),
+            configured_ocs_epoch: crate::types::OcsGlobalSyncEpoch(42),
+            ..crate::runtime_state::DefaultPtpOcsClockCorrelationPort::default()
+        };
+        let aligned = align_multi_slice_xspace_with_ptp_ocs(
+            &mut xspace,
+            &cal,
+            &ptp_ok,
+            0,
+            1,
+            crate::types::PtpMaxSkewBudgetNs::DEFAULT_POD_BUDGET,
+            9,
+            PmuCycleCount(4_000),
+            PmuCycleCount(1_000),
+            Some("OCS_WRAP_LINK_REROUTED"),
+        )?;
+        assert_eq!(aligned.ocs_sync_epoch.as_u64(), 42);
+        // Repeat alignment exercises existing `or_insert_with` entries for `503` and `504`
+        let _ = align_multi_slice_xspace_with_ptp_ocs(
+            &mut xspace,
+            &cal,
+            &ptp_ok,
+            0,
+            1,
+            crate::types::PtpMaxSkewBudgetNs::DEFAULT_POD_BUDGET,
+            10,
+            PmuCycleCount(5_000),
+            PmuCycleCount(1_000),
+            None,
+        )?;
+        let ptp_skewed = crate::runtime_state::DefaultPtpOcsClockCorrelationPort {
+            configured_offset_ns: crate::types::PtpClockOffsetNs(1_500),
+            configured_ocs_epoch: crate::types::OcsGlobalSyncEpoch(42),
+            ..crate::runtime_state::DefaultPtpOcsClockCorrelationPort::default()
+        };
+        assert!(matches!(
+            align_multi_slice_xspace_with_ptp_ocs(
+                &mut xspace,
+                &cal,
+                &ptp_skewed,
+                0,
+                2,
+                crate::types::PtpMaxSkewBudgetNs::DEFAULT_POD_BUDGET,
+                11,
+                PmuCycleCount(6_000),
+                PmuCycleCount(1_000),
+                None,
+            ),
+            Err(crate::error::LibTpuError::MultiSlicePtpClockSyncError(_))
+        ));
+
+        // Cover `ev.data` non-`OffsetPs` (`None`) false arm in `align_multi_slice_xspace_with_ptp_ocs` (L480/L482).
+        if let Some(first_plane) = xspace.planes.first_mut()
+            && let Some(first_line) = first_plane.lines.first_mut()
+        {
+            first_line.events.push(XEventProto {
+                metadata_id: 999,
+                duration_ps: 10,
+                stats: Vec::new(),
+                data: None,
+            });
+        }
+        let _ = align_multi_slice_xspace_with_ptp_ocs(
+            &mut xspace,
+            &cal,
+            &ptp_ok,
+            0,
+            1,
+            crate::types::PtpMaxSkewBudgetNs::DEFAULT_POD_BUDGET,
+            12,
+            PmuCycleCount(7_000),
+            PmuCycleCount(1_000),
+            None,
+        )?;
+
+        // Cover calibration error propagation at L350 & L445 (`scale_denominator == 0`) and L351 (`step_duration_cycles` overflow).
+        let mut zero_den_cal = cal;
+        zero_den_cal.scale_denominator = crate::types::PmuClockScaleDenominator(0);
+        assert!(matches!(
+            align_multi_slice_xspace_with_ptp_ocs(
+                &mut xspace,
+                &zero_den_cal,
+                &ptp_ok,
+                0,
+                1,
+                crate::types::PtpMaxSkewBudgetNs::DEFAULT_POD_BUDGET,
+                13,
+                PmuCycleCount(8_000),
+                PmuCycleCount(1_000),
+                None,
+            ),
+            Err(crate::error::LibTpuError::PmuSiliconRingCalibrationError(_))
+        ));
+        assert!(matches!(
+            correlate_xspace_timelines_with_stepwatch_and_megascale(
+                &mut xspace,
+                &cal,
+                14,
+                PmuCycleCount(8_000),
+                PmuCycleCount(u64::MAX),
+                None,
+            ),
+            Err(crate::error::LibTpuError::PmuSiliconRingCalibrationError(_))
+        ));
         Ok(())
     }
 }

@@ -7,6 +7,7 @@ import json
 import runpy
 import sys
 import types
+from collections.abc import Callable
 from pathlib import Path
 
 import numpy as np
@@ -256,10 +257,103 @@ def test_compare_execute_and_evaluate_differential(
             "rtol": 1e-5,
             "stmt": "out = [1.0, 2.0]",
         },
+        {
+            "name": "w_staged",
+            "category": "arith",
+            "min_devices": 1,
+            "atol": 1e-5,
+            "rtol": 1e-5,
+            "stmt": (
+                "fn_j = jax.jit(lambda a: a); "
+                "fn_p = jax.pmap(lambda a: a); "
+                "_ = jax.devices('tpu'); "
+                "fn_nolow = jax.jit(lambda a: a, no_lower=True); "
+                "fn_badlow = jax.jit(lambda a: a, fail_lower=True); "
+                "_ = fn_j(jnp.array([1.0], dtype=jnp.float32)); "
+                "_ = fn_j(jnp.array([1.0, 2.0], dtype=jnp.float32)); "
+                "_ = fn_p(jnp.array([1.0], dtype=jnp.float32)); "
+                "_ = fn_nolow([1.0]); "
+                "out = fn_badlow([1.0, 2.0])"
+            ),
+            "warm_stmt": (
+                "_ = fn_j(jnp.array([1.0], dtype=jnp.float32)); out = fn_badlow([1.0, 2.0])"
+            ),
+        },
     )
+
+    class _StageableFakeFn:
+        """Callable double exposing `.lower(...).compile()` or raising on `fail_lower`."""
+
+        def __init__(
+            self,
+            fn: Callable[..., object],
+            *,
+            fail_lower: bool = False,
+        ) -> None:
+            """Stores target callable and `fail_lower` toggle.
+
+            Args:
+                fn: Underlying Python callable.
+                fail_lower: When True, `.lower()` raises `RuntimeError`.
+            """
+            self._fn = fn
+            self._fail_lower = fail_lower
+
+        def __call__(self, *args: object, **kwargs: object) -> object:
+            """Invokes underlying callable directly.
+
+            Args:
+                *args: Positional arguments.
+                **kwargs: Keyword arguments.
+
+            Returns:
+                Callable result.
+            """
+            return self._fn(*args, **kwargs)
+
+        def lower(self, *args: object, **kwargs: object) -> object:
+            """Returns a stage object with `.compile()` or raises `RuntimeError`.
+
+            Args:
+                *args: Positional arguments.
+                **kwargs: Keyword arguments.
+
+            Returns:
+                SimpleNamespace exposing `compile`.
+
+            Raises:
+                RuntimeError: When `self._fail_lower` is True.
+            """
+            _ = (args, kwargs)
+            if self._fail_lower:
+                raise RuntimeError("synthetic lower failure")
+            return types.SimpleNamespace(compile=lambda: self._fn)
+
+    def _fake_stage_decorator(
+        fn: Callable[..., object],
+        *,
+        no_lower: bool = False,
+        fail_lower: bool = False,
+    ) -> object:
+        """Simulates `jax.jit` / `jax.pmap` returning either a plain or `.lower()`-capable fn.
+
+        Args:
+            fn: Target function.
+            no_lower: When True, returns `fn` without `.lower`.
+            fail_lower: When True, `.lower()` raises `RuntimeError`.
+
+        Returns:
+            Plain `fn` or `_StageableFakeFn`.
+        """
+        if no_lower:
+            return fn
+        return _StageableFakeFn(fn, fail_lower=fail_lower)
+
     fake_jax = types.SimpleNamespace(
         __version__="0.6.2",
         devices=lambda _backend: [types.SimpleNamespace(device_kind="TPU v4")],
+        jit=_fake_stage_decorator,
+        pmap=_fake_stage_decorator,
     )
     fake_sharding = types.SimpleNamespace(Mesh=object, NamedSharding=object, PartitionSpec=object)
     fake_modules = {
@@ -446,6 +540,15 @@ def test_spawn_worker_orchestrator_and_cli_entrypoints(
         warm_runs=3,
     )
     assert rep_lib["label"] == "rs_1"
+    rep_probe_16m, _ = ljd.spawn_isolated_worker(
+        sys.executable,
+        fake_worker,
+        "probe_16m",
+        str(fake_lib),
+        sysfs_accel_glob=str(tmp_path / "none*"),
+        probe_16m_rows=4096,
+    )
+    assert rep_probe_16m["label"] == "probe_16m"
 
     with pytest.raises(RuntimeError, match="fail_me"):
         ljd.spawn_isolated_worker(
@@ -512,6 +615,135 @@ def test_spawn_worker_orchestrator_and_cli_entrypoints(
     donated_spec = ljd.build_unelided_donated_sparsecore_spec(8192, 16, 3)
     assert donated_spec["name"] == "sparsecore_unelided_donated_adagrad_multistep"
     assert "donate_argnums=(0, 1)" in donated_spec["stmt"]
+
+    sc16m_spec = ljd.build_sparsecore_16m_multi_table_spec(4096, 4)
+    assert sc16m_spec["name"] == "sparsecore_16m_multi_table_adagrad"
+    assert "warm_stmt" in sc16m_spec
+
+    sc16m_ok_pass: ljd.WorkerPassReport = {
+        "label": "rs_sc16m",
+        "jax_version": "0.12.1",
+        "device_count": 4,
+        "device_kinds": ["TPU v6 lite"],
+        "maps": {"libtpu_paths": [], "accel_mapping_count": 4, "maps_isolated": True},
+        "accel_owned_during": {"accel0": "1"},
+        "workloads": {
+            "sparsecore_16m_multi_table_adagrad": {
+                "status": "OK",
+                "values": [0.1, 0.2, 0.3, 0.4],
+                "shape": [4],
+                "duration_ms": 12.0,
+                "cold_ms": 12.0,
+                "warm_median_ms": 0.312,
+                "error": "",
+            }
+        },
+    }
+    sc16m_out = tmp_path / "sc16m.json"
+    sc16m_rep = ljd.run_sparsecore_16m_differential_probe(
+        rs_lib=str(fake_lib),
+        sku="v6e-4",
+        rows_per_table=4096,
+        output_path=sc16m_out,
+        spawner=lambda _py, _sc, _lbl, _lib: (
+            sc16m_ok_pass,
+            {"before": {"accel0": "0"}, "after": {"accel0": "0"}},
+        ),
+    )
+    assert sc16m_rep["parity_passed"] is True
+    assert sc16m_rep["rs_warm_ms"] == 0.312
+
+    sc16m_err_pass: ljd.WorkerPassReport = {
+        **sc16m_ok_pass,
+        "workloads": {},
+    }
+    sc16m_err_rep = ljd.run_sparsecore_16m_differential_probe(
+        rs_lib=str(fake_lib),
+        sku="v4-8",
+        rows_per_table=4096,
+        output_path=sc16m_out,
+        spawner=lambda _py, _sc, _lbl, _lib: (
+            sc16m_err_pass,
+            {"before": {"accel0": "0"}, "after": {"accel0": "0"}},
+        ),
+    )
+    assert sc16m_err_rep["parity_passed"] is False
+
+    # Exercise default `_probe_spawner`, `--worker-probe-16m-rows`, and `--sparsecore-16m-output`
+    monkeypatch.setattr(
+        ljd,
+        "spawn_isolated_worker",
+        lambda _py, _sc, _lbl, _lib, **_kw: (
+            sc16m_ok_pass,
+            {"before": {"accel0": "0"}, "after": {"accel0": "0"}},
+        ),
+    )
+    sc16m_default_spawner = ljd.run_sparsecore_16m_differential_probe(
+        rs_lib=str(fake_lib),
+        sku="v6e-4",
+        rows_per_table=4096,
+        output_path=sc16m_out,
+    )
+    assert sc16m_default_spawner["parity_passed"] is True
+
+    assert (
+        ljd.main(
+            [
+                "--worker-json",
+                str(worker_out),
+                "--worker-probe-16m-rows",
+                "4096",
+            ]
+        )
+        == 0
+    )
+    monkeypatch.setattr(
+        ljd,
+        "spawn_isolated_worker",
+        lambda _py, _sc, _lbl, _lib, **_kw: (
+            {
+                **sample_pass,
+                "workloads": {**sample_pass["workloads"], **sc16m_ok_pass["workloads"]},
+            },
+            {"before": {"accel0": "0"}, "after": {"accel0": "0"}},
+        ),
+    )
+    assert (
+        ljd.main(
+            [
+                "--rs-lib",
+                str(fake_lib),
+                "--output",
+                str(out_report),
+                "--sparsecore-16m-output",
+                str(sc16m_out),
+                "--sku",
+                "v6e-4",
+            ]
+        )
+        == 0
+    )
+    monkeypatch.setattr(
+        ljd,
+        "spawn_isolated_worker",
+        lambda _py, _sc, _lbl, _lib, **_kw: (
+            sample_pass,
+            {"before": {"accel0": "0"}, "after": {"accel0": "0"}},
+        ),
+    )
+    assert (
+        ljd.main(
+            [
+                "--rs-lib",
+                str(fake_lib),
+                "--output",
+                str(out_report),
+                "--sparsecore-16m-output",
+                str(sc16m_out),
+            ]
+        )
+        == 1
+    )
 
     first_name = ljd.WORKLOAD_CATALOG[0]["name"]
     bad_workloads = dict(sample_pass["workloads"])

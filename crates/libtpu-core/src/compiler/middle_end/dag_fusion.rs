@@ -621,17 +621,19 @@ fn collect_upstream_rank2_dot_cone(
                     return None;
                 }
                 found_d1 = Some((def_idx, k0));
-            } else if b.opcode == TpuOpCode::BroadcastInDim
-                && b.operand_slots.len() == 1
-                && b.attrs.broadcast_dims.is_empty()
-                && b.attrs
-                    .input_shapes
-                    .first()
-                    .is_some_and(|s| s.element_count() == 1)
-                && b.attrs
-                    .output_shape
-                    .as_ref()
-                    .is_some_and(|s| s.dims.as_slice() == mk_dims)
+            } else if b
+                .attrs
+                .output_shape
+                .as_ref()
+                .is_some_and(|s| s.dims.as_slice() == mk_dims)
+                && (b.opcode == TpuOpCode::Constant
+                    || (b.opcode == TpuOpCode::BroadcastInDim
+                        && b.operand_slots.len() == 1
+                        && b.attrs.broadcast_dims.is_empty()
+                        && b.attrs
+                            .input_shapes
+                            .first()
+                            .is_some_and(|s| s.element_count() == 1)))
             {
                 cone_indices.insert(def_idx);
             } else if is_rank2_pointwise_opcode(b.opcode)
@@ -774,10 +776,14 @@ pub fn pushdown_rank2_dot_prefix_slices(
                 .filter(|&i| i < s_idx)
                 .and_then(|i| bundles.get(i).map(|b| (i, b)))
         {
-            let same_2d = pb
-                .attrs
-                .input_shapes
-                .first()
+            let resolved_in_sh = pb.attrs.input_shapes.first().or_else(|| {
+                pb.operand_slots
+                    .first()
+                    .and_then(|s| slot_def_idx.get(s))
+                    .and_then(|&di| bundles.get(di))
+                    .and_then(|db| db.attrs.output_shape.as_ref())
+            });
+            let same_2d = resolved_in_sh
                 .zip(pb.attrs.output_shape.as_ref())
                 .is_some_and(|(i_sh, o_sh)| i_sh.dims.len() == 2 && i_sh.dims == o_sh.dims);
             let is_pass = same_2d
@@ -786,8 +792,10 @@ pub fn pushdown_rank2_dot_prefix_slices(
                     || pb.opcode == TpuOpCode::Convert
                     || pb.opcode == TpuOpCode::FusedElementwise
                     || (pb.opcode == TpuOpCode::AllReduceSumF32
-                        && (pb.attrs.custom_call_target.is_empty()
-                            || pb.attrs.custom_call_target == "sum"))
+                        && matches!(
+                            pb.attrs.custom_call_target.as_str(),
+                            "" | "sum" | "megatron.out_proj_hardware_async_dma_ring"
+                        ))
                     || (pb.opcode == TpuOpCode::CustomCall
                         && matches!(
                             pb.attrs.custom_call_target.as_str(),
@@ -874,7 +882,25 @@ pub fn pushdown_rank2_dot_prefix_slices(
             });
             for u_idx in mid_cone_indices {
                 bundles.get_mut(u_idx).into_iter().for_each(|ub| {
-                    if ub.opcode != TpuOpCode::BroadcastInDim {
+                    if ub.opcode == TpuOpCode::Constant {
+                        let new_bytes =
+                            ub.attrs
+                                .output_shape
+                                .as_ref()
+                                .map_or(new_mk_elems * 4, |s| {
+                                    make_rank2_shape(s.element_type, r_lim, k)
+                                        .unpadded_byte_size()
+                                        .0
+                                });
+                        let prefix = ub
+                            .attrs
+                            .constant_payload()
+                            .get(..new_bytes)
+                            .unwrap_or(&[])
+                            .to_vec();
+                        ub.attrs.constant_bytes = prefix;
+                        ub.attrs.constant_slab = None;
+                    } else if ub.opcode != TpuOpCode::BroadcastInDim {
                         for in_sh in &mut ub.attrs.input_shapes {
                             *in_sh = make_rank2_shape(in_sh.element_type, r_lim, k);
                         }
@@ -2481,6 +2507,283 @@ fn prune_transitive_bypassed_bundles(
         }
         candidates.extend(newly_dropped_operands);
     }
+}
+
+/// Returns the canonical lowercase HLO dtype label for [`crate::error::IronwoodMxBlockScaleDetail`] diagnostics.
+///
+/// # Arguments
+///
+/// * `et` - [`ElementType`] to label.
+const fn mx_dtype_label(et: ElementType) -> &'static str {
+    match et {
+        ElementType::F4E2M1Fn => "f4e2m1fn",
+        ElementType::F8E4M3Fn => "f8e4m3fn",
+        ElementType::F8E5M2 => "f8e5m2",
+        ElementType::F8E8M0Fnu => "f8e8m0fnu",
+        _ => "unsupported",
+    }
+}
+
+/// Validates that `scale_sh` has [`ElementType::F8E8M0Fnu`] and `outer_dim * (inner_k / block_size)`
+/// elements for either `32`-element (`Block32OcpMxV1`) or `64`-element (`Block64IronwoodWide`)
+/// `TPU7x` (`Ironwood`) microscaling.
+///
+/// # Arguments
+///
+/// * `outer_dim` - Non-contracting matrix extent (`M` for LHS, `N` for RHS).
+/// * `inner_k` - Shared contraction extent `K`.
+/// * `payload_et` - Low-precision payload [`ElementType`].
+/// * `scale_sh` - Shared block-exponent [`Shape`].
+///
+/// # Errors
+///
+/// Returns [`crate::error::LibTpuError::IronwoodMxBlockScaleError`] if `scale_sh` is not
+/// `F8E8M0Fnu` or its element count does not match `outer_dim * (inner_k / 32)` or `(inner_k / 64)`.
+fn resolve_ironwood_mx_scale_block_size(
+    outer_dim: usize,
+    inner_k: usize,
+    payload_et: ElementType,
+    scale_sh: &Shape,
+) -> crate::error::LibTpuResult<crate::types::MxScalingBlockSize> {
+    let scale_elems = scale_sh.element_count();
+    if scale_sh.element_type == ElementType::F8E8M0Fnu && outer_dim > 0 && inner_k >= 32 {
+        if inner_k % 32 == 0 && scale_elems == outer_dim * (inner_k / 32) {
+            return Ok(crate::types::MxScalingBlockSize::Block32OcpMxV1);
+        }
+        if inner_k >= 64 && inner_k % 64 == 0 && scale_elems == outer_dim * (inner_k / 64) {
+            return Ok(crate::types::MxScalingBlockSize::Block64IronwoodWide);
+        }
+    }
+    Err(crate::error::LibTpuError::IronwoodMxBlockScaleError(
+        Box::new(crate::error::IronwoodMxBlockScaleDetail {
+            element_dtype: mx_dtype_label(payload_et),
+            scale_dtype: mx_dtype_label(scale_sh.element_type),
+            block_size: 32,
+            contraction_k: inner_k,
+            scale_shape: scale_sh
+                .dims
+                .iter()
+                .map(|&d| usize::try_from(d).unwrap_or(0))
+                .collect(),
+            reason: format!(
+                "scale count {scale_elems} does not match {outer_dim} * ({inner_k} / 32 or 64) with f8e8m0fnu"
+            ),
+        }),
+    ))
+}
+
+/// Fuses `TPU7x` (`Ironwood`) block-scaled `dot_general` patterns into `F32` accumulators.
+///
+/// Supports `lhs: F4E2M1Fn | F8E4M3Fn | F8E5M2`, `lhs_scale: F8E8M0Fnu`,
+/// `rhs: F4E2M1Fn | F8E4M3Fn | F8E5M2`, and `rhs_scale: F8E8M0Fnu` across both direct 4-operand
+/// `DotGeneralF32([lhs, lhs_scale, rhs, rhs_scale])` bundles and producer
+/// `Convert + BroadcastInDim/Reshape + MulF32 -> DotGeneralF32` dequantize subgraphs.
+///
+/// # Arguments
+///
+/// * `bundles` - Mutable lowered [`TpuInstructionBundle`] sequence.
+/// * `output_slots` - Live-out program result slots that must remain defined.
+///
+/// # Errors
+///
+/// Returns [`crate::error::LibTpuError::IronwoodMxBlockScaleError`] on mismatched `K / block_size`
+/// scale dimensions or mismatched LHS vs. RHS `block_size`.
+#[allow(clippy::too_many_lines)]
+pub fn fuse_ironwood_mx_block_scaled_dot_general(
+    bundles: &mut Vec<TpuInstructionBundle>,
+    output_slots: &[usize],
+) -> crate::error::LibTpuResult<usize> {
+    let mut payload_converts: BTreeMap<usize, (usize, Shape, Vec<usize>)> = BTreeMap::new();
+    let mut scale_converts: BTreeMap<usize, (usize, Shape, Vec<usize>)> = BTreeMap::new();
+    let mut mx_dequant_muls: BTreeMap<usize, (usize, Shape, usize, Shape, Vec<usize>)> =
+        BTreeMap::new();
+
+    for b in bundles.iter() {
+        if b.opcode == TpuOpCode::Convert
+            && let [src_s] = *b.operand_slots.as_slice()
+            && let (Some(in_sh), Some(out_sh)) =
+                (b.attrs.input_shapes.first(), b.attrs.output_shape.as_ref())
+            && out_sh.element_type == ElementType::F32
+        {
+            if matches!(
+                in_sh.element_type,
+                ElementType::F4E2M1Fn | ElementType::F8E4M3Fn | ElementType::F8E5M2
+            ) {
+                payload_converts.insert(b.output_slot, (src_s, in_sh.clone(), vec![b.output_slot]));
+            } else if in_sh.element_type == ElementType::F8E8M0Fnu {
+                scale_converts.insert(b.output_slot, (src_s, in_sh.clone(), vec![b.output_slot]));
+            }
+        } else if matches!(
+            b.opcode,
+            TpuOpCode::BroadcastInDim | TpuOpCode::Reshape | TpuOpCode::Identity
+        ) && let [src_s] = *b.operand_slots.as_slice()
+        {
+            if let Some((orig_s, orig_sh, prev)) = scale_converts.get(&src_s).cloned() {
+                let mut chain = prev;
+                chain.push(b.output_slot);
+                scale_converts.insert(b.output_slot, (orig_s, orig_sh, chain));
+            } else if let Some((orig_s, orig_sh, prev)) = payload_converts.get(&src_s).cloned() {
+                let mut chain = prev;
+                chain.push(b.output_slot);
+                payload_converts.insert(b.output_slot, (orig_s, orig_sh, chain));
+            }
+        } else if b.opcode == TpuOpCode::MulF32
+            && let [a_s, c_s] = *b.operand_slots.as_slice()
+        {
+            let matched = payload_converts
+                .get(&a_s)
+                .zip(scale_converts.get(&c_s))
+                .or_else(|| payload_converts.get(&c_s).zip(scale_converts.get(&a_s)));
+            if let Some(((p_s, p_sh, p_ch), (sc_s, sc_sh, sc_ch))) = matched {
+                let mut chain = p_ch.clone();
+                chain.extend(sc_ch.iter().copied());
+                chain.push(b.output_slot);
+                mx_dequant_muls.insert(
+                    b.output_slot,
+                    (*p_s, p_sh.clone(), *sc_s, sc_sh.clone(), chain),
+                );
+            }
+        }
+    }
+
+    let mut fused_count = 0_usize;
+    let mut bypassed_slots = BTreeSet::new();
+
+    for b in bundles.iter_mut() {
+        if b.opcode != TpuOpCode::DotGeneralF32
+            || b.attrs.ironwood_mx_dot.is_some()
+            || !b.attrs.dot_lhs_batch_dims.is_empty()
+            || !b.attrs.dot_rhs_batch_dims.is_empty()
+            || !matches!(b.attrs.dot_lhs_contracting_dims.as_slice(), [] | [1])
+            || !matches!(b.attrs.dot_rhs_contracting_dims.as_slice(), [] | [0])
+            || b.attrs
+                .output_shape
+                .as_ref()
+                .is_none_or(|s| s.element_type != ElementType::F32)
+        {
+            continue;
+        }
+
+        let resolved = if let ([l_s, l_sc_s, r_s, r_sc_s], [l_sh, l_sc_sh, r_sh, r_sc_sh]) =
+            (b.operand_slots.as_slice(), b.attrs.input_shapes.as_slice())
+            && matches!(
+                l_sh.element_type,
+                ElementType::F4E2M1Fn | ElementType::F8E4M3Fn | ElementType::F8E5M2
+            )
+            && matches!(
+                r_sh.element_type,
+                ElementType::F4E2M1Fn | ElementType::F8E4M3Fn | ElementType::F8E5M2
+            ) {
+            Some((
+                *l_s,
+                l_sh.clone(),
+                *l_sc_s,
+                l_sc_sh.clone(),
+                *r_s,
+                r_sh.clone(),
+                *r_sc_s,
+                r_sc_sh.clone(),
+                Vec::new(),
+            ))
+        } else if let [op0, op1] = *b.operand_slots.as_slice()
+            && let (Some(lhs_d), Some(rhs_d)) =
+                (mx_dequant_muls.get(&op0), mx_dequant_muls.get(&op1))
+        {
+            let mut chain = lhs_d.4.clone();
+            chain.extend(rhs_d.4.iter().copied());
+            Some((
+                lhs_d.0,
+                lhs_d.1.clone(),
+                lhs_d.2,
+                lhs_d.3.clone(),
+                rhs_d.0,
+                rhs_d.1.clone(),
+                rhs_d.2,
+                rhs_d.3.clone(),
+                chain,
+            ))
+        } else {
+            None
+        };
+
+        let Some((l_s, l_sh, l_sc_s, l_sc_sh, r_s, r_sh, r_sc_s, r_sc_sh, chain)) = resolved else {
+            continue;
+        };
+        let ([m_i, k_lhs], [k_rhs, n_i]) = (l_sh.dims.as_slice(), r_sh.dims.as_slice()) else {
+            return Err(crate::error::LibTpuError::IronwoodMxBlockScaleError(
+                Box::new(crate::error::IronwoodMxBlockScaleDetail {
+                    element_dtype: mx_dtype_label(l_sh.element_type),
+                    scale_dtype: mx_dtype_label(l_sc_sh.element_type),
+                    block_size: 32,
+                    contraction_k: 0,
+                    scale_shape: Vec::new(),
+                    reason: "Ironwood MX DotGeneralF32 requires rank-2 [M, K] x [K, N] payloads"
+                        .to_owned(),
+                }),
+            ));
+        };
+        let m = usize::try_from(*m_i).unwrap_or(0);
+        let lhs_k_dim = usize::try_from(*k_lhs).unwrap_or(0);
+        let rhs_k_dim = usize::try_from(*k_rhs).unwrap_or(0);
+        let n = usize::try_from(*n_i).unwrap_or(0);
+        if lhs_k_dim != rhs_k_dim {
+            return Err(crate::error::LibTpuError::IronwoodMxBlockScaleError(
+                Box::new(crate::error::IronwoodMxBlockScaleDetail {
+                    element_dtype: mx_dtype_label(l_sh.element_type),
+                    scale_dtype: mx_dtype_label(l_sc_sh.element_type),
+                    block_size: 32,
+                    contraction_k: lhs_k_dim,
+                    scale_shape: Vec::new(),
+                    reason: format!(
+                        "mismatched contracting K dimensions {lhs_k_dim} vs {rhs_k_dim}"
+                    ),
+                }),
+            ));
+        }
+        let lhs_bsz =
+            resolve_ironwood_mx_scale_block_size(m, lhs_k_dim, l_sh.element_type, &l_sc_sh)?;
+        let rhs_bsz =
+            resolve_ironwood_mx_scale_block_size(n, lhs_k_dim, r_sh.element_type, &r_sc_sh)?;
+        if lhs_bsz != rhs_bsz {
+            return Err(crate::error::LibTpuError::IronwoodMxBlockScaleError(
+                Box::new(crate::error::IronwoodMxBlockScaleDetail {
+                    element_dtype: mx_dtype_label(r_sh.element_type),
+                    scale_dtype: mx_dtype_label(r_sc_sh.element_type),
+                    block_size: u16::try_from(lhs_bsz.as_usize()).unwrap_or(32),
+                    contraction_k: lhs_k_dim,
+                    scale_shape: r_sc_sh
+                        .dims
+                        .iter()
+                        .map(|&d| usize::try_from(d).unwrap_or(0))
+                        .collect(),
+                    reason: format!(
+                        "LHS block_size {} != RHS block_size {}",
+                        lhs_bsz.as_usize(),
+                        rhs_bsz.as_usize()
+                    ),
+                }),
+            ));
+        }
+        let lhs_et = l_sh.element_type;
+        let rhs_et = r_sh.element_type;
+        b.operand_slots = vec![l_s, l_sc_s, r_s, r_sc_s];
+        b.attrs.input_shapes = vec![l_sh, l_sc_sh, r_sh, r_sc_sh];
+        b.attrs.ironwood_mx_dot = Some(crate::compiler::opcode::IronwoodMxBlockScaledDotAttrs {
+            lhs_payload_dtype: lhs_et,
+            rhs_payload_dtype: rhs_et,
+            block_size: lhs_bsz,
+            rows_m: m,
+            inner_k: lhs_k_dim,
+            cols_n: n,
+        });
+        bypassed_slots.extend(chain);
+        fused_count = fused_count.saturating_add(1);
+    }
+
+    if !bypassed_slots.is_empty() {
+        prune_transitive_bypassed_bundles(bundles, output_slots, &bypassed_slots);
+    }
+    Ok(fused_count)
 }
 
 #[cfg(test)]
@@ -5142,7 +5445,7 @@ mod tests {
                 output_slot: 15,
                 sync_flag_id: 0,
                 attrs: InstructionAttrs {
-                    input_shapes: vec![f32_64x64.clone()],
+                    input_shapes: Vec::new(),
                     output_shape: Some(f32_64x64.clone()),
                     custom_call_target: String::from("SPMDShardToFullShape"),
                     ..InstructionAttrs::default()
@@ -5931,9 +6234,28 @@ mod tests {
                 vec![f8.clone()],
                 Some(f8.clone()),
             ),
+            TpuInstructionBundle {
+                pc_offset: 6,
+                opcode: TpuOpCode::Constant,
+                operand_slots: Vec::new(),
+                output_slot: 19,
+                sync_flag_id: 0,
+                attrs: InstructionAttrs {
+                    output_shape: Some(f8.clone()),
+                    constant_bytes: vec![0_u8; 8 * 8 * 2],
+                    ..InstructionAttrs::default()
+                },
+            },
+            mk_bundle(
+                TpuOpCode::AddF32,
+                vec![15, 19],
+                20,
+                vec![f8.clone(), f8.clone()],
+                Some(f8.clone()),
+            ),
             mk_bundle(
                 TpuOpCode::MulF32,
-                vec![13, 15],
+                vec![13, 20],
                 16,
                 vec![f8.clone(), f8.clone()],
                 Some(f8.clone()),
@@ -5946,9 +6268,22 @@ mod tests {
                 Some(f8.clone()),
             ),
             TpuInstructionBundle {
-                pc_offset: 8,
-                opcode: TpuOpCode::Slice,
+                pc_offset: 9,
+                opcode: TpuOpCode::AllReduceSumF32,
                 operand_slots: vec![17],
+                output_slot: 21,
+                sync_flag_id: 0,
+                attrs: InstructionAttrs {
+                    input_shapes: vec![f8.clone()],
+                    output_shape: Some(f8.clone()),
+                    custom_call_target: String::from("megatron.out_proj_hardware_async_dma_ring"),
+                    ..InstructionAttrs::default()
+                },
+            },
+            TpuInstructionBundle {
+                pc_offset: 10,
+                opcode: TpuOpCode::Slice,
+                operand_slots: vec![21],
                 output_slot: 18,
                 sync_flag_id: 0,
                 attrs: InstructionAttrs {
@@ -5959,6 +6294,64 @@ mod tests {
             },
         ];
         assert_eq!(pushdown_rank2_dot_prefix_slices(&mut gelu_cone, &[18]), 1);
+        assert_eq!(
+            gelu_cone
+                .iter()
+                .find(|b| b.output_slot == 19)
+                .map_or(0, |b| b.attrs.constant_bytes.len()),
+            4 * 8 * 2
+        );
+        let mut bad_const_cone = vec![
+            mk_bundle(
+                TpuOpCode::DotGeneralF32,
+                vec![0, 1],
+                10,
+                vec![f8.clone(), f8.clone()],
+                Some(f8.clone()),
+            ),
+            TpuInstructionBundle {
+                pc_offset: 1,
+                opcode: TpuOpCode::Constant,
+                operand_slots: Vec::new(),
+                output_slot: 11,
+                sync_flag_id: 0,
+                attrs: InstructionAttrs {
+                    output_shape: Some(f1.clone()),
+                    constant_bytes: vec![0_u8; 2],
+                    ..InstructionAttrs::default()
+                },
+            },
+            mk_bundle(
+                TpuOpCode::AddF32,
+                vec![10, 11],
+                12,
+                vec![f8.clone(), f8.clone()],
+                Some(f8.clone()),
+            ),
+            mk_bundle(
+                TpuOpCode::DotGeneralF32,
+                vec![12, 1],
+                13,
+                vec![f8.clone(), f8.clone()],
+                Some(f8.clone()),
+            ),
+            TpuInstructionBundle {
+                pc_offset: 4,
+                opcode: TpuOpCode::Slice,
+                operand_slots: vec![13],
+                output_slot: 14,
+                sync_flag_id: 0,
+                attrs: InstructionAttrs {
+                    slice_starts: vec![0, 0],
+                    slice_limits: vec![4, 4],
+                    ..InstructionAttrs::default()
+                },
+            },
+        ];
+        assert_eq!(
+            pushdown_rank2_dot_prefix_slices(&mut bad_const_cone, &[14]),
+            1
+        );
         let mut leak_cone = vec![
             mk_bundle(
                 TpuOpCode::DotGeneralF32,
@@ -6451,6 +6844,424 @@ mod tests {
         assert_eq!(
             bundles.get(2).map(|b| b.attrs.dot_fp8_quantize),
             Some(crate::compiler::opcode::DotFp8QuantizeOperands::None)
+        );
+    }
+
+    #[test]
+    fn test_fuse_ironwood_mx_block_scaled_dot_general_and_vm_eval() {
+        let mk_sh = |et: ElementType, dims: &[i64]| Shape {
+            element_type: et,
+            dims: dims.to_vec(),
+            dynamic_dims: vec![false; dims.len()],
+            layout: crate::types::MemoryLayout::default_tpu_tiled(dims.len()),
+        };
+
+        // 1. Producer dequantize pattern (`Convert + BroadcastInDim + MulF32 -> DotGeneralF32`)
+        let l_pay_sh = mk_sh(ElementType::F4E2M1Fn, &[2, 32]);
+        let l_sc_sh = mk_sh(ElementType::F8E8M0Fnu, &[2, 1]);
+        let l_f32_sh = mk_sh(ElementType::F32, &[2, 32]);
+        let r_pay_sh = mk_sh(ElementType::F8E4M3Fn, &[32, 4]);
+        let r_sc_sh = mk_sh(ElementType::F8E8M0Fnu, &[1, 4]);
+        let r_f32_sh = mk_sh(ElementType::F32, &[32, 4]);
+        let out_sh = mk_sh(ElementType::F32, &[2, 4]);
+
+        let mut deq_bundles = vec![
+            TpuInstructionBundle {
+                pc_offset: 0,
+                opcode: TpuOpCode::Convert,
+                operand_slots: vec![0],
+                output_slot: 4,
+                sync_flag_id: 0,
+                attrs: InstructionAttrs {
+                    input_shapes: vec![l_pay_sh],
+                    output_shape: Some(l_f32_sh.clone()),
+                    ..InstructionAttrs::default()
+                },
+            },
+            TpuInstructionBundle {
+                pc_offset: 1,
+                opcode: TpuOpCode::Identity,
+                operand_slots: vec![4],
+                output_slot: 5,
+                sync_flag_id: 0,
+                attrs: InstructionAttrs {
+                    input_shapes: vec![l_f32_sh.clone()],
+                    output_shape: Some(l_f32_sh.clone()),
+                    ..InstructionAttrs::default()
+                },
+            },
+            TpuInstructionBundle {
+                pc_offset: 2,
+                opcode: TpuOpCode::Convert,
+                operand_slots: vec![1],
+                output_slot: 6,
+                sync_flag_id: 0,
+                attrs: InstructionAttrs {
+                    input_shapes: vec![l_sc_sh],
+                    output_shape: Some(mk_sh(ElementType::F32, &[2, 1])),
+                    ..InstructionAttrs::default()
+                },
+            },
+            TpuInstructionBundle {
+                pc_offset: 3,
+                opcode: TpuOpCode::BroadcastInDim,
+                operand_slots: vec![6],
+                output_slot: 7,
+                sync_flag_id: 0,
+                attrs: InstructionAttrs {
+                    input_shapes: vec![mk_sh(ElementType::F32, &[2, 1])],
+                    output_shape: Some(l_f32_sh.clone()),
+                    ..InstructionAttrs::default()
+                },
+            },
+            TpuInstructionBundle {
+                pc_offset: 4,
+                opcode: TpuOpCode::MulF32,
+                operand_slots: vec![5, 7],
+                output_slot: 8,
+                sync_flag_id: 0,
+                attrs: InstructionAttrs {
+                    input_shapes: vec![l_f32_sh.clone(), l_f32_sh.clone()],
+                    output_shape: Some(l_f32_sh.clone()),
+                    ..InstructionAttrs::default()
+                },
+            },
+            TpuInstructionBundle {
+                pc_offset: 5,
+                opcode: TpuOpCode::Convert,
+                operand_slots: vec![2],
+                output_slot: 9,
+                sync_flag_id: 0,
+                attrs: InstructionAttrs {
+                    input_shapes: vec![r_pay_sh],
+                    output_shape: Some(r_f32_sh.clone()),
+                    ..InstructionAttrs::default()
+                },
+            },
+            TpuInstructionBundle {
+                pc_offset: 6,
+                opcode: TpuOpCode::Convert,
+                operand_slots: vec![3],
+                output_slot: 10,
+                sync_flag_id: 0,
+                attrs: InstructionAttrs {
+                    input_shapes: vec![r_sc_sh],
+                    output_shape: Some(mk_sh(ElementType::F32, &[1, 4])),
+                    ..InstructionAttrs::default()
+                },
+            },
+            TpuInstructionBundle {
+                pc_offset: 7,
+                opcode: TpuOpCode::BroadcastInDim,
+                operand_slots: vec![10],
+                output_slot: 11,
+                sync_flag_id: 0,
+                attrs: InstructionAttrs {
+                    input_shapes: vec![mk_sh(ElementType::F32, &[1, 4])],
+                    output_shape: Some(r_f32_sh.clone()),
+                    ..InstructionAttrs::default()
+                },
+            },
+            TpuInstructionBundle {
+                pc_offset: 8,
+                opcode: TpuOpCode::MulF32,
+                operand_slots: vec![11, 9],
+                output_slot: 12,
+                sync_flag_id: 0,
+                attrs: InstructionAttrs {
+                    input_shapes: vec![r_f32_sh.clone(), r_f32_sh.clone()],
+                    output_shape: Some(r_f32_sh.clone()),
+                    ..InstructionAttrs::default()
+                },
+            },
+            TpuInstructionBundle {
+                pc_offset: 9,
+                opcode: TpuOpCode::DotGeneralF32,
+                operand_slots: vec![8, 12],
+                output_slot: 13,
+                sync_flag_id: 0,
+                attrs: InstructionAttrs {
+                    input_shapes: vec![l_f32_sh, r_f32_sh],
+                    output_shape: Some(out_sh),
+                    ..InstructionAttrs::default()
+                },
+            },
+        ];
+        assert_eq!(
+            fuse_ironwood_mx_block_scaled_dot_general(&mut deq_bundles, &[13]),
+            Ok(1)
+        );
+        assert_eq!(deq_bundles.len(), 1);
+        let fused_b = deq_bundles
+            .first()
+            .cloned()
+            .unwrap_or_else(|| TpuInstructionBundle {
+                pc_offset: 0,
+                opcode: TpuOpCode::Identity,
+                operand_slots: Vec::new(),
+                output_slot: 0,
+                sync_flag_id: 0,
+                attrs: InstructionAttrs::default(),
+            });
+        assert_eq!(fused_b.operand_slots, vec![0, 1, 2, 3]);
+        let l_bytes = vec![0x22_u8; 32]; // 1.0 across [2, 32]
+        let l_scales = vec![128_u8, 129_u8]; // 2.0, 4.0
+        let r_bytes = vec![float8::F8E4M3::from_f32(1.5).to_bits(); 32 * 4];
+        let r_scales = vec![127_u8; 4]; // 1.0
+        let eval_bytes = SimulatedTpuHal::eval_bundle_with_attrs(
+            &fused_b,
+            ElementType::F32,
+            &[&l_bytes, &l_scales, &r_bytes, &r_scales],
+        );
+        let eval_f32: &[f32] = bytemuck::cast_slice(&eval_bytes);
+        assert_eq!(
+            eval_f32,
+            &[96.0_f32, 96.0, 96.0, 96.0, 192.0, 192.0, 192.0, 192.0]
+        );
+
+        // 2. Direct 4-operand `Block64IronwoodWide` + error cases (`K / block_size` mismatch, K mismatch, block mismatch, rank!=2)
+        let mut direct64 = vec![TpuInstructionBundle {
+            pc_offset: 0,
+            opcode: TpuOpCode::DotGeneralF32,
+            operand_slots: vec![0, 1, 2, 3],
+            output_slot: 4,
+            sync_flag_id: 0,
+            attrs: InstructionAttrs {
+                input_shapes: vec![
+                    mk_sh(ElementType::F8E5M2, &[2, 64]),
+                    mk_sh(ElementType::F8E8M0Fnu, &[2, 1]),
+                    mk_sh(ElementType::F4E2M1Fn, &[64, 2]),
+                    mk_sh(ElementType::F8E8M0Fnu, &[1, 2]),
+                ],
+                output_shape: Some(mk_sh(ElementType::F32, &[2, 2])),
+                ..InstructionAttrs::default()
+            },
+        }];
+        assert_eq!(
+            fuse_ironwood_mx_block_scaled_dot_general(&mut direct64, &[4]),
+            Ok(1)
+        );
+        // Second call skips already-fused bundle cleanly (`Ok(0)`).
+        assert_eq!(
+            fuse_ironwood_mx_block_scaled_dot_general(&mut direct64, &[4]),
+            Ok(0)
+        );
+
+        let mut bad_scale_len = vec![TpuInstructionBundle {
+            pc_offset: 0,
+            opcode: TpuOpCode::DotGeneralF32,
+            operand_slots: vec![0, 1, 2, 3],
+            output_slot: 4,
+            sync_flag_id: 0,
+            attrs: InstructionAttrs {
+                input_shapes: vec![
+                    mk_sh(ElementType::F4E2M1Fn, &[2, 64]),
+                    mk_sh(ElementType::F8E8M0Fnu, &[2, 3]), // wrong: neither 64/32=2 nor 64/64=1!
+                    mk_sh(ElementType::F4E2M1Fn, &[64, 2]),
+                    mk_sh(ElementType::F8E8M0Fnu, &[2, 2]),
+                ],
+                output_shape: Some(mk_sh(ElementType::F32, &[2, 2])),
+                ..InstructionAttrs::default()
+            },
+        }];
+        assert!(fuse_ironwood_mx_block_scaled_dot_general(&mut bad_scale_len, &[4]).is_err());
+
+        let mut bad_bsz_mismatch = vec![TpuInstructionBundle {
+            pc_offset: 0,
+            opcode: TpuOpCode::DotGeneralF32,
+            operand_slots: vec![0, 1, 2, 3],
+            output_slot: 4,
+            sync_flag_id: 0,
+            attrs: InstructionAttrs {
+                input_shapes: vec![
+                    mk_sh(ElementType::F4E2M1Fn, &[2, 64]),
+                    mk_sh(ElementType::F8E8M0Fnu, &[2, 2]), // block_size = 32
+                    mk_sh(ElementType::F4E2M1Fn, &[64, 2]),
+                    mk_sh(ElementType::F8E8M0Fnu, &[1, 2]), // block_size = 64
+                ],
+                output_shape: Some(mk_sh(ElementType::F32, &[2, 2])),
+                ..InstructionAttrs::default()
+            },
+        }];
+        assert!(fuse_ironwood_mx_block_scaled_dot_general(&mut bad_bsz_mismatch, &[4]).is_err());
+
+        let mut bad_k_mismatch = vec![TpuInstructionBundle {
+            pc_offset: 0,
+            opcode: TpuOpCode::DotGeneralF32,
+            operand_slots: vec![0, 1, 2, 3],
+            output_slot: 4,
+            sync_flag_id: 0,
+            attrs: InstructionAttrs {
+                input_shapes: vec![
+                    mk_sh(ElementType::F4E2M1Fn, &[2, 32]),
+                    mk_sh(ElementType::F8E8M0Fnu, &[2, 1]),
+                    mk_sh(ElementType::F4E2M1Fn, &[64, 2]),
+                    mk_sh(ElementType::F8E8M0Fnu, &[2, 2]),
+                ],
+                output_shape: Some(mk_sh(ElementType::F32, &[2, 2])),
+                ..InstructionAttrs::default()
+            },
+        }];
+        assert!(fuse_ironwood_mx_block_scaled_dot_general(&mut bad_k_mismatch, &[4]).is_err());
+
+        let mut bad_rank = vec![TpuInstructionBundle {
+            pc_offset: 0,
+            opcode: TpuOpCode::DotGeneralF32,
+            operand_slots: vec![0, 1, 2, 3],
+            output_slot: 4,
+            sync_flag_id: 0,
+            attrs: InstructionAttrs {
+                input_shapes: vec![
+                    mk_sh(ElementType::F32, &[2, 2, 32]),
+                    mk_sh(ElementType::F32, &[2, 2, 1]),
+                    mk_sh(ElementType::F8E4M3Fn, &[32, 2]),
+                    mk_sh(ElementType::F8E8M0Fnu, &[1, 2]),
+                ],
+                output_shape: Some(mk_sh(ElementType::F32, &[2, 2])),
+                ..InstructionAttrs::default()
+            },
+        }];
+        // Non-MX F32 lhs skips cleanly (`Ok(0)`).
+        assert_eq!(
+            fuse_ironwood_mx_block_scaled_dot_general(&mut bad_rank, &[4]),
+            Ok(0)
+        );
+        if let Some(first_b) = bad_rank.first_mut()
+            && let Some(sh0) = first_b.attrs.input_shapes.first_mut()
+        {
+            *sh0 = mk_sh(ElementType::F4E2M1Fn, &[2, 2, 32]);
+        }
+        assert!(fuse_ironwood_mx_block_scaled_dot_general(&mut bad_rank, &[4]).is_err());
+
+        // Cover `fuse_elementwise_dags_in_bundles` root incompatible operand shapes (`L1655:31 T`)
+        let mut incompat_dag = vec![
+            TpuInstructionBundle {
+                pc_offset: 0,
+                opcode: TpuOpCode::AddF32,
+                operand_slots: vec![0, 1],
+                output_slot: 2,
+                sync_flag_id: 0,
+                attrs: InstructionAttrs {
+                    output_shape: Some(mk_sh(ElementType::F32, &[4])),
+                    ..InstructionAttrs::default()
+                },
+            },
+            TpuInstructionBundle {
+                pc_offset: 1,
+                opcode: TpuOpCode::AddF32,
+                operand_slots: vec![2, 1],
+                output_slot: 3,
+                sync_flag_id: 0,
+                attrs: InstructionAttrs {
+                    output_shape: Some(mk_sh(ElementType::F32, &[4])),
+                    ..InstructionAttrs::default()
+                },
+            },
+        ];
+        assert_eq!(fuse_elementwise_dags_in_bundles(&mut incompat_dag, &[3]), 0);
+
+        // Cover all branches of `resolve_ironwood_mx_scale_block_size` & `mx_dtype_label`
+        assert!(
+            resolve_ironwood_mx_scale_block_size(
+                2,
+                64,
+                ElementType::F8E4M3Fn,
+                &mk_sh(ElementType::F8E5M2, &[2, 2]),
+            )
+            .is_err()
+        );
+        assert!(
+            resolve_ironwood_mx_scale_block_size(
+                0,
+                64,
+                ElementType::F8E5M2,
+                &mk_sh(ElementType::F8E8M0Fnu, &[0, 2]),
+            )
+            .is_err()
+        );
+        assert!(
+            resolve_ironwood_mx_scale_block_size(
+                2,
+                16,
+                ElementType::F4E2M1Fn,
+                &mk_sh(ElementType::F8E8M0Fnu, &[2, 1]),
+            )
+            .is_err()
+        );
+        assert!(
+            resolve_ironwood_mx_scale_block_size(
+                2,
+                48,
+                ElementType::F4E2M1Fn,
+                &mk_sh(ElementType::F8E8M0Fnu, &[2, 1]),
+            )
+            .is_err()
+        );
+        assert!(
+            resolve_ironwood_mx_scale_block_size(
+                2,
+                96,
+                ElementType::F4E2M1Fn,
+                &mk_sh(ElementType::F8E8M0Fnu, &[2, 1]),
+            )
+            .is_err()
+        );
+
+        // Cover `fuse_ironwood_mx_block_scaled_dot_general` guard branches (`Convert`, `MulF32`, `DotGeneralF32`)
+        let mut guard_bundles = vec![
+            TpuInstructionBundle {
+                pc_offset: 0,
+                opcode: TpuOpCode::Convert,
+                operand_slots: Vec::new(),
+                output_slot: 10,
+                sync_flag_id: 0,
+                attrs: InstructionAttrs::default(),
+            },
+            TpuInstructionBundle {
+                pc_offset: 1,
+                opcode: TpuOpCode::Convert,
+                operand_slots: vec![0],
+                output_slot: 11,
+                sync_flag_id: 0,
+                attrs: InstructionAttrs::default(),
+            },
+            TpuInstructionBundle {
+                pc_offset: 2,
+                opcode: TpuOpCode::MulF32,
+                operand_slots: vec![0],
+                output_slot: 12,
+                sync_flag_id: 0,
+                attrs: InstructionAttrs::default(),
+            },
+            TpuInstructionBundle {
+                pc_offset: 3,
+                opcode: TpuOpCode::DotGeneralF32,
+                operand_slots: vec![0, 1],
+                output_slot: 13,
+                sync_flag_id: 0,
+                attrs: InstructionAttrs {
+                    dot_rhs_batch_dims: vec![0],
+                    output_shape: Some(mk_sh(ElementType::F32, &[2, 2])),
+                    ..InstructionAttrs::default()
+                },
+            },
+            TpuInstructionBundle {
+                pc_offset: 4,
+                opcode: TpuOpCode::DotGeneralF32,
+                operand_slots: vec![0, 1],
+                output_slot: 14,
+                sync_flag_id: 0,
+                attrs: InstructionAttrs {
+                    dot_lhs_contracting_dims: vec![1],
+                    dot_rhs_contracting_dims: vec![1],
+                    output_shape: Some(mk_sh(ElementType::F32, &[2, 2])),
+                    ..InstructionAttrs::default()
+                },
+            },
+        ];
+        assert_eq!(
+            fuse_ironwood_mx_block_scaled_dot_general(&mut guard_bundles, &[14]),
+            Ok(0)
         );
     }
 }

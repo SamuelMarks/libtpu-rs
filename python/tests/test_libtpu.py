@@ -1333,3 +1333,39 @@ def test_buffer_from_file_p2p_ingest_and_error_branches(tmp_path: Path) -> None:
             0, libtpu.DataType.F32, [4], ckpt, len(header_pad), strict_p2p=False
         ) as loaded:
             assert loaded.to_float_list() == [3.5, -1.25, 7.0, 9.5]
+
+
+def test_load_safetensors_p2p_sharded_and_corrupt_branches(tmp_path: Path) -> None:
+    """Verifies `TpuClient.load_safetensors_p2p` across sharding policies and error branches.
+
+    Args:
+        tmp_path: Temporary pytest directory for `.safetensors` fixture files.
+    """
+    header_json = (
+        b'{"__metadata__":{"format":"pt"},"w":{"dtype":"F32","shape":[2,2],"data_offsets":[0,16]}}'
+    )
+    payload = struct.pack("<4f", 1.5, 2.5, 3.5, 4.5)
+    st_file = tmp_path / "model.safetensors"
+    st_file.write_bytes(struct.pack("<Q", len(header_json)) + header_json + payload)
+
+    corrupt_file = tmp_path / "corrupt.safetensors"
+    corrupt_file.write_bytes(struct.pack("<Q", 0))
+
+    with libtpu.TpuClient() as client:
+        with pytest.raises(libtpu.TpuError):
+            client.load_safetensors_p2p(st_file, "w", device_ids=())
+        with pytest.raises(libtpu.TpuError):
+            client.load_safetensors_p2p(corrupt_file, "w", device_ids=(0,))
+        with pytest.raises(libtpu.TpuError):
+            client.load_safetensors_p2p(st_file, "w", device_ids=(0,), strict_p2p=True)
+
+        rep_bufs = client.load_safetensors_p2p(
+            st_file,
+            "w",
+            device_ids=(0,),
+            placement=libtpu.CheckpointShardPlacement.REPLICATED_ALL_CHIPS,
+        )
+        assert len(rep_bufs) == 1
+        with rep_bufs[0] as b0:
+            assert b0.shape() == (2, 2)
+            assert b0.to_float_list() == [1.5, 2.5, 3.5, 4.5]

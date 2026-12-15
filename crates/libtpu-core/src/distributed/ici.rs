@@ -2803,6 +2803,288 @@ impl OpticalOcsPodTransportPort for SimulatedOpticalOcsPodPort {
     }
 }
 
+/// Multi-host optical OCS pod collective schedule family (`Phase 4` §7.2,
+/// `OcsPodCollectiveScheduleKind`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OcsPodCollectiveScheduleKind {
+    /// Bidirectional CW (`VC0 -> VC2`) + CCW (`VC1 -> VC3`) 2D/3D twisted-torus ring splitting
+    /// payload bytes `50% / 50%` across opposing rings.
+    BidirectionalTwistedTorusRing,
+    /// `Rabenseifner` recursive-halving `ReduceScatter` + recursive-doubling `AllGather` (and
+    /// Bruck power-of-two `AllToAll`) over `log2(N)` distance steps.
+    RabenseifnerHalvingDoubling,
+}
+
+/// Single routed phase exchange in an [`OcsPodCollectiveSchedulePlan`] (`OcsPodScheduledPhaseStep`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct OcsPodScheduledPhaseStep {
+    /// Zero-based phase step index.
+    pub step_index: u32,
+    /// Source [`MultiSlicePodCoordinate`].
+    pub src: MultiSlicePodCoordinate,
+    /// Destination [`MultiSlicePodCoordinate`].
+    pub dst: MultiSlicePodCoordinate,
+    /// Deadlock-free [`VirtualChannelId`] (`0..=3`) assigned after dateline/OCS-bypass promotion.
+    pub virtual_channel: VirtualChannelId,
+    /// Bytes transferred along this step.
+    pub step_bytes: usize,
+}
+
+/// Planned multi-host optical OCS pod collective schedule across `16`, `64`, `256`, or `1024+`
+/// chips (`OcsPodCollectiveSchedulePlan`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OcsPodCollectiveSchedulePlan {
+    /// Selected schedule family (`BidirectionalTwistedTorusRing` or `RabenseifnerHalvingDoubling`).
+    pub schedule_kind: OcsPodCollectiveScheduleKind,
+    /// Collective operation kind (`AllReduce`, `ReduceScatter`, `AllGather`, `AllToAll`).
+    pub collective_kind: IciHardwareCollectiveKind,
+    /// Total participant chip count (`16`, `64`, `256`, `1024+`).
+    pub num_chips: usize,
+    /// Number of logical synchronous communication steps (`N - 1`, `2 * (N - 1)`, or `2 * log2(N)`).
+    pub num_phase_steps: u32,
+    /// Sampled rank-`0` phase steps with `VC0..=VC3` assignments.
+    pub rank0_phase_steps: Vec<OcsPodScheduledPhaseStep>,
+    /// Count of OCS wrap-link bypass reconfigurationsonto `VC3`.
+    pub ocs_bypass_reconfigurations: usize,
+}
+
+impl DeadlockFreeIciRouter {
+    /// Plans and validates a bidirectional 3D twisted-torus ring or `Rabenseifner`
+    /// recursive-halving/doubling collective schedule over [`OpticalOcsPodTransportPort`]
+    /// (`VirtualChannelId` `0..=3` dateline deadlock avoidance) across `16`, `64`, `256`, and
+    /// `1024+` chip topologies (`Phase 4` §7.2).
+    ///
+    /// # Arguments
+    ///
+    /// * `slice_id` - Target [`SliceId`].
+    /// * `pod_hosts` - Validated [`PodHostCount`].
+    /// * `ocs_switch` - Controlling [`OcsCircuitSwitchId`].
+    /// * `ocs_port` - Hardware or simulated [`OpticalOcsPodTransportPort`].
+    /// * `schedule_kind` - [`OcsPodCollectiveScheduleKind`] (`BidirectionalTwistedTorusRing` or `RabenseifnerHalvingDoubling`).
+    /// * `collective_kind` - [`IciHardwareCollectiveKind`] (`AllReduce`, `ReduceScatter`, `AllGather`, `AllToAll`).
+    /// * `pod_coords` - Ordered global [`MultiSlicePodCoordinate`] slice (`>= 2` chips).
+    /// * `payload_bytes` - Per-rank tensor byte size (`>= 1`).
+    /// * `allow_dcn_failover` - When `true`, returns [`LibTpuError::IciRoutingError`] on severed fabric for DCN failover.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LibTpuError::InvalidArgument`] if `pod_coords.len() < 2`, `payload_bytes == 0`,
+    /// or `RabenseifnerHalvingDoubling` is requested on a non-power-of-two chip count, or
+    /// [`LibTpuError::OpticalOcsTopologyReconfigError`] / [`LibTpuError::IciRoutingError`] on severed links.
+    #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+    pub fn plan_ocs_pod_collective_schedule(
+        &mut self,
+        slice_id: SliceId,
+        pod_hosts: PodHostCount,
+        ocs_switch: OcsCircuitSwitchId,
+        ocs_port: &mut dyn OpticalOcsPodTransportPort,
+        schedule_kind: OcsPodCollectiveScheduleKind,
+        collective_kind: IciHardwareCollectiveKind,
+        pod_coords: &[MultiSlicePodCoordinate],
+        payload_bytes: usize,
+        allow_dcn_failover: bool,
+    ) -> LibTpuResult<OcsPodCollectiveSchedulePlan> {
+        let n = pod_coords.len();
+        let &[c0, _, ..] = pod_coords else {
+            return Err(LibTpuError::InvalidArgument {
+                parameter: "pod_coords",
+                reason: format!(
+                    "OCS pod collective schedule requires >= 2 chips and >0 bytes (chips={n}, bytes={payload_bytes})"
+                ),
+            });
+        };
+        if payload_bytes == 0 {
+            return Err(LibTpuError::InvalidArgument {
+                parameter: "pod_coords",
+                reason: format!(
+                    "OCS pod collective schedule requires >= 2 chips and >0 bytes (chips={n}, bytes={payload_bytes})"
+                ),
+            });
+        }
+        if schedule_kind == OcsPodCollectiveScheduleKind::RabenseifnerHalvingDoubling
+            && !n.is_power_of_two()
+        {
+            return Err(LibTpuError::InvalidArgument {
+                parameter: "schedule_kind",
+                reason: format!(
+                    "RabenseifnerHalvingDoubling requires power-of-two chip count, got {n}"
+                ),
+            });
+        }
+
+        let mut rank0_phase_steps = Vec::new();
+        let mut bypass_count = 0_usize;
+
+        match schedule_kind {
+            OcsPodCollectiveScheduleKind::BidirectionalTwistedTorusRing => {
+                let fwd_dst = pod_coords.get(1).copied().unwrap_or(c0);
+                let rev_dst = pod_coords.get(n - 1).copied().unwrap_or(c0);
+                let fwd_hops = self.compute_four_vc_ocs_pod_route(
+                    slice_id,
+                    pod_hosts,
+                    ocs_switch,
+                    ocs_port,
+                    c0,
+                    fwd_dst,
+                    allow_dcn_failover,
+                )?;
+                let rev_hops = self.compute_four_vc_ocs_pod_route(
+                    slice_id,
+                    pod_hosts,
+                    ocs_switch,
+                    ocs_port,
+                    c0,
+                    rev_dst,
+                    allow_dcn_failover,
+                )?;
+                let fwd_has_bypass = fwd_hops.iter().any(|(_, vc)| vc.as_u8() == 3);
+                let rev_has_bypass = rev_hops.iter().any(|(_, vc)| vc.as_u8() == 3);
+                if fwd_has_bypass || rev_has_bypass {
+                    bypass_count = self.faulted_links.len().max(1);
+                }
+                let fwd_vc = fwd_hops.last().map_or(VirtualChannelId(0), |&(_, vc)| vc);
+                // Promote opposing reverse ring onto odd dateline channel (`VC1`, or `VC3` on wrap/bypass)
+                let rev_raw = rev_hops
+                    .last()
+                    .map_or(1_u8, |&(_, vc)| if vc.as_u8() >= 2 { 3 } else { 1 });
+                let rev_vc = VirtualChannelId(rev_raw);
+                let half_chunk = (payload_bytes / (2 * n)).max(1);
+                let _ =
+                    ocs_port.transmit_vc_credit_rdma_stripe(c0, fwd_dst, fwd_vc, &[0xA5_u8; 32])?;
+                let _ =
+                    ocs_port.transmit_vc_credit_rdma_stripe(c0, rev_dst, rev_vc, &[0x5A_u8; 32])?;
+                rank0_phase_steps.push(OcsPodScheduledPhaseStep {
+                    step_index: 0,
+                    src: c0,
+                    dst: fwd_dst,
+                    virtual_channel: fwd_vc,
+                    step_bytes: half_chunk,
+                });
+                rank0_phase_steps.push(OcsPodScheduledPhaseStep {
+                    step_index: 1,
+                    src: c0,
+                    dst: rev_dst,
+                    virtual_channel: rev_vc,
+                    step_bytes: half_chunk,
+                });
+                let n_minus_1 = u32::try_from(n - 1).unwrap_or(1);
+                let num_phase_steps = match collective_kind {
+                    IciHardwareCollectiveKind::AllReduce => n_minus_1.saturating_mul(2),
+                    _ => n_minus_1,
+                };
+                Ok(OcsPodCollectiveSchedulePlan {
+                    schedule_kind,
+                    collective_kind,
+                    num_chips: n,
+                    num_phase_steps,
+                    rank0_phase_steps,
+                    ocs_bypass_reconfigurations: bypass_count,
+                })
+            }
+            OcsPodCollectiveScheduleKind::RabenseifnerHalvingDoubling => {
+                let log2_n = n.trailing_zeros();
+                let mut step_idx = 0_u32;
+                if matches!(
+                    collective_kind,
+                    IciHardwareCollectiveKind::AllReduce | IciHardwareCollectiveKind::ReduceScatter
+                ) {
+                    let mut dist = n / 2;
+                    let mut cur_bytes = (payload_bytes / 2).max(1);
+                    while dist >= 1 {
+                        let peer = pod_coords.get(dist).copied().unwrap_or(c0);
+                        let hops = self.compute_four_vc_ocs_pod_route(
+                            slice_id,
+                            pod_hosts,
+                            ocs_switch,
+                            ocs_port,
+                            c0,
+                            peer,
+                            allow_dcn_failover,
+                        )?;
+                        if hops.iter().any(|(_, vc)| vc.as_u8() == 3) {
+                            bypass_count = self.faulted_links.len().max(1);
+                        }
+                        let vc = hops.last().map_or(VirtualChannelId(0), |&(_, v)| v);
+                        let _ = ocs_port.transmit_vc_credit_rdma_stripe(
+                            c0,
+                            peer,
+                            vc,
+                            &[0xC3_u8; 32],
+                        )?;
+                        rank0_phase_steps.push(OcsPodScheduledPhaseStep {
+                            step_index: step_idx,
+                            src: c0,
+                            dst: peer,
+                            virtual_channel: vc,
+                            step_bytes: cur_bytes,
+                        });
+                        step_idx = step_idx.saturating_add(1);
+                        cur_bytes = (cur_bytes / 2).max(1);
+                        dist /= 2;
+                    }
+                }
+                if matches!(
+                    collective_kind,
+                    IciHardwareCollectiveKind::AllReduce
+                        | IciHardwareCollectiveKind::AllGather
+                        | IciHardwareCollectiveKind::AllToAll
+                ) {
+                    let mut dist = 1_usize;
+                    let mut cur_bytes = (payload_bytes / n).max(1);
+                    while dist < n {
+                        let peer = pod_coords.get(dist).copied().unwrap_or(c0);
+                        let hops = self.compute_four_vc_ocs_pod_route(
+                            slice_id,
+                            pod_hosts,
+                            ocs_switch,
+                            ocs_port,
+                            c0,
+                            peer,
+                            allow_dcn_failover,
+                        )?;
+                        if hops.iter().any(|(_, vc)| vc.as_u8() == 3) {
+                            bypass_count = self.faulted_links.len().max(1);
+                        }
+                        let raw_vc = hops
+                            .last()
+                            .map_or(1_u8, |&(_, v)| if v.as_u8() >= 2 { v.as_u8() } else { 1 });
+                        let vc = VirtualChannelId(raw_vc);
+                        let _ = ocs_port.transmit_vc_credit_rdma_stripe(
+                            c0,
+                            peer,
+                            vc,
+                            &[0x3C_u8; 32],
+                        )?;
+                        rank0_phase_steps.push(OcsPodScheduledPhaseStep {
+                            step_index: step_idx,
+                            src: c0,
+                            dst: peer,
+                            virtual_channel: vc,
+                            step_bytes: cur_bytes,
+                        });
+                        step_idx = step_idx.saturating_add(1);
+                        cur_bytes = cur_bytes.saturating_mul(2).min(payload_bytes);
+                        dist = dist.saturating_mul(2);
+                    }
+                }
+                let num_phase_steps = if collective_kind == IciHardwareCollectiveKind::AllReduce {
+                    log2_n.saturating_mul(2)
+                } else {
+                    log2_n.max(1)
+                };
+                Ok(OcsPodCollectiveSchedulePlan {
+                    schedule_kind,
+                    collective_kind,
+                    num_chips: n,
+                    num_phase_steps,
+                    rank0_phase_steps,
+                    ocs_bypass_reconfigurations: bypass_count,
+                })
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 #[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
@@ -3327,6 +3609,352 @@ mod tests {
             ),
             Err(LibTpuError::IciRoutingError { .. })
         ));
+
+        // Bidirectional 3D twisted-torus ring + Rabenseifner recursive-halving/doubling across
+        // 16, 64, 256, and 1024-chip multi-host optical OCS pod topologies (`AllReduce`,
+        // `ReduceScatter`, `AllGather`, `AllToAll`) + validation & bypass branches
+        for (tpu_gen, host_cnt) in [
+            (TpuGeneration::V4, 4_u32),    // 16 chips (`v4-16`)
+            (TpuGeneration::V4, 16_u32),   // 64 chips (`v4-64`)
+            (TpuGeneration::V6e, 64_u32),  // 256 chips (`v6e-256`)
+            (TpuGeneration::V5p, 256_u32), // 1024 chips (`v5p-1024`)
+        ] {
+            let ph = PodHostCount::new(host_cnt)?;
+            let (bounds, coords) =
+                crate::distributed::MultiHostTopologyHandshake::discover_multi_slice_pod_coordinates(
+                    SliceId(0),
+                    tpu_gen,
+                    ph,
+                    4,
+                )?;
+            assert_eq!(coords.len(), (host_cnt as usize) * 4);
+            let mut r_pod = DeadlockFreeIciRouter::new(tpu_gen, bounds);
+            let mut p_pod = SimulatedOpticalOcsPodPort::new(tpu_gen);
+            for sched_kind in [
+                OcsPodCollectiveScheduleKind::BidirectionalTwistedTorusRing,
+                OcsPodCollectiveScheduleKind::RabenseifnerHalvingDoubling,
+            ] {
+                for coll_kind in [
+                    IciHardwareCollectiveKind::AllReduce,
+                    IciHardwareCollectiveKind::ReduceScatter,
+                    IciHardwareCollectiveKind::AllGather,
+                    IciHardwareCollectiveKind::AllToAll,
+                ] {
+                    let plan = r_pod.plan_ocs_pod_collective_schedule(
+                        SliceId(0),
+                        ph,
+                        OcsCircuitSwitchId(1),
+                        &mut p_pod,
+                        sched_kind,
+                        coll_kind,
+                        &coords,
+                        16_777_216,
+                        false,
+                    )?;
+                    assert_eq!(plan.num_chips, coords.len());
+                    assert!(plan.num_phase_steps >= 1);
+                    assert!(!plan.rank0_phase_steps.is_empty(), "expected phase steps");
+                }
+            }
+        }
+        // Bypass on single degraded link + validation rejections (<2 chips, 0 bytes, non-pow2 Rabenseifner)
+        let mut r16 = DeadlockFreeIciRouter::new(TpuGeneration::V4, b64);
+        let mut p16 = SimulatedOpticalOcsPodPort::new(TpuGeneration::V4);
+        p16.inject_pcs_override(
+            ChipCoordinates::new(0, 0, 0),
+            IciPortId(0),
+            crate::hal::OpticalPcsLockFlags::LINK_FAULT,
+        );
+        for sk in [
+            OcsPodCollectiveScheduleKind::BidirectionalTwistedTorusRing,
+            OcsPodCollectiveScheduleKind::RabenseifnerHalvingDoubling,
+        ] {
+            let bp_plan = r16.plan_ocs_pod_collective_schedule(
+                SliceId(0),
+                PodHostCount::new(16)?,
+                OcsCircuitSwitchId(3),
+                &mut p16,
+                sk,
+                IciHardwareCollectiveKind::AllReduce,
+                &pod_64_list,
+                1_048_576,
+                false,
+            )?;
+            assert!(bp_plan.ocs_bypass_reconfigurations >= 1);
+        }
+        assert!(
+            r16.plan_ocs_pod_collective_schedule(
+                SliceId(0),
+                PodHostCount::new(1)?,
+                OcsCircuitSwitchId(3),
+                &mut p16,
+                OcsPodCollectiveScheduleKind::BidirectionalTwistedTorusRing,
+                IciHardwareCollectiveKind::AllReduce,
+                pod_64_list.get(..1).unwrap_or(&[]),
+                1024,
+                false,
+            )
+            .is_err()
+        );
+        assert!(
+            r16.plan_ocs_pod_collective_schedule(
+                SliceId(0),
+                PodHostCount::new(16)?,
+                OcsCircuitSwitchId(3),
+                &mut p16,
+                OcsPodCollectiveScheduleKind::BidirectionalTwistedTorusRing,
+                IciHardwareCollectiveKind::AllReduce,
+                &pod_64_list,
+                0,
+                false,
+            )
+            .is_err()
+        );
+        assert!(
+            r16.plan_ocs_pod_collective_schedule(
+                SliceId(0),
+                PodHostCount::new(3)?,
+                OcsCircuitSwitchId(3),
+                &mut p16,
+                OcsPodCollectiveScheduleKind::RabenseifnerHalvingDoubling,
+                IciHardwareCollectiveKind::AllReduce,
+                pod_64_list.get(..12).unwrap_or(&[]),
+                1024,
+                false,
+            )
+            .is_err()
+        );
+
+        // Cover `fwd_has_bypass == false && rev_has_bypass == true` (L2940) via 0-hop forward & faulted reverse.
+        if let (Some(&first_coord), Some(&second_coord)) = (pod_64_list.first(), pod_64_list.get(1))
+        {
+            let rev_bypass_plan = r16.plan_ocs_pod_collective_schedule(
+                SliceId(0),
+                PodHostCount::new(16)?,
+                OcsCircuitSwitchId(3),
+                &mut p16,
+                OcsPodCollectiveScheduleKind::BidirectionalTwistedTorusRing,
+                IciHardwareCollectiveKind::AllReduce,
+                &[first_coord, first_coord, second_coord],
+                1024,
+                false,
+            )?;
+            assert!(rev_bypass_plan.ocs_bypass_reconfigurations >= 1);
+
+            // Cover `rev_hops` routing error after `fwd_hops` succeeds (L2937).
+            let oob_coord = MultiSlicePodCoordinate::new(
+                SliceId(0),
+                crate::types::HostId(0),
+                ChipCoordinates::new(99, 99, 99),
+            );
+            assert!(
+                r16.plan_ocs_pod_collective_schedule(
+                    SliceId(0),
+                    PodHostCount::new(16)?,
+                    OcsCircuitSwitchId(3),
+                    &mut p16,
+                    OcsPodCollectiveScheduleKind::BidirectionalTwistedTorusRing,
+                    IciHardwareCollectiveKind::AllReduce,
+                    &[first_coord, second_coord, oob_coord],
+                    1024,
+                    false,
+                )
+                .is_err()
+            );
+        }
+
+        // Cover `emit_optical_rdma_collective_program` error propagation inside `build_hardware_ring_schedule` (L2156).
+        let small_router =
+            DeadlockFreeIciRouter::new(TpuGeneration::V4, ChipCoordinates::new(2, 2, 1));
+        assert!(
+            IciCollectiveEngine::build_hardware_ring_schedule(
+                &small_router,
+                IciHardwareCollectiveKind::AllReduce,
+                CollectiveReductionOp::Sum,
+                IciRingEpochId(77),
+                0,
+                &[ChipCoordinates::new(0, 0, 0), ChipCoordinates::new(9, 9, 9)],
+                &[0x1000, 0x2000],
+                4096,
+                SyncFlagId(1),
+                0,
+                false,
+            )
+            .is_err()
+        );
+        Ok(())
+    }
+
+    /// Fault-injecting [`OpticalOcsPodTransportPort`] exercising `reconfigure_ocs_wrap_bypass` and
+    /// `transmit_vc_credit_rdma_stripe` error propagation paths across all collective schedules.
+    #[derive(Debug)]
+    struct FaultInjectingOcsPodPort {
+        /// Whether `reconfigure_ocs_wrap_bypass` should return an error.
+        fail_reconfigure: bool,
+        /// 1-based call index on which `transmit_vc_credit_rdma_stripe` returns an error.
+        fail_tx_on_call: Option<usize>,
+        /// Number of `transmit_vc_credit_rdma_stripe` calls observed so far.
+        tx_calls: usize,
+    }
+
+    impl OpticalOcsPodTransportPort for FaultInjectingOcsPodPort {
+        fn query_ocs_wrap_link_pcs_status(
+            &self,
+            _ocs_switch: OcsCircuitSwitchId,
+            _wrap_src: MultiSlicePodCoordinate,
+            port_id: IciPortId,
+        ) -> LibTpuResult<crate::hal::OpticalPcsLockFlags> {
+            if self.fail_reconfigure && port_id.0 == 0 {
+                Ok(crate::hal::OpticalPcsLockFlags::LINK_FAULT)
+            } else {
+                Ok(crate::hal::OpticalPcsLockFlags::required_ready_mask())
+            }
+        }
+
+        fn reconfigure_ocs_wrap_bypass(
+            &mut self,
+            _ocs_switch: OcsCircuitSwitchId,
+            _degraded_src: ChipCoordinates,
+            _degraded_dst: ChipCoordinates,
+            _virtual_channel: VirtualChannelId,
+        ) -> LibTpuResult<usize> {
+            Err(LibTpuError::InvalidArgument {
+                parameter: "ocs_switch",
+                reason: String::from("injected OCS wrap bypass reconfiguration error"),
+            })
+        }
+
+        fn transmit_vc_credit_rdma_stripe(
+            &mut self,
+            _src: MultiSlicePodCoordinate,
+            _dst: MultiSlicePodCoordinate,
+            _vc: VirtualChannelId,
+            payload: &[u8],
+        ) -> LibTpuResult<usize> {
+            self.tx_calls = self.tx_calls.saturating_add(1);
+            if self.fail_tx_on_call == Some(self.tx_calls) {
+                return Err(LibTpuError::InvalidArgument {
+                    parameter: "vc",
+                    reason: String::from("injected VC RDMA stripe transmit failure"),
+                });
+            }
+            Ok(payload.len())
+        }
+    }
+
+    /// Verifies `reconfigure_ocs_wrap_bypass` and `transmit_vc_credit_rdma_stripe` error propagation
+    /// in [`DeadlockFreeIciRouter::compute_four_vc_ocs_pod_route`] and [`DeadlockFreeIciRouter::plan_ocs_pod_collective_schedule`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LibTpuError`] if baseline pod coordinate discovery fails.
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn test_ocs_pod_port_reconfigure_and_rdma_stripe_error_propagation() -> LibTpuResult<()> {
+        let ph = PodHostCount::new(4)?;
+        let (bounds, coords) =
+            crate::distributed::MultiHostTopologyHandshake::discover_multi_slice_pod_coordinates(
+                SliceId(0),
+                TpuGeneration::V4,
+                ph,
+                4,
+            )?;
+        let (Some(&src_coord), Some(&dst_coord)) = (coords.first(), coords.get(1)) else {
+            return Err(LibTpuError::InvalidArgument {
+                parameter: "coords",
+                reason: String::from("expected >= 2 coordinates"),
+            });
+        };
+
+        // Cover `reconfigure_ocs_wrap_bypass(...)?` error propagation (L490).
+        let mut r_reconf = DeadlockFreeIciRouter::new(TpuGeneration::V4, bounds);
+        let mut p_reconf = FaultInjectingOcsPodPort {
+            fail_reconfigure: true,
+            fail_tx_on_call: None,
+            tx_calls: 0,
+        };
+        assert!(
+            r_reconf
+                .compute_four_vc_ocs_pod_route(
+                    SliceId(0),
+                    ph,
+                    OcsCircuitSwitchId(1),
+                    &mut p_reconf,
+                    src_coord,
+                    dst_coord,
+                    false,
+                )
+                .is_err()
+        );
+
+        let mut r_sched = DeadlockFreeIciRouter::new(TpuGeneration::V4, bounds);
+        assert!(
+            r_sched
+                .plan_ocs_pod_collective_schedule(
+                    SliceId(0),
+                    ph,
+                    OcsCircuitSwitchId(1),
+                    &mut p_reconf,
+                    OcsPodCollectiveScheduleKind::BidirectionalTwistedTorusRing,
+                    IciHardwareCollectiveKind::AllReduce,
+                    &[],
+                    4096,
+                    false,
+                )
+                .is_err()
+        );
+
+        // Cover 1st and 2nd `transmit_vc_credit_rdma_stripe(...)?` in `BidirectionalTwistedTorusRing` (L2957, L2963).
+        for fail_idx in [1_usize, 2_usize] {
+            let mut p_tx = FaultInjectingOcsPodPort {
+                fail_reconfigure: false,
+                fail_tx_on_call: Some(fail_idx),
+                tx_calls: 0,
+            };
+            assert!(
+                r_sched
+                    .plan_ocs_pod_collective_schedule(
+                        SliceId(0),
+                        ph,
+                        OcsCircuitSwitchId(1),
+                        &mut p_tx,
+                        OcsPodCollectiveScheduleKind::BidirectionalTwistedTorusRing,
+                        IciHardwareCollectiveKind::AllReduce,
+                        &coords,
+                        4096,
+                        false,
+                    )
+                    .is_err()
+            );
+        }
+
+        // Cover `transmit_vc_credit_rdma_stripe(...)?` in Rabenseifner Phase 1 (`ReduceScatter`, L3021)
+        // and Phase 2 (`AllGather`, L3065).
+        for coll in [
+            IciHardwareCollectiveKind::ReduceScatter,
+            IciHardwareCollectiveKind::AllGather,
+        ] {
+            let mut p_tx = FaultInjectingOcsPodPort {
+                fail_reconfigure: false,
+                fail_tx_on_call: Some(1),
+                tx_calls: 0,
+            };
+            assert!(
+                r_sched
+                    .plan_ocs_pod_collective_schedule(
+                        SliceId(0),
+                        ph,
+                        OcsCircuitSwitchId(1),
+                        &mut p_tx,
+                        OcsPodCollectiveScheduleKind::RabenseifnerHalvingDoubling,
+                        coll,
+                        &coords,
+                        4096,
+                        false,
+                    )
+                    .is_err()
+            );
+        }
         Ok(())
     }
 }

@@ -723,6 +723,144 @@ pub extern "C" fn PyInit_sdk() -> *const LibtpuSdk_Api {
     crate::pjrt_helpers::ffi_catch_unwind(std::ptr::null(), || ptr::addr_of!(GLOBAL_SDK_API))
 }
 
+/// Fixed-layout 64-byte C11/C++20 argument structure for [`libtpu_rs_load_safetensors_sharded_p2p`].
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct LibTpuSafetensorsP2pLoadArgs {
+    /// Size of this structure in bytes (`64`).
+    pub struct_size: usize,
+    /// Target [`PJRT_Client`] handle.
+    pub client: *mut PJRT_Client,
+    /// Null-terminated UTF-8 filesystem path to the `.safetensors` shard.
+    pub file_path: *const c_char,
+    /// Null-terminated UTF-8 tensor identifier inside the `.safetensors` header.
+    pub tensor_name: *const c_char,
+    /// Pointer to `num_devices` logical TPU device ordinals (`u32`).
+    pub device_ids: *const u32,
+    /// Number of target TPU devices (`>= 1`).
+    pub num_devices: usize,
+    /// Shard placement discriminant (`0 = ReplicatedAllChips`, `1 = RowShardedAxis0`, `2 = ColumnShardedAxis1`).
+    pub placement: u8,
+    /// When `true`, rejects non-P2P topologies instead of falling back to NUMA hugepage staging.
+    pub strict_p2p: bool,
+    /// Explicit 6-byte ABI alignment padding (`0`).
+    pub reserved_pad: [u8; 6],
+    /// Caller-allocated output array of `num_devices` `*mut PJRT_Buffer` slots.
+    pub buffers_out: *mut *mut PJRT_Buffer,
+}
+
+const _: () = assert!(std::mem::size_of::<LibTpuSafetensorsP2pLoadArgs>() == 64);
+
+/// Streams a named tensor from a `.safetensors` checkpoint directly into single-device or sharded
+/// multi-chip [`PJRT_Buffer`] handles via BAR2 P2P (`libtpu_rs_load_safetensors_sharded_p2p`).
+///
+/// # Arguments
+///
+/// * `args` - Mutable pointer to a 64-byte [`LibTpuSafetensorsP2pLoadArgs`] descriptor.
+///
+/// # Safety
+///
+/// `args` and all pointer fields inside `*args` must be null or valid for their declared counts.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn libtpu_rs_load_safetensors_sharded_p2p(
+    args: *mut LibTpuSafetensorsP2pLoadArgs,
+) -> LibTpuCStatus {
+    crate::pjrt_helpers::ffi_catch_unwind(
+        LibTpuCStatus {
+            code: 13,
+            message: ptr::null_mut(),
+        },
+        || {
+            if args.is_null() {
+                return crate::rust_ergonomic_api::c_status_err(&LibTpuError::NullPointer {
+                    parameter: "args",
+                });
+            }
+            // SAFETY: `args` was verified non-null above.
+            let desc = unsafe { *args };
+            if desc.struct_size < std::mem::size_of::<LibTpuSafetensorsP2pLoadArgs>() {
+                return crate::rust_ergonomic_api::c_status_err(&LibTpuError::InvalidArgument {
+                    parameter: "struct_size",
+                    reason: format!(
+                        "LibTpuSafetensorsP2pLoadArgs struct_size ({}) < 64",
+                        desc.struct_size
+                    ),
+                });
+            }
+            if any_null(&[
+                desc.client as usize,
+                desc.file_path as usize,
+                desc.tensor_name as usize,
+                desc.device_ids as usize,
+                desc.buffers_out as usize,
+            ]) || desc.num_devices == 0
+            {
+                return crate::rust_ergonomic_api::c_status_err(&LibTpuError::NullPointer {
+                    parameter: "safetensors_p2p_load_args_fields",
+                });
+            }
+            if desc.placement > 2 {
+                return crate::rust_ergonomic_api::c_status_err(&LibTpuError::InvalidArgument {
+                    parameter: "placement",
+                    reason: format!("Invalid CheckpointShardPlacementSpec {}", desc.placement),
+                });
+            }
+            // SAFETY: `file_path` was checked non-null and points to a NUL-terminated C string.
+            let Ok(path_str) = unsafe { CStr::from_ptr(desc.file_path) }.to_str() else {
+                return crate::rust_ergonomic_api::c_status_err(&LibTpuError::InvalidArgument {
+                    parameter: "file_path",
+                    reason: String::from("Safetensors file_path is not valid UTF-8"),
+                });
+            };
+            // SAFETY: `tensor_name` was checked non-null and points to a NUL-terminated C string.
+            let Ok(tensor_str) = unsafe { CStr::from_ptr(desc.tensor_name) }.to_str() else {
+                return crate::rust_ergonomic_api::c_status_err(&LibTpuError::InvalidArgument {
+                    parameter: "tensor_name",
+                    reason: String::from("Safetensors tensor_name is not valid UTF-8"),
+                });
+            };
+            // SAFETY: `device_ids` is non-null with `num_devices` elements.
+            let raw_devs = unsafe { std::slice::from_raw_parts(desc.device_ids, desc.num_devices) };
+            let target_devs: Vec<DeviceId> = raw_devs.iter().copied().map(DeviceId).collect();
+            let placement =
+                libtpu_core::types::CheckpointShardPlacementSpec::from_raw(desc.placement);
+            // SAFETY: `client` was checked non-null.
+            let client_ref = unsafe { &*desc.client };
+            match client_ref.inner.load_safetensors_sharded_p2p(
+                std::path::Path::new(path_str),
+                tensor_str,
+                &target_devs,
+                placement,
+                desc.strict_p2p,
+            ) {
+                Ok(core_bufs) => {
+                    let mem_ptr = client_ref
+                        .memory_ptrs
+                        .first()
+                        .copied()
+                        .unwrap_or(ptr::null_mut());
+                    for (idx, core_buf) in core_bufs.into_iter().enumerate() {
+                        let dev_ord = core_buf.device_id.0 as usize;
+                        let dev_ptr = client_ref
+                            .device_ptrs
+                            .get(dev_ord)
+                            .copied()
+                            .unwrap_or(ptr::null_mut());
+                        let handle =
+                            Box::into_raw(Box::new(PJRT_Buffer::new(core_buf, dev_ptr, mem_ptr)));
+                        // SAFETY: `buffers_out` has capacity for `num_devices` elements.
+                        unsafe {
+                            *desc.buffers_out.add(idx) = handle;
+                        }
+                    }
+                    crate::rust_ergonomic_api::c_status_ok()
+                }
+                Err(e) => crate::rust_ergonomic_api::c_status_err(&e),
+            }
+        },
+    )
+}
+
 #[cfg(test)]
 #[allow(
     clippy::cognitive_complexity,
@@ -1024,6 +1162,104 @@ mod tests {
                 ptr::addr_of_mut!(null_cli_args).cast(),
             )));
             assert!(LibtpuSdk_Client_Destroy(ptr::addr_of_mut!(sdk_cli_args).cast()).is_null());
+
+            // Phase 2 §5.3 `libtpu_rs_load_safetensors_sharded_p2p` all branches
+            let null_st = libtpu_rs_load_safetensors_sharded_p2p(ptr::null_mut());
+            assert_ne!(null_st.code, 0);
+            libtpu_rs_status_free(null_st);
+
+            let mut pjrt_cli: *mut PJRT_Client = ptr::null_mut();
+            assert_eq!(libtpu_rs_client_create(ptr::addr_of_mut!(pjrt_cli)).code, 0);
+            let dev_ids = [0_u32];
+            let mut out_handles: [*mut PJRT_Buffer; 1] = [ptr::null_mut()];
+
+            let mut small_args = LibTpuSafetensorsP2pLoadArgs {
+                struct_size: 16,
+                client: pjrt_cli,
+                file_path: c"/tmp/x.safetensors".as_ptr(),
+                tensor_name: c"w".as_ptr(),
+                device_ids: dev_ids.as_ptr(),
+                num_devices: 1,
+                placement: 0,
+                strict_p2p: false,
+                reserved_pad: [0; 6],
+                buffers_out: out_handles.as_mut_ptr(),
+            };
+            assert_ne!(format!("{small_args:?}"), "");
+            let small_st = libtpu_rs_load_safetensors_sharded_p2p(ptr::addr_of_mut!(small_args));
+            assert_ne!(small_st.code, 0);
+            libtpu_rs_status_free(small_st);
+
+            small_args.struct_size = std::mem::size_of::<LibTpuSafetensorsP2pLoadArgs>();
+            small_args.num_devices = 0;
+            let zero_dev_st = libtpu_rs_load_safetensors_sharded_p2p(ptr::addr_of_mut!(small_args));
+            assert_ne!(zero_dev_st.code, 0);
+            libtpu_rs_status_free(zero_dev_st);
+
+            small_args.client = ptr::null_mut();
+            small_args.num_devices = 1;
+            let null_field_st =
+                libtpu_rs_load_safetensors_sharded_p2p(ptr::addr_of_mut!(small_args));
+            assert_ne!(null_field_st.code, 0);
+            libtpu_rs_status_free(null_field_st);
+
+            small_args.client = pjrt_cli;
+            small_args.placement = 9;
+            let bad_place_st =
+                libtpu_rs_load_safetensors_sharded_p2p(ptr::addr_of_mut!(small_args));
+            assert_ne!(bad_place_st.code, 0);
+            libtpu_rs_status_free(bad_place_st);
+
+            let bad_utf8: [u8; 2] = [0xFF, 0x00];
+            small_args.placement = 0;
+            small_args.file_path = bad_utf8.as_ptr().cast();
+            let bad_path_st = libtpu_rs_load_safetensors_sharded_p2p(ptr::addr_of_mut!(small_args));
+            assert_ne!(bad_path_st.code, 0);
+            libtpu_rs_status_free(bad_path_st);
+
+            small_args.file_path = c"/tmp/x.safetensors".as_ptr();
+            small_args.tensor_name = bad_utf8.as_ptr().cast();
+            let bad_tname_st =
+                libtpu_rs_load_safetensors_sharded_p2p(ptr::addr_of_mut!(small_args));
+            assert_ne!(bad_tname_st.code, 0);
+            libtpu_rs_status_free(bad_tname_st);
+
+            let st_tmp = std::env::temp_dir()
+                .join(format!("libtpu_sdk_st_{}.safetensors", std::process::id()));
+            let mut f32_payload = Vec::new();
+            for val in [3.5_f32, 7.0, 10.5, 14.0] {
+                f32_payload.extend_from_slice(&val.to_le_bytes());
+            }
+            let st_bytes = libtpu_core::hal::encode_safetensors_checkpoint_bytes(&[(
+                "layer0.weight",
+                "F32",
+                &[2, 2],
+                &f32_payload,
+            )]);
+            let _ = std::fs::write(&st_tmp, &st_bytes);
+            let c_st_path = CString::new(st_tmp.to_string_lossy().as_bytes()).unwrap_or_default();
+
+            small_args.file_path = c_st_path.as_ptr();
+            small_args.tensor_name = c"layer0.weight".as_ptr();
+            small_args.strict_p2p = true;
+            let strict_err_st =
+                libtpu_rs_load_safetensors_sharded_p2p(ptr::addr_of_mut!(small_args));
+            assert_ne!(strict_err_st.code, 0);
+            libtpu_rs_status_free(strict_err_st);
+
+            small_args.strict_p2p = false;
+            let ok_st = libtpu_rs_load_safetensors_sharded_p2p(ptr::addr_of_mut!(small_args));
+            assert_eq!(ok_st.code, 0);
+            let mut host_vals = [0.0_f32; 4];
+            assert_eq!(
+                libtpu_rs_buffer_to_host(out_handles[0], host_vals.as_mut_ptr().cast(), 16).code,
+                0
+            );
+            assert!((host_vals[0] - 3.5_f32).abs() < 1e-6);
+            assert!((host_vals[3] - 14.0_f32).abs() < 1e-6);
+            libtpu_rs_buffer_destroy(out_handles[0]);
+            let _ = std::fs::remove_file(&st_tmp);
+            libtpu_rs_client_destroy(pjrt_cli);
         }
     }
 }

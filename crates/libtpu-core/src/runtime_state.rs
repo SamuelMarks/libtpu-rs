@@ -9,8 +9,8 @@
 use crate::error::{LibTpuError, LibTpuResult};
 pub use crate::hal::iommu::VfioBar2PinningStats;
 use crate::types::{
-    BasisPointsUtilization, CoreIndex, DeviceAddress, DeviceId, PmuCycleCount, TpuCoreTypeEnum,
-    VmemBankConflictStalls,
+    BasisPointsUtilization, CoreIndex, DeviceAddress, DeviceId, OcsGlobalSyncEpoch, PmuCycleCount,
+    PtpClockOffsetNs, PtpMaxSkewBudgetNs, TpuCoreTypeEnum, VmemBankConflictStalls,
 };
 use core::ffi::c_void;
 use parking_lot::Mutex;
@@ -253,6 +253,10 @@ pub struct SharedTpuRuntimeState {
     pmu_snapshots: Mutex<BTreeMap<DeviceId, TpuPmuTelemetrySnapshot>>,
     /// Latest process-wide `VFIO_IOMMU_MAP_DMA` / `GASKET` BAR2 hugepage pinning statistics.
     vfio_bar2_stats: Mutex<VfioBar2PinningStats>,
+    /// Latest sampled IEEE-1588 PTP host-to-OCS clock offset in signed nanoseconds (`PtpClockOffsetNs`).
+    ptp_clock_offset_ns: AtomicI64,
+    /// Latest Optical Circuit Switch (`OCS`) global sync beacon epoch (`OcsGlobalSyncEpoch`).
+    ocs_sync_epoch: AtomicU64,
 }
 
 impl Default for SharedTpuRuntimeState {
@@ -328,6 +332,8 @@ impl SharedTpuRuntimeState {
                 direct_p2p_bytes: 0,
                 hugepage_fallback_transfers: 0,
             }),
+            ptp_clock_offset_ns: AtomicI64::new(0),
+            ocs_sync_epoch: AtomicU64::new(1),
         }
     }
 
@@ -1009,7 +1015,15 @@ impl SharedTpuRuntimeState {
         hasher.update(&(format.len() as u64).to_le_bytes());
         hasher.update(format.as_bytes());
         hasher.update(&(code.len() as u64).to_le_bytes());
-        hasher.update(code);
+        if code.len() >= PARALLEL_MLIR_HASH_THRESHOLD_BYTES {
+            let tree_digest = compute_parallel_blake3_subtree_digest(
+                code,
+                crate::types::ParallelHashChunkBytes::DEFAULT_256KIB,
+            );
+            hasher.update(&tree_digest);
+        } else {
+            hasher.update(code);
+        }
         hasher.update(&(compile_options.len() as u64).to_le_bytes());
         hasher.update(compile_options);
         hasher.update(&[
@@ -1348,15 +1362,41 @@ impl SharedTpuRuntimeState {
     ///
     /// # Arguments
     ///
-    /// * `snapshot` - Sampled per-chip [`TpuPmuTelemetrySnapshot`] (`152` bytes).
+    /// * `snapshot` - Sampled per-chip [`TpuPmuTelemetrySnapshot`] (`184` bytes).
     pub fn record_pmu_telemetry_snapshot(&self, snapshot: TpuPmuTelemetrySnapshot) {
         self.pmu_snapshots
             .lock()
             .insert(DeviceId(snapshot.device_id), snapshot);
     }
 
+    /// Records the latest cross-host IEEE-1588 PTP clock offset and Optical OCS sync beacon epoch.
+    ///
+    /// # Arguments
+    ///
+    /// * `ptp_offset` - Sampled [`PtpClockOffsetNs`] relative to the pod OCS master clock.
+    /// * `ocs_epoch` - Sampled [`OcsGlobalSyncEpoch`] beacon epoch.
+    pub fn record_ptp_ocs_clock_correlation(
+        &self,
+        ptp_offset: PtpClockOffsetNs,
+        ocs_epoch: OcsGlobalSyncEpoch,
+    ) {
+        self.ptp_clock_offset_ns
+            .store(ptp_offset.as_i64(), Ordering::Relaxed);
+        self.ocs_sync_epoch
+            .store(ocs_epoch.as_u64().max(1), Ordering::Relaxed);
+    }
+
+    /// Returns the latest `(PtpClockOffsetNs, OcsGlobalSyncEpoch)` clock-domain correlation state.
+    #[must_use]
+    pub fn ptp_ocs_clock_correlation(&self) -> (PtpClockOffsetNs, OcsGlobalSyncEpoch) {
+        (
+            PtpClockOffsetNs(self.ptp_clock_offset_ns.load(Ordering::Relaxed)),
+            OcsGlobalSyncEpoch(self.ocs_sync_epoch.load(Ordering::Relaxed).max(1)),
+        )
+    }
+
     /// Enriches a previously recorded [`TpuPmuTelemetrySnapshot`] with H2D counters and default
-    /// calibrated PLL/wall-duration fields when omitted by a legacy caller.
+    /// calibrated PLL/wall-duration/PTP-OCS fields when omitted by a legacy caller.
     ///
     /// # Arguments
     ///
@@ -1364,11 +1404,15 @@ impl SharedTpuRuntimeState {
     /// * `h2d_pinned` - Cumulative pinned H2D byte total.
     /// * `h2d_zero_copy` - Cumulative zero-copy H2D hit count.
     /// * `h2d_arena_hits` - Cumulative hugepage staging arena hit count.
+    /// * `ptp_offset` - Active [`PtpClockOffsetNs`].
+    /// * `ocs_epoch` - Active [`OcsGlobalSyncEpoch`].
     fn enrich_recorded_pmu_snapshot(
         mut recorded: TpuPmuTelemetrySnapshot,
         h2d_pinned: u64,
         h2d_zero_copy: u64,
         h2d_arena_hits: u64,
+        ptp_offset: PtpClockOffsetNs,
+        ocs_epoch: OcsGlobalSyncEpoch,
     ) -> TpuPmuTelemetrySnapshot {
         recorded.h2d_pinned_bytes = recorded.h2d_pinned_bytes.max(h2d_pinned);
         recorded.h2d_zero_copy_hits = recorded.h2d_zero_copy_hits.max(h2d_zero_copy);
@@ -1385,10 +1429,16 @@ impl SharedTpuRuntimeState {
                 / u128::from(recorded.pll_frequency_khz.max(1));
             recorded.calibrated_wall_duration_ns = u64::try_from(ps / 1_000).unwrap_or(u64::MAX);
         }
+        if recorded.ptp_clock_offset_ns == 0 {
+            recorded.ptp_clock_offset_ns = ptp_offset.as_i64();
+        }
+        if recorded.ocs_sync_epoch == 0 {
+            recorded.ocs_sync_epoch = ocs_epoch.as_u64();
+        }
         recorded
     }
 
-    /// Queries or deterministically synthesizes the 6-domain [`TpuPmuTelemetrySnapshot`] (`168` bytes)
+    /// Queries or deterministically synthesizes the 6-domain [`TpuPmuTelemetrySnapshot`] (`184` bytes)
     /// for `device_id` (`0..64`).
     ///
     /// When physical BAR0 `PMU` counters have been sampled via [`Self::record_pmu_telemetry_snapshot`],
@@ -1420,6 +1470,7 @@ impl SharedTpuRuntimeState {
         let h2d_zero_copy = bar2.direct_p2p_transfers.saturating_add(don_hits);
         let h2d_arena_hits = self.hugepage_h2d_staging_hits.load(Ordering::Relaxed);
 
+        let (ptp_offset, ocs_epoch) = self.ptp_ocs_clock_correlation();
         let recorded_opt = self.pmu_snapshots.lock().get(&device_id).copied();
         if let Some(recorded) = recorded_opt {
             return Ok(Self::enrich_recorded_pmu_snapshot(
@@ -1427,15 +1478,16 @@ impl SharedTpuRuntimeState {
                 h2d_pinned,
                 h2d_zero_copy,
                 h2d_arena_hits,
+                ptp_offset,
+                ocs_epoch,
             ));
         }
 
         let cfg = crate::config::resolved_global_init_config();
-        let cal = crate::hal::PmuRingCalibrationPort::calibrate_pmu_ring(
-            &crate::hal::SimulatedPmuRingCalibrationPort::default(),
+        let cal = crate::hal::PmuRingCalibrationSnapshot::default_for_generation(
             device_id,
             cfg.generation,
-        )?;
+        );
         let peak_bw_gbps = u64::from(cfg.generation.hbm_bandwidth_gbps().max(800));
         let (_, exec_cycles, exec_flops) = self.execution_counters();
         let (host_to_dev, dev_to_host, dev_to_dev, _) = self.dma_counters();
@@ -1505,6 +1557,97 @@ impl SharedTpuRuntimeState {
             pll_frequency_khz: cal.pll_frequency_khz.0,
             ring_overflow_count: cal.ring_overflow_count,
             calibrated_wall_duration_ns: calibrated_wall_ns,
+            ptp_clock_offset_ns: ptp_offset.as_i64(),
+            ocs_sync_epoch: ocs_epoch.as_u64(),
+        })
+    }
+}
+
+/// Cross-host IEEE-1588 PTP (`CLOCK_TAI` / `/dev/ptp*`) and Optical OCS global sync beacon
+/// correlation sample (`Phase 5` §8.3, `PtpOcsClockCorrelationSample`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PtpOcsClockCorrelationSample {
+    /// Multi-host pod slice identifier.
+    pub slice_id: u32,
+    /// Worker host ordinal within the pod slice.
+    pub host_id: u32,
+    /// Sampled IEEE-1588 PTP host-to-OCS clock offset in signed nanoseconds.
+    pub ptp_clock_offset_ns: PtpClockOffsetNs,
+    /// Sampled Optical Circuit Switch (`OCS`) global sync beacon epoch.
+    pub ocs_sync_epoch: OcsGlobalSyncEpoch,
+    /// Sampled Linux PHC device path (e.g., `"/dev/ptp0"` or `"virtual_phc0"`).
+    pub phc_device_path: String,
+}
+
+/// Port trait sampling Linux `/dev/ptp*` PHC (`CLOCK_TAI` / `CLOCK_MONOTONIC_RAW`) + Optical OCS
+/// global sync beacons (`OcsGlobalSyncEpoch`) and verifying pod skew tolerance (`PtpOcsClockCorrelationPort`).
+pub trait PtpOcsClockCorrelationPort: Send + Sync {
+    /// Samples the host IEEE-1588 PTP offset and OCS beacon epoch for `(slice_id, host_id)` and
+    /// verifies `|ptp_clock_offset_ns| <= skew_budget`.
+    ///
+    /// # Arguments
+    ///
+    /// * `slice_id` - Multi-host pod slice identifier.
+    /// * `host_id` - Worker host ordinal.
+    /// * `skew_budget` - Maximum tolerated cross-host skew budget ([`PtpMaxSkewBudgetNs`]).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LibTpuError::MultiSlicePtpClockSyncError`] when skew exceeds `skew_budget`.
+    fn sample_ptp_ocs_clock_correlation(
+        &self,
+        slice_id: u32,
+        host_id: u32,
+        skew_budget: PtpMaxSkewBudgetNs,
+    ) -> LibTpuResult<PtpOcsClockCorrelationSample>;
+}
+
+/// Default hardware-aware [`PtpOcsClockCorrelationPort`] probing `/sys/class/ptp/ptp0` when
+/// available on Linux and supporting deterministic skew injection for unit verification.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DefaultPtpOcsClockCorrelationPort {
+    /// Configured or measured signed PTP clock offset in nanoseconds.
+    pub configured_offset_ns: PtpClockOffsetNs,
+    /// Configured or sampled OCS global sync beacon epoch.
+    pub configured_ocs_epoch: OcsGlobalSyncEpoch,
+    /// Sysfs PHC probe path checked for physical `/dev/ptp0` presence.
+    pub phc_sysfs_probe_path: &'static str,
+}
+
+impl Default for DefaultPtpOcsClockCorrelationPort {
+    fn default() -> Self {
+        Self {
+            configured_offset_ns: PtpClockOffsetNs(0),
+            configured_ocs_epoch: OcsGlobalSyncEpoch(1),
+            phc_sysfs_probe_path: "/sys/class/ptp/ptp0",
+        }
+    }
+}
+
+impl PtpOcsClockCorrelationPort for DefaultPtpOcsClockCorrelationPort {
+    fn sample_ptp_ocs_clock_correlation(
+        &self,
+        slice_id: u32,
+        host_id: u32,
+        skew_budget: PtpMaxSkewBudgetNs,
+    ) -> LibTpuResult<PtpOcsClockCorrelationSample> {
+        skew_budget.verify_offset(
+            slice_id,
+            host_id,
+            self.configured_offset_ns,
+            self.configured_ocs_epoch,
+        )?;
+        let phc_device_path = if std::path::Path::new(self.phc_sysfs_probe_path).exists() {
+            String::from("/dev/ptp0")
+        } else {
+            String::from("virtual_phc0")
+        };
+        Ok(PtpOcsClockCorrelationSample {
+            slice_id,
+            host_id,
+            ptp_clock_offset_ns: self.configured_offset_ns,
+            ocs_sync_epoch: OcsGlobalSyncEpoch(self.configured_ocs_epoch.as_u64().max(1)),
+            phc_device_path,
         })
     }
 }
@@ -1524,6 +1667,17 @@ pub fn current_hal_hbm_write_epoch() -> u64 {
 #[inline]
 pub fn bump_hal_hbm_write_epoch() -> u64 {
     GLOBAL_HAL_HBM_WRITE_EPOCH.fetch_add(1, Ordering::AcqRel) + 1
+}
+
+/// Restores the process-wide HAL HBM write epoch after initializing a freshly allocated buffer
+/// whose address cannot alias any pre-existing live [`crate::pjrt::PjrtCoreBuffer`].
+///
+/// # Arguments
+///
+/// * `epoch` - Epoch value captured prior to the fresh buffer initialization write.
+#[inline]
+pub fn restore_hal_hbm_write_epoch(epoch: u64) {
+    GLOBAL_HAL_HBM_WRITE_EPOCH.store(epoch, Ordering::Release);
 }
 
 /// C-ABI `64`-byte silicon graduation, NUMA SIMD worker pool, fusion pass, compilation cache,
@@ -1598,7 +1752,7 @@ pub struct SiliconFrontierTelemetrySnapshot {
 
 const _: () = assert!(size_of::<SiliconFrontierTelemetrySnapshot>() == 64);
 
-/// C-ABI `168`-byte per-chip hardware `PMU` & systolic `XSpace` counter snapshot (`TpuPmuTelemetrySnapshot`).
+/// C-ABI `184`-byte per-chip hardware `PMU` & systolic `XSpace` counter snapshot (`TpuPmuTelemetrySnapshot`).
 ///
 /// Covers all six [`crate::types::PmuCounterDomain`] hardware monitoring planes (`MXU` systolic array,
 /// `VPU` vector pipeline, `HBM` memory controllers, `VMEM` scratchpad SRAM banks, `SparseCore` `SC0..SC3`
@@ -1655,9 +1809,13 @@ pub struct TpuPmuTelemetrySnapshot {
     pub ring_overflow_count: u32,
     /// Exact rational `u128`-calibrated step wall-clock duration in nanoseconds.
     pub calibrated_wall_duration_ns: u64,
+    /// Signed IEEE-1588 PTP host-to-OCS clock offset in nanoseconds (`PtpClockOffsetNs`).
+    pub ptp_clock_offset_ns: i64,
+    /// Optical Circuit Switch (`OCS`) global sync beacon epoch (`OcsGlobalSyncEpoch`).
+    pub ocs_sync_epoch: u64,
 }
 
-const _: () = assert!(size_of::<TpuPmuTelemetrySnapshot>() == 168);
+const _: () = assert!(size_of::<TpuPmuTelemetrySnapshot>() == 184);
 
 impl TpuPmuTelemetrySnapshot {
     /// Returns `MXU` systolic utilization as a `[0.0, 100.0]` percentage `f64`.
@@ -2535,6 +2693,180 @@ pub fn global_runtime_sync_vtable() -> &'static ExternalRuntimeSyncVtable {
         .get_or_init(|| build_runtime_sync_vtable(global_shared_runtime_state().as_ref()))
 }
 
+/// Minimum byte length (`1 MiB`) above which MLIR payloads use parallel `256 KiB` `Blake3` subtree hashing.
+pub const PARALLEL_MLIR_HASH_THRESHOLD_BYTES: usize = 1_048_576;
+
+/// Default `256 KiB` chunk size (`262,144` B) for parallel `Blake3` subtree hashing on `GemmWorkerPool`.
+pub const DEFAULT_PARALLEL_MLIR_HASH_CHUNK_BYTES: usize = 262_144;
+
+/// Computes a deterministic 32-byte `Blake3` subtree digest over `payload`.
+///
+/// Fans out `chunk_size` (`256 KiB`) leaf hashes in parallel across
+/// [`crate::hal::emulator::active_gemm_worker_pool`] whenever
+/// `payload.len() >= PARALLEL_MLIR_HASH_THRESHOLD_BYTES`.
+///
+/// # Arguments
+///
+/// * `payload` - Raw MLIR / constant byte slice to hash.
+/// * `chunk_size` - Validated [`crate::types::ParallelHashChunkBytes`] leaf chunk width.
+#[must_use]
+pub fn compute_parallel_blake3_subtree_digest(
+    payload: &[u8],
+    chunk_size: crate::types::ParallelHashChunkBytes,
+) -> [u8; 32] {
+    if payload.len() < PARALLEL_MLIR_HASH_THRESHOLD_BYTES {
+        return *blake3::hash(payload).as_bytes();
+    }
+    let step = chunk_size.0.max(65_536);
+    let num_chunks = payload.len().div_ceil(step);
+    let mut leaf_digests = vec![[0_u8; 32]; num_chunks];
+    let payload_addr = payload.as_ptr() as usize;
+    let payload_len = payload.len();
+    let leaves_addr = leaf_digests.as_mut_ptr() as usize;
+    crate::hal::emulator::active_gemm_worker_pool().execute_parallel_items(
+        num_chunks,
+        2,
+        |start, count| {
+            for local_i in 0..count {
+                let c_idx = start + local_i;
+                let byte_start = c_idx * step;
+                let byte_len = (payload_len - byte_start).min(step);
+                // SAFETY: `payload` is immutable for the synchronous `execute_parallel_items` scope
+                // and each worker writes solely to its disjoint `leaf_digests[c_idx]` slot.
+                unsafe {
+                    let chunk_slice = std::slice::from_raw_parts(
+                        (payload_addr as *const u8).add(byte_start),
+                        byte_len,
+                    );
+                    let dst_slot = &mut *(leaves_addr as *mut [u8; 32]).add(c_idx);
+                    *dst_slot = *blake3::hash(chunk_slice).as_bytes();
+                }
+            }
+        },
+    );
+    let mut root = blake3::Hasher::new();
+    root.update(b"libtpu_parallel_blake3_v1:");
+    root.update(&(payload_len as u64).to_le_bytes());
+    root.update(&(step as u64).to_le_bytes());
+    for leaf in &leaf_digests {
+        root.update(leaf);
+    }
+    *root.finalize().as_bytes()
+}
+
+/// Validates textual MLIR `{-# dialect_resources: { ... } #-}` `asm_resource_blob` hex offsets.
+///
+/// Returns the number of validated hex resource blobs before streaming parameter ingestion.
+///
+/// # Arguments
+///
+/// * `code` - Raw textual MLIR byte slice.
+///
+/// # Errors
+///
+/// Returns [`LibTpuError::StreamingMlirParameterIngestError`] if a `{-# ... #-}` trailer is unclosed
+/// or any `"0x..."` `asm_resource_blob` has an unclosed quote, `< 4`-byte alignment header, odd hex
+/// nibble count, or non-hexadecimal byte.
+pub fn validate_streaming_mlir_asm_resource_offsets(code: &[u8]) -> LibTpuResult<usize> {
+    let Some(open_rel) = code.windows(3).position(|w| w == b"{-#") else {
+        return Ok(0);
+    };
+    let after_open = code.get(open_rel + 3..).unwrap_or(&[]);
+    let Some(close_rel) = after_open.windows(3).position(|w| w == b"#-}") else {
+        return Err(LibTpuError::streaming_mlir_parameter_ingest_error(
+            String::from("dialect_resources"),
+            0,
+            open_rel,
+            code.len(),
+            String::from("Unclosed MLIR {-# dialect_resources #-} resource trailer"),
+        ));
+    };
+    let trailer = after_open.get(..close_rel).unwrap_or(&[]);
+    let trailer_base = open_rel + 3;
+    let mut pos = 0_usize;
+    let mut blob_count = 0_usize;
+    while pos < trailer.len() {
+        let rest = trailer.get(pos..).unwrap_or(&[]);
+        let Some(q_rel) = rest.windows(3).position(|w| w == b"\"0x" || w == b"\"0X") else {
+            break;
+        };
+        let quote_pos = pos + q_rel;
+        let prefix = trailer.get(..quote_pos).unwrap_or(&[]);
+        let res_name = extract_preceding_resource_key(prefix, blob_count);
+        let hex_start = quote_pos + 3;
+        let hex_tail = trailer.get(hex_start..).unwrap_or(&[]);
+        let Some(end_q_rel) = hex_tail.iter().position(|&b| b == b'"') else {
+            let chunk_u32 = u32::try_from(blob_count).unwrap_or(u32::MAX);
+            return Err(LibTpuError::streaming_mlir_parameter_ingest_error(
+                res_name,
+                chunk_u32,
+                trailer_base + quote_pos,
+                code.len(),
+                String::from("Unclosed asm_resource_blob hex literal quote in dialect_resources"),
+            ));
+        };
+        let hex_slice = hex_tail.get(..end_q_rel).unwrap_or(&[]);
+        let chunk_u32 = u32::try_from(blob_count).unwrap_or(u32::MAX);
+        if hex_slice.len() < 8 {
+            return Err(LibTpuError::streaming_mlir_parameter_ingest_error(
+                res_name,
+                chunk_u32,
+                trailer_base + hex_start,
+                hex_slice.len() / 2,
+                String::from(
+                    "Truncated asm_resource_blob (< 4-byte alignment prefix) in dialect_resources",
+                ),
+            ));
+        }
+        if hex_slice.len() % 2 != 0 {
+            return Err(LibTpuError::streaming_mlir_parameter_ingest_error(
+                res_name,
+                chunk_u32,
+                trailer_base + hex_start + hex_slice.len(),
+                hex_slice.len() / 2,
+                String::from("Odd nibble count in asm_resource_blob hex payload"),
+            ));
+        }
+        if let Some(bad_idx) = hex_slice.iter().position(|b| !b.is_ascii_hexdigit()) {
+            return Err(LibTpuError::streaming_mlir_parameter_ingest_error(
+                res_name,
+                chunk_u32,
+                trailer_base + hex_start + bad_idx,
+                hex_slice.len() / 2,
+                format!(
+                    "Invalid hexadecimal byte 0x{:02X} in asm_resource_blob stream",
+                    hex_slice.get(bad_idx).copied().unwrap_or(0)
+                ),
+            ));
+        }
+        blob_count += 1;
+        pos = hex_start + end_q_rel + 1;
+    }
+    Ok(blob_count)
+}
+
+/// Extracts the nearest preceding `key:` resource identifier before a `"0x..."` literal in `prefix`.
+///
+/// # Arguments
+///
+/// * `prefix` - Trailer slice preceding the opening quote of `"0x..."`.
+/// * `fallback_idx` - Zero-based resource index used when no identifier precedes `:`.
+fn extract_preceding_resource_key(prefix: &[u8], fallback_idx: usize) -> String {
+    let trimmed = prefix
+        .iter()
+        .rposition(|b| !b.is_ascii_whitespace() && *b != b':')
+        .and_then(|end| {
+            let head = prefix.get(..=end)?;
+            let start = head
+                .iter()
+                .rposition(|b| !b.is_ascii_alphanumeric() && *b != b'_' && *b != b'.')
+                .map_or(0, |p| p + 1);
+            std::str::from_utf8(head.get(start..)?).ok()
+        })
+        .filter(|s| !s.is_empty());
+    trimmed.map_or_else(|| format!("resource_{fallback_idx}"), String::from)
+}
+
 #[cfg(test)]
 #[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
@@ -2907,6 +3239,7 @@ mod tests {
     }
 
     #[test]
+    #[allow(clippy::too_many_lines)]
     fn test_phase6_pmu_and_vfio_bar2_telemetry_snapshots() {
         let state = SharedTpuRuntimeState::new();
         assert!(state.pmu_telemetry_snapshot(DeviceId(64)).is_err());
@@ -2962,6 +3295,8 @@ mod tests {
         custom_pmu.h2d_pinned_bytes = 0;
         custom_pmu.pll_frequency_khz = 0;
         custom_pmu.calibrated_wall_duration_ns = 0;
+        custom_pmu.ptp_clock_offset_ns = 0;
+        custom_pmu.ocs_sync_epoch = 0;
         state.record_pmu_telemetry_snapshot(custom_pmu);
         let fetched_dev1 = state
             .pmu_telemetry_snapshot(DeviceId(1))
@@ -2976,11 +3311,140 @@ mod tests {
         pre_calibrated.device_id = 2;
         pre_calibrated.pll_frequency_khz = 1_150_000;
         pre_calibrated.calibrated_wall_duration_ns = 12_345;
+        pre_calibrated.ptp_clock_offset_ns = -42;
+        pre_calibrated.ocs_sync_epoch = 77;
         state.record_pmu_telemetry_snapshot(pre_calibrated);
         let fetched_dev2 = state
             .pmu_telemetry_snapshot(DeviceId(2))
             .unwrap_or_default();
         assert_eq!(fetched_dev2.pll_frequency_khz, 1_150_000);
         assert_eq!(fetched_dev2.calibrated_wall_duration_ns, 12_345);
+        assert_eq!(fetched_dev2.ptp_clock_offset_ns, -42);
+        assert_eq!(fetched_dev2.ocs_sync_epoch, 77);
+
+        // Verify `record_ptp_ocs_clock_correlation` & `DefaultPtpOcsClockCorrelationPort`
+        state.record_ptp_ocs_clock_correlation(PtpClockOffsetNs(-85), OcsGlobalSyncEpoch(19));
+        assert_eq!(
+            state.ptp_ocs_clock_correlation(),
+            (PtpClockOffsetNs(-85), OcsGlobalSyncEpoch(19))
+        );
+        let ok_ptp = DefaultPtpOcsClockCorrelationPort {
+            configured_offset_ns: PtpClockOffsetNs(-120),
+            configured_ocs_epoch: OcsGlobalSyncEpoch(19),
+            ..DefaultPtpOcsClockCorrelationPort::default()
+        };
+        let sample = ok_ptp
+            .sample_ptp_ocs_clock_correlation(0, 1, PtpMaxSkewBudgetNs::DEFAULT_POD_BUDGET)
+            .ok();
+        assert!(sample.is_some_and(|s| s.ocs_sync_epoch == OcsGlobalSyncEpoch(19)));
+        let hw_phc_ptp = DefaultPtpOcsClockCorrelationPort {
+            configured_offset_ns: PtpClockOffsetNs(15),
+            configured_ocs_epoch: OcsGlobalSyncEpoch(20),
+            phc_sysfs_probe_path: ".",
+        };
+        assert_eq!(
+            hw_phc_ptp
+                .sample_ptp_ocs_clock_correlation(0, 0, PtpMaxSkewBudgetNs::DEFAULT_POD_BUDGET)
+                .map(|s| s.phc_device_path),
+            Ok(String::from("/dev/ptp0"))
+        );
+        let bad_ptp = DefaultPtpOcsClockCorrelationPort {
+            configured_offset_ns: PtpClockOffsetNs(950),
+            configured_ocs_epoch: OcsGlobalSyncEpoch(19),
+            ..DefaultPtpOcsClockCorrelationPort::default()
+        };
+        assert!(matches!(
+            bad_ptp.sample_ptp_ocs_clock_correlation(0, 1, PtpMaxSkewBudgetNs::DEFAULT_POD_BUDGET),
+            Err(LibTpuError::MultiSlicePtpClockSyncError(_))
+        ));
+    }
+
+    #[test]
+    fn test_parallel_blake3_subtree_digest_and_streaming_asm_resource_validation() {
+        let small = b"module @small {}";
+        let small_digest = compute_parallel_blake3_subtree_digest(
+            small,
+            crate::types::ParallelHashChunkBytes::DEFAULT_256KIB,
+        );
+        assert_eq!(small_digest, *blake3::hash(small).as_bytes());
+
+        let mut large = vec![0x5A_u8; PARALLEL_MLIR_HASH_THRESHOLD_BYTES + 131_072];
+        if let Some(last) = large.last_mut() {
+            *last = 0xA5;
+        }
+        let d1 = compute_parallel_blake3_subtree_digest(
+            &large,
+            crate::types::ParallelHashChunkBytes::DEFAULT_256KIB,
+        );
+        let d2 = compute_parallel_blake3_subtree_digest(
+            &large,
+            crate::types::ParallelHashChunkBytes::DEFAULT_256KIB,
+        );
+        assert_eq!(d1, d2);
+        let key_large =
+            SharedTpuRuntimeState::compute_tfnpd_cache_key("mlir", &large, b"", 5, true);
+        assert_ne!(key_large, [0_u8; 32]);
+
+        let valid_res = br#"module @m {} {-# dialect_resources: { builtin: { w0: "0x040000000000803F", flag: true } } #-}"#;
+        assert_eq!(
+            validate_streaming_mlir_asm_resource_offsets(valid_res),
+            Ok(1)
+        );
+        assert_eq!(validate_streaming_mlir_asm_resource_offsets(small), Ok(0));
+
+        let unclosed = b"module @m {} {-# dialect_resources: { builtin: {} }";
+        assert!(matches!(
+            validate_streaming_mlir_asm_resource_offsets(unclosed),
+            Err(LibTpuError::StreamingMlirParameterIngestError(_))
+        ));
+
+        let unclosed_quote =
+            br#"module @m {} {-# dialect_resources: { builtin: { w0: "0x04000000 } } #-}"#;
+        assert!(matches!(
+            validate_streaming_mlir_asm_resource_offsets(unclosed_quote),
+            Err(LibTpuError::StreamingMlirParameterIngestError(_))
+        ));
+
+        let too_short_hdr =
+            br#"module @m {} {-# dialect_resources: { builtin: { w0: "0x0400" } } #-}"#;
+        assert!(matches!(
+            validate_streaming_mlir_asm_resource_offsets(too_short_hdr),
+            Err(LibTpuError::StreamingMlirParameterIngestError(_))
+        ));
+
+        let odd_hex =
+            br#"module @m {} {-# dialect_resources: { builtin: { w0: "0x04000000F" } } #-}"#;
+        assert!(matches!(
+            validate_streaming_mlir_asm_resource_offsets(odd_hex),
+            Err(LibTpuError::StreamingMlirParameterIngestError(_))
+        ));
+
+        let non_hex =
+            br#"module @m {} {-# dialect_resources: { builtin: { w0: "0x04000000ZZ" } } #-}"#;
+        assert!(matches!(
+            validate_streaming_mlir_asm_resource_offsets(non_hex),
+            Err(LibTpuError::StreamingMlirParameterIngestError(_))
+        ));
+
+        // Cover `while pos < trailer.len()` false exit (empty trailer & exact-end blob),
+        // dotted resource key (`*b != b'.'` false arm), and fallback key (`resource_{idx}`).
+        assert_eq!(
+            validate_streaming_mlir_asm_resource_offsets(b"{-##-}"),
+            Ok(0)
+        );
+        assert_eq!(
+            validate_streaming_mlir_asm_resource_offsets(
+                b"{-#dense.weight_0:\"0x040000000000803F\"#-}"
+            ),
+            Ok(1)
+        );
+        assert_eq!(
+            validate_streaming_mlir_asm_resource_offsets(b"{-#\"0x040000000000803F\"#-}"),
+            Ok(1)
+        );
+        assert_eq!(
+            extract_preceding_resource_key(b"   :  ", 3),
+            String::from("resource_3")
+        );
     }
 }

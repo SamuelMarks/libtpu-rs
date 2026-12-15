@@ -8,8 +8,8 @@
 use super::tiled_gemm::SimdIsaLevel;
 use crate::error::{LibTpuError, LibTpuResult};
 use crate::types::{
-    AmxTilePaletteId, AmxTileRegIndex, AmxTileRowBytes, AmxTileRowCount, ElementType,
-    XfeatureTilePermissionFlags,
+    AmxTilePaletteId, AmxTileRegIndex, AmxTileRowBytes, AmxTileRowCount, BfmmlaRegisterQuadShape,
+    ElementType, XfeatureTilePermissionFlags,
 };
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -1438,7 +1438,7 @@ pub fn convert_f32_bytes_to_bf16_fast(f32_bytes: &[u8]) -> Vec<u8> {
     if elem_count >= 262_144 {
         let mut out = super::core_engine::take_uninit_large_hbm_slab_capacity(out_total);
         let out_addr = out.as_mut_ptr() as usize;
-        super::tiled_gemm::global_gemm_worker_pool().execute_parallel_items(
+        super::tiled_gemm::active_gemm_worker_pool().execute_parallel_items(
             elem_count,
             65_536,
             |start_el, sub_cnt| {
@@ -2087,6 +2087,273 @@ pub fn dispatch_amx_bf16_32x32_tile_checked(
     );
 }
 
+/// Streams `num_k32_blocks` `32x32x32` Intel `AMX-BF16` (`tdpbf16ps`) blocks inside an outer [`ScopedAmxTileSession`].
+///
+/// Executes zero inner-loop `ldtilecfg`/`tilerelease` transitions and zero `A`-panel transposes.
+/// Each `32`-K block (`16` `bf16x2` pairs) occupies `512` `u32` words (`2 KiB`) in `lhs_k32_tiles`
+/// (`[a_top_16x16p, a_bot_16x16p]`, `tmm4..tmm5`) and `512` `u32` words (`2 KiB`) in `rhs_k32_tiles`
+/// (`[b_left_16px16, b_right_16px16]` VNNI, `tmm6..tmm7`).
+///
+/// # Arguments
+///
+/// * `session` - Active worker-scoped [`ScopedAmxTileSession`] configured with `for_32x32_bf16()`.
+/// * `isa` - Selected [`SimdIsaLevel`] (`ScalarPortable` forces portable twin).
+/// * `lhs_k32_tiles` - Pre-packed `[num_k32_blocks, 2, 256]` `bf16x2` (`u32`) left-hand blocks.
+/// * `rhs_k32_tiles` - Pre-packed `[num_k32_blocks, 2, 256]` VNNI `bf16x2` (`u32`) right-hand blocks.
+/// * `num_k32_blocks` - Number of `32`-element (`16`-pair) `K` steps to accumulate.
+/// * `overwrite_dest` - When `true`, initializes `tmm0..tmm3` via `tilezero`; when `false`, loads `c_32x32`.
+/// * `c_32x32` - Mutable `32 x 32` (`1024`-element) row-major `f32` output tile.
+///
+/// # Errors
+///
+/// Returns [`LibTpuError::SimdKernelShapeMismatch`] if `lhs_k32_tiles` or `rhs_k32_tiles` has fewer
+/// than `num_k32_blocks * 512` `u32` words.
+#[allow(clippy::too_many_lines)]
+pub fn accumulate_amx_bf16_32x32_kstream_in_session(
+    session: &ScopedAmxTileSession<'_>,
+    isa: SimdIsaLevel,
+    lhs_k32_tiles: &[u32],
+    rhs_k32_tiles: &[u32],
+    num_k32_blocks: usize,
+    overwrite_dest: bool,
+    c_32x32: &mut [f32; 1024],
+) -> LibTpuResult<()> {
+    let req_words = num_k32_blocks.saturating_mul(512);
+    if lhs_k32_tiles.len() < req_words {
+        return Err(LibTpuError::SimdKernelShapeMismatch {
+            kernel_name: "amx_32x32_lhs_kstream",
+            expected_bytes: req_words.saturating_mul(4),
+            actual_bytes: lhs_k32_tiles.len().saturating_mul(4),
+        });
+    }
+    if rhs_k32_tiles.len() < req_words {
+        return Err(LibTpuError::SimdKernelShapeMismatch {
+            kernel_name: "amx_32x32_rhs_kstream",
+            expected_bytes: req_words.saturating_mul(4),
+            actual_bytes: rhs_k32_tiles.len().saturating_mul(4),
+        });
+    }
+    #[cfg(target_arch = "x86_64")]
+    if isa == SimdIsaLevel::X86AmxBf16 && session.is_hardware_tile_loaded() {
+        let c00 = c_32x32.as_mut_ptr();
+        let a_base = lhs_k32_tiles.as_ptr();
+        let b_base = rhs_k32_tiles.as_ptr();
+        // SAFETY: `lhs_k32_tiles` and `rhs_k32_tiles` each hold `>= num_k32_blocks * 512` `u32`s (`2 KiB`/block),
+        // `c_32x32` holds `1024` `f32`s (`stride = 128` B), and `session.is_hardware_tile_loaded()` guarantees
+        // `AmxTileConfigPalette1::for_32x32_bf16()` is active on this CPU thread.
+        unsafe {
+            let c01 = c00.add(16);
+            let c10 = c00.add(16 * 32);
+            let c11 = c10.add(16);
+            if overwrite_dest {
+                core::arch::asm!(
+                    "tilezero tmm0",
+                    "tilezero tmm1",
+                    "tilezero tmm2",
+                    "tilezero tmm3",
+                    options(nostack, nomem),
+                );
+            } else {
+                core::arch::asm!(
+                    "tileloadd tmm0, [{c00} + {cs}*1]",
+                    "tileloadd tmm1, [{c01} + {cs}*1]",
+                    "tileloadd tmm2, [{c10} + {cs}*1]",
+                    "tileloadd tmm3, [{c11} + {cs}*1]",
+                    c00 = in(reg) c00,
+                    c01 = in(reg) c01,
+                    c10 = in(reg) c10,
+                    c11 = in(reg) c11,
+                    cs = in(reg) 128_usize,
+                    options(nostack),
+                );
+            }
+            for blk in 0..num_k32_blocks {
+                let off = blk * 512;
+                let at = a_base.add(off);
+                let ab = at.add(256);
+                let bl = b_base.add(off);
+                let br = bl.add(256);
+                core::arch::asm!(
+                    "tileloadd tmm4, [{at} + {bs}*1]",
+                    "tileloadd tmm5, [{ab} + {bs}*1]",
+                    "tileloadd tmm6, [{bl} + {bs}*1]",
+                    "tileloadd tmm7, [{br} + {bs}*1]",
+                    "tdpbf16ps tmm0, tmm4, tmm6",
+                    "tdpbf16ps tmm1, tmm4, tmm7",
+                    "tdpbf16ps tmm2, tmm5, tmm6",
+                    "tdpbf16ps tmm3, tmm5, tmm7",
+                    at = in(reg) at,
+                    ab = in(reg) ab,
+                    bl = in(reg) bl,
+                    br = in(reg) br,
+                    bs = in(reg) 64_usize,
+                    options(nostack),
+                );
+            }
+            core::arch::asm!(
+                "tilestored [{c00} + {cs}*1], tmm0",
+                "tilestored [{c01} + {cs}*1], tmm1",
+                "tilestored [{c10} + {cs}*1], tmm2",
+                "tilestored [{c11} + {cs}*1], tmm3",
+                c00 = in(reg) c00,
+                c01 = in(reg) c01,
+                c10 = in(reg) c10,
+                c11 = in(reg) c11,
+                cs = in(reg) 128_usize,
+                options(nostack),
+            );
+        }
+        return Ok(());
+    }
+    let _ = (session, isa);
+    if overwrite_dest {
+        c_32x32.fill(0.0_f32);
+    }
+    for (a_blk, b_blk) in lhs_k32_tiles
+        .chunks_exact(512)
+        .zip(rhs_k32_tiles.chunks_exact(512))
+        .take(num_k32_blocks)
+    {
+        let (a_hi, a_lo) = a_blk.split_at(256);
+        let a_top = a_hi.first_chunk::<256>().unwrap_or(&[0_u32; 256]);
+        let a_bot = a_lo.first_chunk::<256>().unwrap_or(&[0_u32; 256]);
+        let (b_hi, b_lo) = b_blk.split_at(256);
+        let b_left = b_hi.first_chunk::<256>().unwrap_or(&[0_u32; 256]);
+        let b_right = b_lo.first_chunk::<256>().unwrap_or(&[0_u32; 256]);
+        microkernel_amx_bf16_32x32_portable(a_top, a_bot, b_left, b_right, c_32x32);
+    }
+    Ok(())
+}
+
+/// Streams all `num_pc` `KC` blocks of a `32x32` output tile inside an outer [`ScopedAmxTileSession`],
+/// keeping `tmm0..tmm3` resident across `pc_blk = 0..num_pc` without intermediate `acc_tile` spills.
+///
+/// # Arguments
+///
+/// * `session` - Active worker-scoped [`ScopedAmxTileSession`] configured with `for_32x32_bf16()`.
+/// * `isa` - Selected [`SimdIsaLevel`] (`ScalarPortable` forces portable twin).
+/// * `pack_a_all` - Pre-packed `[num_pc, a_single_stride]` `bf16x2` (`u32`) LHS blocks.
+/// * `b_strip` - Pre-packed `[num_pc, b_blk_stride]` VNNI `bf16x2` (`u32`) RHS strip.
+/// * `a_single_stride` - `u32` stride per `pc_blk` in `pack_a_all` (`(GEMM_KC / 32) * 512`).
+/// * `b_blk_stride` - `u32` stride per `pc_blk` in `b_strip` (`n_panels * (GEMM_KC / 32) * 512`).
+/// * `jp` - Zero-based `32`-column RHS panel index within `b_strip`.
+/// * `num_pc` - Number of `KC` blocks spanning `k`.
+/// * `k` - Full inner contraction dimension `K`.
+/// * `kc_step` - Blocking step `GEMM_KC` (`128`).
+/// * `c_32x32` - Mutable `32 x 32` (`1024`-element) row-major `f32` output tile.
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+pub fn accumulate_amx_bf16_32x32_pc_chain_in_session(
+    session: &ScopedAmxTileSession<'_>,
+    isa: SimdIsaLevel,
+    pack_a_all: &[u32],
+    b_strip: &[u32],
+    a_single_stride: usize,
+    b_blk_stride: usize,
+    jp: usize,
+    num_pc: usize,
+    k: usize,
+    kc_step: usize,
+    c_32x32: &mut [f32; 1024],
+) {
+    #[cfg(target_arch = "x86_64")]
+    if isa == SimdIsaLevel::X86AmxBf16 && session.is_hardware_tile_loaded() {
+        let mut bounds_ok = num_pc > 0;
+        for pc_blk in 0..num_pc {
+            let pc = pc_blk * kc_step;
+            let num_k32 = (k - pc).min(kc_step).div_ceil(32);
+            let p_len = num_k32 * 512;
+            let a_off = pc_blk * a_single_stride;
+            let b_off = pc_blk * b_blk_stride + jp * p_len;
+            if a_off.saturating_add(p_len) > pack_a_all.len()
+                || b_off.saturating_add(p_len) > b_strip.len()
+            {
+                bounds_ok = false;
+                break;
+            }
+        }
+        if bounds_ok {
+            let c00 = c_32x32.as_mut_ptr();
+            let a_base = pack_a_all.as_ptr();
+            let b_base = b_strip.as_ptr();
+            // SAFETY: `bounds_ok` verified every `(a_off..a_off+p_len)` and `(b_off..b_off+p_len)` sub-slice
+            // across `0..num_pc`, `c_32x32` has `1024` `f32`s (`stride = 128` B), and `for_32x32_bf16()` is loaded.
+            unsafe {
+                let c01 = c00.add(16);
+                let c10 = c00.add(16 * 32);
+                let c11 = c10.add(16);
+                core::arch::asm!(
+                    "tilezero tmm0",
+                    "tilezero tmm1",
+                    "tilezero tmm2",
+                    "tilezero tmm3",
+                    options(nostack, nomem),
+                );
+                for pc_blk in 0..num_pc {
+                    let pc = pc_blk * kc_step;
+                    let num_k32 = (k - pc).min(kc_step).div_ceil(32);
+                    let p_len = num_k32 * 512;
+                    let a_pc = a_base.add(pc_blk * a_single_stride);
+                    let b_pc = b_base.add(pc_blk * b_blk_stride + jp * p_len);
+                    for blk in 0..num_k32 {
+                        let off = blk * 512;
+                        let at = a_pc.add(off);
+                        let ab = at.add(256);
+                        let bl = b_pc.add(off);
+                        let br = bl.add(256);
+                        core::arch::asm!(
+                            "tileloadd tmm4, [{at} + {bs}*1]",
+                            "tileloadd tmm5, [{ab} + {bs}*1]",
+                            "tileloadd tmm6, [{bl} + {bs}*1]",
+                            "tileloadd tmm7, [{br} + {bs}*1]",
+                            "tdpbf16ps tmm0, tmm4, tmm6",
+                            "tdpbf16ps tmm1, tmm4, tmm7",
+                            "tdpbf16ps tmm2, tmm5, tmm6",
+                            "tdpbf16ps tmm3, tmm5, tmm7",
+                            at = in(reg) at,
+                            ab = in(reg) ab,
+                            bl = in(reg) bl,
+                            br = in(reg) br,
+                            bs = in(reg) 64_usize,
+                            options(nostack),
+                        );
+                    }
+                }
+                core::arch::asm!(
+                    "tilestored [{c00} + {cs}*1], tmm0",
+                    "tilestored [{c01} + {cs}*1], tmm1",
+                    "tilestored [{c10} + {cs}*1], tmm2",
+                    "tilestored [{c11} + {cs}*1], tmm3",
+                    c00 = in(reg) c00,
+                    c01 = in(reg) c01,
+                    c10 = in(reg) c10,
+                    c11 = in(reg) c11,
+                    cs = in(reg) 128_usize,
+                    options(nostack),
+                );
+            }
+            return;
+        }
+    }
+    for pc_blk in 0..num_pc {
+        let pc = pc_blk * kc_step;
+        let num_k32 = (k - pc).min(kc_step).div_ceil(32);
+        let p_len = num_k32 * 512;
+        let a_off = pc_blk * a_single_stride;
+        let b_off = pc_blk * b_blk_stride + jp * p_len;
+        let lhs_m = pack_a_all.get(a_off..a_off + p_len).unwrap_or(&[]);
+        let rhs_m = b_strip.get(b_off..b_off + p_len).unwrap_or(&[]);
+        let _ = accumulate_amx_bf16_32x32_kstream_in_session(
+            session,
+            isa,
+            lhs_m,
+            rhs_m,
+            num_k32,
+            pc_blk == 0,
+            c_32x32,
+        );
+    }
+}
+
 /// `aarch64` `NEON` `8x12` (`24` `float32x4_t` accumulators) hardware FMA micro-kernel.
 ///
 /// # Arguments
@@ -2213,6 +2480,113 @@ unsafe fn microkernel_aarch64_neon_8x12_mode(
                 vst1q_f32(base, v0);
                 vst1q_f32(base.add(4), v1);
                 vst1q_f32(base.add(8), v2);
+            }
+        }
+    }
+}
+
+/// `aarch64` `NEON` `8x16` (`128`-element) zero-spill hardware `f32` FMA micro-kernel tiled into two
+/// `8x8` (`16` `float32x4_t` accumulators + `2` `A` + `2` `B` = `20 <= 32` NEON registers) column halves.
+///
+/// # Arguments
+///
+/// * `pa` - Pointer to packed `8 x kc` left-hand `f32` micro-panel.
+/// * `pb` - Pointer to packed `kc x 16` right-hand `f32` micro-panel.
+/// * `kc` - Inner contraction panel depth.
+/// * `mode` - [`MicrokernelAccumMode`] governing register zero-init vs load/add epilogue.
+/// * `c_tile` - Mutable `8 x 16` (`128`-element) output accumulator tile.
+///
+/// # Safety
+///
+/// Caller must ensure `neon` is available (mandatory on 64-bit `aarch64`), `pa` points to `>= kc * 8`
+/// readable `f32`s, and `pb` points to `>= kc * 16` readable `f32`s.
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon")]
+unsafe fn microkernel_aarch64_neon_8x16_mode(
+    pa: *const f32,
+    pb: *const f32,
+    kc: usize,
+    mode: MicrokernelAccumMode,
+    c_tile: &mut [f32; 128],
+) {
+    use std::arch::aarch64::{vaddq_f32, vdupq_n_f32, vfmaq_laneq_f32, vld1q_f32, vst1q_f32};
+
+    let c_ptr = c_tile.as_mut_ptr();
+    let init_from_dest = mode == MicrokernelAccumMode::DirectAccum;
+    let add_epilogue = mode == MicrokernelAccumMode::BlockAccum;
+    // SAFETY: Each `col_base` (`0` and `8`) touches `8` rows x `8` cols inside `[f32; 128]`.
+    unsafe {
+        for col_base in [0_usize, 8_usize] {
+            let [
+                mut r0,
+                mut r1,
+                mut r2,
+                mut r3,
+                mut r4,
+                mut r5,
+                mut r6,
+                mut r7,
+            ] = std::array::from_fn(|row| {
+                if init_from_dest {
+                    let base = c_ptr.add(row * 16 + col_base);
+                    [vld1q_f32(base), vld1q_f32(base.add(4))]
+                } else {
+                    let z = vdupq_n_f32(0.0);
+                    [z, z]
+                }
+            });
+
+            for ki in 0..kc {
+                let a_ptr = pa.add(ki * 8);
+                let b_ptr = pb.add(ki * 16 + col_base);
+                let a_lo = vld1q_f32(a_ptr);
+                let a_hi = vld1q_f32(a_ptr.add(4));
+                let b0 = vld1q_f32(b_ptr);
+                let b1 = vld1q_f32(b_ptr.add(4));
+
+                r0 = [
+                    vfmaq_laneq_f32::<0>(r0[0], b0, a_lo),
+                    vfmaq_laneq_f32::<0>(r0[1], b1, a_lo),
+                ];
+                r1 = [
+                    vfmaq_laneq_f32::<1>(r1[0], b0, a_lo),
+                    vfmaq_laneq_f32::<1>(r1[1], b1, a_lo),
+                ];
+                r2 = [
+                    vfmaq_laneq_f32::<2>(r2[0], b0, a_lo),
+                    vfmaq_laneq_f32::<2>(r2[1], b1, a_lo),
+                ];
+                r3 = [
+                    vfmaq_laneq_f32::<3>(r3[0], b0, a_lo),
+                    vfmaq_laneq_f32::<3>(r3[1], b1, a_lo),
+                ];
+                r4 = [
+                    vfmaq_laneq_f32::<0>(r4[0], b0, a_hi),
+                    vfmaq_laneq_f32::<0>(r4[1], b1, a_hi),
+                ];
+                r5 = [
+                    vfmaq_laneq_f32::<1>(r5[0], b0, a_hi),
+                    vfmaq_laneq_f32::<1>(r5[1], b1, a_hi),
+                ];
+                r6 = [
+                    vfmaq_laneq_f32::<2>(r6[0], b0, a_hi),
+                    vfmaq_laneq_f32::<2>(r6[1], b1, a_hi),
+                ];
+                r7 = [
+                    vfmaq_laneq_f32::<3>(r7[0], b0, a_hi),
+                    vfmaq_laneq_f32::<3>(r7[1], b1, a_hi),
+                ];
+            }
+
+            for (row, [v0, v1]) in [r0, r1, r2, r3, r4, r5, r6, r7].into_iter().enumerate() {
+                let base = c_ptr.add(row * 16 + col_base);
+                if add_epilogue {
+                    vst1q_f32(base, vaddq_f32(vld1q_f32(base), v0));
+                    vst1q_f32(base.add(4), vaddq_f32(vld1q_f32(base.add(4)), v1));
+                } else {
+                    vst1q_f32(base, v0);
+                    vst1q_f32(base.add(4), v1);
+                }
             }
         }
     }
@@ -2563,10 +2937,15 @@ unsafe fn microkernel_x86_amx_bf16_12x32_mode(
         }
         for blk in 0..full_16_blocks {
             let kp_base = blk * 16;
-            for kp_local in 0..16_usize {
-                let src_step = lhs_pairs.add((kp_base + kp_local) * 12);
-                for r in 0..12_usize {
-                    *a_tile.get_unchecked_mut(r * 16 + kp_local) = *src_step.add(r);
+            for (r, dst_row) in a_tile
+                .as_chunks_mut::<16>()
+                .0
+                .iter_mut()
+                .take(12)
+                .enumerate()
+            {
+                for (kp_local, dst_slot) in dst_row.iter_mut().enumerate() {
+                    *dst_slot = *lhs_pairs.add((kp_base + kp_local) * 12 + r);
                 }
             }
             let b0 = rhs_pairs.add(kp_base * 32);
@@ -2638,6 +3017,7 @@ unsafe fn microkernel_x86_amx_bf16_12x32_mode(
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx512f,avx512bw,avx512vl")]
 #[clippy::msrv = "1.89"]
+#[allow(clippy::too_many_lines)]
 unsafe fn microkernel_x86_avx512_fma_bf16_pair_12x32_mode(
     lhs_pairs: *const u32,
     rhs_pairs: *const u32,
@@ -2646,60 +3026,44 @@ unsafe fn microkernel_x86_avx512_fma_bf16_pair_12x32_mode(
     c_tile: &mut [f32; 384],
 ) {
     use std::arch::x86_64::{
-        _mm512_add_ps, _mm512_castsi512_ps, _mm512_castsi512_si256, _mm512_cvtepu16_epi32,
-        _mm512_fmadd_ps, _mm512_loadu_ps, _mm512_loadu_si512, _mm512_permutexvar_epi16,
-        _mm512_set1_ps, _mm512_setr_epi32, _mm512_setzero_ps, _mm512_slli_epi32, _mm512_storeu_ps,
+        _mm512_add_ps, _mm512_and_si512, _mm512_castsi512_ps, _mm512_fmadd_ps, _mm512_loadu_ps,
+        _mm512_loadu_si512, _mm512_set1_epi32, _mm512_set1_ps, _mm512_setzero_ps,
+        _mm512_slli_epi32, _mm512_storeu_ps,
     };
 
     let c_ptr = c_tile.as_mut_ptr();
-    let even_idx = _mm512_setr_epi32(
-        0x0002_0000,
-        0x0006_0004,
-        0x000A_0008,
-        0x000E_000C,
-        0x0012_0010,
-        0x0016_0014,
-        0x001A_0018,
-        0x001E_001C,
-        0,
-        0,
-        0,
-        0,
-        0,
-        0,
-        0,
-        0,
-    );
-    let odd_idx = _mm512_setr_epi32(
-        0x0003_0001,
-        0x0007_0005,
-        0x000B_0009,
-        0x000F_000D,
-        0x0013_0011,
-        0x0017_0015,
-        0x001B_0019,
-        0x001F_001D,
-        0,
-        0,
-        0,
-        0,
-        0,
-        0,
-        0,
-        0,
-    );
-    // SAFETY: `c_tile` has `384` floats; `avx512f/bw/vl` feature preconditions verified by caller.
+    let hi_mask = _mm512_set1_epi32(0xFFFF_0000_u32.cast_signed());
+    // SAFETY: `c_tile` has `384 = 24 * 16` floats; `avx512f/bw/vl` feature preconditions verified by caller.
     unsafe {
-        let mut rows: [[_; 2]; 12] = if mode == MicrokernelAccumMode::DirectAccum {
-            std::array::from_fn(|r| {
-                [
-                    _mm512_loadu_ps(c_ptr.add(r * 32)),
-                    _mm512_loadu_ps(c_ptr.add(r * 32 + 16)),
-                ]
-            })
+        let [
+            mut c00,
+            mut c01,
+            mut c10,
+            mut c11,
+            mut c20,
+            mut c21,
+            mut c30,
+            mut c31,
+            mut c40,
+            mut c41,
+            mut c50,
+            mut c51,
+            mut c60,
+            mut c61,
+            mut c70,
+            mut c71,
+            mut c80,
+            mut c81,
+            mut c90,
+            mut c91,
+            mut ca0,
+            mut ca1,
+            mut cb0,
+            mut cb1,
+        ] = if mode == MicrokernelAccumMode::DirectAccum {
+            std::array::from_fn(|i| _mm512_loadu_ps(c_ptr.add(i * 16)))
         } else {
-            let z = _mm512_setzero_ps();
-            [[z, z]; 12]
+            [_mm512_setzero_ps(); 24]
         };
 
         for kp in 0..kc_pairs {
@@ -2707,37 +3071,85 @@ unsafe fn microkernel_x86_avx512_fma_bf16_pair_12x32_mode(
             let b_ptr = rhs_pairs.add(kp * 32);
             let b0_raw = _mm512_loadu_si512(b_ptr.cast());
             let b1_raw = _mm512_loadu_si512(b_ptr.add(16).cast());
-            let b0_even = _mm512_castsi512_ps(_mm512_slli_epi32::<16>(_mm512_cvtepu16_epi32(
-                _mm512_castsi512_si256(_mm512_permutexvar_epi16(even_idx, b0_raw)),
-            )));
-            let b0_odd = _mm512_castsi512_ps(_mm512_slli_epi32::<16>(_mm512_cvtepu16_epi32(
-                _mm512_castsi512_si256(_mm512_permutexvar_epi16(odd_idx, b0_raw)),
-            )));
-            let b1_even = _mm512_castsi512_ps(_mm512_slli_epi32::<16>(_mm512_cvtepu16_epi32(
-                _mm512_castsi512_si256(_mm512_permutexvar_epi16(even_idx, b1_raw)),
-            )));
-            let b1_odd = _mm512_castsi512_ps(_mm512_slli_epi32::<16>(_mm512_cvtepu16_epi32(
-                _mm512_castsi512_si256(_mm512_permutexvar_epi16(odd_idx, b1_raw)),
-            )));
+            let b0_even = _mm512_castsi512_ps(_mm512_slli_epi32::<16>(b0_raw));
+            let b0_odd = _mm512_castsi512_ps(_mm512_and_si512(b0_raw, hi_mask));
+            let b1_even = _mm512_castsi512_ps(_mm512_slli_epi32::<16>(b1_raw));
+            let b1_odd = _mm512_castsi512_ps(_mm512_and_si512(b1_raw, hi_mask));
 
-            for (r, [c0, c1]) in rows.iter_mut().enumerate() {
-                let ap = *a_ptr.add(r);
-                let a_even = _mm512_set1_ps(f32::from_bits(ap << 16));
-                let a_odd = _mm512_set1_ps(f32::from_bits(ap & 0xFFFF_0000));
-                *c0 = _mm512_fmadd_ps(a_odd, b0_odd, _mm512_fmadd_ps(a_even, b0_even, *c0));
-                *c1 = _mm512_fmadd_ps(a_odd, b1_odd, _mm512_fmadd_ps(a_even, b1_even, *c1));
-            }
+            let ap0 = *a_ptr;
+            let ae0 = _mm512_set1_ps(f32::from_bits(ap0 << 16));
+            let ao0 = _mm512_set1_ps(f32::from_bits(ap0 & 0xFFFF_0000));
+            c00 = _mm512_fmadd_ps(ao0, b0_odd, _mm512_fmadd_ps(ae0, b0_even, c00));
+            c01 = _mm512_fmadd_ps(ao0, b1_odd, _mm512_fmadd_ps(ae0, b1_even, c01));
+            let ap1 = *a_ptr.add(1);
+            let ae1 = _mm512_set1_ps(f32::from_bits(ap1 << 16));
+            let ao1 = _mm512_set1_ps(f32::from_bits(ap1 & 0xFFFF_0000));
+            c10 = _mm512_fmadd_ps(ao1, b0_odd, _mm512_fmadd_ps(ae1, b0_even, c10));
+            c11 = _mm512_fmadd_ps(ao1, b1_odd, _mm512_fmadd_ps(ae1, b1_even, c11));
+            let ap2 = *a_ptr.add(2);
+            let ae2 = _mm512_set1_ps(f32::from_bits(ap2 << 16));
+            let ao2 = _mm512_set1_ps(f32::from_bits(ap2 & 0xFFFF_0000));
+            c20 = _mm512_fmadd_ps(ao2, b0_odd, _mm512_fmadd_ps(ae2, b0_even, c20));
+            c21 = _mm512_fmadd_ps(ao2, b1_odd, _mm512_fmadd_ps(ae2, b1_even, c21));
+            let ap3 = *a_ptr.add(3);
+            let ae3 = _mm512_set1_ps(f32::from_bits(ap3 << 16));
+            let ao3 = _mm512_set1_ps(f32::from_bits(ap3 & 0xFFFF_0000));
+            c30 = _mm512_fmadd_ps(ao3, b0_odd, _mm512_fmadd_ps(ae3, b0_even, c30));
+            c31 = _mm512_fmadd_ps(ao3, b1_odd, _mm512_fmadd_ps(ae3, b1_even, c31));
+            let ap4 = *a_ptr.add(4);
+            let ae4 = _mm512_set1_ps(f32::from_bits(ap4 << 16));
+            let ao4 = _mm512_set1_ps(f32::from_bits(ap4 & 0xFFFF_0000));
+            c40 = _mm512_fmadd_ps(ao4, b0_odd, _mm512_fmadd_ps(ae4, b0_even, c40));
+            c41 = _mm512_fmadd_ps(ao4, b1_odd, _mm512_fmadd_ps(ae4, b1_even, c41));
+            let ap5 = *a_ptr.add(5);
+            let ae5 = _mm512_set1_ps(f32::from_bits(ap5 << 16));
+            let ao5 = _mm512_set1_ps(f32::from_bits(ap5 & 0xFFFF_0000));
+            c50 = _mm512_fmadd_ps(ao5, b0_odd, _mm512_fmadd_ps(ae5, b0_even, c50));
+            c51 = _mm512_fmadd_ps(ao5, b1_odd, _mm512_fmadd_ps(ae5, b1_even, c51));
+            let ap6 = *a_ptr.add(6);
+            let ae6 = _mm512_set1_ps(f32::from_bits(ap6 << 16));
+            let ao6 = _mm512_set1_ps(f32::from_bits(ap6 & 0xFFFF_0000));
+            c60 = _mm512_fmadd_ps(ao6, b0_odd, _mm512_fmadd_ps(ae6, b0_even, c60));
+            c61 = _mm512_fmadd_ps(ao6, b1_odd, _mm512_fmadd_ps(ae6, b1_even, c61));
+            let ap7 = *a_ptr.add(7);
+            let ae7 = _mm512_set1_ps(f32::from_bits(ap7 << 16));
+            let ao7 = _mm512_set1_ps(f32::from_bits(ap7 & 0xFFFF_0000));
+            c70 = _mm512_fmadd_ps(ao7, b0_odd, _mm512_fmadd_ps(ae7, b0_even, c70));
+            c71 = _mm512_fmadd_ps(ao7, b1_odd, _mm512_fmadd_ps(ae7, b1_even, c71));
+            let ap8 = *a_ptr.add(8);
+            let ae8 = _mm512_set1_ps(f32::from_bits(ap8 << 16));
+            let ao8 = _mm512_set1_ps(f32::from_bits(ap8 & 0xFFFF_0000));
+            c80 = _mm512_fmadd_ps(ao8, b0_odd, _mm512_fmadd_ps(ae8, b0_even, c80));
+            c81 = _mm512_fmadd_ps(ao8, b1_odd, _mm512_fmadd_ps(ae8, b1_even, c81));
+            let ap9 = *a_ptr.add(9);
+            let ae9 = _mm512_set1_ps(f32::from_bits(ap9 << 16));
+            let ao9 = _mm512_set1_ps(f32::from_bits(ap9 & 0xFFFF_0000));
+            c90 = _mm512_fmadd_ps(ao9, b0_odd, _mm512_fmadd_ps(ae9, b0_even, c90));
+            c91 = _mm512_fmadd_ps(ao9, b1_odd, _mm512_fmadd_ps(ae9, b1_even, c91));
+            let apa = *a_ptr.add(10);
+            let aea = _mm512_set1_ps(f32::from_bits(apa << 16));
+            let aoa = _mm512_set1_ps(f32::from_bits(apa & 0xFFFF_0000));
+            ca0 = _mm512_fmadd_ps(aoa, b0_odd, _mm512_fmadd_ps(aea, b0_even, ca0));
+            ca1 = _mm512_fmadd_ps(aoa, b1_odd, _mm512_fmadd_ps(aea, b1_even, ca1));
+            let apb = *a_ptr.add(11);
+            let aeb = _mm512_set1_ps(f32::from_bits(apb << 16));
+            let aob = _mm512_set1_ps(f32::from_bits(apb & 0xFFFF_0000));
+            cb0 = _mm512_fmadd_ps(aob, b0_odd, _mm512_fmadd_ps(aeb, b0_even, cb0));
+            cb1 = _mm512_fmadd_ps(aob, b1_odd, _mm512_fmadd_ps(aeb, b1_even, cb1));
         }
 
-        for (r, &[c0, c1]) in rows.iter().enumerate() {
-            let d0 = c_ptr.add(r * 32);
-            let d1 = c_ptr.add(r * 32 + 16);
-            if mode == MicrokernelAccumMode::BlockAccum {
-                _mm512_storeu_ps(d0, _mm512_add_ps(_mm512_loadu_ps(d0), c0));
-                _mm512_storeu_ps(d1, _mm512_add_ps(_mm512_loadu_ps(d1), c1));
-            } else {
-                _mm512_storeu_ps(d0, c0);
-                _mm512_storeu_ps(d1, c1);
+        let out_regs = [
+            c00, c01, c10, c11, c20, c21, c30, c31, c40, c41, c50, c51, c60, c61, c70, c71, c80,
+            c81, c90, c91, ca0, ca1, cb0, cb1,
+        ];
+        if mode == MicrokernelAccumMode::BlockAccum {
+            for (i, &reg) in out_regs.iter().enumerate() {
+                let dst = c_ptr.add(i * 16);
+                _mm512_storeu_ps(dst, _mm512_add_ps(_mm512_loadu_ps(dst), reg));
+            }
+        } else {
+            for (i, &reg) in out_regs.iter().enumerate() {
+                _mm512_storeu_ps(c_ptr.add(i * 16), reg);
             }
         }
     }
@@ -2952,7 +3364,8 @@ unsafe fn microkernel_x86_avx512f_bf16_pair_12x32_mode(
 }
 
 /// `x86_64` `AVX2` + `FMA` (`_mm256_fmadd_ps`) `12x32` `bf16x2` unpack-FMA micro-kernel tiled into
-/// four zero-spill `6x16` (`12` `ymm` accumulator) quadrants for AMD Milan Cloud TPU hosts (`v5litepod-4`).
+/// six zero-spill `4x16` (`8` `ymm` accumulators + `4` `RHS` `ymm`s + `2` `LHS` `ymm`s + `1` mask =
+/// `15 <= 16` `ymm` registers) register blocks for AMD Milan Cloud TPU hosts (`v5litepod-4`).
 ///
 /// # Arguments
 ///
@@ -2983,22 +3396,30 @@ unsafe fn microkernel_x86_avx2_bf16_pair_12x32_mode(
 
     let c_ptr = c_tile.as_mut_ptr();
     let hi_mask = _mm256_set1_epi32(i32::from_ne_bytes(0xFFFF_0000_u32.to_ne_bytes()));
-    // SAFETY: Each `(row_base, col_base)` quadrant touches 6 rows x 16 cols inside `[f32; 384]`.
+    // SAFETY: Each `(row_base, col_base)` block touches 4 rows x 16 cols inside `[f32; 384]`.
     unsafe {
-        for row_base in [0_usize, 6_usize] {
+        for row_base in [0_usize, 4_usize, 8_usize] {
             for col_base in [0_usize, 16_usize] {
-                let mut rows: [[_; 2]; 6] = if mode == MicrokernelAccumMode::DirectAccum {
-                    std::array::from_fn(|r| {
-                        let base = (row_base + r) * 32 + col_base;
-                        [
-                            _mm256_loadu_ps(c_ptr.add(base)),
-                            _mm256_loadu_ps(c_ptr.add(base + 8)),
-                        ]
-                    })
-                } else {
-                    let z = _mm256_setzero_ps();
-                    [[z, z]; 6]
-                };
+                let (mut c00, mut c01, mut c10, mut c11, mut c20, mut c21, mut c30, mut c31) =
+                    if mode == MicrokernelAccumMode::DirectAccum {
+                        let b0 = row_base * 32 + col_base;
+                        let b1 = (row_base + 1) * 32 + col_base;
+                        let b2 = (row_base + 2) * 32 + col_base;
+                        let b3 = (row_base + 3) * 32 + col_base;
+                        (
+                            _mm256_loadu_ps(c_ptr.add(b0)),
+                            _mm256_loadu_ps(c_ptr.add(b0 + 8)),
+                            _mm256_loadu_ps(c_ptr.add(b1)),
+                            _mm256_loadu_ps(c_ptr.add(b1 + 8)),
+                            _mm256_loadu_ps(c_ptr.add(b2)),
+                            _mm256_loadu_ps(c_ptr.add(b2 + 8)),
+                            _mm256_loadu_ps(c_ptr.add(b3)),
+                            _mm256_loadu_ps(c_ptr.add(b3 + 8)),
+                        )
+                    } else {
+                        let z = _mm256_setzero_ps();
+                        (z, z, z, z, z, z, z, z)
+                    };
 
                 for kp in 0..kc_pairs {
                     let a_ptr = lhs_pairs.add(kp * 12 + row_base);
@@ -3010,25 +3431,47 @@ unsafe fn microkernel_x86_avx2_bf16_pair_12x32_mode(
                     let b1_even = _mm256_castsi256_ps(_mm256_slli_epi32(b1_raw, 16));
                     let b1_odd = _mm256_castsi256_ps(_mm256_and_si256(b1_raw, hi_mask));
 
-                    for (r, [c0, c1]) in rows.iter_mut().enumerate() {
-                        let ap = *a_ptr.add(r);
-                        let a_even = _mm256_set1_ps(f32::from_bits(ap << 16));
-                        let a_odd = _mm256_set1_ps(f32::from_bits(ap & 0xFFFF_0000));
-                        *c0 = _mm256_fmadd_ps(a_odd, b0_odd, _mm256_fmadd_ps(a_even, b0_even, *c0));
-                        *c1 = _mm256_fmadd_ps(a_odd, b1_odd, _mm256_fmadd_ps(a_even, b1_even, *c1));
-                    }
+                    let ap0 = *a_ptr;
+                    let ae0 = _mm256_set1_ps(f32::from_bits(ap0 << 16));
+                    let ao0 = _mm256_set1_ps(f32::from_bits(ap0 & 0xFFFF_0000));
+                    c00 = _mm256_fmadd_ps(ao0, b0_odd, _mm256_fmadd_ps(ae0, b0_even, c00));
+                    c01 = _mm256_fmadd_ps(ao0, b1_odd, _mm256_fmadd_ps(ae0, b1_even, c01));
+
+                    let ap1 = *a_ptr.add(1);
+                    let ae1 = _mm256_set1_ps(f32::from_bits(ap1 << 16));
+                    let ao1 = _mm256_set1_ps(f32::from_bits(ap1 & 0xFFFF_0000));
+                    c10 = _mm256_fmadd_ps(ao1, b0_odd, _mm256_fmadd_ps(ae1, b0_even, c10));
+                    c11 = _mm256_fmadd_ps(ao1, b1_odd, _mm256_fmadd_ps(ae1, b1_even, c11));
+
+                    let ap2 = *a_ptr.add(2);
+                    let ae2 = _mm256_set1_ps(f32::from_bits(ap2 << 16));
+                    let ao2 = _mm256_set1_ps(f32::from_bits(ap2 & 0xFFFF_0000));
+                    c20 = _mm256_fmadd_ps(ao2, b0_odd, _mm256_fmadd_ps(ae2, b0_even, c20));
+                    c21 = _mm256_fmadd_ps(ao2, b1_odd, _mm256_fmadd_ps(ae2, b1_even, c21));
+
+                    let ap3 = *a_ptr.add(3);
+                    let ae3 = _mm256_set1_ps(f32::from_bits(ap3 << 16));
+                    let ao3 = _mm256_set1_ps(f32::from_bits(ap3 & 0xFFFF_0000));
+                    c30 = _mm256_fmadd_ps(ao3, b0_odd, _mm256_fmadd_ps(ae3, b0_even, c30));
+                    c31 = _mm256_fmadd_ps(ao3, b1_odd, _mm256_fmadd_ps(ae3, b1_even, c31));
                 }
 
-                for (r, &[c0, c1]) in rows.iter().enumerate() {
+                let row_regs = [
+                    (0_usize, c00, c01),
+                    (1, c10, c11),
+                    (2, c20, c21),
+                    (3, c30, c31),
+                ];
+                for (r, r_lo, r_hi) in row_regs {
                     let base = (row_base + r) * 32 + col_base;
                     let d0 = c_ptr.add(base);
                     let d1 = c_ptr.add(base + 8);
                     if mode == MicrokernelAccumMode::BlockAccum {
-                        _mm256_storeu_ps(d0, _mm256_add_ps(_mm256_loadu_ps(d0), c0));
-                        _mm256_storeu_ps(d1, _mm256_add_ps(_mm256_loadu_ps(d1), c1));
+                        _mm256_storeu_ps(d0, _mm256_add_ps(_mm256_loadu_ps(d0), r_lo));
+                        _mm256_storeu_ps(d1, _mm256_add_ps(_mm256_loadu_ps(d1), r_hi));
                     } else {
-                        _mm256_storeu_ps(d0, c0);
-                        _mm256_storeu_ps(d1, c1);
+                        _mm256_storeu_ps(d0, r_lo);
+                        _mm256_storeu_ps(d1, r_hi);
                     }
                 }
             }
@@ -3177,6 +3620,582 @@ pub fn dispatch_bfmmla_2x4x2_tile(
             b_4x2_colmajor,
             c_2x2,
         );
+    }
+}
+
+/// Executes a single `ARMv8.6-A` `bfmmla` (`2x4x2` `BF16 -> F32`) vector matrix multiply-accumulate.
+///
+/// # Arguments
+///
+/// * `acc` - Current `2x2` `float32x4_t` accumulator quadrant.
+/// * `va` - Two rows of `4` `bf16` values (`uint32x4_t`).
+/// * `vb` - Two columns of `4` `bf16` values (`uint32x4_t`).
+///
+/// # Safety
+///
+/// Caller must verify `neon` and `bf16` (`FEAT_BF16`) on `aarch64`.
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon,bf16")]
+#[inline]
+unsafe fn aarch64_bfmmla_quad(
+    mut acc: std::arch::aarch64::float32x4_t,
+    va: std::arch::aarch64::uint32x4_t,
+    vb: std::arch::aarch64::uint32x4_t,
+) -> std::arch::aarch64::float32x4_t {
+    // SAFETY: `neon,bf16` target feature is enabled by caller verification.
+    unsafe {
+        core::arch::asm!(
+            "bfmmla {acc:v}.4s, {va:v}.8h, {vb:v}.8h",
+            acc = inout(vreg) acc,
+            va = in(vreg) va,
+            vb = in(vreg) vb,
+            options(pure, nomem, nostack),
+        );
+    }
+    acc
+}
+
+/// De-interleaves two adjacent `2x2` `BFMMLA` quadrants `(q_left, q_right)` into two contiguous
+/// `4`-element `f32` row vectors `(row_even, row_odd)` in registers (`vuzp1q_f64` / `vuzp2q_f64`).
+///
+/// Note that this `2x2` 64-bit block transpose is an exact involution, so applying it to
+/// `(row_even, row_odd)` also reconstructs `(q_left, q_right)`.
+///
+/// # Arguments
+///
+/// * `q_left` - Left `2x2` quadrant `[r0c0, r0c1, r1c0, r1c1]`.
+/// * `q_right` - Right `2x2` quadrant `[r0c2, r0c3, r1c2, r1c3]`.
+///
+/// # Safety
+///
+/// Caller must ensure `neon` is enabled on `aarch64`.
+#[cfg(target_arch = "aarch64")]
+#[inline]
+unsafe fn transpose_bfmmla_quad_pair(
+    q_left: std::arch::aarch64::float32x4_t,
+    q_right: std::arch::aarch64::float32x4_t,
+) -> (
+    std::arch::aarch64::float32x4_t,
+    std::arch::aarch64::float32x4_t,
+) {
+    use std::arch::aarch64::{
+        vreinterpretq_f32_f64, vreinterpretq_f64_f32, vuzp1q_f64, vuzp2q_f64,
+    };
+    // SAFETY: Caller verified `neon` feature availability on `aarch64`; register-only 128-bit
+    // vector reinterprets and 64-bit lane unzips perform no memory dereferences.
+    unsafe {
+        let l64 = vreinterpretq_f64_f32(q_left);
+        let r64 = vreinterpretq_f64_f32(q_right);
+        (
+            vreinterpretq_f32_f64(vuzp1q_f64(l64, r64)),
+            vreinterpretq_f32_f64(vuzp2q_f64(l64, r64)),
+        )
+    }
+}
+
+/// Zero-spill `aarch64` `ARMv8.6-A` `FEAT_BF16` (`BFMMLA`) `8x16` (`Tile8x16ZeroSpill`) micro-kernel.
+///
+/// Executes two `8x8` column halves holding `16` `2x2` `float32x4_t` quadrants (`v0..v15`),
+/// `4` `bfloat16x8_t` `A` vectors (`v16..v19`), and `4` `bfloat16x8_t` `B` vectors (`v20..v23`)
+/// = **`24 <= 32` NEON registers (`100%` in registers, zero stack spills)**, retiring `16` `bfmmla`
+/// (`512` FLOPs) per `8` `ldr q` loads.
+///
+/// # Arguments
+///
+/// * `lhs_quads` - Pointer to packed `[kc_quads, 4_row_pairs, 4_u32]` (`16` `u32`/quad) left-hand panel.
+/// * `rhs_quads` - Pointer to packed `[kc_quads, 2_col_halves, 4_col_pairs, 4_u32]` (`32` `u32`/quad) right-hand panel.
+/// * `kc_quads` - Number of `4`-element `BF16` contraction quads (`ceil(kc / 4)`).
+/// * `mode` - [`MicrokernelAccumMode`] governing register zero-init vs load/add epilogue.
+/// * `c_tile` - Mutable `8 x 16` (`128`-element) row-major `f32` output tile.
+///
+/// # Safety
+///
+/// Caller must verify `neon,bf16`, `lhs_quads` must have `>= kc_quads * 16` readable `u32` words,
+/// and `rhs_quads` must have `>= kc_quads * 32` readable `u32` words.
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon,bf16")]
+unsafe fn microkernel_aarch64_bfmmla_8x16_hw(
+    lhs_quads: *const u32,
+    rhs_quads: *const u32,
+    kc_quads: usize,
+    mode: MicrokernelAccumMode,
+    c_tile: &mut [f32; 128],
+) {
+    use std::arch::aarch64::{vaddq_f32, vdupq_n_f32, vld1q_f32, vld1q_u32, vst1q_f32};
+
+    let c_ptr = c_tile.as_mut_ptr();
+    // SAFETY: Each `col_half` (`0` for cols `0..7`, `1` for cols `8..15`) accesses disjoint slices of `[f32; 128]`.
+    unsafe {
+        for col_half in [0_usize, 1_usize] {
+            let col_off = col_half * 8;
+            let (
+                mut q00,
+                mut q01,
+                mut q02,
+                mut q03,
+                mut q10,
+                mut q11,
+                mut q12,
+                mut q13,
+                mut q20,
+                mut q21,
+                mut q22,
+                mut q23,
+                mut q30,
+                mut q31,
+                mut q32,
+                mut q33,
+            ) = if mode == MicrokernelAccumMode::DirectAccum {
+                let load_rp = |rp: usize| {
+                    let r0 = c_ptr.add((rp * 2) * 16 + col_off);
+                    let r1 = c_ptr.add((rp * 2 + 1) * 16 + col_off);
+                    let (ql0, ql1) = transpose_bfmmla_quad_pair(vld1q_f32(r0), vld1q_f32(r1));
+                    let (qh0, qh1) =
+                        transpose_bfmmla_quad_pair(vld1q_f32(r0.add(4)), vld1q_f32(r1.add(4)));
+                    (ql0, ql1, qh0, qh1)
+                };
+                let (a0, a1, a2, a3) = load_rp(0);
+                let (b0, b1, b2, b3) = load_rp(1);
+                let (c0, c1, c2, c3) = load_rp(2);
+                let (d0, d1, d2, d3) = load_rp(3);
+                (
+                    a0, a1, a2, a3, b0, b1, b2, b3, c0, c1, c2, c3, d0, d1, d2, d3,
+                )
+            } else {
+                let z = vdupq_n_f32(0.0);
+                (z, z, z, z, z, z, z, z, z, z, z, z, z, z, z, z)
+            };
+
+            let b_half_off = col_half * 16;
+            for kq in 0..kc_quads {
+                let a_ptr = lhs_quads.add(kq * 16);
+                let b_ptr = rhs_quads.add(kq * 32 + b_half_off);
+                let a0 = vld1q_u32(a_ptr);
+                let a1 = vld1q_u32(a_ptr.add(4));
+                let a2 = vld1q_u32(a_ptr.add(8));
+                let a3 = vld1q_u32(a_ptr.add(12));
+                let b0 = vld1q_u32(b_ptr);
+                let b1 = vld1q_u32(b_ptr.add(4));
+                let b2 = vld1q_u32(b_ptr.add(8));
+                let b3 = vld1q_u32(b_ptr.add(12));
+
+                q00 = aarch64_bfmmla_quad(q00, a0, b0);
+                q01 = aarch64_bfmmla_quad(q01, a0, b1);
+                q02 = aarch64_bfmmla_quad(q02, a0, b2);
+                q03 = aarch64_bfmmla_quad(q03, a0, b3);
+
+                q10 = aarch64_bfmmla_quad(q10, a1, b0);
+                q11 = aarch64_bfmmla_quad(q11, a1, b1);
+                q12 = aarch64_bfmmla_quad(q12, a1, b2);
+                q13 = aarch64_bfmmla_quad(q13, a1, b3);
+
+                q20 = aarch64_bfmmla_quad(q20, a2, b0);
+                q21 = aarch64_bfmmla_quad(q21, a2, b1);
+                q22 = aarch64_bfmmla_quad(q22, a2, b2);
+                q23 = aarch64_bfmmla_quad(q23, a2, b3);
+
+                q30 = aarch64_bfmmla_quad(q30, a3, b0);
+                q31 = aarch64_bfmmla_quad(q31, a3, b1);
+                q32 = aarch64_bfmmla_quad(q32, a3, b2);
+                q33 = aarch64_bfmmla_quad(q33, a3, b3);
+            }
+
+            let quads = [
+                (0_usize, q00, q01, q02, q03),
+                (1, q10, q11, q12, q13),
+                (2, q20, q21, q22, q23),
+                (3, q30, q31, q32, q33),
+            ];
+            for (rp, ql0, ql1, qh0, qh1) in quads {
+                let (r0_lo, r1_lo) = transpose_bfmmla_quad_pair(ql0, ql1);
+                let (r0_hi, r1_hi) = transpose_bfmmla_quad_pair(qh0, qh1);
+                let d0 = c_ptr.add((rp * 2) * 16 + col_off);
+                let d1 = c_ptr.add((rp * 2 + 1) * 16 + col_off);
+                if mode == MicrokernelAccumMode::BlockAccum {
+                    vst1q_f32(d0, vaddq_f32(vld1q_f32(d0), r0_lo));
+                    vst1q_f32(d0.add(4), vaddq_f32(vld1q_f32(d0.add(4)), r0_hi));
+                    vst1q_f32(d1, vaddq_f32(vld1q_f32(d1), r1_lo));
+                    vst1q_f32(d1.add(4), vaddq_f32(vld1q_f32(d1.add(4)), r1_hi));
+                } else {
+                    vst1q_f32(d0, r0_lo);
+                    vst1q_f32(d0.add(4), r0_hi);
+                    vst1q_f32(d1, r1_lo);
+                    vst1q_f32(d1.add(4), r1_hi);
+                }
+            }
+        }
+    }
+}
+
+/// Zero-spill single-pass `aarch64` `ARMv8.6-A` `FEAT_BF16` (`BFMMLA`) `4x16` (`Tile4x16SkinnyM`)
+/// micro-kernel for small-batch (`m <= 4`) autoregressive decode projections (`16` accumulators +
+/// `2` `A` vectors + `8` `B` vectors = `26 <= 32` NEON registers in a single pass).
+///
+/// # Arguments
+///
+/// * `lhs_quads` - Pointer to packed `[kc_quads, 4_row_pairs, 4_u32]` (`16` `u32`/quad, reading first `8` `u32`/quad).
+/// * `rhs_quads` - Pointer to packed `[kc_quads, 8_col_pairs, 4_u32]` (`32` `u32`/quad).
+/// * `kc_quads` - Number of `4`-element `BF16` contraction quads (`ceil(kc / 4)`).
+/// * `mode` - [`MicrokernelAccumMode`] governing register zero-init vs load/add epilogue.
+/// * `c_tile` - Mutable `8 x 16` (`128`-element) `f32` output tile (updates top `4 x 16` = `64` floats).
+///
+/// # Safety
+///
+/// Caller must verify `neon,bf16`, `lhs_quads` must have `>= kc_quads * 16` readable `u32` words,
+/// and `rhs_quads` must have `>= kc_quads * 32` readable `u32` words.
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon,bf16")]
+unsafe fn microkernel_aarch64_bfmmla_4x16_skinny_hw(
+    lhs_quads: *const u32,
+    rhs_quads: *const u32,
+    kc_quads: usize,
+    mode: MicrokernelAccumMode,
+    c_tile: &mut [f32; 128],
+) {
+    use std::arch::aarch64::{vaddq_f32, vdupq_n_f32, vld1q_f32, vld1q_u32, vst1q_f32};
+
+    let c_ptr = c_tile.as_mut_ptr();
+    // SAFETY: Updates rows `0..4` (`64` floats) inside `[f32; 128]` with `26` NEON registers.
+    unsafe {
+        let load_half = |rp: usize, col_off: usize| {
+            let r0 = c_ptr.add((rp * 2) * 16 + col_off);
+            let r1 = c_ptr.add((rp * 2 + 1) * 16 + col_off);
+            let (ql0, ql1) = transpose_bfmmla_quad_pair(vld1q_f32(r0), vld1q_f32(r1));
+            let (qh0, qh1) = transpose_bfmmla_quad_pair(vld1q_f32(r0.add(4)), vld1q_f32(r1.add(4)));
+            (ql0, ql1, qh0, qh1)
+        };
+        let (
+            mut q00,
+            mut q01,
+            mut q02,
+            mut q03,
+            mut q04,
+            mut q05,
+            mut q06,
+            mut q07,
+            mut q10,
+            mut q11,
+            mut q12,
+            mut q13,
+            mut q14,
+            mut q15,
+            mut q16,
+            mut q17,
+        ) = if mode == MicrokernelAccumMode::DirectAccum {
+            let (a0, a1, a2, a3) = load_half(0, 0);
+            let (a4, a5, a6, a7) = load_half(0, 8);
+            let (b0, b1, b2, b3) = load_half(1, 0);
+            let (b4, b5, b6, b7) = load_half(1, 8);
+            (
+                a0, a1, a2, a3, a4, a5, a6, a7, b0, b1, b2, b3, b4, b5, b6, b7,
+            )
+        } else {
+            let z = vdupq_n_f32(0.0);
+            (z, z, z, z, z, z, z, z, z, z, z, z, z, z, z, z)
+        };
+
+        for kq in 0..kc_quads {
+            let a_ptr = lhs_quads.add(kq * 16);
+            let b_ptr = rhs_quads.add(kq * 32);
+            let a0 = vld1q_u32(a_ptr);
+            let a1 = vld1q_u32(a_ptr.add(4));
+            let b0 = vld1q_u32(b_ptr);
+            let b1 = vld1q_u32(b_ptr.add(4));
+            let b2 = vld1q_u32(b_ptr.add(8));
+            let b3 = vld1q_u32(b_ptr.add(12));
+            let b4 = vld1q_u32(b_ptr.add(16));
+            let b5 = vld1q_u32(b_ptr.add(20));
+            let b6 = vld1q_u32(b_ptr.add(24));
+            let b7 = vld1q_u32(b_ptr.add(28));
+
+            q00 = aarch64_bfmmla_quad(q00, a0, b0);
+            q01 = aarch64_bfmmla_quad(q01, a0, b1);
+            q02 = aarch64_bfmmla_quad(q02, a0, b2);
+            q03 = aarch64_bfmmla_quad(q03, a0, b3);
+            q04 = aarch64_bfmmla_quad(q04, a0, b4);
+            q05 = aarch64_bfmmla_quad(q05, a0, b5);
+            q06 = aarch64_bfmmla_quad(q06, a0, b6);
+            q07 = aarch64_bfmmla_quad(q07, a0, b7);
+
+            q10 = aarch64_bfmmla_quad(q10, a1, b0);
+            q11 = aarch64_bfmmla_quad(q11, a1, b1);
+            q12 = aarch64_bfmmla_quad(q12, a1, b2);
+            q13 = aarch64_bfmmla_quad(q13, a1, b3);
+            q14 = aarch64_bfmmla_quad(q14, a1, b4);
+            q15 = aarch64_bfmmla_quad(q15, a1, b5);
+            q16 = aarch64_bfmmla_quad(q16, a1, b6);
+            q17 = aarch64_bfmmla_quad(q17, a1, b7);
+        }
+
+        for (rp, col_off, ql0, ql1, qh0, qh1) in [
+            (0_usize, 0_usize, q00, q01, q02, q03),
+            (0, 8, q04, q05, q06, q07),
+            (1, 0, q10, q11, q12, q13),
+            (1, 8, q14, q15, q16, q17),
+        ] {
+            let (r0_lo, r1_lo) = transpose_bfmmla_quad_pair(ql0, ql1);
+            let (r0_hi, r1_hi) = transpose_bfmmla_quad_pair(qh0, qh1);
+            let d0 = c_ptr.add((rp * 2) * 16 + col_off);
+            let d1 = c_ptr.add((rp * 2 + 1) * 16 + col_off);
+            if mode == MicrokernelAccumMode::BlockAccum {
+                vst1q_f32(d0, vaddq_f32(vld1q_f32(d0), r0_lo));
+                vst1q_f32(d0.add(4), vaddq_f32(vld1q_f32(d0.add(4)), r0_hi));
+                vst1q_f32(d1, vaddq_f32(vld1q_f32(d1), r1_lo));
+                vst1q_f32(d1.add(4), vaddq_f32(vld1q_f32(d1.add(4)), r1_hi));
+            } else {
+                vst1q_f32(d0, r0_lo);
+                vst1q_f32(d0.add(4), r0_hi);
+                vst1q_f32(d1, r1_lo);
+                vst1q_f32(d1.add(4), r1_hi);
+            }
+        }
+    }
+}
+
+/// Portable reference twin for `8x16` (`Tile8x16ZeroSpill`) and `4x16` (`Tile4x16SkinnyM`)
+/// `ARMv8.6-A` `BFMMLA` (`2x4x2`) block contractions.
+///
+/// # Arguments
+///
+/// * `shape` - [`BfmmlaRegisterQuadShape`] (`Tile8x16ZeroSpill` = `4` row-pairs, `Tile4x16SkinnyM` = `2` row-pairs).
+/// * `lhs_quads` - Packed `[kc_quads, 4_row_pairs, 4_u32]` left-hand `bf16` quad slice.
+/// * `rhs_quads` - Packed `[kc_quads, 8_col_pairs, 4_u32]` right-hand `bf16` quad slice.
+/// * `kc_quads` - Number of `4`-element `BF16` contraction quads (`ceil(kc / 4)`).
+/// * `c_tile` - Mutable `8 x 16` (`128`-element) row-major `f32` accumulator (`C += A * B`).
+pub fn microkernel_bfmmla_8x16_portable(
+    shape: BfmmlaRegisterQuadShape,
+    lhs_quads: &[u32],
+    rhs_quads: &[u32],
+    kc_quads: usize,
+    c_tile: &mut [f32; 128],
+) {
+    let active_row_pairs = if shape == BfmmlaRegisterQuadShape::Tile4x16SkinnyM {
+        2_usize
+    } else {
+        4_usize
+    };
+    for kq in 0..kc_quads {
+        let a_step = lhs_quads.get(kq * 16..(kq + 1) * 16).unwrap_or(&[]);
+        let b_step = rhs_quads.get(kq * 32..(kq + 1) * 32).unwrap_or(&[]);
+        for rp in 0..active_row_pairs {
+            let Some(a_2x4) = a_step
+                .get(rp * 4..(rp + 1) * 4)
+                .and_then(|s| s.first_chunk::<4>())
+            else {
+                continue;
+            };
+            let r0_base = (rp * 2) * 16;
+            let r1_base = (rp * 2 + 1) * 16;
+            for cp in 0..8_usize {
+                let Some(b_4x2) = b_step
+                    .get(cp * 4..(cp + 1) * 4)
+                    .and_then(|s| s.first_chunk::<4>())
+                else {
+                    continue;
+                };
+                let col = cp * 2;
+                let mut quad = [
+                    c_tile.get(r0_base + col).copied().unwrap_or(0.0),
+                    c_tile.get(r0_base + col + 1).copied().unwrap_or(0.0),
+                    c_tile.get(r1_base + col).copied().unwrap_or(0.0),
+                    c_tile.get(r1_base + col + 1).copied().unwrap_or(0.0),
+                ];
+                microkernel_bfmmla_2x4x2_portable(a_2x4, b_4x2, &mut quad);
+                let [q0, q1, q2, q3] = quad;
+                let mut fallback2 = [0.0_f32; 2];
+                *c_tile
+                    .split_at_mut(r0_base + col)
+                    .1
+                    .first_chunk_mut::<2>()
+                    .unwrap_or(&mut fallback2) = [q0, q1];
+                *c_tile
+                    .split_at_mut(r1_base + col)
+                    .1
+                    .first_chunk_mut::<2>()
+                    .unwrap_or(&mut fallback2) = [q2, q3];
+            }
+        }
+    }
+}
+
+/// Internal `FEAT_BF16`-parameterized `8x16` / `4x16` `BFMMLA` block dispatcher.
+///
+/// # Arguments
+///
+/// * `isa` - Selected [`SimdIsaLevel`].
+/// * `feat_bf16_available` - Runtime `FEAT_BF16` capability flag.
+/// * `shape` - [`BfmmlaRegisterQuadShape`] (`Tile8x16ZeroSpill` or `Tile4x16SkinnyM`).
+/// * `lhs_quads` - Packed `[kc_quads, 16]` left-hand `u32` slice.
+/// * `rhs_quads` - Packed `[kc_quads, 32]` right-hand `u32` slice.
+/// * `kc_quads` - Number of `4`-element `K` quads (`ceil(kc / 4)`).
+/// * `mode` - [`MicrokernelAccumMode`] governing register zero-init vs load/add epilogue.
+/// * `c_tile` - Mutable `8 x 16` (`128`-element) `f32` output tile.
+///
+/// # Errors
+///
+/// Returns [`LibTpuError::SimdKernelShapeMismatch`] if `lhs_quads` or `rhs_quads` is shorter than required.
+///
+/// # Safety
+///
+/// When `feat_bf16_available` is `true` on `aarch64`, the host CPU must support `FEAT_BF16`.
+#[allow(clippy::too_many_arguments)]
+#[inline]
+unsafe fn dispatch_bfmmla_8x16_mode_with_feat(
+    isa: SimdIsaLevel,
+    feat_bf16_available: bool,
+    shape: BfmmlaRegisterQuadShape,
+    lhs_quads: &[u32],
+    rhs_quads: &[u32],
+    kc_quads: usize,
+    mode: MicrokernelAccumMode,
+    c_tile: &mut [f32; 128],
+) -> LibTpuResult<()> {
+    let req_lhs = kc_quads.saturating_mul(16);
+    if lhs_quads.len() < req_lhs {
+        return Err(LibTpuError::SimdKernelShapeMismatch {
+            kernel_name: "bfmmla_8x16_lhs_quads",
+            expected_bytes: req_lhs.saturating_mul(4),
+            actual_bytes: lhs_quads.len().saturating_mul(4),
+        });
+    }
+    let req_rhs = kc_quads.saturating_mul(32);
+    if rhs_quads.len() < req_rhs {
+        return Err(LibTpuError::SimdKernelShapeMismatch {
+            kernel_name: "bfmmla_8x16_rhs_quads",
+            expected_bytes: req_rhs.saturating_mul(4),
+            actual_bytes: rhs_quads.len().saturating_mul(4),
+        });
+    }
+    #[cfg(target_arch = "aarch64")]
+    if isa == SimdIsaLevel::Aarch64NeonBf16 && feat_bf16_available {
+        // SAFETY: Slice bounds verified above and `FEAT_BF16` verified by caller.
+        unsafe {
+            if shape == BfmmlaRegisterQuadShape::Tile4x16SkinnyM {
+                microkernel_aarch64_bfmmla_4x16_skinny_hw(
+                    lhs_quads.as_ptr(),
+                    rhs_quads.as_ptr(),
+                    kc_quads,
+                    mode,
+                    c_tile,
+                );
+            } else {
+                microkernel_aarch64_bfmmla_8x16_hw(
+                    lhs_quads.as_ptr(),
+                    rhs_quads.as_ptr(),
+                    kc_quads,
+                    mode,
+                    c_tile,
+                );
+            }
+        }
+        return Ok(());
+    }
+    let _ = (isa, feat_bf16_available);
+    let active_elems = if shape == BfmmlaRegisterQuadShape::Tile4x16SkinnyM {
+        64_usize
+    } else {
+        128_usize
+    };
+    match mode {
+        MicrokernelAccumMode::DirectAccum => {
+            microkernel_bfmmla_8x16_portable(shape, lhs_quads, rhs_quads, kc_quads, c_tile);
+        }
+        MicrokernelAccumMode::BlockOverwrite => {
+            c_tile.split_at_mut(active_elems).0.fill(0.0_f32);
+            microkernel_bfmmla_8x16_portable(shape, lhs_quads, rhs_quads, kc_quads, c_tile);
+        }
+        MicrokernelAccumMode::BlockAccum => {
+            let mut step = [0.0_f32; 128];
+            microkernel_bfmmla_8x16_portable(shape, lhs_quads, rhs_quads, kc_quads, &mut step);
+            for (d, &s) in c_tile.iter_mut().take(active_elems).zip(step.iter()) {
+                *d += s;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Evaluates one `KC`-bounded zero-spill `8x16` (`Tile8x16ZeroSpill`) or `4x16` (`Tile4x16SkinnyM`)
+/// `ARMv8.6-A` `BFMMLA` (`vbfmmlaq_f32`) block starting from `+0.0` in registers.
+///
+/// # Arguments
+///
+/// * `isa` - Selected [`SimdIsaLevel`] (`ScalarPortable` forces portable twin).
+/// * `shape` - [`BfmmlaRegisterQuadShape`] (`Tile8x16ZeroSpill` or `Tile4x16SkinnyM`).
+/// * `lhs_quads` - Packed `[kc_quads, 16]` left-hand `u32` slice.
+/// * `rhs_quads` - Packed `[kc_quads, 32]` right-hand `u32` slice.
+/// * `kc_quads` - Number of `4`-element `K` quads (`ceil(kc / 4)`).
+/// * `overwrite_dest` - When `true` (`pc_blk == 0`), overwrites `acc_buf`; when `false`, vector-adds onto `acc_buf`.
+/// * `acc_buf` - Mutable `8 x 16` (`128`-element) `f32` stack accumulator tile.
+///
+/// # Errors
+///
+/// Returns [`LibTpuError::SimdKernelShapeMismatch`] if `lhs_quads` or `rhs_quads` is shorter than required.
+#[inline]
+pub fn accumulate_bfmmla_block_8x16_checked(
+    isa: SimdIsaLevel,
+    shape: BfmmlaRegisterQuadShape,
+    lhs_quads: &[u32],
+    rhs_quads: &[u32],
+    kc_quads: usize,
+    overwrite_dest: bool,
+    acc_buf: &mut [f32; 128],
+) -> LibTpuResult<()> {
+    let mode = if overwrite_dest {
+        MicrokernelAccumMode::BlockOverwrite
+    } else {
+        MicrokernelAccumMode::BlockAccum
+    };
+    // SAFETY: `detect_aarch64_feat_bf16()` probes runtime `FEAT_BF16` support on `aarch64`.
+    unsafe {
+        dispatch_bfmmla_8x16_mode_with_feat(
+            isa,
+            detect_aarch64_feat_bf16(),
+            shape,
+            lhs_quads,
+            rhs_quads,
+            kc_quads,
+            mode,
+            acc_buf,
+        )
+    }
+}
+
+/// Dispatches an `8x16` / `4x16` `ARMv8.6-A` `BFMMLA` tile contraction in `DirectAccum` (`C += A * B`) mode.
+///
+/// # Arguments
+///
+/// * `isa` - Selected [`SimdIsaLevel`].
+/// * `shape` - [`BfmmlaRegisterQuadShape`] (`Tile8x16ZeroSpill` or `Tile4x16SkinnyM`).
+/// * `lhs_quads` - Packed `[kc_quads, 16]` left-hand `u32` slice.
+/// * `rhs_quads` - Packed `[kc_quads, 32]` right-hand `u32` slice.
+/// * `kc_quads` - Number of `4`-element `K` quads (`ceil(kc / 4)`).
+/// * `c_tile` - Mutable `8 x 16` (`128`-element) `f32` accumulator tile.
+///
+/// # Errors
+///
+/// Returns [`LibTpuError::SimdKernelShapeMismatch`] if `lhs_quads` or `rhs_quads` is shorter than required.
+#[inline]
+pub fn dispatch_bfmmla_8x16_tile_checked(
+    isa: SimdIsaLevel,
+    shape: BfmmlaRegisterQuadShape,
+    lhs_quads: &[u32],
+    rhs_quads: &[u32],
+    kc_quads: usize,
+    c_tile: &mut [f32; 128],
+) -> LibTpuResult<()> {
+    // SAFETY: `detect_aarch64_feat_bf16()` probes runtime `FEAT_BF16` support on `aarch64`.
+    unsafe {
+        dispatch_bfmmla_8x16_mode_with_feat(
+            isa,
+            detect_aarch64_feat_bf16(),
+            shape,
+            lhs_quads,
+            rhs_quads,
+            kc_quads,
+            MicrokernelAccumMode::DirectAccum,
+            c_tile,
+        )
     }
 }
 
@@ -3925,6 +4944,7 @@ pub fn accumulate_bf16_pair_block_12x32_checked(
 /// # Errors
 ///
 /// Returns [`LibTpuError::SimdKernelShapeMismatch`] if `lhs_panel` or `rhs_panel` is shorter than `kc * mr` / `kc * nr`.
+#[allow(clippy::too_many_lines)]
 #[inline]
 fn dispatch_f32_microkernel_mode(
     isa: SimdIsaLevel,
@@ -3957,7 +4977,7 @@ fn dispatch_f32_microkernel_mode(
             }
             return Ok(());
         }
-        SimdIsaLevel::Aarch64Neon | SimdIsaLevel::Aarch64NeonBf16 => {
+        SimdIsaLevel::Aarch64Neon => {
             #[cfg(target_arch = "aarch64")]
             {
                 let mut fallback96 = [0.0_f32; 96];
@@ -3971,6 +4991,25 @@ fn dispatch_f32_microkernel_mode(
                         kc,
                         mode,
                         c96,
+                    );
+                }
+                return Ok(());
+            }
+        }
+        SimdIsaLevel::Aarch64NeonBf16 => {
+            #[cfg(target_arch = "aarch64")]
+            {
+                let mut fallback128 = [0.0_f32; 128];
+                let c128 = c_buf.first_chunk_mut::<128>().unwrap_or(&mut fallback128);
+                // SAFETY: `validate_microkernel_panel_bounds` verified `lhs_panel.len() >= kc * 8`
+                // and `rhs_panel.len() >= kc * 16`, and `neon` is mandatory on 64-bit `aarch64`.
+                unsafe {
+                    microkernel_aarch64_neon_8x16_mode(
+                        lhs_panel.as_ptr(),
+                        rhs_panel.as_ptr(),
+                        kc,
+                        mode,
+                        c128,
                     );
                 }
                 return Ok(());
@@ -4160,11 +5199,12 @@ pub const fn threefry2x32_scalar_pair(key: [u32; 2], c0: u32, c1: u32) -> (u32, 
 /// * `half_lanes` - Total `(c0, c1)` counter pairs (`M`).
 /// * `output_elems` - Logical output element count (`N <= 2 * M`).
 /// * `out_ptr` - Base pointer to `out` (`len >= output_elems`).
+/// * `partitionable_xor` - True for `jax_threefry_partitionable` (`c0 = idx >> 32, c1 = idx, out = y0 ^ y1`).
 ///
 /// # Safety
 ///
 /// Caller must ensure `neon` is available and `out_ptr` points to a mutable `u32` allocation of
-/// at least `output_elems` elements where `start_counter + block16_count * 16 <= half_lanes`.
+/// at least `output_elems` elements where `start_counter + block16_count * 16 <= output_elems`.
 #[cfg(target_arch = "aarch64")]
 #[target_feature(enable = "neon")]
 #[allow(clippy::cast_possible_truncation, clippy::too_many_lines)]
@@ -4175,6 +5215,7 @@ unsafe fn threefry2x32_planar_neon_blocks16(
     half_lanes: usize,
     output_elems: usize,
     out_ptr: *mut u32,
+    partitionable_xor: bool,
 ) {
     use std::arch::aarch64::{
         uint32x4_t, vaddq_u32, vdupq_n_u32, veorq_u32, vld1q_u32, vorrq_u32, vshlq_n_u32,
@@ -4233,9 +5274,14 @@ unsafe fn threefry2x32_planar_neon_blocks16(
         let mut c1_arr = [0_u32; 16];
         for (lane, (s0, s1)) in c0_arr.iter_mut().zip(c1_arr.iter_mut()).enumerate() {
             let idx0 = base + lane;
-            let idx1 = half_lanes + idx0;
-            *s0 = idx0 as u32;
-            *s1 = if idx1 < output_elems { idx1 as u32 } else { 0 };
+            if partitionable_xor {
+                *s0 = ((idx0 as u64) >> 32) as u32;
+                *s1 = idx0 as u32;
+            } else {
+                let idx1 = half_lanes + idx0;
+                *s0 = idx0 as u32;
+                *s1 = if idx1 < output_elems { idx1 as u32 } else { 0 };
+            }
         }
         // SAFETY: `c0_arr` and `c1_arr` have 16 `u32` elements (`4 x uint32x4_t`).
         let (mut a0, mut a1, mut a2, mut a3, mut b0, mut b1, mut b2, mut b3) = unsafe {
@@ -4281,7 +5327,15 @@ unsafe fn threefry2x32_planar_neon_blocks16(
         neon_round4!(a0, b0, a1, b1, a2, b2, a3, b3, 6, 26);
         neon_inject4!(a0, b0, a1, b1, a2, b2, a3, b3, ks2, ks0.wrapping_add(5));
 
-        if half_lanes + base + 16 <= output_elems {
+        if partitionable_xor {
+            // SAFETY: `base + 16 <= start_counter + block16_count * 16 <= output_elems`.
+            unsafe {
+                vst1q_u32(out_ptr.add(base), veorq_u32(a0, b0));
+                vst1q_u32(out_ptr.add(base + 4), veorq_u32(a1, b1));
+                vst1q_u32(out_ptr.add(base + 8), veorq_u32(a2, b2));
+                vst1q_u32(out_ptr.add(base + 12), veorq_u32(a3, b3));
+            }
+        } else if half_lanes + base + 16 <= output_elems {
             // SAFETY: Both `[base .. base + 16)` and `[half_lanes + base .. half_lanes + base + 16)` are in bounds.
             unsafe {
                 vst1q_u32(out_ptr.add(base), a0);
@@ -4338,6 +5392,7 @@ unsafe fn threefry2x32_planar_neon_blocks16(
 /// * `half_lanes` - Total `(c0, c1)` counter pairs (`M`).
 /// * `output_elems` - Logical output element count (`N <= 2 * M`).
 /// * `out_ptr` - Base pointer to `out` (`len >= output_elems`).
+/// * `partitionable_xor` - True for `jax_threefry_partitionable` (`c0 = idx >> 32, c1 = idx, out = y0 ^ y1`).
 ///
 /// # Safety
 ///
@@ -4356,16 +5411,17 @@ unsafe fn threefry2x32_planar_avx2_blocks32(
     half_lanes: usize,
     output_elems: usize,
     out_ptr: *mut u32,
+    partitionable_xor: bool,
 ) {
     #[cfg(target_arch = "x86")]
     use std::arch::x86::{
         __m256i, _mm256_add_epi32, _mm256_loadu_si256, _mm256_or_si256, _mm256_set1_epi32,
-        _mm256_slli_epi32, _mm256_srli_epi32, _mm256_xor_si256,
+        _mm256_slli_epi32, _mm256_srli_epi32, _mm256_storeu_si256, _mm256_xor_si256,
     };
     #[cfg(target_arch = "x86_64")]
     use std::arch::x86_64::{
         __m256i, _mm256_add_epi32, _mm256_loadu_si256, _mm256_or_si256, _mm256_set1_epi32,
-        _mm256_slli_epi32, _mm256_srli_epi32, _mm256_xor_si256,
+        _mm256_slli_epi32, _mm256_srli_epi32, _mm256_storeu_si256, _mm256_xor_si256,
     };
 
     macro_rules! avx2_pair {
@@ -4417,9 +5473,14 @@ unsafe fn threefry2x32_planar_avx2_blocks32(
         let mut c1_arr = [0_u32; 32];
         for (lane, (s0, s1)) in c0_arr.iter_mut().zip(c1_arr.iter_mut()).enumerate() {
             let idx0 = base + lane;
-            let idx1 = half_lanes + idx0;
-            *s0 = idx0 as u32;
-            *s1 = if idx1 < output_elems { idx1 as u32 } else { 0 };
+            if partitionable_xor {
+                *s0 = ((idx0 as u64) >> 32) as u32;
+                *s1 = idx0 as u32;
+            } else {
+                let idx1 = half_lanes + idx0;
+                *s0 = idx0 as u32;
+                *s1 = if idx1 < output_elems { idx1 as u32 } else { 0 };
+            }
         }
         // SAFETY: `c0_arr` and `c1_arr` contain 32 `u32` elements (`4 x __m256i`).
         let (mut a0, mut a1, mut a2, mut a3, mut b0, mut b1, mut b2, mut b3) = unsafe {
@@ -4467,14 +5528,21 @@ unsafe fn threefry2x32_planar_avx2_blocks32(
 
         // SAFETY: `avx2` verified by caller and `out_ptr` is valid for `output_elems` writes.
         unsafe {
-            store_threefry_avx2_block32(
-                [a0, a1, a2, a3],
-                [b0, b1, b2, b3],
-                base,
-                half_lanes,
-                output_elems,
-                out_ptr,
-            );
+            if partitionable_xor {
+                _mm256_storeu_si256(out_ptr.add(base).cast(), _mm256_xor_si256(a0, b0));
+                _mm256_storeu_si256(out_ptr.add(base + 8).cast(), _mm256_xor_si256(a1, b1));
+                _mm256_storeu_si256(out_ptr.add(base + 16).cast(), _mm256_xor_si256(a2, b2));
+                _mm256_storeu_si256(out_ptr.add(base + 24).cast(), _mm256_xor_si256(a3, b3));
+            } else {
+                store_threefry_avx2_block32(
+                    [a0, a1, a2, a3],
+                    [b0, b1, b2, b3],
+                    base,
+                    half_lanes,
+                    output_elems,
+                    out_ptr,
+                );
+            }
         }
     }
 }
@@ -4567,6 +5635,7 @@ unsafe fn store_threefry_avx2_block32(
 /// * `half_lanes` - Total `(c0, c1)` counter pairs (`M`).
 /// * `output_elems` - Logical output element count (`N <= 2 * M`).
 /// * `out_ptr` - Base pointer to `out` (`len >= output_elems`).
+/// * `partitionable_xor` - True for `jax_threefry_partitionable` (`c0 = idx >> 32, c1 = idx, out = y0 ^ y1`).
 ///
 /// # Safety
 ///
@@ -4574,7 +5643,11 @@ unsafe fn store_threefry_avx2_block32(
 #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
 #[target_feature(enable = "avx512f")]
 #[clippy::msrv = "1.89"]
-#[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
+#[allow(
+    clippy::cast_possible_truncation,
+    clippy::cast_possible_wrap,
+    clippy::too_many_lines
+)]
 unsafe fn threefry2x32_planar_avx512_blocks64(
     key: [u32; 2],
     start_counter: usize,
@@ -4582,16 +5655,17 @@ unsafe fn threefry2x32_planar_avx512_blocks64(
     half_lanes: usize,
     output_elems: usize,
     out_ptr: *mut u32,
+    partitionable_xor: bool,
 ) {
     #[cfg(target_arch = "x86")]
     use std::arch::x86::{
         __m512i, _mm512_add_epi32, _mm512_loadu_si512, _mm512_rolv_epi32, _mm512_set1_epi32,
-        _mm512_xor_si512,
+        _mm512_storeu_si512, _mm512_xor_si512,
     };
     #[cfg(target_arch = "x86_64")]
     use std::arch::x86_64::{
         __m512i, _mm512_add_epi32, _mm512_loadu_si512, _mm512_rolv_epi32, _mm512_set1_epi32,
-        _mm512_xor_si512,
+        _mm512_storeu_si512, _mm512_xor_si512,
     };
 
     macro_rules! avx512_round4 {
@@ -4635,9 +5709,14 @@ unsafe fn threefry2x32_planar_avx512_blocks64(
         let mut c1_arr = [0_u32; 64];
         for (lane, (s0, s1)) in c0_arr.iter_mut().zip(c1_arr.iter_mut()).enumerate() {
             let idx0 = base + lane;
-            let idx1 = half_lanes + idx0;
-            *s0 = idx0 as u32;
-            *s1 = if idx1 < output_elems { idx1 as u32 } else { 0 };
+            if partitionable_xor {
+                *s0 = ((idx0 as u64) >> 32) as u32;
+                *s1 = idx0 as u32;
+            } else {
+                let idx1 = half_lanes + idx0;
+                *s0 = idx0 as u32;
+                *s1 = if idx1 < output_elems { idx1 as u32 } else { 0 };
+            }
         }
         // SAFETY: `c0_arr` and `c1_arr` contain 64 `u32` elements (`4 x __m512i`).
         let (mut a0, mut a1, mut a2, mut a3, mut b0, mut b1, mut b2, mut b3) = unsafe {
@@ -4685,14 +5764,21 @@ unsafe fn threefry2x32_planar_avx512_blocks64(
 
         // SAFETY: `avx512f` verified by caller and `out_ptr` is valid for `output_elems` writes.
         unsafe {
-            store_threefry_avx512_block64(
-                [a0, a1, a2, a3],
-                [b0, b1, b2, b3],
-                base,
-                half_lanes,
-                output_elems,
-                out_ptr,
-            );
+            if partitionable_xor {
+                _mm512_storeu_si512(out_ptr.add(base).cast(), _mm512_xor_si512(a0, b0));
+                _mm512_storeu_si512(out_ptr.add(base + 16).cast(), _mm512_xor_si512(a1, b1));
+                _mm512_storeu_si512(out_ptr.add(base + 32).cast(), _mm512_xor_si512(a2, b2));
+                _mm512_storeu_si512(out_ptr.add(base + 48).cast(), _mm512_xor_si512(a3, b3));
+            } else {
+                store_threefry_avx512_block64(
+                    [a0, a1, a2, a3],
+                    [b0, b1, b2, b3],
+                    base,
+                    half_lanes,
+                    output_elems,
+                    out_ptr,
+                );
+            }
         }
     }
 }
@@ -4790,13 +5876,18 @@ unsafe fn store_threefry_avx512_block64(
 /// * `clamped_out` - Safe slice bound (`output_elems.min(out.len())`).
 /// * `out_ptr` - Base mutable pointer into destination `u32` buffer.
 /// * `isa` - Selected [`SimdIsaLevel`] (`ScalarPortable` forces scalar reference path).
+/// * `partitionable_xor` - True for `jax_threefry_partitionable` (`c0 = idx >> 32, c1 = idx, out = y0 ^ y1`).
 ///
 /// # Safety
 ///
 /// `out_ptr` must reference a valid mutable `[u32; clamped_out]` region and callers across worker
 /// threads must pass disjoint `[start_counter .. start_counter + count)` counter ranges.
-#[allow(clippy::cast_possible_truncation, clippy::too_many_arguments)]
-pub unsafe fn threefry2x32_planar_range_with_isa(
+#[allow(
+    clippy::cast_possible_truncation,
+    clippy::too_many_arguments,
+    clippy::too_many_lines
+)]
+pub unsafe fn threefry2x32_stream_range_with_isa(
     key: [u32; 2],
     start_counter: usize,
     count: usize,
@@ -4805,6 +5896,7 @@ pub unsafe fn threefry2x32_planar_range_with_isa(
     clamped_out: usize,
     out_ptr: *mut u32,
     isa: SimdIsaLevel,
+    partitionable_xor: bool,
 ) {
     let mut done = 0_usize;
     if isa != SimdIsaLevel::ScalarPortable && clamped_out == output_elems {
@@ -4824,6 +5916,7 @@ pub unsafe fn threefry2x32_planar_range_with_isa(
                         half_lanes,
                         output_elems,
                         out_ptr,
+                        partitionable_xor,
                     );
                 }
                 done = blks16 * 16;
@@ -4850,6 +5943,7 @@ pub unsafe fn threefry2x32_planar_range_with_isa(
                             half_lanes,
                             output_elems,
                             out_ptr,
+                            partitionable_xor,
                         );
                     }
                     done = blks64 * 64;
@@ -4876,6 +5970,7 @@ pub unsafe fn threefry2x32_planar_range_with_isa(
                             half_lanes,
                             output_elems,
                             out_ptr,
+                            partitionable_xor,
                         );
                     }
                     done += blks32 * 32;
@@ -4886,20 +5981,150 @@ pub unsafe fn threefry2x32_planar_range_with_isa(
 
     for off in done..count {
         let base = start_counter + off;
-        let idx1 = half_lanes + base;
-        let c1_word = if idx1 < output_elems { idx1 as u32 } else { 0 };
-        let (r0, r1) = threefry2x32_scalar_pair(key, base as u32, c1_word);
-        if base < clamped_out {
-            // SAFETY: `base < clamped_out` is exclusively owned by this counter index.
-            unsafe {
-                *out_ptr.add(base) = r0;
+        if partitionable_xor {
+            let (r0, r1) = threefry2x32_scalar_pair(key, ((base as u64) >> 32) as u32, base as u32);
+            if base < clamped_out {
+                // SAFETY: `base < clamped_out` is exclusively owned by this counter index.
+                unsafe {
+                    *out_ptr.add(base) = r0 ^ r1;
+                }
+            }
+        } else {
+            let idx1 = half_lanes + base;
+            let c1_word = if idx1 < output_elems { idx1 as u32 } else { 0 };
+            let (r0, r1) = threefry2x32_scalar_pair(key, base as u32, c1_word);
+            if base < clamped_out {
+                // SAFETY: `base < clamped_out` is exclusively owned by this counter index.
+                unsafe {
+                    *out_ptr.add(base) = r0;
+                }
+            }
+            if idx1 < clamped_out {
+                // SAFETY: `idx1 < clamped_out` is exclusively owned by this counter index.
+                unsafe {
+                    *out_ptr.add(idx1) = r1;
+                }
             }
         }
-        if idx1 < clamped_out {
-            // SAFETY: `idx1 < clamped_out` is exclusively owned by this counter index.
-            unsafe {
-                *out_ptr.add(idx1) = r1;
-            }
+    }
+}
+
+/// Evaluates a subrange `[start_counter .. start_counter + count)` of planar Threefry `2x32`.
+///
+/// # Arguments
+///
+/// * `key` - 2x32-bit key `[k0, k1]`.
+/// * `start_counter` - First counter pair index (`0..half_lanes`).
+/// * `count` - Number of counter pairs to evaluate.
+/// * `half_lanes` - Total `(c0, c1)` counter pairs `M`.
+/// * `output_elems` - Logical output element count `N` (`<= 2 * M`).
+/// * `clamped_out` - Safe slice bound (`output_elems.min(out.len())`).
+/// * `out_ptr` - Base mutable pointer into destination `u32` buffer.
+/// * `isa` - Selected [`SimdIsaLevel`] (`ScalarPortable` forces scalar reference path).
+///
+/// # Safety
+///
+/// `out_ptr` must reference a valid mutable `[u32; clamped_out]` region and callers across worker
+/// threads must pass disjoint `[start_counter .. start_counter + count)` counter ranges.
+#[inline]
+#[allow(clippy::too_many_arguments)]
+pub unsafe fn threefry2x32_planar_range_with_isa(
+    key: [u32; 2],
+    start_counter: usize,
+    count: usize,
+    half_lanes: usize,
+    output_elems: usize,
+    clamped_out: usize,
+    out_ptr: *mut u32,
+    isa: SimdIsaLevel,
+) {
+    // SAFETY: Forwards exact planar pointer bounds (`partitionable_xor = false`) to `threefry2x32_stream_range_with_isa`.
+    unsafe {
+        threefry2x32_stream_range_with_isa(
+            key,
+            start_counter,
+            count,
+            half_lanes,
+            output_elems,
+            clamped_out,
+            out_ptr,
+            isa,
+            false,
+        );
+    }
+}
+
+/// Evaluates JAX's planar or `jax_threefry_partitionable` (`XorBytes`) Threefry `2x32` stream.
+///
+/// Uses multi-versioned SIMD (`AVX-512F` / `AVX2` / `NEON` / [`SimdIsaLevel::ScalarPortable`])
+/// and NUMA-aware worker threads for streams `>= 16_384` elements.
+///
+/// # Arguments
+///
+/// * `key` - 2x32-bit key `[k0, k1]`.
+/// * `half_lanes` - Number of `(c0, c1)` counter pairs `M` (`output_elems` when `partitionable_xor`).
+/// * `output_elems` - Logical output element count `N`.
+/// * `out` - Destination `u32` slice (`len >= output_elems`).
+/// * `isa_override` - Optional [`SimdIsaLevel`] override (`None` auto-detects host SIMD ISA).
+/// * `partitionable_xor` - True for `jax_threefry_partitionable` (`c0 = idx >> 32, c1 = idx, out = y0 ^ y1`).
+pub fn threefry2x32_stream_u32_with_isa(
+    key: [u32; 2],
+    half_lanes: usize,
+    output_elems: usize,
+    out: &mut [u32],
+    isa_override: Option<SimdIsaLevel>,
+    partitionable_xor: bool,
+) {
+    let clamped_out = output_elems.min(out.len());
+    let lane_total = if partitionable_xor {
+        output_elems
+    } else {
+        half_lanes
+    };
+    if clamped_out == 0 || lane_total == 0 {
+        return;
+    }
+    let isa = SimdIsaLevel::detect_with_override(isa_override);
+    let out_addr = out.as_mut_ptr() as usize;
+    if clamped_out >= 16_384 && lane_total >= 128 {
+        let blocks64 = lane_total.div_ceil(64);
+        super::tiled_gemm::active_gemm_worker_pool().execute_parallel_items(
+            blocks64,
+            16,
+            |b_start, b_cnt| {
+                let c_start = b_start * 64;
+                let c_end = ((b_start + b_cnt) * 64).min(lane_total);
+                let c_count = c_end.saturating_sub(c_start);
+                // SAFETY: Each `64`-counter shard writes strictly disjoint output regions inside `out[..clamped_out]`.
+                unsafe {
+                    threefry2x32_stream_range_with_isa(
+                        key,
+                        c_start,
+                        c_count,
+                        half_lanes,
+                        output_elems,
+                        clamped_out,
+                        out_addr as *mut u32,
+                        isa,
+                        partitionable_xor,
+                    );
+                }
+            },
+        );
+    } else {
+        // SAFETY: Single-threaded evaluation over `out[..clamped_out]`.
+        unsafe {
+            threefry2x32_stream_range_with_isa(
+                key,
+                0,
+                lane_total,
+                half_lanes,
+                output_elems,
+                clamped_out,
+                out_addr as *mut u32,
+                isa,
+                partitionable_xor,
+            );
         }
     }
 }
@@ -4915,6 +6140,7 @@ pub unsafe fn threefry2x32_planar_range_with_isa(
 /// * `output_elems` - Logical output element count `N` (`<= 2 * M`).
 /// * `out` - Destination `u32` slice (`len >= output_elems`).
 /// * `isa_override` - Optional [`SimdIsaLevel`] override (`None` auto-detects host SIMD ISA).
+#[inline]
 pub fn threefry2x32_planar_u32_with_isa(
     key: [u32; 2],
     half_lanes: usize,
@@ -4922,52 +6148,895 @@ pub fn threefry2x32_planar_u32_with_isa(
     out: &mut [u32],
     isa_override: Option<SimdIsaLevel>,
 ) {
-    let clamped_out = output_elems.min(out.len());
-    if clamped_out == 0 || half_lanes == 0 {
-        return;
+    threefry2x32_stream_u32_with_isa(key, half_lanes, output_elems, out, isa_override, false);
+}
+
+/// Computes `x % span` (`span >= 2`, non-power-of-two) without integer division using Daniel
+/// Lemire's exact 32-bit reciprocal multiply-high reduction (`c = floor((2^64 - 1) / span) + 1`).
+///
+/// # Arguments
+///
+/// * `x` - Unsigned 32-bit dividend.
+/// * `recip64` - Precomputed 64-bit reciprocal `(u64::MAX / u64::from(span)).wrapping_add(1)`.
+/// * `span` - Non-power-of-two divisor (`>= 3`).
+#[inline]
+#[must_use]
+#[allow(clippy::cast_possible_truncation)]
+pub const fn lemire_fastmod_u32(x: u32, recip64: u64, span: u32) -> u32 {
+    let lowbits = recip64.wrapping_mul(x as u64);
+    (((lowbits as u128) * (span as u128)) >> 64) as u32
+}
+
+/// Reduces `(hw, lw)` dual Threefry `2x32` words into `minval + (((hw % span) * mult32 + (lw % span)) % span)`
+/// using division-free bitwise masking (for power-of-two `span`) or [`lemire_fastmod_u32`].
+///
+/// # Arguments
+///
+/// * `hw` - High-stream Threefry `u32` word.
+/// * `lw` - Low-stream Threefry `u32` word.
+/// * `minval` - Inclusive lower bound (`i32`).
+/// * `span` - Positive range width (`maxval - minval`, `>= 1`).
+/// * `mult32` - Precomputed `(65536 % span)^2 % span`.
+/// * `recip64` - Precomputed Lemire 64-bit reciprocal for non-power-of-two `span >= 3`.
+#[inline]
+#[must_use]
+#[allow(clippy::cast_possible_wrap, clippy::cast_possible_truncation)]
+pub const fn reduce_dual_randint_lemire_i32(
+    hw: u32,
+    lw: u32,
+    minval: i32,
+    span: u32,
+    mult32: u32,
+    recip64: u64,
+) -> i32 {
+    if span <= 1 {
+        return minval;
     }
-    let isa = SimdIsaLevel::detect_with_override(isa_override);
-    let out_addr = out.as_mut_ptr() as usize;
-    if clamped_out >= 16_384 && half_lanes >= 128 {
-        let blocks64 = half_lanes.div_ceil(64);
-        super::tiled_gemm::active_gemm_worker_pool().execute_parallel_items(
-            blocks64,
-            16,
-            |b_start, b_cnt| {
-                let c_start = b_start * 64;
-                let c_end = ((b_start + b_cnt) * 64).min(half_lanes);
-                let c_count = c_end.saturating_sub(c_start);
-                // SAFETY: Each `64`-counter shard writes strictly disjoint `[c_start..c_end)` and
-                // `[half_lanes + c_start .. half_lanes + c_end)` regions inside `out[..clamped_out]`.
-                unsafe {
-                    threefry2x32_planar_range_with_isa(
-                        key,
-                        c_start,
-                        c_count,
-                        half_lanes,
-                        output_elems,
-                        clamped_out,
-                        out_addr as *mut u32,
-                        isa,
-                    );
-                }
-            },
-        );
+    let off = if span.is_power_of_two() {
+        let mask = span - 1;
+        ((hw & mask).wrapping_mul(mult32)).wrapping_add(lw & mask) & mask
     } else {
-        // SAFETY: Single-threaded evaluation over `out[..clamped_out]`.
+        let h_rem = lemire_fastmod_u32(hw, recip64, span);
+        let l_rem = lemire_fastmod_u32(lw, recip64, span);
+        let sum = (h_rem as u64) * (mult32 as u64) + (l_rem as u64);
+        // `sum <= (span - 1) * (span - 1) + (span - 1) = span * (span - 1)`; when `sum <= u32::MAX`,
+        // a third division-free `lemire_fastmod_u32` handles it directly without 64-bit division!
+        if sum <= (u32::MAX as u64) {
+            lemire_fastmod_u32(sum as u32, recip64, span)
+        } else {
+            (sum % (span as u64)) as u32
+        }
+    };
+    minval.wrapping_add(off as i32)
+}
+
+/// `aarch64` `NEON` 4-lane vectorized Lemire 32-bit multiply-high `randint` range reducer.
+///
+/// # Arguments
+///
+/// * `hi_ptr` - Pointer to `count` high-stream `u32` words (overwritten in place with `i32` outputs).
+/// * `lo_ptr` - Pointer to `count` low-stream `u32` words.
+/// * `count` - Number of contiguous lanes to reduce.
+/// * `minval` - Inclusive lower bound (`i32`).
+/// * `span` - Range span (`>= 1`).
+/// * `mult32` - Precomputed `(65536 % span)^2 % span`.
+/// * `recip64` - Precomputed 64-bit Lemire reciprocal.
+///
+/// # Safety
+///
+/// `hi_ptr` must reference `count` readable/writable 32-bit lanes and `lo_ptr` `count` readable `u32` lanes.
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon")]
+#[allow(
+    clippy::cast_possible_truncation,
+    clippy::cast_possible_wrap,
+    clippy::cast_sign_loss
+)]
+unsafe fn reduce_dual_randint_neon_range(
+    hi_ptr: *mut u32,
+    lo_ptr: *const u32,
+    count: usize,
+    minval: i32,
+    span: u32,
+    mult32: u32,
+    recip64: u64,
+) {
+    use std::arch::aarch64::{vaddq_u32, vandq_u32, vdupq_n_u32, vld1q_u32, vmulq_u32, vst1q_u32};
+    // SAFETY: Caller guarantees `hi_ptr` and `lo_ptr` span `count` valid 32-bit words; NEON is enabled.
+    unsafe {
+        let mut idx = 0_usize;
+        if span <= 1 {
+            let fill = vdupq_n_u32(minval as u32);
+            while idx + 4 <= count {
+                vst1q_u32(hi_ptr.add(idx), fill);
+                idx += 4;
+            }
+        } else if span.is_power_of_two() {
+            let mask_v = vdupq_n_u32(span - 1);
+            let mult_v = vdupq_n_u32(mult32);
+            let min_v = vdupq_n_u32(minval as u32);
+            while idx + 4 <= count {
+                let hw = vandq_u32(vld1q_u32(hi_ptr.add(idx)), mask_v);
+                let lw = vandq_u32(vld1q_u32(lo_ptr.add(idx)), mask_v);
+                let off = vandq_u32(vaddq_u32(vmulq_u32(hw, mult_v), lw), mask_v);
+                vst1q_u32(hi_ptr.add(idx), vaddq_u32(min_v, off));
+                idx += 4;
+            }
+        } else if u32::try_from(u64::from(span) * u64::from(span)).is_ok() {
+            while idx + 4 <= count {
+                let r0 = reduce_dual_randint_lemire_i32(
+                    *hi_ptr.add(idx),
+                    *lo_ptr.add(idx),
+                    minval,
+                    span,
+                    mult32,
+                    recip64,
+                ) as u32;
+                let r1 = reduce_dual_randint_lemire_i32(
+                    *hi_ptr.add(idx + 1),
+                    *lo_ptr.add(idx + 1),
+                    minval,
+                    span,
+                    mult32,
+                    recip64,
+                ) as u32;
+                let r2 = reduce_dual_randint_lemire_i32(
+                    *hi_ptr.add(idx + 2),
+                    *lo_ptr.add(idx + 2),
+                    minval,
+                    span,
+                    mult32,
+                    recip64,
+                ) as u32;
+                let r3 = reduce_dual_randint_lemire_i32(
+                    *hi_ptr.add(idx + 3),
+                    *lo_ptr.add(idx + 3),
+                    minval,
+                    span,
+                    mult32,
+                    recip64,
+                ) as u32;
+                *hi_ptr.add(idx) = r0;
+                *hi_ptr.add(idx + 1) = r1;
+                *hi_ptr.add(idx + 2) = r2;
+                *hi_ptr.add(idx + 3) = r3;
+                idx += 4;
+            }
+        }
+        while idx < count {
+            *hi_ptr.add(idx) = reduce_dual_randint_lemire_i32(
+                *hi_ptr.add(idx),
+                *lo_ptr.add(idx),
+                minval,
+                span,
+                mult32,
+                recip64,
+            ) as u32;
+            idx += 1;
+        }
+    }
+}
+
+/// Evaluates a `[c_start .. c_start + c_count)` shard of dual-stream `(key_hi, key_lo)` Threefry `2x32`
+/// and reduces both `[c_start..c_end)` and `[half_lanes + c_start .. half_lanes + c_end)` in L1 cache
+/// via division-free Lemire 32-bit multiply-high reduction (`Phase 6` §9.1).
+///
+/// # Arguments
+///
+/// * `key_hi` - Split high-stream 2x32-bit Threefry key.
+/// * `key_lo` - Split low-stream 2x32-bit Threefry key.
+/// * `c_start` - First counter index in `0..half_lanes`.
+/// * `c_count` - Number of counter pairs in this shard.
+/// * `half_lanes` - Total `(c0, c1)` counter pairs `M`.
+/// * `output_elems` - Total logical output elements `N`.
+/// * `clamped_out` - Safe writable bound (`<= out.len()`).
+/// * `minval` - Inclusive lower bound (`i32`).
+/// * `span` - Positive range span (`>= 1`).
+/// * `mult32` - Precomputed `(65536 % span)^2 % span`.
+/// * `recip64` - Precomputed Lemire 64-bit reciprocal.
+/// * `out_u32_ptr` - Base pointer to `out` (`*mut u32`).
+/// * `lo_u32_ptr` - Base pointer to scratch `lo` buffer (`*mut u32`).
+/// * `isa` - Selected [`SimdIsaLevel`].
+/// * `partitionable_xor` - True for `jax_threefry_partitionable` (`XorBytes` contiguous lanes).
+///
+/// # Safety
+///
+/// `out_u32_ptr` and `lo_u32_ptr` must span `clamped_out` writable `u32` words and shards must own
+/// disjoint `[c_start .. c_start + c_count)` ranges.
+#[allow(
+    clippy::too_many_arguments,
+    clippy::cast_sign_loss,
+    clippy::cast_possible_wrap
+)]
+unsafe fn eval_randint_shard_in_l1_with_isa(
+    key_hi: [u32; 2],
+    key_lo: [u32; 2],
+    c_start: usize,
+    c_count: usize,
+    half_lanes: usize,
+    output_elems: usize,
+    clamped_out: usize,
+    minval: i32,
+    span: u32,
+    mult32: u32,
+    recip64: u64,
+    out_u32_ptr: *mut u32,
+    lo_u32_ptr: *mut u32,
+    isa: SimdIsaLevel,
+    partitionable_xor: bool,
+) {
+    let mut off = 0_usize;
+    while off < c_count {
+        let tile = (c_count - off).min(256);
+        let t_start = c_start + off;
+        // SAFETY: Disjoint `[t_start .. t_start + tile)` (and `[half_lanes + t_start ..)` when planar) subranges.
         unsafe {
-            threefry2x32_planar_range_with_isa(
-                key,
-                0,
-                half_lanes,
+            threefry2x32_stream_range_with_isa(
+                key_hi,
+                t_start,
+                tile,
                 half_lanes,
                 output_elems,
                 clamped_out,
-                out_addr as *mut u32,
+                out_u32_ptr,
                 isa,
+                partitionable_xor,
             );
+            threefry2x32_stream_range_with_isa(
+                key_lo,
+                t_start,
+                tile,
+                half_lanes,
+                output_elems,
+                clamped_out,
+                lo_u32_ptr,
+                isa,
+                partitionable_xor,
+            );
+            let len0 = clamped_out.saturating_sub(t_start).min(tile);
+            let hi1_base = half_lanes + t_start;
+            let len1 = if partitionable_xor {
+                0
+            } else {
+                clamped_out.saturating_sub(hi1_base).min(tile)
+            };
+            #[cfg(target_arch = "aarch64")]
+            if matches!(
+                isa,
+                SimdIsaLevel::Aarch64Neon | SimdIsaLevel::Aarch64NeonBf16
+            ) {
+                if len0 > 0 {
+                    reduce_dual_randint_neon_range(
+                        out_u32_ptr.add(t_start),
+                        lo_u32_ptr.add(t_start),
+                        len0,
+                        minval,
+                        span,
+                        mult32,
+                        recip64,
+                    );
+                }
+                if len1 > 0 {
+                    reduce_dual_randint_neon_range(
+                        out_u32_ptr.add(hi1_base),
+                        lo_u32_ptr.add(hi1_base),
+                        len1,
+                        minval,
+                        span,
+                        mult32,
+                        recip64,
+                    );
+                }
+                off += tile;
+                continue;
+            }
+            for k in 0..len0 {
+                let idx = t_start + k;
+                *out_u32_ptr.add(idx) = reduce_dual_randint_lemire_i32(
+                    *out_u32_ptr.add(idx),
+                    *lo_u32_ptr.add(idx),
+                    minval,
+                    span,
+                    mult32,
+                    recip64,
+                ) as u32;
+            }
+            for k in 0..len1 {
+                let idx = hi1_base + k;
+                *out_u32_ptr.add(idx) = reduce_dual_randint_lemire_i32(
+                    *out_u32_ptr.add(idx),
+                    *lo_u32_ptr.add(idx),
+                    minval,
+                    span,
+                    mult32,
+                    recip64,
+                ) as u32;
+            }
+        }
+        off += tile;
+    }
+}
+
+thread_local! {
+    /// Reusable per-thread scratch buffer eliminating `256 KiB+` heap churn on warm `randint` steps.
+    static TLS_RANDINT_LO_SCRATCH: std::cell::RefCell<Vec<u32>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Evaluates fused single-launch dual-stream Threefry `2x32` `jax.random.randint` into `out`
+/// using L1-tiled SIMD generation and division-free Lemire 32-bit multiply-high range reduction
+/// (`Phase 6` §9.1).
+///
+/// # Arguments
+///
+/// * `key_hi` - Split high-stream 2x32-bit Threefry key `[k0, k1]`.
+/// * `key_lo` - Split low-stream 2x32-bit Threefry key `[k0, k1]`.
+/// * `half_lanes` - Number of `(c0, c1)` counter pairs `M`.
+/// * `output_elems` - Logical output element count `N` (`<= 2 * M`).
+/// * `minval` - Inclusive lower bound (`i32`).
+/// * `maxval` - Exclusive upper bound (`i32`).
+/// * `out` - Destination `i32` slice (`len >= output_elems`).
+/// * `isa_override` - Optional [`SimdIsaLevel`] override (`None` auto-detects host SIMD).
+/// * `partitionable_xor` - True for `jax_threefry_partitionable` (`XorBytes` contiguous lanes).
+#[allow(
+    clippy::too_many_arguments,
+    clippy::cast_sign_loss,
+    clippy::cast_possible_truncation
+)]
+pub fn threefry2x32_randint_i32_mode_with_isa(
+    key_hi: [u32; 2],
+    key_lo: [u32; 2],
+    half_lanes: usize,
+    output_elems: usize,
+    minval: i32,
+    maxval: i32,
+    out: &mut [i32],
+    isa_override: Option<SimdIsaLevel>,
+    partitionable_xor: bool,
+) {
+    let clamped_out = output_elems.min(out.len());
+    let lane_total = if partitionable_xor {
+        output_elems
+    } else {
+        half_lanes
+    };
+    if clamped_out == 0 || lane_total == 0 {
+        return;
+    }
+    let span: u32 = if maxval <= minval {
+        1
+    } else {
+        (i64::from(maxval) - i64::from(minval)) as u32
+    };
+    let rem16 = 65_536_u32 % span;
+    let mult32 = rem16.wrapping_mul(rem16) % span;
+    let recip64 = if span >= 3 && !span.is_power_of_two() {
+        (u64::MAX / u64::from(span)).wrapping_add(1)
+    } else {
+        0
+    };
+    let isa = SimdIsaLevel::detect_with_override(isa_override);
+    let out_u32_addr = out.as_mut_ptr().cast::<u32>() as usize;
+
+    TLS_RANDINT_LO_SCRATCH.with(|cell| {
+        let mut scratch = cell.borrow_mut();
+        if scratch.len() < clamped_out {
+            scratch.resize(clamped_out, 0_u32);
+        }
+        let lo_u32_addr = scratch.as_mut_ptr() as usize;
+        if clamped_out >= 16_384 && lane_total >= 128 {
+            let blocks64 = lane_total.div_ceil(64);
+            super::tiled_gemm::active_gemm_worker_pool().execute_parallel_items(
+                blocks64,
+                16,
+                |b_start, b_cnt| {
+                    let c_start = b_start * 64;
+                    let c_end = ((b_start + b_cnt) * 64).min(lane_total);
+                    let c_count = c_end.saturating_sub(c_start);
+                    // SAFETY: Disjoint `[c_start..c_end)` (and `[half_lanes + c_start..)` when planar) ranges.
+                    unsafe {
+                        eval_randint_shard_in_l1_with_isa(
+                            key_hi,
+                            key_lo,
+                            c_start,
+                            c_count,
+                            half_lanes,
+                            output_elems,
+                            clamped_out,
+                            minval,
+                            span,
+                            mult32,
+                            recip64,
+                            out_u32_addr as *mut u32,
+                            lo_u32_addr as *mut u32,
+                            isa,
+                            partitionable_xor,
+                        );
+                    }
+                },
+            );
+        } else {
+            // SAFETY: Single-threaded evaluation over `0..lane_total` inside `[..clamped_out]`.
+            unsafe {
+                eval_randint_shard_in_l1_with_isa(
+                    key_hi,
+                    key_lo,
+                    0,
+                    lane_total,
+                    half_lanes,
+                    output_elems,
+                    clamped_out,
+                    minval,
+                    span,
+                    mult32,
+                    recip64,
+                    out_u32_addr as *mut u32,
+                    lo_u32_addr as *mut u32,
+                    isa,
+                    partitionable_xor,
+                );
+            }
+        }
+    });
+}
+
+/// Evaluates fused single-launch dual-stream Threefry `2x32` `jax.random.randint` into `out`
+/// using planar counter semantics (`partitionable_xor = false`).
+///
+/// # Arguments
+///
+/// * `key_hi` - Split high-stream 2x32-bit Threefry key `[k0, k1]`.
+/// * `key_lo` - Split low-stream 2x32-bit Threefry key `[k0, k1]`.
+/// * `half_lanes` - Number of `(c0, c1)` counter pairs `M`.
+/// * `output_elems` - Logical output element count `N` (`<= 2 * M`).
+/// * `minval` - Inclusive lower bound (`i32`).
+/// * `maxval` - Exclusive upper bound (`i32`).
+/// * `out` - Destination `i32` slice (`len >= output_elems`).
+/// * `isa_override` - Optional [`SimdIsaLevel`] override (`None` auto-detects host SIMD).
+#[inline]
+#[allow(clippy::too_many_arguments)]
+pub fn threefry2x32_randint_i32_with_isa(
+    key_hi: [u32; 2],
+    key_lo: [u32; 2],
+    half_lanes: usize,
+    output_elems: usize,
+    minval: i32,
+    maxval: i32,
+    out: &mut [i32],
+    isa_override: Option<SimdIsaLevel>,
+) {
+    threefry2x32_randint_i32_mode_with_isa(
+        key_hi,
+        key_lo,
+        half_lanes,
+        output_elems,
+        minval,
+        maxval,
+        out,
+        isa_override,
+        false,
+    );
+}
+
+/// 16-byte `F4E2M1FN` twice-value (`2 * val`) two's-complement `i8` lookup table:
+/// `[+0, +1, +2, +3, +4, +6, +8, +12, 0, -1, -2, -3, -4, -6, -8, -12]`.
+pub static IRONWOOD_F4E2M1_TWICE_I8_LUT: [u8; 16] = [
+    0, 1, 2, 3, 4, 6, 8, 12, 0, 255, 254, 253, 252, 250, 248, 244,
+];
+
+/// Computes `0.5 * 2^(e8m0_raw - 127) = 2^(e8m0_raw - 128)` via integer exponent shift so
+/// multiplying `2 * f4e2m1fn(nibble)` produces the exact OCP MX `F4E2M1FN * E8M0` `f32` value.
+///
+/// # Arguments
+///
+/// * `e8m0_raw` - Raw unsigned `E8M0FNU` shared block exponent byte (`255` = `NaN`).
+#[inline]
+#[must_use]
+pub const fn ironwood_e8m0_half_scale_f32(e8m0_raw: u8) -> f32 {
+    match e8m0_raw {
+        255 => f32::NAN,
+        0 => f32::from_bits(0x0020_0000),
+        1 => f32::from_bits(0x0040_0000),
+        exp => f32::from_bits((exp as u32 - 1) << 23),
+    }
+}
+
+/// Portable scalar reference (`SimdIsaLevel::ScalarPortable`) unpacking `16` packed `F4E2M1FN`x2
+/// bytes (`32` 4-bit nibbles) scaled by `e8m0_raw` into `dst32` (`32` `f32` elements).
+///
+/// # Arguments
+///
+/// * `packed16` - 16-byte packed `F4E2M1FN` pair slice.
+/// * `e8m0_raw` - Shared `E8M0FNU` block exponent (`0..=255`).
+/// * `dst32` - Destination `32`-element `f32` slice.
+pub fn unpack_mxfp4_block32_portable(packed16: &[u8], e8m0_raw: u8, dst32: &mut [f32]) {
+    let half_scale = ironwood_e8m0_half_scale_f32(e8m0_raw);
+    for (&byte, pair_out) in packed16.iter().take(16).zip(dst32.chunks_exact_mut(2)) {
+        let low_raw = IRONWOOD_F4E2M1_TWICE_I8_LUT
+            .get(usize::from(byte & 0x0F))
+            .copied()
+            .unwrap_or(0);
+        let high_raw = IRONWOOD_F4E2M1_TWICE_I8_LUT
+            .get(usize::from(byte >> 4))
+            .copied()
+            .unwrap_or(0);
+        let low_twice = i8::from_ne_bytes([low_raw]);
+        let high_twice = i8::from_ne_bytes([high_raw]);
+        let mut fallback2 = [0.0_f32; 2];
+        *pair_out.first_chunk_mut::<2>().unwrap_or(&mut fallback2) = [
+            f32::from(low_twice) * half_scale,
+            f32::from(high_twice) * half_scale,
+        ];
+    }
+}
+
+/// `aarch64` `NEON` micro-kernel unpacking `16` packed `F4E2M1FN`x2 bytes (`32` elements) via
+/// `vqtbl1q_u8` 16-byte `F4E2M1FN` nibble LUT + integer-shifted `E8M0` exponent scale.
+///
+/// # Arguments
+///
+/// * `packed16` - Pointer to `16` readable packed `F4E2M1FN` bytes.
+/// * `e8m0_raw` - Shared `E8M0FNU` block exponent byte.
+/// * `dst32` - Pointer to `32` writable `f32` output elements.
+///
+/// # Safety
+///
+/// Caller must verify `packed16` points to at least `16` readable bytes and `dst32` points to at
+/// least `32` writable `f32` lanes.
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon")]
+unsafe fn unpack_mxfp4_block32_neon(packed16: *const u8, e8m0_raw: u8, dst32: *mut f32) {
+    use std::arch::aarch64::{
+        vandq_u8, vcvtq_f32_s32, vdupq_n_f32, vdupq_n_u8, vget_high_s8, vget_high_s16, vget_low_s8,
+        vget_low_s16, vld1q_u8, vmovl_s8, vmovl_s16, vmulq_f32, vqtbl1q_u8, vreinterpretq_s8_u8,
+        vshrq_n_u8, vst1q_f32, vzip1q_u8, vzip2q_u8,
+    };
+    // SAFETY: `IRONWOOD_F4E2M1_TWICE_I8_LUT` is 16 bytes, `packed16` has 16 bytes, and `dst32`
+    // has 32 `f32` lanes; `neon` is enabled by `#[target_feature(enable = "neon")]`.
+    unsafe {
+        let lut = vld1q_u8(IRONWOOD_F4E2M1_TWICE_I8_LUT.as_ptr());
+        let raw = vld1q_u8(packed16);
+        let lo_nib = vandq_u8(raw, vdupq_n_u8(0x0F));
+        let hi_nib = vshrq_n_u8::<4>(raw);
+        let idx_0_15 = vzip1q_u8(lo_nib, hi_nib);
+        let idx_16_31 = vzip2q_u8(lo_nib, hi_nib);
+        let vals0_s8 = vreinterpretq_s8_u8(vqtbl1q_u8(lut, idx_0_15));
+        let vals1_s8 = vreinterpretq_s8_u8(vqtbl1q_u8(lut, idx_16_31));
+        let scale_v = vdupq_n_f32(ironwood_e8m0_half_scale_f32(e8m0_raw));
+
+        let s16_0 = vmovl_s8(vget_low_s8(vals0_s8));
+        let s16_1 = vmovl_s8(vget_high_s8(vals0_s8));
+        let s16_2 = vmovl_s8(vget_low_s8(vals1_s8));
+        let s16_3 = vmovl_s8(vget_high_s8(vals1_s8));
+
+        vst1q_f32(
+            dst32,
+            vmulq_f32(vcvtq_f32_s32(vmovl_s16(vget_low_s16(s16_0))), scale_v),
+        );
+        vst1q_f32(
+            dst32.add(4),
+            vmulq_f32(vcvtq_f32_s32(vmovl_s16(vget_high_s16(s16_0))), scale_v),
+        );
+        vst1q_f32(
+            dst32.add(8),
+            vmulq_f32(vcvtq_f32_s32(vmovl_s16(vget_low_s16(s16_1))), scale_v),
+        );
+        vst1q_f32(
+            dst32.add(12),
+            vmulq_f32(vcvtq_f32_s32(vmovl_s16(vget_high_s16(s16_1))), scale_v),
+        );
+        vst1q_f32(
+            dst32.add(16),
+            vmulq_f32(vcvtq_f32_s32(vmovl_s16(vget_low_s16(s16_2))), scale_v),
+        );
+        vst1q_f32(
+            dst32.add(20),
+            vmulq_f32(vcvtq_f32_s32(vmovl_s16(vget_high_s16(s16_2))), scale_v),
+        );
+        vst1q_f32(
+            dst32.add(24),
+            vmulq_f32(vcvtq_f32_s32(vmovl_s16(vget_low_s16(s16_3))), scale_v),
+        );
+        vst1q_f32(
+            dst32.add(28),
+            vmulq_f32(vcvtq_f32_s32(vmovl_s16(vget_high_s16(s16_3))), scale_v),
+        );
+    }
+}
+
+/// `x86_64` `AVX-512` (`VBMI` + `BW` + `F`) micro-kernel unpacking `16` packed `F4E2M1FN`x2 bytes
+/// (`32` elements) via `_mm512_permutexvar_epi8` 16-entry `F4E2M1FN` nibble LUT +
+/// `_mm512_scalef_ps` `E8M0` exponent injection.
+///
+/// # Arguments
+///
+/// * `packed16` - Pointer to `16` readable packed `F4E2M1FN` bytes.
+/// * `e8m0_raw` - Shared `E8M0FNU` block exponent byte.
+/// * `dst32` - Pointer to `32` writable `f32` output elements.
+///
+/// # Safety
+///
+/// Caller must verify `avx512f`, `avx512bw`, and `avx512vbmi` CPU feature availability, `16`
+/// readable bytes at `packed16`, and `32` writable `f32` lanes at `dst32`.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f,avx512bw,avx512vbmi")]
+#[clippy::msrv = "1.89"]
+unsafe fn unpack_mxfp4_block32_avx512(packed16: *const u8, e8m0_raw: u8, dst32: *mut f32) {
+    use std::arch::x86_64::{
+        _mm_and_si128, _mm_loadu_si128, _mm_set1_epi8, _mm_srli_epi16, _mm_unpackhi_epi8,
+        _mm_unpacklo_epi8, _mm256_castsi256_si128, _mm256_extracti128_si256, _mm256_set_m128i,
+        _mm512_broadcast_i32x4, _mm512_castsi256_si512, _mm512_castsi512_si256,
+        _mm512_cvtepi8_epi32, _mm512_cvtepi32_ps, _mm512_permutexvar_epi8, _mm512_scalef_ps,
+        _mm512_set1_ps, _mm512_storeu_ps,
+    };
+    // SAFETY: Caller verified `avx512f`, `avx512bw`, and `avx512vbmi`, `16` readable bytes at
+    // `packed16`, and `32` writable `f32` elements at `dst32`.
+    unsafe {
+        let lut128 = _mm_loadu_si128(IRONWOOD_F4E2M1_TWICE_I8_LUT.as_ptr().cast());
+        let lut512 = _mm512_broadcast_i32x4(lut128);
+        let raw128 = _mm_loadu_si128(packed16.cast());
+        let mask0f = _mm_set1_epi8(0x0F);
+        let lo_nib = _mm_and_si128(raw128, mask0f);
+        let hi_nib = _mm_and_si128(_mm_srli_epi16::<4>(raw128), mask0f);
+        let idx_lo16 = _mm_unpacklo_epi8(lo_nib, hi_nib);
+        let idx_hi16 = _mm_unpackhi_epi8(lo_nib, hi_nib);
+        let idx256 = _mm256_set_m128i(idx_hi16, idx_lo16);
+        let looked512 = _mm512_permutexvar_epi8(_mm512_castsi256_si512(idx256), lut512);
+        let looked256 = _mm512_castsi512_si256(looked512);
+        let v0_ps = _mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(_mm256_castsi256_si128(looked256)));
+        let v1_ps = _mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(_mm256_extracti128_si256::<1>(
+            looked256,
+        )));
+        if e8m0_raw == 255 {
+            let nan_v = _mm512_set1_ps(f32::NAN);
+            _mm512_storeu_ps(dst32, nan_v);
+            _mm512_storeu_ps(dst32.add(16), nan_v);
+        } else {
+            let exp_v = _mm512_set1_ps(f32::from(i16::from(e8m0_raw) - 128));
+            _mm512_storeu_ps(dst32, _mm512_scalef_ps(v0_ps, exp_v));
+            _mm512_storeu_ps(dst32.add(16), _mm512_scalef_ps(v1_ps, exp_v));
         }
     }
+}
+
+/// Dequantizes contiguous OCP MX `32`- or `64`-element `F4E2M1FN` blocks + `E8M0FNU` shared block
+/// exponents into `out_f32` using multi-versioned SIMD (`AVX-512` / `NEON` / `ScalarPortable`).
+///
+/// # Arguments
+///
+/// * `packed_bytes` - Packed `F4E2M1FN`x2 byte slice (`len == out_f32.len() / 2`).
+/// * `scales_e8m0` - Shared `E8M0FNU` block exponent bytes (`len == out_f32.len() / block_size`).
+/// * `block_size` - [`crate::types::MxScalingBlockSize`] (`32` or `64`).
+/// * `out_f32` - Destination `f32` slice (multiple of `32`).
+/// * `isa_override` - Optional [`SimdIsaLevel`] override (`None` auto-detects host SIMD).
+///
+/// # Errors
+///
+/// Returns [`LibTpuError::IronwoodMxBlockScaleError`] if payload or scale buffer lengths mismatch.
+pub fn dequantize_mxfp4_blocks_with_isa(
+    packed_bytes: &[u8],
+    scales_e8m0: &[u8],
+    block_size: crate::types::MxScalingBlockSize,
+    out_f32: &mut [f32],
+    isa_override: Option<SimdIsaLevel>,
+) -> LibTpuResult<()> {
+    let bsz = block_size.as_usize();
+    if out_f32.is_empty()
+        || (out_f32.len() % bsz) != 0
+        || packed_bytes.len() * 2 != out_f32.len()
+        || scales_e8m0.len() * bsz != out_f32.len()
+    {
+        return Err(LibTpuError::IronwoodMxBlockScaleError(Box::new(
+            crate::error::IronwoodMxBlockScaleDetail {
+                element_dtype: "f4e2m1fn",
+                scale_dtype: "f8e8m0fnu",
+                block_size: u16::try_from(bsz).unwrap_or(32),
+                contraction_k: out_f32.len(),
+                scale_shape: vec![scales_e8m0.len()],
+                reason: format!(
+                    "MXFP4 buffer length mismatch: packed={}B, scales={}, out_elems={}, block={bsz}",
+                    packed_bytes.len(),
+                    scales_e8m0.len(),
+                    out_f32.len()
+                ),
+            },
+        )));
+    }
+    let isa = SimdIsaLevel::detect_with_override(isa_override);
+    let sub32_per_blk = bsz / 32;
+    for ((&exp_byte, packed_blk), out_blk) in scales_e8m0
+        .iter()
+        .zip(packed_bytes.chunks_exact(bsz / 2))
+        .zip(out_f32.chunks_exact_mut(bsz))
+    {
+        for (p16, d32) in packed_blk
+            .chunks_exact(16)
+            .take(sub32_per_blk)
+            .zip(out_blk.chunks_exact_mut(32))
+        {
+            match isa {
+                #[cfg(target_arch = "aarch64")]
+                SimdIsaLevel::Aarch64Neon | SimdIsaLevel::Aarch64NeonBf16 => {
+                    // SAFETY: `chunks_exact(16)` and `chunks_exact_mut(32)` guarantee exact sizes.
+                    unsafe {
+                        unpack_mxfp4_block32_neon(p16.as_ptr(), exp_byte, d32.as_mut_ptr());
+                    }
+                }
+                #[cfg(target_arch = "x86_64")]
+                SimdIsaLevel::X86Avx512Fp16Fp8
+                    if std::arch::is_x86_feature_detected!("avx512vbmi")
+                        && std::arch::is_x86_feature_detected!("avx512bw") =>
+                {
+                    // SAFETY: `avx512f`, `avx512bw`, and `avx512vbmi` verified alongside exact chunk bounds.
+                    unsafe {
+                        unpack_mxfp4_block32_avx512(p16.as_ptr(), exp_byte, d32.as_mut_ptr());
+                    }
+                }
+                _ => unpack_mxfp4_block32_portable(p16, exp_byte, d32),
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Unpacks an `Ironwood` microscaled payload tensor (`F4E2M1Fn`, `F8E4M3Fn`, or `F8E5M2`) into
+/// unscaled `f32` values using the SIMD `F4E2M1FN` nibble LUT or L1 `FP8` LUT.
+///
+/// # Arguments
+///
+/// * `dtype` - Payload [`ElementType`] (`F4E2M1Fn`, `F8E4M3Fn`, or `F8E5M2`).
+/// * `payload` - Raw packed payload bytes.
+/// * `elem_count` - Total logical element count (`multiple of 32`).
+/// * `isa_override` - Optional [`SimdIsaLevel`] override.
+///
+/// # Errors
+///
+/// Returns [`LibTpuError::IronwoodMxBlockScaleError`] if `dtype` or `payload.len()` is invalid.
+fn unpack_ironwood_mx_unscaled_f32(
+    dtype: ElementType,
+    payload: &[u8],
+    elem_count: usize,
+    isa_override: Option<SimdIsaLevel>,
+) -> LibTpuResult<Vec<f32>> {
+    match dtype {
+        ElementType::F4E2M1Fn => {
+            let mut out = vec![0.0_f32; elem_count];
+            let unit_exps = vec![127_u8; elem_count / 32];
+            dequantize_mxfp4_blocks_with_isa(
+                payload,
+                &unit_exps,
+                crate::types::MxScalingBlockSize::Block32OcpMxV1,
+                &mut out,
+                isa_override,
+            )?;
+            Ok(out)
+        }
+        ElementType::F8E4M3Fn if payload.len() == elem_count => {
+            Ok(payload.iter().copied().map(decode_f8e4m3fn_lut).collect())
+        }
+        ElementType::F8E5M2 if payload.len() == elem_count => {
+            Ok(payload.iter().copied().map(decode_f8e5m2_lut).collect())
+        }
+        _ => Err(LibTpuError::IronwoodMxBlockScaleError(Box::new(
+            crate::error::IronwoodMxBlockScaleDetail {
+                element_dtype: "unsupported",
+                scale_dtype: "f8e8m0fnu",
+                block_size: 32,
+                contraction_k: elem_count,
+                scale_shape: Vec::new(),
+                reason: format!(
+                    "invalid Ironwood MX payload dtype {dtype:?} or byte length {} for {elem_count} elements",
+                    payload.len()
+                ),
+            },
+        ))),
+    }
+}
+
+/// Evaluates a `TPU7x` (`Ironwood`) block-scaled `[M, K] x [K, N] -> [M, N]` contraction.
+///
+/// Accumulates `F4E2M1Fn` / `F8E4M3Fn` / `F8E5M2` payloads with `F8E8M0Fnu` shared-exponent scales
+/// (`32`- or `64`-element blocks) into `F32` accumulators.
+///
+/// # Arguments
+///
+/// * `lhs_dtype` - Left-hand payload [`ElementType`].
+/// * `lhs_bytes` - Packed `[M, K]` left-hand payload bytes.
+/// * `lhs_scales` - `[M, K / block_size]` `F8E8M0Fnu` scale bytes.
+/// * `rhs_dtype` - Right-hand payload [`ElementType`].
+/// * `rhs_bytes` - Packed `[K, N]` right-hand payload bytes.
+/// * `rhs_scales` - `[K / block_size, N]` (or `[N, K / block_size]` when `rhs_scales_n_major`) `F8E8M0Fnu` scale bytes.
+/// * `rhs_scales_n_major` - `true` when `rhs_scales` is laid out `[N, K / block_size]`, `false` for `[K / block_size, N]`.
+/// * `block_size` - [`crate::types::MxScalingBlockSize`] (`32` or `64`).
+/// * `m` - Left-hand row count `M`.
+/// * `k` - Shared contracting dimension `K` (multiple of `block_size`).
+/// * `n` - Right-hand column count `N`.
+/// * `isa_override` - Optional [`SimdIsaLevel`] override.
+///
+/// # Errors
+///
+/// Returns [`LibTpuError::IronwoodMxBlockScaleError`] on invalid `K / block_size` or buffer lengths.
+#[allow(clippy::too_many_arguments)]
+pub fn eval_ironwood_mx_block_scaled_gemm_with_isa(
+    lhs_dtype: ElementType,
+    lhs_bytes: &[u8],
+    lhs_scales: &[u8],
+    rhs_dtype: ElementType,
+    rhs_bytes: &[u8],
+    rhs_scales: &[u8],
+    rhs_scales_n_major: bool,
+    block_size: crate::types::MxScalingBlockSize,
+    m: usize,
+    k: usize,
+    n: usize,
+    isa_override: Option<SimdIsaLevel>,
+) -> LibTpuResult<Vec<f32>> {
+    let bsz = block_size.as_usize();
+    if m == 0
+        || n == 0
+        || k < bsz
+        || (k % bsz) != 0
+        || lhs_scales.len() != m * (k / bsz)
+        || rhs_scales.len() != n * (k / bsz)
+    {
+        return Err(LibTpuError::IronwoodMxBlockScaleError(Box::new(
+            crate::error::IronwoodMxBlockScaleDetail {
+                element_dtype: "f4e2m1fn",
+                scale_dtype: "f8e8m0fnu",
+                block_size: u16::try_from(bsz).unwrap_or(32),
+                contraction_k: k,
+                scale_shape: vec![lhs_scales.len(), rhs_scales.len()],
+                reason: format!(
+                    "invalid Ironwood MX GEMM dimensions M={m}, K={k}, N={n}, block={bsz}"
+                ),
+            },
+        )));
+    }
+    let k_blocks = k / bsz;
+    let lhs_f32 = if lhs_dtype == ElementType::F4E2M1Fn {
+        let mut buf = vec![0.0_f32; m * k];
+        dequantize_mxfp4_blocks_with_isa(
+            lhs_bytes,
+            lhs_scales,
+            block_size,
+            &mut buf,
+            isa_override,
+        )?;
+        buf
+    } else {
+        let mut buf = unpack_ironwood_mx_unscaled_f32(lhs_dtype, lhs_bytes, m * k, isa_override)?;
+        for (blk_slice, &exp_b) in buf.chunks_exact_mut(bsz).zip(lhs_scales.iter()) {
+            let sc = crate::types::E8m0BlockExponent(exp_b).to_f32_scale();
+            for v in blk_slice {
+                *v *= sc;
+            }
+        }
+        buf
+    };
+
+    let mut rhs_f32 = unpack_ironwood_mx_unscaled_f32(rhs_dtype, rhs_bytes, k * n, isa_override)?;
+    for (kk, row_slice) in rhs_f32.chunks_exact_mut(n).enumerate() {
+        let kb = kk / bsz;
+        for (col, val) in row_slice.iter_mut().enumerate() {
+            let sc_idx = if rhs_scales_n_major {
+                col * k_blocks + kb
+            } else {
+                kb * n + col
+            };
+            let exp_b = rhs_scales.get(sc_idx).copied().unwrap_or(127);
+            *val *= crate::types::E8m0BlockExponent(exp_b).to_f32_scale();
+        }
+    }
+
+    Ok(super::tiled_gemm::batched_tiled_gemm_f32_with_isa(
+        &lhs_f32,
+        &rhs_f32,
+        1,
+        m,
+        k,
+        n,
+        isa_override,
+    ))
 }
 
 #[cfg(test)]
@@ -5537,6 +7606,681 @@ mod tests {
         assert!(
             !ScopedAmxTileSession::enter(&cfg32, None).is_hardware_tile_loaded()
                 || cfg!(target_arch = "x86_64")
+        );
+
+        // Phase 1 §4.2: Verify outer-session `accumulate_amx_bf16_32x32_kstream_in_session`
+        let outer_session = ScopedAmxTileSession::enter(&cfg32, Some(&release_cnt));
+        let mut lhs_kstream = Vec::with_capacity(1024);
+        lhs_kstream.extend_from_slice(&a_top);
+        lhs_kstream.extend_from_slice(&a_bot);
+        lhs_kstream.extend_from_slice(&a_top);
+        lhs_kstream.extend_from_slice(&a_bot);
+        let mut rhs_kstream = Vec::with_capacity(1024);
+        rhs_kstream.extend_from_slice(&b_left);
+        rhs_kstream.extend_from_slice(&b_right);
+        rhs_kstream.extend_from_slice(&b_left);
+        rhs_kstream.extend_from_slice(&b_right);
+        let mut c32_stream_ref = [9.0_f32; 1024];
+        let mut c32_stream_hw = [9.0_f32; 1024];
+        assert!(
+            accumulate_amx_bf16_32x32_kstream_in_session(
+                &outer_session,
+                SimdIsaLevel::ScalarPortable,
+                lhs_kstream.get(..100).unwrap_or(&[]),
+                &rhs_kstream,
+                2,
+                true,
+                &mut c32_stream_ref,
+            )
+            .is_err()
+        );
+        assert!(
+            accumulate_amx_bf16_32x32_kstream_in_session(
+                &outer_session,
+                SimdIsaLevel::ScalarPortable,
+                &lhs_kstream,
+                rhs_kstream.get(..100).unwrap_or(&[]),
+                2,
+                true,
+                &mut c32_stream_ref,
+            )
+            .is_err()
+        );
+        assert!(
+            accumulate_amx_bf16_32x32_kstream_in_session(
+                &outer_session,
+                SimdIsaLevel::ScalarPortable,
+                &lhs_kstream,
+                &rhs_kstream,
+                2,
+                true,
+                &mut c32_stream_ref,
+            )
+            .is_ok()
+        );
+        assert!(
+            accumulate_amx_bf16_32x32_kstream_in_session(
+                &outer_session,
+                SimdIsaLevel::X86AmxBf16,
+                &lhs_kstream,
+                &rhs_kstream,
+                2,
+                true,
+                &mut c32_stream_hw,
+            )
+            .is_ok()
+        );
+        assert_eq!(c32_stream_ref, c32_stream_hw);
+        assert!(
+            accumulate_amx_bf16_32x32_kstream_in_session(
+                &outer_session,
+                SimdIsaLevel::X86AmxBf16,
+                &lhs_kstream,
+                &rhs_kstream,
+                1,
+                false,
+                &mut c32_stream_hw,
+            )
+            .is_ok()
+        );
+        drop(outer_session);
+        assert_eq!(release_cnt.load(Ordering::Relaxed), 3);
+
+        // Phase 1 §4.3: Verify zero-spill `8x16` (`Tile8x16ZeroSpill`) and `4x16` (`Tile4x16SkinnyM`) `BFMMLA`
+        let lhs_q: Vec<u32> = (0..32_u32)
+            .map(|i| (0x3F80_u32 + (i % 4) * 0x10) | ((0x3F00_u32 + (i % 3) * 0x20) << 16))
+            .collect();
+        let rhs_q: Vec<u32> = (0..64_u32)
+            .map(|i| (0x3F00_u32 + (i % 5) * 0x10) | ((0xBF00_u32 + (i % 3) * 0x10) << 16))
+            .collect();
+        let mut c_8x16_tmp = [0.0_f32; 128];
+        assert!(
+            accumulate_bfmmla_block_8x16_checked(
+                SimdIsaLevel::Aarch64NeonBf16,
+                BfmmlaRegisterQuadShape::Tile8x16ZeroSpill,
+                lhs_q.get(..8).unwrap_or(&[]),
+                &rhs_q,
+                2,
+                true,
+                &mut c_8x16_tmp,
+            )
+            .is_err()
+        );
+        assert!(
+            accumulate_bfmmla_block_8x16_checked(
+                SimdIsaLevel::Aarch64NeonBf16,
+                BfmmlaRegisterQuadShape::Tile8x16ZeroSpill,
+                &lhs_q,
+                rhs_q.get(..16).unwrap_or(&[]),
+                2,
+                true,
+                &mut c_8x16_tmp,
+            )
+            .is_err()
+        );
+        for shape in [
+            BfmmlaRegisterQuadShape::Tile8x16ZeroSpill,
+            BfmmlaRegisterQuadShape::Tile4x16SkinnyM,
+        ] {
+            let mut c_ref = [0.25_f32; 128];
+            let mut c_hw = [0.25_f32; 128];
+            let mut c_nofeat = [0.25_f32; 128];
+            assert!(
+                dispatch_bfmmla_8x16_tile_checked(
+                    SimdIsaLevel::ScalarPortable,
+                    shape,
+                    &lhs_q,
+                    &rhs_q,
+                    2,
+                    &mut c_ref,
+                )
+                .is_ok()
+            );
+            assert!(
+                dispatch_bfmmla_8x16_tile_checked(
+                    SimdIsaLevel::Aarch64NeonBf16,
+                    shape,
+                    &lhs_q,
+                    &rhs_q,
+                    2,
+                    &mut c_hw,
+                )
+                .is_ok()
+            );
+            // SAFETY: `feat_bf16_available == false` forces portable fallback on all hosts.
+            let bfmmla_fallback_status = unsafe {
+                dispatch_bfmmla_8x16_mode_with_feat(
+                    SimdIsaLevel::Aarch64NeonBf16,
+                    false,
+                    shape,
+                    &lhs_q,
+                    &rhs_q,
+                    2,
+                    MicrokernelAccumMode::DirectAccum,
+                    &mut c_nofeat,
+                )
+            };
+            assert!(bfmmla_fallback_status.is_ok());
+            for (&a, &b) in c_ref.iter().zip(c_hw.iter()) {
+                assert!((a - b).abs() <= 1e-4);
+            }
+            assert_eq!(c_ref, c_nofeat);
+
+            let mut blk_ref = [5.0_f32; 128];
+            let mut blk_hw = [5.0_f32; 128];
+            assert!(
+                accumulate_bfmmla_block_8x16_checked(
+                    SimdIsaLevel::ScalarPortable,
+                    shape,
+                    &lhs_q,
+                    &rhs_q,
+                    2,
+                    true,
+                    &mut blk_ref,
+                )
+                .is_ok()
+            );
+            assert!(
+                accumulate_bfmmla_block_8x16_checked(
+                    SimdIsaLevel::Aarch64NeonBf16,
+                    shape,
+                    &lhs_q,
+                    &rhs_q,
+                    2,
+                    true,
+                    &mut blk_hw,
+                )
+                .is_ok()
+            );
+            assert!(
+                accumulate_bfmmla_block_8x16_checked(
+                    SimdIsaLevel::ScalarPortable,
+                    shape,
+                    &lhs_q,
+                    &rhs_q,
+                    2,
+                    false,
+                    &mut blk_ref,
+                )
+                .is_ok()
+            );
+            assert!(
+                accumulate_bfmmla_block_8x16_checked(
+                    SimdIsaLevel::Aarch64NeonBf16,
+                    shape,
+                    &lhs_q,
+                    &rhs_q,
+                    2,
+                    false,
+                    &mut blk_hw,
+                )
+                .is_ok()
+            );
+            for (&a, &b) in blk_ref.iter().zip(blk_hw.iter()) {
+                assert!((a - b).abs() <= 2e-4);
+            }
+        }
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn test_ironwood_mxfp4_and_mxfp8_block_scaled_simd_parity() {
+        // 1. Exhaustive 16-nibble x representative E8M0 scale parity (`ScalarPortable` vs host SIMD)
+        let packed16: [u8; 16] = std::array::from_fn(|i| {
+            let lo = u8::try_from((i * 2) & 0x0F).unwrap_or(0);
+            let hi = u8::try_from((i * 2 + 1) & 0x0F).unwrap_or(0);
+            lo | (hi << 4)
+        });
+        for exp_raw in [0_u8, 1, 2, 120, 126, 127, 128, 134, 254, 255] {
+            let mut ref_out = [0.0_f32; 32];
+            let mut hw_out = [0.0_f32; 32];
+            assert!(
+                dequantize_mxfp4_blocks_with_isa(
+                    &packed16,
+                    &[exp_raw],
+                    crate::types::MxScalingBlockSize::Block32OcpMxV1,
+                    &mut ref_out,
+                    Some(SimdIsaLevel::ScalarPortable),
+                )
+                .is_ok()
+            );
+            assert!(
+                dequantize_mxfp4_blocks_with_isa(
+                    &packed16,
+                    &[exp_raw],
+                    crate::types::MxScalingBlockSize::Block32OcpMxV1,
+                    &mut hw_out,
+                    None,
+                )
+                .is_ok()
+            );
+            for (&r, &h) in ref_out.iter().zip(hw_out.iter()) {
+                if exp_raw == 255 {
+                    assert!(r.is_nan() && h.is_nan());
+                } else {
+                    assert_eq!(r, h);
+                }
+            }
+        }
+
+        // 2. Block-scaled GEMM across `F4E2M1Fn`, `F8E4M3Fn`, `F8E5M2` and `32` / `64` block sizes
+        for bsz in [
+            crate::types::MxScalingBlockSize::Block32OcpMxV1,
+            crate::types::MxScalingBlockSize::Block64IronwoodWide,
+        ] {
+            let k = 64_usize;
+            let m = 2_usize;
+            let n = 3_usize;
+            let k_blks = k / bsz.as_usize();
+            let lhs_fp4 = vec![0x32_u8; (m * k) / 2]; // (1.0, 1.5) pairs
+            let rhs_fp4 = vec![0x22_u8; (k * n) / 2]; // (1.0, 1.0) pairs (`64 * 3 = 192`, non-multiple of 32!)
+            let lhs_sc = vec![128_u8; m * k_blks]; // 2.0
+            let rhs_sc = vec![127_u8; k_blks * n]; // 1.0
+            let g_ref = eval_ironwood_mx_block_scaled_gemm_with_isa(
+                ElementType::F4E2M1Fn,
+                &lhs_fp4,
+                &lhs_sc,
+                ElementType::F4E2M1Fn,
+                &rhs_fp4,
+                &rhs_sc,
+                false,
+                bsz,
+                m,
+                k,
+                n,
+                Some(SimdIsaLevel::ScalarPortable),
+            )
+            .unwrap_or_default();
+            let g_hw = eval_ironwood_mx_block_scaled_gemm_with_isa(
+                ElementType::F4E2M1Fn,
+                &lhs_fp4,
+                &lhs_sc,
+                ElementType::F4E2M1Fn,
+                &rhs_fp4,
+                &rhs_sc,
+                true,
+                bsz,
+                m,
+                k,
+                n,
+                None,
+            )
+            .unwrap_or_default();
+            assert_eq!(g_ref, g_hw);
+            // Each row sums 32 * (1.0 * 2.0) + 32 * (1.5 * 2.0) = 64 + 96 = 160.0!
+            assert!(g_hw.iter().all(|&v| (v - 160.0_f32).abs() < 1.0e-5));
+        }
+
+        let lhs_e4 = vec![float8::F8E4M3::from_f32(1.5).to_bits(); 2 * 32];
+        let rhs_e5 = vec![float8::F8E5M2::from_f32(2.0).to_bits(); 32 * 4];
+        let g_fp8 = eval_ironwood_mx_block_scaled_gemm_with_isa(
+            ElementType::F8E4M3Fn,
+            &lhs_e4,
+            &[127, 128],
+            ElementType::F8E5M2,
+            &rhs_e5,
+            &[127; 4],
+            false,
+            crate::types::MxScalingBlockSize::Block32OcpMxV1,
+            2,
+            32,
+            4,
+            None,
+        )
+        .unwrap_or_default();
+        assert_eq!(g_fp8.first().copied(), Some(96.0_f32));
+        assert_eq!(g_fp8.get(4).copied(), Some(192.0_f32));
+
+        // Error branches
+        let mut bad_buf = [0.0_f32; 16];
+        assert!(
+            dequantize_mxfp4_blocks_with_isa(
+                &[0_u8; 8],
+                &[127],
+                crate::types::MxScalingBlockSize::Block32OcpMxV1,
+                &mut bad_buf,
+                None,
+            )
+            .is_err()
+        );
+        assert!(
+            eval_ironwood_mx_block_scaled_gemm_with_isa(
+                ElementType::F4E2M1Fn,
+                &[],
+                &[],
+                ElementType::F4E2M1Fn,
+                &[],
+                &[],
+                false,
+                crate::types::MxScalingBlockSize::Block32OcpMxV1,
+                2,
+                16,
+                2,
+                None,
+            )
+            .is_err()
+        );
+        assert!(
+            eval_ironwood_mx_block_scaled_gemm_with_isa(
+                ElementType::F32,
+                &[0_u8; 128],
+                &[127],
+                ElementType::F8E4M3Fn,
+                &[0_u8; 32],
+                &[127],
+                false,
+                crate::types::MxScalingBlockSize::Block32OcpMxV1,
+                1,
+                32,
+                1,
+                None,
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn test_lemire_fastmod_and_threefry_randint_exact_parity() {
+        for span in [3_u32, 7, 10, 97, 100, 100_003, 0x7FFF_FFFE] {
+            let recip = (u64::MAX / u64::from(span)).wrapping_add(1);
+            for sample in [0_u32, 1, 2, span - 1, span, span + 1, 0x1234_5678, u32::MAX] {
+                assert_eq!(lemire_fastmod_u32(sample, recip, span), sample % span);
+            }
+        }
+        // Large `span = 100_003` (`span^2 > u32::MAX` exercises the 64-bit `sum > u32::MAX` branch!),
+        // power-of-two `span = 16`, prime `span = 10`, and degenerate `maxval <= minval`!
+        for (min_v, max_v, elems, hl) in [
+            (5_i32, 5_i32, 19_usize, 10_usize),
+            (-8, 8, 33, 17),
+            (-5, 5, 65, 33),
+            (0, 100_003, 129, 65),
+            (-50, 50, 16_384, 8_192),
+        ] {
+            let mut ref_out = vec![0_i32; elems];
+            let mut hw_out = vec![0_i32; elems];
+            threefry2x32_randint_i32_with_isa(
+                [0x11, 0x22],
+                [0x33, 0x44],
+                hl,
+                elems,
+                min_v,
+                max_v,
+                &mut ref_out,
+                Some(SimdIsaLevel::ScalarPortable),
+            );
+            threefry2x32_randint_i32_with_isa(
+                [0x11, 0x22],
+                [0x33, 0x44],
+                hl,
+                elems,
+                min_v,
+                max_v,
+                &mut hw_out,
+                None,
+            );
+            assert_eq!(ref_out, hw_out);
+        }
+        let mut empty_out: [i32; 0] = [];
+        threefry2x32_randint_i32_with_isa([1, 2], [3, 4], 0, 0, 0, 10, &mut empty_out, None);
+        // Exercise `partitionable_xor = true` (`jax_threefry_partitionable`) across SIMD, scalar, short clamping, and parallel paths!
+        let mut short_px = [0_u32; 5];
+        threefry2x32_stream_u32_with_isa([1, 2], 16, 16, &mut short_px, None, true);
+        // SAFETY: Verify planar range wrapper directly on a valid 8-word buffer.
+        unsafe {
+            let mut pr = [0_u32; 8];
+            threefry2x32_planar_range_with_isa(
+                [1, 2],
+                0,
+                4,
+                4,
+                8,
+                8,
+                pr.as_mut_ptr(),
+                SimdIsaLevel::ScalarPortable,
+            );
+        }
+        for elems in [33_usize, 16_384] {
+            let mut px_hw = vec![0_u32; elems];
+            let mut px_ref = vec![0_u32; elems];
+            threefry2x32_stream_u32_with_isa([5, 9], elems, elems, &mut px_hw, None, true);
+            threefry2x32_stream_u32_with_isa(
+                [5, 9],
+                elems,
+                elems,
+                &mut px_ref,
+                Some(SimdIsaLevel::ScalarPortable),
+                true,
+            );
+            assert_eq!(px_hw, px_ref);
+
+            let mut ri_hw = vec![0_i32; elems];
+            let mut ri_ref = vec![0_i32; elems];
+            threefry2x32_randint_i32_mode_with_isa(
+                [0x11, 0x22],
+                [0x33, 0x44],
+                elems,
+                elems,
+                -25,
+                75,
+                &mut ri_hw,
+                None,
+                true,
+            );
+            threefry2x32_randint_i32_mode_with_isa(
+                [0x11, 0x22],
+                [0x33, 0x44],
+                elems,
+                elems,
+                -25,
+                75,
+                &mut ri_ref,
+                Some(SimdIsaLevel::ScalarPortable),
+                true,
+            );
+            assert_eq!(ri_hw, ri_ref);
+        }
+    }
+
+    /// Covers short-panel portable `BFMMLA` guards, `bf16` pair bounds propagation, wide-span
+    /// Lemire `u64` fallback, and multi-tile clamped `randint` `len0 == 0` / `lane_total == 0` guards.
+    #[test]
+    fn test_simd_microkernel_short_panels_and_wide_clamped_randint_branches() {
+        let mut c_bfmmla = [1.0_f32; 128];
+        microkernel_bfmmla_8x16_portable(
+            BfmmlaRegisterQuadShape::Tile8x16ZeroSpill,
+            &[0_u32; 4],
+            &[],
+            1,
+            &mut c_bfmmla,
+        );
+        assert_eq!(
+            c_bfmmla.first().copied().unwrap_or(0.0_f32).to_bits(),
+            1.0_f32.to_bits()
+        );
+
+        let mut c_pair = [0.0_f32; 384];
+        assert!(
+            dispatch_packed_bf16_pair_microkernel_checked(
+                SimdIsaLevel::ScalarPortable,
+                &[],
+                &[],
+                1,
+                &mut c_pair,
+            )
+            .is_err()
+        );
+
+        let wide_span = 100_000_u32;
+        let wide_recip = (u64::MAX / u64::from(wide_span)).wrapping_add(1);
+        let wide_reduced =
+            reduce_dual_randint_lemire_i32(99_999, 99_999, -10, wide_span, 96_729, wide_recip);
+        assert!((-10..99_990).contains(&wide_reduced));
+
+        let mut zero_lane_out = [7_i32; 4];
+        threefry2x32_randint_i32_with_isa([1, 2], [3, 4], 0, 4, 0, 10, &mut zero_lane_out, None);
+        assert_eq!(zero_lane_out, [7, 7, 7, 7]);
+
+        let mut clamped_neon = [0_i32; 100];
+        let mut clamped_ref = [0_i32; 100];
+        threefry2x32_randint_i32_with_isa(
+            [5, 6],
+            [7, 8],
+            400,
+            100,
+            -5,
+            25,
+            &mut clamped_neon,
+            Some(SimdIsaLevel::Aarch64Neon),
+        );
+        threefry2x32_randint_i32_with_isa(
+            [5, 6],
+            [7, 8],
+            400,
+            100,
+            -5,
+            25,
+            &mut clamped_ref,
+            Some(SimdIsaLevel::ScalarPortable),
+        );
+        assert_eq!(clamped_neon, clamped_ref);
+    }
+
+    /// Covers all `Ironwood` `MXFP4` and `FP8` block-scale validation and payload mismatch branches.
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn test_ironwood_mx_dequantize_and_block_scaled_gemm_error_branches() {
+        let b32 = crate::types::MxScalingBlockSize::Block32OcpMxV1;
+        assert!(dequantize_mxfp4_blocks_with_isa(&[], &[], b32, &mut [], None).is_err());
+        let mut out32 = [0.0_f32; 32];
+        assert!(
+            dequantize_mxfp4_blocks_with_isa(&[0_u8; 8], &[127_u8; 1], b32, &mut out32, None)
+                .is_err()
+        );
+        assert!(
+            dequantize_mxfp4_blocks_with_isa(&[0_u8; 16], &[127_u8; 2], b32, &mut out32, None)
+                .is_err()
+        );
+
+        let p16 = [0_u8; 16];
+        let s1 = [127_u8; 1];
+        let p4 = [0_u8; 4];
+        let empty: &[u8] = &[];
+        let f4 = ElementType::F4E2M1Fn;
+        for (ld, lb, ls, rd, rb, rs, m, k, n) in [
+            (
+                f4,
+                empty,
+                empty,
+                f4,
+                p16.as_slice(),
+                s1.as_slice(),
+                0_usize,
+                32,
+                1,
+            ),
+            (
+                f4,
+                p16.as_slice(),
+                s1.as_slice(),
+                f4,
+                empty,
+                empty,
+                1,
+                32,
+                0,
+            ),
+            (
+                f4,
+                p16.as_slice(),
+                s1.as_slice(),
+                f4,
+                p16.as_slice(),
+                s1.as_slice(),
+                1,
+                48,
+                1,
+            ),
+            (
+                f4,
+                p16.as_slice(),
+                empty,
+                f4,
+                p16.as_slice(),
+                s1.as_slice(),
+                1,
+                32,
+                1,
+            ),
+            (
+                f4,
+                p16.as_slice(),
+                s1.as_slice(),
+                f4,
+                p16.as_slice(),
+                empty,
+                1,
+                32,
+                1,
+            ),
+            (
+                f4,
+                p4.as_slice(),
+                s1.as_slice(),
+                f4,
+                p16.as_slice(),
+                s1.as_slice(),
+                1,
+                32,
+                1,
+            ),
+            (
+                ElementType::F8E4M3Fn,
+                p4.as_slice(),
+                s1.as_slice(),
+                f4,
+                p16.as_slice(),
+                s1.as_slice(),
+                1,
+                32,
+                1,
+            ),
+            (
+                ElementType::F8E5M2,
+                p4.as_slice(),
+                s1.as_slice(),
+                f4,
+                p16.as_slice(),
+                s1.as_slice(),
+                1,
+                32,
+                1,
+            ),
+            (
+                f4,
+                p16.as_slice(),
+                s1.as_slice(),
+                f4,
+                p4.as_slice(),
+                s1.as_slice(),
+                1,
+                32,
+                1,
+            ),
+        ] {
+            assert!(
+                eval_ironwood_mx_block_scaled_gemm_with_isa(
+                    ld, lb, ls, rd, rb, rs, false, b32, m, k, n, None,
+                )
+                .is_err()
+            );
+        }
+        let mut c128 = [0.0_f32; 128];
+        microkernel_bfmmla_8x16_portable(
+            BfmmlaRegisterQuadShape::Tile8x16ZeroSpill,
+            &[0_u32; 16],
+            &[0_u32; 4],
+            1,
+            &mut c128,
         );
     }
 }

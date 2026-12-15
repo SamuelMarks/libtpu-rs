@@ -887,6 +887,8 @@ class PmuTelemetrySnapshot:
         pll_frequency_khz: Calibrated BAR0 `PMU` reference PLL clock frequency in kHz.
         ring_overflow_count: Cumulative BAR0 `PMU` hardware trace ring overflow count.
         calibrated_wall_duration_ns: Exact rational `u128`-calibrated step wall duration in ns.
+        ptp_clock_offset_ns: Signed IEEE-1588 PTP host-to-OCS clock offset in nanoseconds.
+        ocs_sync_epoch: Optical Circuit Switch (`OCS`) global sync beacon epoch.
     """
 
     device_id: int
@@ -913,6 +915,8 @@ class PmuTelemetrySnapshot:
     pll_frequency_khz: int = 750_000
     ring_overflow_count: int = 0
     calibrated_wall_duration_ns: int = 0
+    ptp_clock_offset_ns: int = 0
+    ocs_sync_epoch: int = 1
 
     def mxu_utilization_pct(self) -> float:
         """Returns `MXU` systolic utilization percentage (`0.0..=100.0`).
@@ -950,7 +954,7 @@ class PmuTelemetrySnapshot:
 
 
 class _CPmuTelemetrySnapshot(ctypes.Structure):
-    """C ABI structure matching `LibTpuPmuTelemetrySnapshot` (`168` bytes)."""
+    """C ABI structure matching `LibTpuPmuTelemetrySnapshot` (`184` bytes)."""
 
     _fields_ = [
         ("device_id", ctypes.c_uint32),
@@ -977,6 +981,8 @@ class _CPmuTelemetrySnapshot(ctypes.Structure):
         ("pll_frequency_khz", ctypes.c_uint32),
         ("ring_overflow_count", ctypes.c_uint32),
         ("calibrated_wall_duration_ns", ctypes.c_uint64),
+        ("ptp_clock_offset_ns", ctypes.c_int64),
+        ("ocs_sync_epoch", ctypes.c_uint64),
     ]
 
 
@@ -1041,6 +1047,8 @@ def get_pmu_telemetry_snapshot(device_id: int = 0) -> PmuTelemetrySnapshot:
         pll_frequency_khz=max(int(c_snap.pll_frequency_khz), int(raw[21])),
         ring_overflow_count=max(int(c_snap.ring_overflow_count), int(raw[22])),
         calibrated_wall_duration_ns=max(int(c_snap.calibrated_wall_duration_ns), int(raw[23])),
+        ptp_clock_offset_ns=int(c_snap.ptp_clock_offset_ns),
+        ocs_sync_epoch=max(int(c_snap.ocs_sync_epoch), 1),
     )
 
 

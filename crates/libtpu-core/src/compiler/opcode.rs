@@ -496,6 +496,25 @@ impl PrngKeyInputMode {
     }
 }
 
+/// Counter-pair & output-lane combination schedule for Threefry `2x32` streams (`ThreefryStreamCombineMode`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ThreefryStreamCombineMode {
+    /// Legacy planar halves `c0 = [0..M]`, `c1 = [M..2M]` -> `Concatenate(y0, y1, dim=0)`.
+    #[default]
+    PlanarConcat,
+    /// JAX `0.12+` `jax_threefry_partitionable` 64-bit counter split (`c0 = idx >> 32`, `c1 = idx as u32`)
+    /// combining random-bit streams via `XorBytes(y0, y1)` and key splits via `Concatenate(y0, y1, dim=1)`.
+    PartitionableXor,
+}
+
+impl ThreefryStreamCombineMode {
+    /// Returns `true` when this stream uses `jax_threefry_partitionable` (`PartitionableXor`) semantics.
+    #[must_use]
+    pub const fn is_partitionable_xor(self) -> bool {
+        matches!(self, Self::PartitionableXor)
+    }
+}
+
 /// Fused counter-based PRNG algorithm and downstream distribution epilogue attached to
 /// [`TpuOpCode::Threefry2x32Fused`].
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -818,6 +837,8 @@ pub struct InstructionAttrs {
     pub scatter_overwrite: bool,
     /// Optional fused counter-based PRNG and distribution epilogue descriptor for [`TpuOpCode::Threefry2x32Fused`].
     pub prng_fusion: Option<RngDistributionFusionAttr>,
+    /// Counter-pair and output-word combination mode (`PlanarConcat` vs. `PartitionableXor`) for [`TpuOpCode::Threefry2x32Fused`].
+    pub prng_stream_mode: ThreefryStreamCombineMode,
     /// Optional multi-hop register-resident elementwise / epilogue DAG for [`TpuOpCode::FusedElementwise`] and [`TpuOpCode::DotGeneralF32`].
     pub fused_dag: Option<FusedElementwiseDag>,
     /// Contraction rounding and accumulation mode (`DEFAULT` BF16, `HIGH` 3-pass BF16, `HIGHEST` F32, or `EXACT_F64`).
@@ -836,6 +857,26 @@ pub struct InstructionAttrs {
     pub constant_slab: Option<super::ast::AlignedTensorSlab>,
     /// Optional shared-`dY` fused dual-gradient backward contraction descriptor (`dX` + `dW`).
     pub dual_gemm_backward: Option<DualGemmBackwardAttrs>,
+    /// Optional `TPU7x` (`Ironwood`) block-scaled `FP4`/`MXFP8` + `F8E8M0FNU` contraction descriptor.
+    pub ironwood_mx_dot: Option<IronwoodMxBlockScaledDotAttrs>,
+}
+
+/// `TPU7x` (`Ironwood`) block-scaled `FP4` (`F4E2M1FN`) / `MXFP8` (`F8E4M3FN` | `F8E5M2`) +
+/// `F8E8M0FNU` shared-exponent contraction descriptor attached to [`TpuOpCode::DotGeneralF32`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct IronwoodMxBlockScaledDotAttrs {
+    /// Left-hand low-precision payload [`crate::types::ElementType`] (`F4E2M1Fn`, `F8E4M3Fn`, or `F8E5M2`).
+    pub lhs_payload_dtype: crate::types::ElementType,
+    /// Right-hand low-precision payload [`crate::types::ElementType`] (`F4E2M1Fn`, `F8E4M3Fn`, or `F8E5M2`).
+    pub rhs_payload_dtype: crate::types::ElementType,
+    /// Shared block-exponent granularity (`32` or `64`).
+    pub block_size: crate::types::MxScalingBlockSize,
+    /// Number of contraction rows `M`.
+    pub rows_m: usize,
+    /// Shared contraction depth `K` (divisible by `block_size`).
+    pub inner_k: usize,
+    /// Number of contraction columns `N`.
+    pub cols_n: usize,
 }
 
 /// Fused shared-`dY` dual-gradient backward GEMM descriptor attached to [`TpuOpCode::DotGeneralF32`]
@@ -1060,5 +1101,7 @@ mod tests {
         assert!(DotFp8QuantizeOperands::Both.any());
         assert!(!SortComparatorKind::AscendingTotalOrder.is_descending());
         assert!(SortComparatorKind::DescendingTotalOrder.is_descending());
+        assert!(!ThreefryStreamCombineMode::default().is_partitionable_xor());
+        assert!(ThreefryStreamCombineMode::PartitionableXor.is_partitionable_xor());
     }
 }

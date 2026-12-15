@@ -265,6 +265,14 @@ _DATA_TYPE_NUMPY_TYPESTRS: dict[int, str] = {
 }
 
 
+class CheckpointShardPlacement(enum.IntEnum):
+    """Multi-chip `.safetensors` / `Orbax` shard placement (`CheckpointShardPlacementSpec`)."""
+
+    REPLICATED_ALL_CHIPS = 0
+    ROW_SHARDED_AXIS0 = 1
+    COLUMN_SHARDED_AXIS1 = 2
+
+
 class DataType(enum.IntEnum):
     """Enumeration of all 29 PJRT tensor element types (`PJRT_Buffer_Type`)."""
 
@@ -872,6 +880,23 @@ class _LibTpuCStatus(ctypes.Structure):
     ]
 
 
+class _LibTpuSafetensorsP2pLoadArgs(ctypes.Structure):
+    """C ABI structure matching `LibTpuSafetensorsP2pLoadArgs` (`64` bytes)."""
+
+    _fields_ = [
+        ("struct_size", ctypes.c_size_t),
+        ("client", ctypes.c_void_p),
+        ("file_path", ctypes.c_char_p),
+        ("tensor_name", ctypes.c_char_p),
+        ("device_ids", ctypes.c_void_p),
+        ("num_devices", ctypes.c_size_t),
+        ("placement", ctypes.c_uint8),
+        ("strict_p2p", ctypes.c_bool),
+        ("reserved_pad", ctypes.c_uint8 * 6),
+        ("buffers_out", ctypes.c_void_p),
+    ]
+
+
 class _PjrtLoadedExecutableFingerprintArgs(ctypes.Structure):
     """C ABI structure matching `PJRT_LoadedExecutable_Fingerprint_Args` (`40` bytes)."""
 
@@ -1104,6 +1129,11 @@ def _load_cdll() -> ctypes.CDLL:
         ctypes.c_void_p,
     ]
     lib.libtpu_rs_load_tensor_from_file_p2p.restype = _LibTpuCStatus
+
+    lib.libtpu_rs_load_safetensors_sharded_p2p.argtypes = [
+        ctypes.POINTER(_LibTpuSafetensorsP2pLoadArgs)
+    ]
+    lib.libtpu_rs_load_safetensors_sharded_p2p.restype = _LibTpuCStatus
 
     _CDLL_CACHE[lib_path] = lib
     return lib
@@ -2131,6 +2161,70 @@ class TpuClient:
             num_elements,
             device_id=device_id,
         )
+
+    def load_safetensors_p2p(
+        self,
+        file_path: str | os.PathLike[str],
+        tensor_name: str,
+        device_ids: Sequence[int] = (0,),
+        placement: CheckpointShardPlacement = CheckpointShardPlacement.REPLICATED_ALL_CHIPS,
+        *,
+        strict_p2p: bool = False,
+    ) -> list[TpuBuffer]:
+        """Streams a `.safetensors` tensor directly into `TpuBuffer`s via BAR2 P2P.
+
+        Args:
+            file_path: Filesystem path to the `.safetensors` checkpoint shard.
+            tensor_name: Target tensor key inside the `.safetensors` JSON header.
+            device_ids: Ordered sequence of target logical TPU device IDs (`>= 1`).
+            placement: Multi-chip `CheckpointShardPlacement` sharding policy.
+            strict_p2p: When `True`, raises `TpuError` if direct BAR2 P2P is unavailable.
+
+        Returns:
+            List of allocated `TpuBuffer` handles (one per device in `device_ids`).
+
+        Raises:
+            TpuError: If `device_ids` is empty, `file_path` or `tensor_name` is invalid/corrupt,
+                or `strict_p2p` cannot be satisfied.
+        """
+        if len(device_ids) == 0:
+            raise TpuError(int(ErrorCode.INVALID_ARGUMENT), "device_ids must not be empty")
+        c_devs = (ctypes.c_uint32 * len(device_ids))(*(int(d) for d in device_ids))
+        c_outs = (ctypes.c_void_p * len(device_ids))()
+        c_path = os.fsencode(os.fspath(file_path))
+        c_tensor = tensor_name.encode("utf-8")
+        args = _LibTpuSafetensorsP2pLoadArgs(
+            ctypes.sizeof(_LibTpuSafetensorsP2pLoadArgs),
+            int(self._handle.value or 0),
+            c_path,
+            c_tensor,
+            ctypes.addressof(c_devs),
+            len(device_ids),
+            int(placement.value),
+            strict_p2p,
+            (ctypes.c_uint8 * 6)(0, 0, 0, 0, 0, 0),
+            ctypes.addressof(c_outs),
+        )
+        st: _LibTpuCStatus = self._lib.libtpu_rs_load_safetensors_sharded_p2p(ctypes.byref(args))
+        if int(st.code) != 0:
+            msg = ctypes.string_at(int(st.message or 0)).decode("utf-8", errors="replace")
+            code = int(st.code)
+            self._lib.libtpu_rs_status_free(st)
+            raise TpuError(code, msg)
+        buffers: list[TpuBuffer] = []
+        for idx, dev_id in enumerate(device_ids):
+            buf = TpuBuffer(
+                self._lib,
+                ctypes.c_void_p(int(c_outs[idx] or 0)),
+                0,
+                device_id=int(dev_id),
+            )
+            num_elems = 1
+            for dim_ext in buf.shape():
+                num_elems *= dim_ext
+            buf._num_elements = num_elems
+            buffers.append(buf)
+        return buffers
 
     def buffer_from_floats(
         self,

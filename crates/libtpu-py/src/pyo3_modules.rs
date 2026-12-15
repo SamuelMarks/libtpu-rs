@@ -557,7 +557,7 @@ fn register_sdk_pmu_and_bar2_functions(py: Python<'_>, module: &Bound<'_, PyAny>
         module,
         "get_pmu_telemetry_snapshot",
         c"get_pmu_telemetry_snapshot",
-        c"Returns the 24-element hardware PMU & systolic XSpace counter array for `device_id` (`0..64`).",
+        c"Returns the 26-element hardware PMU, PTP/OCS clock, & systolic XSpace counter array for `device_id` (`0..64`).",
         |args, _kwargs| {
             let py_tok = args.py();
             let device_id = if args.is_empty() {
@@ -594,6 +594,8 @@ fn register_sdk_pmu_and_bar2_functions(py: Python<'_>, module: &Bound<'_, PyAny>
                 u64::from(p.pll_frequency_khz),
                 u64::from(p.ring_overflow_count),
                 p.calibrated_wall_duration_ns,
+                u64::from_ne_bytes(p.ptp_clock_offset_ns.to_ne_bytes()),
+                p.ocs_sync_epoch,
             ])
         },
     );

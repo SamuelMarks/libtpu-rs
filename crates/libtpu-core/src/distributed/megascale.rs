@@ -2159,12 +2159,10 @@ impl HybridOpticalIciPodRuntime {
                 reason: String::from("Every host in OCS pod collective must have uniform >0 chips"),
             });
         }
+        let cph = chips_per_host;
         let (global_bounds, pod_coords) =
             crate::distributed::MultiHostTopologyHandshake::discover_multi_slice_pod_coordinates(
-                slice_id,
-                generation,
-                pod_hosts,
-                chips_per_host,
+                slice_id, generation, pod_hosts, cph,
             )?;
         let mut router = DeadlockFreeIciRouter::new(generation, global_bounds);
         let allow_dcn = dcn_fallback.is_some();
@@ -2339,6 +2337,151 @@ impl HybridOpticalIciPodRuntime {
             stall_summary: None,
             error_digest_event: None,
         })
+    }
+
+    /// Executes a scheduled bidirectional 3D twisted-torus ring or `Rabenseifner`
+    /// recursive-halving/doubling multi-host optical OCS pod collective (`AllReduce`,
+    /// `ReduceScatter`, `AllGather`, `AllToAll`) over [`crate::distributed::ici::OpticalOcsPodTransportPort`]
+    /// with automatic BFS wrap-link rerouting on `OpticalPcsLockFlags` degradation and `4`–`8`
+    /// rail `io_uring` `MSG_ZEROCOPY` + `SO_BUSY_POLL` [`MegaScaleMultiSocketTransport`] failover
+    /// (`Phase 4` §7.2).
+    ///
+    /// # Arguments
+    ///
+    /// * `slice_id` - Target [`crate::types::SliceId`].
+    /// * `ocs_switch` - Controlling [`crate::types::OcsCircuitSwitchId`].
+    /// * `ocs_port` - Hardware or simulated [`crate::distributed::ici::OpticalOcsPodTransportPort`].
+    /// * `dcn_fallback` - Optional `4`–`8`-rail `io_uring` `MSG_ZEROCOPY` [`MegaScaleMultiSocketTransport`] failover.
+    /// * `schedule_kind` - [`crate::distributed::ici::OcsPodCollectiveScheduleKind`].
+    /// * `generation` - Target [`TpuGeneration`].
+    /// * `intra_host_bounds` - Per-host sub-mesh dimensions `(hx, hy, hz)`.
+    /// * `collective_op` - [`MultiHostPodCollectiveOp`].
+    /// * `hosts_of_chip_buffers` - `[num_hosts][chips_per_host]` input tensor byte buffers.
+    /// * `elem_type` - Tensor [`ElementType`].
+    /// * `reduction_op` - [`CollectiveReductionOp`] combiner.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LibTpuError::InvalidArgument`] on malformed host buffers or non-power-of-two
+    /// `RabenseifnerHalvingDoubling` topology, or [`LibTpuError::OpticalOcsTopologyReconfigError`]
+    /// when optical routing is severed and `dcn_fallback` is `None`.
+    #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+    pub fn execute_scheduled_ocs_pod_collective(
+        slice_id: crate::types::SliceId,
+        ocs_switch: crate::types::OcsCircuitSwitchId,
+        ocs_port: &mut dyn crate::distributed::ici::OpticalOcsPodTransportPort,
+        dcn_fallback: Option<&MegaScaleMultiSocketTransport>,
+        schedule_kind: crate::distributed::ici::OcsPodCollectiveScheduleKind,
+        generation: TpuGeneration,
+        intra_host_bounds: ChipCoordinates,
+        collective_op: MultiHostPodCollectiveOp,
+        hosts_of_chip_buffers: &[Vec<Vec<u8>>],
+        elem_type: ElementType,
+        reduction_op: CollectiveReductionOp,
+    ) -> LibTpuResult<HybridOpticalIciPodReport> {
+        let num_hosts_u32 = u32::try_from(hosts_of_chip_buffers.len()).unwrap_or(0);
+        let pod_hosts = crate::types::PodHostCount::new(num_hosts_u32)?;
+        let chips_per_host = hosts_of_chip_buffers.first().map_or(0, Vec::len);
+        if chips_per_host == 0
+            || hosts_of_chip_buffers
+                .iter()
+                .any(|h| h.len() != chips_per_host)
+        {
+            return Err(LibTpuError::InvalidArgument {
+                parameter: "hosts_of_chip_buffers",
+                reason: String::from("Every host in OCS pod collective must have uniform >0 chips"),
+            });
+        }
+        let payload_bytes = hosts_of_chip_buffers
+            .first()
+            .and_then(|h| h.first())
+            .map_or(0, Vec::len)
+            .max(1);
+        let cph = chips_per_host;
+        let (global_bounds, pod_coords) =
+            crate::distributed::MultiHostTopologyHandshake::discover_multi_slice_pod_coordinates(
+                slice_id, generation, pod_hosts, cph,
+            )?;
+        let coll_kind = match collective_op {
+            MultiHostPodCollectiveOp::AllReduce => {
+                crate::distributed::ici::IciHardwareCollectiveKind::AllReduce
+            }
+            MultiHostPodCollectiveOp::ReduceScatter => {
+                crate::distributed::ici::IciHardwareCollectiveKind::ReduceScatter
+            }
+            MultiHostPodCollectiveOp::AllGather => {
+                crate::distributed::ici::IciHardwareCollectiveKind::AllGather
+            }
+            MultiHostPodCollectiveOp::AllToAll | MultiHostPodCollectiveOp::RaggedAllToAll => {
+                crate::distributed::ici::IciHardwareCollectiveKind::AllToAll
+            }
+        };
+        if pod_coords.len() >= 2 {
+            let mut router = DeadlockFreeIciRouter::new(generation, global_bounds);
+            let plan_res = router.plan_ocs_pod_collective_schedule(
+                slice_id,
+                pod_hosts,
+                ocs_switch,
+                ocs_port,
+                schedule_kind,
+                coll_kind,
+                &pod_coords,
+                payload_bytes,
+                dcn_fallback.is_some(),
+            );
+            match plan_res {
+                Ok(plan)
+                    if schedule_kind
+                        == crate::distributed::ici::OcsPodCollectiveScheduleKind::RabenseifnerHalvingDoubling
+                        && collective_op == MultiHostPodCollectiveOp::AllReduce =>
+                {
+                    let flat_refs: Vec<&[u8]> = hosts_of_chip_buffers
+                        .iter()
+                        .flat_map(|h| h.iter().map(Vec::as_slice))
+                        .collect();
+                    let (rab_flat, _) =
+                        crate::distributed::CollectiveCommunicator::rabenseifner_all_reduce_group(
+                            &flat_refs,
+                            elem_type,
+                            reduction_op,
+                        )?;
+                    let outputs = rab_flat
+                        .chunks(chips_per_host)
+                        .map(<[Vec<u8>]>::to_vec)
+                        .collect();
+                    let transport_selected = if plan.ocs_bypass_reconfigurations > 0 {
+                        MultiHostTransportSelection::OpticalIciBfsRerouted {
+                            rerouted_links: plan.ocs_bypass_reconfigurations,
+                        }
+                    } else {
+                        MultiHostTransportSelection::OpticalIciRdmaPrimary
+                    };
+                    return Ok(HybridOpticalIciPodReport {
+                        outputs,
+                        transport_selected,
+                        routing_tables_programmed: pod_coords.len(),
+                        bar0_routing_ctrl_csr: 1,
+                        bar2_unicast_csr_words: pod_coords.len(),
+                        stall_summary: None,
+                        error_digest_event: None,
+                    });
+                }
+                Ok(_) | Err(LibTpuError::IciRoutingError { .. }) => {}
+                Err(err) => return Err(err),
+            }
+        }
+        Self::execute_two_level_ocs_pod_collective(
+            slice_id,
+            ocs_switch,
+            ocs_port,
+            dcn_fallback,
+            generation,
+            intra_host_bounds,
+            collective_op,
+            hosts_of_chip_buffers,
+            elem_type,
+            reduction_op,
+        )
     }
 }
 
@@ -2994,6 +3137,476 @@ mod tests {
                 MultiHostTransportSelection::MegaScaleDcnFallback { .. }
             ));
         }
+
+        // Test `execute_scheduled_ocs_pod_collective` across BidirectionalTwistedTorusRing and
+        // RabenseifnerHalvingDoubling (healthy, single-link BFS bypass, 8-rail DCN failover, and validation errors)
+        let tx_8rail =
+            MegaScaleMultiSocketTransport::new(8, false, MegascaleCongestionController::default())
+                .with_multi_rail_zerocopy(8, 50, true);
+        let mut clean_ocs =
+            crate::distributed::ici::SimulatedOpticalOcsPodPort::new(TpuGeneration::V5p);
+        assert!(
+            HybridOpticalIciPodRuntime::execute_scheduled_ocs_pod_collective(
+                crate::types::SliceId(0),
+                crate::types::OcsCircuitSwitchId(1),
+                &mut clean_ocs,
+                None,
+                crate::distributed::ici::OcsPodCollectiveScheduleKind::RabenseifnerHalvingDoubling,
+                TpuGeneration::V5p,
+                ChipCoordinates::new(2, 2, 1),
+                MultiHostPodCollectiveOp::AllReduce,
+                &[Vec::new()],
+                ElementType::F32,
+                CollectiveReductionOp::Sum,
+            )
+            .is_err()
+        );
+        for sk in [
+            crate::distributed::ici::OcsPodCollectiveScheduleKind::BidirectionalTwistedTorusRing,
+            crate::distributed::ici::OcsPodCollectiveScheduleKind::RabenseifnerHalvingDoubling,
+        ] {
+            for op in [
+                MultiHostPodCollectiveOp::AllReduce,
+                MultiHostPodCollectiveOp::ReduceScatter,
+                MultiHostPodCollectiveOp::AllGather,
+                MultiHostPodCollectiveOp::AllToAll,
+            ] {
+                let r_ok = HybridOpticalIciPodRuntime::execute_scheduled_ocs_pod_collective(
+                    crate::types::SliceId(0),
+                    crate::types::OcsCircuitSwitchId(1),
+                    &mut clean_ocs,
+                    None,
+                    sk,
+                    TpuGeneration::V5p,
+                    ChipCoordinates::new(2, 2, 1),
+                    op,
+                    &hosts_16,
+                    ElementType::F32,
+                    CollectiveReductionOp::Sum,
+                )?;
+                assert_eq!(
+                    r_ok.transport_selected,
+                    MultiHostTransportSelection::OpticalIciRdmaPrimary
+                );
+                // `ocs_sim` has all 6 links severed -> `tx_8rail` triggers 8-rail DCN failover!
+                let r_dcn = HybridOpticalIciPodRuntime::execute_scheduled_ocs_pod_collective(
+                    crate::types::SliceId(0),
+                    crate::types::OcsCircuitSwitchId(1),
+                    &mut ocs_sim,
+                    Some(&tx_8rail),
+                    sk,
+                    TpuGeneration::V5p,
+                    ChipCoordinates::new(2, 2, 1),
+                    op,
+                    &hosts_16,
+                    ElementType::F32,
+                    CollectiveReductionOp::Sum,
+                )?;
+                assert!(matches!(
+                    r_dcn.transport_selected,
+                    MultiHostTransportSelection::MegaScaleDcnFallback { .. }
+                ));
+            }
+        }
+        // Single degraded link on `RabenseifnerHalvingDoubling` `AllReduce` -> `OpticalIciBfsRerouted`
+        clean_ocs.inject_pcs_override(
+            ChipCoordinates::new(0, 0, 0),
+            IciPortId(0),
+            OpticalPcsLockFlags::LINK_FAULT,
+        );
+        let r_rab_bp = HybridOpticalIciPodRuntime::execute_scheduled_ocs_pod_collective(
+            crate::types::SliceId(0),
+            crate::types::OcsCircuitSwitchId(1),
+            &mut clean_ocs,
+            None,
+            crate::distributed::ici::OcsPodCollectiveScheduleKind::RabenseifnerHalvingDoubling,
+            TpuGeneration::V5p,
+            ChipCoordinates::new(2, 2, 1),
+            MultiHostPodCollectiveOp::AllReduce,
+            &hosts_16,
+            ElementType::F32,
+            CollectiveReductionOp::Sum,
+        )?;
+        assert!(matches!(
+            r_rab_bp.transport_selected,
+            MultiHostTransportSelection::OpticalIciBfsRerouted { .. }
+        ));
+        assert!(
+            HybridOpticalIciPodRuntime::execute_scheduled_ocs_pod_collective(
+                crate::types::SliceId(0),
+                crate::types::OcsCircuitSwitchId(1),
+                &mut ocs_sim,
+                None,
+                crate::distributed::ici::OcsPodCollectiveScheduleKind::RabenseifnerHalvingDoubling,
+                TpuGeneration::V5p,
+                ChipCoordinates::new(2, 2, 1),
+                MultiHostPodCollectiveOp::AllReduce,
+                &hosts_16,
+                ElementType::F32,
+                CollectiveReductionOp::Sum,
+            )
+            .is_err()
+        );
+
+        // Cover `send_pinned_frame_zerocopy_via_syscalls` invalid socket FD error (L321).
+        assert!(
+            non_zc_tx
+                .send_pinned_frame_zerocopy_via_syscalls(&vdev, -1, &[1_u8, 2, 3, 4])
+                .is_err()
+        );
+
+        // Cover jagged per-host chip counts (`L2388 T`), 1-chip pod (`L2423 F` + `L2476`),
+        // and unaligned Rabenseifner element buffer error (`L2451`).
+        let mut single_ocs =
+            crate::distributed::ici::SimulatedOpticalOcsPodPort::new(TpuGeneration::V5p);
+        assert!(
+            HybridOpticalIciPodRuntime::execute_scheduled_ocs_pod_collective(
+                crate::types::SliceId(0),
+                crate::types::OcsCircuitSwitchId(1),
+                &mut single_ocs,
+                None,
+                crate::distributed::ici::OcsPodCollectiveScheduleKind::RabenseifnerHalvingDoubling,
+                TpuGeneration::V5p,
+                ChipCoordinates::new(1, 1, 1),
+                MultiHostPodCollectiveOp::AllReduce,
+                &[vec![vec![0_u8; 4], vec![0_u8; 4]], vec![vec![0_u8; 4]]],
+                ElementType::F32,
+                CollectiveReductionOp::Sum,
+            )
+            .is_err()
+        );
+        let one_chip_rep = HybridOpticalIciPodRuntime::execute_scheduled_ocs_pod_collective(
+            crate::types::SliceId(0),
+            crate::types::OcsCircuitSwitchId(1),
+            &mut single_ocs,
+            None,
+            crate::distributed::ici::OcsPodCollectiveScheduleKind::BidirectionalTwistedTorusRing,
+            TpuGeneration::V5p,
+            ChipCoordinates::new(1, 1, 1),
+            MultiHostPodCollectiveOp::AllReduce,
+            &[vec![1.0_f32.to_le_bytes().to_vec()]],
+            ElementType::F32,
+            CollectiveReductionOp::Sum,
+        )?;
+        assert_eq!(one_chip_rep.outputs.len(), 1);
+        assert!(
+            HybridOpticalIciPodRuntime::execute_scheduled_ocs_pod_collective(
+                crate::types::SliceId(0),
+                crate::types::OcsCircuitSwitchId(1),
+                &mut single_ocs,
+                None,
+                crate::distributed::ici::OcsPodCollectiveScheduleKind::RabenseifnerHalvingDoubling,
+                TpuGeneration::V5p,
+                ChipCoordinates::new(2, 2, 1),
+                MultiHostPodCollectiveOp::AllReduce,
+                &vec![vec![vec![1_u8, 2, 3]; 4]; 4],
+                ElementType::F32,
+                CollectiveReductionOp::Sum,
+            )
+            .is_err()
+        );
+
+        // Cover `execute_hierarchical_reduce_scatter` error propagation (L891) and DCN fallback
+        // transport errors across hybrid, optical-port, and two-level OCS pod collectives.
+        let mut faulty_dcn =
+            MegaScaleMultiSocketTransport::new(2, false, MegascaleCongestionController::default());
+        faulty_dcn.inject_checksum_fault = true;
+        assert!(
+            HierarchicalDcnIciRuntime::execute_hierarchical_reduce_scatter(
+                &faulty_dcn,
+                ChipCoordinates::new(1, 1, 1),
+                &[vec![vec![0_u8; 8]], vec![vec![0_u8; 8]]],
+                ElementType::F32,
+                CollectiveReductionOp::Sum,
+            )
+            .is_err()
+        );
+
+        for op in [
+            MultiHostPodCollectiveOp::AllReduce,
+            MultiHostPodCollectiveOp::ReduceScatter,
+            MultiHostPodCollectiveOp::AllGather,
+            MultiHostPodCollectiveOp::AllToAll,
+        ] {
+            assert!(
+                HybridOpticalIciPodRuntime::execute_pod_collective_over_optical_port(
+                    &mut mixed_port,
+                    Some(&faulty_dcn),
+                    TpuGeneration::V6e,
+                    ChipCoordinates::new(2, 1, 1),
+                    ChipCoordinates::new(1, 1, 1),
+                    op,
+                    &[vec![vec![0_u8; 8]], vec![vec![0_u8; 8]]],
+                    ElementType::F32,
+                    CollectiveReductionOp::Sum,
+                )
+                .is_err()
+            );
+        }
+
+        for op in [
+            MultiHostPodCollectiveOp::AllReduce,
+            MultiHostPodCollectiveOp::ReduceScatter,
+            MultiHostPodCollectiveOp::AllGather,
+        ] {
+            assert!(
+                HybridOpticalIciPodRuntime::execute_two_level_ocs_pod_collective(
+                    crate::types::SliceId(0),
+                    crate::types::OcsCircuitSwitchId(1),
+                    &mut ocs_sim,
+                    Some(&faulty_dcn),
+                    TpuGeneration::V5p,
+                    ChipCoordinates::new(2, 2, 1),
+                    op,
+                    &hosts_16,
+                    ElementType::F32,
+                    CollectiveReductionOp::Sum,
+                )
+                .is_err()
+            );
+        }
+
+        let coord = DistributedCoordinator::new();
+        assert!(
+            HybridOpticalIciPodRuntime::execute_hybrid_pod_collective(
+                &coord,
+                &faulty_dcn,
+                TpuGeneration::V4,
+                ChipCoordinates::new(2, 1, 1),
+                ChipCoordinates::new(1, 1, 1),
+                9100,
+                &[],
+                MultiHostPodCollectiveOp::AllReduce,
+                &[vec![vec![0_u8; 8]], vec![vec![0_u8; 8]]],
+                ElementType::F32,
+                CollectiveReductionOp::Sum,
+            )
+            .is_err()
+        );
+        let lane_rate = SerdesLaneRateGbps::from_gbps(100)?;
+        let degraded_ann = vec![
+            (
+                0_i32,
+                vec![IciPortHardwareStatus {
+                    local_coord: ChipCoordinates::new(0, 0, 0),
+                    port_id: IciPortId(0),
+                    peer_global_chip_id: 1,
+                    pcs_lock_flags: OpticalPcsLockFlags::LINK_FAULT,
+                    health_flags: IciLinkHealthFlags::UNCORRECTABLE_CRC_FAULT,
+                    lane_rate,
+                    fec_symbol_errors: 999,
+                    credit_stall_cycles: 10,
+                }],
+            ),
+            (
+                1_i32,
+                vec![IciPortHardwareStatus {
+                    local_coord: ChipCoordinates::new(1, 0, 0),
+                    port_id: IciPortId(1),
+                    peer_global_chip_id: 0,
+                    pcs_lock_flags: OpticalPcsLockFlags::LINK_FAULT,
+                    health_flags: IciLinkHealthFlags::UNCORRECTABLE_CRC_FAULT,
+                    lane_rate,
+                    fec_symbol_errors: 999,
+                    credit_stall_cycles: 10,
+                }],
+            ),
+        ];
+        for (idx_op, op) in [
+            MultiHostPodCollectiveOp::AllReduce,
+            MultiHostPodCollectiveOp::ReduceScatter,
+            MultiHostPodCollectiveOp::AllGather,
+            MultiHostPodCollectiveOp::AllToAll,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            assert!(
+                HybridOpticalIciPodRuntime::execute_hybrid_pod_collective(
+                    &coord,
+                    &faulty_dcn,
+                    TpuGeneration::V4,
+                    ChipCoordinates::new(2, 1, 1),
+                    ChipCoordinates::new(1, 1, 1),
+                    9200 + u64::try_from(idx_op).unwrap_or(0),
+                    &degraded_ann,
+                    op,
+                    &[vec![vec![0_u8; 8]], vec![vec![0_u8; 8]]],
+                    ElementType::F32,
+                    CollectiveReductionOp::Sum,
+                )
+                .is_err()
+            );
+        }
         Ok(())
+    }
+
+    /// Fault-injecting [`crate::distributed::ici::OpticalRdmaTransportPort`] testing BAR2 table
+    /// programming and optical RDMA ring packet submission error paths.
+    #[derive(Debug)]
+    struct FaultyOpticalRdmaPort {
+        /// Whether `program_bar2_unicast_table` returns an error.
+        fail_bar2: bool,
+        /// Whether `submit_optical_rdma_ring_packet` returns an error.
+        fail_submit: bool,
+    }
+
+    impl crate::distributed::ici::OpticalRdmaTransportPort for FaultyOpticalRdmaPort {
+        fn read_optical_pcs_lock(
+            &self,
+            _chip_coord: ChipCoordinates,
+            _port_id: IciPortId,
+        ) -> LibTpuResult<OpticalPcsLockFlags> {
+            Ok(OpticalPcsLockFlags::required_ready_mask())
+        }
+
+        fn read_port_health_telemetry(
+            &self,
+            _chip_coord: ChipCoordinates,
+            port_id: IciPortId,
+        ) -> LibTpuResult<IciPortHealthTelemetry> {
+            Ok(IciPortHealthTelemetry {
+                port_id,
+                health_flags: IciLinkHealthFlags::nominal_healthy_for_generation(
+                    TpuGeneration::V6e,
+                ),
+                fec_symbol_errors: 0,
+                credit_stall_cycles: 0,
+            })
+        }
+
+        fn program_bar2_unicast_table(
+            &mut self,
+            _chip_coord: ChipCoordinates,
+            _bar2_table_offset: u64,
+            _csr_words: &[crate::distributed::ici::IciSwitchCsrWord],
+        ) -> LibTpuResult<()> {
+            if self.fail_bar2 {
+                return Err(LibTpuError::InvalidArgument {
+                    parameter: "bar2_table_offset",
+                    reason: String::from("injected BAR2 unicast table fault"),
+                });
+            }
+            Ok(())
+        }
+
+        fn commit_bar0_routing_table_ctrl(&mut self, _ctrl_word: u64) -> LibTpuResult<()> {
+            Ok(())
+        }
+
+        fn submit_optical_rdma_ring_packet(
+            &mut self,
+            _src_coord: ChipCoordinates,
+            _dst_coord: ChipCoordinates,
+            _egress_port: IciPortId,
+            _vc: crate::types::VirtualChannelId,
+            _payload_bytes: usize,
+        ) -> LibTpuResult<()> {
+            if self.fail_submit {
+                return Err(LibTpuError::InvalidArgument {
+                    parameter: "egress_port",
+                    reason: String::from("injected optical RDMA ring packet fault"),
+                });
+            }
+            Ok(())
+        }
+    }
+
+    /// Fault-injecting [`crate::distributed::ici::OpticalOcsPodTransportPort`] testing leader-ring
+    /// RDMA stripe submission failures inside [`HybridOpticalIciPodRuntime::execute_two_level_ocs_pod_collective`].
+    #[derive(Debug)]
+    struct FaultyTwoLevelOcsPort;
+
+    impl crate::distributed::ici::OpticalOcsPodTransportPort for FaultyTwoLevelOcsPort {
+        fn query_ocs_wrap_link_pcs_status(
+            &self,
+            _ocs_switch: crate::types::OcsCircuitSwitchId,
+            _wrap_src: crate::types::MultiSlicePodCoordinate,
+            _port_id: IciPortId,
+        ) -> LibTpuResult<OpticalPcsLockFlags> {
+            Ok(OpticalPcsLockFlags::required_ready_mask())
+        }
+
+        fn reconfigure_ocs_wrap_bypass(
+            &mut self,
+            _ocs_switch: crate::types::OcsCircuitSwitchId,
+            _degraded_src: ChipCoordinates,
+            _degraded_dst: ChipCoordinates,
+            _virtual_channel: crate::types::VirtualChannelId,
+        ) -> LibTpuResult<usize> {
+            Ok(1)
+        }
+
+        fn transmit_vc_credit_rdma_stripe(
+            &mut self,
+            _src: crate::types::MultiSlicePodCoordinate,
+            _dst: crate::types::MultiSlicePodCoordinate,
+            _vc: crate::types::VirtualChannelId,
+            _payload: &[u8],
+        ) -> LibTpuResult<usize> {
+            Err(LibTpuError::InvalidArgument {
+                parameter: "vc",
+                reason: String::from("injected two-level OCS RDMA stripe error"),
+            })
+        }
+    }
+
+    /// Verifies BAR2 unicast table, optical RDMA ring packet, and OCS leader-ring stripe error propagation.
+    #[test]
+    fn test_optical_rdma_and_two_level_ocs_port_error_propagation() {
+        let mut bar2_fail = FaultyOpticalRdmaPort {
+            fail_bar2: true,
+            fail_submit: false,
+        };
+        assert!(
+            HybridOpticalIciPodRuntime::execute_pod_collective_over_optical_port(
+                &mut bar2_fail,
+                None,
+                TpuGeneration::V6e,
+                ChipCoordinates::new(2, 1, 1),
+                ChipCoordinates::new(1, 1, 1),
+                MultiHostPodCollectiveOp::AllReduce,
+                &[vec![vec![0_u8; 8]], vec![vec![0_u8; 8]]],
+                ElementType::F32,
+                CollectiveReductionOp::Sum,
+            )
+            .is_err()
+        );
+
+        let mut submit_fail = FaultyOpticalRdmaPort {
+            fail_bar2: false,
+            fail_submit: true,
+        };
+        assert!(
+            HybridOpticalIciPodRuntime::execute_pod_collective_over_optical_port(
+                &mut submit_fail,
+                None,
+                TpuGeneration::V6e,
+                ChipCoordinates::new(2, 1, 1),
+                ChipCoordinates::new(1, 1, 1),
+                MultiHostPodCollectiveOp::AllReduce,
+                &[vec![vec![0_u8; 8]], vec![vec![0_u8; 8]]],
+                ElementType::F32,
+                CollectiveReductionOp::Sum,
+            )
+            .is_err()
+        );
+
+        let mut ocs_tx_fail = FaultyTwoLevelOcsPort;
+        assert!(
+            HybridOpticalIciPodRuntime::execute_two_level_ocs_pod_collective(
+                crate::types::SliceId(0),
+                crate::types::OcsCircuitSwitchId(1),
+                &mut ocs_tx_fail,
+                None,
+                TpuGeneration::V5p,
+                ChipCoordinates::new(2, 2, 1),
+                MultiHostPodCollectiveOp::AllReduce,
+                &[vec![vec![0_u8; 8]; 4], vec![vec![0_u8; 8]; 4]],
+                ElementType::F32,
+                CollectiveReductionOp::Sum,
+            )
+            .is_err()
+        );
     }
 }

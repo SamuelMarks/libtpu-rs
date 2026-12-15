@@ -45,7 +45,7 @@ const HBM_TOKEN_MIN_BYTES: usize = 2048;
 pub const LARGE_HBM_SLAB_RECYCLE_THRESHOLD_BYTES: usize = 2_097_152;
 
 /// Maximum number of `>= 2 MiB` pre-faulted hugepage HBM slabs retained across temporary tensor lifetimes.
-const MAX_RECYCLED_LARGE_HBM_SLABS: usize = 16;
+const MAX_RECYCLED_LARGE_HBM_SLABS: usize = 32;
 
 /// Bounded LRU pool of recycled `>= 64 MiB` `Vec<u8>` HBM slabs eliminating repeated `mmap` minor-fault
 /// and `munmap` TLB-shootdown storms across large eager tensor operations (`#103`, `#104`).
@@ -53,6 +53,10 @@ static RECYCLED_LARGE_HBM_SLABS: OnceLock<Mutex<Vec<Vec<u8>>>> = OnceLock::new()
 
 /// Monotonic generation token generator for live immutable [`SparseHbmStore`] slabs.
 static NEXT_IMMUTABLE_SLAB_TOKEN: AtomicU64 = AtomicU64::new(1);
+
+/// Monotonic mutation epoch incremented whenever [`IMMUTABLE_SLAB_TOKENS`] adds or removes a slab,
+/// allowing thread-local packed-panel L1 caches to validate pointers with a single atomic load.
+static IMMUTABLE_SLAB_EPOCH: AtomicU64 = AtomicU64::new(1);
 
 /// Registry mapping live `(slab_ptr, slab_len)` extents in [`SparseHbmStore`] to unique mutation tokens
 /// for `O(1)` stationary weight identification in [`super::PackedPanelCache`].
@@ -69,6 +73,13 @@ fn immutable_slab_token_map() -> &'static RwLock<BTreeMap<(usize, usize), u64>> 
     IMMUTABLE_SLAB_TOKENS.get_or_init(|| RwLock::new(BTreeMap::new()))
 }
 
+/// Returns the current [`IMMUTABLE_SLAB_EPOCH`] generation counter.
+#[inline]
+#[must_use]
+pub(crate) fn current_immutable_slab_epoch() -> u64 {
+    IMMUTABLE_SLAB_EPOCH.load(Ordering::Acquire)
+}
+
 /// Registers or refreshes the unique immutable generation token for an HBM `slab`.
 ///
 /// # Arguments
@@ -80,6 +91,7 @@ pub(crate) fn refresh_slab_token(slab: &[u8]) {
         immutable_slab_token_map()
             .write()
             .insert((slab.as_ptr() as usize, slab.len()), tok);
+        IMMUTABLE_SLAB_EPOCH.fetch_add(1, Ordering::Release);
     }
 }
 
@@ -101,6 +113,7 @@ pub(crate) fn remove_slab_token(slab: &[u8]) {
 pub(crate) fn remove_slab_token_addr_len(addr: usize, len: usize) {
     if len >= HBM_TOKEN_MIN_BYTES {
         immutable_slab_token_map().write().remove(&(addr, len));
+        IMMUTABLE_SLAB_EPOCH.fetch_add(1, Ordering::Release);
     }
 }
 
@@ -134,7 +147,7 @@ fn zero_fill_bytes_parallel_fast(dst: &mut [u8]) {
     let n = dst.len();
     if n >= 16_777_216 {
         let base_addr = dst.as_mut_ptr() as usize;
-        super::tiled_gemm::global_gemm_worker_pool().execute_parallel_items(
+        super::tiled_gemm::active_gemm_worker_pool().execute_parallel_items(
             n,
             2_097_152,
             |start, cnt| {
@@ -199,7 +212,7 @@ pub fn take_large_hbm_slab_for_overwrite(byte_len: usize) -> Vec<u8> {
             fresh.capacity(),
         );
         let base_addr = fresh.as_mut_ptr() as usize;
-        super::tiled_gemm::global_gemm_worker_pool().execute_parallel_items(
+        super::tiled_gemm::active_gemm_worker_pool().execute_parallel_items(
             byte_len,
             2_097_152,
             |start, cnt| {
@@ -292,7 +305,7 @@ pub fn copy_slice_to_uninit_large_hbm_slab(src: &[u8]) -> Vec<u8> {
     let mut out = take_uninit_large_hbm_slab_capacity(byte_len);
     let out_addr = out.as_mut_ptr() as usize;
     if byte_len >= 16_777_216 {
-        super::tiled_gemm::global_gemm_worker_pool().execute_parallel_items(
+        super::tiled_gemm::active_gemm_worker_pool().execute_parallel_items(
             byte_len,
             2_097_152,
             |start, cnt| {
@@ -2731,8 +2744,9 @@ impl ArchitecturalBitStreamEngine {
                     ));
                 }
                 hbm.lock().materialize_periodic_inputs(inputs);
+                let max_in_bytes = inputs.iter().map(|&(_, len)| len).max().unwrap_or(0);
                 let can_borrow_zero_copy =
-                    TpuCoreVmState::can_execute_program_with_borrowed_slices(rodata_prog);
+                    TpuCoreVmState::prefers_borrowed_slice_execution(rodata_prog, max_in_bytes);
                 if can_borrow_zero_copy {
                     precomputed_zero_copy_outs = Self::try_execute_rodata_borrowed_slices(
                         hbm,
@@ -3571,7 +3585,7 @@ mod tests {
             big_imem.len(),
             0,
             0,
-            &[(0x2000_0000, 262_144), (0x2000_0000, 16)],
+            &[(0x2000_0000, 262_144), (0x7000_0000, 16), (0x1000, 0)],
             &[(0x2100_0000, 262_144)],
             0,
             &mut tc_big,

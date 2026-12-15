@@ -1086,6 +1086,54 @@ impl MultiSlicePodCoordinate {
     }
 }
 
+/// Bare-metal BAR0 HIB management-controller command-ring consumer head pointer (`HibCommandQueueHead`).
+#[repr(transparent)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Display, From, Into, Add, Sub,
+)]
+#[display("hib_head_{_0}")]
+pub struct HibCommandQueueHead(pub u32);
+
+impl HibCommandQueueHead {
+    /// Returns the raw 32-bit BAR0 HIB command-ring head index.
+    #[must_use]
+    pub const fn as_u32(self) -> u32 {
+        self.0
+    }
+}
+
+/// Bare-metal BAR0 HIB management-controller command-ring producer tail pointer (`HibCommandQueueTail`).
+#[repr(transparent)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Display, From, Into, Add, Sub,
+)]
+#[display("hib_tail_{_0}")]
+pub struct HibCommandQueueTail(pub u32);
+
+impl HibCommandQueueTail {
+    /// Returns the raw 32-bit BAR0 HIB command-ring tail index.
+    #[must_use]
+    pub const fn as_u32(self) -> u32 {
+        self.0
+    }
+}
+
+/// Monotonically increasing BAR0 HIB MSI-X completion doorbell epoch (`HibDoorbellEpoch`).
+#[repr(transparent)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Display, From, Into, Add, Sub,
+)]
+#[display("hib_epoch_{_0}")]
+pub struct HibDoorbellEpoch(pub u64);
+
+impl HibDoorbellEpoch {
+    /// Returns the raw 64-bit HIB completion doorbell epoch.
+    #[must_use]
+    pub const fn as_u64(self) -> u64 {
+        self.0
+    }
+}
+
 #[cfg(test)]
 #[allow(clippy::cognitive_complexity, clippy::too_many_lines)]
 #[cfg_attr(coverage_nightly, coverage(off))]
@@ -1576,5 +1624,20 @@ mod tests {
         assert_eq!(pod_coord.slice_id, SliceId(1));
         assert_eq!(pod_coord.host_id, HostId(4));
         assert_eq!(pod_coord.to_string(), "slice_1:host_4:(2, 3, 1)");
+
+        let q_head =
+            HibCommandQueueHead::from(4_u32) + HibCommandQueueHead(2) - HibCommandQueueHead(1);
+        let q_tail =
+            HibCommandQueueTail::from(8_u32) + HibCommandQueueTail(1) - HibCommandQueueTail(1);
+        let db_epoch = HibDoorbellEpoch::from(100_u64) + HibDoorbellEpoch(5) - HibDoorbellEpoch(5);
+        assert_eq!(q_head.as_u32(), 5);
+        assert_eq!(u32::from(q_head), 5);
+        assert_eq!(q_head.to_string(), "hib_head_5");
+        assert_eq!(q_tail.as_u32(), 8);
+        assert_eq!(u32::from(q_tail), 8);
+        assert_eq!(q_tail.to_string(), "hib_tail_8");
+        assert_eq!(db_epoch.as_u64(), 100);
+        assert_eq!(u64::from(db_epoch), 100);
+        assert_eq!(db_epoch.to_string(), "hib_epoch_100");
     }
 }

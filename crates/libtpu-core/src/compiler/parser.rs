@@ -1170,7 +1170,7 @@ impl<'a> MlirModuleParser<'a> {
                     align_le.copy_from_slice(raw_blob.get(..4).unwrap_or(&[0; 4]));
                     let align = u32::from_le_bytes(align_le);
                     if align.is_power_of_two() && align <= 4096 {
-                        raw_blob.get(4..).unwrap_or(&raw_blob).to_vec()
+                        raw_blob.subslice(4, raw_blob.len() - 4).unwrap_or(raw_blob)
                     } else {
                         raw_blob
                     }
@@ -2256,14 +2256,21 @@ impl<'a> MlirModuleParser<'a> {
                 self.cursor.next_token();
                 Ok(MlirAttribute::String(s))
             }
-            HloToken::HexBlob(bytes) => {
+            HloToken::HexBlob(slab) => {
                 self.cursor.next_token();
-                Ok(MlirAttribute::DenseElements(DenseElementsAttr {
-                    values_f64: ElementType::F32.unpack_to_f64_vec(&bytes),
-                    raw_bytes: Some(bytes),
-                    is_splat: false,
-                    tensor_type: None,
-                }))
+                if slab.len() >= super::ast::ZERO_COPY_DENSE_SLAB_MIN_BYTES {
+                    Ok(MlirAttribute::BorrowedDenseSlab {
+                        slab,
+                        tensor_type: None,
+                    })
+                } else {
+                    Ok(MlirAttribute::DenseElements(DenseElementsAttr {
+                        values_f64: ElementType::F32.unpack_to_f64_vec(&slab),
+                        raw_bytes: Some(slab.to_vec()),
+                        is_splat: false,
+                        tensor_type: None,
+                    }))
+                }
             }
             HloToken::Symbol(sym) => {
                 self.cursor.next_token();
@@ -2424,18 +2431,18 @@ impl<'a> MlirModuleParser<'a> {
     /// Parses `dense<...>` multi-dimensional array literals, splats, complex pairs, and hex strings `"0x..."`.
     fn parse_dense_elements_attr(&mut self) -> MlirAttribute {
         let _ = self.cursor.consume_punct('<');
-        let mut raw_bytes = None;
+        let mut raw_slab: Option<super::ast::AlignedTensorSlab> = None;
         let mut values_f64 = Vec::new();
         let mut bracket_count = 0_usize;
 
         while self.cursor.is_open('>') {
             match self.cursor.next_token().map(|st| &st.token) {
                 Some(HloToken::Punct('[')) => bracket_count += 1,
-                Some(HloToken::HexBlob(bytes)) => {
-                    if bytes.len() < super::ast::ZERO_COPY_DENSE_SLAB_MIN_BYTES {
-                        values_f64 = ElementType::F32.unpack_to_f64_vec(bytes);
+                Some(HloToken::HexBlob(slab)) => {
+                    if slab.len() < super::ast::ZERO_COPY_DENSE_SLAB_MIN_BYTES {
+                        values_f64 = ElementType::F32.unpack_to_f64_vec(slab);
                     }
-                    raw_bytes = Some(bytes.clone());
+                    raw_slab = Some(slab.clone());
                 }
                 Some(HloToken::Number(s) | HloToken::Ident(s)) => {
                     values_f64.push(parse_float_literal(s));
@@ -2451,19 +2458,17 @@ impl<'a> MlirModuleParser<'a> {
         } else {
             None
         };
-        let is_splat = bracket_count == 0 && values_f64.len() == 1 && raw_bytes.is_none();
-        if raw_bytes
+        let is_splat = bracket_count == 0 && values_f64.len() == 1 && raw_slab.is_none();
+        if let Some(slab) = raw_slab
             .as_ref()
-            .is_some_and(|raw| raw.len() >= super::ast::ZERO_COPY_DENSE_SLAB_MIN_BYTES)
+            .filter(|s| s.len() >= super::ast::ZERO_COPY_DENSE_SLAB_MIN_BYTES)
+            .cloned()
         {
-            return MlirAttribute::BorrowedDenseSlab {
-                slab: super::ast::AlignedTensorSlab::from_vec(raw_bytes.unwrap_or_default()),
-                tensor_type,
-            };
+            return MlirAttribute::BorrowedDenseSlab { slab, tensor_type };
         }
         MlirAttribute::DenseElements(DenseElementsAttr {
             values_f64,
-            raw_bytes,
+            raw_bytes: raw_slab.map(|s| s.to_vec()),
             is_splat,
             tensor_type,
         })
@@ -2960,7 +2965,7 @@ fn resolve_single_location(
 fn resolve_region_locations_and_resources(
     region: &mut AstRegion,
     loc_table: &BTreeMap<String, MlirLocation>,
-    resources: &BTreeMap<String, Vec<u8>>,
+    resources: &BTreeMap<String, super::ast::AlignedTensorSlab>,
     borrowed_slabs: &BTreeMap<String, super::ast::AlignedTensorSlab>,
 ) -> LibTpuResult<()> {
     for block in &mut region.blocks {
@@ -3002,15 +3007,15 @@ fn resolve_region_locations_and_resources(
                             tensor_type: ranked,
                         },
                     );
-                } else if let Some(raw_bytes) = resources.get(&handle) {
+                } else if let Some(raw_slab) = resources.get(&handle) {
                     if let Some(ref rt) = ranked {
                         let sh = rt.to_shape();
                         let needed = sh.unpadded_byte_size().0;
-                        if sh.element_count() > 1 && raw_bytes.len() < needed {
+                        if sh.element_count() > 1 && raw_slab.len() < needed {
                             return Err(LibTpuError::mlir_dense_resource_borrow_error(
                                 handle,
                                 needed,
-                                raw_bytes.len(),
+                                raw_slab.len(),
                                 1,
                                 String::from(
                                     "Truncated dialect_resources DenseResourceElementsAttr blob",
@@ -3018,11 +3023,11 @@ fn resolve_region_locations_and_resources(
                             ));
                         }
                     }
-                    if raw_bytes.len() >= super::ast::ZERO_COPY_DENSE_SLAB_MIN_BYTES {
+                    if raw_slab.len() >= super::ast::ZERO_COPY_DENSE_SLAB_MIN_BYTES {
                         op.attributes.insert(
                             String::from("value"),
                             MlirAttribute::BorrowedDenseSlab {
-                                slab: super::ast::AlignedTensorSlab::from_slice(raw_bytes),
+                                slab: raw_slab.clone(),
                                 tensor_type: ranked,
                             },
                         );
@@ -3030,12 +3035,12 @@ fn resolve_region_locations_and_resources(
                         let elem_ty = ranked
                             .as_ref()
                             .map_or(ElementType::F32, |rt| rt.element_type);
-                        let values_f64 = elem_ty.unpack_to_f64_vec(raw_bytes);
+                        let values_f64 = elem_ty.unpack_to_f64_vec(raw_slab);
                         op.attributes.insert(
                             String::from("value"),
                             MlirAttribute::DenseElements(DenseElementsAttr {
                                 values_f64,
-                                raw_bytes: Some(raw_bytes.clone()),
+                                raw_bytes: Some(raw_slab.to_vec()),
                                 is_splat: false,
                                 tensor_type: ranked,
                             }),
@@ -3255,6 +3260,57 @@ mod tests {
         assert!(matches!(
             ops.get(6).and_then(|o| o.attributes.get("value")),
             Some(MlirAttribute::BorrowedDenseSlab { .. })
+        ));
+        Ok(())
+    }
+
+    /// Verifies `>= 4 KiB` hex-blob dictionary attributes in [`MlirModuleParser::parse_attribute`]
+    /// and `MlirDenseResourceBorrowError` propagation from nested operation regions.
+    #[test]
+    fn test_large_hex_blob_attribute_and_nested_region_resource_error() -> LibTpuResult<()> {
+        let hex_4k = "00".repeat(crate::compiler::ast::ZERO_COPY_DENSE_SLAB_MIN_BYTES);
+        let attr_src = format!(
+            "module {{\n\
+               func.func @main(%x: tensor<4xf32>) -> tensor<4xf32> {{\n\
+                 %0 = \"custom.op\"(%x) {{raw_blob = \"0x{hex_4k}\"}} : (tensor<4xf32>) -> tensor<4xf32>\n\
+                 return %0 : tensor<4xf32>\n\
+               }}\n\
+             }}\n"
+        );
+        let ast = parse_mlir_ast_module(&attr_src)?;
+        let first_op = ast
+            .functions
+            .first()
+            .and_then(|f| f.body.blocks.first())
+            .and_then(|b| b.operations.first());
+        assert!(matches!(
+            first_op.and_then(|op| op.attributes.get("raw_blob")),
+            Some(MlirAttribute::BorrowedDenseSlab { .. })
+        ));
+
+        let nested_bad_src = concat!(
+            "module @nested_bad_res {\n",
+            "  func.func @main(%x: tensor<4xf32>, %init: tensor<f32>) -> tensor<f32> {\n",
+            "    %0 = \"stablehlo.reduce\"(%x, %init) ({\n",
+            "    ^bb0(%a: tensor<f32>, %b: tensor<f32>):\n",
+            "      %bad = stablehlo.constant dense_resource<r_bad> : tensor<16xf32>\n",
+            "      %s = stablehlo.add %a, %b : tensor<f32>\n",
+            "      stablehlo.return %s : tensor<f32>\n",
+            "    }) {dimensions = array<i64: 0>} : (tensor<4xf32>, tensor<f32>) -> tensor<f32>\n",
+            "    return %0 : tensor<f32>\n",
+            "  }\n",
+            "}\n",
+            "{-#\n",
+            "  dialect_resources: {\n",
+            "    builtin: {\n",
+            "      r_bad: \"0x080000000000803F\"\n",
+            "    }\n",
+            "  }\n",
+            "#-}\n",
+        );
+        assert!(matches!(
+            parse_mlir_ast_module(nested_bad_src),
+            Err(LibTpuError::MlirDenseResourceBorrowError(_))
         ));
         Ok(())
     }

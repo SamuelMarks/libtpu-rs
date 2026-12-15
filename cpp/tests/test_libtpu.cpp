@@ -1047,10 +1047,13 @@ int main() {
       grad_res.value().numa_gemm_workers < 1U || !null_buf.is_deleted() ||
       !frontier_res.is_ok() || sizeof(frontier_res.value()) != 64U ||
       frontier_res.value().unelided_execution_mode > 1U ||
-      !pmu_ok_res.is_ok() || sizeof(pmu_ok_res.value()) != 168U ||
+      !pmu_ok_res.is_ok() || sizeof(pmu_ok_res.value()) != 184U ||
       pmu_ok_res.value().total_step_cycles < 1000ULL ||
       pmu_ok_res.value().pll_frequency_khz < 700000U ||
       pmu_ok_res.value().calibrated_wall_duration_ns == 0ULL ||
+      libtpu::pmu_ocs_sync_epoch(pmu_ok_res.value()) < 1ULL ||
+      libtpu::pmu_ptp_clock_offset_ns(pmu_ok_res.value()) !=
+          pmu_ok_res.value().ptp_clock_offset_ns ||
       pmu_err_res.is_ok() ||
       pmu_err_res.status().error_code() != libtpu::ErrorCode::NotFound ||
       !bar2_res.is_ok() || sizeof(bar2_res.value()) != 48U ||
@@ -1168,6 +1171,47 @@ int main() {
     return 70;
   }
   (void)std::remove(cpp_ckpt_path);
+
+  /* Phase 2 §5.3 C++20 `Client::load_safetensors_p2p` (valid + error branches)
+   */
+  const char *cpp_st_path = "/tmp/libtpu_cpp20_sharded_test.safetensors";
+  const char *cpp_st_hdr = "{\"w\":{\"dtype\":\"F32\",\"shape\":[2,2],\"data_"
+                           "offsets\":[0,16]}}       ";
+  const uint64_t cpp_st_hdr_len = 64ULL;
+  std::FILE *st_cpp_fp = std::fopen(cpp_st_path, "wb");
+  if (st_cpp_fp == nullptr) {
+    return 71;
+  }
+  if (std::fwrite(&cpp_st_hdr_len, sizeof(uint64_t), 1U, st_cpp_fp) != 1U ||
+      std::fwrite(cpp_st_hdr, 1U, 64U, st_cpp_fp) != 64U ||
+      std::fwrite(cpp_p2p_src, sizeof(float), 4U, st_cpp_fp) != 4U) {
+    std::fclose(st_cpp_fp);
+    return 71;
+  }
+  std::fclose(st_cpp_fp);
+  const uint32_t st_devs[1] = {0U};
+  auto st_err_res = client.load_safetensors_p2p(
+      cpp_st_path, "w", std::span<const uint32_t>(st_devs, 1U),
+      libtpu::CheckpointShardPlacement::ReplicatedAllChips, true);
+  if (st_err_res.is_ok()) {
+    return 72;
+  }
+  auto st_ok_res = client.load_safetensors_p2p(
+      cpp_st_path, "w", std::span<const uint32_t>(st_devs, 1U),
+      libtpu::CheckpointShardPlacement::RowShardedAxis0, false);
+  if (!st_ok_res.is_ok()) {
+    return 73;
+  }
+  std::vector<libtpu::Buffer> st_bufs = st_ok_res.take_value();
+  float st_cpp_dst[4] = {0.0F, 0.0F, 0.0F, 0.0F};
+  if (st_bufs.size() != 1U ||
+      !st_bufs[0]
+           .to_host(reinterpret_cast<uint8_t *>(st_cpp_dst), sizeof(st_cpp_dst))
+           .is_ok() ||
+      st_cpp_dst[0] != 1.25F || st_cpp_dst[3] != 5.0F) {
+    return 74;
+  }
+  (void)std::remove(cpp_st_path);
 
   return 0;
 }

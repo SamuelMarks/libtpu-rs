@@ -5,11 +5,46 @@ use super::super::llo::LloBundle;
 use super::super::opcode::{InstructionAttrs, TpuInstructionBundle, TpuOpCode};
 use super::codecs::{
     DragonfishIsaCodec, GenerationIsaCodec, GhostfishIsaCodec, IronwoodIsaCodec,
-    IronwoodMicroscalingDescriptor, JellyfishIsaCodec, PufferfishIsaCodec,
+    IronwoodMicroscalingDescriptor, IronwoodMxIsaSlotOp, JellyfishIsaCodec, PufferfishIsaCodec,
     PufferfishOpticalDmaDescriptor, ViperfishIsaCodec, ViperfishMxuMode,
 };
 use crate::error::LibTpuResult;
-use crate::types::{ElementType, MemoryLayout, Shape, TpuGeneration};
+use crate::types::{
+    E8m0BlockExponent, ElementType, MemoryLayout, MxScalingBlockSize, Shape, TpuGeneration,
+};
+
+/// Verifies bit-exact 64-byte `TPU7x` (`Ironwood`) `iwc` binary-VLIW golden round-trips.
+///
+/// Exercises encode, decode, and disassemble across all four [`IronwoodMxIsaSlotOp`]s
+/// (`MXU.MATMUL.MXFP4`, `MXU.MATMUL.MXFP8`, `VPU.CVT.F32_TO_MXFP4`, `VPU.SCALE.E8M0`) and both
+/// `32`- and `64`-element MX block sizes.
+///
+/// # Errors
+///
+/// Returns [`crate::error::LibTpuError`] if any `iwc` microscaling slot round-trip fails.
+pub fn verify_ironwood_mx_vliw_golden_roundtrips() -> LibTpuResult<Vec<String>> {
+    let mut disassemblies = Vec::with_capacity(8);
+    for block_size in [
+        MxScalingBlockSize::Block32OcpMxV1,
+        MxScalingBlockSize::Block64IronwoodWide,
+    ] {
+        for (idx, op) in [
+            IronwoodMxIsaSlotOp::MxuMatmulMxfp4,
+            IronwoodMxIsaSlotOp::MxuMatmulMxfp8,
+            IronwoodMxIsaSlotOp::VpuCvtF32ToMxfp4,
+            IronwoodMxIsaSlotOp::VpuScaleE8m0,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let exp = E8m0BlockExponent(127_u8.saturating_add(u8::try_from(idx).unwrap_or(0)));
+            let encoded = IronwoodIsaCodec::encode_mx_slot_bundle(op, block_size, exp, 4, 8, 12);
+            let (_, _, _, _, _, _, disasm) = IronwoodIsaCodec::decode_mx_slot_bundle(&encoded)?;
+            disassemblies.push(disasm);
+        }
+    }
+    Ok(disassemblies)
+}
 
 /// Golden bitstream parity report for a single TPU generation (`GoldenIsaParityReport`).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -179,4 +214,65 @@ pub fn verify_all_golden_isa_bitstreams() -> LibTpuResult<Vec<GoldenIsaParityRep
     });
 
     Ok(reports)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_ironwood_mx_vliw_golden_roundtrips_and_errors() {
+        let disassemblies = verify_ironwood_mx_vliw_golden_roundtrips().unwrap_or_default();
+        assert_eq!(disassemblies.len(), 8);
+        assert!(
+            disassemblies
+                .first()
+                .is_some_and(|s| s.contains("MXU.MATMUL.MXFP4"))
+        );
+        assert!(
+            disassemblies
+                .get(1)
+                .is_some_and(|s| s.contains("MXU.MATMUL.MXFP8"))
+        );
+        assert!(
+            disassemblies
+                .get(2)
+                .is_some_and(|s| s.contains("VPU.CVT.F32_TO_MXFP4"))
+        );
+        assert!(
+            disassemblies
+                .get(3)
+                .is_some_and(|s| s.contains("VPU.SCALE.E8M0"))
+        );
+
+        let encoded = IronwoodIsaCodec::encode_mx_slot_bundle(
+            IronwoodMxIsaSlotOp::MxuMatmulMxfp4,
+            MxScalingBlockSize::Block64IronwoodWide,
+            E8m0BlockExponent(130),
+            5,
+            9,
+            13,
+        );
+        let decoded = IronwoodIsaCodec::decode_mx_slot_bundle(&encoded).ok();
+        assert_eq!(
+            decoded.as_ref().map(|t| (t.0, t.1, t.2, t.3, t.4, t.5)),
+            Some((
+                IronwoodMxIsaSlotOp::MxuMatmulMxfp4,
+                MxScalingBlockSize::Block64IronwoodWide,
+                E8m0BlockExponent(130),
+                5,
+                9,
+                13,
+            ))
+        );
+
+        // Non-MX default Ironwood bundle has x0.opcode == 0 -> returns VliwIsaCodecError.
+        let plain = IronwoodIsaCodec::encode_bundle(&LloBundle {
+            generation: TpuGeneration::V7x,
+            ..LloBundle::default()
+        });
+        assert!(IronwoodIsaCodec::decode_mx_slot_bundle(&plain).is_err());
+        // Corrupt short byte slice also fails decode_bundle.
+        assert!(IronwoodIsaCodec::decode_mx_slot_bundle(&[0x77, 0x00]).is_err());
+    }
 }

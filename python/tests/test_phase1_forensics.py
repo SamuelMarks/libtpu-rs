@@ -1213,6 +1213,12 @@ def test_differential_oracle_full_coverage(tmp_path: Path) -> None:
     real_backend = do.LibtpuSharedLibraryBackend(real_lib)
     assert real_backend.api_pointer != 0
     summaries = do.run_differential_corpus(real_backend, corpus[:3])
+    corpus_72 = do.build_differential_corpus(72)
+    assert len(corpus_72) == 72
+    assert {c.dialect_kind for c in corpus_72[64:72]} == {"ironwood_mx", "whole_step_donation"}
+    mx_don_summaries = do.run_differential_corpus(real_backend, corpus_72[64:72])
+    assert len(mx_don_summaries) == 8
+    assert all(0 < s.byte_length <= 300 for s in mx_don_summaries)
     assert len(summaries) == 3
     assert summaries[0].byte_length > 12
     assert len(summaries[0].wire_field_numbers) >= 1

@@ -1760,7 +1760,10 @@ impl CompiledProgram {
         self.output_memory_kinds
             .resize(self.output_shapes.len(), MemoryKind::DeviceHbm);
 
-        if self.num_partitions > 1 && !self.explicit_parameter_shardings.is_empty() {
+        if self.num_partitions > 1
+            && (!self.explicit_parameter_shardings.is_empty()
+                || !self.explicit_output_shardings.is_empty())
+        {
             self.propagate_explicit_gspmd_shardings();
             return;
         }
@@ -1854,6 +1857,7 @@ impl CompiledProgram {
         self.num_partitions = self.num_partitions.max(1);
         if self.num_partitions <= 1
             || !self.explicit_parameter_shardings.is_empty()
+            || !self.explicit_output_shardings.is_empty()
             || self.instruction_bundles.iter().any(|b| {
                 matches!(
                     b.attrs.custom_call_target.as_str(),
@@ -1988,7 +1992,12 @@ impl CompiledProgram {
     /// # Arguments
     ///
     /// * `cfg` - Active compiler initialization configuration controlling dead-output elision and VMEM limits.
+    #[allow(clippy::too_many_lines)]
     pub fn pass_hlo_operator_fusion_with_config(&mut self, cfg: &crate::config::TpuInitConfig) {
+        let _ = super::middle_end::fuse_ironwood_mx_block_scaled_dot_general(
+            &mut self.instruction_bundles,
+            &self.output_slots,
+        );
         let fp8_and_diag_count = super::middle_end::fuse_fp8_converts_and_sliced_diagonal_dots(
             &mut self.instruction_bundles,
             &self.output_slots,
@@ -2667,8 +2676,11 @@ impl CompiledProgram {
     /// and updates `generated_code_size_in_bytes`.
     pub fn pass_vliw_bundle_packing(&mut self) {
         let packed = self.pack_independent_vliw_bundles();
-        let encoded = self.encode_vliw_program();
-        let code_bytes = encoded.len().max(packed.len()).saturating_mul(64);
+        let code_bytes = self
+            .instruction_bundles
+            .len()
+            .max(packed.len())
+            .saturating_mul(64);
         self.memory_stats.generated_code_size_in_bytes = self
             .memory_stats
             .generated_code_size_in_bytes
@@ -2941,37 +2953,6 @@ impl CompiledProgram {
         }
     }
 
-    /// Recursively collects all register slots read by `bundle` and its nested `sub_computations`.
-    ///
-    /// # Arguments
-    ///
-    /// * `bundle` - Instruction bundle to inspect for operand and control-flow reads.
-    /// * `live_slots` - Mutable set receiving every transitively read register slot index.
-    fn collect_nested_read_slots(
-        bundle: &TpuInstructionBundle,
-        live_slots: &mut std::collections::BTreeSet<usize>,
-    ) {
-        for &op_slot in &bundle.operand_slots {
-            live_slots.insert(op_slot);
-        }
-        if let Some(cs) = bundle.attrs.while_cond_slot {
-            live_slots.insert(cs);
-        }
-        for &bs in &bundle.attrs.while_body_slots {
-            live_slots.insert(bs);
-        }
-        for br in &bundle.attrs.branch_output_slots {
-            for &s in br {
-                live_slots.insert(s);
-            }
-        }
-        for sub in &bundle.attrs.sub_computations {
-            for sb in sub {
-                Self::collect_nested_read_slots(sb, live_slots);
-            }
-        }
-    }
-
     /// Recursively applies `slot_remap` to all operand and control-flow slots inside `bundle`.
     ///
     /// # Arguments
@@ -3004,34 +2985,13 @@ impl CompiledProgram {
     }
 
     /// Pass 4e (`dead_code_elimination`): Computes backward reachability from `output_slots`
-    /// and removes side-effect-free instruction bundles whose `output_slot` is never transitively read.
+    /// in a single reverse-order bit-vector liveness sweep and removes dead pure bundles.
     pub fn pass_dead_code_elimination(&mut self) {
-        if self.output_slots.is_empty() {
-            return;
-        }
-        let mut live_slots: std::collections::BTreeSet<usize> =
-            self.output_slots.iter().copied().collect();
-        for bundle in self.instruction_bundles.iter().rev() {
-            let any_out_live = (0..=bundle.attrs.extra_output_shapes.len())
-                .any(|off| live_slots.contains(&(bundle.output_slot + off)));
-            if bundle.opcode.has_side_effects() || any_out_live {
-                live_slots.insert(bundle.output_slot);
-                for &s in bundle
-                    .attrs
-                    .while_state_slots
-                    .iter()
-                    .chain(bundle.attrs.conditional_result_slots.iter())
-                {
-                    live_slots.insert(s);
-                }
-                Self::collect_nested_read_slots(bundle, &mut live_slots);
-            }
-        }
-        self.instruction_bundles.retain(|b| {
-            b.opcode.has_side_effects()
-                || (0..=b.attrs.extra_output_shapes.len())
-                    .any(|off| live_slots.contains(&(b.output_slot + off)))
-        });
+        let _ = super::middle_end::eliminate_dead_bundles_bitvec(
+            &mut self.instruction_bundles,
+            &self.output_slots,
+            false,
+        );
     }
 
     /// Pass 4d (`common_subexpression_elimination`): Deduplicates identical pure instruction
@@ -3667,6 +3627,25 @@ mod tests {
         prog.fingerprint.clear();
         prog.pass_binary_emission();
         assert_ne!(prog.fingerprint, "");
+
+        // Also cover `SPMDShardToFullShape` with empty `input_shapes` (`in_elems == 0`)
+        let f32_4 = Shape::new(ElementType::F32, vec![4], None, None)?;
+        prog.output_slots = vec![1];
+        prog.output_shapes = vec![f32_4.clone()];
+        prog.instruction_bundles = vec![TpuInstructionBundle {
+            pc_offset: 0,
+            opcode: TpuOpCode::CustomCall,
+            operand_slots: vec![0],
+            output_slot: 1,
+            sync_flag_id: 0,
+            attrs: InstructionAttrs {
+                custom_call_target: String::from("SPMDShardToFullShape"),
+                input_shapes: Vec::new(),
+                output_shape: Some(f32_4),
+                ..InstructionAttrs::default()
+            },
+        }];
+        prog.pass_spmd_sharding_propagation();
         Ok(())
     }
 }

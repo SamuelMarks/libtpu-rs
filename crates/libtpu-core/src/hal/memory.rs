@@ -339,16 +339,16 @@ pub struct DeviceMemoryStats {
 /// Minimum rounded byte size (`4_096` B) for [`EphemeralSmallHbmPool`] size-class bucket `0`.
 const EPHEMERAL_SMALL_HBM_MIN_BYTES: usize = 4_096;
 
-/// Maximum tensor byte size (`65_536` B / `64 KiB`) eligible for [`EphemeralSmallHbmPool`] reuse.
-pub const EPHEMERAL_SMALL_HBM_MAX_BYTES: usize = 65_536;
+/// Maximum tensor byte size (`131_072` B / `128 KiB`) eligible for [`EphemeralSmallHbmPool`] reuse.
+pub const EPHEMERAL_SMALL_HBM_MAX_BYTES: usize = 131_072;
 
-/// Number of power-of-two size-class buckets (`4 KiB`, `8 KiB`, `16 KiB`, `32 KiB`, `64 KiB`).
-const EPHEMERAL_SMALL_HBM_BUCKETS: usize = 5;
+/// Number of power-of-two size-class buckets (`4 KiB`, `8 KiB`, `16 KiB`, `32 KiB`, `64 KiB`, `128 KiB`).
+const EPHEMERAL_SMALL_HBM_BUCKETS: usize = 6;
 
 /// Maximum retained recycled `(DeviceId, DeviceAddress)` slots per size-class bucket.
 const MAX_RETAINED_EPHEMERAL_SMALL_HBM_PER_BUCKET: usize = 16;
 
-/// Computes the `(bucket_index, aligned_byte_size)` size class for `size` when `size <= 64 KiB`.
+/// Computes the `(bucket_index, aligned_byte_size)` size class for `size` when `size <= 128 KiB`.
 ///
 /// # Arguments
 ///
@@ -423,12 +423,37 @@ impl EphemeralSmallHbmPool {
         }
     }
 
-    /// Drains all retained `(DeviceId, DeviceAddress)` slots across every bucket for teardown.
+    /// Returns the total byte capacity of idle recycled slots currently retained for `device_id`.
+    ///
+    /// # Arguments
+    ///
+    /// * `device_id` - Logical TPU [`DeviceId`] to tally.
     #[must_use]
-    pub fn drain_all(&self) -> Vec<(DeviceId, DeviceAddress)> {
+    pub fn idle_bytes_for_device(&self, device_id: DeviceId) -> usize {
+        let mut total = 0_usize;
+        for (idx, mtx) in self.buckets.iter().enumerate() {
+            let slot_bytes = EPHEMERAL_SMALL_HBM_MIN_BYTES << idx;
+            let count = mtx
+                .lock()
+                .iter()
+                .filter(|&&(dev, _)| dev == device_id)
+                .count();
+            total = total.saturating_add(count.saturating_mul(slot_bytes));
+        }
+        total
+    }
+
+    /// Drains all retained `(DeviceId, DeviceAddress, slot_bytes)` slots across every bucket for teardown.
+    #[must_use]
+    pub fn drain_all(&self) -> Vec<(DeviceId, DeviceAddress, u64)> {
         let mut out = Vec::new();
-        for mtx in &self.buckets {
-            out.extend(mtx.lock().drain(..));
+        for (idx, mtx) in self.buckets.iter().enumerate() {
+            let slot_bytes = (EPHEMERAL_SMALL_HBM_MIN_BYTES << idx) as u64;
+            out.extend(
+                mtx.lock()
+                    .drain(..)
+                    .map(|(dev, addr)| (dev, addr, slot_bytes)),
+            );
         }
         out
     }

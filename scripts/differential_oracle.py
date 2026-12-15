@@ -953,6 +953,56 @@ def build_differential_corpus(target_count: int = 504) -> list[OracleProgramCase
     cases: list[OracleProgramCase] = []
 
     for idx in range(target_count):
+        slot_72 = idx % 72
+        if slot_72 >= 64:
+            mx_idx = slot_72 - 64
+            if mx_idx < 4:
+                gen, topo = ("v7x", "TPU7x:2x2x1")
+                dialect = "ironwood_mx"
+                mx_ty = ("f4E2M1FN", "f8E4M3FN", "f8E5M2", "f4E2M1FN")[mx_idx]
+                k_dim = 64 if mx_idx == 3 else 32
+                case_id = f"case_{idx:04d}_v7x_ironwood_mx_{mx_idx}"
+                op_name = "stablehlo.dot_general"
+                mlir = (
+                    f"module @mx{mx_idx}{{\n"
+                    f"func.func @main(%a:tensor<4x{k_dim}x{mx_ty}>,"
+                    f"%s:tensor<4x1xf8E8M0FNU>,"
+                    f"%b:tensor<{k_dim}x4x{mx_ty}>,"
+                    f"%t:tensor<1x4xf8E8M0FNU>)->tensor<4x4xf32>{{\n"
+                    f"%0=stablehlo.dot_general %a,%s,%b,%t:(tensor<4x4xf32>)->tensor<4x4xf32>\n"
+                    f"return %0:tensor<4x4xf32>\n}}\n}}\n"
+                )
+            else:
+                don_gens = (
+                    ("v4", "TPU v4:2x2x1"),
+                    ("v5p", "TPU v5p:2x2x1"),
+                    ("v6e", "TPU v6 lite:2x2"),
+                    ("v7x", "TPU7x:2x2x1"),
+                )
+                gen, topo = don_gens[mx_idx - 4]
+                dialect = "whole_step_donation"
+                op_name = "stablehlo.add"
+                case_id = f"case_{idx:04d}_{gen}_whole_step_don"
+                mlir = (
+                    f"module @{case_id}{{\n"
+                    f"func.func @main("
+                    f"%p:tensor<8x128xf32>{{tf.aliasing_output=0:i32}},"
+                    f"%g:tensor<8x128xf32>)->tensor<8x128xf32>{{\n"
+                    f"%0=stablehlo.subtract %p,%g:tensor<8x128xf32>\n"
+                    f"return %0:tensor<8x128xf32>\n}}\n}}\n"
+                )
+            cases.append(
+                OracleProgramCase(
+                    case_id=case_id,
+                    generation=gen,
+                    topology_spec=topo,
+                    dialect_kind=dialect,
+                    op_name=op_name,
+                    mlir_text=mlir,
+                )
+            )
+            continue
+
         gen, topo = TPU_ORACLE_TOPOLOGIES[idx % len(TPU_ORACLE_TOPOLOGIES)]
         op_name = STABLEHLO_OPS[idx % len(STABLEHLO_OPS)]
         dialect = dialects[(idx // len(TPU_ORACLE_TOPOLOGIES)) % len(dialects)]

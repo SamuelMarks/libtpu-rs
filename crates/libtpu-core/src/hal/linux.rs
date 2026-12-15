@@ -2311,6 +2311,20 @@ impl LinuxDeviceHal {
         unmapped_iova_buffers
     }
 
+    /// Drains all retained idle slots in `ephemeral_small_hbm_pool` back to the buddy allocator.
+    fn drain_ephemeral_small_hbm_pool(&self) {
+        let cap_u64 = u64::try_from(self.topology.generation.hbm_capacity_bytes().0).unwrap_or(0);
+        for (dev_id, addr, slot_bytes) in self.ephemeral_small_hbm_pool.drain_all() {
+            self.runtime_state.record_hbm_alloc(
+                dev_id,
+                self.telemetry_address(addr),
+                slot_bytes,
+                cap_u64,
+            );
+            let _ = self.deallocate_device_memory(dev_id, addr);
+        }
+    }
+
     /// Executes deterministic graceful hardware teardown: halts active queues, drains in-flight
     /// HIB DMA rings, unmaps all Gasket/VFIO IOVAs, unmaps BAR0/BAR2 (`<= 2` VMAs per chip),
     /// closes kernel device descriptors, and optionally verifies `/sys/class/accel/accel*/device/is_device_owned == 0`.
@@ -2367,9 +2381,7 @@ impl LinuxDeviceHal {
             self.runtime_state
                 .record_sequencer_readiness(dev.device_id, false);
         }
-        for (dev_id, addr) in self.ephemeral_small_hbm_pool.drain_all() {
-            let _ = self.deallocate_device_memory(dev_id, addr);
-        }
+        self.drain_ephemeral_small_hbm_pool();
         let unmapped_iova_buffers = self.unmap_all_active_staging_iovas(already_closed);
 
         // 4. Unmap BAR0/BAR2 (`<= 2` VMAs per chip) and close kernel device descriptors
@@ -4901,6 +4913,157 @@ impl super::AuthenticatedHibAttachPort for LinuxHalAuthenticatedHibPort<'_> {
     }
 }
 
+/// Adapter binding [`LinuxDeviceHal`] to [`super::HibInterruptCompletionPort`] for bare-metal
+/// `VFIO_DEVICE_SET_IRQS` / `GASKET_IOCTL_SET_EVENTFD` MSI-X `eventfd` completion waiting.
+struct LinuxHalHibInterruptPort<'a> {
+    /// Target HAL reference.
+    hal: &'a LinuxDeviceHal,
+    /// Bound `eventfd` descriptors for `TC0` (`0`) and `TC1` (`1`).
+    bound_eventfds: [Option<EventFdHandle>; 2],
+    /// Optional simulated `PCIe` `Device Status` register word (`0` when clean).
+    simulated_pcie_devsta: u16,
+    /// When `true`, advances the BAR0 HIB consumer head to `next_tail` on doorbell ring.
+    auto_advance_head: bool,
+}
+
+impl super::HibInterruptCompletionPort for LinuxHalHibInterruptPort<'_> {
+    fn bind_msix_completion_eventfd(
+        &mut self,
+        device_id: DeviceId,
+        core_id: u8,
+        eventfd: EventFdHandle,
+    ) -> LibTpuResult<u32> {
+        if eventfd.0 < 0 || core_id > 1 {
+            return Err(LibTpuError::hib_command_ring_interrupt_error(
+                device_id.0,
+                core_id,
+                0,
+                0,
+                eventfd.0,
+                self.simulated_pcie_devsta,
+                format!(
+                    "Invalid TensorCore MSI-X binding (core_id={core_id}, eventfd={})",
+                    eventfd.0
+                ),
+            ));
+        }
+        let vector_idx = u32::from(core_id);
+        self.hal
+            .register_queue_interrupt_eventfd(vector_idx, eventfd.0)
+            .map_err(|err| {
+                LibTpuError::hib_command_ring_interrupt_error(
+                    device_id.0,
+                    core_id,
+                    0,
+                    0,
+                    eventfd.0,
+                    self.simulated_pcie_devsta,
+                    format!("MSI-X eventfd ioctl registration failed: {err}"),
+                )
+            })?;
+        let [tc0, tc1] = &mut self.bound_eventfds;
+        if core_id == 0 {
+            *tc0 = Some(eventfd);
+        } else {
+            *tc1 = Some(eventfd);
+        }
+        Ok(vector_idx)
+    }
+
+    fn submit_hib_command_and_await_msix(
+        &mut self,
+        device_id: DeviceId,
+        core_id: u8,
+        next_tail: crate::types::HibCommandQueueTail,
+        epoch: crate::types::HibDoorbellEpoch,
+        timeout: crate::types::PcieCompletionTimeoutUs,
+    ) -> LibTpuResult<super::HibCommandRingCompletion> {
+        let Some(Some(efd)) = self.bound_eventfds.get(usize::from(core_id)).copied() else {
+            return Err(LibTpuError::hib_command_ring_interrupt_error(
+                device_id.0,
+                core_id,
+                0,
+                next_tail.0,
+                -1,
+                self.simulated_pcie_devsta,
+                format!("TensorCore {core_id} MSI-X eventfd was not bound prior to doorbell"),
+            ));
+        };
+        if (self.simulated_pcie_devsta
+            & (super::PCIE_DEVSTA_FATAL_ERR | super::PCIE_DEVSTA_UNSUPP_REQ))
+            != 0
+        {
+            return Err(LibTpuError::hib_command_ring_interrupt_error(
+                device_id.0,
+                core_id,
+                0,
+                next_tail.0,
+                efd.0,
+                self.simulated_pcie_devsta,
+                format!(
+                    "PCIe Device Status fault detected on BAR0 HIB ring ({:#06x})",
+                    self.simulated_pcie_devsta
+                ),
+            ));
+        }
+        let rmap = ChipRegisterMap::for_generation(self.hal.topology.generation);
+        self.hal
+            .write_bar0_csr(rmap.hib_cmd_queue_tail_csr().0, u64::from(next_tail.0));
+        self.hal
+            .write_bar0_csr(rmap.tc_imem_doorbell_csr(core_id).0, epoch.0.max(1));
+        if self.auto_advance_head {
+            let _ = self
+                .hal
+                .trigger_and_dispatch_interrupt_eventfd(u32::from(core_id), epoch.0.max(1));
+            self.hal
+                .write_bar0_csr(rmap.hib_cmd_queue_head_csr().0, u64::from(next_tail.0));
+            self.hal
+                .write_bar0_csr(rmap.hib_msix_completion_epoch_csr().0, epoch.0);
+        }
+        let timeout_ms = (timeout.0 / 1_000).max(u32::from(timeout.0 > 0));
+        if timeout_ms == 0 {
+            let obs_head =
+                u32::try_from(self.hal.read_bar0_csr(rmap.hib_cmd_queue_head_csr().0)).unwrap_or(0);
+            return Err(LibTpuError::hib_command_ring_interrupt_error(
+                device_id.0,
+                core_id,
+                obs_head,
+                next_tail.0,
+                efd.0,
+                self.simulated_pcie_devsta,
+                String::from("Zero completion timeout budget supplied to HIB MSI-X wait"),
+            ));
+        }
+        let _ = self
+            .hal
+            .await_queue_interrupt(u32::from(core_id), timeout_ms);
+        let settled_raw =
+            u32::try_from(self.hal.read_bar0_csr(rmap.hib_cmd_queue_head_csr().0)).unwrap_or(0);
+        if settled_raw != next_tail.0 {
+            return Err(LibTpuError::hib_command_ring_interrupt_error(
+                device_id.0,
+                core_id,
+                settled_raw,
+                next_tail.0,
+                efd.0,
+                self.simulated_pcie_devsta,
+                format!(
+                    "BAR0 HIB command ring head ({settled_raw}) did not catch up to tail ({}) within {} us",
+                    next_tail.0, timeout.0
+                ),
+            ));
+        }
+        Ok(super::HibCommandRingCompletion {
+            device_id,
+            core_id,
+            settled_head: crate::types::HibCommandQueueHead(settled_raw),
+            submitted_tail: next_tail,
+            doorbell_epoch: epoch,
+            eventfd: efd,
+        })
+    }
+}
+
 impl LinuxDeviceHal {
     /// Executes the 4-stage [`AsicSequencerBringUpMachine`] HIB/PLL/`PXC_CSRS` silicon handshake
     /// on `device_id` and records `sequencer_ready = true` upon completion.
@@ -5328,7 +5491,7 @@ impl LinuxDeviceHal {
         )
         .unwrap_or(1);
         let mut plan = crate::compiler::llo::SwingModuloPipeliner::new(self.topology.generation)
-            .schedule_unelided_full_matrix_gemm_with_epilogue(
+            .schedule_triple_buffered_bare_metal_gemm(
                 m,
                 n,
                 k,
@@ -5359,6 +5522,43 @@ impl LinuxDeviceHal {
             let _ = self.write_bar2_u64(tc1_prog_loc, HBM_IMEM_TENSORCORE_BASE);
         }
         Ok(plan)
+    }
+
+    /// Binds `eventfd` via `VFIO_DEVICE_SET_IRQS` (or `GASKET_IOCTL_SET_EVENTFD`), rings the BAR0 HIB
+    /// command-queue tail (`next_tail`) and `TensorCore` `core_id` (`0` = `TC0`, `1` = `TC1`) `IMEM`
+    /// doorbell (`epoch`), and awaits MSI-X `eventfd` completion within `timeout`.
+    ///
+    /// # Arguments
+    ///
+    /// * `device_id` - Target logical [`DeviceId`].
+    /// * `core_id` - Target `TensorCore` ordinal (`0` = `TC0`, `1` = `TC1`).
+    /// * `next_tail` - Producer tail pointer (`HibCommandQueueTail`).
+    /// * `epoch` - Monotonic [`crate::types::HibDoorbellEpoch`].
+    /// * `eventfd` - Non-negative Linux [`crate::types::EventFdHandle`].
+    /// * `timeout` - Completion deadline in microseconds (`PcieCompletionTimeoutUs`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LibTpuError::HibCommandRingInterruptError`] if `eventfd` registration fails,
+    /// `PCIE_DEVSTA_FATAL_ERR` / `PCIE_DEVSTA_UNSUPP_REQ` is observed, or completion times out.
+    pub fn submit_bare_metal_hib_command_ring_msix(
+        &self,
+        device_id: DeviceId,
+        core_id: u8,
+        next_tail: crate::types::HibCommandQueueTail,
+        epoch: crate::types::HibDoorbellEpoch,
+        eventfd: EventFdHandle,
+        timeout: crate::types::PcieCompletionTimeoutUs,
+    ) -> LibTpuResult<super::HibCommandRingCompletion> {
+        use super::HibInterruptCompletionPort as _;
+        let mut port = LinuxHalHibInterruptPort {
+            hal: self,
+            bound_eventfds: [None, None],
+            simulated_pcie_devsta: 0,
+            auto_advance_head: !self.syscalls.is_real_posix_kernel_driver(),
+        };
+        let _ = port.bind_msix_completion_eventfd(device_id, core_id, eventfd)?;
+        port.submit_hib_command_and_await_msix(device_id, core_id, next_tail, epoch, timeout)
     }
 
     /// Returns `(numa_node, iommu_group)` for `device_id` from discovered `sysfs` `PCIe` chip handles.
@@ -6175,7 +6375,8 @@ impl TpuHal for LinuxDeviceHal {
             let alloc = guard.get(&device_id).ok_or(LibTpuError::DeviceNotFound {
                 device_id: device_id.0,
             })?;
-            let mut in_lens = Vec::with_capacity(inputs.len());
+            let mut in_lens: smallvec::SmallVec<[usize; 8]> =
+                smallvec::SmallVec::with_capacity(inputs.len());
             for (idx, &in_addr) in inputs.iter().enumerate() {
                 let alloc_sz = alloc
                     .allocated_block_bytes(in_addr)
@@ -6190,7 +6391,8 @@ impl TpuHal for LinuxDeviceHal {
                     .map_or(alloc_sz, |s| s.unpadded_byte_size().0.max(1).min(alloc_sz));
                 in_lens.push(shape_sz);
             }
-            let mut out_lens = Vec::with_capacity(outputs.len());
+            let mut out_lens: smallvec::SmallVec<[usize; 8]> =
+                smallvec::SmallVec::with_capacity(outputs.len());
             for (idx, &out_addr) in outputs.iter().enumerate() {
                 let alloc_sz = alloc
                     .allocated_block_bytes(out_addr)
@@ -6211,32 +6413,33 @@ impl TpuHal for LinuxDeviceHal {
 
         let generation = self.topology.generation;
         let prog_hash64 = compute_program_resident_hash64(program);
-        let prev_resident = self.resident_programs.lock().get(&device_id).cloned();
-        let same_program = prev_resident
-            .as_ref()
-            .is_some_and(|r| r.program_hash64 == prog_hash64);
-        let same_bindings = prev_resident.as_ref().is_some_and(|r| {
-            r.program_hash64 == prog_hash64
-                && r.inputs.as_slice() == inputs
-                && r.outputs.as_slice() == outputs
-                && r.in_lengths.as_slice() == in_lengths.as_slice()
-                && r.out_lengths.as_slice() == out_lengths.as_slice()
-        });
+        let (same_program, same_bindings, resident_scalars) = {
+            let res_guard = self.resident_programs.lock();
+            res_guard.get(&device_id).map_or((false, false, None), |r| {
+                let prog_eq = r.program_hash64 == prog_hash64;
+                let bind_eq = prog_eq
+                    && r.inputs.as_slice() == inputs
+                    && r.outputs.as_slice() == outputs
+                    && r.in_lengths.as_slice() == in_lengths.as_slice()
+                    && r.out_lengths.as_slice() == out_lengths.as_slice();
+                (
+                    prog_eq,
+                    bind_eq,
+                    Some((r.imem_iova, r.imem_len, r.cmem_len, r.sc_len)),
+                )
+            })
+        };
 
         let (active_imem_iova, imem_len_usize, cmem_len_usize, sc_len_usize, imem_len) =
-            if let (true, Some(res)) = (same_bindings, prev_resident.as_ref()) {
-                (
-                    res.imem_iova,
-                    res.imem_len,
-                    res.cmem_len,
-                    res.sc_len,
-                    res.imem_len as u64,
-                )
+            if let (true, Some((imem_iova, imem_l, cmem_l, sc_l))) =
+                (same_bindings, resident_scalars)
+            {
+                (imem_iova, imem_l, cmem_l, sc_l, imem_l as u64)
             } else {
-                let (slot_iova, imem_l, cmem_l, sc_l) = if let (true, Some(res)) =
-                    (same_program, prev_resident.as_ref())
+                let (slot_iova, imem_l, cmem_l, sc_l) = if let (true, Some(scalars)) =
+                    (same_program, resident_scalars)
                 {
-                    (res.imem_iova, res.imem_len, res.cmem_len, res.sc_len)
+                    scalars
                 } else {
                     let enc_key = (generation as u8, prog_hash64);
                     let cached_enc = self.encoded_program_cache.lock().get(&enc_key).cloned();
@@ -6488,7 +6691,7 @@ impl TpuHal for LinuxDeviceHal {
     }
 
     fn memory_stats(&self, device_id: DeviceId) -> LibTpuResult<DeviceMemoryStats> {
-        let stats = {
+        let mut stats = {
             let guard = self.buddy_allocators.lock();
             let alloc = guard.get(&device_id).ok_or(LibTpuError::DeviceNotFound {
                 device_id: device_id.0,
@@ -6497,6 +6700,12 @@ impl TpuHal for LinuxDeviceHal {
             drop(guard);
             st
         };
+        let idle_pooled = i64::try_from(
+            self.ephemeral_small_hbm_pool
+                .idle_bytes_for_device(device_id),
+        )
+        .unwrap_or(0);
+        stats.bytes_in_use = stats.bytes_in_use.saturating_sub(idle_pooled);
         Ok(stats)
     }
 
@@ -6524,9 +6733,7 @@ impl TpuHal for LinuxDeviceHal {
     }
 
     fn release_hardware_resources(&self) {
-        for (dev_id, addr) in self.ephemeral_small_hbm_pool.drain_all() {
-            let _ = self.deallocate_device_memory(dev_id, addr);
-        }
+        self.drain_ephemeral_small_hbm_pool();
         if self.syscalls.is_real_posix_kernel_driver()
             && !self.device_closed.load(Ordering::Acquire)
         {
@@ -6546,6 +6753,14 @@ impl TpuHal for LinuxDeviceHal {
                 .ephemeral_small_hbm_pool
                 .try_checkout(bucket, device_id)
             {
+                let cap_u64 =
+                    u64::try_from(self.topology.generation.hbm_capacity_bytes().0).unwrap_or(0);
+                self.runtime_state.record_hbm_alloc(
+                    device_id,
+                    self.telemetry_address(reused),
+                    u64::try_from(aligned_sz.0).unwrap_or(0),
+                    cap_u64,
+                );
                 return Ok((reused, Some(bucket)));
             }
             let fresh =
@@ -6566,6 +6781,8 @@ impl TpuHal for LinuxDeviceHal {
             .ephemeral_small_hbm_pool
             .try_recycle(bucket, device_id, address)
         {
+            self.runtime_state
+                .record_hbm_dealloc(device_id, self.telemetry_address(address), 0);
             return Ok(());
         }
         self.deallocate_device_memory(device_id, address)
@@ -6613,6 +6830,173 @@ impl TpuHal for LinuxDeviceHal {
             self.write_device_memory(device_id, dst_address, &bytes)?;
         }
         Ok(rep)
+    }
+}
+
+impl LinuxDeviceHal {
+    /// Validates Linux `>= 6.2` `ACS`-cleared `PCIe` switch P2PDMA, `NVMe` CMB BAR reachability,
+    /// and `RDMA` `ibv_reg_dmabuf_mr` peer capability for `device_id` under `sysfs_root`.
+    ///
+    /// # Arguments
+    ///
+    /// * `sysfs_root` - Root `sysfs` path (`"/sys"`).
+    /// * `peer_bdf` - Source `NVMe` or `RDMA` NIC `PCIe` BDF (`"0000:81:00.0"`).
+    /// * `device_id` - Target logical TPU [`DeviceId`].
+    /// * `strict_bare_metal_p2p` - When `true`, returns [`LibTpuError::PcieAcsP2pTopologyError`]
+    ///   if an upstream bridge enforces blocking `ACS` redirect/translation bits.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LibTpuError::DeviceNotFound`] if `device_id` is absent or
+    /// [`LibTpuError::PcieAcsP2pTopologyError`] when `strict_bare_metal_p2p` fails.
+    pub fn probe_bare_metal_pcie_acs_p2p_topology(
+        &self,
+        sysfs_root: &std::path::Path,
+        peer_bdf: &str,
+        device_id: DeviceId,
+        strict_bare_metal_p2p: bool,
+    ) -> LibTpuResult<super::PcieAcsP2pTopologyReport> {
+        use super::P2pDmaBufStreamPort as _;
+        if !self
+            .topology
+            .devices
+            .iter()
+            .any(|spec| spec.device_id == device_id)
+        {
+            return Err(LibTpuError::DeviceNotFound {
+                device_id: device_id.0,
+            });
+        }
+        let tpu_bdf = format!("0000:00:{:02x}.0", 4_u32.saturating_add(device_id.0));
+        self.bar2_p2p_registry
+            .lock()
+            .validate_bare_metal_acs_p2p_topology(
+                sysfs_root,
+                peer_bdf,
+                &tpu_bdf,
+                strict_bare_metal_p2p,
+            )
+    }
+
+    /// Drives a physical `SC0..SC3` BAR0 hardware descriptor-ring doorbell (`16`-byte V2 on
+    /// `v4`/`v5e`/`v5p`; `24`-byte V3 on `v6e`/`v7x`) under ungated bare-metal silicon state,
+    /// programming the subcore's 8-bank `SPMEM` ping-pong window (`0x0F` / `0xF0`), writing
+    /// [`crate::types::TcScOverlapSemaphorePair`] into `BAR0_CSR_SPARSECORE_SYNC_HANDSHAKE`, and
+    /// ringing `BAR0_CSR_SPARSECORE_RUN_CONTROL`.
+    ///
+    /// # Arguments
+    ///
+    /// * `device_id` - Target logical TPU [`DeviceId`].
+    /// * `subcore_id` - Physical `SparseCore` subcore ordinal (`0..4` = `SC0..SC3`).
+    /// * `spmem_bank_mask` - Active 8-bank `SPMEM` ping-pong mask (`0x0F` ping or `0xF0` pong).
+    /// * `optimizer_opcode` - Hardware `TEC` optimizer opcode (`0..=18`).
+    /// * `max_queue_depth` - Maximum hardware descriptor ring capacity (`>= 1`).
+    /// * `descriptor_bytes` - Encoded V2 (`16` B) or V3 (`24` B) descriptor ring payload.
+    /// * `sem_pair` - Coupled `TC0`/`TC1` <-> `SC0..SC3` [`crate::types::TcScOverlapSemaphorePair`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LibTpuError::DeviceNotFound`] if `device_id` is absent, or
+    /// [`LibTpuError::SparseCoreHardwareDoorbellError`] if `device_id` is hypervisor-gated,
+    /// `subcore_id >= 4`, `descriptor_bytes` is empty/misaligned, or `queue_depth > max_queue_depth`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn submit_authenticated_sparsecore_doorbell_ring(
+        &self,
+        device_id: DeviceId,
+        subcore_id: u8,
+        spmem_bank_mask: u8,
+        optimizer_opcode: u8,
+        max_queue_depth: u32,
+        descriptor_bytes: &[u8],
+        sem_pair: crate::types::TcScOverlapSemaphorePair,
+    ) -> LibTpuResult<u32> {
+        if !self
+            .topology
+            .devices
+            .iter()
+            .any(|spec| spec.device_id == device_id)
+        {
+            return Err(LibTpuError::DeviceNotFound {
+                device_id: device_id.0,
+            });
+        }
+        let is_v3 = matches!(
+            self.topology.generation,
+            TpuGeneration::V6e | TpuGeneration::V7x
+        );
+        let descriptor_version = if is_v3 { 3_u8 } else { 2_u8 };
+        let stride = if is_v3 { 24_usize } else { 16_usize };
+        let hib_state = self
+            .hib_security_states
+            .lock()
+            .get(&device_id)
+            .copied()
+            .unwrap_or_default();
+        if !hib_state.is_silicon_ungated()
+            || subcore_id >= 4
+            || max_queue_depth == 0
+            || descriptor_bytes.is_empty()
+            || (descriptor_bytes.len() % stride) != 0
+        {
+            return Err(LibTpuError::sparse_core_hardware_doorbell_error(
+                device_id.0,
+                subcore_id,
+                descriptor_version,
+                u32::try_from(descriptor_bytes.len() / stride).unwrap_or(u32::MAX),
+                spmem_bank_mask,
+                format!(
+                    "Invalid SC{subcore_id} BAR0 doorbell on {} (hib_state={hib_state}, \
+                     bytes={}, stride={stride}, max_depth={max_queue_depth})",
+                    self.topology.generation,
+                    descriptor_bytes.len()
+                ),
+            ));
+        }
+        let queue_depth = u32::try_from(descriptor_bytes.len() / stride).unwrap_or(u32::MAX);
+        if queue_depth > max_queue_depth
+            || self
+                .device_poisons
+                .lock()
+                .get(&device_id)
+                .is_some_and(Option::is_some)
+        {
+            return Err(LibTpuError::sparse_core_hardware_doorbell_error(
+                device_id.0,
+                subcore_id,
+                descriptor_version,
+                queue_depth,
+                spmem_bank_mask,
+                format!(
+                    "SC{subcore_id} BAR0 descriptor ring overflow or poisoned device \
+                     (depth={queue_depth}, max_depth={max_queue_depth})"
+                ),
+            ));
+        }
+
+        let spmem_half_base = if (spmem_bank_mask & 0xF0) != 0 {
+            if is_v3 { 262_144_u64 } else { 131_072_u64 }
+        } else {
+            0_u64
+        };
+        let window_csr = BAR0_CSR_SPARSECORE_SPMEM_WINDOW_BASE
+            + u64::from(subcore_id) * BAR0_CSR_SPARSECORE_SPMEM_WINDOW_STRIDE;
+        let window_word = ((u64::from(spmem_bank_mask) << 48)
+            | (u64::from(queue_depth).saturating_mul(stride as u64) << 32))
+            | spmem_half_base;
+        self.write_bar0_csr(window_csr, window_word);
+
+        let prefetch_flag = sem_pair.sc_done_flag.0.saturating_add(1);
+        let handshake_word = u64::from(sem_pair.tc_ready_flag.0 & 0xFFFF)
+            | (u64::from(sem_pair.sc_done_flag.0 & 0xFFFF) << 16)
+            | (u64::from(prefetch_flag & 0xFFFF) << 32);
+        self.write_bar0_csr(BAR0_CSR_SPARSECORE_SYNC_HANDSHAKE, handshake_word);
+
+        let run_ctrl = 1_u64
+            | (u64::from(1_u8 << subcore_id) << 8)
+            | (u64::from(subcore_id) << 16)
+            | (u64::from(optimizer_opcode) << 24);
+        self.write_bar0_csr(BAR0_CSR_SPARSECORE_RUN_CONTROL, run_ctrl);
+        Ok(queue_depth)
     }
 }
 
@@ -9751,6 +10135,7 @@ mod tests {
     }
 
     #[test]
+    #[allow(clippy::too_many_lines)]
     fn test_linux_hal_hib_port_fallbacks_and_mock_same_bindings_p2p_zero() -> LibTpuResult<()> {
         use crate::hal::AuthenticatedHibAttachPort as _;
 
@@ -9838,8 +10223,360 @@ mod tests {
             false,
         )?;
         assert_eq!(zero_p2p.bytes_transferred, 0);
+
+        let hib_done0 = mock_hal.submit_bare_metal_hib_command_ring_msix(
+            DeviceId(0),
+            0,
+            crate::types::HibCommandQueueTail(3),
+            crate::types::HibDoorbellEpoch(7),
+            EventFdHandle(14),
+            crate::types::PcieCompletionTimeoutUs(25_000),
+        )?;
+        assert_eq!(hib_done0.settled_head, crate::types::HibCommandQueueHead(3));
+        let hib_done1 = mock_hal.submit_bare_metal_hib_command_ring_msix(
+            DeviceId(0),
+            1,
+            crate::types::HibCommandQueueTail(4),
+            crate::types::HibDoorbellEpoch(8),
+            EventFdHandle(15),
+            crate::types::PcieCompletionTimeoutUs(25_000),
+        )?;
+        assert_eq!(hib_done1.core_id, 1);
+        assert!(matches!(
+            mock_hal.submit_bare_metal_hib_command_ring_msix(
+                DeviceId(0),
+                0,
+                crate::types::HibCommandQueueTail(5),
+                crate::types::HibDoorbellEpoch(9),
+                EventFdHandle(-1),
+                crate::types::PcieCompletionTimeoutUs(25_000),
+            ),
+            Err(LibTpuError::HibCommandRingInterruptError(_))
+        ));
+        {
+            use crate::hal::HibInterruptCompletionPort as _;
+            let mut manual_port = LinuxHalHibInterruptPort {
+                hal: &mock_hal,
+                bound_eventfds: [None, None],
+                simulated_pcie_devsta: 0,
+                auto_advance_head: false,
+            };
+            assert!(matches!(
+                manual_port.submit_hib_command_and_await_msix(
+                    DeviceId(0),
+                    0,
+                    crate::types::HibCommandQueueTail(9),
+                    crate::types::HibDoorbellEpoch(10),
+                    crate::types::PcieCompletionTimeoutUs(5_000),
+                ),
+                Err(LibTpuError::HibCommandRingInterruptError(_))
+            ));
+            let _ = manual_port.bind_msix_completion_eventfd(DeviceId(0), 0, EventFdHandle(16))?;
+            assert!(matches!(
+                manual_port.submit_hib_command_and_await_msix(
+                    DeviceId(0),
+                    0,
+                    crate::types::HibCommandQueueTail(9),
+                    crate::types::HibDoorbellEpoch(10),
+                    crate::types::PcieCompletionTimeoutUs(0),
+                ),
+                Err(LibTpuError::HibCommandRingInterruptError(_))
+            ));
+            assert!(matches!(
+                manual_port.submit_hib_command_and_await_msix(
+                    DeviceId(0),
+                    0,
+                    crate::types::HibCommandQueueTail(9),
+                    crate::types::HibDoorbellEpoch(10),
+                    crate::types::PcieCompletionTimeoutUs(5_000),
+                ),
+                Err(LibTpuError::HibCommandRingInterruptError(_))
+            ));
+            manual_port.simulated_pcie_devsta = crate::hal::PCIE_DEVSTA_FATAL_ERR;
+            assert!(matches!(
+                manual_port.submit_hib_command_and_await_msix(
+                    DeviceId(0),
+                    0,
+                    crate::types::HibCommandQueueTail(9),
+                    crate::types::HibDoorbellEpoch(11),
+                    crate::types::PcieCompletionTimeoutUs(5_000),
+                ),
+                Err(LibTpuError::HibCommandRingInterruptError(_))
+            ));
+        }
+
         mock_hal.deallocate_device_memory(DeviceId(0), in_buf)?;
         mock_hal.deallocate_device_memory(DeviceId(0), out_buf)?;
+
+        let p2_sysfs =
+            std::env::temp_dir().join(format!("libtpu_linux_hal_acs_{}", std::process::id()));
+        assert!(matches!(
+            mock_hal.probe_bare_metal_pcie_acs_p2p_topology(
+                &p2_sysfs,
+                "0000:81:00.0",
+                DeviceId(99),
+                false,
+            ),
+            Err(LibTpuError::DeviceNotFound { .. })
+        ));
+        let non_strict_acs = mock_hal.probe_bare_metal_pcie_acs_p2p_topology(
+            &p2_sysfs,
+            "0000:81:00.0",
+            DeviceId(0),
+            false,
+        )?;
+        assert_eq!(
+            non_strict_acs.distance_class,
+            crate::types::PcieP2pDistanceClass::CrossSocketHostBounceRequired
+        );
+        assert!(matches!(
+            mock_hal.probe_bare_metal_pcie_acs_p2p_topology(
+                &p2_sysfs,
+                "0000:81:00.0",
+                DeviceId(0),
+                true,
+            ),
+            Err(LibTpuError::PcieAcsP2pTopologyError(_))
+        ));
+
+        // Phase 4 §7.1: `submit_authenticated_sparsecore_doorbell_ring` across V2/V3, ping/pong, and errors
+        let sc_sem = crate::types::TcScOverlapSemaphorePair::new(
+            crate::types::SyncFlagId(4),
+            crate::types::SyncFlagId(5),
+        )?;
+        assert!(matches!(
+            mock_hal.submit_authenticated_sparsecore_doorbell_ring(
+                DeviceId(99),
+                0,
+                0x0F,
+                1,
+                64,
+                &[0_u8; 24],
+                sc_sem,
+            ),
+            Err(LibTpuError::DeviceNotFound { .. })
+        ));
+        // Default `HypervisorGatedGuest` -> `SparseCoreHardwareDoorbellError`
+        mock_hal.hib_security_states.lock().insert(
+            DeviceId(0),
+            crate::types::HibSiliconSecurityState::HypervisorGatedGuest,
+        );
+        assert!(matches!(
+            mock_hal.submit_authenticated_sparsecore_doorbell_ring(
+                DeviceId(0),
+                0,
+                0x0F,
+                1,
+                64,
+                &[0_u8; 24],
+                sc_sem,
+            ),
+            Err(LibTpuError::SparseCoreHardwareDoorbellError(_))
+        ));
+        // Ungate `DeviceId(0)` as `AuthenticatedBareMetal`
+        mock_hal.hib_security_states.lock().insert(
+            DeviceId(0),
+            crate::types::HibSiliconSecurityState::AuthenticatedBareMetal,
+        );
+        let sc_stride = if matches!(
+            mock_hal.topology.generation,
+            TpuGeneration::V6e | TpuGeneration::V7x
+        ) {
+            24_usize
+        } else {
+            16_usize
+        };
+        let valid_ring = vec![0xAA_u8; sc_stride * 2];
+        assert_eq!(
+            mock_hal.submit_authenticated_sparsecore_doorbell_ring(
+                DeviceId(0),
+                0,
+                0x0F,
+                1,
+                64,
+                &valid_ring,
+                sc_sem,
+            )?,
+            2
+        );
+        assert_eq!(
+            mock_hal.submit_authenticated_sparsecore_doorbell_ring(
+                DeviceId(0),
+                1,
+                0xF0,
+                2,
+                64,
+                &valid_ring,
+                sc_sem,
+            )?,
+            2
+        );
+        for (bad_sc, bad_max, bad_payload) in [
+            (4_u8, 64_u32, valid_ring.as_slice()),
+            (0, 0, valid_ring.as_slice()),
+            (0, 64, &[][..]),
+            (0, 64, &[1_u8; 7][..]),
+            (0, 1, valid_ring.as_slice()),
+        ] {
+            assert!(matches!(
+                mock_hal.submit_authenticated_sparsecore_doorbell_ring(
+                    DeviceId(0),
+                    bad_sc,
+                    0x0F,
+                    1,
+                    bad_max,
+                    bad_payload,
+                    sc_sem,
+                ),
+                Err(LibTpuError::SparseCoreHardwareDoorbellError(_))
+            ));
+        }
+        Ok(())
+    }
+
+    /// Exercises `LinuxHalHibInterruptPort` out-of-range `core_id` and `ioctl` registration failure,
+    /// `V5p` (`SparseCore` V2) and poisoned-device `submit_authenticated_sparsecore_doorbell_ring`
+    /// branches, and `LinuxHalSparseCoreSpmemOverlapPort` `IMEM` upload error propagation.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LibTpuError`] if valid `MSI-X` binding or `V5p` `SparseCore` doorbell submission fails.
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn test_linux_hal_hib_msix_error_v5p_poisoned_doorbell_and_spmem_upload_err() -> LibTpuResult<()>
+    {
+        use crate::compiler::sparsecore::SparseCoreSpmemOverlapPort as _;
+        use crate::hal::HibInterruptCompletionPort as _;
+
+        /// Mock [`SyscallProvider`] enabling emulated `HBM` DMA uploads while propagating `fd < 0` `EBADF`.
+        #[derive(Debug)]
+        struct EmulatedIoctlMock(
+            /// Underlying [`MockKernelSyscalls`] provider.
+            MockKernelSyscalls,
+        );
+        impl SyscallProvider for EmulatedIoctlMock {
+            fn open_device(&self, path: &str) -> LibTpuResult<i32> {
+                self.0.open_device(path)
+            }
+            fn ioctl_device(
+                &self,
+                fd: i32,
+                request: u64,
+                payload_size: usize,
+            ) -> LibTpuResult<i32> {
+                self.0.ioctl_device(fd, request, payload_size)
+            }
+            fn close_device(&self, fd: i32) -> LibTpuResult<()> {
+                self.0.close_device(fd)
+            }
+            fn is_hardware_emulated_device(&self) -> bool {
+                true
+            }
+        }
+
+        let v5p_cfg = TpuInitConfig {
+            generation: TpuGeneration::V5p,
+            chips_per_host_bounds: ChipCoordinates::new(1, 1, 1),
+            ..TpuInitConfig::default()
+        };
+        let v5p_hal = LinuxDeviceHal::with_raw_fd(
+            KernelDriverMode::Vfio,
+            MockKernelSyscalls::default(),
+            5,
+            &v5p_cfg,
+        );
+        let bad_fd_hal = LinuxDeviceHal::with_raw_fd(
+            KernelDriverMode::Vfio,
+            EmulatedIoctlMock(MockKernelSyscalls::default()),
+            -1,
+            &v5p_cfg,
+        );
+
+        // 1. `core_id > 1` with non-negative `eventfd`, valid `TC0`/`TC1` bindings, and `ioctl` registration failure
+        let mut ok_port = LinuxHalHibInterruptPort {
+            hal: &v5p_hal,
+            bound_eventfds: [None, None],
+            simulated_pcie_devsta: 0,
+            auto_advance_head: false,
+        };
+        assert!(matches!(
+            ok_port.bind_msix_completion_eventfd(DeviceId(0), 2, EventFdHandle(16)),
+            Err(LibTpuError::HibCommandRingInterruptError(_))
+        ));
+        assert_eq!(
+            ok_port.bind_msix_completion_eventfd(DeviceId(0), 0, EventFdHandle(17))?,
+            0
+        );
+        assert_eq!(
+            ok_port.bind_msix_completion_eventfd(DeviceId(0), 1, EventFdHandle(18))?,
+            1
+        );
+
+        let mut fail_port = LinuxHalHibInterruptPort {
+            hal: &bad_fd_hal,
+            bound_eventfds: [None, None],
+            simulated_pcie_devsta: 0,
+            auto_advance_head: false,
+        };
+        assert!(matches!(
+            fail_port.bind_msix_completion_eventfd(DeviceId(0), 0, EventFdHandle(19)),
+            Err(LibTpuError::HibCommandRingInterruptError(_))
+        ));
+
+        // 2. `V5p` (`is_v3 == false`) upper-bank (`0xF0`) doorbell and poisoned-device rejection
+        let sc_sem = crate::types::TcScOverlapSemaphorePair::new(
+            crate::types::SyncFlagId(2),
+            crate::types::SyncFlagId(3),
+        )?;
+        v5p_hal.hib_security_states.lock().insert(
+            DeviceId(0),
+            crate::types::HibSiliconSecurityState::AuthenticatedBareMetal,
+        );
+        let v2_ring = [0xAA_u8; 32];
+        assert_eq!(
+            v5p_hal.submit_authenticated_sparsecore_doorbell_ring(
+                DeviceId(0),
+                1,
+                0xF0,
+                2,
+                64,
+                &v2_ring,
+                sc_sem,
+            )?,
+            2
+        );
+        v5p_hal.device_poisons.lock().insert(
+            DeviceId(0),
+            Some(String::from("simulated uncorrectable ECC")),
+        );
+        assert!(matches!(
+            v5p_hal.submit_authenticated_sparsecore_doorbell_ring(
+                DeviceId(0),
+                0,
+                0x0F,
+                1,
+                64,
+                &v2_ring,
+                sc_sem,
+            ),
+            Err(LibTpuError::SparseCoreHardwareDoorbellError(_))
+        ));
+
+        // 3. `LinuxHalSparseCoreSpmemOverlapPort::stage_banked_subcore_spmem` non-empty bitstream upload failure (`?` on L8235)
+        let mut sc_overlap = LinuxHalSparseCoreSpmemOverlapPort {
+            hal: &bad_fd_hal,
+            device_id: DeviceId(0),
+            simulate_sync_deadlock: false,
+        };
+        assert!(matches!(
+            sc_overlap.stage_banked_subcore_spmem(
+                0,
+                crate::types::SpmemByteOffset(0),
+                64,
+                &[0x55_u8; 16],
+            ),
+            Err(LibTpuError::IoctlFailed { .. })
+        ));
         Ok(())
     }
 }

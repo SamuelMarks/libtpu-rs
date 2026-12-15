@@ -13,10 +13,13 @@ pub mod golden;
 
 pub use self::codecs::{
     DragonfishIsaCodec, GenerationIsaCodec, GhostfishIsaCodec, IronwoodIsaCodec,
-    IronwoodMicroscalingDescriptor, JellyfishIsaCodec, PufferfishIsaCodec,
+    IronwoodMicroscalingDescriptor, IronwoodMxIsaSlotOp, JellyfishIsaCodec, PufferfishIsaCodec,
     PufferfishOpticalDmaDescriptor, ViperfishIsaCodec, ViperfishMxuMode,
     compute_bundle_highway_tag8, decode_bundle_for_generation, decode_canonical_64b_bundle,
     encode_bundle_for_generation, encode_canonical_64b_bundle, format_generation_bundle_line,
     generation_bundle_byte_width,
 };
-pub use self::golden::{GoldenIsaParityReport, verify_all_golden_isa_bitstreams};
+pub use self::golden::{
+    GoldenIsaParityReport, verify_all_golden_isa_bitstreams,
+    verify_ironwood_mx_vliw_golden_roundtrips,
+};

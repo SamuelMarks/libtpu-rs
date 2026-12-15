@@ -840,6 +840,172 @@ pub struct PmuSiliconRingCalibrationDetail {
     pub reason: String,
 }
 
+/// Boxed diagnostic payload for [`LibTpuError::HibCommandRingInterruptError`] keeping
+/// `size_of::<LibTpuError>() <= 96` under `variant_size_differences = "deny"`.
+#[derive(Debug, Clone, PartialEq, Eq, Display)]
+#[display(
+    "HIB command ring interrupt error on device {device_id} core {core_id} (head={ring_head}, tail={ring_tail}, eventfd={eventfd_raw}, devsta={pcie_devsta_bits:#06x}): {reason}"
+)]
+pub struct HibCommandRingInterruptDetail {
+    /// Logical TPU device ordinal.
+    pub device_id: u32,
+    /// Physical `TensorCore` ordinal (`0` or `1`).
+    pub core_id: u8,
+    /// Observed BAR0 HIB command-ring head pointer.
+    pub ring_head: u32,
+    /// Observed BAR0 HIB command-ring tail pointer.
+    pub ring_tail: u32,
+    /// Raw Linux `eventfd` completion descriptor (`-1` when unbound).
+    pub eventfd_raw: i32,
+    /// Sampled `PCIe` Device Status (`DEVSTA`) register bits.
+    pub pcie_devsta_bits: u16,
+    /// Detailed MSI-X / BAR0 command-ring completion diagnostic.
+    pub reason: String,
+}
+
+/// Boxed diagnostic payload for [`LibTpuError::PcieAcsP2pTopologyError`] keeping
+/// `size_of::<LibTpuError>() <= 96` under `variant_size_differences = "deny"`.
+#[derive(Debug, Clone, PartialEq, Eq, Display)]
+#[display(
+    "PCIe ACS P2P topology error between '{source_bdf}' and TPU '{target_tpu_bdf}' (switch={switch_bdf:?}, acs_ctrl={acs_ctrl_reg:#06x}, iommu_group={iommu_group}): {reason}"
+)]
+pub struct PcieAcsP2pTopologyDetail {
+    /// Source `NVMe` or RDMA NIC `PCIe` BDF address.
+    pub source_bdf: String,
+    /// Target Cloud TPU `PCIe` BDF address.
+    pub target_tpu_bdf: String,
+    /// Common upstream `PCIe` switch BDF address, if any.
+    pub switch_bdf: Option<String>,
+    /// Sampled `PCI_EXT_CAP_ID_ACS` (`0x000D`) control register bits.
+    pub acs_ctrl_reg: u16,
+    /// Target `VFIO` IOMMU group identifier.
+    pub iommu_group: u32,
+    /// Detailed ACS capability or `NVMe` CMB P2PDMA diagnostic.
+    pub reason: String,
+}
+
+/// Boxed diagnostic payload for [`LibTpuError::SafetensorsCheckpointFormatError`] keeping
+/// `size_of::<LibTpuError>() <= 96` under `variant_size_differences = "deny"`.
+#[derive(Debug, Clone, PartialEq, Eq, Display)]
+#[display(
+    "Safetensors checkpoint format error in '{file_path}' (header={header_len_bytes}B, tensor='{tensor_name}', expected={expected_bytes}B, actual={actual_bytes}B): {reason}"
+)]
+pub struct SafetensorsCheckpointFormatDetail {
+    /// Path or identifier of the `.safetensors` / `Orbax` checkpoint file.
+    pub file_path: String,
+    /// Parsed 8-byte little-endian header length in bytes.
+    pub header_len_bytes: u64,
+    /// Target tensor key (`"<header>"` when failing before tensor selection).
+    pub tensor_name: String,
+    /// Expected tensor byte span length from shape and dtype.
+    pub expected_bytes: u64,
+    /// Actual byte span or remaining file payload length.
+    pub actual_bytes: u64,
+    /// Detailed Safetensors/Orbax header or shard alignment diagnostic.
+    pub reason: String,
+}
+
+/// Boxed diagnostic payload for [`LibTpuError::StreamingMlirParameterIngestError`] keeping
+/// `size_of::<LibTpuError>() <= 96` under `variant_size_differences = "deny"`.
+#[derive(Debug, Clone, PartialEq, Eq, Display)]
+#[display(
+    "Streaming MLIR parameter ingest error for '{resource_name}' at chunk {chunk_index} (offset={byte_offset}/{total_bytes}B): {reason}"
+)]
+pub struct StreamingMlirParameterIngestDetail {
+    /// MLIR `dense_resource` symbol or SSA constant identifier.
+    pub resource_name: String,
+    /// Parallel ingestion or `Blake3` subtree chunk index.
+    pub chunk_index: u32,
+    /// Byte offset within the MLIR module or resource section where ingestion failed.
+    pub byte_offset: usize,
+    /// Total declared byte size of the MLIR resource or hex literal.
+    pub total_bytes: usize,
+    /// Detailed parallel MLIR parameter ingestion diagnostic.
+    pub reason: String,
+}
+
+/// Boxed diagnostic payload for [`LibTpuError::WholeStepTrainingDonationError`] keeping
+/// `size_of::<LibTpuError>() <= 96` under `variant_size_differences = "deny"`.
+#[derive(Debug, Clone, PartialEq, Eq, Display)]
+#[display(
+    "Whole-step training donation error in {framework} (hidden_dim={hidden_dim}, param_slot={param_slot}, opt_slot={optimizer_state_slot}): {reason}"
+)]
+pub struct WholeStepTrainingDonationDetail {
+    /// Target ML framework identifier (`"jax"`, `"torchtpu"`, `"tensorflow"`).
+    pub framework: &'static str,
+    /// Model hidden dimension (`d_model`).
+    pub hidden_dim: u32,
+    /// Parameter input argument slot index.
+    pub param_slot: u32,
+    /// Optimizer momentum/variance input slot index.
+    pub optimizer_state_slot: u32,
+    /// Detailed whole-step `(fwd + bwd + AllReduce + AdamW)` donation alias diagnostic.
+    pub reason: String,
+}
+
+/// Boxed diagnostic payload for [`LibTpuError::SparseCoreHardwareDoorbellError`] keeping
+/// `size_of::<LibTpuError>() <= 96` under `variant_size_differences = "deny"`.
+#[derive(Debug, Clone, PartialEq, Eq, Display)]
+#[display(
+    "SparseCore hardware doorbell error on device {device_id} SC{subcore_id} (desc_v{descriptor_version}, depth={queue_depth}, spmem_banks={spmem_bank_mask:#04x}): {reason}"
+)]
+pub struct SparseCoreHardwareDoorbellDetail {
+    /// Logical TPU device ordinal.
+    pub device_id: u32,
+    /// Physical `SparseCore` subcore index (`0..=3`).
+    pub subcore_id: u8,
+    /// Hardware descriptor ring format version (`2` for 16B `v4`/`v5p`, `3` for 24B `v6e`/`v7x`).
+    pub descriptor_version: u8,
+    /// Active hardware descriptor queue depth at submission.
+    pub queue_depth: u32,
+    /// Active 8-bank `SPMEM` ping-pong bank bitmask.
+    pub spmem_bank_mask: u8,
+    /// Detailed BAR0 `SC0..SC3` descriptor doorbell diagnostic.
+    pub reason: String,
+}
+
+/// Boxed diagnostic payload for [`LibTpuError::IronwoodMxBlockScaleError`] keeping
+/// `size_of::<LibTpuError>() <= 96` under `variant_size_differences = "deny"`.
+#[derive(Debug, Clone, PartialEq, Eq, Display)]
+#[display(
+    "Ironwood MX block-scale error ({element_dtype} scaled by {scale_dtype}, block={block_size}, K={contraction_k}, scale_shape={scale_shape:?}): {reason}"
+)]
+pub struct IronwoodMxBlockScaleDetail {
+    /// Low-precision payload element dtype (`"f4e2m1fn"`, `"f8e4m3fn"`, `"f8e5m2"`).
+    pub element_dtype: &'static str,
+    /// Shared block-exponent scale dtype (`"f8e8m0fnu"`).
+    pub scale_dtype: &'static str,
+    /// Microscaling block granularity (`32` or `64`).
+    pub block_size: u16,
+    /// Contraction dimension `K` being partitioned into scale blocks.
+    pub contraction_k: usize,
+    /// Observed scale tensor dimensions.
+    pub scale_shape: Vec<usize>,
+    /// Detailed `TPU7x` (`Ironwood`) `FP4`/`MXFP8` block-scale validation diagnostic.
+    pub reason: String,
+}
+
+/// Boxed diagnostic payload for [`LibTpuError::MultiSlicePtpClockSyncError`] keeping
+/// `size_of::<LibTpuError>() <= 96` under `variant_size_differences = "deny"`.
+#[derive(Debug, Clone, PartialEq, Eq, Display)]
+#[display(
+    "Multi-slice PTP/OCS clock sync error on slice {slice_id} host {host_id} (offset={ptp_offset_ns}ns, budget={max_allowed_skew_ns}ns, ocs_epoch={ocs_epoch}): {reason}"
+)]
+pub struct MultiSlicePtpClockSyncDetail {
+    /// Multi-host pod slice identifier.
+    pub slice_id: u32,
+    /// Worker host ordinal within the pod slice.
+    pub host_id: u32,
+    /// Measured IEEE-1588 PTP host-to-OCS clock offset in nanoseconds.
+    pub ptp_offset_ns: i64,
+    /// Maximum tolerated cross-host `XSpace` skew budget in nanoseconds.
+    pub max_allowed_skew_ns: u64,
+    /// Optical Circuit Switch (`OCS`) global sync beacon epoch.
+    pub ocs_epoch: u64,
+    /// Detailed cross-host PTP/OCS BAR0 `PMU` clock correlation diagnostic.
+    pub reason: String,
+}
+
 /// Structured diagnostic payload attached to a [`LibTpuError`] for `PJRT_Error_ForEachPayload`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ErrorPayload {
@@ -2391,6 +2557,40 @@ pub enum LibTpuError {
     /// Bare-metal BAR0 `PMU` ring watermark overflow or PLL clock-ratio calibration error (`PmuSiliconRingCalibrationError`).
     #[display("{_0}")]
     PmuSiliconRingCalibrationError(#[error(not(source))] Box<PmuSiliconRingCalibrationDetail>),
+
+    /// Bare-metal BAR0 HIB command-queue MSI-X completion interrupt or `MXU0..3` doorbell fault (`HibCommandRingInterruptError`).
+    #[display("{_0}")]
+    HibCommandRingInterruptError(#[error(not(source))] Box<HibCommandRingInterruptDetail>),
+
+    /// Linux `>= 6.2` `PCIe` switch `ACS` capability or `NVMe` CMB peer-to-BAR2 P2PDMA topology error (`PcieAcsP2pTopologyError`).
+    #[display("{_0}")]
+    PcieAcsP2pTopologyError(#[error(not(source))] Box<PcieAcsP2pTopologyDetail>),
+
+    /// Malformed, misaligned, or truncated `.safetensors` / `Orbax` zero-copy P2P checkpoint shard (`SafetensorsCheckpointFormatError`).
+    #[display("{_0}")]
+    SafetensorsCheckpointFormatError(#[error(not(source))] Box<SafetensorsCheckpointFormatDetail>),
+
+    /// Parallel streaming MLIR `dense_resource` / hex parameter slab ingestion or `Blake3` subtree hash failure (`StreamingMlirParameterIngestError`).
+    #[display("{_0}")]
+    StreamingMlirParameterIngestError(
+        #[error(not(source))] Box<StreamingMlirParameterIngestDetail>,
+    ),
+
+    /// Fused whole-step `(forward + backward + AllReduce + AdamW)` buffer-donation alias or master-weight shape conflict (`WholeStepTrainingDonationError`).
+    #[display("{_0}")]
+    WholeStepTrainingDonationError(#[error(not(source))] Box<WholeStepTrainingDonationDetail>),
+
+    /// Ungated physical `SparseCore` (`SC0..SC3`) V2/V3 BAR0 hardware descriptor-ring doorbell fault (`SparseCoreHardwareDoorbellError`).
+    #[display("{_0}")]
+    SparseCoreHardwareDoorbellError(#[error(not(source))] Box<SparseCoreHardwareDoorbellDetail>),
+
+    /// `TPU7x` (`Ironwood`) block-scaled `FP4` (`F4E2M1FN`) or microscaling `MXFP8` (`F8E8M0FNU`) scale alignment error (`IronwoodMxBlockScaleError`).
+    #[display("{_0}")]
+    IronwoodMxBlockScaleError(#[error(not(source))] Box<IronwoodMxBlockScaleDetail>),
+
+    /// Cross-host IEEE-1588 PTP / Optical `OCS` BAR0 `PMU` `XSpace` clock-domain skew budget exceeded (`MultiSlicePtpClockSyncError`).
+    #[display("{_0}")]
+    MultiSlicePtpClockSyncError(#[error(not(source))] Box<MultiSlicePtpClockSyncDetail>),
 }
 
 /// Compile-time size guard ensuring `LibTpuError` remains compact (`<= 96` bytes) under
@@ -2535,7 +2735,10 @@ impl LibTpuError {
             | Self::MegatronTpFusionError(_)
             | Self::AutodiffBackwardFusionError(_)
             | Self::AmxTileConfigurationError(_)
-            | Self::MlirDenseResourceBorrowError(_) => PjrtErrorCode::InvalidArgument,
+            | Self::MlirDenseResourceBorrowError(_)
+            | Self::SafetensorsCheckpointFormatError(_)
+            | Self::StreamingMlirParameterIngestError(_)
+            | Self::IronwoodMxBlockScaleError(_) => PjrtErrorCode::InvalidArgument,
             Self::UnsupportedApiVersion { .. }
             | Self::UnimplementedOperation { .. }
             | Self::AbiVersionMismatch(_) => PjrtErrorCode::Unimplemented,
@@ -2559,7 +2762,9 @@ impl LibTpuError {
             | Self::ProfilerStateError { .. }
             | Self::ProfilerNotActive
             | Self::EmbeddingEngineNotInitialized
-            | Self::BufferDonationAliasConflict(_) => PjrtErrorCode::FailedPrecondition,
+            | Self::BufferDonationAliasConflict(_)
+            | Self::PcieAcsP2pTopologyError(_)
+            | Self::WholeStepTrainingDonationError(_) => PjrtErrorCode::FailedPrecondition,
             Self::ProfilerAlreadyActive => PjrtErrorCode::AlreadyExists,
             Self::OutOfMemory { .. }
             | Self::OutOfDeviceMemory { .. }
@@ -2577,7 +2782,8 @@ impl LibTpuError {
             | Self::StreamOverflow { .. }
             | Self::MmioOutOfBounds { .. }
             | Self::EmbeddingScatterBoundsError(_)
-            | Self::VpuSubnormalCharacterizationError(_) => PjrtErrorCode::OutOfRange,
+            | Self::VpuSubnormalCharacterizationError(_)
+            | Self::MultiSlicePtpClockSyncError(_) => PjrtErrorCode::OutOfRange,
             Self::MegascaleBarrierTimeout { .. }
             | Self::SyncFlagTimeout { .. }
             | Self::HardwareRingTimeout { .. }
@@ -2636,6 +2842,8 @@ impl LibTpuError {
             | Self::HardwarePmuTelemetryError(_)
             | Self::PmuSiliconRingCalibrationError(_)
             | Self::AuthenticatedHibFirmwareError(_)
+            | Self::HibCommandRingInterruptError(_)
+            | Self::SparseCoreHardwareDoorbellError(_)
             | Self::P2pDmaBufTransferError(_)
             | Self::ExternalPjrtProxyLoadFailed(_)
             | Self::IoError { .. }
@@ -2729,8 +2937,12 @@ impl LibTpuError {
             | Self::SparseCoreDispatchFailed { .. }
             | Self::SparseCoreCooDmaQueueError(_)
             | Self::SparseCoreSpmemOverlapError(_)
+            | Self::SparseCoreHardwareDoorbellError(_)
+            | Self::HibCommandRingInterruptError(_)
+            | Self::PcieAcsP2pTopologyError(_)
             | Self::HardwarePmuTelemetryError(_)
-            | Self::PmuSiliconRingCalibrationError(_) => 3,
+            | Self::PmuSiliconRingCalibrationError(_)
+            | Self::MultiSlicePtpClockSyncError(_) => 3,
             _ => 0,
         }
     }
@@ -3518,6 +3730,125 @@ impl LibTpuError {
                         detail.ring_csr_offset,
                         detail.pll_frequency_khz,
                         detail.watermark_slots,
+                        detail.reason
+                    )
+                    .into_bytes(),
+                ));
+            }
+            Self::HibCommandRingInterruptError(detail) => {
+                out.push(ErrorPayload::new(
+                    String::from("type.googleapis.com/xla.TpuHardwareFaultPayload"),
+                    format!(
+                        "device={},core={},head={},tail={},efd={},devsta={:#x},reason={}",
+                        detail.device_id,
+                        detail.core_id,
+                        detail.ring_head,
+                        detail.ring_tail,
+                        detail.eventfd_raw,
+                        detail.pcie_devsta_bits,
+                        detail.reason
+                    )
+                    .into_bytes(),
+                ));
+            }
+            Self::PcieAcsP2pTopologyError(detail) => {
+                out.push(ErrorPayload::new(
+                    String::from("type.googleapis.com/xla.TpuDmaErrorPayload"),
+                    format!(
+                        "src={},dst={},switch={:?},acs={:#x},iommu={},reason={}",
+                        detail.source_bdf,
+                        detail.target_tpu_bdf,
+                        detail.switch_bdf,
+                        detail.acs_ctrl_reg,
+                        detail.iommu_group,
+                        detail.reason
+                    )
+                    .into_bytes(),
+                ));
+            }
+            Self::SafetensorsCheckpointFormatError(detail) => {
+                out.push(ErrorPayload::new(
+                    String::from("type.googleapis.com/xla.TpuDmaErrorPayload"),
+                    format!(
+                        "file={},hdr={},tensor={},expected={},actual={},reason={}",
+                        detail.file_path,
+                        detail.header_len_bytes,
+                        detail.tensor_name,
+                        detail.expected_bytes,
+                        detail.actual_bytes,
+                        detail.reason
+                    )
+                    .into_bytes(),
+                ));
+            }
+            Self::StreamingMlirParameterIngestError(detail) => {
+                out.push(ErrorPayload::new(
+                    String::from("type.googleapis.com/tensorflow.tpu.CompilationResultProto"),
+                    format!(
+                        "resource={},chunk={},offset={},total={},reason={}",
+                        detail.resource_name,
+                        detail.chunk_index,
+                        detail.byte_offset,
+                        detail.total_bytes,
+                        detail.reason
+                    )
+                    .into_bytes(),
+                ));
+            }
+            Self::WholeStepTrainingDonationError(detail) => {
+                out.push(ErrorPayload::new(
+                    String::from("type.googleapis.com/xla.TpuDonationPayload"),
+                    format!(
+                        "framework={},hidden_dim={},param={},opt={},reason={}",
+                        detail.framework,
+                        detail.hidden_dim,
+                        detail.param_slot,
+                        detail.optimizer_state_slot,
+                        detail.reason
+                    )
+                    .into_bytes(),
+                ));
+            }
+            Self::SparseCoreHardwareDoorbellError(detail) => {
+                out.push(ErrorPayload::new(
+                    String::from("type.googleapis.com/xla.TpuSparseCorePayload"),
+                    format!(
+                        "device={},sc={},v={},depth={},banks={:#x},reason={}",
+                        detail.device_id,
+                        detail.subcore_id,
+                        detail.descriptor_version,
+                        detail.queue_depth,
+                        detail.spmem_bank_mask,
+                        detail.reason
+                    )
+                    .into_bytes(),
+                ));
+            }
+            Self::IronwoodMxBlockScaleError(detail) => {
+                out.push(ErrorPayload::new(
+                    String::from("type.googleapis.com/xla.TpuVpuPrecisionPayload"),
+                    format!(
+                        "elem={},scale={},block={},k={},shape={:?},reason={}",
+                        detail.element_dtype,
+                        detail.scale_dtype,
+                        detail.block_size,
+                        detail.contraction_k,
+                        detail.scale_shape,
+                        detail.reason
+                    )
+                    .into_bytes(),
+                ));
+            }
+            Self::MultiSlicePtpClockSyncError(detail) => {
+                out.push(ErrorPayload::new(
+                    String::from("type.googleapis.com/xla.TpuHardwarePmuPayload"),
+                    format!(
+                        "slice={},host={},offset_ns={},budget_ns={},ocs_epoch={},reason={}",
+                        detail.slice_id,
+                        detail.host_id,
+                        detail.ptp_offset_ns,
+                        detail.max_allowed_skew_ns,
+                        detail.ocs_epoch,
                         detail.reason
                     )
                     .into_bytes(),
@@ -4538,6 +4869,251 @@ impl LibTpuError {
             ring_csr_offset,
             pll_frequency_khz,
             watermark_slots,
+            reason,
+        }))
+    }
+
+    /// Constructs a [`LibTpuError::HibCommandRingInterruptError`] with an outlined boxed payload.
+    ///
+    /// # Arguments
+    ///
+    /// * `device_id` - Logical TPU device ordinal.
+    /// * `core_id` - Physical `TensorCore` ordinal (`0` or `1`).
+    /// * `ring_head` - Observed BAR0 HIB command-ring head pointer.
+    /// * `ring_tail` - Observed BAR0 HIB command-ring tail pointer.
+    /// * `eventfd_raw` - Raw Linux `eventfd` completion descriptor.
+    /// * `pcie_devsta_bits` - Sampled `PCIe` Device Status (`DEVSTA`) register bits.
+    /// * `reason` - Detailed MSI-X / BAR0 command-ring completion diagnostic.
+    #[cold]
+    #[inline(never)]
+    #[must_use]
+    pub fn hib_command_ring_interrupt_error(
+        device_id: u32,
+        core_id: u8,
+        ring_head: u32,
+        ring_tail: u32,
+        eventfd_raw: i32,
+        pcie_devsta_bits: u16,
+        reason: String,
+    ) -> Self {
+        Self::from(Box::new(HibCommandRingInterruptDetail {
+            device_id,
+            core_id,
+            ring_head,
+            ring_tail,
+            eventfd_raw,
+            pcie_devsta_bits,
+            reason,
+        }))
+    }
+
+    /// Constructs a [`LibTpuError::PcieAcsP2pTopologyError`] with an outlined boxed payload.
+    ///
+    /// # Arguments
+    ///
+    /// * `source_bdf` - Source `NVMe` or RDMA NIC `PCIe` BDF address.
+    /// * `target_tpu_bdf` - Target Cloud TPU `PCIe` BDF address.
+    /// * `switch_bdf` - Common upstream `PCIe` switch BDF address, if any.
+    /// * `acs_ctrl_reg` - Sampled `PCI_EXT_CAP_ID_ACS` (`0x000D`) control register bits.
+    /// * `iommu_group` - Target `VFIO` IOMMU group identifier.
+    /// * `reason` - Detailed ACS capability or `NVMe` CMB P2PDMA diagnostic.
+    #[cold]
+    #[inline(never)]
+    #[must_use]
+    pub fn pcie_acs_p2p_topology_error(
+        source_bdf: String,
+        target_tpu_bdf: String,
+        switch_bdf: Option<String>,
+        acs_ctrl_reg: u16,
+        iommu_group: u32,
+        reason: String,
+    ) -> Self {
+        Self::from(Box::new(PcieAcsP2pTopologyDetail {
+            source_bdf,
+            target_tpu_bdf,
+            switch_bdf,
+            acs_ctrl_reg,
+            iommu_group,
+            reason,
+        }))
+    }
+
+    /// Constructs a [`LibTpuError::SafetensorsCheckpointFormatError`] with an outlined boxed payload.
+    ///
+    /// # Arguments
+    ///
+    /// * `file_path` - Path or identifier of the `.safetensors` / `Orbax` checkpoint file.
+    /// * `header_len_bytes` - Parsed 8-byte little-endian header length in bytes.
+    /// * `tensor_name` - Target tensor key.
+    /// * `expected_bytes` - Expected tensor byte span length from shape and dtype.
+    /// * `actual_bytes` - Actual byte span or remaining file payload length.
+    /// * `reason` - Detailed Safetensors/Orbax header or shard alignment diagnostic.
+    #[cold]
+    #[inline(never)]
+    #[must_use]
+    pub fn safetensors_checkpoint_format_error(
+        file_path: String,
+        header_len_bytes: u64,
+        tensor_name: String,
+        expected_bytes: u64,
+        actual_bytes: u64,
+        reason: String,
+    ) -> Self {
+        Self::from(Box::new(SafetensorsCheckpointFormatDetail {
+            file_path,
+            header_len_bytes,
+            tensor_name,
+            expected_bytes,
+            actual_bytes,
+            reason,
+        }))
+    }
+
+    /// Constructs a [`LibTpuError::StreamingMlirParameterIngestError`] with an outlined boxed payload.
+    ///
+    /// # Arguments
+    ///
+    /// * `resource_name` - MLIR `dense_resource` symbol or SSA constant identifier.
+    /// * `chunk_index` - Parallel ingestion or `Blake3` subtree chunk index.
+    /// * `byte_offset` - Byte offset within the MLIR module or resource section.
+    /// * `total_bytes` - Total declared byte size of the MLIR resource or hex literal.
+    /// * `reason` - Detailed parallel MLIR parameter ingestion diagnostic.
+    #[cold]
+    #[inline(never)]
+    #[must_use]
+    pub fn streaming_mlir_parameter_ingest_error(
+        resource_name: String,
+        chunk_index: u32,
+        byte_offset: usize,
+        total_bytes: usize,
+        reason: String,
+    ) -> Self {
+        Self::from(Box::new(StreamingMlirParameterIngestDetail {
+            resource_name,
+            chunk_index,
+            byte_offset,
+            total_bytes,
+            reason,
+        }))
+    }
+
+    /// Constructs a [`LibTpuError::WholeStepTrainingDonationError`] with an outlined boxed payload.
+    ///
+    /// # Arguments
+    ///
+    /// * `framework` - Target ML framework identifier (`"jax"`, `"torchtpu"`, `"tensorflow"`).
+    /// * `hidden_dim` - Model hidden dimension (`d_model`).
+    /// * `param_slot` - Parameter input argument slot index.
+    /// * `optimizer_state_slot` - Optimizer momentum/variance input slot index.
+    /// * `reason` - Detailed whole-step `(fwd + bwd + AllReduce + AdamW)` donation alias diagnostic.
+    #[cold]
+    #[inline(never)]
+    #[must_use]
+    pub fn whole_step_training_donation_error(
+        framework: &'static str,
+        hidden_dim: u32,
+        param_slot: u32,
+        optimizer_state_slot: u32,
+        reason: String,
+    ) -> Self {
+        Self::from(Box::new(WholeStepTrainingDonationDetail {
+            framework,
+            hidden_dim,
+            param_slot,
+            optimizer_state_slot,
+            reason,
+        }))
+    }
+
+    /// Constructs a [`LibTpuError::SparseCoreHardwareDoorbellError`] with an outlined boxed payload.
+    ///
+    /// # Arguments
+    ///
+    /// * `device_id` - Logical TPU device ordinal.
+    /// * `subcore_id` - Physical `SparseCore` subcore index (`0..=3`).
+    /// * `descriptor_version` - Hardware descriptor ring format version (`2` or `3`).
+    /// * `queue_depth` - Active hardware descriptor queue depth at submission.
+    /// * `spmem_bank_mask` - Active 8-bank `SPMEM` ping-pong bank bitmask.
+    /// * `reason` - Detailed BAR0 `SC0..SC3` descriptor doorbell diagnostic.
+    #[cold]
+    #[inline(never)]
+    #[must_use]
+    pub fn sparse_core_hardware_doorbell_error(
+        device_id: u32,
+        subcore_id: u8,
+        descriptor_version: u8,
+        queue_depth: u32,
+        spmem_bank_mask: u8,
+        reason: String,
+    ) -> Self {
+        Self::from(Box::new(SparseCoreHardwareDoorbellDetail {
+            device_id,
+            subcore_id,
+            descriptor_version,
+            queue_depth,
+            spmem_bank_mask,
+            reason,
+        }))
+    }
+
+    /// Constructs a [`LibTpuError::IronwoodMxBlockScaleError`] with an outlined boxed payload.
+    ///
+    /// # Arguments
+    ///
+    /// * `element_dtype` - Low-precision payload element dtype (`"f4e2m1fn"`, `"f8e4m3fn"`, `"f8e5m2"`).
+    /// * `scale_dtype` - Shared block-exponent scale dtype (`"f8e8m0fnu"`).
+    /// * `block_size` - Microscaling block granularity (`32` or `64`).
+    /// * `contraction_k` - Contraction dimension `K` being partitioned into scale blocks.
+    /// * `scale_shape` - Observed scale tensor dimensions.
+    /// * `reason` - Detailed `TPU7x` (`Ironwood`) `FP4`/`MXFP8` block-scale validation diagnostic.
+    #[cold]
+    #[inline(never)]
+    #[must_use]
+    pub fn ironwood_mx_block_scale_error(
+        element_dtype: &'static str,
+        scale_dtype: &'static str,
+        block_size: u16,
+        contraction_k: usize,
+        scale_shape: Vec<usize>,
+        reason: String,
+    ) -> Self {
+        Self::from(Box::new(IronwoodMxBlockScaleDetail {
+            element_dtype,
+            scale_dtype,
+            block_size,
+            contraction_k,
+            scale_shape,
+            reason,
+        }))
+    }
+
+    /// Constructs a [`LibTpuError::MultiSlicePtpClockSyncError`] with an outlined boxed payload.
+    ///
+    /// # Arguments
+    ///
+    /// * `slice_id` - Multi-host pod slice identifier.
+    /// * `host_id` - Worker host ordinal within the pod slice.
+    /// * `ptp_offset_ns` - Measured IEEE-1588 PTP host-to-OCS clock offset in nanoseconds.
+    /// * `max_allowed_skew_ns` - Maximum tolerated cross-host `XSpace` skew budget in nanoseconds.
+    /// * `ocs_epoch` - Optical Circuit Switch (`OCS`) global sync beacon epoch.
+    /// * `reason` - Detailed cross-host PTP/OCS BAR0 `PMU` clock correlation diagnostic.
+    #[cold]
+    #[inline(never)]
+    #[must_use]
+    pub fn multi_slice_ptp_clock_sync_error(
+        slice_id: u32,
+        host_id: u32,
+        ptp_offset_ns: i64,
+        max_allowed_skew_ns: u64,
+        ocs_epoch: u64,
+        reason: String,
+    ) -> Self {
+        Self::from(Box::new(MultiSlicePtpClockSyncDetail {
+            slice_id,
+            host_id,
+            ptp_offset_ns,
+            max_allowed_skew_ns,
+            ocs_epoch,
             reason,
         }))
     }
@@ -6010,6 +6586,93 @@ mod tests {
                     String::from("PLL reference divider reported zero kHz"),
                 ),
                 PjrtErrorCode::Unavailable,
+            ),
+            (
+                LibTpuError::hib_command_ring_interrupt_error(
+                    0,
+                    1,
+                    12,
+                    16,
+                    9,
+                    0x0004,
+                    String::from("MSI-X completion eventfd timed out with PCIE_DEVSTA_FATAL_ERR"),
+                ),
+                PjrtErrorCode::Unavailable,
+            ),
+            (
+                LibTpuError::pcie_acs_p2p_topology_error(
+                    String::from("0000:81:00.0"),
+                    String::from("0000:84:00.0"),
+                    Some(String::from("0000:80:01.0")),
+                    0x001D,
+                    14,
+                    String::from("ACS P2P Request Redirect bit enabled on upstream switch"),
+                ),
+                PjrtErrorCode::FailedPrecondition,
+            ),
+            (
+                LibTpuError::safetensors_checkpoint_format_error(
+                    String::from("/mnt/nvme/model-00001-of-00004.safetensors"),
+                    4096,
+                    String::from("layers.0.wq.weight"),
+                    536_870_912,
+                    1_048_576,
+                    String::from("tensor data_offsets exceed file payload"),
+                ),
+                PjrtErrorCode::InvalidArgument,
+            ),
+            (
+                LibTpuError::streaming_mlir_parameter_ingest_error(
+                    String::from("w_gate_16384"),
+                    7,
+                    1_835_008,
+                    536_870_912,
+                    String::from("invalid hex nibble in dense resource stream"),
+                ),
+                PjrtErrorCode::InvalidArgument,
+            ),
+            (
+                LibTpuError::whole_step_training_donation_error(
+                    "jax",
+                    16384,
+                    0,
+                    4,
+                    String::from("donated parameter buffer overlaps non-donated output slot"),
+                ),
+                PjrtErrorCode::FailedPrecondition,
+            ),
+            (
+                LibTpuError::sparse_core_hardware_doorbell_error(
+                    0,
+                    2,
+                    3,
+                    256,
+                    0x55,
+                    String::from("SC2 V3 BAR0 descriptor ring completion fault"),
+                ),
+                PjrtErrorCode::Unavailable,
+            ),
+            (
+                LibTpuError::ironwood_mx_block_scale_error(
+                    "f4e2m1fn",
+                    "f8e8m0fnu",
+                    32,
+                    100,
+                    vec![16, 4],
+                    String::from("contraction K=100 is not divisible by MX block size 32"),
+                ),
+                PjrtErrorCode::InvalidArgument,
+            ),
+            (
+                LibTpuError::multi_slice_ptp_clock_sync_error(
+                    1,
+                    3,
+                    -2500,
+                    500,
+                    42,
+                    String::from("cross-host PTP offset exceeded 500ns XSpace correlation budget"),
+                ),
+                PjrtErrorCode::OutOfRange,
             ),
         ];
 

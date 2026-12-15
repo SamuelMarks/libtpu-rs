@@ -1249,16 +1249,17 @@ mod tests {
                     let _ = front_arr[0];
                 }
                 if let Ok(pmu_f) = sdk_mod.getattr("get_pmu_telemetry_snapshot") {
-                    let pmu_default: [u64; 24] =
-                        pmu_f.call0().and_then(|v| v.extract()).unwrap_or([0; 24]);
+                    let pmu_default: [u64; 26] =
+                        pmu_f.call0().and_then(|v| v.extract()).unwrap_or([0; 26]);
                     assert_eq!(pmu_default[0], 0);
                     assert!(pmu_default[21] >= 700_000);
-                    let pmu_dev1: [u64; 24] = pmu_f
+                    let pmu_dev1: [u64; 26] = pmu_f
                         .call1((1_u32,))
                         .and_then(|v| v.extract())
-                        .unwrap_or([0; 24]);
+                        .unwrap_or([0; 26]);
                     assert_eq!(pmu_dev1[0], 1);
                     assert!(pmu_dev1[23] > 0);
+                    assert!(pmu_dev1[25] >= 1);
                     assert!(pmu_f.call1((64_u32,)).is_err());
                     assert!(pmu_f.call1(("bad_dev",)).is_err());
                 }

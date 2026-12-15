@@ -5366,10 +5366,14 @@ typedef struct LibTpuPmuTelemetrySnapshot {
   /** @brief Exact rational `u128`-calibrated step wall-clock duration in
    * nanoseconds. */
   uint64_t calibrated_wall_duration_ns;
+  /** @brief Signed IEEE-1588 PTP host-to-OCS clock offset in nanoseconds. */
+  int64_t ptp_clock_offset_ns;
+  /** @brief Optical Circuit Switch (`OCS`) global sync beacon epoch. */
+  uint64_t ocs_sync_epoch;
 } LibTpuPmuTelemetrySnapshot;
 
 /**
- * @brief Copies a 168-byte `LibTpuPmuTelemetrySnapshot` for `device_id`
+ * @brief Copies a 184-byte `LibTpuPmuTelemetrySnapshot` for `device_id`
  * (`0..64`) into `out_snapshot` (`libtpu_rs_get_pmu_telemetry_snapshot`).
  * @param device_id Target logical TPU device ordinal (`0..64`).
  * @param out_snapshot Writable pointer to `LibTpuPmuTelemetrySnapshot`.
@@ -5414,6 +5418,47 @@ typedef struct LibTpuVfioBar2PinningStats {
  */
 LibTpuCStatus
 libtpu_rs_get_vfio_bar2_stats(LibTpuVfioBar2PinningStats *out_stats);
+
+/**
+ * @brief Fixed-layout 64-byte C11/C++20 argument structure for
+ * `libtpu_rs_load_safetensors_sharded_p2p` (`LibTpuSafetensorsP2pLoadArgs`).
+ */
+typedef struct LibTpuSafetensorsP2pLoadArgs {
+  /** @brief Size of this struct (`64`). */
+  size_t struct_size;
+  /** @brief Target `PJRT_Client*` handle. */
+  PJRT_Client *client;
+  /** @brief Null-terminated UTF-8 filesystem path to the `.safetensors` shard.
+   */
+  const char *file_path;
+  /** @brief Null-terminated UTF-8 tensor identifier inside the JSON header. */
+  const char *tensor_name;
+  /** @brief Pointer to `num_devices` logical TPU device ordinals (`uint32_t`).
+   */
+  const uint32_t *device_ids;
+  /** @brief Number of target TPU devices (`>= 1`). */
+  size_t num_devices;
+  /** @brief Placement policy (`0` = Replicated, `1` = RowAxis0, `2` =
+   * ColAxis1). */
+  uint8_t placement;
+  /** @brief Reject non-P2P topologies when `true`. */
+  bool strict_p2p;
+  /** @brief Explicit 6-byte alignment padding (`0`). */
+  uint8_t reserved_pad[6];
+  /** @brief Caller-allocated output array of `num_devices` `PJRT_Buffer*`
+   * handles. */
+  PJRT_Buffer **buffers_out;
+} LibTpuSafetensorsP2pLoadArgs;
+
+/**
+ * @brief Streams a named tensor from a `.safetensors` checkpoint shard directly
+ * into single-device or sharded multi-chip `PJRT_Buffer*` handles via BAR2 P2P
+ * (`libtpu_rs_load_safetensors_sharded_p2p`).
+ * @param args Mutable pointer to a 64-byte `LibTpuSafetensorsP2pLoadArgs`.
+ * @return `LibTpuCStatus` (`code == 0` on success).
+ */
+LibTpuCStatus
+libtpu_rs_load_safetensors_sharded_p2p(LibTpuSafetensorsP2pLoadArgs *args);
 
 /** @cond INTERNAL */
 #if defined(__cplusplus)
@@ -5541,10 +5586,12 @@ static_assert(sizeof(LibTpuGraduationTelemetry) == 64,
               "LibTpuGraduationTelemetry == 64");
 static_assert(sizeof(LibTpuSiliconFrontierTelemetry) == 64,
               "LibTpuSiliconFrontierTelemetry == 64");
-static_assert(sizeof(LibTpuPmuTelemetrySnapshot) == 168,
-              "LibTpuPmuTelemetrySnapshot == 168");
+static_assert(sizeof(LibTpuPmuTelemetrySnapshot) == 184,
+              "LibTpuPmuTelemetrySnapshot == 184");
 static_assert(sizeof(LibTpuVfioBar2PinningStats) == 48,
               "LibTpuVfioBar2PinningStats == 48");
+static_assert(sizeof(LibTpuSafetensorsP2pLoadArgs) == 64,
+              "LibTpuSafetensorsP2pLoadArgs == 64");
 #elif defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L
 _Static_assert(sizeof(PJRT_Extension_Base) == 24, "PJRT_Extension_Base == 24");
 _Static_assert(sizeof(PJRT_Api_Version) == 24, "PJRT_Api_Version == 24");
@@ -5582,10 +5629,12 @@ _Static_assert(sizeof(LibTpuGraduationTelemetry) == 64,
                "LibTpuGraduationTelemetry == 64");
 _Static_assert(sizeof(LibTpuSiliconFrontierTelemetry) == 64,
                "LibTpuSiliconFrontierTelemetry == 64");
-_Static_assert(sizeof(LibTpuPmuTelemetrySnapshot) == 168,
-               "LibTpuPmuTelemetrySnapshot == 168");
+_Static_assert(sizeof(LibTpuPmuTelemetrySnapshot) == 184,
+               "LibTpuPmuTelemetrySnapshot == 184");
 _Static_assert(sizeof(LibTpuVfioBar2PinningStats) == 48,
                "LibTpuVfioBar2PinningStats == 48");
+_Static_assert(sizeof(LibTpuSafetensorsP2pLoadArgs) == 64,
+               "LibTpuSafetensorsP2pLoadArgs == 64");
 #endif
 /** @endcond */
 

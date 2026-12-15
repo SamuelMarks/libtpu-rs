@@ -2233,6 +2233,206 @@ impl TryFrom<u64> for PmuClockScaleDenominator {
     }
 }
 
+/// Spatial output partitioning policy across dual-`TensorCore` (`TC0` + `TC1`) chips (`TensorCoreSpatialSplitMode`).
+#[repr(u8)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Display)]
+pub enum TensorCoreSpatialSplitMode {
+    /// Execute the entire contraction on `TC0` (`v5e` / `v6e` single-core chips or small shapes) (`0`).
+    #[default]
+    #[display("single_core_full_matrix")]
+    SingleCoreFullMatrix = 0,
+    /// Partition rows `M` evenly across `TC0` (`0..M/2`) and `TC1` (`M/2..M`) (`1`).
+    #[display("dual_core_split_m")]
+    DualCoreSplitM = 1,
+    /// Partition columns `N` evenly across `TC0` (`0..N/2`) and `TC1` (`N/2..N`) (`2`).
+    #[display("dual_core_split_n")]
+    DualCoreSplitN = 2,
+}
+
+impl TensorCoreSpatialSplitMode {
+    /// Selects the optimal [`TensorCoreSpatialSplitMode`] for `generation` and contraction extents `(m, n)`.
+    ///
+    /// # Arguments
+    ///
+    /// * `generation` - Target [`TpuGeneration`].
+    /// * `m` - Contraction output row dimension.
+    /// * `n` - Contraction output column dimension.
+    #[must_use]
+    pub const fn select_for_contraction(generation: TpuGeneration, m: usize, n: usize) -> Self {
+        let cores = generation.tensor_cores_per_chip();
+        if cores < 2 || (m < 256 && n < 256) {
+            Self::SingleCoreFullMatrix
+        } else if m >= n {
+            Self::DualCoreSplitM
+        } else {
+            Self::DualCoreSplitN
+        }
+    }
+
+    /// Decodes a raw 8-bit discriminant into [`TensorCoreSpatialSplitMode`].
+    ///
+    /// # Arguments
+    ///
+    /// * `raw` - Raw spatial split mode (`0..=2`).
+    #[must_use]
+    pub const fn from_raw(raw: u8) -> Self {
+        match raw {
+            1 => Self::DualCoreSplitM,
+            2 => Self::DualCoreSplitN,
+            _ => Self::SingleCoreFullMatrix,
+        }
+    }
+
+    /// Returns the raw 8-bit discriminant of this [`TensorCoreSpatialSplitMode`].
+    #[must_use]
+    pub const fn as_raw(self) -> u8 {
+        self as u8
+    }
+}
+
+/// Outer worker-session Intel `AMX-BF16` (`tdpbf16ps`) hardware tile geometry (`AmxOuterTileGeometry`).
+#[repr(u8)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Display)]
+pub enum AmxOuterTileGeometry {
+    /// Full `32x32x32` quad-tile block (`4` `16x16` `f32` accumulators `tmm0..tmm3`, `2,048` FMAs/step) (`0`).
+    #[default]
+    #[display("amx_32x32x32_full_quad")]
+    Tile32x32x32FullQuad = 0,
+    /// Half-row `16x32x32` dual-tile block (`2` `16x16` `f32` accumulators `tmm0..tmm1`, `1,024` FMAs/step) (`1`).
+    #[display("amx_16x32x32_half_m")]
+    Tile16x32x32HalfM = 1,
+    /// Half-column `32x16x32` dual-tile block (`2` `16x16` `f32` accumulators `tmm0,tmm2`, `1,024` FMAs/step) (`2`).
+    #[display("amx_32x16x32_half_n")]
+    Tile32x16x32HalfN = 2,
+}
+
+impl AmxOuterTileGeometry {
+    /// Returns the `(MR, NR, KC_BF16_ELEMS)` tile dimensions for this [`AmxOuterTileGeometry`].
+    #[must_use]
+    pub const fn tile_dims_m_n_k(self) -> (usize, usize, usize) {
+        match self {
+            Self::Tile32x32x32FullQuad => (32, 32, 32),
+            Self::Tile16x32x32HalfM => (16, 32, 32),
+            Self::Tile32x16x32HalfN => (32, 16, 32),
+        }
+    }
+}
+
+/// Zero-spill `ARMv8.6-A` `FEAT_BF16` (`vbfmmlaq_f32` `BFMMLA` `2x4x2`) NEON register quad geometry (`BfmmlaRegisterQuadShape`).
+#[repr(u8)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Display)]
+pub enum BfmmlaRegisterQuadShape {
+    /// `8x16` register-resident block (`16` `2x2` `float32x4_t` quadrants in `v0..v15`, `28/32` NEON regs, `0` stack spills) (`0`).
+    #[default]
+    #[display("bfmmla_8x16_zero_spill")]
+    Tile8x16ZeroSpill = 0,
+    /// Skinny-row `4x16` block (`8` `2x2` `float32x4_t` quadrants in `v0..v7` for `m <= 4`) (`1`).
+    #[display("bfmmla_4x16_skinny_m")]
+    Tile4x16SkinnyM = 1,
+}
+
+impl BfmmlaRegisterQuadShape {
+    /// Returns the `(MR, NR)` micro-kernel output dimensions for this [`BfmmlaRegisterQuadShape`].
+    #[must_use]
+    pub const fn tile_mr_nr(self) -> (usize, usize) {
+        match self {
+            Self::Tile8x16ZeroSpill => (8, 16),
+            Self::Tile4x16SkinnyM => (4, 16),
+        }
+    }
+}
+
+/// Measured IEEE-1588 PTP host-to-OCS clock offset in signed nanoseconds (`PtpClockOffsetNs`).
+#[repr(transparent)]
+#[derive(
+    Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Display, From, Into,
+)]
+#[display("{_0}ns_ptp")]
+pub struct PtpClockOffsetNs(pub i64);
+
+impl PtpClockOffsetNs {
+    /// Returns the signed nanosecond offset relative to the pod OCS reference clock.
+    #[must_use]
+    pub const fn as_i64(self) -> i64 {
+        self.0
+    }
+
+    /// Returns the absolute skew magnitude in unsigned nanoseconds.
+    #[must_use]
+    pub const fn abs_skew_ns(self) -> u64 {
+        self.0.unsigned_abs()
+    }
+}
+
+/// Maximum tolerated cross-host PTP/OCS `XSpace` clock skew budget in nanoseconds (`PtpMaxSkewBudgetNs`).
+#[repr(transparent)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Display, From, Into)]
+#[display("{_0}ns_skew_max")]
+pub struct PtpMaxSkewBudgetNs(pub u64);
+
+impl PtpMaxSkewBudgetNs {
+    /// Default multi-slice optical pod `XSpace` clock correlation budget (`500` ns).
+    pub const DEFAULT_POD_BUDGET: Self = Self(500);
+
+    /// Validates that `offset` falls within this [`PtpMaxSkewBudgetNs`] budget.
+    ///
+    /// # Arguments
+    ///
+    /// * `slice_id` - Multi-host pod slice identifier.
+    /// * `host_id` - Worker host ordinal.
+    /// * `offset` - Sampled [`PtpClockOffsetNs`].
+    /// * `ocs_epoch` - Active [`OcsGlobalSyncEpoch`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LibTpuError::MultiSlicePtpClockSyncError`] if `offset.abs_skew_ns() > self.0`.
+    pub fn verify_offset(
+        self,
+        slice_id: u32,
+        host_id: u32,
+        offset: PtpClockOffsetNs,
+        ocs_epoch: OcsGlobalSyncEpoch,
+    ) -> LibTpuResult<()> {
+        if offset.abs_skew_ns() > self.0 {
+            return Err(LibTpuError::multi_slice_ptp_clock_sync_error(
+                slice_id,
+                host_id,
+                offset.0,
+                self.0,
+                ocs_epoch.0,
+                format!(
+                    "PTP skew {}ns exceeds pod XSpace budget {}ns",
+                    offset.abs_skew_ns(),
+                    self.0
+                ),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Returns the raw maximum skew budget in nanoseconds.
+    #[must_use]
+    pub const fn as_u64(self) -> u64 {
+        self.0
+    }
+}
+
+/// Optical Circuit Switch (`OCS`) global synchronization beacon epoch (`OcsGlobalSyncEpoch`).
+#[repr(transparent)]
+#[derive(
+    Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Display, From, Into,
+)]
+#[display("ocs_sync_{_0}")]
+pub struct OcsGlobalSyncEpoch(pub u64);
+
+impl OcsGlobalSyncEpoch {
+    /// Returns the raw 64-bit OCS synchronization beacon epoch.
+    #[must_use]
+    pub const fn as_u64(self) -> u64 {
+        self.0
+    }
+}
+
 #[cfg(test)]
 #[allow(clippy::cognitive_complexity, clippy::too_many_lines)]
 #[cfg_attr(coverage_nightly, coverage(off))]
@@ -2964,6 +3164,78 @@ mod tests {
             PmuClockScaleDenominator(1)
                 .cycles_to_picoseconds(PmuCycleCount(u64::MAX), PmuClockScaleNumerator(u64::MAX)),
             u64::MAX
+        );
+
+        assert_eq!(
+            TensorCoreSpatialSplitMode::default(),
+            TensorCoreSpatialSplitMode::SingleCoreFullMatrix
+        );
+        assert_eq!(
+            TensorCoreSpatialSplitMode::select_for_contraction(TpuGeneration::V6e, 4096, 4096),
+            TensorCoreSpatialSplitMode::SingleCoreFullMatrix
+        );
+        assert_eq!(
+            TensorCoreSpatialSplitMode::select_for_contraction(TpuGeneration::V5p, 128, 128),
+            TensorCoreSpatialSplitMode::SingleCoreFullMatrix
+        );
+        assert_eq!(
+            TensorCoreSpatialSplitMode::select_for_contraction(TpuGeneration::V5p, 4096, 2048),
+            TensorCoreSpatialSplitMode::DualCoreSplitM
+        );
+        assert_eq!(
+            TensorCoreSpatialSplitMode::select_for_contraction(TpuGeneration::V4, 2048, 4096),
+            TensorCoreSpatialSplitMode::DualCoreSplitN
+        );
+        assert_eq!(
+            TensorCoreSpatialSplitMode::select_for_contraction(TpuGeneration::V5p, 128, 512),
+            TensorCoreSpatialSplitMode::DualCoreSplitN
+        );
+        for raw_sm in 0_u8..=3 {
+            let sm = TensorCoreSpatialSplitMode::from_raw(raw_sm);
+            assert!(sm.as_raw() <= 2);
+            assert_ne!(sm.to_string(), "");
+        }
+
+        assert_eq!(
+            AmxOuterTileGeometry::default().tile_dims_m_n_k(),
+            (32, 32, 32)
+        );
+        assert_eq!(
+            AmxOuterTileGeometry::Tile16x32x32HalfM.tile_dims_m_n_k(),
+            (16, 32, 32)
+        );
+        assert_eq!(
+            AmxOuterTileGeometry::Tile32x16x32HalfN.tile_dims_m_n_k(),
+            (32, 16, 32)
+        );
+        assert_ne!(AmxOuterTileGeometry::Tile32x32x32FullQuad.to_string(), "");
+
+        assert_eq!(BfmmlaRegisterQuadShape::default().tile_mr_nr(), (8, 16));
+        assert_eq!(
+            BfmmlaRegisterQuadShape::Tile4x16SkinnyM.tile_mr_nr(),
+            (4, 16)
+        );
+        assert_ne!(BfmmlaRegisterQuadShape::Tile8x16ZeroSpill.to_string(), "");
+
+        let ptp_off = PtpClockOffsetNs::from(-120_i64);
+        assert_eq!(ptp_off.as_i64(), -120);
+        assert_eq!(ptp_off.abs_skew_ns(), 120);
+        assert_eq!(i64::from(ptp_off), -120);
+        assert_ne!(ptp_off.to_string(), "");
+        let ocs_ep = OcsGlobalSyncEpoch::from(9_u64);
+        assert_eq!(ocs_ep.as_u64(), 9);
+        assert_eq!(u64::from(ocs_ep), 9);
+        assert_eq!(ocs_ep.to_string(), "ocs_sync_9");
+        let budget = PtpMaxSkewBudgetNs::DEFAULT_POD_BUDGET;
+        assert_eq!(budget.as_u64(), 500);
+        assert_eq!(u64::from(budget), 500);
+        assert_eq!(PtpMaxSkewBudgetNs::from(500_u64), budget);
+        assert_ne!(budget.to_string(), "");
+        assert!(budget.verify_offset(0, 1, ptp_off, ocs_ep).is_ok());
+        assert!(
+            budget
+                .verify_offset(0, 1, PtpClockOffsetNs(900), ocs_ep)
+                .is_err()
         );
     }
 }

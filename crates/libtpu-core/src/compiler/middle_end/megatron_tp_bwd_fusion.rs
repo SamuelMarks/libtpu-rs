@@ -10,10 +10,13 @@
 //!    `AdamW`, `Lion`, and `Adafactor` updates with [`BufferDonationPair`] (`input_output_alias`)
 //!    zero-copy in-place mutation in one streaming pass.
 
+use crate::compiler::vliw::AsyncDmaSlot;
 use crate::error::{LibTpuError, LibTpuResult};
 use crate::proto::HloModuleProto;
 use crate::types::{
-    BufferDonationPair, FusedOptimizerKind, LlmHiddenDimension, OutputSlotIndex, ParameterSlotIndex,
+    BufferDonationPair, DualGemmBackwardKind, FusedOptimizerKind, HibSiliconSecurityState,
+    LlmHiddenDimension, MasterWeightPrecisionPolicy, OutputSlotIndex, ParameterSlotIndex,
+    WholeStepFusionScheduleKind,
 };
 
 /// Frontend attribute key marking a fused `SwiGluBackward` contraction block.
@@ -662,6 +665,406 @@ impl FusedOptimizerStepPass {
             }
         }
         Ok(report)
+    }
+}
+
+/// Validated whole-step `(forward + backward + AllReduce + AdamW)` buffer donation plan.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WholeStepDonationPlan {
+    /// Target framework whole-step fusion schedule.
+    pub schedule: WholeStepFusionScheduleKind,
+    /// Model hidden dimension `d_model`.
+    pub hidden_dim: LlmHiddenDimension,
+    /// Disjoint 1:1 parameter + momentum + variance -> output [`BufferDonationPair`]s.
+    pub donation_pairs: Vec<BufferDonationPair>,
+}
+
+/// Lowered backward VLIW + `AsyncDmaSlot` peer-HBM ICI ring schedule for `MXU0..3` silicon.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MegatronBackwardSiliconVliwSchedule {
+    /// Active BAR0/HIB security state governing ungated `MXU0..3` dispatch.
+    pub security_state: HibSiliconSecurityState,
+    /// Dual/triple backward contraction schedule kind.
+    pub dual_gemm_kind: DualGemmBackwardKind,
+    /// Active systolic `MXU` array count (`4` on `AuthenticatedBareMetal`/`PreUngatedWarmSilicon`, `0` on gated guest).
+    pub active_mxu_count: u8,
+    /// Whether bare-metal `MXU0..3` VLIW bundles execute directly on silicon.
+    pub silicon_mxu_active: bool,
+    /// Overlapped `AsyncDmaSlot` peer-HBM ICI `AllReduce` ring descriptor.
+    pub ici_ring_dma_slot: AsyncDmaSlot,
+}
+
+/// Validates and constructs a 1:1 disjoint [`WholeStepDonationPlan`] across `(params, m, v)`.
+///
+/// # Arguments
+///
+/// * `schedule` - [`WholeStepFusionScheduleKind`] (`JAX`, `TorchTPU`, or `TensorFlow`).
+/// * `hidden_dim` - Validated [`LlmHiddenDimension`].
+/// * `param_slots` - Input parameter argument slots.
+/// * `momentum_slots` - First-moment (`exp_avg`) input argument slots.
+/// * `variance_slots` - Second-moment (`exp_avg_sq`) input argument slots.
+/// * `output_slots` - Donated output slots (`len == 3 * param_slots.len()`).
+///
+/// # Errors
+///
+/// Returns [`LibTpuError::WholeStepTrainingDonationError`] if slot counts mismatch, are empty, or
+/// contain duplicate/aliased input or output slot indices.
+pub fn plan_whole_step_training_donations(
+    schedule: WholeStepFusionScheduleKind,
+    hidden_dim: LlmHiddenDimension,
+    param_slots: &[ParameterSlotIndex],
+    momentum_slots: &[ParameterSlotIndex],
+    variance_slots: &[ParameterSlotIndex],
+    output_slots: &[OutputSlotIndex],
+) -> LibTpuResult<WholeStepDonationPlan> {
+    let fw_name = match schedule {
+        WholeStepFusionScheduleKind::JaxShardMapValueAndGradAdamW => "jax",
+        WholeStepFusionScheduleKind::TorchDynamoAotAutogradAdamW => "torchtpu",
+        WholeStepFusionScheduleKind::TfXlaJitCrossReplicaAdamW => "tensorflow",
+    };
+    let h_u32 = u32::try_from(hidden_dim.as_usize()).unwrap_or(u32::MAX);
+    let groups = param_slots.len();
+    if groups == 0
+        || momentum_slots.len() != groups
+        || variance_slots.len() != groups
+        || output_slots.len() != groups.saturating_mul(3)
+    {
+        return Err(LibTpuError::whole_step_training_donation_error(
+            fw_name,
+            h_u32,
+            0,
+            0,
+            format!(
+                "Mismatched whole-step donation arity: params={}, m={}, v={}, outputs={}",
+                groups,
+                momentum_slots.len(),
+                variance_slots.len(),
+                output_slots.len()
+            ),
+        ));
+    }
+    let mut seen_inputs = std::collections::BTreeSet::new();
+    let mut seen_outputs = std::collections::BTreeSet::new();
+    let mut pairs = Vec::with_capacity(output_slots.len());
+    let all_inputs = param_slots
+        .iter()
+        .chain(momentum_slots.iter())
+        .chain(variance_slots.iter());
+    for (idx, (&in_slot, &out_slot)) in all_inputs.zip(output_slots.iter()).enumerate() {
+        let p_owner = param_slots.get(idx % groups).copied().unwrap_or(in_slot);
+        if !seen_inputs.insert(in_slot) {
+            return Err(LibTpuError::whole_step_training_donation_error(
+                fw_name,
+                h_u32,
+                p_owner.0,
+                in_slot.0,
+                format!("Duplicate donated input parameter/state slot {}", in_slot.0),
+            ));
+        }
+        if !seen_outputs.insert(out_slot) {
+            return Err(LibTpuError::whole_step_training_donation_error(
+                fw_name,
+                h_u32,
+                p_owner.0,
+                in_slot.0,
+                format!("Conflicting donated output alias target {}", out_slot.0),
+            ));
+        }
+        pairs.push(BufferDonationPair::new(in_slot, out_slot, true));
+    }
+    Ok(WholeStepDonationPlan {
+        schedule,
+        hidden_dim,
+        donation_pairs: pairs,
+    })
+}
+
+/// Applies a fused whole-step `AdamW` update over `FP32` master weights and `BF16` gradients.
+///
+/// Emits IEEE-754 RNE `BF16` weights directly into `packed_bf16_out` without intermediate `1.5 GiB`
+/// transient `BF16` copies (`MasterWeightPrecisionPolicy::Fp32MasterFusedCastIntoPack` or
+/// `Bf16InPlaceWithKahanComp`).
+///
+/// # Arguments
+///
+/// * `policy` - [`MasterWeightPrecisionPolicy`] controlling `FP32` master vs. Kahan-compensated `BF16`.
+/// * `hparams` - Validated [`FusedOptimizerHyperparams`].
+/// * `master_param_f32` - Mutable `FP32` master parameter buffer.
+/// * `kahan_comp_f32` - Mutable Kahan rounding compensation buffer (`len == master_param_f32.len()`).
+/// * `grad_bf16_bits` - Raw 16-bit `BF16` gradient words (`len == master_param_f32.len()`).
+/// * `exp_avg_f32` - Mutable `FP32` first-moment buffer.
+/// * `exp_avg_sq_f32` - Mutable `FP32` second-moment buffer.
+/// * `packed_bf16_out` - Destination 16-bit `BF16` panel weight buffer updated in place.
+///
+/// # Errors
+///
+/// Returns [`LibTpuError::AutodiffBackwardFusionError`] if slice lengths mismatch or hyperparameters are invalid.
+#[allow(clippy::too_many_arguments)]
+pub fn eval_fp32_master_fused_cast_adamw_step(
+    policy: MasterWeightPrecisionPolicy,
+    hparams: &FusedOptimizerHyperparams,
+    master_param_f32: &mut [f32],
+    kahan_comp_f32: &mut [f32],
+    grad_bf16_bits: &[u16],
+    exp_avg_f32: &mut [f32],
+    exp_avg_sq_f32: &mut [f32],
+    packed_bf16_out: &mut [u16],
+) -> LibTpuResult<()> {
+    let n = master_param_f32.len();
+    if n == 0
+        || kahan_comp_f32.len() != n
+        || grad_bf16_bits.len() != n
+        || exp_avg_f32.len() != n
+        || exp_avg_sq_f32.len() != n
+        || packed_bf16_out.len() != n
+        || !hparams.lr.is_finite()
+        || hparams.lr <= 0.0_f32
+        || !(0.0_f32..1.0_f32).contains(&hparams.beta1)
+        || !(0.0_f32..1.0_f32).contains(&hparams.beta2)
+        || !hparams.eps.is_finite()
+        || hparams.eps <= 0.0_f32
+        || hparams.step == 0
+    {
+        return Err(LibTpuError::autodiff_backward_fusion_error(
+            "FusedOptimizerStepPass",
+            String::from("eval_fp32_master_fused_cast_adamw_step"),
+            n,
+            1,
+            String::from("Invalid hyperparameters or mismatched FP32-master AdamW slice lengths"),
+        ));
+    }
+    let step_i32 = i32::try_from(hparams.step).unwrap_or(i32::MAX);
+    let bc1 = 1.0_f32 - hparams.beta1.powi(step_i32);
+    let bc2 = 1.0_f32 - hparams.beta2.powi(step_i32);
+    let wd_factor = hparams.lr.mul_add(-hparams.weight_decay, 1.0_f32);
+
+    for (((((p, comp), &g_u16), m), v), out_bf16) in master_param_f32
+        .iter_mut()
+        .zip(kahan_comp_f32.iter_mut())
+        .zip(grad_bf16_bits.iter())
+        .zip(exp_avg_f32.iter_mut())
+        .zip(exp_avg_sq_f32.iter_mut())
+        .zip(packed_bf16_out.iter_mut())
+    {
+        let g = f32::from_bits(u32::from(g_u16) << 16);
+        *m = hparams.beta1.mul_add(*m, (1.0_f32 - hparams.beta1) * g);
+        *v = hparams.beta2.mul_add(*v, (1.0_f32 - hparams.beta2) * g * g);
+        let delta = hparams.lr * ((*m) / bc1) / (((*v) / bc2).sqrt() + hparams.eps);
+        match policy {
+            MasterWeightPrecisionPolicy::Fp32MasterFusedCastIntoPack => {
+                let next_p = (*p).mul_add(wd_factor, -delta);
+                *p = next_p;
+                *out_bf16 = f32_to_bf16_rne_bits(next_p);
+            }
+            MasterWeightPrecisionPolicy::Bf16InPlaceWithKahanComp => {
+                let decayed = (*p) * wd_factor;
+                let y = -delta - *comp;
+                let exact = decayed + y;
+                let bf16_bits = f32_to_bf16_rne_bits(exact);
+                let quantized = f32::from_bits(u32::from(bf16_bits) << 16);
+                *comp = (quantized - decayed) - y;
+                *p = quantized;
+                *out_bf16 = bf16_bits;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Converts an IEEE-754 `f32` value to round-to-nearest-even (`RNE`) `bf16` raw 16-bit representation.
+///
+/// # Arguments
+///
+/// * `val` - Input `f32` scalar.
+#[inline]
+fn f32_to_bf16_rne_bits(val: f32) -> u16 {
+    let bits = val.to_bits();
+    if (bits & 0x7F80_0000) == 0x7F80_0000 && (bits & 0x007F_FFFF) != 0 {
+        return u16::try_from((bits >> 16) | 0x0040).unwrap_or(0x7FC0);
+    }
+    let lsb = (bits >> 16) & 1;
+    let rounded = bits.wrapping_add(0x7FFF_u32 + lsb);
+    u16::try_from(rounded >> 16).unwrap_or(0)
+}
+
+/// Evaluates fused TensorFlow `ReluGrad`, dual `MatMul` backward, `CrossReplicaSum`, and `AdamW`.
+///
+/// Implements `WholeStepFusionScheduleKind::TfXlaJitCrossReplicaAdamW` by sharing register-resident
+/// `dHidden` across `dSeeded = dHidden @ W1^T` and `dW1 = Seeded^T @ dHidden`.
+///
+/// # Arguments
+///
+/// * `hparams` - Validated [`FusedOptimizerHyperparams`].
+/// * `seeded_act` - Forward MLP input activations `[num_tokens, hidden_dim]`.
+/// * `pre_relu_hidden` - Pre-`ReLU` `seeded_act @ W1` tensor `[num_tokens, hidden_dim]`.
+/// * `upstream_dy` - Upstream gradient wrt `ReLU` output `[num_tokens, hidden_dim]`.
+/// * `replica_grad_scale` - Cross-replica gradient scale (`1.0 / num_replicas`, `> 0.0`).
+/// * `w1_f32` - Mutable `FP32` weight matrix `[hidden_dim, hidden_dim]` updated in place.
+/// * `w1_m` - Mutable `FP32` first-moment buffer `[hidden_dim, hidden_dim]`.
+/// * `w1_v` - Mutable `FP32` second-moment buffer `[hidden_dim, hidden_dim]`.
+/// * `num_tokens` - Per-replica token count (`>= 1`).
+/// * `hidden_dim` - Model hidden dimension `H` (`>= 1`).
+///
+/// # Errors
+///
+/// Returns [`LibTpuError::AutodiffBackwardFusionError`] if dimensions are zero or slices are truncated.
+#[allow(clippy::too_many_arguments)]
+pub fn eval_tf_xla_jit_fused_relu_dual_grad_cross_replica_adamw(
+    hparams: &FusedOptimizerHyperparams,
+    seeded_act: &[f32],
+    pre_relu_hidden: &[f32],
+    upstream_dy: &[f32],
+    replica_grad_scale: f32,
+    w1_f32: &mut [f32],
+    w1_m: &mut [f32],
+    w1_v: &mut [f32],
+    num_tokens: usize,
+    hidden_dim: usize,
+) -> LibTpuResult<Vec<f32>> {
+    let act_len = num_tokens.saturating_mul(hidden_dim);
+    let w_len = hidden_dim.saturating_mul(hidden_dim);
+    if num_tokens == 0
+        || hidden_dim == 0
+        || !replica_grad_scale.is_finite()
+        || replica_grad_scale <= 0.0_f32
+        || seeded_act.len() < act_len
+        || pre_relu_hidden.len() < act_len
+        || upstream_dy.len() < act_len
+        || w1_f32.len() != w_len
+        || w1_m.len() != w_len
+        || w1_v.len() != w_len
+    {
+        return Err(LibTpuError::autodiff_backward_fusion_error(
+            "MegatronTpBackwardFusionPass",
+            String::from("eval_tf_xla_jit_fused_relu_dual_grad_cross_replica_adamw"),
+            hidden_dim,
+            num_tokens,
+            String::from("Invalid replica_grad_scale or truncated TF XLA_TPU_JIT MLP buffer"),
+        ));
+    }
+    let mut d_seeded = vec![0.0_f32; act_len];
+    let mut dw1 = vec![0.0_f32; w_len];
+    let mut d_hidden_row = vec![0.0_f32; hidden_dim];
+
+    for tok in 0..num_tokens {
+        let off = tok * hidden_dim;
+        let pre_row = pre_relu_hidden.get(off..off + hidden_dim).unwrap_or(&[]);
+        let upstream_row = upstream_dy.get(off..off + hidden_dim).unwrap_or(&[]);
+        for ((&pre_v, &dy_v), dh_slot) in pre_row
+            .iter()
+            .zip(upstream_row.iter())
+            .zip(d_hidden_row.iter_mut())
+        {
+            *dh_slot = if pre_v > 0.0_f32 {
+                dy_v * replica_grad_scale
+            } else {
+                0.0_f32
+            };
+        }
+        let s_row = seeded_act.get(off..off + hidden_dim).unwrap_or(&[]);
+        let grad_seeded_row = d_seeded.get_mut(off..off + hidden_dim).unwrap_or(&mut []);
+        for ((i, &sv), ds_slot) in s_row.iter().enumerate().zip(grad_seeded_row.iter_mut()) {
+            let w_off = i * hidden_dim;
+            let w_row = w1_f32.get(w_off..w_off + hidden_dim).unwrap_or(&[]);
+            let grad_weight_row = dw1.get_mut(w_off..w_off + hidden_dim).unwrap_or(&mut []);
+            let mut acc_dx = 0.0_f32;
+            for ((&dh, &wv), dw_slot) in d_hidden_row
+                .iter()
+                .zip(w_row.iter())
+                .zip(grad_weight_row.iter_mut())
+            {
+                acc_dx = dh.mul_add(wv, acc_dx);
+                *dw_slot = sv.mul_add(dh, *dw_slot);
+            }
+            *ds_slot = acc_dx;
+        }
+    }
+    apply_fused_optimizer_step_in_place(hparams, w1_f32, w1_m, w1_v, &dw1)?;
+    Ok(d_seeded)
+}
+
+/// Reduces `replica_slices` via a balanced pairwise binary tree (`(r0 + r1) + (r2 + r3)`).
+///
+/// # Arguments
+///
+/// * `replica_slices` - Non-empty slice of equal-length per-replica `f32` buffers.
+///
+/// # Errors
+///
+/// Returns [`LibTpuError::AutodiffBackwardFusionError`] if `replica_slices` is empty or lengths differ.
+pub fn reduce_replicas_binary_tree_f32(replica_slices: &[&[f32]]) -> LibTpuResult<Vec<f32>> {
+    let Some(&first) = replica_slices.first() else {
+        return Err(LibTpuError::autodiff_backward_fusion_error(
+            "MegatronTpBackwardFusionPass",
+            String::from("reduce_replicas_binary_tree_f32"),
+            0,
+            0,
+            String::from("replica_slices cannot be empty"),
+        ));
+    };
+    let elem_len = first.len();
+    if replica_slices.iter().any(|s| s.len() != elem_len) {
+        return Err(LibTpuError::autodiff_backward_fusion_error(
+            "MegatronTpBackwardFusionPass",
+            String::from("reduce_replicas_binary_tree_f32"),
+            elem_len,
+            replica_slices.len(),
+            String::from("Mismatched per-replica buffer lengths in binary-tree AllReduce"),
+        ));
+    }
+    let mut level: Vec<Vec<f32>> = replica_slices.iter().map(|s| s.to_vec()).collect();
+    while level.len() > 1 {
+        let mut next_level = Vec::with_capacity(level.len().div_ceil(2));
+        let mut iter = level.into_iter();
+        while let Some(mut left) = iter.next() {
+            if let Some(right) = iter.next() {
+                for (l_val, &r_val) in left.iter_mut().zip(right.iter()) {
+                    *l_val += r_val;
+                }
+            }
+            next_level.push(left);
+        }
+        level = next_level;
+    }
+    Ok(level.into_iter().next().unwrap_or_default())
+}
+
+/// Graduates lowered `MegatronTpBackwardFusionPass` contractions onto ungated `MXU0..3` silicon.
+///
+/// Pairs `DualGemmBackwardKind` with `AsyncDmaSlot` peer-HBM ICI `AllReduce` rings when
+/// `security_state` is `PreUngatedWarmSilicon` or `AuthenticatedBareMetal`.
+///
+/// # Arguments
+///
+/// * `security_state` - Active [`HibSiliconSecurityState`].
+/// * `dual_gemm_kind` - Lowered [`DualGemmBackwardKind`] schedule.
+/// * `hidden_dim` - Validated [`LlmHiddenDimension`].
+/// * `ici_sync_flag_id` - Hardware `SyncFlag` index for overlapped peer-HBM ICI ring completion.
+#[must_use]
+pub const fn lower_megatron_tp_backward_silicon_vliw(
+    security_state: HibSiliconSecurityState,
+    dual_gemm_kind: DualGemmBackwardKind,
+    hidden_dim: LlmHiddenDimension,
+    ici_sync_flag_id: u32,
+) -> MegatronBackwardSiliconVliwSchedule {
+    let _ = hidden_dim;
+    let silicon_mxu_active = !matches!(
+        security_state,
+        HibSiliconSecurityState::HypervisorGatedGuest
+    );
+    let active_mxu_count = if silicon_mxu_active { 4 } else { 0 };
+    MegatronBackwardSiliconVliwSchedule {
+        security_state,
+        dual_gemm_kind,
+        active_mxu_count,
+        silicon_mxu_active,
+        ici_ring_dma_slot: AsyncDmaSlot {
+            dma_opcode: 3,
+            src_space: 1,
+            dst_space: 0,
+            collective_op: 1,
+            sync_flag_id: ici_sync_flag_id,
+        },
     }
 }
 
@@ -1366,6 +1769,7 @@ mod tests {
 
     /// Exercises remaining guard combinations in `run_on_hlo_module` and `analyze_framework_backward_bundles`.
     #[test]
+    #[allow(clippy::too_many_lines)]
     fn test_megatron_tp_bwd_select_rsqrt_and_donation_guard_branches() -> LibTpuResult<()> {
         let mut hlo = HloModuleProto {
             name: String::from("select_before_max"),
@@ -1449,6 +1853,429 @@ mod tests {
         );
         assert_eq!(opt_no_match.fused_parameter_groups, 0);
         assert_eq!(opt_no_match.donation_pairs.len(), 0);
+
+        // Whole-step donation planning across all 3 frameworks + alias conflict branches
+        let h_dim = LlmHiddenDimension::new(4096)?;
+        for sched in [
+            WholeStepFusionScheduleKind::JaxShardMapValueAndGradAdamW,
+            WholeStepFusionScheduleKind::TorchDynamoAotAutogradAdamW,
+            WholeStepFusionScheduleKind::TfXlaJitCrossReplicaAdamW,
+        ] {
+            let plan = plan_whole_step_training_donations(
+                sched,
+                h_dim,
+                &[ParameterSlotIndex(0), ParameterSlotIndex(1)],
+                &[ParameterSlotIndex(2), ParameterSlotIndex(3)],
+                &[ParameterSlotIndex(4), ParameterSlotIndex(5)],
+                &[
+                    OutputSlotIndex(1),
+                    OutputSlotIndex(2),
+                    OutputSlotIndex(3),
+                    OutputSlotIndex(4),
+                    OutputSlotIndex(5),
+                    OutputSlotIndex(6),
+                ],
+            )?;
+            assert_eq!(plan.schedule, sched);
+            assert_eq!(plan.donation_pairs.len(), 6);
+        }
+        assert!(matches!(
+            plan_whole_step_training_donations(
+                WholeStepFusionScheduleKind::JaxShardMapValueAndGradAdamW,
+                h_dim,
+                &[],
+                &[],
+                &[],
+                &[],
+            ),
+            Err(LibTpuError::WholeStepTrainingDonationError(_))
+        ));
+        assert!(matches!(
+            plan_whole_step_training_donations(
+                WholeStepFusionScheduleKind::TorchDynamoAotAutogradAdamW,
+                h_dim,
+                &[ParameterSlotIndex(0)],
+                &[ParameterSlotIndex(1)],
+                &[ParameterSlotIndex(1)],
+                &[OutputSlotIndex(0), OutputSlotIndex(1), OutputSlotIndex(2)],
+            ),
+            Err(LibTpuError::WholeStepTrainingDonationError(_))
+        ));
+        assert!(matches!(
+            plan_whole_step_training_donations(
+                WholeStepFusionScheduleKind::TfXlaJitCrossReplicaAdamW,
+                h_dim,
+                &[ParameterSlotIndex(0)],
+                &[ParameterSlotIndex(1)],
+                &[ParameterSlotIndex(2)],
+                &[OutputSlotIndex(0), OutputSlotIndex(0), OutputSlotIndex(1)],
+            ),
+            Err(LibTpuError::WholeStepTrainingDonationError(_))
+        ));
+        for (m_slots, v_slots, o_slots) in [
+            (
+                &[] as &[ParameterSlotIndex],
+                &[ParameterSlotIndex(2)] as &[ParameterSlotIndex],
+                &[OutputSlotIndex(0), OutputSlotIndex(1), OutputSlotIndex(2)]
+                    as &[OutputSlotIndex],
+            ),
+            (
+                &[ParameterSlotIndex(1)],
+                &[],
+                &[OutputSlotIndex(0), OutputSlotIndex(1), OutputSlotIndex(2)],
+            ),
+            (
+                &[ParameterSlotIndex(1)],
+                &[ParameterSlotIndex(2)],
+                &[OutputSlotIndex(0), OutputSlotIndex(1)],
+            ),
+        ] {
+            assert!(matches!(
+                plan_whole_step_training_donations(
+                    WholeStepFusionScheduleKind::JaxShardMapValueAndGradAdamW,
+                    h_dim,
+                    &[ParameterSlotIndex(0)],
+                    m_slots,
+                    v_slots,
+                    o_slots,
+                ),
+                Err(LibTpuError::WholeStepTrainingDonationError(_))
+            ));
+        }
+
+        // MasterWeightPrecisionPolicy fused FP32-master -> BF16 RNE & Kahan compensation
+        let adamw_hp = FusedOptimizerHyperparams {
+            kind: FusedOptimizerKind::AdamW,
+            lr: 1.0e-3,
+            beta1: 0.9,
+            beta2: 0.999,
+            eps: 1.0e-8,
+            weight_decay: 1.0e-2,
+            step: 1,
+        };
+        let mut master_p = [1.0_f32, -0.5, 0.25, -0.125];
+        let mut kahan_c = [0.0_f32; 4];
+        let grad_bf16 = [
+            0x3DCC_CCCD_u32 >> 16,
+            0xBE4C_CCCD_u32 >> 16,
+            0x3E80_0000_u32 >> 16,
+            0,
+        ];
+        let grad_bf16_u16: Vec<u16> = grad_bf16
+            .iter()
+            .map(|&w| u16::try_from(w).unwrap_or(0))
+            .collect();
+        let mut exp_m = [0.0_f32; 4];
+        let mut exp_v = [0.0_f32; 4];
+        let mut packed_bf16 = [0_u16; 4];
+        eval_fp32_master_fused_cast_adamw_step(
+            MasterWeightPrecisionPolicy::Fp32MasterFusedCastIntoPack,
+            &adamw_hp,
+            &mut master_p,
+            &mut kahan_c,
+            &grad_bf16_u16,
+            &mut exp_m,
+            &mut exp_v,
+            &mut packed_bf16,
+        )?;
+        assert_ne!(packed_bf16[0], 0);
+        eval_fp32_master_fused_cast_adamw_step(
+            MasterWeightPrecisionPolicy::Bf16InPlaceWithKahanComp,
+            &adamw_hp,
+            &mut master_p,
+            &mut kahan_c,
+            &grad_bf16_u16,
+            &mut exp_m,
+            &mut exp_v,
+            &mut packed_bf16,
+        )?;
+        assert!(
+            eval_fp32_master_fused_cast_adamw_step(
+                MasterWeightPrecisionPolicy::Fp32MasterFusedCastIntoPack,
+                &adamw_hp,
+                &mut [],
+                &mut [],
+                &[],
+                &mut [],
+                &mut [],
+                &mut [],
+            )
+            .is_err()
+        );
+        assert_eq!(f32_to_bf16_rne_bits(f32::INFINITY), 0x7F80);
+        assert_eq!(f32_to_bf16_rne_bits(f32::NAN) & 0x7FC0, 0x7FC0);
+        assert!(
+            eval_fp32_master_fused_cast_adamw_step(
+                MasterWeightPrecisionPolicy::Fp32MasterFusedCastIntoPack,
+                &adamw_hp,
+                &mut master_p,
+                &mut [0.0_f32; 2],
+                &grad_bf16_u16,
+                &mut exp_m,
+                &mut exp_v,
+                &mut packed_bf16,
+            )
+            .is_err()
+        );
+        assert!(
+            eval_fp32_master_fused_cast_adamw_step(
+                MasterWeightPrecisionPolicy::Fp32MasterFusedCastIntoPack,
+                &adamw_hp,
+                &mut master_p,
+                &mut kahan_c,
+                &[0_u16; 2],
+                &mut exp_m,
+                &mut exp_v,
+                &mut packed_bf16,
+            )
+            .is_err()
+        );
+        assert!(
+            eval_fp32_master_fused_cast_adamw_step(
+                MasterWeightPrecisionPolicy::Fp32MasterFusedCastIntoPack,
+                &adamw_hp,
+                &mut master_p,
+                &mut kahan_c,
+                &grad_bf16_u16,
+                &mut [0.0_f32; 2],
+                &mut exp_v,
+                &mut packed_bf16,
+            )
+            .is_err()
+        );
+        assert!(
+            eval_fp32_master_fused_cast_adamw_step(
+                MasterWeightPrecisionPolicy::Fp32MasterFusedCastIntoPack,
+                &adamw_hp,
+                &mut master_p,
+                &mut kahan_c,
+                &grad_bf16_u16,
+                &mut exp_m,
+                &mut [0.0_f32; 2],
+                &mut packed_bf16,
+            )
+            .is_err()
+        );
+        assert!(
+            eval_fp32_master_fused_cast_adamw_step(
+                MasterWeightPrecisionPolicy::Fp32MasterFusedCastIntoPack,
+                &adamw_hp,
+                &mut master_p,
+                &mut kahan_c,
+                &grad_bf16_u16,
+                &mut exp_m,
+                &mut exp_v,
+                &mut [0_u16; 2],
+            )
+            .is_err()
+        );
+        for bad_hp in [
+            FusedOptimizerHyperparams {
+                lr: f32::NAN,
+                ..adamw_hp
+            },
+            FusedOptimizerHyperparams {
+                lr: 0.0,
+                ..adamw_hp
+            },
+            FusedOptimizerHyperparams {
+                beta1: 1.0,
+                ..adamw_hp
+            },
+            FusedOptimizerHyperparams {
+                beta2: -0.1,
+                ..adamw_hp
+            },
+            FusedOptimizerHyperparams {
+                eps: f32::INFINITY,
+                ..adamw_hp
+            },
+            FusedOptimizerHyperparams {
+                eps: 0.0,
+                ..adamw_hp
+            },
+            FusedOptimizerHyperparams {
+                step: 0,
+                ..adamw_hp
+            },
+        ] {
+            assert!(
+                eval_fp32_master_fused_cast_adamw_step(
+                    MasterWeightPrecisionPolicy::Fp32MasterFusedCastIntoPack,
+                    &bad_hp,
+                    &mut master_p,
+                    &mut kahan_c,
+                    &grad_bf16_u16,
+                    &mut exp_m,
+                    &mut exp_v,
+                    &mut packed_bf16,
+                )
+                .is_err()
+            );
+        }
+
+        // TensorFlow XLA JIT ReluGrad + Dual MatMul + CrossReplicaSum + AdamW
+        let seeded = [0.5_f32, -0.25, 0.75, 0.1];
+        let pre_relu = [0.4_f32, -0.1, 0.3, 0.2];
+        let dy = [0.2_f32, 0.5, -0.3, 0.4];
+        let mut w1 = [0.3_f32, -0.2, 0.1, 0.4];
+        let mut w1_m = [0.0_f32; 4];
+        let mut w1_v = [0.0_f32; 4];
+        let d_seeded = eval_tf_xla_jit_fused_relu_dual_grad_cross_replica_adamw(
+            &adamw_hp, &seeded, &pre_relu, &dy, 0.25, &mut w1, &mut w1_m, &mut w1_v, 2, 2,
+        )?;
+        assert_eq!(d_seeded.len(), 4);
+        assert!(
+            eval_tf_xla_jit_fused_relu_dual_grad_cross_replica_adamw(
+                &adamw_hp, &seeded, &pre_relu, &dy, 0.0, &mut w1, &mut w1_m, &mut w1_v, 0, 2,
+            )
+            .is_err()
+        );
+        assert!(
+            eval_tf_xla_jit_fused_relu_dual_grad_cross_replica_adamw(
+                &adamw_hp, &seeded, &pre_relu, &dy, 0.25, &mut w1, &mut w1_m, &mut w1_v, 2, 0,
+            )
+            .is_err()
+        );
+        assert!(
+            eval_tf_xla_jit_fused_relu_dual_grad_cross_replica_adamw(
+                &adamw_hp,
+                &seeded,
+                &pre_relu,
+                &dy,
+                f32::NAN,
+                &mut w1,
+                &mut w1_m,
+                &mut w1_v,
+                2,
+                2,
+            )
+            .is_err()
+        );
+        assert!(
+            eval_tf_xla_jit_fused_relu_dual_grad_cross_replica_adamw(
+                &adamw_hp, &seeded, &pre_relu, &dy, 0.0, &mut w1, &mut w1_m, &mut w1_v, 2, 2,
+            )
+            .is_err()
+        );
+        assert!(
+            eval_tf_xla_jit_fused_relu_dual_grad_cross_replica_adamw(
+                &adamw_hp,
+                &[0.1_f32; 2],
+                &pre_relu,
+                &dy,
+                0.25,
+                &mut w1,
+                &mut w1_m,
+                &mut w1_v,
+                2,
+                2,
+            )
+            .is_err()
+        );
+        assert!(
+            eval_tf_xla_jit_fused_relu_dual_grad_cross_replica_adamw(
+                &adamw_hp,
+                &seeded,
+                &[0.1_f32; 2],
+                &dy,
+                0.25,
+                &mut w1,
+                &mut w1_m,
+                &mut w1_v,
+                2,
+                2,
+            )
+            .is_err()
+        );
+        assert!(
+            eval_tf_xla_jit_fused_relu_dual_grad_cross_replica_adamw(
+                &adamw_hp,
+                &seeded,
+                &pre_relu,
+                &[0.1_f32; 2],
+                0.25,
+                &mut w1,
+                &mut w1_m,
+                &mut w1_v,
+                2,
+                2,
+            )
+            .is_err()
+        );
+        assert!(
+            eval_tf_xla_jit_fused_relu_dual_grad_cross_replica_adamw(
+                &adamw_hp,
+                &seeded,
+                &pre_relu,
+                &dy,
+                0.25,
+                &mut [0.0_f32; 2],
+                &mut w1_m,
+                &mut w1_v,
+                2,
+                2,
+            )
+            .is_err()
+        );
+        assert!(
+            eval_tf_xla_jit_fused_relu_dual_grad_cross_replica_adamw(
+                &adamw_hp,
+                &seeded,
+                &pre_relu,
+                &dy,
+                0.25,
+                &mut w1,
+                &mut [0.0_f32; 2],
+                &mut w1_v,
+                2,
+                2,
+            )
+            .is_err()
+        );
+        assert!(
+            eval_tf_xla_jit_fused_relu_dual_grad_cross_replica_adamw(
+                &adamw_hp,
+                &seeded,
+                &pre_relu,
+                &dy,
+                0.25,
+                &mut w1,
+                &mut w1_m,
+                &mut [0.0_f32; 2],
+                2,
+                2,
+            )
+            .is_err()
+        );
+
+        // Binary-tree replica reduction + silicon VLIW graduation descriptors
+        let r0 = [1.0_f32, 2.0];
+        let r1 = [3.0_f32, 4.0];
+        let r2 = [5.0_f32, 6.0];
+        let r3 = [7.0_f32, 8.0];
+        let reduced4 = reduce_replicas_binary_tree_f32(&[&r0, &r1, &r2, &r3])?;
+        assert_eq!(reduced4, vec![16.0, 20.0]);
+        let reduced3 = reduce_replicas_binary_tree_f32(&[&r0, &r1, &r2])?;
+        assert_eq!(reduced3, vec![9.0, 12.0]);
+        assert!(reduce_replicas_binary_tree_f32(&[]).is_err());
+        assert!(reduce_replicas_binary_tree_f32(&[&r0, &[1.0_f32]]).is_err());
+
+        let vliw_guest = lower_megatron_tp_backward_silicon_vliw(
+            HibSiliconSecurityState::HypervisorGatedGuest,
+            DualGemmBackwardKind::SwiGluGateUpDualGrad,
+            h_dim,
+            4,
+        );
+        assert!(!vliw_guest.silicon_mxu_active);
+        let vliw_silicon = lower_megatron_tp_backward_silicon_vliw(
+            HibSiliconSecurityState::AuthenticatedBareMetal,
+            DualGemmBackwardKind::InputAndWeightGradSharedDy,
+            h_dim,
+            4,
+        );
+        assert!(vliw_silicon.silicon_mxu_active);
+        assert_eq!(vliw_silicon.ici_ring_dma_slot.dma_opcode, 3);
         Ok(())
     }
 }

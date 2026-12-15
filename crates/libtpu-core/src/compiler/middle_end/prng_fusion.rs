@@ -13,7 +13,8 @@ use crate::compiler::ast::{AstModule, AstOpKind, AstOperation, AstRegion};
 use crate::compiler::llo::{THREEFRY2X32_PARITY, THREEFRY2X32_ROTATIONS};
 use crate::compiler::middle_end::legalize_and_simplify::SsaSlotDefUseCsr;
 use crate::compiler::opcode::{
-    InstructionAttrs, PrngKeyInputMode, RngDistributionFusionAttr, TpuInstructionBundle, TpuOpCode,
+    InstructionAttrs, PrngKeyInputMode, RngDistributionFusionAttr, ThreefryStreamCombineMode,
+    TpuInstructionBundle, TpuOpCode,
 };
 use crate::proto::HloModuleProto;
 use crate::types::{ElementType, SsaValueId};
@@ -101,10 +102,14 @@ struct ThreefryCoreMatch {
     output_elems: usize,
     /// True when counters come from `iota(output_elems)` (with optional `[0]` pad for odd `N`).
     iota_counters: bool,
-    /// Bundle index producing the planar `u32` output stream (`Concatenate` or `Slice`).
+    /// Bundle index producing the planar or `PartitionableXor` `u32` output stream.
     planar_bundle_idx: usize,
     /// True if matched from a rolled `While` loop, false if from an unrolled 20-round DAG.
     is_rolled: bool,
+    /// Counter-pair & output-lane combination mode (`PlanarConcat` vs. `PartitionableXor`).
+    stream_mode: ThreefryStreamCombineMode,
+    /// True when produced by `Concatenate(bcast(y0), bcast(y1), dim=1)` (`_threefry_split`).
+    is_interleaved_split: bool,
 }
 
 /// Internal matched `jax.random.uniform` descriptor indexed by its `F32` output register slot.
@@ -504,12 +509,21 @@ impl PrngBitwiseFusionPass {
             return;
         }
         for (cat_idx, cat_b) in bundles.iter().enumerate() {
-            if cat_b.opcode != TpuOpCode::Concatenate || out_cores.contains_key(&cat_b.output_slot)
+            if !matches!(cat_b.opcode, TpuOpCode::Concatenate | TpuOpCode::XorBytes)
+                || out_cores.contains_key(&cat_b.output_slot)
             {
                 continue;
             }
-            let [y0, y1] = *cat_b.operand_slots.as_slice() else {
+            let [raw_y0, raw_y1] = *cat_b.operand_slots.as_slice() else {
                 continue;
+            };
+            let (y0, y1) = if cat_b.opcode == TpuOpCode::Concatenate {
+                (
+                    peel_views(bundles, def_map, raw_y0),
+                    peel_views(bundles, def_map, raw_y1),
+                )
+            } else {
+                (raw_y0, raw_y1)
             };
             let Some((k0_slot, k1_slot)) =
                 match_unrolled_round20_outputs(bundles, def_map, &ks2_to_pair, y0, y1)
@@ -778,10 +792,7 @@ impl PrngBitwiseFusionPass {
                 let Some(ei_b) = def_bundle(bundles, def_map, erfinv_cand) else {
                     continue;
                 };
-                if ei_b.opcode != TpuOpCode::ErfInv {
-                    continue;
-                }
-                let Some(&u_slot) = ei_b.operand_slots.first() else {
+                let Some(u_slot) = extract_erfinv_input_slot(bundles, def_map, ei_b) else {
                     continue;
                 };
                 if let Some(u_match) = uniforms.get(&u_slot)
@@ -903,6 +914,7 @@ impl PrngBitwiseFusionPass {
             bundles.get_mut(conv_idx).into_iter().for_each(|b| {
                 b.opcode = TpuOpCode::Threefry2x32Fused;
                 b.operand_slots.clone_from(&core.key_operands);
+                b.attrs.prng_stream_mode = core.stream_mode;
                 b.attrs.prng_fusion = Some(RngDistributionFusionAttr::KeySplit {
                     key_mode: core.key_mode,
                     num_keys: core.half_lanes,
@@ -923,21 +935,36 @@ impl PrngBitwiseFusionPass {
         for (planar_idx, core) in unique_unclaimed {
             claimed_cores.insert(planar_idx);
             record_core_kind(&core, report);
-            bundles.get_mut(planar_idx).into_iter().for_each(|b| {
-                let mut ops = core.key_operands.clone();
-                if !core.iota_counters {
-                    ops.push(core.c0_slot);
-                    ops.push(core.c1_slot);
-                }
-                b.opcode = TpuOpCode::Threefry2x32Fused;
-                b.operand_slots = ops;
-                b.attrs.prng_fusion = Some(RngDistributionFusionAttr::RawBits {
-                    key_mode: core.key_mode,
-                    half_lanes: core.half_lanes,
-                    output_elems: core.output_elems,
-                    iota_counters: core.iota_counters,
+            if core.is_interleaved_split && core.iota_counters {
+                report.key_splits_fused = report.key_splits_fused.saturating_add(1);
+                bundles.get_mut(planar_idx).into_iter().for_each(|b| {
+                    b.opcode = TpuOpCode::Threefry2x32Fused;
+                    b.operand_slots.clone_from(&core.key_operands);
+                    b.attrs.prng_stream_mode = core.stream_mode;
+                    b.attrs.prng_fusion = Some(RngDistributionFusionAttr::KeySplit {
+                        key_mode: core.key_mode,
+                        num_keys: core.half_lanes,
+                        convert_to_f32: false,
+                    });
                 });
-            });
+            } else {
+                bundles.get_mut(planar_idx).into_iter().for_each(|b| {
+                    let mut ops = core.key_operands.clone();
+                    if !core.iota_counters {
+                        ops.push(core.c0_slot);
+                        ops.push(core.c1_slot);
+                    }
+                    b.opcode = TpuOpCode::Threefry2x32Fused;
+                    b.operand_slots = ops;
+                    b.attrs.prng_stream_mode = core.stream_mode;
+                    b.attrs.prng_fusion = Some(RngDistributionFusionAttr::RawBits {
+                        key_mode: core.key_mode,
+                        half_lanes: core.half_lanes,
+                        output_elems: core.output_elems,
+                        iota_counters: core.iota_counters,
+                    });
+                });
+            }
         }
     }
 }
@@ -999,7 +1026,8 @@ fn const_u32_vec(
     Some(decode_le_u32_vec(b.attrs.constant_payload()))
 }
 
-/// Extracts a uniform scalar `u32` constant from `slot` if all lanes match.
+/// Extracts a uniform scalar `u32` constant from `slot` (supporting both 32-bit and 64-bit integer
+/// constant literals) if all lanes match.
 ///
 /// # Arguments
 ///
@@ -1011,7 +1039,27 @@ fn const_u32_scalar(
     def_map: &SsaSlotDefUseCsr,
     slot: usize,
 ) -> Option<u32> {
-    let vals = const_u32_vec(bundles, def_map, slot)?;
+    let b = def_bundle(bundles, def_map, slot)?;
+    if b.opcode != TpuOpCode::Constant || !b.attrs.has_constant_payload() {
+        return None;
+    }
+    if b.attrs
+        .output_shape
+        .as_ref()
+        .is_some_and(|s| matches!(s.element_type, ElementType::S64 | ElementType::U64))
+    {
+        let raw = b.attrs.constant_payload();
+        let mut chunks = raw.chunks_exact(8).map(|c| {
+            let arr = <[u8; 8]>::try_from(c).unwrap_or([0; 8]);
+            u64::from_le_bytes(arr)
+        });
+        let first = chunks.next()?;
+        return chunks
+            .all(|v| v == first)
+            .then(|| u32::try_from(first).ok())
+            .flatten();
+    }
+    let vals = decode_le_u32_vec(b.attrs.constant_payload());
     let &first = vals.first()?;
     vals.iter().all(|&v| v == first).then_some(first)
 }
@@ -1306,6 +1354,128 @@ fn match_prng_key_from_seed(
     (seed_hi == seed_lo).then_some(seed_hi)
 }
 
+/// Resolves the input `uniform` slot feeding either a primitive [`TpuOpCode::ErfInv`] bundle or
+/// JAX `0.12+`'s inlined rational-polynomial `erf_inv` (`Select(_, NaN, Select(_, Mul(u, +Inf), _))`).
+///
+/// # Arguments
+///
+/// * `bundles` - Slice of [`TpuInstructionBundle`]s.
+/// * `def_map` - Slot definition map.
+/// * `ei_b` - Candidate `ErfInv` or outer `Select` [`TpuInstructionBundle`].
+fn extract_erfinv_input_slot(
+    bundles: &[TpuInstructionBundle],
+    def_map: &SsaSlotDefUseCsr,
+    ei_b: &TpuInstructionBundle,
+) -> Option<usize> {
+    const F32_POS_INF_BITS: u32 = 0x7F80_0000;
+    if ei_b.opcode == TpuOpCode::ErfInv {
+        return ei_b.operand_slots.first().copied();
+    }
+    if ei_b.opcode != TpuOpCode::Select {
+        return None;
+    }
+    let [_, nan_cand, inner_sel] = *ei_b.operand_slots.as_slice() else {
+        return None;
+    };
+    if !const_f32_scalar(bundles, def_map, peel_views(bundles, def_map, nan_cand))
+        .is_some_and(f32::is_nan)
+    {
+        return None;
+    }
+    let sel2 = def_bundle(bundles, def_map, inner_sel)?;
+    let [_, mul_inf_slot, _] = *sel2.operand_slots.as_slice() else {
+        return None;
+    };
+    if sel2.opcode != TpuOpCode::Select {
+        return None;
+    }
+    let mul_b = def_bundle(bundles, def_map, mul_inf_slot)?;
+    let [m0, m1] = *mul_b.operand_slots.as_slice() else {
+        return None;
+    };
+    if mul_b.opcode != TpuOpCode::MulF32 {
+        return None;
+    }
+    if const_u32_scalar(bundles, def_map, peel_views(bundles, def_map, m1))
+        == Some(F32_POS_INF_BITS)
+    {
+        Some(m0)
+    } else if const_u32_scalar(bundles, def_map, peel_views(bundles, def_map, m0))
+        == Some(F32_POS_INF_BITS)
+    {
+        Some(m1)
+    } else {
+        None
+    }
+}
+
+/// Peels views and optional `Mul(1, x)` / `Mul(x, 1)` wrappers back to an [`TpuOpCode::Iota`] bundle,
+/// returning `(iota_output_slot, element_count)`.
+///
+/// # Arguments
+///
+/// * `bundles` - Slice of [`TpuInstructionBundle`]s.
+/// * `def_map` - Slot definition map.
+/// * `slot` - Candidate `Iota` or `1 * Iota` register slot.
+fn peel_mul_one_iota(
+    bundles: &[TpuInstructionBundle],
+    def_map: &SsaSlotDefUseCsr,
+    slot: usize,
+) -> Option<(usize, usize)> {
+    let mut cur = peel_views(bundles, def_map, slot);
+    if let Some(mb) = def_bundle(bundles, def_map, cur)
+        && mb.opcode == TpuOpCode::MulF32
+        && let [m0, m1] = *mb.operand_slots.as_slice()
+    {
+        if const_u32_scalar(bundles, def_map, peel_views(bundles, def_map, m0)) == Some(1) {
+            cur = peel_views(bundles, def_map, m1);
+        } else if const_u32_scalar(bundles, def_map, peel_views(bundles, def_map, m1)) == Some(1) {
+            cur = peel_views(bundles, def_map, m0);
+        }
+    }
+    let ib = def_bundle(bundles, def_map, cur)?;
+    if ib.opcode != TpuOpCode::Iota {
+        return None;
+    }
+    let elems = ib
+        .attrs
+        .output_shape
+        .as_ref()
+        .map_or(1, |s| s.element_count().max(1));
+    Some((ib.output_slot, elems))
+}
+
+/// Checks if `(c0_slot, c1_slot)` form JAX `0.12+`'s `jax_threefry_partitionable` 64-bit counter pair
+/// `c0 = Convert((1 * iota_u64) >> 32)`, `c1 = Convert(1 * iota_u64)`.
+///
+/// # Arguments
+///
+/// * `bundles` - Slice of [`TpuInstructionBundle`]s.
+/// * `def_map` - Slot definition map.
+/// * `c0_slot` - High 32-bit counter vector slot.
+/// * `c1_slot` - Low 32-bit counter vector slot.
+fn recognize_iota_partitionable_counters(
+    bundles: &[TpuInstructionBundle],
+    def_map: &SsaSlotDefUseCsr,
+    c0_slot: usize,
+    c1_slot: usize,
+) -> Option<usize> {
+    let p0 = peel_views(bundles, def_map, c0_slot);
+    let p1 = peel_views(bundles, def_map, c1_slot);
+    let (iota1, elems) = peel_mul_one_iota(bundles, def_map, p1)?;
+    let shr_b = def_bundle(bundles, def_map, p0)?;
+    let [base0, sh0] = *shr_b.operand_slots.as_slice() else {
+        return None;
+    };
+    if shr_b.opcode != TpuOpCode::ShiftRightLogical
+        || const_u32_scalar(bundles, def_map, peel_views(bundles, def_map, sh0)) != Some(32)
+    {
+        return None;
+    }
+    let (iota0, _) = peel_mul_one_iota(bundles, def_map, base0)?;
+    (iota0 == iota1).then_some(elems)
+}
+
 /// Checks if `(c0_slot, c1_slot)` are planar halves `[0..M]` and `[M..2*M]` of `iota(N)`
 /// (including JAX's odd-length `concatenate(iota(2*M - 1), [0])` padding).
 ///
@@ -1458,7 +1628,7 @@ fn match_unrolled_round20_outputs(
 /// * `y1_slot` - Second Threefry output half slot.
 /// * `is_rolled` - True when matched from a rolled `While` loop.
 /// * `out_cores` - Destination map of matched cores.
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 fn register_planar_consumers(
     bundles: &[TpuInstructionBundle],
     def_map: &SsaSlotDefUseCsr,
@@ -1473,12 +1643,85 @@ fn register_planar_consumers(
 ) {
     let (key_mode, key_operands) = resolve_key_source(bundles, def_map, k0_slot, k1_slot);
     let iota_info = recognize_iota_planar_counters(bundles, def_map, c0_slot, c1_slot);
+    let part_iota = recognize_iota_partitionable_counters(bundles, def_map, c0_slot, c1_slot);
     let y0_ssa = SsaValueId(u32::try_from(y0_slot).unwrap_or(u32::MAX));
-    for &cat_u32 in def_map.consumers_of(y0_ssa) {
-        let cat_idx = cat_u32 as usize;
+    let mut candidate_indices: Vec<usize> = Vec::new();
+    for &c_u32 in def_map.consumers_of(y0_ssa) {
+        let c_idx = c_u32 as usize;
+        candidate_indices.push(c_idx);
+        if let Some(vb) = bundles.get(c_idx)
+            && matches!(vb.opcode, TpuOpCode::BroadcastInDim | TpuOpCode::Reshape)
+        {
+            let v_ssa = SsaValueId(u32::try_from(vb.output_slot).unwrap_or(u32::MAX));
+            for &sub_u32 in def_map.consumers_of(v_ssa) {
+                candidate_indices.push(sub_u32 as usize);
+            }
+        }
+    }
+    for cat_idx in candidate_indices {
         let Some(cat_b) = bundles.get(cat_idx) else {
             continue;
         };
+        if cat_b.opcode == TpuOpCode::XorBytes
+            && (cat_b.operand_slots.as_slice() == [y0_slot, y1_slot]
+                || cat_b.operand_slots.as_slice() == [y1_slot, y0_slot])
+        {
+            let xor_elems = cat_b
+                .attrs
+                .output_shape
+                .as_ref()
+                .map_or(1, |s| s.element_count().max(1));
+            let (half_lanes, valid_elems, iota_counters) =
+                part_iota.map_or((xor_elems, xor_elems, false), |n| (n, n, true));
+            out_cores.insert(
+                cat_b.output_slot,
+                ThreefryCoreMatch {
+                    key_mode,
+                    key_operands: key_operands.clone(),
+                    c0_slot,
+                    c1_slot,
+                    half_lanes,
+                    output_elems: valid_elems,
+                    iota_counters,
+                    planar_bundle_idx: cat_idx,
+                    is_rolled,
+                    stream_mode: ThreefryStreamCombineMode::PartitionableXor,
+                    is_interleaved_split: false,
+                },
+            );
+            continue;
+        }
+        if cat_b.opcode == TpuOpCode::Concatenate
+            && cat_b.attrs.concat_dim == 1
+            && let [op0, op1] = *cat_b.operand_slots.as_slice()
+            && peel_views(bundles, def_map, op0) == y0_slot
+            && peel_views(bundles, def_map, op1) == y1_slot
+        {
+            let cat_elems = cat_b
+                .attrs
+                .output_shape
+                .as_ref()
+                .map_or(2, |s| s.element_count().max(2));
+            let (half_lanes, valid_elems, iota_counters) =
+                part_iota.map_or((cat_elems / 2, cat_elems, false), |k| (k, k * 2, true));
+            out_cores.insert(
+                cat_b.output_slot,
+                ThreefryCoreMatch {
+                    key_mode,
+                    key_operands: key_operands.clone(),
+                    c0_slot,
+                    c1_slot,
+                    half_lanes,
+                    output_elems: valid_elems,
+                    iota_counters,
+                    planar_bundle_idx: cat_idx,
+                    is_rolled,
+                    stream_mode: ThreefryStreamCombineMode::PartitionableXor,
+                    is_interleaved_split: true,
+                },
+            );
+            continue;
+        }
         if cat_b.opcode != TpuOpCode::Concatenate
             || cat_b.operand_slots.as_slice() != [y0_slot, y1_slot]
         {
@@ -1503,6 +1746,8 @@ fn register_planar_consumers(
             iota_counters,
             planar_bundle_idx: cat_idx,
             is_rolled,
+            stream_mode: ThreefryStreamCombineMode::PlanarConcat,
+            is_interleaved_split: false,
         };
         out_cores.insert(cat_b.output_slot, base_core.clone());
 
@@ -1674,7 +1919,11 @@ fn match_two_way_split_parent(
         return None;
     }
     let split_core = cores.get(&hi_parent)?.clone();
-    (split_core.iota_counters && split_core.half_lanes == 2).then_some(split_core)
+    (split_core.iota_counters
+        && split_core.half_lanes == 2
+        && hi_core.stream_mode == split_core.stream_mode
+        && lo_core.stream_mode == split_core.stream_mode)
+        .then_some(split_core)
 }
 
 /// Peels `clip(x, i32::MIN, i32::MAX)` and broadcast/convert views back to the original `i32` bound slot.
@@ -1697,11 +1946,15 @@ fn peel_i32_clip(
         if b.opcode == TpuOpCode::MinF32
             && let [a0, a1] = *b.operand_slots.as_slice()
         {
-            if const_i32_scalar(bundles, def_map, a0) == Some(i32::MAX) {
+            if const_i32_scalar(bundles, def_map, peel_views(bundles, def_map, a0))
+                == Some(i32::MAX)
+            {
                 slot = a1;
                 continue;
             }
-            if const_i32_scalar(bundles, def_map, a1) == Some(i32::MAX) {
+            if const_i32_scalar(bundles, def_map, peel_views(bundles, def_map, a1))
+                == Some(i32::MAX)
+            {
                 slot = a0;
                 continue;
             }
@@ -1709,11 +1962,15 @@ fn peel_i32_clip(
         if b.opcode == TpuOpCode::MaxF32
             && let [a0, a1] = *b.operand_slots.as_slice()
         {
-            if const_i32_scalar(bundles, def_map, a0) == Some(i32::MIN) {
+            if const_i32_scalar(bundles, def_map, peel_views(bundles, def_map, a0))
+                == Some(i32::MIN)
+            {
                 slot = a1;
                 continue;
             }
-            if const_i32_scalar(bundles, def_map, a1) == Some(i32::MIN) {
+            if const_i32_scalar(bundles, def_map, peel_views(bundles, def_map, a1))
+                == Some(i32::MIN)
+            {
                 slot = a0;
                 continue;
             }
@@ -1807,6 +2064,7 @@ fn rewrite_bundle_to_normal(
         b.attrs = InstructionAttrs {
             output_shape: b.attrs.output_shape.clone(),
             sharding_spec: b.attrs.sharding_spec.clone(),
+            prng_stream_mode: core.stream_mode,
             prng_fusion: Some(RngDistributionFusionAttr::NormalF32 {
                 key_mode: core.key_mode,
                 half_lanes: core.half_lanes,
@@ -1845,6 +2103,7 @@ fn rewrite_bundle_to_uniform(
         b.attrs = InstructionAttrs {
             output_shape: b.attrs.output_shape.clone(),
             sharding_spec: b.attrs.sharding_spec.clone(),
+            prng_stream_mode: u_match.core.stream_mode,
             prng_fusion: Some(RngDistributionFusionAttr::UniformF32 {
                 key_mode: u_match.core.key_mode,
                 half_lanes: u_match.core.half_lanes,
@@ -1890,6 +2149,7 @@ fn rewrite_bundle_to_randint(
         b.attrs = InstructionAttrs {
             output_shape: b.attrs.output_shape.clone(),
             sharding_spec: b.attrs.sharding_spec.clone(),
+            prng_stream_mode: split_core.stream_mode,
             prng_fusion: Some(RngDistributionFusionAttr::RandIntI32 {
                 key_mode: split_core.key_mode,
                 half_lanes: stream_half_lanes,
@@ -1902,87 +2162,15 @@ fn rewrite_bundle_to_randint(
     });
 }
 
-/// Returns `true` if `bundle` has non-`While` side effects or defines any slot in `live_slots`.
-///
-/// # Arguments
-///
-/// * `bundle` - Candidate [`TpuInstructionBundle`].
-/// * `live_slots` - Currently live register slot indices.
-fn is_bundle_live_or_side_effecting(
-    bundle: &TpuInstructionBundle,
-    live_slots: &BTreeSet<usize>,
-) -> bool {
-    // Pure counter-based `While` loops whose `while_state_slots` are completely dead
-    // have no external side effects and must be eliminated once fused into `Threefry2x32Fused`.
-    let keep_se = bundle.opcode.has_side_effects() && bundle.opcode != TpuOpCode::While;
-    keep_se
-        || (0..=bundle.attrs.extra_output_shapes.len())
-            .any(|off| live_slots.contains(&(bundle.output_slot + off)))
-        || bundle
-            .attrs
-            .while_state_slots
-            .iter()
-            .any(|s| live_slots.contains(s))
-}
-
 /// Eliminates dead intermediate bundles (including now-unreferenced `While` loops from fused
-/// Threefry subgraphs!) backward from `output_slots` and refreshes `pc_offset`.
+/// Threefry subgraphs!) in a single reverse-order bit-vector sweep from `output_slots`.
 ///
 /// # Arguments
 ///
 /// * `bundles` - Mutable [`TpuInstructionBundle`] vector.
 /// * `output_slots` - Live-out register slots of the program.
 fn eliminate_dead_bundles(bundles: &mut Vec<TpuInstructionBundle>, output_slots: &[usize]) {
-    if output_slots.is_empty() {
-        return;
-    }
-    let mut live_slots: BTreeSet<usize> = output_slots.iter().copied().collect();
-    for b in bundles.iter().rev() {
-        if is_bundle_live_or_side_effecting(b, &live_slots) {
-            live_slots.insert(b.output_slot);
-            for &s in b
-                .attrs
-                .while_state_slots
-                .iter()
-                .chain(b.attrs.conditional_result_slots.iter())
-            {
-                live_slots.insert(s);
-            }
-            collect_read_slots_recursive(b, &mut live_slots);
-        }
-    }
-    bundles.retain(|b| is_bundle_live_or_side_effecting(b, &live_slots));
-    for (idx, b) in bundles.iter_mut().enumerate() {
-        b.pc_offset = u32::try_from(idx).unwrap_or(0);
-    }
-}
-
-/// Recursively records all operand and sub-computation read slots of `bundle` into `live_slots`.
-///
-/// # Arguments
-///
-/// * `bundle` - Instruction bundle whose transitively read slots are collected.
-/// * `live_slots` - Mutable set of live register slot indices.
-fn collect_read_slots_recursive(bundle: &TpuInstructionBundle, live_slots: &mut BTreeSet<usize>) {
-    for &s in &bundle.operand_slots {
-        live_slots.insert(s);
-    }
-    if let Some(cs) = bundle.attrs.while_cond_slot {
-        live_slots.insert(cs);
-    }
-    for &bs in &bundle.attrs.while_body_slots {
-        live_slots.insert(bs);
-    }
-    for br in &bundle.attrs.branch_output_slots {
-        for &s in br {
-            live_slots.insert(s);
-        }
-    }
-    for sub in &bundle.attrs.sub_computations {
-        for sb in sub {
-            collect_read_slots_recursive(sb, live_slots);
-        }
-    }
+    let _ = crate::compiler::middle_end::eliminate_dead_bundles_bitvec(bundles, output_slots, true);
 }
 
 #[cfg(test)]
@@ -3604,6 +3792,8 @@ module @ast_prng_edge {
             iota_counters: true,
             planar_bundle_idx: 0,
             is_rolled: true,
+            stream_mode: ThreefryStreamCombineMode::PlanarConcat,
+            is_interleaved_split: false,
         };
         u_cores.insert(401, dummy_core.clone());
         PrngBitwiseFusionPass::find_unrolled_threefry_cores(&un_rejs, &u_def, &mut u_cores);
@@ -4200,6 +4390,8 @@ module @ast_prng_edge {
             iota_counters: false,
             planar_bundle_idx: 0,
             is_rolled: false,
+            stream_mode: ThreefryStreamCombineMode::PlanarConcat,
+            is_interleaved_split: false,
         };
         let mut u01_map = BTreeMap::new();
         u01_map.insert(30, (base_core, 9_u32));
@@ -4219,5 +4411,418 @@ module @ast_prng_edge {
         );
         assert!(uniforms.contains_key(&12));
         assert!(!uniforms.contains_key(&13));
+    }
+
+    /// Exercises all branches of `const_u32_scalar` (`S64`/`U64`), `extract_erfinv_input_slot`,
+    /// `peel_mul_one_iota`, `recognize_iota_partitionable_counters`, `XorBytes` / `dim=1` `Concatenate`
+    /// consumers, and `match_two_way_split_parent` `stream_mode` checks.
+    #[test]
+    fn test_partitionable_xor_counters_inlined_erfinv_and_split_branches() {
+        let mut c64_one = mk_test_bundle(
+            TpuOpCode::Constant,
+            Vec::new(),
+            1,
+            Some(mk_test_shape(ElementType::U64, &[2])),
+        );
+        c64_one.attrs.constant_bytes = [1_u64.to_le_bytes(), 1_u64.to_le_bytes()].concat();
+        let mut c64_32 = mk_test_bundle(
+            TpuOpCode::Constant,
+            Vec::new(),
+            2,
+            Some(mk_test_shape(ElementType::S64, &[])),
+        );
+        c64_32.attrs.constant_bytes = 32_i64.to_le_bytes().to_vec();
+        let mut c64_mixed = mk_test_bundle(
+            TpuOpCode::Constant,
+            Vec::new(),
+            3,
+            Some(mk_test_shape(ElementType::U64, &[2])),
+        );
+        c64_mixed.attrs.constant_bytes = [1_u64.to_le_bytes(), 2_u64.to_le_bytes()].concat();
+        let mut c64_big = mk_test_bundle(
+            TpuOpCode::Constant,
+            Vec::new(),
+            4,
+            Some(mk_test_shape(ElementType::U64, &[])),
+        );
+        c64_big.attrs.constant_bytes = u64::MAX.to_le_bytes().to_vec();
+        let mut c64_short = mk_test_bundle(
+            TpuOpCode::Constant,
+            Vec::new(),
+            5,
+            Some(mk_test_shape(ElementType::U64, &[])),
+        );
+        c64_short.attrs.constant_bytes = vec![1, 2, 3];
+
+        let iota_a = mk_test_bundle(
+            TpuOpCode::Iota,
+            Vec::new(),
+            6,
+            Some(mk_test_shape(ElementType::U64, &[4])),
+        );
+        let iota_b = mk_test_bundle(TpuOpCode::Iota, Vec::new(), 7, None);
+        let mul_1_left = mk_test_bundle(TpuOpCode::MulF32, vec![1, 6], 8, None);
+        let mul_1_right = mk_test_bundle(TpuOpCode::MulF32, vec![6, 1], 9, None);
+        let mul_non1 = mk_test_bundle(TpuOpCode::MulF32, vec![2, 6], 10, None);
+        let shr_ok = mk_test_bundle(TpuOpCode::ShiftRightLogical, vec![8, 2], 11, None);
+        let shr_bad_sh = mk_test_bundle(TpuOpCode::ShiftRightLogical, vec![8, 1], 12, None);
+        let shr_1op = mk_test_bundle(TpuOpCode::ShiftRightLogical, vec![8], 13, None);
+        let shr_other_iota = mk_test_bundle(TpuOpCode::ShiftRightLogical, vec![7, 2], 14, None);
+        let shr_non_iota = mk_test_bundle(TpuOpCode::ShiftRightLogical, vec![10, 2], 15, None);
+
+        let nan_c = mk_u32_const(0x7FC0_0000, 20);
+        let inf_c = mk_u32_const(0x7F80_0000, 21);
+        let one_f = mk_u32_const(F32_ONE_BITS, 22);
+        let mul_inf_rhs = mk_test_bundle(TpuOpCode::MulF32, vec![50, 21], 23, None);
+        let mul_inf_lhs = mk_test_bundle(TpuOpCode::MulF32, vec![21, 50], 24, None);
+        let mul_no_inf = mk_test_bundle(TpuOpCode::MulF32, vec![50, 22], 25, None);
+        let mul_1op = mk_test_bundle(TpuOpCode::MulF32, vec![50], 26, None);
+        let sel_inner_rhs = mk_test_bundle(TpuOpCode::Select, vec![51, 23, 52], 27, None);
+        let sel_inner_lhs = mk_test_bundle(TpuOpCode::Select, vec![51, 24, 52], 28, None);
+        let sel_inner_noinf = mk_test_bundle(TpuOpCode::Select, vec![51, 25, 52], 29, None);
+        let sel_inner_1opmul = mk_test_bundle(TpuOpCode::Select, vec![51, 26, 52], 30, None);
+        let sel_inner_nonmul = mk_test_bundle(TpuOpCode::Select, vec![51, 6, 52], 31, None);
+        let sel_inner_missing = mk_test_bundle(TpuOpCode::Select, vec![51, 99, 52], 32, None);
+        let sel_inner_2op = mk_test_bundle(TpuOpCode::Select, vec![51, 23], 33, None);
+        let sel_outer_rhs = mk_test_bundle(TpuOpCode::Select, vec![51, 20, 27], 34, None);
+        let sel_outer_lhs = mk_test_bundle(TpuOpCode::Select, vec![51, 20, 28], 35, None);
+        let sel_outer_noinf = mk_test_bundle(TpuOpCode::Select, vec![51, 20, 29], 36, None);
+        let sel_outer_1opmul = mk_test_bundle(TpuOpCode::Select, vec![51, 20, 30], 37, None);
+        let sel_outer_nonmul = mk_test_bundle(TpuOpCode::Select, vec![51, 20, 31], 38, None);
+        let sel_outer_missmul = mk_test_bundle(TpuOpCode::Select, vec![51, 20, 32], 39, None);
+        let sel_outer_2op_in = mk_test_bundle(TpuOpCode::Select, vec![51, 20, 33], 40, None);
+        let sel_outer_nonsel_in = mk_test_bundle(TpuOpCode::Select, vec![51, 20, 6], 41, None);
+        let sel_outer_miss_in = mk_test_bundle(TpuOpCode::Select, vec![51, 20, 99], 42, None);
+        let sel_outer_not_nan = mk_test_bundle(TpuOpCode::Select, vec![51, 22, 27], 43, None);
+        let sel_outer_2op = mk_test_bundle(TpuOpCode::Select, vec![51, 20], 44, None);
+        let erfinv_empty = mk_test_bundle(TpuOpCode::ErfInv, Vec::new(), 45, None);
+        let erfinv_ok = mk_test_bundle(TpuOpCode::ErfInv, vec![50], 46, None);
+
+        // Consumers of `(y0=60, y1=61)`: `XorBytes([60,61])`, `XorBytes([61,60])` (via `y0` direct),
+        // `BroadcastInDim(60)->62`, `BroadcastInDim(61)->63`, `Concatenate([62,63], dim=1)->64`,
+        // `Concatenate([62,50], dim=1)->65` (mismatch y1), `Concatenate([62], dim=1)->66` (1-op)
+        let bcast_y0 = mk_test_bundle(TpuOpCode::BroadcastInDim, vec![60], 62, None);
+        let bcast_y1 = mk_test_bundle(TpuOpCode::BroadcastInDim, vec![61], 63, None);
+        let mut cat_split = mk_test_bundle(
+            TpuOpCode::Concatenate,
+            vec![62, 63],
+            64,
+            Some(mk_test_shape(ElementType::U32, &[4, 2])),
+        );
+        cat_split.attrs.concat_dim = 1;
+        let mut cat_split_no_shape = mk_test_bundle(TpuOpCode::Concatenate, vec![62, 63], 65, None);
+        cat_split_no_shape.attrs.concat_dim = 1;
+        let mut cat_split_bady1 = mk_test_bundle(TpuOpCode::Concatenate, vec![62, 50], 66, None);
+        cat_split_bady1.attrs.concat_dim = 1;
+        let mut cat_split_1op = mk_test_bundle(TpuOpCode::Concatenate, vec![62], 67, None);
+        cat_split_1op.attrs.concat_dim = 1;
+        let xor_01 = mk_test_bundle(
+            TpuOpCode::XorBytes,
+            vec![60, 61],
+            68,
+            Some(mk_test_shape(ElementType::U32, &[4])),
+        );
+        let xor_10 = mk_test_bundle(TpuOpCode::XorBytes, vec![61, 60], 69, None);
+        let xor_bad = mk_test_bundle(TpuOpCode::XorBytes, vec![60, 50], 70, None);
+
+        let mut bundles = vec![
+            c64_one,
+            c64_32,
+            c64_mixed,
+            c64_big,
+            c64_short,
+            iota_a,
+            iota_b,
+            mul_1_left,
+            mul_1_right,
+            mul_non1,
+            shr_ok,
+            shr_bad_sh,
+            shr_1op,
+            shr_other_iota,
+            shr_non_iota,
+            nan_c,
+            inf_c,
+            one_f,
+            mul_inf_rhs,
+            mul_inf_lhs,
+            mul_no_inf,
+            mul_1op,
+            sel_inner_rhs,
+            sel_inner_lhs,
+            sel_inner_noinf,
+            sel_inner_1opmul,
+            sel_inner_nonmul,
+            sel_inner_missing,
+            sel_inner_2op,
+            sel_outer_rhs,
+            sel_outer_lhs,
+            sel_outer_noinf,
+            sel_outer_1opmul,
+            sel_outer_nonmul,
+            sel_outer_missmul,
+            sel_outer_2op_in,
+            sel_outer_nonsel_in,
+            sel_outer_miss_in,
+            sel_outer_not_nan,
+            sel_outer_2op,
+            erfinv_empty,
+            erfinv_ok,
+            bcast_y0,
+            bcast_y1,
+            cat_split,
+            cat_split_no_shape,
+            cat_split_bady1,
+            cat_split_1op,
+            xor_01,
+            xor_10,
+            xor_bad,
+        ];
+        let def_map = build_slot_def_map(&bundles);
+
+        assert_eq!(const_u32_scalar(&bundles, &def_map, 1), Some(1));
+        assert_eq!(const_u32_scalar(&bundles, &def_map, 2), Some(32));
+        assert_eq!(const_u32_scalar(&bundles, &def_map, 3), None);
+        assert_eq!(const_u32_scalar(&bundles, &def_map, 4), None);
+        assert_eq!(const_u32_scalar(&bundles, &def_map, 5), None);
+        assert_eq!(const_u32_scalar(&bundles, &def_map, 6), None);
+        assert_eq!(const_u32_scalar(&bundles, &def_map, 999), None);
+
+        assert_eq!(peel_mul_one_iota(&bundles, &def_map, 8), Some((6, 4)));
+        assert_eq!(peel_mul_one_iota(&bundles, &def_map, 9), Some((6, 4)));
+        assert_eq!(peel_mul_one_iota(&bundles, &def_map, 7), Some((7, 1)));
+        assert_eq!(peel_mul_one_iota(&bundles, &def_map, 10), None);
+        assert_eq!(peel_mul_one_iota(&bundles, &def_map, 999), None);
+
+        assert_eq!(
+            recognize_iota_partitionable_counters(&bundles, &def_map, 11, 9),
+            Some(4)
+        );
+        assert_eq!(
+            recognize_iota_partitionable_counters(&bundles, &def_map, 12, 9),
+            None
+        );
+        assert_eq!(
+            recognize_iota_partitionable_counters(&bundles, &def_map, 13, 9),
+            None
+        );
+        assert_eq!(
+            recognize_iota_partitionable_counters(&bundles, &def_map, 14, 9),
+            None
+        );
+        assert_eq!(
+            recognize_iota_partitionable_counters(&bundles, &def_map, 15, 9),
+            None
+        );
+        assert_eq!(
+            recognize_iota_partitionable_counters(&bundles, &def_map, 6, 9),
+            None
+        );
+        assert_eq!(
+            recognize_iota_partitionable_counters(&bundles, &def_map, 999, 9),
+            None
+        );
+        assert_eq!(
+            recognize_iota_partitionable_counters(&bundles, &def_map, 11, 10),
+            None
+        );
+
+        for (slot, expected) in [
+            (34, Some(50)),
+            (35, Some(50)),
+            (36, None),
+            (37, None),
+            (38, None),
+            (39, None),
+            (40, None),
+            (41, None),
+            (42, None),
+            (43, None),
+            (44, None),
+            (45, None),
+            (46, Some(50)),
+            (6, None),
+        ] {
+            let b = def_bundle(&bundles, &def_map, slot);
+            assert!(b.is_some());
+            if let Some(eb) = b {
+                assert_eq!(extract_erfinv_input_slot(&bundles, &def_map, eb), expected);
+            }
+        }
+
+        let mut cores_iota = BTreeMap::new();
+        register_planar_consumers(
+            &bundles,
+            &def_map,
+            80,
+            81,
+            11,
+            9,
+            60,
+            61,
+            false,
+            &mut cores_iota,
+        );
+        assert!(cores_iota.contains_key(&64));
+        assert!(cores_iota.contains_key(&65));
+        assert!(cores_iota.contains_key(&68));
+        assert!(cores_iota.contains_key(&69));
+        assert!(!cores_iota.contains_key(&66));
+        assert!(!cores_iota.contains_key(&67));
+        assert!(!cores_iota.contains_key(&70));
+
+        let mut cores_explicit = BTreeMap::new();
+        register_planar_consumers(
+            &bundles,
+            &def_map,
+            80,
+            81,
+            90,
+            91,
+            60,
+            61,
+            false,
+            &mut cores_explicit,
+        );
+        assert!(cores_explicit.contains_key(&64));
+        assert!(cores_explicit.contains_key(&68));
+
+        let mut claimed = BTreeSet::new();
+        let mut rep = PrngFusionReport::default();
+        PrngBitwiseFusionPass::rewrite_remaining_raw_and_split_cores(
+            &mut bundles,
+            &cores_iota,
+            &mut claimed,
+            &mut rep,
+        );
+        assert!(rep.key_splits_fused >= 1);
+        let mut claimed_exp = BTreeSet::new();
+        PrngBitwiseFusionPass::rewrite_remaining_raw_and_split_cores(
+            &mut bundles,
+            &cores_explicit,
+            &mut claimed_exp,
+            &mut rep,
+        );
+
+        // `match_two_way_split_parent` stream_mode mismatch checks
+        let mut sl0 = mk_test_bundle(TpuOpCode::Slice, vec![100], 101, None);
+        sl0.attrs.slice_starts = vec![0, 0];
+        let mut sl1 = mk_test_bundle(TpuOpCode::Slice, vec![100], 102, None);
+        sl1.attrs.slice_starts = vec![1, 0];
+        let sm_bundles = vec![sl0, sl1];
+        let sm_def = build_slot_def_map(&sm_bundles);
+        let parent_core = ThreefryCoreMatch {
+            key_mode: PrngKeyInputMode::ScalarSeed,
+            key_operands: vec![99],
+            c0_slot: 0,
+            c1_slot: 0,
+            half_lanes: 2,
+            output_elems: 4,
+            iota_counters: true,
+            planar_bundle_idx: 0,
+            is_rolled: false,
+            stream_mode: ThreefryStreamCombineMode::PartitionableXor,
+            is_interleaved_split: true,
+        };
+        let mut sm_cores = BTreeMap::new();
+        sm_cores.insert(100, parent_core.clone());
+        let hi_px = ThreefryCoreMatch {
+            key_mode: PrngKeyInputMode::PackedKey2xU32,
+            key_operands: vec![101],
+            ..parent_core
+        };
+        let lo_px = ThreefryCoreMatch {
+            key_mode: PrngKeyInputMode::PackedKey2xU32,
+            key_operands: vec![102],
+            ..parent_core
+        };
+        let mut hi_planar = hi_px.clone();
+        hi_planar.stream_mode = ThreefryStreamCombineMode::PlanarConcat;
+        let mut lo_planar = lo_px.clone();
+        lo_planar.stream_mode = ThreefryStreamCombineMode::PlanarConcat;
+        assert!(
+            match_two_way_split_parent(&sm_bundles, &sm_def, &sm_cores, &hi_px, &lo_px).is_some()
+        );
+        assert!(
+            match_two_way_split_parent(&sm_bundles, &sm_def, &sm_cores, &hi_planar, &lo_px)
+                .is_none()
+        );
+        assert!(
+            match_two_way_split_parent(&sm_bundles, &sm_def, &sm_cores, &hi_px, &lo_planar)
+                .is_none()
+        );
+
+        // Cover remaining defensive guard branches in `const_u32_scalar`,
+        // `extract_erfinv_input_slot`, `peel_mul_one_iota`,
+        // `recognize_iota_partitionable_counters`, and `register_planar_consumers`.
+        let mut nan_const = mk_test_bundle(TpuOpCode::Constant, Vec::new(), 1, None);
+        nan_const.attrs.constant_bytes = f32::NAN.to_le_bytes().to_vec();
+        let empty_const = mk_test_bundle(TpuOpCode::Constant, Vec::new(), 0, None);
+        let non_sel_inner = mk_test_bundle(TpuOpCode::Clamp, vec![0, 0, 0], 2, None);
+        let outer_bad_inner = mk_test_bundle(TpuOpCode::Select, vec![0, 1, 2], 3, None);
+        let non_mul = mk_test_bundle(TpuOpCode::AddF32, vec![0, 0], 4, None);
+        let sel_bad_mul = mk_test_bundle(TpuOpCode::Select, vec![0, 4, 0], 5, None);
+        let outer_bad_mul = mk_test_bundle(TpuOpCode::Select, vec![0, 1, 5], 6, None);
+        let unary_mul = mk_test_bundle(TpuOpCode::MulF32, vec![0], 7, None);
+        let iota_b = mk_test_bundle(
+            TpuOpCode::Iota,
+            Vec::new(),
+            8,
+            Some(mk_test_shape(ElementType::U64, &[4])),
+        );
+        let non_shr_b = mk_test_bundle(TpuOpCode::AddS32, vec![8, 0], 9, None);
+        let y0_b = mk_test_bundle(TpuOpCode::Identity, vec![8], 10, None);
+        let y1_b = mk_test_bundle(TpuOpCode::Identity, vec![8], 11, None);
+        let mut rev_cat_dim1 = mk_test_bundle(
+            TpuOpCode::Concatenate,
+            vec![11, 10],
+            12,
+            Some(mk_test_shape(ElementType::U32, &[4, 2])),
+        );
+        rev_cat_dim1.attrs.concat_dim = 1;
+        let guard_bs = vec![
+            empty_const,
+            nan_const,
+            non_sel_inner,
+            outer_bad_inner.clone(),
+            non_mul,
+            sel_bad_mul,
+            outer_bad_mul.clone(),
+            unary_mul,
+            iota_b,
+            non_shr_b,
+            y0_b,
+            y1_b,
+            rev_cat_dim1,
+        ];
+        let guard_def = build_slot_def_map(&guard_bs);
+        assert_eq!(const_u32_scalar(&guard_bs, &guard_def, 0), None);
+        assert_eq!(
+            extract_erfinv_input_slot(&guard_bs, &guard_def, &outer_bad_inner),
+            None
+        );
+        assert_eq!(
+            extract_erfinv_input_slot(&guard_bs, &guard_def, &outer_bad_mul),
+            None
+        );
+        assert_eq!(peel_mul_one_iota(&guard_bs, &guard_def, 7), None);
+        assert_eq!(
+            recognize_iota_partitionable_counters(&guard_bs, &guard_def, 9, 8),
+            None
+        );
+        let mut rev_cores = BTreeMap::new();
+        register_planar_consumers(
+            &guard_bs,
+            &guard_def,
+            0,
+            0,
+            8,
+            8,
+            10,
+            11,
+            false,
+            &mut rev_cores,
+        );
+        assert!(rev_cores.is_empty());
     }
 }

@@ -4,8 +4,9 @@
 
 use crate::error::{LibTpuError, LibTpuResult};
 use crate::types::{
-    ChipCoordinates, ChipId, CoreId, DeviceId, HostId, LocalHardwareId, PciBdfAddress, PciDeviceId,
-    PciVendorId, ProcessIndex, TpuGeneration,
+    ChipCoordinates, ChipId, CoreId, DeviceId, HostId, LocalHardwareId, NvmeCmbBarOffset,
+    PciBdfAddress, PciDeviceId, PciVendorId, PcieAcsCapabilityFlags, PcieP2pDistanceClass,
+    ProcessIndex, TpuGeneration,
 };
 
 /// Kernel driver mode used by [`crate::hal::LinuxDeviceHal`].
@@ -441,6 +442,267 @@ impl PciDeviceEnumerator {
     ) -> Vec<DiscoveredPciTpuDevice> {
         Self::scan_sysfs(sysfs_pci_dir, std::path::Path::new("/dev"))
     }
+
+    /// Scans `PCIe` Extended Configuration Space (`0x100..0x1000`) for Capability `0x000D`
+    /// (`PCI_EXT_CAP_ID_ACS`) and decodes its 16-bit `ACS Control` register into [`PcieAcsCapabilityFlags`].
+    ///
+    /// # Arguments
+    ///
+    /// * `cfg_bytes` - Raw `PCIe` configuration space bytes read from `/sys/bus/pci/devices/<bdf>/config`.
+    #[must_use]
+    pub fn parse_pcie_acs_capability_flags(cfg_bytes: &[u8]) -> Option<PcieAcsCapabilityFlags> {
+        let mut off = 0x100_usize;
+        let mut hops = 0_usize;
+        while hops < 48 {
+            let cap_window = cfg_bytes.get(off..off.saturating_add(8))?;
+            let hdr = u32::from_le_bytes([
+                cap_window.first().copied().unwrap_or(0),
+                cap_window.get(1).copied().unwrap_or(0),
+                cap_window.get(2).copied().unwrap_or(0),
+                cap_window.get(3).copied().unwrap_or(0),
+            ]);
+            if hdr == 0 || hdr == u32::MAX {
+                break;
+            }
+            let cap_id = u16::try_from(hdr & 0xFFFF).unwrap_or(0);
+            if cap_id == super::PCI_EXT_CAP_ID_ACS {
+                let acs_ctrl = u16::from_le_bytes([
+                    cap_window.get(6).copied().unwrap_or(0),
+                    cap_window.get(7).copied().unwrap_or(0),
+                ]);
+                return Some(PcieAcsCapabilityFlags::from_bits_truncate(acs_ctrl));
+            }
+            let next_off = usize::try_from((hdr >> 20) & 0xFFC).unwrap_or(0);
+            if next_off < 0x100 || next_off == off {
+                break;
+            }
+            off = next_off;
+            hops += 1;
+        }
+        None
+    }
+
+    /// Walks `<sysfs_root>/bus/pci/devices/<bdf>` and its upstream `PCIe` switch/bridge chain,
+    /// returning decoded [`PcieAcsBridgeHop`] entries in endpoint-to-root order.
+    ///
+    /// # Arguments
+    ///
+    /// * `sysfs_root` - Root `sysfs` path (e.g., `Path::new("/sys")`).
+    /// * `bdf` - Endpoint `PCIe` BDF slot string (e.g., `"0000:81:00.0"`).
+    #[must_use]
+    pub fn inspect_upstream_acs_bridge_chain(
+        sysfs_root: &std::path::Path,
+        bdf: &str,
+    ) -> Vec<PcieAcsBridgeHop> {
+        let devices_dir = sysfs_root.join("bus").join("pci").join("devices");
+        let slot_dir = devices_dir.join(bdf);
+        if !slot_dir.exists() {
+            return Vec::new();
+        }
+        let mut hops = Vec::new();
+        let endpoint_flags = std::fs::read(slot_dir.join("config"))
+            .ok()
+            .and_then(|cfg| Self::parse_pcie_acs_capability_flags(&cfg))
+            .unwrap_or_else(PcieAcsCapabilityFlags::empty);
+        hops.push(PcieAcsBridgeHop {
+            bdf_slot: String::from(bdf),
+            acs_flags: endpoint_flags,
+        });
+        if let Ok(switch_text) = std::fs::read_to_string(slot_dir.join("parent_switch")) {
+            for token in switch_text.split([',', '\n', ' ', '\t']) {
+                let bridge_bdf = token.trim();
+                if bridge_bdf.is_empty() || bridge_bdf == bdf {
+                    continue;
+                }
+                let bridge_cfg = devices_dir.join(bridge_bdf).join("config");
+                let bridge_flags = std::fs::read(bridge_cfg)
+                    .ok()
+                    .and_then(|cfg| Self::parse_pcie_acs_capability_flags(&cfg))
+                    .unwrap_or_else(PcieAcsCapabilityFlags::empty);
+                hops.push(PcieAcsBridgeHop {
+                    bdf_slot: String::from(bridge_bdf),
+                    acs_flags: bridge_flags,
+                });
+            }
+        }
+        hops
+    }
+
+    /// Probes `<peer_slot_dir>/p2pmem/` for an `nvme-pci` Controller Memory Buffer (`CMB`) BAR offset.
+    ///
+    /// # Arguments
+    ///
+    /// * `peer_slot_dir` - Path to `/sys/bus/pci/devices/<nvme_bdf>`.
+    #[must_use]
+    pub fn probe_nvme_cmb_bar_offset(peer_slot_dir: &std::path::Path) -> Option<NvmeCmbBarOffset> {
+        let p2pmem_dir = peer_slot_dir.join("p2pmem");
+        if !p2pmem_dir.exists() {
+            return None;
+        }
+        if let Ok(raw_off) = std::fs::read_to_string(p2pmem_dir.join("cmb_bar_offset")) {
+            let trimmed = raw_off.trim();
+            let parsed = trimmed
+                .strip_prefix("0x")
+                .or_else(|| trimmed.strip_prefix("0X"))
+                .map_or_else(
+                    || trimmed.parse::<u64>().ok(),
+                    |hex| u64::from_str_radix(hex, 16).ok(),
+                );
+            if let Some(off) = parsed {
+                return Some(NvmeCmbBarOffset(off));
+            }
+        }
+        let available_bytes = std::fs::read_to_string(p2pmem_dir.join("available"))
+            .ok()
+            .and_then(|s| s.trim().parse::<u64>().ok())
+            .unwrap_or(0);
+        (available_bytes > 0).then_some(NvmeCmbBarOffset(0))
+    }
+
+    /// Returns `true` when `<peer_slot_dir>` exposes an `RDMA` NIC supporting `ibv_reg_dmabuf_mr`
+    /// (`infiniband/` directory or `rdma_dmabuf_mr == 1`).
+    ///
+    /// # Arguments
+    ///
+    /// * `peer_slot_dir` - Path to `/sys/bus/pci/devices/<nic_bdf>`.
+    #[must_use]
+    pub fn probe_rdma_dmabuf_peer_capable(peer_slot_dir: &std::path::Path) -> bool {
+        peer_slot_dir.join("infiniband").exists()
+            || std::fs::read_to_string(peer_slot_dir.join("rdma_dmabuf_mr"))
+                .is_ok_and(|s| s.trim() == "1")
+    }
+
+    /// Validates Linux `>= 6.2` `ACS`-cleared `PCIe` switch P2PDMA, `NVMe` CMB BAR reachability,
+    /// and `RDMA` `ibv_reg_dmabuf_mr` peer reachability between `peer_bdf` and `tpu_bdf`.
+    ///
+    /// # Arguments
+    ///
+    /// * `sysfs_root` - Root `sysfs` path (e.g., `Path::new("/sys")`).
+    /// * `peer_bdf` - Source `NVMe` or `RDMA` NIC `PCIe` BDF (`"0000:81:00.0"`).
+    /// * `tpu_bdf` - Target Cloud TPU `PCIe` BDF (`"0000:82:00.0"`).
+    /// * `strict_bare_metal_p2p` - When `true`, returns [`LibTpuError::PcieAcsP2pTopologyError`]
+    ///   if an upstream bridge has blocking `ACS` flags or cross-socket host bounce is required.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LibTpuError::PcieAcsP2pTopologyError`] when `strict_bare_metal_p2p` is `true` and
+    /// direct `PCIe` peer-to-BAR2 switch routing is blocked by `ACS` or cross-socket root isolation.
+    pub fn validate_acs_p2p_switch_topology(
+        sysfs_root: &std::path::Path,
+        peer_bdf: &str,
+        tpu_bdf: &str,
+        strict_bare_metal_p2p: bool,
+    ) -> LibTpuResult<PcieAcsP2pTopologyReport> {
+        let devices_dir = sysfs_root.join("bus").join("pci").join("devices");
+        let peer_dir = devices_dir.join(peer_bdf);
+        let tpu_dir = devices_dir.join(tpu_bdf);
+        let peer_hops = Self::inspect_upstream_acs_bridge_chain(sysfs_root, peer_bdf);
+        let tpu_hops = Self::inspect_upstream_acs_bridge_chain(sysfs_root, tpu_bdf);
+
+        let common_switch_bdf = peer_hops
+            .iter()
+            .skip(1)
+            .find(|ph| tpu_hops.iter().skip(1).any(|th| th.bdf_slot == ph.bdf_slot))
+            .map(|h| h.bdf_slot.clone());
+
+        let mut bridge_hops = peer_hops;
+        for th in tpu_hops {
+            if !bridge_hops
+                .iter()
+                .any(|existing| existing.bdf_slot == th.bdf_slot)
+            {
+                bridge_hops.push(th);
+            }
+        }
+        let aggregate_acs_flags = bridge_hops
+            .iter()
+            .fold(PcieAcsCapabilityFlags::empty(), |acc, h| acc | h.acs_flags);
+        let blocking_hop = bridge_hops
+            .iter()
+            .find(|h| !h.acs_flags.permits_direct_switch_p2p())
+            .map(|h| h.bdf_slot.clone());
+
+        let raw_distance = super::classify_sysfs_pci_p2p_distance(sysfs_root, peer_bdf, tpu_bdf);
+        let distance_class = if !aggregate_acs_flags.permits_direct_switch_p2p() {
+            PcieP2pDistanceClass::CrossSocketHostBounceRequired
+        } else if common_switch_bdf.is_some() && raw_distance.supports_direct_bar2_p2p() {
+            PcieP2pDistanceClass::SamePciSwitchAcsCleared
+        } else {
+            raw_distance
+        };
+        let nvme_cmb_bar_offset = Self::probe_nvme_cmb_bar_offset(&peer_dir);
+        let rdma_dmabuf_capable = Self::probe_rdma_dmabuf_peer_capable(&peer_dir);
+
+        if strict_bare_metal_p2p && !distance_class.supports_direct_bar2_p2p() {
+            let iommu_group = std::fs::read_to_string(tpu_dir.join("iommu_group"))
+                .ok()
+                .and_then(|s| s.trim().parse::<u32>().ok())
+                .unwrap_or(0);
+            let reason = blocking_hop.as_ref().map_or_else(
+                || {
+                    format!(
+                        "PCIe root complex isolation between '{peer_bdf}' and '{tpu_bdf}' prevents direct BAR2 P2PDMA"
+                    )
+                },
+                |hop_bdf| {
+                    format!(
+                        "Upstream PCIe bridge '{hop_bdf}' enforces blocking ACS control bits ({:#06x})",
+                        aggregate_acs_flags.bits()
+                    )
+                },
+            );
+            return Err(LibTpuError::pcie_acs_p2p_topology_error(
+                String::from(peer_bdf),
+                String::from(tpu_bdf),
+                blocking_hop.or(common_switch_bdf),
+                aggregate_acs_flags.bits(),
+                iommu_group,
+                reason,
+            ));
+        }
+
+        Ok(PcieAcsP2pTopologyReport {
+            source_bdf: String::from(peer_bdf),
+            target_tpu_bdf: String::from(tpu_bdf),
+            common_switch_bdf,
+            distance_class,
+            aggregate_acs_flags,
+            nvme_cmb_bar_offset,
+            rdma_dmabuf_capable,
+            bridge_hops,
+        })
+    }
+}
+
+/// Single `PCIe` endpoint or upstream switch bridge `ACS` capability observation (`PcieAcsBridgeHop`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PcieAcsBridgeHop {
+    /// `PCIe` BDF slot string (e.g., `"0000:80:01.0"`).
+    pub bdf_slot: String,
+    /// Decoded `PCI_EXT_CAP_ID_ACS` (`0x000D`) control register flags.
+    pub acs_flags: PcieAcsCapabilityFlags,
+}
+
+/// Complete Linux `>= 6.2` `ACS` bridge-chain, `NVMe` CMB BAR, and `RDMA` `ibv_reg_dmabuf_mr`
+/// peer reachability report (`PcieAcsP2pTopologyReport`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PcieAcsP2pTopologyReport {
+    /// Source `NVMe` or `RDMA` NIC `PCIe` BDF.
+    pub source_bdf: String,
+    /// Target Cloud TPU `PCIe` BDF.
+    pub target_tpu_bdf: String,
+    /// Shared upstream `PCIe` switch BDF when discovered.
+    pub common_switch_bdf: Option<String>,
+    /// Classified peer-to-BAR2 `PCIe` topology distance.
+    pub distance_class: PcieP2pDistanceClass,
+    /// Union of [`PcieAcsCapabilityFlags`] observed across all inspected bridge hops.
+    pub aggregate_acs_flags: PcieAcsCapabilityFlags,
+    /// Discovered `/sys/bus/pci/devices/<source_bdf>/p2pmem/` `NVMe` CMB BAR offset, when available.
+    pub nvme_cmb_bar_offset: Option<NvmeCmbBarOffset>,
+    /// Whether `<source_bdf>` exposes `ibv_reg_dmabuf_mr`-capable `RDMA` NIC peer support.
+    pub rdma_dmabuf_capable: bool,
+    /// Ordered endpoint and upstream bridge `ACS` hops inspected across source and TPU paths.
+    pub bridge_hops: Vec<PcieAcsBridgeHop>,
 }
 
 /// Scans `<sysfs_root>/<bdf>` for Google Cloud TPU `PCIe` devices (`0x1ae0`) and returns sorted [`PciBdfAddress`] slots.
@@ -511,4 +773,292 @@ pub struct TopologySpec {
     pub chips_per_host: u32,
     /// Ordered list of all logical devices in the slice.
     pub devices: Vec<DeviceSpec>,
+}
+
+#[cfg(test)]
+#[cfg_attr(coverage_nightly, coverage(off))]
+mod tests {
+    //! Unit tests for `PCIe` `ACS` bridge-chain parsing, `NVMe` CMB BAR probing, and `RDMA` peer validation.
+
+    use super::*;
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn test_phase2_pcie_acs_bridge_chain_nvme_cmb_and_rdma_validation() -> LibTpuResult<()> {
+        assert_eq!(
+            PciDeviceEnumerator::parse_pcie_acs_capability_flags(&[0_u8; 0x104]),
+            None
+        );
+        assert_eq!(
+            PciDeviceEnumerator::parse_pcie_acs_capability_flags(&[0_u8; 0x108]),
+            None
+        );
+        assert_eq!(
+            PciDeviceEnumerator::parse_pcie_acs_capability_flags(&[0xFF_u8; 0x108]),
+            None
+        );
+        let mut self_loop = vec![0_u8; 0x110];
+        if let Some(s) = self_loop.get_mut(0x100..0x104) {
+            s.copy_from_slice(&(0x0001_u32 | (0x100_u32 << 20)).to_le_bytes());
+        }
+        assert_eq!(
+            PciDeviceEnumerator::parse_pcie_acs_capability_flags(&self_loop),
+            None
+        );
+        let mut max_hops = vec![0_u8; 0x100 + 50 * 8];
+        for hop in 0..50_usize {
+            let cur = 0x100 + hop * 8;
+            let nxt = u32::try_from(cur + 8).unwrap_or(0);
+            if let Some(s) = max_hops.get_mut(cur..cur + 4) {
+                s.copy_from_slice(&(0x0001_u32 | (nxt << 20)).to_le_bytes());
+            }
+        }
+        assert_eq!(
+            PciDeviceEnumerator::parse_pcie_acs_capability_flags(&max_hops),
+            None
+        );
+
+        let mut cfg_acs = vec![0_u8; 0x140];
+        if let Some(s) = cfg_acs.get_mut(0x100..0x104) {
+            s.copy_from_slice(&(0x0001_u32 | (0x120_u32 << 20)).to_le_bytes());
+        }
+        if let Some(s) = cfg_acs.get_mut(0x120..0x124) {
+            s.copy_from_slice(&u32::from(crate::hal::PCI_EXT_CAP_ID_ACS).to_le_bytes());
+        }
+        let clear_bits = PcieAcsCapabilityFlags::SOURCE_VALIDATION.bits();
+        if let Some(s) = cfg_acs.get_mut(0x126..0x128) {
+            s.copy_from_slice(&clear_bits.to_le_bytes());
+        }
+        assert_eq!(
+            PciDeviceEnumerator::parse_pcie_acs_capability_flags(&cfg_acs),
+            Some(PcieAcsCapabilityFlags::SOURCE_VALIDATION)
+        );
+
+        let tmp = std::env::temp_dir().join(format!("libtpu_pci_acs_p2_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        assert_eq!(
+            PciDeviceEnumerator::inspect_upstream_acs_bridge_chain(&tmp, "0000:ff:00.0"),
+            [] as [PcieAcsBridgeHop; 0]
+        );
+        // Root complex isolation without bridge error branch (`strict_bare_metal_p2p = true`)
+        assert!(matches!(
+            PciDeviceEnumerator::validate_acs_p2p_switch_topology(
+                &tmp,
+                "0000:81:00.0",
+                "0000:82:00.0",
+                true,
+            ),
+            Err(LibTpuError::PcieAcsP2pTopologyError(_))
+        ));
+
+        let devs = tmp.join("bus").join("pci").join("devices");
+        let switch_dir = devs.join("0000:80:01.0");
+        let nvme_dir = devs.join("0000:81:00.0");
+        let tpu_dir = devs.join("0000:82:00.0");
+        for dir in [&switch_dir, &nvme_dir, &tpu_dir] {
+            std::fs::create_dir_all(dir).map_err(|e| LibTpuError::HardwareIoError {
+                operation: "mkdir",
+                errno: 1,
+                message: e.to_string(),
+            })?;
+        }
+        let _ = std::fs::write(nvme_dir.join("numa_node"), "0\n");
+        let _ = std::fs::write(tpu_dir.join("numa_node"), "0\n");
+        let _ = std::fs::write(tpu_dir.join("iommu_group"), "7\n");
+        let _ = std::fs::write(
+            nvme_dir.join("parent_switch"),
+            "0000:81:00.0, 0000:80:01.0\n",
+        );
+        let _ = std::fs::write(tpu_dir.join("parent_switch"), "0000:80:01.0\n");
+        let _ = std::fs::write(switch_dir.join("config"), &cfg_acs);
+
+        // NVMe CMB BAR probing branches: absent -> available=0 -> available>0 -> decimal -> hex
+        assert_eq!(
+            PciDeviceEnumerator::probe_nvme_cmb_bar_offset(&nvme_dir),
+            None
+        );
+        let p2pmem = nvme_dir.join("p2pmem");
+        let _ = std::fs::create_dir_all(&p2pmem);
+        let _ = std::fs::write(p2pmem.join("available"), "0\n");
+        assert_eq!(
+            PciDeviceEnumerator::probe_nvme_cmb_bar_offset(&nvme_dir),
+            None
+        );
+        let _ = std::fs::write(p2pmem.join("available"), "16777216\n");
+        assert_eq!(
+            PciDeviceEnumerator::probe_nvme_cmb_bar_offset(&nvme_dir),
+            Some(NvmeCmbBarOffset(0))
+        );
+        let _ = std::fs::write(p2pmem.join("cmb_bar_offset"), "4096\n");
+        assert_eq!(
+            PciDeviceEnumerator::probe_nvme_cmb_bar_offset(&nvme_dir),
+            Some(NvmeCmbBarOffset(4096))
+        );
+        let _ = std::fs::write(p2pmem.join("cmb_bar_offset"), "0x200000\n");
+        assert_eq!(
+            PciDeviceEnumerator::probe_nvme_cmb_bar_offset(&nvme_dir),
+            Some(NvmeCmbBarOffset(0x0020_0000))
+        );
+        let _ = std::fs::write(p2pmem.join("cmb_bar_offset"), "0X400000\n");
+        assert_eq!(
+            PciDeviceEnumerator::probe_nvme_cmb_bar_offset(&nvme_dir),
+            Some(NvmeCmbBarOffset(0x0040_0000))
+        );
+        let _ = std::fs::write(p2pmem.join("cmb_bar_offset"), "not_hex\n");
+        assert_eq!(
+            PciDeviceEnumerator::probe_nvme_cmb_bar_offset(&nvme_dir),
+            Some(NvmeCmbBarOffset(0))
+        );
+        let _ = std::fs::write(p2pmem.join("cmb_bar_offset"), "0x200000\n");
+
+        // RDMA NIC dmabuf probing branches
+        assert!(!PciDeviceEnumerator::probe_rdma_dmabuf_peer_capable(
+            &nvme_dir
+        ));
+        let _ = std::fs::write(nvme_dir.join("rdma_dmabuf_mr"), "1\n");
+        assert!(PciDeviceEnumerator::probe_rdma_dmabuf_peer_capable(
+            &nvme_dir
+        ));
+        let _ = std::fs::create_dir_all(nvme_dir.join("infiniband"));
+        assert!(PciDeviceEnumerator::probe_rdma_dmabuf_peer_capable(
+            &nvme_dir
+        ));
+
+        // Valid ACS-cleared bare-metal switch P2P report
+        let ok_rep = PciDeviceEnumerator::validate_acs_p2p_switch_topology(
+            &tmp,
+            "0000:81:00.0",
+            "0000:82:00.0",
+            true,
+        )?;
+        assert_eq!(ok_rep.common_switch_bdf.as_deref(), Some("0000:80:01.0"));
+        assert_eq!(
+            ok_rep.distance_class,
+            PcieP2pDistanceClass::SamePciSwitchAcsCleared
+        );
+        assert_eq!(
+            ok_rep.nvme_cmb_bar_offset,
+            Some(NvmeCmbBarOffset(0x0020_0000))
+        );
+        assert!(ok_rep.rdma_dmabuf_capable);
+
+        // Blocking ACS flag (`TRANSLATION_BLOCKING | P2P_REQUEST_REDIRECT`) on upstream switch bridge
+        let block_bits = (PcieAcsCapabilityFlags::TRANSLATION_BLOCKING
+            | PcieAcsCapabilityFlags::P2P_REQUEST_REDIRECT)
+            .bits();
+        if let Some(s) = cfg_acs.get_mut(0x126..0x128) {
+            s.copy_from_slice(&block_bits.to_le_bytes());
+        }
+        let _ = std::fs::write(switch_dir.join("config"), &cfg_acs);
+        assert!(matches!(
+            PciDeviceEnumerator::validate_acs_p2p_switch_topology(
+                &tmp,
+                "0000:81:00.0",
+                "0000:82:00.0",
+                true,
+            ),
+            Err(LibTpuError::PcieAcsP2pTopologyError(_))
+        ));
+        let non_strict_rep = PciDeviceEnumerator::validate_acs_p2p_switch_topology(
+            &tmp,
+            "0000:81:00.0",
+            "0000:82:00.0",
+            false,
+        )?;
+        assert_eq!(
+            non_strict_rep.distance_class,
+            PcieP2pDistanceClass::CrossSocketHostBounceRequired
+        );
+
+        let _ = std::fs::remove_dir_all(&tmp);
+        Ok(())
+    }
+
+    /// Exercises partial `sysfs` BAR resource lines, sub-`0x100` extended capability offsets,
+    /// endpoint `ACS` config parsing without `parent_switch`, and cross-`NUMA` shared-switch `P2P`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LibTpuError`] if temporary `sysfs` directory creation or topology validation fails.
+    #[test]
+    fn test_pci_sysfs_resource_bar_acs_endpoint_and_cross_numa_p2p() -> LibTpuResult<()> {
+        assert_eq!(
+            PciDeviceEnumerator::parse_sysfs_resource_bar_range("   \n", 0),
+            None
+        );
+        assert_eq!(
+            PciDeviceEnumerator::parse_sysfs_resource_bar_range("0x1000\n", 0),
+            None
+        );
+
+        let mut low_next = vec![0_u8; 0x110];
+        if let Some(s) = low_next.get_mut(0x100..0x104) {
+            s.copy_from_slice(&(0x0001_u32 | (0x080_u32 << 20)).to_le_bytes());
+        }
+        assert_eq!(
+            PciDeviceEnumerator::parse_pcie_acs_capability_flags(&low_next),
+            None
+        );
+
+        let mut cfg_acs = vec![0_u8; 0x110];
+        if let Some(s) = cfg_acs.get_mut(0x100..0x104) {
+            s.copy_from_slice(&u32::from(crate::hal::PCI_EXT_CAP_ID_ACS).to_le_bytes());
+        }
+        let sv_bits = PcieAcsCapabilityFlags::SOURCE_VALIDATION.bits();
+        if let Some(s) = cfg_acs.get_mut(0x106..0x108) {
+            s.copy_from_slice(&sv_bits.to_le_bytes());
+        }
+
+        let tmp = std::env::temp_dir().join(format!("libtpu_pci_acs_cov_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        assert!(scan_sysfs_pci_tpu_devices(&tmp.join("missing")).is_err());
+
+        let devs = tmp.join("bus").join("pci").join("devices");
+        let switch_dir = devs.join("0000:80:01.0");
+        let peer_dir = devs.join("0000:81:00.0");
+        let tpu_dir = devs.join("0000:82:00.0");
+        for dir in [&switch_dir, &peer_dir, &tpu_dir] {
+            std::fs::create_dir_all(dir).map_err(|e| LibTpuError::HardwareIoError {
+                operation: "mkdir",
+                errno: 1,
+                message: e.to_string(),
+            })?;
+        }
+        let _ = std::fs::write(peer_dir.join("config"), &cfg_acs);
+
+        // Endpoint `config` present + `parent_switch` absent covers endpoint closure and missing-switch branch.
+        let endpoint_only =
+            PciDeviceEnumerator::inspect_upstream_acs_bridge_chain(&tmp, "0000:81:00.0");
+        assert_eq!(endpoint_only.len(), 1);
+        assert_eq!(
+            endpoint_only.first().map(|h| h.acs_flags),
+            Some(PcieAcsCapabilityFlags::SOURCE_VALIDATION)
+        );
+
+        // Shared upstream switch (`common_switch_bdf.is_some()`) with cross-NUMA (`!raw_distance.supports_direct_bar2_p2p()`).
+        let _ = std::fs::write(switch_dir.join("config"), &cfg_acs);
+        let _ = std::fs::write(peer_dir.join("parent_switch"), "0000:80:01.0\n");
+        let _ = std::fs::write(tpu_dir.join("parent_switch"), "0000:80:01.0\n");
+        let _ = std::fs::write(peer_dir.join("numa_node"), "0\n");
+        let _ = std::fs::write(tpu_dir.join("numa_node"), "1\n");
+        let cross_rep = PciDeviceEnumerator::validate_acs_p2p_switch_topology(
+            &tmp,
+            "0000:81:00.0",
+            "0000:82:00.0",
+            false,
+        )?;
+        assert_eq!(cross_rep.common_switch_bdf.as_deref(), Some("0000:80:01.0"));
+        assert_eq!(
+            cross_rep.distance_class,
+            PcieP2pDistanceClass::CrossSocketHostBounceRequired
+        );
+
+        let _ = std::fs::write(tpu_dir.join("vendor"), "0x1ae0\n");
+        let _ = std::fs::write(tpu_dir.join("device"), "0x006f\n");
+        let scanned = scan_sysfs_pci_tpu_devices(&devs)?;
+        assert_eq!(scanned.len(), 1);
+
+        let _ = std::fs::remove_dir_all(&tmp);
+        Ok(())
+    }
 }

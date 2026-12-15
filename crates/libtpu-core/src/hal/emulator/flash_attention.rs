@@ -7,9 +7,9 @@ use super::simd_microkernels::{
     unpack_f8e5m2_slice_to_f32,
 };
 use super::tiled_gemm::{
-    PackedPanelCacheKey, batched_strided_gemm_bytes_with_precision,
-    batched_tiled_gemm_f32_with_precision, decode_raw_elem_to_f32, global_gemm_worker_pool,
-    global_packed_panel_cache, pack_f32_to_bytes, round_f32_to_bf16_rne, unpack_bytes_to_f32,
+    PackedPanelCacheKey, active_gemm_worker_pool, batched_strided_gemm_bytes_with_precision,
+    batched_tiled_gemm_f32_with_precision, decode_raw_elem_to_f32, global_packed_panel_cache,
+    pack_f32_to_bytes, round_f32_to_bf16_rne, unpack_bytes_to_f32,
 };
 use crate::compiler::middle_end::{FLASH_ATTN_BLOCK_KV, FLASH_ATTN_BLOCK_Q};
 use crate::compiler::opcode::{FlashAttentionFusionAttr, SlicedDiagonalDotAttr};
@@ -27,6 +27,7 @@ use std::sync::Arc;
 /// * `out_et` - Destination [`ElementType`].
 /// * `src_bytes` - Raw little-endian source tensor bytes.
 #[must_use]
+#[allow(clippy::too_many_lines)]
 pub fn try_convert_fast_float_bytes(
     in_et: ElementType,
     out_et: ElementType,
@@ -45,9 +46,33 @@ pub fn try_convert_fast_float_bytes(
         (ElementType::F32, ElementType::Bf16) => Some(convert_f32_bytes_to_bf16_fast(src_bytes)),
         (ElementType::Bf16, ElementType::F32) if (src_bytes.len() % 2) == 0 => {
             let elems = src_bytes.len() / 2;
-            let mut dst = vec![0.0_f32; elems];
-            let _ = unpack_bf16_bytes_to_f32(src_bytes, &mut dst);
-            Some(bytemuck::cast_slice::<f32, u8>(&dst).to_vec())
+            let byte_total = elems.saturating_mul(4);
+            let isa = super::SimdIsaLevel::detect_host();
+            if elems >= 262_144 {
+                let mut out = super::core_engine::take_uninit_large_hbm_slab_capacity(byte_total);
+                let out_addr = out.as_mut_ptr() as usize;
+                active_gemm_worker_pool().execute_parallel_items(elems, 65_536, |start, cnt| {
+                    let len = cnt.min(elems.saturating_sub(start));
+                    let sub_in = src_bytes.get(start * 2..(start + len) * 2).unwrap_or(&[]);
+                    // SAFETY: `out` is `16`-byte (`>= 4`-byte) aligned with capacity `>= elems * 4`,
+                    // and each worker writes to a strictly disjoint `[start .. start + len)` `f32` range.
+                    let sub_out = unsafe {
+                        std::slice::from_raw_parts_mut((out_addr as *mut f32).add(start), len)
+                    };
+                    let _ = super::simd_microkernels::unpack_bf16_bytes_to_f32_with_isa(
+                        sub_in, sub_out, isa,
+                    );
+                });
+                // SAFETY: Every byte `[0 .. byte_total)` was initialized across disjoint worker shards.
+                unsafe {
+                    out.set_len(byte_total);
+                }
+                Some(out)
+            } else {
+                let mut dst = vec![0.0_f32; elems];
+                let _ = unpack_bf16_bytes_to_f32(src_bytes, &mut dst);
+                Some(bytemuck::cast_slice::<f32, u8>(&dst).to_vec())
+            }
         }
         (ElementType::S32 | ElementType::U32, ElementType::F32) if (src_bytes.len() % 4) == 0 => {
             let elems = src_bytes.len() / 4;
@@ -71,7 +96,7 @@ pub fn try_convert_fast_float_bytes(
                 }
             };
             if elems >= 262_144 {
-                global_gemm_worker_pool().execute_parallel_items(
+                active_gemm_worker_pool().execute_parallel_items(
                     elems,
                     65_536,
                     |start_el, sub_cnt| {
@@ -568,7 +593,7 @@ pub fn eval_sliced_diagonal_dot_to_f32(
         count.saturating_add(1)
     };
 
-    global_gemm_worker_pool().execute_parallel_items(count, min_items, |start_idx, sub_len| {
+    active_gemm_worker_pool().execute_parallel_items(count, min_items, |start_idx, sub_len| {
         // SAFETY: Each parallel shard receives a strictly disjoint `[start_idx .. start_idx + sub_len)`
         // sub-range of `out` (`start_idx + sub_len <= out_total_len`).
         let out_sub = unsafe {
@@ -693,7 +718,7 @@ pub fn eval_sliced_diagonal_dot_bytes(
 
 /// Evaluates fused tiled online-softmax Multi-Head / Grouped-Query `FlashAttention` over `f32` slices.
 ///
-/// Dispatches across persistent [`global_gemm_worker_pool`] worker threads with L1-resident `[64, 64]`
+/// Dispatches across persistent [`active_gemm_worker_pool`] worker threads with L1-resident `[64, 64]`
 /// score tiles and zero `[B, H, Q, K]` HBM materialization.
 ///
 /// # Arguments
@@ -736,7 +761,7 @@ pub fn eval_flash_attention_fused_f32(
         total_tiles.saturating_add(1)
     };
 
-    global_gemm_worker_pool().execute_parallel_items(
+    active_gemm_worker_pool().execute_parallel_items(
         total_tiles,
         min_tiles,
         |tile_start, tile_cnt| {
@@ -1375,7 +1400,7 @@ pub fn eval_flash_attention_fused_bytes_with_slice_and_precision(
                 total_win_tiles.saturating_add(1)
             };
 
-            global_gemm_worker_pool().execute_parallel_items(
+            active_gemm_worker_pool().execute_parallel_items(
                 total_win_tiles,
                 min_win_tiles,
                 |tile_start, tile_cnt| {
@@ -2813,5 +2838,11 @@ mod tests {
             );
             assert_eq!(hi_out.len(), q_heads * 128 * 4);
         }
+
+        // Exercise parallel `(Bf16, F32)` branch (`elems >= 262_144`) in `try_convert_fast_float_bytes`
+        let big_bf16_in = vec![0x3F_u8; 262_144 * 2];
+        let big_f32_out =
+            try_convert_fast_float_bytes(ElementType::Bf16, ElementType::F32, &big_bf16_in);
+        assert_eq!(big_f32_out.as_ref().map(Vec::len), Some(262_144 * 4));
     }
 }

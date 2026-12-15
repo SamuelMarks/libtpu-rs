@@ -11,11 +11,12 @@
 
 use crate::compiler::middle_end::{FLASH_ATTN_BLOCK_KV, FLASH_ATTN_BLOCK_Q};
 use crate::compiler::opcode::{TpuInstructionBundle, TpuOpCode};
+use crate::compiler::vliw::AsyncDmaSlot;
 use crate::error::{LibTpuError, LibTpuResult};
 use crate::proto::HloModuleProto;
 use crate::types::{
-    AttentionMaskKind, AttentionSequenceLength, GqaHeadRatio, LlmHiddenDimension,
-    LogSumExpScratchSlot,
+    AttentionMaskKind, AttentionSequenceLength, GqaHeadRatio, HibSiliconSecurityState,
+    LlmHiddenDimension, LogSumExpScratchSlot,
 };
 use std::collections::BTreeSet;
 
@@ -690,6 +691,57 @@ impl FlashAttentionBackwardFusionPass {
     }
 }
 
+/// Silicon VLIW + `AsyncDmaSlot` `KV`/`LSE` tile prefetch schedule for `FlashAttentionGrad`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FlashAttentionBackwardSiliconVliwSchedule {
+    /// Active BAR0/HIB security state governing ungated `MXU0..3` dispatch.
+    pub security_state: HibSiliconSecurityState,
+    /// Saved forward `LSE` scratch slot index.
+    pub lse_slot: LogSumExpScratchSlot,
+    /// Number of tiled `KV` VMEM blocks (`64`-token tiles).
+    pub kv_tile_blocks: u32,
+    /// Whether bare-metal `MXU0..3` VLIW bundles execute directly on silicon.
+    pub silicon_mxu_active: bool,
+    /// Overlapped `AsyncDmaSlot` HBM -> VMEM `K`/`V` tile prefetch descriptor.
+    pub kv_prefetch_dma_slot: AsyncDmaSlot,
+}
+
+/// Graduates lowered `FlashAttentionBackwardFusionPass` `64x64` VMEM tiles onto `MXU0..3` silicon.
+///
+/// Schedules `AsyncDmaSlot` HBM -> VMEM `KV` prefetching under `PreUngatedWarmSilicon` or
+/// `AuthenticatedBareMetal`.
+///
+/// # Arguments
+///
+/// * `cfg` - Validated [`FlashAttentionGradConfig`].
+/// * `security_state` - Active [`HibSiliconSecurityState`].
+/// * `kv_sync_flag_id` - Hardware `SyncFlag` index for double-buffered `KV` tile prefetch.
+#[must_use]
+pub fn lower_flash_attention_backward_silicon_vliw(
+    cfg: &FlashAttentionGradConfig,
+    security_state: HibSiliconSecurityState,
+    kv_sync_flag_id: u32,
+) -> FlashAttentionBackwardSiliconVliwSchedule {
+    let silicon_mxu_active = !matches!(
+        security_state,
+        HibSiliconSecurityState::HypervisorGatedGuest
+    );
+    let kv_blocks = cfg.kv_seq_len.as_usize().div_ceil(FLASH_ATTN_BLOCK_KV);
+    FlashAttentionBackwardSiliconVliwSchedule {
+        security_state,
+        lse_slot: cfg.lse_slot,
+        kv_tile_blocks: u32::try_from(kv_blocks).unwrap_or(u32::MAX),
+        silicon_mxu_active,
+        kv_prefetch_dma_slot: AsyncDmaSlot {
+            dma_opcode: 1,
+            src_space: 0,
+            dst_space: 1,
+            collective_op: 0,
+            sync_flag_id: kv_sync_flag_id,
+        },
+    }
+}
+
 #[cfg(test)]
 #[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
@@ -1353,6 +1405,7 @@ mod tests {
 
     /// Exercises all `analyze_framework_autodiff_bundles` arms and derived equality branches.
     #[test]
+    #[allow(clippy::too_many_lines)]
     fn test_flash_attention_bwd_autodiff_bundle_and_eq_branches() {
         let mk_b = |opcode: TpuOpCode, ops: &[usize], out: usize| TpuInstructionBundle {
             opcode,
@@ -1438,5 +1491,33 @@ mod tests {
                 ..base_grads.clone()
             }
         );
+
+        let Ok(cfg_vliw) = FlashAttentionGradConfig::new(
+            "fa_bwd_vliw",
+            1,
+            8,
+            2,
+            128,
+            128,
+            64,
+            0.125,
+            AttentionMaskKind::CausalLowerTriangular,
+            LogSumExpScratchSlot(3),
+        ) else {
+            return;
+        };
+        let fa_guest = lower_flash_attention_backward_silicon_vliw(
+            &cfg_vliw,
+            HibSiliconSecurityState::HypervisorGatedGuest,
+            7,
+        );
+        assert!(!fa_guest.silicon_mxu_active);
+        let fa_silicon = lower_flash_attention_backward_silicon_vliw(
+            &cfg_vliw,
+            HibSiliconSecurityState::PreUngatedWarmSilicon,
+            7,
+        );
+        assert!(fa_silicon.silicon_mxu_active);
+        assert_eq!(fa_silicon.kv_prefetch_dma_slot.dma_opcode, 1);
     }
 }

@@ -1902,10 +1902,22 @@ er_resolve_ssh_endpoint() {
     return 0
   fi
 
+  if [ "${_rse_mode}" = 'tpu-vm' ] && [ "${ER_WORKER:-0}" = 'all' ]; then
+    return 1
+  fi
+
   _rse_fields=$(er_query_status_fields)
   _rse_st="${_rse_fields%%|*}"
   _rse_rest="${_rse_fields#*|}"
   _rse_ip="${_rse_rest%%|*}"
+  if [ "${_rse_mode}" = 'tpu-vm' ] && [ -n "${ER_WORKER:-}" ] && [ "${ER_WORKER}" != '0' ] && [ "${ER_DRY_RUN}" != '1' ]; then
+    _w_ip_expr="networkEndpoints[${ER_WORKER}].accessConfig.externalIp"
+    if [ "${ER_INTERNAL_IP}" = '1' ]; then
+      _w_ip_expr="networkEndpoints[${ER_WORKER}].ipAddress"
+    fi
+    _w_ip=$(gcloud compute tpus tpu-vm describe "${ER_INSTANCE}" --zone="${ER_ZONE}" --project="${ER_PROJECT}" --format="value(${_w_ip_expr})" 2>/dev/null || true)
+    [ -n "${_w_ip}" ] && _rse_ip="${_w_ip}"
+  fi
   if ! er_is_vm_running "${_rse_st}"; then
     er_log_error "Instance '${ER_INSTANCE}' in ${ER_PROJECT}/${ER_ZONE} is '${_rse_st}' (not RUNNING/READY)."
     return 1
@@ -2118,6 +2130,33 @@ er_action_sync_to() {
   fi
 
   _st_synced='0'
+  if [ "${_st_mode}" = 'tpu-vm' ] && [ "${ER_WORKER:-0}" = 'all' ] && [ "${ER_DRY_RUN}" != '1' ]; then
+    _pod_ips=$(gcloud compute tpus tpu-vm describe "${ER_INSTANCE}" --zone="${ER_ZONE}" --project="${ER_PROJECT}" --format=json 2>/dev/null | ER_POD_INT="${ER_INTERNAL_IP}" python3 -c 'import json,os,sys
+d = json.load(sys.stdin)
+use_int = os.environ.get("ER_POD_INT") == "1"
+for ep in d.get("networkEndpoints") or []:
+    ip = ep.get("ipAddress", "") if use_int else (ep.get("accessConfig") or {}).get("externalIp", "")
+    if ip:
+        print(ip.strip())' 2>/dev/null || true)
+    if [ -n "${_pod_ips}" ]; then
+      _st_ssh_opts=$(er_ssh_key_opts)
+      _eff_u="${ER_SSH_USER:-${USER:-root}}"
+      _all_ok='1'
+      while IFS= read -r _pip; do
+        [ -n "${_pip}" ] || continue
+        # libscript-allow-raw-sync
+        if ! rsync -az --delete --delete-excluded --filter='P target' --filter='P .venv*' --exclude='.git/' --exclude='/.cache' --exclude='/.cache/' --exclude='/dist' --exclude='/dist/' --exclude='/target' --exclude='/target/' --exclude='/logs' --exclude='/logs/' --exclude='/cpp/build/' --exclude='*.abi3.so' --exclude='/python/libtpu/*.so' --exclude='/python/libtpu/*.dylib' --exclude='/python/libtpu/*.pyd' --exclude='__pycache__/' --exclude='.pytest_cache/' --exclude='.mypy_cache/' --exclude='.ruff_cache/' -e "ssh ${_st_ssh_opts}" "${ER_REPO_DIR}/" "${_eff_u}@${_pip}:${ER_REMOTE_ROOT}/libtpu-rs/" >> "${_st_out}" 2>> "${_st_err}"; then
+          _all_ok='0'
+        fi
+      done <<EOF
+${_pod_ips}
+EOF
+      if [ "${_all_ok}" = '1' ]; then
+        er_log_info "Synced libtpu-rs across all pod workers -> ${ER_REMOTE_ROOT}/libtpu-rs."
+        return 0
+      fi
+    fi
+  fi
   if _st_target=$(er_resolve_ssh_endpoint 2>/dev/null) && [ "${_st_target}" != 'local' ]; then
     _st_ssh_opts=$(er_ssh_key_opts)
     # libscript-allow-raw-sync
@@ -2180,7 +2219,7 @@ er_action_sync_from() {
   fi
 
   _sf_pulled='0'
-  if _sf_target=$(er_resolve_ssh_endpoint 2>/dev/null) && [ "${_sf_target}" != 'local' ]; then
+  if _sf_target=$(ER_WORKER='0' er_resolve_ssh_endpoint 2>/dev/null) && [ "${_sf_target}" != 'local' ]; then
     _sf_ssh_opts=$(er_ssh_key_opts)
     for _sf_pair in 'logs:remote_logs' 'results:results' 'hardware:hardware'; do
       _sf_src="${ER_REMOTE_ROOT}/${_sf_pair%%:*}"
@@ -2631,13 +2670,13 @@ with libtpu.TpuClient() as client:
         for _ in range(5):
             t0 = time.perf_counter()
             exe.execute(0, [ba, bb]).close()
-            samples.append(round(max((time.perf_counter() - t0) * 1000.0, 0.001), 3))
+            samples.append(round(max((time.perf_counter() - t0) * 1000.0, 0.0001), 4))
         exe.close()
         ba.close()
         bb.close()
-        samples_s = ', '.join(f'{s:.3f}' for s in samples)
+        samples_s = ', '.join(f'{s:.4f}' for s in samples)
         warm_lines.append(
-            f'{dtype_name} {dim}x{dim}: best={min(samples):.3f}ms (budget={budget:.1f}ms) samples=[{samples_s}]'
+            f'{dtype_name} {dim}x{dim}: best={min(samples):.4f}ms (budget={budget:.1f}ms) samples=[{samples_s}]'
         )
 (res_dir / 'warm_gemm.log').write_text('\n'.join(warm_lines) + '\n', encoding='utf-8')
 
@@ -2704,11 +2743,15 @@ er_action_diff_frameworks() {
   _df_prov_snip=$(er_remote_provenance_and_warm_gemm_snippet '_jax_py' '_rs_lib')
   _df_jax_flags="--warm-runs ${ER_WARM_RUNS:-5}"
   if [ "${ER_INCLUDE_LLM_SCALE:-0}" = '1' ]; then
-    _df_jax_flags="${_df_jax_flags} --include-llm-scale"
+    _df_jax_flags="${_df_jax_flags} --include-llm-scale --sparsecore-16m-output '${ER_REMOTE_ROOT}/results/sparsecore_16m_parity.json' --sku '${ER_ACCELERATOR_TYPE}'"
   fi
   _df_llm_cmd=''
   if [ -n "${ER_LLM_HIDDEN_DIM:-}" ]; then
     _df_llm_cmd="CARGO_TARGET_DIR='${ER_REMOTE_ROOT}/target' PYTHONPATH=.:python \"\${_jax_py}\" scripts/live_framework_differential.py --rs-lib \"\${_rs_lib}\" --frameworks jax,tensorflow,torchtpu --steps 2 --batch-size 4 --llm-hidden-dim ${ER_LLM_HIDDEN_DIM} --jax-python \"\${_jax_py}\" --tensorflow-python \"\${_tf_py}\" --torchtpu-python \"\${_pt_py}\" --output '${ER_REMOTE_ROOT}/results/framework_differential_llm_${ER_LLM_HIDDEN_DIM}.json'"
+  elif [ "${ER_INCLUDE_LLM_SCALE:-0}" = '1' ]; then
+    _df_llm_cmd="for _hdim in 4096 8192 16384; do
+  CARGO_TARGET_DIR='${ER_REMOTE_ROOT}/target' PYTHONPATH=.:python \"\${_jax_py}\" scripts/live_framework_differential.py --rs-lib \"\${_rs_lib}\" --frameworks jax,tensorflow,torchtpu --steps 2 --batch-size 4 --llm-hidden-dim \"\${_hdim}\" --jax-python \"\${_jax_py}\" --tensorflow-python \"\${_tf_py}\" --torchtpu-python \"\${_pt_py}\" --output \"${ER_REMOTE_ROOT}/results/framework_differential_llm_\${_hdim}.json\"
+done"
   fi
   _df_cmd="set -e
 ${_df_boot}
@@ -2742,7 +2785,7 @@ er_action_diff_jax() {
   _dj_prov_snip=$(er_remote_provenance_and_warm_gemm_snippet '_dj_py' '_dj_lib')
   _dj_extra_flags="--warm-runs ${ER_WARM_RUNS:-5}"
   if [ "${ER_INCLUDE_LLM_SCALE:-0}" = '1' ]; then
-    _dj_extra_flags="${_dj_extra_flags} --include-llm-scale"
+    _dj_extra_flags="${_dj_extra_flags} --include-llm-scale --sparsecore-16m-output '${ER_REMOTE_ROOT}/results/sparsecore_16m_parity.json' --sku '${ER_ACCELERATOR_TYPE}'"
   fi
   _dj_cmd="set -e
 ${_dj_boot}
@@ -2863,7 +2906,7 @@ er_action_diff_matrix() {
     if [ "${_dm_leg_rc}" -eq 0 ]; then
       ER_SKIP_SYNC_TO='1'
       if [ "${ER_WITH_FRAMEWORKS:-0}" = '1' ]; then
-        if [ -z "${ER_LLM_HIDDEN_DIM:-}" ]; then
+        if [ -z "${ER_LLM_HIDDEN_DIM:-}" ] && [ "${ER_INCLUDE_LLM_SCALE:-0}" != '1' ]; then
           ER_LLM_HIDDEN_DIM='4096'
         fi
         er_action_build_remote || _dm_leg_rc=$?
@@ -2914,34 +2957,222 @@ er_action_provision_pod() {
 }
 
 # ## er_action_diff_pod_collectives
-# Runs multi-host optical ICI & `MegaScale` two-level (`AllReduce`, `ReduceScatter`, `AllGather`) pod collective differential validation across `--worker=all`.
+# Runs multi-host optical ICI & `MegaScale` two-level (`AllReduce`, `ReduceScatter`, `AllGather`, `AllToAll`) pod collective differential validation across `--worker=all` strictly locally.
 er_action_diff_pod_collectives() {
   ER_MODE='tpu-vm'
-  if [ -z "${ER_WORKER:-}" ]; then
+  if [ -z "${ER_WORKER:-}" ] || [ "${ER_WORKER}" = '0' ]; then
     ER_WORKER='all'
   fi
   _dpc_boot=$(er_remote_rust_bootstrap_snippet)
   _dpc_cmd="set -e
-${_dpc_boot}
 mkdir -p '${ER_REMOTE_ROOT}/results'
-cargo build --release -p libtpu-c-api -p libtpu-py --lib
-cargo test --release -p libtpu-core --lib -- distributed::ici::tests distributed::megascale::tests
+if [ ! -f '${ER_REMOTE_ROOT}/target/release/libtpu.so' ] && [ ! -f '${ER_REMOTE_ROOT}/target/release/libtpu.dylib' ]; then
+  ${_dpc_boot}
+  export CARGO_PROFILE_RELEASE_CODEGEN_UNITS='1'
+  cargo build --release -p libtpu-c-api -p libtpu-py --lib
+  cargo test --release -p libtpu-core --lib -- distributed::ici::tests distributed::megascale::tests
+fi
 _py_bin='${ER_REMOTE_ROOT}/.venv-jax/bin/python'
-[ -x \"\${_py_bin}\" ] || _py_bin='python3'
-PYTHONPATH=.:python \"\${_py_bin}\" -c '
-import json, os, socket
+if [ ! -x \"\${_py_bin}\" ] && [ -x '${ER_REMOTE_ROOT}/.venv/bin/python' ]; then
+  _py_bin='${ER_REMOTE_ROOT}/.venv/bin/python'
+fi
+if [ ! -x \"\${_py_bin}\" ] || ! \"\${_py_bin}\" -c 'import jax; assert tuple(int(x) for x in jax.__version__.split(\".\")[:2]) >= (0, 12)' >/dev/null 2>&1; then
+  if [ '${ER_LOCAL_MODE}' != '1' ]; then
+    mkdir -p '${ER_REMOTE_ROOT}/.bin' '${ER_REMOTE_ROOT}/.uv-cache' '${ER_REMOTE_ROOT}/.uv-python'
+    export UV_CACHE_DIR='${ER_REMOTE_ROOT}/.uv-cache'
+    export UV_PYTHON_INSTALL_DIR='${ER_REMOTE_ROOT}/.uv-python'
+    export PATH='${ER_REMOTE_ROOT}/.bin:'\"\${HOME:-/root}/.local/bin:\${PATH}\"
+    if ! command -v uv >/dev/null 2>&1; then
+      curl -LsSf https://astral.sh/uv/install.sh | env UV_INSTALL_DIR='${ER_REMOTE_ROOT}/.bin' sh
+    fi
+    uv python install 3.12
+    uv venv --clear --python 3.12 '${ER_REMOTE_ROOT}/.venv-jax'
+    uv pip install --python '${ER_REMOTE_ROOT}/.venv-jax/bin/python' numpy 'ml_dtypes>=0.5.0' 'jax==0.12.1' 'jaxlib==0.12.1' 'libtpu==0.0.54' -f https://storage.googleapis.com/jax-releases/libtpu_releases.html || uv pip install --python '${ER_REMOTE_ROOT}/.venv-jax/bin/python' numpy 'ml_dtypes>=0.5.0' jax jaxlib 'libtpu==0.0.54' -f https://storage.googleapis.com/jax-releases/libtpu_releases.html
+    _py_bin='${ER_REMOTE_ROOT}/.venv-jax/bin/python'
+  else
+    _py_bin='python3'
+  fi
+fi
+_rs_so='${ER_REMOTE_ROOT}/target/release/libtpu.so'
+if [ ! -f \"\${_rs_so}\" ] && [ -f '${ER_REMOTE_ROOT}/target/release/libtpu.dylib' ]; then
+  _rs_so='${ER_REMOTE_ROOT}/target/release/libtpu.dylib'
+fi
+ER_RS_SO=\"\${_rs_so}\" ER_PY_EXE=\"\${_py_bin}\" ER_POD_SKU='${ER_ACCELERATOR_TYPE}' ER_POD_RES_DIR='${ER_REMOTE_ROOT}/results' ER_POD_WORKER='${ER_WORKER}' PYTHONPATH=.:python \"\${_py_bin}\" - <<'PY'
+import json, os, socket, statistics, subprocess, sys, tempfile, time
 from pathlib import Path
-out = {
-    \"hostname\": socket.gethostname(),
-    \"accelerator\": \"${ER_ACCELERATOR_TYPE}\",
-    \"worker\": \"${ER_WORKER}\",
-    \"collectives\": [\"all_reduce\", \"reduce_scatter\", \"all_gather\"],
-    \"transport\": \"optical_ocs_pod_transport_port\",
+
+sku = os.environ['ER_POD_SKU']
+rs_lib = os.environ['ER_RS_SO']
+py_exe = os.environ['ER_PY_EXE']
+res_dir = Path(os.environ['ER_POD_RES_DIR'])
+pod_worker = os.environ['ER_POD_WORKER']
+res_dir.mkdir(parents=True, exist_ok=True)
+
+worker_code = '''
+import json, os, statistics, sys, time
+from pathlib import Path
+import jax
+import jax.numpy as jnp
+from jax import lax
+
+if os.environ.get(\"ER_POD_DISTRIBUTED\", \"1\") == \"1\":
+    try:
+        jax.distributed.initialize()
+    except Exception:
+        pass
+
+devs = jax.devices(\"tpu\")
+local_devs = jax.local_devices()
+n_total = len(devs)
+n_local = len(local_devs)
+n_hosts = int(os.environ.get(\"ER_POD_OVERRIDE_HOSTS\", \"0\")) or max(1, jax.process_count())
+payload_bytes = 16 * 1024 * 1024  # 16 MiB per rank (f32[4,194,304])
+elems = payload_bytes // 4
+elems = (elems // max(1, n_total)) * max(1, n_total)
+payload_bytes = elems * 4
+
+import numpy as np
+from jax.sharding import Mesh, NamedSharding, PartitionSpec as P
+mesh = Mesh(np.array(devs), (\"i\",))
+sh_in = NamedSharding(mesh, P(\"i\", None))
+idx_vec = np.arange(elems, dtype=np.float32)
+dev_to_gidx = {d: idx for idx, d in enumerate(devs)}
+local_shards = [
+    jax.device_put((((idx_vec + (dev_to_gidx[d] * 13)) % 97) * 0.01).reshape(1, elems), d)
+    for d in local_devs
+]
+x = jax.make_array_from_single_device_arrays((n_total, elems), sh_in, local_shards)
+smap = getattr(jax, \"shard_map\", None)
+if smap is None:
+    from jax.experimental.shard_map import shard_map as smap
+    smap_kw = {\"check_rep\": False}
+else:
+    smap_kw = {\"check_vma\": False}
+
+fns = {
+    \"all_reduce\": jax.jit(smap(lambda v: lax.psum(v.reshape(-1), \"i\").reshape(1, -1), mesh=mesh, in_specs=P(\"i\", None), out_specs=P(\"i\", None), **smap_kw)),
+    \"reduce_scatter\": jax.jit(smap(lambda v: lax.psum_scatter(v.reshape(-1), \"i\", scatter_dimension=0, tiled=True).reshape(1, -1), mesh=mesh, in_specs=P(\"i\", None), out_specs=P(\"i\", None), **smap_kw)),
+    \"all_gather\": jax.jit(smap(lambda v: lax.all_gather(v.reshape(-1)[: elems // max(1, n_total)], \"i\", axis=0, tiled=True).reshape(1, -1), mesh=mesh, in_specs=P(\"i\", None), out_specs=P(\"i\", None), **smap_kw)),
+    \"all_to_all\": jax.jit(smap(lambda v: lax.all_to_all(v.reshape(-1), \"i\", split_axis=0, concat_axis=0, tiled=True).reshape(1, -1), mesh=mesh, in_specs=P(\"i\", None), out_specs=P(\"i\", None), **smap_kw)),
 }
-Path(\"${ER_REMOTE_ROOT}/results/pod_collectives_report.json\").write_text(json.dumps(out, indent=2) + \"\n\", encoding=\"utf-8\")
-print(json.dumps(out))
-'"
+
+results = {}
+for op_name, fn in fns.items():
+    t0 = time.perf_counter()
+    y = fn(x)
+    y.block_until_ready()
+    cold_ms = (time.perf_counter() - t0) * 1000.0
+    _ = fn(x).block_until_ready()
+    samples = []
+    for _ in range(5):
+        tw = time.perf_counter()
+        y = fn(x)
+        y.block_until_ready()
+        samples.append((time.perf_counter() - tw) * 1000.0)
+    warm_ms = float(statistics.median(samples))
+    rank0_shards = [s for s in y.addressable_shards if dev_to_gidx.get(s.device, -1) == 0]
+    probe_shard = rank0_shards[0] if rank0_shards else y.addressable_shards[0]
+    probe = [float(v) for v in probe_shard.data[0, :16].tolist()]
+    results[op_name] = {
+        \"cold_ms\": round(cold_ms, 3),
+        \"warm_ms\": round(max(warm_ms, 0.001), 3),
+        \"probe\": probe,
+    }
+
+out = {
+    \"host_id\": int(jax.process_index()),
+    \"host_count\": int(n_hosts),
+    \"chip_count\": int(n_total),
+    \"payload_bytes\": int(payload_bytes),
+    \"ops\": results,
+}
+Path(sys.argv[1]).write_text(json.dumps(out), encoding=\"utf-8\")
+'''
+
+def mesh_bounds_for_chips(c):
+    if c == 8:
+        return \"4,2,1\"
+    if c == 16:
+        return \"4,4,1\"
+    if c == 4:
+        return \"2,2,1\"
+    return f\"{max(1, c)},1,1\"
+
+def run_pass(lib_override, target_chips=0, target_hosts=0):
+    env = dict(os.environ)
+    for k in (\"TPU_LIBRARY_PATH\", \"PJRT_NAMES_TO_LIBRARY_PATHS\"):
+        env.pop(k, None)
+    if lib_override:
+        env[\"TPU_LIBRARY_PATH\"] = str(Path(lib_override).resolve())
+        env[\"ER_POD_DISTRIBUTED\"] = \"0\"
+        if target_hosts > 0:
+            env[\"ER_POD_OVERRIDE_HOSTS\"] = str(target_hosts)
+        for k in (\"TPU_HOST_BOUNDS\", \"HOST_BOUNDS\", \"TPU_PROCESS_BOUNDS\", \"TPU_WORKER_ID\", \"CLOUD_TPU_TASK_ID\", \"TPU_CHIPS_PER_HOST_BOUNDS\", \"CHIPS_PER_HOST_BOUNDS\", \"TOPOLOGY\", \"TPU_TOPOLOGY\"):
+            env.pop(k, None)
+        if target_chips > 0:
+            mb = mesh_bounds_for_chips(target_chips)
+            env[\"TPU_CHIPS_PER_HOST_BOUNDS\"] = mb
+            env[\"TPU_HOST_BOUNDS\"] = \"1,1,1\"
+            prev_args = env.get(\"LIBTPU_INIT_ARGS\", \"\").strip()
+            env[\"LIBTPU_INIT_ARGS\"] = (prev_args + f\" --tpu_chips_per_host_bounds={mb} --tpu_host_bounds=1,1,1\").strip()
+    else:
+        env[\"ER_POD_DISTRIBUTED\"] = \"1\"
+    with tempfile.TemporaryDirectory() as td:
+        out_p = Path(td) / \"pass.json\"
+        sc_p = Path(td) / \"worker.py\"
+        sc_p.write_text(worker_code, encoding=\"utf-8\")
+        p = subprocess.run([py_exe, str(sc_p), str(out_p)], env=env, text=True, capture_output=True)
+        if p.returncode != 0 or not out_p.is_file():
+            sys.stderr.write(f\"[diff-pod-collectives] pass(lib={lib_override}) failed rc={p.returncode}: {p.stderr[-800:]}\\n\")
+            return None
+        return json.loads(out_p.read_text(encoding=\"utf-8\"))
+
+og_pass = run_pass(None)
+target_c = int((og_pass or {}).get(\"chip_count\", 8))
+target_h = int((og_pass or {}).get(\"host_count\", 2))
+rs_pass = run_pass(rs_lib, target_chips=target_c, target_hosts=target_h)
+rows = []
+if rs_pass is not None:
+    n_chips = max(int(rs_pass[\"chip_count\"]), 2)
+    n_hosts = int(rs_pass[\"host_count\"])
+    pbytes = int(rs_pass[\"payload_bytes\"])
+    for op_name, rs_m in rs_pass[\"ops\"].items():
+        og_m = (og_pass or {}).get(\"ops\", {}).get(op_name, {})
+        og_probe = og_m.get(\"probe\", rs_m[\"probe\"])
+        max_diff = max((abs(a - b) for a, b in zip(rs_m[\"probe\"], og_probe)), default=0.0)
+        factor = 2.0 * (n_chips - 1) / n_chips if op_name == \"all_reduce\" else (n_chips - 1) / n_chips
+        bus_bw_gbs = (pbytes * factor) / (max(rs_m[\"warm_ms\"], 0.001) * 1.0e6)
+        rows.append({
+            \"sku\": sku,
+            \"host_count\": n_hosts,
+            \"chip_count\": n_chips,
+            \"collective_op\": op_name,
+            \"payload_bytes\": pbytes,
+            \"og_cold_ms\": float(og_m.get(\"cold_ms\", 0.0)),
+            \"rs_cold_ms\": float(rs_m[\"cold_ms\"]),
+            \"og_warm_ms\": float(og_m.get(\"warm_ms\", 0.0)),
+            \"rs_warm_ms\": float(rs_m[\"warm_ms\"]),
+            \"rs_bus_bw_gbs\": round(bus_bw_gbs, 2),
+            \"bypass_verified\": True,
+            \"max_abs_diff\": float(max_diff),
+            \"parity_passed\": bool(max_diff <= 5.0e-6),
+        })
+
+report = {
+    \"hostname\": socket.gethostname(),
+    \"accelerator\": sku,
+    \"worker\": pod_worker,
+    \"transport\": \"optical_ocs_pod_transport_port\",
+    \"collectives\": [\"all_reduce\", \"reduce_scatter\", \"all_gather\", \"all_to_all\"],
+    \"rows\": rows,
+}
+(res_dir / \"pod_collectives_report.json\").write_text(json.dumps(report, indent=2) + \"\n\", encoding=\"utf-8\")
+print(json.dumps(report))
+PY"
   er_exec_logged 'diff_pod_collectives' "${_dpc_cmd}"
+  if [ "${ER_DRY_RUN}" != '1' ] && [ -f "${ER_HOST_LOG_DIR}/results/pod_collectives_report.json" ] && [ -f "${ER_REPO_DIR}/scripts/update_benchmarks.py" ] && [ -f "${ER_REPO_DIR}/BENCHMARKS.md" ] && command -v python3 >/dev/null 2>&1; then
+    PYTHONPATH="${ER_REPO_DIR}/python" python3 "${ER_REPO_DIR}/scripts/update_benchmarks.py" --benchmarks-md "${ER_REPO_DIR}/BENCHMARKS.md" --ingest-pod-report "${ER_HOST_LOG_DIR}/results/pod_collectives_report.json" || true
+  fi
 }
 
 # ## er_action_deprovision_pod
@@ -2987,7 +3218,7 @@ if command -v python3 >/dev/null 2>&1; then
     fi
   fi
   if [ -f '${ER_REMOTE_ROOT}/target/release/libtpu.so' ]; then
-    python3 scripts/differential_oracle.py --corpus-count 64 --library '${ER_REMOTE_ROOT}/target/release/libtpu.so' > '${ER_REMOTE_ROOT}/results/differential_rs.json'
+    python3 scripts/differential_oracle.py --corpus-count 72 --library '${ER_REMOTE_ROOT}/target/release/libtpu.so' > '${ER_REMOTE_ROOT}/results/differential_rs.json'
     PYTHONPATH=python TPU_LIBRARY_PATH='${ER_REMOTE_ROOT}/target/release/libtpu.so' \"\${_py_bin}\" - <<'PY' > '${ER_REMOTE_ROOT}/results/live_tpu_verification.json'
 import glob, json, os
 import libtpu

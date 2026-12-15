@@ -97,8 +97,8 @@ pub enum HloToken {
     Number(String),
     /// Decoded string literal enclosed in double quotes (`"..."`), with escape sequences resolved.
     StringLiteral(String),
-    /// Decoded binary byte payload from an MLIR hex-encoded string literal (`"0x0000803F..."`).
-    HexBlob(Vec<u8>),
+    /// Decoded zero-copy ref-counted binary slab from an MLIR hex literal (`"0x0000803F..."`).
+    HexBlob(super::ast::AlignedTensorSlab),
     /// Single-character delimiter or punctuation character (`=`, `:`, `,`, `(`, `)`, `{`, `}`, `[`, `]`, `<`, `>`, `?`, `*`, `+`, `-`, `/`).
     Punct(char),
     /// Arrow token (`->`).
@@ -261,6 +261,110 @@ fn winnow_lex_ident(input: &mut &str) -> Result<HloToken, ContextError> {
     Ok(HloToken::Ident(String::from(ident_str)))
 }
 
+/// Output byte threshold (`64 KiB`) above which `"0x..."` hex literals decode in parallel across [`crate::hal::GemmWorkerPool`].
+pub const PARALLEL_HEX_DECODE_MIN_BYTES: usize = 65_536;
+
+/// Converts a single ASCII byte into its 4-bit hex nibble (`0..=15`) or `0xFF` when non-hex.
+///
+/// # Arguments
+///
+/// * `b` - Input ASCII byte.
+const fn ascii_hex_nibble(b: u8) -> u8 {
+    match b {
+        b'0'..=b'9' => b - b'0',
+        b'a'..=b'f' => b - b'a' + 10,
+        b'A'..=b'F' => b - b'A' + 10,
+        _ => 0xFF,
+    }
+}
+
+/// Rounds `idx` down to the nearest UTF-8 character boundary in `s` (`<= s.len()`, MSRV `1.85`-compatible).
+///
+/// # Arguments
+///
+/// * `s` - UTF-8 string slice.
+/// * `idx` - Candidate byte index.
+fn floor_utf8_char_boundary(s: &str, mut idx: usize) -> usize {
+    idx = idx.min(s.len());
+    while idx > 0 && !s.is_char_boundary(idx) {
+        idx -= 1;
+    }
+    idx
+}
+
+/// Decodes a contiguous even-length `hex_chunk` into `dst_chunk`, returning `false` on any non-hex byte.
+///
+/// # Arguments
+///
+/// * `hex_chunk` - Even-length ASCII hex byte slice (`2 * dst_chunk.len()`).
+/// * `dst_chunk` - Destination output byte slice.
+fn decode_hex_pair_chunk(hex_chunk: &[u8], dst_chunk: &mut [u8]) -> bool {
+    for (pair, slot) in hex_chunk.chunks_exact(2).zip(dst_chunk.iter_mut()) {
+        let b0 = pair.first().copied().unwrap_or(0);
+        let b1 = pair.get(1).copied().unwrap_or(0);
+        let hi = ascii_hex_nibble(b0);
+        let lo = ascii_hex_nibble(b1);
+        if ((hi | lo) & 0xF0) != 0 {
+            return false;
+        }
+        *slot = (hi << 4) | lo;
+    }
+    true
+}
+
+/// Decodes an ASCII hex nibble slice (`hex_ascii`, without `"0x"` prefix) directly into a
+/// zero-copy [`super::ast::AlignedTensorSlab`], parallelizing `>= 64 KiB` blobs across [`crate::hal::GemmWorkerPool`].
+///
+/// # Arguments
+///
+/// * `hex_ascii` - Raw ASCII hex byte slice after `"0x"` / `"0X"`.
+#[must_use]
+pub fn decode_hex_nibble_slice_parallel(hex_ascii: &[u8]) -> Option<super::ast::AlignedTensorSlab> {
+    if hex_ascii.is_empty() || (hex_ascii.len() & 1) != 0 {
+        return None;
+    }
+    let out_len = hex_ascii.len() / 2;
+    let mut out = vec![0_u8; out_len];
+    if out_len < PARALLEL_HEX_DECODE_MIN_BYTES {
+        if !decode_hex_pair_chunk(hex_ascii, &mut out) {
+            return None;
+        }
+        return Some(super::ast::AlignedTensorSlab::from_vec(out));
+    }
+    let chunk_out_bytes = 16_384_usize;
+    let num_chunks = out_len.div_ceil(chunk_out_bytes);
+    let out_base_addr = out.as_mut_ptr() as usize;
+    let invalid = std::sync::atomic::AtomicBool::new(false);
+    crate::hal::active_gemm_worker_pool().execute_parallel_items(
+        num_chunks,
+        1,
+        |start_chunk, count| {
+            if invalid.load(std::sync::atomic::Ordering::Relaxed) {
+                return;
+            }
+            let out_start = start_chunk.saturating_mul(chunk_out_bytes);
+            let out_end = start_chunk
+                .saturating_add(count)
+                .saturating_mul(chunk_out_bytes)
+                .min(out_len);
+            let sub_out_len = out_end.saturating_sub(out_start);
+            let src_sub = hex_ascii.get(out_start * 2..out_end * 2).unwrap_or(&[]);
+            // SAFETY: Each worker owns a strictly disjoint `[out_start .. out_end)` sub-slice of
+            // `out`, and `execute_parallel_items` joins all workers synchronously before `out` is read.
+            let dst_sub = unsafe {
+                std::slice::from_raw_parts_mut((out_base_addr + out_start) as *mut u8, sub_out_len)
+            };
+            if !decode_hex_pair_chunk(src_sub, dst_sub) {
+                invalid.store(true, std::sync::atomic::Ordering::Relaxed);
+            }
+        },
+    );
+    if invalid.load(std::sync::atomic::Ordering::Relaxed) {
+        return None;
+    }
+    Some(super::ast::AlignedTensorSlab::from_vec(out))
+}
+
 /// Decodes a hex digit character (`0..=9`, `a..=f`, `A..=F`) into its `0..=15` numeric value.
 ///
 /// # Arguments
@@ -289,17 +393,28 @@ fn winnow_lex_string_or_hex(input: &mut &str) -> Result<HloToken, ContextError> 
     let Some(after_open) = input.strip_prefix('"') else {
         return Err(ContextError::new());
     };
+    let raw_after = after_open.as_bytes();
+    if let Some(hex_tail) = raw_after
+        .strip_prefix(b"0x")
+        .or_else(|| raw_after.strip_prefix(b"0X"))
+        && let Some(rel_quote) = hex_tail.iter().position(|&b| b == b'"' || b == b'\\')
+        && hex_tail.get(rel_quote) == Some(&b'"')
+    {
+        let hex_slice = hex_tail.get(..rel_quote).unwrap_or(&[]);
+        if let Some(slab) = decode_hex_nibble_slice_parallel(hex_slice) {
+            *input = after_open.get(2 + rel_quote + 1..).unwrap_or("");
+            return Ok(HloToken::HexBlob(slab));
+        }
+    }
     let mut chars = after_open.char_indices();
     let mut decoded = String::new();
     let mut end_byte_idx = None;
-    let mut had_escape = false;
     while let Some((idx, ch)) = chars.next() {
         if ch == '"' {
             end_byte_idx = Some(idx);
             break;
         }
         if ch == '\\' {
-            had_escape = true;
             if let Some((_, esc)) = chars.next() {
                 match esc {
                     '"' => decoded.push('"'),
@@ -330,27 +445,6 @@ fn winnow_lex_string_or_hex(input: &mut &str) -> Result<HloToken, ContextError> 
         return Err(ContextError::new());
     };
     *input = after_open.get(close_idx + 1..).unwrap_or("");
-    if !had_escape
-        && let Some(hex_body) = decoded
-            .strip_prefix("0x")
-            .or_else(|| decoded.strip_prefix("0X"))
-        && !hex_body.is_empty()
-        && hex_body.len() % 2 == 0
-        && hex_body.chars().all(|c| c.is_ascii_hexdigit())
-    {
-        let mut bytes = Vec::with_capacity(hex_body.len() / 2);
-        let hex_bytes = hex_body.as_bytes();
-        let mut i = 0_usize;
-        while i + 1 < hex_bytes.len() {
-            let hi = hex_char_to_nibble(char::from(hex_bytes.get(i).copied().unwrap_or(b'0')))
-                .unwrap_or(0);
-            let lo = hex_char_to_nibble(char::from(hex_bytes.get(i + 1).copied().unwrap_or(b'0')))
-                .unwrap_or(0);
-            bytes.push((hi << 4) | lo);
-            i += 2;
-        }
-        return Ok(HloToken::HexBlob(bytes));
-    }
     Ok(HloToken::StringLiteral(decoded))
 }
 
@@ -846,9 +940,23 @@ impl CompiledProgram {
     /// * `text` - Source MLIR module text.
     #[must_use]
     pub fn parse_mosaic_metadata(text: &str) -> MosaicTargetMetadata {
+        let head = text.split_once("{-#").map_or(text, |(ir_part, _)| ir_part);
+        let filtered_buf: String;
+        let scan_text = if head.len() > PARALLEL_HEX_DECODE_MIN_BYTES && head.contains("\"0x") {
+            filtered_buf = head
+                .lines()
+                .filter(|line| {
+                    line.len() <= PARALLEL_HEX_DECODE_MIN_BYTES || !line.contains("\"0x")
+                })
+                .collect::<Vec<_>>()
+                .join("\n");
+            filtered_buf.as_str()
+        } else {
+            head
+        };
         let mut meta = MosaicTargetMetadata {
-            has_mosaic_ops: text.contains("tpu."),
-            scratch_vmem_bytes: Self::parse_single_usize_attr(text, "scratch_vmem_bytes")
+            has_mosaic_ops: scan_text.contains("tpu."),
+            scratch_vmem_bytes: Self::parse_single_usize_attr(scan_text, "scratch_vmem_bytes")
                 .unwrap_or(0),
             ..MosaicTargetMetadata::default()
         };
@@ -858,7 +966,7 @@ impl CompiledProgram {
             ("mhlo.layout_mode", &mut meta.layout_mode),
             ("mhlo.sharding", &mut meta.sharding),
         ] {
-            if let Some(val) = text
+            if let Some(val) = scan_text
                 .split_once(key)
                 .and_then(|(_, after)| after.split_once('"'))
                 .and_then(|(_, quoted)| quoted.split_once('"'))
@@ -867,7 +975,7 @@ impl CompiledProgram {
                 *dst = String::from(val);
             }
         }
-        if let Some(list_str) = text
+        if let Some(list_str) = scan_text
             .split_once("dimension_semantics")
             .and_then(|(_, after)| after.split_once('['))
             .and_then(|(_, inner)| inner.split_once(']'))
@@ -1200,7 +1308,10 @@ impl CompiledProgram {
     ///
     /// * `text` - UTF-8 lossy program text.
     pub(super) fn extract_module_name(text: &str) -> String {
-        let tokens = HloLexer::tokenize(text);
+        let raw_end = text.find("\"0x").unwrap_or(text.len()).min(8192);
+        let safe_end = floor_utf8_char_boundary(text, raw_end);
+        let header_slice = text.get(..safe_end).unwrap_or(text);
+        let tokens = HloLexer::tokenize(header_slice);
         HloParser::parse_module_name(&tokens)
     }
 
@@ -1275,7 +1386,21 @@ impl CompiledProgram {
     /// * `key` - Attribute key substring to search for.
     #[must_use]
     pub fn parse_single_usize_attr(line: &str, key: &str) -> Option<usize> {
-        let tokens = HloLexer::tokenize(line);
+        let byte_pos = line.find(key)?;
+        let win_slice = if line.len() > 256 {
+            let start = floor_utf8_char_boundary(line, byte_pos);
+            let end = floor_utf8_char_boundary(
+                line,
+                byte_pos
+                    .saturating_add(key.len())
+                    .saturating_add(128)
+                    .min(line.len()),
+            );
+            line.get(start..end).unwrap_or(line)
+        } else {
+            line
+        };
+        let tokens = HloLexer::tokenize(win_slice);
         let key_pos = tokens
             .iter()
             .position(|t| matches!(t, HloToken::Ident(id) if id == key))?;
@@ -2285,5 +2410,42 @@ impl CompiledProgram {
             bundles,
             output_slots,
         }
+    }
+}
+
+#[cfg(test)]
+#[cfg_attr(coverage_nightly, coverage(off))]
+mod tests {
+    //! Unit tests for UTF-8 boundary rounding, parallel hex-nibble error short-circuiting,
+    //! string/hex escape lexing, and large Mosaic header scanning.
+
+    use super::*;
+
+    /// Verifies [`floor_utf8_char_boundary`], invalid parallel hex-nibble short-circuiting,
+    /// uppercase `\x` hex escapes, `"0x..."` escape/EOF fallbacks, and large non-hex Mosaic headers.
+    #[test]
+    fn test_lexer_utf8_boundary_parallel_hex_error_and_string_escapes() {
+        assert_eq!(floor_utf8_char_boundary("", 0), 0);
+        assert_eq!(floor_utf8_char_boundary("é", 1), 0);
+        assert_eq!(floor_utf8_char_boundary("aé", 2), 1);
+
+        let bad_large_hex = vec![b'Z'; 8_388_608];
+        assert!(decode_hex_nibble_slice_parallel(&bad_large_hex).is_none());
+
+        let upper_esc = HloLexer::tokenize("\"\\x4A\"");
+        assert_eq!(upper_esc, vec![HloToken::StringLiteral(String::from("J"))]);
+
+        let unterm_hex = HloLexer::tokenize("\"0x1234");
+        assert_eq!(unterm_hex.len(), 2);
+
+        let escaped_hex_prefix = HloLexer::tokenize("\"0x12\\x3334\"");
+        assert_eq!(
+            escaped_hex_prefix,
+            vec![HloToken::StringLiteral(String::from("0x12334"))]
+        );
+
+        let large_non_hex_head = " ".repeat(PARALLEL_HEX_DECODE_MIN_BYTES + 32);
+        let meta = CompiledProgram::parse_mosaic_metadata(&large_non_hex_head);
+        assert!(!meta.has_mosaic_ops);
     }
 }

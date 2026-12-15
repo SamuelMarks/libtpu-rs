@@ -1455,6 +1455,161 @@ impl SparseCoreTensorCoreSyncPipeline {
     }
 }
 
+/// Single 8-bank `SPMEM` ping-pong pipeline stage overlapped behind `TC0`/`TC1` dense `MXU` compute
+/// (`EightBankSpmemPingPongStage`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct EightBankSpmemPingPongStage {
+    /// Zero-based ping-pong epoch index (`0..num_stages`).
+    pub stage_index: u32,
+    /// Active 8-bank `SPMEM` bitmask (`0x0F` = ping banks `0..3`, `0xF0` = pong banks `4..7`).
+    pub spmem_bank_mask: u8,
+    /// Scratchpad byte offset (`0` for ping half-window, `half_window_bytes` for pong half-window).
+    pub spmem_window_offset: SpmemByteOffset,
+    /// `TensorCore` -> `SparseCore` gradient-ready [`SyncFlagIndex`].
+    pub tc_ready_sync_flag: SyncFlagIndex,
+    /// `SparseCore` -> `TensorCore` scatter-retired [`SyncFlagIndex`].
+    pub sc_done_sync_flag: SyncFlagIndex,
+    /// Deduplicated vocabulary rows updated during this stage.
+    pub stage_unique_rows: u32,
+}
+
+/// Complete 8-bank `SPMEM` ping-pong overlap schedule across `16M`–`64M`-row embedding tables
+/// (`EightBankSpmemPingPongSchedule`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EightBankSpmemPingPongSchedule {
+    /// Target Cloud TPU hardware generation (`V4`..`V7x`).
+    pub generation: TpuGeneration,
+    /// Hardware descriptor ring version (`2` = `16`-byte V2; `3` = `24`-byte V3).
+    pub descriptor_version: u8,
+    /// Ordered ping-pong `SPMEM` double-buffered stages.
+    pub stages: Vec<EightBankSpmemPingPongStage>,
+    /// Basis points (`0..=10_000`) of `SC0..SC3` DMA latency hidden behind `TC0`/`TC1` compute.
+    pub hidden_behind_tc_bps: u16,
+}
+
+/// 8-bank `SPMEM` ping-pong double-buffering overlap scheduler (`EightBankSpmemPingPongScheduler`)
+/// hiding `16M`–`64M`-row `SC0..SC3` scatter-updates behind `TC0`/`TC1` dense `MXU` compute.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct EightBankSpmemPingPongScheduler {
+    /// Target Cloud TPU hardware generation.
+    pub generation: TpuGeneration,
+    /// Logical TPU device ordinal.
+    pub device_id: u32,
+}
+
+impl EightBankSpmemPingPongScheduler {
+    /// Constructs an [`EightBankSpmemPingPongScheduler`] for `generation` and `device_id`.
+    ///
+    /// # Arguments
+    ///
+    /// * `generation` - Target [`TpuGeneration`].
+    /// * `device_id` - Logical TPU device ordinal.
+    #[must_use]
+    pub const fn new(generation: TpuGeneration, device_id: u32) -> Self {
+        Self {
+            generation,
+            device_id,
+        }
+    }
+
+    /// Plans an 8-bank `SPMEM` (`0x0F` ping / `0xF0` pong) double-buffered overlap schedule using
+    /// hardware [`TcScOverlapSemaphorePair`] [`SyncFlagIndex`] handshakes.
+    ///
+    /// # Arguments
+    ///
+    /// * `vocab_rows` - Total embedding vocabulary rows (`1` to `67_108_864+`).
+    /// * `active_unique_rows` - Active deduplicated rows touched in the batch (`>= 1`).
+    /// * `embedding_dim` - Embedding vector width (`>= 1`).
+    /// * `sem_pair` - Validated [`TcScOverlapSemaphorePair`] (`tc_ready_flag`, `sc_done_flag`).
+    /// * `tc_dense_compute_cycles` - Concurrent `TC0`/`TC1` dense `MXU` cycles available for hiding.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LibTpuError::SparseCoreHardwareDoorbellError`] if `self.generation` lacks
+    /// `SparseCore` engines or if `vocab_rows`, `active_unique_rows`, or `embedding_dim` is zero.
+    pub fn plan_eight_bank_ping_pong_overlap(
+        &self,
+        vocab_rows: u64,
+        active_unique_rows: u32,
+        embedding_dim: u32,
+        sem_pair: TcScOverlapSemaphorePair,
+        tc_dense_compute_cycles: u64,
+    ) -> LibTpuResult<EightBankSpmemPingPongSchedule> {
+        let is_v3 = matches!(self.generation, TpuGeneration::V6e | TpuGeneration::V7x);
+        let descriptor_version = if is_v3 { 3_u8 } else { 2_u8 };
+        if self.generation.sparse_cores_per_chip() == 0
+            || vocab_rows == 0
+            || active_unique_rows == 0
+            || embedding_dim == 0
+            || u64::from(active_unique_rows) > vocab_rows
+        {
+            return Err(LibTpuError::sparse_core_hardware_doorbell_error(
+                self.device_id,
+                0,
+                descriptor_version,
+                active_unique_rows,
+                0,
+                format!(
+                    "Invalid 8-bank SPMEM ping-pong parameters on {}: vocab_rows={vocab_rows}, \
+                     active_unique_rows={active_unique_rows}, embedding_dim={embedding_dim}",
+                    self.generation
+                ),
+            ));
+        }
+
+        let spmem_total_bytes: u32 = if is_v3 { 524_288 } else { 262_144 };
+        let half_window_bytes = spmem_total_bytes / 2;
+        let bytes_per_row = embedding_dim.saturating_mul(8).max(8);
+        let rows_per_half_window = (half_window_bytes / bytes_per_row).max(1);
+        let num_stages = active_unique_rows.div_ceil(rows_per_half_window);
+        let mut stages = Vec::with_capacity(num_stages as usize);
+        let mut remaining = active_unique_rows;
+        for stage_idx in 0..num_stages {
+            let chunk = remaining.min(rows_per_half_window);
+            remaining = remaining.saturating_sub(chunk);
+            let is_pong = (stage_idx & 1) == 1;
+            let spmem_bank_mask = if is_pong { 0xF0_u8 } else { 0x0F_u8 };
+            let spmem_window_offset = if is_pong {
+                SpmemByteOffset(half_window_bytes)
+            } else {
+                SpmemByteOffset(0)
+            };
+            let flag_stride = stage_idx.saturating_mul(2);
+            stages.push(EightBankSpmemPingPongStage {
+                stage_index: stage_idx,
+                spmem_bank_mask,
+                spmem_window_offset,
+                tc_ready_sync_flag: SyncFlagId(
+                    sem_pair.tc_ready_flag.0.saturating_add(flag_stride),
+                ),
+                sc_done_sync_flag: SyncFlagId(sem_pair.sc_done_flag.0.saturating_add(flag_stride)),
+                stage_unique_rows: chunk,
+            });
+        }
+
+        let sc_dma_cycles = u64::from(active_unique_rows)
+            .saturating_mul(u64::from(embedding_dim))
+            .div_ceil(16)
+            .max(1);
+        let hidden_behind_tc_bps = if tc_dense_compute_cycles >= sc_dma_cycles {
+            10_000_u16
+        } else {
+            let scaled = tc_dense_compute_cycles
+                .saturating_mul(10_000)
+                .checked_div(sc_dma_cycles)
+                .unwrap_or(0);
+            u16::try_from(scaled.min(10_000)).unwrap_or(10_000)
+        };
+
+        Ok(EightBankSpmemPingPongSchedule {
+            generation: self.generation,
+            descriptor_version,
+            stages,
+            hidden_behind_tc_bps,
+        })
+    }
+}
+
 #[cfg(test)]
 #[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
@@ -2006,6 +2161,53 @@ mod tests {
                 .map(|d| d.unique_row_ids.as_slice()),
             Some([0_u32, 4, 65_544].as_slice())
         );
+        Ok(())
+    }
+
+    /// Exercises `EightBankSpmemPingPongScheduler` across `16M`–`64M`-row vocabulary tables,
+    /// `V2`/`V3` descriptor versions, `0x0F`/`0xF0` bank alternation, full (`10_000` bps) and
+    /// partial `TC0`/`TC1` hiding, and all validation error branches.
+    #[test]
+    fn test_eight_bank_spmem_ping_pong_scheduler_16m_to_64m_rows() -> LibTpuResult<()> {
+        let sem = TcScOverlapSemaphorePair::new(SyncFlagId(8), SyncFlagId(9))?;
+        let trillium_sched = EightBankSpmemPingPongScheduler::new(TpuGeneration::V6e, 0);
+        let plan_64m = trillium_sched
+            .plan_eight_bank_ping_pong_overlap(67_108_864, 16_384, 32, sem, 1_000_000)?;
+        assert_eq!(plan_64m.descriptor_version, 3);
+        assert_eq!(plan_64m.hidden_behind_tc_bps, 10_000);
+        assert!(plan_64m.stages.len() >= 2);
+        assert_eq!(
+            plan_64m.stages.first().map(|s| s.spmem_bank_mask),
+            Some(0x0F)
+        );
+        assert_eq!(
+            plan_64m.stages.get(1).map(|s| s.spmem_bank_mask),
+            Some(0xF0)
+        );
+
+        let viper_sched = EightBankSpmemPingPongScheduler::new(TpuGeneration::V5p, 1);
+        let partial =
+            viper_sched.plan_eight_bank_ping_pong_overlap(16_777_216, 4096, 16, sem, 512)?;
+        assert_eq!(partial.descriptor_version, 2);
+        assert!(partial.hidden_behind_tc_bps < 10_000);
+
+        // Non-SparseCore generation and invalid bounds -> `SparseCoreHardwareDoorbellError`
+        assert!(matches!(
+            EightBankSpmemPingPongScheduler::new(TpuGeneration::V2, 0)
+                .plan_eight_bank_ping_pong_overlap(16_777_216, 64, 16, sem, 100),
+            Err(LibTpuError::SparseCoreHardwareDoorbellError(_))
+        ));
+        for (vocab, uniq, dim) in [
+            (0_u64, 16_u32, 8_u32),
+            (1024, 0, 8),
+            (1024, 16, 0),
+            (8, 16, 8),
+        ] {
+            assert!(matches!(
+                trillium_sched.plan_eight_bank_ping_pong_overlap(vocab, uniq, dim, sem, 100),
+                Err(LibTpuError::SparseCoreHardwareDoorbellError(_))
+            ));
+        }
         Ok(())
     }
 }

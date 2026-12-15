@@ -27,10 +27,59 @@ use crate::hal::{
     BAR0_CSR_SYNC_FLAG_BASE,
 };
 use crate::types::{
-    CooDedupBucketCount, EmbeddingMutationResidency, MmioOffset, SparseCoreDmaQueueId,
-    SparseCoreSubcoreMask, SpmemAddress, SpmemByteOffset, SyncFlagId, TcScOverlapSemaphorePair,
-    TpuGeneration,
+    CooDedupBucketCount, EmbeddingMutationResidency, HibSiliconSecurityState, MmioOffset,
+    SparseCoreDmaQueueId, SparseCoreSubcoreMask, SpmemAddress, SpmemByteOffset, SyncFlagId,
+    TcScOverlapSemaphorePair, TpuGeneration,
 };
+
+/// Bare-metal BAR0 descriptor-ring doorbell port for `SC0..SC3` V2 (`16` B) & V3 (`24` B) subcores
+/// (`Phase 4` §7.1, `SparseCoreHardwareDoorbellPort`).
+pub trait SparseCoreHardwareDoorbellPort {
+    /// Submits a V2 (`16`-byte on `v4`/`v5e`/`v5p`) or V3 (`24`-byte on `v6e`/`v7x`) descriptor
+    /// ring slice to physical subcore `subcore_id` (`0..4` = `SC0..SC3`) and rings the BAR0
+    /// `BAR0_CSR_SPARSECORE_RUN_CONTROL` doorbell under `hib_state`.
+    ///
+    /// # Arguments
+    ///
+    /// * `hib_state` - Active [`HibSiliconSecurityState`] governing bare-metal silicon ungating.
+    /// * `subcore_id` - Physical `SparseCore` subcore ordinal (`0..4` = `SC0..SC3`).
+    /// * `descriptor_version` - Hardware codec version (`2` for `16`-byte V2; `3` for `24`-byte V3).
+    /// * `spmem_bank_mask` - Active 8-bank `SPMEM` ping-pong mask (`0x0F` ping or `0xF0` pong).
+    /// * `optimizer_opcode` - Hardware `TEC` optimizer opcode (`0..=18`).
+    /// * `descriptor_bytes` - Contiguous V2/V3 encoded descriptor ring payload.
+    /// * `sem_pair` - Coupled `TC0`/`TC1` <-> `SC0..SC3` [`TcScOverlapSemaphorePair`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LibTpuError::SparseCoreHardwareDoorbellError`] if `hib_state` is hypervisor-gated,
+    /// `subcore_id >= 4`, `descriptor_bytes` is empty/misaligned, the hardware ring overflows, or
+    /// BAR0 completion reports a fault.
+    #[allow(clippy::too_many_arguments)]
+    fn ring_hardware_descriptor_doorbell(
+        &mut self,
+        hib_state: HibSiliconSecurityState,
+        subcore_id: u8,
+        descriptor_version: u8,
+        spmem_bank_mask: u8,
+        optimizer_opcode: u8,
+        descriptor_bytes: &[u8],
+        sem_pair: TcScOverlapSemaphorePair,
+    ) -> LibTpuResult<u32>;
+}
+
+/// Telemetry report returned by [`SparseCoreSiliconQueueExecutor::execute_authenticated_hardware_doorbell_step`]
+/// (`SparseCoreDoorbellSubmissionReport`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct SparseCoreDoorbellSubmissionReport {
+    /// Base silicon queue execution report including prefetched `step t + 1` activations.
+    pub execution_report: SparseCoreSiliconExecutionReport,
+    /// Hardware descriptor codec version (`2` = `16`-byte V2; `3` = `24`-byte V3).
+    pub descriptor_version: u8,
+    /// Per-subcore (`SC0..SC3`) hardware descriptor ring depths submitted via BAR0 doorbells.
+    pub subcore_ring_depths: Vec<(u8, u32, u8)>,
+    /// Planned 8-bank `SPMEM` ping-pong schedule hiding scatter updates behind `TC0`/`TC1`.
+    pub ping_pong_schedule: super::spmem_coo_gather::EightBankSpmemPingPongSchedule,
+}
 
 /// Asynchronous `SC0..SC3` `SPMEM` scratchpad banking & non-blocking `TC0`/`TC1` overlap port
 /// (`Phase 4` §7.1, `SparseCoreSpmemOverlapPort`).
@@ -193,6 +242,12 @@ pub struct RecordedSparseCoreSiliconPort {
     pub simulate_queue_timeout: bool,
     /// When `true`, `SparseCoreSpmemOverlapPort::signal_and_await_tc_sc_overlap` simulates a `SyncFlag` deadlock.
     pub simulate_sync_deadlock: bool,
+    /// Maximum hardware descriptor ring capacity (`0` uses default `4096` descriptors).
+    pub max_doorbell_ring_depth: u32,
+    /// When `true`, `ring_hardware_descriptor_doorbell` simulates a BAR0 completion fault.
+    pub simulate_doorbell_completion_fault: bool,
+    /// Recorded `(subcore_id, descriptor_version, queue_depth, spmem_bank_mask)` hardware doorbells.
+    pub recorded_doorbells: Vec<(u8, u8, u32, u8)>,
 }
 
 impl RecordedSparseCoreSiliconPort {
@@ -223,6 +278,157 @@ impl RecordedSparseCoreSiliconPort {
         self.simulate_sync_deadlock = simulate_deadlock;
         self
     }
+
+    /// Configures maximum BAR0 hardware descriptor ring depth and optional completion fault injection.
+    ///
+    /// # Arguments
+    ///
+    /// * `max_depth` - Maximum descriptors accepted per subcore ring before overflow.
+    /// * `simulate_fault` - `true` to simulate a BAR0 subcore completion fault.
+    #[must_use]
+    pub const fn with_doorbell_limits(mut self, max_depth: u32, simulate_fault: bool) -> Self {
+        self.max_doorbell_ring_depth = max_depth;
+        self.simulate_doorbell_completion_fault = simulate_fault;
+        self
+    }
+
+    /// Records a subcore `SPMEM` window BAR0 CSR write infallibly.
+    ///
+    /// # Arguments
+    ///
+    /// * `subcore_index` - Physical subcore ordinal (`0..4`).
+    /// * `spmem_base` - Base `SPMEM` window address.
+    /// * `tile_bytes` - Active window byte span.
+    fn record_spmem_window(
+        &mut self,
+        subcore_index: u8,
+        spmem_base: SpmemAddress,
+        tile_bytes: u32,
+    ) {
+        let offset = MmioOffset(
+            BAR0_CSR_SPARSECORE_SPMEM_WINDOW_BASE
+                + u64::from(subcore_index) * BAR0_CSR_SPARSECORE_SPMEM_WINDOW_STRIDE,
+        );
+        let word = (u64::from(tile_bytes) << 32) | u64::from(spmem_base.0);
+        self.bar0_writes.push((offset, word));
+    }
+
+    /// Records a `TC`/`SC` `SyncFlag` handshake BAR0 CSR write infallibly and returns the packed CSR word.
+    ///
+    /// # Arguments
+    ///
+    /// * `fwd_tc_flag` - Forward `TensorCore`-ready `SyncFlag`.
+    /// * `bwd_sc_flag` - Backward `SparseCore`-done `SyncFlag`.
+    /// * `done_flag` - Next-step prefetch completion `SyncFlag`.
+    fn record_sync_handshake(
+        &mut self,
+        fwd_tc_flag: SyncFlagId,
+        bwd_sc_flag: SyncFlagId,
+        done_flag: SyncFlagId,
+    ) -> u64 {
+        let word = u64::from(fwd_tc_flag.0 & 0xFFFF)
+            | (u64::from(bwd_sc_flag.0 & 0xFFFF) << 16)
+            | (u64::from(done_flag.0 & 0xFFFF) << 32);
+        self.last_sync_handshake_word = word;
+        self.bar0_writes
+            .push((MmioOffset(BAR0_CSR_SPARSECORE_SYNC_HANDSHAKE), word));
+        word
+    }
+
+    /// Records a subcore run-control doorbell BAR0 CSR write infallibly and returns the packed CSR word.
+    ///
+    /// # Arguments
+    ///
+    /// * `active_subcores` - Bitmask of active subcores (`SC0..SC3`).
+    /// * `base_queue` - Base hardware DMA queue ordinal.
+    /// * `optimizer_opcode` - Hardware optimizer opcode (`0..19`).
+    fn record_subcore_run_control(
+        &mut self,
+        active_subcores: SparseCoreSubcoreMask,
+        base_queue: SparseCoreDmaQueueId,
+        optimizer_opcode: u8,
+    ) -> u64 {
+        let word = 1_u64
+            | (u64::from(active_subcores.bits()) << 8)
+            | (u64::from(base_queue.as_u8()) << 16)
+            | (u64::from(optimizer_opcode) << 24);
+        self.last_run_control_word = word;
+        self.bar0_writes
+            .push((MmioOffset(BAR0_CSR_SPARSECORE_RUN_CONTROL), word));
+        word
+    }
+}
+
+impl SparseCoreHardwareDoorbellPort for RecordedSparseCoreSiliconPort {
+    fn ring_hardware_descriptor_doorbell(
+        &mut self,
+        hib_state: HibSiliconSecurityState,
+        subcore_id: u8,
+        descriptor_version: u8,
+        spmem_bank_mask: u8,
+        optimizer_opcode: u8,
+        descriptor_bytes: &[u8],
+        sem_pair: TcScOverlapSemaphorePair,
+    ) -> LibTpuResult<u32> {
+        let stride = match descriptor_version {
+            2 => 16_usize,
+            3 => 24_usize,
+            _ => 0_usize,
+        };
+        if !hib_state.is_silicon_ungated()
+            || subcore_id >= 4
+            || stride == 0
+            || descriptor_bytes.is_empty()
+            || (descriptor_bytes.len() % stride) != 0
+        {
+            return Err(LibTpuError::sparse_core_hardware_doorbell_error(
+                0,
+                subcore_id,
+                descriptor_version,
+                u32::try_from(descriptor_bytes.len() / stride.max(1)).unwrap_or(u32::MAX),
+                spmem_bank_mask,
+                format!(
+                    "Invalid SC{subcore_id} BAR0 doorbell submission (hib_state={hib_state}, \
+                     ver={descriptor_version}, bytes={})",
+                    descriptor_bytes.len()
+                ),
+            ));
+        }
+        let depth = u32::try_from(descriptor_bytes.len() / stride).unwrap_or(u32::MAX);
+        let max_depth = if self.max_doorbell_ring_depth == 0 {
+            4096
+        } else {
+            self.max_doorbell_ring_depth
+        };
+        if depth > max_depth || self.simulate_doorbell_completion_fault {
+            return Err(LibTpuError::sparse_core_hardware_doorbell_error(
+                0,
+                subcore_id,
+                descriptor_version,
+                depth,
+                spmem_bank_mask,
+                format!(
+                    "SC{subcore_id} BAR0 descriptor ring overflow or completion fault \
+                     (depth={depth}, max_depth={max_depth}, fault={})",
+                    self.simulate_doorbell_completion_fault
+                ),
+            ));
+        }
+        let prefetch_flag = SyncFlagId(sem_pair.sc_done_flag.0.saturating_add(1));
+        let _ = self.record_sync_handshake(
+            sem_pair.tc_ready_flag,
+            sem_pair.sc_done_flag,
+            prefetch_flag,
+        );
+        let _ = self.record_subcore_run_control(
+            SparseCoreSubcoreMask::from_bits_truncate(1_u8 << subcore_id),
+            SparseCoreDmaQueueId(subcore_id),
+            optimizer_opcode,
+        );
+        self.recorded_doorbells
+            .push((subcore_id, descriptor_version, depth, spmem_bank_mask));
+        Ok(depth)
+    }
 }
 
 impl SparseCoreSpmemOverlapPort for RecordedSparseCoreSiliconPort {
@@ -247,11 +453,11 @@ impl SparseCoreSpmemOverlapPort for RecordedSparseCoreSiliconPort {
                 ),
             ));
         }
-        self.program_spmem_window(
+        self.record_spmem_window(
             subcore_index,
             SpmemAddress(spmem_offset.as_u32()),
             tile_bytes,
-        )?;
+        );
         self.stage_subcore_bitstream(
             subcore_index,
             SparseCoreDmaQueueId(subcore_index),
@@ -277,16 +483,16 @@ impl SparseCoreSpmemOverlapPort for RecordedSparseCoreSiliconPort {
             ));
         }
         let prefetch_flag = SyncFlagId(sem_pair.sc_done_flag.0.saturating_add(1));
-        let hs = self.write_sync_handshake(
+        let hs = self.record_sync_handshake(
             sem_pair.tc_ready_flag,
             sem_pair.sc_done_flag,
             prefetch_flag,
-        )?;
-        let _ = self.ring_subcore_run_control(
+        );
+        let _ = self.record_subcore_run_control(
             active_subcores,
             SparseCoreDmaQueueId(0),
             optimizer_opcode,
-        )?;
+        );
         Ok(hs)
     }
 }
@@ -298,12 +504,7 @@ impl SparseCoreSiliconQueuePort for RecordedSparseCoreSiliconPort {
         spmem_base: SpmemAddress,
         tile_bytes: u32,
     ) -> LibTpuResult<()> {
-        let offset = MmioOffset(
-            BAR0_CSR_SPARSECORE_SPMEM_WINDOW_BASE
-                + u64::from(subcore_index) * BAR0_CSR_SPARSECORE_SPMEM_WINDOW_STRIDE,
-        );
-        let word = (u64::from(tile_bytes) << 32) | u64::from(spmem_base.0);
-        self.bar0_writes.push((offset, word));
+        self.record_spmem_window(subcore_index, spmem_base, tile_bytes);
         Ok(())
     }
 
@@ -324,13 +525,7 @@ impl SparseCoreSiliconQueuePort for RecordedSparseCoreSiliconPort {
         bwd_sc_flag: SyncFlagId,
         done_flag: SyncFlagId,
     ) -> LibTpuResult<u64> {
-        let word = u64::from(fwd_tc_flag.0 & 0xFFFF)
-            | (u64::from(bwd_sc_flag.0 & 0xFFFF) << 16)
-            | (u64::from(done_flag.0 & 0xFFFF) << 32);
-        self.last_sync_handshake_word = word;
-        self.bar0_writes
-            .push((MmioOffset(BAR0_CSR_SPARSECORE_SYNC_HANDSHAKE), word));
-        Ok(word)
+        Ok(self.record_sync_handshake(fwd_tc_flag, bwd_sc_flag, done_flag))
     }
 
     fn ring_subcore_run_control(
@@ -339,14 +534,7 @@ impl SparseCoreSiliconQueuePort for RecordedSparseCoreSiliconPort {
         base_queue: SparseCoreDmaQueueId,
         optimizer_opcode: u8,
     ) -> LibTpuResult<u64> {
-        let word = 1_u64
-            | (u64::from(active_subcores.bits()) << 8)
-            | (u64::from(base_queue.as_u8()) << 16)
-            | (u64::from(optimizer_opcode) << 24);
-        self.last_run_control_word = word;
-        self.bar0_writes
-            .push((MmioOffset(BAR0_CSR_SPARSECORE_RUN_CONTROL), word));
-        Ok(word)
+        Ok(self.record_subcore_run_control(active_subcores, base_queue, optimizer_opcode))
     }
 
     fn poll_completion_sync_flag(
@@ -771,6 +959,112 @@ impl SparseCoreSiliconQueueExecutor {
             sync_handshake_csr,
         })
     }
+
+    /// Drives physical `SC0..SC3` BAR0 hardware descriptor-ring doorbells (`16`-byte V2 on
+    /// `v4`/`v5e`/`v5p`; `24`-byte V3 on `v6e`/`v7x`) under `hib_state` across any of the 19
+    /// [`crate::compiler::sparsecore::SparseCoreGradientOptimizer`] schedules while overlapping
+    /// 8-bank `SPMEM` ping-pong double buffering with `TC0`/`TC1` dense `MXU` execution.
+    ///
+    /// # Arguments
+    ///
+    /// * `port` - Combined [`SparseCoreSpmemOverlapPort`] + [`SparseCoreHardwareDoorbellPort`].
+    /// * `hib_state` - Active [`HibSiliconSecurityState`] (`AuthenticatedBareMetal` / `PreUngatedWarmSilicon`).
+    /// * `sem_pair` - Validated [`TcScOverlapSemaphorePair`] (`tc_ready_flag`, `sc_done_flag`).
+    /// * `tc_dense_compute_cycles` - Concurrent `TC0`/`TC1` dense `MXU` cycle budget for overlap hiding.
+    /// * `spec` - [`OverlappedSparseCoreStepSpec`] batch, optimizer, and lookup parameters.
+    /// * `dense_tc_overlap` - Callback executing `TC0`/`TC1` dense forward/backward compute concurrently.
+    /// * `table` - Mutable `[table_rows * embedding_dim]` donated HBM embedding table.
+    /// * `slot0` - Mutable primary optimizer state buffer.
+    /// * `slot1` - Mutable secondary optimizer state buffer.
+    /// * `slot2` - Mutable tertiary optimizer state buffer.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LibTpuError::SparseCoreHardwareDoorbellError`] on gated silicon, ring overflow,
+    /// or completion fault, or [`LibTpuError::SparseCoreSpmemOverlapError`] on `SPMEM` overflow.
+    #[allow(clippy::too_many_arguments)]
+    pub fn execute_authenticated_hardware_doorbell_step<P, F>(
+        &self,
+        port: &mut P,
+        hib_state: HibSiliconSecurityState,
+        sem_pair: TcScOverlapSemaphorePair,
+        tc_dense_compute_cycles: u64,
+        spec: &OverlappedSparseCoreStepSpec<'_>,
+        dense_tc_overlap: F,
+        table: &mut [f32],
+        slot0: &mut [f32],
+        slot1: &mut [f32],
+        slot2: &mut [f32],
+    ) -> LibTpuResult<SparseCoreDoorbellSubmissionReport>
+    where
+        P: SparseCoreSpmemOverlapPort + SparseCoreHardwareDoorbellPort,
+        F: FnOnce() -> LibTpuResult<()>,
+    {
+        let descriptor_version =
+            if matches!(self.generation, TpuGeneration::V6e | TpuGeneration::V7x) {
+                3_u8
+            } else {
+                2_u8
+            };
+        if !hib_state.is_silicon_ungated() {
+            return Err(LibTpuError::sparse_core_hardware_doorbell_error(
+                self.device_id,
+                0,
+                descriptor_version,
+                0,
+                0x0F,
+                format!(
+                    "Bare-metal SC0..SC3 BAR0 doorbell requires ungated silicon, got {hib_state}"
+                ),
+            ));
+        }
+
+        let exec_rep = self.execute_banked_spmem_overlap_step(
+            port,
+            SpmemByteOffset(0),
+            sem_pair,
+            spec,
+            dense_tc_overlap,
+            table,
+            slot0,
+            slot1,
+            slot2,
+        )?;
+        let active_unique =
+            u32::try_from(exec_rep.total_unique_rows_updated.max(1)).unwrap_or(u32::MAX);
+        let pp = super::spmem_coo_gather::EightBankSpmemPingPongScheduler::new(
+            self.generation,
+            self.device_id,
+        );
+        let rows = u64::try_from(spec.table_rows).unwrap_or(u64::MAX);
+        let dim = u32::try_from(spec.embedding_dim).unwrap_or(1);
+        let tc_cyc = tc_dense_compute_cycles;
+        let ping_pong_schedule =
+            pp.plan_eight_bank_ping_pong_overlap(rows, active_unique, dim, sem_pair, tc_cyc)?;
+
+        let mut subcore_ring_depths =
+            Vec::with_capacity(exec_rep.dma_plan.subcore_descriptors.len());
+        for (idx, desc) in exec_rep.dma_plan.subcore_descriptors.iter().enumerate() {
+            let bank_mask = if (idx & 1) == 1 { 0xF0_u8 } else { 0x0F_u8 };
+            let depth = port.ring_hardware_descriptor_doorbell(
+                hib_state,
+                desc.subcore_index,
+                descriptor_version,
+                bank_mask,
+                spec.opt_config.optimizer.opcode_id(),
+                &desc.encoded_bitstream,
+                sem_pair,
+            )?;
+            subcore_ring_depths.push((desc.subcore_index, depth, bank_mask));
+        }
+
+        Ok(SparseCoreDoorbellSubmissionReport {
+            execution_report: exec_rep,
+            descriptor_version,
+            subcore_ring_depths,
+            ping_pong_schedule,
+        })
+    }
 }
 
 #[cfg(test)]
@@ -1033,7 +1327,7 @@ mod tests {
         let rep_16m = exec_v7x.execute_overlapped_silicon_step(
             &mut port_16m,
             &spec_16m,
-            || Ok(()),
+            noop_tc_overlap,
             &mut table_16m,
             &mut accum_16m,
             &mut empty_a,
@@ -1055,7 +1349,7 @@ mod tests {
                 .execute_overlapped_silicon_step(
                     &mut port_16m,
                     &spec_16m,
-                    || Ok(()),
+                    noop_tc_overlap,
                     &mut tiny_table,
                     &mut empty_a,
                     &mut empty_b,
@@ -1398,6 +1692,438 @@ mod tests {
             ),
             Err(LibTpuError::SparseCoreSpmemOverlapError(_))
         ));
+
+        // 4. Phase 4 §7.1: Authenticated bare-metal `SC0..SC3` V2 (`16` B) & V3 (`24` B) hardware doorbells
+        // across all 19 optimizers + ring overflow, gated guest VM, and misalignment error branches
+        for tpu_gen in [
+            TpuGeneration::V4,
+            TpuGeneration::V5p,
+            TpuGeneration::V6e,
+            TpuGeneration::V7x,
+        ] {
+            let exec_gen = SparseCoreSiliconQueueExecutor::new(tpu_gen, 0);
+            for opt in all_19_optimizers() {
+                let cfg_opt = SparseCoreOptimizerConfig::new(opt, 0.05);
+                let mut w16 = [1.0_f32; 16];
+                let mut s0_16 = [0.1_f32; 16];
+                let mut s1_16 = [0.1_f32; 16];
+                let mut s2_16 = [0.1_f32; 16];
+                let opt_spec = OverlappedSparseCoreStepSpec {
+                    opt_config: &cfg_opt,
+                    ..ok_mini_spec
+                };
+                let mut db_port = RecordedSparseCoreSiliconPort::new();
+                let db_rep = exec_gen.execute_authenticated_hardware_doorbell_step(
+                    &mut db_port,
+                    HibSiliconSecurityState::AuthenticatedBareMetal,
+                    sem_pair,
+                    50_000,
+                    &opt_spec,
+                    noop_tc_overlap,
+                    &mut w16,
+                    &mut s0_16,
+                    &mut s1_16,
+                    &mut s2_16,
+                )?;
+                let expected_ver = if matches!(tpu_gen, TpuGeneration::V6e | TpuGeneration::V7x) {
+                    3
+                } else {
+                    2
+                };
+                assert_eq!(db_rep.descriptor_version, expected_ver);
+                assert_eq!(db_rep.ping_pong_schedule.hidden_behind_tc_bps, 10_000);
+                assert!(
+                    !db_rep.subcore_ring_depths.is_empty(),
+                    "expected ring depths"
+                );
+            }
+        }
+
+        let mut gated_port = RecordedSparseCoreSiliconPort::new();
+        assert!(matches!(
+            exec_v6e.execute_authenticated_hardware_doorbell_step(
+                &mut gated_port,
+                HibSiliconSecurityState::HypervisorGatedGuest,
+                sem_pair,
+                1000,
+                &ok_mini_spec,
+                noop_tc_overlap,
+                &mut mini_tbl,
+                &mut mini_acc,
+                &mut [],
+                &mut [],
+            ),
+            Err(LibTpuError::SparseCoreHardwareDoorbellError(_))
+        ));
+
+        let mut overflow_port = RecordedSparseCoreSiliconPort::new().with_doorbell_limits(1, false);
+        assert!(matches!(
+            exec_v6e.execute_authenticated_hardware_doorbell_step(
+                &mut overflow_port,
+                HibSiliconSecurityState::AuthenticatedBareMetal,
+                sem_pair,
+                1000,
+                &ok_mini_spec,
+                noop_tc_overlap,
+                &mut mini_tbl,
+                &mut mini_acc,
+                &mut [],
+                &mut [],
+            ),
+            Err(LibTpuError::SparseCoreHardwareDoorbellError(_))
+        ));
+
+        let mut db_deadlock_port =
+            RecordedSparseCoreSiliconPort::new().with_simulated_sync_deadlock(true);
+        assert!(matches!(
+            exec_v6e.execute_authenticated_hardware_doorbell_step(
+                &mut db_deadlock_port,
+                HibSiliconSecurityState::AuthenticatedBareMetal,
+                sem_pair,
+                1000,
+                &ok_mini_spec,
+                noop_tc_overlap,
+                &mut mini_tbl,
+                &mut mini_acc,
+                &mut [],
+                &mut [],
+            ),
+            Err(LibTpuError::SparseCoreSpmemOverlapError(_))
+        ));
+
+        let mut fault_port = RecordedSparseCoreSiliconPort::new().with_doorbell_limits(4096, true);
+        assert!(matches!(
+            fault_port.ring_hardware_descriptor_doorbell(
+                HibSiliconSecurityState::AuthenticatedBareMetal,
+                0,
+                3,
+                0x0F,
+                1,
+                &[0_u8; 24],
+                sem_pair,
+            ),
+            Err(LibTpuError::SparseCoreHardwareDoorbellError(_))
+        ));
+        for (bad_hib, bad_sc, bad_ver, bad_bytes) in [
+            (
+                HibSiliconSecurityState::HypervisorGatedGuest,
+                0_u8,
+                3_u8,
+                &[0_u8; 24][..],
+            ),
+            (
+                HibSiliconSecurityState::AuthenticatedBareMetal,
+                4,
+                3,
+                &[0_u8; 24][..],
+            ),
+            (
+                HibSiliconSecurityState::AuthenticatedBareMetal,
+                0,
+                9,
+                &[0_u8; 24][..],
+            ),
+            (
+                HibSiliconSecurityState::AuthenticatedBareMetal,
+                0,
+                3,
+                &[][..],
+            ),
+            (
+                HibSiliconSecurityState::AuthenticatedBareMetal,
+                0,
+                3,
+                &[0_u8; 17][..],
+            ),
+        ] {
+            assert!(matches!(
+                gated_port.ring_hardware_descriptor_doorbell(
+                    bad_hib, bad_sc, bad_ver, 0x0F, 1, bad_bytes, sem_pair,
+                ),
+                Err(LibTpuError::SparseCoreHardwareDoorbellError(_))
+            ));
+        }
+        Ok(())
+    }
+
+    /// Shared no-op `TensorCore` overlap callback unifying generic `F` monomorphizations in tests.
+    ///
+    /// # Errors
+    ///
+    /// Always returns `Ok(())`.
+    #[allow(clippy::unnecessary_wraps)]
+    const fn noop_tc_overlap() -> LibTpuResult<()> {
+        Ok(())
+    }
+
+    /// Fault-injecting [`SparseCoreSiliconQueuePort`] and [`SparseCoreSpmemOverlapPort`] exercising
+    /// every port error-propagation return path in [`SparseCoreSiliconQueueExecutor`].
+    #[derive(Debug)]
+    struct FaultInjectingSiliconPort {
+        /// Which `SparseCoreSiliconQueuePort` step (`1..=5`) should fail.
+        fail_queue_step: u8,
+        /// Whether `stage_banked_subcore_spmem` should fail.
+        fail_spmem_stage: bool,
+    }
+
+    impl SparseCoreSiliconQueuePort for FaultInjectingSiliconPort {
+        fn program_spmem_window(
+            &mut self,
+            _subcore_index: u8,
+            _spmem_base: SpmemAddress,
+            _tile_bytes: u32,
+        ) -> LibTpuResult<()> {
+            if self.fail_queue_step == 1 {
+                return Err(LibTpuError::InvalidArgument {
+                    parameter: "spmem_base",
+                    reason: String::from("injected program_spmem_window fault"),
+                });
+            }
+            Ok(())
+        }
+
+        fn stage_subcore_bitstream(
+            &mut self,
+            _subcore_index: u8,
+            _queue_id: SparseCoreDmaQueueId,
+            _encoded_bitstream: &[u8],
+        ) -> LibTpuResult<()> {
+            if self.fail_queue_step == 2 {
+                return Err(LibTpuError::InvalidArgument {
+                    parameter: "encoded_bitstream",
+                    reason: String::from("injected stage_subcore_bitstream fault"),
+                });
+            }
+            Ok(())
+        }
+
+        fn write_sync_handshake(
+            &mut self,
+            _fwd_tc_flag: SyncFlagId,
+            _bwd_sc_flag: SyncFlagId,
+            _done_flag: SyncFlagId,
+        ) -> LibTpuResult<u64> {
+            if self.fail_queue_step == 3 {
+                return Err(LibTpuError::InvalidArgument {
+                    parameter: "fwd_tc_flag",
+                    reason: String::from("injected write_sync_handshake fault"),
+                });
+            }
+            Ok(1)
+        }
+
+        fn ring_subcore_run_control(
+            &mut self,
+            _active_subcores: SparseCoreSubcoreMask,
+            _base_queue: SparseCoreDmaQueueId,
+            _optimizer_opcode: u8,
+        ) -> LibTpuResult<u64> {
+            if self.fail_queue_step == 4 {
+                return Err(LibTpuError::InvalidArgument {
+                    parameter: "active_subcores",
+                    reason: String::from("injected ring_subcore_run_control fault"),
+                });
+            }
+            Ok(1)
+        }
+
+        fn poll_completion_sync_flag(
+            &mut self,
+            _target_flag: SyncFlagId,
+            _expected_seq: u64,
+            _timeout_us: u64,
+        ) -> LibTpuResult<bool> {
+            if self.fail_queue_step == 5 {
+                return Err(LibTpuError::InvalidArgument {
+                    parameter: "target_flag",
+                    reason: String::from("injected poll_completion_sync_flag fault"),
+                });
+            }
+            Ok(true)
+        }
+    }
+
+    impl SparseCoreSpmemOverlapPort for FaultInjectingSiliconPort {
+        fn stage_banked_subcore_spmem(
+            &mut self,
+            _subcore_index: u8,
+            _spmem_offset: SpmemByteOffset,
+            _tile_bytes: u32,
+            _descriptor_ring_bitstream: &[u8],
+        ) -> LibTpuResult<()> {
+            if self.fail_spmem_stage {
+                return Err(LibTpuError::InvalidArgument {
+                    parameter: "spmem_offset",
+                    reason: String::from("injected stage_banked_subcore_spmem fault"),
+                });
+            }
+            Ok(())
+        }
+
+        fn signal_and_await_tc_sc_overlap(
+            &mut self,
+            _sem_pair: TcScOverlapSemaphorePair,
+            _active_subcores: SparseCoreSubcoreMask,
+            _optimizer_opcode: u8,
+        ) -> LibTpuResult<u64> {
+            Ok(1)
+        }
+    }
+
+    /// Verifies DMA planning, port-method, next-step COO sort, and banked `SPMEM` overlap error
+    /// propagation across [`SparseCoreSiliconQueueExecutor`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LibTpuError`] if bucket count or semaphore construction fails.
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn test_silicon_queue_executor_port_and_dma_error_propagation() -> LibTpuResult<()> {
+        let dedup_buckets = CooDedupBucketCount::new(16)?;
+        let sem_pair = TcScOverlapSemaphorePair::new(SyncFlagId(2), SyncFlagId(3))?;
+        let entries = [CooSparseEntry {
+            sample_id: 0,
+            row_id: 1,
+            weight: 1.0,
+        }];
+        let bad_next_entries = [CooSparseEntry {
+            sample_id: 0,
+            row_id: 999,
+            weight: 1.0,
+        }];
+        let adagrad_cfg = SparseCoreOptimizerConfig::new(
+            SparseCoreGradientOptimizer::Adagrad { epsilon: 1.0e-8 },
+            0.05,
+        );
+        let spec = OverlappedSparseCoreStepSpec {
+            table_rows: 16,
+            embedding_dim: 2,
+            batch_size: 1,
+            unsplit_tile_rows: 8,
+            dedup_buckets,
+            base_dma_queue: SparseCoreDmaQueueId(0),
+            step_t_scatter_entries: &entries,
+            step_t_upstream_grad: &[0.25_f32, -0.25],
+            next_step_gather_entries: None,
+            combiner: EmbeddingCombiner::Sum,
+            opt_config: &adagrad_cfg,
+            base_sync_flag: SyncFlagId(4),
+            timeout_us: 1_000,
+        };
+        let exec = SparseCoreSiliconQueueExecutor::new(TpuGeneration::V6e, 0);
+
+        // 1. `plan_and_execute_unelided_update` error after `table.len() >= required_elems` (`row_id >= table_rows` -> L733).
+        let mut table = [1.0_f32; 32];
+        let mut rec_port = RecordedSparseCoreSiliconPort::new();
+        let bad_scatter_spec = OverlappedSparseCoreStepSpec {
+            step_t_scatter_entries: &bad_next_entries,
+            ..spec
+        };
+        assert!(
+            exec.execute_overlapped_silicon_step(
+                &mut rec_port,
+                &bad_scatter_spec,
+                noop_tc_overlap,
+                &mut table,
+                &mut [],
+                &mut [],
+                &mut [],
+            )
+            .is_err()
+        );
+
+        // 2. Port failures on steps 1..=5 (`L700`, `L705`, `L712`, `L717`, `L741`).
+        for step in 1_u8..=5 {
+            let mut tbl = [1.0_f32; 32];
+            let mut acc = [0.1_f32; 32];
+            let mut fp = FaultInjectingSiliconPort {
+                fail_queue_step: step,
+                fail_spmem_stage: false,
+            };
+            assert!(
+                exec.execute_overlapped_silicon_step(
+                    &mut fp,
+                    &spec,
+                    noop_tc_overlap,
+                    &mut tbl,
+                    &mut acc,
+                    &mut [],
+                    &mut [],
+                )
+                .is_err()
+            );
+        }
+
+        // 3. Invalid `next_step_gather_entries` in `execute_overlapped_silicon_step` (`L726`)
+        // and `finish_banked_spmem_overlap_step` (`L885`).
+        let bad_next_spec = OverlappedSparseCoreStepSpec {
+            next_step_gather_entries: Some(&bad_next_entries),
+            ..spec
+        };
+        assert!(
+            exec.execute_overlapped_silicon_step(
+                &mut rec_port,
+                &bad_next_spec,
+                noop_tc_overlap,
+                &mut [1.0_f32; 32],
+                &mut [0.1_f32; 32],
+                &mut [],
+                &mut [],
+            )
+            .is_err()
+        );
+        assert!(
+            exec.execute_banked_spmem_overlap_step(
+                &mut rec_port,
+                SpmemByteOffset(0),
+                sem_pair,
+                &bad_next_spec,
+                noop_tc_overlap,
+                &mut [1.0_f32; 32],
+                &mut [0.1_f32; 32],
+                &mut [],
+                &mut [],
+            )
+            .is_err()
+        );
+
+        // 4. `stage_banked_subcore_spmem` error (`L840`) and `dense_tc_overlap` error (`L842`)
+        // in `execute_banked_spmem_overlap_step`.
+        let mut fp_stage = FaultInjectingSiliconPort {
+            fail_queue_step: 0,
+            fail_spmem_stage: true,
+        };
+        assert!(
+            exec.execute_banked_spmem_overlap_step(
+                &mut fp_stage,
+                SpmemByteOffset(0),
+                sem_pair,
+                &spec,
+                noop_tc_overlap,
+                &mut [1.0_f32; 32],
+                &mut [0.1_f32; 32],
+                &mut [],
+                &mut [],
+            )
+            .is_err()
+        );
+        assert!(
+            exec.execute_banked_spmem_overlap_step(
+                &mut rec_port,
+                SpmemByteOffset(0),
+                sem_pair,
+                &spec,
+                || Err(LibTpuError::InvalidArgument {
+                    parameter: "dense_tc_overlap",
+                    reason: String::from("injected dense TC overlap error"),
+                }),
+                &mut [1.0_f32; 32],
+                &mut [0.1_f32; 32],
+                &mut [],
+                &mut [],
+            )
+            .is_err()
+        );
         Ok(())
     }
 }

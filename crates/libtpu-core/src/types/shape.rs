@@ -908,6 +908,45 @@ impl DenseResourceAlignment {
     }
 }
 
+/// Validated power-of-two chunk byte size (`>= 65,536` B) for parallel `Blake3` MLIR subtree hashing (`ParallelHashChunkBytes`).
+#[repr(transparent)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Display, From, Into)]
+#[display("hash_chunk_{_0}B")]
+pub struct ParallelHashChunkBytes(pub usize);
+
+impl ParallelHashChunkBytes {
+    /// Default `256 KiB` parallel `Blake3` subtree chunk size (`262,144` bytes).
+    pub const DEFAULT_256KIB: Self = Self(262_144);
+
+    /// Validates a power-of-two parallel hash chunk size (`>= 65,536` bytes).
+    ///
+    /// # Arguments
+    ///
+    /// * `chunk_bytes` - Requested chunk size in bytes.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LibTpuError::StreamingMlirParameterIngestError`] if `chunk_bytes < 65_536` or `!chunk_bytes.is_power_of_two()`.
+    pub fn new(chunk_bytes: usize) -> LibTpuResult<Self> {
+        if chunk_bytes < 65_536 || !chunk_bytes.is_power_of_two() {
+            return Err(LibTpuError::streaming_mlir_parameter_ingest_error(
+                String::from("<hash_chunk_config>"),
+                0,
+                0,
+                chunk_bytes,
+                format!("ParallelHashChunkBytes {chunk_bytes} must be a power of two >= 65536"),
+            ));
+        }
+        Ok(Self(chunk_bytes))
+    }
+
+    /// Returns the validated chunk size as `usize`.
+    #[must_use]
+    pub const fn as_usize(self) -> usize {
+        self.0
+    }
+}
+
 #[cfg(test)]
 #[allow(clippy::cognitive_complexity, clippy::too_many_lines)]
 #[cfg_attr(coverage_nightly, coverage(off))]
@@ -1100,5 +1139,15 @@ mod tests {
         assert_eq!(usize::from(dalign), 64);
         assert_eq!(DenseResourceAlignment::from(64_usize), dalign);
         assert_eq!(dalign.to_string(), "align_64B");
+
+        assert!(ParallelHashChunkBytes::new(4096).is_err());
+        assert!(ParallelHashChunkBytes::new(100_000).is_err());
+        let hchunk =
+            ParallelHashChunkBytes::new(262_144).unwrap_or(ParallelHashChunkBytes::DEFAULT_256KIB);
+        assert_eq!(hchunk, ParallelHashChunkBytes::DEFAULT_256KIB);
+        assert_eq!(hchunk.as_usize(), 262_144);
+        assert_eq!(usize::from(hchunk), 262_144);
+        assert_eq!(ParallelHashChunkBytes::from(262_144_usize), hchunk);
+        assert_eq!(hchunk.to_string(), "hash_chunk_262144B");
     }
 }

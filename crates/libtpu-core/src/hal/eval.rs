@@ -372,6 +372,7 @@ impl SpmdCollectiveRendezvousEngine {
     /// * `is_bf16` - `true` when unpacking `2`-byte `BF16` shards into `f32` accumulators.
     /// * `flush_mode` - Architectural [`crate::types::VpuDenormalFlushMode`] applied per VPU tree stage.
     #[must_use]
+    #[allow(clippy::too_many_lines)]
     pub fn reduce_sum_intra_replica_vpu_tree_f32(
         replica_inputs: &[&[u8]],
         valid_members: &[usize],
@@ -400,6 +401,200 @@ impl SpmdCollectiveRendezvousEngine {
                         b.copy_from_slice(chunk);
                         *dst = flush_mode.apply_f32(f32::from_le_bytes(b));
                     }
+                }
+                out
+            }
+            [m0, m1] => {
+                let r0 = replica_inputs.get(*m0).copied().unwrap_or(&[]);
+                let r1 = replica_inputs.get(*m1).copied().unwrap_or(&[]);
+                let mut out = vec![0.0_f32; elem_count];
+                let step_b = if is_bf16 { 2_usize } else { 4_usize };
+                let reduce_range = |start: usize, len: usize, dst_sub: &mut [f32]| {
+                    let s0 = r0
+                        .get(start * step_b..(start + len) * step_b)
+                        .unwrap_or(&[]);
+                    let s1 = r1
+                        .get(start * step_b..(start + len) * step_b)
+                        .unwrap_or(&[]);
+                    if is_bf16 {
+                        for ((dst, c0), c1) in dst_sub
+                            .iter_mut()
+                            .zip(s0.chunks_exact(2))
+                            .zip(s1.chunks_exact(2))
+                        {
+                            let mut b0 = [0_u8; 2];
+                            let mut b1 = [0_u8; 2];
+                            b0.copy_from_slice(c0);
+                            b1.copy_from_slice(c1);
+                            let v0 = flush_mode.apply_f32(
+                                crate::hal::vpu_eup_rom::flush_vpu_subnormal_bf16(
+                                    flush_mode,
+                                    half::bf16::from_le_bytes(b0),
+                                )
+                                .to_f32(),
+                            );
+                            let v1 = flush_mode.apply_f32(
+                                crate::hal::vpu_eup_rom::flush_vpu_subnormal_bf16(
+                                    flush_mode,
+                                    half::bf16::from_le_bytes(b1),
+                                )
+                                .to_f32(),
+                            );
+                            *dst = flush_mode.apply_f32(v0 + v1);
+                        }
+                    } else {
+                        for ((dst, c0), c1) in dst_sub
+                            .iter_mut()
+                            .zip(s0.chunks_exact(4))
+                            .zip(s1.chunks_exact(4))
+                        {
+                            let mut b0 = [0_u8; 4];
+                            let mut b1 = [0_u8; 4];
+                            b0.copy_from_slice(c0);
+                            b1.copy_from_slice(c1);
+                            let v0 = flush_mode.apply_f32(f32::from_le_bytes(b0));
+                            let v1 = flush_mode.apply_f32(f32::from_le_bytes(b1));
+                            *dst = flush_mode.apply_f32(v0 + v1);
+                        }
+                    }
+                };
+                if elem_count >= 262_144 {
+                    let out_addr = out.as_mut_ptr() as usize;
+                    super::global_gemm_worker_pool().execute_parallel_items(
+                        elem_count,
+                        65_536,
+                        |start, cnt| {
+                            let len = cnt.min(elem_count.saturating_sub(start));
+                            // SAFETY: Each parallel shard writes to a strictly disjoint `[start .. start + len)` slice.
+                            let dst_sub = unsafe {
+                                std::slice::from_raw_parts_mut(
+                                    (out_addr as *mut f32).add(start),
+                                    len,
+                                )
+                            };
+                            reduce_range(start, len, dst_sub);
+                        },
+                    );
+                } else {
+                    reduce_range(0, elem_count, &mut out);
+                }
+                out
+            }
+            [m0, m1, m2, m3] => {
+                let r0 = replica_inputs.get(*m0).copied().unwrap_or(&[]);
+                let r1 = replica_inputs.get(*m1).copied().unwrap_or(&[]);
+                let r2 = replica_inputs.get(*m2).copied().unwrap_or(&[]);
+                let r3 = replica_inputs.get(*m3).copied().unwrap_or(&[]);
+                let mut out = vec![0.0_f32; elem_count];
+                let step_b = if is_bf16 { 2_usize } else { 4_usize };
+                let reduce_range = |start: usize, len: usize, dst_sub: &mut [f32]| {
+                    let s0 = r0
+                        .get(start * step_b..(start + len) * step_b)
+                        .unwrap_or(&[]);
+                    let s1 = r1
+                        .get(start * step_b..(start + len) * step_b)
+                        .unwrap_or(&[]);
+                    let s2 = r2
+                        .get(start * step_b..(start + len) * step_b)
+                        .unwrap_or(&[]);
+                    let s3 = r3
+                        .get(start * step_b..(start + len) * step_b)
+                        .unwrap_or(&[]);
+                    if is_bf16 {
+                        for ((((dst, c0), c1), c2), c3) in dst_sub
+                            .iter_mut()
+                            .zip(s0.chunks_exact(2))
+                            .zip(s1.chunks_exact(2))
+                            .zip(s2.chunks_exact(2))
+                            .zip(s3.chunks_exact(2))
+                        {
+                            let mut b0 = [0_u8; 2];
+                            let mut b1 = [0_u8; 2];
+                            let mut b2 = [0_u8; 2];
+                            let mut b3 = [0_u8; 2];
+                            b0.copy_from_slice(c0);
+                            b1.copy_from_slice(c1);
+                            b2.copy_from_slice(c2);
+                            b3.copy_from_slice(c3);
+                            let v0 = flush_mode.apply_f32(
+                                crate::hal::vpu_eup_rom::flush_vpu_subnormal_bf16(
+                                    flush_mode,
+                                    half::bf16::from_le_bytes(b0),
+                                )
+                                .to_f32(),
+                            );
+                            let v1 = flush_mode.apply_f32(
+                                crate::hal::vpu_eup_rom::flush_vpu_subnormal_bf16(
+                                    flush_mode,
+                                    half::bf16::from_le_bytes(b1),
+                                )
+                                .to_f32(),
+                            );
+                            let v2 = flush_mode.apply_f32(
+                                crate::hal::vpu_eup_rom::flush_vpu_subnormal_bf16(
+                                    flush_mode,
+                                    half::bf16::from_le_bytes(b2),
+                                )
+                                .to_f32(),
+                            );
+                            let v3 = flush_mode.apply_f32(
+                                crate::hal::vpu_eup_rom::flush_vpu_subnormal_bf16(
+                                    flush_mode,
+                                    half::bf16::from_le_bytes(b3),
+                                )
+                                .to_f32(),
+                            );
+                            let s01 = flush_mode.apply_f32(v0 + v1);
+                            let s23 = flush_mode.apply_f32(v2 + v3);
+                            *dst = flush_mode.apply_f32(s01 + s23);
+                        }
+                    } else {
+                        for ((((dst, c0), c1), c2), c3) in dst_sub
+                            .iter_mut()
+                            .zip(s0.chunks_exact(4))
+                            .zip(s1.chunks_exact(4))
+                            .zip(s2.chunks_exact(4))
+                            .zip(s3.chunks_exact(4))
+                        {
+                            let mut b0 = [0_u8; 4];
+                            let mut b1 = [0_u8; 4];
+                            let mut b2 = [0_u8; 4];
+                            let mut b3 = [0_u8; 4];
+                            b0.copy_from_slice(c0);
+                            b1.copy_from_slice(c1);
+                            b2.copy_from_slice(c2);
+                            b3.copy_from_slice(c3);
+                            let s01 = flush_mode.apply_f32(
+                                flush_mode.apply_f32(f32::from_le_bytes(b0))
+                                    + flush_mode.apply_f32(f32::from_le_bytes(b1)),
+                            );
+                            let s23 = flush_mode.apply_f32(
+                                flush_mode.apply_f32(f32::from_le_bytes(b2))
+                                    + flush_mode.apply_f32(f32::from_le_bytes(b3)),
+                            );
+                            *dst = flush_mode.apply_f32(s01 + s23);
+                        }
+                    }
+                };
+                if elem_count >= 262_144 {
+                    let out_addr = out.as_mut_ptr() as usize;
+                    super::global_gemm_worker_pool().execute_parallel_items(
+                        elem_count,
+                        65_536,
+                        |start, cnt| {
+                            let len = cnt.min(elem_count.saturating_sub(start));
+                            // SAFETY: Each parallel shard writes to a strictly disjoint `[start .. start + len)` slice.
+                            let dst_sub = unsafe {
+                                std::slice::from_raw_parts_mut(
+                                    (out_addr as *mut f32).add(start),
+                                    len,
+                                )
+                            };
+                            reduce_range(start, len, dst_sub);
+                        },
+                    );
+                } else {
+                    reduce_range(0, elem_count, &mut out);
                 }
                 out
             }
@@ -545,11 +740,7 @@ impl SpmdCollectiveRendezvousEngine {
                     }
                     tmp
                 };
-                let mut out = Vec::with_capacity(byte_len);
-                for v in acc {
-                    out.extend_from_slice(&half::bf16::from_f32(v).to_le_bytes());
-                }
-                Some(out)
+                Some(super::emulator::pack_f32_to_bytes(ElementType::Bf16, &acc))
             }
             ElementType::S32 if (byte_len % 4) == 0 => {
                 let elem_count = byte_len / 4;
@@ -764,10 +955,18 @@ impl SpmdCollectiveRendezvousEngine {
             attrs.replica_groups.clone()
         };
 
-        if matches!(
-            elem_type,
-            ElementType::F32 | ElementType::Bf16 | ElementType::S32
-        ) {
+        let is_pure_byte_shuffle = !is_sub_byte
+            && matches!(
+                opcode,
+                TpuOpCode::AllGather | TpuOpCode::AllToAll | TpuOpCode::CollectivePermute
+            )
+            && elem_type.byte_size() > 0;
+        if is_pure_byte_shuffle
+            || matches!(
+                elem_type,
+                ElementType::F32 | ElementType::Bf16 | ElementType::S32
+            )
+        {
             let elem_bytes = elem_type.byte_size().max(1);
             if replica_inputs.iter().all(|b| (b.len() % elem_bytes) == 0) {
                 let elem_count = first_byte_len / elem_bytes;
@@ -781,13 +980,17 @@ impl SpmdCollectiveRendezvousEngine {
                     if valid_members.is_empty() {
                         continue;
                     }
-                    let reduced_bytes = Self::reduce_group_native_bytes(
-                        elem_type,
-                        attrs.reduce_op_kind,
-                        replica_inputs,
-                        &valid_members,
-                    )
-                    .unwrap_or_default();
+                    let reduced_bytes = if is_pure_byte_shuffle {
+                        Vec::new()
+                    } else {
+                        Self::reduce_group_native_bytes(
+                            elem_type,
+                            attrs.reduce_op_kind,
+                            replica_inputs,
+                            &valid_members,
+                        )
+                        .unwrap_or_default()
+                    };
                     let g_len = valid_members.len();
                     let chunk_bytes = ((elem_count / g_len.max(1)).max(1)) * elem_bytes;
                     let gathered_bytes = if opcode == TpuOpCode::AllGather {
@@ -1364,6 +1567,91 @@ impl SimulatedTpuHal {
         }
     }
 
+    /// Evaluates JAX's planar or `jax_threefry_partitionable` `iota` Threefry `2x32` stream
+    /// directly into `out[0..output_elems]`.
+    ///
+    /// # Arguments
+    ///
+    /// * `key` - 2x32-bit key words `[k0, k1]`.
+    /// * `half_lanes` - Number of `(c0, c1)` counter pairs `M`.
+    /// * `output_elems` - Logical output element count `N`.
+    /// * `partitionable_xor` - True for `jax_threefry_partitionable` (`XorBytes` stream).
+    /// * `out` - Destination `u32` slice of length `>= output_elems`.
+    #[inline]
+    pub fn eval_threefry2x32_stream_u32(
+        key: [u32; 2],
+        half_lanes: usize,
+        output_elems: usize,
+        partitionable_xor: bool,
+        out: &mut [u32],
+    ) {
+        super::emulator::threefry2x32_stream_u32_with_isa(
+            key,
+            half_lanes,
+            output_elems,
+            out,
+            None,
+            partitionable_xor,
+        );
+    }
+
+    /// Evaluates `jax.random.split(key, num_keys)` into `2 * num_keys` `u32` words under either
+    /// legacy planar `[y0.., y1..]` or `jax_threefry_partitionable` interleaved `[[y0_i, y1_i], ...]` layout.
+    ///
+    /// # Arguments
+    ///
+    /// * `key` - 2x32-bit key words `[k0, k1]`.
+    /// * `num_keys` - Number of split keys `K`.
+    /// * `partitionable_xor` - True for `jax_threefry_partitionable` (`Concatenate(..., dim=1)`).
+    /// * `out` - Destination `u32` slice of length `>= 2 * num_keys`.
+    #[allow(clippy::cast_possible_truncation)]
+    pub fn eval_threefry2x32_key_split_u32(
+        key: [u32; 2],
+        num_keys: usize,
+        partitionable_xor: bool,
+        out: &mut [u32],
+    ) {
+        if partitionable_xor {
+            for (idx, pair) in out.chunks_exact_mut(2).take(num_keys).enumerate() {
+                let [y0, y1] = Self::threefry2x32(key, [((idx as u64) >> 32) as u32, idx as u32]);
+                pair.copy_from_slice(&[y0, y1]);
+            }
+        } else {
+            let total = num_keys.saturating_mul(2);
+            Self::eval_threefry2x32_iota_planar_u32(key, num_keys, total, out);
+        }
+    }
+
+    /// Evaluates explicit `(c0, c1)` counter vectors through Threefry `2x32` in planar or `XorBytes` mode.
+    ///
+    /// # Arguments
+    ///
+    /// * `key` - 2x32-bit key words `[k0, k1]`.
+    /// * `c0` - High/first counter vector.
+    /// * `c1` - Low/second counter vector.
+    /// * `half_lanes` - Maximum counter-pair count.
+    /// * `partitionable_xor` - True to combine `y0 ^ y1` (`m` words); false for planar `[y0.., y1..]` (`2 * m` words).
+    #[must_use]
+    pub fn eval_threefry2x32_explicit_stream_u32(
+        key: [u32; 2],
+        c0: &[u32],
+        c1: &[u32],
+        half_lanes: usize,
+        partitionable_xor: bool,
+    ) -> Vec<u32> {
+        let m = half_lanes.min(c0.len()).min(c1.len());
+        let mut raw = vec![0_u32; m.saturating_mul(2)];
+        let (y0_dst, y1_dst) = raw.split_at_mut(m);
+        Self::eval_threefry2x32_lanes_u32(key, c0, c1, y0_dst, y1_dst);
+        if partitionable_xor {
+            for (d0, &v1) in y0_dst.iter_mut().zip(y1_dst.iter()) {
+                *d0 ^= v1;
+            }
+            raw.truncate(m);
+        }
+        raw
+    }
+
     /// Evaluates JAX's planar `iota` Threefry `2x32` stream directly into `out[0..output_elems]`
     /// without allocating intermediate counter buffers, partitioning across
     /// [`super::global_gemm_worker_pool`] when `output_elems >= 65,536`.
@@ -1374,36 +1662,38 @@ impl SimulatedTpuHal {
     /// * `half_lanes` - Number of `(c0, c1)` counter pairs `M`.
     /// * `output_elems` - Logical output element count `N` (`<= 2 * M`).
     /// * `out` - Destination `u32` slice of length `>= output_elems`.
-    #[allow(clippy::cast_possible_truncation)]
+    #[inline]
     pub fn eval_threefry2x32_iota_planar_u32(
         key: [u32; 2],
         half_lanes: usize,
         output_elems: usize,
         out: &mut [u32],
     ) {
-        super::emulator::threefry2x32_planar_u32_with_isa(key, half_lanes, output_elems, out, None);
+        Self::eval_threefry2x32_stream_u32(key, half_lanes, output_elems, false, out);
     }
 
-    /// Evaluates fused single-pass `jax.random.uniform` over `[u32; 8]` Threefry output lanes directly
-    /// into `out` (`f32`), partitioning across [`super::global_gemm_worker_pool`] when `output_elems >= 65,536`.
+    /// Evaluates fused single-pass `jax.random.uniform` over planar or `jax_threefry_partitionable`
+    /// Threefry output lanes directly into `out` (`f32`).
     ///
     /// # Arguments
     ///
     /// * `key` - 2x32-bit key words `[k0, k1]`.
     /// * `half_lanes` - Number of `(c0, c1)` counter pairs `M`.
-    /// * `output_elems` - Logical output element count `N` (`<= 2 * M`).
+    /// * `output_elems` - Logical output element count `N`.
     /// * `mantissa_shift` - Logical right shift for IEEE-754 mantissa alignment (`9` for `f32`).
     /// * `minval` - Inclusive lower bound (`f32`).
     /// * `maxval` - Exclusive upper bound (`f32`).
+    /// * `partitionable_xor` - True for `jax_threefry_partitionable` (`XorBytes` stream).
     /// * `out` - Destination `f32` slice of length `>= output_elems`.
-    #[allow(clippy::cast_possible_truncation)]
-    pub fn eval_threefry2x32_uniform_f32(
+    #[allow(clippy::cast_possible_truncation, clippy::too_many_arguments)]
+    pub fn eval_threefry2x32_uniform_f32_mode(
         key: [u32; 2],
         half_lanes: usize,
         output_elems: usize,
         mantissa_shift: u32,
         minval: f32,
         maxval: f32,
+        partitionable_xor: bool,
         out: &mut [f32],
     ) {
         let span = maxval - minval;
@@ -1414,16 +1704,22 @@ impl SimulatedTpuHal {
             minval.max((u01 * span) + minval)
         };
         let clamped_out = output_elems.min(out.len());
-        let written_elems = clamped_out.min(half_lanes.saturating_mul(2));
+        let cap_elems = if partitionable_xor {
+            output_elems
+        } else {
+            half_lanes.saturating_mul(2)
+        };
+        let written_elems = clamped_out.min(cap_elems);
         // SAFETY: `f32` and `u32` share identical 4-byte size and alignment, and `clamped_out <= out.len()`.
         let out_u32 =
             unsafe { std::slice::from_raw_parts_mut(out.as_mut_ptr().cast::<u32>(), clamped_out) };
-        super::emulator::threefry2x32_planar_u32_with_isa(
+        super::emulator::threefry2x32_stream_u32_with_isa(
             key,
             half_lanes,
             output_elems,
             out_u32,
             None,
+            partitionable_xor,
         );
         if written_elems >= Self::THREEFRY_PARALLEL_ELEM_THRESHOLD {
             let out_addr = out.as_mut_ptr() as usize;
@@ -1448,6 +1744,40 @@ impl SimulatedTpuHal {
         }
     }
 
+    /// Evaluates fused single-pass planar `jax.random.uniform` over Threefry output lanes directly
+    /// into `out` (`f32`), partitioning across [`super::global_gemm_worker_pool`] when `output_elems >= 65,536`.
+    ///
+    /// # Arguments
+    ///
+    /// * `key` - 2x32-bit key words `[k0, k1]`.
+    /// * `half_lanes` - Number of `(c0, c1)` counter pairs `M`.
+    /// * `output_elems` - Logical output element count `N` (`<= 2 * M`).
+    /// * `mantissa_shift` - Logical right shift for IEEE-754 mantissa alignment (`9` for `f32`).
+    /// * `minval` - Inclusive lower bound (`f32`).
+    /// * `maxval` - Exclusive upper bound (`f32`).
+    /// * `out` - Destination `f32` slice of length `>= output_elems`.
+    #[inline]
+    pub fn eval_threefry2x32_uniform_f32(
+        key: [u32; 2],
+        half_lanes: usize,
+        output_elems: usize,
+        mantissa_shift: u32,
+        minval: f32,
+        maxval: f32,
+        out: &mut [f32],
+    ) {
+        Self::eval_threefry2x32_uniform_f32_mode(
+            key,
+            half_lanes,
+            output_elems,
+            mantissa_shift,
+            minval,
+            maxval,
+            false,
+            out,
+        );
+    }
+
     /// Evaluates IEEE-754 single-precision inverse error function (`erf_inv`) using Mike Giles's
     /// two-region rational minimax Chebyshev polynomial (matching XLA's `EmitErfInv32` to `<= 9e-6`).
     ///
@@ -1458,7 +1788,8 @@ impl SimulatedTpuHal {
     #[inline]
     #[allow(clippy::cast_possible_truncation, clippy::float_cmp)]
     pub fn eval_erf_inv_f32(x: f32) -> f32 {
-        let ax = f64::from(x.abs());
+        let ax_f32 = x.abs();
+        let ax = f64::from(ax_f32);
         if ax >= 1.0 {
             return if ax == 1.0 {
                 f32::INFINITY.copysign(x)
@@ -1466,7 +1797,17 @@ impl SimulatedTpuHal {
                 f32::NAN
             };
         }
-        let w = -((1.0 - ax) * (1.0 + ax)).ln();
+        let active_profile = super::vpu_eup_rom::active_vpu_transcendental_profile();
+        let w = if active_profile == super::vpu_eup_rom::VpuTranscendentalProfile::V4V5eHardwareEup
+        {
+            let one_minus_x2 = (1.0_f32 - ax_f32) * (1.0_f32 + ax_f32);
+            -f64::from(super::vpu_eup_rom::eval_log_with_profile_f32(
+                active_profile,
+                one_minus_x2,
+            ))
+        } else {
+            -((1.0 - ax) * (1.0 + ax)).ln()
+        };
         let p = if w < 5.0 {
             let t = w - 2.5;
             let mut acc = 2.810_226_36e-08_f64;
@@ -2100,13 +2441,15 @@ impl SimulatedTpuHal {
     ///
     /// * `key` - 2x32-bit key words `[k0, k1]`.
     /// * `half_lanes` - Number of `(c0, c1)` counter pairs `M`.
-    /// * `output_elems` - Logical output element count `N` (`<= 2 * M`).
+    /// * `output_elems` - Logical output element count `N`.
+    /// * `partitionable_xor` - True for `jax_threefry_partitionable` (`XorBytes` stream).
     /// * `out` - Destination `f32` slice of length `>= output_elems`.
     #[allow(clippy::cast_possible_truncation, clippy::suboptimal_flops)]
-    pub fn eval_threefry2x32_normal_f32(
+    pub fn eval_threefry2x32_normal_f32_mode(
         key: [u32; 2],
         half_lanes: usize,
         output_elems: usize,
+        partitionable_xor: bool,
         out: &mut [f32],
     ) {
         let minval = f32::from_bits(0xBF7F_FFFF);
@@ -2117,16 +2460,22 @@ impl SimulatedTpuHal {
             Self::eval_erf_inv_f32(u) * std::f32::consts::SQRT_2
         };
         let clamped_out = output_elems.min(out.len());
-        let written_elems = clamped_out.min(half_lanes.saturating_mul(2));
+        let cap_elems = if partitionable_xor {
+            output_elems
+        } else {
+            half_lanes.saturating_mul(2)
+        };
+        let written_elems = clamped_out.min(cap_elems);
         // SAFETY: `f32` and `u32` share identical 4-byte size and alignment, and `clamped_out <= out.len()`.
         let out_u32 =
             unsafe { std::slice::from_raw_parts_mut(out.as_mut_ptr().cast::<u32>(), clamped_out) };
-        super::emulator::threefry2x32_planar_u32_with_isa(
+        super::emulator::threefry2x32_stream_u32_with_isa(
             key,
             half_lanes,
             output_elems,
             out_u32,
             None,
+            partitionable_xor,
         );
         if written_elems >= Self::THREEFRY_PARALLEL_ELEM_THRESHOLD {
             let out_addr = out.as_mut_ptr() as usize;
@@ -2151,7 +2500,69 @@ impl SimulatedTpuHal {
         }
     }
 
-    /// Evaluates fused single-pass `jax.random.randint` over multi-versioned SIMD dual Threefry streams
+    /// Evaluates fused planar `jax.random.normal` directly into `out` (`f32`).
+    ///
+    /// # Arguments
+    ///
+    /// * `key` - 2x32-bit key words `[k0, k1]`.
+    /// * `half_lanes` - Number of `(c0, c1)` counter pairs `M`.
+    /// * `output_elems` - Logical output element count `N` (`<= 2 * M`).
+    /// * `out` - Destination `f32` slice of length `>= output_elems`.
+    #[inline]
+    pub fn eval_threefry2x32_normal_f32(
+        key: [u32; 2],
+        half_lanes: usize,
+        output_elems: usize,
+        out: &mut [f32],
+    ) {
+        Self::eval_threefry2x32_normal_f32_mode(key, half_lanes, output_elems, false, out);
+    }
+
+    /// Evaluates fused single-pass `jax.random.randint` over planar or `jax_threefry_partitionable`
+    /// multi-versioned SIMD dual Threefry streams directly into `out` (`i32`).
+    ///
+    /// # Arguments
+    ///
+    /// * `key` - Root 2x32-bit key words `[k0, k1]`.
+    /// * `half_lanes` - Number of `(c0, c1)` counter pairs `M` per stream.
+    /// * `output_elems` - Logical output element count `N`.
+    /// * `minval` - Inclusive lower bound (`i32`).
+    /// * `maxval` - Exclusive upper bound (`i32`).
+    /// * `partitionable_xor` - True for `jax_threefry_partitionable` (`XorBytes` streams & `dim=1` split).
+    /// * `out` - Destination `i32` slice of length `>= output_elems`.
+    pub fn eval_threefry2x32_randint_i32_mode(
+        key: [u32; 2],
+        half_lanes: usize,
+        output_elems: usize,
+        minval: i32,
+        maxval: i32,
+        partitionable_xor: bool,
+        out: &mut [i32],
+    ) {
+        let (key_hi, key_lo) = if partitionable_xor {
+            (
+                Self::threefry2x32(key, [0, 0]),
+                Self::threefry2x32(key, [0, 1]),
+            )
+        } else {
+            let [y0_0, y1_0] = Self::threefry2x32(key, [0, 2]);
+            let [y0_1, y1_1] = Self::threefry2x32(key, [1, 3]);
+            ([y0_0, y0_1], [y1_0, y1_1])
+        };
+        super::emulator::threefry2x32_randint_i32_mode_with_isa(
+            key_hi,
+            key_lo,
+            half_lanes,
+            output_elems,
+            minval,
+            maxval,
+            out,
+            None,
+            partitionable_xor,
+        );
+    }
+
+    /// Evaluates fused single-pass planar `jax.random.randint` over multi-versioned SIMD dual Threefry streams
     /// directly into `out` (`i32`), partitioning across [`super::global_gemm_worker_pool`] when
     /// `output_elems >= 16,384` and matching JAX's 2-way key split with `0.00e+00` `Max |Δ|`.
     ///
@@ -2163,11 +2574,7 @@ impl SimulatedTpuHal {
     /// * `minval` - Inclusive lower bound (`i32`).
     /// * `maxval` - Exclusive upper bound (`i32`).
     /// * `out` - Destination `i32` slice of length `>= output_elems`.
-    #[allow(
-        clippy::cast_possible_truncation,
-        clippy::cast_sign_loss,
-        clippy::cast_possible_wrap
-    )]
+    #[inline]
     pub fn eval_threefry2x32_randint_i32(
         key: [u32; 2],
         half_lanes: usize,
@@ -2176,66 +2583,15 @@ impl SimulatedTpuHal {
         maxval: i32,
         out: &mut [i32],
     ) {
-        let [y0_0, y1_0] = Self::threefry2x32(key, [0, 2]);
-        let [y0_1, y1_1] = Self::threefry2x32(key, [1, 3]);
-        let key_hi = [y0_0, y0_1];
-        let key_lo = [y1_0, y1_1];
-
-        let span: u32 = if maxval <= minval {
-            1
-        } else {
-            (i64::from(maxval) - i64::from(minval)) as u32
-        };
-        let rem16 = 65_536_u32 % span;
-        let mult32 = rem16.wrapping_mul(rem16) % span;
-
-        let clamped_out = output_elems.min(out.len());
-        let written_elems = clamped_out.min(half_lanes.saturating_mul(2));
-        // SAFETY: `i32` and `u32` share identical 4-byte size and alignment, and `clamped_out <= out.len()`.
-        let hi_u32 =
-            unsafe { std::slice::from_raw_parts_mut(out.as_mut_ptr().cast::<u32>(), clamped_out) };
-        super::emulator::threefry2x32_planar_u32_with_isa(
-            key_hi,
+        Self::eval_threefry2x32_randint_i32_mode(
+            key,
             half_lanes,
             output_elems,
-            hi_u32,
-            None,
+            minval,
+            maxval,
+            false,
+            out,
         );
-        let mut lo_u32 = vec![0_u32; clamped_out];
-        super::emulator::threefry2x32_planar_u32_with_isa(
-            key_lo,
-            half_lanes,
-            output_elems,
-            &mut lo_u32,
-            None,
-        );
-        if written_elems >= Self::THREEFRY_PARALLEL_ELEM_THRESHOLD {
-            let out_addr = out.as_mut_ptr() as usize;
-            let lo_addr = lo_u32.as_ptr() as usize;
-            super::global_gemm_worker_pool().execute_parallel_items(
-                written_elems,
-                16_384,
-                |start, cnt| {
-                    let end = start.saturating_add(cnt).min(written_elems);
-                    for idx in start..end {
-                        // SAFETY: Disjoint `[start..end)` subslice of `out[..written_elems]` and `lo_u32[..written_elems]`.
-                        unsafe {
-                            let hw = *(out_addr as *const u32).add(idx);
-                            let lw = *(lo_addr as *const u32).add(idx);
-                            let off =
-                                ((hw % span).wrapping_mul(mult32)).wrapping_add(lw % span) % span;
-                            *(out_addr as *mut i32).add(idx) = minval.wrapping_add(off as i32);
-                        }
-                    }
-                },
-            );
-        } else {
-            for (slot, &lw) in out.iter_mut().take(written_elems).zip(lo_u32.iter()) {
-                let hw = *slot as u32;
-                let off = ((hw % span).wrapping_mul(mult32)).wrapping_add(lw % span) % span;
-                *slot = minval.wrapping_add(off as i32);
-            }
-        }
     }
 
     /// Decodes a `[u32; 2]` PRNG key from raw operand byte slices according to `key_mode`.
@@ -2304,7 +2660,7 @@ impl SimulatedTpuHal {
 
         if total >= 262_144 {
             let out_base_addr = out.as_mut_ptr() as usize;
-            super::global_gemm_worker_pool().execute_parallel_items(
+            super::emulator::active_gemm_worker_pool().execute_parallel_items(
                 total,
                 65_536,
                 |range_start, range_cnt| {
@@ -2533,6 +2889,41 @@ impl SimulatedTpuHal {
                             *d = b.max(lo).min(hi);
                         }
                     }
+                    TpuOpCode::NegF32 => {
+                        for (d, &a) in dst_strip.iter_mut().zip(a_sl) {
+                            *d = -a;
+                        }
+                    }
+                    TpuOpCode::Abs => {
+                        for (d, &a) in dst_strip.iter_mut().zip(a_sl) {
+                            *d = a.abs();
+                        }
+                    }
+                    TpuOpCode::Sqrt => {
+                        for (d, &a) in dst_strip.iter_mut().zip(a_sl) {
+                            *d = a.max(0.0).sqrt();
+                        }
+                    }
+                    TpuOpCode::Rsqrt => {
+                        for (d, &a) in dst_strip.iter_mut().zip(a_sl) {
+                            *d = 1.0 / a.max(1e-12).sqrt();
+                        }
+                    }
+                    TpuOpCode::ExpF32 => {
+                        for (d, &a) in dst_strip.iter_mut().zip(a_sl) {
+                            *d = super::vpu_eup_rom::eval_exp_with_profile_f32(vpu_prof, a);
+                        }
+                    }
+                    TpuOpCode::TanhF32 => {
+                        for (d, &a) in dst_strip.iter_mut().zip(a_sl) {
+                            *d = super::vpu_eup_rom::eval_tanh_with_profile_f32(vpu_prof, a);
+                        }
+                    }
+                    TpuOpCode::Logistic => {
+                        for (d, &a) in dst_strip.iter_mut().zip(a_sl) {
+                            *d = super::vpu_eup_rom::eval_logistic_with_profile_f32(vpu_prof, a);
+                        }
+                    }
                     op => {
                         for (((d, &a), &b), &c) in
                             dst_strip.iter_mut().zip(a_sl).zip(b_sl).zip(c_sl)
@@ -2541,8 +2932,6 @@ impl SimulatedTpuHal {
                             *d = match op {
                                 TpuOpCode::Pow => Self::eval_cody_waite_pow_f32(a, b),
                                 TpuOpCode::Atan2 => a.atan2(b),
-                                TpuOpCode::NegF32 => -a,
-                                TpuOpCode::Abs => a.abs(),
                                 TpuOpCode::Floor => a.floor(),
                                 TpuOpCode::Ceil => a.ceil(),
                                 TpuOpCode::RoundNearestEven => a.round_ties_even(),
@@ -2558,21 +2947,10 @@ impl SimulatedTpuHal {
                                         0.0
                                     }
                                 }
-                                TpuOpCode::Sqrt => a.max(0.0).sqrt(),
-                                TpuOpCode::Rsqrt => 1.0 / a.max(1e-12).sqrt(),
                                 TpuOpCode::Cbrt => a.cbrt(),
-                                TpuOpCode::ExpF32 => {
-                                    super::vpu_eup_rom::eval_exp_with_profile_f32(vpu_prof, a)
-                                }
                                 TpuOpCode::Expm1 => Self::eval_expm1_taylor_pade_f32(a),
                                 TpuOpCode::Log => Self::eval_log_ieee_f32(a),
                                 TpuOpCode::Log1p => Self::eval_log1p_taylor_pade_f32(a),
-                                TpuOpCode::TanhF32 => {
-                                    super::vpu_eup_rom::eval_tanh_with_profile_f32(vpu_prof, a)
-                                }
-                                TpuOpCode::Logistic => {
-                                    super::vpu_eup_rom::eval_logistic_with_profile_f32(vpu_prof, a)
-                                }
                                 TpuOpCode::Sine => a.sin(),
                                 TpuOpCode::Cosine => a.cos(),
                                 TpuOpCode::Tan => a.tan(),
@@ -2622,11 +3000,11 @@ impl SimulatedTpuHal {
         ext_inputs: &[FusedExtInputView<'_>],
     ) -> Vec<u8> {
         let total = dag.output_elems;
+        let byte_len = total.saturating_mul(4);
         if total == 0 || dag.ops.is_empty() {
-            return vec![0_u8; total.saturating_mul(4)];
+            return vec![0_u8; byte_len];
         }
-        let mut out_bytes =
-            super::emulator::take_large_hbm_slab_for_overwrite(total.saturating_mul(4));
+        let mut out_bytes = super::emulator::take_uninit_large_hbm_slab_capacity(byte_len);
         let strip_cap = total.min(FUSED_DAG_STRIP_ELEMS);
         let num_regs = usize::from(dag.num_local_regs.max(1));
         let needed_scratch = num_regs.saturating_mul(strip_cap);
@@ -2634,21 +3012,11 @@ impl SimulatedTpuHal {
         let write_range = |range_start: usize, range_len: usize| {
             let mut worker_scratch = vec![0.0_f32; needed_scratch];
             let mut strip_out = vec![0.0_f32; strip_cap];
-            // SAFETY: Each `(range_start, range_len)` partition of `out_bytes` covers strictly disjoint
-            // `[range_start * 4 .. (range_start + range_len) * 4)` byte slices.
-            let dst_sub = unsafe {
-                std::slice::from_raw_parts_mut(
-                    (out_base_addr as *mut u8).add(range_start * 4),
-                    range_len * 4,
-                )
-            };
+            let dst_range_ptr = (out_base_addr as *mut u8).wrapping_add(range_start * 4);
             let mut rel = 0_usize;
             while rel < range_len {
                 let len = (range_len - rel).min(strip_cap);
                 let f_sub = strip_out.get_mut(..len).unwrap_or(&mut []);
-                let b_sub = dst_sub
-                    .get_mut(rel * 4..(rel + f_sub.len()) * 4)
-                    .unwrap_or(&mut []);
                 Self::eval_fused_dag_range_f32(
                     dag,
                     ext_inputs,
@@ -2658,12 +3026,22 @@ impl SimulatedTpuHal {
                     &mut worker_scratch,
                     f_sub,
                 );
-                b_sub.copy_from_slice(bytemuck::cast_slice::<f32, u8>(f_sub));
+                let src_b = bytemuck::cast_slice::<f32, u8>(f_sub);
+                // SAFETY: Each `(range_start, range_len)` partition writes strictly disjoint
+                // `[(range_start + rel) * 4 .. (range_start + rel + src_b.len() / 4) * 4)` bytes
+                // within `out_bytes`'s `byte_len` allocated capacity before `set_len(byte_len)`.
+                unsafe {
+                    std::ptr::copy_nonoverlapping(
+                        src_b.as_ptr(),
+                        dst_range_ptr.add(rel * 4),
+                        src_b.len(),
+                    );
+                }
                 rel += len;
             }
         };
         if total >= 262_144 {
-            super::global_gemm_worker_pool().execute_parallel_items(
+            super::emulator::active_gemm_worker_pool().execute_parallel_items(
                 total,
                 65_536,
                 |range_start, range_cnt| {
@@ -2674,7 +3052,63 @@ impl SimulatedTpuHal {
         } else {
             write_range(0, total);
         }
+        // SAFETY: Every byte in `[0 .. byte_len)` was written by `write_range`.
+        unsafe {
+            out_bytes.set_len(byte_len);
+        }
         out_bytes
+    }
+
+    /// Evaluates `dag` over raw byte operand slices (`raw_operands`), borrowing 4-byte-aligned
+    /// `F32` buffers zero-copy via `bytemuck::try_cast_slice` and falling back to unaligned decoding
+    /// only when an operand pointer is misaligned.
+    ///
+    /// # Arguments
+    ///
+    /// * `dag` - Compiled [`crate::compiler::FusedElementwiseDag`] micro-instruction schedule.
+    /// * `raw_operands` - Raw byte slices corresponding 1:1 with `dag` external inputs.
+    /// * `elem_types` - Per-operand [`ElementType`] metadata (`ElementType::Pred` vs `F32`).
+    fn eval_fused_dag_over_raw_slices(
+        dag: &crate::compiler::FusedElementwiseDag,
+        raw_operands: &[&[u8]],
+        elem_types: &[ElementType],
+    ) -> Vec<u8> {
+        let mut unpacked_f32s: Vec<Vec<f32>> = Vec::with_capacity(raw_operands.len());
+        for (idx, &raw) in raw_operands.iter().enumerate() {
+            let et = elem_types.get(idx).copied().unwrap_or(ElementType::F32);
+            if et == ElementType::Pred
+                || ((raw.len() % 4) == 0 && bytemuck::try_cast_slice::<u8, f32>(raw).is_ok())
+            {
+                unpacked_f32s.push(Vec::new());
+            } else {
+                let v: Vec<f32> = raw
+                    .chunks_exact(4)
+                    .map(|ch| {
+                        let mut b4 = [0_u8; 4];
+                        b4.copy_from_slice(ch);
+                        f32::from_le_bytes(b4)
+                    })
+                    .collect();
+                unpacked_f32s.push(v);
+            }
+        }
+        let views: Vec<FusedExtInputView<'_>> = raw_operands
+            .iter()
+            .enumerate()
+            .map(|(idx, &raw)| {
+                let et = elem_types.get(idx).copied().unwrap_or(ElementType::F32);
+                if et == ElementType::Pred {
+                    FusedExtInputView::PredBytes(raw)
+                } else if (raw.len() % 4) == 0
+                    && let Ok(casted) = bytemuck::try_cast_slice::<u8, f32>(raw)
+                {
+                    FusedExtInputView::F32(casted)
+                } else {
+                    FusedExtInputView::F32(unpacked_f32s.get(idx).map_or(&[], Vec::as_slice))
+                }
+            })
+            .collect();
+        Self::eval_fused_elementwise_dag_f32_to_bytes(dag, &views)
     }
 
     /// Evaluates a fused [`TpuOpCode::Threefry2x32Fused`] instruction bundle into raw little-endian bytes.
@@ -2710,6 +3144,7 @@ impl SimulatedTpuHal {
             iota_counters: true,
         };
         let attr = bundle.attrs.prng_fusion.as_ref().unwrap_or(&default_attr);
+        let part_xor = bundle.attrs.prng_stream_mode.is_partitionable_xor();
 
         match attr {
             RngDistributionFusionAttr::RawBits {
@@ -2719,14 +3154,16 @@ impl SimulatedTpuHal {
                 iota_counters,
             } => {
                 let key = Self::decode_prng_key_bytes(*key_mode, operands);
-                let mut words = vec![0_u32; (*output_elems).max(*half_lanes * 2)];
-                if *iota_counters {
-                    Self::eval_threefry2x32_iota_planar_u32(
+                let mut words = if *iota_counters {
+                    let mut buf = vec![0_u32; (*output_elems).max(*half_lanes * 2)];
+                    Self::eval_threefry2x32_stream_u32(
                         key,
                         *half_lanes,
                         *output_elems,
-                        &mut words,
+                        part_xor,
+                        &mut buf,
                     );
+                    buf
                 } else {
                     let c_idx = key_mode.key_operand_count();
                     let c0: Vec<u32> = operands
@@ -2743,10 +3180,14 @@ impl SimulatedTpuHal {
                         .chunks_exact(4)
                         .map(|c| u32::from_le_bytes(<[u8; 4]>::try_from(c).unwrap_or([0; 4])))
                         .collect();
-                    let m = (*half_lanes).min(c0.len()).min(c1.len());
-                    let (y0_dst, y1_dst) = words.split_at_mut(m);
-                    Self::eval_threefry2x32_lanes_u32(key, &c0, &c1, y0_dst, y1_dst);
-                }
+                    Self::eval_threefry2x32_explicit_stream_u32(
+                        key,
+                        &c0,
+                        &c1,
+                        *half_lanes,
+                        part_xor,
+                    )
+                };
                 words.truncate(*output_elems);
                 bytemuck::cast_slice(&words).to_vec()
             }
@@ -2758,7 +3199,7 @@ impl SimulatedTpuHal {
                 let key = Self::decode_prng_key_bytes(*key_mode, operands);
                 let total = num_keys.saturating_mul(2);
                 let mut words = vec![0_u32; total];
-                Self::eval_threefry2x32_iota_planar_u32(key, *num_keys, total, &mut words);
+                Self::eval_threefry2x32_key_split_u32(key, *num_keys, part_xor, &mut words);
                 if *convert_to_f32 {
                     let floats: Vec<f32> = words.into_iter().map(|w| w as f32).collect();
                     bytemuck::cast_slice(&floats).to_vec()
@@ -2818,10 +3259,13 @@ impl SimulatedTpuHal {
                 );
                 let mut out = vec![0.0_f32; *output_elems];
                 if let Some((c0, c1)) = explicit_counters {
-                    let m = (*half_lanes).min(c0.len()).min(c1.len());
-                    let mut raw = vec![0_u32; m * 2];
-                    let (y0_dst, y1_dst) = raw.split_at_mut(m);
-                    Self::eval_threefry2x32_lanes_u32(key, &c0, &c1, y0_dst, y1_dst);
+                    let raw = Self::eval_threefry2x32_explicit_stream_u32(
+                        key,
+                        &c0,
+                        &c1,
+                        *half_lanes,
+                        part_xor,
+                    );
                     let span = maxval - minval;
                     let shift = (*mantissa_shift).min(31);
                     for (dst, &bits) in out.iter_mut().zip(raw.iter()) {
@@ -2829,13 +3273,14 @@ impl SimulatedTpuHal {
                         *dst = minval.max((u01 * span) + minval);
                     }
                 } else {
-                    Self::eval_threefry2x32_uniform_f32(
+                    Self::eval_threefry2x32_uniform_f32_mode(
                         key,
                         *half_lanes,
                         *output_elems,
                         *mantissa_shift,
                         minval,
                         maxval,
+                        part_xor,
                         &mut out,
                     );
                 }
@@ -2850,7 +3295,13 @@ impl SimulatedTpuHal {
                 let key = Self::decode_prng_key_bytes(*key_mode, operands);
                 let mut out = vec![0.0_f32; *output_elems];
                 if *iota_counters {
-                    Self::eval_threefry2x32_normal_f32(key, *half_lanes, *output_elems, &mut out);
+                    Self::eval_threefry2x32_normal_f32_mode(
+                        key,
+                        *half_lanes,
+                        *output_elems,
+                        part_xor,
+                        &mut out,
+                    );
                 } else {
                     let c_idx = key_mode.key_operand_count();
                     let c0: Vec<u32> = operands
@@ -2867,10 +3318,13 @@ impl SimulatedTpuHal {
                         .chunks_exact(4)
                         .map(|c| u32::from_le_bytes(<[u8; 4]>::try_from(c).unwrap_or([0; 4])))
                         .collect();
-                    let m = (*half_lanes).min(c0.len()).min(c1.len());
-                    let mut raw = vec![0_u32; m * 2];
-                    let (y0_dst, y1_dst) = raw.split_at_mut(m);
-                    Self::eval_threefry2x32_lanes_u32(key, &c0, &c1, y0_dst, y1_dst);
+                    let raw = Self::eval_threefry2x32_explicit_stream_u32(
+                        key,
+                        &c0,
+                        &c1,
+                        *half_lanes,
+                        part_xor,
+                    );
                     let minval = f32::from_bits(0xBF7F_FFFF);
                     let span = 1.0_f32 - minval;
                     for (dst, &bits) in out.iter_mut().zip(raw.iter()) {
@@ -2905,12 +3359,13 @@ impl SimulatedTpuHal {
                         .map_or(1_i32, i32::from_le_bytes)
                 });
                 let mut out = vec![0_i32; *output_elems];
-                Self::eval_threefry2x32_randint_i32(
+                Self::eval_threefry2x32_randint_i32_mode(
                     key,
                     *half_lanes,
                     *output_elems,
                     minval,
                     maxval,
+                    part_xor,
                     &mut out,
                 );
                 bytemuck::cast_slice(&out).to_vec()
@@ -6752,53 +7207,16 @@ impl SimulatedTpuHal {
             }
             TpuOpCode::FusedElementwise => {
                 if let Some(ref dag) = bundle.attrs.fused_dag {
-                    let mut unpacked_f32s: Vec<Vec<f32>> = Vec::with_capacity(operands.len());
-                    for (idx, &raw) in operands.iter().enumerate() {
-                        let et = bundle
-                            .attrs
-                            .input_shapes
-                            .get(idx)
-                            .map_or(ElementType::F32, |s| s.element_type);
-                        if et == ElementType::Pred
-                            || ((raw.len() % 4) == 0
-                                && bytemuck::try_cast_slice::<u8, f32>(raw).is_ok())
-                        {
-                            unpacked_f32s.push(Vec::new());
-                        } else {
-                            let v: Vec<f32> = raw
-                                .chunks_exact(4)
-                                .map(|ch| {
-                                    let mut b4 = [0_u8; 4];
-                                    b4.copy_from_slice(ch);
-                                    f32::from_le_bytes(b4)
-                                })
-                                .collect();
-                            unpacked_f32s.push(v);
-                        }
-                    }
-                    let views: Vec<FusedExtInputView<'_>> = operands
-                        .iter()
-                        .enumerate()
-                        .map(|(idx, &raw)| {
-                            let et = bundle
+                    let elem_types: SmallVec<[ElementType; 8]> = (0..operands.len())
+                        .map(|idx| {
+                            bundle
                                 .attrs
                                 .input_shapes
                                 .get(idx)
-                                .map_or(ElementType::F32, |s| s.element_type);
-                            if et == ElementType::Pred {
-                                FusedExtInputView::PredBytes(raw)
-                            } else if (raw.len() % 4) == 0
-                                && let Ok(casted) = bytemuck::try_cast_slice::<u8, f32>(raw)
-                            {
-                                FusedExtInputView::F32(casted)
-                            } else {
-                                FusedExtInputView::F32(
-                                    unpacked_f32s.get(idx).map_or(&[], Vec::as_slice),
-                                )
-                            }
+                                .map_or(ElementType::F32, |s| s.element_type)
                         })
                         .collect();
-                    return Self::eval_fused_elementwise_dag_f32_to_bytes(dag, &views);
+                    return Self::eval_fused_dag_over_raw_slices(dag, operands, &elem_types);
                 }
                 return b0.to_vec();
             }
@@ -6893,6 +7311,86 @@ impl SimulatedTpuHal {
                 } else {
                     (0..in_sh.rank()).rev().collect()
                 };
+                if in_elem_type == out_elem_type {
+                    let eb = in_elem_type.byte_size();
+                    if let [d0, d1] = *in_sh.dims.as_slice()
+                        && perm == [1, 0]
+                        && matches!(eb, 1 | 2 | 4 | 8)
+                    {
+                        let rows = usize::try_from(d0).unwrap_or(0);
+                        let cols = usize::try_from(d1).unwrap_or(0);
+                        if let Some(fast_2d) =
+                            super::emulator::transpose_2d_fixed_elem_bytes(b0, rows, cols, eb)
+                        {
+                            return fast_2d;
+                        }
+                    }
+                    let is_sub_byte = matches!(
+                        in_elem_type,
+                        ElementType::S2
+                            | ElementType::U2
+                            | ElementType::S4
+                            | ElementType::U4
+                            | ElementType::F4E2M1Fn
+                    );
+                    if !is_sub_byte && eb > 0 {
+                        let out_sh = in_sh.transpose(&perm).unwrap_or_else(|_| in_sh.clone());
+                        let total_elems = out_sh.element_count();
+                        let avail_elems = b0.len() / eb;
+                        let count = total_elems.min(avail_elems);
+                        if count > 0 && count == total_elems {
+                            let rank = in_sh.rank();
+                            let in_exts: SmallVec<[usize; 8]> = in_sh
+                                .dims
+                                .iter()
+                                .map(|&d| usize::try_from(d).unwrap_or(0))
+                                .collect();
+                            let out_exts: SmallVec<[usize; 8]> = out_sh
+                                .dims
+                                .iter()
+                                .map(|&d| usize::try_from(d).unwrap_or(0))
+                                .collect();
+                            let mut in_strides: SmallVec<[usize; 8]> = smallvec::smallvec![1; rank];
+                            for ax in (0..rank.saturating_sub(1)).rev() {
+                                let next_st = in_strides.get(ax + 1).copied().unwrap_or(1);
+                                let next_ext = in_exts.get(ax + 1).copied().unwrap_or(1);
+                                let mut fallback_st = 0_usize;
+                                *in_strides.get_mut(ax).unwrap_or(&mut fallback_st) =
+                                    next_st.saturating_mul(next_ext);
+                            }
+                            let perm_in_strides: SmallVec<[usize; 8]> = perm
+                                .iter()
+                                .map(|&src_ax| in_strides.get(src_ax).copied().unwrap_or(0))
+                                .collect();
+                            let mut out = vec![0_u8; count.saturating_mul(eb)];
+                            let mut coords: SmallVec<[usize; 8]> = smallvec::smallvec![0; rank];
+                            let mut src_lin = 0_usize;
+                            for dst_idx in 0..count {
+                                let s_off = src_lin * eb;
+                                let d_off = dst_idx * eb;
+                                if let (Some(sb), Some(db)) =
+                                    (b0.get(s_off..s_off + eb), out.get_mut(d_off..d_off + eb))
+                                {
+                                    db.copy_from_slice(sb);
+                                }
+                                for ax in (0..rank).rev() {
+                                    let p_st = perm_in_strides.get(ax).copied().unwrap_or(0);
+                                    let ext = out_exts.get(ax).copied().unwrap_or(1);
+                                    let mut fallback_c = 0_usize;
+                                    let c_slot = coords.get_mut(ax).unwrap_or(&mut fallback_c);
+                                    *c_slot += 1;
+                                    src_lin += p_st;
+                                    if *c_slot < ext {
+                                        break;
+                                    }
+                                    *c_slot = 0;
+                                    src_lin = src_lin.saturating_sub(ext.saturating_mul(p_st));
+                                }
+                            }
+                            return out;
+                        }
+                    }
+                }
                 let out_sh = in_sh.transpose(&perm).unwrap_or(in_sh.clone());
                 let vals_i128 = in_elem_type.unpack_to_i128_vec(b0);
                 let vals_f64 = in_elem_type.unpack_to_f64_vec(b0);
@@ -7020,7 +7518,7 @@ impl SimulatedTpuHal {
                         let pat = b0.get(..elem_bw).unwrap_or(&[]);
                         if out_count >= 262_144 {
                             let out_addr = out_bytes.as_mut_ptr() as usize;
-                            super::global_gemm_worker_pool().execute_parallel_items(
+                            super::emulator::active_gemm_worker_pool().execute_parallel_items(
                                 out_count,
                                 65_536,
                                 |start, cnt| {
@@ -7252,6 +7750,36 @@ impl SimulatedTpuHal {
                         return super::emulator::pack_f32_to_bytes(out_elem_type, primary);
                     }
                 }
+                if let Some(mx_dot) = bundle.attrs.ironwood_mx_dot
+                    && let [l_pay, l_sc, r_pay, r_sc, ..] = operands
+                {
+                    let rhs_n_major = bundle
+                        .attrs
+                        .input_shapes
+                        .get(3)
+                        .and_then(|s| s.dims.first().copied())
+                        .is_some_and(|d0| {
+                            let k_blks = mx_dot.inner_k / mx_dot.block_size.as_usize();
+                            usize::try_from(d0).unwrap_or(0) == mx_dot.cols_n
+                                && mx_dot.cols_n != k_blks
+                        });
+                    if let Ok(mx_f32) = super::emulator::eval_ironwood_mx_block_scaled_gemm_with_isa(
+                        mx_dot.lhs_payload_dtype,
+                        l_pay,
+                        l_sc,
+                        mx_dot.rhs_payload_dtype,
+                        r_pay,
+                        r_sc,
+                        rhs_n_major,
+                        mx_dot.block_size,
+                        mx_dot.rows_m,
+                        mx_dot.inner_k,
+                        mx_dot.cols_n,
+                        None,
+                    ) {
+                        return super::emulator::pack_f32_to_bytes(out_elem_type, &mx_f32);
+                    }
+                }
                 let gemm_bytes = if bundle.attrs.dot_fp8_quantize.any()
                     && bundle.attrs.dot_lhs_batch_dims.is_empty()
                     && bundle.attrs.dot_rhs_batch_dims.is_empty()
@@ -7294,53 +7822,28 @@ impl SimulatedTpuHal {
                 if let Some(ref dag) = bundle.attrs.fused_dag
                     && out_elem_type == ElementType::F32
                 {
-                    let gemm_f32: Vec<f32> = gemm_bytes
-                        .chunks_exact(4)
-                        .map(|ch| {
-                            let mut b4 = [0_u8; 4];
-                            b4.copy_from_slice(ch);
-                            f32::from_le_bytes(b4)
-                        })
-                        .collect();
                     let extra_ops = operands.get(2..).unwrap_or(&[]);
-                    let mut extra_f32s: Vec<Vec<f32>> = Vec::with_capacity(extra_ops.len());
+                    let mut raw_ops: SmallVec<[&[u8]; 8]> =
+                        SmallVec::with_capacity(1 + extra_ops.len());
+                    let mut elem_types: SmallVec<[ElementType; 8]> =
+                        SmallVec::with_capacity(1 + extra_ops.len());
+                    raw_ops.push(gemm_bytes.as_slice());
+                    elem_types.push(ElementType::F32);
                     for (e_idx, &raw) in extra_ops.iter().enumerate() {
-                        let et = bundle
-                            .attrs
-                            .input_shapes
-                            .get(2 + e_idx)
-                            .map_or(ElementType::F32, |s| s.element_type);
-                        if et == ElementType::Pred {
-                            extra_f32s.push(Vec::new());
-                        } else {
-                            extra_f32s.push(
-                                raw.chunks_exact(4)
-                                    .map(|ch| {
-                                        let mut b4 = [0_u8; 4];
-                                        b4.copy_from_slice(ch);
-                                        f32::from_le_bytes(b4)
-                                    })
-                                    .collect(),
-                            );
-                        }
+                        raw_ops.push(raw);
+                        elem_types.push(
+                            bundle
+                                .attrs
+                                .input_shapes
+                                .get(2 + e_idx)
+                                .map_or(ElementType::F32, |s| s.element_type),
+                        );
                     }
-                    let mut views = Vec::with_capacity(1 + extra_ops.len());
-                    views.push(FusedExtInputView::F32(&gemm_f32));
-                    for (e_idx, &raw) in extra_ops.iter().enumerate() {
-                        let et = bundle
-                            .attrs
-                            .input_shapes
-                            .get(2 + e_idx)
-                            .map_or(ElementType::F32, |s| s.element_type);
-                        if et == ElementType::Pred {
-                            views.push(FusedExtInputView::PredBytes(raw));
-                        } else {
-                            views.push(FusedExtInputView::F32(
-                                extra_f32s.get(e_idx).map_or(&[], Vec::as_slice),
-                            ));
-                        }
-                    }
-                    return Self::eval_fused_elementwise_dag_f32_to_bytes(dag, &views);
+                    let out_bytes =
+                        Self::eval_fused_dag_over_raw_slices(dag, &raw_ops, &elem_types);
+                    drop(raw_ops);
+                    super::emulator::recycle_large_hbm_slab(gemm_bytes);
+                    return out_bytes;
                 }
                 return gemm_bytes;
             }
@@ -9909,40 +10412,70 @@ mod tests {
         );
         assert_eq!(default_prng.len(), 16);
 
-        for fusion in [
-            RngDistributionFusionAttr::KeySplit {
-                key_mode: PrngKeyInputMode::ScalarSeed,
-                num_keys: 2,
-                convert_to_f32: true,
-            },
-            RngDistributionFusionAttr::UniformF32 {
-                key_mode: PrngKeyInputMode::ScalarSeed,
-                half_lanes: 2,
-                output_elems: 4,
-                iota_counters: true,
-                mantissa_shift: 9,
-                const_minval_bits: Some(0.0_f32.to_bits()),
-                const_maxval_bits: Some(1.0_f32.to_bits()),
-            },
-            RngDistributionFusionAttr::NormalF32 {
-                key_mode: PrngKeyInputMode::ScalarSeed,
-                half_lanes: 2,
-                output_elems: 4,
-                iota_counters: true,
-            },
+        for stream_mode in [
+            crate::compiler::ThreefryStreamCombineMode::PlanarConcat,
+            crate::compiler::ThreefryStreamCombineMode::PartitionableXor,
         ] {
-            let b = mk_bundle(
-                TpuOpCode::Threefry2x32Fused,
-                InstructionAttrs {
-                    prng_fusion: Some(fusion),
-                    ..InstructionAttrs::default()
+            for fusion in [
+                RngDistributionFusionAttr::KeySplit {
+                    key_mode: PrngKeyInputMode::ScalarSeed,
+                    num_keys: 2,
+                    convert_to_f32: true,
                 },
-            );
-            assert_eq!(
-                SimulatedTpuHal::eval_threefry2x32_fused_bundle(&b, &[&9_u32.to_le_bytes()]).len(),
-                16
-            );
+                RngDistributionFusionAttr::UniformF32 {
+                    key_mode: PrngKeyInputMode::ScalarSeed,
+                    half_lanes: 4,
+                    output_elems: 4,
+                    iota_counters: true,
+                    mantissa_shift: 9,
+                    const_minval_bits: Some(0.0_f32.to_bits()),
+                    const_maxval_bits: Some(1.0_f32.to_bits()),
+                },
+                RngDistributionFusionAttr::NormalF32 {
+                    key_mode: PrngKeyInputMode::ScalarSeed,
+                    half_lanes: 4,
+                    output_elems: 4,
+                    iota_counters: true,
+                },
+                RngDistributionFusionAttr::RandIntI32 {
+                    key_mode: PrngKeyInputMode::ScalarSeed,
+                    half_lanes: 4,
+                    output_elems: 4,
+                    const_minval: Some(-5),
+                    const_maxval: Some(5),
+                },
+            ] {
+                let b = mk_bundle(
+                    TpuOpCode::Threefry2x32Fused,
+                    InstructionAttrs {
+                        prng_fusion: Some(fusion),
+                        prng_stream_mode: stream_mode,
+                        ..InstructionAttrs::default()
+                    },
+                );
+                assert_eq!(
+                    SimulatedTpuHal::eval_threefry2x32_fused_bundle(&b, &[&9_u32.to_le_bytes()])
+                        .len(),
+                    16
+                );
+            }
         }
+        assert_eq!(
+            SimulatedTpuHal::eval_threefry2x32_explicit_stream_u32(
+                [1, 2],
+                &[0, 0],
+                &[0, 1],
+                2,
+                true
+            )
+            .len(),
+            2
+        );
+        let mut wrap_u = [0.0_f32; 4];
+        SimulatedTpuHal::eval_threefry2x32_uniform_f32([1, 2], 2, 4, 9, 0.0, 1.0, &mut wrap_u);
+        SimulatedTpuHal::eval_threefry2x32_normal_f32([1, 2], 2, 4, &mut wrap_u);
+        let mut wrap_ri = [0_i32; 4];
+        SimulatedTpuHal::eval_threefry2x32_randint_i32([1, 2], 2, 4, 0, 8, &mut wrap_ri);
 
         // 5. eval_fused_elementwise_dag_f32 empty guards, implicit stride fallback, and all unary/binary micro-ops
         let mut scratch = Vec::new();
@@ -13221,5 +13754,256 @@ mod tests {
             let out = SimulatedTpuHal::eval_bundle_with_attrs(&bundle, ElementType::F32, &ops);
             assert_eq!(out.len(), 16);
         }
+    }
+
+    /// Covers `reduce_sum_intra_replica_vpu_tree_f32` single-replica `BF16`, `>= 262_144` parallel
+    /// 2-way and 4-way shards, 3-replica general binary-tree recursion, and sub-byte `S4`
+    /// `execute_rendezvous_slices` `AllGather`, `CollectivePermute`, and `AllToAll` paths.
+    #[test]
+    fn test_spmd_vpu_tree_parallel_recursive_and_sub_byte_collective_branches() {
+        use crate::types::VpuDenormalFlushMode;
+
+        let bf16_one = half::bf16::from_f32(1.5_f32).to_le_bytes();
+        let single_bf16 = SpmdCollectiveRendezvousEngine::reduce_sum_intra_replica_vpu_tree_f32(
+            &[bf16_one.as_slice()],
+            &[0],
+            1,
+            true,
+            VpuDenormalFlushMode::FlushInputsAndOutputsToPositiveZero,
+        );
+        assert_eq!(
+            single_bf16.first().copied().map(f32::to_bits),
+            Some(1.5_f32.to_bits())
+        );
+
+        let par_elems = 262_144_usize;
+        let par_bf16 = vec![0_u8; par_elems * 2];
+        let par_2way = SpmdCollectiveRendezvousEngine::reduce_sum_intra_replica_vpu_tree_f32(
+            &[par_bf16.as_slice(), par_bf16.as_slice()],
+            &[0, 1],
+            par_elems,
+            true,
+            VpuDenormalFlushMode::PreserveIeeeSubnormals,
+        );
+        assert_eq!(par_2way.len(), par_elems);
+
+        let par_4way = SpmdCollectiveRendezvousEngine::reduce_sum_intra_replica_vpu_tree_f32(
+            &[
+                par_bf16.as_slice(),
+                par_bf16.as_slice(),
+                par_bf16.as_slice(),
+                par_bf16.as_slice(),
+            ],
+            &[0, 1, 2, 3],
+            par_elems,
+            true,
+            VpuDenormalFlushMode::PreserveIeeeSubnormals,
+        );
+        assert_eq!(par_4way.len(), par_elems);
+
+        let f32_two = 2.0_f32.to_le_bytes();
+        let tree_3way = SpmdCollectiveRendezvousEngine::reduce_sum_intra_replica_vpu_tree_f32(
+            &[f32_two.as_slice(), f32_two.as_slice(), f32_two.as_slice()],
+            &[0, 1, 2],
+            1,
+            false,
+            VpuDenormalFlushMode::PreserveIeeeSubnormals,
+        );
+        assert_eq!(
+            tree_3way.first().copied().map(f32::to_bits),
+            Some(6.0_f32.to_bits())
+        );
+
+        let s4_sh = Shape {
+            element_type: ElementType::S4,
+            dims: vec![2],
+            dynamic_dims: vec![false],
+            layout: MemoryLayout::default_tpu_tiled(1),
+        };
+        let s4_attrs = InstructionAttrs {
+            input_shapes: vec![s4_sh],
+            ..InstructionAttrs::default()
+        };
+        let s4_shards: [&[u8]; 2] = [&[0x21_u8], &[0x43_u8]];
+        for op in [
+            TpuOpCode::CollectivePermute,
+            TpuOpCode::AllGather,
+            TpuOpCode::AllToAll,
+        ] {
+            let res = SpmdCollectiveRendezvousEngine::execute_rendezvous_slices(
+                op,
+                ElementType::S4,
+                &s4_shards,
+                &s4_attrs,
+            );
+            assert_eq!(res.len(), 2);
+        }
+    }
+
+    /// Covers N-D byte-odometer `Transpose`, invalid-permutation fallback closures, sub-byte/zero-byte,
+    /// short/empty buffer, identity 2D, and mixed-dtype integer/float `Transpose` paths.
+    #[test]
+    fn test_eval_transpose_nd_odometer_and_fallback_branches() {
+        use crate::compiler::TpuInstructionBundle;
+
+        let mk_sh = |et: ElementType, dims: &[i64]| Shape {
+            element_type: et,
+            dims: dims.to_vec(),
+            dynamic_dims: vec![false; dims.len()],
+            layout: MemoryLayout::default_tpu_tiled(dims.len()),
+        };
+        let mk_tr = |in_sh: Shape, perm: Vec<usize>| TpuInstructionBundle {
+            pc_offset: 0,
+            opcode: TpuOpCode::Transpose,
+            operand_slots: vec![0],
+            output_slot: 1,
+            sync_flag_id: 0,
+            attrs: InstructionAttrs {
+                input_shapes: vec![in_sh],
+                permutation: perm,
+                ..InstructionAttrs::default()
+            },
+        };
+
+        let b16 = [0_u8; 16];
+        let b32 = [0_u8; 32];
+        for (in_et, dims, perm, out_et, payload, expected_len) in [
+            (
+                ElementType::F32,
+                [2_i64, 2].as_slice(),
+                vec![1, 0],
+                ElementType::S32,
+                b16.as_slice(),
+                16_usize,
+            ),
+            (
+                ElementType::S32,
+                [2, 2].as_slice(),
+                vec![1, 0],
+                ElementType::F32,
+                b16.as_slice(),
+                16,
+            ),
+            (
+                ElementType::F32,
+                [2, 1, 2].as_slice(),
+                vec![2, 0, 1],
+                ElementType::F32,
+                b16.as_slice(),
+                16,
+            ),
+            (
+                ElementType::F32,
+                [2, 2, 2].as_slice(),
+                vec![0, 0, 0],
+                ElementType::F32,
+                b32.as_slice(),
+                32,
+            ),
+            (
+                ElementType::F32,
+                [2, 2].as_slice(),
+                vec![0, 1],
+                ElementType::F32,
+                b16.as_slice(),
+                16,
+            ),
+        ] {
+            assert_eq!(
+                SimulatedTpuHal::eval_bundle_with_attrs(
+                    &mk_tr(mk_sh(in_et, dims), perm),
+                    out_et,
+                    &[payload],
+                )
+                .len(),
+                expected_len
+            );
+        }
+        for (et, perm, payload) in [
+            (ElementType::F32, vec![1, 0], [0_u8; 4].as_slice()),
+            (ElementType::F32, vec![1, 0], [].as_slice()),
+            (ElementType::S4, vec![0, 1], [0x12_u8, 0x34_u8].as_slice()),
+            (ElementType::Token, vec![1, 0], [].as_slice()),
+        ] {
+            let _ = SimulatedTpuHal::eval_bundle_with_attrs(
+                &mk_tr(mk_sh(et, &[2, 2]), perm),
+                et,
+                &[payload],
+            );
+        }
+    }
+
+    /// Covers `Ironwood` `MX` `DotGeneralF32` missing-operand, `rhs_n_major` scale layout, and
+    /// block-scale validation fallback branches.
+    #[test]
+    fn test_eval_ironwood_mx_dot_operand_and_layout_branches() {
+        use crate::compiler::TpuInstructionBundle;
+        use crate::compiler::opcode::IronwoodMxBlockScaledDotAttrs;
+        use crate::types::MxScalingBlockSize;
+
+        let mk_sh = |et: ElementType, dims: &[i64]| Shape {
+            element_type: et,
+            dims: dims.to_vec(),
+            dynamic_dims: vec![false; dims.len()],
+            layout: MemoryLayout::default_tpu_tiled(dims.len()),
+        };
+        let mx_base = |cols_n: usize, r_sc_dims: &[i64]| TpuInstructionBundle {
+            pc_offset: 0,
+            opcode: TpuOpCode::DotGeneralF32,
+            operand_slots: vec![0, 1, 2, 3],
+            output_slot: 4,
+            sync_flag_id: 0,
+            attrs: InstructionAttrs {
+                input_shapes: vec![
+                    mk_sh(ElementType::F4E2M1Fn, &[1, 32]),
+                    mk_sh(ElementType::F8E8M0Fnu, &[1, 1]),
+                    mk_sh(
+                        ElementType::F4E2M1Fn,
+                        &[32, i64::try_from(cols_n).unwrap_or(1)],
+                    ),
+                    mk_sh(ElementType::F8E8M0Fnu, r_sc_dims),
+                ],
+                ironwood_mx_dot: Some(IronwoodMxBlockScaledDotAttrs {
+                    lhs_payload_dtype: ElementType::F4E2M1Fn,
+                    rhs_payload_dtype: ElementType::F4E2M1Fn,
+                    block_size: MxScalingBlockSize::Block32OcpMxV1,
+                    rows_m: 1,
+                    inner_k: 32,
+                    cols_n,
+                }),
+                ..InstructionAttrs::default()
+            },
+        };
+        let b16 = [0_u8; 16];
+        let b32 = [0_u8; 32];
+        let _ = SimulatedTpuHal::eval_bundle_with_attrs(
+            &mx_base(2, &[2, 1]),
+            ElementType::F32,
+            &[&b16, &[127_u8]],
+        );
+        assert_eq!(
+            SimulatedTpuHal::eval_bundle_with_attrs(
+                &mx_base(2, &[2, 1]),
+                ElementType::F32,
+                &[&b16, &[127_u8], &b32, &[127_u8; 2]],
+            )
+            .len(),
+            8
+        );
+        let _ = SimulatedTpuHal::eval_bundle_with_attrs(
+            &mx_base(1, &[1, 1]),
+            ElementType::F32,
+            &[&[], &[127_u8], &b16, &[127_u8]],
+        );
+        let _v4_guard = super::super::vpu_eup_rom::ScopedVpuTranscendentalProfile::enter(
+            super::super::vpu_eup_rom::VpuTranscendentalProfile::V4V5eHardwareEup,
+        );
+        let v4_erfinv = SimulatedTpuHal::eval_erf_inv_f32(-0.820_535_6_f32);
+        assert!(
+            v4_erfinv
+                .mul_add(std::f32::consts::SQRT_2, 1.342_425_7_f32)
+                .abs()
+                < 1.0e-6_f32
+        );
     }
 }

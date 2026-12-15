@@ -14,7 +14,8 @@ use super::{
 use crate::error::{LibTpuError, LibTpuResult};
 use crate::runtime_state::{SharedTpuRuntimeState, TpuPmuTelemetrySnapshot};
 use crate::types::{
-    BasisPointsUtilization, ChipCoordinates, ClockIslandMask, DeviceId, FirmwareBlobSourceKind,
+    BasisPointsUtilization, ChipCoordinates, ClockIslandMask, DeviceId, EventFdHandle,
+    FirmwareBlobSourceKind, HibCommandQueueHead, HibCommandQueueTail, HibDoorbellEpoch,
     HibFirmwareSlotId, HibMailboxAuthToken, HibRevisionId, HibSiliconSecurityState,
     IciCreditBackpressureCycles, MicrocodeImageVersion, MmioOffset, PciBdfAddress, PciDeviceId,
     PcieCompletionTimeoutUs, PmuCounterDomain, PmuCycleCount, PxcClockIslandMask,
@@ -968,6 +969,73 @@ pub trait AuthenticatedHibAttachPort {
         ring_iova: u64,
         auth_token: HibMailboxAuthToken,
     ) -> LibTpuResult<u64>;
+}
+
+/// Completed bare-metal BAR0 HIB command-queue MSI-X `eventfd` completion snapshot
+/// (`HibCommandRingCompletion`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HibCommandRingCompletion {
+    /// Target logical [`DeviceId`].
+    pub device_id: DeviceId,
+    /// Target `TensorCore` ordinal (`0` = `TC0`, `1` = `TC1`).
+    pub core_id: u8,
+    /// Settled consumer head pointer (`HibCommandQueueHead`) matching `submitted_tail`.
+    pub settled_head: HibCommandQueueHead,
+    /// Producer tail pointer (`HibCommandQueueTail`) rung on the BAR0 doorbell.
+    pub submitted_tail: HibCommandQueueTail,
+    /// Monotonic MSI-X completion epoch counter (`HibDoorbellEpoch`).
+    pub doorbell_epoch: HibDoorbellEpoch,
+    /// Bound Linux `eventfd` notification handle (`EventFdHandle`).
+    pub eventfd: EventFdHandle,
+}
+
+/// Dependency-injected MSI-X `eventfd` completion port (`HibInterruptCompletionPort`) driving
+/// bare-metal `IMEM` VLIW execution and BAR0 HIB command rings without busy-spinning `PCIe` MMIO reads.
+pub trait HibInterruptCompletionPort {
+    /// Binds a Linux `eventfd` (`EventFdHandle`) to `VFIO_DEVICE_SET_IRQS` (or `GASKET_IOCTL_SET_EVENTFD`)
+    /// MSI-X vector `core_id` (`0` = `TC0`, `1` = `TC1`), returning the bound MSI-X vector index.
+    ///
+    /// # Arguments
+    ///
+    /// * `device_id` - Target logical [`DeviceId`].
+    /// * `core_id` - Target `TensorCore` ordinal (`0` = `TC0`, `1` = `TC1`).
+    /// * `eventfd` - Non-negative Linux [`EventFdHandle`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LibTpuError::HibCommandRingInterruptError`] if `eventfd.0 < 0`, `core_id > 1`, or
+    /// `VFIO_DEVICE_SET_IRQS` / `GASKET_IOCTL_SET_EVENTFD` registration fails.
+    fn bind_msix_completion_eventfd(
+        &mut self,
+        device_id: DeviceId,
+        core_id: u8,
+        eventfd: EventFdHandle,
+    ) -> LibTpuResult<u32>;
+
+    /// Advances the BAR0 HIB command-queue tail to `next_tail`, rings the `TensorCore` `core_id`
+    /// `IMEM` VLIW doorbell for `epoch`, and awaits MSI-X `eventfd` completion within `timeout`
+    /// without busy-spinning `PCIe` MMIO reads.
+    ///
+    /// # Arguments
+    ///
+    /// * `device_id` - Target logical [`DeviceId`].
+    /// * `core_id` - Target `TensorCore` ordinal (`0` = `TC0`, `1` = `TC1`).
+    /// * `next_tail` - New producer tail pointer (`HibCommandQueueTail`).
+    /// * `epoch` - Monotonic [`HibDoorbellEpoch`] sequence identifier.
+    /// * `timeout` - Completion deadline in microseconds (`PcieCompletionTimeoutUs`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LibTpuError::HibCommandRingInterruptError`] on `PCIE_DEVSTA_FATAL_ERR` /
+    /// `PCIE_DEVSTA_UNSUPP_REQ` faults, unbound `eventfd`, or completion deadline expiry.
+    fn submit_hib_command_and_await_msix(
+        &mut self,
+        device_id: DeviceId,
+        core_id: u8,
+        next_tail: HibCommandQueueTail,
+        epoch: HibDoorbellEpoch,
+        timeout: PcieCompletionTimeoutUs,
+    ) -> LibTpuResult<HibCommandRingCompletion>;
 }
 
 /// Completed bare-metal BAR0/HIB firmware authentication & `PXC_CSRS` graduation report
@@ -2058,24 +2126,25 @@ impl AsicSequencerBringUpMachine {
         if let Some((source_kind, signed_blob)) =
             hib_port.discover_signed_hib_firmware(cfg.generation, env_override_path)?
         {
-            let actual_digest =
-                AuthenticatedHibFirmwareDescriptor::compute_certificate_digest(&signed_blob);
-            if actual_digest != desc.expected_certificate_digest {
-                return Err(LibTpuError::authenticated_hib_firmware_error(
-                    cfg.device_id.0,
-                    cfg.generation.short_name(),
-                    desc.firmware_slot.as_u8(),
-                    actual_digest.0,
-                    init_auth_status,
-                    init_islands,
-                    format!(
-                        "Signed HIB certificate BLAKE3 mismatch for '{}' (expected {}, observed {})",
-                        desc.firmware_filename,
-                        desc.expected_certificate_digest.to_lower_hex(),
-                        actual_digest.to_lower_hex()
-                    ),
-                ));
-            }
+            let actual_digest = match desc
+                .verify_signed_hib_manifest_bytes(cfg.device_id, &signed_blob)
+            {
+                Ok(verified) => verified,
+                Err(err) => {
+                    let raw_digest = AuthenticatedHibFirmwareDescriptor::compute_certificate_digest(
+                        &signed_blob,
+                    );
+                    return Err(LibTpuError::authenticated_hib_firmware_error(
+                        cfg.device_id.0,
+                        cfg.generation.short_name(),
+                        desc.firmware_slot.as_u8(),
+                        raw_digest.0,
+                        init_auth_status,
+                        init_islands,
+                        err.to_string(),
+                    ));
+                }
+            };
             let ver_word = u64::from(desc.image_version.as_u32());
             let token_word = 0x4849_4241_0000_0000_u64
                 | (u64::from(desc.pci_device_id) << 16)
@@ -2430,6 +2499,7 @@ where
         let calibrated_wall_ns = cal
             .checked_cycles_to_nanoseconds(PmuCycleCount(eff_total_cycles))
             .unwrap_or(0);
+        let (ptp_offset, ocs_epoch) = runtime_state.ptp_ocs_clock_correlation();
 
         let snap = TpuPmuTelemetrySnapshot {
             device_id: device_id.0,
@@ -2458,6 +2528,8 @@ where
             pll_frequency_khz: cal.pll_frequency_khz.0,
             ring_overflow_count: cal.ring_overflow_count,
             calibrated_wall_duration_ns: calibrated_wall_ns,
+            ptp_clock_offset_ns: ptp_offset.as_i64(),
+            ocs_sync_epoch: ocs_epoch.as_u64(),
         };
         runtime_state.record_pmu_telemetry_snapshot(snap);
         Ok(snap)
@@ -3625,6 +3697,210 @@ mod tests {
         assert!(matches!(
             machine.execute_authenticated_hib_graduation(&mut pll_fail_seq, &mut ok_hib, None),
             Err(LibTpuError::AuthenticatedHibFirmwareError(_))
+        ));
+
+        // Verify X.509 / Ed25519 + Blake3 `"TPUHIBX5"` manifest graduation
+        let valid_x509 =
+            AuthenticatedHibFirmwareDescriptor::canonical_x509_ed25519_signed_manifest(
+                TpuGeneration::V7x,
+            )
+            .to_vec();
+        let v7_machine = AsicSequencerBringUpMachine::new(AsicSequencerBringUpConfig::for_device(
+            DeviceId(0),
+            TpuGeneration::V7x,
+        ));
+        let mut v7_seq = MockPostFlrHarness::healthy(TpuGeneration::V7x);
+        let mut v7_hib = MockAuthenticatedHibPort {
+            signed_blob: Some((FirmwareBlobSourceKind::SysfsFirmwareClass, valid_x509)),
+            committed_auth_status: HIB_AUTH_STATUS_READY_MASK,
+        };
+        let v7_rep =
+            v7_machine.execute_authenticated_hib_graduation(&mut v7_seq, &mut v7_hib, None)?;
+        assert_eq!(
+            v7_rep.final_security_state,
+            HibSiliconSecurityState::AuthenticatedBareMetal
+        );
+        Ok(())
+    }
+
+    /// Deterministic mock [`HibInterruptCompletionPort`] exercising `Ok`, invalid `eventfd`,
+    /// `PCIE_DEVSTA_FATAL_ERR`, and completion-timeout branches.
+    struct MockHibInterruptPort {
+        /// Bound `(core_id, eventfd)` vector table.
+        bound_efds: [Option<EventFdHandle>; 2],
+        /// Simulated `PCIe` `Device Status` register word.
+        pcie_devsta: u16,
+        /// Simulated current consumer head (`None` auto-advances to `next_tail`).
+        forced_head: Option<u32>,
+    }
+
+    impl HibInterruptCompletionPort for MockHibInterruptPort {
+        fn bind_msix_completion_eventfd(
+            &mut self,
+            device_id: DeviceId,
+            core_id: u8,
+            eventfd: EventFdHandle,
+        ) -> LibTpuResult<u32> {
+            if eventfd.0 < 0 || core_id > 1 {
+                return Err(LibTpuError::hib_command_ring_interrupt_error(
+                    device_id.0,
+                    core_id,
+                    0,
+                    0,
+                    eventfd.0,
+                    self.pcie_devsta,
+                    String::from("Invalid eventfd or TensorCore ordinal for MSI-X bind"),
+                ));
+            }
+            if let Some(slot) = self.bound_efds.get_mut(usize::from(core_id)) {
+                *slot = Some(eventfd);
+            }
+            Ok(u32::from(core_id))
+        }
+
+        fn submit_hib_command_and_await_msix(
+            &mut self,
+            device_id: DeviceId,
+            core_id: u8,
+            next_tail: HibCommandQueueTail,
+            epoch: HibDoorbellEpoch,
+            timeout: PcieCompletionTimeoutUs,
+        ) -> LibTpuResult<HibCommandRingCompletion> {
+            let Some(Some(efd)) = self.bound_efds.get(usize::from(core_id)).copied() else {
+                return Err(LibTpuError::hib_command_ring_interrupt_error(
+                    device_id.0,
+                    core_id,
+                    0,
+                    next_tail.0,
+                    -1,
+                    self.pcie_devsta,
+                    String::from("MSI-X completion eventfd not bound for TensorCore"),
+                ));
+            };
+            if (self.pcie_devsta & (PCIE_DEVSTA_FATAL_ERR | PCIE_DEVSTA_UNSUPP_REQ)) != 0 {
+                return Err(LibTpuError::hib_command_ring_interrupt_error(
+                    device_id.0,
+                    core_id,
+                    0,
+                    next_tail.0,
+                    efd.0,
+                    self.pcie_devsta,
+                    format!(
+                        "PCIe Device Status fault during HIB MSI-X completion ({:#06x})",
+                        self.pcie_devsta
+                    ),
+                ));
+            }
+            let head = self.forced_head.unwrap_or(next_tail.0);
+            if timeout.0 == 0 || head != next_tail.0 {
+                return Err(LibTpuError::hib_command_ring_interrupt_error(
+                    device_id.0,
+                    core_id,
+                    head,
+                    next_tail.0,
+                    efd.0,
+                    self.pcie_devsta,
+                    format!(
+                        "HIB command ring MSI-X completion timed out after {} us",
+                        timeout.0
+                    ),
+                ));
+            }
+            Ok(HibCommandRingCompletion {
+                device_id,
+                core_id,
+                settled_head: HibCommandQueueHead(head),
+                submitted_tail: next_tail,
+                doorbell_epoch: epoch,
+                eventfd: efd,
+            })
+        }
+    }
+
+    #[test]
+    fn test_hib_interrupt_completion_port_all_branches() -> LibTpuResult<()> {
+        let mut port = MockHibInterruptPort {
+            bound_efds: [None, None],
+            pcie_devsta: 0,
+            forced_head: None,
+        };
+        assert!(matches!(
+            port.bind_msix_completion_eventfd(DeviceId(0), 0, EventFdHandle(-1)),
+            Err(LibTpuError::HibCommandRingInterruptError(_))
+        ));
+        assert!(matches!(
+            port.bind_msix_completion_eventfd(DeviceId(0), 2, EventFdHandle(7)),
+            Err(LibTpuError::HibCommandRingInterruptError(_))
+        ));
+        assert!(matches!(
+            port.submit_hib_command_and_await_msix(
+                DeviceId(0),
+                0,
+                HibCommandQueueTail(1),
+                HibDoorbellEpoch(1),
+                PcieCompletionTimeoutUs(5_000),
+            ),
+            Err(LibTpuError::HibCommandRingInterruptError(_))
+        ));
+        assert_eq!(
+            port.bind_msix_completion_eventfd(DeviceId(0), 0, EventFdHandle(11))?,
+            0
+        );
+        assert_eq!(
+            port.bind_msix_completion_eventfd(DeviceId(0), 1, EventFdHandle(12))?,
+            1
+        );
+        let done0 = port.submit_hib_command_and_await_msix(
+            DeviceId(0),
+            0,
+            HibCommandQueueTail(4),
+            HibDoorbellEpoch(9),
+            PcieCompletionTimeoutUs(10_000),
+        )?;
+        assert_eq!(done0.settled_head, HibCommandQueueHead(4));
+        assert_eq!(done0.doorbell_epoch, HibDoorbellEpoch(9));
+        let done1 = port.submit_hib_command_and_await_msix(
+            DeviceId(0),
+            1,
+            HibCommandQueueTail(5),
+            HibDoorbellEpoch(10),
+            PcieCompletionTimeoutUs(10_000),
+        )?;
+        assert_eq!(done1.core_id, 1);
+        assert_eq!(done1.eventfd, EventFdHandle(12));
+
+        port.forced_head = Some(2);
+        assert!(matches!(
+            port.submit_hib_command_and_await_msix(
+                DeviceId(0),
+                0,
+                HibCommandQueueTail(5),
+                HibDoorbellEpoch(11),
+                PcieCompletionTimeoutUs(5_000),
+            ),
+            Err(LibTpuError::HibCommandRingInterruptError(_))
+        ));
+        port.forced_head = None;
+        assert!(matches!(
+            port.submit_hib_command_and_await_msix(
+                DeviceId(0),
+                0,
+                HibCommandQueueTail(5),
+                HibDoorbellEpoch(11),
+                PcieCompletionTimeoutUs(0),
+            ),
+            Err(LibTpuError::HibCommandRingInterruptError(_))
+        ));
+        port.pcie_devsta = PCIE_DEVSTA_FATAL_ERR;
+        assert!(matches!(
+            port.submit_hib_command_and_await_msix(
+                DeviceId(0),
+                0,
+                HibCommandQueueTail(5),
+                HibDoorbellEpoch(12),
+                PcieCompletionTimeoutUs(5_000),
+            ),
+            Err(LibTpuError::HibCommandRingInterruptError(_))
         ));
         Ok(())
     }

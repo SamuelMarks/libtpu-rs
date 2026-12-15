@@ -1027,7 +1027,7 @@ impl StableHloToProtoBuilder {
             };
             let shape_proto = mlir_type_to_xla_shape_proto(&res_ty);
 
-            let opcode = if matches!(op.dialect, DialectKind::Sdy)
+            let mut opcode = if matches!(op.dialect, DialectKind::Sdy)
                 && matches!(op.mnemonic.as_str(), "sharding_constraint" | "reshard")
             {
                 "reshape"
@@ -1035,7 +1035,48 @@ impl StableHloToProtoBuilder {
                 stablehlo_mnemonic_to_hlo_opcode(&op.mnemonic)
             };
 
-            let literal = if opcode == "constant" {
+            let mut eff_operand_ids = operand_ids;
+            let shape_elem_count: usize = shape_proto.dimensions.iter().fold(1_usize, |acc, &d| {
+                acc.saturating_mul(usize::try_from(d.max(1)).unwrap_or(1))
+            });
+            let splat_scalar_de = if opcode == "constant" && shape_elem_count >= 256 {
+                match op.attributes.get("value") {
+                    Some(MlirAttribute::DenseElements(de)) => {
+                        let elem_ty = ElementType::from_raw(shape_proto.element_type)
+                            .unwrap_or(ElementType::F32);
+                        let single_val = de.raw_bytes.as_ref().map_or_else(
+                            || de.values_f64.len() == 1,
+                            |raw| raw.len() == elem_ty.byte_size().max(1),
+                        );
+                        single_val.then_some((de, elem_ty))
+                    }
+                    _ => None,
+                }
+            } else {
+                None
+            };
+
+            let literal = if let Some((de, elem_ty)) = splat_scalar_de {
+                let scalar_shape =
+                    mlir_type_to_xla_shape_proto(&MlirType::RankedTensor(RankedTensorType {
+                        dims: Vec::new(),
+                        element_type: elem_ty,
+                        encoding: None,
+                        layout: None,
+                    }));
+                let scalar_id = self.alloc_inst_id();
+                instructions.push(HloInstructionProto {
+                    name: format!("splat_scalar_{scalar_id}"),
+                    opcode: String::from("constant"),
+                    shape: Some(scalar_shape.clone()),
+                    literal: Some(dense_elements_to_literal_proto(de, &scalar_shape)),
+                    id: scalar_id,
+                    ..HloInstructionProto::default()
+                });
+                opcode = "broadcast";
+                eff_operand_ids = vec![scalar_id];
+                None
+            } else if opcode == "constant" {
                 op.attributes.get("value").and_then(|a| match a {
                     MlirAttribute::DenseElements(de) => {
                         Some(dense_elements_to_literal_proto(de, &shape_proto))
@@ -1344,7 +1385,7 @@ impl StableHloToProtoBuilder {
                 custom_call_target,
                 sharding,
                 id: inst_id,
-                operand_ids,
+                operand_ids: eff_operand_ids,
                 called_computation_ids,
                 ..HloInstructionProto::default()
             });
@@ -2217,6 +2258,91 @@ mod tests {
             .and_then(|i| i.shape.as_ref())
             .map(|s| s.dimensions.as_slice());
         assert_eq!(inst_dims, Some([4_i64].as_slice()));
+        Ok(())
+    }
+
+    /// Verifies `>= 256`-element splat `DenseElementsAttr` constants lower into a `0-D` scalar
+    /// `"constant"` + `"broadcast"`, while non-splat and `BorrowedDenseSlab` constants stay direct.
+    #[test]
+    fn test_stablehlo_to_hlo_proto_splat_constant_broadcast_lowering() -> LibTpuResult<()> {
+        let big_rt = RankedTensorType {
+            dims: vec![DimensionSize::Static(16), DimensionSize::Static(16)],
+            element_type: ElementType::F32,
+            encoding: None,
+            layout: None,
+        };
+        let mk_big_const = |res_name: &str, attr_val: MlirAttribute| AstOperation {
+            results: vec![AstOpResult {
+                name: String::from(res_name),
+                count: 1,
+            }],
+            dialect: DialectKind::StableHlo,
+            mnemonic: String::from("constant"),
+            op_kind: AstOpKind::HardwareOp(TpuOpCode::Constant),
+            operands: Vec::new(),
+            regions: Vec::new(),
+            successors: Vec::new(),
+            attributes: BTreeMap::from([(String::from("value"), attr_val)]),
+            signature: AstFunctionType {
+                inputs: Vec::new(),
+                results: vec![MlirType::RankedTensor(big_rt.clone())],
+            },
+            location: None,
+            span: TokenSpan::default(),
+        };
+        let splat_f64_op = mk_big_const(
+            "%s0",
+            MlirAttribute::DenseElements(DenseElementsAttr {
+                values_f64: vec![0.9],
+                raw_bytes: None,
+                is_splat: true,
+                tensor_type: Some(big_rt.clone()),
+            }),
+        );
+        let splat_raw_op = mk_big_const(
+            "%s1",
+            MlirAttribute::DenseElements(DenseElementsAttr {
+                values_f64: Vec::new(),
+                raw_bytes: Some(0.5_f32.to_le_bytes().to_vec()),
+                is_splat: true,
+                tensor_type: Some(big_rt.clone()),
+            }),
+        );
+        let nonsplat_raw_op = mk_big_const(
+            "%s2",
+            MlirAttribute::DenseElements(DenseElementsAttr {
+                values_f64: Vec::new(),
+                raw_bytes: Some(vec![0_u8; 16 * 16 * 4]),
+                is_splat: false,
+                tensor_type: Some(big_rt.clone()),
+            }),
+        );
+        let big_slab_op = mk_big_const(
+            "%s3",
+            MlirAttribute::BorrowedDenseSlab {
+                slab: AlignedTensorSlab::from_vec(vec![0_u8; 16 * 16 * 4]),
+                tensor_type: Some(big_rt.clone()),
+            },
+        );
+        let splat_ast = AstModule {
+            name: Some(String::from("splat_bcast_bridge")),
+            top_level_operations: vec![splat_f64_op, splat_raw_op, nonsplat_raw_op, big_slab_op],
+            ..AstModule::default()
+        };
+        let splat_proto = stablehlo_to_hlo_module_proto(&splat_ast)?;
+        let comp_insts = splat_proto
+            .computations
+            .first()
+            .map_or(&[][..], |c| c.instructions.as_slice());
+        assert_eq!(comp_insts.len(), 6);
+        assert_eq!(
+            comp_insts.first().map(|i| i.opcode.as_str()),
+            Some("constant")
+        );
+        assert_eq!(
+            comp_insts.get(1).map(|i| i.opcode.as_str()),
+            Some("broadcast")
+        );
         Ok(())
     }
 }

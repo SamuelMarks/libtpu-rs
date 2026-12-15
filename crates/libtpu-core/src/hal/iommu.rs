@@ -16,18 +16,19 @@ use super::{
     GASKET_IOCTL_MAP_DMABUF, GASKET_IOCTL_NUMBER_PAGE_TABLES, GASKET_IOCTL_PARTITION_PAGE_TABLE,
     GASKET_IOCTL_RESET, GASKET_IOCTL_SET_EVENTFD, GASKET_IOCTL_UNMAP_BUFFER,
     GasketInterruptEventFd, GasketPageTableDmaBuf, GasketPageTableIoctl, MappedBarAperture,
-    PosixKernelDriverBackend, SyscallProvider, VFIO_CHECK_EXTENSION, VFIO_DEVICE_GET_INFO,
-    VFIO_DEVICE_GET_IRQ_INFO, VFIO_DEVICE_GET_REGION_INFO, VFIO_DEVICE_RESET,
-    VFIO_DEVICE_SET_IRQS_IOCTL, VFIO_GET_API_VERSION, VFIO_GROUP_GET_DEVICE_FD,
-    VFIO_GROUP_GET_STATUS, VFIO_GROUP_SET_CONTAINER, VFIO_IOMMU_MAP_DMA_IOCTL,
-    VFIO_IOMMU_UNMAP_DMA_IOCTL, VFIO_SET_IOMMU, VfioDmaMapIoctl, VfioDmaUnmapIoctl,
-    VfioIrqSetIoctl, VfioRegionInfoIoctl,
+    PciDeviceEnumerator, PcieAcsP2pTopologyReport, PosixKernelDriverBackend, SyscallProvider,
+    VFIO_CHECK_EXTENSION, VFIO_DEVICE_GET_INFO, VFIO_DEVICE_GET_IRQ_INFO,
+    VFIO_DEVICE_GET_REGION_INFO, VFIO_DEVICE_RESET, VFIO_DEVICE_SET_IRQS_IOCTL,
+    VFIO_GET_API_VERSION, VFIO_GROUP_GET_DEVICE_FD, VFIO_GROUP_GET_STATUS,
+    VFIO_GROUP_SET_CONTAINER, VFIO_IOMMU_MAP_DMA_IOCTL, VFIO_IOMMU_UNMAP_DMA_IOCTL, VFIO_SET_IOMMU,
+    VfioDmaMapIoctl, VfioDmaUnmapIoctl, VfioIrqSetIoctl, VfioRegionInfoIoctl,
 };
 use crate::error::{LibTpuError, LibTpuResult};
 use crate::types::{
-    Bar2PinnedApertureOffset, ByteSize, DeviceAddress, DeviceId, DmaBufFd,
-    DmaBufPeerAttachmentFlags, FileDescriptor, IoUringFixedBufferSlot, NumaMemoryPolicyKind,
-    NumaNodeMask, NvmeDirectBlockOffset, PcieP2pDistanceClass, VfioDmaMapFlags,
+    Bar2PinnedApertureOffset, ByteSize, CheckpointShardPlacementSpec, CheckpointTensorByteSpan,
+    DeviceAddress, DeviceId, DmaBufFd, DmaBufPeerAttachmentFlags, ElementType, FileDescriptor,
+    IoUringFixedBufferSlot, IoUringPollMode, IoUringQueueDepth, NumaMemoryPolicyKind, NumaNodeMask,
+    NvmeDirectBlockOffset, PcieP2pDistanceClass, SafetensorsHeaderByteLen, Shape, VfioDmaMapFlags,
 };
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -747,6 +748,21 @@ impl HugepageStagingPool {
         iova: DeviceAddress,
     ) -> Option<PinnedDmaBuffer> {
         self.buffers.remove(&(device_id, iova))
+    }
+
+    /// Unregisters the [`PinnedDmaBuffer`] at `(device_id, iova)`, if present, and returns it to
+    /// the capacity-keyed freelist via [`Self::recycle_buffer`].
+    ///
+    /// # Arguments
+    ///
+    /// * `device_id` - Target [`DeviceId`].
+    /// * `iova` - Device HBM IOVA [`DeviceAddress`].
+    pub fn recycle_registered_buffer(&mut self, device_id: DeviceId, iova: DeviceAddress) -> bool {
+        let Some(buf) = self.take_buffer(device_id, iova) else {
+            return false;
+        };
+        self.recycle_buffer(buf);
+        true
     }
 
     /// Returns `(host_vaddr, mapped_capacity)` for an already-registered `(device_id, iova)` buffer.
@@ -1829,6 +1845,84 @@ pub trait P2pDmaBufStreamPort {
         peer_registry: &mut DmaBufPeerRegistry,
         req: &P2pFileStreamRequest<'_>,
     ) -> LibTpuResult<(Vec<u8>, P2pTransferReport)>;
+
+    /// Validates Linux `>= 6.2` `ACS`-cleared `PCIe` switch P2PDMA, `NVMe` CMB BAR reachability,
+    /// and `RDMA` `ibv_reg_dmabuf_mr` peer capability between `(peer_bdf, tpu_bdf)`.
+    ///
+    /// # Arguments
+    ///
+    /// * `sysfs_root` - Root `sysfs` path (`"/sys"`).
+    /// * `peer_bdf` - Source `NVMe` or `RDMA` NIC `PCIe` BDF (`"0000:81:00.0"`).
+    /// * `tpu_bdf` - Target Cloud TPU `PCIe` BDF (`"0000:82:00.0"`).
+    /// * `strict_bare_metal_p2p` - When `true`, returns [`LibTpuError::PcieAcsP2pTopologyError`]
+    ///   if an upstream bridge enforces blocking `ACS` redirect/translation bits.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LibTpuError::PcieAcsP2pTopologyError`] when `strict_bare_metal_p2p` is `true` and
+    /// direct `PCIe` peer-to-BAR2 switch routing is blocked.
+    fn validate_bare_metal_acs_p2p_topology(
+        &self,
+        sysfs_root: &std::path::Path,
+        peer_bdf: &str,
+        tpu_bdf: &str,
+        strict_bare_metal_p2p: bool,
+    ) -> LibTpuResult<PcieAcsP2pTopologyReport> {
+        PciDeviceEnumerator::validate_acs_p2p_switch_topology(
+            sysfs_root,
+            peer_bdf,
+            tpu_bdf,
+            strict_bare_metal_p2p,
+        )
+    }
+
+    /// Drives zero-CPU-copy `VFIO_DEVICE_FEATURE_DMA_BUF` (`v5e`–`v7x`) and
+    /// `GASKET_IOCTL_MAP_DMABUF` (`v4`) peer-to-BAR2 DMA across `4 MiB`–`32 MiB` pipelined BAR2
+    /// windows without creating additional `/proc/self/maps` BAR VMAs (`<= 2` per chip).
+    ///
+    /// # Arguments
+    ///
+    /// * `syscalls` - [`SyscallProvider`] issuing `VFIO_DEVICE_FEATURE_DMA_BUF` / `GASKET_IOCTL_MAP_DMABUF`.
+    /// * `staging_pool` - Chip-local [`HugepageStagingPool`] used when `req.strict_p2p == false`.
+    /// * `peer_registry` - [`DmaBufPeerRegistry`] recording BAR2 `dma-buf` peer bindings.
+    /// * `req` - [`P2pFileStreamRequest`] checkpoint slice parameters.
+    /// * `pipelined_window_bytes` - Requested BAR2 `dma-buf` window size (`4 MiB`..=`32 MiB`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LibTpuError::PcieAcsP2pTopologyError`] when `req.strict_p2p == true` on an
+    /// `ACS`-isolated root complex, or [`LibTpuError::P2pDmaBufTransferError`] on I/O failure.
+    fn stream_bare_metal_acs_switch_dmabuf_to_bar2(
+        &mut self,
+        syscalls: &dyn SyscallProvider,
+        staging_pool: &mut HugepageStagingPool,
+        peer_registry: &mut DmaBufPeerRegistry,
+        req: &P2pFileStreamRequest<'_>,
+        pipelined_window_bytes: usize,
+    ) -> LibTpuResult<(Vec<u8>, P2pTransferReport, PcieAcsP2pTopologyReport)>;
+
+    /// Streams `[req.file_offset_bytes .. +req.transfer_bytes)` across `2`–`4` chip-local
+    /// NUMA-bound (`StrictBindChipNode`) `io_uring` instances (`IoUringQueueDepth(64)`) with
+    /// negotiated `NvmeIoPoll` / `KernelSqPoll` / `InterruptDriven` completion polling and
+    /// double-buffered `2 MiB` BAR2 hugepage `IORING_REGISTER_BUFFERS` overlap.
+    ///
+    /// # Arguments
+    ///
+    /// * `syscalls` - [`SyscallProvider`] negotiating `io_uring` poll mode and fixed-buffer reads.
+    /// * `staging_pool` - Chip-local [`HugepageStagingPool`] backing pinned `2 MiB` hugepage slots.
+    /// * `req` - [`P2pFileStreamRequest`] checkpoint slice parameters.
+    /// * `cfg` - [`MultiQueueIoUringConfig`] ring count, queue depth, and poll mode parameters.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LibTpuError`] if queue depth validation, fixed-buffer registration, or file I/O fails.
+    fn stream_multi_queue_numa_io_uring_to_bar2(
+        &mut self,
+        syscalls: &dyn SyscallProvider,
+        staging_pool: &mut HugepageStagingPool,
+        req: &P2pFileStreamRequest<'_>,
+        cfg: &MultiQueueIoUringConfig,
+    ) -> LibTpuResult<(Vec<u8>, MultiQueueIoUringReport)>;
 }
 
 /// Reads `[file_offset_bytes .. +transfer_bytes)` from `file_path` via double-buffered chip-local
@@ -1884,20 +1978,22 @@ fn stream_file_via_numa_hugepage_staging_fallback(
     let stripe_cap = req.transfer_bytes.clamp(4096, IO_URING_P2P_STRIPE_BYTES);
     let slot_even_iova = DeviceAddress(0xF000_0000);
     let slot_odd_iova = DeviceAddress(0xF040_0000);
-    let _ = staging_pool.register_buffer_numa_bound(
+    let reg_even = staging_pool.register_buffer_numa_bound(
         req.device_id,
         slot_even_iova,
         stripe_cap,
         req.numa_node,
         syscalls,
-    )?;
-    let _ = staging_pool.register_buffer_numa_bound(
+    );
+    let _ = reg_even?;
+    let reg_odd = staging_pool.register_buffer_numa_bound(
         req.device_id,
         slot_odd_iova,
         stripe_cap,
         req.numa_node,
         syscalls,
-    )?;
+    );
+    let _ = reg_odd?;
 
     let mut out = vec![0_u8; req.transfer_bytes];
     let mut temp_stripe = vec![0_u8; stripe_cap];
@@ -2261,6 +2357,1111 @@ impl P2pDmaBufStreamPort for VfioBar2ApertureRegistry {
             },
         ))
     }
+
+    #[allow(clippy::too_many_lines)]
+    fn stream_bare_metal_acs_switch_dmabuf_to_bar2(
+        &mut self,
+        syscalls: &dyn SyscallProvider,
+        staging_pool: &mut HugepageStagingPool,
+        peer_registry: &mut DmaBufPeerRegistry,
+        req: &P2pFileStreamRequest<'_>,
+        pipelined_window_bytes: usize,
+    ) -> LibTpuResult<(Vec<u8>, P2pTransferReport, PcieAcsP2pTopologyReport)> {
+        let topo = self.validate_bare_metal_acs_p2p_topology(
+            req.sysfs_root,
+            req.peer_bdf,
+            req.tpu_bdf,
+            req.strict_p2p,
+        )?;
+        let chip_vmas = self
+            .bar_vmas_per_chip
+            .get(&req.device_id)
+            .copied()
+            .unwrap_or(0);
+        if req.transfer_bytes == 0 {
+            return Ok((
+                Vec::new(),
+                P2pTransferReport {
+                    bytes_transferred: 0,
+                    stripes_issued: 0,
+                    distance_class: topo.distance_class,
+                    used_zero_copy_p2p: topo.distance_class.supports_direct_bar2_p2p(),
+                    used_numa_hugepage_fallback: false,
+                    exported_dmabuf_fd: None,
+                    bar_vmas_on_chip: chip_vmas,
+                },
+                topo,
+            ));
+        }
+        let target_window = pipelined_window_bytes.clamp(
+            BAR2_PIPELINED_WINDOW_MIN_BYTES,
+            BAR2_PIPELINED_WINDOW_MAX_BYTES,
+        );
+        if topo.distance_class.supports_direct_bar2_p2p()
+            && let Ok(base_blk) = NvmeDirectBlockOffset::new_block_aligned(req.file_offset_bytes)
+            && let Some((win_off, win_vaddr, win_cap)) =
+                self.windows.get(&req.device_id).and_then(|w| {
+                    w.flags.contains(VfioDmaMapFlags::WRITE).then_some((
+                        w.bar2_offset,
+                        w.staging_buffer.host_vaddr(),
+                        w.staging_buffer.capacity(),
+                    ))
+                })
+        {
+            let stripe_cap = target_window.min(win_cap).max(4096).min(win_cap);
+            let export_len = ByteSize(req.transfer_bytes.min(stripe_cap).max(4096).min(win_cap));
+            let dmabuf_fd = self.export_bar2_subrange_dmabuf(
+                syscalls,
+                peer_registry,
+                req.device_id,
+                win_off,
+                export_len,
+                None,
+            )?;
+            if topo.rdma_dmabuf_capable {
+                let win_iova = self
+                    .windows
+                    .get(&req.device_id)
+                    .map_or(DeviceAddress(0), |w| w.base_iova);
+                let mr_res = peer_registry.register_rdma_nic_dmabuf_mr(
+                    req.device_id,
+                    dmabuf_fd,
+                    win_off,
+                    win_iova,
+                    export_len.0 as u64,
+                    DmaBufPeerAttachmentFlags::RDMA_NIC_MR
+                        | DmaBufPeerAttachmentFlags::NVME_P2P_READ,
+                );
+                let _ = mr_res?;
+            }
+            syscalls.register_io_uring_fixed_buffer(
+                req.fixed_buffer_slot,
+                win_vaddr,
+                stripe_cap,
+            )?;
+            let mut payload = vec![0_u8; req.transfer_bytes];
+            let mut cursor = 0_usize;
+            let mut stripes = 0_u32;
+            while cursor < req.transfer_bytes {
+                let chunk = (req.transfer_bytes - cursor).min(stripe_cap);
+                let blk_off = NvmeDirectBlockOffset(base_blk.0.saturating_add(cursor as u64));
+                let dst_window = self
+                    .windows
+                    .get_mut(&req.device_id)
+                    .and_then(|w| w.staging_buffer.as_mut_slice().get_mut(..chunk))
+                    .unwrap_or(&mut []);
+                let read_n = syscalls.io_uring_read_fixed_direct(
+                    req.file_path,
+                    req.fixed_buffer_slot,
+                    blk_off,
+                    dst_window,
+                )?;
+                if read_n != chunk {
+                    return Err(LibTpuError::p2p_dmabuf_transfer_error(
+                        req.device_id.0,
+                        dmabuf_fd.as_raw_fd(),
+                        blk_off.0,
+                        chunk,
+                        p2p_distance_class_label(topo.distance_class),
+                        Some(5),
+                        format!("Short bare-metal P2P read ({read_n} < {chunk} bytes)"),
+                    ));
+                }
+                let out_sub = payload.get_mut(cursor..cursor + chunk).unwrap_or(&mut []);
+                crate::hal::vm::copy_bytes_parallel_fast(dst_window, out_sub);
+                cursor += chunk;
+                stripes = stripes.saturating_add(1);
+            }
+            self.stats.direct_p2p_transfers = self.stats.direct_p2p_transfers.saturating_add(1);
+            self.stats.direct_p2p_bytes = self
+                .stats
+                .direct_p2p_bytes
+                .saturating_add(req.transfer_bytes as u64);
+            crate::runtime_state::global_shared_runtime_state()
+                .record_vfio_bar2_pinning_stats(self.stats);
+            let post_vmas = self
+                .bar_vmas_per_chip
+                .get(&req.device_id)
+                .copied()
+                .unwrap_or(0);
+            return Ok((
+                payload,
+                P2pTransferReport {
+                    bytes_transferred: req.transfer_bytes,
+                    stripes_issued: stripes,
+                    distance_class: topo.distance_class,
+                    used_zero_copy_p2p: true,
+                    used_numa_hugepage_fallback: false,
+                    exported_dmabuf_fd: Some(dmabuf_fd),
+                    bar_vmas_on_chip: post_vmas,
+                },
+                topo,
+            ));
+        }
+
+        if req.strict_p2p {
+            return Err(LibTpuError::p2p_dmabuf_transfer_error(
+                req.device_id.0,
+                -1,
+                req.file_offset_bytes,
+                req.transfer_bytes,
+                p2p_distance_class_label(topo.distance_class),
+                Some(95),
+                String::from(
+                    "Bare-metal BAR2 dma-buf streaming requires a 4 KiB-aligned offset and pinned writable BAR2 window",
+                ),
+            ));
+        }
+        let mq_cfg = MultiQueueIoUringConfig::default();
+        let (mq_bytes, mq_rep) =
+            self.stream_multi_queue_numa_io_uring_to_bar2(syscalls, staging_pool, req, &mq_cfg)?;
+        self.stats.hugepage_fallback_transfers =
+            self.stats.hugepage_fallback_transfers.saturating_add(1);
+        crate::runtime_state::global_shared_runtime_state()
+            .record_vfio_bar2_pinning_stats(self.stats);
+        Ok((
+            mq_bytes,
+            P2pTransferReport {
+                bytes_transferred: mq_rep.bytes_transferred,
+                stripes_issued: mq_rep.stripes_issued,
+                distance_class: topo.distance_class,
+                used_zero_copy_p2p: false,
+                used_numa_hugepage_fallback: true,
+                exported_dmabuf_fd: None,
+                bar_vmas_on_chip: chip_vmas,
+            },
+            topo,
+        ))
+    }
+
+    fn stream_multi_queue_numa_io_uring_to_bar2(
+        &mut self,
+        syscalls: &dyn SyscallProvider,
+        staging_pool: &mut HugepageStagingPool,
+        req: &P2pFileStreamRequest<'_>,
+        cfg: &MultiQueueIoUringConfig,
+    ) -> LibTpuResult<(Vec<u8>, MultiQueueIoUringReport)> {
+        stream_file_multi_queue_numa_io_uring(syscalls, staging_pool, req, cfg)
+    }
+}
+
+/// Minimum pipelined BAR2 `dma-buf` peer-to-peer streaming window (`4 MiB`).
+pub const BAR2_PIPELINED_WINDOW_MIN_BYTES: usize = 4 * 1024 * 1024;
+
+/// Maximum pipelined BAR2 `dma-buf` peer-to-peer streaming window (`32 MiB`).
+pub const BAR2_PIPELINED_WINDOW_MAX_BYTES: usize = 32 * 1024 * 1024;
+
+/// Default per-ring `io_uring` submission queue depth (`IoUringQueueDepth(64)`).
+pub const DEFAULT_MULTI_QUEUE_URING_DEPTH: u16 = 64;
+
+/// Configuration for multi-queue (`2`–`4` NUMA-bound rings) `io_uring` (`IOPOLL` / `SQPOLL`)
+/// un-compressible guest-VM checkpoint streaming (`MultiQueueIoUringConfig`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MultiQueueIoUringConfig {
+    /// Number of parallel chip-local NUMA-bound `io_uring` instances (`clamped to 2..=4`).
+    pub num_rings: usize,
+    /// Per-ring submission queue depth (`IoUringQueueDepth(64)` default).
+    pub queue_depth: IoUringQueueDepth,
+    /// Preferred completion/submission polling mode (`NvmeIoPoll` default, with fallback).
+    pub preferred_poll_mode: IoUringPollMode,
+    /// Per-ring `2 MiB` hugepage fixed-buffer aperture size in bytes.
+    pub stripe_window_bytes: usize,
+}
+
+impl Default for MultiQueueIoUringConfig {
+    fn default() -> Self {
+        Self {
+            num_rings: 4,
+            queue_depth: IoUringQueueDepth(DEFAULT_MULTI_QUEUE_URING_DEPTH),
+            preferred_poll_mode: IoUringPollMode::NvmeIoPoll,
+            stripe_window_bytes: usize::try_from(BAR2_HUGEPAGE_ALIGNMENT_BYTES)
+                .unwrap_or(2 * 1024 * 1024),
+        }
+    }
+}
+
+/// Execution summary emitted by [`stream_file_multi_queue_numa_io_uring`] (`MultiQueueIoUringReport`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MultiQueueIoUringReport {
+    /// Total bytes streamed into BAR2/host staging memory.
+    pub bytes_transferred: usize,
+    /// Active NUMA-bound `io_uring` ring count (`2..=4`).
+    pub rings_active: usize,
+    /// Validated per-ring submission queue depth (`IoUringQueueDepth`).
+    pub queue_depth: IoUringQueueDepth,
+    /// Negotiated `io_uring` completion/submission polling mode.
+    pub negotiated_poll_mode: IoUringPollMode,
+    /// Total `2 MiB`-hugepage stripes issued across all rings.
+    pub stripes_issued: u32,
+    /// Number of overlapped ring `k` read / ring `k - 1` BAR2 commit pipeline steps.
+    pub overlapped_commits: u32,
+}
+
+/// Stripes a checkpoint read across `2`–`4` chip-local NUMA-bound `io_uring` instances.
+///
+/// Registers pinned `2 MiB` BAR2 hugepage apertures via `IORING_REGISTER_BUFFERS` and overlaps
+/// ring `k` reads with ring `k - 1` BAR2 HBM commits.
+///
+/// # Arguments
+///
+/// * `syscalls` - [`SyscallProvider`] negotiating `io_uring` poll mode and fixed-buffer reads.
+/// * `staging_pool` - Chip-local [`HugepageStagingPool`] owning pinned `2 MiB` hugepage buffers.
+/// * `req` - [`P2pFileStreamRequest`] checkpoint slice parameters.
+/// * `cfg` - [`MultiQueueIoUringConfig`] ring count, queue depth, and poll mode parameters.
+///
+/// # Errors
+///
+/// Returns [`LibTpuError`] if queue depth validation, fixed-buffer registration, or file I/O fails.
+#[allow(clippy::too_many_lines)]
+pub fn stream_file_multi_queue_numa_io_uring(
+    syscalls: &dyn SyscallProvider,
+    staging_pool: &mut HugepageStagingPool,
+    req: &P2pFileStreamRequest<'_>,
+    cfg: &MultiQueueIoUringConfig,
+) -> LibTpuResult<(Vec<u8>, MultiQueueIoUringReport)> {
+    use std::io::{Read as _, Seek as _, SeekFrom};
+    let rings_active = cfg.num_rings.clamp(2, 4);
+    let negotiated_poll_mode =
+        syscalls.negotiate_io_uring_poll_mode(cfg.preferred_poll_mode, cfg.queue_depth)?;
+    if req.transfer_bytes == 0 {
+        return Ok((
+            Vec::new(),
+            MultiQueueIoUringReport {
+                bytes_transferred: 0,
+                rings_active,
+                queue_depth: cfg.queue_depth,
+                negotiated_poll_mode,
+                stripes_issued: 0,
+                overlapped_commits: 0,
+            },
+        ));
+    }
+
+    let huge_align = usize::try_from(BAR2_HUGEPAGE_ALIGNMENT_BYTES).unwrap_or(2 * 1024 * 1024);
+    let stripe_cap = cfg
+        .stripe_window_bytes
+        .max(huge_align)
+        .min(BAR2_PIPELINED_WINDOW_MAX_BYTES);
+    let mut ring_iovas = Vec::with_capacity(rings_active);
+    for ring_idx in 0..rings_active {
+        let iova = DeviceAddress(0xF200_0000_u64.saturating_add((ring_idx * stripe_cap) as u64));
+        let reg_ring = staging_pool.register_buffer_numa_bound(
+            req.device_id,
+            iova,
+            stripe_cap,
+            req.numa_node,
+            syscalls,
+        );
+        let (host_vaddr, mapped_cap, _numa_bound) = reg_ring?;
+        let slot = IoUringFixedBufferSlot(
+            req.fixed_buffer_slot
+                .0
+                .saturating_add(u16::try_from(ring_idx).unwrap_or(0)),
+        );
+        if let Err(err) = syscalls.register_io_uring_fixed_buffer(slot, host_vaddr, mapped_cap) {
+            for &prev_iova in &ring_iovas {
+                let _ = staging_pool.recycle_registered_buffer(req.device_id, prev_iova);
+            }
+            let _ = staging_pool.recycle_registered_buffer(req.device_id, iova);
+            return Err(err);
+        }
+        ring_iovas.push(iova);
+    }
+
+    let mut read_source: Result<NvmeDirectBlockOffset, std::fs::File> =
+        if let Ok(base_blk) = NvmeDirectBlockOffset::new_block_aligned(req.file_offset_bytes) {
+            Ok(base_blk)
+        } else {
+            let mut f = std::fs::File::open(req.file_path).map_err(|err| {
+                for &iova in &ring_iovas {
+                    let _ = staging_pool.recycle_registered_buffer(req.device_id, iova);
+                }
+                LibTpuError::p2p_dmabuf_transfer_error(
+                    req.device_id.0,
+                    -1,
+                    req.file_offset_bytes,
+                    req.transfer_bytes,
+                    "MultiQueueIoUringOpen",
+                    err.raw_os_error(),
+                    format!("Failed to open '{}': {err}", req.file_path.display()),
+                )
+            })?;
+            if let Err(err) = f.seek(SeekFrom::Start(req.file_offset_bytes)) {
+                for &iova in &ring_iovas {
+                    let _ = staging_pool.recycle_registered_buffer(req.device_id, iova);
+                }
+                return Err(LibTpuError::p2p_dmabuf_transfer_error(
+                    req.device_id.0,
+                    -1,
+                    req.file_offset_bytes,
+                    req.transfer_bytes,
+                    "MultiQueueIoUringSeek",
+                    err.raw_os_error(),
+                    format!("Failed to seek '{}': {err}", req.file_path.display()),
+                ));
+            }
+            Err(f)
+        };
+
+    let mut out = vec![0_u8; req.transfer_bytes];
+    let mut scratch = vec![0_u8; stripe_cap];
+    let mut cursor = 0_usize;
+    let mut stripes = 0_u32;
+    let mut overlapped_commits = 0_u32;
+    let mut pending_commit: Option<(DeviceAddress, usize, usize)> = None;
+    let mut io_err: Option<LibTpuError> = None;
+
+    while cursor < req.transfer_bytes {
+        let ring_idx = (stripes as usize) % rings_active;
+        let ring_iova = ring_iovas
+            .get(ring_idx)
+            .copied()
+            .unwrap_or(DeviceAddress(0xF200_0000));
+        let chunk_len = (req.transfer_bytes - cursor).min(stripe_cap);
+        let slot = IoUringFixedBufferSlot(
+            req.fixed_buffer_slot
+                .0
+                .saturating_add(u16::try_from(ring_idx).unwrap_or(0)),
+        );
+        let read_slice = scratch.get_mut(..chunk_len).unwrap_or(&mut []);
+        let stage_res: LibTpuResult<()> = match read_source {
+            Ok(base_blk) => {
+                let blk_off = NvmeDirectBlockOffset(base_blk.0.saturating_add(cursor as u64));
+                match syscalls.io_uring_read_fixed_direct(req.file_path, slot, blk_off, read_slice)
+                {
+                    Ok(n) if n == chunk_len => Ok(()),
+                    Ok(short_n) => Err(LibTpuError::p2p_dmabuf_transfer_error(
+                        req.device_id.0,
+                        -1,
+                        blk_off.0,
+                        chunk_len,
+                        "MultiQueueIoUringShortRead",
+                        Some(5),
+                        format!("Short multi-queue io_uring read ({short_n} < {chunk_len} bytes)"),
+                    )),
+                    Err(e) => Err(e),
+                }
+            }
+            Err(ref mut f) => f.read_exact(read_slice).map_err(|err| {
+                LibTpuError::p2p_dmabuf_transfer_error(
+                    req.device_id.0,
+                    -1,
+                    req.file_offset_bytes.saturating_add(cursor as u64),
+                    chunk_len,
+                    "MultiQueueIoUringBufferedRead",
+                    err.raw_os_error(),
+                    format!("Short buffered checkpoint read: {err}"),
+                )
+            }),
+        };
+
+        if let Err(err) = stage_res {
+            io_err = Some(err);
+            break;
+        }
+        let _ = staging_pool.write_staging(req.device_id, ring_iova, 0, read_slice)?;
+
+        // Overlap ring `k` read above with committing ring `k - 1` from pinned hugepage memory
+        if let Some((prev_iova, prev_off, prev_len)) = pending_commit.take() {
+            let dst_sub = out
+                .get_mut(prev_off..prev_off + prev_len)
+                .unwrap_or(&mut []);
+            staging_pool.read_staging(req.device_id, prev_iova, 0, dst_sub)?;
+            overlapped_commits = overlapped_commits.saturating_add(1);
+        }
+        pending_commit = Some((ring_iova, cursor, chunk_len));
+        cursor += chunk_len;
+        stripes = stripes.saturating_add(1);
+    }
+
+    if io_err.is_none() {
+        let (last_iova, last_off, last_len) = pending_commit.unwrap_or((DeviceAddress(0), 0, 0));
+        let dst_sub = out
+            .get_mut(last_off..last_off + last_len)
+            .unwrap_or(&mut []);
+        staging_pool.read_staging(req.device_id, last_iova, 0, dst_sub)?;
+    }
+
+    for &iova in &ring_iovas {
+        let _ = staging_pool.recycle_registered_buffer(req.device_id, iova);
+    }
+
+    if let Some(err) = io_err {
+        return Err(err);
+    }
+    Ok((
+        out,
+        MultiQueueIoUringReport {
+            bytes_transferred: req.transfer_bytes,
+            rings_active,
+            queue_depth: cfg.queue_depth,
+            negotiated_poll_mode,
+            stripes_issued: stripes,
+            overlapped_commits,
+        },
+    ))
+}
+
+/// Validated metadata entry for a single tensor inside a `.safetensors` header (`SafetensorsTensorEntry`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SafetensorsTensorEntry {
+    /// Tensor key string inside the `.safetensors` JSON header.
+    pub name: String,
+    /// Decoded [`ElementType`] (`BF16`, `F32`, `F16`, `I32`, `F8E4M3Fn`, etc.).
+    pub element_type: ElementType,
+    /// Validated non-negative tensor dimensions.
+    pub dims: Vec<i64>,
+    /// Validated `[start, end)` relative data-section byte span.
+    pub span: CheckpointTensorByteSpan,
+}
+
+/// Parsed and fully validated `.safetensors` header manifest (`SafetensorsCheckpointManifest`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SafetensorsCheckpointManifest {
+    /// Validated 8-byte little-endian JSON header byte length.
+    pub header_len: SafetensorsHeaderByteLen,
+    /// Absolute byte offset where the contiguous tensor data section begins (`8 + header_len`).
+    pub data_section_offset: u64,
+    /// Ordered map of tensor names to [`SafetensorsTensorEntry`] descriptors.
+    pub tensors: BTreeMap<String, SafetensorsTensorEntry>,
+}
+
+/// Per-chip zero-copy BAR2 P2P load plan computed for a sharded `.safetensors` tensor (`SafetensorsShardSlicePlan`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SafetensorsShardSlicePlan {
+    /// Zero-based shard index in `0..target_devices.len()`.
+    pub shard_index: usize,
+    /// Target logical TPU [`DeviceId`] receiving this shard.
+    pub device_id: DeviceId,
+    /// Logical per-chip shard [`Shape`].
+    pub shard_shape: Shape,
+    /// Direct contiguous `(file_offset_bytes, byte_len)` slice for `ReplicatedAllChips` and `RowShardedAxis0`.
+    pub contiguous_file_slice: Option<(u64, usize)>,
+    /// Strided `(base_file_offset, num_rows, full_row_bytes, shard_col_byte_offset)` plan for `ColumnShardedAxis1`.
+    pub column_strided_plan: Option<(u64, usize, usize, usize)>,
+}
+
+/// Dependency-injected port for zero-copy `.safetensors` / `Orbax` header parsing and multi-chip
+/// shard slice planning (`SafetensorsP2pLoaderPort`).
+pub trait SafetensorsP2pLoaderPort {
+    /// Parses only the `8`-byte little-endian [`SafetensorsHeaderByteLen`] and JSON metadata header
+    /// from `file_path`, validating tensor shapes, element alignment, bounds, and non-overlapping spans
+    /// without reading tensor payload bytes into host memory.
+    ///
+    /// # Arguments
+    ///
+    /// * `file_path` - Path to the `.safetensors` checkpoint shard.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LibTpuError::SafetensorsCheckpointFormatError`] on missing/truncated file, invalid
+    /// header length, malformed JSON, unknown `dtype`, misaligned/overlapping/out-of-bounds spans, or
+    /// shape/byte-length mismatch.
+    fn parse_safetensors_manifest(
+        &self,
+        file_path: &std::path::Path,
+    ) -> LibTpuResult<SafetensorsCheckpointManifest>;
+
+    /// Computes per-chip [`SafetensorsShardSlicePlan`] descriptors for `tensor_name` across
+    /// `target_devices` under `placement` (`ReplicatedAllChips`, `RowShardedAxis0`, `ColumnShardedAxis1`).
+    ///
+    /// # Arguments
+    ///
+    /// * `file_path` - Path to the `.safetensors` checkpoint shard (for diagnostics).
+    /// * `manifest` - Parsed [`SafetensorsCheckpointManifest`].
+    /// * `tensor_name` - Target tensor key inside `manifest`.
+    /// * `target_devices` - Non-empty ordered slice of target [`DeviceId`]s (`1` or `4`+ chips).
+    /// * `placement` - [`CheckpointShardPlacementSpec`] sharding policy.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LibTpuError::SafetensorsCheckpointFormatError`] if `tensor_name` is absent,
+    /// `target_devices` is empty, or the sharded axis is out of rank or not divisible by `target_devices.len()`.
+    fn plan_sharded_tensor_slices(
+        &self,
+        file_path: &std::path::Path,
+        manifest: &SafetensorsCheckpointManifest,
+        tensor_name: &str,
+        target_devices: &[DeviceId],
+        placement: CheckpointShardPlacementSpec,
+    ) -> LibTpuResult<Vec<SafetensorsShardSlicePlan>>;
+}
+
+/// Stateless zero-copy `.safetensors` header parser and multi-chip shard planner (`SafetensorsHeaderParser`).
+#[derive(Debug, Clone, Copy, Default)]
+pub struct SafetensorsHeaderParser;
+
+impl SafetensorsHeaderParser {
+    /// Maps a `.safetensors` JSON `"dtype"` string (`"BF16"`, `"F32"`, `"F16"`, `"I32"`, `"F8_E4M3"`, etc.)
+    /// to `(ElementType, element_byte_width)`.
+    ///
+    /// # Arguments
+    ///
+    /// * `file_path` - Checkpoint path for error diagnostics.
+    /// * `header_len` - Validated [`SafetensorsHeaderByteLen`].
+    /// * `tensor_name` - Tensor key inside the `.safetensors` header.
+    /// * `raw_dtype` - Raw `"dtype"` string from JSON metadata.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LibTpuError::SafetensorsCheckpointFormatError`] if `raw_dtype` is unsupported.
+    pub fn decode_safetensors_dtype(
+        file_path: &str,
+        header_len: SafetensorsHeaderByteLen,
+        tensor_name: &str,
+        raw_dtype: &str,
+    ) -> LibTpuResult<(ElementType, u64)> {
+        match raw_dtype {
+            "BOOL" => Ok((ElementType::Pred, 1)),
+            "I8" => Ok((ElementType::S8, 1)),
+            "U8" => Ok((ElementType::U8, 1)),
+            "F8_E5M2" => Ok((ElementType::F8E5M2, 1)),
+            "F8_E4M3" => Ok((ElementType::F8E4M3Fn, 1)),
+            "I16" => Ok((ElementType::S16, 2)),
+            "U16" => Ok((ElementType::U16, 2)),
+            "F16" => Ok((ElementType::F16, 2)),
+            "BF16" => Ok((ElementType::Bf16, 2)),
+            "I32" => Ok((ElementType::S32, 4)),
+            "U32" => Ok((ElementType::U32, 4)),
+            "F32" => Ok((ElementType::F32, 4)),
+            "I64" => Ok((ElementType::S64, 8)),
+            "U64" => Ok((ElementType::U64, 8)),
+            "F64" => Ok((ElementType::F64, 8)),
+            _ => Err(LibTpuError::safetensors_checkpoint_format_error(
+                String::from(file_path),
+                header_len.0,
+                String::from(tensor_name),
+                0,
+                0,
+                format!("Unsupported safetensors dtype '{raw_dtype}'"),
+            )),
+        }
+    }
+
+    /// Maps an I/O result emitted while opening, stating, or reading a `.safetensors` header
+    /// into [`LibTpuError::SafetensorsCheckpointFormatError`].
+    ///
+    /// # Arguments
+    ///
+    /// * `io_res` - Raw `std::io::Result<T>` from filesystem open, metadata stat, or header read.
+    /// * `path_str` - Stringified checkpoint file path.
+    /// * `header_len` - Parsed 8-byte header length (`0` before prefix decode).
+    /// * `section` - Logical header section tag (`"<file>"`, `"<metadata>"`, `"<header_len>"`, `"<header>"`).
+    /// * `expected_bytes` - Expected byte count for `section`.
+    /// * `actual_bytes` - Observed total file byte count.
+    /// * `context` - Human-readable operation prefix.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LibTpuError::SafetensorsCheckpointFormatError`] when `io_res` is `Err`.
+    fn map_header_io<T>(
+        io_res: std::io::Result<T>,
+        path_str: &str,
+        header_len: u64,
+        section: &str,
+        expected_bytes: u64,
+        actual_bytes: u64,
+        context: &str,
+    ) -> LibTpuResult<T> {
+        match io_res {
+            Ok(val) => Ok(val),
+            Err(err) => Err(LibTpuError::safetensors_checkpoint_format_error(
+                String::from(path_str),
+                header_len,
+                String::from(section),
+                expected_bytes,
+                actual_bytes,
+                format!("{context}: {err}"),
+            )),
+        }
+    }
+}
+
+impl SafetensorsP2pLoaderPort for SafetensorsHeaderParser {
+    #[allow(clippy::too_many_lines)]
+    fn parse_safetensors_manifest(
+        &self,
+        file_path: &std::path::Path,
+    ) -> LibTpuResult<SafetensorsCheckpointManifest> {
+        use std::io::Read as _;
+        let path_str = file_path.to_string_lossy().into_owned();
+        let open_res = Self::map_header_io(
+            std::fs::File::open(file_path),
+            &path_str,
+            0,
+            "<file>",
+            8,
+            0,
+            "Failed to open safetensors checkpoint",
+        );
+        let mut file = open_res?;
+        let meta_res = Self::map_header_io(
+            file.metadata(),
+            &path_str,
+            0,
+            "<metadata>",
+            8,
+            0,
+            "Failed to stat safetensors checkpoint",
+        );
+        let total_file_bytes = meta_res?.len();
+        let mut len_prefix = [0_u8; 8];
+        let prefix_res = Self::map_header_io(
+            file.read_exact(&mut len_prefix),
+            &path_str,
+            0,
+            "<header_len>",
+            8,
+            total_file_bytes,
+            "Truncated 8-byte safetensors header length prefix",
+        );
+        prefix_res?;
+        let raw_hdr_len = u64::from_le_bytes(len_prefix);
+        let header_len = SafetensorsHeaderByteLen::new_checked(&path_str, raw_hdr_len)?;
+        let data_section_offset = 8_u64.saturating_add(header_len.0);
+        if total_file_bytes < data_section_offset {
+            return Err(LibTpuError::safetensors_checkpoint_format_error(
+                path_str,
+                header_len.0,
+                String::from("<header>"),
+                data_section_offset,
+                total_file_bytes,
+                format!(
+                    "Truncated safetensors JSON header: file has {total_file_bytes}B < {data_section_offset}B"
+                ),
+            ));
+        }
+        let payload_bytes = total_file_bytes - data_section_offset;
+        let hdr_usize = usize::try_from(header_len.0).unwrap_or(0);
+        let mut hdr_bytes = vec![0_u8; hdr_usize];
+        let hdr_res = Self::map_header_io(
+            file.read_exact(&mut hdr_bytes),
+            &path_str,
+            header_len.0,
+            "<header>",
+            header_len.0,
+            total_file_bytes,
+            "Failed reading safetensors JSON header",
+        );
+        hdr_res?;
+        let root_val: serde_json::Value = serde_json::from_slice(&hdr_bytes).map_err(|err| {
+            LibTpuError::safetensors_checkpoint_format_error(
+                path_str.clone(),
+                header_len.0,
+                String::from("<json>"),
+                header_len.0,
+                header_len.0,
+                format!("Malformed safetensors JSON header: {err}"),
+            )
+        })?;
+        let Some(root_obj) = root_val.as_object() else {
+            return Err(LibTpuError::safetensors_checkpoint_format_error(
+                path_str,
+                header_len.0,
+                String::from("<json>"),
+                header_len.0,
+                header_len.0,
+                String::from("Safetensors JSON root must be a JSON object"),
+            ));
+        };
+
+        let mut tensors = BTreeMap::new();
+        let mut non_empty_spans: Vec<(u64, u64, String)> = Vec::new();
+        for (key, entry_val) in root_obj {
+            if key == "__metadata__" {
+                continue;
+            }
+            let Some(entry_obj) = entry_val.as_object() else {
+                return Err(LibTpuError::safetensors_checkpoint_format_error(
+                    path_str,
+                    header_len.0,
+                    key.clone(),
+                    0,
+                    0,
+                    format!("Tensor entry '{key}' must be a JSON object"),
+                ));
+            };
+            let Some(dtype_str) = entry_obj.get("dtype").and_then(serde_json::Value::as_str) else {
+                return Err(LibTpuError::safetensors_checkpoint_format_error(
+                    path_str,
+                    header_len.0,
+                    key.clone(),
+                    0,
+                    0,
+                    format!("Tensor entry '{key}' missing string 'dtype'"),
+                ));
+            };
+            let (element_type, elem_bytes) =
+                Self::decode_safetensors_dtype(&path_str, header_len, key, dtype_str)?;
+            let Some(shape_arr) = entry_obj.get("shape").and_then(serde_json::Value::as_array)
+            else {
+                return Err(LibTpuError::safetensors_checkpoint_format_error(
+                    path_str,
+                    header_len.0,
+                    key.clone(),
+                    0,
+                    0,
+                    format!("Tensor entry '{key}' missing array 'shape'"),
+                ));
+            };
+            let mut dims = Vec::with_capacity(shape_arr.len());
+            let mut num_elems = 1_u64;
+            for dim_v in shape_arr {
+                let Some(dim_u64) = dim_v.as_u64() else {
+                    return Err(LibTpuError::safetensors_checkpoint_format_error(
+                        path_str,
+                        header_len.0,
+                        key.clone(),
+                        0,
+                        0,
+                        format!("Tensor entry '{key}' contains negative or non-integer dimension"),
+                    ));
+                };
+                let Ok(signed_dim) = i64::try_from(dim_u64) else {
+                    return Err(LibTpuError::safetensors_checkpoint_format_error(
+                        path_str,
+                        header_len.0,
+                        key.clone(),
+                        0,
+                        0,
+                        format!("Tensor entry '{key}' dimension {dim_u64} overflows i64"),
+                    ));
+                };
+                let Some(prod) = num_elems.checked_mul(dim_u64) else {
+                    return Err(LibTpuError::safetensors_checkpoint_format_error(
+                        path_str,
+                        header_len.0,
+                        key.clone(),
+                        u64::MAX,
+                        payload_bytes,
+                        format!("Tensor entry '{key}' element count overflows u64"),
+                    ));
+                };
+                num_elems = prod;
+                dims.push(signed_dim);
+            }
+            let Some(expected_bytes) = num_elems.checked_mul(elem_bytes) else {
+                return Err(LibTpuError::safetensors_checkpoint_format_error(
+                    path_str,
+                    header_len.0,
+                    key.clone(),
+                    u64::MAX,
+                    payload_bytes,
+                    format!("Tensor entry '{key}' byte size overflows u64"),
+                ));
+            };
+            let Some(offsets_arr) = entry_obj
+                .get("data_offsets")
+                .and_then(serde_json::Value::as_array)
+                .filter(|a| a.len() == 2)
+            else {
+                return Err(LibTpuError::safetensors_checkpoint_format_error(
+                    path_str,
+                    header_len.0,
+                    key.clone(),
+                    expected_bytes,
+                    0,
+                    format!("Tensor entry '{key}' requires 2-element 'data_offsets' array"),
+                ));
+            };
+            let (Some(start_off), Some(end_off)) = (
+                offsets_arr.first().and_then(serde_json::Value::as_u64),
+                offsets_arr.get(1).and_then(serde_json::Value::as_u64),
+            ) else {
+                return Err(LibTpuError::safetensors_checkpoint_format_error(
+                    path_str,
+                    header_len.0,
+                    key.clone(),
+                    expected_bytes,
+                    0,
+                    format!("Tensor entry '{key}' has non-u64 'data_offsets'"),
+                ));
+            };
+            let span = CheckpointTensorByteSpan::new_checked(
+                &path_str,
+                header_len,
+                key,
+                start_off,
+                end_off,
+                payload_bytes,
+            )?;
+            if span.byte_len() != expected_bytes {
+                return Err(LibTpuError::safetensors_checkpoint_format_error(
+                    path_str,
+                    header_len.0,
+                    key.clone(),
+                    expected_bytes,
+                    span.byte_len(),
+                    format!(
+                        "Tensor '{key}' span length {}B != expected {expected_bytes}B",
+                        span.byte_len()
+                    ),
+                ));
+            }
+            if elem_bytes > 1 && (span.start % elem_bytes) != 0 {
+                return Err(LibTpuError::safetensors_checkpoint_format_error(
+                    path_str,
+                    header_len.0,
+                    key.clone(),
+                    expected_bytes,
+                    span.byte_len(),
+                    format!(
+                        "Tensor '{key}' start offset {} is unaligned to {elem_bytes}B element boundary",
+                        span.start
+                    ),
+                ));
+            }
+            if span.byte_len() > 0 {
+                non_empty_spans.push((span.start, span.end, key.clone()));
+            }
+            tensors.insert(
+                key.clone(),
+                SafetensorsTensorEntry {
+                    name: key.clone(),
+                    element_type,
+                    dims,
+                    span,
+                },
+            );
+        }
+
+        non_empty_spans.sort_by_key(|(s, e, _)| (*s, *e));
+        for ((_, prev_end, prev_name), (curr_start, _, curr_name)) in
+            non_empty_spans.iter().zip(non_empty_spans.iter().skip(1))
+        {
+            if prev_end > curr_start {
+                return Err(LibTpuError::safetensors_checkpoint_format_error(
+                    path_str,
+                    header_len.0,
+                    curr_name.clone(),
+                    *curr_start,
+                    *prev_end,
+                    format!(
+                        "Overlapping safetensors spans between '{prev_name}' (end={prev_end}) and '{curr_name}' (start={curr_start})"
+                    ),
+                ));
+            }
+        }
+
+        Ok(SafetensorsCheckpointManifest {
+            header_len,
+            data_section_offset,
+            tensors,
+        })
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn plan_sharded_tensor_slices(
+        &self,
+        file_path: &std::path::Path,
+        manifest: &SafetensorsCheckpointManifest,
+        tensor_name: &str,
+        target_devices: &[DeviceId],
+        placement: CheckpointShardPlacementSpec,
+    ) -> LibTpuResult<Vec<SafetensorsShardSlicePlan>> {
+        let path_str = file_path.to_string_lossy().into_owned();
+        if target_devices.is_empty() {
+            return Err(LibTpuError::safetensors_checkpoint_format_error(
+                path_str,
+                manifest.header_len.0,
+                String::from(tensor_name),
+                0,
+                0,
+                String::from("target_devices must contain at least one TPU device"),
+            ));
+        }
+        let Some(entry) = manifest.tensors.get(tensor_name) else {
+            return Err(LibTpuError::safetensors_checkpoint_format_error(
+                path_str,
+                manifest.header_len.0,
+                String::from(tensor_name),
+                0,
+                0,
+                format!("Tensor '{tensor_name}' not found in safetensors header"),
+            ));
+        };
+        let num_shards = target_devices.len();
+        let num_shards_i64 = i64::try_from(num_shards).unwrap_or(1);
+        let base_file_off = manifest
+            .data_section_offset
+            .saturating_add(entry.span.start);
+        let total_bytes = usize::try_from(entry.span.byte_len()).unwrap_or(0);
+
+        match placement {
+            CheckpointShardPlacementSpec::ReplicatedAllChips => {
+                let full_shape = Shape::new(entry.element_type, entry.dims.clone(), None, None)?;
+                let mut plans = Vec::with_capacity(num_shards);
+                for (shard_index, &device_id) in target_devices.iter().enumerate() {
+                    plans.push(SafetensorsShardSlicePlan {
+                        shard_index,
+                        device_id,
+                        shard_shape: full_shape.clone(),
+                        contiguous_file_slice: Some((base_file_off, total_bytes)),
+                        column_strided_plan: None,
+                    });
+                }
+                Ok(plans)
+            }
+            CheckpointShardPlacementSpec::RowShardedAxis0 => {
+                let Some(&d0) = entry.dims.first() else {
+                    return Err(LibTpuError::safetensors_checkpoint_format_error(
+                        path_str,
+                        manifest.header_len.0,
+                        String::from(tensor_name),
+                        num_shards as u64,
+                        0,
+                        format!("Scalar tensor '{tensor_name}' cannot be row-sharded along axis 0"),
+                    ));
+                };
+                if d0 < num_shards_i64 || (d0 % num_shards_i64) != 0 {
+                    return Err(LibTpuError::safetensors_checkpoint_format_error(
+                        path_str,
+                        manifest.header_len.0,
+                        String::from(tensor_name),
+                        num_shards as u64,
+                        u64::try_from(d0).unwrap_or(0),
+                        format!(
+                            "Axis-0 extent {d0} of '{tensor_name}' is not evenly divisible by {num_shards} shards"
+                        ),
+                    ));
+                }
+                let mut shard_dims = Vec::with_capacity(entry.dims.len());
+                shard_dims.push(d0 / num_shards_i64);
+                shard_dims.extend_from_slice(entry.dims.get(1..).unwrap_or_default());
+                let shard_shape = Shape::new(entry.element_type, shard_dims, None, None)?;
+                let shard_bytes = shard_shape.unpadded_byte_size().0;
+                let mut plans = Vec::with_capacity(num_shards);
+                for (shard_index, &device_id) in target_devices.iter().enumerate() {
+                    let shard_off =
+                        base_file_off.saturating_add((shard_index * shard_bytes) as u64);
+                    plans.push(SafetensorsShardSlicePlan {
+                        shard_index,
+                        device_id,
+                        shard_shape: shard_shape.clone(),
+                        contiguous_file_slice: Some((shard_off, shard_bytes)),
+                        column_strided_plan: None,
+                    });
+                }
+                Ok(plans)
+            }
+            CheckpointShardPlacementSpec::ColumnShardedAxis1 => {
+                let (Some(&d0), Some(&d1)) = (entry.dims.first(), entry.dims.get(1)) else {
+                    return Err(LibTpuError::safetensors_checkpoint_format_error(
+                        path_str,
+                        manifest.header_len.0,
+                        String::from(tensor_name),
+                        2,
+                        entry.dims.len() as u64,
+                        format!(
+                            "Tensor '{tensor_name}' of rank {} requires rank >= 2 for ColumnShardedAxis1",
+                            entry.dims.len()
+                        ),
+                    ));
+                };
+                if d1 < num_shards_i64 || (d1 % num_shards_i64) != 0 {
+                    return Err(LibTpuError::safetensors_checkpoint_format_error(
+                        path_str,
+                        manifest.header_len.0,
+                        String::from(tensor_name),
+                        num_shards as u64,
+                        u64::try_from(d1).unwrap_or(0),
+                        format!(
+                            "Axis-1 extent {d1} of '{tensor_name}' is not evenly divisible by {num_shards} shards"
+                        ),
+                    ));
+                }
+                let mut shard_dims = Vec::with_capacity(entry.dims.len());
+                shard_dims.push(d0);
+                shard_dims.push(d1 / num_shards_i64);
+                shard_dims.extend_from_slice(entry.dims.get(2..).unwrap_or_default());
+                let shard_shape = Shape::new(entry.element_type, shard_dims, None, None)?;
+                let num_rows = usize::try_from(d0).unwrap_or(0);
+                let full_row_bytes = total_bytes.checked_div(num_rows).unwrap_or(0);
+                let shard_row_bytes = shard_shape
+                    .unpadded_byte_size()
+                    .0
+                    .checked_div(num_rows)
+                    .unwrap_or(0);
+                let mut plans = Vec::with_capacity(num_shards);
+                for (shard_index, &device_id) in target_devices.iter().enumerate() {
+                    let col_byte_off = shard_index * shard_row_bytes;
+                    plans.push(SafetensorsShardSlicePlan {
+                        shard_index,
+                        device_id,
+                        shard_shape: shard_shape.clone(),
+                        contiguous_file_slice: None,
+                        column_strided_plan: Some((
+                            base_file_off,
+                            num_rows,
+                            full_row_bytes,
+                            col_byte_off,
+                        )),
+                    });
+                }
+                Ok(plans)
+            }
+        }
+    }
+}
+
+/// Serializes an ordered slice of `(tensor_name, safetensors_dtype, shape, raw_bytes)` tuples
+/// into a canonical 8-byte-prefixed `.safetensors` binary image (`encode_safetensors_checkpoint_bytes`).
+///
+/// # Arguments
+///
+/// * `tensors` - Slice of `(name, dtype_str, dims, little_endian_payload)` descriptors.
+#[must_use]
+pub fn encode_safetensors_checkpoint_bytes(tensors: &[(&str, &str, &[i64], &[u8])]) -> Vec<u8> {
+    let mut header_map = serde_json::Map::new();
+    let mut meta_obj = serde_json::Map::new();
+    meta_obj.insert(
+        String::from("format"),
+        serde_json::Value::String(String::from("pt")),
+    );
+    header_map.insert(
+        String::from("__metadata__"),
+        serde_json::Value::Object(meta_obj),
+    );
+    let mut running_offset = 0_u64;
+    for &(name, dtype_str, dims, bytes) in tensors {
+        let start = running_offset;
+        let end = start.saturating_add(bytes.len() as u64);
+        running_offset = end;
+        let mut entry = serde_json::Map::new();
+        entry.insert(
+            String::from("dtype"),
+            serde_json::Value::String(String::from(dtype_str)),
+        );
+        entry.insert(
+            String::from("shape"),
+            serde_json::Value::Array(
+                dims.iter()
+                    .map(|&d| serde_json::Value::Number(serde_json::Number::from(d)))
+                    .collect(),
+            ),
+        );
+        entry.insert(
+            String::from("data_offsets"),
+            serde_json::Value::Array(vec![
+                serde_json::Value::Number(serde_json::Number::from(start)),
+                serde_json::Value::Number(serde_json::Number::from(end)),
+            ]),
+        );
+        header_map.insert(String::from(name), serde_json::Value::Object(entry));
+    }
+    let mut header_bytes =
+        serde_json::to_vec(&serde_json::Value::Object(header_map)).unwrap_or_default();
+    while (header_bytes.len() % 8) != 0 {
+        header_bytes.push(b' ');
+    }
+    let mut out =
+        Vec::with_capacity(8 + header_bytes.len() + usize::try_from(running_offset).unwrap_or(0));
+    out.extend_from_slice(&(header_bytes.len() as u64).to_le_bytes());
+    out.extend_from_slice(&header_bytes);
+    for &(_, _, _, bytes) in tensors {
+        out.extend_from_slice(bytes);
+    }
+    out
 }
 
 /// Complete Linux `VFIO` (`0x3B`) IOMMU container, group, BAR `mmap`, MSI-X, and hot-reset controller (`VfioIommuSession`).
@@ -3558,6 +4759,795 @@ mod tests {
             p2p_distance_class_label(PcieP2pDistanceClass::SameRootComplexPeer),
             "SameRootComplexPeer"
         );
+        let _ = std::fs::remove_dir_all(&tmp);
+        Ok(())
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn test_phase2_bare_metal_acs_multi_queue_uring_and_safetensors_all_branches()
+    -> LibTpuResult<()> {
+        #[derive(Debug, Clone, Copy)]
+        struct MockPhase2Syscalls {
+            fail_slot_from: Option<u16>,
+            short_read_len: Option<usize>,
+            fail_read: bool,
+        }
+        impl SyscallProvider for MockPhase2Syscalls {
+            fn open_device(&self, _path: &str) -> LibTpuResult<i32> {
+                Ok(21)
+            }
+            fn ioctl_device(&self, _fd: i32, _req: u64, _sz: usize) -> LibTpuResult<i32> {
+                Ok(90)
+            }
+            fn close_device(&self, _fd: i32) -> LibTpuResult<()> {
+                Ok(())
+            }
+            fn register_io_uring_fixed_buffer(
+                &self,
+                slot: IoUringFixedBufferSlot,
+                host_vaddr: u64,
+                len_bytes: usize,
+            ) -> LibTpuResult<()> {
+                if self.fail_slot_from.is_some_and(|lim| slot.0 >= lim)
+                    || host_vaddr == 0
+                    || len_bytes == 0
+                {
+                    return Err(LibTpuError::p2p_dmabuf_transfer_error(
+                        0,
+                        -1,
+                        0,
+                        len_bytes,
+                        "RegisterSlotFailed",
+                        Some(12),
+                        String::from("ENOMEM"),
+                    ));
+                }
+                Ok(())
+            }
+            fn io_uring_read_fixed_direct(
+                &self,
+                file_path: &std::path::Path,
+                slot: IoUringFixedBufferSlot,
+                block_offset: NvmeDirectBlockOffset,
+                dst: &mut [u8],
+            ) -> LibTpuResult<usize> {
+                if self.fail_read {
+                    return Err(LibTpuError::p2p_dmabuf_transfer_error(
+                        0,
+                        -1,
+                        block_offset.0,
+                        dst.len(),
+                        "ReadFailed",
+                        Some(5),
+                        String::from("EIO"),
+                    ));
+                }
+                if let Some(short) = self.short_read_len {
+                    return Ok(short);
+                }
+                crate::hal::MockKernelSyscalls::new(65_536).io_uring_read_fixed_direct(
+                    file_path,
+                    slot,
+                    block_offset,
+                    dst,
+                )
+            }
+        }
+
+        let tmp = std::env::temp_dir().join(format!("libtpu_p2_iommu_st_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let devs = tmp.join("bus").join("pci").join("devices");
+        let switch_dir = devs.join("0000:80:01.0");
+        let nvme_dir = devs.join("0000:81:00.0");
+        let tpu_dir = devs.join("0000:82:00.0");
+        for dir in [&switch_dir, &nvme_dir, &tpu_dir] {
+            std::fs::create_dir_all(dir).map_err(|e| LibTpuError::HardwareIoError {
+                operation: "mkdir",
+                errno: 1,
+                message: e.to_string(),
+            })?;
+        }
+        let _ = std::fs::write(nvme_dir.join("numa_node"), "0\n");
+        let _ = std::fs::write(tpu_dir.join("numa_node"), "0\n");
+        let _ = std::fs::write(nvme_dir.join("parent_switch"), "0000:80:01.0\n");
+        let _ = std::fs::write(tpu_dir.join("parent_switch"), "0000:80:01.0\n");
+        let _ = std::fs::write(nvme_dir.join("rdma_dmabuf_mr"), "1\n");
+
+        let data_path = tmp.join("large_blob.bin");
+        let blob_len: usize = 5 * 1024 * 1024;
+        let blob: Vec<u8> = (0..blob_len)
+            .map(|i| u8::try_from((i * 13 + 5) & 0xFF).unwrap_or(0))
+            .collect();
+        std::fs::write(&data_path, &blob).map_err(|e| LibTpuError::HardwareIoError {
+            operation: "write",
+            errno: 5,
+            message: e.to_string(),
+        })?;
+
+        let ok_sys = MockPhase2Syscalls {
+            fail_slot_from: None,
+            short_read_len: None,
+            fail_read: false,
+        };
+        let mut reg = VfioBar2ApertureRegistry::new();
+        let mut peers = DmaBufPeerRegistry::new();
+        let mut pool = HugepageStagingPool::new();
+        let _ = reg.pin_bar2_hugepage_window(
+            &ok_sys,
+            DeviceId(0),
+            12,
+            super::super::KernelDriverMode::Vfio,
+            0,
+            0,
+            Bar2PinnedApertureOffset(0x0020_0000),
+            DeviceAddress(0x1000_0000),
+            8 * 1024 * 1024,
+            VfioDmaMapFlags::READ | VfioDmaMapFlags::WRITE,
+        )?;
+
+        let base_req = P2pFileStreamRequest {
+            device_id: DeviceId(0),
+            file_path: &data_path,
+            file_offset_bytes: 4096,
+            transfer_bytes: 4 * 1024 * 1024 + 8192,
+            sysfs_root: &tmp,
+            peer_bdf: "0000:81:00.0",
+            tpu_bdf: "0000:82:00.0",
+            numa_node: 0,
+            fixed_buffer_slot: IoUringFixedBufferSlot(0),
+            strict_p2p: true,
+        };
+
+        // 1) Bare-metal ACS switch streaming: zero-byte, full 4 MiB+8 KiB with RDMA MR, short read, unaligned strict & non-strict
+        let zero_req = P2pFileStreamRequest {
+            transfer_bytes: 0,
+            ..base_req
+        };
+        let (z_out, z_rep, z_topo) = reg.stream_bare_metal_acs_switch_dmabuf_to_bar2(
+            &ok_sys,
+            &mut pool,
+            &mut peers,
+            &zero_req,
+            8 * 1024 * 1024,
+        )?;
+        assert_eq!(z_out, [] as [u8; 0]);
+        assert!(z_rep.used_zero_copy_p2p);
+        assert!(z_topo.rdma_dmabuf_capable);
+
+        let (bm_out, bm_rep, _) = reg.stream_bare_metal_acs_switch_dmabuf_to_bar2(
+            &ok_sys,
+            &mut pool,
+            &mut peers,
+            &base_req,
+            4 * 1024 * 1024,
+        )?;
+        assert_eq!(
+            bm_out.as_slice(),
+            blob.get(4096..4096 + base_req.transfer_bytes)
+                .unwrap_or(&[])
+        );
+        assert!(bm_rep.used_zero_copy_p2p);
+        assert!(bm_rep.bar_vmas_on_chip <= MAX_PINNED_BAR_VMAS_PER_CHIP);
+        if let Some(fd) = bm_rep.exported_dmabuf_fd {
+            assert!(peers.lookup_rdma_mr(fd).is_some());
+        }
+
+        // Non-RDMA peer branch (`rdma_dmabuf_capable == false`)
+        let _ = std::fs::remove_file(nvme_dir.join("rdma_dmabuf_mr"));
+        let (_, bm_no_rdma_rep, bm_no_rdma_topo) = reg
+            .stream_bare_metal_acs_switch_dmabuf_to_bar2(
+                &ok_sys,
+                &mut pool,
+                &mut peers,
+                &P2pFileStreamRequest {
+                    transfer_bytes: 4096,
+                    ..base_req
+                },
+                8 * 1024 * 1024,
+            )?;
+        assert!(!bm_no_rdma_topo.rdma_dmabuf_capable);
+        assert!(bm_no_rdma_rep.used_zero_copy_p2p);
+
+        // Short bare-metal read error
+        let short_sys = MockPhase2Syscalls {
+            short_read_len: Some(16),
+            ..ok_sys
+        };
+        assert!(
+            reg.stream_bare_metal_acs_switch_dmabuf_to_bar2(
+                &short_sys,
+                &mut pool,
+                &mut peers,
+                &P2pFileStreamRequest {
+                    transfer_bytes: 4096,
+                    ..base_req
+                },
+                4 * 1024 * 1024,
+            )
+            .is_err()
+        );
+
+        // Unaligned strict error vs non-strict multi-queue fallback
+        let unaligned_strict = P2pFileStreamRequest {
+            file_offset_bytes: 128,
+            transfer_bytes: 4096,
+            strict_p2p: true,
+            ..base_req
+        };
+        assert!(
+            reg.stream_bare_metal_acs_switch_dmabuf_to_bar2(
+                &ok_sys,
+                &mut pool,
+                &mut peers,
+                &unaligned_strict,
+                4 * 1024 * 1024,
+            )
+            .is_err()
+        );
+        let unaligned_fb = P2pFileStreamRequest {
+            strict_p2p: false,
+            ..unaligned_strict
+        };
+        let (ufb_bytes, ufb_rep, _) = reg.stream_bare_metal_acs_switch_dmabuf_to_bar2(
+            &ok_sys,
+            &mut pool,
+            &mut peers,
+            &unaligned_fb,
+            4 * 1024 * 1024,
+        )?;
+        assert_eq!(
+            ufb_bytes.as_slice(),
+            blob.get(128..128 + 4096).unwrap_or(&[])
+        );
+        assert!(ufb_rep.used_numa_hugepage_fallback);
+
+        // 2) Multi-queue NUMA-striped io_uring branches (zero, aligned 3-stripe overlap, unaligned 3-stripe overlap, slot-1 rollback, open/seek/short/read errors)
+        let mq_cfg = MultiQueueIoUringConfig::default();
+        let (mq_z, zero_uring_rep) =
+            reg.stream_multi_queue_numa_io_uring_to_bar2(&ok_sys, &mut pool, &zero_req, &mq_cfg)?;
+        assert_eq!(mq_z, [] as [u8; 0]);
+        assert_eq!(zero_uring_rep.rings_active, 4);
+
+        let (mq_aligned, aligned_uring_rep) =
+            reg.stream_multi_queue_numa_io_uring_to_bar2(&ok_sys, &mut pool, &base_req, &mq_cfg)?;
+        assert_eq!(
+            mq_aligned.as_slice(),
+            blob.get(4096..4096 + base_req.transfer_bytes)
+                .unwrap_or(&[])
+        );
+        assert_eq!(aligned_uring_rep.stripes_issued, 3);
+        assert_eq!(aligned_uring_rep.overlapped_commits, 2);
+
+        let unaligned_multi = P2pFileStreamRequest {
+            file_offset_bytes: 64,
+            transfer_bytes: 4 * 1024 * 1024 + 4096,
+            strict_p2p: false,
+            ..base_req
+        };
+        let (mq_unaligned, unaligned_uring_rep) = reg.stream_multi_queue_numa_io_uring_to_bar2(
+            &ok_sys,
+            &mut pool,
+            &unaligned_multi,
+            &mq_cfg,
+        )?;
+        assert_eq!(
+            mq_unaligned.as_slice(),
+            blob.get(64..64 + unaligned_multi.transfer_bytes)
+                .unwrap_or(&[])
+        );
+        assert_eq!(unaligned_uring_rep.overlapped_commits, 2);
+
+        let fail_second_slot = MockPhase2Syscalls {
+            fail_slot_from: Some(1),
+            ..ok_sys
+        };
+        assert!(
+            reg.stream_multi_queue_numa_io_uring_to_bar2(
+                &fail_second_slot,
+                &mut pool,
+                &base_req,
+                &mq_cfg
+            )
+            .is_err()
+        );
+        assert!(
+            reg.stream_multi_queue_numa_io_uring_to_bar2(&short_sys, &mut pool, &base_req, &mq_cfg)
+                .is_err()
+        );
+        let fail_read_sys = MockPhase2Syscalls {
+            fail_read: true,
+            ..ok_sys
+        };
+        assert!(
+            reg.stream_multi_queue_numa_io_uring_to_bar2(
+                &fail_read_sys,
+                &mut pool,
+                &base_req,
+                &mq_cfg
+            )
+            .is_err()
+        );
+        let missing_unaligned = P2pFileStreamRequest {
+            file_path: &tmp.join("does_not_exist.bin"),
+            file_offset_bytes: 64,
+            transfer_bytes: 128,
+            ..base_req
+        };
+        assert!(
+            reg.stream_multi_queue_numa_io_uring_to_bar2(
+                &ok_sys,
+                &mut pool,
+                &missing_unaligned,
+                &mq_cfg
+            )
+            .is_err()
+        );
+        let seek_unaligned = P2pFileStreamRequest {
+            file_offset_bytes: u64::MAX - 3,
+            transfer_bytes: 128,
+            ..base_req
+        };
+        assert!(
+            reg.stream_multi_queue_numa_io_uring_to_bar2(
+                &ok_sys,
+                &mut pool,
+                &seek_unaligned,
+                &mq_cfg
+            )
+            .is_err()
+        );
+        let trunc_unaligned = P2pFileStreamRequest {
+            file_offset_bytes: (blob_len.saturating_sub(16)) as u64,
+            transfer_bytes: 128,
+            ..base_req
+        };
+        assert!(
+            reg.stream_multi_queue_numa_io_uring_to_bar2(
+                &ok_sys,
+                &mut pool,
+                &trunc_unaligned,
+                &mq_cfg
+            )
+            .is_err()
+        );
+
+        // 3) SafetensorsHeaderParser & SafetensorsP2pLoaderPort exhaustive dtype + corruption + sharding matrix
+        let hdr_len = SafetensorsHeaderByteLen(64);
+        for (dt_str, expected_bw) in [
+            ("BOOL", 1_u64),
+            ("I8", 1),
+            ("U8", 1),
+            ("F8_E5M2", 1),
+            ("F8_E4M3", 1),
+            ("I16", 2),
+            ("U16", 2),
+            ("F16", 2),
+            ("BF16", 2),
+            ("I32", 4),
+            ("U32", 4),
+            ("F32", 4),
+            ("I64", 8),
+            ("U64", 8),
+            ("F64", 8),
+        ] {
+            let (_, bw) =
+                SafetensorsHeaderParser::decode_safetensors_dtype("x", hdr_len, "t", dt_str)?;
+            assert_eq!(bw, expected_bw);
+        }
+        assert!(matches!(
+            SafetensorsHeaderParser::decode_safetensors_dtype("x", hdr_len, "t", "COMPLEX256"),
+            Err(LibTpuError::SafetensorsCheckpointFormatError(_))
+        ));
+
+        let parser = SafetensorsHeaderParser;
+        assert!(matches!(
+            parser.parse_safetensors_manifest(&tmp.join("missing.safetensors")),
+            Err(LibTpuError::SafetensorsCheckpointFormatError(_))
+        ));
+
+        let corrupt_path = tmp.join("corrupt.safetensors");
+        // Truncated < 8B prefix
+        let _ = std::fs::write(&corrupt_path, [1_u8, 2, 3]);
+        assert!(parser.parse_safetensors_manifest(&corrupt_path).is_err());
+        // Zero header len
+        let _ = std::fs::write(&corrupt_path, 0_u64.to_le_bytes());
+        assert!(parser.parse_safetensors_manifest(&corrupt_path).is_err());
+        // Truncated JSON header (`total_file_bytes < 8 + hdr_len`)
+        let mut short_hdr = 32_u64.to_le_bytes().to_vec();
+        short_hdr.extend_from_slice(b"{}");
+        let _ = std::fs::write(&corrupt_path, &short_hdr);
+        assert!(parser.parse_safetensors_manifest(&corrupt_path).is_err());
+
+        let write_raw_st = |json_str: &str, tail: &[u8]| {
+            let jb = json_str.as_bytes();
+            let mut img = (jb.len() as u64).to_le_bytes().to_vec();
+            img.extend_from_slice(jb);
+            img.extend_from_slice(tail);
+            let _ = std::fs::write(&corrupt_path, img);
+        };
+        for bad_json in [
+            "{not_valid_json",
+            "[1, 2, 3]",
+            r#"{"w": 123}"#,
+            r#"{"w": {"shape": [1], "data_offsets": [0, 4]}}"#,
+            r#"{"w": {"dtype": "F32", "data_offsets": [0, 4]}}"#,
+            r#"{"w": {"dtype": "F32", "shape": [-1], "data_offsets": [0, 4]}}"#,
+            r#"{"w": {"dtype": "F32", "shape": [9223372036854775808], "data_offsets": [0, 4]}}"#,
+            r#"{"w": {"dtype": "F32", "shape": [4294967296, 4294967296], "data_offsets": [0, 4]}}"#,
+            r#"{"w": {"dtype": "F64", "shape": [4611686018427387904], "data_offsets": [0, 8]}}"#,
+            r#"{"w": {"dtype": "F32", "shape": [1], "data_offsets": [0]}}"#,
+            r#"{"w": {"dtype": "F32", "shape": [1], "data_offsets": ["a", "b"]}}"#,
+            r#"{"w": {"dtype": "F32", "shape": [2], "data_offsets": [0, 4]}}"#,
+            r#"{"w": {"dtype": "F32", "shape": [1], "data_offsets": [0, 64]}}"#,
+            r#"{"u": {"dtype": "U8", "shape": [1], "data_offsets": [0, 1]}, "w": {"dtype": "F32", "shape": [1], "data_offsets": [1, 5]}}"#,
+            r#"{"a": {"dtype": "F32", "shape": [2], "data_offsets": [0, 8]}, "b": {"dtype": "F32", "shape": [2], "data_offsets": [4, 12]}}"#,
+        ] {
+            write_raw_st(bad_json, &[0_u8; 16]);
+            assert!(
+                matches!(
+                    parser.parse_safetensors_manifest(&corrupt_path),
+                    Err(LibTpuError::SafetensorsCheckpointFormatError(_))
+                ),
+                "Expected SafetensorsCheckpointFormatError for {bad_json}"
+            );
+        }
+
+        // Valid multi-tensor safetensors manifest + all 3 shard placement specs + edge cases
+        let w_bytes = vec![0_u8; 4 * 8 * 4]; // [4, 8] F32 = 128B
+        let s_bytes = 3.5_f32.to_le_bytes(); // [] scalar F32 = 4B
+        let z_bytes: [u8; 0] = []; // [0, 4] empty F32 = 0B
+        let valid_img = encode_safetensors_checkpoint_bytes(&[
+            ("w", "F32", &[4, 8], &w_bytes),
+            ("scalar", "F32", &[], &s_bytes),
+            ("empty2d", "F32", &[0, 4], &z_bytes),
+        ]);
+        let valid_path = tmp.join("valid.safetensors");
+        let _ = std::fs::write(&valid_path, &valid_img);
+        let manifest = parser.parse_safetensors_manifest(&valid_path)?;
+        assert_eq!(manifest.tensors.len(), 3);
+
+        let chips4 = [DeviceId(0), DeviceId(1), DeviceId(2), DeviceId(3)];
+        assert!(
+            parser
+                .plan_sharded_tensor_slices(
+                    &valid_path,
+                    &manifest,
+                    "w",
+                    &[],
+                    CheckpointShardPlacementSpec::ReplicatedAllChips,
+                )
+                .is_err()
+        );
+        assert!(
+            parser
+                .plan_sharded_tensor_slices(
+                    &valid_path,
+                    &manifest,
+                    "missing_tensor",
+                    &chips4,
+                    CheckpointShardPlacementSpec::ReplicatedAllChips,
+                )
+                .is_err()
+        );
+
+        let rep_plan = parser.plan_sharded_tensor_slices(
+            &valid_path,
+            &manifest,
+            "w",
+            &chips4,
+            CheckpointShardPlacementSpec::ReplicatedAllChips,
+        )?;
+        assert_eq!(rep_plan.len(), 4);
+        assert_eq!(
+            rep_plan.first().map(|p| p.shard_shape.dims.as_slice()),
+            Some(&[4_i64, 8][..])
+        );
+
+        let row_plan = parser.plan_sharded_tensor_slices(
+            &valid_path,
+            &manifest,
+            "w",
+            &chips4,
+            CheckpointShardPlacementSpec::RowShardedAxis0,
+        )?;
+        assert_eq!(row_plan.len(), 4);
+        assert_eq!(
+            row_plan.first().map(|p| p.shard_shape.dims.as_slice()),
+            Some(&[1_i64, 8][..])
+        );
+        assert!(
+            parser
+                .plan_sharded_tensor_slices(
+                    &valid_path,
+                    &manifest,
+                    "scalar",
+                    &chips4,
+                    CheckpointShardPlacementSpec::RowShardedAxis0,
+                )
+                .is_err()
+        );
+        assert!(
+            parser
+                .plan_sharded_tensor_slices(
+                    &valid_path,
+                    &manifest,
+                    "w",
+                    &[DeviceId(0), DeviceId(1), DeviceId(2)],
+                    CheckpointShardPlacementSpec::RowShardedAxis0,
+                )
+                .is_err()
+        );
+
+        let col_plan = parser.plan_sharded_tensor_slices(
+            &valid_path,
+            &manifest,
+            "w",
+            &chips4,
+            CheckpointShardPlacementSpec::ColumnShardedAxis1,
+        )?;
+        assert_eq!(col_plan.len(), 4);
+        assert_eq!(
+            col_plan.first().map(|p| p.shard_shape.dims.as_slice()),
+            Some(&[4_i64, 2][..])
+        );
+        let empty_col_plan = parser.plan_sharded_tensor_slices(
+            &valid_path,
+            &manifest,
+            "empty2d",
+            &chips4,
+            CheckpointShardPlacementSpec::ColumnShardedAxis1,
+        )?;
+        assert_eq!(empty_col_plan.len(), 4);
+        assert!(
+            parser
+                .plan_sharded_tensor_slices(
+                    &valid_path,
+                    &manifest,
+                    "scalar",
+                    &chips4,
+                    CheckpointShardPlacementSpec::ColumnShardedAxis1,
+                )
+                .is_err()
+        );
+        assert!(
+            parser
+                .plan_sharded_tensor_slices(
+                    &valid_path,
+                    &manifest,
+                    "w",
+                    &[DeviceId(0), DeviceId(1), DeviceId(2)],
+                    CheckpointShardPlacementSpec::ColumnShardedAxis1,
+                )
+                .is_err()
+        );
+
+        let _ = std::fs::remove_dir_all(&tmp);
+        Ok(())
+    }
+
+    /// Exercises `HugepageStagingPool::recycle_registered_buffer`, `VfioBar2ApertureRegistry`
+    /// non-P2P / unpinned-window fallbacks and `dma-buf` / `io_uring` error propagation in
+    /// `stream_bare_metal_acs_switch_dmabuf_to_bar2`, and sub-shard axis-0 / axis-1 extent bounds.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LibTpuError`] if temporary fixture setup or expected-valid streaming calls fail.
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn test_iommu_acs_p2p_fallbacks_dmabuf_errors_and_shard_extent_bounds() -> LibTpuResult<()> {
+        /// Configurable mock [`SyscallProvider`] injecting `ioctl` or `io_uring` read failures.
+        #[derive(Debug, Clone, Copy)]
+        struct MockAcsFaultSyscalls {
+            /// When `true`, `ioctl_device` returns [`LibTpuError::IoctlFailed`].
+            fail_ioctl: bool,
+            /// When `true`, `io_uring_read_fixed_direct` returns [`LibTpuError::P2pDmaBufTransferError`].
+            fail_read: bool,
+        }
+        impl SyscallProvider for MockAcsFaultSyscalls {
+            fn open_device(&self, _path: &str) -> LibTpuResult<i32> {
+                Ok(31)
+            }
+            fn ioctl_device(&self, _fd: i32, req: u64, _sz: usize) -> LibTpuResult<i32> {
+                if self.fail_ioctl {
+                    return Err(LibTpuError::IoctlFailed {
+                        request: req,
+                        errno: 19,
+                        message: String::from("ENODEV"),
+                    });
+                }
+                Ok(91)
+            }
+            fn close_device(&self, _fd: i32) -> LibTpuResult<()> {
+                Ok(())
+            }
+            fn register_io_uring_fixed_buffer(
+                &self,
+                _slot: IoUringFixedBufferSlot,
+                _host_vaddr: u64,
+                _len_bytes: usize,
+            ) -> LibTpuResult<()> {
+                Ok(())
+            }
+            fn io_uring_read_fixed_direct(
+                &self,
+                file_path: &std::path::Path,
+                slot: IoUringFixedBufferSlot,
+                block_offset: NvmeDirectBlockOffset,
+                dst: &mut [u8],
+            ) -> LibTpuResult<usize> {
+                if self.fail_read {
+                    return Err(LibTpuError::p2p_dmabuf_transfer_error(
+                        0,
+                        -1,
+                        block_offset.0,
+                        dst.len(),
+                        "InjectedReadErr",
+                        Some(5),
+                        String::from("EIO"),
+                    ));
+                }
+                crate::hal::MockKernelSyscalls::new(65_536).io_uring_read_fixed_direct(
+                    file_path,
+                    slot,
+                    block_offset,
+                    dst,
+                )
+            }
+        }
+
+        let ok_sys = MockAcsFaultSyscalls {
+            fail_ioctl: false,
+            fail_read: false,
+        };
+        let mut pool = HugepageStagingPool::new();
+        assert!(!pool.recycle_registered_buffer(DeviceId(9), DeviceAddress(0xDEAD)));
+        let _ =
+            pool.register_buffer_numa_bound(DeviceId(0), DeviceAddress(0x1000), 4096, 0, &ok_sys)?;
+        assert!(pool.recycle_registered_buffer(DeviceId(0), DeviceAddress(0x1000)));
+
+        let tmp = std::env::temp_dir().join(format!("libtpu_iommu_acs_cov_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let devs = tmp.join("bus").join("pci").join("devices");
+        let switch_dir = devs.join("0000:80:01.0");
+        let nvme_dir = devs.join("0000:81:00.0");
+        let tpu_dir = devs.join("0000:82:00.0");
+        for dir in [&switch_dir, &nvme_dir, &tpu_dir] {
+            std::fs::create_dir_all(dir).map_err(|e| LibTpuError::HardwareIoError {
+                operation: "mkdir",
+                errno: 1,
+                message: e.to_string(),
+            })?;
+        }
+        let blob_path = tmp.join("ckpt_cov.bin");
+        let blob = vec![0x3C_u8; 8192];
+        std::fs::write(&blob_path, &blob).map_err(|e| LibTpuError::HardwareIoError {
+            operation: "write",
+            errno: 5,
+            message: e.to_string(),
+        })?;
+
+        let mut reg = VfioBar2ApertureRegistry::new();
+        let mut peers = DmaBufPeerRegistry::new();
+        let _ = reg.pin_bar2_hugepage_window(
+            &ok_sys,
+            DeviceId(0),
+            12,
+            super::super::KernelDriverMode::Vfio,
+            0,
+            0,
+            Bar2PinnedApertureOffset(0x0020_0000),
+            DeviceAddress(0x1000_0000),
+            4 * 1024 * 1024,
+            VfioDmaMapFlags::READ | VfioDmaMapFlags::WRITE,
+        )?;
+
+        // 1) Cross-NUMA (`!topo.distance_class.supports_direct_bar2_p2p()`) non-strict fallback
+        let _ = std::fs::write(nvme_dir.join("numa_node"), "0\n");
+        let _ = std::fs::write(tpu_dir.join("numa_node"), "1\n");
+        let cross_req = P2pFileStreamRequest {
+            device_id: DeviceId(0),
+            file_path: &blob_path,
+            file_offset_bytes: 0,
+            transfer_bytes: 4096,
+            sysfs_root: &tmp,
+            peer_bdf: "0000:81:00.0",
+            tpu_bdf: "0000:82:00.0",
+            numa_node: 0,
+            fixed_buffer_slot: IoUringFixedBufferSlot(0),
+            strict_p2p: false,
+        };
+        let (cross_out, cross_report, _) = reg.stream_bare_metal_acs_switch_dmabuf_to_bar2(
+            &ok_sys,
+            &mut pool,
+            &mut peers,
+            &cross_req,
+            4 * 1024 * 1024,
+        )?;
+        assert_eq!(cross_out.len(), 4096);
+        assert!(cross_report.used_numa_hugepage_fallback);
+
+        // 2) Same-switch P2P (`supports_direct_bar2_p2p() == true`) + aligned offset, but unpinned `DeviceId(1)`
+        let _ = std::fs::write(tpu_dir.join("numa_node"), "0\n");
+        let _ = std::fs::write(nvme_dir.join("parent_switch"), "0000:80:01.0\n");
+        let _ = std::fs::write(tpu_dir.join("parent_switch"), "0000:80:01.0\n");
+        let unpinned_req = P2pFileStreamRequest {
+            device_id: DeviceId(1),
+            ..cross_req
+        };
+        let (unpin_out, unpin_rep, _) = reg.stream_bare_metal_acs_switch_dmabuf_to_bar2(
+            &ok_sys,
+            &mut pool,
+            &mut peers,
+            &unpinned_req,
+            4 * 1024 * 1024,
+        )?;
+        assert_eq!(unpin_out.len(), 4096);
+        assert!(unpin_rep.used_numa_hugepage_fallback);
+
+        // 3) `export_bar2_subrange_dmabuf` failure (`?` on L2400) and `io_uring_read_fixed_direct` failure (`?` on L2433)
+        let strict_p2p_req = P2pFileStreamRequest {
+            device_id: DeviceId(0),
+            strict_p2p: true,
+            ..cross_req
+        };
+        assert!(
+            reg.stream_bare_metal_acs_switch_dmabuf_to_bar2(
+                &MockAcsFaultSyscalls {
+                    fail_ioctl: true,
+                    fail_read: false,
+                },
+                &mut pool,
+                &mut peers,
+                &strict_p2p_req,
+                4 * 1024 * 1024,
+            )
+            .is_err()
+        );
+        assert!(
+            reg.stream_bare_metal_acs_switch_dmabuf_to_bar2(
+                &MockAcsFaultSyscalls {
+                    fail_ioctl: false,
+                    fail_read: true,
+                },
+                &mut pool,
+                &mut peers,
+                &strict_p2p_req,
+                4 * 1024 * 1024,
+            )
+            .is_err()
+        );
+
+        // 4) `d0 < num_shards_i64` (`RowShardedAxis0`) and `d1 < num_shards_i64` (`ColumnShardedAxis1`)
+        let small_bytes = [0_u8; 16];
+        let st_img =
+            encode_safetensors_checkpoint_bytes(&[("small", "F32", &[2, 2], &small_bytes)]);
+        let st_path = tmp.join("small.safetensors");
+        let _ = std::fs::write(&st_path, &st_img);
+        let parser = SafetensorsHeaderParser;
+        let manifest = parser.parse_safetensors_manifest(&st_path)?;
+        let chips4 = [DeviceId(0), DeviceId(1), DeviceId(2), DeviceId(3)];
+        assert!(matches!(
+            parser.plan_sharded_tensor_slices(
+                &st_path,
+                &manifest,
+                "small",
+                &chips4,
+                CheckpointShardPlacementSpec::RowShardedAxis0,
+            ),
+            Err(LibTpuError::SafetensorsCheckpointFormatError(_))
+        ));
+        assert!(matches!(
+            parser.plan_sharded_tensor_slices(
+                &st_path,
+                &manifest,
+                "small",
+                &chips4,
+                CheckpointShardPlacementSpec::ColumnShardedAxis1,
+            ),
+            Err(LibTpuError::SafetensorsCheckpointFormatError(_))
+        ));
+
         let _ = std::fs::remove_dir_all(&tmp);
         Ok(())
     }

@@ -815,3 +815,70 @@ def test_jax_donate_argnums_and_offline_tpu7x_ironwood_107_catalog(tmp_path: Pat
         k: v["error"] for k, v in unelided_rep["workloads"].items() if v["status"] != "OK"
     }
     assert not unelided_failures, f"TPU7x un-elided workload failures: {unelided_failures}"
+
+
+def test_tpu7x_ironwood_fp4_mxfp8_pallas_mosaic_differential(tmp_path: Path) -> None:
+    """Verifies offline and bare-metal-ready TPU7x Ironwood FP4/MXFP8 block-scaled contractions.
+
+    Args:
+        tmp_path: Pytest temporary directory fixture.
+    """
+    repo_root = Path(__file__).resolve().parents[2]
+    v7x_env = os.environ.copy()
+    v7x_env["LIBTPU_INIT_ARGS"] = "--tpu_generation=v7x --tpu_chips_per_host_bounds=2,2,1"
+    out_json = tmp_path / "tpu7x_mx_diff.json"
+    out_path_lit = repr(str(out_json))
+    script = "\n".join(
+        [
+            "import json, jax, jax.numpy as jnp, numpy as np",
+            "tpu_dev = jax.devices('tpu')[0]",
+            "cpu_dev = jax.devices('cpu')[0]",
+            (
+                "fp4_grid = jnp.array("
+                "[-6.0, -4.0, -3.0, -2.0, -1.5, -1.0, -0.5, 0.0, "
+                "0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0], dtype=jnp.float32)"
+            ),
+            "def quant_mxfp4_blk(x, block_size):",
+            "    orig = x.shape",
+            "    blks = x.reshape(-1, block_size)",
+            "    amax = jnp.maximum(jnp.max(jnp.abs(blks), axis=-1, keepdims=True), 2.0 ** -126)",
+            "    e8m0 = jnp.exp2(jnp.ceil(jnp.log2(amax / 6.0)))",
+            "    scaled = blks / e8m0",
+            "    idx = jnp.argmin(jnp.abs(scaled[..., None] - fp4_grid), axis=-1)",
+            "    q = fp4_grid[idx] * e8m0",
+            "    return q.reshape(orig)",
+            "def mxfp4_mxfp8_mosaic_kernel(a, b, w_fp8):",
+            "    hi = jax.lax.Precision.HIGHEST",
+            "    qa32 = quant_mxfp4_blk(a, 32)",
+            "    qb64 = quant_mxfp4_blk(b, 64)",
+            "    c_fp4 = jnp.matmul(qa32, qb64, precision=hi)",
+            "    w_q = w_fp8.astype(jnp.bfloat16).astype(jnp.float8_e4m3fn).astype(jnp.float32)",
+            "    e8_scale = jnp.exp2(jnp.array([1.0, 0.0, -1.0, 2.0], dtype=jnp.float32))",
+            "    return jnp.matmul(c_fp4, w_q, precision=hi) * e8_scale",
+            "rng = np.random.default_rng(707)",
+            "a_np = rng.normal(0.0, 2.5, size=(4, 64)).astype(np.float32)",
+            "b_np = rng.normal(0.0, 2.5, size=(64, 32)).astype(np.float32)",
+            "w_np = rng.normal(0.0, 1.2, size=(32, 4)).astype(np.float32)",
+            "fn_jit = jax.jit(mxfp4_mxfp8_mosaic_kernel)",
+            "ta, tb, tw = [jax.device_put(v, tpu_dev) for v in (a_np, b_np, w_np)]",
+            "ca, cb, cw = [jax.device_put(v, cpu_dev) for v in (a_np, b_np, w_np)]",
+            "tpu_out = np.asarray(fn_jit(ta, tb, tw))",
+            "cpu_out = np.asarray(fn_jit(ca, cb, cw))",
+            "max_diff = float(np.max(np.abs(tpu_out - cpu_out)))",
+            "payload = {'max_diff': max_diff, 'shape': list(tpu_out.shape)}",
+            f"open({out_path_lit}, 'w', encoding='utf-8').write(json.dumps(payload))",
+        ]
+    )
+    v7x_env["PYTHONPATH"] = f"{repo_root / 'python'}:{v7x_env.get('PYTHONPATH', '')}"
+    proc = subprocess.run(
+        [sys.executable, "-c", script],
+        env=v7x_env,
+        capture_output=True,
+        text=True,
+        timeout=120,
+        check=False,
+    )
+    assert proc.returncode == 0, f"TPU7x MX Mosaic test failed:\n{proc.stdout}\n{proc.stderr}"
+    res = json.loads(out_json.read_text(encoding="utf-8"))
+    assert res["shape"] == [4, 4]
+    assert float(res["max_diff"]) <= 5.0e-5

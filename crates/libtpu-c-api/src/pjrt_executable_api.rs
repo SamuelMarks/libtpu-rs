@@ -1087,7 +1087,8 @@ fn select_hlo_proto_shapes<'a>(
     let Some(p) = p_opt else {
         return (fb_params, fb_outs);
     };
-    let use_global = !p.explicit_parameter_shardings.is_empty();
+    let use_global =
+        !p.explicit_parameter_shardings.is_empty() || !p.explicit_output_shardings.is_empty();
     let ps = if use_global {
         p.global_parameter_shapes.as_slice()
     } else {

@@ -1073,6 +1073,261 @@ impl PcieP2pDistanceClass {
     }
 }
 
+bitflags::bitflags! {
+    /// `PCIe` Extended Capability `0x000D` (`PCI_EXT_CAP_ID_ACS`) Access Control Services control bits (`PcieAcsCapabilityFlags`).
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+    pub struct PcieAcsCapabilityFlags: u16 {
+        /// ACS Source Validation (`V`, bit 0).
+        const SOURCE_VALIDATION = 1 << 0;
+        /// ACS Translation Blocking (`B`, bit 1).
+        const TRANSLATION_BLOCKING = 1 << 1;
+        /// ACS P2P Request Redirect (`R`, bit 2).
+        const P2P_REQUEST_REDIRECT = 1 << 2;
+        /// ACS P2P Completion Redirect (`C`, bit 3).
+        const P2P_COMPLETION_REDIRECT = 1 << 3;
+        /// ACS Upstream Forwarding (`U`, bit 4).
+        const UPSTREAM_FORWARDING = 1 << 4;
+        /// ACS P2P Egress Control (`E`, bit 5).
+        const P2P_EGRESS_CONTROL = 1 << 5;
+        /// ACS Direct Translated P2P (`T`, bit 6).
+        const DIRECT_TRANSLATED_P2P = 1 << 6;
+    }
+}
+
+impl PcieAcsCapabilityFlags {
+    /// Returns `true` when this bridge's ACS control register permits direct peer-to-BAR2 switch routing
+    /// (either redirect/blocking bits are cleared, or `DIRECT_TRANSLATED_P2P` is enabled).
+    #[must_use]
+    pub const fn permits_direct_switch_p2p(self) -> bool {
+        let blocking_mask = Self::TRANSLATION_BLOCKING.bits()
+            | Self::P2P_REQUEST_REDIRECT.bits()
+            | Self::P2P_COMPLETION_REDIRECT.bits()
+            | Self::UPSTREAM_FORWARDING.bits()
+            | Self::P2P_EGRESS_CONTROL.bits();
+        (self.bits() & blocking_mask) == 0
+            || (self.bits() & Self::DIRECT_TRANSLATED_P2P.bits()) != 0
+    }
+}
+
+/// Byte offset inside an `nvme-pci` Controller Memory Buffer (`CMB`) BAR for P2PDMA (`NvmeCmbBarOffset`).
+#[repr(transparent)]
+#[derive(
+    Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Display, From, Into, Add, Sub,
+)]
+#[display("nvme_cmb+{_0:#x}")]
+pub struct NvmeCmbBarOffset(pub u64);
+
+impl NvmeCmbBarOffset {
+    /// Returns the raw 64-bit `NVMe` CMB BAR byte offset.
+    #[must_use]
+    pub const fn as_u64(self) -> u64 {
+        self.0
+    }
+}
+
+/// Validated power-of-two Linux `io_uring` submission queue depth (`1..=4096`) (`IoUringQueueDepth`).
+#[repr(transparent)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Display, From, Into)]
+#[display("uring_qd_{_0}")]
+pub struct IoUringQueueDepth(pub u16);
+
+impl IoUringQueueDepth {
+    /// Validates a power-of-two `io_uring` submission queue depth in `1..=4096`.
+    ///
+    /// # Arguments
+    ///
+    /// * `depth` - Requested submission ring slot count.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LibTpuError::InvalidArgument`] if `depth == 0`, `!depth.is_power_of_two()`, or `depth > 4096`.
+    pub fn new(depth: u16) -> LibTpuResult<Self> {
+        if depth == 0 || !depth.is_power_of_two() || depth > 4096 {
+            return Err(LibTpuError::InvalidArgument {
+                parameter: "io_uring_queue_depth",
+                reason: format!("IoUringQueueDepth {depth} must be a power of two in 1..=4096"),
+            });
+        }
+        Ok(Self(depth))
+    }
+
+    /// Returns the validated queue depth as `u16`.
+    #[must_use]
+    pub const fn as_u16(self) -> u16 {
+        self.0
+    }
+}
+
+/// Linux `io_uring` kernel completion/submission polling mode (`IoUringPollMode`).
+#[repr(u8)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Display)]
+pub enum IoUringPollMode {
+    /// Standard interrupt-driven `io_uring_enter` completions (`0`).
+    #[default]
+    #[display("interrupt_driven")]
+    InterruptDriven = 0,
+    /// Kernel submission-queue polling thread (`IORING_SETUP_SQPOLL`, `1`).
+    #[display("kernel_sqpoll")]
+    KernelSqPoll = 1,
+    /// `NVMe` hardware completion-queue polling (`IORING_SETUP_IOPOLL`, `2`).
+    #[display("nvme_iopoll")]
+    NvmeIoPoll = 2,
+}
+
+impl IoUringPollMode {
+    /// Decodes a raw 8-bit discriminant into [`IoUringPollMode`].
+    ///
+    /// # Arguments
+    ///
+    /// * `raw` - Raw polling mode discriminant (`0..=2`).
+    #[must_use]
+    pub const fn from_raw(raw: u8) -> Self {
+        match raw {
+            1 => Self::KernelSqPoll,
+            2 => Self::NvmeIoPoll,
+            _ => Self::InterruptDriven,
+        }
+    }
+
+    /// Returns the raw 8-bit discriminant of this [`IoUringPollMode`].
+    #[must_use]
+    pub const fn as_raw(self) -> u8 {
+        self as u8
+    }
+}
+
+/// 8-byte little-endian JSON header byte length prefix of a `.safetensors` checkpoint (`SafetensorsHeaderByteLen`).
+#[repr(transparent)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Display, From, Into)]
+#[display("safetensors_hdr_{_0}B")]
+pub struct SafetensorsHeaderByteLen(pub u64);
+
+impl SafetensorsHeaderByteLen {
+    /// Maximum sanity-bounded `.safetensors` JSON header size (`64 MiB`).
+    pub const MAX_HEADER_BYTES: u64 = 64 * 1024 * 1024;
+
+    /// Validates a parsed `.safetensors` JSON header byte length (`1..=64 MiB`).
+    ///
+    /// # Arguments
+    ///
+    /// * `file_path` - Path of the `.safetensors` file for diagnostics.
+    /// * `len` - Raw 64-bit little-endian header length.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LibTpuError::SafetensorsCheckpointFormatError`] if `len == 0` or `len > MAX_HEADER_BYTES`.
+    pub fn new_checked(file_path: &str, len: u64) -> LibTpuResult<Self> {
+        if len == 0 || len > Self::MAX_HEADER_BYTES {
+            return Err(LibTpuError::safetensors_checkpoint_format_error(
+                file_path.to_owned(),
+                len,
+                String::from("<header>"),
+                Self::MAX_HEADER_BYTES,
+                len,
+                format!("Safetensors header length {len} must be in 1..=67108864"),
+            ));
+        }
+        Ok(Self(len))
+    }
+
+    /// Returns the raw header byte length as `u64`.
+    #[must_use]
+    pub const fn as_u64(self) -> u64 {
+        self.0
+    }
+}
+
+/// Validated `[start, end)` relative payload byte span inside a `.safetensors` / `Orbax` shard (`CheckpointTensorByteSpan`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Display)]
+#[display("[{start}..{end})")]
+pub struct CheckpointTensorByteSpan {
+    /// Relative start offset (in bytes) from the end of the `.safetensors` JSON header.
+    pub start: u64,
+    /// Exclusive relative end offset (in bytes) from the end of the `.safetensors` JSON header.
+    pub end: u64,
+}
+
+impl CheckpointTensorByteSpan {
+    /// Validates a `[start, end)` checkpoint tensor byte span against `payload_bytes`.
+    ///
+    /// # Arguments
+    ///
+    /// * `file_path` - Checkpoint path for error diagnostics.
+    /// * `header_len` - Validated [`SafetensorsHeaderByteLen`].
+    /// * `tensor_name` - Tensor identifier inside the JSON header.
+    /// * `start` - Start byte offset relative to the data section.
+    /// * `end` - Exclusive end byte offset relative to the data section.
+    /// * `payload_bytes` - Total data-section byte length following the JSON header.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LibTpuError::SafetensorsCheckpointFormatError`] if `start > end` or `end > payload_bytes`.
+    pub fn new_checked(
+        file_path: &str,
+        header_len: SafetensorsHeaderByteLen,
+        tensor_name: &str,
+        start: u64,
+        end: u64,
+        payload_bytes: u64,
+    ) -> LibTpuResult<Self> {
+        if start > end || end > payload_bytes {
+            return Err(LibTpuError::safetensors_checkpoint_format_error(
+                file_path.to_owned(),
+                header_len.0,
+                tensor_name.to_owned(),
+                end.saturating_sub(start),
+                payload_bytes,
+                format!("invalid data_offsets [{start}, {end}) for payload of {payload_bytes}B"),
+            ));
+        }
+        Ok(Self { start, end })
+    }
+
+    /// Returns the byte length (`end - start`) of this tensor span.
+    #[must_use]
+    pub const fn byte_len(self) -> u64 {
+        self.end.saturating_sub(self.start)
+    }
+}
+
+/// Multi-chip tensor placement policy when streaming a checkpoint tensor into BAR2 HBM (`CheckpointShardPlacementSpec`).
+#[repr(u8)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Display)]
+pub enum CheckpointShardPlacementSpec {
+    /// Replicate the full tensor identically across all target chips (`0`).
+    #[default]
+    #[display("replicated_all_chips")]
+    ReplicatedAllChips = 0,
+    /// Partition contiguous outer rows (`axis = 0`) across `num_chips` (`1`).
+    #[display("row_sharded_axis0")]
+    RowShardedAxis0 = 1,
+    /// Partition columns (`axis = 1`) across `num_chips` (`2`).
+    #[display("column_sharded_axis1")]
+    ColumnShardedAxis1 = 2,
+}
+
+impl CheckpointShardPlacementSpec {
+    /// Decodes a raw 8-bit discriminant into [`CheckpointShardPlacementSpec`].
+    ///
+    /// # Arguments
+    ///
+    /// * `raw` - Raw placement discriminant (`0..=2`).
+    #[must_use]
+    pub const fn from_raw(raw: u8) -> Self {
+        match raw {
+            1 => Self::RowShardedAxis0,
+            2 => Self::ColumnShardedAxis1,
+            _ => Self::ReplicatedAllChips,
+        }
+    }
+
+    /// Returns the raw 8-bit discriminant of this [`CheckpointShardPlacementSpec`].
+    #[must_use]
+    pub const fn as_raw(self) -> u8 {
+        self as u8
+    }
+}
+
 #[cfg(test)]
 #[allow(clippy::cognitive_complexity, clippy::too_many_lines)]
 #[cfg_attr(coverage_nightly, coverage(off))]
@@ -1618,5 +1873,73 @@ mod tests {
         }
         assert!(DmaBufFd::new_valid(-1).is_err());
         assert_eq!(DmaBufFd::new_valid(7).map(DmaBufFd::as_raw_fd), Ok(7));
+
+        assert!(PcieAcsCapabilityFlags::empty().permits_direct_switch_p2p());
+        assert!(PcieAcsCapabilityFlags::SOURCE_VALIDATION.permits_direct_switch_p2p());
+        assert!(!PcieAcsCapabilityFlags::P2P_REQUEST_REDIRECT.permits_direct_switch_p2p());
+        assert!(
+            (PcieAcsCapabilityFlags::P2P_REQUEST_REDIRECT
+                | PcieAcsCapabilityFlags::DIRECT_TRANSLATED_P2P)
+                .permits_direct_switch_p2p()
+        );
+
+        let cmb = NvmeCmbBarOffset::from(0x4000_u64) + NvmeCmbBarOffset(16) - NvmeCmbBarOffset(16);
+        assert_eq!(cmb.as_u64(), 0x4000);
+        assert_eq!(u64::from(cmb), 0x4000);
+        assert_eq!(cmb.to_string(), "nvme_cmb+0x4000");
+
+        assert!(IoUringQueueDepth::new(0).is_err());
+        assert!(IoUringQueueDepth::new(3).is_err());
+        assert!(IoUringQueueDepth::new(8192).is_err());
+        let qd = IoUringQueueDepth::new(64).unwrap_or(IoUringQueueDepth(1));
+        assert_eq!(qd.as_u16(), 64);
+        assert_eq!(u16::from(qd), 64);
+        assert_eq!(IoUringQueueDepth::from(64_u16), qd);
+        assert_eq!(qd.to_string(), "uring_qd_64");
+
+        assert_eq!(IoUringPollMode::default(), IoUringPollMode::InterruptDriven);
+        for raw_pm in 0_u8..=3 {
+            let pm = IoUringPollMode::from_raw(raw_pm);
+            assert!(pm.as_raw() <= 2);
+            assert_ne!(pm.to_string(), "");
+        }
+
+        assert!(SafetensorsHeaderByteLen::new_checked("bad.safetensors", 0).is_err());
+        assert!(
+            SafetensorsHeaderByteLen::new_checked(
+                "bad.safetensors",
+                SafetensorsHeaderByteLen::MAX_HEADER_BYTES + 1
+            )
+            .is_err()
+        );
+        let shdr = SafetensorsHeaderByteLen::new_checked("ok.safetensors", 256)
+            .unwrap_or(SafetensorsHeaderByteLen(1));
+        assert_eq!(shdr.as_u64(), 256);
+        assert_eq!(u64::from(shdr), 256);
+        assert_eq!(SafetensorsHeaderByteLen::from(256_u64), shdr);
+        assert_ne!(shdr.to_string(), "");
+
+        assert!(
+            CheckpointTensorByteSpan::new_checked("ok.safetensors", shdr, "w", 64, 32, 128)
+                .is_err()
+        );
+        assert!(
+            CheckpointTensorByteSpan::new_checked("ok.safetensors", shdr, "w", 0, 256, 128)
+                .is_err()
+        );
+        let span = CheckpointTensorByteSpan::new_checked("ok.safetensors", shdr, "w", 0, 128, 128)
+            .unwrap_or(CheckpointTensorByteSpan { start: 0, end: 0 });
+        assert_eq!(span.byte_len(), 128);
+        assert_eq!(span.to_string(), "[0..128)");
+
+        assert_eq!(
+            CheckpointShardPlacementSpec::default(),
+            CheckpointShardPlacementSpec::ReplicatedAllChips
+        );
+        for raw_sp in 0_u8..=3 {
+            let sp = CheckpointShardPlacementSpec::from_raw(raw_sp);
+            assert!(sp.as_raw() <= 2);
+            assert_ne!(sp.to_string(), "");
+        }
     }
 }

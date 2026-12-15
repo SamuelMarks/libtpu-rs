@@ -54,6 +54,42 @@ const fn f32_to_bf16_bits_rne(val: f32) -> u16 {
     }
 }
 
+/// RAII byte buffer holding a memoized stationary `Slice` output registered via
+/// [`super::emulator::core_engine::refresh_slab_token`] so downstream contractions hit
+/// `PackedPanelCache` / `TLS_PACKED_PANEL_L1` without re-slicing or re-packing.
+#[derive(Debug)]
+struct RegisteredStationarySlice(Vec<u8>);
+
+impl RegisteredStationarySlice {
+    /// Registers `bytes` in the immutable HBM slab token table and returns a managed wrapper.
+    ///
+    /// # Arguments
+    ///
+    /// * `bytes` - Evaluated stationary `Slice` byte buffer.
+    fn new(bytes: Vec<u8>) -> Self {
+        super::emulator::core_engine::refresh_slab_token(&bytes);
+        Self(bytes)
+    }
+
+    /// Borrows the underlying byte slice.
+    #[inline]
+    fn as_slice(&self) -> &[u8] {
+        self.0.as_slice()
+    }
+}
+
+impl Drop for RegisteredStationarySlice {
+    fn drop(&mut self) {
+        super::emulator::core_engine::remove_slab_token(&self.0);
+    }
+}
+
+/// Thread-local memoized stationary `Slice` cache entry `((program_hash64, src_slab_tok, bundle_idx), slice_rc)`.
+type StationarySliceCacheSlot = Option<((u64, u64, usize), std::rc::Rc<RegisteredStationarySlice>)>;
+
+/// Maximum output byte size (`256 KiB`) eligible for stationary `Slice` memoization.
+const MAX_MEMOIZED_STATIONARY_SLICE_BYTES: usize = 262_144;
+
 /// Thread-local reusable vector arena (`ExecutionScratchPool`) eliminating per-instruction heap
 /// allocations across [`TpuCoreVmState::execute_compiled_program`].
 #[derive(Debug, Default)]
@@ -139,6 +175,8 @@ impl ExecutionScratchPool {
         {
             v.clear();
             self.bytes.push(v);
+        } else {
+            super::emulator::recycle_large_hbm_slab(v);
         }
     }
 
@@ -422,11 +460,11 @@ impl ExecutionScratchPool {
     }
 }
 
-/// Byte threshold (`8 MiB`) above which contiguous buffer copies partition across [`super::global_gemm_worker_pool`].
+/// Byte threshold (`8 MiB`) above which contiguous buffer copies partition across [`super::emulator::active_gemm_worker_pool`].
 pub(crate) const PARALLEL_MEMCPY_THRESHOLD_BYTES: usize = 8 * 1024 * 1024;
 
 /// Copies `copy_len = src.len().min(dst.len())` bytes from `src` into `dst`, partitioning `>= 8 MiB`
-/// transfers across [`super::global_gemm_worker_pool`] so multi-hundred-megabyte first-touch page faults
+/// transfers across [`super::emulator::active_gemm_worker_pool`] so multi-hundred-megabyte first-touch page faults
 /// and DRAM transfers saturate all local socket memory channels.
 ///
 /// # Arguments
@@ -441,17 +479,21 @@ pub(crate) fn copy_bytes_parallel_fast(src: &[u8], dst: &mut [u8]) {
     if n >= PARALLEL_MEMCPY_THRESHOLD_BYTES {
         let src_base = src.as_ptr() as usize;
         let dst_base = dst.as_mut_ptr() as usize;
-        super::global_gemm_worker_pool().execute_parallel_items(n, 1_048_576, |start, cnt| {
-            let len = cnt.min(n.saturating_sub(start));
-            // SAFETY: Each `(start, len)` chunk is disjoint and bounded within `[0..n)` of `src` and `dst`.
-            let (s_sub, d_sub) = unsafe {
-                (
-                    std::slice::from_raw_parts((src_base as *const u8).add(start), len),
-                    std::slice::from_raw_parts_mut((dst_base as *mut u8).add(start), len),
-                )
-            };
-            super::emulator::simd_microkernels::stream_copy_bytes_chunk(s_sub, d_sub);
-        });
+        super::emulator::active_gemm_worker_pool().execute_parallel_items(
+            n,
+            1_048_576,
+            |start, cnt| {
+                let len = cnt.min(n.saturating_sub(start));
+                // SAFETY: Each `(start, len)` chunk is disjoint and bounded within `[0..n)` of `src` and `dst`.
+                let (s_sub, d_sub) = unsafe {
+                    (
+                        std::slice::from_raw_parts((src_base as *const u8).add(start), len),
+                        std::slice::from_raw_parts_mut((dst_base as *mut u8).add(start), len),
+                    )
+                };
+                super::emulator::simd_microkernels::stream_copy_bytes_chunk(s_sub, d_sub);
+            },
+        );
     } else {
         let s_sub = src.get(..n).unwrap_or(&[]);
         let d_sub = dst.get_mut(..n).unwrap_or(&mut []);
@@ -510,6 +552,21 @@ impl TypedRegisterSlot {
         match self {
             Self::Bytes(v) => v.as_slice(),
             _ => &[],
+        }
+    }
+
+    /// Views the backing buffer of any [`TypedRegisterSlot`] variant directly as a zero-copy
+    /// native little-endian byte slice (`&[u8]`) without reallocating or copying.
+    #[inline]
+    #[must_use]
+    pub fn as_le_bytes_slice(&self) -> &[u8] {
+        match self {
+            Self::Bytes(v) => v.as_slice(),
+            Self::F32(v) => bytemuck::cast_slice::<f32, u8>(v),
+            Self::F64(v) => bytemuck::cast_slice::<f64, u8>(v),
+            Self::I32(v) => bytemuck::cast_slice::<i32, u8>(v),
+            Self::U32(v) => bytemuck::cast_slice::<u32, u8>(v),
+            Self::I64(v) => bytemuck::cast_slice::<i64, u8>(v),
         }
     }
 
@@ -744,9 +801,13 @@ impl TypedRegisterSlot {
     pub fn clone_pooled(&self, pool: &mut ExecutionScratchPool) -> Self {
         match self {
             Self::Bytes(b) => {
-                let mut out = pool.take_bytes(b.len());
-                out.extend_from_slice(b);
-                Self::Bytes(out)
+                if b.len() >= PARALLEL_MEMCPY_THRESHOLD_BYTES {
+                    Self::Bytes(super::emulator::copy_slice_to_uninit_large_hbm_slab(b))
+                } else {
+                    let mut out = pool.take_bytes(b.len());
+                    out.extend_from_slice(b);
+                    Self::Bytes(out)
+                }
             }
             Self::F32(v) => {
                 let mut out = pool.take_f32(v.len());
@@ -2607,6 +2668,39 @@ impl TpuCoreVmState {
         });
     }
 
+    /// Evaluates a contiguous span of [`TpuInstructionBundle`]s directly on an already-live
+    /// [`TypedRegisterSlot`] register slice using the thread-local [`ExecutionScratchPool`],
+    /// keeping `F32` / integer register vectors resident across multi-collective SPMD barriers.
+    ///
+    /// # Arguments
+    ///
+    /// * `bundles` - Contiguous instruction bundle span to evaluate.
+    /// * `base_b_idx` - Global bundle start index of `bundles` within the parent schedule.
+    /// * `default_elem_type` - Fallback [`ElementType`].
+    /// * `typed_regs` - Mutable [`TypedRegisterSlot`] register slice kept live across spans.
+    /// * `last_result` - Mutable fallback output byte buffer.
+    /// * `slot_last_uses` - Optional per-slot global final-consumer bundle index table.
+    pub fn step_bundles_on_typed_registers_span(
+        &mut self,
+        bundles: &[TpuInstructionBundle],
+        base_b_idx: usize,
+        default_elem_type: ElementType,
+        typed_regs: &mut [TypedRegisterSlot],
+        last_result: &mut Vec<u8>,
+        slot_last_uses: Option<&[usize]>,
+    ) {
+        ExecutionScratchPool::with_thread_local(|pool| {
+            self.step_typed_bundle_list_with_liveness(
+                bundles,
+                default_elem_type,
+                typed_regs,
+                pool,
+                last_result,
+                slot_last_uses.map(|lu| (base_b_idx, lu)),
+            );
+        });
+    }
+
     /// Writes `new_slot` into `typed_regs[dst_slot]`, recycling any previous slot buffer into `pool`.
     ///
     /// # Arguments
@@ -2761,6 +2855,7 @@ impl TpuCoreVmState {
             iota_counters: true,
         };
         let attr = bundle.attrs.prng_fusion.as_ref().unwrap_or(&default_attr);
+        let part_xor = bundle.attrs.prng_stream_mode.is_partitionable_xor();
         let result_slot = match attr {
             RngDistributionFusionAttr::RawBits {
                 key_mode,
@@ -2772,10 +2867,11 @@ impl TpuCoreVmState {
                 let cap = (*output_elems).max(half_lanes.saturating_mul(2));
                 let mut words = pool.take_u32(cap);
                 words.resize(cap, 0_u32);
-                SimulatedTpuHal::eval_threefry2x32_iota_planar_u32(
+                SimulatedTpuHal::eval_threefry2x32_stream_u32(
                     key,
                     *half_lanes,
                     *output_elems,
+                    part_xor,
                     &mut words,
                 );
                 words.truncate(*output_elems);
@@ -2790,8 +2886,8 @@ impl TpuCoreVmState {
                 let total = num_keys.saturating_mul(2);
                 let mut words = pool.take_u32(total);
                 words.resize(total, 0_u32);
-                SimulatedTpuHal::eval_threefry2x32_iota_planar_u32(
-                    key, *num_keys, total, &mut words,
+                SimulatedTpuHal::eval_threefry2x32_key_split_u32(
+                    key, *num_keys, part_xor, &mut words,
                 );
                 if *convert_to_f32 {
                     let mut floats = pool.take_f32(total);
@@ -2839,13 +2935,14 @@ impl TpuCoreVmState {
                 );
                 let mut out = pool.take_f32(*output_elems);
                 out.resize(*output_elems, 0.0_f32);
-                SimulatedTpuHal::eval_threefry2x32_uniform_f32(
+                SimulatedTpuHal::eval_threefry2x32_uniform_f32_mode(
                     key,
                     *half_lanes,
                     *output_elems,
                     *mantissa_shift,
                     minval,
                     maxval,
+                    part_xor,
                     &mut out,
                 );
                 TypedRegisterSlot::F32(out)
@@ -2859,10 +2956,11 @@ impl TpuCoreVmState {
                 let key = Self::decode_prng_key_typed(*key_mode, &bundle.operand_slots, typed_regs);
                 let mut out = pool.take_f32(*output_elems);
                 out.resize(*output_elems, 0.0_f32);
-                SimulatedTpuHal::eval_threefry2x32_normal_f32(
+                SimulatedTpuHal::eval_threefry2x32_normal_f32_mode(
                     key,
                     *half_lanes,
                     *output_elems,
+                    part_xor,
                     &mut out,
                 );
                 TypedRegisterSlot::F32(out)
@@ -2892,12 +2990,13 @@ impl TpuCoreVmState {
                 });
                 let mut out = pool.take_i32(*output_elems);
                 out.resize(*output_elems, 0_i32);
-                SimulatedTpuHal::eval_threefry2x32_randint_i32(
+                SimulatedTpuHal::eval_threefry2x32_randint_i32_mode(
                     key,
                     *half_lanes,
                     *output_elems,
                     minval,
                     maxval,
+                    part_xor,
                     &mut out,
                 );
                 TypedRegisterSlot::I32(out)
@@ -3423,11 +3522,19 @@ impl TpuCoreVmState {
                     ElementType::Bf16 | ElementType::F8E4M3Fn,
                 ) => {
                     let fast_opt = if in_et == ElementType::F32
+                        && out_et == ElementType::Bf16
                         && matches!(typed_regs[s0], TypedRegisterSlot::F32(_))
                     {
-                        let raw_f32 =
-                            bytemuck::cast_slice::<f32, u8>(typed_regs[s0].as_f32_slice());
-                        super::emulator::try_convert_fast_float_bytes(in_et, out_et, raw_f32)
+                        let src_f32 = typed_regs[s0].as_f32_slice();
+                        let out_len = src_f32.len().saturating_mul(2);
+                        let mut out_b = pool.take_bytes(out_len);
+                        out_b.resize(out_len, 0_u8);
+                        super::emulator::quantize_f32_slice_to_bf16_bytes_with_isa(
+                            src_f32,
+                            &mut out_b,
+                            super::emulator::SimdIsaLevel::detect_host(),
+                        );
+                        Some(out_b)
                     } else {
                         typed_regs[s0].ensure_bytes_in_place(pool);
                         let raw = typed_regs[s0].as_bytes_slice();
@@ -3447,33 +3554,46 @@ impl TpuCoreVmState {
         }
 
         if bundle.opcode == TpuOpCode::Transpose
-            && in_et == ElementType::F32
-            && out_et == ElementType::F32
+            && in_et == out_et
             && let Some(in_sh) = bundle.attrs.input_shapes.first()
             && in_sh.dims.len() == 2
             && bundle.attrs.permutation == [1, 0]
-            && typed_regs[s0].promote_to_f32_in_place(pool)
         {
-            let src = typed_regs[s0].as_f32_slice();
             let rows = usize::try_from(in_sh.dims[0]).unwrap_or(0);
             let cols = usize::try_from(in_sh.dims[1]).unwrap_or(0);
-            if rows * cols == src.len() {
-                let mut out = pool.take_f32(src.len());
-                out.resize(src.len(), 0.0_f32);
-                for r in 0..rows {
-                    for c in 0..cols {
-                        out[c * rows + r] = src[r * cols + c];
-                    }
+            if in_et == ElementType::F32 && typed_regs[s0].promote_to_f32_in_place(pool) {
+                let src = typed_regs[s0].as_f32_slice();
+                if rows.saturating_mul(cols) == src.len() {
+                    let mut out = pool.take_zeroed_f32(src.len());
+                    super::emulator::transpose_2d_f32_into(src, rows, cols, &mut out);
+                    self.pc = bundle.pc_offset;
+                    self.cycles_executed = self.cycles_executed.saturating_add(1);
+                    Self::store_typed_slot(
+                        typed_regs,
+                        bundle.output_slot,
+                        TypedRegisterSlot::F32(out),
+                        pool,
+                    );
+                    return true;
                 }
-                self.pc = bundle.pc_offset;
-                self.cycles_executed = self.cycles_executed.saturating_add(1);
-                Self::store_typed_slot(
-                    typed_regs,
-                    bundle.output_slot,
-                    TypedRegisterSlot::F32(out),
-                    pool,
-                );
-                return true;
+            } else if matches!(in_et.byte_size(), 1 | 2 | 4 | 8) {
+                let eb = in_et.byte_size();
+                typed_regs[s0].ensure_bytes_in_place(pool);
+                let raw = typed_regs[s0].as_bytes_slice();
+                if rows.saturating_mul(cols).saturating_mul(eb) == raw.len() {
+                    let transposed =
+                        super::emulator::transpose_2d_fixed_elem_bytes(raw, rows, cols, eb)
+                            .unwrap_or_default();
+                    self.pc = bundle.pc_offset;
+                    self.cycles_executed = self.cycles_executed.saturating_add(1);
+                    Self::store_typed_slot(
+                        typed_regs,
+                        bundle.output_slot,
+                        TypedRegisterSlot::Bytes(transposed),
+                        pool,
+                    );
+                    return true;
+                }
             }
         }
 
@@ -3625,36 +3745,45 @@ impl TpuCoreVmState {
         }
 
         if bundle.opcode == TpuOpCode::Slice
-            && in_et == ElementType::F32
-            && out_et == ElementType::F32
+            && in_et == out_et
+            && matches!(in_et, ElementType::F32 | ElementType::Bf16)
             && bundle.attrs.slice_starts.len() == 2
             && bundle.attrs.slice_limits.len() == 2
             && bundle.attrs.slice_strides.iter().all(|&st| st <= 1)
             && let Some(in_sh) = bundle.attrs.input_shapes.first()
             && in_sh.dims.len() == 2
-            && typed_regs[s0].promote_to_f32_in_place(pool)
         {
-            let src = typed_regs[s0].as_f32_slice();
             let in_r = usize::try_from(in_sh.dims[0]).unwrap_or(0);
             let in_c = usize::try_from(in_sh.dims[1]).unwrap_or(0);
             let r0 = bundle.attrs.slice_starts[0].min(in_r);
             let r1 = bundle.attrs.slice_limits[0].min(in_r).max(r0);
             let c0 = bundle.attrs.slice_starts[1].min(in_c);
             let c1 = bundle.attrs.slice_limits[1].min(in_c).max(c0);
-            let mut out = pool.take_f32((r1 - r0) * (c1 - c0));
-            for r in r0..r1 {
-                if let Some(sl) = src.get(r * in_c + c0..r * in_c + c1) {
-                    out.extend_from_slice(sl);
+            let sliced_slot = if in_et == ElementType::Bf16 {
+                let src = typed_regs[s0].as_le_bytes_slice();
+                let row_bytes = in_c * 2;
+                let mut out = pool.take_bytes((r1 - r0) * (c1 - c0) * 2);
+                for r in r0..r1 {
+                    if let Some(sl) = src.get(r * row_bytes + c0 * 2..r * row_bytes + c1 * 2) {
+                        out.extend_from_slice(sl);
+                    }
                 }
-            }
+                TypedRegisterSlot::Bytes(out)
+            } else if typed_regs[s0].promote_to_f32_in_place(pool) {
+                let src = typed_regs[s0].as_f32_slice();
+                let mut out = pool.take_f32((r1 - r0) * (c1 - c0));
+                for r in r0..r1 {
+                    if let Some(sl) = src.get(r * in_c + c0..r * in_c + c1) {
+                        out.extend_from_slice(sl);
+                    }
+                }
+                TypedRegisterSlot::F32(out)
+            } else {
+                return false;
+            };
             self.pc = bundle.pc_offset;
             self.cycles_executed = self.cycles_executed.saturating_add(1);
-            Self::store_typed_slot(
-                typed_regs,
-                bundle.output_slot,
-                TypedRegisterSlot::F32(out),
-                pool,
-            );
+            Self::store_typed_slot(typed_regs, bundle.output_slot, sliced_slot, pool);
             return true;
         }
 
@@ -4570,7 +4699,7 @@ impl TpuCoreVmState {
     }
 
     /// Evaluates [`crate::compiler::TpuOpCode::DotGeneralF32`] for all rank-2 (`[1]x[0]`, `[0]x[0]`,
-    /// `[1]x[1]`, `[0]x[1]`) and rank-3 `[0]`-batched `F32` contractions via packed SIMD GEMM,
+    /// `[1]x[1]`, `[0]x[1]`) and rank-3 `[0]`-batched `F32` and `BF16` contractions via packed SIMD GEMM,
     /// including fused [`crate::types::FusionKind::OutputDotEpilogue`] chains when attached.
     ///
     /// # Arguments
@@ -4589,8 +4718,12 @@ impl TpuCoreVmState {
         typed_regs: &mut [TypedRegisterSlot],
         pool: &mut ExecutionScratchPool,
     ) -> bool {
-        if in_et != ElementType::F32
+        if !matches!(in_et, ElementType::F32 | ElementType::Bf16)
             || out_et != ElementType::F32
+            || !matches!(
+                bundle.attrs.precision_mode,
+                crate::types::PrecisionMode::DefaultBf16 | crate::types::PrecisionMode::HighestF32
+            )
             || bundle.operand_slots.len() < 2
             || bundle.attrs.input_shapes.len() < 2
             || bundle.operand_slots.iter().any(|&s| s >= typed_regs.len())
@@ -4604,7 +4737,7 @@ impl TpuCoreVmState {
         let s_rhs = bundle.operand_slots[1];
         let lhs_sh = &bundle.attrs.input_shapes[0];
         let rhs_sh = &bundle.attrs.input_shapes[1];
-        if lhs_sh.element_type != ElementType::F32 || rhs_sh.element_type != ElementType::F32 {
+        if lhs_sh.element_type != in_et || rhs_sh.element_type != in_et {
             return false;
         }
 
@@ -4680,7 +4813,7 @@ impl TpuCoreVmState {
                 .input_shapes
                 .get(idx)
                 .map_or(ElementType::F32, |s| s.element_type);
-            if et == ElementType::Pred {
+            if matches!(et, ElementType::Bf16 | ElementType::Pred) {
                 typed_regs[slot].ensure_bytes_in_place(pool);
             } else if !typed_regs[slot].promote_to_f32_in_place(pool) {
                 return false;
@@ -4688,53 +4821,39 @@ impl TpuCoreVmState {
         }
 
         let gemm_out = {
-            let lhs_raw = typed_regs[s_lhs].as_f32_slice();
-            let rhs_raw = typed_regs[s_rhs].as_f32_slice();
-            if lhs_raw.len() != batch * m * k || rhs_raw.len() != batch * k * n {
+            let elem_bytes = if in_et == ElementType::Bf16 { 2 } else { 4 };
+            let lhs_raw = typed_regs[s_lhs].as_le_bytes_slice();
+            let rhs_raw = typed_regs[s_rhs].as_le_bytes_slice();
+            let out_len = batch * m * n;
+            if lhs_raw.len() != batch * m * k * elem_bytes
+                || rhs_raw.len() != batch * k * n * elem_bytes
+            {
                 return false;
             }
-            let mut lhs_tr_buf = Vec::new();
-            let lhs_canon: &[f32] = if tr_lhs {
-                lhs_tr_buf = pool.take_f32(batch * m * k);
-                lhs_tr_buf.resize(batch * m * k, 0.0_f32);
-                for b in 0..batch {
-                    let off = b * m * k;
-                    for r in 0..k {
-                        for c in 0..m {
-                            lhs_tr_buf[off + c * k + r] = lhs_raw[off + r * m + c];
-                        }
-                    }
-                }
-                &lhs_tr_buf
-            } else {
-                lhs_raw
-            };
-            let mut rhs_tr_buf = Vec::new();
-            let rhs_canon: &[f32] = if tr_rhs {
-                rhs_tr_buf = pool.take_f32(batch * k * n);
-                rhs_tr_buf.resize(batch * k * n, 0.0_f32);
-                for b in 0..batch {
-                    let off = b * k * n;
-                    for r in 0..n {
-                        for c in 0..k {
-                            rhs_tr_buf[off + c * n + r] = rhs_raw[off + r * k + c];
-                        }
-                    }
-                }
-                &rhs_tr_buf
-            } else {
-                rhs_raw
-            };
-            let eff_mode = bundle.attrs.precision_mode;
-            let out = super::emulator::tiled_gemm::batched_tiled_gemm_f32_with_precision(
-                lhs_canon, rhs_canon, batch, m, k, n, eff_mode, None,
+            let mut out = pool.take_f32(out_len);
+            out.resize(out_len, 0.0_f32);
+            super::emulator::tiled_gemm::batched_strided_gemm_bytes_into_f32(
+                in_et,
+                lhs_raw,
+                rhs_raw,
+                batch,
+                m,
+                k,
+                n,
+                [
+                    m * k,
+                    if tr_lhs { 1 } else { k },
+                    if tr_lhs { m } else { 1 },
+                ],
+                [
+                    k * n,
+                    if tr_rhs { 1 } else { n },
+                    if tr_rhs { k } else { 1 },
+                ],
+                bundle.attrs.precision_mode,
+                None,
+                &mut out,
             );
-            if tr_lhs {
-                pool.recycle_f32(lhs_tr_buf);
-            }
-            if tr_rhs {
-                pool.recycle_f32(rhs_tr_buf);
-            }
             out
         };
 
@@ -5836,7 +5955,7 @@ impl TpuCoreVmState {
     /// * `bundles` - Top-level lowered [`TpuInstructionBundle`] sequence.
     /// * `output_slots` - Live-out program result slots.
     /// * `total_slots` - Total register slot count.
-    fn compute_top_level_slot_last_uses(
+    pub(crate) fn compute_top_level_slot_last_uses(
         bundles: &[TpuInstructionBundle],
         output_slots: &[usize],
         total_slots: usize,
@@ -5902,7 +6021,7 @@ impl TpuCoreVmState {
     }
 
     /// Evaluates a slice of [`TpuInstructionBundle`]s across `typed_regs` backed by `pool`,
-    /// immediately recycling dead SSA [`TypedRegisterSlot`] buffers into `pool` when `slot_last_uses`
+    /// immediately recycling dead SSA [`TypedRegisterSlot`] buffers into `pool` when `slot_liveness`
     /// indicates a slot's final consumer has retired.
     ///
     /// # Arguments
@@ -5912,8 +6031,8 @@ impl TpuCoreVmState {
     /// * `typed_regs` - Mutable [`TypedRegisterSlot`] register file.
     /// * `pool` - Thread-local [`ExecutionScratchPool`].
     /// * `last_result` - Mutable fallback output byte buffer.
-    /// * `slot_last_uses` - Optional per-slot final-consumer bundle index table.
-    #[allow(clippy::indexing_slicing)]
+    /// * `slot_liveness` - Optional `(base_bundle_index, slot_last_uses)` liveness descriptor.
+    #[allow(clippy::indexing_slicing, clippy::too_many_lines)]
     fn step_typed_bundle_list_with_liveness(
         &mut self,
         bundles: &[TpuInstructionBundle],
@@ -5921,9 +6040,14 @@ impl TpuCoreVmState {
         typed_regs: &mut [TypedRegisterSlot],
         pool: &mut ExecutionScratchPool,
         last_result: &mut Vec<u8>,
-        slot_last_uses: Option<&[usize]>,
+        slot_liveness: Option<(usize, &[usize])>,
     ) {
+        let (base_b_idx, slot_last_uses) = match slot_liveness {
+            Some((base, lu)) => (base, Some(lu)),
+            None => (0_usize, None),
+        };
         for (b_idx, bundle) in bundles.iter().enumerate() {
+            let global_b_idx = base_b_idx + b_idx;
             if bundle.opcode == crate::compiler::TpuOpCode::While
                 && !bundle.attrs.while_state_slots.is_empty()
                 && bundle.attrs.sub_computations.len() >= 2
@@ -5950,17 +6074,57 @@ impl TpuCoreVmState {
                 );
                 continue;
             }
-            if !self.try_step_typed_bundle(bundle, default_elem_type, typed_regs, pool) {
-                for &slot in &bundle.operand_slots {
-                    if let Some(reg) = typed_regs.get_mut(slot) {
-                        reg.ensure_bytes_in_place(pool);
-                    }
+            let pt_src = bundle.operand_slots.first().copied().unwrap_or(usize::MAX);
+            let is_typed_passthrough = bundle.attrs.extra_output_shapes.is_empty()
+                && bundle.attrs.fused_dag.is_none()
+                && bundle.operand_slots.len() == 1
+                && pt_src < typed_regs.len()
+                && bundle.output_slot < typed_regs.len()
+                && (matches!(
+                    bundle.opcode,
+                    crate::compiler::TpuOpCode::Reshape
+                        | crate::compiler::TpuOpCode::Identity
+                        | crate::compiler::TpuOpCode::OutboundDma
+                        | crate::compiler::TpuOpCode::WaitDma
+                ) || (bundle.opcode == crate::compiler::TpuOpCode::CustomCall
+                    && matches!(
+                        bundle.attrs.custom_call_target.as_str(),
+                        "Sharding"
+                            | "SPMDFullToShardShape"
+                            | "SPMDShardToFullShape"
+                            | "xla.sdy.GlobalToLocalShape"
+                            | "xla.sdy.LocalToGlobalShape"
+                    )))
+                && bundle
+                    .attrs
+                    .input_shapes
+                    .first()
+                    .zip(bundle.attrs.output_shape.as_ref())
+                    .is_none_or(|(i_sh, o_sh)| {
+                        i_sh.element_type == o_sh.element_type
+                            && i_sh.unpadded_byte_size() == o_sh.unpadded_byte_size()
+                    });
+            if is_typed_passthrough {
+                self.pc = bundle.pc_offset;
+                self.cycles_executed = self.cycles_executed.saturating_add(1);
+                if pt_src != bundle.output_slot {
+                    let can_move =
+                        slot_last_uses.and_then(|lu| lu.get(pt_src)).copied() == Some(global_b_idx);
+                    let next_slot = if can_move {
+                        std::mem::take(&mut typed_regs[pt_src])
+                    } else {
+                        typed_regs[pt_src].clone_pooled(pool)
+                    };
+                    Self::store_typed_slot(typed_regs, bundle.output_slot, next_slot, pool);
                 }
+                continue;
+            }
+            if !self.try_step_typed_bundle(bundle, default_elem_type, typed_regs, pool) {
                 let mut op_slices: Vec<&[u8]> = Vec::with_capacity(bundle.operand_slots.len());
                 for &slot in &bundle.operand_slots {
                     let slice = typed_regs
                         .get(slot)
-                        .map_or(&[][..], TypedRegisterSlot::as_bytes_slice);
+                        .map_or(&[][..], TypedRegisterSlot::as_le_bytes_slice);
                     op_slices.push(slice);
                 }
                 if bundle.attrs.extra_output_shapes.is_empty() {
@@ -6009,7 +6173,7 @@ impl TpuCoreVmState {
                 let extra_end = bundle.output_slot + bundle.attrs.extra_output_shapes.len();
                 for &op_slot in &bundle.operand_slots {
                     if (op_slot < bundle.output_slot || op_slot > extra_end)
-                        && last_uses.get(op_slot) == Some(&b_idx)
+                        && last_uses.get(op_slot) == Some(&global_b_idx)
                         && let Some(dead_reg) = typed_regs.get_mut(op_slot)
                     {
                         let dead = std::mem::take(dead_reg);
@@ -6079,7 +6243,7 @@ impl TpuCoreVmState {
                 &mut typed_regs,
                 pool,
                 &mut last_result,
-                Some(&slot_last_uses),
+                Some((0, &slot_last_uses)),
             );
 
             if needs_fallback && last_result.is_empty() {
@@ -6220,7 +6384,10 @@ impl TpuCoreVmState {
                 | TpuOpCode::Abs
                 | TpuOpCode::NegF32
                 | TpuOpCode::Logistic
-                | TpuOpCode::Erf => true,
+                | TpuOpCode::Erf
+                | TpuOpCode::ReduceSumF32
+                | TpuOpCode::ReduceMax
+                | TpuOpCode::ReduceMin => true,
                 TpuOpCode::Iota => {
                     matches!(
                         out_et,
@@ -6233,7 +6400,13 @@ impl TpuCoreVmState {
                         .input_shapes
                         .first()
                         .map_or(out_et, |s| s.element_type);
-                    b.attrs.fused_dag.is_none()
+                    let dag_ok = b.attrs.fused_dag.as_ref().is_none_or(|d| {
+                        out_et == ElementType::F32
+                            && d.kind == crate::types::FusionKind::OutputDotEpilogue
+                            && !d.ops.is_empty()
+                    });
+                    dag_ok
+                        && b.attrs.ironwood_mx_dot.is_none()
                         && matches!(
                             (in_et, out_et),
                             (
@@ -6264,7 +6437,7 @@ impl TpuCoreVmState {
                         ) | (ElementType::S32 | ElementType::U32, ElementType::F32)
                     )
                 }
-                TpuOpCode::Slice => (out_et.bit_size() % 8) == 0,
+                TpuOpCode::Slice | TpuOpCode::Transpose => (out_et.bit_size() % 8) == 0,
                 TpuOpCode::CustomCall => matches!(
                     b.attrs.custom_call_target.as_str(),
                     "Sharding"
@@ -6276,6 +6449,32 @@ impl TpuCoreVmState {
                 _ => false,
             }
         })
+    }
+
+    /// Returns `true` when zero-copy borrowed-slice execution should be preferred over the pooled
+    /// [`TypedRegisterSlot`] SIMD VM — specifically when `program` contains a fused huge-slab op
+    /// (`SparseCoreEmbeddingUpdateFused`, `SlicedDiagonalDot`, `FlashAttentionFused`) or borrows at
+    /// least one `>= 64 KiB` parameter (`max_input_bytes >= 65_536`).
+    ///
+    /// # Arguments
+    ///
+    /// * `program` - Candidate [`CompiledProgram`].
+    /// * `max_input_bytes` - Largest parameter byte extent for the current invocation.
+    #[must_use]
+    pub fn prefers_borrowed_slice_execution(
+        program: &CompiledProgram,
+        max_input_bytes: usize,
+    ) -> bool {
+        let has_slab_or_fused_op = max_input_bytes >= 65_536
+            || program.instruction_bundles.iter().any(|b| {
+                matches!(
+                    b.opcode,
+                    crate::compiler::TpuOpCode::SparseCoreEmbeddingUpdateFused
+                        | crate::compiler::TpuOpCode::SlicedDiagonalDot
+                        | crate::compiler::TpuOpCode::FlashAttentionFused
+                )
+            });
+        has_slab_or_fused_op && Self::can_execute_program_with_borrowed_slices(program)
     }
 
     /// Executes a [`CompiledProgram`] directly over borrowed input byte slices (`input_slices`),
@@ -6340,6 +6539,9 @@ impl TpuCoreVmState {
         let max_slot = Self::max_slot_in_bundles(&program.instruction_bundles)
             .max(program.output_slots.iter().copied().max().unwrap_or(0));
         let reg_len = (max_slot + 2).max(input_slices.len());
+        let mut held_stationary_slices: smallvec::SmallVec<
+            [std::rc::Rc<RegisteredStationarySlice>; 4],
+        > = smallvec::SmallVec::new();
         let mut reg_borrowed: Vec<std::borrow::Cow<'_, [u8]>> = Vec::with_capacity(reg_len);
         for &sl in input_slices {
             reg_borrowed.push(std::borrow::Cow::Borrowed(sl));
@@ -6349,8 +6551,8 @@ impl TpuCoreVmState {
         let mut pending_in_place: Vec<PendingInPlaceSparseCoreMutation> = Vec::new();
         let mut in_place_out_mask = vec![false; output_count];
         let mut last_slot: Option<usize> = None;
-        let (elide_splat_bcast, last_use_b_idx, deferred_b_mask, probed_step_plans) =
-            Self::compute_borrowed_exec_plan(program, input_slices.len(), reg_len);
+        let plan_rc = Self::resolve_borrowed_exec_plan(program, input_slices.len(), reg_len);
+        let (elide_splat_bcast, last_use_b_idx, deferred_b_mask, probed_step_plans) = &*plan_rc;
 
         for (b_idx, bundle) in program.instruction_bundles.iter().enumerate() {
             if deferred_b_mask.get(b_idx).copied().unwrap_or(false) {
@@ -6413,6 +6615,61 @@ impl TpuCoreVmState {
                     let mut out_opt = Some(moved_cow);
                     for dst in reg_borrowed.iter_mut().skip(bundle.output_slot).take(1) {
                         *dst = out_opt.take().unwrap_or_default();
+                        last_slot = Some(bundle.output_slot);
+                    }
+                    continue;
+                }
+            }
+
+            if bundle.opcode == crate::compiler::TpuOpCode::Slice
+                && let Some(&src_slot) = bundle.operand_slots.first()
+                && let Some(std::borrow::Cow::Borrowed(src_sl)) = reg_borrowed.get(src_slot)
+            {
+                let src_borrowed = *src_sl;
+                if let Some(sub_sl) =
+                    Self::try_contiguous_leading_slice(src_borrowed, &bundle.attrs)
+                {
+                    self.pc = bundle.pc_offset;
+                    self.cycles_executed = self.cycles_executed.saturating_add(1);
+                    for dst in reg_borrowed.iter_mut().skip(bundle.output_slot).take(1) {
+                        *dst = std::borrow::Cow::Borrowed(sub_sl);
+                        last_slot = Some(bundle.output_slot);
+                    }
+                    continue;
+                }
+                let out_bytes = bundle
+                    .attrs
+                    .output_shape
+                    .as_ref()
+                    .map_or(usize::MAX, |s| s.unpadded_byte_size().0);
+                if program.sealed_resident_hash64 != 0
+                    && out_bytes <= MAX_MEMOIZED_STATIONARY_SLICE_BYTES
+                    && let Some(src_tok) =
+                        super::emulator::core_engine::lookup_immutable_hbm_slab_token(src_borrowed)
+                {
+                    let bundle_et = bundle
+                        .attrs
+                        .output_shape
+                        .as_ref()
+                        .map_or(default_et, |s| s.element_type);
+                    let memo_rc = Self::resolve_stationary_borrowed_slice(
+                        program.sealed_resident_hash64,
+                        src_tok,
+                        b_idx,
+                        bundle,
+                        bundle_et,
+                        src_borrowed,
+                    );
+                    let ptr_len = (memo_rc.as_slice().as_ptr(), memo_rc.as_slice().len());
+                    held_stationary_slices.push(memo_rc);
+                    // SAFETY: `memo_rc` is retained inside `held_stationary_slices`, which is
+                    // declared before `reg_borrowed` and never mutated in place (`Rc<Vec<u8>>` heap
+                    // storage does not move when `SmallVec` grows), so `(ptr, len)` outlives `reg_borrowed`.
+                    let memo_sl = unsafe { std::slice::from_raw_parts(ptr_len.0, ptr_len.1) };
+                    self.pc = bundle.pc_offset;
+                    self.cycles_executed = self.cycles_executed.saturating_add(1);
+                    for dst in reg_borrowed.iter_mut().skip(bundle.output_slot).take(1) {
+                        *dst = std::borrow::Cow::Borrowed(memo_sl);
                         last_slot = Some(bundle.output_slot);
                     }
                     continue;
@@ -6733,6 +6990,133 @@ impl TpuCoreVmState {
             probe_raw,
             reduce_op,
         )
+    }
+
+    /// Returns a zero-copy byte sub-slice of `src_sl` when `attrs` describes a unit-stride
+    /// leading-axis slice (`[start0..limit0, 0..d1, ..., 0..dk]`) over byte-aligned elements.
+    ///
+    /// # Arguments
+    ///
+    /// * `src_sl` - Contiguous source operand byte slice.
+    /// * `attrs` - `Slice` [`crate::compiler::InstructionAttrs`].
+    fn try_contiguous_leading_slice<'a>(
+        src_sl: &'a [u8],
+        attrs: &crate::compiler::InstructionAttrs,
+    ) -> Option<&'a [u8]> {
+        let in_sh = attrs.input_shapes.first()?;
+        let out_sh = attrs.output_shape.as_ref()?;
+        let elem_bits = in_sh.element_type.bit_size();
+        let lead_dim = usize::try_from(*in_sh.dims.first()?).ok()?.max(1);
+        let start0 = *attrs.slice_starts.first()?;
+        let limit0 = *attrs.slice_limits.first()?;
+        let is_contiguous_rows = attrs.slice_starts.len() == in_sh.dims.len()
+            && attrs.slice_limits.len() == in_sh.dims.len()
+            && attrs.slice_strides.iter().all(|&s| s == 1)
+            && in_sh.element_type == out_sh.element_type
+            && elem_bits >= 8
+            && start0 <= limit0
+            && limit0 <= lead_dim
+            && in_sh
+                .dims
+                .iter()
+                .skip(1)
+                .zip(attrs.slice_starts.iter().skip(1))
+                .zip(attrs.slice_limits.iter().skip(1))
+                .all(|((&d, &st), &lim)| st == 0 && i64::try_from(lim).ok() == Some(d));
+        if !is_contiguous_rows {
+            return None;
+        }
+        let row_bytes = (in_sh.element_count() / lead_dim) * (elem_bits / 8);
+        src_sl.get(start0 * row_bytes..limit0 * row_bytes)
+    }
+
+    /// Evaluates or fetches from a 16-slot thread-local cache an immutable non-contiguous `Slice`
+    /// over a stationary HBM slab (`src_tok`), registering its output slab token for GEMM panel hits.
+    ///
+    /// # Arguments
+    ///
+    /// * `program_hash64` - Non-zero sealed program hash (`CompiledProgram::sealed_resident_hash64`).
+    /// * `src_tok` - Source [`super::emulator::core_engine::lookup_immutable_hbm_slab_token`] ID.
+    /// * `b_idx` - Instruction bundle index within `program.instruction_bundles`.
+    /// * `bundle` - `Slice` [`TpuInstructionBundle`].
+    /// * `bundle_et` - Output [`ElementType`].
+    /// * `src_sl` - Borrowed source HBM byte slice.
+    fn resolve_stationary_borrowed_slice(
+        program_hash64: u64,
+        src_tok: u64,
+        b_idx: usize,
+        bundle: &TpuInstructionBundle,
+        bundle_et: ElementType,
+        src_sl: &[u8],
+    ) -> std::rc::Rc<RegisteredStationarySlice> {
+        thread_local! {
+            /// Direct-mapped 16-slot thread-local cache of stationary `Slice` outputs.
+            static SLICE_TLS_CACHE: RefCell<[StationarySliceCacheSlot; 16]> =
+                const { RefCell::new([const { None }; 16]) };
+        }
+        let key = (program_hash64, src_tok, b_idx);
+        let slot_idx =
+            usize::try_from((program_hash64 ^ src_tok ^ u64::try_from(b_idx).unwrap_or(0)) & 15)
+                .unwrap_or(0);
+        SLICE_TLS_CACHE.with(|cell| {
+            if let Some(Some((cached_key, cached_rc))) = cell.borrow().get(slot_idx)
+                && *cached_key == key
+            {
+                return std::rc::Rc::clone(cached_rc);
+            }
+            let built = std::rc::Rc::new(RegisteredStationarySlice::new(
+                SimulatedTpuHal::eval_bundle_with_attrs(bundle, bundle_et, &[src_sl]),
+            ));
+            for slot in cell.borrow_mut().iter_mut().skip(slot_idx).take(1) {
+                *slot = Some((key, std::rc::Rc::clone(&built)));
+            }
+            built
+        })
+    }
+
+    /// Resolves (and memoizes in thread-local storage for sealed resident programs) the borrowed
+    /// register execution plan computed by [`Self::compute_borrowed_exec_plan`].
+    ///
+    /// # Arguments
+    ///
+    /// * `program` - Lowered [`CompiledProgram`] being evaluated.
+    /// * `num_inputs` - Entry parameter count (`0 .. num_inputs` are never recycled early).
+    /// * `reg_len` - Total register table capacity.
+    #[allow(clippy::type_complexity)]
+    fn resolve_borrowed_exec_plan(
+        program: &CompiledProgram,
+        num_inputs: usize,
+        reg_len: usize,
+    ) -> std::rc::Rc<(Vec<bool>, Vec<usize>, Vec<bool>, Vec<ProbedSparseStepPlan>)> {
+        type PlanTuple = (Vec<bool>, Vec<usize>, Vec<bool>, Vec<ProbedSparseStepPlan>);
+        type PlanCacheKey = (u64, usize, usize, usize);
+        thread_local! {
+            /// Direct-mapped 16-slot thread-local cache of borrowed execution plans for sealed programs.
+            static PLAN_TLS_CACHE: RefCell<[Option<(PlanCacheKey, std::rc::Rc<PlanTuple>)>; 16]> =
+                const { RefCell::new([const { None }; 16]) };
+        }
+        let hash = program.sealed_resident_hash64;
+        if hash == 0 {
+            return std::rc::Rc::new(Self::compute_borrowed_exec_plan(
+                program, num_inputs, reg_len,
+            ));
+        }
+        let key: PlanCacheKey = (hash, program.instruction_bundles.len(), num_inputs, reg_len);
+        let slot_idx = usize::try_from(hash & 15).unwrap_or(0);
+        PLAN_TLS_CACHE.with(|cell| {
+            if let Some(Some((cached_key, cached_rc))) = cell.borrow().get(slot_idx)
+                && *cached_key == key
+            {
+                return std::rc::Rc::clone(cached_rc);
+            }
+            let built = std::rc::Rc::new(Self::compute_borrowed_exec_plan(
+                program, num_inputs, reg_len,
+            ));
+            for slot in cell.borrow_mut().iter_mut().skip(slot_idx).take(1) {
+                *slot = Some((key, std::rc::Rc::clone(&built)));
+            }
+            built
+        })
     }
 
     /// Computes `(elide_splat_bcast, last_use_bundle_idx, deferred_bundle_mask, probed_step_plans)`
@@ -10374,6 +10758,15 @@ mod tests {
             &mut regs,
             &mut pool
         ));
+        let mut dot_high_prec = d.clone();
+        dot_high_prec.attrs.precision_mode = PrecisionMode::HighBf16ThreePass;
+        assert!(!vm.try_step_dot_general_typed(
+            &dot_high_prec,
+            ElementType::F32,
+            ElementType::F32,
+            &mut regs,
+            &mut pool
+        ));
         let mut dot_bad_rhs_size = d;
         dot_bad_rhs_size.operand_slots = vec![0, 1];
         assert!(!vm.try_step_dot_general_typed(
@@ -10381,6 +10774,27 @@ mod tests {
             ElementType::F32,
             ElementType::F32,
             &mut regs,
+            &mut pool
+        ));
+
+        let mut dot_bf16 = make_bundle(TpuOpCode::DotGeneralF32, &[0, 0], 3);
+        dot_bf16.attrs.dot_lhs_contracting_dims = vec![1];
+        dot_bf16.attrs.dot_rhs_contracting_dims = vec![0];
+        dot_bf16.attrs.input_shapes = vec![
+            make_shape(ElementType::Bf16, &[2, 2]),
+            make_shape(ElementType::Bf16, &[2, 2]),
+        ];
+        let mut bf16_regs = vec![
+            TypedRegisterSlot::Bytes(vec![0x80_u8, 0x3F, 0x80, 0x3F, 0x80, 0x3F, 0x80, 0x3F]),
+            TypedRegisterSlot::default(),
+            TypedRegisterSlot::default(),
+            TypedRegisterSlot::default(),
+        ];
+        assert!(vm.try_step_dot_general_typed(
+            &dot_bf16,
+            ElementType::Bf16,
+            ElementType::F32,
+            &mut bf16_regs,
             &mut pool
         ));
     }
@@ -10802,7 +11216,7 @@ mod tests {
             &mut tiny_regs,
             &mut pool,
             &mut last_res,
-            Some(&[5, 5, 5]),
+            Some((0, &[5, 5, 5])),
         );
 
         let b_neg = make_bundle(TpuOpCode::NegF32, &[0], 1);
@@ -11192,6 +11606,8 @@ mod tests {
             (ElementType::F8E4M3Fn, ElementType::F32, 0, true),
             (ElementType::F8E5M2, ElementType::F32, 0, true),
             (ElementType::F32, ElementType::Bf16, 1, true),
+            (ElementType::F32, ElementType::Bf16, 0, true),
+            (ElementType::F32, ElementType::F8E4M3Fn, 1, true),
             (ElementType::Bf16, ElementType::F8E4M3Fn, 0, true),
             (ElementType::U32, ElementType::S32, 2, false),
         ] {
@@ -11428,6 +11844,12 @@ mod tests {
                 TpuOpCode::Transpose,
                 ElementType::F32,
                 ElementType::F32,
+                true,
+            ),
+            (
+                TpuOpCode::Transpose,
+                ElementType::S4,
+                ElementType::S4,
                 false,
             ),
         ] {
@@ -11654,7 +12076,7 @@ mod tests {
             &mut pool
         ));
 
-        // 1D `Slice` with `stride == 2`
+        // 1D `Slice` with `stride == 2` + 2D `BF16` `Slice` (valid + short-src + F32 unaligned fallback)
         let mut b_sl_str2 = make_bundle(TpuOpCode::Slice, &[0], 1);
         b_sl_str2.attrs.slice_starts = vec![0];
         b_sl_str2.attrs.slice_limits = vec![4];
@@ -11663,6 +12085,57 @@ mod tests {
             &b_sl_str2,
             ElementType::F32,
             &mut regs_f32_4,
+            &mut pool
+        ));
+        let mut b_sl_bf16_2d = make_bundle(TpuOpCode::Slice, &[0], 1);
+        b_sl_bf16_2d.attrs.input_shapes = vec![make_shape(ElementType::Bf16, &[2, 4])];
+        b_sl_bf16_2d.attrs.output_shape = Some(make_shape(ElementType::Bf16, &[2, 2]));
+        b_sl_bf16_2d.attrs.slice_starts = vec![0, 1];
+        b_sl_bf16_2d.attrs.slice_limits = vec![2, 3];
+        b_sl_bf16_2d.attrs.slice_strides = vec![1, 1];
+        let mut regs_bf16_2x4 = vec![
+            TypedRegisterSlot::Bytes((0_u8..16_u8).collect()),
+            TypedRegisterSlot::Bytes(Vec::new()),
+        ];
+        assert!(vm.try_step_typed_bundle(
+            &b_sl_bf16_2d,
+            ElementType::Bf16,
+            &mut regs_bf16_2x4,
+            &mut pool
+        ));
+        assert_eq!(
+            regs_bf16_2x4
+                .get(1)
+                .map(TypedRegisterSlot::as_le_bytes_slice),
+            Some(&[2_u8, 3, 4, 5, 10, 11, 12, 13][..])
+        );
+        let mut regs_bf16_short = vec![
+            TypedRegisterSlot::Bytes(Vec::new()),
+            TypedRegisterSlot::Bytes(Vec::new()),
+        ];
+        assert!(vm.try_step_typed_bundle(
+            &b_sl_bf16_2d,
+            ElementType::Bf16,
+            &mut regs_bf16_short,
+            &mut pool
+        ));
+        assert_eq!(
+            regs_bf16_short
+                .get(1)
+                .map(TypedRegisterSlot::as_le_bytes_slice),
+            Some(&[][..])
+        );
+        let mut b_sl_f32_2d = b_sl_bf16_2d;
+        b_sl_f32_2d.attrs.input_shapes = vec![make_shape(ElementType::F32, &[2, 2])];
+        b_sl_f32_2d.attrs.output_shape = Some(make_shape(ElementType::F32, &[1, 1]));
+        let mut regs_f32_unaligned = vec![
+            TypedRegisterSlot::Bytes(vec![1_u8, 2, 3]),
+            TypedRegisterSlot::Bytes(Vec::new()),
+        ];
+        assert!(!vm.try_step_typed_bundle(
+            &b_sl_f32_2d,
+            ElementType::F32,
+            &mut regs_f32_unaligned,
             &mut pool
         ));
 
@@ -11903,13 +12376,133 @@ mod tests {
             ops: Vec::new(),
         });
         let prog_dot_fused = make_program(
-            vec![b_dot_fused],
+            vec![b_dot_fused.clone()],
             vec![2],
             vec![make_shape(ElementType::F32, &[8, 8])],
         );
         assert!(!TpuCoreVmState::can_execute_program_with_borrowed_slices(
             &prog_dot_fused
         ));
+        let mut b_dot_epilogue_empty = b_dot_fused.clone();
+        b_dot_epilogue_empty.attrs.fused_dag = Some(FusedElementwiseDag {
+            kind: FusionKind::OutputDotEpilogue,
+            region_id: FusionRegionId(1),
+            num_local_regs: 1,
+            output_reg: 0,
+            output_elems: 64,
+            external_strides: Vec::new(),
+            ops: Vec::new(),
+        });
+        assert!(!TpuCoreVmState::can_execute_program_with_borrowed_slices(
+            &make_program(
+                vec![b_dot_epilogue_empty],
+                vec![2],
+                vec![make_shape(ElementType::F32, &[8, 8])],
+            )
+        ));
+        let mut b_dot_epilogue_bf16 = b_dot_fused;
+        b_dot_epilogue_bf16.attrs.output_shape = Some(make_shape(ElementType::Bf16, &[8, 8]));
+        assert!(!TpuCoreVmState::can_execute_program_with_borrowed_slices(
+            &make_program(
+                vec![b_dot_epilogue_bf16.clone()],
+                vec![2],
+                vec![make_shape(ElementType::Bf16, &[8, 8])],
+            )
+        ));
+        let mut b_dot_epilogue_ok = b_dot_epilogue_bf16;
+        b_dot_epilogue_ok.attrs.output_shape = Some(make_shape(ElementType::F32, &[8, 8]));
+        b_dot_epilogue_ok.attrs.fused_dag = Some(FusedElementwiseDag {
+            kind: FusionKind::OutputDotEpilogue,
+            region_id: FusionRegionId(2),
+            num_local_regs: 1,
+            output_reg: 0,
+            output_elems: 64,
+            external_strides: Vec::new(),
+            ops: vec![FusedMicroInstruction {
+                opcode: TpuOpCode::NegF32,
+                src0: FusedOperandSource::ExternalInput(0),
+                src1: FusedOperandSource::InlineConstF32(0),
+                src2: FusedOperandSource::InlineConstF32(0),
+                dst_reg: 0,
+                cmp_dir: 0,
+            }],
+        });
+        assert!(TpuCoreVmState::can_execute_program_with_borrowed_slices(
+            &make_program(
+                vec![b_dot_epilogue_ok],
+                vec![2],
+                vec![make_shape(ElementType::F32, &[8, 8])],
+            )
+        ));
+
+        // Exercise `as_le_bytes_slice`, `clone_pooled` `>= PARALLEL_MEMCPY_THRESHOLD_BYTES`,
+        // `step_bundles_on_typed_registers_span`, and `is_typed_passthrough` branches.
+        for slot in [
+            TypedRegisterSlot::Bytes(vec![1_u8, 2_u8]),
+            TypedRegisterSlot::F32(vec![1.0_f32]),
+            TypedRegisterSlot::F64(vec![1.0_f64]),
+            TypedRegisterSlot::I32(vec![7_i32]),
+            TypedRegisterSlot::U32(vec![9_u32]),
+            TypedRegisterSlot::I64(vec![11_i64]),
+        ] {
+            assert_ne!(slot.as_le_bytes_slice().len(), 0);
+        }
+        let large_bytes_slot =
+            TypedRegisterSlot::Bytes(vec![0x5A_u8; PARALLEL_MEMCPY_THRESHOLD_BYTES]);
+        let cloned_large = large_bytes_slot.clone_pooled(&mut pool);
+        assert_eq!(
+            cloned_large.as_le_bytes_slice().len(),
+            PARALLEL_MEMCPY_THRESHOLD_BYTES
+        );
+        pool.recycle_slot(cloned_large);
+
+        let mut b_sharding = make_bundle(TpuOpCode::CustomCall, &[0], 1);
+        b_sharding.attrs.custom_call_target = String::from("Sharding");
+        b_sharding.attrs.input_shapes = vec![make_shape(ElementType::F32, &[4])];
+        b_sharding.attrs.output_shape = Some(make_shape(ElementType::F32, &[4]));
+        let mut b_id_inplace = make_bundle(TpuOpCode::Identity, &[1], 1);
+        b_id_inplace.attrs.input_shapes = vec![make_shape(ElementType::F32, &[4])];
+        b_id_inplace.attrs.output_shape = Some(make_shape(ElementType::F32, &[4]));
+        let mut b_id_clone = make_bundle(TpuOpCode::Identity, &[1], 2);
+        b_id_clone.attrs.input_shapes = vec![make_shape(ElementType::F32, &[4])];
+        b_id_clone.attrs.output_shape = Some(make_shape(ElementType::F32, &[4]));
+        let mut b_id_mis = make_bundle(TpuOpCode::Reshape, &[1], 3);
+        b_id_mis.attrs.input_shapes = vec![make_shape(ElementType::F32, &[4])];
+        b_id_mis.attrs.output_shape = Some(make_shape(ElementType::F32, &[2]));
+        let mut b_id_ty_mis = make_bundle(TpuOpCode::Reshape, &[1], 3);
+        b_id_ty_mis.attrs.input_shapes = vec![make_shape(ElementType::F32, &[4])];
+        b_id_ty_mis.attrs.output_shape = Some(make_shape(ElementType::S32, &[4]));
+        let b_id_oob_src = make_bundle(TpuOpCode::Identity, &[99], 3);
+        let b_id_oob_dst = make_bundle(TpuOpCode::Identity, &[1], 99);
+        let span_bundles = vec![
+            b_sharding,
+            b_id_inplace,
+            b_id_clone,
+            b_id_mis,
+            b_id_ty_mis,
+            b_id_oob_src,
+            b_id_oob_dst,
+        ];
+        let span_lu = TpuCoreVmState::compute_top_level_slot_last_uses(&span_bundles, &[2, 3], 4);
+        let mut span_regs = vec![
+            TypedRegisterSlot::F32(vec![3.0_f32; 4]),
+            TypedRegisterSlot::default(),
+            TypedRegisterSlot::default(),
+            TypedRegisterSlot::default(),
+        ];
+        let mut span_last = Vec::new();
+        vm.step_bundles_on_typed_registers_span(
+            &span_bundles,
+            0,
+            ElementType::F32,
+            &mut span_regs,
+            &mut span_last,
+            Some(&span_lu),
+        );
+        assert_eq!(
+            span_regs.get(2).map(TypedRegisterSlot::as_f32_slice),
+            Some([3.0_f32; 4].as_slice())
+        );
 
         // Negative & partial `validate_program_embedding_bounds` branches
         let neg_b = (-1_i32).to_le_bytes();
@@ -12276,6 +12869,27 @@ mod tests {
         );
         assert!(TpuCoreVmState::can_execute_program_with_borrowed_slices(
             &prog_dma
+        ));
+        let prog_fa_pref = make_program(
+            vec![make_bundle(TpuOpCode::FlashAttentionFused, &[0], 1)],
+            vec![1],
+            vec![make_shape(ElementType::F32, &[4])],
+        );
+        assert!(TpuCoreVmState::prefers_borrowed_slice_execution(
+            &prog_fa_pref,
+            16
+        ));
+        let mut b_pad_big = make_bundle(TpuOpCode::Pad, &[0, 1], 2);
+        b_pad_big.attrs.reduce_dims = vec![0];
+        b_pad_big.attrs.output_shape = Some(make_shape(ElementType::F32, &[32]));
+        let prog_pad_big = make_program(
+            vec![b_pad_big],
+            vec![2],
+            vec![make_shape(ElementType::F32, &[32])],
+        );
+        assert!(!TpuCoreVmState::prefers_borrowed_slice_execution(
+            &prog_pad_big,
+            65_536
         ));
         let in_32 = [1.0_f32; 8].map(f32::to_le_bytes).concat();
         let dma_outs = vm.execute_compiled_program_borrowed_slices(&prog_dma, &[&in_32], 2)?;
@@ -12944,5 +13558,316 @@ mod tests {
                 .is_some_and(|p| p.deferred_gathers.is_empty())
         );
         Ok(())
+    }
+
+    /// Exercises non-`F32` fixed-width 2D `Transpose` (`[1, 0]`) execution in
+    /// `try_step_typed_bundle` and `ironwood_mx_dot` rejection in
+    /// `can_execute_program_with_borrowed_slices`.
+    #[test]
+    fn test_typed_bf16_transpose_2d_and_ironwood_mx_dot_borrowed_slice_rejection() {
+        let mut vm = TpuCoreVmState::new();
+        let mut pool = ExecutionScratchPool::default();
+        let mut b_tr_bf16 = make_bundle(TpuOpCode::Transpose, &[0], 1);
+        b_tr_bf16.attrs.input_shapes = vec![make_shape(ElementType::Bf16, &[2, 3])];
+        b_tr_bf16.attrs.output_shape = Some(make_shape(ElementType::Bf16, &[3, 2]));
+        b_tr_bf16.attrs.permutation = vec![1, 0];
+        let mut regs_bf16 = vec![
+            TypedRegisterSlot::Bytes(vec![1, 0, 2, 0, 3, 0, 4, 0, 5, 0, 6, 0]),
+            TypedRegisterSlot::Bytes(Vec::new()),
+        ];
+        assert!(
+            vm.try_step_typed_bundle(&b_tr_bf16, ElementType::Bf16, &mut regs_bf16, &mut pool,)
+        );
+        assert_eq!(
+            regs_bf16.get(1).map(TypedRegisterSlot::as_bytes_slice),
+            Some([1_u8, 0, 4, 0, 2, 0, 5, 0, 3, 0, 6, 0].as_slice())
+        );
+        let mut regs_bf16_short = vec![
+            TypedRegisterSlot::Bytes(vec![1, 0, 2, 0]),
+            TypedRegisterSlot::Bytes(Vec::new()),
+        ];
+        assert!(!vm.try_step_typed_bundle(
+            &b_tr_bf16,
+            ElementType::Bf16,
+            &mut regs_bf16_short,
+            &mut pool,
+        ));
+        let mut b_tr_c128 = b_tr_bf16;
+        b_tr_c128.attrs.input_shapes = vec![make_shape(ElementType::C128, &[2, 3])];
+        b_tr_c128.attrs.output_shape = Some(make_shape(ElementType::C128, &[3, 2]));
+        assert!(!vm.try_step_typed_bundle(
+            &b_tr_c128,
+            ElementType::C128,
+            &mut regs_bf16_short,
+            &mut pool,
+        ));
+
+        let mut b_dot_mx = make_bundle(TpuOpCode::DotGeneralF32, &[0, 1], 2);
+        b_dot_mx.attrs.input_shapes = vec![
+            make_shape(ElementType::F8E4M3Fn, &[8, 32]),
+            make_shape(ElementType::F8E4M3Fn, &[32, 8]),
+        ];
+        b_dot_mx.attrs.output_shape = Some(make_shape(ElementType::F32, &[8, 8]));
+        b_dot_mx.attrs.ironwood_mx_dot =
+            Some(crate::compiler::opcode::IronwoodMxBlockScaledDotAttrs {
+                lhs_payload_dtype: ElementType::F8E4M3Fn,
+                rhs_payload_dtype: ElementType::F8E4M3Fn,
+                block_size: crate::types::MxScalingBlockSize::Block32OcpMxV1,
+                rows_m: 8,
+                inner_k: 32,
+                cols_n: 8,
+            });
+        let prog_dot_mx = make_program(
+            vec![b_dot_mx],
+            vec![2],
+            vec![make_shape(ElementType::F32, &[8, 8])],
+        );
+        assert!(!TpuCoreVmState::can_execute_program_with_borrowed_slices(
+            &prog_dot_mx
+        ));
+
+        let mut sealed_prog_a = make_program(
+            vec![make_bundle(TpuOpCode::Identity, &[0], 1)],
+            vec![1],
+            vec![make_shape(ElementType::F32, &[1])],
+        );
+        sealed_prog_a.sealed_resident_hash64 = 0x1003;
+        let plan_miss = TpuCoreVmState::resolve_borrowed_exec_plan(&sealed_prog_a, 1, 4);
+        let plan_hit = TpuCoreVmState::resolve_borrowed_exec_plan(&sealed_prog_a, 1, 4);
+        assert!(std::rc::Rc::ptr_eq(&plan_miss, &plan_hit));
+        let mut sealed_prog_b = sealed_prog_a;
+        sealed_prog_b.sealed_resident_hash64 = 0x2003;
+        let plan_collide = TpuCoreVmState::resolve_borrowed_exec_plan(&sealed_prog_b, 1, 4);
+        assert!(!std::rc::Rc::ptr_eq(&plan_hit, &plan_collide));
+
+        // Cover `try_contiguous_leading_slice` and `resolve_stationary_borrowed_slice` across all branches
+        let raw_mat: Vec<u8> = (0_u16..32_768).flat_map(u16::to_le_bytes).collect();
+        let mut hbm_sl = crate::hal::SparseHbmStore::new();
+        hbm_sl.write_owned_bytes(0x7600_0000, raw_mat.clone());
+        let reg_mat = hbm_sl
+            .contiguous_slice(0x7600_0000, raw_mat.len())
+            .unwrap_or(&[]);
+        assert_eq!(reg_mat.len(), 65_536);
+
+        let mut bad_attrs = InstructionAttrs::default();
+        assert!(TpuCoreVmState::try_contiguous_leading_slice(reg_mat, &bad_attrs).is_none());
+        bad_attrs.input_shapes = vec![make_shape(ElementType::Bf16, &[512, 64])];
+        assert!(TpuCoreVmState::try_contiguous_leading_slice(reg_mat, &bad_attrs).is_none());
+        bad_attrs.output_shape = Some(make_shape(ElementType::Bf16, &[]));
+        bad_attrs.input_shapes = vec![make_shape(ElementType::Bf16, &[])];
+        assert!(TpuCoreVmState::try_contiguous_leading_slice(reg_mat, &bad_attrs).is_none());
+        bad_attrs.input_shapes = vec![make_shape(ElementType::Bf16, &[-1, 64])];
+        bad_attrs.output_shape = Some(make_shape(ElementType::Bf16, &[2, 64]));
+        assert!(TpuCoreVmState::try_contiguous_leading_slice(reg_mat, &bad_attrs).is_none());
+        bad_attrs.input_shapes = vec![make_shape(ElementType::Bf16, &[512, 64])];
+        assert!(TpuCoreVmState::try_contiguous_leading_slice(reg_mat, &bad_attrs).is_none());
+        bad_attrs.slice_starts = vec![0, 0];
+        assert!(TpuCoreVmState::try_contiguous_leading_slice(reg_mat, &bad_attrs).is_none());
+
+        for (in_et, out_et, starts, limits, strides, src_len, expect_some) in [
+            (
+                ElementType::Bf16,
+                ElementType::Bf16,
+                vec![0_usize],
+                vec![2_usize, 64],
+                vec![1_usize, 1],
+                65_536_usize,
+                false,
+            ),
+            (
+                ElementType::Bf16,
+                ElementType::Bf16,
+                vec![0, 0],
+                vec![2],
+                vec![1, 1],
+                65_536,
+                false,
+            ),
+            (
+                ElementType::Bf16,
+                ElementType::Bf16,
+                vec![0, 0],
+                vec![2, 64],
+                vec![2, 1],
+                65_536,
+                false,
+            ),
+            (
+                ElementType::Bf16,
+                ElementType::F32,
+                vec![0, 0],
+                vec![2, 64],
+                vec![1, 1],
+                65_536,
+                false,
+            ),
+            (
+                ElementType::S4,
+                ElementType::S4,
+                vec![0, 0],
+                vec![2, 64],
+                vec![1, 1],
+                65_536,
+                false,
+            ),
+            (
+                ElementType::Bf16,
+                ElementType::Bf16,
+                vec![4, 0],
+                vec![2, 64],
+                vec![1, 1],
+                65_536,
+                false,
+            ),
+            (
+                ElementType::Bf16,
+                ElementType::Bf16,
+                vec![0, 0],
+                vec![1024, 64],
+                vec![1, 1],
+                65_536,
+                false,
+            ),
+            (
+                ElementType::Bf16,
+                ElementType::Bf16,
+                vec![0, 1],
+                vec![2, 64],
+                vec![1, 1],
+                65_536,
+                false,
+            ),
+            (
+                ElementType::Bf16,
+                ElementType::Bf16,
+                vec![0, 0],
+                vec![2, 4],
+                vec![1, 1],
+                65_536,
+                false,
+            ),
+            (
+                ElementType::Bf16,
+                ElementType::Bf16,
+                vec![0, 0],
+                vec![2, 64],
+                vec![1, 1],
+                16,
+                false,
+            ),
+            (
+                ElementType::Bf16,
+                ElementType::Bf16,
+                vec![1, 0],
+                vec![3, 64],
+                vec![1, 1],
+                65_536,
+                true,
+            ),
+        ] {
+            let mut a = InstructionAttrs {
+                input_shapes: vec![make_shape(in_et, &[512, 64])],
+                output_shape: Some(make_shape(out_et, &[2, 64])),
+                slice_starts: starts,
+                slice_limits: limits,
+                slice_strides: strides,
+                ..InstructionAttrs::default()
+            };
+            let res = TpuCoreVmState::try_contiguous_leading_slice(
+                reg_mat.get(..src_len).unwrap_or(&[]),
+                &a,
+            );
+            assert_eq!(res.is_some(), expect_some);
+            a.slice_strides.clear();
+        }
+
+        let mut b_row_sl = make_bundle(TpuOpCode::Slice, &[0], 2);
+        b_row_sl.attrs.input_shapes = vec![make_shape(ElementType::Bf16, &[512, 64])];
+        b_row_sl.attrs.output_shape = Some(make_shape(ElementType::Bf16, &[2, 64]));
+        b_row_sl.attrs.slice_starts = vec![0, 0];
+        b_row_sl.attrs.slice_limits = vec![2, 64];
+        b_row_sl.attrs.slice_strides = vec![1, 1];
+
+        let mut b_col_sl = make_bundle(TpuOpCode::Slice, &[1], 3);
+        b_col_sl.attrs.input_shapes = vec![make_shape(ElementType::Bf16, &[512, 64])];
+        b_col_sl.attrs.output_shape = Some(make_shape(ElementType::Bf16, &[512, 4]));
+        b_col_sl.attrs.slice_starts = vec![0, 0];
+        b_col_sl.attrs.slice_limits = vec![512, 4];
+        b_col_sl.attrs.slice_strides = vec![1, 1];
+
+        let mut b_owned_sl = b_col_sl.clone();
+        b_owned_sl.operand_slots = vec![3];
+        b_owned_sl.output_slot = 4;
+        b_owned_sl.attrs.input_shapes = vec![make_shape(ElementType::Bf16, &[512, 4])];
+        b_owned_sl.attrs.output_shape = Some(make_shape(ElementType::Bf16, &[512, 2]));
+        b_owned_sl.attrs.slice_limits = vec![512, 2];
+
+        let mut b_empty_sl = make_bundle(TpuOpCode::Slice, &[], 5);
+        b_empty_sl.attrs.output_shape = Some(make_shape(ElementType::Bf16, &[1]));
+
+        let mut sl_prog = make_program(
+            vec![b_row_sl, b_col_sl.clone(), b_owned_sl, b_empty_sl],
+            vec![2, 4],
+            vec![
+                make_shape(ElementType::Bf16, &[2, 64]),
+                make_shape(ElementType::Bf16, &[512, 2]),
+            ],
+        );
+        let mut vm_sl = TpuCoreVmState::new();
+        // Unsealed (`sealed_resident_hash64 == 0`) + non-slab (`raw_mat.as_slice()`) fallback
+        let unsealed_outs = vm_sl.execute_compiled_program_borrowed_slices(
+            &sl_prog,
+            &[reg_mat, raw_mat.as_slice()],
+            2,
+        );
+        assert!(unsealed_outs.is_ok());
+        // Sealed miss -> hit -> exact same-slot collision (`^ 0x10`) + oversized output
+        sl_prog.sealed_resident_hash64 = 0x5501;
+        let cold_sl =
+            vm_sl.execute_compiled_program_borrowed_slices(&sl_prog, &[reg_mat, reg_mat], 2);
+        let warm_sl =
+            vm_sl.execute_compiled_program_borrowed_slices(&sl_prog, &[reg_mat, reg_mat], 2);
+        assert_eq!(cold_sl, warm_sl);
+        let real_tok = crate::hal::emulator::core_engine::lookup_immutable_hbm_slab_token(reg_mat)
+            .unwrap_or(1);
+        let rc_collide = TpuCoreVmState::resolve_stationary_borrowed_slice(
+            0x5511,
+            real_tok,
+            1,
+            &b_col_sl,
+            ElementType::Bf16,
+            reg_mat,
+        );
+        assert_eq!(rc_collide.as_slice().len(), 512 * 4 * 2);
+        sl_prog.sealed_resident_hash64 = 0x7501;
+        let non_tok_outs = vm_sl.execute_compiled_program_borrowed_slices(
+            &sl_prog,
+            &[reg_mat, raw_mat.as_slice()],
+            2,
+        );
+        assert_eq!(non_tok_outs, warm_sl);
+
+        let mut b_huge_sl = make_bundle(TpuOpCode::Slice, &[0], 1);
+        b_huge_sl.attrs.input_shapes = vec![make_shape(ElementType::Bf16, &[512, 512])];
+        b_huge_sl.attrs.output_shape = Some(make_shape(ElementType::Bf16, &[512, 300]));
+        b_huge_sl.attrs.slice_starts = vec![0, 0];
+        b_huge_sl.attrs.slice_limits = vec![512, 300];
+        b_huge_sl.attrs.slice_strides = vec![1, 1];
+        let mut huge_prog = make_program(
+            vec![b_huge_sl],
+            vec![1],
+            vec![make_shape(ElementType::Bf16, &[512, 300])],
+        );
+        huge_prog.sealed_resident_hash64 = 0x8501;
+        let huge_vec = vec![0_u8; 512 * 512 * 2];
+        hbm_sl.write_owned_bytes(0x7700_0000, huge_vec);
+        let huge_reg = hbm_sl
+            .contiguous_slice(0x7700_0000, 512 * 512 * 2)
+            .unwrap_or(&[]);
+        assert!(
+            vm_sl
+                .execute_compiled_program_borrowed_slices(&huge_prog, &[huge_reg], 1)
+                .is_ok()
+        );
     }
 }

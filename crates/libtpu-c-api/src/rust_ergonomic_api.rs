@@ -20,7 +20,7 @@ pub(crate) fn c_status_ok() -> LibTpuCStatus {
 /// # Arguments
 ///
 /// * `err` - Domain error to convert.
-fn c_status_err(err: &LibTpuError) -> LibTpuCStatus {
+pub(crate) fn c_status_err(err: &LibTpuError) -> LibTpuCStatus {
     let msg = to_c_string(&err.to_string());
     LibTpuCStatus {
         code: err.error_code().as_raw(),
@@ -2404,18 +2404,18 @@ pub unsafe extern "C" fn libtpu_rs_query_phase5_telemetry(
     )
 }
 
-/// C-ABI `168`-byte per-chip hardware `PMU` & systolic `XSpace` counter snapshot (`LibTpuPmuTelemetrySnapshot`).
+/// C-ABI `184`-byte per-chip hardware `PMU` & systolic `XSpace` counter snapshot (`LibTpuPmuTelemetrySnapshot`).
 pub type LibTpuPmuTelemetrySnapshot = libtpu_core::runtime_state::TpuPmuTelemetrySnapshot;
 
-const _: () = assert!(size_of::<LibTpuPmuTelemetrySnapshot>() == 168);
+const _: () = assert!(size_of::<LibTpuPmuTelemetrySnapshot>() == 184);
 
-/// Copies a `168`-byte [`LibTpuPmuTelemetrySnapshot`] for `device_id` (`0..64`) into `out_snapshot`
+/// Copies a `184`-byte [`LibTpuPmuTelemetrySnapshot`] for `device_id` (`0..64`) into `out_snapshot`
 /// (`libtpu_rs_get_pmu_telemetry_snapshot`).
 ///
 /// # Arguments
 ///
 /// * `device_id` - Target logical TPU device ordinal (`0..64`).
-/// * `out_snapshot` - Output pointer receiving the `168`-byte [`LibTpuPmuTelemetrySnapshot`].
+/// * `out_snapshot` - Output pointer receiving the `184`-byte [`LibTpuPmuTelemetrySnapshot`].
 ///
 /// # Safety
 ///

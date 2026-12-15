@@ -2215,39 +2215,51 @@ impl HloDcePass {
     }
 }
 
-/// Eliminates dead instructions inside `comp` not reachable from `comp.root_id` or side-effecting ops.
+/// Eliminates dead instructions inside `comp` not reachable from `comp.root_id` or side-effecting ops
+/// using a dense `u64` bit-vector over instruction indices (`Phase 6` §9.1).
 ///
 /// # Arguments
 ///
 /// * `comp` - Mutable computation to prune.
 fn dce_computation(comp: &mut HloComputationProto) -> usize {
+    if comp.instructions.is_empty() {
+        return 0;
+    }
     let csr = HloDefUseCsrTable::from_instructions(&comp.instructions);
-    let mut live: BTreeSet<i64> = BTreeSet::new();
-    let mut stack: Vec<i64> = Vec::new();
-    let seed_root = csr
+    let mut live_bits = BitVectorSlotLiveness::with_max_slot(comp.instructions.len());
+    let mut stack: Vec<usize> = Vec::new();
+    let r_idx = csr
         .instruction_index(comp.root_id)
-        .and_then(|idx| comp.instructions.get(idx).map(|i| i.id))
-        .or_else(|| comp.instructions.last().map(|i| i.id));
-    stack.extend(seed_root);
-
-    for inst in &comp.instructions {
-        let must_keep = inst.opcode == "parameter" || has_instruction_side_effects(inst);
-        if must_keep {
-            stack.push(inst.id);
+        .unwrap_or_else(|| comp.instructions.len().saturating_sub(1));
+    let _ = live_bits.insert(r_idx);
+    stack.push(r_idx);
+    for (idx, inst) in comp.instructions.iter().enumerate() {
+        if (inst.opcode == "parameter" || has_instruction_side_effects(inst))
+            && live_bits.insert(idx)
+        {
+            stack.push(idx);
         }
     }
-    while let Some(id) = stack.pop() {
-        if live.insert(id)
-            && let Some(inst) = csr
-                .instruction_index(id)
-                .and_then(|idx| comp.instructions.get(idx))
+    while let Some(inst) = stack.pop().and_then(|idx| comp.instructions.get(idx)) {
+        for &dep_id in inst
+            .operand_ids
+            .iter()
+            .chain(inst.control_predecessor_ids.iter())
         {
-            stack.extend(inst.operand_ids.iter().copied());
-            stack.extend(inst.control_predecessor_ids.iter().copied());
+            if let Some(dep_idx) = csr.instruction_index(dep_id)
+                && live_bits.insert(dep_idx)
+            {
+                stack.push(dep_idx);
+            }
         }
     }
     let before = comp.instructions.len();
-    comp.instructions.retain(|i| live.contains(&i.id));
+    let mut cur_idx = 0_usize;
+    comp.instructions.retain(|_| {
+        let keep = live_bits.contains(cur_idx);
+        cur_idx += 1;
+        keep
+    });
     before.saturating_sub(comp.instructions.len())
 }
 
@@ -2953,6 +2965,286 @@ fn fold_sliced_diagonal_dots_in_hlo_comp(comp: &mut HloComputationProto) -> usiz
         comp.instructions.retain(|i| !dead_ids.contains(&i.id));
     }
     folded
+}
+
+/// Dense L1-resident `u64`-word bit-vector tracking live SSA register or instruction indices
+/// (`Phase 6` §9.1, `BitVectorSlotLiveness`).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct BitVectorSlotLiveness {
+    /// Packed 64-bit liveness words (`bit (slot & 63)` of `words[slot >> 6]`).
+    words: Vec<u64>,
+}
+
+impl BitVectorSlotLiveness {
+    /// Allocates a zeroed [`BitVectorSlotLiveness`] sized for slots `0..=max_slot`.
+    ///
+    /// # Arguments
+    ///
+    /// * `max_slot` - Highest expected slot index.
+    #[must_use]
+    pub fn with_max_slot(max_slot: usize) -> Self {
+        let word_len = (max_slot >> 6).saturating_add(1);
+        Self {
+            words: vec![0_u64; word_len],
+        }
+    }
+
+    /// Marks `slot` live and returns `true` if `slot` was newly marked (`false` if already live).
+    ///
+    /// # Arguments
+    ///
+    /// * `slot` - Slot index to mark live.
+    #[inline]
+    pub fn insert(&mut self, slot: usize) -> bool {
+        let w_idx = slot >> 6;
+        if w_idx >= self.words.len() {
+            self.words.resize(w_idx.saturating_add(1), 0_u64);
+        }
+        let mask = 1_u64 << (slot & 63);
+        self.words.get_mut(w_idx).is_some_and(|word| {
+            let was_unset = (*word & mask) == 0;
+            *word |= mask;
+            was_unset
+        })
+    }
+
+    /// Returns `true` when `slot` is marked live.
+    ///
+    /// # Arguments
+    ///
+    /// * `slot` - Slot index to test.
+    #[inline]
+    #[must_use]
+    pub fn contains(&self, slot: usize) -> bool {
+        let w_idx = slot >> 6;
+        let mask = 1_u64 << (slot & 63);
+        self.words.get(w_idx).is_some_and(|&w| (w & mask) != 0)
+    }
+}
+
+/// Recursively marks every operand and structured control-flow read slot of `bundle` in `live`.
+///
+/// # Arguments
+///
+/// * `bundle` - [`crate::compiler::opcode::TpuInstructionBundle`] to inspect.
+/// * `live` - Destination [`BitVectorSlotLiveness`] bitset.
+fn mark_bundle_reads_bitvec(bundle: &TpuInstructionBundle, live: &mut BitVectorSlotLiveness) {
+    for &op_s in &bundle.operand_slots {
+        let _ = live.insert(op_s);
+    }
+    if let Some(cs) = bundle.attrs.while_cond_slot {
+        let _ = live.insert(cs);
+    }
+    for &bs in &bundle.attrs.while_body_slots {
+        let _ = live.insert(bs);
+    }
+    for br in &bundle.attrs.branch_output_slots {
+        for &s in br {
+            let _ = live.insert(s);
+        }
+    }
+    for sub in &bundle.attrs.sub_computations {
+        for sb in sub {
+            mark_bundle_reads_bitvec(sb, live);
+        }
+    }
+}
+
+/// Eliminates dead instruction bundles in a single reverse-order [`BitVectorSlotLiveness`] sweep
+/// (`O(N)` without `HashSet` or `BTreeSet` node allocations) and refreshes `pc_offset` (`Phase 6` §9.1).
+///
+/// # Arguments
+///
+/// * `bundles` - Mutable [`crate::compiler::opcode::TpuInstructionBundle`] stream.
+/// * `output_slots` - Live-out program result slots.
+/// * `drop_unreferenced_while` - When `true` (post-PRNG fusion), allows dead pure `While` loops to be pruned.
+pub fn eliminate_dead_bundles_bitvec(
+    bundles: &mut Vec<TpuInstructionBundle>,
+    output_slots: &[usize],
+    drop_unreferenced_while: bool,
+) -> usize {
+    if output_slots.is_empty() || bundles.is_empty() {
+        return 0;
+    }
+    let max_out = output_slots.iter().copied().max().unwrap_or(0);
+    let max_b = bundles
+        .iter()
+        .map(|b| {
+            b.output_slot
+                .saturating_add(b.attrs.extra_output_shapes.len())
+        })
+        .max()
+        .unwrap_or(0);
+    let mut live_slots = BitVectorSlotLiveness::with_max_slot(max_out.max(max_b));
+    for &out_s in output_slots {
+        let _ = live_slots.insert(out_s);
+    }
+    let mut keep_bundles = BitVectorSlotLiveness::with_max_slot(bundles.len());
+    for (idx, b) in bundles.iter().enumerate().rev() {
+        let keep_se = b.opcode.has_side_effects()
+            && (!drop_unreferenced_while || b.opcode != crate::compiler::opcode::TpuOpCode::While);
+        let out_live = (0..=b.attrs.extra_output_shapes.len())
+            .any(|off| live_slots.contains(b.output_slot + off))
+            || (drop_unreferenced_while
+                && b.attrs
+                    .while_state_slots
+                    .iter()
+                    .any(|&s| live_slots.contains(s)));
+        if keep_se || out_live {
+            let _ = keep_bundles.insert(idx);
+            let _ = live_slots.insert(b.output_slot);
+            for &s in b
+                .attrs
+                .while_state_slots
+                .iter()
+                .chain(b.attrs.conditional_result_slots.iter())
+            {
+                let _ = live_slots.insert(s);
+            }
+            mark_bundle_reads_bitvec(b, &mut live_slots);
+        }
+    }
+    let before = bundles.len();
+    let mut cur_idx = 0_usize;
+    bundles.retain(|_| {
+        let keep = keep_bundles.contains(cur_idx);
+        cur_idx += 1;
+        keep
+    });
+    for (idx, b) in bundles.iter_mut().enumerate() {
+        b.pc_offset = u32::try_from(idx).unwrap_or(0);
+    }
+    before.saturating_sub(bundles.len())
+}
+
+/// Copy-on-write pre-lowered helper `@func` template (`Arc<IrFunction>`) eliminating repeated
+/// AST deep-cloning and attribute re-parsing across multi-call autodiff and PRNG modules (`Phase 6` §9.1).
+#[derive(Debug, Clone)]
+pub struct IrFunction {
+    /// Helper function symbol name (`@callee`).
+    pub name: String,
+    /// Number of entry parameter slots (`0..num_params`).
+    pub num_params: usize,
+    /// Shapes allocated for local slots (`num_params..num_params + local_slot_shapes.len()`).
+    pub local_slot_shapes: Vec<crate::types::Shape>,
+    /// Pre-lowered body instruction bundles using canonical `0..` local slot numbering.
+    pub bundles: Vec<TpuInstructionBundle>,
+    /// Canonical return slots (`0..`) yielded by this function.
+    pub return_slots: Vec<usize>,
+    /// Primary hardware opcode observed inside the helper body.
+    pub primary_op: crate::compiler::opcode::TpuOpCode,
+}
+
+/// Remaps a single canonical [`IrFunction`] slot index into the caller's register file.
+///
+/// # Arguments
+///
+/// * `slot` - Canonical [`IrFunction`] slot (`0..num_params` for args, `>= num_params` for locals).
+/// * `num_params` - Number of formal parameters in the [`IrFunction`].
+/// * `caller_args` - Caller register slots bound to `0..num_params`.
+/// * `base_local_slot` - Starting caller register slot allocated for this call's locals.
+#[inline]
+fn remap_ir_fn_slot(
+    slot: usize,
+    num_params: usize,
+    caller_args: &[usize],
+    base_local_slot: usize,
+) -> usize {
+    if slot < num_params {
+        caller_args.get(slot).copied().unwrap_or(0)
+    } else {
+        base_local_slot.saturating_add(slot - num_params)
+    }
+}
+
+/// Recursively remaps all slot references inside `bundle` from canonical [`IrFunction`] numbering
+/// into caller register slots.
+///
+/// # Arguments
+///
+/// * `bundle` - Mutable cloned [`crate::compiler::opcode::TpuInstructionBundle`].
+/// * `num_params` - Formal parameter count of the [`IrFunction`].
+/// * `caller_args` - Bound caller argument slots.
+/// * `base_local_slot` - Starting caller slot for local definitions.
+fn remap_ir_fn_bundle_in_place(
+    bundle: &mut TpuInstructionBundle,
+    num_params: usize,
+    caller_args: &[usize],
+    base_local_slot: usize,
+) {
+    for op_s in &mut bundle.operand_slots {
+        *op_s = remap_ir_fn_slot(*op_s, num_params, caller_args, base_local_slot);
+    }
+    bundle.output_slot =
+        remap_ir_fn_slot(bundle.output_slot, num_params, caller_args, base_local_slot);
+    for st_s in &mut bundle.attrs.while_state_slots {
+        *st_s = remap_ir_fn_slot(*st_s, num_params, caller_args, base_local_slot);
+    }
+    if let Some(ref mut cs) = bundle.attrs.while_cond_slot {
+        *cs = remap_ir_fn_slot(*cs, num_params, caller_args, base_local_slot);
+    }
+    for bs in &mut bundle.attrs.while_body_slots {
+        *bs = remap_ir_fn_slot(*bs, num_params, caller_args, base_local_slot);
+    }
+    for br in &mut bundle.attrs.branch_output_slots {
+        for s in br {
+            *s = remap_ir_fn_slot(*s, num_params, caller_args, base_local_slot);
+        }
+    }
+    for rs in &mut bundle.attrs.conditional_result_slots {
+        *rs = remap_ir_fn_slot(*rs, num_params, caller_args, base_local_slot);
+    }
+    if let Some(ref mut dual) = bundle.attrs.dual_gemm_backward {
+        dual.dw_output_slot = remap_ir_fn_slot(
+            dual.dw_output_slot,
+            num_params,
+            caller_args,
+            base_local_slot,
+        );
+    }
+    for sub in &mut bundle.attrs.sub_computations {
+        for sb in sub {
+            remap_ir_fn_bundle_in_place(sb, num_params, caller_args, base_local_slot);
+        }
+    }
+}
+
+impl IrFunction {
+    /// Instantiates this copy-on-write [`std::sync::Arc<IrFunction>`] template at a call site using
+    /// `O(K)` integer slot-offset remapping without AST re-walking or string hashing.
+    ///
+    /// # Arguments
+    ///
+    /// * `shared` - Shared [`std::sync::Arc<IrFunction>`] body (`Arc::make_mut` used if uniquely owned).
+    /// * `caller_arg_slots` - Caller register slots bound to the callee's formal parameters.
+    /// * `slot_shapes` - Caller register shape table extended with the callee's local shapes.
+    /// * `next_slot` - Caller slot allocator advanced by `self.local_slot_shapes.len()`.
+    /// * `dst_bundles` - Destination instruction bundle stream receiving the remapped callee ops.
+    pub fn instantiate_cow(
+        mut shared: std::sync::Arc<Self>,
+        caller_arg_slots: &[usize],
+        slot_shapes: &mut Vec<crate::types::Shape>,
+        next_slot: &mut usize,
+        dst_bundles: &mut Vec<TpuInstructionBundle>,
+    ) -> Vec<usize> {
+        let base_local = *next_slot;
+        *next_slot = (*next_slot).saturating_add(shared.local_slot_shapes.len());
+        slot_shapes.extend(shared.local_slot_shapes.iter().cloned());
+        let num_params = shared.num_params;
+        let ret_slots: Vec<usize> = shared
+            .return_slots
+            .iter()
+            .map(|&s| remap_ir_fn_slot(s, num_params, caller_arg_slots, base_local))
+            .collect();
+        let body = std::sync::Arc::make_mut(&mut shared);
+        dst_bundles.reserve(body.bundles.len());
+        for mut b in body.bundles.drain(..) {
+            remap_ir_fn_bundle_in_place(&mut b, num_params, caller_arg_slots, base_local);
+            b.pc_offset = u32::try_from(dst_bundles.len()).unwrap_or(0);
+            dst_bundles.push(b);
+        }
+        ret_slots
+    }
 }
 
 #[cfg(test)]
@@ -4483,5 +4775,108 @@ mod tests {
         assert_eq!(neg_csr.instruction_index(-6), Some(2));
         assert_eq!(fold_constants_in_computation(&mut neg_and_large_comp), 0);
         assert_eq!(dce_computation(&mut neg_and_large_comp), 1);
+
+        // Phase 6 §9.1: Verify `BitVectorSlotLiveness` (>64 slots resize), `eliminate_dead_bundles_bitvec`,
+        // and copy-on-write `Arc<IrFunction>::instantiate_cow` (both shared multi-call and unique COW paths)!
+        let mut bv = BitVectorSlotLiveness::with_max_slot(16);
+        assert!(bv.insert(130));
+        assert!(!bv.insert(130));
+        assert!(bv.contains(130));
+        assert!(!bv.contains(65));
+
+        let sh4 = crate::types::Shape {
+            element_type: crate::types::ElementType::F32,
+            dims: vec![4],
+            dynamic_dims: vec![false],
+            layout: crate::types::MemoryLayout::default_tpu_tiled(1),
+        };
+        let ir_fn = std::sync::Arc::new(IrFunction {
+            name: String::from("helper_fn"),
+            num_params: 2,
+            local_slot_shapes: vec![sh4.clone(), sh4.clone()],
+            bundles: vec![
+                TpuInstructionBundle {
+                    pc_offset: 0,
+                    opcode: crate::compiler::opcode::TpuOpCode::AddF32,
+                    operand_slots: vec![0, 1],
+                    output_slot: 2,
+                    sync_flag_id: 0,
+                    attrs: crate::compiler::opcode::InstructionAttrs {
+                        input_shapes: vec![sh4.clone(), sh4.clone()],
+                        output_shape: Some(sh4.clone()),
+                        while_state_slots: vec![2],
+                        while_cond_slot: Some(2),
+                        while_body_slots: vec![2],
+                        branch_output_slots: vec![vec![2]],
+                        conditional_result_slots: vec![2],
+                        dual_gemm_backward: Some(crate::compiler::opcode::DualGemmBackwardAttrs {
+                            kind: crate::types::DualGemmBackwardKind::QkvTripleGradSharedNormX,
+                            dw_output_slot: 3,
+                            async_dw_all_reduce_overlap: false,
+                        }),
+                        sub_computations: vec![vec![TpuInstructionBundle {
+                            pc_offset: 0,
+                            opcode: crate::compiler::opcode::TpuOpCode::NegF32,
+                            operand_slots: vec![0],
+                            output_slot: 3,
+                            sync_flag_id: 0,
+                            attrs: crate::compiler::opcode::InstructionAttrs::default(),
+                        }]],
+                        ..crate::compiler::opcode::InstructionAttrs::default()
+                    },
+                },
+                TpuInstructionBundle {
+                    pc_offset: 1,
+                    opcode: crate::compiler::opcode::TpuOpCode::MulF32,
+                    operand_slots: vec![1, 1],
+                    output_slot: 3,
+                    sync_flag_id: 0,
+                    attrs: crate::compiler::opcode::InstructionAttrs {
+                        input_shapes: vec![sh4.clone(), sh4.clone()],
+                        output_shape: Some(sh4.clone()),
+                        ..crate::compiler::opcode::InstructionAttrs::default()
+                    },
+                },
+            ],
+            return_slots: vec![2],
+            primary_op: crate::compiler::opcode::TpuOpCode::AddF32,
+        });
+        let mut caller_shapes = vec![sh4.clone(), sh4];
+        let mut next_slot = 2_usize;
+        let mut out_bundles = Vec::new();
+        // Call 1: shared Arc (`strong_count == 2`) clones via `Arc::make_mut`
+        let r1 = IrFunction::instantiate_cow(
+            std::sync::Arc::clone(&ir_fn),
+            &[0, 1],
+            &mut caller_shapes,
+            &mut next_slot,
+            &mut out_bundles,
+        );
+        // Call 2: unique Arc (`strong_count == 1`) mutates in-place without cloning `IrFunction`!
+        let r1_first = r1.first().copied().unwrap_or(0);
+        let r2 = IrFunction::instantiate_cow(
+            ir_fn,
+            &[r1_first, 1],
+            &mut caller_shapes,
+            &mut next_slot,
+            &mut out_bundles,
+        );
+        assert_eq!(out_bundles.len(), 4);
+        // Dead `MulF32` bundle from both calls (slots 3 and 5) is eliminated in one bit-vector sweep!
+        assert_eq!(
+            eliminate_dead_bundles_bitvec(&mut out_bundles, &r2, true),
+            2
+        );
+        assert_eq!(out_bundles.len(), 2);
+        assert_eq!(
+            eliminate_dead_bundles_bitvec(&mut out_bundles, &[], false),
+            0
+        );
+        assert_eq!(
+            eliminate_dead_bundles_bitvec(&mut Vec::new(), &[0], false),
+            0
+        );
+        let empty_csr = HloDefUseCsrTable::from_instructions(&[]);
+        assert_eq!(empty_csr.instruction_index(0), None);
     }
 }

@@ -3527,6 +3527,14 @@ fn test_remaining_extension_error_and_legacy_branches() {
             handle: ptr::null_mut(),
         };
         assert!(PJRT_Megascale_UnregisterErrorHandler(ptr::addr_of_mut!(ue).cast()).is_null());
+        let mut clear_cb = PJRT_Megascale_RegisterErrorHandler_Args {
+            struct_size: size_of::<PJRT_Megascale_RegisterErrorHandler_Args>(),
+            extension_start: ptr::null_mut(),
+            callback_fn: None,
+            handler_id_out: 0,
+        };
+        assert!(PJRT_Megascale_RegisterErrorHandler(ptr::addr_of_mut!(clear_cb).cast()).is_null());
+        assert!(PJRT_Megascale_LogError(ptr::addr_of_mut!(le).cast()).is_null());
         let mut dcn_null = PJRT_Megascale_GetDcnTopology_Args {
             struct_size: size_of::<PJRT_Megascale_GetDcnTopology_Args>(),
             extension_start: ptr::null_mut(),
@@ -5501,6 +5509,15 @@ fn test_extensions_exhaustive_edge_and_error_contracts() {
             3,
         );
 
+        let mut clear_cb_none = PJRT_Megascale_RegisterErrorHandler_Args {
+            struct_size: size_of::<PJRT_Megascale_RegisterErrorHandler_Args>(),
+            extension_start: ptr::null_mut(),
+            callback_fn: None,
+            handler_id_out: 0,
+        };
+        assert!(
+            PJRT_Megascale_RegisterErrorHandler(ptr::addr_of_mut!(clear_cb_none).cast()).is_null()
+        );
         let mut le_none = PJRT_Megascale_LogError_Args {
             struct_size: size_of::<PJRT_Megascale_LogError_Args>(),
             extension_start: ptr::null_mut(),

@@ -40,6 +40,17 @@ unsafe fn apply_client_create_options(
                 } else if name.as_ref() == "num_nodes" {
                     let val = i64::from_ne_bytes(opt.value_payload.to_ne_bytes());
                     multihost_kv = val > 1;
+                    if let Ok(nodes_u32) = u32::try_from(val)
+                        && nodes_u32 > 1
+                        && cfg
+                            .host_bounds
+                            .x
+                            .saturating_mul(cfg.host_bounds.y)
+                            .saturating_mul(cfg.host_bounds.z)
+                            < nodes_u32
+                    {
+                        cfg.host_bounds = libtpu_core::types::ChipCoordinates::new(nodes_u32, 1, 1);
+                    }
                 } else if matches!(
                     name.as_ref(),
                     "premapped_buffer_size"
@@ -994,5 +1005,83 @@ pub unsafe extern "C" fn PJRT_Client_Load(raw_args: *mut std::ffi::c_void) -> *m
             raw_args,
             handle_client_load,
         )
+    }
+}
+
+#[cfg(test)]
+#[cfg_attr(coverage_nightly, coverage(off))]
+mod tests {
+    use super::*;
+
+    /// Verifies all false arms of `num_nodes` host-bounds expansion in [`apply_client_create_options`]:
+    /// negative/out-of-`u32` values, single-node (`nodes_u32 == 1`), and already-sufficient `host_bounds`.
+    #[test]
+    fn test_apply_client_create_options_num_nodes_false_branches() {
+        let make_args = |opt: &crate::pjrt_types::PJRT_NamedValue| PJRT_Client_Create_Args {
+            struct_size: size_of::<PJRT_Client_Create_Args>(),
+            extension_start: ptr::null_mut(),
+            create_options: core::ptr::from_ref(opt).cast(),
+            num_options: 1,
+            kv_get_callback: ptr::null(),
+            kv_get_user_arg: ptr::null_mut(),
+            kv_put_callback: None,
+            kv_put_user_arg: ptr::null_mut(),
+            client: ptr::null_mut(),
+            kv_try_get_callback: ptr::null(),
+            kv_try_get_user_arg: ptr::null_mut(),
+        };
+
+        // Branch 1 (L43 F): `u32::try_from(val)` is `Err` (`val == -1`).
+        let neg_opt = crate::pjrt_types::PJRT_NamedValue {
+            struct_size: size_of::<crate::pjrt_types::PJRT_NamedValue>(),
+            extension_start: ptr::null_mut(),
+            name: c"num_nodes".as_ptr(),
+            name_size: 9,
+            value_type_and_pad: 1,
+            value_payload: usize::MAX,
+            value_size: 1,
+        };
+        let mut cfg_neg = libtpu_core::config::TpuInitConfig::default();
+        let args_neg = make_args(&neg_opt);
+        // SAFETY: `args_neg.create_options` points to one valid `PJRT_NamedValue` (`neg_opt`).
+        let kv_neg = unsafe { apply_client_create_options(&mut cfg_neg, &args_neg) };
+        assert!(!kv_neg);
+        assert_eq!(
+            cfg_neg.host_bounds,
+            libtpu_core::types::ChipCoordinates::new(1, 1, 1)
+        );
+
+        // Branch 2 (L44 F): `u32::try_from(val)` is `Ok(1)`, `nodes_u32 > 1` is `false`.
+        let one_opt = crate::pjrt_types::PJRT_NamedValue {
+            value_payload: 1,
+            ..neg_opt
+        };
+        let mut cfg_one = libtpu_core::config::TpuInitConfig::default();
+        let args_one = make_args(&one_opt);
+        // SAFETY: `args_one.create_options` points to one valid `PJRT_NamedValue` (`one_opt`).
+        let kv_one = unsafe { apply_client_create_options(&mut cfg_one, &args_one) };
+        assert!(!kv_one);
+        assert_eq!(
+            cfg_one.host_bounds,
+            libtpu_core::types::ChipCoordinates::new(1, 1, 1)
+        );
+
+        // Branch 3 (L45 F): `nodes_u32 == 2 > 1`, but existing `host_bounds` (`4 * 1 * 1 == 4`) is not `< 2`.
+        let two_opt = crate::pjrt_types::PJRT_NamedValue {
+            value_payload: 2,
+            ..neg_opt
+        };
+        let mut cfg_wide = libtpu_core::config::TpuInitConfig {
+            host_bounds: libtpu_core::types::ChipCoordinates::new(4, 1, 1),
+            ..libtpu_core::config::TpuInitConfig::default()
+        };
+        let args_wide = make_args(&two_opt);
+        // SAFETY: `args_wide.create_options` points to one valid `PJRT_NamedValue` (`two_opt`).
+        let kv_wide = unsafe { apply_client_create_options(&mut cfg_wide, &args_wide) };
+        assert!(kv_wide);
+        assert_eq!(
+            cfg_wide.host_bounds,
+            libtpu_core::types::ChipCoordinates::new(4, 1, 1)
+        );
     }
 }

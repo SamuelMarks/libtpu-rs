@@ -5,7 +5,7 @@
 //! sizing and hardware-accurate conversion, packing, and unpacking routines.
 
 use crate::error::{LibTpuError, LibTpuResult};
-use derive_more::Display;
+use derive_more::{Display, From, Into};
 use num_enum::{IntoPrimitive, TryFromPrimitive};
 
 /// IEEE 754 16-bit half-precision floating-point scalar type (`f16`) re-exported from `half`.
@@ -1188,6 +1188,394 @@ impl ElementType {
     }
 }
 
+/// OCP Microscaling (`MX` v1.0) & `TPU7x` (`Ironwood`) unsigned 8-bit shared block exponent (`F8E8M0FNU`, `2^(e - 127)`) (`E8m0BlockExponent`).
+#[repr(transparent)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Display, From, Into)]
+#[display("e8m0({_0:#04x})")]
+pub struct E8m0BlockExponent(pub u8);
+
+impl E8m0BlockExponent {
+    /// Neutral unit scale (`1.0 == 2^(127 - 127)` -> biased exponent `127`).
+    pub const ONE: Self = Self(127);
+
+    /// OCP MX `F8E8M0FNU` `NaN` code (`0xFF`).
+    pub const NAN: Self = Self(0xFF);
+
+    /// Converts this 8-bit shared exponent into its exact `f32` power-of-two multiplier (`2^(e - 127)`),
+    /// mapping `0xFF` to quiet `NaN` and `0x00` to `2^-127` (`f32` subnormal `0x0040_0000`).
+    #[must_use]
+    pub fn to_f32_scale(self) -> f32 {
+        ElementType::f8e8m0fnu_bits_to_f32(self.0)
+    }
+
+    /// Computes the OCP MX v1.0 shared [`E8m0BlockExponent`] for a block whose maximum absolute value is
+    /// `max_abs` relative to the target payload format's maximum finite normal (`elem_max_normal`, e.g. `6.0` for `F4E2M1FN`, `448.0` for `F8E4M3FN`).
+    ///
+    /// # Arguments
+    ///
+    /// * `max_abs` - Maximum `|x|` across the 32- or 64-element microscaling block.
+    /// * `elem_max_normal` - Maximum finite representable magnitude of the payload format (`> 0.0`).
+    #[must_use]
+    pub fn from_block_max_abs(max_abs: f32, elem_max_normal: f32) -> Self {
+        if max_abs.is_nan() || max_abs.is_infinite() || elem_max_normal <= 0.0 {
+            return Self::NAN;
+        }
+        if max_abs == 0.0 {
+            return Self(0);
+        }
+        let ratio = max_abs / elem_max_normal;
+        let bits = ratio.to_bits();
+        let biased_exp = (bits >> 23) & 0xFF;
+        let mantissa = bits & 0x007F_FFFF;
+        // Round exponent up when mantissa > 0 so `max_abs / scale <= elem_max_normal`.
+        let rounded_exp = if biased_exp == 0 {
+            0_u32
+        } else if mantissa != 0 {
+            (biased_exp + 1).min(254)
+        } else {
+            biased_exp.min(254)
+        };
+        Self(u8::try_from(rounded_exp).unwrap_or(0xFE))
+    }
+
+    /// Returns the raw 8-bit `F8E8M0FNU` code.
+    #[must_use]
+    pub const fn as_u8(self) -> u8 {
+        self.0
+    }
+}
+
+/// Packed byte holding two 4-bit `F4E2M1FN` nibbles (`low = bits 0..4`, `high = bits 4..8`) for `TPU7x` (`Ironwood`) (`Fp4E2m1PairByte`).
+#[repr(transparent)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Display, From, Into)]
+#[display("fp4x2({_0:#04x})")]
+pub struct Fp4E2m1PairByte(pub u8);
+
+impl Fp4E2m1PairByte {
+    /// Quantizes and packs two `f32` scalars `(lo, hi)` into one [`Fp4E2m1PairByte`].
+    ///
+    /// # Arguments
+    ///
+    /// * `lo` - Even-index scalar stored in low nibble (`bits 0..4`).
+    /// * `hi` - Odd-index scalar stored in high nibble (`bits 4..8`).
+    #[must_use]
+    pub fn from_f32_pair(lo: f32, hi: f32) -> Self {
+        let lo_nib = ElementType::f32_to_f4e2m1fn_bits(lo) & 0x0F;
+        let hi_nib = ElementType::f32_to_f4e2m1fn_bits(hi) & 0x0F;
+        Self(lo_nib | (hi_nib << 4))
+    }
+
+    /// Unpacks the `(lo, hi)` `F4E2M1FN` nibbles into two exact `f32` values.
+    #[must_use]
+    pub fn to_f32_pair(self) -> (f32, f32) {
+        (
+            ElementType::f4e2m1fn_bits_to_f32(self.0 & 0x0F),
+            ElementType::f4e2m1fn_bits_to_f32((self.0 >> 4) & 0x0F),
+        )
+    }
+
+    /// Returns the raw packed byte.
+    #[must_use]
+    pub const fn as_u8(self) -> u8 {
+        self.0
+    }
+}
+
+/// Microscaling (`MX`) contraction block granularity supported by `TPU7x` (`Ironwood`) (`MxScalingBlockSize`).
+#[repr(u16)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Display)]
+pub enum MxScalingBlockSize {
+    /// OCP Microscaling v1.0 standard `32`-element block per `F8E8M0FNU` shared exponent (`32`).
+    #[default]
+    #[display("mx_block_32")]
+    Block32OcpMxV1 = 32,
+    /// `TPU7x` (`Ironwood`) wide `64`-element systolic sublane block per shared exponent (`64`).
+    #[display("mx_block_64")]
+    Block64IronwoodWide = 64,
+}
+
+impl MxScalingBlockSize {
+    /// Validates and converts a raw block size (`32` or `64`) into [`MxScalingBlockSize`].
+    ///
+    /// # Arguments
+    ///
+    /// * `block_size` - Requested microscaling block element count.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LibTpuError::IronwoodMxBlockScaleError`] if `block_size` is neither `32` nor `64`.
+    pub fn from_block_len(block_size: usize) -> LibTpuResult<Self> {
+        match block_size {
+            32 => Ok(Self::Block32OcpMxV1),
+            64 => Ok(Self::Block64IronwoodWide),
+            other => Err(LibTpuError::ironwood_mx_block_scale_error(
+                "mxfp",
+                "f8e8m0fnu",
+                u16::try_from(other).unwrap_or(u16::MAX),
+                other,
+                Vec::new(),
+                format!("unsupported Ironwood MX block size {other} (expected 32 or 64)"),
+            )),
+        }
+    }
+
+    /// Returns the block element count as `usize` (`32` or `64`).
+    #[must_use]
+    pub const fn as_usize(self) -> usize {
+        self as usize
+    }
+}
+
+/// Packed OCP Microscaling (`MX` v1.0) / `TPU7x` (`Ironwood`) block-quantized payload pairing
+/// element bytes (`F4E2M1FN`, `F8E4M3FN`, or `F8E5M2`) with per-block [`E8m0BlockExponent`] scales
+/// (`QuantizedMxTensorSlab`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct QuantizedMxTensorSlab {
+    /// Quantized element type (`F4E2M1Fn`, `F8E4M3Fn`, or `F8E5M2`).
+    pub element_type: ElementType,
+    /// Microscaling block granularity (`32` or `64` elements per shared `E8M0` exponent).
+    pub block_size: MxScalingBlockSize,
+    /// Total logical scalar element count (`num_blocks * block_size`).
+    pub element_count: usize,
+    /// Dense quantized payload bytes (`element_count / 2` bytes for `F4E2M1Fn`, `element_count` bytes for `FP8`).
+    pub packed_elements: Vec<u8>,
+    /// Shared [`E8m0BlockExponent`] scale per block (`len == element_count / block_size`).
+    pub block_exponents: Vec<E8m0BlockExponent>,
+}
+
+/// `TPU7x` (`Ironwood`) block-scaled `FP4` (`F4E2M1FN`) & microscaling `MXFP8` (`F8E8M0FNU`)
+/// quantization and dequantization port (`Phase 5` §8.1, `IronwoodMxBlockScalePort`).
+pub trait IronwoodMxBlockScalePort {
+    /// Quantizes a contiguous `f32` slice into `32`- or `64`-element OCP MX blocks with shared
+    /// [`E8m0BlockExponent`] (`F8E8M0FNU`) scales.
+    ///
+    /// # Arguments
+    ///
+    /// * `src_f32` - Contiguous `f32` input slice (length must be a positive multiple of `block_size`).
+    /// * `target_dtype` - Quantized element type (`F4E2M1Fn`, `F8E4M3Fn`, or `F8E5M2`).
+    /// * `block_size` - [`MxScalingBlockSize`] (`Block32OcpMxV1` or `Block64IronwoodWide`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LibTpuError::IronwoodMxBlockScaleError`] if `target_dtype` is unsupported or
+    /// `src_f32.len()` is empty or not divisible by `block_size`.
+    fn quantize_f32_to_mx_blocks(
+        &self,
+        src_f32: &[f32],
+        target_dtype: ElementType,
+        block_size: MxScalingBlockSize,
+    ) -> LibTpuResult<QuantizedMxTensorSlab>;
+
+    /// Dequantizes packed `F4E2M1Fn`, `F8E4M3Fn`, or `F8E5M2` blocks paired with shared
+    /// [`E8m0BlockExponent`] (`F8E8M0FNU`) scales back into `f32` elements.
+    ///
+    /// # Arguments
+    ///
+    /// * `packed_elements` - Packed `FP4` (`2` nibbles/byte) or `FP8` (`1` byte/elem) slice.
+    /// * `block_exponents` - Shared [`E8m0BlockExponent`] slice (`1` scale per `block_size` elements).
+    /// * `source_dtype` - Quantized element type (`F4E2M1Fn`, `F8E4M3Fn`, or `F8E5M2`).
+    /// * `block_size` - [`MxScalingBlockSize`] (`Block32OcpMxV1` or `Block64IronwoodWide`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LibTpuError::IronwoodMxBlockScaleError`] if `source_dtype` is unsupported or
+    /// `packed_elements.len()` mismatches `block_exponents.len() * block_size`.
+    fn dequantize_mx_blocks_to_f32(
+        &self,
+        packed_elements: &[u8],
+        block_exponents: &[E8m0BlockExponent],
+        source_dtype: ElementType,
+        block_size: MxScalingBlockSize,
+    ) -> LibTpuResult<Vec<f32>>;
+}
+
+/// Default hardware-exact [`IronwoodMxBlockScalePort`] implementation (`DefaultIronwoodMxBlockScaler`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct DefaultIronwoodMxBlockScaler;
+
+impl DefaultIronwoodMxBlockScaler {
+    /// Returns `(dtype_label, max_normal_f32)` for supported `Ironwood` microscaling element types.
+    ///
+    /// # Arguments
+    ///
+    /// * `dtype` - Candidate quantized [`ElementType`].
+    /// * `block_size` - Active [`MxScalingBlockSize`] for error reporting.
+    /// * `k_elems` - Contraction or element count for error reporting.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LibTpuError::IronwoodMxBlockScaleError`] if `dtype` is not `F4E2M1Fn`, `F8E4M3Fn`, or `F8E5M2`.
+    pub fn mx_dtype_max_normal(
+        dtype: ElementType,
+        block_size: MxScalingBlockSize,
+        k_elems: usize,
+    ) -> LibTpuResult<(&'static str, f32)> {
+        match dtype {
+            ElementType::F4E2M1Fn => Ok(("f4e2m1fn", 6.0_f32)),
+            ElementType::F8E4M3Fn => Ok(("f8e4m3fn", 448.0_f32)),
+            ElementType::F8E5M2 => Ok(("f8e5m2", 57_344.0_f32)),
+            _ => Err(LibTpuError::ironwood_mx_block_scale_error(
+                "unsupported_dtype",
+                "f8e8m0fnu",
+                u16::try_from(block_size.as_usize()).unwrap_or(32),
+                k_elems,
+                Vec::new(),
+                format!("Ironwood MX requires F4E2M1FN, F8E4M3FN, or F8E5M2, got {dtype}"),
+            )),
+        }
+    }
+}
+
+impl IronwoodMxBlockScalePort for DefaultIronwoodMxBlockScaler {
+    fn quantize_f32_to_mx_blocks(
+        &self,
+        src_f32: &[f32],
+        target_dtype: ElementType,
+        block_size: MxScalingBlockSize,
+    ) -> LibTpuResult<QuantizedMxTensorSlab> {
+        let bsize = block_size.as_usize();
+        let (dtype_name, max_normal) =
+            Self::mx_dtype_max_normal(target_dtype, block_size, src_f32.len())?;
+        if src_f32.is_empty() || (src_f32.len() % bsize) != 0 {
+            return Err(LibTpuError::ironwood_mx_block_scale_error(
+                dtype_name,
+                "f8e8m0fnu",
+                u16::try_from(bsize).unwrap_or(32),
+                src_f32.len(),
+                vec![src_f32.len() / bsize],
+                format!(
+                    "MX input length {} must be a positive multiple of block_size {bsize}",
+                    src_f32.len()
+                ),
+            ));
+        }
+        let num_blocks = src_f32.len() / bsize;
+        let mut block_exponents = Vec::with_capacity(num_blocks);
+        let packed_cap = if target_dtype == ElementType::F4E2M1Fn {
+            src_f32.len() / 2
+        } else {
+            src_f32.len()
+        };
+        let mut packed_elements = Vec::with_capacity(packed_cap);
+
+        for block in src_f32.chunks_exact(bsize) {
+            let mut max_abs = 0.0_f32;
+            let mut saw_nonfinite = false;
+            for &v in block {
+                if v.is_finite() {
+                    max_abs = max_abs.max(v.abs());
+                } else {
+                    saw_nonfinite = true;
+                }
+            }
+            let exp = if saw_nonfinite {
+                E8m0BlockExponent::NAN
+            } else {
+                E8m0BlockExponent::from_block_max_abs(max_abs, max_normal)
+            };
+            block_exponents.push(exp);
+            let scale = exp.to_f32_scale();
+            let inv_scale = if scale.is_finite() {
+                1.0_f32 / scale
+            } else {
+                0.0_f32
+            };
+            match target_dtype {
+                ElementType::F4E2M1Fn => {
+                    for pair in block.chunks_exact(2) {
+                        let v0 = pair.first().copied().unwrap_or(0.0) * inv_scale;
+                        let v1 = pair.get(1).copied().unwrap_or(0.0) * inv_scale;
+                        packed_elements.push(Fp4E2m1PairByte::from_f32_pair(v0, v1).as_u8());
+                    }
+                }
+                ElementType::F8E4M3Fn => {
+                    for &v in block {
+                        packed_elements.push(ElementType::f32_to_f8e4m3_bits(v * inv_scale));
+                    }
+                }
+                _ => {
+                    for &v in block {
+                        packed_elements.push(ElementType::f32_to_f8e5m2_bits(v * inv_scale));
+                    }
+                }
+            }
+        }
+
+        Ok(QuantizedMxTensorSlab {
+            element_type: target_dtype,
+            block_size,
+            element_count: src_f32.len(),
+            packed_elements,
+            block_exponents,
+        })
+    }
+
+    fn dequantize_mx_blocks_to_f32(
+        &self,
+        packed_elements: &[u8],
+        block_exponents: &[E8m0BlockExponent],
+        source_dtype: ElementType,
+        block_size: MxScalingBlockSize,
+    ) -> LibTpuResult<Vec<f32>> {
+        let bsize = block_size.as_usize();
+        let total_elems = block_exponents.len().saturating_mul(bsize);
+        let (dtype_name, _) = Self::mx_dtype_max_normal(source_dtype, block_size, total_elems)?;
+        let expected_packed_bytes = if source_dtype == ElementType::F4E2M1Fn {
+            total_elems / 2
+        } else {
+            total_elems
+        };
+        if block_exponents.is_empty() || packed_elements.len() != expected_packed_bytes {
+            return Err(LibTpuError::ironwood_mx_block_scale_error(
+                dtype_name,
+                "f8e8m0fnu",
+                u16::try_from(bsize).unwrap_or(32),
+                total_elems,
+                vec![block_exponents.len()],
+                format!(
+                    "MX dequantize packed byte length {} mismatches expected {expected_packed_bytes} \
+                     for {} blocks of {bsize}",
+                    packed_elements.len(),
+                    block_exponents.len()
+                ),
+            ));
+        }
+
+        let mut out = Vec::with_capacity(total_elems);
+        let bytes_per_block = if source_dtype == ElementType::F4E2M1Fn {
+            bsize / 2
+        } else {
+            bsize
+        };
+        for (b_bytes, &exp) in packed_elements
+            .chunks_exact(bytes_per_block)
+            .zip(block_exponents.iter())
+        {
+            let scale = exp.to_f32_scale();
+            match source_dtype {
+                ElementType::F4E2M1Fn => {
+                    for &raw in b_bytes {
+                        let (lo, hi) = Fp4E2m1PairByte(raw).to_f32_pair();
+                        out.push(lo * scale);
+                        out.push(hi * scale);
+                    }
+                }
+                ElementType::F8E4M3Fn => {
+                    for &raw in b_bytes {
+                        out.push(ElementType::f8e4m3_bits_to_f32(raw) * scale);
+                    }
+                }
+                _ => {
+                    for &raw in b_bytes {
+                        out.push(ElementType::f8e5m2_bits_to_f32(raw) * scale);
+                    }
+                }
+            }
+        }
+        Ok(out)
+    }
+}
+
 #[cfg(test)]
 #[allow(
     clippy::cognitive_complexity,
@@ -1520,5 +1908,153 @@ mod tests {
                 assert_eq!(xla_pt == 0, et == ElementType::Invalid);
             }
         }
+
+        assert_eq!(E8m0BlockExponent::ONE.to_f32_scale(), 1.0_f32);
+        assert!(E8m0BlockExponent::NAN.to_f32_scale().is_nan());
+        assert_eq!(E8m0BlockExponent::from_block_max_abs(0.0, 6.0).as_u8(), 0);
+        assert_eq!(
+            E8m0BlockExponent::from_block_max_abs(f32::NAN, 6.0),
+            E8m0BlockExponent::NAN
+        );
+        assert_eq!(
+            E8m0BlockExponent::from_block_max_abs(6.0, 0.0),
+            E8m0BlockExponent::NAN
+        );
+        assert_eq!(
+            E8m0BlockExponent::from_block_max_abs(6.0, 6.0),
+            E8m0BlockExponent::ONE
+        );
+        let up_exp = E8m0BlockExponent::from_block_max_abs(9.0, 6.0);
+        assert_eq!(up_exp.to_f32_scale(), 2.0_f32);
+        let tiny_exp = E8m0BlockExponent::from_block_max_abs(1.0e-40_f32, 6.0);
+        assert_eq!(tiny_exp.as_u8(), 0);
+        assert_eq!(u8::from(E8m0BlockExponent::from(127_u8)), 127);
+        assert_ne!(up_exp.to_string(), "");
+
+        let fp4_pair = Fp4E2m1PairByte::from_f32_pair(1.5_f32, -3.0_f32);
+        assert_eq!(fp4_pair.to_f32_pair(), (1.5_f32, -3.0_f32));
+        assert_eq!(
+            u8::from(Fp4E2m1PairByte::from(fp4_pair.as_u8())),
+            fp4_pair.as_u8()
+        );
+        assert_ne!(fp4_pair.to_string(), "");
+
+        assert_eq!(MxScalingBlockSize::default().as_usize(), 32);
+        assert_eq!(
+            MxScalingBlockSize::from_block_len(32),
+            Ok(MxScalingBlockSize::Block32OcpMxV1)
+        );
+        assert_eq!(
+            MxScalingBlockSize::from_block_len(64),
+            Ok(MxScalingBlockSize::Block64IronwoodWide)
+        );
+        assert!(MxScalingBlockSize::from_block_len(16).is_err());
+        assert_ne!(MxScalingBlockSize::Block64IronwoodWide.to_string(), "");
+
+        // Phase 5 §8.1: `IronwoodMxBlockScalePort` (`Block32OcpMxV1` & `Block64IronwoodWide` across
+        // `F4E2M1Fn`, `F8E4M3Fn`, `F8E5M2`, non-finite NaN scale, and validation error branches)
+        let scaler = DefaultIronwoodMxBlockScaler;
+        for bsz in [
+            MxScalingBlockSize::Block32OcpMxV1,
+            MxScalingBlockSize::Block64IronwoodWide,
+        ] {
+            let n = bsz.as_usize();
+            let mut sample = Vec::with_capacity(n);
+            for i in 0..n {
+                sample.push(if (i & 1) == 0 { 1.5_f32 } else { -3.0_f32 });
+            }
+            for dt in [
+                ElementType::F4E2M1Fn,
+                ElementType::F8E4M3Fn,
+                ElementType::F8E5M2,
+            ] {
+                let q = scaler
+                    .quantize_f32_to_mx_blocks(&sample, dt, bsz)
+                    .ok()
+                    .unwrap_or_else(|| QuantizedMxTensorSlab {
+                        element_type: dt,
+                        block_size: bsz,
+                        element_count: 0,
+                        packed_elements: Vec::new(),
+                        block_exponents: Vec::new(),
+                    });
+                assert_eq!(q.block_exponents.len(), 1);
+                let dq = scaler
+                    .dequantize_mx_blocks_to_f32(&q.packed_elements, &q.block_exponents, dt, bsz)
+                    .unwrap_or_default();
+                assert_eq!(dq, sample);
+            }
+        }
+        let mut nan_blk = vec![1.0_f32; 32];
+        if let Some(first_slot) = nan_blk.first_mut() {
+            *first_slot = f32::NAN;
+        }
+        let nan_q = scaler.quantize_f32_to_mx_blocks(
+            &nan_blk,
+            ElementType::F4E2M1Fn,
+            MxScalingBlockSize::Block32OcpMxV1,
+        );
+        assert!(nan_q.is_ok_and(|q| q.block_exponents == vec![E8m0BlockExponent::NAN]));
+        assert!(
+            scaler
+                .quantize_f32_to_mx_blocks(
+                    &[1.0_f32; 32],
+                    ElementType::F32,
+                    MxScalingBlockSize::Block32OcpMxV1,
+                )
+                .is_err()
+        );
+        assert!(
+            scaler
+                .quantize_f32_to_mx_blocks(
+                    &[],
+                    ElementType::F4E2M1Fn,
+                    MxScalingBlockSize::Block32OcpMxV1,
+                )
+                .is_err()
+        );
+        assert!(
+            scaler
+                .quantize_f32_to_mx_blocks(
+                    &[1.0_f32; 17],
+                    ElementType::F4E2M1Fn,
+                    MxScalingBlockSize::Block32OcpMxV1,
+                )
+                .is_err()
+        );
+        assert!(
+            scaler
+                .dequantize_mx_blocks_to_f32(
+                    &[],
+                    &[],
+                    ElementType::F4E2M1Fn,
+                    MxScalingBlockSize::Block32OcpMxV1,
+                )
+                .is_err()
+        );
+        assert!(
+            scaler
+                .dequantize_mx_blocks_to_f32(
+                    &[0_u8; 7],
+                    &[E8m0BlockExponent::ONE],
+                    ElementType::F4E2M1Fn,
+                    MxScalingBlockSize::Block32OcpMxV1,
+                )
+                .is_err()
+        );
+        assert!(
+            scaler
+                .dequantize_mx_blocks_to_f32(
+                    &[0_u8; 32],
+                    &[E8m0BlockExponent::ONE],
+                    ElementType::F32,
+                    MxScalingBlockSize::Block32OcpMxV1,
+                )
+                .is_err()
+        );
+        assert_eq!(
+            E8m0BlockExponent::from_block_max_abs(f32::INFINITY, 6.0),
+            E8m0BlockExponent::NAN
+        );
     }
 }

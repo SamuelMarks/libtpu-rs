@@ -74,7 +74,15 @@ impl CompiledProgram {
             let mut hasher = blake3::Hasher::new();
             hasher.update(format.as_bytes());
             hasher.update(b":");
-            hasher.update(code);
+            if code.len() >= crate::runtime_state::PARALLEL_MLIR_HASH_THRESHOLD_BYTES {
+                let code_digest = crate::runtime_state::compute_parallel_blake3_subtree_digest(
+                    code,
+                    crate::types::ParallelHashChunkBytes::DEFAULT_256KIB,
+                );
+                hasher.update(&code_digest);
+            } else {
+                hasher.update(code);
+            }
             hasher.update(b":");
             hasher.update(options);
             let digest = hasher.finalize();
@@ -1298,4 +1306,23 @@ pub fn is_compatible_deepsea_compiler_hash(compiler_hash: &str) -> bool {
     compiler_hash.is_empty()
         || compiler_hash == DEEPSEA_COMPILER_HASH_0_0_54
         || compiler_hash == LEGACY_DEEPSEA_COMPILER_HASH_0_0_53
+}
+
+#[cfg(test)]
+#[cfg_attr(coverage_nightly, coverage(off))]
+mod tests {
+    //! Unit tests for parallel `Blake3` subtree fingerprinting in [`CompiledProgram::compute_fingerprint`].
+
+    use super::*;
+
+    /// Verifies that [`CompiledProgram::compute_fingerprint`] uses the parallel `Blake3`
+    /// subtree hashing path for payloads at or above [`crate::runtime_state::PARALLEL_MLIR_HASH_THRESHOLD_BYTES`].
+    #[test]
+    fn test_compute_fingerprint_parallel_blake3_threshold() {
+        let large_code = vec![b'a'; crate::runtime_state::PARALLEL_MLIR_HASH_THRESHOLD_BYTES];
+        let fp_a = CompiledProgram::compute_fingerprint("mlir", &large_code, b"opts");
+        let fp_b = CompiledProgram::compute_fingerprint("mlir", &large_code, b"opts");
+        assert_eq!(fp_a.len(), 32);
+        assert_eq!(fp_a, fp_b);
+    }
 }

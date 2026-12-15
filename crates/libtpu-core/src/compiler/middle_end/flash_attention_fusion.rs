@@ -11,7 +11,7 @@ use crate::compiler::opcode::{
 };
 use crate::error::{LibTpuError, LibTpuResult};
 use crate::types::{AttentionMaskKind, ElementType, GqaHeadRatio, MemoryLayout, Shape};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 
 /// Default on-chip `VMEM` / L1 query block tile rows (`B_r = 64`) for fused `FlashAttention`.
 pub const FLASH_ATTN_BLOCK_Q: usize = 64;
@@ -1493,35 +1493,8 @@ impl FlashAttentionPatternFusionPass {
 /// * `bundles` - Mutable instruction stream to prune.
 /// * `output_slots` - Live-out program output slots.
 pub fn prune_dead_pure_bundles(bundles: &mut Vec<TpuInstructionBundle>, output_slots: &[usize]) {
-    if output_slots.is_empty() {
-        return;
-    }
-    let mut live: BTreeSet<usize> = output_slots.iter().copied().collect();
-    for b in bundles.iter().rev() {
-        let out_live = (0..=b.attrs.extra_output_shapes.len())
-            .any(|off| live.contains(&(b.output_slot + off)));
-        if b.opcode.has_side_effects() || out_live {
-            live.insert(b.output_slot);
-            for &op in &b.operand_slots {
-                live.insert(op);
-            }
-            for sub in &b.attrs.sub_computations {
-                for sb in sub {
-                    for &op in &sb.operand_slots {
-                        live.insert(op);
-                    }
-                }
-            }
-        }
-    }
-    bundles.retain(|b| {
-        b.opcode.has_side_effects()
-            || (0..=b.attrs.extra_output_shapes.len())
-                .any(|off| live.contains(&(b.output_slot + off)))
-    });
-    for (idx, b) in bundles.iter_mut().enumerate() {
-        b.pc_offset = u32::try_from(idx).unwrap_or(0);
-    }
+    let _ =
+        crate::compiler::middle_end::eliminate_dead_bundles_bitvec(bundles, output_slots, false);
 }
 
 #[cfg(test)]

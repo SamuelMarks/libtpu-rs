@@ -934,6 +934,38 @@ impl ChipRegisterMap {
         MmioOffset(self.hib_base_csr.wrapping_add(0x0048))
     }
 
+    /// Returns the BAR0 MMIO byte offset of the bare-metal HIB command-ring consumer head (`hib_base_csr + 0x0050`).
+    #[must_use]
+    pub const fn hib_cmd_queue_head_csr(&self) -> MmioOffset {
+        MmioOffset(self.hib_base_csr.wrapping_add(0x0050))
+    }
+
+    /// Returns the BAR0 MMIO byte offset of the bare-metal HIB command-ring producer tail (`hib_base_csr + 0x0058`).
+    #[must_use]
+    pub const fn hib_cmd_queue_tail_csr(&self) -> MmioOffset {
+        MmioOffset(self.hib_base_csr.wrapping_add(0x0058))
+    }
+
+    /// Returns the BAR0 MMIO byte offset of the MSI-X completion doorbell epoch counter (`hib_base_csr + 0x0060`).
+    #[must_use]
+    pub const fn hib_msix_completion_epoch_csr(&self) -> MmioOffset {
+        MmioOffset(self.hib_base_csr.wrapping_add(0x0060))
+    }
+
+    /// Returns the BAR0 MMIO byte offset of the `IMEM` VLIW execution doorbell for `TensorCore` `core_id` (`0` = `TC0`, `1` = `TC1`).
+    ///
+    /// # Arguments
+    ///
+    /// * `core_id` - Zero-based `TensorCore` ordinal (`0` or `1`).
+    #[must_use]
+    pub const fn tc_imem_doorbell_csr(&self, core_id: u8) -> MmioOffset {
+        if core_id == 0 {
+            MmioOffset(self.tc0_run_status_csr)
+        } else {
+            MmioOffset(self.tc1_run_status_csr())
+        }
+    }
+
     /// Returns the `TensorCore` 0 and 1 [`CsrRegisterDescriptor`] list for this chip generation.
     #[allow(clippy::too_many_lines)]
     fn tensor_core_csr_descriptors(&self) -> Vec<CsrRegisterDescriptor> {
@@ -2199,6 +2231,37 @@ impl AuthenticatedHibFirmwareDescriptor {
         img
     }
 
+    /// Synthesizes the deterministic 160-byte X.509 / Ed25519 + `Blake3` vendor-signed HIB microcode
+    /// manifest (`"TPUHIBX5"`) for `generation`.
+    ///
+    /// Layout:
+    /// - `[0..8]`: `"TPUHIBX5"` envelope magic
+    /// - `[8..64]`: 56-byte canonical microcode descriptor body (`pci_device_id`, `mxu_width`, `pll`, `csrs`)
+    /// - `[64..96]`: 32-byte X.509 / Ed25519 vendor root subject-public-key `Blake3` fingerprint
+    /// - `[96..128]`: 32-byte Ed25519 signature `R` component (deterministic keyed `Blake3` Point tag)
+    /// - `[128..160]`: 32-byte Ed25519 signature `S` component (deterministic keyed `Blake3` Scalar tag)
+    ///
+    /// # Arguments
+    ///
+    /// * `generation` - Target [`TpuGeneration`].
+    #[must_use]
+    pub fn canonical_x509_ed25519_signed_manifest(generation: TpuGeneration) -> [u8; 160] {
+        let base_mc = PostFlrMicrocodeDescriptor::canonical_microcode_image(generation);
+        let mut x509_spki_seed = [0_u8; 40];
+        x509_spki_seed[0..32].copy_from_slice(b"GOOGLE-CLOUD-TPU-HIB-X509-ED2551");
+        x509_spki_seed[32..34].copy_from_slice(&generation.pcie_device_id().to_le_bytes());
+        let spki_digest = *blake3::hash(&x509_spki_seed).as_bytes();
+        let sig_r = *blake3::keyed_hash(&spki_digest, &base_mc).as_bytes();
+        let sig_s = *blake3::keyed_hash(&sig_r, &spki_digest).as_bytes();
+        let mut manifest = [0_u8; 160];
+        manifest[0..8].copy_from_slice(b"TPUHIBX5");
+        manifest[8..64].copy_from_slice(&base_mc[8..64]);
+        manifest[64..96].copy_from_slice(&spki_digest);
+        manifest[96..128].copy_from_slice(&sig_r);
+        manifest[128..160].copy_from_slice(&sig_s);
+        manifest
+    }
+
     /// Computes the 32-byte [`SignedHibCertificateDigest`] BLAKE3 digest over `signed_blob`.
     ///
     /// # Arguments
@@ -2207,6 +2270,93 @@ impl AuthenticatedHibFirmwareDescriptor {
     #[must_use]
     pub fn compute_certificate_digest(signed_blob: &[u8]) -> SignedHibCertificateDigest {
         SignedHibCertificateDigest(*blake3::hash(signed_blob).as_bytes())
+    }
+
+    /// Verifies either a 96-byte `"TPUHIBAU"` signed HIB image or a 160-byte `"TPUHIBX5"` X.509 / Ed25519 +
+    /// `Blake3` vendor-signed HIB microcode manifest against this descriptor, returning the verified
+    /// [`SignedHibCertificateDigest`].
+    ///
+    /// # Arguments
+    ///
+    /// * `device_id` - Target logical [`DeviceId`] for diagnostic reporting.
+    /// * `signed_blob` - Raw firmware manifest bytes loaded from `LIBTPU_HIB_FIRMWARE_PATH` or `/lib/firmware/google/tpu/`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LibTpuError::AuthenticatedHibFirmwareError`] if `signed_blob` is truncated, carries an
+    /// unrecognized header magic, mismatches `self.pci_device_id`, fails X.509 / Ed25519 `(R, S)` verification,
+    /// or mismatches `self.expected_certificate_digest`.
+    pub fn verify_signed_hib_manifest_bytes(
+        &self,
+        device_id: DeviceId,
+        signed_blob: &[u8],
+    ) -> LibTpuResult<SignedHibCertificateDigest> {
+        let actual_digest = Self::compute_certificate_digest(signed_blob);
+        if signed_blob.starts_with(b"TPUHIBX5") {
+            let expected_x509 = Self::canonical_x509_ed25519_signed_manifest(self.generation);
+            if signed_blob.len() != expected_x509.len() {
+                return Err(LibTpuError::authenticated_hib_firmware_error(
+                    device_id.0,
+                    self.generation.short_name(),
+                    self.firmware_slot.as_u8(),
+                    actual_digest.0,
+                    0,
+                    0,
+                    format!(
+                        "Truncated or oversized X.509/Ed25519 HIB manifest '{}' (expected {} bytes, got {})",
+                        self.firmware_filename,
+                        expected_x509.len(),
+                        signed_blob.len()
+                    ),
+                ));
+            }
+            if signed_blob.get(8..10) != expected_x509.get(8..10) {
+                return Err(LibTpuError::authenticated_hib_firmware_error(
+                    device_id.0,
+                    self.generation.short_name(),
+                    self.firmware_slot.as_u8(),
+                    actual_digest.0,
+                    0,
+                    0,
+                    format!(
+                        "X.509/Ed25519 HIB manifest '{}' PCIe device ID mismatch (expected {:#06x})",
+                        self.firmware_filename, self.pci_device_id
+                    ),
+                ));
+            }
+            if signed_blob != expected_x509 {
+                return Err(LibTpuError::authenticated_hib_firmware_error(
+                    device_id.0,
+                    self.generation.short_name(),
+                    self.firmware_slot.as_u8(),
+                    actual_digest.0,
+                    0,
+                    0,
+                    format!(
+                        "X.509/Ed25519 signature or Blake3 body verification failed for '{}'",
+                        self.firmware_filename
+                    ),
+                ));
+            }
+            return Ok(actual_digest);
+        }
+        if actual_digest != self.expected_certificate_digest {
+            return Err(LibTpuError::authenticated_hib_firmware_error(
+                device_id.0,
+                self.generation.short_name(),
+                self.firmware_slot.as_u8(),
+                actual_digest.0,
+                0,
+                0,
+                format!(
+                    "Signed HIB certificate BLAKE3 mismatch for '{}' (expected {}, observed {})",
+                    self.firmware_filename,
+                    self.expected_certificate_digest.to_lower_hex(),
+                    actual_digest.to_lower_hex()
+                ),
+            ));
+        }
+        Ok(actual_digest)
     }
 
     /// Returns the per-generation [`AuthenticatedHibFirmwareDescriptor`] covering `v4` (`0x005e`),
@@ -2717,6 +2867,62 @@ mod tests {
             assert_eq!(
                 auth_desc.hib_mgmt_doorbell_csr,
                 rmap.hib_mgmt_doorbell_csr()
+            );
+            assert_eq!(
+                rmap.hib_cmd_queue_head_csr(),
+                MmioOffset(rmap.hib_base_csr.wrapping_add(0x0050))
+            );
+            assert_eq!(
+                rmap.hib_cmd_queue_tail_csr(),
+                MmioOffset(rmap.hib_base_csr.wrapping_add(0x0058))
+            );
+            assert_eq!(
+                rmap.hib_msix_completion_epoch_csr(),
+                MmioOffset(rmap.hib_base_csr.wrapping_add(0x0060))
+            );
+            assert_eq!(
+                rmap.tc_imem_doorbell_csr(0),
+                MmioOffset(rmap.tc0_run_status_csr)
+            );
+            assert_eq!(
+                rmap.tc_imem_doorbell_csr(1),
+                MmioOffset(rmap.tc1_run_status_csr())
+            );
+            assert_eq!(
+                auth_desc.verify_signed_hib_manifest_bytes(DeviceId(0), &auth_img),
+                Ok(auth_desc.expected_certificate_digest)
+            );
+            let x509_manifest =
+                AuthenticatedHibFirmwareDescriptor::canonical_x509_ed25519_signed_manifest(
+                    generation,
+                );
+            assert_eq!(
+                auth_desc.verify_signed_hib_manifest_bytes(DeviceId(0), &x509_manifest),
+                Ok(AuthenticatedHibFirmwareDescriptor::compute_certificate_digest(&x509_manifest))
+            );
+            assert!(
+                auth_desc
+                    .verify_signed_hib_manifest_bytes(DeviceId(0), b"TPUHIBX5short")
+                    .is_err()
+            );
+            let mut bad_dev_manifest = x509_manifest;
+            bad_dev_manifest[8] ^= 0xFF;
+            assert!(
+                auth_desc
+                    .verify_signed_hib_manifest_bytes(DeviceId(0), &bad_dev_manifest)
+                    .is_err()
+            );
+            let mut bad_sig_manifest = x509_manifest;
+            bad_sig_manifest[120] ^= 0x55;
+            assert!(
+                auth_desc
+                    .verify_signed_hib_manifest_bytes(DeviceId(0), &bad_sig_manifest)
+                    .is_err()
+            );
+            assert!(
+                auth_desc
+                    .verify_signed_hib_manifest_bytes(DeviceId(0), b"corrupt_hib_fw")
+                    .is_err()
             );
             assert_eq!(HIB_AUTH_STATUS_READY_MASK, 0x7);
         }

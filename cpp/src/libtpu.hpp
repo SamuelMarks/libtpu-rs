@@ -12,6 +12,7 @@
 #include <span>
 #include <string>
 #include <string_view>
+#include <vector>
 
 /**
  * @namespace libtpu
@@ -236,6 +237,156 @@ private:
   LibTpuCStatus raw_;
   /** @brief Owned diagnostic message string of arbitrary length. */
   std::string msg_str_;
+};
+
+/**
+ * @brief Zero-exception monadic value-or-status container (`Result<T>`) for
+ * C++20 callers.
+ * @tparam T Contained value type.
+ */
+template <typename T> class [[nodiscard]] Result {
+public:
+  /**
+   * @brief Constructs a successful `Result<T>` holding `value`.
+   * @param value Contained success value.
+   */
+  explicit Result(T value) noexcept
+      : status_(LibTpuCStatus{0, nullptr}, ""),
+        value_(static_cast<T &&>(value)) {}
+
+  /**
+   * @brief Constructs a failed `Result<T>` holding `status` and a default `T`.
+   * @param status Non-OK `Status` instance.
+   */
+  explicit Result(Status &&status) noexcept
+      : status_(static_cast<Status &&>(status)), value_{} {}
+
+  /**
+   * @brief Deleted copy constructor.
+   * @param other Other result instance.
+   */
+  Result(const Result &other) = delete;
+
+  /**
+   * @brief Deleted copy assignment operator.
+   * @param other Other result instance.
+   * @return Reference to this result.
+   */
+  Result &operator=(const Result &other) = delete;
+
+  /**
+   * @brief Move constructor transferring `status_` and `value_`.
+   * @param other Rvalue `Result<T>` to move from.
+   */
+  Result(Result &&other) noexcept
+      : status_(static_cast<Status &&>(other.status_)),
+        value_(static_cast<T &&>(other.value_)) {}
+
+  /**
+   * @brief Move assignment operator transferring `status_` and `value_`.
+   * @param other Rvalue `Result<T>` to move from.
+   * @return Reference to this result.
+   */
+  Result &operator=(Result &&other) noexcept {
+    status_ = static_cast<Status &&>(other.status_);
+    value_ = static_cast<T &&>(other.value_);
+    return *this;
+  }
+
+  /**
+   * @brief Returns `true` if the contained `Status` is `OK` (`code == 0`).
+   * @return `true` on success, `false` on error.
+   */
+  [[nodiscard]] bool is_ok() const noexcept { return status_.is_ok(); }
+
+  /**
+   * @brief Returns a const reference to the underlying `Status`.
+   * @return Const reference to `Status`.
+   */
+  [[nodiscard]] const Status &status() const noexcept { return status_; }
+
+  /**
+   * @brief Returns a const reference to the contained value `T`.
+   * @return Const reference to `value_`.
+   */
+  [[nodiscard]] const T &value() const noexcept { return value_; }
+
+  /**
+   * @brief Extracts the contained value `T` by rvalue move (`take_value`).
+   * @return Rvalue reference to `value_`.
+   */
+  [[nodiscard]] T &&take_value() noexcept { return static_cast<T &&>(value_); }
+
+  /**
+   * @brief Returns `value_` when `is_ok()` is `true`, otherwise returns
+   * `fallback`.
+   * @param fallback Fallback value returned when `!is_ok()`.
+   * @return Contained value or `fallback`.
+   */
+  [[nodiscard]] T value_or(T fallback) const noexcept {
+    if (status_.is_ok()) {
+      return value_;
+    }
+    return fallback;
+  }
+
+  /**
+   * @brief Transforms the contained value via `fn(value_)` when `is_ok()`, or
+   * propagates the failure `Status` without exceptions.
+   * @tparam Fn Callable `U(const T&)`.
+   * @param fn Mapping function invoked on `value_` when `is_ok()`.
+   * @return `Result<decltype(fn(value_))>` holding mapped value or propagated
+   * error `Status`.
+   */
+  template <typename Fn>
+  [[nodiscard]] auto map(Fn &&fn) const noexcept
+      -> Result<decltype(fn(this->value()))> {
+    using OutT = decltype(fn(this->value()));
+    if (status_.is_ok()) {
+      return Result<OutT>(fn(value_));
+    }
+    return Result<OutT>(
+        Status(LibTpuCStatus{status_.code(), nullptr}, status_.message()));
+  }
+
+  /**
+   * @brief Chains a fallible computation `fn(value_) -> Result<U>` when
+   * `is_ok()`, or propagates the failure `Status` without exceptions.
+   * @tparam Fn Callable returning `Result<U>`.
+   * @param fn Monadic continuation invoked on `value_` when `is_ok()`.
+   * @return Result of `fn(value_)` or propagated failure `Result<U>`.
+   */
+  template <typename Fn>
+  [[nodiscard]] auto and_then(Fn &&fn) const noexcept
+      -> decltype(fn(this->value())) {
+    using NextRes = decltype(fn(this->value()));
+    if (status_.is_ok()) {
+      return fn(value_);
+    }
+    return NextRes(
+        Status(LibTpuCStatus{status_.code(), nullptr}, status_.message()));
+  }
+
+private:
+  /** @brief Underlying operation status. */
+  Status status_;
+  /** @brief Contained value payload. */
+  T value_;
+};
+
+/**
+ * @brief Multi-chip `.safetensors` / `Orbax` shard placement policy matching
+ * `CheckpointShardPlacementSpec` (`CheckpointShardPlacement`).
+ */
+enum class CheckpointShardPlacement : uint8_t {
+  /** @brief Replicate the full tensor identically across all target chips
+   * (`0`). */
+  ReplicatedAllChips = 0,
+  /** @brief Partition contiguous outer rows (`axis = 0`) across target chips
+   * (`1`). */
+  RowShardedAxis0 = 1,
+  /** @brief Partition columns (`axis = 1`) across target chips (`2`). */
+  ColumnShardedAxis1 = 2,
 };
 
 /**
@@ -730,6 +881,29 @@ public:
                                        uint64_t file_offset_bytes,
                                        bool strict_p2p,
                                        Buffer *buffer_out) noexcept;
+
+  /**
+   * @brief Parses the 8-byte header of a `.safetensors` checkpoint shard and
+   * streams `tensor_name` directly into single-device or sharded multi-chip
+   * `Buffer` handles via BAR2 P2P (`libtpu_rs_load_safetensors_sharded_p2p`).
+   * @param file_path Null-terminated UTF-8 filesystem path to `.safetensors`
+   * file.
+   * @param tensor_name Null-terminated UTF-8 tensor identifier inside the
+   * header.
+   * @param device_ids Ordered span of target logical TPU device IDs (`>= 1`).
+   * @param placement Multi-chip shard placement policy (`ReplicatedAllChips`,
+   * `RowShardedAxis0`, or `ColumnShardedAxis1`).
+   * @param strict_p2p When `true`, rejects non-P2P topologies instead of NUMA
+   * hugepage fallback.
+   * @return `Result<std::vector<Buffer>>` containing one `Buffer` per target
+   * device on success, or a non-OK `Status` on error.
+   */
+  [[nodiscard]] Result<std::vector<Buffer>>
+  load_safetensors_p2p(const char *file_path, const char *tensor_name,
+                       std::span<const uint32_t> device_ids,
+                       CheckpointShardPlacement placement =
+                           CheckpointShardPlacement::ReplicatedAllChips,
+                       bool strict_p2p = false) noexcept;
 
   /**
    * @brief Compiles and loads an HLO or `StableHLO` program.
@@ -2807,135 +2981,6 @@ private:
   int32_t device_type_;
 };
 
-/**
- * @brief Zero-exception monadic value-or-status container (`Result<T>`) for
- * C++20 callers.
- * @tparam T Contained value type.
- */
-template <typename T> class [[nodiscard]] Result {
-public:
-  /**
-   * @brief Constructs a successful `Result<T>` holding `value`.
-   * @param value Contained success value.
-   */
-  explicit Result(T value) noexcept
-      : status_(LibTpuCStatus{0, nullptr}, ""),
-        value_(static_cast<T &&>(value)) {}
-
-  /**
-   * @brief Constructs a failed `Result<T>` holding `status` and a default `T`.
-   * @param status Non-OK `Status` instance.
-   */
-  explicit Result(Status &&status) noexcept
-      : status_(static_cast<Status &&>(status)), value_{} {}
-
-  /**
-   * @brief Deleted copy constructor.
-   * @param other Other result instance.
-   */
-  Result(const Result &other) = delete;
-
-  /**
-   * @brief Deleted copy assignment operator.
-   * @param other Other result instance.
-   * @return Reference to this result.
-   */
-  Result &operator=(const Result &other) = delete;
-
-  /**
-   * @brief Move constructor transferring `status_` and `value_`.
-   * @param other Rvalue `Result<T>` to move from.
-   */
-  Result(Result &&other) noexcept
-      : status_(static_cast<Status &&>(other.status_)),
-        value_(static_cast<T &&>(other.value_)) {}
-
-  /**
-   * @brief Move assignment operator transferring `status_` and `value_`.
-   * @param other Rvalue `Result<T>` to move from.
-   * @return Reference to this result.
-   */
-  Result &operator=(Result &&other) noexcept {
-    status_ = static_cast<Status &&>(other.status_);
-    value_ = static_cast<T &&>(other.value_);
-    return *this;
-  }
-
-  /**
-   * @brief Returns `true` if the contained `Status` is `OK` (`code == 0`).
-   * @return `true` on success, `false` on error.
-   */
-  [[nodiscard]] bool is_ok() const noexcept { return status_.is_ok(); }
-
-  /**
-   * @brief Returns a const reference to the underlying `Status`.
-   * @return Const reference to `Status`.
-   */
-  [[nodiscard]] const Status &status() const noexcept { return status_; }
-
-  /**
-   * @brief Returns a const reference to the contained value `T`.
-   * @return Const reference to `value_`.
-   */
-  [[nodiscard]] const T &value() const noexcept { return value_; }
-
-  /**
-   * @brief Returns `value_` when `is_ok()` is `true`, otherwise returns
-   * `fallback`.
-   * @param fallback Fallback value returned when `!is_ok()`.
-   * @return Contained value or `fallback`.
-   */
-  [[nodiscard]] T value_or(T fallback) const noexcept {
-    if (status_.is_ok()) {
-      return value_;
-    }
-    return fallback;
-  }
-
-  /**
-   * @brief Transforms the contained value via `fn(value_)` when `is_ok()`, or
-   * propagates the failure `Status` without exceptions.
-   * @tparam Fn Callable `U(const T&)`.
-   * @param fn Mapping function invoked on `value_` when `is_ok()`.
-   * @return `Result<decltype(fn(value_))>` holding mapped value or propagated
-   * error `Status`.
-   */
-  template <typename Fn>
-  [[nodiscard]] auto map(Fn &&fn) const noexcept
-      -> Result<decltype(fn(this->value()))> {
-    using OutT = decltype(fn(this->value()));
-    if (status_.is_ok()) {
-      return Result<OutT>(fn(value_));
-    }
-    return Result<OutT>(
-        Status(LibTpuCStatus{status_.code(), nullptr}, status_.message()));
-  }
-
-  /**
-   * @brief Chains a fallible computation `fn(value_) -> Result<U>` when
-   * `is_ok()`, or propagates the failure `Status` without exceptions.
-   * @tparam Fn Callable returning `Result<U>`.
-   * @param fn Monadic continuation invoked on `value_` when `is_ok()`.
-   * @return Result of `fn(value_)` or propagated failure `Result<U>`.
-   */
-  template <typename Fn>
-  [[nodiscard]] auto and_then(Fn &&fn) const noexcept
-      -> decltype(fn(this->value())) {
-    using NextRes = decltype(fn(this->value()));
-    if (status_.is_ok()) {
-      return fn(value_);
-    }
-    return NextRes(
-        Status(LibTpuCStatus{status_.code(), nullptr}, status_.message()));
-  }
-
-private:
-  /** @brief Underlying operation status. */
-  Status status_;
-  /** @brief Contained value payload. */
-  T value_;
-};
-
 /** @brief Strongly-typed C++20 alias for `LibTpuPhase5Telemetry` (`88` bytes).
  */
 using Phase5Telemetry = LibTpuPhase5Telemetry;
@@ -3107,14 +3152,14 @@ using SiliconFrontierTelemetry = LibTpuSiliconFrontierTelemetry;
 query_silicon_frontier_telemetry() noexcept;
 
 /**
- * @brief Strongly-typed C++20 alias for the 168-byte
+ * @brief Strongly-typed C++20 alias for the 184-byte
  * `LibTpuPmuTelemetrySnapshot` hardware `PMU` counter snapshot
  * (`PmuTelemetrySnapshot`).
  */
 using PmuTelemetrySnapshot = LibTpuPmuTelemetrySnapshot;
 
 /**
- * @brief Queries the 168-byte hardware `PMU` and systolic `XSpace` counter
+ * @brief Queries the 184-byte hardware `PMU` and systolic `XSpace` counter
  * snapshot for `device_id` (`0..64`) (`query_pmu_telemetry_snapshot`).
  * @param device_id Target logical TPU device ordinal (defaults to `0`).
  * @return `Result<PmuTelemetrySnapshot>` containing the live `PMU` snapshot on
@@ -3122,6 +3167,28 @@ using PmuTelemetrySnapshot = LibTpuPmuTelemetrySnapshot;
  */
 [[nodiscard]] Result<PmuTelemetrySnapshot>
 query_pmu_telemetry_snapshot(uint32_t device_id = 0U) noexcept;
+
+/**
+ * @brief Returns the signed IEEE-1588 PTP host-to-OCS clock offset in
+ * nanoseconds from `snapshot` (`pmu_ptp_clock_offset_ns`).
+ * @param snapshot Sampled 184-byte `PmuTelemetrySnapshot`.
+ * @return Signed PTP clock offset in nanoseconds.
+ */
+[[nodiscard]] constexpr int64_t
+pmu_ptp_clock_offset_ns(const PmuTelemetrySnapshot &snapshot) noexcept {
+  return snapshot.ptp_clock_offset_ns;
+}
+
+/**
+ * @brief Returns the Optical Circuit Switch (`OCS`) global sync beacon epoch
+ * from `snapshot` (`pmu_ocs_sync_epoch`).
+ * @param snapshot Sampled 184-byte `PmuTelemetrySnapshot`.
+ * @return Active 64-bit OCS global sync beacon epoch.
+ */
+[[nodiscard]] constexpr uint64_t
+pmu_ocs_sync_epoch(const PmuTelemetrySnapshot &snapshot) noexcept {
+  return snapshot.ocs_sync_epoch;
+}
 
 /**
  * @brief Strongly-typed C++20 alias for the 48-byte

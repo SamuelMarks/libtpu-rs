@@ -611,10 +611,10 @@ def verify_workspace_ast_invariants(
                     f"{rs_path.name}: #[target_feature] micro-kernel missing "
                     "`// SAFETY:` proof or ScalarPortable twin"
                 )
-        for err_m in re.finditer(r"\benum\s+([A-Za-z0-9_]*Error)\b", prod_text):
+        for err_m in re.finditer(r"\benum\s+([A-Za-z0-9_]*Error)\b", rs_text):
             if (rs_path.name, err_m.group(1)) != ("error.rs", "LibTpuError"):
                 violations.append(f"{rs_path.name}: secondary error enum '{err_m.group(1)}'")
-        for st_m in re.finditer(r"\bstruct\s+([A-Za-z0-9_]*Error)\b", prod_text):
+        for st_m in re.finditer(r"\bstruct\s+([A-Za-z0-9_]*Error)\b", rs_text):
             if (rs_path.name, st_m.group(1)) not in allowed_error_structs:
                 violations.append(f"{rs_path.name}: secondary error struct '{st_m.group(1)}'")
         for raw_line in rs_text.splitlines():
@@ -673,16 +673,27 @@ def verify_workspace_ast_invariants(
                     violations.append(f"{py_path.name}: forbidden untyped # type: ignore")
 
     forbidden_push_re = re.compile(r"\bgit" + r"\s+push\b")
+    forbidden_node_mgr_re = re.compile(r"\b(?:mise|fnm)\s+(?:use|exec|install|env)\b")
     for script_dir_name in ("scripts", "examples", ".github"):
         scripts_root = repo_root / script_dir_name
         if scripts_root.exists():
             for script_file in sorted(scripts_root.rglob("*")):
-                if (
-                    script_file.is_file()
-                    and script_file.suffix in (".py", ".sh", ".cmd", ".yml", ".yaml")
-                    and forbidden_push_re.search(script_file.read_text(encoding="utf-8"))
+                if script_file.is_file() and script_file.suffix in (
+                    ".py",
+                    ".sh",
+                    ".cmd",
+                    ".yml",
+                    ".yaml",
                 ):
-                    violations.append(f"{script_file.name}: forbidden git remote push invocation")
+                    script_body = script_file.read_text(encoding="utf-8")
+                    if forbidden_push_re.search(script_body):
+                        violations.append(
+                            f"{script_file.name}: forbidden git remote push invocation"
+                        )
+                    if forbidden_node_mgr_re.search(script_body):
+                        violations.append(
+                            f"{script_file.name}: forbidden mise/fnm version manager invocation"
+                        )
 
     violations.extend(verify_version_anchors(repo_root))
     return violations

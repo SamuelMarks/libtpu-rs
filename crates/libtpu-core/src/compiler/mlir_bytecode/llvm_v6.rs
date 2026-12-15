@@ -344,6 +344,28 @@ fn read_dict_pairs(cur: &mut &[u8]) -> Option<Vec<(usize, usize)>> {
     Some(pairs)
 }
 
+/// Carves a zero-copy [`AlignedTensorSlab`] sub-view out of `container` when `sub_slice` lies
+/// within `base_addr .. base_addr + root_slab.len()`, or falls back to [`AlignedTensorSlab::from_slice`].
+///
+/// # Arguments
+///
+/// * `sub_slice` - Borrowed payload slice inside the MLIR bytecode buffer.
+/// * `container` - Optional `(container_base_addr, container_slab)` pair for zero-copy sub-slicing.
+fn slice_to_zero_copy_slab(
+    sub_slice: &[u8],
+    container: Option<(usize, &AlignedTensorSlab)>,
+) -> AlignedTensorSlab {
+    if let Some((base_addr, root_slab)) = container {
+        let sub_addr = sub_slice.as_ptr() as usize;
+        if let Some(rel_off) = sub_addr.checked_sub(base_addr)
+            && let Some(view) = root_slab.subslice(rel_off, sub_slice.len())
+        {
+            return view;
+        }
+    }
+    AlignedTensorSlab::from_slice(sub_slice)
+}
+
 /// Decodes a `vhlo` custom attribute slice from Section `2`.
 ///
 /// # Arguments
@@ -351,7 +373,13 @@ fn read_dict_pairs(cur: &mut &[u8]) -> Option<Vec<(usize, usize)>> {
 /// * `tag` - `VHLO` attribute discriminant tag.
 /// * `cur` - Remaining attribute payload bytes after `tag`.
 /// * `strings` - Decoded Section-0 string table.
-fn decode_vhlo_attr(tag: u64, mut cur: &[u8], strings: &[String]) -> LibTpuResult<RawV6Attr> {
+/// * `container` - Optional `(base_addr, root_slab)` for zero-copy `>= 4 KiB` `TensorV1Attr` views.
+fn decode_vhlo_attr(
+    tag: u64,
+    mut cur: &[u8],
+    strings: &[String],
+    container: Option<(usize, &AlignedTensorSlab)>,
+) -> LibTpuResult<RawV6Attr> {
     Ok(match tag {
         1 => RawV6Attr::Array(read_uvarint_list(&mut cur).unwrap_or_default()),
         3 => {
@@ -397,11 +425,11 @@ fn decode_vhlo_attr(tag: u64, mut cur: &[u8], strings: &[String]) -> LibTpuResul
                     String::from("Truncated VHLO TensorV1Attr >= 4 KiB constant payload"),
                 ));
             }
-            let raw = cur.get(..blen.min(cur.len())).unwrap_or_default().to_vec();
-            if raw.len() >= ZERO_COPY_DENSE_SLAB_MIN_BYTES {
-                RawV6Attr::DenseSlab(tidx, AlignedTensorSlab::from_vec(raw))
+            let raw_slice = cur.get(..blen.min(cur.len())).unwrap_or_default();
+            if raw_slice.len() >= ZERO_COPY_DENSE_SLAB_MIN_BYTES {
+                RawV6Attr::DenseSlab(tidx, slice_to_zero_copy_slab(raw_slice, container))
             } else {
-                RawV6Attr::DenseElements(tidx, raw)
+                RawV6Attr::DenseElements(tidx, raw_slice.to_vec())
             }
         }
         17 => {
@@ -526,13 +554,32 @@ fn decode_stablehlo_attr(tag: u64, mut cur: &[u8]) -> RawV6Attr {
 /// * `dialect` - Dialect name owning the attribute (`"builtin"`, `"vhlo"`, `"sdy"`, `"stablehlo"`).
 /// * `slice` - Raw custom-encoded byte slice for one attribute.
 /// * `strings` - Decoded Section-0 string table.
+#[cfg(test)]
 fn decode_v6_attr(dialect: &str, slice: &[u8], strings: &[String]) -> LibTpuResult<RawV6Attr> {
+    decode_v6_attr_with_container(dialect, slice, strings, None)
+}
+
+/// Decodes a single `builtin`, `vhlo`, `sdy`, or `stablehlo` custom attribute slice from Section `2`,
+/// carving zero-copy [`AlignedTensorSlab`] sub-views from `container` for `>= 4 KiB` dense constants.
+///
+/// # Arguments
+///
+/// * `dialect` - Dialect name owning the attribute (`"builtin"`, `"vhlo"`, `"sdy"`, `"stablehlo"`).
+/// * `slice` - Raw custom-encoded byte slice for one attribute.
+/// * `strings` - Decoded Section-0 string table.
+/// * `container` - Optional `(base_addr, root_slab)` for zero-copy constant sub-views.
+fn decode_v6_attr_with_container(
+    dialect: &str,
+    slice: &[u8],
+    strings: &[String],
+    container: Option<(usize, &AlignedTensorSlab)>,
+) -> LibTpuResult<RawV6Attr> {
     let mut cur = slice;
     let Ok(tag) = decode_mlir_prefix_varint(&mut cur) else {
         return Ok(RawV6Attr::Opaque);
     };
     if dialect == "vhlo" {
-        return decode_vhlo_attr(tag, cur, strings);
+        return decode_vhlo_attr(tag, cur, strings, container);
     }
     if dialect == "sdy" {
         return Ok(decode_sdy_attr(tag, cur, strings));
@@ -602,11 +649,11 @@ fn decode_v6_attr(dialect: &str, slice: &[u8], strings: &[String]) -> LibTpuResu
                     String::from("Truncated builtin DenseElementsAttr >= 4 KiB constant payload"),
                 ));
             }
-            let raw = cur.get(..blen.min(cur.len())).unwrap_or_default().to_vec();
-            if raw.len() >= ZERO_COPY_DENSE_SLAB_MIN_BYTES {
-                RawV6Attr::DenseSlab(tidx, AlignedTensorSlab::from_vec(raw))
+            let raw_slice = cur.get(..blen.min(cur.len())).unwrap_or_default();
+            if raw_slice.len() >= ZERO_COPY_DENSE_SLAB_MIN_BYTES {
+                RawV6Attr::DenseSlab(tidx, slice_to_zero_copy_slab(raw_slice, container))
             } else {
-                RawV6Attr::DenseElements(tidx, raw)
+                RawV6Attr::DenseElements(tidx, raw_slice.to_vec())
             }
         }
         _ => RawV6Attr::Opaque,
@@ -2330,7 +2377,7 @@ fn emit_v6_op_with_consumers(
                         if let Some(RawV6Attr::SymRef(s) | RawV6Attr::Str(s)) =
                             tables.attrs.get(idx)
                             && !s.is_empty()
-                            && (!require_impl || s.strip_suffix(".impl").is_some())
+                            && (!require_impl || s.contains(".impl"))
                         {
                             return Some(s.as_str());
                         }
@@ -3312,9 +3359,31 @@ fn try_emit_mosaic_custom_call(
 ///
 /// Returns [`LibTpuError::MlirDenseResourceBorrowError`] if an `asm_resource_blob` header declares
 /// a byte length exceeding the remaining bytes in Section `5`.
+#[cfg(test)]
 fn decode_v6_resource_section_blobs(
     s5_raw: &[u8],
     strings: &[String],
+) -> LibTpuResult<Vec<AlignedTensorSlab>> {
+    decode_v6_resource_section_blobs_with_container(s5_raw, strings, None)
+}
+
+/// Decodes Section `5` (`kResource`) `asm_resource_blob` entries into [`AlignedTensorSlab`]s,
+/// carving zero-copy sub-views from `container` when available.
+///
+/// # Arguments
+///
+/// * `s5_raw` - Raw Section-5 byte slice.
+/// * `strings` - Decoded Section-0 string table.
+/// * `container` - Optional `(base_addr, root_slab)` for zero-copy sub-slicing.
+///
+/// # Errors
+///
+/// Returns [`LibTpuError::MlirDenseResourceBorrowError`] if an `asm_resource_blob` header declares
+/// a byte length exceeding the remaining bytes in Section `5`.
+fn decode_v6_resource_section_blobs_with_container(
+    s5_raw: &[u8],
+    strings: &[String],
+    container: Option<(usize, &AlignedTensorSlab)>,
 ) -> LibTpuResult<Vec<AlignedTensorSlab>> {
     let mut cur = s5_raw;
     let mut blobs = Vec::new();
@@ -3366,7 +3435,7 @@ fn decode_v6_resource_section_blobs(
                 }
                 let (payload, rest) = cur.split_at(blob_len);
                 cur = rest;
-                blobs.push(AlignedTensorSlab::from_slice(payload));
+                blobs.push(slice_to_zero_copy_slab(payload, container));
             }
             1 => {
                 cur = cur.get(1..).unwrap_or(&[]);
@@ -3391,7 +3460,7 @@ fn parse_mlir_bytecode_container(
     bytes: &[u8],
     allow_v0_mosaic: bool,
 ) -> Option<(u64, V6Tables, V6OpNode)> {
-    parse_mlir_bytecode_container_checked(bytes, allow_v0_mosaic)
+    parse_mlir_bytecode_container_checked(bytes, allow_v0_mosaic, None)
         .ok()
         .flatten()
 }
@@ -3404,6 +3473,7 @@ fn parse_mlir_bytecode_container(
 ///
 /// * `bytes` - Raw `ML\xefR` bytecode slice.
 /// * `allow_v0_mosaic` - If `true`, accepts `ver == 0` when producer starts with `"MLIR"`.
+/// * `container_slab` - Optional shared [`AlignedTensorSlab`] backing `bytes` for zero-copy views.
 ///
 /// # Errors
 ///
@@ -3413,6 +3483,7 @@ fn parse_mlir_bytecode_container(
 fn parse_mlir_bytecode_container_checked(
     bytes: &[u8],
     allow_v0_mosaic: bool,
+    container_slab: Option<&AlignedTensorSlab>,
 ) -> LibTpuResult<Option<(u64, V6Tables, V6OpNode)>> {
     let Some(mut cur) = bytes.strip_prefix(MLIR_BYTECODE_MAGIC) else {
         return Ok(None);
@@ -3502,8 +3573,11 @@ fn parse_mlir_bytecode_container_checked(
         strings.push(String::from_utf8_lossy(trimmed).into_owned());
     }
 
+    let container_view = container_slab
+        .filter(|slab| slab.len() == bytes.len())
+        .map(|slab| (bytes.as_ptr() as usize, slab));
     let resource_blobs = match secs.get(&5) {
-        Some(&s5) => decode_v6_resource_section_blobs(s5, &strings)?,
+        Some(&s5) => decode_v6_resource_section_blobs_with_container(s5, &strings, container_view)?,
         None => Vec::new(),
     };
 
@@ -3636,7 +3710,12 @@ fn parse_mlir_bytecode_container_checked(
         off = off.saturating_add(sz);
         let dname = raw_dialects.get(did).map_or("builtin", String::as_str);
         if is_cust {
-            attrs.push(decode_v6_attr(dname, slice, &strings)?);
+            attrs.push(decode_v6_attr_with_container(
+                dname,
+                slice,
+                &strings,
+                container_view,
+            )?);
         } else {
             attrs.push(RawV6Attr::Opaque);
         }
@@ -3768,7 +3847,30 @@ pub fn decode_llvm_mlir_v6_to_text(bytes: &[u8]) -> Option<String> {
 pub fn decode_llvm_mlir_v6_with_slabs(
     bytes: &[u8],
 ) -> LibTpuResult<Option<(String, BTreeMap<String, AlignedTensorSlab>)>> {
-    let Some((_ver, tables, root_op)) = parse_mlir_bytecode_container_checked(bytes, false)? else {
+    let owned_container = (bytes.len() >= ZERO_COPY_DENSE_SLAB_MIN_BYTES)
+        .then(|| AlignedTensorSlab::from_slice(bytes));
+    decode_llvm_mlir_v6_with_container_slab(bytes, owned_container.as_ref())
+}
+
+/// Disassembles an LLVM `ML\xefR` v5/v6 container into textual `StableHLO` plus zero-copy
+/// [`AlignedTensorSlab`] sub-views sharing `container_slab` (`Arc<Vec<u8>>`) when provided.
+///
+/// # Arguments
+///
+/// * `bytes` - Raw `ML\xefR` bytecode slice.
+/// * `container_slab` - Optional pre-allocated [`AlignedTensorSlab`] containing `bytes`.
+///
+/// # Errors
+///
+/// Returns [`LibTpuError::MlirDenseResourceBorrowError`] if a `>= 4 KiB` dense constant or
+/// Section-5 `asm_resource_blob` payload is truncated or references a missing resource index.
+pub fn decode_llvm_mlir_v6_with_container_slab(
+    bytes: &[u8],
+    container_slab: Option<&AlignedTensorSlab>,
+) -> LibTpuResult<Option<(String, BTreeMap<String, AlignedTensorSlab>)>> {
+    let Some((_ver, tables, root_op)) =
+        parse_mlir_bytecode_container_checked(bytes, false, container_slab)?
+    else {
         return Ok(None);
     };
     let mut slabs = BTreeMap::new();
@@ -3895,9 +3997,11 @@ fn render_v6_module_text(tables: &V6Tables, root_op: &V6OpNode) -> String {
     let mut out = String::new();
     let _ = writeln!(out, "module @{mod_name}{module_header_suffix} {{");
     let mut next_tmp = 0_usize;
+    let mut has_sdy_mesh = false;
     if let Some(mod_reg) = root_op.regions.first() {
         for top_op in &mod_reg.ops {
             if top_op.name == "sdy.mesh" {
+                has_sdy_mesh = true;
                 let mp = top_op
                     .prop_idx
                     .and_then(|pi| tables.props.get(pi))
@@ -4050,6 +4154,12 @@ fn render_v6_module_text(tables: &V6Tables, root_op: &V6OpNode) -> String {
             });
             let res_prop_slot = if name_slot >= 4 { 3 } else { 2 };
             let res_dict_slice = fp.get(res_prop_slot).copied().and_then(decode_opt_array);
+            let should_emit_func_sharding = |sh: &str| -> bool {
+                has_sdy_mesh
+                    || in_tys.len() >= 2
+                    || sh.contains("replicated")
+                    || sh.contains("last_tile_dim")
+            };
             let mut ssa_names = Vec::with_capacity(in_tys.len() + 16);
             let mut arg_decls = Vec::with_capacity(in_tys.len());
             for (idx, &ti) in in_tys.iter().enumerate() {
@@ -4057,9 +4167,7 @@ fn render_v6_module_text(tables: &V6Tables, root_op: &V6OpNode) -> String {
                 let mut arg_attr_parts: Vec<String> = Vec::new();
                 if let Some(d_idx) = arg_dict_slice.and_then(|arr| arr.get(idx).copied()) {
                     if let Some(sh) = extract_sharding_from_dict(d_idx)
-                        && (in_tys.len() >= 2
-                            || sh.contains("replicated")
-                            || sh.contains("last_tile_dim"))
+                        && should_emit_func_sharding(&sh)
                     {
                         arg_attr_parts.push(format!("mhlo.sharding = \"{sh}\""));
                     }
@@ -4078,9 +4186,7 @@ fn render_v6_module_text(tables: &V6Tables, root_op: &V6OpNode) -> String {
                 let sh_suffix = if let Some(sh) = res_dict_slice
                     .and_then(|arr| arr.get(idx).copied())
                     .and_then(extract_sharding_from_dict)
-                    && (in_tys.len() >= 2
-                        || sh.contains("replicated")
-                        || sh.contains("last_tile_dim"))
+                    && should_emit_func_sharding(&sh)
                 {
                     format!(" {{mhlo.sharding = \"{sh}\"}}")
                 } else {
@@ -7585,7 +7691,7 @@ module @mesh_axes_and_bcast {
                 RawV6Attr::DenseElements(3, Vec::new()), // 15: 2D `2x2` int tensor with empty vals
                 RawV6Attr::Dict(vec![(2, 2)]), // 16: dict without "replica_groups" / "decomposition"
                 RawV6Attr::Str(String::from("decomposition")), // 17
-                RawV6Attr::Str(String::from("chlo.erf.impl")), // 18
+                RawV6Attr::Str(String::from("chlo.erf.impl_0")), // 18
                 RawV6Attr::Str(String::new()), // 19: empty string
                 RawV6Attr::Dict(vec![(17, 18)]), // 20: dict with valid "decomposition"
                 RawV6Attr::Dict(vec![(17, 19)]), // 21: dict with empty "decomposition"
@@ -7715,7 +7821,7 @@ module @mesh_axes_and_bcast {
             2,
             &mut comp_out,
         );
-        assert!(comp_out.contains("func.call @chlo.erf.impl(%arg0)"));
+        assert!(comp_out.contains("func.call @chlo.erf.impl_0(%arg0)"));
         assert!(comp_out.contains("func.call @other(%arg0)"));
         assert!(comp_out.contains("func.call @helper(%arg0)"));
         assert!(comp_out.contains("lhs_batching_dimensions = [0]"));
@@ -8433,7 +8539,7 @@ module {{
             s5.extend(uv(1));
             s5.extend_from_slice(payload);
         }
-        let mut with_s5 = no_s5;
+        let mut with_s5 = no_s5.clone();
         with_s5.extend(build_section(5, &s5, None));
         let decoded = decode_llvm_mlir_v6_with_slabs(&with_s5)?;
         assert!(decoded.is_some());
@@ -8441,6 +8547,12 @@ module {{
             assert_eq!(slabs.len(), 1);
             assert!(slabs.contains_key("__libtpu_slab_0"));
         }
+        assert!(matches!(
+            crate::compiler::CompiledProgram::compile("mlir", &no_s5, b""),
+            Err(LibTpuError::MlirDenseResourceBorrowError(_))
+        ));
+        let compiled_with_s5 = crate::compiler::CompiledProgram::compile("mlir", &with_s5, b"")?;
+        assert_ne!(compiled_with_s5.fingerprint, "");
         Ok(())
     }
 
@@ -8528,7 +8640,7 @@ module {{
             assert!(decode_llvm_mlir_v6_with_slabs(&c)?.is_none());
         }
 
-        let mut s0123 = s01;
+        let mut s0123 = s01.clone();
         s0123.extend(build_section(2, &valid_s2, None));
         s0123.extend(build_section(3, &valid_s3, None));
         assert!(decode_llvm_mlir_v6_with_slabs(&s0123)?.is_none());
@@ -8538,6 +8650,107 @@ module {{
             c.extend(build_section(4, &bad_s4, None));
             assert!(decode_llvm_mlir_v6_with_slabs(&c)?.is_none());
         }
+
+        // Cover `decode_v6_attr_with_container(...)?` error propagation (`L3718`) on truncated `>= 4 KiB` Section-2 constant
+        let trunc_s2 = [
+            uv(18),
+            uv(0),
+            uv(ZERO_COPY_DENSE_SLAB_MIN_BYTES as u64),
+            vec![0_u8; 4],
+        ]
+        .concat();
+        let trunc_s3 = [
+            uv(1),
+            uv(0),
+            uv(0),
+            uv(1),
+            uv(((trunc_s2.len() as u64) << 1) | 1),
+        ]
+        .concat();
+        let mut trunc_c = s01;
+        trunc_c.extend(build_section(2, &trunc_s2, None));
+        trunc_c.extend(build_section(3, &trunc_s3, None));
+        trunc_c.extend(build_section(4, &[uv(0), uv(1)].concat(), None));
+        assert!(matches!(
+            decode_llvm_mlir_v6_with_slabs(&trunc_c),
+            Err(LibTpuError::MlirDenseResourceBorrowError(_))
+        ));
+
+        // Cover all 4 `should_emit_func_sharding` arms when `has_sdy_mesh == false`:
+        // 2-arg function, 1-arg `"replicated"`, 1-arg `"last_tile_dim"`, and 1-arg tile-only.
+        let sh_tables = V6Tables {
+            attrs: vec![
+                RawV6Attr::Str(String::from("mhlo.sharding")), // 0
+                RawV6Attr::Str(String::from("{devices=[2,2]<=[4]}")), // 1
+                RawV6Attr::Str(String::from("{replicated}")),  // 2
+                RawV6Attr::Str(String::from("{devices=[2,2]<=[4] last_tile_dim_replicate}")), // 3
+                RawV6Attr::Dict(vec![(0, 1)]),                 // 4
+                RawV6Attr::Dict(vec![(0, 2)]),                 // 5
+                RawV6Attr::Dict(vec![(0, 3)]),                 // 6
+                RawV6Attr::Array(vec![4, 4]),                  // 7 (2-arg)
+                RawV6Attr::Array(vec![5]),                     // 8 (replicated)
+                RawV6Attr::Array(vec![6]),                     // 9 (last_tile_dim)
+                RawV6Attr::Array(vec![4]),                     // 10 (1-arg tile-only)
+                RawV6Attr::Str(String::from("fn_a")),          // 11
+                RawV6Attr::TypeRef(1),                         // 12 (TypeRef -> 2-arg Func)
+                RawV6Attr::TypeRef(2),                         // 13 (TypeRef -> 1-arg Func)
+            ],
+            types: vec![
+                RawV6Type::Float("f32"),              // 0
+                RawV6Type::Func(vec![0, 0], vec![0]), // 1 (2-arg)
+                RawV6Type::Func(vec![0], vec![0]),    // 2 (1-arg)
+            ],
+            props: vec![
+                vec![(7 << 1) | 1, 12, (7 << 1) | 1, 11],
+                vec![(8 << 1) | 1, 13, (8 << 1) | 1, 11],
+                vec![(9 << 1) | 1, 13, (9 << 1) | 1, 11],
+                vec![(10 << 1) | 1, 13, (10 << 1) | 1, 11],
+            ],
+        };
+        let mk_fn_node = |p_idx: usize| V6OpNode {
+            name: String::from("func.func"),
+            dict_attr_idx: None,
+            prop_idx: Some(p_idx),
+            result_types: Vec::new(),
+            operands: Vec::new(),
+            regions: Vec::new(),
+        };
+        let sh_root = V6OpNode {
+            name: String::from("builtin.module"),
+            dict_attr_idx: None,
+            prop_idx: None,
+            result_types: Vec::new(),
+            operands: Vec::new(),
+            regions: vec![V6Region {
+                is_isolated: true,
+                arg_types: Vec::new(),
+                ops: vec![mk_fn_node(0), mk_fn_node(1), mk_fn_node(2), mk_fn_node(3)],
+            }],
+        };
+        let sh_rendered = render_v6_module_text(&sh_tables, &sh_root);
+        assert!(sh_rendered.contains("{replicated}"));
+        assert!(sh_rendered.contains("last_tile_dim_replicate"));
+
+        // Verify `slice_to_zero_copy_slab` both within and outside a container slab
+        let backing = vec![0x77_u8; ZERO_COPY_DENSE_SLAB_MIN_BYTES * 2];
+        let root_slab = AlignedTensorSlab::from_vec(backing);
+        let root_slice = root_slab.as_slice();
+        let sub_in = root_slice
+            .get(256..256 + ZERO_COPY_DENSE_SLAB_MIN_BYTES)
+            .unwrap_or(&[]);
+        let carved =
+            slice_to_zero_copy_slab(sub_in, Some((root_slice.as_ptr() as usize, &root_slab)));
+        assert_eq!(carved.len(), ZERO_COPY_DENSE_SLAB_MIN_BYTES);
+        let standalone = [0x11_u8; 64];
+        let fallback_carved = slice_to_zero_copy_slab(&standalone, Some((usize::MAX, &root_slab)));
+        assert_eq!(fallback_carved.as_slice(), &standalone);
+        let short_root = AlignedTensorSlab::from_slice(standalone.get(..16).unwrap_or(&[]));
+        let out_of_bounds_sub = standalone.get(8..32).unwrap_or(&[]);
+        let oob_carved = slice_to_zero_copy_slab(
+            out_of_bounds_sub,
+            Some((standalone.as_ptr() as usize, &short_root)),
+        );
+        assert_eq!(oob_carved.as_slice(), out_of_bounds_sub);
         Ok(())
     }
 }

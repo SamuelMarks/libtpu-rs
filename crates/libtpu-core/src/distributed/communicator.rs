@@ -909,6 +909,135 @@ impl CollectiveCommunicator {
         }
         Ok(outputs)
     }
+
+    /// Executes a `Rabenseifner` recursive-halving `ReduceScatter` (`log2(N)` distance-halving
+    /// steps) followed by recursive-doubling `AllGather` (`log2(N)` distance-doubling steps)
+    /// across `rank_buffers` (`Phase 4` §7.2).
+    ///
+    /// Automatically falls back to [`Self::all_reduce_group`] when `rank_buffers.len()` is not a
+    /// power of two or when the element count is not evenly divisible by `world_size`.
+    ///
+    /// # Arguments
+    ///
+    /// * `rank_buffers` - Non-empty slice of equal-length rank input byte buffers.
+    /// * `elem_type` - Numeric [`ElementType`] of the tensors.
+    /// * `op` - [`CollectiveReductionOp`] combiner (`Sum`, `Product`, `Min`, `Max`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LibTpuError::InvalidArgument`] if `rank_buffers` is empty, lengths mismatch, or
+    /// `elem_type` is non-numeric / misaligned.
+    #[allow(clippy::too_many_lines)]
+    pub fn rabenseifner_all_reduce_group(
+        rank_buffers: &[&[u8]],
+        elem_type: ElementType,
+        op: CollectiveReductionOp,
+    ) -> LibTpuResult<(Vec<Vec<u8>>, u32)> {
+        let world_size = rank_buffers.len();
+        let elem_width = numeric_element_byte_width(elem_type)?;
+        let Some(&first) = rank_buffers.first() else {
+            return Err(LibTpuError::InvalidArgument {
+                parameter: "rank_buffers",
+                reason: String::from("Rabenseifner AllReduce requires at least 1 rank buffer"),
+            });
+        };
+        let buf_len = first.len();
+        if buf_len % elem_width != 0 {
+            return Err(LibTpuError::InvalidArgument {
+                parameter: "rank_buffers",
+                reason: format!(
+                    "Buffer byte length {buf_len} is not divisible by {elem_type} width ({elem_width}B)"
+                ),
+            });
+        }
+        for (idx, &buf) in rank_buffers.iter().enumerate().skip(1) {
+            if buf.len() != buf_len {
+                return Err(LibTpuError::InvalidArgument {
+                    parameter: "rank_buffers",
+                    reason: format!(
+                        "Rabenseifner rank {idx} buffer ({}B) mismatches rank 0 ({buf_len}B)",
+                        buf.len()
+                    ),
+                });
+            }
+        }
+        let elem_count = buf_len / elem_width;
+        if world_size <= 1 || !world_size.is_power_of_two() || (elem_count % world_size) != 0 {
+            let reduced = reduce_numeric_buffers(rank_buffers, elem_type, op)?;
+            return Ok((vec![reduced; world_size], 0));
+        }
+
+        // Phase 1: Recursive-halving `ReduceScatter` (`log2(world_size)` steps)
+        let mut working: Vec<Vec<u8>> = rank_buffers.iter().map(|b| (*b).to_vec()).collect();
+        let mut active_offset = vec![0_usize; world_size];
+        let mut active_bytes = buf_len;
+        let mut step_dist = world_size / 2;
+        let mut phases = 0_u32;
+        while step_dist >= 1 {
+            let half_bytes = active_bytes / 2;
+            let mut next_working = working.clone();
+            let mut next_offset = active_offset.clone();
+            for (rank, (dst_vec, off_slot)) in next_working
+                .iter_mut()
+                .zip(next_offset.iter_mut())
+                .enumerate()
+            {
+                let peer = rank ^ step_dist;
+                let base = active_offset.get(rank).copied().unwrap_or(0);
+                let keep_upper = (rank & step_dist) != 0;
+                let keep_off = if keep_upper { base + half_bytes } else { base };
+                let my_slice = working
+                    .get(rank)
+                    .and_then(|v| v.get(keep_off..keep_off + half_bytes))
+                    .unwrap_or(&[]);
+                let peer_slice = working
+                    .get(peer)
+                    .and_then(|v| v.get(keep_off..keep_off + half_bytes))
+                    .unwrap_or(&[]);
+                let combined = reduce_numeric_buffers(&[my_slice, peer_slice], elem_type, op)?;
+                for (d, &s) in dst_vec.iter_mut().skip(keep_off).zip(&combined) {
+                    *d = s;
+                }
+                *off_slot = keep_off;
+            }
+            working = next_working;
+            active_offset = next_offset;
+            active_bytes = half_bytes;
+            step_dist /= 2;
+            phases = phases.saturating_add(1);
+        }
+
+        // Phase 2: Recursive-doubling `AllGather` (`log2(world_size)` steps)
+        let mut gather_dist = 1_usize;
+        while gather_dist < world_size {
+            let mut next_working = working.clone();
+            let mut next_offset = active_offset.clone();
+            for (rank, (dst_vec, off_slot)) in next_working
+                .iter_mut()
+                .zip(next_offset.iter_mut())
+                .enumerate()
+            {
+                let peer = rank ^ gather_dist;
+                let peer_off = active_offset.get(peer).copied().unwrap_or(0);
+                let peer_slice = working
+                    .get(peer)
+                    .and_then(|v| v.get(peer_off..peer_off + active_bytes))
+                    .unwrap_or(&[]);
+                for (d, &s) in dst_vec.iter_mut().skip(peer_off).zip(peer_slice) {
+                    *d = s;
+                }
+                let my_off = active_offset.get(rank).copied().unwrap_or(0);
+                *off_slot = my_off.min(peer_off);
+            }
+            working = next_working;
+            active_offset = next_offset;
+            active_bytes = active_bytes.saturating_mul(2);
+            gather_dist = gather_dist.saturating_mul(2);
+            phases = phases.saturating_add(1);
+        }
+
+        Ok((working, phases))
+    }
 }
 
 /// Waiting destination HBM buffer registered when `receive_buffers` arrives before `send_buffers`.
@@ -1504,6 +1633,72 @@ mod tests {
         assert!(CollectiveCommunicator::all_to_all_group(&[&[], &[]]).is_err());
         let unstaged_ag = g0.all_gather(&[1, 2], 4)?;
         assert_eq!(unstaged_ag, vec![1, 2, 1, 2]);
+
+        // Phase 4 §7.2: `rabenseifner_all_reduce_group` across 4-rank power-of-two, non-power-of-two,
+        // single-rank, and invalid error branches
+        assert!(
+            CollectiveCommunicator::rabenseifner_all_reduce_group(
+                &[],
+                ElementType::F32,
+                CollectiveReductionOp::Sum
+            )
+            .is_err()
+        );
+        assert!(
+            CollectiveCommunicator::rabenseifner_all_reduce_group(
+                &[&[1, 2, 3]],
+                ElementType::F32,
+                CollectiveReductionOp::Sum
+            )
+            .is_err()
+        );
+        assert!(
+            CollectiveCommunicator::rabenseifner_all_reduce_group(
+                &[&[0_u8; 8], &[0_u8; 4]],
+                ElementType::F32,
+                CollectiveReductionOp::Sum
+            )
+            .is_err()
+        );
+        let (_, non_pow2_steps) = CollectiveCommunicator::rabenseifner_all_reduce_group(
+            &[&r0, &r1, &r0],
+            ElementType::F32,
+            CollectiveReductionOp::Sum,
+        )?;
+        assert_eq!(non_pow2_steps, 0);
+        let (_, single_rank_steps) = CollectiveCommunicator::rabenseifner_all_reduce_group(
+            &[&r0],
+            ElementType::F32,
+            CollectiveReductionOp::Sum,
+        )?;
+        assert_eq!(single_rank_steps, 0);
+        let (_, unaligned_elem_steps) = CollectiveCommunicator::rabenseifner_all_reduce_group(
+            &[&[0_u8; 12], &[0_u8; 12]],
+            ElementType::F32,
+            CollectiveReductionOp::Sum,
+        )?;
+        assert_eq!(unaligned_elem_steps, 0);
+
+        let mut four_ranks: Vec<Vec<u8>> = Vec::with_capacity(4);
+        for rk in 0..4_u16 {
+            let mut v = Vec::with_capacity(16);
+            for c in 0..4_u16 {
+                v.extend_from_slice(&f32::from((rk + 1) * 10 + c).to_le_bytes());
+            }
+            four_ranks.push(v);
+        }
+        let four_refs: Vec<&[u8]> = four_ranks.iter().map(Vec::as_slice).collect();
+        let (rab_out, rab_phases) = CollectiveCommunicator::rabenseifner_all_reduce_group(
+            &four_refs,
+            ElementType::F32,
+            CollectiveReductionOp::Sum,
+        )?;
+        assert_eq!(rab_phases, 4); // 2 halving + 2 doubling steps for N = 4
+        let tree_ref =
+            reduce_numeric_buffers(&four_refs, ElementType::F32, CollectiveReductionOp::Sum)?;
+        for rank_res in &rab_out {
+            assert_eq!(rank_res, &tree_ref);
+        }
         Ok(())
     }
 

@@ -60,8 +60,8 @@ static_assert(sizeof(PJRT_RawBuffer_CopyRaw_Args) == 56,
               "PJRT_RawBuffer_CopyRaw_Args must be 56 bytes");
 static_assert(offsetof(PJRT_RawBuffer_CopyRaw_Args, event) == 48,
               "PJRT_RawBuffer_CopyRaw_Args::event offset");
-static_assert(sizeof(LibTpuPmuTelemetrySnapshot) == 168,
-              "LibTpuPmuTelemetrySnapshot must be 168 bytes");
+static_assert(sizeof(LibTpuPmuTelemetrySnapshot) == 184,
+              "LibTpuPmuTelemetrySnapshot must be 184 bytes");
 static_assert(offsetof(LibTpuPmuTelemetrySnapshot, mxu_busy_cycles) == 8,
               "LibTpuPmuTelemetrySnapshot::mxu_busy_cycles offset");
 static_assert(offsetof(LibTpuPmuTelemetrySnapshot, h2d_hugepage_arena_hits) ==
@@ -74,6 +74,10 @@ static_assert(offsetof(LibTpuPmuTelemetrySnapshot, ring_overflow_count) == 156,
 static_assert(offsetof(LibTpuPmuTelemetrySnapshot,
                        calibrated_wall_duration_ns) == 160,
               "LibTpuPmuTelemetrySnapshot::calibrated_wall_duration_ns offset");
+static_assert(offsetof(LibTpuPmuTelemetrySnapshot, ptp_clock_offset_ns) == 168,
+              "LibTpuPmuTelemetrySnapshot::ptp_clock_offset_ns offset");
+static_assert(offsetof(LibTpuPmuTelemetrySnapshot, ocs_sync_epoch) == 176,
+              "LibTpuPmuTelemetrySnapshot::ocs_sync_epoch offset");
 static_assert(sizeof(LibTpuVfioBar2PinningStats) == 48,
               "LibTpuVfioBar2PinningStats must be 48 bytes");
 static_assert(offsetof(LibTpuVfioBar2PinningStats, pinned_bytes_total) == 16,
@@ -706,6 +710,34 @@ Status Client::load_buffer_p2p(uint32_t device_id, DataType dtype,
       file_path, file_offset_bytes, strict_p2p, &raw_buf);
   *buffer_out = Buffer(raw_buf);
   return Status(st, "");
+}
+
+Result<std::vector<Buffer>>
+Client::load_safetensors_p2p(const char *file_path, const char *tensor_name,
+                             std::span<const uint32_t> device_ids,
+                             CheckpointShardPlacement placement,
+                             bool strict_p2p) noexcept {
+  std::vector<PJRT_Buffer *> raw_bufs(device_ids.size(), nullptr);
+  LibTpuSafetensorsP2pLoadArgs args{sizeof(LibTpuSafetensorsP2pLoadArgs),
+                                    handle_,
+                                    file_path,
+                                    tensor_name,
+                                    device_ids.data(),
+                                    device_ids.size(),
+                                    static_cast<uint8_t>(placement),
+                                    strict_p2p,
+                                    {0, 0, 0, 0, 0, 0},
+                                    raw_bufs.data()};
+  LibTpuCStatus st = libtpu_rs_load_safetensors_sharded_p2p(&args);
+  if (st.code != 0) {
+    return Result<std::vector<Buffer>>(Status(st, ""));
+  }
+  std::vector<Buffer> out;
+  out.reserve(raw_bufs.size());
+  for (PJRT_Buffer *ptr : raw_bufs) {
+    out.emplace_back(ptr);
+  }
+  return Result<std::vector<Buffer>>(static_cast<std::vector<Buffer> &&>(out));
 }
 
 Status Client::compile(const char *format, const uint8_t *code, size_t code_len,

@@ -20,6 +20,22 @@ pub const ZERO_COPY_DENSE_SLAB_MIN_BYTES: usize = 4096;
 /// `f64` constant folding unless consumed by scalar or shape-metadata operations.
 pub const OPAQUE_WEIGHT_FOLD_SKIP_BYTES: usize = 65_536;
 
+/// RAII guard unregistering an immutable `(addr, len)` slab token from `core_engine` on drop.
+struct RegisteredSlabTokenGuard {
+    /// Base pointer address registered in `IMMUTABLE_SLAB_TOKENS`.
+    addr: usize,
+    /// Byte length registered in `IMMUTABLE_SLAB_TOKENS`.
+    len: usize,
+    /// Assigned immutable generation token.
+    token: u64,
+}
+
+impl Drop for RegisteredSlabTokenGuard {
+    fn drop(&mut self) {
+        crate::hal::emulator::core_engine::remove_slab_token_addr_len(self.addr, self.len);
+    }
+}
+
 /// Ref-counted raw tensor byte slab with lazy `Blake3` content hashing (`AlignedTensorSlab`).
 ///
 /// Eliminates multi-hundred-MiB constant copying, ASCII text formatting, `Vec<f64>` unpacking,
@@ -27,8 +43,14 @@ pub const OPAQUE_WEIGHT_FOLD_SKIP_BYTES: usize = 65_536;
 /// LLM training graphs (`--llm-hidden-dim={4096,8192,16384}`).
 #[derive(Clone, Default)]
 pub struct AlignedTensorSlab {
+    /// Optional registered immutable HBM slab token guard (dropped BEFORE `bytes` frees storage).
+    token_guard: Arc<OnceLock<RegisteredSlabTokenGuard>>,
     /// Shared immutable little-endian tensor byte storage.
     bytes: Arc<Vec<u8>>,
+    /// Starting byte offset into `bytes`.
+    offset: usize,
+    /// Active byte view length inside `bytes`.
+    len: usize,
     /// Lazily computed 256-bit `Blake3` content hash for `O(1)` CSE and resident hashing.
     blake3_digest: Arc<OnceLock<[u8; 32]>>,
 }
@@ -41,8 +63,12 @@ impl AlignedTensorSlab {
     /// * `bytes` - Owned little-endian tensor payload bytes.
     #[must_use]
     pub fn from_vec(bytes: Vec<u8>) -> Self {
+        let len = bytes.len();
         Self {
+            token_guard: Arc::new(OnceLock::new()),
             bytes: Arc::new(bytes),
+            offset: 0,
+            len,
             blake3_digest: Arc::new(OnceLock::new()),
         }
     }
@@ -57,44 +83,94 @@ impl AlignedTensorSlab {
         Self::from_vec(slice.to_vec())
     }
 
+    /// Creates a zero-copy `O(1)` sub-view `[rel_offset .. rel_offset + sub_len)` sharing the
+    /// underlying `Arc<Vec<u8>>` backing allocation without copying payload bytes.
+    ///
+    /// # Arguments
+    ///
+    /// * `rel_offset` - Starting byte offset relative to `self.as_slice()`.
+    /// * `sub_len` - Byte length of the requested sub-view.
+    #[must_use]
+    pub fn subslice(&self, rel_offset: usize, sub_len: usize) -> Option<Self> {
+        let end_rel = rel_offset.checked_add(sub_len)?;
+        if end_rel > self.len {
+            return None;
+        }
+        Some(Self {
+            token_guard: Arc::new(OnceLock::new()),
+            bytes: Arc::clone(&self.bytes),
+            offset: self.offset + rel_offset,
+            len: sub_len,
+            blake3_digest: Arc::new(OnceLock::new()),
+        })
+    }
+
+    /// Lazily registers this slab's `(ptr, len)` range (`>= 1 KiB`) in the immutable HBM slab
+    /// token table so compile-time `PackedPanelCache` pre-warming hits on step-1 execution.
+    #[must_use]
+    pub fn ensure_immutable_hbm_token(&self) -> Option<u64> {
+        let slice = self.as_slice();
+        if slice.len() < 1024 {
+            return None;
+        }
+        let guard = self.token_guard.get_or_init(|| {
+            crate::hal::emulator::core_engine::refresh_slab_token(slice);
+            let token = crate::hal::emulator::core_engine::lookup_immutable_hbm_slab_token(slice)
+                .unwrap_or(0);
+            RegisteredSlabTokenGuard {
+                addr: slice.as_ptr() as usize,
+                len: slice.len(),
+                token,
+            }
+        });
+        (guard.token != 0).then_some(guard.token)
+    }
+
     /// Returns the underlying tensor payload byte slice.
     #[inline]
     #[must_use]
     pub fn as_slice(&self) -> &[u8] {
-        self.bytes.as_slice()
+        self.bytes
+            .get(self.offset..self.offset.saturating_add(self.len))
+            .unwrap_or(&[])
     }
 
     /// Returns the byte length of this tensor slab.
     #[inline]
     #[must_use]
-    pub fn len(&self) -> usize {
-        self.bytes.len()
+    pub const fn len(&self) -> usize {
+        self.len
     }
 
     /// Returns `true` when this tensor slab contains zero bytes.
     #[inline]
     #[must_use]
-    pub fn is_empty(&self) -> bool {
-        self.bytes.is_empty()
+    pub const fn is_empty(&self) -> bool {
+        self.len == 0
     }
 
-    /// Returns `true` when `self` and `other` share the exact same `Arc<Vec<u8>>` allocation.
+    /// Returns `true` when `self` and `other` reference the exact same `Arc<Vec<u8>>` slice range.
     ///
     /// # Arguments
     ///
-    /// * `other` - Other [`AlignedTensorSlab`] to compare pointers against.
+    /// * `other` - Other [`AlignedTensorSlab`] to compare pointers and sub-view bounds against.
     #[inline]
     #[must_use]
     pub fn arc_ptr_eq(&self, other: &Self) -> bool {
         Arc::ptr_eq(&self.bytes, &other.bytes)
+            && self.offset == other.offset
+            && self.len == other.len
     }
 
     /// Computes (or returns the cached) 256-bit `Blake3` content hash of this slab.
     #[must_use]
     pub fn content_hash_blake3(&self) -> [u8; 32] {
-        *self
-            .blake3_digest
-            .get_or_init(|| *blake3::hash(self.bytes.as_slice()).as_bytes())
+        *self.blake3_digest.get_or_init(|| {
+            crate::runtime_state::compute_parallel_blake3_subtree_digest(
+                self.as_slice(),
+                crate::types::ParallelHashChunkBytes::DEFAULT_256KIB,
+            )
+        })
     }
 }
 
@@ -117,24 +193,25 @@ impl AsRef<[u8]> for AlignedTensorSlab {
 impl std::fmt::Debug for AlignedTensorSlab {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("AlignedTensorSlab")
-            .field("len", &self.bytes.len())
+            .field("offset", &self.offset)
+            .field("len", &self.len)
             .field("hash_initialized", &self.blake3_digest.get().is_some())
-            .finish()
+            .finish_non_exhaustive()
     }
 }
 
 impl PartialEq for AlignedTensorSlab {
     fn eq(&self, other: &Self) -> bool {
-        if Arc::ptr_eq(&self.bytes, &other.bytes) {
+        if self.arc_ptr_eq(other) {
             return true;
         }
-        if self.bytes.len() != other.bytes.len() {
+        if self.len != other.len {
             return false;
         }
-        if self.bytes.len() >= ZERO_COPY_DENSE_SLAB_MIN_BYTES {
+        if self.len >= ZERO_COPY_DENSE_SLAB_MIN_BYTES {
             return self.content_hash_blake3() == other.content_hash_blake3();
         }
-        self.bytes == other.bytes
+        self.as_slice() == other.as_slice()
     }
 }
 
@@ -1645,8 +1722,8 @@ pub struct AstModule {
     pub sdy_meshes: BTreeMap<String, SdyMeshAttr>,
     /// Top-level `#loc = loc(...)` location alias definitions.
     pub locations: BTreeMap<String, MlirLocation>,
-    /// Named binary resource blobs parsed from `{-# dialect_resources: { ... } #-}` or `kResource`.
-    pub dialect_resources: BTreeMap<String, Vec<u8>>,
+    /// Named zero-copy binary resource slabs parsed from `{-# dialect_resources: { ... } #-}` or `kResource`.
+    pub dialect_resources: BTreeMap<String, AlignedTensorSlab>,
     /// Parsed MLIR functions (`func.func`).
     pub functions: Vec<AstFunction>,
     /// Top-level module body operations outside of `func.func` (for bare MLIR snippets).
@@ -1671,6 +1748,7 @@ mod tests {
         let small_b = AlignedTensorSlab::from_slice(&[1, 2, 3, 4]);
         let small_c = AlignedTensorSlab::from_slice(&[1, 2, 3, 5]);
         let diff_len = AlignedTensorSlab::from_slice(&[1, 2, 3]);
+        assert!(small_a.ensure_immutable_hbm_token().is_none());
         assert_eq!(
             <AlignedTensorSlab as AsRef<[u8]>>::as_ref(&small_a),
             &[1, 2, 3, 4]
@@ -1682,7 +1760,17 @@ mod tests {
 
         let large_a = AlignedTensorSlab::from_vec(vec![7_u8; ZERO_COPY_DENSE_SLAB_MIN_BYTES]);
         let large_b = AlignedTensorSlab::from_vec(vec![7_u8; ZERO_COPY_DENSE_SLAB_MIN_BYTES]);
+        assert!(large_a.ensure_immutable_hbm_token().is_some());
         assert_eq!(large_a, large_b);
+
+        let sub_mid = small_a.subslice(1, 2);
+        assert_eq!(
+            sub_mid.as_ref().map(AlignedTensorSlab::as_slice),
+            Some(&[2_u8, 3][..])
+        );
+        assert!(small_a.subslice(3, 2).is_none());
+        assert!(small_a.subslice(usize::MAX, 2).is_none());
+        assert_ne!(sub_mid.unwrap_or_default(), small_a);
 
         let attr = MlirAttribute::BorrowedDenseSlab {
             slab: small_a,

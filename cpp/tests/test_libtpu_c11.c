@@ -806,7 +806,8 @@ int main(void) {
   if (libtpu_rs_get_pmu_telemetry_snapshot(0U, &pmu_snap).code != 0 ||
       pmu_snap.total_step_cycles < 1000ULL ||
       pmu_snap.pll_frequency_khz < 700000U ||
-      pmu_snap.calibrated_wall_duration_ns == 0ULL) {
+      pmu_snap.calibrated_wall_duration_ns == 0ULL ||
+      pmu_snap.ocs_sync_epoch < 1ULL) {
     return 19;
   }
   LibTpuCStatus null_bar2 = libtpu_rs_get_vfio_bar2_stats(NULL);
@@ -929,6 +930,56 @@ int main(void) {
   }
   libtpu_rs_buffer_destroy(p2p_buf);
   (void)remove(c11_ckpt_path);
+
+  /* Phase 2 §5.3 C11 `libtpu_rs_load_safetensors_sharded_p2p` */
+  _Static_assert(sizeof(LibTpuSafetensorsP2pLoadArgs) == 64,
+                 "C11 LibTpuSafetensorsP2pLoadArgs == 64");
+  const char *c11_st_path = "/tmp/libtpu_c11_sharded_test.safetensors";
+  const char *c11_st_hdr =
+      "{\"w\":{\"dtype\":\"F32\",\"shape\":[4],\"data_offsets\":[0,16]}} ";
+  const uint64_t c11_st_hdr_len = 56ULL;
+  FILE *st_fp = fopen(c11_st_path, "wb");
+  if (st_fp == NULL) {
+    return 31;
+  }
+  if (fwrite(&c11_st_hdr_len, sizeof(uint64_t), 1U, st_fp) != 1U ||
+      fwrite(c11_st_hdr, 1U, 56U, st_fp) != 56U ||
+      fwrite(p2p_src, sizeof(float), 4U, st_fp) != 4U) {
+    fclose(st_fp);
+    return 31;
+  }
+  fclose(st_fp);
+  const uint32_t st_dev0 = 0U;
+  PJRT_Buffer *st_out_buf = NULL;
+  LibTpuSafetensorsP2pLoadArgs st_args = {sizeof(LibTpuSafetensorsP2pLoadArgs),
+                                          don_cli,
+                                          c11_st_path,
+                                          "w",
+                                          &st_dev0,
+                                          1U,
+                                          0U,
+                                          true,
+                                          {0U, 0U, 0U, 0U, 0U, 0U},
+                                          &st_out_buf};
+  LibTpuCStatus st_strict_err =
+      libtpu_rs_load_safetensors_sharded_p2p(&st_args);
+  if (st_strict_err.code == 0) {
+    return 32;
+  }
+  libtpu_rs_status_free(st_strict_err);
+  st_args.strict_p2p = false;
+  if (libtpu_rs_load_safetensors_sharded_p2p(&st_args).code != 0 ||
+      st_out_buf == NULL) {
+    return 33;
+  }
+  float st_dst[4] = {0.0F, 0.0F, 0.0F, 0.0F};
+  if (libtpu_rs_buffer_to_host(st_out_buf, (uint8_t *)st_dst, sizeof(st_dst))
+              .code != 0 ||
+      st_dst[0] != 2.5F || st_dst[3] != 10.0F) {
+    return 34;
+  }
+  libtpu_rs_buffer_destroy(st_out_buf);
+  (void)remove(c11_st_path);
 
   libtpu_rs_client_destroy(don_cli);
   return 0;

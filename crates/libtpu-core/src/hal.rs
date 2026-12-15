@@ -51,12 +51,16 @@ pub use self::eval::{
     invoke_custom_call_handler, register_custom_call_handler, unregister_custom_call_handler,
 };
 pub use self::iommu::{
-    BAR2_HUGEPAGE_ALIGNMENT_BYTES, BuddySlabHbmAllocator, DIRECT_BAR2_P2P_THRESHOLD_BYTES,
-    DmaBufPeerRecord, DmaBufPeerRegistry, GasketIommuSession, HugepageStagingPool,
-    IO_URING_P2P_STRIPE_BYTES, MAX_PINNED_BAR_VMAS_PER_CHIP, P2pDmaBufStreamPort,
-    P2pFileStreamRequest, P2pTransferReport, PinnedDmaBuffer, RdmaDmaBufMemoryRegion,
-    VfioBar2ApertureRegistry, VfioBar2PinnedWindow, VfioBar2PinningStats, VfioIommuSession,
-    VfioP2pDmaPort, p2p_distance_class_label,
+    BAR2_HUGEPAGE_ALIGNMENT_BYTES, BAR2_PIPELINED_WINDOW_MAX_BYTES,
+    BAR2_PIPELINED_WINDOW_MIN_BYTES, BuddySlabHbmAllocator, DEFAULT_MULTI_QUEUE_URING_DEPTH,
+    DIRECT_BAR2_P2P_THRESHOLD_BYTES, DmaBufPeerRecord, DmaBufPeerRegistry, GasketIommuSession,
+    HugepageStagingPool, IO_URING_P2P_STRIPE_BYTES, MAX_PINNED_BAR_VMAS_PER_CHIP,
+    MultiQueueIoUringConfig, MultiQueueIoUringReport, P2pDmaBufStreamPort, P2pFileStreamRequest,
+    P2pTransferReport, PinnedDmaBuffer, RdmaDmaBufMemoryRegion, SafetensorsCheckpointManifest,
+    SafetensorsHeaderParser, SafetensorsP2pLoaderPort, SafetensorsShardSlicePlan,
+    SafetensorsTensorEntry, VfioBar2ApertureRegistry, VfioBar2PinnedWindow, VfioBar2PinningStats,
+    VfioIommuSession, VfioP2pDmaPort, encode_safetensors_checkpoint_bytes,
+    p2p_distance_class_label, stream_file_multi_queue_numa_io_uring,
 };
 pub use self::linux::{
     AsicTeardownSummary, BAR0_CSR_ERROR_COLLECTOR_SOURCES, Bar2ApertureStatus,
@@ -72,7 +76,7 @@ pub use self::memory::{
 };
 pub use self::pci::{
     DeviceSpec, DiscoveredPciTpuDevice, KernelDriverMode, PciDeviceEnumerator, PciSysfsScanner,
-    TopologySpec, scan_sysfs_pci_tpu_devices,
+    PcieAcsBridgeHop, PcieAcsP2pTopologyReport, TopologySpec, scan_sysfs_pci_tpu_devices,
 };
 pub use self::pcie::{
     AsicSequencerBringUpConfig, AsicSequencerBringUpMachine, AsicSequencerBringUpReport,
@@ -83,8 +87,9 @@ pub use self::pcie::{
     BAR0_CSR_PMU_SC_UNIQUE_IDS, BAR0_CSR_PMU_TOTAL_STEP_CYCLES, BAR0_CSR_PMU_VMEM_CONFLICT_STALLS,
     BAR0_CSR_PMU_VMEM_PEAK_BYTES, BAR0_CSR_PMU_VPU_BUSY_CYCLES, Bar0CsrReader,
     Bar0PmuCounterSampler, GoldenCsrTraceStep, GoldenCsrTraceStepKind, HardwareCsrProber,
-    IciPortHardwareStatus, MicrocodeUploadPort, PCIE_DEVSTA_FATAL_ERR, PCIE_DEVSTA_UNSUPP_REQ,
-    PcieBarResource, PmuCounterReaderPort, PostFlrMicrocodeHandshakeReport, ProbedChipCsrIdentity,
+    HibCommandRingCompletion, HibInterruptCompletionPort, IciPortHardwareStatus,
+    MicrocodeUploadPort, PCIE_DEVSTA_FATAL_ERR, PCIE_DEVSTA_UNSUPP_REQ, PcieBarResource,
+    PmuCounterReaderPort, PostFlrMicrocodeHandshakeReport, ProbedChipCsrIdentity,
     SequencerBringUpPort, SysfsPcieEnumerator, SysfsTpuPcieFunction,
     configure_sysfs_reset_on_open_policy, golden_csr_trace_fixture, read_sysfs_accel_flag,
     read_sysfs_pcie_device_status, restore_sysfs_reset_on_open, verify_sysfs_devices_unowned,
@@ -129,7 +134,7 @@ pub use self::syscall::{
     POSIX_ERRNO_EPERM, POSIX_FIOCLEX_IOCTL, PosixKernelDriverBackend, RealLinuxSyscalls,
     SimulatedKernelDriverBackend, SyscallProvider, VirtualTpuKernelDevice,
     classify_sysfs_pci_p2p_distance, discover_sysfs_tpu_pci_devices, evaluate_amx_xtiledata_grant,
-    pcie_config_has_acs_p2p_redirect,
+    pcie_config_has_acs_p2p_redirect, resolve_io_uring_poll_mode_with_probe,
 };
 pub use self::vm::{
     DeepSeaVm, ExecutionScratchPool, ImemAttributeEntry, MultiCoreChipVmState, SparseCoreOptimizer,

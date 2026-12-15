@@ -1517,11 +1517,11 @@ fn lower_mlir_functions_and_ops(ast: &AstModule) -> ParsedHloModule {
         .iter()
         .find(|f| f.name == "main")
         .or_else(|| ast.functions.last());
-    let fn_map: BTreeMap<&str, &AstFunction> = ast
+    let fn_map: LoweredHelperFnCache<'_> = ast
         .functions
         .iter()
         .filter(|f| Some(*f) != entry_func)
-        .map(|f| (f.name.as_str(), f))
+        .map(|f| (f.name.as_str(), (f, std::cell::RefCell::new(None))))
         .collect();
 
     let has_explicit_entry = entry_func.is_some();
@@ -1603,6 +1603,15 @@ fn resolve_ssa_slot(
     slots.get(idx).copied()
 }
 
+/// Cached lowered [`super::middle_end::IrFunction`] entry table keyed by helper `@func` symbol name.
+type LoweredHelperFnCache<'a> = BTreeMap<
+    &'a str,
+    (
+        &'a AstFunction,
+        std::cell::RefCell<Option<std::sync::Arc<super::middle_end::IrFunction>>>,
+    ),
+>;
+
 /// Recursively lowers operations inside an [`AstRegion`] (handling `func.call` inlining and structured `while`/`case`/`if` sub-computations).
 ///
 /// # Arguments
@@ -1620,7 +1629,7 @@ fn resolve_ssa_slot(
 #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 fn lower_region_operations(
     region: &AstRegion,
-    fn_map: &BTreeMap<&str, &AstFunction>,
+    fn_map: &LoweredHelperFnCache<'_>,
     sdy_meshes: &BTreeMap<String, super::ast::SdyMeshAttr>,
     ssa_slots: &mut BTreeMap<String, Vec<usize>>,
     tuple_slots: &mut BTreeMap<String, Vec<usize>>,
@@ -1670,30 +1679,74 @@ fn lower_region_operations(
                         ssa_slots.insert(res.name.clone(), vec![resolved_slot]);
                     }
                 }
-                AstOpKind::Call(callee) if let Some(&callee_fn) = fn_map.get(callee.as_str()) => {
-                    let mut callee_ssa = BTreeMap::new();
-                    let mut callee_tuples = BTreeMap::new();
-                    for (arg_idx, fn_arg) in callee_fn.arguments.iter().enumerate() {
-                        if let Some(caller_slot) = op
-                            .operands
-                            .get(arg_idx)
-                            .and_then(|o| resolve_ssa_slot(ssa_slots, o))
-                        {
-                            callee_ssa.insert(fn_arg.ssa_name.clone(), vec![caller_slot]);
+                AstOpKind::Call(callee)
+                    if let Some((callee_fn, cache_cell)) = fn_map.get(callee.as_str()) =>
+                {
+                    let caller_arg_slots: Vec<usize> = (0..callee_fn.arguments.len())
+                        .map(|arg_idx| {
+                            op.operands
+                                .get(arg_idx)
+                                .and_then(|o| resolve_ssa_slot(ssa_slots, o))
+                                .unwrap_or(0)
+                        })
+                        .collect();
+                    let cached_opt = cache_cell.borrow().clone();
+                    let ir_arc = cached_opt.unwrap_or_else(|| {
+                        let num_params = callee_fn.arguments.len();
+                        let mut callee_ssa = BTreeMap::new();
+                        let mut callee_tuples = BTreeMap::new();
+                        let mut callee_shapes = Vec::with_capacity(num_params + 16);
+                        for (arg_idx, fn_arg) in callee_fn.arguments.iter().enumerate() {
+                            let arg_sh = fn_arg
+                                .ty
+                                .to_shape()
+                                .or_else(|| {
+                                    caller_arg_slots
+                                        .get(arg_idx)
+                                        .and_then(|&s| slot_shapes.get(s).cloned())
+                                })
+                                .unwrap_or_else(default_f32_vec4_shape);
+                            callee_shapes.push(arg_sh);
+                            callee_ssa.insert(fn_arg.ssa_name.clone(), vec![arg_idx]);
                         }
+                        let mut callee_next_slot = num_params;
+                        let mut callee_bundles = Vec::new();
+                        let mut callee_outs = Vec::new();
+                        let mut callee_prim = TpuOpCode::Identity;
+                        lower_region_operations(
+                            &callee_fn.body,
+                            fn_map,
+                            sdy_meshes,
+                            &mut callee_ssa,
+                            &mut callee_tuples,
+                            &mut callee_shapes,
+                            &mut callee_next_slot,
+                            &mut callee_bundles,
+                            &mut callee_outs,
+                            &mut callee_prim,
+                        );
+                        let local_slot_shapes =
+                            callee_shapes.get(num_params..).unwrap_or(&[]).to_vec();
+                        let built = std::sync::Arc::new(super::middle_end::IrFunction {
+                            name: callee_fn.name.clone(),
+                            num_params,
+                            local_slot_shapes,
+                            bundles: callee_bundles,
+                            return_slots: callee_outs,
+                            primary_op: callee_prim,
+                        });
+                        *cache_cell.borrow_mut() = Some(std::sync::Arc::clone(&built));
+                        built
+                    });
+                    if ir_arc.primary_op != TpuOpCode::Identity {
+                        *primary_op = ir_arc.primary_op;
                     }
-                    let mut callee_outs = Vec::new();
-                    lower_region_operations(
-                        &callee_fn.body,
-                        fn_map,
-                        sdy_meshes,
-                        &mut callee_ssa,
-                        &mut callee_tuples,
+                    let callee_outs = super::middle_end::IrFunction::instantiate_cow(
+                        ir_arc,
+                        &caller_arg_slots,
                         slot_shapes,
                         next_slot,
                         bundles,
-                        &mut callee_outs,
-                        primary_op,
                     );
                     let mut cursor_idx = 0_usize;
                     for res in &op.results {
@@ -2432,7 +2485,7 @@ fn build_instruction_attrs_from_ast(
     };
 
     let is_sort_op = matches!(op.op_kind, AstOpKind::HardwareOp(TpuOpCode::Sort));
-    let empty_fn_map: BTreeMap<&str, &AstFunction> = BTreeMap::new();
+    let empty_fn_map = BTreeMap::new();
     for nested_reg in &op.regions {
         if is_sort_op && let Some(comp_kind) = detect_canonical_sort_comparator_kind(nested_reg) {
             attrs.sort_comparator = Some(comp_kind);
@@ -3134,6 +3187,7 @@ pub fn parse_unified_ast_module(text: &str) -> LibTpuResult<AstModule> {
 }
 
 #[cfg(test)]
+#[cfg_attr(coverage_nightly, coverage(off))]
 mod sort_comparator_tests {
     //! Unit tests covering canonical `stablehlo.sort` comparator detection and fallback lowering.
 
@@ -3390,6 +3444,30 @@ mod sort_comparator_tests {
                 .count(),
             4
         );
+        Ok(())
+    }
+
+    /// Verifies `func.call` lowering when a private helper function has an empty `tuple<>`
+    /// parameter (`MlirType::to_shape() == None`, falling back to caller slot shape) and an
+    /// `Identity`-only body (`ir_arc.primary_op == TpuOpCode::Identity`).
+    #[test]
+    fn test_call_lowering_empty_tuple_param_fallback_and_identity_callee() -> LibTpuResult<()> {
+        let mlir = concat!(
+            "module @call_empty_tuple_id {\n",
+            "  func.func private @id_empty(%u: tuple<>) -> tuple<> {\n",
+            "    return %u : tuple<>\n",
+            "  }\n",
+            "  func.func @main(%x: tensor<4xf32>) -> tensor<4xf32> {\n",
+            "    %u = stablehlo.tuple : tuple<>\n",
+            "    %r = func.call @id_empty(%u) : (tuple<>) -> tuple<>\n",
+            "    return %x : tensor<4xf32>\n",
+            "  }\n",
+            "}\n",
+        );
+        let ast = parse_unified_ast_module(mlir)?;
+        let lowered = lower_ast_module_to_parsed_hlo(&ast)?;
+        assert_eq!(lowered.primary_op, TpuOpCode::Identity);
+        assert_eq!(lowered.output_shapes.len(), 1);
         Ok(())
     }
 }

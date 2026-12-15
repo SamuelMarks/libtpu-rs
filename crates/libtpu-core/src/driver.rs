@@ -318,6 +318,16 @@ const XPLANE_STAT_METADATA_SPECS: &[(i64, &str, &str)] = &[
         "pmu_calibrated_wall_duration_ns",
         "Exact rational u128-calibrated step wall duration in nanoseconds",
     ),
+    (
+        31,
+        "pmu_ptp_clock_offset_ns",
+        "Signed IEEE-1588 PTP host-to-OCS clock offset in nanoseconds",
+    ),
+    (
+        32,
+        "pmu_ocs_sync_epoch",
+        "Optical Circuit Switch (OCS) global sync beacon epoch",
+    ),
 ];
 
 impl TpuCoreProfiler {
@@ -480,6 +490,7 @@ impl TpuCoreProfiler {
     ///
     /// * `count` - Total recorded hardware events on the plane.
     /// * `pmu` - Sampled or synthesized [`TpuPmuTelemetrySnapshot`] for the chip.
+    #[allow(clippy::too_many_lines)]
     fn build_device_pmu_xstats(count: i64, pmu: &TpuPmuTelemetrySnapshot) -> Vec<XStatProto> {
         use crate::proto::x_stat::Value;
         vec![
@@ -578,6 +589,14 @@ impl TpuCoreProfiler {
             XStatProto {
                 metadata_id: 30,
                 value: Some(Value::Uint64Value(pmu.calibrated_wall_duration_ns)),
+            },
+            XStatProto {
+                metadata_id: 31,
+                value: Some(Value::Int64Value(pmu.ptp_clock_offset_ns)),
+            },
+            XStatProto {
+                metadata_id: 32,
+                value: Some(Value::Uint64Value(pmu.ocs_sync_epoch)),
             },
         ]
     }
@@ -2228,6 +2247,16 @@ impl LibtpuSdkCoreClient {
                 "Exact rational u128-calibrated step wall duration in nanoseconds",
                 vec![0.0],
             ),
+            (
+                "tpu.runtime.pmu.ptp_clock_offset_ns",
+                "Signed IEEE-1588 PTP host-to-OCS clock offset in nanoseconds",
+                vec![0.0],
+            ),
+            (
+                "tpu.runtime.pmu.ocs_sync_epoch",
+                "Optical Circuit Switch (OCS) global sync beacon epoch",
+                vec![1.0],
+            ),
         ] {
             metrics.insert(String::from(name), (String::from(desc), defaults));
         }
@@ -2394,6 +2423,20 @@ impl LibtpuSdkCoreClient {
                     .pmu_telemetry_snapshot(DeviceId(0))
                     .unwrap_or_default();
                 vec![pmu.calibrated_wall_duration_ns as f64; num_chips]
+            }
+            "tpu.runtime.pmu.ptp_clock_offset_ns" => {
+                let pmu = self
+                    .runtime_state
+                    .pmu_telemetry_snapshot(DeviceId(0))
+                    .unwrap_or_default();
+                vec![pmu.ptp_clock_offset_ns as f64; num_chips]
+            }
+            "tpu.runtime.pmu.ocs_sync_epoch" => {
+                let pmu = self
+                    .runtime_state
+                    .pmu_telemetry_snapshot(DeviceId(0))
+                    .unwrap_or_default();
+                vec![pmu.ocs_sync_epoch as f64; num_chips]
             }
             _ => base_vals,
         };
@@ -2866,7 +2909,7 @@ mod tests {
             sdk.chip_index_for_coords(ChipCoordinates::new(9, 9, 9))
                 .is_err()
         );
-        assert_eq!(sdk.list_metric_names().len(), 25);
+        assert_eq!(sdk.list_metric_names().len(), 27);
         assert!(sdk.refresh_from_hal(&*drv.hal).is_ok());
         let mut sdk_bad = LibtpuSdkCoreClient::new();
         sdk_bad.chip_coordinates.push(ChipCoordinates::new(9, 9, 9));

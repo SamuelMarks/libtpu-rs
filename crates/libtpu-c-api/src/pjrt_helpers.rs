@@ -232,7 +232,52 @@ pub fn pjrt_slot_dispatch_count() -> u64 {
     PJRT_SLOT_DISPATCH_COUNT.load(std::sync::atomic::Ordering::Relaxed)
 }
 
-/// Executes `f` inside [`std::panic::catch_unwind`], returning `fallback` if a panic occurs
+/// Non-generic `catch_unwind` FFI trampoline deduplicating unwinding landing pads across all
+/// `535+` `extern "C"` wrappers in `libtpu-c-api` (`Phase 6` §9.2).
+///
+/// # Arguments
+///
+/// * `body` - Type-erased single-shot closure executed inside `catch_unwind`.
+#[inline(never)]
+pub(crate) fn invoke_erased_ffi_unwind(body: &mut dyn FnMut()) -> bool {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(body)).is_ok()
+}
+
+/// Non-generic cold status-marshaling FFI trampoline converting a dynamic
+/// `&mut dyn FnMut() -> LibTpuResult<()>` result (or caught panic) into `*mut PJRT_Error` (`Phase 6` §9.2).
+///
+/// # Arguments
+///
+/// * `body` - Type-erased fallible FFI handler body.
+#[inline(never)]
+pub(crate) fn dispatch_pjrt_status_dyn(
+    body: &mut dyn FnMut() -> libtpu_core::error::LibTpuResult<()>,
+) -> *mut PJRT_Error {
+    let mut out_ptr: *mut PJRT_Error = ptr::null_mut();
+    let ok = invoke_erased_ffi_unwind(&mut || {
+        if let Err(err) = body() {
+            out_ptr = box_pjrt_error(err);
+        }
+    });
+    if ok { out_ptr } else { ffi_panic_pjrt_error() }
+}
+
+/// Executes a single-shot `FnOnce() -> LibTpuResult<()>` through [`dispatch_pjrt_status_dyn`]
+/// without monomorphizing `catch_unwind` or [`box_pjrt_error`].
+///
+/// # Arguments
+///
+/// * `f` - Single-shot fallible FFI closure.
+#[inline]
+pub(crate) fn dispatch_pjrt_status_once<F>(f: F) -> *mut PJRT_Error
+where
+    F: FnOnce() -> libtpu_core::error::LibTpuResult<()>,
+{
+    let mut opt = Some(f);
+    dispatch_pjrt_status_dyn(&mut || opt.take().map_or(Ok(()), |func| func()))
+}
+
+/// Executes `f` inside [`invoke_erased_ffi_unwind`], returning `fallback` if a panic occurs
 /// so an unwinding panic can never cross an `extern "C"` ABI boundary.
 ///
 /// # Arguments
@@ -241,7 +286,14 @@ pub fn pjrt_slot_dispatch_count() -> u64 {
 /// * `f` - Closure executing the FFI entrypoint body.
 #[inline]
 pub(crate) fn ffi_catch_unwind<T, F: FnOnce() -> T>(fallback: T, f: F) -> T {
-    std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)).unwrap_or(fallback)
+    let mut slot = Some(f);
+    let mut out: Option<T> = None;
+    let ok = invoke_erased_ffi_unwind(&mut || {
+        let _ = slot.take().map(|func| {
+            out = Some(func());
+        });
+    });
+    out.filter(|_| ok).unwrap_or(fallback)
 }
 
 /// Allocates a [`PJRT_Error`] representing a caught FFI boundary panic (`InternalError`).
@@ -424,30 +476,36 @@ pub(crate) unsafe fn dispatch_erased_pjrt_args(
     handler_ref: *const std::ffi::c_void,
     invoker: unsafe fn(*mut std::ffi::c_void, *const std::ffi::c_void) -> Result<(), LibTpuError>,
 ) -> *mut PJRT_Error {
-    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+    dispatch_pjrt_status_once(|| {
         PJRT_SLOT_DISPATCH_COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        // SAFETY: `PJRT_CheckMatchingStructSizes` checks for null and validates `struct_size >= 8`.
-        let err = unsafe { PJRT_CheckMatchingStructSizes(raw_args) };
-        if !err.is_null() {
-            return err;
+        if raw_args.is_null() {
+            return Err(LibTpuError::NullPointer { parameter: "args" });
         }
         // SAFETY: `raw_args` is non-null and starts with `struct_size: usize`.
         let actual_size = unsafe { *raw_args.cast::<usize>() };
+        if actual_size < size_of::<usize>() {
+            return Err(LibTpuError::InvalidStructSize {
+                struct_name: "PJRT_Args",
+                expected_min: size_of::<usize>(),
+                actual: actual_size,
+            });
+        }
+        PJRT_SLOT_DISPATCH_COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         maybe_trace_pjrt_dispatch(
             std::env::var_os("LIBTPU_TRACE_PJRT").is_some(),
             struct_name,
             actual_size,
         );
         if actual_size < expected_size {
-            return box_invalid_struct_size_pjrt_error(struct_name, expected_size, actual_size);
+            return Err(LibTpuError::InvalidStructSize {
+                struct_name,
+                expected_min: expected_size,
+                actual: actual_size,
+            });
         }
         // SAFETY: `raw_args` is non-null and has at least `expected_size` bytes.
-        match unsafe { invoker(raw_args, handler_ref) } {
-            Ok(()) => ptr::null_mut(),
-            Err(e) => box_pjrt_error(e),
-        }
-    }))
-    .unwrap_or_else(|_| ffi_panic_pjrt_error())
+        unsafe { invoker(raw_args, handler_ref) }
+    })
 }
 
 /// Emits a diagnostic trace line to stderr when `trace_enabled` (`LIBTPU_TRACE_PJRT`) is active.
@@ -1026,6 +1084,7 @@ unsafe impl Sync for crate::pjrt_types::PJRT_NamedValue {}
 unsafe impl Send for crate::pjrt_types::PJRT_NamedValue {}
 
 #[cfg(test)]
+#[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
     use super::*;
 
@@ -1139,6 +1198,49 @@ mod tests {
         let (buf_cnt, ev_cnt) = pooled_handle_slab_counts();
         assert_eq!(buf_cnt, MAX_TLS_POOL_HANDLES);
         assert_eq!(ev_cnt, MAX_TLS_POOL_HANDLES);
+
+        // Phase 6 §9.2: Exercise `dispatch_pjrt_status_once` / `dispatch_pjrt_status_dyn` (`Ok`, `Err`, and panic!)
+        assert!(dispatch_pjrt_status_once(|| Ok(())).is_null());
+        let err_ptr = dispatch_pjrt_status_once(|| {
+            Err(LibTpuError::NullPointer {
+                parameter: "trampoline_test",
+            })
+        });
+        assert!(!err_ptr.is_null());
+        // SAFETY: `err_ptr` was allocated by `box_pjrt_error`.
+        unsafe {
+            drop(Box::from_raw(err_ptr));
+        }
+        let panic_ptr = dispatch_pjrt_status_once(|| -> libtpu_core::error::LibTpuResult<()> {
+            std::panic::resume_unwind(Box::new("synthetic_ffi_unwind"));
+        });
+        assert!(!panic_ptr.is_null());
+        // SAFETY: `panic_ptr` was allocated by `ffi_panic_pjrt_error`.
+        unsafe {
+            drop(Box::from_raw(panic_ptr));
+        }
+        assert_eq!(
+            ffi_catch_unwind(77_i32, || -> i32 {
+                std::panic::resume_unwind(Box::new("synthetic_void_unwind"));
+            }),
+            77_i32
+        );
+
+        // Cover `actual_size < size_of::<usize>()` in `dispatch_erased_pjrt_args` (L490..495).
+        let mut sub_word_args: usize = 0;
+        let sub_word_ptr = ptr::addr_of_mut!(sub_word_args).cast::<std::ffi::c_void>();
+        // SAFETY: `sub_word_ptr` points to an initialized `usize` header (`struct_size == 0`).
+        unsafe {
+            let err_sub_word = dispatch_erased_pjrt_args(
+                sub_word_ptr,
+                2 * size_of::<usize>(),
+                "SubWordArgs",
+                ptr::null(),
+                unwind_pjrt_invoker,
+            );
+            assert!(!err_sub_word.is_null());
+            drop(Box::from_raw(err_sub_word));
+        }
         Ok(())
     }
 }

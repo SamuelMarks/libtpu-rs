@@ -181,6 +181,13 @@ class TpuGeneration(enum.IntEnum):
     V7X = 8
     V4LITE = 9
 
+class CheckpointShardPlacement(enum.IntEnum):
+    """Multi-chip `.safetensors` / `Orbax` shard placement (`CheckpointShardPlacementSpec`)."""
+
+    REPLICATED_ALL_CHIPS = 0
+    ROW_SHARDED_AXIS0 = 1
+    COLUMN_SHARDED_AXIS1 = 2
+
 class DataType(enum.IntEnum):
     """Supported tensor element types matching all 29 `PJRT_Buffer_Type` variants."""
 
@@ -741,6 +748,26 @@ class TpuClient:
             file_path: Filesystem path to the Safetensors / Orbax checkpoint file.
             file_offset_bytes: Byte offset inside `file_path`.
             strict_p2p: When `True`, raises `TpuError` if direct P2P is unavailable.
+        """
+        ...
+
+    def load_safetensors_p2p(
+        self,
+        file_path: str | os.PathLike[str],
+        tensor_name: str,
+        device_ids: Sequence[int] = (0,),
+        placement: CheckpointShardPlacement = CheckpointShardPlacement.REPLICATED_ALL_CHIPS,
+        *,
+        strict_p2p: bool = False,
+    ) -> list[TpuBuffer]:
+        """Streams a `.safetensors` tensor directly into `TpuBuffer`s via BAR2 P2P.
+
+        Args:
+            file_path: Filesystem path to the `.safetensors` checkpoint shard.
+            tensor_name: Target tensor key inside the `.safetensors` JSON header.
+            device_ids: Ordered sequence of target logical TPU device IDs (`>= 1`).
+            placement: Multi-chip `CheckpointShardPlacement` sharding policy.
+            strict_p2p: When `True`, raises `TpuError` if direct BAR2 P2P is unavailable.
         """
         ...
 

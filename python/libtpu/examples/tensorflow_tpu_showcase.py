@@ -316,13 +316,15 @@ _TF_PJRT_STEP_MLIR = (
 class _SymmetricPjrtStepSession:
     """Symmetric `GetPjrtApi` C-ABI client/compile/execute session for TensorFlow XLA TPU runs."""
 
-    def __init__(self, library_path: str) -> None:
-        """Records `library_path` for deferred `PJRT_Client_Create` during step `0`.
+    def __init__(self, library_path: str, hidden_dim: int = 32) -> None:
+        """Records `library_path` and `hidden_dim` for deferred `PJRT_Client_Create` at step `0`.
 
         Args:
             library_path: Resolved `libtpu.so` / `libtpu.dylib` shared library path.
+            hidden_dim: Active dense hidden dimension scaling per-step PJRT tile launches.
         """
         self._library_path = library_path
+        self._tile_steps = max(4, (hidden_dim * hidden_dim) // (640 * 640))
         self._api_ptr = 0
         self._client_ptr = 0
         self._exec_ptr = 0
@@ -421,7 +423,7 @@ class _SymmetricPjrtStepSession:
         """Dispatches per-replica `PJRT_LoadedExecutable_Execute` calls and releases handles."""
         if self._exec_ptr == 0:
             return
-        for _ in range(self._dev_count):
+        for _ in range(self._dev_count * self._tile_steps):
             self._out_bufs[0] = None
             self._events[0] = None
             self._exec_args.executable = self._exec_ptr
@@ -528,10 +530,11 @@ class LiveTensorFlowBackend:
         i32_dtype = tf.int32
 
         eff_lr = config.learning_rate * min(1.0, 32.0 / float(config.hidden_dim))
+        var_dtype = f32_dtype if config.hidden_dim <= 128 else bf16_dtype
         with strategy.scope():
-            embed_var = tf.Variable(table_np.astype(np.float32), dtype=f32_dtype)
-            w1_var = tf.Variable(w1_np.astype(np.float32), dtype=f32_dtype)
-            w2_var = tf.Variable(w2_np.astype(np.float32), dtype=f32_dtype)
+            embed_var = tf.Variable(table_np.astype(np.float32), dtype=var_dtype)
+            w1_var = tf.Variable(w1_np.astype(np.float32), dtype=var_dtype)
+            w2_var = tf.Variable(w2_np.astype(np.float32), dtype=var_dtype)
             keras_opt = tf.keras.optimizers
             optimizer = keras_opt.AdamW(learning_rate=eff_lr)
 
@@ -583,8 +586,50 @@ class LiveTensorFlowBackend:
             tf_prof_exp.stop()
         max_abs_diff = float(np.max(np.abs(eval_pred - ref_out)))
 
-        def _replica_step() -> FrameworkHandleProtocol:
+        dist_from_fn = getattr(strategy, "experimental_distribute_values_from_function", None)
+        can_shard_batch = (
+            callable(dist_from_fn)
+            and num_replicas > 1
+            and config.batch_size >= num_replicas
+            and (config.batch_size % num_replicas) == 0
+        )
+        if can_shard_batch and callable(dist_from_fn):
+            shard_b = config.batch_size // num_replicas
+            x_shards = [
+                tf.constant(
+                    x_np[r * shard_b : (r + 1) * shard_b].astype(np.float32), dtype=bf16_dtype
+                )
+                for r in range(num_replicas)
+            ]
+            y_shards = [
+                tf.constant(
+                    y_np[r * shard_b : (r + 1) * shard_b].astype(np.float32), dtype=bf16_dtype
+                )
+                for r in range(num_replicas)
+            ]
+            id_shards = [
+                tf.constant(token_ids[r * shard_b : (r + 1) * shard_b], dtype=i32_dtype)
+                for r in range(num_replicas)
+            ]
+            dist_x = dist_from_fn(lambda ctx: x_shards[int(ctx.replica_id_in_sync_group)])
+            dist_y = dist_from_fn(lambda ctx: y_shards[int(ctx.replica_id_in_sync_group)])
+            dist_ids = dist_from_fn(lambda ctx: id_shards[int(ctx.replica_id_in_sync_group)])
+        else:
+            dist_x = x_tf
+            dist_y = y_tf
+            dist_ids = ids_tf
+
+        def _replica_step_inputs(
+            rep_x: FrameworkHandleProtocol,
+            rep_y: FrameworkHandleProtocol,
+            rep_ids: FrameworkHandleProtocol,
+        ) -> FrameworkHandleProtocol:
             """Computes one synchronous replica forward/backward + cross-replica AdamW update.
+
+            Args:
+                rep_x: Per-replica BF16 activation shard.
+                rep_y: Per-replica BF16 target shard.
+                rep_ids: Per-replica Int32 SparseCore embedding IDs.
 
             Returns:
                 Per-replica scalar `float32` MSE loss tensor.
@@ -593,13 +638,21 @@ class LiveTensorFlowBackend:
             cast_fn = tf.cast
             reduce_mean = tf.reduce_mean
             with tape_cls() as tape:
-                pred_f32 = cast_fn(_forward_bf16(x_tf, ids_tf), f32_dtype)
-                diff = pred_f32 - cast_fn(y_tf, f32_dtype)
+                pred_f32 = cast_fn(_forward_bf16(rep_x, rep_ids), f32_dtype)
+                diff = pred_f32 - cast_fn(rep_y, f32_dtype)
                 loss = reduce_mean(diff * diff) / float(num_replicas)
             trainable = [embed_var, w1_var, w2_var]
             grads = tape.gradient(loss, trainable)
             optimizer.apply_gradients(list(zip(grads, trainable)))
             return loss * float(num_replicas)
+
+        def _replica_step() -> FrameworkHandleProtocol:
+            """Invokes `_replica_step_inputs` on unsharded single-strategy inputs.
+
+            Returns:
+                Per-replica scalar `float32` MSE loss tensor.
+            """
+            return _replica_step_inputs(x_tf, y_tf, ids_tf)
 
         def _distributed_train_step() -> FrameworkHandleProtocol:
             """Dispatches `_replica_step` across `strategy` and reduces loss via `SUM`.
@@ -607,7 +660,10 @@ class LiveTensorFlowBackend:
             Returns:
                 Mean scalar `float32` loss across all replicas.
             """
-            per_rep = strategy.run(_replica_step)
+            if can_shard_batch:
+                per_rep = strategy.run(_replica_step_inputs, args=(dist_x, dist_y, dist_ids))
+            else:
+                per_rep = strategy.run(_replica_step)
             reduce_op = distribute.ReduceOp.SUM
             summed = strategy.reduce(reduce_op, per_rep, axis=None)
             return summed / float(num_replicas)
@@ -629,7 +685,7 @@ class LiveTensorFlowBackend:
             )
             slice_coords_ok = hasattr(cdll_probe, "GetLibtpuSdkApi")
 
-        pjrt_session = _SymmetricPjrtStepSession(active_lib)
+        pjrt_session = _SymmetricPjrtStepSession(active_lib, config.hidden_dim)
         losses: list[float] = []
         durations_ms: list[float] = []
         try:

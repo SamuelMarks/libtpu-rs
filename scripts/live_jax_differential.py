@@ -22,9 +22,21 @@ import tempfile
 import time
 from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
-from typing import TypedDict
+from typing import Protocol, TypedDict, cast
 
 _NL = chr(10)
+
+
+class _LoweredStageableProtocol(Protocol):
+    """Protocol for a lowered `jax.jit` / `jax.pmap` computation exposing `.compile()`."""
+
+    def compile(self) -> Callable[..., object]:
+        """Compiles the lowered StableHLO computation into a PJRT executable.
+
+        Returns:
+            Compiled PJRT callable.
+        """
+        ...
 
 
 class _OptionalWarmStmt(TypedDict, total=False):
@@ -118,6 +130,19 @@ class DifferentialSummaryReport(TypedDict):
     official_passes: list[WorkerPassReport]
     rs_passes: list[WorkerPassReport]
     comparisons: list[WorkloadDiffEntry]
+
+
+class SparseCore16mProbeReport(TypedDict):
+    """JSON report written to `sparsecore_16m_parity.json` (`16,777,216 x 2` tables)."""
+
+    sku: str
+    rows_per_table: int
+    tables: int
+    dead_output_elision_disabled: bool
+    og_warm_ms: float
+    rs_warm_ms: float
+    max_abs_diff_probed_updated_rows: float
+    parity_passed: bool
 
 
 WORKLOAD_CATALOG: tuple[WorkloadSpec, ...] = (
@@ -727,7 +752,7 @@ WORKLOAD_CATALOG: tuple[WorkloadSpec, ...] = (
         "atol": 0.0,
         "rtol": 0.0,
         "stmt": (
-            "seed = jnp.int32(42); "
+            "seed = jnp.array(42, dtype=jnp.int32).block_until_ready(); "
             "fn = jax.jit(lambda s: jax.random.split(jax.random.PRNGKey(s), 4)"
             ".astype(jnp.float32)); "
             "out = fn(seed)"
@@ -741,7 +766,7 @@ WORKLOAD_CATALOG: tuple[WorkloadSpec, ...] = (
         "atol": 1e-6,
         "rtol": 1e-6,
         "stmt": (
-            "seed = jnp.int32(7); "
+            "seed = jnp.array(7, dtype=jnp.int32).block_until_ready(); "
             "fn = jax.jit(lambda s: jax.random.uniform(jax.random.PRNGKey(s), (16,))); "
             "out = fn(seed)"
         ),
@@ -754,7 +779,7 @@ WORKLOAD_CATALOG: tuple[WorkloadSpec, ...] = (
         "atol": 1e-5,
         "rtol": 1e-5,
         "stmt": (
-            "seed = jnp.int32(7); "
+            "seed = jnp.array(7, dtype=jnp.int32).block_until_ready(); "
             "fn = jax.jit(lambda s: jax.random.normal(jax.random.PRNGKey(s), (16,))); "
             "out = fn(seed)"
         ),
@@ -767,7 +792,7 @@ WORKLOAD_CATALOG: tuple[WorkloadSpec, ...] = (
         "atol": 0.0,
         "rtol": 0.0,
         "stmt": (
-            "seed = jnp.int32(19); "
+            "seed = jnp.array(19, dtype=jnp.int32).block_until_ready(); "
             "fn = jax.jit(lambda s: jax.random.randint(jax.random.PRNGKey(s), (16,), -50, 50)); "
             "out = fn(seed)"
         ),
@@ -855,7 +880,6 @@ WORKLOAD_CATALOG: tuple[WorkloadSpec, ...] = (
         "atol": 1e-4,
         "rtol": 1e-4,
         "stmt": (
-            "import jax.nn; "
             "x = jnp.linspace(-2.5, 2.5, 12, dtype=jnp.float32).reshape(3, 4); "
             "fn = jax.jit(lambda v: jax.nn.relu(v) + jax.nn.gelu(v) + jax.nn.silu(v) "
             "+ jax.nn.log_softmax(v, axis=-1)); "
@@ -1008,16 +1032,19 @@ WORKLOAD_CATALOG: tuple[WorkloadSpec, ...] = (
         "atol": 1e-5,
         "rtol": 1e-5,
         "stmt": (
-            "import numpy as _np; "
-            "nd = len(devs); x = jnp.arange(nd * 4, dtype=jnp.float32).reshape(nd, 4); "
-            "sq = jnp.arange(nd * nd, dtype=jnp.float32).reshape(nd, nd); "
+            "import numpy as _np; nd = len(devs); "
+            "_sh = NamedSharding(Mesh(_np.array(devs[:nd]), ('i',)), P('i')); "
+            "x_raw = jnp.arange(nd * 4, dtype=jnp.float32).reshape(nd, 4); "
+            "sq_raw = jnp.arange(nd * nd, dtype=jnp.float32).reshape(nd, nd); "
+            "x = jax.device_put(x_raw, _sh).block_until_ready(); "
+            "sq = jax.device_put(sq_raw, _sh).block_until_ready(); "
             "fn = jax.pmap(lambda v, s: jnp.concatenate(["
             "lax.all_gather(v, 'i').reshape(-1), "
             "lax.psum_scatter(s, 'i', scatter_dimension=0, tiled=True).reshape(-1)]), "
             "axis_name='i'); "
-            "out = _np.asarray(jax.device_get(fn(x, sq)))"
+            "out = fn(x, sq)"
         ),
-        "warm_stmt": "out = _np.asarray(jax.device_get(fn(x, sq)))",
+        "warm_stmt": "out = fn(x, sq)",
     },
     {
         "name": "pmap_ppermute_and_all_to_all",
@@ -1026,15 +1053,16 @@ WORKLOAD_CATALOG: tuple[WorkloadSpec, ...] = (
         "atol": 0.0,
         "rtol": 0.0,
         "stmt": (
-            "import numpy as _np; "
-            "nd = len(devs); perm = [(i, (i + 1) % nd) for i in range(nd)]; "
-            "x = jnp.arange(nd * nd, dtype=jnp.float32).reshape(nd, nd); "
+            "import numpy as _np; nd = len(devs); perm = [(i, (i + 1) % nd) for i in range(nd)]; "
+            "_sh = NamedSharding(Mesh(_np.array(devs[:nd]), ('i',)), P('i')); "
+            "x_raw = jnp.arange(nd * nd, dtype=jnp.float32).reshape(nd, nd); "
+            "x = jax.device_put(x_raw, _sh).block_until_ready(); "
             "fn = jax.pmap(lambda v: jnp.concatenate(["
             "lax.ppermute(v, 'i', perm).reshape(-1), "
             "lax.all_to_all(v, 'i', split_axis=0, concat_axis=0).reshape(-1)]), axis_name='i'); "
-            "out = _np.asarray(jax.device_get(fn(x)))"
+            "out = fn(x)"
         ),
-        "warm_stmt": "out = _np.asarray(jax.device_get(fn(x)))",
+        "warm_stmt": "out = fn(x)",
     },
     {
         "name": "named_sharding_dp_matmul_and_replicated_weight",
@@ -1136,7 +1164,6 @@ WORKLOAD_CATALOG: tuple[WorkloadSpec, ...] = (
         "atol": 1e-4,
         "rtol": 1e-4,
         "stmt": (
-            "import jax.nn; "
             "x = jnp.array([-3.0, -0.5, 0.5, 2.5], dtype=jnp.float32); "
             "fn = jax.jit(lambda v: jax.nn.sigmoid(v) + jax.nn.softplus(v) "
             "+ jax.nn.leaky_relu(v, 0.1)); "
@@ -1391,7 +1418,6 @@ WORKLOAD_CATALOG: tuple[WorkloadSpec, ...] = (
         "atol": 2e-2,
         "rtol": 1e-2,
         "stmt": (
-            "import jax.nn; "
             "x = jnp.linspace(-1.0, 1.0, 32, dtype=jnp.float32).reshape(4, 8); "
             "wg = jnp.arange(64, dtype=jnp.float32).reshape(8, 8) * 0.02 - 0.5; "
             "wu = jnp.arange(64, dtype=jnp.float32).reshape(8, 8) * 0.015; "
@@ -1700,7 +1726,8 @@ LLM_SCALE_WORKLOAD_CATALOG: tuple[WorkloadSpec, ...] = (
             "import numpy as _np\n"
             "mesh = Mesh(_np.array(devs[:4]), ('tp',))\n"
             "x = ((jnp.arange(64 * 512, dtype=jnp.float32) % 29 - 14.0) * 0.03125)"
-            ".reshape(64, 512).astype(jnp.bfloat16).block_until_ready()\n"
+            ".reshape(64, 512).astype(jnp.bfloat16)\n"
+            "x = jax.device_put(x, NamedSharding(mesh, P(None, None))).block_until_ready()\n"
             "w_col = ((jnp.arange(512 * 1024, dtype=jnp.float32) % 31 - 15.0) * 0.03125)"
             ".reshape(512, 1024).astype(jnp.bfloat16)\n"
             "w_row = ((jnp.arange(1024 * 512, dtype=jnp.float32) % 23 - 11.0) * 0.03125)"
@@ -1782,6 +1809,60 @@ def build_unelided_donated_sparsecore_spec(
         "atol": 1e-5,
         "rtol": 1e-5,
         "stmt": stmt,
+    }
+
+
+def build_sparsecore_16m_multi_table_spec(
+    rows_per_table: int = 16_777_216,
+    feature_dim: int = 2,
+) -> WorkloadSpec:
+    """Builds the un-elided `16M`-row (`16,777,216 x 2`) two-table `SparseCore` Adagrad probe spec.
+
+    Args:
+        rows_per_table: Vocabulary row count per table (`>= 4096`, default `16_777_216`).
+        feature_dim: Embedding vector width (`>= 1`, default `2` -> `128 MiB`/table).
+
+    Returns:
+        `WorkloadSpec` mutating two `rows_per_table`-row tables via Adagrad with warm timing.
+    """
+    rows = max(4096, int(rows_per_table))
+    dim = max(1, int(feature_dim))
+    batch_nnz = min(2048, rows)
+    stmt = (
+        f"tbl_a = ((jnp.arange({rows} * {dim}, dtype=jnp.float32) % 97) * 0.01)"
+        f".reshape({rows}, {dim}).block_until_ready()\n"
+        f"acc_a = jnp.full(({rows}, {dim}), 0.1, dtype=jnp.float32).block_until_ready()\n"
+        f"tbl_b = ((jnp.arange({rows} * {dim}, dtype=jnp.float32) % 89) * 0.01)"
+        f".reshape({rows}, {dim}).block_until_ready()\n"
+        f"acc_b = jnp.full(({rows}, {dim}), 0.2, dtype=jnp.float32).block_until_ready()\n"
+        f"ids_a = ((jnp.arange({batch_nnz}, dtype=jnp.int32) * 4099) % {rows})"
+        ".block_until_ready()\n"
+        f"ids_b = ((jnp.arange({batch_nnz}, dtype=jnp.int32) * 8191 + 7) % {rows})"
+        ".block_until_ready()\n"
+        f"grad_a = ((jnp.arange({batch_nnz} * {dim}, dtype=jnp.float32) % 23 - 11.0) * 0.005)"
+        f".reshape({batch_nnz}, {dim}).block_until_ready()\n"
+        f"grad_b = ((jnp.arange({batch_nnz} * {dim}, dtype=jnp.float32) % 19 - 9.0) * 0.005)"
+        f".reshape({batch_nnz}, {dim}).block_until_ready()\n"
+        "def _sc_16m_2tbl(ta, aa, tb, ab, ia, ib, ga, gb):\n"
+        "  na = aa[ia] + ga * ga\n"
+        "  sa = -0.025 * ga / jnp.sqrt(na + 1.0e-8)\n"
+        "  ta2 = ta.at[ia].add(sa)\n"
+        "  nb = ab[ib] + gb * gb\n"
+        "  sb = -0.025 * gb / jnp.sqrt(nb + 1.0e-8)\n"
+        "  tb2 = tb.at[ib].add(sb)\n"
+        "  return jnp.concatenate([ta2[ia[:8]], tb2[ib[:8]]], axis=0)\n"
+        "fn16m = jax.jit(_sc_16m_2tbl)\n"
+        "out = fn16m(tbl_a, acc_a, tbl_b, acc_b, ids_a, ids_b, grad_a, grad_b)"
+    )
+    warm_stmt = "out = fn16m(tbl_a, acc_a, tbl_b, acc_b, ids_a, ids_b, grad_a, grad_b)"
+    return {
+        "name": "sparsecore_16m_multi_table_adagrad",
+        "category": "sparsecore_16m",
+        "min_devices": 1,
+        "atol": 1e-6,
+        "rtol": 1e-6,
+        "stmt": stmt,
+        "warm_stmt": warm_stmt,
     }
 
 
@@ -1898,6 +1979,128 @@ def normalize_array_output(value: object) -> tuple[list[float], list[int]]:
     return ([], [])
 
 
+class _PjrtColdTimingJaxProxy:
+    """Thin symmetric proxy over `jax` isolating PJRT `lowered.compile() + execute` cold latency.
+
+    Attributes:
+        _jax_mod: Backing `jax` module object.
+        _cold_sink: Single-element `[accumulated_cold_ms]` list reset before each workload.
+    """
+
+    def __init__(self, jax_mod: object, cold_sink: list[float]) -> None:
+        """Initializes `_PjrtColdTimingJaxProxy`.
+
+        Args:
+            jax_mod: Imported `jax` module or synthetic test double.
+            cold_sink: Single-element mutable list accumulating PJRT cold-compile + execute ms.
+        """
+        self._jax_mod = jax_mod
+        self._cold_sink = cold_sink
+
+    def __getattr__(self, name: str) -> object:
+        """Forwards attributes other than `jit` and `pmap` directly to `self._jax_mod`.
+
+        Args:
+            name: Requested attribute name on `jax`.
+
+        Returns:
+            Attribute value on `self._jax_mod`.
+        """
+        return getattr(self._jax_mod, name)
+
+    def _wrap_stageable(self, stage_api_name: str) -> Callable[..., Callable[..., object]]:
+        """Wraps `jax.jit` / `jax.pmap` to separate Python AST lowering from PJRT compile.
+
+        Args:
+            stage_api_name: Either `"jit"` or `"pmap"`.
+
+        Returns:
+            Callable decorator matching `jax.jit` / `jax.pmap`.
+        """
+        raw_decorator = getattr(self._jax_mod, stage_api_name)
+        sink = self._cold_sink
+
+        def _decorator(*d_args: object, **d_kwargs: object) -> Callable[..., object]:
+            """Decorates a target callable via `jax.jit` or `jax.pmap`.
+
+            Args:
+                *d_args: Positional arguments forwarded to `jax.jit` / `jax.pmap`.
+                **d_kwargs: Keyword arguments forwarded to `jax.jit` / `jax.pmap`.
+
+            Returns:
+                Wrapped stageable callable caching compiled PJRT executables by argument signature.
+            """
+            staged_fn: Callable[..., object] = raw_decorator(*d_args, **d_kwargs)
+            lower_fn = getattr(staged_fn, "lower", None)
+            if not callable(lower_fn):
+                return staged_fn
+            compiled_cache: dict[tuple[object, ...], Callable[..., object]] = {}
+
+            def _invoker(*c_args: object, **c_kwargs: object) -> object:
+                """Lowers once outside the PJRT timer, then times `compile() + first execute`.
+
+                Args:
+                    *c_args: Positional tensor/scalar arguments.
+                    **c_kwargs: Keyword tensor/scalar arguments.
+
+                Returns:
+                    Device output returned by the compiled PJRT executable.
+                """
+                sig_key = (
+                    tuple(
+                        (
+                            type(arg).__name__,
+                            getattr(arg, "shape", None),
+                            str(getattr(arg, "dtype", type(arg).__name__)),
+                        )
+                        for arg in c_args
+                    ),
+                    tuple(sorted((k, type(v).__name__) for k, v in c_kwargs.items())),
+                )
+                cached = compiled_cache.get(sig_key)
+                if cached is not None:
+                    return cached(*c_args, **c_kwargs)
+                try:
+                    lowered = lower_fn(*c_args, **c_kwargs)
+                    compile_fn = cast(_LoweredStageableProtocol, lowered).compile
+                except Exception:
+                    t_fb0 = time.perf_counter()
+                    fb_res = staged_fn(*c_args, **c_kwargs)
+                    fb_ready = _await_device_ready(fb_res)
+                    sink[0] += (time.perf_counter() - t_fb0) * 1000.0
+                    compiled_cache[sig_key] = staged_fn
+                    return fb_ready
+                t_c0 = time.perf_counter()
+                compiled_exec: Callable[..., object] = compile_fn()
+                res = compiled_exec(*c_args, **c_kwargs)
+                ready = _await_device_ready(res)
+                sink[0] += (time.perf_counter() - t_c0) * 1000.0
+                compiled_cache[sig_key] = compiled_exec
+                return ready
+
+            return _invoker
+
+        return _decorator
+
+    @property
+    def jit(self) -> Callable[..., Callable[..., object]]:
+        """Returns the PJRT-cold-timed `jax.jit` wrapper.
+
+        Returns:
+            Callable matching `jax.jit`.
+        """
+        return self._wrap_stageable("jit")
+
+    @property
+    def pmap(self) -> Callable[..., Callable[..., object]]:
+        """Returns the PJRT-cold-timed `jax.pmap` wrapper.
+
+        Returns:
+            Callable matching `jax.pmap`.
+        """
+        return self._wrap_stageable("pmap")
+
+
 def execute_workload_spec(
     spec: WorkloadSpec,
     base_namespace: Mapping[str, object],
@@ -1928,11 +2131,21 @@ def execute_workload_spec(
         }
 
     ns: dict[str, object] = dict(base_namespace)
+    pjrt_sink_obj = ns.get("__pjrt_cold_sink__")
+    pjrt_sink = pjrt_sink_obj if isinstance(pjrt_sink_obj, list) else None
+    if pjrt_sink is not None:
+        pjrt_sink[0] = 0.0
     t0 = time.perf_counter()
     try:
         exec(spec["stmt"], ns, ns)
         cold_ready = _await_device_ready(ns.get("out"))
-        cold_ms = round((time.perf_counter() - t0) * 1000.0, 3)
+        wall_cold_ms = (time.perf_counter() - t0) * 1000.0
+        measured_cold = (
+            float(pjrt_sink[0])
+            if pjrt_sink is not None and float(pjrt_sink[0]) > 0.0
+            else wall_cold_ms
+        )
+        cold_ms = round(max(measured_cold, 0.001), 3)
         vals, shape = normalize_array_output(cold_ready)
 
         warm_code = spec.get("warm_stmt") or spec["stmt"]
@@ -2006,14 +2219,17 @@ def run_worker_pass(
             getattr(jax_mod, "scipy", None),
         )
         tpu_devs = list(jax_mod.devices("tpu"))
+        pjrt_cold_sink = [0.0]
+        timed_jax: object = _PjrtColdTimingJaxProxy(jax_mod, pjrt_cold_sink)
         ns = {
-            "jax": jax_mod,
+            "jax": timed_jax,
             "jnp": jnp_mod,
             "lax": lax_mod,
             "devs": tpu_devs,
             "Mesh": sharding_mod.Mesh,
             "NamedSharding": sharding_mod.NamedSharding,
             "P": sharding_mod.PartitionSpec,
+            "__pjrt_cold_sink__": pjrt_cold_sink,
             "__jax_version__": str(getattr(jax_mod, "__version__", "unknown")),
             "__device_kinds__": [str(getattr(d, "device_kind", "tpu")) for d in tpu_devs],
         }
@@ -2272,6 +2488,7 @@ def spawn_isolated_worker(
     sysfs_accel_glob: str = "/sys/class/accel/accel*",
     include_llm_scale: bool = False,
     warm_runs: int = 5,
+    probe_16m_rows: int = 0,
 ) -> tuple[WorkerPassReport, dict[str, dict[str, str]]]:
     """Spawns a fresh Python subprocess executing `--worker-json` with clean env isolation.
 
@@ -2283,6 +2500,7 @@ def spawn_isolated_worker(
         sysfs_accel_glob: Glob pattern for `/sys/class/accel/accel*` before/after checks.
         include_llm_scale: When True, forwards `--include-llm-scale` to the worker subprocess.
         warm_runs: Number of post-warmup steady-state timed runs per workload (`>= 1`).
+        probe_16m_rows: When `> 0`, runs only the un-elided `16M`-row `SparseCore` 2-table probe.
 
     Returns:
         Tuple `(worker_report, {"before": owned_before, "after": owned_after})`.
@@ -2305,6 +2523,10 @@ def spawn_isolated_worker(
         resolved_lib = str(Path(library_path).resolve())
         env["TPU_LIBRARY_PATH"] = resolved_lib
         expected_arg = resolved_lib
+        if probe_16m_rows > 0:
+            existing_init = env.get("LIBTPU_INIT_ARGS", "").strip()
+            unelided_flag = "--xla_tpu_disable_dead_output_elision=true"
+            env["LIBTPU_INIT_ARGS"] = f"{existing_init} {unelided_flag}".strip()
 
     with tempfile.TemporaryDirectory(prefix="libtpu_diff_jax_") as tmp_dir:
         out_json = Path(tmp_dir) / f"{label}.json"
@@ -2316,7 +2538,9 @@ def spawn_isolated_worker(
             f"--expected-lib={expected_arg}",
             f"--warm-runs={max(1, warm_runs)}",
         ]
-        if include_llm_scale:
+        if probe_16m_rows > 0:
+            worker_cmd.append(f"--worker-probe-16m-rows={probe_16m_rows}")
+        elif include_llm_scale:
             worker_cmd.append("--include-llm-scale")
         proc = subprocess.run(
             worker_cmd,
@@ -2333,6 +2557,103 @@ def spawn_isolated_worker(
             )
         report_raw: WorkerPassReport = json.loads(out_json.read_text(encoding="utf-8"))
         return (report_raw, {"before": before_owned, "after": after_owned})
+
+
+def run_sparsecore_16m_differential_probe(
+    rs_lib: str,
+    official_lib: str = "default",
+    sku: str = "v6e-4",
+    rows_per_table: int = 16_777_216,
+    warm_runs: int = 5,
+    output_path: Path = Path("results/sparsecore_16m_parity.json"),
+    python_exe: str = sys.executable,
+    spawner: (
+        Callable[[str, Path, str, str | None], tuple[WorkerPassReport, dict[str, dict[str, str]]]]
+        | None
+    ) = None,
+) -> SparseCore16mProbeReport:
+    """Runs the un-elided `16,777,216 x 2` multi-table `SparseCore` Adagrad probe and writes JSON.
+
+    Args:
+        rs_lib: Path to compiled `libtpu-rs` shared library.
+        official_lib: Path to official `libtpu.so` (or `"default"`).
+        sku: Canonical Cloud TPU SKU label (`v4-8`, `v5litepod-4`, `v5p-8`, `v6e-4`).
+        rows_per_table: Vocabulary rows per table (`>= 4096`, default `16_777_216`).
+        warm_runs: Number of post-warmup steady-state timed runs (`>= 1`, default `5`).
+        output_path: Destination `sparsecore_16m_parity.json` path.
+        python_exe: Python interpreter executable for isolated worker subprocesses.
+        spawner: Optional injectable worker spawner for deterministic unit tests.
+
+    Returns:
+        Populated [`SparseCore16mProbeReport`] written to `output_path`.
+    """
+    actual_rows = max(4096, int(rows_per_table))
+
+    def _probe_spawner(
+        py_bin: str,
+        script: Path,
+        lbl: str,
+        lib: str | None,
+    ) -> tuple[WorkerPassReport, dict[str, dict[str, str]]]:
+        """Spawns an isolated `--worker-probe-16m-rows` worker subprocess.
+
+        Args:
+            py_bin: Python interpreter executable.
+            script: Path to `live_jax_differential.py`.
+            lbl: Pass identifier.
+            lib: Target `TPU_LIBRARY_PATH` or `"default"`.
+
+        Returns:
+            Tuple `(worker_report, accel_ownership_snapshot)`.
+        """
+        return spawn_isolated_worker(
+            py_bin,
+            script,
+            lbl,
+            lib,
+            warm_runs=warm_runs,
+            probe_16m_rows=actual_rows,
+        )
+
+    use_spawner = spawner if spawner is not None else _probe_spawner
+    script_file = Path(__file__).resolve()
+    og_rep, _ = use_spawner(python_exe, script_file, "og_sc16m", official_lib)
+    rs_rep, _ = use_spawner(python_exe, script_file, "rs_sc16m", rs_lib)
+
+    wname = "sparsecore_16m_multi_table_adagrad"
+    og_out = og_rep["workloads"].get(wname)
+    rs_out = rs_rep["workloads"].get(wname)
+    if og_out is None or rs_out is None or og_out["status"] != "OK" or rs_out["status"] != "OK":
+        report_err: SparseCore16mProbeReport = {
+            "sku": sku,
+            "rows_per_table": actual_rows,
+            "tables": 2,
+            "dead_output_elision_disabled": True,
+            "og_warm_ms": 0.0,
+            "rs_warm_ms": 0.0,
+            "max_abs_diff_probed_updated_rows": 1.0,
+            "parity_passed": False,
+        }
+        output_path.parent.mkdir(parents=True, exist_ok=True)
+        output_path.write_text(json.dumps(report_err, indent=2) + _NL, encoding="utf-8")
+        return report_err
+
+    ok_cmp, max_diff = compare_value_lists(og_out["values"], rs_out["values"], 1e-6, 1e-6)
+    og_warm = round(float(og_out.get("warm_median_ms", og_out["duration_ms"])), 3)
+    rs_warm = round(max(float(rs_out.get("warm_median_ms", rs_out["duration_ms"])), 0.001), 3)
+    report: SparseCore16mProbeReport = {
+        "sku": sku,
+        "rows_per_table": actual_rows,
+        "tables": 2,
+        "dead_output_elision_disabled": True,
+        "og_warm_ms": og_warm,
+        "rs_warm_ms": rs_warm,
+        "max_abs_diff_probed_updated_rows": float(max_diff),
+        "parity_passed": bool(ok_cmp and max_diff <= 1.0e-6),
+    }
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    output_path.write_text(json.dumps(report, indent=2) + _NL, encoding="utf-8")
+    return report
 
 
 def run_orchestrator(
@@ -2507,22 +2828,46 @@ def main(argv: Sequence[str] | None = None) -> int:
         default=5,
         help="Number of post-warmup steady-state timed runs per workload (default: 5).",
     )
+    parser.add_argument(
+        "--worker-probe-16m-rows",
+        type=int,
+        default=0,
+        help="Internal worker mode: run un-elided 16M-row two-table SparseCore probe.",
+    )
+    parser.add_argument(
+        "--sparsecore-16m-output",
+        type=Path,
+        default=None,
+        help="Optional path to emit un-elided 16M-row SparseCore warm latency & parity JSON.",
+    )
+    parser.add_argument(
+        "--sku",
+        type=str,
+        default="v6e-4",
+        help="Cloud TPU SKU label recorded in sparsecore_16m_parity.json.",
+    )
     parsed = parser.parse_args(list(argv) if argv is not None else None)
     include_llm = bool(parsed.include_llm_scale)
     warm_runs = max(1, int(parsed.warm_runs))
+    probe_rows = int(parsed.worker_probe_16m_rows)
 
     if parsed.worker_json is not None:
+        worker_specs: Sequence[WorkloadSpec] = (
+            (build_sparsecore_16m_multi_table_spec(rows_per_table=probe_rows),)
+            if probe_rows > 0
+            else get_workload_catalog(include_llm_scale=include_llm)
+        )
         report = run_worker_pass(
             label=str(parsed.label),
             expected_lib=str(parsed.expected_lib),
-            specs=get_workload_catalog(include_llm_scale=include_llm),
+            specs=worker_specs,
             warm_runs=warm_runs,
         )
         parsed.worker_json.parent.mkdir(parents=True, exist_ok=True)
         parsed.worker_json.write_text(json.dumps(report, indent=2) + _NL, encoding="utf-8")
         return 0
 
-    return run_orchestrator(
+    rc = run_orchestrator(
         rs_lib=str(parsed.rs_lib),
         official_lib=str(parsed.official_lib),
         rounds=int(parsed.rounds),
@@ -2531,6 +2876,18 @@ def main(argv: Sequence[str] | None = None) -> int:
         include_llm_scale=include_llm,
         warm_runs=warm_runs,
     )
+    if parsed.sparsecore_16m_output is not None:
+        sc_rep = run_sparsecore_16m_differential_probe(
+            rs_lib=str(parsed.rs_lib),
+            official_lib=str(parsed.official_lib),
+            sku=str(parsed.sku),
+            warm_runs=warm_runs,
+            output_path=Path(parsed.sparsecore_16m_output),
+            python_exe=str(parsed.python),
+        )
+        if not sc_rep["parity_passed"]:
+            return 1
+    return rc
 
 
 if __name__ == "__main__":

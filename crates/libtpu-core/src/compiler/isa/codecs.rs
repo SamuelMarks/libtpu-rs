@@ -1348,6 +1348,70 @@ impl GenerationIsaCodec for GhostfishIsaCodec {
     }
 }
 
+/// `TPU7x` (`Ironwood`) `iwc` binary-VLIW microscaling `MXU` & Pallas Mosaic `VPU` slot instruction
+/// (`Phase 5` §8.1 & `Phase 6` §9.2, `IronwoodMxIsaSlotOp`).
+#[repr(u8)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IronwoodMxIsaSlotOp {
+    /// Block-scaled `FP4` (`F4E2M1FN` + `F8E8M0FNU`) systolic contraction (`MXU.MATMUL.MXFP4`).
+    MxuMatmulMxfp4 = 1,
+    /// Block-scaled `MXFP8` (`F8E4M3FN`/`F8E5M2` + `F8E8M0FNU`) systolic contraction (`MXU.MATMUL.MXFP8`).
+    MxuMatmulMxfp8 = 2,
+    /// Pallas Mosaic VPU `F32 -> MXFP4` (`F4E2M1FN`x2) sublane conversion (`VPU.CVT.F32_TO_MXFP4`).
+    VpuCvtF32ToMxfp4 = 3,
+    /// Pallas Mosaic VPU shared `E8M0` exponent injection (`VPU.SCALE.E8M0`).
+    VpuScaleE8m0 = 4,
+}
+
+/// Compact 4-byte bit-packed `.rodata` descriptor table for [`IronwoodMxIsaSlotOp`]:
+/// `bits 0..2 = mode_nibble`, `bit 4 = is_mxu_slot`, `bits 5..8 = op_tag`.
+const IRONWOOD_MX_SLOT_OP_RODATA: [u8; 4] = [
+    0x31, // MxuMatmulMxfp4: mode=0x01 (mxfp4), is_mxu=1, tag=1
+    0x52, // MxuMatmulMxfp8: mode=0x02 (mxfp8), is_mxu=1, tag=2
+    0x61, // VpuCvtF32ToMxfp4: mode=0x01 (mxfp4), is_mxu=0, tag=3
+    0x83, // VpuScaleE8m0: mode=0x03 (mxfp4|mxfp8), is_mxu=0, tag=4
+];
+
+impl IronwoodMxIsaSlotOp {
+    /// Returns the canonical `iwc` symbolic disassembly mnemonic for `self`.
+    #[must_use]
+    pub const fn mnemonic(self) -> &'static str {
+        match self {
+            Self::MxuMatmulMxfp4 => "MXU.MATMUL.MXFP4",
+            Self::MxuMatmulMxfp8 => "MXU.MATMUL.MXFP8",
+            Self::VpuCvtF32ToMxfp4 => "VPU.CVT.F32_TO_MXFP4",
+            Self::VpuScaleE8m0 => "VPU.SCALE.E8M0",
+        }
+    }
+
+    /// Returns the bit-packed `.rodata` descriptor byte for `self`.
+    #[must_use]
+    pub const fn packed_rodata_byte(self) -> u8 {
+        match self {
+            Self::MxuMatmulMxfp4 => IRONWOOD_MX_SLOT_OP_RODATA[0],
+            Self::MxuMatmulMxfp8 => IRONWOOD_MX_SLOT_OP_RODATA[1],
+            Self::VpuCvtF32ToMxfp4 => IRONWOOD_MX_SLOT_OP_RODATA[2],
+            Self::VpuScaleE8m0 => IRONWOOD_MX_SLOT_OP_RODATA[3],
+        }
+    }
+
+    /// Decodes a raw `1..=4` slot opcode discriminant into [`IronwoodMxIsaSlotOp`].
+    ///
+    /// # Arguments
+    ///
+    /// * `raw` - Raw `iwc` MX slot tag (`1..=4`).
+    #[must_use]
+    pub const fn from_raw(raw: u8) -> Option<Self> {
+        match raw {
+            1 => Some(Self::MxuMatmulMxfp4),
+            2 => Some(Self::MxuMatmulMxfp8),
+            3 => Some(Self::VpuCvtF32ToMxfp4),
+            4 => Some(Self::VpuScaleE8m0),
+            _ => None,
+        }
+    }
+}
+
 /// FP8/FP4 microscaling (`E8M0FNU` + `E2M1FN`) & 192 GiB `HBM3e` descriptor for Cloud TPU v7x (`IronwoodMicroscalingDescriptor`).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct IronwoodMicroscalingDescriptor {
@@ -1451,6 +1515,122 @@ impl IronwoodIsaCodec {
         IronwoodTensorCoreProgramProto {
             bundles: pb_bundles,
         }
+    }
+
+    /// Encodes a `TPU7x` (`Ironwood`) 64-byte `iwc` binary-VLIW bundle carrying an
+    /// [`IronwoodMxIsaSlotOp`] (`MXU.MATMUL.MXFP4`, `MXU.MATMUL.MXFP8`, `VPU.CVT.F32_TO_MXFP4`,
+    /// or `VPU.SCALE.E8M0`), `block_size` (`32` or `64`), and shared [`crate::types::E8m0BlockExponent`].
+    ///
+    /// # Arguments
+    ///
+    /// * `slot_op` - Target [`IronwoodMxIsaSlotOp`].
+    /// * `block_size` - [`crate::types::MxScalingBlockSize`] (`32` or `64`).
+    /// * `shared_exp` - Shared [`crate::types::E8m0BlockExponent`] (`0..=255`).
+    /// * `dst_reg` - Destination `GMR` or `VREG` index (`0..=255`).
+    /// * `lhs_reg` - Primary source `VREG` index (`0..=255`).
+    /// * `rhs_reg` - Secondary source `VREG` index (`0..=255`).
+    #[must_use]
+    pub fn encode_mx_slot_bundle(
+        slot_op: IronwoodMxIsaSlotOp,
+        block_size: crate::types::MxScalingBlockSize,
+        shared_exp: crate::types::E8m0BlockExponent,
+        dst_reg: u8,
+        lhs_reg: u8,
+        rhs_reg: u8,
+    ) -> Vec<u8> {
+        let rodata = slot_op.packed_rodata_byte();
+        let mode = rodata & 0x0F;
+        let is_mxu = (rodata & 0x10) != 0;
+        let mut bundle = LloBundle {
+            generation: TpuGeneration::V7x,
+            ..LloBundle::default()
+        };
+        bundle.xlu_slots[0] = ExtendedUnarySlot {
+            opcode: slot_op as u8,
+            perm_mode: u8::from(
+                block_size == crate::types::MxScalingBlockSize::Block64IronwoodWide,
+            ),
+            dst_vreg: u16::from(dst_reg),
+            src_vreg: u16::from(lhs_reg),
+            imm16: u16::from(rhs_reg),
+        };
+        if is_mxu {
+            bundle.matrix_slots[0] = MatrixMxuSlot {
+                opcode: slot_op as u8,
+                precision_mode: mode,
+                flags: 0,
+                acc_vreg: u16::from(dst_reg),
+                lhs_vreg: u16::from(lhs_reg),
+                rhs_vreg: u16::from(rhs_reg),
+                k_tiles: u16::try_from(block_size.as_usize()).unwrap_or(32),
+            };
+        } else {
+            bundle.vector_slots[0] = VectorAluSlot {
+                opcode: u16::from(TpuOpCode::Convert as u8),
+                element_type: crate::types::ElementType::F4E2M1Fn as u8,
+                lane_mask: 0xFF,
+                dst_vreg: u32::from(dst_reg),
+                src0_vreg: u32::from(lhs_reg),
+                src1_vreg: u32::from(rhs_reg),
+                src2_vreg: 0,
+            };
+        }
+        encode_64byte_gfc_iwc(Self::HEADER_MAGIC, mode, shared_exp.as_u8(), &bundle)
+    }
+
+    /// Decodes a 64-byte `iwc` microscaling bundle produced by [`Self::encode_mx_slot_bundle`] into
+    /// `(slot_op, block_size, shared_exp, dst_reg, lhs_reg, rhs_reg)` and symbolic mnemonic line.
+    ///
+    /// # Arguments
+    ///
+    /// * `bytes` - Raw 64-byte `iwc` bundle slice.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LibTpuError::VliwIsaCodecError`] if `bytes` fails `iwc` header/`HighwayHash64`
+    /// verification or does not carry a valid [`IronwoodMxIsaSlotOp`].
+    #[allow(clippy::type_complexity, clippy::cast_possible_truncation)]
+    pub fn decode_mx_slot_bundle(
+        bytes: &[u8],
+    ) -> LibTpuResult<(
+        IronwoodMxIsaSlotOp,
+        crate::types::MxScalingBlockSize,
+        crate::types::E8m0BlockExponent,
+        u8,
+        u8,
+        u8,
+        String,
+    )> {
+        let decoded = Self::decode_bundle(bytes, 0)?;
+        let x0 = &decoded.xlu_slots[0];
+        let Some(slot_op) = IronwoodMxIsaSlotOp::from_raw(x0.opcode) else {
+            return Err(LibTpuError::VliwIsaCodecError {
+                generation_code: Self::ISA_CODE,
+                bundle_offset: 0,
+                reason: format!("unknown Ironwood MX slot opcode {:#04x}", x0.opcode),
+            });
+        };
+        let block_size = if x0.perm_mode != 0 {
+            crate::types::MxScalingBlockSize::Block64IronwoodWide
+        } else {
+            crate::types::MxScalingBlockSize::Block32OcpMxV1
+        };
+        let shared_exp = crate::types::E8m0BlockExponent(bytes.get(6).copied().unwrap_or(127));
+        let dst_reg = (x0.dst_vreg & 0xFF) as u8;
+        let lhs_reg = (x0.src_vreg & 0xFF) as u8;
+        let rhs_reg = (x0.imm16 & 0xFF) as u8;
+        let disasm = format!(
+            "{}(blk={}, e8m0={}, $r{} <- $v{}, $v{})",
+            slot_op.mnemonic(),
+            block_size.as_usize(),
+            shared_exp.as_u8(),
+            dst_reg,
+            lhs_reg,
+            rhs_reg,
+        );
+        Ok((
+            slot_op, block_size, shared_exp, dst_reg, lhs_reg, rhs_reg, disasm,
+        ))
     }
 }
 

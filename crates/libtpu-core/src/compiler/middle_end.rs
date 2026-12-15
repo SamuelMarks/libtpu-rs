@@ -26,14 +26,15 @@ pub mod spmd;
 
 pub use self::dag_fusion::{
     encode_fused_cmp_dir, eval_fused_cmp_f32, fuse_elementwise_dags_in_bundles,
-    fuse_fp8_converts_and_sliced_diagonal_dots, pushdown_rank2_dot_prefix_slices,
-    simplify_algebraic_basis_and_linalg_bundles,
+    fuse_fp8_converts_and_sliced_diagonal_dots, fuse_ironwood_mx_block_scaled_dot_general,
+    pushdown_rank2_dot_prefix_slices, simplify_algebraic_basis_and_linalg_bundles,
 };
 pub use self::flash_attention_bwd_fusion::{
     FLASH_ATTN_BWD_FUSED_ATTR_KEY, FLASH_ATTN_SAVED_LSE_SLOT_ATTR_KEY,
     FlashAttentionBackwardFusionPass, FlashAttentionBackwardGradients,
-    FlashAttentionBackwardReport, FlashAttentionGradConfig, eval_flash_attention_backward_f32,
-    eval_flash_attention_forward_with_lse_f32,
+    FlashAttentionBackwardReport, FlashAttentionBackwardSiliconVliwSchedule,
+    FlashAttentionGradConfig, eval_flash_attention_backward_f32,
+    eval_flash_attention_forward_with_lse_f32, lower_flash_attention_backward_silicon_vliw,
 };
 pub use self::flash_attention_fusion::{
     FLASH_ATTN_BLOCK_KV, FLASH_ATTN_BLOCK_Q, FlashAttentionFusionReport,
@@ -49,19 +50,24 @@ pub use self::layout_and_fusion::{
 };
 pub use self::legalize_and_simplify::{
     AlgebraicSimplifierPass, AsyncCollectiveFusionPass, AsyncCollectiveReport,
-    BroadcastSimplifierPass, ConstantFoldingPass, ConvolutionLegalizerPass,
+    BitVectorSlotLiveness, BroadcastSimplifierPass, ConstantFoldingPass, ConvolutionLegalizerPass,
     ConvolutionLegalizerReport, DotDecomposerPass, DotDecomposerReport, HloCsePass, HloDcePass,
-    HloDefUseCsrTable, LatencyHidingScheduleReport, LatencyHidingSchedulerPass, ReshapeMoverPass,
-    SlicedDiagonalDotPass, SlicedDiagonalDotReport, SsaSlotDefUseCsr, TransposeFoldingPass,
-    TupleSimplifierPass, WhileLoopInvariantCodeMotionPass,
+    HloDefUseCsrTable, IrFunction, LatencyHidingScheduleReport, LatencyHidingSchedulerPass,
+    ReshapeMoverPass, SlicedDiagonalDotPass, SlicedDiagonalDotReport, SsaSlotDefUseCsr,
+    TransposeFoldingPass, TupleSimplifierPass, WhileLoopInvariantCodeMotionPass,
+    eliminate_dead_bundles_bitvec,
 };
 pub use self::megatron_tp_bwd_fusion::{
     FUSED_OPTIMIZER_STEP_ATTR_KEY, FusedOptimizerHyperparams, FusedOptimizerStepPass,
     FusedOptimizerStepReport, MEGATRON_FUSED_RMSNORM_BWD_ATTR_KEY,
     MEGATRON_FUSED_SWIGLU_BWD_ATTR_KEY, MEGATRON_FUSED_TF_RELU_MLP_BWD_ATTR_KEY,
-    MegatronTpBackwardFusionPass, MegatronTpBackwardReport, RmsNormBackwardGradients,
-    SwiGluBackwardGradients, apply_fused_optimizer_step_in_place,
+    MegatronBackwardSiliconVliwSchedule, MegatronTpBackwardFusionPass, MegatronTpBackwardReport,
+    RmsNormBackwardGradients, SwiGluBackwardGradients, WholeStepDonationPlan,
+    apply_fused_optimizer_step_in_place, eval_fp32_master_fused_cast_adamw_step,
     eval_fused_rmsnorm_backward_residual_f32, eval_fused_swiglu_backward_f32,
+    eval_tf_xla_jit_fused_relu_dual_grad_cross_replica_adamw,
+    lower_megatron_tp_backward_silicon_vliw, plan_whole_step_training_donations,
+    reduce_replicas_binary_tree_f32,
 };
 pub use self::megatron_tp_fusion::{
     MEGATRON_COMPUTE_COLLECTIVE_OVERLAP_ATTR_KEY, MEGATRON_FUSED_RMSNORM_ATTR_KEY,

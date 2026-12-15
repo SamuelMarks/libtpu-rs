@@ -1503,6 +1503,78 @@ impl ActivationRematPolicyKind {
     }
 }
 
+/// Whole-step `(forward + backward + AllReduce + AdamW)` compiler fusion schedule classification (`WholeStepFusionScheduleKind`).
+#[repr(u8)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Display)]
+pub enum WholeStepFusionScheduleKind {
+    /// `JAX 0.12.1+` `shard_map` + `value_and_grad` + donated `AdamW` whole-step schedule (`0`).
+    #[default]
+    #[display("jax_shard_map_value_and_grad_adamw")]
+    JaxShardMapValueAndGradAdamW = 0,
+    /// `PyTorch / TorchTPU` `TorchDynamo` `AOTAutograd` + fused `FP32`-master `AdamW` schedule (`1`).
+    #[display("torchdynamo_aot_autograd_adamw")]
+    TorchDynamoAotAutogradAdamW = 1,
+    /// `TensorFlow 2.22+` `XLA_TPU_JIT` `CrossReplicaSum` + `ResourceApplyAdam` schedule (`2`).
+    #[display("tf_xla_jit_cross_replica_adamw")]
+    TfXlaJitCrossReplicaAdamW = 2,
+}
+
+impl WholeStepFusionScheduleKind {
+    /// Decodes a raw 8-bit discriminant into [`WholeStepFusionScheduleKind`].
+    ///
+    /// # Arguments
+    ///
+    /// * `raw` - Raw schedule discriminant (`0..=2`).
+    #[must_use]
+    pub const fn from_raw(raw: u8) -> Self {
+        match raw {
+            1 => Self::TorchDynamoAotAutogradAdamW,
+            2 => Self::TfXlaJitCrossReplicaAdamW,
+            _ => Self::JaxShardMapValueAndGradAdamW,
+        }
+    }
+
+    /// Returns the raw 8-bit discriminant of this [`WholeStepFusionScheduleKind`].
+    #[must_use]
+    pub const fn as_raw(self) -> u8 {
+        self as u8
+    }
+}
+
+/// Master-parameter precision and cast-fusion policy for large-LLM optimizer updates (`MasterWeightPrecisionPolicy`).
+#[repr(u8)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Display)]
+pub enum MasterWeightPrecisionPolicy {
+    /// Mutate `BF16` weights in-place with Kahan/stochastic error compensation (`0`).
+    #[display("bf16_in_place_with_kahan_comp")]
+    Bf16InPlaceWithKahanComp = 0,
+    /// Maintain `FP32` master weights and fuse `FP32 -> BF16` RNE conversion directly into panel reads (`1`).
+    #[default]
+    #[display("fp32_master_fused_cast_into_pack")]
+    Fp32MasterFusedCastIntoPack = 1,
+}
+
+impl MasterWeightPrecisionPolicy {
+    /// Decodes a raw 8-bit discriminant into [`MasterWeightPrecisionPolicy`].
+    ///
+    /// # Arguments
+    ///
+    /// * `raw` - Raw policy discriminant (`0..=1`).
+    #[must_use]
+    pub const fn from_raw(raw: u8) -> Self {
+        match raw {
+            0 => Self::Bf16InPlaceWithKahanComp,
+            _ => Self::Fp32MasterFusedCastIntoPack,
+        }
+    }
+
+    /// Returns the raw 8-bit discriminant of this [`MasterWeightPrecisionPolicy`].
+    #[must_use]
+    pub const fn as_raw(self) -> u8 {
+        self as u8
+    }
+}
+
 #[cfg(test)]
 #[allow(clippy::cognitive_complexity, clippy::too_many_lines)]
 #[cfg_attr(coverage_nightly, coverage(off))]
@@ -2004,6 +2076,26 @@ mod tests {
             assert!(rm.as_raw() <= 2);
             assert_ne!(rm.to_string(), "");
             assert_ne!(format!("{rm:?}"), "");
+        }
+
+        assert_eq!(
+            WholeStepFusionScheduleKind::default(),
+            WholeStepFusionScheduleKind::JaxShardMapValueAndGradAdamW
+        );
+        for raw_ws in 0_u8..=3 {
+            let ws = WholeStepFusionScheduleKind::from_raw(raw_ws);
+            assert!(ws.as_raw() <= 2);
+            assert_ne!(ws.to_string(), "");
+        }
+
+        assert_eq!(
+            MasterWeightPrecisionPolicy::default(),
+            MasterWeightPrecisionPolicy::Fp32MasterFusedCastIntoPack
+        );
+        for raw_mw in 0_u8..=2 {
+            let mw = MasterWeightPrecisionPolicy::from_raw(raw_mw);
+            assert!(mw.as_raw() <= 1);
+            assert_ne!(mw.to_string(), "");
         }
     }
 }

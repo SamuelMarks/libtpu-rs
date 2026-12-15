@@ -137,7 +137,8 @@ pub use self::mlir_bytecode::{
 };
 pub use self::opcode::{
     FusedElementwiseDag, FusedExternalInputStride, FusedMicroInstruction, FusedOperandSource,
-    InstructionAttrs, PrngKeyInputMode, RngDistributionFusionAttr, TpuInstructionBundle, TpuOpCode,
+    InstructionAttrs, PrngKeyInputMode, RngDistributionFusionAttr, ThreefryStreamCombineMode,
+    TpuInstructionBundle, TpuOpCode,
 };
 pub use self::parser::{
     MlirModuleParser, TokenCursor, classify_ast_operation, legalize_chlo_in_ast_module,
@@ -383,7 +384,15 @@ impl CompiledProgram {
             .unwrap_or(0)
             .max(1);
 
+        let (source_bytes, source_slab) = if code.len() >= ZERO_COPY_DENSE_SLAB_MIN_BYTES {
+            (Vec::new(), Some(AlignedTensorSlab::from_slice(code)))
+        } else {
+            (code.to_vec(), None)
+        };
         let stripped_code = code.strip_prefix(MLIR_BYTECODE_MAGIC).unwrap_or(code);
+        if program_format == ProgramFormat::Mlir && stripped_code.len() == code.len() {
+            let _ = crate::runtime_state::validate_streaming_mlir_asm_resource_offsets(code)?;
+        }
         let fast_binary_hlo = (stripped_code.len() == code.len())
             .then(|| hlo_bridge::try_decode_binary_hlo_module_fast(stripped_code))
             .flatten();
@@ -422,26 +431,30 @@ impl CompiledProgram {
                 donations,
             )
         } else {
-            let llvm_v6_decoded = mlir_bytecode::decode_llvm_mlir_v6_with_slabs(code)?;
+            let llvm_v6_decoded =
+                mlir_bytecode::decode_llvm_mlir_v6_with_container_slab(code, source_slab.as_ref())?;
             let has_llvm_v6 = llvm_v6_decoded.is_some();
             let decoded_bc = if has_llvm_v6 {
                 None
             } else {
                 MlirBytecodeHeader::decode(code).ok()
             };
-            let (text, borrowed_slabs) = llvm_v6_decoded.unwrap_or_else(|| {
-                let txt = decoded_bc.as_ref().map_or_else(
-                    || String::from_utf8_lossy(stripped_code).into_owned(),
-                    |bc_hdr| {
-                        if bc_hdr.string_table.is_empty() {
-                            String::from_utf8_lossy(stripped_code).into_owned()
-                        } else {
-                            bc_hdr.to_synthesized_mlir_text()
-                        }
-                    },
-                );
-                (txt, std::collections::BTreeMap::new())
-            });
+            let (text, borrowed_slabs): (std::borrow::Cow<'_, str>, _) =
+                if let Some((v6_txt, v6_slabs)) = llvm_v6_decoded {
+                    (std::borrow::Cow::Owned(v6_txt), v6_slabs)
+                } else {
+                    let txt = decoded_bc.as_ref().map_or_else(
+                        || String::from_utf8_lossy(stripped_code),
+                        |bc_hdr| {
+                            if bc_hdr.string_table.is_empty() {
+                                String::from_utf8_lossy(stripped_code)
+                            } else {
+                                std::borrow::Cow::Owned(bc_hdr.to_synthesized_mlir_text())
+                            }
+                        },
+                    );
+                    (txt, std::collections::BTreeMap::new())
+                };
             let has_syntax_err_tok = text.contains("SYNTAX_ERROR")
                 && HloLexer::tokenize(&text)
                     .iter()
@@ -506,10 +519,19 @@ impl CompiledProgram {
                     donations,
                 )
             } else {
-                let extracted_name = Self::extract_module_name(&text);
-                let use_ast_fast = ["module @", "sdy.", "chlo.", "scf.for", "to_apply="]
-                    .iter()
-                    .any(|kw| text.contains(kw));
+                let extracted_name = ast_opt
+                    .as_ref()
+                    .and_then(|m| m.name.clone())
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| Self::extract_module_name(&text));
+                let use_ast_fast = !borrowed_slabs.is_empty()
+                    || code.len() >= OPAQUE_WEIGHT_FOLD_SKIP_BYTES
+                    || ast_opt
+                        .as_ref()
+                        .is_some_and(|m| !m.dialect_resources.is_empty())
+                    || ["module @", "sdy.", "chlo.", "scf.for", "to_apply="]
+                        .iter()
+                        .any(|kw| text.contains(kw));
                 let parsed = if use_ast_fast
                     && let Some(ref ast_mod) = ast_opt
                     && (!ast_mod.functions.is_empty() || !ast_mod.hlo_computations.is_empty())
@@ -631,11 +653,6 @@ impl CompiledProgram {
         let parameter_shardings =
             vec![crate::proto::OpShardingProto::default(); parameter_shapes.len()];
         let output_shardings = vec![crate::proto::OpShardingProto::default(); output_shapes.len()];
-        let (source_bytes, source_slab) = if code.len() >= ZERO_COPY_DENSE_SLAB_MIN_BYTES {
-            (Vec::new(), Some(AlignedTensorSlab::from_slice(code)))
-        } else {
-            (code.to_vec(), None)
-        };
         let mut compiled = Self {
             name,
             program_format,
@@ -679,6 +696,7 @@ impl CompiledProgram {
             sealed_resident_hash64: 0,
         };
         compiled.run_all_passes();
+        compiled.prewarm_stationary_weight_panels();
         let fa_count = u64::try_from(
             compiled
                 .instruction_bundles
@@ -752,6 +770,40 @@ impl CompiledProgram {
     /// dispatches avoid re-serializing and re-hashing [`Self`].
     pub fn seal_resident_hash64(&mut self) {
         self.sealed_resident_hash64 = self.compute_unsealed_resident_hash64();
+    }
+
+    /// Pre-schedules `PackedPanelCache` micro-panel packing (`16x16` VNNI `bf16x2` / `4x16` `BFMMLA`)
+    /// for stationary `2D` `[K, N]` constant weight slabs feeding `DotGeneralF32` RHS operands.
+    pub fn prewarm_stationary_weight_panels(&self) {
+        let mut rhs_slots = std::collections::BTreeSet::new();
+        for bundle in &self.instruction_bundles {
+            if bundle.opcode == TpuOpCode::DotGeneralF32
+                && bundle.attrs.dot_rhs_batch_dims.is_empty()
+                && bundle.attrs.dot_rhs_contracting_dims.as_slice() == [0]
+                && let Some(&rhs_slot) = bundle.operand_slots.get(1)
+            {
+                rhs_slots.insert(rhs_slot);
+            }
+        }
+        if rhs_slots.is_empty() {
+            return;
+        }
+        for bundle in &self.instruction_bundles {
+            if bundle.opcode == TpuOpCode::Constant
+                && rhs_slots.contains(&bundle.output_slot)
+                && let Some(ref slab) = bundle.attrs.constant_slab
+                && let Some(ref sh) = bundle.attrs.output_shape
+                && let &[k_i64, n_i64] = sh.dims.as_slice()
+                && let (Ok(k), Ok(n)) = (usize::try_from(k_i64), usize::try_from(n_i64))
+            {
+                let _ = crate::hal::emulator::prewarm_stationary_weight_panel_cache(
+                    sh.element_type,
+                    slab,
+                    k,
+                    n,
+                );
+            }
+        }
     }
 
     /// Pre-warms one-time static lookup tables (`FP8`/`BF16` LUTs, runtime config, transform
@@ -7268,6 +7320,83 @@ ENTRY %main (x: f32[4]) -> f32[4] {
         );
         prog.seal_resident_hash64();
         assert!(prog.sealed_resident_hash64 >= 1);
+        Ok(())
+    }
+
+    /// Verifies LLVM MLIR v6 `MlirDenseResourceBorrowError` propagation and borrowed slab fast-path
+    /// lowering in [`CompiledProgram::compile`], plus all guard branches of
+    /// [`CompiledProgram::prewarm_stationary_weight_panels`].
+    #[test]
+    fn test_compile_v6_borrow_error_and_prewarm_stationary_weight_panels() -> LibTpuResult<()> {
+        let mut trunc_v6 = Vec::from(MLIR_BYTECODE_MAGIC.as_slice());
+        trunc_v6.extend(encode_mlir_prefix_varint(6));
+        trunc_v6.extend_from_slice(b"MLIR20.0.0\0");
+        trunc_v6.push(5);
+        trunc_v6.extend(encode_mlir_prefix_varint(512));
+        trunc_v6.extend_from_slice(&[1, 2, 3, 4]);
+        assert!(matches!(
+            CompiledProgram::compile("mlir", &trunc_v6, b""),
+            Err(LibTpuError::MlirDenseResourceBorrowError(_))
+        ));
+
+        let base_mlir = concat!(
+            "module @prewarm_panels {\n",
+            "  func.func @main(%x: tensor<4xf32>) -> tensor<4xf32> {\n",
+            "    return %x : tensor<4xf32>\n",
+            "  }\n",
+            "}\n",
+        );
+        let mut prog = CompiledProgram::compile("mlir", base_mlir.as_bytes(), b"")?;
+        let slab_2k = AlignedTensorSlab::from_vec(vec![0_u8; 2048]);
+        let sh_1d = Shape::new(ElementType::Bf16, vec![32], None, None)?;
+        let mut sh_neg_k = Shape::new(ElementType::Bf16, vec![32, 32], None, None)?;
+        sh_neg_k.dims = vec![-1, 32];
+        let mut sh_neg_n = Shape::new(ElementType::Bf16, vec![32, 32], None, None)?;
+        sh_neg_n.dims = vec![32, -1];
+        let sh_valid_2d = Shape::new(ElementType::Bf16, vec![32, 32], None, None)?;
+
+        let mk_dot = |pc: u32, operands: Vec<usize>, out: usize| TpuInstructionBundle {
+            pc_offset: pc,
+            opcode: TpuOpCode::DotGeneralF32,
+            operand_slots: operands,
+            output_slot: out,
+            sync_flag_id: 0,
+            attrs: InstructionAttrs {
+                dot_rhs_batch_dims: Vec::new(),
+                dot_rhs_contracting_dims: vec![0],
+                ..InstructionAttrs::default()
+            },
+        };
+        let mk_const =
+            |pc: u32, out: usize, slab: Option<AlignedTensorSlab>, shape: Option<Shape>| {
+                TpuInstructionBundle {
+                    pc_offset: pc,
+                    opcode: TpuOpCode::Constant,
+                    operand_slots: Vec::new(),
+                    output_slot: out,
+                    sync_flag_id: 0,
+                    attrs: InstructionAttrs {
+                        constant_slab: slab,
+                        output_shape: shape,
+                        ..InstructionAttrs::default()
+                    },
+                }
+            };
+
+        prog.instruction_bundles = vec![
+            mk_dot(0, vec![0], 10),
+            mk_dot(1, vec![0, 1], 11),
+            mk_dot(2, vec![0, 2], 12),
+            mk_dot(3, vec![0, 3], 13),
+            mk_dot(4, vec![0, 4], 14),
+            mk_dot(5, vec![0, 5], 15),
+            mk_const(6, 1, Some(slab_2k.clone()), None),
+            mk_const(7, 2, Some(slab_2k.clone()), Some(sh_1d)),
+            mk_const(8, 3, Some(slab_2k.clone()), Some(sh_neg_k)),
+            mk_const(9, 4, Some(slab_2k.clone()), Some(sh_neg_n)),
+            mk_const(10, 5, Some(slab_2k), Some(sh_valid_2d)),
+        ];
+        prog.prewarm_stationary_weight_panels();
         Ok(())
     }
 }

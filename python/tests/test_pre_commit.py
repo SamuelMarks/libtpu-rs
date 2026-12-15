@@ -1405,8 +1405,17 @@ def test_verify_workspace_ast_invariants(tmp_path: Path) -> None:
 
     cpp_dir = tmp_path / "cpp" / "src"
     cpp_dir.mkdir(parents=True)
+    (tmp_path / "cpp" / "root_bad.h").write_text("/** @file root_bad.h */\n", encoding="utf-8")
     (cpp_dir / "bad.h").write_text("int x;\n", encoding="utf-8")
     (cpp_dir / "good.hpp").write_text("/** @file good.hpp */\nint y;\n", encoding="utf-8")
+
+    scripts_dir = tmp_path / "scripts"
+    scripts_dir.mkdir(parents=True)
+    (scripts_dir / "bad_deploy.sh").write_text(
+        "#!/bin/sh\ngit" + " push origin main\nmise" + " use node@22\n",
+        encoding="utf-8",
+    )
+    (scripts_dir / "good_local.sh").write_text("#!/bin/sh\necho ok\n", encoding="utf-8")
 
     py_dir = tmp_path / "python"
     py_dir.mkdir(parents=True)
@@ -1426,9 +1435,12 @@ def test_verify_workspace_ast_invariants(tmp_path: Path) -> None:
     assert any("secondary error enum 'SecondaryError'" in e for e in errs)
     assert any("secondary error struct 'SecondaryStructError'" in e for e in errs)
     assert any("unwrap" in e for e in errs)
+    assert any("must live in cpp/src/" in e for e in errs)
     assert any("missing Doxygen `@file` header" in e for e in errs)
     assert any("forbidden pragma no cover" in e for e in errs)
     assert any("forbidden untyped # type: ignore" in e for e in errs)
+    assert any("forbidden git remote push invocation" in e for e in errs)
+    assert any("forbidden mise/fnm version manager invocation" in e for e in errs)
     assert pc.hook_clippy(tmp_path) == 1
 
     # Verify unwrap inside #[cfg(test)] is also caught and pointer heuristics are detected

@@ -742,6 +742,8 @@ def test_phase6_pmu_telemetry_vfio_bar2_stepwatch_and_megascale_stall(tmp_path: 
     assert pmu0.pll_frequency_khz >= 700_000
     assert pmu0.ring_overflow_count >= 0
     assert pmu0.calibrated_wall_duration_ns > 0
+    assert isinstance(pmu0.ptp_clock_offset_ns, int)
+    assert pmu0.ocs_sync_epoch >= 1
     assert 0.0 <= pmu0.mxu_utilization_pct() <= 100.0
     assert 0.0 <= pmu0.hbm_occupancy_pct() <= 100.0
     assert pmu0.hbm_bw_gbps() > 0.0

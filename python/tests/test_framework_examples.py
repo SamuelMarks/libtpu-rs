@@ -287,7 +287,9 @@ def _build_fake_jax_modules(
         bfloat16=np.float32,
         float32=np.float32,
         asarray=lambda a, dtype=np.float32: np.asarray(a, dtype=dtype),
-        matmul=np.matmul,
+        matmul=lambda a, b, **kw: np.asarray(
+            np.matmul(a, b), dtype=kw.get("preferred_element_type", np.float32)
+        ),
         swapaxes=np.swapaxes,
         max=np.max,
         exp=np.exp,
@@ -488,15 +490,30 @@ def _build_fake_tensorflow_module(
             """
             return _ScopeCtx()
 
-        def run(self, fn: Callable[[], _FakeTfTensor]) -> _FakeTfTensor:
-            """Executes `fn` and scales result by replica count.
+        def run(
+            self,
+            fn: Callable[..., _FakeTfTensor],
+            *,
+            args: tuple[object, ...] = (),
+        ) -> _FakeTfTensor:
+            """Executes `fn` (with optional distributed `args`) and scales result by replica count.
 
             Args:
                 fn: Per-replica step callable.
+                args: Optional tuple of per-replica distributed tensor lists.
 
             Returns:
                 Per-replica output tensor.
             """
+            if args:
+                rep_losses = [
+                    fn(*(cast(Sequence[object], dist_val)[r] for dist_val in args))
+                    for r in range(self.num_replicas_in_sync)
+                ]
+                acc = rep_losses[0]
+                for item in rep_losses[1:]:
+                    acc = acc + item
+                return acc
             return fn() * float(self.num_replicas_in_sync)
 
         def reduce(self, op: object, val: _FakeTfTensor, *, axis: object = None) -> _FakeTfTensor:
@@ -512,6 +529,26 @@ def _build_fake_tensorflow_module(
             """
             _ = (op, axis)
             return val
+
+    class _FakeShardedStrategy(_FakeStrategy):
+        """`TPUStrategy` stand-in exposing `experimental_distribute_values_from_function`."""
+
+        def experimental_distribute_values_from_function(
+            self,
+            value_fn: Callable[[SimpleNamespace], object],
+        ) -> list[object]:
+            """Materializes per-replica tensor values across `num_replicas_in_sync`.
+
+            Args:
+                value_fn: Callable accepting a replica context with `replica_id_in_sync_group`.
+
+            Returns:
+                List of per-replica values.
+            """
+            return [
+                value_fn(SimpleNamespace(replica_id_in_sync_group=r))
+                for r in range(self.num_replicas_in_sync)
+            ]
 
     def _resolver(tpu: str = "local") -> object:
         """Simulates `TPUClusterResolver(tpu="local")`.
@@ -633,7 +670,7 @@ def _build_fake_tensorflow_module(
     )
     tf_mod.distribute = SimpleNamespace(
         cluster_resolver=SimpleNamespace(TPUClusterResolver=_resolver),
-        TPUStrategy=lambda _r: _FakeStrategy(2),
+        TPUStrategy=lambda _r: _FakeShardedStrategy(2),
         MirroredStrategy=lambda devices=None: _FakeStrategy(len(devices or [1])),
         get_strategy=lambda: _FakeStrategy(1),
         ReduceOp=SimpleNamespace(SUM="SUM"),
@@ -704,6 +741,8 @@ class _FakeTorchTensor:
             grad_sink: Optional list tracking leaf tensors for `.backward()`.
         """
         self.arr = arr
+        self.shape = tuple(int(d) for d in arr.shape)
+        self.dtype = arr.dtype
         self.device = device
         self.requires_grad = requires_grad
         self.grad: _FakeTorchTensor | None = None
@@ -851,13 +890,24 @@ class _FakeTorchTensor:
             np.asarray(np.mean(self.arr, axis=dim, keepdims=keepdim), dtype=np.float32)
         )
 
-    def sum(self) -> _FakeTorchTensor:
-        """Computes full sum reduction.
+    def sum(
+        self,
+        *,
+        dim: int | None = None,
+        keepdim: bool = False,
+    ) -> _FakeTorchTensor:
+        """Computes sum reduction over all elements or along `dim`.
+
+        Args:
+            dim: Optional reduction axis.
+            keepdim: Whether to retain reduced dimensions.
 
         Returns:
-            Scalar sum `_FakeTorchTensor`.
+            Sum `_FakeTorchTensor`.
         """
-        return self._wrap(np.asarray(np.sum(self.arr), dtype=np.float32))
+        return self._wrap(
+            np.asarray(np.sum(self.arr, axis=dim, keepdims=keepdim), dtype=np.float32)
+        )
 
     def unsqueeze(self, axis: int) -> _FakeTorchTensor:
         """Inserts a size-1 axis at `axis`.
@@ -928,6 +978,17 @@ class _FakeTorchTensor:
             return self._wrap(self.arr * other.arr, other)
         return self._wrap(self.arr * np.float32(other))
 
+    def __rmul__(self, other: float) -> _FakeTorchTensor:
+        """Reverse scalar-tensor multiplication.
+
+        Args:
+            other: Scalar left-hand factor.
+
+        Returns:
+            Product `_FakeTorchTensor`.
+        """
+        return self._wrap(np.float32(other) * self.arr)
+
 
 def _build_fake_torch_and_torchtpu_modules() -> tuple[ModuleType, ModuleType]:
     """Constructs synthetic `torch` (`2.15.0`) and `torch_tpu` (`0.3.0`) modules.
@@ -951,6 +1012,16 @@ def _build_fake_torch_and_torchtpu_modules() -> tuple[ModuleType, ModuleType]:
     )
     torch_mod.ones = lambda shape, dtype=np.float32, device="cpu": _FakeTorchTensor(
         np.ones(shape, dtype=dtype).astype(np.float32), device=str(device)
+    )
+    torch_mod.zeros = lambda shape, dtype=np.float32, device="cpu": _FakeTorchTensor(
+        np.zeros(shape, dtype=dtype).astype(np.float32), device=str(device)
+    )
+    torch_mod.empty = lambda shape, dtype=np.float32, device="cpu", requires_grad=False: (
+        _FakeTorchTensor(
+            np.zeros(shape, dtype=dtype).astype(np.float32),
+            device=str(device),
+            requires_grad=bool(requires_grad),
+        )
     )
     torch_mod.tensor = lambda data, dtype=np.float32, device="cpu", requires_grad=False: (
         _FakeTorchTensor(
@@ -1219,11 +1290,78 @@ def test_jax_tpu_showcase_fallback_live_and_cli_entrypoints(
         num_devices=3,
         expose_top_shard_map=False,
     )
+    jax_mod_alt.__dict__["jit"] = lambda fn, **_kw: fn
+    lax_alt = cast(SimpleNamespace, jax_mod_alt.__dict__["lax"])
+    lax_alt.logistic = lambda x: np.float32(1.0) / (np.float32(1.0) + np.exp(-x))
     m_live_alt = jax_tpu_showcase.run_jax_tpu_showcase(
-        ExampleRunConfig(steps=1, batch_size=4, hidden_dim=8, configure_env=False),
+        ExampleRunConfig(steps=1, batch_size=4, hidden_dim=136, configure_env=False),
         backend=jax_tpu_showcase.LiveJaxBackend(jax_mod_alt),
     )
     assert m_live_alt.all_checks_passed()
+    m_live_large_no_kw = jax_tpu_showcase.run_jax_tpu_showcase(
+        ExampleRunConfig(steps=1, batch_size=4, hidden_dim=136, configure_env=False),
+        backend=live_backend,
+    )
+    assert m_live_large_no_kw.all_checks_passed()
+
+    # Megatron-TP weight sharding branch (`hidden_dim >= 512`, `NamedSharding` + `device_put`)
+    jax_tp_mod, _, _ = _build_fake_jax_modules(
+        raise_on_tpu_query=False,
+        num_devices=2,
+        expose_top_shard_map=True,
+    )
+    tp_sharding_ns = cast(SimpleNamespace, jax_tp_mod.__dict__["sharding"])
+    tp_sharding_ns.NamedSharding = lambda mesh, spec: SimpleNamespace(mesh=mesh, spec=spec)
+    jax_tp_mod.__dict__["device_put"] = lambda arr, _sh: arr
+
+    def _jit_with_lower(fn: Callable[..., object], **_kw: object) -> object:
+        """Wraps `fn` in a synthetic `jax.jit` handle exposing `.lower(...).compile()`.
+
+        Args:
+            fn: Target Python callable.
+            **_kw: Ignored `jax.jit` keyword options.
+
+        Returns:
+            Callable wrapper object with a `.lower` method.
+        """
+
+        class _JitStagesHandle:
+            """Synthetic `jax.jit` callable with `.lower()` compilation stage."""
+
+            def __call__(self, *a: object, **k: object) -> object:
+                """Executes `fn` directly.
+
+                Args:
+                    *a: Positional arguments.
+                    **k: Keyword arguments.
+
+                Returns:
+                    Result of `fn(*a, **k)`.
+                """
+                return fn(*a, **k)
+
+            def lower(self, *_a: object, **_k: object) -> object:
+                """Returns a synthetic lowered stage exposing `.compile()`.
+
+                Args:
+                    *_a: Traced positional example arguments.
+                    **_k: Traced keyword example arguments.
+
+                Returns:
+                    Namespace with `.compile()` returning `fn`.
+                """
+                return SimpleNamespace(compile=lambda: fn)
+
+        return _JitStagesHandle()
+
+    jax_tp_mod.__dict__["jit"] = _jit_with_lower
+    tp_lax_ns = cast(SimpleNamespace, jax_tp_mod.__dict__["lax"])
+    tp_lax_ns.psum = lambda x, _axis: np.asarray(x, dtype=np.float32)
+    m_live_tp = jax_tpu_showcase.run_jax_tpu_showcase(
+        ExampleRunConfig(steps=1, batch_size=4, hidden_dim=512, configure_env=False),
+        backend=jax_tpu_showcase.LiveJaxBackend(jax_tp_mod),
+    )
+    assert m_live_tp.all_checks_passed()
 
     # 3. CLI & `__main__` on both `libtpu.examples.jax_tpu_showcase` and `examples/`
     cli_args = [
@@ -1404,11 +1542,188 @@ def test_torchtpu_showcase_fallback_live_and_cli_entrypoints(
     assert m_live.all_checks_passed()
     assert m_live.backend_mode == "live"
 
+    class _CapturableTorchAdamW:
+        """`torch.optim.AdamW` stand-in accepting `capturable` and `set_to_none`."""
+
+        def __init__(
+            self,
+            params: Sequence[_FakeTorchTensor],
+            *,
+            lr: float,
+            capturable: bool = False,
+        ) -> None:
+            """Stores trainable parameters and learning rate.
+
+            Args:
+                params: Sequence of parameter tensors.
+                lr: Scalar learning rate.
+                capturable: Graph-capture compatibility flag.
+            """
+            _ = capturable
+            self._params = list(params)
+            self._lr = np.float32(lr)
+
+        def zero_grad(self, *, set_to_none: bool = False) -> None:
+            """Clears parameter gradients.
+
+            Args:
+                set_to_none: Whether to reset `.grad` to `None`.
+            """
+            _ = set_to_none
+            for p in self._params:
+                p.grad = None
+
+        def step(self) -> None:
+            """Updates parameters in-place along `.grad`."""
+            for p in self._params:
+                if p.grad is not None:
+                    p.arr = np.asarray(p.arr - self._lr * p.grad.arr, dtype=np.float32)
+
+    torch_mod.__dict__["optim"] = SimpleNamespace(AdamW=_CapturableTorchAdamW)
     m_live_large = torchtpu_showcase.run_torchtpu_showcase(
         ExampleRunConfig(steps=2, batch_size=4, hidden_dim=256),
         backend=live_torch,
     )
     assert m_live_large.all_checks_passed()
+
+    # Exercise `torch.fx.symbolic_trace` + `torch._dynamo.lookup_backend` for `<= 128` and `> 128`
+    torch_mod.__dict__["fx"] = SimpleNamespace(symbolic_trace=lambda fn: fn)
+    torch_mod.__dict__["_dynamo"] = SimpleNamespace(lookup_backend=lambda _name: lambda gm, _ex: gm)
+    m_fx_small = torchtpu_showcase.run_torchtpu_showcase(
+        ExampleRunConfig(steps=2, batch_size=4, hidden_dim=8, configure_env=False),
+        backend=live_torch,
+    )
+    assert m_fx_small.all_checks_passed()
+    m_fx_large = torchtpu_showcase.run_torchtpu_showcase(
+        ExampleRunConfig(steps=2, batch_size=4, hidden_dim=136, configure_env=False),
+        backend=live_torch,
+    )
+    assert m_fx_large.all_checks_passed()
+    # Also exercise `has_fx_backend` with non-capturable AdamW (`zero_grad()` `TypeError` fallback)
+    fx_torch_nc, fx_tpu_nc = _build_fake_torch_and_torchtpu_modules()
+    fx_torch_nc.__dict__["fx"] = SimpleNamespace(symbolic_trace=lambda fn: fn)
+    fx_torch_nc.__dict__["_dynamo"] = SimpleNamespace(
+        lookup_backend=lambda _name: lambda gm, _ex: gm
+    )
+    m_fx_nc = torchtpu_showcase.run_torchtpu_showcase(
+        ExampleRunConfig(steps=1, batch_size=4, hidden_dim=4, configure_env=False),
+        backend=torchtpu_showcase.LiveTorchTpuBackend(fx_torch_nc, fx_tpu_nc),
+    )
+    assert m_fx_nc.all_checks_passed()
+
+    class _FakeTensorModeOk:
+        """Stub `FakeTensorMode` context manager succeeding on `.from_tensor()`."""
+
+        def __init__(self, *, allow_non_fake_inputs: bool = False) -> None:
+            """Records `allow_non_fake_inputs`.
+
+            Args:
+                allow_non_fake_inputs: Flag mirroring PyTorch `FakeTensorMode`.
+            """
+            self.allow = allow_non_fake_inputs
+
+        def __enter__(self) -> _FakeTensorModeOk:
+            """Enters the synthetic `FakeTensorMode` context.
+
+            Returns:
+                Active `_FakeTensorModeOk` instance.
+            """
+            return self
+
+        def __exit__(
+            self,
+            exc_type: type[BaseException] | None,
+            exc_val: BaseException | None,
+            exc_tb: object,
+        ) -> None:
+            """Exits the synthetic `FakeTensorMode` context.
+
+            Args:
+                exc_type: Optional exception class.
+                exc_val: Optional exception instance.
+                exc_tb: Optional traceback object.
+            """
+            _ = (exc_type, exc_val, exc_tb)
+
+        def from_tensor(self, arg: object) -> object:
+            """Returns `arg` unchanged as a synthetic fake tensor.
+
+            Args:
+                arg: Concrete tensor argument.
+
+            Returns:
+                Synthetic fake tensor stand-in.
+            """
+            return arg
+
+    class _FakeTensorModeNoStorage(_FakeTensorModeOk):
+        """Stub `FakeTensorMode` raising storage `RuntimeError` on `.from_tensor()`."""
+
+        def from_tensor(self, arg: object) -> object:
+            """Simulates storage-less `PrivateUse1` tensor `from_tensor` failure.
+
+            Args:
+                arg: Concrete tensor argument.
+
+            Raises:
+                RuntimeError: Always raised to trigger `"meta"`-backed `FakeTensor` construction.
+            """
+            _ = arg
+            raise RuntimeError("Cannot access data pointer of Tensor that doesn't have storage")
+
+    def _stub_fake_tensor_ctor(
+        fake_mode: object,
+        meta_tensor: object,
+        target_device: object,
+    ) -> object:
+        """Stub `FakeTensor` constructor returning `meta_tensor` for meta fallback tests.
+
+        Args:
+            fake_mode: Active `FakeTensorMode` stand-in.
+            meta_tensor: Meta-device tensor carrying shape/dtype metadata.
+            target_device: Target TPU device descriptor.
+
+        Returns:
+            `meta_tensor` stand-in.
+        """
+        _ = (fake_mode, target_device)
+        return meta_tensor
+
+    class _FakeTensorModeErr:
+        """Stub `FakeTensorMode` raising `RuntimeError` to exercise fallback branch."""
+
+        def __init__(self, *, allow_non_fake_inputs: bool = False) -> None:
+            """Raises `RuntimeError` during fake-mode construction.
+
+            Args:
+                allow_non_fake_inputs: Flag mirroring PyTorch `FakeTensorMode`.
+
+            Raises:
+                RuntimeError: Always raised.
+            """
+            _ = allow_non_fake_inputs
+            raise RuntimeError("fake mode unsupported")
+
+    fake_ft_mod = _SyntheticModule("torch._subclasses.fake_tensor")
+    fake_ft_mod.FakeTensorMode = _FakeTensorModeOk
+    fake_ft_mod.FakeTensor = _stub_fake_tensor_ctor
+    with monkeypatch.context() as mp:
+        mp.setitem(sys.modules, "torch._subclasses.fake_tensor", fake_ft_mod)
+        mp.setitem(sys.modules, "torch", torch_mod)
+        assert torchtpu_showcase.run_torchtpu_showcase(
+            ExampleRunConfig(steps=1, batch_size=4, hidden_dim=8, configure_env=False),
+            backend=live_torch,
+        ).all_checks_passed()
+        fake_ft_mod.FakeTensorMode = _FakeTensorModeNoStorage
+        assert torchtpu_showcase.run_torchtpu_showcase(
+            ExampleRunConfig(steps=1, batch_size=4, hidden_dim=8, configure_env=False),
+            backend=live_torch,
+        ).all_checks_passed()
+        fake_ft_mod.FakeTensorMode = _FakeTensorModeErr
+        assert torchtpu_showcase.run_torchtpu_showcase(
+            ExampleRunConfig(steps=1, batch_size=4, hidden_dim=8, configure_env=False),
+            backend=live_torch,
+        ).all_checks_passed()
 
     cli_args = [
         "--steps",

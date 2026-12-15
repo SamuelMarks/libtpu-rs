@@ -9,7 +9,6 @@ use super::{
     BAR0_CSR_TENSORCORE_STATUS, BAR0_CSR_TENSORCORE_SYNC_FLAG, BAR0_CSR_THERMAL_MILLICELSIUS,
     GASKET_IOCTL_MAP_DMABUF, GASKET_IOCTL_UNMAP_BUFFER, GasketInterruptEventFd,
     GasketPageTableDmaBuf, GasketPageTableIoctl, HbmDmaRingDescriptor, MappedBarAperture,
-    PCI_ACS_CTRL_REQ_REDIRECT, PCI_ACS_CTRL_UPSTREAM_FWD, PCI_EXT_CAP_ID_ACS,
     VFIO_DEVICE_FEATURE_DMA_BUF, VFIO_DEVICE_FEATURE_GET, VFIO_DEVICE_FEATURE_IOCTL,
     VfioDeviceFeatureDmaBufIoctl, VfioDmaMapIoctl, VfioDmaUnmapIoctl, VfioIrqSetIoctl,
 };
@@ -579,6 +578,68 @@ pub trait SyscallProvider: Send + Sync + std::fmt::Debug {
         tpu_bdf: &str,
     ) -> PcieP2pDistanceClass {
         classify_sysfs_pci_p2p_distance(sysfs_root, peer_bdf, tpu_bdf)
+    }
+
+    /// Negotiates the highest-throughput Linux `io_uring` submission/completion polling mode
+    /// (`IORING_SETUP_IOPOLL`, `IORING_SETUP_SQPOLL`, or fallback `InterruptDriven`) permitted
+    /// for `queue_depth` on the active host or guest container.
+    ///
+    /// # Arguments
+    ///
+    /// * `preferred_mode` - Requested [`crate::types::IoUringPollMode`].
+    /// * `queue_depth` - Validated [`crate::types::IoUringQueueDepth`] ring slot count.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LibTpuError::InvalidArgument`] if `queue_depth` is zero or not a power of two.
+    fn negotiate_io_uring_poll_mode(
+        &self,
+        preferred_mode: crate::types::IoUringPollMode,
+        queue_depth: crate::types::IoUringQueueDepth,
+    ) -> LibTpuResult<crate::types::IoUringPollMode> {
+        let _ = crate::types::IoUringQueueDepth::new(queue_depth.as_u16())?;
+        Ok(resolve_io_uring_poll_mode_with_probe(
+            preferred_mode,
+            true,
+            true,
+        ))
+    }
+}
+
+/// Resolves an `io_uring` polling mode (`NvmeIoPoll` -> `KernelSqPoll` -> `InterruptDriven`)
+/// given probed `NVMe` hardware completion-queue polling and `CAP_SYS_NICE`/`SQPOLL` privileges.
+///
+/// # Arguments
+///
+/// * `preferred` - Caller-requested [`crate::types::IoUringPollMode`].
+/// * `nvme_iopoll_supported` - Whether the backing block queue supports `IORING_SETUP_IOPOLL`.
+/// * `sqpoll_privileged` - Whether the container/process permits `IORING_SETUP_SQPOLL`.
+#[must_use]
+pub const fn resolve_io_uring_poll_mode_with_probe(
+    preferred: crate::types::IoUringPollMode,
+    nvme_iopoll_supported: bool,
+    sqpoll_privileged: bool,
+) -> crate::types::IoUringPollMode {
+    match preferred {
+        crate::types::IoUringPollMode::NvmeIoPoll => {
+            if nvme_iopoll_supported {
+                crate::types::IoUringPollMode::NvmeIoPoll
+            } else if sqpoll_privileged {
+                crate::types::IoUringPollMode::KernelSqPoll
+            } else {
+                crate::types::IoUringPollMode::InterruptDriven
+            }
+        }
+        crate::types::IoUringPollMode::KernelSqPoll => {
+            if sqpoll_privileged {
+                crate::types::IoUringPollMode::KernelSqPoll
+            } else {
+                crate::types::IoUringPollMode::InterruptDriven
+            }
+        }
+        crate::types::IoUringPollMode::InterruptDriven => {
+            crate::types::IoUringPollMode::InterruptDriven
+        }
     }
 }
 
@@ -2479,6 +2540,23 @@ impl SyscallProvider for PosixKernelDriverBackend {
             map_sendmsg_result(-1, 95)
         }
     }
+
+    fn negotiate_io_uring_poll_mode(
+        &self,
+        preferred_mode: crate::types::IoUringPollMode,
+        queue_depth: crate::types::IoUringQueueDepth,
+    ) -> LibTpuResult<crate::types::IoUringPollMode> {
+        let _ = crate::types::IoUringQueueDepth::new(queue_depth.as_u16())?;
+        #[cfg(target_os = "linux")]
+        let is_privileged = unsafe { libc::geteuid() == 0 };
+        #[cfg(not(target_os = "linux"))]
+        let is_privileged = false;
+        Ok(resolve_io_uring_poll_mode_with_probe(
+            preferred_mode,
+            cfg!(target_os = "linux") && is_privileged,
+            is_privileged,
+        ))
+    }
 }
 
 /// Linux `arch_prctl` operation code querying permitted extended XSAVE components (`ARCH_GET_XCOMP_PERM = 0x1022`).
@@ -2643,47 +2721,15 @@ impl AmxTileLifecyclePort for HostAmxTileLifecycle {
     }
 }
 
-/// Scans `PCIe` extended configuration space bytes (`0x100..0x1000`) for the `PCI_EXT_CAP_ID_ACS`
-/// (`0x000D`) capability and returns `true` if `P2P Request Redirect` or `Upstream Forwarding` is enabled.
+/// Returns `true` if `PCI_EXT_CAP_ID_ACS` (`0x000D`) blocks direct peer-to-BAR2 switch DMA.
 ///
 /// # Arguments
 ///
 /// * `cfg_bytes` - Raw `PCIe` configuration space snapshot read from `/sys/bus/pci/devices/<bdf>/config`.
 #[must_use]
 pub fn pcie_config_has_acs_p2p_redirect(cfg_bytes: &[u8]) -> bool {
-    let mut off = 0x100_usize;
-    let mut hops = 0_usize;
-    while hops < 48 {
-        let Some(cap_window) = cfg_bytes.get(off..off.saturating_add(8)) else {
-            break;
-        };
-        let hdr = u32::from_le_bytes([
-            cap_window.first().copied().unwrap_or(0),
-            cap_window.get(1).copied().unwrap_or(0),
-            cap_window.get(2).copied().unwrap_or(0),
-            cap_window.get(3).copied().unwrap_or(0),
-        ]);
-        if hdr == 0 || hdr == u32::MAX {
-            break;
-        }
-        let cap_id = u16::try_from(hdr & 0xFFFF).unwrap_or(0);
-        if cap_id == PCI_EXT_CAP_ID_ACS {
-            let acs_ctrl = u16::from_le_bytes([
-                cap_window.get(6).copied().unwrap_or(0),
-                cap_window.get(7).copied().unwrap_or(0),
-            ]);
-            if (acs_ctrl & (PCI_ACS_CTRL_REQ_REDIRECT | PCI_ACS_CTRL_UPSTREAM_FWD)) != 0 {
-                return true;
-            }
-        }
-        let next_off = usize::try_from((hdr >> 20) & 0xFFC).unwrap_or(0);
-        if next_off < 0x100 || next_off == off {
-            break;
-        }
-        off = next_off;
-        hops += 1;
-    }
-    false
+    super::PciDeviceEnumerator::parse_pcie_acs_capability_flags(cfg_bytes)
+        .is_some_and(|flags| !flags.permits_direct_switch_p2p())
 }
 
 /// Inspects `<sysfs_root>/bus/pci/devices/<bdf>/` (`numa_node`, `parent_switch` / canonical topology
@@ -2753,6 +2799,7 @@ mod tests {
     //! Unit tests for [`AmxTileLifecyclePort`], [`HostAmxTileLifecycle`], and [`evaluate_amx_xtiledata_grant`].
 
     use super::*;
+    use crate::hal::{PCI_ACS_CTRL_REQ_REDIRECT, PCI_EXT_CAP_ID_ACS};
 
     #[test]
     fn test_amx_tile_lifecycle_port_and_grant_branches() {
@@ -2977,6 +3024,78 @@ mod tests {
             .is_err()
         );
         let _ = std::fs::remove_dir_all(&tmp);
+        assert_eq!(
+            resolve_io_uring_poll_mode_with_probe(
+                crate::types::IoUringPollMode::NvmeIoPoll,
+                true,
+                true
+            ),
+            crate::types::IoUringPollMode::NvmeIoPoll
+        );
+        assert_eq!(
+            resolve_io_uring_poll_mode_with_probe(
+                crate::types::IoUringPollMode::NvmeIoPoll,
+                false,
+                true
+            ),
+            crate::types::IoUringPollMode::KernelSqPoll
+        );
+        assert_eq!(
+            resolve_io_uring_poll_mode_with_probe(
+                crate::types::IoUringPollMode::NvmeIoPoll,
+                false,
+                false
+            ),
+            crate::types::IoUringPollMode::InterruptDriven
+        );
+        assert_eq!(
+            resolve_io_uring_poll_mode_with_probe(
+                crate::types::IoUringPollMode::KernelSqPoll,
+                false,
+                true
+            ),
+            crate::types::IoUringPollMode::KernelSqPoll
+        );
+        assert_eq!(
+            resolve_io_uring_poll_mode_with_probe(
+                crate::types::IoUringPollMode::KernelSqPoll,
+                false,
+                false
+            ),
+            crate::types::IoUringPollMode::InterruptDriven
+        );
+        assert_eq!(
+            resolve_io_uring_poll_mode_with_probe(
+                crate::types::IoUringPollMode::InterruptDriven,
+                true,
+                true
+            ),
+            crate::types::IoUringPollMode::InterruptDriven
+        );
+        assert_eq!(
+            mock.negotiate_io_uring_poll_mode(
+                crate::types::IoUringPollMode::NvmeIoPoll,
+                crate::types::IoUringQueueDepth(64),
+            )?,
+            crate::types::IoUringPollMode::NvmeIoPoll
+        );
+        assert!(
+            mock.negotiate_io_uring_poll_mode(
+                crate::types::IoUringPollMode::NvmeIoPoll,
+                crate::types::IoUringQueueDepth(0),
+            )
+            .is_err()
+        );
+        let posix = PosixKernelDriverBackend::new();
+        let negotiated = posix.negotiate_io_uring_poll_mode(
+            crate::types::IoUringPollMode::NvmeIoPoll,
+            crate::types::IoUringQueueDepth(64),
+        )?;
+        assert!(matches!(
+            negotiated,
+            crate::types::IoUringPollMode::NvmeIoPoll
+                | crate::types::IoUringPollMode::InterruptDriven
+        ));
         Ok(())
     }
 }

@@ -17,11 +17,15 @@ pub use self::codecs::{
 };
 pub use self::optimizers::{SparseCoreGradientOptimizer, SparseCoreOptimizerConfig};
 pub use self::silicon_queue::{
-    OverlappedSparseCoreStepSpec, RecordedSparseCoreSiliconPort, SparseCoreSiliconExecutionReport,
-    SparseCoreSiliconQueueExecutor, SparseCoreSiliconQueuePort, SparseCoreSpmemOverlapPort,
+    OverlappedSparseCoreStepSpec, RecordedSparseCoreSiliconPort,
+    SparseCoreDoorbellSubmissionReport, SparseCoreHardwareDoorbellPort,
+    SparseCoreSiliconExecutionReport, SparseCoreSiliconQueueExecutor, SparseCoreSiliconQueuePort,
+    SparseCoreSpmemOverlapPort,
 };
 pub use self::spmem_coo_gather::{
-    CooCsrSorter, CooSparseEntry, CsrSparseBatch, EmbeddingCombiner, EmbeddingGatherDedupEngine,
-    SparseCoreCooDmaQueueEngine, SparseCoreHandshakeReport, SparseCoreTensorCoreSyncPipeline,
-    SpmemScratchpadTiler, SubcoreCooDmaDescriptor, UnelidedSparseCoreDmaPlan,
+    CooCsrSorter, CooSparseEntry, CsrSparseBatch, EightBankSpmemPingPongSchedule,
+    EightBankSpmemPingPongScheduler, EightBankSpmemPingPongStage, EmbeddingCombiner,
+    EmbeddingGatherDedupEngine, SparseCoreCooDmaQueueEngine, SparseCoreHandshakeReport,
+    SparseCoreTensorCoreSyncPipeline, SpmemScratchpadTiler, SubcoreCooDmaDescriptor,
+    UnelidedSparseCoreDmaPlan,
 };

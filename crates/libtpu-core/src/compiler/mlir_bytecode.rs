@@ -13,7 +13,10 @@ pub mod vhlo;
 
 pub use builtin::{BuiltinAttrCode, BuiltinCustomAttr, BuiltinCustomType, BuiltinTypeCode};
 pub use dialects::{SdyAttrCode, SdyCustomAttr, TpuMosaicBytecodeCode, TpuMosaicCustomEntry};
-pub use llvm_v6::{decode_llvm_mlir_v6_to_text, decode_llvm_mlir_v6_with_slabs};
+pub use llvm_v6::{
+    decode_llvm_mlir_v6_to_text, decode_llvm_mlir_v6_with_container_slab,
+    decode_llvm_mlir_v6_with_slabs,
+};
 pub use stream::{
     DialectBytecodeReader, DialectBytecodeWriter, MLIR_ALIGNMENT_BYTE, MLIR_MAX_BYTECODE_VERSION,
     MLIR_MIN_BYTECODE_VERSION, MlirSectionId, OpEncodingMask,

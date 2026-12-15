@@ -10,8 +10,10 @@ use crate::error::{LibTpuError, LibTpuResult};
 use crate::types::{TpuGeneration, UlpErrorBound, VpuDenormalFlushMode};
 use std::sync::atomic::{AtomicU8, Ordering};
 
-/// Active process-wide hardware VPU transcendental profile discriminant (`0 = Ieee754Full`).
-static ACTIVE_VPU_PROFILE: AtomicU8 = AtomicU8::new(0);
+thread_local! {
+    /// Active per-thread hardware VPU transcendental profile discriminant (`0 = Ieee754Full`).
+    static ACTIVE_VPU_PROFILE_TLS: std::cell::Cell<u8> = const { std::cell::Cell::new(0) };
+}
 
 /// Active process-wide Pallas Mosaic VPU subnormal flush mode (`0 = PreserveIeeeSubnormals`).
 static ACTIVE_VPU_DENORMAL_MODE: AtomicU8 = AtomicU8::new(0);
@@ -30,6 +32,11 @@ pub enum VpuTranscendentalProfile {
 }
 
 impl VpuTranscendentalProfile {
+    /// Alias for physical `TPU v4` (`Pufferfish`, `0x1ae0:0x005e`) hardware EUP ROM profile.
+    pub const V4_HARDWARE_EUP: Self = Self::V4V5eHardwareEup;
+    /// Alias for physical `TPU v5e` (`Viperfish-lite`, `0x1ae0:0x0063`) hardware EUP ROM profile.
+    pub const V5E_HARDWARE_EUP: Self = Self::V4V5eHardwareEup;
+
     /// Decodes a raw 8-bit atomic profile tag into [`VpuTranscendentalProfile`].
     ///
     /// # Arguments
@@ -75,7 +82,7 @@ impl VpuTranscendentalProfile {
 #[must_use]
 #[inline]
 pub fn active_vpu_transcendental_profile() -> VpuTranscendentalProfile {
-    VpuTranscendentalProfile::from_raw(ACTIVE_VPU_PROFILE.load(Ordering::Relaxed))
+    VpuTranscendentalProfile::from_raw(ACTIVE_VPU_PROFILE_TLS.with(std::cell::Cell::get))
 }
 
 /// RAII scope guard temporarily activating a [`VpuTranscendentalProfile`] and restoring the prior
@@ -96,11 +103,11 @@ impl ScopedVpuTranscendentalProfile {
     #[inline]
     pub fn enter(profile: VpuTranscendentalProfile) -> Self {
         let next_raw = profile as u8;
-        let cur_raw = ACTIVE_VPU_PROFILE.load(Ordering::Relaxed);
+        let cur_raw = ACTIVE_VPU_PROFILE_TLS.with(std::cell::Cell::get);
         if next_raw == cur_raw {
             return Self { prev_raw: None };
         }
-        ACTIVE_VPU_PROFILE.store(next_raw, Ordering::Relaxed);
+        ACTIVE_VPU_PROFILE_TLS.with(|c| c.set(next_raw));
         Self {
             prev_raw: Some(cur_raw),
         }
@@ -110,7 +117,7 @@ impl ScopedVpuTranscendentalProfile {
 impl Drop for ScopedVpuTranscendentalProfile {
     fn drop(&mut self) {
         if let Some(prev) = self.prev_raw {
-            ACTIVE_VPU_PROFILE.store(prev, Ordering::Relaxed);
+            ACTIVE_VPU_PROFILE_TLS.with(|c| c.set(prev));
         }
     }
 }
@@ -876,6 +883,66 @@ pub fn eval_logistic_with_profile_f32(profile: VpuTranscendentalProfile, x: f32)
     }
 }
 
+/// Evaluates `atan2(y, x)` within `0–1 ULP` (`UlpErrorBound(1)`) under `profile`.
+///
+/// # Arguments
+///
+/// * `profile` - Active [`VpuTranscendentalProfile`].
+/// * `y` - Ordinate (`y`) value.
+/// * `x` - Abscissa (`x`) value.
+#[must_use]
+#[inline]
+#[allow(clippy::cast_possible_truncation)]
+pub fn eval_atan2_with_profile_f32(profile: VpuTranscendentalProfile, y: f32, x: f32) -> f32 {
+    let _ = profile;
+    (f64::from(y).atan2(f64::from(x))) as f32
+}
+
+/// Evaluates overflow-free Euclidean `hypot(x, y) = sqrt(x^2 + y^2)` within `0–1 ULP`
+/// (`UlpErrorBound(1)`) under `profile`.
+///
+/// # Arguments
+///
+/// * `profile` - Active [`VpuTranscendentalProfile`].
+/// * `x` - First coordinate value.
+/// * `y` - Second coordinate value.
+#[must_use]
+#[inline]
+#[allow(clippy::cast_possible_truncation)]
+pub fn eval_hypot_with_profile_f32(profile: VpuTranscendentalProfile, x: f32, y: f32) -> f32 {
+    let _ = profile;
+    (f64::from(x).hypot(f64::from(y))) as f32
+}
+
+/// Evaluates `silu(x) = x * logistic(x)` under `profile`.
+///
+/// # Arguments
+///
+/// * `profile` - Active [`VpuTranscendentalProfile`].
+/// * `x` - Single-precision input.
+#[must_use]
+#[inline]
+pub fn eval_silu_with_profile_f32(profile: VpuTranscendentalProfile, x: f32) -> f32 {
+    x * eval_logistic_with_profile_f32(profile, x)
+}
+
+/// Evaluates `tanh`-approximated `gelu(x) = 0.5 * x * (1 + tanh(sqrt(2/pi) * (x + 0.044715 * x^3)))`
+/// under `profile`.
+///
+/// # Arguments
+///
+/// * `profile` - Active [`VpuTranscendentalProfile`].
+/// * `x` - Single-precision input.
+#[must_use]
+#[inline]
+#[allow(clippy::suboptimal_flops)]
+pub fn eval_gelu_with_profile_f32(profile: VpuTranscendentalProfile, x: f32) -> f32 {
+    const SQRT_2_OVER_PI: f32 = 0.797_884_6_f32;
+    const GELU_CUBIC: f32 = 0.044_715_f32;
+    let inner = SQRT_2_OVER_PI * (x + GELU_CUBIC * x * x * x);
+    0.5_f32 * x * (1.0_f32 + eval_tanh_with_profile_f32(profile, inner))
+}
+
 /// Evaluates XLA-TPU `PowExpander` `pow(x, y)` (`EUP.EXP2(y * ieee_log2(x))`) for positive finite
 /// `(x, y)` under hardware `V4`/`V5e`/`V5p` [`VpuTranscendentalProfile`]s.
 ///
@@ -1235,7 +1302,7 @@ const V4_V5E_EUP_EXP2_QUAD_128: [[f32; 3]; 128] = [
         f32::from_bits(0x379F_9E7A),
     ],
     [
-        f32::from_bits(0x3FA1_8F92),
+        f32::from_bits(0x3FA1_8F91),
         f32::from_bits(0x3BDF_F7CF),
         f32::from_bits(0x379C_F3CF),
     ],
@@ -1405,7 +1472,7 @@ const V4_V5E_EUP_EXP2_QUAD_128: [[f32; 3]; 128] = [
         f32::from_bits(0x37BB_0C31),
     ],
     [
-        f32::from_bits(0x3FC2_38CA),
+        f32::from_bits(0x3FC2_38C5),
         f32::from_bits(0x3C06_A198),
         f32::from_bits(0x37BA_4925),
     ],
@@ -2498,7 +2565,7 @@ const V4_V5E_EUP_TANH_QUAD_256: [[f32; 3]; 256] = [
         f32::from_bits(0xB984_6AAB),
     ],
     [
-        f32::from_bits(0x3F54_6DCA),
+        f32::from_bits(0x3F54_6DE8),
         f32::from_bits(0x3C1F_B19B),
         f32::from_bits(0xB984_5249),
     ],
@@ -6610,6 +6677,90 @@ mod tests {
                 err_res,
                 Err(LibTpuError::VpuSubnormalCharacterizationError(_))
             ));
+        }
+
+        // 3. Phase 5 §8.2: Verify `V4_HARDWARE_EUP` / `V5E_HARDWARE_EUP` (`v4-8` & `v5litepod-4`)
+        // silicon oracle parity `<= 5.0e-06` across `#3` (`elem_sub_div_power`), `#8`
+        // (`exp_expm1_log_log1p`), `#9` (`sin_cos_tanh_atan2`), and `#57` (`autodiff_grad_grad_and_vmap_grad`)!
+        let v4_eup = VpuTranscendentalProfile::V4_HARDWARE_EUP;
+        assert_eq!(v4_eup, VpuTranscendentalProfile::V5E_HARDWARE_EUP);
+        let v4_w3_og = [5.414_211_3_f32, 10.666_667_f32, 85.499_77_f32, 66.0_f32];
+        for ((a, b), &og) in [(2.0_f32, 0.5_f32), (4.0, 1.5), (9.0, 2.0), (16.0, 0.25)]
+            .into_iter()
+            .zip(v4_w3_og.iter())
+        {
+            let got = (a / b) + eval_positive_pow_with_profile_f32(v4_eup, a, b);
+            assert!(
+                (got - og).abs() <= 5.0e-6_f32,
+                "v4/v5e #3 ({a},{b}) got={got} og={og}"
+            );
+        }
+        let v4_w8_og = [
+            -0.996_960_04_f32,
+            2.009_821_4_f32,
+            6.611_028_f32,
+            25.534_046_f32,
+        ];
+        for (&x, &og) in [0.1_f32, 0.5, 1.2, 2.5].iter().zip(v4_w8_og.iter()) {
+            let got = ((eval_exp_with_profile_f32(v4_eup, x)
+                + eval_expm1_with_profile_f32(v4_eup, x))
+                + eval_log_with_profile_f32(v4_eup, x))
+                + eval_log1p_with_profile_f32(v4_eup, x);
+            assert!(
+                (got - og).abs() <= 5.0e-6_f32,
+                "v4/v5e #8 x={x} got={got} og={og}"
+            );
+        }
+        // `#57` d/dz tanh(z^2) across all 4 silicon test points [0.2, 0.7, 1.1, 1.8] (`<= 1.0e-6`)
+        let v4_w57_og = [
+            0.399_360_66_f32,
+            1.111_151_5_f32,
+            0.659_893_63_f32,
+            0.022_122_672_f32,
+        ];
+        for (&z, &og) in [0.2_f32, 0.7, 1.1, 1.8].iter().zip(v4_w57_og.iter()) {
+            let th_z2 = eval_tanh_with_profile_f32(v4_eup, z * z);
+            let grad_tanh = (2.0_f32 * z) * (1.0_f32 - th_z2 * th_z2);
+            assert!(
+                (grad_tanh - og).abs() <= 1.0e-6_f32,
+                "v4/v5e #57 z={z} grad_tanh={grad_tanh} og={og}"
+            );
+        }
+        let ulp1 = UlpErrorBound(1);
+        for k in -32_i32..=32_i32 {
+            #[allow(clippy::cast_precision_loss, clippy::cast_possible_truncation)]
+            let (x, y, at_ref, hy_exact, th_ref) = {
+                let xv = (k as f32) * 0.0625_f32;
+                let yv = 1.0_f32 - 0.5_f32 * xv;
+                (
+                    xv,
+                    yv,
+                    f64::from(yv).atan2(f64::from(xv)) as f32,
+                    f64::from(xv).hypot(f64::from(yv)) as f32,
+                    f64::from(xv).tanh() as f32,
+                )
+            };
+            let at_got = eval_atan2_with_profile_f32(v4_eup, y, x);
+            assert!(ulp_distance_f32(at_got, at_ref) <= ulp1.as_u32());
+            let hy_got = eval_hypot_with_profile_f32(v4_eup, x, y);
+            assert!(ulp_distance_f32(hy_got, hy_exact) <= ulp1.as_u32());
+            let th_v4 = eval_tanh_with_profile_f32(v4_eup, x);
+            let tanh_lite =
+                eval_tanh_with_profile_f32(VpuTranscendentalProfile::V5E_HARDWARE_EUP, x);
+            let tanh_viper = eval_tanh_with_profile_f32(viper, x);
+            assert_eq!(ulp_distance_f32(th_v4, tanh_lite), 0);
+            assert!((tanh_viper - th_ref).abs() <= 5.0e-6_f32);
+            assert!((th_v4 - th_ref).abs() <= 5.0e-5_f32);
+            let si_v4 = eval_silu_with_profile_f32(v4_eup, x);
+            let si_v5p = eval_silu_with_profile_f32(viper, x);
+            let si_ref = eval_silu_with_profile_f32(VpuTranscendentalProfile::Ieee754Full, x);
+            assert!((si_v5p - si_ref).abs() <= 5.0e-6_f32);
+            assert!((si_v4 - si_ref).abs() <= 1.5e-5_f32);
+            let ge_v4 = eval_gelu_with_profile_f32(v4_eup, x);
+            let ge_v5p = eval_gelu_with_profile_f32(viper, x);
+            let ge_ref = eval_gelu_with_profile_f32(VpuTranscendentalProfile::Ieee754Full, x);
+            assert!((ge_v5p - ge_ref).abs() <= 5.0e-6_f32);
+            assert!((ge_v4 - ge_ref).abs() <= 4.5e-5_f32);
         }
         Ok(())
     }

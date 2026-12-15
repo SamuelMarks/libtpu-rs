@@ -87,7 +87,7 @@ class _FakeClient:
             Fresh `_FakeBuffer` instance.
         """
         assert device_ordinal == 0
-        assert dtype_code in (11, 16)
+        assert dtype_code in (11, 13)
         assert len(dims) >= 1
         assert len(payload) > 0
         return _FakeBuffer()
@@ -592,7 +592,7 @@ def test_verify_all_benchmark_budgets_and_warm_workload_rendering(tmp_path: Path
         ub.verify_all_benchmark_budgets(big_linux_so)
 
     big_stripped = _sample_manifest()
-    big_stripped["artifact_footprints"][1]["rs_display"] = "20.50 MiB (21,495,808 B)"
+    big_stripped["artifact_footprints"][1]["rs_display"] = "15.00 MiB (15,728,640 B)"
     with pytest.raises(ub.BenchmarkUpdateError, match="Stripped shared library size"):
         ub.verify_all_benchmark_budgets(big_stripped)
 
@@ -613,29 +613,29 @@ def test_verify_all_benchmark_budgets_and_warm_workload_rendering(tmp_path: Path
     with pytest.raises(ub.BenchmarkUpdateError, match="Could not parse AOT corpus pass rate"):
         ub.verify_all_benchmark_budgets(bad_aot_fmt)
 
-    # AOT corpus < 100% pass rate, < 64 cases, or missing v7x
+    # AOT corpus < 100% pass rate, < 72 cases, or missing v7x
     partial_aot = _sample_manifest()
-    partial_aot["artifact_footprints"][4]["rs_display"] = "257 B (63/64 corpus across `v2`-`v7x`)"
+    partial_aot["artifact_footprints"][4]["rs_display"] = "257 B (71/72 corpus across `v2`-`v7x`)"
     with pytest.raises(ub.BenchmarkUpdateError, match="AOT PJRT_Executable_Serialize corpus"):
         ub.verify_all_benchmark_budgets(partial_aot)
 
     small_aot = _sample_manifest()
-    small_aot["artifact_footprints"][4]["rs_display"] = "257 B (32/32 corpus across `v2`-`v7x`)"
+    small_aot["artifact_footprints"][4]["rs_display"] = "257 B (64/64 corpus across `v2`-`v7x`)"
     with pytest.raises(ub.BenchmarkUpdateError, match="AOT PJRT_Executable_Serialize corpus"):
         ub.verify_all_benchmark_budgets(small_aot)
 
     no_v7x_aot = _sample_manifest()
-    no_v7x_aot["artifact_footprints"][4]["rs_display"] = "257 B (64/64 corpus across `v2`-`v6e`)"
+    no_v7x_aot["artifact_footprints"][4]["rs_display"] = "257 B (72/72 corpus across `v2`-`v6e`)"
     with pytest.raises(ub.BenchmarkUpdateError, match="AOT PJRT_Executable_Serialize corpus"):
         ub.verify_all_benchmark_budgets(no_v7x_aot)
 
     oversized_aot = _sample_manifest()
-    oversized_aot["artifact_footprints"][4]["rs_display"] = "350 B (64/64 corpus across `v2`-`v7x`)"
+    oversized_aot["artifact_footprints"][4]["rs_display"] = "350 B (72/72 corpus across `v2`-`v7x`)"
     with pytest.raises(ub.BenchmarkUpdateError, match="AOT PJRT_Executable_Serialize corpus"):
         ub.verify_all_benchmark_budgets(oversized_aot)
 
     nobytes_aot = _sample_manifest()
-    nobytes_aot["artifact_footprints"][4]["rs_display"] = "compact (64/64 corpus across `v2`-`v7x`)"
+    nobytes_aot["artifact_footprints"][4]["rs_display"] = "compact (72/72 corpus across `v2`-`v7x`)"
     with pytest.raises(ub.BenchmarkUpdateError, match="AOT PJRT_Executable_Serialize corpus"):
         ub.verify_all_benchmark_budgets(nobytes_aot)
 
@@ -949,9 +949,9 @@ def test_provenance_dual_geomean_and_tightened_budget_branches(tmp_path: Path) -
             "name": f"core_{idx}",
             "category": "arithmetic",
             "status": "PASS",
-            "og_duration_ms": 20.0,
+            "og_duration_ms": 25.0,
             "rs_duration_ms": 5.0,
-            "og_cold_ms": 20.0,
+            "og_cold_ms": 25.0,
             "rs_cold_ms": 5.0,
             "og_warm_median_ms": 10.0,
             "rs_warm_median_ms": 2.0,
@@ -967,22 +967,30 @@ def test_provenance_dual_geomean_and_tightened_budget_branches(tmp_path: Path) -
             "median_ms": 1.640,
             "budget_ms": 60.0,
             "gflops": 1350.0,
-        }
+        },
+        {
+            "dtype": "bf16",
+            "shape": "1024x1024",
+            "best_ms": 0.414,
+            "median_ms": 0.420,
+            "budget_ms": 60.0,
+            "gflops": 5187.0,
+        },
     ]
     ub.verify_all_benchmark_budgets(suite_100)
 
-    assert ub._max_suite_abs_diff_for_hardware("v6e-4 (0x1ae0:0x006f)") == 1.0e-5
-    assert ub._max_suite_abs_diff_for_hardware("v5p-8 (0x1ae0:0x0062)") == 1.0e-5
-    assert ub._max_suite_abs_diff_for_hardware("v5litepod-4 (TPU v5 lite)") == 1.0e-5
-    assert ub._max_suite_abs_diff_for_hardware("v4-8 (TPU v4)") == 1.0e-5
+    assert ub._max_suite_abs_diff_for_hardware("v6e-4 (0x1ae0:0x006f)") == 5.0e-6
+    assert ub._max_suite_abs_diff_for_hardware("v5p-8 (0x1ae0:0x0062)") == 5.0e-6
+    assert ub._max_suite_abs_diff_for_hardware("v5litepod-4 (TPU v5 lite)") == 5.0e-6
+    assert ub._max_suite_abs_diff_for_hardware("v4-8 (TPU v4)") == 5.0e-6
 
     suite_v5e_vpu_ok = json.loads(json.dumps(suite_100))
-    suite_v5e_vpu_ok["cloud_tpu_differential"]["comparisons"][0]["max_abs_diff"] = 9.5e-6
+    suite_v5e_vpu_ok["cloud_tpu_differential"]["comparisons"][0]["max_abs_diff"] = 4.5e-6
     ub.verify_all_benchmark_budgets(suite_v5e_vpu_ok)
 
     suite_low_cold_geo = json.loads(json.dumps(suite_100))
     for comp_item in suite_low_cold_geo["cloud_tpu_differential"]["comparisons"]:
-        comp_item["og_cold_ms"] = 10.0
+        comp_item["og_cold_ms"] = 17.5
         comp_item["rs_cold_ms"] = 5.0
     with pytest.raises(ub.BenchmarkUpdateError, match="cold geomean speedup"):
         ub.verify_all_benchmark_budgets(suite_low_cold_geo)
@@ -991,12 +999,12 @@ def test_provenance_dual_geomean_and_tightened_budget_branches(tmp_path: Path) -
     suite_v6e_bad_diff["cloud_tpu_differential"]["hardware"] = (
         "Google Cloud TPU (4x TPU v6 lite, PCIe 0x1ae0:0x006f)"
     )
-    suite_v6e_bad_diff["cloud_tpu_differential"]["comparisons"][0]["max_abs_diff"] = 6.0e-5
+    suite_v6e_bad_diff["cloud_tpu_differential"]["comparisons"][0]["max_abs_diff"] = 6.0e-6
     with pytest.raises(ub.BenchmarkUpdateError, match=r"suite worst Max \|Δ\|"):
         ub.verify_all_benchmark_budgets(suite_v6e_bad_diff)
 
     suite_bad_diff = json.loads(json.dumps(suite_100))
-    suite_bad_diff["cloud_tpu_differential"]["comparisons"][0]["max_abs_diff"] = 7.5e-5
+    suite_bad_diff["cloud_tpu_differential"]["comparisons"][0]["max_abs_diff"] = 7.5e-6
     with pytest.raises(ub.BenchmarkUpdateError, match=r"suite worst Max \|Δ\|"):
         ub.verify_all_benchmark_budgets(suite_bad_diff)
 
@@ -1005,17 +1013,22 @@ def test_provenance_dual_geomean_and_tightened_budget_branches(tmp_path: Path) -
     with pytest.raises(ub.BenchmarkUpdateError, match="1024x1024 host GEMM throughput below"):
         ub.verify_all_benchmark_budgets(suite_low_gflops)
 
+    suite_low_bf16_gflops = json.loads(json.dumps(suite_100))
+    suite_low_bf16_gflops["cloud_tpu_differential"]["warm_gemm"][1]["gflops"] = 4200.0
+    with pytest.raises(ub.BenchmarkUpdateError, match="1024x1024 BF16 host GEMM throughput below"):
+        ub.verify_all_benchmark_budgets(suite_low_bf16_gflops)
+
     suite_warm_loss = json.loads(json.dumps(suite_100))
-    suite_warm_loss["cloud_tpu_differential"]["comparisons"][0]["rs_warm_median_ms"] = 25.0
+    suite_warm_loss["cloud_tpu_differential"]["comparisons"][0]["rs_warm_median_ms"] = 6.0
     with pytest.raises(ub.BenchmarkUpdateError, match="warm-execute regressions"):
         ub.verify_all_benchmark_budgets(suite_warm_loss)
 
     suite_cold_loss = json.loads(json.dumps(suite_100))
-    suite_cold_loss["cloud_tpu_differential"]["comparisons"][0]["rs_cold_ms"] = 25.0
+    suite_cold_loss["cloud_tpu_differential"]["comparisons"][0]["rs_cold_ms"] = 10.0
     with pytest.raises(ub.BenchmarkUpdateError, match="cold-compile regressions"):
         ub.verify_all_benchmark_budgets(suite_cold_loss)
 
-    # Multi-framework budget rejection (`warm_speedup < 1.40`)
+    # Multi-framework budget rejection (`warm_speedup < 2.00` or `max_loss_abs_delta > 1.0e-5`)
     bad_fw = _sample_manifest()
     bad_fw["multi_framework_differential"] = [
         {
@@ -1024,19 +1037,19 @@ def test_provenance_dual_geomean_and_tightened_budget_branches(tmp_path: Path) -
             "device_count": 4,
             "device_kind": "TPU",
             "og_cold_ms": 1000.0,
-            "rs_cold_ms": 500.0,
-            "cold_speedup": 2.0,
+            "rs_cold_ms": 400.0,
+            "cold_speedup": 2.5,
             "og_warm_ms": 1.8,
-            "rs_warm_ms": 1.35,
-            "warm_speedup": 1.33,
+            "rs_warm_ms": 1.0,
+            "warm_speedup": 1.80,
             "max_loss_abs_delta": 0.0,
             "parity_passed": True,
         }
     ]
-    with pytest.raises(ub.BenchmarkUpdateError, match=r"violated 100% parity & >=1\.60x cold/warm"):
+    with pytest.raises(ub.BenchmarkUpdateError, match=r"violated 100% parity & >=2\.00x cold/warm"):
         ub.verify_all_benchmark_budgets(bad_fw)
 
-    # Local arm64 `matmul_1024x1024_f32` GFLOP/s budget pass & fail + non-arm64 branch
+    # Local arm64 `matmul_1024x1024_f32` & `matmul_1024x1024_bf16` GFLOP/s pass & fail + x86_64
     arm64_slow = _sample_manifest()
     arm64_slow["local_microbenchmarks"]["rows"].append(
         {
@@ -1047,24 +1060,52 @@ def test_provenance_dual_geomean_and_tightened_budget_branches(tmp_path: Path) -
             "compile_ms": 0.20,
             "warm_min_ms": 5.0,
             "warm_median_ms": 5.5,
-            "gflops": 485.0,
+            "gflops": 520.0,
         }
     )
     with pytest.raises(ub.BenchmarkUpdateError, match="arm64 matmul_1024x1024_f32 throughput"):
         ub.verify_all_benchmark_budgets(arm64_slow)
 
-    arm64_fast = _sample_manifest()
-    arm64_fast["local_microbenchmarks"]["rows"].append(
+    arm64_bf16_slow = _sample_manifest()
+    arm64_bf16_slow["local_microbenchmarks"]["rows"].append(
         {
-            "name": "matmul_1024x1024_f32",
-            "dtype": "f32",
+            "name": "matmul_1024x1024_bf16",
+            "dtype": "bf16",
             "shape_desc": "1024x1024 x 1024x1024",
             "flops": 2147483648,
             "compile_ms": 0.20,
-            "warm_min_ms": 4.0,
-            "warm_median_ms": 4.1,
-            "gflops": 523.0,
+            "warm_min_ms": 3.2,
+            "warm_median_ms": 3.3,
+            "gflops": 650.0,
         }
+    )
+    with pytest.raises(ub.BenchmarkUpdateError, match="arm64 matmul_1024x1024_bf16 throughput"):
+        ub.verify_all_benchmark_budgets(arm64_bf16_slow)
+
+    arm64_fast = _sample_manifest()
+    arm64_fast["local_microbenchmarks"]["rows"].extend(
+        [
+            {
+                "name": "matmul_1024x1024_f32",
+                "dtype": "f32",
+                "shape_desc": "1024x1024 x 1024x1024",
+                "flops": 2147483648,
+                "compile_ms": 0.20,
+                "warm_min_ms": 3.0,
+                "warm_median_ms": 3.1,
+                "gflops": 690.0,
+            },
+            {
+                "name": "matmul_1024x1024_bf16",
+                "dtype": "bf16",
+                "shape_desc": "1024x1024 x 1024x1024",
+                "flops": 2147483648,
+                "compile_ms": 0.20,
+                "warm_min_ms": 2.0,
+                "warm_median_ms": 2.1,
+                "gflops": 1020.0,
+            },
+        ]
     )
     ub.verify_all_benchmark_budgets(arm64_fast)
 
@@ -1111,9 +1152,9 @@ def test_provenance_dual_geomean_and_tightened_budget_branches(tmp_path: Path) -
                         "name": "llm_gemm_16384_bf16",
                         "category": "llm_scale",
                         "status": "PASS",
-                        "og_duration_ms": 1800.0,
+                        "og_duration_ms": 2500.0,
                         "rs_duration_ms": 500.0,
-                        "og_cold_ms": 1800.0,
+                        "og_cold_ms": 2500.0,
                         "rs_cold_ms": 500.0,
                         "og_warm_median_ms": 0.48,
                         "rs_warm_median_ms": 0.17,
@@ -1123,9 +1164,9 @@ def test_provenance_dual_geomean_and_tightened_budget_branches(tmp_path: Path) -
                         "name": "llm_megatron_tp_transformer_shard_map",
                         "category": "llm_scale",
                         "status": "PASS",
-                        "og_duration_ms": 182.0,
+                        "og_duration_ms": 200.0,
                         "rs_duration_ms": 40.0,
-                        "og_cold_ms": 182.0,
+                        "og_cold_ms": 200.0,
                         "rs_cold_ms": 40.0,
                         "og_warm_median_ms": 0.616,
                         "rs_warm_median_ms": 0.250,
@@ -1465,3 +1506,151 @@ def test_phase6_llm_scale_training_and_sparsecore_16m_table_and_budgets(
     assert "`FAIL`" in ub.render_llm_training_table(bad_sc)
     with pytest.raises(ub.BenchmarkUpdateError, match="SparseCore 16M parity"):
         ub.verify_all_benchmark_budgets(bad_sc)
+
+
+def test_pod_collectives_table_5_8_ingestion_rendering_and_budgets(tmp_path: Path) -> None:
+    """Tests Table 5.8 (`--ingest-pod-report`) ingestion, rendering, and budget verification.
+
+    Args:
+        tmp_path: Temporary pytest directory fixture.
+    """
+    # Use synthetic passing manifest for Table 5.8 unit tests independent of root BENCHMARKS.md
+    base_manifest = _sample_manifest()
+    pod_skeleton = (
+        _skeleton_markdown(base_manifest)
+        + f"\n{ub.BEGIN_POD_COLLECTIVES_MARKER}\n\n{ub.END_POD_COLLECTIVES_MARKER}\n"
+    )
+    md_path = tmp_path / "BENCHMARKS.md"
+    md_path.write_text(
+        ub.update_benchmarks_markdown(pod_skeleton, base_manifest),
+        encoding="utf-8",
+    )
+
+    # Empty `pod_collectives` renders placeholder row
+    empty_pod_manifest = json.loads(json.dumps(base_manifest))
+    empty_pod_manifest.pop("pod_collectives", None)
+    assert "`awaiting_pod_run`" in ub.render_pod_collectives_table(empty_pod_manifest)
+
+    # Payload formatting branches: exact GiB, fractional GiB, and MiB
+    assert ub._format_payload_mib_gib(1024 * 1024 * 1024) == "`1 GiB`"
+    assert ub._format_payload_mib_gib(int(1.5 * 1024 * 1024 * 1024)) == "`1.50 GiB`"
+    assert ub._format_payload_mib_gib(16 * 1024 * 1024) == "`16 MiB`"
+
+    # Error branches: missing path, empty dir, corrupt JSON, non-dict root, empty rows, non-dict row
+    with pytest.raises(ub.BenchmarkUpdateError, match="not found"):
+        ub.ingest_pod_collectives_report(base_manifest, tmp_path / "missing_pod.json")
+    empty_dir = tmp_path / "empty_pod_dir"
+    empty_dir.mkdir()
+    with pytest.raises(ub.BenchmarkUpdateError, match="contains no pod_collectives_report.json"):
+        ub.ingest_pod_collectives_report(base_manifest, empty_dir)
+    bad_json = tmp_path / "bad_pod.json"
+    bad_json.write_text("{corrupt", encoding="utf-8")
+    with pytest.raises(ub.BenchmarkUpdateError, match="Failed reading pod report"):
+        ub.ingest_pod_collectives_report(base_manifest, bad_json)
+    list_json = tmp_path / "list_pod.json"
+    list_json.write_text("[1]", encoding="utf-8")
+    with pytest.raises(ub.BenchmarkUpdateError, match="must be a JSON object"):
+        ub.ingest_pod_collectives_report(base_manifest, list_json)
+    no_rows_json = tmp_path / "no_rows.json"
+    no_rows_json.write_text('{"rows": []}', encoding="utf-8")
+    with pytest.raises(ub.BenchmarkUpdateError, match="contains no collective 'rows'"):
+        ub.ingest_pod_collectives_report(base_manifest, no_rows_json)
+    bad_item_json = tmp_path / "bad_item.json"
+    bad_item_json.write_text('{"rows": [123]}', encoding="utf-8")
+    with pytest.raises(ub.BenchmarkUpdateError, match="Pod row in"):
+        ub.ingest_pod_collectives_report(base_manifest, bad_item_json)
+
+    # Directory ingestion + CLI `--ingest-pod-report` + `--run-local` preservation
+    pod_dir = tmp_path / "pods" / "v4-16"
+    pod_dir.mkdir(parents=True)
+    pod_file = pod_dir / "pod_collectives_report.json"
+    pod_file.write_text(
+        json.dumps(
+            {
+                "accelerator": "v4-16",
+                "host_count": 4,
+                "chip_count": 16,
+                "rows": [
+                    {
+                        "collective_op": "all_reduce",
+                        "payload_bytes": 16 * 1024 * 1024,
+                        "og_cold_ms": 142.5,
+                        "rs_cold_ms": 28.4,
+                        "og_warm_ms": 0.420,
+                        "rs_warm_ms": 0.210,
+                        "rs_bus_bw_gbs": 142.66,
+                        "bypass_verified": True,
+                        "max_abs_diff": 0.0,
+                        "parity_passed": True,
+                    },
+                    {
+                        "collective_op": "all_gather",
+                        "payload_bytes": 1024 * 1024 * 1024,
+                        "og_cold_ms": 0.0,
+                        "rs_cold_ms": 35.0,
+                        "og_warm_ms": 0.0,
+                        "rs_warm_ms": 4.200,
+                        "rs_bus_bw_gbs": 239.40,
+                        "bypass_verified": True,
+                        "max_abs_diff": 1.2e-6,
+                    },
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    dir_ingested = ub.ingest_pod_collectives_report(base_manifest, pod_dir.parent)
+    dir_ingested = ub.ingest_pod_collectives_report(dir_ingested, pod_file)
+    assert len(dir_ingested.get("pod_collectives", [])) == 2
+    assert (
+        ub.main(
+            [
+                "--benchmarks-md",
+                str(md_path),
+                "--ingest-pod-report",
+                str(pod_file),
+                "--run-local",
+            ],
+            client_factory=_FakeClient,
+        )
+        == 0
+    )
+    rendered_pod = md_path.read_text(encoding="utf-8")
+    assert "`v4-16`" in rendered_pod
+    assert "**142.66**" in rendered_pod
+    assert "`n/a`" in rendered_pod
+    parsed_pod = ub.extract_embedded_manifest(rendered_pod)
+    ub.verify_all_benchmark_budgets(parsed_pod)
+
+    # Budget failure branch (`bypass_verified = False` or `max_abs_diff > 5.0e-6`)
+    bad_pod = json.loads(json.dumps(parsed_pod))
+    bad_pod["pod_collectives"][0]["bypass_verified"] = False
+    bad_pod["pod_collectives"][0]["parity_passed"] = False
+    assert "`FAIL`" in ub.render_pod_collectives_table(bad_pod)
+    with pytest.raises(ub.BenchmarkUpdateError, match="Pod collective"):
+        ub.verify_all_benchmark_budgets(bad_pod)
+
+
+def test_phase6_tightened_ci_budget_constants() -> None:
+    """Verifies Phase 6 tightened non-regressing CI budget constants remain locked."""
+    expected_budgets = {
+        "MAX_STRIPPED_SHARED_LIB_BYTES": 17 * 1024 * 1024,
+        "MAX_MACOS_DYLIB_BYTES": int(14.2 * 1024 * 1024),
+        "MAX_LINUX_ABI3_WHEEL_BYTES": 5 * 1024 * 1024,
+        "MAX_CLOUD_SUITE_ABS_DIFF": 5.0e-6,
+        "MAX_V4_V5E_VPU_LUT_ABS_DIFF": 5.0e-6,
+        "MAX_DEFAULT_FRAMEWORK_LOSS_ABS_DELTA": 1.0e-5,
+        "MAX_LLM_SCALE_LOSS_ABS_DELTA": 1.0e-5,
+        "MIN_LOCAL_ARM64_MATMUL_1024_GFLOPS": 550.0,
+        "MIN_LOCAL_ARM64_MATMUL_1024_BF16_GFLOPS": 700.0,
+        "MIN_CLOUD_X86_MATMUL_1024_GFLOPS": 1300.0,
+        "MIN_CLOUD_X86_MATMUL_1024_BF16_GFLOPS": 5000.0,
+        "MIN_PER_WORKLOAD_COLD_SPEEDUP": 3.25,
+        "MIN_CLOUD_COLD_GEOMEAN_SPEEDUP": 4.75,
+        "MIN_PER_WORKLOAD_WARM_SPEEDUP": 2.00,
+        "MIN_FRAMEWORK_SPEEDUP_RATIO": 2.00,
+        "MAX_SPARSECORE_16M_WARM_MS": 0.50,
+        "MAX_SPARSECORE_16M_ABS_DIFF": 1.0e-9,
+    }
+    observed_budgets = {name: getattr(ub, name) for name in expected_budgets}
+    assert observed_budgets == expected_budgets

@@ -10,8 +10,8 @@ use crate::compiler::TpuOpCode;
 use crate::error::{LibTpuError, LibTpuResult};
 use crate::proto::{LloModuloStageProto, LloOpcodeProto, LloSoftwarePipelineScheduleProto};
 use crate::types::{
-    AccumulationTreeOrder, ElementType, PregIndex, SyncFlagId, SyncFlagIndex, TpuGeneration,
-    UlpErrorBound,
+    AccumulationTreeOrder, ElementType, PregIndex, SyncFlagId, SyncFlagIndex,
+    TensorCoreSpatialSplitMode, TpuGeneration, UlpErrorBound,
 };
 use derive_more::Display;
 use std::collections::BTreeMap;
@@ -188,6 +188,10 @@ pub struct UnelidedFullMatrixPipelinePlan {
     pub k_tile_steps: usize,
     /// Active `TensorCore`s per physical chip (`2` for `TC0 + TC1` on `v4`/`v5p`/`v7x`, `1` on `v5e`/`v6e`).
     pub tensor_cores_per_chip: u8,
+    /// Spatial sub-matrix split mode across `TC0` and `TC1` (`TensorCoreSpatialSplitMode`).
+    pub spatial_split_mode: TensorCoreSpatialSplitMode,
+    /// Active VMEM tile buffer rotation depth (`3` for triple-buffered `>= 2048` bare-metal overlap, `2` for ping-pong).
+    pub vmem_buffer_depth: u8,
     /// Output tiles assigned to `TensorCore 0` (`TC0`) per chip (`ceil(tiles_per_chip / tensor_cores_per_chip)`).
     pub tc0_output_tiles: usize,
     /// Output tiles assigned to `TensorCore 1` (`TC1`) per chip (`0` on single-`TensorCore` `v5e`/`v6e`).
@@ -241,8 +245,12 @@ pub struct DualTensorCoreSpatialPartition {
     pub tc1_col_start: usize,
     /// `TC1` exclusive column end index within `[0..=N]`.
     pub tc1_col_end: usize,
+    /// Active spatial sub-matrix split mode (`SingleCoreFullMatrix`, `DualCoreSplitM`, or `DualCoreSplitN`).
+    pub spatial_split_mode: TensorCoreSpatialSplitMode,
     /// Double-buffered ping-pong `AsyncDmaSlot` VMEM scratchpad footprint per `TensorCore` in bytes.
     pub vmem_double_buffer_bytes_per_core: u64,
+    /// Triple-buffered `AsyncDmaSlot` VMEM scratchpad footprint per `TensorCore` in bytes (`3` rotating slots).
+    pub vmem_triple_buffer_bytes_per_core: u64,
 }
 
 impl UnelidedFullMatrixPipelinePlan {
@@ -275,8 +283,9 @@ impl UnelidedFullMatrixPipelinePlan {
             _ => 4,
         };
         let tile_elems = u64::try_from(self.tile_dim.saturating_mul(self.tile_dim)).unwrap_or(0);
-        let vmem_double_buffer_bytes_per_core =
-            2_u64.saturating_mul(tile_elems.saturating_mul(elem_bytes.saturating_mul(2) + 4));
+        let single_slot_bytes = tile_elems.saturating_mul(elem_bytes.saturating_mul(2) + 4);
+        let vmem_double_buffer_bytes_per_core = 2_u64.saturating_mul(single_slot_bytes);
+        let vmem_triple_buffer_bytes_per_core = 3_u64.saturating_mul(single_slot_bytes);
 
         let rows_per_chip = self.m.div_ceil(usize::from(self.active_chips));
         let chip_row_start = usize::from(chip_ordinal)
@@ -298,7 +307,9 @@ impl UnelidedFullMatrixPipelinePlan {
                 tc1_row_end: chip_row_end,
                 tc1_col_start: 0,
                 tc1_col_end: self.n,
+                spatial_split_mode: TensorCoreSpatialSplitMode::DualCoreSplitM,
                 vmem_double_buffer_bytes_per_core,
+                vmem_triple_buffer_bytes_per_core,
             });
         }
         if self.tensor_cores_per_chip >= 2 && chip_rows == 1 && self.n > 1 {
@@ -313,7 +324,9 @@ impl UnelidedFullMatrixPipelinePlan {
                 tc1_row_end: chip_row_end,
                 tc1_col_start: split_col,
                 tc1_col_end: self.n,
+                spatial_split_mode: TensorCoreSpatialSplitMode::DualCoreSplitN,
                 vmem_double_buffer_bytes_per_core,
+                vmem_triple_buffer_bytes_per_core,
             });
         }
         Ok(DualTensorCoreSpatialPartition {
@@ -326,7 +339,9 @@ impl UnelidedFullMatrixPipelinePlan {
             tc1_row_end: chip_row_end,
             tc1_col_start: 0,
             tc1_col_end: 0,
+            spatial_split_mode: TensorCoreSpatialSplitMode::SingleCoreFullMatrix,
             vmem_double_buffer_bytes_per_core,
+            vmem_triple_buffer_bytes_per_core,
         })
     }
 }
@@ -942,6 +957,20 @@ impl SwingModuloPipeliner {
                 .extend_from_slice(&encode_bundle_for_generation(self.generation, b));
         }
 
+        let rows_per_chip = m.div_ceil(usize::from(active_chips));
+        let spatial_split_mode = if tensor_cores_per_chip >= 2 && rows_per_chip > 1 {
+            TensorCoreSpatialSplitMode::DualCoreSplitM
+        } else if tensor_cores_per_chip >= 2 && n > 1 {
+            TensorCoreSpatialSplitMode::DualCoreSplitN
+        } else {
+            TensorCoreSpatialSplitMode::SingleCoreFullMatrix
+        };
+        let vmem_buffer_depth: u8 = if output_tile_count >= 3 && k_tile_steps >= 2 {
+            3
+        } else {
+            2
+        };
+
         Ok(UnelidedFullMatrixPipelinePlan {
             generation: self.generation,
             m,
@@ -952,6 +981,8 @@ impl SwingModuloPipeliner {
             output_tile_count,
             k_tile_steps,
             tensor_cores_per_chip,
+            spatial_split_mode,
+            vmem_buffer_depth,
             tc0_output_tiles,
             tc1_output_tiles,
             dma_ring_channels: [0, 1, 2],
@@ -1209,6 +1240,48 @@ impl SwingModuloPipeliner {
         base_plan.packed_bundles = packed.bundles;
         base_plan.encoded_isa_bitstream = encoded_isa_bitstream;
         Ok(base_plan)
+    }
+
+    /// Schedules a triple-buffered (`3` rotating VMEM slots: `prefetch(t + 1)`, `compute(t)`,
+    /// `writeback(t - 1)`) `AsyncDmaSlot` + `MXU0..3` bare-metal VLIW pipeline partitioned across
+    /// [`TensorCoreSpatialSplitMode::DualCoreSplitM`] (`TC0` + `TC1` on `v4`/`v5p`/`v7x`) and all `4`
+    /// `MXU0..3` systolic arrays (`v6e` `Ghostfish`).
+    ///
+    /// # Arguments
+    ///
+    /// * `m` - LHS row dimension (`>= 1`).
+    /// * `n` - RHS column dimension (`>= 1`).
+    /// * `k` - Contracting inner dimension (`>= 1`).
+    /// * `operand_dtype` - Systolic input element type (`BF16`, `F8E4M3FN`, `F8E5M2`, `F32`).
+    /// * `active_chips` - Number of physical chips partitioning the output grid (`1..=8`).
+    /// * `epilogue_kind` - Fused VMEM [`UnelidedVpuEpilogueKind`].
+    /// * `downcast_kind` - Fused VMEM [`UnelidedOutputDowncastKind`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LibTpuError::LloSchedulingError`] if any matrix dimension or `active_chips` is `0`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn schedule_triple_buffered_bare_metal_gemm(
+        &self,
+        m: usize,
+        n: usize,
+        k: usize,
+        operand_dtype: ElementType,
+        active_chips: u8,
+        epilogue_kind: UnelidedVpuEpilogueKind,
+        downcast_kind: UnelidedOutputDowncastKind,
+    ) -> LibTpuResult<UnelidedFullMatrixPipelinePlan> {
+        let mut plan = self.schedule_unelided_full_matrix_gemm_with_epilogue(
+            m,
+            n,
+            k,
+            operand_dtype,
+            active_chips,
+            epilogue_kind,
+            downcast_kind,
+        )?;
+        plan.vmem_buffer_depth = 3;
+        Ok(plan)
     }
 
     /// Schedules a VLIW-packed `FlashAttentionGrad` backward loop tiling `(K_block, V_block)` in
@@ -1975,6 +2048,51 @@ mod tests {
         assert!(f32_ulp_distance(f32::NAN, 1.0) > 0);
         assert_eq!(f32_ulp_distance(0.0, -0.0), 0);
         assert!(f32_ulp_distance(-0.0, 1.0) > 0);
+
+        for tpu_gen in [
+            TpuGeneration::V4,
+            TpuGeneration::V5p,
+            TpuGeneration::V6e,
+            TpuGeneration::V7x,
+        ] {
+            let triple = SwingModuloPipeliner::new(tpu_gen)
+                .schedule_triple_buffered_bare_metal_gemm(
+                    2048,
+                    2048,
+                    2048,
+                    ElementType::Bf16,
+                    4,
+                    UnelidedVpuEpilogueKind::BiasSilu,
+                    UnelidedOutputDowncastKind::RneBf16,
+                )?;
+            assert_eq!(triple.vmem_buffer_depth, 3);
+            let expected_mode = if tpu_gen.tensor_cores_per_chip() >= 2 {
+                TensorCoreSpatialSplitMode::DualCoreSplitM
+            } else {
+                TensorCoreSpatialSplitMode::SingleCoreFullMatrix
+            };
+            assert_eq!(triple.spatial_split_mode, expected_mode);
+            let part0 = triple.spatial_partition_for_chip(0)?;
+            assert_eq!(part0.spatial_split_mode, expected_mode);
+            assert!(
+                part0.vmem_triple_buffer_bytes_per_core > part0.vmem_double_buffer_bytes_per_core
+            );
+        }
+        let single_k_multi_out = SwingModuloPipeliner::new(TpuGeneration::V5p)
+            .schedule_unelided_full_matrix_gemm(512, 512, 64, ElementType::Bf16, 1)?;
+        assert_eq!(single_k_multi_out.vmem_buffer_depth, 2);
+        let split_n_plan = SwingModuloPipeliner::new(TpuGeneration::V5p)
+            .schedule_unelided_full_matrix_gemm(1, 4, 128, ElementType::Bf16, 1)?;
+        assert_eq!(
+            split_n_plan.spatial_split_mode,
+            TensorCoreSpatialSplitMode::DualCoreSplitN
+        );
+        let single_1x1_plan = SwingModuloPipeliner::new(TpuGeneration::V5p)
+            .schedule_unelided_full_matrix_gemm(1, 1, 128, ElementType::Bf16, 1)?;
+        assert_eq!(
+            single_1x1_plan.spatial_split_mode,
+            TensorCoreSpatialSplitMode::SingleCoreFullMatrix
+        );
         Ok(())
     }
 }
