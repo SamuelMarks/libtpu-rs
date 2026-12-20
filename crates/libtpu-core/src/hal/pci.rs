@@ -207,11 +207,12 @@ impl PciDeviceEnumerator {
         sysfs_pci_dir: &std::path::Path,
         dev_root: &std::path::Path,
     ) -> Vec<DiscoveredPciTpuDevice> {
-        Self::scan_sysfs_with_accel(
-            sysfs_pci_dir,
-            dev_root,
-            std::path::Path::new("/sys/class/accel"),
-        )
+        let accel_root = if sysfs_pci_dir == std::path::Path::new("/sys/bus/pci/devices") {
+            std::path::PathBuf::from("/sys/class/accel")
+        } else {
+            dev_root.join("__sys_class_accel")
+        };
+        Self::scan_sysfs_with_accel(sysfs_pci_dir, dev_root, &accel_root)
     }
 
     /// Reads `(driver_version, chip_model, is_device_owned)` from `/sys/class/accel/accel<idx>`.

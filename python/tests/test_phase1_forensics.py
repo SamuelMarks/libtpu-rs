@@ -9,6 +9,7 @@ import runpy
 import struct
 import subprocess
 import sys
+from collections.abc import Mapping
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -1219,6 +1220,16 @@ def test_differential_oracle_full_coverage(tmp_path: Path) -> None:
     mx_don_summaries = do.run_differential_corpus(real_backend, corpus_72[64:72])
     assert len(mx_don_summaries) == 8
     assert all(0 < s.byte_length <= 300 for s in mx_don_summaries)
+    corpus_80 = do.build_differential_corpus(80)
+    assert len(corpus_80) == 80
+    assert {c.dialect_kind for c in corpus_80[72:80]} == {
+        "ironwood_mosaic_mx",
+        "fused_outer_adamw",
+        "rabenseifner_ocs_pod",
+    }
+    ext_80_summaries = do.run_differential_corpus(real_backend, corpus_80[72:80])
+    assert len(ext_80_summaries) == 8
+    assert all(0 < s.byte_length <= 300 for s in ext_80_summaries)
     assert len(summaries) == 3
     assert summaries[0].byte_length > 12
     assert len(summaries[0].wire_field_numbers) >= 1
@@ -1551,3 +1562,689 @@ def test_differential_oracle_full_coverage(tmp_path: Path) -> None:
     ):
         runpy.run_path(str(Path(do.__file__)), run_name="__main__")
     assert exc_info.value.code == 0
+
+
+def _pb_ld(field_no: int, payload: bytes) -> bytes:
+    """Encodes a protobuf length-delimited (`wire_type == 2`) field for unit tests.
+
+    Args:
+        field_no: 1-based protobuf field tag number.
+        payload: Raw length-delimited byte slice.
+
+    Returns:
+        Wire-encoded protobuf tag + varint length + `payload`.
+    """
+    out = bytearray()
+    for val in ((field_no << 3) | 2, len(payload)):
+        cur = val
+        while cur >= 0x80:
+            out.append((cur & 0x7F) | 0x80)
+            cur >>= 7
+        out.append(cur)
+    out.extend(payload)
+    return bytes(out)
+
+
+def _zstd_raw_frame(payload: bytes) -> bytes:
+    """Encodes `payload` (`<= 255` bytes) as a valid RFC 8878 single-segment raw Zstd frame.
+
+    Args:
+        payload: Uncompressed byte payload (`len <= 255`).
+
+    Returns:
+        Valid Zstandard (`0xFD2FB528`) frame bytes.
+    """
+    block_hdr = ((len(payload) << 3) | 1).to_bytes(3, "little")
+    return b"\x28\xb5\x2f\xfd\x20" + bytes([len(payload)]) + block_hdr + payload
+
+
+def test_differential_oracle_live_workloads_and_segment_extractor(tmp_path: Path) -> None:
+    """Tests `IMEM`/`CMEM` Zstd extraction, 7 reference workloads, and live `LD_PRELOAD` runner.
+
+    Args:
+        tmp_path: Temporary directory fixture provided by pytest.
+    """
+    raw_imem = b"\x53" * 64
+    zstd_imem = _zstd_raw_frame(raw_imem)
+    assert do.default_zstd_decompress(zstd_imem) == raw_imem
+
+    assert do.extract_imem_and_cmem_from_serialized_executable(b"") == (b"", b"")
+    assert do.extract_imem_and_cmem_from_serialized_executable(b"LTPUEXEC...") == (b"", b"")
+
+    # Malformed wire edge cases in `_scan_proto_memory_segments` and >=64B length-prefix guard
+    assert do.extract_imem_and_cmem_from_serialized_executable(b"\x80" * 70) == (b"", b"")
+    assert do.extract_imem_and_cmem_from_serialized_executable(b"\x00" + b"\x08\x01" * 35) == (
+        b"",
+        b"",
+    )
+    assert do.extract_imem_and_cmem_from_serialized_executable(b"\x08\x80") == (b"", b"")
+    assert do.extract_imem_and_cmem_from_serialized_executable(b"\x09abc") == (b"", b"")
+    assert do.extract_imem_and_cmem_from_serialized_executable(b"\x15ab") == (b"", b"")
+    assert do.extract_imem_and_cmem_from_serialized_executable(b"\x12\x80") == (b"", b"")
+    assert do.extract_imem_and_cmem_from_serialized_executable(b"\x12\x10abc") == (b"", b"")
+    assert do.extract_imem_and_cmem_from_serialized_executable(b"\x0b") == (b"", b"")
+
+    # Nested TpuMemorySegmentSetProto (Zstd IMEM, raw CMEM, fallthrough, fixed32/64, direct Zstd)
+    seg_desc = b"\x08\x01\x10\x01"
+    imem_set = b"\x08\x01" + _pb_ld(2, seg_desc) + _pb_ld(3, zstd_imem) + b"\x29" + (b"\x00" * 8)
+    cmem_raw = b"\xaa" * 32
+    cmem_set = b"\x08\x02" + _pb_ld(2, seg_desc) + _pb_ld(3, cmem_raw) + b"\x35" + (b"\x00" * 4)
+    fallthrough_set = (
+        b"\x08\x63" + _pb_ld(2, b"tiny") + _pb_ld(3, b"0123456789abcdef") + _pb_ld(4, zstd_imem)
+    )
+    outer_prog = _pb_ld(8, imem_set) + _pb_ld(8, cmem_set) + _pb_ld(9, fallthrough_set)
+    # Wrap in >=64B length-prefixed PJRT envelope
+    hdr_stub = b"\x08\x01\x10\x01\x18\x01\x20\x01"
+    prefixed_exec = bytes([len(hdr_stub)]) + outer_prog
+    ext_imem, ext_cmem = do.extract_imem_and_cmem_from_serialized_executable(prefixed_exec)
+    assert ext_imem == raw_imem + raw_imem
+    assert ext_cmem == cmem_raw
+
+    # Non-matching >=64B protobuf returning empty `(b"", b"")`
+    non_match_64 = _pb_ld(5, b"x" * 70)
+    assert do.extract_imem_and_cmem_from_serialized_executable(non_match_64) == (b"", b"")
+
+    # 7 reference workloads & worker script
+    with pytest.raises(do.DifferentialOracleError, match="Unsupported reference workload"):
+        do.build_reference_trace_workloads("v2")
+    ref_v6e = do.build_reference_trace_workloads("v6e")
+    assert len(ref_v6e) == 7
+    worker_src = do.generate_jax_reference_workload_worker_script()
+    for wname in do.REFERENCE_TRACE_WORKLOADS:
+        assert wname in worker_src
+
+    assert do.default_live_subprocess_runner([sys.executable, "-c", "pass"], {"PATH": ""}) == 0
+
+    # Error paths in `run_live_reference_workload_traces`
+    with pytest.raises(do.DifferentialOracleError, match="Unsupported live workload"):
+        do.run_live_reference_workload_traces("v2", tmp_path / "bad_gen")
+    with pytest.raises(do.DifferentialOracleError, match="Failed compiling LD_PRELOAD"):
+        do.run_live_reference_workload_traces(
+            "v6e",
+            tmp_path / "cc_fail",
+            subprocess_runner=lambda _cmd, _env: 2,
+        )
+
+    def _fail_on_second_workload(cmd: list[str], _env: Mapping[str, str]) -> int:
+        """Fails on `vector_add_f32` after succeeding on `cc` and `scalar_add`.
+
+        Args:
+            cmd: Subprocess command vector.
+            _env: Subprocess environment mapping.
+
+        Returns:
+            Exit code (`0` or `3`).
+        """
+        if len(cmd) >= 3 and cmd[2] == "vector_add_f32":
+            return 3
+        return 0
+
+    with pytest.raises(do.DifferentialOracleError, match="vector_add_f32"):
+        do.run_live_reference_workload_traces(
+            "v6e",
+            tmp_path / "w_fail",
+            subprocess_runner=_fail_on_second_workload,
+        )
+
+    # Full 7-workload simulated live capture exercising existing jsonl unlink, LD_PRELOAD append,
+    # present/absent jsonl & meta files, and non-empty/empty IMEM & CMEM writes.
+    cap_dir = tmp_path / "live_v6e"
+    cap_dir.mkdir(parents=True, exist_ok=True)
+    (cap_dir / "scalar_add.mmio.jsonl").write_text("stale", encoding="utf-8")
+
+    def _simulated_live_runner(cmd: list[str], env: Mapping[str, str]) -> int:
+        """Simulates `cc` and the 7 `LD_PRELOAD` JAX reference workload subprocesses.
+
+        Args:
+            cmd: Subprocess command vector.
+            env: Subprocess environment mapping.
+
+        Returns:
+            Zero exit code.
+        """
+        if cmd[0] == "cc":
+            Path(cmd[cmd.index("-o") + 1]).write_bytes(b"\x7fELF")
+            return 0
+        w_nm = cmd[2]
+        ex_p = Path(cmd[3])
+        mt_p = Path(cmd[4])
+        tr_p = Path(env["LIBTPU_TRACE_OUT"])
+        if w_nm != "4_chip_all_reduce":
+            tr_p.write_text(
+                '{"seq":1,"kind":"open","fd_or_bar":3,"offset_or_cmd":2,"value_or_size":0}\n'
+                '{"seq":2,"kind":"ioctl","fd_or_bar":3,"offset_or_cmd":15210,"value_or_size":4}\n',
+                encoding="utf-8",
+            )
+            ex_p.write_bytes(outer_prog)
+            mt_p.write_text(json.dumps({"workload": w_nm, "device_count": 4}), encoding="utf-8")
+        else:
+            ex_p.write_bytes(b"LTPUEXEC_EMPTY")
+        return 0
+
+    live_report = do.capture_hib_trace_report(
+        "v6e",
+        run_live_workloads=True,
+        artifacts_dir=cap_dir,
+        subprocess_runner=_simulated_live_runner,
+    )
+    assert live_report["trace_source"] == "live_official_libtpu_0_0_54_ld_preload"
+    ref_list = live_report["reference_workloads"]
+    assert isinstance(ref_list, list) and len(ref_list) == 7
+    assert (cap_dir / "scalar_add.imem.bin").is_file()
+    assert (cap_dir / "scalar_add.cmem.bin").is_file()
+
+    # Exercise `LD_PRELOAD` append branch + default `artifacts_dir=None` branch inside `tmp_path`
+    with patch.dict("os.environ", {"LD_PRELOAD": "existing_hook.so"}):
+        prev_cwd = Path.cwd()
+        try:
+            import os as _os
+
+            _os.chdir(tmp_path)
+            def_rep = do.capture_hib_trace_report(
+                "v5e",
+                run_live_workloads=True,
+                subprocess_runner=_simulated_live_runner,
+            )
+            assert def_rep["generation"] == "v5e"
+        finally:
+            _os.chdir(prev_cwd)
+
+    # Exercise Riegeli `xla.TpuExecutableProto` container unpacking across 64 KiB block boundaries,
+    # truncated chunk headers, malformed varints, and oversized record lengths.
+    def _encode_uvarint(val: int) -> bytes:
+        """Encodes a non-negative integer into protobuf unsigned varint bytes.
+
+        Args:
+            val: Non-negative integer.
+
+        Returns:
+            Encoded varint byte sequence.
+        """
+        out = bytearray()
+        v = val
+        while True:
+            b_part = v & 0x7F
+            v >>= 7
+            if v:
+                out.append(b_part | 0x80)
+            else:
+                out.append(b_part)
+                return bytes(out)
+
+    def _build_riegeli_stream(rec_blobs: list[bytes]) -> bytes:
+        """Builds a Riegeli stream with 24-byte block headers every 65,536 bytes.
+
+        Args:
+            rec_blobs: List of uncompressed record payloads (chunk 0 is metadata).
+
+        Returns:
+            Raw Riegeli container bytes.
+        """
+        raw_chunks = bytearray()
+        # Signature chunk `'s'` (data_size=0, num_rec=0)
+        raw_chunks.extend(struct.pack("<QQQQQ", 1, 0, 2, ord("s"), 0))
+        for rec in rec_blobs:
+            sz_var = _encode_uvarint(len(rec))
+            pdata = b"\x00" + _encode_uvarint(len(sz_var)) + sz_var + rec
+            raw_chunks.extend(
+                struct.pack("<QQQQQ", 3, len(pdata), 4, ord("r") | (1 << 8), len(rec))
+            )
+            raw_chunks.extend(pdata)
+        # Interleave 24-byte BlockHeaders at every 65,536-byte boundary
+        out = bytearray()
+        src_pos = 0
+        while src_pos < len(raw_chunks):
+            if (len(out) % 65536) == 0:
+                out.extend(struct.pack("<QQQ", 0x1122, 0, 64))
+            space = 65536 - (len(out) % 65536)
+            take = min(space, len(raw_chunks) - src_pos)
+            out.extend(raw_chunks[src_pos : src_pos + take])
+            src_pos += take
+        if (len(out) % 65536) == 0:
+            out.extend(struct.pack("<QQQ", 0x1122, 0, 64))
+        return bytes(out)
+
+    # Build a >65 KiB Riegeli container so both chunk header/payload straddle a 64 KiB boundary
+    big_imem_pad = b"\x55" * 65600
+    big_seg = b"\x08\x01\x12\x02\x08\x01\x1a" + _encode_uvarint(len(big_imem_pad)) + big_imem_pad
+    big_outer = b"\x0a" + _encode_uvarint(len(big_seg)) + big_seg
+    # Add a trailing chunk so `cur` crosses a boundary and exercises header straddling too
+    pad_meta = b"\x0a\x16xla.TpuExecutableProto" + (b"X" * (65536 - 24 - 40 - 40 - 30))
+    riegeli_full = _build_riegeli_stream([pad_meta, big_outer, _pb_ld(8, cmem_set)])
+    ifrt_hdr = b"pjrt_ifrt_header"
+    ifrt_prefixed = _encode_uvarint(len(ifrt_hdr)) + ifrt_hdr + riegeli_full
+    r_imem, r_cmem = do.extract_imem_and_cmem_from_serialized_executable(ifrt_prefixed)
+    assert r_imem == big_imem_pad
+    assert len(r_cmem) >= 8
+    exact_lp = _encode_uvarint(len(big_outer)) + big_outer
+    assert do.extract_imem_and_cmem_from_serialized_executable(exact_lp) == (big_imem_pad, b"")
+
+    # Edge branches: truncated chunk header across 64 KiB boundary, bad varint, oversized rec size,
+    # exact 65,536 end alignment
+    exact_64k = bytearray(struct.pack("<QQQ", 1, 0, 64))
+    exact_64k.extend(struct.pack("<QQQQQ", 1, 65536 - 64, 2, ord("s"), 0))
+    exact_64k.extend(b"\x00" * (65536 - 64))
+    exact_64k.extend(struct.pack("<QQQ", 1, 0, 64))
+    exact_64k.extend(b"\x00" * 16)  # < 40 bytes after block header -> `len(hdr) < 40` break
+    assert do._unpack_riegeli_executable_proto_bytes(bytes(exact_64k)) == b""
+
+    trunc_hdr_cross = bytearray(struct.pack("<QQQ", 1, 0, 64))
+    trunc_hdr_cross.extend(struct.pack("<QQQQQ", 1, 65536 - 64 - 20, 2, ord("s"), 0))
+    trunc_hdr_cross.extend(b"\x00" * (65536 - 64 - 20))
+    trunc_hdr_cross.extend(b"\x01" * 20)  # hits 65536 mid-header, then +24 block header + 10 bytes
+    trunc_hdr_cross.extend(struct.pack("<QQQ", 1, 0, 64))
+    trunc_hdr_cross.extend(b"\x02" * 10)
+    assert do._unpack_riegeli_executable_proto_bytes(bytes(trunc_hdr_cross)) == b""
+
+    bad_var_chunk = bytearray(struct.pack("<QQQ", 1, 0, 64))
+    bad_var_chunk.extend(struct.pack("<QQQQQ", 1, 0, 2, ord("s"), 0))
+    bad_pdata = b"\x00\x80\x80\x80\x80\x80\x80\x80\x80\x80\x80\x01"
+    bad_var_chunk.extend(struct.pack("<QQQQQ", 3, len(bad_pdata), 4, ord("r") | (1 << 8), 4))
+    bad_var_chunk.extend(bad_pdata)
+    assert do._unpack_riegeli_executable_proto_bytes(bytes(bad_var_chunk)) == b""
+
+    oversized_rec = bytearray(struct.pack("<QQQ", 1, 0, 64))
+    oversized_rec.extend(struct.pack("<QQQQQ", 1, 0, 2, ord("s"), 0))
+    ov_pdata = b"\x00\x01\x7fABC"  # claims record size 127 > len("ABC")
+    oversized_rec.extend(struct.pack("<QQQQQ", 3, len(ov_pdata), 4, ord("r") | (1 << 8), 127))
+    oversized_rec.extend(ov_pdata)
+    assert do._unpack_riegeli_executable_proto_bytes(bytes(oversized_rec)) == b""
+
+    # Exercise `TpuMemorySegmentProto` sub-segment table slicing (`CODE` + `DATA` in unified HBM)
+    data_desc = b"\x08\x02\x10\x01\x1a\x02\x10\x10"  # kind=2 (DATA), offset=0, size=16
+    code_desc = b"\x08\x01\x10\x01\x1a\x04\x08\x10\x10\x20"  # kind=1 (CODE), offset=16, size=32
+    bss_desc = b"\x08\x03\x10\x01\x20\x40"  # kind=3 (NOBITS), no span
+    oob_desc = b"\x08\x01\x10\x01\x1a\x04\x08\x00\x10\x7f"  # size=127 > len(raw_blob)
+    unified_blob = (b"\xcc" * 16) + (b"\x55" * 32)
+    unified_set = (
+        b"\x08\x01"
+        + _pb_ld(2, data_desc)
+        + _pb_ld(2, code_desc)
+        + _pb_ld(2, bss_desc)
+        + _pb_ld(2, oob_desc)
+        + _pb_ld(3, unified_blob)
+    )
+    u_imem, u_cmem = do.extract_imem_and_cmem_from_serialized_executable(_pb_ld(8, unified_set))
+    assert u_imem == b"\x55" * 32
+    assert u_cmem == b"\xcc" * 16
+
+    # Edge cases in `_parse_segment_descriptor_span`
+    assert do._parse_segment_descriptor_span(b"\x09abcd") is None
+    assert do._parse_segment_descriptor_span(b"\x08\x80") is None
+    assert do._parse_segment_descriptor_span(b"\x08\x01\x1a\x03\x12\x01x") is None
+    assert do._parse_segment_descriptor_span(b"\x08\x01\x1a\x02\x08\x80") is None
+    assert do._parse_segment_descriptor_span(b"\x08\x01\x1a\x04\x08\x00\x18\x01") is None
+    assert do._parse_segment_descriptor_span(b"\x08\x01\x22\x01x") is None
+
+
+def _build_isa_and_bootloader_elf(zstd_payload_64: bytes, zstd_payload_short: bytes) -> bytes:
+    """Builds a synthetic ELF64 with `filewrapper_toc` bootloaders and `.symtab` ISA encoders.
+
+    Args:
+        zstd_payload_64: Protobuf-wrapped Zstandard `CODE` segment decompressing to `>= 64` bytes.
+        zstd_payload_short: Protobuf-wrapped Zstandard `CODE` segment decompressing to `< 64` bytes.
+
+    Returns:
+        Serialized ELF64 shared object bytes.
+    """
+    base_va = 0x200000
+    buf = bytearray(b"\x00" * 64)
+    shstr = (
+        b"\x00.shstrtab\x00.rodata\x00.text\x00.data.rel.ro\x00"
+        b"filewrapper_toc\x00.rela.dyn\x00.strtab\x00.symtab\x00"
+    )
+    sh_offs = {
+        nm: shstr.index(nm + b"\x00")
+        for nm in (
+            b".shstrtab",
+            b".rodata",
+            b".text",
+            b".data.rel.ro",
+            b"filewrapper_toc",
+            b".rela.dyn",
+            b".strtab",
+            b".symtab",
+        )
+    }
+
+    def align8() -> None:
+        """Pads `buf` to an 8-byte alignment boundary."""
+        while len(buf) % 8 != 0:
+            buf.append(0)
+
+    shstr_off = len(buf)
+    buf.extend(shstr)
+    align8()
+
+    ro_off = len(buf)
+    nm0_va = base_va + len(buf)
+    buf.extend(b"continuation_bootloader_program_tensorcore_ghostlite_default.binarypb\x00")
+    dat0_va = base_va + len(buf)
+    buf.extend(zstd_payload_64)
+    nm1_va = base_va + len(buf)
+    buf.extend(b"continuation_bootloader_program_sparsecore_viperfish_default.binarypb\x00")
+    dat1_va = base_va + len(buf)
+    buf.extend(zstd_payload_short)
+    nm2_va = base_va + len(buf)
+    buf.extend(b"continuation_bootloader_program_sparsecore_empty.binarypb\x00")
+    dat2_va = base_va + len(buf)
+    plain_pb = b"\x08\x01"
+    buf.extend(plain_pb)
+    ro_len = len(buf) - ro_off
+    align8()
+
+    tx_off = len(buf)
+    tx_va = base_va + tx_off
+    # CodecBase 6-byte getters (`mov eax, imm32; ret`) + 1 non-0xB8 getter
+    c_bpb_va = base_va + len(buf)
+    buf.extend(b"\xb8\x40\x00\x00\x00\xc3")
+    c_bpc_va = base_va + len(buf)
+    buf.extend(b"\xb8\x01\x00\x00\x00\xc3")
+    c_bpdc_va = base_va + len(buf)
+    buf.extend(b"\xb8\x40\x00\x00\x00\xc3")
+    c_nonb8_va = base_va + len(buf)
+    buf.extend(b"\x31\xc0\x90\x90\x90\xc3")
+    # Encoder machine code exercising:
+    # 1) disp >= max_bundle_bytes (`0f b7 42 3f ...` for max_b=51)
+    # 2) inv == 0 (`81 e1 ff ff ff ff`)
+    # 3) non-contiguous inv (`81 e1 fa ff ff ff` -> inv=5)
+    # 4) width == 32 (`81 e1 00 00 00 00`)
+    # 5) valid 20-bit clear-mask (`0f b7 42 04 81 e1 01 00 e0 ff`)
+    # 6) load with no matching AND in window (`0f b6 42 02` + nops)
+    enc_pfc_va = base_va + len(buf)
+    enc_code = (
+        b"\x0f\xb7\x42\x3f\x81\xe1\x01\x00\xe0\xff"
+        + b"\x0f\xb7\x42\x02\x81\xe1\xff\xff\xff\xff"
+        + b"\x81\xe1\xfa\xff\xff\xff"
+        + b"\x81\xe1\x00\x00\x00\x00"
+        + b"\x0f\xb7\x42\x04\x81\xe1\x01\x00\xe0\xff"
+        + b"\x0f\xb6\x42\x06"
+        + (b"\x90" * 32)
+    )
+    buf.extend(enc_code)
+    enc_glc_va = base_va + len(buf)
+    buf.extend(b"\x0f\xb7\x42\x36\x81\xe1\x01\x00\xe0\x00\xc3\x90")
+    tx_len = len(buf) - tx_off
+    align8()
+
+    dr_off = len(buf)
+    dr_va = base_va + dr_off
+    toc0_va = base_va + len(buf)
+    buf.extend(
+        struct.pack("<QQQ", 0, 0, len(zstd_payload_64)) + hashlib.md5(zstd_payload_64).digest()
+    )
+    toc1_va = base_va + len(buf)
+    buf.extend(
+        struct.pack("<QQQ", 0, 0, len(zstd_payload_short))
+        + hashlib.md5(zstd_payload_short).digest()
+    )
+    toc2_va = base_va + len(buf)
+    buf.extend(struct.pack("<QQQ", 0, 0, len(plain_pb)) + (b"\x00" * 16))
+    buf.extend(b"\x00" * 40)
+    dr_len = len(buf) - dr_off
+    align8()
+
+    ft_off = len(buf)
+    ft_va = base_va + ft_off
+    buf.extend(b"\x00" * 8)
+    ft_len = 8
+    align8()
+
+    rel_off = len(buf)
+    relocs = [
+        (ft_va, toc0_va),
+        (toc0_va, nm0_va),
+        (toc0_va + 8, dat0_va),
+        (toc1_va, nm1_va),
+        (toc1_va + 8, dat1_va),
+        (toc2_va, nm2_va),
+        (toc2_va + 8, dat2_va),
+    ]
+    for r_va, r_add in relocs:
+        buf.extend(struct.pack("<QQq", r_va, 8, r_add))
+    rel_len = len(buf) - rel_off
+    align8()
+
+    str_off = len(buf)
+    sym_specs = [
+        (
+            b"_ZNK7asic_sw7deepsea3gxc3glc3isa19TensorCoreCodecBase17GetBytesPerBundleEv",
+            c_bpb_va,
+            6,
+        ),
+        (
+            b"_ZNK7asic_sw7deepsea3gxc3glc3isa19TensorCoreCodecBase21GetBundlesPerDmaChunkEv",
+            c_bpc_va,
+            6,
+        ),
+        (
+            b"_ZNK7asic_sw7deepsea3gxc3glc3isa19TensorCoreCodecBase19GetBytesPerDmaChunkEv",
+            c_bpdc_va,
+            6,
+        ),
+        (
+            b"_ZNK7asic_sw7deepsea3vxc3isa19TensorCoreCodecBase17GetBytesPerBundleEv",
+            c_nonb8_va,
+            6,
+        ),
+        (
+            b"_ZNK7asic_sw7deepsea3pxc3isa19TensorCoreCodecBase17GetBytesPerBundleEv",
+            0x999999,
+            6,
+        ),
+        (
+            b"_ZNK7asic_sw7deepsea3pxc3isa19TensorCoreCodecBase9TinyDummyEv",
+            c_bpb_va,
+            4,
+        ),
+        (
+            b"_ZNK7asic_sw7deepsea3pxc3isa27TensorCoreImmediatesEncoder6EncodeEv",
+            enc_pfc_va,
+            len(enc_code),
+        ),
+        (
+            b"_ZNK7asic_sw7deepsea3gxc3glc3isa27TensorCoreImmediatesEncoder6EncodeEv",
+            enc_glc_va,
+            12,
+        ),
+        (
+            b"_ZNK7asic_sw7deepsea3gxc3gfc3isa20SparseCoreDmaEncoder6EncodeEv",
+            0x999999,
+            16,
+        ),
+        (
+            b"_ZNK7asic_sw7deepsea3vxc3vfc3isa20SparseCoreDmaEncoder6EncodeEv",
+            enc_glc_va,
+            4,
+        ),
+    ]
+    str_parts = [b"\x00"]
+    sym_rows = [struct.pack("<IBBHQQ", 0, 0, 0, 0, 0, 0)]
+    scur = 1
+    for sbytes, sva, ssz in sym_specs:
+        sym_rows.append(struct.pack("<IBBHQQ", scur, 0x12, 0, 2, sva, ssz))
+        str_parts.append(sbytes + b"\x00")
+        scur += len(sbytes) + 1
+    str_blob = b"".join(str_parts)
+    buf.extend(str_blob)
+    str_len = len(str_blob)
+    align8()
+
+    sym_off = len(buf)
+    sym_blob = b"".join(sym_rows)
+    buf.extend(sym_blob)
+    sym_len = len(sym_blob)
+    align8()
+
+    shoff = len(buf)
+    shdrs = [
+        struct.pack("<IIQQQQIIQQ", 0, 0, 0, 0, 0, 0, 0, 0, 0, 0),
+        struct.pack(
+            "<IIQQQQIIQQ", sh_offs[b".shstrtab"], 3, 0, 0, shstr_off, len(shstr), 0, 0, 1, 0
+        ),
+        struct.pack(
+            "<IIQQQQIIQQ", sh_offs[b".rodata"], 1, 2, base_va + ro_off, ro_off, ro_len, 0, 0, 8, 0
+        ),
+        struct.pack("<IIQQQQIIQQ", sh_offs[b".text"], 1, 6, tx_va, tx_off, tx_len, 0, 0, 16, 0),
+        struct.pack(
+            "<IIQQQQIIQQ", sh_offs[b".data.rel.ro"], 1, 3, dr_va, dr_off, dr_len, 0, 0, 8, 0
+        ),
+        struct.pack(
+            "<IIQQQQIIQQ", sh_offs[b"filewrapper_toc"], 1, 3, ft_va, ft_off, ft_len, 0, 0, 8, 0
+        ),
+        struct.pack(
+            "<IIQQQQIIQQ",
+            sh_offs[b".rela.dyn"],
+            4,
+            2,
+            base_va + rel_off,
+            rel_off,
+            rel_len,
+            0,
+            0,
+            8,
+            24,
+        ),
+        struct.pack("<IIQQQQIIQQ", sh_offs[b".strtab"], 3, 0, 0, str_off, str_len, 0, 0, 1, 0),
+        struct.pack("<IIQQQQIIQQ", sh_offs[b".symtab"], 2, 0, 0, sym_off, sym_len, 7, 1, 8, 24),
+    ]
+    buf.extend(b"".join(shdrs))
+    ehdr = (
+        b"\x7fELF"
+        + bytes([2, 1, 1, 0])
+        + (b"\x00" * 8)
+        + struct.pack("<HHIQQQIHHHHHH", 3, 62, 1, 0, 0, shoff, 0, 64, 0, 0, 64, len(shdrs), 1)
+    )
+    buf[:64] = ehdr
+    return bytes(buf)
+
+
+def test_filetoc_catalog_and_isa_bitfield_lifter_full_coverage(tmp_path: Path) -> None:
+    """Tests `extract_filewrapper_toc_catalog` and `lift_hardware_isa_bitfield_specs` 100% branches.
+
+    Args:
+        tmp_path: Temporary directory fixture provided by pytest.
+    """
+    # 1. All 10 `_classify_filetoc_resource` branches
+    expected_cats = [
+        (
+            "continuation_bootloader_program_tensorcore_glc.binarypb",
+            "continuation_bootloader_tensorcore",
+        ),
+        (
+            "continuation_bootloader_program_sparsecore_glc.binarypb",
+            "continuation_bootloader_sparsecore",
+        ),
+        ("ghostlite_chip_configs_default.binarypb", "chip_configs"),
+        ("ghostlite_chip_parts.binarypb", "chip_parts"),
+        ("current_tpu_runtime_abi.binarypb", "runtime_abi_and_platform_configs"),
+        ("architectural_resources.binarypb", "architectural_resources"),
+        ("glc_pf_csrs.br", "gcsr_defaults_brotli"),
+        ("glc_error_collector_error_sources.br", "error_sources_brotli"),
+        ("barna_core_constant_param_pfc.binarypb", "barnacore_and_embedding_configs"),
+        ("stepwatch_config.textproto", "templates_and_route_tables"),
+    ]
+    for fname, cat in expected_cats:
+        assert rx._classify_filetoc_resource(fname) == cat
+
+    # 2. All `_find_first_zstd_proto_field` wire branches
+    z64 = _zstd_raw_frame(b"\x53" * 64)
+    z16 = _zstd_raw_frame(b"\x55" * 16)
+    long_filler = b"x" * 140
+    nested_z64 = (
+        b"\x08\x81\x01"
+        + b"\x11"
+        + (b"\x00" * 8)
+        + b"\x1d"
+        + (b"\x00" * 4)
+        + _pb_ld(2, long_filler)
+        + _pb_ld(8, _pb_ld(3, z64))
+    )
+    assert rx._find_first_zstd_proto_field(nested_z64) == z64
+    assert rx._find_first_zstd_proto_field(b"") is None
+    assert rx._find_first_zstd_proto_field(b"\x80") is None
+    assert rx._find_first_zstd_proto_field(b"\x80" * 11) is None
+    assert rx._find_first_zstd_proto_field(b"\x00") is None
+    assert rx._find_first_zstd_proto_field(b"\x0b") is None
+    assert rx._find_first_zstd_proto_field(b"\x11abc") is None
+    assert rx._find_first_zstd_proto_field(b"\x12\x80") is None
+    assert rx._find_first_zstd_proto_field(b"\x12\x20abc") is None
+
+    # 3. `extract_filewrapper_toc_catalog` (no ftoc, malformed ftoc entries, and bootloader Zstd)
+    assert rx.extract_filewrapper_toc_catalog(_build_forensics_elf64(include_ftoc=False)) == {
+        "entry_count": 0,
+        "category_counts": {},
+        "entries": [],
+    }
+    forensics_cat = rx.extract_filewrapper_toc_catalog(_build_forensics_elf64(include_ftoc=True))
+    assert forensics_cat["entry_count"] == 1
+
+    synth_elf = _build_isa_and_bootloader_elf(nested_z64, _pb_ld(3, z16))
+    synth_elf_p = tmp_path / "synth_isa.so"
+    synth_elf_p.write_bytes(synth_elf)
+    cat_full = rx.extract_filewrapper_toc_catalog(synth_elf)
+    assert cat_full["entry_count"] == 3
+
+    cat_out = tmp_path / "out" / "filetoc_catalog.json"
+    assert rx.main(["--export-filetoc-catalog", str(cat_out)]) == 1
+    assert rx.main(["--binary", str(synth_elf_p), "--export-filetoc-catalog", str(cat_out)]) == 0
+    assert cat_out.is_file()
+
+    # 4. `_classify_deepsea_encoder_symbol` all branches
+    assert gl._classify_deepsea_encoder_symbol("unrelated") is None
+    assert (
+        gl._classify_deepsea_encoder_symbol("_ZNK7asic_sw7deepsea3unk3isa9FooEncoder6EncodeEv")
+        is None
+    )
+    assert gl._classify_deepsea_encoder_symbol(
+        "_ZNK7asic_sw7deepsea3pxc25BarnaCoreChannelEncoder6EncodeEv"
+    ) == (
+        "pfc",
+        "barnacore_channel",
+        "BarnaCoreChannel",
+    )
+    assert gl._classify_deepsea_encoder_symbol(
+        "_ZNK7asic_sw7deepsea3pxc3isa27BarnaCoreSequencerEncoder6EncodeEv"
+    ) == (
+        "pfc",
+        "barnacore_sequencer",
+        "BarnaCoreSequencer",
+    )
+    assert gl._classify_deepsea_encoder_symbol(
+        "_ZNK7asic_sw7deepsea3vxc3isa30SparseCoreTecVectorAlu0Encoder6EncodeEv"
+    ) == (
+        "vfc",
+        "sparsecore_tec",
+        "SparseCoreTecVectorAlu0",
+    )
+    assert gl._classify_deepsea_encoder_symbol(
+        "_ZNK7asic_sw7deepsea3glc3isa26SparseCoreTacStreamEncoder6EncodeEv"
+    ) == (
+        "glc",
+        "sparsecore_tac",
+        "SparseCoreTacStream",
+    )
+    assert gl._classify_deepsea_encoder_symbol(
+        "_ZNK7asic_sw7deepsea3gfc3isa20SparseCoreDmaEncoder6EncodeEv"
+    ) == (
+        "gfc",
+        "sparsecore_scs",
+        "SparseCoreDma",
+    )
+    assert gl._classify_deepsea_encoder_symbol("_ZNK7asic_sw7deepsea3glc3isaEncoder6EncodeEv") == (
+        "glc",
+        "tensorcore",
+        "BundleSlot",
+    )
+
+    # 5. `lift_hardware_isa_bitfield_specs` + `--export-isa-bitfields` CLI
+    lifted = gl.lift_hardware_isa_bitfield_specs(synth_elf)
+    spec_cnt = lifted["bitfield_spec_count"]
+    assert isinstance(spec_cnt, int) and spec_cnt >= 20
+    isa_out = tmp_path / "out" / "isa_specs.json"
+    assert (
+        gl.main(["--binary", str(tmp_path / "missing.so"), "--export-isa-bitfields", str(isa_out)])
+        == 1
+    )
+    assert gl.main(["--binary", str(synth_elf_p), "--export-isa-bitfields", str(isa_out)]) == 0
+    assert isa_out.is_file()

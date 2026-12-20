@@ -1198,6 +1198,44 @@ impl CompiledProgram {
         })
     }
 
+    /// Executes a named `PJRT_PhaseCompile_Extension` phase and emits a wire-exact
+    /// [`PjRtPartialProgramProto`] whose final `"binary_serialization"` stage carries a
+    /// Riegeli-framed `xla.TpuExecutableProto` (`program_format = "tpu_executable_proto"`, §10.1).
+    ///
+    /// # Arguments
+    ///
+    /// * `phase_name` - Name of the compilation phase from [`COMPILATION_PHASE_NAMES`].
+    /// * `input_bytes` - Raw program bytes or serialized [`PjRtPartialProgramProto`].
+    /// * `compile_options` - Serialized `CompileOptionsProto` bytes.
+    /// * `generation` - Target [`crate::types::TpuGeneration`].
+    /// * `compression` - Segment compression mode ([`crate::proto::TpuCompressionTypeProto`]).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LibTpuError`] if `phase_name` is unknown, compilation fails, or `IMEM` encoding fails.
+    pub fn run_compilation_phase_wire_exact_proto(
+        phase_name: &str,
+        input_bytes: &[u8],
+        compile_options: &[u8],
+        generation: crate::types::TpuGeneration,
+        compression: crate::proto::TpuCompressionTypeProto,
+    ) -> LibTpuResult<PjRtPartialProgramProto> {
+        let mut partial =
+            Self::run_compilation_phase_proto(phase_name, input_bytes, compile_options)?;
+        if phase_name == "binary_serialization" {
+            let prog = Self::deserialize(&partial.program)?;
+            let (exec_pb, _) = prog.to_wire_exact_tpu_executable_proto(generation, compression)?;
+            partial.program =
+                crate::hal::physical_dispatcher::serialize_wire_exact_riegeli_executable(
+                    &exec_pb,
+                    crate::proto::RiegeliChunkCompression::Brotli,
+                );
+            partial.program_format = String::from("tpu_executable_proto");
+            partial.program_name = prog.name;
+        }
+        Ok(partial)
+    }
+
     /// Inspects a serialized [`PjRtPartialProgramProto`] artifact, returning its decoded metadata
     /// and embedded [`CompiledProgram`].
     ///
@@ -1747,6 +1785,47 @@ impl CompiledProgram {
             };
             *dst_sh = out_spec.partition_shape(glob_sh);
             out_protos.push(out_spec.to_op_sharding_proto());
+            let out_consumed_in_graph = self.instruction_bundles.iter().any(|b| {
+                !matches!(b.opcode, TpuOpCode::OutboundDma | TpuOpCode::WaitDma)
+                    && b.operand_slots.contains(&out_slot)
+            });
+            if !out_consumed_in_graph
+                && let Some(s2f_idx) = self.instruction_bundles.iter().rposition(|b| {
+                    b.output_slot == out_slot
+                        && b.attrs.custom_call_target == "SPMDShardToFullShape"
+                        && !b.attrs.sharding_spec.is_empty()
+                })
+            {
+                let src_bytes_opt = self.instruction_bundles.get(s2f_idx).and_then(|s2f_b| {
+                    let s2f_spec = ParsedShardingSpec::from_str_with_partitions(
+                        &s2f_b.attrs.sharding_spec,
+                        self.num_partitions,
+                    );
+                    if s2f_spec.canonical_key != out_spec.canonical_key {
+                        return None;
+                    }
+                    s2f_b
+                        .attrs
+                        .input_shapes
+                        .first()
+                        .map(|sh| sh.unpadded_byte_size().0)
+                        .or_else(|| {
+                            let src_s = *s2f_b.operand_slots.first()?;
+                            self.instruction_bundles
+                                .get(..s2f_idx)?
+                                .iter()
+                                .rev()
+                                .find(|pb| pb.output_slot == src_s)
+                                .and_then(|pb| pb.attrs.output_shape.as_ref())
+                                .map(|sh| sh.unpadded_byte_size().0)
+                        })
+                });
+                if src_bytes_opt == Some(dst_sh.unpadded_byte_size().0) {
+                    for s2f_mut in self.instruction_bundles.iter_mut().skip(s2f_idx).take(1) {
+                        s2f_mut.attrs.output_shape = Some(dst_sh.clone());
+                    }
+                }
+            }
         }
         self.output_shardings = out_protos;
     }
@@ -1804,28 +1883,7 @@ impl CompiledProgram {
                     .to_op_sharding_proto()
             })
             .collect();
-        for (out_idx, &out_slot) in self.output_slots.iter().enumerate() {
-            if let Some(spmd_b) = self.instruction_bundles.iter().find(|b| {
-                b.output_slot == out_slot && b.attrs.custom_call_target == "SPMDShardToFullShape"
-            }) && let Some(local_sh) = spmd_b.attrs.output_shape.as_ref()
-                && let Some(dst_sh) = self.output_shapes.get_mut(out_idx)
-            {
-                let in_elems = spmd_b
-                    .attrs
-                    .input_shapes
-                    .first()
-                    .map_or(0, Shape::element_count);
-                if in_elems > 0 && local_sh.element_count() > in_elems {
-                    let spec = ParsedShardingSpec::from_str_with_partitions(
-                        &spmd_b.attrs.sharding_spec,
-                        self.num_partitions,
-                    );
-                    *dst_sh = spec.partition_shape(dst_sh);
-                } else {
-                    dst_sh.clone_from(local_sh);
-                }
-            }
-        }
+        self.sync_non_explicit_spmd_live_outputs();
         self.output_shardings = self
             .output_slots
             .iter()
@@ -1846,6 +1904,69 @@ impl CompiledProgram {
             self.output_shapes.len(),
             crate::proto::OpShardingProto::default(),
         );
+    }
+
+    /// Synchronizes per-device `output_shapes` and live-out `SPMDShardToFullShape` bundle shapes
+    /// when sharding specs are attached to in-graph `CustomCall` ops rather than function headers.
+    fn sync_non_explicit_spmd_live_outputs(&mut self) {
+        for (out_idx, &out_slot) in self.output_slots.iter().enumerate() {
+            let out_consumed_in_graph = self.instruction_bundles.iter().any(|b| {
+                !matches!(b.opcode, TpuOpCode::OutboundDma | TpuOpCode::WaitDma)
+                    && b.operand_slots.contains(&out_slot)
+            });
+            if let Some(s2f_idx) = self.instruction_bundles.iter().rposition(|b| {
+                b.output_slot == out_slot && b.attrs.custom_call_target == "SPMDShardToFullShape"
+            }) {
+                let prod_elems = self
+                    .instruction_bundles
+                    .get(s2f_idx)
+                    .and_then(|spmd_b| {
+                        spmd_b
+                            .attrs
+                            .input_shapes
+                            .first()
+                            .map(Shape::element_count)
+                            .filter(|&c| c > 0)
+                            .or_else(|| {
+                                let src_s = *spmd_b.operand_slots.first()?;
+                                self.instruction_bundles
+                                    .get(..s2f_idx)?
+                                    .iter()
+                                    .rev()
+                                    .find(|pb| pb.output_slot == src_s)
+                                    .and_then(|pb| pb.attrs.output_shape.as_ref())
+                                    .map(Shape::element_count)
+                            })
+                    })
+                    .unwrap_or(0);
+                if let Some(local_sh) = self
+                    .instruction_bundles
+                    .get(s2f_idx)
+                    .and_then(|b| b.attrs.output_shape.clone())
+                    && let Some(dst_sh) = self.output_shapes.get_mut(out_idx)
+                {
+                    if prod_elems > 0 && local_sh.element_count() > prod_elems {
+                        let sh_str = self
+                            .instruction_bundles
+                            .get(s2f_idx)
+                            .map_or("", |b| b.attrs.sharding_spec.as_str());
+                        let spec = ParsedShardingSpec::from_str_with_partitions(
+                            sh_str,
+                            self.num_partitions,
+                        );
+                        *dst_sh = spec.partition_shape(dst_sh);
+                        if !out_consumed_in_graph && dst_sh.element_count() == prod_elems {
+                            for s2f_mut in self.instruction_bundles.iter_mut().skip(s2f_idx).take(1)
+                            {
+                                s2f_mut.attrs.output_shape = Some(dst_sh.clone());
+                            }
+                        }
+                    } else {
+                        dst_sh.clone_from(&local_sh);
+                    }
+                }
+            }
+        }
     }
 
     /// Pass 3b (`spmd_partitioning`): Normalizes SPMD replica/partition counts, partitions local
@@ -3627,9 +3748,116 @@ mod tests {
         prog.fingerprint.clear();
         prog.pass_binary_emission();
         assert_ne!(prog.fingerprint, "");
+        Ok(())
+    }
 
-        // Also cover `SPMDShardToFullShape` with empty `input_shapes` (`in_elems == 0`)
+    /// Exercises live-out `SPMDShardToFullShape` synchronization guards across non-explicit and explicit GSPMD passes.
+    #[test]
+    fn test_spmd_live_output_shard_to_full_sync_guards() -> LibTpuResult<()> {
+        let mut prog = CompiledProgram::compile(
+            "mlir",
+            b"module @m { func.func @main(%x: tensor<4xf32>) -> tensor<4xf32> { return %x : tensor<4xf32> } }",
+            b"",
+        )?;
+        let f32_2 = Shape::new(ElementType::F32, vec![2], None, None)?;
         let f32_4 = Shape::new(ElementType::F32, vec![4], None, None)?;
+        prog.num_partitions = 4;
+        prog.output_slots = vec![2];
+        prog.output_shapes = vec![f32_4.clone()];
+        prog.instruction_bundles = vec![
+            TpuInstructionBundle {
+                pc_offset: 0,
+                opcode: TpuOpCode::Identity,
+                operand_slots: vec![0],
+                output_slot: 1,
+                sync_flag_id: 0,
+                attrs: InstructionAttrs {
+                    output_shape: Some(f32_2),
+                    ..InstructionAttrs::default()
+                },
+            },
+            TpuInstructionBundle {
+                pc_offset: 1,
+                opcode: TpuOpCode::CustomCall,
+                operand_slots: vec![1],
+                output_slot: 2,
+                sync_flag_id: 0,
+                attrs: InstructionAttrs {
+                    custom_call_target: String::from("SPMDShardToFullShape"),
+                    sharding_spec: String::from("{devices=[4]<=[4]}"),
+                    input_shapes: Vec::new(),
+                    output_shape: Some(f32_4.clone()),
+                    ..InstructionAttrs::default()
+                },
+            },
+            TpuInstructionBundle {
+                pc_offset: 2,
+                opcode: TpuOpCode::WaitDma,
+                operand_slots: vec![2],
+                output_slot: 2,
+                sync_flag_id: 0,
+                attrs: InstructionAttrs::default(),
+            },
+        ];
+        prog.pass_spmd_sharding_propagation();
+
+        // Non-explicit SPMD where `prod_elems == local_sh.element_count()` (`local_sh > prod_elems` false branch)
+        // and where `out_consumed_in_graph == true`:
+        prog.instruction_bundles = vec![
+            TpuInstructionBundle {
+                pc_offset: 0,
+                opcode: TpuOpCode::Identity,
+                operand_slots: vec![0],
+                output_slot: 1,
+                sync_flag_id: 0,
+                attrs: InstructionAttrs {
+                    output_shape: Some(f32_4.clone()),
+                    ..InstructionAttrs::default()
+                },
+            },
+            TpuInstructionBundle {
+                pc_offset: 1,
+                opcode: TpuOpCode::CustomCall,
+                operand_slots: vec![1],
+                output_slot: 2,
+                sync_flag_id: 0,
+                attrs: InstructionAttrs {
+                    custom_call_target: String::from("SPMDShardToFullShape"),
+                    sharding_spec: String::from("{devices=[4]<=[4]}"),
+                    input_shapes: Vec::new(),
+                    output_shape: Some(f32_4.clone()),
+                    ..InstructionAttrs::default()
+                },
+            },
+            TpuInstructionBundle {
+                pc_offset: 2,
+                opcode: TpuOpCode::NegF32,
+                operand_slots: vec![2],
+                output_slot: 3,
+                sync_flag_id: 0,
+                attrs: InstructionAttrs {
+                    output_shape: Some(f32_4.clone()),
+                    ..InstructionAttrs::default()
+                },
+            },
+        ];
+        prog.output_shapes = vec![f32_4];
+        prog.pass_spmd_sharding_propagation();
+        Ok(())
+    }
+
+    /// Exercises zero-producer non-explicit SPMD and explicit GSPMD `SPMDShardToFullShape` mismatch guards.
+    #[test]
+    fn test_spmd_explicit_output_shard_to_full_sync_guards() -> LibTpuResult<()> {
+        let mut prog = CompiledProgram::compile(
+            "mlir",
+            b"module @m { func.func @main(%x: tensor<4xf32>) -> tensor<4xf32> { return %x : tensor<4xf32> } }",
+            b"",
+        )?;
+        let f32_4 = Shape::new(ElementType::F32, vec![4], None, None)?;
+        prog.num_partitions = 4;
+
+        // Single-bundle `SPMDShardToFullShape` without producer (`prod_elems == 0` false branch):
         prog.output_slots = vec![1];
         prog.output_shapes = vec![f32_4.clone()];
         prog.instruction_bundles = vec![TpuInstructionBundle {
@@ -3641,10 +3869,41 @@ mod tests {
             attrs: InstructionAttrs {
                 custom_call_target: String::from("SPMDShardToFullShape"),
                 input_shapes: Vec::new(),
-                output_shape: Some(f32_4),
+                output_shape: Some(f32_4.clone()),
                 ..InstructionAttrs::default()
             },
         }];
+        prog.pass_spmd_sharding_propagation();
+
+        // Explicit GSPMD with mismatched `SPMDShardToFullShape` sharding (`s2f_spec.canonical_key != out_spec.canonical_key`)
+        // and `WaitDma` marker (`!matches!(b.opcode, OutboundDma | WaitDma)` false branch):
+        prog.instruction_bundles = vec![
+            TpuInstructionBundle {
+                pc_offset: 0,
+                opcode: TpuOpCode::CustomCall,
+                operand_slots: vec![0],
+                output_slot: 1,
+                sync_flag_id: 0,
+                attrs: InstructionAttrs {
+                    custom_call_target: String::from("SPMDShardToFullShape"),
+                    sharding_spec: String::from("{devices=[4]<=[4]}"),
+                    input_shapes: Vec::new(),
+                    output_shape: Some(f32_4.clone()),
+                    ..InstructionAttrs::default()
+                },
+            },
+            TpuInstructionBundle {
+                pc_offset: 1,
+                opcode: TpuOpCode::WaitDma,
+                operand_slots: vec![1],
+                output_slot: 1,
+                sync_flag_id: 0,
+                attrs: InstructionAttrs::default(),
+            },
+        ];
+        prog.explicit_output_shardings = vec![Some(String::from("{replicated}"))];
+        prog.global_output_shapes = vec![f32_4.clone()];
+        prog.output_shapes = vec![f32_4];
         prog.pass_spmd_sharding_propagation();
         Ok(())
     }

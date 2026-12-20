@@ -11,6 +11,7 @@ Exercises every function, line, and branch across:
 from __future__ import annotations
 
 import ctypes
+import importlib
 import json
 import math
 import os
@@ -107,6 +108,7 @@ def _build_fake_jax_modules(
     """
     jax_mod = _SyntheticModule("jax")
     jax_mod.__version__ = "0.12.1"
+    jax_mod.block_until_ready = lambda val: val
 
     def _devices(backend_name: str | None = None) -> list[object]:
         """Returns synthetic TPU device descriptors.
@@ -1766,7 +1768,8 @@ def test_torchtpu_showcase_fallback_live_and_cli_entrypoints(
         ).all_checks_passed()
         fake_ft_mod.FakeTensorMode = _FakeTensorModeWithConverter
         mp.setattr(
-            "libtpu.examples.torchtpu_showcase.importlib.import_module",
+            importlib,
+            "import_module",
             lambda _name: fake_sym_mod,
         )
         assert torchtpu_showcase.run_torchtpu_showcase(
@@ -1774,7 +1777,8 @@ def test_torchtpu_showcase_fallback_live_and_cli_entrypoints(
             backend=live_torch,
         ).all_checks_passed()
         mp.setattr(
-            "libtpu.examples.torchtpu_showcase.importlib.import_module",
+            importlib,
+            "import_module",
             lambda _name: fake_sym_none_mod,
         )
         assert torchtpu_showcase.run_torchtpu_showcase(
@@ -1822,7 +1826,8 @@ def test_torchtpu_showcase_fallback_live_and_cli_entrypoints(
         mp.delitem(sys.modules, "torch._subclasses.fake_tensor", raising=False)
         fake_ft_mod.FakeTensorMode = _FakeTensorModeOk
         mp.setattr(
-            "libtpu.examples.torchtpu_showcase.importlib.import_module",
+            importlib,
+            "import_module",
             lambda name: fake_ft_mod if "fake_tensor" in name else fake_sym_none_mod,
         )
         assert torchtpu_showcase.run_torchtpu_showcase(
@@ -1843,7 +1848,8 @@ def test_torchtpu_showcase_fallback_live_and_cli_entrypoints(
 
         mp.delitem(sys.modules, "torch._subclasses.fake_tensor", raising=False)
         mp.setattr(
-            "libtpu.examples.torchtpu_showcase.importlib.import_module",
+            importlib,
+            "import_module",
             _raise_import_err,
         )
         assert torchtpu_showcase.run_torchtpu_showcase(
@@ -2084,12 +2090,14 @@ def test_official_binary_isolation_and_bar_vma_inspection(
         class _StubVtableSession:
             """Stub `_SymmetricPjrtStepSession` for vtable-only official `libtpu.so` fallback."""
 
-            def __init__(self, _lib_path: str) -> None:
+            def __init__(self, _lib_path: str, hidden_dim: int = 32) -> None:
                 """Initializes stub session.
 
                 Args:
                     _lib_path: Shared library path passed to the session constructor.
+                    hidden_dim: Active dense hidden dimension scaling per-step PJRT tile launches.
                 """
+                _ = hidden_dim
 
             def open_and_compile(self) -> int:
                 """Returns 4 simulated TPU devices.

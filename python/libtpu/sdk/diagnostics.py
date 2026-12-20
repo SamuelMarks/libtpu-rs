@@ -498,22 +498,22 @@ def read_compiler_metadata(path: str | os.PathLike[str]) -> CompilerMetadataRepo
     executable_fingerprint: str = ""
 
     for fnum, wtype, val in fields:
-        if fnum == 1 and isinstance(val, int):
+        if fnum == 9 and isinstance(val, int):
             program_id = _to_signed(val, 64)
-        elif fnum == 2 and isinstance(val, int):
-            replica_count = _to_signed(val, 32)
-        elif fnum == 3 and isinstance(val, int):
-            num_cores_per_replica = _to_signed(val, 32)
-        elif fnum == 4 and isinstance(val, int):
+        elif fnum == 13 and isinstance(val, int):
+            replica_count = _to_signed(val, 64)
+        elif fnum == 14 and isinstance(val, int):
+            num_cores_per_replica = _to_signed(val, 64)
+        elif fnum == 17 and isinstance(val, int):
             is_haltless = bool(val)
-        elif fnum == 5 and isinstance(val, int):
+        elif fnum == 18 and isinstance(val, int):
             executable_size = _to_signed(val, 64)
-        elif fnum == 6 and isinstance(val, int):
+        elif fnum == 19 and isinstance(val, int):
             optimized_hlo_instruction_count = _to_signed(val, 64)
-        elif fnum == 7 and wtype == 2 and isinstance(val, bytes):
+        elif fnum == 20 and wtype == 2 and isinstance(val, bytes):
             module_name = val.decode("utf-8")
-        elif fnum == 8 and wtype == 2 and isinstance(val, bytes):
-            executable_fingerprint = val.decode("utf-8")
+        elif fnum == 26 and wtype == 2 and isinstance(val, bytes):
+            executable_fingerprint = val.decode("utf-8", errors="replace")
 
     return {
         "program_id": program_id,
@@ -899,10 +899,12 @@ def read_stall_summaries(
         artifact_metadata: StallArtifactMetadataDict | None = None
         for fnum, wtype, val in fields:
             if fnum == 1 and wtype == 2 and isinstance(val, bytes):
-                entry_key = ""
+                entry_key = "0"
                 entry_val = b""
                 for ef_num, ef_wt, ef_val in _iter_proto_fields(val):
-                    if ef_num == 1 and ef_wt == 2 and isinstance(ef_val, bytes):
+                    if ef_num == 1 and ef_wt == 0 and isinstance(ef_val, int):
+                        entry_key = str(_to_signed(ef_val, 32))
+                    elif ef_num == 1 and ef_wt == 2 and isinstance(ef_val, bytes):
                         entry_key = ef_val.decode("utf-8")
                     elif ef_num == 2 and ef_wt == 2 and isinstance(ef_val, bytes):
                         entry_val = ef_val
@@ -966,18 +968,18 @@ def _parse_info_message(data: bytes) -> tuple[int, str, str, str]:
     """
     category = 0
     description = ""
-    tag = ""
+    tags: list[str] = []
     print_str = ""
     for fnum, wtype, val in _iter_proto_fields(data):
         if fnum == 1 and isinstance(val, int):
             category = _to_signed(val, 32)
         elif fnum == 2 and wtype == 2 and isinstance(val, bytes):
             description = val.decode("utf-8")
-        elif fnum == 3 and wtype == 2 and isinstance(val, bytes):
-            tag = val.decode("utf-8")
         elif fnum == 4 and wtype == 2 and isinstance(val, bytes):
-            print_str = val.decode("utf-8")
-    return category, description, tag, print_str
+            tags.append(val.decode("utf-8"))
+        elif fnum == 5 and isinstance(val, int) and val != 0:
+            print_str = description
+    return category, description, ",".join(tags), print_str
 
 
 def read_core_dump(path: str | os.PathLike[str]) -> CoreDumpReport:
@@ -1027,25 +1029,25 @@ def read_core_dump(path: str | os.PathLike[str]) -> CoreDumpReport:
                         collection_start_sec = _parse_timestamp_seconds(gf_val)
                     elif gf_num == 2 and gf_wt == 2 and isinstance(gf_val, bytes):
                         machine_name = gf_val.decode("utf-8")
-                    elif gf_num == 3 and gf_wt == 2 and isinstance(gf_val, bytes):
-                        kernel_version = gf_val.decode("utf-8")
                     elif gf_num == 4 and gf_wt == 2 and isinstance(gf_val, bytes):
-                        boot_time_sec = _parse_timestamp_seconds(gf_val)
+                        kernel_version = gf_val.decode("utf-8")
                     elif gf_num == 5 and gf_wt == 2 and isinstance(gf_val, bytes):
+                        boot_time_sec = _parse_timestamp_seconds(gf_val)
+                    elif gf_num == 8 and gf_wt == 2 and isinstance(gf_val, bytes):
                         reason_for_collection = gf_val.decode("utf-8")
-                    elif gf_num == 6 and gf_wt == 2 and isinstance(gf_val, bytes):
+                    elif gf_num == 9 and gf_wt == 2 and isinstance(gf_val, bytes):
                         collection_end_sec = _parse_timestamp_seconds(gf_val)
-                    elif gf_num == 7 and gf_wt == 2 and isinstance(gf_val, bytes):
+                    elif gf_num == 11 and gf_wt == 2 and isinstance(gf_val, bytes):
                         device_start_sec = _parse_timestamp_seconds(gf_val)
             elif fnum == 2 and wtype == 2 and isinstance(val, bytes):
                 anomalies_raw.append(val)
-            elif fnum == 4 and wtype == 2 and isinstance(val, bytes):
+            elif fnum == 13 and wtype == 2 and isinstance(val, bytes):
                 for cf_num, _, cf_val in _iter_proto_fields(val):
                     if cf_num == 1 and isinstance(cf_val, int):
                         cpu_state_num = _to_signed(cf_val, 32)
-                    elif cf_num == 2 and isinstance(cf_val, int):
+                    elif cf_num == 4 and isinstance(cf_val, int):
                         cpu_stack_ptr = cf_val
-            elif fnum == 5 and wtype == 2 and isinstance(val, bytes):
+            elif fnum == 14 and wtype == 2 and isinstance(val, bytes):
                 akey = ""
                 ainfos: list[bytes] = []
                 for mf_num, mf_wt, mf_val in _iter_proto_fields(val):
@@ -1056,7 +1058,7 @@ def read_core_dump(path: str | os.PathLike[str]) -> CoreDumpReport:
                             if af_num == 1 and af_wt == 2 and isinstance(af_val, bytes):
                                 ainfos.append(af_val)
                 analyzer_entries.append((akey, ainfos))
-            elif fnum == 6 and wtype == 2 and isinstance(val, bytes):
+            elif fnum == 17 and wtype == 2 and isinstance(val, bytes):
                 for pf_num, pf_wt, pf_val in _iter_proto_fields(val):
                     if pf_num == 1 and pf_wt == 2 and isinstance(pf_val, bytes):
                         pval = 0
@@ -1107,7 +1109,7 @@ def read_core_dump(path: str | os.PathLike[str]) -> CoreDumpReport:
     for akey, ainfos in sorted(analyzer_entries, key=lambda item: item[0]):
         for info_bytes in ainfos:
             cat, desc, tag_s, print_s = _parse_info_message(info_bytes)
-            m = _CORE_STATE_RE.match(print_s)
+            m = _CORE_STATE_RE.match(desc) or _CORE_STATE_RE.match(tag_s)
             if m is not None:
                 core_states.append(
                     {
@@ -1274,6 +1276,176 @@ def compute_torus_route_hops(
     return compute_ici_route(src_x, src_y, src_z, dst_x, dst_y, dst_z, wrap_around)
 
 
+class ExecutionBackendReport(TypedDict):
+    """Execution backend provenance report returned by `query_execution_backend`."""
+
+    backend: str
+    is_physical_silicon: bool
+    is_emulated: bool
+    target_mode: str
+    pci_devices_detected: int
+
+
+_TPU_PCI_DEVICE_IDS: frozenset[str] = frozenset(
+    {
+        "0x0027",
+        "0x0056",
+        "0x005e",
+        "0x0062",
+        "0x0063",
+        "0x006f",
+        "0x0073",
+        "0x0076",
+        "0x007f",
+    }
+)
+
+
+def _count_tpu_pci_devices(
+    sysfs_pci_dir: Path,
+    dev_root: Path,
+    *,
+    require_char_device: bool,
+) -> int:
+    """Counts unowned Google Cloud TPU (`0x1ae0`) PCIe functions under `sysfs_pci_dir`.
+
+    Args:
+        sysfs_pci_dir: Path to `/sys/bus/pci/devices` (or synthetic directory).
+        dev_root: Path to `/dev` (or synthetic device node root).
+        require_char_device: Whether `/dev/vfio/vfio` or `/dev/accel*` must be a char device.
+
+    Returns:
+        Count of eligible `0x1ae0` TPU PCIe endpoints.
+    """
+    import stat
+
+    if not sysfs_pci_dir.is_dir():
+        return 0
+    count = 0
+    vfio_root = dev_root / "vfio" / "vfio"
+    for entry in sorted(sysfs_pci_dir.iterdir()):
+        vendor_file = entry / "vendor"
+        if not vendor_file.is_file():
+            continue
+        vendor_txt = vendor_file.read_text(encoding="utf-8", errors="ignore").strip().lower()
+        if vendor_txt != "0x1ae0":
+            continue
+        device_file = entry / "device"
+        if device_file.is_file():
+            dev_txt = device_file.read_text(encoding="utf-8", errors="ignore").strip().lower()
+            if dev_txt not in _TPU_PCI_DEVICE_IDS:
+                continue
+        accel_node = dev_root / f"accel{count}"
+        node = accel_node if accel_node.exists() else vfio_root
+        if not node.exists():
+            continue
+        if require_char_device and not stat.S_ISCHR(node.stat().st_mode):
+            continue
+        count += 1
+    return count
+
+
+def query_execution_backend(
+    *,
+    sysfs_pci_dir: str | os.PathLike[str] = "/sys/bus/pci/devices",
+    dev_root: str | os.PathLike[str] = "/dev",
+    require_char_device: bool = True,
+) -> ExecutionBackendReport:
+    """Queries whether the runtime is bound to `PhysicalTpuSilicon` or `VirtualEmulator`.
+
+    Evaluates `LIBTPU_REQUIRE_REAL_HARDWARE` and `LIBTPU_INIT_ARGS` (`--tpu_driver_mode`)
+    alongside discovered Google Cloud TPU `PCIe` (`0x1ae0`) devices, raising `TpuError` when
+    `PhysicalSiliconStrict` cannot attach physical hardware.
+
+    Args:
+        sysfs_pci_dir: Directory containing PCIe device nodes (`/sys/bus/pci/devices`).
+        dev_root: Directory containing `/dev/vfio/*` or `/dev/accel*` device nodes.
+        require_char_device: When `True`, requires character-special device nodes in auto mode.
+
+    Returns:
+        `ExecutionBackendReport` describing provenance, target mode, and detected PCIe chip count.
+
+    Raises:
+        TpuError: If `LIBTPU_REQUIRE_REAL_HARDWARE` / `--tpu_driver_mode` is malformed, conflicts,
+            or `PhysicalSiliconStrict` finds zero physical Cloud TPU `0x1ae0` devices.
+    """
+    from libtpu import TpuError
+
+    req_hw_raw = os.environ.get("LIBTPU_REQUIRE_REAL_HARDWARE", "").strip()
+    if req_hw_raw in ("1", "true", "TRUE"):
+        req_hw = True
+    elif req_hw_raw in ("", "0", "false", "FALSE"):
+        req_hw = False
+    else:
+        raise TpuError(
+            3,
+            f"Invalid LIBTPU_REQUIRE_REAL_HARDWARE='{req_hw_raw}'",
+        )
+
+    init_args = os.environ.get("LIBTPU_INIT_ARGS", "")
+    driver_mode = "auto"
+    for token in init_args.split():
+        if token.startswith("--tpu_driver_mode="):
+            driver_mode = token.split("=", 1)[1].strip()
+        elif token.startswith("--tpu_require_real_hardware="):
+            flag_val = token.split("=", 1)[1].strip()
+            if flag_val in ("1", "true"):
+                req_hw = True
+            elif flag_val in ("0", "false"):
+                req_hw = False
+            else:
+                raise TpuError(
+                    3,
+                    f"Invalid --tpu_require_real_hardware='{flag_val}'",
+                )
+
+    if driver_mode in ("hardware", "physical", "strict"):
+        mode_enum = "PhysicalSiliconStrict"
+    elif driver_mode in ("auto", "vfio", "gasket"):
+        mode_enum = "PhysicalSiliconOrOfflineEmulator"
+    elif driver_mode in ("simulated", "emulator"):
+        mode_enum = "VirtualEmulatorOnly"
+    else:
+        raise TpuError(3, f"Invalid --tpu_driver_mode='{driver_mode}'")
+
+    if req_hw and mode_enum == "VirtualEmulatorOnly":
+        raise TpuError(
+            3,
+            "LIBTPU_REQUIRE_REAL_HARDWARE=1 conflicts with --tpu_driver_mode=simulated",
+        )
+    if req_hw:
+        mode_enum = "PhysicalSiliconStrict"
+
+    sysfs_path = Path(sysfs_pci_dir)
+    dev_path = Path(dev_root)
+    if mode_enum == "VirtualEmulatorOnly":
+        return {
+            "backend": "VirtualEmulator",
+            "is_physical_silicon": False,
+            "is_emulated": True,
+            "target_mode": mode_enum,
+            "pci_devices_detected": 0,
+        }
+
+    check_chr = require_char_device and (mode_enum != "PhysicalSiliconStrict")
+    pci_count = _count_tpu_pci_devices(sysfs_path, dev_path, require_char_device=check_chr)
+    if pci_count == 0 and mode_enum == "PhysicalSiliconStrict":
+        raise TpuError(
+            14,
+            "VFIO container/group attach failed on device 0 (group=-1, bdf='', "
+            f"step='sysfs_pci_discovery', errno=Some(19)): no 0x1ae0 TPU in '{sysfs_path}'",
+        )
+
+    is_phys = pci_count > 0
+    return {
+        "backend": "PhysicalTpuSilicon" if is_phys else "VirtualEmulator",
+        "is_physical_silicon": is_phys,
+        "is_emulated": not is_phys,
+        "target_mode": mode_enum,
+        "pci_devices_detected": pci_count,
+    }
+
+
 __all__: list[str] = [
     "CompilerMetadataReport",
     "CompletedProgramInfoDict",
@@ -1285,6 +1457,7 @@ __all__: list[str] = [
     "CoreDumpTimestamps",
     "CoreIdentifierDict",
     "CoreStateSummaryDict",
+    "ExecutionBackendReport",
     "QueuedProgramInfoDict",
     "SequencerInfoDict",
     "StallArtifactMetadataDict",
@@ -1296,6 +1469,7 @@ __all__: list[str] = [
     "evaluate_stepwatch_pmu_stall_triggers",
     "invoke_coordination_grpc",
     "protodesc_cold_file_count",
+    "query_execution_backend",
     "read_compiler_metadata",
     "read_core_dump",
     "read_stall_summaries",

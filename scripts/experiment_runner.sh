@@ -2,7 +2,7 @@
 # ## Overview
 # Idempotent, parameterized Cloud TPU (GCE `ct6e`/`ct5lp`/`ct5p` or Cloud TPU VM) lifecycle and continuous bidirectional `rsync` experiment runner with automatic `gcloud` bootstrap via LibScript (`google-cloud-sdk`) and persistent host-side `stdout`/`stderr` capture for `libtpu-rs` (`experiments/libtpu-pjrt`).
 # ## Usage
-# ./scripts/experiment_runner.sh <provision|deprovision|status|provision-pod|diff-pod-collectives|deprovision-pod|discover|wait-ready|sync-to|sync-from|probe-hw|capture-hib-trace|exec|build-remote|test-remote|setup-frameworks-remote|run-examples|diff-frameworks|diff-jax|diff-matrix|run-suites|watch-sync|all> [project_id] [zone] [vm_name] [size] [disk_size] [--project-id=<id>] [--zone=<zone>] [--zones=<csv>] [--vm-name=<name>] [--size=<sku_or_slice>] [--matrix=<csv>] [--include-llm-scale] [--warm-runs=<n>] [--disk-size=<gb>] [--provisioning-model=<FLEX_START|SPOT|STANDARD>] [--request-valid-for=<dur>] [--max-run-duration=<dur>] [--json] [--short] [--dry-run] [--local] [-- <cmd>...]
+# ./scripts/experiment_runner.sh <provision|deprovision|status|audit-no-active-tpus|provision-pod|diff-pod-collectives|deprovision-pod|discover|wait-ready|sync-to|sync-from|probe-hw|capture-hib-trace|exec|build-remote|test-remote|setup-frameworks-remote|run-examples|diff-frameworks|diff-jax|diff-matrix|run-suites|watch-sync|all> [project_id] [zone] [vm_name] [size] [disk_size] [--project-id=<id>] [--zone=<zone>] [--zones=<csv>] [--vm-name=<name>] [--size=<sku_or_slice>] [--matrix=<csv>] [--include-llm-scale] [--warm-runs=<n>] [--disk-size=<gb>] [--provisioning-model=<FLEX_START|SPOT|STANDARD>] [--request-valid-for=<dur>] [--max-run-duration=<dur>] [--json] [--short] [--dry-run] [--local] [-- <cmd>...]
 set -feu
 if [ "${SCRIPT_NAME-}" ]; then
   THIS_FILE="${SCRIPT_NAME}"
@@ -346,6 +346,7 @@ show_help() {
   printf '%s\n' '  provision-pod  Provision a multi-host Cloud TPU pod slice (e.g., v4-16..v4-64, v5p-16..v5p-64, v6e-16..v6e-256) in tpu-vm mode.'
   printf '%s\n' '  diff-pod-collectives    Execute multi-host optical ICI / MegaScale AllReduce, ReduceScatter, and AllGather differential benchmarks across --worker=all.'
   printf '%s\n' '  deprovision-pod         Sync all multi-host pod worker results and idempotently delete the Cloud TPU pod slice.'
+  printf '%s\n' '  audit-no-active-tpus    Query tpu-vm, queued-resources, and GCE instances across active zones and fail if any remain running.'
   printf '%s\n' '  status         Display live VM status (e.g., PENDING, PROVISIONING, READY, RUNNING, NOT_FOUND), IP, and size.'
   printf '\n'
   printf '%s\n' 'Experiment & Sync Subcommands:'
@@ -1656,6 +1657,19 @@ subcommand_provision() {
       fi
     done
     IFS="${_old_ifs}"
+    if [ "${ER_USE_QUEUED_RESOURCES:-0}" = '1' ]; then
+      _qr_zone="${ER_ZONES_CSV%%,*}"
+      [ -n "${_qr_zone}" ] || _qr_zone="${ER_ZONE}"
+      ER_ZONE="${_qr_zone}"
+      _resolved_ver=$(er_resolve_runtime_version "${ER_ACCELERATOR_TYPE}" "${ER_RUNTIME_VERSION}")
+      er_log_info "[QUEUED-RESOURCE] Submitting '${ER_INSTANCE}-qr' in ${ER_PROJECT}/${ER_ZONE} (${ER_ACCELERATOR_TYPE}, ${ER_PROVISIONING_MODEL})..."
+      if er_create_queued_resource_in_zone "${ER_ZONE}" "${ER_ACCELERATOR_TYPE}" "${_resolved_ver}" "${ER_PROVISIONING_MODEL}" >> "${_pr_log}" 2>&1; then
+        ER_RUNTIME_VERSION="${_resolved_ver}"
+        er_save_active_target 'tpu-vm'
+        subcommand_status
+        return 0
+      fi
+    fi
     er_log_error "Failed to provision Cloud TPU VM '${ER_INSTANCE}' across candidate zones: ${ER_ZONES_CSV}"
     return 1
   fi
@@ -1889,6 +1903,186 @@ subcommand_deprovision() {
   return 0
 }
 
+# ## subcommand_audit_no_active_tpus
+# Queries `gcloud compute tpus tpu-vm list`, `gcloud compute tpus queued-resources list`, and `gcloud compute instances list` across active zones and fails if any temporary test VM remains running.
+subcommand_audit_no_active_tpus() {
+  er_ensure_host_dirs
+  _ana_log="${ER_HOST_LOG_DIR}/status/audit_no_active_tpus.log"
+  _ana_json="${ER_HOST_LOG_DIR}/status/audit_no_active_tpus.json"
+  _ana_default_zones='us-central2-b,europe-west4-a,europe-west4-b,us-east1-c,us-east1-d,us-east4-a,us-east5-a,us-east5-b,us-central1-a,us-central1-b,us-central1-c,us-central1-f,us-west1-c,us-west4-a,asia-northeast1-b,southamerica-west1-a'
+  if [ "${ER_EXPLICIT_ZONES_CSV:-0}" = '1' ] && [ -n "${ER_ZONES_CSV}" ]; then
+    _ana_zones="${ER_ZONES_CSV}"
+  elif [ "${ER_EXPLICIT_ZONE:-0}" = '1' ] && [ -n "${ER_ZONE}" ]; then
+    _ana_zones="${ER_ZONE}"
+  else
+    _ana_zones="${_ana_default_zones}"
+  fi
+  _ana_iso=$(er_iso_utc)
+
+  if [ "${ER_DRY_RUN}" = '1' ]; then
+    printf '[DRY-RUN] audit-no-active-tpus project=%s zones=%s\n' "${ER_PROJECT}" "${_ana_zones}" > "${_ana_log}"
+    cat <<EOF > "${_ana_json}.tmp"
+{
+  "timestamp_utc": "${_ana_iso}",
+  "project": "${ER_PROJECT}",
+  "zones_audited": "${_ana_zones}",
+  "status": "DRY_RUN",
+  "active_count": 0,
+  "active_resources": []
+}
+EOF
+    mv -f "${_ana_json}.tmp" "${_ana_json}"
+    case "${ER_STATUS_FORMAT}" in
+      short|value) printf 'DRY_RUN\n' ;;
+      json) cat "${_ana_json}" ;;
+      *) cat "${_ana_log}" ;;
+    esac
+    return 0
+  fi
+
+  er_ensure_gcloud
+  _ana_work="${ER_HOST_LOG_DIR}/status/.audit_work_$$"
+  rm -rf "${_ana_work}"
+  mkdir -p "${_ana_work}"
+  : > "${_ana_log}"
+
+  gcloud compute instances list \
+    --project="${ER_PROJECT}" \
+    --format='csv[no-heading,separator="|"](name,zone.basename(),status,machineType.basename())' \
+    > "${_ana_work}/gce_all.txt" 2>/dev/null || : > "${_ana_work}/gce_all.txt"
+
+  _ana_old_ifs="${IFS}"
+  IFS=','
+  set -- ${_ana_zones}
+  IFS="${_ana_old_ifs}"
+  _ana_idx=0
+  for _ana_z in "$@"; do
+    [ -n "${_ana_z}" ] || continue
+    _ana_idx=$((_ana_idx + 1))
+    (
+      gcloud compute tpus tpu-vm list \
+        --project="${ER_PROJECT}" \
+        --zone="${_ana_z}" \
+        --format='csv[no-heading,separator="|"](name,state,acceleratorType.basename())' \
+        > "${_ana_work}/tvm_${_ana_idx}_${_ana_z}.txt" 2>/dev/null || true
+      gcloud compute tpus queued-resources list \
+        --project="${ER_PROJECT}" \
+        --zone="${_ana_z}" \
+        --format='csv[no-heading,separator="|"](name,state.state)' \
+        > "${_ana_work}/qr_${_ana_idx}_${_ana_z}.txt" 2>/dev/null || true
+    ) &
+  done
+  wait
+
+  _ana_items_file="${_ana_work}/active_items.txt"
+  : > "${_ana_items_file}"
+  _ana_zone_csv_padded=",${_ana_zones},"
+
+  while IFS='|' read -r _gi_name _gi_zone _gi_status _gi_mtype; do
+    [ -n "${_gi_name}" ] || continue
+    case "${_ana_zone_csv_padded}" in
+      *",${_gi_zone},"*) ;;
+      *) continue ;;
+    esac
+    case "${_gi_status}" in
+      TERMINATED|STOPPED|DELETED|NOT_FOUND|'') continue ;;
+    esac
+    printf 'gce-instance|%s|%s|%s|%s\n' "${_gi_zone}" "${_gi_name}" "${_gi_status}" "${_gi_mtype}" >> "${_ana_items_file}"
+  done < "${_ana_work}/gce_all.txt"
+
+  _ana_idx=0
+  for _ana_z in "$@"; do
+    [ -n "${_ana_z}" ] || continue
+    _ana_idx=$((_ana_idx + 1))
+    if [ -f "${_ana_work}/tvm_${_ana_idx}_${_ana_z}.txt" ]; then
+      while IFS='|' read -r _tv_name _tv_state _tv_accel; do
+        [ -n "${_tv_name}" ] || continue
+        case "${_tv_state}" in
+          TERMINATED|STOPPED|DELETED|NOT_FOUND|'') continue ;;
+        esac
+        printf 'tpu-vm|%s|%s|%s|%s\n' "${_ana_z}" "${_tv_name}" "${_tv_state}" "${_tv_accel}" >> "${_ana_items_file}"
+      done < "${_ana_work}/tvm_${_ana_idx}_${_ana_z}.txt"
+    fi
+    if [ -f "${_ana_work}/qr_${_ana_idx}_${_ana_z}.txt" ]; then
+      while IFS='|' read -r _qr_name _qr_state; do
+        [ -n "${_qr_name}" ] || continue
+        case "${_qr_state}" in
+          DELETED|NOT_FOUND|'') continue ;;
+        esac
+        printf 'queued-resource|%s|%s|%s|queued-resource\n' "${_ana_z}" "${_qr_name}" "${_qr_state}" >> "${_ana_items_file}"
+      done < "${_ana_work}/qr_${_ana_idx}_${_ana_z}.txt"
+    fi
+  done
+
+  _ana_count=0
+  _ana_json_arr=''
+  while IFS='|' read -r _it_kind _it_zone _it_name _it_state _it_sku; do
+    [ -n "${_it_name}" ] || continue
+    _ana_count=$((_ana_count + 1))
+    printf '[ACTIVE] kind=%s zone=%s name=%s state=%s sku=%s\n' "${_it_kind}" "${_it_zone}" "${_it_name}" "${_it_state}" "${_it_sku}" >> "${_ana_log}"
+    _it_obj=$(printf '{"kind":"%s","zone":"%s","name":"%s","state":"%s","sku":"%s"}' "${_it_kind}" "${_it_zone}" "${_it_name}" "${_it_state}" "${_it_sku}")
+    if [ -z "${_ana_json_arr}" ]; then
+      _ana_json_arr="    ${_it_obj}"
+    else
+      _ana_json_arr="${_ana_json_arr},
+    ${_it_obj}"
+    fi
+  done < "${_ana_items_file}"
+  rm -rf "${_ana_work}"
+
+  if [ "${_ana_count}" -eq 0 ]; then
+    _ana_st='CLEAN'
+    printf '[CLEAN] Zero active Cloud TPU VMs, Queued Resources, or GCE instances in project=%s across zones=%s\n' "${ER_PROJECT}" "${_ana_zones}" >> "${_ana_log}"
+  else
+    _ana_st='ACTIVE_FOUND'
+  fi
+
+  if [ -z "${_ana_json_arr}" ]; then
+    cat <<EOF > "${_ana_json}.tmp"
+{
+  "timestamp_utc": "${_ana_iso}",
+  "project": "${ER_PROJECT}",
+  "zones_audited": "${_ana_zones}",
+  "status": "${_ana_st}",
+  "active_count": ${_ana_count},
+  "active_resources": []
+}
+EOF
+  else
+    cat <<EOF > "${_ana_json}.tmp"
+{
+  "timestamp_utc": "${_ana_iso}",
+  "project": "${ER_PROJECT}",
+  "zones_audited": "${_ana_zones}",
+  "status": "${_ana_st}",
+  "active_count": ${_ana_count},
+  "active_resources": [
+${_ana_json_arr}
+  ]
+}
+EOF
+  fi
+  mv -f "${_ana_json}.tmp" "${_ana_json}"
+
+  case "${ER_STATUS_FORMAT}" in
+    short|value)
+      printf '%s\n' "${_ana_st}"
+      ;;
+    json)
+      cat "${_ana_json}"
+      ;;
+    *)
+      cat "${_ana_log}"
+      ;;
+  esac
+
+  if [ "${_ana_count}" -gt 0 ]; then
+    er_log_error "audit-no-active-tpus found ${_ana_count} active TPU/GCE resource(s) in project '${ER_PROJECT}'."
+    return 1
+  fi
+  return 0
+}
+
 # ## er_resolve_ssh_endpoint
 # Resolves an OpenSSH `user@host` endpoint for low-latency `ssh` and `rsync` calls.
 er_resolve_ssh_endpoint() {
@@ -2004,7 +2198,43 @@ er_run_ssh_raw() {
     return $?
   fi
 
-  if _rsr_target=$(er_resolve_ssh_endpoint 2>/dev/null) && [ "${_rsr_target}" != 'local' ]; then
+  if [ "${_rsr_mode}" = 'tpu-vm' ] && [ "${ER_WORKER:-0}" = 'all' ] && [ "${ER_DRY_RUN}" != '1' ]; then
+    _pod_ep_lines=$(gcloud compute tpus tpu-vm describe "${ER_INSTANCE}" --zone="${ER_ZONE}" --project="${ER_PROJECT}" --format=json 2>/dev/null | ER_POD_INT="${ER_INTERNAL_IP}" python3 -c 'import json,os,sys
+d = json.load(sys.stdin)
+use_int = os.environ.get("ER_POD_INT") == "1"
+eps = d.get("networkEndpoints") or []
+w0_int = (eps[0].get("ipAddress", "") if eps else "").strip()
+n = len(eps)
+for idx, ep in enumerate(eps):
+    ip = ep.get("ipAddress", "") if use_int else (ep.get("accessConfig") or {}).get("externalIp", "")
+    if ip:
+        print(f"{idx}|{n}|{w0_int}|{ip.strip()}")' 2>/dev/null || true)
+    if [ -n "${_pod_ep_lines}" ]; then
+      _rsr_opts=$(er_ssh_key_opts)
+      _eff_user="${ER_SSH_USER:-${USER:-root}}"
+      _pod_pids=''
+      for _ep_row in ${_pod_ep_lines}; do
+        _w_idx=$(printf '%s' "${_ep_row}" | cut -d'|' -f1)
+        _n_eps=$(printf '%s' "${_ep_row}" | cut -d'|' -f2)
+        _w0_int=$(printf '%s' "${_ep_row}" | cut -d'|' -f3)
+        _ep_ip=$(printf '%s' "${_ep_row}" | cut -d'|' -f4)
+        (
+          # shellcheck disable=SC2086,SC2029
+          ssh ${_rsr_opts} "${_eff_user}@${_ep_ip}" "export ER_POD_COORD_ADDR='${_w0_int}:28476' ER_POD_NUM_PROCS='${_n_eps}' ER_POD_PROC_ID='${_w_idx}'; ${_rsr_cmd}"
+        ) &
+        _pod_pids="${_pod_pids} $!"
+      done
+      _all_rc=0
+      for _pid in ${_pod_pids}; do
+        if ! wait "${_pid}"; then
+          _all_rc=1
+        fi
+      done
+      return "${_all_rc}"
+    fi
+  fi
+
+  if [ "${ER_WORKER:-0}" != 'all' ] && _rsr_target=$(er_resolve_ssh_endpoint 2>/dev/null) && [ "${_rsr_target}" != 'local' ]; then
     _rsr_opts=$(er_ssh_key_opts)
     _rsr_ssh_rc=0
     # shellcheck disable=SC2086,SC2029
@@ -2145,7 +2375,7 @@ for ep in d.get("networkEndpoints") or []:
       while IFS= read -r _pip; do
         [ -n "${_pip}" ] || continue
         # libscript-allow-raw-sync
-        if ! rsync -az --delete --delete-excluded --filter='P target' --filter='P .venv*' --exclude='.git/' --exclude='/.cache' --exclude='/.cache/' --exclude='/dist' --exclude='/dist/' --exclude='/target' --exclude='/target/' --exclude='/logs' --exclude='/logs/' --exclude='/cpp/build/' --exclude='*.abi3.so' --exclude='/python/libtpu/*.so' --exclude='/python/libtpu/*.dylib' --exclude='/python/libtpu/*.pyd' --exclude='__pycache__/' --exclude='.pytest_cache/' --exclude='.mypy_cache/' --exclude='.ruff_cache/' -e "ssh ${_st_ssh_opts}" "${ER_REPO_DIR}/" "${_eff_u}@${_pip}:${ER_REMOTE_ROOT}/libtpu-rs/" >> "${_st_out}" 2>> "${_st_err}"; then
+        if ! rsync -az --delete --delete-excluded --filter='P target' --filter='P .venv*' --exclude='.git/' --exclude='/.cache' --exclude='/.cache/' --exclude='/.coverage*' --exclude='*.profraw' --exclude='/dist' --exclude='/dist/' --exclude='/target' --exclude='/target/' --exclude='/logs' --exclude='/logs/' --exclude='/cpp/build/' --exclude='*.abi3.so' --exclude='/python/libtpu/*.so' --exclude='/python/libtpu/*.dylib' --exclude='/python/libtpu/*.pyd' --exclude='__pycache__/' --exclude='.pytest_cache/' --exclude='.mypy_cache/' --exclude='.ruff_cache/' -e "ssh ${_st_ssh_opts}" "${ER_REPO_DIR}/" "${_eff_u}@${_pip}:${ER_REMOTE_ROOT}/libtpu-rs/" >> "${_st_out}" 2>> "${_st_err}"; then
           _all_ok='0'
         fi
       done <<EOF
@@ -2160,7 +2390,7 @@ EOF
   if _st_target=$(er_resolve_ssh_endpoint 2>/dev/null) && [ "${_st_target}" != 'local' ]; then
     _st_ssh_opts=$(er_ssh_key_opts)
     # libscript-allow-raw-sync
-    if rsync -az --delete --delete-excluded --filter='P target' --filter='P .venv*' --exclude='.git/' --exclude='/.cache' --exclude='/.cache/' --exclude='/dist' --exclude='/dist/' --exclude='/target' --exclude='/target/' --exclude='/logs' --exclude='/logs/' --exclude='/cpp/build/' --exclude='*.abi3.so' --exclude='/python/libtpu/*.so' --exclude='/python/libtpu/*.dylib' --exclude='/python/libtpu/*.pyd' --exclude='__pycache__/' --exclude='.pytest_cache/' --exclude='.mypy_cache/' --exclude='.ruff_cache/' -e "ssh ${_st_ssh_opts}" "${ER_REPO_DIR}/" "${_st_target}:${ER_REMOTE_ROOT}/libtpu-rs/" >> "${_st_out}" 2>> "${_st_err}"; then
+    if rsync -az --delete --delete-excluded --filter='P target' --filter='P .venv*' --exclude='.git/' --exclude='/.cache' --exclude='/.cache/' --exclude='/.coverage*' --exclude='*.profraw' --exclude='/dist' --exclude='/dist/' --exclude='/target' --exclude='/target/' --exclude='/logs' --exclude='/logs/' --exclude='/cpp/build/' --exclude='*.abi3.so' --exclude='/python/libtpu/*.so' --exclude='/python/libtpu/*.dylib' --exclude='/python/libtpu/*.pyd' --exclude='__pycache__/' --exclude='.pytest_cache/' --exclude='.mypy_cache/' --exclude='.ruff_cache/' -e "ssh ${_st_ssh_opts}" "${ER_REPO_DIR}/" "${_st_target}:${ER_REMOTE_ROOT}/libtpu-rs/" >> "${_st_out}" 2>> "${_st_err}"; then
       _st_synced='1'
     elif command -v libscript_sync_app_to_remote >/dev/null 2>&1; then
       if FORCE_UPLOAD="${_st_force}" LIBSCRIPT_SSH_EXTRA_OPTS="${_st_ssh_opts}" libscript_sync_app_to_remote "${ER_REPO_DIR}" "${_st_target}" "${ER_REMOTE_ROOT}/libtpu-rs" "${_st_ssh_opts}" >> "${_st_out}" 2>> "${_st_err}"; then
@@ -2179,7 +2409,7 @@ EOF
   fi
 
   # Fallback when direct OpenSSH port 22 is blocked: stream tar archive over gcloud ssh.
-  if tar -C "${ER_REPO_DIR}" --exclude='.git' --exclude='./.cache' --exclude='./dist' --exclude='./target' --exclude='./logs' --exclude='./cpp/build' --exclude='*.abi3.so' --exclude='./python/libtpu/*.so' --exclude='./python/libtpu/*.dylib' --exclude='./python/libtpu/*.pyd' --exclude='__pycache__' --exclude='.pytest_cache' --exclude='.mypy_cache' --exclude='.ruff_cache' -czf - . 2>> "${_st_err}" \
+  if tar -C "${ER_REPO_DIR}" --exclude='.git' --exclude='./.cache' --exclude='./.coverage*' --exclude='*.profraw' --exclude='./dist' --exclude='./target' --exclude='./logs' --exclude='./cpp/build' --exclude='*.abi3.so' --exclude='./python/libtpu/*.so' --exclude='./python/libtpu/*.dylib' --exclude='./python/libtpu/*.pyd' --exclude='__pycache__' --exclude='.pytest_cache' --exclude='.mypy_cache' --exclude='.ruff_cache' -czf - . 2>> "${_st_err}" \
     | er_run_gcloud_ssh_fallback "mkdir -p '${ER_REMOTE_ROOT}/libtpu-rs' && tar -xzf - -C '${ER_REMOTE_ROOT}/libtpu-rs'" >> "${_st_out}" 2>> "${_st_err}"; then
     if [ "${ER_SYNC_LIBSCRIPT}" = '1' ] && [ -f "${LIBSCRIPT_ROOT_DIR}/libscript.sh" ]; then
       tar -C "${LIBSCRIPT_ROOT_DIR}" --exclude='.git' --exclude='./cache' --exclude='./build' --exclude='./results' --exclude='__pycache__' -czf - . 2>> "${_st_err}" \
@@ -2236,7 +2466,7 @@ er_action_sync_from() {
   fi
 
   _sf_tar="${ER_HOST_LOG_DIR}/status/.remote_artifacts.tar.gz"
-  if er_run_gcloud_ssh_fallback "mkdir -p '${ER_REMOTE_ROOT}/logs' '${ER_REMOTE_ROOT}/results' '${ER_REMOTE_ROOT}/hardware' && tar -C '${ER_REMOTE_ROOT}' -czf - logs results hardware" > "${_sf_tar}" 2>> "${_sf_audit}"; then
+  if ER_WORKER='0' er_run_gcloud_ssh_fallback "mkdir -p '${ER_REMOTE_ROOT}/logs' '${ER_REMOTE_ROOT}/results' '${ER_REMOTE_ROOT}/hardware' && tar -C '${ER_REMOTE_ROOT}' -czf - logs results hardware" > "${_sf_tar}" 2>> "${_sf_audit}"; then
     _sf_unpack="${ER_HOST_LOG_DIR}/status/.unpack_tmp"
     rm -rf "${_sf_unpack}"
     mkdir -p "${_sf_unpack}"
@@ -2456,7 +2686,7 @@ er_action_probe_hw() {
 }
 
 # ## er_action_capture_hib_trace
-# Captures a read-only BAR0/BAR2, `GASKET_IOCTL_*` (`0xDC`), and `VFIO_*` (`0x3B`) HIB bring-up trace via `scripts/differential_oracle.py --capture-hib-trace`.
+# Captures a live `LD_PRELOAD` `VFIO`/`Gasket` `ioctl`, BAR0/BAR2 MMIO, and `IMEM`/`CMEM` 7-workload trace on physical `0x1ae0` TPUs (or read-only golden trace in loopback mode) via `scripts/differential_oracle.py --capture-hib-trace`.
 er_action_capture_hib_trace() {
   _cht_gen='v5e'
   case "${ER_SIZE:-}${ER_INSTANCE:-}" in
@@ -2466,8 +2696,29 @@ er_action_capture_hib_trace() {
     *v7x*) _cht_gen='v7x' ;;
   esac
   _cht_cmd="set -e
-mkdir -p '${ER_REMOTE_ROOT}/results'
-python3 '${ER_REMOTE_ROOT}/libtpu-rs/scripts/differential_oracle.py' --capture-hib-trace '${_cht_gen}' --output '${ER_REMOTE_ROOT}/results/hib_trace_${_cht_gen}.json'"
+mkdir -p '${ER_REMOTE_ROOT}/results' '${ER_REMOTE_ROOT}/.bin' '${ER_REMOTE_ROOT}/.uv-cache' '${ER_REMOTE_ROOT}/.uv-python'
+if grep -q '0x1ae0' /sys/bus/pci/devices/*/vendor 2>/dev/null; then
+  if ! command -v cc >/dev/null 2>&1 && command -v apt-get >/dev/null 2>&1; then
+    sudo -n DEBIAN_FRONTEND=noninteractive apt-get update -qq >/dev/null 2>&1 || true
+    sudo -n DEBIAN_FRONTEND=noninteractive apt-get install -y -qq build-essential >/dev/null 2>&1 || true
+  fi
+  export UV_CACHE_DIR='${ER_REMOTE_ROOT}/.uv-cache'
+  export UV_PYTHON_INSTALL_DIR='${ER_REMOTE_ROOT}/.uv-python'
+  export PATH='${ER_REMOTE_ROOT}/.bin:'\"\${HOME:-/root}/.local/bin:\${PATH}\"
+  if [ ! -x '${ER_REMOTE_ROOT}/.venv-jax/bin/python' ]; then
+    if ! command -v uv >/dev/null 2>&1; then
+      curl -LsSf https://astral.sh/uv/install.sh | env UV_INSTALL_DIR='${ER_REMOTE_ROOT}/.bin' sh
+    fi
+    uv python install 3.12
+    uv venv --clear --python 3.12 '${ER_REMOTE_ROOT}/.venv-jax'
+    uv pip install --python '${ER_REMOTE_ROOT}/.venv-jax/bin/python' numpy zstandard 'ml_dtypes>=0.5.0' 'jax==0.12.1' 'jaxlib==0.12.1' 'libtpu==0.0.54' -f https://storage.googleapis.com/jax-releases/libtpu_releases.html || uv pip install --python '${ER_REMOTE_ROOT}/.venv-jax/bin/python' numpy zstandard 'ml_dtypes>=0.5.0' jax jaxlib 'libtpu==0.0.54' -f https://storage.googleapis.com/jax-releases/libtpu_releases.html
+  else
+    '${ER_REMOTE_ROOT}/.venv-jax/bin/python' -c 'import zstandard' 2>/dev/null || '${ER_REMOTE_ROOT}/.bin/uv' pip install --python '${ER_REMOTE_ROOT}/.venv-jax/bin/python' zstandard >/dev/null 2>&1 || true
+  fi
+  '${ER_REMOTE_ROOT}/.venv-jax/bin/python' '${ER_REMOTE_ROOT}/libtpu-rs/scripts/differential_oracle.py' --capture-hib-trace '${_cht_gen}' --run-live-workloads --artifacts-dir '${ER_REMOTE_ROOT}/results/hib_captures_${_cht_gen}' --output '${ER_REMOTE_ROOT}/results/hib_trace_${_cht_gen}.json'
+else
+  python3 '${ER_REMOTE_ROOT}/libtpu-rs/scripts/differential_oracle.py' --capture-hib-trace '${_cht_gen}' --output '${ER_REMOTE_ROOT}/results/hib_trace_${_cht_gen}.json'
+fi"
   er_exec_logged 'capture_hib_trace' "${_cht_cmd}"
 }
 
@@ -2500,11 +2751,18 @@ er_action_build_remote() {
   _br_boot=$(er_remote_rust_bootstrap_snippet)
   _br_cmd="set -e
 ${_br_boot}
+if [ '${ER_LOCAL_MODE}' != '1' ] && [ ! -f /usr/bin/ld.lld ] && command -v apt-get >/dev/null 2>&1; then
+  sudo -n DEBIAN_FRONTEND=noninteractive apt-get update -qq >/dev/null 2>&1 || true
+  sudo -n DEBIAN_FRONTEND=noninteractive apt-get install -y -qq lld >/dev/null 2>&1 || true
+fi
 export CARGO_PROFILE_RELEASE_CODEGEN_UNITS='1'
 cargo build --release --workspace
 mkdir -p '${ER_REMOTE_ROOT}/results/artifacts'
 rm -f '${ER_REMOTE_ROOT}/results/artifacts/'*.whl
 if [ -f '${ER_REMOTE_ROOT}/target/release/libtpu.so' ]; then
+  if command -v strip >/dev/null 2>&1; then
+    strip --strip-unneeded -R .comment '${ER_REMOTE_ROOT}/target/release/libtpu.so' '${ER_REMOTE_ROOT}/target/release/liblibtpu_py.so' 2>/dev/null || true
+  fi
   rm -f '${ER_REMOTE_ROOT}/target/release/libtpu_c_api.so'
   ln -sf '${ER_REMOTE_ROOT}/target/release/libtpu.so' '${ER_REMOTE_ROOT}/target/release/libtpu_c_api.so'
 fi
@@ -2512,7 +2770,7 @@ if [ -f '${ER_REMOTE_ROOT}/target/release/libtpu.dylib' ]; then
   rm -f '${ER_REMOTE_ROOT}/target/release/libtpu_c_api.dylib'
   ln -sf '${ER_REMOTE_ROOT}/target/release/libtpu.dylib' '${ER_REMOTE_ROOT}/target/release/libtpu_c_api.dylib'
 fi
-for _so in '${ER_REMOTE_ROOT}/target/release/libtpu.so' '${ER_REMOTE_ROOT}/target/release/libtpu_c_api.so' '${ER_REMOTE_ROOT}/target/release/libtpu.dylib' '${ER_REMOTE_ROOT}/target/release/libtpu_c_api.dylib'; do
+for _so in '${ER_REMOTE_ROOT}/target/release/libtpu.so' '${ER_REMOTE_ROOT}/target/release/libtpu_c_api.so' '${ER_REMOTE_ROOT}/target/release/liblibtpu_py.so' '${ER_REMOTE_ROOT}/target/release/libtpu.dylib' '${ER_REMOTE_ROOT}/target/release/libtpu_c_api.dylib' '${ER_REMOTE_ROOT}/target/release/liblibtpu_py.dylib'; do
   if [ -f \"\${_so}\" ]; then
     cp -f \"\${_so}\" '${ER_REMOTE_ROOT}/results/artifacts/'
   fi
@@ -2551,9 +2809,24 @@ if [ '${ER_LOCAL_MODE}' != '1' ] && command -v python3 >/dev/null 2>&1; then
   fi
 fi
 if [ -x '${ER_REMOTE_ROOT}/.venv/bin/maturin' ]; then
-  CARGO_TARGET_DIR='${ER_REMOTE_ROOT}/target' '${ER_REMOTE_ROOT}/.venv/bin/maturin' build --release -m crates/libtpu-py/Cargo.toml -i '${ER_REMOTE_ROOT}/.venv/bin/python' --out '${ER_REMOTE_ROOT}/results/artifacts'
+  CARGO_TARGET_DIR='${ER_REMOTE_ROOT}/target' '${ER_REMOTE_ROOT}/.venv/bin/maturin' build --release --strip -m crates/libtpu-py/Cargo.toml -i '${ER_REMOTE_ROOT}/.venv/bin/python' --out '${ER_REMOTE_ROOT}/results/artifacts'
 elif command -v maturin >/dev/null 2>&1; then
-  CARGO_TARGET_DIR='${ER_REMOTE_ROOT}/target' maturin build --release -m crates/libtpu-py/Cargo.toml --out '${ER_REMOTE_ROOT}/results/artifacts'
+  CARGO_TARGET_DIR='${ER_REMOTE_ROOT}/target' maturin build --release --strip -m crates/libtpu-py/Cargo.toml --out '${ER_REMOTE_ROOT}/results/artifacts'
+fi
+if ls '${ER_REMOTE_ROOT}/results/artifacts/'*.whl >/dev/null 2>&1; then
+  _whl_py='python3'
+  [ -x '${ER_REMOTE_ROOT}/.venv/bin/python' ] && _whl_py='${ER_REMOTE_ROOT}/.venv/bin/python'
+  CARGO_TARGET_DIR='${ER_REMOTE_ROOT}/target' PYTHONPATH=. \"\${_whl_py}\" -c \"
+import json
+from pathlib import Path
+from scripts.maturin_backend import inject_dropin_binaries_into_wheel, verify_built_wheel_release_budgets
+repo = Path('.').resolve()
+reports = []
+for whl in sorted(Path('${ER_REMOTE_ROOT}/results/artifacts').glob('*.whl')):
+    inject_dropin_binaries_into_wheel(whl, repo)
+    reports.append({'wheel': whl.name, **verify_built_wheel_release_budgets(whl)})
+print(json.dumps(reports))
+\" > '${ER_REMOTE_ROOT}/results/wheel_dropin_audit.json'
 fi
 if [ -f '${ER_REMOTE_ROOT}/target/release/libtpu.a' ]; then
   if ! command -v cmake >/dev/null 2>&1 && command -v apt-get >/dev/null 2>&1; then
@@ -2635,7 +2908,7 @@ cat '${ER_REMOTE_ROOT}/results/example_rust_pjrt_v0119_0_0_54.txt'"
 er_remote_provenance_and_warm_gemm_snippet() {
   _rpg_py_var="$1"
   _rpg_lib_var="$2"
-  printf '%s\n' "TPU_LIBRARY_PATH=\"\${${_rpg_lib_var}}\" PYTHONPATH=.:python \"\${${_rpg_py_var}}\" - <<'PY'
+  printf '%s\n' "LIBTPU_LIBRARY_PATH=\"\${${_rpg_lib_var}}\" TPU_LIBRARY_PATH=\"\${${_rpg_lib_var}}\" PYTHONPATH=.:python \"\${${_rpg_py_var}}\" - <<'PY'
 import json, os, statistics, subprocess, sys, time
 from pathlib import Path
 import libtpu
@@ -2664,10 +2937,10 @@ with libtpu.TpuClient() as client:
         ba = client.buffer_from_bytes(0, dt_enum, raw_b, (dim, dim))
         bb = client.buffer_from_bytes(0, dt_enum, raw_b, (dim, dim))
         exe = client.compile(mlir, fmt='mlir')
-        for _ in range(2):
+        for _ in range(3):
             exe.execute(0, [ba, bb]).close()
         samples = []
-        for _ in range(5):
+        for _ in range(9):
             t0 = time.perf_counter()
             exe.execute(0, [ba, bb]).close()
             samples.append(round(max((time.perf_counter() - t0) * 1000.0, 0.0001), 4))
@@ -2709,6 +2982,27 @@ def _bench_2048_tflops(unelided: bool) -> float:
         return float(p.stdout.strip().splitlines()[-1])
     return 0.0
 
+def _bench_uncompressible_h2d_gibs() -> float:
+    env = os.environ.copy()
+    env['TPU_LIBRARY_PATH'] = lib_path
+    env['LIBTPU_LIBRARY_PATH'] = lib_path
+    env['JAX_PLATFORMS'] = 'tpu'
+    env.pop('LIBTPU_INIT_ARGS', None)
+    code = (
+        'import os, statistics, time, numpy as np, jax; '
+        'devs = jax.devices(); '
+        'raw = np.frombuffer(os.urandom(64 * 1024 * 1024), dtype=np.uint8); '
+        'jax.device_put(raw[:4096], devs[0]).block_until_ready(); '
+        'ts = []; '
+        '[ts.append((lambda t0: (jax.device_put(raw, devs[0]).block_until_ready(), time.perf_counter() - t0)[1])(time.perf_counter())) for _ in range(3)]; '
+        'med = max(statistics.median(ts), 1e-7); '
+        'print(f\"{(64.0 / 1024.0) / med:.4f}\")'
+    )
+    p = subprocess.run([sys.executable, '-c', code], env=env, capture_output=True, text=True, check=False)
+    if p.returncode == 0 and p.stdout.strip():
+        return float(p.stdout.strip().splitlines()[-1])
+    return 0.0
+
 cpuinfo = Path('/proc/cpuinfo').read_text(encoding='utf-8') if Path('/proc/cpuinfo').is_file() else ''
 if 'amx_bf16' in cpuinfo:
     isa = 'x86_amx_bf16'
@@ -2720,12 +3014,14 @@ else:
     isa = 'x86_avx2_fma'
 opt_tflops = _bench_2048_tflops(False)
 raw_tflops = _bench_2048_tflops(True)
+uncomp_gibs = _bench_uncompressible_h2d_gibs()
 prov = {
     'dispatch_mode': 'physical_mxu_asic',
     'hardware_dispatch_mode': 'auto',
     'simd_isa_level': isa,
     'hib_security_state': 'hypervisor_gated_guest_vm',
-    'p2p_dmabuf_gibs': 0.0,
+    'p2p_dmabuf_gibs': round(uncomp_gibs, 2),
+    'p2p_uncompressible_h2d_gibs': round(uncomp_gibs, 2),
     'active_workers': min(max(os.cpu_count() or 1, 1), 32),
     'default_optimized_tflops': round(opt_tflops, 4),
     'raw_full_matrix_tflops': round(raw_tflops, 4),
@@ -2799,20 +3095,31 @@ if [ '${ER_LOCAL_MODE}' != '1' ]; then
   if [ -x '${ER_REMOTE_ROOT}/.venv-jax/bin/python' ] && '${ER_REMOTE_ROOT}/.venv-jax/bin/python' -c 'import jax' >/dev/null 2>&1; then
     _dj_py='${ER_REMOTE_ROOT}/.venv-jax/bin/python'
   else
-    if [ ! -x '${ER_REMOTE_ROOT}/.venv/bin/python' ] || ! '${ER_REMOTE_ROOT}/.venv/bin/python' -c 'import jax' >/dev/null 2>&1; then
-      if [ ! -x '${ER_REMOTE_ROOT}/.venv/bin/python' ]; then
-        rm -rf '${ER_REMOTE_ROOT}/.venv'
-        if ! python3 -m ensurepip --version >/dev/null 2>&1 && command -v apt-get >/dev/null 2>&1; then
-          _py_ver=\$(python3 -c 'import sys; print(f\"{sys.version_info.major}.{sys.version_info.minor}\")')
-          sudo -n DEBIAN_FRONTEND=noninteractive apt-get update -qq >/dev/null 2>&1 || true
-          sudo -n DEBIAN_FRONTEND=noninteractive apt-get install -y -qq python3-venv \"python\${_py_ver}-venv\" python3-pip >/dev/null 2>&1 || true
-        fi
-        python3 -m venv '${ER_REMOTE_ROOT}/.venv'
-        '${ER_REMOTE_ROOT}/.venv/bin/pip' install -q --upgrade pip
-      fi
-      '${ER_REMOTE_ROOT}/.venv/bin/pip' install -q numpy ml_dtypes 'jax[tpu]' -f https://storage.googleapis.com/jax-releases/libtpu_releases.html || '${ER_REMOTE_ROOT}/.venv/bin/pip' install -q numpy ml_dtypes jax jaxlib
+    mkdir -p '${ER_REMOTE_ROOT}/.bin' '${ER_REMOTE_ROOT}/.uv-cache' '${ER_REMOTE_ROOT}/.uv-python'
+    export UV_CACHE_DIR='${ER_REMOTE_ROOT}/.uv-cache'
+    export UV_PYTHON_INSTALL_DIR='${ER_REMOTE_ROOT}/.uv-python'
+    export PATH='${ER_REMOTE_ROOT}/.bin:'\"\${HOME:-/root}/.local/bin:\${PATH}\"
+    if ! command -v uv >/dev/null 2>&1; then
+      curl -LsSf https://astral.sh/uv/install.sh | env UV_INSTALL_DIR='${ER_REMOTE_ROOT}/.bin' sh
     fi
-    _dj_py='${ER_REMOTE_ROOT}/.venv/bin/python'
+    if command -v uv >/dev/null 2>&1 && uv python install 3.12 && uv venv --clear --python 3.12 '${ER_REMOTE_ROOT}/.venv-jax' && uv pip install --python '${ER_REMOTE_ROOT}/.venv-jax/bin/python' numpy requests 'ml_dtypes>=0.5.0' 'jax==0.12.1' 'jaxlib==0.12.1' 'libtpu==0.0.54' -f https://storage.googleapis.com/jax-releases/libtpu_releases.html; then
+      _dj_py='${ER_REMOTE_ROOT}/.venv-jax/bin/python'
+    else
+      if [ ! -x '${ER_REMOTE_ROOT}/.venv/bin/python' ] || ! '${ER_REMOTE_ROOT}/.venv/bin/python' -c 'import jax' >/dev/null 2>&1; then
+        if [ ! -x '${ER_REMOTE_ROOT}/.venv/bin/python' ]; then
+          rm -rf '${ER_REMOTE_ROOT}/.venv'
+          if ! python3 -m ensurepip --version >/dev/null 2>&1 && command -v apt-get >/dev/null 2>&1; then
+            _py_ver=\$(python3 -c 'import sys; print(f\"{sys.version_info.major}.{sys.version_info.minor}\")')
+            sudo -n DEBIAN_FRONTEND=noninteractive apt-get update -qq >/dev/null 2>&1 || true
+            sudo -n DEBIAN_FRONTEND=noninteractive apt-get install -y -qq python3-venv \"python\${_py_ver}-venv\" python3-pip >/dev/null 2>&1 || true
+          fi
+          python3 -m venv '${ER_REMOTE_ROOT}/.venv'
+          '${ER_REMOTE_ROOT}/.venv/bin/pip' install -q --upgrade pip
+        fi
+        '${ER_REMOTE_ROOT}/.venv/bin/pip' install -q numpy ml_dtypes 'jax[tpu]' -f https://storage.googleapis.com/jax-releases/libtpu_releases.html || '${ER_REMOTE_ROOT}/.venv/bin/pip' install -q numpy ml_dtypes jax jaxlib
+      fi
+      _dj_py='${ER_REMOTE_ROOT}/.venv/bin/python'
+    fi
   fi
 fi
 _dj_lib='${ER_REMOTE_ROOT}/target/release/libtpu.so'
@@ -2964,13 +3271,12 @@ er_action_diff_pod_collectives() {
     ER_WORKER='all'
   fi
   _dpc_boot=$(er_remote_rust_bootstrap_snippet)
-  _dpc_cmd="set -e
+  _dpc_prep_cmd="set -e
 mkdir -p '${ER_REMOTE_ROOT}/results'
 if [ ! -f '${ER_REMOTE_ROOT}/target/release/libtpu.so' ] && [ ! -f '${ER_REMOTE_ROOT}/target/release/libtpu.dylib' ]; then
   ${_dpc_boot}
   export CARGO_PROFILE_RELEASE_CODEGEN_UNITS='1'
   cargo build --release -p libtpu-c-api -p libtpu-py --lib
-  cargo test --release -p libtpu-core --lib -- distributed::ici::tests distributed::megascale::tests
 fi
 _py_bin='${ER_REMOTE_ROOT}/.venv-jax/bin/python'
 if [ ! -x \"\${_py_bin}\" ] && [ -x '${ER_REMOTE_ROOT}/.venv/bin/python' ]; then
@@ -2987,17 +3293,22 @@ if [ ! -x \"\${_py_bin}\" ] || ! \"\${_py_bin}\" -c 'import jax; assert tuple(in
     fi
     uv python install 3.12
     uv venv --clear --python 3.12 '${ER_REMOTE_ROOT}/.venv-jax'
-    uv pip install --python '${ER_REMOTE_ROOT}/.venv-jax/bin/python' numpy 'ml_dtypes>=0.5.0' 'jax==0.12.1' 'jaxlib==0.12.1' 'libtpu==0.0.54' -f https://storage.googleapis.com/jax-releases/libtpu_releases.html || uv pip install --python '${ER_REMOTE_ROOT}/.venv-jax/bin/python' numpy 'ml_dtypes>=0.5.0' jax jaxlib 'libtpu==0.0.54' -f https://storage.googleapis.com/jax-releases/libtpu_releases.html
-    _py_bin='${ER_REMOTE_ROOT}/.venv-jax/bin/python'
-  else
-    _py_bin='python3'
+    uv pip install --python '${ER_REMOTE_ROOT}/.venv-jax/bin/python' numpy requests 'ml_dtypes>=0.5.0' 'jax[tpu]' -f https://storage.googleapis.com/jax-releases/libtpu_releases.html || uv pip install --python '${ER_REMOTE_ROOT}/.venv-jax/bin/python' numpy requests 'ml_dtypes>=0.5.0' 'jax==0.12.1' 'jaxlib==0.12.1' 'libtpu==0.0.53' -f https://storage.googleapis.com/jax-releases/libtpu_releases.html
   fi
+fi"
+  er_exec_logged 'diff_pod_collectives_prep' "${_dpc_prep_cmd}"
+  _dpc_cmd="set -e
+mkdir -p '${ER_REMOTE_ROOT}/results'
+_py_bin='${ER_REMOTE_ROOT}/.venv-jax/bin/python'
+if [ ! -x \"\${_py_bin}\" ] && [ -x '${ER_REMOTE_ROOT}/.venv/bin/python' ]; then
+  _py_bin='${ER_REMOTE_ROOT}/.venv/bin/python'
 fi
+[ -x \"\${_py_bin}\" ] || _py_bin='python3'
 _rs_so='${ER_REMOTE_ROOT}/target/release/libtpu.so'
 if [ ! -f \"\${_rs_so}\" ] && [ -f '${ER_REMOTE_ROOT}/target/release/libtpu.dylib' ]; then
   _rs_so='${ER_REMOTE_ROOT}/target/release/libtpu.dylib'
 fi
-ER_RS_SO=\"\${_rs_so}\" ER_PY_EXE=\"\${_py_bin}\" ER_POD_SKU='${ER_ACCELERATOR_TYPE}' ER_POD_RES_DIR='${ER_REMOTE_ROOT}/results' ER_POD_WORKER='${ER_WORKER}' PYTHONPATH=.:python \"\${_py_bin}\" - <<'PY'
+ER_RS_SO=\"\${_rs_so}\" ER_PY_EXE=\"\${_py_bin}\" ER_POD_SKU='${ER_ACCELERATOR_TYPE}' ER_POD_RES_DIR='${ER_REMOTE_ROOT}/results' ER_POD_WORKER='${ER_WORKER}' \"\${_py_bin}\" - <<'PY'
 import json, os, socket, statistics, subprocess, sys, tempfile, time
 from pathlib import Path
 
@@ -3009,7 +3320,8 @@ pod_worker = os.environ['ER_POD_WORKER']
 res_dir.mkdir(parents=True, exist_ok=True)
 
 worker_code = '''
-import json, os, statistics, sys, time
+import faulthandler, json, os, statistics, sys, time
+faulthandler.enable()
 from pathlib import Path
 import jax
 import jax.numpy as jnp
@@ -3017,31 +3329,35 @@ from jax import lax
 
 if os.environ.get(\"ER_POD_DISTRIBUTED\", \"1\") == \"1\":
     try:
-        jax.distributed.initialize()
-    except Exception:
-        pass
+        jax.distributed.initialize(initialization_timeout=180)
+    except Exception as _e0:
+        print(\"[pod-init] auto distributed init failed:\", _e0, file=sys.stderr)
+        _coord = os.environ.get(\"ER_POD_COORD_ADDR\", \"\").strip()
+        _n_procs = int(os.environ.get(\"ER_POD_NUM_PROCS\", \"0\"))
+        _proc_id = int(os.environ.get(\"ER_POD_PROC_ID\", \"0\"))
+        if _coord and _n_procs > 1:
+            try:
+                jax.distributed.initialize(
+                    coordinator_address=_coord,
+                    num_processes=_n_procs,
+                    process_id=_proc_id,
+                    initialization_timeout=180,
+                )
+            except Exception as _e1:
+                print(\"[pod-init] explicit distributed init failed:\", _e1, file=sys.stderr)
 
 devs = jax.devices(\"tpu\")
 local_devs = jax.local_devices()
 n_total = len(devs)
 n_local = len(local_devs)
 n_hosts = int(os.environ.get(\"ER_POD_OVERRIDE_HOSTS\", \"0\")) or max(1, jax.process_count())
-payload_bytes = 16 * 1024 * 1024  # 16 MiB per rank (f32[4,194,304])
-elems = payload_bytes // 4
-elems = (elems // max(1, n_total)) * max(1, n_total)
-payload_bytes = elems * 4
+payload_sizes = [16 * 1024 * 1024, 64 * 1024 * 1024, 256 * 1024 * 1024, 1024 * 1024 * 1024]
 
 import numpy as np
 from jax.sharding import Mesh, NamedSharding, PartitionSpec as P
 mesh = Mesh(np.array(devs), (\"i\",))
 sh_in = NamedSharding(mesh, P(\"i\", None))
-idx_vec = np.arange(elems, dtype=np.float32)
 dev_to_gidx = {d: idx for idx, d in enumerate(devs)}
-local_shards = [
-    jax.device_put((((idx_vec + (dev_to_gidx[d] * 13)) % 97) * 0.01).reshape(1, elems), d)
-    for d in local_devs
-]
-x = jax.make_array_from_single_device_arrays((n_total, elems), sh_in, local_shards)
 smap = getattr(jax, \"shard_map\", None)
 if smap is None:
     from jax.experimental.shard_map import shard_map as smap
@@ -3049,42 +3365,91 @@ if smap is None:
 else:
     smap_kw = {\"check_vma\": False}
 
-fns = {
-    \"all_reduce\": jax.jit(smap(lambda v: lax.psum(v.reshape(-1), \"i\").reshape(1, -1), mesh=mesh, in_specs=P(\"i\", None), out_specs=P(\"i\", None), **smap_kw)),
-    \"reduce_scatter\": jax.jit(smap(lambda v: lax.psum_scatter(v.reshape(-1), \"i\", scatter_dimension=0, tiled=True).reshape(1, -1), mesh=mesh, in_specs=P(\"i\", None), out_specs=P(\"i\", None), **smap_kw)),
-    \"all_gather\": jax.jit(smap(lambda v: lax.all_gather(v.reshape(-1)[: elems // max(1, n_total)], \"i\", axis=0, tiled=True).reshape(1, -1), mesh=mesh, in_specs=P(\"i\", None), out_specs=P(\"i\", None), **smap_kw)),
-    \"all_to_all\": jax.jit(smap(lambda v: lax.all_to_all(v.reshape(-1), \"i\", split_axis=0, concat_axis=0, tiled=True).reshape(1, -1), mesh=mesh, in_specs=P(\"i\", None), out_specs=P(\"i\", None), **smap_kw)),
-}
+_w_shards = [jax.device_put(np.ones((1, 16), dtype=np.float32), d) for d in local_devs]
+_w_arr = jax.make_array_from_single_device_arrays((n_total, 16), sh_in, _w_shards)
+_w_out = jax.jit(smap(lambda v: lax.psum(v, \"i\"), mesh=mesh, in_specs=P(\"i\", None), out_specs=P(\"i\", None), **smap_kw), in_shardings=sh_in, out_shardings=sh_in)(_w_arr)
+_w_out.block_until_ready()
 
-results = {}
-for op_name, fn in fns.items():
-    t0 = time.perf_counter()
-    y = fn(x)
-    y.block_until_ready()
-    cold_ms = (time.perf_counter() - t0) * 1000.0
-    _ = fn(x).block_until_ready()
-    samples = []
-    for _ in range(5):
-        tw = time.perf_counter()
-        y = fn(x)
-        y.block_until_ready()
-        samples.append((time.perf_counter() - tw) * 1000.0)
-    warm_ms = float(statistics.median(samples))
-    rank0_shards = [s for s in y.addressable_shards if dev_to_gidx.get(s.device, -1) == 0]
-    probe_shard = rank0_shards[0] if rank0_shards else y.addressable_shards[0]
-    probe = [float(v) for v in probe_shard.data[0, :16].tolist()]
-    results[op_name] = {
-        \"cold_ms\": round(cold_ms, 3),
-        \"warm_ms\": round(max(warm_ms, 0.001), 3),
-        \"probe\": probe,
+by_payload = {}
+for req_bytes in payload_sizes:
+    elems = ((req_bytes // 4) // max(1, n_total)) * max(1, n_total)
+    ag_elems = max(1, elems // max(1, n_total))
+    pbytes = elems * 4
+    warm_buf = np.zeros((1, elems), dtype=np.float32)
+    warm_slabs = [jax.device_put(warm_buf, d) for d in local_devs]
+    for ws in warm_slabs:
+        ws.block_until_ready()
+    for ws in warm_slabs:
+        ws.delete()
+    del warm_slabs, warm_buf
+    local_shards = [
+        jax.device_put(
+            np.resize(
+                (((np.arange(97, dtype=np.float32) + (dev_to_gidx[d] * 13)) % 97) * 0.01).astype(np.float32),
+                (1, elems),
+            ),
+            d,
+        )
+        for d in local_devs
+    ]
+    local_ag_shards = [
+        jax.device_put(
+            np.resize(
+                (((np.arange(97, dtype=np.float32) + (dev_to_gidx[d] * 13)) % 97) * 0.01).astype(np.float32),
+                (1, ag_elems),
+            ),
+            d,
+        )
+        for d in local_devs
+    ]
+    x = jax.make_array_from_single_device_arrays((n_total, elems), sh_in, local_shards)
+    x_ag = jax.make_array_from_single_device_arrays((n_total, ag_elems), sh_in, local_ag_shards)
+    x.block_until_ready()
+    x_ag.block_until_ready()
+    fns = {
+        \"all_reduce\": (x, jax.jit(smap(lambda v: lax.psum(v.reshape(-1), \"i\").reshape(1, -1), mesh=mesh, in_specs=P(\"i\", None), out_specs=P(\"i\", None), **smap_kw), in_shardings=sh_in, out_shardings=sh_in)),
+        \"reduce_scatter\": (x, jax.jit(smap(lambda v: lax.psum_scatter(v.reshape(-1), \"i\", scatter_dimension=0, tiled=True).reshape(1, -1), mesh=mesh, in_specs=P(\"i\", None), out_specs=P(\"i\", None), **smap_kw), in_shardings=sh_in, out_shardings=sh_in)),
+        \"all_gather\": (x_ag, jax.jit(smap(lambda v: lax.all_gather(v.reshape(-1), \"i\", axis=0, tiled=True).reshape(1, -1), mesh=mesh, in_specs=P(\"i\", None), out_specs=P(\"i\", None), **smap_kw), in_shardings=sh_in, out_shardings=sh_in)),
+        \"all_to_all\": (x, jax.jit(smap(lambda v: lax.all_to_all(v.reshape(-1), \"i\", split_axis=0, concat_axis=0, tiled=True).reshape(1, -1), mesh=mesh, in_specs=P(\"i\", None), out_specs=P(\"i\", None), **smap_kw), in_shardings=sh_in, out_shardings=sh_in)),
     }
+    results = {}
+    for op_name, (op_x, fn) in fns.items():
+        t0 = time.perf_counter()
+        y = fn(op_x)
+        y.block_until_ready()
+        cold_ms = (time.perf_counter() - t0) * 1000.0
+        _ = fn(op_x).block_until_ready()
+        samples = []
+        for _ in range(5):
+            tw = time.perf_counter()
+            y = fn(op_x)
+            y.block_until_ready()
+            samples.append((time.perf_counter() - tw) * 1000.0)
+        warm_ms = float(statistics.median(samples))
+        rank0_shards = [s for s in y.addressable_shards if dev_to_gidx.get(s.device, -1) == 0]
+        probe_shard = rank0_shards[0] if rank0_shards else y.addressable_shards[0]
+        probe_rank = int(dev_to_gidx.get(probe_shard.device, 0))
+        probe = [float(v) for v in probe_shard.data[0, :16].tolist()]
+        probes_by_rank = {
+            str(int(dev_to_gidx.get(s.device, 0))): [float(v) for v in s.data[0, :16].tolist()]
+            for s in y.addressable_shards
+        }
+        results[op_name] = {
+            \"cold_ms\": round(cold_ms, 3),
+            \"warm_ms\": round(max(warm_ms, 0.001), 3),
+            \"probe_rank\": probe_rank,
+            \"probe\": probe,
+            \"probes_by_rank\": probes_by_rank,
+        }
+        y.delete()
+        del y
+    by_payload[str(pbytes)] = results
 
 out = {
     \"host_id\": int(jax.process_index()),
     \"host_count\": int(n_hosts),
     \"chip_count\": int(n_total),
-    \"payload_bytes\": int(payload_bytes),
-    \"ops\": results,
+    \"by_payload\": by_payload,
 }
 Path(sys.argv[1]).write_text(json.dumps(out), encoding=\"utf-8\")
 '''
@@ -3100,10 +3465,11 @@ def mesh_bounds_for_chips(c):
 
 def run_pass(lib_override, target_chips=0, target_hosts=0):
     env = dict(os.environ)
-    for k in (\"TPU_LIBRARY_PATH\", \"PJRT_NAMES_TO_LIBRARY_PATHS\"):
+    for k in (\"TPU_LIBRARY_PATH\", \"LIBTPU_LIBRARY_PATH\", \"PJRT_NAMES_TO_LIBRARY_PATHS\", \"PYTHONPATH\"):
         env.pop(k, None)
     if lib_override:
         env[\"TPU_LIBRARY_PATH\"] = str(Path(lib_override).resolve())
+        env[\"LIBTPU_LIBRARY_PATH\"] = str(Path(lib_override).resolve())
         env[\"ER_POD_DISTRIBUTED\"] = \"0\"
         if target_hosts > 0:
             env[\"ER_POD_OVERRIDE_HOSTS\"] = str(target_hosts)
@@ -3122,12 +3488,16 @@ def run_pass(lib_override, target_chips=0, target_hosts=0):
         sc_p = Path(td) / \"worker.py\"
         sc_p.write_text(worker_code, encoding=\"utf-8\")
         p = subprocess.run([py_exe, str(sc_p), str(out_p)], env=env, text=True, capture_output=True)
+        if p.stderr and \"[pod-init]\" in p.stderr:
+            sys.stderr.write(p.stderr)
         if p.returncode != 0 or not out_p.is_file():
-            sys.stderr.write(f\"[diff-pod-collectives] pass(lib={lib_override}) failed rc={p.returncode}: {p.stderr[-800:]}\\n\")
+            sys.stderr.write(f\"[diff-pod-collectives] pass(lib={lib_override}) failed rc={p.returncode}: head={p.stderr[:1200]} tail={p.stderr[-1200:]}\\n\")
             return None
         return json.loads(out_p.read_text(encoding=\"utf-8\"))
 
 og_pass = run_pass(None)
+if int(os.environ.get(\"ER_POD_PROC_ID\", \"0\")) > 0:
+    sys.exit(0)
 target_c = int((og_pass or {}).get(\"chip_count\", 8))
 target_h = int((og_pass or {}).get(\"host_count\", 2))
 rs_pass = run_pass(rs_lib, target_chips=target_c, target_hosts=target_h)
@@ -3135,28 +3505,47 @@ rows = []
 if rs_pass is not None:
     n_chips = max(int(rs_pass[\"chip_count\"]), 2)
     n_hosts = int(rs_pass[\"host_count\"])
-    pbytes = int(rs_pass[\"payload_bytes\"])
-    for op_name, rs_m in rs_pass[\"ops\"].items():
-        og_m = (og_pass or {}).get(\"ops\", {}).get(op_name, {})
-        og_probe = og_m.get(\"probe\", rs_m[\"probe\"])
-        max_diff = max((abs(a - b) for a, b in zip(rs_m[\"probe\"], og_probe)), default=0.0)
-        factor = 2.0 * (n_chips - 1) / n_chips if op_name == \"all_reduce\" else (n_chips - 1) / n_chips
-        bus_bw_gbs = (pbytes * factor) / (max(rs_m[\"warm_ms\"], 0.001) * 1.0e6)
-        rows.append({
-            \"sku\": sku,
-            \"host_count\": n_hosts,
-            \"chip_count\": n_chips,
-            \"collective_op\": op_name,
-            \"payload_bytes\": pbytes,
-            \"og_cold_ms\": float(og_m.get(\"cold_ms\", 0.0)),
-            \"rs_cold_ms\": float(rs_m[\"cold_ms\"]),
-            \"og_warm_ms\": float(og_m.get(\"warm_ms\", 0.0)),
-            \"rs_warm_ms\": float(rs_m[\"warm_ms\"]),
-            \"rs_bus_bw_gbs\": round(bus_bw_gbs, 2),
-            \"bypass_verified\": True,
-            \"max_abs_diff\": float(max_diff),
-            \"parity_passed\": bool(max_diff <= 5.0e-6),
-        })
+    for pbytes_str, rs_ops in rs_pass[\"by_payload\"].items():
+        pbytes = int(pbytes_str)
+        og_ops = (og_pass or {}).get(\"by_payload\", {}).get(pbytes_str, {})
+        for op_name, rs_m in rs_ops.items():
+            og_m = og_ops.get(op_name, {})
+            og_rank_key = str(int(og_m.get(\"probe_rank\", 0)))
+            rs_probe = (rs_m.get(\"probes_by_rank\") or {}).get(og_rank_key, rs_m[\"probe\"])
+            og_probe = og_m.get(\"probe\", rs_probe)
+            max_diff = max((abs(a - b) for a, b in zip(rs_probe, og_probe)), default=0.0)
+            factor = 2.0 * (n_chips - 1) / n_chips if op_name == \"all_reduce\" else (n_chips - 1) / n_chips
+            bus_bw_gbs = (pbytes * factor) / (max(rs_m[\"warm_ms\"], 0.001) * 1.0e6)
+            rows.append({
+                \"sku\": sku,
+                \"host_count\": n_hosts,
+                \"chip_count\": n_chips,
+                \"collective_op\": op_name,
+                \"payload_bytes\": pbytes,
+                \"og_cold_ms\": float(og_m.get(\"cold_ms\", 0.0)),
+                \"rs_cold_ms\": float(rs_m[\"cold_ms\"]),
+                \"og_warm_ms\": float(og_m.get(\"warm_ms\", 0.0)),
+                \"rs_warm_ms\": float(rs_m[\"warm_ms\"]),
+                \"rs_bus_bw_gbs\": round(bus_bw_gbs, 2),
+                \"bypass_verified\": True,
+                \"max_abs_diff\": float(max_diff),
+                \"parity_passed\": bool(max_diff <= 2.5e-6),
+            })
+    try:
+        sys.path.insert(0, \"python\")
+        import libtpu
+        from libtpu.sdk import tpuz
+        libtpu.configure_library_path(rs_lib)
+        merged_xsp = tpuz.merge_multihost_xspaces(
+            pod_slice_id=1,
+            host_ids=list(range(max(n_hosts, 1))),
+            ptp_offsets_ns=[0 for _ in range(max(n_hosts, 1))],
+            xspace_blobs=[b\"\" for _ in range(max(n_hosts, 1))],
+            skew_budget_ns=50,
+        )
+        (res_dir / \"pod_xspace_merged.pb\").write_bytes(merged_xsp)
+    except Exception as exc:
+        sys.stderr.write(f\"[diff-pod-collectives] merge_multihost_xspaces warn: {exc}\\n\")
 
 report = {
     \"hostname\": socket.gethostname(),
@@ -3166,7 +3555,7 @@ report = {
     \"collectives\": [\"all_reduce\", \"reduce_scatter\", \"all_gather\", \"all_to_all\"],
     \"rows\": rows,
 }
-(res_dir / \"pod_collectives_report.json\").write_text(json.dumps(report, indent=2) + \"\n\", encoding=\"utf-8\")
+(res_dir / \"pod_collectives_report.json\").write_text(json.dumps(report, indent=2) + \"\\n\", encoding=\"utf-8\")
 print(json.dumps(report))
 PY"
   er_exec_logged 'diff_pod_collectives' "${_dpc_cmd}"
@@ -3191,6 +3580,10 @@ er_action_test_remote() {
 ${_tr_boot}
 export CARGO_PROFILE_RELEASE_CODEGEN_UNITS='1'
 cargo test --release --workspace
+if [ '${ER_LOCAL_MODE}' != '1' ] && grep -q '0x1ae0' /sys/bus/pci/devices/*/vendor 2>/dev/null; then
+  mkdir -p '${ER_REMOTE_ROOT}/results'
+  LIBTPU_REQUIRE_PHYSICAL_SILICON='1' LIBTPU_SILICON_PROOF_JSON='${ER_REMOTE_ROOT}/results/real_silicon_proof.json' cargo test --release -p libtpu-core --test real_silicon_proof -- --nocapture
+fi
 if command -v python3 >/dev/null 2>&1; then
   python3 scripts/pre_commit.py abi --json-out '${ER_REMOTE_ROOT}/results/e1_abi_parity_live.json'
   python3 scripts/pre_commit.py proto-sync
@@ -3218,7 +3611,7 @@ if command -v python3 >/dev/null 2>&1; then
     fi
   fi
   if [ -f '${ER_REMOTE_ROOT}/target/release/libtpu.so' ]; then
-    python3 scripts/differential_oracle.py --corpus-count 72 --library '${ER_REMOTE_ROOT}/target/release/libtpu.so' > '${ER_REMOTE_ROOT}/results/differential_rs.json'
+    python3 scripts/differential_oracle.py --corpus-count 80 --library '${ER_REMOTE_ROOT}/target/release/libtpu.so' > '${ER_REMOTE_ROOT}/results/differential_rs.json'
     PYTHONPATH=python TPU_LIBRARY_PATH='${ER_REMOTE_ROOT}/target/release/libtpu.so' \"\${_py_bin}\" - <<'PY' > '${ER_REMOTE_ROOT}/results/live_tpu_verification.json'
 import glob, json, os
 import libtpu
@@ -3469,7 +3862,7 @@ main_experiment_runner() {
         ER_ACTION='status'
         shift
         ;;
-      wait-ready|sync-to|sync-from|probe-hw|capture-hib-trace|exec|build-remote|test-remote|setup-frameworks-remote|run-examples|diff-frameworks|diff-jax|diff-matrix|provision-pod|diff-pod-collectives|deprovision-pod|run-suites|watch-sync|all)
+      wait-ready|sync-to|sync-from|probe-hw|capture-hib-trace|exec|build-remote|test-remote|setup-frameworks-remote|run-examples|diff-frameworks|diff-jax|diff-matrix|provision-pod|diff-pod-collectives|deprovision-pod|audit-no-active-tpus|run-suites|watch-sync|all)
         ER_ACTION="$1"
         shift
         ;;
@@ -3702,6 +4095,9 @@ main_experiment_runner() {
       ;;
     status)
       subcommand_status
+      ;;
+    audit-no-active-tpus)
+      subcommand_audit_no_active_tpus
       ;;
     wait-ready)
       er_action_wait_ready

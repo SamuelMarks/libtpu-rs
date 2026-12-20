@@ -1575,6 +1575,127 @@ impl MasterWeightPrecisionPolicy {
     }
 }
 
+/// Fused backward weight-gradient (`dW = X^T @ dY`) and `AdamW` optimizer update strategy (`FusedBackwardUpdateKind`).
+#[repr(u8)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Display)]
+pub enum FusedBackwardUpdateKind {
+    /// Materialize intermediate `[K, N]` `dW` buffer before running `AdamW` (`0`).
+    #[display("separate_grad_and_adamw")]
+    SeparateGradAndAdamW = 0,
+    /// Stream `64x64` rank-`B` outer-product `dW` tiles directly into `FP32`-master `(W, M, V)` `AdamW` (`1`).
+    #[default]
+    #[display("streaming_outer_product_into_fp32_master_adamw")]
+    StreamingOuterProductIntoFp32MasterAdamW = 1,
+    /// Stream `64x64` rank-`B` outer-product `dW` tiles directly into `BF16` Kahan-compensated `AdamW` (`2`).
+    #[display("streaming_outer_product_into_bf16_kahan_adamw")]
+    StreamingOuterProductIntoBf16KahanAdamW = 2,
+}
+
+impl FusedBackwardUpdateKind {
+    /// Decodes a raw 8-bit discriminant into [`FusedBackwardUpdateKind`].
+    ///
+    /// # Arguments
+    ///
+    /// * `raw` - Raw update kind discriminant (`0..=2`).
+    #[must_use]
+    pub const fn from_raw(raw: u8) -> Self {
+        match raw {
+            0 => Self::SeparateGradAndAdamW,
+            2 => Self::StreamingOuterProductIntoBf16KahanAdamW,
+            _ => Self::StreamingOuterProductIntoFp32MasterAdamW,
+        }
+    }
+
+    /// Returns the raw 8-bit discriminant of this [`FusedBackwardUpdateKind`].
+    #[must_use]
+    pub const fn as_raw(self) -> u8 {
+        self as u8
+    }
+}
+
+/// Strongly-typed scalar hyperparameter packet for fused streaming `AdamW` tile updates (`AdamWHyperparamPacket`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct AdamWHyperparamPacket {
+    /// Effective step learning rate (`lr`).
+    pub lr: f32,
+    /// Exponential decay rate for the first moment (`beta1`, e.g. `0.9`).
+    pub beta1: f32,
+    /// Exponential decay rate for the second moment (`beta2`, e.g. `0.999`).
+    pub beta2: f32,
+    /// Numerical stability epsilon (`eps`, e.g. `1e-8` or `1e-12`).
+    pub eps: f32,
+    /// Decoupled weight decay multiplier (`weight_decay`, e.g. `1e-2` or `1e-4`).
+    pub weight_decay: f32,
+    /// Precomputed inverse bias-correction factor `1.0 / (1.0 - beta1^t)`.
+    pub b1_inv: f32,
+    /// Precomputed inverse bias-correction factor `1.0 / (1.0 - beta2^t)`.
+    pub b2_inv: f32,
+}
+
+impl AdamWHyperparamPacket {
+    /// Constructs a canonical step-`t` [`AdamWHyperparamPacket`] with checked positive step index.
+    ///
+    /// # Arguments
+    ///
+    /// * `lr` - Step learning rate.
+    /// * `beta1` - First-moment decay (`0.0..1.0`).
+    /// * `beta2` - Second-moment decay (`0.0..1.0`).
+    /// * `eps` - Denominator stability epsilon (`> 0.0`).
+    /// * `weight_decay` - Decoupled weight decay coefficient (`>= 0.0`).
+    /// * `step_t` - 1-based optimizer step index (`>= 1`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LibTpuError::FusedBackwardAdamWTileError`] if `step_t == 0` or hyperparameters are non-finite / out of range.
+    pub fn for_step(
+        lr: f32,
+        beta1: f32,
+        beta2: f32,
+        eps: f32,
+        weight_decay: f32,
+        step_t: u32,
+    ) -> LibTpuResult<Self> {
+        if step_t == 0
+            || !lr.is_finite()
+            || !(0.0..1.0).contains(&beta1)
+            || !(0.0..1.0).contains(&beta2)
+            || !eps.is_finite()
+            || eps <= 0.0
+            || !weight_decay.is_finite()
+            || weight_decay < 0.0
+        {
+            return Err(LibTpuError::fused_backward_adamw_tile_error(
+                "adamw_hyperparam_packet",
+                0,
+                0,
+                0,
+                "f32",
+                format!(
+                    "Invalid AdamW hyperparameters (step={step_t}, lr={lr}, beta1={beta1}, beta2={beta2}, eps={eps}, wd={weight_decay})"
+                ),
+            ));
+        }
+        let step_i32 = i32::try_from(step_t).unwrap_or(i32::MAX);
+        let b1_denom = (1.0_f32 - beta1.powi(step_i32)).max(f32::MIN_POSITIVE);
+        let b2_denom = (1.0_f32 - beta2.powi(step_i32)).max(f32::MIN_POSITIVE);
+        Ok(Self {
+            lr,
+            beta1,
+            beta2,
+            eps,
+            weight_decay,
+            b1_inv: 1.0_f32 / b1_denom,
+            b2_inv: 1.0_f32 / b2_denom,
+        })
+    }
+
+    /// Returns the per-step multiplicative parameter decay factor `1.0 - lr * weight_decay`.
+    #[must_use]
+    pub fn weight_decay_multiplier(self) -> f32 {
+        self.lr.mul_add(-self.weight_decay, 1.0_f32)
+    }
+}
+
 #[cfg(test)]
 #[allow(clippy::cognitive_complexity, clippy::too_many_lines)]
 #[cfg_attr(coverage_nightly, coverage(off))]
@@ -2097,5 +2218,39 @@ mod tests {
             assert!(mw.as_raw() <= 1);
             assert_ne!(mw.to_string(), "");
         }
+
+        assert_eq!(
+            FusedBackwardUpdateKind::default(),
+            FusedBackwardUpdateKind::StreamingOuterProductIntoFp32MasterAdamW
+        );
+        for raw_fb in 0_u8..=3 {
+            let fb = FusedBackwardUpdateKind::from_raw(raw_fb);
+            assert!(fb.as_raw() <= 2);
+            assert_ne!(fb.to_string(), "");
+        }
+
+        assert!(AdamWHyperparamPacket::for_step(1e-3, 0.9, 0.999, 1e-8, 1e-2, 0).is_err());
+        assert!(AdamWHyperparamPacket::for_step(f32::NAN, 0.9, 0.999, 1e-8, 1e-2, 1).is_err());
+        assert!(AdamWHyperparamPacket::for_step(1e-3, 1.0, 0.999, 1e-8, 1e-2, 1).is_err());
+        assert!(AdamWHyperparamPacket::for_step(1e-3, 0.9, -0.1, 1e-8, 1e-2, 1).is_err());
+        assert!(AdamWHyperparamPacket::for_step(1e-3, 0.9, 0.999, f32::NAN, 1e-2, 1).is_err());
+        assert!(AdamWHyperparamPacket::for_step(1e-3, 0.9, 0.999, 0.0, 1e-2, 1).is_err());
+        assert!(AdamWHyperparamPacket::for_step(1e-3, 0.9, 0.999, 1e-8, f32::NAN, 1).is_err());
+        assert!(AdamWHyperparamPacket::for_step(1e-3, 0.9, 0.999, 1e-8, -0.1, 1).is_err());
+        let pkt = AdamWHyperparamPacket::for_step(1e-3, 0.9, 0.999, 1e-8, 1e-2, 1).unwrap_or(
+            AdamWHyperparamPacket {
+                lr: 0.0,
+                beta1: 0.9,
+                beta2: 0.999,
+                eps: 1e-8,
+                weight_decay: 0.0,
+                b1_inv: 1.0,
+                b2_inv: 1.0,
+            },
+        );
+        assert!((pkt.b1_inv - 10.0).abs() < 1e-4);
+        assert!((pkt.weight_decay_multiplier() - 0.999_99).abs() < 1e-6);
+        assert_eq!(pkt, pkt.clone());
+        assert_ne!(format!("{pkt:?}"), "");
     }
 }

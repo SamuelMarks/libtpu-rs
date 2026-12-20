@@ -461,7 +461,9 @@ impl PjrtArgsStruct for PJRT_Executable_GetCostAnalysis_Args {}
 impl PjrtArgsStruct for PJRT_Executable_OutputMemoryKinds_Args {}
 impl PjrtArgsStruct for PJRT_Executable_OptimizedProgram_Args {}
 impl PjrtArgsStruct for PJRT_Executable_Serialize_Args {}
-impl PjrtArgsStruct for PJRT_Executable_DeserializeAndLoad_Args {}
+impl PjrtArgsStruct for PJRT_Executable_DeserializeAndLoad_Args {
+    const LEGACY_MIN_STRUCT_SIZE: usize = 48;
+}
 impl PjrtArgsStruct for PJRT_Executable_OutputElementTypes_Args {}
 impl PjrtArgsStruct for PJRT_Executable_OutputDimensions_Args {}
 impl PjrtArgsStruct for PJRT_Executable_Fingerprint_Args {}

@@ -58,9 +58,21 @@ static NEXT_IMMUTABLE_SLAB_TOKEN: AtomicU64 = AtomicU64::new(1);
 /// allowing thread-local packed-panel L1 caches to validate pointers with a single atomic load.
 static IMMUTABLE_SLAB_EPOCH: AtomicU64 = AtomicU64::new(1);
 
+/// High-bit marker (`1 << 63`) set on an [`IMMUTABLE_SLAB_TOKENS`] entry once at least one
+/// thread-local L1 panel cache has observed its token via [`lookup_immutable_hbm_slab_token`].
+const QUERIED_SLAB_TOKEN_FLAG: u64 = 1_u64 << 63;
+
 /// Registry mapping live `(slab_ptr, slab_len)` extents in [`SparseHbmStore`] to unique mutation tokens
 /// for `O(1)` stationary weight identification in [`super::PackedPanelCache`].
-static IMMUTABLE_SLAB_TOKENS: OnceLock<RwLock<BTreeMap<(usize, usize), u64>>> = OnceLock::new();
+static IMMUTABLE_SLAB_TOKENS: OnceLock<RwLock<BTreeMap<(usize, usize), AtomicU64>>> =
+    OnceLock::new();
+
+std::thread_local! {
+    /// Zero-lock thread-local 4-slot recycler for `64 KiB..2 MiB` output `Vec<u8>` slabs,
+    /// eliminating per-launch `malloc`/`memset`/`free` churn on `256x256` `BF16` and `#107` tensors.
+    static TLS_MEDIUM_HBM_SLABS: std::cell::RefCell<Vec<Vec<u8>>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
 
 /// Returns a reference to the process-wide recycled `>= 64 MiB` HBM slab pool.
 fn recycled_large_slab_pool() -> &'static Mutex<Vec<Vec<u8>>> {
@@ -69,7 +81,7 @@ fn recycled_large_slab_pool() -> &'static Mutex<Vec<Vec<u8>>> {
 }
 
 /// Returns a reference to the process-wide immutable HBM slab token map.
-fn immutable_slab_token_map() -> &'static RwLock<BTreeMap<(usize, usize), u64>> {
+fn immutable_slab_token_map() -> &'static RwLock<BTreeMap<(usize, usize), AtomicU64>> {
     IMMUTABLE_SLAB_TOKENS.get_or_init(|| RwLock::new(BTreeMap::new()))
 }
 
@@ -87,11 +99,14 @@ pub(crate) fn current_immutable_slab_epoch() -> u64 {
 /// * `slab` - Contiguous slab slice stored in [`SparseHbmStore`] or [`crate::hal::SimulatedTpuHal`].
 pub(crate) fn refresh_slab_token(slab: &[u8]) {
     if slab.len() >= HBM_TOKEN_MIN_BYTES {
-        let tok = NEXT_IMMUTABLE_SLAB_TOKEN.fetch_add(1, Ordering::Relaxed);
-        immutable_slab_token_map()
+        let tok =
+            NEXT_IMMUTABLE_SLAB_TOKEN.fetch_add(1, Ordering::Relaxed) & !QUERIED_SLAB_TOKEN_FLAG;
+        let prev = immutable_slab_token_map()
             .write()
-            .insert((slab.as_ptr() as usize, slab.len()), tok);
-        IMMUTABLE_SLAB_EPOCH.fetch_add(1, Ordering::Release);
+            .insert((slab.as_ptr() as usize, slab.len()), AtomicU64::new(tok));
+        if prev.is_some_and(|old| (old.into_inner() & QUERIED_SLAB_TOKEN_FLAG) != 0) {
+            IMMUTABLE_SLAB_EPOCH.fetch_add(1, Ordering::Release);
+        }
     }
 }
 
@@ -112,8 +127,10 @@ pub(crate) fn remove_slab_token(slab: &[u8]) {
 /// * `len` - Byte length of the registered slab.
 pub(crate) fn remove_slab_token_addr_len(addr: usize, len: usize) {
     if len >= HBM_TOKEN_MIN_BYTES {
-        immutable_slab_token_map().write().remove(&(addr, len));
-        IMMUTABLE_SLAB_EPOCH.fetch_add(1, Ordering::Release);
+        let prev = immutable_slab_token_map().write().remove(&(addr, len));
+        if prev.is_some_and(|old| (old.into_inner() & QUERIED_SLAB_TOKEN_FLAG) != 0) {
+            IMMUTABLE_SLAB_EPOCH.fetch_add(1, Ordering::Release);
+        }
     }
 }
 
@@ -134,7 +151,9 @@ pub fn lookup_immutable_hbm_slab_token(slice: &[u8]) -> Option<u64> {
         .range(..=(ptr, usize::MAX))
         .next_back()
         .filter(|&(&(slab_ptr, slab_len), _)| end <= slab_ptr.saturating_add(slab_len))
-        .map(|(_, &tok)| tok)
+        .map(|(_, atom)| {
+            atom.fetch_or(QUERIED_SLAB_TOKEN_FLAG, Ordering::Relaxed) & !QUERIED_SLAB_TOKEN_FLAG
+        })
 }
 
 /// Zero-fills `dst` in parallel `2 MiB` stripes across [`super::tiled_gemm::global_gemm_worker_pool`]
@@ -171,6 +190,24 @@ fn zero_fill_bytes_parallel_fast(dst: &mut [u8]) {
 /// * `byte_len` - Exact output buffer byte length required.
 #[must_use]
 pub fn take_large_hbm_slab_for_overwrite(byte_len: usize) -> Vec<u8> {
+    if (HBM_SLAB_MIN_BYTES..LARGE_HBM_SLAB_RECYCLE_THRESHOLD_BYTES).contains(&byte_len)
+        && let Some(mut v) = TLS_MEDIUM_HBM_SLABS.with(|cell| {
+            let mut list = cell.borrow_mut();
+            list.iter()
+                .position(|s| {
+                    s.capacity() >= byte_len && s.capacity() <= byte_len.saturating_mul(2)
+                })
+                .map(|idx| list.swap_remove(idx))
+        })
+    {
+        let prev_len = v.len();
+        if prev_len >= byte_len {
+            v.truncate(byte_len);
+        } else {
+            v.resize(byte_len, 0_u8);
+        }
+        return v;
+    }
     if byte_len >= LARGE_HBM_SLAB_RECYCLE_THRESHOLD_BYTES {
         let (reused, remaining_slabs) = {
             let mut guard = recycled_large_slab_pool().lock();
@@ -252,6 +289,19 @@ pub fn take_large_hbm_slab_for_overwrite(byte_len: usize) -> Vec<u8> {
 /// * `byte_len` - Required capacity in bytes.
 #[must_use]
 pub fn take_uninit_large_hbm_slab_capacity(byte_len: usize) -> Vec<u8> {
+    if (HBM_SLAB_MIN_BYTES..LARGE_HBM_SLAB_RECYCLE_THRESHOLD_BYTES).contains(&byte_len)
+        && let Some(mut v) = TLS_MEDIUM_HBM_SLABS.with(|cell| {
+            let mut list = cell.borrow_mut();
+            list.iter()
+                .position(|s| {
+                    s.capacity() >= byte_len && s.capacity() <= byte_len.saturating_mul(2)
+                })
+                .map(|idx| list.swap_remove(idx))
+        })
+    {
+        v.clear();
+        return v;
+    }
     if byte_len >= LARGE_HBM_SLAB_RECYCLE_THRESHOLD_BYTES {
         let (reused, remaining_slabs) = {
             let mut guard = recycled_large_slab_pool().lock();
@@ -350,7 +400,15 @@ pub fn copy_slice_to_uninit_large_hbm_slab(src: &[u8]) -> Vec<u8> {
 /// * `slab` - Owned byte vector being released from [`SparseHbmStore`].
 pub fn recycle_large_hbm_slab(slab: Vec<u8>) {
     remove_slab_token(&slab);
-    if slab.capacity() >= LARGE_HBM_SLAB_RECYCLE_THRESHOLD_BYTES {
+    let cap = slab.capacity();
+    if (HBM_SLAB_MIN_BYTES..LARGE_HBM_SLAB_RECYCLE_THRESHOLD_BYTES).contains(&cap) {
+        TLS_MEDIUM_HBM_SLABS.with(|cell| {
+            let mut list = cell.borrow_mut();
+            if list.len() < 4 {
+                list.push(slab);
+            }
+        });
+    } else if cap >= LARGE_HBM_SLAB_RECYCLE_THRESHOLD_BYTES {
         let mut guard = recycled_large_slab_pool().lock();
         if guard.len() < MAX_RECYCLED_LARGE_HBM_SLABS {
             guard.push(slab);
@@ -367,6 +425,11 @@ static ACTIVE_PROFILER_SESSIONS: AtomicU32 = AtomicU32::new(0);
 /// Mutex serializing cold [`ArchitecturalBitStreamEngine::begin_profiler_session`] /
 /// [`ArchitecturalBitStreamEngine::end_profiler_session`] counter transitions.
 static PROFILER_SESSION_LOCK: Mutex<()> = Mutex::new(());
+
+/// Reentrant mutex serializing unit tests that toggle or assert [`ACTIVE_PROFILER_SESSIONS`].
+#[cfg(test)]
+pub(crate) static PROFILER_TEST_SERIAL_LOCK: parking_lot::ReentrantMutex<()> =
+    parking_lot::ReentrantMutex::new(());
 
 /// Minimum byte threshold (`16 MiB`) eligible for deferred [`PeriodicHbmSlab`] synthesis.
 const MIN_PERIODIC_SLAB_BYTES: usize = 16_777_216;
@@ -2595,12 +2658,16 @@ impl ArchitecturalBitStreamEngine {
         Option<crate::hal::CachedProgramOutputs>,
     )> {
         let bundle_width = generation_bundle_byte_width(generation);
-        if imem_byte_len == 0 || (imem_byte_len % bundle_width) != 0 {
+        let hw_chunk_width = crate::compiler::isa::DeepseaIsaFamily::from_generation(generation)
+            .hbm_chunk_byte_width();
+        if imem_byte_len == 0
+            || ((imem_byte_len % bundle_width) != 0 && (imem_byte_len % hw_chunk_width) != 0)
+        {
             return Err(LibTpuError::VliwIsaCodecError {
                 generation_code: "imem_fetch",
                 bundle_offset: 0,
                 reason: format!(
-                    "HBM IMEM byte length {imem_byte_len} is not a positive multiple of {bundle_width}"
+                    "HBM IMEM byte length {imem_byte_len} is not a positive multiple of {bundle_width} or {hw_chunk_width}"
                 ),
             });
         }
@@ -2642,18 +2709,15 @@ impl ArchitecturalBitStreamEngine {
                     };
                     (im, cm)
                 };
-                let mut bundles: Vec<LloBundle> = Vec::with_capacity(imem_byte_len / bundle_width);
-                for (idx, chunk) in raw_imem.chunks_exact(bundle_width).enumerate() {
-                    bundles.push(
-                        decode_bundle_for_generation(generation, chunk).map_err(|e| {
-                            LibTpuError::VliwIsaCodecError {
-                                generation_code: "imem_decode",
-                                bundle_offset: idx * bundle_width,
-                                reason: e.to_string(),
-                            }
-                        })?,
-                    );
-                }
+                let bundles: Vec<LloBundle> =
+                    crate::compiler::isa::decode_hardware_or_legacy_imem_for_generation(
+                        generation, &raw_imem,
+                    )
+                    .map_err(|e| LibTpuError::VliwIsaCodecError {
+                        generation_code: "imem_decode",
+                        bundle_offset: 0,
+                        reason: e.to_string(),
+                    })?;
                 let mut cmem_output_slots: Vec<u8> = Vec::new();
                 let rodata_prog = if cmem_byte_len > 0 {
                     let pre_hit = global_precompiled_cmem_cache()
@@ -3315,6 +3379,7 @@ mod tests {
     /// and `end_profiler_session` saturation at zero.
     #[test]
     fn test_bitstream_engine_trace_ring_v5p_and_v6e() -> LibTpuResult<()> {
+        let _prof_guard = PROFILER_TEST_SERIAL_LOCK.lock();
         while ArchitecturalBitStreamEngine::active_profiler_sessions() > 0 {
             ArchitecturalBitStreamEngine::end_profiler_session();
         }
@@ -3441,22 +3506,26 @@ mod tests {
                 );
             }
             let mut tc = 0_u32;
-            ArchitecturalBitStreamEngine::begin_profiler_session();
-            let s_traced = ArchitecturalBitStreamEngine::execute_from_hbm(
-                TpuGeneration::V5e,
-                DeviceId(0),
-                &hbm_worker,
-                None,
-                HBM_IMEM_TENSORCORE_BASE,
-                rodata_imem.len(),
-                cmem_bytes.len(),
-                0,
-                &[(0x1000_0000, 16)],
-                &[(0x1000_1000, 16)],
-                0,
-                &mut tc,
-            );
-            ArchitecturalBitStreamEngine::end_profiler_session();
+            let s_traced = {
+                let _prof_guard = PROFILER_TEST_SERIAL_LOCK.lock();
+                ArchitecturalBitStreamEngine::begin_profiler_session();
+                let res = ArchitecturalBitStreamEngine::execute_from_hbm(
+                    TpuGeneration::V5e,
+                    DeviceId(0),
+                    &hbm_worker,
+                    None,
+                    HBM_IMEM_TENSORCORE_BASE,
+                    rodata_imem.len(),
+                    cmem_bytes.len(),
+                    0,
+                    &[(0x1000_0000, 16)],
+                    &[(0x1000_1000, 16)],
+                    0,
+                    &mut tc,
+                );
+                ArchitecturalBitStreamEngine::end_profiler_session();
+                res
+            };
             let _ = s_traced?;
             let s = ArchitecturalBitStreamEngine::execute_from_hbm(
                 TpuGeneration::V5e,
@@ -4959,20 +5028,23 @@ mod tests {
         }
         ArchitecturalBitStreamEngine::clear_program_cache();
         let mut tc = 0_u32;
-        let iota_sum = ArchitecturalBitStreamEngine::execute_from_hbm(
-            TpuGeneration::V5e,
-            DeviceId(0),
-            &hbm,
-            None,
-            HBM_IMEM_TENSORCORE_BASE,
-            iota_imem.len(),
-            iota_cmem.len(),
-            0,
-            &[],
-            &[(0x1800_0000, MIN_PERIODIC_SLAB_BYTES)],
-            0,
-            &mut tc,
-        )?;
+        let iota_sum = {
+            let _prof_guard = PROFILER_TEST_SERIAL_LOCK.lock();
+            ArchitecturalBitStreamEngine::execute_from_hbm(
+                TpuGeneration::V5e,
+                DeviceId(0),
+                &hbm,
+                None,
+                HBM_IMEM_TENSORCORE_BASE,
+                iota_imem.len(),
+                iota_cmem.len(),
+                0,
+                &[],
+                &[(0x1800_0000, MIN_PERIODIC_SLAB_BYTES)],
+                0,
+                &mut tc,
+            )?
+        };
         assert_eq!(iota_sum.trace_records_emitted, 0);
 
         let sh_1_s32 = Shape::new(ElementType::S32, vec![1], None, None)?;
@@ -5089,20 +5161,23 @@ mod tests {
             g.write_bytes(0x2200_0000, &[0_u8; 16]);
         }
         ArchitecturalBitStreamEngine::clear_program_cache();
-        let fast_sc16 = ArchitecturalBitStreamEngine::execute_from_hbm(
-            TpuGeneration::V6e,
-            DeviceId(0),
-            &hbm,
-            None,
-            fast_v6e_slot,
-            v6e_imem.len(),
-            0,
-            SparseCoreV2Codec::BUNDLE_BYTES,
-            &[(0x2200_0000, 16)],
-            &[(0x2200_1000, 16)],
-            0,
-            &mut tc,
-        )?;
+        let fast_sc16 = {
+            let _prof_guard = PROFILER_TEST_SERIAL_LOCK.lock();
+            ArchitecturalBitStreamEngine::execute_from_hbm(
+                TpuGeneration::V6e,
+                DeviceId(0),
+                &hbm,
+                None,
+                fast_v6e_slot,
+                v6e_imem.len(),
+                0,
+                SparseCoreV2Codec::BUNDLE_BYTES,
+                &[(0x2200_0000, 16)],
+                &[(0x2200_1000, 16)],
+                0,
+                &mut tc,
+            )?
+        };
         assert_eq!(fast_sc16.sc_instructions_retired, 1);
 
         let rodata_sc24 = ArchitecturalBitStreamEngine::execute_from_hbm(
@@ -5297,6 +5372,36 @@ mod tests {
             assert!(popped.capacity() >= probe_cap);
             assert_eq!(popped.len(), 0);
         }
+        // Exercise queried-slab epoch invalidation (`refresh` overwrite + `remove`) and medium TLS recycler:
+        let med_buf = vec![0x11_u8; HBM_SLAB_MIN_BYTES * 2];
+        refresh_slab_token(&med_buf);
+        let ep_before = current_immutable_slab_epoch();
+        refresh_slab_token(&med_buf);
+        assert_eq!(current_immutable_slab_epoch(), ep_before);
+        assert!(lookup_immutable_hbm_slab_token(&med_buf).is_some());
+        refresh_slab_token(&med_buf);
+        assert!(current_immutable_slab_epoch() > ep_before);
+        let _ = lookup_immutable_hbm_slab_token(&med_buf);
+        let ep_mid = current_immutable_slab_epoch();
+        remove_slab_token(&med_buf);
+        assert!(current_immutable_slab_epoch() > ep_mid);
+        TLS_MEDIUM_HBM_SLABS.with(|c| c.borrow_mut().clear());
+        let mut med_shrunk = Vec::with_capacity(HBM_SLAB_MIN_BYTES * 2);
+        med_shrunk.resize(HBM_SLAB_MIN_BYTES, 0x22_u8);
+        recycle_large_hbm_slab(med_shrunk);
+        let grown = take_large_hbm_slab_for_overwrite(HBM_SLAB_MIN_BYTES * 2);
+        assert_eq!(grown.len(), HBM_SLAB_MIN_BYTES * 2);
+        recycle_large_hbm_slab(grown);
+        let shrunk = take_large_hbm_slab_for_overwrite(HBM_SLAB_MIN_BYTES + 4096);
+        assert_eq!(shrunk.len(), HBM_SLAB_MIN_BYTES + 4096);
+        recycle_large_hbm_slab(shrunk);
+        let uninit_med = take_uninit_large_hbm_slab_capacity(HBM_SLAB_MIN_BYTES + 4096);
+        assert_eq!(uninit_med.len(), 0);
+        for _ in 0..5 {
+            recycle_large_hbm_slab(Vec::with_capacity(HBM_SLAB_MIN_BYTES * 2));
+        }
+        let _ = take_large_hbm_slab_for_overwrite(HBM_SLAB_MIN_BYTES * 8);
+        let _ = take_uninit_large_hbm_slab_capacity(HBM_SLAB_MIN_BYTES * 8);
         Ok(())
     }
 }

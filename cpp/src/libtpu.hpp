@@ -71,6 +71,45 @@ enum class ErrorCode : int32_t {
 };
 
 /**
+ * @brief Real-silicon `LibTpuError` variant discriminant classified by
+ * `Status::silicon_error_kind()`.
+ */
+enum class SiliconErrorKind : uint8_t {
+  /** @brief Status is OK or a non-silicon runtime/validation error (`0`). */
+  None = 0,
+  /** @brief `LibTpuError::VfioContainerAttachError` (`1`). */
+  VfioContainerAttach = 1,
+  /** @brief `LibTpuError::VfioRegionMapError` (`2`). */
+  VfioRegionMap = 2,
+  /** @brief `LibTpuError::PhysicalHibBringUpError` (`3`). */
+  PhysicalHibBringUp = 3,
+  /** @brief `LibTpuError::PhysicalHbmDmaEngineError` (`4`). */
+  PhysicalHbmDmaEngine = 4,
+  /** @brief `LibTpuError::DeepseaHardwareIsaEncodeError` (`5`). */
+  DeepseaHardwareIsaEncode = 5,
+  /** @brief `LibTpuError::ExecutableRelocationSegmentError` (`6`). */
+  ExecutableRelocationSegment = 6,
+  /** @brief `LibTpuError::HardwareAsicTrapError` (`7`). */
+  HardwareAsicTrap = 7,
+  /** @brief `LibTpuError::PhysicalIciFabricError` (`8`). */
+  PhysicalIciFabric = 8,
+};
+
+/**
+ * @brief Runtime execution backend provenance reported by
+ * `Client::execution_backend()`.
+ */
+enum class ExecutionBackend : uint8_t {
+  /** @brief Client is uninitialized or null (`0`). */
+  Unknown = 0,
+  /** @brief Bound directly to physical Cloud TPU `PCIe` (`0x1ae0`) silicon
+   * (`1`). */
+  PhysicalTpuSilicon = 1,
+  /** @brief Bound to the offline virtual software emulator (`2`). */
+  VirtualEmulator = 2,
+};
+
+/**
  * @brief Strongly-typed tensor element type enumeration matching all 29
  * `PJRT_Buffer_Type` variants.
  */
@@ -231,6 +270,13 @@ public:
    * @return Pointer to null-terminated UTF-8 string.
    */
   [[nodiscard]] const char *message() const noexcept;
+
+  /**
+   * @brief Classifies this `Status` into one of the 8 real-silicon
+   * `LibTpuError` variants (or `SiliconErrorKind::None`).
+   * @return Matched `SiliconErrorKind` discriminant.
+   */
+  [[nodiscard]] SiliconErrorKind silicon_error_kind() const noexcept;
 
 private:
   /** @brief Underlying C status struct. */
@@ -906,6 +952,28 @@ public:
                        bool strict_p2p = false) noexcept;
 
   /**
+   * @brief Parses an `Orbax` (`OCDBT` B-tree + Zarr v3) checkpoint shard and
+   * streams `array_key` directly into single-device or sharded multi-chip
+   * `Buffer` handles via BAR2 P2P (`libtpu_rs_load_orbax_ocdbt_sharded_p2p`).
+   * @param manifest_path Null-terminated UTF-8 path to the `Orbax` OCDBT file.
+   * @param array_key Null-terminated UTF-8 Zarr v3 array key inside the
+   * manifest.
+   * @param device_ids Ordered span of target logical TPU device IDs (`>= 1`).
+   * @param placement Multi-chip shard placement policy (`ReplicatedAllChips`,
+   * `RowShardedAxis0`, or `ColumnShardedAxis1`).
+   * @param strict_p2p When `true`, rejects non-P2P topologies instead of NUMA
+   * hugepage fallback.
+   * @return `Result<std::vector<Buffer>>` containing one `Buffer` per target
+   * device on success, or a non-OK `Status` on error.
+   */
+  [[nodiscard]] Result<std::vector<Buffer>>
+  load_orbax_p2p(const char *manifest_path, const char *array_key,
+                 std::span<const uint32_t> device_ids,
+                 CheckpointShardPlacement placement =
+                     CheckpointShardPlacement::ReplicatedAllChips,
+                 bool strict_p2p = false) noexcept;
+
+  /**
    * @brief Compiles and loads an HLO or `StableHLO` program.
    * @param format Null-terminated format string (`"mlir"` or `"hlo"`).
    * @param code Pointer to program source bytes.
@@ -962,6 +1030,14 @@ public:
                          const int64_t *dims, size_t num_dims,
                          const uint8_t *in0_data, const uint8_t *in1_data,
                          size_t byte_len, uint8_t *out_data) noexcept;
+
+  /**
+   * @brief Queries whether this client's devices are bound directly to physical
+   * Cloud TPU silicon (`ExecutionBackend::PhysicalTpuSilicon`) or to the
+   * offline software emulator (`ExecutionBackend::VirtualEmulator`).
+   * @return Strongly-typed `ExecutionBackend` provenance (`Unknown` if null).
+   */
+  [[nodiscard]] ExecutionBackend execution_backend() const noexcept;
 
   /**
    * @brief Returns the underlying raw `PJRT_Client*` pointer.
@@ -1034,6 +1110,27 @@ public:
    * @return Number of bytes available.
    */
   [[nodiscard]] size_t collect_size() noexcept;
+
+  /**
+   * @brief Merges per-host `tensorflow.profiler.XSpace` protobuf payloads
+   * across `host_ids` onto a unified PTP/OCS-aligned pod timeline
+   * (`libtpu_rs_merge_multihost_xspace_pb`).
+   * @param pod_slice_id Multi-host pod slice ordinal.
+   * @param skew_budget_ns Maximum tolerated inter-host clock skew in
+   * nanoseconds.
+   * @param host_ids Ordered span of participating host ordinals.
+   * @param ptp_offsets_ns Span of signed IEEE-1588 PTP host offsets in
+   * nanoseconds (same length as `host_ids`).
+   * @param xspace_blobs Span of serialized per-host `XSpace` protobuf byte
+   * views (same length as `host_ids`).
+   * @return `Result<std::vector<std::byte>>` containing the merged pod `XSpace`
+   * protobuf bytes on success, or a non-OK `Status` on skew/decode error.
+   */
+  [[nodiscard]] static Result<std::vector<std::byte>> merge_multihost_xspaces(
+      uint32_t pod_slice_id, uint64_t skew_budget_ns,
+      std::span<const uint32_t> host_ids,
+      std::span<const int64_t> ptp_offsets_ns,
+      std::span<const std::span<const std::byte>> xspace_blobs) noexcept;
 
 private:
   /** @brief Owned C profiler handle. */
@@ -3203,6 +3300,25 @@ using VfioBar2PinningStats = LibTpuVfioBar2PinningStats;
  * statistics.
  */
 [[nodiscard]] Result<VfioBar2PinningStats> query_vfio_bar2_stats() noexcept;
+
+/**
+ * @brief Strongly-typed C++20 alias for the 64-byte
+ * `LibTpuHardwareSensorTelemetry` BAR0/GCSR sensor & `Stepwatch` snapshot
+ * (`HardwareSensorTelemetry`).
+ */
+using HardwareSensorTelemetry = LibTpuHardwareSensorTelemetry;
+
+/**
+ * @brief Queries the 64-byte BAR0/GCSR thermal (`millicelsius`), power
+ * (`milliwatts`), duty-cycle, HBM utilization, and `Stepwatch` core-state
+ * snapshot for `device_id` (`0..63`) (`query_hardware_sensor_telemetry`).
+ * @param device_id Target logical/physical TPU device ordinal (defaults to
+ * `0`).
+ * @return `Result<HardwareSensorTelemetry>` on success, or
+ * `ErrorCode::NotFound` when `device_id >= 64`.
+ */
+[[nodiscard]] Result<HardwareSensorTelemetry>
+query_hardware_sensor_telemetry(uint32_t device_id = 0U) noexcept;
 
 } // namespace libtpu
 

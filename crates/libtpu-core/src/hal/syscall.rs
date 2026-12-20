@@ -83,6 +83,126 @@ pub trait SyscallProvider: Send + Sync + std::fmt::Debug {
         self.ioctl_bytes(fd, request, bytemuck::bytes_of_mut(payload))
     }
 
+    /// Issues an `ioctl` command passing a scalar integer value directly as the kernel argument
+    /// (used by `VFIO_CHECK_EXTENSION` and `VFIO_SET_IOMMU` with `VFIO_TYPE1v2_IOMMU`).
+    ///
+    /// # Arguments
+    ///
+    /// * `fd` - Open file descriptor.
+    /// * `request` - Raw `ioctl` command number.
+    /// * `arg_val` - Scalar integer argument passed in the third `ioctl` register.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LibTpuError::IoctlFailed`] on failure.
+    fn ioctl_int(&self, fd: i32, request: u64, arg_val: usize) -> LibTpuResult<i32> {
+        let mut raw = (arg_val as u64).to_le_bytes();
+        self.ioctl_bytes(fd, request, &mut raw)
+    }
+
+    /// Reads bytes from `fd` at byte `offset` without mutating file offset (`pread`).
+    ///
+    /// Used to inspect `VFIO_PCI_CONFIG_REGION_INDEX` (`PCI_COMMAND` at `region.offset + 0x04`).
+    ///
+    /// # Arguments
+    ///
+    /// * `fd` - Open device file descriptor.
+    /// * `buf` - Destination mutable byte slice.
+    /// * `offset` - Byte offset within `fd`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LibTpuError::HardwareIoError`] on failure.
+    fn pread_device(&self, fd: i32, buf: &mut [u8], offset: u64) -> LibTpuResult<usize> {
+        let _ = (fd, offset);
+        buf.fill(0);
+        Ok(buf.len())
+    }
+
+    /// Writes bytes to `fd` at byte `offset` without mutating file offset (`pwrite`).
+    ///
+    /// Used to enable `PCI_COMMAND_MEMORY | PCI_COMMAND_MASTER` in `VFIO_PCI_CONFIG_REGION_INDEX`.
+    ///
+    /// # Arguments
+    ///
+    /// * `fd` - Open device file descriptor.
+    /// * `buf` - Source byte slice.
+    /// * `offset` - Byte offset within `fd`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LibTpuError::HardwareIoError`] on failure.
+    fn pwrite_device(&self, fd: i32, buf: &[u8], offset: u64) -> LibTpuResult<usize> {
+        let _ = (fd, offset);
+        Ok(buf.len())
+    }
+
+    /// Maps a `PCIe` BAR region at `offset_bytes` on `fd` into a [`MappedBarAperture`].
+    ///
+    /// # Arguments
+    ///
+    /// * `fd` - Open device file descriptor.
+    /// * `bar_index` - Logical BAR index (`0`, `2`, or `4`).
+    /// * `size` - Aperture byte length (`MAP_SHARED`, `PROT_READ | PROT_WRITE`).
+    /// * `offset_bytes` - Region byte offset returned by `VFIO_DEVICE_GET_REGION_INFO` or Gasket `bar_offsets`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LibTpuError`] if `mmap` fails.
+    fn mmap_device_region(
+        &self,
+        fd: FileDescriptor,
+        bar_index: u8,
+        size: ByteSize,
+        offset_bytes: u64,
+    ) -> LibTpuResult<MappedBarAperture> {
+        let _ = (fd, offset_bytes);
+        let mut ap = PosixKernelDriverBackend::new().mmap_bar_aperture(FileDescriptor(-1), size)?;
+        ap.bar_index = bar_index;
+        Ok(ap)
+    }
+
+    /// Unmaps a [`MappedBarAperture`] previously returned by [`Self::mmap_device_region`].
+    ///
+    /// # Arguments
+    ///
+    /// * `aperture` - Mapped BAR aperture to unmap.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LibTpuError`] if `munmap` fails.
+    fn munmap_device_region(&self, aperture: MappedBarAperture) -> LibTpuResult<()> {
+        PosixKernelDriverBackend::new().munmap_bar_aperture(aperture)
+    }
+
+    /// Allocates a non-blocking OS `eventfd` descriptor (`EFD_NONBLOCK | EFD_CLOEXEC`) for MSI-X registration.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LibTpuError::EventFdError`] if allocation fails.
+    fn create_nonblocking_eventfd(&self) -> LibTpuResult<EventFdHandle> {
+        validate_created_eventfd(PosixKernelDriverBackend::new().create_eventfd())
+    }
+
+    /// Awaits a hardware MSI-X / Gasket interrupt completion signal on `read_fd` using `poll()`
+    /// without busy-spinning, returning the 64-bit `eventfd` counter delta.
+    ///
+    /// # Arguments
+    ///
+    /// * `read_fd` - Bound [`EventFdHandle`] to poll for `POLLIN`.
+    /// * `timeout_ms` - Bounded wait deadline in milliseconds.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LibTpuError::EventFdError`] on timeout (`poll <= 0`) or descriptor error.
+    fn wait_for_interrupt_eventfd(
+        &self,
+        read_fd: EventFdHandle,
+        timeout_ms: i32,
+    ) -> LibTpuResult<u64> {
+        PosixKernelDriverBackend::new().wait_for_interrupt_eventfd(read_fd, timeout_ms)
+    }
+
     /// Closes an open device file descriptor.
     ///
     /// # Arguments
@@ -2248,6 +2368,26 @@ pub(crate) fn create_posix_pipe_read_fd() -> i32 {
     non_unix_host::create_closed_write_pipe_read_fd()
 }
 
+/// Validates that an OS-created [`EventFdHandle`] is non-negative.
+///
+/// # Arguments
+///
+/// * `ev` - Candidate [`EventFdHandle`] returned by [`PosixKernelDriverBackend::create_eventfd`].
+///
+/// # Errors
+///
+/// Returns [`LibTpuError::EventFdError`] if `ev.0 < 0`.
+pub(crate) fn validate_created_eventfd(ev: EventFdHandle) -> LibTpuResult<EventFdHandle> {
+    if ev.0 < 0 {
+        return Err(LibTpuError::EventFdError {
+            operation: "eventfd2",
+            errno: 24,
+            message: String::from("Failed creating non-blocking MSI-X eventfd"),
+        });
+    }
+    Ok(ev)
+}
+
 /// Selects a valid `eventfd` (`>= 0`) when available or falls back to `make_pipe_fd()`.
 ///
 /// # Arguments
@@ -2275,7 +2415,7 @@ impl SyscallProvider for PosixKernelDriverBackend {
             reason: String::from("Device path contains interior NUL byte"),
         })?;
         // SAFETY: `c_path.as_ptr()` is a valid NUL-terminated C string.
-        let fd = unsafe { posix_libc::open(c_path.as_ptr(), posix_libc::O_RDWR) };
+        let fd = unsafe { posix_libc::open(c_path.as_ptr(), posix_libc::O_RDWR | libc::O_CLOEXEC) };
         if fd < 0 {
             let err = std::io::Error::last_os_error();
             return Err(LibTpuError::HardwareIoError {
@@ -2335,6 +2475,110 @@ impl SyscallProvider for PosixKernelDriverBackend {
             errno: 9,
             message: format!("POSIX ioctl unsupported on non-Unix host (fd={fd})"),
         })
+    }
+
+    #[cfg(unix)]
+    fn ioctl_int(&self, fd: i32, request: u64, arg_val: usize) -> LibTpuResult<i32> {
+        #[allow(clippy::cast_possible_truncation)]
+        let req_ulong = request as std::ffi::c_ulong;
+        // SAFETY: Kernel scalar-argument ioctls (`VFIO_CHECK_EXTENSION`, `VFIO_SET_IOMMU`) read
+        // the integer value directly from the third argument register without dereferencing it.
+        let rc = unsafe { posix_libc::ioctl(fd, req_ulong, arg_val as *mut std::ffi::c_void) };
+        if rc < 0 {
+            let err = std::io::Error::last_os_error();
+            return Err(LibTpuError::IoctlFailed {
+                request,
+                errno: err.raw_os_error().unwrap_or(9),
+                message: err.to_string(),
+            });
+        }
+        Ok(rc)
+    }
+
+    #[cfg(not(unix))]
+    fn ioctl_int(&self, fd: i32, request: u64, _arg_val: usize) -> LibTpuResult<i32> {
+        Err(LibTpuError::IoctlFailed {
+            request,
+            errno: 9,
+            message: format!("POSIX scalar ioctl unsupported on non-Unix host (fd={fd})"),
+        })
+    }
+
+    #[cfg(unix)]
+    fn pread_device(&self, fd: i32, buf: &mut [u8], offset: u64) -> LibTpuResult<usize> {
+        let off_t = libc::off_t::try_from(offset).map_err(|_| LibTpuError::NumericOverflow {
+            context: "pread_device offset",
+        })?;
+        // SAFETY: `buf` is a valid mutable byte slice of length `buf.len()`.
+        let n = unsafe {
+            libc::pread(
+                fd,
+                buf.as_mut_ptr().cast::<libc::c_void>(),
+                buf.len(),
+                off_t,
+            )
+        };
+        if n < 0 {
+            let err = std::io::Error::last_os_error();
+            return Err(LibTpuError::HardwareIoError {
+                operation: "pread",
+                errno: err.raw_os_error().unwrap_or(5),
+                message: err.to_string(),
+            });
+        }
+        Ok(usize::try_from(n).unwrap_or(0))
+    }
+
+    #[cfg(not(unix))]
+    fn pread_device(&self, fd: i32, _buf: &mut [u8], _offset: u64) -> LibTpuResult<usize> {
+        Err(LibTpuError::HardwareIoError {
+            operation: "pread",
+            errno: 9,
+            message: format!("POSIX pread unsupported on non-Unix host (fd={fd})"),
+        })
+    }
+
+    #[cfg(unix)]
+    fn pwrite_device(&self, fd: i32, buf: &[u8], offset: u64) -> LibTpuResult<usize> {
+        let off_t = libc::off_t::try_from(offset).map_err(|_| LibTpuError::NumericOverflow {
+            context: "pwrite_device offset",
+        })?;
+        // SAFETY: `buf` is a valid immutable byte slice of length `buf.len()`.
+        let n = unsafe { libc::pwrite(fd, buf.as_ptr().cast::<libc::c_void>(), buf.len(), off_t) };
+        if n < 0 {
+            let err = std::io::Error::last_os_error();
+            return Err(LibTpuError::HardwareIoError {
+                operation: "pwrite",
+                errno: err.raw_os_error().unwrap_or(5),
+                message: err.to_string(),
+            });
+        }
+        Ok(usize::try_from(n).unwrap_or(0))
+    }
+
+    #[cfg(not(unix))]
+    fn pwrite_device(&self, fd: i32, _buf: &[u8], _offset: u64) -> LibTpuResult<usize> {
+        Err(LibTpuError::HardwareIoError {
+            operation: "pwrite",
+            errno: 9,
+            message: format!("POSIX pwrite unsupported on non-Unix host (fd={fd})"),
+        })
+    }
+
+    fn mmap_device_region(
+        &self,
+        fd: FileDescriptor,
+        bar_index: u8,
+        size: ByteSize,
+        offset_bytes: u64,
+    ) -> LibTpuResult<MappedBarAperture> {
+        let mut ap = self.mmap_bar_aperture_at_offset(fd, size, offset_bytes)?;
+        ap.bar_index = bar_index;
+        Ok(ap)
+    }
+
+    fn munmap_device_region(&self, aperture: MappedBarAperture) -> LibTpuResult<()> {
+        self.munmap_bar_aperture(aperture)
     }
 
     #[cfg(unix)]
@@ -2976,6 +3220,11 @@ mod tests {
                 .is_err()
         );
         mock.register_io_uring_fixed_buffer(IoUringFixedBufferSlot(0), 0x2000_0000, 4096)?;
+        let (read_event_fd, signal_event_fd) =
+            PosixKernelDriverBackend::new().create_eventfd_pair()?;
+        PosixKernelDriverBackend::new().signal_eventfd(signal_event_fd, 3)?;
+        assert_eq!(mock.wait_for_interrupt_eventfd(read_event_fd, 100)?, 3);
+        PosixKernelDriverBackend::new().close_eventfd_pair(read_event_fd, signal_event_fd)?;
 
         let ckpt = tmp.join("tensor.safetensors");
         let _ = std::fs::write(&ckpt, vec![0xAB_u8; 8192]);
@@ -3097,5 +3346,884 @@ mod tests {
                 | crate::types::IoUringPollMode::InterruptDriven
         ));
         Ok(())
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn test_physical_and_golden_trace_replay_mmio_transports() -> LibTpuResult<()> {
+        // 1. Default SyscallProvider trait methods via EmulatedKernelDriverBackend (`mock_sys`)
+        let mock_sys = EmulatedKernelDriverBackend::default();
+        assert_eq!(mock_sys.ioctl_int(1, 0x3B65, 2)?, 0);
+        assert!(mock_sys.ioctl_int(-1, 0x3B65, 2).is_err());
+        let mut pread_buf = [0xAA_u8; 4];
+        assert_eq!(mock_sys.pread_device(1, &mut pread_buf, 0)?, 4);
+        assert_eq!(pread_buf, [0, 0, 0, 0]);
+        assert_eq!(mock_sys.pwrite_device(1, &[1, 2, 3, 4], 0)?, 4);
+        assert!(
+            mock_sys
+                .mmap_device_region(FileDescriptor(-1), 2, ByteSize(0), 0)
+                .is_err()
+        );
+        let def_ap = mock_sys.mmap_device_region(FileDescriptor(-1), 2, ByteSize(4096), 0)?;
+        assert_eq!(def_ap.bar_index, 2);
+        mock_sys.munmap_device_region(def_ap)?;
+        let def_ev = mock_sys.create_nonblocking_eventfd()?;
+        assert!(def_ev.0 >= 0);
+        let _ = PosixKernelDriverBackend::new().close_device(def_ev.0);
+        assert!(validate_created_eventfd(EventFdHandle(-1)).is_err());
+        assert_eq!(
+            validate_created_eventfd(EventFdHandle(7))?,
+            EventFdHandle(7)
+        );
+
+        // 2. PosixKernelDriverBackend implementations of ioctl_int, pread_device, pwrite_device, mmap_device_region
+        let posix = PosixKernelDriverBackend::new();
+        let (pipe_r, pipe_w) = posix.create_eventfd_pair()?;
+        assert_eq!(posix.ioctl_int(pipe_r.0, POSIX_FIOCLEX_IOCTL, 0)?, 0);
+        assert!(posix.ioctl_int(-1, POSIX_FIOCLEX_IOCTL, 0).is_err());
+        posix.close_eventfd_pair(pipe_r, pipe_w)?;
+
+        assert!(posix.pread_device(-1, &mut pread_buf, u64::MAX).is_err());
+        assert!(posix.pread_device(-1, &mut pread_buf, 0).is_err());
+        assert!(posix.pwrite_device(-1, &[1, 2], u64::MAX).is_err());
+        assert!(posix.pwrite_device(-1, &[1, 2], 0).is_err());
+
+        let tmp_rw = std::env::temp_dir().join(format!(
+            "ltpu_posix_pread_pwrite_{}_{}.bin",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos())
+        ));
+        std::fs::write(&tmp_rw, [0_u8; 16]).map_err(|e| LibTpuError::HardwareIoError {
+            operation: "write",
+            errno: 5,
+            message: e.to_string(),
+        })?;
+        let tmp_rw_str = tmp_rw.to_string_lossy().into_owned();
+        let rw_fd = posix.open_device(&tmp_rw_str)?;
+        assert_eq!(posix.pwrite_device(rw_fd, &[0xDE, 0xAD, 0xBE, 0xEF], 4)?, 4);
+        assert_eq!(posix.pread_device(rw_fd, &mut pread_buf, 4)?, 4);
+        assert_eq!(pread_buf, [0xDE, 0xAD, 0xBE, 0xEF]);
+        posix.close_device(rw_fd)?;
+        let _ = std::fs::remove_file(&tmp_rw);
+
+        assert!(
+            posix
+                .mmap_device_region(FileDescriptor(-1), 4, ByteSize(0), 0)
+                .is_err()
+        );
+        let bar4_ap = posix.mmap_device_region(FileDescriptor(-1), 4, ByteSize(4096), 0)?;
+        assert_eq!(bar4_ap.bar_index, 4);
+
+        let mut bar0_ap = posix.mmap_bar_aperture(FileDescriptor(-1), ByteSize(4096))?;
+        bar0_ap.bar_index = 0;
+        let mut bar2_ap = posix.mmap_bar_aperture(FileDescriptor(-1), ByteSize(8192))?;
+        bar2_ap.bar_index = 2;
+
+        let phys = PhysicalMmioTransport::new(Some(bar0_ap), Some(bar2_ap), None);
+        let phys_with_bar4 =
+            PhysicalMmioTransport::new(Some(bar0_ap), Some(bar2_ap), Some(bar4_ap));
+        assert_eq!(phys.bar_aperture_size(0), Some(ByteSize(4096)));
+        assert_eq!(phys.bar_aperture_size(2), Some(ByteSize(8192)));
+        assert_eq!(phys.bar_aperture_size(4), None);
+        assert_eq!(phys_with_bar4.bar_aperture_size(4), Some(ByteSize(4096)));
+        assert_eq!(phys.bar_aperture_size(99), None);
+
+        phys.write_gcsr_u32(0, MmioOffset(0x100), 0xDEAD_BEEF)?;
+        assert_eq!(phys.read_gcsr_u32(0, MmioOffset(0x100))?, 0xDEAD_BEEF);
+
+        phys.write_gcsr_u64(2, MmioOffset(0x200), 0x0123_4567_89AB_CDEF)?;
+        assert_eq!(
+            phys.read_gcsr_u64(2, MmioOffset(0x200))?,
+            0x0123_4567_89AB_CDEF
+        );
+
+        phys.write_doorbell_u64(2, MmioOffset(0x208), 0x55AA_55AA_0000_0001)?;
+        assert_eq!(
+            phys.read_completion_status_u64(2, MmioOffset(0x208))?,
+            0x55AA_55AA_0000_0001
+        );
+
+        // Bounds, alignment, overflow, unmapped BAR, invalid BAR, and read-only enforcement
+        assert!(phys.read_gcsr_u32(0, MmioOffset(0x102)).is_err());
+        assert!(phys.write_gcsr_u32(0, MmioOffset(0x102), 1).is_err());
+        assert!(phys.read_gcsr_u64(0, MmioOffset(0x104)).is_err());
+        assert!(phys.write_gcsr_u64(0, MmioOffset(0x104), 1).is_err());
+        assert!(phys.read_gcsr_u32(0, MmioOffset(4096)).is_err());
+        assert!(phys.write_gcsr_u64(0, MmioOffset(4096), 1).is_err());
+        assert!(
+            phys.read_gcsr_u64(0, MmioOffset(0xFFFF_FFFF_FFFF_FFF8))
+                .is_err()
+        );
+        assert!(phys.read_gcsr_u32(4, MmioOffset(0)).is_err());
+        assert!(phys.write_gcsr_u32(4, MmioOffset(0), 1).is_err());
+        assert!(phys.read_gcsr_u64(4, MmioOffset(0)).is_err());
+        assert!(phys.write_gcsr_u64(4, MmioOffset(0), 1).is_err());
+        assert!(phys.write_doorbell_u64(4, MmioOffset(0), 1).is_err());
+        assert!(phys.read_completion_status_u64(4, MmioOffset(0)).is_err());
+        assert!(phys.read_gcsr_u32(99, MmioOffset(0)).is_err());
+
+        let mut ro_bar0 = bar0_ap;
+        ro_bar0.writable = false;
+        let mut ro_bar2 = bar2_ap;
+        ro_bar2.writable = false;
+        let mut ro_bar4 = bar4_ap;
+        ro_bar4.writable = false;
+        let ro_phys = PhysicalMmioTransport::new(Some(ro_bar0), Some(ro_bar2), Some(ro_bar4));
+        assert!(phys_with_bar4.is_bar_writable(0));
+        assert!(phys_with_bar4.is_bar_writable(2));
+        assert!(phys_with_bar4.is_bar_writable(4));
+        assert!(!phys_with_bar4.is_bar_writable(99));
+        assert!(!ro_phys.is_bar_writable(0));
+        assert!(!ro_phys.is_bar_writable(2));
+        assert!(!ro_phys.is_bar_writable(4));
+        assert!(!phys.is_bar_writable(4));
+        let replay_empty = GoldenTraceReplayMmioTransport::new(Vec::new());
+        assert!(replay_empty.is_bar_writable(0));
+        assert!(!replay_empty.is_bar_writable(4));
+        assert!(ro_phys.write_gcsr_u32(0, MmioOffset(0), 7).is_err());
+        assert!(ro_phys.write_gcsr_u64(0, MmioOffset(0), 7).is_err());
+
+        let mut null_bar0 = bar0_ap;
+        null_bar0.base_vaddr = 0;
+        let null_phys = PhysicalMmioTransport::new(Some(null_bar0), None, None);
+        assert!(null_phys.read_gcsr_u32(0, MmioOffset(0)).is_err());
+        assert!(null_phys.read_gcsr_u64(0, MmioOffset(0)).is_err());
+
+        let ovf_phys = PhysicalMmioTransport::new(
+            Some(MappedBarAperture {
+                bar_index: 0,
+                base_vaddr: usize::MAX - 3,
+                size: ByteSize(64),
+                writable: true,
+            }),
+            None,
+            None,
+        );
+        assert!(ovf_phys.read_gcsr_u32(0, MmioOffset(8)).is_err());
+
+        let misalign_phys = PhysicalMmioTransport::new(
+            Some(MappedBarAperture {
+                bar_index: 0,
+                base_vaddr: 1,
+                size: ByteSize(64),
+                writable: true,
+            }),
+            None,
+            None,
+        );
+        assert!(misalign_phys.read_gcsr_u32(0, MmioOffset(0)).is_err());
+
+        // GoldenTraceReplayMmioTransport from JSONL (with blank line) & proto (with non-MMIO record)
+        let jsonl = concat!(
+            "\n   \n",
+            "{\"seq\":1,\"kind\":\"open\",\"fd_or_bar\":3,\"offset_or_cmd\":2,\"value_or_size\":1}\n",
+            "{\"seq\":2,\"kind\":\"mmio_read\",\"fd_or_bar\":0,\"offset_or_cmd\":16,\"value_or_size\":305419896}\n",
+            "{\"seq\":3,\"kind\":\"mmio_write\",\"fd_or_bar\":0,\"offset_or_cmd\":24,\"value_or_size\":31}\n",
+            "{\"seq\":4,\"kind\":\"mmio_write\",\"fd_or_bar\":2,\"offset_or_cmd\":64,\"value_or_size\":99}\n",
+            "{\"seq\":5,\"kind\":\"mmio_read\",\"fd_or_bar\":2,\"offset_or_cmd\":72,\"value_or_size\":1}\n",
+        );
+        let replay = GoldenTraceReplayMmioTransport::from_phase0_mmio_jsonl(jsonl)?;
+        assert_eq!(replay.total_steps(), 4);
+        assert_eq!(replay.remaining_steps(), 4);
+        assert!(!replay.is_complete());
+        assert_eq!(
+            replay.bar_aperture_size(0),
+            Some(ByteSize(64 * 1024 * 1024))
+        );
+        assert_eq!(
+            replay.bar_aperture_size(2),
+            Some(ByteSize(2 * 1024 * 1024 * 1024))
+        );
+        assert_eq!(replay.bar_aperture_size(4), None);
+
+        assert_eq!(replay.read_gcsr_u32(0, MmioOffset(16))?, 305_419_896);
+        replay.write_gcsr_u32(0, MmioOffset(24), 31)?;
+        replay.write_doorbell_u64(2, MmioOffset(64), 99)?;
+        assert_eq!(replay.read_completion_status_u64(2, MmioOffset(72))?, 1);
+        assert!(replay.is_complete());
+        assert_eq!(replay.remaining_steps(), 0);
+        assert!(replay.read_gcsr_u64(0, MmioOffset(0)).is_err());
+        assert!(replay.read_gcsr_u32(0, MmioOffset(0)).is_err());
+        assert!(replay.write_gcsr_u64(0, MmioOffset(0), 0).is_err());
+        assert!(replay.write_gcsr_u32(0, MmioOffset(0), 0).is_err());
+
+        // Mismatch assertions & proto constructor
+        let proto_records = vec![
+            crate::proto::SiliconMmioTraceRecordProto {
+                seq: 0,
+                timestamp_ns: 0,
+                event_kind: String::from("ioctl"),
+                target_path: String::new(),
+                fd_or_bar: 3,
+                cmd_or_offset: 0x3B64,
+                value_or_size: 0,
+                return_code: 0,
+                symbol_name: String::new(),
+                struct_payload: Vec::new(),
+            },
+            crate::proto::SiliconMmioTraceRecordProto {
+                seq: 1,
+                timestamp_ns: 0,
+                event_kind: String::from("mmio_write"),
+                target_path: String::new(),
+                fd_or_bar: 0,
+                cmd_or_offset: 0x20,
+                value_or_size: 0xABCD,
+                return_code: 0,
+                symbol_name: String::new(),
+                struct_payload: Vec::new(),
+            },
+            crate::proto::SiliconMmioTraceRecordProto {
+                seq: 2,
+                timestamp_ns: 0,
+                event_kind: String::from("mmio_read"),
+                target_path: String::new(),
+                fd_or_bar: 2,
+                cmd_or_offset: 0x40,
+                value_or_size: 0x1234,
+                return_code: 0,
+                symbol_name: String::new(),
+                struct_payload: Vec::new(),
+            },
+        ];
+        let replay_proto = GoldenTraceReplayMmioTransport::from_proto_records(&proto_records);
+        assert!(replay_proto.read_gcsr_u64(0, MmioOffset(0x20)).is_err());
+        assert!(
+            replay_proto
+                .write_gcsr_u64(2, MmioOffset(0x20), 0xABCD)
+                .is_err()
+        );
+        assert!(
+            replay_proto
+                .write_gcsr_u64(0, MmioOffset(0x28), 0xABCD)
+                .is_err()
+        );
+        assert!(
+            replay_proto
+                .write_gcsr_u64(0, MmioOffset(0x20), 0x9999)
+                .is_err()
+        );
+        replay_proto.write_gcsr_u64(0, MmioOffset(0x20), 0xABCD)?;
+        assert!(
+            replay_proto
+                .write_gcsr_u64(2, MmioOffset(0x40), 0x1234)
+                .is_err()
+        );
+        assert!(replay_proto.read_gcsr_u64(0, MmioOffset(0x40)).is_err());
+        assert!(replay_proto.read_gcsr_u64(2, MmioOffset(0x48)).is_err());
+        assert_eq!(replay_proto.read_gcsr_u64(2, MmioOffset(0x40))?, 0x1234);
+        assert!(replay_proto.is_complete());
+        assert_eq!(replay_proto.replayed_history().len(), 2);
+
+        assert!(GoldenTraceReplayMmioTransport::from_phase0_mmio_jsonl("not_json").is_err());
+        assert!(GoldenTraceReplayMmioTransport::from_golden_json_array("not_json").is_err());
+        let golden_arr = r#"[
+            {"seq":1,"kind":"open","fd_or_bar":3,"offset_or_cmd":2,"value_or_size":1},
+            {"seq":2,"kind":"mmio_read","fd_or_bar":0,"offset_or_cmd":16,"value_or_size":42},
+            {"seq":3,"kind":"mmio_write","fd_or_bar":2,"offset_or_cmd":32,"value_or_size":99}
+        ]"#;
+        let replay_arr = GoldenTraceReplayMmioTransport::from_golden_json_array(golden_arr)?;
+        assert_eq!(replay_arr.total_steps(), 2);
+        assert_eq!(replay_arr.read_gcsr_u64(0, MmioOffset(16))?, 42);
+        replay_arr.write_gcsr_u64(2, MmioOffset(32), 99)?;
+        assert!(replay_arr.is_complete());
+
+        posix.munmap_device_region(bar4_ap)?;
+        posix.munmap_bar_aperture(bar0_ap)?;
+        posix.munmap_bar_aperture(bar2_ap)?;
+        Ok(())
+    }
+}
+
+/// Direction of an expected MMIO operation in [`GoldenTraceReplayMmioTransport`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GoldenMmioStepKind {
+    /// Expected volatile GCSR read returning `value`.
+    Read,
+    /// Expected volatile GCSR write asserting `value`.
+    Write,
+}
+
+/// Single expected BAR0/BAR2/BAR4 MMIO access in [`GoldenTraceReplayMmioTransport`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct GoldenMmioStep {
+    /// Read vs. Write direction.
+    pub kind: GoldenMmioStepKind,
+    /// `PCIe` BAR index (`0`, `2`, or `4`).
+    pub bar_index: u8,
+    /// Byte offset within `bar_index`.
+    pub offset: MmioOffset,
+    /// Expected or returned 64-bit register word.
+    pub value: u64,
+}
+
+/// Trait abstracting physical volatile `PCIe` BAR GCSR MMIO access ([`PhysicalMmioTransport`])
+/// and deterministic Phase 0 Cloud TPU golden trace replay ([`GoldenTraceReplayMmioTransport`]).
+pub trait SiliconMmioTransport: Send + Sync + std::fmt::Debug {
+    /// Returns the mapped byte capacity of `bar_index` (`0`, `2`, or `4`), if mapped.
+    ///
+    /// # Arguments
+    ///
+    /// * `bar_index` - `PCIe` BAR index (`0`, `2`, or `4`).
+    fn bar_aperture_size(&self, bar_index: u8) -> Option<ByteSize>;
+
+    /// Returns `true` when `bar_index` (`0`, `2`, or `4`) is mapped with `PROT_WRITE` write permission.
+    ///
+    /// # Arguments
+    ///
+    /// * `bar_index` - `PCIe` BAR index (`0`, `2`, or `4`).
+    fn is_bar_writable(&self, bar_index: u8) -> bool {
+        self.bar_aperture_size(bar_index).is_some()
+    }
+
+    /// Performs an aligned 32-bit GCSR read from `bar_index` at `offset` followed by an
+    /// `Ordering::Acquire` architectural memory barrier.
+    ///
+    /// # Arguments
+    ///
+    /// * `bar_index` - `PCIe` BAR index (`0`, `2`, or `4`).
+    /// * `offset` - 4-byte-aligned byte offset within the BAR aperture.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LibTpuError::MmioOutOfBounds`] if unmapped, unaligned, or out of bounds.
+    fn read_gcsr_u32(&self, bar_index: u8, offset: MmioOffset) -> LibTpuResult<u32>;
+
+    /// Performs an `Ordering::Release` architectural memory barrier followed by an aligned
+    /// 32-bit GCSR write to `bar_index` at `offset`.
+    ///
+    /// # Arguments
+    ///
+    /// * `bar_index` - `PCIe` BAR index (`0`, `2`, or `4`).
+    /// * `offset` - 4-byte-aligned byte offset within the BAR aperture.
+    /// * `value` - 32-bit word to write.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LibTpuError::MmioOutOfBounds`] if unmapped, read-only, unaligned, or out of bounds.
+    fn write_gcsr_u32(&self, bar_index: u8, offset: MmioOffset, value: u32) -> LibTpuResult<()>;
+
+    /// Performs an aligned 64-bit GCSR read from `bar_index` at `offset` followed by an
+    /// `Ordering::Acquire` architectural memory barrier.
+    ///
+    /// # Arguments
+    ///
+    /// * `bar_index` - `PCIe` BAR index (`0`, `2`, or `4`).
+    /// * `offset` - 8-byte-aligned byte offset within the BAR aperture.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LibTpuError::MmioOutOfBounds`] if unmapped, unaligned, or out of bounds.
+    fn read_gcsr_u64(&self, bar_index: u8, offset: MmioOffset) -> LibTpuResult<u64>;
+
+    /// Performs an `Ordering::Release` architectural memory barrier followed by an aligned
+    /// 64-bit GCSR write to `bar_index` at `offset`.
+    ///
+    /// # Arguments
+    ///
+    /// * `bar_index` - `PCIe` BAR index (`0`, `2`, or `4`).
+    /// * `offset` - 8-byte-aligned byte offset within the BAR aperture.
+    /// * `value` - 64-bit word to write.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LibTpuError::MmioOutOfBounds`] if unmapped, read-only, unaligned, or out of bounds.
+    fn write_gcsr_u64(&self, bar_index: u8, offset: MmioOffset, value: u64) -> LibTpuResult<()>;
+
+    /// Issues an `Ordering::Release` memory fence and writes a 64-bit hardware doorbell word.
+    ///
+    /// # Arguments
+    ///
+    /// * `bar_index` - `PCIe` BAR index (`0` or `2`).
+    /// * `offset` - 8-byte-aligned doorbell register offset.
+    /// * `doorbell_value` - 64-bit ring tail or sequencer start command.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LibTpuError`] if the doorbell write is out of bounds or diverges from replay.
+    fn write_doorbell_u64(
+        &self,
+        bar_index: u8,
+        offset: MmioOffset,
+        doorbell_value: u64,
+    ) -> LibTpuResult<()> {
+        std::sync::atomic::fence(Ordering::Release);
+        self.write_gcsr_u64(bar_index, offset, doorbell_value)
+    }
+
+    /// Reads a 64-bit hardware status or `SyncFlag` completion word followed by an
+    /// `Ordering::Acquire` memory fence so subsequent DMA host reads observe completed HBM writes.
+    ///
+    /// # Arguments
+    ///
+    /// * `bar_index` - `PCIe` BAR index (`0` or `2`).
+    /// * `offset` - 8-byte-aligned status/completion register offset.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LibTpuError`] if the status read is out of bounds or diverges from replay.
+    fn read_completion_status_u64(&self, bar_index: u8, offset: MmioOffset) -> LibTpuResult<u64> {
+        let word = self.read_gcsr_u64(bar_index, offset)?;
+        std::sync::atomic::fence(Ordering::Acquire);
+        Ok(word)
+    }
+}
+
+/// Direct volatile physical `PCIe` BAR MMIO transport over `mmap`-ed [`MappedBarAperture`] windows.
+///
+/// Executes `core::ptr::read_volatile` and `core::ptr::write_volatile` (`32`-bit and `64`-bit
+/// aligned GCSR accesses) bracketed by `Ordering::Release` fences before writes and
+/// `Ordering::Acquire` fences after reads.
+#[derive(Debug, Clone, Copy)]
+pub struct PhysicalMmioTransport {
+    /// Mapped `PCIe` BAR0 aperture (`HIB` / `Gasket` / `VFIO` management CSRs).
+    pub bar0: Option<MappedBarAperture>,
+    /// Mapped `PCIe` BAR2 aperture (`DeepSea` `TensorCore` / `SparseCore` / `ICI` GCSRs).
+    pub bar2: Option<MappedBarAperture>,
+    /// Optional mapped `PCIe` BAR4 aperture (`v5e` / `v5p` / `v6e` auxiliary window).
+    pub bar4: Option<MappedBarAperture>,
+}
+
+impl PhysicalMmioTransport {
+    /// Creates a new [`PhysicalMmioTransport`] over mapped `BAR0`, `BAR2`, and `BAR4` apertures.
+    ///
+    /// # Arguments
+    ///
+    /// * `bar0` - Optional mapped BAR0 aperture.
+    /// * `bar2` - Optional mapped BAR2 aperture.
+    /// * `bar4` - Optional mapped BAR4 aperture.
+    #[must_use]
+    pub const fn new(
+        bar0: Option<MappedBarAperture>,
+        bar2: Option<MappedBarAperture>,
+        bar4: Option<MappedBarAperture>,
+    ) -> Self {
+        Self { bar0, bar2, bar4 }
+    }
+
+    /// Resolves the [`MappedBarAperture`] for `bar_index` (`0`, `2`, or `4`).
+    ///
+    /// # Arguments
+    ///
+    /// * `bar_index` - `PCIe` BAR index.
+    /// * `offset` - Requested byte offset for error reporting.
+    /// * `access_size` - Access byte width (`4` or `8`).
+    fn resolve_aperture(
+        &self,
+        bar_index: u8,
+        offset: MmioOffset,
+        access_size: usize,
+    ) -> LibTpuResult<MappedBarAperture> {
+        let opt = match bar_index {
+            0 => self.bar0,
+            2 => self.bar2,
+            4 => self.bar4,
+            _ => None,
+        };
+        opt.ok_or(LibTpuError::MmioOutOfBounds {
+            bar_index,
+            offset: offset.0,
+            size: access_size,
+        })
+    }
+
+    /// Validates alignment, non-null base pointer, bounds against `aperture.size`, and writability.
+    ///
+    /// # Arguments
+    ///
+    /// * `aperture` - Target [`MappedBarAperture`].
+    /// * `offset` - Byte offset within `aperture`.
+    /// * `width` - Access width in bytes (`4` or `8`).
+    /// * `require_writable` - Whether `aperture.writable` must be `true`.
+    fn validate_aligned_addr(
+        aperture: MappedBarAperture,
+        offset: MmioOffset,
+        width: usize,
+        require_writable: bool,
+    ) -> LibTpuResult<usize> {
+        let align_mask = width.saturating_sub(1);
+        let align_u64 = align_mask as u64;
+        let end_u64 = offset.0.checked_add(width as u64);
+        if aperture.base_vaddr == 0
+            || (offset.0 & align_u64) != 0
+            || end_u64.is_none_or(|end| end > (aperture.size.0 as u64))
+            || (require_writable && !aperture.writable)
+        {
+            return Err(LibTpuError::MmioOutOfBounds {
+                bar_index: aperture.bar_index,
+                offset: offset.0,
+                size: width,
+            });
+        }
+        #[allow(clippy::cast_possible_truncation)]
+        let off = offset.0 as usize;
+        let Some(addr) = aperture.base_vaddr.checked_add(off) else {
+            return Err(LibTpuError::MmioOutOfBounds {
+                bar_index: aperture.bar_index,
+                offset: offset.0,
+                size: width,
+            });
+        };
+        if (addr & align_mask) != 0 {
+            return Err(LibTpuError::MmioOutOfBounds {
+                bar_index: aperture.bar_index,
+                offset: offset.0,
+                size: width,
+            });
+        }
+        Ok(addr)
+    }
+}
+
+impl SiliconMmioTransport for PhysicalMmioTransport {
+    fn bar_aperture_size(&self, bar_index: u8) -> Option<ByteSize> {
+        match bar_index {
+            0 => self.bar0.map(|a| a.size),
+            2 => self.bar2.map(|a| a.size),
+            4 => self.bar4.map(|a| a.size),
+            _ => None,
+        }
+    }
+
+    fn is_bar_writable(&self, bar_index: u8) -> bool {
+        match bar_index {
+            0 => self.bar0.is_some_and(|a| a.writable),
+            2 => self.bar2.is_some_and(|a| a.writable),
+            4 => self.bar4.is_some_and(|a| a.writable),
+            _ => false,
+        }
+    }
+
+    fn read_gcsr_u32(&self, bar_index: u8, offset: MmioOffset) -> LibTpuResult<u32> {
+        let ap = self.resolve_aperture(bar_index, offset, 4)?;
+        let addr = Self::validate_aligned_addr(ap, offset, 4, false)?;
+        let reg_ptr = addr as *const u32;
+        // SAFETY: `validate_aligned_addr` verified `ap.base_vaddr != 0`, 4-byte alignment of both
+        // `offset` and `reg_ptr`, and `offset + 4 <= ap.size.0` within the live `mmap` VMA.
+        let word = unsafe { core::ptr::read_volatile(reg_ptr) };
+        core::sync::atomic::fence(Ordering::Acquire);
+        Ok(word)
+    }
+
+    fn write_gcsr_u32(&self, bar_index: u8, offset: MmioOffset, value: u32) -> LibTpuResult<()> {
+        let ap = self.resolve_aperture(bar_index, offset, 4)?;
+        let addr = Self::validate_aligned_addr(ap, offset, 4, true)?;
+        let reg_ptr = addr as *mut u32;
+        core::sync::atomic::fence(Ordering::Release);
+        // SAFETY: `validate_aligned_addr` verified `ap.base_vaddr != 0`, `ap.writable == true`,
+        // 4-byte alignment of both `offset` and `reg_ptr`, and `offset + 4 <= ap.size.0`.
+        unsafe {
+            core::ptr::write_volatile(reg_ptr, value);
+        }
+        Ok(())
+    }
+
+    fn read_gcsr_u64(&self, bar_index: u8, offset: MmioOffset) -> LibTpuResult<u64> {
+        let ap = self.resolve_aperture(bar_index, offset, 8)?;
+        let addr = Self::validate_aligned_addr(ap, offset, 8, false)?;
+        let reg_ptr = addr as *const u64;
+        // SAFETY: `validate_aligned_addr` verified `ap.base_vaddr != 0`, 8-byte alignment of both
+        // `offset` and `reg_ptr`, and `offset + 8 <= ap.size.0` within the live `mmap` VMA.
+        let word = unsafe { core::ptr::read_volatile(reg_ptr) };
+        core::sync::atomic::fence(Ordering::Acquire);
+        Ok(word)
+    }
+
+    fn write_gcsr_u64(&self, bar_index: u8, offset: MmioOffset, value: u64) -> LibTpuResult<()> {
+        let ap = self.resolve_aperture(bar_index, offset, 8)?;
+        let addr = Self::validate_aligned_addr(ap, offset, 8, true)?;
+        let reg_ptr = addr as *mut u64;
+        core::sync::atomic::fence(Ordering::Release);
+        // SAFETY: `validate_aligned_addr` verified `ap.base_vaddr != 0`, `ap.writable == true`,
+        // 8-byte alignment of both `offset` and `reg_ptr`, and `offset + 8 <= ap.size.0`.
+        unsafe {
+            core::ptr::write_volatile(reg_ptr, value);
+        }
+        Ok(())
+    }
+}
+
+/// Deterministic MMIO replay transport asserting against Phase 0 Cloud TPU golden traces.
+///
+/// Implements [`SiliconMmioTransport`] so hardware bring-up, HIB DMA, and `TensorCore`/`SparseCore`
+/// doorbell drivers execute identically against recorded Cloud TPU register traces on non-TPU CI
+/// hosts as they do over [`PhysicalMmioTransport`] on live Cloud TPU silicon.
+#[derive(Debug)]
+pub struct GoldenTraceReplayMmioTransport {
+    /// Expected ordered MMIO steps loaded from a Phase 0 golden Cloud TPU trace.
+    steps: Vec<GoldenMmioStep>,
+    /// Current replay step index (`0..=steps.len()`).
+    cursor: Mutex<usize>,
+    /// Chronological log of replayed steps verified so far.
+    history: Mutex<Vec<GoldenMmioStep>>,
+    /// Simulated BAR0 aperture size reported by [`SiliconMmioTransport::bar_aperture_size`].
+    bar0_bytes: ByteSize,
+    /// Simulated BAR2 aperture size reported by [`SiliconMmioTransport::bar_aperture_size`].
+    bar2_bytes: ByteSize,
+}
+
+impl GoldenTraceReplayMmioTransport {
+    /// Constructs a [`GoldenTraceReplayMmioTransport`] from an explicit sequence of [`GoldenMmioStep`]s.
+    ///
+    /// # Arguments
+    ///
+    /// * `steps` - Ordered MMIO read/write expectations.
+    #[must_use]
+    pub const fn new(steps: Vec<GoldenMmioStep>) -> Self {
+        Self {
+            steps,
+            cursor: Mutex::new(0),
+            history: Mutex::new(Vec::new()),
+            bar0_bytes: ByteSize(64 * 1024 * 1024),
+            bar2_bytes: ByteSize(2 * 1024 * 1024 * 1024),
+        }
+    }
+
+    /// Constructs a [`GoldenTraceReplayMmioTransport`] from `SiliconMmioTraceRecordProto` records,
+    /// filtering to `"mmio_read"` and `"mmio_write"` events.
+    ///
+    /// # Arguments
+    ///
+    /// * `records` - Slice of decoded [`crate::proto::SiliconMmioTraceRecordProto`] records.
+    #[must_use]
+    pub fn from_proto_records(records: &[crate::proto::SiliconMmioTraceRecordProto]) -> Self {
+        let mut steps = Vec::new();
+        for rec in records {
+            let kind = match rec.event_kind.as_str() {
+                "mmio_read" => Some(GoldenMmioStepKind::Read),
+                "mmio_write" => Some(GoldenMmioStepKind::Write),
+                _ => None,
+            };
+            if let Some(k) = kind {
+                let bar = u8::try_from(rec.fd_or_bar).unwrap_or(0);
+                steps.push(GoldenMmioStep {
+                    kind: k,
+                    bar_index: bar,
+                    offset: MmioOffset(rec.cmd_or_offset),
+                    value: rec.value_or_size,
+                });
+            }
+        }
+        Self::new(steps)
+    }
+
+    /// Converts a parsed Phase 0 trace JSON object into an expected [`GoldenMmioStep`] when
+    /// `"kind"` is `"mmio_read"` or `"mmio_write"`.
+    ///
+    /// # Arguments
+    ///
+    /// * `val` - Parsed JSON record object.
+    fn parse_trace_json_object_step(val: &serde_json::Value) -> Option<GoldenMmioStep> {
+        let kind_str = val
+            .get("kind")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("");
+        let step_kind = match kind_str {
+            "mmio_read" => GoldenMmioStepKind::Read,
+            "mmio_write" => GoldenMmioStepKind::Write,
+            _ => return None,
+        };
+        let bar_u64 = val
+            .get("fd_or_bar")
+            .and_then(serde_json::Value::as_u64)
+            .unwrap_or(0);
+        let off_u64 = val
+            .get("offset_or_cmd")
+            .and_then(serde_json::Value::as_u64)
+            .unwrap_or(0);
+        let word_u64 = val
+            .get("value_or_size")
+            .and_then(serde_json::Value::as_u64)
+            .unwrap_or(0);
+        Some(GoldenMmioStep {
+            kind: step_kind,
+            bar_index: u8::try_from(bar_u64).unwrap_or(0),
+            offset: MmioOffset(off_u64),
+            value: word_u64,
+        })
+    }
+
+    /// Parses a Phase 0 `.mmio.jsonl` trace file (emitted by `LD_PRELOAD` `capture-hib-trace`)
+    /// into a [`GoldenTraceReplayMmioTransport`].
+    ///
+    /// Non-MMIO syscall records (`open`, `ioctl`, `mmap`, `eventfd2`, `close`) are validated as
+    /// JSON objects and skipped when building the MMIO register expectation stream.
+    ///
+    /// # Arguments
+    ///
+    /// * `jsonl_text` - Newline-delimited JSON trace text.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LibTpuError::InvalidArgument`] if any non-empty line is malformed JSON.
+    pub fn from_phase0_mmio_jsonl(jsonl_text: &str) -> LibTpuResult<Self> {
+        let mut steps = Vec::new();
+        for raw_line in jsonl_text.lines() {
+            let line = raw_line.trim();
+            if line.is_empty() {
+                continue;
+            }
+            let val: serde_json::Value =
+                serde_json::from_str(line).map_err(|err| LibTpuError::InvalidArgument {
+                    parameter: "mmio_jsonl",
+                    reason: format!("Malformed Phase 0 MMIO trace JSONL line '{line}': {err}"),
+                })?;
+            if let Some(step) = Self::parse_trace_json_object_step(&val) {
+                steps.push(step);
+            }
+        }
+        Ok(Self::new(steps))
+    }
+
+    /// Parses a golden bring-up JSON array (e.g. `docs/reverse_engineering/golden_mmio_traces/v6e_golden_bringup.json`)
+    /// into a [`GoldenTraceReplayMmioTransport`].
+    ///
+    /// # Arguments
+    ///
+    /// * `json_text` - JSON array of trace step objects.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LibTpuError::InvalidArgument`] if `json_text` is not a valid JSON array.
+    pub fn from_golden_json_array(json_text: &str) -> LibTpuResult<Self> {
+        let entries: Vec<serde_json::Value> =
+            serde_json::from_str(json_text).map_err(|err| LibTpuError::InvalidArgument {
+                parameter: "golden_json_array",
+                reason: format!("Malformed Phase 0 golden MMIO JSON array: {err}"),
+            })?;
+        let steps = entries
+            .iter()
+            .filter_map(Self::parse_trace_json_object_step)
+            .collect();
+        Ok(Self::new(steps))
+    }
+
+    /// Returns the total number of expected MMIO steps in this trace.
+    #[must_use]
+    pub fn total_steps(&self) -> usize {
+        self.steps.len()
+    }
+
+    /// Returns the number of unconsumed MMIO steps remaining in this trace.
+    #[must_use]
+    pub fn remaining_steps(&self) -> usize {
+        let idx = *self.cursor.lock();
+        self.steps.len().saturating_sub(idx)
+    }
+
+    /// Returns `true` when every expected MMIO step in the golden trace has been consumed.
+    #[must_use]
+    pub fn is_complete(&self) -> bool {
+        self.remaining_steps() == 0
+    }
+
+    /// Returns a cloned snapshot of all replayed [`GoldenMmioStep`]s verified so far.
+    #[must_use]
+    pub fn replayed_history(&self) -> Vec<GoldenMmioStep> {
+        self.history.lock().clone()
+    }
+
+    /// Validates and advances the next expected MMIO read step.
+    ///
+    /// # Arguments
+    ///
+    /// * `bar_index` - Requested BAR index.
+    /// * `offset` - Requested byte offset.
+    fn consume_read(&self, bar_index: u8, offset: MmioOffset) -> LibTpuResult<u64> {
+        let mut guard = self.cursor.lock();
+        let idx = *guard;
+        let Some(&expected) = self.steps.get(idx) else {
+            return Err(LibTpuError::InvalidArgument {
+                parameter: "golden_mmio_trace",
+                reason: format!(
+                    "Unexpected MMIO read BAR{bar_index}+0x{:x} after end of golden trace ({idx} steps)",
+                    offset.0
+                ),
+            });
+        };
+        if expected.kind != GoldenMmioStepKind::Read
+            || expected.bar_index != bar_index
+            || expected.offset != offset
+        {
+            return Err(LibTpuError::InvalidArgument {
+                parameter: "golden_mmio_trace",
+                reason: format!(
+                    "Golden MMIO trace mismatch at step {idx}: expected {:?} BAR{}+0x{:x}, got Read BAR{bar_index}+0x{:x}",
+                    expected.kind, expected.bar_index, expected.offset.0, offset.0
+                ),
+            });
+        }
+        *guard = idx + 1;
+        drop(guard);
+        self.history.lock().push(expected);
+        Ok(expected.value)
+    }
+
+    /// Validates and advances the next expected MMIO write step.
+    ///
+    /// # Arguments
+    ///
+    /// * `bar_index` - Target BAR index.
+    /// * `offset` - Target byte offset.
+    /// * `value` - Written 64-bit register word.
+    fn consume_write(&self, bar_index: u8, offset: MmioOffset, value: u64) -> LibTpuResult<()> {
+        let mut guard = self.cursor.lock();
+        let idx = *guard;
+        let Some(&expected) = self.steps.get(idx) else {
+            return Err(LibTpuError::InvalidArgument {
+                parameter: "golden_mmio_trace",
+                reason: format!(
+                    "Unexpected MMIO write BAR{bar_index}+0x{:x}=0x{value:x} after end of golden trace ({idx} steps)",
+                    offset.0
+                ),
+            });
+        };
+        if expected.kind != GoldenMmioStepKind::Write
+            || expected.bar_index != bar_index
+            || expected.offset != offset
+            || expected.value != value
+        {
+            return Err(LibTpuError::InvalidArgument {
+                parameter: "golden_mmio_trace",
+                reason: format!(
+                    "Golden MMIO trace mismatch at step {idx}: expected {:?} BAR{}+0x{:x}=0x{:x}, got Write BAR{bar_index}+0x{:x}=0x{value:x}",
+                    expected.kind, expected.bar_index, expected.offset.0, expected.value, offset.0
+                ),
+            });
+        }
+        *guard = idx + 1;
+        drop(guard);
+        self.history.lock().push(expected);
+        Ok(())
+    }
+}
+
+impl SiliconMmioTransport for GoldenTraceReplayMmioTransport {
+    fn bar_aperture_size(&self, bar_index: u8) -> Option<ByteSize> {
+        match bar_index {
+            0 => Some(self.bar0_bytes),
+            2 => Some(self.bar2_bytes),
+            _ => None,
+        }
+    }
+
+    fn read_gcsr_u32(&self, bar_index: u8, offset: MmioOffset) -> LibTpuResult<u32> {
+        let word = self.consume_read(bar_index, offset)?;
+        #[allow(clippy::cast_possible_truncation)]
+        Ok(word as u32)
+    }
+
+    fn write_gcsr_u32(&self, bar_index: u8, offset: MmioOffset, value: u32) -> LibTpuResult<()> {
+        self.consume_write(bar_index, offset, u64::from(value))
+    }
+
+    fn read_gcsr_u64(&self, bar_index: u8, offset: MmioOffset) -> LibTpuResult<u64> {
+        self.consume_read(bar_index, offset)
+    }
+
+    fn write_gcsr_u64(&self, bar_index: u8, offset: MmioOffset, value: u64) -> LibTpuResult<()> {
+        self.consume_write(bar_index, offset, value)
     }
 }

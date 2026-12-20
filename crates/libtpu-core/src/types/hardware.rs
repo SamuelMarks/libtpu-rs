@@ -1993,6 +1993,54 @@ impl SpmemByteOffset {
     pub const fn as_u32(self) -> u32 {
         self.0
     }
+
+    /// Checked addition returning [`LibTpuError::NumericOverflow`] on overflow.
+    ///
+    /// # Arguments
+    ///
+    /// * `rhs` - Right-hand `SPMEM` byte offset to add.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LibTpuError::NumericOverflow`] if `self.0 + rhs.0` overflows `u32`.
+    pub const fn checked_add(self, rhs: Self) -> LibTpuResult<Self> {
+        match self.0.checked_add(rhs.0) {
+            Some(v) => Ok(Self(v)),
+            None => Err(LibTpuError::NumericOverflow {
+                context: "SpmemByteOffset",
+            }),
+        }
+    }
+
+    /// Checked subtraction returning [`LibTpuError::NumericOverflow`] on underflow.
+    ///
+    /// # Arguments
+    ///
+    /// * `rhs` - Right-hand `SPMEM` byte offset to subtract.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LibTpuError::NumericOverflow`] if `self.0 - rhs.0` underflows.
+    pub const fn checked_sub(self, rhs: Self) -> LibTpuResult<Self> {
+        match self.0.checked_sub(rhs.0) {
+            Some(v) => Ok(Self(v)),
+            None => Err(LibTpuError::NumericOverflow {
+                context: "SpmemByteOffset",
+            }),
+        }
+    }
+}
+
+impl TryFrom<u64> for SpmemByteOffset {
+    type Error = LibTpuError;
+
+    fn try_from(value: u64) -> LibTpuResult<Self> {
+        u32::try_from(value)
+            .map(Self)
+            .map_err(|_| LibTpuError::NumericOverflow {
+                context: "SpmemByteOffset",
+            })
+    }
 }
 
 /// Optical Circuit Switch (`OCS`) unit identifier for 3D twisted-torus multi-host pods (`OcsCircuitSwitchId`).
@@ -2304,6 +2352,9 @@ pub enum AmxOuterTileGeometry {
     /// Half-column `32x16x32` dual-tile block (`2` `16x16` `f32` accumulators `tmm0,tmm2`, `1,024` FMAs/step) (`2`).
     #[display("amx_32x16x32_half_n")]
     Tile32x16x32HalfN = 2,
+    /// Software-pipelined `64x32x32` dual-quad block (`2` vertical `32x32` `A` strips reusing stationary `B` tiles in `tmm6..tmm7`, `4,096` FMAs/B-load) (`3`).
+    #[display("amx_64x32x32_software_pipelined")]
+    Tile64x32x32SoftwarePipelined = 3,
 }
 
 impl AmxOuterTileGeometry {
@@ -2314,6 +2365,31 @@ impl AmxOuterTileGeometry {
             Self::Tile32x32x32FullQuad => (32, 32, 32),
             Self::Tile16x32x32HalfM => (16, 32, 32),
             Self::Tile32x16x32HalfN => (32, 16, 32),
+            Self::Tile64x32x32SoftwarePipelined => (64, 32, 32),
+        }
+    }
+}
+
+/// Zero-spill `AMD Zen 4` / `AVX-512_BF16` (`_mm512_dpbf16_ps`) `zmm0..zmm31` tile geometry (`Avx512Bf16Zen4TileShape`).
+#[repr(u8)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Display)]
+pub enum Avx512Bf16Zen4TileShape {
+    /// Two-pass `16x32` zero-spill `zmm` register block (`16` rows x `32` columns across `zmm0..zmm31`) (`0`).
+    #[default]
+    #[display("avx512_bf16_16x32_zero_spill")]
+    Tile16x32ZeroSpillZmm = 0,
+    /// Skinny-row `8x32` block (`16` `zmm` accumulators in `zmm0..zmm15` for `m <= 8`) (`1`).
+    #[display("avx512_bf16_8x32_skinny_m")]
+    Tile8x32SkinnyM = 1,
+}
+
+impl Avx512Bf16Zen4TileShape {
+    /// Returns the `(MR, NR)` micro-kernel dimensions for this [`Avx512Bf16Zen4TileShape`].
+    #[must_use]
+    pub const fn tile_mr_nr(self) -> (usize, usize) {
+        match self {
+            Self::Tile16x32ZeroSpillZmm => (16, 32),
+            Self::Tile8x32SkinnyM => (8, 32),
         }
     }
 }
@@ -2429,6 +2505,150 @@ impl OcsGlobalSyncEpoch {
     /// Returns the raw 64-bit OCS synchronization beacon epoch.
     #[must_use]
     pub const fn as_u64(self) -> u64 {
+        self.0
+    }
+}
+
+/// Validated pre-ungated `VFIO` container or `/dev/accel*` file descriptor inherited via `SCM_RIGHTS` (`VfioContainerLeaseFd`).
+#[repr(transparent)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Display, From, Into)]
+#[display("vfio_lease_fd_{_0}")]
+pub struct VfioContainerLeaseFd(pub i32);
+
+impl VfioContainerLeaseFd {
+    /// Validates a non-negative `VFIO` / `/dev/accel*` container lease file descriptor.
+    ///
+    /// # Arguments
+    ///
+    /// * `device_id` - Target logical TPU device ordinal.
+    /// * `raw_fd` - Raw POSIX file descriptor received over `LIBTPU_VFIO_LEASE_SOCKET`.
+    /// * `socket_path` - Path to the Unix-domain lease socket.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LibTpuError::PreUngatedSiliconLeaseError`] if `raw_fd < 0`.
+    pub fn new_checked(device_id: u32, raw_fd: i32, socket_path: &str) -> LibTpuResult<Self> {
+        if raw_fd < 0 {
+            return Err(LibTpuError::pre_ungated_silicon_lease_error(
+                device_id,
+                raw_fd,
+                String::from(socket_path),
+                "invalid_lease_fd",
+                format!("VfioContainerLeaseFd {raw_fd} must be >= 0"),
+            ));
+        }
+        Ok(Self(raw_fd))
+    }
+
+    /// Returns the raw POSIX file descriptor integer.
+    #[must_use]
+    pub const fn as_raw_fd(self) -> i32 {
+        self.0
+    }
+}
+
+/// Monotonically increasing pre-ungated silicon `VFIO` lease epoch (`SiliconLeaseEpoch`).
+#[repr(transparent)]
+#[derive(
+    Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Display, From, Into,
+)]
+#[display("silicon_lease_{_0}")]
+pub struct SiliconLeaseEpoch(pub u64);
+
+impl SiliconLeaseEpoch {
+    /// Returns the raw 64-bit silicon lease epoch counter.
+    #[must_use]
+    pub const fn as_u64(self) -> u64 {
+        self.0
+    }
+}
+
+/// Bare-metal `PXC_CSRS` systolic clock-island acquisition and lease policy (`SiliconClockLeaseMode`).
+#[repr(u8)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Display)]
+pub enum SiliconClockLeaseMode {
+    /// Open `/dev/vfio/*` or `/dev/accel*` directly in the current process (`0`).
+    #[default]
+    #[display("direct_kernel_open")]
+    DirectKernelOpen = 0,
+    /// Inherit a pre-ungated `VFIO` container descriptor over `SCM_RIGHTS` without `reset_on_open` FLR (`1`).
+    #[display("inherited_vfio_daemon_lease")]
+    InheritedVfioDaemonLease = 1,
+    /// Cold-boot bare-metal clock islands using a vendor-signed X.509/Ed25519 HIB microcode image (`2`).
+    #[display("vendor_signed_hib_cold_boot")]
+    VendorSignedHibColdBoot = 2,
+}
+
+impl SiliconClockLeaseMode {
+    /// Decodes a raw 8-bit discriminant into [`SiliconClockLeaseMode`].
+    ///
+    /// # Arguments
+    ///
+    /// * `raw` - Raw mode discriminant (`0..=2`).
+    #[must_use]
+    pub const fn from_raw(raw: u8) -> Self {
+        match raw {
+            1 => Self::InheritedVfioDaemonLease,
+            2 => Self::VendorSignedHibColdBoot,
+            _ => Self::DirectKernelOpen,
+        }
+    }
+
+    /// Returns the raw 8-bit discriminant of this [`SiliconClockLeaseMode`].
+    #[must_use]
+    pub const fn as_raw(self) -> u8 {
+        self as u8
+    }
+}
+
+/// Multi-host Optical Circuit Switch (`OCS`) pod topology class (`OcsTopologyClass`).
+#[repr(u8)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Display)]
+pub enum OcsTopologyClass {
+    /// Single-host 4-chip board/tray sub-slice (`v4-8`, `v5litepod-4`, `v5p-8`, `v6e-4`) (`0`).
+    #[default]
+    #[display("single_host_subslice_4")]
+    SingleHostSubSlice4 = 0,
+    /// Multi-host 2D twisted-torus optical pod slice (`16`–`32` chips, e.g. `v5litepod-16`, `v6e-16`) (`1`).
+    #[display("multihost_2d_twisted_torus_16")]
+    MultiHost2DTwistedTorus16 = 1,
+    /// Multi-host 3D OCS-reconfigurable twisted-torus pod (`16`–`8960` chips, e.g. `v4-16`..`v5p-8960`, `v6e-256`) (`2`).
+    #[display("multihost_3d_twisted_torus_64plus")]
+    MultiHost3DTwistedTorus64Plus = 2,
+}
+
+impl OcsTopologyClass {
+    /// Classifies `(host_count, chip_count, generation)` into an [`OcsTopologyClass`].
+    ///
+    /// # Arguments
+    ///
+    /// * `host_count` - Participating worker host count in the slice.
+    /// * `chip_count` - Total physical TPU chips in the slice.
+    /// * `generation` - Target [`TpuGeneration`].
+    #[must_use]
+    pub const fn classify(host_count: u32, chip_count: u32, generation: TpuGeneration) -> Self {
+        if host_count <= 1 && chip_count <= 8 {
+            Self::SingleHostSubSlice4
+        } else if matches!(generation, TpuGeneration::V5e | TpuGeneration::V6e) && chip_count < 64 {
+            Self::MultiHost2DTwistedTorus16
+        } else {
+            Self::MultiHost3DTwistedTorus64Plus
+        }
+    }
+}
+
+/// Distributed `tensorflow.profiler.XSpace` global timeline anchor in signed nanoseconds (`XSpaceClockAlignmentAnchorNs`).
+#[repr(transparent)]
+#[derive(
+    Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Display, From, Into,
+)]
+#[display("xspace_anchor_{_0}ns")]
+pub struct XSpaceClockAlignmentAnchorNs(pub i64);
+
+impl XSpaceClockAlignmentAnchorNs {
+    /// Returns the raw signed 64-bit nanosecond alignment anchor.
+    #[must_use]
+    pub const fn as_i64(self) -> i64 {
         self.0
     }
 }
@@ -3058,6 +3278,20 @@ mod tests {
         assert_eq!(sp_off.as_u32(), 0x4000);
         assert_eq!(u32::from(sp_off), 0x4000);
         assert_eq!(sp_off.to_string(), "spmem+0x4000");
+        assert_eq!(SpmemByteOffset::try_from(0x4000_u64), Ok(sp_off));
+        assert!(SpmemByteOffset::try_from(u64::MAX).is_err());
+        assert_eq!(
+            sp_off
+                .checked_add(SpmemByteOffset(0x100))
+                .and_then(|x| x.checked_sub(SpmemByteOffset(0x100))),
+            Ok(sp_off)
+        );
+        assert!(
+            SpmemByteOffset(u32::MAX)
+                .checked_add(SpmemByteOffset(1))
+                .is_err()
+        );
+        assert!(SpmemByteOffset(0).checked_sub(SpmemByteOffset(1)).is_err());
 
         let ocs = OcsCircuitSwitchId::from(7_u16);
         assert_eq!(ocs.as_u16(), 7);
@@ -3208,7 +3442,83 @@ mod tests {
             AmxOuterTileGeometry::Tile32x16x32HalfN.tile_dims_m_n_k(),
             (32, 16, 32)
         );
+        assert_eq!(
+            AmxOuterTileGeometry::Tile64x32x32SoftwarePipelined.tile_dims_m_n_k(),
+            (64, 32, 32)
+        );
         assert_ne!(AmxOuterTileGeometry::Tile32x32x32FullQuad.to_string(), "");
+        assert_eq!(Avx512Bf16Zen4TileShape::default().tile_mr_nr(), (16, 32));
+        assert_eq!(
+            Avx512Bf16Zen4TileShape::Tile8x32SkinnyM.tile_mr_nr(),
+            (8, 32)
+        );
+        assert_ne!(
+            Avx512Bf16Zen4TileShape::Tile16x32ZeroSpillZmm.to_string(),
+            ""
+        );
+
+        assert!(VfioContainerLeaseFd::new_checked(0, -1, "/tmp/lease.sock").is_err());
+        let lfd = VfioContainerLeaseFd::new_checked(0, 11, "/tmp/lease.sock")
+            .unwrap_or(VfioContainerLeaseFd(0));
+        assert_eq!(lfd.as_raw_fd(), 11);
+        assert_eq!(i32::from(lfd), 11);
+        assert_eq!(VfioContainerLeaseFd::from(11_i32), lfd);
+        assert_eq!(lfd.to_string(), "vfio_lease_fd_11");
+
+        let slep = SiliconLeaseEpoch::from(7_u64);
+        assert_eq!(slep.as_u64(), 7);
+        assert_eq!(u64::from(slep), 7);
+        assert_eq!(SiliconLeaseEpoch::default().as_u64(), 0);
+        assert_eq!(slep.to_string(), "silicon_lease_7");
+
+        assert_eq!(
+            SiliconClockLeaseMode::default(),
+            SiliconClockLeaseMode::DirectKernelOpen
+        );
+        for raw_lm in 0_u8..=3 {
+            let lm = SiliconClockLeaseMode::from_raw(raw_lm);
+            assert!(lm.as_raw() <= 2);
+            assert_ne!(lm.to_string(), "");
+        }
+
+        assert_eq!(
+            OcsTopologyClass::default(),
+            OcsTopologyClass::SingleHostSubSlice4
+        );
+        assert_eq!(
+            OcsTopologyClass::classify(1, 4, TpuGeneration::V6e),
+            OcsTopologyClass::SingleHostSubSlice4
+        );
+        assert_eq!(
+            OcsTopologyClass::classify(4, 16, TpuGeneration::V6e),
+            OcsTopologyClass::MultiHost2DTwistedTorus16
+        );
+        assert_eq!(
+            OcsTopologyClass::classify(16, 64, TpuGeneration::V6e),
+            OcsTopologyClass::MultiHost3DTwistedTorus64Plus
+        );
+        assert_eq!(
+            OcsTopologyClass::classify(1, 16, TpuGeneration::V5p),
+            OcsTopologyClass::MultiHost3DTwistedTorus64Plus
+        );
+        assert_eq!(
+            OcsTopologyClass::classify(4, 16, TpuGeneration::V5p),
+            OcsTopologyClass::MultiHost3DTwistedTorus64Plus
+        );
+        assert_eq!(
+            OcsTopologyClass::classify(1, 16, TpuGeneration::V5p),
+            OcsTopologyClass::MultiHost3DTwistedTorus64Plus
+        );
+        assert_ne!(
+            OcsTopologyClass::MultiHost3DTwistedTorus64Plus.to_string(),
+            ""
+        );
+
+        let anchor = XSpaceClockAlignmentAnchorNs::from(1_500_000_i64);
+        assert_eq!(anchor.as_i64(), 1_500_000);
+        assert_eq!(i64::from(anchor), 1_500_000);
+        assert_eq!(XSpaceClockAlignmentAnchorNs::default().as_i64(), 0);
+        assert_eq!(anchor.to_string(), "xspace_anchor_1500000ns");
 
         assert_eq!(BfmmlaRegisterQuadShape::default().tile_mr_nr(), (8, 16));
         assert_eq!(

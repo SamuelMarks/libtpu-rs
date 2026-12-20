@@ -687,7 +687,12 @@ fn test_layer2_real_handle_extension_lifecycles() {
             out_event: ptr::null_mut(),
         };
         assert!(PJRT_CrossHostTransfers_SendBuffers(ptr::addr_of_mut!(xh_send).cast()).is_null());
-        drop(Box::from_raw(xh_send.out_event));
+        let mut xh_ev_del = PJRT_Event_Destroy_Args {
+            struct_size: size_of::<PJRT_Event_Destroy_Args>(),
+            extension_start: ptr::null_mut(),
+            event: xh_send.out_event,
+        };
+        assert!(PJRT_Event_Destroy(ptr::addr_of_mut!(xh_ev_del).cast()).is_null());
 
         let mut xh_recv = PJRT_CrossHostTransfers_Args {
             struct_size: size_of::<PJRT_CrossHostTransfers_Args>(),
@@ -701,7 +706,8 @@ fn test_layer2_real_handle_extension_lifecycles() {
         assert!(
             PJRT_CrossHostTransfers_ReceiveBuffers(ptr::addr_of_mut!(xh_recv).cast()).is_null()
         );
-        drop(Box::from_raw(xh_recv.out_event));
+        xh_ev_del.event = xh_recv.out_event;
+        assert!(PJRT_Event_Destroy(ptr::addr_of_mut!(xh_ev_del).cast()).is_null());
         assert_eq!(download_f32_buffer(xh_dst, 4), vec![1.0, 2.0, 3.0, 4.0]);
 
         // 6. PJRT_AbiVersion_Extension: Runtime + Executable + Proto roundtrip + Compatible vs Incompatible
@@ -3047,7 +3053,12 @@ fn test_compiler_executable_memory_collectives_profiler_exhaustive() {
         assert!(
             PJRT_CrossHostTransfers_SendBuffers(ptr::addr_of_mut!(xh_send_second).cast()).is_null()
         );
-        drop(Box::from_raw(xh_send_second.out_event));
+        let mut ev_del_send = PJRT_Event_Destroy_Args {
+            struct_size: size_of::<PJRT_Event_Destroy_Args>(),
+            extension_start: ptr::null_mut(),
+            event: xh_send_second.out_event,
+        };
+        assert!(PJRT_Event_Destroy(ptr::addr_of_mut!(ev_del_send).cast()).is_null());
         let mut ev_del = PJRT_Event_Destroy_Args {
             struct_size: size_of::<PJRT_Event_Destroy_Args>(),
             extension_start: ptr::null_mut(),
@@ -3415,12 +3426,13 @@ fn test_remaining_extension_error_and_legacy_branches() {
             raw_buffer: stale_rb,
         };
         assert!(PJRT_RawBuffer_Destroy(ptr::addr_of_mut!(rb_del).cast()).is_null());
-        rb_del.raw_buffer = stale_rb;
+        let unreg_rb = ptr::dangling_mut::<crate::pjrt_types::PJRT_RawBuffer>();
+        rb_del.raw_buffer = unreg_rb;
         assert_and_free_pjrt_error(PJRT_RawBuffer_Destroy(ptr::addr_of_mut!(rb_del).cast()), 3);
         let mut rb_hp = PJRT_RawBuffer_GetHostPointer_Args {
             struct_size: size_of::<PJRT_RawBuffer_GetHostPointer_Args>(),
             extension_start: ptr::null_mut(),
-            raw_buffer: stale_rb.cast_const(),
+            raw_buffer: unreg_rb.cast_const(),
             host_pointer_out: ptr::null_mut(),
         };
         assert_and_free_pjrt_error(
@@ -3430,7 +3442,7 @@ fn test_remaining_extension_error_and_legacy_branches() {
         let mut rb_sz = PJRT_RawBuffer_GetOnDeviceSizeInBytes_Args {
             struct_size: size_of::<PJRT_RawBuffer_GetOnDeviceSizeInBytes_Args>(),
             extension_start: ptr::null_mut(),
-            raw_buffer: stale_rb.cast_const(),
+            raw_buffer: unreg_rb.cast_const(),
             on_device_size_in_bytes: 0,
         };
         assert_and_free_pjrt_error(
@@ -3440,7 +3452,7 @@ fn test_remaining_extension_error_and_legacy_branches() {
         let mut rb_ms = PJRT_RawBuffer_GetMemorySpace_Args {
             struct_size: size_of::<PJRT_RawBuffer_GetMemorySpace_Args>(),
             extension_start: ptr::null_mut(),
-            raw_buffer: stale_rb.cast_const(),
+            raw_buffer: unreg_rb.cast_const(),
             memory_space_out: ptr::null_mut(),
         };
         assert_and_free_pjrt_error(
@@ -3451,7 +3463,7 @@ fn test_remaining_extension_error_and_legacy_branches() {
         let mut rb_cp = PJRT_RawBuffer_CopyRaw_Args {
             struct_size: size_of::<PJRT_RawBuffer_CopyRaw_Args>(),
             extension_start: ptr::null_mut(),
-            buffer: stale_rb,
+            buffer: unreg_rb,
             host_ptr: host_tmp.as_mut_ptr().cast(),
             offset: 0,
             transfer_size: 4,
@@ -3579,7 +3591,12 @@ fn test_remaining_extension_error_and_legacy_branches() {
         assert!(
             PJRT_CrossHostTransfers_CopyToRemoteDevice(ptr::addr_of_mut!(xh_rem).cast()).is_null()
         );
-        drop(Box::from_raw(xh_rem.out_event));
+        let mut xh_rem_del = PJRT_Event_Destroy_Args {
+            struct_size: size_of::<PJRT_Event_Destroy_Args>(),
+            extension_start: ptr::null_mut(),
+            event: xh_rem.out_event,
+        };
+        assert!(PJRT_Event_Destroy(ptr::addr_of_mut!(xh_rem_del).cast()).is_null());
         let mut xh_recv = PJRT_CrossHostTransfers_Args {
             transfer_key: 4242,
             out_event: ptr::null_mut(),
@@ -3588,7 +3605,8 @@ fn test_remaining_extension_error_and_legacy_branches() {
         assert!(
             PJRT_CrossHostTransfers_ReceiveBuffers(ptr::addr_of_mut!(xh_recv).cast()).is_null()
         );
-        drop(Box::from_raw(xh_recv.out_event));
+        xh_rem_del.event = xh_recv.out_event;
+        assert!(PJRT_Event_Destroy(ptr::addr_of_mut!(xh_rem_del).cast()).is_null());
         xh_rem.client = ptr::null_mut();
         assert_and_free_pjrt_error(
             PJRT_CrossHostTransfers_SendBuffers(ptr::addr_of_mut!(xh_rem).cast()),
@@ -3772,7 +3790,7 @@ fn test_remaining_extension_error_and_legacy_branches() {
             result: res_ptr,
         };
         assert!((p_api.consume_result_destroy)(ptr::addr_of_mut!(p_cdel).cast()).is_null());
-        p_cdel.result = res_ptr;
+        p_cdel.result = ptr::dangling_mut();
         assert_and_free_pjrt_error(
             (p_api.consume_result_destroy)(ptr::addr_of_mut!(p_cdel).cast()),
             3,
@@ -3791,7 +3809,7 @@ fn test_remaining_extension_error_and_legacy_branches() {
         assert!((p_api.collect_data)(leg_cd.as_mut_ptr().cast()).is_null());
 
         assert!((p_api.destroy)(leg_start.as_mut_ptr().cast()).is_null());
-        p_cons_live.profiler = leg_inst;
+        p_cons_live.profiler = ptr::dangling_mut();
         assert_and_free_pjrt_error((p_api.consume)(ptr::addr_of_mut!(p_cons_live).cast()), 3);
 
         let prof_err = PJRT_Error_From_Code_Profiler_Helper();
@@ -4886,7 +4904,7 @@ fn test_extensions_exhaustive_edge_and_error_contracts() {
         let mut reh_some = PJRT_Megascale_RegisterErrorHandler_Args {
             struct_size: size_of::<PJRT_Megascale_RegisterErrorHandler_Args>(),
             extension_start: ptr::null_mut(),
-            callback_fn: Some(userdata_deleter),
+            callback_fn: Some(dummy_megascale_err_cb),
             handler_id_out: 0,
         };
         assert!(PJRT_Megascale_RegisterErrorHandler(ptr::addr_of_mut!(reh_some).cast()).is_null());
@@ -4955,6 +4973,16 @@ fn test_extensions_exhaustive_edge_and_error_contracts() {
         };
         assert!(PLUGIN_Profiler_Create(ptr::addr_of_mut!(p_create).cast()).is_null());
         let p_inst = p_create.profiler;
+        let mut p_direct_buf = [0_u8; 64];
+        let mut p_direct_cap: usize = p_direct_buf.len();
+        let mut p_cd_direct = PLUGIN_Profiler_CollectData_Args {
+            struct_size: size_of::<PLUGIN_Profiler_CollectData_Args>(),
+            extension_start: ptr::null_mut(),
+            profiler: p_inst,
+            buffer: p_direct_buf.as_mut_ptr(),
+            size_in_bytes: ptr::addr_of_mut!(p_direct_cap),
+        };
+        assert!(PLUGIN_Profiler_CollectData(ptr::addr_of_mut!(p_cd_direct).cast()).is_null());
         let mut p_cons = PLUGIN_Profiler_Consume_Args {
             struct_size: size_of::<PLUGIN_Profiler_Consume_Args>(),
             profiler: p_inst,
@@ -5641,5 +5669,219 @@ fn test_extensions_exhaustive_edge_and_error_contracts() {
             client,
         };
         assert!(PJRT_Client_Destroy(ptr::addr_of_mut!(cli_del).cast()).is_null());
+    }
+}
+
+/// Verifies `OpenXLA` `pjrt_c_api_abi_version_extension.h` compact (`16`/`24`/`32`/`48`-byte,
+/// no-`extension_start`) argument layouts across all 12 `PJRT_AbiVersion_*` entrypoints.
+#[test]
+fn test_openxla_compact_abi_version_extension_layouts() {
+    #[repr(C)]
+    struct OxGetArgs {
+        struct_size: usize,
+        entity: *const std::ffi::c_void,
+        abi_version: *mut crate::pjrt_types::PJRT_AbiVersion_Holder,
+    }
+    #[repr(C)]
+    struct OxDestroyArgs {
+        struct_size: usize,
+        abi_version: *mut crate::pjrt_types::PJRT_AbiVersion_Holder,
+    }
+    #[repr(C)]
+    struct OxCompatArgs {
+        struct_size: usize,
+        abi_version: *const crate::pjrt_types::PJRT_AbiVersion_Holder,
+        other_abi_version: *const crate::pjrt_types::PJRT_AbiVersion_Holder,
+    }
+    #[repr(C)]
+    struct OxPlatformIdArgs {
+        struct_size: usize,
+        abi_version: *const crate::pjrt_types::PJRT_AbiVersion_Holder,
+        platform_id: u64,
+    }
+    #[repr(C)]
+    struct OxToProtoArgs {
+        struct_size: usize,
+        abi_version: *const crate::pjrt_types::PJRT_AbiVersion_Holder,
+        serialized_proto: *const std::os::raw::c_char,
+        serialized_proto_size: usize,
+        serialized_proto_holder: *mut std::ffi::c_void,
+        serialized_proto_deleter: Option<extern "C" fn(*mut std::ffi::c_void)>,
+    }
+    #[repr(C)]
+    struct OxFromProtoArgs {
+        struct_size: usize,
+        serialized_proto: *const std::os::raw::c_char,
+        serialized_proto_size: usize,
+        abi_version: *mut crate::pjrt_types::PJRT_AbiVersion_Holder,
+    }
+
+    // SAFETY: All FFI structs match `OpenXLA` `pjrt_c_api_abi_version_extension.h` exact sizes (`16`, `24`, `32`, `48`).
+    unsafe {
+        let mut rt_get = OxGetArgs {
+            struct_size: size_of::<OxGetArgs>(),
+            entity: ptr::null(),
+            abi_version: ptr::null_mut(),
+        };
+        assert_eq!(rt_get.struct_size, 24);
+        assert!(PJRT_AbiVersion_ClientRuntime(ptr::addr_of_mut!(rt_get).cast()).is_null());
+        assert!(!rt_get.abi_version.is_null());
+
+        let mut ex_get = OxGetArgs {
+            struct_size: size_of::<OxGetArgs>(),
+            entity: ptr::null(),
+            abi_version: ptr::null_mut(),
+        };
+        assert!(PJRT_AbiVersion_ExecutableGet(ptr::addr_of_mut!(ex_get).cast()).is_null());
+        assert!(!ex_get.abi_version.is_null());
+
+        // PlatformId (`24` bytes)
+        let mut rt_pid = OxPlatformIdArgs {
+            struct_size: size_of::<OxPlatformIdArgs>(),
+            abi_version: rt_get.abi_version,
+            platform_id: 0,
+        };
+        assert!(PJRT_AbiVersion_RuntimePlatformId(ptr::addr_of_mut!(rt_pid).cast()).is_null());
+        assert_ne!(rt_pid.platform_id, 0);
+        let mut ex_pid = OxPlatformIdArgs {
+            struct_size: size_of::<OxPlatformIdArgs>(),
+            abi_version: ex_get.abi_version,
+            platform_id: 0,
+        };
+        assert!(PJRT_AbiVersion_ExecutablePlatformId(ptr::addr_of_mut!(ex_pid).cast()).is_null());
+        assert_eq!(ex_pid.platform_id, rt_pid.platform_id);
+
+        // ToProto (`48` bytes with deleter at `+40`) + FromProto (`32` bytes)
+        let mut rt_tp = OxToProtoArgs {
+            struct_size: size_of::<OxToProtoArgs>(),
+            abi_version: rt_get.abi_version,
+            serialized_proto: ptr::null(),
+            serialized_proto_size: 0,
+            serialized_proto_holder: ptr::null_mut(),
+            serialized_proto_deleter: None,
+        };
+        assert_eq!(rt_tp.struct_size, 48);
+        assert!(PJRT_AbiVersion_RuntimeToProto(ptr::addr_of_mut!(rt_tp).cast()).is_null());
+        assert!(rt_tp.serialized_proto_size > 0);
+        assert!(rt_tp.serialized_proto_deleter.is_some());
+
+        let mut ex_tp = OxToProtoArgs {
+            struct_size: size_of::<OxToProtoArgs>(),
+            abi_version: ex_get.abi_version,
+            serialized_proto: ptr::null(),
+            serialized_proto_size: 0,
+            serialized_proto_holder: ptr::null_mut(),
+            serialized_proto_deleter: None,
+        };
+        assert!(PJRT_AbiVersion_ExecutableToProto(ptr::addr_of_mut!(ex_tp).cast()).is_null());
+        assert!(ex_tp.serialized_proto_size > 0);
+
+        let mut rt_fp = OxFromProtoArgs {
+            struct_size: size_of::<OxFromProtoArgs>(),
+            serialized_proto: rt_tp.serialized_proto,
+            serialized_proto_size: rt_tp.serialized_proto_size,
+            abi_version: ptr::null_mut(),
+        };
+        assert_eq!(rt_fp.struct_size, 32);
+        assert!(PJRT_AbiVersion_RuntimeFromProto(ptr::addr_of_mut!(rt_fp).cast()).is_null());
+        let mut ex_fp = OxFromProtoArgs {
+            struct_size: size_of::<OxFromProtoArgs>(),
+            serialized_proto: ex_tp.serialized_proto,
+            serialized_proto_size: ex_tp.serialized_proto_size,
+            abi_version: ptr::null_mut(),
+        };
+        assert!(PJRT_AbiVersion_ExecutableFromProto(ptr::addr_of_mut!(ex_fp).cast()).is_null());
+
+        if let Some(del) = rt_tp.serialized_proto_deleter {
+            del(rt_tp.serialized_proto_holder);
+        }
+        if let Some(del) = ex_tp.serialized_proto_deleter {
+            del(ex_tp.serialized_proto_holder);
+        }
+
+        // Compatible (`24` bytes -> NULL error) vs Incompatible (`24` bytes -> non-NULL error)
+        let mut ok_rt_cmp = OxCompatArgs {
+            struct_size: size_of::<OxCompatArgs>(),
+            abi_version: rt_get.abi_version,
+            other_abi_version: rt_fp.abi_version,
+        };
+        assert!(
+            PJRT_AbiVersion_RuntimeCompatibleWithRuntime(ptr::addr_of_mut!(ok_rt_cmp).cast())
+                .is_null()
+        );
+        let mut ok_ex_cmp = OxCompatArgs {
+            struct_size: size_of::<OxCompatArgs>(),
+            abi_version: rt_get.abi_version,
+            other_abi_version: ex_fp.abi_version,
+        };
+        assert!(
+            PJRT_AbiVersion_RuntimeCompatibleWithExecutable(ptr::addr_of_mut!(ok_ex_cmp).cast())
+                .is_null()
+        );
+
+        use libtpu_core::proto::ProtoSchemaMessage as _;
+        let foreign_rt_pb = libtpu_core::proto::RuntimeAbiVersionProto {
+            platform: 0xDEAD_BEEF,
+            version: Vec::from(&b"9.0.0-v2"[..]),
+        }
+        .encode_proto();
+        let mut bad_rt_fp = OxFromProtoArgs {
+            struct_size: size_of::<OxFromProtoArgs>(),
+            serialized_proto: foreign_rt_pb.as_ptr().cast(),
+            serialized_proto_size: foreign_rt_pb.len(),
+            abi_version: ptr::null_mut(),
+        };
+        assert!(PJRT_AbiVersion_RuntimeFromProto(ptr::addr_of_mut!(bad_rt_fp).cast()).is_null());
+
+        let foreign_ex_pb = libtpu_core::proto::ExecutableAbiVersionProto {
+            platform: 0xDEAD_BEEF,
+            version: Vec::from(&b"9.0.0-v2"[..]),
+        }
+        .encode_proto();
+        let mut bad_ex_fp = OxFromProtoArgs {
+            struct_size: size_of::<OxFromProtoArgs>(),
+            serialized_proto: foreign_ex_pb.as_ptr().cast(),
+            serialized_proto_size: foreign_ex_pb.len(),
+            abi_version: ptr::null_mut(),
+        };
+        assert!(PJRT_AbiVersion_ExecutableFromProto(ptr::addr_of_mut!(bad_ex_fp).cast()).is_null());
+
+        let mut fail_rt_cmp = OxCompatArgs {
+            struct_size: size_of::<OxCompatArgs>(),
+            abi_version: rt_get.abi_version,
+            other_abi_version: bad_rt_fp.abi_version,
+        };
+        assert_and_free_pjrt_error(
+            PJRT_AbiVersion_RuntimeCompatibleWithRuntime(ptr::addr_of_mut!(fail_rt_cmp).cast()),
+            3,
+        );
+        let mut fail_ex_cmp = OxCompatArgs {
+            struct_size: size_of::<OxCompatArgs>(),
+            abi_version: rt_get.abi_version,
+            other_abi_version: bad_ex_fp.abi_version,
+        };
+        assert_and_free_pjrt_error(
+            PJRT_AbiVersion_RuntimeCompatibleWithExecutable(ptr::addr_of_mut!(fail_ex_cmp).cast()),
+            3,
+        );
+
+        // Destroy (`16` bytes) across all allocated handles
+        for h in [rt_get.abi_version, rt_fp.abi_version, bad_rt_fp.abi_version] {
+            let mut d = OxDestroyArgs {
+                struct_size: size_of::<OxDestroyArgs>(),
+                abi_version: h,
+            };
+            assert_eq!(d.struct_size, 16);
+            assert!(PJRT_AbiVersion_RuntimeDestroy(ptr::addr_of_mut!(d).cast()).is_null());
+            assert!(d.abi_version.is_null());
+        }
+        for h in [ex_get.abi_version, ex_fp.abi_version, bad_ex_fp.abi_version] {
+            let mut d = OxDestroyArgs {
+                struct_size: size_of::<OxDestroyArgs>(),
+                abi_version: h,
+            };
+            assert!(PJRT_AbiVersion_ExecutableDestroy(ptr::addr_of_mut!(d).cast()).is_null());
+            assert!(d.abi_version.is_null());
+        }
     }
 }

@@ -6,6 +6,8 @@
 //! - [`optimizers`]: All 18+1 gradient optimizers (`SGD`, `Adagrad`, `AdagradMomentum`, `BoundedAdagrad`, `MdlAdagradLight`, `FrequencyAwareAdagrad`, `ProximalAdagrad`, `Adam`, `FTRL`, `Lion`, `Momentum`, `RMSProp`, `CenteredRMSProp`, `OnlineYogi`, `ProximalYogi`, `Assign`, `FrequencyEstimator`, `UserDefinedProgram`, and `Adadelta`) mapped 1:1 to `tensorflow.tpu.OptimizationParametersProto`.
 
 pub mod codecs;
+/// Authentic `DeepSea` `SparseCore` (`SCS`/`TAC`/`TEC`) & `BarnaCore` hardware ISA lowering and physical `SC0..SC3` launch.
+pub mod deepsea_sparsecore_lowering;
 pub mod optimizers;
 /// Bare-metal `SC0..SC3` COO/CSR hardware sort-and-dedup silicon queue graduation.
 pub mod silicon_queue;
@@ -14,6 +16,14 @@ pub mod spmem_coo_gather;
 pub use self::codecs::{
     SparseCoreBackend, SparseCoreOp, SparseCoreSubcoreKind, SparseCoreV2Codec,
     SparseCoreV2Instruction, SparseCoreV3Codec, SparseCoreV3Instruction, compute_sparsecore_tag8,
+};
+pub use self::deepsea_sparsecore_lowering::{
+    DeepseaSparseCoreProgramEnvelope, EncodedSparseCoreCodeSegments, PhysicalSparseCoreLaunchPort,
+    PhysicalSparseCoreLaunchReport, PhysicalSparseCoreSubcoreLauncher, SparseEmbeddingKernelSpec,
+    SparseWorkloadKind, build_tpu_core_program_abi_proto,
+    decode_code_segments_to_sparsecore_envelope, disassemble_sparsecore_envelope,
+    encode_sparsecore_envelope_to_code_segments, lower_sparse_embedding_kernel_to_deepsea_envelope,
+    optimizer_hardware_microkernel_profile, package_sparsecore_into_tpu_core_program_proto,
 };
 pub use self::optimizers::{SparseCoreGradientOptimizer, SparseCoreOptimizerConfig};
 pub use self::silicon_queue::{

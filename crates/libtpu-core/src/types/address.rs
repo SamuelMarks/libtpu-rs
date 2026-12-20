@@ -947,8 +947,11 @@ impl_checked_newtype_arith!(
     IovaAddress,
     Bar2PinnedApertureOffset,
     VmemAddress,
+    VmemByteOffset,
     SmemAddress,
+    SmemByteOffset,
     CmemAddress,
+    CmemByteOffset,
     ImemAddress,
     SpmemAddress,
     BundlePc,
@@ -1328,6 +1331,220 @@ impl CheckpointShardPlacementSpec {
     }
 }
 
+/// `libibverbs` local protection-domain memory-region key (`IbverbsLkey`) returned by `ibv_reg_dmabuf_mr`.
+#[repr(transparent)]
+#[derive(
+    Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Display, From, Into,
+)]
+#[display("ibv_lkey_{_0:#010x}")]
+pub struct IbverbsLkey(pub u32);
+
+impl IbverbsLkey {
+    /// Returns the raw 32-bit `ibverbs` `lkey`.
+    #[must_use]
+    pub const fn as_u32(self) -> u32 {
+        self.0
+    }
+}
+
+/// `libibverbs` remote RDMA memory-region key (`IbverbsRkey`) returned by `ibv_reg_dmabuf_mr`.
+#[repr(transparent)]
+#[derive(
+    Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Display, From, Into,
+)]
+#[display("ibv_rkey_{_0:#010x}")]
+pub struct IbverbsRkey(pub u32);
+
+impl IbverbsRkey {
+    /// Returns the raw 32-bit `ibverbs` `rkey`.
+    #[must_use]
+    pub const fn as_u32(self) -> u32 {
+        self.0
+    }
+}
+
+bitflags::bitflags! {
+    /// `libibverbs` `ibv_access_flags` bitset passed to `ibv_reg_dmabuf_mr` (`RdmaDmaBufAccessFlags`).
+    #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+    pub struct RdmaDmaBufAccessFlags: u32 {
+        /// `IBV_ACCESS_LOCAL_WRITE` (`1 << 0`).
+        const LOCAL_WRITE = 1 << 0;
+        /// `IBV_ACCESS_REMOTE_WRITE` (`1 << 1`).
+        const REMOTE_WRITE = 1 << 1;
+        /// `IBV_ACCESS_REMOTE_READ` (`1 << 2`).
+        const REMOTE_READ = 1 << 2;
+        /// `IBV_ACCESS_RELAXED_ORDERING` (`1 << 20`) for `PCIe` Gen4/Gen5 P2P completions.
+        const RELAXED_ORDERING = 1 << 20;
+    }
+}
+
+/// Host-to-BAR2 write-combining burst strategy for un-compressible checkpoint streaming (`Bar2WriteCombineMode`).
+#[repr(u8)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Display)]
+pub enum Bar2WriteCombineMode {
+    /// Standard cache-temporal memory stores (`0`).
+    #[display("temporal_cached")]
+    TemporalCached = 0,
+    /// 64-byte cache-line-aligned non-temporal SIMD streaming stores (`_mm512_stream_si512` / `stnp`) (`1`).
+    #[default]
+    #[display("non_temporal_simd_stream_64b")]
+    NonTemporalSimdStream64B = 1,
+}
+
+impl Bar2WriteCombineMode {
+    /// Decodes a raw 8-bit discriminant into [`Bar2WriteCombineMode`].
+    ///
+    /// # Arguments
+    ///
+    /// * `raw` - Raw mode discriminant (`0..=1`).
+    #[must_use]
+    pub const fn from_raw(raw: u8) -> Self {
+        match raw {
+            0 => Self::TemporalCached,
+            _ => Self::NonTemporalSimdStream64B,
+        }
+    }
+
+    /// Returns the raw 8-bit discriminant of this [`Bar2WriteCombineMode`].
+    #[must_use]
+    pub const fn as_raw(self) -> u8 {
+        self as u8
+    }
+}
+
+/// Byte offset of the root B-tree node inside an `Orbax` `manifest.ocdbt` file (`OcdbtBtreeRootOffset`).
+#[repr(transparent)]
+#[derive(
+    Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Display, From, Into, Add, Sub,
+)]
+#[display("ocdbt_root+{_0:#x}")]
+pub struct OcdbtBtreeRootOffset(pub u64);
+
+impl OcdbtBtreeRootOffset {
+    /// Returns the raw 64-bit byte offset of the OCDBT root node.
+    #[must_use]
+    pub const fn as_u64(self) -> u64 {
+        self.0
+    }
+}
+
+/// Validated `[offset, offset + length)` byte extent of an uncompressed `Orbax` OCDBT array chunk (`OcdbtChunkByteSpan`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Display)]
+#[display("ocdbt_chunk[{offset}..+{length})")]
+pub struct OcdbtChunkByteSpan {
+    /// Byte offset inside the backing OCDBT data file.
+    pub offset: u64,
+    /// Uncompressed chunk payload length in bytes.
+    pub length: u64,
+}
+
+impl OcdbtChunkByteSpan {
+    /// Validates that `[offset, offset + length)` fits inside `backing_file_len` without overflow.
+    ///
+    /// # Arguments
+    ///
+    /// * `manifest_path` - Path to the `Orbax` checkpoint directory or manifest.
+    /// * `array_key` - Logical `Orbax` / Zarr v3 array key.
+    /// * `chunk_index` - Zero-based chunk ordinal.
+    /// * `offset` - Start byte offset inside the data file.
+    /// * `length` - Chunk payload byte length.
+    /// * `backing_file_len` - Total byte size of the backing OCDBT data file.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LibTpuError::OrbaxOcdbtCheckpointFormatError`] on zero length, integer overflow, or out-of-bounds span.
+    pub fn new_checked(
+        manifest_path: &str,
+        array_key: &str,
+        chunk_index: u32,
+        offset: u64,
+        length: u64,
+        backing_file_len: u64,
+    ) -> LibTpuResult<Self> {
+        let Some(end) = offset.checked_add(length) else {
+            return Err(LibTpuError::orbax_ocdbt_checkpoint_format_error(
+                String::from(manifest_path),
+                String::from(array_key),
+                chunk_index,
+                length,
+                backing_file_len,
+                String::from("OcdbtChunkByteSpan offset + length overflowed u64"),
+            ));
+        };
+        if length == 0 || end > backing_file_len {
+            return Err(LibTpuError::orbax_ocdbt_checkpoint_format_error(
+                String::from(manifest_path),
+                String::from(array_key),
+                chunk_index,
+                end,
+                backing_file_len,
+                format!(
+                    "OcdbtChunkByteSpan [{offset}..{end}) invalid for backing file len {backing_file_len}"
+                ),
+            ));
+        }
+        Ok(Self { offset, length })
+    }
+
+    /// Returns the exclusive end byte offset (`offset + length`).
+    #[must_use]
+    pub const fn end_offset(self) -> u64 {
+        self.offset.saturating_add(self.length)
+    }
+}
+
+/// Validated 2D Zarr v3 chunk grid tile dimensions `(chunk_rows, chunk_cols)` (`ZarrV3ChunkGridShape`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Display)]
+#[display("zarr_chunk({chunk_rows}x{chunk_cols})")]
+pub struct ZarrV3ChunkGridShape {
+    /// Number of rows per Zarr v3 shard chunk (`>= 1`).
+    pub chunk_rows: usize,
+    /// Number of columns per Zarr v3 shard chunk (`>= 1`).
+    pub chunk_cols: usize,
+}
+
+impl ZarrV3ChunkGridShape {
+    /// Validates non-zero Zarr v3 2D chunk dimensions.
+    ///
+    /// # Arguments
+    ///
+    /// * `manifest_path` - Path to the Zarr v3 / `Orbax` directory.
+    /// * `array_key` - Logical parameter array key.
+    /// * `chunk_rows` - Rows per Zarr v3 chunk.
+    /// * `chunk_cols` - Columns per Zarr v3 chunk.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LibTpuError::OrbaxOcdbtCheckpointFormatError`] if either dimension is zero or overflows `usize`.
+    pub fn new_checked(
+        manifest_path: &str,
+        array_key: &str,
+        chunk_rows: usize,
+        chunk_cols: usize,
+    ) -> LibTpuResult<Self> {
+        if chunk_rows == 0 || chunk_cols == 0 || chunk_rows.checked_mul(chunk_cols).is_none() {
+            return Err(LibTpuError::orbax_ocdbt_checkpoint_format_error(
+                String::from(manifest_path),
+                String::from(array_key),
+                0,
+                0,
+                0,
+                format!("ZarrV3ChunkGridShape ({chunk_rows}x{chunk_cols}) must be non-zero"),
+            ));
+        }
+        Ok(Self {
+            chunk_rows,
+            chunk_cols,
+        })
+    }
+
+    /// Returns the number of elements per chunk (`chunk_rows * chunk_cols`).
+    #[must_use]
+    pub const fn elements_per_chunk(self) -> usize {
+        self.chunk_rows.saturating_mul(self.chunk_cols)
+    }
+}
+
 #[cfg(test)]
 #[allow(clippy::cognitive_complexity, clippy::too_many_lines)]
 #[cfg_attr(coverage_nightly, coverage(off))]
@@ -1496,14 +1713,47 @@ mod tests {
         let vbo = VmemByteOffset::from(0x800_u64) + VmemByteOffset(16) - VmemByteOffset(16);
         assert_eq!(u64::from(vbo), 0x800);
         assert_eq!(vbo.to_string(), "0x800");
+        assert_eq!(
+            vbo.checked_add(VmemByteOffset(16))
+                .and_then(|x| x.checked_sub(VmemByteOffset(16))),
+            Ok(vbo)
+        );
+        assert!(
+            VmemByteOffset(u64::MAX)
+                .checked_add(VmemByteOffset(1))
+                .is_err()
+        );
+        assert!(VmemByteOffset(0).checked_sub(VmemByteOffset(1)).is_err());
 
         let sbo = SmemByteOffset::from(0x100_u64) + SmemByteOffset(8) - SmemByteOffset(8);
         assert_eq!(u64::from(sbo), 0x100);
         assert_eq!(sbo.to_string(), "0x100");
+        assert_eq!(
+            sbo.checked_add(SmemByteOffset(8))
+                .and_then(|x| x.checked_sub(SmemByteOffset(8))),
+            Ok(sbo)
+        );
+        assert!(
+            SmemByteOffset(u64::MAX)
+                .checked_add(SmemByteOffset(1))
+                .is_err()
+        );
+        assert!(SmemByteOffset(0).checked_sub(SmemByteOffset(1)).is_err());
 
         let cbo = CmemByteOffset::from(0x2000_u64) + CmemByteOffset(32) - CmemByteOffset(32);
         assert_eq!(u64::from(cbo), 0x2000);
         assert_eq!(cbo.to_string(), "0x2000");
+        assert_eq!(
+            cbo.checked_add(CmemByteOffset(32))
+                .and_then(|x| x.checked_sub(CmemByteOffset(32))),
+            Ok(cbo)
+        );
+        assert!(
+            CmemByteOffset(u64::MAX)
+                .checked_add(CmemByteOffset(1))
+                .is_err()
+        );
+        assert!(CmemByteOffset(0).checked_sub(CmemByteOffset(1)).is_err());
 
         let hbo: HbmByteOffset = DeviceAddress::from(0x4000_u64);
         assert_eq!(u64::from(hbo), 0x4000);
@@ -1941,5 +2191,63 @@ mod tests {
             assert!(sp.as_raw() <= 2);
             assert_ne!(sp.to_string(), "");
         }
+
+        let lk = IbverbsLkey::from(0x1234_5678_u32);
+        let rk = IbverbsRkey::from(0x8765_4321_u32);
+        assert_eq!(lk.as_u32(), 0x1234_5678);
+        assert_eq!(u32::from(lk), 0x1234_5678);
+        assert_eq!(IbverbsLkey::default().as_u32(), 0);
+        assert_ne!(lk.to_string(), "");
+        assert_eq!(rk.as_u32(), 0x8765_4321);
+        assert_eq!(u32::from(rk), 0x8765_4321);
+        assert_eq!(IbverbsRkey::default().as_u32(), 0);
+        assert_ne!(rk.to_string(), "");
+
+        let rdma_acc = RdmaDmaBufAccessFlags::LOCAL_WRITE
+            | RdmaDmaBufAccessFlags::REMOTE_WRITE
+            | RdmaDmaBufAccessFlags::REMOTE_READ
+            | RdmaDmaBufAccessFlags::RELAXED_ORDERING;
+        assert!(rdma_acc.contains(RdmaDmaBufAccessFlags::RELAXED_ORDERING));
+        assert!(RdmaDmaBufAccessFlags::default().is_empty());
+
+        assert_eq!(
+            Bar2WriteCombineMode::default(),
+            Bar2WriteCombineMode::NonTemporalSimdStream64B
+        );
+        for raw_wc in 0_u8..=2 {
+            let wc = Bar2WriteCombineMode::from_raw(raw_wc);
+            assert!(wc.as_raw() <= 1);
+            assert_ne!(wc.to_string(), "");
+        }
+
+        let ocdbt_root = OcdbtBtreeRootOffset::from(4096_u64) + OcdbtBtreeRootOffset(64)
+            - OcdbtBtreeRootOffset(64);
+        assert_eq!(ocdbt_root.as_u64(), 4096);
+        assert_eq!(u64::from(ocdbt_root), 4096);
+        assert_eq!(OcdbtBtreeRootOffset::default().as_u64(), 0);
+        assert_eq!(ocdbt_root.to_string(), "ocdbt_root+0x1000");
+
+        assert!(OcdbtChunkByteSpan::new_checked("m", "w", 0, u64::MAX, 4, 1024).is_err());
+        assert!(OcdbtChunkByteSpan::new_checked("m", "w", 0, 16, 0, 1024).is_err());
+        assert!(OcdbtChunkByteSpan::new_checked("m", "w", 0, 512, 1024, 1024).is_err());
+        let ospan = OcdbtChunkByteSpan::new_checked("m", "w", 0, 64, 128, 1024).unwrap_or(
+            OcdbtChunkByteSpan {
+                offset: 0,
+                length: 0,
+            },
+        );
+        assert_eq!(ospan.end_offset(), 192);
+        assert_eq!(ospan.to_string(), "ocdbt_chunk[64..+128)");
+
+        assert!(ZarrV3ChunkGridShape::new_checked("m", "w", 0, 16).is_err());
+        assert!(ZarrV3ChunkGridShape::new_checked("m", "w", 16, 0).is_err());
+        assert!(ZarrV3ChunkGridShape::new_checked("m", "w", usize::MAX, 2).is_err());
+        let zgrid =
+            ZarrV3ChunkGridShape::new_checked("m", "w", 64, 128).unwrap_or(ZarrV3ChunkGridShape {
+                chunk_rows: 1,
+                chunk_cols: 1,
+            });
+        assert_eq!(zgrid.elements_per_chunk(), 8192);
+        assert_eq!(zgrid.to_string(), "zarr_chunk(64x128)");
     }
 }

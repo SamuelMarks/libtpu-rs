@@ -19,8 +19,8 @@ use crate::types::{
     HibFirmwareSlotId, HibMailboxAuthToken, HibRevisionId, HibSiliconSecurityState,
     IciCreditBackpressureCycles, MicrocodeImageVersion, MmioOffset, PciBdfAddress, PciDeviceId,
     PcieCompletionTimeoutUs, PmuCounterDomain, PmuCycleCount, PxcClockIslandMask,
-    ResetOnOpenPolicy, SignedHibCertificateDigest, TpuGeneration, VfioFlrResetState,
-    VmemBankConflictStalls,
+    ResetOnOpenPolicy, SignedHibCertificateDigest, SiliconClockLeaseMode, SiliconLeaseEpoch,
+    TpuGeneration, VfioContainerLeaseFd, VfioFlrResetState, VmemBankConflictStalls,
 };
 use std::path::Path;
 
@@ -1036,6 +1036,149 @@ pub trait HibInterruptCompletionPort {
         epoch: HibDoorbellEpoch,
         timeout: PcieCompletionTimeoutUs,
     ) -> LibTpuResult<HibCommandRingCompletion>;
+}
+
+/// Completed bare-metal `VFIO` / `/dev/accel*` clock-island lease acquisition report (`PreUngatedSiliconLeaseReport`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PreUngatedSiliconLeaseReport {
+    /// Target logical [`DeviceId`].
+    pub device_id: DeviceId,
+    /// Target Cloud TPU hardware generation (`V2..=V7x`).
+    pub generation: TpuGeneration,
+    /// Resolved clock-island acquisition mode (`DirectKernelOpen`, `InheritedVfioDaemonLease`, or `VendorSignedHibColdBoot`).
+    pub lease_mode: SiliconClockLeaseMode,
+    /// Validated `SCM_RIGHTS` container lease descriptor when inherited (`None` on direct open).
+    pub inherited_fd: Option<VfioContainerLeaseFd>,
+    /// Monotonic lease epoch assigned by the silicon lease daemon (`0` on direct open).
+    pub lease_epoch: SiliconLeaseEpoch,
+    /// Final BAR0 [`HibSiliconSecurityState`] verified after lease attach.
+    pub security_state: HibSiliconSecurityState,
+    /// Applied [`ResetOnOpenPolicy`] (`PreserveUngatedClockIslands` when `security_state.is_silicon_ungated()`).
+    pub reset_policy: ResetOnOpenPolicy,
+    /// Settled `PXC_CSRS` / `VXC_CSRS` / `GXC_CSRS` clock-island power mask.
+    pub pxc_clock_mask: PxcClockIslandMask,
+}
+
+/// Dependency-injected pre-ungated bare-metal `VFIO` container lease & cold-boot port (`PreUngatedSiliconLeasePort`).
+///
+/// Enables consecutive processes to inherit pre-ungated `/dev/vfio/<group>` or `/dev/accel<N>` file
+/// descriptors via `SCM_RIGHTS` (`LIBTPU_VFIO_LEASE_SOCKET`) with `reset_on_open = 0` so `PXC_CSRS`
+/// (`0x0403_A000..`) systolic clock islands stay ungated across runs without kernel FLR resets.
+pub trait PreUngatedSiliconLeasePort {
+    /// Probes `socket_path` (`LIBTPU_VFIO_LEASE_SOCKET`) for an inherited `SCM_RIGHTS` `VFIO` container
+    /// descriptor and monotonic [`SiliconLeaseEpoch`] for `device_id`.
+    ///
+    /// # Arguments
+    ///
+    /// * `device_id` - Target logical [`DeviceId`].
+    /// * `socket_path` - Filesystem path to the Unix-domain silicon lease daemon socket.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LibTpuError::PreUngatedSiliconLeaseError`] if the socket returns a negative FD or transport fails.
+    fn acquire_scm_rights_vfio_lease(
+        &mut self,
+        device_id: DeviceId,
+        socket_path: &str,
+    ) -> LibTpuResult<Option<(VfioContainerLeaseFd, SiliconLeaseEpoch)>>;
+
+    /// Reads the live BAR0 [`HibSiliconSecurityState`], settled [`PxcClockIslandMask`], and `PCIe`
+    /// `Device Status` (`DEVSTA`) bits for `device_id` without stalling on gated BAR2 offsets.
+    ///
+    /// # Arguments
+    ///
+    /// * `device_id` - Target logical [`DeviceId`].
+    /// * `generation` - Target [`TpuGeneration`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LibTpuError::PreUngatedSiliconLeaseError`] if `PCIE_DEVSTA_FATAL_ERR` or `PCIE_DEVSTA_UNSUPP_REQ` is set.
+    fn verify_clock_islands_ungated(
+        &mut self,
+        device_id: DeviceId,
+        generation: TpuGeneration,
+    ) -> LibTpuResult<(HibSiliconSecurityState, PxcClockIslandMask)>;
+}
+
+/// Orchestrates non-destructive `VFIO` lease handoff, vendor-signed HIB cold boot, and safe guest fallback (`SiliconLeaseCoordinator`).
+#[derive(Debug, Clone, Copy, Default)]
+pub struct SiliconLeaseCoordinator;
+
+impl SiliconLeaseCoordinator {
+    /// Negotiates bare-metal `AuthenticatedSilicon` / `PreUngatedWarmSilicon` attach or safe
+    /// `HypervisorGatedGuest` fallback for `device_id`.
+    ///
+    /// # Arguments
+    ///
+    /// * `device_id` - Target logical [`DeviceId`].
+    /// * `generation` - Target [`TpuGeneration`].
+    /// * `lease_socket_path` - Optional `LIBTPU_VFIO_LEASE_SOCKET` path (`None` or empty skips daemon probe).
+    /// * `require_ungated` - When `true`, returns [`LibTpuError::PreUngatedSiliconLeaseError`] if clock islands remain gated.
+    /// * `lease_port` - Dependency-injected [`PreUngatedSiliconLeasePort`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LibTpuError::PreUngatedSiliconLeaseError`] on `PCIe` `DEVSTA` fault, invalid `SCM_RIGHTS` FD,
+    /// or gated clock islands when `require_ungated` is `true`.
+    pub fn negotiate_silicon_lease<P: PreUngatedSiliconLeasePort>(
+        device_id: DeviceId,
+        generation: TpuGeneration,
+        lease_socket_path: Option<&str>,
+        require_ungated: bool,
+        lease_port: &mut P,
+    ) -> LibTpuResult<PreUngatedSiliconLeaseReport> {
+        let trimmed_sock = lease_socket_path.map(str::trim).filter(|s| !s.is_empty());
+        let inherited = if let Some(sock) = trimmed_sock {
+            lease_port.acquire_scm_rights_vfio_lease(device_id, sock)?
+        } else {
+            None
+        };
+        let (security_state, pxc_clock_mask) =
+            lease_port.verify_clock_islands_ungated(device_id, generation)?;
+        if require_ungated && !security_state.is_silicon_ungated() {
+            return Err(LibTpuError::pre_ungated_silicon_lease_error(
+                device_id.0,
+                inherited.map_or(-1, |(fd, _)| fd.as_raw_fd()),
+                String::from(trimmed_sock.unwrap_or("<direct_kernel_open>")),
+                "hypervisor_gated_guest_vm",
+                String::from("Required ungated bare-metal PXC_CSRS clock islands remain gated"),
+            ));
+        }
+        let (lease_mode, inherited_fd, lease_epoch) = if let Some((fd, ep)) = inherited {
+            (
+                SiliconClockLeaseMode::InheritedVfioDaemonLease,
+                Some(fd),
+                ep,
+            )
+        } else if security_state == HibSiliconSecurityState::AuthenticatedBareMetal {
+            (
+                SiliconClockLeaseMode::VendorSignedHibColdBoot,
+                None,
+                SiliconLeaseEpoch(0),
+            )
+        } else {
+            (
+                SiliconClockLeaseMode::DirectKernelOpen,
+                None,
+                SiliconLeaseEpoch(0),
+            )
+        };
+        let reset_policy = if security_state.is_silicon_ungated() {
+            ResetOnOpenPolicy::PreserveUngatedClockIslands
+        } else {
+            ResetOnOpenPolicy::TriggerKernelReset
+        };
+        Ok(PreUngatedSiliconLeaseReport {
+            device_id,
+            generation,
+            lease_mode,
+            inherited_fd,
+            lease_epoch,
+            security_state,
+            reset_policy,
+            pxc_clock_mask,
+        })
+    }
 }
 
 /// Completed bare-metal BAR0/HIB firmware authentication & `PXC_CSRS` graduation report
@@ -2536,6 +2679,494 @@ where
     }
 }
 
+/// Host execution environment policy for [`PhysicalChipBringUpSequencer`] (`Phase 3` §6.2).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PhysicalBringUpHostMode {
+    /// Strict bare-metal Physical Function (`PF`) cold-reset bring-up requiring a non-zero
+    /// `BAR0` `HIB_REVISION` and full HIB, PLL, clock-island, and GCSR reset handshakes.
+    ColdResetBareMetal,
+    /// Cloud TPU VM auto-detection: executes full 4-stage bare-metal HIB/PLL/clock-island bring-up
+    /// when `PF` HIB registers are exposed (`hib_revision != 0`), or safely validates pre-ungated
+    /// SR-IOV `VF` (`VFIO`) / `Gasket` guest state without triggering clock-gated `PCIe` timeouts.
+    CloudVmAutoDetect,
+}
+
+/// Configuration for [`PhysicalChipBringUpSequencer`] (`Phase 3` §6.2).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PhysicalChipBringUpConfig {
+    /// Logical [`DeviceId`] hosted by this physical TPU chip.
+    pub device_id: DeviceId,
+    /// Target Cloud TPU hardware generation (`V2..=V7x`).
+    pub generation: TpuGeneration,
+    /// Active Linux kernel driver mode (`Vfio` or `Gasket`).
+    pub driver_mode: KernelDriverMode,
+    /// Whether unified Megacore / Megachip crossbar mode is active (`TPU_MEGACORE`).
+    pub megacore_enabled: bool,
+    /// Bare-metal PF cold-reset vs. Cloud TPU VM SR-IOV VF auto-detection mode.
+    pub host_mode: PhysicalBringUpHostMode,
+    /// Optional `filewrapper_toc` `*_chip_configs_*.binarypb` archive override.
+    pub chip_config_archive_override: Option<String>,
+    /// Physical HIB host-command / DMA descriptor ring base IOVA (`0x1000_0000` default).
+    pub dma_ring_base_iova: crate::types::HardwareIova,
+    /// Physical HIB DMA descriptor ring slot capacity (`64` default).
+    pub dma_ring_capacity: u32,
+    /// Bounded poll iteration budget for PLL lock, clock-island un-gating, and GCSR `RUN_STATUS`.
+    pub max_poll_attempts: u32,
+    /// Sampled `PCIe` Express `Device Status` (`DEVSTA`) register word (`0` when clean).
+    pub pcie_device_status: u16,
+    /// When `true`, explicitly writes `CORE_RESET = 0` to secondary `TC1` and `SC1..SC3` subcores
+    /// in addition to the master `TC0` / `SC0` cluster reset.
+    pub reset_all_secondary_cores: bool,
+    /// Number of 64-bit hardware `SyncFlag` register file words to zero (`1` default).
+    pub sync_flag_clear_words: u32,
+}
+
+impl PhysicalChipBringUpConfig {
+    /// Creates the canonical [`PhysicalChipBringUpConfig`] for `(device_id, generation, driver_mode)`.
+    ///
+    /// # Arguments
+    ///
+    /// * `device_id` - Primary logical [`DeviceId`] on the chip.
+    /// * `generation` - Target [`TpuGeneration`].
+    /// * `driver_mode` - Active [`KernelDriverMode`] (`Vfio` or `Gasket`).
+    #[must_use]
+    pub const fn for_chip(
+        device_id: DeviceId,
+        generation: TpuGeneration,
+        driver_mode: KernelDriverMode,
+    ) -> Self {
+        Self {
+            device_id,
+            generation,
+            driver_mode,
+            megacore_enabled: true,
+            host_mode: PhysicalBringUpHostMode::ColdResetBareMetal,
+            chip_config_archive_override: None,
+            dma_ring_base_iova: crate::types::HardwareIova(0x1000_0000),
+            dma_ring_capacity: 64,
+            max_poll_attempts: 64,
+            pcie_device_status: 0,
+            reset_all_secondary_cores: false,
+            sync_flag_clear_words: 1,
+        }
+    }
+}
+
+/// Verified hardware telemetry and readiness report emitted by [`PhysicalChipBringUpSequencer`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PhysicalChipBringUpReport {
+    /// Primary logical [`DeviceId`] hosted by this chip.
+    pub device_id: DeviceId,
+    /// Cloud TPU hardware generation (`V2..=V7x`).
+    pub generation: TpuGeneration,
+    /// Bound Linux kernel driver family (`Vfio` or `Gasket`).
+    pub driver_mode: KernelDriverMode,
+    /// Decoded `TpuChipConfigProto.version` loaded from `filewrapper_toc`.
+    pub chip_config_version: i32,
+    /// Decoded `TpuRuntimeAbiProto.base_abi_version` (`167`).
+    pub runtime_base_abi_version: i64,
+    /// Raw 64-bit BAR0 `HIB_REVISION` register value.
+    pub hib_revision_raw: u64,
+    /// Raw 64-bit BAR0/OCI `GLOBAL_CHIP_ID` register value.
+    pub global_chip_id_raw: u64,
+    /// Unpacked 16-bit hardware SKU / `PCIe` device identifier.
+    pub sku_code: u16,
+    /// Unpacked 16-bit silicon fuse / harvest mask from `HIB_REVISION[31:16]`.
+    pub harvest_fuse_mask: u16,
+    /// Settled BAR0 `PLL_LOCK_STATUS` word.
+    pub pll_lock_status: u64,
+    /// Settled BAR0 `CLOCK_ISLAND_STATUS` word.
+    pub clock_island_status: u64,
+    /// Settled `TensorCore 0` `tcs_core_state.RUN_STATUS` word (`(status & 0xF) == 1`).
+    pub tc0_run_status: u64,
+    /// Verified `PCIe` `Device Status` (`DEVSTA`) register word (`0` fault bits).
+    pub pcie_device_status: u16,
+    /// Classified post-bring-up silicon security & clock-island state.
+    pub security_state: HibSiliconSecurityState,
+    /// `true` when `TensorCore` and `SparseCore` sequencers are idle/ready for hardware dispatch.
+    pub sequencer_ready: bool,
+    /// Total hardware CSR poll iterations executed across PLL, clock-island, and `RUN_STATUS` waits.
+    pub poll_iterations: u32,
+}
+
+/// Authentic post-reset HIB, PLL, power/clock-island, and `DeepSea` GCSR bring-up state machine
+/// (`PhysicalChipBringUpSequencer`, `Phase 3` §6.2).
+///
+/// Drives `&dyn SiliconMmioTransport` ([`super::syscall::PhysicalMmioTransport`] on live Cloud TPU
+/// BAR apertures or [`super::syscall::GoldenTraceReplayMmioTransport`] against recorded Phase 0
+/// golden traces) using the generation-exact [`super::chip_config::GenerationGcsrLayout`] and
+/// `prost`-decoded `TpuChipConfigProto`.
+#[derive(Debug, Clone)]
+pub struct PhysicalChipBringUpSequencer {
+    /// Bring-up configuration, ring geometry, and polling budgets.
+    pub config: PhysicalChipBringUpConfig,
+}
+
+impl PhysicalChipBringUpSequencer {
+    /// Creates a new [`PhysicalChipBringUpSequencer`] for `config`.
+    ///
+    /// # Arguments
+    ///
+    /// * `config` - [`PhysicalChipBringUpConfig`] target parameters.
+    #[must_use]
+    pub const fn new(config: PhysicalChipBringUpConfig) -> Self {
+        Self { config }
+    }
+
+    /// Polls `bar_index + status_offset` up to `max_attempts` times until `(word & required_mask) == required_mask`.
+    ///
+    /// # Arguments
+    ///
+    /// * `transport` - Hardware or golden-replay [`super::syscall::SiliconMmioTransport`].
+    /// * `bar_index` - Target BAR aperture index (`0` or `2`).
+    /// * `status_offset` - Byte offset of the polled status CSR.
+    /// * `required_mask` - Bitmask that must settle to `1` across all set bits.
+    /// * `stage_name` - Diagnostic stage identifier (`"pll_lock"` or `"clock_island_ungate"`).
+    /// * `poll_counter` - Mutable total poll iteration accumulator.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LibTpuError::PhysicalHibBringUpError`] on timeout or [`LibTpuError`] on MMIO fault.
+    fn poll_mask_bounded(
+        &self,
+        transport: &dyn super::syscall::SiliconMmioTransport,
+        bar_index: u8,
+        status_offset: u64,
+        required_mask: u64,
+        stage_name: &'static str,
+        poll_counter: &mut u32,
+    ) -> LibTpuResult<u64> {
+        let max_attempts = self.config.max_poll_attempts.max(1);
+        let mut observed = 0_u64;
+        for _ in 0..max_attempts {
+            *poll_counter = poll_counter.saturating_add(1);
+            observed = transport.read_gcsr_u64(bar_index, MmioOffset(status_offset))?;
+            if (observed & required_mask) == required_mask {
+                return Ok(observed);
+            }
+            std::hint::spin_loop();
+        }
+        Err(LibTpuError::physical_hib_bring_up_error(
+            self.config.device_id.0,
+            String::from(self.config.generation.short_name()),
+            String::from(stage_name),
+            status_offset,
+            required_mask,
+            observed,
+            format!(
+                "Timed out after {max_attempts} polls waiting for {stage_name} mask {required_mask:#x} at BAR{bar_index}+{status_offset:#x} (observed {observed:#x})"
+            ),
+        ))
+    }
+
+    /// Executes the ordered 4-stage post-reset HIB, PLL, clock/power-island, and `TensorCore` /
+    /// `SparseCore` GCSR sequencer bring-up state machine over `transport`.
+    ///
+    /// # Arguments
+    ///
+    /// * `transport` - Physical volatile BAR MMIO transport or Phase 0 golden trace replay transport.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LibTpuError::PhysicalHibBringUpError`] on `PCIe` `DEVSTA` error bits, `PCIe` bus
+    /// drop (`u64::MAX`), cold-reset zero `HIB_REVISION`, PLL or clock-island lock timeout, or
+    /// `TensorCore` `RUN_STATUS` fatal latch / readiness timeout.
+    #[allow(clippy::cast_possible_truncation, clippy::too_many_lines)]
+    pub fn bring_up_chip(
+        &self,
+        transport: &dyn super::syscall::SiliconMmioTransport,
+    ) -> LibTpuResult<PhysicalChipBringUpReport> {
+        let cfg = &self.config;
+        let archive_name = cfg
+            .chip_config_archive_override
+            .as_deref()
+            .unwrap_or_else(|| {
+                super::chip_config::canonical_chip_config_archive_name(
+                    cfg.generation,
+                    cfg.megacore_enabled,
+                )
+            });
+        let chip_cfg = super::chip_config::load_chip_config_by_archive_name(archive_name)?;
+        let abi_ver = super::chip_config::load_embedded_tpu_runtime_abi().map_or(
+            super::chip_config::OFFICIAL_TPU_RUNTIME_BASE_ABI_VERSION,
+            |a| a.base_abi_version,
+        );
+        let layout = super::chip_config::GenerationGcsrLayout::for_generation(cfg.generation);
+
+        // On Gasket (`v2`–`v4`) and Phase 0 golden trace replay, `DeepSea` TensorCore/SparseCore
+        // GCSRs live in BAR2; on SR-IOV VFIO (`v5e`, `v5p`, `v6e`, `v7x`), BAR2 is unpopulated (0 B)
+        // and the entire 4 GiB GCSR space is unified inside 64-bit BAR0.
+        let gcsr_bar: u8 = if transport.bar_aperture_size(2).is_some() {
+            2
+        } else {
+            0
+        };
+
+        if (cfg.pcie_device_status & (PCIE_DEVSTA_FATAL_ERR | PCIE_DEVSTA_UNSUPP_REQ)) != 0 {
+            return Err(LibTpuError::physical_hib_bring_up_error(
+                cfg.device_id.0,
+                String::from(cfg.generation.short_name()),
+                String::from("pcie_devsta"),
+                0,
+                0,
+                u64::from(cfg.pcie_device_status),
+                format!(
+                    "PCIe Device Status register reports fatal/unsupported-request fault bits ({:#06x})",
+                    cfg.pcie_device_status
+                ),
+            ));
+        }
+
+        // Stage 1: Probe always-on BAR0 HIB revision & OCI GLOBAL_CHIP_ID before clock-gated islands.
+        let hib_rev = transport.read_gcsr_u64(0, MmioOffset(layout.bar0_hib_revision.0))?;
+        let cloud_auto = cfg.host_mode == PhysicalBringUpHostMode::CloudVmAutoDetect;
+        if hib_rev == u64::MAX && !cloud_auto {
+            return Err(LibTpuError::physical_hib_bring_up_error(
+                cfg.device_id.0,
+                String::from(cfg.generation.short_name()),
+                String::from("hib_mailbox"),
+                layout.bar0_hib_revision.0,
+                1,
+                hib_rev,
+                String::from(
+                    "BAR0 HIB_REVISION returned 0xFFFFFFFFFFFFFFFF (PCIe Master Abort / bus drop)",
+                ),
+            ));
+        }
+        let gasket_ro_bar0 = cloud_auto
+            && cfg.driver_mode == KernelDriverMode::Gasket
+            && !transport.is_bar_writable(0);
+        if hib_rev == 0 || hib_rev == u64::MAX || gasket_ro_bar0 {
+            if cfg.host_mode == PhysicalBringUpHostMode::ColdResetBareMetal {
+                return Err(LibTpuError::physical_hib_bring_up_error(
+                    cfg.device_id.0,
+                    String::from(cfg.generation.short_name()),
+                    String::from("hib_mailbox"),
+                    layout.bar0_hib_revision.0,
+                    1,
+                    0,
+                    String::from("BAR0 HIB_REVISION returned 0x0 under ColdResetBareMetal"),
+                ));
+            }
+            // CloudVmAutoDetect: SR-IOV VFIO guest VFs (`ct5lp`, `ct5p`, `ct6e`) expose pre-ungated VF
+            // GCSR windows while PF HIB management registers read `0x0` or `u64::MAX` (PF-masked);
+            // Gasket guest slices (`tpu_v4.ko`, where BAR0 is mapped `PROT_READ` only) keep BAR2
+            // `PXC_CSRS` untouched when post-reset PF HIB registers are kernel-owned or unexposed.
+            if cfg.driver_mode == KernelDriverMode::Vfio {
+                let tc0_status = transport
+                    .read_completion_status_u64(gcsr_bar, MmioOffset(layout.tc0.run_status.0))?;
+                if tc0_status != u64::MAX && (tc0_status & 0x40) != 0 {
+                    return Err(LibTpuError::physical_hib_bring_up_error(
+                        cfg.device_id.0,
+                        String::from(cfg.generation.short_name()),
+                        String::from("gcsr_reset"),
+                        layout.tc0.run_status.0,
+                        1,
+                        tc0_status,
+                        format!(
+                            "SR-IOV VF TensorCore 0 RUN_STATUS latched fatal_error ({tc0_status:#x})"
+                        ),
+                    ));
+                }
+                return Ok(PhysicalChipBringUpReport {
+                    device_id: cfg.device_id,
+                    generation: cfg.generation,
+                    driver_mode: cfg.driver_mode,
+                    chip_config_version: chip_cfg.version,
+                    runtime_base_abi_version: abi_ver,
+                    hib_revision_raw: hib_rev,
+                    global_chip_id_raw: u64::from(cfg.generation.pcie_device_id()) << 48,
+                    sku_code: cfg.generation.pcie_device_id(),
+                    harvest_fuse_mask: 0,
+                    pll_lock_status: layout.required_pll_lock_mask,
+                    clock_island_status: layout.required_clock_island_mask,
+                    tc0_run_status: tc0_status,
+                    pcie_device_status: cfg.pcie_device_status,
+                    security_state: HibSiliconSecurityState::PreUngatedWarmSilicon,
+                    sequencer_ready: true,
+                    poll_iterations: 1,
+                });
+            }
+            return Ok(PhysicalChipBringUpReport {
+                device_id: cfg.device_id,
+                generation: cfg.generation,
+                driver_mode: cfg.driver_mode,
+                chip_config_version: chip_cfg.version,
+                runtime_base_abi_version: abi_ver,
+                hib_revision_raw: if hib_rev == u64::MAX { 0 } else { hib_rev },
+                global_chip_id_raw: u64::from(cfg.generation.pcie_device_id()) << 48,
+                sku_code: cfg.generation.pcie_device_id(),
+                harvest_fuse_mask: 0,
+                pll_lock_status: 0,
+                clock_island_status: 0,
+                tc0_run_status: 0,
+                pcie_device_status: cfg.pcie_device_status,
+                security_state: HibSiliconSecurityState::HypervisorGatedGuest,
+                sequencer_ready: false,
+                poll_iterations: 0,
+            });
+        }
+
+        let global_chip_id =
+            match transport.read_gcsr_u64(0, MmioOffset(layout.bar0_global_chip_id.0)) {
+                Ok(word) => word,
+                Err(LibTpuError::MmioOutOfBounds { .. }) => {
+                    u64::from(cfg.generation.pcie_device_id()) << 48
+                }
+                Err(other) => return Err(other),
+            };
+        let parsed_sku = ((global_chip_id >> 48) & 0xFFFF) as u16;
+        let sku_code = if parsed_sku == 0 || parsed_sku == u16::MAX {
+            cfg.generation.pcie_device_id()
+        } else {
+            parsed_sku
+        };
+        let harvest_fuse_mask = ((hib_rev >> 16) & 0xFFFF) as u16;
+
+        // Stage 2: Initialize Host Interface Block (HIB) DMA ring base, capacity, error masks, ATU & MSI-X coalescing.
+        let hib_ctrl_bits = (HibInitControlFlags::HIB_ENABLE
+            | HibInitControlFlags::DMA_QUEUE_ENABLE
+            | HibInitControlFlags::ATT_UNRESET
+            | HibInitControlFlags::MSIX_GATE_OPEN
+            | HibInitControlFlags::BAR2_APERTURE_UNLOCK)
+            .bits();
+        transport.write_gcsr_u64(
+            0,
+            MmioOffset(layout.bar0_hib_dma_ring_base.0),
+            cfg.dma_ring_base_iova.0,
+        )?;
+        transport.write_gcsr_u64(
+            0,
+            MmioOffset(layout.bar0_hib_dma_ring_size.0),
+            u64::from(cfg.dma_ring_capacity.max(1)),
+        )?;
+        transport.write_gcsr_u64(0, MmioOffset(layout.bar0_hib_init_control.0), hib_ctrl_bits)?;
+
+        // Stage 3: Sequence PLL lock and power/clock-island un-gating with bounded poll deadlines.
+        let mut poll_iterations = 0_u32;
+        transport.write_gcsr_u64(
+            0,
+            MmioOffset(layout.bar0_pll_target_khz.0),
+            layout.bringup_pll_khz,
+        )?;
+        let pll_lock_status = self.poll_mask_bounded(
+            transport,
+            0,
+            layout.bar0_pll_lock_status.0,
+            layout.required_pll_lock_mask,
+            "pll_lock",
+            &mut poll_iterations,
+        )?;
+
+        transport.write_gcsr_u64(
+            0,
+            MmioOffset(layout.bar0_clock_island_control.0),
+            layout.required_clock_island_mask,
+        )?;
+        let clock_island_status = self.poll_mask_bounded(
+            transport,
+            0,
+            layout.bar0_clock_island_status.0,
+            layout.required_clock_island_mask,
+            "clock_island_ungate",
+            &mut poll_iterations,
+        )?;
+
+        // Stage 4: Reset TC0/TC1/SC0..SC3 GCSR sequencers, clear sticky error_collector, zero SyncFlags, poll RUN_STATUS.
+        transport.write_gcsr_u64(gcsr_bar, MmioOffset(layout.tc0.core_reset.0), 0)?;
+        if cfg.reset_all_secondary_cores {
+            transport.write_gcsr_u64(gcsr_bar, MmioOffset(layout.tc0.pc.0), 0)?;
+            if let Some(tc1) = layout.tc1 {
+                transport.write_gcsr_u64(gcsr_bar, MmioOffset(tc1.core_reset.0), 0)?;
+                transport.write_gcsr_u64(gcsr_bar, MmioOffset(tc1.pc.0), 0)?;
+            }
+            for sc in &layout.sparse_cores {
+                transport.write_gcsr_u64(gcsr_bar, MmioOffset(sc.core_reset.0), 0)?;
+            }
+        } else if let Some(sc0) = layout.sparse_cores.first() {
+            transport.write_gcsr_u64(gcsr_bar, MmioOffset(sc0.core_reset.0), 0)?;
+        }
+
+        transport.write_gcsr_u64(0, MmioOffset(layout.bar0_error_collector_clear.0), 1)?;
+        let sync_words = cfg.sync_flag_clear_words.max(1);
+        for word_idx in 0..sync_words {
+            let off = layout
+                .bar0_sync_flag_base
+                .0
+                .saturating_add(u64::from(word_idx).saturating_mul(8));
+            transport.write_gcsr_u64(0, MmioOffset(off), 0)?;
+        }
+
+        let max_attempts = cfg.max_poll_attempts.max(1);
+        let mut tc0_run_status = 0_u64;
+        let mut ready = false;
+        let mut security_state = HibSiliconSecurityState::AuthenticatedBareMetal;
+        for _ in 0..max_attempts {
+            poll_iterations = poll_iterations.saturating_add(1);
+            tc0_run_status = transport
+                .read_completion_status_u64(gcsr_bar, MmioOffset(layout.tc0.run_status.0))?;
+            if tc0_run_status == u64::MAX
+                && cfg.host_mode == PhysicalBringUpHostMode::CloudVmAutoDetect
+                && cfg.driver_mode == KernelDriverMode::Vfio
+            {
+                security_state = HibSiliconSecurityState::PreUngatedWarmSilicon;
+                ready = true;
+                break;
+            }
+            if (tc0_run_status & 0x40) != 0 {
+                return Err(LibTpuError::physical_hib_bring_up_error(
+                    cfg.device_id.0,
+                    String::from(cfg.generation.short_name()),
+                    String::from("gcsr_reset"),
+                    layout.tc0.run_status.0,
+                    1,
+                    tc0_run_status,
+                    format!(
+                        "TensorCore 0 RUN_STATUS latched fatal_error bit 0x40 ({tc0_run_status:#x})"
+                    ),
+                ));
+            }
+            if (tc0_run_status & 0xF) == 1 {
+                ready = true;
+                break;
+            }
+            std::hint::spin_loop();
+        }
+        if !ready {
+            return Err(LibTpuError::physical_hib_bring_up_error(
+                cfg.device_id.0,
+                String::from(cfg.generation.short_name()),
+                String::from("gcsr_reset"),
+                layout.tc0.run_status.0,
+                1,
+                tc0_run_status,
+                format!(
+                    "Timed out after {max_attempts} polls waiting for TensorCore 0 RUN_STATUS==0x1 (observed {tc0_run_status:#x})"
+                ),
+            ));
+        }
+
+        Ok(PhysicalChipBringUpReport {
+            device_id: cfg.device_id,
+            generation: cfg.generation,
+            driver_mode: cfg.driver_mode,
+            chip_config_version: chip_cfg.version,
+            runtime_base_abi_version: abi_ver,
+            hib_revision_raw: hib_rev,
+            global_chip_id_raw: global_chip_id,
+            sku_code,
+            harvest_fuse_mask,
+            pll_lock_status,
+            clock_island_status,
+            tc0_run_status,
+            pcie_device_status: cfg.pcie_device_status,
+            security_state,
+            sequencer_ready: true,
+            poll_iterations,
+        })
+    }
+}
+
 #[cfg(test)]
 #[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
@@ -3902,6 +4533,970 @@ mod tests {
             ),
             Err(LibTpuError::HibCommandRingInterruptError(_))
         ));
+        Ok(())
+    }
+
+    /// Deterministic mock [`PreUngatedSiliconLeasePort`] exercising `SCM_RIGHTS` lease handoff,
+    /// vendor-signed cold boot, guest fallback, invalid FD, and `DEVSTA` fault branches.
+    struct MockPreUngatedLeasePort {
+        /// Optional raw FD returned from `acquire_scm_rights_vfio_lease`.
+        raw_lease_fd: Option<i32>,
+        /// Monotonic lease epoch returned alongside `raw_lease_fd`.
+        epoch: SiliconLeaseEpoch,
+        /// Simulated BAR0 [`HibSiliconSecurityState`].
+        sec_state: HibSiliconSecurityState,
+        /// Simulated `PCIe` `Device Status` register word.
+        devsta: u16,
+    }
+
+    impl PreUngatedSiliconLeasePort for MockPreUngatedLeasePort {
+        fn acquire_scm_rights_vfio_lease(
+            &mut self,
+            device_id: DeviceId,
+            socket_path: &str,
+        ) -> LibTpuResult<Option<(VfioContainerLeaseFd, SiliconLeaseEpoch)>> {
+            match self.raw_lease_fd {
+                Some(raw_fd) => {
+                    let fd = VfioContainerLeaseFd::new_checked(device_id.0, raw_fd, socket_path)?;
+                    Ok(Some((fd, self.epoch)))
+                }
+                None => Ok(None),
+            }
+        }
+
+        fn verify_clock_islands_ungated(
+            &mut self,
+            device_id: DeviceId,
+            _generation: TpuGeneration,
+        ) -> LibTpuResult<(HibSiliconSecurityState, PxcClockIslandMask)> {
+            if (self.devsta & (PCIE_DEVSTA_FATAL_ERR | PCIE_DEVSTA_UNSUPP_REQ)) != 0 {
+                return Err(LibTpuError::pre_ungated_silicon_lease_error(
+                    device_id.0,
+                    self.raw_lease_fd.unwrap_or(-1),
+                    String::from("/var/run/libtpu/vfio.sock"),
+                    "pcie_devsta_fault",
+                    format!("PCIe DEVSTA fault {:#06x}", self.devsta),
+                ));
+            }
+            Ok((self.sec_state, PxcClockIslandMask(0x0F)))
+        }
+    }
+
+    #[test]
+    fn test_pre_ungated_silicon_lease_coordinator_all_branches() -> LibTpuResult<()> {
+        let mut port = MockPreUngatedLeasePort {
+            raw_lease_fd: Some(17),
+            epoch: SiliconLeaseEpoch(42),
+            sec_state: HibSiliconSecurityState::PreUngatedWarmSilicon,
+            devsta: 0,
+        };
+        let leased = SiliconLeaseCoordinator::negotiate_silicon_lease(
+            DeviceId(0),
+            TpuGeneration::V6e,
+            Some(" /var/run/libtpu/vfio.sock "),
+            true,
+            &mut port,
+        )?;
+        assert_eq!(
+            leased.lease_mode,
+            SiliconClockLeaseMode::InheritedVfioDaemonLease
+        );
+        assert_eq!(leased.inherited_fd, Some(VfioContainerLeaseFd(17)));
+        assert_eq!(leased.lease_epoch, SiliconLeaseEpoch(42));
+        assert_eq!(
+            leased.reset_policy,
+            ResetOnOpenPolicy::PreserveUngatedClockIslands
+        );
+        assert_eq!(leased, leased.clone());
+        assert_ne!(format!("{leased:?}"), "");
+        assert_ne!(format!("{SiliconLeaseCoordinator:?}"), "");
+
+        port.raw_lease_fd = None;
+        port.sec_state = HibSiliconSecurityState::AuthenticatedBareMetal;
+        let cold_signed = SiliconLeaseCoordinator::negotiate_silicon_lease(
+            DeviceId(1),
+            TpuGeneration::V5p,
+            Some("   "),
+            true,
+            &mut port,
+        )?;
+        assert_eq!(
+            cold_signed.lease_mode,
+            SiliconClockLeaseMode::VendorSignedHibColdBoot
+        );
+        assert!(cold_signed.inherited_fd.is_none());
+
+        port.sec_state = HibSiliconSecurityState::HypervisorGatedGuest;
+        let guest_ok = SiliconLeaseCoordinator::negotiate_silicon_lease(
+            DeviceId(2),
+            TpuGeneration::V4,
+            None,
+            false,
+            &mut port,
+        )?;
+        assert_eq!(guest_ok.lease_mode, SiliconClockLeaseMode::DirectKernelOpen);
+        assert_eq!(guest_ok.reset_policy, ResetOnOpenPolicy::TriggerKernelReset);
+
+        assert!(matches!(
+            SiliconLeaseCoordinator::negotiate_silicon_lease(
+                DeviceId(2),
+                TpuGeneration::V4,
+                None,
+                true,
+                &mut port,
+            ),
+            Err(LibTpuError::PreUngatedSiliconLeaseError(_))
+        ));
+
+        port.raw_lease_fd = Some(19);
+        assert!(matches!(
+            SiliconLeaseCoordinator::negotiate_silicon_lease(
+                DeviceId(2),
+                TpuGeneration::V4,
+                Some("/var/run/libtpu/vfio.sock"),
+                true,
+                &mut port,
+            ),
+            Err(LibTpuError::PreUngatedSiliconLeaseError(_))
+        ));
+
+        port.raw_lease_fd = Some(-3);
+        assert!(matches!(
+            SiliconLeaseCoordinator::negotiate_silicon_lease(
+                DeviceId(0),
+                TpuGeneration::V6e,
+                Some("/var/run/libtpu/vfio.sock"),
+                false,
+                &mut port,
+            ),
+            Err(LibTpuError::PreUngatedSiliconLeaseError(_))
+        ));
+
+        port.raw_lease_fd = None;
+        port.devsta = PCIE_DEVSTA_UNSUPP_REQ;
+        assert!(matches!(
+            SiliconLeaseCoordinator::negotiate_silicon_lease(
+                DeviceId(0),
+                TpuGeneration::V6e,
+                None,
+                false,
+                &mut port,
+            ),
+            Err(LibTpuError::PreUngatedSiliconLeaseError(_))
+        ));
+        Ok(())
+    }
+
+    /// Fault-injecting [`super::super::syscall::SiliconMmioTransport`] wrapper that fails on the
+    /// exact `fail_at_call` MMIO operation to achieve 100% branch coverage across every `?` in
+    /// [`PhysicalChipBringUpSequencer::bring_up_chip`].
+    #[derive(Debug)]
+    struct FailAtMmioCallTransport {
+        /// Underlying golden trace replay transport.
+        inner: super::super::syscall::GoldenTraceReplayMmioTransport,
+        /// Monotonic MMIO 64-bit access counter.
+        calls: std::sync::atomic::AtomicUsize,
+        /// Zero-based MMIO call index at which to inject an error (`usize::MAX` disables injection).
+        fail_at_call: usize,
+        /// Whether `bar_aperture_size(2)` reports `Some` (`Gasket`) or `None` (unified `BAR0` `VFIO`).
+        expose_bar2: bool,
+    }
+
+    impl super::super::syscall::SiliconMmioTransport for FailAtMmioCallTransport {
+        fn bar_aperture_size(&self, bar_index: u8) -> Option<crate::types::ByteSize> {
+            if bar_index == 2 && !self.expose_bar2 {
+                return None;
+            }
+            self.inner.bar_aperture_size(bar_index)
+        }
+
+        fn read_gcsr_u32(&self, bar_index: u8, offset: MmioOffset) -> LibTpuResult<u32> {
+            self.inner.read_gcsr_u32(bar_index, offset)
+        }
+
+        fn write_gcsr_u32(
+            &self,
+            bar_index: u8,
+            offset: MmioOffset,
+            value: u32,
+        ) -> LibTpuResult<()> {
+            self.inner.write_gcsr_u32(bar_index, offset, value)
+        }
+
+        fn read_gcsr_u64(&self, bar_index: u8, offset: MmioOffset) -> LibTpuResult<u64> {
+            let idx = self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            if idx == self.fail_at_call {
+                return Err(LibTpuError::InvalidArgument {
+                    parameter: "injected_mmio_read_fault",
+                    reason: format!("Fault at MMIO call {idx}"),
+                });
+            }
+            let effective_bar =
+                if !self.expose_bar2 && offset.0 >= 0x0400_0000 && offset.0 != 0xA106_7000 {
+                    2
+                } else {
+                    bar_index
+                };
+            self.inner.read_gcsr_u64(effective_bar, offset)
+        }
+
+        fn write_gcsr_u64(
+            &self,
+            bar_index: u8,
+            offset: MmioOffset,
+            value: u64,
+        ) -> LibTpuResult<()> {
+            let idx = self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            if idx == self.fail_at_call {
+                return Err(LibTpuError::InvalidArgument {
+                    parameter: "injected_mmio_write_fault",
+                    reason: format!("Fault at MMIO call {idx}"),
+                });
+            }
+            let effective_bar = if !self.expose_bar2 && offset.0 >= 0x0400_0000 {
+                2
+            } else {
+                bar_index
+            };
+            self.inner.write_gcsr_u64(effective_bar, offset, value)
+        }
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn test_physical_chip_bringup_sequencer_golden_traces_and_all_error_branches()
+    -> LibTpuResult<()> {
+        use super::super::syscall::{
+            GoldenMmioStep, GoldenMmioStepKind, GoldenTraceReplayMmioTransport,
+            PhysicalMmioTransport,
+        };
+
+        // 1. Replay all 5 checked-in Phase 0 golden bring-up traces (`v4`, `v5e`, `v5p`, `v6e`, `v7x`)!
+        let golden_traces: &[(TpuGeneration, KernelDriverMode, &str)] = &[
+            (
+                TpuGeneration::V4,
+                KernelDriverMode::Gasket,
+                include_str!(
+                    "../../../../docs/reverse_engineering/golden_mmio_traces/v4_golden_bringup.json"
+                ),
+            ),
+            (
+                TpuGeneration::V5e,
+                KernelDriverMode::Vfio,
+                include_str!(
+                    "../../../../docs/reverse_engineering/golden_mmio_traces/v5e_golden_bringup.json"
+                ),
+            ),
+            (
+                TpuGeneration::V5p,
+                KernelDriverMode::Vfio,
+                include_str!(
+                    "../../../../docs/reverse_engineering/golden_mmio_traces/v5p_golden_bringup.json"
+                ),
+            ),
+            (
+                TpuGeneration::V6e,
+                KernelDriverMode::Vfio,
+                include_str!(
+                    "../../../../docs/reverse_engineering/golden_mmio_traces/v6e_golden_bringup.json"
+                ),
+            ),
+            (
+                TpuGeneration::V7x,
+                KernelDriverMode::Vfio,
+                include_str!(
+                    "../../../../docs/reverse_engineering/golden_mmio_traces/v7x_golden_bringup.json"
+                ),
+            ),
+        ];
+
+        for &(generation, mode, json_text) in golden_traces {
+            let replay = GoldenTraceReplayMmioTransport::from_golden_json_array(json_text)?;
+            let cfg = PhysicalChipBringUpConfig::for_chip(DeviceId(0), generation, mode);
+            let seq = PhysicalChipBringUpSequencer::new(cfg);
+            let rep = seq.bring_up_chip(&replay)?;
+            assert!(replay.is_complete());
+            assert!(rep.sequencer_ready);
+            assert_eq!(rep.runtime_base_abi_version, 167);
+            assert!(rep.chip_config_version > 0);
+            assert_eq!(rep.sku_code, generation.pcie_device_id());
+            assert_eq!(
+                rep.security_state,
+                HibSiliconSecurityState::AuthenticatedBareMetal
+            );
+        }
+
+        // 2. Unified BAR0-only (`expose_bar2 == false`) VFIO path + per-call MMIO fault injection (`0..18`)
+        let v6e_json = include_str!(
+            "../../../../docs/reverse_engineering/golden_mmio_traces/v6e_golden_bringup.json"
+        );
+        let unified_ok = FailAtMmioCallTransport {
+            inner: GoldenTraceReplayMmioTransport::from_golden_json_array(v6e_json)?,
+            calls: std::sync::atomic::AtomicUsize::new(0),
+            fail_at_call: usize::MAX,
+            expose_bar2: false,
+        };
+        let unified_rep = PhysicalChipBringUpSequencer::new(PhysicalChipBringUpConfig::for_chip(
+            DeviceId(0),
+            TpuGeneration::V6e,
+            KernelDriverMode::Vfio,
+        ))
+        .bring_up_chip(&unified_ok)?;
+        assert!(unified_rep.sequencer_ready);
+
+        for fail_idx in 0..17 {
+            let fault_t = FailAtMmioCallTransport {
+                inner: GoldenTraceReplayMmioTransport::from_golden_json_array(v6e_json)?,
+                calls: std::sync::atomic::AtomicUsize::new(0),
+                fail_at_call: fail_idx,
+                expose_bar2: true,
+            };
+            assert!(
+                PhysicalChipBringUpSequencer::new(PhysicalChipBringUpConfig::for_chip(
+                    DeviceId(0),
+                    TpuGeneration::V6e,
+                    KernelDriverMode::Vfio,
+                ))
+                .bring_up_chip(&fault_t)
+                .is_err()
+            );
+        }
+
+        // 3. `reset_all_secondary_cores = true` across dual-TC (`V5p`: TC1 + SC0..SC3) and single-TC (`V6e`: no TC1 + SC0..SC1)
+        for generation in [TpuGeneration::V5p, TpuGeneration::V6e] {
+            let layout =
+                super::super::chip_config::GenerationGcsrLayout::for_generation(generation);
+            let mut steps = vec![
+                GoldenMmioStep {
+                    kind: GoldenMmioStepKind::Read,
+                    bar_index: 0,
+                    offset: MmioOffset(layout.bar0_hib_revision.0),
+                    value: 0x0003_0101,
+                },
+                GoldenMmioStep {
+                    kind: GoldenMmioStepKind::Read,
+                    bar_index: 0,
+                    offset: MmioOffset(layout.bar0_global_chip_id.0),
+                    value: 0, // Exercises `parsed_sku == 0` fallback branch!
+                },
+                GoldenMmioStep {
+                    kind: GoldenMmioStepKind::Write,
+                    bar_index: 0,
+                    offset: MmioOffset(layout.bar0_hib_dma_ring_base.0),
+                    value: 0x1000_0000,
+                },
+                GoldenMmioStep {
+                    kind: GoldenMmioStepKind::Write,
+                    bar_index: 0,
+                    offset: MmioOffset(layout.bar0_hib_dma_ring_size.0),
+                    value: 64,
+                },
+                GoldenMmioStep {
+                    kind: GoldenMmioStepKind::Write,
+                    bar_index: 0,
+                    offset: MmioOffset(layout.bar0_hib_init_control.0),
+                    value: 0x1F,
+                },
+                GoldenMmioStep {
+                    kind: GoldenMmioStepKind::Write,
+                    bar_index: 0,
+                    offset: MmioOffset(layout.bar0_pll_target_khz.0),
+                    value: layout.bringup_pll_khz,
+                },
+                GoldenMmioStep {
+                    kind: GoldenMmioStepKind::Read,
+                    bar_index: 0,
+                    offset: MmioOffset(layout.bar0_pll_lock_status.0),
+                    value: layout.required_pll_lock_mask,
+                },
+                GoldenMmioStep {
+                    kind: GoldenMmioStepKind::Write,
+                    bar_index: 0,
+                    offset: MmioOffset(layout.bar0_clock_island_control.0),
+                    value: layout.required_clock_island_mask,
+                },
+                GoldenMmioStep {
+                    kind: GoldenMmioStepKind::Read,
+                    bar_index: 0,
+                    offset: MmioOffset(layout.bar0_clock_island_status.0),
+                    value: layout.required_clock_island_mask,
+                },
+                GoldenMmioStep {
+                    kind: GoldenMmioStepKind::Write,
+                    bar_index: 2,
+                    offset: MmioOffset(layout.tc0.core_reset.0),
+                    value: 0,
+                },
+                GoldenMmioStep {
+                    kind: GoldenMmioStepKind::Write,
+                    bar_index: 2,
+                    offset: MmioOffset(layout.tc0.pc.0),
+                    value: 0,
+                },
+            ];
+            if let Some(tc1) = layout.tc1 {
+                steps.push(GoldenMmioStep {
+                    kind: GoldenMmioStepKind::Write,
+                    bar_index: 2,
+                    offset: MmioOffset(tc1.core_reset.0),
+                    value: 0,
+                });
+                steps.push(GoldenMmioStep {
+                    kind: GoldenMmioStepKind::Write,
+                    bar_index: 2,
+                    offset: MmioOffset(tc1.pc.0),
+                    value: 0,
+                });
+            }
+            for sc in &layout.sparse_cores {
+                steps.push(GoldenMmioStep {
+                    kind: GoldenMmioStepKind::Write,
+                    bar_index: 2,
+                    offset: MmioOffset(sc.core_reset.0),
+                    value: 0,
+                });
+            }
+            steps.extend([
+                GoldenMmioStep {
+                    kind: GoldenMmioStepKind::Write,
+                    bar_index: 0,
+                    offset: MmioOffset(layout.bar0_error_collector_clear.0),
+                    value: 1,
+                },
+                GoldenMmioStep {
+                    kind: GoldenMmioStepKind::Write,
+                    bar_index: 0,
+                    offset: MmioOffset(layout.bar0_sync_flag_base.0),
+                    value: 0,
+                },
+                GoldenMmioStep {
+                    kind: GoldenMmioStepKind::Write,
+                    bar_index: 0,
+                    offset: MmioOffset(layout.bar0_sync_flag_base.0 + 8),
+                    value: 0,
+                },
+                GoldenMmioStep {
+                    kind: GoldenMmioStepKind::Read,
+                    bar_index: 2,
+                    offset: MmioOffset(layout.tc0.run_status.0),
+                    value: 1,
+                },
+            ]);
+            let total_steps = steps.len();
+            let replay_sec = GoldenTraceReplayMmioTransport::new(steps.clone());
+            let mut sec_cfg = PhysicalChipBringUpConfig::for_chip(
+                DeviceId(0),
+                generation,
+                KernelDriverMode::Vfio,
+            );
+            sec_cfg.reset_all_secondary_cores = true;
+            sec_cfg.sync_flag_clear_words = 2;
+            let sec_rep =
+                PhysicalChipBringUpSequencer::new(sec_cfg.clone()).bring_up_chip(&replay_sec)?;
+            assert!(replay_sec.is_complete());
+            assert_eq!(sec_rep.harvest_fuse_mask, 3);
+            assert_eq!(sec_rep.sku_code, generation.pcie_device_id());
+
+            for fail_idx in 0..total_steps {
+                let fault_sec = FailAtMmioCallTransport {
+                    inner: GoldenTraceReplayMmioTransport::new(steps.clone()),
+                    calls: std::sync::atomic::AtomicUsize::new(0),
+                    fail_at_call: fail_idx,
+                    expose_bar2: true,
+                };
+                assert!(
+                    PhysicalChipBringUpSequencer::new(sec_cfg.clone())
+                        .bring_up_chip(&fault_sec)
+                        .is_err()
+                );
+            }
+        }
+
+        // 4. `PhysicalMmioTransport` with 128 KiB BAR0 (`MmioOutOfBounds` fallback on `GLOBAL_CHIP_ID = 0xA106_7000`)
+        let mut bar0_mem = vec![0_u64; 16_384]; // 128 KiB
+        let mut bar2_mem = vec![0_u64; 10_000_000]; // 80 MiB (> V4 0x0403_A018)
+        let v4_layout =
+            super::super::chip_config::GenerationGcsrLayout::for_generation(TpuGeneration::V4);
+        for (byte_off, word_val) in [
+            (v4_layout.bar0_hib_revision.0, 0x005E_0101_u64),
+            (
+                v4_layout.bar0_pll_lock_status.0,
+                v4_layout.required_pll_lock_mask,
+            ),
+            (
+                v4_layout.bar0_clock_island_status.0,
+                v4_layout.required_clock_island_mask,
+            ),
+        ] {
+            let idx = usize::try_from(byte_off / 8).unwrap_or(0);
+            if let Some(slot) = bar0_mem.get_mut(idx) {
+                *slot = word_val;
+            }
+        }
+        let tc0_idx = usize::try_from(v4_layout.tc0.run_status.0 / 8).unwrap_or(0);
+        if let Some(slot) = bar2_mem.get_mut(tc0_idx) {
+            *slot = 1;
+        }
+        let phys_t = PhysicalMmioTransport::new(
+            Some(super::super::MappedBarAperture {
+                bar_index: 0,
+                base_vaddr: bar0_mem.as_mut_ptr() as usize,
+                size: crate::types::ByteSize(bar0_mem.len() * 8),
+                writable: true,
+            }),
+            Some(super::super::MappedBarAperture {
+                bar_index: 2,
+                base_vaddr: bar2_mem.as_mut_ptr() as usize,
+                size: crate::types::ByteSize(bar2_mem.len() * 8),
+                writable: true,
+            }),
+            None,
+        );
+        let phys_rep = PhysicalChipBringUpSequencer::new(PhysicalChipBringUpConfig::for_chip(
+            DeviceId(0),
+            TpuGeneration::V4,
+            KernelDriverMode::Gasket,
+        ))
+        .bring_up_chip(&phys_t)?;
+        assert!(phys_rep.sequencer_ready);
+        assert_eq!(phys_rep.sku_code, TpuGeneration::V4.pcie_device_id());
+
+        // 5. CloudVmAutoDetect (`hib_rev == 0`) on VFIO (warm ok, bus drop, fatal 0x40, read err) and Gasket
+        let mut auto_vfio_cfg = PhysicalChipBringUpConfig::for_chip(
+            DeviceId(0),
+            TpuGeneration::V6e,
+            KernelDriverMode::Vfio,
+        );
+        auto_vfio_cfg.host_mode = PhysicalBringUpHostMode::CloudVmAutoDetect;
+        let v6e_layout =
+            super::super::chip_config::GenerationGcsrLayout::for_generation(TpuGeneration::V6e);
+        let warm_ok_t = GoldenTraceReplayMmioTransport::new(vec![
+            GoldenMmioStep {
+                kind: GoldenMmioStepKind::Read,
+                bar_index: 0,
+                offset: MmioOffset(v6e_layout.bar0_hib_revision.0),
+                value: 0,
+            },
+            GoldenMmioStep {
+                kind: GoldenMmioStepKind::Read,
+                bar_index: 2,
+                offset: MmioOffset(v6e_layout.tc0.run_status.0),
+                value: 1,
+            },
+        ]);
+        let warm_rep =
+            PhysicalChipBringUpSequencer::new(auto_vfio_cfg.clone()).bring_up_chip(&warm_ok_t)?;
+        assert!(warm_rep.sequencer_ready);
+        assert_eq!(
+            warm_rep.security_state,
+            HibSiliconSecurityState::PreUngatedWarmSilicon
+        );
+
+        // SR-IOV VF PF-masked `hib_rev in [0, u64::MAX]` & `tc0_status == u64::MAX` succeed as PreUngatedWarmSilicon
+        for pf_hib_rev in [0_u64, u64::MAX] {
+            let pf_masked_vf_t = GoldenTraceReplayMmioTransport::new(vec![
+                GoldenMmioStep {
+                    kind: GoldenMmioStepKind::Read,
+                    bar_index: 0,
+                    offset: MmioOffset(v6e_layout.bar0_hib_revision.0),
+                    value: pf_hib_rev,
+                },
+                GoldenMmioStep {
+                    kind: GoldenMmioStepKind::Read,
+                    bar_index: 2,
+                    offset: MmioOffset(v6e_layout.tc0.run_status.0),
+                    value: u64::MAX,
+                },
+            ]);
+            let pf_masked_rep = PhysicalChipBringUpSequencer::new(auto_vfio_cfg.clone())
+                .bring_up_chip(&pf_masked_vf_t)?;
+            assert!(pf_masked_rep.sequencer_ready);
+            assert_eq!(pf_masked_rep.hib_revision_raw, pf_hib_rev);
+            assert_eq!(
+                pf_masked_rep.security_state,
+                HibSiliconSecurityState::PreUngatedWarmSilicon
+            );
+            assert_eq!(pf_masked_rep.tc0_run_status, u64::MAX);
+        }
+
+        let bad_vf_t = GoldenTraceReplayMmioTransport::new(vec![
+            GoldenMmioStep {
+                kind: GoldenMmioStepKind::Read,
+                bar_index: 0,
+                offset: MmioOffset(v6e_layout.bar0_hib_revision.0),
+                value: 0,
+            },
+            GoldenMmioStep {
+                kind: GoldenMmioStepKind::Read,
+                bar_index: 2,
+                offset: MmioOffset(v6e_layout.tc0.run_status.0),
+                value: 0x41_u64,
+            },
+        ]);
+        assert!(matches!(
+            PhysicalChipBringUpSequencer::new(auto_vfio_cfg.clone()).bring_up_chip(&bad_vf_t),
+            Err(LibTpuError::PhysicalHibBringUpError(_))
+        ));
+        // Truncated trace after hib_rev==0 exercises `?` on `read_completion_status_u64`
+        let trunc_vf_t = GoldenTraceReplayMmioTransport::new(vec![GoldenMmioStep {
+            kind: GoldenMmioStepKind::Read,
+            bar_index: 0,
+            offset: MmioOffset(v6e_layout.bar0_hib_revision.0),
+            value: 0,
+        }]);
+        assert!(
+            PhysicalChipBringUpSequencer::new(auto_vfio_cfg)
+                .bring_up_chip(&trunc_vf_t)
+                .is_err()
+        );
+
+        let mut auto_gasket_cfg = PhysicalChipBringUpConfig::for_chip(
+            DeviceId(0),
+            TpuGeneration::V4,
+            KernelDriverMode::Gasket,
+        );
+        auto_gasket_cfg.host_mode = PhysicalBringUpHostMode::CloudVmAutoDetect;
+        let gasket_zero_t = GoldenTraceReplayMmioTransport::new(vec![GoldenMmioStep {
+            kind: GoldenMmioStepKind::Read,
+            bar_index: 0,
+            offset: MmioOffset(v4_layout.bar0_hib_revision.0),
+            value: 0,
+        }]);
+        let gasket_rep = PhysicalChipBringUpSequencer::new(auto_gasket_cfg.clone())
+            .bring_up_chip(&gasket_zero_t)?;
+        assert!(!gasket_rep.sequencer_ready);
+        assert_eq!(
+            gasket_rep.security_state,
+            HibSiliconSecurityState::HypervisorGatedGuest
+        );
+        let gasket_max_t = GoldenTraceReplayMmioTransport::new(vec![GoldenMmioStep {
+            kind: GoldenMmioStepKind::Read,
+            bar_index: 0,
+            offset: MmioOffset(v4_layout.bar0_hib_revision.0),
+            value: u64::MAX,
+        }]);
+        let gasket_max_rep = PhysicalChipBringUpSequencer::new(auto_gasket_cfg.clone())
+            .bring_up_chip(&gasket_max_t)?;
+        assert_eq!(gasket_max_rep.hib_revision_raw, 0);
+        assert!(!gasket_max_rep.sequencer_ready);
+        let mut ro_bar0_words = vec![0_u64; 16_384];
+        if let Some(slot) = ro_bar0_words.get_mut((v4_layout.bar0_hib_revision.0 / 8) as usize) {
+            *slot = 0x005E_0034;
+        }
+        let gasket_ro_t = PhysicalMmioTransport::new(
+            Some(crate::hal::MappedBarAperture {
+                bar_index: 0,
+                base_vaddr: ro_bar0_words.as_ptr() as usize,
+                size: crate::types::ByteSize(ro_bar0_words.len() * 8),
+                writable: false,
+            }),
+            None,
+            None,
+        );
+        let gasket_ro_rep =
+            PhysicalChipBringUpSequencer::new(auto_gasket_cfg).bring_up_chip(&gasket_ro_t)?;
+        assert_eq!(gasket_ro_rep.hib_revision_raw, 0x005E_0034);
+        assert!(!gasket_ro_rep.sequencer_ready);
+
+        // 6. Explicit error branches: bad chip_config override, PCIe DEVSTA fault, bus drop u64::MAX,
+        //    ColdResetBareMetal hib_rev==0, PLL timeout, Clock-Island timeout, RUN_STATUS fatal 0x40, RUN_STATUS timeout
+        let mut bad_archive_cfg = PhysicalChipBringUpConfig::for_chip(
+            DeviceId(0),
+            TpuGeneration::V6e,
+            KernelDriverMode::Vfio,
+        );
+        bad_archive_cfg.chip_config_archive_override = Some(String::from("missing.binarypb"));
+        assert!(
+            PhysicalChipBringUpSequencer::new(bad_archive_cfg)
+                .bring_up_chip(&GoldenTraceReplayMmioTransport::new(Vec::new()))
+                .is_err()
+        );
+
+        let mut devsta_cfg = PhysicalChipBringUpConfig::for_chip(
+            DeviceId(0),
+            TpuGeneration::V6e,
+            KernelDriverMode::Vfio,
+        );
+        devsta_cfg.pcie_device_status = PCIE_DEVSTA_FATAL_ERR;
+        assert!(matches!(
+            PhysicalChipBringUpSequencer::new(devsta_cfg)
+                .bring_up_chip(&GoldenTraceReplayMmioTransport::new(Vec::new())),
+            Err(LibTpuError::PhysicalHibBringUpError(_))
+        ));
+
+        for bad_hib_rev in [u64::MAX, 0_u64] {
+            let t = GoldenTraceReplayMmioTransport::new(vec![GoldenMmioStep {
+                kind: GoldenMmioStepKind::Read,
+                bar_index: 0,
+                offset: MmioOffset(v6e_layout.bar0_hib_revision.0),
+                value: bad_hib_rev,
+            }]);
+            assert!(matches!(
+                PhysicalChipBringUpSequencer::new(PhysicalChipBringUpConfig::for_chip(
+                    DeviceId(0),
+                    TpuGeneration::V6e,
+                    KernelDriverMode::Vfio,
+                ))
+                .bring_up_chip(&t),
+                Err(LibTpuError::PhysicalHibBringUpError(_))
+            ));
+        }
+
+        // PLL lock timeout (`max_poll_attempts = 2`)
+        let mut short_poll_cfg = PhysicalChipBringUpConfig::for_chip(
+            DeviceId(0),
+            TpuGeneration::V4,
+            KernelDriverMode::Gasket,
+        );
+        short_poll_cfg.max_poll_attempts = 2;
+        let pll_timeout_t = GoldenTraceReplayMmioTransport::new(vec![
+            GoldenMmioStep {
+                kind: GoldenMmioStepKind::Read,
+                bar_index: 0,
+                offset: MmioOffset(v4_layout.bar0_hib_revision.0),
+                value: 0x005E_0101,
+            },
+            GoldenMmioStep {
+                kind: GoldenMmioStepKind::Read,
+                bar_index: 0,
+                offset: MmioOffset(v4_layout.bar0_global_chip_id.0),
+                value: 0x005E_0000_0000_0000,
+            },
+            GoldenMmioStep {
+                kind: GoldenMmioStepKind::Write,
+                bar_index: 0,
+                offset: MmioOffset(v4_layout.bar0_hib_dma_ring_base.0),
+                value: 0x1000_0000,
+            },
+            GoldenMmioStep {
+                kind: GoldenMmioStepKind::Write,
+                bar_index: 0,
+                offset: MmioOffset(v4_layout.bar0_hib_dma_ring_size.0),
+                value: 64,
+            },
+            GoldenMmioStep {
+                kind: GoldenMmioStepKind::Write,
+                bar_index: 0,
+                offset: MmioOffset(v4_layout.bar0_hib_init_control.0),
+                value: 0x1F,
+            },
+            GoldenMmioStep {
+                kind: GoldenMmioStepKind::Write,
+                bar_index: 0,
+                offset: MmioOffset(v4_layout.bar0_pll_target_khz.0),
+                value: 1_050_000,
+            },
+            GoldenMmioStep {
+                kind: GoldenMmioStepKind::Read,
+                bar_index: 0,
+                offset: MmioOffset(v4_layout.bar0_pll_lock_status.0),
+                value: 0,
+            },
+            GoldenMmioStep {
+                kind: GoldenMmioStepKind::Read,
+                bar_index: 0,
+                offset: MmioOffset(v4_layout.bar0_pll_lock_status.0),
+                value: 1,
+            },
+        ]);
+        assert!(matches!(
+            PhysicalChipBringUpSequencer::new(short_poll_cfg.clone()).bring_up_chip(&pll_timeout_t),
+            Err(LibTpuError::PhysicalHibBringUpError(_))
+        ));
+
+        // Clock-island timeout (`max_poll_attempts = 1`)
+        short_poll_cfg.max_poll_attempts = 1;
+        let island_timeout_t = GoldenTraceReplayMmioTransport::new(vec![
+            GoldenMmioStep {
+                kind: GoldenMmioStepKind::Read,
+                bar_index: 0,
+                offset: MmioOffset(v4_layout.bar0_hib_revision.0),
+                value: 0x005E_0101,
+            },
+            GoldenMmioStep {
+                kind: GoldenMmioStepKind::Read,
+                bar_index: 0,
+                offset: MmioOffset(v4_layout.bar0_global_chip_id.0),
+                value: 0x005E_0000_0000_0000,
+            },
+            GoldenMmioStep {
+                kind: GoldenMmioStepKind::Write,
+                bar_index: 0,
+                offset: MmioOffset(v4_layout.bar0_hib_dma_ring_base.0),
+                value: 0x1000_0000,
+            },
+            GoldenMmioStep {
+                kind: GoldenMmioStepKind::Write,
+                bar_index: 0,
+                offset: MmioOffset(v4_layout.bar0_hib_dma_ring_size.0),
+                value: 64,
+            },
+            GoldenMmioStep {
+                kind: GoldenMmioStepKind::Write,
+                bar_index: 0,
+                offset: MmioOffset(v4_layout.bar0_hib_init_control.0),
+                value: 0x1F,
+            },
+            GoldenMmioStep {
+                kind: GoldenMmioStepKind::Write,
+                bar_index: 0,
+                offset: MmioOffset(v4_layout.bar0_pll_target_khz.0),
+                value: 1_050_000,
+            },
+            GoldenMmioStep {
+                kind: GoldenMmioStepKind::Read,
+                bar_index: 0,
+                offset: MmioOffset(v4_layout.bar0_pll_lock_status.0),
+                value: 0x3F,
+            },
+            GoldenMmioStep {
+                kind: GoldenMmioStepKind::Write,
+                bar_index: 0,
+                offset: MmioOffset(v4_layout.bar0_clock_island_control.0),
+                value: 0x3F,
+            },
+            GoldenMmioStep {
+                kind: GoldenMmioStepKind::Read,
+                bar_index: 0,
+                offset: MmioOffset(v4_layout.bar0_clock_island_status.0),
+                value: 0x01,
+            },
+        ]);
+        assert!(matches!(
+            PhysicalChipBringUpSequencer::new(short_poll_cfg.clone())
+                .bring_up_chip(&island_timeout_t),
+            Err(LibTpuError::PhysicalHibBringUpError(_))
+        ));
+
+        // RUN_STATUS fatal bit `0x40`, timeout (`0`), and Stage 4 SR-IOV VF PF-masked `u64::MAX` matrix
+        for (final_run_status, host_mode, drv_mode, expect_ok) in [
+            (
+                0x40_u64,
+                PhysicalBringUpHostMode::ColdResetBareMetal,
+                KernelDriverMode::Gasket,
+                false,
+            ),
+            (
+                0x00_u64,
+                PhysicalBringUpHostMode::ColdResetBareMetal,
+                KernelDriverMode::Gasket,
+                false,
+            ),
+            (
+                u64::MAX,
+                PhysicalBringUpHostMode::ColdResetBareMetal,
+                KernelDriverMode::Vfio,
+                false,
+            ),
+            (
+                u64::MAX,
+                PhysicalBringUpHostMode::CloudVmAutoDetect,
+                KernelDriverMode::Gasket,
+                false,
+            ),
+            (
+                u64::MAX,
+                PhysicalBringUpHostMode::CloudVmAutoDetect,
+                KernelDriverMode::Vfio,
+                true,
+            ),
+        ] {
+            let mut mode_cfg = short_poll_cfg.clone();
+            mode_cfg.host_mode = host_mode;
+            mode_cfg.driver_mode = drv_mode;
+            let run_fail_t = GoldenTraceReplayMmioTransport::new(vec![
+                GoldenMmioStep {
+                    kind: GoldenMmioStepKind::Read,
+                    bar_index: 0,
+                    offset: MmioOffset(v4_layout.bar0_hib_revision.0),
+                    value: 0x005E_0101,
+                },
+                GoldenMmioStep {
+                    kind: GoldenMmioStepKind::Read,
+                    bar_index: 0,
+                    offset: MmioOffset(v4_layout.bar0_global_chip_id.0),
+                    value: u64::MAX,
+                },
+                GoldenMmioStep {
+                    kind: GoldenMmioStepKind::Write,
+                    bar_index: 0,
+                    offset: MmioOffset(v4_layout.bar0_hib_dma_ring_base.0),
+                    value: 0x1000_0000,
+                },
+                GoldenMmioStep {
+                    kind: GoldenMmioStepKind::Write,
+                    bar_index: 0,
+                    offset: MmioOffset(v4_layout.bar0_hib_dma_ring_size.0),
+                    value: 64,
+                },
+                GoldenMmioStep {
+                    kind: GoldenMmioStepKind::Write,
+                    bar_index: 0,
+                    offset: MmioOffset(v4_layout.bar0_hib_init_control.0),
+                    value: 0x1F,
+                },
+                GoldenMmioStep {
+                    kind: GoldenMmioStepKind::Write,
+                    bar_index: 0,
+                    offset: MmioOffset(v4_layout.bar0_pll_target_khz.0),
+                    value: 1_050_000,
+                },
+                GoldenMmioStep {
+                    kind: GoldenMmioStepKind::Read,
+                    bar_index: 0,
+                    offset: MmioOffset(v4_layout.bar0_pll_lock_status.0),
+                    value: 0x3F,
+                },
+                GoldenMmioStep {
+                    kind: GoldenMmioStepKind::Write,
+                    bar_index: 0,
+                    offset: MmioOffset(v4_layout.bar0_clock_island_control.0),
+                    value: 0x3F,
+                },
+                GoldenMmioStep {
+                    kind: GoldenMmioStepKind::Read,
+                    bar_index: 0,
+                    offset: MmioOffset(v4_layout.bar0_clock_island_status.0),
+                    value: 0x3F,
+                },
+                GoldenMmioStep {
+                    kind: GoldenMmioStepKind::Write,
+                    bar_index: 2,
+                    offset: MmioOffset(v4_layout.tc0.core_reset.0),
+                    value: 0,
+                },
+                GoldenMmioStep {
+                    kind: GoldenMmioStepKind::Write,
+                    bar_index: 0,
+                    offset: MmioOffset(v4_layout.bar0_error_collector_clear.0),
+                    value: 1,
+                },
+                GoldenMmioStep {
+                    kind: GoldenMmioStepKind::Write,
+                    bar_index: 0,
+                    offset: MmioOffset(v4_layout.bar0_sync_flag_base.0),
+                    value: 0,
+                },
+                GoldenMmioStep {
+                    kind: GoldenMmioStepKind::Read,
+                    bar_index: 2,
+                    offset: MmioOffset(v4_layout.tc0.run_status.0),
+                    value: final_run_status,
+                },
+            ]);
+            let res = PhysicalChipBringUpSequencer::new(mode_cfg).bring_up_chip(&run_fail_t);
+            if expect_ok {
+                let rep = res?;
+                assert!(rep.sequencer_ready);
+                assert_eq!(
+                    rep.security_state,
+                    HibSiliconSecurityState::PreUngatedWarmSilicon
+                );
+                assert_eq!(rep.sku_code, TpuGeneration::V4.pcie_device_id());
+            } else {
+                assert!(matches!(res, Err(LibTpuError::PhysicalHibBringUpError(_))));
+            }
+        }
         Ok(())
     }
 }

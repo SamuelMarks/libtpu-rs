@@ -261,6 +261,30 @@ def compute_torus_route_hops(
     """
     ...
 
+class ExecutionBackendReport(TypedDict):
+    """Execution backend provenance report returned by `query_execution_backend`."""
+
+    backend: str
+    is_physical_silicon: bool
+    is_emulated: bool
+    target_mode: str
+    pci_devices_detected: int
+
+def query_execution_backend(
+    *,
+    sysfs_pci_dir: str | os.PathLike[str] = "/sys/bus/pci/devices",
+    dev_root: str | os.PathLike[str] = "/dev",
+    require_char_device: bool = True,
+) -> ExecutionBackendReport:
+    """Queries whether the runtime is bound to `PhysicalTpuSilicon` or `VirtualEmulator`.
+
+    Args:
+        sysfs_pci_dir: Directory containing PCIe device nodes (`/sys/bus/pci/devices`).
+        dev_root: Directory containing `/dev/vfio/*` or `/dev/accel*` device nodes.
+        require_char_device: When `True`, requires character-special device nodes in auto mode.
+    """
+    ...
+
 __all__ = [
     "CompilerMetadataReport",
     "CompletedProgramInfoDict",
@@ -272,6 +296,7 @@ __all__ = [
     "CoreDumpTimestamps",
     "CoreIdentifierDict",
     "CoreStateSummaryDict",
+    "ExecutionBackendReport",
     "QueuedProgramInfoDict",
     "SequencerInfoDict",
     "StallArtifactMetadataDict",
@@ -283,6 +308,7 @@ __all__ = [
     "evaluate_stepwatch_pmu_stall_triggers",
     "invoke_coordination_grpc",
     "protodesc_cold_file_count",
+    "query_execution_backend",
     "read_compiler_metadata",
     "read_core_dump",
     "read_stall_summaries",

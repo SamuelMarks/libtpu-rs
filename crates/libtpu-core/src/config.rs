@@ -62,6 +62,11 @@ pub fn set_global_init_config(config: TpuInitConfig) {
     *global_config_mutex().lock() = config;
 }
 
+/// Reentrant test lock serializing process-wide [`GLOBAL_INIT_CONFIG`] mutations across unit tests.
+#[cfg(test)]
+pub(crate) static GLOBAL_CONFIG_TEST_LOCK: parking_lot::ReentrantMutex<()> =
+    parking_lot::ReentrantMutex::new(());
+
 /// Overlays `env_map` onto a cloned snapshot of [`global_init_config`], probing `sysfs_pci_dir`
 /// for physical Google Cloud TPU (`0x1ae0`) devices when global defaults are active.
 ///
@@ -176,6 +181,113 @@ pub enum HardwareDispatchMode {
     Auto,
     /// Unconditionally route `execute_program` through `submit_physical_asic_program` (`--xla_tpu_hw_dispatch=true`).
     ForceEnable,
+}
+
+/// Target execution hardware selection policy configured via
+/// `--tpu_driver_mode={hardware,auto,simulated}` and `LIBTPU_REQUIRE_REAL_HARDWARE=1`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum TpuExecutionTargetMode {
+    /// Strictly require physical Google Cloud TPU `PCIe` (`0x1ae0`) silicon with zero
+    /// `VirtualVfioGasketDevice` or host-CPU emulation fallback (`--tpu_driver_mode=hardware`
+    /// or `LIBTPU_REQUIRE_REAL_HARDWARE=1`).
+    PhysicalSiliconStrict,
+    /// Attach to physical `PCIe` (`0x1ae0`) silicon when character devices are present, or
+    /// fall back to the offline architectural emulator on non-TPU hosts (`--tpu_driver_mode=auto`).
+    #[default]
+    PhysicalSiliconOrOfflineEmulator,
+    /// Strictly run on the deterministic offline virtual emulator without probing host
+    /// `PCIe` / `VFIO` / `Gasket` character devices (`--tpu_driver_mode=simulated`).
+    VirtualEmulatorOnly,
+}
+
+impl TpuExecutionTargetMode {
+    /// Parses a `--tpu_driver_mode` token into a [`TpuExecutionTargetMode`].
+    ///
+    /// # Arguments
+    ///
+    /// * `raw` - Driver mode string (`"hardware"`, `"auto"`, `"simulated"`, `"vfio"`, `"gasket"`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LibTpuError::InvalidArgument`] if `raw` is not a recognized driver mode.
+    pub fn from_driver_mode_flag(raw: &str) -> LibTpuResult<Self> {
+        match raw.trim() {
+            "hardware" | "physical" | "strict" => Ok(Self::PhysicalSiliconStrict),
+            "auto" | "vfio" | "gasket" => Ok(Self::PhysicalSiliconOrOfflineEmulator),
+            "simulated" | "emulator" => Ok(Self::VirtualEmulatorOnly),
+            other => Err(LibTpuError::InvalidArgument {
+                parameter: "tpu_driver_mode",
+                reason: format!(
+                    "Expected 'hardware', 'auto', 'simulated', 'vfio', or 'gasket', got '{other}'"
+                ),
+            }),
+        }
+    }
+
+    /// Returns the canonical diagnostic string label for this [`TpuExecutionTargetMode`].
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::PhysicalSiliconStrict => "PhysicalSiliconStrict",
+            Self::PhysicalSiliconOrOfflineEmulator => "PhysicalSiliconOrOfflineEmulator",
+            Self::VirtualEmulatorOnly => "VirtualEmulatorOnly",
+        }
+    }
+}
+
+/// Runtime execution backend provenance reported by [`crate::hal::TpuHal::execution_backend_provenance`]
+/// and `libtpu_rs_query_execution_backend`.
+#[repr(u8)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ExecutionBackendProvenance {
+    /// Bound directly to physical Google Cloud TPU `PCIe` (`0x1ae0`) silicon via Linux
+    /// `VFIO` (`0x3B`) or `Gasket` (`0xDC`) character devices (`1`).
+    PhysicalTpuSilicon = 1,
+    /// Bound to the offline software emulator (`SimulatedTpuHal` or `VirtualVfioGasketDevice`) (`2`).
+    VirtualEmulator = 2,
+}
+
+impl ExecutionBackendProvenance {
+    /// Returns the 8-bit FFI discriminant (`1` = `PhysicalTpuSilicon`, `2` = `VirtualEmulator`).
+    #[must_use]
+    pub const fn as_raw(self) -> u8 {
+        self as u8
+    }
+
+    /// Decodes an 8-bit FFI discriminant into an [`ExecutionBackendProvenance`].
+    ///
+    /// # Arguments
+    ///
+    /// * `raw` - Raw byte discriminant (`1` or `2`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LibTpuError::InvalidArgument`] if `raw` is not `1` or `2`.
+    pub fn from_raw(raw: u8) -> LibTpuResult<Self> {
+        match raw {
+            1 => Ok(Self::PhysicalTpuSilicon),
+            2 => Ok(Self::VirtualEmulator),
+            other => Err(LibTpuError::InvalidArgument {
+                parameter: "execution_backend_provenance",
+                reason: format!("Unknown execution backend provenance code {other}"),
+            }),
+        }
+    }
+
+    /// Returns the canonical diagnostic identifier (`"PhysicalTpuSilicon"` or `"VirtualEmulator"`).
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::PhysicalTpuSilicon => "PhysicalTpuSilicon",
+            Self::VirtualEmulator => "VirtualEmulator",
+        }
+    }
+
+    /// Returns `true` when bound directly to physical Cloud TPU silicon (`PhysicalTpuSilicon`).
+    #[must_use]
+    pub const fn is_physical_silicon(self) -> bool {
+        matches!(self, Self::PhysicalTpuSilicon)
+    }
 }
 
 /// Strongly-typed runtime configuration for initializing a TPU driver or PJRT client.
@@ -599,6 +711,15 @@ impl TpuInitConfig {
                 });
             }
         }
+        if key == "tpu_driver_mode" {
+            let _ = TpuExecutionTargetMode::from_driver_mode_flag(value)?;
+        }
+        if key == "tpu_require_real_hardware" && !matches!(value, "true" | "false" | "1" | "0") {
+            return Err(LibTpuError::InvalidArgument {
+                parameter: "tpu_require_real_hardware",
+                reason: format!("Expected boolean for 'tpu_require_real_hardware', got '{value}'"),
+            });
+        }
         Ok(())
     }
 
@@ -664,6 +785,42 @@ impl TpuInitConfig {
             .map(String::as_str)
     }
 
+    /// Returns `true` when `LIBTPU_REQUIRE_REAL_HARDWARE=1` (or `--tpu_require_real_hardware=true`)
+    /// is explicitly set on this configuration.
+    #[must_use]
+    pub fn require_real_hardware(&self) -> bool {
+        let env_req = self
+            .extra_flags
+            .get("LIBTPU_REQUIRE_REAL_HARDWARE")
+            .is_some_and(|v| matches!(v.trim(), "1" | "true" | "TRUE"));
+        let flag_req = self
+            .extra_flags
+            .get("tpu_require_real_hardware")
+            .is_some_and(|v| matches!(v.trim(), "1" | "true"));
+        env_req || flag_req
+    }
+
+    /// Resolves the [`TpuExecutionTargetMode`] from `--tpu_driver_mode` and
+    /// `LIBTPU_REQUIRE_REAL_HARDWARE`.
+    #[must_use]
+    pub fn execution_target_mode(&self) -> TpuExecutionTargetMode {
+        let raw_driver_mode = self
+            .extra_flags
+            .get("tpu_driver_mode")
+            .or_else(|| self.extra_flags.get("--tpu_driver_mode"))
+            .map(String::as_str);
+        if self.require_real_hardware() {
+            return TpuExecutionTargetMode::PhysicalSiliconStrict;
+        }
+        raw_driver_mode.map_or(
+            TpuExecutionTargetMode::PhysicalSiliconOrOfflineEmulator,
+            |raw| {
+                TpuExecutionTargetMode::from_driver_mode_flag(raw)
+                    .unwrap_or(TpuExecutionTargetMode::PhysicalSiliconOrOfflineEmulator)
+            },
+        )
+    }
+
     /// Validates cross-field invariants on this [`TpuInitConfig`] (`megascale_slice_id < megascale_num_slices`,
     /// positive `premapped_buffer_size`, and valid `xla_tpu_scoped_vmem_limit_kib`).
     ///
@@ -692,6 +849,19 @@ impl TpuInitConfig {
                 reason: format!(
                     "premapped_buffer_size ({}) must be 0 (disabled) or >= 4096 bytes",
                     self.premapped_buffer_size.0
+                ),
+            });
+        }
+        let explicit_sim = self
+            .extra_flags
+            .get("tpu_driver_mode")
+            .or_else(|| self.extra_flags.get("--tpu_driver_mode"))
+            .is_some_and(|v| matches!(v.trim(), "simulated" | "emulator"));
+        if self.require_real_hardware() && explicit_sim {
+            return Err(LibTpuError::InvalidArgument {
+                parameter: "LIBTPU_REQUIRE_REAL_HARDWARE",
+                reason: String::from(
+                    "LIBTPU_REQUIRE_REAL_HARDWARE=1 conflicts with --tpu_driver_mode=simulated",
                 ),
             });
         }
@@ -806,6 +976,7 @@ impl TpuInitConfig {
     /// # Errors
     ///
     /// Returns [`LibTpuError::InvalidArgument`] if any environment variable contains invalid data.
+    #[allow(clippy::too_many_lines)]
     pub fn apply_env_map(&mut self, env_map: &BTreeMap<String, String>) -> LibTpuResult<()> {
         self.apply_gce_topology_env(env_map)?;
         if let Some(worker_id) = env_map.get("TPU_WORKER_ID") {
@@ -867,6 +1038,65 @@ impl TpuInitConfig {
                     })?;
             self.premapped_buffer_size = ByteSize(bytes);
         }
+        if let Some(part_cnt) = env_map.get("TPU_PREMAPPED_BUFFER_PARTITION_COUNT") {
+            let cnt = part_cnt
+                .trim()
+                .parse::<u32>()
+                .map_err(|_| LibTpuError::InvalidArgument {
+                    parameter: "TPU_PREMAPPED_BUFFER_PARTITION_COUNT",
+                    reason: format!("Invalid partition count '{part_cnt}'"),
+                })?;
+            if cnt == 0 || cnt > 64 {
+                return Err(LibTpuError::InvalidArgument {
+                    parameter: "TPU_PREMAPPED_BUFFER_PARTITION_COUNT",
+                    reason: format!(
+                        "TPU_PREMAPPED_BUFFER_PARTITION_COUNT ({cnt}) must be in 1..=64"
+                    ),
+                });
+            }
+            self.extra_flags.insert(
+                String::from("TPU_PREMAPPED_BUFFER_PARTITION_COUNT"),
+                cnt.to_string(),
+            );
+        }
+        if let Some(thresh) = env_map.get("TPU_PREMAPPED_BUFFER_TRANSFER_THRESHOLD_BYTES") {
+            let bytes =
+                thresh
+                    .trim()
+                    .parse::<usize>()
+                    .map_err(|_| LibTpuError::InvalidArgument {
+                        parameter: "TPU_PREMAPPED_BUFFER_TRANSFER_THRESHOLD_BYTES",
+                        reason: format!("Invalid threshold byte size '{thresh}'"),
+                    })?;
+            if bytes < 4096 {
+                return Err(LibTpuError::InvalidArgument {
+                    parameter: "TPU_PREMAPPED_BUFFER_TRANSFER_THRESHOLD_BYTES",
+                    reason: format!(
+                        "TPU_PREMAPPED_BUFFER_TRANSFER_THRESHOLD_BYTES ({bytes}) must be >= 4096"
+                    ),
+                });
+            }
+            self.extra_flags.insert(
+                String::from("TPU_PREMAPPED_BUFFER_TRANSFER_THRESHOLD_BYTES"),
+                bytes.to_string(),
+            );
+        }
+        if let Some(mega) = env_map.get("TPU_MEGACORE") {
+            let norm = match mega.trim().to_ascii_lowercase().as_str() {
+                "1" | "true" | "megacore" | "megacore_dense" => "true",
+                "0" | "false" | "split" | "non_megacore" => "false",
+                other => {
+                    return Err(LibTpuError::InvalidArgument {
+                        parameter: "TPU_MEGACORE",
+                        reason: format!(
+                            "Expected 'true'/'false'/'megacore'/'split' for TPU_MEGACORE, got '{other}'"
+                        ),
+                    });
+                }
+            };
+            self.extra_flags
+                .insert(String::from("TPU_MEGACORE"), String::from(norm));
+        }
         if let Some(slices) = env_map.get("MEGASCALE_NUM_SLICES") {
             let count = slices
                 .trim()
@@ -886,6 +1116,24 @@ impl TpuInitConfig {
                     reason: format!("Invalid slice ID '{slice_id}'"),
                 })?;
             self.megascale_slice_id = id;
+        }
+        if let Some(req_hw) = env_map.get("LIBTPU_REQUIRE_REAL_HARDWARE") {
+            let norm = match req_hw.trim() {
+                "1" | "true" | "TRUE" => "1",
+                "0" | "false" | "FALSE" | "" => "0",
+                other => {
+                    return Err(LibTpuError::InvalidArgument {
+                        parameter: "LIBTPU_REQUIRE_REAL_HARDWARE",
+                        reason: format!(
+                            "Expected '0', '1', 'true', or 'false' for LIBTPU_REQUIRE_REAL_HARDWARE, got '{other}'"
+                        ),
+                    });
+                }
+            };
+            self.extra_flags.insert(
+                String::from("LIBTPU_REQUIRE_REAL_HARDWARE"),
+                String::from(norm),
+            );
         }
         if let Some(init_args) = env_map.get("LIBTPU_INIT_ARGS") {
             self.apply_init_args(init_args)?;
@@ -918,6 +1166,63 @@ impl TpuInitConfig {
     #[must_use]
     pub const fn chips_per_host(&self) -> u32 {
         self.chips_per_host_bounds.x * self.chips_per_host_bounds.y * self.chips_per_host_bounds.z
+    }
+
+    /// Returns the number of NUMA-pinned host hugepage staging partitions configured via
+    /// `TPU_PREMAPPED_BUFFER_PARTITION_COUNT` (defaulting to `4`).
+    #[must_use]
+    pub fn premapped_buffer_partition_count(&self) -> u32 {
+        self.extra_flags
+            .get("TPU_PREMAPPED_BUFFER_PARTITION_COUNT")
+            .and_then(|v| v.parse::<u32>().ok())
+            .unwrap_or(4)
+            .clamp(1, 64)
+    }
+
+    /// Returns the byte threshold above which host transfers switch to zero-copy dynamic IOMMU
+    /// pinning (`TPU_PREMAPPED_BUFFER_TRANSFER_THRESHOLD_BYTES`, defaulting to `16 MiB`).
+    #[must_use]
+    pub fn premapped_buffer_transfer_threshold_bytes(&self) -> ByteSize {
+        let bytes = self
+            .extra_flags
+            .get("TPU_PREMAPPED_BUFFER_TRANSFER_THRESHOLD_BYTES")
+            .and_then(|v| v.parse::<usize>().ok())
+            .unwrap_or(16 * 1024 * 1024)
+            .max(4096);
+        ByteSize(bytes)
+    }
+
+    /// Returns `true` when unified Megacore / Megachip HBM addressing (`TPU_MEGACORE`) is active
+    /// for `self.generation` (defaulting to `true` on `V4`, `V5p`, `V6e`, and `V7x`, and `false`
+    /// on split-core `V2`/`V3` and single-core `V4Lite`/`V5e` unless overridden on Megacore SKUs).
+    #[must_use]
+    pub fn megacore_enabled(&self) -> bool {
+        let supports_dual_megacore = matches!(
+            self.generation,
+            TpuGeneration::V4 | TpuGeneration::V5p | TpuGeneration::V7x
+        );
+        if !supports_dual_megacore {
+            return self.generation == TpuGeneration::V6e;
+        }
+        self.extra_flags
+            .get("TPU_MEGACORE")
+            .or_else(|| self.extra_flags.get("xla_tpu_megacore"))
+            .is_none_or(|v| !matches!(v.trim(), "false" | "0" | "split" | "non_megacore"))
+    }
+
+    /// Returns the per-program physical HBM scratch stack allocation size in bytes configured via
+    /// `--xla_tpu_concurrent_program_hbm_stack_size` / `concurrent_program_hbm_stack_size`
+    /// (defaulting to `4 MiB` per concurrent slot).
+    #[must_use]
+    pub fn concurrent_program_hbm_stack_bytes(&self) -> ByteSize {
+        let bytes = self
+            .extra_flags
+            .get("xla_tpu_concurrent_program_hbm_stack_size")
+            .or_else(|| self.extra_flags.get("concurrent_program_hbm_stack_size"))
+            .and_then(|v| v.parse::<usize>().ok())
+            .unwrap_or(4 * 1024 * 1024)
+            .max(4096);
+        ByteSize(bytes)
     }
 }
 
@@ -994,6 +1299,8 @@ mod tests {
 
     #[test]
     fn test_from_env_map() {
+        let _cfg_guard = GLOBAL_CONFIG_TEST_LOCK.lock();
+        set_global_init_config(TpuInitConfig::default());
         assert!(TpuInitConfig::from_env_map(&BTreeMap::new()).is_ok());
         let mut env = BTreeMap::new();
         env.insert(String::from("TPU_ACCELERATOR_TYPE"), String::from("v4"));
@@ -1057,10 +1364,11 @@ mod tests {
             assert!(TpuInitConfig::from_env_map(&bad_env).is_err());
             assert!(effective_init_config_from_env_map(&bad_env).is_err());
         }
-        assert!(effective_global_init_config().is_ok());
+        let eff_global = effective_global_init_config();
+        assert!(eff_global.is_ok());
         assert_eq!(
-            resolved_global_init_config().generation,
-            global_init_config().generation
+            Some(resolved_global_init_config().generation),
+            eff_global.ok().map(|c| c.generation)
         );
         let mut bad_resolved_env = BTreeMap::new();
         bad_resolved_env.insert(String::from("LIBTPU_INIT_ARGS"), String::from("---"));
@@ -1152,6 +1460,7 @@ mod tests {
 
     #[test]
     fn test_sysfs_auto_discovery_and_overrides() {
+        let _cfg_guard = GLOBAL_CONFIG_TEST_LOCK.lock();
         // Synthetic Linux `sysfs` auto-detection (`0x1ae0:0x006f` x 2 -> `V6e`, `(2, 1, 1)`)
         let tmp_sysfs =
             std::env::temp_dir().join(format!("libtpu_cfg_sysfs_{}", std::process::id()));
@@ -1430,6 +1739,185 @@ mod tests {
         );
         assert!(cfg_054.disable_dead_output_elision());
         assert_eq!(cfg_054.host_gemm_threads_override(), Some("16"));
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn test_execution_target_mode_and_provenance() {
+        assert_eq!(
+            TpuExecutionTargetMode::default(),
+            TpuExecutionTargetMode::PhysicalSiliconOrOfflineEmulator
+        );
+        assert_eq!(
+            TpuExecutionTargetMode::PhysicalSiliconStrict.as_str(),
+            "PhysicalSiliconStrict"
+        );
+        assert_eq!(
+            TpuExecutionTargetMode::PhysicalSiliconOrOfflineEmulator.as_str(),
+            "PhysicalSiliconOrOfflineEmulator"
+        );
+        assert_eq!(
+            TpuExecutionTargetMode::VirtualEmulatorOnly.as_str(),
+            "VirtualEmulatorOnly"
+        );
+        assert_eq!(
+            TpuExecutionTargetMode::from_driver_mode_flag("hardware"),
+            Ok(TpuExecutionTargetMode::PhysicalSiliconStrict)
+        );
+        assert_eq!(
+            TpuExecutionTargetMode::from_driver_mode_flag("auto"),
+            Ok(TpuExecutionTargetMode::PhysicalSiliconOrOfflineEmulator)
+        );
+        assert_eq!(
+            TpuExecutionTargetMode::from_driver_mode_flag("simulated"),
+            Ok(TpuExecutionTargetMode::VirtualEmulatorOnly)
+        );
+        assert!(TpuExecutionTargetMode::from_driver_mode_flag("bogus").is_err());
+
+        assert_eq!(ExecutionBackendProvenance::PhysicalTpuSilicon.as_raw(), 1);
+        assert_eq!(ExecutionBackendProvenance::VirtualEmulator.as_raw(), 2);
+        assert_eq!(
+            ExecutionBackendProvenance::from_raw(1),
+            Ok(ExecutionBackendProvenance::PhysicalTpuSilicon)
+        );
+        assert_eq!(
+            ExecutionBackendProvenance::from_raw(2),
+            Ok(ExecutionBackendProvenance::VirtualEmulator)
+        );
+        assert!(ExecutionBackendProvenance::from_raw(99).is_err());
+        assert_eq!(
+            ExecutionBackendProvenance::PhysicalTpuSilicon.as_str(),
+            "PhysicalTpuSilicon"
+        );
+        assert_eq!(
+            ExecutionBackendProvenance::VirtualEmulator.as_str(),
+            "VirtualEmulator"
+        );
+        assert!(ExecutionBackendProvenance::PhysicalTpuSilicon.is_physical_silicon());
+        assert!(!ExecutionBackendProvenance::VirtualEmulator.is_physical_silicon());
+
+        let mut cfg = TpuInitConfig::default();
+        assert!(!cfg.require_real_hardware());
+        assert_eq!(
+            cfg.execution_target_mode(),
+            TpuExecutionTargetMode::PhysicalSiliconOrOfflineEmulator
+        );
+
+        assert!(cfg.apply_init_args("--tpu_driver_mode=hardware").is_ok());
+        assert_eq!(
+            cfg.execution_target_mode(),
+            TpuExecutionTargetMode::PhysicalSiliconStrict
+        );
+        assert!(cfg.apply_init_args("--tpu_driver_mode=simulated").is_ok());
+        assert_eq!(
+            cfg.execution_target_mode(),
+            TpuExecutionTargetMode::VirtualEmulatorOnly
+        );
+        assert!(cfg.apply_init_args("--tpu_driver_mode=auto").is_ok());
+        assert_eq!(
+            cfg.execution_target_mode(),
+            TpuExecutionTargetMode::PhysicalSiliconOrOfflineEmulator
+        );
+        assert!(cfg.apply_init_args("--tpu_driver_mode=unknown").is_err());
+        assert!(
+            cfg.apply_init_args("--tpu_require_real_hardware=maybe")
+                .is_err()
+        );
+        assert!(
+            cfg.apply_init_args("--tpu_require_real_hardware=true")
+                .is_ok()
+        );
+        assert!(cfg.require_real_hardware());
+        assert_eq!(
+            cfg.execution_target_mode(),
+            TpuExecutionTargetMode::PhysicalSiliconStrict
+        );
+        assert!(cfg.apply_init_args("--tpu_driver_mode=simulated").is_err());
+
+        let mut env_ok = BTreeMap::new();
+        env_ok.insert(
+            String::from("LIBTPU_REQUIRE_REAL_HARDWARE"),
+            String::from("1"),
+        );
+        let cfg_env = TpuInitConfig::from_env_map(&env_ok);
+        assert!(cfg_env.is_ok());
+        if let Ok(c) = cfg_env {
+            assert!(c.require_real_hardware());
+            assert_eq!(
+                c.execution_target_mode(),
+                TpuExecutionTargetMode::PhysicalSiliconStrict
+            );
+        }
+
+        let mut env_off = BTreeMap::new();
+        env_off.insert(
+            String::from("LIBTPU_REQUIRE_REAL_HARDWARE"),
+            String::from("false"),
+        );
+        assert!(TpuInitConfig::from_env_map(&env_off).is_ok());
+
+        let mut env_bad = BTreeMap::new();
+        env_bad.insert(
+            String::from("LIBTPU_REQUIRE_REAL_HARDWARE"),
+            String::from("invalid_val"),
+        );
+        assert!(TpuInitConfig::from_env_map(&env_bad).is_err());
+
+        // Phase 4: `TPU_PREMAPPED_BUFFER_PARTITION_COUNT`, `TPU_PREMAPPED_BUFFER_TRANSFER_THRESHOLD_BYTES`,
+        // `TPU_MEGACORE`, and `concurrent_program_hbm_stack_bytes`
+        let mut p4_env = BTreeMap::new();
+        p4_env.insert(
+            String::from("TPU_PREMAPPED_BUFFER_PARTITION_COUNT"),
+            String::from("8"),
+        );
+        p4_env.insert(
+            String::from("TPU_PREMAPPED_BUFFER_TRANSFER_THRESHOLD_BYTES"),
+            String::from("8388608"),
+        );
+        p4_env.insert(String::from("TPU_MEGACORE"), String::from("megacore"));
+        let mut p4_cfg = TpuInitConfig::from_env_map(&p4_env).unwrap_or_default();
+        p4_cfg.generation = TpuGeneration::V5p;
+        assert_eq!(p4_cfg.premapped_buffer_partition_count(), 8);
+        assert_eq!(
+            p4_cfg.premapped_buffer_transfer_threshold_bytes(),
+            ByteSize(8_388_608)
+        );
+        assert!(p4_cfg.megacore_enabled());
+        assert_eq!(
+            p4_cfg.concurrent_program_hbm_stack_bytes(),
+            ByteSize(4 * 1024 * 1024)
+        );
+        p4_cfg.extra_flags.insert(
+            String::from("concurrent_program_hbm_stack_size"),
+            String::from("8388608"),
+        );
+        assert_eq!(
+            p4_cfg.concurrent_program_hbm_stack_bytes(),
+            ByteSize(8_388_608)
+        );
+
+        let mut split_env = BTreeMap::new();
+        split_env.insert(String::from("TPU_MEGACORE"), String::from("split"));
+        let mut split_cfg = TpuInitConfig::from_env_map(&split_env).unwrap_or_default();
+        split_cfg.generation = TpuGeneration::V4;
+        assert!(!split_cfg.megacore_enabled());
+        split_cfg.generation = TpuGeneration::V2;
+        assert!(!split_cfg.megacore_enabled());
+        split_cfg.generation = TpuGeneration::V6e;
+        assert!(split_cfg.megacore_enabled());
+
+        for (bad_k, bad_v) in [
+            ("TPU_PREMAPPED_BUFFER_PARTITION_COUNT", "abc"),
+            ("TPU_PREMAPPED_BUFFER_PARTITION_COUNT", "0"),
+            ("TPU_PREMAPPED_BUFFER_PARTITION_COUNT", "65"),
+            ("TPU_PREMAPPED_BUFFER_TRANSFER_THRESHOLD_BYTES", "xyz"),
+            ("TPU_PREMAPPED_BUFFER_TRANSFER_THRESHOLD_BYTES", "1024"),
+            ("TPU_MEGACORE", "invalid_mode"),
+        ] {
+            let mut bad_m = BTreeMap::new();
+            bad_m.insert(String::from(bad_k), String::from(bad_v));
+            assert!(TpuInitConfig::from_env_map(&bad_m).is_err());
+        }
     }
 
     proptest::proptest! {

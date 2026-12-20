@@ -607,16 +607,18 @@ class LiveJaxBackend:
                 cold_override_ms = (time.perf_counter() - t_c0) * 1000.0
             else:
                 whole_exec = whole_step_fn
+            loss_ring: list[FrameworkHandleProtocol] = []
             for step_key, b1_corr, b2_corr in precomputed_step_inputs:
                 t0 = time.perf_counter()
                 step_out = whole_exec(params, opt_m, opt_v, step_key, b1_corr, b2_corr)
-                loss_val = step_out[0]
+                loss_val = jax_mod.block_until_ready(step_out[0])
                 params = cast(dict[str, FrameworkHandleProtocol], step_out[1])
                 opt_m = cast(dict[str, FrameworkHandleProtocol], step_out[2])
                 opt_v = cast(dict[str, FrameworkHandleProtocol], step_out[3])
-                scalar_loss = float(loss_val)
+                loss_ring.append(loss_val)
                 durations_ms.append((time.perf_counter() - t0) * 1000.0)
-                losses.append(scalar_loss)
+            for ringed_loss in loss_ring:
+                losses.append(float(ringed_loss))
         else:
             grad_step_fn = jit_fn(vg_loss_fn)
             for step_key, b1_corr, b2_corr in precomputed_step_inputs:

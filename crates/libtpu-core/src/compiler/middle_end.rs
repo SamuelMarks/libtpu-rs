@@ -223,16 +223,39 @@ impl XlaTpuMiddleEndPipeline {
             .saturating_add(HloDcePass.run(module));
 
         // 5.1d Async collective conversion, Megatron TP block fusion & latency-hiding overlap schedule
+        let has_structured_compute = module.computations.iter().any(|c| {
+            c.instructions.iter().any(|inst| {
+                matches!(
+                    inst.opcode.as_str(),
+                    "dot" | "custom-call" | "while" | "call" | "fusion"
+                )
+            })
+        });
         let tp_deg_u16 = u16::try_from(self.num_partitions).unwrap_or(1);
-        let megatron_tp_report = if tp_deg_u16.is_power_of_two() && tp_deg_u16 <= 256 {
-            MegatronTpBlockFusionPass.run_on_hlo_module(module, tp_deg_u16)?
+        let (
+            megatron_tp_report,
+            flash_attn_bwd_report,
+            megatron_tp_bwd_report,
+            fused_optimizer_report,
+        ) = if has_structured_compute {
+            let mtp = if tp_deg_u16.is_power_of_two() && tp_deg_u16 <= 256 {
+                MegatronTpBlockFusionPass.run_on_hlo_module(module, tp_deg_u16)?
+            } else {
+                MegatronTpFusionReport::default()
+            };
+            let fa_bwd = FlashAttentionBackwardFusionPass.run_on_hlo_module(module)?;
+            let mtp_bwd = MegatronTpBackwardFusionPass.run_on_hlo_module(module)?;
+            let f_opt = FusedOptimizerStepPass
+                .run_on_hlo_module(module, crate::types::FusedOptimizerKind::AdamW)?;
+            (mtp, fa_bwd, mtp_bwd, f_opt)
         } else {
-            MegatronTpFusionReport::default()
+            (
+                MegatronTpFusionReport::default(),
+                FlashAttentionBackwardReport::default(),
+                MegatronTpBackwardReport::default(),
+                FusedOptimizerStepReport::default(),
+            )
         };
-        let flash_attn_bwd_report = FlashAttentionBackwardFusionPass.run_on_hlo_module(module)?;
-        let megatron_tp_bwd_report = MegatronTpBackwardFusionPass.run_on_hlo_module(module)?;
-        let fused_optimizer_report = FusedOptimizerStepPass
-            .run_on_hlo_module(module, crate::types::FusedOptimizerKind::AdamW)?;
         let async_collective_report = AsyncCollectiveFusionPass::default().run(module);
         let latency_schedule_report = LatencyHidingSchedulerPass.run(module);
 

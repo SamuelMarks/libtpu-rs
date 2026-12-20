@@ -1134,6 +1134,38 @@ impl HibDoorbellEpoch {
     }
 }
 
+/// Zero-based worker host rank within a multi-host optical OCS pod slice (`PodSliceHostRank`).
+#[repr(transparent)]
+#[derive(
+    Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Display, From, Into, Add, Sub,
+)]
+#[display("pod_host_rank_{_0}")]
+pub struct PodSliceHostRank(pub u32);
+
+impl PodSliceHostRank {
+    /// Returns the raw zero-based 32-bit pod host rank.
+    #[must_use]
+    pub const fn as_u32(self) -> u32 {
+        self.0
+    }
+}
+
+/// Byte payload length of a multi-host optical OCS pod collective tensor (`PodCollectivePayloadBytes`).
+#[repr(transparent)]
+#[derive(
+    Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Display, From, Into, Add, Sub,
+)]
+#[display("{_0}_pod_bytes")]
+pub struct PodCollectivePayloadBytes(pub u64);
+
+impl PodCollectivePayloadBytes {
+    /// Returns the raw 64-bit collective payload length in bytes.
+    #[must_use]
+    pub const fn as_u64(self) -> u64 {
+        self.0
+    }
+}
+
 #[cfg(test)]
 #[allow(clippy::cognitive_complexity, clippy::too_many_lines)]
 #[cfg_attr(coverage_nightly, coverage(off))]
@@ -1639,5 +1671,19 @@ mod tests {
         assert_eq!(db_epoch.as_u64(), 100);
         assert_eq!(u64::from(db_epoch), 100);
         assert_eq!(db_epoch.to_string(), "hib_epoch_100");
+
+        let h_rank = PodSliceHostRank::from(3_u32) + PodSliceHostRank(1) - PodSliceHostRank(1);
+        assert_eq!(h_rank.as_u32(), 3);
+        assert_eq!(u32::from(h_rank), 3);
+        assert_eq!(PodSliceHostRank::default().as_u32(), 0);
+        assert_eq!(h_rank.to_string(), "pod_host_rank_3");
+
+        let p_bytes = PodCollectivePayloadBytes::from(16_777_216_u64)
+            + PodCollectivePayloadBytes(64)
+            - PodCollectivePayloadBytes(64);
+        assert_eq!(p_bytes.as_u64(), 16_777_216);
+        assert_eq!(u64::from(p_bytes), 16_777_216);
+        assert_eq!(PodCollectivePayloadBytes::default().as_u64(), 0);
+        assert_eq!(p_bytes.to_string(), "16777216_pod_bytes");
     }
 }

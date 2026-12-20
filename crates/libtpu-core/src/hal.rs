@@ -4,6 +4,8 @@
 //! backed [`LinuxDeviceHal`] supporting the reverse-engineered Gasket (`0xdc`) and VFIO (`0x3b`)
 //! device protocols.
 
+/// Authentic `TpuChipConfigProto` and 8-generation `GenerationGcsrLayout` loader.
+pub mod chip_config;
 /// Cycle-accurate architectural Cloud TPU `PCIe`/`VFIO`/`Gasket` emulator (`VirtualVfioGasketDevice`).
 pub mod emulator;
 /// Tensor operation evaluation routines (`MXU`, `VALU`, `EUP`, and ICI collectives).
@@ -18,8 +20,17 @@ pub mod memory;
 pub mod pci;
 /// `sysfs` `PCIe` (`0x1ae0`) enumerator & `csr_register_map.json` BAR0 hardware CSR prober.
 pub mod pcie;
+/// Wire-exact `TpuExecutableProto` loader, physical GCSR doorbell dispatcher, and Coroner fault recovery.
+///
+pub mod physical_dispatcher;
+/// Physical generation-specific `PMU`, HBM trace-ring `D2H` `XSpace` harvester, and BAR0/GCSR sensors.
+///
+pub mod physical_pmu;
 /// Gasket/VFIO `ioctl` constants, `DeepSea` BAR0 register maps, and CSR bitflags.
 pub mod registers;
+/// Anti-emulation physical Cloud TPU silicon proof auditor (`Proofs 1..=5`, `REAL_TODO_PLAN.md` §13.1).
+///
+pub mod silicon_proof;
 /// Deterministic in-memory TPU hardware simulator ([`SimulatedTpuHal`]).
 pub mod simulated;
 /// Kernel driver `ioctl` and BAR0 MMIO traits and backend implementations.
@@ -32,6 +43,16 @@ pub mod vpu_eup_rom;
 #[cfg(test)]
 mod phase7_tests;
 
+pub use self::chip_config::{
+    DecodedHbmReservationEntry, EMBEDDED_CHIP_CONFIG_ARCHIVES, EMBEDDED_CHIP_PARTS_ARCHIVES,
+    GenerationGcsrLayout, HbmChannelInterleaveSpec, OFFICIAL_TPU_RUNTIME_BASE_ABI_VERSION,
+    PhysicalHbmAddressingMode, PhysicalHbmCorePartition, PhysicalHbmPartitionMap,
+    PhysicalHbmRegionKind, PhysicalHbmRegionSpan, SparseCoreGcsrWindow, TensorCoreGcsrWindow,
+    canonical_chip_config_archive_name, canonical_chip_parts_archive_name,
+    decode_chip_config_bytes, decode_chip_parts_bytes, decode_runtime_abi_bytes,
+    load_chip_config_by_archive_name, load_chip_config_for_generation,
+    load_chip_parts_by_archive_name, load_chip_parts_for_generation, load_embedded_tpu_runtime_abi,
+};
 pub use self::emulator::{
     ArchitecturalBitStreamEngine, BitstreamExecutionSummary, CacheBlockingParams,
     DEFAULT_IMEM_PROGRAM_CACHE_CAPACITY, DEFAULT_PACKED_PANEL_CACHE_CAPACITY,
@@ -51,24 +72,35 @@ pub use self::eval::{
     invoke_custom_call_handler, register_custom_call_handler, unregister_custom_call_handler,
 };
 pub use self::iommu::{
+    BAR0_HIB_DMA_RING_STATUS_OFFSET, BAR0_HIB_DMA_RING_TAIL_DOORBELL_OFFSET,
     BAR2_HUGEPAGE_ALIGNMENT_BYTES, BAR2_PIPELINED_WINDOW_MAX_BYTES,
     BAR2_PIPELINED_WINDOW_MIN_BYTES, BuddySlabHbmAllocator, DEFAULT_MULTI_QUEUE_URING_DEPTH,
-    DIRECT_BAR2_P2P_THRESHOLD_BYTES, DmaBufPeerRecord, DmaBufPeerRegistry, GasketIommuSession,
-    HugepageStagingPool, IO_URING_P2P_STRIPE_BYTES, MAX_PINNED_BAR_VMAS_PER_CHIP,
-    MultiQueueIoUringConfig, MultiQueueIoUringReport, P2pDmaBufStreamPort, P2pFileStreamRequest,
-    P2pTransferReport, PinnedDmaBuffer, RdmaDmaBufMemoryRegion, SafetensorsCheckpointManifest,
-    SafetensorsHeaderParser, SafetensorsP2pLoaderPort, SafetensorsShardSlicePlan,
-    SafetensorsTensorEntry, VfioBar2ApertureRegistry, VfioBar2PinnedWindow, VfioBar2PinningStats,
-    VfioIommuSession, VfioP2pDmaPort, encode_safetensors_checkpoint_bytes,
-    p2p_distance_class_label, stream_file_multi_queue_numa_io_uring,
+    DIRECT_BAR2_P2P_THRESHOLD_BYTES, DmaBufPeerRecord, DmaBufPeerRegistry,
+    EncodedHibDmaHardwareDescriptor, GasketIommuSession, HIB_DMA_STATUS_FAULT_MASK,
+    HibDmaHostLayoutPolicy, HibDmaStagingConfig, HibDmaTransferDirection,
+    HibPinnedStagingPartition, HugepageStagingPool, IO_URING_P2P_STRIPE_BYTES,
+    LibibverbsDmaBufProvider, MAX_ORBAX_OCDBT_MANIFEST_BYTES, MAX_PINNED_BAR_VMAS_PER_CHIP,
+    MultiQueueIoUringConfig, MultiQueueIoUringReport, ORBAX_OCDBT_MAGIC, OrbaxOcdbtArrayEntry,
+    OrbaxOcdbtCheckpointManifest, OrbaxOcdbtHeaderParser, OrbaxOcdbtP2pLoaderPort,
+    P2pDmaBufStreamPort, P2pFileStreamRequest, P2pTransferReport, PhysicalHibDmaEngine,
+    PhysicalHibDmaTransferReport, PinnedDmaBuffer, RdmaDmaBufMemoryRegion, RdmaNicDmaBufPort,
+    SafetensorsCheckpointManifest, SafetensorsHeaderParser, SafetensorsP2pLoaderPort,
+    SafetensorsShardSlicePlan, SafetensorsTensorEntry, VfioBar2ApertureRegistry,
+    VfioBar2PinnedWindow, VfioBar2PinningStats, VfioChipAttachSpec, VfioChipSession, VfioIommuMode,
+    VfioIommuSession, VfioMsixQueueKind, VfioMultiChipDriver, VfioP2pDmaPort,
+    encode_orbax_ocdbt_checkpoint_bytes, encode_safetensors_checkpoint_bytes,
+    p2p_distance_class_label, stream_file_multi_queue_numa_io_uring, tile_row_major_to_16x256,
+    untile_16x256_to_row_major,
 };
 pub use self::linux::{
     AsicTeardownSummary, BAR0_CSR_ERROR_COLLECTOR_SOURCES, Bar2ApertureStatus,
-    GASKET_LARGE_WEIGHT_TENSOR_THRESHOLD_BYTES, GasketPageTableEntry, GasketPageTableMode,
-    GasketTwoLevelPageTable, HalBackend, HardwareDmaCommandDescriptor, HardwareDoorbellRing,
-    HardwareReadinessReport, IciFaultDiagnosisReport, LinuxDeviceHal, MsiXInterruptReactor,
-    PhysicalChipHandle, create_default_hal, create_default_hal_with_sysfs,
-    discover_pcie_tpu_devices_from_sysfs,
+    GASKET_LARGE_WEIGHT_TENSOR_THRESHOLD_BYTES, GasketChipAttachSpec, GasketChipSession,
+    GasketMultiChipDriver, GasketPageTableEntry, GasketPageTableMode, GasketTwoLevelPageTable,
+    HalBackend, HardwareDmaCommandDescriptor, HardwareDoorbellRing, HardwareReadinessReport,
+    IciFaultDiagnosisReport, LinuxDeviceHal, MsiXInterruptReactor, PhysicalChipHandle,
+    PhysicalPosixHardwareBackend, PhysicalSiliconDriverSession, create_default_hal,
+    create_default_hal_with_sysfs, discover_pcie_tpu_devices_from_sysfs,
+    parse_gasket_sysfs_bar_map, try_create_default_hal, try_create_default_hal_with_sysfs,
 };
 pub use self::memory::{
     DeviceMemoryStats, EPHEMERAL_SMALL_HBM_MAX_BYTES, EphemeralSmallHbmPool, HbmRegionAllocator,
@@ -89,10 +121,35 @@ pub use self::pcie::{
     Bar0PmuCounterSampler, GoldenCsrTraceStep, GoldenCsrTraceStepKind, HardwareCsrProber,
     HibCommandRingCompletion, HibInterruptCompletionPort, IciPortHardwareStatus,
     MicrocodeUploadPort, PCIE_DEVSTA_FATAL_ERR, PCIE_DEVSTA_UNSUPP_REQ, PcieBarResource,
-    PmuCounterReaderPort, PostFlrMicrocodeHandshakeReport, ProbedChipCsrIdentity,
-    SequencerBringUpPort, SysfsPcieEnumerator, SysfsTpuPcieFunction,
+    PhysicalBringUpHostMode, PhysicalChipBringUpConfig, PhysicalChipBringUpReport,
+    PhysicalChipBringUpSequencer, PmuCounterReaderPort, PostFlrMicrocodeHandshakeReport,
+    PreUngatedSiliconLeasePort, PreUngatedSiliconLeaseReport, ProbedChipCsrIdentity,
+    SequencerBringUpPort, SiliconLeaseCoordinator, SysfsPcieEnumerator, SysfsTpuPcieFunction,
     configure_sysfs_reset_on_open_policy, golden_csr_trace_fixture, read_sysfs_accel_flag,
     read_sysfs_pcie_device_status, restore_sysfs_reset_on_open, verify_sysfs_devices_unowned,
+};
+pub use self::physical_dispatcher::{
+    CapturedCoronerDiagnosticBundle, IFRT_SERIALIZED_EXECUTABLE_MAGIC, PhysicalExecutionDispatcher,
+    PhysicalExecutionReport, PhysicalHostCommandHandler, PhysicalHostCommandRequest,
+    PhysicalLinuxSiliconExecutionPort, PhysicalMsixWakeReason, PhysicalPjrtHostCallbackBridge,
+    PhysicalProgramLoader, PhysicalSiliconExecutionPort, PhysicalTrapAndCoronerEngine,
+    SampledHardwareTrapCsrs, StagedPhysicalExecutable, ZSTD_SEGMENT_ENVELOPE_MAGIC,
+    build_code_segment_region_proto, build_llo_debug_source_map_proto,
+    build_wire_exact_tpu_executable_proto, decode_memory_segment_payload,
+    deserialize_wire_exact_tpu_executable, encode_memory_segment_payload,
+    export_riegeli_compiler_metadata_blob, resolve_faulting_pc_to_hlo_op,
+    serialize_wire_exact_riegeli_executable,
+};
+pub use self::physical_pmu::{
+    ActivePhysicalTraceRingSession, BAR0_CSR_PMU_COUNTER_SET_MASK_HI,
+    BAR0_CSR_PMU_COUNTER_SET_MASK_LO, BAR0_CSR_TRACE_RING_CAPACITY_BYTES,
+    BAR0_CSR_TRACE_RING_ENABLE, BAR0_CSR_TRACE_RING_HBM_BASE_HI, BAR0_CSR_TRACE_RING_HBM_BASE_LO,
+    BAR2_GCSR_PMU_HBM_READ_BYTES, BAR2_GCSR_PMU_HBM_WRITE_BYTES, BAR2_GCSR_PMU_ICI_CREDIT_STALLS,
+    BAR2_GCSR_PMU_ICI_RX_BYTES, BAR2_GCSR_PMU_ICI_TX_BYTES, BAR2_GCSR_PMU_MXU_BUSY_CYCLES,
+    BAR2_GCSR_PMU_SC_DMA_CYCLES, BAR2_GCSR_PMU_SC_UNIQUE_IDS, BAR2_GCSR_PMU_VMEM_BANK_STALLS,
+    BAR2_GCSR_PMU_VPU_BUSY_CYCLES, GenerationHardwareTraceEntries, HarvestedPhysicalXSpaceReport,
+    LibTpuHardwareSensorTelemetry, PhysicalHardwarePmuProfiler,
+    query_global_hardware_sensor_telemetry, record_global_hardware_sensor_telemetry,
 };
 pub use self::registers::{
     AuthenticatedHibFirmwareDescriptor, BAR0_CSR_DUTY_CYCLE_PERCENT, BAR0_CSR_HBM_DMA_RING_HEAD,
@@ -113,28 +170,40 @@ pub use self::registers::{
     GASKET_IOCTL_UNREGISTER_INTERRUPT, GasketInterruptEventFd, GasketInterruptMappingIoctl,
     GasketPageTableDmaBuf, GasketPageTableIoctl, HIB_AUTH_STATUS_READY_MASK, HbmDmaRingDescriptor,
     HibInitControlFlags, IciLinkHealthFlags, IciLinkStateFlags, OpticalPcsLockFlags,
-    PCI_ACS_CTRL_REQ_REDIRECT, PCI_ACS_CTRL_UPSTREAM_FWD, PCI_EXT_CAP_ID_ACS, PllLockStatusFlags,
-    PmuRingCalibrationPort, PmuRingCalibrationSnapshot, PostFlrMicrocodeDescriptor,
-    SimulatedPmuRingCalibrationPort, TensorCoreControlFlags, TensorCoreStatusFlags,
-    VFIO_CHECK_EXTENSION, VFIO_DEVICE_FEATURE_DMA_BUF, VFIO_DEVICE_FEATURE_GET,
-    VFIO_DEVICE_FEATURE_IOCTL, VFIO_DEVICE_FEATURE_PROBE, VFIO_DEVICE_FEATURE_SET,
-    VFIO_DEVICE_GET_INFO, VFIO_DEVICE_GET_IRQ_INFO, VFIO_DEVICE_GET_REGION_INFO, VFIO_DEVICE_RESET,
-    VFIO_DEVICE_SET_IRQS, VFIO_DEVICE_SET_IRQS_IOCTL, VFIO_GET_API_VERSION,
-    VFIO_GROUP_GET_DEVICE_FD, VFIO_GROUP_GET_STATUS, VFIO_GROUP_SET_CONTAINER, VFIO_IOMMU_MAP_DMA,
-    VFIO_IOMMU_MAP_DMA_IOCTL, VFIO_IOMMU_UNMAP_DMA, VFIO_IOMMU_UNMAP_DMA_IOCTL, VFIO_SET_IOMMU,
-    VfioDeviceFeatureDmaBufIoctl, VfioDmaMapFlags, VfioDmaMapIoctl, VfioDmaUnmapIoctl,
-    VfioIrqSetFlags, VfioIrqSetIoctl, VfioRegionInfoIoctl, embedded_csr_register_map_json,
-    global_csr_register_catalog,
+    PCI_ACS_CTRL_REQ_REDIRECT, PCI_ACS_CTRL_UPSTREAM_FWD, PCI_CONFIG_COMMAND_OFFSET,
+    PCI_EXT_CAP_ID_ACS, PllLockStatusFlags, PmuRingCalibrationPort, PmuRingCalibrationSnapshot,
+    PostFlrMicrocodeDescriptor, SimulatedPmuRingCalibrationPort, TensorCoreControlFlags,
+    TensorCoreStatusFlags, VFIO_CHECK_EXTENSION, VFIO_DEVICE_FEATURE_DMA_BUF,
+    VFIO_DEVICE_FEATURE_GET, VFIO_DEVICE_FEATURE_IOCTL, VFIO_DEVICE_FEATURE_PROBE,
+    VFIO_DEVICE_FEATURE_SET, VFIO_DEVICE_FLAGS_PCI, VFIO_DEVICE_FLAGS_RESET, VFIO_DEVICE_GET_INFO,
+    VFIO_DEVICE_GET_IRQ_INFO, VFIO_DEVICE_GET_REGION_INFO, VFIO_DEVICE_RESET, VFIO_DEVICE_SET_IRQS,
+    VFIO_DEVICE_SET_IRQS_IOCTL, VFIO_GET_API_VERSION, VFIO_GROUP_FLAGS_CONTAINER_SET,
+    VFIO_GROUP_FLAGS_VIABLE, VFIO_GROUP_GET_DEVICE_FD, VFIO_GROUP_GET_STATUS,
+    VFIO_GROUP_SET_CONTAINER, VFIO_GROUP_UNSET_CONTAINER, VFIO_IOMMU_MAP_DMA,
+    VFIO_IOMMU_MAP_DMA_IOCTL, VFIO_IOMMU_UNMAP_DMA, VFIO_IOMMU_UNMAP_DMA_IOCTL,
+    VFIO_IRQ_SET_ACTION_TRIGGER, VFIO_IRQ_SET_DATA_EVENTFD, VFIO_IRQ_SET_DATA_NONE,
+    VFIO_PCI_MSIX_IRQ_INDEX, VFIO_REGION_INFO_FLAG_MMAP, VFIO_REGION_INFO_FLAG_READ,
+    VFIO_REGION_INFO_FLAG_WRITE, VFIO_SET_IOMMU, VFIO_TYPE1_IOMMU, VFIO_TYPE1v2_IOMMU,
+    VfioDeviceFeatureDmaBufIoctl, VfioDeviceInfoIoctl, VfioDmaMapFlags, VfioDmaMapIoctl,
+    VfioDmaUnmapIoctl, VfioGroupStatusIoctl, VfioIrqInfoIoctl, VfioIrqSetFlags, VfioIrqSetIoctl,
+    VfioRegionInfoIoctl, embedded_csr_register_map_json, global_csr_register_catalog,
+};
+pub use self::silicon_proof::{
+    RealSiliconProofReport, RealSiliconProofSuite, SiliconProof1Observation,
+    SiliconProof2Observation, SiliconProof3Observation, SiliconProof4GcsrSnapshot,
+    SiliconProof5Observation,
 };
 pub use self::simulated::SimulatedTpuHal;
 pub use self::syscall::{
-    AmxTileLifecyclePort, DiscoveredPciDevice, EmulatedKernelDriverBackend, HostAmxTileLifecycle,
-    IoctlPayload, KernelDriverOps, LINUX_ARCH_GET_XCOMP_PERM, LINUX_ARCH_REQ_XCOMP_PERM,
+    AmxTileLifecyclePort, DiscoveredPciDevice, EmulatedKernelDriverBackend, GoldenMmioStep,
+    GoldenMmioStepKind, GoldenTraceReplayMmioTransport, HostAmxTileLifecycle, IoctlPayload,
+    KernelDriverOps, LINUX_ARCH_GET_XCOMP_PERM, LINUX_ARCH_REQ_XCOMP_PERM,
     LINUX_XFEATURE_XTILEDATA_BIT, MockKernelSyscalls, POSIX_ERRNO_EACCES, POSIX_ERRNO_EINVAL,
-    POSIX_ERRNO_EPERM, POSIX_FIOCLEX_IOCTL, PosixKernelDriverBackend, RealLinuxSyscalls,
-    SimulatedKernelDriverBackend, SyscallProvider, VirtualTpuKernelDevice,
-    classify_sysfs_pci_p2p_distance, discover_sysfs_tpu_pci_devices, evaluate_amx_xtiledata_grant,
-    pcie_config_has_acs_p2p_redirect, resolve_io_uring_poll_mode_with_probe,
+    POSIX_ERRNO_EPERM, POSIX_FIOCLEX_IOCTL, PhysicalMmioTransport, PosixKernelDriverBackend,
+    RealLinuxSyscalls, SiliconMmioTransport, SimulatedKernelDriverBackend, SyscallProvider,
+    VirtualTpuKernelDevice, classify_sysfs_pci_p2p_distance, discover_sysfs_tpu_pci_devices,
+    evaluate_amx_xtiledata_grant, pcie_config_has_acs_p2p_redirect,
+    resolve_io_uring_poll_mode_with_probe,
 };
 pub use self::vm::{
     DeepSeaVm, ExecutionScratchPool, ImemAttributeEntry, MultiCoreChipVmState, SparseCoreOptimizer,
@@ -393,6 +462,25 @@ pub trait TpuHal: Send + Sync + std::fmt::Debug {
     /// Returns the hardware [`VpuTranscendentalProfile`] modeled by this HAL during program execution.
     fn hardware_vpu_transcendental_profile(&self) -> VpuTranscendentalProfile {
         VpuTranscendentalProfile::Ieee754Full
+    }
+
+    /// Reports whether this HAL instance is bound directly to physical Cloud TPU silicon
+    /// ([`crate::config::ExecutionBackendProvenance::PhysicalTpuSilicon`]) or to the offline
+    /// software emulator ([`crate::config::ExecutionBackendProvenance::VirtualEmulator`]).
+    fn execution_backend_provenance(&self) -> crate::config::ExecutionBackendProvenance {
+        crate::config::ExecutionBackendProvenance::VirtualEmulator
+    }
+
+    /// Returns `true` when bare-metal `BAR2` `TensorCore` hardware dispatch drives `device_id`.
+    ///
+    /// When active, multi-device `PJRT` collectives execute directly over physical `ICI` links
+    /// without host-side collective rendezvous.
+    ///
+    /// # Arguments
+    ///
+    /// * `device_id` - Target logical TPU [`DeviceId`].
+    fn uses_bare_metal_physical_ici(&self, _device_id: DeviceId) -> bool {
+        false
     }
 
     /// Streams `[file_offset_bytes .. +byte_len)` from a Safetensors / Orbax checkpoint `file_path`
@@ -1738,8 +1826,11 @@ ENTRY main {
             ) {
                 let _ = hal.register_interrupt_eventfd(1);
                 let _ = hal.unregister_interrupt_eventfd();
-                let _ =
-                    hal.allocate_device_memory(DeviceId(0), MemoryKind::DeviceHbm, ByteSize(256));
+                if let Ok(alloc_addr) =
+                    hal.allocate_device_memory(DeviceId(0), MemoryKind::DeviceHbm, ByteSize(256))
+                {
+                    let _ = hal.deallocate_device_memory(DeviceId(0), alloc_addr);
+                }
                 let _ = hal.deallocate_device_memory(DeviceId(0), DeviceAddress(0x1000_0000));
             }
         }

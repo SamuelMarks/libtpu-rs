@@ -947,6 +947,58 @@ impl ParallelHashChunkBytes {
     }
 }
 
+/// Validated row threshold (`1..=64`) below which `[M, K] @ [K, N]` uses zero-pack streaming skinny-`M` kernels (`SkinnyGemmStreamThresholdM`).
+#[repr(transparent)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Display, From, Into)]
+#[display("skinny_m<={_0}")]
+pub struct SkinnyGemmStreamThresholdM(pub usize);
+
+impl SkinnyGemmStreamThresholdM {
+    /// Default streaming skinny-`M` contraction cutoff (`M <= 32`).
+    pub const DEFAULT_M32: Self = Self(32);
+
+    /// Validates a skinny-`M` streaming threshold in `1..=64`.
+    ///
+    /// # Arguments
+    ///
+    /// * `max_m` - Maximum row count `M` routed to the zero-pack streaming kernel.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LibTpuError::FusedBackwardAdamWTileError`] if `max_m == 0` or `max_m > 64`.
+    pub fn new(max_m: usize) -> LibTpuResult<Self> {
+        if max_m == 0 || max_m > 64 {
+            return Err(LibTpuError::fused_backward_adamw_tile_error(
+                "skinny_gemm_stream_threshold",
+                max_m,
+                0,
+                0,
+                "bf16",
+                format!("SkinnyGemmStreamThresholdM {max_m} must be in 1..=64"),
+            ));
+        }
+        Ok(Self(max_m))
+    }
+
+    /// Returns `true` if `(m, k, n)` qualifies for zero-pack streaming `B`-panel execution.
+    ///
+    /// # Arguments
+    ///
+    /// * `m` - LHS row count.
+    /// * `k` - Contraction inner dimension.
+    /// * `n` - RHS column count.
+    #[must_use]
+    pub const fn should_stream_unpacked(self, m: usize, k: usize, n: usize) -> bool {
+        m > 0 && m <= self.0 && k.saturating_mul(n) >= 1_048_576
+    }
+
+    /// Returns the raw row threshold as `usize`.
+    #[must_use]
+    pub const fn as_usize(self) -> usize {
+        self.0
+    }
+}
+
 #[cfg(test)]
 #[allow(clippy::cognitive_complexity, clippy::too_many_lines)]
 #[cfg_attr(coverage_nightly, coverage(off))]
@@ -1149,5 +1201,18 @@ mod tests {
         assert_eq!(usize::from(hchunk), 262_144);
         assert_eq!(ParallelHashChunkBytes::from(262_144_usize), hchunk);
         assert_eq!(hchunk.to_string(), "hash_chunk_262144B");
+
+        assert!(SkinnyGemmStreamThresholdM::new(0).is_err());
+        assert!(SkinnyGemmStreamThresholdM::new(65).is_err());
+        let sm = SkinnyGemmStreamThresholdM::new(32).unwrap_or(SkinnyGemmStreamThresholdM(1));
+        assert_eq!(sm, SkinnyGemmStreamThresholdM::DEFAULT_M32);
+        assert_eq!(sm.as_usize(), 32);
+        assert_eq!(usize::from(sm), 32);
+        assert_eq!(SkinnyGemmStreamThresholdM::from(32_usize), sm);
+        assert!(sm.should_stream_unpacked(4, 4096, 4096));
+        assert!(!sm.should_stream_unpacked(0, 4096, 4096));
+        assert!(!sm.should_stream_unpacked(64, 4096, 4096));
+        assert!(!sm.should_stream_unpacked(4, 256, 256));
+        assert_eq!(sm.to_string(), "skinny_m<=32");
     }
 }

@@ -204,6 +204,35 @@ ErrorCode Status::error_code() const noexcept {
 
 const char *Status::message() const noexcept { return msg_str_.c_str(); }
 
+SiliconErrorKind Status::silicon_error_kind() const noexcept {
+  struct PrefixEntry {
+    std::string_view prefix;
+    SiliconErrorKind kind;
+  };
+  static constexpr PrefixEntry kTable[8] = {
+      {"VFIO container/group attach failed",
+       SiliconErrorKind::VfioContainerAttach},
+      {"VFIO region map error", SiliconErrorKind::VfioRegionMap},
+      {"Physical HIB/PLL/GCSR bring-up error",
+       SiliconErrorKind::PhysicalHibBringUp},
+      {"Physical HBM DMA engine error", SiliconErrorKind::PhysicalHbmDmaEngine},
+      {"DeepSea hardware ISA encode error",
+       SiliconErrorKind::DeepseaHardwareIsaEncode},
+      {"Executable relocation segment error",
+       SiliconErrorKind::ExecutableRelocationSegment},
+      {"Hardware ASIC trap", SiliconErrorKind::HardwareAsicTrap},
+      {"Physical ICI optical fabric error",
+       SiliconErrorKind::PhysicalIciFabric},
+  };
+  const std::string_view view(msg_str_);
+  for (size_t i = 0; i < 8U; ++i) {
+    if (view.starts_with(kTable[i].prefix)) {
+      return kTable[i].kind;
+    }
+  }
+  return SiliconErrorKind::None;
+}
+
 Buffer::Buffer(PJRT_Buffer *handle) noexcept : handle_(handle) {}
 
 Buffer::~Buffer() noexcept {
@@ -740,6 +769,34 @@ Client::load_safetensors_p2p(const char *file_path, const char *tensor_name,
   return Result<std::vector<Buffer>>(static_cast<std::vector<Buffer> &&>(out));
 }
 
+Result<std::vector<Buffer>>
+Client::load_orbax_p2p(const char *manifest_path, const char *array_key,
+                       std::span<const uint32_t> device_ids,
+                       CheckpointShardPlacement placement,
+                       bool strict_p2p) noexcept {
+  std::vector<PJRT_Buffer *> raw_bufs(device_ids.size(), nullptr);
+  LibTpuOrbaxP2pLoadArgs args{sizeof(LibTpuOrbaxP2pLoadArgs),
+                              handle_,
+                              manifest_path,
+                              array_key,
+                              device_ids.data(),
+                              device_ids.size(),
+                              static_cast<uint8_t>(placement),
+                              strict_p2p,
+                              {0, 0, 0, 0, 0, 0},
+                              raw_bufs.data()};
+  LibTpuCStatus st = libtpu_rs_load_orbax_ocdbt_sharded_p2p(&args);
+  if (st.code != 0) {
+    return Result<std::vector<Buffer>>(Status(st, ""));
+  }
+  std::vector<Buffer> out;
+  out.reserve(raw_bufs.size());
+  for (PJRT_Buffer *ptr : raw_bufs) {
+    out.emplace_back(ptr);
+  }
+  return Result<std::vector<Buffer>>(static_cast<std::vector<Buffer> &&>(out));
+}
+
 Status Client::compile(const char *format, const uint8_t *code, size_t code_len,
                        LoadedExecutable *exec_out) noexcept {
   size_t fmt_len = 0;
@@ -801,6 +858,16 @@ Status Client::compile_and_execute_nd(uint32_t device_id, const char *format,
   return Status(st, "");
 }
 
+ExecutionBackend Client::execution_backend() const noexcept {
+  if (handle_ == nullptr) {
+    return ExecutionBackend::Unknown;
+  }
+  uint8_t raw_prov = 2U;
+  LibTpuCStatus st = libtpu_rs_query_execution_backend(handle_, &raw_prov);
+  libtpu_rs_status_free(st);
+  return static_cast<ExecutionBackend>(raw_prov);
+}
+
 PJRT_Client *Client::raw() const noexcept { return handle_; }
 
 Profiler::Profiler() noexcept : handle_(nullptr), status_(TpuStatus_New()) {
@@ -844,6 +911,48 @@ size_t Profiler::collect_size() noexcept {
   size_t sz = 0;
   TpuProfiler_CollectData(handle_, status_, nullptr, &sz);
   return sz;
+}
+
+Result<std::vector<std::byte>> Profiler::merge_multihost_xspaces(
+    uint32_t pod_slice_id, uint64_t skew_budget_ns,
+    std::span<const uint32_t> host_ids, std::span<const int64_t> ptp_offsets_ns,
+    std::span<const std::span<const std::byte>> xspace_blobs) noexcept {
+  if (host_ids.empty() || host_ids.size() != ptp_offsets_ns.size() ||
+      host_ids.size() != xspace_blobs.size()) {
+    return Result<std::vector<std::byte>>(Status(
+        LibTpuCStatus{static_cast<int32_t>(ErrorCode::InvalidArgument),
+                      nullptr},
+        "merge_multihost_xspaces requires non-empty equal-length spans"));
+  }
+  std::vector<const uint8_t *> ptrs(xspace_blobs.size(), nullptr);
+  std::vector<size_t> lens(xspace_blobs.size(), 0);
+  for (size_t i = 0; i < xspace_blobs.size(); ++i) {
+    ptrs[i] = reinterpret_cast<const uint8_t *>(xspace_blobs[i].data());
+    lens[i] = xspace_blobs[i].size();
+  }
+  size_t required_len = 0;
+  LibTpuMultiHostXSpaceMergeArgs query_args{
+      sizeof(LibTpuMultiHostXSpaceMergeArgs),
+      pod_slice_id,
+      static_cast<uint32_t>(host_ids.size()),
+      skew_budget_ns,
+      host_ids.data(),
+      ptp_offsets_ns.data(),
+      ptrs.data(),
+      lens.data(),
+      nullptr,
+      0,
+      &required_len};
+  LibTpuCStatus q_st = libtpu_rs_merge_multihost_xspace_pb(&query_args);
+  if (q_st.code != 0) {
+    return Result<std::vector<std::byte>>(Status(q_st, ""));
+  }
+  std::vector<std::byte> merged(required_len);
+  query_args.out_bytes = reinterpret_cast<uint8_t *>(merged.data());
+  query_args.max_out_len = merged.size();
+  (void)libtpu_rs_merge_multihost_xspace_pb(&query_args);
+  return Result<std::vector<std::byte>>(
+      static_cast<std::vector<std::byte> &&>(merged));
 }
 
 Topology::Topology() noexcept : handle_(TpuUtil_GetTopologyPtr()) {}
@@ -2573,6 +2682,16 @@ Result<VfioBar2PinningStats> query_vfio_bar2_stats() noexcept {
   VfioBar2PinningStats stats{};
   (void)libtpu_rs_get_vfio_bar2_stats(&stats);
   return Result<VfioBar2PinningStats>(stats);
+}
+
+Result<HardwareSensorTelemetry>
+query_hardware_sensor_telemetry(uint32_t device_id) noexcept {
+  HardwareSensorTelemetry snap{};
+  Status st(libtpu_rs_query_hardware_sensor_telemetry(device_id, &snap));
+  if (!st.is_ok()) {
+    return Result<HardwareSensorTelemetry>(static_cast<Status &&>(st));
+  }
+  return Result<HardwareSensorTelemetry>(snap);
 }
 
 } // namespace libtpu

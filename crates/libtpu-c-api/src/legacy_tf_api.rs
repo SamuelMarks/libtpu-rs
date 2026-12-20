@@ -289,16 +289,49 @@ mod tests {
             let topo = TpuUtil_GetTopologyPtr();
             assert!(!topo.is_null());
             assert_ne!(format!("{:?}", *topo), "");
-            assert_eq!(TpuUtil_GetXlaPadSizeFromTpuTopology(), 128);
-            assert_eq!(TpuTopology_LogicalDevicesPerHost(topo, 0), 4);
-            assert_eq!(TpuTopology_LogicalDevicesPerHost(ptr::null(), 0), 4);
-            assert_eq!(TpuTopology_LogicalDevicesPerChip(topo, 0), 1);
-            assert_eq!(TpuTopology_LogicalDevicesPerChip(topo, 1), 2);
+            let spec = (*topo).hal.topology_spec();
+            let tpu_gen = spec.generation;
+            let expected_tc_per_chip =
+                i32::try_from(tpu_gen.logical_devices_per_chip()).unwrap_or(1);
+            let expected_sc_raw = i32::try_from(tpu_gen.sparse_cores_per_device()).unwrap_or(0);
+            let expected_sc_per_chip = expected_tc_per_chip.saturating_mul(expected_sc_raw.max(1));
+            let expected_chips = i32::try_from(spec.chips_per_host).unwrap_or(4);
+            let expected_tc_total = expected_chips.saturating_mul(expected_tc_per_chip);
+            let expected_sc_total = expected_chips.saturating_mul(expected_sc_per_chip);
+            assert_eq!(
+                TpuUtil_GetXlaPadSizeFromTpuTopology(),
+                tpu_gen.xla_pad_size()
+            );
+            assert_eq!(
+                TpuTopology_LogicalDevicesPerHost(topo, 0),
+                expected_tc_total
+            );
+            assert_eq!(
+                TpuTopology_LogicalDevicesPerHost(ptr::null(), 0),
+                expected_tc_total
+            );
+            assert_eq!(
+                TpuTopology_LogicalDevicesPerChip(topo, 0),
+                expected_tc_per_chip
+            );
+            assert_eq!(
+                TpuTopology_LogicalDevicesPerChip(topo, 1),
+                expected_sc_per_chip
+            );
             assert_eq!(TpuTopology_HostCount(topo), 1);
-            assert_eq!(TpuTopology_ChipsPerHost(topo), 4);
-            assert_eq!(TpuTopology_ChipBounds_X(topo), 2);
-            assert_eq!(TpuTopology_ChipBounds_Y(topo), 2);
-            assert_eq!(TpuTopology_ChipBounds_Z(topo), 1);
+            assert_eq!(TpuTopology_ChipsPerHost(topo), expected_chips);
+            assert_eq!(
+                TpuTopology_ChipBounds_X(topo),
+                i32::try_from(spec.chip_bounds.x).unwrap_or(1)
+            );
+            assert_eq!(
+                TpuTopology_ChipBounds_Y(topo),
+                i32::try_from(spec.chip_bounds.y).unwrap_or(1)
+            );
+            assert_eq!(
+                TpuTopology_ChipBounds_Z(topo),
+                i32::try_from(spec.chip_bounds.z).unwrap_or(1)
+            );
             assert!(TpuTopology_HasChip(topo, 0, 0, 0));
             assert!(!TpuTopology_HasChip(topo, 9, 0, 0));
             assert!(!TpuTopology_HasChip(topo, -1, 0, 0));
@@ -313,18 +346,25 @@ mod tests {
             assert!(TpuTopology_CoreForId(topo, 0, 99).is_null());
             assert!(!TpuTopology_Core(topo, 0, 0, 0, 0, 0).is_null());
             assert!(TpuTopology_Core(topo, 0, 9, 9, 9, 0).is_null());
-            assert_eq!(TpuTopology_NumCores(topo, 0), 4);
-            assert_eq!(TpuTopology_NumCores(topo, 1), 8);
+            assert_eq!(TpuTopology_NumCores(topo, 0), expected_tc_total);
+            assert_eq!(TpuTopology_NumCores(topo, 1), expected_sc_total);
             TpuTopology_Cores(topo, 0, ptr::null_mut());
-            let mut core_arr: [*const TpuCoreLocation; 4] = [ptr::null(); 4];
+            let mut core_arr: Vec<*const TpuCoreLocation> =
+                vec![ptr::null(); usize::try_from(expected_tc_total.max(1)).unwrap_or(1)];
             TpuTopology_Cores(topo, 0, core_arr.as_mut_ptr());
-            assert!(!core_arr[0].is_null());
+            assert!(core_arr.first().is_some_and(|p| !p.is_null()));
             assert_eq!(TpuTopology_IdForHost(topo, 0, 0, 0), 0);
-            assert_eq!(TpuTopology_Version(topo), 5);
-            assert_eq!(TpuTopology_AvailableCoreCount(ptr::null(), 0), 4);
-            assert_eq!(TpuTopology_AvailableCoresPerChip(0), 1);
-            assert_eq!(TpuTopology_AvailableCoresPerChip(1), 2);
-            assert_eq!(TpuTopology_MaybeAvailableSparseCoresPerLogicalDevice(0), 2);
+            assert_eq!(TpuTopology_Version(topo), tpu_gen as i32);
+            assert_eq!(
+                TpuTopology_AvailableCoreCount(ptr::null(), 0),
+                expected_tc_total
+            );
+            assert_eq!(TpuTopology_AvailableCoresPerChip(0), expected_tc_per_chip);
+            assert_eq!(TpuTopology_AvailableCoresPerChip(1), expected_sc_per_chip);
+            assert_eq!(
+                TpuTopology_MaybeAvailableSparseCoresPerLogicalDevice(0),
+                expected_sc_raw
+            );
 
             let (mut x, mut y, mut z) = (-1, -1, -1);
             TpuCoreLocation_ChipCoordinates(
@@ -392,6 +432,14 @@ mod tests {
             TpuProfiler_Start(prof, st_prof);
             TpuProfiler_Start(prof, st_prof);
             TpuProfiler_Stop(prof, st_prof);
+            let mut direct_buf = [0_u8; 64];
+            let mut direct_cap: usize = direct_buf.len();
+            TpuProfiler_CollectData(
+                prof,
+                st_prof,
+                direct_buf.as_mut_ptr(),
+                ptr::addr_of_mut!(direct_cap),
+            );
             let mut sz: usize = 0;
             TpuProfiler_CollectData(
                 ptr::null_mut(),

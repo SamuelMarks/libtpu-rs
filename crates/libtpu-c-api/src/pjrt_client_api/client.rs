@@ -2,6 +2,9 @@
 
 use super::*;
 
+/// Process-wide mutex serializing [`PJRT_Client`] creation and destruction across concurrent threads.
+static PJRT_CLIENT_LIFECYCLE_LOCK: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
+
 /// Applies `PJRT_Client_Create_Args.create_options` (`node_id` / `process_index` / `num_nodes`)
 /// onto `cfg`, returning `true` when multi-host KV exchange (`num_nodes > 1`) is enabled.
 ///
@@ -85,10 +88,11 @@ pub(super) unsafe fn handle_client_create_with_config(
     args: &mut PJRT_Client_Create_Args,
     base_cfg: Result<libtpu_core::config::TpuInitConfig, LibTpuError>,
 ) -> Result<(), LibTpuError> {
+    let _lifecycle_guard = PJRT_CLIENT_LIFECYCLE_LOCK.lock();
     let mut cfg = base_cfg?;
     // SAFETY: `args` is a valid `PJRT_Client_Create_Args`.
     let multihost_kv = unsafe { apply_client_create_options(&mut cfg, args) };
-    let inner = PjrtCoreClient::from_config(&cfg);
+    let inner = PjrtCoreClient::try_from_config(&cfg)?;
     let platform_name = to_c_string(&inner.topology.spec.platform_name);
     let platform_version = to_c_string(&inner.topology.spec.platform_version);
 
@@ -154,6 +158,7 @@ pub(super) unsafe fn handle_client_create_with_config(
             notify_kv_put_topology_ready(
                 args.kv_put_callback,
                 args.kv_put_user_arg,
+                inner.process_index.0,
                 &inner.build_local_topology_proto().encode(),
             );
         }
@@ -253,13 +258,44 @@ pub(super) unsafe fn handle_client_create(
     }
 }
 
+/// Callback error constructor passed in `PJRT_KeyValuePutCallback_Args::callback_error` (`PJRT_CallbackError*`).
+///
+/// # Arguments
+///
+/// * `code` - PJRT error code discriminant.
+/// * `message` - UTF-8 error message pointer.
+/// * `message_size` - Byte length of `message`.
+///
+/// # Safety
+///
+/// `message` must be null or valid for `message_size` bytes.
+pub(super) unsafe extern "C" fn pjrt_kv_callback_error_ctor(
+    code: i32,
+    message: *const std::ffi::c_char,
+    message_size: usize,
+) -> *mut PJRT_Error {
+    let msg = if message.is_null() || message_size == 0 {
+        String::from("kv callback error")
+    } else {
+        // SAFETY: `message` is non-null and valid for `message_size` bytes.
+        let sl = unsafe { std::slice::from_raw_parts(message.cast::<u8>(), message_size) };
+        String::from_utf8_lossy(sl).into_owned()
+    };
+    let _ = code;
+    box_pjrt_error(LibTpuError::InvalidArgument {
+        parameter: "kv_callback",
+        reason: msg,
+    })
+}
+
 /// Invokes an optional `PJRT_KeyValuePutCallback` using canonical [`crate::pjrt_types::PJRT_KeyValuePutCallback_Args`]
-/// to publish `"tpu_topology_ready"` = `"1"` and `"local_topology_proto"` = `local_topo_bytes`.
+/// to publish process-scoped `"tpu_topology_ready/<proc_idx>"` and `"local_topology_proto/<proc_idx>"`.
 ///
 /// # Arguments
 ///
 /// * `kv_put_callback` - Optional C callback pointer.
 /// * `kv_put_user_arg` - User argument pointer passed to `kv_put_callback`.
+/// * `process_index` - Current host process index (`0..num_nodes`).
 /// * `local_topo_bytes` - Serialized `LocalTopologyProto` wire bytes for this host.
 ///
 /// # Safety
@@ -272,14 +308,18 @@ unsafe fn notify_kv_put_topology_ready(
         ) -> *mut PJRT_Error,
     >,
     kv_put_user_arg: *mut std::ffi::c_void,
+    process_index: i32,
     local_topo_bytes: &[u8],
 ) {
     let Some(kv_put) = kv_put_callback else {
         return;
     };
+    let cb_err_fn: crate::pjrt_types::PJRT_CallbackError = pjrt_kv_callback_error_ctor;
+    let ready_key = format!("tpu_topology_ready/{process_index}");
+    let topo_key = format!("local_topology_proto/{process_index}");
     for (key, val) in [
-        (&b"tpu_topology_ready"[..], &b"1"[..]),
-        (&b"local_topology_proto"[..], local_topo_bytes),
+        (ready_key.as_bytes(), &b"1"[..]),
+        (topo_key.as_bytes(), local_topo_bytes),
     ] {
         let mut cb_args = crate::pjrt_types::PJRT_KeyValuePutCallback_Args {
             struct_size: size_of::<crate::pjrt_types::PJRT_KeyValuePutCallback_Args>(),
@@ -288,8 +328,8 @@ unsafe fn notify_kv_put_topology_ready(
             key_size: key.len(),
             value: val.as_ptr().cast::<std::ffi::c_char>(),
             value_size: val.len(),
+            callback_error: ptr::addr_of!(cb_err_fn),
             user_arg: kv_put_user_arg,
-            callback_error: ptr::null_mut(),
         };
         // SAFETY: Invoking caller's KV put callback with valid `PJRT_KeyValuePutCallback_Args`.
         let kv_err = unsafe { kv_put(ptr::addr_of_mut!(cb_args)) };
@@ -332,6 +372,7 @@ unsafe fn handle_client_destroy(args: &mut PJRT_Client_Destroy_Args) -> Result<(
             parameter: "client",
         });
     }
+    let _lifecycle_guard = PJRT_CLIENT_LIFECYCLE_LOCK.lock();
     // SAFETY: `args.client` was allocated in `PJRT_Client_Create`.
     let client = unsafe { Box::from_raw(args.client) };
     client.inner.hal.release_hardware_resources();
@@ -1083,5 +1124,25 @@ mod tests {
             cfg_wide.host_bounds,
             libtpu_core::types::ChipCoordinates::new(4, 1, 1)
         );
+    }
+
+    /// Verifies overlapping `PJRT_Client` lifecycles only invoke `release_hardware_resources`
+    /// when the final live client lease is destroyed.
+    #[test]
+    fn test_overlapping_pjrt_client_lease_preserves_shared_hal() {
+        let mut c1: *mut PJRT_Client = ptr::null_mut();
+        let mut c2: *mut PJRT_Client = ptr::null_mut();
+        // SAFETY: Passing valid stack pointers to C API lifecycle entrypoints.
+        unsafe {
+            let st1 = crate::libtpu_rs_client_create(ptr::addr_of_mut!(c1));
+            assert_eq!(st1.code, 0);
+            assert!(!c1.is_null());
+            let st2 = crate::libtpu_rs_client_create(ptr::addr_of_mut!(c2));
+            assert_eq!(st2.code, 0);
+            assert!(!c2.is_null());
+            crate::libtpu_rs_client_destroy(c2);
+            assert!(crate::libtpu_rs_client_device_count(c1) >= 1);
+            crate::libtpu_rs_client_destroy(c1);
+        }
     }
 }

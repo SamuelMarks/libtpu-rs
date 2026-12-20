@@ -5460,6 +5460,158 @@ typedef struct LibTpuSafetensorsP2pLoadArgs {
 LibTpuCStatus
 libtpu_rs_load_safetensors_sharded_p2p(LibTpuSafetensorsP2pLoadArgs *args);
 
+/**
+ * @brief Fixed-layout 64-byte C11/C++20 argument structure for
+ * `libtpu_rs_load_orbax_ocdbt_sharded_p2p` (`LibTpuOrbaxP2pLoadArgs`).
+ */
+typedef struct LibTpuOrbaxP2pLoadArgs {
+  /** @brief Size of this struct (`64`). */
+  size_t struct_size;
+  /** @brief Target `PJRT_Client*` handle. */
+  PJRT_Client *client;
+  /** @brief Null-terminated UTF-8 filesystem path to the `Orbax` OCDBT file. */
+  const char *manifest_path;
+  /** @brief Null-terminated UTF-8 Zarr v3 array key inside the OCDBT manifest.
+   */
+  const char *array_key;
+  /** @brief Pointer to `num_devices` logical TPU device ordinals (`uint32_t`).
+   */
+  const uint32_t *device_ids;
+  /** @brief Number of target TPU devices (`>= 1`). */
+  size_t num_devices;
+  /** @brief Placement policy (`0` = Replicated, `1` = RowAxis0, `2` =
+   * ColAxis1). */
+  uint8_t placement;
+  /** @brief Reject non-P2P topologies when `true`. */
+  bool strict_p2p;
+  /** @brief Explicit 6-byte alignment padding (`0`). */
+  uint8_t reserved_pad[6];
+  /** @brief Caller-allocated output array of `num_devices` `PJRT_Buffer*`
+   * handles. */
+  PJRT_Buffer **buffers_out;
+} LibTpuOrbaxP2pLoadArgs;
+
+/**
+ * @brief Streams an `Orbax` (`OCDBT` B-tree + Zarr v3) tensor directly into
+ * single-device or sharded multi-chip `PJRT_Buffer*` handles via BAR2 P2P
+ * (`libtpu_rs_load_orbax_ocdbt_sharded_p2p`).
+ * @param args Mutable pointer to a 64-byte `LibTpuOrbaxP2pLoadArgs`.
+ * @return `LibTpuCStatus` (`code == 0` on success).
+ */
+LibTpuCStatus
+libtpu_rs_load_orbax_ocdbt_sharded_p2p(LibTpuOrbaxP2pLoadArgs *args);
+
+/**
+ * @brief Fixed-layout 80-byte C11/C++20 argument structure for
+ * `libtpu_rs_merge_multihost_xspace_pb` (`LibTpuMultiHostXSpaceMergeArgs`).
+ */
+typedef struct LibTpuMultiHostXSpaceMergeArgs {
+  /** @brief Size of this struct (`80`). */
+  size_t struct_size;
+  /** @brief Multi-host pod slice identifier. */
+  uint32_t pod_slice_id;
+  /** @brief Number of participating pod hosts (`>= 1`). */
+  uint32_t num_hosts;
+  /** @brief Maximum tolerated inter-host PTP/OCS clock skew in nanoseconds. */
+  uint64_t skew_budget_ns;
+  /** @brief Array of `num_hosts` host ordinals (`uint32_t`). */
+  const uint32_t *host_ids;
+  /** @brief Array of `num_hosts` signed IEEE-1588 PTP host offsets (`int64_t`
+   * ns). */
+  const int64_t *ptp_offsets_ns;
+  /** @brief Array of `num_hosts` pointers to serialized `XSpace` protobuf
+   * blobs. */
+  const uint8_t *const *xspace_ptrs;
+  /** @brief Array of `num_hosts` byte lengths for each `xspace_ptrs[i]` blob.
+   */
+  const size_t *xspace_lens;
+  /** @brief Optional caller output buffer (`NULL` queries required `*out_len`).
+   */
+  uint8_t *out_bytes;
+  /** @brief Byte capacity of `out_bytes`. */
+  size_t max_out_len;
+  /** @brief Output pointer receiving the merged `XSpace` byte length. */
+  size_t *out_len;
+} LibTpuMultiHostXSpaceMergeArgs;
+
+/**
+ * @brief Merges `num_hosts` per-host `tensorflow.profiler.XSpace` protobufs
+ * onto a unified PTP/OCS-aligned pod timeline with cross-host optical ICI flow
+ * events (`libtpu_rs_merge_multihost_xspace_pb`).
+ * @param args Mutable pointer to an 80-byte `LibTpuMultiHostXSpaceMergeArgs`.
+ * @return `LibTpuCStatus` (`code == 0` on success).
+ */
+LibTpuCStatus
+libtpu_rs_merge_multihost_xspace_pb(LibTpuMultiHostXSpaceMergeArgs *args);
+
+/** @brief Unknown / uninitialized execution backend provenance (`0`). */
+#define LIBTPU_EXECUTION_BACKEND_UNKNOWN ((uint8_t)0U)
+/** @brief Direct physical Google Cloud TPU silicon execution backend (`1`). */
+#define LIBTPU_EXECUTION_BACKEND_PHYSICAL_TPU_SILICON ((uint8_t)1U)
+/** @brief Offline virtual emulator execution backend (`2`). */
+#define LIBTPU_EXECUTION_BACKEND_VIRTUAL_EMULATOR ((uint8_t)2U)
+
+/**
+ * @brief Queries whether `client` (or the active global runtime configuration
+ * when `client == NULL`) is bound directly to physical Cloud TPU silicon (`1`)
+ * or to the offline virtual emulator (`2`)
+ * (`libtpu_rs_query_execution_backend`).
+ * @param client Optional initialized `const PJRT_Client*` (`NULL` probes global
+ * config).
+ * @param provenance_out Non-null output pointer receiving
+ * `LIBTPU_EXECUTION_BACKEND_*`.
+ * @return `LibTpuCStatus` (`code == 0` on success).
+ */
+LibTpuCStatus libtpu_rs_query_execution_backend(const PJRT_Client *client,
+                                                uint8_t *provenance_out);
+
+/**
+ * @brief Fixed-layout 64-byte C11/C++20 snapshot of physical BAR0/GCSR thermal,
+ * power, duty-cycle, HBM utilization, and `Stepwatch` core-state registers
+ * (`LibTpuHardwareSensorTelemetry`, `Phase 9` §12.1).
+ */
+typedef struct LibTpuHardwareSensorTelemetry {
+  /** @brief Logical/physical TPU device ordinal (`0..63`). */
+  uint32_t device_id;
+  /** @brief Junction temperature in millicelsius
+   * (`BAR0_CSR_THERMAL_MILLICELSIUS`). */
+  uint32_t thermal_millicelsius;
+  /** @brief Board/package power draw in milliwatts
+   * (`BAR0_CSR_POWER_MILLIWATTS`). */
+  uint32_t power_milliwatts;
+  /** @brief Active `TensorCore` duty-cycle in basis points (`0..=10000`). */
+  uint32_t duty_cycle_bps;
+  /** @brief Physical HBM utilization in basis points (`0..=10000`). */
+  uint32_t hbm_utilization_bps;
+  /** @brief `Stepwatch` active core run-status bitmask (`TC0..1`, `SC0..3`). */
+  uint32_t stepwatch_active_core_mask;
+  /** @brief `Stepwatch` stalled-on-`VWAIT`/`SyncFlag` core bitmask. */
+  uint32_t stepwatch_stalled_core_mask;
+  /** @brief Explicit 4-byte alignment padding (`0`). */
+  uint32_t reserved_pad;
+  /** @brief Live `Stepwatch` `TensorCore 0` hardware `PC` GCSR byte offset. */
+  uint64_t tc0_pc;
+  /** @brief Live `Stepwatch` `SparseCore 0` hardware `PC` GCSR byte offset. */
+  uint64_t sc0_pc;
+  /** @brief Currently allocated physical HBM bytes on this chip. */
+  uint64_t hbm_bytes_in_use;
+  /** @brief Total physical HBM byte capacity on this chip. */
+  uint64_t hbm_capacity_bytes;
+} LibTpuHardwareSensorTelemetry;
+
+/**
+ * @brief Queries the 64-byte BAR0/GCSR thermal, power, duty-cycle, HBM
+ * utilization, and `Stepwatch` core-state snapshot for `device_id` (`0..63`)
+ * (`libtpu_rs_query_hardware_sensor_telemetry`).
+ * @param device_id Target logical/physical TPU device ordinal (`0..63`).
+ * @param out_telemetry Non-null writable pointer receiving the 64-byte
+ * `LibTpuHardwareSensorTelemetry`.
+ * @return `LibTpuCStatus` (`code == 0` on success, `code == 5` when
+ * `device_id >= 64`).
+ */
+LibTpuCStatus libtpu_rs_query_hardware_sensor_telemetry(
+    uint32_t device_id, LibTpuHardwareSensorTelemetry *out_telemetry);
+
 /** @cond INTERNAL */
 #if defined(__cplusplus)
 static_assert(sizeof(PJRT_Extension_Base) == 24, "PJRT_Extension_Base == 24");
@@ -5592,6 +5744,12 @@ static_assert(sizeof(LibTpuVfioBar2PinningStats) == 48,
               "LibTpuVfioBar2PinningStats == 48");
 static_assert(sizeof(LibTpuSafetensorsP2pLoadArgs) == 64,
               "LibTpuSafetensorsP2pLoadArgs == 64");
+static_assert(sizeof(LibTpuOrbaxP2pLoadArgs) == 64,
+              "LibTpuOrbaxP2pLoadArgs == 64");
+static_assert(sizeof(LibTpuMultiHostXSpaceMergeArgs) == 80,
+              "LibTpuMultiHostXSpaceMergeArgs == 80");
+static_assert(sizeof(LibTpuHardwareSensorTelemetry) == 64,
+              "LibTpuHardwareSensorTelemetry == 64");
 #elif defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L
 _Static_assert(sizeof(PJRT_Extension_Base) == 24, "PJRT_Extension_Base == 24");
 _Static_assert(sizeof(PJRT_Api_Version) == 24, "PJRT_Api_Version == 24");
@@ -5635,6 +5793,12 @@ _Static_assert(sizeof(LibTpuVfioBar2PinningStats) == 48,
                "LibTpuVfioBar2PinningStats == 48");
 _Static_assert(sizeof(LibTpuSafetensorsP2pLoadArgs) == 64,
                "LibTpuSafetensorsP2pLoadArgs == 64");
+_Static_assert(sizeof(LibTpuOrbaxP2pLoadArgs) == 64,
+               "LibTpuOrbaxP2pLoadArgs == 64");
+_Static_assert(sizeof(LibTpuMultiHostXSpaceMergeArgs) == 80,
+               "LibTpuMultiHostXSpaceMergeArgs == 80");
+_Static_assert(sizeof(LibTpuHardwareSensorTelemetry) == 64,
+               "LibTpuHardwareSensorTelemetry == 64");
 #endif
 /** @endcond */
 

@@ -33,6 +33,8 @@ pub struct TfTpuOrdinalSelector {
 pub struct TpuProfiler {
     /// Underlying profiler state.
     pub inner: TpuCoreProfiler,
+    /// Snapshotted `XSpace` payload from the most recent size-query `TpuProfiler_CollectData`.
+    pub(crate) last_xspace: parking_lot::Mutex<Box<[u8]>>,
 }
 
 /// Opaque C handle wrapping [`TpuCoreEmbeddingEngine`].

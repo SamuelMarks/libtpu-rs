@@ -824,11 +824,12 @@ fn test_phase5_linux_hal_ici_sparsecore_and_latency_pipeliner() -> LibTpuResult<
     // Also test V4 SparseCore V2 physical ASIC submission end-to-end with BAR2 mapped!
     let mut cfg_v4 = TpuInitConfig::default();
     cfg_v4.apply_init_args("--tpu_generation=v4 --tpu_chips_per_host_bounds=1,1,1")?;
-    let hal_v4 = LinuxDeviceHal::open(
+    let mut hal_v4 = LinuxDeviceHal::open(
         KernelDriverMode::Gasket,
         MockKernelSyscalls::new(0x0010_0000),
         &cfg_v4,
     )?;
+    hal_v4.isolate_runtime_state_for_test();
     let rmap_v4 = ChipRegisterMap::for_generation(TpuGeneration::V4);
     let span_v4 = usize::try_from(rmap_v4.tc0_vwait_sync_flag_state_csr.saturating_add(4096))
         .unwrap_or(bar2_span);

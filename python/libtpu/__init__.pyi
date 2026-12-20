@@ -169,6 +169,10 @@ class TpuError(RuntimeError):
         """Returns the strongly-typed `ErrorCode` (`0..=16`, or `ErrorCode.UNKNOWN` otherwise)."""
         ...
 
+    def silicon_variant_tag(self) -> str | None:
+        """Classifies `self.details` into its real-silicon `LibTpuError` variant tag if matched."""
+        ...
+
 class TpuGeneration(enum.IntEnum):
     """Supported Google Cloud TPU hardware generations."""
 
@@ -765,6 +769,26 @@ class TpuClient:
         Args:
             file_path: Filesystem path to the `.safetensors` checkpoint shard.
             tensor_name: Target tensor key inside the `.safetensors` JSON header.
+            device_ids: Ordered sequence of target logical TPU device IDs (`>= 1`).
+            placement: Multi-chip `CheckpointShardPlacement` sharding policy.
+            strict_p2p: When `True`, raises `TpuError` if direct BAR2 P2P is unavailable.
+        """
+        ...
+
+    def load_orbax_p2p(
+        self,
+        manifest_path: str | os.PathLike[str],
+        array_key: str,
+        device_ids: Sequence[int] = (0,),
+        placement: CheckpointShardPlacement = CheckpointShardPlacement.REPLICATED_ALL_CHIPS,
+        *,
+        strict_p2p: bool = False,
+    ) -> list[TpuBuffer]:
+        """Streams an `Orbax` (`OCDBT` + Zarr v3) tensor directly into `TpuBuffer`s via BAR2 P2P.
+
+        Args:
+            manifest_path: Filesystem path to the `Orbax` OCDBT checkpoint shard.
+            array_key: Target Zarr v3 array key inside the OCDBT manifest.
             device_ids: Ordered sequence of target logical TPU device IDs (`>= 1`).
             placement: Multi-chip `CheckpointShardPlacement` sharding policy.
             strict_p2p: When `True`, raises `TpuError` if direct BAR2 P2P is unavailable.
@@ -1462,6 +1486,25 @@ def format_autotune_init_flag(level: int) -> str:
 
     Args:
         level: Target autotune level (`0` = analytical, `1` = micro-sweep, `2` = exhaustive).
+    """
+    ...
+
+def merge_multihost_xspaces_pb(
+    pod_slice_id: int,
+    host_ids: Sequence[int],
+    ptp_offsets_ns: Sequence[int],
+    xspace_blobs: Sequence[bytes],
+    *,
+    skew_budget_ns: int = 50,
+) -> bytes:
+    """Merges per-host `tensorflow.profiler.XSpace` blobs onto a PTP/OCS-aligned pod timeline.
+
+    Args:
+        pod_slice_id: Multi-host pod slice identifier (`>= 0`).
+        host_ids: Ordered sequence of participating worker host ordinals (`>= 1`).
+        ptp_offsets_ns: Signed IEEE-1588 PTP host clock offsets in nanoseconds.
+        xspace_blobs: Serialized per-host `XSpace` protobuf payloads.
+        skew_budget_ns: Maximum tolerated inter-host clock skew in nanoseconds (`default 50`).
     """
     ...
 

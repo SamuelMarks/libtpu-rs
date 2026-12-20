@@ -67,8 +67,54 @@ pub const VFIO_GROUP_GET_STATUS: u64 = 0x0000_3b67;
 /// Exact VFIO ioctl command for binding a group to a VFIO container (`0x3b68`).
 pub const VFIO_GROUP_SET_CONTAINER: u64 = 0x0000_3b68;
 
+/// Exact VFIO ioctl command for detaching a group from a VFIO container (`0x3b69`).
+pub const VFIO_GROUP_UNSET_CONTAINER: u64 = 0x0000_3b69;
+
 /// Exact VFIO ioctl command for opening a device fd from a group (`0x3b6a`).
 pub const VFIO_GROUP_GET_DEVICE_FD: u64 = 0x0000_3b6a;
+
+/// Linux `VFIO_TYPE1_IOMMU` extension identifier (`1`).
+pub const VFIO_TYPE1_IOMMU: usize = 1;
+
+/// Linux `VFIO_TYPE1v2_IOMMU` extension identifier (`3`).
+#[allow(non_upper_case_globals)]
+pub const VFIO_TYPE1v2_IOMMU: usize = 3;
+
+/// `VFIO_GROUP_GET_STATUS` flag indicating all devices in the IOMMU group are bound to VFIO (`1 << 0`).
+pub const VFIO_GROUP_FLAGS_VIABLE: u32 = 1_u32 << 0;
+
+/// `VFIO_GROUP_GET_STATUS` flag indicating the group is attached to a VFIO container (`1 << 1`).
+pub const VFIO_GROUP_FLAGS_CONTAINER_SET: u32 = 1_u32 << 1;
+
+/// `VFIO_DEVICE_GET_INFO` flag indicating `VFIO_DEVICE_RESET` is supported (`1 << 0`).
+pub const VFIO_DEVICE_FLAGS_RESET: u32 = 1_u32 << 0;
+
+/// `VFIO_DEVICE_GET_INFO` flag indicating a `PCIe` endpoint (`1 << 1`).
+pub const VFIO_DEVICE_FLAGS_PCI: u32 = 1_u32 << 1;
+
+/// `VFIO_DEVICE_GET_REGION_INFO` flag indicating region supports `pread` (`1 << 0`).
+pub const VFIO_REGION_INFO_FLAG_READ: u32 = 1_u32 << 0;
+
+/// `VFIO_DEVICE_GET_REGION_INFO` flag indicating region supports `pwrite` (`1 << 1`).
+pub const VFIO_REGION_INFO_FLAG_WRITE: u32 = 1_u32 << 1;
+
+/// `VFIO_DEVICE_GET_REGION_INFO` flag indicating region supports `mmap` (`1 << 2`).
+pub const VFIO_REGION_INFO_FLAG_MMAP: u32 = 1_u32 << 2;
+
+/// `VFIO_PCI_MSIX_IRQ_INDEX` interrupt index (`2`).
+pub const VFIO_PCI_MSIX_IRQ_INDEX: u32 = 2;
+
+/// `VFIO_DEVICE_SET_IRQS` flag passing no data payload (`1 << 0`).
+pub const VFIO_IRQ_SET_DATA_NONE: u32 = 1_u32 << 0;
+
+/// `VFIO_DEVICE_SET_IRQS` flag passing an `eventfd` array (`1 << 2`).
+pub const VFIO_IRQ_SET_DATA_EVENTFD: u32 = 1_u32 << 2;
+
+/// `VFIO_DEVICE_SET_IRQS` flag configuring interrupt trigger action (`1 << 5`).
+pub const VFIO_IRQ_SET_ACTION_TRIGGER: u32 = 1_u32 << 5;
+
+/// Standard `PCIe` Configuration Space byte offset of the 16-bit `PCI_COMMAND` register (`0x04`).
+pub const PCI_CONFIG_COMMAND_OFFSET: u64 = 0x04;
 
 /// Exact VFIO ioctl command for querying device region/IRQ counts (`0x3b6b`).
 pub const VFIO_DEVICE_GET_INFO: u64 = 0x0000_3b6b;
@@ -1733,6 +1779,48 @@ const _: () = assert!(size_of::<VfioDeviceFeatureDmaBufIoctl>() == 40);
 const _: () = assert!(std::mem::offset_of!(VfioDeviceFeatureDmaBufIoctl, argsz) == 0);
 const _: () = assert!(std::mem::offset_of!(VfioDeviceFeatureDmaBufIoctl, flags) == 4);
 const _: () = assert!(std::mem::offset_of!(VfioDeviceFeatureDmaBufIoctl, region_index) == 8);
+
+/// VFIO 8-byte IOMMU group status payload (`vfio_group_status`, `VFIO_GROUP_GET_STATUS = 0x3b67`).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Pod, Zeroable)]
+pub struct VfioGroupStatusIoctl {
+    /// Structure size (`8` bytes).
+    pub argsz: u32,
+    /// Group status bitmask (`VFIO_GROUP_FLAGS_VIABLE | VFIO_GROUP_FLAGS_CONTAINER_SET`).
+    pub flags: u32,
+}
+
+/// VFIO 16-byte device info payload (`vfio_device_info`, `VFIO_DEVICE_GET_INFO = 0x3b6b`).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Pod, Zeroable)]
+pub struct VfioDeviceInfoIoctl {
+    /// Structure size (`16` bytes).
+    pub argsz: u32,
+    /// Device capability flags (`VFIO_DEVICE_FLAGS_PCI | VFIO_DEVICE_FLAGS_RESET`).
+    pub flags: u32,
+    /// Number of `PCIe` regions exposed by this function (`>= 8` for standard `vfio-pci`).
+    pub num_regions: u32,
+    /// Number of interrupt types exposed by this function (`>= 3` for MSI-X).
+    pub num_irqs: u32,
+}
+
+/// VFIO 16-byte IRQ info payload (`vfio_irq_info`, `VFIO_DEVICE_GET_IRQ_INFO = 0x3b6d`).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Pod, Zeroable)]
+pub struct VfioIrqInfoIoctl {
+    /// Structure size (`16` bytes).
+    pub argsz: u32,
+    /// IRQ capability flags (`0x1 = EVENTFD`).
+    pub flags: u32,
+    /// IRQ index (`VFIO_PCI_MSIX_IRQ_INDEX = 2`).
+    pub index: u32,
+    /// Number of hardware interrupt vectors available at `index`.
+    pub count: u32,
+}
+
+const _: () = assert!(size_of::<VfioGroupStatusIoctl>() == 8);
+const _: () = assert!(size_of::<VfioDeviceInfoIoctl>() == 16);
+const _: () = assert!(size_of::<VfioIrqInfoIoctl>() == 16);
 const _: () = assert!(std::mem::offset_of!(VfioDeviceFeatureDmaBufIoctl, open_flags) == 12);
 const _: () = assert!(std::mem::offset_of!(VfioDeviceFeatureDmaBufIoctl, nr_ranges) == 16);
 const _: () = assert!(std::mem::offset_of!(VfioDeviceFeatureDmaBufIoctl, offset) == 24);

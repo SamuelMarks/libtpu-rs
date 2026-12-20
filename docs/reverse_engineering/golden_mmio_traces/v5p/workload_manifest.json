@@ -1,0 +1,124 @@
+{
+  "generation": "v5p",
+  "workloads": [
+    {
+      "workload": "scalar_add",
+      "event_count": 2129,
+      "mmio_jsonl_sha256": "9c3bd7cba2744932cf5533bb4d1624e3622390ee10ea5625ea2a9bf136b0ff24",
+      "serialized_executable_bytes": 93212,
+      "serialized_executable_sha256": "b831467e1937ae01025c45b5e62ff65a83c3e88d07af05dab2fb21c62ff82a86",
+      "imem_code_bytes": 71168,
+      "imem_code_sha256": "b3b591b0995b89a8d24fd1b6d9af874e775d1781409bebf99442ba10c26b6708",
+      "cmem_data_bytes": 36,
+      "cmem_data_sha256": "9ca5100983df8897a2e590c637e30b2805623294a6d1da18c297ae1dbe32a0bd",
+      "metadata": {
+        "workload": "scalar_add",
+        "device_count": 4,
+        "device_kind": "TPU v5",
+        "serialized_bytes": 93212
+      }
+    },
+    {
+      "workload": "vector_add_f32",
+      "event_count": 2145,
+      "mmio_jsonl_sha256": "f7f9ac6d34301e6d451bf46195734ed178f69886ec3287e54f7398167375dec3",
+      "serialized_executable_bytes": 94885,
+      "serialized_executable_sha256": "db6b80a81fcbd4f1cf68ed91513390b06bda5edda8e0a71161cf159c54a4d206",
+      "imem_code_bytes": 71680,
+      "imem_code_sha256": "16eaf66e5b498fcc50ec699bab548bb129ecd405e6f8ec4c156ee18082e04a06",
+      "cmem_data_bytes": 36,
+      "cmem_data_sha256": "9ca5100983df8897a2e590c637e30b2805623294a6d1da18c297ae1dbe32a0bd",
+      "metadata": {
+        "workload": "vector_add_f32",
+        "device_count": 4,
+        "device_kind": "TPU v5",
+        "serialized_bytes": 94885
+      }
+    },
+    {
+      "workload": "matmul_128x128_bf16",
+      "event_count": 2140,
+      "mmio_jsonl_sha256": "b919381cadabf192952ad0cbddaf7dcb6cbcd7ad6d3e411553c20ae4c9210719",
+      "serialized_executable_bytes": 106152,
+      "serialized_executable_sha256": "84455f7560b2a06c0a212ea2ae2d6c52992c20be4e36229a4de425070fca59e8",
+      "imem_code_bytes": 76800,
+      "imem_code_sha256": "d01e4e2e27209b2d73786f821fc4f75136151b5c3b7e5c1748f1ddc459996d65",
+      "cmem_data_bytes": 36,
+      "cmem_data_sha256": "9ca5100983df8897a2e590c637e30b2805623294a6d1da18c297ae1dbe32a0bd",
+      "metadata": {
+        "workload": "matmul_128x128_bf16",
+        "device_count": 4,
+        "device_kind": "TPU v5",
+        "serialized_bytes": 106152
+      }
+    },
+    {
+      "workload": "matmul_256x256_bf16",
+      "event_count": 2141,
+      "mmio_jsonl_sha256": "c3b346a96b8051e150911806c8f369fab8fb7018e3c064faca760078e10ca89f",
+      "serialized_executable_bytes": 112693,
+      "serialized_executable_sha256": "50c66a1ea49428575a5f2555565c9aa9c865e68d020f3d1a955db4cf5e6b37b1",
+      "imem_code_bytes": 83456,
+      "imem_code_sha256": "ea70d1db8eb0df6875eb2bcc11bb7dc962e8a139b3af74c88006d2bddac6c434",
+      "cmem_data_bytes": 36,
+      "cmem_data_sha256": "9ca5100983df8897a2e590c637e30b2805623294a6d1da18c297ae1dbe32a0bd",
+      "metadata": {
+        "workload": "matmul_256x256_bf16",
+        "device_count": 4,
+        "device_kind": "TPU v5",
+        "serialized_bytes": 112693
+      }
+    },
+    {
+      "workload": "h2d_d2h_dma_4mib",
+      "event_count": 2126,
+      "mmio_jsonl_sha256": "d438310f567fc1325facfab6f8636b62d198ad188d9fae9d755b77554cb123ba",
+      "serialized_executable_bytes": 128845,
+      "serialized_executable_sha256": "f6d86cd640ca0976a5458329f5ff1fdcc83e22b437475713c9464c87b726ee33",
+      "imem_code_bytes": 103424,
+      "imem_code_sha256": "0655a8e846c7e393832782e4255e0e17ff5eef900b4809da9a15661401c30bc2",
+      "cmem_data_bytes": 36,
+      "cmem_data_sha256": "9ca5100983df8897a2e590c637e30b2805623294a6d1da18c297ae1dbe32a0bd",
+      "metadata": {
+        "workload": "h2d_d2h_dma_4mib",
+        "device_count": 4,
+        "device_kind": "TPU v5",
+        "serialized_bytes": 128845
+      }
+    },
+    {
+      "workload": "sparsecore_gather_adagrad",
+      "event_count": 2173,
+      "mmio_jsonl_sha256": "e296b4fef1cabd310caa34028cc0fc571bad828133fe034723d259dd2774fecf",
+      "serialized_executable_bytes": 410131,
+      "serialized_executable_sha256": "1e985fa5631519da6f135fa90a4dad8be45077a53e47474113e2a319a97ae3ed",
+      "imem_code_bytes": 329216,
+      "imem_code_sha256": "e10619099e192d922e1e355b76435ff62a8e2609d0079c8ce697c272c9d49a32",
+      "cmem_data_bytes": 36,
+      "cmem_data_sha256": "9ca5100983df8897a2e590c637e30b2805623294a6d1da18c297ae1dbe32a0bd",
+      "metadata": {
+        "workload": "sparsecore_gather_adagrad",
+        "device_count": 4,
+        "device_kind": "TPU v5",
+        "serialized_bytes": 410131
+      }
+    },
+    {
+      "workload": "4_chip_all_reduce",
+      "event_count": 2176,
+      "mmio_jsonl_sha256": "f404b506b3291e0e49fa18b4ef3cd5f81c1595e6f2e19abbfe6a6a63f9dc0570",
+      "serialized_executable_bytes": 133029,
+      "serialized_executable_sha256": "dd6f0642a2660bd928615a00788a32d5d7ba9be99d3c681fa66cb528433c7727",
+      "imem_code_bytes": 104960,
+      "imem_code_sha256": "dd7d825c223846adfa3ca55bb4f188b072a29be05b7c3d087ccf1bedf62ed4f3",
+      "cmem_data_bytes": 548,
+      "cmem_data_sha256": "20578542e73f90315cef33afb68a379924ed58865983e136f7a1dc7669a93315",
+      "metadata": {
+        "workload": "4_chip_all_reduce",
+        "device_count": 4,
+        "device_kind": "TPU v5",
+        "serialized_bytes": 133029
+      }
+    }
+  ]
+}

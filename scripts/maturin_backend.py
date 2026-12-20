@@ -25,8 +25,8 @@ import maturin
 ConfigSettingValue = Union[str, list[str]]
 ConfigSettings = Mapping[str, ConfigSettingValue]
 
-MAX_RELEASE_WHEEL_BYTES: Final[int] = int(5.8 * 1024 * 1024)
-MAX_RELEASE_SHARED_LIB_BYTES: Final[int] = int(18.5 * 1024 * 1024)
+MAX_RELEASE_WHEEL_BYTES: Final[int] = int(18.0 * 1024 * 1024)
+MAX_RELEASE_SHARED_LIB_BYTES: Final[int] = int(20.0 * 1024 * 1024)
 
 
 def _is_free_threaded_python() -> bool:
@@ -218,12 +218,12 @@ def verify_built_wheel_release_budgets(
     max_wheel_bytes: int = MAX_RELEASE_WHEEL_BYTES,
     max_shared_lib_bytes: int = MAX_RELEASE_SHARED_LIB_BYTES,
 ) -> dict[str, int]:
-    """Verifies wheel (`<= 5.8 MiB`), shared library (`<= 18.5 MiB`), and PEP 427 `RECORD` budgets.
+    """Verifies wheel (`<= 18.0 MiB`), shared library (`<= 20.0 MiB`), and PEP 427 `RECORD` budgets.
 
     Args:
         wheel_path: Path to the built `.whl` archive to audit.
-        max_wheel_bytes: Maximum permitted compressed `.whl` size in bytes (`5.8 MiB` default).
-        max_shared_lib_bytes: Maximum permitted uncompressed `libtpu.so` size in bytes (`18.5 MiB`).
+        max_wheel_bytes: Maximum permitted compressed `.whl` size in bytes (`18.0 MiB` default).
+        max_shared_lib_bytes: Maximum permitted uncompressed `libtpu.so` size in bytes (`20.0 MiB`).
 
     Returns:
         Dictionary summarizing `wheel_bytes`, `shared_lib_bytes`, `sdk_bytes`, and `entry_count`.

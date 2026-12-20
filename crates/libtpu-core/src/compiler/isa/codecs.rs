@@ -11,10 +11,8 @@ use super::super::vliw::{
 };
 use crate::error::{LibTpuError, LibTpuResult};
 use crate::proto::{
-    GhostliteTensorCoreBundleProto, GhostliteTensorCoreProgramProto, IronwoodTensorCoreBundleProto,
-    IronwoodTensorCoreProgramProto, JellyfishIsaBundleProto, JellyfishIsaProgramProto,
-    PufferfishTensorCoreBundleProto, PufferfishTensorCoreProgramProto,
-    ViperfishTensorCoreBundleProto, ViperfishTensorCoreProgramProto, riegeli_highwayhash64,
+    GhostliteTensorCoreProgramProto, IronwoodTensorCoreProgramProto, JellyfishIsaProgramProto,
+    PufferfishTensorCoreProgramProto, ViperfishTensorCoreProgramProto, riegeli_highwayhash64,
 };
 use crate::types::TpuGeneration;
 
@@ -258,22 +256,7 @@ impl JellyfishIsaCodec {
     /// * `bundles` - Architectural [`LloBundle`] slice.
     #[must_use]
     pub fn to_isa_program_proto(bundles: &[LloBundle]) -> JellyfishIsaProgramProto {
-        let pb_bundles = bundles
-            .iter()
-            .map(|b| JellyfishIsaBundleProto {
-                imm_0: Some(b.scalar_slots[0].imm32),
-                imm_1: Some(u32::from(b.vector_slots[0].opcode)),
-                imm_2: Some(b.vector_slots[0].dst_vreg),
-                imm_3: Some(b.vector_slots[0].src0_vreg),
-                imm_4: Some(u32::from(b.matrix_slots[0].acc_vreg)),
-                imm_5: Some(b.dma_slot.sync_flag_id),
-                ..JellyfishIsaBundleProto::default()
-            })
-            .collect();
-        JellyfishIsaProgramProto {
-            bundles: pb_bundles,
-            annotations: None,
-        }
+        super::deepsea_lowering::lower_bundles_to_jellyfish_program(bundles, false)
     }
 }
 
@@ -356,7 +339,7 @@ impl DragonfishIsaCodec {
     /// * `bundles` - Architectural [`LloBundle`] slice.
     #[must_use]
     pub fn to_isa_program_proto(bundles: &[LloBundle]) -> JellyfishIsaProgramProto {
-        JellyfishIsaCodec::to_isa_program_proto(bundles)
+        super::deepsea_lowering::lower_bundles_to_jellyfish_program(bundles, true)
     }
 }
 
@@ -630,28 +613,7 @@ impl PufferfishIsaCodec {
     /// * `bundles` - Architectural [`LloBundle`] slice.
     #[must_use]
     pub fn to_isa_program_proto(bundles: &[LloBundle]) -> PufferfishTensorCoreProgramProto {
-        use crate::proto::generated_prost_schemas::asic_sw::deepsea::pxc::isa::TensorCoreCmemLoad;
-        let pb_bundles = bundles
-            .iter()
-            .map(|b| {
-                let cmem_load = if (b.dma_slot.src_space == 3) || (b.dma_slot.dst_space == 3) {
-                    Some(TensorCoreCmemLoad {
-                        latency: Some(4),
-                        bit_width: Some(320),
-                        ..TensorCoreCmemLoad::default()
-                    })
-                } else {
-                    None
-                };
-                PufferfishTensorCoreBundleProto {
-                    cmem_load,
-                    ..PufferfishTensorCoreBundleProto::default()
-                }
-            })
-            .collect();
-        PufferfishTensorCoreProgramProto {
-            bundles: pb_bundles,
-        }
+        super::deepsea_lowering::lower_bundles_to_pufferfish_program(bundles)
     }
 }
 
@@ -916,23 +878,7 @@ impl ViperfishIsaCodec {
     /// * `bundles` - Architectural [`LloBundle`] slice.
     #[must_use]
     pub fn to_isa_program_proto(bundles: &[LloBundle]) -> ViperfishTensorCoreProgramProto {
-        use crate::proto::generated_prost_schemas::asic_sw::deepsea::vxc::isa::TensorCoreImmediates;
-        let pb_bundles = bundles
-            .iter()
-            .map(|b| ViperfishTensorCoreBundleProto {
-                immediates: Some(TensorCoreImmediates {
-                    imm_0: Some(b.scalar_slots[0].imm32),
-                    imm_1: Some(u32::from(b.vector_slots[0].opcode)),
-                    imm_2: Some(b.vector_slots[0].dst_vreg),
-                    imm_3: Some(b.dma_slot.sync_flag_id),
-                    ..TensorCoreImmediates::default()
-                }),
-                ..ViperfishTensorCoreBundleProto::default()
-            })
-            .collect();
-        ViperfishTensorCoreProgramProto {
-            bundles: pb_bundles,
-        }
+        super::deepsea_lowering::lower_bundles_to_viperfish_program(bundles)
     }
 }
 
@@ -1307,23 +1253,7 @@ impl GhostfishIsaCodec {
     /// * `bundles` - Architectural [`LloBundle`] slice.
     #[must_use]
     pub fn to_isa_program_proto(bundles: &[LloBundle]) -> GhostliteTensorCoreProgramProto {
-        use crate::proto::generated_prost_schemas::asic_sw::deepsea::gxc::glc::isa::TensorCoreImmediates;
-        let pb_bundles = bundles
-            .iter()
-            .map(|b| GhostliteTensorCoreBundleProto {
-                immediates: Some(TensorCoreImmediates {
-                    imm_0: Some(b.scalar_slots[0].imm32),
-                    imm_1: Some(u32::from(b.vector_slots[0].opcode)),
-                    imm_2: Some(b.vector_slots[0].dst_vreg),
-                    imm_3: Some(b.dma_slot.sync_flag_id),
-                    ..TensorCoreImmediates::default()
-                }),
-                ..GhostliteTensorCoreBundleProto::default()
-            })
-            .collect();
-        GhostliteTensorCoreProgramProto {
-            bundles: pb_bundles,
-        }
+        super::deepsea_lowering::lower_bundles_to_ghostlite_program(bundles)
     }
 }
 
@@ -1498,23 +1428,7 @@ impl IronwoodIsaCodec {
     /// * `bundles` - Architectural [`LloBundle`] slice.
     #[must_use]
     pub fn to_isa_program_proto(bundles: &[LloBundle]) -> IronwoodTensorCoreProgramProto {
-        use crate::proto::generated_prost_schemas::asic_sw::deepsea::gxc::gfc::isa::TensorCoreImmediates;
-        let pb_bundles = bundles
-            .iter()
-            .map(|b| IronwoodTensorCoreBundleProto {
-                immediates: Some(TensorCoreImmediates {
-                    imm_0: Some(b.scalar_slots[0].imm32),
-                    imm_1: Some(u32::from(b.vector_slots[0].opcode)),
-                    imm_2: Some(b.vector_slots[0].dst_vreg),
-                    imm_3: Some(b.dma_slot.sync_flag_id),
-                    ..TensorCoreImmediates::default()
-                }),
-                ..IronwoodTensorCoreBundleProto::default()
-            })
-            .collect();
-        IronwoodTensorCoreProgramProto {
-            bundles: pb_bundles,
-        }
+        super::deepsea_lowering::lower_bundles_to_ironwood_program(bundles)
     }
 
     /// Encodes a `TPU7x` (`Ironwood`) 64-byte `iwc` binary-VLIW bundle carrying an

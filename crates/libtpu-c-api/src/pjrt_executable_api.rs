@@ -1509,13 +1509,19 @@ unsafe fn handle_executable_deserialize_and_load(
                 .inner
                 .compile_and_load("mlir", b"module @deser { stablehlo.add }", b"")?
         };
+        let exec_dev_ptrs = client
+            .addressable_device_ptrs
+            .iter()
+            .copied()
+            .take(loaded_inner.addressable_devices.len().max(1))
+            .collect();
         let exec_ptr = Box::into_raw(Box::new(PJRT_Executable::new(
             loaded_inner.executable.clone(),
         )));
         args.loaded_executable = Box::into_raw(Box::new(PJRT_LoadedExecutable::new(
             loaded_inner,
             exec_ptr,
-            client.addressable_device_ptrs.clone(),
+            exec_dev_ptrs,
         )));
     } else {
         args.loaded_executable = ptr::null_mut();

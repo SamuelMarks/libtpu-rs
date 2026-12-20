@@ -27,6 +27,9 @@ pub mod ici;
 /// Multi-socket TCP/DCN `MegaScale` runtime, congestion control, and `RapidEye` (`Phase 8.3`).
 ///
 pub mod megascale;
+/// Physical on-die `ICR`/`GTC` router programming and on-chip ICI remote-DMA collectives (`Phase 8`).
+///
+pub mod physical_ici;
 
 #[cfg(test)]
 mod phase8_tests;
@@ -53,6 +56,15 @@ pub use megascale::{
     IciPortHardwareStatus, MegaScaleFullActionGraphRunner, MegaScaleMultiSocketTransport,
     MegascaleCongestionController, MultiHostPodCollectiveOp, MultiHostTransportSelection,
     RapidEyeTelemetryBuilder, compute_megascale_payload_checksum,
+};
+pub use physical_ici::{
+    AssembledPhysicalPodTopology, BAR0_CSR_GLOBAL_CHIP_ID, BAR0_CSR_GTC_CONFIG_CTRL,
+    BAR0_CSR_ICI_CONNECTOR_INFO_BASE, BAR0_CSR_ICI_CONNECTOR_INFO_STRIDE,
+    BAR0_CSR_ICR_QUEUE_CREDIT_CTRL, IciOnChipScheduleStrategy, PhysicalIciCollectiveLowerer,
+    PhysicalIciCollectiveOp, PhysicalIciRouterConfigBundle, PhysicalIciRouterHardwareDriver,
+    PhysicalIciSerdesHealthReport, PhysicalMegascalePodCollectiveResult,
+    PhysicalMegascalePodCollectiveRunner, PhysicalOnChipIciCollectiveProgram,
+    PhysicalPodHostAnnouncement, PhysicalPodTopologyAssembler, port_index_to_orientation_polarity,
 };
 
 use crate::error::{LibTpuError, LibTpuResult};

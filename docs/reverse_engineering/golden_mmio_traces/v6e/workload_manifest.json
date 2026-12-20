@@ -1,0 +1,124 @@
+{
+  "generation": "v6e",
+  "workloads": [
+    {
+      "workload": "scalar_add",
+      "event_count": 1327,
+      "mmio_jsonl_sha256": "d330af8a665ada9ea4ae4924a4d9d6dd3323dbce8f5e62c7cfc323f094f7b6f7",
+      "serialized_executable_bytes": 1512,
+      "serialized_executable_sha256": "dcd206070de886955ba81d8a82da1b3ff9759a7b33b73f9990467ad294d6d104",
+      "imem_code_bytes": 0,
+      "imem_code_sha256": "",
+      "cmem_data_bytes": 0,
+      "cmem_data_sha256": "",
+      "metadata": {
+        "workload": "scalar_add",
+        "device_count": 4,
+        "device_kind": "TPU v6 lite",
+        "serialized_bytes": 1512
+      }
+    },
+    {
+      "workload": "vector_add_f32",
+      "event_count": 1336,
+      "mmio_jsonl_sha256": "b57063178c421d0299dbffc0af800a314a489bf62fa0baf90870f1beefcdd590",
+      "serialized_executable_bytes": 1744,
+      "serialized_executable_sha256": "fb5ecffc7385620e8fce40bb312200ddb8a4478651c897a6cdf7ab761b664634",
+      "imem_code_bytes": 0,
+      "imem_code_sha256": "",
+      "cmem_data_bytes": 0,
+      "cmem_data_sha256": "",
+      "metadata": {
+        "workload": "vector_add_f32",
+        "device_count": 4,
+        "device_kind": "TPU v6 lite",
+        "serialized_bytes": 1744
+      }
+    },
+    {
+      "workload": "matmul_128x128_bf16",
+      "event_count": 1336,
+      "mmio_jsonl_sha256": "b88f1431d9d35a8329c3990a504f9a02d9cb7c94513f74268b762cf23c5c40a2",
+      "serialized_executable_bytes": 3436,
+      "serialized_executable_sha256": "7658da9a90ec9723bded0e1290f9a36ed0695f90aad4f5735ab9a4fbbc0bef75",
+      "imem_code_bytes": 0,
+      "imem_code_sha256": "",
+      "cmem_data_bytes": 0,
+      "cmem_data_sha256": "",
+      "metadata": {
+        "workload": "matmul_128x128_bf16",
+        "device_count": 4,
+        "device_kind": "TPU v6 lite",
+        "serialized_bytes": 3436
+      }
+    },
+    {
+      "workload": "matmul_256x256_bf16",
+      "event_count": 1336,
+      "mmio_jsonl_sha256": "dc15e1659aced5f3ac15c97ace082342bd64a44e5b597928ab1a017aac39aa70",
+      "serialized_executable_bytes": 3437,
+      "serialized_executable_sha256": "543f1a9709f3b5c0d9a03f27a6249d368c94a996694f6c1f7e18469a69c8d133",
+      "imem_code_bytes": 0,
+      "imem_code_sha256": "",
+      "cmem_data_bytes": 0,
+      "cmem_data_sha256": "",
+      "metadata": {
+        "workload": "matmul_256x256_bf16",
+        "device_count": 4,
+        "device_kind": "TPU v6 lite",
+        "serialized_bytes": 3437
+      }
+    },
+    {
+      "workload": "h2d_d2h_dma_4mib",
+      "event_count": 1327,
+      "mmio_jsonl_sha256": "387c89d826822e371e7e49c095b182cfae6a0338853caf79d23e738fad64ff2a",
+      "serialized_executable_bytes": 2461,
+      "serialized_executable_sha256": "b0aee898224b3c09e06c504a1d2751e29194930ca6a596bfb3d9775f26b65ee0",
+      "imem_code_bytes": 0,
+      "imem_code_sha256": "",
+      "cmem_data_bytes": 0,
+      "cmem_data_sha256": "",
+      "metadata": {
+        "workload": "h2d_d2h_dma_4mib",
+        "device_count": 4,
+        "device_kind": "TPU v6 lite",
+        "serialized_bytes": 2461
+      }
+    },
+    {
+      "workload": "sparsecore_gather_adagrad",
+      "event_count": 1352,
+      "mmio_jsonl_sha256": "3ee4b11573f609055726d0185ae2110e47bc84c0ec70896b5bfffd809d73cf86",
+      "serialized_executable_bytes": 20623,
+      "serialized_executable_sha256": "004bcabefd42663f1d977b3880cddecf1c5a0ffd98be7ecbd2229d80d7d58981",
+      "imem_code_bytes": 0,
+      "imem_code_sha256": "",
+      "cmem_data_bytes": 0,
+      "cmem_data_sha256": "",
+      "metadata": {
+        "workload": "sparsecore_gather_adagrad",
+        "device_count": 4,
+        "device_kind": "TPU v6 lite",
+        "serialized_bytes": 20623
+      }
+    },
+    {
+      "workload": "4_chip_all_reduce",
+      "event_count": 1359,
+      "mmio_jsonl_sha256": "a964f7bf1dbe36f736ef7645cbdcbab236e4fec0b044f3303ee12f95a3098743",
+      "serialized_executable_bytes": 2150,
+      "serialized_executable_sha256": "c8a808f9163cb7c22a7c3c4325de3f9113f6cc7b00ba965a1823027c89d92d14",
+      "imem_code_bytes": 0,
+      "imem_code_sha256": "",
+      "cmem_data_bytes": 0,
+      "cmem_data_sha256": "",
+      "metadata": {
+        "workload": "4_chip_all_reduce",
+        "device_count": 4,
+        "device_kind": "TPU v6 lite",
+        "serialized_bytes": 2150
+      }
+    }
+  ]
+}

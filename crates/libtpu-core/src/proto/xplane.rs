@@ -488,6 +488,232 @@ pub fn align_multi_slice_xspace_with_ptp_ocs(
     Ok(sample)
 }
 
+/// Per-host `XSpace` capture input supplied to [`MultiHostXSpaceMergerPort`] (`MultiHostXSpaceInput`).
+#[derive(Debug, Clone, Copy)]
+pub struct MultiHostXSpaceInput<'a> {
+    /// Logical worker host rank within the pod slice.
+    pub host_rank: crate::types::PodSliceHostRank,
+    /// Signed IEEE-1588 PTP host-to-OCS clock offset in nanoseconds.
+    pub ptp_offset_ns: crate::types::PtpClockOffsetNs,
+    /// Serialized `tensorflow.profiler.XSpace` protobuf payload for this host (`empty` decodes to default `XSpaceProto`).
+    pub xspace_pb: &'a [u8],
+}
+
+/// Dependency-injected port merging per-host `tensorflow.profiler.XSpace` timelines onto a unified
+/// pod timeline (`Phase 5` §8.3, `MultiHostXSpaceMergerPort`).
+///
+/// Aligns host clocks via PTP/OCS offsets and synthesizes cross-host optical ICI RDMA `_flow`
+/// correlation arrows compatible with `TensorBoard` and Perfetto.
+pub trait MultiHostXSpaceMergerPort {
+    /// Merges `hosts` per-host `XSpace` protobuf payloads into a single pod-wide serialized
+    /// `tensorflow.profiler.XSpace` byte vector within `skew_budget`.
+    ///
+    /// # Arguments
+    ///
+    /// * `pod_slice_id` - Multi-host pod slice ordinal.
+    /// * `skew_budget` - Maximum tolerated pairwise inter-host PTP clock skew ([`crate::types::PtpMaxSkewBudgetNs`]).
+    /// * `anchor` - Common pod timeline [`crate::types::XSpaceClockAlignmentAnchorNs`].
+    /// * `hosts` - Non-empty slice of [`MultiHostXSpaceInput`] captures.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`crate::error::LibTpuError::MultiHostXSpaceMergeError`] if `hosts` is empty,
+    /// duplicate host ranks appear, any `xspace_pb` fails Protobuf decoding, or observed inter-host
+    /// PTP skew exceeds `skew_budget`.
+    fn merge_multihost_xspaces_pb(
+        &self,
+        pod_slice_id: u32,
+        skew_budget: crate::types::PtpMaxSkewBudgetNs,
+        anchor: crate::types::XSpaceClockAlignmentAnchorNs,
+        hosts: &[MultiHostXSpaceInput<'_>],
+    ) -> LibTpuResult<Vec<u8>>;
+}
+
+/// Default hardware-calibrated [`MultiHostXSpaceMergerPort`] implementation (`DefaultMultiHostXSpaceMerger`).
+#[derive(Debug, Clone, Copy, Default)]
+pub struct DefaultMultiHostXSpaceMerger;
+
+impl MultiHostXSpaceMergerPort for DefaultMultiHostXSpaceMerger {
+    #[allow(clippy::too_many_lines)]
+    fn merge_multihost_xspaces_pb(
+        &self,
+        pod_slice_id: u32,
+        skew_budget: crate::types::PtpMaxSkewBudgetNs,
+        anchor: crate::types::XSpaceClockAlignmentAnchorNs,
+        hosts: &[MultiHostXSpaceInput<'_>],
+    ) -> LibTpuResult<Vec<u8>> {
+        let host_count = u32::try_from(hosts.len()).unwrap_or(u32::MAX);
+        if hosts.is_empty() {
+            return Err(crate::error::LibTpuError::multi_host_xspace_merge_error(
+                pod_slice_id,
+                0,
+                0,
+                skew_budget.as_u64(),
+                String::from("merge_multihost_xspaces_pb requires at least 1 host XSpace capture"),
+            ));
+        }
+        let mut min_off = i64::MAX;
+        let mut max_off = i64::MIN;
+        let mut max_abs = 0_u64;
+        let mut seen_ranks = std::collections::BTreeSet::new();
+        for h in hosts {
+            if !seen_ranks.insert(h.host_rank.as_u32()) {
+                return Err(crate::error::LibTpuError::multi_host_xspace_merge_error(
+                    pod_slice_id,
+                    host_count,
+                    0,
+                    skew_budget.as_u64(),
+                    format!(
+                        "Duplicate host_rank {} in multi-host XSpace merge",
+                        h.host_rank
+                    ),
+                ));
+            }
+            let off = h.ptp_offset_ns.as_i64();
+            min_off = min_off.min(off);
+            max_off = max_off.max(off);
+            max_abs = max_abs.max(off.unsigned_abs());
+        }
+        let span_skew = max_off.abs_diff(min_off);
+        let worst_skew_ns = span_skew.max(max_abs);
+        if worst_skew_ns > skew_budget.as_u64() {
+            return Err(crate::error::LibTpuError::multi_host_xspace_merge_error(
+                pod_slice_id,
+                host_count,
+                worst_skew_ns,
+                skew_budget.as_u64(),
+                format!(
+                    "Inter-host PTP skew {worst_skew_ns}ns exceeded pod budget {}ns",
+                    skew_budget.as_u64()
+                ),
+            ));
+        }
+
+        let mut merged = XSpaceProto::default();
+        let mut next_plane_id = 1_i64;
+        let anchor_ns = anchor.as_i64();
+
+        for (idx, h) in hosts.iter().enumerate() {
+            let rank = h.host_rank.as_u32();
+            let host_label = format!("tpu-pod-slice{pod_slice_id}-host{rank}");
+            merged.hostnames.push(host_label);
+            let parsed = if h.xspace_pb.is_empty() {
+                XSpaceProto::default()
+            } else {
+                XSpaceProto::decode_proto(h.xspace_pb).map_err(|err| {
+                    crate::error::LibTpuError::multi_host_xspace_merge_error(
+                        pod_slice_id,
+                        host_count,
+                        worst_skew_ns,
+                        skew_budget.as_u64(),
+                        format!("Failed decoding host {rank} XSpace protobuf: {err}"),
+                    )
+                })?
+            };
+            let ptp_ps = h.ptp_offset_ns.as_i64().saturating_mul(1_000);
+            let mut has_ici_plane = false;
+            for mut plane in parsed.planes {
+                if plane.name.contains("/ici:Router") {
+                    has_ici_plane = true;
+                }
+                plane.id = next_plane_id;
+                next_plane_id = next_plane_id.saturating_add(1);
+                plane.name = format!("/host:{rank}{}", plane.name);
+                for line in &mut plane.lines {
+                    line.timestamp_ns = line
+                        .timestamp_ns
+                        .saturating_add(h.ptp_offset_ns.as_i64())
+                        .max(anchor_ns);
+                    for ev in &mut line.events {
+                        if let Some(x_event::Data::OffsetPs(ref mut off_ps)) = ev.data {
+                            *off_ps = (*off_ps).saturating_add(ptp_ps).max(0);
+                        }
+                    }
+                }
+                merged.planes.push(plane);
+            }
+            if !has_ici_plane {
+                let flow_id = ((u64::from(pod_slice_id) << 16) | (idx as u64)).max(1);
+                let prev_flow_id = if idx == 0 {
+                    ((u64::from(pod_slice_id) << 16) | ((hosts.len() - 1) as u64)).max(1)
+                } else {
+                    ((u64::from(pod_slice_id) << 16) | ((idx - 1) as u64)).max(1)
+                };
+                // Perfetto/TensorBoard XStat `_flow` bitpack: `(direction & 0x3) | (flow_id << 2)`
+                let send_flow_val = (flow_id << 2) | 1_u64;
+                let recv_flow_val = (prev_flow_id << 2) | 2_u64;
+                let mut event_metadata = std::collections::BTreeMap::new();
+                event_metadata.insert(
+                    700,
+                    XEventMetadataProto {
+                        id: 700,
+                        name: String::from("ici_optical_rdma_send"),
+                        display_name: String::from("ICI Optical RDMA Send"),
+                        ..XEventMetadataProto::default()
+                    },
+                );
+                event_metadata.insert(
+                    701,
+                    XEventMetadataProto {
+                        id: 701,
+                        name: String::from("ici_optical_rdma_recv"),
+                        display_name: String::from("ICI Optical RDMA Recv"),
+                        ..XEventMetadataProto::default()
+                    },
+                );
+                let mut stat_metadata = std::collections::BTreeMap::new();
+                stat_metadata.insert(
+                    702,
+                    XStatMetadataProto {
+                        id: 702,
+                        name: String::from("_flow"),
+                        description: String::from("Cross-host optical ICI flow correlation arrow"),
+                    },
+                );
+                merged.planes.push(XPlaneProto {
+                    id: next_plane_id,
+                    name: format!("/host:{rank}/ici:Router"),
+                    lines: vec![XLineProto {
+                        id: 0,
+                        display_id: 0,
+                        name: String::from("Optical OCS Ring"),
+                        display_name: String::from("Optical OCS Ring"),
+                        timestamp_ns: anchor_ns,
+                        duration_ps: 10_000,
+                        events: vec![
+                            XEventProto {
+                                metadata_id: 700,
+                                duration_ps: 4_000,
+                                stats: vec![XStatProto {
+                                    metadata_id: 702,
+                                    value: Some(x_stat::Value::Uint64Value(send_flow_val)),
+                                }],
+                                data: Some(x_event::Data::OffsetPs(ptp_ps.max(0))),
+                            },
+                            XEventProto {
+                                metadata_id: 701,
+                                duration_ps: 4_000,
+                                stats: vec![XStatProto {
+                                    metadata_id: 702,
+                                    value: Some(x_stat::Value::Uint64Value(recv_flow_val)),
+                                }],
+                                data: Some(x_event::Data::OffsetPs(
+                                    ptp_ps.max(0).saturating_add(5_000),
+                                )),
+                            },
+                        ],
+                    }],
+                    event_metadata,
+                    stat_metadata,
+                    stats: Vec::new(),
+                });
+                next_plane_id = next_plane_id.saturating_add(1);
+            }
+        }
+        Ok(merged.encode_proto())
+    }
+}
+
 #[cfg(test)]
 #[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
@@ -672,6 +898,93 @@ mod tests {
             ),
             Err(crate::error::LibTpuError::PmuSiliconRingCalibrationError(_))
         ));
+
+        // Phase 5 §8.3: `DefaultMultiHostXSpaceMerger` (`MultiHostXSpaceMergerPort`) all branches
+        let merger = DefaultMultiHostXSpaceMerger;
+        let anchor = crate::types::XSpaceClockAlignmentAnchorNs(1_000_000);
+        let budget50 = crate::types::PtpMaxSkewBudgetNs(50);
+        assert!(matches!(
+            merger.merge_multihost_xspaces_pb(1, budget50, anchor, &[]),
+            Err(crate::error::LibTpuError::MultiHostXSpaceMergeError(_))
+        ));
+        let dup_hosts = [
+            MultiHostXSpaceInput {
+                host_rank: crate::types::PodSliceHostRank(0),
+                ptp_offset_ns: crate::types::PtpClockOffsetNs(0),
+                xspace_pb: &[],
+            },
+            MultiHostXSpaceInput {
+                host_rank: crate::types::PodSliceHostRank(0),
+                ptp_offset_ns: crate::types::PtpClockOffsetNs(5),
+                xspace_pb: &[],
+            },
+        ];
+        assert!(matches!(
+            merger.merge_multihost_xspaces_pb(1, budget50, anchor, &dup_hosts),
+            Err(crate::error::LibTpuError::MultiHostXSpaceMergeError(_))
+        ));
+        let skew_hosts = [
+            MultiHostXSpaceInput {
+                host_rank: crate::types::PodSliceHostRank(0),
+                ptp_offset_ns: crate::types::PtpClockOffsetNs(-30),
+                xspace_pb: &[],
+            },
+            MultiHostXSpaceInput {
+                host_rank: crate::types::PodSliceHostRank(1),
+                ptp_offset_ns: crate::types::PtpClockOffsetNs(30),
+                xspace_pb: &[],
+            },
+        ];
+        assert!(matches!(
+            merger.merge_multihost_xspaces_pb(1, budget50, anchor, &skew_hosts),
+            Err(crate::error::LibTpuError::MultiHostXSpaceMergeError(_))
+        ));
+        let corrupt_hosts = [MultiHostXSpaceInput {
+            host_rank: crate::types::PodSliceHostRank(0),
+            ptp_offset_ns: crate::types::PtpClockOffsetNs(0),
+            xspace_pb: &[0xFF, 0xFF, 0xFF],
+        }];
+        assert!(matches!(
+            merger.merge_multihost_xspaces_pb(1, budget50, anchor, &corrupt_hosts),
+            Err(crate::error::LibTpuError::MultiHostXSpaceMergeError(_))
+        ));
+
+        let host0_pb = xspace.encode_proto();
+        let valid_hosts = [
+            MultiHostXSpaceInput {
+                host_rank: crate::types::PodSliceHostRank(0),
+                ptp_offset_ns: crate::types::PtpClockOffsetNs(-8),
+                xspace_pb: &host0_pb,
+            },
+            MultiHostXSpaceInput {
+                host_rank: crate::types::PodSliceHostRank(1),
+                ptp_offset_ns: crate::types::PtpClockOffsetNs(12),
+                xspace_pb: &[],
+            },
+        ];
+        let merged_pb = merger.merge_multihost_xspaces_pb(7, budget50, anchor, &valid_hosts)?;
+        let decoded_merged = XSpaceProto::decode_proto(&merged_pb)?;
+        assert_eq!(decoded_merged.hostnames.len(), 2);
+        assert!(
+            decoded_merged
+                .planes
+                .iter()
+                .any(|p| p.name == "/host:1/ici:Router")
+        );
+        let synth_both = [
+            MultiHostXSpaceInput {
+                host_rank: crate::types::PodSliceHostRank(0),
+                ptp_offset_ns: crate::types::PtpClockOffsetNs(0),
+                xspace_pb: &[],
+            },
+            MultiHostXSpaceInput {
+                host_rank: crate::types::PodSliceHostRank(1),
+                ptp_offset_ns: crate::types::PtpClockOffsetNs(4),
+                xspace_pb: &[],
+            },
+        ];
+        let synth_pb = merger.merge_multihost_xspaces_pb(8, budget50, anchor, &synth_both)?;
+        assert_ne!(synth_pb.len(), 0);
         Ok(())
     }
 }

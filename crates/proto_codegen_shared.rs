@@ -21,6 +21,7 @@ const NON_LEAF_SHARD_TARGET_MSGS: usize = 1250;
 pub const EXTRA_EQ_TYPES: &[&str] = &[
     ".libtpu.ext.deepsea.LloBundleScheduleProto",
     ".libtpu.ext.deepsea.LloSoftwarePipelineScheduleProto",
+    ".libtpu.ext.deepsea.SiliconKernelCaptureProto",
     ".libtpu.ext.megascale.MegascaleCongestionControlConfigProto",
 ];
 

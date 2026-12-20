@@ -1006,6 +1006,340 @@ pub struct MultiSlicePtpClockSyncDetail {
     pub reason: String,
 }
 
+/// Boxed diagnostic payload for [`LibTpuError::PreUngatedSiliconLeaseError`] keeping
+/// `size_of::<LibTpuError>() <= 96` under `variant_size_differences = "deny"`.
+#[derive(Debug, Clone, PartialEq, Eq, Display)]
+#[display(
+    "Pre-ungated silicon lease error on device {device_id} (vfio_fd={vfio_container_fd}, socket='{lease_socket_path}', hib_state={observed_hib_state}): {reason}"
+)]
+pub struct PreUngatedSiliconLeaseDetail {
+    /// Logical TPU device ordinal.
+    pub device_id: u32,
+    /// Inherited `VFIO` container or `/dev/accel*` lease file descriptor (`-1` if missing).
+    pub vfio_container_fd: i32,
+    /// Unix-domain `SCM_RIGHTS` lease socket path.
+    pub lease_socket_path: String,
+    /// Observed BAR0 HIB silicon security posture mnemonic.
+    pub observed_hib_state: &'static str,
+    /// Detailed pre-ungated silicon lease handoff or `PXC_CSRS` clock-island diagnostic.
+    pub reason: String,
+}
+
+/// Boxed diagnostic payload for [`LibTpuError::RdmaNicDmaBufRegistrationError`] keeping
+/// `size_of::<LibTpuError>() <= 96` under `variant_size_differences = "deny"`.
+#[derive(Debug, Clone, PartialEq, Eq, Display)]
+#[display(
+    "RDMA NIC dma-buf registration error on NIC '{nic_device_name}' -> TPU {tpu_bdf} (fd={dmabuf_fd}, bar2={bar2_offset:#x}, len={length_bytes}): {reason}"
+)]
+pub struct RdmaNicDmaBufRegistrationDetail {
+    /// `libibverbs` RDMA NIC device name (e.g. `"mlx5_0"` or `"gvnic_0"`).
+    pub nic_device_name: String,
+    /// Target TPU `PCIe` `domain:bus:device.function` address.
+    pub tpu_bdf: String,
+    /// Exported BAR2 `dma-buf` file descriptor.
+    pub dmabuf_fd: i32,
+    /// Byte offset inside the pinned BAR2 HBM aperture.
+    pub bar2_offset: u64,
+    /// Requested memory-region registration byte length.
+    pub length_bytes: u64,
+    /// Detailed `ibv_reg_dmabuf_mr` peer memory-region registration diagnostic.
+    pub reason: String,
+}
+
+/// Boxed diagnostic payload for [`LibTpuError::OrbaxOcdbtCheckpointFormatError`] keeping
+/// `size_of::<LibTpuError>() <= 96` under `variant_size_differences = "deny"`.
+#[derive(Debug, Clone, PartialEq, Eq, Display)]
+#[display(
+    "Orbax OCDBT checkpoint format error in '{manifest_path}' array '{array_key}' chunk #{chunk_index} (expected={expected_bytes}B, actual={actual_bytes}B): {reason}"
+)]
+pub struct OrbaxOcdbtCheckpointFormatDetail {
+    /// Path to the `Orbax` `manifest.ocdbt` or Zarr v3 directory.
+    pub manifest_path: String,
+    /// Logical Zarr v3 / `Orbax` parameter array key.
+    pub array_key: String,
+    /// Zero-based chunk ordinal within the sharded array grid.
+    pub chunk_index: u32,
+    /// Expected uncompressed byte span of the tensor chunk.
+    pub expected_bytes: u64,
+    /// Actual available byte span in the backing OCDBT data file.
+    pub actual_bytes: u64,
+    /// Detailed `Orbax` OCDBT / Zarr v3 zero-copy P2P validation diagnostic.
+    pub reason: String,
+}
+
+/// Boxed diagnostic payload for [`LibTpuError::FusedBackwardAdamWTileError`] keeping
+/// `size_of::<LibTpuError>() <= 96` under `variant_size_differences = "deny"`.
+#[derive(Debug, Clone, PartialEq, Eq, Display)]
+#[display(
+    "Fused backward+AdamW tile error in schedule '{schedule_kind}' (M={batch_m}, K={hidden_k}, N={hidden_n}, master={master_dtype}): {reason}"
+)]
+pub struct FusedBackwardAdamWTileDetail {
+    /// Active fused backward+optimizer schedule mnemonic.
+    pub schedule_kind: &'static str,
+    /// Token/batch contraction dimension `M`.
+    pub batch_m: usize,
+    /// Input hidden contraction dimension `K`.
+    pub hidden_k: usize,
+    /// Output projection dimension `N`.
+    pub hidden_n: usize,
+    /// Master weight element precision (`"f32"` or `"bf16"`).
+    pub master_dtype: &'static str,
+    /// Detailed streaming skinny-`M` or outer-product-into-`AdamW` fusion diagnostic.
+    pub reason: String,
+}
+
+/// Boxed diagnostic payload for [`LibTpuError::SparseCoreAsyncOverlapSyncError`] keeping
+/// `size_of::<LibTpuError>() <= 96` under `variant_size_differences = "deny"`.
+#[derive(Debug, Clone, PartialEq, Eq, Display)]
+#[display(
+    "SparseCore async overlap sync error on device {device_id} (subcores={subcore_mask:#04x}, tc_ready={tc_ready_flag}, sc_done={sc_done_flag}, rows={table_rows}): {reason}"
+)]
+pub struct SparseCoreAsyncOverlapSyncDetail {
+    /// Logical TPU device ordinal.
+    pub device_id: u32,
+    /// Participating `SC0..SC3` subcore bitmask.
+    pub subcore_mask: u8,
+    /// Hardware `SyncFlag` signaled by `TC0`/`TC1` when gradients enter `SPMEM`.
+    pub tc_ready_flag: u16,
+    /// Hardware `SyncFlag` signaled by `SC0..SC3` upon scatter completion.
+    pub sc_done_flag: u16,
+    /// Total vocabulary row count of the donated HBM embedding table.
+    pub table_rows: u64,
+    /// Detailed `SC0..SC3 <-> TC0/TC1` asynchronous semaphore overlap diagnostic.
+    pub reason: String,
+}
+
+/// Boxed diagnostic payload for [`LibTpuError::MultiHostPodCollectiveRendezvousError`] keeping
+/// `size_of::<LibTpuError>() <= 96` under `variant_size_differences = "deny"`.
+#[derive(Debug, Clone, PartialEq, Eq, Display)]
+#[display(
+    "Multi-host pod collective rendezvous error on '{slice_sku}' host {host_id}/{host_count} ({chip_count} chips, op={collective_op}): {reason}"
+)]
+pub struct MultiHostPodCollectiveRendezvousDetail {
+    /// Pod slice accelerator SKU (e.g. `"v4-16"`, `"v5p-64"`, `"v6e-256"`).
+    pub slice_sku: String,
+    /// Zero-based worker host rank within the pod slice.
+    pub host_id: u32,
+    /// Total participating hosts in the pod slice.
+    pub host_count: u32,
+    /// Total participating TPU chips across all hosts.
+    pub chip_count: u32,
+    /// Collective operation mnemonic (`"all_reduce"`, `"reduce_scatter"`, `"all_gather"`, `"all_to_all"`).
+    pub collective_op: &'static str,
+    /// Detailed optical OCS / `MegaScale` DCN multi-host rendezvous diagnostic.
+    pub reason: String,
+}
+
+/// Boxed diagnostic payload for [`LibTpuError::IronwoodHardwareSiliconParityError`] keeping
+/// `size_of::<LibTpuError>() <= 96` under `variant_size_differences = "deny"`.
+#[derive(Debug, Clone, PartialEq, Eq, Display)]
+#[display(
+    "Ironwood TPU7x silicon parity error on '{workload_name}' ({mx_format}, block={block_size}, max_diff={observed_max_diff_repr} > {allowed_max_diff_repr}): {reason}"
+)]
+pub struct IronwoodHardwareSiliconParityDetail {
+    /// Differential benchmark workload identifier.
+    pub workload_name: String,
+    /// OCP Microscaling format mnemonic (`"mxfp4_e2m1_e8m0"` or `"mxfp8_e4m3_e8m0"`).
+    pub mx_format: &'static str,
+    /// Shared `E8M0` exponent block width (`32` or `64`).
+    pub block_size: u16,
+    /// Formatted observed maximum absolute numerical difference (`"{:.3e}"`).
+    pub observed_max_diff_repr: String,
+    /// Formatted maximum permitted numerical tolerance ceiling (`"{:.3e}"`).
+    pub allowed_max_diff_repr: String,
+    /// Detailed physical `TPU7x` (`Ironwood`) VLIW / VPU parity diagnostic.
+    pub reason: String,
+}
+
+/// Boxed diagnostic payload for [`LibTpuError::MultiHostXSpaceMergeError`] keeping
+/// `size_of::<LibTpuError>() <= 96` under `variant_size_differences = "deny"`.
+#[derive(Debug, Clone, PartialEq, Eq, Display)]
+#[display(
+    "Multi-host XSpace merge error on slice {pod_slice_id} ({participating_hosts} hosts, worst_skew={worst_skew_ns}ns > budget={budget_skew_ns}ns): {reason}"
+)]
+pub struct MultiHostXSpaceMergeDetail {
+    /// Multi-host pod slice identifier.
+    pub pod_slice_id: u32,
+    /// Number of host `XSpace` protobuf traces being merged.
+    pub participating_hosts: u32,
+    /// Worst observed inter-host PTP/OCS clock skew in nanoseconds.
+    pub worst_skew_ns: u64,
+    /// Configured maximum allowed `XSpace` alignment skew budget in nanoseconds.
+    pub budget_skew_ns: u64,
+    /// Detailed distributed `tensorflow.profiler.XSpace` timeline merge diagnostic.
+    pub reason: String,
+}
+
+/// Boxed diagnostic payload for [`LibTpuError::VfioContainerAttachError`] keeping
+/// `size_of::<LibTpuError>() <= 96` under `variant_size_differences = "deny"`.
+#[derive(Debug, Clone, PartialEq, Eq, Display)]
+#[display(
+    "VFIO container/group attach failed on device {device_id} (group={iommu_group}, bdf='{pci_bdf}', step='{handshake_step}', errno={os_errno:?}): {reason}"
+)]
+pub struct VfioContainerAttachDetail {
+    /// Logical or physical TPU chip ordinal.
+    pub device_id: u32,
+    /// Linux `/dev/vfio/<group>` IOMMU group identifier (`-1` when container open failed).
+    pub iommu_group: i32,
+    /// `PCIe` Domain:Bus:Device.Function address string (e.g. `"0000:00:04.0"`).
+    pub pci_bdf: String,
+    /// Failing VFIO step (`"open_container"`, `"VFIO_SET_IOMMU"`, `"iommufd"`, `"VFIO_GROUP_GET_DEVICE_FD"`).
+    pub handshake_step: String,
+    /// Optional Linux `errno` reported by `open` or `ioctl`.
+    pub os_errno: Option<i32>,
+    /// Detailed VFIO container/group attachment failure diagnostic.
+    pub reason: String,
+}
+
+/// Boxed diagnostic payload for [`LibTpuError::VfioRegionMapError`] keeping
+/// `size_of::<LibTpuError>() <= 96` under `variant_size_differences = "deny"`.
+#[derive(Debug, Clone, PartialEq, Eq, Display)]
+#[display(
+    "VFIO region map error on device {device_id} region {region_index} (offset={region_offset:#x}, size={region_size:#x}, errno={os_errno:?}): {reason}"
+)]
+pub struct VfioRegionMapDetail {
+    /// Logical or physical TPU chip ordinal.
+    pub device_id: u32,
+    /// `VFIO_PCI_*_REGION_INDEX` (`0` = BAR0, `2` = BAR2, `4` = BAR4, `7` = PCI config).
+    pub region_index: u32,
+    /// Physical region byte offset cookie returned by `VFIO_DEVICE_GET_REGION_INFO`.
+    pub region_offset: u64,
+    /// Region byte length requested for `mmap` or config write.
+    pub region_size: u64,
+    /// Optional Linux `errno` reported by `ioctl` or `mmap`.
+    pub os_errno: Option<i32>,
+    /// Detailed `VFIO_DEVICE_GET_REGION_INFO`, `PCI_COMMAND_MASTER`, or BAR `mmap` diagnostic.
+    pub reason: String,
+}
+
+/// Boxed diagnostic payload for [`LibTpuError::PhysicalHibBringUpError`] keeping
+/// `size_of::<LibTpuError>() <= 96` under `variant_size_differences = "deny"`.
+#[derive(Debug, Clone, PartialEq, Eq, Display)]
+#[display(
+    "Physical HIB/PLL/GCSR bring-up error on device {device_id} ({generation}, stage='{bringup_stage}', csr={csr_offset:#x}, expected={expected_mask:#x}, observed={observed_csr:#x}): {reason}"
+)]
+pub struct PhysicalHibBringUpDetail {
+    /// Physical TPU chip ordinal.
+    pub device_id: u32,
+    /// Cloud TPU generation mnemonic (`"v4"`, `"v5e"`, `"v5p"`, `"v6e"`, `"v7x"`).
+    pub generation: String,
+    /// Failing bring-up stage (`"hib_mailbox"`, `"pll_lock"`, `"clock_island_ungate"`, `"gcsr_reset"`).
+    pub bringup_stage: String,
+    /// Physical BAR0/BAR2/GCSR byte offset polled or programmed.
+    pub csr_offset: u64,
+    /// Expected ready/lock bitmask.
+    pub expected_mask: u64,
+    /// Observed hardware CSR value at failure or timeout.
+    pub observed_csr: u64,
+    /// Detailed HIB/PLL/clock-island/GCSR bring-up diagnostic.
+    pub reason: String,
+}
+
+/// Boxed diagnostic payload for [`LibTpuError::PhysicalHbmDmaEngineError`] keeping
+/// `size_of::<LibTpuError>() <= 96` under `variant_size_differences = "deny"`.
+#[derive(Debug, Clone, PartialEq, Eq, Display)]
+#[display(
+    "Physical HBM DMA engine error on device {device_id} queue {queue_index} ({direction}, iova={host_iova:#x}, hbm={physical_hbm_addr:#x}, status={dma_status_csr:#x}): {reason}"
+)]
+pub struct PhysicalHbmDmaEngineDetail {
+    /// Physical TPU chip ordinal.
+    pub device_id: u32,
+    /// Hardware HIB / `TensorCore` DMA queue index.
+    pub queue_index: u32,
+    /// Transfer direction mnemonic (`"H2D"`, `"D2H"`, `"D2D"`).
+    pub direction: String,
+    /// Pinned host IOMMU IOVA address.
+    pub host_iova: u64,
+    /// Target physical on-package HBM byte address.
+    pub physical_hbm_addr: u64,
+    /// Observed hardware DMA status or fault CSR value.
+    pub dma_status_csr: u64,
+    /// Detailed DMA ring timeout, IOVA page-fault, or descriptor alignment diagnostic.
+    pub reason: String,
+}
+
+/// Boxed diagnostic payload for [`LibTpuError::DeepseaHardwareIsaEncodeError`] keeping
+/// `size_of::<LibTpuError>() <= 96` under `variant_size_differences = "deny"`.
+#[derive(Debug, Clone, PartialEq, Eq, Display)]
+#[display(
+    "DeepSea hardware ISA encode error for '{isa_family}' at bundle PC {bundle_pc} (slot='{slot_name}', field='{field_name}'): {reason}"
+)]
+pub struct DeepseaHardwareIsaEncodeDetail {
+    /// `DeepSea` hardware ISA family (`"jfc"`, `"dfc"`, `"pfc"`, `"vlc"`, `"vfc"`, `"glc"`, `"gfc"`).
+    pub isa_family: String,
+    /// Zero-based VLIW or `SparseCore` bundle program counter.
+    pub bundle_pc: u64,
+    /// Hardware functional unit slot name (e.g. `"scalar_alu_0"`, `"vector_alu_2"`, `"dma"`, `"tec"`).
+    pub slot_name: String,
+    /// Offending protobuf/bitfield name.
+    pub field_name: String,
+    /// Out-of-range numeric field value or bank index.
+    pub offending_value: u64,
+    /// Detailed bitfield width, slot combination, or register bank hazard diagnostic.
+    pub reason: String,
+}
+
+/// Boxed diagnostic payload for [`LibTpuError::ExecutableRelocationSegmentError`] keeping
+/// `size_of::<LibTpuError>() <= 96` under `variant_size_differences = "deny"`.
+#[derive(Debug, Clone, PartialEq, Eq, Display)]
+#[display(
+    "Executable relocation segment error in '{segment_kind}' (base_abi={observed_base_abi}, hbm_offset={hbm_offset:#x}, size={segment_bytes:#x}): {reason}"
+)]
+pub struct ExecutableRelocationSegmentDetail {
+    /// `TpuMemorySegmentProto` segment classification (`"CODE"`, `"DATA"`, `"NOBITS"`, `"ABI"`).
+    pub segment_kind: String,
+    /// Observed `TpuCoreProgramAbiProto.base_abi_version` (`167` expected in `0.0.54`).
+    pub observed_base_abi: u32,
+    /// Target physical HBM or `IMEM`/`CMEM`/`SPMEM` relocation base offset.
+    pub hbm_offset: u64,
+    /// Segment byte length.
+    pub segment_bytes: u64,
+    /// Detailed segment overlap, parameter/stack overflow, or ABI mismatch diagnostic.
+    pub reason: String,
+}
+
+/// Boxed diagnostic payload for [`LibTpuError::HardwareAsicTrapError`] keeping
+/// `size_of::<LibTpuError>() <= 96` under `variant_size_differences = "deny"`.
+#[derive(Debug, Clone, PartialEq, Eq, Display)]
+#[display(
+    "Hardware ASIC trap on device {device_id} core '{core_label}' at PC {faulting_pc:#x} (op='{hlo_op_name}', error_csr={error_data_csr:#x}): {reason}"
+)]
+pub struct HardwareAsicTrapDetail {
+    /// Physical TPU chip ordinal.
+    pub device_id: u32,
+    /// Faulting sequencer core label (`"TC0"`, `"TC1"`, `"SC0"`, `"HBM_ECC"`).
+    pub core_label: String,
+    /// Faulting hardware `PC` GCSR value.
+    pub faulting_pc: u64,
+    /// Raw `SCALAR_PROGRAM_ERROR_DATA`, `VECTOR_PROGRAM_ERROR_DATA`, `SYNC_FLAG_OVERFLOW`, or ECC CSR word.
+    pub error_data_csr: u64,
+    /// Originating HLO/`StableHLO` instruction name resolved via `CompilerMetadata` source map.
+    pub hlo_op_name: String,
+    /// Detailed runtime silicon trap or coroner core-dump latch diagnostic.
+    pub reason: String,
+}
+
+/// Boxed diagnostic payload for [`LibTpuError::PhysicalIciFabricError`] keeping
+/// `size_of::<LibTpuError>() <= 96` under `variant_size_differences = "deny"`.
+#[derive(Debug, Clone, PartialEq, Eq, Display)]
+#[display(
+    "Physical ICI optical fabric error on chip {chip_id} port {port_id} (peer_chip={peer_chip_id}, pcs_csr={pcs_status_csr:#x}, fec_errors={uncorrectable_fec_errors}): {reason}"
+)]
+pub struct PhysicalIciFabricDetail {
+    /// Local physical global chip ID (`GLOBAL_CHIP_ID`).
+    pub chip_id: u32,
+    /// Physical ICI torus port index (`0..6` for `+X, -X, +Y, -Y, +Z, -Z`).
+    pub port_id: u32,
+    /// Target remote physical chip ID.
+    pub peer_chip_id: u32,
+    /// Observed BAR0/GCSR optical `SerDes` PCS/PMA status register value.
+    pub pcs_status_csr: u64,
+    /// Observed uncorrectable CRC/FEC error counter.
+    pub uncorrectable_fec_errors: u64,
+    /// Detailed `SerDes` unlock, FEC/CRC fault, or remote `SyncFlag` RDMA timeout diagnostic.
+    pub reason: String,
+}
+
 /// Structured diagnostic payload attached to a [`LibTpuError`] for `PJRT_Error_ForEachPayload`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ErrorPayload {
@@ -2591,6 +2925,74 @@ pub enum LibTpuError {
     /// Cross-host IEEE-1588 PTP / Optical `OCS` BAR0 `PMU` `XSpace` clock-domain skew budget exceeded (`MultiSlicePtpClockSyncError`).
     #[display("{_0}")]
     MultiSlicePtpClockSyncError(#[error(not(source))] Box<MultiSlicePtpClockSyncDetail>),
+
+    /// Pre-ungated `VFIO` container lease handoff or bare-metal `PXC_CSRS` clock-island verification failure (`PreUngatedSiliconLeaseError`).
+    #[display("{_0}")]
+    PreUngatedSiliconLeaseError(#[error(not(source))] Box<PreUngatedSiliconLeaseDetail>),
+
+    /// `ibv_reg_dmabuf_mr` RDMA NIC-to-BAR2 `dma-buf` peer memory-region registration failure (`RdmaNicDmaBufRegistrationError`).
+    #[display("{_0}")]
+    RdmaNicDmaBufRegistrationError(#[error(not(source))] Box<RdmaNicDmaBufRegistrationDetail>),
+
+    /// Malformed, misaligned, or truncated `Orbax` (`OCDBT` / Zarr v3) zero-copy P2P checkpoint shard (`OrbaxOcdbtCheckpointFormatError`).
+    #[display("{_0}")]
+    OrbaxOcdbtCheckpointFormatError(#[error(not(source))] Box<OrbaxOcdbtCheckpointFormatDetail>),
+
+    /// Fused streaming skinny-`M` or rank-`B` outer-product-into-`AdamW` backward tile validation failure (`FusedBackwardAdamWTileError`).
+    #[display("{_0}")]
+    FusedBackwardAdamWTileError(#[error(not(source))] Box<FusedBackwardAdamWTileDetail>),
+
+    /// Ungated physical `SC0..SC3 <-> TC0/TC1` `TcScOverlapSemaphorePair` asynchronous overlap sync error (`SparseCoreAsyncOverlapSyncError`).
+    #[display("{_0}")]
+    SparseCoreAsyncOverlapSyncError(#[error(not(source))] Box<SparseCoreAsyncOverlapSyncDetail>),
+
+    /// Multi-host (`16`–`256+` chip) optical `OCS` / `MegaScale` DCN pod collective rendezvous error (`MultiHostPodCollectiveRendezvousError`).
+    #[display("{_0}")]
+    MultiHostPodCollectiveRendezvousError(
+        #[error(not(source))] Box<MultiHostPodCollectiveRendezvousDetail>,
+    ),
+
+    /// Physical `TPU7x` (`Ironwood`) `FP4` (`F4E2M1FN`) / `MXFP8` (`F8E8M0FNU`) silicon differential parity failure (`IronwoodHardwareSiliconParityError`).
+    #[display("{_0}")]
+    IronwoodHardwareSiliconParityError(
+        #[error(not(source))] Box<IronwoodHardwareSiliconParityDetail>,
+    ),
+
+    /// Distributed multi-host PTP/`OCS` BAR0 `PMU` `tensorflow.profiler.XSpace` timeline merge error (`MultiHostXSpaceMergeError`).
+    #[display("{_0}")]
+    MultiHostXSpaceMergeError(#[error(not(source))] Box<MultiHostXSpaceMergeDetail>),
+
+    /// Real Linux `/dev/vfio/vfio`, `/dev/vfio/<group>`, `iommufd`, or `VFIO_GROUP_GET_DEVICE_FD` attachment failure (`VfioContainerAttachError`).
+    #[display("{_0}")]
+    VfioContainerAttachError(#[error(not(source))] Box<VfioContainerAttachDetail>),
+
+    /// Real Linux `VFIO_DEVICE_GET_REGION_INFO`, `PCI_COMMAND_MASTER`, or BAR0/BAR2/BAR4 `mmap` failure (`VfioRegionMapError`).
+    #[display("{_0}")]
+    VfioRegionMapError(#[error(not(source))] Box<VfioRegionMapDetail>),
+
+    /// Physical BAR0/BAR2 Host Interface Block (`HIB`), PLL lock, clock/power-island un-gating, or GCSR reset handshake error (`PhysicalHibBringUpError`).
+    #[display("{_0}")]
+    PhysicalHibBringUpError(#[error(not(source))] Box<PhysicalHibBringUpDetail>),
+
+    /// Physical HIB / `TensorCore` HBM DMA descriptor ring timeout, IOVA fault, or alignment error (`PhysicalHbmDmaEngineError`).
+    #[display("{_0}")]
+    PhysicalHbmDmaEngineError(#[error(not(source))] Box<PhysicalHbmDmaEngineDetail>),
+
+    /// Authentic `DeepSea` (`asic_sw.deepsea.*.isa.*`) hardware machine-word bitfield encoding or hazard error (`DeepseaHardwareIsaEncodeError`).
+    #[display("{_0}")]
+    DeepseaHardwareIsaEncodeError(#[error(not(source))] Box<DeepseaHardwareIsaEncodeDetail>),
+
+    /// `TpuCoreProgramProto` `CODE`/`DATA`/`NOBITS` segment overlap, HBM relocation overflow, or runtime ABI mismatch (`ExecutableRelocationSegmentError`).
+    #[display("{_0}")]
+    ExecutableRelocationSegmentError(#[error(not(source))] Box<ExecutableRelocationSegmentDetail>),
+
+    /// Runtime physical `TensorCore` / `SparseCore` program trap, `SyncFlag` overflow, HBM ECC fault, or coroner latch (`HardwareAsicTrapError`).
+    #[display("{_0}")]
+    HardwareAsicTrapError(#[error(not(source))] Box<HardwareAsicTrapDetail>),
+
+    /// Physical optical Inter-Chip Interconnect (`ICI`) `SerDes` PCS/PMA unlock, CRC/FEC fault, or remote `SyncFlag` RDMA failure (`PhysicalIciFabricError`).
+    #[display("{_0}")]
+    PhysicalIciFabricError(#[error(not(source))] Box<PhysicalIciFabricDetail>),
 }
 
 /// Compile-time size guard ensuring `LibTpuError` remains compact (`<= 96` bytes) under
@@ -2737,8 +3139,12 @@ impl LibTpuError {
             | Self::AmxTileConfigurationError(_)
             | Self::MlirDenseResourceBorrowError(_)
             | Self::SafetensorsCheckpointFormatError(_)
+            | Self::OrbaxOcdbtCheckpointFormatError(_)
+            | Self::FusedBackwardAdamWTileError(_)
             | Self::StreamingMlirParameterIngestError(_)
-            | Self::IronwoodMxBlockScaleError(_) => PjrtErrorCode::InvalidArgument,
+            | Self::IronwoodMxBlockScaleError(_)
+            | Self::DeepseaHardwareIsaEncodeError(_)
+            | Self::ExecutableRelocationSegmentError(_) => PjrtErrorCode::InvalidArgument,
             Self::UnsupportedApiVersion { .. }
             | Self::UnimplementedOperation { .. }
             | Self::AbiVersionMismatch(_) => PjrtErrorCode::Unimplemented,
@@ -2764,6 +3170,7 @@ impl LibTpuError {
             | Self::EmbeddingEngineNotInitialized
             | Self::BufferDonationAliasConflict(_)
             | Self::PcieAcsP2pTopologyError(_)
+            | Self::PreUngatedSiliconLeaseError(_)
             | Self::WholeStepTrainingDonationError(_) => PjrtErrorCode::FailedPrecondition,
             Self::ProfilerAlreadyActive => PjrtErrorCode::AlreadyExists,
             Self::OutOfMemory { .. }
@@ -2783,14 +3190,18 @@ impl LibTpuError {
             | Self::MmioOutOfBounds { .. }
             | Self::EmbeddingScatterBoundsError(_)
             | Self::VpuSubnormalCharacterizationError(_)
-            | Self::MultiSlicePtpClockSyncError(_) => PjrtErrorCode::OutOfRange,
+            | Self::IronwoodHardwareSiliconParityError(_)
+            | Self::MultiSlicePtpClockSyncError(_)
+            | Self::MultiHostXSpaceMergeError(_) => PjrtErrorCode::OutOfRange,
             Self::MegascaleBarrierTimeout { .. }
             | Self::SyncFlagTimeout { .. }
             | Self::HardwareRingTimeout { .. }
             | Self::HardwareTimeout { .. }
             | Self::ClockIslandUngateTimeout { .. }
             | Self::OpticalSerdesTrainingTimeout(_)
-            | Self::SparseCoreSiliconQueueTimeout(_) => PjrtErrorCode::DeadlineExceeded,
+            | Self::SparseCoreSiliconQueueTimeout(_)
+            | Self::SparseCoreAsyncOverlapSyncError(_)
+            | Self::MultiHostPodCollectiveRendezvousError(_) => PjrtErrorCode::DeadlineExceeded,
             Self::EccUncorrectableFault { .. } => PjrtErrorCode::DataLoss,
             Self::CoordinationServiceError { status_code, .. } => {
                 PjrtErrorCode::from_raw(*status_code)
@@ -2824,7 +3235,8 @@ impl LibTpuError {
             | Self::PatternFusionError { .. }
             | Self::SparseCoreDispatchFailed { .. }
             | Self::AutotuneFailure { .. }
-            | Self::SymbolExportManifestError(_) => PjrtErrorCode::Internal,
+            | Self::SymbolExportManifestError(_)
+            | Self::HardwareAsicTrapError(_) => PjrtErrorCode::Internal,
             Self::HardwareIoError { .. }
             | Self::EventFdError { .. }
             | Self::SysfsDiscoveryFailed { .. }
@@ -2845,7 +3257,13 @@ impl LibTpuError {
             | Self::HibCommandRingInterruptError(_)
             | Self::SparseCoreHardwareDoorbellError(_)
             | Self::P2pDmaBufTransferError(_)
+            | Self::RdmaNicDmaBufRegistrationError(_)
             | Self::ExternalPjrtProxyLoadFailed(_)
+            | Self::VfioContainerAttachError(_)
+            | Self::VfioRegionMapError(_)
+            | Self::PhysicalHibBringUpError(_)
+            | Self::PhysicalHbmDmaEngineError(_)
+            | Self::PhysicalIciFabricError(_)
             | Self::IoError { .. }
             | Self::IoFailed(_) => PjrtErrorCode::Unavailable,
         }
@@ -2910,7 +3328,9 @@ impl LibTpuError {
             | Self::HardwareTimeout { .. }
             | Self::ClockIslandUngateTimeout { .. }
             | Self::OpticalSerdesTrainingTimeout(_)
-            | Self::SparseCoreSiliconQueueTimeout(_) => 1,
+            | Self::SparseCoreSiliconQueueTimeout(_)
+            | Self::SparseCoreAsyncOverlapSyncError(_)
+            | Self::MultiHostPodCollectiveRendezvousError(_) => 1,
             Self::MegascaleRuntimeFault { error_type, .. } => *error_type,
             Self::CollectiveError { .. }
             | Self::DevicePoisoned { .. }
@@ -2918,7 +3338,8 @@ impl LibTpuError {
             | Self::IciRoutingError { .. }
             | Self::IciHardwareRingCollectiveError(_)
             | Self::OpticalRdmaPodCollectiveError(_)
-            | Self::OpticalOcsTopologyReconfigError(_) => 2,
+            | Self::OpticalOcsTopologyReconfigError(_)
+            | Self::PhysicalIciFabricError(_) => 2,
             Self::HardwareFault { .. }
             | Self::EccUncorrectableFault { .. }
             | Self::HardwareIoError { .. }
@@ -2929,9 +3350,11 @@ impl LibTpuError {
             | Self::PostFlrMicrocodeHandshakeFailed(_)
             | Self::MicrocodeFirmwareDiscoveryError(_)
             | Self::AuthenticatedHibFirmwareError(_)
+            | Self::PreUngatedSiliconLeaseError(_)
             | Self::HugepageH2dStagingError(_)
             | Self::VfioBar2P2pPinningError(_)
             | Self::P2pDmaBufTransferError(_)
+            | Self::RdmaNicDmaBufRegistrationError(_)
             | Self::DmaRingSubmissionError { .. }
             | Self::IciOpticalLinkError { .. }
             | Self::SparseCoreDispatchFailed { .. }
@@ -2942,7 +3365,13 @@ impl LibTpuError {
             | Self::PcieAcsP2pTopologyError(_)
             | Self::HardwarePmuTelemetryError(_)
             | Self::PmuSiliconRingCalibrationError(_)
-            | Self::MultiSlicePtpClockSyncError(_) => 3,
+            | Self::MultiSlicePtpClockSyncError(_)
+            | Self::MultiHostXSpaceMergeError(_)
+            | Self::VfioContainerAttachError(_)
+            | Self::VfioRegionMapError(_)
+            | Self::PhysicalHibBringUpError(_)
+            | Self::PhysicalHbmDmaEngineError(_)
+            | Self::HardwareAsicTrapError(_) => 3,
             _ => 0,
         }
     }
@@ -3064,6 +3493,14 @@ impl LibTpuError {
         use crate::proto::ProtoSchemaMessage as _;
         if status.code == 0 {
             return Ok(());
+        }
+        if let Some(sil_bytes) = status
+            .payload
+            .get("type.googleapis.com/libtpu.ext.deepsea.SiliconErrorEnvelopeProto")
+            && let Ok(env_proto) = crate::proto::SiliconErrorEnvelopeProto::decode_proto(sil_bytes)
+            && let Some(reconstructed) = Self::from_silicon_error_envelope_proto(&env_proto)
+        {
+            return Err(reconstructed);
         }
         if let Some(ms_bytes) = status
             .payload
@@ -3854,7 +4291,255 @@ impl LibTpuError {
                     .into_bytes(),
                 ));
             }
+            Self::PreUngatedSiliconLeaseError(detail) => {
+                out.push(ErrorPayload::new(
+                    String::from("type.googleapis.com/xla.TpuHardwareSequencerPayload"),
+                    format!(
+                        "device={},vfio_fd={},socket={},hib_state={},reason={}",
+                        detail.device_id,
+                        detail.vfio_container_fd,
+                        detail.lease_socket_path,
+                        detail.observed_hib_state,
+                        detail.reason
+                    )
+                    .into_bytes(),
+                ));
+            }
+            Self::RdmaNicDmaBufRegistrationError(detail) => {
+                out.push(ErrorPayload::new(
+                    String::from("type.googleapis.com/xla.TpuDmaErrorPayload"),
+                    format!(
+                        "nic={},tpu_bdf={},fd={},bar2={:#x},len={},reason={}",
+                        detail.nic_device_name,
+                        detail.tpu_bdf,
+                        detail.dmabuf_fd,
+                        detail.bar2_offset,
+                        detail.length_bytes,
+                        detail.reason
+                    )
+                    .into_bytes(),
+                ));
+            }
+            Self::OrbaxOcdbtCheckpointFormatError(detail) => {
+                out.push(ErrorPayload::new(
+                    String::from("type.googleapis.com/xla.TpuDmaErrorPayload"),
+                    format!(
+                        "manifest={},array={},chunk={},expected={},actual={},reason={}",
+                        detail.manifest_path,
+                        detail.array_key,
+                        detail.chunk_index,
+                        detail.expected_bytes,
+                        detail.actual_bytes,
+                        detail.reason
+                    )
+                    .into_bytes(),
+                ));
+            }
+            Self::FusedBackwardAdamWTileError(detail) => {
+                out.push(ErrorPayload::new(
+                    String::from("type.googleapis.com/tensorflow.tpu.CompilationResultProto"),
+                    format!(
+                        "schedule={},m={},k={},n={},master={},reason={}",
+                        detail.schedule_kind,
+                        detail.batch_m,
+                        detail.hidden_k,
+                        detail.hidden_n,
+                        detail.master_dtype,
+                        detail.reason
+                    )
+                    .into_bytes(),
+                ));
+            }
+            Self::SparseCoreAsyncOverlapSyncError(detail) => {
+                out.push(ErrorPayload::new(
+                    String::from("type.googleapis.com/xla.TpuSparseCorePayload"),
+                    format!(
+                        "device={},subcores={:#x},tc_ready={},sc_done={},rows={},reason={}",
+                        detail.device_id,
+                        detail.subcore_mask,
+                        detail.tc_ready_flag,
+                        detail.sc_done_flag,
+                        detail.table_rows,
+                        detail.reason
+                    )
+                    .into_bytes(),
+                ));
+            }
+            Self::MultiHostPodCollectiveRendezvousError(detail) => {
+                out.push(ErrorPayload::new(
+                    String::from(
+                        "type.googleapis.com/xla.megascale.runtime.external.MegaScaleRuntimeError",
+                    ),
+                    format!(
+                        "sku={},host={}/{},chips={},op={},reason={}",
+                        detail.slice_sku,
+                        detail.host_id,
+                        detail.host_count,
+                        detail.chip_count,
+                        detail.collective_op,
+                        detail.reason
+                    )
+                    .into_bytes(),
+                ));
+            }
+            Self::IronwoodHardwareSiliconParityError(detail) => {
+                out.push(ErrorPayload::new(
+                    String::from("type.googleapis.com/xla.TpuVpuPrecisionPayload"),
+                    format!(
+                        "workload={},mx={},block={},diff={},max={},reason={}",
+                        detail.workload_name,
+                        detail.mx_format,
+                        detail.block_size,
+                        detail.observed_max_diff_repr,
+                        detail.allowed_max_diff_repr,
+                        detail.reason
+                    )
+                    .into_bytes(),
+                ));
+            }
+            Self::MultiHostXSpaceMergeError(detail) => {
+                out.push(ErrorPayload::new(
+                    String::from("type.googleapis.com/xla.TpuHardwarePmuPayload"),
+                    format!(
+                        "slice={},hosts={},skew_ns={},budget_ns={},reason={}",
+                        detail.pod_slice_id,
+                        detail.participating_hosts,
+                        detail.worst_skew_ns,
+                        detail.budget_skew_ns,
+                        detail.reason
+                    )
+                    .into_bytes(),
+                ));
+            }
+            Self::VfioContainerAttachError(detail) => {
+                out.push(ErrorPayload::new(
+                    String::from("type.googleapis.com/xla.TpuVfioAttachPayload"),
+                    format!(
+                        "device={},group={},bdf={},step={},errno={:?},reason={}",
+                        detail.device_id,
+                        detail.iommu_group,
+                        detail.pci_bdf,
+                        detail.handshake_step,
+                        detail.os_errno,
+                        detail.reason
+                    )
+                    .into_bytes(),
+                ));
+            }
+            Self::VfioRegionMapError(detail) => {
+                out.push(ErrorPayload::new(
+                    String::from("type.googleapis.com/xla.TpuVfioRegionPayload"),
+                    format!(
+                        "device={},region={},offset={:#x},size={:#x},errno={:?},reason={}",
+                        detail.device_id,
+                        detail.region_index,
+                        detail.region_offset,
+                        detail.region_size,
+                        detail.os_errno,
+                        detail.reason
+                    )
+                    .into_bytes(),
+                ));
+            }
+            Self::PhysicalHibBringUpError(detail) => {
+                out.push(ErrorPayload::new(
+                    String::from("type.googleapis.com/xla.TpuHardwareSequencerPayload"),
+                    format!(
+                        "device={},gen={},stage={},csr={:#x},expected={:#x},observed={:#x},reason={}",
+                        detail.device_id,
+                        detail.generation,
+                        detail.bringup_stage,
+                        detail.csr_offset,
+                        detail.expected_mask,
+                        detail.observed_csr,
+                        detail.reason
+                    )
+                    .into_bytes(),
+                ));
+            }
+            Self::PhysicalHbmDmaEngineError(detail) => {
+                out.push(ErrorPayload::new(
+                    String::from("type.googleapis.com/xla.TpuDmaErrorPayload"),
+                    format!(
+                        "device={},queue={},dir={},iova={:#x},hbm={:#x},status={:#x},reason={}",
+                        detail.device_id,
+                        detail.queue_index,
+                        detail.direction,
+                        detail.host_iova,
+                        detail.physical_hbm_addr,
+                        detail.dma_status_csr,
+                        detail.reason
+                    )
+                    .into_bytes(),
+                ));
+            }
+            Self::DeepseaHardwareIsaEncodeError(detail) => {
+                out.push(ErrorPayload::new(
+                    String::from("type.googleapis.com/tensorflow.tpu.CompilationResultProto"),
+                    format!(
+                        "isa={},pc={},slot={},field={},val={:#x},reason={}",
+                        detail.isa_family,
+                        detail.bundle_pc,
+                        detail.slot_name,
+                        detail.field_name,
+                        detail.offending_value,
+                        detail.reason
+                    )
+                    .into_bytes(),
+                ));
+            }
+            Self::ExecutableRelocationSegmentError(detail) => {
+                out.push(ErrorPayload::new(
+                    String::from("type.googleapis.com/xla.TpuExecutableRelocationPayload"),
+                    format!(
+                        "seg={},abi={},hbm={:#x},bytes={:#x},reason={}",
+                        detail.segment_kind,
+                        detail.observed_base_abi,
+                        detail.hbm_offset,
+                        detail.segment_bytes,
+                        detail.reason
+                    )
+                    .into_bytes(),
+                ));
+            }
+            Self::HardwareAsicTrapError(detail) => {
+                out.push(ErrorPayload::new(
+                    String::from("type.googleapis.com/xla.TpuHardwareFaultPayload"),
+                    format!(
+                        "device={},core={},pc={:#x},csr={:#x},op={},reason={}",
+                        detail.device_id,
+                        detail.core_label,
+                        detail.faulting_pc,
+                        detail.error_data_csr,
+                        detail.hlo_op_name,
+                        detail.reason
+                    )
+                    .into_bytes(),
+                ));
+            }
+            Self::PhysicalIciFabricError(detail) => {
+                out.push(ErrorPayload::new(
+                    String::from("type.googleapis.com/xla.TpuIciLinkPayload"),
+                    format!(
+                        "chip={},port={},peer={},pcs={:#x},fec={},reason={}",
+                        detail.chip_id,
+                        detail.port_id,
+                        detail.peer_chip_id,
+                        detail.pcs_status_csr,
+                        detail.uncorrectable_fec_errors,
+                        detail.reason
+                    )
+                    .into_bytes(),
+                ));
+            }
             _ => {}
+        }
+        if let Some(sil_env) = self.to_silicon_error_envelope_proto() {
+            use crate::proto::ProtoSchemaMessage as _;
+            out.push(ErrorPayload::new(
+                String::from("type.googleapis.com/libtpu.ext.deepsea.SiliconErrorEnvelopeProto"),
+                sil_env.encode_proto(),
+            ));
         }
         out
     }
@@ -5118,6 +5803,248 @@ impl LibTpuError {
         }))
     }
 
+    /// Constructs a [`LibTpuError::PreUngatedSiliconLeaseError`] with an outlined boxed payload.
+    ///
+    /// # Arguments
+    ///
+    /// * `device_id` - Logical TPU device ordinal.
+    /// * `vfio_container_fd` - Inherited `VFIO` container or `/dev/accel*` lease file descriptor.
+    /// * `lease_socket_path` - Unix-domain `SCM_RIGHTS` lease socket path.
+    /// * `observed_hib_state` - Observed BAR0 HIB silicon security posture mnemonic.
+    /// * `reason` - Detailed pre-ungated silicon lease handoff diagnostic.
+    #[cold]
+    #[inline(never)]
+    #[must_use]
+    pub fn pre_ungated_silicon_lease_error(
+        device_id: u32,
+        vfio_container_fd: i32,
+        lease_socket_path: String,
+        observed_hib_state: &'static str,
+        reason: String,
+    ) -> Self {
+        Self::from(Box::new(PreUngatedSiliconLeaseDetail {
+            device_id,
+            vfio_container_fd,
+            lease_socket_path,
+            observed_hib_state,
+            reason,
+        }))
+    }
+
+    /// Constructs a [`LibTpuError::RdmaNicDmaBufRegistrationError`] with an outlined boxed payload.
+    ///
+    /// # Arguments
+    ///
+    /// * `nic_device_name` - `libibverbs` RDMA NIC device name.
+    /// * `tpu_bdf` - Target TPU `PCIe` `domain:bus:device.function` address.
+    /// * `dmabuf_fd` - Exported BAR2 `dma-buf` file descriptor.
+    /// * `bar2_offset` - Byte offset inside the pinned BAR2 HBM aperture.
+    /// * `length_bytes` - Requested memory-region registration byte length.
+    /// * `reason` - Detailed `ibv_reg_dmabuf_mr` registration diagnostic.
+    #[cold]
+    #[inline(never)]
+    #[must_use]
+    pub fn rdma_nic_dmabuf_registration_error(
+        nic_device_name: String,
+        tpu_bdf: String,
+        dmabuf_fd: i32,
+        bar2_offset: u64,
+        length_bytes: u64,
+        reason: String,
+    ) -> Self {
+        Self::from(Box::new(RdmaNicDmaBufRegistrationDetail {
+            nic_device_name,
+            tpu_bdf,
+            dmabuf_fd,
+            bar2_offset,
+            length_bytes,
+            reason,
+        }))
+    }
+
+    /// Constructs a [`LibTpuError::OrbaxOcdbtCheckpointFormatError`] with an outlined boxed payload.
+    ///
+    /// # Arguments
+    ///
+    /// * `manifest_path` - Path to the `Orbax` `manifest.ocdbt` or Zarr v3 directory.
+    /// * `array_key` - Logical Zarr v3 / `Orbax` parameter array key.
+    /// * `chunk_index` - Zero-based chunk ordinal within the sharded array grid.
+    /// * `expected_bytes` - Expected uncompressed byte span of the tensor chunk.
+    /// * `actual_bytes` - Actual available byte span in the backing OCDBT data file.
+    /// * `reason` - Detailed `Orbax` OCDBT / Zarr v3 zero-copy P2P validation diagnostic.
+    #[cold]
+    #[inline(never)]
+    #[must_use]
+    pub fn orbax_ocdbt_checkpoint_format_error(
+        manifest_path: String,
+        array_key: String,
+        chunk_index: u32,
+        expected_bytes: u64,
+        actual_bytes: u64,
+        reason: String,
+    ) -> Self {
+        Self::from(Box::new(OrbaxOcdbtCheckpointFormatDetail {
+            manifest_path,
+            array_key,
+            chunk_index,
+            expected_bytes,
+            actual_bytes,
+            reason,
+        }))
+    }
+
+    /// Constructs a [`LibTpuError::FusedBackwardAdamWTileError`] with an outlined boxed payload.
+    ///
+    /// # Arguments
+    ///
+    /// * `schedule_kind` - Active fused backward+optimizer schedule mnemonic.
+    /// * `batch_m` - Token/batch contraction dimension `M`.
+    /// * `hidden_k` - Input hidden contraction dimension `K`.
+    /// * `hidden_n` - Output projection dimension `N`.
+    /// * `master_dtype` - Master weight element precision (`"f32"` or `"bf16"`).
+    /// * `reason` - Detailed streaming skinny-`M` or outer-product-into-`AdamW` fusion diagnostic.
+    #[cold]
+    #[inline(never)]
+    #[must_use]
+    pub fn fused_backward_adamw_tile_error(
+        schedule_kind: &'static str,
+        batch_m: usize,
+        hidden_k: usize,
+        hidden_n: usize,
+        master_dtype: &'static str,
+        reason: String,
+    ) -> Self {
+        Self::from(Box::new(FusedBackwardAdamWTileDetail {
+            schedule_kind,
+            batch_m,
+            hidden_k,
+            hidden_n,
+            master_dtype,
+            reason,
+        }))
+    }
+
+    /// Constructs a [`LibTpuError::SparseCoreAsyncOverlapSyncError`] with an outlined boxed payload.
+    ///
+    /// # Arguments
+    ///
+    /// * `device_id` - Logical TPU device ordinal.
+    /// * `subcore_mask` - Participating `SC0..SC3` subcore bitmask.
+    /// * `tc_ready_flag` - Hardware `SyncFlag` signaled by `TC0`/`TC1`.
+    /// * `sc_done_flag` - Hardware `SyncFlag` signaled by `SC0..SC3`.
+    /// * `table_rows` - Total vocabulary row count of the donated HBM embedding table.
+    /// * `reason` - Detailed `SC0..SC3 <-> TC0/TC1` asynchronous semaphore overlap diagnostic.
+    #[cold]
+    #[inline(never)]
+    #[must_use]
+    pub fn sparse_core_async_overlap_sync_error(
+        device_id: u32,
+        subcore_mask: u8,
+        tc_ready_flag: u16,
+        sc_done_flag: u16,
+        table_rows: u64,
+        reason: String,
+    ) -> Self {
+        Self::from(Box::new(SparseCoreAsyncOverlapSyncDetail {
+            device_id,
+            subcore_mask,
+            tc_ready_flag,
+            sc_done_flag,
+            table_rows,
+            reason,
+        }))
+    }
+
+    /// Constructs a [`LibTpuError::MultiHostPodCollectiveRendezvousError`] with an outlined boxed payload.
+    ///
+    /// # Arguments
+    ///
+    /// * `slice_sku` - Pod slice accelerator SKU (e.g. `"v4-16"`, `"v5p-64"`).
+    /// * `host_id` - Zero-based worker host rank within the pod slice.
+    /// * `host_count` - Total participating hosts in the pod slice.
+    /// * `chip_count` - Total participating TPU chips across all hosts.
+    /// * `collective_op` - Collective operation mnemonic.
+    /// * `reason` - Detailed optical OCS / `MegaScale` DCN multi-host rendezvous diagnostic.
+    #[cold]
+    #[inline(never)]
+    #[must_use]
+    pub fn multi_host_pod_collective_rendezvous_error(
+        slice_sku: String,
+        host_id: u32,
+        host_count: u32,
+        chip_count: u32,
+        collective_op: &'static str,
+        reason: String,
+    ) -> Self {
+        Self::from(Box::new(MultiHostPodCollectiveRendezvousDetail {
+            slice_sku,
+            host_id,
+            host_count,
+            chip_count,
+            collective_op,
+            reason,
+        }))
+    }
+
+    /// Constructs a [`LibTpuError::IronwoodHardwareSiliconParityError`] with an outlined boxed payload.
+    ///
+    /// # Arguments
+    ///
+    /// * `workload_name` - Differential benchmark workload identifier.
+    /// * `mx_format` - OCP Microscaling format mnemonic.
+    /// * `block_size` - Shared `E8M0` exponent block width (`32` or `64`).
+    /// * `observed_max_diff` - Observed maximum absolute numerical difference.
+    /// * `allowed_max_diff` - Maximum permitted numerical tolerance ceiling.
+    /// * `reason` - Detailed physical `TPU7x` (`Ironwood`) VLIW / VPU parity diagnostic.
+    #[cold]
+    #[inline(never)]
+    #[must_use]
+    pub fn ironwood_hardware_silicon_parity_error(
+        workload_name: String,
+        mx_format: &'static str,
+        block_size: u16,
+        observed_max_diff: f64,
+        allowed_max_diff: f64,
+        reason: String,
+    ) -> Self {
+        Self::from(Box::new(IronwoodHardwareSiliconParityDetail {
+            workload_name,
+            mx_format,
+            block_size,
+            observed_max_diff_repr: format!("{observed_max_diff:.3e}"),
+            allowed_max_diff_repr: format!("{allowed_max_diff:.3e}"),
+            reason,
+        }))
+    }
+
+    /// Constructs a [`LibTpuError::MultiHostXSpaceMergeError`] with an outlined boxed payload.
+    ///
+    /// # Arguments
+    ///
+    /// * `pod_slice_id` - Multi-host pod slice identifier.
+    /// * `participating_hosts` - Number of host `XSpace` protobuf traces being merged.
+    /// * `worst_skew_ns` - Worst observed inter-host PTP/OCS clock skew in nanoseconds.
+    /// * `budget_skew_ns` - Configured maximum allowed `XSpace` alignment skew budget in nanoseconds.
+    /// * `reason` - Detailed distributed `tensorflow.profiler.XSpace` timeline merge diagnostic.
+    #[cold]
+    #[inline(never)]
+    #[must_use]
+    pub fn multi_host_xspace_merge_error(
+        pod_slice_id: u32,
+        participating_hosts: u32,
+        worst_skew_ns: u64,
+        budget_skew_ns: u64,
+        reason: String,
+    ) -> Self {
+        Self::from(Box::new(MultiHostXSpaceMergeDetail {
+            pod_slice_id,
+            participating_hosts,
+            worst_skew_ns,
+            budget_skew_ns,
+            reason,
+        }))
+    }
+
     /// Extracts the canonical gRPC `(status_code, grpc_message)` pair from this [`LibTpuError`].
     #[must_use]
     pub fn grpc_status_and_message(self) -> (i32, String) {
@@ -5132,6 +6059,550 @@ impl LibTpuError {
                 (code, other.to_string())
             }
         }
+    }
+
+    /// Constructs a [`LibTpuError::VfioContainerAttachError`] with a boxed payload.
+    ///
+    /// # Arguments
+    ///
+    /// * `device_id` - Physical TPU chip ordinal.
+    /// * `iommu_group` - Linux `/dev/vfio/<group>` IOMMU group number (`-1` if container failed).
+    /// * `pci_bdf` - `PCIe` BDF address string.
+    /// * `handshake_step` - Failing VFIO attachment step name.
+    /// * `os_errno` - Optional OS `errno`.
+    /// * `reason` - Detailed attachment diagnostic.
+    #[cold]
+    #[inline(never)]
+    #[must_use]
+    pub fn vfio_container_attach_error(
+        device_id: u32,
+        iommu_group: i32,
+        pci_bdf: String,
+        handshake_step: String,
+        os_errno: Option<i32>,
+        reason: String,
+    ) -> Self {
+        Self::from(Box::new(VfioContainerAttachDetail {
+            device_id,
+            iommu_group,
+            pci_bdf,
+            handshake_step,
+            os_errno,
+            reason,
+        }))
+    }
+
+    /// Constructs a [`LibTpuError::VfioRegionMapError`] with a boxed payload.
+    ///
+    /// # Arguments
+    ///
+    /// * `device_id` - Physical TPU chip ordinal.
+    /// * `region_index` - `VFIO_PCI_*_REGION_INDEX` (`0`, `2`, `4`, `7`).
+    /// * `region_offset` - Region byte offset cookie.
+    /// * `region_size` - Region byte length.
+    /// * `os_errno` - Optional OS `errno`.
+    /// * `reason` - Detailed region mapping diagnostic.
+    #[cold]
+    #[inline(never)]
+    #[must_use]
+    pub fn vfio_region_map_error(
+        device_id: u32,
+        region_index: u32,
+        region_offset: u64,
+        region_size: u64,
+        os_errno: Option<i32>,
+        reason: String,
+    ) -> Self {
+        Self::from(Box::new(VfioRegionMapDetail {
+            device_id,
+            region_index,
+            region_offset,
+            region_size,
+            os_errno,
+            reason,
+        }))
+    }
+
+    /// Constructs a [`LibTpuError::PhysicalHibBringUpError`] with a boxed payload.
+    ///
+    /// # Arguments
+    ///
+    /// * `device_id` - Physical TPU chip ordinal.
+    /// * `generation` - Cloud TPU generation string.
+    /// * `bringup_stage` - Failing HIB/PLL/clock-island/GCSR bring-up stage.
+    /// * `csr_offset` - Physical BAR0/BAR2/GCSR byte offset.
+    /// * `expected_mask` - Expected lock/ready bitmask.
+    /// * `observed_csr` - Observed hardware CSR word.
+    /// * `reason` - Detailed bring-up diagnostic.
+    #[cold]
+    #[inline(never)]
+    #[must_use]
+    #[allow(clippy::too_many_arguments)]
+    pub fn physical_hib_bring_up_error(
+        device_id: u32,
+        generation: String,
+        bringup_stage: String,
+        csr_offset: u64,
+        expected_mask: u64,
+        observed_csr: u64,
+        reason: String,
+    ) -> Self {
+        Self::from(Box::new(PhysicalHibBringUpDetail {
+            device_id,
+            generation,
+            bringup_stage,
+            csr_offset,
+            expected_mask,
+            observed_csr,
+            reason,
+        }))
+    }
+
+    /// Constructs a [`LibTpuError::PhysicalHbmDmaEngineError`] with a boxed payload.
+    ///
+    /// # Arguments
+    ///
+    /// * `device_id` - Physical TPU chip ordinal.
+    /// * `queue_index` - Hardware DMA queue index.
+    /// * `direction` - Transfer direction (`"H2D"`, `"D2H"`, `"D2D"`).
+    /// * `host_iova` - Host IOMMU IOVA address.
+    /// * `physical_hbm_addr` - Physical on-package HBM address.
+    /// * `dma_status_csr` - Observed hardware DMA status CSR word.
+    /// * `reason` - Detailed DMA engine fault diagnostic.
+    #[cold]
+    #[inline(never)]
+    #[must_use]
+    #[allow(clippy::too_many_arguments)]
+    pub fn physical_hbm_dma_engine_error(
+        device_id: u32,
+        queue_index: u32,
+        direction: String,
+        host_iova: u64,
+        physical_hbm_addr: u64,
+        dma_status_csr: u64,
+        reason: String,
+    ) -> Self {
+        Self::from(Box::new(PhysicalHbmDmaEngineDetail {
+            device_id,
+            queue_index,
+            direction,
+            host_iova,
+            physical_hbm_addr,
+            dma_status_csr,
+            reason,
+        }))
+    }
+
+    /// Constructs a [`LibTpuError::DeepseaHardwareIsaEncodeError`] with a boxed payload.
+    ///
+    /// # Arguments
+    ///
+    /// * `isa_family` - `DeepSea` ISA family (`"jfc"`, `"pfc"`, `"vfc"`, `"glc"`, `"gfc"`).
+    /// * `bundle_pc` - Zero-based bundle PC.
+    /// * `slot_name` - Functional unit slot name.
+    /// * `field_name` - Bitfield or proto field name.
+    /// * `offending_value` - Out-of-range value or bank index.
+    /// * `reason` - Detailed encoding failure diagnostic.
+    #[cold]
+    #[inline(never)]
+    #[must_use]
+    pub fn deepsea_hardware_isa_encode_error(
+        isa_family: String,
+        bundle_pc: u64,
+        slot_name: String,
+        field_name: String,
+        offending_value: u64,
+        reason: String,
+    ) -> Self {
+        Self::from(Box::new(DeepseaHardwareIsaEncodeDetail {
+            isa_family,
+            bundle_pc,
+            slot_name,
+            field_name,
+            offending_value,
+            reason,
+        }))
+    }
+
+    /// Constructs a [`LibTpuError::ExecutableRelocationSegmentError`] with a boxed payload.
+    ///
+    /// # Arguments
+    ///
+    /// * `segment_kind` - Segment type (`"CODE"`, `"DATA"`, `"NOBITS"`, `"ABI"`).
+    /// * `observed_base_abi` - Observed `base_abi_version`.
+    /// * `hbm_offset` - Target HBM or memory segment offset.
+    /// * `segment_bytes` - Segment byte length.
+    /// * `reason` - Detailed relocation or ABI diagnostic.
+    #[cold]
+    #[inline(never)]
+    #[must_use]
+    pub fn executable_relocation_segment_error(
+        segment_kind: String,
+        observed_base_abi: u32,
+        hbm_offset: u64,
+        segment_bytes: u64,
+        reason: String,
+    ) -> Self {
+        Self::from(Box::new(ExecutableRelocationSegmentDetail {
+            segment_kind,
+            observed_base_abi,
+            hbm_offset,
+            segment_bytes,
+            reason,
+        }))
+    }
+
+    /// Constructs a [`LibTpuError::HardwareAsicTrapError`] with a boxed payload.
+    ///
+    /// # Arguments
+    ///
+    /// * `device_id` - Physical TPU chip ordinal.
+    /// * `core_label` - Faulting hardware core label (`"TC0"`, `"TC1"`, `"SC0"`, `"HBM_ECC"`).
+    /// * `faulting_pc` - Faulting hardware `PC` CSR value.
+    /// * `error_data_csr` - Raw hardware error CSR value.
+    /// * `hlo_op_name` - Originating HLO/`StableHLO` op name from `CompilerMetadata`.
+    /// * `reason` - Detailed hardware trap diagnostic.
+    #[cold]
+    #[inline(never)]
+    #[must_use]
+    pub fn hardware_asic_trap_error(
+        device_id: u32,
+        core_label: String,
+        faulting_pc: u64,
+        error_data_csr: u64,
+        hlo_op_name: String,
+        reason: String,
+    ) -> Self {
+        Self::from(Box::new(HardwareAsicTrapDetail {
+            device_id,
+            core_label,
+            faulting_pc,
+            error_data_csr,
+            hlo_op_name,
+            reason,
+        }))
+    }
+
+    /// Constructs a [`LibTpuError::PhysicalIciFabricError`] with a boxed payload.
+    ///
+    /// # Arguments
+    ///
+    /// * `chip_id` - Local physical global chip ID.
+    /// * `port_id` - Physical ICI torus port index (`0..6`).
+    /// * `peer_chip_id` - Target remote physical chip ID.
+    /// * `pcs_status_csr` - Observed optical `SerDes` PCS/PMA status CSR.
+    /// * `uncorrectable_fec_errors` - Uncorrectable CRC/FEC error counter.
+    /// * `reason` - Detailed optical ICI link or remote `SyncFlag` RDMA diagnostic.
+    #[cold]
+    #[inline(never)]
+    #[must_use]
+    pub fn physical_ici_fabric_error(
+        chip_id: u32,
+        port_id: u32,
+        peer_chip_id: u32,
+        pcs_status_csr: u64,
+        uncorrectable_fec_errors: u64,
+        reason: String,
+    ) -> Self {
+        Self::from(Box::new(PhysicalIciFabricDetail {
+            chip_id,
+            port_id,
+            peer_chip_id,
+            pcs_status_csr,
+            uncorrectable_fec_errors,
+            reason,
+        }))
+    }
+
+    /// Encodes real-silicon [`LibTpuError`] variants losslessly into [`crate::proto::SiliconErrorEnvelopeProto`].
+    #[cold]
+    #[inline(never)]
+    #[must_use]
+    pub fn to_silicon_error_envelope_proto(
+        &self,
+    ) -> Option<crate::proto::SiliconErrorEnvelopeProto> {
+        let pjrt_code = self.error_code().as_raw();
+        match self {
+            Self::VfioContainerAttachError(d) => Some(crate::proto::SiliconErrorEnvelopeProto {
+                variant_tag: String::from("VfioContainerAttachError"),
+                pjrt_code,
+                device_or_chip_id: d.device_id,
+                fd_or_group: d.iommu_group,
+                subsystem: d.pci_bdf.clone(),
+                context_label: d.handshake_step.clone(),
+                reason: d.reason.clone(),
+                os_errno: d.os_errno.unwrap_or(0),
+                has_os_errno: d.os_errno.is_some(),
+                ..crate::proto::SiliconErrorEnvelopeProto::default()
+            }),
+            Self::VfioRegionMapError(d) => Some(crate::proto::SiliconErrorEnvelopeProto {
+                variant_tag: String::from("VfioRegionMapError"),
+                pjrt_code,
+                device_or_chip_id: d.device_id,
+                region_or_port: d.region_index,
+                primary_addr: d.region_offset,
+                secondary_addr: d.region_size,
+                reason: d.reason.clone(),
+                os_errno: d.os_errno.unwrap_or(0),
+                has_os_errno: d.os_errno.is_some(),
+                ..crate::proto::SiliconErrorEnvelopeProto::default()
+            }),
+            Self::PhysicalHibBringUpError(d) => Some(crate::proto::SiliconErrorEnvelopeProto {
+                variant_tag: String::from("PhysicalHibBringUpError"),
+                pjrt_code,
+                device_or_chip_id: d.device_id,
+                primary_addr: d.csr_offset,
+                expected_or_mask: d.expected_mask,
+                observed_or_csr: d.observed_csr,
+                subsystem: d.generation.clone(),
+                context_label: d.bringup_stage.clone(),
+                reason: d.reason.clone(),
+                ..crate::proto::SiliconErrorEnvelopeProto::default()
+            }),
+            Self::PhysicalHbmDmaEngineError(d) => Some(crate::proto::SiliconErrorEnvelopeProto {
+                variant_tag: String::from("PhysicalHbmDmaEngineError"),
+                pjrt_code,
+                device_or_chip_id: d.device_id,
+                region_or_port: d.queue_index,
+                primary_addr: d.host_iova,
+                secondary_addr: d.physical_hbm_addr,
+                observed_or_csr: d.dma_status_csr,
+                context_label: d.direction.clone(),
+                reason: d.reason.clone(),
+                ..crate::proto::SiliconErrorEnvelopeProto::default()
+            }),
+            Self::DeepseaHardwareIsaEncodeError(d) => {
+                Some(crate::proto::SiliconErrorEnvelopeProto {
+                    variant_tag: String::from("DeepseaHardwareIsaEncodeError"),
+                    pjrt_code,
+                    primary_addr: d.bundle_pc,
+                    observed_or_csr: d.offending_value,
+                    subsystem: d.isa_family.clone(),
+                    context_label: d.slot_name.clone(),
+                    hlo_op_name: d.field_name.clone(),
+                    reason: d.reason.clone(),
+                    ..crate::proto::SiliconErrorEnvelopeProto::default()
+                })
+            }
+            Self::ExecutableRelocationSegmentError(d) => {
+                Some(crate::proto::SiliconErrorEnvelopeProto {
+                    variant_tag: String::from("ExecutableRelocationSegmentError"),
+                    pjrt_code,
+                    region_or_port: d.observed_base_abi,
+                    primary_addr: d.hbm_offset,
+                    secondary_addr: d.segment_bytes,
+                    context_label: d.segment_kind.clone(),
+                    reason: d.reason.clone(),
+                    ..crate::proto::SiliconErrorEnvelopeProto::default()
+                })
+            }
+            Self::HardwareAsicTrapError(d) => Some(crate::proto::SiliconErrorEnvelopeProto {
+                variant_tag: String::from("HardwareAsicTrapError"),
+                pjrt_code,
+                device_or_chip_id: d.device_id,
+                primary_addr: d.faulting_pc,
+                observed_or_csr: d.error_data_csr,
+                context_label: d.core_label.clone(),
+                hlo_op_name: d.hlo_op_name.clone(),
+                reason: d.reason.clone(),
+                ..crate::proto::SiliconErrorEnvelopeProto::default()
+            }),
+            Self::PhysicalIciFabricError(d) => Some(crate::proto::SiliconErrorEnvelopeProto {
+                variant_tag: String::from("PhysicalIciFabricError"),
+                pjrt_code,
+                device_or_chip_id: d.chip_id,
+                region_or_port: d.port_id,
+                primary_addr: u64::from(d.peer_chip_id),
+                expected_or_mask: d.uncorrectable_fec_errors,
+                observed_or_csr: d.pcs_status_csr,
+                reason: d.reason.clone(),
+                ..crate::proto::SiliconErrorEnvelopeProto::default()
+            }),
+            _ => None,
+        }
+    }
+
+    /// Reconstructs a real-silicon [`LibTpuError`] variant losslessly from [`crate::proto::SiliconErrorEnvelopeProto`].
+    ///
+    /// # Arguments
+    ///
+    /// * `env` - Decoded [`crate::proto::SiliconErrorEnvelopeProto`] payload.
+    #[cold]
+    #[inline(never)]
+    #[must_use]
+    pub fn from_silicon_error_envelope_proto(
+        env: &crate::proto::SiliconErrorEnvelopeProto,
+    ) -> Option<Self> {
+        let opt_errno = env.has_os_errno.then_some(env.os_errno);
+        match env.variant_tag.as_str() {
+            "VfioContainerAttachError" => Some(Self::vfio_container_attach_error(
+                env.device_or_chip_id,
+                env.fd_or_group,
+                env.subsystem.clone(),
+                env.context_label.clone(),
+                opt_errno,
+                env.reason.clone(),
+            )),
+            "VfioRegionMapError" => Some(Self::vfio_region_map_error(
+                env.device_or_chip_id,
+                env.region_or_port,
+                env.primary_addr,
+                env.secondary_addr,
+                opt_errno,
+                env.reason.clone(),
+            )),
+            "PhysicalHibBringUpError" => Some(Self::physical_hib_bring_up_error(
+                env.device_or_chip_id,
+                env.subsystem.clone(),
+                env.context_label.clone(),
+                env.primary_addr,
+                env.expected_or_mask,
+                env.observed_or_csr,
+                env.reason.clone(),
+            )),
+            "PhysicalHbmDmaEngineError" => Some(Self::physical_hbm_dma_engine_error(
+                env.device_or_chip_id,
+                env.region_or_port,
+                env.context_label.clone(),
+                env.primary_addr,
+                env.secondary_addr,
+                env.observed_or_csr,
+                env.reason.clone(),
+            )),
+            "DeepseaHardwareIsaEncodeError" => Some(Self::deepsea_hardware_isa_encode_error(
+                env.subsystem.clone(),
+                env.primary_addr,
+                env.context_label.clone(),
+                env.hlo_op_name.clone(),
+                env.observed_or_csr,
+                env.reason.clone(),
+            )),
+            "ExecutableRelocationSegmentError" => Some(Self::executable_relocation_segment_error(
+                env.context_label.clone(),
+                env.region_or_port,
+                env.primary_addr,
+                env.secondary_addr,
+                env.reason.clone(),
+            )),
+            "HardwareAsicTrapError" => Some(Self::hardware_asic_trap_error(
+                env.device_or_chip_id,
+                env.context_label.clone(),
+                env.primary_addr,
+                env.observed_or_csr,
+                env.hlo_op_name.clone(),
+                env.reason.clone(),
+            )),
+            "PhysicalIciFabricError" => Some(Self::physical_ici_fabric_error(
+                env.device_or_chip_id,
+                env.region_or_port,
+                u32::try_from(env.primary_addr).unwrap_or(u32::MAX),
+                env.observed_or_csr,
+                env.expected_or_mask,
+                env.reason.clone(),
+            )),
+            _ => None,
+        }
+    }
+
+    /// Converts this [`LibTpuError`] into a wire-compatible `0.0.54` [`crate::proto::MegascaleErrorDigestEventProto`].
+    #[cold]
+    #[inline(never)]
+    #[must_use]
+    pub fn to_megascale_error_digest_event_proto(
+        &self,
+    ) -> crate::proto::MegascaleErrorDigestEventProto {
+        use crate::proto::ProtoSchemaMessage as _;
+        let potential_cause = self.to_silicon_error_envelope_proto().map_or_else(
+            || {
+                format!(
+                    "pjrt_code:{}:{}",
+                    self.error_code().as_raw(),
+                    self.category()
+                )
+            },
+            |sil_env| {
+                let encoded = sil_env.encode_proto();
+                let mut hex_buf = String::with_capacity(encoded.len() * 2 + 16);
+                hex_buf.push_str("silicon_env:");
+                for byte in encoded {
+                    use std::fmt::Write as _;
+                    let _ = write!(hex_buf, "{byte:02x}");
+                }
+                hex_buf
+            },
+        );
+        crate::proto::MegascaleErrorDigestEventProto {
+            metadata: Some(crate::proto::MegascaleErrorDigestEventMetadataProto {
+                first_error_type: self.error_code().to_string(),
+            }),
+            payload: Some(crate::proto::MegascaleErrorDigestEventPayloadProto {
+                potential_cause,
+                potential_culprit_workers: Vec::new(),
+                faulty_network_links: Vec::new(),
+                error_messages: Vec::new(),
+                first_error_timestamp_ms: 0,
+                formatted_digest: self.to_string(),
+            }),
+        }
+    }
+
+    /// Reconstructs a [`LibTpuError`] bijectively from a `0.0.54` [`crate::proto::MegascaleErrorDigestEventProto`].
+    ///
+    /// # Arguments
+    ///
+    /// * `event` - Decoded `MegascaleErrorDigestEventProto` record.
+    ///
+    /// # Errors
+    ///
+    /// Returns the reconstructed [`LibTpuError`] when `event.payload` describes a fault, or `Ok(())` when empty.
+    #[cold]
+    #[inline(never)]
+    pub fn from_megascale_error_digest_event_proto(
+        event: &crate::proto::MegascaleErrorDigestEventProto,
+    ) -> Result<(), Self> {
+        use crate::proto::ProtoSchemaMessage as _;
+        let Some(payload) = &event.payload else {
+            return Ok(());
+        };
+        if let Some(hex_str) = payload.potential_cause.strip_prefix("silicon_env:") {
+            let mut raw = Vec::with_capacity(hex_str.len() / 2);
+            let bytes = hex_str.as_bytes();
+            let mut idx = 0;
+            let mut hex_ok = bytes.len() % 2 == 0;
+            while hex_ok && idx + 1 < bytes.len() {
+                let hi = (bytes.get(idx).copied().unwrap_or(b'z') as char).to_digit(16);
+                let lo = (bytes.get(idx + 1).copied().unwrap_or(b'z') as char).to_digit(16);
+                if let (Some(h), Some(l)) = (hi, lo) {
+                    #[allow(clippy::cast_possible_truncation)]
+                    raw.push(((h << 4) | l) as u8);
+                } else {
+                    hex_ok = false;
+                }
+                idx += 2;
+            }
+            if hex_ok
+                && let Ok(env_pb) = crate::proto::SiliconErrorEnvelopeProto::decode_proto(&raw)
+                && let Some(err) = Self::from_silicon_error_envelope_proto(&env_pb)
+            {
+                return Err(err);
+            }
+        }
+        let summary = if payload.formatted_digest.is_empty() {
+            String::from("MegascaleErrorDigestEvent fault")
+        } else {
+            payload.formatted_digest.clone()
+        };
+        let is_hang = event
+            .metadata
+            .as_ref()
+            .is_some_and(|m| m.first_error_type == "DEADLINE_EXCEEDED");
+        Err(Self::MegascaleRuntimeFault {
+            slice_id: 0,
+            task_id: 0,
+            error_type: if is_hang { 1 } else { 2 },
+            hang_error_type: i32::from(is_hang),
+            message: summary,
+        })
     }
 }
 
@@ -6674,7 +8145,321 @@ mod tests {
                 ),
                 PjrtErrorCode::OutOfRange,
             ),
+            (
+                LibTpuError::pre_ungated_silicon_lease_error(
+                    0,
+                    -1,
+                    String::from("/var/run/libtpu/vfio_lease.sock"),
+                    "hypervisor_gated_guest_vm",
+                    String::from("SCM_RIGHTS lease socket absent or clock islands gated"),
+                ),
+                PjrtErrorCode::FailedPrecondition,
+            ),
+            (
+                LibTpuError::rdma_nic_dmabuf_registration_error(
+                    String::from("mlx5_0"),
+                    String::from("0000:84:00.0"),
+                    12,
+                    0x0020_0000,
+                    67_108_864,
+                    String::from("ibv_reg_dmabuf_mr rejected peer BAR2 aperture"),
+                ),
+                PjrtErrorCode::Unavailable,
+            ),
+            (
+                LibTpuError::orbax_ocdbt_checkpoint_format_error(
+                    String::from("/mnt/nvme/ckpt/manifest.ocdbt"),
+                    String::from("params.layers_0.w_qkv"),
+                    2,
+                    134_217_728,
+                    4096,
+                    String::from("OCDBT leaf chunk span truncated before end of zarr tile"),
+                ),
+                PjrtErrorCode::InvalidArgument,
+            ),
+            (
+                LibTpuError::fused_backward_adamw_tile_error(
+                    "streaming_outer_product_fp32_master",
+                    4,
+                    16384,
+                    16384,
+                    "f32",
+                    String::from("moment tensor shape does not match master parameter"),
+                ),
+                PjrtErrorCode::InvalidArgument,
+            ),
+            (
+                LibTpuError::sparse_core_async_overlap_sync_error(
+                    0,
+                    0x0F,
+                    2,
+                    5,
+                    16_777_216,
+                    String::from("SC0..SC3 completion semaphore timed out waiting on TC0"),
+                ),
+                PjrtErrorCode::DeadlineExceeded,
+            ),
+            (
+                LibTpuError::multi_host_pod_collective_rendezvous_error(
+                    String::from("v5p-16"),
+                    1,
+                    2,
+                    8,
+                    "all_reduce",
+                    String::from("peer host rank 0 rendezvous barrier deadline exceeded"),
+                ),
+                PjrtErrorCode::DeadlineExceeded,
+            ),
+            (
+                LibTpuError::ironwood_hardware_silicon_parity_error(
+                    String::from("ironwood_mxfp4_megatron_dot"),
+                    "mxfp4_e2m1_e8m0",
+                    32,
+                    9.5e-6,
+                    2.5e-6,
+                    String::from("MXFP4 E8M0 shared exponent rounding exceeded tolerance"),
+                ),
+                PjrtErrorCode::OutOfRange,
+            ),
+            (
+                LibTpuError::multi_host_xspace_merge_error(
+                    0,
+                    4,
+                    840,
+                    50,
+                    String::from("inter-host PTP clock drift exceeded 50ns XSpace merge budget"),
+                ),
+                PjrtErrorCode::OutOfRange,
+            ),
+            (
+                LibTpuError::vfio_container_attach_error(
+                    0,
+                    3,
+                    String::from("0000:00:04.0"),
+                    String::from("VFIO_SET_IOMMU"),
+                    Some(1),
+                    String::from("VFIO_TYPE1v2_IOMMU permission denied"),
+                ),
+                PjrtErrorCode::Unavailable,
+            ),
+            (
+                LibTpuError::vfio_region_map_error(
+                    0,
+                    2,
+                    0x1000_0000,
+                    0x8000_0000,
+                    None,
+                    String::from("BAR2 mmap returned MAP_FAILED"),
+                ),
+                PjrtErrorCode::Unavailable,
+            ),
+            (
+                LibTpuError::physical_hib_bring_up_error(
+                    0,
+                    String::from("v6e"),
+                    String::from("pll_lock"),
+                    0x0001_0108,
+                    0x1F,
+                    0x01,
+                    String::from("PLL lock mask did not converge before deadline"),
+                ),
+                PjrtErrorCode::Unavailable,
+            ),
+            (
+                LibTpuError::physical_hbm_dma_engine_error(
+                    0,
+                    0,
+                    String::from("H2D"),
+                    0x0040_0000,
+                    0x0100_0000,
+                    0xDEAD_0010,
+                    String::from("HIB DMA queue 0 IOVA page fault"),
+                ),
+                PjrtErrorCode::Unavailable,
+            ),
+            (
+                LibTpuError::deepsea_hardware_isa_encode_error(
+                    String::from("glc"),
+                    14,
+                    String::from("vector_alu_0"),
+                    String::from("vreg_dst"),
+                    128,
+                    String::from("vreg index 128 exceeds 6-bit register bank encoding"),
+                ),
+                PjrtErrorCode::InvalidArgument,
+            ),
+            (
+                LibTpuError::executable_relocation_segment_error(
+                    String::from("CODE"),
+                    165,
+                    0x0100_0000,
+                    65_536,
+                    String::from("base_abi_version 165 != required 167"),
+                ),
+                PjrtErrorCode::InvalidArgument,
+            ),
+            (
+                LibTpuError::hardware_asic_trap_error(
+                    0,
+                    String::from("TC0"),
+                    0x0000_0440,
+                    0x0000_0081,
+                    String::from("dot_general.12"),
+                    String::from("SCALAR_PROGRAM_ERROR_DATA asserted illegal instruction trap"),
+                ),
+                PjrtErrorCode::Internal,
+            ),
+            (
+                LibTpuError::physical_ici_fabric_error(
+                    0,
+                    2,
+                    1,
+                    0x0000_0004,
+                    19,
+                    String::from("optical SerDes PCS lane alignment lost on +Y port"),
+                ),
+                PjrtErrorCode::Unavailable,
+            ),
         ];
+
+        // Verify exact bijective round-trip for all 8 real-silicon variants across StatusProto,
+        // TpuCoreStatus, SiliconErrorEnvelopeProto, and MegascaleErrorDigestEventProto.
+        let silicon_variants = [
+            LibTpuError::vfio_container_attach_error(
+                0,
+                2,
+                String::from("0000:00:04.0"),
+                String::from("VFIO_GROUP_GET_DEVICE_FD"),
+                Some(16),
+                String::from("device group busy"),
+            ),
+            LibTpuError::vfio_region_map_error(
+                1,
+                0,
+                0,
+                0x0400_0000,
+                Some(12),
+                String::from("BAR0 mmap ENOMEM"),
+            ),
+            LibTpuError::physical_hib_bring_up_error(
+                0,
+                String::from("v5p"),
+                String::from("clock_island_ungate"),
+                0x0001_0118,
+                0x3F,
+                0x1F,
+                String::from("SparseCore island remained gated"),
+            ),
+            LibTpuError::physical_hbm_dma_engine_error(
+                2,
+                1,
+                String::from("D2H"),
+                0x0080_0000,
+                0x0200_0000,
+                0x0000_0008,
+                String::from("HIB D2H descriptor ring timeout"),
+            ),
+            LibTpuError::deepsea_hardware_isa_encode_error(
+                String::from("vfc"),
+                7,
+                String::from("scalar_alu_1"),
+                String::from("sreg_src0"),
+                64,
+                String::from("out-of-range scalar register"),
+            ),
+            LibTpuError::executable_relocation_segment_error(
+                String::from("DATA"),
+                167,
+                0x0200_0000,
+                131_072,
+                String::from("DATA segment overlaps CODE segment"),
+            ),
+            LibTpuError::hardware_asic_trap_error(
+                3,
+                String::from("SC0"),
+                0x0000_0120,
+                0x0000_0002,
+                String::from("sparse_gather.4"),
+                String::from("SYNC_FLAG_OVERFLOW_REMOTE_ERROR_DATA trap"),
+            ),
+            LibTpuError::physical_ici_fabric_error(
+                1,
+                4,
+                3,
+                0x0000_0000,
+                7,
+                String::from("uncorrectable ICI FEC syndrome"),
+            ),
+        ];
+        for sil_err in &silicon_variants {
+            assert!(sil_err.payloads().len() >= 3);
+            let status_pb = sil_err.to_status_proto();
+            assert_eq!(
+                LibTpuError::from_status_proto(&status_pb),
+                Err(sil_err.clone())
+            );
+            let core_st = crate::driver::TpuCoreStatus::from_error(sil_err.clone());
+            assert_eq!(core_st.to_result(), Err(sil_err.clone()));
+            let digest_ev = sil_err.to_megascale_error_digest_event_proto();
+            assert_eq!(
+                LibTpuError::from_megascale_error_digest_event_proto(&digest_ev),
+                Err(sil_err.clone())
+            );
+        }
+        assert!(crate::driver::TpuCoreStatus::ok().to_result().is_ok());
+        let mut raw_core_st = crate::driver::TpuCoreStatus::new(14, String::from("unavail"));
+        raw_core_st.error = None;
+        assert!(raw_core_st.to_result().is_err());
+        assert!(
+            LibTpuError::from_silicon_error_envelope_proto(
+                &crate::proto::SiliconErrorEnvelopeProto {
+                    variant_tag: String::from("UnknownTag"),
+                    ..crate::proto::SiliconErrorEnvelopeProto::default()
+                }
+            )
+            .is_none()
+        );
+        assert!(
+            LibTpuError::from_megascale_error_digest_event_proto(
+                &crate::proto::MegascaleErrorDigestEventProto::default()
+            )
+            .is_ok()
+        );
+        let non_sil_digest =
+            LibTpuError::NullPointer { parameter: "p" }.to_megascale_error_digest_event_proto();
+        assert!(LibTpuError::from_megascale_error_digest_event_proto(&non_sil_digest).is_err());
+        let hang_digest = LibTpuError::SyncFlagTimeout {
+            device_id: 0,
+            sync_flag_id: 1,
+            expected_value: 2,
+            actual_value: 1,
+        }
+        .to_megascale_error_digest_event_proto();
+        assert!(LibTpuError::from_megascale_error_digest_event_proto(&hang_digest).is_err());
+        let bad_hex_digest = crate::proto::MegascaleErrorDigestEventProto {
+            metadata: None,
+            payload: Some(crate::proto::MegascaleErrorDigestEventPayloadProto {
+                potential_cause: String::from("silicon_env:zz00"),
+                ..crate::proto::MegascaleErrorDigestEventPayloadProto::default()
+            }),
+        };
+        assert!(LibTpuError::from_megascale_error_digest_event_proto(&bad_hex_digest).is_err());
+        for cause in [
+            String::from("silicon_env:a"),
+            String::from("silicon_env:0z00"),
+            String::from("silicon_env:ffff"),
+            String::from("silicon_env:"),
+        ] {
+            let ev = crate::proto::MegascaleErrorDigestEventProto {
+                metadata: None,
+                payload: Some(crate::proto::MegascaleErrorDigestEventPayloadProto {
+                    potential_cause: cause,
+                    formatted_digest: String::new(),
+                    ..crate::proto::MegascaleErrorDigestEventPayloadProto::default()
+                }),
+            };
+            assert!(LibTpuError::from_megascale_error_digest_event_proto(&ev).is_err());
+        }
 
         assert!(LibTpuError::from_status_proto(&crate::proto::StatusProto::default()).is_ok());
         assert!(
@@ -6690,6 +8475,28 @@ mod tests {
             actual_value: 1,
         };
         assert_eq!(hang_err.to_megascale_runtime_error_proto().error_type, 1);
+
+        let mut corrupt_sil_status = crate::proto::StatusProto {
+            code: 13,
+            message: String::from("corrupt silicon envelope fallback"),
+            payload: std::collections::BTreeMap::new(),
+        };
+        corrupt_sil_status.payload.insert(
+            String::from("type.googleapis.com/libtpu.ext.deepsea.SiliconErrorEnvelopeProto"),
+            vec![0xFF],
+        );
+        assert!(LibTpuError::from_status_proto(&corrupt_sil_status).is_err());
+
+        let mut empty_sil_status = crate::proto::StatusProto {
+            code: 13,
+            message: String::from("empty silicon envelope fallback"),
+            payload: std::collections::BTreeMap::new(),
+        };
+        empty_sil_status.payload.insert(
+            String::from("type.googleapis.com/libtpu.ext.deepsea.SiliconErrorEnvelopeProto"),
+            Vec::new(),
+        );
+        assert!(LibTpuError::from_status_proto(&empty_sil_status).is_err());
 
         let mut corrupt_ms_status = crate::proto::StatusProto {
             code: 13,

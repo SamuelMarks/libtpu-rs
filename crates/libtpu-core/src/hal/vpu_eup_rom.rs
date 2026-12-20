@@ -703,9 +703,16 @@ pub fn eval_expm1_with_profile_f32(profile: VpuTranscendentalProfile, x: f32) ->
     if x < -18.0_f32 {
         return -1.0_f32;
     }
-    if profile == VpuTranscendentalProfile::V5pHardwareEup && x.abs() <= 0.1875_f32 {
+    if matches!(
+        profile,
+        VpuTranscendentalProfile::V4V5eHardwareEup | VpuTranscendentalProfile::V5pHardwareEup
+    ) && x.abs() <= 0.3125_f32
+    {
         let x2 = x * x;
-        return x + 0.5_f32 * x2 + x2 * (x * (1.0_f32 / 6.0_f32) + x2 * (1.0_f32 / 24.0_f32));
+        return x
+            + 0.5_f32 * x2
+            + x2 * (x * (1.0_f32 / 6.0_f32)
+                + x2 * ((1.0_f32 / 24.0_f32) + x * (1.0_f32 / 120.0_f32)));
     }
     if x.abs() < 1.0e-3_f32 {
         return x + 0.5_f32 * x * x;
@@ -5133,7 +5140,7 @@ const V5P_EUP_TANH_QUAD_256: [[f32; 3]; 256] = [
         f32::from_bits(0xB986_F8F8),
     ],
     [
-        f32::from_bits(0x3F54_6DE6),
+        f32::from_bits(0x3F54_6DD3),
         f32::from_bits(0x3C1F_6C88),
         f32::from_bits(0xB981_A9E8),
     ],

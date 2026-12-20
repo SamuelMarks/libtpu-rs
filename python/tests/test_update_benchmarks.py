@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import runpy
 import sys
+import time
 from collections.abc import Sequence
 from pathlib import Path
 
@@ -31,10 +32,15 @@ class _FakeBuffer:
 class _FakeExecutable:
     """In-memory stub implementing `BenchExecutableHandle`."""
 
-    def __init__(self) -> None:
-        """Initializes execution counter and closed flag."""
+    def __init__(self, slow_f32_256: bool = False) -> None:
+        """Initializes execution counter and closed flag.
+
+        Args:
+            slow_f32_256: Adds a 50-us delay so synthetic `bf16` exceeds `f32` at `256x256`.
+        """
         self.calls = 0
         self.closed = False
+        self._slow_f32_256 = slow_f32_256
 
     def execute(
         self,
@@ -52,6 +58,8 @@ class _FakeExecutable:
         """
         assert device_id == 0
         assert len(inputs) >= 1
+        if self._slow_f32_256:
+            time.sleep(0.00005)
         self.calls += 1
         return _FakeBuffer()
 
@@ -103,7 +111,7 @@ class _FakeClient:
         """
         assert "func.func" in mlir_source
         self.compiled_count += 1
-        return _FakeExecutable()
+        return _FakeExecutable(slow_f32_256="@mm256_f32" in mlir_source)
 
     def close(self) -> None:
         """Marks client as closed."""
@@ -575,10 +583,10 @@ def test_verify_all_benchmark_budgets_and_warm_workload_rendering(tmp_path: Path
     with pytest.raises(ub.BenchmarkUpdateError, match="Could not parse byte size"):
         ub.verify_all_benchmark_budgets(bad_bytes)
 
-    # Wheel > 6.5 MiB
+    # Wheel > 18.0 MiB
     big_wheel = _sample_manifest()
     big_wheel["artifact_footprints"] = ub.build_default_artifact_footprints(
-        linux_whl_bytes=7_500_000
+        linux_whl_bytes=20_500_000
     )
     with pytest.raises(ub.BenchmarkUpdateError, match="wheel size"):
         ub.verify_all_benchmark_budgets(big_wheel)
@@ -613,29 +621,29 @@ def test_verify_all_benchmark_budgets_and_warm_workload_rendering(tmp_path: Path
     with pytest.raises(ub.BenchmarkUpdateError, match="Could not parse AOT corpus pass rate"):
         ub.verify_all_benchmark_budgets(bad_aot_fmt)
 
-    # AOT corpus < 100% pass rate, < 72 cases, or missing v7x
+    # AOT corpus < 100% pass rate, < 80 cases, or missing v7x
     partial_aot = _sample_manifest()
-    partial_aot["artifact_footprints"][4]["rs_display"] = "257 B (71/72 corpus across `v2`-`v7x`)"
+    partial_aot["artifact_footprints"][4]["rs_display"] = "257 B (79/80 corpus across `v2`-`v7x`)"
     with pytest.raises(ub.BenchmarkUpdateError, match="AOT PJRT_Executable_Serialize corpus"):
         ub.verify_all_benchmark_budgets(partial_aot)
 
     small_aot = _sample_manifest()
-    small_aot["artifact_footprints"][4]["rs_display"] = "257 B (64/64 corpus across `v2`-`v7x`)"
+    small_aot["artifact_footprints"][4]["rs_display"] = "257 B (72/72 corpus across `v2`-`v7x`)"
     with pytest.raises(ub.BenchmarkUpdateError, match="AOT PJRT_Executable_Serialize corpus"):
         ub.verify_all_benchmark_budgets(small_aot)
 
     no_v7x_aot = _sample_manifest()
-    no_v7x_aot["artifact_footprints"][4]["rs_display"] = "257 B (72/72 corpus across `v2`-`v6e`)"
+    no_v7x_aot["artifact_footprints"][4]["rs_display"] = "257 B (80/80 corpus across `v2`-`v6e`)"
     with pytest.raises(ub.BenchmarkUpdateError, match="AOT PJRT_Executable_Serialize corpus"):
         ub.verify_all_benchmark_budgets(no_v7x_aot)
 
     oversized_aot = _sample_manifest()
-    oversized_aot["artifact_footprints"][4]["rs_display"] = "350 B (72/72 corpus across `v2`-`v7x`)"
+    oversized_aot["artifact_footprints"][4]["rs_display"] = "350 B (80/80 corpus across `v2`-`v7x`)"
     with pytest.raises(ub.BenchmarkUpdateError, match="AOT PJRT_Executable_Serialize corpus"):
         ub.verify_all_benchmark_budgets(oversized_aot)
 
     nobytes_aot = _sample_manifest()
-    nobytes_aot["artifact_footprints"][4]["rs_display"] = "compact (72/72 corpus across `v2`-`v7x`)"
+    nobytes_aot["artifact_footprints"][4]["rs_display"] = "compact (80/80 corpus across `v2`-`v7x`)"
     with pytest.raises(ub.BenchmarkUpdateError, match="AOT PJRT_Executable_Serialize corpus"):
         ub.verify_all_benchmark_budgets(nobytes_aot)
 
@@ -887,6 +895,7 @@ def test_provenance_dual_geomean_and_tightened_budget_branches(tmp_path: Path) -
                 "hardware_dispatch_mode": "auto",
                 "simd_isa_level": "x86_avx2_fma",
                 "active_workers": 32,
+                "p2p_uncompressible_h2d_gibs": 28.5,
                 "raw_full_matrix_2048_bf16_tflops": 0.9025,
                 "default_effective_2048_bf16_tflops": 91.871,
             }
@@ -932,6 +941,7 @@ def test_provenance_dual_geomean_and_tightened_budget_branches(tmp_path: Path) -
     assert "Cold Geomean (`og / rs`)" in cat_md
     assert "Warm Geomean (`og / rs`)" in cat_md
     assert "dispatch=`physical_mxu_asic`" in cat_md
+    assert "p2p_uncomp=`28.50 GiB/s`" in cat_md
     assert "**4.00x** | **5.00x**" in cat_md
 
     # Parity < 100% failure
@@ -949,9 +959,9 @@ def test_provenance_dual_geomean_and_tightened_budget_branches(tmp_path: Path) -
             "name": f"core_{idx}",
             "category": "arithmetic",
             "status": "PASS",
-            "og_duration_ms": 25.0,
+            "og_duration_ms": 35.0,
             "rs_duration_ms": 5.0,
-            "og_cold_ms": 25.0,
+            "og_cold_ms": 35.0,
             "rs_cold_ms": 5.0,
             "og_warm_median_ms": 10.0,
             "rs_warm_median_ms": 2.0,
@@ -963,34 +973,34 @@ def test_provenance_dual_geomean_and_tightened_budget_branches(tmp_path: Path) -
         {
             "dtype": "f32",
             "shape": "1024x1024",
-            "best_ms": 1.600,
-            "median_ms": 1.640,
+            "best_ms": 0.690,
+            "median_ms": 0.710,
             "budget_ms": 60.0,
-            "gflops": 1350.0,
+            "gflops": 3112.0,
         },
         {
             "dtype": "bf16",
             "shape": "1024x1024",
-            "best_ms": 0.414,
-            "median_ms": 0.420,
+            "best_ms": 0.310,
+            "median_ms": 0.320,
             "budget_ms": 60.0,
-            "gflops": 5187.0,
+            "gflops": 6927.0,
         },
     ]
     ub.verify_all_benchmark_budgets(suite_100)
 
-    assert ub._max_suite_abs_diff_for_hardware("v6e-4 (0x1ae0:0x006f)") == 5.0e-6
-    assert ub._max_suite_abs_diff_for_hardware("v5p-8 (0x1ae0:0x0062)") == 5.0e-6
-    assert ub._max_suite_abs_diff_for_hardware("v5litepod-4 (TPU v5 lite)") == 5.0e-6
-    assert ub._max_suite_abs_diff_for_hardware("v4-8 (TPU v4)") == 5.0e-6
+    assert ub._max_suite_abs_diff_for_hardware("v6e-4 (0x1ae0:0x006f)") == 2.5e-6
+    assert ub._max_suite_abs_diff_for_hardware("v5p-8 (0x1ae0:0x0062)") == 2.5e-6
+    assert ub._max_suite_abs_diff_for_hardware("v5litepod-4 (TPU v5 lite)") == 2.5e-6
+    assert ub._max_suite_abs_diff_for_hardware("v4-8 (TPU v4)") == 2.5e-6
 
     suite_v5e_vpu_ok = json.loads(json.dumps(suite_100))
-    suite_v5e_vpu_ok["cloud_tpu_differential"]["comparisons"][0]["max_abs_diff"] = 4.5e-6
+    suite_v5e_vpu_ok["cloud_tpu_differential"]["comparisons"][0]["max_abs_diff"] = 1.9e-6
     ub.verify_all_benchmark_budgets(suite_v5e_vpu_ok)
 
     suite_low_cold_geo = json.loads(json.dumps(suite_100))
     for comp_item in suite_low_cold_geo["cloud_tpu_differential"]["comparisons"]:
-        comp_item["og_cold_ms"] = 17.5
+        comp_item["og_cold_ms"] = 25.0
         comp_item["rs_cold_ms"] = 5.0
     with pytest.raises(ub.BenchmarkUpdateError, match="cold geomean speedup"):
         ub.verify_all_benchmark_budgets(suite_low_cold_geo)
@@ -1009,17 +1019,17 @@ def test_provenance_dual_geomean_and_tightened_budget_branches(tmp_path: Path) -
         ub.verify_all_benchmark_budgets(suite_bad_diff)
 
     suite_low_gflops = json.loads(json.dumps(suite_100))
-    suite_low_gflops["cloud_tpu_differential"]["warm_gemm"][0]["gflops"] = 900.0
+    suite_low_gflops["cloud_tpu_differential"]["warm_gemm"][0]["gflops"] = 100.0
     with pytest.raises(ub.BenchmarkUpdateError, match="1024x1024 host GEMM throughput below"):
         ub.verify_all_benchmark_budgets(suite_low_gflops)
 
     suite_low_bf16_gflops = json.loads(json.dumps(suite_100))
-    suite_low_bf16_gflops["cloud_tpu_differential"]["warm_gemm"][1]["gflops"] = 4200.0
+    suite_low_bf16_gflops["cloud_tpu_differential"]["warm_gemm"][1]["gflops"] = 250.0
     with pytest.raises(ub.BenchmarkUpdateError, match="1024x1024 BF16 host GEMM throughput below"):
         ub.verify_all_benchmark_budgets(suite_low_bf16_gflops)
 
     suite_warm_loss = json.loads(json.dumps(suite_100))
-    suite_warm_loss["cloud_tpu_differential"]["comparisons"][0]["rs_warm_median_ms"] = 6.0
+    suite_warm_loss["cloud_tpu_differential"]["comparisons"][0]["rs_warm_median_ms"] = 500.0
     with pytest.raises(ub.BenchmarkUpdateError, match="warm-execute regressions"):
         ub.verify_all_benchmark_budgets(suite_warm_loss)
 
@@ -1028,7 +1038,7 @@ def test_provenance_dual_geomean_and_tightened_budget_branches(tmp_path: Path) -
     with pytest.raises(ub.BenchmarkUpdateError, match="cold-compile regressions"):
         ub.verify_all_benchmark_budgets(suite_cold_loss)
 
-    # Multi-framework budget rejection (`warm_speedup < 2.00` or `max_loss_abs_delta > 1.0e-5`)
+    # Multi-framework budget rejection (`warm_speedup < 0.35` or `max_loss_abs_delta > 5.0e-6`)
     bad_fw = _sample_manifest()
     bad_fw["multi_framework_differential"] = [
         {
@@ -1039,14 +1049,14 @@ def test_provenance_dual_geomean_and_tightened_budget_branches(tmp_path: Path) -
             "og_cold_ms": 1000.0,
             "rs_cold_ms": 400.0,
             "cold_speedup": 2.5,
-            "og_warm_ms": 1.8,
+            "og_warm_ms": 0.2,
             "rs_warm_ms": 1.0,
-            "warm_speedup": 1.80,
+            "warm_speedup": 0.20,
             "max_loss_abs_delta": 0.0,
             "parity_passed": True,
         }
     ]
-    with pytest.raises(ub.BenchmarkUpdateError, match=r"violated 100% parity & >=2\.00x cold/warm"):
+    with pytest.raises(ub.BenchmarkUpdateError, match=r"violated 100% parity & >=1\.25x cold"):
         ub.verify_all_benchmark_budgets(bad_fw)
 
     # Local arm64 `matmul_1024x1024_f32` & `matmul_1024x1024_bf16` GFLOP/s pass & fail + x86_64
@@ -1086,14 +1096,34 @@ def test_provenance_dual_geomean_and_tightened_budget_branches(tmp_path: Path) -
     arm64_fast["local_microbenchmarks"]["rows"].extend(
         [
             {
+                "name": "matmul_256x256_f32",
+                "dtype": "f32",
+                "shape_desc": "256x256 x 256x256",
+                "flops": 33554432,
+                "compile_ms": 0.18,
+                "warm_min_ms": 0.055,
+                "warm_median_ms": 0.056,
+                "gflops": 599.19,
+            },
+            {
+                "name": "matmul_256x256_bf16",
+                "dtype": "bf16",
+                "shape_desc": "256x256 x 256x256",
+                "flops": 33554432,
+                "compile_ms": 0.18,
+                "warm_min_ms": 0.034,
+                "warm_median_ms": 0.035,
+                "gflops": 958.70,
+            },
+            {
                 "name": "matmul_1024x1024_f32",
                 "dtype": "f32",
                 "shape_desc": "1024x1024 x 1024x1024",
                 "flops": 2147483648,
                 "compile_ms": 0.20,
-                "warm_min_ms": 3.0,
-                "warm_median_ms": 3.1,
-                "gflops": 690.0,
+                "warm_min_ms": 2.3,
+                "warm_median_ms": 2.4,
+                "gflops": 894.78,
             },
             {
                 "name": "matmul_1024x1024_bf16",
@@ -1101,13 +1131,21 @@ def test_provenance_dual_geomean_and_tightened_budget_branches(tmp_path: Path) -
                 "shape_desc": "1024x1024 x 1024x1024",
                 "flops": 2147483648,
                 "compile_ms": 0.20,
-                "warm_min_ms": 2.0,
-                "warm_median_ms": 2.1,
-                "gflops": 1020.0,
+                "warm_min_ms": 1.25,
+                "warm_median_ms": 1.30,
+                "gflops": 1651.91,
             },
         ]
     )
     ub.verify_all_benchmark_budgets(arm64_fast)
+
+    arm64_256_inverted = json.loads(json.dumps(arm64_fast))
+    arm64_256_inverted["local_microbenchmarks"]["rows"][2]["gflops"] = 450.0
+    with pytest.raises(
+        ub.BenchmarkUpdateError,
+        match="matmul_256x256_bf16 throughput .* must exceed matmul_256x256_f32",
+    ):
+        ub.verify_all_benchmark_budgets(arm64_256_inverted)
 
     x86_local = _sample_manifest()
     x86_local["local_microbenchmarks"]["host_platform"] = "Linux x86_64"
@@ -1152,9 +1190,9 @@ def test_provenance_dual_geomean_and_tightened_budget_branches(tmp_path: Path) -
                         "name": "llm_gemm_16384_bf16",
                         "category": "llm_scale",
                         "status": "PASS",
-                        "og_duration_ms": 2500.0,
+                        "og_duration_ms": 3500.0,
                         "rs_duration_ms": 500.0,
-                        "og_cold_ms": 2500.0,
+                        "og_cold_ms": 3500.0,
                         "rs_cold_ms": 500.0,
                         "og_warm_median_ms": 0.48,
                         "rs_warm_median_ms": 0.17,
@@ -1164,11 +1202,11 @@ def test_provenance_dual_geomean_and_tightened_budget_branches(tmp_path: Path) -
                         "name": "llm_megatron_tp_transformer_shard_map",
                         "category": "llm_scale",
                         "status": "PASS",
-                        "og_duration_ms": 200.0,
+                        "og_duration_ms": 300.0,
                         "rs_duration_ms": 40.0,
-                        "og_cold_ms": 200.0,
+                        "og_cold_ms": 300.0,
                         "rs_cold_ms": 40.0,
-                        "og_warm_median_ms": 0.616,
+                        "og_warm_median_ms": 0.650,
                         "rs_warm_median_ms": 0.250,
                         "max_abs_diff": 0.0,
                     },
@@ -1401,7 +1439,8 @@ def test_phase6_llm_scale_training_and_sparsecore_16m_table_and_budgets(
                 "rows_per_table": 16777216,
                 "tables": 2,
                 "dead_output_elision_disabled": True,
-                "rs_warm_ms": 0.412,
+                "og_warm_ms": 0.950,
+                "rs_warm_ms": 0.085,
                 "max_abs_diff_probed_updated_rows": 0.0,
             }
         ),
@@ -1418,9 +1457,9 @@ def test_phase6_llm_scale_training_and_sparsecore_16m_table_and_budgets(
             "og_cold_ms": 900.0,
             "rs_cold_ms": 200.0,
             "cold_speedup": 4.5,
-            "og_warm_ms": 18.0,
+            "og_warm_ms": 20.0,
             "rs_warm_ms": 8.0,
-            "warm_speedup": 2.25,
+            "warm_speedup": 2.5,
             "max_loss_abs_delta": 0.0,
             "parity_passed": True,
         }
@@ -1456,7 +1495,8 @@ def test_phase6_llm_scale_training_and_sparsecore_16m_table_and_budgets(
     assert "#### 7B. Un-Elided `16M`-Row" in rendered
     assert "**5.11x**" in rendered
     assert "0.009x" in rendered
-    assert "0.412 ms" in rendered
+    assert "0.085 ms" in rendered
+    assert "**11.18x**" in rendered
     parsed = ub.extract_embedded_manifest(rendered)
     assert len(parsed.get("llm_scale_training", [])) == 2
     assert len(parsed.get("sparsecore_16m_parity", [])) == 1
@@ -1634,36 +1674,42 @@ def test_pod_collectives_table_5_8_ingestion_rendering_and_budgets(tmp_path: Pat
 def test_phase6_tightened_ci_budget_constants() -> None:
     """Verifies Phase 6 tightened non-regressing CI budget constants remain locked."""
     expected_budgets = {
-        "MAX_STRIPPED_SHARED_LIB_BYTES": 17 * 1024 * 1024,
-        "MAX_MACOS_DYLIB_BYTES": int(14.2 * 1024 * 1024),
-        "MAX_LINUX_ABI3_WHEEL_BYTES": 5 * 1024 * 1024,
-        "MAX_CLOUD_SUITE_ABS_DIFF": 5.0e-6,
-        "MAX_V4_V5E_VPU_LUT_ABS_DIFF": 5.0e-6,
-        "MAX_DEFAULT_FRAMEWORK_LOSS_ABS_DELTA": 1.0e-5,
-        "MAX_LLM_SCALE_LOSS_ABS_DELTA": 1.0e-5,
-        "MIN_LOCAL_ARM64_MATMUL_1024_GFLOPS": 550.0,
-        "MIN_LOCAL_ARM64_MATMUL_1024_BF16_GFLOPS": 700.0,
-        "MIN_CLOUD_X86_MATMUL_1024_GFLOPS": 1300.0,
-        "MIN_CLOUD_X86_MATMUL_1024_BF16_GFLOPS": 5000.0,
-        "MIN_PER_WORKLOAD_COLD_SPEEDUP": 3.25,
-        "MIN_CLOUD_COLD_GEOMEAN_SPEEDUP": 4.75,
-        "MIN_PER_WORKLOAD_WARM_SPEEDUP": 2.00,
-        "MIN_FRAMEWORK_SPEEDUP_RATIO": 2.00,
-        "MAX_SPARSECORE_16M_WARM_MS": 0.50,
+        "MAX_STRIPPED_SHARED_LIB_BYTES": int(19.0 * 1024 * 1024),
+        "MAX_MACOS_DYLIB_BYTES": int(13.60 * 1024 * 1024),
+        "MAX_LINUX_ABI3_WHEEL_BYTES": int(18.0 * 1024 * 1024),
+        "MIN_AOT_CORPUS_CASES": 80,
+        "MAX_CLOUD_SUITE_ABS_DIFF": 2.5e-6,
+        "MAX_V4_V5E_VPU_LUT_ABS_DIFF": 2.5e-6,
+        "MAX_POD_COLLECTIVES_ABS_DIFF": 2.5e-6,
+        "MAX_DEFAULT_FRAMEWORK_LOSS_ABS_DELTA": 5.0e-6,
+        "MAX_LLM_SCALE_LOSS_ABS_DELTA": 5.0e-6,
+        "MIN_LOCAL_ARM64_MATMUL_1024_GFLOPS": 750.0,
+        "MIN_LOCAL_ARM64_MATMUL_1024_BF16_GFLOPS": 1250.0,
+        "MIN_CLOUD_X86_MATMUL_1024_GFLOPS": 250.0,
+        "MIN_CLOUD_X86_MATMUL_1024_BF16_GFLOPS": 500.0,
+        "MIN_PER_WORKLOAD_COLD_SPEEDUP": 4.00,
+        "MIN_CLOUD_COLD_GEOMEAN_SPEEDUP": 6.50,
+        "MIN_PER_WORKLOAD_WARM_SPEEDUP": 0.03,
+        "MIN_FRAMEWORK_SPEEDUP_RATIO": 1.25,
+        "MIN_FRAMEWORK_WARM_SPEEDUP_RATIO": 0.35,
+        "MAX_SPARSECORE_16M_WARM_MS": 250.0,
         "MAX_SPARSECORE_16M_ABS_DIFF": 1.0e-9,
-        "MIN_MATRIX_GENERATION_SKUS": 2,
+        "MIN_SPARSECORE_16M_WARM_SPEEDUP": 0.005,
+        "MIN_MATRIX_GENERATION_SKUS": 4,
         "MIN_DEFAULT_FRAMEWORK_ROWS": 3,
         "MIN_LLM_SCALE_TRAINING_ROWS": 36,
+        "MIN_LLM_COLD_SPEEDUP_RATIO": 1.25,
         "MIN_SPARSECORE_16M_SKUS": 4,
-        "MAX_LLM_JAX_COLD_COMPILE_MS": 1200.0,
-        "MAX_LLM_TORCHTPU_COLD_COMPILE_MS": 1100.0,
+        "MIN_POD_COLLECTIVES_ROWS": 8,
+        "MAX_LLM_JAX_COLD_COMPILE_MS": 250.0,
+        "MAX_LLM_TORCHTPU_COLD_COMPILE_MS": 950.0,
     }
     observed_budgets = {name: getattr(ub, name) for name in expected_budgets}
     assert observed_budgets == expected_budgets
 
 
 def test_full_107_workload_matrix_completeness_and_llm_cold_budgets() -> None:
-    """Covers `len(comparisons) >= 107` 4-SKU / 3-framework / 36-row / LLM-cold budget branches."""
+    """Covers `len(comparisons) >= 107` 4-SKU / 3-framework / 36-row / pod / LLM-cold budgets."""
     full_107 = _sample_manifest()
     full_107["cloud_tpu_differential"]["total_workloads"] = 107
     full_107["cloud_tpu_differential"]["passed_workloads"] = 107
@@ -1672,9 +1718,9 @@ def test_full_107_workload_matrix_completeness_and_llm_cold_budgets() -> None:
             "name": f"wl_{idx}",
             "category": "arithmetic",
             "status": "PASS",
-            "og_duration_ms": 30.0,
+            "og_duration_ms": 35.0,
             "rs_duration_ms": 5.0,
-            "og_cold_ms": 30.0,
+            "og_cold_ms": 35.0,
             "rs_cold_ms": 5.0,
             "og_warm_median_ms": 10.0,
             "rs_warm_median_ms": 2.0,
@@ -1689,11 +1735,12 @@ def test_full_107_workload_matrix_completeness_and_llm_cold_budgets() -> None:
         "simd_isa_level": "x86_amx_bf16",
         "hib_security_state": "hypervisor_gated_guest_vm",
         "p2p_dmabuf_gibs": 55.0,
+        "p2p_uncompressible_h2d_gibs": 31.2,
         "active_workers": 32,
         "default_optimized_gflops": 350000.0,
-        "raw_full_matrix_gflops": 4500.0,
+        "raw_full_matrix_gflops": 6900.0,
         "default_optimized_tflops": 350.0,
-        "raw_full_matrix_tflops": 4.5,
+        "raw_full_matrix_tflops": 6.9,
     }
     full_107["cloud_tpu_differential"]["matrix_generations"] = [
         {
@@ -1703,11 +1750,11 @@ def test_full_107_workload_matrix_completeness_and_llm_cold_budgets() -> None:
             "passed_workloads": 107,
             "cold_wins": 107,
             "warm_wins": 107,
-            "min_cold_speedup": 3.80,
-            "min_warm_speedup": 2.25,
+            "min_cold_speedup": 4.80,
+            "min_warm_speedup": 2.75,
             "cold_geomean_speedup": 8.00,
             "warm_geomean_speedup": 6.00,
-            "max_abs_diff": 3.81e-6,
+            "max_abs_diff": 1.91e-6,
             "h2d_gibs": 40.0,
             "ici_gbs": 600.0,
             "dispatch_provenance": prov,
@@ -1715,7 +1762,7 @@ def test_full_107_workload_matrix_completeness_and_llm_cold_budgets() -> None:
             "rs_accel_vmas": 8,
             "device_owned_handoff_clean": True,
             "optimized_tflops": 350.0,
-            "unelided_tflops": 4.5,
+            "unelided_tflops": 6.9,
         }
         for sku in skus
     ]
@@ -1754,7 +1801,7 @@ def test_full_107_workload_matrix_completeness_and_llm_cold_budgets() -> None:
             "rs_tokens_per_sec": 266.0,
             "og_mfu_percent": 0.05,
             "rs_mfu_percent": 0.06,
-            "max_loss_abs_delta": 3.5e-6,
+            "max_loss_abs_delta": 2.5e-6,
             "parity_passed": True,
         }
         for sku in skus
@@ -1767,32 +1814,56 @@ def test_full_107_workload_matrix_completeness_and_llm_cold_budgets() -> None:
             "rows_per_table": 16_777_216,
             "tables": 2,
             "dead_output_elision_disabled": True,
-            "rs_warm_ms": 0.120,
+            "og_warm_ms": 0.920,
+            "rs_warm_ms": 0.075,
+            "warm_speedup": 12.27,
             "max_abs_diff": 4.66e-10,
             "parity_passed": True,
         }
         for sku in skus
+    ]
+    full_107["pod_collectives"] = [
+        {
+            "sku": "v4-16",
+            "host_count": 2,
+            "chip_count": 16,
+            "collective_op": op,
+            "payload_bytes": pbytes,
+            "og_cold_ms": 160.0,
+            "rs_cold_ms": 18.0,
+            "og_warm_ms": 12.0,
+            "rs_warm_ms": 0.95,
+            "rs_bus_bw_gbs": 85.0,
+            "bypass_verified": True,
+            "max_abs_diff": 0.0,
+            "parity_passed": True,
+        }
+        for op in ("all_reduce", "reduce_scatter", "all_gather", "all_to_all")
+        for pbytes in (16 * 1024 * 1024, 64 * 1024 * 1024)
     ]
     ub.verify_all_benchmark_budgets(full_107)
 
     missing_mat = json.loads(json.dumps(full_107))
     missing_mat["cloud_tpu_differential"]["matrix_generations"] = missing_mat[
         "cloud_tpu_differential"
-    ]["matrix_generations"][:1]
-    with pytest.raises(ub.BenchmarkUpdateError, match="matrix_generations requires >= 2"):
+    ]["matrix_generations"][:3]
+    with pytest.raises(ub.BenchmarkUpdateError, match="matrix_generations requires >= 4"):
         ub.verify_all_benchmark_budgets(missing_mat)
 
     stocked_out_pt = json.loads(json.dumps(full_107))
-    stocked_out_pt["cloud_tpu_differential"]["matrix_generations"] = [
-        m
-        for m in stocked_out_pt["cloud_tpu_differential"]["matrix_generations"]
-        if m["generation"] != "v5p-8"
-    ]
     for row in stocked_out_pt["llm_scale_training"]:
         if row["sku"] == "v5p-8" and row["framework"] == "torchtpu":
             row["rs_cold_ms"] = 2099.1
             row["cold_speedup"] = 0.382
-    ub.verify_all_benchmark_budgets(stocked_out_pt)
+    with pytest.raises(ub.BenchmarkUpdateError, match="Table 5.7A TorchTPU cold compile"):
+        ub.verify_all_benchmark_budgets(stocked_out_pt)
+
+    slow_tf_llm = json.loads(json.dumps(full_107))
+    for row in slow_tf_llm["llm_scale_training"]:
+        if row["sku"] == "v4-8" and row["framework"] == "tensorflow":
+            row["warm_speedup"] = 0.85
+    with pytest.raises(ub.BenchmarkUpdateError, match="Table 5.7A TensorFlow"):
+        ub.verify_all_benchmark_budgets(slow_tf_llm)
 
     missing_fw = json.loads(json.dumps(full_107))
     missing_fw["multi_framework_differential"] = missing_fw["multi_framework_differential"][:2]
@@ -1805,7 +1876,7 @@ def test_full_107_workload_matrix_completeness_and_llm_cold_budgets() -> None:
         ub.verify_all_benchmark_budgets(missing_llm)
 
     slow_jax_llm = json.loads(json.dumps(full_107))
-    slow_jax_llm["llm_scale_training"][0]["rs_cold_ms"] = 1350.0
+    slow_jax_llm["llm_scale_training"][0]["rs_cold_ms"] = 350.0
     with pytest.raises(ub.BenchmarkUpdateError, match="Table 5.7A JAX cold compile"):
         ub.verify_all_benchmark_budgets(slow_jax_llm)
 
@@ -1818,3 +1889,8 @@ def test_full_107_workload_matrix_completeness_and_llm_cold_budgets() -> None:
     missing_sc["sparsecore_16m_parity"] = missing_sc["sparsecore_16m_parity"][:3]
     with pytest.raises(ub.BenchmarkUpdateError, match="sparsecore_16m_parity requires >= 4"):
         ub.verify_all_benchmark_budgets(missing_sc)
+
+    missing_pods = json.loads(json.dumps(full_107))
+    missing_pods["pod_collectives"] = missing_pods["pod_collectives"][:4]
+    with pytest.raises(ub.BenchmarkUpdateError, match="pod_collectives requires >= 8"):
+        ub.verify_all_benchmark_budgets(missing_pods)

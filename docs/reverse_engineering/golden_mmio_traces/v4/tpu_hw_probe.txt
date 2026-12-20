@@ -1,0 +1,76 @@
+=== KERNEL & CPU ===
+Linux version 5.15.0-1125-gcp (buildd@lcy02-amd64-031) (gcc (Ubuntu 11.4.0-1ubuntu1~22.04.3) 11.4.0, GNU ld (GNU Binutils for Ubuntu) 2.38) #135-Ubuntu SMP Thu Dec 3 05:27:39 UTC 2026
+processor	: 0
+model name	: AMD EPYC 7B12
+cpu cores	: 60
+processor	: 1
+model name	: AMD EPYC 7B12
+cpu cores	: 60
+processor	: 2
+model name	: AMD EPYC 7B12
+cpu cores	: 60
+processor	: 3
+model name	: AMD EPYC 7B12
+cpu cores	: 60
+MemTotal:       419909352 kB
+MemAvailable:   414327200 kB
+Shmem:             36312 kB
+ShmemHugePages:        0 kB
+ShmemPmdMapped:        0 kB
+HugePages_Total:       0
+HugePages_Free:        0
+HugePages_Rsvd:        0
+HugePages_Surp:        0
+
+=== FILESYSTEMS (/ and /dev/shm) ===
+Filesystem      Size  Used Avail Use% Mounted on
+/dev/root        97G  4.5G   93G   5% /
+tmpfs           201G   33M  201G   1% /dev/shm
+
+=== PCIE 0x1ae0 DEVICES ===
+BDF=0000:00:04.0 vendor=0x1ae0 device=0x005e subsys=0x0051 driver=tpu_v4 iommu_group=none numa=-1
+0x0000006800000000 0x0000006803ffffff 0x000000000014220c
+0x0000000000000000 0x0000000000000000 0x0000000000000000
+0x0000006600000000 0x000000667fffffff 0x000000000014220c
+0x0000000000000000 0x0000000000000000 0x0000000000000000
+0x0000006810000000 0x0000006810ffffff 0x000000000014220c
+0x0000000000000000 0x0000000000000000 0x0000000000000000
+BDF=0000:00:05.0 vendor=0x1ae0 device=0x005e subsys=0x0051 driver=tpu_v4 iommu_group=none numa=-1
+0x0000006804000000 0x0000006807ffffff 0x000000000014220c
+0x0000000000000000 0x0000000000000000 0x0000000000000000
+0x0000006680000000 0x00000066ffffffff 0x000000000014220c
+0x0000000000000000 0x0000000000000000 0x0000000000000000
+0x0000006811000000 0x0000006811ffffff 0x000000000014220c
+0x0000000000000000 0x0000000000000000 0x0000000000000000
+BDF=0000:00:06.0 vendor=0x1ae0 device=0x005e subsys=0x0051 driver=tpu_v4 iommu_group=none numa=-1
+0x0000006808000000 0x000000680bffffff 0x000000000014220c
+0x0000000000000000 0x0000000000000000 0x0000000000000000
+0x0000006700000000 0x000000677fffffff 0x000000000014220c
+0x0000000000000000 0x0000000000000000 0x0000000000000000
+0x0000006812000000 0x0000006812ffffff 0x000000000014220c
+0x0000000000000000 0x0000000000000000 0x0000000000000000
+BDF=0000:00:07.0 vendor=0x1ae0 device=0x005e subsys=0x0051 driver=tpu_v4 iommu_group=none numa=-1
+0x000000680c000000 0x000000680fffffff 0x000000000014220c
+0x0000000000000000 0x0000000000000000 0x0000000000000000
+0x0000006780000000 0x00000067ffffffff 0x000000000014220c
+0x0000000000000000 0x0000000000000000 0x0000000000000000
+0x0000006813000000 0x0000006813ffffff 0x000000000014220c
+0x0000000000000000 0x0000000000000000 0x0000000000000000
+
+=== CHAR DEVICES (/dev/accel* /dev/vfio/*) ===
+crw-rw-rw- 1 root root 121,   0 Dec 19 13:12 /dev/accel0
+crw-rw-rw- 1 root root 121,   1 Dec 19 13:12 /dev/accel1
+crw-rw-rw- 1 root root 121,   2 Dec 19 13:12 /dev/accel2
+crw-rw-rw- 1 root root 121,   3 Dec 19 13:12 /dev/accel3
+crw-rw-rw- 1 root root  10, 196 Dec 19 13:12 /dev/vfio/vfio
+
+/dev/vfio:
+total 0
+drwxr-xr-x  2 root root      60 Dec 19 13:12 .
+drwxr-xr-x 16 root root    3960 Dec 19 13:13 ..
+crw-rw-rw-  1 root root 10, 196 Dec 19 13:12 vfio
+
+=== KERNEL MODULES ===
+gasket 294912 3 tpu_v4,tpuv4common_common,tpu_common, Live 0x0000000000000000 (O)
+
+=== ENVIRONMENT & EXISTING LIBTPU ===

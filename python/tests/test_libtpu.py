@@ -435,23 +435,23 @@ def test_sdk_submodules(tmp_path: Path) -> None:
 
     meta_file = tmp_path / "tpu_compiler_metadata_0.pb"
     meta_bytes = (
-        _tag(1, 0)
+        _tag(9, 0)
         + _varint(42)
-        + _tag(2, 0)
+        + _tag(13, 0)
         + _varint(4)
-        + _tag(3, 0)
+        + _tag(14, 0)
         + _varint(2)
-        + _tag(4, 0)
+        + _tag(17, 0)
         + _varint(1)
-        + _tag(5, 0)
+        + _tag(18, 0)
         + _varint(8192)
-        + _tag(6, 0)
+        + _tag(19, 0)
         + _varint(128)
-        + _ld(7, b"resnet50_main")
-        + _ld(8, b"fp_deadbeef")
-        + _tag(9, 1)
+        + _ld(20, b"resnet50_main")
+        + _ld(26, b"fp_deadbeef")
+        + _tag(29, 1)
         + (b"\x00" * 8)
-        + _tag(10, 5)
+        + _tag(30, 5)
         + (b"\x00" * 4)
     )
     meta_file.write_bytes(meta_bytes)
@@ -480,6 +480,7 @@ def test_sdk_submodules(tmp_path: Path) -> None:
     riegeli_hashed[24:32] = len(meta_bytes).to_bytes(8, "little")
     hdr_digest = diagnostics.riegeli_highwayhash64(bytes(riegeli_hashed[:48]))
     pay_digest = diagnostics.riegeli_highwayhash64(meta_bytes)
+    assert diagnostics.riegeli_highwayhash64(b"\x00" * 32) != 0
     assert diagnostics.riegeli_highwayhash64(long_payload) != 0
     riegeli_hashed[48:56] = hdr_digest.to_bytes(8, "little")
     riegeli_hashed[56:64] = pay_digest.to_bytes(8, "little")
@@ -500,7 +501,7 @@ def test_sdk_submodules(tmp_path: Path) -> None:
     riegeli_zero_file.write_bytes(bytes(riegeli_zero_hdr) + meta_bytes)
     assert diagnostics.read_compiler_metadata(riegeli_zero_file) == parsed_meta
     neg_meta_file = tmp_path / "neg_meta.pb"
-    neg_meta_file.write_bytes(_tag(1, 0) + _varint(-5))
+    neg_meta_file.write_bytes(_tag(9, 0) + _varint(-5))
     assert diagnostics.read_compiler_metadata(neg_meta_file)["program_id"] == -5
 
     with pytest.raises(FileNotFoundError):
@@ -580,7 +581,7 @@ def test_sdk_submodules(tmp_path: Path) -> None:
     )
     core_summary_min = _ld(1, b"")
     entry_0 = _ld(1, b"core_0") + _ld(2, core_summary_full) + _tag(9, 0) + _varint(0)
-    entry_1 = _ld(1, b"core_1") + _ld(2, core_summary_min)
+    entry_1 = _tag(1, 0) + _varint(1) + _ld(2, core_summary_min)
     trigger_pb = (
         _ld(1, b"WATCHDOG")
         + _ld(2, b"stalled")
@@ -643,25 +644,26 @@ def test_sdk_submodules(tmp_path: Path) -> None:
     gen_info_pb = (
         _ld(1, ts_pb)
         + _ld(2, b"tpu-node-1")
-        + _ld(3, b"6.6.0")
-        + _ld(4, ts_empty_pb)
-        + _ld(5, b"hang")
-        + _ld(6, ts_pb)
-        + _ld(7, ts_pb)
-        + _tag(9, 0)
+        + _ld(4, b"6.6.0")
+        + _ld(5, ts_empty_pb)
+        + _ld(8, b"hang")
+        + _ld(9, ts_pb)
+        + _ld(11, ts_pb)
+        + _tag(12, 0)
         + _varint(0)
     )
     anom_valid_pb = (
         _tag(1, 0)
         + _varint(3)
-        + _ld(2, b"desc_err")
-        + _ld(3, b"tag_err")
-        + _ld(4, b"printed_err")
+        + _ld(2, b"printed_err")
+        + _ld(4, b"tag_err")
+        + _tag(5, 0)
+        + _varint(1)
         + _tag(9, 0)
         + _varint(0)
     )
     anom_ignored_pb = _tag(1, 0) + _varint(0) + _ld(2, b"ignored")
-    cpu_state_pb = _tag(1, 0) + _varint(2) + _tag(2, 0) + _varint(0x2000) + _tag(9, 0) + _varint(0)
+    cpu_state_pb = _tag(1, 0) + _varint(2) + _tag(4, 0) + _varint(0x2000) + _tag(9, 0) + _varint(0)
     pc_info_pb = (
         _tag(1, 0)
         + _varint(8)
@@ -679,9 +681,9 @@ def test_sdk_submodules(tmp_path: Path) -> None:
         _ld(1, gen_info_pb)
         + _ld(2, anom_valid_pb)
         + _ld(2, anom_ignored_pb)
-        + _ld(4, cpu_state_pb)
-        + _ld(5, analyzer_entry_pb)
-        + _ld(6, power_pb)
+        + _ld(13, cpu_state_pb)
+        + _ld(14, analyzer_entry_pb)
+        + _ld(17, power_pb)
         + _tag(9, 0)
         + _varint(0)
     )
@@ -1369,3 +1371,77 @@ def test_load_safetensors_p2p_sharded_and_corrupt_branches(tmp_path: Path) -> No
         with rep_bufs[0] as b0:
             assert b0.shape() == (2, 2)
             assert b0.to_float_list() == [1.5, 2.5, 3.5, 4.5]
+
+
+def test_load_orbax_p2p_and_merge_multihost_xspaces_all_branches(tmp_path: Path) -> None:
+    """Verifies `TpuClient.load_orbax_p2p` and `tpuz.merge_multihost_xspaces` across all branches.
+
+    Args:
+        tmp_path: Temporary pytest directory for `Orbax` OCDBT fixture files.
+    """
+    from libtpu.sdk import tpuz
+
+    orb_magic = b"OCDBT\x00\x01\x00"
+    orb_json = (
+        b'{"format":"orbax_ocdbt_zarr_v3","arrays":{'
+        b'"w":{"data_type":"float32","shape":[2,2],"chunk_grid":[2,2],'
+        b'"chunks":[{"offset":0,"length":16}]}}}'
+    )
+    orb_payload = struct.pack("<4f", 2.0, 4.0, 6.0, 8.0)
+    orb_file = tmp_path / "manifest.ocdbt"
+    orb_file.write_bytes(orb_magic + struct.pack("<Q", len(orb_json)) + orb_json + orb_payload)
+
+    bad_orb = tmp_path / "corrupt.ocdbt"
+    bad_orb.write_bytes(b"BADMAGIC" + struct.pack("<Q", 0))
+
+    with libtpu.TpuClient() as client:
+        with pytest.raises(libtpu.TpuError):
+            client.load_orbax_p2p(orb_file, "w", device_ids=())
+        with pytest.raises(libtpu.TpuError):
+            client.load_orbax_p2p(bad_orb, "w", device_ids=(0,))
+        with pytest.raises(libtpu.TpuError):
+            client.load_orbax_p2p(orb_file, "w", device_ids=(0,), strict_p2p=True)
+
+        orb_bufs = client.load_orbax_p2p(
+            orb_file,
+            "w",
+            device_ids=(0,),
+            placement=libtpu.CheckpointShardPlacement.REPLICATED_ALL_CHIPS,
+        )
+        assert len(orb_bufs) == 1
+        with orb_bufs[0] as ob0:
+            assert ob0.shape() == (2, 2)
+            assert ob0.to_float_list() == [2.0, 4.0, 6.0, 8.0]
+
+    with pytest.raises(libtpu.TpuError):
+        tpuz.merge_multihost_xspaces(1, (), (), ())
+    with pytest.raises(libtpu.TpuError):
+        tpuz.merge_multihost_xspaces(1, (0, 1), (0,), (b"", b""))
+    with pytest.raises(libtpu.TpuError):
+        tpuz.merge_multihost_xspaces(1, (0, 1), (0, 500), (b"", b""), skew_budget_ns=50)
+
+    x0 = tpuz.collect_xspace(duration_ms=10)
+    x1 = tpuz.collect_xspace(duration_ms=10)
+    merged_pb = tpuz.merge_multihost_xspaces(3, (0, 1), (12, -15), (x0, x1), skew_budget_ns=50)
+    assert len(merged_pb) > len(x0)
+    assert b"/host:0/" in merged_pb
+    assert b"/host:1/" in merged_pb
+
+
+def test_tpu_error_silicon_variant_tag_bijection() -> None:
+    """Verifies `TpuError.silicon_variant_tag` maps all 8 real-silicon `LibTpuError` variants."""
+    cases = [
+        (14, "VFIO container/group attach failed on device 0", "VfioContainerAttachError"),
+        (14, "VFIO region map error on device 0", "VfioRegionMapError"),
+        (14, "Physical HIB/PLL/GCSR bring-up error on device 0", "PhysicalHibBringUpError"),
+        (14, "Physical HBM DMA engine error on device 0", "PhysicalHbmDmaEngineError"),
+        (3, "DeepSea hardware ISA encode error for 'glc'", "DeepseaHardwareIsaEncodeError"),
+        (3, "Executable relocation segment error in 'CODE'", "ExecutableRelocationSegmentError"),
+        (13, "Hardware ASIC trap on device 0", "HardwareAsicTrapError"),
+        (14, "Physical ICI optical fabric error on chip 0", "PhysicalIciFabricError"),
+        (3, "Null pointer passed for parameter 'args'", None),
+    ]
+    for code, msg, expected_tag in cases:
+        err = libtpu.TpuError(code, msg)
+        assert err.silicon_variant_tag() == expected_tag
+        assert err.error_code() == libtpu.ErrorCode(code)

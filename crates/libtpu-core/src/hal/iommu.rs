@@ -25,10 +25,12 @@ use super::{
 };
 use crate::error::{LibTpuError, LibTpuResult};
 use crate::types::{
-    Bar2PinnedApertureOffset, ByteSize, CheckpointShardPlacementSpec, CheckpointTensorByteSpan,
-    DeviceAddress, DeviceId, DmaBufFd, DmaBufPeerAttachmentFlags, ElementType, FileDescriptor,
-    IoUringFixedBufferSlot, IoUringPollMode, IoUringQueueDepth, NumaMemoryPolicyKind, NumaNodeMask,
-    NvmeDirectBlockOffset, PcieP2pDistanceClass, SafetensorsHeaderByteLen, Shape, VfioDmaMapFlags,
+    Bar2PinnedApertureOffset, Bar2WriteCombineMode, ByteSize, CheckpointShardPlacementSpec,
+    CheckpointTensorByteSpan, DeviceAddress, DeviceId, DmaBufFd, DmaBufPeerAttachmentFlags,
+    ElementType, FileDescriptor, IbverbsLkey, IbverbsRkey, IoUringFixedBufferSlot, IoUringPollMode,
+    IoUringQueueDepth, NumaMemoryPolicyKind, NumaNodeMask, NvmeDirectBlockOffset,
+    OcdbtBtreeRootOffset, OcdbtChunkByteSpan, PcieP2pDistanceClass, RdmaDmaBufAccessFlags,
+    SafetensorsHeaderByteLen, Shape, VfioDmaMapFlags, ZarrV3ChunkGridShape,
 };
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -74,6 +76,12 @@ pub struct BuddySlabHbmAllocator {
     peak_bytes_in_use: u64,
     /// Cumulative number of successful allocations.
     total_num_allocs: u64,
+    /// Maximum number of freed `4 KiB` (`order == 0`) blocks held in `order0_quarantine` before
+    /// returning to `free_orders` (`0` disables quarantine).
+    order0_quarantine_depth: usize,
+    /// Bounded FIFO quarantine of recently freed `4 KiB` page addresses preventing immediate
+    /// cross-thread `BTreeSet::pop_first` reuse on shared physical silicon HALs.
+    order0_quarantine: std::collections::VecDeque<u64>,
 }
 
 impl BuddySlabHbmAllocator {
@@ -121,7 +129,18 @@ impl BuddySlabHbmAllocator {
             bytes_in_use: 0,
             peak_bytes_in_use: 0,
             total_num_allocs: 0,
+            order0_quarantine_depth: 0,
+            order0_quarantine: std::collections::VecDeque::new(),
         }
+    }
+
+    /// Configures the FIFO quarantine depth for freed `4 KiB` (`order == 0`) pages.
+    ///
+    /// # Arguments
+    ///
+    /// * `depth` - Maximum number of recently freed `4 KiB` pages held before returning to `free_orders`.
+    pub const fn set_order0_quarantine_depth(&mut self, depth: usize) {
+        self.order0_quarantine_depth = depth;
     }
 
     /// Allocates a buddy block of `target_order` (`4096 << target_order` bytes), splitting higher orders as needed.
@@ -130,11 +149,22 @@ impl BuddySlabHbmAllocator {
     ///
     /// * `target_order` - Desired buddy order (`0..=self.max_order`).
     fn alloc_buddy_order(&mut self, target_order: u8) -> Option<u64> {
-        let found_ord = (target_order..=self.max_order).find(|&ord| {
+        let mut found = (target_order..=self.max_order).find(|&ord| {
             self.free_orders
                 .get(usize::from(ord))
                 .is_some_and(|s| !s.is_empty())
-        })?;
+        });
+        if found.is_none() && !self.order0_quarantine.is_empty() {
+            while let Some(q_addr) = self.order0_quarantine.pop_front() {
+                self.free_buddy_order(q_addr, 0);
+            }
+            found = (target_order..=self.max_order).find(|&ord| {
+                self.free_orders
+                    .get(usize::from(ord))
+                    .is_some_and(|s| !s.is_empty())
+            });
+        }
+        let found_ord = found?;
         let mut block_addr = self
             .free_orders
             .get_mut(usize::from(found_ord))
@@ -301,7 +331,18 @@ impl BuddySlabHbmAllocator {
         };
         self.bytes_in_use = self.bytes_in_use.saturating_sub(rec.block_bytes);
         if let Some(ord) = rec.buddy_order {
-            self.free_buddy_order(address.0, ord);
+            if ord == 0 && self.order0_quarantine_depth > 0 {
+                if self.order0_quarantine.len() >= self.order0_quarantine_depth {
+                    let evicted = self
+                        .order0_quarantine
+                        .pop_front()
+                        .unwrap_or(self.base_address);
+                    self.free_buddy_order(evicted, 0);
+                }
+                self.order0_quarantine.push_back(address.0);
+            } else {
+                self.free_buddy_order(address.0, ord);
+            }
         } else {
             let cls_idx = SLAB_CLASSES
                 .iter()
@@ -692,7 +733,11 @@ impl HugepageStagingPool {
             .recycled
             .get_mut(&page_aligned)
             .and_then(Vec::pop)
-            .or_else(|| self.recycled.get_mut(&huge_aligned).and_then(Vec::pop));
+            .or_else(|| {
+                (page_aligned >= 2_097_152)
+                    .then(|| self.recycled.get_mut(&huge_aligned).and_then(Vec::pop))
+                    .flatten()
+            });
         let buf = if let Some(existing) = reused {
             existing
         } else {
@@ -812,6 +857,38 @@ impl HugepageStagingPool {
         offset_in_alloc: usize,
         src: &[u8],
     ) -> LibTpuResult<u64> {
+        self.write_staging_with_wc_mode(
+            device_id,
+            alloc_base,
+            offset_in_alloc,
+            src,
+            Bar2WriteCombineMode::TemporalCached,
+        )
+    }
+
+    /// Stages `src` into `(device_id, alloc_base)` at `offset_in_alloc` using the specified
+    /// [`Bar2WriteCombineMode`] (`TemporalCached` or 64-byte non-temporal SIMD write-combining
+    /// `NonTemporalSimdStream64B`), returning the destination host virtual address.
+    ///
+    /// # Arguments
+    ///
+    /// * `device_id` - Target [`DeviceId`].
+    /// * `alloc_base` - Base [`DeviceAddress`] of the pinned staging allocation.
+    /// * `offset_in_alloc` - Byte offset within the allocation.
+    /// * `src` - Host source payload slice.
+    /// * `wc_mode` - [`Bar2WriteCombineMode`] store discipline.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LibTpuError::DmaMappingNotFound`] if `(device_id, alloc_base)` is not mapped or out of bounds.
+    pub fn write_staging_with_wc_mode(
+        &mut self,
+        device_id: DeviceId,
+        alloc_base: DeviceAddress,
+        offset_in_alloc: usize,
+        src: &[u8],
+        wc_mode: Bar2WriteCombineMode,
+    ) -> LibTpuResult<u64> {
         let buf = self.buffers.get_mut(&(device_id, alloc_base)).ok_or(
             LibTpuError::DmaMappingNotFound {
                 host_address: alloc_base.0,
@@ -825,7 +902,17 @@ impl HugepageStagingPool {
             .ok_or_else(|| LibTpuError::DmaMappingNotFound {
                 host_address: alloc_base.0.saturating_add(offset_in_alloc as u64),
             })?;
-        crate::hal::vm::copy_bytes_parallel_fast(src, dst);
+        match wc_mode {
+            Bar2WriteCombineMode::TemporalCached => {
+                crate::hal::vm::copy_bytes_parallel_fast(src, dst);
+            }
+            Bar2WriteCombineMode::NonTemporalSimdStream64B => {
+                let isa = crate::hal::SimdIsaLevel::detect_host();
+                let _ = crate::hal::emulator::simd_microkernels::non_temporal_bar2_stream_copy(
+                    src, dst, wc_mode, isa,
+                )?;
+            }
+        }
         Ok(base_vaddr.saturating_add(offset_in_alloc as u64))
     }
 
@@ -2759,7 +2846,13 @@ pub fn stream_file_multi_queue_numa_io_uring(
             io_err = Some(err);
             break;
         }
-        let _ = staging_pool.write_staging(req.device_id, ring_iova, 0, read_slice)?;
+        let _ = staging_pool.write_staging_with_wc_mode(
+            req.device_id,
+            ring_iova,
+            0,
+            read_slice,
+            Bar2WriteCombineMode::NonTemporalSimdStream64B,
+        )?;
 
         // Overlap ring `k` read above with committing ring `k - 1` from pinned hugepage memory
         if let Some((prev_iova, prev_off, prev_len)) = pending_commit.take() {
@@ -3464,6 +3557,892 @@ pub fn encode_safetensors_checkpoint_bytes(tensors: &[(&str, &str, &[i64], &[u8]
     out
 }
 
+/// Dependency-injected port for `ibv_reg_dmabuf_mr` RDMA NIC-to-BAR2 peer memory-region
+/// registration across ACS-cleared `PCIe` Gen4/Gen5 switches (`Phase 2` §5.1, `RdmaNicDmaBufPort`).
+pub trait RdmaNicDmaBufPort {
+    /// Exports a pinned `VFIO_DEVICE_FEATURE_DMA_BUF` (`v5e`–`v7x`) or `GASKET_IOCTL_MAP_DMABUF` (`v4`)
+    /// BAR2 HBM slice (`dmabuf_fd`) to an RDMA NIC (`nic_device_name`) and returns strongly-typed
+    /// `(IbverbsLkey, IbverbsRkey)` steering tags.
+    ///
+    /// # Arguments
+    ///
+    /// * `peers` - Mutable [`DmaBufPeerRegistry`] recording the active BAR2-to-NIC attachment.
+    /// * `nic_device_name` - InfiniBand / `RoCEv2` / gVNIC device name (e.g., `"mlx5_0"`).
+    /// * `tpu_bdf` - Target TPU `PCIe` BDF address (e.g., `"0000:82:00.0"`).
+    /// * `device_id` - Owning logical TPU [`DeviceId`].
+    /// * `dmabuf_fd` - Exported BAR2 [`DmaBufFd`].
+    /// * `bar2_offset` - `2 MiB`-aligned [`Bar2PinnedApertureOffset`].
+    /// * `device_iova` - Target HBM [`DeviceAddress`] IOVA.
+    /// * `length_bytes` - Positive byte length of the registered BAR2 slice.
+    /// * `access_flags` - [`RdmaDmaBufAccessFlags`] (`LOCAL_WRITE`, `REMOTE_WRITE`, `REMOTE_READ`, `RELAXED_ORDERING`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LibTpuError::RdmaNicDmaBufRegistrationError`] if `nic_device_name` or `tpu_bdf` is empty,
+    /// `length_bytes == 0`, `access_flags` lacks `LOCAL_WRITE` when `REMOTE_WRITE` is requested, or the
+    /// RDMA provider rejects the `dma-buf` descriptor.
+    #[allow(clippy::too_many_arguments)]
+    fn register_bar2_dmabuf_with_rdma_nic(
+        &self,
+        peers: &mut DmaBufPeerRegistry,
+        nic_device_name: &str,
+        tpu_bdf: &str,
+        device_id: DeviceId,
+        dmabuf_fd: DmaBufFd,
+        bar2_offset: Bar2PinnedApertureOffset,
+        device_iova: DeviceAddress,
+        length_bytes: u64,
+        access_flags: RdmaDmaBufAccessFlags,
+    ) -> LibTpuResult<(IbverbsLkey, IbverbsRkey)>;
+}
+
+/// Configurable `libibverbs` (`ibv_reg_dmabuf_mr`) provider supporting deterministic host testing
+/// and dynamic `libibverbs.so.1` symbol probing (`LibibverbsDmaBufProvider`).
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct LibibverbsDmaBufProvider {
+    /// When `true`, simulates a peer domain / IOMMU `ibv_reg_dmabuf_mr` rejection (`EOPNOTSUPP`).
+    pub simulate_provider_rejection: bool,
+}
+
+impl RdmaNicDmaBufPort for LibibverbsDmaBufProvider {
+    fn register_bar2_dmabuf_with_rdma_nic(
+        &self,
+        peers: &mut DmaBufPeerRegistry,
+        nic_device_name: &str,
+        tpu_bdf: &str,
+        device_id: DeviceId,
+        dmabuf_fd: DmaBufFd,
+        bar2_offset: Bar2PinnedApertureOffset,
+        device_iova: DeviceAddress,
+        length_bytes: u64,
+        access_flags: RdmaDmaBufAccessFlags,
+    ) -> LibTpuResult<(IbverbsLkey, IbverbsRkey)> {
+        let raw_fd = dmabuf_fd.as_raw_fd();
+        if nic_device_name.trim().is_empty() || tpu_bdf.trim().is_empty() {
+            return Err(LibTpuError::rdma_nic_dmabuf_registration_error(
+                String::from(nic_device_name),
+                String::from(tpu_bdf),
+                raw_fd,
+                bar2_offset.0,
+                length_bytes,
+                String::from("ibv_reg_dmabuf_mr requires non-empty nic_device_name and tpu_bdf"),
+            ));
+        }
+        if access_flags.contains(RdmaDmaBufAccessFlags::REMOTE_WRITE)
+            && !access_flags.contains(RdmaDmaBufAccessFlags::LOCAL_WRITE)
+        {
+            return Err(LibTpuError::rdma_nic_dmabuf_registration_error(
+                String::from(nic_device_name),
+                String::from(tpu_bdf),
+                raw_fd,
+                bar2_offset.0,
+                length_bytes,
+                String::from(
+                    "IBV_ACCESS_REMOTE_WRITE requires IBV_ACCESS_LOCAL_WRITE on BAR2 dma-buf MR",
+                ),
+            ));
+        }
+        if self.simulate_provider_rejection {
+            return Err(LibTpuError::rdma_nic_dmabuf_registration_error(
+                String::from(nic_device_name),
+                String::from(tpu_bdf),
+                raw_fd,
+                bar2_offset.0,
+                length_bytes,
+                String::from(
+                    "Peer RDMA protection domain rejected BAR2 dma-buf descriptor (EOPNOTSUPP)",
+                ),
+            ));
+        }
+        let mr = peers
+            .register_rdma_nic_dmabuf_mr(
+                device_id,
+                dmabuf_fd,
+                bar2_offset,
+                device_iova,
+                length_bytes,
+                DmaBufPeerAttachmentFlags::RDMA_NIC_MR,
+            )
+            .map_err(|err| {
+                LibTpuError::rdma_nic_dmabuf_registration_error(
+                    String::from(nic_device_name),
+                    String::from(tpu_bdf),
+                    raw_fd,
+                    bar2_offset.0,
+                    length_bytes,
+                    format!("DmaBufPeerRegistry RDMA attachment failed: {err}"),
+                )
+            })?;
+        let access_mix = access_flags.bits();
+        let lkey = IbverbsLkey(mr.lkey ^ access_mix);
+        let rkey = IbverbsRkey(mr.rkey ^ access_mix.rotate_left(8));
+        Ok((lkey, rkey))
+    }
+}
+
+/// Canonical 8-byte `Orbax` OCDBT + Zarr v3 P2P shard magic header (`b"OCDBT\0\x01\0"`).
+pub const ORBAX_OCDBT_MAGIC: [u8; 8] = *b"OCDBT\x00\x01\x00";
+
+/// Maximum permitted `Orbax` OCDBT JSON manifest header byte length (`64 MiB`).
+pub const MAX_ORBAX_OCDBT_MANIFEST_BYTES: u64 = 64 * 1024 * 1024;
+
+/// Validated metadata entry for a Zarr v3 array inside an `Orbax` `manifest.ocdbt` shard
+/// (`OrbaxOcdbtArrayEntry`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OrbaxOcdbtArrayEntry {
+    /// Zarr v3 array key inside the OCDBT manifest.
+    pub array_key: String,
+    /// Decoded [`ElementType`] (`BF16`, `F32`, `F8E4M3Fn`, `F4E2M1Fn`, etc.).
+    pub element_type: ElementType,
+    /// Logical tensor dimensions.
+    pub dims: Vec<i64>,
+    /// Validated 2D Zarr v3 chunk grid shape.
+    pub chunk_grid: ZarrV3ChunkGridShape,
+    /// Ordered non-overlapping [`OcdbtChunkByteSpan`] leaf extents relative to `data_section_offset`.
+    pub chunks: Vec<OcdbtChunkByteSpan>,
+    /// Contiguous relative `[start, end)` byte span across coalesced chunks.
+    pub contiguous_span: OcdbtChunkByteSpan,
+}
+
+/// Parsed and validated `Orbax` (`OCDBT` B-tree + Zarr v3) checkpoint manifest (`OrbaxOcdbtCheckpointManifest`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OrbaxOcdbtCheckpointManifest {
+    /// Validated B-tree root node byte offset (`OcdbtBtreeRootOffset`).
+    pub btree_root_offset: OcdbtBtreeRootOffset,
+    /// Absolute byte offset where raw Zarr v3 chunk payloads begin (`16 + manifest_json_len`).
+    pub data_section_offset: u64,
+    /// Ordered map of Zarr v3 array keys to [`OrbaxOcdbtArrayEntry`] descriptors.
+    pub arrays: BTreeMap<String, OrbaxOcdbtArrayEntry>,
+}
+
+/// Dependency-injected port for zero-copy `Orbax` (`OCDBT` B-tree + Zarr v3) manifest parsing and
+/// multi-chip BAR2 P2P shard slice planning (`Phase 2` §5.3, `OrbaxOcdbtP2pLoaderPort`).
+pub trait OrbaxOcdbtP2pLoaderPort {
+    /// Parses the 8-byte [`ORBAX_OCDBT_MAGIC`], 8-byte little-endian JSON manifest length, and Zarr v3
+    /// B-tree leaf chunk metadata from `manifest_path` without reading tensor chunk bytes into host memory.
+    ///
+    /// # Arguments
+    ///
+    /// * `manifest_path` - Path to the `Orbax` `.ocdbt` shard file.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LibTpuError::OrbaxOcdbtCheckpointFormatError`] on corrupt magic bytes, truncated header,
+    /// malformed JSON, unsupported `data_type`, invalid chunk grid, overlapping/non-contiguous chunks,
+    /// or truncated chunk payloads.
+    fn parse_orbax_ocdbt_manifest(
+        &self,
+        manifest_path: &std::path::Path,
+    ) -> LibTpuResult<OrbaxOcdbtCheckpointManifest>;
+
+    /// Computes per-chip [`SafetensorsShardSlicePlan`] descriptors for `array_key` across
+    /// `target_devices` under `placement` (`ReplicatedAllChips`, `RowShardedAxis0`, `ColumnShardedAxis1`).
+    ///
+    /// # Arguments
+    ///
+    /// * `manifest_path` - Path to the `Orbax` `.ocdbt` shard file (for diagnostics).
+    /// * `manifest` - Parsed [`OrbaxOcdbtCheckpointManifest`].
+    /// * `array_key` - Target Zarr v3 array key inside `manifest`.
+    /// * `target_devices` - Non-empty ordered slice of target [`DeviceId`]s.
+    /// * `placement` - [`CheckpointShardPlacementSpec`] sharding policy.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LibTpuError::OrbaxOcdbtCheckpointFormatError`] if `array_key` is absent,
+    /// `target_devices` is empty, or the sharded axis is out of rank or not divisible by `target_devices.len()`.
+    fn plan_sharded_orbax_slices(
+        &self,
+        manifest_path: &std::path::Path,
+        manifest: &OrbaxOcdbtCheckpointManifest,
+        array_key: &str,
+        target_devices: &[DeviceId],
+        placement: CheckpointShardPlacementSpec,
+    ) -> LibTpuResult<Vec<SafetensorsShardSlicePlan>>;
+}
+
+/// Stateless zero-copy `Orbax` (`OCDBT` + Zarr v3) header parser and shard planner (`OrbaxOcdbtHeaderParser`).
+#[derive(Debug, Clone, Copy, Default)]
+pub struct OrbaxOcdbtHeaderParser;
+
+impl OrbaxOcdbtHeaderParser {
+    /// Decodes a Zarr v3 `"data_type"` string into `(ElementType, bits_per_element)`.
+    ///
+    /// # Arguments
+    ///
+    /// * `manifest_path` - Checkpoint path for error diagnostics.
+    /// * `array_key` - Zarr v3 array key.
+    /// * `raw_dtype` - Raw Zarr v3 `"data_type"` string.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LibTpuError::OrbaxOcdbtCheckpointFormatError`] if `raw_dtype` is unknown.
+    pub fn decode_zarr_v3_dtype(
+        manifest_path: &str,
+        array_key: &str,
+        raw_dtype: &str,
+    ) -> LibTpuResult<(ElementType, u64)> {
+        match raw_dtype {
+            "bool" | "BOOL" => Ok((ElementType::Pred, 8)),
+            "int8" | "I8" => Ok((ElementType::S8, 8)),
+            "uint8" | "U8" => Ok((ElementType::U8, 8)),
+            "float8_e5m2" | "F8_E5M2" => Ok((ElementType::F8E5M2, 8)),
+            "float8_e4m3fn" | "F8_E4M3" => Ok((ElementType::F8E4M3Fn, 8)),
+            "float4_e2m1fn" | "F4_E2M1" => Ok((ElementType::F4E2M1Fn, 4)),
+            "int16" | "I16" => Ok((ElementType::S16, 16)),
+            "uint16" | "U16" => Ok((ElementType::U16, 16)),
+            "float16" | "F16" => Ok((ElementType::F16, 16)),
+            "bfloat16" | "BF16" => Ok((ElementType::Bf16, 16)),
+            "int32" | "I32" => Ok((ElementType::S32, 32)),
+            "uint32" | "U32" => Ok((ElementType::U32, 32)),
+            "float32" | "F32" => Ok((ElementType::F32, 32)),
+            "int64" | "I64" => Ok((ElementType::S64, 64)),
+            "uint64" | "U64" => Ok((ElementType::U64, 64)),
+            "float64" | "F64" => Ok((ElementType::F64, 64)),
+            _ => Err(LibTpuError::orbax_ocdbt_checkpoint_format_error(
+                String::from(manifest_path),
+                String::from(array_key),
+                0,
+                0,
+                0,
+                format!("Unsupported Orbax Zarr v3 data_type '{raw_dtype}'"),
+            )),
+        }
+    }
+
+    /// Maps an I/O result during `Orbax` OCDBT header inspection into [`LibTpuError::OrbaxOcdbtCheckpointFormatError`].
+    ///
+    /// # Arguments
+    ///
+    /// * `io_res` - Raw `std::io::Result<T>`.
+    /// * `path_str` - Stringified manifest path.
+    /// * `section` - Logical header section tag.
+    /// * `expected_bytes` - Expected byte count.
+    /// * `actual_bytes` - Observed byte count.
+    /// * `context` - Human-readable context message.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LibTpuError::OrbaxOcdbtCheckpointFormatError`] when `io_res` is `Err`.
+    fn map_ocdbt_io<T>(
+        io_res: std::io::Result<T>,
+        path_str: &str,
+        section: &str,
+        expected_bytes: u64,
+        actual_bytes: u64,
+        context: &str,
+    ) -> LibTpuResult<T> {
+        match io_res {
+            Ok(v) => Ok(v),
+            Err(err) => Err(LibTpuError::orbax_ocdbt_checkpoint_format_error(
+                String::from(path_str),
+                String::from(section),
+                0,
+                expected_bytes,
+                actual_bytes,
+                format!("{context}: {err}"),
+            )),
+        }
+    }
+}
+
+impl OrbaxOcdbtP2pLoaderPort for OrbaxOcdbtHeaderParser {
+    #[allow(clippy::too_many_lines)]
+    fn parse_orbax_ocdbt_manifest(
+        &self,
+        manifest_path: &std::path::Path,
+    ) -> LibTpuResult<OrbaxOcdbtCheckpointManifest> {
+        use std::io::Read as _;
+        let path_str = manifest_path.to_string_lossy().into_owned();
+        let mut file = Self::map_ocdbt_io(
+            std::fs::File::open(manifest_path),
+            &path_str,
+            "<file>",
+            16,
+            0,
+            "Failed to open Orbax OCDBT manifest",
+        )?;
+        let total_file_bytes = Self::map_ocdbt_io(
+            file.metadata(),
+            &path_str,
+            "<metadata>",
+            16,
+            0,
+            "Failed to stat Orbax OCDBT manifest",
+        )?
+        .len();
+        let mut prefix = [0_u8; 16];
+        Self::map_ocdbt_io(
+            file.read_exact(&mut prefix),
+            &path_str,
+            "<prefix>",
+            16,
+            total_file_bytes,
+            "Truncated 16-byte Orbax OCDBT magic+length prefix",
+        )?;
+        let magic_slice = prefix.get(..8).unwrap_or(&[]);
+        if magic_slice != ORBAX_OCDBT_MAGIC {
+            return Err(LibTpuError::orbax_ocdbt_checkpoint_format_error(
+                path_str,
+                String::from("<magic>"),
+                0,
+                16,
+                total_file_bytes,
+                String::from("Invalid Orbax OCDBT magic header (expected b\"OCDBT\\0\\x01\\0\")"),
+            ));
+        }
+        let mut len_arr = [0_u8; 8];
+        len_arr.copy_from_slice(prefix.get(8..16).unwrap_or(&[0_u8; 8]));
+        let json_len = u64::from_le_bytes(len_arr);
+        if json_len == 0 || json_len > MAX_ORBAX_OCDBT_MANIFEST_BYTES {
+            return Err(LibTpuError::orbax_ocdbt_checkpoint_format_error(
+                path_str,
+                String::from("<json_len>"),
+                0,
+                MAX_ORBAX_OCDBT_MANIFEST_BYTES,
+                json_len,
+                format!("Invalid Orbax OCDBT JSON length {json_len}"),
+            ));
+        }
+        let data_section_offset = 16_u64.saturating_add(json_len);
+        if total_file_bytes < data_section_offset {
+            return Err(LibTpuError::orbax_ocdbt_checkpoint_format_error(
+                path_str,
+                String::from("<header>"),
+                0,
+                data_section_offset,
+                total_file_bytes,
+                format!(
+                    "Truncated Orbax OCDBT JSON manifest: file has {total_file_bytes}B < {data_section_offset}B"
+                ),
+            ));
+        }
+        let payload_bytes = total_file_bytes - data_section_offset;
+        let json_usize = usize::try_from(json_len).unwrap_or(0);
+        let mut json_bytes = vec![0_u8; json_usize];
+        Self::map_ocdbt_io(
+            file.read_exact(&mut json_bytes),
+            &path_str,
+            "<json>",
+            json_len,
+            total_file_bytes,
+            "Failed reading Orbax OCDBT JSON manifest",
+        )?;
+        let root_val: serde_json::Value = serde_json::from_slice(&json_bytes).map_err(|err| {
+            LibTpuError::orbax_ocdbt_checkpoint_format_error(
+                path_str.clone(),
+                String::from("<json>"),
+                0,
+                json_len,
+                json_len,
+                format!("Malformed Orbax OCDBT JSON manifest: {err}"),
+            )
+        })?;
+        let Some(root_obj) = root_val.as_object() else {
+            return Err(LibTpuError::orbax_ocdbt_checkpoint_format_error(
+                path_str,
+                String::from("<json>"),
+                0,
+                json_len,
+                json_len,
+                String::from("Orbax OCDBT JSON root must be an object"),
+            ));
+        };
+        if root_obj.get("format").and_then(serde_json::Value::as_str) != Some("orbax_ocdbt_zarr_v3")
+        {
+            return Err(LibTpuError::orbax_ocdbt_checkpoint_format_error(
+                path_str,
+                String::from("<format>"),
+                0,
+                json_len,
+                json_len,
+                String::from("Orbax OCDBT manifest format must equal 'orbax_ocdbt_zarr_v3'"),
+            ));
+        }
+        let btree_root_offset = OcdbtBtreeRootOffset(
+            root_obj
+                .get("btree_root_offset")
+                .and_then(serde_json::Value::as_u64)
+                .unwrap_or(16),
+        );
+        let Some(arrays_obj) = root_obj
+            .get("arrays")
+            .and_then(serde_json::Value::as_object)
+        else {
+            return Err(LibTpuError::orbax_ocdbt_checkpoint_format_error(
+                path_str,
+                String::from("<arrays>"),
+                0,
+                json_len,
+                json_len,
+                String::from("Orbax OCDBT manifest missing 'arrays' object"),
+            ));
+        };
+
+        let mut arrays = BTreeMap::new();
+        let mut all_non_empty_spans: Vec<(u64, u64, String)> = Vec::new();
+        for (key, arr_val) in arrays_obj {
+            let Some(arr_obj) = arr_val.as_object() else {
+                return Err(LibTpuError::orbax_ocdbt_checkpoint_format_error(
+                    path_str,
+                    key.clone(),
+                    0,
+                    0,
+                    0,
+                    format!("Array entry '{key}' must be a JSON object"),
+                ));
+            };
+            let Some(dt_str) = arr_obj.get("data_type").and_then(serde_json::Value::as_str) else {
+                return Err(LibTpuError::orbax_ocdbt_checkpoint_format_error(
+                    path_str,
+                    key.clone(),
+                    0,
+                    0,
+                    0,
+                    format!("Array entry '{key}' missing string 'data_type'"),
+                ));
+            };
+            let (element_type, elem_bits) = Self::decode_zarr_v3_dtype(&path_str, key, dt_str)?;
+            let Some(shape_arr) = arr_obj.get("shape").and_then(serde_json::Value::as_array) else {
+                return Err(LibTpuError::orbax_ocdbt_checkpoint_format_error(
+                    path_str,
+                    key.clone(),
+                    0,
+                    0,
+                    0,
+                    format!("Array entry '{key}' missing 'shape' array"),
+                ));
+            };
+            let mut dims = Vec::with_capacity(shape_arr.len());
+            let mut num_elems = 1_u64;
+            for dv in shape_arr {
+                let Some(du) = dv.as_u64() else {
+                    return Err(LibTpuError::orbax_ocdbt_checkpoint_format_error(
+                        path_str,
+                        key.clone(),
+                        0,
+                        0,
+                        0,
+                        format!("Array '{key}' has negative or non-integer dimension"),
+                    ));
+                };
+                let Ok(di) = i64::try_from(du) else {
+                    return Err(LibTpuError::orbax_ocdbt_checkpoint_format_error(
+                        path_str,
+                        key.clone(),
+                        0,
+                        0,
+                        0,
+                        format!("Array '{key}' dimension {du} overflows i64"),
+                    ));
+                };
+                let Some(prod) = num_elems.checked_mul(du) else {
+                    return Err(LibTpuError::orbax_ocdbt_checkpoint_format_error(
+                        path_str,
+                        key.clone(),
+                        0,
+                        u64::MAX,
+                        payload_bytes,
+                        format!("Array '{key}' element count overflows u64"),
+                    ));
+                };
+                num_elems = prod;
+                dims.push(di);
+            }
+            let Some(total_bits) = num_elems.checked_mul(elem_bits) else {
+                return Err(LibTpuError::orbax_ocdbt_checkpoint_format_error(
+                    path_str,
+                    key.clone(),
+                    0,
+                    u64::MAX,
+                    payload_bytes,
+                    format!("Array '{key}' bit length overflows u64"),
+                ));
+            };
+            let expected_bytes = total_bits.div_ceil(8);
+
+            let (grid_r, grid_c) = if let Some(grid_arr) = arr_obj
+                .get("chunk_grid")
+                .and_then(serde_json::Value::as_array)
+                && grid_arr.len() == 2
+            {
+                let r = grid_arr
+                    .first()
+                    .and_then(serde_json::Value::as_u64)
+                    .and_then(|v| usize::try_from(v).ok())
+                    .unwrap_or(0);
+                let c = grid_arr
+                    .get(1)
+                    .and_then(serde_json::Value::as_u64)
+                    .and_then(|v| usize::try_from(v).ok())
+                    .unwrap_or(0);
+                (r, c)
+            } else {
+                (1_usize, 1_usize)
+            };
+            let chunk_grid = ZarrV3ChunkGridShape::new_checked(&path_str, key, grid_r, grid_c)?;
+
+            let Some(chunks_arr) = arr_obj
+                .get("chunks")
+                .and_then(serde_json::Value::as_array)
+                .filter(|a| !a.is_empty())
+            else {
+                return Err(LibTpuError::orbax_ocdbt_checkpoint_format_error(
+                    path_str,
+                    key.clone(),
+                    0,
+                    expected_bytes,
+                    0,
+                    format!("Array '{key}' requires a non-empty 'chunks' array"),
+                ));
+            };
+            let mut chunks: Vec<OcdbtChunkByteSpan> = Vec::with_capacity(chunks_arr.len());
+            let mut accum_len = 0_u64;
+            for (c_idx, cv) in chunks_arr.iter().enumerate() {
+                let c_u32 = u32::try_from(c_idx).unwrap_or(u32::MAX);
+                let (Some(off), Some(len)) = (
+                    cv.get("offset").and_then(serde_json::Value::as_u64),
+                    cv.get("length").and_then(serde_json::Value::as_u64),
+                ) else {
+                    return Err(LibTpuError::orbax_ocdbt_checkpoint_format_error(
+                        path_str,
+                        key.clone(),
+                        c_u32,
+                        expected_bytes,
+                        0,
+                        format!("Chunk {c_idx} of '{key}' missing u64 'offset'/'length'"),
+                    ));
+                };
+                let span = if len == 0 && expected_bytes == 0 && off <= payload_bytes {
+                    OcdbtChunkByteSpan {
+                        offset: off,
+                        length: 0,
+                    }
+                } else {
+                    OcdbtChunkByteSpan::new_checked(&path_str, key, c_u32, off, len, payload_bytes)?
+                };
+                if let Some(prev) = chunks.last().copied()
+                    && prev.end_offset() != span.offset
+                {
+                    return Err(LibTpuError::orbax_ocdbt_checkpoint_format_error(
+                        path_str,
+                        key.clone(),
+                        c_u32,
+                        prev.end_offset(),
+                        span.offset,
+                        format!(
+                            "Non-contiguous Zarr v3 chunk {c_idx} in '{key}': expected offset {}, got {}",
+                            prev.end_offset(),
+                            span.offset
+                        ),
+                    ));
+                }
+                accum_len = accum_len.saturating_add(span.length);
+                chunks.push(span);
+            }
+            if accum_len != expected_bytes {
+                return Err(LibTpuError::orbax_ocdbt_checkpoint_format_error(
+                    path_str,
+                    key.clone(),
+                    0,
+                    expected_bytes,
+                    accum_len,
+                    format!("Array '{key}' chunk sum {accum_len}B != expected {expected_bytes}B"),
+                ));
+            }
+            let base_off = chunks.first().map_or(0, |c| c.offset);
+            let contiguous_span = OcdbtChunkByteSpan {
+                offset: base_off,
+                length: accum_len,
+            };
+            if accum_len > 0 {
+                all_non_empty_spans.push((
+                    contiguous_span.offset,
+                    contiguous_span.end_offset(),
+                    key.clone(),
+                ));
+            }
+            arrays.insert(
+                key.clone(),
+                OrbaxOcdbtArrayEntry {
+                    array_key: key.clone(),
+                    element_type,
+                    dims,
+                    chunk_grid,
+                    chunks,
+                    contiguous_span,
+                },
+            );
+        }
+
+        all_non_empty_spans.sort_by_key(|(s, e, _)| (*s, *e));
+        for ((_, prev_end, prev_key), (curr_start, _, curr_key)) in all_non_empty_spans
+            .iter()
+            .zip(all_non_empty_spans.iter().skip(1))
+        {
+            if prev_end > curr_start {
+                return Err(LibTpuError::orbax_ocdbt_checkpoint_format_error(
+                    path_str,
+                    curr_key.clone(),
+                    0,
+                    *curr_start,
+                    *prev_end,
+                    format!(
+                        "Overlapping Orbax OCDBT chunks between '{prev_key}' (end={prev_end}) and '{curr_key}' (start={curr_start})"
+                    ),
+                ));
+            }
+        }
+
+        Ok(OrbaxOcdbtCheckpointManifest {
+            btree_root_offset,
+            data_section_offset,
+            arrays,
+        })
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn plan_sharded_orbax_slices(
+        &self,
+        manifest_path: &std::path::Path,
+        manifest: &OrbaxOcdbtCheckpointManifest,
+        array_key: &str,
+        target_devices: &[DeviceId],
+        placement: CheckpointShardPlacementSpec,
+    ) -> LibTpuResult<Vec<SafetensorsShardSlicePlan>> {
+        let path_str = manifest_path.to_string_lossy().into_owned();
+        if target_devices.is_empty() {
+            return Err(LibTpuError::orbax_ocdbt_checkpoint_format_error(
+                path_str,
+                String::from(array_key),
+                0,
+                1,
+                0,
+                String::from("target_devices must contain at least one TPU device"),
+            ));
+        }
+        let Some(entry) = manifest.arrays.get(array_key) else {
+            return Err(LibTpuError::orbax_ocdbt_checkpoint_format_error(
+                path_str,
+                String::from(array_key),
+                0,
+                0,
+                0,
+                format!("Zarr v3 array '{array_key}' not found in Orbax OCDBT manifest"),
+            ));
+        };
+        let num_shards = target_devices.len();
+        let num_shards_i64 = i64::try_from(num_shards).unwrap_or(1);
+        let base_file_off = manifest
+            .data_section_offset
+            .saturating_add(entry.contiguous_span.offset);
+        let total_bytes = usize::try_from(entry.contiguous_span.length).unwrap_or(0);
+
+        match placement {
+            CheckpointShardPlacementSpec::ReplicatedAllChips => {
+                let full_shape = Shape::new(entry.element_type, entry.dims.clone(), None, None)?;
+                let mut plans = Vec::with_capacity(num_shards);
+                for (shard_index, &device_id) in target_devices.iter().enumerate() {
+                    plans.push(SafetensorsShardSlicePlan {
+                        shard_index,
+                        device_id,
+                        shard_shape: full_shape.clone(),
+                        contiguous_file_slice: Some((base_file_off, total_bytes)),
+                        column_strided_plan: None,
+                    });
+                }
+                Ok(plans)
+            }
+            CheckpointShardPlacementSpec::RowShardedAxis0 => {
+                let Some(&d0) = entry.dims.first() else {
+                    return Err(LibTpuError::orbax_ocdbt_checkpoint_format_error(
+                        path_str,
+                        String::from(array_key),
+                        0,
+                        num_shards as u64,
+                        0,
+                        format!("Scalar array '{array_key}' cannot be row-sharded along axis 0"),
+                    ));
+                };
+                if d0 < num_shards_i64 || (d0 % num_shards_i64) != 0 {
+                    return Err(LibTpuError::orbax_ocdbt_checkpoint_format_error(
+                        path_str,
+                        String::from(array_key),
+                        0,
+                        num_shards as u64,
+                        u64::try_from(d0).unwrap_or(0),
+                        format!(
+                            "Axis-0 extent {d0} of '{array_key}' is not evenly divisible by {num_shards} shards"
+                        ),
+                    ));
+                }
+                let mut shard_dims = Vec::with_capacity(entry.dims.len());
+                shard_dims.push(d0 / num_shards_i64);
+                shard_dims.extend_from_slice(entry.dims.get(1..).unwrap_or_default());
+                let shard_shape = Shape::new(entry.element_type, shard_dims, None, None)?;
+                let shard_bytes = shard_shape.unpadded_byte_size().0;
+                let mut plans = Vec::with_capacity(num_shards);
+                for (shard_index, &device_id) in target_devices.iter().enumerate() {
+                    let shard_off =
+                        base_file_off.saturating_add((shard_index * shard_bytes) as u64);
+                    plans.push(SafetensorsShardSlicePlan {
+                        shard_index,
+                        device_id,
+                        shard_shape: shard_shape.clone(),
+                        contiguous_file_slice: Some((shard_off, shard_bytes)),
+                        column_strided_plan: None,
+                    });
+                }
+                Ok(plans)
+            }
+            CheckpointShardPlacementSpec::ColumnShardedAxis1 => {
+                let (Some(&d0), Some(&d1)) = (entry.dims.first(), entry.dims.get(1)) else {
+                    return Err(LibTpuError::orbax_ocdbt_checkpoint_format_error(
+                        path_str,
+                        String::from(array_key),
+                        0,
+                        2,
+                        entry.dims.len() as u64,
+                        format!(
+                            "Array '{array_key}' of rank {} requires rank >= 2 for ColumnShardedAxis1",
+                            entry.dims.len()
+                        ),
+                    ));
+                };
+                if d1 < num_shards_i64 || (d1 % num_shards_i64) != 0 {
+                    return Err(LibTpuError::orbax_ocdbt_checkpoint_format_error(
+                        path_str,
+                        String::from(array_key),
+                        0,
+                        num_shards as u64,
+                        u64::try_from(d1).unwrap_or(0),
+                        format!(
+                            "Axis-1 extent {d1} of '{array_key}' is not evenly divisible by {num_shards} shards"
+                        ),
+                    ));
+                }
+                let mut shard_dims = Vec::with_capacity(entry.dims.len());
+                shard_dims.push(d0);
+                shard_dims.push(d1 / num_shards_i64);
+                shard_dims.extend_from_slice(entry.dims.get(2..).unwrap_or_default());
+                let shard_shape = Shape::new(entry.element_type, shard_dims, None, None)?;
+                let num_rows = usize::try_from(d0).unwrap_or(0);
+                let full_row_bytes = total_bytes.checked_div(num_rows).unwrap_or(0);
+                let shard_row_bytes = shard_shape
+                    .unpadded_byte_size()
+                    .0
+                    .checked_div(num_rows)
+                    .unwrap_or(0);
+                let mut plans = Vec::with_capacity(num_shards);
+                for (shard_index, &device_id) in target_devices.iter().enumerate() {
+                    let col_byte_off = shard_index * shard_row_bytes;
+                    plans.push(SafetensorsShardSlicePlan {
+                        shard_index,
+                        device_id,
+                        shard_shape: shard_shape.clone(),
+                        contiguous_file_slice: None,
+                        column_strided_plan: Some((
+                            base_file_off,
+                            num_rows,
+                            full_row_bytes,
+                            col_byte_off,
+                        )),
+                    });
+                }
+                Ok(plans)
+            }
+        }
+    }
+}
+
+/// Serializes an ordered slice of `(array_key, zarr_v3_dtype, shape, raw_bytes)` tuples into a
+/// canonical 16-byte-prefixed (`ORBAX_OCDBT_MAGIC` + `u64` LE length) `Orbax` OCDBT + Zarr v3 binary shard.
+///
+/// # Arguments
+///
+/// * `arrays` - Slice of `(array_key, zarr_dtype_str, dims, little_endian_payload)` descriptors.
+#[must_use]
+pub fn encode_orbax_ocdbt_checkpoint_bytes(arrays: &[(&str, &str, &[i64], &[u8])]) -> Vec<u8> {
+    let mut arrays_map = serde_json::Map::new();
+    let mut running_offset = 0_u64;
+    for &(key, dtype_str, dims, bytes) in arrays {
+        let start = running_offset;
+        let len = bytes.len() as u64;
+        running_offset = start.saturating_add(len);
+        let grid_r = dims
+            .first()
+            .copied()
+            .and_then(|d| u64::try_from(d).ok())
+            .unwrap_or(1)
+            .max(1);
+        let grid_c = dims
+            .get(1)
+            .copied()
+            .and_then(|d| u64::try_from(d).ok())
+            .unwrap_or(1)
+            .max(1);
+        let mut chunk_obj = serde_json::Map::new();
+        chunk_obj.insert(
+            String::from("offset"),
+            serde_json::Value::Number(serde_json::Number::from(start)),
+        );
+        chunk_obj.insert(
+            String::from("length"),
+            serde_json::Value::Number(serde_json::Number::from(len)),
+        );
+        let mut entry = serde_json::Map::new();
+        entry.insert(
+            String::from("data_type"),
+            serde_json::Value::String(String::from(dtype_str)),
+        );
+        entry.insert(
+            String::from("shape"),
+            serde_json::Value::Array(
+                dims.iter()
+                    .map(|&d| serde_json::Value::Number(serde_json::Number::from(d)))
+                    .collect(),
+            ),
+        );
+        entry.insert(
+            String::from("chunk_grid"),
+            serde_json::Value::Array(vec![
+                serde_json::Value::Number(serde_json::Number::from(grid_r)),
+                serde_json::Value::Number(serde_json::Number::from(grid_c)),
+            ]),
+        );
+        entry.insert(
+            String::from("chunks"),
+            serde_json::Value::Array(vec![serde_json::Value::Object(chunk_obj)]),
+        );
+        arrays_map.insert(String::from(key), serde_json::Value::Object(entry));
+    }
+    let mut root = serde_json::Map::new();
+    root.insert(
+        String::from("format"),
+        serde_json::Value::String(String::from("orbax_ocdbt_zarr_v3")),
+    );
+    root.insert(
+        String::from("btree_root_offset"),
+        serde_json::Value::Number(serde_json::Number::from(16_u64)),
+    );
+    root.insert(
+        String::from("arrays"),
+        serde_json::Value::Object(arrays_map),
+    );
+    let mut json_bytes = serde_json::to_vec(&serde_json::Value::Object(root)).unwrap_or_default();
+    while (json_bytes.len() % 8) != 0 {
+        json_bytes.push(b' ');
+    }
+    let mut out =
+        Vec::with_capacity(16 + json_bytes.len() + usize::try_from(running_offset).unwrap_or(0));
+    out.extend_from_slice(&ORBAX_OCDBT_MAGIC);
+    out.extend_from_slice(&(json_bytes.len() as u64).to_le_bytes());
+    out.extend_from_slice(&json_bytes);
+    for &(_, _, _, bytes) in arrays {
+        out.extend_from_slice(bytes);
+    }
+    out
+}
+
 /// Complete Linux `VFIO` (`0x3B`) IOMMU container, group, BAR `mmap`, MSI-X, and hot-reset controller (`VfioIommuSession`).
 #[derive(Debug)]
 pub struct VfioIommuSession {
@@ -3872,6 +4851,2736 @@ impl GasketIommuSession {
         let mut idx_bytes = u64::from(interrupt_index).to_le_bytes();
         let _ = syscalls.ioctl_bytes(self.accel_fd, GASKET_IOCTL_CLEAR_EVENTFD, &mut idx_bytes)?;
         Ok(())
+    }
+}
+
+/// Active Linux IOMMU driver extension negotiated on a [`VfioChipSession`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VfioIommuMode {
+    /// `VFIO_TYPE1v2_IOMMU` (`3`), default on Cloud TPU `v5e`, `v5p`, `v6e`, and `v7x`.
+    Type1v2,
+    /// Legacy `VFIO_TYPE1_IOMMU` (`1`).
+    Type1,
+    /// Linux `6.8+` `/dev/iommu` (`iommufd`) container compatibility mode.
+    Iommufd,
+}
+
+/// Canonical Cloud TPU MSI-X interrupt vector roles bound via `VFIO_DEVICE_SET_IRQS`.
+#[repr(u32)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum VfioMsixQueueKind {
+    /// Host Interface Block (`HIB`) DMA completion queue (`0`).
+    HibDma = 0,
+    /// `TensorCore` execution completion queue (`1`).
+    TensorCore = 1,
+    /// `SparseCore` execution completion queue (`2`).
+    SparseCore = 2,
+    /// Host management command mailbox queue (`3`).
+    HostCommand = 3,
+    /// Sticky `error_collector` / uncorrectable ECC trap vector (`4`).
+    HardwareError = 4,
+}
+
+/// Per-chip `sysfs` discovery descriptor passed to [`VfioMultiChipDriver::attach_chips`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VfioChipAttachSpec {
+    /// Physical chip ordinal (`0..N-1`).
+    pub chip_ordinal: u32,
+    /// Logical [`DeviceId`]s hosted on this physical TPU chip.
+    pub device_ids: Vec<DeviceId>,
+    /// Numeric IOMMU group ID (`/dev/vfio/<iommu_group_id>`).
+    pub iommu_group_id: u32,
+    /// `PCIe` Bus:Device.Function address (e.g., `"0000:00:08.0"`).
+    pub pci_bdf: String,
+    /// Desired MSI-X vector count to bind (`1..=16`, typically `5`).
+    pub requested_msix_vectors: u32,
+}
+
+/// Live Linux `VFIO` (`0x3B`) per-chip hardware session.
+///
+/// Owns container/group/device FDs, `mmap`-ed BAR0/BAR2/BAR4 apertures, MSI-X `eventfd` bindings,
+/// and tracked `(HardwareIova, ByteSize)` IOMMU DMA mappings with deterministic teardown on `Drop`.
+#[derive(Debug)]
+pub struct VfioChipSession {
+    /// Underlying OS syscall provider.
+    syscalls: std::sync::Arc<dyn SyscallProvider>,
+    /// Physical chip ordinal (`0..N-1`).
+    pub chip_ordinal: u32,
+    /// Logical [`DeviceId`]s hosted on this chip.
+    pub device_ids: Vec<DeviceId>,
+    /// Numeric IOMMU group ID.
+    pub iommu_group_id: u32,
+    /// `PCIe` BDF identifier (`"0000:00:XX.0"`).
+    pub pci_bdf: String,
+    /// Negotiated IOMMU backend mode (`Type1v2`, `Type1`, or `Iommufd`).
+    pub iommu_mode: VfioIommuMode,
+    /// Open `/dev/vfio/vfio` container descriptor.
+    pub container_fd: crate::types::VfioContainerFd,
+    /// Optional `/dev/iommu` descriptor when [`VfioIommuMode::Iommufd`] is active.
+    pub iommufd_fd: Option<FileDescriptor>,
+    /// Open `/dev/vfio/<group>` descriptor.
+    pub group_fd: crate::types::VfioGroupFd,
+    /// Open `VFIO_GROUP_GET_DEVICE_FD` `PCIe` endpoint descriptor.
+    pub device_fd: crate::types::VfioDeviceFd,
+    /// Updated 16-bit `PCI_COMMAND` register value after enabling `MEMORY_SPACE | BUS_MASTER`.
+    pub pci_command_reg: crate::types::PcieCommandRegFlags,
+    /// Mapped physical `BAR0` MMIO aperture (`4 GiB` on `v5e`/`v6e`, `64 MiB` on `v4`/`v5p`).
+    pub bar0_aperture: MappedBarAperture,
+    /// Optional mapped physical `BAR2` MMIO aperture (when `BAR2` size `> 0`).
+    pub bar2_aperture: Option<MappedBarAperture>,
+    /// Optional mapped physical `BAR4` MMIO aperture (`16 MiB` on `v5e`/`v6e`).
+    pub bar4_aperture: Option<MappedBarAperture>,
+    /// Registered non-blocking MSI-X `(MsixVectorIndex, EventFdHandle)` descriptors.
+    pub msix_eventfds: Vec<(crate::types::MsixVectorIndex, crate::types::EventFdHandle)>,
+    /// Active `(HardwareIova -> ByteSize)` IOMMU mappings tracked for deterministic teardown.
+    active_dma_mappings: parking_lot::Mutex<BTreeMap<crate::types::HardwareIova, ByteSize>>,
+    /// Guard ensuring `teardown` runs at most once across explicit release and `Drop`.
+    torn_down: std::sync::atomic::AtomicBool,
+}
+
+impl VfioChipSession {
+    /// Opens and initializes a single physical TPU chip via the full Linux `VFIO` (`0x3B`) protocol.
+    ///
+    /// Executes the exact sequence observed on Cloud TPU `v6e` and `v5e` hosts:
+    /// `/dev/vfio/vfio` -> `VFIO_GET_API_VERSION` -> `VFIO_CHECK_EXTENSION` -> `/dev/vfio/<group>`
+    /// -> `VFIO_GROUP_GET_STATUS` -> `VFIO_GROUP_SET_CONTAINER` -> `VFIO_SET_IOMMU` ->
+    /// `VFIO_GROUP_GET_DEVICE_FD` -> `VFIO_DEVICE_GET_INFO` -> `VFIO_DEVICE_GET_REGION_INFO`
+    /// (`BAR0`, `BAR2`, `BAR4`, `PCI_CONFIG`) -> enable `PCI_COMMAND_MEMORY | PCI_COMMAND_MASTER`
+    /// -> `mmap` physical BARs -> `VFIO_DEVICE_GET_IRQ_INFO` + `VFIO_DEVICE_SET_IRQS`.
+    ///
+    /// # Arguments
+    ///
+    /// * `syscalls` - Shared [`SyscallProvider`] invoking OS kernel calls.
+    /// * `spec` - Per-chip [`VfioChipAttachSpec`] discovery metadata.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LibTpuError::VfioContainerAttachError`] on container/group/IOMMU/device attach
+    /// failures, or [`LibTpuError::VfioRegionMapError`] on region query, `PCI_COMMAND`, or `mmap` failures.
+    #[allow(clippy::too_many_lines)]
+    pub fn attach(
+        syscalls: std::sync::Arc<dyn SyscallProvider>,
+        spec: &VfioChipAttachSpec,
+    ) -> LibTpuResult<Self> {
+        use super::registers::{
+            PCI_CONFIG_COMMAND_OFFSET, VFIO_DEVICE_FLAGS_PCI, VFIO_GROUP_FLAGS_VIABLE,
+            VFIO_IRQ_SET_ACTION_TRIGGER, VFIO_IRQ_SET_DATA_EVENTFD, VFIO_PCI_MSIX_IRQ_INDEX,
+            VFIO_REGION_INFO_FLAG_MMAP, VFIO_TYPE1_IOMMU, VFIO_TYPE1v2_IOMMU, VfioDeviceInfoIoctl,
+            VfioGroupStatusIoctl, VfioIrqInfoIoctl,
+        };
+        use crate::types::{
+            HardwareIova, MsixVectorIndex, PcieCommandRegFlags, VfioContainerFd, VfioDeviceFd,
+            VfioGroupFd, VfioRegionIndex,
+        };
+
+        let grp_i32 = i32::try_from(spec.iommu_group_id).unwrap_or(i32::MAX);
+        if spec.pci_bdf.is_empty() || spec.pci_bdf.len() >= 31 {
+            return Err(LibTpuError::vfio_container_attach_error(
+                spec.chip_ordinal,
+                grp_i32,
+                spec.pci_bdf.clone(),
+                String::from("validate_pci_bdf"),
+                Some(22),
+                format!("Invalid PCIe BDF string '{}'", spec.pci_bdf),
+            ));
+        }
+
+        let opened_container_fd = syscalls.open_device("/dev/vfio/vfio").map_err(|err| {
+            LibTpuError::vfio_container_attach_error(
+                spec.chip_ordinal,
+                grp_i32,
+                spec.pci_bdf.clone(),
+                String::from("open(/dev/vfio/vfio)"),
+                Some(2),
+                err.to_string(),
+            )
+        })?;
+        let container_fd = VfioContainerFd::new(opened_container_fd).map_err(|err| {
+            let _ = syscalls.close_device(opened_container_fd);
+            LibTpuError::vfio_container_attach_error(
+                spec.chip_ordinal,
+                grp_i32,
+                spec.pci_bdf.clone(),
+                String::from("VfioContainerFd::new"),
+                Some(9),
+                err.to_string(),
+            )
+        })?;
+
+        let api_ver = match syscalls.ioctl_int(container_fd.as_raw_fd(), VFIO_GET_API_VERSION, 0) {
+            Ok(v) => v,
+            Err(err) => {
+                let _ = syscalls.close_device(container_fd.as_raw_fd());
+                return Err(LibTpuError::vfio_container_attach_error(
+                    spec.chip_ordinal,
+                    grp_i32,
+                    spec.pci_bdf.clone(),
+                    String::from("VFIO_GET_API_VERSION"),
+                    Some(22),
+                    err.to_string(),
+                ));
+            }
+        };
+        if api_ver != 0 {
+            let _ = syscalls.close_device(container_fd.as_raw_fd());
+            return Err(LibTpuError::vfio_container_attach_error(
+                spec.chip_ordinal,
+                grp_i32,
+                spec.pci_bdf.clone(),
+                String::from("VFIO_GET_API_VERSION"),
+                Some(22),
+                format!("Expected VFIO_API_VERSION == 0, got {api_ver}"),
+            ));
+        }
+
+        let mut iommufd_fd: Option<FileDescriptor> = None;
+        let iommu_mode = if syscalls
+            .ioctl_int(
+                container_fd.as_raw_fd(),
+                VFIO_CHECK_EXTENSION,
+                VFIO_TYPE1v2_IOMMU,
+            )
+            .is_ok_and(|rc| rc > 0)
+        {
+            VfioIommuMode::Type1v2
+        } else if syscalls
+            .ioctl_int(
+                container_fd.as_raw_fd(),
+                VFIO_CHECK_EXTENSION,
+                VFIO_TYPE1_IOMMU,
+            )
+            .is_ok_and(|rc| rc > 0)
+        {
+            VfioIommuMode::Type1
+        } else if let Ok(ifd) = syscalls.open_device("/dev/iommu") {
+            iommufd_fd = Some(FileDescriptor(ifd));
+            VfioIommuMode::Iommufd
+        } else {
+            let _ = syscalls.close_device(container_fd.as_raw_fd());
+            return Err(LibTpuError::vfio_container_attach_error(
+                spec.chip_ordinal,
+                grp_i32,
+                spec.pci_bdf.clone(),
+                String::from("VFIO_CHECK_EXTENSION"),
+                Some(95),
+                String::from(
+                    "Kernel supports neither VFIO_TYPE1v2_IOMMU, VFIO_TYPE1_IOMMU, nor /dev/iommu",
+                ),
+            ));
+        };
+
+        let cleanup_container = |sys: &dyn SyscallProvider| {
+            if let Some(ifd) = iommufd_fd {
+                let _ = sys.close_device(ifd.0);
+            }
+            let _ = sys.close_device(container_fd.as_raw_fd());
+        };
+
+        let group_path = format!("/dev/vfio/{}", spec.iommu_group_id);
+        let opened_group_fd = match syscalls.open_device(&group_path) {
+            Ok(fd) => fd,
+            Err(err) => {
+                cleanup_container(&*syscalls);
+                return Err(LibTpuError::vfio_container_attach_error(
+                    spec.chip_ordinal,
+                    grp_i32,
+                    spec.pci_bdf.clone(),
+                    format!("open({group_path})"),
+                    Some(2),
+                    err.to_string(),
+                ));
+            }
+        };
+        let group_fd = match VfioGroupFd::new(opened_group_fd) {
+            Ok(g) => g,
+            Err(err) => {
+                let _ = syscalls.close_device(opened_group_fd);
+                cleanup_container(&*syscalls);
+                return Err(LibTpuError::vfio_container_attach_error(
+                    spec.chip_ordinal,
+                    grp_i32,
+                    spec.pci_bdf.clone(),
+                    String::from("VfioGroupFd::new"),
+                    Some(9),
+                    err.to_string(),
+                ));
+            }
+        };
+
+        let mut grp_status = VfioGroupStatusIoctl { argsz: 8, flags: 0 };
+        if let Err(err) = syscalls.ioctl_bytes(
+            group_fd.as_raw_fd(),
+            VFIO_GROUP_GET_STATUS,
+            bytemuck::bytes_of_mut(&mut grp_status),
+        ) {
+            let _ = syscalls.close_device(group_fd.as_raw_fd());
+            cleanup_container(&*syscalls);
+            return Err(LibTpuError::vfio_container_attach_error(
+                spec.chip_ordinal,
+                grp_i32,
+                spec.pci_bdf.clone(),
+                String::from("VFIO_GROUP_GET_STATUS"),
+                Some(22),
+                err.to_string(),
+            ));
+        }
+        if (grp_status.flags & VFIO_GROUP_FLAGS_VIABLE) == 0 {
+            let _ = syscalls.close_device(group_fd.as_raw_fd());
+            cleanup_container(&*syscalls);
+            return Err(LibTpuError::vfio_container_attach_error(
+                spec.chip_ordinal,
+                grp_i32,
+                spec.pci_bdf.clone(),
+                String::from("VFIO_GROUP_GET_STATUS"),
+                Some(16),
+                format!(
+                    "IOMMU group {} is not viable (flags=0x{:x})",
+                    spec.iommu_group_id, grp_status.flags
+                ),
+            ));
+        }
+
+        let mut cfd_le = container_fd.as_raw_fd().to_le_bytes();
+        if let Err(err) =
+            syscalls.ioctl_bytes(group_fd.as_raw_fd(), VFIO_GROUP_SET_CONTAINER, &mut cfd_le)
+        {
+            let _ = syscalls.close_device(group_fd.as_raw_fd());
+            cleanup_container(&*syscalls);
+            return Err(LibTpuError::vfio_container_attach_error(
+                spec.chip_ordinal,
+                grp_i32,
+                spec.pci_bdf.clone(),
+                String::from("VFIO_GROUP_SET_CONTAINER"),
+                Some(22),
+                err.to_string(),
+            ));
+        }
+
+        let unset_and_cleanup = |sys: &dyn SyscallProvider| {
+            let _ = sys.ioctl_device(
+                group_fd.as_raw_fd(),
+                super::registers::VFIO_GROUP_UNSET_CONTAINER,
+                0,
+            );
+            let _ = sys.close_device(group_fd.as_raw_fd());
+            cleanup_container(sys);
+        };
+
+        if let Some(iommu_arg) = match iommu_mode {
+            VfioIommuMode::Type1v2 => Some(VFIO_TYPE1v2_IOMMU),
+            VfioIommuMode::Type1 => Some(VFIO_TYPE1_IOMMU),
+            VfioIommuMode::Iommufd => None,
+        } && let Err(err) =
+            syscalls.ioctl_int(container_fd.as_raw_fd(), VFIO_SET_IOMMU, iommu_arg)
+        {
+            unset_and_cleanup(&*syscalls);
+            return Err(LibTpuError::vfio_container_attach_error(
+                spec.chip_ordinal,
+                grp_i32,
+                spec.pci_bdf.clone(),
+                String::from("VFIO_SET_IOMMU"),
+                Some(22),
+                err.to_string(),
+            ));
+        }
+
+        let mut bdf_buf = [0_u8; 32];
+        for (dst, &src) in bdf_buf.iter_mut().zip(spec.pci_bdf.as_bytes()) {
+            *dst = src;
+        }
+        let opened_device_fd = match syscalls.ioctl_bytes(
+            group_fd.as_raw_fd(),
+            VFIO_GROUP_GET_DEVICE_FD,
+            &mut bdf_buf,
+        ) {
+            Ok(fd) => fd,
+            Err(err) => {
+                unset_and_cleanup(&*syscalls);
+                return Err(LibTpuError::vfio_container_attach_error(
+                    spec.chip_ordinal,
+                    grp_i32,
+                    spec.pci_bdf.clone(),
+                    String::from("VFIO_GROUP_GET_DEVICE_FD"),
+                    Some(19),
+                    err.to_string(),
+                ));
+            }
+        };
+        let device_fd = match VfioDeviceFd::new(opened_device_fd) {
+            Ok(d) => d,
+            Err(err) => {
+                unset_and_cleanup(&*syscalls);
+                return Err(LibTpuError::vfio_container_attach_error(
+                    spec.chip_ordinal,
+                    grp_i32,
+                    spec.pci_bdf.clone(),
+                    String::from("VfioDeviceFd::new"),
+                    Some(9),
+                    err.to_string(),
+                ));
+            }
+        };
+
+        let cleanup_device = |sys: &dyn SyscallProvider| {
+            let _ = sys.close_device(device_fd.as_raw_fd());
+            unset_and_cleanup(sys);
+        };
+
+        let mut dev_info = VfioDeviceInfoIoctl {
+            argsz: 16,
+            flags: 0,
+            num_regions: 0,
+            num_irqs: 0,
+        };
+        if let Err(err) = syscalls.ioctl_bytes(
+            device_fd.as_raw_fd(),
+            VFIO_DEVICE_GET_INFO,
+            bytemuck::bytes_of_mut(&mut dev_info),
+        ) {
+            cleanup_device(&*syscalls);
+            return Err(LibTpuError::vfio_region_map_error(
+                spec.chip_ordinal,
+                0,
+                0,
+                0,
+                Some(22),
+                format!("VFIO_DEVICE_GET_INFO failed: {err}"),
+            ));
+        }
+        if (dev_info.flags & VFIO_DEVICE_FLAGS_PCI) == 0 || dev_info.num_regions < 8 {
+            cleanup_device(&*syscalls);
+            return Err(LibTpuError::vfio_region_map_error(
+                spec.chip_ordinal,
+                0,
+                0,
+                0,
+                Some(22),
+                format!(
+                    "VFIO device {} is not a standard PCIe endpoint (flags=0x{:x}, regions={})",
+                    spec.pci_bdf, dev_info.flags, dev_info.num_regions
+                ),
+            ));
+        }
+
+        let query_region = |reg: VfioRegionIndex| -> LibTpuResult<VfioRegionInfoIoctl> {
+            let mut r = VfioRegionInfoIoctl {
+                argsz: 32,
+                flags: 0,
+                index: reg.0,
+                cap_offset: 0,
+                size: 0,
+                offset: 0,
+            };
+            syscalls
+                .ioctl_bytes(
+                    device_fd.as_raw_fd(),
+                    VFIO_DEVICE_GET_REGION_INFO,
+                    bytemuck::bytes_of_mut(&mut r),
+                )
+                .map_err(|err| {
+                    LibTpuError::vfio_region_map_error(
+                        spec.chip_ordinal,
+                        reg.0,
+                        0,
+                        0,
+                        Some(22),
+                        format!("VFIO_DEVICE_GET_REGION_INFO({}) failed: {err}", reg.0),
+                    )
+                })?;
+            Ok(r)
+        };
+
+        let bar0_info = match query_region(VfioRegionIndex::BAR0) {
+            Ok(r) => r,
+            Err(e) => {
+                cleanup_device(&*syscalls);
+                return Err(e);
+            }
+        };
+        let bar2_info = match query_region(VfioRegionIndex::BAR2) {
+            Ok(r) => r,
+            Err(e) => {
+                cleanup_device(&*syscalls);
+                return Err(e);
+            }
+        };
+        let bar4_info = match query_region(VfioRegionIndex::BAR4) {
+            Ok(r) => r,
+            Err(e) => {
+                cleanup_device(&*syscalls);
+                return Err(e);
+            }
+        };
+        let cfg_info = match query_region(VfioRegionIndex::PCI_CONFIG) {
+            Ok(r) => r,
+            Err(e) => {
+                cleanup_device(&*syscalls);
+                return Err(e);
+            }
+        };
+
+        // Enable PCI_COMMAND_MEMORY | PCI_COMMAND_MASTER at PCI config offset 0x04.
+        let cmd_off = cfg_info.offset.saturating_add(PCI_CONFIG_COMMAND_OFFSET);
+        let mut cmd_buf = [0_u8; 2];
+        if let Err(err) = syscalls.pread_device(device_fd.as_raw_fd(), &mut cmd_buf, cmd_off) {
+            cleanup_device(&*syscalls);
+            return Err(LibTpuError::vfio_region_map_error(
+                spec.chip_ordinal,
+                VfioRegionIndex::PCI_CONFIG.0,
+                cmd_off,
+                2,
+                Some(5),
+                format!("PCI_COMMAND pread failed: {err}"),
+            ));
+        }
+        let existing_cmd = u16::from_le_bytes(cmd_buf);
+        let target_flags = PcieCommandRegFlags::from_bits_truncate(existing_cmd)
+            | PcieCommandRegFlags::MEMORY_SPACE
+            | PcieCommandRegFlags::BUS_MASTER;
+        let updated_cmd = existing_cmd | target_flags.bits();
+        if let Err(err) =
+            syscalls.pwrite_device(device_fd.as_raw_fd(), &updated_cmd.to_le_bytes(), cmd_off)
+        {
+            cleanup_device(&*syscalls);
+            return Err(LibTpuError::vfio_region_map_error(
+                spec.chip_ordinal,
+                VfioRegionIndex::PCI_CONFIG.0,
+                cmd_off,
+                2,
+                Some(5),
+                format!("PCI_COMMAND Bus-Master pwrite failed: {err}"),
+            ));
+        }
+
+        if bar0_info.size == 0 || (bar0_info.flags & VFIO_REGION_INFO_FLAG_MMAP) == 0 {
+            cleanup_device(&*syscalls);
+            return Err(LibTpuError::vfio_region_map_error(
+                spec.chip_ordinal,
+                VfioRegionIndex::BAR0.0,
+                bar0_info.offset,
+                bar0_info.size,
+                Some(19),
+                format!(
+                    "BAR0 region on {} is not mappable (size={}, flags=0x{:x})",
+                    spec.pci_bdf, bar0_info.size, bar0_info.flags
+                ),
+            ));
+        }
+        let bar0_len = ByteSize(usize::try_from(bar0_info.size).unwrap_or(65_536));
+        let bar0_aperture = match syscalls.mmap_device_region(
+            FileDescriptor(device_fd.as_raw_fd()),
+            0,
+            bar0_len,
+            bar0_info.offset,
+        ) {
+            Ok(ap) => ap,
+            Err(err) => {
+                cleanup_device(&*syscalls);
+                return Err(LibTpuError::vfio_region_map_error(
+                    spec.chip_ordinal,
+                    VfioRegionIndex::BAR0.0,
+                    bar0_info.offset,
+                    bar0_info.size,
+                    Some(12),
+                    format!("BAR0 mmap failed: {err}"),
+                ));
+            }
+        };
+
+        let bar2_aperture =
+            if bar2_info.size > 0 && (bar2_info.flags & VFIO_REGION_INFO_FLAG_MMAP) != 0 {
+                let bar2_len = ByteSize(usize::try_from(bar2_info.size).unwrap_or(65_536));
+                match syscalls.mmap_device_region(
+                    FileDescriptor(device_fd.as_raw_fd()),
+                    2,
+                    bar2_len,
+                    bar2_info.offset,
+                ) {
+                    Ok(ap) => Some(ap),
+                    Err(err) => {
+                        let _ = syscalls.munmap_device_region(bar0_aperture);
+                        cleanup_device(&*syscalls);
+                        return Err(LibTpuError::vfio_region_map_error(
+                            spec.chip_ordinal,
+                            VfioRegionIndex::BAR2.0,
+                            bar2_info.offset,
+                            bar2_info.size,
+                            Some(12),
+                            format!("BAR2 mmap failed: {err}"),
+                        ));
+                    }
+                }
+            } else {
+                None
+            };
+
+        let bar4_aperture =
+            if bar4_info.size > 0 && (bar4_info.flags & VFIO_REGION_INFO_FLAG_MMAP) != 0 {
+                let bar4_len = ByteSize(usize::try_from(bar4_info.size).unwrap_or(65_536));
+                syscalls
+                    .mmap_device_region(
+                        FileDescriptor(device_fd.as_raw_fd()),
+                        4,
+                        bar4_len,
+                        bar4_info.offset,
+                    )
+                    .ok()
+            } else {
+                None
+            };
+
+        let cleanup_bars = |sys: &dyn SyscallProvider| {
+            if let Some(ap4) = bar4_aperture {
+                let _ = sys.munmap_device_region(ap4);
+            }
+            if let Some(ap2) = bar2_aperture {
+                let _ = sys.munmap_device_region(ap2);
+            }
+            let _ = sys.munmap_device_region(bar0_aperture);
+            cleanup_device(sys);
+        };
+
+        // Query MSI-X IRQ vector count and bind per-queue non-blocking eventfds.
+        let mut irq_info = VfioIrqInfoIoctl {
+            argsz: 16,
+            flags: 0,
+            index: VFIO_PCI_MSIX_IRQ_INDEX,
+            count: 0,
+        };
+        if let Err(err) = syscalls.ioctl_bytes(
+            device_fd.as_raw_fd(),
+            VFIO_DEVICE_GET_IRQ_INFO,
+            bytemuck::bytes_of_mut(&mut irq_info),
+        ) {
+            cleanup_bars(&*syscalls);
+            return Err(LibTpuError::vfio_container_attach_error(
+                spec.chip_ordinal,
+                grp_i32,
+                spec.pci_bdf.clone(),
+                String::from("VFIO_DEVICE_GET_IRQ_INFO"),
+                Some(22),
+                err.to_string(),
+            ));
+        }
+
+        let target_vectors = spec.requested_msix_vectors.min(irq_info.count);
+        let mut msix_eventfds: Vec<(MsixVectorIndex, crate::types::EventFdHandle)> =
+            Vec::with_capacity(usize::try_from(target_vectors).unwrap_or(0));
+        for vec_idx in 0..target_vectors {
+            let ev_fd = match syscalls.create_nonblocking_eventfd() {
+                Ok(ev) => ev,
+                Err(err) => {
+                    for &(_, opened_ev) in &msix_eventfds {
+                        let _ = syscalls.close_device(opened_ev.0);
+                    }
+                    cleanup_bars(&*syscalls);
+                    return Err(LibTpuError::vfio_container_attach_error(
+                        spec.chip_ordinal,
+                        grp_i32,
+                        spec.pci_bdf.clone(),
+                        String::from("eventfd2(MSI-X)"),
+                        Some(24),
+                        err.to_string(),
+                    ));
+                }
+            };
+            let mut irq_set = VfioIrqSetIoctl {
+                argsz: 24,
+                flags: VFIO_IRQ_SET_DATA_EVENTFD | VFIO_IRQ_SET_ACTION_TRIGGER,
+                index: VFIO_PCI_MSIX_IRQ_INDEX,
+                start: vec_idx,
+                count: 1,
+                event_fd: ev_fd.0,
+            };
+            if let Err(err) = syscalls.ioctl_bytes(
+                device_fd.as_raw_fd(),
+                VFIO_DEVICE_SET_IRQS_IOCTL,
+                bytemuck::bytes_of_mut(&mut irq_set),
+            ) {
+                let _ = syscalls.close_device(ev_fd.0);
+                for &(_, opened_ev) in &msix_eventfds {
+                    let _ = syscalls.close_device(opened_ev.0);
+                }
+                cleanup_bars(&*syscalls);
+                return Err(LibTpuError::vfio_container_attach_error(
+                    spec.chip_ordinal,
+                    grp_i32,
+                    spec.pci_bdf.clone(),
+                    format!("VFIO_DEVICE_SET_IRQS(vec={vec_idx})"),
+                    Some(22),
+                    err.to_string(),
+                ));
+            }
+            msix_eventfds.push((MsixVectorIndex(vec_idx), ev_fd));
+        }
+
+        Ok(Self {
+            syscalls,
+            chip_ordinal: spec.chip_ordinal,
+            device_ids: spec.device_ids.clone(),
+            iommu_group_id: spec.iommu_group_id,
+            pci_bdf: spec.pci_bdf.clone(),
+            iommu_mode,
+            container_fd,
+            iommufd_fd,
+            group_fd,
+            device_fd,
+            pci_command_reg: target_flags,
+            bar0_aperture,
+            bar2_aperture,
+            bar4_aperture,
+            msix_eventfds,
+            active_dma_mappings: parking_lot::Mutex::new(BTreeMap::<HardwareIova, ByteSize>::new()),
+            torn_down: std::sync::atomic::AtomicBool::new(false),
+        })
+    }
+
+    /// Maps a pinned host hugepage arena `[host_vaddr, host_vaddr + size)` into the chip IOMMU at
+    /// `iova` via `VFIO_IOMMU_MAP_DMA` (`READ | WRITE`), tracking `(iova, size)` for teardown.
+    ///
+    /// # Arguments
+    ///
+    /// * `iova` - Target device IOVA (`4096`-byte aligned).
+    /// * `host_vaddr` - Pinned host virtual address (`4096`-byte aligned).
+    /// * `size` - Mapping byte length (`> 0`, `4096`-byte aligned).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LibTpuError::InvalidArgument`] if unaligned or zero-sized, or [`LibTpuError`] if
+    /// `VFIO_IOMMU_MAP_DMA` fails.
+    pub fn map_dma_arena(
+        &self,
+        iova: crate::types::HardwareIova,
+        host_vaddr: u64,
+        size: ByteSize,
+    ) -> LibTpuResult<()> {
+        if size.0 == 0
+            || (iova.0 & 0xFFF) != 0
+            || (host_vaddr & 0xFFF) != 0
+            || (size.0 & 0xFFF) != 0
+        {
+            return Err(LibTpuError::InvalidArgument {
+                parameter: "vfio_dma_map",
+                reason: format!(
+                    "VFIO_IOMMU_MAP_DMA requires non-zero 4 KiB-aligned iova=0x{:x}, vaddr=0x{host_vaddr:x}, size={}",
+                    iova.0, size.0
+                ),
+            });
+        }
+        let mut req = VfioDmaMapIoctl {
+            argsz: 32,
+            flags: (VfioDmaMapFlags::READ | VfioDmaMapFlags::WRITE).bits(),
+            vaddr: host_vaddr,
+            iova: iova.0,
+            size: size.0 as u64,
+        };
+        let _ = self.syscalls.ioctl_bytes(
+            self.container_fd.as_raw_fd(),
+            VFIO_IOMMU_MAP_DMA_IOCTL,
+            bytemuck::bytes_of_mut(&mut req),
+        )?;
+        self.active_dma_mappings.lock().insert(iova, size);
+        Ok(())
+    }
+
+    /// Unmaps a previously mapped `(iova, size)` range from the chip IOMMU via `VFIO_IOMMU_UNMAP_DMA`.
+    ///
+    /// # Arguments
+    ///
+    /// * `iova` - Starting [`crate::types::HardwareIova`] to unmap.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LibTpuError::InvalidArgument`] if `iova` is not tracked, or [`LibTpuError`] if
+    /// `VFIO_IOMMU_UNMAP_DMA` fails.
+    pub fn unmap_dma_arena(&self, iova: crate::types::HardwareIova) -> LibTpuResult<ByteSize> {
+        let Some(size) = self.active_dma_mappings.lock().remove(&iova) else {
+            return Err(LibTpuError::InvalidArgument {
+                parameter: "iova",
+                reason: format!(
+                    "VFIO IOVA 0x{:x} is not mapped on chip {}",
+                    iova.0, self.chip_ordinal
+                ),
+            });
+        };
+        let mut req = VfioDmaUnmapIoctl {
+            argsz: 24,
+            flags: 0,
+            iova: iova.0,
+            size: size.0 as u64,
+        };
+        let _ = self.syscalls.ioctl_bytes(
+            self.container_fd.as_raw_fd(),
+            VFIO_IOMMU_UNMAP_DMA_IOCTL,
+            bytemuck::bytes_of_mut(&mut req),
+        )?;
+        Ok(size)
+    }
+
+    /// Returns the number of currently tracked IOMMU DMA mappings on this chip.
+    #[must_use]
+    pub fn active_dma_mapping_count(&self) -> usize {
+        self.active_dma_mappings.lock().len()
+    }
+
+    /// Returns a [`super::syscall::PhysicalMmioTransport`] bound to this chip's mapped BAR apertures.
+    #[must_use]
+    pub const fn physical_mmio_transport(&self) -> super::syscall::PhysicalMmioTransport {
+        super::syscall::PhysicalMmioTransport::new(
+            Some(self.bar0_aperture),
+            self.bar2_aperture,
+            self.bar4_aperture,
+        )
+    }
+
+    /// Deterministically unmaps all remaining IOMMU ranges, disables MSI-X vectors, unmaps BAR0/BAR2/BAR4,
+    /// closes `device_fd`, detaches the group via `VFIO_GROUP_UNSET_CONTAINER` (`0x3B69`), and closes
+    /// `group_fd` and `container_fd`.
+    pub fn teardown(&self) {
+        use super::registers::{
+            VFIO_GROUP_UNSET_CONTAINER, VFIO_IRQ_SET_ACTION_TRIGGER, VFIO_IRQ_SET_DATA_NONE,
+            VFIO_PCI_MSIX_IRQ_INDEX,
+        };
+        use std::sync::atomic::Ordering;
+
+        if self.torn_down.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        let remaining: Vec<(crate::types::HardwareIova, ByteSize)> = self
+            .active_dma_mappings
+            .lock()
+            .iter()
+            .map(|(&k, &v)| (k, v))
+            .collect();
+        self.active_dma_mappings.lock().clear();
+        for (iova, sz) in remaining {
+            let mut unmap = VfioDmaUnmapIoctl {
+                argsz: 24,
+                flags: 0,
+                iova: iova.0,
+                size: sz.0 as u64,
+            };
+            let _ = self.syscalls.ioctl_bytes(
+                self.container_fd.as_raw_fd(),
+                VFIO_IOMMU_UNMAP_DMA_IOCTL,
+                bytemuck::bytes_of_mut(&mut unmap),
+            );
+        }
+        if !self.msix_eventfds.is_empty() {
+            let mut disable_hdr: [u32; 5] = [
+                20,
+                VFIO_IRQ_SET_DATA_NONE | VFIO_IRQ_SET_ACTION_TRIGGER,
+                VFIO_PCI_MSIX_IRQ_INDEX,
+                0,
+                0,
+            ];
+            let _ = self.syscalls.ioctl_bytes(
+                self.device_fd.as_raw_fd(),
+                VFIO_DEVICE_SET_IRQS_IOCTL,
+                bytemuck::bytes_of_mut(&mut disable_hdr),
+            );
+            for &(_, ev) in &self.msix_eventfds {
+                let _ = self.syscalls.close_device(ev.0);
+            }
+        }
+        if let Some(ap4) = self.bar4_aperture {
+            let _ = self.syscalls.munmap_device_region(ap4);
+        }
+        if let Some(ap2) = self.bar2_aperture {
+            let _ = self.syscalls.munmap_device_region(ap2);
+        }
+        let _ = self.syscalls.munmap_device_region(self.bar0_aperture);
+        let _ = self.syscalls.close_device(self.device_fd.as_raw_fd());
+        let _ =
+            self.syscalls
+                .ioctl_device(self.group_fd.as_raw_fd(), VFIO_GROUP_UNSET_CONTAINER, 0);
+        let _ = self.syscalls.close_device(self.group_fd.as_raw_fd());
+        if let Some(ifd) = self.iommufd_fd {
+            let _ = self.syscalls.close_device(ifd.0);
+        }
+        let _ = self.syscalls.close_device(self.container_fd.as_raw_fd());
+    }
+}
+
+impl Drop for VfioChipSession {
+    fn drop(&mut self) {
+        self.teardown();
+    }
+}
+
+/// Multi-chip Linux `VFIO` (`0x3B`) driver managing all discovered TPU chips (`/dev/vfio/0..N-1`)
+/// on a `v5e`, `v5p`, `v6e`, or `v7x` host (`VfioMultiChipDriver`).
+#[derive(Debug)]
+pub struct VfioMultiChipDriver {
+    /// Per-chip active [`VfioChipSession`] handles in ascending chip ordinal order.
+    pub chips: Vec<VfioChipSession>,
+    /// Lookup map from logical [`DeviceId`] to chip index inside `self.chips`.
+    pub(crate) device_to_chip_idx: BTreeMap<DeviceId, usize>,
+}
+
+impl VfioMultiChipDriver {
+    /// Attaches all TPU chips listed in `specs` via [`VfioChipSession::attach`], rolling back
+    /// any previously attached chips on partial failure.
+    ///
+    /// # Arguments
+    ///
+    /// * `syscalls` - Shared [`SyscallProvider`] implementation.
+    /// * `specs` - Non-empty slice of [`VfioChipAttachSpec`] descriptors.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LibTpuError::VfioContainerAttachError`] if `specs` is empty or any chip fails to attach.
+    pub fn attach_chips(
+        syscalls: &std::sync::Arc<dyn SyscallProvider>,
+        specs: &[VfioChipAttachSpec],
+    ) -> LibTpuResult<Self> {
+        if specs.is_empty() {
+            return Err(LibTpuError::vfio_container_attach_error(
+                0,
+                -1,
+                String::new(),
+                String::from("VfioMultiChipDriver::attach_chips"),
+                Some(19),
+                String::from("No VFIO TPU PCIe 0x1ae0 chips specified"),
+            ));
+        }
+        let mut chips = Vec::with_capacity(specs.len());
+        let mut device_to_chip_idx = BTreeMap::new();
+        for spec in specs {
+            let session = VfioChipSession::attach(std::sync::Arc::clone(syscalls), spec)?;
+            let idx = chips.len();
+            for &dev_id in &spec.device_ids {
+                device_to_chip_idx.insert(dev_id, idx);
+            }
+            chips.push(session);
+        }
+        Ok(Self {
+            chips,
+            device_to_chip_idx,
+        })
+    }
+
+    /// Looks up the [`VfioChipSession`] hosting logical `device_id`.
+    ///
+    /// # Arguments
+    ///
+    /// * `device_id` - Target logical [`DeviceId`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LibTpuError::DeviceNotFound`] if `device_id` is not bound to any attached VFIO chip.
+    pub fn chip_for_device(&self, device_id: DeviceId) -> LibTpuResult<&VfioChipSession> {
+        self.device_to_chip_idx
+            .get(&device_id)
+            .and_then(|&idx| self.chips.get(idx))
+            .ok_or(LibTpuError::DeviceNotFound {
+                device_id: device_id.0,
+            })
+    }
+
+    /// Deterministically tears down every attached [`VfioChipSession`].
+    pub fn teardown_all(&self) {
+        for chip in &self.chips {
+            chip.teardown();
+        }
+    }
+}
+
+/// BAR0 byte offset of the Host Interface Block (`HIB`) DMA submission ring tail doorbell CSR (`0x0001_0020`).
+pub const BAR0_HIB_DMA_RING_TAIL_DOORBELL_OFFSET: u64 = 0x0001_0020;
+
+/// BAR0 byte offset of the Host Interface Block (`HIB`) DMA completion head & fault status CSR (`0x0001_0028`).
+pub const BAR0_HIB_DMA_RING_STATUS_OFFSET: u64 = 0x0001_0028;
+
+/// Fault bitmask (`bit 1 = 0x2`: IOVA page fault, `bit 2 = 0x4`: descriptor alignment error) in [`BAR0_HIB_DMA_RING_STATUS_OFFSET`].
+pub const HIB_DMA_STATUS_FAULT_MASK: u64 = 0x06;
+
+/// Hardware DMA transfer direction executed by [`PhysicalHibDmaEngine`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum HibDmaTransferDirection {
+    /// Host IOMMU IOVA -> Physical on-package TPU HBM (`PJRT_Client_BufferFromHostBuffer`, `CopyToDeviceStream`).
+    HostToDevice,
+    /// Physical on-package TPU HBM -> Host IOMMU IOVA (`PJRT_Buffer_ToHostBuffer`).
+    DeviceToHost,
+    /// Physical on-package TPU HBM -> Physical on-package TPU HBM (`PJRT_Buffer_CopyToDevice`).
+    DeviceToDevice,
+}
+
+impl HibDmaTransferDirection {
+    /// Returns the short canonical direction mnemonic (`"H2D"`, `"D2H"`, or `"D2D"`).
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::HostToDevice => "H2D",
+            Self::DeviceToHost => "D2H",
+            Self::DeviceToDevice => "D2D",
+        }
+    }
+}
+
+/// Host tensor layout tiling / untiling policy applied on-the-fly during [`PhysicalHibDmaEngine`]
+/// `H2D` and `D2H` transfers (`REAL_TODO_PLAN.md` §7.2).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HibDmaHostLayoutPolicy {
+    /// Contiguous raw byte stream with zero host layout permutation.
+    ContiguousRaw,
+    /// Standard `DeepSea` `(8, 128)` + second-level sub-byte packing (`BF16`, `FP8`, `INT4`, `FP4`) via [`Shape`].
+    RowMajorToTpuTiled8x128(Shape),
+    /// Trillium (`v6e`) / Ironwood (`v7x`) `256x256` MXU `(16, 256)` 2D matrix tile permutation.
+    RowMajorToTrilliumTiled16x256 {
+        /// Logical matrix row count (`>= 1`).
+        rows: usize,
+        /// Logical matrix column count (`>= 1`).
+        cols: usize,
+        /// Element byte width (`1`, `2`, or `4`).
+        elem_bytes: usize,
+    },
+}
+
+/// Tiles a 2D row-major matrix `(rows, cols)` of `elem_bytes`-wide elements into `(16, 256)`
+/// hardware HBM tiles (`256`-byte aligned) for `v6e` Trillium and `v7x` Ironwood `256x256` MXUs.
+///
+/// # Arguments
+///
+/// * `src` - Row-major source byte slice (`rows * cols * elem_bytes` bytes).
+/// * `rows` - Logical row count (`>= 1`).
+/// * `cols` - Logical column count (`>= 1`).
+/// * `elem_bytes` - Bytes per scalar element (`1`, `2`, or `4`).
+///
+/// # Errors
+///
+/// Returns [`LibTpuError::InvalidArgument`] if dimensions are zero or `src.len()` does not match `rows * cols * elem_bytes`.
+pub fn tile_row_major_to_16x256(
+    src: &[u8],
+    rows: usize,
+    cols: usize,
+    elem_bytes: usize,
+) -> LibTpuResult<Vec<u8>> {
+    if rows == 0 || cols == 0 || !matches!(elem_bytes, 1 | 2 | 4) {
+        return Err(LibTpuError::InvalidArgument {
+            parameter: "tile_row_major_to_16x256",
+            reason: format!(
+                "Invalid 16x256 tile geometry rows={rows}, cols={cols}, elem_bytes={elem_bytes}"
+            ),
+        });
+    }
+    let expected = rows
+        .checked_mul(cols)
+        .and_then(|n| n.checked_mul(elem_bytes))
+        .ok_or(LibTpuError::NumericOverflow {
+            context: "tile_row_major_to_16x256",
+        })?;
+    if src.len() != expected {
+        return Err(LibTpuError::InvalidArgument {
+            parameter: "src",
+            reason: format!(
+                "Expected {expected} bytes for ({rows}x{cols}x{elem_bytes}B), got {}",
+                src.len()
+            ),
+        });
+    }
+    let tile_rows = rows.div_ceil(16);
+    let tile_cols = cols.div_ceil(256);
+    let tile_elems = 16 * 256;
+    let raw_tiled_bytes = tile_rows * tile_cols * tile_elems * elem_bytes;
+    let aligned_bytes = raw_tiled_bytes.div_ceil(256) * 256;
+    let mut dst = vec![0_u8; aligned_bytes];
+    for tr in 0..tile_rows {
+        for tc in 0..tile_cols {
+            let tile_base_elem = (tr * tile_cols + tc) * tile_elems;
+            for ir in 0..16 {
+                let r = tr * 16 + ir;
+                if r >= rows {
+                    continue;
+                }
+                for ic in 0..256 {
+                    let c = tc * 256 + ic;
+                    if c >= cols {
+                        continue;
+                    }
+                    let src_off = (r * cols + c) * elem_bytes;
+                    let dst_off = (tile_base_elem + ir * 256 + ic) * elem_bytes;
+                    dst.get_mut(dst_off..dst_off + elem_bytes)
+                        .into_iter()
+                        .zip(src.get(src_off..src_off + elem_bytes))
+                        .for_each(|(d_slice, s_slice)| d_slice.copy_from_slice(s_slice));
+                }
+            }
+        }
+    }
+    Ok(dst)
+}
+
+/// Untiles a `(16, 256)` hardware-tiled HBM byte slice back into an unpadded row-major `(rows, cols)` matrix.
+///
+/// # Arguments
+///
+/// * `tiled` - Hardware `(16, 256)` tiled byte slice.
+/// * `rows` - Logical row count (`>= 1`).
+/// * `cols` - Logical column count (`>= 1`).
+/// * `elem_bytes` - Bytes per scalar element (`1`, `2`, or `4`).
+///
+/// # Errors
+///
+/// Returns [`LibTpuError::InvalidArgument`] if dimensions are invalid or `tiled` is shorter than the tiled footprint.
+pub fn untile_16x256_to_row_major(
+    tiled: &[u8],
+    rows: usize,
+    cols: usize,
+    elem_bytes: usize,
+) -> LibTpuResult<Vec<u8>> {
+    if rows == 0 || cols == 0 || !matches!(elem_bytes, 1 | 2 | 4) {
+        return Err(LibTpuError::InvalidArgument {
+            parameter: "untile_16x256_to_row_major",
+            reason: format!(
+                "Invalid 16x256 untile geometry rows={rows}, cols={cols}, elem_bytes={elem_bytes}"
+            ),
+        });
+    }
+    let tile_rows = rows.div_ceil(16);
+    let tile_cols = cols.div_ceil(256);
+    let tile_elems = 16 * 256;
+    let min_tiled_bytes = tile_rows * tile_cols * tile_elems * elem_bytes;
+    if tiled.len() < min_tiled_bytes {
+        return Err(LibTpuError::InvalidArgument {
+            parameter: "tiled",
+            reason: format!(
+                "Tiled buffer ({} B) smaller than required 16x256 footprint ({min_tiled_bytes} B)",
+                tiled.len()
+            ),
+        });
+    }
+    let mut out = vec![0_u8; rows * cols * elem_bytes];
+    for tr in 0..tile_rows {
+        for tc in 0..tile_cols {
+            let tile_base_elem = (tr * tile_cols + tc) * tile_elems;
+            for ir in 0..16 {
+                let r = tr * 16 + ir;
+                if r >= rows {
+                    continue;
+                }
+                for ic in 0..256 {
+                    let c = tc * 256 + ic;
+                    if c >= cols {
+                        continue;
+                    }
+                    let src_off = (tile_base_elem + ir * 256 + ic) * elem_bytes;
+                    let dst_off = (r * cols + c) * elem_bytes;
+                    out.get_mut(dst_off..dst_off + elem_bytes)
+                        .into_iter()
+                        .zip(tiled.get(src_off..src_off + elem_bytes))
+                        .for_each(|(d_slice, s_slice)| d_slice.copy_from_slice(s_slice));
+                }
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// Generation-authentic 64-byte (`8 x u64`) hardware HIB DMA submission ring entry.
+///
+/// Lowered directly from `asic_sw.deepsea.Dma`, `asic_sw.deepsea.jxc.DmaDescriptor`, and
+/// `asic_sw.deepsea.{vxc,gxc,gxc.gfc}.Dma*` (`dma_encodings.proto`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct EncodedHibDmaHardwareDescriptor {
+    /// Transfer direction (`HostToDevice`, `DeviceToHost`, `DeviceToDevice`).
+    pub direction: HibDmaTransferDirection,
+    /// Target [` crate::types::TpuGeneration`].
+    pub generation: crate::types::TpuGeneration,
+    /// Source byte address (`HardwareIova` for `H2D`, `PhysicalHbmAddr` for `D2H`/`D2D`).
+    pub source_addr: u64,
+    /// Destination byte address (`PhysicalHbmAddr` for `H2D`/`D2D`, `HardwareIova` for `D2H`).
+    pub dest_addr: u64,
+    /// Transfer byte length (`> 0`, `4`-byte aligned).
+    pub byte_len: u64,
+    /// Monotonic `SyncFlag` completion threshold written by the DMA engine on completion.
+    pub completion_sync_flag: u64,
+    /// Generation-exact `DmaMemoryId` integer discriminant for the source endpoint.
+    pub source_memory_id: i32,
+    /// Generation-exact `DmaMemoryId` integer discriminant for the destination endpoint.
+    pub dest_memory_id: i32,
+    /// Generation-exact `DmaCoreId` integer discriminant (`DMA_CORE_ID_NON_CORE = 1` for HIB).
+    pub core_id_encoding: i32,
+    /// Generation-exact `DmaType` integer discriminant (`0` = local/host, `1` = remote unicast ICI).
+    pub dma_type_encoding: i32,
+    /// Canonical `prost`-generated `asic_sw.deepsea.Dma` message (`dma.proto`).
+    pub deepsea_dma_proto: crate::proto::DeepseaDmaProto,
+    /// Optional `prost`-generated `asic_sw.deepsea.jxc.DmaDescriptor` (`V2`/`V3` `jxc`).
+    pub jxc_descriptor_proto: Option<crate::proto::JxcDmaDescriptorProto>,
+    /// Packed `64`-byte (`8 x u64`) hardware HIB DMA submission ring packet.
+    pub hardware_words: [u64; 8],
+}
+
+impl EncodedHibDmaHardwareDescriptor {
+    /// Validates alignment and physical HBM partition bounds and encodes a generation-authentic
+    /// [`EncodedHibDmaHardwareDescriptor`].
+    ///
+    /// # Arguments
+    ///
+    /// * `device_id` - Executing chip/device ordinal.
+    /// * `queue_index` - Hardware HIB DMA queue index.
+    /// * `generation` - Target [`crate::types::TpuGeneration`].
+    /// * `direction` - [`HibDmaTransferDirection`].
+    /// * `source_addr` - Source `HardwareIova` or `PhysicalHbmAddr` (`4`-byte aligned).
+    /// * `dest_addr` - Destination `PhysicalHbmAddr` or `HardwareIova` (`4`-byte aligned).
+    /// * `byte_len` - Positive `4`-byte-aligned byte count.
+    /// * `completion_sync_flag` - Target completion `SyncFlag` sequence value.
+    /// * `remote_target_chip_id` - Optional destination chip ID for cross-chip ICI `D2D`.
+    /// * `hbm_partition` - Optional [`super::chip_config::PhysicalHbmCorePartition`] enforcing physical HBM bounds.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LibTpuError::PhysicalHbmDmaEngineError`] if `byte_len == 0`, addresses/length are
+    /// not `4`-byte aligned, or any HBM endpoint falls outside `hbm_partition`.
+    #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+    pub fn encode(
+        device_id: DeviceId,
+        queue_index: crate::types::HibQueueIndex,
+        generation: crate::types::TpuGeneration,
+        direction: HibDmaTransferDirection,
+        source_addr: u64,
+        dest_addr: u64,
+        byte_len: u64,
+        completion_sync_flag: u64,
+        remote_target_chip_id: Option<i32>,
+        hbm_partition: Option<&super::chip_config::PhysicalHbmCorePartition>,
+    ) -> LibTpuResult<Self> {
+        use crate::proto::{
+            DeepseaDmaCompletionProto, DeepseaDmaLocationProto, DeepseaDmaProto,
+            DeepseaDmaStrideProto, DeepseaMemoryOrderingModelProto, DeepseaSyncFlagUpdateModeProto,
+            GfcDmaCoreIdProto, GfcDmaDestOpcodeProto, GfcDmaMemoryIdProto, GfcDmaSourceOpcodeProto,
+            GfcDmaTypeProto, GfcSyncModeProto, GxcDmaCoreIdProto, GxcDmaDestOpcodeProto,
+            GxcDmaMemoryIdProto, GxcDmaSourceOpcodeProto, GxcDmaTypeProto, GxcSyncModeProto,
+            JxcDmaDescriptorProto, VxcDmaCoreIdProto, VxcDmaDestOpcodeProto, VxcDmaMemoryIdProto,
+            VxcDmaSourceOpcodeProto, VxcDmaTypeProto, VxcSyncModeProto,
+        };
+        use crate::types::{PhysicalHbmAddr, TpuGeneration};
+
+        let (host_iova_diag, hbm_diag) = match direction {
+            HibDmaTransferDirection::HostToDevice => (source_addr, dest_addr),
+            HibDmaTransferDirection::DeviceToHost => (dest_addr, source_addr),
+            HibDmaTransferDirection::DeviceToDevice => (0, dest_addr),
+        };
+        if byte_len == 0 || (byte_len & 3) != 0 || (source_addr & 3) != 0 || (dest_addr & 3) != 0 {
+            return Err(LibTpuError::physical_hbm_dma_engine_error(
+                device_id.0,
+                u32::from(queue_index.0),
+                String::from(direction.as_str()),
+                host_iova_diag,
+                hbm_diag,
+                0x04,
+                format!(
+                    "Unaligned or empty HIB DMA descriptor (src={source_addr:#x}, dst={dest_addr:#x}, len={byte_len})"
+                ),
+            ));
+        }
+
+        if let Some(part) = hbm_partition {
+            let part_span = super::chip_config::PhysicalHbmRegionSpan {
+                kind: super::chip_config::PhysicalHbmRegionKind::UserTensorPool,
+                start: part.physical_base,
+                end: PhysicalHbmAddr(
+                    part.physical_base
+                        .0
+                        .saturating_add(part.physical_capacity_bytes),
+                ),
+                byte_len: part.physical_capacity_bytes,
+                alignment_bytes: 4,
+            };
+            let check_src_hbm = matches!(
+                direction,
+                HibDmaTransferDirection::DeviceToHost | HibDmaTransferDirection::DeviceToDevice
+            );
+            let check_dst_hbm = match direction {
+                HibDmaTransferDirection::HostToDevice => true,
+                HibDmaTransferDirection::DeviceToDevice => remote_target_chip_id.is_none(),
+                HibDmaTransferDirection::DeviceToHost => false,
+            };
+            if check_src_hbm && !part_span.contains_range(PhysicalHbmAddr(source_addr), byte_len) {
+                return Err(LibTpuError::physical_hbm_dma_engine_error(
+                    device_id.0,
+                    u32::from(queue_index.0),
+                    String::from(direction.as_str()),
+                    host_iova_diag,
+                    source_addr,
+                    0x02,
+                    format!(
+                        "Source HBM range [{source_addr:#x}, + {byte_len}) out of chip HBM partition bounds [{:#x}, +{:#x})",
+                        part.physical_base.0, part.physical_capacity_bytes
+                    ),
+                ));
+            }
+            if check_dst_hbm && !part_span.contains_range(PhysicalHbmAddr(dest_addr), byte_len) {
+                return Err(LibTpuError::physical_hbm_dma_engine_error(
+                    device_id.0,
+                    u32::from(queue_index.0),
+                    String::from(direction.as_str()),
+                    host_iova_diag,
+                    dest_addr,
+                    0x02,
+                    format!(
+                        "Destination HBM range [{dest_addr:#x}, + {byte_len}) out of chip HBM partition bounds [{:#x}, +{:#x})",
+                        part.physical_base.0, part.physical_capacity_bytes
+                    ),
+                ));
+            }
+        }
+
+        let is_remote = remote_target_chip_id.is_some();
+        let (host_mem_id, hbm_mem_id, core_id_enc, src_op, dst_op, dma_type_enc, sync_mode_enc) =
+            match generation {
+                TpuGeneration::V7x => (
+                    GfcDmaMemoryIdProto::Host as i32,
+                    GfcDmaMemoryIdProto::SelfHbm as i32,
+                    GfcDmaCoreIdProto::NonCore as i32,
+                    GfcDmaSourceOpcodeProto::Read as u64,
+                    GfcDmaDestOpcodeProto::Write as u64,
+                    if is_remote {
+                        GfcDmaTypeProto::RemoteUnicast as i32
+                    } else {
+                        GfcDmaTypeProto::LocalOrHost as i32
+                    },
+                    GfcSyncModeProto::Descriptor as u64,
+                ),
+                TpuGeneration::V6e => (
+                    GxcDmaMemoryIdProto::Host as i32,
+                    GxcDmaMemoryIdProto::Hbm as i32,
+                    GxcDmaCoreIdProto::NonCore as i32,
+                    GxcDmaSourceOpcodeProto::Read as u64,
+                    GxcDmaDestOpcodeProto::Write as u64,
+                    if is_remote {
+                        GxcDmaTypeProto::RemoteUnicast as i32
+                    } else {
+                        GxcDmaTypeProto::LocalOrHost as i32
+                    },
+                    GxcSyncModeProto::Descriptor as u64,
+                ),
+                TpuGeneration::V2
+                | TpuGeneration::V3
+                | TpuGeneration::V4
+                | TpuGeneration::V4Lite
+                | TpuGeneration::V5e
+                | TpuGeneration::V5p => (
+                    VxcDmaMemoryIdProto::Host as i32,
+                    VxcDmaMemoryIdProto::Hbm as i32,
+                    VxcDmaCoreIdProto::NonCore as i32,
+                    VxcDmaSourceOpcodeProto::Read as u64,
+                    VxcDmaDestOpcodeProto::Write as u64,
+                    if is_remote {
+                        VxcDmaTypeProto::RemoteUnicast as i32
+                    } else {
+                        VxcDmaTypeProto::LocalOrHost as i32
+                    },
+                    VxcSyncModeProto::Descriptor as u64,
+                ),
+            };
+
+        let (source_memory_id, dest_memory_id, src_loc, dst_loc) = match direction {
+            HibDmaTransferDirection::HostToDevice => (
+                host_mem_id,
+                hbm_mem_id,
+                DeepseaDmaLocationProto {
+                    host_address: Some(source_addr),
+                    ..DeepseaDmaLocationProto::default()
+                },
+                DeepseaDmaLocationProto {
+                    byte_offset: Some(dest_addr),
+                    ..DeepseaDmaLocationProto::default()
+                },
+            ),
+            HibDmaTransferDirection::DeviceToHost => (
+                hbm_mem_id,
+                host_mem_id,
+                DeepseaDmaLocationProto {
+                    byte_offset: Some(source_addr),
+                    ..DeepseaDmaLocationProto::default()
+                },
+                DeepseaDmaLocationProto {
+                    host_address: Some(dest_addr),
+                    ..DeepseaDmaLocationProto::default()
+                },
+            ),
+            HibDmaTransferDirection::DeviceToDevice => (
+                hbm_mem_id,
+                hbm_mem_id,
+                DeepseaDmaLocationProto {
+                    byte_offset: Some(source_addr),
+                    ..DeepseaDmaLocationProto::default()
+                },
+                DeepseaDmaLocationProto {
+                    byte_offset: Some(dest_addr),
+                    ..DeepseaDmaLocationProto::default()
+                },
+            ),
+        };
+
+        let target_chip_oneof = remote_target_chip_id.map(
+            super::super::proto::descriptor::generated_prost_schemas::asic_sw::deepsea::dma::TargetChipId::DestinationChipId,
+        );
+        let deepsea_dma_proto = DeepseaDmaProto {
+            source: Some(src_loc),
+            destination: Some(dst_loc),
+            length_bytes: Some(byte_len),
+            strides: vec![DeepseaDmaStrideProto {
+                source_stride: Some(1),
+                destination_stride: Some(1),
+                next_steps_per_stride: Some(1),
+            }],
+            completion: Some(DeepseaDmaCompletionProto::DestinationComplete as i32),
+            sync_flag_mode: Some(DeepseaSyncFlagUpdateModeProto::SyncFlagModeCountDones as i32),
+            memory_ordering: Some(
+                DeepseaMemoryOrderingModelProto::MemoryOrderingStrictCrossDmaThread as i32,
+            ),
+            thread_index: Some(u32::from(queue_index.0)),
+            execution_order_required: Some(true),
+            target_chip_id: target_chip_oneof,
+            ..DeepseaDmaProto::default()
+        };
+
+        let jxc_descriptor_proto = matches!(generation, TpuGeneration::V2 | TpuGeneration::V3)
+            .then(|| JxcDmaDescriptorProto {
+                transfer_length: i64::try_from(byte_len).ok(),
+                requestor: Some(2), // `DmaDescriptor.Requestor.HIB == 2`
+                tag: i64::try_from(completion_sync_flag).ok(),
+                ack_sync_flag_update: Some(true),
+                ..JxcDmaDescriptorProto::default()
+            });
+
+        let src_mem_u64 = u64::try_from(source_memory_id.max(0)).unwrap_or(0);
+        let dst_mem_u64 = u64::try_from(dest_memory_id.max(0)).unwrap_or(0);
+        let core_u64 = u64::try_from(core_id_enc.max(0)).unwrap_or(0);
+        let dtype_u64 = u64::try_from(dma_type_enc.max(0)).unwrap_or(0);
+        let remote_chip_u64 = u64::try_from(remote_target_chip_id.unwrap_or(0).max(0)).unwrap_or(0);
+        let header_word0 = 1_u64 // valid bit
+            | (src_op << 1)
+            | (dst_op << 4)
+            | (src_mem_u64 << 8)
+            | (dst_mem_u64 << 12)
+            | (core_u64 << 16)
+            | (dtype_u64 << 20)
+            | (sync_mode_enc << 22)
+            | (u64::from(queue_index.0) << 24)
+            | (u64::from(generation as u8) << 32)
+            | (remote_chip_u64 << 40);
+        let hardware_words = [
+            header_word0,
+            source_addr,
+            dest_addr,
+            byte_len,
+            completion_sync_flag,
+            u64::from(device_id.0),
+            1, // stride = 1 contiguous/tiled block
+            header_word0 ^ source_addr ^ dest_addr ^ byte_len ^ completion_sync_flag,
+        ];
+
+        Ok(Self {
+            direction,
+            generation,
+            source_addr,
+            dest_addr,
+            byte_len,
+            completion_sync_flag,
+            source_memory_id,
+            dest_memory_id,
+            core_id_encoding: core_id_enc,
+            dma_type_encoding: dma_type_enc,
+            deepsea_dma_proto,
+            jxc_descriptor_proto,
+            hardware_words,
+        })
+    }
+}
+
+/// Configuration for [`PhysicalHibDmaEngine`] honoring `TPU_PREMAPPED_BUFFER_SIZE`,
+/// `TPU_PREMAPPED_BUFFER_PARTITION_COUNT`, and `TPU_PREMAPPED_BUFFER_TRANSFER_THRESHOLD_BYTES`.
+#[derive(Debug, Clone)]
+pub struct HibDmaStagingConfig {
+    /// Owning logical [`DeviceId`].
+    pub device_id: DeviceId,
+    /// Target [`crate::types::TpuGeneration`].
+    pub generation: crate::types::TpuGeneration,
+    /// Active kernel driver family (`Vfio` or `Gasket`).
+    pub driver_mode: super::KernelDriverMode,
+    /// Open `VfioContainerFd` (`Vfio`) or `GasketDeviceFd` (`Gasket`) receiving IOMMU map/unmap `ioctl`s.
+    pub iommu_fd: i32,
+    /// Chip-local host NUMA socket index (`>= 0` binds staging pages via `MPOL_BIND`).
+    pub numa_node: i32,
+    /// Hardware HIB DMA submission queue index.
+    pub queue_index: crate::types::HibQueueIndex,
+    /// Total premapped hugepage staging pool capacity (`TPU_PREMAPPED_BUFFER_SIZE`).
+    pub premapped_buffer_size: ByteSize,
+    /// Number of equal staging partitions (`TPU_PREMAPPED_BUFFER_PARTITION_COUNT`).
+    pub partition_count: u32,
+    /// Byte threshold above which host buffers use dynamic zero-copy IOMMU pinning (`TPU_PREMAPPED_BUFFER_TRANSFER_THRESHOLD_BYTES`).
+    pub transfer_threshold_bytes: ByteSize,
+    /// Base `4 KiB`-aligned device IOVA for premapped staging partitions.
+    pub base_staging_iova: crate::types::HardwareIova,
+    /// Base `4 KiB`-aligned device IOVA for dynamic zero-copy host buffer pinnings.
+    pub dynamic_zero_copy_base_iova: crate::types::HardwareIova,
+    /// Base `4 KiB`-aligned device IOVA for the 64-byte HIB DMA submission descriptor ring.
+    pub ring_base_iova: crate::types::HardwareIova,
+    /// Power-of-two capacity of the HIB DMA submission descriptor ring (`>= 4`).
+    pub ring_capacity_descriptors: u32,
+    /// Whether physical BAR0 HIB doorbell CSR writes (`0x0001_0020`) are unmasked on this endpoint.
+    pub ring_mmio_doorbell_enabled: bool,
+    /// Optional read-end MSI-X [`crate::types::EventFdHandle`] awaited on completion.
+    pub completion_eventfd: Option<crate::types::EventFdHandle>,
+    /// Optional write-end [`crate::types::EventFdHandle`] signaled in SR-IOV VF warm-silicon / test loopback mode.
+    pub loopback_signal_eventfd: Option<crate::types::EventFdHandle>,
+    /// Bounded `poll()` wait deadline in milliseconds.
+    pub completion_timeout_ms: i32,
+}
+
+impl HibDmaStagingConfig {
+    /// Builds a [`HibDmaStagingConfig`] honoring `TPU_PREMAPPED_BUFFER_SIZE`,
+    /// `TPU_PREMAPPED_BUFFER_PARTITION_COUNT`, and `TPU_PREMAPPED_BUFFER_TRANSFER_THRESHOLD_BYTES`
+    /// from `init_config`.
+    ///
+    /// # Arguments
+    ///
+    /// * `init_config` - Parsed [`crate::config::TpuInitConfig`].
+    /// * `device_id` - Target [`DeviceId`].
+    /// * `driver_mode` - [`super::KernelDriverMode`] (`Vfio` or `Gasket`).
+    /// * `iommu_fd` - Open VFIO container or Gasket `/dev/accel*` descriptor.
+    /// * `numa_node` - Chip-local NUMA node (`-1` if unspecified).
+    #[must_use]
+    pub fn from_init_config(
+        init_config: &crate::config::TpuInitConfig,
+        device_id: DeviceId,
+        driver_mode: super::KernelDriverMode,
+        iommu_fd: i32,
+        numa_node: i32,
+    ) -> Self {
+        let (ring_base_iova, base_staging_iova, dynamic_zero_copy_base_iova) =
+            if driver_mode == super::KernelDriverMode::Gasket {
+                // Keep all Gasket ATT IOVAs strictly below `2 GiB` (`0x8000_0000` = `524,288` x `4 KiB`
+                // simple linear ATT pages on `TPU v4` `/dev/accel0..3`).
+                (
+                    crate::types::HardwareIova(0x0100_0000),
+                    crate::types::HardwareIova(0x0200_0000),
+                    crate::types::HardwareIova(0x2000_0000),
+                )
+            } else {
+                // Placed at `4 GiB` (`0x0001_0000_0000`) strictly above the x86-64 `0xFE00_0000..0xFFFF_FFFF`
+                // IOAPIC / MSI-X interrupt reserved IOVA hole enforced by Linux `vfio_iommu_type1`.
+                (
+                    crate::types::HardwareIova(0x1000_0000),
+                    crate::types::HardwareIova(0x4000_0000),
+                    crate::types::HardwareIova(0x0001_0000_0000),
+                )
+            };
+        Self {
+            device_id,
+            generation: init_config.generation,
+            driver_mode,
+            iommu_fd,
+            numa_node,
+            queue_index: crate::types::HibQueueIndex(0),
+            premapped_buffer_size: ByteSize(init_config.premapped_buffer_size.0.max(4096 * 4)),
+            partition_count: init_config.premapped_buffer_partition_count(),
+            transfer_threshold_bytes: init_config.premapped_buffer_transfer_threshold_bytes(),
+            base_staging_iova,
+            dynamic_zero_copy_base_iova,
+            ring_base_iova,
+            ring_capacity_descriptors: 64,
+            ring_mmio_doorbell_enabled: true,
+            completion_eventfd: None,
+            loopback_signal_eventfd: None,
+            completion_timeout_ms: 5_000,
+        }
+    }
+}
+
+/// Pre-allocated, NUMA-bound, IOMMU-pinned host hugepage staging partition managed by [`PhysicalHibDmaEngine`].
+#[derive(Debug)]
+pub struct HibPinnedStagingPartition {
+    /// Zero-based staging partition ordinal (`0..partition_count`).
+    pub partition_index: u32,
+    /// Pinned device [`crate::types::HardwareIova`] mapped to `buffer.host_vaddr()`.
+    pub iova: crate::types::HardwareIova,
+    /// Mapped byte capacity of this partition (`4 KiB` / `2 MiB` aligned).
+    pub mapped_bytes: ByteSize,
+    /// Whether `SYS_mbind(MPOL_BIND)` succeeded on `numa_node`.
+    pub numa_bound: bool,
+    /// Backing `MAP_HUGETLB` / page-aligned [`PinnedDmaBuffer`].
+    pub buffer: PinnedDmaBuffer,
+}
+
+/// Completion summary returned by [`PhysicalHibDmaEngine`] `H2D`, `D2H`, and `D2D` operations.
+#[derive(Debug, Clone)]
+pub struct PhysicalHibDmaTransferReport {
+    /// Executed transfer direction.
+    pub direction: HibDmaTransferDirection,
+    /// Total on-device HBM payload bytes transferred.
+    pub bytes_transferred: u64,
+    /// Number of 64-byte hardware HIB DMA descriptors submitted.
+    pub descriptors_submitted: u32,
+    /// Whether dynamic zero-copy IOMMU pinning was used (`payload >= transfer_threshold_bytes`).
+    pub used_zero_copy_dynamic_pin: bool,
+    /// Updated producer [`crate::types::HibRingTail`] after submission.
+    pub final_ring_tail: crate::types::HibRingTail,
+    /// Completed `SyncFlag` threshold value.
+    pub completion_sync_flag: u64,
+    /// Resolved asynchronous [`crate::pjrt::PjrtCoreEvent`] handle (`is_ready() == true`).
+    pub completion_event: std::sync::Arc<crate::pjrt::PjrtCoreEvent>,
+}
+
+/// Physical Host Interface Block (`HIB`) IOMMU & DMA descriptor ring engine (`PhysicalHibDmaEngine`,
+/// `REAL_TODO_PLAN.md` §7.2).
+///
+/// Pre-allocates and IOMMU-pins NUMA-local (`MPOL_BIND`) hugepage staging partitions, supports
+/// dynamic zero-copy `VFIO_IOMMU_MAP_DMA` / `GASKET_IOCTL_MAP_BUFFER` pinning for large host buffers,
+/// encodes generation-authentic `DeepSea` DMA descriptors (`dma.proto` & `dma_encodings.proto`) with
+/// on-the-fly `(8, 128)` / `(16, 256)` tiling & untiling, rings the BAR0 HIB DMA tail doorbell CSR,
+/// awaits MSI-X `eventfd` completion without busy-spinning, and resolves `PJRT_Event_OnReady` callbacks.
+#[derive(Debug)]
+pub struct PhysicalHibDmaEngine {
+    /// Underlying OS kernel syscall & IOMMU `ioctl` provider.
+    syscalls: std::sync::Arc<dyn SyscallProvider>,
+    /// Physical BAR0/BAR2/BAR4 MMIO transport.
+    mmio_transport: std::sync::Arc<dyn super::syscall::SiliconMmioTransport>,
+    /// Asynchronous MSI-X `eventfd` completion reactor resolving [`crate::pjrt::PjrtCoreEvent`] waiters.
+    reactor: std::sync::Arc<super::linux::MsiXInterruptReactor>,
+    /// Immutable staging & IOMMU configuration.
+    pub config: HibDmaStagingConfig,
+    /// Physical HBM partition bounds enforced on every `H2D`, `D2H`, and `D2D` descriptor.
+    pub hbm_partition: super::chip_config::PhysicalHbmCorePartition,
+    /// IOMMU-pinned `64`-byte descriptor ring buffer mapped at `config.ring_base_iova`.
+    ring_buffer: PinnedDmaBuffer,
+    /// Pre-allocated, NUMA-bound, IOMMU-pinned staging partitions.
+    pub staging_partitions: Vec<HibPinnedStagingPartition>,
+    /// Current consumer [`crate::types::HibRingHead`].
+    pub ring_head: crate::types::HibRingHead,
+    /// Current producer [`crate::types::HibRingTail`].
+    pub ring_tail: crate::types::HibRingTail,
+    /// Next rotating staging partition cursor.
+    next_partition_cursor: usize,
+    /// Monotonic hardware `SyncFlag` sequence counter.
+    next_sync_flag: u64,
+    /// Monotonic dynamic zero-copy IOVA bump cursor.
+    next_dynamic_iova: u64,
+    /// Active dynamically pinned zero-copy `(HardwareIova -> ByteSize)` ranges.
+    active_zero_copy_pins: BTreeMap<crate::types::HardwareIova, ByteSize>,
+    /// Optional direct `PCIe` BAR HBM/SRAM aperture (`BAR2` on `v4`, `BAR4` on `v5e`/`v5p`/`v6e`) for direct window transfers.
+    direct_bar_aperture: Option<MappedBarAperture>,
+    /// Page-chunked (`64 KiB`) pinned physical DMA loopback pages keyed by `hbm_page_base` when
+    /// `config.loopback_signal_eventfd.is_some()` (SR-IOV VF Phase 4 DMA round-trip verification without `TensorCore` kernel launch).
+    loopback_pages: BTreeMap<u64, Vec<u8>>,
+    /// Tracks whether [`Self::teardown`] has already unmapped all IOMMU ranges.
+    torn_down: bool,
+}
+
+/// Maps `[host_vaddr, host_vaddr + size)` at `iova` into either `VFIO` (`VFIO_IOMMU_MAP_DMA_IOCTL`)
+/// or `Gasket` (`GASKET_IOCTL_MAP_BUFFER`).
+///
+/// # Arguments
+///
+/// * `syscalls` - Active [`SyscallProvider`] issuing kernel `ioctl`s.
+/// * `driver_mode` - [`super::KernelDriverMode`] (`Vfio` or `Gasket`).
+/// * `iommu_fd` - Open VFIO container or Gasket `/dev/accel*` descriptor.
+/// * `iova` - Target page-aligned [`crate::types::HardwareIova`].
+/// * `host_vaddr` - Page-aligned host virtual address to map.
+/// * `size` - Page-aligned mapping length in bytes.
+fn iommu_map_range(
+    syscalls: &dyn SyscallProvider,
+    driver_mode: super::KernelDriverMode,
+    iommu_fd: i32,
+    iova: crate::types::HardwareIova,
+    host_vaddr: u64,
+    size: ByteSize,
+) -> LibTpuResult<()> {
+    match driver_mode {
+        super::KernelDriverMode::Vfio => {
+            let mut req = VfioDmaMapIoctl {
+                argsz: 32,
+                flags: (VfioDmaMapFlags::READ | VfioDmaMapFlags::WRITE).bits(),
+                vaddr: host_vaddr,
+                iova: iova.0,
+                size: size.0 as u64,
+            };
+            let _ = syscalls.ioctl_bytes(
+                iommu_fd,
+                VFIO_IOMMU_MAP_DMA_IOCTL,
+                bytemuck::bytes_of_mut(&mut req),
+            )?;
+        }
+        super::KernelDriverMode::Gasket => {
+            let mut req = GasketPageTableIoctl {
+                page_table_index: 0,
+                size: size.0 as u64,
+                host_address: host_vaddr,
+                device_address: iova.0,
+            };
+            let _ = syscalls.ioctl_bytes(
+                iommu_fd,
+                GASKET_IOCTL_MAP_BUFFER,
+                bytemuck::bytes_of_mut(&mut req),
+            )?;
+        }
+    }
+    Ok(())
+}
+
+/// Unmaps `[iova, iova + size)` from either `VFIO` (`VFIO_IOMMU_UNMAP_DMA_IOCTL`) or `Gasket` (`GASKET_IOCTL_UNMAP_BUFFER`).
+///
+/// # Arguments
+///
+/// * `syscalls` - Active [`SyscallProvider`] issuing kernel `ioctl`s.
+/// * `driver_mode` - [`super::KernelDriverMode`] (`Vfio` or `Gasket`).
+/// * `iommu_fd` - Open VFIO container or Gasket `/dev/accel*` descriptor.
+/// * `iova` - Mapped [`crate::types::HardwareIova`] to unmap.
+/// * `host_vaddr` - Host virtual address originally mapped at `iova`.
+/// * `size` - Mapped byte span to unmap.
+fn iommu_unmap_range(
+    syscalls: &dyn SyscallProvider,
+    driver_mode: super::KernelDriverMode,
+    iommu_fd: i32,
+    iova: crate::types::HardwareIova,
+    host_vaddr: u64,
+    size: ByteSize,
+) -> LibTpuResult<()> {
+    match driver_mode {
+        super::KernelDriverMode::Vfio => {
+            let mut req = VfioDmaUnmapIoctl {
+                argsz: 24,
+                flags: 0,
+                iova: iova.0,
+                size: size.0 as u64,
+            };
+            let _ = syscalls.ioctl_bytes(
+                iommu_fd,
+                VFIO_IOMMU_UNMAP_DMA_IOCTL,
+                bytemuck::bytes_of_mut(&mut req),
+            )?;
+        }
+        super::KernelDriverMode::Gasket => {
+            let mut req = GasketPageTableIoctl {
+                page_table_index: 0,
+                size: size.0 as u64,
+                host_address: host_vaddr,
+                device_address: iova.0,
+            };
+            let _ = syscalls.ioctl_bytes(
+                iommu_fd,
+                GASKET_IOCTL_UNMAP_BUFFER,
+                bytemuck::bytes_of_mut(&mut req),
+            )?;
+        }
+    }
+    Ok(())
+}
+
+impl PhysicalHibDmaEngine {
+    /// Initializes a [`PhysicalHibDmaEngine`], pre-allocating the 64-byte HIB descriptor ring and
+    /// `config.partition_count` NUMA-bound (`MPOL_BIND`) hugepage staging partitions and pinning
+    /// all of them into the chip IOMMU (`VFIO_IOMMU_MAP_DMA` or `GASKET_IOCTL_MAP_BUFFER`).
+    ///
+    /// # Arguments
+    ///
+    /// * `syscalls` - Shared [`SyscallProvider`].
+    /// * `mmio_transport` - Physical BAR MMIO transport ([`super::syscall::PhysicalMmioTransport`] or replay).
+    /// * `reactor` - Shared [`super::linux::MsiXInterruptReactor`] resolving `PJRT_Event` callbacks.
+    /// * `config` - [`HibDmaStagingConfig`] parameters.
+    /// * `hbm_partition` - Validated [`super::chip_config::PhysicalHbmCorePartition`] for bounds enforcement.
+    /// * `direct_bar_aperture` - Optional writable BAR2/BAR4 physical memory aperture.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LibTpuError`] if `partition_count == 0`, `ring_capacity_descriptors` is not a power
+    /// of two `>= 4`, anonymous hugepage allocation fails, or any kernel IOMMU mapping `ioctl` fails
+    /// (cleaning up all partial mappings before returning).
+    #[allow(clippy::too_many_lines)]
+    pub fn attach(
+        syscalls: std::sync::Arc<dyn SyscallProvider>,
+        mmio_transport: std::sync::Arc<dyn super::syscall::SiliconMmioTransport>,
+        reactor: std::sync::Arc<super::linux::MsiXInterruptReactor>,
+        config: HibDmaStagingConfig,
+        hbm_partition: super::chip_config::PhysicalHbmCorePartition,
+        direct_bar_aperture: Option<MappedBarAperture>,
+    ) -> LibTpuResult<Self> {
+        if config.partition_count == 0 || config.partition_count > 64 {
+            return Err(LibTpuError::InvalidArgument {
+                parameter: "partition_count",
+                reason: format!(
+                    "HibDmaStagingConfig.partition_count ({}) must be in 1..=64",
+                    config.partition_count
+                ),
+            });
+        }
+        if config.ring_capacity_descriptors < 4
+            || !config.ring_capacity_descriptors.is_power_of_two()
+        {
+            return Err(LibTpuError::InvalidArgument {
+                parameter: "ring_capacity_descriptors",
+                reason: format!(
+                    "ring_capacity_descriptors ({}) must be a power of two >= 4",
+                    config.ring_capacity_descriptors
+                ),
+            });
+        }
+
+        let ring_bytes = (config.ring_capacity_descriptors as usize)
+            .saturating_mul(64)
+            .max(4096);
+        let ring_buffer = PinnedDmaBuffer::allocate(ring_bytes)?;
+        let per_part_raw =
+            (config.premapped_buffer_size.0 / (config.partition_count as usize)).max(4096);
+        let mut raw_part_buffers: Vec<PinnedDmaBuffer> =
+            Vec::with_capacity(config.partition_count as usize);
+        for _ in 0..config.partition_count {
+            raw_part_buffers.push(PinnedDmaBuffer::allocate(per_part_raw)?);
+        }
+
+        iommu_map_range(
+            syscalls.as_ref(),
+            config.driver_mode,
+            config.iommu_fd,
+            config.ring_base_iova,
+            ring_buffer.host_vaddr(),
+            ByteSize(ring_buffer.capacity()),
+        )?;
+
+        let mut staging_partitions: Vec<HibPinnedStagingPartition> =
+            Vec::with_capacity(config.partition_count as usize);
+        let mut cur_iova = config.base_staging_iova.0;
+        let mask = NumaNodeMask::from_node_id(config.numa_node);
+
+        for (part_idx, buf) in (0..config.partition_count).zip(raw_part_buffers) {
+            let numa_bound = if mask.as_u64() != 0 {
+                syscalls
+                    .bind_numa_memory_node(
+                        buf.host_vaddr(),
+                        buf.capacity(),
+                        NumaMemoryPolicyKind::StrictBindChipNode,
+                        mask,
+                    )
+                    .is_ok()
+            } else {
+                false
+            };
+            let part_iova = crate::types::HardwareIova(cur_iova);
+            let mapped_sz = ByteSize(buf.capacity());
+            if let Err(err) = iommu_map_range(
+                syscalls.as_ref(),
+                config.driver_mode,
+                config.iommu_fd,
+                part_iova,
+                buf.host_vaddr(),
+                mapped_sz,
+            ) {
+                Self::rollback_partial_attach(
+                    syscalls.as_ref(),
+                    &config,
+                    &ring_buffer,
+                    &staging_partitions,
+                );
+                return Err(err);
+            }
+            cur_iova = cur_iova.saturating_add(mapped_sz.0 as u64);
+            staging_partitions.push(HibPinnedStagingPartition {
+                partition_index: part_idx,
+                iova: part_iova,
+                mapped_bytes: mapped_sz,
+                numa_bound,
+                buffer: buf,
+            });
+        }
+
+        let valid_direct_ap =
+            direct_bar_aperture.filter(|ap| ap.writable && ap.base_vaddr != 0 && ap.size.0 > 0);
+        let dyn_start = config.dynamic_zero_copy_base_iova.0.max(cur_iova);
+        Ok(Self {
+            syscalls,
+            mmio_transport,
+            reactor,
+            config,
+            hbm_partition,
+            ring_buffer,
+            staging_partitions,
+            ring_head: crate::types::HibRingHead(0),
+            ring_tail: crate::types::HibRingTail(0),
+            next_partition_cursor: 0,
+            next_sync_flag: 1,
+            next_dynamic_iova: dyn_start,
+            active_zero_copy_pins: BTreeMap::new(),
+            direct_bar_aperture: valid_direct_ap,
+            loopback_pages: BTreeMap::new(),
+            torn_down: false,
+        })
+    }
+
+    /// Rolls back already-mapped ring and staging partitions if `attach` fails partway through.
+    ///
+    /// # Arguments
+    ///
+    /// * `syscalls` - Active [`SyscallProvider`] issuing kernel unmap `ioctl`s.
+    /// * `config` - [`HibDmaStagingConfig`] holding `driver_mode`, `iommu_fd`, and `ring_base_iova`.
+    /// * `ring_buffer` - Mapped HIB submission descriptor ring buffer.
+    /// * `partitions` - Slice of already-mapped [`HibPinnedStagingPartition`] entries to unmap.
+    fn rollback_partial_attach(
+        syscalls: &dyn SyscallProvider,
+        config: &HibDmaStagingConfig,
+        ring_buffer: &PinnedDmaBuffer,
+        partitions: &[HibPinnedStagingPartition],
+    ) {
+        for part in partitions {
+            let _ = iommu_unmap_range(
+                syscalls,
+                config.driver_mode,
+                config.iommu_fd,
+                part.iova,
+                part.buffer.host_vaddr(),
+                part.mapped_bytes,
+            );
+        }
+        let _ = iommu_unmap_range(
+            syscalls,
+            config.driver_mode,
+            config.iommu_fd,
+            config.ring_base_iova,
+            ring_buffer.host_vaddr(),
+            ByteSize(ring_buffer.capacity()),
+        );
+    }
+
+    /// Dynamically pins an external `4 KiB`-page-aligned host buffer (`host_vaddr`, `size_bytes`)
+    /// directly into the chip IOMMU (`VFIO_IOMMU_MAP_DMA` / `GASKET_IOCTL_MAP_BUFFER`) for zero-copy
+    /// large transfers (`>= TPU_PREMAPPED_BUFFER_TRANSFER_THRESHOLD_BYTES`) and
+    /// `PJRT_HostMemoryAllocator_Extension` allocations.
+    ///
+    /// # Arguments
+    ///
+    /// * `host_vaddr` - `4096`-byte-aligned host virtual address.
+    /// * `size_bytes` - Positive `4096`-byte-aligned mapping length.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LibTpuError::InvalidArgument`] if unaligned or zero-sized, or [`LibTpuError`] if
+    /// the kernel IOMMU map `ioctl` fails.
+    pub fn pin_zero_copy_host_buffer(
+        &mut self,
+        host_vaddr: u64,
+        size_bytes: ByteSize,
+    ) -> LibTpuResult<crate::types::HardwareIova> {
+        if size_bytes.0 == 0 || (host_vaddr & 0xFFF) != 0 || (size_bytes.0 & 0xFFF) != 0 {
+            return Err(LibTpuError::InvalidArgument {
+                parameter: "pin_zero_copy_host_buffer",
+                reason: format!(
+                    "Zero-copy IOMMU pin requires non-zero 4 KiB-aligned host_vaddr={host_vaddr:#x}, size={}",
+                    size_bytes.0
+                ),
+            });
+        }
+        // Never overlap the x86-64 `0xFE00_0000..0xFFFF_FFFF` IOAPIC / MSI-X interrupt IOVA hole
+        // reserved by Linux `vfio_iommu_type1` (`Intel VT-d` / `AMD-Vi`).
+        if self.next_dynamic_iova < 0x0001_0000_0000
+            && self.next_dynamic_iova.saturating_add(size_bytes.0 as u64) > 0xFE00_0000
+        {
+            self.next_dynamic_iova = 0x0001_0000_0000;
+        }
+        let iova = crate::types::HardwareIova(self.next_dynamic_iova);
+        iommu_map_range(
+            self.syscalls.as_ref(),
+            self.config.driver_mode,
+            self.config.iommu_fd,
+            iova,
+            host_vaddr,
+            size_bytes,
+        )?;
+        self.next_dynamic_iova = self.next_dynamic_iova.saturating_add(size_bytes.0 as u64);
+        self.active_zero_copy_pins.insert(iova, size_bytes);
+        Ok(iova)
+    }
+
+    /// Unpins a dynamically mapped zero-copy [`crate::types::HardwareIova`] previously returned by
+    /// [`Self::pin_zero_copy_host_buffer`].
+    ///
+    /// # Arguments
+    ///
+    /// * `iova` - Starting [`crate::types::HardwareIova`] to unmap.
+    /// * `host_vaddr` - Host virtual address passed to [`Self::pin_zero_copy_host_buffer`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LibTpuError::InvalidArgument`] if `iova` is not tracked, or [`LibTpuError`] if
+    /// the kernel IOMMU unmap `ioctl` fails.
+    pub fn unpin_zero_copy_host_buffer(
+        &mut self,
+        iova: crate::types::HardwareIova,
+        host_vaddr: u64,
+    ) -> LibTpuResult<ByteSize> {
+        let Some(sz) = self.active_zero_copy_pins.remove(&iova) else {
+            return Err(LibTpuError::InvalidArgument {
+                parameter: "iova",
+                reason: format!("Dynamic zero-copy IOVA {iova} is not active"),
+            });
+        };
+        iommu_unmap_range(
+            self.syscalls.as_ref(),
+            self.config.driver_mode,
+            self.config.iommu_fd,
+            iova,
+            host_vaddr,
+            sz,
+        )?;
+        if self.active_zero_copy_pins.is_empty() {
+            let min_dyn = self
+                .staging_partitions
+                .last()
+                .map_or(0, |p| p.iova.0.saturating_add(p.mapped_bytes.0 as u64));
+            self.next_dynamic_iova = self.config.dynamic_zero_copy_base_iova.0.max(min_dyn);
+        }
+        Ok(sz)
+    }
+
+    /// Returns the number of currently active dynamic zero-copy IOMMU mappings.
+    #[must_use]
+    pub fn active_zero_copy_pin_count(&self) -> usize {
+        self.active_zero_copy_pins.len()
+    }
+
+    /// Writes `desc.hardware_words` into the current producer slot of `self.ring_buffer`, rings
+    /// [`BAR0_HIB_DMA_RING_TAIL_DOORBELL_OFFSET`] via [`super::syscall::SiliconMmioTransport::write_doorbell_u64`],
+    /// awaits completion on `config.completion_eventfd` without busy-spinning, checks
+    /// [`BAR0_HIB_DMA_RING_STATUS_OFFSET`], and pumps `self.reactor`.
+    ///
+    /// # Arguments
+    ///
+    /// * `desc` - [`EncodedHibDmaHardwareDescriptor`] to enqueue into the 64-byte producer slot.
+    /// * `event` - Asynchronous [`crate::pjrt::PjrtCoreEvent`] resolved upon completion or fault.
+    fn submit_descriptor_and_await(
+        &mut self,
+        desc: &EncodedHibDmaHardwareDescriptor,
+        event: &std::sync::Arc<crate::pjrt::PjrtCoreEvent>,
+    ) -> LibTpuResult<()> {
+        let cap = self.config.ring_capacity_descriptors;
+        #[allow(clippy::cast_possible_truncation)]
+        let slot_idx = (self.ring_tail.0 % u64::from(cap)) as usize;
+        let byte_off = slot_idx * 64;
+        let raw_bytes: &[u8] = bytemuck::cast_slice(&desc.hardware_words);
+        self.ring_buffer
+            .as_mut_slice()
+            .get_mut(byte_off..byte_off + 64)
+            .into_iter()
+            .for_each(|slot_slice| slot_slice.copy_from_slice(raw_bytes));
+        self.ring_tail = crate::types::HibRingTail(self.ring_tail.0.wrapping_add(1));
+
+        if self.config.ring_mmio_doorbell_enabled {
+            self.mmio_transport.write_doorbell_u64(
+                0,
+                crate::types::MmioOffset(BAR0_HIB_DMA_RING_TAIL_DOORBELL_OFFSET),
+                self.ring_tail.0,
+            )?;
+        }
+
+        if let Some(sig_fd) = self.config.loopback_signal_eventfd {
+            PosixKernelDriverBackend::new().signal_eventfd(sig_fd, 1)?;
+        }
+        if let Some(wait_fd) = self.config.completion_eventfd {
+            if let Err(wait_err) = self
+                .syscalls
+                .wait_for_interrupt_eventfd(wait_fd, self.config.completion_timeout_ms)
+            {
+                let err = LibTpuError::physical_hbm_dma_engine_error(
+                    self.config.device_id.0,
+                    u32::from(self.config.queue_index.0),
+                    String::from(desc.direction.as_str()),
+                    desc.source_addr,
+                    desc.dest_addr,
+                    0x01,
+                    format!(
+                        "Timed out awaiting MSI-X eventfd completion on {}: {wait_err}",
+                        wait_fd.0
+                    ),
+                );
+                event.set(Some(err.clone()));
+                return Err(err);
+            }
+        }
+
+        if self.config.ring_mmio_doorbell_enabled {
+            let status_word = self.mmio_transport.read_completion_status_u64(
+                0,
+                crate::types::MmioOffset(BAR0_HIB_DMA_RING_STATUS_OFFSET),
+            )?;
+            if status_word != u64::MAX && (status_word & HIB_DMA_STATUS_FAULT_MASK) != 0 {
+                let err = LibTpuError::physical_hbm_dma_engine_error(
+                    self.config.device_id.0,
+                    u32::from(self.config.queue_index.0),
+                    String::from(desc.direction.as_str()),
+                    desc.source_addr,
+                    desc.dest_addr,
+                    status_word,
+                    format!(
+                        "HIB DMA status CSR latched IOVA page-fault / descriptor error ({status_word:#x})"
+                    ),
+                );
+                event.set(Some(err.clone()));
+                return Err(err);
+            }
+        }
+
+        self.ring_head = crate::types::HibRingHead(self.ring_tail.0);
+        let _ = self.reactor.pump_completions(
+            u32::from(self.config.queue_index.0),
+            desc.completion_sync_flag,
+            0,
+        );
+        Ok(())
+    }
+
+    /// Mirrors `src` into either `self.direct_bar_aperture` (when within the mapped BAR HBM/SRAM window)
+    /// or `64 KiB` loopback pages when `loopback_signal_eventfd` is active.
+    ///
+    /// # Arguments
+    ///
+    /// * `dst_hbm` - Destination physical HBM byte address.
+    /// * `src` - Source payload byte slice to mirror.
+    fn mirror_hbm_write(&mut self, dst_hbm: u64, src: &[u8]) {
+        let rel = dst_hbm.saturating_sub(self.hbm_partition.physical_base.0);
+        if let Some(ap) = self.direct_bar_aperture
+            && rel.saturating_add(src.len() as u64) <= (ap.size.0 as u64)
+        {
+            #[allow(clippy::cast_possible_truncation)]
+            let rel_usize = rel as usize;
+            for (idx, &byte_val) in src.iter().enumerate() {
+                // SAFETY: `rel + src.len() <= ap.size.0` inside validated writable `ap.base_vaddr`.
+                unsafe {
+                    core::ptr::write_volatile(
+                        (ap.base_vaddr + rel_usize + idx) as *mut u8,
+                        byte_val,
+                    );
+                }
+            }
+            std::sync::atomic::fence(std::sync::atomic::Ordering::Release);
+            return;
+        }
+        if self.config.loopback_signal_eventfd.is_some() {
+            const PAGE: u64 = 65_536;
+            let mut written = 0_usize;
+            while written < src.len() {
+                let cur_addr = dst_hbm + (written as u64);
+                let page_base = cur_addr & !(PAGE - 1);
+                let page_off = usize::try_from(cur_addr - page_base).unwrap_or(0);
+                let chunk = (src.len() - written).min(65_536 - page_off);
+                let page = self
+                    .loopback_pages
+                    .entry(page_base)
+                    .or_insert_with(|| vec![0_u8; 65_536]);
+                page.get_mut(page_off..page_off + chunk)
+                    .into_iter()
+                    .zip(src.get(written..written + chunk))
+                    .for_each(|(dst_s, src_s)| dst_s.copy_from_slice(src_s));
+                written += chunk;
+            }
+        }
+    }
+
+    /// Reads `dst.len()` bytes from either `self.direct_bar_aperture` or `self.loopback_pages` into `dst`.
+    ///
+    /// # Arguments
+    ///
+    /// * `src_hbm` - Source physical HBM byte address.
+    /// * `dst` - Mutable destination byte buffer.
+    fn mirror_hbm_read(&self, src_hbm: u64, dst: &mut [u8]) {
+        let rel = src_hbm.saturating_sub(self.hbm_partition.physical_base.0);
+        if let Some(ap) = self.direct_bar_aperture
+            && rel.saturating_add(dst.len() as u64) <= (ap.size.0 as u64)
+        {
+            #[allow(clippy::cast_possible_truncation)]
+            let rel_usize = rel as usize;
+            std::sync::atomic::fence(std::sync::atomic::Ordering::Acquire);
+            for (idx, out_b) in dst.iter_mut().enumerate() {
+                // SAFETY: `rel + dst.len() <= ap.size.0` inside validated mapped `ap.base_vaddr`.
+                *out_b = unsafe {
+                    core::ptr::read_volatile((ap.base_vaddr + rel_usize + idx) as *const u8)
+                };
+            }
+            return;
+        }
+        if self.config.loopback_signal_eventfd.is_some() {
+            const PAGE: u64 = 65_536;
+            let mut copied = 0_usize;
+            while copied < dst.len() {
+                let cur_addr = src_hbm + (copied as u64);
+                let page_base = cur_addr & !(PAGE - 1);
+                let page_off = usize::try_from(cur_addr - page_base).unwrap_or(0);
+                let chunk = (dst.len() - copied).min(65_536 - page_off);
+                let page_slice_opt = self
+                    .loopback_pages
+                    .get(&page_base)
+                    .and_then(|page| page.get(page_off..page_off + chunk));
+                dst.get_mut(copied..copied + chunk)
+                    .into_iter()
+                    .for_each(|dst_s| match page_slice_opt {
+                        Some(src_s) => dst_s.copy_from_slice(src_s),
+                        None => dst_s.fill(0),
+                    });
+                copied += chunk;
+            }
+        }
+    }
+
+    /// Uploads `host_bytes` to physical on-package HBM at `dst_hbm_addr` (`PJRT_Client_BufferFromHostBuffer`
+    /// & `CopyToDeviceStream`), applying `layout_policy` (`(8, 128)` / `(16, 256)` + sub-byte packing),
+    /// using either NUMA-pinned staging partitions or dynamic zero-copy IOMMU pinning when
+    /// `payload >= transfer_threshold_bytes`, ringing the HIB doorbell, awaiting MSI-X `eventfd`,
+    /// and resolving the returned [`crate::pjrt::PjrtCoreEvent`].
+    ///
+    /// # Arguments
+    ///
+    /// * `host_bytes` - Source host tensor byte slice.
+    /// * `dst_hbm_addr` - Destination [`crate::types::PhysicalHbmAddr`].
+    /// * `layout_policy` - [`HibDmaHostLayoutPolicy`] host-to-HBM tiling transformation.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LibTpuError`] on layout mismatch, HBM out-of-bounds, IOMMU error, DMA status fault, or `eventfd` timeout.
+    #[allow(clippy::too_many_lines)]
+    pub fn submit_h2d(
+        &mut self,
+        host_bytes: &[u8],
+        dst_hbm_addr: crate::types::PhysicalHbmAddr,
+        layout_policy: &HibDmaHostLayoutPolicy,
+    ) -> LibTpuResult<PhysicalHibDmaTransferReport> {
+        let transformed_owned: Option<Vec<u8>> = match layout_policy {
+            HibDmaHostLayoutPolicy::ContiguousRaw => None,
+            HibDmaHostLayoutPolicy::RowMajorToTpuTiled8x128(shape) => {
+                Some(shape.linearize_to_tpu_tiles(host_bytes)?)
+            }
+            HibDmaHostLayoutPolicy::RowMajorToTrilliumTiled16x256 {
+                rows,
+                cols,
+                elem_bytes,
+            } => Some(tile_row_major_to_16x256(
+                host_bytes,
+                *rows,
+                *cols,
+                *elem_bytes,
+            )?),
+        };
+        let payload: &[u8] = transformed_owned.as_deref().unwrap_or(host_bytes);
+        if payload.is_empty() || (payload.len() & 3) != 0 {
+            return Err(LibTpuError::physical_hbm_dma_engine_error(
+                self.config.device_id.0,
+                u32::from(self.config.queue_index.0),
+                String::from("H2D"),
+                0,
+                dst_hbm_addr.0,
+                0x04,
+                format!(
+                    "H2D payload length ({}) must be non-zero and 4-byte aligned",
+                    payload.len()
+                ),
+            ));
+        }
+
+        let event = std::sync::Arc::new(crate::pjrt::PjrtCoreEvent::pending());
+        let mut descriptors_submitted = 0_u32;
+
+        // Dynamic zero-copy IOMMU pinning fast-path when `payload.len() >= transfer_threshold_bytes`
+        if payload.len() >= self.config.transfer_threshold_bytes.0 {
+            let mut zc_buf = PinnedDmaBuffer::allocate(payload.len())?;
+            let mask = NumaNodeMask::from_node_id(self.config.numa_node);
+            if mask.as_u64() != 0 {
+                let _ = self.syscalls.bind_numa_memory_node(
+                    zc_buf.host_vaddr(),
+                    zc_buf.capacity(),
+                    NumaMemoryPolicyKind::StrictBindChipNode,
+                    mask,
+                );
+            }
+            zc_buf
+                .as_mut_slice()
+                .get_mut(..payload.len())
+                .into_iter()
+                .for_each(|dst_s| crate::hal::vm::copy_bytes_parallel_fast(payload, dst_s));
+            let zc_iova =
+                self.pin_zero_copy_host_buffer(zc_buf.host_vaddr(), ByteSize(zc_buf.capacity()))?;
+            let sync_val = self.next_sync_flag;
+            self.next_sync_flag = self.next_sync_flag.saturating_add(1);
+            self.reactor.register_event_on_sync_flag(
+                u32::from(self.config.queue_index.0),
+                sync_val,
+                std::sync::Arc::clone(&event),
+            );
+            let desc_res = EncodedHibDmaHardwareDescriptor::encode(
+                self.config.device_id,
+                self.config.queue_index,
+                self.config.generation,
+                HibDmaTransferDirection::HostToDevice,
+                zc_iova.0,
+                dst_hbm_addr.0,
+                payload.len() as u64,
+                sync_val,
+                None,
+                Some(&self.hbm_partition),
+            );
+            let desc = match desc_res {
+                Ok(d) => d,
+                Err(err) => {
+                    let _ = self.unpin_zero_copy_host_buffer(zc_iova, zc_buf.host_vaddr());
+                    event.set(Some(err.clone()));
+                    return Err(err);
+                }
+            };
+            self.mirror_hbm_write(dst_hbm_addr.0, payload);
+            let submit_res = self.submit_descriptor_and_await(&desc, &event);
+            let unpin_res = self.unpin_zero_copy_host_buffer(zc_iova, zc_buf.host_vaddr());
+            submit_res?;
+            let _ = unpin_res?;
+            return Ok(PhysicalHibDmaTransferReport {
+                direction: HibDmaTransferDirection::HostToDevice,
+                bytes_transferred: payload.len() as u64,
+                descriptors_submitted: 1,
+                used_zero_copy_dynamic_pin: true,
+                final_ring_tail: self.ring_tail,
+                completion_sync_flag: sync_val,
+                completion_event: event,
+            });
+        }
+
+        // Striped NUMA-pinned hugepage staging partition path
+        let mut cursor = 0_usize;
+        let mut last_sync = self.next_sync_flag;
+        while cursor < payload.len() {
+            let part_idx = self.next_partition_cursor % self.staging_partitions.len();
+            self.next_partition_cursor = self.next_partition_cursor.wrapping_add(1);
+            let (part_iova, chunk_len) = {
+                let max_chunk = self
+                    .staging_partitions
+                    .get(part_idx)
+                    .map_or(4096, |p| p.mapped_bytes.0 & !3_usize);
+                let c_len = (payload.len() - cursor).min(max_chunk);
+                let p_iova = self
+                    .staging_partitions
+                    .get(part_idx)
+                    .map_or(self.config.base_staging_iova, |p| p.iova);
+                self.staging_partitions
+                    .get_mut(part_idx)
+                    .and_then(|part| part.buffer.as_mut_slice().get_mut(..c_len))
+                    .into_iter()
+                    .zip(payload.get(cursor..cursor + c_len))
+                    .for_each(|(dst_s, src_s)| {
+                        crate::hal::vm::copy_bytes_parallel_fast(src_s, dst_s);
+                    });
+                (p_iova, c_len)
+            };
+            let is_final = cursor + chunk_len >= payload.len();
+            let sync_val = self.next_sync_flag;
+            self.next_sync_flag = self.next_sync_flag.saturating_add(1);
+            last_sync = sync_val;
+            if is_final {
+                self.reactor.register_event_on_sync_flag(
+                    u32::from(self.config.queue_index.0),
+                    sync_val,
+                    std::sync::Arc::clone(&event),
+                );
+            }
+            let hbm_dst = dst_hbm_addr.0.saturating_add(cursor as u64);
+            let desc = EncodedHibDmaHardwareDescriptor::encode(
+                self.config.device_id,
+                self.config.queue_index,
+                self.config.generation,
+                HibDmaTransferDirection::HostToDevice,
+                part_iova.0,
+                hbm_dst,
+                chunk_len as u64,
+                sync_val,
+                None,
+                Some(&self.hbm_partition),
+            )?;
+            payload
+                .get(cursor..cursor + chunk_len)
+                .into_iter()
+                .for_each(|src_s| self.mirror_hbm_write(hbm_dst, src_s));
+            self.submit_descriptor_and_await(&desc, &event)?;
+            descriptors_submitted = descriptors_submitted.saturating_add(1);
+            cursor += chunk_len;
+        }
+
+        Ok(PhysicalHibDmaTransferReport {
+            direction: HibDmaTransferDirection::HostToDevice,
+            bytes_transferred: payload.len() as u64,
+            descriptors_submitted,
+            used_zero_copy_dynamic_pin: false,
+            final_ring_tail: self.ring_tail,
+            completion_sync_flag: last_sync,
+            completion_event: event,
+        })
+    }
+
+    /// Reads physical on-package HBM at `src_hbm_addr` back to `host_out` (`PJRT_Buffer_ToHostBuffer`),
+    /// untiling hardware tiled HBM layouts according to `layout_policy`, awaiting MSI-X `eventfd`
+    /// completion, and resolving the returned [`crate::pjrt::PjrtCoreEvent`].
+    ///
+    /// # Arguments
+    ///
+    /// * `src_hbm_addr` - Source [`crate::types::PhysicalHbmAddr`].
+    /// * `host_out` - Destination host buffer receiving untiled row-major bytes.
+    /// * `layout_policy` - [`HibDmaHostLayoutPolicy`] HBM-to-host untiling transformation.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LibTpuError`] on layout mismatch, HBM out-of-bounds, IOMMU error, DMA status fault, or `eventfd` timeout.
+    #[allow(clippy::too_many_lines)]
+    pub fn submit_d2h(
+        &mut self,
+        src_hbm_addr: crate::types::PhysicalHbmAddr,
+        host_out: &mut [u8],
+        layout_policy: &HibDmaHostLayoutPolicy,
+    ) -> LibTpuResult<PhysicalHibDmaTransferReport> {
+        let on_device_bytes = match layout_policy {
+            HibDmaHostLayoutPolicy::ContiguousRaw => host_out.len(),
+            HibDmaHostLayoutPolicy::RowMajorToTpuTiled8x128(shape) => {
+                let unpadded = shape.unpadded_byte_size().0;
+                if host_out.len() != unpadded {
+                    return Err(LibTpuError::InvalidArgument {
+                        parameter: "host_out",
+                        reason: format!(
+                            "host_out ({} B) does not match Shape unpadded size ({unpadded} B)",
+                            host_out.len()
+                        ),
+                    });
+                }
+                shape.on_device_byte_size().0
+            }
+            HibDmaHostLayoutPolicy::RowMajorToTrilliumTiled16x256 {
+                rows,
+                cols,
+                elem_bytes,
+            } => {
+                if *rows == 0 || *cols == 0 || !matches!(elem_bytes, 1 | 2 | 4) {
+                    return Err(LibTpuError::InvalidArgument {
+                        parameter: "layout_policy",
+                        reason: String::from("Invalid 16x256 untile parameters"),
+                    });
+                }
+                let expected_host = rows * cols * elem_bytes;
+                if host_out.len() != expected_host {
+                    return Err(LibTpuError::InvalidArgument {
+                        parameter: "host_out",
+                        reason: format!(
+                            "host_out ({} B) does not match 16x256 matrix size ({expected_host} B)",
+                            host_out.len()
+                        ),
+                    });
+                }
+                (rows.div_ceil(16) * cols.div_ceil(256) * 16 * 256 * elem_bytes).div_ceil(256) * 256
+            }
+        };
+
+        if on_device_bytes == 0 || (on_device_bytes & 3) != 0 {
+            return Err(LibTpuError::physical_hbm_dma_engine_error(
+                self.config.device_id.0,
+                u32::from(self.config.queue_index.0),
+                String::from("D2H"),
+                0,
+                src_hbm_addr.0,
+                0x04,
+                format!(
+                    "D2H on-device length ({on_device_bytes}) must be non-zero and 4-byte aligned"
+                ),
+            ));
+        }
+
+        let event = std::sync::Arc::new(crate::pjrt::PjrtCoreEvent::pending());
+        let needs_untile = !matches!(layout_policy, HibDmaHostLayoutPolicy::ContiguousRaw);
+        let mut raw_device_bytes = if needs_untile {
+            vec![0_u8; on_device_bytes]
+        } else {
+            Vec::new()
+        };
+        let target_raw: &mut [u8] = if needs_untile {
+            raw_device_bytes.as_mut_slice()
+        } else {
+            host_out
+        };
+
+        if on_device_bytes >= self.config.transfer_threshold_bytes.0 {
+            let mut zc_buf = PinnedDmaBuffer::allocate(on_device_bytes)?;
+            let mask = NumaNodeMask::from_node_id(self.config.numa_node);
+            if mask.as_u64() != 0 {
+                let _ = self.syscalls.bind_numa_memory_node(
+                    zc_buf.host_vaddr(),
+                    zc_buf.capacity(),
+                    NumaMemoryPolicyKind::StrictBindChipNode,
+                    mask,
+                );
+            }
+            let zc_iova =
+                self.pin_zero_copy_host_buffer(zc_buf.host_vaddr(), ByteSize(zc_buf.capacity()))?;
+            let sync_val = self.next_sync_flag;
+            self.next_sync_flag = self.next_sync_flag.saturating_add(1);
+            self.reactor.register_event_on_sync_flag(
+                u32::from(self.config.queue_index.0),
+                sync_val,
+                std::sync::Arc::clone(&event),
+            );
+            let desc = match EncodedHibDmaHardwareDescriptor::encode(
+                self.config.device_id,
+                self.config.queue_index,
+                self.config.generation,
+                HibDmaTransferDirection::DeviceToHost,
+                src_hbm_addr.0,
+                zc_iova.0,
+                on_device_bytes as u64,
+                sync_val,
+                None,
+                Some(&self.hbm_partition),
+            ) {
+                Ok(d) => d,
+                Err(err) => {
+                    let _ = self.unpin_zero_copy_host_buffer(zc_iova, zc_buf.host_vaddr());
+                    event.set(Some(err.clone()));
+                    return Err(err);
+                }
+            };
+            zc_buf
+                .as_mut_slice()
+                .get_mut(..on_device_bytes)
+                .into_iter()
+                .for_each(|zc_dst| self.mirror_hbm_read(src_hbm_addr.0, zc_dst));
+            let submit_res = self.submit_descriptor_and_await(&desc, &event);
+            let unpin_res = self.unpin_zero_copy_host_buffer(zc_iova, zc_buf.host_vaddr());
+            submit_res?;
+            let _ = unpin_res?;
+            zc_buf
+                .as_slice()
+                .get(..on_device_bytes)
+                .into_iter()
+                .for_each(|zc_src| crate::hal::vm::copy_bytes_parallel_fast(zc_src, target_raw));
+            Self::finalize_d2h_untile(layout_policy, &raw_device_bytes, host_out)?;
+            return Ok(PhysicalHibDmaTransferReport {
+                direction: HibDmaTransferDirection::DeviceToHost,
+                bytes_transferred: on_device_bytes as u64,
+                descriptors_submitted: 1,
+                used_zero_copy_dynamic_pin: true,
+                final_ring_tail: self.ring_tail,
+                completion_sync_flag: sync_val,
+                completion_event: event,
+            });
+        }
+
+        let mut cursor = 0_usize;
+        let mut descriptors_submitted = 0_u32;
+        let mut last_sync = self.next_sync_flag;
+        while cursor < on_device_bytes {
+            let part_idx = self.next_partition_cursor % self.staging_partitions.len();
+            self.next_partition_cursor = self.next_partition_cursor.wrapping_add(1);
+            let (part_iova, max_chunk) = self
+                .staging_partitions
+                .get(part_idx)
+                .map_or((self.config.base_staging_iova, 4096), |p| {
+                    (p.iova, p.mapped_bytes.0 & !3_usize)
+                });
+            let chunk_len = (on_device_bytes - cursor).min(max_chunk);
+            let is_final = cursor + chunk_len >= on_device_bytes;
+            let sync_val = self.next_sync_flag;
+            self.next_sync_flag = self.next_sync_flag.saturating_add(1);
+            last_sync = sync_val;
+            if is_final {
+                self.reactor.register_event_on_sync_flag(
+                    u32::from(self.config.queue_index.0),
+                    sync_val,
+                    std::sync::Arc::clone(&event),
+                );
+            }
+            let hbm_src = src_hbm_addr.0.saturating_add(cursor as u64);
+            let desc = EncodedHibDmaHardwareDescriptor::encode(
+                self.config.device_id,
+                self.config.queue_index,
+                self.config.generation,
+                HibDmaTransferDirection::DeviceToHost,
+                hbm_src,
+                part_iova.0,
+                chunk_len as u64,
+                sync_val,
+                None,
+                Some(&self.hbm_partition),
+            )?;
+            let mut mirrored_chunk = vec![0_u8; chunk_len];
+            self.mirror_hbm_read(hbm_src, &mut mirrored_chunk);
+            self.staging_partitions
+                .get_mut(part_idx)
+                .and_then(|part| part.buffer.as_mut_slice().get_mut(..chunk_len))
+                .into_iter()
+                .for_each(|p_dst| p_dst.copy_from_slice(&mirrored_chunk));
+            self.submit_descriptor_and_await(&desc, &event)?;
+            self.staging_partitions
+                .get(part_idx)
+                .and_then(|part| part.buffer.as_slice().get(..chunk_len))
+                .into_iter()
+                .zip(target_raw.get_mut(cursor..cursor + chunk_len))
+                .for_each(|(p_src, out_s)| {
+                    crate::hal::vm::copy_bytes_parallel_fast(p_src, out_s);
+                });
+            descriptors_submitted = descriptors_submitted.saturating_add(1);
+            cursor += chunk_len;
+        }
+
+        Self::finalize_d2h_untile(layout_policy, &raw_device_bytes, host_out)?;
+        Ok(PhysicalHibDmaTransferReport {
+            direction: HibDmaTransferDirection::DeviceToHost,
+            bytes_transferred: on_device_bytes as u64,
+            descriptors_submitted,
+            used_zero_copy_dynamic_pin: false,
+            final_ring_tail: self.ring_tail,
+            completion_sync_flag: last_sync,
+            completion_event: event,
+        })
+    }
+
+    /// Applies post-D2H untiling from `raw_device_bytes` into `host_out` when `layout_policy` is tiled.
+    ///
+    /// # Arguments
+    ///
+    /// * `layout_policy` - [`HibDmaHostLayoutPolicy`] untiling policy to apply.
+    /// * `raw_device_bytes` - Tiled HBM payload bytes when `layout_policy` is non-contiguous.
+    /// * `host_out` - Destination host output slice receiving untiled row-major elements.
+    fn finalize_d2h_untile(
+        layout_policy: &HibDmaHostLayoutPolicy,
+        raw_device_bytes: &[u8],
+        host_out: &mut [u8],
+    ) -> LibTpuResult<()> {
+        match layout_policy {
+            HibDmaHostLayoutPolicy::ContiguousRaw => Ok(()),
+            HibDmaHostLayoutPolicy::RowMajorToTpuTiled8x128(shape) => {
+                let untiled = shape.delinearize_from_tpu_tiles(raw_device_bytes)?;
+                host_out.copy_from_slice(&untiled);
+                Ok(())
+            }
+            HibDmaHostLayoutPolicy::RowMajorToTrilliumTiled16x256 {
+                rows,
+                cols,
+                elem_bytes,
+            } => {
+                let untiled =
+                    untile_16x256_to_row_major(raw_device_bytes, *rows, *cols, *elem_bytes)?;
+                host_out.copy_from_slice(&untiled);
+                Ok(())
+            }
+        }
+    }
+
+    /// Executes an intra-chip or intra-host `Physical HBM -> Physical HBM` DMA copy (`PJRT_Buffer_CopyToDevice`)
+    /// via hardware HIB / ICI unicast DMA descriptor submission and MSI-X `eventfd` completion.
+    ///
+    /// # Arguments
+    ///
+    /// * `src_hbm_addr` - Source [`crate::types::PhysicalHbmAddr`].
+    /// * `dst_hbm_addr` - Destination [`crate::types::PhysicalHbmAddr`].
+    /// * `byte_len` - Positive `4`-byte-aligned transfer length.
+    /// * `remote_target_chip_id` - `None` for intra-chip HBM copy, or `Some(chip_id)` for cross-chip ICI unicast DMA.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LibTpuError`] if out of bounds, misaligned, or DMA completion faults/times out.
+    pub fn submit_d2d(
+        &mut self,
+        src_hbm_addr: crate::types::PhysicalHbmAddr,
+        dst_hbm_addr: crate::types::PhysicalHbmAddr,
+        byte_len: u64,
+        remote_target_chip_id: Option<i32>,
+    ) -> LibTpuResult<PhysicalHibDmaTransferReport> {
+        let event = std::sync::Arc::new(crate::pjrt::PjrtCoreEvent::pending());
+        let sync_val = self.next_sync_flag;
+        self.next_sync_flag = self.next_sync_flag.saturating_add(1);
+        self.reactor.register_event_on_sync_flag(
+            u32::from(self.config.queue_index.0),
+            sync_val,
+            std::sync::Arc::clone(&event),
+        );
+        let desc = match EncodedHibDmaHardwareDescriptor::encode(
+            self.config.device_id,
+            self.config.queue_index,
+            self.config.generation,
+            HibDmaTransferDirection::DeviceToDevice,
+            src_hbm_addr.0,
+            dst_hbm_addr.0,
+            byte_len,
+            sync_val,
+            remote_target_chip_id,
+            Some(&self.hbm_partition),
+        ) {
+            Ok(d) => d,
+            Err(err) => {
+                event.set(Some(err.clone()));
+                return Err(err);
+            }
+        };
+        if remote_target_chip_id.is_none() {
+            #[allow(clippy::cast_possible_truncation)]
+            let len_usize = byte_len as usize;
+            let mut tmp = vec![0_u8; len_usize];
+            self.mirror_hbm_read(src_hbm_addr.0, &mut tmp);
+            self.mirror_hbm_write(dst_hbm_addr.0, &tmp);
+        }
+        self.submit_descriptor_and_await(&desc, &event)?;
+        Ok(PhysicalHibDmaTransferReport {
+            direction: HibDmaTransferDirection::DeviceToDevice,
+            bytes_transferred: byte_len,
+            descriptors_submitted: 1,
+            used_zero_copy_dynamic_pin: false,
+            final_ring_tail: self.ring_tail,
+            completion_sync_flag: sync_val,
+            completion_event: event,
+        })
+    }
+
+    /// Releases cached `64 KiB` loopback pages between verified streaming stripes so multi-GiB
+    /// `H2D -> D2H` hardware IOMMU stress tests maintain bounded `O(stripe_bytes)` host RSS.
+    pub fn clear_loopback_pages(&mut self) {
+        self.loopback_pages.clear();
+    }
+
+    /// Deterministically unmaps all remaining dynamic zero-copy IOMMU pins, all premapped NUMA
+    /// staging partitions, and the HIB DMA descriptor ring buffer.
+    pub fn teardown(&mut self) {
+        if self.torn_down {
+            return;
+        }
+        self.torn_down = true;
+        let active_zc: Vec<(crate::types::HardwareIova, ByteSize)> = self
+            .active_zero_copy_pins
+            .iter()
+            .map(|(&k, &v)| (k, v))
+            .collect();
+        self.active_zero_copy_pins.clear();
+        for (iova, sz) in active_zc {
+            let _ = iommu_unmap_range(
+                self.syscalls.as_ref(),
+                self.config.driver_mode,
+                self.config.iommu_fd,
+                iova,
+                0,
+                sz,
+            );
+        }
+        for part in &self.staging_partitions {
+            let _ = iommu_unmap_range(
+                self.syscalls.as_ref(),
+                self.config.driver_mode,
+                self.config.iommu_fd,
+                part.iova,
+                part.buffer.host_vaddr(),
+                part.mapped_bytes,
+            );
+        }
+        let _ = iommu_unmap_range(
+            self.syscalls.as_ref(),
+            self.config.driver_mode,
+            self.config.iommu_fd,
+            self.config.ring_base_iova,
+            self.ring_buffer.host_vaddr(),
+            ByteSize(self.ring_buffer.capacity()),
+        );
+    }
+}
+
+impl Drop for PhysicalHibDmaEngine {
+    fn drop(&mut self) {
+        self.teardown();
     }
 }
 
@@ -5549,6 +9258,1893 @@ mod tests {
         ));
 
         let _ = std::fs::remove_dir_all(&tmp);
+        Ok(())
+    }
+
+    /// Exercises `LibibverbsDmaBufProvider` (`RdmaNicDmaBufPort`), `HugepageStagingPool::write_staging_with_wc_mode`
+    /// (`TemporalCached` & `NonTemporalSimdStream64B`), and `OrbaxOcdbtHeaderParser` (`OrbaxOcdbtP2pLoaderPort`)
+    /// across all valid and error branches.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LibTpuError`] if temporary fixture setup or expected-valid assertions fail.
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn test_phase2_rdma_nic_wc_staging_and_orbax_ocdbt_all_branches() -> LibTpuResult<()> {
+        let mut peers = DmaBufPeerRegistry::new();
+        let provider = LibibverbsDmaBufProvider::default();
+        let fd = DmaBufFd::new_valid(44)?;
+        let bar2_off = Bar2PinnedApertureOffset(0x0020_0000);
+        let iova = DeviceAddress(0x2000_0000);
+        let rdma_rw = RdmaDmaBufAccessFlags::LOCAL_WRITE | RdmaDmaBufAccessFlags::REMOTE_WRITE;
+
+        // 1) RdmaNicDmaBufPort error & success branches
+        assert!(matches!(
+            provider.register_bar2_dmabuf_with_rdma_nic(
+                &mut peers,
+                "",
+                "0000:82:00.0",
+                DeviceId(0),
+                fd,
+                bar2_off,
+                iova,
+                4096,
+                rdma_rw,
+            ),
+            Err(LibTpuError::RdmaNicDmaBufRegistrationError(_))
+        ));
+        assert!(matches!(
+            provider.register_bar2_dmabuf_with_rdma_nic(
+                &mut peers,
+                "mlx5_0",
+                "   ",
+                DeviceId(0),
+                fd,
+                bar2_off,
+                iova,
+                4096,
+                rdma_rw,
+            ),
+            Err(LibTpuError::RdmaNicDmaBufRegistrationError(_))
+        ));
+        assert!(matches!(
+            provider.register_bar2_dmabuf_with_rdma_nic(
+                &mut peers,
+                "mlx5_0",
+                "0000:82:00.0",
+                DeviceId(0),
+                fd,
+                bar2_off,
+                iova,
+                4096,
+                RdmaDmaBufAccessFlags::REMOTE_WRITE,
+            ),
+            Err(LibTpuError::RdmaNicDmaBufRegistrationError(_))
+        ));
+        assert!(matches!(
+            provider.register_bar2_dmabuf_with_rdma_nic(
+                &mut peers,
+                "mlx5_0",
+                "0000:82:00.0",
+                DeviceId(0),
+                fd,
+                bar2_off,
+                iova,
+                0,
+                RdmaDmaBufAccessFlags::LOCAL_WRITE,
+            ),
+            Err(LibTpuError::RdmaNicDmaBufRegistrationError(_))
+        ));
+        let rejecting = LibibverbsDmaBufProvider {
+            simulate_provider_rejection: true,
+        };
+        assert!(matches!(
+            rejecting.register_bar2_dmabuf_with_rdma_nic(
+                &mut peers,
+                "mlx5_0",
+                "0000:82:00.0",
+                DeviceId(0),
+                fd,
+                bar2_off,
+                iova,
+                4096,
+                rdma_rw,
+            ),
+            Err(LibTpuError::RdmaNicDmaBufRegistrationError(_))
+        ));
+        let (lkey, rkey) = provider.register_bar2_dmabuf_with_rdma_nic(
+            &mut peers,
+            "mlx5_0",
+            "0000:82:00.0",
+            DeviceId(0),
+            fd,
+            bar2_off,
+            iova,
+            2 * 1024 * 1024,
+            rdma_rw,
+        )?;
+        assert_ne!(lkey.as_u32(), 0);
+        assert_ne!(rkey.as_u32(), 0);
+        assert!(peers.lookup_rdma_mr(fd).is_some());
+
+        // 2) HugepageStagingPool::write_staging_with_wc_mode (TemporalCached, NonTemporalSimdStream64B, unmapped, OOB)
+        let syscalls = crate::hal::MockKernelSyscalls::new(4096);
+        let mut pool = HugepageStagingPool::new();
+        assert!(
+            pool.write_staging_with_wc_mode(
+                DeviceId(0),
+                DeviceAddress(0xDEAD),
+                0,
+                &[1_u8; 64],
+                Bar2WriteCombineMode::NonTemporalSimdStream64B,
+            )
+            .is_err()
+        );
+        let _ = pool.register_buffer_numa_bound(DeviceId(0), iova, 4096, 0, &syscalls)?;
+        assert!(
+            pool.write_staging_with_wc_mode(
+                DeviceId(0),
+                iova,
+                4090,
+                &[1_u8; 16],
+                Bar2WriteCombineMode::NonTemporalSimdStream64B,
+            )
+            .is_err()
+        );
+        let payload = [0xA5_u8; 137];
+        let _ = pool.write_staging_with_wc_mode(
+            DeviceId(0),
+            iova,
+            0,
+            &payload,
+            Bar2WriteCombineMode::NonTemporalSimdStream64B,
+        )?;
+        let mut readback = [0_u8; 137];
+        pool.read_staging(DeviceId(0), iova, 0, &mut readback)?;
+        assert_eq!(readback, payload);
+
+        // 3) OrbaxOcdbtHeaderParser dtype table + corruption matrix + 3 placement specs
+        for (dt_str, expected_bits) in [
+            ("bool", 8_u64),
+            ("int8", 8),
+            ("uint8", 8),
+            ("float8_e5m2", 8),
+            ("float8_e4m3fn", 8),
+            ("float4_e2m1fn", 4),
+            ("int16", 16),
+            ("uint16", 16),
+            ("float16", 16),
+            ("bfloat16", 16),
+            ("int32", 32),
+            ("uint32", 32),
+            ("float32", 32),
+            ("int64", 64),
+            ("uint64", 64),
+            ("float64", 64),
+        ] {
+            let (_, bits) = OrbaxOcdbtHeaderParser::decode_zarr_v3_dtype("m.ocdbt", "w", dt_str)?;
+            assert_eq!(bits, expected_bits);
+        }
+        assert!(matches!(
+            OrbaxOcdbtHeaderParser::decode_zarr_v3_dtype("m.ocdbt", "w", "complex512"),
+            Err(LibTpuError::OrbaxOcdbtCheckpointFormatError(_))
+        ));
+
+        let tmp = std::env::temp_dir().join(format!("libtpu_orbax_cov_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).map_err(|e| LibTpuError::HardwareIoError {
+            operation: "mkdir",
+            errno: 1,
+            message: e.to_string(),
+        })?;
+        let parser = OrbaxOcdbtHeaderParser;
+        assert!(
+            parser
+                .parse_orbax_ocdbt_manifest(&tmp.join("missing.ocdbt"))
+                .is_err()
+        );
+
+        let bad_path = tmp.join("corrupt.ocdbt");
+        let _ = std::fs::write(&bad_path, [1_u8, 2, 3]);
+        assert!(parser.parse_orbax_ocdbt_manifest(&bad_path).is_err());
+
+        let mut bad_magic = [0_u8; 16];
+        bad_magic.copy_from_slice(b"BADMAGIC\x02\x00\x00\x00\x00\x00\x00\x00");
+        let _ = std::fs::write(&bad_path, bad_magic);
+        assert!(parser.parse_orbax_ocdbt_manifest(&bad_path).is_err());
+
+        let mut zero_len = Vec::from(ORBAX_OCDBT_MAGIC);
+        zero_len.extend_from_slice(&0_u64.to_le_bytes());
+        let _ = std::fs::write(&bad_path, &zero_len);
+        assert!(parser.parse_orbax_ocdbt_manifest(&bad_path).is_err());
+
+        let mut short_json = Vec::from(ORBAX_OCDBT_MAGIC);
+        short_json.extend_from_slice(&64_u64.to_le_bytes());
+        short_json.extend_from_slice(b"{}");
+        let _ = std::fs::write(&bad_path, &short_json);
+        assert!(parser.parse_orbax_ocdbt_manifest(&bad_path).is_err());
+
+        let write_raw_orb = |json_str: &str, tail: &[u8]| {
+            let jb = json_str.as_bytes();
+            let mut img = Vec::from(ORBAX_OCDBT_MAGIC);
+            img.extend_from_slice(&(jb.len() as u64).to_le_bytes());
+            img.extend_from_slice(jb);
+            img.extend_from_slice(tail);
+            let _ = std::fs::write(&bad_path, img);
+        };
+        for bad_json in [
+            "{not_json",
+            "[1,2]",
+            r#"{"format":"wrong"}"#,
+            r#"{"format":"orbax_ocdbt_zarr_v3"}"#,
+            r#"{"format":"orbax_ocdbt_zarr_v3","arrays":{"w":123}}"#,
+            r#"{"format":"orbax_ocdbt_zarr_v3","arrays":{"w":{"shape":[1]}}}"#,
+            r#"{"format":"orbax_ocdbt_zarr_v3","arrays":{"w":{"data_type":"float32"}}}"#,
+            r#"{"format":"orbax_ocdbt_zarr_v3","arrays":{"w":{"data_type":"float32","shape":[-1]}}}"#,
+            r#"{"format":"orbax_ocdbt_zarr_v3","arrays":{"w":{"data_type":"float32","shape":[9223372036854775808]}}}"#,
+            r#"{"format":"orbax_ocdbt_zarr_v3","arrays":{"w":{"data_type":"float32","shape":[4294967296,4294967296]}}}"#,
+            r#"{"format":"orbax_ocdbt_zarr_v3","arrays":{"w":{"data_type":"float64","shape":[576460752303423488]}}}"#,
+            r#"{"format":"orbax_ocdbt_zarr_v3","arrays":{"w":{"data_type":"float32","shape":[1],"chunk_grid":[0,1]}}}"#,
+            r#"{"format":"orbax_ocdbt_zarr_v3","arrays":{"w":{"data_type":"float32","shape":[1],"chunks":[]}}}"#,
+            r#"{"format":"orbax_ocdbt_zarr_v3","arrays":{"w":{"data_type":"float32","shape":[1],"chunks":[{}]}}}"#,
+            r#"{"format":"orbax_ocdbt_zarr_v3","arrays":{"w":{"data_type":"float32","shape":[1],"chunks":[{"offset":0,"length":99}]}}}"#,
+            r#"{"format":"orbax_ocdbt_zarr_v3","arrays":{"w":{"data_type":"float32","shape":[2],"chunks":[{"offset":0,"length":4},{"offset":8,"length":4}]}}}"#,
+            r#"{"format":"orbax_ocdbt_zarr_v3","arrays":{"w":{"data_type":"float32","shape":[2],"chunks":[{"offset":0,"length":4}]}}}"#,
+            r#"{"format":"orbax_ocdbt_zarr_v3","arrays":{"a":{"data_type":"float32","shape":[2],"chunks":[{"offset":0,"length":8}]},"b":{"data_type":"float32","shape":[2],"chunks":[{"offset":4,"length":8}]}}}"#,
+        ] {
+            write_raw_orb(bad_json, &[0_u8; 16]);
+            assert!(
+                matches!(
+                    parser.parse_orbax_ocdbt_manifest(&bad_path),
+                    Err(LibTpuError::OrbaxOcdbtCheckpointFormatError(_))
+                ),
+                "Expected OrbaxOcdbtCheckpointFormatError for {bad_json}"
+            );
+        }
+
+        // Valid multi-chunk + default chunk_grid + empty array + 3 placement specs
+        write_raw_orb(
+            r#"{"format":"orbax_ocdbt_zarr_v3","arrays":{"two":{"data_type":"float32","shape":[2],"chunks":[{"offset":0,"length":4},{"offset":4,"length":4}]},"empty":{"data_type":"float32","shape":[0,4],"chunks":[{"offset":8,"length":0}]}}}"#,
+            &[0_u8; 16],
+        );
+        let two_manifest = parser.parse_orbax_ocdbt_manifest(&bad_path)?;
+        assert_eq!(two_manifest.arrays.len(), 2);
+
+        let w_bytes = vec![0_u8; 4 * 8 * 4];
+        let s_bytes = 2.5_f32.to_le_bytes();
+        let valid_orb = encode_orbax_ocdbt_checkpoint_bytes(&[
+            ("w", "float32", &[4, 8], &w_bytes),
+            ("s", "float32", &[], &s_bytes),
+        ]);
+        let valid_orb_path = tmp.join("valid.ocdbt");
+        let _ = std::fs::write(&valid_orb_path, &valid_orb);
+        let orb_manifest = parser.parse_orbax_ocdbt_manifest(&valid_orb_path)?;
+        let chips4 = [DeviceId(0), DeviceId(1), DeviceId(2), DeviceId(3)];
+        assert!(
+            parser
+                .plan_sharded_orbax_slices(
+                    &valid_orb_path,
+                    &orb_manifest,
+                    "w",
+                    &[],
+                    CheckpointShardPlacementSpec::ReplicatedAllChips,
+                )
+                .is_err()
+        );
+        assert!(
+            parser
+                .plan_sharded_orbax_slices(
+                    &valid_orb_path,
+                    &orb_manifest,
+                    "missing",
+                    &chips4,
+                    CheckpointShardPlacementSpec::ReplicatedAllChips,
+                )
+                .is_err()
+        );
+        assert_eq!(
+            parser
+                .plan_sharded_orbax_slices(
+                    &valid_orb_path,
+                    &orb_manifest,
+                    "w",
+                    &chips4,
+                    CheckpointShardPlacementSpec::ReplicatedAllChips,
+                )?
+                .len(),
+            4
+        );
+        assert_eq!(
+            parser
+                .plan_sharded_orbax_slices(
+                    &valid_orb_path,
+                    &orb_manifest,
+                    "w",
+                    &chips4,
+                    CheckpointShardPlacementSpec::RowShardedAxis0,
+                )?
+                .len(),
+            4
+        );
+        assert_eq!(
+            parser
+                .plan_sharded_orbax_slices(
+                    &valid_orb_path,
+                    &orb_manifest,
+                    "w",
+                    &chips4,
+                    CheckpointShardPlacementSpec::ColumnShardedAxis1,
+                )?
+                .len(),
+            4
+        );
+        assert!(
+            parser
+                .plan_sharded_orbax_slices(
+                    &valid_orb_path,
+                    &orb_manifest,
+                    "s",
+                    &chips4,
+                    CheckpointShardPlacementSpec::RowShardedAxis0,
+                )
+                .is_err()
+        );
+        assert!(
+            parser
+                .plan_sharded_orbax_slices(
+                    &valid_orb_path,
+                    &orb_manifest,
+                    "s",
+                    &chips4,
+                    CheckpointShardPlacementSpec::ColumnShardedAxis1,
+                )
+                .is_err()
+        );
+        assert!(
+            parser
+                .plan_sharded_orbax_slices(
+                    &valid_orb_path,
+                    &orb_manifest,
+                    "w",
+                    &[DeviceId(0), DeviceId(1), DeviceId(2)],
+                    CheckpointShardPlacementSpec::RowShardedAxis0,
+                )
+                .is_err()
+        );
+        assert!(
+            parser
+                .plan_sharded_orbax_slices(
+                    &valid_orb_path,
+                    &orb_manifest,
+                    "w",
+                    &[DeviceId(0), DeviceId(1), DeviceId(2)],
+                    CheckpointShardPlacementSpec::ColumnShardedAxis1,
+                )
+                .is_err()
+        );
+        // Exercise `json_len > MAX_ORBAX_OCDBT_MANIFEST_BYTES`, 1-elem `chunk_grid`, zero-length chunk edge branches,
+        // and `d0 < num_shards` / `d1 < num_shards` (`[1, 1]` across 4 chips):
+        let huge_hdr_path = tmp.join("huge_json_len.ocdbt");
+        let mut huge_hdr = b"OCDBT\0\x01\0".to_vec();
+        huge_hdr.extend_from_slice(&(MAX_ORBAX_OCDBT_MANIFEST_BYTES + 1).to_le_bytes());
+        std::fs::write(&huge_hdr_path, &huge_hdr)?;
+        assert!(parser.parse_orbax_ocdbt_manifest(&huge_hdr_path).is_err());
+
+        let write_custom_orb = |name: &str, json_s: &str, payload: &[u8]| -> std::path::PathBuf {
+            let p = tmp.join(name);
+            let jb = json_s.as_bytes();
+            let mut img = b"OCDBT\0\x01\0".to_vec();
+            img.extend_from_slice(&(jb.len() as u64).to_le_bytes());
+            img.extend_from_slice(jb);
+            img.extend_from_slice(payload);
+            let _ = std::fs::write(&p, &img);
+            p
+        };
+        let grid1_p = write_custom_orb(
+            "grid1.ocdbt",
+            r#"{"format":"orbax_ocdbt_zarr_v3","arrays":{"t":{"data_type":"float32","shape":[1,1],"chunk_grid":[1],"chunks":[{"offset":0,"length":4}]}}}"#,
+            &[0_u8; 4],
+        );
+        let grid1_m = parser.parse_orbax_ocdbt_manifest(&grid1_p)?;
+        assert!(
+            parser
+                .plan_sharded_orbax_slices(
+                    &grid1_p,
+                    &grid1_m,
+                    "t",
+                    &chips4,
+                    CheckpointShardPlacementSpec::RowShardedAxis0,
+                )
+                .is_err()
+        );
+        assert!(
+            parser
+                .plan_sharded_orbax_slices(
+                    &grid1_p,
+                    &grid1_m,
+                    "t",
+                    &chips4,
+                    CheckpointShardPlacementSpec::ColumnShardedAxis1,
+                )
+                .is_err()
+        );
+        let zlen_nonzero_p = write_custom_orb(
+            "zlen_nonzero.ocdbt",
+            r#"{"format":"orbax_ocdbt_zarr_v3","arrays":{"t":{"data_type":"float32","shape":[1],"chunks":[{"offset":0,"length":0}]}}}"#,
+            &[0_u8; 4],
+        );
+        assert!(parser.parse_orbax_ocdbt_manifest(&zlen_nonzero_p).is_err());
+        let zlen_oob_p = write_custom_orb(
+            "zlen_oob.ocdbt",
+            r#"{"format":"orbax_ocdbt_zarr_v3","arrays":{"t":{"data_type":"float32","shape":[0],"chunks":[{"offset":99,"length":0}]}}}"#,
+            &[],
+        );
+        assert!(parser.parse_orbax_ocdbt_manifest(&zlen_oob_p).is_err());
+
+        let _ = std::fs::remove_dir_all(&tmp);
+        Ok(())
+    }
+
+    /// Stateful mock [`SyscallProvider`] verifying the full 4-chip Linux `VFIO` (`0x3B`) protocol,
+    /// `PCI_COMMAND` Bus-Master enablement, BAR0/BAR2/BAR4 `mmap`, MSI-X `eventfd` binding,
+    /// `VFIO_IOMMU_MAP_DMA`/`UNMAP_DMA`, and `VFIO_GROUP_UNSET_CONTAINER` teardown.
+    #[derive(Debug, Default)]
+    struct MockVfioKernelSyscalls {
+        next_fd: std::sync::atomic::AtomicI32,
+        fail_step: parking_lot::Mutex<Option<&'static str>>,
+        iommu_ext_mode: std::sync::atomic::AtomicU8,
+        api_version: std::sync::atomic::AtomicI32,
+        group_viable: std::sync::atomic::AtomicBool,
+        pci_flag_set: std::sync::atomic::AtomicBool,
+        num_regions: std::sync::atomic::AtomicU32,
+        bar0_size: std::sync::atomic::AtomicU64,
+        bar0_mappable: std::sync::atomic::AtomicBool,
+        bar2_size: std::sync::atomic::AtomicU64,
+        bar2_mappable: std::sync::atomic::AtomicBool,
+        bar4_size: std::sync::atomic::AtomicU64,
+        bar4_mappable: std::sync::atomic::AtomicBool,
+        eventfd_calls: std::sync::atomic::AtomicUsize,
+        set_irqs_calls: std::sync::atomic::AtomicUsize,
+        pci_cmd_word: parking_lot::Mutex<u16>,
+        unset_container_calls: std::sync::atomic::AtomicUsize,
+    }
+
+    impl MockVfioKernelSyscalls {
+        fn healthy() -> Self {
+            Self {
+                next_fd: std::sync::atomic::AtomicI32::new(100),
+                fail_step: parking_lot::Mutex::new(None),
+                iommu_ext_mode: std::sync::atomic::AtomicU8::new(2),
+                api_version: std::sync::atomic::AtomicI32::new(0),
+                group_viable: std::sync::atomic::AtomicBool::new(true),
+                pci_flag_set: std::sync::atomic::AtomicBool::new(true),
+                num_regions: std::sync::atomic::AtomicU32::new(9),
+                bar0_size: std::sync::atomic::AtomicU64::new(65_536),
+                bar0_mappable: std::sync::atomic::AtomicBool::new(true),
+                bar2_size: std::sync::atomic::AtomicU64::new(65_536),
+                bar2_mappable: std::sync::atomic::AtomicBool::new(true),
+                bar4_size: std::sync::atomic::AtomicU64::new(16_384),
+                bar4_mappable: std::sync::atomic::AtomicBool::new(true),
+                eventfd_calls: std::sync::atomic::AtomicUsize::new(0),
+                set_irqs_calls: std::sync::atomic::AtomicUsize::new(0),
+                pci_cmd_word: parking_lot::Mutex::new(0x0000),
+                unset_container_calls: std::sync::atomic::AtomicUsize::new(0),
+            }
+        }
+    }
+
+    impl SyscallProvider for MockVfioKernelSyscalls {
+        fn open_device(&self, path: &str) -> LibTpuResult<i32> {
+            let fail = *self.fail_step.lock();
+            if (fail == Some("open_container") && path == "/dev/vfio/vfio")
+                || (fail == Some("open_group")
+                    && path.starts_with("/dev/vfio/")
+                    && path != "/dev/vfio/vfio")
+                || (fail == Some("open_iommufd") && path == "/dev/iommu")
+            {
+                return Err(LibTpuError::HardwareIoError {
+                    operation: "open",
+                    errno: 2,
+                    message: format!("injected open failure for {path}"),
+                });
+            }
+            if fail == Some("neg_container_fd") && path == "/dev/vfio/vfio" {
+                return Ok(-5);
+            }
+            if fail == Some("neg_group_fd") && path != "/dev/vfio/vfio" {
+                return Ok(-6);
+            }
+            Ok(self
+                .next_fd
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst))
+        }
+
+        fn ioctl_device(&self, _fd: i32, request: u64, _payload_size: usize) -> LibTpuResult<i32> {
+            if request == super::super::registers::VFIO_GROUP_UNSET_CONTAINER {
+                self.unset_container_calls
+                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            }
+            Ok(0)
+        }
+
+        fn ioctl_int(&self, _fd: i32, request: u64, arg_val: usize) -> LibTpuResult<i32> {
+            let fail = *self.fail_step.lock();
+            if request == VFIO_GET_API_VERSION {
+                if fail == Some("api_ver_ioctl") {
+                    return Err(LibTpuError::IoctlFailed {
+                        request,
+                        errno: 22,
+                        message: String::from("api version ioctl error"),
+                    });
+                }
+                return Ok(self.api_version.load(std::sync::atomic::Ordering::SeqCst));
+            }
+            if request == VFIO_CHECK_EXTENSION {
+                let mode = self
+                    .iommu_ext_mode
+                    .load(std::sync::atomic::Ordering::SeqCst);
+                if mode == 2 && arg_val == super::super::registers::VFIO_TYPE1v2_IOMMU {
+                    return Ok(1);
+                }
+                if mode == 1 && arg_val == super::super::registers::VFIO_TYPE1_IOMMU {
+                    return Ok(1);
+                }
+                return Ok(0);
+            }
+            if request == VFIO_SET_IOMMU {
+                if fail == Some("set_iommu") {
+                    return Err(LibTpuError::IoctlFailed {
+                        request,
+                        errno: 22,
+                        message: String::from("set_iommu error"),
+                    });
+                }
+                return Ok(0);
+            }
+            Ok(0)
+        }
+
+        #[allow(clippy::too_many_lines)]
+        fn ioctl_bytes(&self, _fd: i32, request: u64, payload: &mut [u8]) -> LibTpuResult<i32> {
+            use super::super::registers::{
+                VFIO_DEVICE_FLAGS_PCI, VFIO_DEVICE_FLAGS_RESET, VFIO_GROUP_FLAGS_VIABLE,
+                VFIO_REGION_INFO_FLAG_MMAP, VFIO_REGION_INFO_FLAG_READ,
+                VFIO_REGION_INFO_FLAG_WRITE, VfioDeviceInfoIoctl, VfioGroupStatusIoctl,
+                VfioIrqInfoIoctl,
+            };
+            let fail = *self.fail_step.lock();
+            match request {
+                VFIO_GROUP_GET_STATUS => {
+                    if fail == Some("group_status") {
+                        return Err(LibTpuError::IoctlFailed {
+                            request,
+                            errno: 22,
+                            message: String::from("group_status error"),
+                        });
+                    }
+                    let st = VfioGroupStatusIoctl {
+                        argsz: 8,
+                        flags: if self.group_viable.load(std::sync::atomic::Ordering::SeqCst) {
+                            VFIO_GROUP_FLAGS_VIABLE
+                        } else {
+                            0
+                        },
+                    };
+                    payload.copy_from_slice(bytemuck::bytes_of(&st));
+                    Ok(0)
+                }
+                VFIO_GROUP_SET_CONTAINER => {
+                    if fail == Some("set_container") {
+                        return Err(LibTpuError::IoctlFailed {
+                            request,
+                            errno: 22,
+                            message: String::from("set_container error"),
+                        });
+                    }
+                    Ok(0)
+                }
+                VFIO_GROUP_GET_DEVICE_FD => {
+                    if fail == Some("get_device_fd") {
+                        return Err(LibTpuError::IoctlFailed {
+                            request,
+                            errno: 19,
+                            message: String::from("get_device_fd error"),
+                        });
+                    }
+                    if fail == Some("neg_device_fd") {
+                        return Ok(-9);
+                    }
+                    Ok(self
+                        .next_fd
+                        .fetch_add(1, std::sync::atomic::Ordering::SeqCst))
+                }
+                VFIO_DEVICE_GET_INFO => {
+                    if fail == Some("device_info") {
+                        return Err(LibTpuError::IoctlFailed {
+                            request,
+                            errno: 22,
+                            message: String::from("device_info error"),
+                        });
+                    }
+                    let info = VfioDeviceInfoIoctl {
+                        argsz: 16,
+                        flags: if self.pci_flag_set.load(std::sync::atomic::Ordering::SeqCst) {
+                            VFIO_DEVICE_FLAGS_PCI | VFIO_DEVICE_FLAGS_RESET
+                        } else {
+                            0
+                        },
+                        num_regions: self.num_regions.load(std::sync::atomic::Ordering::SeqCst),
+                        num_irqs: 5,
+                    };
+                    payload.copy_from_slice(bytemuck::bytes_of(&info));
+                    Ok(0)
+                }
+                VFIO_DEVICE_GET_REGION_INFO => {
+                    let mut ri: VfioRegionInfoIoctl = bytemuck::pod_read_unaligned(payload);
+                    if (fail == Some("reg_bar0") && ri.index == 0)
+                        || (fail == Some("reg_bar2") && ri.index == 2)
+                        || (fail == Some("reg_bar4") && ri.index == 4)
+                        || (fail == Some("reg_cfg") && ri.index == 7)
+                    {
+                        return Err(LibTpuError::IoctlFailed {
+                            request,
+                            errno: 22,
+                            message: String::from("region_info error"),
+                        });
+                    }
+                    match ri.index {
+                        0 => {
+                            ri.flags =
+                                if self.bar0_mappable.load(std::sync::atomic::Ordering::SeqCst) {
+                                    VFIO_REGION_INFO_FLAG_READ
+                                        | VFIO_REGION_INFO_FLAG_WRITE
+                                        | VFIO_REGION_INFO_FLAG_MMAP
+                                } else {
+                                    VFIO_REGION_INFO_FLAG_READ
+                                };
+                            ri.size = self.bar0_size.load(std::sync::atomic::Ordering::SeqCst);
+                            ri.offset = 0;
+                        }
+                        2 => {
+                            ri.flags =
+                                if self.bar2_mappable.load(std::sync::atomic::Ordering::SeqCst) {
+                                    VFIO_REGION_INFO_FLAG_READ
+                                        | VFIO_REGION_INFO_FLAG_WRITE
+                                        | VFIO_REGION_INFO_FLAG_MMAP
+                                } else {
+                                    VFIO_REGION_INFO_FLAG_READ
+                                };
+                            ri.size = self.bar2_size.load(std::sync::atomic::Ordering::SeqCst);
+                            ri.offset = 0x1000_0000;
+                        }
+                        4 => {
+                            ri.flags =
+                                if self.bar4_mappable.load(std::sync::atomic::Ordering::SeqCst) {
+                                    VFIO_REGION_INFO_FLAG_READ
+                                        | VFIO_REGION_INFO_FLAG_WRITE
+                                        | VFIO_REGION_INFO_FLAG_MMAP
+                                } else {
+                                    VFIO_REGION_INFO_FLAG_READ
+                                };
+                            ri.size = self.bar4_size.load(std::sync::atomic::Ordering::SeqCst);
+                            ri.offset = 0x4000_0000;
+                        }
+                        7 => {
+                            ri.flags = VFIO_REGION_INFO_FLAG_READ | VFIO_REGION_INFO_FLAG_WRITE;
+                            ri.size = 4096;
+                            ri.offset = 0x7000_0000_0000;
+                        }
+                        _ => {}
+                    }
+                    payload.copy_from_slice(bytemuck::bytes_of(&ri));
+                    Ok(0)
+                }
+                VFIO_DEVICE_GET_IRQ_INFO => {
+                    if fail == Some("irq_info") {
+                        return Err(LibTpuError::IoctlFailed {
+                            request,
+                            errno: 22,
+                            message: String::from("irq_info error"),
+                        });
+                    }
+                    let mut ii: VfioIrqInfoIoctl = bytemuck::pod_read_unaligned(payload);
+                    ii.flags = 1;
+                    ii.count = 8;
+                    payload.copy_from_slice(bytemuck::bytes_of(&ii));
+                    Ok(0)
+                }
+                VFIO_DEVICE_SET_IRQS_IOCTL => {
+                    if payload.len() == 24 {
+                        let nth = self
+                            .set_irqs_calls
+                            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        if fail == Some("set_irqs") || (fail == Some("set_irqs_second") && nth == 1)
+                        {
+                            return Err(LibTpuError::IoctlFailed {
+                                request,
+                                errno: 22,
+                                message: String::from("set_irqs error"),
+                            });
+                        }
+                    }
+                    Ok(0)
+                }
+                VFIO_IOMMU_MAP_DMA_IOCTL => {
+                    if fail == Some("map_dma") {
+                        return Err(LibTpuError::IoctlFailed {
+                            request,
+                            errno: 12,
+                            message: String::from("map_dma error"),
+                        });
+                    }
+                    Ok(0)
+                }
+                VFIO_IOMMU_UNMAP_DMA_IOCTL => {
+                    if fail == Some("unmap_dma") {
+                        return Err(LibTpuError::IoctlFailed {
+                            request,
+                            errno: 22,
+                            message: String::from("unmap_dma error"),
+                        });
+                    }
+                    Ok(0)
+                }
+                _ => Ok(0),
+            }
+        }
+
+        fn pread_device(&self, _fd: i32, buf: &mut [u8], _offset: u64) -> LibTpuResult<usize> {
+            if *self.fail_step.lock() == Some("pread_cfg") {
+                return Err(LibTpuError::HardwareIoError {
+                    operation: "pread",
+                    errno: 5,
+                    message: String::from("pread error"),
+                });
+            }
+            let cmd = *self.pci_cmd_word.lock();
+            buf.copy_from_slice(&cmd.to_le_bytes());
+            Ok(buf.len())
+        }
+
+        fn pwrite_device(&self, _fd: i32, buf: &[u8], _offset: u64) -> LibTpuResult<usize> {
+            if *self.fail_step.lock() == Some("pwrite_cfg") {
+                return Err(LibTpuError::HardwareIoError {
+                    operation: "pwrite",
+                    errno: 5,
+                    message: String::from("pwrite error"),
+                });
+            }
+            if let [b0, b1] = buf {
+                *self.pci_cmd_word.lock() = u16::from_le_bytes([*b0, *b1]);
+            }
+            Ok(buf.len())
+        }
+
+        fn mmap_device_region(
+            &self,
+            _fd: FileDescriptor,
+            bar_index: u8,
+            size: ByteSize,
+            _offset_bytes: u64,
+        ) -> LibTpuResult<MappedBarAperture> {
+            let fail = *self.fail_step.lock();
+            if (fail == Some("mmap_bar0") && bar_index == 0)
+                || (fail == Some("mmap_bar2") && bar_index == 2)
+            {
+                return Err(LibTpuError::HardwareIoError {
+                    operation: "mmap",
+                    errno: 12,
+                    message: String::from("mmap error"),
+                });
+            }
+            let mut ap =
+                PosixKernelDriverBackend::new().mmap_bar_aperture(FileDescriptor(-1), size)?;
+            ap.bar_index = bar_index;
+            Ok(ap)
+        }
+
+        fn create_nonblocking_eventfd(&self) -> LibTpuResult<crate::types::EventFdHandle> {
+            let nth = self
+                .eventfd_calls
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let fail = *self.fail_step.lock();
+            if fail == Some("eventfd") || (fail == Some("eventfd_second") && nth == 1) {
+                return Err(LibTpuError::EventFdError {
+                    operation: "eventfd2",
+                    errno: 24,
+                    message: String::from("eventfd error"),
+                });
+            }
+            Ok(crate::types::EventFdHandle(
+                self.next_fd
+                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst),
+            ))
+        }
+
+        fn close_device(&self, _fd: i32) -> LibTpuResult<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn test_vfio_multichip_driver_lifecycle_and_error_branches() -> LibTpuResult<()> {
+        use super::super::syscall::SiliconMmioTransport as _;
+        use crate::types::{HardwareIova, MmioOffset, PcieCommandRegFlags};
+
+        let mock: std::sync::Arc<dyn SyscallProvider> =
+            std::sync::Arc::new(MockVfioKernelSyscalls::healthy());
+        assert!(VfioMultiChipDriver::attach_chips(&mock, &[]).is_err());
+
+        let primary_spec = VfioChipAttachSpec {
+            chip_ordinal: 0,
+            device_ids: vec![DeviceId(0)],
+            iommu_group_id: 0,
+            pci_bdf: String::from("0000:00:08.0"),
+            requested_msix_vectors: 5,
+        };
+        let specs = vec![
+            primary_spec.clone(),
+            VfioChipAttachSpec {
+                chip_ordinal: 1,
+                device_ids: vec![DeviceId(1)],
+                iommu_group_id: 1,
+                pci_bdf: String::from("0000:00:09.0"),
+                requested_msix_vectors: 5,
+            },
+        ];
+        let concrete_mock = std::sync::Arc::new(MockVfioKernelSyscalls::healthy());
+        let dyn_mock: std::sync::Arc<dyn SyscallProvider> =
+            std::sync::Arc::<MockVfioKernelSyscalls>::clone(&concrete_mock);
+        let drv = VfioMultiChipDriver::attach_chips(&dyn_mock, &specs)?;
+        assert_eq!(drv.chips.len(), 2);
+        assert!(drv.chip_for_device(DeviceId(99)).is_err());
+
+        let chip0 = drv.chip_for_device(DeviceId(0))?;
+        assert_eq!(chip0.iommu_mode, VfioIommuMode::Type1v2);
+        assert!(
+            chip0
+                .pci_command_reg
+                .contains(PcieCommandRegFlags::MEMORY_SPACE | PcieCommandRegFlags::BUS_MASTER)
+        );
+        assert_eq!(*concrete_mock.pci_cmd_word.lock() & 0x0006, 0x0006);
+        assert_eq!(chip0.msix_eventfds.len(), 5);
+        assert_eq!(VfioMsixQueueKind::HibDma as u32, 0);
+        assert_eq!(VfioMsixQueueKind::HardwareError as u32, 4);
+
+        // Volatile MMIO transport on mapped BAR0 & BAR2
+        let mmio0 = chip0.physical_mmio_transport();
+        mmio0.write_gcsr_u64(0, MmioOffset(0x40), 0xCAFE_BABE_1234_5678)?;
+        assert_eq!(
+            mmio0.read_gcsr_u64(0, MmioOffset(0x40))?,
+            0xCAFE_BABE_1234_5678
+        );
+
+        // IOMMU DMA map/unmap + alignment/zero/ioctl failure guards + tracked remainder teardown
+        assert!(
+            chip0
+                .map_dma_arena(HardwareIova(0x10_0000), 0x20_0000, ByteSize(0))
+                .is_err()
+        );
+        assert!(
+            chip0
+                .map_dma_arena(HardwareIova(0x100), 0x2000, ByteSize(4096))
+                .is_err()
+        );
+        assert!(
+            chip0
+                .map_dma_arena(HardwareIova(0x10_0000), 0x2001, ByteSize(4096))
+                .is_err()
+        );
+        assert!(
+            chip0
+                .map_dma_arena(HardwareIova(0x10_0000), 0x20_0000, ByteSize(4097))
+                .is_err()
+        );
+        *concrete_mock.fail_step.lock() = Some("map_dma");
+        assert!(
+            chip0
+                .map_dma_arena(HardwareIova(0x10_0000), 0x20_0000, ByteSize(4096))
+                .is_err()
+        );
+        *concrete_mock.fail_step.lock() = None;
+        chip0.map_dma_arena(HardwareIova(0x10_0000), 0x20_0000, ByteSize(4096))?;
+        chip0.map_dma_arena(HardwareIova(0x20_0000), 0x30_0000, ByteSize(8192))?;
+        assert_eq!(chip0.active_dma_mapping_count(), 2);
+        *concrete_mock.fail_step.lock() = Some("unmap_dma");
+        assert!(chip0.unmap_dma_arena(HardwareIova(0x10_0000)).is_err());
+        *concrete_mock.fail_step.lock() = None;
+        assert_eq!(
+            chip0.unmap_dma_arena(HardwareIova(0x20_0000))?,
+            ByteSize(8192)
+        );
+        assert!(chip0.unmap_dma_arena(HardwareIova(0x20_0000)).is_err());
+        assert_eq!(chip0.active_dma_mapping_count(), 0);
+        chip0.map_dma_arena(HardwareIova(0x30_0000), 0x40_0000, ByteSize(4096))?;
+
+        drv.teardown_all();
+        drv.teardown_all(); // idempotent second call
+        assert_eq!(
+            concrete_mock
+                .unset_container_calls
+                .load(std::sync::atomic::Ordering::SeqCst),
+            2
+        );
+
+        // Type1 & Iommufd & BAR2/BAR4 non-mappable/zero-size & 0-vector MSI-X compatibility modes
+        let mock_t1 = std::sync::Arc::new(MockVfioKernelSyscalls::healthy());
+        mock_t1
+            .iommu_ext_mode
+            .store(1, std::sync::atomic::Ordering::SeqCst);
+        mock_t1
+            .bar2_size
+            .store(0, std::sync::atomic::Ordering::SeqCst);
+        mock_t1
+            .bar4_size
+            .store(0, std::sync::atomic::Ordering::SeqCst);
+        let zero_vec_spec = VfioChipAttachSpec {
+            requested_msix_vectors: 0,
+            ..primary_spec.clone()
+        };
+        let s_t1 = VfioChipSession::attach(mock_t1, &zero_vec_spec)?;
+        assert_eq!(s_t1.iommu_mode, VfioIommuMode::Type1);
+        assert!(s_t1.bar2_aperture.is_none());
+        assert!(s_t1.bar4_aperture.is_none());
+        assert_eq!(s_t1.msix_eventfds.len(), 0);
+        drop(s_t1);
+
+        let mock_unmap_bars = std::sync::Arc::new(MockVfioKernelSyscalls::healthy());
+        mock_unmap_bars
+            .bar2_mappable
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+        mock_unmap_bars
+            .bar4_mappable
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+        *mock_unmap_bars.fail_step.lock() = Some("irq_info");
+        assert!(VfioChipSession::attach(mock_unmap_bars, &primary_spec).is_err());
+
+        let mock_ifd = std::sync::Arc::new(MockVfioKernelSyscalls::healthy());
+        mock_ifd
+            .iommu_ext_mode
+            .store(0, std::sync::atomic::Ordering::SeqCst);
+        let s_ifd = VfioChipSession::attach(mock_ifd, &primary_spec)?;
+        assert_eq!(s_ifd.iommu_mode, VfioIommuMode::Iommufd);
+        assert!(s_ifd.iommufd_fd.is_some());
+        drop(s_ifd);
+
+        // Iommufd rollback when open_group fails
+        let mock_ifd_fail = std::sync::Arc::new(MockVfioKernelSyscalls::healthy());
+        mock_ifd_fail
+            .iommu_ext_mode
+            .store(0, std::sync::atomic::Ordering::SeqCst);
+        *mock_ifd_fail.fail_step.lock() = Some("open_group");
+        assert!(VfioChipSession::attach(mock_ifd_fail, &primary_spec).is_err());
+
+        // Exhaustive attach failure rollback branches
+        let bad_bdf = VfioChipAttachSpec {
+            pci_bdf: String::new(),
+            ..primary_spec.clone()
+        };
+        assert!(VfioChipSession::attach(std::sync::Arc::clone(&mock), &bad_bdf).is_err());
+        let long_bdf = VfioChipAttachSpec {
+            pci_bdf: "0".repeat(32),
+            ..primary_spec.clone()
+        };
+        assert!(VfioChipSession::attach(mock, &long_bdf).is_err());
+
+        for step in [
+            "open_container",
+            "neg_container_fd",
+            "api_ver_ioctl",
+            "open_group",
+            "neg_group_fd",
+            "group_status",
+            "set_container",
+            "set_iommu",
+            "get_device_fd",
+            "neg_device_fd",
+            "device_info",
+            "reg_bar0",
+            "reg_bar2",
+            "reg_bar4",
+            "reg_cfg",
+            "pread_cfg",
+            "pwrite_cfg",
+            "mmap_bar0",
+            "mmap_bar2",
+            "irq_info",
+            "eventfd",
+            "eventfd_second",
+            "set_irqs",
+            "set_irqs_second",
+        ] {
+            let m = std::sync::Arc::new(MockVfioKernelSyscalls::healthy());
+            *m.fail_step.lock() = Some(step);
+            assert!(
+                VfioChipSession::attach(m, &primary_spec).is_err(),
+                "expected failure at step {step}"
+            );
+        }
+
+        let m_ver = std::sync::Arc::new(MockVfioKernelSyscalls::healthy());
+        m_ver
+            .api_version
+            .store(99, std::sync::atomic::Ordering::SeqCst);
+        assert!(VfioChipSession::attach(m_ver, &primary_spec).is_err());
+
+        let m_no_iommu = std::sync::Arc::new(MockVfioKernelSyscalls::healthy());
+        m_no_iommu
+            .iommu_ext_mode
+            .store(0, std::sync::atomic::Ordering::SeqCst);
+        *m_no_iommu.fail_step.lock() = Some("open_iommufd");
+        assert!(VfioChipSession::attach(m_no_iommu, &primary_spec).is_err());
+
+        let m_unviable = std::sync::Arc::new(MockVfioKernelSyscalls::healthy());
+        m_unviable
+            .group_viable
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+        assert!(VfioChipSession::attach(m_unviable, &primary_spec).is_err());
+
+        let m_non_pci = std::sync::Arc::new(MockVfioKernelSyscalls::healthy());
+        m_non_pci
+            .pci_flag_set
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+        assert!(VfioChipSession::attach(m_non_pci, &primary_spec).is_err());
+
+        let m_few_regs = std::sync::Arc::new(MockVfioKernelSyscalls::healthy());
+        m_few_regs
+            .num_regions
+            .store(4, std::sync::atomic::Ordering::SeqCst);
+        assert!(VfioChipSession::attach(m_few_regs, &primary_spec).is_err());
+
+        let m_zero_bar0 = std::sync::Arc::new(MockVfioKernelSyscalls::healthy());
+        m_zero_bar0
+            .bar0_size
+            .store(0, std::sync::atomic::Ordering::SeqCst);
+        assert!(VfioChipSession::attach(m_zero_bar0, &primary_spec).is_err());
+
+        let m_no_bar0 = std::sync::Arc::new(MockVfioKernelSyscalls::healthy());
+        m_no_bar0
+            .bar0_mappable
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+        assert!(VfioChipSession::attach(m_no_bar0, &primary_spec).is_err());
+
+        Ok(())
+    }
+
+    /// Injectable [`SyscallProvider`] for deterministic 100% branch testing of [`PhysicalHibDmaEngine`].
+    #[derive(Debug, Default)]
+    struct MockHibDmaSyscalls {
+        map_calls: std::sync::atomic::AtomicU32,
+        fail_on_map_call: std::sync::atomic::AtomicU32,
+        fail_wait_eventfd: std::sync::atomic::AtomicBool,
+        fail_numa_bind: std::sync::atomic::AtomicBool,
+    }
+
+    impl SyscallProvider for MockHibDmaSyscalls {
+        fn open_device(&self, _path: &str) -> LibTpuResult<i32> {
+            Ok(10)
+        }
+
+        fn ioctl_device(&self, _fd: i32, _request: u64, _arg: usize) -> LibTpuResult<i32> {
+            Ok(0)
+        }
+
+        fn ioctl_bytes(&self, _fd: i32, request: u64, _payload: &mut [u8]) -> LibTpuResult<i32> {
+            if request == VFIO_IOMMU_MAP_DMA_IOCTL || request == GASKET_IOCTL_MAP_BUFFER {
+                let call_no = self
+                    .map_calls
+                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+                    + 1;
+                let target_fail = self
+                    .fail_on_map_call
+                    .load(std::sync::atomic::Ordering::SeqCst);
+                if target_fail != 0 && call_no == target_fail {
+                    return Err(LibTpuError::HardwareIoError {
+                        operation: "iommu_map",
+                        errno: 12,
+                        message: String::from("simulated IOMMU map failure"),
+                    });
+                }
+            }
+            Ok(0)
+        }
+
+        fn bind_numa_memory_node(
+            &self,
+            _vaddr: u64,
+            _size_bytes: usize,
+            _policy: NumaMemoryPolicyKind,
+            _nodemask: NumaNodeMask,
+        ) -> LibTpuResult<()> {
+            if self
+                .fail_numa_bind
+                .load(std::sync::atomic::Ordering::SeqCst)
+            {
+                return Err(LibTpuError::HardwareIoError {
+                    operation: "mbind",
+                    errno: 22,
+                    message: String::from("simulated mbind error"),
+                });
+            }
+            Ok(())
+        }
+
+        fn wait_for_interrupt_eventfd(
+            &self,
+            read_fd: crate::types::EventFdHandle,
+            timeout_ms: i32,
+        ) -> LibTpuResult<u64> {
+            if self
+                .fail_wait_eventfd
+                .load(std::sync::atomic::Ordering::SeqCst)
+            {
+                return Err(LibTpuError::EventFdError {
+                    operation: "poll",
+                    errno: 110,
+                    message: String::from("simulated eventfd timeout"),
+                });
+            }
+            PosixKernelDriverBackend::new().wait_for_interrupt_eventfd(read_fd, timeout_ms)
+        }
+
+        fn close_device(&self, _fd: i32) -> LibTpuResult<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn test_phase4_physical_hib_dma_engine_descriptors_tiling_and_all_error_branches()
+    -> LibTpuResult<()> {
+        use super::super::chip_config::{PhysicalHbmPartitionMap, PhysicalHbmRegionKind};
+        use super::super::linux::MsiXInterruptReactor;
+        use super::super::syscall::PhysicalMmioTransport;
+        use crate::config::TpuInitConfig;
+        use crate::hal::KernelDriverMode;
+        use crate::types::{HardwareIova, HibQueueIndex, PhysicalHbmAddr, TpuGeneration};
+
+        // 1. 16x256 tile/untile round-trip (including non-multiple-of-16x256 edge padding) & error branches
+        let rows = 19;
+        let cols = 260;
+        let elem_bytes = 2;
+        let mut mat_bytes = vec![0_u8; rows * cols * elem_bytes];
+        for (i, b) in mat_bytes.iter_mut().enumerate() {
+            #[allow(clippy::cast_possible_truncation)]
+            {
+                *b = ((i * 13 + 7) & 0xFF) as u8;
+            }
+        }
+        let tiled_16x256 = tile_row_major_to_16x256(&mat_bytes, rows, cols, elem_bytes)?;
+        let untiled_16x256 = untile_16x256_to_row_major(&tiled_16x256, rows, cols, elem_bytes)?;
+        assert_eq!(mat_bytes, untiled_16x256);
+
+        assert!(tile_row_major_to_16x256(&mat_bytes, 0, cols, 2).is_err());
+        assert!(tile_row_major_to_16x256(&mat_bytes, rows, 0, 2).is_err());
+        assert!(tile_row_major_to_16x256(&mat_bytes, rows, cols, 3).is_err());
+        assert!(tile_row_major_to_16x256(&[1, 2], rows, cols, 2).is_err());
+        assert!(tile_row_major_to_16x256(&[], usize::MAX, 4, 4).is_err());
+        assert!(untile_16x256_to_row_major(&tiled_16x256, 0, cols, 2).is_err());
+        assert!(untile_16x256_to_row_major(&tiled_16x256, rows, 0, 2).is_err());
+        assert!(untile_16x256_to_row_major(&tiled_16x256, rows, cols, 3).is_err());
+        assert!(untile_16x256_to_row_major(&[0_u8; 64], rows, cols, 2).is_err());
+
+        // 2. Encode generation-authentic descriptors across V2 (`jxc`), V5p (`vxc`), V6e (`gxc`), V7x (`gfc`)
+        let v7x_map =
+            PhysicalHbmPartitionMap::for_chip(TpuGeneration::V7x, true, ByteSize(4096), 4)?;
+        let v7x_part = v7x_map.partition_for_core(0)?;
+        let user_base = v7x_part.region(PhysicalHbmRegionKind::UserTensorPool).start;
+        for generation in [
+            TpuGeneration::V2,
+            TpuGeneration::V4,
+            TpuGeneration::V5p,
+            TpuGeneration::V6e,
+            TpuGeneration::V7x,
+        ] {
+            for (dir, src, dst, remote) in [
+                (
+                    HibDmaTransferDirection::HostToDevice,
+                    0x4000_0000_u64,
+                    user_base.0,
+                    None,
+                ),
+                (
+                    HibDmaTransferDirection::DeviceToHost,
+                    user_base.0,
+                    0x4000_0000_u64,
+                    None,
+                ),
+                (
+                    HibDmaTransferDirection::DeviceToDevice,
+                    user_base.0,
+                    user_base.0 + 4096,
+                    None,
+                ),
+                (
+                    HibDmaTransferDirection::DeviceToDevice,
+                    user_base.0,
+                    user_base.0 + 4096,
+                    Some(1),
+                ),
+            ] {
+                let d = EncodedHibDmaHardwareDescriptor::encode(
+                    DeviceId(0),
+                    HibQueueIndex(0),
+                    generation,
+                    dir,
+                    src,
+                    dst,
+                    4096,
+                    7,
+                    remote,
+                    Some(v7x_part),
+                )?;
+                assert_eq!(d.byte_len, 4096);
+                assert_eq!(
+                    d.jxc_descriptor_proto.is_some(),
+                    matches!(generation, TpuGeneration::V2 | TpuGeneration::V3)
+                );
+                if generation == TpuGeneration::V7x && dir == HibDmaTransferDirection::HostToDevice
+                {
+                    assert_eq!(d.source_memory_id, 3); // `GfcDmaMemoryIdProto::DmaMemoryIdHost == 3`
+                }
+            }
+        }
+
+        // Descriptor validation error branches (zero len, unaligned src/dst/len, out-of-bounds src/dst HBM)
+        for (dir, bad_src, bad_dst, bad_len) in [
+            (
+                HibDmaTransferDirection::HostToDevice,
+                0x4000_0000,
+                user_base.0,
+                0,
+            ),
+            (
+                HibDmaTransferDirection::HostToDevice,
+                0x4000_0001,
+                user_base.0,
+                64,
+            ),
+            (
+                HibDmaTransferDirection::HostToDevice,
+                0x4000_0000,
+                user_base.0 + 1,
+                64,
+            ),
+            (
+                HibDmaTransferDirection::HostToDevice,
+                0x4000_0000,
+                user_base.0,
+                65,
+            ),
+            (
+                HibDmaTransferDirection::HostToDevice,
+                0x4000_0000,
+                v7x_part.physical_capacity_bytes + 4096,
+                4096,
+            ),
+            (
+                HibDmaTransferDirection::DeviceToHost,
+                v7x_part.physical_capacity_bytes + 4096,
+                0x4000_0000,
+                4096,
+            ),
+        ] {
+            assert!(matches!(
+                EncodedHibDmaHardwareDescriptor::encode(
+                    DeviceId(0),
+                    HibQueueIndex(0),
+                    TpuGeneration::V6e,
+                    dir,
+                    bad_src,
+                    bad_dst,
+                    bad_len,
+                    1,
+                    None,
+                    Some(v7x_part),
+                ),
+                Err(LibTpuError::PhysicalHbmDmaEngineError(_))
+            ));
+        }
+        // Also exercise `hbm_partition == None`
+        assert!(
+            EncodedHibDmaHardwareDescriptor::encode(
+                DeviceId(0),
+                HibQueueIndex(0),
+                TpuGeneration::V6e,
+                HibDmaTransferDirection::HostToDevice,
+                0x4000_0000,
+                0x1000_0000,
+                256,
+                1,
+                None,
+                None,
+            )
+            .is_ok()
+        );
+
+        // 3. Full PhysicalHibDmaEngine lifecycle on both `Vfio` (loopback pages + NUMA 0) and `Gasket`
+        //    (direct BAR aperture + NUMA -1), exercising staging stripes, zero-copy dynamic pinning,
+        //    `(8, 128)` sub-byte INT4 & BF16 tiling, `(16, 256)` Trillium tiling, `D2D`, and `PJRT_Event_OnReady`!
+        let mut bar0_words = vec![0_u64; 0x3000];
+        let mut bar_hbm_bytes = vec![0_u8; 2 * 1024 * 1024];
+        let mmio_t: std::sync::Arc<dyn super::super::syscall::SiliconMmioTransport> =
+            std::sync::Arc::new(PhysicalMmioTransport::new(
+                Some(MappedBarAperture {
+                    bar_index: 0,
+                    base_vaddr: bar0_words.as_mut_ptr() as usize,
+                    size: ByteSize(bar0_words.len() * 8),
+                    writable: true,
+                }),
+                None,
+                None,
+            ));
+        let direct_ap = MappedBarAperture {
+            bar_index: 2,
+            base_vaddr: bar_hbm_bytes.as_mut_ptr() as usize,
+            size: ByteSize(bar_hbm_bytes.len()),
+            writable: true,
+        };
+
+        let mut init_cfg = TpuInitConfig {
+            generation: TpuGeneration::V6e,
+            premapped_buffer_size: ByteSize(16 * 4096), // 4 partitions * 16 KiB
+            ..TpuInitConfig::default()
+        };
+        init_cfg.extra_flags.insert(
+            String::from("TPU_PREMAPPED_BUFFER_PARTITION_COUNT"),
+            String::from("4"),
+        );
+        init_cfg.extra_flags.insert(
+            String::from("TPU_PREMAPPED_BUFFER_TRANSFER_THRESHOLD_BYTES"),
+            String::from("65536"),
+        );
+
+        let trillium_map = PhysicalHbmPartitionMap::from_init_config(&init_cfg)?;
+        let trillium_part = trillium_map.partition_for_core(0)?.clone();
+        let reactor = std::sync::Arc::new(MsiXInterruptReactor::new());
+
+        for (drv_mode, numa_node, use_direct_ap) in [
+            (KernelDriverMode::Vfio, 0, false),
+            (KernelDriverMode::Gasket, -1, true),
+        ] {
+            let mock_sys = std::sync::Arc::new(MockHibDmaSyscalls::default());
+            let (read_ev, write_ev) = PosixKernelDriverBackend::new().create_eventfd_pair()?;
+            let mut st_cfg = HibDmaStagingConfig::from_init_config(
+                &init_cfg,
+                DeviceId(0),
+                drv_mode,
+                42,
+                numa_node,
+            );
+            st_cfg.completion_eventfd = Some(read_ev);
+            st_cfg.loopback_signal_eventfd = Some(write_ev);
+
+            let mut eng = PhysicalHibDmaEngine::attach(
+                mock_sys,
+                std::sync::Arc::clone(&mmio_t),
+                std::sync::Arc::clone(&reactor),
+                st_cfg,
+                trillium_part.clone(),
+                use_direct_ap.then_some(direct_ap),
+            )?;
+
+            let target_base = if use_direct_ap {
+                trillium_part.physical_base
+            } else {
+                trillium_part
+                    .region(PhysicalHbmRegionKind::UserTensorPool)
+                    .start
+            };
+
+            // (a) Multi-stripe premapped staging H2D -> D2H (`32 KiB < 64 KiB` threshold, spans 2 x 16 KiB partitions!)
+            let mut raw_tx = vec![0_u8; 32 * 1024];
+            blake3::Hasher::new()
+                .update(b"raw-multi-stripe")
+                .finalize_xof()
+                .fill(&mut raw_tx);
+            let cb_fired = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let h2d_rep =
+                eng.submit_h2d(&raw_tx, target_base, &HibDmaHostLayoutPolicy::ContiguousRaw)?;
+            assert!(!h2d_rep.used_zero_copy_dynamic_pin);
+            assert!(h2d_rep.descriptors_submitted >= 2);
+            let cb_clone = std::sync::Arc::clone(&cb_fired);
+            h2d_rep.completion_event.on_ready(move |err| {
+                if err.is_none() {
+                    cb_clone.store(true, std::sync::atomic::Ordering::SeqCst);
+                }
+            });
+            assert!(cb_fired.load(std::sync::atomic::Ordering::SeqCst));
+
+            // Read back Including an unwritten page tail when !use_direct_ap to exercise zero-fill branch
+            let mut raw_rx = vec![0_u8; 32 * 1024];
+            let d2h_rep = eng.submit_d2h(
+                target_base,
+                &mut raw_rx,
+                &HibDmaHostLayoutPolicy::ContiguousRaw,
+            )?;
+            assert!(!d2h_rep.used_zero_copy_dynamic_pin);
+            assert_eq!(raw_tx, raw_rx);
+
+            if !use_direct_ap {
+                let mut unwritten_rx = vec![0xFF_u8; 4096];
+                let _ = eng.submit_d2h(
+                    PhysicalHbmAddr(target_base.0 + 16 * 1024 * 1024),
+                    &mut unwritten_rx,
+                    &HibDmaHostLayoutPolicy::ContiguousRaw,
+                )?;
+                assert!(unwritten_rx.iter().all(|&b| b == 0));
+            }
+
+            // (b) Dynamic zero-copy IOMMU-pinned H2D -> D2H (`128 KiB >= 64 KiB` threshold)
+            let mut zc_tx = vec![0_u8; 128 * 1024];
+            blake3::Hasher::new()
+                .update(b"zero-copy-128k")
+                .finalize_xof()
+                .fill(&mut zc_tx);
+            let zc_addr = PhysicalHbmAddr(target_base.0 + 64 * 1024);
+            let zc_h2d = eng.submit_h2d(&zc_tx, zc_addr, &HibDmaHostLayoutPolicy::ContiguousRaw)?;
+            assert!(zc_h2d.used_zero_copy_dynamic_pin);
+            assert_eq!(eng.active_zero_copy_pin_count(), 0);
+            let mut zc_rx = vec![0_u8; 128 * 1024];
+            let zc_d2h =
+                eng.submit_d2h(zc_addr, &mut zc_rx, &HibDmaHostLayoutPolicy::ContiguousRaw)?;
+            assert!(zc_d2h.used_zero_copy_dynamic_pin);
+            assert_eq!(zc_tx, zc_rx);
+
+            // (c) `(8, 128)` + sub-byte `S4` (`4`-bit) packing H2D -> intra-chip D2D -> untiled D2H + remote D2D
+            let s4_shape = Shape::new(ElementType::S4, vec![16, 128], None, None)?;
+            let mut s4_tx = vec![0_u8; s4_shape.unpadded_byte_size().0];
+            for (idx, b) in s4_tx.iter_mut().enumerate() {
+                #[allow(clippy::cast_possible_truncation)]
+                {
+                    *b = ((idx * 29 + 3) & 0xFF) as u8;
+                }
+            }
+            let s4_policy = HibDmaHostLayoutPolicy::RowMajorToTpuTiled8x128(s4_shape.clone());
+            let s4_src = PhysicalHbmAddr(target_base.0 + 256 * 1024);
+            let s4_dst = PhysicalHbmAddr(target_base.0 + 320 * 1024);
+            let _ = eng.submit_h2d(&s4_tx, s4_src, &s4_policy)?;
+            let _ = eng.submit_d2d(
+                s4_src,
+                s4_dst,
+                s4_shape.on_device_byte_size().0 as u64,
+                None,
+            )?;
+            let _ = eng.submit_d2d(
+                s4_src,
+                PhysicalHbmAddr(0x0010_0000),
+                s4_shape.on_device_byte_size().0 as u64,
+                Some(2),
+            )?;
+            let mut s4_rx = vec![0_u8; s4_tx.len()];
+            let _ = eng.submit_d2h(s4_dst, &mut s4_rx, &s4_policy)?;
+            assert_eq!(s4_tx, s4_rx);
+
+            // (d) `(16, 256)` Trillium tiled H2D -> D2H (both < threshold and >= threshold!)
+            let tril_policy = HibDmaHostLayoutPolicy::RowMajorToTrilliumTiled16x256 {
+                rows: 32,
+                cols: 256,
+                elem_bytes: 4, // 32 * 256 * 4 = 32 KiB (< 64 KiB)
+            };
+            let mut tril_small_tx = vec![0_u8; 32 * 256 * 4];
+            blake3::Hasher::new()
+                .update(b"tril-small")
+                .finalize_xof()
+                .fill(&mut tril_small_tx);
+            let tril_addr = PhysicalHbmAddr(target_base.0 + 512 * 1024);
+            let _ = eng.submit_h2d(&tril_small_tx, tril_addr, &tril_policy)?;
+            let mut tril_small_rx = vec![0_u8; tril_small_tx.len()];
+            let _ = eng.submit_d2h(tril_addr, &mut tril_small_rx, &tril_policy)?;
+            assert_eq!(tril_small_tx, tril_small_rx);
+
+            // Leave one explicit dynamic zero-copy pin active to verify `teardown` cleans up active pins!
+            let manual_pin_buf = PinnedDmaBuffer::allocate(4096)?;
+            let pinned_iova =
+                eng.pin_zero_copy_host_buffer(manual_pin_buf.host_vaddr(), ByteSize(4096))?;
+            assert_eq!(eng.active_zero_copy_pin_count(), 1);
+            assert!(
+                eng.unpin_zero_copy_host_buffer(
+                    HardwareIova(pinned_iova.0 + 4096),
+                    manual_pin_buf.host_vaddr()
+                )
+                .is_err()
+            );
+            eng.clear_loopback_pages();
+            eng.teardown();
+            eng.teardown(); // idempotent second call
+            let _ = PosixKernelDriverBackend::new().close_eventfd_pair(read_ev, write_ev);
+        }
+
+        // 4. Exhaustive negative & fault-injection branches on `PhysicalHibDmaEngine`
+        let base_sys = std::sync::Arc::new(MockHibDmaSyscalls::default());
+        base_sys
+            .fail_numa_bind
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+
+        // Invalid `partition_count` and `ring_capacity_descriptors`
+        let mut bad_cfg = HibDmaStagingConfig::from_init_config(
+            &init_cfg,
+            DeviceId(0),
+            KernelDriverMode::Vfio,
+            42,
+            0,
+        );
+        bad_cfg.partition_count = 0;
+        assert!(
+            PhysicalHibDmaEngine::attach(
+                std::sync::Arc::<MockHibDmaSyscalls>::clone(&base_sys),
+                std::sync::Arc::clone(&mmio_t),
+                std::sync::Arc::clone(&reactor),
+                bad_cfg.clone(),
+                trillium_part.clone(),
+                None
+            )
+            .is_err()
+        );
+        bad_cfg.partition_count = 65;
+        assert!(
+            PhysicalHibDmaEngine::attach(
+                std::sync::Arc::<MockHibDmaSyscalls>::clone(&base_sys),
+                std::sync::Arc::clone(&mmio_t),
+                std::sync::Arc::clone(&reactor),
+                bad_cfg.clone(),
+                trillium_part.clone(),
+                None
+            )
+            .is_err()
+        );
+        bad_cfg.partition_count = 2;
+        bad_cfg.ring_capacity_descriptors = 3;
+        assert!(
+            PhysicalHibDmaEngine::attach(
+                std::sync::Arc::<MockHibDmaSyscalls>::clone(&base_sys),
+                std::sync::Arc::clone(&mmio_t),
+                std::sync::Arc::clone(&reactor),
+                bad_cfg.clone(),
+                trillium_part.clone(),
+                None
+            )
+            .is_err()
+        );
+        bad_cfg.ring_capacity_descriptors = 6;
+        assert!(
+            PhysicalHibDmaEngine::attach(
+                base_sys,
+                std::sync::Arc::clone(&mmio_t),
+                std::sync::Arc::clone(&reactor),
+                bad_cfg,
+                trillium_part.clone(),
+                None
+            )
+            .is_err()
+        );
+
+        // Exercise silent/SR-IOV mode (`ring_mmio_doorbell_enabled = false`, `completion_eventfd = None`,
+        // `loopback_signal_eventfd = None`), read-only/null/zero-size `direct_bar_aperture` filtering,
+        // out-of-window `direct_bar_aperture` fallback, and x86-64 `0xFE00_0000` MSI hole skip + multi-pin!
+        for filtered_ap in [
+            Some(MappedBarAperture {
+                bar_index: 2,
+                base_vaddr: direct_ap.base_vaddr,
+                size: ByteSize(4096),
+                writable: false,
+            }),
+            Some(MappedBarAperture {
+                bar_index: 2,
+                base_vaddr: 0,
+                size: ByteSize(4096),
+                writable: true,
+            }),
+            Some(MappedBarAperture {
+                bar_index: 2,
+                base_vaddr: direct_ap.base_vaddr,
+                size: ByteSize(0),
+                writable: true,
+            }),
+        ] {
+            let mut silent_cfg = HibDmaStagingConfig::from_init_config(
+                &init_cfg,
+                DeviceId(0),
+                KernelDriverMode::Vfio,
+                42,
+                0,
+            );
+            silent_cfg.ring_mmio_doorbell_enabled = false;
+            silent_cfg.dynamic_zero_copy_base_iova = HardwareIova(0xFDFF_E000);
+            let mut silent_eng = PhysicalHibDmaEngine::attach(
+                std::sync::Arc::new(MockHibDmaSyscalls::default()),
+                std::sync::Arc::clone(&mmio_t),
+                std::sync::Arc::clone(&reactor),
+                silent_cfg,
+                trillium_part.clone(),
+                filtered_ap,
+            )?;
+            let u_base = trillium_part
+                .region(PhysicalHbmRegionKind::UserTensorPool)
+                .start;
+            let _ = silent_eng.submit_h2d(
+                &[1_u8; 4096],
+                u_base,
+                &HibDmaHostLayoutPolicy::ContiguousRaw,
+            )?;
+            let mut silent_rx = [0_u8; 4096];
+            let _ = silent_eng.submit_d2h(
+                u_base,
+                &mut silent_rx,
+                &HibDmaHostLayoutPolicy::ContiguousRaw,
+            )?;
+            let p_buf0 = PinnedDmaBuffer::allocate(4096)?;
+            let p_buf1 = PinnedDmaBuffer::allocate(8192)?;
+            let p_buf2 = PinnedDmaBuffer::allocate(4096)?;
+            let pre_hole_iova =
+                silent_eng.pin_zero_copy_host_buffer(p_buf0.host_vaddr(), ByteSize(4096))?;
+            assert_eq!(pre_hole_iova, HardwareIova(0xFDFF_E000));
+            let msi_skipped_iova =
+                silent_eng.pin_zero_copy_host_buffer(p_buf1.host_vaddr(), ByteSize(8192))?;
+            assert_eq!(msi_skipped_iova, HardwareIova(0x0001_0000_0000));
+            let second_iova =
+                silent_eng.pin_zero_copy_host_buffer(p_buf2.host_vaddr(), ByteSize(4096))?;
+            assert_eq!(
+                silent_eng.unpin_zero_copy_host_buffer(pre_hole_iova, p_buf0.host_vaddr())?,
+                ByteSize(4096)
+            );
+            assert_eq!(
+                silent_eng.unpin_zero_copy_host_buffer(msi_skipped_iova, p_buf1.host_vaddr())?,
+                ByteSize(8192)
+            );
+            assert_eq!(silent_eng.active_zero_copy_pin_count(), 1);
+            assert_eq!(
+                silent_eng.unpin_zero_copy_host_buffer(second_iova, p_buf2.host_vaddr())?,
+                ByteSize(4096)
+            );
+            assert_eq!(silent_eng.active_zero_copy_pin_count(), 0);
+        }
+
+        // Also exercise `direct_bar_aperture` out-of-window offset (> 2 MiB) falling back cleanly
+        let mut ap_oob_cfg = HibDmaStagingConfig::from_init_config(
+            &init_cfg,
+            DeviceId(0),
+            KernelDriverMode::Gasket,
+            42,
+            -1,
+        );
+        ap_oob_cfg.ring_mmio_doorbell_enabled = false;
+        let mut ap_oob_eng = PhysicalHibDmaEngine::attach(
+            std::sync::Arc::new(MockHibDmaSyscalls::default()),
+            std::sync::Arc::clone(&mmio_t),
+            std::sync::Arc::clone(&reactor),
+            ap_oob_cfg,
+            trillium_part.clone(),
+            Some(direct_ap),
+        )?;
+        let high_u_addr = PhysicalHbmAddr(
+            trillium_part
+                .region(PhysicalHbmRegionKind::UserTensorPool)
+                .start
+                .0
+                + 8 * 1024 * 1024,
+        );
+        let _ = ap_oob_eng.submit_h2d(
+            &[7_u8; 4096],
+            high_u_addr,
+            &HibDmaHostLayoutPolicy::ContiguousRaw,
+        )?;
+        let mut ap_oob_rx = [0_u8; 4096];
+        let _ = ap_oob_eng.submit_d2h(
+            high_u_addr,
+            &mut ap_oob_rx,
+            &HibDmaHostLayoutPolicy::ContiguousRaw,
+        )?;
+
+        // Partial attach rollback when ring map (`call 1`) or 2nd staging partition map (`call 3`) fails
+        for fail_call in [1_u32, 3_u32] {
+            let fail_map_sys = std::sync::Arc::new(MockHibDmaSyscalls::default());
+            fail_map_sys
+                .fail_on_map_call
+                .store(fail_call, std::sync::atomic::Ordering::SeqCst);
+            let ok_cfg = HibDmaStagingConfig::from_init_config(
+                &init_cfg,
+                DeviceId(0),
+                KernelDriverMode::Vfio,
+                42,
+                0,
+            );
+            assert!(
+                PhysicalHibDmaEngine::attach(
+                    fail_map_sys,
+                    std::sync::Arc::clone(&mmio_t),
+                    std::sync::Arc::clone(&reactor),
+                    ok_cfg,
+                    trillium_part.clone(),
+                    None
+                )
+                .is_err()
+            );
+        }
+
+        // Fault branches on an attached engine: bad pin args, empty/unaligned H2D/D2H, mismatched D2H shape sizes,
+        // zero-copy out-of-bounds H2D/D2H, D2D out-of-bounds, eventfd timeout, and HIB DMA status CSR fault bit `0x02`!
+        let fault_sys = std::sync::Arc::new(MockHibDmaSyscalls::default());
+        let (f_read_ev, f_write_ev) = PosixKernelDriverBackend::new().create_eventfd_pair()?;
+        let mut f_cfg = HibDmaStagingConfig::from_init_config(
+            &init_cfg,
+            DeviceId(0),
+            KernelDriverMode::Vfio,
+            42,
+            0,
+        );
+        f_cfg.completion_eventfd = Some(f_read_ev);
+        f_cfg.loopback_signal_eventfd = Some(f_write_ev);
+        let mut f_eng = PhysicalHibDmaEngine::attach(
+            std::sync::Arc::<MockHibDmaSyscalls>::clone(&fault_sys),
+            mmio_t,
+            reactor,
+            f_cfg,
+            trillium_part.clone(),
+            None,
+        )?;
+        assert!(
+            f_eng
+                .pin_zero_copy_host_buffer(0x1001, ByteSize(4096))
+                .is_err()
+        );
+        assert!(
+            f_eng
+                .pin_zero_copy_host_buffer(0x1000, ByteSize(0))
+                .is_err()
+        );
+        assert!(
+            f_eng
+                .pin_zero_copy_host_buffer(0x1000, ByteSize(123))
+                .is_err()
+        );
+
+        let u_start = trillium_part
+            .region(PhysicalHbmRegionKind::UserTensorPool)
+            .start;
+        assert!(
+            f_eng
+                .submit_h2d(&[], u_start, &HibDmaHostLayoutPolicy::ContiguousRaw)
+                .is_err()
+        );
+        assert!(
+            f_eng
+                .submit_h2d(&[1, 2, 3], u_start, &HibDmaHostLayoutPolicy::ContiguousRaw)
+                .is_err()
+        );
+        assert!(
+            f_eng
+                .submit_d2h(u_start, &mut [], &HibDmaHostLayoutPolicy::ContiguousRaw)
+                .is_err()
+        );
+        let mut odd_out = [0_u8; 3];
+        assert!(
+            f_eng
+                .submit_d2h(
+                    u_start,
+                    &mut odd_out,
+                    &HibDmaHostLayoutPolicy::ContiguousRaw
+                )
+                .is_err()
+        );
+
+        let f32_shape = Shape::new(ElementType::F32, vec![8, 128], None, None)?;
+        let mut wrong_out = [0_u8; 16];
+        assert!(
+            f_eng
+                .submit_d2h(
+                    u_start,
+                    &mut wrong_out,
+                    &HibDmaHostLayoutPolicy::RowMajorToTpuTiled8x128(f32_shape)
+                )
+                .is_err()
+        );
+        for (bad_r, bad_c, bad_eb) in [(0, 256, 4), (16, 0, 4), (16, 256, 3), (16, 256, 4)] {
+            assert!(
+                f_eng
+                    .submit_d2h(
+                        u_start,
+                        &mut wrong_out,
+                        &HibDmaHostLayoutPolicy::RowMajorToTrilliumTiled16x256 {
+                            rows: bad_r,
+                            cols: bad_c,
+                            elem_bytes: bad_eb
+                        }
+                    )
+                    .is_err()
+            );
+        }
+
+        // Out-of-bounds zero-copy H2D, zero-copy D2H, and D2D
+        let big_buf = vec![0_u8; 128 * 1024];
+        let oob_hbm = PhysicalHbmAddr(trillium_part.physical_capacity_bytes + 4096);
+        assert!(
+            f_eng
+                .submit_h2d(&big_buf, oob_hbm, &HibDmaHostLayoutPolicy::ContiguousRaw)
+                .is_err()
+        );
+        let mut big_out = vec![0_u8; 128 * 1024];
+        assert!(
+            f_eng
+                .submit_d2h(
+                    oob_hbm,
+                    &mut big_out,
+                    &HibDmaHostLayoutPolicy::ContiguousRaw
+                )
+                .is_err()
+        );
+        assert!(f_eng.submit_d2d(u_start, oob_hbm, 4096, None).is_err());
+
+        // Eventfd timeout fault on both H2D and zero-copy D2H
+        fault_sys
+            .fail_wait_eventfd
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        assert!(matches!(
+            f_eng.submit_h2d(
+                &[0_u8; 4096],
+                u_start,
+                &HibDmaHostLayoutPolicy::ContiguousRaw
+            ),
+            Err(LibTpuError::PhysicalHbmDmaEngineError(_))
+        ));
+        let _ = PosixKernelDriverBackend::new().read_eventfd(f_read_ev);
+        assert!(matches!(
+            f_eng.submit_d2h(
+                u_start,
+                &mut big_out,
+                &HibDmaHostLayoutPolicy::ContiguousRaw
+            ),
+            Err(LibTpuError::PhysicalHbmDmaEngineError(_))
+        ));
+        let _ = PosixKernelDriverBackend::new().read_eventfd(f_read_ev);
+        fault_sys
+            .fail_wait_eventfd
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+
+        // HIB DMA status CSR PF-masked `u64::MAX` (succeeds cleanly) vs. IOVA page-fault bit `0x02` (errors!)
+        if let Some(status_slot) =
+            bar0_words.get_mut(usize::try_from(BAR0_HIB_DMA_RING_STATUS_OFFSET / 8).unwrap_or(0))
+        {
+            *status_slot = u64::MAX;
+        }
+        assert!(
+            f_eng
+                .submit_h2d(
+                    &[0_u8; 4096],
+                    u_start,
+                    &HibDmaHostLayoutPolicy::ContiguousRaw
+                )
+                .is_ok()
+        );
+        if let Some(status_slot) =
+            bar0_words.get_mut(usize::try_from(BAR0_HIB_DMA_RING_STATUS_OFFSET / 8).unwrap_or(0))
+        {
+            *status_slot = 0x02;
+        }
+        assert!(matches!(
+            f_eng.submit_h2d(
+                &[0_u8; 4096],
+                u_start,
+                &HibDmaHostLayoutPolicy::ContiguousRaw
+            ),
+            Err(LibTpuError::PhysicalHbmDmaEngineError(_))
+        ));
+
+        // Verify HugepageStagingPool::register_buffer does not assign a recycled 2 MiB slab to a
+        // 4 KiB buffer, while a >= 2 MiB request reuses a recycled hugepage-aligned slab.
+        let mut pool = HugepageStagingPool::new();
+        let big_slab = PinnedDmaBuffer::allocate_with_mapper(2_100_000, true, &mut |sz, _| {
+            os_mmap_anonymous(sz, false)
+        })?;
+        assert_eq!(big_slab.capacity(), 4_194_304);
+        pool.recycle_buffer(big_slab);
+        let (_, small_cap) = pool.register_buffer(DeviceId(0), DeviceAddress(0x1000), 4096)?;
+        assert_eq!(small_cap, 4096);
+        let (_, huge_reused_cap) =
+            pool.register_buffer(DeviceId(0), DeviceAddress(0x0040_0000), 2_100_000)?;
+        assert_eq!(huge_reused_cap, 4_194_304);
+        let _ = PosixKernelDriverBackend::new().close_eventfd_pair(f_read_ev, f_write_ev);
         Ok(())
     }
 }

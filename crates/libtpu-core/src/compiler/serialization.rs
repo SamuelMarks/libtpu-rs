@@ -444,51 +444,119 @@ impl CompiledProgram {
 
     /// Builds a wire-compatible [`crate::proto::TpuCoreProgramProto`] for the given VLIW instruction stream.
     ///
+    /// Populates `CODE` (`IMEM`), `DATA` (`CMEM`), and `NOBITS` (`HBM`) segments,
+    /// `TpuSequencerProgramProto` (`CodeSegmentRegion`), and `TpuCoreProgramAbiProto`
+    /// (`base_abi_version = 167`, `hardware_abi_version` `0x10001`/`0x10003`).
+    ///
     /// # Arguments
     ///
     /// * `raw_vliw_stream` - Encoded VLIW instruction bundle bytes.
     #[must_use]
+    #[allow(clippy::too_many_lines)]
     pub fn build_core_program_proto(
         &self,
         raw_vliw_stream: &[u8],
     ) -> crate::proto::TpuCoreProgramProto {
+        use crate::proto::generated_prost_schemas::tpu::{
+            tpu_core_program_proto, tpu_sequencer_program_proto,
+        };
+        let tpu_gen = crate::config::global_init_config().generation;
+        let hw_abi_ver = match tpu_gen {
+            crate::types::TpuGeneration::V2
+            | crate::types::TpuGeneration::V3
+            | crate::types::TpuGeneration::V4
+            | crate::types::TpuGeneration::V4Lite
+            | crate::types::TpuGeneration::V5e => 0x1_0001_i64,
+            crate::types::TpuGeneration::V5p
+            | crate::types::TpuGeneration::V6e
+            | crate::types::TpuGeneration::V7x => 0x1_0003_i64,
+        };
+        let mut cmem_data = Vec::new();
+        for b in &self.instruction_bundles {
+            cmem_data.extend_from_slice(b.attrs.constant_payload());
+        }
+        if cmem_data.is_empty() {
+            cmem_data.extend_from_slice(&[0_u8; 64]);
+        }
         let imem_len_i64 = i64::try_from(raw_vliw_stream.len()).unwrap_or(0);
+        let cmem_len_i64 = i64::try_from(cmem_data.len()).unwrap_or(0);
+        let nobits_hbm_i64 = self.memory_stats.temp_size_in_bytes.max(4096);
+        let mut init_blob = Vec::with_capacity(raw_vliw_stream.len() + cmem_data.len());
+        init_blob.extend_from_slice(raw_vliw_stream);
+        init_blob.extend_from_slice(&cmem_data);
+        let abi = TpuCoreProgramAbiProto {
+            version: 6,
+            variant: String::from("default"),
+            chip_config: String::from("default"),
+            base_abi_version: TPU_RUNTIME_BASE_ABI_VERSION_0_0_54,
+            hardware_abi_version: hw_abi_ver,
+            required_compiler_hash: String::from(DEEPSEA_COMPILER_HASH_0_0_54),
+            options: None,
+            host_command_abi_versions: default_host_command_abi_versions_0_0_54(),
+        };
+        let seq = crate::proto::TpuSequencerProgramProto {
+            abi: Some(abi.clone()),
+            platform_type: 1,
+            sequencer_type: 1,
+            fingerprint: self.fingerprint.as_bytes().to_vec(),
+            entry_point: Some(tpu_sequencer_program_proto::EntryPoint::CodeSegmentRegion(
+                crate::hal::physical_dispatcher::build_code_segment_region_proto(0, imem_len_i64),
+            )),
+        };
         crate::proto::TpuCoreProgramProto {
             platform_type: 1,
             fingerprint: self.fingerprint.as_bytes().to_vec(),
             compilation_id: 1,
             memory_segments: vec![crate::proto::TpuMemorySegmentSetProto {
                 memory_type: 1,
-                segments: vec![crate::proto::TpuMemorySegmentProto {
-                    segment_type: 1,
-                    memory_type: 1,
-                    segment: Some(
-                        crate::proto::tpu_memory_segment_proto::Segment::InitializedDataRange(
-                            crate::proto::TpuMemorySegmentRangeProto {
-                                start_byte_offset: 0,
-                                size: imem_len_i64,
-                            },
+                segments: vec![
+                    crate::proto::TpuMemorySegmentProto {
+                        segment_type: 1,
+                        memory_type: 1,
+                        segment: Some(
+                            crate::proto::tpu_memory_segment_proto::Segment::InitializedDataRange(
+                                crate::proto::TpuMemorySegmentRangeProto {
+                                    start_byte_offset: 0,
+                                    size: imem_len_i64,
+                                },
+                            ),
                         ),
-                    ),
-                }],
-                initialized_data: raw_vliw_stream.to_vec(),
+                    },
+                    crate::proto::TpuMemorySegmentProto {
+                        segment_type: 2,
+                        memory_type: 2,
+                        segment: Some(
+                            crate::proto::tpu_memory_segment_proto::Segment::InitializedDataRange(
+                                crate::proto::TpuMemorySegmentRangeProto {
+                                    start_byte_offset: imem_len_i64,
+                                    size: cmem_len_i64,
+                                },
+                            ),
+                        ),
+                    },
+                    crate::proto::TpuMemorySegmentProto {
+                        segment_type: 3,
+                        memory_type: 1,
+                        segment: Some(
+                            crate::proto::tpu_memory_segment_proto::Segment::SegmentSizeInBytes(
+                                nobits_hbm_i64,
+                            ),
+                        ),
+                    },
+                ],
+                initialized_data: init_blob,
                 hash: self.fingerprint.as_bytes().to_vec(),
                 compression: 0,
             }],
-            concurrent_program_hbm_stack_size: 0,
+            concurrent_program_hbm_stack_size: 65_536,
             has_concurrent_program: false,
-            abi: Some(TpuCoreProgramAbiProto {
-                version: 6,
-                variant: String::from("default"),
-                chip_config: String::from("default"),
-                base_abi_version: TPU_RUNTIME_BASE_ABI_VERSION_0_0_54,
-                hardware_abi_version: 65_539,
-                required_compiler_hash: String::from(DEEPSEA_COMPILER_HASH_0_0_54),
-                options: None,
-                host_command_abi_versions: default_host_command_abi_versions_0_0_54(),
-            }),
+            abi: Some(abi),
             oom_during_compilation: false,
-            ..crate::proto::TpuCoreProgramProto::default()
+            core: Some(tpu_core_program_proto::Core::TensorCore(
+                tpu_core_program_proto::TensorCore {
+                    sequencer: Some(seq),
+                },
+            )),
         }
     }
 
@@ -552,8 +620,14 @@ impl CompiledProgram {
     /// [`crate::proto::TpuCoreProgramProto`], and [`TargetArgumentsProto`].
     #[must_use]
     pub fn to_tpu_executable_proto(&self) -> TpuExecutableProto {
-        let raw_vliw_stream = self.encode_architectural_imem();
         let tpu_gen = crate::config::global_init_config().generation;
+        if let Ok((wire_exec, _)) = self.to_wire_exact_tpu_executable_proto(
+            tpu_gen,
+            crate::proto::TpuCompressionTypeProto::TpuCompressionTypeNone,
+        ) {
+            return wire_exec;
+        }
+        let raw_vliw_stream = self.encode_architectural_imem();
         let target_args = TargetArgumentsProto::from_generation(tpu_gen);
         let core_prog = self.build_core_program_proto(&raw_vliw_stream);
         let compiler_meta = self.build_compiler_metadata_proto();
@@ -724,6 +798,57 @@ impl CompiledProgram {
             parameter_output_aliases: aliases,
             programs: vec![partial],
         }
+    }
+
+    /// Packages this [`CompiledProgram`] into a wire-exact `xla.TpuRelocatableProto` whose
+    /// `PjRtPartialProgramProto` payload carries a Riegeli-framed `xla.TpuExecutableProto` (§10.1).
+    ///
+    /// # Arguments
+    ///
+    /// * `generation` - Target [`crate::types::TpuGeneration`].
+    /// * `compression` - Segment compression mode ([`crate::proto::TpuCompressionTypeProto`]).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LibTpuError`] if hardware `DeepSea` `IMEM` encoding fails.
+    pub fn to_wire_exact_relocatable_proto(
+        &self,
+        generation: crate::types::TpuGeneration,
+        compression: crate::proto::TpuCompressionTypeProto,
+    ) -> LibTpuResult<crate::proto::TpuRelocatableProto> {
+        let (exec_pb, _) = self.to_wire_exact_tpu_executable_proto(generation, compression)?;
+        let riegeli_bytes =
+            crate::hal::physical_dispatcher::serialize_wire_exact_riegeli_executable(
+                &exec_pb,
+                crate::proto::RiegeliChunkCompression::Brotli,
+            );
+        let aliases: Vec<crate::proto::tpu_relocatable_proto::ParameterOutputAlias> = self
+            .buffer_donations
+            .iter()
+            .map(
+                |d| crate::proto::tpu_relocatable_proto::ParameterOutputAlias {
+                    parameter_index: i64::from(d.param.0),
+                    output_index: i64::from(d.output.0),
+                },
+            )
+            .collect();
+        let partial = crate::proto::PjRtPartialProgramProto {
+            program: riegeli_bytes,
+            program_format: String::from("tpu_executable_proto"),
+            producer_phase: String::from("binary_serialization"),
+            consumer_phases: Vec::new(),
+            version: String::from(crate::LIBTPU_PYPI_VERSION),
+            program_name: self.name.clone(),
+        };
+        Ok(crate::proto::TpuRelocatableProto {
+            name: self.name.clone(),
+            build_id: self.fingerprint.clone(),
+            shape: None,
+            call_backend_config: Vec::new(),
+            has_side_effects: false,
+            parameter_output_aliases: aliases,
+            programs: vec![partial],
+        })
     }
 
     /// Synthesizes a wire-compatible [`crate::proto::BarnaCoreExecutableProto`] (`xla.barnacore.BarnaCoreExecutableProto`)
@@ -1029,6 +1154,33 @@ impl CompiledProgram {
         out
     }
 
+    /// Packages this [`CompiledProgram`] into a wire-exact [`TpuExecutableProto`] (`base_abi_version = 167`).
+    ///
+    /// Returns the executable paired with its `xprof.tpu.llo_debug.LloDebugProto` HLO-to-PC source map (§10.1).
+    ///
+    /// # Arguments
+    ///
+    /// * `generation` - Target [`crate::types::TpuGeneration`].
+    /// * `compression` - Segment compression mode ([`crate::proto::TpuCompressionTypeProto`]).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LibTpuError`] if hardware `DeepSea` `IMEM` encoding fails.
+    pub fn to_wire_exact_tpu_executable_proto(
+        &self,
+        generation: crate::types::TpuGeneration,
+        compression: crate::proto::TpuCompressionTypeProto,
+    ) -> LibTpuResult<(
+        TpuExecutableProto,
+        crate::proto::generated_prost_schemas::xprof::tpu::llo_debug::LloDebugProto,
+    )> {
+        crate::hal::physical_dispatcher::build_wire_exact_tpu_executable_proto(
+            self,
+            generation,
+            compression,
+        )
+    }
+
     /// Packages `TpuExecutableProto` inside a 64-byte `RiegeliRecordCodec` container protected by
     /// `HighwayHash64` header and payload checksums (`serialize_riegeli_executable`).
     #[must_use]
@@ -1104,6 +1256,11 @@ impl CompiledProgram {
             });
         };
         if magic != EXECUTABLE_MAGIC {
+            if bytes.starts_with(b"IFRT")
+                && let Some((_, after_ifrt)) = bytes.split_at_checked(16)
+            {
+                return Self::deserialize(after_ifrt);
+            }
             if bytes.starts_with(&crate::proto::RIEGELI_BLOCK_MAGIC) {
                 let (_, inner) =
                     crate::proto::RiegeliRecordCodec::unwrap_record_decompressed(bytes)?;
@@ -1324,5 +1481,110 @@ mod tests {
         let fp_b = CompiledProgram::compute_fingerprint("mlir", &large_code, b"opts");
         assert_eq!(fp_a.len(), 32);
         assert_eq!(fp_a, fp_b);
+    }
+
+    /// Verifies [`CompiledProgram::to_wire_exact_tpu_executable_proto`] and `IFRT`-prefixed
+    /// Riegeli deserialization in [`CompiledProgram::deserialize`].
+    #[test]
+    fn test_wire_exact_tpu_executable_proto_and_ifrt_deserialize() -> LibTpuResult<()> {
+        let prog = CompiledProgram::compile("mlir", b"stablehlo.add", b"")?;
+        let (exec_pb, llo_dbg) = prog.to_wire_exact_tpu_executable_proto(
+            crate::types::TpuGeneration::V6e,
+            crate::proto::TpuCompressionTypeProto::TpuCompressionTypeZstd,
+        )?;
+        assert!(llo_dbg.source_map.is_some());
+        let riegeli = crate::hal::physical_dispatcher::serialize_wire_exact_riegeli_executable(
+            &exec_pb,
+            crate::proto::RiegeliChunkCompression::Brotli,
+        );
+        let mut ifrt_bytes = Vec::from(b"IFRT\x01\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00");
+        ifrt_bytes.extend_from_slice(&riegeli);
+        let restored = CompiledProgram::deserialize(&ifrt_bytes)?;
+        assert_eq!(restored.output_shapes, prog.output_shapes);
+        assert!(CompiledProgram::deserialize(b"IFRTtiny1234").is_err());
+
+        // Exercise `to_wire_exact_relocatable_proto`, `run_compilation_phase_wire_exact_proto`,
+        // `to_tpu_executable_proto` (normal + empty-bundles fallback), and `build_core_program_proto` across V4/V6e.
+        let mut donated_prog = prog.clone();
+        donated_prog
+            .buffer_donations
+            .push(crate::types::BufferDonationPair {
+                param: crate::types::ParameterSlotIndex(0),
+                output: crate::types::OutputSlotIndex(0),
+                must_alias: true,
+            });
+        let reloc_pb = donated_prog.to_wire_exact_relocatable_proto(
+            crate::types::TpuGeneration::V6e,
+            crate::proto::TpuCompressionTypeProto::TpuCompressionTypeNone,
+        )?;
+        assert_eq!(reloc_pb.parameter_output_aliases.len(), 1);
+        assert_eq!(reloc_pb.programs.len(), 1);
+
+        let mut empty_bundles = prog.clone();
+        empty_bundles.instruction_bundles.clear();
+        assert!(
+            empty_bundles
+                .to_wire_exact_relocatable_proto(
+                    crate::types::TpuGeneration::V6e,
+                    crate::proto::TpuCompressionTypeProto::TpuCompressionTypeNone,
+                )
+                .is_err()
+        );
+        let fallback_exec = empty_bundles.to_tpu_executable_proto();
+        assert!(fallback_exec.ds_executable.is_some());
+        let normal_exec = prog.to_tpu_executable_proto();
+        assert!(normal_exec.ds_executable.is_some());
+
+        {
+            let _cfg_guard = crate::config::GLOBAL_CONFIG_TEST_LOCK.lock();
+            let prev_cfg = crate::config::global_init_config();
+            crate::config::set_global_init_config(crate::config::TpuInitConfig {
+                generation: crate::types::TpuGeneration::V7x,
+                ..prev_cfg.clone()
+            });
+            let const_prog = CompiledProgram::compile(
+                "mlir",
+                b"module @c { func.func @main(%x: tensor<4xf32>) -> tensor<4xf32> { %k = stablehlo.constant dense<2.0> : tensor<4xf32> %0 = stablehlo.add %x, %k : tensor<4xf32> return %0 : tensor<4xf32> } }",
+                b"",
+            )?;
+            assert!(const_prog.to_tpu_executable_proto().ds_executable.is_some());
+            assert!(
+                const_prog
+                    .build_core_program_proto(&[1_u8; 64])
+                    .abi
+                    .is_some()
+            );
+            crate::config::set_global_init_config(prev_cfg);
+        }
+
+        let phase_hlo = CompiledProgram::run_compilation_phase_wire_exact_proto(
+            "hlo_verification",
+            b"module @p7 { stablehlo.add }",
+            b"",
+            crate::types::TpuGeneration::V4,
+            crate::proto::TpuCompressionTypeProto::TpuCompressionTypeNone,
+        )?;
+        assert_eq!(phase_hlo.program_format, "ltpuexec");
+        let phase_bin = CompiledProgram::run_compilation_phase_wire_exact_proto(
+            "binary_serialization",
+            b"module @p7 { stablehlo.add }",
+            b"",
+            crate::types::TpuGeneration::V6e,
+            crate::proto::TpuCompressionTypeProto::TpuCompressionTypeZstd,
+        )?;
+        assert_eq!(phase_bin.program_format, "tpu_executable_proto");
+        let (_, inspected) = CompiledProgram::inspect_partial_program(&phase_bin.encode_proto())?;
+        assert_ne!(inspected.instruction_bundles.len(), 0);
+        assert!(
+            CompiledProgram::run_compilation_phase_wire_exact_proto(
+                "unknown_phase",
+                b"module @p7 { stablehlo.add }",
+                b"",
+                crate::types::TpuGeneration::V6e,
+                crate::proto::TpuCompressionTypeProto::TpuCompressionTypeNone,
+            )
+            .is_err()
+        );
+        Ok(())
     }
 }

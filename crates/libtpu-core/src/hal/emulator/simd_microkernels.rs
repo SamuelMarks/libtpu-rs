@@ -8,8 +8,8 @@
 use super::tiled_gemm::SimdIsaLevel;
 use crate::error::{LibTpuError, LibTpuResult};
 use crate::types::{
-    AmxTilePaletteId, AmxTileRegIndex, AmxTileRowBytes, AmxTileRowCount, BfmmlaRegisterQuadShape,
-    ElementType, XfeatureTilePermissionFlags,
+    AmxTilePaletteId, AmxTileRegIndex, AmxTileRowBytes, AmxTileRowCount, Avx512Bf16Zen4TileShape,
+    Bar2WriteCombineMode, BfmmlaRegisterQuadShape, ElementType, XfeatureTilePermissionFlags,
 };
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -2354,6 +2354,160 @@ pub fn accumulate_amx_bf16_32x32_pc_chain_in_session(
     }
 }
 
+/// Software-pipelined `64x32` (`Tile64x32x32SoftwarePipelined`) Intel `AMX-BF16` (`tdpbf16ps`)
+/// dual-strip contraction chain inside an outer [`ScopedAmxTileSession`].
+///
+/// Prefetches `B` two `32`-K blocks ahead and reuses each `32`-column `B` panel across two
+/// vertical `32x32` `A` strips (`pack_a0_all`, `pack_a1_all`).
+///
+/// # Arguments
+///
+/// * `session` - Active worker-scoped [`ScopedAmxTileSession`] configured with `for_32x32_bf16()`.
+/// * `isa` - Selected [`SimdIsaLevel`] (`ScalarPortable` forces portable twin).
+/// * `pack_a0_all` - Pre-packed `[num_pc, a_single_stride]` `bf16x2` (`u32`) top `32`-row LHS strip.
+/// * `pack_a1_all` - Pre-packed `[num_pc, a_single_stride]` `bf16x2` (`u32`) bottom `32`-row LHS strip.
+/// * `b_strip` - Pre-packed `[num_pc, b_blk_stride]` VNNI `bf16x2` (`u32`) RHS strip.
+/// * `a_single_stride` - `u32` stride per `pc_blk` in `pack_a0_all` and `pack_a1_all`.
+/// * `b_blk_stride` - `u32` stride per `pc_blk` in `b_strip`.
+/// * `jp` - Zero-based `32`-column RHS panel index within `b_strip`.
+/// * `num_pc` - Number of `KC` blocks spanning `k`.
+/// * `k` - Full inner contraction dimension `K`.
+/// * `kc_step` - Blocking step `GEMM_KC` (`128`).
+/// * `c0_32x32` - Mutable top `32 x 32` (`1024`-element) row-major `f32` output tile.
+/// * `c1_32x32` - Mutable bottom `32 x 32` (`1024`-element) row-major `f32` output tile.
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+pub fn accumulate_amx_bf16_64x32_pc_chain_in_session(
+    session: &ScopedAmxTileSession<'_>,
+    isa: SimdIsaLevel,
+    pack_a0_all: &[u32],
+    pack_a1_all: &[u32],
+    b_strip: &[u32],
+    a_single_stride: usize,
+    b_blk_stride: usize,
+    jp: usize,
+    num_pc: usize,
+    k: usize,
+    kc_step: usize,
+    c0_32x32: &mut [f32; 1024],
+    c1_32x32: &mut [f32; 1024],
+) {
+    #[cfg(target_arch = "x86_64")]
+    if isa == SimdIsaLevel::X86AmxBf16 && session.is_hardware_tile_loaded() {
+        use std::arch::x86_64::{_MM_HINT_T0, _mm_prefetch};
+        let mut bounds_ok = num_pc > 0;
+        for pc_blk in 0..num_pc {
+            let pc = pc_blk * kc_step;
+            let num_k32 = (k - pc).min(kc_step).div_ceil(32);
+            let p_len = num_k32 * 512;
+            let a_off = pc_blk * a_single_stride;
+            let b_off = pc_blk * b_blk_stride + jp * p_len;
+            if a_off.saturating_add(p_len) > pack_a0_all.len()
+                || a_off.saturating_add(p_len) > pack_a1_all.len()
+                || b_off.saturating_add(p_len) > b_strip.len()
+            {
+                bounds_ok = false;
+                break;
+            }
+        }
+        if bounds_ok {
+            for (a_base, c_tile) in [
+                (pack_a0_all.as_ptr(), c0_32x32),
+                (pack_a1_all.as_ptr(), c1_32x32),
+            ] {
+                let c00 = c_tile.as_mut_ptr();
+                let b_base = b_strip.as_ptr();
+                // SAFETY: `bounds_ok` verified all `pack_a0_all`, `pack_a1_all`, and `b_strip` offsets
+                // across `0..num_pc`; `c_tile` has `1024` `f32`s and `for_32x32_bf16()` is loaded.
+                unsafe {
+                    let c01 = c00.add(16);
+                    let c10 = c00.add(16 * 32);
+                    let c11 = c10.add(16);
+                    core::arch::asm!(
+                        "tilezero tmm0",
+                        "tilezero tmm1",
+                        "tilezero tmm2",
+                        "tilezero tmm3",
+                        options(nostack, nomem),
+                    );
+                    for pc_blk in 0..num_pc {
+                        let pc = pc_blk * kc_step;
+                        let num_k32 = (k - pc).min(kc_step).div_ceil(32);
+                        let p_len = num_k32 * 512;
+                        let a_pc = a_base.add(pc_blk * a_single_stride);
+                        let b_pc = b_base.add(pc_blk * b_blk_stride + jp * p_len);
+                        for blk in 0..num_k32 {
+                            let off = blk * 512;
+                            if blk + 1 < num_k32 {
+                                _mm_prefetch((b_pc.add(off + 512)).cast(), _MM_HINT_T0);
+                                _mm_prefetch((a_pc.add(off + 512)).cast(), _MM_HINT_T0);
+                            }
+                            let at = a_pc.add(off);
+                            let ab = at.add(256);
+                            let bl = b_pc.add(off);
+                            let br = bl.add(256);
+                            core::arch::asm!(
+                                "tileloadd tmm6, [{bl} + {bs}*1]",
+                                "tileloadd tmm7, [{br} + {bs}*1]",
+                                "tileloadd tmm4, [{at} + {bs}*1]",
+                                "tileloadd tmm5, [{ab} + {bs}*1]",
+                                "tdpbf16ps tmm0, tmm4, tmm6",
+                                "tdpbf16ps tmm1, tmm4, tmm7",
+                                "tdpbf16ps tmm2, tmm5, tmm6",
+                                "tdpbf16ps tmm3, tmm5, tmm7",
+                                at = in(reg) at,
+                                ab = in(reg) ab,
+                                bl = in(reg) bl,
+                                br = in(reg) br,
+                                bs = in(reg) 64_usize,
+                                options(nostack),
+                            );
+                        }
+                    }
+                    core::arch::asm!(
+                        "tilestored [{c00} + {cs}*1], tmm0",
+                        "tilestored [{c01} + {cs}*1], tmm1",
+                        "tilestored [{c10} + {cs}*1], tmm2",
+                        "tilestored [{c11} + {cs}*1], tmm3",
+                        c00 = in(reg) c00,
+                        c01 = in(reg) c01,
+                        c10 = in(reg) c10,
+                        c11 = in(reg) c11,
+                        cs = in(reg) 128_usize,
+                        options(nostack),
+                    );
+                }
+            }
+            return;
+        }
+    }
+    accumulate_amx_bf16_32x32_pc_chain_in_session(
+        session,
+        isa,
+        pack_a0_all,
+        b_strip,
+        a_single_stride,
+        b_blk_stride,
+        jp,
+        num_pc,
+        k,
+        kc_step,
+        c0_32x32,
+    );
+    accumulate_amx_bf16_32x32_pc_chain_in_session(
+        session,
+        isa,
+        pack_a1_all,
+        b_strip,
+        a_single_stride,
+        b_blk_stride,
+        jp,
+        num_pc,
+        k,
+        kc_step,
+        c1_32x32,
+    );
+}
+
 /// `aarch64` `NEON` `8x12` (`24` `float32x4_t` accumulators) hardware FMA micro-kernel.
 ///
 /// # Arguments
@@ -3283,6 +3437,252 @@ unsafe fn microkernel_x86_avx512_bf16_12x32_mode(
     }
 }
 
+/// Zero-spill `AMD Zen 4` / `AVX-512_BF16` (`_mm512_dpbf16_ps`) `8x32` hardware pass keeping all
+/// `16` `__m512` accumulators in `zmm0..zmm15` across `num_pc` `KC` blocks without stack spills.
+///
+/// # Arguments
+///
+/// * `pack_a_all` - Pointer to `[num_pc, a_single_stride]` packed `16 x kc_pairs` `bf16x2` (`u32`) words.
+/// * `row_half_offset` - Starting row inside each `16`-row `A` step (`0` for rows `0..7`, `8` for rows `8..15`).
+/// * `b_strip` - Pointer to `[num_pc, b_blk_stride]` packed `kc_pairs x 32` `bf16x2` (`u32`) words.
+/// * `a_single_stride` - `u32` stride per `pc_blk` in `pack_a_all`.
+/// * `b_blk_stride` - `u32` stride per `pc_blk` in `b_strip`.
+/// * `jp` - Zero-based `32`-column RHS panel index within `b_strip`.
+/// * `num_pc` - Number of `KC` blocks spanning `k`.
+/// * `k` - Full inner contraction dimension `K`.
+/// * `kc_step` - Blocking step `GEMM_KC`.
+/// * `c_half` - Mutable `8 x 32` (`256`-element) `f32` output half-tile.
+///
+/// # Safety
+///
+/// Caller must verify `avx512f,avx512bw,avx512vl,avx512bf16` CPU feature support and slice bounds.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512bf16")]
+#[clippy::msrv = "1.89"]
+#[allow(clippy::too_many_arguments, clippy::cast_possible_wrap)]
+unsafe fn microkernel_x86_avx512_bf16_8x32_pc_chain_hw(
+    pack_a_all: *const u32,
+    row_half_offset: usize,
+    b_strip: *const u32,
+    a_single_stride: usize,
+    b_blk_stride: usize,
+    jp: usize,
+    num_pc: usize,
+    k: usize,
+    kc_step: usize,
+    c_half: &mut [f32; 256],
+) {
+    use std::arch::x86_64::{
+        __m512bh, _mm512_dpbf16_ps, _mm512_loadu_si512, _mm512_set1_epi32, _mm512_setzero_ps,
+        _mm512_storeu_ps,
+    };
+
+    // SAFETY: `c_half` has `256 = 16 * 16` floats; `ScalarPortable` twin and bounds verified by caller.
+    unsafe {
+        let [
+            mut c00,
+            mut c01,
+            mut c10,
+            mut c11,
+            mut c20,
+            mut c21,
+            mut c30,
+            mut c31,
+            mut c40,
+            mut c41,
+            mut c50,
+            mut c51,
+            mut c60,
+            mut c61,
+            mut c70,
+            mut c71,
+        ] = [_mm512_setzero_ps(); 16];
+
+        for pc_blk in 0..num_pc {
+            let pc = pc_blk * kc_step;
+            let kc_pairs = (k - pc).min(kc_step).div_ceil(2);
+            let a_pc = pack_a_all.add(pc_blk * a_single_stride + row_half_offset);
+            let b_pc = b_strip.add(pc_blk * b_blk_stride + jp * kc_pairs * 32);
+            for kp in 0..kc_pairs {
+                let a_ptr = a_pc.add(kp * 16);
+                let b_ptr = b_pc.add(kp * 32);
+                let b0: __m512bh = core::mem::transmute(_mm512_loadu_si512(b_ptr.cast()));
+                let b1: __m512bh = core::mem::transmute(_mm512_loadu_si512(b_ptr.add(16).cast()));
+
+                let a0: __m512bh = core::mem::transmute(_mm512_set1_epi32(*a_ptr as i32));
+                c00 = _mm512_dpbf16_ps(c00, a0, b0);
+                c01 = _mm512_dpbf16_ps(c01, a0, b1);
+                let a1: __m512bh = core::mem::transmute(_mm512_set1_epi32(*a_ptr.add(1) as i32));
+                c10 = _mm512_dpbf16_ps(c10, a1, b0);
+                c11 = _mm512_dpbf16_ps(c11, a1, b1);
+                let a2: __m512bh = core::mem::transmute(_mm512_set1_epi32(*a_ptr.add(2) as i32));
+                c20 = _mm512_dpbf16_ps(c20, a2, b0);
+                c21 = _mm512_dpbf16_ps(c21, a2, b1);
+                let a3: __m512bh = core::mem::transmute(_mm512_set1_epi32(*a_ptr.add(3) as i32));
+                c30 = _mm512_dpbf16_ps(c30, a3, b0);
+                c31 = _mm512_dpbf16_ps(c31, a3, b1);
+                let a4: __m512bh = core::mem::transmute(_mm512_set1_epi32(*a_ptr.add(4) as i32));
+                c40 = _mm512_dpbf16_ps(c40, a4, b0);
+                c41 = _mm512_dpbf16_ps(c41, a4, b1);
+                let a5: __m512bh = core::mem::transmute(_mm512_set1_epi32(*a_ptr.add(5) as i32));
+                c50 = _mm512_dpbf16_ps(c50, a5, b0);
+                c51 = _mm512_dpbf16_ps(c51, a5, b1);
+                let a6: __m512bh = core::mem::transmute(_mm512_set1_epi32(*a_ptr.add(6) as i32));
+                c60 = _mm512_dpbf16_ps(c60, a6, b0);
+                c61 = _mm512_dpbf16_ps(c61, a6, b1);
+                let a7: __m512bh = core::mem::transmute(_mm512_set1_epi32(*a_ptr.add(7) as i32));
+                c70 = _mm512_dpbf16_ps(c70, a7, b0);
+                c71 = _mm512_dpbf16_ps(c71, a7, b1);
+            }
+        }
+
+        let out_regs = [
+            c00, c01, c10, c11, c20, c21, c30, c31, c40, c41, c50, c51, c60, c61, c70, c71,
+        ];
+        let c_ptr = c_half.as_mut_ptr();
+        for (i, &reg) in out_regs.iter().enumerate() {
+            _mm512_storeu_ps(c_ptr.add(i * 16), reg);
+        }
+    }
+}
+
+/// Evaluates a full `0..num_pc` `KC`-chained `16x32` (`Tile16x32ZeroSpillZmm`) or `8x32`
+/// (`Tile8x32SkinnyM`) `AMD Zen 4` `AVX-512_BF16` tile with `ScalarPortable` twin fallback.
+///
+/// # Arguments
+///
+/// * `isa` - Selected [`SimdIsaLevel`] (`ScalarPortable` forces portable twin).
+/// * `shape` - [`Avx512Bf16Zen4TileShape`] (`Tile16x32ZeroSpillZmm` or `Tile8x32SkinnyM`).
+/// * `pack_a_all` - Pre-packed `[num_pc, a_single_stride]` `16 x kc_pairs` `bf16x2` (`u32`) LHS blocks.
+/// * `b_strip` - Pre-packed `[num_pc, b_blk_stride]` `kc_pairs x 32` `bf16x2` (`u32`) RHS strip.
+/// * `a_single_stride` - `u32` stride per `pc_blk` in `pack_a_all` (`(GEMM_KC / 2) * 16`).
+/// * `b_blk_stride` - `u32` stride per `pc_blk` in `b_strip` (`n_panels * (GEMM_KC / 2) * 32`).
+/// * `jp` - Zero-based `32`-column RHS panel index within `b_strip`.
+/// * `num_pc` - Number of `KC` blocks spanning `k`.
+/// * `k` - Full inner contraction dimension `K`.
+/// * `kc_step` - Blocking step `GEMM_KC`.
+/// * `c_16x32` - Mutable `16 x 32` (`512`-element) row-major `f32` output tile.
+///
+/// # Errors
+///
+/// Returns [`LibTpuError::SimdKernelShapeMismatch`] if `pack_a_all` or `b_strip` is truncated.
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+pub fn accumulate_avx512_bf16_16x32_pc_chain(
+    isa: SimdIsaLevel,
+    shape: Avx512Bf16Zen4TileShape,
+    pack_a_all: &[u32],
+    b_strip: &[u32],
+    a_single_stride: usize,
+    b_blk_stride: usize,
+    jp: usize,
+    num_pc: usize,
+    k: usize,
+    kc_step: usize,
+    c_16x32: &mut [f32; 512],
+) -> LibTpuResult<()> {
+    for pc_blk in 0..num_pc {
+        let pc = pc_blk * kc_step;
+        let kc_pairs = (k - pc).min(kc_step).div_ceil(2);
+        let req_a = pc_blk
+            .saturating_mul(a_single_stride)
+            .saturating_add(kc_pairs.saturating_mul(16));
+        if pack_a_all.len() < req_a {
+            return Err(LibTpuError::SimdKernelShapeMismatch {
+                kernel_name: "avx512_bf16_16x32_lhs",
+                expected_bytes: req_a.saturating_mul(4),
+                actual_bytes: pack_a_all.len().saturating_mul(4),
+            });
+        }
+        let req_b = pc_blk
+            .saturating_mul(b_blk_stride)
+            .saturating_add((jp + 1).saturating_mul(kc_pairs.saturating_mul(32)));
+        if b_strip.len() < req_b {
+            return Err(LibTpuError::SimdKernelShapeMismatch {
+                kernel_name: "avx512_bf16_16x32_rhs",
+                expected_bytes: req_b.saturating_mul(4),
+                actual_bytes: b_strip.len().saturating_mul(4),
+            });
+        }
+    }
+    #[cfg(target_arch = "x86_64")]
+    if matches!(isa, SimdIsaLevel::X86Avx512Bf16 | SimdIsaLevel::X86AmxBf16)
+        && std::arch::is_x86_feature_detected!("avx512bf16")
+    {
+        let (top_half, bot_half) = c_16x32.split_at_mut(256);
+        if let Some(top_arr) = top_half.first_chunk_mut::<256>() {
+            // SAFETY: Bounds verified above and `avx512bf16` detected at runtime.
+            unsafe {
+                microkernel_x86_avx512_bf16_8x32_pc_chain_hw(
+                    pack_a_all.as_ptr(),
+                    0,
+                    b_strip.as_ptr(),
+                    a_single_stride,
+                    b_blk_stride,
+                    jp,
+                    num_pc,
+                    k,
+                    kc_step,
+                    top_arr,
+                );
+            }
+        }
+        if shape == Avx512Bf16Zen4TileShape::Tile16x32ZeroSpillZmm
+            && let Some(bot_arr) = bot_half.first_chunk_mut::<256>()
+        {
+            // SAFETY: Bounds verified above and `avx512bf16` detected at runtime.
+            unsafe {
+                microkernel_x86_avx512_bf16_8x32_pc_chain_hw(
+                    pack_a_all.as_ptr(),
+                    8,
+                    b_strip.as_ptr(),
+                    a_single_stride,
+                    b_blk_stride,
+                    jp,
+                    num_pc,
+                    k,
+                    kc_step,
+                    bot_arr,
+                );
+            }
+        } else {
+            bot_half.fill(0.0_f32);
+        }
+        return Ok(());
+    }
+    let _ = isa;
+    let active_rows = if shape == Avx512Bf16Zen4TileShape::Tile8x32SkinnyM {
+        8_usize
+    } else {
+        16_usize
+    };
+    c_16x32.fill(0.0_f32);
+    for pc_blk in 0..num_pc {
+        let pc = pc_blk * kc_step;
+        let kc_pairs = (k - pc).min(kc_step).div_ceil(2);
+        let a_off = pc_blk * a_single_stride;
+        let b_off = pc_blk * b_blk_stride + jp * kc_pairs * 32;
+        for kp in 0..kc_pairs {
+            let a_step = pack_a_all
+                .get(a_off + kp * 16..a_off + kp * 16 + active_rows)
+                .unwrap_or(&[]);
+            let b_step = b_strip
+                .get(b_off + kp * 32..b_off + kp * 32 + 32)
+                .unwrap_or(&[]);
+            for (r, &aw) in a_step.iter().enumerate() {
+                let a0 = f32::from_bits(aw << 16);
+                let a1 = f32::from_bits(aw & 0xFFFF_0000);
+                let c_row = c_16x32.get_mut(r * 32..r * 32 + 32).unwrap_or(&mut []);
+                for (c_slot, &bw) in c_row.iter_mut().zip(b_step.iter()) {
+                    let b0 = f32::from_bits(bw << 16);
+                    let b1 = f32::from_bits(bw & 0xFFFF_0000);
+                    *c_slot += a1.mul_add(b1, a0 * b0);
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 /// `x86_64` `AVX-512F` (`_mm512_fmadd_ps`) `12x32` `bf16x2` unpack-FMA micro-kernel for Cascade
 /// Lake / Skylake-X Cloud TPU hosts (`v4-8`) that support `avx512f` without `avx512bf16`.
 ///
@@ -4113,6 +4513,423 @@ unsafe fn dispatch_bfmmla_8x16_mode_with_feat(
         }
     }
     Ok(())
+}
+
+/// Register-resident `0..num_pc` `KC`-chained `aarch64` `BFMMLA` (`8x16`) hardware kernel keeping
+/// all `16` `2x2` `float32x4_t` quadrants in `v0..v15` across every `KC` block without `acc_tile` reloads.
+///
+/// # Arguments
+///
+/// * `pack_a_all` - Pointer to `[num_pc, a_single_stride]` packed `A` quads.
+/// * `b_strip` - Pointer to `[num_pc, b_blk_stride]` packed `B` quads.
+/// * `a_single_stride` - `u32` stride per `pc_blk` in `pack_a_all`.
+/// * `b_blk_stride` - `u32` stride per `pc_blk` in `b_strip`.
+/// * `jp` - Zero-based `16`-column RHS panel index within `b_strip`.
+/// * `num_pc` - Number of `KC` blocks spanning `k`.
+/// * `k` - Full inner contraction dimension `K`.
+/// * `kc_step` - Blocking step `GEMM_KC`.
+/// * `c_tile` - Mutable `8 x 16` (`128`-element) `f32` output tile.
+///
+/// # Safety
+///
+/// Caller must verify `neon,bf16` support and validate `pack_a_all` / `b_strip` slice bounds.
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon,bf16")]
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+unsafe fn microkernel_aarch64_bfmmla_8x16_pc_chain_hw(
+    pack_a_all: *const u32,
+    b_strip: *const u32,
+    a_single_stride: usize,
+    b_blk_stride: usize,
+    jp: usize,
+    num_pc: usize,
+    k: usize,
+    kc_step: usize,
+    c_tile: &mut [f32; 128],
+) {
+    use std::arch::aarch64::{vdupq_n_f32, vld1q_u32, vst1q_f32};
+
+    let c_ptr = c_tile.as_mut_ptr();
+    // SAFETY: `ScalarPortable` twin and bounds verified by caller; `col_half` writes disjoint `8`-float slices.
+    unsafe {
+        for col_half in [0_usize, 1_usize] {
+            let col_off = col_half * 8;
+            let b_half_off = col_half * 16;
+            let z = vdupq_n_f32(0.0);
+            let (
+                mut q00,
+                mut q01,
+                mut q02,
+                mut q03,
+                mut q10,
+                mut q11,
+                mut q12,
+                mut q13,
+                mut q20,
+                mut q21,
+                mut q22,
+                mut q23,
+                mut q30,
+                mut q31,
+                mut q32,
+                mut q33,
+            ) = (z, z, z, z, z, z, z, z, z, z, z, z, z, z, z, z);
+
+            for pc_blk in 0..num_pc {
+                let pc = pc_blk * kc_step;
+                let kc_quads = (k - pc).min(kc_step).div_ceil(4);
+                let a_pc = pack_a_all.add(pc_blk * a_single_stride);
+                let b_pc = b_strip.add(pc_blk * b_blk_stride + jp * kc_quads * 32 + b_half_off);
+                let mut kq = 0_usize;
+                while kq + 1 < kc_quads {
+                    let cur_a = a_pc.add(kq * 16);
+                    let cur_b = b_pc.add(kq * 32);
+                    let nxt_a = cur_a.add(16);
+                    let nxt_b = cur_b.add(32);
+
+                    let a0 = vld1q_u32(cur_a);
+                    let a1 = vld1q_u32(cur_a.add(4));
+                    let b0 = vld1q_u32(cur_b);
+                    let b1 = vld1q_u32(cur_b.add(4));
+                    let b2 = vld1q_u32(cur_b.add(8));
+                    let b3 = vld1q_u32(cur_b.add(12));
+                    let a2 = vld1q_u32(cur_a.add(8));
+                    let a3 = vld1q_u32(cur_a.add(12));
+
+                    q00 = aarch64_bfmmla_quad(q00, a0, b0);
+                    q01 = aarch64_bfmmla_quad(q01, a0, b1);
+                    q02 = aarch64_bfmmla_quad(q02, a0, b2);
+                    q03 = aarch64_bfmmla_quad(q03, a0, b3);
+                    q10 = aarch64_bfmmla_quad(q10, a1, b0);
+                    q11 = aarch64_bfmmla_quad(q11, a1, b1);
+                    q12 = aarch64_bfmmla_quad(q12, a1, b2);
+                    q13 = aarch64_bfmmla_quad(q13, a1, b3);
+
+                    let na0 = vld1q_u32(nxt_a);
+                    let na1 = vld1q_u32(nxt_a.add(4));
+
+                    q20 = aarch64_bfmmla_quad(q20, a2, b0);
+                    q21 = aarch64_bfmmla_quad(q21, a2, b1);
+                    q22 = aarch64_bfmmla_quad(q22, a2, b2);
+                    q23 = aarch64_bfmmla_quad(q23, a2, b3);
+                    q30 = aarch64_bfmmla_quad(q30, a3, b0);
+                    q31 = aarch64_bfmmla_quad(q31, a3, b1);
+                    q32 = aarch64_bfmmla_quad(q32, a3, b2);
+                    q33 = aarch64_bfmmla_quad(q33, a3, b3);
+
+                    let nb0 = vld1q_u32(nxt_b);
+                    let nb1 = vld1q_u32(nxt_b.add(4));
+                    let nb2 = vld1q_u32(nxt_b.add(8));
+                    let nb3 = vld1q_u32(nxt_b.add(12));
+                    let na2 = vld1q_u32(nxt_a.add(8));
+                    let na3 = vld1q_u32(nxt_a.add(12));
+
+                    q00 = aarch64_bfmmla_quad(q00, na0, nb0);
+                    q01 = aarch64_bfmmla_quad(q01, na0, nb1);
+                    q02 = aarch64_bfmmla_quad(q02, na0, nb2);
+                    q03 = aarch64_bfmmla_quad(q03, na0, nb3);
+                    q10 = aarch64_bfmmla_quad(q10, na1, nb0);
+                    q11 = aarch64_bfmmla_quad(q11, na1, nb1);
+                    q12 = aarch64_bfmmla_quad(q12, na1, nb2);
+                    q13 = aarch64_bfmmla_quad(q13, na1, nb3);
+                    q20 = aarch64_bfmmla_quad(q20, na2, nb0);
+                    q21 = aarch64_bfmmla_quad(q21, na2, nb1);
+                    q22 = aarch64_bfmmla_quad(q22, na2, nb2);
+                    q23 = aarch64_bfmmla_quad(q23, na2, nb3);
+                    q30 = aarch64_bfmmla_quad(q30, na3, nb0);
+                    q31 = aarch64_bfmmla_quad(q31, na3, nb1);
+                    q32 = aarch64_bfmmla_quad(q32, na3, nb2);
+                    q33 = aarch64_bfmmla_quad(q33, na3, nb3);
+
+                    kq += 2;
+                }
+                if kq < kc_quads {
+                    let a_ptr = a_pc.add(kq * 16);
+                    let b_ptr = b_pc.add(kq * 32);
+                    let a0 = vld1q_u32(a_ptr);
+                    let a1 = vld1q_u32(a_ptr.add(4));
+                    let a2 = vld1q_u32(a_ptr.add(8));
+                    let a3 = vld1q_u32(a_ptr.add(12));
+                    let b0 = vld1q_u32(b_ptr);
+                    let b1 = vld1q_u32(b_ptr.add(4));
+                    let b2 = vld1q_u32(b_ptr.add(8));
+                    let b3 = vld1q_u32(b_ptr.add(12));
+                    q00 = aarch64_bfmmla_quad(q00, a0, b0);
+                    q01 = aarch64_bfmmla_quad(q01, a0, b1);
+                    q02 = aarch64_bfmmla_quad(q02, a0, b2);
+                    q03 = aarch64_bfmmla_quad(q03, a0, b3);
+                    q10 = aarch64_bfmmla_quad(q10, a1, b0);
+                    q11 = aarch64_bfmmla_quad(q11, a1, b1);
+                    q12 = aarch64_bfmmla_quad(q12, a1, b2);
+                    q13 = aarch64_bfmmla_quad(q13, a1, b3);
+                    q20 = aarch64_bfmmla_quad(q20, a2, b0);
+                    q21 = aarch64_bfmmla_quad(q21, a2, b1);
+                    q22 = aarch64_bfmmla_quad(q22, a2, b2);
+                    q23 = aarch64_bfmmla_quad(q23, a2, b3);
+                    q30 = aarch64_bfmmla_quad(q30, a3, b0);
+                    q31 = aarch64_bfmmla_quad(q31, a3, b1);
+                    q32 = aarch64_bfmmla_quad(q32, a3, b2);
+                    q33 = aarch64_bfmmla_quad(q33, a3, b3);
+                }
+            }
+
+            for (rp, ql0, ql1, qh0, qh1) in [
+                (0_usize, q00, q01, q02, q03),
+                (1, q10, q11, q12, q13),
+                (2, q20, q21, q22, q23),
+                (3, q30, q31, q32, q33),
+            ] {
+                let (r0_lo, r1_lo) = transpose_bfmmla_quad_pair(ql0, ql1);
+                let (r0_hi, r1_hi) = transpose_bfmmla_quad_pair(qh0, qh1);
+                let d0 = c_ptr.add((rp * 2) * 16 + col_off);
+                let d1 = c_ptr.add((rp * 2 + 1) * 16 + col_off);
+                vst1q_f32(d0, r0_lo);
+                vst1q_f32(d0.add(4), r0_hi);
+                vst1q_f32(d1, r1_lo);
+                vst1q_f32(d1.add(4), r1_hi);
+            }
+        }
+    }
+}
+
+/// Streams all `0..num_pc` `KC` blocks of an `8x16` (`Tile8x16ZeroSpill`) or `4x16` (`Tile4x16SkinnyM`)
+/// `ARMv8.6-A` `BFMMLA` output tile while keeping `q00..q33` register-resident across `pc_blk`.
+///
+/// # Arguments
+///
+/// * `isa` - Selected [`SimdIsaLevel`] (`ScalarPortable` forces portable twin).
+/// * `shape` - [`BfmmlaRegisterQuadShape`] (`Tile8x16ZeroSpill` or `Tile4x16SkinnyM`).
+/// * `pack_a_all` - Pre-packed `[num_pc, a_single_stride]` `u32` LHS blocks.
+/// * `b_strip` - Pre-packed `[num_pc, b_blk_stride]` `u32` RHS strip.
+/// * `a_single_stride` - `u32` stride per `pc_blk` in `pack_a_all`.
+/// * `b_blk_stride` - `u32` stride per `pc_blk` in `b_strip`.
+/// * `jp` - Zero-based `16`-column RHS panel index within `b_strip`.
+/// * `num_pc` - Number of `KC` blocks spanning `k`.
+/// * `k` - Full inner contraction dimension `K`.
+/// * `kc_step` - Blocking step `GEMM_KC`.
+/// * `c_tile` - Mutable `8 x 16` (`128`-element) `f32` output tile.
+#[allow(clippy::too_many_arguments)]
+pub fn accumulate_bfmmla_8x16_pc_chain(
+    isa: SimdIsaLevel,
+    shape: BfmmlaRegisterQuadShape,
+    pack_a_all: &[u32],
+    b_strip: &[u32],
+    a_single_stride: usize,
+    b_blk_stride: usize,
+    jp: usize,
+    num_pc: usize,
+    k: usize,
+    kc_step: usize,
+    c_tile: &mut [f32; 128],
+) {
+    #[cfg(target_arch = "aarch64")]
+    if isa == SimdIsaLevel::Aarch64NeonBf16
+        && shape == BfmmlaRegisterQuadShape::Tile8x16ZeroSpill
+        && std::arch::is_aarch64_feature_detected!("bf16")
+    {
+        let mut bounds_ok = num_pc > 0;
+        for pc_blk in 0..num_pc {
+            let pc = pc_blk * kc_step;
+            let kc_quads = (k - pc).min(kc_step).div_ceil(4);
+            let a_end = pc_blk
+                .saturating_mul(a_single_stride)
+                .saturating_add(kc_quads * 16);
+            let b_end = pc_blk
+                .saturating_mul(b_blk_stride)
+                .saturating_add((jp + 1) * kc_quads * 32);
+            if a_end > pack_a_all.len() || b_end > b_strip.len() {
+                bounds_ok = false;
+                break;
+            }
+        }
+        if bounds_ok {
+            // SAFETY: `bounds_ok` verified all `pack_a_all` and `b_strip` ranges and `bf16` is detected.
+            unsafe {
+                microkernel_aarch64_bfmmla_8x16_pc_chain_hw(
+                    pack_a_all.as_ptr(),
+                    b_strip.as_ptr(),
+                    a_single_stride,
+                    b_blk_stride,
+                    jp,
+                    num_pc,
+                    k,
+                    kc_step,
+                    c_tile,
+                );
+            }
+            return;
+        }
+    }
+    for pc_blk in 0..num_pc {
+        let pc = pc_blk * kc_step;
+        let kc_quads = (k - pc).min(kc_step).div_ceil(4);
+        let a_p_len = kc_quads * 16;
+        let b_p_len = kc_quads * 32;
+        let a_off = pc_blk * a_single_stride;
+        let b_off = pc_blk * b_blk_stride + jp * b_p_len;
+        let lhs_m = pack_a_all.get(a_off..a_off + a_p_len).unwrap_or(&[]);
+        let rhs_m = b_strip.get(b_off..b_off + b_p_len).unwrap_or(&[]);
+        let _ = accumulate_bfmmla_block_8x16_checked(
+            isa,
+            shape,
+            lhs_m,
+            rhs_m,
+            kc_quads,
+            pc_blk == 0,
+            c_tile,
+        );
+    }
+}
+
+/// 64-byte non-temporal write-combining BAR2 burst copy (`Bar2WriteCombineMode`).
+///
+/// Uses `_mm512_stream_si512` / `_mm256_stream_si256` / `aarch64` `stnp` to eliminate
+/// read-for-ownership (`RFO`) cache pollution on un-compressible multi-GiB checkpoint H2D staging.
+///
+/// # Arguments
+///
+/// * `src` - Source host staging slice.
+/// * `dst` - Destination BAR2 aperture byte slice (`dst.len() >= src.len()`).
+/// * `mode` - [`Bar2WriteCombineMode`] (`NonTemporalSimdStream64B` or `TemporalCached`).
+/// * `isa` - Selected [`SimdIsaLevel`] (`ScalarPortable` forces portable twin).
+///
+/// # Errors
+///
+/// Returns [`LibTpuError::SimdKernelShapeMismatch`] if `dst.len() < src.len()`.
+pub fn non_temporal_bar2_stream_copy(
+    src: &[u8],
+    dst: &mut [u8],
+    mode: Bar2WriteCombineMode,
+    isa: SimdIsaLevel,
+) -> LibTpuResult<usize> {
+    let len = src.len();
+    let dst_len = dst.len();
+    let (dst_exact, _) =
+        dst.split_at_mut_checked(len)
+            .ok_or(LibTpuError::SimdKernelShapeMismatch {
+                kernel_name: "non_temporal_bar2_stream_copy",
+                expected_bytes: len,
+                actual_bytes: dst_len,
+            })?;
+    if mode == Bar2WriteCombineMode::TemporalCached || isa == SimdIsaLevel::ScalarPortable {
+        dst_exact.copy_from_slice(src);
+        return Ok(len);
+    }
+    #[cfg(target_arch = "x86_64")]
+    if matches!(
+        isa,
+        SimdIsaLevel::X86Avx512Fma
+            | SimdIsaLevel::X86Avx512Bf16
+            | SimdIsaLevel::X86Avx512Fp16Fp8
+            | SimdIsaLevel::X86AmxBf16
+    ) && std::arch::is_x86_feature_detected!("avx512f")
+        && (dst_exact.as_ptr() as usize) % 64 == 0
+    {
+        // SAFETY: `dst_exact` is 64-byte aligned with `len == src.len()` and `avx512f` is detected.
+        unsafe {
+            non_temporal_stream_x86_avx512(src.as_ptr(), dst_exact.as_mut_ptr(), len);
+        }
+        return Ok(len);
+    }
+    #[cfg(target_arch = "aarch64")]
+    if (dst_exact.as_ptr() as usize) % 16 == 0 {
+        // SAFETY: `dst_exact` is 16-byte aligned with `len == src.len()` and `neon` is mandatory on `aarch64`.
+        unsafe {
+            non_temporal_stream_aarch64_stnp(src.as_ptr(), dst_exact.as_mut_ptr(), len);
+        }
+        return Ok(len);
+    }
+    dst_exact.copy_from_slice(src);
+    Ok(len)
+}
+
+/// `x86_64` `AVX-512F` `_mm512_stream_si512` + `_mm_sfence` 64-byte non-temporal BAR2 burst writer.
+///
+/// # Arguments
+///
+/// * `src_ptr` - Source byte pointer (`len` readable bytes).
+/// * `dst_ptr` - 64-byte-aligned destination BAR2 byte pointer (`len` writable bytes).
+/// * `len` - Total byte count to stream.
+///
+/// # Safety
+///
+/// Caller must verify `avx512f`, `dst_ptr` 64-byte alignment, and non-overlapping `len` bounds.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f")]
+#[clippy::msrv = "1.89"]
+unsafe fn non_temporal_stream_x86_avx512(src_ptr: *const u8, dst_ptr: *mut u8, len: usize) {
+    use std::arch::x86_64::{_mm_sfence, _mm512_loadu_si512, _mm512_stream_si512};
+
+    let chunks64 = len / 64;
+    // SAFETY: `ScalarPortable` twin and 64-byte alignment verified by caller.
+    unsafe {
+        for i in 0..chunks64 {
+            let off = i * 64;
+            let v = _mm512_loadu_si512(src_ptr.add(off).cast());
+            _mm512_stream_si512(dst_ptr.add(off).cast(), v);
+        }
+        _mm_sfence();
+        let rem_off = chunks64 * 64;
+        if rem_off < len {
+            core::ptr::copy_nonoverlapping(
+                src_ptr.add(rem_off),
+                dst_ptr.add(rem_off),
+                len - rem_off,
+            );
+        }
+    }
+}
+
+/// `aarch64` `stnp q0, q1` + `dmb ishst` 64-byte non-temporal BAR2 burst writer.
+///
+/// # Arguments
+///
+/// * `src_ptr` - Source byte pointer (`len` readable bytes).
+/// * `dst_ptr` - 16-byte-aligned destination BAR2 byte pointer (`len` writable bytes).
+/// * `len` - Total byte count to stream.
+///
+/// # Safety
+///
+/// Caller must verify `neon`, `dst_ptr` 16-byte alignment, and non-overlapping `len` bounds.
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon")]
+unsafe fn non_temporal_stream_aarch64_stnp(src_ptr: *const u8, dst_ptr: *mut u8, len: usize) {
+    use std::arch::aarch64::vld1q_u8;
+
+    let chunks64 = len / 64;
+    // SAFETY: `ScalarPortable` twin and 16-byte alignment verified by caller.
+    unsafe {
+        for i in 0..chunks64 {
+            let off = i * 64;
+            let s = src_ptr.add(off);
+            let d0 = dst_ptr.add(off);
+            let d1 = d0.add(32);
+            let v0 = vld1q_u8(s);
+            let v1 = vld1q_u8(s.add(16));
+            let v2 = vld1q_u8(s.add(32));
+            let v3 = vld1q_u8(s.add(48));
+            core::arch::asm!(
+                "stnp {v0:q}, {v1:q}, [{d0}]",
+                "stnp {v2:q}, {v3:q}, [{d1}]",
+                v0 = in(vreg) v0,
+                v1 = in(vreg) v1,
+                v2 = in(vreg) v2,
+                v3 = in(vreg) v3,
+                d0 = in(reg) d0,
+                d1 = in(reg) d1,
+                options(nostack),
+            );
+        }
+        core::arch::asm!("dmb ishst", options(nostack));
+        let rem_off = chunks64 * 64;
+        if rem_off < len {
+            core::ptr::copy_nonoverlapping(
+                src_ptr.add(rem_off),
+                dst_ptr.add(rem_off),
+                len - rem_off,
+            );
+        }
+    }
 }
 
 /// Evaluates one `KC`-bounded zero-spill `8x16` (`Tile8x16ZeroSpill`) or `4x16` (`Tile4x16SkinnyM`)
@@ -8282,5 +9099,321 @@ mod tests {
             1,
             &mut c128,
         );
+
+        // Phase 1 & 2 new kernels: `64x32` AMX-BF16 pc_chain, `16x32` Zen 4 AVX-512_BF16 pc_chain,
+        // `8x16` BFMMLA pc_chain, and `non_temporal_bar2_stream_copy` across `ScalarPortable` + detected ISA.
+        let cfg32 = AmxTileConfigPalette1::for_32x32_bf16();
+        let sess64 = ScopedAmxTileSession::enter(&cfg32, None);
+        let one_pair = 0x3F80_3F80_u32; // `(1.0_bf16, 1.0_bf16)`
+        let a0_pc = vec![one_pair; 2 * 512];
+        let a1_pc = vec![0x4000_4000_u32; 2 * 512]; // `(2.0_bf16, 2.0_bf16)`
+        let b_pc = vec![one_pair; 2 * 512];
+        let mut c0_ref = [0.0_f32; 1024];
+        let mut c1_ref = [0.0_f32; 1024];
+        accumulate_amx_bf16_64x32_pc_chain_in_session(
+            &sess64,
+            SimdIsaLevel::ScalarPortable,
+            &a0_pc,
+            &a1_pc,
+            &b_pc,
+            512,
+            512,
+            0,
+            2,
+            64,
+            32,
+            &mut c0_ref,
+            &mut c1_ref,
+        );
+        assert!(c0_ref.iter().all(|&v| (v - 64.0).abs() < 1e-4));
+        assert!(c1_ref.iter().all(|&v| (v - 128.0).abs() < 1e-4));
+        let mut c0_hw = [0.0_f32; 1024];
+        let mut c1_hw = [0.0_f32; 1024];
+        accumulate_amx_bf16_64x32_pc_chain_in_session(
+            &sess64,
+            SimdIsaLevel::X86AmxBf16,
+            &a0_pc,
+            &a1_pc,
+            &b_pc,
+            512,
+            512,
+            0,
+            2,
+            64,
+            32,
+            &mut c0_hw,
+            &mut c1_hw,
+        );
+        assert_eq!(c0_hw, c0_ref);
+        assert_eq!(c1_hw, c1_ref);
+        // Short buffer fallback branch on `64x32`
+        let mut c0_short = [0.0_f32; 1024];
+        let mut c1_short = [0.0_f32; 1024];
+        accumulate_amx_bf16_64x32_pc_chain_in_session(
+            &sess64,
+            SimdIsaLevel::X86AmxBf16,
+            &[0_u32; 8],
+            &a1_pc,
+            &b_pc,
+            512,
+            512,
+            0,
+            1,
+            32,
+            32,
+            &mut c0_short,
+            &mut c1_short,
+        );
+
+        let a_zen = vec![one_pair; 2 * 4 * 16];
+        let b_zen = vec![one_pair; 2 * 4 * 32];
+        let mut c_zen_port = [0.0_f32; 512];
+        assert!(
+            accumulate_avx512_bf16_16x32_pc_chain(
+                SimdIsaLevel::ScalarPortable,
+                Avx512Bf16Zen4TileShape::Tile16x32ZeroSpillZmm,
+                &a_zen,
+                &b_zen,
+                64,
+                128,
+                0,
+                2,
+                16,
+                8,
+                &mut c_zen_port,
+            )
+            .is_ok()
+        );
+        assert!(c_zen_port.iter().all(|&v| (v - 16.0).abs() < 1e-4));
+        let mut c_zen_hw = [0.0_f32; 512];
+        assert!(
+            accumulate_avx512_bf16_16x32_pc_chain(
+                SimdIsaLevel::X86Avx512Bf16,
+                Avx512Bf16Zen4TileShape::Tile16x32ZeroSpillZmm,
+                &a_zen,
+                &b_zen,
+                64,
+                128,
+                0,
+                2,
+                16,
+                8,
+                &mut c_zen_hw,
+            )
+            .is_ok()
+        );
+        assert_eq!(c_zen_hw, c_zen_port);
+        let mut c_zen_skinny = [0.0_f32; 512];
+        assert!(
+            accumulate_avx512_bf16_16x32_pc_chain(
+                SimdIsaLevel::X86Avx512Bf16,
+                Avx512Bf16Zen4TileShape::Tile8x32SkinnyM,
+                &a_zen,
+                &b_zen,
+                64,
+                128,
+                0,
+                2,
+                16,
+                8,
+                &mut c_zen_skinny,
+            )
+            .is_ok()
+        );
+        assert!(
+            c_zen_skinny
+                .iter()
+                .take(256)
+                .all(|&v| (v - 16.0).abs() < 1e-4)
+        );
+        assert!(c_zen_skinny.iter().skip(256).all(|&v| v == 0.0));
+        assert!(
+            accumulate_avx512_bf16_16x32_pc_chain(
+                SimdIsaLevel::ScalarPortable,
+                Avx512Bf16Zen4TileShape::Tile8x32SkinnyM,
+                &[0_u32; 4],
+                &b_zen,
+                64,
+                128,
+                0,
+                1,
+                8,
+                8,
+                &mut c_zen_skinny,
+            )
+            .is_err()
+        );
+        assert!(
+            accumulate_avx512_bf16_16x32_pc_chain(
+                SimdIsaLevel::ScalarPortable,
+                Avx512Bf16Zen4TileShape::Tile8x32SkinnyM,
+                &a_zen,
+                &[0_u32; 4],
+                64,
+                128,
+                0,
+                1,
+                8,
+                8,
+                &mut c_zen_skinny,
+            )
+            .is_err()
+        );
+
+        // `accumulate_bfmmla_8x16_pc_chain`: `kc_quads = 3` (`k = 24, kc_step = 12, num_pc = 2`) exercises both
+        // the `while kq + 1 < kc_quads` double-buffered pair AND the `kq < kc_quads` odd tail!
+        let a_bfm = vec![one_pair; 2 * 3 * 16];
+        let b_bfm = vec![one_pair; 2 * 3 * 32];
+        let mut c_bfm_port = [0.0_f32; 128];
+        accumulate_bfmmla_8x16_pc_chain(
+            SimdIsaLevel::ScalarPortable,
+            BfmmlaRegisterQuadShape::Tile8x16ZeroSpill,
+            &a_bfm,
+            &b_bfm,
+            48,
+            96,
+            0,
+            2,
+            24,
+            12,
+            &mut c_bfm_port,
+        );
+        assert!(c_bfm_port.iter().all(|&v| (v - 24.0).abs() < 1e-4));
+        let mut c_bfm_hw = [0.0_f32; 128];
+        accumulate_bfmmla_8x16_pc_chain(
+            SimdIsaLevel::detect_host(),
+            BfmmlaRegisterQuadShape::Tile8x16ZeroSpill,
+            &a_bfm,
+            &b_bfm,
+            48,
+            96,
+            0,
+            2,
+            24,
+            12,
+            &mut c_bfm_hw,
+        );
+        assert_eq!(c_bfm_hw, c_bfm_port);
+        // Short buffer fallback + skinny `Tile4x16SkinnyM` branch
+        let mut c_bfm_skinny = [0.0_f32; 128];
+        accumulate_bfmmla_8x16_pc_chain(
+            SimdIsaLevel::detect_host(),
+            BfmmlaRegisterQuadShape::Tile4x16SkinnyM,
+            &a_bfm,
+            &b_bfm,
+            48,
+            96,
+            0,
+            2,
+            24,
+            12,
+            &mut c_bfm_skinny,
+        );
+        assert!(
+            c_bfm_skinny
+                .iter()
+                .take(64)
+                .all(|&v| (v - 24.0).abs() < 1e-4)
+        );
+        let mut c_bfm_short = [0.0_f32; 128];
+        accumulate_bfmmla_8x16_pc_chain(
+            SimdIsaLevel::detect_host(),
+            BfmmlaRegisterQuadShape::Tile8x16ZeroSpill,
+            &[0_u32; 4],
+            &b_bfm,
+            48,
+            96,
+            0,
+            1,
+            12,
+            12,
+            &mut c_bfm_short,
+        );
+
+        // `non_temporal_bar2_stream_copy` aligned (140 B = 2x64 + 12 tail), unaligned, temporal, portable, and error
+        {
+            /// 64-byte-aligned 256-byte test buffer for BAR2 non-temporal streaming store tests.
+            #[repr(align(64))]
+            struct Aligned256([u8; 256]);
+
+            let src_nt: Vec<u8> = (0_u8..140).collect();
+            let mut dst_nt = Aligned256([0_u8; 256]);
+            assert!(
+                non_temporal_bar2_stream_copy(
+                    &src_nt,
+                    &mut dst_nt.0[..16],
+                    Bar2WriteCombineMode::NonTemporalSimdStream64B,
+                    SimdIsaLevel::detect_host(),
+                )
+                .is_err()
+            );
+            assert_eq!(
+                non_temporal_bar2_stream_copy(
+                    &src_nt,
+                    &mut dst_nt.0,
+                    Bar2WriteCombineMode::NonTemporalSimdStream64B,
+                    SimdIsaLevel::detect_host(),
+                ),
+                Ok(140)
+            );
+            assert_eq!(&dst_nt.0[..140], src_nt.as_slice());
+            // Unaligned destination (`+1`) fallback branch
+            let mut dst_unaligned = Aligned256([0_u8; 256]);
+            assert_eq!(
+                non_temporal_bar2_stream_copy(
+                    &src_nt,
+                    &mut dst_unaligned.0[1..],
+                    Bar2WriteCombineMode::NonTemporalSimdStream64B,
+                    SimdIsaLevel::detect_host(),
+                ),
+                Ok(140)
+            );
+            assert_eq!(&dst_unaligned.0[1..141], src_nt.as_slice());
+            // Exact multiple of 64 (128 B, `rem_off == len` branch) + TemporalCached + ScalarPortable
+            let mut dst_128 = Aligned256([0_u8; 256]);
+            let src_128 = src_nt.get(..128).unwrap_or(&[]);
+            assert_eq!(
+                non_temporal_bar2_stream_copy(
+                    src_128,
+                    &mut dst_128.0,
+                    Bar2WriteCombineMode::NonTemporalSimdStream64B,
+                    SimdIsaLevel::detect_host(),
+                ),
+                Ok(128)
+            );
+            assert_eq!(&dst_128.0[..128], src_128);
+            assert_eq!(
+                non_temporal_bar2_stream_copy(
+                    &src_nt,
+                    &mut dst_128.0,
+                    Bar2WriteCombineMode::TemporalCached,
+                    SimdIsaLevel::ScalarPortable,
+                ),
+                Ok(140)
+            );
+            assert_eq!(
+                non_temporal_bar2_stream_copy(
+                    &src_nt,
+                    &mut dst_128.0,
+                    Bar2WriteCombineMode::NonTemporalSimdStream64B,
+                    SimdIsaLevel::ScalarPortable,
+                ),
+                Ok(140)
+            );
+            let mut short_tile = [0.0_f32; 128];
+            accumulate_bfmmla_8x16_pc_chain(
+                SimdIsaLevel::detect_host(),
+                BfmmlaRegisterQuadShape::Tile8x16ZeroSpill,
+                &[0_u32; 32],
+                &[],
+                16,
+                32,
+                0,
+                1,
+                4,
+                4,
+                &mut short_tile,
+            );
+        }
     }
 }

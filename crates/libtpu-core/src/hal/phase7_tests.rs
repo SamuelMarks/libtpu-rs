@@ -1236,6 +1236,23 @@ fn phase7_100_percent_branch_and_line_closure() -> LibTpuResult<()> {
     assert!(one_page.allocate(4096).is_err());
     let _ = one_page.deallocate(only_pg)?;
 
+    let mut q_alloc = BuddySlabHbmAllocator::new(0x4000_0000, 12 * 1024);
+    q_alloc.set_order0_quarantine_depth(2);
+    let qa = q_alloc.allocate(4096)?;
+    let qb = q_alloc.allocate(4096)?;
+    let qc = q_alloc.allocate(4096)?;
+    let _ = q_alloc.deallocate(qa)?;
+    assert!(q_alloc.resolve_range(qa, 16).is_none());
+    let _ = q_alloc.deallocate(qb)?;
+    let _ = q_alloc.deallocate(qc)?;
+    let q_coalesced = q_alloc.allocate(8192)?;
+    let _ = q_alloc.deallocate(q_coalesced)?;
+    let mut q_tiny = BuddySlabHbmAllocator::new(0x5000_0000, 4096);
+    q_tiny.set_order0_quarantine_depth(2);
+    let qt = q_tiny.allocate(4096)?;
+    let _ = q_tiny.deallocate(qt)?;
+    assert!(q_tiny.allocate(8192).is_err());
+
     assert!(PinnedDmaBuffer::allocate(isize::MAX as usize).is_err());
 
     for fail_step in 1..=12 {

@@ -8,6 +8,14 @@ use crate::pjrt_types::{
 };
 use std::os::raw::c_char;
 
+/// Callback error constructor function pointer (`PJRT_CallbackError`).
+#[allow(non_camel_case_types)]
+pub type PJRT_CallbackError = unsafe extern "C" fn(
+    code: i32,
+    message: *const c_char,
+    message_size: usize,
+) -> *mut crate::pjrt_types::PJRT_Error;
+
 /// Argument structure passed to `PJRT_KeyValuePutCallback` (`64` bytes).
 #[repr(C)]
 #[derive(Debug)]
@@ -24,10 +32,10 @@ pub struct PJRT_KeyValuePutCallback_Args {
     pub value: *const c_char,
     /// Value byte length.
     pub value_size: usize,
-    /// Caller `kv_put_user_arg`.
+    /// Pointer to caller-provided `PJRT_CallbackError` constructor (`0x30`).
+    pub callback_error: *const PJRT_CallbackError,
+    /// Caller `kv_put_user_arg` (`0x38`).
     pub user_arg: *mut std::ffi::c_void,
-    /// Optional callback error output (`PJRT_Error*`).
-    pub callback_error: *mut crate::pjrt_types::PJRT_Error,
 }
 
 /// Argument structure for `PJRT_Client_Create` (`88` bytes).
@@ -567,6 +575,8 @@ const _: () = assert!(std::mem::offset_of!(PJRT_Client_Create_Args, kv_put_callb
 const _: () = assert!(std::mem::offset_of!(PJRT_Client_Create_Args, client) == 0x40);
 const _: () = assert!(std::mem::offset_of!(PJRT_Client_Create_Args, kv_try_get_callback) == 0x48);
 const _: () = assert!(std::mem::size_of::<PJRT_KeyValuePutCallback_Args>() == 64);
+const _: () = assert!(std::mem::offset_of!(PJRT_KeyValuePutCallback_Args, callback_error) == 0x30);
+const _: () = assert!(std::mem::offset_of!(PJRT_KeyValuePutCallback_Args, user_arg) == 0x38);
 const _: () = assert!(std::mem::offset_of!(PJRT_Client_Compile_Args, client) == 0x10);
 const _: () = assert!(std::mem::offset_of!(PJRT_Client_Compile_Args, program) == 0x18);
 const _: () = assert!(std::mem::offset_of!(PJRT_Client_Compile_Args, compile_options) == 0x20);

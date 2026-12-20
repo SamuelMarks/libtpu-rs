@@ -109,6 +109,28 @@ impl TpuCoreStatus {
     pub fn is_ok(&self) -> bool {
         self.code == PjrtErrorCode::Ok
     }
+
+    /// Converts this [`TpuCoreStatus`] back into `Ok(())` when `self.is_ok()`, or reconstructs
+    /// the wrapped [`LibTpuError`] bijectively.
+    ///
+    /// # Errors
+    ///
+    /// Returns the preserved [`LibTpuError`] (or a code-faithful [`LibTpuError::CoordinationServiceError`]
+    /// when constructed from a raw integer status code) if `!self.is_ok()`.
+    pub fn to_result(&self) -> LibTpuResult<()> {
+        if self.is_ok() {
+            return Ok(());
+        }
+        if let Some(err) = &self.error {
+            return Err(err.clone());
+        }
+        Err(LibTpuError::CoordinationServiceError {
+            rpc_method: "TpuCoreStatus",
+            task_id: 0,
+            status_code: self.code.as_raw(),
+            message: self.message.clone(),
+        })
+    }
 }
 
 /// Core backing state for `TfTpuOrdinalSelector`.
@@ -2257,6 +2279,21 @@ impl LibtpuSdkCoreClient {
                 "Optical Circuit Switch (OCS) global sync beacon epoch",
                 vec![1.0],
             ),
+            (
+                "tpu.runtime.sensor.thermal_millicelsius",
+                "Physical BAR0 junction temperature per chip in millicelsius",
+                vec![44_000.0; 4],
+            ),
+            (
+                "tpu.runtime.sensor.power_milliwatts",
+                "Physical BAR0 board/package power draw per chip in milliwatts",
+                vec![145_000.0; 4],
+            ),
+            (
+                "tpu.runtime.stepwatch.active_core_mask",
+                "Stepwatch active TensorCore and SparseCore run-status bitmask per chip",
+                vec![0.0; 4],
+            ),
         ] {
             metrics.insert(String::from(name), (String::from(desc), defaults));
         }
@@ -2338,7 +2375,7 @@ impl LibtpuSdkCoreClient {
     /// # Errors
     ///
     /// Returns [`LibTpuError::MetricNotFound`] if the metric name does not exist.
-    #[allow(clippy::cast_precision_loss)]
+    #[allow(clippy::cast_precision_loss, clippy::too_many_lines)]
     pub fn get_metric(&self, metric_name: &str) -> LibTpuResult<(String, Vec<f64>)> {
         let (desc, base_vals) = self
             .metrics
@@ -2438,6 +2475,27 @@ impl LibtpuSdkCoreClient {
                     .unwrap_or_default();
                 vec![pmu.ocs_sync_epoch as f64; num_chips]
             }
+            "tpu.runtime.sensor.thermal_millicelsius" => (0..num_chips)
+                .map(|idx| {
+                    let dev = u32::try_from(idx).unwrap_or(0);
+                    crate::hal::query_global_hardware_sensor_telemetry(dev)
+                        .map_or(44_000.0, |s| f64::from(s.thermal_millicelsius))
+                })
+                .collect(),
+            "tpu.runtime.sensor.power_milliwatts" => (0..num_chips)
+                .map(|idx| {
+                    let dev = u32::try_from(idx).unwrap_or(0);
+                    crate::hal::query_global_hardware_sensor_telemetry(dev)
+                        .map_or(145_000.0, |s| f64::from(s.power_milliwatts))
+                })
+                .collect(),
+            "tpu.runtime.stepwatch.active_core_mask" => (0..num_chips)
+                .map(|idx| {
+                    let dev = u32::try_from(idx).unwrap_or(0);
+                    crate::hal::query_global_hardware_sensor_telemetry(dev)
+                        .map_or(0.0, |s| f64::from(s.stepwatch_active_core_mask))
+                })
+                .collect(),
             _ => base_vals,
         };
         Ok((desc, live_vals))
@@ -2585,10 +2643,13 @@ mod tests {
         let prof = TpuCoreProfiler::default();
         assert_ne!(format!("{prof:?}"), "");
         assert!(prof.stop().is_err());
-        assert!(prof.start().is_ok());
-        assert!(prof.start().is_err());
-        prof.record_hardware_step(16, 4096, 2048, 1024, 4);
-        assert!(prof.stop().is_ok());
+        {
+            let _prof_guard = crate::hal::emulator::core_engine::PROFILER_TEST_SERIAL_LOCK.lock();
+            assert!(prof.start().is_ok());
+            assert!(prof.start().is_err());
+            prof.record_hardware_step(16, 4096, 2048, 1024, 4);
+            assert!(prof.stop().is_ok());
+        }
         let xspace_bytes = prof.collect_xspace_bytes();
         assert_ne!(xspace_bytes, [] as [u8; 0]);
         let decoded_xspace =
@@ -2909,7 +2970,7 @@ mod tests {
             sdk.chip_index_for_coords(ChipCoordinates::new(9, 9, 9))
                 .is_err()
         );
-        assert_eq!(sdk.list_metric_names().len(), 27);
+        assert_eq!(sdk.list_metric_names().len(), 30);
         assert!(sdk.refresh_from_hal(&*drv.hal).is_ok());
         let mut sdk_bad = LibtpuSdkCoreClient::new();
         sdk_bad.chip_coordinates.push(ChipCoordinates::new(9, 9, 9));
@@ -2973,65 +3034,70 @@ mod tests {
             Arc::as_ptr(sdk_empty.runtime_state()),
             Arc::as_ptr(&isolated)
         );
-        let iso_prof = TpuCoreProfiler::with_runtime_state(Arc::clone(&isolated));
-        assert!(iso_prof.start().is_ok());
-        let iso_addr = iso_hal
-            .allocate_device_memory(DeviceId(0), MemoryKind::DeviceHbm, ByteSize(512))
-            .unwrap_or(DeviceAddress(0));
-        let _ = iso_hal.write_device_memory(DeviceId(0), iso_addr, &[1, 2, 3, 4]);
-        let mut tmp_read = [0_u8; 4];
-        let _ = iso_hal.read_device_memory(DeviceId(0), iso_addr, &mut tmp_read);
-        isolated.record_compilation("iso_mod", 2_000);
-        isolated.record_collective("all_reduce", 64);
-        isolated.record_execution(
-            DeviceId(1),
-            crate::types::CoreIndex(1),
-            true,
-            "iso_exec",
-            2,
-            50,
-            1024,
-            512,
-        );
-        isolated.push_trace_span(
-            TracePlaneKind::TpuDevice,
-            "TensorCore 0",
-            "tc0_op",
-            1,
-            2_000,
-            128,
-            256,
-        );
-        let iso_xs = iso_prof.collect_xspace_bytes();
-        let decoded_iso_xs =
-            <XSpaceProto as crate::proto::ProtoSchemaMessage>::decode_proto(&iso_xs);
-        assert!(decoded_iso_xs.is_ok());
-        if let Ok(xs_proto) = decoded_iso_xs {
-            let plane_names: Vec<&str> = xs_proto.planes.iter().map(|p| p.name.as_str()).collect();
-            assert!(plane_names.contains(&"/device:TPU:0"));
-            assert!(plane_names.contains(&"/device:TPU:1"));
-            assert!(plane_names.contains(&"/ici:Router"));
-            assert!(plane_names.contains(&"/host:CPU"));
-            if let Some(tpu0) = xs_proto.planes.iter().find(|p| p.name == "/device:TPU:0") {
-                assert!(tpu0.stat_metadata.contains_key(&9));
-                assert!(tpu0.stat_metadata.contains_key(&23));
-                assert!(tpu0.stat_metadata.contains_key(&27));
-                assert!(tpu0.stats.len() >= 20);
+        {
+            let _prof_guard = crate::hal::emulator::core_engine::PROFILER_TEST_SERIAL_LOCK.lock();
+            let iso_prof = TpuCoreProfiler::with_runtime_state(Arc::clone(&isolated));
+            assert!(iso_prof.start().is_ok());
+            let iso_addr = iso_hal
+                .allocate_device_memory(DeviceId(0), MemoryKind::DeviceHbm, ByteSize(512))
+                .unwrap_or(DeviceAddress(0));
+            let _ = iso_hal.write_device_memory(DeviceId(0), iso_addr, &[1, 2, 3, 4]);
+            let mut tmp_read = [0_u8; 4];
+            let _ = iso_hal.read_device_memory(DeviceId(0), iso_addr, &mut tmp_read);
+            isolated.record_compilation("iso_mod", 2_000);
+            isolated.record_collective("all_reduce", 64);
+            isolated.record_execution(
+                DeviceId(1),
+                crate::types::CoreIndex(1),
+                true,
+                "iso_exec",
+                2,
+                50,
+                1024,
+                512,
+            );
+            isolated.push_trace_span(
+                TracePlaneKind::TpuDevice,
+                "TensorCore 0",
+                "tc0_op",
+                1,
+                2_000,
+                128,
+                256,
+            );
+            let iso_xs = iso_prof.collect_xspace_bytes();
+            let decoded_iso_xs =
+                <XSpaceProto as crate::proto::ProtoSchemaMessage>::decode_proto(&iso_xs);
+            assert!(decoded_iso_xs.is_ok());
+            if let Ok(xs_proto) = decoded_iso_xs {
+                let plane_names: Vec<&str> =
+                    xs_proto.planes.iter().map(|p| p.name.as_str()).collect();
+                assert!(plane_names.contains(&"/device:TPU:0"));
+                assert!(plane_names.contains(&"/device:TPU:1"));
+                assert!(plane_names.contains(&"/ici:Router"));
+                assert!(plane_names.contains(&"/host:CPU"));
+                if let Some(tpu0) = xs_proto.planes.iter().find(|p| p.name == "/device:TPU:0") {
+                    assert!(tpu0.stat_metadata.contains_key(&9));
+                    assert!(tpu0.stat_metadata.contains_key(&23));
+                    assert!(tpu0.stat_metadata.contains_key(&27));
+                    assert!(tpu0.stats.len() >= 20);
+                }
             }
+            // Cover `dev_id.0 >= 64` skip branch in `collect_xspace_bytes`
+            isolated.register_device_capacity(DeviceId(65), 4096);
+            let iso_xs_skip = iso_prof.collect_xspace_bytes();
+            assert!(
+                <XSpaceProto as crate::proto::ProtoSchemaMessage>::decode_proto(&iso_xs_skip)
+                    .is_ok()
+            );
+            for m_name in sdk_empty.list_metric_names() {
+                assert!(sdk_empty.get_metric(&m_name).is_ok());
+            }
+            assert!(sdk_empty.core_state_summary().contains("iso_exec"));
+            // Drop iso_prof while still active to exercise Drop session cleanup
+            drop(iso_prof);
+            assert!(!isolated.is_profiling_active());
         }
-        // Cover `dev_id.0 >= 64` skip branch in `collect_xspace_bytes`
-        isolated.register_device_capacity(DeviceId(65), 4096);
-        let iso_xs_skip = iso_prof.collect_xspace_bytes();
-        assert!(
-            <XSpaceProto as crate::proto::ProtoSchemaMessage>::decode_proto(&iso_xs_skip).is_ok()
-        );
-        for m_name in sdk_empty.list_metric_names() {
-            assert!(sdk_empty.get_metric(&m_name).is_ok());
-        }
-        assert!(sdk_empty.core_state_summary().contains("iso_exec"));
-        // Drop iso_prof while still active to exercise Drop session cleanup
-        drop(iso_prof);
-        assert!(!isolated.is_profiling_active());
 
         let cb_id = sdk.register_debug_callback(0x1234, 0x5678);
         let expected_cb = RegisteredDebugCallback {

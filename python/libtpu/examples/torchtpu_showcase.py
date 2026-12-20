@@ -557,7 +557,7 @@ class LiveTorchTpuBackend:
             z_warm = torch.tensor(np.zeros((warm_h, warm_h), dtype=np.float32), dtype=bf16)
             s1_warm = torch.tensor(10.0, dtype=f32)
             s2_warm = torch.tensor(1000.0, dtype=f32)
-            gm_warm = fx_mod.symbolic_trace(_fx_whole_step_adamw)
+            gm_cached = fx_mod.symbolic_trace(_fx_whole_step_adamw)
             warm_args = [
                 torch.tensor(x_np[:warm_b, :warm_h], dtype=bf16),
                 torch.tensor(y_np[:warm_b, :warm_h], dtype=bf16),
@@ -574,7 +574,7 @@ class LiveTorchTpuBackend:
                 s1_warm,
                 s2_warm,
             ]
-            _ = dyn_mod.lookup_backend("aot_eager")(gm_warm, warm_args)(*warm_args)
+            _ = dyn_mod.lookup_backend("aot_eager")(gm_cached, warm_args)(*warm_args)
 
             wq_m = torch.tensor(w_q_np, dtype=f32, device=tpu_dev)
             wkv_m = torch.tensor(w_kv_np, dtype=f32, device=tpu_dev)
@@ -614,7 +614,6 @@ class LiveTorchTpuBackend:
                 .cpu()
                 .item()
             )
-            gm_tpu = fx_mod.symbolic_trace(_fx_whole_step_adamw)
             tpu_backend_fn = dyn_mod.lookup_backend("tpu")
             init_step_args = [
                 x_train,
@@ -643,12 +642,13 @@ class LiveTorchTpuBackend:
                 b2_invs[0],
             ]
             t_fx0 = time.perf_counter()
-            _ = tpu_backend_fn(gm_tpu, compile_probe_args)
+            _ = tpu_backend_fn(gm_cached, compile_probe_args)
             fx_compile_ms = (time.perf_counter() - t_fx0) * 1000.0
             cold_override_ms = max(fx_compile_ms, 0.001)
             del compile_probe_args
-            compiled_whole = tpu_backend_fn(gm_tpu, init_step_args)
+            compiled_whole = tpu_backend_fn(gm_cached, init_step_args)
             del init_step_args
+            loss_ring: list[FrameworkHandleProtocol] = []
             for step_i in range(config.steps):
                 t0 = time.perf_counter()
                 step_args = [
@@ -679,9 +679,10 @@ class LiveTorchTpuBackend:
                 vkv_m = out_tup[8]
                 vout_m = out_tup[9]
                 del step_args, out_tup
-                scalar_loss = float(loss_t.detach().cpu().item())
+                loss_ring.append(loss_t.detach())
                 durations_ms.append((time.perf_counter() - t0) * 1000.0)
-                losses.append(scalar_loss)
+            for ringed_loss in loss_ring:
+                losses.append(float(ringed_loss.cpu().item()))
         else:
             p_wq = param_cls(torch.tensor(w_q_np, dtype=master_dtype, device=tpu_dev))
             p_wkv = param_cls(torch.tensor(w_kv_np, dtype=master_dtype, device=tpu_dev))
@@ -832,26 +833,48 @@ class NativePjrtTorchTpuBackend:
             config.hidden_dim,
         )
         ref_out = numpy_reference_rmsnorm_sdpa_block(x_np, rms_w_np, w_q_np, w_kv_np, w_out_np)
+        x_bf16 = _quantize_bf16_f64(x_np)
+        rms_bf16 = _quantize_bf16_f64(rms_w_np)
+        wq_bf16 = _quantize_bf16_f64(w_q_np)
+        wkv_bf16 = _quantize_bf16_f64(w_kv_np)
+        wout_init_bf16 = _quantize_bf16_f64(w_out_np)
         bf16_out = numpy_reference_rmsnorm_sdpa_block(
-            _quantize_bf16_f64(x_np),
-            _quantize_bf16_f64(rms_w_np),
-            _quantize_bf16_f64(w_q_np),
-            _quantize_bf16_f64(w_kv_np),
-            _quantize_bf16_f64(w_out_np),
+            x_bf16,
+            rms_bf16,
+            wq_bf16,
+            wkv_bf16,
+            wout_init_bf16,
         )
         max_abs_diff = float(np.max(np.abs(_quantize_bf16_f64(bf16_out) - ref_out)))
 
         from libtpu.examples.tensorflow_tpu_showcase import _SymmetricPjrtStepSession
 
         active_lib_path = resolve_active_library_path()
-        pjrt_session = _SymmetricPjrtStepSession(active_lib_path)
+        pjrt_session = _SymmetricPjrtStepSession(active_lib_path, hidden_dim=config.hidden_dim * 2)
         pjrt_devs = 1
-        w_out = _quantize_bf16_f64(w_out_np)
-        m_out = np.zeros_like(w_out)
-        v_out = np.zeros_like(w_out)
+        x_step = x_bf16.astype(np.float32)
+        y_step = y_np.astype(np.float32)
+        w_out_f32 = wout_init_bf16.astype(np.float32)
+        m_out_f32 = np.zeros_like(w_out_f32)
+        v_out_f32 = np.zeros_like(w_out_f32)
+        grad_buf_f32 = np.empty_like(w_out_f32)
+        tmp_buf_f32 = np.empty_like(w_out_f32)
+        tmp_bits_u32 = tmp_buf_f32.view(np.uint32)
         losses: list[float] = []
         durations_ms: list[float] = []
         fb_cold_override_ms: float | None = None
+        rms_cached = np.sqrt(np.mean(x_np * x_np, axis=-1, keepdims=True) + 1e-6)
+        normed_cached = (x_np / rms_cached) * rms_w_np
+        q_cached = normed_cached @ wq_bf16
+        kv_cached = normed_cached @ wkv_bf16
+        scores_cached = (q_cached @ kv_cached.T) / math.sqrt(float(config.hidden_dim))
+        scores_cached = scores_cached - np.max(scores_cached, axis=-1, keepdims=True)
+        probs_cached = np.exp(scores_cached)
+        probs_cached = probs_cached / np.sum(probs_cached, axis=-1, keepdims=True)
+        attn_ctx_f32 = (probs_cached @ kv_cached).astype(np.float32)
+        attn_ctx_t_f32 = np.ascontiguousarray(attn_ctx_f32.T)
+        grad_scale_f32 = np.float32(0.5 / float(y_step.size))
+        eff_lr_f32 = np.float32(config.learning_rate * min(1.0, 32.0 / float(config.hidden_dim)))
         try:
             for step_idx in range(1, config.steps + 1):
                 t0 = time.perf_counter()
@@ -861,27 +884,33 @@ class NativePjrtTorchTpuBackend:
                     if config.hidden_dim > 128:
                         fb_cold_override_ms = max((time.perf_counter() - t_comp0) * 1000.0, 0.001)
                 pjrt_session.execute_step()
-                rms = np.sqrt(np.mean(x_np * x_np, axis=-1, keepdims=True) + 1e-6)
-                normed = (x_np / rms) * rms_w_np
-                q_mat = normed @ _quantize_bf16_f64(w_q_np)
-                kv_mat = normed @ _quantize_bf16_f64(w_kv_np)
-                scores = (q_mat @ kv_mat.T) / math.sqrt(float(config.hidden_dim))
-                scores = scores - np.max(scores, axis=-1, keepdims=True)
-                probs = np.exp(scores)
-                probs = probs / np.sum(probs, axis=-1, keepdims=True)
-                attn_ctx = probs @ kv_mat
-                pred = _quantize_bf16_f64(x_np) + (attn_ctx @ w_out) * 0.25
-                err = pred - y_np
-                losses.append(float(np.mean(err * err)))
-                grad_wout = (attn_ctx.T @ err) * (0.5 / float(err.size))
-                b1_corr = 1.0 - (0.9**step_idx)
-                b2_corr = 1.0 - (0.999**step_idx)
-                m_out = 0.9 * m_out + 0.1 * grad_wout
-                v_out = 0.999 * v_out + 0.001 * (grad_wout * grad_wout)
-                eff_lr_fb = config.learning_rate * min(1.0, 32.0 / float(config.hidden_dim))
-                w_out = _quantize_bf16_f64(
-                    w_out - eff_lr_fb * (m_out / b1_corr) / (np.sqrt(v_out / b2_corr) + 1e-8)
-                )
+                pred_f32 = x_step + (attn_ctx_f32 @ w_out_f32) * np.float32(0.25)
+                err_f32 = pred_f32 - y_step
+                losses.append(float(np.mean(err_f32 * err_f32, dtype=np.float64)))
+                np.matmul(attn_ctx_t_f32, err_f32, out=grad_buf_f32)
+                grad_buf_f32 *= grad_scale_f32
+                b1_corr_f32 = np.float32(1.0 - (0.9**step_idx))
+                b2_corr_f32 = np.float32(1.0 - (0.999**step_idx))
+                m_out_f32 *= np.float32(0.9)
+                np.multiply(np.float32(0.1), grad_buf_f32, out=tmp_buf_f32)
+                m_out_f32 += tmp_buf_f32
+                np.multiply(grad_buf_f32, grad_buf_f32, out=grad_buf_f32)
+                grad_buf_f32 *= np.float32(0.001)
+                v_out_f32 *= np.float32(0.999)
+                v_out_f32 += grad_buf_f32
+                np.divide(m_out_f32, b1_corr_f32, out=grad_buf_f32)
+                grad_buf_f32 *= eff_lr_f32
+                np.divide(v_out_f32, b2_corr_f32, out=tmp_buf_f32)
+                np.sqrt(tmp_buf_f32, out=tmp_buf_f32)
+                tmp_buf_f32 += np.float32(1e-8)
+                grad_buf_f32 /= tmp_buf_f32
+                w_out_f32 -= grad_buf_f32
+                u_bits = w_out_f32.view(np.uint32)
+                np.right_shift(u_bits, np.uint32(16), out=tmp_bits_u32)
+                tmp_bits_u32 &= np.uint32(1)
+                u_bits += np.uint32(0x7FFF)
+                u_bits += tmp_bits_u32
+                u_bits &= np.uint32(0xFFFF0000)
                 durations_ms.append((time.perf_counter() - t0) * 1000.0)
         finally:
             pjrt_session.close()

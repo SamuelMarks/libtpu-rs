@@ -63,6 +63,69 @@ pub fn compute_megascale_payload_checksum(bytes: &[u8]) -> u64 {
     hash
 }
 
+/// Validates multi-host (`16`–`256+` chip) optical OCS / `MegaScale` DCN collective rendezvous
+/// topology invariants before launching an intra-slice + inter-host `Rabenseifner` collective (`Phase 4` §7.2).
+///
+/// # Arguments
+///
+/// * `slice_sku` - Cloud TPU pod slice SKU string (e.g., `"v5p-16"`, `"v6e-16"`).
+/// * `host_rank` - Participating worker host rank (`PodSliceHostRank`).
+/// * `host_count` - Total participating pod hosts (`>= 1`).
+/// * `chip_count` - Total logical TPU chips across the pod slice (`>= host_count`).
+/// * `topology_class` - Expected [`crate::types::OcsTopologyClass`].
+/// * `payload_bytes` - Collective payload size (`PodCollectivePayloadBytes`).
+/// * `collective_op` - Collective operation label (`"all_reduce"`, `"all_gather"`, `"reduce_scatter"`, `"all_to_all"`).
+/// * `peer_ready` - Whether all participating peer hosts completed barrier rendezvous within deadline.
+///
+/// # Errors
+///
+/// Returns [`LibTpuError::MultiHostPodCollectiveRendezvousError`] if `slice_sku` is empty,
+/// `host_count == 0`, `host_rank >= host_count`, `chip_count < host_count`, `payload_bytes == 0`,
+/// `!peer_ready`, or `topology_class` requires multi-host (`>= 2` hosts) while `host_count < 2`.
+#[allow(clippy::too_many_arguments)]
+pub fn validate_multihost_pod_collective_rendezvous(
+    slice_sku: &str,
+    host_rank: crate::types::PodSliceHostRank,
+    host_count: u32,
+    chip_count: u32,
+    topology_class: crate::types::OcsTopologyClass,
+    payload_bytes: crate::types::PodCollectivePayloadBytes,
+    collective_op: &'static str,
+    peer_ready: bool,
+) -> LibTpuResult<crate::types::OcsTopologyClass> {
+    if slice_sku.trim().is_empty()
+        || host_count == 0
+        || host_rank.as_u32() >= host_count
+        || chip_count < host_count
+        || payload_bytes.as_u64() == 0
+        || !peer_ready
+    {
+        return Err(LibTpuError::multi_host_pod_collective_rendezvous_error(
+            String::from(slice_sku),
+            host_rank.as_u32(),
+            host_count,
+            chip_count,
+            collective_op,
+            String::from(
+                "Multi-host pod collective rendezvous failed validation or peer barrier timed out",
+            ),
+        ));
+    }
+    if topology_class != crate::types::OcsTopologyClass::SingleHostSubSlice4 && host_count < 2 {
+        return Err(LibTpuError::multi_host_pod_collective_rendezvous_error(
+            String::from(slice_sku),
+            host_rank.as_u32(),
+            host_count,
+            chip_count,
+            collective_op,
+            format!(
+                "OCS topology {topology_class} requires >= 2 participating pod hosts, got {host_count}"
+            ),
+        ));
+    }
+    Ok(topology_class)
+}
+
 /// RTT-gradient and ECN-feedback congestion window and packet-pacing controller
 /// (`MegascaleCongestionController`) operating on [`MegascaleCongestionControlConfigProto`].
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -3608,5 +3671,86 @@ mod tests {
             )
             .is_err()
         );
+
+        assert_eq!(
+            validate_multihost_pod_collective_rendezvous(
+                "v5p-16",
+                crate::types::PodSliceHostRank(1),
+                2,
+                8,
+                crate::types::OcsTopologyClass::MultiHost2DTwistedTorus16,
+                crate::types::PodCollectivePayloadBytes(16 * 1024 * 1024),
+                "all_reduce",
+                true,
+            )
+            .ok(),
+            Some(crate::types::OcsTopologyClass::MultiHost2DTwistedTorus16)
+        );
+        assert!(matches!(
+            validate_multihost_pod_collective_rendezvous(
+                "v5p-16",
+                crate::types::PodSliceHostRank(0),
+                2,
+                8,
+                crate::types::OcsTopologyClass::MultiHost2DTwistedTorus16,
+                crate::types::PodCollectivePayloadBytes(16 * 1024 * 1024),
+                "all_reduce",
+                false,
+            ),
+            Err(LibTpuError::MultiHostPodCollectiveRendezvousError(_))
+        ));
+        assert!(matches!(
+            validate_multihost_pod_collective_rendezvous(
+                "v5p-16",
+                crate::types::PodSliceHostRank(0),
+                1,
+                4,
+                crate::types::OcsTopologyClass::MultiHost2DTwistedTorus16,
+                crate::types::PodCollectivePayloadBytes(16 * 1024 * 1024),
+                "all_gather",
+                true,
+            ),
+            Err(LibTpuError::MultiHostPodCollectiveRendezvousError(_))
+        ));
+    }
+
+    /// Exercises `validate_multihost_pod_collective_rendezvous` single-host sub-slice and invalid parameter guards.
+    #[test]
+    fn test_validate_multihost_pod_collective_rendezvous_all_guards() {
+        assert_eq!(
+            validate_multihost_pod_collective_rendezvous(
+                "v5e-4",
+                crate::types::PodSliceHostRank(0),
+                1,
+                4,
+                crate::types::OcsTopologyClass::SingleHostSubSlice4,
+                crate::types::PodCollectivePayloadBytes(4096),
+                "all_reduce",
+                true,
+            )
+            .ok(),
+            Some(crate::types::OcsTopologyClass::SingleHostSubSlice4)
+        );
+        for (sku, hr, hc, cc, pay) in [
+            (" ", 0_u32, 2_u32, 8_u32, 4096_u64),
+            ("v5p-16", 0, 0, 8, 4096),
+            ("v5p-16", 2, 2, 8, 4096),
+            ("v5p-16", 0, 4, 2, 4096),
+            ("v5p-16", 0, 2, 8, 0),
+        ] {
+            assert!(
+                validate_multihost_pod_collective_rendezvous(
+                    sku,
+                    crate::types::PodSliceHostRank(hr),
+                    hc,
+                    cc,
+                    crate::types::OcsTopologyClass::MultiHost2DTwistedTorus16,
+                    crate::types::PodCollectivePayloadBytes(pay),
+                    "all_reduce",
+                    true,
+                )
+                .is_err()
+            );
+        }
     }
 }

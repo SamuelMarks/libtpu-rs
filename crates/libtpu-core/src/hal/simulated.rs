@@ -831,6 +831,7 @@ impl TpuHal for SimulatedTpuHal {
                 device_id: device_id.0,
             })?
             .poison_reason = Some(reason);
+        let _ = crate::runtime_state::bump_hal_hbm_write_epoch();
         Ok(())
     }
 }

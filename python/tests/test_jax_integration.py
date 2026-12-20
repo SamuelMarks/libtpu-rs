@@ -693,7 +693,9 @@ def test_jax_donate_argnums_and_offline_tpu7x_ironwood_107_catalog(tmp_path: Pat
     else:
         v7x_env.pop("PJRT_NAMES_AND_LIBRARY_PATHS", None)
     v7x_env["JAX_PLATFORMS"] = "tpu,cpu"
-    v7x_env["LIBTPU_INIT_ARGS"] = "--tpu_generation=v7x --tpu_chips_per_host_bounds=2,2,1"
+    v7x_env["LIBTPU_INIT_ARGS"] = (
+        "--tpu_driver_mode=simulated --tpu_generation=v7x --tpu_chips_per_host_bounds=2,2,1"
+    )
     detected_minor = _detect_jax_pjrt_minor_version(lib_path)
     if detected_minor is not None:
         v7x_env["LIBTPU_PJRT_API_MINOR_VERSION"] = detected_minor
@@ -780,7 +782,7 @@ def test_jax_donate_argnums_and_offline_tpu7x_ironwood_107_catalog(tmp_path: Pat
     # binary-VLIW (`iwc`) + SparseCore V3 + 4-chip `shard_map` execution mode.
     v7x_unelided_env = v7x_env.copy()
     v7x_unelided_env["LIBTPU_INIT_ARGS"] = (
-        "--tpu_generation=v7x --tpu_chips_per_host_bounds=2,2,1 "
+        "--tpu_driver_mode=simulated --tpu_generation=v7x --tpu_chips_per_host_bounds=2,2,1 "
         "--xla_tpu_disable_dead_output_elision=true"
     )
     unelided_json = tmp_path / "tpu7x_ironwood_unelided.json"
@@ -825,7 +827,9 @@ def test_tpu7x_ironwood_fp4_mxfp8_pallas_mosaic_differential(tmp_path: Path) -> 
     """
     repo_root = Path(__file__).resolve().parents[2]
     v7x_env = os.environ.copy()
-    v7x_env["LIBTPU_INIT_ARGS"] = "--tpu_generation=v7x --tpu_chips_per_host_bounds=2,2,1"
+    v7x_env["LIBTPU_INIT_ARGS"] = (
+        "--tpu_driver_mode=simulated --tpu_generation=v7x --tpu_chips_per_host_bounds=2,2,1"
+    )
     out_json = tmp_path / "tpu7x_mx_diff.json"
     out_path_lit = repr(str(out_json))
     script = "\n".join(

@@ -1318,7 +1318,424 @@ pub fn fuse_fp8_converts_and_sliced_diagonal_dots(
 
     rewrites = rewrites.saturating_add(promote_bf16_fma_to_f32_in_bundles(bundles, output_slots));
 
+    if allow_sliced_diagonal_elision {
+        rewrites = rewrites.saturating_add(push_down_2d_slice_across_allreduce_dot_in_bundles(
+            bundles,
+            output_slots,
+        ));
+    }
+
     rewrites
+}
+
+/// Returns `true` when `bundle` is a standard 2D `[M, K] x [K, N] -> [M, N]` contraction
+/// (`dot_lhs_contracting_dims == [1]`, `dot_rhs_contracting_dims == [0]`, zero batch dims).
+///
+/// # Arguments
+///
+/// * `bundle` - Candidate [`TpuInstructionBundle`].
+fn is_standard_2d_row_col_dot(bundle: &TpuInstructionBundle) -> bool {
+    bundle.opcode == TpuOpCode::DotGeneralF32
+        && bundle.operand_slots.len() == 2
+        && bundle.attrs.dot_lhs_batch_dims.is_empty()
+        && bundle.attrs.dot_rhs_batch_dims.is_empty()
+        && matches!(bundle.attrs.dot_lhs_contracting_dims.as_slice(), [] | [1])
+        && matches!(bundle.attrs.dot_rhs_contracting_dims.as_slice(), [] | [0])
+        && bundle.attrs.ironwood_mx_dot.is_none()
+        && bundle.attrs.dual_gemm_backward.is_none()
+        && bundle
+            .attrs
+            .input_shapes
+            .first()
+            .zip(bundle.attrs.input_shapes.get(1))
+            .zip(bundle.attrs.output_shape.as_ref())
+            .is_some_and(|((l, r), o)| l.dims.len() == 2 && r.dims.len() == 2 && o.dims.len() == 2)
+}
+
+/// Rewrites `[m_old, cols]` shapes on `bundle` (and any attached `OutputDotEpilogue` /
+/// `FusedElementwise` DAG) to `[m_new, cols]`.
+///
+/// # Arguments
+///
+/// * `bundle` - Mutable [`TpuInstructionBundle`] whose leading row extent is narrowed.
+/// * `m_old` - Original leading row dimension (`> 0`).
+/// * `m_new` - Narrowed leading row dimension (`1..=m_old`).
+fn rewrite_bundle_leading_rows_2d(bundle: &mut TpuInstructionBundle, m_old: i64, m_new: i64) {
+    for sh in &mut bundle.attrs.input_shapes {
+        if sh.dims.len() == 2 && sh.dims.first().copied() == Some(m_old) {
+            for d0 in sh.dims.iter_mut().take(1) {
+                *d0 = m_new;
+            }
+        }
+    }
+    let new_out_elems = if let Some(ref mut out_sh) = bundle.attrs.output_shape
+        && out_sh.dims.len() == 2
+        && out_sh.dims.first().copied() == Some(m_old)
+    {
+        for d0 in out_sh.dims.iter_mut().take(1) {
+            *d0 = m_new;
+        }
+        Some(out_sh.element_count())
+    } else {
+        None
+    };
+    if let (Some(elems), Some(dag)) = (new_out_elems, bundle.attrs.fused_dag.as_mut()) {
+        dag.output_elems = elems;
+    }
+}
+
+/// Returns `true` when `bundle` is a single-input same-shape SPMD sharding or identity pass-through
+/// (`Identity`, `Reshape`, or `SPMDShardToFullShape` / `SPMDFullToShardShape` / `Sharding`).
+///
+/// # Arguments
+///
+/// * `bundle` - Candidate [`TpuInstructionBundle`] between an `AllReduce` or `DotGeneral` and a `Slice`.
+/// * `producer_dims` - Known output dimensions of `bundle`'s producer when `bundle.attrs.input_shapes` is empty.
+fn is_same_shape_spmd_passthrough(
+    bundle: &TpuInstructionBundle,
+    producer_dims: Option<&[i64]>,
+) -> bool {
+    bundle.operand_slots.len() == 1
+        && bundle.attrs.extra_output_shapes.is_empty()
+        && matches!(
+            bundle.opcode,
+            TpuOpCode::Identity | TpuOpCode::Reshape | TpuOpCode::CustomCall
+        )
+        && matches!(
+            bundle.attrs.custom_call_target.as_str(),
+            "" | "SPMDShardToFullShape"
+                | "SPMDFullToShardShape"
+                | "Sharding"
+                | "xla.sdy.LocalToGlobalShape"
+                | "xla.sdy.GlobalToLocalShape"
+        )
+        && bundle.attrs.output_shape.as_ref().is_some_and(|o_s| {
+            bundle
+                .attrs
+                .input_shapes
+                .first()
+                .map_or(producer_dims, |i_s| Some(i_s.dims.as_slice()))
+                == Some(o_s.dims.as_slice())
+        })
+}
+
+/// Pushes a live-out unit-stride 2D `Slice([r0..r1, c0..c1])` backward across a single-use
+/// `AllReduceSumF32([M, N])` and its producer 2D `DotGeneralF32` (and across a pure `[M, K]`
+/// Megatron TP activation chain to an upstream 2D `DotGeneralF32` when present), eliminating
+/// dead row/column FLOPs and `AllReduce` payload bytes while preserving exact `0 ULP` outputs.
+///
+/// # Arguments
+///
+/// * `bundles` - Mutable lowered [`TpuInstructionBundle`] sequence.
+/// * `output_slots` - Live-out program result slots.
+#[allow(clippy::too_many_lines)]
+fn push_down_2d_slice_across_allreduce_dot_in_bundles(
+    bundles: &mut Vec<TpuInstructionBundle>,
+    output_slots: &[usize],
+) -> usize {
+    let &[live_out_slot] = output_slots else {
+        return 0;
+    };
+    let mut use_counts: BTreeMap<usize, usize> = BTreeMap::new();
+    let mut def_idx: BTreeMap<usize, usize> = BTreeMap::new();
+    let mut max_slot = live_out_slot;
+    for (idx, b) in bundles.iter().enumerate() {
+        def_idx.insert(b.output_slot, idx);
+        max_slot = max_slot.max(b.output_slot);
+        let mut reads = BTreeSet::new();
+        collect_all_read_slots(b, &mut reads);
+        for s in reads {
+            max_slot = max_slot.max(s);
+            *use_counts.entry(s).or_insert(0) += 1;
+        }
+    }
+    *use_counts.entry(live_out_slot).or_insert(0) += 1;
+
+    let Some(&slice_idx) = def_idx.get(&live_out_slot) else {
+        return 0;
+    };
+    let Some((ar_slot, r0, r1, c0, c1, slice_out_sh)) = bundles.get(slice_idx).and_then(|sb| {
+        if sb.opcode != TpuOpCode::Slice
+            || sb.operand_slots.len() != 1
+            || sb.attrs.slice_starts.len() != 2
+            || sb.attrs.slice_limits.len() != 2
+            || sb.attrs.slice_strides.iter().any(|&st| st != 1)
+        {
+            return None;
+        }
+        let rs = *sb.attrs.slice_starts.first()?;
+        let rl = *sb.attrs.slice_limits.first()?;
+        let cs = *sb.attrs.slice_starts.get(1)?;
+        let cl = *sb.attrs.slice_limits.get(1)?;
+        let out_sh = sb.attrs.output_shape.clone()?;
+        (rl > rs && cl > cs && out_sh.dims.len() == 2).then(|| {
+            (
+                sb.operand_slots.first().copied().unwrap_or(0),
+                rs,
+                rl,
+                cs,
+                cl,
+                out_sh,
+            )
+        })
+    }) else {
+        return 0;
+    };
+    let mut passthrough_between: smallvec::SmallVec<[usize; 4]> = smallvec::SmallVec::new();
+    let mut cur_ar_slot = ar_slot;
+    let mut upper_idx = slice_idx;
+    while let Some((p_idx, pb)) = def_idx
+        .get(&cur_ar_slot)
+        .copied()
+        .filter(|&i| i < upper_idx && use_counts.get(&cur_ar_slot) == Some(&1))
+        .and_then(|i| bundles.get(i).map(|b| (i, b)))
+    {
+        let prod_dims = pb
+            .operand_slots
+            .first()
+            .and_then(|s| def_idx.get(s))
+            .and_then(|&di| bundles.get(di))
+            .and_then(|db| db.attrs.output_shape.as_ref())
+            .map(|sh| sh.dims.as_slice());
+        if !is_same_shape_spmd_passthrough(pb, prod_dims) {
+            break;
+        }
+        passthrough_between.push(p_idx);
+        cur_ar_slot = pb.operand_slots.first().copied().unwrap_or(0);
+        upper_idx = p_idx;
+    }
+    let Some(&ar_idx) = def_idx
+        .get(&cur_ar_slot)
+        .filter(|&&i| i < upper_idx && use_counts.get(&cur_ar_slot) == Some(&1))
+    else {
+        return 0;
+    };
+    let Some(dot2_slot) = bundles.get(ar_idx).and_then(|ab| {
+        (ab.opcode == TpuOpCode::AllReduceSumF32
+            && ab.operand_slots.len() == 1
+            && ab.attrs.reduce_op_kind == CollectiveReductionOp::Sum)
+            .then(|| ab.operand_slots.first().copied().unwrap_or(0))
+    }) else {
+        return 0;
+    };
+    let Some(&dot2_idx) = def_idx
+        .get(&dot2_slot)
+        .filter(|&&i| i < ar_idx && use_counts.get(&dot2_slot) == Some(&1))
+    else {
+        return 0;
+    };
+    let Some((left_slot2, right_slot2, left_shape2, right_shape2, m_full, k2_i64, k2_usz)) =
+        bundles.get(dot2_idx).and_then(|db| {
+            if !is_standard_2d_row_col_dot(db) || db.attrs.fused_dag.is_some() {
+                return None;
+            }
+            let l_sh = db.attrs.input_shapes.first()?.clone();
+            let r_sh = db.attrs.input_shapes.get(1)?.clone();
+            let mf_i64 = *l_sh.dims.first()?;
+            let k_i64 = *l_sh.dims.get(1)?;
+            let nf_i64 = *r_sh.dims.get(1)?;
+            let mf = usize::try_from(mf_i64).ok()?;
+            let ku = usize::try_from(k_i64).ok()?;
+            let nf = usize::try_from(nf_i64).ok()?;
+            (r1 <= mf && c1 <= nf && ((r1 - r0) < mf || (c1 - c0) < nf)).then(|| {
+                (
+                    db.operand_slots.first().copied().unwrap_or(0),
+                    db.operand_slots.get(1).copied().unwrap_or(0),
+                    l_sh,
+                    r_sh,
+                    mf_i64,
+                    k_i64,
+                    ku,
+                )
+            })
+        })
+    else {
+        return 0;
+    };
+
+    // Check whether `[0..dot2_idx)` contains a single-use `[m_full, k2_i64]` elementwise forward
+    // cone from an upstream 2D `dot1: [m_full, k1] x [k1, k2] -> [m_full, k2]` to `left_slot2`
+    // (allowing disjoint sibling bundles such as `right_slot2`'s `@SPMDFullToShardShape`).
+    let upstream_dot1 = def_idx.get(&left_slot2).and_then(|&lhs_def| {
+        let mut dot1_found = None;
+        for (bi, b) in bundles.iter().enumerate().take(lhs_def + 1) {
+            if is_standard_2d_row_col_dot(b)
+                && b.attrs
+                    .output_shape
+                    .as_ref()
+                    .is_some_and(|s| s.dims.as_slice() == [m_full, k2_i64])
+            {
+                if dot1_found.is_some() {
+                    return None;
+                }
+                dot1_found = Some(bi);
+            }
+        }
+        let d1_idx = dot1_found?;
+        let d1_bundle = bundles.get(d1_idx)?;
+        let d1_lhs_sh = d1_bundle.attrs.input_shapes.first()?.clone();
+        let k1_i64 = *d1_lhs_sh.dims.get(1)?;
+        let k1_usz = usize::try_from(k1_i64).ok()?;
+        let mut d1_cone: BTreeSet<usize> = BTreeSet::from([d1_bundle.output_slot]);
+        for b in bundles.get(d1_idx + 1..dot2_idx).unwrap_or(&[]) {
+            let mut b_reads = BTreeSet::new();
+            collect_all_read_slots(b, &mut b_reads);
+            if b_reads.is_disjoint(&d1_cone) {
+                d1_cone.remove(&b.output_slot);
+                continue;
+            }
+            let prod_dims = b
+                .operand_slots
+                .first()
+                .and_then(|s| def_idx.get(s))
+                .and_then(|&di| bundles.get(di))
+                .and_then(|db| db.attrs.output_shape.as_ref())
+                .map(|sh| sh.dims.as_slice());
+            let is_elem = matches!(
+                b.opcode,
+                TpuOpCode::Convert
+                    | TpuOpCode::FusedElementwise
+                    | TpuOpCode::BroadcastInDim
+                    | TpuOpCode::Constant
+                    | TpuOpCode::NegF32
+                    | TpuOpCode::ExpF32
+                    | TpuOpCode::AddF32
+                    | TpuOpCode::DivF32
+                    | TpuOpCode::MulF32
+                    | TpuOpCode::Logistic
+            ) || is_same_shape_spmd_passthrough(b, prod_dims);
+            let out_ok = b
+                .attrs
+                .output_shape
+                .as_ref()
+                .is_some_and(|s| s.dims.as_slice() == [m_full, k2_i64]);
+            if !is_elem || !out_ok || output_slots.contains(&b.output_slot) {
+                return None;
+            }
+            d1_cone.insert(b.output_slot);
+        }
+        let external_cone_use = bundles
+            .get(dot2_idx + 1..)
+            .unwrap_or(&[])
+            .iter()
+            .any(|later| {
+                let mut r = BTreeSet::new();
+                collect_all_read_slots(later, &mut r);
+                !r.is_disjoint(&d1_cone)
+            });
+        (d1_cone.contains(&left_slot2) && !external_cone_use)
+            .then_some((d1_idx, d1_lhs_sh, k1_i64, k1_usz, d1_cone))
+    });
+
+    let r_len_i64 = i64::try_from(r1 - r0).unwrap_or(0);
+    let c_len_i64 = i64::try_from(c1 - c0).unwrap_or(0);
+    let rhs_slice_slot = max_slot + 1;
+    let mut new_rhs_sh = right_shape2.clone();
+    new_rhs_sh.dims = vec![k2_i64, c_len_i64];
+    let rhs_slice_bundle = TpuInstructionBundle {
+        pc_offset: 0,
+        opcode: TpuOpCode::Slice,
+        operand_slots: vec![right_slot2],
+        output_slot: rhs_slice_slot,
+        sync_flag_id: 0,
+        attrs: InstructionAttrs {
+            input_shapes: vec![right_shape2],
+            output_shape: Some(new_rhs_sh.clone()),
+            slice_starts: vec![0, c0],
+            slice_limits: vec![k2_usz, c1],
+            slice_strides: vec![1, 1],
+            ..InstructionAttrs::default()
+        },
+    };
+
+    let mut new_d2_lhs_sh = left_shape2.clone();
+    new_d2_lhs_sh.dims = vec![r_len_i64, k2_i64];
+    for ar_b in bundles.iter_mut().skip(ar_idx).take(1) {
+        ar_b.output_slot = live_out_slot;
+        ar_b.attrs.input_shapes = vec![slice_out_sh.clone()];
+        ar_b.attrs.output_shape = Some(slice_out_sh.clone());
+    }
+    let _ = bundles.remove(slice_idx);
+    for &p_idx in &passthrough_between {
+        let _ = bundles.remove(p_idx);
+    }
+
+    if let Some((d1_idx, d1_lhs_sh, k1_i64, k1_usz, d1_cone)) = upstream_dot1 {
+        let d1_slice_slot = max_slot + 2;
+        let d1_lhs_orig_slot = bundles
+            .get(d1_idx)
+            .and_then(|b| b.operand_slots.first().copied())
+            .unwrap_or(0);
+        let mut new_d1_lhs_sh = d1_lhs_sh.clone();
+        new_d1_lhs_sh.dims = vec![r_len_i64, k1_i64];
+        for (bi, b) in bundles
+            .iter_mut()
+            .enumerate()
+            .take(dot2_idx + 1)
+            .skip(d1_idx)
+        {
+            if bi == d1_idx || bi == dot2_idx || d1_cone.contains(&b.output_slot) {
+                rewrite_bundle_leading_rows_2d(b, m_full, r_len_i64);
+            }
+        }
+        for d1_b in bundles.iter_mut().skip(d1_idx).take(1) {
+            for op0 in d1_b.operand_slots.iter_mut().take(1) {
+                *op0 = d1_slice_slot;
+            }
+        }
+        for d2_b in bundles.iter_mut().skip(dot2_idx).take(1) {
+            for op1 in d2_b.operand_slots.iter_mut().skip(1).take(1) {
+                *op1 = rhs_slice_slot;
+            }
+            d2_b.attrs.input_shapes = vec![new_d2_lhs_sh.clone(), new_rhs_sh.clone()];
+            d2_b.attrs.output_shape = Some(slice_out_sh.clone());
+        }
+        let d1_slice_bundle = TpuInstructionBundle {
+            pc_offset: 0,
+            opcode: TpuOpCode::Slice,
+            operand_slots: vec![d1_lhs_orig_slot],
+            output_slot: d1_slice_slot,
+            sync_flag_id: 0,
+            attrs: InstructionAttrs {
+                input_shapes: vec![d1_lhs_sh],
+                output_shape: Some(new_d1_lhs_sh),
+                slice_starts: vec![r0, 0],
+                slice_limits: vec![r1, k1_usz],
+                slice_strides: vec![1, 1],
+                ..InstructionAttrs::default()
+            },
+        };
+        bundles.insert(dot2_idx, rhs_slice_bundle);
+        bundles.insert(d1_idx, d1_slice_bundle);
+    } else {
+        let lhs_slice_slot = max_slot + 2;
+        for d2_b in bundles.iter_mut().skip(dot2_idx).take(1) {
+            d2_b.operand_slots = vec![lhs_slice_slot, rhs_slice_slot];
+            d2_b.attrs.input_shapes = vec![new_d2_lhs_sh.clone(), new_rhs_sh.clone()];
+            d2_b.attrs.output_shape = Some(slice_out_sh.clone());
+        }
+        let lhs_slice_bundle = TpuInstructionBundle {
+            pc_offset: 0,
+            opcode: TpuOpCode::Slice,
+            operand_slots: vec![left_slot2],
+            output_slot: lhs_slice_slot,
+            sync_flag_id: 0,
+            attrs: InstructionAttrs {
+                input_shapes: vec![left_shape2],
+                output_shape: Some(new_d2_lhs_sh),
+                slice_starts: vec![r0, 0],
+                slice_limits: vec![r1, k2_usz],
+                slice_strides: vec![1, 1],
+                ..InstructionAttrs::default()
+            },
+        };
+        bundles.insert(dot2_idx, rhs_slice_bundle);
+        bundles.insert(dot2_idx, lhs_slice_bundle);
+    }
+    for (pc_i, b) in bundles.iter_mut().enumerate() {
+        b.pc_offset = u32::try_from(pc_i).unwrap_or(0);
+    }
+    1
 }
 
 /// Promotes `DotGeneralF32(Bf16, Bf16) -> Bf16` followed by a single-use `Convert(Bf16 -> F32)`
@@ -7262,6 +7679,586 @@ mod tests {
         assert_eq!(
             fuse_ironwood_mx_block_scaled_dot_general(&mut guard_bundles, &[14]),
             Ok(0)
+        );
+
+        // Exercise `push_down_2d_slice_across_allreduce_dot_in_bundles` (2-dot Megatron TP chain,
+        // 1-dot fallback, and guard rejections):
+        assert_eq!(
+            push_down_2d_slice_across_allreduce_dot_in_bundles(&mut guard_bundles, &[13, 14]),
+            0
+        );
+        assert_eq!(
+            push_down_2d_slice_across_allreduce_dot_in_bundles(&mut guard_bundles, &[999]),
+            0
+        );
+        assert_eq!(
+            push_down_2d_slice_across_allreduce_dot_in_bundles(&mut guard_bundles, &[14]),
+            0
+        );
+        let mk_dot2d = |pc: u32, l_s: usize, r_s: usize, out_s: usize, m: i64, k: i64, n: i64| {
+            TpuInstructionBundle {
+                pc_offset: pc,
+                opcode: TpuOpCode::DotGeneralF32,
+                operand_slots: vec![l_s, r_s],
+                output_slot: out_s,
+                sync_flag_id: 0,
+                attrs: InstructionAttrs {
+                    input_shapes: vec![
+                        mk_sh(ElementType::Bf16, &[m, k]),
+                        mk_sh(ElementType::Bf16, &[k, n]),
+                    ],
+                    output_shape: Some(mk_sh(ElementType::F32, &[m, n])),
+                    dot_lhs_contracting_dims: vec![1],
+                    dot_rhs_contracting_dims: vec![0],
+                    ..InstructionAttrs::default()
+                },
+            }
+        };
+        let build_ar = |pc: u32, in_s: usize, out_s: usize, m: i64, n: i64| TpuInstructionBundle {
+            pc_offset: pc,
+            opcode: TpuOpCode::AllReduceSumF32,
+            operand_slots: vec![in_s],
+            output_slot: out_s,
+            sync_flag_id: 0,
+            attrs: InstructionAttrs {
+                input_shapes: vec![mk_sh(ElementType::F32, &[m, n])],
+                output_shape: Some(mk_sh(ElementType::F32, &[m, n])),
+                reduce_op_kind: CollectiveReductionOp::Sum,
+                ..InstructionAttrs::default()
+            },
+        };
+        let build_slice =
+            |pc: u32, in_s: usize, out_s: usize, m: i64, n: i64, st: usize| TpuInstructionBundle {
+                pc_offset: pc,
+                opcode: TpuOpCode::Slice,
+                operand_slots: vec![in_s],
+                output_slot: out_s,
+                sync_flag_id: 0,
+                attrs: InstructionAttrs {
+                    input_shapes: vec![mk_sh(ElementType::F32, &[m, n])],
+                    output_shape: Some(mk_sh(ElementType::F32, &[2, 2])),
+                    slice_starts: vec![0, 0],
+                    slice_limits: vec![2, 2],
+                    slice_strides: vec![st, st],
+                    ..InstructionAttrs::default()
+                },
+            };
+        // Rejection guards: stride != 1, non-AllReduce producer, non-dot producer, full-bounds slice
+        let mut strided = vec![
+            mk_dot2d(0, 0, 1, 3, 8, 4, 8),
+            build_ar(1, 3, 4, 8, 8),
+            build_slice(2, 4, 5, 8, 8, 2),
+        ];
+        assert_eq!(
+            push_down_2d_slice_across_allreduce_dot_in_bundles(&mut strided, &[5]),
+            0
+        );
+        let mut no_ar_def = vec![build_slice(0, 42, 5, 8, 8, 1)];
+        assert_eq!(
+            push_down_2d_slice_across_allreduce_dot_in_bundles(&mut no_ar_def, &[5]),
+            0
+        );
+        let mut bad_ar = vec![mk_dot2d(0, 0, 1, 3, 8, 4, 8), build_slice(1, 3, 5, 8, 8, 1)];
+        assert_eq!(
+            push_down_2d_slice_across_allreduce_dot_in_bundles(&mut bad_ar, &[5]),
+            0
+        );
+        let mut no_dot_def = vec![build_ar(0, 42, 4, 8, 8), build_slice(1, 4, 5, 8, 8, 1)];
+        assert_eq!(
+            push_down_2d_slice_across_allreduce_dot_in_bundles(&mut no_dot_def, &[5]),
+            0
+        );
+        let mut non_dot_prod = vec![
+            TpuInstructionBundle {
+                pc_offset: 0,
+                opcode: TpuOpCode::NegF32,
+                operand_slots: vec![0],
+                output_slot: 3,
+                sync_flag_id: 0,
+                attrs: InstructionAttrs {
+                    output_shape: Some(mk_sh(ElementType::F32, &[8, 8])),
+                    ..InstructionAttrs::default()
+                },
+            },
+            build_ar(1, 3, 4, 8, 8),
+            build_slice(2, 4, 5, 8, 8, 1),
+        ];
+        assert_eq!(
+            push_down_2d_slice_across_allreduce_dot_in_bundles(&mut non_dot_prod, &[5]),
+            0
+        );
+        let mut full_sl = vec![
+            mk_dot2d(0, 0, 1, 3, 2, 4, 2),
+            build_ar(1, 3, 4, 2, 2),
+            build_slice(2, 4, 5, 2, 2, 1),
+        ];
+        assert_eq!(
+            push_down_2d_slice_across_allreduce_dot_in_bundles(&mut full_sl, &[5]),
+            0
+        );
+
+        // 1-dot fallback (`dot2` directly on parameter `0` + multi-dot upstream rejection):
+        let mut one_dot = vec![
+            mk_dot2d(0, 0, 1, 3, 8, 4, 8),
+            build_ar(1, 3, 4, 8, 8),
+            build_slice(2, 4, 5, 8, 8, 1),
+        ];
+        assert_eq!(
+            fuse_fp8_converts_and_sliced_diagonal_dots(
+                &mut one_dot,
+                &[5],
+                true,
+                TpuGeneration::V5e,
+            ),
+            1
+        );
+        let mut multi_up_dots = vec![
+            mk_dot2d(0, 0, 1, 3, 8, 4, 6),
+            mk_dot2d(1, 0, 1, 4, 8, 4, 6),
+            TpuInstructionBundle {
+                pc_offset: 2,
+                opcode: TpuOpCode::Convert,
+                operand_slots: vec![4],
+                output_slot: 5,
+                sync_flag_id: 0,
+                attrs: InstructionAttrs {
+                    input_shapes: vec![mk_sh(ElementType::F32, &[8, 6])],
+                    output_shape: Some(mk_sh(ElementType::Bf16, &[8, 6])),
+                    ..InstructionAttrs::default()
+                },
+            },
+            mk_dot2d(3, 5, 2, 6, 8, 6, 8),
+            build_ar(4, 6, 7, 8, 8),
+            build_slice(5, 7, 8, 8, 8, 1),
+        ];
+        assert_eq!(
+            push_down_2d_slice_across_allreduce_dot_in_bundles(&mut multi_up_dots, &[8]),
+            1
+        );
+
+        // 2-dot Megatron TP chain (`dot1` with `fused_dag` + `Convert` -> `dot2` -> `AllReduce` -> `Slice`):
+        let mut d1_with_dag = mk_dot2d(0, 0, 1, 3, 8, 4, 6);
+        d1_with_dag.attrs.fused_dag = Some(FusedElementwiseDag {
+            kind: FusionKind::OutputDotEpilogue,
+            region_id: FusionRegionId(0),
+            output_elems: 48,
+            num_local_regs: 1,
+            output_reg: 0,
+            external_strides: Vec::new(),
+            ops: Vec::new(),
+        });
+        let mut two_dot_tp = vec![
+            d1_with_dag,
+            TpuInstructionBundle {
+                pc_offset: 1,
+                opcode: TpuOpCode::Convert,
+                operand_slots: vec![3],
+                output_slot: 4,
+                sync_flag_id: 0,
+                attrs: InstructionAttrs {
+                    input_shapes: vec![mk_sh(ElementType::F32, &[8, 6])],
+                    output_shape: Some(mk_sh(ElementType::Bf16, &[8, 6])),
+                    ..InstructionAttrs::default()
+                },
+            },
+            mk_dot2d(2, 4, 2, 5, 8, 6, 8),
+            build_ar(3, 5, 6, 8, 8),
+            TpuInstructionBundle {
+                pc_offset: 4,
+                opcode: TpuOpCode::CustomCall,
+                operand_slots: vec![6],
+                output_slot: 7,
+                sync_flag_id: 0,
+                attrs: InstructionAttrs {
+                    custom_call_target: String::from("SPMDShardToFullShape"),
+                    input_shapes: Vec::new(),
+                    output_shape: Some(mk_sh(ElementType::F32, &[8, 8])),
+                    ..InstructionAttrs::default()
+                },
+            },
+            build_slice(5, 7, 8, 8, 8, 1),
+        ];
+        assert_eq!(
+            push_down_2d_slice_across_allreduce_dot_in_bundles(&mut two_dot_tp, &[8]),
+            1
+        );
+        // Exercise `is_same_shape_spmd_passthrough` rejection branches (arity != 1, extra_output_shapes, target, shape mismatch):
+        let base_pt = TpuInstructionBundle {
+            pc_offset: 0,
+            opcode: TpuOpCode::CustomCall,
+            operand_slots: vec![0],
+            output_slot: 1,
+            sync_flag_id: 0,
+            attrs: InstructionAttrs {
+                custom_call_target: String::from("SPMDShardToFullShape"),
+                input_shapes: vec![mk_sh(ElementType::F32, &[8, 8])],
+                output_shape: Some(mk_sh(ElementType::F32, &[8, 8])),
+                ..InstructionAttrs::default()
+            },
+        };
+        assert!(is_same_shape_spmd_passthrough(&base_pt, None));
+        let mut empty_in_pt = base_pt.clone();
+        empty_in_pt.attrs.input_shapes.clear();
+        assert!(is_same_shape_spmd_passthrough(
+            &empty_in_pt,
+            Some(&[8_i64, 8_i64])
+        ));
+        assert!(!is_same_shape_spmd_passthrough(&empty_in_pt, None));
+        let mut bad_arity = base_pt.clone();
+        bad_arity.operand_slots = vec![0, 1];
+        assert!(!is_same_shape_spmd_passthrough(&bad_arity, None));
+        let mut bad_extra = base_pt.clone();
+        bad_extra.attrs.extra_output_shapes = vec![mk_sh(ElementType::F32, &[8, 8])];
+        assert!(!is_same_shape_spmd_passthrough(&bad_extra, None));
+        let mut bad_target = base_pt.clone();
+        bad_target.attrs.custom_call_target = String::from("UnknownCustomTarget");
+        assert!(!is_same_shape_spmd_passthrough(&bad_target, None));
+        let mut bad_dims = base_pt;
+        bad_dims.attrs.output_shape = Some(mk_sh(ElementType::F32, &[16, 8]));
+        assert!(!is_same_shape_spmd_passthrough(&bad_dims, None));
+
+        // Exhaustive guard coverage for `is_standard_2d_row_col_dot`, `rewrite_bundle_leading_rows_2d`,
+        // and `push_down_2d_slice_across_allreduce_dot_in_bundles`:
+        let std_dot = mk_dot2d(0, 0, 1, 2, 8, 6, 8);
+        assert!(is_standard_2d_row_col_dot(&std_dot));
+        let mut dot_arity1 = std_dot.clone();
+        dot_arity1.operand_slots = vec![0];
+        assert!(!is_standard_2d_row_col_dot(&dot_arity1));
+        let mut dot_left_batch = std_dot.clone();
+        dot_left_batch.attrs.dot_lhs_batch_dims = vec![0];
+        assert!(!is_standard_2d_row_col_dot(&dot_left_batch));
+        let mut dot_right_batch = std_dot.clone();
+        dot_right_batch.attrs.dot_rhs_batch_dims = vec![0];
+        assert!(!is_standard_2d_row_col_dot(&dot_right_batch));
+        let mut dot_mx = std_dot.clone();
+        dot_mx.attrs.ironwood_mx_dot =
+            Some(crate::compiler::opcode::IronwoodMxBlockScaledDotAttrs {
+                lhs_payload_dtype: ElementType::F8E4M3Fn,
+                rhs_payload_dtype: ElementType::F8E4M3Fn,
+                block_size: crate::types::MxScalingBlockSize::Block32OcpMxV1,
+                rows_m: 8,
+                inner_k: 32,
+                cols_n: 8,
+            });
+        assert!(!is_standard_2d_row_col_dot(&dot_mx));
+        let mut dot_dual = std_dot.clone();
+        dot_dual.attrs.dual_gemm_backward = Some(crate::compiler::opcode::DualGemmBackwardAttrs {
+            kind: crate::types::DualGemmBackwardKind::default(),
+            dw_output_slot: 3,
+            async_dw_all_reduce_overlap: false,
+        });
+        assert!(!is_standard_2d_row_col_dot(&dot_dual));
+        let mut dot_rank1_lhs = std_dot.clone();
+        dot_rank1_lhs.attrs.input_shapes = vec![
+            mk_sh(ElementType::F32, &[8]),
+            mk_sh(ElementType::F32, &[6, 8]),
+        ];
+        assert!(!is_standard_2d_row_col_dot(&dot_rank1_lhs));
+        let mut dot_rank1_in = std_dot.clone();
+        dot_rank1_in.attrs.input_shapes = vec![
+            mk_sh(ElementType::F32, &[8, 6]),
+            mk_sh(ElementType::F32, &[6]),
+        ];
+        assert!(!is_standard_2d_row_col_dot(&dot_rank1_in));
+        let mut dot_rank1_out = std_dot.clone();
+        dot_rank1_out.attrs.output_shape = Some(mk_sh(ElementType::F32, &[8]));
+        assert!(!is_standard_2d_row_col_dot(&dot_rank1_out));
+
+        let mut rw_none = std_dot.clone();
+        rw_none.attrs.output_shape = None;
+        rewrite_bundle_leading_rows_2d(&mut rw_none, 8, 4);
+        let mut rw_mismatch = std_dot;
+        rw_mismatch.attrs.output_shape = Some(mk_sh(ElementType::F32, &[16, 8]));
+        rewrite_bundle_leading_rows_2d(&mut rw_mismatch, 8, 4);
+
+        // Slice arity != 1, limits len != 2, empty ranges (`rl <= rs`, `cl <= cs`), 1D slice out_sh:
+        let mut sl_bad_ar = vec![build_slice(0, 0, 1, 8, 8, 1)];
+        for b in &mut sl_bad_ar {
+            b.operand_slots = vec![0, 1];
+        }
+        assert_eq!(
+            push_down_2d_slice_across_allreduce_dot_in_bundles(&mut sl_bad_ar, &[1]),
+            0
+        );
+        let mut sl_bad_lim = vec![build_slice(0, 0, 1, 8, 8, 1)];
+        for b in &mut sl_bad_lim {
+            b.attrs.slice_limits = vec![4];
+        }
+        assert_eq!(
+            push_down_2d_slice_across_allreduce_dot_in_bundles(&mut sl_bad_lim, &[1]),
+            0
+        );
+        for (lims, out_d) in [
+            (vec![0_usize, 4_usize], vec![4_i64, 4_i64]),
+            (vec![4, 0], vec![4, 4]),
+            (vec![4, 4], vec![16]),
+        ] {
+            let mut sl_e = vec![build_slice(0, 0, 1, 8, 8, 1)];
+            for b in &mut sl_e {
+                b.attrs.slice_starts = vec![0, 0];
+                b.attrs.slice_limits = lims.clone();
+                b.attrs.output_shape = Some(mk_sh(ElementType::F32, &out_d));
+            }
+            assert_eq!(
+                push_down_2d_slice_across_allreduce_dot_in_bundles(&mut sl_e, &[1]),
+                0
+            );
+        }
+
+        // Ordering (`i >= upper_idx`) and multi-use (`use_counts > 1`) rejections on passthrough, AR, and dot2,
+        // AR arity != 1, dot2 with fused_dag, and `r1 > mf` / `c1 > nf` bounds:
+        let mut rev_pt = vec![
+            build_slice(0, 1, 2, 8, 8, 1),
+            TpuInstructionBundle {
+                pc_offset: 1,
+                opcode: TpuOpCode::Identity,
+                operand_slots: vec![0],
+                output_slot: 1,
+                sync_flag_id: 0,
+                attrs: InstructionAttrs {
+                    output_shape: Some(mk_sh(ElementType::F32, &[8, 8])),
+                    ..InstructionAttrs::default()
+                },
+            },
+        ];
+        assert_eq!(
+            push_down_2d_slice_across_allreduce_dot_in_bundles(&mut rev_pt, &[2]),
+            0
+        );
+        let mut rev_ar = vec![build_slice(0, 1, 2, 8, 8, 1), build_ar(1, 0, 1, 8, 8)];
+        assert_eq!(
+            push_down_2d_slice_across_allreduce_dot_in_bundles(&mut rev_ar, &[2]),
+            0
+        );
+        let mut ar_ar2 = vec![build_ar(0, 0, 1, 8, 8), build_slice(1, 1, 2, 8, 8, 1)];
+        for b in ar_ar2.iter_mut().take(1) {
+            b.operand_slots = vec![0, 0];
+        }
+        assert_eq!(
+            push_down_2d_slice_across_allreduce_dot_in_bundles(&mut ar_ar2, &[2]),
+            0
+        );
+        let mut rev_dot = vec![
+            build_ar(0, 1, 2, 8, 8),
+            mk_dot2d(1, 0, 0, 1, 8, 6, 8),
+            build_slice(2, 2, 3, 8, 8, 1),
+        ];
+        assert_eq!(
+            push_down_2d_slice_across_allreduce_dot_in_bundles(&mut rev_dot, &[3]),
+            0
+        );
+
+        let mut dot_with_dag = vec![
+            mk_dot2d(0, 0, 1, 2, 8, 6, 8),
+            build_ar(1, 2, 3, 8, 8),
+            build_slice(2, 3, 4, 8, 8, 1),
+        ];
+        for b in dot_with_dag.iter_mut().take(1) {
+            b.attrs.fused_dag = Some(FusedElementwiseDag {
+                kind: FusionKind::LoopElementwise,
+                region_id: FusionRegionId(0),
+                output_elems: 64,
+                num_local_regs: 1,
+                output_reg: 0,
+                external_strides: Vec::new(),
+                ops: Vec::new(),
+            });
+        }
+        assert_eq!(
+            push_down_2d_slice_across_allreduce_dot_in_bundles(&mut dot_with_dag, &[4]),
+            0
+        );
+
+        for bad_lims in [vec![9_usize, 4_usize], vec![4, 9]] {
+            let mut oob_sl = vec![
+                mk_dot2d(0, 0, 1, 2, 8, 6, 8),
+                build_ar(1, 2, 3, 8, 8),
+                build_slice(2, 3, 4, 8, 8, 1),
+            ];
+            for b in oob_sl.iter_mut().skip(2) {
+                b.attrs.slice_limits = bad_lims.clone();
+            }
+            assert_eq!(
+                push_down_2d_slice_across_allreduce_dot_in_bundles(&mut oob_sl, &[4]),
+                0
+            );
+        }
+
+        // Upstream dot1 with `SPMDShardToFullShape` passthrough (line 1602), mismatched dot1 shape (`L1563 F`),
+        // non-elementwise op (`L1607 is_elem F`), wrong intermediate shape (`L1607 out_ok F`), and live-out intermediate:
+        let mut tp_with_pt_and_mismatch_d0 = vec![
+            mk_dot2d(0, 0, 1, 9, 4, 4, 4),
+            mk_dot2d(1, 0, 1, 3, 8, 4, 6),
+            TpuInstructionBundle {
+                pc_offset: 2,
+                opcode: TpuOpCode::CustomCall,
+                operand_slots: vec![3],
+                output_slot: 4,
+                sync_flag_id: 0,
+                attrs: InstructionAttrs {
+                    custom_call_target: String::from("Sharding"),
+                    input_shapes: vec![mk_sh(ElementType::F32, &[8, 6])],
+                    output_shape: Some(mk_sh(ElementType::F32, &[8, 6])),
+                    ..InstructionAttrs::default()
+                },
+            },
+            mk_dot2d(3, 4, 2, 5, 8, 6, 8),
+            build_ar(4, 5, 6, 8, 8),
+            build_slice(5, 6, 7, 8, 8, 1),
+        ];
+        let mut tp_inter_live_out = vec![
+            mk_dot2d(0, 0, 1, 3, 8, 4, 6),
+            TpuInstructionBundle {
+                pc_offset: 1,
+                opcode: TpuOpCode::NegF32,
+                operand_slots: vec![3],
+                output_slot: 7,
+                sync_flag_id: 0,
+                attrs: InstructionAttrs {
+                    output_shape: Some(mk_sh(ElementType::F32, &[8, 6])),
+                    ..InstructionAttrs::default()
+                },
+            },
+            mk_dot2d(2, 3, 2, 5, 8, 6, 8),
+            build_ar(3, 5, 6, 8, 8),
+            build_slice(4, 6, 7, 8, 8, 1),
+        ];
+        assert_eq!(
+            push_down_2d_slice_across_allreduce_dot_in_bundles(&mut tp_inter_live_out, &[7]),
+            1
+        );
+        assert_eq!(
+            push_down_2d_slice_across_allreduce_dot_in_bundles(
+                &mut tp_with_pt_and_mismatch_d0,
+                &[7]
+            ),
+            1
+        );
+        let mut tp_unconnected_dot1 = vec![
+            mk_dot2d(0, 0, 1, 9, 8, 4, 6),
+            TpuInstructionBundle {
+                pc_offset: 1,
+                opcode: TpuOpCode::CustomCall,
+                operand_slots: vec![0],
+                output_slot: 3,
+                sync_flag_id: 0,
+                attrs: InstructionAttrs {
+                    custom_call_target: String::from("SPMDFullToShardShape"),
+                    input_shapes: vec![mk_sh(ElementType::F32, &[32, 6])],
+                    output_shape: Some(mk_sh(ElementType::F32, &[8, 6])),
+                    ..InstructionAttrs::default()
+                },
+            },
+            mk_dot2d(2, 3, 2, 5, 8, 6, 8),
+            build_ar(3, 5, 6, 8, 8),
+            build_slice(4, 6, 7, 8, 8, 1),
+        ];
+        assert_eq!(
+            push_down_2d_slice_across_allreduce_dot_in_bundles(&mut tp_unconnected_dot1, &[7]),
+            1
+        );
+        let mut tp_bad_inter_op = vec![
+            mk_dot2d(0, 0, 1, 3, 8, 4, 6),
+            TpuInstructionBundle {
+                pc_offset: 1,
+                opcode: TpuOpCode::Transpose,
+                operand_slots: vec![3],
+                output_slot: 4,
+                sync_flag_id: 0,
+                attrs: InstructionAttrs {
+                    output_shape: Some(mk_sh(ElementType::F32, &[8, 6])),
+                    ..InstructionAttrs::default()
+                },
+            },
+            mk_dot2d(2, 4, 2, 5, 8, 6, 8),
+            build_ar(3, 5, 6, 8, 8),
+            build_slice(4, 6, 7, 8, 8, 1),
+        ];
+        assert_eq!(
+            push_down_2d_slice_across_allreduce_dot_in_bundles(&mut tp_bad_inter_op, &[7]),
+            1
+        );
+        let mut tp_bad_inter_sh = vec![
+            mk_dot2d(0, 0, 1, 3, 8, 4, 6),
+            TpuInstructionBundle {
+                pc_offset: 1,
+                opcode: TpuOpCode::NegF32,
+                operand_slots: vec![3],
+                output_slot: 4,
+                sync_flag_id: 0,
+                attrs: InstructionAttrs {
+                    output_shape: Some(mk_sh(ElementType::F32, &[4, 6])),
+                    ..InstructionAttrs::default()
+                },
+            },
+            mk_dot2d(2, 3, 2, 5, 8, 6, 8),
+            build_ar(3, 5, 6, 8, 8),
+            build_slice(4, 6, 7, 8, 8, 1),
+        ];
+        assert_eq!(
+            push_down_2d_slice_across_allreduce_dot_in_bundles(&mut tp_bad_inter_sh, &[7]),
+            1
+        );
+        let mut tp_disjoint_rhs_shard = vec![
+            mk_dot2d(0, 0, 1, 3, 8, 4, 6),
+            TpuInstructionBundle {
+                pc_offset: 1,
+                opcode: TpuOpCode::CustomCall,
+                operand_slots: vec![2],
+                output_slot: 8,
+                sync_flag_id: 0,
+                attrs: InstructionAttrs {
+                    custom_call_target: String::from("SPMDFullToShardShape"),
+                    input_shapes: vec![mk_sh(ElementType::F32, &[24, 8])],
+                    output_shape: Some(mk_sh(ElementType::F32, &[6, 8])),
+                    ..InstructionAttrs::default()
+                },
+            },
+            mk_dot2d(2, 3, 8, 5, 8, 6, 8),
+            build_ar(3, 5, 6, 8, 8),
+            build_slice(4, 6, 7, 8, 8, 1),
+        ];
+        assert_eq!(
+            push_down_2d_slice_across_allreduce_dot_in_bundles(&mut tp_disjoint_rhs_shard, &[7]),
+            1
+        );
+        let mut tp_ext_cone_leak = vec![
+            mk_dot2d(0, 0, 1, 3, 8, 4, 6),
+            mk_dot2d(1, 3, 2, 5, 8, 6, 8),
+            TpuInstructionBundle {
+                pc_offset: 2,
+                opcode: TpuOpCode::NegF32,
+                operand_slots: vec![3],
+                output_slot: 9,
+                sync_flag_id: 0,
+                attrs: InstructionAttrs {
+                    output_shape: Some(mk_sh(ElementType::F32, &[8, 6])),
+                    ..InstructionAttrs::default()
+                },
+            },
+            build_ar(3, 5, 6, 8, 8),
+            build_slice(4, 6, 7, 8, 8, 1),
+        ];
+        assert_eq!(
+            push_down_2d_slice_across_allreduce_dot_in_bundles(&mut tp_ext_cone_leak, &[7]),
+            1
+        );
+        let mut non_2d_bundle = TpuInstructionBundle {
+            pc_offset: 0,
+            opcode: TpuOpCode::NegF32,
+            operand_slots: vec![0],
+            output_slot: 1,
+            sync_flag_id: 0,
+            attrs: InstructionAttrs {
+                input_shapes: vec![mk_sh(ElementType::F32, &[8])],
+                output_shape: Some(mk_sh(ElementType::F32, &[8])),
+                ..InstructionAttrs::default()
+            },
+        };
+        rewrite_bundle_leading_rows_2d(&mut non_2d_bundle, 8, 1);
+        assert_eq!(
+            non_2d_bundle.attrs.output_shape.map(|s| s.dims),
+            Some(vec![8])
         );
     }
 }

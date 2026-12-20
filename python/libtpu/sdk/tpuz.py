@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from collections.abc import Sequence
+
 import libtpu
 from libtpu.sdk.tpumonitoring import (
     PmuTelemetrySnapshot as PmuTelemetrySnapshot,
@@ -85,6 +87,35 @@ def collect_profiler_tool_data(tool_name: str = "trace_viewer.json") -> bytes:
     return libtpu.collect_profiler_tool_data(tool_name)
 
 
+def merge_multihost_xspaces(
+    pod_slice_id: int,
+    host_ids: Sequence[int],
+    ptp_offsets_ns: Sequence[int],
+    xspace_blobs: Sequence[bytes],
+    *,
+    skew_budget_ns: int = 50,
+) -> bytes:
+    """Merges per-host `tensorflow.profiler.XSpace` protobufs onto a PTP/OCS-aligned pod timeline.
+
+    Args:
+        pod_slice_id: Multi-host pod slice identifier (`>= 0`).
+        host_ids: Ordered sequence of participating worker host ordinals (`>= 1`).
+        ptp_offsets_ns: Signed IEEE-1588 PTP host clock offsets in nanoseconds.
+        xspace_blobs: Serialized per-host `XSpace` protobuf payloads.
+        skew_budget_ns: Maximum tolerated inter-host clock skew in nanoseconds (`default 50`).
+
+    Returns:
+        Serialized merged `tensorflow.profiler.XSpace` protobuf bytes.
+    """
+    return libtpu.merge_multihost_xspaces_pb(
+        pod_slice_id,
+        host_ids,
+        ptp_offsets_ns,
+        xspace_blobs,
+        skew_budget_ns=skew_budget_ns,
+    )
+
+
 __all__: list[str] = [
     "PmuTelemetrySnapshot",
     "VfioBar2PinningStats",
@@ -94,5 +125,6 @@ __all__: list[str] = [
     "get_pmu_telemetry_snapshot",
     "get_vfio_bar2_stats",
     "inspect_executable_buffer_assignment",
+    "merge_multihost_xspaces",
     "start_server",
 ]

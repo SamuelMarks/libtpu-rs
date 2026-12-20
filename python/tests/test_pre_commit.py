@@ -30,9 +30,18 @@ def test_pre_commit_helpers_and_badges(tmp_path: Path) -> None:
     assert "PATH" in env
     assert "GIT_INDEX_FILE" not in env
 
-    with patch.dict("os.environ", {"PATH": ""}):
+    with patch.dict("os.environ", {"PATH": "", "CARGO_TARGET_DIR": ""}):
         env2 = pc.get_augmented_env()
         assert "PATH" in env2
+        assert env2["CARGO_TARGET_DIR"] == str(root / "target")
+        assert pc.resolve_cargo_target_dir(root) == root / "target"
+
+    custom_tgt = tmp_path / "custom_cargo_target"
+    with patch.dict("os.environ", {"CARGO_TARGET_DIR": str(custom_tgt)}):
+        env3 = pc.get_augmented_env()
+        assert env3["CARGO_TARGET_DIR"] == str(custom_tgt)
+        assert pc.resolve_cargo_target_dir(root) == custom_tgt
+        assert pc.resolve_cargo_target_dir(tmp_path) == tmp_path / "target"
 
     cpp_files = pc.get_cpp_files(root)
     assert "cpp/src/libtpu.h" in cpp_files
@@ -1381,6 +1390,11 @@ def test_verify_workspace_ast_invariants(tmp_path: Path) -> None:
     assert pc.verify_workspace_ast_invariants(tmp_path / "nonexistent_ws") == []
 
     (tmp_path / "Cargo.toml").write_text('[dependencies]\nanyhow = "1"\n', encoding="utf-8")
+    (tmp_path / "Cargo.lock").write_text(
+        '[[package]]\nname = "libtpu-core"\ndependencies = [\n "thiserror",\n]\n'
+        '[[package]]\nname = "external-tool"\ndependencies = [\n "anyhow",\n]\n',
+        encoding="utf-8",
+    )
     crate_src = tmp_path / "crates" / "bad" / "src"
     crate_src.mkdir(parents=True)
     (tmp_path / "crates" / "bad" / "Cargo.toml").write_text(
@@ -1429,6 +1443,7 @@ def test_verify_workspace_ast_invariants(tmp_path: Path) -> None:
 
     errs = pc.verify_workspace_ast_invariants(tmp_path)
     assert any("banned dependency 'anyhow'" in e for e in errs)
+    assert any("Cargo.lock: workspace crate depends on banned 'thiserror'" in e for e in errs)
     assert any("missing `//!` file doc header" in e for e in errs)
     assert any("forbidden allow(dead_code)" in e for e in errs)
     assert any("forbidden coverage(off)" in e for e in errs)

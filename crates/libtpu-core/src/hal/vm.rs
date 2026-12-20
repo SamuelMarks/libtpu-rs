@@ -4718,8 +4718,11 @@ impl TpuCoreVmState {
         typed_regs: &mut [TypedRegisterSlot],
         pool: &mut ExecutionScratchPool,
     ) -> bool {
+        let is_direct_bf16_out = in_et == ElementType::Bf16
+            && out_et == ElementType::Bf16
+            && bundle.attrs.fused_dag.is_none();
         if !matches!(in_et, ElementType::F32 | ElementType::Bf16)
-            || out_et != ElementType::F32
+            || (out_et != ElementType::F32 && !is_direct_bf16_out)
             || !matches!(
                 bundle.attrs.precision_mode,
                 crate::types::PrecisionMode::DefaultBf16 | crate::types::PrecisionMode::HighestF32
@@ -4830,6 +4833,42 @@ impl TpuCoreVmState {
             {
                 return false;
             }
+            let lhs_strides = [
+                m * k,
+                if tr_lhs { 1 } else { k },
+                if tr_lhs { m } else { 1 },
+            ];
+            let rhs_strides = [
+                k * n,
+                if tr_rhs { 1 } else { n },
+                if tr_rhs { k } else { 1 },
+            ];
+            if is_direct_bf16_out {
+                let mut out_b = pool.take_bytes(out_len * 2);
+                out_b.resize(out_len * 2, 0_u8);
+                super::emulator::tiled_gemm::batched_bf16_pair_gemm_bytes_into_bf16_bytes(
+                    in_et,
+                    lhs_raw,
+                    rhs_raw,
+                    batch,
+                    m,
+                    k,
+                    n,
+                    lhs_strides,
+                    rhs_strides,
+                    super::emulator::tiled_gemm::SimdIsaLevel::detect_host(),
+                    &mut out_b,
+                );
+                self.pc = bundle.pc_offset;
+                self.cycles_executed = self.cycles_executed.saturating_add(8);
+                Self::store_typed_slot(
+                    typed_regs,
+                    bundle.output_slot,
+                    TypedRegisterSlot::Bytes(out_b),
+                    pool,
+                );
+                return true;
+            }
             let mut out = pool.take_f32(out_len);
             out.resize(out_len, 0.0_f32);
             super::emulator::tiled_gemm::batched_strided_gemm_bytes_into_f32(
@@ -4840,16 +4879,8 @@ impl TpuCoreVmState {
                 m,
                 k,
                 n,
-                [
-                    m * k,
-                    if tr_lhs { 1 } else { k },
-                    if tr_lhs { m } else { 1 },
-                ],
-                [
-                    k * n,
-                    if tr_rhs { 1 } else { n },
-                    if tr_rhs { k } else { 1 },
-                ],
+                lhs_strides,
+                rhs_strides,
                 bundle.attrs.precision_mode,
                 None,
                 &mut out,
@@ -6095,7 +6126,13 @@ impl TpuCoreVmState {
                             | "xla.sdy.GlobalToLocalShape"
                             | "xla.sdy.LocalToGlobalShape"
                     )))
-                && bundle
+                && (matches!(
+                    bundle.attrs.custom_call_target.as_str(),
+                    "SPMDFullToShardShape"
+                        | "SPMDShardToFullShape"
+                        | "xla.sdy.GlobalToLocalShape"
+                        | "xla.sdy.LocalToGlobalShape"
+                ) || bundle
                     .attrs
                     .input_shapes
                     .first()
@@ -6103,7 +6140,7 @@ impl TpuCoreVmState {
                     .is_none_or(|(i_sh, o_sh)| {
                         i_sh.element_type == o_sh.element_type
                             && i_sh.unpadded_byte_size() == o_sh.unpadded_byte_size()
-                    });
+                    }));
             if is_typed_passthrough {
                 self.pc = bundle.pc_offset;
                 self.cycles_executed = self.cycles_executed.saturating_add(1);
@@ -6203,10 +6240,10 @@ impl TpuCoreVmState {
             .output_shapes
             .first()
             .map_or(ElementType::F32, |s| s.element_type);
-
-        let max_slot = Self::max_slot_in_bundles(&program.instruction_bundles)
-            .max(program.output_slots.iter().copied().max().unwrap_or(0));
-        let total_slots = (max_slot + 1).max(typed_inputs.len());
+        let needs_fallback = output_count > program.output_slots.len();
+        let liveness_plan =
+            Self::resolve_typed_liveness_plan(program, typed_inputs.len(), output_count);
+        let (total_slots, ref slot_last_uses) = *liveness_plan;
 
         ExecutionScratchPool::with_thread_local(|pool| {
             let mut typed_regs = typed_inputs;
@@ -6217,25 +6254,6 @@ impl TpuCoreVmState {
             }
             typed_regs.resize_with(total_slots, TypedRegisterSlot::default);
             let mut last_result = Vec::new();
-            let needs_fallback = output_count > program.output_slots.len();
-            let mut slot_last_uses = Self::compute_top_level_slot_last_uses(
-                &program.instruction_bundles,
-                &program.output_slots,
-                total_slots,
-            );
-            if needs_fallback {
-                slot_last_uses
-                    .iter_mut()
-                    .take(1)
-                    .for_each(|cell0| *cell0 = usize::MAX);
-                if let Some(cell_last) = program
-                    .instruction_bundles
-                    .last()
-                    .and_then(|last_b| slot_last_uses.get_mut(last_b.output_slot))
-                {
-                    *cell_last = usize::MAX;
-                }
-            }
 
             self.step_typed_bundle_list_with_liveness(
                 &program.instruction_bundles,
@@ -6243,7 +6261,7 @@ impl TpuCoreVmState {
                 &mut typed_regs,
                 pool,
                 &mut last_result,
-                Some((0, &slot_last_uses)),
+                Some((0, slot_last_uses)),
             );
 
             if needs_fallback && last_result.is_empty() {
@@ -6279,6 +6297,79 @@ impl TpuCoreVmState {
                 pool.recycle_slot(rem);
             }
             outputs
+        })
+    }
+
+    /// Resolves `(total_slots, slot_last_uses)` for [`Self::execute_compiled_program_typed_slots`],
+    /// memoizing liveness vectors in a 16-slot thread-local cache for sealed programs.
+    ///
+    /// # Arguments
+    ///
+    /// * `program` - Executed [`CompiledProgram`].
+    /// * `num_inputs` - Count of staged input [`TypedRegisterSlot`]s.
+    /// * `output_count` - Number of output buffers requested by the caller.
+    fn resolve_typed_liveness_plan(
+        program: &CompiledProgram,
+        num_inputs: usize,
+        output_count: usize,
+    ) -> std::rc::Rc<(usize, Vec<usize>)> {
+        /// Cached `(total_slots, slot_last_uses)` liveness vector pair.
+        type LivenessPlan = (usize, Vec<usize>);
+        /// Cache key `(sealed_hash64, bundle_count, num_inputs, output_count)`.
+        type LivenessKey = (u64, usize, usize, usize);
+        /// Single direct-mapped TLS cache slot entry.
+        type LivenessCacheSlot = Option<(LivenessKey, std::rc::Rc<LivenessPlan>)>;
+        thread_local! {
+            /// Direct-mapped 16-slot thread-local liveness cache for sealed typed-register programs.
+            static TYPED_LIVENESS_TLS: RefCell<[LivenessCacheSlot; 16]> =
+                const { RefCell::new([const { None }; 16]) };
+        }
+        let build = || -> LivenessPlan {
+            let max_slot = Self::max_slot_in_bundles(&program.instruction_bundles)
+                .max(program.output_slots.iter().copied().max().unwrap_or(0));
+            let total_slots = (max_slot + 1).max(num_inputs);
+            let mut slot_last_uses = Self::compute_top_level_slot_last_uses(
+                &program.instruction_bundles,
+                &program.output_slots,
+                total_slots,
+            );
+            if output_count > program.output_slots.len() {
+                slot_last_uses
+                    .iter_mut()
+                    .take(1)
+                    .for_each(|cell0| *cell0 = usize::MAX);
+                if let Some(cell_last) = program
+                    .instruction_bundles
+                    .last()
+                    .and_then(|last_b| slot_last_uses.get_mut(last_b.output_slot))
+                {
+                    *cell_last = usize::MAX;
+                }
+            }
+            (total_slots, slot_last_uses)
+        };
+        let hash = program.sealed_resident_hash64;
+        if hash == 0 {
+            return std::rc::Rc::new(build());
+        }
+        let key: LivenessKey = (
+            hash,
+            program.instruction_bundles.len(),
+            num_inputs,
+            output_count,
+        );
+        let slot_idx = usize::try_from(hash & 15).unwrap_or(0);
+        TYPED_LIVENESS_TLS.with(|cell| {
+            if let Some(Some((cached_key, cached_rc))) = cell.borrow().get(slot_idx)
+                && *cached_key == key
+            {
+                return std::rc::Rc::clone(cached_rc);
+            }
+            let plan_rc = std::rc::Rc::new(build());
+            for slot in cell.borrow_mut().iter_mut().skip(slot_idx).take(1) {
+                *slot = Some((key, std::rc::Rc::clone(&plan_rc)));
+            }
+            plan_rc
         })
     }
 
@@ -13635,10 +13726,15 @@ mod tests {
         let plan_miss = TpuCoreVmState::resolve_borrowed_exec_plan(&sealed_prog_a, 1, 4);
         let plan_hit = TpuCoreVmState::resolve_borrowed_exec_plan(&sealed_prog_a, 1, 4);
         assert!(std::rc::Rc::ptr_eq(&plan_miss, &plan_hit));
+        let tl_miss = TpuCoreVmState::resolve_typed_liveness_plan(&sealed_prog_a, 1, 1);
+        let tl_hit = TpuCoreVmState::resolve_typed_liveness_plan(&sealed_prog_a, 1, 1);
+        assert!(std::rc::Rc::ptr_eq(&tl_miss, &tl_hit));
         let mut sealed_prog_b = sealed_prog_a;
         sealed_prog_b.sealed_resident_hash64 = 0x2003;
         let plan_collide = TpuCoreVmState::resolve_borrowed_exec_plan(&sealed_prog_b, 1, 4);
         assert!(!std::rc::Rc::ptr_eq(&plan_hit, &plan_collide));
+        let tl_collide = TpuCoreVmState::resolve_typed_liveness_plan(&sealed_prog_b, 1, 1);
+        assert!(!std::rc::Rc::ptr_eq(&tl_hit, &tl_collide));
 
         // Cover `try_contiguous_leading_slice` and `resolve_stationary_borrowed_slice` across all branches
         let raw_mat: Vec<u8> = (0_u16..32_768).flat_map(u16::to_le_bytes).collect();
@@ -13830,6 +13926,23 @@ mod tests {
         assert_eq!(cold_sl, warm_sl);
         let real_tok = crate::hal::emulator::core_engine::lookup_immutable_hbm_slab_token(reg_mat)
             .unwrap_or(1);
+        let rc_seed = TpuCoreVmState::resolve_stationary_borrowed_slice(
+            0x5501,
+            real_tok,
+            1,
+            &b_col_sl,
+            ElementType::Bf16,
+            reg_mat,
+        );
+        let rc_hit = TpuCoreVmState::resolve_stationary_borrowed_slice(
+            0x5501,
+            real_tok,
+            1,
+            &b_col_sl,
+            ElementType::Bf16,
+            reg_mat,
+        );
+        assert_eq!(rc_seed.as_slice(), rc_hit.as_slice());
         let rc_collide = TpuCoreVmState::resolve_stationary_borrowed_slice(
             0x5511,
             real_tok,

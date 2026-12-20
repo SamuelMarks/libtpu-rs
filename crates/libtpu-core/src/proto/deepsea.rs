@@ -31,6 +31,7 @@ pub use super::descriptor::generated_prost_schemas::asic_sw::deepsea::pxc::isa::
 pub use super::descriptor::generated_prost_schemas::asic_sw::deepsea::pxc::pfc::isa::{
     BarnaCoreChannelBundle as PufferfishBarnaCoreChannelBundleProto,
     BarnaCoreChannelProgram as PufferfishBarnaCoreChannelProgramProto,
+    BarnaCoreSequencerBundle as PufferfishBarnaCoreSequencerBundleProto,
     BarnaCoreSequencerProgram as PufferfishBarnaCoreSequencerProgramProto,
 };
 pub use super::descriptor::generated_prost_schemas::asic_sw::deepsea::vxc::isa::{
@@ -38,10 +39,44 @@ pub use super::descriptor::generated_prost_schemas::asic_sw::deepsea::vxc::isa::
     TensorCoreProgram as ViperfishTensorCoreProgramProto,
 };
 pub use super::descriptor::generated_prost_schemas::asic_sw::deepsea::vxc::vfc::isa::{
+    SparseCoreScsBundle as ViperfishSparseCoreScsBundleProto,
     SparseCoreScsProgram as ViperfishSparseCoreScsProgramProto,
+    SparseCoreTacBundle as ViperfishSparseCoreTacBundleProto,
     SparseCoreTacProgram as ViperfishSparseCoreTacProgramProto,
     SparseCoreTecBundle as ViperfishSparseCoreTecBundleProto,
     SparseCoreTecProgram as ViperfishSparseCoreTecProgramProto,
+};
+pub use super::descriptor::generated_prost_schemas::asic_sw::deepsea::{
+    Completion as DeepseaDmaCompletionProto, Dma as DeepseaDmaProto,
+    HbmHash as DeepseaHbmHashProto, Location as DeepseaDmaLocationProto,
+    MemoryOrderingModel as DeepseaMemoryOrderingModelProto, Memset as DeepseaDmaMemsetProto,
+    Stride as DeepseaDmaStrideProto, SyncFlagUpdateMode as DeepseaSyncFlagUpdateModeProto,
+    gxc::{
+        DmaCoreId as GxcDmaCoreIdProto, DmaDestOpcode as GxcDmaDestOpcodeProto,
+        DmaMemoryId as GxcDmaMemoryIdProto, DmaSourceOpcode as GxcDmaSourceOpcodeProto,
+        DmaType as GxcDmaTypeProto, RelaxedOrdering as GxcRelaxedOrderingProto,
+        SyncMode as GxcSyncModeProto,
+        gfc::{
+            DmaCoreId as GfcDmaCoreIdProto, DmaDestOpcode as GfcDmaDestOpcodeProto,
+            DmaMemoryId as GfcDmaMemoryIdProto, DmaSourceOpcode as GfcDmaSourceOpcodeProto,
+            DmaType as GfcDmaTypeProto, SyncMode as GfcSyncModeProto,
+        },
+    },
+    jxc::DmaDescriptor as JxcDmaDescriptorProto,
+    vxc::{
+        DmaCoreId as VxcDmaCoreIdProto, DmaDestOpcode as VxcDmaDestOpcodeProto,
+        DmaMemoryId as VxcDmaMemoryIdProto, DmaSourceOpcode as VxcDmaSourceOpcodeProto,
+        DmaType as VxcDmaTypeProto, RelaxedOrdering as VxcRelaxedOrderingProto,
+        SyncMode as VxcSyncModeProto,
+    },
+};
+pub use super::descriptor::generated_prost_schemas::asic_sw::driver::{
+    Configuration as AsicDriverConfigurationProto,
+    RpcConfiguration as AsicDriverRpcConfigurationProto,
+    deepsea::{
+        DriverSetting as DeepseaDriverSettingProto, IciErrorType as DeepseaIciErrorTypeProto,
+        jxc::RunStatus as DeepseaSequencerRunStatusProto,
+    },
 };
 pub use super::descriptor::generated_prost_schemas::asic_sw::generators::errors::{
     ErrorSources, GeneralErrorSource, MemoryEccErrorSource, general_error_source,
@@ -56,9 +91,10 @@ pub use super::descriptor::generated_prost_schemas::hardware::chips::infra::gcsr
 };
 pub use super::descriptor::generated_prost_schemas::libtpu::ext::deepsea::{
     BarnaCoreChannelConfigProto, BarnaCoreExecutableProto, DmaDescriptorRingConfigProto,
-    HostCommandEnvelopeProto, IciRouteHopProto, IciRoutingTableProto, LloBundleScheduleProto,
-    LloLiveIntervalProto, LloModuloStageProto, LloRegisterAllocationProto,
+    HardwareIsaBitfieldSpecProto, HostCommandEnvelopeProto, IciRouteHopProto, IciRoutingTableProto,
+    LloBundleScheduleProto, LloLiveIntervalProto, LloModuloStageProto, LloRegisterAllocationProto,
     LloScheduledInstructionProto, LloSoftwarePipelineScheduleProto, LloSpillSlotProto,
+    SiliconErrorEnvelopeProto, SiliconKernelCaptureProto, SiliconMmioTraceRecordProto,
     SparseCoreDmaDescriptorProto, SparseCoreProgramProto, SparseCoreTileExecutionScheduleProto,
     SparseCoreV3ExecutableConfigProto, TpuSerializedExecutableProto, VliwBundleEncodingSpecProto,
 };
@@ -73,11 +109,14 @@ pub use super::descriptor::generated_prost_schemas::platforms_performance_deepse
 };
 pub use super::descriptor::generated_prost_schemas::riegeli::RecordsMetadata as RiegeliRecordsMetadataProto;
 pub use super::descriptor::generated_prost_schemas::tpu::{
-    HostCommandOpcodeProto, TpuChipConfigProto, TpuChipPartsProto, TpuConfiguredPropertiesProto,
-    TpuCoreProgramAbiOptionsProto, TpuCoreProgramAbiProto, TpuCoreProgramProto, TpuCoreTypeProto,
-    TpuDimensionsProto, TpuMemorySegmentProto, TpuMemorySegmentSetProto,
-    TpuRuntimeAbiHostCommandVersionProto, TpuRuntimeAbiProto, TpuSequencerProgramProto,
-    TpuVersionProto, tpu_memory_segment_proto, tpu_runtime_abi_proto,
+    HostCommandOpcodeProto, TpuChipConfigProto, TpuChipPartsProto, TpuCompressionTypeProto,
+    TpuConfiguredPropertiesProto, TpuCoreProgramAbiOptionsProto, TpuCoreProgramAbiProto,
+    TpuCoreProgramProto, TpuCoreTypeProto, TpuDimensionsProto, TpuMemoryReservationProto,
+    TpuMemoryReservationTypeProto, TpuMemorySegmentProto, TpuMemorySegmentSetProto,
+    TpuPlatformTypeProto, TpuRuntimeAbiHostCommandVersionProto, TpuRuntimeAbiProto,
+    TpuSegmentMemoryTypeProto, TpuSegmentTypeProto, TpuSequencerProgramProto,
+    TpuSequencerTypeProto, TpuVersionProto, tpu_memory_reservation_proto, tpu_memory_segment_proto,
+    tpu_runtime_abi_proto,
 };
 pub use super::descriptor::generated_prost_schemas::xla::ffi::{
     ArrayProto as FfiArrayProto, ExecutionStateProto as FfiExecutionStateProto,

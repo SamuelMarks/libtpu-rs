@@ -1669,15 +1669,21 @@ pub fn bump_hal_hbm_write_epoch() -> u64 {
     GLOBAL_HAL_HBM_WRITE_EPOCH.fetch_add(1, Ordering::AcqRel) + 1
 }
 
-/// Restores the process-wide HAL HBM write epoch after initializing a freshly allocated buffer
-/// whose address cannot alias any pre-existing live [`crate::pjrt::PjrtCoreBuffer`].
+/// Conditionally restores the process-wide HAL HBM write epoch after fresh buffer initialization.
+///
+/// Uses compare-and-swap so concurrent HBM writes committed by sibling threads are never rewound.
 ///
 /// # Arguments
 ///
 /// * `epoch` - Epoch value captured prior to the fresh buffer initialization write.
 #[inline]
 pub fn restore_hal_hbm_write_epoch(epoch: u64) {
-    GLOBAL_HAL_HBM_WRITE_EPOCH.store(epoch, Ordering::Release);
+    let _ = GLOBAL_HAL_HBM_WRITE_EPOCH.compare_exchange(
+        epoch.wrapping_add(1),
+        epoch,
+        Ordering::AcqRel,
+        Ordering::Relaxed,
+    );
 }
 
 /// C-ABI `64`-byte silicon graduation, NUMA SIMD worker pool, fusion pass, compilation cache,
@@ -2930,46 +2936,49 @@ mod tests {
         assert_eq!(state.execution_counters(), (1, 10, 256));
 
         // Active profiling + ring caps
-        state.begin_profiler_session();
-        assert!(state.is_profiling_active());
-        state.record_dma_h2d(256);
-        state.record_dma_d2h(256);
-        state.record_dma_d2d(256);
-        state.record_compilation("active_mod", 1_500);
-        state.record_collective("reduce_scatter", 128);
-        state.record_execution(dev1, CoreIndex(1), false, "tc_only_step", 2, 10, 512, 1024);
-        for step in 0..(MAX_CORE_PROGRAM_SUMMARIES + 2) {
-            state.record_execution(
-                dev0,
-                CoreIndex(0),
-                true,
-                &format!("step_{step}"),
-                4,
-                20,
-                1024,
-                4096,
-            );
-        }
-        let progs = state.recent_core_programs();
-        assert_eq!(progs.len(), MAX_CORE_PROGRAM_SUMMARIES * 2 + 1);
+        {
+            let _prof_guard = crate::hal::emulator::core_engine::PROFILER_TEST_SERIAL_LOCK.lock();
+            state.begin_profiler_session();
+            assert!(state.is_profiling_active());
+            state.record_dma_h2d(256);
+            state.record_dma_d2h(256);
+            state.record_dma_d2d(256);
+            state.record_compilation("active_mod", 1_500);
+            state.record_collective("reduce_scatter", 128);
+            state.record_execution(dev1, CoreIndex(1), false, "tc_only_step", 2, 10, 512, 1024);
+            for step in 0..(MAX_CORE_PROGRAM_SUMMARIES + 2) {
+                state.record_execution(
+                    dev0,
+                    CoreIndex(0),
+                    true,
+                    &format!("step_{step}"),
+                    4,
+                    20,
+                    1024,
+                    4096,
+                );
+            }
+            let progs = state.recent_core_programs();
+            assert_eq!(progs.len(), MAX_CORE_PROGRAM_SUMMARIES * 2 + 1);
 
-        for idx in 0..(MAX_TRACE_RING_EVENTS + 4) {
-            state.push_trace_span(
-                TracePlaneKind::TpuDevice,
-                "TensorCore 0",
-                &format!("ev_{idx}"),
-                1,
-                1_000,
-                64,
-                128,
-            );
+            for idx in 0..(MAX_TRACE_RING_EVENTS + 4) {
+                state.push_trace_span(
+                    TracePlaneKind::TpuDevice,
+                    "TensorCore 0",
+                    &format!("ev_{idx}"),
+                    1,
+                    1_000,
+                    64,
+                    128,
+                );
+            }
+            assert_eq!(state.snapshot_trace_spans().len(), MAX_TRACE_RING_EVENTS);
+            state.clear_trace_spans();
+            assert_eq!(state.snapshot_trace_spans(), [] as [RecordedTraceSpan; 0]);
+            state.end_profiler_session();
+            state.end_profiler_session();
+            assert!(!state.is_profiling_active());
         }
-        assert_eq!(state.snapshot_trace_spans().len(), MAX_TRACE_RING_EVENTS);
-        state.clear_trace_spans();
-        assert_eq!(state.snapshot_trace_spans(), [] as [RecordedTraceSpan; 0]);
-        state.end_profiler_session();
-        state.end_profiler_session();
-        assert!(!state.is_profiling_active());
 
         let cb1 = state.register_debug_callback(0x1111, 0x2222);
         let cb2 = state.register_debug_callback(0x3333, 0x4444);

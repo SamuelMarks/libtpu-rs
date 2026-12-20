@@ -1,0 +1,2228 @@
+{
+  "entry_count": 230,
+  "category_counts": {
+    "architectural_resources": 4,
+    "barnacore_and_embedding_configs": 6,
+    "chip_configs": 42,
+    "chip_parts": 8,
+    "continuation_bootloader_sparsecore": 18,
+    "continuation_bootloader_tensorcore": 29,
+    "error_sources_brotli": 4,
+    "gcsr_defaults_brotli": 4,
+    "runtime_abi_and_platform_configs": 2,
+    "templates_and_route_tables": 113
+  },
+  "entries": [
+    {
+      "index": 0,
+      "name": "tpu_platform_configs.binarypb",
+      "category": "runtime_abi_and_platform_configs",
+      "size_bytes": 94099,
+      "sha256": "b2aff23aa308eb532b37105e1a1fede11109383f2ca98019af10de80a0937fd0",
+      "md5": "7fb2ccb69639fab8bfc112ade8819fb5",
+      "md5_verified": true
+    },
+    {
+      "index": 1,
+      "name": "stepwatch_config.textproto",
+      "category": "templates_and_route_tables",
+      "size_bytes": 1119,
+      "sha256": "60d4f22ac6bb40b0826795237e19971e53e5ba9d00834aa8eb2bb483cdfefdaa",
+      "md5": "9d7fc503889f3c5c0ad932502d5cf9d2",
+      "md5_verified": false
+    },
+    {
+      "index": 2,
+      "name": "barna_core_constant_param_jfc.binarypb",
+      "category": "barnacore_and_embedding_configs",
+      "size_bytes": 412,
+      "sha256": "68cce8becd236b4ecac284fb43fe975894cf33d39f107329a298bc44be3e6fad",
+      "md5": "4e5cf576852193180474e6ec89e56c5c",
+      "md5_verified": true
+    },
+    {
+      "index": 3,
+      "name": "barna_core_constant_param_dfc.binarypb",
+      "category": "barnacore_and_embedding_configs",
+      "size_bytes": 412,
+      "sha256": "a54795bcfa0b107649f44e8328d5a03d1c246e0ac3c398bf776aa01f9ad4e478",
+      "md5": "91b7b2118e0ca8a54cc6ec52c66a3f57",
+      "md5_verified": true
+    },
+    {
+      "index": 4,
+      "name": "barna_core_constant_param_pfc_1c_vpu.binarypb",
+      "category": "barnacore_and_embedding_configs",
+      "size_bytes": 352,
+      "sha256": "8e757b1c5ae180468d6304afd632198ea9244fabffe1158fd359f113489f699b",
+      "md5": "0070422db145926517f43515efcc447b",
+      "md5_verified": true
+    },
+    {
+      "index": 5,
+      "name": "barna_core_constant_param_pfc_2c_vpu.binarypb",
+      "category": "barnacore_and_embedding_configs",
+      "size_bytes": 352,
+      "sha256": "903d677e9cbe128e8c1e5a2127d6aaf57e5ffa08c177227ff61b7fae3f47ac7f",
+      "md5": "7ed29facb9ed7e6827d62359d6954421",
+      "md5_verified": true
+    },
+    {
+      "index": 6,
+      "name": "jfc_model_parameters.binarypb",
+      "category": "templates_and_route_tables",
+      "size_bytes": 112,
+      "sha256": "c5e71ac87ba80e4b7cf86cae13425275f6513f3650fa2cbc804c7cf2a6b49051",
+      "md5": "29d100826a014f961d6555e58de867a6",
+      "md5_verified": true
+    },
+    {
+      "index": 7,
+      "name": "dfc_model_parameters.binarypb",
+      "category": "templates_and_route_tables",
+      "size_bytes": 112,
+      "sha256": "cf2d27a349c21962eeca44d1bc41129b8c03bc367048c0275ef2a1c0be841070",
+      "md5": "4dd5c8b4fb2aa66edf1bc1e676d2045e",
+      "md5_verified": true
+    },
+    {
+      "index": 8,
+      "name": "pfc_model_parameters.binarypb",
+      "category": "templates_and_route_tables",
+      "size_bytes": 118,
+      "sha256": "dcabdad7dbcb588feecd897675aea9a97051c76a23c44f626396567fb8e87d12",
+      "md5": "f0e207869a59551737677dbe8662cb88",
+      "md5_verified": true
+    },
+    {
+      "index": 9,
+      "name": "embeddings_loop_configs_legacy.binarypb",
+      "category": "barnacore_and_embedding_configs",
+      "size_bytes": 298,
+      "sha256": "3ff78935ae7353597056680dffd5b472d7a0db89808d2765e1a87c739ebaf00d",
+      "md5": "305e39197b5efdf96639ffb4d5bb2535",
+      "md5_verified": true
+    },
+    {
+      "index": 10,
+      "name": "embeddings_loop_configs.binarypb",
+      "category": "barnacore_and_embedding_configs",
+      "size_bytes": 704,
+      "sha256": "c28aba8012e38c6b4cd373d966205a65d9e88ccba95767ed9b8ee90e5f31df98",
+      "md5": "7c185e12f9d19a05e57389a140118821",
+      "md5_verified": true
+    },
+    {
+      "index": 11,
+      "name": "llo_ir_footer.tmpl",
+      "category": "templates_and_route_tables",
+      "size_bytes": 1124,
+      "sha256": "67e58dfca47b7c5bb44d47783b1cd4241e55eb976fe256660fc92bafb75210e3",
+      "md5": "cf3899ef1b23127a9b95637df5a871f7",
+      "md5_verified": true
+    },
+    {
+      "index": 12,
+      "name": "llo_ir_header.tmpl",
+      "category": "templates_and_route_tables",
+      "size_bytes": 2289,
+      "sha256": "44470854abe1a0fe4a05a034024523f9a8bb49fd2c5a8cde97da75288217bc5f",
+      "md5": "c163183116b5f0b398571f34063e88b7",
+      "md5_verified": false
+    },
+    {
+      "index": 13,
+      "name": "vmem_report_footer.tmpl",
+      "category": "templates_and_route_tables",
+      "size_bytes": 7151,
+      "sha256": "27f8b45adf478d3d45281efe9308963033bd4702cdbceb537a49138babe4cc1e",
+      "md5": "de635cc7ed9fe640de347537287a974f",
+      "md5_verified": true
+    },
+    {
+      "index": 14,
+      "name": "vmem_report_header.tmpl",
+      "category": "templates_and_route_tables",
+      "size_bytes": 5435,
+      "sha256": "41c3df71f7a0785f91b0f571f0be01c3d53b2231eab7804d8ffce1baab99d992",
+      "md5": "59c9480bff05feb63338f1d01eb99f12",
+      "md5_verified": true
+    },
+    {
+      "index": 15,
+      "name": "continuation_bootloader_program_tensorcore_dragonfish_default.binarypb",
+      "category": "continuation_bootloader_tensorcore",
+      "size_bytes": 1919,
+      "sha256": "a428b1f53ddc71ded2cc70344bae5c7a42327144cfa31be9a9fdb6906648213f",
+      "md5": "85f031c8e8290058d17237393b2f87e2",
+      "md5_verified": true,
+      "decompressed_imem_bytes": 12288,
+      "decompressed_imem_sha256": "1d8268d8e15b5eb8da0192e685d3e539276f2b9d1ea328be61119613d82c3595",
+      "first_chunk_byte63_hex": "0x00"
+    },
+    {
+      "index": 16,
+      "name": "continuation_bootloader_program_tensorcore_jellyfish_default.binarypb",
+      "category": "continuation_bootloader_tensorcore",
+      "size_bytes": 1937,
+      "sha256": "ca9bb37075a5a6884251858ec0f63cc31bb39d5acde7005daabd95b54d43a2c2",
+      "md5": "67ac8192b7fc14fd657babf0a67b1fc4",
+      "md5_verified": true,
+      "decompressed_imem_bytes": 12288,
+      "decompressed_imem_sha256": "f74686237881c0761859a88b680328fb37e5000b0cf276ef394734b77302982b",
+      "first_chunk_byte63_hex": "0x00"
+    },
+    {
+      "index": 17,
+      "name": "continuation_bootloader_program_tensorcore_pufferfish_default.binarypb",
+      "category": "continuation_bootloader_tensorcore",
+      "size_bytes": 2075,
+      "sha256": "11982b6b513d14a5785e4a0f93b46aabb1fcadd69355e148d1e1e478f9f669c8",
+      "md5": "52e98f11ad228ffa8a2e714cd0153b13",
+      "md5_verified": true,
+      "decompressed_imem_bytes": 13824,
+      "decompressed_imem_sha256": "b9c93d526295ed5ce12be7f64f64921959ca3c0faf081581c66189c8f35c2c3b",
+      "first_chunk_byte63_hex": "0x7c"
+    },
+    {
+      "index": 18,
+      "name": "continuation_bootloader_program_tensorcore_pufferfish_lite_default.binarypb",
+      "category": "continuation_bootloader_tensorcore",
+      "size_bytes": 2061,
+      "sha256": "4ea6d5bd4760bfbdc05b9900e4a4efa4477bb583fc1626cfbd53e7800c6ca393",
+      "md5": "fb50bd4f7a704a83a23b3275729adcb9",
+      "md5_verified": true,
+      "decompressed_imem_bytes": 13824,
+      "decompressed_imem_sha256": "90f091788d3c4e04ecd30488e4e564b434ffaaa479fb32f2f453078334e9010a",
+      "first_chunk_byte63_hex": "0x7c"
+    },
+    {
+      "index": 19,
+      "name": "continuation_bootloader_program_tensorcore_viperfish_lite_default.binarypb",
+      "category": "continuation_bootloader_tensorcore",
+      "size_bytes": 1868,
+      "sha256": "a7c9135763ee6cf9c6a5c56d67764d6c3f83c1d0ab2708a4ae7e26a96cfd86bc",
+      "md5": "0eb2041d04339590f29a09e81dfc891b",
+      "md5_verified": true,
+      "decompressed_imem_bytes": 27136,
+      "decompressed_imem_sha256": "1b0032d0b18a451ee63a3c83cd67962c9684244e3c324527821d7ed634eee6dd",
+      "first_chunk_byte63_hex": "0x55"
+    },
+    {
+      "index": 20,
+      "name": "continuation_bootloader_program_tensorcore_viperfish_mpmd.binarypb",
+      "category": "continuation_bootloader_tensorcore",
+      "size_bytes": 2665,
+      "sha256": "a108d0a06466f05474c9f17f0dfff00854085f27b328676a9d1e567720697ebb",
+      "md5": "6ac211deeebcfd720a0e6c668e95a40b",
+      "md5_verified": true,
+      "decompressed_imem_bytes": 30720,
+      "decompressed_imem_sha256": "d86cce794be83c85deacf6fbab02d61a92d9e1daa9b82c9269aad736b21cefec",
+      "first_chunk_byte63_hex": "0x55"
+    },
+    {
+      "index": 21,
+      "name": "continuation_bootloader_program_tensorcore_viperfish_inference.binarypb",
+      "category": "continuation_bootloader_tensorcore",
+      "size_bytes": 3510,
+      "sha256": "dc67ff7dc50b4ebb088f42319035d9dace04ad55c389604e602c478a276bddff",
+      "md5": "ff31e72dd9cab31016e2164a98272052",
+      "md5_verified": true,
+      "decompressed_imem_bytes": 41472,
+      "decompressed_imem_sha256": "b024143704aa7ff9a20625c6072e673a7a0a09d0196a910925b44fd7661a544d",
+      "first_chunk_byte63_hex": "0x55"
+    },
+    {
+      "index": 22,
+      "name": "continuation_bootloader_program_tensorcore_viperfish_megachip_tccontrol.binarypb",
+      "category": "continuation_bootloader_tensorcore",
+      "size_bytes": 3528,
+      "sha256": "25c71219fe751c0151be10c256f98e76f5b97e6801237ab8885527eae875122a",
+      "md5": "fe5b14a7f1b55e080dcf395fbb790314",
+      "md5_verified": true,
+      "decompressed_imem_bytes": 41472,
+      "decompressed_imem_sha256": "b024143704aa7ff9a20625c6072e673a7a0a09d0196a910925b44fd7661a544d",
+      "first_chunk_byte63_hex": "0x55"
+    },
+    {
+      "index": 23,
+      "name": "continuation_bootloader_program_tensorcore_viperfish_megachip.binarypb",
+      "category": "continuation_bootloader_tensorcore",
+      "size_bytes": 3508,
+      "sha256": "0073088c50c2fd6ed4dda561339f93f86ffdb3b8f645d99cae1f8b9bd52b1cfc",
+      "md5": "cdf26db56a5097addbd3f1d8842e2dbe",
+      "md5_verified": true,
+      "decompressed_imem_bytes": 41472,
+      "decompressed_imem_sha256": "b024143704aa7ff9a20625c6072e673a7a0a09d0196a910925b44fd7661a544d",
+      "first_chunk_byte63_hex": "0x55"
+    },
+    {
+      "index": 24,
+      "name": "continuation_bootloader_program_tensorcore_viperfish_legacy.binarypb",
+      "category": "continuation_bootloader_tensorcore",
+      "size_bytes": 3381,
+      "sha256": "2ed9d1e37767ff1cf5ad6b12c2ff1e94ae8277ad4697c1993aaee289ead799fe",
+      "md5": "2e26fab8f8f4b5a0ee1c4437e664d371",
+      "md5_verified": true,
+      "decompressed_imem_bytes": 40448,
+      "decompressed_imem_sha256": "52a8682b92bc3ddb2a7429dba372915aef72d885060eae0b44c9907bcd3fa183",
+      "first_chunk_byte63_hex": "0x55"
+    },
+    {
+      "index": 25,
+      "name": "continuation_bootloader_program_tensorcore_viperfish_default.binarypb",
+      "category": "continuation_bootloader_tensorcore",
+      "size_bytes": 3506,
+      "sha256": "49a0c1aba1f04bde230c81fcc0437c05f40d05cb0f88a36c71ed062c8b96ecb9",
+      "md5": "eddf0ed7b393520fc1d6bfc8d66cffd1",
+      "md5_verified": true,
+      "decompressed_imem_bytes": 41472,
+      "decompressed_imem_sha256": "b024143704aa7ff9a20625c6072e673a7a0a09d0196a910925b44fd7661a544d",
+      "first_chunk_byte63_hex": "0x55"
+    },
+    {
+      "index": 26,
+      "name": "continuation_bootloader_program_tensorcore_smoothie_viperfish_megachip_tccontrol.binarypb",
+      "category": "continuation_bootloader_tensorcore",
+      "size_bytes": 5295,
+      "sha256": "d3326efe19a43d8c506665f5b2d832afe30a71a615862b9afdbc5f7dfba6575d",
+      "md5": "1d5f65c9af753ff8f35f0e75da1e9030",
+      "md5_verified": true,
+      "decompressed_imem_bytes": 66048,
+      "decompressed_imem_sha256": "517e9978b251bde8ab3e3275a7e3436faa66374991b21ec69dc24b452480c331",
+      "first_chunk_byte63_hex": "0x55"
+    },
+    {
+      "index": 27,
+      "name": "continuation_bootloader_program_tensorcore_smoothie_viperfish_legacy.binarypb",
+      "category": "continuation_bootloader_tensorcore",
+      "size_bytes": 5090,
+      "sha256": "d497bc37e646546c4d6f347d72c07d022fc83f2fec8186e7409497a538fb7ec1",
+      "md5": "fa347bbb978962233f2ca77aba3696ed",
+      "md5_verified": true,
+      "decompressed_imem_bytes": 65024,
+      "decompressed_imem_sha256": "bba2852632a5e25de1a05670761e9530f7ba7f570df035caf66b834907050961",
+      "first_chunk_byte63_hex": "0x55"
+    },
+    {
+      "index": 28,
+      "name": "continuation_bootloader_program_tensorcore_smoothie_viperfish_default.binarypb",
+      "category": "continuation_bootloader_tensorcore",
+      "size_bytes": 5273,
+      "sha256": "84d51971edd3b0acc70724c3ab360e89ddd7394be0a931a5d3a74d8a78925e85",
+      "md5": "22769a90be02d6959d9f258de70819bc",
+      "md5_verified": true,
+      "decompressed_imem_bytes": 66048,
+      "decompressed_imem_sha256": "517e9978b251bde8ab3e3275a7e3436faa66374991b21ec69dc24b452480c331",
+      "first_chunk_byte63_hex": "0x55"
+    },
+    {
+      "index": 29,
+      "name": "continuation_bootloader_program_sparsecore_viperfish_mpmd.binarypb",
+      "category": "continuation_bootloader_sparsecore",
+      "size_bytes": 676,
+      "sha256": "13517be4c74a21b8be32c1063a34262c7c3adc1c7e003621e84ca4e87d24879a",
+      "md5": "40a7c998ef5e25238333911038f7c162",
+      "md5_verified": true,
+      "decompressed_imem_bytes": 1408,
+      "decompressed_imem_sha256": "7289cc39bf480e44f9fef60555116348dbb98f691efc6e4bc39e9a5486811043",
+      "first_chunk_byte63_hex": "0x00"
+    },
+    {
+      "index": 30,
+      "name": "continuation_bootloader_program_sparsecore_viperfish_inference.binarypb",
+      "category": "continuation_bootloader_sparsecore",
+      "size_bytes": 774,
+      "sha256": "f9326fe35421cba2504138b00187c6e822430a72c08c5e91ffe101092a30f6ed",
+      "md5": "060c710bdf994cf33e79513881a510ba",
+      "md5_verified": true,
+      "decompressed_imem_bytes": 1536,
+      "decompressed_imem_sha256": "8437453a52b8e6f8cb7cf90e3367a88af3dae8d715b2e6f9ef667f22cede8579",
+      "first_chunk_byte63_hex": "0x00"
+    },
+    {
+      "index": 31,
+      "name": "continuation_bootloader_program_sparsecore_viperfish_megachip_tccontrol.binarypb",
+      "category": "continuation_bootloader_sparsecore",
+      "size_bytes": 792,
+      "sha256": "4140e7f89e0b75aad2a1ec706142abbf95b0234df25aa046dbc952e62baf9d6a",
+      "md5": "9b4ebea2e6d444a454954222126a65a1",
+      "md5_verified": true,
+      "decompressed_imem_bytes": 1536,
+      "decompressed_imem_sha256": "8437453a52b8e6f8cb7cf90e3367a88af3dae8d715b2e6f9ef667f22cede8579",
+      "first_chunk_byte63_hex": "0x00"
+    },
+    {
+      "index": 32,
+      "name": "continuation_bootloader_program_sparsecore_viperfish_legacy_sparse_core.binarypb",
+      "category": "continuation_bootloader_sparsecore",
+      "size_bytes": 704,
+      "sha256": "f7ce67d7107cef1615eee000eaafab48f9864c559263f9262a2e742a1cd218ad",
+      "md5": "7795e862de64b614442050f8cd406efd",
+      "md5_verified": true,
+      "decompressed_imem_bytes": 1408,
+      "decompressed_imem_sha256": "7289cc39bf480e44f9fef60555116348dbb98f691efc6e4bc39e9a5486811043",
+      "first_chunk_byte63_hex": "0x00"
+    },
+    {
+      "index": 33,
+      "name": "continuation_bootloader_program_sparsecore_viperfish_megachip.binarypb",
+      "category": "continuation_bootloader_sparsecore",
+      "size_bytes": 772,
+      "sha256": "7013b4fea3a1e333f4d33d64538e7fa57c616de2b3a740d8f38506831b280f6c",
+      "md5": "e82242172f69e84882cae46655d04830",
+      "md5_verified": true,
+      "decompressed_imem_bytes": 1536,
+      "decompressed_imem_sha256": "8437453a52b8e6f8cb7cf90e3367a88af3dae8d715b2e6f9ef667f22cede8579",
+      "first_chunk_byte63_hex": "0x00"
+    },
+    {
+      "index": 34,
+      "name": "continuation_bootloader_program_sparsecore_viperfish_megacore.binarypb",
+      "category": "continuation_bootloader_sparsecore",
+      "size_bytes": 772,
+      "sha256": "7f353517f7e06d625bea2d3e871d3f868e1ef58ec0bb47ba2a4cabd5a47eb495",
+      "md5": "90b6b021c3ca7178e3f3d2d8956e2fe2",
+      "md5_verified": true,
+      "decompressed_imem_bytes": 1536,
+      "decompressed_imem_sha256": "8437453a52b8e6f8cb7cf90e3367a88af3dae8d715b2e6f9ef667f22cede8579",
+      "first_chunk_byte63_hex": "0x00"
+    },
+    {
+      "index": 35,
+      "name": "continuation_bootloader_program_sparsecore_viperfish_legacy.binarypb",
+      "category": "continuation_bootloader_sparsecore",
+      "size_bytes": 767,
+      "sha256": "374a8986d2912cce0dccee199882fe974e20a7595c2f0fbd26281b91728dc91d",
+      "md5": "a9b4e0516bc06f531e6bcd46cd3e9036",
+      "md5_verified": true,
+      "decompressed_imem_bytes": 1536,
+      "decompressed_imem_sha256": "01dc57339dfbc82178b69a5bf9db204155c3c88645c6b3732118f02694852908",
+      "first_chunk_byte63_hex": "0x00"
+    },
+    {
+      "index": 36,
+      "name": "continuation_bootloader_program_sparsecore_viperfish_default.binarypb",
+      "category": "continuation_bootloader_sparsecore",
+      "size_bytes": 770,
+      "sha256": "a071903bbc9e3cc90014a2030691504b30b358ab548e98561eb54394e7f0ccb2",
+      "md5": "032449592f292a220124be62e1009af0",
+      "md5_verified": true,
+      "decompressed_imem_bytes": 1536,
+      "decompressed_imem_sha256": "8437453a52b8e6f8cb7cf90e3367a88af3dae8d715b2e6f9ef667f22cede8579",
+      "first_chunk_byte63_hex": "0x00"
+    },
+    {
+      "index": 37,
+      "name": "continuation_bootloader_program_tensorcore_ghostlite_mpmd.binarypb",
+      "category": "continuation_bootloader_tensorcore",
+      "size_bytes": 2649,
+      "sha256": "7d3b4a64f39dbea36f940886bfe1bd0dac8354692ad90818a39d94e2feafdb7f",
+      "md5": "ac98a3ac20bb634c43fa9802b08c3f4e",
+      "md5_verified": true,
+      "decompressed_imem_bytes": 30720,
+      "decompressed_imem_sha256": "03ae38399742c00016fe7f846aadfece8c8234ab7d1aa85793de3fd9159fee63",
+      "first_chunk_byte63_hex": "0x53"
+    },
+    {
+      "index": 38,
+      "name": "continuation_bootloader_program_tensorcore_ghostlite_inference.binarypb",
+      "category": "continuation_bootloader_tensorcore",
+      "size_bytes": 3093,
+      "sha256": "b8eb5d8d84710cbc732b31047135213f88648e29d87f059412564c7ce0fde857",
+      "md5": "5526a8c5a2d0caf02ae49dbfb3b2dca2",
+      "md5_verified": true,
+      "decompressed_imem_bytes": 35840,
+      "decompressed_imem_sha256": "d647e78b1b926709fd9ec292a3c3f1a05ef8b9771cd8194bababd1c9beb12423",
+      "first_chunk_byte63_hex": "0x53"
+    },
+    {
+      "index": 39,
+      "name": "continuation_bootloader_program_tensorcore_ghostlite_megachip_tccontrol.binarypb",
+      "category": "continuation_bootloader_tensorcore",
+      "size_bytes": 3111,
+      "sha256": "1dfefe90694b8eeadba90c6f1d8e677477ddd690361a032f30dcb434bb30074c",
+      "md5": "ab19b4b6c8da4a7f430f3fa089125ec0",
+      "md5_verified": true,
+      "decompressed_imem_bytes": 35840,
+      "decompressed_imem_sha256": "d647e78b1b926709fd9ec292a3c3f1a05ef8b9771cd8194bababd1c9beb12423",
+      "first_chunk_byte63_hex": "0x53"
+    },
+    {
+      "index": 40,
+      "name": "continuation_bootloader_program_tensorcore_ghostlite_legacy.binarypb",
+      "category": "continuation_bootloader_tensorcore",
+      "size_bytes": 3087,
+      "sha256": "a5adf589e3a4c0708977ece54b1fcba2b9964a48600bf1641e7f1c5a2885d63b",
+      "md5": "f042fff8a278bf212da49abc1ccfc930",
+      "md5_verified": true,
+      "decompressed_imem_bytes": 35840,
+      "decompressed_imem_sha256": "d647e78b1b926709fd9ec292a3c3f1a05ef8b9771cd8194bababd1c9beb12423",
+      "first_chunk_byte63_hex": "0x53"
+    },
+    {
+      "index": 41,
+      "name": "continuation_bootloader_program_tensorcore_ghostlite_default.binarypb",
+      "category": "continuation_bootloader_tensorcore",
+      "size_bytes": 3089,
+      "sha256": "fdbde7335504df738707074841de83b10d306902beec2046a68c35c86c818d4f",
+      "md5": "239b2de13354a8c7c9590f16dd4def8e",
+      "md5_verified": true,
+      "decompressed_imem_bytes": 35840,
+      "decompressed_imem_sha256": "d647e78b1b926709fd9ec292a3c3f1a05ef8b9771cd8194bababd1c9beb12423",
+      "first_chunk_byte63_hex": "0x53"
+    },
+    {
+      "index": 42,
+      "name": "continuation_bootloader_program_tensorcore_smoothie_ghostlite_megachip_tccontrol.binarypb",
+      "category": "continuation_bootloader_tensorcore",
+      "size_bytes": 4206,
+      "sha256": "e4073ba265fb7d6efbb9653ae4acb7ad725406c2b2ba651318fc5b24cfcaa29a",
+      "md5": "b541ffd5b1f3126ba6d294ca648a6a66",
+      "md5_verified": true,
+      "decompressed_imem_bytes": 53248,
+      "decompressed_imem_sha256": "540921b41f81a053052a46cedc0f7fcf0d87851aaf7b4b07013dafcde467bd92",
+      "first_chunk_byte63_hex": "0x53"
+    },
+    {
+      "index": 43,
+      "name": "continuation_bootloader_program_tensorcore_smoothie_ghostlite_legacy.binarypb",
+      "category": "continuation_bootloader_tensorcore",
+      "size_bytes": 4182,
+      "sha256": "7b6e9104cbd655400f9244e9850a0110bed0f3192c3ada51ff827fe5931f0d75",
+      "md5": "7870025f4bce06c3c56350ba44717426",
+      "md5_verified": true,
+      "decompressed_imem_bytes": 53248,
+      "decompressed_imem_sha256": "540921b41f81a053052a46cedc0f7fcf0d87851aaf7b4b07013dafcde467bd92",
+      "first_chunk_byte63_hex": "0x53"
+    },
+    {
+      "index": 44,
+      "name": "continuation_bootloader_program_tensorcore_smoothie_ghostlite_default.binarypb",
+      "category": "continuation_bootloader_tensorcore",
+      "size_bytes": 4184,
+      "sha256": "b0bf9ea4e353616223ff1cbd1b8f3a313416c14444514b7797067c89b520a988",
+      "md5": "01f1408c7e879c64bcdbbfa22a76f4ca",
+      "md5_verified": true,
+      "decompressed_imem_bytes": 53248,
+      "decompressed_imem_sha256": "540921b41f81a053052a46cedc0f7fcf0d87851aaf7b4b07013dafcde467bd92",
+      "first_chunk_byte63_hex": "0x53"
+    },
+    {
+      "index": 45,
+      "name": "continuation_bootloader_program_sparsecore_ghostlite_mpmd.binarypb",
+      "category": "continuation_bootloader_sparsecore",
+      "size_bytes": 678,
+      "sha256": "d29c6c55e588b0bbec8fbddded9b1b76826d822d7f4ca8736071a3200e77d516",
+      "md5": "f38af52c7e5aaf2c10a466841eab45f4",
+      "md5_verified": true,
+      "decompressed_imem_bytes": 1408,
+      "decompressed_imem_sha256": "bafa3d14123f8a16be2fa77e6f395ccb849a8f7979784928919027d4d1745fde",
+      "first_chunk_byte63_hex": "0x00"
+    },
+    {
+      "index": 46,
+      "name": "continuation_bootloader_program_sparsecore_ghostlite_inference.binarypb",
+      "category": "continuation_bootloader_sparsecore",
+      "size_bytes": 741,
+      "sha256": "dcf2a27a69a91cdada7a6af8aeacffc500fdd475cc26fe9b8f73302bd81f4420",
+      "md5": "1cb7831a5a26e3d43ae0c9e88685bfbf",
+      "md5_verified": true,
+      "decompressed_imem_bytes": 1536,
+      "decompressed_imem_sha256": "f409550c8ce5645e558c92a2640f343c6b95ba509cce20f1c689c27f17479a32",
+      "first_chunk_byte63_hex": "0x00"
+    },
+    {
+      "index": 47,
+      "name": "continuation_bootloader_program_sparsecore_ghostlite_megachip_tccontrol.binarypb",
+      "category": "continuation_bootloader_sparsecore",
+      "size_bytes": 759,
+      "sha256": "5513e1a789309599341da7438c475234a9f120ed2cb8770f250b9d3cc309cfd0",
+      "md5": "829006da72d495c5e9ca4331cc5aa576",
+      "md5_verified": true,
+      "decompressed_imem_bytes": 1536,
+      "decompressed_imem_sha256": "f409550c8ce5645e558c92a2640f343c6b95ba509cce20f1c689c27f17479a32",
+      "first_chunk_byte63_hex": "0x00"
+    },
+    {
+      "index": 48,
+      "name": "continuation_bootloader_program_sparsecore_ghostlite_legacy_sparse_core.binarypb",
+      "category": "continuation_bootloader_sparsecore",
+      "size_bytes": 706,
+      "sha256": "17981eabd1a5ef5ab94d770bc4559c04b02d0d21195bec1c4154f627e57873a9",
+      "md5": "d3bd4ad8e29e6d559a2c058cd97d5b32",
+      "md5_verified": true,
+      "decompressed_imem_bytes": 1408,
+      "decompressed_imem_sha256": "bafa3d14123f8a16be2fa77e6f395ccb849a8f7979784928919027d4d1745fde",
+      "first_chunk_byte63_hex": "0x00"
+    },
+    {
+      "index": 49,
+      "name": "continuation_bootloader_program_sparsecore_ghostlite_megachip.binarypb",
+      "category": "continuation_bootloader_sparsecore",
+      "size_bytes": 739,
+      "sha256": "1356b343d0dc2e678670c8fa9c5d94b3a568ba33cf052f841d929fb2316b1839",
+      "md5": "14406d2b3eb452a1586f1f4cbb1afd5b",
+      "md5_verified": true,
+      "decompressed_imem_bytes": 1536,
+      "decompressed_imem_sha256": "f409550c8ce5645e558c92a2640f343c6b95ba509cce20f1c689c27f17479a32",
+      "first_chunk_byte63_hex": "0x00"
+    },
+    {
+      "index": 50,
+      "name": "continuation_bootloader_program_sparsecore_ghostlite_default.binarypb",
+      "category": "continuation_bootloader_sparsecore",
+      "size_bytes": 737,
+      "sha256": "a7c41ac94e3995407430d54e6695380a1fd708cbf504621edadc1fc3c3d17749",
+      "md5": "d2f52fcc94b0d0e958322f22edb8758c",
+      "md5_verified": true,
+      "decompressed_imem_bytes": 1536,
+      "decompressed_imem_sha256": "f409550c8ce5645e558c92a2640f343c6b95ba509cce20f1c689c27f17479a32",
+      "first_chunk_byte63_hex": "0x00"
+    },
+    {
+      "index": 51,
+      "name": "continuation_bootloader_program_tensorcore_6acc60406_mpmd.binarypb",
+      "category": "continuation_bootloader_tensorcore",
+      "size_bytes": 2612,
+      "sha256": "771f348b5d4f1d22d25db7574e9b96def101b2a2f66842c44969e953b6f1e1ca",
+      "md5": "569dc4ee5ed70ea9852d796337705e75",
+      "md5_verified": true,
+      "decompressed_imem_bytes": 37888,
+      "decompressed_imem_sha256": "6881c4f18608984f0b60b39d90b9947f418aba6c545971433465e7c1f9c8800a",
+      "first_chunk_byte63_hex": "0x50"
+    },
+    {
+      "index": 52,
+      "name": "continuation_bootloader_program_tensorcore_6acc60406_megachip_tccontrol.binarypb",
+      "category": "continuation_bootloader_tensorcore",
+      "size_bytes": 3309,
+      "sha256": "0476a1c5c07609894eb36f9784eb7343823377c45d47ee53dede669e6b189b2b",
+      "md5": "a59a9d8e33316a20a9bef363b3af1012",
+      "md5_verified": true,
+      "decompressed_imem_bytes": 46592,
+      "decompressed_imem_sha256": "4a92cb5d056205beae0fe9b5ac715bd1ad85d08a9bdb913abb10615ea5c99fdb",
+      "first_chunk_byte63_hex": "0x50"
+    },
+    {
+      "index": 53,
+      "name": "continuation_bootloader_program_tensorcore_6acc60406_legacy.binarypb",
+      "category": "continuation_bootloader_tensorcore",
+      "size_bytes": 3285,
+      "sha256": "6474273529b3e15755a7f29103083bdae3127bbb9b9790a0dc81b50ec3858038",
+      "md5": "cdf80aa28033654e815a1ea15474bd19",
+      "md5_verified": true,
+      "decompressed_imem_bytes": 46592,
+      "decompressed_imem_sha256": "4a92cb5d056205beae0fe9b5ac715bd1ad85d08a9bdb913abb10615ea5c99fdb",
+      "first_chunk_byte63_hex": "0x50"
+    },
+    {
+      "index": 54,
+      "name": "continuation_bootloader_program_tensorcore_6acc60406_default.binarypb",
+      "category": "continuation_bootloader_tensorcore",
+      "size_bytes": 3287,
+      "sha256": "71ebfcacae6aaa46ce398d9cc3ba99b2e89cd7cfffcc500a55527ffe2a1b4733",
+      "md5": "b431e23286aac35eef8527390a20ee26",
+      "md5_verified": true,
+      "decompressed_imem_bytes": 46592,
+      "decompressed_imem_sha256": "4a92cb5d056205beae0fe9b5ac715bd1ad85d08a9bdb913abb10615ea5c99fdb",
+      "first_chunk_byte63_hex": "0x50"
+    },
+    {
+      "index": 55,
+      "name": "continuation_bootloader_program_tensorcore_smoothie_6acc60406_megachip_tccontrol.binarypb",
+      "category": "continuation_bootloader_tensorcore",
+      "size_bytes": 4674,
+      "sha256": "0778bd2b63ef49781727839b1bd01fcb2db18396e507fe571af7011852788fa8",
+      "md5": "cc0fbe3159c70a7e6968fdd3f60aa4b4",
+      "md5_verified": true,
+      "decompressed_imem_bytes": 64512,
+      "decompressed_imem_sha256": "6f3a381755d4b891c98e8c11454f7e6423fea1beec0b94928c82ea50a3de8664",
+      "first_chunk_byte63_hex": "0x50"
+    },
+    {
+      "index": 56,
+      "name": "continuation_bootloader_program_tensorcore_smoothie_6acc60406_legacy.binarypb",
+      "category": "continuation_bootloader_tensorcore",
+      "size_bytes": 4650,
+      "sha256": "cf3f59dddf7e7b88d64eae1f6950ea3b36d4b266a27f86c71637cbfc8a421ad4",
+      "md5": "535222d3106351053ba9c740c11d3c8d",
+      "md5_verified": true,
+      "decompressed_imem_bytes": 64512,
+      "decompressed_imem_sha256": "6f3a381755d4b891c98e8c11454f7e6423fea1beec0b94928c82ea50a3de8664",
+      "first_chunk_byte63_hex": "0x50"
+    },
+    {
+      "index": 57,
+      "name": "continuation_bootloader_program_tensorcore_smoothie_6acc60406_default.binarypb",
+      "category": "continuation_bootloader_tensorcore",
+      "size_bytes": 4652,
+      "sha256": "026f6820ef0e6840cf0c801a941e80a71720cd1223a414d515c5ae0f4784a031",
+      "md5": "7c79e00dd8c3fc25be25f98ee4659677",
+      "md5_verified": true,
+      "decompressed_imem_bytes": 64512,
+      "decompressed_imem_sha256": "6f3a381755d4b891c98e8c11454f7e6423fea1beec0b94928c82ea50a3de8664",
+      "first_chunk_byte63_hex": "0x50"
+    },
+    {
+      "index": 58,
+      "name": "continuation_bootloader_program_sparsecore_6acc60406_mpmd.binarypb",
+      "category": "continuation_bootloader_sparsecore",
+      "size_bytes": 682,
+      "sha256": "df0bd735b94e780a3a03359dcde69338a459dbaa8e932391a50c8b138064144d",
+      "md5": "34f8cdb7e5c5546c2d6d9ff3c55ad395",
+      "md5_verified": true,
+      "decompressed_imem_bytes": 1472,
+      "decompressed_imem_sha256": "c59da42eefa0f754ba0556456a0b79485172b87ac3dd0aedcea0cb3a960c503c",
+      "first_chunk_byte63_hex": "0x00"
+    },
+    {
+      "index": 59,
+      "name": "continuation_bootloader_program_sparsecore_6acc60406_megachip_tccontrol.binarypb",
+      "category": "continuation_bootloader_sparsecore",
+      "size_bytes": 737,
+      "sha256": "8d48d83e24efc2785ebb931e52de3a962b6874c0658ce50d9180849cb7d025dc",
+      "md5": "04cdabf1dfa425f1496afd0c61597fd0",
+      "md5_verified": true,
+      "decompressed_imem_bytes": 1536,
+      "decompressed_imem_sha256": "0538b6a461b60f050fe9995f1efb5881514b1012128adad7da076a54b3af43ee",
+      "first_chunk_byte63_hex": "0x00"
+    },
+    {
+      "index": 60,
+      "name": "continuation_bootloader_program_sparsecore_6acc60406_legacy_sparse_core.binarypb",
+      "category": "continuation_bootloader_sparsecore",
+      "size_bytes": 710,
+      "sha256": "4c8ca72312cfb559c2eacea6b68a6ff0df067bac1b1195f9befb417d264c3c10",
+      "md5": "80d11747d633ef5508d375f54bc0e330",
+      "md5_verified": true,
+      "decompressed_imem_bytes": 1472,
+      "decompressed_imem_sha256": "c59da42eefa0f754ba0556456a0b79485172b87ac3dd0aedcea0cb3a960c503c",
+      "first_chunk_byte63_hex": "0x00"
+    },
+    {
+      "index": 61,
+      "name": "continuation_bootloader_program_sparsecore_6acc60406_default.binarypb",
+      "category": "continuation_bootloader_sparsecore",
+      "size_bytes": 715,
+      "sha256": "d2835a18cafa814e2f90123ead94a9090d77c9f951ee492ded3112423566c615",
+      "md5": "561faea71bb9593de0818894b180e511",
+      "md5_verified": true,
+      "decompressed_imem_bytes": 1536,
+      "decompressed_imem_sha256": "0538b6a461b60f050fe9995f1efb5881514b1012128adad7da076a54b3af43ee",
+      "first_chunk_byte63_hex": "0x00"
+    },
+    {
+      "index": 62,
+      "name": "current_tpu_runtime_abi.binarypb",
+      "category": "runtime_abi_and_platform_configs",
+      "size_bytes": 972,
+      "sha256": "813f6c4c3c933d0301fbca3aa15db1da20fa6bbaa73f7a2a7848faa380d5f3a8",
+      "md5": "c62452e068551fca4a6f20ccbc354d72",
+      "md5_verified": true
+    },
+    {
+      "index": 63,
+      "name": "deepsea_compiler_hash.txt",
+      "category": "templates_and_route_tables",
+      "size_bytes": 64,
+      "sha256": "6340c6ab94b5ad3f92e9057bc807e8fd4e7e43f372b142c9e8a5bd4f58a2967b",
+      "md5": "fdbdfd939f20065948a62fdc4733cda7",
+      "md5_verified": true
+    },
+    {
+      "index": 64,
+      "name": "hlo_dump_ui_bin_sanitized.js.zst",
+      "category": "templates_and_route_tables",
+      "size_bytes": 44475,
+      "sha256": "c528b7a01bdc588933c5f5ee5c6e57b407fa77121c51d9adceb9a8c6f2826de1",
+      "md5": "9405c730ae64b2ea707725e734be76c1",
+      "md5_verified": true
+    },
+    {
+      "index": 65,
+      "name": "hlo_dump_style.css.zst",
+      "category": "templates_and_route_tables",
+      "size_bytes": 3003,
+      "sha256": "48e28f45607222a390d22b18aa7e0dea212937748579ee6c96ba8271458f4b05",
+      "md5": "f5af053bbd3584a21c7d51e8745911bd",
+      "md5_verified": true
+    },
+    {
+      "index": 66,
+      "name": "hlo_dump_template.html.zst",
+      "category": "templates_and_route_tables",
+      "size_bytes": 1179,
+      "sha256": "73f91d7586f6af3a53955d4030f738318c7ffe2aa2a0d862d23abe91f4856f65",
+      "md5": "9a24974f41bb4bb7046958d34450d50d",
+      "md5_verified": true
+    },
+    {
+      "index": 67,
+      "name": "accuracy_table_dragonfish.binarypb",
+      "category": "templates_and_route_tables",
+      "size_bytes": 2647,
+      "sha256": "ea8a478ebb3cb01dc21c232c006bd5d8fa84792586db7dbe5b31907b4ebbb7a6",
+      "md5": "911785ba36b46867e0ba51060489c45c",
+      "md5_verified": true
+    },
+    {
+      "index": 68,
+      "name": "accuracy_table_6acc60406.binarypb",
+      "category": "templates_and_route_tables",
+      "size_bytes": 2791,
+      "sha256": "fc3696e49d28a9ab34fb10be39532e2628b1630a5a678a78f611479bb5f206bb",
+      "md5": "1833a8569ae702b53c895def5551338b",
+      "md5_verified": true
+    },
+    {
+      "index": 69,
+      "name": "accuracy_table_ghostlite.binarypb",
+      "category": "templates_and_route_tables",
+      "size_bytes": 2791,
+      "sha256": "e9958084b9c9f3188ae2bba0975c0a9eb365c4d606d0286eb25b4301bc4d64ca",
+      "md5": "375089087e2e266aa9743d87c13d5077",
+      "md5_verified": true
+    },
+    {
+      "index": 70,
+      "name": "accuracy_table_jellyfish.binarypb",
+      "category": "templates_and_route_tables",
+      "size_bytes": 2647,
+      "sha256": "cec8018a8b47b588f897aad5db7d0381c32c834ed27626eac77d5621dd89136c",
+      "md5": "290a11836a73661b1d7d5a409a955319",
+      "md5_verified": true
+    },
+    {
+      "index": 71,
+      "name": "accuracy_table_pufferfish.binarypb",
+      "category": "templates_and_route_tables",
+      "size_bytes": 2647,
+      "sha256": "c39d4e6ee635ceb21cd0dc19ef0bb806b6e77cc40f5765fc31cc702209bdd9cd",
+      "md5": "d73aea2739f3392854b57efbf869ec00",
+      "md5_verified": true
+    },
+    {
+      "index": 72,
+      "name": "accuracy_table_viperfish.binarypb",
+      "category": "templates_and_route_tables",
+      "size_bytes": 2676,
+      "sha256": "36e407af4a0e2892e9a3bfb48738e3aba4e4948952ebd683caf55002e0faaf44",
+      "md5": "f02825c96e49af39f8ef745f6f233bc8",
+      "md5_verified": true
+    },
+    {
+      "index": 73,
+      "name": "architectural_resources.binarypb",
+      "category": "architectural_resources",
+      "size_bytes": 13489,
+      "sha256": "16f0e1fd5a48025773a128d59ef32df7357c114532ba2ba9d28c8eed87c1469b",
+      "md5": "8da2c44ba6dbf3979c452348f58dbc45",
+      "md5_verified": true
+    },
+    {
+      "index": 74,
+      "name": "vfc_pf_csrs.br",
+      "category": "gcsr_defaults_brotli",
+      "size_bytes": 2735,
+      "sha256": "83bf09c537f167a4fd895f2eeb7ac009df309678625c9774ccc9436bae3176ce",
+      "md5": "b7d9ef946fe1d211830f1b61a9e38bed",
+      "md5_verified": true
+    },
+    {
+      "index": 75,
+      "name": "vfc_error_collector_error_sources.br",
+      "category": "error_sources_brotli",
+      "size_bytes": 53654,
+      "sha256": "d90475560ad3c64b2ebb57aee9b86f7bac0cc9e29a91a453d6ed10c252af3a52",
+      "md5": "3f63c5e52a7fe6ab0a5d70d97b1463dd",
+      "md5_verified": true
+    },
+    {
+      "index": 76,
+      "name": "gfc_error_collector_error_sources.br",
+      "category": "error_sources_brotli",
+      "size_bytes": 72228,
+      "sha256": "b4e1c264e3fae78f1a0880e5a878261be0f5fa34bbf29aef35d5a1fcec376a86",
+      "md5": "ce66dc0fce10a04f6d9220bf597e278b",
+      "md5_verified": true
+    },
+    {
+      "index": 77,
+      "name": "gfc_pf_csrs.br",
+      "category": "gcsr_defaults_brotli",
+      "size_bytes": 1745,
+      "sha256": "57554ceac689dc3b43afd5a1f3ec2a73d39b17537936584127d83de035acae9a",
+      "md5": "bb49ff5f98b28daaa25c12477a213e18",
+      "md5_verified": true
+    },
+    {
+      "index": 78,
+      "name": "architectural_resources.binarypb",
+      "category": "architectural_resources",
+      "size_bytes": 5936,
+      "sha256": "11c450f35b0cb38330d5998466b2a6b6dead8009664b1ec1884b3f23dafa6023",
+      "md5": "13622e7cd16b919ed1b8fbddee375db9",
+      "md5_verified": true
+    },
+    {
+      "index": 79,
+      "name": "architectural_resources.binarypb",
+      "category": "architectural_resources",
+      "size_bytes": 7317,
+      "sha256": "7e48e055cf796ba36ed6217270f443bd6739796c6409c663abad654a810e6d3b",
+      "md5": "85fe7ec341f6678ecfdf6b5b42b2c2fc",
+      "md5_verified": true
+    },
+    {
+      "index": 80,
+      "name": "glc_pf_csrs.br",
+      "category": "gcsr_defaults_brotli",
+      "size_bytes": 2376,
+      "sha256": "6267586f31c3b13423ae9a3d7ca2bd0f08261009b7402a48c8feedd09127600c",
+      "md5": "dd5abe81e8d4f1a09650cc9aa954318b",
+      "md5_verified": true
+    },
+    {
+      "index": 81,
+      "name": "glc_error_collector_error_sources.br",
+      "category": "error_sources_brotli",
+      "size_bytes": 42694,
+      "sha256": "787fa8890a4fd7c455bf0720d2fe747c11e0b8d016520ec5c033ecd32d9cb3f7",
+      "md5": "66ee9a4afa21365fefc30fc4b793964e",
+      "md5_verified": true
+    },
+    {
+      "index": 82,
+      "name": "architectural_resources.binarypb",
+      "category": "architectural_resources",
+      "size_bytes": 3043,
+      "sha256": "f0369fa722ffb93f57f45f6ce446fe9d78083c30fbc4602541339c51eae882dc",
+      "md5": "2f51f7efd2795f28307741e68aade323",
+      "md5_verified": true
+    },
+    {
+      "index": 83,
+      "name": "vlc_pf_csrs.br",
+      "category": "gcsr_defaults_brotli",
+      "size_bytes": 608,
+      "sha256": "31745905570b7647f2c7241414596e776b9bb94328391680040206cd84f539cd",
+      "md5": "463ad3116f1d7b122347b67494cc16b7",
+      "md5_verified": true
+    },
+    {
+      "index": 84,
+      "name": "vlc_error_collector_error_sources.br",
+      "category": "error_sources_brotli",
+      "size_bytes": 18602,
+      "sha256": "f519e0b9abd4fcce2525f409d12b0906e7136f91e3580c4ba4f77266fdfe3bfd",
+      "md5": "e1d58c98131d7ad6df4e67b52929fc43",
+      "md5_verified": true
+    },
+    {
+      "index": 85,
+      "name": "8x8x8.binarypb.compressed",
+      "category": "templates_and_route_tables",
+      "size_bytes": 5914,
+      "sha256": "82615d06b80fc92b4cf9572e241183ea0e781c98c36a6b7f5fafd8eab1de11c1",
+      "md5": "864be4565638a20f473dd4f28c81a56a",
+      "md5_verified": true
+    },
+    {
+      "index": 86,
+      "name": "8x8x16_twisted.binarypb.compressed",
+      "category": "templates_and_route_tables",
+      "size_bytes": 18070,
+      "sha256": "fff49ea5ed868f888a055f9fcf2d4cdd683b197acf3e0772c7cf69a79359e087",
+      "md5": "2c29a7ef96f880e387a5a7f1944edb26",
+      "md5_verified": true
+    },
+    {
+      "index": 87,
+      "name": "8x16x16_twisted.binarypb.compressed",
+      "category": "templates_and_route_tables",
+      "size_bytes": 28624,
+      "sha256": "e7aee63af3463d771e6030828277e61b154a91e8bb7d3f4aed8af98f3dcc19a7",
+      "md5": "e12662f9e2c4ca2e6bcfd2f753b33150",
+      "md5_verified": true
+    },
+    {
+      "index": 88,
+      "name": "4x8x8_twisted.binarypb.compressed",
+      "category": "templates_and_route_tables",
+      "size_bytes": 8078,
+      "sha256": "a0ab97ee74c2e08bbbb63030c377c6d51180179f9e7009da5c26501f01ce9a95",
+      "md5": "c9475f8668d9677925dc0d29c33bd35a",
+      "md5_verified": true
+    },
+    {
+      "index": 89,
+      "name": "4x8x8.binarypb.compressed",
+      "category": "templates_and_route_tables",
+      "size_bytes": 4693,
+      "sha256": "a1eb18a0dd4bc8306a0a04ff53e7d69fad9172cd51593781ac9222388924cb2f",
+      "md5": "800414ee41bc2f0807fa236c9fd6793a",
+      "md5_verified": true
+    },
+    {
+      "index": 90,
+      "name": "4x4x8_twisted.binarypb.compressed",
+      "category": "templates_and_route_tables",
+      "size_bytes": 5099,
+      "sha256": "75a32db62226a36e42b48cba433f2a9b68c55b04cf73560a32ea1d087cdb9832",
+      "md5": "aa94fd86dfc22e9b5e80adc7cdc05f9a",
+      "md5_verified": true
+    },
+    {
+      "index": 91,
+      "name": "4x4x8.binarypb.compressed",
+      "category": "templates_and_route_tables",
+      "size_bytes": 3297,
+      "sha256": "7208f510525dfda53aa16c38594ba1b4603122fa077f28421ca6ce3ac65dfc9c",
+      "md5": "448f04dddaec6f01f21f5668e16342b8",
+      "md5_verified": true
+    },
+    {
+      "index": 92,
+      "name": "4x4x4.binarypb.compressed",
+      "category": "templates_and_route_tables",
+      "size_bytes": 2339,
+      "sha256": "2ce36ed0845356b18a7467dbfabd9c1f7269bcfdc0169b13c739fdee01408197",
+      "md5": "c574d3f29837ff3cb0c376d0b868c708",
+      "md5_verified": true
+    },
+    {
+      "index": 93,
+      "name": "4x4x16.binarypb.compressed",
+      "category": "templates_and_route_tables",
+      "size_bytes": 4445,
+      "sha256": "58238dabd4bcca1e3c039e50dfe7f01afe7f178f8966b44488572d95e1a676b7",
+      "md5": "fff36057914c759d05397f14dfb73010",
+      "md5_verified": true
+    },
+    {
+      "index": 94,
+      "name": "4x4x12.binarypb.compressed",
+      "category": "templates_and_route_tables",
+      "size_bytes": 3951,
+      "sha256": "c305077530f86404544b3f39eefcd9ac193ff16809f0a996f6937c6a23a6338f",
+      "md5": "adfdc10c85b0e307138026bf8324823f",
+      "md5_verified": true
+    },
+    {
+      "index": 95,
+      "name": "20x20x20.binarypb.compressed",
+      "category": "templates_and_route_tables",
+      "size_bytes": 22233,
+      "sha256": "e86c8b511ab8b631b3ecb341ab470707625d7e04d0868a0a5f290ff5bbcab122",
+      "md5": "855b883c8d833bc1991d3495825975b4",
+      "md5_verified": true
+    },
+    {
+      "index": 96,
+      "name": "16x16x32_twisted.binarypb.compressed",
+      "category": "templates_and_route_tables",
+      "size_bytes": 58125,
+      "sha256": "4fd04ae3ac874424908674090f7718807d640e397aa6daba963e4e3d4793f66b",
+      "md5": "64a0c36b12ba0a24a184aa96afd8c4ea",
+      "md5_verified": true
+    },
+    {
+      "index": 97,
+      "name": "16x16x16.binarypb.compressed",
+      "category": "templates_and_route_tables",
+      "size_bytes": 15016,
+      "sha256": "3e44126e7689932f40a1ad039f0fe98acf244632e033a52500f1721eed6f9a75",
+      "md5": "8658623e5b2b55345567f4952e571b61",
+      "md5_verified": true
+    },
+    {
+      "index": 98,
+      "name": "12x24x24_twisted.binarypb.compressed",
+      "category": "templates_and_route_tables",
+      "size_bytes": 55192,
+      "sha256": "1d29100d6ef7cc7a86e0118646e6ce28d63bc1b2828aba8199974e7d83fb32f8",
+      "md5": "a38b71fa94b47ddb8e2ddb135677c2c6",
+      "md5_verified": false
+    },
+    {
+      "index": 99,
+      "name": "12x12x24_twisted.binarypb.compressed",
+      "category": "templates_and_route_tables",
+      "size_bytes": 35549,
+      "sha256": "9e0153931a6355e9fa89c93462fcefeba8aa19cd88127960c7cf7d1bcab51ea0",
+      "md5": "55ea695b80f8470d97a507993ee6f071",
+      "md5_verified": true
+    },
+    {
+      "index": 100,
+      "name": "12x12x12.binarypb.compressed",
+      "category": "templates_and_route_tables",
+      "size_bytes": 9844,
+      "sha256": "97aee5aecf1bd787c9dbaaff71491a043221e8fa24009710e92b6565be1062a3",
+      "md5": "d6b8efa79b623cfd9455458a9ef35487",
+      "md5_verified": true
+    },
+    {
+      "index": 101,
+      "name": "8x16x16_twisted.binarypb.compressed",
+      "category": "templates_and_route_tables",
+      "size_bytes": 32851,
+      "sha256": "c180d9e871ea1a39f425b754fb65a6d8ee01295b1b93f360a053299857a3ece9",
+      "md5": "2fa00d5f6f09b8443f14c9969f697a02",
+      "md5_verified": true
+    },
+    {
+      "index": 102,
+      "name": "4x8x8_twisted.binarypb.compressed",
+      "category": "templates_and_route_tables",
+      "size_bytes": 9142,
+      "sha256": "c19d6ffecce4d15e0463b5cdb4b0d62ac5e9acc510d5e745debd3d44e65bf944",
+      "md5": "fd89376894f15fd204cf7e1438f369e2",
+      "md5_verified": true
+    },
+    {
+      "index": 103,
+      "name": "4x8x8.binarypb.compressed",
+      "category": "templates_and_route_tables",
+      "size_bytes": 4329,
+      "sha256": "d6886f2032fc04869fde5072531d1c5563094a0f3b34ab7570e4426c6fe32d6a",
+      "md5": "fb40e6411e60f157a40f164151aee181",
+      "md5_verified": true
+    },
+    {
+      "index": 104,
+      "name": "4x4x4.binarypb.compressed",
+      "category": "templates_and_route_tables",
+      "size_bytes": 2107,
+      "sha256": "d4d5ced1826988b97cce28910dac1a57afe01dcd581eba898e4eddc18ab3375b",
+      "md5": "d7fa31dfb50cabaf49d3df3fb420953f",
+      "md5_verified": true
+    },
+    {
+      "index": 105,
+      "name": "12x24x24_twisted.binarypb.compressed",
+      "category": "templates_and_route_tables",
+      "size_bytes": 61493,
+      "sha256": "64136dec94b8d73909bf8c55ea83e46b6195bab7fe64ee2a1dbada6b624175ec",
+      "md5": "cde2fc4070bb3af598e3840cc410acbe",
+      "md5_verified": true
+    },
+    {
+      "index": 106,
+      "name": "8x8x16_twisted.binarypb.compressed",
+      "category": "templates_and_route_tables",
+      "size_bytes": 13273,
+      "sha256": "6d5e01f651e23f96f6b78e1cc6eaf21b0ded285d1f4b8564ccd73a31ff007212",
+      "md5": "75812b575b75617176abb2509931405f",
+      "md5_verified": true
+    },
+    {
+      "index": 107,
+      "name": "8x16x16_twisted.binarypb.compressed",
+      "category": "templates_and_route_tables",
+      "size_bytes": 22555,
+      "sha256": "6fd71b164051322069ad2626aae6378eaaef8741b84d1678440e89ba4faea3d7",
+      "md5": "db63b4d1ec52416975156997129aa5ff",
+      "md5_verified": true
+    },
+    {
+      "index": 108,
+      "name": "4x8x8_twisted.binarypb.compressed",
+      "category": "templates_and_route_tables",
+      "size_bytes": 7220,
+      "sha256": "652d4b86c92f4fea0d98926794ecb2effe53a3f44ccb31022807482f2e10e9bf",
+      "md5": "9a169c8eadec871b1a843343e8ec03c6",
+      "md5_verified": true
+    },
+    {
+      "index": 109,
+      "name": "4x8x8.binarypb.compressed",
+      "category": "templates_and_route_tables",
+      "size_bytes": 2973,
+      "sha256": "02d0a0bc22a0f0edf3d534c46fe8aaa0dcac485228a5715a2514f97c0c12b710",
+      "md5": "d9f47679e77ec28658d2875a9652f8f3",
+      "md5_verified": true
+    },
+    {
+      "index": 110,
+      "name": "4x4x8_twisted.binarypb.compressed",
+      "category": "templates_and_route_tables",
+      "size_bytes": 4429,
+      "sha256": "4ff130b72af69526dc9cb20b241350b323b76259bed2de6b4bc39c01406df4ab",
+      "md5": "6aa449b052b663d0445bcf84e14bac01",
+      "md5_verified": true
+    },
+    {
+      "index": 111,
+      "name": "4x4x8.binarypb.compressed",
+      "category": "templates_and_route_tables",
+      "size_bytes": 2240,
+      "sha256": "c7827617625cd47ec82e2c93163b2a1d3caec435d600a8c8164b96c96eb41fee",
+      "md5": "8ba42bcea5ae91406edce836a1f80b07",
+      "md5_verified": true
+    },
+    {
+      "index": 112,
+      "name": "4x4x4.binarypb.compressed",
+      "category": "templates_and_route_tables",
+      "size_bytes": 1758,
+      "sha256": "0813a227c15097db6aa0831f916a5cf96faa18d9aa9cb887ff7dcc4d3d4a4409",
+      "md5": "dad81f975c2f59cbfee45f6ac815de39",
+      "md5_verified": true
+    },
+    {
+      "index": 113,
+      "name": "4x4x16.binarypb.compressed",
+      "category": "templates_and_route_tables",
+      "size_bytes": 3146,
+      "sha256": "4eebe8daa20746eac48a1c68d00238a2aa19bb0903b28010c0cf26a2124c7c4e",
+      "md5": "e1f466cce242dce906500fd13aa5ccc3",
+      "md5_verified": true
+    },
+    {
+      "index": 114,
+      "name": "4x4x12.binarypb.compressed",
+      "category": "templates_and_route_tables",
+      "size_bytes": 2746,
+      "sha256": "86454ddd0e6cb4e55591b81283cfd8a2a95ad64e0b9727eb68303809add84d61",
+      "md5": "61c5cc23678fe2bfb66eca92988147f1",
+      "md5_verified": true
+    },
+    {
+      "index": 115,
+      "name": "16x16x32_twisted.binarypb.compressed",
+      "category": "templates_and_route_tables",
+      "size_bytes": 36603,
+      "sha256": "857542028538097ce1eeab5ae7ae11a964c306a2a580a2bcf836852382a77417",
+      "md5": "c0aa1ee73e298ea71e68a16dc63877eb",
+      "md5_verified": true
+    },
+    {
+      "index": 116,
+      "name": "12x24x24_twisted.binarypb.compressed",
+      "category": "templates_and_route_tables",
+      "size_bytes": 41267,
+      "sha256": "41df9dc4a522f4cf60c9555d75ba97234ae9a8940697a0686d68d883e0ec8fae",
+      "md5": "0309cac505583da04f6c3b1eae9a09ff",
+      "md5_verified": true
+    },
+    {
+      "index": 117,
+      "name": "12x12x24_twisted.binarypb.compressed",
+      "category": "templates_and_route_tables",
+      "size_bytes": 23435,
+      "sha256": "2b2fd7505ff3cb4f1e2e2e7260433346a3e259a0621064812498a465c866f041",
+      "md5": "7ae89f29d123eb85926f2882321f691d",
+      "md5_verified": true
+    },
+    {
+      "index": 118,
+      "name": "6acc60406_chip_configs_mpmd.binarypb",
+      "category": "chip_configs",
+      "size_bytes": 1977,
+      "sha256": "d19925cfc49271f1e0d55b141cef087496c0d7e88f632762e38dd4979ee49e30",
+      "md5": "e3ae9924bc6489eeab00f1e5af7a5bfa",
+      "md5_verified": true
+    },
+    {
+      "index": 119,
+      "name": "6acc60406_chip_configs_legacy.binarypb",
+      "category": "chip_configs",
+      "size_bytes": 2040,
+      "sha256": "b1b971f85ef75ad669865c40d228464e5d216907246f9d78586ba608593bd689",
+      "md5": "f3957c738077c3f4eee2ad4d56d80c89",
+      "md5_verified": true
+    },
+    {
+      "index": 120,
+      "name": "ghostlite_chip_configs_mpmd.binarypb",
+      "category": "chip_configs",
+      "size_bytes": 1312,
+      "sha256": "1c6a3e0ddb5674dfa7d9e398815fb9b81b802b17568525008a44db1bb2f94605",
+      "md5": "e6490a24a60ec21d343fd69525adb18c",
+      "md5_verified": true
+    },
+    {
+      "index": 121,
+      "name": "ghostlite_chip_configs_legacy.binarypb",
+      "category": "chip_configs",
+      "size_bytes": 1356,
+      "sha256": "0cd9d968e069fe462531461741e266568c5abc411298fb9fe4de7f066ec476b9",
+      "md5": "583f894cfe015b9366fb95d71f4872bc",
+      "md5_verified": true
+    },
+    {
+      "index": 122,
+      "name": "viperfish_chip_configs_mpmd.binarypb",
+      "category": "chip_configs",
+      "size_bytes": 1463,
+      "sha256": "59f68558205e69ca8f084a249abd525e379b56ef91eca2111eac94dabacc2058",
+      "md5": "ccaf503c5a1b00d0ed20c6200755bbf8",
+      "md5_verified": true
+    },
+    {
+      "index": 123,
+      "name": "viperfish_chip_configs_legacy_sparse_core.binarypb",
+      "category": "chip_configs",
+      "size_bytes": 1334,
+      "sha256": "77ca844b4aa1ccaccc0fb854b101b6a2fa086b86ac1596fd1eb84c930a08c8bf",
+      "md5": "6ac2026b5c9977ce69f3447bb04c7244",
+      "md5_verified": true
+    },
+    {
+      "index": 124,
+      "name": "viperfish_chip_configs_legacy.binarypb",
+      "category": "chip_configs",
+      "size_bytes": 1542,
+      "sha256": "4da72e71afaa480636d7b91e24a59e1f69667857dc363bce932d20da198901fd",
+      "md5": "bfd9624657b70be9f57e74d09ac770f4",
+      "md5_verified": true
+    },
+    {
+      "index": 125,
+      "name": "viperfish_lite_chip_configs_default.binarypb",
+      "category": "chip_configs",
+      "size_bytes": 627,
+      "sha256": "2b4aee91612c4770ad0505673c49c99fd139acfa8b2c63a7769cc8d0426ac0d9",
+      "md5": "4fd0de61aceee49efd4317f6eb28362d",
+      "md5_verified": true
+    },
+    {
+      "index": 126,
+      "name": "pufferfish_lite_chip_configs_default.binarypb",
+      "category": "chip_configs",
+      "size_bytes": 679,
+      "sha256": "dfc7830a26d60d63e9c92b8ad16844ec4e38347a41ac814f2efb00f750184f04",
+      "md5": "da7eec53efd59e854649ae1a081a9ae1",
+      "md5_verified": true
+    },
+    {
+      "index": 127,
+      "name": "pufferfish_chip_configs_megacore.binarypb",
+      "category": "chip_configs",
+      "size_bytes": 963,
+      "sha256": "52a05592c811eb7902735b230feb39670f3f5d44c256cab3d8ba2e00b29a58a3",
+      "md5": "489556029627c3267c8b7156a7fb53d8",
+      "md5_verified": true
+    },
+    {
+      "index": 128,
+      "name": "pufferfish_chip_configs_legacy.binarypb",
+      "category": "chip_configs",
+      "size_bytes": 1014,
+      "sha256": "17bee87eb8d493ca2422a8d9e8e5b36d96afb7477e741fb7357e149f97223d1d",
+      "md5": "d921e6e5dc1f07537fc2d5f03fc4dc39",
+      "md5_verified": true
+    },
+    {
+      "index": 129,
+      "name": "jellyfish_chip_configs_default.binarypb",
+      "category": "chip_configs",
+      "size_bytes": 865,
+      "sha256": "61c84f08dc548540f6c4cd80c58c0a3602d097aa657a838717695ba6a02e280c",
+      "md5": "5af1b034164b8ba4f6694386eb1c9ff8",
+      "md5_verified": true
+    },
+    {
+      "index": 130,
+      "name": "dragonfish_chip_configs_default.binarypb",
+      "category": "chip_configs",
+      "size_bytes": 935,
+      "sha256": "dd3dec35cf8c2513d4965188acc41a57edd58fbab23ee716622fe4ac4553711d",
+      "md5": "ce0e2b97bb4d108c6cc0c61f0d8cbd7f",
+      "md5_verified": true
+    },
+    {
+      "index": 131,
+      "name": "6acc60406_chip_configs_inference.binarypb",
+      "category": "chip_configs",
+      "size_bytes": 1976,
+      "sha256": "ba1098f3d5451a49098148f52fd54ba14739d0c976665176f6ac5e4f66e2705c",
+      "md5": "f7a22db9f5fc4781c97ce58785cd694e",
+      "md5_verified": true
+    },
+    {
+      "index": 132,
+      "name": "ghostlite_chip_configs_inference.binarypb",
+      "category": "chip_configs",
+      "size_bytes": 1313,
+      "sha256": "439bf06afb377679b3509fb2a5505b2223ce184adef3225772bfd4374894127f",
+      "md5": "39684954614b7340b1491c1de4c82c11",
+      "md5_verified": true
+    },
+    {
+      "index": 133,
+      "name": "viperfish_chip_configs_inference.binarypb",
+      "category": "chip_configs",
+      "size_bytes": 1464,
+      "sha256": "22a593d27c32841573a69ef14a4e37ebc7f4715b5531aad7c772594b3d55df4d",
+      "md5": "7d34e4aa95babdf3809d3e7b447a30ad",
+      "md5_verified": true
+    },
+    {
+      "index": 134,
+      "name": "viperfish_lite_chip_configs_inference.binarypb",
+      "category": "chip_configs",
+      "size_bytes": 586,
+      "sha256": "62a64a593bda3bc97484d690baff54e6b4a39488af9683f0849b8f249d455edd",
+      "md5": "fe9734f4a6e231d6e2af643a34e7e357",
+      "md5_verified": true
+    },
+    {
+      "index": 135,
+      "name": "pufferfish_lite_chip_configs_inference.binarypb",
+      "category": "chip_configs",
+      "size_bytes": 646,
+      "sha256": "13e23c9911a978ee8a2a945e2c31df6125ec5990a95e897a75f0dbafa5dbd39b",
+      "md5": "92f342d82818b97770398444c0a95785",
+      "md5_verified": true
+    },
+    {
+      "index": 136,
+      "name": "pufferfish_chip_configs_megacore_inference.binarypb",
+      "category": "chip_configs",
+      "size_bytes": 804,
+      "sha256": "8b236a2b622b1683ef024978517274ef96f8abea825c760ab336d8e6f55f2c8c",
+      "md5": "df863b1017dddefc5e80993ca97da1c7",
+      "md5_verified": true
+    },
+    {
+      "index": 137,
+      "name": "pufferfish_chip_configs_legacy_inference.binarypb",
+      "category": "chip_configs",
+      "size_bytes": 829,
+      "sha256": "865ce083bdc778345a702dd7b0ac2ac4333ae6853b44a3276fa18e30f6812691",
+      "md5": "fc1f420c2aa7b2b98c84bd6e888f38dd",
+      "md5_verified": true
+    },
+    {
+      "index": 138,
+      "name": "pufferfish_chip_configs_inference.binarypb",
+      "category": "chip_configs",
+      "size_bytes": 829,
+      "sha256": "865ce083bdc778345a702dd7b0ac2ac4333ae6853b44a3276fa18e30f6812691",
+      "md5": "fc1f420c2aa7b2b98c84bd6e888f38dd",
+      "md5_verified": true
+    },
+    {
+      "index": 139,
+      "name": "jellyfish_chip_configs_inference.binarypb",
+      "category": "chip_configs",
+      "size_bytes": 755,
+      "sha256": "866af32fc6c01b4c69418c7ff55feb10595faa90b1b9bdfb6c9f60cd1d059164",
+      "md5": "95642acec9c5ff0455a1c2369d4e30fd",
+      "md5_verified": true
+    },
+    {
+      "index": 140,
+      "name": "dragonfish_chip_configs_inference.binarypb",
+      "category": "chip_configs",
+      "size_bytes": 825,
+      "sha256": "111945034367ef3465041e1caba1048dd62e01024285d8f9ff6eb721d6e3594c",
+      "md5": "c2936dd3b49f5906359608660bdf6b4f",
+      "md5_verified": true
+    },
+    {
+      "index": 141,
+      "name": "6acc60406_chip_configs_legacy.binarypb",
+      "category": "chip_configs",
+      "size_bytes": 2040,
+      "sha256": "b1b971f85ef75ad669865c40d228464e5d216907246f9d78586ba608593bd689",
+      "md5": "f3957c738077c3f4eee2ad4d56d80c89",
+      "md5_verified": true
+    },
+    {
+      "index": 142,
+      "name": "ghostlite_chip_configs_legacy.binarypb",
+      "category": "chip_configs",
+      "size_bytes": 1356,
+      "sha256": "0cd9d968e069fe462531461741e266568c5abc411298fb9fe4de7f066ec476b9",
+      "md5": "583f894cfe015b9366fb95d71f4872bc",
+      "md5_verified": true
+    },
+    {
+      "index": 143,
+      "name": "viperfish_chip_configs_legacy.binarypb",
+      "category": "chip_configs",
+      "size_bytes": 1542,
+      "sha256": "4da72e71afaa480636d7b91e24a59e1f69667857dc363bce932d20da198901fd",
+      "md5": "bfd9624657b70be9f57e74d09ac770f4",
+      "md5_verified": true
+    },
+    {
+      "index": 144,
+      "name": "pufferfish_chip_configs_legacy_dense.binarypb",
+      "category": "chip_configs",
+      "size_bytes": 888,
+      "sha256": "9d66299d741b6467ee69b2dd3f98ed0209dffe4535b847b3bfeed28852c2a62d",
+      "md5": "e56162164385c08742165053998596a0",
+      "md5_verified": true
+    },
+    {
+      "index": 145,
+      "name": "pufferfish_chip_configs_legacy.binarypb",
+      "category": "chip_configs",
+      "size_bytes": 1014,
+      "sha256": "17bee87eb8d493ca2422a8d9e8e5b36d96afb7477e741fb7357e149f97223d1d",
+      "md5": "d921e6e5dc1f07537fc2d5f03fc4dc39",
+      "md5_verified": true
+    },
+    {
+      "index": 146,
+      "name": "pufferfish_chip_configs_legacy_dense.binarypb",
+      "category": "chip_configs",
+      "size_bytes": 888,
+      "sha256": "9d66299d741b6467ee69b2dd3f98ed0209dffe4535b847b3bfeed28852c2a62d",
+      "md5": "e56162164385c08742165053998596a0",
+      "md5_verified": true
+    },
+    {
+      "index": 147,
+      "name": "viperfish_chip_configs_megacore.binarypb",
+      "category": "chip_configs",
+      "size_bytes": 1507,
+      "sha256": "dd21f1e70bc2d8669b1e3fe5316a730f33178406e066f8bbd2ef559b1ea9c5a3",
+      "md5": "f96041d2574a8ad0736286dcf84e9fe7",
+      "md5_verified": true
+    },
+    {
+      "index": 148,
+      "name": "pufferfish_chip_configs_megacore_inference.binarypb",
+      "category": "chip_configs",
+      "size_bytes": 804,
+      "sha256": "8b236a2b622b1683ef024978517274ef96f8abea825c760ab336d8e6f55f2c8c",
+      "md5": "df863b1017dddefc5e80993ca97da1c7",
+      "md5_verified": true
+    },
+    {
+      "index": 149,
+      "name": "pufferfish_chip_configs_megacore_dense.binarypb",
+      "category": "chip_configs",
+      "size_bytes": 837,
+      "sha256": "238ec30dacad81b125b77dc7047780d484e8415c09f6eafb4039ea93265e2ae0",
+      "md5": "8036f658b1c32fd6f0dc0fa59536f060",
+      "md5_verified": true
+    },
+    {
+      "index": 150,
+      "name": "pufferfish_chip_configs_megacore.binarypb",
+      "category": "chip_configs",
+      "size_bytes": 963,
+      "sha256": "52a05592c811eb7902735b230feb39670f3f5d44c256cab3d8ba2e00b29a58a3",
+      "md5": "489556029627c3267c8b7156a7fb53d8",
+      "md5_verified": true
+    },
+    {
+      "index": 151,
+      "name": "pufferfish_chip_configs_megacore_dense.binarypb",
+      "category": "chip_configs",
+      "size_bytes": 837,
+      "sha256": "238ec30dacad81b125b77dc7047780d484e8415c09f6eafb4039ea93265e2ae0",
+      "md5": "8036f658b1c32fd6f0dc0fa59536f060",
+      "md5_verified": true
+    },
+    {
+      "index": 152,
+      "name": "pufferfish_chip_configs_megacore_inference.binarypb",
+      "category": "chip_configs",
+      "size_bytes": 804,
+      "sha256": "8b236a2b622b1683ef024978517274ef96f8abea825c760ab336d8e6f55f2c8c",
+      "md5": "df863b1017dddefc5e80993ca97da1c7",
+      "md5_verified": true
+    },
+    {
+      "index": 153,
+      "name": "viperfish_chip_configs_megacore.binarypb",
+      "category": "chip_configs",
+      "size_bytes": 1507,
+      "sha256": "dd21f1e70bc2d8669b1e3fe5316a730f33178406e066f8bbd2ef559b1ea9c5a3",
+      "md5": "f96041d2574a8ad0736286dcf84e9fe7",
+      "md5_verified": true
+    },
+    {
+      "index": 154,
+      "name": "viperfish_chip_configs_legacy.binarypb",
+      "category": "chip_configs",
+      "size_bytes": 1542,
+      "sha256": "4da72e71afaa480636d7b91e24a59e1f69667857dc363bce932d20da198901fd",
+      "md5": "bfd9624657b70be9f57e74d09ac770f4",
+      "md5_verified": true
+    },
+    {
+      "index": 155,
+      "name": "ghostlite_chip_configs_megachip.binarypb",
+      "category": "chip_configs",
+      "size_bytes": 1356,
+      "sha256": "0cd9d968e069fe462531461741e266568c5abc411298fb9fe4de7f066ec476b9",
+      "md5": "583f894cfe015b9366fb95d71f4872bc",
+      "md5_verified": true
+    },
+    {
+      "index": 156,
+      "name": "6acc60406_chip_configs_megachip.binarypb",
+      "category": "chip_configs",
+      "size_bytes": 2040,
+      "sha256": "b1b971f85ef75ad669865c40d228464e5d216907246f9d78586ba608593bd689",
+      "md5": "f3957c738077c3f4eee2ad4d56d80c89",
+      "md5_verified": true
+    },
+    {
+      "index": 157,
+      "name": "6acc60406_chip_configs_legacy_sparse_core.binarypb",
+      "category": "chip_configs",
+      "size_bytes": 1833,
+      "sha256": "c0361bbdf060c2c7e9a816709c1eb3c1c1fdd52fc6e8ea007494e7233518a4dd",
+      "md5": "df59ca7530af77f29482da74390e35de",
+      "md5_verified": true
+    },
+    {
+      "index": 158,
+      "name": "ghostlite_chip_configs_legacy_sparse_core.binarypb",
+      "category": "chip_configs",
+      "size_bytes": 1224,
+      "sha256": "f77c64d7e7fd90052e1382139e27cd9f14fbb4d456752b6512297a2e19209bce",
+      "md5": "b9155ecd4bf326dd86d17f085de4cf5f",
+      "md5_verified": true
+    },
+    {
+      "index": 159,
+      "name": "viperfish_chip_configs_legacy_sparse_core.binarypb",
+      "category": "chip_configs",
+      "size_bytes": 1334,
+      "sha256": "77ca844b4aa1ccaccc0fb854b101b6a2fa086b86ac1596fd1eb84c930a08c8bf",
+      "md5": "6ac2026b5c9977ce69f3447bb04c7244",
+      "md5_verified": true
+    },
+    {
+      "index": 160,
+      "name": "6acc60406_chip_parts.binarypb",
+      "category": "chip_parts",
+      "size_bytes": 584,
+      "sha256": "2f1f405e0b9fd8264d0f529b098fb0a26c2bdfef5722d22bf370e9913b1e2f72",
+      "md5": "1c650fa2cea8212ad9b6a4b66059780e",
+      "md5_verified": true
+    },
+    {
+      "index": 161,
+      "name": "ghostlite_chip_parts.binarypb",
+      "category": "chip_parts",
+      "size_bytes": 588,
+      "sha256": "c1a0171626cd5a310d16ae116a9ef670aeaa7d93e1be494c96c7ba0d6368dd86",
+      "md5": "9bf15ff658dca7d5515399e67a3686df",
+      "md5_verified": true
+    },
+    {
+      "index": 162,
+      "name": "viperfish_chip_parts.binarypb",
+      "category": "chip_parts",
+      "size_bytes": 625,
+      "sha256": "50b0a5efa4f1bc9ce6d6f529f636a82d9af6edba3bc4bf7b5ed6c893612840bf",
+      "md5": "f62b67a04c7d424af4186ec98395c0ae",
+      "md5_verified": true
+    },
+    {
+      "index": 163,
+      "name": "viperfish_lite_chip_parts.binarypb",
+      "category": "chip_parts",
+      "size_bytes": 232,
+      "sha256": "3d6f4c1d40229473a7c08d7129d205d9ec9d1119dd8c99d661c3561b78a2c1df",
+      "md5": "a8e022543d1b76e089a9b2c0064cb465",
+      "md5_verified": true
+    },
+    {
+      "index": 164,
+      "name": "pufferfish_lite_chip_parts.binarypb",
+      "category": "chip_parts",
+      "size_bytes": 277,
+      "sha256": "588432c17f1368ff16965d4ca1f0e248e031e4b07b1887a5b43ca8945c4e2ffe",
+      "md5": "fb066c9a08b94bc6754d5c49d1ff501c",
+      "md5_verified": true
+    },
+    {
+      "index": 165,
+      "name": "pufferfish_chip_parts.binarypb",
+      "category": "chip_parts",
+      "size_bytes": 624,
+      "sha256": "7708fa3b29c09adee7011702aea48a8ee410c83ef0ea113222ac9734f899124b",
+      "md5": "acdf3a9e91344f8524d06dc549af3fb2",
+      "md5_verified": true
+    },
+    {
+      "index": 166,
+      "name": "jellyfish_chip_parts.binarypb",
+      "category": "chip_parts",
+      "size_bytes": 435,
+      "sha256": "2686e2901b130b6f96cc6d861e6d2b962771545a404e1724872f152fa390643a",
+      "md5": "f86192ba404fb461c7673b56c4adecda",
+      "md5_verified": true
+    },
+    {
+      "index": 167,
+      "name": "dragonfish_chip_parts.binarypb",
+      "category": "chip_parts",
+      "size_bytes": 504,
+      "sha256": "aa8fac088e5fa4021edcf741688ca7ec23d625a619b1143afc9bdb1d2d286f51",
+      "md5": "d3d51f6720ca7979d4e0d9a680f61047",
+      "md5_verified": true
+    },
+    {
+      "index": 168,
+      "name": "8x8x16_twisted.binarypb.compressed",
+      "category": "templates_and_route_tables",
+      "size_bytes": 1796,
+      "sha256": "2cd1b7b97fdf73525ff1783c7b0a5ab6aff586c142c65d77c8991258d6c679e1",
+      "md5": "d6a1ea59243b074fe84a3e20b36ee67b",
+      "md5_verified": true
+    },
+    {
+      "index": 169,
+      "name": "8x16x16_twisted.binarypb.compressed",
+      "category": "templates_and_route_tables",
+      "size_bytes": 21166,
+      "sha256": "4f0ea51273adde789b454ec78d4ab5ebfe64618fe87a3b17e210c9802f30e7c6",
+      "md5": "b69a27ecfeaffcaa9c3c623d513b7882",
+      "md5_verified": true
+    },
+    {
+      "index": 170,
+      "name": "8x16_twisted.binarypb.compressed",
+      "category": "templates_and_route_tables",
+      "size_bytes": 201,
+      "sha256": "f0a733906f580f96063fc17e6c708e9fa7ec44cfc2e37eb4f5e62c566c03e29e",
+      "md5": "9590a01bf0644d3c1ab9298b3f253bd9",
+      "md5_verified": true
+    },
+    {
+      "index": 171,
+      "name": "4x8x8_twisted.binarypb.compressed",
+      "category": "templates_and_route_tables",
+      "size_bytes": 2842,
+      "sha256": "bc340cd6c28e3e44ced8171143e7b507ca85a6fc09572d92afc7218fdba561e1",
+      "md5": "ac5cad4cce1a1c34f32c2811d9b1bd7c",
+      "md5_verified": true
+    },
+    {
+      "index": 172,
+      "name": "4x8_twisted.binarypb.compressed",
+      "category": "templates_and_route_tables",
+      "size_bytes": 86,
+      "sha256": "2a6b08bd301a82ab3d20f51e408482655799d71e495baab96acc012e0f18d9cf",
+      "md5": "92bcb45bb3fdeeb8dda6bb8ffd3a9796",
+      "md5_verified": true
+    },
+    {
+      "index": 173,
+      "name": "4x4x8_twisted.binarypb.compressed",
+      "category": "templates_and_route_tables",
+      "size_bytes": 353,
+      "sha256": "77cb18b791b7a70e28c370f535345e05d7365e970d49558d164e7c3ab6cd71f0",
+      "md5": "2a6df905b4a11d46a867c9c80c43fc15",
+      "md5_verified": true
+    },
+    {
+      "index": 174,
+      "name": "16x16x32_twisted.binarypb.compressed",
+      "category": "templates_and_route_tables",
+      "size_bytes": 15948,
+      "sha256": "35c7ffa0ff2861207629e56c74029940858676d278a3ec2da8118862d92e24df",
+      "md5": "22f18eb3f553910deb6337ca6f48eeb2",
+      "md5_verified": true
+    },
+    {
+      "index": 175,
+      "name": "12x24x24_twisted.binarypb.compressed",
+      "category": "templates_and_route_tables",
+      "size_bytes": 81603,
+      "sha256": "764d635e8a2619f30de4130f65d39ca5eedb1d51b2e35612a7fcebe0c89f8887",
+      "md5": "2c4e20c520f1033ea2258d180ad8a3ab",
+      "md5_verified": true
+    },
+    {
+      "index": 176,
+      "name": "12x12x24_twisted.binarypb.compressed",
+      "category": "templates_and_route_tables",
+      "size_bytes": 5381,
+      "sha256": "144dc0cf091de565903fd07d7cc30e9106ae95b7ab9d51155c54466473dbeae9",
+      "md5": "a0e2b6a41a0cbf42237d58885e25cb96",
+      "md5_verified": true
+    },
+    {
+      "index": 177,
+      "name": "8x8x8.binarypb.compressed",
+      "category": "templates_and_route_tables",
+      "size_bytes": 3617,
+      "sha256": "1059d383f44a7e1ca0e51efb78438b8c6518cd43bb3cf4a8e93ed74f5d35c3eb",
+      "md5": "14404ecee694982d9dc9bb4af42fe097",
+      "md5_verified": true
+    },
+    {
+      "index": 178,
+      "name": "8x8x16_twisted.binarypb.compressed",
+      "category": "templates_and_route_tables",
+      "size_bytes": 17593,
+      "sha256": "9f45c6ae1a65ebbb70434b3a27daf0b93db5fa3103fc5c806483a8c40bb498be",
+      "md5": "b1d6196da1ea23ef2e71174d8d10519e",
+      "md5_verified": true
+    },
+    {
+      "index": 179,
+      "name": "8x16x16_twisted.binarypb.compressed",
+      "category": "templates_and_route_tables",
+      "size_bytes": 37428,
+      "sha256": "c104760a03764ad5da77ed3d367a56f940e57c9f5ddac5653b48b366816899ea",
+      "md5": "e98e08525ef0f2af99e5ab013bbee27c",
+      "md5_verified": true
+    },
+    {
+      "index": 180,
+      "name": "4x8x8_twisted.binarypb.compressed",
+      "category": "templates_and_route_tables",
+      "size_bytes": 3673,
+      "sha256": "918975202d3a5930b2c1de3783aad51b20791e605a0bd82db4f3d3a42b0f91d2",
+      "md5": "2549a69e1968e8b979746784840b2765",
+      "md5_verified": true
+    },
+    {
+      "index": 181,
+      "name": "4x8x8.binarypb.compressed",
+      "category": "templates_and_route_tables",
+      "size_bytes": 1263,
+      "sha256": "5535e82ede6f08ad8145831fb680c7bd91d1eff4c3892673d41e066f6c651dfa",
+      "md5": "b142737c90d94174fcac546b51393202",
+      "md5_verified": true
+    },
+    {
+      "index": 182,
+      "name": "4x4x8_twisted.binarypb.compressed",
+      "category": "templates_and_route_tables",
+      "size_bytes": 2000,
+      "sha256": "72199473e407f952a2cb9c0e54aff1589a21ed3c3140ffa43895723c62c54b01",
+      "md5": "bf8aab0be6168c940743c710d1544155",
+      "md5_verified": true
+    },
+    {
+      "index": 183,
+      "name": "4x4x8.binarypb.compressed",
+      "category": "templates_and_route_tables",
+      "size_bytes": 934,
+      "sha256": "aae463613da7d22fd5037757411f3544446b67d396324599011f10b6f82ff407",
+      "md5": "2c75388181bfd7c16c95ac944bf84418",
+      "md5_verified": true
+    },
+    {
+      "index": 184,
+      "name": "4x4x4.binarypb.compressed",
+      "category": "templates_and_route_tables",
+      "size_bytes": 1190,
+      "sha256": "17baf9e37e1caae5532534732f32aca4bda8facc7b8e258678fb2120df01b150",
+      "md5": "6591e5c67eb81db4c119d6d502f0069c",
+      "md5_verified": true
+    },
+    {
+      "index": 185,
+      "name": "4x4x16.binarypb.compressed",
+      "category": "templates_and_route_tables",
+      "size_bytes": 1207,
+      "sha256": "5c8c6ca149b60a5f2fbff81826dc39f82e0d4cc8b1b10c3f786ec7076f92ff71",
+      "md5": "a1c0db29103de98d07c06a029ae22ee5",
+      "md5_verified": true
+    },
+    {
+      "index": 186,
+      "name": "4x4x12.binarypb.compressed",
+      "category": "templates_and_route_tables",
+      "size_bytes": 1077,
+      "sha256": "2c9936c9894e950011cfd9b13a15de1fab03e25eb46b362dca925e504c518e8e",
+      "md5": "6942a8f3fac02cacbe8848cd56ffde64",
+      "md5_verified": true
+    },
+    {
+      "index": 187,
+      "name": "12x12x24_twisted.binarypb.compressed",
+      "category": "templates_and_route_tables",
+      "size_bytes": 54536,
+      "sha256": "0b4a7c347ce3ad9be6caa440180e8880ae234367a4798343301b57e61bc9ed75",
+      "md5": "a3be6d6b41945ec780137df91205bb6c",
+      "md5_verified": true
+    },
+    {
+      "index": 188,
+      "name": "12x12x12.binarypb.compressed",
+      "category": "templates_and_route_tables",
+      "size_bytes": 32988,
+      "sha256": "e9d652e22ab70aaed7d427b8625a9ce0b7c114bb08f42e6c0e13a69acf7ea69d",
+      "md5": "5adefe5571452170e58161d495cf00ac",
+      "md5_verified": true
+    },
+    {
+      "index": 189,
+      "name": "8x16x16_twisted.binarypb.compressed",
+      "category": "templates_and_route_tables",
+      "size_bytes": 14297,
+      "sha256": "d9a5e4859b209461398ccd42deeb769f2da09f6eac4c4ece99eea504872a968c",
+      "md5": "3b99ec4463f82322a2917a311ab7a4e5",
+      "md5_verified": true
+    },
+    {
+      "index": 190,
+      "name": "4x8x8_twisted.binarypb.compressed",
+      "category": "templates_and_route_tables",
+      "size_bytes": 5916,
+      "sha256": "996fdf7c2a64c2f692074f1499a15b2abe0b09898fd4a629c3ef8b49251abc92",
+      "md5": "32a44d0afda7016d8dcd536e917d251d",
+      "md5_verified": true
+    },
+    {
+      "index": 191,
+      "name": "4x8x8.binarypb.compressed",
+      "category": "templates_and_route_tables",
+      "size_bytes": 3825,
+      "sha256": "4796924b041b7166c3bea7b950903356ccf9b0ecf73a41087b0b2794d8af36ad",
+      "md5": "66055b078ad58a81d0d5dbc76634c9f3",
+      "md5_verified": true
+    },
+    {
+      "index": 192,
+      "name": "8x8x16_twisted.binarypb.compressed",
+      "category": "templates_and_route_tables",
+      "size_bytes": 18765,
+      "sha256": "f0b215e258e8e50b45f301e3d5f3fd9954823989aa735f9d423553b234ef8d8f",
+      "md5": "63eb554219e3f9f2435812df3e913d62",
+      "md5_verified": true
+    },
+    {
+      "index": 193,
+      "name": "4x4x8_twisted.binarypb.compressed",
+      "category": "templates_and_route_tables",
+      "size_bytes": 3034,
+      "sha256": "7d39c7b3c0d822431920687821e7a014111f21e1992b4979e477362124d69ddd",
+      "md5": "abee622b87d7ab33a0e2e74f7ca43312",
+      "md5_verified": true
+    },
+    {
+      "index": 194,
+      "name": "4x4x8.binarypb.compressed",
+      "category": "templates_and_route_tables",
+      "size_bytes": 2086,
+      "sha256": "1e6c02383f6c17fe1b0fe861e43ba7ac5e0d4f73b1a83b57b4367c307174c842",
+      "md5": "871dd631e9eb5eb04dfa12d104594ebb",
+      "md5_verified": true
+    },
+    {
+      "index": 195,
+      "name": "4x4x16.binarypb.compressed",
+      "category": "templates_and_route_tables",
+      "size_bytes": 2932,
+      "sha256": "91676c815ffadd9b0e17e18b1ce6e39c566ac8dfd423485d548b3a5f2d6ff13f",
+      "md5": "d564345864d0d690c97085a68c82df88",
+      "md5_verified": true
+    },
+    {
+      "index": 196,
+      "name": "4x4x12.binarypb.compressed",
+      "category": "templates_and_route_tables",
+      "size_bytes": 2559,
+      "sha256": "76a8bcc06542b58c638d7e6832cb21d1c860f5e2d3c43c87385c6d49f2eee36d",
+      "md5": "716008e2f1d8c96adb49d076ec718c29",
+      "md5_verified": true
+    },
+    {
+      "index": 197,
+      "name": "12x12x24_twisted.binarypb.compressed",
+      "category": "templates_and_route_tables",
+      "size_bytes": 52146,
+      "sha256": "18a967a7dd32144073a8a64e3824b785ad048bb2652984774382960a460bba14",
+      "md5": "203511767f8b31040b23abff7a80a50e",
+      "md5_verified": true
+    },
+    {
+      "index": 198,
+      "name": "8x8x8.binarypb.compressed",
+      "category": "templates_and_route_tables",
+      "size_bytes": 4850,
+      "sha256": "cca2b3e4f61b8ad7a036569fb0ba3d608c853b207c96956fb628cb9823d00b5f",
+      "md5": "192c0724d3f6d3706772c3aa44b1ca6e",
+      "md5_verified": true
+    },
+    {
+      "index": 199,
+      "name": "8x8x16_twisted.binarypb.compressed",
+      "category": "templates_and_route_tables",
+      "size_bytes": 8547,
+      "sha256": "9f0c1b50cfb0a63bcd7f402fcb87b10685d842489c3618af21f49d92aebbb074",
+      "md5": "cb147ed74925be0c04c1c1c551699aa5",
+      "md5_verified": true
+    },
+    {
+      "index": 200,
+      "name": "8x16x16_twisted.binarypb.compressed",
+      "category": "templates_and_route_tables",
+      "size_bytes": 14918,
+      "sha256": "4876de45a71b247a6b553d68042bc6299917a90095981046b6ad32f297bb1283",
+      "md5": "3aa201e0726a539486d3c11f8882b0c4",
+      "md5_verified": true
+    },
+    {
+      "index": 201,
+      "name": "4x8x8_twisted.binarypb.compressed",
+      "category": "templates_and_route_tables",
+      "size_bytes": 4203,
+      "sha256": "9c2673996ed5000f73f4d06f113398626b050e341d84aba1bbd797b8dae3e803",
+      "md5": "f519b6305cd7b78b2ad0b65feb2399b4",
+      "md5_verified": true
+    },
+    {
+      "index": 202,
+      "name": "4x8x8.binarypb.compressed",
+      "category": "templates_and_route_tables",
+      "size_bytes": 3724,
+      "sha256": "bb40b75fc6cb35d55c81ed3ac23d13be239e684e46026395c4894e545f4306ad",
+      "md5": "03cbda0145cc0ac3fcd1dc5ff1c3eb9a",
+      "md5_verified": true
+    },
+    {
+      "index": 203,
+      "name": "4x4x8_twisted.binarypb.compressed",
+      "category": "templates_and_route_tables",
+      "size_bytes": 2263,
+      "sha256": "bc1ee627f99ba6906a3d606916972758a32f5a02e094fa68e8dd20ccb42833eb",
+      "md5": "be6ee5bda2596ae87828b888e99f7629",
+      "md5_verified": true
+    },
+    {
+      "index": 204,
+      "name": "4x4x8.binarypb.compressed",
+      "category": "templates_and_route_tables",
+      "size_bytes": 2458,
+      "sha256": "8866cbff0c4a9e85707d1500099a55a1bb4f7c255209ed48637131ff99be17ef",
+      "md5": "3b34eb3d439bf426183c37b59f8d60a9",
+      "md5_verified": true
+    },
+    {
+      "index": 205,
+      "name": "4x4x4.binarypb.compressed",
+      "category": "templates_and_route_tables",
+      "size_bytes": 1545,
+      "sha256": "b141bfe75ec77d077fb9cb1a3b6573b85ecbd14ab97bea4b6080d1754b06e64f",
+      "md5": "45eaa0514b5c2d905fb29141d11deb4b",
+      "md5_verified": true
+    },
+    {
+      "index": 206,
+      "name": "4x4x16.binarypb.compressed",
+      "category": "templates_and_route_tables",
+      "size_bytes": 3249,
+      "sha256": "7662798166031cf2ce9bb28e8f734955d2df426ff6f924d3fbb06b7d95c049e6",
+      "md5": "8464c53c4b40270055a1d92abd205a4c",
+      "md5_verified": true
+    },
+    {
+      "index": 207,
+      "name": "4x4x12.binarypb.compressed",
+      "category": "templates_and_route_tables",
+      "size_bytes": 2905,
+      "sha256": "261155ba5ebbd17d1908820c065f223e44b4ecc3a497766bd2f6266e5dd0ee30",
+      "md5": "bcc879a61993a69e5a33c07de84086e3",
+      "md5_verified": true
+    },
+    {
+      "index": 208,
+      "name": "20x20x20.binarypb.compressed",
+      "category": "templates_and_route_tables",
+      "size_bytes": 12756,
+      "sha256": "6e63d5d06c62b529bc5ff167537b499558778b7d8a1c2bb3c366dc52c71bd502",
+      "md5": "2251302e7cf7c9b337c45a8b64c7218f",
+      "md5_verified": true
+    },
+    {
+      "index": 209,
+      "name": "16x16x32_twisted.binarypb.compressed",
+      "category": "templates_and_route_tables",
+      "size_bytes": 29505,
+      "sha256": "605bd4a21bfcf28dec3d01509a016a59f20bfe96fca7306e85a6d55cc2045161",
+      "md5": "0e6abb72f5bd98c4445c6cadcd6f61ad",
+      "md5_verified": true
+    },
+    {
+      "index": 210,
+      "name": "16x16x16.binarypb.compressed",
+      "category": "templates_and_route_tables",
+      "size_bytes": 8801,
+      "sha256": "8e61d365bf1ac39d03c2c5f7531ea26303d30e13c58a575526e837e95305becb",
+      "md5": "c637ed1b240ab23cb2712b030158a466",
+      "md5_verified": true
+    },
+    {
+      "index": 211,
+      "name": "12x24x24_twisted.binarypb.compressed",
+      "category": "templates_and_route_tables",
+      "size_bytes": 29764,
+      "sha256": "4bf55e2c7aeca709befb2dbb5f5243bdeb3b8f5df10893ac528b1e312a894fd8",
+      "md5": "5001eaf745e6cc3edf5a5c0ce23fe9bc",
+      "md5_verified": true
+    },
+    {
+      "index": 212,
+      "name": "12x12x24_twisted.binarypb.compressed",
+      "category": "templates_and_route_tables",
+      "size_bytes": 16514,
+      "sha256": "42fead3b08c2efb289a75df67a1b54b64a48110297fba0dbf9626b3df4f7cfb7",
+      "md5": "b1ebc8eee99a8e012307f804fb9fb371",
+      "md5_verified": true
+    },
+    {
+      "index": 213,
+      "name": "12x12x12.binarypb.compressed",
+      "category": "templates_and_route_tables",
+      "size_bytes": 6314,
+      "sha256": "501c7499d1b96a1ca406b443afefc9e3922085744d9495879c53d39d00fb58e7",
+      "md5": "d582d3057160b6b6b79a8f4057902170",
+      "md5_verified": true
+    },
+    {
+      "index": 214,
+      "name": "8x16x16_twisted.binarypb.compressed",
+      "category": "templates_and_route_tables",
+      "size_bytes": 16136,
+      "sha256": "fef6105a357febc8442c7cb17d4c7c7e842e986ac41650d5603f6bb68e20a4ba",
+      "md5": "f5be0ac2cb9cc6e37eabcd95f0dde79a",
+      "md5_verified": true
+    },
+    {
+      "index": 215,
+      "name": "4x8x8_twisted.binarypb.compressed",
+      "category": "templates_and_route_tables",
+      "size_bytes": 5675,
+      "sha256": "0da1aee16d14ccaedce574b34b5bf26510e0e404ec0b2cc030d90d797a110911",
+      "md5": "723f3c35899215bbc7169442dea76818",
+      "md5_verified": true
+    },
+    {
+      "index": 216,
+      "name": "4x8x8.binarypb.compressed",
+      "category": "templates_and_route_tables",
+      "size_bytes": 4511,
+      "sha256": "997d1a59494db8c4f6851bd3d91fc98261a55da0b850aaf16fd425bcbe5e1dcc",
+      "md5": "b791a2e8f6ff8c95cd1f0b46a805fe37",
+      "md5_verified": true
+    },
+    {
+      "index": 217,
+      "name": "12x24x24_twisted.binarypb.compressed",
+      "category": "templates_and_route_tables",
+      "size_bytes": 31878,
+      "sha256": "2ec0eec8e714887a4378bb6b510160d62ce54627fb8a1ae5d112eb99ca5e57fc",
+      "md5": "3ec02f82b1d8d85c1d584e0ce1d1308c",
+      "md5_verified": true
+    },
+    {
+      "index": 218,
+      "name": "8x8x16_twisted.binarypb.compressed",
+      "category": "templates_and_route_tables",
+      "size_bytes": 19130,
+      "sha256": "da5e8e4ba05fb473cf86c962f21fe269162247ff48578b820b82a0cf67016f72",
+      "md5": "71cea1dd4f056104c096f1878753ff49",
+      "md5_verified": true
+    },
+    {
+      "index": 219,
+      "name": "8x16x16_twisted.binarypb.compressed",
+      "category": "templates_and_route_tables",
+      "size_bytes": 39058,
+      "sha256": "332b1d7393e698999841724801a32f490fa651c5a43718110d03b2db3dbd7c0e",
+      "md5": "f6f4fb3c22f55af84cb2182739a57886",
+      "md5_verified": true
+    },
+    {
+      "index": 220,
+      "name": "4x8x8_twisted.binarypb.compressed",
+      "category": "templates_and_route_tables",
+      "size_bytes": 5637,
+      "sha256": "2a7d1aba8c85c07819dea77656b9d5cbb8599060450c548391e804b2b7780c87",
+      "md5": "6d6cd00183a2cb01fa073e41cf653695",
+      "md5_verified": true
+    },
+    {
+      "index": 221,
+      "name": "4x8x8.binarypb.compressed",
+      "category": "templates_and_route_tables",
+      "size_bytes": 4738,
+      "sha256": "6400e337a43cc82ca734edfec0bc28f1efd945bceb5f04341b97df95f8f2b1aa",
+      "md5": "2ff8fc4f4a83b854efccef67ef817347",
+      "md5_verified": true
+    },
+    {
+      "index": 222,
+      "name": "4x4x8_twisted.binarypb.compressed",
+      "category": "templates_and_route_tables",
+      "size_bytes": 3287,
+      "sha256": "28e51cc359ee7e965dc272377f3848383a870c28734b3e5c7c8bc0bba8cf5305",
+      "md5": "246a949f1e9795d91acede0afa8a55a9",
+      "md5_verified": true
+    },
+    {
+      "index": 223,
+      "name": "4x4x8.binarypb.compressed",
+      "category": "templates_and_route_tables",
+      "size_bytes": 2597,
+      "sha256": "e0b2d52a42743aff5fcc8e7c1ecd9f4d49d587a1c6f9a30cdba4342c213ad428",
+      "md5": "af5e80629eb1550a2e3951e7ef4ace66",
+      "md5_verified": true
+    },
+    {
+      "index": 224,
+      "name": "4x4x16.binarypb.compressed",
+      "category": "templates_and_route_tables",
+      "size_bytes": 3459,
+      "sha256": "ad1999f27ad8699267698740b192a9c34854a2b272c49492e02ad70b2c4c6df6",
+      "md5": "1a6217a64cf63f3f7062f2db4770a798",
+      "md5_verified": true
+    },
+    {
+      "index": 225,
+      "name": "4x4x12.binarypb.compressed",
+      "category": "templates_and_route_tables",
+      "size_bytes": 3081,
+      "sha256": "1bfcb7aeb0b9932f48b895d437c37a7b18cd2217e26171070527686b04283428",
+      "md5": "fe5da056ac898c8b66e1981e9336fa16",
+      "md5_verified": true
+    },
+    {
+      "index": 226,
+      "name": "16x16x32_twisted.binarypb.compressed",
+      "category": "templates_and_route_tables",
+      "size_bytes": 29758,
+      "sha256": "84792e0721776bcc75d4485893c9af40acd92b6a1166120f7d48e16db573dea6",
+      "md5": "cb86823414ff874e43ac9ea5b4caa716",
+      "md5_verified": true
+    },
+    {
+      "index": 227,
+      "name": "12x24x24_twisted.binarypb.compressed",
+      "category": "templates_and_route_tables",
+      "size_bytes": 21940,
+      "sha256": "0faab17033c32a032c5837eaf1c30f0444131747f65510c53b2dfffedbf781ba",
+      "md5": "641bbe8067fde9c1df24ae11395499b7",
+      "md5_verified": true
+    },
+    {
+      "index": 228,
+      "name": "12x12x24_twisted.binarypb.compressed",
+      "category": "templates_and_route_tables",
+      "size_bytes": 52340,
+      "sha256": "d342080250dea331db32e14cfc0b9a1d7487bbf2db2eb78244261ccc0370a067",
+      "md5": "877d05ef5e31f8eac118a32784974ce4",
+      "md5_verified": true
+    },
+    {
+      "index": 229,
+      "name": "America/Los_Angeles",
+      "category": "templates_and_route_tables",
+      "size_bytes": 2852,
+      "sha256": "68977bb9ad6d186fefc6c7abd36010a66e30008dcb2d376087a41c49861e7268",
+      "md5": "e60272a32baf6b5a8bcea5a11ca96535",
+      "md5_verified": true
+    }
+  ]
+}

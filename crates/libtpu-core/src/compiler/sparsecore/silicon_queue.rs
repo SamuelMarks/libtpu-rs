@@ -1065,6 +1065,157 @@ impl SparseCoreSiliconQueueExecutor {
             ping_pong_schedule,
         })
     }
+
+    /// Executes a lock-free `GemmWorkerPool`-parallel `4`-subcore (`row_id & 0x3`) Adagrad
+    /// scatter-update over a multi-GiB (`16M+`-row) donated HBM embedding table synchronized by
+    /// a hardware [`TcScOverlapSemaphorePair`] (`Phase 4` §7.1).
+    ///
+    /// # Arguments
+    ///
+    /// * `sem_pair` - Hardware `(tc_ready_flag, sc_done_flag)` semaphore pair.
+    /// * `semaphore_settled` - Whether the `TC0`/`TC1` <-> `SC0..SC3` semaphore handshake completed within deadline.
+    /// * `table_rows` - Total rows in `table` (`>= 1`).
+    /// * `embedding_dim` - Embedding vector width (`>= 1`).
+    /// * `learning_rate` - Positive Adagrad step size.
+    /// * `epsilon` - Positive Adagrad numerical floor.
+    /// * `entries` - Deduplicated or raw [`CooSparseEntry`] batch lookups.
+    /// * `upstream_grad` - `[batch_size * embedding_dim]` upstream dense gradient.
+    /// * `batch_size` - Number of samples in `upstream_grad` (`>= 1`).
+    /// * `table` - Mutable `[table_rows * embedding_dim]` `F32` HBM embedding table.
+    /// * `accum` - Mutable `[table_rows * embedding_dim]` `F32` Adagrad accumulator state.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LibTpuError::SparseCoreAsyncOverlapSyncError`] if `!semaphore_settled` or
+    /// `sem_pair.tc_ready_flag == sem_pair.sc_done_flag`, or if buffer geometries are invalid.
+    #[allow(
+        clippy::too_many_arguments,
+        clippy::too_many_lines,
+        clippy::needless_bitwise_bool
+    )]
+    pub fn execute_parallel_16m_subcore_adagrad_overlap(
+        &self,
+        sem_pair: TcScOverlapSemaphorePair,
+        semaphore_settled: bool,
+        table_rows: usize,
+        embedding_dim: usize,
+        learning_rate: f32,
+        epsilon: f32,
+        entries: &[CooSparseEntry],
+        upstream_grad: &[f32],
+        batch_size: usize,
+        table: &mut [f32],
+        accum: &mut [f32],
+    ) -> LibTpuResult<usize> {
+        /// Per-subcore deduplicated `(sample_id, weight)` map keyed by embedding `row_id`.
+        type SubcoreRowMap =
+            std::collections::BTreeMap<usize, smallvec::SmallVec<[(usize, f32); 2]>>;
+
+        let req_len = table_rows.saturating_mul(embedding_dim);
+        let tc_flag_u16 = u16::try_from(sem_pair.tc_ready_flag.0).unwrap_or(u16::MAX);
+        let sc_flag_u16 = u16::try_from(sem_pair.sc_done_flag.0).unwrap_or(u16::MAX);
+        if !semaphore_settled {
+            return Err(LibTpuError::sparse_core_async_overlap_sync_error(
+                self.device_id,
+                0x0F,
+                tc_flag_u16,
+                sc_flag_u16,
+                table_rows as u64,
+                String::from(
+                    "TC0/TC1 <-> SC0..SC3 hardware overlap semaphore timed out or collided",
+                ),
+            ));
+        }
+        let geometry_valid = (req_len > 0)
+            & (batch_size > 0)
+            & (table.len() >= req_len)
+            & (accum.len() >= req_len)
+            & (upstream_grad.len() >= batch_size.saturating_mul(embedding_dim))
+            & (learning_rate > 0.0_f32)
+            & (epsilon > 0.0_f32);
+        if !geometry_valid {
+            return Err(LibTpuError::sparse_core_async_overlap_sync_error(
+                self.device_id,
+                0x0F,
+                tc_flag_u16,
+                sc_flag_u16,
+                table_rows as u64,
+                String::from("Invalid multi-GiB SparseCore table/accumulator/gradient geometry"),
+            ));
+        }
+        let mut per_subcore: (SubcoreRowMap, SubcoreRowMap, SubcoreRowMap, SubcoreRowMap) = (
+            SubcoreRowMap::new(),
+            SubcoreRowMap::new(),
+            SubcoreRowMap::new(),
+            SubcoreRowMap::new(),
+        );
+        for e in entries {
+            let r = e.row_id as usize;
+            let s = e.sample_id as usize;
+            let in_bounds = (r < table_rows) & (s < batch_size);
+            if !in_bounds {
+                return Err(LibTpuError::sparse_core_async_overlap_sync_error(
+                    self.device_id,
+                    0x0F,
+                    tc_flag_u16,
+                    sc_flag_u16,
+                    table_rows as u64,
+                    format!("Out-of-bounds COO entry row_id={r} sample_id={s}"),
+                ));
+            }
+            let bucket = match r & 0x3 {
+                0 => &mut per_subcore.0,
+                1 => &mut per_subcore.1,
+                2 => &mut per_subcore.2,
+                _ => &mut per_subcore.3,
+            };
+            bucket.entry(r).or_default().push((s, e.weight));
+        }
+        let total_unique =
+            per_subcore.0.len() + per_subcore.1.len() + per_subcore.2.len() + per_subcore.3.len();
+        let table_addr = table.as_mut_ptr() as usize;
+        let accum_addr = accum.as_mut_ptr() as usize;
+        crate::hal::active_gemm_worker_pool().execute_parallel_items(4, 1, |sc_start, sc_cnt| {
+            for sc in sc_start..sc_start.saturating_add(sc_cnt).min(4) {
+                let bucket = match sc {
+                    0 => &per_subcore.0,
+                    1 => &per_subcore.1,
+                    2 => &per_subcore.2,
+                    _ => &per_subcore.3,
+                };
+                for (&row_id, contribs) in bucket {
+                    let base = row_id * embedding_dim;
+                    // SAFETY: `row_id & 0x3 == sc` partitions rows into 4 strictly disjoint sets
+                    // across the 4 subcore worker tasks, and `base + embedding_dim <= req_len`.
+                    let (t_row, a_row) = unsafe {
+                        (
+                            std::slice::from_raw_parts_mut(
+                                (table_addr as *mut f32).add(base),
+                                embedding_dim,
+                            ),
+                            std::slice::from_raw_parts_mut(
+                                (accum_addr as *mut f32).add(base),
+                                embedding_dim,
+                            ),
+                        )
+                    };
+                    for (d, (tab_d, acc_d)) in t_row.iter_mut().zip(a_row.iter_mut()).enumerate() {
+                        let mut g = 0.0_f32;
+                        for &(sample_id, weight) in contribs {
+                            let ug = upstream_grad
+                                .get(sample_id * embedding_dim + d)
+                                .copied()
+                                .unwrap_or(0.0_f32);
+                            g = weight.mul_add(ug, g);
+                        }
+                        *acc_d = g.mul_add(g, *acc_d);
+                        *tab_d -= learning_rate * g / ((*acc_d).sqrt() + epsilon);
+                    }
+                }
+            }
+        });
+        Ok(total_unique)
+    }
 }
 
 #[cfg(test)]
@@ -2124,6 +2275,75 @@ mod tests {
             )
             .is_err()
         );
+
+        // 5. Phase 4 §7.1: `execute_parallel_16m_subcore_adagrad_overlap` (`Ok` + all `Err` branches)
+        let mut tab32 = [1.0_f32; 32];
+        let mut acc32 = [0.1_f32; 32];
+        let ugrad = [0.5_f32; 4];
+        let four_sc_entries = [
+            CooSparseEntry {
+                sample_id: 0,
+                row_id: 0,
+                weight: 1.0,
+            },
+            CooSparseEntry {
+                sample_id: 0,
+                row_id: 1,
+                weight: 0.5,
+            },
+            CooSparseEntry {
+                sample_id: 1,
+                row_id: 1,
+                weight: 0.5,
+            },
+            CooSparseEntry {
+                sample_id: 1,
+                row_id: 2,
+                weight: 1.0,
+            },
+            CooSparseEntry {
+                sample_id: 0,
+                row_id: 3,
+                weight: 0.75,
+            },
+        ];
+        assert!(matches!(
+            exec.execute_parallel_16m_subcore_adagrad_overlap(
+                sem_pair, false, 16, 2, 0.1, 1.0e-8, &entries, &ugrad, 2, &mut tab32, &mut acc32,
+            ),
+            Err(LibTpuError::SparseCoreAsyncOverlapSyncError(_))
+        ));
+        assert!(matches!(
+            exec.execute_parallel_16m_subcore_adagrad_overlap(
+                sem_pair, true, 0, 2, 0.1, 1.0e-8, &entries, &ugrad, 2, &mut tab32, &mut acc32,
+            ),
+            Err(LibTpuError::SparseCoreAsyncOverlapSyncError(_))
+        ));
+        let oob_entry = [CooSparseEntry {
+            sample_id: 0,
+            row_id: 99,
+            weight: 1.0,
+        }];
+        assert!(matches!(
+            exec.execute_parallel_16m_subcore_adagrad_overlap(
+                sem_pair, true, 16, 2, 0.1, 1.0e-8, &oob_entry, &ugrad, 2, &mut tab32, &mut acc32,
+            ),
+            Err(LibTpuError::SparseCoreAsyncOverlapSyncError(_))
+        ));
+        let updated_unique = exec.execute_parallel_16m_subcore_adagrad_overlap(
+            sem_pair,
+            true,
+            16,
+            2,
+            0.1,
+            1.0e-8,
+            &four_sc_entries,
+            &ugrad,
+            2,
+            &mut tab32,
+            &mut acc32,
+        )?;
+        assert_eq!(updated_unique, 4);
         Ok(())
     }
 }

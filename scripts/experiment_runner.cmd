@@ -3,7 +3,7 @@
 :: ## Overview
 :: Idempotent Windows batch parity counterpart for `experiment_runner.sh`: parameterized Cloud TPU (GCE `ct6e`/`ct5lp`/`ct5p` or Cloud TPU VM) lifecycle (`provision`, `deprovision`, `status`), automatic `gcloud` bootstrap via LibScript (`google-cloud-sdk`), and host-side `stdout`/`stderr` log capture for `libtpu-rs` (`experiments/libtpu-pjrt`).
 :: ## Usage
-:: experiment_runner.cmd <provision|deprovision|status|provision-pod|diff-pod-collectives|deprovision-pod|discover|wait-ready|sync-to|sync-from|probe-hw|exec|build-remote|test-remote|setup-frameworks-remote|run-examples|diff-frameworks|diff-jax|diff-matrix|run-suites|watch-sync|all> [project_id] [zone] [vm_name] [size] [disk_size] [--project-id=<id>] [--zone=<zone>] [--zones=<csv>] [--vm-name=<name>] [--size=<sku_or_slice>] [--matrix=<csv>] [--include-llm-scale] [--warm-runs=<n>] [--disk-size=<gb>] [--provisioning-model=<model>] [--request-valid-for=<dur>] [--max-run-duration=<dur>] [--json] [--short] [--dry-run] [--local] [-- <cmd>...]
+:: experiment_runner.cmd <provision|deprovision|status|audit-no-active-tpus|provision-pod|diff-pod-collectives|deprovision-pod|discover|wait-ready|sync-to|sync-from|probe-hw|exec|build-remote|test-remote|setup-frameworks-remote|run-examples|diff-frameworks|diff-jax|diff-matrix|run-suites|watch-sync|all> [project_id] [zone] [vm_name] [size] [disk_size] [--project-id=<id>] [--zone=<zone>] [--zones=<csv>] [--vm-name=<name>] [--size=<sku_or_slice>] [--matrix=<csv>] [--include-llm-scale] [--warm-runs=<n>] [--disk-size=<gb>] [--provisioning-model=<model>] [--request-valid-for=<dur>] [--max-run-duration=<dur>] [--json] [--short] [--dry-run] [--local] [-- <cmd>...]
 
 setlocal EnableDelayedExpansion
 set "THIS_FILE=%~f0"
@@ -71,8 +71,8 @@ exit /b 1
 :: ## show_help
 :: Displays CLI usage, top-level subcommands, positional arguments, and options for experiment_runner.cmd.
 :show_help
-echo Usage: experiment_runner.cmd ^<discover^|provision^|deprovision^|status^|provision-pod^|diff-pod-collectives^|deprovision-pod^|wait-ready^|sync-to^|sync-from^|probe-hw^|exec^|build-remote^|test-remote^|setup-frameworks-remote^|run-examples^|diff-frameworks^|diff-jax^|diff-matrix^|run-suites^|watch-sync^|all^> [project_id] [zone] [vm_name] [size] [disk_size] [options] [-- ^<remote_cmd^>...]
-echo Top-Level Subcommands: discover ^| provision ^| deprovision ^| status ^| provision-pod ^| diff-pod-collectives ^| deprovision-pod ^| setup-frameworks-remote ^| run-examples ^| diff-frameworks ^| diff-jax ^| diff-matrix
+echo Usage: experiment_runner.cmd ^<discover^|provision^|deprovision^|status^|audit-no-active-tpus^|provision-pod^|diff-pod-collectives^|deprovision-pod^|wait-ready^|sync-to^|sync-from^|probe-hw^|exec^|build-remote^|test-remote^|setup-frameworks-remote^|run-examples^|diff-frameworks^|diff-jax^|diff-matrix^|run-suites^|watch-sync^|all^> [project_id] [zone] [vm_name] [size] [disk_size] [options] [-- ^<remote_cmd^>...]
+echo Top-Level Subcommands: discover ^| provision ^| deprovision ^| status ^| audit-no-active-tpus ^| provision-pod ^| diff-pod-collectives ^| deprovision-pod ^| setup-frameworks-remote ^| run-examples ^| diff-frameworks ^| diff-jax ^| diff-matrix
 echo Options: --project-id=^<id^> --zone=^<zone^> --zones=^<csv^> --vm-name=^<name^> --size=^<sku^> --matrix=^<csv^> --include-llm-scale --warm-runs=^<n^> --mode=^<auto^|tpu-vm^|gce-instance^> --auto --disk-size=^<gb^> --provisioning-model=^<model^> --request-valid-for=^<dur^> --max-run-duration=^<dur^> --json --short --dry-run
 exit /b 0
 
@@ -176,7 +176,7 @@ if /i "!_f1!"=="--help" goto :show_help
 if /i "!_f1!"=="-h" goto :show_help
 if /i "!_f1!"=="/?" goto :show_help
 if /i "!_f1!"=="-?" goto :show_help
-for %%A in (discover provision deprovision status provision-pod diff-pod-collectives deprovision-pod wait-ready sync-to sync-from probe-hw exec build-remote test-remote setup-frameworks-remote run-examples diff-frameworks diff-jax diff-matrix run-suites watch-sync all) do (
+for %%A in (discover provision deprovision status audit-no-active-tpus provision-pod diff-pod-collectives deprovision-pod wait-ready sync-to sync-from probe-hw exec build-remote test-remote setup-frameworks-remote run-examples diff-frameworks diff-jax diff-matrix run-suites watch-sync all) do (
     if /i "!_f1!"=="%%A" (
         set "ER_ACTION=%%A"
         shift
@@ -253,6 +253,7 @@ if /i "!ER_ACTION!"=="discover" goto :subcommand_discover
 if /i "!ER_ACTION!"=="provision" goto :subcommand_provision
 if /i "!ER_ACTION!"=="deprovision" goto :subcommand_deprovision
 if /i "!ER_ACTION!"=="status" goto :subcommand_status
+if /i "!ER_ACTION!"=="audit-no-active-tpus" goto :subcommand_audit_no_active_tpus
 if /i "!ER_ACTION!"=="provision-pod" goto :do_provision_pod
 if /i "!ER_ACTION!"=="diff-pod-collectives" goto :do_diff_pod_collectives
 if /i "!ER_ACTION!"=="deprovision-pod" goto :do_deprovision_pod
@@ -532,3 +533,29 @@ if "!ER_DRY_RUN!"=="1" (
 )
 call :subcommand_deprovision
 exit /b !errorlevel!
+
+:: ## subcommand_audit_no_active_tpus
+:: Queries tpu-vm, queued-resources, and GCE instances across active zones and fails if any temporary test VM remains running.
+:subcommand_audit_no_active_tpus
+if "!ER_DRY_RUN!"=="1" (
+    echo [DRY-RUN] audit-no-active-tpus project=!ER_PROJECT! zones=!ER_ZONES_CSV! > "!ER_HOST_LOG_DIR!\status\audit_no_active_tpus.log"
+    type "!ER_HOST_LOG_DIR!\status\audit_no_active_tpus.log"
+    exit /b 0
+)
+call :ensure_gcloud
+if errorlevel 1 exit /b 1
+set "_ANA_CNT=0"
+for /f "usebackq delims=" %%S in (`gcloud compute instances list --project="!ER_PROJECT!" --format="value(name)" 2^>nul`) do (
+    if not "%%S"=="" set /a "_ANA_CNT+=1"
+)
+for %%Z in (!ER_ZONES_CSV:,= !) do (
+    for /f "usebackq delims=" %%S in (`gcloud compute tpus tpu-vm list --project="!ER_PROJECT!" --zone="%%Z" --format="value(name)" 2^>nul`) do (
+        if not "%%S"=="" set /a "_ANA_CNT+=1"
+    )
+    for /f "usebackq delims=" %%S in (`gcloud compute tpus queued-resources list --project="!ER_PROJECT!" --zone="%%Z" --format="value(name)" 2^>nul`) do (
+        if not "%%S"=="" set /a "_ANA_CNT+=1"
+    )
+)
+if !_ANA_CNT! gtr 0 exit /b 1
+echo CLEAN
+exit /b 0

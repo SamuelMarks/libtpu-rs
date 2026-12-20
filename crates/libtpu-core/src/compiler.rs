@@ -105,12 +105,18 @@ pub use self::hlo_parser::{
     parse_unified_ast_module, parse_unified_ast_module_with_slabs, verify_ast_module_semantics,
 };
 pub use self::isa::{
+    DeepseaIsaFamily, DeepseaMxuPrecision, DeepseaProgramEnvelope, DeepseaScalarOp,
     DragonfishIsaCodec, GenerationIsaCodec, GhostfishIsaCodec, GoldenIsaParityReport,
     IronwoodIsaCodec, IronwoodMicroscalingDescriptor, JellyfishIsaCodec, PufferfishIsaCodec,
     PufferfishOpticalDmaDescriptor, ViperfishIsaCodec, ViperfishMxuMode,
     compute_bundle_highway_tag8, decode_bundle_for_generation, decode_canonical_64b_bundle,
-    encode_bundle_for_generation, encode_canonical_64b_bundle, format_generation_bundle_line,
-    generation_bundle_byte_width, verify_all_golden_isa_bitstreams,
+    decode_hardware_or_legacy_imem_for_generation, decode_imem_to_deepsea_program,
+    disassemble_deepsea_imem, disassemble_deepsea_program, encode_bundle_for_generation,
+    encode_canonical_64b_bundle, encode_deepsea_program_to_imem, format_generation_bundle_line,
+    generation_bundle_byte_width, lower_bundles_for_generation, lower_llo_ir_to_deepsea_program,
+    lower_pipelined_dma_sync_sequence, lower_scalar_loop_and_branch_sequence,
+    lower_systolic_mxu_and_megacore_pipeline, lower_vmem_vpu_eup_xlu_sequence,
+    recover_llo_bundles_from_deepsea_program, verify_all_golden_isa_bitstreams,
 };
 pub use self::lexer::{
     HloAstModule, HloLexer, HloParser, HloToken, MosaicTargetMetadata, ParsedHloModule,
@@ -826,6 +832,7 @@ impl CompiledProgram {
             let _ = crate::hal::emulator::f8e5m2_to_f32_lut();
             let _ = crate::hal::emulator::bf16_to_f8e4m3fn_lut();
             let _ = crate::hal::SimdIsaLevel::detect_host();
+            let _ = crate::hal::active_gemm_worker_pool();
             let _ = global_autotune_cache();
             let _ = Self::compile_with_telemetry("mlir", PREWARM_MLIR, &[], false).map(|mut p| {
                 p.seal_resident_hash64();
@@ -2490,6 +2497,7 @@ ENTRY %main (x: f32[4]) -> f32[4] {
             );
             let packed_vliw = pack_prog.pack_independent_vliw_bundles();
             assert_eq!(packed_vliw.len(), 2);
+            let _cfg_guard = crate::config::GLOBAL_CONFIG_TEST_LOCK.lock();
             for tpu_gen in [
                 crate::types::TpuGeneration::V7x,
                 crate::types::TpuGeneration::V6e,
@@ -5241,15 +5249,20 @@ ENTRY %main (x: f32[4]) -> f32[4] {
                 mp.encode_vliw_with_register_spills(crate::types::TpuGeneration::V4, 1);
             assert_ne!(spill_rep.spill_actions.len(), 0);
             assert!(spliced_vliw.len() > mp.instruction_bundles.len());
-            for tpu_gen in [
-                crate::types::TpuGeneration::V5e,
-                crate::types::TpuGeneration::V6e,
-            ] {
-                let mut g_cfg = crate::config::global_init_config();
-                g_cfg.generation = tpu_gen;
-                crate::config::set_global_init_config(g_cfg);
-                let bc_proto = mp.build_barnacore_executable_proto();
-                assert_eq!(bc_proto.programs.len(), 1);
+            {
+                let _cfg_guard = crate::config::GLOBAL_CONFIG_TEST_LOCK.lock();
+                let prev_cfg = crate::config::global_init_config();
+                for tpu_gen in [
+                    crate::types::TpuGeneration::V5e,
+                    crate::types::TpuGeneration::V6e,
+                ] {
+                    let mut g_cfg = prev_cfg.clone();
+                    g_cfg.generation = tpu_gen;
+                    crate::config::set_global_init_config(g_cfg);
+                    let bc_proto = mp.build_barnacore_executable_proto();
+                    assert_eq!(bc_proto.programs.len(), 1);
+                }
+                crate::config::set_global_init_config(prev_cfg);
             }
             let cm_proto = mp.build_compiler_metadata_proto();
             assert_eq!(cm_proto.module_name.as_deref(), Some(mp.name.as_str()));

@@ -227,6 +227,22 @@ def get_repo_root() -> Path:
     return Path(__file__).resolve().parent.parent
 
 
+def resolve_cargo_target_dir(repo_root: Path) -> Path:
+    """Resolves the Cargo target directory for `repo_root`, honoring `CARGO_TARGET_DIR`.
+
+    Args:
+        repo_root: Path to the workspace root directory.
+
+    Returns:
+        Active Cargo target directory path (`CARGO_TARGET_DIR` for the workspace root
+        when non-empty, otherwise `<repo_root>/target`).
+    """
+    env_target = os.environ.get("CARGO_TARGET_DIR", "").strip()
+    if env_target and repo_root.resolve() == get_repo_root().resolve():
+        return Path(env_target)
+    return repo_root / "target"
+
+
 def get_augmented_env() -> dict[str, str]:
     """Returns `os.environ` augmented with standard cargo and toolchain paths.
 
@@ -252,7 +268,8 @@ def get_augmented_env() -> dict[str, str]:
             paths.append(str(candidate))
 
     env["PATH"] = os.pathsep.join(paths)
-    env["CARGO_TARGET_DIR"] = str(get_repo_root() / "target")
+    if not env.get("CARGO_TARGET_DIR", "").strip():
+        env["CARGO_TARGET_DIR"] = str(get_repo_root() / "target")
     env.setdefault("CARGO_INCREMENTAL", "0")
     return env
 
@@ -526,6 +543,16 @@ def verify_workspace_ast_invariants(
         for banned_crate in ("anyhow", "thiserror", "eyre", "miette", "snafu"):
             if re.search(rf"\b{banned_crate}\b", toml_text):
                 violations.append(f"{toml_path.name}: banned dependency '{banned_crate}'")
+
+    cargo_lock = repo_root / "Cargo.lock"
+    if cargo_lock.exists():
+        for pkg_block in cargo_lock.read_text(encoding="utf-8").split("[[package]]"):
+            if re.search(r'^\s*name\s*=\s*"libtpu-[^"]+"', pkg_block, re.MULTILINE):
+                for banned_crate in ("anyhow", "thiserror", "eyre", "miette", "snafu"):
+                    if re.search(rf'"\b{banned_crate}\b', pkg_block):
+                        violations.append(
+                            f"Cargo.lock: workspace crate depends on banned '{banned_crate}'"
+                        )
 
     banned_rs_pats = (
         r"\banyhow\b",
@@ -1024,7 +1051,7 @@ def calculate_rust_doc_coverage(repo_root: Path, force_run: bool = True) -> tupl
     Returns:
         Tuple of `(with_docs, total_items)`.
     """
-    doc_dir = repo_root / "target" / "doc"
+    doc_dir = resolve_cargo_target_dir(repo_root) / "doc"
     if force_run and doc_dir.exists():
         for old_json in doc_dir.glob("*.json"):
             old_json.unlink(missing_ok=True)
@@ -1381,7 +1408,8 @@ def calculate_test_coverage(repo_root: Path, force_run: bool = True) -> float:
     Returns:
         Minimum test coverage percentage across all measured suites (0.0 to 100.0).
     """
-    cov_path = repo_root / "target" / "llvm-cov" / "coverage.json"
+    target_dir = resolve_cargo_target_dir(repo_root)
+    cov_path = target_dir / "llvm-cov" / "coverage.json"
     if force_run and cov_path.exists():
         cov_path.unlink(missing_ok=True)
 
@@ -1418,7 +1446,7 @@ def calculate_test_coverage(repo_root: Path, force_run: bool = True) -> float:
         float(branches_info["percent"]) if int(branches_info.get("count", 0)) > 0 else line_pct
     )
 
-    py_cov_path = repo_root / "target" / "llvm-cov" / "py_coverage.json"
+    py_cov_path = target_dir / "llvm-cov" / "py_coverage.json"
     if force_run or not py_cov_path.exists():
         print("==> [shields] Generating Python test coverage report via pytest...")
         py_cov_path.parent.mkdir(parents=True, exist_ok=True)
@@ -1511,7 +1539,7 @@ def calculate_cpp_test_coverage(repo_root: Path, force_run: bool = True) -> floa
     Returns:
         Minimum of C/C++ line, function, and branch coverage percentages (0.0 to 100.0).
     """
-    cpp_cov_path = repo_root / "target" / "llvm-cov" / "cpp_coverage.json"
+    cpp_cov_path = resolve_cargo_target_dir(repo_root) / "llvm-cov" / "cpp_coverage.json"
     build_dir = repo_root / "cpp" / "build"
     profdata = build_dir / "test_libtpu.profdata"
     test_bin = build_dir / "test_libtpu"

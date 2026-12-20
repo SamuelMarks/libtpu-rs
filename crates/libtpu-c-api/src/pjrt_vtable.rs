@@ -2014,6 +2014,16 @@ mod tests {
                 (api.pjrt_executable_deserialize_and_load)(ptr::addr_of_mut!(ex_deser).cast())
                     .is_null()
             );
+            ex_deser.struct_size = 48;
+            assert!(
+                (api.pjrt_executable_deserialize_and_load)(ptr::addr_of_mut!(ex_deser).cast())
+                    .is_null()
+            );
+            ex_deser.struct_size = 40;
+            let short_deser_err =
+                (api.pjrt_executable_deserialize_and_load)(ptr::addr_of_mut!(ex_deser).cast());
+            assert!(!short_deser_err.is_null());
+            drop(Box::from_raw(short_deser_err));
 
             let mut lex_delete = crate::pjrt_types::PJRT_LoadedExecutable_Delete_Args {
                 struct_size: size_of::<crate::pjrt_types::PJRT_LoadedExecutable_Delete_Args>(),

@@ -331,6 +331,7 @@ def test_orchestrator_default_subprocess_runner_and_dunder_main(
             "",
         )
 
+    hermetic_sysfs = tmp_path / "sys_accel"
     out_json = tmp_path / "out" / "diff.json"
     rep = lfd.run_multi_framework_differential(
         repo_root=repo_root,
@@ -338,6 +339,7 @@ def test_orchestrator_default_subprocess_runner_and_dunder_main(
         official_lib=None,
         frameworks=("jax", "tensorflow", "torchtpu"),
         output_json=out_json,
+        sysfs_accel_root=hermetic_sysfs,
         runner=_mock_runner,
     )
     assert rep["overall_parity_passed"] is True
@@ -373,6 +375,7 @@ def test_orchestrator_default_subprocess_runner_and_dunder_main(
         frameworks=("interop",),
         llm_hidden_dim=8192,
         output_json=None,
+        sysfs_accel_root=hermetic_sysfs,
         runner=_capturing_mock_runner,
     )
     assert rep_no_file["overall_parity_passed"] is True
@@ -388,6 +391,7 @@ def test_orchestrator_default_subprocess_runner_and_dunder_main(
             frameworks=("jax",),
             llm_hidden_dim=1024,
             output_json=None,
+            sysfs_accel_root=hermetic_sysfs,
             runner=_mock_runner,
         )
 
@@ -403,6 +407,8 @@ def test_orchestrator_default_subprocess_runner_and_dunder_main(
                 "jax,tensorflow,torchtpu",
                 "--llm-hidden-dim",
                 "16384",
+                "--sysfs-accel-root",
+                str(hermetic_sysfs),
                 "--output",
                 str(llm_cli_out),
             ],
@@ -436,9 +442,12 @@ def test_orchestrator_default_subprocess_runner_and_dunder_main(
         "4",
         "--hidden-dim",
         "8",
+        "--sysfs-accel-root",
+        str(hermetic_sysfs),
         "--output",
         str(real_out),
     ]
+    monkeypatch.setenv("LIBTPU_INIT_ARGS", "--tpu_driver_mode=simulated")
     monkeypatch.setattr(sys, "argv", cli_argv)
     with pytest.raises(SystemExit) as exc_info:
         runpy.run_path(str(Path(lfd.__file__).resolve()), run_name="__main__")

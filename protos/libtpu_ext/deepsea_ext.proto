@@ -188,3 +188,64 @@ message DmaDescriptorRingConfigProto {
   uint32 sync_flag_base_id = 5;
   bool iommu_scatter_gather_enabled = 6;
 }
+
+// Lossless bijective wire envelope for real-silicon LibTpuError variants across StatusProto and SDKs.
+message SiliconErrorEnvelopeProto {
+  string variant_tag = 1;
+  int32 pjrt_code = 2;
+  uint32 device_or_chip_id = 3;
+  int32 fd_or_group = 4;
+  uint32 region_or_port = 5;
+  uint64 primary_addr = 6;
+  uint64 secondary_addr = 7;
+  uint64 expected_or_mask = 8;
+  uint64 observed_or_csr = 9;
+  string subsystem = 10;
+  string context_label = 11;
+  string hlo_op_name = 12;
+  string reason = 13;
+  int32 os_errno = 14;
+  bool has_os_errno = 15;
+}
+
+// Structured live LD_PRELOAD kernel ioctl, mmap, BAR0/BAR2 MMIO, and eventfd trace record.
+message SiliconMmioTraceRecordProto {
+  uint64 seq = 1;
+  uint64 timestamp_ns = 2;
+  string event_kind = 3;
+  string target_path = 4;
+  int32 fd_or_bar = 5;
+  uint64 cmd_or_offset = 6;
+  uint64 value_or_size = 7;
+  int64 return_code = 8;
+  bytes struct_payload = 9;
+  string symbol_name = 10;
+}
+
+// Captured real-silicon reference kernel execution trace with IMEM/CMEM and TpuExecutableProto.
+message SiliconKernelCaptureProto {
+  string generation = 1;
+  string workload_name = 2;
+  bytes tpu_executable_proto_bytes = 3;
+  bytes imem_code_segment_bytes = 4;
+  bytes cmem_data_segment_bytes = 5;
+  uint64 entry_point_pc = 6;
+  repeated SiliconMmioTraceRecordProto trace_records = 7;
+}
+
+// Lifted hardware VLIW / SparseCore / BarnaCore protobuf-to-machine-word bitfield specification.
+message HardwareIsaBitfieldSpecProto {
+  string isa_family = 1;
+  string sequencer_kind = 2;
+  uint32 bundle_byte_width = 3;
+  uint32 hbm_bundle_byte_width = 4;
+  uint32 hbm_chunk_byte_width = 5;
+  uint32 bundles_per_chunk = 6;
+  uint32 check_byte = 7;
+  uint32 check_byte_mask = 8;
+  string slot_name = 9;
+  string field_name = 10;
+  uint32 bit_offset = 11;
+  uint32 bit_width = 12;
+  string shift_mask_hex = 13;
+}

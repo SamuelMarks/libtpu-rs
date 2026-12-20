@@ -156,6 +156,18 @@ class ErrorCode(enum.IntEnum):
     UNAUTHENTICATED = 16
 
 
+_SILICON_ERROR_PREFIXES: tuple[tuple[str, str], ...] = (
+    ("VFIO container/group attach failed", "VfioContainerAttachError"),
+    ("VFIO region map error", "VfioRegionMapError"),
+    ("Physical HIB/PLL/GCSR bring-up error", "PhysicalHibBringUpError"),
+    ("Physical HBM DMA engine error", "PhysicalHbmDmaEngineError"),
+    ("DeepSea hardware ISA encode error", "DeepseaHardwareIsaEncodeError"),
+    ("Executable relocation segment error", "ExecutableRelocationSegmentError"),
+    ("Hardware ASIC trap", "HardwareAsicTrapError"),
+    ("Physical ICI optical fabric error", "PhysicalIciFabricError"),
+)
+
+
 class TpuError(RuntimeError):
     """Exception raised when a TPU runtime or C FFI operation fails.
 
@@ -184,6 +196,17 @@ class TpuError(RuntimeError):
         if 0 <= self.code <= 16:
             return ErrorCode(self.code)
         return ErrorCode.UNKNOWN
+
+    def silicon_variant_tag(self) -> str | None:
+        """Classifies `self.details` into its real-silicon `LibTpuError` variant tag if matched.
+
+        Returns:
+            Canonical `LibTpuError` variant name string, or `None` for non-silicon errors.
+        """
+        for prefix, variant_tag in _SILICON_ERROR_PREFIXES:
+            if self.details.startswith(prefix):
+                return variant_tag
+        return None
 
 
 class TpuGeneration(enum.IntEnum):
@@ -894,6 +917,41 @@ class _LibTpuSafetensorsP2pLoadArgs(ctypes.Structure):
         ("strict_p2p", ctypes.c_bool),
         ("reserved_pad", ctypes.c_uint8 * 6),
         ("buffers_out", ctypes.c_void_p),
+    ]
+
+
+class _LibTpuOrbaxP2pLoadArgs(ctypes.Structure):
+    """C ABI structure matching `LibTpuOrbaxP2pLoadArgs` (`64` bytes)."""
+
+    _fields_ = [
+        ("struct_size", ctypes.c_size_t),
+        ("client", ctypes.c_void_p),
+        ("manifest_path", ctypes.c_char_p),
+        ("array_key", ctypes.c_char_p),
+        ("device_ids", ctypes.c_void_p),
+        ("num_devices", ctypes.c_size_t),
+        ("placement", ctypes.c_uint8),
+        ("strict_p2p", ctypes.c_bool),
+        ("reserved_pad", ctypes.c_uint8 * 6),
+        ("buffers_out", ctypes.c_void_p),
+    ]
+
+
+class _LibTpuMultiHostXSpaceMergeArgs(ctypes.Structure):
+    """C ABI structure matching `LibTpuMultiHostXSpaceMergeArgs` (`80` bytes)."""
+
+    _fields_ = [
+        ("struct_size", ctypes.c_size_t),
+        ("pod_slice_id", ctypes.c_uint32),
+        ("num_hosts", ctypes.c_uint32),
+        ("skew_budget_ns", ctypes.c_uint64),
+        ("host_ids", ctypes.c_void_p),
+        ("ptp_offsets_ns", ctypes.c_void_p),
+        ("xspace_ptrs", ctypes.c_void_p),
+        ("xspace_lens", ctypes.c_void_p),
+        ("out_bytes", ctypes.c_void_p),
+        ("max_out_len", ctypes.c_size_t),
+        ("out_len", ctypes.POINTER(ctypes.c_size_t)),
     ]
 
 
@@ -2206,6 +2264,74 @@ class TpuClient:
             ctypes.addressof(c_outs),
         )
         st: _LibTpuCStatus = self._lib.libtpu_rs_load_safetensors_sharded_p2p(ctypes.byref(args))
+        if int(st.code) != 0:
+            msg = ctypes.string_at(int(st.message or 0)).decode("utf-8", errors="replace")
+            code = int(st.code)
+            self._lib.libtpu_rs_status_free(st)
+            raise TpuError(code, msg)
+        buffers: list[TpuBuffer] = []
+        for idx, dev_id in enumerate(device_ids):
+            buf = TpuBuffer(
+                self._lib,
+                ctypes.c_void_p(int(c_outs[idx] or 0)),
+                0,
+                device_id=int(dev_id),
+            )
+            num_elems = 1
+            for dim_ext in buf.shape():
+                num_elems *= dim_ext
+            buf._num_elements = num_elems
+            buffers.append(buf)
+        return buffers
+
+    def load_orbax_p2p(
+        self,
+        manifest_path: str | os.PathLike[str],
+        array_key: str,
+        device_ids: Sequence[int] = (0,),
+        placement: CheckpointShardPlacement = CheckpointShardPlacement.REPLICATED_ALL_CHIPS,
+        *,
+        strict_p2p: bool = False,
+    ) -> list[TpuBuffer]:
+        """Streams an `Orbax` (`OCDBT` + Zarr v3) tensor directly into `TpuBuffer`s via BAR2 P2P.
+
+        Args:
+            manifest_path: Filesystem path to the `Orbax` OCDBT checkpoint shard.
+            array_key: Target Zarr v3 array key inside the OCDBT manifest.
+            device_ids: Ordered sequence of target logical TPU device IDs (`>= 1`).
+            placement: Multi-chip `CheckpointShardPlacement` sharding policy.
+            strict_p2p: When `True`, raises `TpuError` if direct BAR2 P2P is unavailable.
+
+        Returns:
+            List of allocated `TpuBuffer` handles (one per device in `device_ids`).
+
+        Raises:
+            TpuError: If `device_ids` is empty, `manifest_path` or `array_key` is invalid/corrupt,
+                or `strict_p2p` cannot be satisfied.
+        """
+        if len(device_ids) == 0:
+            raise TpuError(int(ErrorCode.INVALID_ARGUMENT), "device_ids must not be empty")
+        self._lib.libtpu_rs_load_orbax_ocdbt_sharded_p2p.argtypes = [
+            ctypes.POINTER(_LibTpuOrbaxP2pLoadArgs)
+        ]
+        self._lib.libtpu_rs_load_orbax_ocdbt_sharded_p2p.restype = _LibTpuCStatus
+        c_devs = (ctypes.c_uint32 * len(device_ids))(*(int(d) for d in device_ids))
+        c_outs = (ctypes.c_void_p * len(device_ids))()
+        c_path = os.fsencode(os.fspath(manifest_path))
+        c_key = array_key.encode("utf-8")
+        args = _LibTpuOrbaxP2pLoadArgs(
+            ctypes.sizeof(_LibTpuOrbaxP2pLoadArgs),
+            int(self._handle.value or 0),
+            c_path,
+            c_key,
+            ctypes.addressof(c_devs),
+            len(device_ids),
+            int(placement.value),
+            strict_p2p,
+            (ctypes.c_uint8 * 6)(0, 0, 0, 0, 0, 0),
+            ctypes.addressof(c_outs),
+        )
+        st: _LibTpuCStatus = self._lib.libtpu_rs_load_orbax_ocdbt_sharded_p2p(ctypes.byref(args))
         if int(st.code) != 0:
             msg = ctypes.string_at(int(st.message or 0)).decode("utf-8", errors="replace")
             code = int(st.code)
@@ -4349,6 +4475,74 @@ def format_autotune_init_flag(level: int) -> str:
     if level < 0:
         raise TpuError(int(ErrorCode.INVALID_ARGUMENT), f"Invalid autotune level {level}")
     return str(call_native_c("format_autotune_init_flag", int(level)))
+
+
+def merge_multihost_xspaces_pb(
+    pod_slice_id: int,
+    host_ids: Sequence[int],
+    ptp_offsets_ns: Sequence[int],
+    xspace_blobs: Sequence[bytes],
+    *,
+    skew_budget_ns: int = 50,
+) -> bytes:
+    """Merges per-host `tensorflow.profiler.XSpace` blobs onto a PTP/OCS-aligned pod timeline.
+
+    Args:
+        pod_slice_id: Multi-host pod slice identifier (`>= 0`).
+        host_ids: Ordered sequence of participating worker host ordinals (`>= 1`).
+        ptp_offsets_ns: Signed IEEE-1588 PTP host clock offsets in ns (`len == len(host_ids)`).
+        xspace_blobs: Serialized per-host `XSpace` protobuf payloads (`len == len(host_ids)`).
+        skew_budget_ns: Maximum tolerated inter-host clock skew in nanoseconds (`default 50`).
+
+    Returns:
+        Serialized merged `tensorflow.profiler.XSpace` protobuf bytes.
+
+    Raises:
+        TpuError: If inputs are empty/mismatched, any blob fails protobuf decode, or inter-host
+            clock skew exceeds `skew_budget_ns`.
+    """
+    n_hosts = len(host_ids)
+    if n_hosts == 0 or len(ptp_offsets_ns) != n_hosts or len(xspace_blobs) != n_hosts:
+        raise TpuError(
+            int(ErrorCode.INVALID_ARGUMENT),
+            "host_ids, ptp_offsets_ns, and xspace_blobs must be non-empty and equal length",
+        )
+    lib = _load_cdll()
+    lib.libtpu_rs_merge_multihost_xspace_pb.argtypes = [
+        ctypes.POINTER(_LibTpuMultiHostXSpaceMergeArgs)
+    ]
+    lib.libtpu_rs_merge_multihost_xspace_pb.restype = _LibTpuCStatus
+    c_hosts = (ctypes.c_uint32 * n_hosts)(*(int(h) for h in host_ids))
+    c_offsets = (ctypes.c_int64 * n_hosts)(*(int(off) for off in ptp_offsets_ns))
+    raw_bufs = [ctypes.create_string_buffer(blob, len(blob)) for blob in xspace_blobs]
+    c_ptrs = (ctypes.c_void_p * n_hosts)(*(ctypes.addressof(b) for b in raw_bufs))
+    c_lens = (ctypes.c_size_t * n_hosts)(*(len(blob) for blob in xspace_blobs))
+    out_len = ctypes.c_size_t(0)
+    args = _LibTpuMultiHostXSpaceMergeArgs(
+        ctypes.sizeof(_LibTpuMultiHostXSpaceMergeArgs),
+        int(pod_slice_id),
+        n_hosts,
+        int(skew_budget_ns),
+        ctypes.addressof(c_hosts),
+        ctypes.addressof(c_offsets),
+        ctypes.addressof(c_ptrs),
+        ctypes.addressof(c_lens),
+        0,
+        0,
+        ctypes.pointer(out_len),
+    )
+    q_st: _LibTpuCStatus = lib.libtpu_rs_merge_multihost_xspace_pb(ctypes.byref(args))
+    if int(q_st.code) != 0:
+        msg = ctypes.string_at(int(q_st.message or 0)).decode("utf-8", errors="replace")
+        code = int(q_st.code)
+        lib.libtpu_rs_status_free(q_st)
+        raise TpuError(code, msg)
+    req_bytes = int(out_len.value)
+    out_arr = (ctypes.c_uint8 * max(req_bytes, 1))()
+    args.out_bytes = ctypes.addressof(out_arr)
+    args.max_out_len = req_bytes
+    _ = lib.libtpu_rs_merge_multihost_xspace_pb(ctypes.byref(args))
+    return bytes(out_arr)[:req_bytes]
 
 
 from libtpu._interop import (  # noqa: E402

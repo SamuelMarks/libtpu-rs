@@ -981,6 +981,116 @@ int main(void) {
   libtpu_rs_buffer_destroy(st_out_buf);
   (void)remove(c11_st_path);
 
+  /* Phase 2 §5.3 C11 `libtpu_rs_load_orbax_ocdbt_sharded_p2p` */
+  _Static_assert(sizeof(LibTpuOrbaxP2pLoadArgs) == 64,
+                 "C11 LibTpuOrbaxP2pLoadArgs == 64");
+  const char *c11_orb_path = "/tmp/libtpu_c11_orbax_test.ocdbt";
+  const uint8_t orb_magic[8] = {'O', 'C', 'D', 'B', 'T', 0U, 1U, 0U};
+  const char c11_orb_hdr[] =
+      "{\"format\":\"orbax_ocdbt_zarr_v3\",\"arrays\":{\"w\":{\"data_type\":"
+      "\"float32\",\"shape\":[4],\"chunk_grid\":[4,1],\"chunks\":[{\"offset\":"
+      "0,"
+      "\"length\":16}]}}}";
+  const uint64_t c11_orb_hdr_len = (uint64_t)(sizeof(c11_orb_hdr) - 1U);
+  FILE *orb_fp = fopen(c11_orb_path, "wb");
+  if (orb_fp == NULL) {
+    return 35;
+  }
+  if (fwrite(orb_magic, 1U, 8U, orb_fp) != 8U ||
+      fwrite(&c11_orb_hdr_len, sizeof(uint64_t), 1U, orb_fp) != 1U ||
+      fwrite(c11_orb_hdr, 1U, sizeof(c11_orb_hdr) - 1U, orb_fp) !=
+          (sizeof(c11_orb_hdr) - 1U) ||
+      fwrite(p2p_src, sizeof(float), 4U, orb_fp) != 4U) {
+    fclose(orb_fp);
+    return 35;
+  }
+  fclose(orb_fp);
+  PJRT_Buffer *orb_out_buf = NULL;
+  LibTpuOrbaxP2pLoadArgs orb_args = {sizeof(LibTpuOrbaxP2pLoadArgs),
+                                     don_cli,
+                                     c11_orb_path,
+                                     "w",
+                                     &st_dev0,
+                                     1U,
+                                     0U,
+                                     true,
+                                     {0U, 0U, 0U, 0U, 0U, 0U},
+                                     &orb_out_buf};
+  LibTpuCStatus orb_strict_err =
+      libtpu_rs_load_orbax_ocdbt_sharded_p2p(&orb_args);
+  if (orb_strict_err.code == 0) {
+    return 36;
+  }
+  libtpu_rs_status_free(orb_strict_err);
+  orb_args.strict_p2p = false;
+  if (libtpu_rs_load_orbax_ocdbt_sharded_p2p(&orb_args).code != 0 ||
+      orb_out_buf == NULL) {
+    return 37;
+  }
+  float orb_dst[4] = {0.0F, 0.0F, 0.0F, 0.0F};
+  if (libtpu_rs_buffer_to_host(orb_out_buf, (uint8_t *)orb_dst, sizeof(orb_dst))
+              .code != 0 ||
+      orb_dst[0] != 2.5F || orb_dst[3] != 10.0F) {
+    return 38;
+  }
+  libtpu_rs_buffer_destroy(orb_out_buf);
+  (void)remove(c11_orb_path);
+
+  /* Phase 5 §8.3 C11 `libtpu_rs_merge_multihost_xspace_pb` */
+  _Static_assert(sizeof(LibTpuMultiHostXSpaceMergeArgs) == 80,
+                 "C11 LibTpuMultiHostXSpaceMergeArgs == 80");
+  const uint32_t xsp_hosts[2] = {0U, 1U};
+  const int64_t xsp_bad_skew[2] = {0LL, 250LL};
+  const int64_t xsp_good_skew[2] = {4LL, -8LL};
+  const uint8_t xsp_empty = 0U;
+  const uint8_t *xsp_ptrs[2] = {&xsp_empty, &xsp_empty};
+  const size_t xsp_lens[2] = {0U, 0U};
+  size_t xsp_merged_len = 0U;
+  LibTpuMultiHostXSpaceMergeArgs xsp_args = {
+      sizeof(LibTpuMultiHostXSpaceMergeArgs),
+      7U,
+      2U,
+      50ULL,
+      xsp_hosts,
+      xsp_bad_skew,
+      xsp_ptrs,
+      xsp_lens,
+      NULL,
+      0U,
+      &xsp_merged_len};
+  LibTpuCStatus xsp_skew_err = libtpu_rs_merge_multihost_xspace_pb(&xsp_args);
+  if (xsp_skew_err.code == 0) {
+    return 39;
+  }
+  libtpu_rs_status_free(xsp_skew_err);
+  xsp_args.ptp_offsets_ns = xsp_good_skew;
+  if (libtpu_rs_merge_multihost_xspace_pb(&xsp_args).code != 0 ||
+      xsp_merged_len == 0U) {
+    return 40;
+  }
+
+  /* Phase 9 §12.1 C11 `libtpu_rs_query_hardware_sensor_telemetry` */
+  _Static_assert(sizeof(LibTpuHardwareSensorTelemetry) == 64,
+                 "C11 LibTpuHardwareSensorTelemetry == 64");
+  LibTpuCStatus sens_null_err =
+      libtpu_rs_query_hardware_sensor_telemetry(0U, NULL);
+  if (sens_null_err.code == 0) {
+    return 41;
+  }
+  libtpu_rs_status_free(sens_null_err);
+  LibTpuHardwareSensorTelemetry c11_sens;
+  LibTpuCStatus sens_oob_err =
+      libtpu_rs_query_hardware_sensor_telemetry(99U, &c11_sens);
+  if (sens_oob_err.code == 0) {
+    return 42;
+  }
+  libtpu_rs_status_free(sens_oob_err);
+  if (libtpu_rs_query_hardware_sensor_telemetry(0U, &c11_sens).code != 0 ||
+      c11_sens.thermal_millicelsius == 0U || c11_sens.power_milliwatts == 0U ||
+      c11_sens.hbm_capacity_bytes == 0ULL) {
+    return 43;
+  }
+
   libtpu_rs_client_destroy(don_cli);
   return 0;
 }

@@ -294,24 +294,43 @@ pub unsafe extern "C" fn PLUGIN_Profiler_Stop(raw_args: *mut std::ffi::c_void) -
 ///
 /// `args` must be a valid [`PLUGIN_Profiler_CollectData_Args`].
 unsafe fn handle_profiler_collect_data(args: &mut PLUGIN_Profiler_CollectData_Args) {
-    let xspace_bytes = borrow_live_handle(args.profiler.cast_const()).map_or_else(
-        || TpuCoreProfiler::new().collect_xspace_bytes(),
-        |inst| {
+    let caller_cap = if args.size_in_bytes.is_null() {
+        0
+    } else {
+        // SAFETY: `args.size_in_bytes` is non-null.
+        unsafe { *args.size_in_bytes }
+    };
+    let xspace_bytes: Vec<u8> = if let Some(inst) = borrow_live_handle(args.profiler.cast_const()) {
+        if args.buffer.is_null() {
             let _ = inst.inner.stop();
-            inst.inner.collect_xspace_bytes()
-        },
-    );
-    let xspace_len = xspace_bytes.len();
+            let fresh = inst.inner.collect_xspace_bytes();
+            *inst.last_xspace.lock() = fresh.clone().into_boxed_slice();
+            fresh
+        } else {
+            let mut guard = inst.last_xspace.lock();
+            if guard.is_empty() {
+                let _ = inst.inner.stop();
+                *guard = inst.inner.collect_xspace_bytes().into_boxed_slice();
+            }
+            guard.to_vec()
+        }
+    } else {
+        TpuCoreProfiler::new().collect_xspace_bytes()
+    };
+    let out_len = if args.buffer.is_null() {
+        xspace_bytes.len()
+    } else {
+        let copy_len = xspace_bytes.len().min(caller_cap);
+        // SAFETY: `args.buffer` points to a caller buffer of at least `copy_len <= caller_cap` bytes.
+        unsafe {
+            ptr::copy_nonoverlapping(xspace_bytes.as_ptr(), args.buffer, copy_len);
+        }
+        copy_len
+    };
     if !args.size_in_bytes.is_null() {
         // SAFETY: `args.size_in_bytes` is non-null.
         unsafe {
-            *args.size_in_bytes = xspace_len;
-        }
-    }
-    if !args.buffer.is_null() {
-        // SAFETY: `args.buffer` points to a caller buffer of at least `xspace_len` bytes.
-        unsafe {
-            ptr::copy_nonoverlapping(xspace_bytes.as_ptr(), args.buffer, xspace_len);
+            *args.size_in_bytes = out_len;
         }
     }
 }

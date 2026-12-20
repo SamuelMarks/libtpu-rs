@@ -954,6 +954,25 @@ pub(crate) fn borrow_live_handle_mut<'a, T: 'static>(ptr: *mut T) -> Option<&'a 
     })
 }
 
+/// Executes `f(&*ptr)` while holding the [`LIVE_TYPED_HANDLES`] mutex so concurrent
+/// [`take_live_handle`] calls cannot reclaim `ptr` mid-invocation.
+///
+/// # Arguments
+///
+/// * `addr` - Candidate handle address cast to `usize`.
+/// * `f` - Closure receiving `&T` while [`LIVE_TYPED_HANDLES`] remains locked.
+pub(crate) fn with_live_handle<T: 'static, R>(addr: usize, f: impl FnOnce(&T) -> R) -> Option<R> {
+    let guard = live_typed_handles().lock();
+    if guard.contains(&(std::any::TypeId::of::<T>(), addr)) {
+        // SAFETY: `addr` was allocated via `box_registered_handle::<T>` and cannot be reclaimed while `guard` is held.
+        let out = f(unsafe { &*(addr as *const T) });
+        drop(guard);
+        Some(out)
+    } else {
+        None
+    }
+}
+
 /// Unregisters and reclaims `Box<T>` if `ptr` is currently live in [`LIVE_TYPED_HANDLES`].
 ///
 /// # Arguments
@@ -1107,6 +1126,17 @@ mod tests {
         assert_eq!(caught, 42);
         maybe_trace_pjrt_dispatch(false, "TestArgs", 8);
         maybe_trace_pjrt_dispatch(true, "TestArgs", 8);
+
+        let live_u64 = box_registered_handle(99_u64);
+        assert_eq!(
+            with_live_handle::<u64, u64>(live_u64 as usize, |v| *v),
+            Some(99_u64)
+        );
+        assert!(take_live_handle(live_u64).is_some());
+        assert_eq!(
+            with_live_handle::<u64, u64>(live_u64 as usize, |v| *v),
+            None
+        );
 
         let mut dummy_args: usize = size_of::<usize>();
         let raw_ptr = ptr::addr_of_mut!(dummy_args).cast::<std::ffi::c_void>();

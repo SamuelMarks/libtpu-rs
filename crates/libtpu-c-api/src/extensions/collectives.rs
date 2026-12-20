@@ -701,9 +701,9 @@ fn wrap_cross_host_batch_event(core_events: &[std::sync::Arc<PjrtCoreEvent>]) ->
     });
     let pending_addr = pending_ptr as usize;
     first.on_ready(Box::new(move |err_opt| {
-        if let Some(c_ev) = borrow_live_handle::<PJRT_Event>(pending_addr as *const PJRT_Event) {
+        let _ = crate::pjrt_helpers::with_live_handle::<PJRT_Event, ()>(pending_addr, |c_ev| {
             c_ev.inner.set(err_opt);
-        }
+        });
     }));
     pending_ptr
 }

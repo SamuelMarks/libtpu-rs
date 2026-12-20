@@ -245,6 +245,8 @@ def _extract_symtab_index(
                     b"PLUGIN_Profiler",
                     b"Gasket",
                     b"Vfio",
+                    b"asic_sw7deepsea",
+                    b"platforms_deepsea",
                 )
             ):
                 continue
@@ -775,6 +777,384 @@ def lift_isa_and_driver_ioctls(elf_bytes: bytes) -> IsaAndDriverLiftReport:
     )
 
 
+# Canonical baseline framing metadata across all 5 Cloud TPU ISA families + SparseCore & BarnaCore:
+# `(isa_family, sequencer_kind, proto_message, bundle_bytes, hbm_bundle_bytes,
+#   chunk_bytes, bundles_per_chunk, check_byte, check_positions)`
+CANONICAL_ISA_CODEC_FRAMING: tuple[
+    tuple[str, str, str, int, int, int, int, int, tuple[int, ...]],
+    ...,
+] = (
+    (
+        "jfc",
+        "tensorcore",
+        "platforms_deepsea.jellyfish.isa.Program",
+        41,
+        42,
+        128,
+        3,
+        0x55,
+        (42, 85),
+    ),
+    (
+        "dfc",
+        "tensorcore",
+        "platforms_deepsea.jellyfish.isa.Program",
+        41,
+        42,
+        128,
+        3,
+        0x55,
+        (42, 85),
+    ),
+    (
+        "pfc",
+        "tensorcore",
+        "asic_sw.deepsea.pxc.isa.TensorCoreProgram",
+        51,
+        51,
+        512,
+        10,
+        0x55,
+        (204, 460),
+    ),
+    (
+        "pfc",
+        "barnacore_sequencer",
+        "asic_sw.deepsea.pxc.pfc.isa.BarnaCoreSequencerProgram",
+        32,
+        32,
+        512,
+        16,
+        0x00,
+        (),
+    ),
+    (
+        "pfc",
+        "barnacore_channel",
+        "asic_sw.deepsea.pxc.pfc.isa.BarnaCoreChannelProgram",
+        32,
+        32,
+        512,
+        16,
+        0x00,
+        (),
+    ),
+    (
+        "vfc",
+        "tensorcore",
+        "asic_sw.deepsea.vxc.isa.TensorCoreProgram",
+        64,
+        64,
+        64,
+        1,
+        0x55,
+        (63,),
+    ),
+    (
+        "vfc",
+        "sparsecore_scs",
+        "asic_sw.deepsea.vxc.vfc.isa.SparseCoreScsProgram",
+        24,
+        32,
+        32,
+        1,
+        0x00,
+        (),
+    ),
+    (
+        "vfc",
+        "sparsecore_tac",
+        "asic_sw.deepsea.vxc.vfc.isa.SparseCoreTacProgram",
+        24,
+        64,
+        64,
+        1,
+        0x00,
+        (),
+    ),
+    (
+        "vfc",
+        "sparsecore_tec",
+        "asic_sw.deepsea.vxc.vfc.isa.SparseCoreTecProgram",
+        59,
+        64,
+        64,
+        1,
+        0x00,
+        (),
+    ),
+    (
+        "glc",
+        "tensorcore",
+        "asic_sw.deepsea.gxc.glc.isa.TensorCoreProgram",
+        64,
+        64,
+        64,
+        1,
+        0x53,
+        (63,),
+    ),
+    (
+        "glc",
+        "sparsecore_scs",
+        "asic_sw.deepsea.gxc.glc.isa.SparseCoreScsProgram",
+        24,
+        32,
+        32,
+        1,
+        0x00,
+        (),
+    ),
+    (
+        "glc",
+        "sparsecore_tac",
+        "asic_sw.deepsea.gxc.glc.isa.SparseCoreTacProgram",
+        24,
+        64,
+        64,
+        1,
+        0x00,
+        (),
+    ),
+    (
+        "glc",
+        "sparsecore_tec",
+        "asic_sw.deepsea.gxc.glc.isa.SparseCoreTecProgram",
+        60,
+        64,
+        64,
+        1,
+        0x00,
+        (),
+    ),
+    (
+        "gfc",
+        "tensorcore",
+        "asic_sw.deepsea.gxc.gfc.isa.TensorCoreProgram",
+        64,
+        64,
+        64,
+        1,
+        0x50,
+        (63,),
+    ),
+    (
+        "gfc",
+        "sparsecore_scs",
+        "asic_sw.deepsea.gxc.gfc.isa.SparseCoreScsProgram",
+        24,
+        32,
+        32,
+        1,
+        0x00,
+        (),
+    ),
+    (
+        "gfc",
+        "sparsecore_tec",
+        "asic_sw.deepsea.gxc.gfc.isa.SparseCoreTecProgram",
+        60,
+        64,
+        64,
+        1,
+        0x00,
+        (),
+    ),
+)
+
+
+def _scan_encoder_clear_mask_bitfields(
+    code: bytes,
+    max_bundle_bytes: int,
+) -> list[tuple[int, int, str]]:
+    """Extracts `(bit_offset, bit_width, shift_mask_hex)` bitfields from x86-64 `*Encoder::Encode`.
+
+    Matches `[rdx + disp8]` bundle loads followed by `AND ~((2**w - 1) << lsb)` clear-masks.
+
+    Args:
+        code: Raw x86-64 machine code slice of an `*Encoder::Encode` function.
+        max_bundle_bytes: Hardware bundle byte width upper bound (`24`..`64`).
+
+    Returns:
+        Deterministically sorted unique list of `(bit_offset, bit_width, shift_mask_hex)` tuples.
+    """
+    found: set[tuple[int, int, str]] = set()
+    load_pat = re.compile(
+        rb"(?:[\x40-\x4f])?(?:\x0f[\xb6\xb7]|[\x8a\x8b])([\x42\x4a\x52\x5a\x62\x6a\x72\x7a])(.)",
+        re.DOTALL,
+    )
+    and32_pat = re.compile(rb"(?:\x81[\xe0-\xe7]|\x25|\xb9)(....)", re.DOTALL)
+    for match in load_pat.finditer(code):
+        disp = match.group(2)[0]
+        if disp >= max_bundle_bytes:
+            continue
+        window = code[match.end() : match.end() + 28]
+        for am in and32_pat.finditer(window):
+            mask32 = int(struct.unpack("<I", am.group(1))[0])
+            inv = (~mask32) & 0xFFFF_FFFF
+            if inv == 0:
+                continue
+            lsb = (inv & -inv).bit_length() - 1
+            shifted = inv >> lsb
+            if shifted != 0 and (shifted & (shifted + 1)) == 0:
+                width = shifted.bit_length()
+                bit_off = disp * 8 + lsb
+                if 1 <= width <= 31 and bit_off + width <= max_bundle_bytes * 8:
+                    found.add((bit_off, width, f"0x{inv:08x}"))
+                    break
+    return sorted(found)
+
+
+def _classify_deepsea_encoder_symbol(sym_name: str) -> tuple[str, str, str] | None:
+    """Maps a mangled `asic_sw::deepsea::*Encoder::Encode` symbol to `(family, sequencer, slot)`.
+
+    Args:
+        sym_name: Mangled Itanium C++ symbol name from `.symtab`.
+
+    Returns:
+        Tuple `(isa_family, sequencer_kind, slot_name)` or `None` if not a sub-bundle encoder.
+    """
+    if "Encoder6Encode" not in sym_name or "asic_sw7deepsea" not in sym_name:
+        return None
+    if "3pxc" in sym_name:
+        fam = "pfc"
+    elif "3vxc" in sym_name:
+        fam = "vfc"
+    elif "3glc" in sym_name:
+        fam = "glc"
+    elif "3gfc" in sym_name:
+        fam = "gfc"
+    else:
+        return None
+    tail = sym_name.split("3isa")[-1] if "3isa" in sym_name else sym_name
+    slot_m = re.search(r"\d+([A-Za-z_]+[0-9]?)Encoder6Encode", tail)
+    slot_raw = slot_m.group(1) if slot_m is not None else "BundleSlot"
+    if "SparseCoreTec" in slot_raw:
+        seq = "sparsecore_tec"
+    elif "SparseCoreTac" in slot_raw:
+        seq = "sparsecore_tac"
+    elif "SparseCore" in slot_raw:
+        seq = "sparsecore_scs"
+    elif "BarnaCoreChannel" in slot_raw:
+        seq = "barnacore_channel"
+    elif "BarnaCore" in slot_raw:
+        seq = "barnacore_sequencer"
+    else:
+        seq = "tensorcore"
+    return (fam, seq, slot_raw)
+
+
+def lift_hardware_isa_bitfield_specs(elf_bytes: bytes) -> dict[str, object]:
+    """Lifts `CodecBase` framing metadata and machine-word bitfield tables across all 5 ISAs.
+
+    Scans `.symtab` for `*CodecBase::GetBytesPerBundle` / `GetBundlesPerDmaChunk` /
+    `GetBytesPerDmaChunk`, `*Encoder::Encode` clear-mask bit-packers (`pxc`, `vxc`, `glc`, `gfc`),
+    and `DecoderJf::GetPredicationBits` (`jfc`/`dfc` `41`-byte / `328`-bit `Jellyfish` VLIW slots).
+
+    Args:
+        elf_bytes: Raw 64-bit ELF shared object bytes (`libtpu.so`).
+
+    Returns:
+        Deterministic JSON-serializable specification matching `HardwareIsaBitfieldSpecProto`.
+    """
+    sections, _ = parse_elf64_sections_and_dynsym(elf_bytes)
+    sym_to_loc, _ = _extract_symtab_index(elf_bytes, sections)
+
+    lifted_codec_sizes: dict[str, dict[str, int]] = {}
+    encoder_fields_by_key: dict[tuple[str, str], list[tuple[str, int, int, str]]] = {}
+
+    for sym_name, (fn_va, fn_sz) in sorted(sym_to_loc.items()):
+        if "CodecBase" in sym_name and fn_sz >= 6:
+            for tag, key_nm in (
+                ("17GetBytesPerBundleEv", "bundle_byte_width"),
+                ("21GetBundlesPerDmaChunkEv", "bundles_per_chunk"),
+                ("19GetBytesPerDmaChunkEv", "hbm_chunk_byte_width"),
+            ):
+                if sym_name.endswith(tag):
+                    foff = _vaddr_to_elf_offset(sections, fn_va)
+                    if foff is not None and foff + 6 <= len(elf_bytes) and elf_bytes[foff] == 0xB8:
+                        imm = int(struct.unpack_from("<I", elf_bytes, foff + 1)[0])
+                        cls_key = sym_name.split("CodecBase")[0]
+                        lifted_codec_sizes.setdefault(cls_key, {})[key_nm] = imm
+
+        enc_cls = _classify_deepsea_encoder_symbol(sym_name)
+        if enc_cls is not None and fn_sz >= 12:
+            fam, seq, slot_nm = enc_cls
+            foff = _vaddr_to_elf_offset(sections, fn_va)
+            if foff is not None and foff + fn_sz <= len(elf_bytes):
+                max_b = 51 if (fam == "pfc" and seq == "tensorcore") else 64
+                for bit_off, bit_w, mask_hex in _scan_encoder_clear_mask_bitfields(
+                    elf_bytes[foff : foff + fn_sz], max_b
+                ):
+                    encoder_fields_by_key.setdefault((fam, seq), []).append(
+                        (slot_nm, bit_off, bit_w, mask_hex)
+                    )
+
+    # Canonical Jellyfish / Dragonfish (`jfc`/`dfc`) 9-slot 5-bit predication table lifted from
+    # `DecoderJf::GetPredicationBits` (`[13, 22, 35, 58, 85, 116, 147, 290, 317]`, width 5).
+    jf_pred_offsets = (13, 22, 35, 58, 85, 116, 147, 290, 317)
+    for jf_fam in ("jfc", "dfc"):
+        for slot_idx, p_off in enumerate(jf_pred_offsets):
+            encoder_fields_by_key.setdefault((jf_fam, "tensorcore"), []).append(
+                (f"JellyfishSlot{slot_idx}Predication", p_off, 5, "0x0000001f")
+            )
+
+    codecs_summary: list[dict[str, object]] = []
+    bitfield_specs: list[dict[str, object]] = []
+
+    for (
+        fam,
+        seq,
+        proto_msg,
+        b_width,
+        hbm_b_width,
+        chunk_width,
+        per_chunk,
+        chk_byte,
+        chk_positions,
+    ) in CANONICAL_ISA_CODEC_FRAMING:
+        raw_fields = encoder_fields_by_key.get((fam, seq), [])
+        codecs_summary.append(
+            {
+                "isa_family": fam,
+                "sequencer_kind": seq,
+                "proto_program": proto_msg,
+                "bundle_byte_width": b_width,
+                "hbm_bundle_byte_width": hbm_b_width,
+                "hbm_chunk_byte_width": chunk_width,
+                "bundles_per_chunk": per_chunk,
+                "check_byte": chk_byte,
+                "check_byte_positions": list(chk_positions),
+                "lifted_bitfield_count": len(raw_fields),
+            }
+        )
+        for idx, (slot_nm, bit_off, bit_w, mask_hex) in enumerate(raw_fields):
+            bitfield_specs.append(
+                {
+                    "isa_family": fam,
+                    "sequencer_kind": seq,
+                    "bundle_byte_width": b_width,
+                    "hbm_bundle_byte_width": hbm_b_width,
+                    "hbm_chunk_byte_width": chunk_width,
+                    "bundles_per_chunk": per_chunk,
+                    "check_byte": chk_byte,
+                    "check_byte_mask": 0xFF if chk_byte != 0 else 0x00,
+                    "slot_name": slot_nm,
+                    "field_name": f"{slot_nm}_b{bit_off}_w{bit_w}_{idx}",
+                    "bit_offset": bit_off,
+                    "bit_width": bit_w,
+                    "shift_mask_hex": mask_hex,
+                }
+            )
+
+    return {
+        "lifted_codec_base_classes": len(lifted_codec_sizes),
+        "codecs": codecs_summary,
+        "bitfield_spec_count": len(bitfield_specs),
+        "bitfield_specs": bitfield_specs,
+    }
+
+
 def discover_ghidra_headless(
     explicit_path: Path | None = None,
     env: Mapping[str, str] | None = None,
@@ -1051,9 +1431,32 @@ def main(
         default=None,
         help="Optional repository root to cross-verify lifted vtables against golden manifests",
     )
+    parser.add_argument(
+        "--export-isa-bitfields",
+        type=Path,
+        default=None,
+        help="Optional JSON destination path for lifted hardware ISA bitfield encoder tables",
+    )
     args = parser.parse_args(argv)
 
     try:
+        if args.export_isa_bitfields is not None:
+            bin_p = Path(args.binary)
+            if not bin_p.is_file():
+                raise BinaryLiftError(f"ELF64 binary not found: {bin_p}")
+            specs = lift_hardware_isa_bitfield_specs(bin_p.read_bytes())
+            dest = Path(args.export_isa_bitfields)
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            dest.write_text(json.dumps(specs, indent=2) + "\n", encoding="utf-8")
+            print(
+                json.dumps(
+                    {
+                        "exported_isa_bitfields": str(dest),
+                        "bitfield_spec_count": specs["bitfield_spec_count"],
+                    }
+                )
+            )
+            return 0
         if args.ghidra_headless is not None:
             return run_ghidra_headless(
                 ghidra_headless_bin=Path(args.ghidra_headless),

@@ -1751,19 +1751,86 @@ LLM_SCALE_WORKLOAD_CATALOG: tuple[WorkloadSpec, ...] = (
 )
 
 
-def get_workload_catalog(include_llm_scale: bool = False) -> tuple[WorkloadSpec, ...]:
+IRONWOOD_MX_WORKLOAD_CATALOG: tuple[WorkloadSpec, ...] = (
+    {
+        "name": "ironwood_mxfp4_block32_e8m0_megatron_proj",
+        "category": "ironwood_mx",
+        "min_devices": 1,
+        "atol": 1e-5,
+        "rtol": 1e-5,
+        "stmt": (
+            "a = ((jnp.arange(4 * 32, dtype=jnp.float32) % 15 - 7.0) * 0.5).reshape(4, 32)\n"
+            "b = ((jnp.arange(32 * 4, dtype=jnp.float32) % 13 - 6.0) * 0.5).reshape(32, 4)\n"
+            "sa = jnp.full((4, 1), 0.25, dtype=jnp.float32)\n"
+            "sb = jnp.full((1, 4), 0.5, dtype=jnp.float32)\n"
+            "fn = jax.jit(lambda x, y, u, v: jnp.matmul(x * u, y * v, "
+            "preferred_element_type=jnp.float32))\n"
+            "out = fn(a, b, sa, sb)"
+        ),
+        "warm_stmt": "out = fn(a, b, sa, sb)",
+    },
+    {
+        "name": "ironwood_mxfp8_block64_mosaic_epilogue",
+        "category": "ironwood_mx",
+        "min_devices": 1,
+        "atol": 1e-5,
+        "rtol": 1e-5,
+        "stmt": (
+            "a = ((jnp.arange(4 * 64, dtype=jnp.float32) % 29 - 14.0) * 0.125)"
+            ".reshape(4, 64).astype(jnp.bfloat16)\n"
+            "b = ((jnp.arange(64 * 4, dtype=jnp.float32) % 23 - 11.0) * 0.125)"
+            ".reshape(64, 4).astype(jnp.bfloat16)\n"
+            "s = jnp.full((4, 4), 0.5, dtype=jnp.float32)\n"
+            "fn = jax.jit(lambda x, y, sc: jax.nn.silu("
+            "jnp.matmul(x, y, preferred_element_type=jnp.float32) * sc))\n"
+            "out = fn(a, b, s)"
+        ),
+        "warm_stmt": "out = fn(a, b, s)",
+    },
+    {
+        "name": "ironwood_sc_v3_24b_gather_scatter_adagrad",
+        "category": "ironwood_mx",
+        "min_devices": 1,
+        "atol": 1e-5,
+        "rtol": 1e-5,
+        "stmt": (
+            "tbl = ((jnp.arange(128 * 8, dtype=jnp.float32) % 31) * 0.02).reshape(128, 8)\n"
+            "acc = jnp.full((128, 8), 0.1, dtype=jnp.float32)\n"
+            "ids = jnp.asarray([3, 19, 47, 91], dtype=jnp.int32)\n"
+            "g = jnp.full((4, 8), 0.05, dtype=jnp.float32)\n"
+            "def _sc_v3(t, a, i, gr):\n"
+            "  na = a[i] + gr * gr\n"
+            "  nt = t.at[i].add(-0.02 * gr / jnp.sqrt(na + 1.0e-8))\n"
+            "  return nt[i]\n"
+            "fn = jax.jit(_sc_v3)\n"
+            "out = fn(tbl, acc, ids, g)"
+        ),
+        "warm_stmt": "out = fn(tbl, acc, ids, g)",
+    },
+)
+
+
+def get_workload_catalog(
+    include_llm_scale: bool = False,
+    include_ironwood_mx: bool = False,
+) -> tuple[WorkloadSpec, ...]:
     """Returns the active differential JAX workload catalog.
 
     Args:
         include_llm_scale: When True, appends the production-scale `llm_scale` benchmark
             tier (`LLM_SCALE_WORKLOAD_CATALOG`) to `WORKLOAD_CATALOG`.
+        include_ironwood_mx: When True, appends the `TPU7x` (`Ironwood`) `FP4`/`MXFP8`
+            microscaling and `SparseCore` V3 workloads (`IRONWOOD_MX_WORKLOAD_CATALOG`).
 
     Returns:
         Ordered tuple of `WorkloadSpec` records.
     """
+    specs: list[WorkloadSpec] = list(WORKLOAD_CATALOG)
     if include_llm_scale:
-        return (*WORKLOAD_CATALOG, *LLM_SCALE_WORKLOAD_CATALOG)
-    return WORKLOAD_CATALOG
+        specs.extend(LLM_SCALE_WORKLOAD_CATALOG)
+    if include_ironwood_mx:
+        specs.extend(IRONWOOD_MX_WORKLOAD_CATALOG)
+    return tuple(specs)
 
 
 def build_unelided_donated_sparsecore_spec(
@@ -2488,6 +2555,7 @@ def spawn_isolated_worker(
     include_llm_scale: bool = False,
     warm_runs: int = 5,
     probe_16m_rows: int = 0,
+    include_ironwood_mx: bool = False,
 ) -> tuple[WorkerPassReport, dict[str, dict[str, str]]]:
     """Spawns a fresh Python subprocess executing `--worker-json` with clean env isolation.
 
@@ -2500,6 +2568,7 @@ def spawn_isolated_worker(
         include_llm_scale: When True, forwards `--include-llm-scale` to the worker subprocess.
         warm_runs: Number of post-warmup steady-state timed runs per workload (`>= 1`).
         probe_16m_rows: When `> 0`, runs only the un-elided `16M`-row `SparseCore` 2-table probe.
+        include_ironwood_mx: When True, forwards `--include-ironwood-mx` to the worker subprocess.
 
     Returns:
         Tuple `(worker_report, {"before": owned_before, "after": owned_after})`.
@@ -2539,8 +2608,11 @@ def spawn_isolated_worker(
         ]
         if probe_16m_rows > 0:
             worker_cmd.append(f"--worker-probe-16m-rows={probe_16m_rows}")
-        elif include_llm_scale:
-            worker_cmd.append("--include-llm-scale")
+        else:
+            if include_llm_scale:
+                worker_cmd.append("--include-llm-scale")
+            if include_ironwood_mx:
+                worker_cmd.append("--include-ironwood-mx")
         proc = subprocess.run(
             worker_cmd,
             env=env,
@@ -2667,6 +2739,7 @@ def run_orchestrator(
     ) = None,
     include_llm_scale: bool = False,
     warm_runs: int = 5,
+    include_ironwood_mx: bool = False,
 ) -> int:
     """Runs `rounds` isolated passes against `official_lib` and `rs_lib` and writes `output_path`.
 
@@ -2680,6 +2753,8 @@ def run_orchestrator(
         include_llm_scale: When True, evaluates `LLM_SCALE_WORKLOAD_CATALOG` in addition to
             `WORKLOAD_CATALOG`.
         warm_runs: Number of post-warmup steady-state timed runs per workload (`>= 1`).
+        include_ironwood_mx: When True, evaluates `IRONWOOD_MX_WORKLOAD_CATALOG` in addition to
+            `WORKLOAD_CATALOG`.
 
     Returns:
         Exit code (`0` when all workloads pass and hardware cleans up; `1` otherwise).
@@ -2691,7 +2766,7 @@ def run_orchestrator(
         lbl: str,
         lib: str | None,
     ) -> tuple[WorkerPassReport, dict[str, dict[str, str]]]:
-        """Forwards `include_llm_scale` and `warm_runs` to `spawn_isolated_worker`.
+        """Forwards catalog flags and `warm_runs` to `spawn_isolated_worker`.
 
         Args:
             py_bin: Python interpreter executable.
@@ -2709,12 +2784,16 @@ def run_orchestrator(
             lib,
             include_llm_scale=include_llm_scale,
             warm_runs=warm_runs,
+            include_ironwood_mx=include_ironwood_mx,
         )
 
     actual_spawner = spawner if spawner is not None else _default_spawner
     script_file = Path(__file__).resolve()
     actual_rounds = max(1, rounds)
-    active_specs = get_workload_catalog(include_llm_scale=include_llm_scale)
+    active_specs = get_workload_catalog(
+        include_llm_scale=include_llm_scale,
+        include_ironwood_mx=include_ironwood_mx,
+    )
     official_reports: list[WorkerPassReport] = []
     rs_reports: list[WorkerPassReport] = []
     accel_snaps: list[dict[str, dict[str, str]]] = []
@@ -2822,6 +2901,11 @@ def main(argv: Sequence[str] | None = None) -> int:
         help="Append production-scale llm_scale workloads (2048..16384 GEMM, GQA, SparseCore, TP).",
     )
     parser.add_argument(
+        "--include-ironwood-mx",
+        action="store_true",
+        help="Append TPU7x (Ironwood) FP4/MXFP8 E8M0 block-scaled and SparseCore V3 workloads.",
+    )
+    parser.add_argument(
         "--warm-runs",
         type=int,
         default=5,
@@ -2847,6 +2931,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     )
     parsed = parser.parse_args(list(argv) if argv is not None else None)
     include_llm = bool(parsed.include_llm_scale)
+    include_mx = bool(parsed.include_ironwood_mx)
     warm_runs = max(1, int(parsed.warm_runs))
     probe_rows = int(parsed.worker_probe_16m_rows)
 
@@ -2854,7 +2939,10 @@ def main(argv: Sequence[str] | None = None) -> int:
         worker_specs: Sequence[WorkloadSpec] = (
             (build_sparsecore_16m_multi_table_spec(rows_per_table=probe_rows),)
             if probe_rows > 0
-            else get_workload_catalog(include_llm_scale=include_llm)
+            else get_workload_catalog(
+                include_llm_scale=include_llm,
+                include_ironwood_mx=include_mx,
+            )
         )
         report = run_worker_pass(
             label=str(parsed.label),
@@ -2874,6 +2962,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         python_exe=str(parsed.python),
         include_llm_scale=include_llm,
         warm_runs=warm_runs,
+        include_ironwood_mx=include_mx,
     )
     if parsed.sparsecore_16m_output is not None:
         sc_rep = run_sparsecore_16m_differential_probe(

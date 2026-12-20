@@ -1387,6 +1387,72 @@ pub trait IronwoodMxBlockScalePort {
         source_dtype: ElementType,
         block_size: MxScalingBlockSize,
     ) -> LibTpuResult<Vec<f32>>;
+
+    /// Verifies physical or emulated `TPU7x` (`Ironwood`, `0x1ae0:0x0076`) `FP4`/`MXFP8` output
+    /// parity between `silicon_f32` and `reference_f32` within `allowed_max_diff`, returning the
+    /// observed `Max |Δ|`.
+    ///
+    /// # Arguments
+    ///
+    /// * `workload_name` - Differential workload identifier.
+    /// * `mx_dtype` - Block-scaled MX element type (`F4E2M1Fn`, `F8E4M3Fn`, or `F8E5M2`).
+    /// * `block_size` - Active [`MxScalingBlockSize`].
+    /// * `silicon_f32` - Flattened `f32` output produced by `Ironwood` VLIW silicon.
+    /// * `reference_f32` - Flattened `f32` oracle reference output.
+    /// * `allowed_max_diff` - Maximum permitted absolute elementwise error (`>= 0.0`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LibTpuError::IronwoodHardwareSiliconParityError`] if lengths mismatch, any element
+    /// is non-finite where the reference is finite, or `observed_max_diff > allowed_max_diff`.
+    fn verify_ironwood_silicon_parity(
+        &self,
+        workload_name: &str,
+        mx_dtype: ElementType,
+        block_size: MxScalingBlockSize,
+        silicon_f32: &[f32],
+        reference_f32: &[f32],
+        allowed_max_diff: f64,
+    ) -> LibTpuResult<f64> {
+        let (mx_format, _) = DefaultIronwoodMxBlockScaler::mx_dtype_max_normal(
+            mx_dtype,
+            block_size,
+            silicon_f32.len(),
+        )?;
+        let bsize_u16 = u16::try_from(block_size.as_usize()).unwrap_or(32);
+        if silicon_f32.len() != reference_f32.len() {
+            return Err(LibTpuError::ironwood_hardware_silicon_parity_error(
+                String::from(workload_name),
+                mx_format,
+                bsize_u16,
+                f64::INFINITY,
+                allowed_max_diff,
+                format!(
+                    "Ironwood output length {} != reference length {} (or empty)",
+                    silicon_f32.len(),
+                    reference_f32.len()
+                ),
+            ));
+        }
+        let mut max_diff = 0.0_f64;
+        for (&s, &r) in silicon_f32.iter().zip(reference_f32.iter()) {
+            let d = (f64::from(s) - f64::from(r)).abs();
+            if d.is_nan() || d > max_diff {
+                max_diff = if d.is_nan() { f64::INFINITY } else { d };
+            }
+        }
+        if max_diff > allowed_max_diff {
+            return Err(LibTpuError::ironwood_hardware_silicon_parity_error(
+                String::from(workload_name),
+                mx_format,
+                bsize_u16,
+                max_diff,
+                allowed_max_diff,
+                String::from("Observed Ironwood MX silicon residual exceeded allowed_max_diff"),
+            ));
+        }
+        Ok(max_diff)
+    }
 }
 
 /// Default hardware-exact [`IronwoodMxBlockScalePort`] implementation (`DefaultIronwoodMxBlockScaler`).
@@ -2056,5 +2122,62 @@ mod tests {
             E8m0BlockExponent::from_block_max_abs(f32::INFINITY, 6.0),
             E8m0BlockExponent::NAN
         );
+        assert!(
+            scaler
+                .verify_ironwood_silicon_parity(
+                    "ironwood_fp4_dot",
+                    ElementType::F4E2M1Fn,
+                    MxScalingBlockSize::Block32OcpMxV1,
+                    &[1.0_f32, 2.0],
+                    &[1.0_f32, 2.0],
+                    1.0e-6,
+                )
+                .is_ok_and(|d| d == 0.0)
+        );
+        assert!(matches!(
+            scaler.verify_ironwood_silicon_parity(
+                "ironwood_fp4_dot",
+                ElementType::F32,
+                MxScalingBlockSize::Block32OcpMxV1,
+                &[1.0_f32],
+                &[1.0_f32],
+                1.0e-6,
+            ),
+            Err(LibTpuError::IronwoodMxBlockScaleError(_))
+        ));
+        assert!(matches!(
+            scaler.verify_ironwood_silicon_parity(
+                "ironwood_fp4_dot",
+                ElementType::F4E2M1Fn,
+                MxScalingBlockSize::Block32OcpMxV1,
+                &[1.0_f32],
+                &[1.0_f32, 2.0],
+                1.0e-6,
+            ),
+            Err(LibTpuError::IronwoodHardwareSiliconParityError(_))
+        ));
+        assert!(
+            scaler
+                .verify_ironwood_silicon_parity(
+                    "ironwood_fp4_dot",
+                    ElementType::F4E2M1Fn,
+                    MxScalingBlockSize::Block32OcpMxV1,
+                    &[1.0_f32, 2.0],
+                    &[1.25_f32, 2.0],
+                    0.5,
+                )
+                .is_ok_and(|d| (d - 0.25).abs() < 1.0e-6)
+        );
+        assert!(matches!(
+            scaler.verify_ironwood_silicon_parity(
+                "ironwood_mxfp8_dot",
+                ElementType::F8E4M3Fn,
+                MxScalingBlockSize::Block64IronwoodWide,
+                &[1.0_f32, f32::NAN],
+                &[1.0_f32, 2.0],
+                1.0e-6,
+            ),
+            Err(LibTpuError::IronwoodHardwareSiliconParityError(_))
+        ));
     }
 }

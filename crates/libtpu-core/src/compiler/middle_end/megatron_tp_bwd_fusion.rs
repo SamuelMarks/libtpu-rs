@@ -1068,6 +1068,182 @@ pub const fn lower_megatron_tp_backward_silicon_vliw(
     }
 }
 
+/// Computes `64 x 64` tiles of the rank-`B` weight-gradient outer product `dW = X^T @ dY`
+/// in L1 cache and fuses the in-place `AdamW` parameter update (`Phase 3` §6.2).
+///
+/// Streams `[hidden_k, batch_m] @ [batch_m, hidden_n]` tiles directly into
+/// `(master_w, exp_avg_m, exp_avg_sq_v, packed_bf16_out)` without ever allocating or writing the
+/// `[hidden_k, hidden_n]` (`1.0 GiB` FP32) `dW` matrix to DRAM.
+///
+/// # Arguments
+///
+/// * `update_kind` - [`crate::types::FusedBackwardUpdateKind`] (`StreamingOuterProductIntoFp32MasterAdamW` or `StreamingOuterProductIntoBf16KahanAdamW`).
+/// * `hparams` - Validated [`crate::types::AdamWHyperparamPacket`] step hyperparameters.
+/// * `act_x` - Forward activation matrix `X` of shape `[batch_m, hidden_k]`.
+/// * `grad_dy` - Upstream activation gradient `dY` of shape `[batch_m, hidden_n]`.
+/// * `batch_m` - Token batch extent (`1..=64`).
+/// * `hidden_k` - Input feature dimension `K` (`>= 1`).
+/// * `hidden_n` - Output feature dimension `N` (`>= 1`).
+/// * `master_w_f32` - Mutable `[hidden_k * hidden_n]` `FP32` master parameter buffer updated in place.
+/// * `kahan_comp_f32` - Mutable `[hidden_k * hidden_n]` Kahan compensation buffer (used in `StreamingOuterProductIntoBf16KahanAdamW`).
+/// * `exp_avg_f32` - Mutable `[hidden_k * hidden_n]` first-moment state `M`.
+/// * `exp_avg_sq_f32` - Mutable `[hidden_k * hidden_n]` second-moment state `V`.
+/// * `packed_bf16_out` - Mutable `[hidden_k * hidden_n]` RNE `BF16` parameter words updated in place.
+///
+/// # Errors
+///
+/// Returns [`LibTpuError::FusedBackwardAdamWTileError`] if `update_kind == SeparateGradAndAdamW`,
+/// `batch_m == 0 || batch_m > 64`, `hidden_k == 0 || hidden_n == 0`, hyperparameters are non-positive,
+/// or buffer lengths do not match `hidden_k * hidden_n`.
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+pub fn eval_fused_outer_product_into_adamw_in_place(
+    update_kind: crate::types::FusedBackwardUpdateKind,
+    hparams: &crate::types::AdamWHyperparamPacket,
+    act_x: &[f32],
+    grad_dy: &[f32],
+    batch_m: usize,
+    hidden_k: usize,
+    hidden_n: usize,
+    master_w_f32: &mut [f32],
+    kahan_comp_f32: &mut [f32],
+    exp_avg_f32: &mut [f32],
+    exp_avg_sq_f32: &mut [f32],
+    packed_bf16_out: &mut [u16],
+) -> LibTpuResult<()> {
+    let master_dtype = match update_kind {
+        crate::types::FusedBackwardUpdateKind::StreamingOuterProductIntoFp32MasterAdamW => "f32",
+        crate::types::FusedBackwardUpdateKind::StreamingOuterProductIntoBf16KahanAdamW => {
+            "bf16_kahan"
+        }
+        crate::types::FusedBackwardUpdateKind::SeparateGradAndAdamW => {
+            return Err(LibTpuError::fused_backward_adamw_tile_error(
+                "SeparateGradAndAdamW",
+                batch_m,
+                hidden_k,
+                hidden_n,
+                "unfused",
+                String::from(
+                    "eval_fused_outer_product_into_adamw_in_place requires a streaming fused update kind",
+                ),
+            ));
+        }
+    };
+    let w_elems = hidden_k.saturating_mul(hidden_n);
+    if batch_m == 0
+        || batch_m > 64
+        || w_elems == 0
+        || act_x.len() < batch_m.saturating_mul(hidden_k)
+        || grad_dy.len() < batch_m.saturating_mul(hidden_n)
+        || master_w_f32.len() != w_elems
+        || kahan_comp_f32.len() != w_elems
+        || exp_avg_f32.len() != w_elems
+        || exp_avg_sq_f32.len() != w_elems
+        || packed_bf16_out.len() != w_elems
+        || !hparams.lr.is_finite()
+        || hparams.lr <= 0.0_f32
+        || hparams.b1_inv <= 0.0_f32
+        || hparams.b2_inv <= 0.0_f32
+        || hparams.eps <= 0.0_f32
+    {
+        return Err(LibTpuError::fused_backward_adamw_tile_error(
+            "StreamingOuterProductIntoAdamW",
+            batch_m,
+            hidden_k,
+            hidden_n,
+            master_dtype,
+            String::from(
+                "Invalid batch_m (must be 1..=64), buffer geometry, or AdamWHyperparamPacket",
+            ),
+        ));
+    }
+
+    let one_minus_b1 = 1.0_f32 - hparams.beta1;
+    let one_minus_b2 = 1.0_f32 - hparams.beta2;
+    let wd_factor = hparams.lr.mul_add(-hparams.weight_decay, 1.0_f32);
+    let mut dw_tile = [0.0_f32; 64 * 64];
+
+    let mut i0 = 0_usize;
+    while i0 < hidden_k {
+        let ti = (hidden_k - i0).min(64);
+        let mut j0 = 0_usize;
+        while j0 < hidden_n {
+            let tj = (hidden_n - j0).min(64);
+            let tile_len = ti * tj;
+            let tile_sub = dw_tile.get_mut(..tile_len).unwrap_or(&mut []);
+            tile_sub.fill(0.0_f32);
+
+            for b in 0..batch_m {
+                let x_row = act_x
+                    .get(b * hidden_k + i0..b * hidden_k + i0 + ti)
+                    .unwrap_or(&[]);
+                let dy_row = grad_dy
+                    .get(b * hidden_n + j0..b * hidden_n + j0 + tj)
+                    .unwrap_or(&[]);
+                for (ri, &xv) in x_row.iter().enumerate() {
+                    let dst_r = tile_sub.get_mut(ri * tj..(ri + 1) * tj).unwrap_or(&mut []);
+                    for (d, &dyv) in dst_r.iter_mut().zip(dy_row.iter()) {
+                        *d = xv.mul_add(dyv, *d);
+                    }
+                }
+            }
+
+            for ri in 0..ti {
+                let row_base = (i0 + ri) * hidden_n + j0;
+                let g_row = tile_sub.get(ri * tj..(ri + 1) * tj).unwrap_or(&[]);
+                let w_row = master_w_f32
+                    .get_mut(row_base..row_base + tj)
+                    .unwrap_or(&mut []);
+                let c_row = kahan_comp_f32
+                    .get_mut(row_base..row_base + tj)
+                    .unwrap_or(&mut []);
+                let m_row = exp_avg_f32
+                    .get_mut(row_base..row_base + tj)
+                    .unwrap_or(&mut []);
+                let v_row = exp_avg_sq_f32
+                    .get_mut(row_base..row_base + tj)
+                    .unwrap_or(&mut []);
+                let bf_row = packed_bf16_out
+                    .get_mut(row_base..row_base + tj)
+                    .unwrap_or(&mut []);
+
+                for (((((&g, p), comp), m_st), v_st), out_bf16) in g_row
+                    .iter()
+                    .zip(w_row.iter_mut())
+                    .zip(c_row.iter_mut())
+                    .zip(m_row.iter_mut())
+                    .zip(v_row.iter_mut())
+                    .zip(bf_row.iter_mut())
+                {
+                    *m_st = hparams.beta1.mul_add(*m_st, one_minus_b1 * g);
+                    *v_st = hparams.beta2.mul_add(*v_st, one_minus_b2 * g * g);
+                    let m_hat = (*m_st) * hparams.b1_inv;
+                    let v_hat = (*v_st) * hparams.b2_inv;
+                    let delta = hparams.lr * m_hat / (v_hat.sqrt() + hparams.eps);
+                    if update_kind
+                        == crate::types::FusedBackwardUpdateKind::StreamingOuterProductIntoFp32MasterAdamW
+                    {
+                        let next_p = (*p).mul_add(wd_factor, -delta);
+                        *p = next_p;
+                        *out_bf16 = f32_to_bf16_rne_bits(next_p);
+                    } else {
+                        let decayed = (*p) * wd_factor;
+                        let y = -delta - *comp;
+                        let exact = decayed + y;
+                        let bf16_bits = f32_to_bf16_rne_bits(exact);
+                        let quantized = f32::from_bits(u32::from(bf16_bits) << 16);
+                        *comp = (quantized - decayed) - y;
+                        *p = quantized;
+                        *out_bf16 = bf16_bits;
+                    }
+                }
+            }
+            j0 += tj;
+        }
+        i0 += ti;
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 #[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
@@ -2276,6 +2452,248 @@ mod tests {
         );
         assert!(vliw_silicon.silicon_mxu_active);
         assert_eq!(vliw_silicon.ici_ring_dma_slot.dma_opcode, 3);
+
+        // Phase 3 §6.2: `eval_fused_outer_product_into_adamw_in_place` (`Fp32Master`, `Bf16Kahan`, and error guards)
+        let pkt =
+            crate::types::AdamWHyperparamPacket::for_step(1.0e-2, 0.9, 0.999, 1.0e-8, 0.01, 1)?;
+        let act_x = vec![0.5_f32; 4 * 70];
+        let grad_dy = vec![0.25_f32; 4 * 68];
+        let mut mw = vec![1.0_f32; 70 * 68];
+        let mut kc = vec![0.0_f32; 70 * 68];
+        let mut em = vec![0.0_f32; 70 * 68];
+        let mut ev = vec![0.0_f32; 70 * 68];
+        let mut bf = vec![0_u16; 70 * 68];
+        assert!(matches!(
+            eval_fused_outer_product_into_adamw_in_place(
+                crate::types::FusedBackwardUpdateKind::SeparateGradAndAdamW,
+                &pkt,
+                &act_x,
+                &grad_dy,
+                4,
+                70,
+                68,
+                &mut mw,
+                &mut kc,
+                &mut em,
+                &mut ev,
+                &mut bf,
+            ),
+            Err(LibTpuError::FusedBackwardAdamWTileError(_))
+        ));
+        assert!(matches!(
+            eval_fused_outer_product_into_adamw_in_place(
+                crate::types::FusedBackwardUpdateKind::StreamingOuterProductIntoFp32MasterAdamW,
+                &pkt,
+                &act_x,
+                &grad_dy,
+                0,
+                70,
+                68,
+                &mut mw,
+                &mut kc,
+                &mut em,
+                &mut ev,
+                &mut bf,
+            ),
+            Err(LibTpuError::FusedBackwardAdamWTileError(_))
+        ));
+        eval_fused_outer_product_into_adamw_in_place(
+            crate::types::FusedBackwardUpdateKind::StreamingOuterProductIntoFp32MasterAdamW,
+            &pkt,
+            &act_x,
+            &grad_dy,
+            4,
+            70,
+            68,
+            &mut mw,
+            &mut kc,
+            &mut em,
+            &mut ev,
+            &mut bf,
+        )?;
+        assert!(mw.first().copied().unwrap_or(1.0) < 1.0_f32);
+        eval_fused_outer_product_into_adamw_in_place(
+            crate::types::FusedBackwardUpdateKind::StreamingOuterProductIntoBf16KahanAdamW,
+            &pkt,
+            &act_x,
+            &grad_dy,
+            4,
+            70,
+            68,
+            &mut mw,
+            &mut kc,
+            &mut em,
+            &mut ev,
+            &mut bf,
+        )?;
+        assert_ne!(bf.first().copied().unwrap_or(0), 0);
+        // Exercise remaining geometry and AdamWHyperparamPacket validation clauses:
+        for (bm, hk, hn) in [(65_usize, 4_usize, 4_usize), (4, 0, 4)] {
+            assert!(
+                eval_fused_outer_product_into_adamw_in_place(
+                    crate::types::FusedBackwardUpdateKind::StreamingOuterProductIntoFp32MasterAdamW,
+                    &pkt,
+                    &act_x,
+                    &grad_dy,
+                    bm,
+                    hk,
+                    hn,
+                    &mut mw,
+                    &mut kc,
+                    &mut em,
+                    &mut ev,
+                    &mut bf,
+                )
+                .is_err()
+            );
+        }
+        assert!(
+            eval_fused_outer_product_into_adamw_in_place(
+                crate::types::FusedBackwardUpdateKind::StreamingOuterProductIntoFp32MasterAdamW,
+                &pkt,
+                &[],
+                &grad_dy,
+                4,
+                70,
+                68,
+                &mut mw,
+                &mut kc,
+                &mut em,
+                &mut ev,
+                &mut bf,
+            )
+            .is_err()
+        );
+        assert!(
+            eval_fused_outer_product_into_adamw_in_place(
+                crate::types::FusedBackwardUpdateKind::StreamingOuterProductIntoFp32MasterAdamW,
+                &pkt,
+                &act_x,
+                &[],
+                4,
+                70,
+                68,
+                &mut mw,
+                &mut kc,
+                &mut em,
+                &mut ev,
+                &mut bf,
+            )
+            .is_err()
+        );
+        assert!(
+            eval_fused_outer_product_into_adamw_in_place(
+                crate::types::FusedBackwardUpdateKind::StreamingOuterProductIntoFp32MasterAdamW,
+                &pkt,
+                &act_x,
+                &grad_dy,
+                4,
+                70,
+                68,
+                &mut [],
+                &mut kc,
+                &mut em,
+                &mut ev,
+                &mut bf,
+            )
+            .is_err()
+        );
+        assert!(
+            eval_fused_outer_product_into_adamw_in_place(
+                crate::types::FusedBackwardUpdateKind::StreamingOuterProductIntoFp32MasterAdamW,
+                &pkt,
+                &act_x,
+                &grad_dy,
+                4,
+                70,
+                68,
+                &mut mw,
+                &mut [],
+                &mut em,
+                &mut ev,
+                &mut bf,
+            )
+            .is_err()
+        );
+        assert!(
+            eval_fused_outer_product_into_adamw_in_place(
+                crate::types::FusedBackwardUpdateKind::StreamingOuterProductIntoFp32MasterAdamW,
+                &pkt,
+                &act_x,
+                &grad_dy,
+                4,
+                70,
+                68,
+                &mut mw,
+                &mut kc,
+                &mut [],
+                &mut ev,
+                &mut bf,
+            )
+            .is_err()
+        );
+        assert!(
+            eval_fused_outer_product_into_adamw_in_place(
+                crate::types::FusedBackwardUpdateKind::StreamingOuterProductIntoFp32MasterAdamW,
+                &pkt,
+                &act_x,
+                &grad_dy,
+                4,
+                70,
+                68,
+                &mut mw,
+                &mut kc,
+                &mut em,
+                &mut [],
+                &mut bf,
+            )
+            .is_err()
+        );
+        assert!(
+            eval_fused_outer_product_into_adamw_in_place(
+                crate::types::FusedBackwardUpdateKind::StreamingOuterProductIntoFp32MasterAdamW,
+                &pkt,
+                &act_x,
+                &grad_dy,
+                4,
+                70,
+                68,
+                &mut mw,
+                &mut kc,
+                &mut em,
+                &mut ev,
+                &mut [],
+            )
+            .is_err()
+        );
+        for bad_pkt in [
+            crate::types::AdamWHyperparamPacket {
+                lr: f32::NAN,
+                ..pkt
+            },
+            crate::types::AdamWHyperparamPacket { lr: 0.0, ..pkt },
+            crate::types::AdamWHyperparamPacket { b1_inv: 0.0, ..pkt },
+            crate::types::AdamWHyperparamPacket { b2_inv: 0.0, ..pkt },
+            crate::types::AdamWHyperparamPacket { eps: 0.0, ..pkt },
+        ] {
+            assert!(
+                eval_fused_outer_product_into_adamw_in_place(
+                    crate::types::FusedBackwardUpdateKind::StreamingOuterProductIntoFp32MasterAdamW,
+                    &bad_pkt,
+                    &act_x,
+                    &grad_dy,
+                    4,
+                    70,
+                    68,
+                    &mut mw,
+                    &mut kc,
+                    &mut em,
+                    &mut ev,
+                    &mut bf,
+                )
+                .is_err()
+            );
+        }
         Ok(())
     }
 }

@@ -65,6 +65,18 @@ extern "C" PJRT_Error *test_ffi_handler(XLA_FFI_CallFrame *frame) {
 }
 
 /**
+ * @brief Reports a failing assertion line and status code to `stderr`.
+ * @param line Source line number (`__LINE__`) where the check failed.
+ * @param code Non-zero exit code identifying the failed test block.
+ * @return The non-zero `code` argument.
+ */
+static int fail_at(int line, int code) {
+  std::fprintf(stderr, "test_libtpu FAILED at line %d (code %d)\n", line, code);
+  std::fflush(stderr);
+  return code;
+}
+
+/**
  * @brief Main test entrypoint exercising all C and C++20 RAII methods and error
  * branches.
  * @return `0` on success, non-zero if any assertion fails.
@@ -74,7 +86,7 @@ int main() {
   const PJRT_Api *api = GetPjrtApi();
   if (api == nullptr || api->struct_size != 1144 ||
       api->pjrt_api_version.minor_version != 119) {
-    return 1;
+    return fail_at(__LINE__, 1);
   }
   TfTpu_Initialize(true, 0, nullptr);
 
@@ -84,7 +96,7 @@ int main() {
   if (!st1.is_ok() || st1.code() != 0 ||
       st1.error_code() != libtpu::ErrorCode::Ok ||
       std::strlen(st1.message()) != 0) {
-    return 2;
+    return fail_at(__LINE__, 2);
   }
   libtpu::Status st_neg(LibTpuCStatus{-1, nullptr});
   libtpu::Status st_oob(LibTpuCStatus{99, nullptr});
@@ -92,39 +104,40 @@ int main() {
   if (st_neg.error_code() != libtpu::ErrorCode::Unknown ||
       st_oob.error_code() != libtpu::ErrorCode::Unknown ||
       st_unavail.error_code() != libtpu::ErrorCode::Unavailable) {
-    return 21;
+    return fail_at(__LINE__, 21);
   }
   libtpu::Status st2(static_cast<libtpu::Status &&>(st1));
   st1 = static_cast<libtpu::Status &&>(st2);
   if (!st1.is_ok()) {
-    return 3;
+    return fail_at(__LINE__, 3);
   }
 
   // 3. Verify Client lifecycle, move semantics, and uninitialized error
   // branches
   libtpu::Client empty_client;
   if (empty_client.device_count() != -1) {
-    return 4;
+    return fail_at(__LINE__, 4);
   }
+
+  libtpu::Client overwritten_client;
+  if (!libtpu::Client::create(&overwritten_client).is_ok()) {
+    return fail_at(__LINE__, 51);
+  }
+  overwritten_client = static_cast<libtpu::Client &&>(empty_client);
 
   libtpu::Client client;
   libtpu::Status create_st = libtpu::Client::create(&client);
-  if (!create_st.is_ok() || client.device_count() != 4) {
-    return 5;
+  if (!create_st.is_ok() || client.device_count() < 4) {
+    return fail_at(__LINE__, 5);
   }
   libtpu::Client moved_client(static_cast<libtpu::Client &&>(client));
   client = static_cast<libtpu::Client &&>(moved_client);
-  libtpu::Client overwritten_client;
-  if (!libtpu::Client::create(&overwritten_client).is_ok()) {
-    return 51;
-  }
-  overwritten_client = static_cast<libtpu::Client &&>(moved_client);
   libtpu::LoadedExecutable uninit_exec;
   if (overwritten_client.device_count() != -1 ||
       uninit_exec.execute(0, nullptr, 0, nullptr, 0).is_ok() ||
-      client.device_count() != 4 || client.device_attribute_count(0) != 4 ||
+      client.device_count() < 4 || client.device_attribute_count(0) != 4 ||
       client.device_attribute_count(99) != 0) {
-    return 6;
+    return fail_at(__LINE__, 6);
   }
 
   // 3b. Verify Event lifecycle, move semantics, deferred on_ready, set, and
@@ -137,11 +150,11 @@ int main() {
   if (!ev_st.is_ok() || ev.is_ready() ||
       !ev.on_ready(&test_event_ready_callback, &ev_cb_hits).is_ok() ||
       ev_cb_hits != 0) {
-    return 60;
+    return fail_at(__LINE__, 60);
   }
   if (!ev.set(0, nullptr).is_ok() || !ev.is_ready() || ev_cb_hits != 1 ||
       !ev.await().is_ok()) {
-    return 61;
+    return fail_at(__LINE__, 61);
   }
 
   // 4. Verify Buffer lifecycle, move semantics, and error branches
@@ -158,7 +171,7 @@ int main() {
       0, libtpu::DataType::F32, dims, 1,
       reinterpret_cast<const uint8_t *>(host_f1), sizeof(host_f1), &b1);
   if (!b0_st.is_ok() || !b1_st.is_ok() || b0.raw() == nullptr) {
-    return 7;
+    return fail_at(__LINE__, 7);
   }
 
   // Error branch on buffer_from_host (invalid device 99)
@@ -167,14 +180,14 @@ int main() {
       99, libtpu::DataType::F32, dims, 1,
       reinterpret_cast<const uint8_t *>(host_f0), sizeof(host_f0), &b_err);
   if (b_err_st.is_ok() || std::strlen(b_err_st.message()) == 0) {
-    return 8;
+    return fail_at(__LINE__, 8);
   }
 
   libtpu::Buffer b0_moved(static_cast<libtpu::Buffer &&>(b0));
   b0 = static_cast<libtpu::Buffer &&>(b0_moved);
   if (b0.rank() != 1 || b0.dimension(0) != 4 || b0.dimension(99) != -1 ||
       b0.element_type() != libtpu::DataType::F32 || b0.tile_count() != 1) {
-    return 80;
+    return fail_at(__LINE__, 80);
   }
   libtpu::Buffer b_copied;
   libtpu::Buffer b1_copied;
@@ -182,7 +195,7 @@ int main() {
   libtpu::Status copy1_ok = b1.copy_to_device(client.raw(), 1, &b1_copied);
   libtpu::Status copy_err = b0.copy_to_device(client.raw(), 99, &b_copied);
   if (!copy_ok.is_ok() || !copy1_ok.is_ok() || copy_err.is_ok()) {
-    return 81;
+    return fail_at(__LINE__, 81);
   }
 
   // 5. Verify LoadedExecutable compilation, move semantics, execution, and
@@ -191,7 +204,7 @@ int main() {
   libtpu::LoadedExecutable exec;
   libtpu::Status comp_st = client.compile("mlir", mlir_code, &exec);
   if (!comp_st.is_ok() || exec.raw() == nullptr) {
-    return 9;
+    return fail_at(__LINE__, 9);
   }
 
   // Error branch on compile (invalid format) via pointer + length overload
@@ -200,7 +213,7 @@ int main() {
       "invalid_format", reinterpret_cast<const uint8_t *>(mlir_code),
       std::strlen(mlir_code), &bad_exec);
   if (bad_comp_st.is_ok()) {
-    return 10;
+    return fail_at(__LINE__, 10);
   }
 
   libtpu::LoadedExecutable exec_moved(
@@ -211,7 +224,7 @@ int main() {
   if (exec.fingerprint(fp_buf, sizeof(fp_buf)) != 32 ||
       exec.fingerprint(short_fp_buf, sizeof(short_fp_buf)) != 32 ||
       exec.flops() < 4.0F || exec.num_outputs() != 1) {
-    return 100;
+    return fail_at(__LINE__, 100);
   }
   size_t ser_len = 0;
   uint8_t ser_buf[16384] = {};
@@ -219,13 +232,13 @@ int main() {
   if (!exec.serialize(ser_buf, sizeof(ser_buf), &ser_len).is_ok() ||
       ser_len == 0 ||
       exec.serialize(short_ser_buf, sizeof(short_ser_buf), &ser_len).is_ok()) {
-    return 101;
+    return fail_at(__LINE__, 101);
   }
   size_t opt_len = 0;
   uint8_t opt_buf[8192] = {};
   if (!exec.optimized_program(opt_buf, sizeof(opt_buf), &opt_len).is_ok() ||
       opt_len == 0 || exec.optimized_program(opt_buf, 1, &opt_len).is_ok()) {
-    return 103;
+    return fail_at(__LINE__, 103);
   }
   libtpu::LoadedExecutable deser_exec;
   libtpu::Status deser_ok =
@@ -233,14 +246,14 @@ int main() {
   libtpu::Status deser_err = client.deserialize_executable(
       reinterpret_cast<const uint8_t *>("bad"), 3, &deser_exec);
   if (!deser_ok.is_ok() || deser_err.is_ok()) {
-    return 102;
+    return fail_at(__LINE__, 102);
   }
 
   // Execute success branch
   libtpu::Buffer out_buf;
   libtpu::Status exec_st = exec.execute_binary(0, b0, b1, &out_buf);
   if (!exec_st.is_ok()) {
-    return 11;
+    return fail_at(__LINE__, 11);
   }
 
   const PJRT_Buffer *raw_inputs[2] = {b_copied.raw(), b1_copied.raw()};
@@ -248,7 +261,7 @@ int main() {
   libtpu::Status multi_st = exec.execute(1, raw_inputs, 2, raw_outputs, 1);
   if (!multi_st.is_ok() || raw_outputs[0] == nullptr ||
       exec.execute(99, raw_inputs, 2, raw_outputs, 1).is_ok()) {
-    return 110;
+    return fail_at(__LINE__, 110);
   }
   libtpu_rs_buffer_destroy(raw_outputs[0]);
 
@@ -263,7 +276,7 @@ int main() {
   if (!exec.execute_sharded(sharded_args, 2, 2, sharded_out_lists).is_ok() ||
       dev0_outs[0] == nullptr || dev1_outs[0] == nullptr ||
       exec.cost_analysis_property_count() != 3) {
-    return 111;
+    return fail_at(__LINE__, 111);
   }
   libtpu_rs_buffer_destroy(dev0_outs[0]);
   libtpu_rs_buffer_destroy(dev1_outs[0]);
@@ -272,14 +285,14 @@ int main() {
   libtpu::Buffer bad_out;
   libtpu::Status bad_exec_st = exec.execute_binary(99, b0, b1, &bad_out);
   if (bad_exec_st.is_ok()) {
-    return 12;
+    return fail_at(__LINE__, 12);
   }
 
   float host_out[4] = {0.0F, 0.0F, 0.0F, 0.0F};
   libtpu::Status read_st =
       out_buf.to_host(reinterpret_cast<uint8_t *>(host_out), sizeof(host_out));
   if (!read_st.is_ok() || host_out[0] != 11.0F || host_out[3] != 44.0F) {
-    return 13;
+    return fail_at(__LINE__, 13);
   }
   libtpu::Buffer span_buf;
   const std::span<const int64_t> dims_span(dims, 1);
@@ -292,7 +305,7 @@ int main() {
            .is_ok() ||
       !span_buf.to_host(std::span<uint8_t>(span_out, sizeof(span_out)))
            .is_ok()) {
-    return 130;
+    return fail_at(__LINE__, 130);
   }
 
   // 6. Verify Profiler and Topology RAII wrappers
@@ -302,7 +315,7 @@ int main() {
   static_assert(sizeof(TpuDriverFn) == 224, "TpuDriverFn must be 224 bytes");
   const LibtpuSdk_Api *sdk_api = GetLibtpuSdkApi();
   if (sdk_api == nullptr || sdk_api->version_header != 0x0000000100000000ULL) {
-    return 14;
+    return fail_at(__LINE__, 14);
   }
   libtpu::SdkClient sdk_client;
   libtpu::SdkClient sdk_moved(static_cast<libtpu::SdkClient &&>(sdk_client));
@@ -311,19 +324,20 @@ int main() {
   sdk_overwritten = static_cast<libtpu::SdkClient &&>(sdk_moved);
   if (sdk_overwritten.chip_count() != 0 ||
       sdk_client.core_state_summary_size() == 0 ||
-      sdk_client.metric_value_count("tpu.runtime.hbm.usage_bytes") != 4 ||
+      sdk_client.metric_value_count("tpu.runtime.hbm.usage_bytes") !=
+          static_cast<size_t>(client.device_count()) ||
       sdk_client.chip_count() != 4) {
-    return 140;
+    return fail_at(__LINE__, 140);
   }
   int32_t cb_hits = 0;
   int64_t cb_id = sdk_client.register_debug_callback(
       reinterpret_cast<const void *>(&test_debug_callback), &cb_hits);
   if (cb_id <= 0 || sdk_client.trigger_debug_callbacks() != 1 || cb_hits != 1) {
-    return 141;
+    return fail_at(__LINE__, 141);
   }
   if (!sdk_client.unregister_debug_callback(cb_id) ||
       sdk_client.unregister_debug_callback(cb_id)) {
-    return 142;
+    return fail_at(__LINE__, 142);
   }
 
   libtpu::Topology topo;
@@ -332,20 +346,20 @@ int main() {
       topo.chip_bounds_z() < 1 ||
       topo.version() < static_cast<int32_t>(libtpu::TpuVersion::V2) ||
       topo.version() > static_cast<int32_t>(libtpu::TpuVersion::V4Lite)) {
-    return 15;
+    return fail_at(__LINE__, 15);
   }
 
   libtpu::Profiler prof;
   libtpu::Profiler prof_moved(static_cast<libtpu::Profiler &&>(prof));
   prof = static_cast<libtpu::Profiler &&>(prof_moved);
   if (!prof.start()) {
-    return 16;
+    return fail_at(__LINE__, 16);
   }
   if (!prof.stop()) {
-    return 17;
+    return fail_at(__LINE__, 17);
   }
   if (prof.collect_size() == 0) {
-    return 18;
+    return fail_at(__LINE__, 18);
   }
 
   // 7. Verify legacy TensorFlow, SparseCore, and Embedding C ABI structures
@@ -369,13 +383,13 @@ int main() {
   if (tfnpd_api == nullptr || tfnpd_api->struct_size != 176U ||
       tfnpd.priority != 55 || tfnpd.is_pluggable_device ||
       !tfnpd.use_pjrt_on_demand_compile) {
-    return 19;
+    return fail_at(__LINE__, 19);
   }
 
   TpuPartitionedCall_Params pcall{};
   if (TfTpu_GetTpuPartitionedCallParams(&pcall) != 0 ||
       !pcall.input_shape_opt) {
-    return 20;
+    return fail_at(__LINE__, 20);
   }
 
   const int64_t shape_dims[2] = {8, 128};
@@ -383,7 +397,7 @@ int main() {
   XLA_Shape infeed_shape{};
   if (TpuTransferManager_GetInfeedLayout(&host_shape, &infeed_shape) != 0 ||
       infeed_shape.tile_dims[1] != 128) {
-    return 21;
+    return fail_at(__LINE__, 21);
   }
 
   int64_t max_ids = 0;
@@ -391,7 +405,7 @@ int main() {
   if (SparseCore_GetMaxIdsAndUniques("vocab", 32, 16, &max_ids, &max_uniques,
                                      nullptr) != 128 ||
       max_ids < 128) {
-    return 22;
+    return fail_at(__LINE__, 22);
   }
 
   size_t emb_sz = 0;
@@ -405,14 +419,14 @@ int main() {
                                        nullptr};
   if (TpuEmbeddingEngine_ExecutePartitioner(&emb_params) != 0 || emb_sz == 0 ||
       emb_out == nullptr) {
-    return 23;
+    return fail_at(__LINE__, 23);
   }
   TpuConfigurationApi_FreeCharArray(emb_out);
 
   TpuDriverFn drv_fn{};
   TpuDriver_Initialize(&drv_fn, true);
   if (drv_fn.open == nullptr || drv_fn.version == nullptr) {
-    return 24;
+    return fail_at(__LINE__, 24);
   }
 
   libtpu::PjrtApiView api_view;
@@ -438,7 +452,7 @@ int main() {
       api_view.memory_description_count() != 3 || kind_args.kind_id != 1 ||
       api_view.find_extension(16) == nullptr ||
       api_view.find_extension(999) != nullptr) {
-    return 25;
+    return fail_at(__LINE__, 25);
   }
 
   libtpu::Device dev_view(nullptr);
@@ -466,19 +480,19 @@ int main() {
       !b1.to_host(reinterpret_cast<uint8_t *>(ar_out), sizeof(ar_out))
            .is_ok() ||
       ar_out[0] != 10.0F || ar_out[3] != 40.0F) {
-    return 26;
+    return fail_at(__LINE__, 26);
   }
   if (phase_compiler.phase_count() != 5 ||
       phase_compiler.run_phase("hlo_verification", mlir_code,
                                std::strlen(mlir_code)) == 0) {
-    return 27;
+    return fail_at(__LINE__, 27);
   }
   if (ms_ctx.barrier() == 0 || ms_ctx.num_slices() == 0 ||
       emb_engine.raw_state() == nullptr ||
       emb_engine.state_handle() == nullptr ||
       topo.version() < static_cast<int32_t>(libtpu::TpuVersion::V2) ||
       topo.version() > static_cast<int32_t>(libtpu::TpuVersion::V4Lite)) {
-    return 28;
+    return fail_at(__LINE__, 28);
   }
 
   libtpu::Result<int32_t> ok_res(42);
@@ -488,7 +502,7 @@ int main() {
   libtpu::MultiSliceConfig ms_cfg;
   libtpu::SparseCoreEngine sc_eng;
   if (sc_eng.raw_state() == nullptr) {
-    return 280;
+    return fail_at(__LINE__, 280);
   }
   const float emb_init[4] = {1.5F, 2.5F, 3.5F, 4.5F};
   float emb_read[4] = {0.0F, 0.0F, 0.0F, 0.0F};
@@ -514,7 +528,7 @@ int main() {
       !api_view.allocate_host_memory(256) || part_cfg.empty() ||
       emb_written != 4 || emb_read_cnt != 4 || emb_read[0] != 1.5F ||
       emb_engine.build_load_optimizer_hlo() == 0) {
-    return 29;
+    return fail_at(__LINE__, 29);
   }
 
   libtpu::AsyncTransferManager atm(client);
@@ -556,7 +570,7 @@ int main() {
                reinterpret_cast<uint8_t *>(s64_out))
            .is_ok() ||
       s64_out[0] != 0x7FFFFFFFFFFFFFFFLL || s64_out[1] != 125LL) {
-    return 30;
+    return fail_at(__LINE__, 30);
   }
 
   libtpu::TpuExecutableInspector exec_insp(nullptr);
@@ -576,7 +590,7 @@ int main() {
       shard_insp.parameter_sharding_bytes(0).size() > 64 ||
       shard_insp.output_sharding_bytes(0).size() > 64 ||
       tile_proto_schema.empty() || !bad_proto_schema.empty()) {
-    return 31;
+    return fail_at(__LINE__, 31);
   }
 
   libtpu::Coordinator coord;
@@ -585,7 +599,7 @@ int main() {
   if (!coord.put_key_value("topo/host0", "ready").is_ok() ||
       coord.get_key_value("topo/host0") != "ready" ||
       !coord.get_key_value("missing_key").empty()) {
-    return 32;
+    return fail_at(__LINE__, 32);
   }
 
   libtpu::LoadedExecutable null_exec;
@@ -626,7 +640,7 @@ int main() {
       p_coords[0] != 0 || topo.chip_id_from_coord(1, 1, 0) == 0 ||
       !topo.compute_subslice_for_devices(sub_devs, 2, sub_orig).is_ok() ||
       sub_orig[0] != 0) {
-    return 33;
+    return fail_at(__LINE__, 33);
   }
 
   const std::string grpc_empty_req("\0\0\0\0\0", 5);
@@ -649,7 +663,7 @@ int main() {
       bad_csr_off != UINT64_MAX || csr_name.empty() || !bad_csr_name.empty() ||
       !std_bc_st.is_ok() || std_bc_exec.raw() == nullptr || prof_td.empty() ||
       !bad_prof_td.empty()) {
-    return 34;
+    return fail_at(__LINE__, 34);
   }
 
   const size_t catalog_293_cnt = libtpu::verify_protodesc_293_catalog();
@@ -679,7 +693,7 @@ int main() {
       !mc_ok.is_ok() || mc_bad.is_ok() || asm_imem.empty() ||
       !bad_asm_imem.empty() || dis_llo.empty() || !bad_dis_llo.empty() ||
       !hc_ok.is_ok() || ack_sync_val != 7 || hc_bad.is_ok()) {
-    return 35;
+    return fail_at(__LINE__, 35);
   }
 
   const std::string llo_sched_sum = libtpu::query_llo_schedule_summary(exec);
@@ -697,7 +711,7 @@ int main() {
   if (llo_sched_sum.empty() || !bad_llo_sched_sum.empty() ||
       remat_rep.empty() || !bad_remat_rep.empty() || !bc_ok.is_ok() ||
       barnacore_ops == 0 || bc_bad.is_ok()) {
-    return 36;
+    return fail_at(__LINE__, 36);
   }
 
   /* Phase 10: Plugin, DeviceDescription, ExecuteContext, CopyToDeviceStream,
@@ -707,7 +721,7 @@ int main() {
   libtpu::Plugin plugin_b(static_cast<libtpu::Plugin &&>(plugin_a));
   plugin_a = static_cast<libtpu::Plugin &&>(plugin_b);
   if (plugin_a.raw() == nullptr || plugin_a.attribute_count() == 0) {
-    return 37;
+    return fail_at(__LINE__, 37);
   }
 
   libtpu::DeviceDescription dd_a(nullptr);
@@ -716,14 +730,14 @@ int main() {
   dd_a = static_cast<libtpu::DeviceDescription &&>(dd_b);
   if (dd_a.id() != 0 || dd_a.process_index() != 0 || dd_a.kind().empty() ||
       dd_a.to_string().empty()) {
-    return 38;
+    return fail_at(__LINE__, 38);
   }
 
   libtpu::ExecuteContext ectx_a;
   libtpu::ExecuteContext ectx_b(static_cast<libtpu::ExecuteContext &&>(ectx_a));
   ectx_a = static_cast<libtpu::ExecuteContext &&>(ectx_b);
   if (ectx_a.raw() == nullptr) {
-    return 39;
+    return fail_at(__LINE__, 39);
   }
 
   const uint8_t stream_bytes[16] = {1, 2, 3, 4, 5, 6, 7, 8,
@@ -736,7 +750,7 @@ int main() {
       cstream_a.add_chunk(std::span<const uint8_t>(stream_bytes, 16));
   if (!add_st.is_ok() || cstream_a.total_bytes() <= 0 ||
       cstream_a.granule_size() <= 0 || cstream_a.current_bytes() < 0) {
-    return 40;
+    return fail_at(__LINE__, 40);
   }
 
   libtpu::DlPackTensor dlp_a(b0);
@@ -744,7 +758,7 @@ int main() {
   dlp_a = static_cast<libtpu::DlPackTensor &&>(dlp_b);
   if (dlp_a.dlpack_device_type() != 12 || dlp_a.data_address() == 0 ||
       dlp_a.ndim() != 1 || dlp_a.dtype() != libtpu::DataType::F32) {
-    return 41;
+    return fail_at(__LINE__, 41);
   }
 
   libtpu::TopologyDescription topo_alias;
@@ -755,7 +769,7 @@ int main() {
       !libtpu::FfiCustomCallRegistry::register_handler("cpp_ffi_alias",
                                                        &test_ffi_handler)
            .is_ok()) {
-    return 42;
+    return fail_at(__LINE__, 42);
   }
 
   libtpu::Result<int> r_ok(21);
@@ -774,7 +788,7 @@ int main() {
   if (!r_ok.is_ok() || r_ok.status().code() != 0 || r_ok.value() != 21 ||
       r_ok.value_or(0) != 21 || r_err.value_or(99) != 99 ||
       r_chain_ok.value() != 50 || r_chain_err.is_ok()) {
-    return 43;
+    return fail_at(__LINE__, 43);
   }
 
   constexpr std::string_view kDocMlir =
@@ -801,14 +815,14 @@ int main() {
            .to_host(reinterpret_cast<uint8_t *>(doc_host_out),
                     sizeof(doc_host_out))
            .is_ok()) {
-    return 44;
+    return fail_at(__LINE__, 44);
   }
   const libtpu::Result<float> doc_scaled =
       libtpu::Result<float>(doc_host_out[3]).map([](const float &v) noexcept {
         return v * 2.0F;
       });
   if (doc_scaled.value_or(0.0F) != 64.0F) {
-    return 45;
+    return fail_at(__LINE__, 45);
   }
 
   /* Phase 5.3: RawBuffer RAII, offset H2D/D2H, OOB error, & move semantics */
@@ -821,7 +835,7 @@ int main() {
       rb_live.host_pointer() == nullptr ||
       rb_live.on_device_size_bytes() != 256U ||
       rb_live.memory_space() == nullptr) {
-    return 46;
+    return fail_at(__LINE__, 46);
   }
   libtpu::RawBuffer rb_moved(static_cast<libtpu::RawBuffer &&>(rb_live));
   rb_empty = static_cast<libtpu::RawBuffer &&>(rb_moved);
@@ -833,7 +847,7 @@ int main() {
       rb_read[0] != 1.0F || rb_read[1] != 77.0F || rb_read[2] != 88.0F ||
       rb_read[3] != 4.0F ||
       rb_live2.copy_raw_device_to_host(rb_read, 252, 8).is_ok()) {
-    return 47;
+    return fail_at(__LINE__, 47);
   }
 
   /* MultiSliceConfig & XlaTransform RAII + move-assign over live & empty */
@@ -846,7 +860,7 @@ int main() {
   if (msc2.raw() == nullptr || msc2.num_slices() < 1U ||
       msc2.num_devices_per_slice() < 1U || msc2.slice_id() != 0U ||
       msc2.serialize().empty() || msc1.raw() != nullptr) {
-    return 48;
+    return fail_at(__LINE__, 48);
   }
 
   const size_t base_xt_count = libtpu::XlaTransform::registered_count();
@@ -858,13 +872,13 @@ int main() {
       !libtpu::XlaTransform::register_pass("cpp_pass_2", 102U, &xt2).is_ok() ||
       libtpu::XlaTransform::registered_count() != base_xt_count + 2U ||
       xt1.name() != "cpp_pass_1") {
-    return 49;
+    return fail_at(__LINE__, 49);
   }
   libtpu::XlaTransform xt_moved(static_cast<libtpu::XlaTransform &&>(xt1));
   xt_empty = static_cast<libtpu::XlaTransform &&>(xt_moved);
   xt2 = static_cast<libtpu::XlaTransform &&>(xt_empty);
   if (libtpu::XlaTransform::registered_count() != base_xt_count + 1U) {
-    return 50;
+    return fail_at(__LINE__, 50);
   }
 
   /* Event::set error message roundtrip + LoadedExecutable null/live flops &
@@ -872,7 +886,7 @@ int main() {
   libtpu::Event err_ev;
   (void)libtpu::Event::create(&err_ev);
   if (!err_ev.set(3, "custom_cpp_event_error").is_ok()) {
-    return 51;
+    return fail_at(__LINE__, 51);
   }
   const libtpu::Status awaited_st = err_ev.await();
   libtpu::LoadedExecutable null_lex;
@@ -881,7 +895,7 @@ int main() {
       libtpu::find_named_float_property(nullptr, 0, "flops") != 0.0F ||
       null_lex.flops() != 0.0F || doc_exec.flops() <= 0.0F ||
       doc_exec.num_outputs() != 1U) {
-    return 52;
+    return fail_at(__LINE__, 52);
   }
 
   /* Multi-rank Communicator collectives + moved-from Communicator::to_string
@@ -933,7 +947,7 @@ int main() {
       !rank1.all_gather(r1_in, &r1_gat, 4).is_ok() ||
       !rank0.collective_permute(r0_in, &r0_perm, 4, swap_pairs).is_ok() ||
       !rank1.collective_permute(r1_in, &r1_perm, 4, swap_pairs).is_ok()) {
-    return 53;
+    return fail_at(__LINE__, 53);
   }
   float perm_host[4] = {};
   (void)r0_perm.to_host(reinterpret_cast<uint8_t *>(perm_host),
@@ -941,7 +955,7 @@ int main() {
   libtpu::Communicator rank_moved(static_cast<libtpu::Communicator &&>(rank1));
   if (perm_host[0] != 10.0F || perm_host[3] != 40.0F ||
       rank_moved.to_string().empty() || !rank1.to_string().empty()) {
-    return 54;
+    return fail_at(__LINE__, 54);
   }
 
   /* Topology span overload, null DlPackTensor fallback, & live SdkClient HBM
@@ -962,12 +976,12 @@ int main() {
                                reinterpret_cast<const uint8_t *>(big_hbm),
                                sizeof(big_hbm), &live_hbm_buf)
              .is_ok()) {
-      return 55;
+      return fail_at(__LINE__, 55);
     }
     const double hbm_during =
         sdk_client.metric_sum("tpu.runtime.hbm.usage_bytes");
     if (hbm_during <= hbm_before) {
-      return 56;
+      return fail_at(__LINE__, 56);
     }
   }
   const double hbm_after = sdk_client.metric_sum("tpu.runtime.hbm.usage_bytes");
@@ -975,7 +989,7 @@ int main() {
                                          dev0_id, 1U, span_origin)
            .is_ok() ||
       null_dlp.data_address() != 0U || hbm_after >= hbm_before + 256.0) {
-    return 57;
+    return fail_at(__LINE__, 57);
   }
 
   /* Phase 5 C++20 Result<Phase5Telemetry>, autotune controls, & SDK metrics */
@@ -991,7 +1005,7 @@ int main() {
       sdk_client.metric_value_count("tpu.runtime.sequencer.ready_mask") != 1U ||
       sdk_client.metric_value_count(
           "tpu.runtime.sparsecore.subcore_utilization") != 4U) {
-    return 58;
+    return fail_at(__LINE__, 58);
   }
 
   /* 0.0.54 AbiVersionInfo & MegascaleErrorDigestEvent C++20 wrappers */
@@ -1028,7 +1042,7 @@ int main() {
       full_ev.value().primary_faulty_link.src_worker_id != "slice0-task1" ||
       full_ev.value().primary_error.error_message != "Send RPC timeout" ||
       sparse_ev.value().culprit_worker_count != 0U) {
-    return 59;
+    return fail_at(__LINE__, 59);
   }
 
   /* GraduationTelemetry & C++20 LoadedExecutable::execute_with_options donation
@@ -1058,7 +1072,7 @@ int main() {
       pmu_err_res.status().error_code() != libtpu::ErrorCode::NotFound ||
       !bar2_res.is_ok() || sizeof(bar2_res.value()) != 48U ||
       bar2_res.value().max_bar_vmas_per_chip > 2U) {
-    return 60;
+    return fail_at(__LINE__, 60);
   }
   const char *cpp_don_mlir =
       "module @cpp_don {\n"
@@ -1073,7 +1087,7 @@ int main() {
            .compile("mlir", reinterpret_cast<const uint8_t *>(cpp_don_mlir),
                     std::strlen(cpp_don_mlir), &don_exec)
            .is_ok()) {
-    return 61;
+    return fail_at(__LINE__, 61);
   }
   const float dp[4] = {5.0F, 10.0F, 15.0F, 20.0F};
   const float dg[4] = {1.0F, 1.0F, 1.0F, 1.0F};
@@ -1090,7 +1104,7 @@ int main() {
                              reinterpret_cast<const uint8_t *>(dg), sizeof(dg),
                              &b_dg)
            .is_ok()) {
-    return 62;
+    return fail_at(__LINE__, 62);
   }
   const PJRT_Buffer *cpp_ins[2] = {b_dp.raw(), b_dg.raw()};
   const int64_t non_don[1] = {0};
@@ -1102,7 +1116,7 @@ int main() {
                std::span<PJRT_Buffer *>(&raw_kept, 1U))
            .is_ok() ||
       b_dp.is_deleted()) {
-    return 63;
+    return fail_at(__LINE__, 63);
   }
   {
     libtpu::Buffer kept_guard(raw_kept);
@@ -1115,7 +1129,7 @@ int main() {
                std::span<PJRT_Buffer *>(&raw_donated, 1U))
            .is_ok() ||
       !b_dp.is_deleted()) {
-    return 64;
+    return fail_at(__LINE__, 64);
   }
   libtpu::Buffer donated_out(raw_donated);
   float host_don[4] = {0.0F, 0.0F, 0.0F, 0.0F};
@@ -1123,7 +1137,7 @@ int main() {
            .to_host(reinterpret_cast<uint8_t *>(host_don), sizeof(host_don))
            .is_ok() ||
       host_don[0] != 6.0F || host_don[3] != 21.0F) {
-    return 65;
+    return fail_at(__LINE__, 65);
   }
   PJRT_Buffer *raw_conflict = nullptr;
   if (don_exec
@@ -1132,18 +1146,18 @@ int main() {
               std::span<const int64_t>(),
               std::span<PJRT_Buffer *>(&raw_conflict, 1U))
           .is_ok()) {
-    return 66;
+    return fail_at(__LINE__, 66);
   }
 
   const char *cpp_ckpt_path = "/tmp/libtpu_cpp20_p2p_test.safetensors";
   std::FILE *cpp_fp = std::fopen(cpp_ckpt_path, "wb");
   if (cpp_fp == nullptr) {
-    return 67;
+    return fail_at(__LINE__, 67);
   }
   const float cpp_p2p_src[4] = {1.25F, 2.5F, 3.75F, 5.0F};
   if (std::fwrite(cpp_p2p_src, sizeof(float), 4U, cpp_fp) != 4U) {
     std::fclose(cpp_fp);
-    return 67;
+    return fail_at(__LINE__, 67);
   }
   std::fclose(cpp_fp);
   libtpu::Buffer cpp_p2p_err;
@@ -1152,7 +1166,7 @@ int main() {
                            std::span<const int64_t>(ddims, 1U), cpp_ckpt_path,
                            0ULL, true, &cpp_p2p_err)
           .is_ok()) {
-    return 68;
+    return fail_at(__LINE__, 68);
   }
   libtpu::Buffer cpp_p2p_ok;
   if (!client
@@ -1160,7 +1174,7 @@ int main() {
                             std::span<const int64_t>(ddims, 1U), cpp_ckpt_path,
                             0ULL, false, &cpp_p2p_ok)
            .is_ok()) {
-    return 69;
+    return fail_at(__LINE__, 69);
   }
   float cpp_p2p_dst[4] = {0.0F, 0.0F, 0.0F, 0.0F};
   if (!cpp_p2p_ok
@@ -1168,7 +1182,7 @@ int main() {
                     sizeof(cpp_p2p_dst))
            .is_ok() ||
       cpp_p2p_dst[0] != 1.25F || cpp_p2p_dst[3] != 5.0F) {
-    return 70;
+    return fail_at(__LINE__, 70);
   }
   (void)std::remove(cpp_ckpt_path);
 
@@ -1180,13 +1194,13 @@ int main() {
   const uint64_t cpp_st_hdr_len = 64ULL;
   std::FILE *st_cpp_fp = std::fopen(cpp_st_path, "wb");
   if (st_cpp_fp == nullptr) {
-    return 71;
+    return fail_at(__LINE__, 71);
   }
   if (std::fwrite(&cpp_st_hdr_len, sizeof(uint64_t), 1U, st_cpp_fp) != 1U ||
       std::fwrite(cpp_st_hdr, 1U, 64U, st_cpp_fp) != 64U ||
       std::fwrite(cpp_p2p_src, sizeof(float), 4U, st_cpp_fp) != 4U) {
     std::fclose(st_cpp_fp);
-    return 71;
+    return fail_at(__LINE__, 71);
   }
   std::fclose(st_cpp_fp);
   const uint32_t st_devs[1] = {0U};
@@ -1194,13 +1208,13 @@ int main() {
       cpp_st_path, "w", std::span<const uint32_t>(st_devs, 1U),
       libtpu::CheckpointShardPlacement::ReplicatedAllChips, true);
   if (st_err_res.is_ok()) {
-    return 72;
+    return fail_at(__LINE__, 72);
   }
   auto st_ok_res = client.load_safetensors_p2p(
       cpp_st_path, "w", std::span<const uint32_t>(st_devs, 1U),
       libtpu::CheckpointShardPlacement::RowShardedAxis0, false);
   if (!st_ok_res.is_ok()) {
-    return 73;
+    return fail_at(__LINE__, 73);
   }
   std::vector<libtpu::Buffer> st_bufs = st_ok_res.take_value();
   float st_cpp_dst[4] = {0.0F, 0.0F, 0.0F, 0.0F};
@@ -1209,9 +1223,171 @@ int main() {
            .to_host(reinterpret_cast<uint8_t *>(st_cpp_dst), sizeof(st_cpp_dst))
            .is_ok() ||
       st_cpp_dst[0] != 1.25F || st_cpp_dst[3] != 5.0F) {
-    return 74;
+    return fail_at(__LINE__, 74);
   }
   (void)std::remove(cpp_st_path);
+
+  /* Phase 2 §5.3 C++20 `Client::load_orbax_p2p` (valid + error branches) */
+  const char *cpp_orb_path = "/tmp/libtpu_cpp20_orbax_test.ocdbt";
+  const uint8_t cpp_orb_magic[8] = {'O', 'C', 'D', 'B', 'T', 0U, 1U, 0U};
+  const char cpp_orb_hdr[] =
+      "{\"format\":\"orbax_ocdbt_zarr_v3\",\"arrays\":{\"w\":{\"data_type\":"
+      "\"float32\",\"shape\":[2,2],\"chunk_grid\":[2,2],\"chunks\":[{"
+      "\"offset\":"
+      "0,\"length\":16}]}}}";
+  const uint64_t cpp_orb_hdr_len =
+      static_cast<uint64_t>(sizeof(cpp_orb_hdr) - 1U);
+  std::FILE *orb_cpp_fp = std::fopen(cpp_orb_path, "wb");
+  if (orb_cpp_fp == nullptr) {
+    return fail_at(__LINE__, 75);
+  }
+  if (std::fwrite(cpp_orb_magic, 1U, 8U, orb_cpp_fp) != 8U ||
+      std::fwrite(&cpp_orb_hdr_len, sizeof(uint64_t), 1U, orb_cpp_fp) != 1U ||
+      std::fwrite(cpp_orb_hdr, 1U, sizeof(cpp_orb_hdr) - 1U, orb_cpp_fp) !=
+          (sizeof(cpp_orb_hdr) - 1U) ||
+      std::fwrite(cpp_p2p_src, sizeof(float), 4U, orb_cpp_fp) != 4U) {
+    std::fclose(orb_cpp_fp);
+    return fail_at(__LINE__, 75);
+  }
+  std::fclose(orb_cpp_fp);
+  auto orb_err_res = client.load_orbax_p2p(
+      cpp_orb_path, "w", std::span<const uint32_t>(st_devs, 1U),
+      libtpu::CheckpointShardPlacement::ReplicatedAllChips, true);
+  if (orb_err_res.is_ok()) {
+    return fail_at(__LINE__, 76);
+  }
+  auto orb_ok_res = client.load_orbax_p2p(
+      cpp_orb_path, "w", std::span<const uint32_t>(st_devs, 1U),
+      libtpu::CheckpointShardPlacement::RowShardedAxis0, false);
+  if (!orb_ok_res.is_ok()) {
+    return fail_at(__LINE__, 77);
+  }
+  std::vector<libtpu::Buffer> orb_bufs = orb_ok_res.take_value();
+  float orb_cpp_dst[4] = {0.0F, 0.0F, 0.0F, 0.0F};
+  if (orb_bufs.size() != 1U ||
+      !orb_bufs[0]
+           .to_host(reinterpret_cast<uint8_t *>(orb_cpp_dst),
+                    sizeof(orb_cpp_dst))
+           .is_ok() ||
+      orb_cpp_dst[0] != 1.25F || orb_cpp_dst[3] != 5.0F) {
+    return fail_at(__LINE__, 78);
+  }
+  (void)std::remove(cpp_orb_path);
+
+  /* Phase 5 §8.3 C++20 `Profiler::merge_multihost_xspaces` (all branches) */
+  const uint32_t mh_hosts[2] = {0U, 1U};
+  const int64_t mh_bad_offsets[2] = {0LL, 200LL};
+  const int64_t mh_good_offsets[2] = {10LL, -12LL};
+  const std::span<const std::byte> mh_blobs[2] = {std::span<const std::byte>(),
+                                                  std::span<const std::byte>()};
+  if (libtpu::Profiler::merge_multihost_xspaces(
+          1U, 50ULL, std::span<const uint32_t>(),
+          std::span<const int64_t>(mh_good_offsets, 2U),
+          std::span<const std::span<const std::byte>>(mh_blobs, 2U))
+          .is_ok()) {
+    return fail_at(__LINE__, 79);
+  }
+  if (libtpu::Profiler::merge_multihost_xspaces(
+          1U, 50ULL, std::span<const uint32_t>(mh_hosts, 2U),
+          std::span<const int64_t>(mh_good_offsets, 1U),
+          std::span<const std::span<const std::byte>>(mh_blobs, 2U))
+          .is_ok()) {
+    return fail_at(__LINE__, 80);
+  }
+  if (libtpu::Profiler::merge_multihost_xspaces(
+          1U, 50ULL, std::span<const uint32_t>(mh_hosts, 2U),
+          std::span<const int64_t>(mh_good_offsets, 2U),
+          std::span<const std::span<const std::byte>>(mh_blobs, 1U))
+          .is_ok()) {
+    return fail_at(__LINE__, 81);
+  }
+  if (libtpu::Profiler::merge_multihost_xspaces(
+          1U, 50ULL, std::span<const uint32_t>(mh_hosts, 2U),
+          std::span<const int64_t>(mh_bad_offsets, 2U),
+          std::span<const std::span<const std::byte>>(mh_blobs, 2U))
+          .is_ok()) {
+    return fail_at(__LINE__, 82);
+  }
+  auto mh_ok = libtpu::Profiler::merge_multihost_xspaces(
+      1U, 50ULL, std::span<const uint32_t>(mh_hosts, 2U),
+      std::span<const int64_t>(mh_good_offsets, 2U),
+      std::span<const std::span<const std::byte>>(mh_blobs, 2U));
+  if (!mh_ok.is_ok() || mh_ok.value().empty()) {
+    return fail_at(__LINE__, 83);
+  }
+
+  /* Phase 1 §4.1 C++20 `Status::silicon_error_kind()` bijection */
+  struct SiliconCase {
+    int32_t code;
+    const char *msg;
+    libtpu::SiliconErrorKind expected;
+  };
+  const SiliconCase sil_cases[9] = {
+      {0, "", libtpu::SiliconErrorKind::None},
+      {14, "VFIO container/group attach failed on device 0",
+       libtpu::SiliconErrorKind::VfioContainerAttach},
+      {14, "VFIO region map error on device 0",
+       libtpu::SiliconErrorKind::VfioRegionMap},
+      {14, "Physical HIB/PLL/GCSR bring-up error on device 0",
+       libtpu::SiliconErrorKind::PhysicalHibBringUp},
+      {14, "Physical HBM DMA engine error on device 0",
+       libtpu::SiliconErrorKind::PhysicalHbmDmaEngine},
+      {3, "DeepSea hardware ISA encode error for 'glc'",
+       libtpu::SiliconErrorKind::DeepseaHardwareIsaEncode},
+      {3, "Executable relocation segment error in 'CODE'",
+       libtpu::SiliconErrorKind::ExecutableRelocationSegment},
+      {13, "Hardware ASIC trap on device 0",
+       libtpu::SiliconErrorKind::HardwareAsicTrap},
+      {14, "Physical ICI optical fabric error on chip 0",
+       libtpu::SiliconErrorKind::PhysicalIciFabric},
+  };
+  for (size_t i = 0; i < 9U; ++i) {
+    libtpu::Status sil_st(LibTpuCStatus{sil_cases[i].code, nullptr},
+                          sil_cases[i].msg);
+    if (sil_st.silicon_error_kind() != sil_cases[i].expected) {
+      return fail_at(__LINE__, 84);
+    }
+  }
+
+  /* Phase 2 §5.1 C++20 `Client::execution_backend()` & C11 provenance query */
+  libtpu::Client empty_exec_client;
+  if (empty_exec_client.execution_backend() !=
+      libtpu::ExecutionBackend::Unknown) {
+    return fail_at(__LINE__, 85);
+  }
+  const libtpu::ExecutionBackend active_be = client.execution_backend();
+  if (active_be != libtpu::ExecutionBackend::PhysicalTpuSilicon &&
+      active_be != libtpu::ExecutionBackend::VirtualEmulator) {
+    return fail_at(__LINE__, 86);
+  }
+  uint8_t c_prov = 0U;
+  LibTpuCStatus prov_null_st =
+      libtpu_rs_query_execution_backend(client.raw(), nullptr);
+  if (prov_null_st.code == 0) {
+    return fail_at(__LINE__, 87);
+  }
+  libtpu_rs_status_free(prov_null_st);
+  LibTpuCStatus prov_global_st =
+      libtpu_rs_query_execution_backend(nullptr, &c_prov);
+  if (prov_global_st.code != 0 ||
+      (c_prov != LIBTPU_EXECUTION_BACKEND_PHYSICAL_TPU_SILICON &&
+       c_prov != LIBTPU_EXECUTION_BACKEND_VIRTUAL_EMULATOR)) {
+    libtpu_rs_status_free(prov_global_st);
+    return fail_at(__LINE__, 88);
+  }
+  libtpu_rs_status_free(prov_global_st);
+
+  /* Phase 9 §12.1 C++20 `query_hardware_sensor_telemetry` */
+  auto sens_oob = libtpu::query_hardware_sensor_telemetry(99U);
+  if (sens_oob.is_ok()) {
+    return fail_at(__LINE__, 89);
+  }
+  auto sens_ok = libtpu::query_hardware_sensor_telemetry();
+  if (!sens_ok.is_ok() || sens_ok.value().thermal_millicelsius == 0U ||
+      sens_ok.value().power_milliwatts == 0U ||
+      sens_ok.value().hbm_capacity_bytes == 0ULL) {
+    return fail_at(__LINE__, 90);
+  }
 
   return 0;
 }

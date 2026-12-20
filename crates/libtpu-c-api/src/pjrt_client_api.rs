@@ -130,13 +130,24 @@ mod tests {
             unsafe extern "C" fn mock_kv_put_err(
                 cb_args: *mut crate::pjrt_types::PJRT_KeyValuePutCallback_Args,
             ) -> *mut PJRT_Error {
-                // SAFETY: `cb_args` is non-null in test.
-                let _ = unsafe { &*cb_args };
-                box_pjrt_error(LibTpuError::InvalidArgument {
-                    parameter: "kv_put",
-                    reason: String::from("simulated kv_put failure"),
-                })
+                // SAFETY: `cb_args` and `(*cb_args).callback_error` are non-null in `notify_kv_put_topology_ready`.
+                let args_ref = unsafe { &*cb_args };
+                // SAFETY: `args_ref.callback_error` points to `pjrt_kv_callback_error_ctor`.
+                let err_ctor = unsafe { *args_ref.callback_error };
+                if args_ref.value_size <= 1 {
+                    // SAFETY: Testing empty-message branch (`message == NULL, size == 0`).
+                    unsafe { err_ctor(3, ptr::null(), 0) }
+                } else {
+                    let msg = b"simulated kv_put failure";
+                    // SAFETY: Testing non-empty message branch (`message != NULL, size > 0`).
+                    unsafe { err_ctor(3, msg.as_ptr().cast(), msg.len()) }
+                }
             }
+            drop(Box::from_raw(client::pjrt_kv_callback_error_ctor(
+                3,
+                c"x".as_ptr(),
+                0,
+            )));
 
             let mut kv_called: usize = 0;
             let mut create_args_opts = PJRT_Client_Create_Args {

@@ -17,6 +17,7 @@ import hashlib
 import io
 import json
 import struct
+import subprocess
 import sys
 import urllib.request
 import zipfile
@@ -997,6 +998,186 @@ def extract_filewrapper_toc_entries(elf_bytes: bytes) -> list[dict[str, object]]
     return results
 
 
+def _classify_filetoc_resource(entry_name: str) -> str:
+    """Classifies a `filewrapper_toc` resource filename into a semantic firmware category.
+
+    Args:
+        entry_name: Embedded `FileToc` filename string.
+
+    Returns:
+        Canonical category label (`"continuation_bootloader_tensorcore"`, `"chip_configs"`, etc.).
+    """
+    if entry_name.startswith("continuation_bootloader_program_tensorcore_"):
+        return "continuation_bootloader_tensorcore"
+    if entry_name.startswith("continuation_bootloader_program_sparsecore_"):
+        return "continuation_bootloader_sparsecore"
+    if "_chip_configs_" in entry_name:
+        return "chip_configs"
+    if "_chip_parts" in entry_name:
+        return "chip_parts"
+    if entry_name in ("current_tpu_runtime_abi.binarypb", "tpu_platform_configs.binarypb"):
+        return "runtime_abi_and_platform_configs"
+    if "architectural_resources" in entry_name:
+        return "architectural_resources"
+    if entry_name.endswith("_pf_csrs.br"):
+        return "gcsr_defaults_brotli"
+    if "error_collector_error_sources" in entry_name:
+        return "error_sources_brotli"
+    if "barna_core_" in entry_name or "embeddings_" in entry_name:
+        return "barnacore_and_embedding_configs"
+    return "templates_and_route_tables"
+
+
+def _find_first_zstd_proto_field(wire: bytes) -> bytes | None:
+    """Walks length-delimited protobuf fields in `wire` to locate the first Zstandard `CODE` frame.
+
+    Args:
+        wire: Raw `TpuCoreProgramProto` binary protobuf payload.
+
+    Returns:
+        Exact Zstandard frame slice starting with `0xFD2FB528`, or `None` if absent.
+    """
+    pos = 0
+    while pos < len(wire):
+        tag = 0
+        shift = 0
+        while pos < len(wire):
+            b = wire[pos]
+            pos += 1
+            tag |= (b & 0x7F) << shift
+            if (b & 0x80) == 0:
+                break
+            shift += 7
+            if shift >= 70:
+                return None
+        if tag <= 0:
+            return None
+        wtype = tag & 0x07
+        if wtype == 0:
+            while pos < len(wire) and (wire[pos] & 0x80) != 0:
+                pos += 1
+            pos += 1
+        elif wtype == 1:
+            pos += 8
+        elif wtype == 5:
+            pos += 4
+        elif wtype == 2:
+            ln = 0
+            shift = 0
+            while pos < len(wire):
+                b = wire[pos]
+                pos += 1
+                ln |= (b & 0x7F) << shift
+                if (b & 0x80) == 0:
+                    break
+                shift += 7
+            if pos + ln > len(wire):
+                return None
+            sub = wire[pos : pos + ln]
+            pos += ln
+            if sub.startswith(b"\x28\xb5\x2f\xfd"):
+                return sub
+            nested = _find_first_zstd_proto_field(sub)
+            if nested is not None:
+                return nested
+        else:
+            return None
+        if pos > len(wire):
+            return None
+    return None
+
+
+def extract_filewrapper_toc_catalog(
+    elf_bytes: bytes,
+    zstd_decompress: Callable[[bytes], bytes] | None = None,
+) -> dict[str, object]:
+    """Extracts and catalogs all `filewrapper_toc` firmware, chip-config, and GCSR entries.
+
+    Decompresses Zstandard (`0xFD2FB528`) `CODE` (`IMEM`) segments inside embedded
+    `continuation_bootloader_program_*` protobufs and records SHA-256 digests and HBM framing bytes.
+
+    Args:
+        elf_bytes: Raw ELF64 shared object byte buffer (`libtpu.so`).
+        zstd_decompress: Optional Zstandard frame decompressor override.
+
+    Returns:
+        Deterministic catalog dictionary with `entry_count`, `category_counts`, and `entries`.
+    """
+    zstd_fn: Callable[[bytes], bytes] = (
+        zstd_decompress
+        if zstd_decompress is not None
+        else (
+            lambda frame: (
+                subprocess.run(
+                    ["zstd", "-d", "-q", "-c"],
+                    input=frame,
+                    check=True,
+                    capture_output=True,
+                ).stdout
+            )
+        )
+    )
+
+    sections, _ = parse_elf64_sections_and_dynsym(elf_bytes)
+    ftoc = next((s for s in sections if s.name == "filewrapper_toc"), None)
+    if ftoc is None:
+        return {"entry_count": 0, "category_counts": {}, "entries": []}
+    relocs = {r.offset: r.addend for r in resolve_elf64_rela_relocations(elf_bytes)}
+
+    catalog_entries: list[dict[str, object]] = []
+    category_counts: dict[str, int] = {}
+
+    for slot_delta in range(0, ftoc.sh_size, 8):
+        cur = relocs.get(ftoc.sh_addr + slot_delta, 0)
+        while cur > 0:
+            name_va = relocs.get(cur, 0)
+            data_va = relocs.get(cur + 8, 0)
+            cur_off = _vaddr_to_elf_offset(sections, cur)
+            cur += 40
+            if name_va <= 0 or data_va <= 0 or cur_off is None or cur_off + 40 > len(elf_bytes):
+                break
+            sz = int(struct.unpack_from("<Q", elf_bytes, cur_off + 16)[0])
+            expected_md5 = elf_bytes[cur_off + 24 : cur_off + 40]
+            name_off = _vaddr_to_elf_offset(sections, name_va)
+            data_off = _vaddr_to_elf_offset(sections, data_va)
+            if name_off is not None and data_off is not None and data_off + sz <= len(elf_bytes):
+                nul = elf_bytes.find(b"\x00", name_off)
+                if nul > name_off:
+                    entry_name = elf_bytes[name_off:nul].decode("utf-8", errors="replace")
+                    payload = elf_bytes[data_off : data_off + sz]
+                    actual_md5 = hashlib.md5(payload).digest()
+                    verified = (expected_md5 == (b"\x00" * 16)) or (actual_md5 == expected_md5)
+                    category = _classify_filetoc_resource(entry_name)
+                    category_counts[category] = category_counts.get(category, 0) + 1
+                    item: dict[str, object] = {
+                        "index": len(catalog_entries),
+                        "name": entry_name,
+                        "category": category,
+                        "size_bytes": sz,
+                        "sha256": hashlib.sha256(payload).hexdigest(),
+                        "md5": expected_md5.hex(),
+                        "md5_verified": verified,
+                    }
+                    if category in (
+                        "continuation_bootloader_tensorcore",
+                        "continuation_bootloader_sparsecore",
+                    ):
+                        zframe = _find_first_zstd_proto_field(payload)
+                        if zframe is not None:
+                            dec_imem = zstd_fn(zframe)
+                            item["decompressed_imem_bytes"] = len(dec_imem)
+                            item["decompressed_imem_sha256"] = hashlib.sha256(dec_imem).hexdigest()
+                            if len(dec_imem) >= 64:
+                                item["first_chunk_byte63_hex"] = f"0x{dec_imem[63]:02x}"
+                    catalog_entries.append(item)
+
+    return {
+        "entry_count": len(catalog_entries),
+        "category_counts": dict(sorted(category_counts.items())),
+        "entries": catalog_entries,
+    }
+
+
 def _classify_static_csr_shard_symbol(sym_name: str) -> str | None:
     """Classifies a mangled `PerformanceCounterNameToString` shard symbol into an ASIC family.
 
@@ -1174,7 +1355,30 @@ def main(argv: list[str] | None = None) -> int:
         action="store_true",
         help="Verify golden_binary_manifest.json, golden_struct_layouts.json, and carved protos",
     )
+    parser.add_argument(
+        "--binary",
+        type=Path,
+        default=None,
+        help="Optional ELF64 libtpu.so path for --export-filetoc-catalog",
+    )
+    parser.add_argument(
+        "--export-filetoc-catalog",
+        type=Path,
+        default=None,
+        help="Optional JSON destination path for all 230 cataloged filewrapper_toc entries",
+    )
     args = parser.parse_args(argv)
+
+    if args.export_filetoc_catalog is not None:
+        if args.binary is None or not Path(args.binary).is_file():
+            print("Validation Error: --export-filetoc-catalog requires an existing --binary path")
+            return 1
+        catalog = extract_filewrapper_toc_catalog(Path(args.binary).read_bytes())
+        dest = Path(args.export_filetoc_catalog)
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        dest.write_text(json.dumps(catalog, indent=2) + "\n", encoding="utf-8")
+        print(json.dumps({"exported_filetoc_catalog": str(dest), "count": catalog["entry_count"]}))
+        return 0
 
     if args.wheel is not None:
         wheel_summary = inspect_wheel_archive(args.wheel)

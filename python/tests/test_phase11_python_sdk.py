@@ -845,3 +845,114 @@ def test_phase6_pmu_telemetry_vfio_bar2_stepwatch_and_megascale_stall(tmp_path: 
     vmem_digest = sdk_debug.synthesize_pmu_stall_megascale_digest(vmem_only_pmu)
     assert vmem_digest is not None
     assert vmem_digest.payload.potential_cause == "PMU_VMEM_BANK_CONFLICT_STALL"
+
+
+def test_query_execution_backend_provenance_all_branches(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verifies `libtpu.sdk.diagnostics.query_execution_backend` across all target modes.
+
+    Args:
+        tmp_path: Temporary pytest directory for synthetic `sysfs` and `/dev` trees.
+        monkeypatch: Pytest environment and attribute patcher.
+    """
+    from libtpu import TpuError
+    from libtpu.sdk import diagnostics as sdk_diag
+
+    monkeypatch.delenv("LIBTPU_REQUIRE_REAL_HARDWARE", raising=False)
+    monkeypatch.delenv("LIBTPU_INIT_ARGS", raising=False)
+
+    missing_pci = tmp_path / "no_sysfs"
+    dev_dir = tmp_path / "dev"
+    dev_dir.mkdir()
+
+    # 1. Non-existent sysfs in auto mode -> VirtualEmulator
+    rep_none = sdk_diag.query_execution_backend(sysfs_pci_dir=missing_pci, dev_root=dev_dir)
+    assert rep_none["backend"] == "VirtualEmulator"
+    assert rep_none["is_emulated"] is True
+    assert rep_none["is_physical_silicon"] is False
+    assert rep_none["target_mode"] == "PhysicalSiliconOrOfflineEmulator"
+    assert rep_none["pci_devices_detected"] == 0
+
+    # 2. Synthetic sysfs entries (non-directory/missing vendor, non-0x1ae0, missing dev node,
+    #    regular-file dev node with require_char_device=True vs False)
+    pci_dir = tmp_path / "pci"
+    pci_dir.mkdir()
+    (pci_dir / "0000:00:00.0").mkdir()  # no vendor file
+    other_dev = pci_dir / "0000:00:01.0"
+    other_dev.mkdir()
+    (other_dev / "vendor").write_text("0x8086\n", encoding="utf-8")
+    gve_nic = pci_dir / "0000:00:05.0"
+    gve_nic.mkdir()
+    (gve_nic / "vendor").write_text("0x1ae0\n", encoding="utf-8")
+    (gve_nic / "device").write_text("0x0042\n", encoding="utf-8")
+    tpu_dev = pci_dir / "0000:00:08.0"
+    tpu_dev.mkdir()
+    (tpu_dev / "vendor").write_text("0x1ae0\n", encoding="utf-8")
+    (tpu_dev / "device").write_text("0x006f\n", encoding="utf-8")
+    tpu_no_devfile = pci_dir / "0000:00:09.0"
+    tpu_no_devfile.mkdir()
+    (tpu_no_devfile / "vendor").write_text("0x1ae0\n", encoding="utf-8")
+
+    # Missing /dev/vfio/vfio and /dev/accel* -> 0 detected
+    rep_no_dev = sdk_diag.query_execution_backend(sysfs_pci_dir=pci_dir, dev_root=dev_dir)
+    assert rep_no_dev["pci_devices_detected"] == 0
+
+    vfio_dir = dev_dir / "vfio"
+    vfio_dir.mkdir()
+    (vfio_dir / "vfio").write_bytes(b"")
+    # Regular file rejected when require_char_device=True in auto mode
+    rep_reg = sdk_diag.query_execution_backend(
+        sysfs_pci_dir=pci_dir, dev_root=dev_dir, require_char_device=True
+    )
+    assert rep_reg["backend"] == "VirtualEmulator"
+    # Accepted when require_char_device=False
+    rep_phys = sdk_diag.query_execution_backend(
+        sysfs_pci_dir=pci_dir, dev_root=dev_dir, require_char_device=False
+    )
+    assert rep_phys["backend"] == "PhysicalTpuSilicon"
+    assert rep_phys["is_physical_silicon"] is True
+    assert rep_phys["pci_devices_detected"] == 2
+
+    # 3. VirtualEmulatorOnly mode (`--tpu_driver_mode=simulated`)
+    monkeypatch.setenv("LIBTPU_INIT_ARGS", "--tpu_driver_mode=simulated --xla_tpu_other=1")
+    rep_sim = sdk_diag.query_execution_backend(
+        sysfs_pci_dir=pci_dir, dev_root=dev_dir, require_char_device=False
+    )
+    assert rep_sim["backend"] == "VirtualEmulator"
+    assert rep_sim["target_mode"] == "VirtualEmulatorOnly"
+
+    # 4. Conflict between LIBTPU_REQUIRE_REAL_HARDWARE=1 and --tpu_driver_mode=simulated
+    monkeypatch.setenv("LIBTPU_REQUIRE_REAL_HARDWARE", "1")
+    with pytest.raises(TpuError):
+        sdk_diag.query_execution_backend(sysfs_pci_dir=pci_dir, dev_root=dev_dir)
+
+    # 5. PhysicalSiliconStrict failure on empty sysfs -> VfioContainerAttachError TpuError
+    monkeypatch.setenv("LIBTPU_INIT_ARGS", "--tpu_driver_mode=hardware")
+    with pytest.raises(TpuError) as exc_info:
+        sdk_diag.query_execution_backend(sysfs_pci_dir=missing_pci, dev_root=dev_dir)
+    assert exc_info.value.silicon_variant_tag() == "VfioContainerAttachError"
+
+    # 6. PhysicalSiliconStrict success on populated 0x1ae0 sysfs + flag toggles
+    monkeypatch.setenv("LIBTPU_REQUIRE_REAL_HARDWARE", "0")
+    monkeypatch.setenv(
+        "LIBTPU_INIT_ARGS",
+        "--tpu_require_real_hardware=false --tpu_require_real_hardware=true",
+    )
+    rep_strict_ok = sdk_diag.query_execution_backend(sysfs_pci_dir=pci_dir, dev_root=dev_dir)
+    assert rep_strict_ok["backend"] == "PhysicalTpuSilicon"
+    assert rep_strict_ok["target_mode"] == "PhysicalSiliconStrict"
+
+    # 7. Malformed env / flag errors
+    monkeypatch.setenv("LIBTPU_INIT_ARGS", "--tpu_driver_mode=bogus")
+    with pytest.raises(TpuError):
+        sdk_diag.query_execution_backend(sysfs_pci_dir=missing_pci, dev_root=dev_dir)
+
+    monkeypatch.setenv("LIBTPU_INIT_ARGS", "--tpu_require_real_hardware=maybe")
+    with pytest.raises(TpuError):
+        sdk_diag.query_execution_backend(sysfs_pci_dir=missing_pci, dev_root=dev_dir)
+
+    monkeypatch.setenv("LIBTPU_REQUIRE_REAL_HARDWARE", "bad_bool")
+    with pytest.raises(TpuError):
+        sdk_diag.query_execution_backend(sysfs_pci_dir=missing_pci, dev_root=dev_dir)

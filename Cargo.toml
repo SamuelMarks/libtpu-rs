@@ -130,9 +130,13 @@ incremental = false
 codegen-units = 16
 
 [profile.release]
+opt-level = "s"
 lto = "fat"
 codegen-units = 1
 strip = "symbols"
+
+[profile.release.package.libtpu-core]
+opt-level = 2
 
 [profile.release.package.libtpu-c-api]
 opt-level = "z"
@@ -193,5 +197,106 @@ opt-level = "z"
 
 [profile.release.package.winnow]
 opt-level = "z"
+
+[profile.release.package.blake3]
+opt-level = "z"
+
+[profile.release.package.sha2]
+opt-level = "z"
+
+[profile.release.package.indexmap]
+opt-level = "z"
+
+[profile.release.package.pyo3]
+opt-level = "z"
+
+[profile.release.package.serde]
+opt-level = "z"
+
+[profile.release.package.logos]
+opt-level = "z"
+
+[profile.release.package.multimap]
+opt-level = "z"
+
+[profile.release.package.fixedbitset]
+opt-level = "z"
+
+[profile.release.package.shlex]
+opt-level = "z"
+
+[profile.release.package.fastrand]
+opt-level = "z"
+
+[profile.release.package.ordered-float]
+opt-level = "z"
+
+[profile.release.package.num-complex]
+opt-level = "z"
+
+[profile.release.package.num-traits]
+opt-level = "z"
+
+[profile.release.package.libtpu-py]
+opt-level = "z"
+
+[profile.release.package.pyo3-ffi]
+opt-level = "z"
+
+[profile.release.package.brotli-decompressor]
+opt-level = "z"
+
+[profile.release.package.hashbrown]
+opt-level = "z"
+
+[profile.release.package.serde-value]
+opt-level = "z"
+
+[profile.release.package.serde_core]
+opt-level = "z"
+
+[profile.release.package.memchr]
+opt-level = "z"
+
+[profile.release.package.base64]
+opt-level = "z"
+
+[profile.release.package.scroll]
+opt-level = "z"
+
+[profile.release.package.lexopt]
+opt-level = "z"
+
+[profile.release.package.alloc-stdlib]
+opt-level = "z"
+
+[profile.release.package.alloc-no-stdlib]
+opt-level = "z"
+
+[profile.release.package.parking_lot]
+opt-level = "z"
+
+[profile.release.package.parking_lot_core]
+opt-level = "z"
+
+[profile.release.package.memmap2]
+opt-level = "z"
+
+[profile.release.package.digest]
+opt-level = "z"
+
+[profile.release.package.crypto-common]
+opt-level = "z"
+
+[profile.release.package.block-buffer]
+opt-level = "z"
+
+[profile.release.package.hybrid-array]
+opt-level = "z"
+
+[profile.release.package.zerocopy]
+opt-level = "z"
+
+
 
 

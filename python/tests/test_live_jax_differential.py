@@ -540,6 +540,15 @@ def test_spawn_worker_orchestrator_and_cli_entrypoints(
         warm_runs=3,
     )
     assert rep_lib["label"] == "rs_1"
+    rep_mx, _ = ljd.spawn_isolated_worker(
+        sys.executable,
+        fake_worker,
+        "rs_mx",
+        str(fake_lib),
+        sysfs_accel_glob=str(tmp_path / "none*"),
+        include_ironwood_mx=True,
+    )
+    assert rep_mx["label"] == "rs_mx"
     rep_probe_16m, _ = ljd.spawn_isolated_worker(
         sys.executable,
         fake_worker,
@@ -619,6 +628,14 @@ def test_spawn_worker_orchestrator_and_cli_entrypoints(
     sc16m_spec = ljd.build_sparsecore_16m_multi_table_spec(4096, 4)
     assert sc16m_spec["name"] == "sparsecore_16m_multi_table_adagrad"
     assert "warm_stmt" in sc16m_spec
+    mx_specs = ljd.get_workload_catalog(include_llm_scale=False, include_ironwood_mx=True)
+    assert len(mx_specs) == len(ljd.WORKLOAD_CATALOG) + len(ljd.IRONWOOD_MX_WORKLOAD_CATALOG)
+    both_specs = ljd.get_workload_catalog(include_llm_scale=True, include_ironwood_mx=True)
+    assert len(both_specs) == (
+        len(ljd.WORKLOAD_CATALOG)
+        + len(ljd.LLM_SCALE_WORKLOAD_CATALOG)
+        + len(ljd.IRONWOOD_MX_WORKLOAD_CATALOG)
+    )
 
     sc16m_ok_pass: ljd.WorkerPassReport = {
         "label": "rs_sc16m",
@@ -693,6 +710,16 @@ def test_spawn_worker_orchestrator_and_cli_entrypoints(
                 str(worker_out),
                 "--worker-probe-16m-rows",
                 "4096",
+            ]
+        )
+        == 0
+    )
+    assert (
+        ljd.main(
+            [
+                "--worker-json",
+                str(worker_out),
+                "--include-ironwood-mx",
             ]
         )
         == 0

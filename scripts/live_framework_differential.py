@@ -653,6 +653,12 @@ def main(
         default=Path(__file__).resolve().parent.parent,
         help="Path to libtpu-rs workspace root.",
     )
+    parser.add_argument(
+        "--sysfs-accel-root",
+        type=Path,
+        default=Path("/sys/class/accel"),
+        help="Path to /sys/class/accel for is_device_owned verification.",
+    )
     ns = parser.parse_args(list(argv) if argv is not None else None)
     fw_list = [tok.strip() for tok in str(ns.frameworks).split(",") if tok.strip()]
     py_map = {
@@ -674,6 +680,7 @@ def main(
             llm_hidden_dim=int(ns.llm_hidden_dim) if ns.llm_hidden_dim is not None else None,
             loss_tolerance=float(ns.loss_tolerance),
             output_json=Path(ns.output),
+            sysfs_accel_root=Path(ns.sysfs_accel_root),
             runner=runner,
         )
     except FrameworkDifferentialError as exc:

@@ -27,6 +27,7 @@ pub unsafe extern "C" fn TpuProfiler_Create(
         }
         let handle = Box::into_raw(Box::new(TpuProfiler {
             inner: TpuCoreProfiler::new(),
+            last_xspace: parking_lot::Mutex::new(Vec::new().into_boxed_slice()),
         }));
         // SAFETY: `profiler_out` is non-null.
         unsafe {
@@ -145,16 +146,22 @@ pub unsafe extern "C" fn TpuProfiler_CollectData(
             }
             return;
         }
-        // SAFETY: `profiler` is non-null.
-        let bytes = unsafe { (*profiler).inner.collect_xspace_bytes() };
-        // SAFETY: `size_in_bytes` is non-null.
+        // SAFETY: `profiler` and `size_in_bytes` were verified non-null above.
         unsafe {
-            *size_in_bytes = bytes.len();
-        }
-        if !buffer.is_null() {
-            // SAFETY: Caller guarantees `buffer` has at least `bytes.len()` capacity.
-            unsafe {
-                ptr::copy_nonoverlapping(bytes.as_ptr(), buffer, bytes.len());
+            if buffer.is_null() {
+                let fresh = (*profiler).inner.collect_xspace_bytes();
+                let fresh_len = fresh.len();
+                *(*profiler).last_xspace.lock() = fresh.into_boxed_slice();
+                *size_in_bytes = fresh_len;
+            } else {
+                let caller_cap = *size_in_bytes;
+                let mut guard = (*profiler).last_xspace.lock();
+                if guard.is_empty() {
+                    *guard = (*profiler).inner.collect_xspace_bytes().into_boxed_slice();
+                }
+                let copy_len = guard.len().min(caller_cap);
+                ptr::copy_nonoverlapping(guard.as_ptr(), buffer, copy_len);
+                *size_in_bytes = copy_len;
             }
         }
     });

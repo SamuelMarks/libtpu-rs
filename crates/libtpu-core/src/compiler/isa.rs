@@ -9,7 +9,9 @@
 //! - [`IronwoodIsaCodec`] (`iwc`, Cloud TPU v7x Ironwood, `64` B / `512`-bit, `E8M0FNU`+`E2M1FN` microscaling & 192 GiB `HBM3e`)
 
 pub mod codecs;
+pub mod deepsea_lowering;
 pub mod golden;
+pub mod hardware_bitfields;
 
 pub use self::codecs::{
     DragonfishIsaCodec, GenerationIsaCodec, GhostfishIsaCodec, IronwoodIsaCodec,
@@ -19,7 +21,29 @@ pub use self::codecs::{
     encode_bundle_for_generation, encode_canonical_64b_bundle, format_generation_bundle_line,
     generation_bundle_byte_width,
 };
+pub use self::deepsea_lowering::{
+    DeepseaIsaFamily, DeepseaMxuPrecision, DeepseaProgramEnvelope, DeepseaScalarOp,
+    decode_hardware_or_legacy_imem_for_generation, decode_imem_to_deepsea_program,
+    decode_imem_to_ghostlite_program, decode_imem_to_ironwood_program,
+    decode_imem_to_jellyfish_program, decode_imem_to_pufferfish_program,
+    decode_imem_to_viperfish_program, disassemble_deepsea_imem, disassemble_deepsea_program,
+    encode_deepsea_program_to_imem, encode_ghostlite_program_to_imem,
+    encode_ironwood_program_to_imem, encode_jellyfish_program_to_imem,
+    encode_pufferfish_program_to_imem, encode_viperfish_program_to_imem,
+    lower_bundles_for_generation, lower_bundles_to_ghostlite_program,
+    lower_bundles_to_ironwood_program, lower_bundles_to_jellyfish_program,
+    lower_bundles_to_pufferfish_program, lower_bundles_to_viperfish_program,
+    lower_llo_ir_to_deepsea_program, lower_llo_ir_to_deepsea_program_with_allocator,
+    lower_pipelined_dma_sync_sequence, lower_scalar_loop_and_branch_sequence,
+    lower_systolic_mxu_and_megacore_pipeline, lower_vmem_vpu_eup_xlu_sequence,
+    recover_llo_bundles_from_deepsea_program,
+};
 pub use self::golden::{
     GoldenIsaParityReport, verify_all_golden_isa_bitstreams,
     verify_ironwood_mx_vliw_golden_roundtrips,
+};
+pub use self::hardware_bitfields::{
+    DecodedJellyfishHbmChunk, decode_jellyfish_hbm_chunk, decode_pufferfish_hbm_chunk,
+    encode_jellyfish_hbm_chunk, encode_pufferfish_hbm_chunk, read_bundle_bitfield,
+    verify_official_imem_stream_roundtrip, write_bundle_bitfield,
 };

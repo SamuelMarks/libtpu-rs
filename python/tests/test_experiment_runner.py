@@ -1261,3 +1261,136 @@ def test_phase4_pod_orchestration_subcommands_and_windows_parity(tmp_path: Path)
         ]
     )
     assert deprov_pod.returncode == 0, deprov_pod.stderr
+
+
+def test_audit_no_active_tpus_subcommand_clean_and_orphan_detection(tmp_path: Path) -> None:
+    """Verifies `audit-no-active-tpus` queries `tpu-vm`, `queued-resources`, and `instances` lists.
+
+    Args:
+        tmp_path: Pytest temporary directory fixture.
+    """
+    sh_text = RUNNER_SH.read_text(encoding="utf-8")
+    cmd_text = RUNNER_CMD.read_text(encoding="utf-8")
+    assert "# ## subcommand_audit_no_active_tpus" in sh_text
+    assert ":: ## subcommand_audit_no_active_tpus" in cmd_text
+
+    help_res = _run_runner(["--help"])
+    assert help_res.returncode == 0
+    assert "audit-no-active-tpus" in help_res.stdout
+
+    dry_logs = tmp_path / "audit_dry_logs"
+    dry_short = _run_runner(
+        [
+            "audit-no-active-tpus",
+            "--project-id=multiml",
+            "--zones=us-central2-b,us-east5-a",
+            "--short",
+            "--dry-run",
+            f"--host-log-dir={dry_logs}",
+        ]
+    )
+    assert dry_short.returncode == 0, dry_short.stderr
+    assert dry_short.stdout.strip() == "DRY_RUN"
+
+    dry_json = _run_runner(
+        [
+            "audit-no-active-tpus",
+            "--project-id=multiml",
+            "--zone=us-east5-a",
+            "--json",
+            "--dry-run",
+            f"--host-log-dir={dry_logs}",
+        ]
+    )
+    assert dry_json.returncode == 0, dry_json.stderr
+    parsed_dry = json.loads(dry_json.stdout)
+    assert parsed_dry["status"] == "DRY_RUN"
+    assert parsed_dry["active_count"] == 0
+    assert parsed_dry["zones_audited"] == "us-east5-a"
+
+    mock_bin = tmp_path / "mock_gcloud_bin"
+    mock_bin.mkdir(parents=True, exist_ok=True)
+    mock_gcloud = mock_bin / "gcloud"
+    mock_gcloud.write_text(
+        "#!/bin/sh\n"
+        'cmd="$*"\n'
+        'case "$cmd" in\n'
+        '  *"compute instances list"*)\n'
+        '    if [ "${MOCK_GCE_ACTIVE:-0}" = "1" ]; then\n'
+        '      printf "orphan-gce-vm|us-east5-a|RUNNING|ct6e-standard-4t\\n"\n'
+        "    else\n"
+        '      printf "old-stopped-vm|us-east5-a|TERMINATED|ct6e-standard-4t\\n"\n'
+        "    fi\n"
+        "    ;;\n"
+        '  *"compute tpus tpu-vm list"*)\n'
+        '    if [ "${MOCK_TPU_ACTIVE:-0}" = "1" ]; then\n'
+        '      case "$cmd" in\n'
+        '        *"us-central2-b"*) printf "orphan-v4-vm|READY|v4-8\\n" ;;\n'
+        "      esac\n"
+        "    fi\n"
+        "    ;;\n"
+        '  *"compute tpus queued-resources list"*)\n'
+        '    if [ "${MOCK_QR_ACTIVE:-0}" = "1" ]; then\n'
+        '      case "$cmd" in\n'
+        '        *"us-east5-a"*) printf "orphan-v6e-qr|WAITING_FOR_RESOURCES\\n" ;;\n'
+        "      esac\n"
+        "    fi\n"
+        "    ;;\n"
+        "esac\n"
+        "exit 0\n",
+        encoding="utf-8",
+    )
+    mock_gcloud.chmod(mock_gcloud.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
+    mock_path = f"{mock_bin}:{os.environ.get('PATH', '')}"
+
+    clean_logs = tmp_path / "audit_clean_logs"
+    clean_res = _run_runner(
+        [
+            "audit-no-active-tpus",
+            "--project-id=multiml",
+            "--zones=us-central2-b,us-east5-a",
+            "--json",
+            f"--host-log-dir={clean_logs}",
+        ],
+        env_overrides={"PATH": mock_path},
+    )
+    assert clean_res.returncode == 0, clean_res.stderr
+    parsed_clean = json.loads(clean_res.stdout)
+    assert parsed_clean["status"] == "CLEAN"
+    assert parsed_clean["active_count"] == 0
+    assert parsed_clean["active_resources"] == []
+
+    orphan_logs = tmp_path / "audit_orphan_logs"
+    orphan_res = _run_runner(
+        [
+            "audit-no-active-tpus",
+            "--project-id=multiml",
+            "--zones=us-central2-b,us-east5-a",
+            "--json",
+            f"--host-log-dir={orphan_logs}",
+        ],
+        env_overrides={
+            "PATH": mock_path,
+            "MOCK_GCE_ACTIVE": "1",
+            "MOCK_TPU_ACTIVE": "1",
+            "MOCK_QR_ACTIVE": "1",
+        },
+    )
+    assert orphan_res.returncode == 1
+    parsed_orphan = json.loads(orphan_res.stdout)
+    assert parsed_orphan["status"] == "ACTIVE_FOUND"
+    assert parsed_orphan["active_count"] == 3
+    kinds = {item["kind"] for item in parsed_orphan["active_resources"]}
+    assert kinds == {"gce-instance", "tpu-vm", "queued-resource"}
+
+    orphan_text = _run_runner(
+        [
+            "audit-no-active-tpus",
+            "--project-id=multiml",
+            "--zones=us-central2-b,us-east5-a",
+            f"--host-log-dir={orphan_logs}",
+        ],
+        env_overrides={"PATH": mock_path, "MOCK_TPU_ACTIVE": "1"},
+    )
+    assert orphan_text.returncode == 1
+    assert "[ACTIVE] kind=tpu-vm zone=us-central2-b name=orphan-v4-vm" in orphan_text.stdout

@@ -28,6 +28,8 @@ pub(crate) static TEST_GLOBAL_COMPILER_LOCK: parking_lot::Mutex<()> = parking_lo
 pub mod extensions;
 /// Legacy TensorFlow TPU C API entrypoints.
 pub mod legacy_tf_api;
+/// Clean-room `LD_PRELOAD` kernel `ioctl`, BAR0/BAR2 MMIO, and DMA ring trace interposer state machine.
+pub mod mmio_trace_interposer;
 /// PJRT buffer, copy-to-device stream, and async transfer manager C API entrypoints.
 pub mod pjrt_buffer_api;
 /// PJRT client, topology description, and execution context C API entrypoints.
@@ -92,6 +94,7 @@ use std::ptr;
 use std::sync::OnceLock;
 
 pub use legacy_tf_api::*;
+pub use mmio_trace_interposer::*;
 pub use pjrt_buffer_api::*;
 pub use pjrt_client_api::*;
 pub use pjrt_device_api::*;

@@ -143,7 +143,12 @@ fn main() -> io::Result<()> {
             );
             println!("cargo:rustc-cdylib-link-arg=-Wl,--gc-sections");
             if profile == "release" {
+                println!("cargo:rustc-cdylib-link-arg=-Wl,-O2");
                 println!("cargo:rustc-cdylib-link-arg=-Wl,--strip-all");
+                if Path::new("/usr/bin/ld.lld").is_file() {
+                    println!("cargo:rustc-cdylib-link-arg=-fuse-ld=lld");
+                    println!("cargo:rustc-cdylib-link-arg=-Wl,--icf=all");
+                }
             }
         }
     } else if target_os == "macos" {

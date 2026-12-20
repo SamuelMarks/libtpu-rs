@@ -87,14 +87,39 @@ pub unsafe extern "C" fn libtpu_rs_client_create(
                 client: ptr::null_mut(),
             };
             // SAFETY: Passing valid stack `args`.
-            let _ = unsafe { PJRT_Client_Create(ptr::addr_of_mut!(args).cast()) };
-            // SAFETY: `client_out` is non-null.
-            unsafe {
-                *client_out = args.client;
-            }
-            c_status_ok()
+            let pjrt_err = unsafe { PJRT_Client_Create(ptr::addr_of_mut!(args).cast()) };
+            finalize_ergonomic_client_create(pjrt_err, args.client, client_out)
         },
     )
+}
+
+/// Converts a `(pjrt_err, created_client)` outcome from [`PJRT_Client_Create`] into a [`LibTpuCStatus`]
+/// and writes `*client_out`.
+///
+/// # Arguments
+///
+/// * `pjrt_err` - Optional heap-allocated [`PJRT_Error`] returned by [`PJRT_Client_Create`].
+/// * `created_client` - Newly created [`PJRT_Client`] handle when `pjrt_err` is null.
+/// * `client_out` - Verified non-null output pointer receiving `created_client` or null.
+fn finalize_ergonomic_client_create(
+    pjrt_err: *mut PJRT_Error,
+    created_client: *mut PJRT_Client,
+    client_out: *mut *mut PJRT_Client,
+) -> LibTpuCStatus {
+    if !pjrt_err.is_null() {
+        // SAFETY: `pjrt_err` was allocated by `box_pjrt_error` inside `PJRT_Client_Create`.
+        let boxed = unsafe { Box::from_raw(pjrt_err) };
+        // SAFETY: `client_out` was verified non-null by caller.
+        unsafe {
+            *client_out = ptr::null_mut();
+        }
+        return c_status_err(&boxed.error);
+    }
+    // SAFETY: `client_out` was verified non-null by caller.
+    unsafe {
+        *client_out = created_client;
+    }
+    c_status_ok()
 }
 
 /// Destroys a [`PJRT_Client`] created by `libtpu_rs_client_create` (`libtpu_rs_client_destroy`).
@@ -2852,6 +2877,124 @@ pub fn run_pjrt_v0119_showcase() -> Result<String, LibTpuError> {
     run_pjrt_v0119_showcase_with_program(DEFAULT_PJRT_V0119_SHOWCASE_MLIR)
 }
 
+/// Queries the execution backend provenance of `client` (`libtpu_rs_query_execution_backend`).
+///
+/// Reports whether `client` (or the default runtime configuration when `client` is null) is bound
+/// directly to physical Cloud TPU silicon (`1` = `PhysicalTpuSilicon`) or to the offline virtual
+/// emulator (`2` = `VirtualEmulator`).
+///
+/// # Arguments
+///
+/// * `client` - Optional pointer to an initialized [`PJRT_Client`] (`NULL` probes the active global config).
+/// * `provenance_out` - Non-null output pointer receiving `1` (`PhysicalTpuSilicon`) or `2` (`VirtualEmulator`).
+///
+/// # Safety
+///
+/// `client` must be null or a valid [`PJRT_Client`] pointer, and `provenance_out` must be null or
+/// a valid mutable `u8` pointer.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn libtpu_rs_query_execution_backend(
+    client: *const PJRT_Client,
+    provenance_out: *mut u8,
+) -> LibTpuCStatus {
+    crate::pjrt_helpers::ffi_catch_unwind(
+        LibTpuCStatus {
+            code: 13,
+            message: ptr::null_mut(),
+        },
+        || {
+            if provenance_out.is_null() {
+                return c_status_err(&LibTpuError::NullPointer {
+                    parameter: "provenance_out",
+                });
+            }
+            // SAFETY: `client` is null or a valid `PJRT_Client` pointer.
+            if let Some(client_ref) = unsafe { client.as_ref() } {
+                let code = client_ref.inner.execution_backend_provenance().as_raw();
+                // SAFETY: `provenance_out` was verified non-null above.
+                unsafe {
+                    *provenance_out = code;
+                }
+                return c_status_ok();
+            }
+            query_execution_backend_with_config(
+                libtpu_core::config::effective_global_init_config(),
+                provenance_out,
+            )
+        },
+    )
+}
+
+/// Resolves execution backend provenance from an explicit [`TpuInitConfig`] result when no live
+/// `PJRT_Client` handle is supplied (`query_execution_backend_with_config`).
+///
+/// # Arguments
+///
+/// * `cfg_res` - Result of resolving [`TpuInitConfig`] (e.g. `effective_global_init_config()`).
+/// * `provenance_out` - Verified non-null output pointer receiving the `u8` provenance tag.
+fn query_execution_backend_with_config(
+    cfg_res: libtpu_core::error::LibTpuResult<libtpu_core::config::TpuInitConfig>,
+    provenance_out: *mut u8,
+) -> LibTpuCStatus {
+    let cfg = match cfg_res {
+        Ok(c) => c,
+        Err(err) => return c_status_err(&err),
+    };
+    match libtpu_core::hal::try_create_default_hal(&cfg) {
+        Ok(hal) => {
+            let code = hal.execution_backend_provenance().as_raw();
+            drop(hal);
+            // SAFETY: `provenance_out` was verified non-null by `libtpu_rs_query_execution_backend`.
+            unsafe {
+                *provenance_out = code;
+            }
+            c_status_ok()
+        }
+        Err(err) => c_status_err(&err),
+    }
+}
+
+/// Queries the 64-byte BAR0/GCSR thermal, power, duty-cycle, HBM utilization, and `Stepwatch`
+/// core-state snapshot for `device_id` (`0..64`) (`libtpu_rs_query_hardware_sensor_telemetry`, §12.1).
+///
+/// # Arguments
+///
+/// * `device_id` - Target logical/physical TPU device ordinal (`0..63`).
+/// * `out_telemetry` - Non-null writable pointer receiving the 64-byte [`libtpu_core::hal::LibTpuHardwareSensorTelemetry`].
+///
+/// # Safety
+///
+/// `out_telemetry` must be null or point to a valid writable [`libtpu_core::hal::LibTpuHardwareSensorTelemetry`].
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn libtpu_rs_query_hardware_sensor_telemetry(
+    device_id: u32,
+    out_telemetry: *mut libtpu_core::hal::LibTpuHardwareSensorTelemetry,
+) -> LibTpuCStatus {
+    crate::pjrt_helpers::ffi_catch_unwind(
+        LibTpuCStatus {
+            code: 13,
+            message: ptr::null_mut(),
+        },
+        || {
+            if out_telemetry.is_null() {
+                return c_status_err(&LibTpuError::NullPointer {
+                    parameter: "out_telemetry",
+                });
+            }
+            match libtpu_core::hal::query_global_hardware_sensor_telemetry(device_id) {
+                Ok(snap) => {
+                    // SAFETY: `out_telemetry` was verified non-null above.
+                    unsafe {
+                        *out_telemetry = snap;
+                    }
+                    c_status_ok()
+                }
+                Err(err) => c_status_err(&err),
+            }
+        },
+    )
+}
+
 #[cfg(test)]
 #[allow(
     clippy::cognitive_complexity,
@@ -3389,11 +3532,20 @@ mod tests {
             if let Ok(dyn_shape) =
                 Shape::new(ElementType::F32, vec![4, 8], Some(vec![false, true]), None)
             {
+                let dyn_addr = (*rs_client)
+                    .inner
+                    .hal
+                    .allocate_device_memory(
+                        DeviceId(0),
+                        libtpu_core::types::MemoryKind::DeviceHbm,
+                        dyn_shape.on_device_byte_size(),
+                    )
+                    .unwrap_or(libtpu_core::types::DeviceAddress(0x7FFF_0000));
                 let dyn_core_buf = libtpu_core::pjrt::PjrtCoreBuffer::new(
                     DeviceId(0),
                     libtpu_core::types::MemorySpaceId(0),
                     dyn_shape,
-                    libtpu_core::types::DeviceAddress(0x1000),
+                    dyn_addr,
                     std::sync::Arc::clone(&(*rs_client).inner.hal),
                 );
                 let dyn_buf = Box::into_raw(Box::new(PJRT_Buffer::new(
@@ -3762,7 +3914,12 @@ mod tests {
                 .is_null()
             );
             assert!(!xh_args.out_event.is_null());
-            drop(Box::from_raw(xh_args.out_event));
+            let mut xh_ev_destroy = crate::pjrt_types::PJRT_Event_Destroy_Args {
+                struct_size: size_of::<crate::pjrt_types::PJRT_Event_Destroy_Args>(),
+                extension_start: ptr::null_mut(),
+                event: xh_args.out_event,
+            };
+            assert!(PJRT_Event_Destroy(ptr::addr_of_mut!(xh_ev_destroy).cast()).is_null());
 
             let exec_inner = (*exec).executable_ptr;
             let mut meta_q = crate::extensions::PJRT_Metadata_Get_Args {
@@ -4953,6 +5110,73 @@ mod tests {
             assert!((read_f32 - 42.5_f32).abs() < 1e-6);
             libtpu_rs_buffer_destroy(p2p_out);
             let _ = std::fs::remove_file(&ckpt_file);
+
+            let null_prov_st = libtpu_rs_query_execution_backend(opt_client, ptr::null_mut());
+            assert_ne!(null_prov_st.code, 0);
+            libtpu_rs_status_free(null_prov_st);
+
+            let mut prov_code = 0_u8;
+            let prov_st =
+                libtpu_rs_query_execution_backend(opt_client, ptr::addr_of_mut!(prov_code));
+            assert_eq!(prov_st.code, 0);
+            assert!(matches!(prov_code, 1 | 2));
+
+            let mut global_prov_code = 0_u8;
+            let global_prov_st =
+                libtpu_rs_query_execution_backend(ptr::null(), ptr::addr_of_mut!(global_prov_code));
+            assert_eq!(global_prov_st.code, 0);
+            assert!(matches!(global_prov_code, 1 | 2));
+
+            let bad_cfg_st = query_execution_backend_with_config(
+                Err(LibTpuError::InvalidArgument {
+                    parameter: "LIBTPU_INIT_ARGS",
+                    reason: String::from("malformed flag"),
+                }),
+                ptr::addr_of_mut!(global_prov_code),
+            );
+            assert_ne!(bad_cfg_st.code, 0);
+            libtpu_rs_status_free(bad_cfg_st);
+
+            let mut strict_hw_cfg = libtpu_core::config::TpuInitConfig::default();
+            let _ = strict_hw_cfg.apply_init_args("--tpu_driver_mode=hardware");
+            let strict_hw_st = query_execution_backend_with_config(
+                Ok(strict_hw_cfg),
+                ptr::addr_of_mut!(global_prov_code),
+            );
+            if strict_hw_st.code != 0 {
+                libtpu_rs_status_free(strict_hw_st);
+            }
+
+            let mut fail_client_out: *mut PJRT_Client = opt_client;
+            let synth_pjrt_err = box_pjrt_error(LibTpuError::InvalidArgument {
+                parameter: "client",
+                reason: String::from("synthetic client create error"),
+            });
+            let fail_create_st = finalize_ergonomic_client_create(
+                synth_pjrt_err,
+                ptr::null_mut(),
+                ptr::addr_of_mut!(fail_client_out),
+            );
+            assert_ne!(fail_create_st.code, 0);
+            assert!(fail_client_out.is_null());
+            libtpu_rs_status_free(fail_create_st);
+
+            let null_sens_st = libtpu_rs_query_hardware_sensor_telemetry(0, ptr::null_mut());
+            assert_ne!(null_sens_st.code, 0);
+            libtpu_rs_status_free(null_sens_st);
+
+            let mut sens_snap = libtpu_core::hal::LibTpuHardwareSensorTelemetry::default();
+            let oob_sens_st =
+                libtpu_rs_query_hardware_sensor_telemetry(99, ptr::addr_of_mut!(sens_snap));
+            assert_ne!(oob_sens_st.code, 0);
+            libtpu_rs_status_free(oob_sens_st);
+
+            let ok_sens_st =
+                libtpu_rs_query_hardware_sensor_telemetry(0, ptr::addr_of_mut!(sens_snap));
+            assert_eq!(ok_sens_st.code, 0);
+            assert!(sens_snap.thermal_millicelsius > 0);
+            assert!(sens_snap.power_milliwatts > 0);
+            assert!(sens_snap.hbm_capacity_bytes > 0);
 
             libtpu_rs_client_destroy(opt_client);
         }

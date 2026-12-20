@@ -1655,7 +1655,7 @@ mod tests {
 
         let mut buf = vec![0_u8; header_bytes];
         let pad8 = |b: &mut Vec<u8>| {
-            while !b.len().is_multiple_of(8) {
+            while b.len() % 8 != 0 {
                 b.push(0);
             }
         };
@@ -2928,7 +2928,7 @@ mod tests {
         let shstrtab = b"\0.shstrtab\0.rodata\0.text\0.bss\0.strtab\0.symtab\0";
         let mut buf = vec![0_u8; 64];
         let pad8 = |b: &mut Vec<u8>| {
-            while !b.len().is_multiple_of(8) {
+            while b.len() % 8 != 0 {
                 b.push(0);
             }
         };
