@@ -31,9 +31,9 @@ pub struct SparseCoreFusionReport {
 pub struct SparseCoreEmbeddingUpdateFusionPass;
 
 impl SparseCoreEmbeddingUpdateFusionPass {
-    /// Scans `bundles` for large 2D embedding `Scatter` updates (`rows >= 4,096`) and fuses them
-    /// (along with any single-consumer downstream `Gather` + column `Slice` when `table_next` is not
-    /// live-out) into [`TpuOpCode::SparseCoreEmbeddingUpdateFused`].
+    /// Scans `bundles` for large 2D embedding `Scatter` updates (`rows >= 4,096`) and fuses them (along with any single-consumer downstream `Gather` + column `Slice` when
+    ///
+    /// `table_next` is not live-out) into [`TpuOpCode::SparseCoreEmbeddingUpdateFused`].
     ///
     /// # Arguments
     ///
@@ -79,6 +79,7 @@ impl SparseCoreEmbeddingUpdateFusionPass {
                         .clone_from(&cand.new_input_shapes);
                     target_bundle.attrs.reduce_op_kind = cand.reduce_op_kind;
                     target_bundle.attrs.scatter_overwrite = cand.attr.scatter_overwrite;
+                    target_bundle.attrs.sub_computations.clear();
                     target_bundle.attrs.sparsecore_embedding_update =
                         Some(Box::new(cand.attr.clone()));
                     report.fused_updates += 1;
@@ -279,9 +280,9 @@ impl SparseCoreEmbeddingUpdateFusionPass {
         })
     }
 
-    /// Resolves `(probe_ids_slot, probe_ids_shape, base_col_start, gather_cols)` for a rank-2 row
-    /// `Gather` (`table[probe_ids]` with `start_index_map = [0]`, or JAX `0.12` `table[probe_ids, c:c+K]`
-    /// with `start_index_map = [0, 1]` over `Concatenate(probe_ids, const_col_start)`).
+    /// Resolves `(probe_ids_slot, probe_ids_shape, base_col_start, gather_cols)` for a rank-2 row `Gather` (`table[probe_ids]` with `start_index_map = [0]`,
+    ///
+    /// or JAX `0.12` `table[probe_ids, c:c+K]` with `start_index_map = [0, 1]` over `Concatenate(probe_ids, const_col_start)`).
     ///
     /// # Arguments
     ///
@@ -468,9 +469,11 @@ struct MatchedSparseCoreUpdate {
 }
 
 #[cfg(test)]
+#[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
     //! Unit tests covering every branch of [`SparseCoreEmbeddingUpdateFusionPass`].
 
+    #[allow(clippy::wildcard_imports)]
     use super::*;
     use crate::compiler::opcode::InstructionAttrs;
     use crate::error::LibTpuResult;
@@ -625,8 +628,9 @@ mod tests {
         Ok(())
     }
 
-    /// Verifies JAX `0.12` 2D `start_index_map = [0, 1]` probed gather (`Concatenate(row_ids, BroadcastInDim(Constant))`)
-    /// elides the full-table clone into [`TpuOpCode::SparseCoreEmbeddingUpdateFused`].
+    /// Verifies JAX `0.12` 2D `start_index_map = [0, 1]` probed gather (`Concatenate(row_ids, BroadcastInDim(Constant))`) elides the full-table clone into
+    ///
+    /// [`TpuOpCode::SparseCoreEmbeddingUpdateFused`].
     #[test]
     #[allow(clippy::too_many_lines)]
     fn test_sparsecore_fusion_jax12_2d_start_index_map_probed_gather() -> LibTpuResult<()> {

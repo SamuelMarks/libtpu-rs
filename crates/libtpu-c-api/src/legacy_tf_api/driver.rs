@@ -1,5 +1,6 @@
 //! Low-level `TpuDriver_*` C API and 28-slot `TpuDriverFn` vtable entrypoints.
 
+#[allow(clippy::wildcard_imports)]
 use super::*;
 
 /// Computes the 256-byte-aligned linearized byte size of a shape (`TpuDriver_ComputeLinearizedBytesFromShape`).

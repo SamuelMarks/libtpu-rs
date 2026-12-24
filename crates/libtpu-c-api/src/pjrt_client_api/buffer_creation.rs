@@ -1,9 +1,11 @@
 //! `PJRT_Client_*` C API entrypoints for buffer creation, aliases, async H2D, and DMA mapping.
 
+#[allow(clippy::wildcard_imports)]
 use super::*;
 
-/// Cache-blocked `16x16` / `8x8` 2D transpose and strided column-slice (`[:, ::k]`) H2D host-buffer
-/// gather kernel accelerating `PyTorch` `TorchTPU` transposed and sliced tensor views.
+/// Cache-blocked `16x16` / `8x8` 2D transpose and strided column-slice (`[:, ::k]`) H2D host-buffer gather kernel accelerating `PyTorch` `TorchTPU` transposed and sliced
+///
+/// tensor views.
 ///
 /// # Arguments
 ///
@@ -220,9 +222,9 @@ fn validate_strided_host_bounds(
     Ok(validated_strides)
 }
 
-/// Resolves host buffer bytes for [`PJRT_Client_BufferFromHostBuffer`], gathering non-contiguous
-/// strided views (`byte_strides`, e.g. `PyTorch` `TorchTPU` transposed or sliced views) into dense
-/// row-major storage while taking a zero-allocation borrowed slice for contiguous inputs.
+/// Resolves host buffer bytes for [`PJRT_Client_BufferFromHostBuffer`], gathering non-contiguous strided views (`byte_strides`, e.g.
+///
+/// `PyTorch` `TorchTPU` transposed or sliced views) into dense row-major storage while taking a zero-allocation borrowed slice for contiguous inputs.
 ///
 /// # Arguments
 ///
@@ -243,6 +245,7 @@ fn validate_strided_host_bounds(
 /// `data_ptr` must reference readable host memory covering all addressed elements, and when
 /// `byte_strides_ptr` is non-null with `num_byte_strides > 0`, it must reference `num_byte_strides`
 /// readable `i64` values.
+#[allow(clippy::too_many_lines)]
 unsafe fn resolve_host_buffer_bytes<'a>(
     data_ptr: *const u8,
     elem_type: ElementType,
@@ -973,10 +976,12 @@ pub unsafe extern "C" fn PJRT_Client_CreateUninitializedBuffer(
 #[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
     //! Unit tests for 2D/3D non-contiguous strided host-buffer gathering.
+    #[allow(clippy::wildcard_imports)]
     use super::*;
 
     /// Verifies all element-width and stride-layout branches of [`resolve_host_buffer_bytes`] and [`gather_strided_2d_fast`].
     #[test]
+    #[allow(clippy::too_many_lines)]
     fn test_resolve_host_buffer_strided_2d_and_3d_branches() -> Result<(), LibTpuError> {
         let arena = [0x5A_u8; 512];
         // SAFETY: `arena` has 512 readable bytes covering every strided access below.

@@ -2,6 +2,7 @@
 //!
 //! Exports `TpuEmbeddingEngine*` and `TpuEmbeddingTensorBatchFixedState_*`.
 
+#[allow(clippy::wildcard_imports)]
 use super::*;
 
 /// Creates a [`TpuEmbeddingEngineState`] (`TpuEmbeddingEngineState_Create`).

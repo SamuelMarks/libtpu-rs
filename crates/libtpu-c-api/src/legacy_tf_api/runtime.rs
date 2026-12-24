@@ -3,6 +3,7 @@
 //! Exports `TfTpu_*`, `TF_InitKernel`, `TFNPD_InitPlugin`, `TpuStatus_*`, `TfTpuOrdinalSelector_*`,
 //! `TpuNodeContext_*`, `TpuCompile_*`, `TpuExecutable_*`, `TpuResourceMgr_*`, and distributed TPU ops.
 
+#[allow(clippy::wildcard_imports)]
 use super::*;
 
 /// Initializes the legacy TensorFlow TPU driver (`TfTpu_Initialize`).

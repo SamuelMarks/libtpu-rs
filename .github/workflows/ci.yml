@@ -109,6 +109,55 @@ jobs:
           cargo doc --workspace --no-deps --document-private-items
           cargo test --workspace
 
+  emulated-tpu-simd-smoke:
+    name: "Hook 2c: Emulated-TPU SIMD ISA Scaling & Bug-Catchers (${{ matrix.os }})"
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, ubuntu-24.04-arm, macos-latest, windows-latest]
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Set up Python
+        uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo registry and target
+        uses: Swatinem/rust-cache@v2
+
+      - name: Install lightweight Python dependencies
+        run: python -m pip install --upgrade pip numpy ml_dtypes
+
+      - name: Build release libtpu shared library
+        run: cargo build --release -p libtpu-c-api
+
+      - name: Verify hardware SIMD auto-detection, 0-1 ULP ISA scaling, and pre-quota bug-catchers
+        shell: bash
+        env:
+          PYTHONPATH: python:.
+        run: |
+          python -m libtpu --info-json > simd_info.json
+          python -c '
+          import json
+          info = json.load(open("simd_info.json", encoding="utf-8"))
+          assert info["execution_backend"] == "EmulatedTpuCpuSimd", info
+          assert info["active_simd_isa"] != "scalar_portable", info
+          assert info["uses_fused_bf16_pair_gemm"] is True, info
+          '
+          python scripts/virtual_tpu_cpu_benchmarks.py --isa-scaling --verify-bug-catchers --quick --iterations=3 --output=simd_smoke.json
+          python -c '
+          import json
+          rep = json.load(open("simd_smoke.json", encoding="utf-8"))
+          assert len(rep["bug_catchers"]) == 5 and all(b["passed"] for b in rep["bug_catchers"]), rep["bug_catchers"]
+          assert all(r["max_abs_diff_vs_scalar"] <= 1.0e-5 for r in rep["isa_scaling"]), rep["isa_scaling"]
+          '
+
   clippy-and-lint:
     name: "Hook 3: Strict Lints & Docs (${{ matrix.os }})"
     runs-on: ${{ matrix.os }}
@@ -244,12 +293,13 @@ jobs:
           brew install clang-format doxygen
           python -m pip install --upgrade pip ruff mypy pytest pytest-cov pyelftools numpy ml_dtypes maturin jax pre-commit
 
-      - name: Run full pre-commit pipeline in strict 100% doc/line/function/branch check mode
+      - name: Run full single-pass pre-commit pipeline in strict 100% doc/line/function/branch check mode
         env:
           CC: clang
           CXX: clang++
         run: |
-          python3 scripts/pre_commit.py all --check
+          pre-commit validate-config
+          python3 scripts/pre_commit.py all --check --no-cache
           python3 -c '
           import json
           rs = json.load(open("target/llvm-cov/coverage.json"))["data"][0]["totals"]
@@ -264,11 +314,4 @@ jobs:
           assert cpp["regions"]["percent"] == 100.0, cpp["regions"]
           assert cpp["branches"]["percent"] == 100.0 and cpp["branches"]["count"] > 0, cpp["branches"]
           '
-
-      - name: Run pre-commit framework over all hooks
-        env:
-          CC: clang
-          CXX: clang++
-        run: |
-          pre-commit run --all-files --show-diff-on-failure
           git diff --exit-code

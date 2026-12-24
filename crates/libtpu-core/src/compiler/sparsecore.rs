@@ -5,11 +5,16 @@
 //! - [`spmem_coo_gather`]: [`SpmemScratchpadTiler`], [`CooCsrSorter`], and [`EmbeddingGatherDedupEngine`] (`Sum`, `Mean`, `Sqrtn` forward gather + backward gradient coalescing).
 //! - [`optimizers`]: All 18+1 gradient optimizers (`SGD`, `Adagrad`, `AdagradMomentum`, `BoundedAdagrad`, `MdlAdagradLight`, `FrequencyAwareAdagrad`, `ProximalAdagrad`, `Adam`, `FTRL`, `Lion`, `Momentum`, `RMSProp`, `CenteredRMSProp`, `OnlineYogi`, `ProximalYogi`, `Assign`, `FrequencyEstimator`, `UserDefinedProgram`, and `Adadelta`) mapped 1:1 to `tensorflow.tpu.OptimizationParametersProto`.
 
+#[allow(clippy::wildcard_imports, unused_imports)]
+use super::*;
+
 pub mod codecs;
 /// Authentic `DeepSea` `SparseCore` (`SCS`/`TAC`/`TEC`) & `BarnaCore` hardware ISA lowering and physical `SC0..SC3` launch.
+///
 pub mod deepsea_sparsecore_lowering;
 pub mod optimizers;
 /// Bare-metal `SC0..SC3` COO/CSR hardware sort-and-dedup silicon queue graduation.
+///
 pub mod silicon_queue;
 pub mod spmem_coo_gather;
 

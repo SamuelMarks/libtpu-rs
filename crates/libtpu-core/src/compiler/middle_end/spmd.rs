@@ -1070,8 +1070,9 @@ fn propagate_backward_to_operand(
     next
 }
 
-/// Merges `candidate` axes into `target.dim_shardings[dim_idx]` if the target dimension is open,
-/// `candidate.priority <= max_priority`, and none of the candidate axes overlap other dimensions.
+/// Merges `candidate` axes into `target.dim_shardings[dim_idx]` if the target dimension is open, `candidate.priority <= max_priority`,
+///
+/// and none of the candidate axes overlap other dimensions.
 ///
 /// # Arguments
 ///

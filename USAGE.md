@@ -2,7 +2,10 @@
 
 `libtpu-rs` is a clean-room, pure-Rust drop-in replacement for the Google Cloud TPU runtime library (`libtpu` v0.0.54). It exports the exact C11 binary ABI expected by OpenXLA PJRT (`GetPjrtApi` v0.119 + `PJRT_TPU_LIBRARY_PATH` external proxy + 18 chained TPU extensions), the TPU monitoring SDK (`GetLibtpuSdkApi`, including `0.0.54` `MegascaleErrorDigestEvent`), TensorFlow `NextPluggableDevice` & `StreamExecutor` TPU symbols (`TFNPD_InitPlugin`, `TfTpu_*`, `TpuDriver_*`, `TpuProfiler_*`, `TpuEmbeddingEngine_*`), a zero-exception C++20 RAII + `Result<T>` SDK, and `PyO3` (`abi3-py39` + PEP 703 `cp314t`/`cp315t` free-threaded) native Python extensions (`libtpu._C` and `libtpu/sdk.so`) with unified `SharedTpuRuntimeState` telemetry and zero-copy NumPy / PEP 3118 / DLPack interop.
 
-By default, both `PJRT_Client_Create` and `PjrtCoreClient::from_config` (`create_default_hal()`) automatically scan `/sys/bus/pci/devices` and `/dev` on Linux to bind physical Cloud TPU PCIe (`0x1ae0`) `/dev/accel*` and `/dev/vfio/*` device nodes via `HybridPosixHardwareBackend` (acquiring multi-chip ownership, mapping BAR0/BAR2 apertures, and pinning IOMMU buffers via `GASKET_IOCTL_MAP_BUFFER`), falling back cleanly to `LinuxDeviceHal<VirtualVfioGasketDevice>` across **Linux, macOS, and Windows** when physical TPU nodes are absent (or `SimulatedTpuHal` when `--tpu_driver_mode=simulated` is set). `--xla_tpu_hw_dispatch` defaults to `auto` (`HardwareDispatchMode::Auto` with PCIe completion-timeout safety guards); see [`BENCHMARKS.md`](BENCHMARKS.md) for live 4-generation Cloud TPU vs. official `libtpu.so` benchmarks.
+By default, both `PJRT_Client_Create` and `PjrtCoreClient::from_config` (`create_default_hal()`) automatically scan `/sys/bus/pci/devices` and `/dev` on Linux to bind physical Cloud TPU PCIe (`0x1ae0`) `/dev/accel*` and `/dev/vfio/*` device nodes directly via `PhysicalPosixHardwareBackend` (`ExecutionBackendProvenance::PhysicalTpuSilicon`, acquiring multi-chip ownership, mapping BAR0/BAR2 apertures, and driving hardware HIB DMA & `TensorCore`/`SparseCore` doorbells). When physical TPU silicon is absent across **Linux (`x86_64` / `aarch64`), macOS (`arm64` Apple Silicon), and Windows (`x86_64`)**, the same library falls back automatically to `LinuxDeviceHal<VirtualVfioGasketDevice>` — an architectural emulated TPU accelerated with multi-core host SIMD (`32×32×32` `AMX-BF16`, `AVX-512_BF16`, `AVX2`, zero-spill `8×16` ARMv8.6 `BFMMLA`, `NEON`, and `FP8`/`MXFP4` LUTs) that:
+
+0. **Opens up less-supported and unsupported CPU ecosystems (like `XLA:CPU`)** to native Pallas Mosaic (`interpret=False`) kernels, `BF16` / `FP8` / `TPU7x` `MXFP4` contractions, `SparseCore` embeddings, and GPU/TPU-centric stacks (`SGLang-JAX`, `SGLang-TorchTPU`, `vLLM-JAX` / `tpu-inference`, `vLLM-TorchTPU`, `MaxText`, `Tokamax`, `TorchTPU`, `TPUStrategy`) with zero upstream code changes; and
+1. **Enables local & CI testing and simulation of TPU-specific code, compiler optimisations, 2D/3D torus sharding, and distribution** without waiting on expensive or quota-constrained real Cloud TPUs *(complementing, rather than replacing, real Cloud TPU silicon; see [`BENCHMARKS.md`](BENCHMARKS.md))*.
 
 ---
 
@@ -65,7 +68,7 @@ pip install .
 | `TF_NEXT_PLUGGABLE_DEVICE_LIBRARY_PATH` | `TPU_LIBRARY_PATH` | Shared library path loaded by TensorFlow `NextPluggableDevice` (`TFNPD_InitPlugin`). |
 | `PJRT_NAMES_AND_LIBRARY_PATHS` | `tpu:<path>` | OpenXLA PJRT plugin registration mapping (`<platform>:<library_path>`). |
 | `LIBTPU_WARN_TCMALLOC` | `"0"` | When set to `"1"` on Linux, `libtpu._suggest_tcmalloc_preload()` emits `0.0.54`'s `UserWarning` tip if `libtcmalloc` is absent from `/proc/self/maps`. |
-| `LIBTPU_INIT_ARGS` | `""` | Space-separated `--flag=value` flags (including `--tpu_generation`, `--tpu_chips_per_host_bounds` / `--chips_per_host`, `--tpu_host_bounds` / `--host_bounds`, `--tpu_driver_mode=simulated`, `--xla_tpu_hw_dispatch={auto,true,false}`, `--xla_tpu_disable_dead_output_elision={false,true}`, `--xla_tpu_hw_timeout_ms=<ms>`, and `--xla_tpu_*`). |
+| `LIBTPU_INIT_ARGS` | `""` | Space-separated `--flag=value` flags (including `--tpu_generation`, `--tpu_chips_per_host_bounds` / `--chips_per_host`, `--tpu_host_bounds` / `--host_bounds`, `--tpu_driver_mode={hardware,auto,simulated}`, `--xla_tpu_host_isa={scalar_portable,aarch64_neon,aarch64_neon_bf16,x86_avx2_fma,x86_avx512_fma,x86_avx512_bf16,x86_avx512_fp16_fp8,x86_amx_bf16}`, `--xla_tpu_emulated_hbm_limit_mib=<MiB>`, `--xla_tpu_virtual_chip_threads={auto,<N>}`, `--xla_tpu_hw_dispatch={auto,true,false}`, `--xla_tpu_disable_dead_output_elision={false,true}`, `--xla_tpu_hw_timeout_ms=<ms>`, and `--xla_tpu_*`). |
 | `TPU_ACCELERATOR_TYPE` | Auto / `"v5e"` | Target generation (`v2`, `v3`, `v4`, `v4lite`, `v5e`/`v5lite`, `v5p`, `v6e`/`trillium`, `v7x`/`tpu7x`/`ironwood`); auto-detected from Linux `sysfs`/`TPU_ENV` when `0x1ae0` hardware is present. |
 | `TPU_CHIPS_PER_HOST_BOUNDS` | `"2,2,1"` | 3D torus chip mesh dimensions per host (`X,Y,Z` or `XxYxZ`). |
 | `TPU_HOST_BOUNDS` | `"1,1,1"` | Global 3D host mesh dimensions across the slice (`X,Y,Z`). |
@@ -123,6 +126,64 @@ python3 examples/multi_framework_dlpack_interop.py --steps 3 --batch-size 4 --hi
 
 # 5. Pure-Rust PJRT_Api v0.119 + PJRT_AbiVersion_Extension (0.0.54) + LibtpuSdk_Api Showcase
 cargo run -p libtpu-c-api --example pjrt_v0119_showcase
+```
+
+### 3.1 Pre-Quota TPU Testing & Zero-Code Drop-In CPU / Apple Silicon Acceleration
+
+Because `libtpu-rs` exports Google's upstream `libtpu` C ABI (`GetPjrtApi` `v0.119` + `18` extensions + `TFNPD_InitPlugin`), `python -m libtpu` lets you retrofit unmodified TPU frameworks and GPU/TPU-only serving engines onto `macOS arm64` (Apple Silicon), `Linux aarch64` (Graviton/Grace), `Linux x86_64`, and `Windows x86_64` with zero upstream code changes:
+
+#### 1. `SGLang-JAX` & `SGLang-TorchTPU`
+
+```bash
+# POSIX sh / zsh / bash — configure 4-chip virtual v6e mesh and launch unmodified SGLang-JAX
+eval "$(python3 -m libtpu --print-env --for=sglang-jax --generation=v6e --topology=2,2,1)"
+python3 -m sgl_jax.launch_server --model-path meta-llama/Llama-3.2-1B --tp-size 4
+
+# Or wrap SGLang-TorchTPU directly via --exec on arm64 Linux, macOS, or Windows
+python3 -m libtpu --for=sglang-torchtpu --generation=v6e --topology=2,2,1 --exec -- python3 -m sglang.launch_server --device tpu
+```
+
+#### 2. `vLLM-JAX` (`tpu-inference`) & `vLLM-TorchTPU`
+
+```bash
+# Enable native Pallas Ragged Paged Attention (interpret=False) & virtual multi-chip TP
+eval "$(python3 -m libtpu --print-env --for=vllm-jax --generation=v6e --topology=2,2,1)"
+
+# Run the standalone RadixCache + 4-chip TP prefill + Pallas paged-KV decode showcase locally
+python3 examples/llm_serving_tpu_showcase.py --steps 4 --batch-size 4 --hidden-dim 32 --json
+```
+
+#### 3. `MaxText`, `Tunix` (RL/GRPO/SFT) & `Tokamax` Pallas Mosaic Kernels (+ Pre-Quota HBM OOM Checks)
+
+```bash
+# Cap emulated per-chip HBM to 16 GiB (v5e) or any custom MiB budget to catch TPU OOMs locally
+eval "$(python3 -m libtpu --print-env --for=maxtext --generation=v5e --topology=2,2,1 --emulated-hbm-limit-mib=16384)"
+
+# Inspect detected host SIMD ISA (e.g. aarch64_neon_bf16 / x86_amx_bf16), sub-team threads, and HBM caps
+python3 -m libtpu --info
+```
+
+#### 4. `Keras 3` & `KerasHub` (`DeviceMesh` + `ModelParallel` `bfloat16`)
+
+```bash
+eval "$(python3 -m libtpu --print-env --for=keras --generation=v6e --topology=2,2,1)"
+python3 examples/keras_tpu_showcase.py --steps 4 --batch-size 8 --hidden-dim 32 --json
+```
+
+#### 5. Cross-Platform `JAX`, `PyTorch + TorchTPU`, and `TensorFlow TPUStrategy` / `TPUEmbedding`
+
+```powershell
+# Windows PowerShell (also supports --shell=cmd, --shell=fish, and --shell=json)
+Invoke-Expression (python -m libtpu --print-env --for=tensorflow --generation=v6e --topology=2,2,1 --shell=powershell)
+```
+
+```python
+import libtpu
+from libtpu.sdk import diagnostics
+
+# Programmatic Python bootstrap + live host SIMD & PackedPanelCache capability snapshot
+libtpu.configure_library_path(for_jax=True, for_keras=True, generation="v6e", topology="2,2,1")
+print(diagnostics.get_host_simd_capabilities())
 ```
 
 ---
@@ -319,7 +380,7 @@ int verify_pjrt_c11_lifecycle(void) {
     16. `PJRT_Layouts_Extension` (`ext_type = 4`, `80` B)
     17. `PJRT_RawBuffer_Extension` (`ext_type = 8`, `80` B)
     18. `PJRT_Profiler_Extension` (`ext_type = 1`, `40` B) + `PLUGIN_Profiler_Api` (`104` B)
-- **TPU SDK, Driver & Legacy TensorFlow C Symbols**: `GetLibtpuSdkApi()` (`144` B, `17` slots), `TpuDriver_Open` (`TpuDriverFn`, `224` B, `28` slots), `TfTpu_*`, `TpuTopology_*`, `TpuProfiler_*`, `TpuEmbeddingEngine_*` (all `75` Google `libtpu.so` `.dynsym` exports + `3` legacy `TpuDriver_*`), and `57` ergonomic `libtpu_rs_*` C helpers (`534` exported C symbols total in `libtpu-c-api`).
+- **TPU SDK, Driver & Legacy TensorFlow C Symbols**: `GetLibtpuSdkApi()` (`144` B, `17` slots), `TpuDriver_Open` (`TpuDriverFn`, `224` B, `28` slots), `TfTpu_*`, `TpuTopology_*`, `TpuProfiler_*`, `TpuEmbeddingEngine_*` (all `75` Google `libtpu.so` `.dynsym` exports + `3` legacy `TpuDriver_*`), and `68` ergonomic `libtpu_rs_*` C helpers (`545` exported C symbols total in `libtpu-c-api`).
 
 ---
 

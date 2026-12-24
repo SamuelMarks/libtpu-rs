@@ -1,12 +1,14 @@
 //! `PJRT_Client_*` C API entrypoints for client lifecycle, device/memory queries, and compilation.
 
+#[allow(clippy::wildcard_imports)]
 use super::*;
 
 /// Process-wide mutex serializing [`PJRT_Client`] creation and destruction across concurrent threads.
 static PJRT_CLIENT_LIFECYCLE_LOCK: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
 
-/// Applies `PJRT_Client_Create_Args.create_options` (`node_id` / `process_index` / `num_nodes`)
-/// onto `cfg`, returning `true` when multi-host KV exchange (`num_nodes > 1`) is enabled.
+/// Applies `PJRT_Client_Create_Args.create_options` (`node_id` / `process_index` / `num_nodes`) onto `cfg`,
+///
+/// returning `true` when multi-host KV exchange (`num_nodes > 1`) is enabled.
 ///
 /// # Arguments
 ///
@@ -84,6 +86,7 @@ unsafe fn apply_client_create_options(
 /// # Safety
 ///
 /// `args` must be a valid [`PJRT_Client_Create_Args`].
+#[allow(clippy::too_many_lines)]
 pub(super) unsafe fn handle_client_create_with_config(
     args: &mut PJRT_Client_Create_Args,
     base_cfg: Result<libtpu_core::config::TpuInitConfig, LibTpuError>,
@@ -288,8 +291,9 @@ pub(super) unsafe extern "C" fn pjrt_kv_callback_error_ctor(
     })
 }
 
-/// Invokes an optional `PJRT_KeyValuePutCallback` using canonical [`crate::pjrt_types::PJRT_KeyValuePutCallback_Args`]
-/// to publish process-scoped `"tpu_topology_ready/<proc_idx>"` and `"local_topology_proto/<proc_idx>"`.
+/// Invokes an optional `PJRT_KeyValuePutCallback` using canonical [`crate::pjrt_types::PJRT_KeyValuePutCallback_Args`] to publish process-scoped
+///
+/// `"tpu_topology_ready/<proc_idx>"` and `"local_topology_proto/<proc_idx>"`.
 ///
 /// # Arguments
 ///
@@ -1052,9 +1056,11 @@ pub unsafe extern "C" fn PJRT_Client_Load(raw_args: *mut std::ffi::c_void) -> *m
 #[cfg(test)]
 #[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
+    #[allow(clippy::wildcard_imports)]
     use super::*;
 
     /// Verifies all false arms of `num_nodes` host-bounds expansion in [`apply_client_create_options`]:
+    ///
     /// negative/out-of-`u32` values, single-node (`nodes_u32 == 1`), and already-sufficient `host_bounds`.
     #[test]
     fn test_apply_client_create_options_num_nodes_false_branches() {

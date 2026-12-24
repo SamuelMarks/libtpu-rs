@@ -276,9 +276,9 @@ impl PyTpuRuntime {
         self.execute_shaped_tensor(device_id, "hlo", hlo_proto_bytes, shape, inputs)
     }
 
-    /// Compiles `mlir_code`, runs [`libtpu_core::compiler::CompiledProgram::pass_hlo_rematerialization`]
-    /// and [`libtpu_core::compiler::CompiledProgram::build_input_output_buffer_alias_config_proto`],
-    /// and returns `(rematerialized_count, total_aliased_bytes, barnacore_program_count)`.
+    /// Compiles `mlir_code`, runs [`libtpu_core::compiler::CompiledProgram::pass_hlo_rematerialization`] and
+    ///
+    /// [`libtpu_core::compiler::CompiledProgram::build_input_output_buffer_alias_config_proto`], and returns `(rematerialized_count, total_aliased_bytes, barnacore_program_count)`.
     ///
     /// # Arguments
     ///
@@ -613,6 +613,7 @@ pub fn execute_multi_replica_ragged_all_to_all_f32_4(replicas: &[[f32; 4]]) -> V
 #[allow(clippy::too_many_lines)]
 #[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
+    #[allow(clippy::wildcard_imports)]
     use super::*;
     use crate::dlpack::{
         DlDataType, DlDevice, DlManagedTensor, DlTensor, compute_compact_strides,
@@ -626,6 +627,7 @@ mod tests {
     use pyo3::PyTypeInfo;
     use pyo3::exceptions::PyRuntimeError;
     use pyo3::ffi;
+    #[allow(clippy::wildcard_imports, unused_imports)]
     use pyo3::prelude::*;
     use pyo3::types::PyModule;
 
@@ -704,6 +706,7 @@ mod tests {
     }
 
     #[test]
+    #[allow(clippy::too_many_lines)]
     fn test_py_runtime_and_sdk_bridge() {
         let expected_proto_cnt = libtpu_core::elf::parse_golden_proto_descriptors(include_str!(
             "../../../docs/reverse_engineering/golden_proto_descriptors.json"

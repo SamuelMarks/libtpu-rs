@@ -1,5 +1,6 @@
 //! PJRT error, plugin initialization, and event C API entrypoints (`PJRT_Error_*`, `PJRT_Plugin_*`, `PJRT_Event_*`).
 
+#[allow(clippy::wildcard_imports)]
 use super::*;
 
 /// Strongly-typed handler for [`PJRT_Error_Destroy`].
@@ -569,6 +570,7 @@ pub unsafe extern "C" fn PJRT_Error_ForEachPayload(
 )]
 #[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
+    #[allow(clippy::wildcard_imports)]
     use super::*;
     use crate::pjrt_types::{
         PJRT_Event_Await_Args, PJRT_Event_Create_Args, PJRT_Event_Destroy_Args,
@@ -577,6 +579,7 @@ mod tests {
     };
 
     #[test]
+    #[allow(clippy::too_many_lines)]
     fn test_pjrt_error_plugin_and_event_api() {
         // SAFETY: Testing PJRT error, plugin, and event entrypoints with null and valid arguments.
         unsafe {

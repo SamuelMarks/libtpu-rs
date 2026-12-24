@@ -1,0 +1,36 @@
+[package]
+name = "libtpu-elf"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+readme.workspace = true
+description = "Clean-room ELF64/Mach-O binary forensics, relocation vtable reconstructor, protodesc_cold/GCSR carver, and x86-64/AArch64 disassembler."
+keywords.workspace = true
+categories.workspace = true
+
+[dependencies]
+blake3.workspace = true
+brotli.workspace = true
+bytemuck.workspace = true
+cpp_demangle.workspace = true
+gimli.workspace = true
+goblin.workspace = true
+iced-x86.workspace = true
+libtpu-hal.workspace = true
+libtpu-proto.workspace = true
+libtpu-types.workspace = true
+object.workspace = true
+prost.workspace = true
+prost-reflect.workspace = true
+prost-types.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+
+[dev-dependencies]
+protox.workspace = true
+
+[lints]
+workspace = true

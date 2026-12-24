@@ -560,8 +560,9 @@ impl VirtualDeviceState {
         Ok(())
     }
 
-    /// Advances the hardware cycle counter, `XPlane` trace ring cursor, and BAR0 DMA completion CSRs
-    /// for a fast-path DMA transfer, returning `(trace_ring_hbm_offset, trace_record_le_bytes, merged_sync_flag)`.
+    /// Advances the hardware cycle counter, `XPlane` trace ring cursor, and BAR0 DMA completion CSRs for a fast-path DMA transfer,
+    ///
+    /// returning `(trace_ring_hbm_offset, trace_record_le_bytes, merged_sync_flag)`.
     ///
     /// # Arguments
     ///
@@ -1022,6 +1023,7 @@ impl SyscallProvider for VirtualVfioGasketDevice {
             .map(|(sync, _)| sync))
     }
 
+    #[allow(clippy::too_many_lines)]
     fn try_fast_execute_imem_with_cached_outputs(
         &self,
         device_id: DeviceId,
@@ -1082,30 +1084,34 @@ impl SyscallProvider for VirtualVfioGasketDevice {
             .copied()
             .unwrap_or(1);
         let merged_sync = cur_sync.max(u64::from(completion_seq)).max(head);
-        st.bar0_csrs
-            .insert(rmap.tc0_program_location_csr, actual_imem);
-        st.bar0_csrs.insert(rmap.tc0_pc_csr, pc_end);
-        st.bar0_csrs.insert(rmap.tc0_run_status_csr, 2);
-        st.bar0_csrs
-            .insert(rmap.tc1_program_location_csr(), actual_imem);
-        st.bar0_csrs.insert(rmap.tc1_pc_csr(), pc_end);
-        st.bar0_csrs.insert(rmap.tc1_run_status_csr(), 2);
-        st.bar0_csrs.insert(
-            rmap.sc0_run_status_csr,
-            1_u64 + u64::from(((summary.sc_instructions_retired as usize) | sc_len) > 0),
-        );
-        st.bar0_csrs
-            .insert(rmap.tc0_vwait_sync_flag_state_csr, merged_sync);
-        st.bar0_csrs.insert(BAR0_CSR_TENSORCORE_RUN_CONTROL, 1);
-        st.bar0_csrs.insert(BAR0_CSR_TENSORCORE_PC, pc_end);
-        st.bar0_csrs.insert(BAR0_CSR_TENSORCORE_STATUS, 1);
-        st.bar0_csrs.insert(BAR0_CSR_HBM_DMA_RING_HEAD, head);
-        st.bar0_csrs.insert(BAR0_CSR_HBM_DMA_RING_TAIL, head);
-        st.bar0_csrs.insert(BAR0_CSR_SYNC_FLAG_BASE, merged_sync);
-        st.bar0_csrs
-            .insert(BAR0_CSR_TENSORCORE_SYNC_FLAG, merged_sync);
-        st.bar0_csrs
-            .insert(BAR0_CSR_XPLANE_TRACE_CURSOR, u64::from(next_cursor));
+        let sc_status_val =
+            1_u64 + u64::from(((summary.sc_instructions_retired as usize) | sc_len) > 0);
+        if st.bar0_csrs.get(&rmap.tc0_program_location_csr).copied() != Some(actual_imem)
+            || st.bar0_csrs.get(&rmap.tc0_pc_csr).copied() != Some(pc_end)
+        {
+            st.bar0_csrs
+                .insert(rmap.tc0_program_location_csr, actual_imem);
+            st.bar0_csrs.insert(rmap.tc0_pc_csr, pc_end);
+            st.bar0_csrs.insert(rmap.tc0_run_status_csr, 2);
+            st.bar0_csrs
+                .insert(rmap.tc1_program_location_csr(), actual_imem);
+            st.bar0_csrs.insert(rmap.tc1_pc_csr(), pc_end);
+            st.bar0_csrs.insert(rmap.tc1_run_status_csr(), 2);
+            st.bar0_csrs.insert(BAR0_CSR_TENSORCORE_RUN_CONTROL, 1);
+            st.bar0_csrs.insert(BAR0_CSR_TENSORCORE_PC, pc_end);
+            st.bar0_csrs.insert(BAR0_CSR_TENSORCORE_STATUS, 1);
+        }
+        for (off, val) in [
+            (rmap.sc0_run_status_csr, sc_status_val),
+            (rmap.tc0_vwait_sync_flag_state_csr, merged_sync),
+            (BAR0_CSR_HBM_DMA_RING_HEAD, head),
+            (BAR0_CSR_HBM_DMA_RING_TAIL, head),
+            (BAR0_CSR_SYNC_FLAG_BASE, merged_sync),
+            (BAR0_CSR_TENSORCORE_SYNC_FLAG, merged_sync),
+            (BAR0_CSR_XPLANE_TRACE_CURSOR, u64::from(next_cursor)),
+        ] {
+            st.bar0_csrs.insert(off, val);
+        }
         if signal_irq {
             st.signal_queue_os_eventfd(0);
         }
@@ -1209,11 +1215,13 @@ impl SyscallProvider for VirtualVfioGasketDevice {
 mod tests {
     //! Unit tests for [`VirtualVfioGasketDevice`] fast-path page-aligned D2D DMA transfers.
 
+    #[allow(clippy::wildcard_imports)]
     use super::*;
     use crate::hal::emulator::core_engine::PeriodicHbmSlab;
 
-    /// Exercises `try_fast_dma_d2d` when `dst_hbm_addr` is `4 KiB`-page-aligned across both
-    /// non-periodic (`exact_periodic_slab == None`) and periodic (`exact_periodic_slab == Some`) sources.
+    /// Exercises `try_fast_dma_d2d` when `dst_hbm_addr` is `4 KiB`-page-aligned across both non-periodic (`exact_periodic_slab == None`) and periodic
+    ///
+    /// (`exact_periodic_slab == Some`) sources.
     #[test]
     fn test_fast_dma_d2d_page_aligned_periodic_and_regular() {
         let dev = VirtualVfioGasketDevice::new(TpuGeneration::V5e, 2, VirtualIciTorusFabric::new());
@@ -1247,5 +1255,53 @@ mod tests {
         let mut per_out = [0_u8; 4];
         let _ = dev.try_fast_dma_d2h(DeviceId(1), 0x0600_0000, &mut per_out, 5);
         assert_eq!(per_out, [0x11, 0x22, 0x33, 0x44]);
+    }
+
+    /// Exercises `try_fast_execute_imem` when `tc0_program_location_csr` already matches
+    /// `actual_imem` while `tc0_pc_csr` changes (`imem_len` grows at the same IMEM base).
+    #[test]
+    fn test_fast_execute_imem_same_location_changed_pc_end() {
+        use crate::compiler::isa::{GenerationIsaCodec as _, ViperfishIsaCodec};
+        use crate::compiler::llo::LloBundle;
+
+        let dev = VirtualVfioGasketDevice::new(TpuGeneration::V5e, 1, VirtualIciTorusFabric::new());
+        let one_bundle = ViperfishIsaCodec::encode_bundle(&LloBundle::default());
+        let mut two_bundles = one_bundle.clone();
+        two_bundles.extend_from_slice(&one_bundle);
+
+        let _ = dev.try_fast_dma_h2d(DeviceId(0), HBM_IMEM_TENSORCORE_BASE, &two_bundles, 1);
+        let out_descs = [(0x0200_0000_u64, 64_usize)];
+
+        let r1 = dev.try_fast_execute_imem(
+            DeviceId(0),
+            HBM_IMEM_TENSORCORE_BASE,
+            one_bundle.len(),
+            0,
+            0,
+            &[],
+            &out_descs,
+            2,
+            false,
+        );
+        assert!(matches!(r1, Ok(Some(_))));
+
+        let r2 = dev.try_fast_execute_imem(
+            DeviceId(0),
+            HBM_IMEM_TENSORCORE_BASE,
+            two_bundles.len(),
+            0,
+            0,
+            &[],
+            &out_descs,
+            3,
+            false,
+        );
+        assert!(matches!(r2, Ok(Some(_))));
+
+        let rmap = ChipRegisterMap::for_generation(TpuGeneration::V5e);
+        assert_eq!(
+            dev.mmio_read_u64(0, MmioOffset(rmap.tc0_pc_csr)),
+            Ok(u64::try_from(two_bundles.len()).unwrap_or(0))
+        );
     }
 }

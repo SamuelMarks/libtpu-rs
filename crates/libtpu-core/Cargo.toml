@@ -15,25 +15,26 @@ bitflags.workspace = true
 blake3.workspace = true
 brotli.workspace = true
 bytemuck.workspace = true
-cpp_demangle.workspace = true
 derive_more.workspace = true
 float8.workspace = true
-gimli.workspace = true
-goblin.workspace = true
 half.workspace = true
-iced-x86.workspace = true
 indexmap.workspace = true
 lexopt.workspace = true
+libtpu-compiler.workspace = true
+libtpu-distributed.workspace = true
+libtpu-elf.workspace = true
+libtpu-hal.workspace = true
+libtpu-proto.workspace = true
 libtpu-proto-s0.workspace = true
 libtpu-proto-s1.workspace = true
 libtpu-proto-s2.workspace = true
 libtpu-proto-s3.workspace = true
 libtpu-proto-s4.workspace = true
 libtpu-proto-s5.workspace = true
+libtpu-types.workspace = true
 memmap2.workspace = true
 num-complex.workspace = true
 num_enum.workspace = true
-object.workspace = true
 parking_lot.workspace = true
 petgraph.workspace = true
 prost.workspace = true
@@ -50,14 +51,6 @@ libc.workspace = true
 
 [dev-dependencies]
 proptest.workspace = true
-protox.workspace = true
-
-[build-dependencies]
-brotli.workspace = true
-heck.workspace = true
-prost.workspace = true
-prost-build.workspace = true
-prost-types.workspace = true
 protox.workspace = true
 
 [lints]

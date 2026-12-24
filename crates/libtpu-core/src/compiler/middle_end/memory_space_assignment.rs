@@ -1147,8 +1147,9 @@ fn resolve_donated_parameter(
     None
 }
 
-/// Finds the smallest aligned byte offset whose `[offset, offset + size)` interval does not
-/// overlap any temporally live chunk in `[birth, death]`, preferring the tightest best-fit gap.
+/// Finds the smallest aligned byte offset whose `[offset, offset + size)` interval does not overlap any temporally live chunk in `[birth, death]`,
+///
+/// preferring the tightest best-fit gap.
 ///
 /// # Arguments
 ///
@@ -1305,6 +1306,7 @@ impl MiddleEndCostModelEvaluator {
     ///
     /// * `module` - [`HloModuleProto`] to analyze.
     #[must_use]
+    #[allow(clippy::too_many_lines)]
     pub fn evaluate_module(&self, module: &HloModuleProto) -> MiddleEndCostReport {
         let mut flops = 0.0_f64;
         let mut transcendentals = 0.0_f64;

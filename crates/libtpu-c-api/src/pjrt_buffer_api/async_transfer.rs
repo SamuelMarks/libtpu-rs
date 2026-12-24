@@ -1,5 +1,6 @@
 //! `PJRT_AsyncHostToDeviceTransferManager_*` C API entrypoints for batched asynchronous H2D transfers.
 
+#[allow(clippy::wildcard_imports)]
 use super::*;
 
 /// Populates [`crate::pjrt_types::PJRT_AsyncHostToDeviceTransferManager_Destroy_Args`].

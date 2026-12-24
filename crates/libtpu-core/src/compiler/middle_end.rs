@@ -12,6 +12,9 @@
 //! - [`memory_space_assignment`][]: [`MemorySpaceAssignmentPass`],
 //!   [`GlobalDecreasingSizeBestFitHeapSimulator`], and [`MiddleEndCostModelEvaluator`].
 
+#[allow(clippy::wildcard_imports, unused_imports)]
+use super::*;
+
 pub mod dag_fusion;
 pub mod flash_attention_bwd_fusion;
 pub mod flash_attention_fusion;
@@ -25,9 +28,10 @@ pub mod sparsecore_fusion;
 pub mod spmd;
 
 pub use self::dag_fusion::{
-    encode_fused_cmp_dir, eval_fused_cmp_f32, fuse_elementwise_dags_in_bundles,
-    fuse_fp8_converts_and_sliced_diagonal_dots, fuse_ironwood_mx_block_scaled_dot_general,
-    pushdown_rank2_dot_prefix_slices, simplify_algebraic_basis_and_linalg_bundles,
+    encode_fused_cmp_dir, eval_fused_cmp_f32, fold_narrow_precision_casts_into_dot_general,
+    fuse_elementwise_dags_in_bundles, fuse_fp8_converts_and_sliced_diagonal_dots,
+    fuse_ironwood_mx_block_scaled_dot_general, pushdown_rank2_dot_prefix_slices,
+    simplify_algebraic_basis_and_linalg_bundles,
 };
 pub use self::flash_attention_bwd_fusion::{
     FLASH_ATTN_BWD_FUSED_ATTR_KEY, FLASH_ATTN_SAVED_LSE_SLOT_ATTR_KEY,
@@ -58,16 +62,17 @@ pub use self::legalize_and_simplify::{
     eliminate_dead_bundles_bitvec,
 };
 pub use self::megatron_tp_bwd_fusion::{
-    FUSED_OPTIMIZER_STEP_ATTR_KEY, FusedOptimizerHyperparams, FusedOptimizerStepPass,
-    FusedOptimizerStepReport, MEGATRON_FUSED_RMSNORM_BWD_ATTR_KEY,
+    DeviceResidentWholeStepPlan, FUSED_OPTIMIZER_STEP_ATTR_KEY, FusedOptimizerHyperparams,
+    FusedOptimizerStepPass, FusedOptimizerStepReport, MEGATRON_FUSED_RMSNORM_BWD_ATTR_KEY,
     MEGATRON_FUSED_SWIGLU_BWD_ATTR_KEY, MEGATRON_FUSED_TF_RELU_MLP_BWD_ATTR_KEY,
     MegatronBackwardSiliconVliwSchedule, MegatronTpBackwardFusionPass, MegatronTpBackwardReport,
     RmsNormBackwardGradients, SwiGluBackwardGradients, WholeStepDonationPlan,
     apply_fused_optimizer_step_in_place, eval_fp32_master_fused_cast_adamw_step,
     eval_fused_rmsnorm_backward_residual_f32, eval_fused_swiglu_backward_f32,
+    eval_streaming_outer_product_into_adamw_arbitrary_batch,
     eval_tf_xla_jit_fused_relu_dual_grad_cross_replica_adamw,
     lower_megatron_tp_backward_silicon_vliw, plan_whole_step_training_donations,
-    reduce_replicas_binary_tree_f32,
+    reduce_replicas_binary_tree_f32, validate_device_resident_whole_step_hbm_budget,
 };
 pub use self::megatron_tp_fusion::{
     MEGATRON_COMPUTE_COLLECTIVE_OVERLAP_ATTR_KEY, MEGATRON_FUSED_RMSNORM_ATTR_KEY,
@@ -196,6 +201,7 @@ impl XlaTpuMiddleEndPipeline {
     ///
     /// Returns [`crate::error::LibTpuError`] if sharding validation, dot/conv legalization,
     /// layout assignment, or memory space assignment fails.
+    #[allow(clippy::too_many_lines)]
     pub fn run(&self, module: &mut HloModuleProto) -> LibTpuResult<XlaTpuMiddleEndArtifacts> {
         // 5.1a Shardy propagation & GSPMD partitioning
         let shardy_report = ShardyPropagationPass::new(self.mesh.clone()).run(module)?;

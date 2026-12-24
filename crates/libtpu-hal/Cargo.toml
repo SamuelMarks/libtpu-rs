@@ -1,0 +1,31 @@
+[package]
+name = "libtpu-hal"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+readme.workspace = true
+description = "Foundational Cloud TPU Hardware Abstraction Layer: runtime config, PCIe sysfs, GCSR/VFIO/Gasket registers, HBM/VMEM allocators, and VPU EUP ROM models."
+keywords.workspace = true
+categories.workspace = true
+
+[dependencies]
+smallvec.workspace = true
+serde.workspace = true
+prost-reflect.workspace = true
+half.workspace = true
+bitflags.workspace = true
+blake3.workspace = true
+bytemuck.workspace = true
+lexopt.workspace = true
+libtpu-proto.workspace = true
+libtpu-types.workspace = true
+parking_lot.workspace = true
+winnow.workspace = true
+
+[dev-dependencies]
+proptest.workspace = true
+
+[lints]
+workspace = true

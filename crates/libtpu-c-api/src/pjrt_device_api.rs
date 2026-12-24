@@ -1,5 +1,6 @@
 //! PJRT device, device description, and memory space C API entrypoints (`PJRT_Device_*`, `PJRT_DeviceDescription_*`, `PJRT_Memory_*`).
 
+#[allow(clippy::wildcard_imports)]
 use super::*;
 
 /// Populates [`crate::pjrt_types::PJRT_DeviceDescription_Id_Args`].
@@ -1034,6 +1035,7 @@ pub unsafe extern "C" fn PJRT_Device_ClearMemoryStats(
 )]
 #[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
+    #[allow(clippy::wildcard_imports)]
     use super::*;
     use crate::pjrt_client_api::{PJRT_Client_Create, PJRT_Client_Destroy};
     use crate::pjrt_types::{PJRT_Client_Create_Args, PJRT_Client_Destroy_Args};

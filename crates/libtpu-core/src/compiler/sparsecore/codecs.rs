@@ -289,8 +289,9 @@ impl SparseCoreV2Codec {
     }
 }
 
-/// Decoded `SparseCore` V3 (`24`-byte) instruction (`SparseCoreV3Instruction`) supporting 16-lane
-/// SIMD vector tiles, quantized BF16/FP8 gather, and 48-bit `HBM3e` table addressing.
+/// Decoded `SparseCore` V3 (`24`-byte) instruction (`SparseCoreV3Instruction`) supporting 16-lane SIMD vector tiles, quantized BF16/FP8 gather,
+///
+/// and 48-bit `HBM3e` table addressing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SparseCoreV3Instruction {
     /// Target subcore (`SCS`, `TAC`, `TEC`).

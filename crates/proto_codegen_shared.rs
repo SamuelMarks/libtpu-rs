@@ -1,12 +1,17 @@
-//! Shared `protox` + `prost-build` topological shard planner and code generator.
+//! Shared `protox` + `prost-build` topological shard planner, descriptor cache, and code generator.
 //!
 //! Partitions all 744 `.proto` schemas (`738` carved `protodesc_cold` files + `6` `libtpu_ext`
 //! schemas) across `NUM_PROTO_SHARDS` workspace crates using Tarjan's strongly-connected
-//! components algorithm so each crate compiles ~1,200 messages (~2 GB peak `rustc` RSS) while
-//! preserving 100% 1:1 `generated_prost_schemas` type identity in `libtpu-core`.
+//! components algorithm, caches compiled `FileDescriptorSet` artifacts keyed by SHA-256 under
+//! `target/proto-fds-cache/`, and emits deterministic `generated_proto_sync_manifest.json`
+//! metadata for sub-second `proto-sync` verification.
+#![allow(unused_imports)]
 
 use heck::{ToSnakeCase, ToUpperCamelCase};
+use prost::Message as _;
 use prost_types::{DescriptorProto, EnumDescriptorProto, FileDescriptorSet};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
@@ -15,7 +20,10 @@ use std::path::{Path, PathBuf};
 pub const NUM_PROTO_SHARDS: usize = 6;
 
 /// Soft message-count threshold per non-leaf shard before advancing to the next shard.
-const NON_LEAF_SHARD_TARGET_MSGS: usize = 1250;
+pub(super) const NON_LEAF_SHARD_TARGET_MSGS: usize = 1250;
+
+/// Schema version tag embedded in `proto-fds-cache` filenames and `generated_proto_sync_manifest.json`.
+pub const PROTO_CACHE_SCHEMA_VERSION: u32 = 1;
 
 /// Types receiving an extra `#[derive(Eq)]` attribute in `prost-build`.
 pub const EXTRA_EQ_TYPES: &[&str] = &[
@@ -24,6 +32,178 @@ pub const EXTRA_EQ_TYPES: &[&str] = &[
     ".libtpu.ext.deepsea.SiliconKernelCaptureProto",
     ".libtpu.ext.megascale.MegascaleCongestionControlConfigProto",
 ];
+
+/// Rust strict keywords escaped as `r#<kw>` in package module segments.
+pub(super) const RUST_RAW_KEYWORDS: &[&str] = &[
+    "as", "async", "await", "break", "const", "continue", "crate", "dyn", "else", "enum", "extern",
+    "fn", "for", "if", "impl", "in", "let", "loop", "match", "mod", "move", "mut", "pub", "ref",
+    "return", "self", "static", "struct", "super", "trait", "type", "unsafe", "use", "where",
+    "while",
+];
+
+/// Cached metadata emitted by `build_proto_shard` for downstream re-exports and `proto-sync`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ShardCodegenManifest {
+    /// Zero-based shard index (`0..NUM_PROTO_SHARDS`).
+    pub shard_index: usize,
+    /// SHA-256 hex digest of all `.proto` source inputs.
+    pub fds_sha256: String,
+    /// Absolute path to the shard crate's `OUT_DIR`.
+    pub out_dir: String,
+    /// Sorted `<pkg>.rs` filenames owned by this shard.
+    pub owned_rs_files: Vec<String>,
+    /// SHA-256 hex digest over all owned `<pkg>.rs` files in `out_dir`.
+    pub rs_files_sha256: String,
+    /// Top-level `pub struct` / `pub enum` / `pub mod` identifiers per owned Protobuf package.
+    pub package_top_idents: BTreeMap<String, Vec<String>>,
+    /// Parsed `generated_prost_schemas::...` struct field tags (`rust_path -> {tag: field_name}`).
+    pub struct_tags: BTreeMap<String, BTreeMap<i32, String>>,
+    /// Count of `#[derive(..., Enumeration, ...)]` items across owned `<pkg>.rs` files.
+    pub enum_count: usize,
+}
+
+/// Per-crate `OUT_DIR` digest record inside [`GeneratedProtoSyncManifest`].
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ManifestUnitDigest {
+    /// Unit label (`"s0"`..`"s5"` or `"core"`).
+    pub unit: String,
+    /// Absolute path to the unit's Cargo `OUT_DIR`.
+    pub out_dir: String,
+    /// Sorted `<pkg>.rs` filenames owned by this unit.
+    pub owned_rs_files: Vec<String>,
+    /// SHA-256 hex digest over the unit's owned `<pkg>.rs` files.
+    pub rs_files_sha256: String,
+}
+
+/// Unified `proto-sync` manifest emitted into `OUT_DIR/generated_proto_sync_manifest.json`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct GeneratedProtoSyncManifest {
+    /// Manifest format version (`PROTO_CACHE_SCHEMA_VERSION`).
+    pub schema_version: u32,
+    /// SHA-256 hex digest of all `.proto` source inputs compiled by `protox`.
+    pub fds_sha256: String,
+    /// Combined SHA-256 hex digest over all unit `rs_files_sha256` digests and `generated_proto_traits.rs`.
+    pub combined_rs_sha256: String,
+    /// Per-unit `(out_dir, owned_rs_files, rs_files_sha256)` records for tamper-evident verification.
+    pub units: Vec<ManifestUnitDigest>,
+    /// Total `prost::Enumeration` count across all 6 shards + core local packages.
+    pub rust_enums: usize,
+    /// Any `prost::Message` struct names missing from `ALL_GENERATED_PROTO_BIJECTION`.
+    pub unregistered_structs: Vec<String>,
+    /// Canonical `full_proto_name -> (rust_struct_name, {field_tag: rust_field_name})` map.
+    pub mapped_structs: BTreeMap<String, (String, BTreeMap<i32, String>)>,
+}
+
+/// Formats a byte slice (such as a SHA-256 digest) as lowercase hexadecimal.
+///
+/// # Arguments
+///
+/// * `bytes` - Raw byte slice to encode as lowercase hex.
+#[must_use]
+pub fn bytes_to_hex(bytes: &[u8]) -> String {
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for &b in bytes {
+        let hi = char::from_digit(u32::from(b >> 4), 16).unwrap_or('0');
+        let lo = char::from_digit(u32::from(b & 0x0F), 16).unwrap_or('0');
+        out.push(hi);
+        out.push(lo);
+    }
+    out
+}
+
+/// Computes the full 64-character lowercase SHA-256 hex digest of `payload`.
+///
+/// # Arguments
+///
+/// * `payload` - Input byte slice to hash.
+#[must_use]
+pub fn sha256_hex(payload: &[u8]) -> String {
+    let digest = Sha256::digest(payload);
+    bytes_to_hex(&digest)
+}
+
+/// Resolves the shared `<target_dir>/proto-fds-cache` directory from a Cargo `OUT_DIR`.
+///
+/// # Arguments
+///
+/// * `out_dir` - Cargo `OUT_DIR` path for the active build script.
+///
+/// # Errors
+///
+/// Returns [`std::io::Error`] if creating the cache directory fails.
+pub fn resolve_proto_cache_dir(out_dir: &Path) -> std::io::Result<PathBuf> {
+    let mut target_root: Option<PathBuf> = None;
+    for ancestor in out_dir.ancestors() {
+        if ancestor.file_name().and_then(|s| s.to_str()) == Some("build") {
+            if let Some(profile_dir) = ancestor.parent() {
+                target_root = Some(profile_dir.parent().unwrap_or(profile_dir).to_path_buf());
+            }
+            break;
+        }
+    }
+    let cache_dir = target_root
+        .unwrap_or_else(|| out_dir.to_path_buf())
+        .join("proto-fds-cache");
+    std::fs::create_dir_all(&cache_dir)?;
+    Ok(cache_dir)
+}
+
+/// Atomically writes `bytes` to `dest` via a process-unique temporary file rename.
+///
+/// # Arguments
+///
+/// * `dest` - Final cache file path.
+/// * `bytes` - Raw bytes to persist atomically.
+///
+/// # Errors
+///
+/// Returns [`std::io::Error`] if creating parent directories, writing, or renaming fails.
+pub fn atomic_write_cache_file(dest: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    if let Some(parent) = dest.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let pid = std::process::id();
+    let stack_salt = std::ptr::from_ref(&pid) as usize;
+    let file_name = dest
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("artifact");
+    let tmp_path = dest.with_file_name(format!(".{file_name}.{pid}.{stack_salt:x}.tmp"));
+    std::fs::write(&tmp_path, bytes)?;
+    match std::fs::rename(&tmp_path, dest) {
+        Ok(()) => Ok(()),
+        Err(err) if dest.exists() => {
+            let _ = std::fs::remove_file(&tmp_path);
+            let _ = err;
+            Ok(())
+        }
+        Err(err) => {
+            let _ = std::fs::remove_file(&tmp_path);
+            Err(err)
+        }
+    }
+}
+
+/// Resolves the workspace root directory by walking ancestors of `manifest_dir`.
+///
+/// # Arguments
+///
+/// * `manifest_dir` - Crate `CARGO_MANIFEST_DIR` path.
+#[must_use]
+pub fn resolve_workspace_root(manifest_dir: &Path) -> PathBuf {
+    for ancestor in manifest_dir.ancestors() {
+        if ancestor.join("Cargo.toml").is_file()
+            && ancestor.join("docs/reverse_engineering/protos").is_dir()
+        {
+            return ancestor.to_path_buf();
+        }
+    }
+    manifest_dir
+        .parent()
+        .and_then(Path::parent)
+        .unwrap_or(manifest_dir)
+        .to_path_buf()
+}
 
 /// Sanitizes a Rust identifier following `prost-build`'s exact keyword and leading-digit rules.
 ///
@@ -88,7 +268,7 @@ pub fn package_to_rust_mod_path(pkg: &str) -> String {
 ///
 /// * `pkg` - Protobuf package string (may be empty).
 #[must_use]
-fn package_to_prost_filename(pkg: &str) -> String {
+pub fn package_to_prost_filename(pkg: &str) -> String {
     if pkg.is_empty() {
         String::from("_.rs")
     } else {
@@ -111,7 +291,7 @@ fn package_to_prost_filename(pkg: &str) -> String {
 /// # Errors
 ///
 /// Returns [`std::io::Error`] if reading `dir` or any subdirectory fails.
-fn collect_proto_files_recursively(
+pub(super) fn collect_proto_files_recursively(
     dir: &Path,
     out_files: &mut Vec<PathBuf>,
 ) -> std::io::Result<()> {
@@ -131,7 +311,7 @@ fn collect_proto_files_recursively(
     Ok(())
 }
 
-/// Removes stale `.rs` files in `out_dir` prior to `prost-build` code generation.
+/// Removes stale `.rs` and `.json` files in `out_dir` prior to `prost-build` code generation.
 ///
 /// # Arguments
 ///
@@ -139,14 +319,15 @@ fn collect_proto_files_recursively(
 ///
 /// # Errors
 ///
-/// Returns [`std::io::Error`] if enumerating or removing stale `.rs` files in `out_dir` fails.
+/// Returns [`std::io::Error`] if enumerating or removing stale generated files in `out_dir` fails.
 pub fn clean_stale_generated_rs(out_dir: &Path) -> std::io::Result<()> {
     if !out_dir.exists() {
         return Ok(());
     }
     for entry in std::fs::read_dir(out_dir)? {
         let path = entry?.path();
-        if path.extension().and_then(|s| s.to_str()) == Some("rs") {
+        let ext = path.extension().and_then(|s| s.to_str());
+        if matches!(ext, Some("rs" | "json")) {
             std::fs::remove_file(path)?;
         }
     }
@@ -257,7 +438,7 @@ pub fn ensure_doc_comments_in_generated_rs(
 ///
 /// * `msg` - Protobuf `DescriptorProto` subtree root.
 #[must_use]
-fn count_non_map_messages(msg: &DescriptorProto) -> usize {
+pub(super) fn count_non_map_messages(msg: &DescriptorProto) -> usize {
     if msg
         .options
         .as_ref()
@@ -271,21 +452,21 @@ fn count_non_map_messages(msg: &DescriptorProto) -> usize {
 }
 
 /// Mutable state for Tarjan's strongly-connected components traversal over Protobuf packages.
-struct TarjanState<'a> {
+pub(super) struct TarjanState<'a> {
     /// Directed package dependency adjacency map.
-    deps: &'a BTreeMap<String, BTreeSet<String>>,
+    pub(super) deps: &'a BTreeMap<String, BTreeSet<String>>,
     /// Next discovery index counter.
-    counter: usize,
+    pub(super) counter: usize,
     /// Discovery index per package.
-    index: BTreeMap<String, usize>,
+    pub(super) index: BTreeMap<String, usize>,
     /// Low-link index per package.
-    lowlink: BTreeMap<String, usize>,
+    pub(super) lowlink: BTreeMap<String, usize>,
     /// Active DFS stack membership set.
-    on_stack: BTreeSet<String>,
+    pub(super) on_stack: BTreeSet<String>,
     /// Active DFS stack.
-    stack: Vec<String>,
+    pub(super) stack: Vec<String>,
     /// Output SCCs in topological order (dependencies precede dependents).
-    sccs: Vec<Vec<String>>,
+    pub(super) sccs: Vec<Vec<String>>,
 }
 
 impl TarjanState<'_> {
@@ -294,7 +475,7 @@ impl TarjanState<'_> {
     /// # Arguments
     ///
     /// * `v` - Package name to visit.
-    fn strong_connect(&mut self, v: &str) {
+    pub(super) fn strong_connect(&mut self, v: &str) {
         let v_idx = self.counter;
         self.counter += 1;
         self.index.insert(String::from(v), v_idx);
@@ -337,7 +518,7 @@ impl TarjanState<'_> {
 }
 
 /// Package dependency graph and message counts extracted from a `FileDescriptorSet`.
-type PackageGraph = (
+pub(super) type PackageGraph = (
     BTreeMap<String, usize>,
     BTreeMap<String, BTreeSet<String>>,
     BTreeMap<String, BTreeSet<String>>,
@@ -349,7 +530,7 @@ type PackageGraph = (
 ///
 /// * `fds` - Combined `FileDescriptorSet` covering all 744 `.proto` files.
 #[must_use]
-fn build_package_dependency_graph(fds: &FileDescriptorSet) -> PackageGraph {
+pub(super) fn build_package_dependency_graph(fds: &FileDescriptorSet) -> PackageGraph {
     let mut file_to_pkg: BTreeMap<String, String> = BTreeMap::new();
     let mut pkg_msgs: BTreeMap<String, usize> = BTreeMap::new();
     for file in &fds.file {
@@ -395,13 +576,15 @@ fn build_package_dependency_graph(fds: &FileDescriptorSet) -> PackageGraph {
     (pkg_msgs, pkg_deps, rev_deps)
 }
 
-/// Computes a deterministic topological mapping from Protobuf `package` name to shard index
-/// `0..NUM_PROTO_SHARDS` such that every imported package resides in a shard `<=` its importer.
+/// Computes a deterministic topological mapping from Protobuf `package` name to shard index `0..NUM_PROTO_SHARDS` such that every imported package resides in a shard `<=`
+///
+/// its importer.
 ///
 /// # Arguments
 ///
 /// * `fds` - Combined `FileDescriptorSet` covering all 744 `.proto` files.
 #[must_use]
+#[allow(clippy::too_many_lines)]
 pub fn compute_package_shards(fds: &FileDescriptorSet) -> BTreeMap<String, usize> {
     let (pkg_msgs, pkg_deps, rev_deps) = build_package_dependency_graph(fds);
 
@@ -505,7 +688,6 @@ pub fn compute_package_shards(fds: &FileDescriptorSet) -> BTreeMap<String, usize
         }
     }
 
-    // Ensure empty package (if present) always has an entry.
     if pkg_msgs.contains_key("") {
         pkg_to_shard.entry(String::new()).or_insert(0);
     }
@@ -521,7 +703,7 @@ pub fn compute_package_shards(fds: &FileDescriptorSet) -> BTreeMap<String, usize
 /// * `rust_prefix` - Fully-qualified Rust module path (e.g., `"::libtpu_proto_s0::xla"`).
 /// * `enm` - Protobuf `EnumDescriptorProto` to register.
 /// * `extern_map` - Output map from `".pkg.Enum"` to `"::shard::pkg::Enum"`.
-fn collect_extern_enum(
+pub fn collect_extern_enum(
     proto_prefix: &str,
     rust_prefix: &str,
     enm: &EnumDescriptorProto,
@@ -548,7 +730,7 @@ fn collect_extern_enum(
 /// * `rust_prefix` - Fully-qualified Rust module path (e.g., `"::libtpu_proto_s0::xla"`).
 /// * `msg` - Protobuf `DescriptorProto` to traverse.
 /// * `extern_map` - Output map from `".pkg.Msg"` to `"::shard::pkg::Msg"`.
-fn collect_extern_message(
+pub fn collect_extern_message(
     proto_prefix: &str,
     rust_prefix: &str,
     msg: &DescriptorProto,
@@ -643,26 +825,67 @@ pub fn collect_message_bijection_entries(
     }
 }
 
-/// Compiles both the 738-file `golden_fds` and the 744-file `combined_fds` via `protox`.
+/// Computes the deterministic SHA-256 hex digest over all sorted `.proto` relative paths and bytes.
+///
+/// # Arguments
+///
+/// * `workspace_root` - Workspace root directory for portable relative path hashing.
+/// * `golden_paths` - Sorted `.proto` paths under `docs/reverse_engineering/protos`.
+/// * `ext_paths` - Sorted `.proto` paths under `protos`.
+///
+/// # Errors
+///
+/// Returns [`std::io::Error`] if reading any `.proto` file fails.
+pub(super) fn compute_proto_inputs_sha256(
+    workspace_root: &Path,
+    golden_paths: &[PathBuf],
+    ext_paths: &[PathBuf],
+) -> std::io::Result<String> {
+    let mut hasher = Sha256::new();
+    hasher.update(PROTO_CACHE_SCHEMA_VERSION.to_le_bytes());
+    for group in [golden_paths, ext_paths] {
+        hasher.update((group.len() as u64).to_le_bytes());
+        for proto_path in group {
+            let rel = proto_path
+                .strip_prefix(workspace_root)
+                .unwrap_or(proto_path)
+                .to_string_lossy();
+            hasher.update((rel.len() as u64).to_le_bytes());
+            hasher.update(rel.as_bytes());
+            let body = std::fs::read(proto_path)?;
+            hasher.update((body.len() as u64).to_le_bytes());
+            hasher.update(&body);
+        }
+    }
+    Ok(bytes_to_hex(&hasher.finalize()))
+}
+
+/// Loads or compiles cached `(golden_fds, combined_fds, fds_sha256)` descriptor sets.
+///
+/// Caches serialized `FileDescriptorSet` artifacts under `<target_dir>/proto-fds-cache/` so
+/// `protox` runs once across all 7 workspace build scripts instead of 14 times.
 ///
 /// # Arguments
 ///
 /// * `manifest_dir` - Crate `CARGO_MANIFEST_DIR` path (`crates/<crate-name>`).
+/// * `out_dir` - Crate Cargo `OUT_DIR` path.
 ///
 /// # Errors
 ///
-/// Returns [`std::io::Error`] if discovering `.proto` files or running `protox` fails.
-pub fn load_golden_and_combined_fds(
+/// Returns [`std::io::Error`] if discovering `.proto` files, reading cache files, or running `protox` fails.
+pub fn load_golden_and_combined_fds_cached(
     manifest_dir: &Path,
-) -> std::io::Result<(FileDescriptorSet, FileDescriptorSet)> {
-    let proto_dir = manifest_dir
-        .join("../../docs/reverse_engineering/protos")
+    out_dir: &Path,
+) -> std::io::Result<(FileDescriptorSet, FileDescriptorSet, String)> {
+    let ws_root = resolve_workspace_root(manifest_dir);
+    let proto_dir = ws_root
+        .join("docs/reverse_engineering/protos")
         .canonicalize()
-        .unwrap_or_else(|_| manifest_dir.join("../../docs/reverse_engineering/protos"));
-    let ext_proto_dir = manifest_dir
-        .join("../../protos")
+        .unwrap_or_else(|_| ws_root.join("docs/reverse_engineering/protos"));
+    let ext_proto_dir = ws_root
+        .join("protos")
         .canonicalize()
-        .unwrap_or_else(|_| manifest_dir.join("../../protos"));
+        .unwrap_or_else(|_| ws_root.join("protos"));
 
     let mut golden_proto_paths = Vec::new();
     collect_proto_files_recursively(&proto_dir, &mut golden_proto_paths)?;
@@ -674,279 +897,35 @@ pub fn load_golden_and_combined_fds(
         ext_proto_paths.sort();
     }
 
+    let fds_sha256 = compute_proto_inputs_sha256(&ws_root, &golden_proto_paths, &ext_proto_paths)?;
+    let cache_dir = resolve_proto_cache_dir(out_dir)?;
+    let golden_cache = cache_dir.join(format!("fds_{fds_sha256}.golden.bin"));
+    let combined_cache = cache_dir.join(format!("fds_{fds_sha256}.combined.bin"));
+
+    if let (Ok(g_bytes), Ok(c_bytes)) =
+        (std::fs::read(&golden_cache), std::fs::read(&combined_cache))
+        && let (Ok(g_fds), Ok(c_fds)) = (
+            FileDescriptorSet::decode(g_bytes.as_slice()),
+            FileDescriptorSet::decode(c_bytes.as_slice()),
+        )
+    {
+        return Ok((g_fds, c_fds, fds_sha256));
+    }
+
     let golden_fds =
         protox::compile(&golden_proto_paths, [&proto_dir]).map_err(std::io::Error::other)?;
     let mut all_proto_paths = golden_proto_paths;
     all_proto_paths.extend(ext_proto_paths);
     let combined_fds = protox::compile(&all_proto_paths, [&proto_dir, &ext_proto_dir])
         .map_err(std::io::Error::other)?;
-    Ok((golden_fds, combined_fds))
+
+    atomic_write_cache_file(&golden_cache, &golden_fds.encode_to_vec())?;
+    atomic_write_cache_file(&combined_cache, &combined_fds.encode_to_vec())?;
+    Ok((golden_fds, combined_fds, fds_sha256))
 }
 
-/// Compiles a single topological Protobuf shard crate (`libtpu-proto-s{shard_index}`).
+/// Generated `prost` `.rs` manifest parser, shard builder, and re-export tree emitter.
 ///
-/// # Arguments
-///
-/// * `shard_index` - Zero-based shard index in `0..NUM_PROTO_SHARDS`.
-///
-/// # Errors
-///
-/// Returns [`std::io::Error`] if `protox`, `prost-build`, or `OUT_DIR` file emission fails.
-pub fn build_proto_shard(shard_index: usize) -> std::io::Result<()> {
-    let manifest_dir = PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").unwrap_or_default());
-    let out_dir = PathBuf::from(std::env::var("OUT_DIR").unwrap_or_default());
-    clean_stale_generated_rs(&out_dir)?;
-
-    let (_golden_fds, combined_fds) = load_golden_and_combined_fds(&manifest_dir)?;
-    let pkg_to_shard = compute_package_shards(&combined_fds);
-
-    let mut extern_map: BTreeMap<String, String> = BTreeMap::new();
-    let mut shard_files = Vec::new();
-    for file in &combined_fds.file {
-        let pkg = file.package.as_deref().unwrap_or("");
-        if is_core_local_package(pkg) {
-            continue;
-        }
-        if pkg == "google.protobuf" {
-            shard_files.push(file.clone());
-            continue;
-        }
-        let assigned = pkg_to_shard.get(pkg).copied().unwrap_or(0);
-        if assigned <= shard_index {
-            shard_files.push(file.clone());
-        }
-        if assigned < shard_index {
-            let rust_mod = package_to_rust_mod_path(pkg);
-            let crate_prefix = if rust_mod.is_empty() {
-                format!("::libtpu_proto_s{assigned}")
-            } else {
-                format!("::libtpu_proto_s{assigned}::{rust_mod}")
-            };
-            for enm in &file.enum_type {
-                collect_extern_enum(pkg, &crate_prefix, enm, &mut extern_map);
-            }
-            for msg in &file.message_type {
-                collect_extern_message(pkg, &crate_prefix, msg, &mut extern_map);
-            }
-        }
-    }
-
-    let mut config = prost_build::Config::new();
-    config.btree_map(["."]);
-    for eq_ty in EXTRA_EQ_TYPES {
-        config.type_attribute(eq_ty, "#[derive(Eq)]");
-    }
-    for (fq_proto, fq_rust) in &extern_map {
-        config.extern_path(fq_proto, fq_rust);
-    }
-    config.include_file("generated_shard_include.rs");
-    config.compile_fds(FileDescriptorSet { file: shard_files })?;
-    if !out_dir.join("generated_shard_include.rs").exists() {
-        std::fs::write(out_dir.join("generated_shard_include.rs"), "")?;
-    }
-    ensure_doc_comments_in_generated_rs(&out_dir, "generated_shard_include.rs")?;
-
-    let trait_path = if shard_index == 0 {
-        "crate::ProtoSchemaId"
-    } else {
-        "::libtpu_proto_s0::ProtoSchemaId"
-    };
-    let mut entries: BTreeMap<String, String> = BTreeMap::new();
-    for file in &combined_fds.file {
-        let pkg = file.package.as_deref().unwrap_or("");
-        if pkg == "google.protobuf" || is_core_local_package(pkg) {
-            continue;
-        }
-        if pkg_to_shard.get(pkg).copied().unwrap_or(0) != shard_index {
-            continue;
-        }
-        let rust_mod = package_to_rust_mod_path(pkg);
-        for msg in &file.message_type {
-            collect_message_bijection_entries(pkg, &rust_mod, "crate", msg, &mut entries);
-        }
-    }
-    let mut trait_code = String::with_capacity(entries.len() * 140);
-    for (full_name, rust_ty) in &entries {
-        let _ = writeln!(trait_code, "impl {trait_path} for {rust_ty} {{");
-        let _ = writeln!(
-            trait_code,
-            "    const PROTO_FULL_NAME: &'static str = {full_name:?};"
-        );
-        let _ = writeln!(trait_code, "}}");
-    }
-    std::fs::write(out_dir.join("generated_shard_traits.rs"), trait_code)?;
-    Ok(())
-}
-
-/// Tree node representing a Rust module segment in the unified `generated_prost_schemas` facade.
-#[derive(Default)]
-struct ReexportModuleNode {
-    /// Optional `(shard_index, rust_mod_path, top_level_idents)` when re-exported from a shard crate.
-    leaf_reexport: Option<(usize, String, Vec<String>)>,
-    /// Optional local `OUT_DIR` `.rs` filename when compiled directly inside `libtpu-core`.
-    local_include_file: Option<String>,
-    /// Nested child package segments.
-    children: BTreeMap<String, Self>,
-}
-
-impl ReexportModuleNode {
-    /// Recursively inserts a package's re-exported items into the module hierarchy.
-    ///
-    /// # Arguments
-    ///
-    /// * `segments` - Remaining `snake_case` Rust module segments.
-    /// * `shard_idx` - Owning shard index `0..NUM_PROTO_SHARDS`.
-    /// * `rust_mod` - Full `::`-joined Rust module path inside the shard crate.
-    /// * `items` - Top-level `pub struct` / `pub enum` / `pub mod` identifiers in the package.
-    fn insert(
-        &mut self,
-        segments: &[String],
-        shard_idx: usize,
-        rust_mod: String,
-        items: Vec<String>,
-    ) {
-        if let Some((first, rest)) = segments.split_first() {
-            self.children
-                .entry(first.clone())
-                .or_default()
-                .insert(rest, shard_idx, rust_mod, items);
-        } else {
-            self.leaf_reexport = Some((shard_idx, rust_mod, items));
-        }
-    }
-
-    /// Recursively inserts a locally compiled `OUT_DIR` `.rs` file into the module hierarchy.
-    ///
-    /// # Arguments
-    ///
-    /// * `segments` - Remaining `snake_case` Rust module segments.
-    /// * `filename` - Generated `.rs` filename in `libtpu-core` `OUT_DIR`.
-    fn insert_local(&mut self, segments: &[String], filename: String) {
-        if let Some((first, rest)) = segments.split_first() {
-            self.children
-                .entry(first.clone())
-                .or_default()
-                .insert_local(rest, filename);
-        } else {
-            self.local_include_file = Some(filename);
-        }
-    }
-
-    /// Recursively emits `pub mod` and `pub use` / `include!` statements into `out`.
-    ///
-    /// # Arguments
-    ///
-    /// * `out` - Destination Rust source buffer.
-    /// * `depth` - Current indentation depth.
-    fn emit(&self, out: &mut String, depth: usize) {
-        let indent = "    ".repeat(depth);
-        if let Some(ref fname) = self.local_include_file {
-            let _ = writeln!(
-                out,
-                "{indent}include!(concat!(env!(\"OUT_DIR\"), \"/{fname}\"));"
-            );
-        }
-        if let Some((shard_idx, ref rust_mod, ref items)) = self.leaf_reexport
-            && !items.is_empty()
-        {
-            let joined = items.join(", ");
-            if rust_mod.is_empty() {
-                let _ = writeln!(
-                    out,
-                    "{indent}pub use ::libtpu_proto_s{shard_idx}::{{{joined}}};"
-                );
-            } else {
-                let _ = writeln!(
-                    out,
-                    "{indent}pub use ::libtpu_proto_s{shard_idx}::{rust_mod}::{{{joined}}};"
-                );
-            }
-        }
-        for (seg, child) in &self.children {
-            let _ = writeln!(out, "{indent}/// Generated protobuf package module.");
-            let _ = writeln!(out, "{indent}pub mod {seg} {{");
-            child.emit(out, depth + 1);
-            let _ = writeln!(out, "{indent}}}");
-        }
-    }
-}
-
-/// Extracts column-0 `pub struct`, `pub enum`, and `pub mod` identifiers from a `prost-build`
-/// package `.rs` file.
-///
-/// # Arguments
-///
-/// * `rs_path` - Path to the generated `<pkg>.rs` file in `OUT_DIR`.
-///
-/// # Errors
-///
-/// Returns [`std::io::Error`] if reading `rs_path` fails.
-fn extract_top_level_prost_idents(rs_path: &Path) -> std::io::Result<Vec<String>> {
-    if !rs_path.exists() {
-        return Ok(Vec::new());
-    }
-    let content = std::fs::read_to_string(rs_path)?;
-    let mut idents: BTreeSet<String> = BTreeSet::new();
-    for line in content.lines() {
-        for prefix in ["pub struct ", "pub enum ", "pub mod "] {
-            if let Some(rest) = line.strip_prefix(prefix) {
-                let ident: String = rest
-                    .chars()
-                    .take_while(|&c| c.is_ascii_alphanumeric() || c == '_' || c == '#')
-                    .collect();
-                if !ident.is_empty() {
-                    idents.insert(ident);
-                }
-            }
-        }
-    }
-    Ok(idents.into_iter().collect())
-}
-
-/// Emits `generated_proto_include.rs` in `libtpu-core` re-exporting all 6 pre-compiled shard
-/// crates into the canonical `generated_prost_schemas` module tree.
-///
-/// # Arguments
-///
-/// * `fds` - Combined `FileDescriptorSet` covering all 744 `.proto` files.
-/// * `pkg_to_shard` - Deterministic package-to-shard map.
-/// * `out_dir` - `libtpu-core` `OUT_DIR` containing generated `.rs` package files.
-///
-/// # Errors
-///
-/// Returns [`std::io::Error`] if reading package `.rs` files or writing `generated_proto_include.rs` fails.
-pub fn write_core_reexport_include(
-    fds: &FileDescriptorSet,
-    pkg_to_shard: &BTreeMap<String, usize>,
-    out_dir: &Path,
-) -> std::io::Result<()> {
-    let mut root = ReexportModuleNode::default();
-    let mut seen_pkgs: BTreeSet<String> = BTreeSet::new();
-    for file in &fds.file {
-        let pkg = file.package.as_deref().unwrap_or("");
-        if pkg == "google.protobuf" || !seen_pkgs.insert(String::from(pkg)) {
-            continue;
-        }
-        let segments: Vec<String> = if pkg.is_empty() {
-            Vec::new()
-        } else {
-            pkg.split('.').map(prost_to_snake).collect()
-        };
-        if is_core_local_package(pkg) {
-            root.insert_local(&segments, package_to_prost_filename(pkg));
-            continue;
-        }
-        let shard_idx = pkg_to_shard.get(pkg).copied().unwrap_or(0);
-        let rs_file = out_dir.join(package_to_prost_filename(pkg));
-        let items = extract_top_level_prost_idents(&rs_file)?;
-        if items.is_empty() {
-            continue;
-        }
-        let rust_mod = package_to_rust_mod_path(pkg);
-        root.insert(&segments, shard_idx, rust_mod, items);
-    }
-
-    let mut out = String::with_capacity(16_384);
-    root.emit(&mut out, 0);
-    std::fs::write(out_dir.join("generated_proto_include.rs"), out)
-}
+#[path = "proto_codegen_manifest.rs"]
+mod proto_codegen_manifest;
+pub use self::proto_codegen_manifest::*;

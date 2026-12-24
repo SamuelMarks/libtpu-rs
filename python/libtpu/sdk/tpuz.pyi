@@ -70,6 +70,25 @@ def merge_multihost_xspaces(
     """
     ...
 
+def merge_multihost_xspace(
+    pod_slice_id: int,
+    host_ids: Sequence[int],
+    ptp_offsets_ns: Sequence[int],
+    xspace_blobs: Sequence[bytes],
+    *,
+    skew_budget_ns: int = 50,
+) -> bytes:
+    """Merges multi-rack (`2`–`64+`-host) BAR0 `PMU` `XSpace` traces via PTP/OCS correlation.
+
+    Args:
+        pod_slice_id: Multi-rack pod slice identifier (`>= 0`).
+        host_ids: Ordered sequence of participating worker host ordinals (`>= 1`).
+        ptp_offsets_ns: Signed `/dev/ptp*` PHC (`CLOCK_TAI`) host clock offsets in nanoseconds.
+        xspace_blobs: Serialized per-host `XSpace` protobuf payloads.
+        skew_budget_ns: Maximum tolerated inter-rack PTP clock skew in nanoseconds (`default 50`).
+    """
+    ...
+
 __all__ = [
     "PmuTelemetrySnapshot",
     "VfioBar2PinningStats",
@@ -79,6 +98,7 @@ __all__ = [
     "get_pmu_telemetry_snapshot",
     "get_vfio_bar2_stats",
     "inspect_executable_buffer_assignment",
+    "merge_multihost_xspace",
     "merge_multihost_xspaces",
     "start_server",
 ]

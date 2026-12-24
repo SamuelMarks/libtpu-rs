@@ -810,6 +810,13 @@ private:
 };
 
 /**
+ * @brief Strongly-typed C++20 alias for the 64-byte
+ * `LibTpuHostSimdCapabilities` host SIMD & emulated-TPU capability snapshot
+ * (`HostSimdCapabilities`).
+ */
+using HostSimdCapabilities = LibTpuHostSimdCapabilities;
+
+/**
  * @brief RAII wrapper over `PJRT_Client*`.
  */
 class Client {
@@ -1040,6 +1047,15 @@ public:
   [[nodiscard]] ExecutionBackend execution_backend() const noexcept;
 
   /**
+   * @brief Queries the 64-byte host SIMD & emulated-TPU capability snapshot
+   * associated with this initialized `Client`.
+   * @return `Result<HostSimdCapabilities>` on success, or
+   * `ErrorCode::InvalidArgument` if this `Client` handle is null.
+   */
+  [[nodiscard]] Result<HostSimdCapabilities>
+  host_simd_capabilities() const noexcept;
+
+  /**
    * @brief Returns the underlying raw `PJRT_Client*` pointer.
    * @return Raw `PJRT_Client*` handle.
    */
@@ -1127,6 +1143,28 @@ public:
    * protobuf bytes on success, or a non-OK `Status` on skew/decode error.
    */
   [[nodiscard]] static Result<std::vector<std::byte>> merge_multihost_xspaces(
+      uint32_t pod_slice_id, uint64_t skew_budget_ns,
+      std::span<const uint32_t> host_ids,
+      std::span<const int64_t> ptp_offsets_ns,
+      std::span<const std::span<const std::byte>> xspace_blobs) noexcept;
+
+  /**
+   * @brief Merges multi-rack (`2`-`64+`-host) BAR0 `PMU` `XSpace` captures
+   * correlated via `/dev/ptp*` PHC (`CLOCK_TAI`) and Optical OCS sync beacons
+   * within `skew_budget_ns` (`libtpu_rs_merge_multihost_xspace`).
+   * @param pod_slice_id Multi-rack pod slice ordinal.
+   * @param skew_budget_ns Maximum tolerated inter-rack PTP clock skew in
+   * nanoseconds (`<= 50 ns` default).
+   * @param host_ids Ordered span of participating host ordinals.
+   * @param ptp_offsets_ns Span of signed `/dev/ptp*` `CLOCK_TAI` offsets in
+   * nanoseconds (same length as `host_ids`).
+   * @param xspace_blobs Span of serialized per-host `XSpace` protobuf byte
+   * views (same length as `host_ids`).
+   * @return `Result<std::vector<std::byte>>` containing the merged multi-rack
+   * `XSpace` protobuf bytes (including `/ocs:CircuitSwitch` planes), or a
+   * non-OK `Status` on skew/decode error.
+   */
+  [[nodiscard]] static Result<std::vector<std::byte>> merge_multihost_xspace(
       uint32_t pod_slice_id, uint64_t skew_budget_ns,
       std::span<const uint32_t> host_ids,
       std::span<const int64_t> ptp_offsets_ns,
@@ -3319,6 +3357,16 @@ using HardwareSensorTelemetry = LibTpuHardwareSensorTelemetry;
  */
 [[nodiscard]] Result<HardwareSensorTelemetry>
 query_hardware_sensor_telemetry(uint32_t device_id = 0U) noexcept;
+
+/**
+ * @brief Queries the process-wide 64-byte host SIMD & emulated-TPU capability
+ * snapshot (`query_host_simd_capabilities`).
+ * @return `Result<HostSimdCapabilities>` containing active `SimdIsaLevel`,
+ * worker pool threads, virtual SPMD sub-team threads, `PackedPanelCache`
+ * telemetry, and emulated HBM quota/peak bytes.
+ */
+[[nodiscard]] Result<HostSimdCapabilities>
+query_host_simd_capabilities() noexcept;
 
 } // namespace libtpu
 

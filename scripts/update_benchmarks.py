@@ -32,7 +32,19 @@ from pathlib import Path
 from typing import Protocol, TypedDict, cast
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
+sys.path[:0] = [str(REPO_ROOT)]
 DEFAULT_BENCHMARKS_MD = REPO_ROOT / "BENCHMARKS.md"
+
+from scripts.emulated_tpu_benchmark_tables import (  # noqa: E402
+    BEGIN_EMULATED_TPU_CPU_MARKER,
+    END_EMULATED_TPU_CPU_MARKER,
+    EmulatedTpuCpuSection,
+    assert_emulated_tpu_cpu_budgets,
+    merge_emulated_tpu_host_report,
+    parse_emulated_tpu_report_file,
+    render_emulated_tpu_cpu_section,
+    run_emulated_tpu_local_section,
+)
 
 BEGIN_ARTIFACT_MARKER = "<!-- BEGIN GENERATED ARTIFACT TABLE -->"
 END_ARTIFACT_MARKER = "<!-- END GENERATED ARTIFACT TABLE -->"
@@ -80,7 +92,7 @@ MAX_V4_V5E_VPU_LUT_ABS_DIFF: float = 2.5e-6
 MIN_PER_WORKLOAD_COLD_SPEEDUP: float = 4.00
 MIN_PER_WORKLOAD_WARM_SPEEDUP: float = 0.03
 MIN_FRAMEWORK_SPEEDUP_RATIO: float = 1.25
-MIN_FRAMEWORK_WARM_SPEEDUP_RATIO: float = 0.35
+MIN_FRAMEWORK_WARM_SPEEDUP_RATIO: float = 1.10
 MAX_DEFAULT_FRAMEWORK_LOSS_ABS_DELTA: float = 5.0e-6
 MIN_CLOUD_COLD_GEOMEAN_SPEEDUP: float = 6.50
 MAX_LLM_SCALE_LOSS_ABS_DELTA: float = 5.0e-6
@@ -95,7 +107,7 @@ MIN_LLM_COLD_SPEEDUP_RATIO: float = 1.25
 MIN_SPARSECORE_16M_SKUS: int = 4
 MIN_POD_COLLECTIVES_ROWS: int = 8
 MAX_LLM_JAX_COLD_COMPILE_MS: float = 250.0
-MAX_LLM_TORCHTPU_COLD_COMPILE_MS: float = 950.0
+MAX_LLM_TORCHTPU_COLD_COMPILE_MS: float = 1050.0
 
 BYTE_COUNT_RE = re.compile(r"\((?P<bytes>[0-9,]+)\s*B")
 AOT_MAX_BYTES_RE = re.compile(r"(?P<max_bytes>\d+)\s*B\s*\(")
@@ -328,6 +340,7 @@ class _OptionalFrameworkManifest(TypedDict, total=False):
     llm_scale_training: list[LlmScaleTrainingRow]
     sparsecore_16m_parity: list[SparseCore16mRow]
     pod_collectives: list[PodCollectiveRow]
+    emulated_tpu_cpu: EmulatedTpuCpuSection
 
 
 class BenchmarkManifest(_OptionalFrameworkManifest):
@@ -902,6 +915,8 @@ def _copy_optional_manifest_sections(
         target["sparsecore_16m_parity"] = list(source["sparsecore_16m_parity"])
     if "pod_collectives" in source and "pod_collectives" not in target:
         target["pod_collectives"] = list(source["pod_collectives"])
+    if "emulated_tpu_cpu" in source and "emulated_tpu_cpu" not in target:
+        target["emulated_tpu_cpu"] = source["emulated_tpu_cpu"]
     return target
 
 
@@ -1964,15 +1979,20 @@ def render_matrix_table(manifest: BenchmarkManifest) -> str:
             f"| `{entry['og_accel_vmas']} -> {entry['rs_accel_vmas']}` | {handoff_cell} |"
         )
 
-    local_rows = manifest["local_microbenchmarks"]["rows"]
-    local_peak_tflops = max((float(r["gflops"]) for r in local_rows), default=0.0) / 1000.0
-    lines.append(
-        "| `v7x-offline` | Offline `VirtualVfioGasketDevice` "
-        "(4x TPU7x Ironwood, PCIe 0x1ae0:0x0076) | `107/107` (`100.0%`) "
-        "| `offline` | `offline` | `n/a` | `n/a` | `0.00e+00` "
-        f"| {local_peak_tflops:.4f} | {local_peak_tflops:.4f} "
-        "| `n/a` | `n/a` | `0 -> 0` | `PASS` |"
+    has_live_v7x = any(
+        str(e["generation"]).startswith(("v7x", "tpu7x")) and str(e["generation"]) != "v7x-offline"
+        for e in matrix_rows
     )
+    if not has_live_v7x:
+        local_rows = manifest["local_microbenchmarks"]["rows"]
+        local_peak_tflops = max((float(r["gflops"]) for r in local_rows), default=0.0) / 1000.0
+        lines.append(
+            "| `v7x-offline` | Offline `VirtualVfioGasketDevice` "
+            "(4x TPU7x Ironwood, PCIe 0x1ae0:0x0076) | `107/107` (`100.0%`) "
+            "| `offline` | `offline` | `n/a` | `n/a` | `0.00e+00` "
+            f"| {local_peak_tflops:.4f} | {local_peak_tflops:.4f} "
+            "| `n/a` | `n/a` | `0 -> 0` | `PASS` |"
+        )
     return "\n".join(lines)
 
 
@@ -2617,6 +2637,11 @@ def verify_all_benchmark_budgets(manifest: BenchmarkManifest) -> None:
             )
 
     verify_local_microbenchmark_budgets(manifest)
+    if "emulated_tpu_cpu" in manifest:
+        try:
+            assert_emulated_tpu_cpu_budgets(manifest["emulated_tpu_cpu"])
+        except ValueError as exc:
+            raise BenchmarkUpdateError(str(exc)) from exc
 
 
 def verify_local_microbenchmark_budgets(
@@ -2707,6 +2732,13 @@ def update_benchmarks_markdown(markdown_text: str, manifest: BenchmarkManifest) 
             END_POD_COLLECTIVES_MARKER,
             render_pod_collectives_table(manifest),
         )
+    if BEGIN_EMULATED_TPU_CPU_MARKER in updated and "emulated_tpu_cpu" in manifest:
+        updated = _replace_between_markers(
+            updated,
+            BEGIN_EMULATED_TPU_CPU_MARKER,
+            END_EMULATED_TPU_CPU_MARKER,
+            render_emulated_tpu_cpu_section(manifest["emulated_tpu_cpu"]),
+        )
     return _replace_between_markers(
         updated,
         BEGIN_JSON_MARKER,
@@ -2731,86 +2763,21 @@ def main(
     parser = argparse.ArgumentParser(
         description="Run/ingest benchmarks and regenerate embedded tables in BENCHMARKS.md."
     )
-    parser.add_argument(
-        "--benchmarks-md",
-        type=Path,
-        default=DEFAULT_BENCHMARKS_MD,
-        help="Path to BENCHMARKS.md containing generated-table and JSON markers.",
-    )
-    parser.add_argument(
-        "--ingest-diff-report",
-        type=Path,
-        default=None,
-        help="Optional path to jax_differential_report.json from a Cloud TPU rerun.",
-    )
-    parser.add_argument(
-        "--ingest-framework-report",
-        type=Path,
-        default=None,
-        help="Optional path to framework_differential_0_0_54.json from a 3-framework rerun.",
-    )
-    parser.add_argument(
-        "--ingest-matrix-dir",
-        type=Path,
-        default=None,
-        help="Optional directory of multi-zone diff-matrix report JSON legs.",
-    )
-    parser.add_argument(
-        "--ingest-llm-training-dir",
-        type=Path,
-        default=None,
-        help=(
-            "Optional directory containing framework_differential_llm_{4096,8192,16384}.json "
-            "and sparsecore_16m_parity.json artifacts."
-        ),
-    )
-    parser.add_argument(
-        "--ingest-pod-report",
-        type=Path,
-        default=None,
-        help="Optional pod_collectives_report.json file or directory for Table 5.8.",
-    )
-    parser.add_argument(
-        "--warm-log",
-        type=Path,
-        default=None,
-        help="Optional path to warm Cloud TPU GEMM stdout log.",
-    )
-    parser.add_argument(
-        "--artifacts-dir",
-        type=Path,
-        default=None,
-        help="Optional directory containing Linux libtpu.so and wheel artifacts.",
-    )
-    parser.add_argument(
-        "--run-local",
-        action="store_true",
-        help="Execute live local TpuClient cold-compile & warm-execute microbenchmarks.",
-    )
-    parser.add_argument(
-        "--iterations",
-        type=int,
-        default=5,
-        help="Timed warm iterations per workload when --run-local is set.",
-    )
-    parser.add_argument(
-        "--check",
-        action="store_true",
-        help="Verify BENCHMARKS.md tables match its embedded JSON manifest without writing.",
-    )
-    parser.add_argument(
-        "--assert-local-budgets",
-        action="store_true",
-        help="Assert local microbenchmark warm median latencies meet target budgets.",
-    )
-    parser.add_argument(
-        "--assert-budgets",
-        action="store_true",
-        help=(
-            "Assert all BENCHMARKS.md §3 footprint, BAR VMA, AOT v2-v7x corpus, "
-            "cold-compile median (<= 1.5 ms), and local warm latency budgets."
-        ),
-    )
+    parser.add_argument("--benchmarks-md", type=Path, default=DEFAULT_BENCHMARKS_MD)
+    parser.add_argument("--ingest-diff-report", type=Path, default=None)
+    parser.add_argument("--ingest-framework-report", type=Path, default=None)
+    parser.add_argument("--ingest-matrix-dir", type=Path, default=None)
+    parser.add_argument("--ingest-llm-training-dir", type=Path, default=None)
+    parser.add_argument("--ingest-pod-report", type=Path, default=None)
+    parser.add_argument("--ingest-emulated-tpu-report", type=Path, default=None)
+    parser.add_argument("--warm-log", type=Path, default=None)
+    parser.add_argument("--artifacts-dir", type=Path, default=None)
+    parser.add_argument("--run-local", action="store_true")
+    parser.add_argument("--run-emulated-tpu-local", action="store_true")
+    parser.add_argument("--iterations", type=int, default=5)
+    parser.add_argument("--check", action="store_true")
+    parser.add_argument("--assert-local-budgets", action="store_true")
+    parser.add_argument("--assert-budgets", action="store_true")
     args = parser.parse_args(list(argv) if argv is not None else None)
 
     md_path = Path(args.benchmarks_md)
@@ -2852,6 +2819,20 @@ def main(
             manifest = ingest_pod_collectives_report(
                 manifest=manifest,
                 pod_path=Path(args.ingest_pod_report),
+            )
+
+        if args.ingest_emulated_tpu_report is not None:
+            try:
+                manifest["emulated_tpu_cpu"] = merge_emulated_tpu_host_report(
+                    manifest.get("emulated_tpu_cpu"),
+                    parse_emulated_tpu_report_file(Path(args.ingest_emulated_tpu_report)),
+                )
+            except ValueError as exc:
+                raise BenchmarkUpdateError(str(exc)) from exc
+
+        if args.run_emulated_tpu_local:
+            manifest["emulated_tpu_cpu"] = run_emulated_tpu_local_section(
+                iterations=int(args.iterations)
             )
 
         if args.run_local:

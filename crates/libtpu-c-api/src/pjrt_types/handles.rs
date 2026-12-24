@@ -427,6 +427,8 @@ pub struct PJRT_LoadedExecutable {
     pub executable_ptr: *mut PJRT_Executable,
     /// Addressable device wrapper pointers owned by the parent client.
     pub device_ptrs: Vec<*mut PJRT_Device>,
+    /// Pre-bound per-device default `PJRT_Memory*` handles avoiding warm-step device pointer chasing.
+    pub default_memory_ptrs: smallvec::SmallVec<[*mut PJRT_Memory; 8]>,
     /// Precomputed logical replica/partition IDs for addressable devices.
     pub logical_device_ids: Vec<PJRT_LogicalDeviceIds>,
 }
@@ -459,10 +461,21 @@ impl PJRT_LoadedExecutable {
                 partition: i32::try_from(idx % num_parts).unwrap_or(0),
             });
         }
+        let mut default_memory_ptrs = smallvec::SmallVec::with_capacity(device_ptrs.len());
+        for &dev_ptr in &device_ptrs {
+            let mem_ptr = if dev_ptr.is_null() {
+                std::ptr::null_mut()
+            } else {
+                // SAFETY: `dev_ptr` is non-null and owned by the parent `PJRT_Client`.
+                unsafe { (*dev_ptr).default_memory_ptr }
+            };
+            default_memory_ptrs.push(mem_ptr);
+        }
         Self {
             inner,
             executable_ptr,
             device_ptrs,
+            default_memory_ptrs,
             logical_device_ids,
         }
     }
@@ -1026,5 +1039,41 @@ pub trait PjrtArgsStruct: Sized {
             Self::MIN_STRUCT_SIZE,
             Self::LEGACY_MIN_STRUCT_SIZE,
         )
+    }
+}
+
+#[cfg(test)]
+#[cfg_attr(coverage_nightly, coverage(off))]
+mod tests {
+    //! Unit tests for `PJRT_LoadedExecutable` construction with null device pointers.
+
+    use super::*;
+    use libtpu_core::config::TpuInitConfig;
+    use libtpu_core::error::LibTpuResult;
+
+    /// Verifies `PJRT_LoadedExecutable::new` maps null `PJRT_Device` pointers to null default memories.
+    ///
+    /// # Errors
+    ///
+    /// Returns `LibTpuError` if compiling the minimal test program fails.
+    #[test]
+    fn test_pjrt_loaded_executable_new_null_device_ptr() -> LibTpuResult<()> {
+        let client = PjrtCoreClient::from_simulated(&TpuInitConfig::default());
+        let mlir = br"module @m { func.func @main(%x: tensor<4xf32>) -> tensor<4xf32> { return %x : tensor<4xf32> } }";
+        let core_loaded = client.compile_and_load("mlir", mlir, b"")?;
+        let exec_ptr = Box::into_raw(Box::new(PJRT_Executable::new(
+            core_loaded.executable.clone(),
+        )));
+        let loaded = PJRT_LoadedExecutable::new(core_loaded, exec_ptr, vec![std::ptr::null_mut()]);
+        assert_eq!(
+            loaded.default_memory_ptrs.as_slice(),
+            &[std::ptr::null_mut()]
+        );
+        let loaded_ptr = Box::into_raw(Box::new(loaded));
+        // SAFETY: `loaded_ptr` and its `executable_ptr` were allocated via `Box::into_raw` above.
+        unsafe {
+            crate::rust_ergonomic_api::libtpu_rs_executable_destroy(loaded_ptr);
+        }
+        Ok(())
     }
 }

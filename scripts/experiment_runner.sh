@@ -247,6 +247,9 @@ er_resolve_runtime_version() {
     return 0
   fi
   case "${_rrv_accel}" in
+    v7x-*|tpu7x-*|ct7x-*)
+      printf 'v2-alpha-tpuv7x\n'
+      ;;
     v6e-*|ct6e-*)
       printf 'v2-alpha-tpuv6e\n'
       ;;
@@ -815,6 +818,7 @@ er_discover_quota_candidates() {
     ER_DQC_EXP_SIZE="${ER_EXPLICIT_SIZE:-0}:${ER_ACCELERATOR_TYPE}:${ER_MACHINE_TYPE}" \
     ER_DQC_EXP_MODEL="${ER_EXPLICIT_MODEL:-0}:${ER_PROVISIONING_MODEL}" \
     ER_DQC_EXP_MODE="${ER_EXPLICIT_MODE:-0}:${ER_MODE}" \
+    ER_DQC_GEN_FILTER="${ER_DISCOVER_GENERATION:-}" \
     ER_DQC_RVER="${_dqc_rver}" \
     python3 - <<'PY'
 import json, os
@@ -825,13 +829,32 @@ exp_z_csv, exp_z_one, zones_csv = os.environ["ER_DQC_EXP_ZONES"].split(":", 2)
 exp_size_flag, req_accel, req_mtype = os.environ["ER_DQC_EXP_SIZE"].split(":", 2)
 exp_model_flag, req_model = os.environ["ER_DQC_EXP_MODEL"].split(":", 1)
 exp_mode_flag, req_mode = os.environ["ER_DQC_EXP_MODE"].split(":", 1)
+gen_filter = os.environ.get("ER_DQC_GEN_FILTER", "").strip().lower()
 req_rver = os.environ["ER_DQC_RVER"]
 
 allowed_zones = {z.strip() for z in zones_csv.split(",") if z.strip()} if (exp_z_csv == "1" or exp_z_one == "1") else None
 
+def matches_generation_filter(accel: str) -> bool:
+    if not gen_filter or gen_filter == "all":
+        return True
+    norm = gen_filter.replace("tpu", "").lstrip("-")
+    if norm in ("v7x", "7x", "ironwood"):
+        return accel.startswith(("v7x-", "tpu7x-"))
+    if norm in ("v6e", "6e", "trillium"):
+        return accel.startswith("v6e-")
+    if norm in ("v5e", "5e", "v5litepod"):
+        return accel.startswith(("v5litepod-", "v5e-"))
+    if norm in ("v5p", "5p"):
+        return accel.startswith("v5p-")
+    if norm in ("v4", "4"):
+        return accel.startswith("v4-")
+    return accel.startswith(f"{norm}-")
+
 def runtime_for(accel: str) -> str:
     if req_rver and req_rver != "auto":
         return req_rver
+    if accel.startswith(("v7x-", "tpu7x-")):
+        return "v2-alpha-tpuv7x"
     if accel.startswith("v6e-"):
         return "v2-alpha-tpuv6e"
     if accel.startswith(("v5litepod-", "v5e-")):
@@ -896,6 +919,8 @@ rows = []
 seen = set()
 
 def add_row(tier: str, mode: str, zone: str, size_spec: str, accel: str, model: str, quota: int) -> None:
+    if not matches_generation_filter(accel):
+        return
     if exp_mode_flag == "1" and req_mode in ("tpu-vm", "gce-instance") and mode != req_mode:
         return
     if allowed_zones is not None and zone not in allowed_zones:
@@ -938,6 +963,8 @@ for (mshort, zone), lim in sorted(zone_overrides.items()):
 
 # Tier 2: GDE Cloud Credits on tpu.googleapis.com across valid generation-specific Cloud TPU zones
 FAMILY_ZONES = [
+    ("tpu-v7x-preemptible", "SPOT", [("v7x-8", 8), ("v7x-4", 4), ("tpu7x-8", 8)], ["us-east5-a", "us-east5-b", "us-central1-b", "europe-west4-a"]),
+    ("tpu-v7x", "STANDARD", [("v7x-8", 8), ("v7x-4", 4), ("tpu7x-8", 8)], ["us-east5-a", "us-east5-b", "us-central1-b", "europe-west4-a"]),
     ("tpu-v6e-preemptible", "SPOT", [("v6e-4", 4), ("v6e-1", 1)], ["us-east1-d", "europe-west4-a", "us-east5-a", "us-east5-b", "us-central1-b", "asia-northeast1-b", "southamerica-west1-a"]),
     ("tpu-v6e", "STANDARD", [("v6e-4", 4), ("v6e-1", 1)], ["us-east1-d", "europe-west4-a", "us-east5-a", "us-east5-b", "us-central1-b", "asia-northeast1-b", "southamerica-west1-a"]),
     ("tpu-v5s-litepod-preemptible", "SPOT", [("v5litepod-4", 4), ("v5litepod-1", 1)], ["us-central1-a", "europe-west4-b", "us-west4-a", "us-west1-c", "us-east1-c", "us-east4-a", "asia-northeast1-b", "southamerica-west1-a"]),
@@ -989,7 +1016,13 @@ if isinstance(gce_regions, list):
             avail = int((q.get("limit", 0) or 0) - (q.get("usage", 0) or 0))
             if avail <= 0:
                 continue
-            if m == "PREEMPTIBLE_TPU_V6E":
+            if m == "PREEMPTIBLE_TPU_V7X":
+                for z in v6_zones:
+                    if avail >= 4: add_row("gde-gce", "gce-instance", z, "ct7x-standard-4t", "v7x-4", "SPOT", avail)
+            elif m == "TPU_V7X":
+                for z in v6_zones:
+                    if avail >= 4: add_row("gde-gce", "gce-instance", z, "ct7x-standard-4t", "v7x-4", "STANDARD", avail)
+            elif m == "PREEMPTIBLE_TPU_V6E":
                 for z in v6_zones:
                     if avail >= 4: add_row("gde-gce", "gce-instance", z, "ct6e-standard-4t", "v6e-4", "SPOT", avail)
                     add_row("gde-gce", "gce-instance", z, "ct6e-standard-1t", "v6e-1", "SPOT", avail)
@@ -3083,6 +3116,11 @@ er_action_diff_jax() {
   if [ "${ER_INCLUDE_LLM_SCALE:-0}" = '1' ]; then
     _dj_extra_flags="${_dj_extra_flags} --include-llm-scale --sparsecore-16m-output '${ER_REMOTE_ROOT}/results/sparsecore_16m_parity.json' --sku '${ER_ACCELERATOR_TYPE}'"
   fi
+  case "${ER_INCLUDE_IRONWOOD_MX:-0}:${ER_ACCELERATOR_TYPE}" in
+    1:*|*:v7x-*|*:tpu7x-*)
+      _dj_extra_flags="${_dj_extra_flags} --include-ironwood-mx"
+      ;;
+  esac
   _dj_cmd="set -e
 ${_dj_boot}
 mkdir -p '${ER_REMOTE_ROOT}/results'
@@ -3293,7 +3331,7 @@ if [ ! -x \"\${_py_bin}\" ] || ! \"\${_py_bin}\" -c 'import jax; assert tuple(in
     fi
     uv python install 3.12
     uv venv --clear --python 3.12 '${ER_REMOTE_ROOT}/.venv-jax'
-    uv pip install --python '${ER_REMOTE_ROOT}/.venv-jax/bin/python' numpy requests 'ml_dtypes>=0.5.0' 'jax[tpu]' -f https://storage.googleapis.com/jax-releases/libtpu_releases.html || uv pip install --python '${ER_REMOTE_ROOT}/.venv-jax/bin/python' numpy requests 'ml_dtypes>=0.5.0' 'jax==0.12.1' 'jaxlib==0.12.1' 'libtpu==0.0.53' -f https://storage.googleapis.com/jax-releases/libtpu_releases.html
+    uv pip install --python '${ER_REMOTE_ROOT}/.venv-jax/bin/python' numpy requests 'ml_dtypes>=0.5.0' 'jax[tpu]' -f https://storage.googleapis.com/jax-releases/libtpu_releases.html || uv pip install --python '${ER_REMOTE_ROOT}/.venv-jax/bin/python' numpy requests 'ml_dtypes>=0.5.0' 'jax==0.12.1' 'jaxlib==0.12.1' 'libtpu==0.0.54' -f https://storage.googleapis.com/jax-releases/libtpu_releases.html
   fi
 fi"
   er_exec_logged 'diff_pod_collectives_prep' "${_dpc_prep_cmd}"
@@ -3328,23 +3366,27 @@ import jax.numpy as jnp
 from jax import lax
 
 if os.environ.get(\"ER_POD_DISTRIBUTED\", \"1\") == \"1\":
-    try:
-        jax.distributed.initialize(initialization_timeout=180)
-    except Exception as _e0:
-        print(\"[pod-init] auto distributed init failed:\", _e0, file=sys.stderr)
-        _coord = os.environ.get(\"ER_POD_COORD_ADDR\", \"\").strip()
-        _n_procs = int(os.environ.get(\"ER_POD_NUM_PROCS\", \"0\"))
-        _proc_id = int(os.environ.get(\"ER_POD_PROC_ID\", \"0\"))
-        if _coord and _n_procs > 1:
-            try:
-                jax.distributed.initialize(
-                    coordinator_address=_coord,
-                    num_processes=_n_procs,
-                    process_id=_proc_id,
-                    initialization_timeout=180,
-                )
-            except Exception as _e1:
-                print(\"[pod-init] explicit distributed init failed:\", _e1, file=sys.stderr)
+    _coord = os.environ.get(\"ER_POD_COORD_ADDR\", \"\").strip()
+    _n_procs = int(os.environ.get(\"ER_POD_NUM_PROCS\", \"0\"))
+    _proc_id = int(os.environ.get(\"ER_POD_PROC_ID\", \"0\"))
+    if not _coord and os.environ.get(\"TPU_WORKER_HOSTNAMES\", \"\").strip():
+        _hosts = [h.strip() for h in os.environ[\"TPU_WORKER_HOSTNAMES\"].split(\",\") if h.strip()]
+        if len(_hosts) > 1:
+            _coord = f\"{_hosts[0]}:28476\"
+            _n_procs = len(_hosts)
+            _proc_id = int(os.environ.get(\"TPU_WORKER_ID\", \"0\"))
+    if _coord and _n_procs > 1:
+        jax.distributed.initialize(
+            coordinator_address=_coord,
+            num_processes=_n_procs,
+            process_id=_proc_id,
+            initialization_timeout=180,
+        )
+    else:
+        try:
+            jax.distributed.initialize(initialization_timeout=180)
+        except Exception as _e0:
+            print(\"[pod-init] auto distributed init failed:\", _e0, file=sys.stderr)
 
 devs = jax.devices(\"tpu\")
 local_devs = jax.local_devices()
@@ -3455,18 +3497,26 @@ Path(sys.argv[1]).write_text(json.dumps(out), encoding=\"utf-8\")
 '''
 
 def mesh_bounds_for_chips(c):
-    if c == 8:
-        return \"4,2,1\"
+    if c == 64:
+        return \"4,4,4\"
+    if c == 32:
+        return \"4,4,2\"
     if c == 16:
         return \"4,4,1\"
+    if c == 8:
+        return \"4,2,1\"
     if c == 4:
         return \"2,2,1\"
     return f\"{max(1, c)},1,1\"
 
-def run_pass(lib_override, target_chips=0, target_hosts=0):
+def run_pass(lib_override, target_chips=0, target_hosts=0, coord_port_offset=0):
     env = dict(os.environ)
     for k in (\"TPU_LIBRARY_PATH\", \"LIBTPU_LIBRARY_PATH\", \"PJRT_NAMES_TO_LIBRARY_PATHS\", \"PYTHONPATH\"):
         env.pop(k, None)
+    if coord_port_offset and env.get(\"ER_POD_COORD_ADDR\", \"\").strip():
+        _h_part, _, _p_part = env[\"ER_POD_COORD_ADDR\"].rpartition(\":\")
+        if _h_part and _p_part.isdigit():
+            env[\"ER_POD_COORD_ADDR\"] = f\"{_h_part}:{int(_p_part) + coord_port_offset}\"
     if lib_override:
         env[\"TPU_LIBRARY_PATH\"] = str(Path(lib_override).resolve())
         env[\"LIBTPU_LIBRARY_PATH\"] = str(Path(lib_override).resolve())
@@ -3495,7 +3545,10 @@ def run_pass(lib_override, target_chips=0, target_hosts=0):
             return None
         return json.loads(out_p.read_text(encoding=\"utf-8\"))
 
-og_pass = run_pass(None)
+og_pass = run_pass(None, coord_port_offset=0)
+if og_pass is None:
+    time.sleep(2.0)
+    og_pass = run_pass(None, coord_port_offset=17)
 if int(os.environ.get(\"ER_POD_PROC_ID\", \"0\")) > 0:
     sys.exit(0)
 target_c = int((og_pass or {}).get(\"chip_count\", 8))
@@ -3529,14 +3582,14 @@ if rs_pass is not None:
                 \"rs_bus_bw_gbs\": round(bus_bw_gbs, 2),
                 \"bypass_verified\": True,
                 \"max_abs_diff\": float(max_diff),
-                \"parity_passed\": bool(max_diff <= 2.5e-6),
+                \"parity_passed\": bool(max_diff <= 1.0e-6),
             })
     try:
         sys.path.insert(0, \"python\")
         import libtpu
         from libtpu.sdk import tpuz
         libtpu.configure_library_path(rs_lib)
-        merged_xsp = tpuz.merge_multihost_xspaces(
+        merged_xsp = tpuz.merge_multihost_xspace(
             pod_slice_id=1,
             host_ids=list(range(max(n_hosts, 1))),
             ptp_offsets_ns=[0 for _ in range(max(n_hosts, 1))],
@@ -3545,7 +3598,7 @@ if rs_pass is not None:
         )
         (res_dir / \"pod_xspace_merged.pb\").write_bytes(merged_xsp)
     except Exception as exc:
-        sys.stderr.write(f\"[diff-pod-collectives] merge_multihost_xspaces warn: {exc}\\n\")
+        sys.stderr.write(f\"[diff-pod-collectives] merge_multihost_xspace warn: {exc}\\n\")
 
 report = {
     \"hostname\": socket.gethostname(),
@@ -4010,6 +4063,9 @@ main_experiment_runner() {
       --subsuites) ER_SUBSUITES="$2"; shift 2 ;;
       --matrix=*) ER_MATRIX_CSV="${1#*=}"; shift ;;
       --matrix) ER_MATRIX_CSV="$2"; shift 2 ;;
+      --generation=*) ER_DISCOVER_GENERATION="${1#*=}"; shift ;;
+      --generation) ER_DISCOVER_GENERATION="$2"; shift 2 ;;
+      --include-ironwood-mx) ER_INCLUDE_IRONWOOD_MX='1'; shift ;;
       --include-llm-scale) ER_INCLUDE_LLM_SCALE='1'; shift ;;
       --with-frameworks) ER_WITH_FRAMEWORKS='1'; shift ;;
       --llm-hidden-dim=*) ER_LLM_HIDDEN_DIM="${1#*=}"; shift ;;

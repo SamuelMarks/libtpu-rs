@@ -1427,6 +1427,22 @@ def test_load_orbax_p2p_and_merge_multihost_xspaces_all_branches(tmp_path: Path)
     assert b"/host:0/" in merged_pb
     assert b"/host:1/" in merged_pb
 
+    with pytest.raises(libtpu.TpuError):
+        tpuz.merge_multihost_xspace(1, (), (), ())
+    with pytest.raises(libtpu.TpuError):
+        tpuz.merge_multihost_xspace(1, (0, 1), (0,), (b"", b""))
+    with pytest.raises(libtpu.TpuError):
+        tpuz.merge_multihost_xspace(1, (0, 1), (0, 200), (b"", b""), skew_budget_ns=50)
+    mr_64_pb = tpuz.merge_multihost_xspace(
+        4,
+        tuple(range(16)),
+        tuple((i % 9) - 4 for i in range(16)),
+        tuple(x0 if i == 0 else b"" for i in range(16)),
+        skew_budget_ns=50,
+    )
+    assert b"/ocs:CircuitSwitch" in mr_64_pb
+    assert b"/host:15/" in mr_64_pb
+
 
 def test_tpu_error_silicon_variant_tag_bijection() -> None:
     """Verifies `TpuError.silicon_variant_tag` maps all 8 real-silicon `LibTpuError` variants."""

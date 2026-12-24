@@ -2,6 +2,7 @@
 //!
 //! Implements `PJRT_AbiVersion_Extension`, `PJRT_Shardings_Extension`, and `PJRT_TpuExecutable_Extension`.
 
+#[allow(clippy::wildcard_imports)]
 use super::args::*;
 use super::dispatch_typed_extension_args;
 use crate::pjrt_helpers::{
@@ -539,8 +540,9 @@ pub unsafe extern "C" fn PJRT_AbiVersion_RuntimeCompatibleWithExecutable(
     }
 }
 
-/// Dual-layout (`48` B `OpenXLA` with deleter at `+40` / `48` B legacy with `extension_start` at `+8`)
-/// handler for [`PJRT_AbiVersion_RuntimeToProto`] and [`PJRT_AbiVersion_ExecutableToProto`].
+/// Dual-layout (`48` B `OpenXLA` with deleter at `+40` / `48` B legacy with `extension_start` at `+8`) handler for [`PJRT_AbiVersion_RuntimeToProto`] and
+///
+/// [`PJRT_AbiVersion_ExecutableToProto`].
 ///
 /// # Arguments
 ///
@@ -1147,7 +1149,7 @@ unsafe fn handle_tpu_executable_hlo_module_with_config(
                 use_spmd_partitioning: prog.num_partitions > 1,
                 ..libtpu_core::proto::HloModuleConfigProto::default()
             };
-            (prog.hlo_module_proto.clone(), cfg)
+            (prog.resolved_hlo_module_proto(), cfg)
         },
     );
     let encoded = libtpu_core::proto::HloModuleProtoWithConfig {

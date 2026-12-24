@@ -1,5 +1,6 @@
 //! `PJRT_TopologyDescription_*` C API entrypoints for TPU topology inspection and serialization.
 
+#[allow(clippy::wildcard_imports)]
 use super::*;
 
 /// Populates [`crate::pjrt_types::PJRT_TopologyDescription_Create_Args`].

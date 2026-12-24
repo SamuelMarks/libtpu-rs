@@ -886,3 +886,13 @@ def test_tpu7x_ironwood_fp4_mxfp8_pallas_mosaic_differential(tmp_path: Path) -> 
     res = json.loads(out_json.read_text(encoding="utf-8"))
     assert res["shape"] == [4, 4]
     assert float(res["max_diff"]) <= 5.0e-5
+
+
+def test_emulated_tpu_pre_quota_bug_catchers_suite() -> None:
+    """Verifies all 5 pre-quota real-TPU bug-detection checks catch errors deterministically."""
+    from scripts import virtual_tpu_cpu_benchmarks as vbench
+
+    results = vbench.run_pre_quota_bug_catchers()
+    assert len(results) == 5
+    failed = [r for r in results if not r["passed"]]
+    assert not failed, f"Pre-quota bug catchers failed: {failed}"

@@ -88,11 +88,11 @@ struct PooledBoxSlot<T>(Box<std::mem::MaybeUninit<T>>);
 
 thread_local! {
     /// Per-thread slab free-list of uninitialized `PJRT_Buffer` heap allocations.
-    static TLS_PJRT_BUFFER_SLAB: std::cell::RefCell<Vec<PooledBoxSlot<PJRT_Buffer>>> =
+    pub(super) static TLS_PJRT_BUFFER_SLAB: std::cell::RefCell<Vec<PooledBoxSlot<PJRT_Buffer>>> =
         const { std::cell::RefCell::new(Vec::new()) };
 
     /// Per-thread slab free-list of uninitialized `PJRT_Event` heap allocations.
-    static TLS_PJRT_EVENT_SLAB: std::cell::RefCell<Vec<PooledBoxSlot<PJRT_Event>>> =
+    pub(super) static TLS_PJRT_EVENT_SLAB: std::cell::RefCell<Vec<PooledBoxSlot<PJRT_Event>>> =
         const { std::cell::RefCell::new(Vec::new()) };
 }
 
@@ -170,10 +170,17 @@ pub(crate) fn alloc_pooled_pjrt_event(event: PJRT_Event) -> *mut PJRT_Event {
 /// # Safety
 ///
 /// `event` must be a valid, uniquely owned heap-allocated `PJRT_Event*`.
-pub(crate) unsafe fn recycle_pooled_pjrt_event(event: *mut PJRT_Event) {
-    // SAFETY: `MaybeUninit<PJRT_Event>` is `#[repr(transparent)]` over `PJRT_Event` and `event` is uniquely owned.
-    let mut slot = unsafe { Box::from_raw(event.cast::<std::mem::MaybeUninit<PJRT_Event>>()) };
-    // SAFETY: `event` points to an initialized `PJRT_Event` which we drop exactly once.
+pub unsafe fn recycle_pooled_pjrt_event(event: *mut PJRT_Event) {
+    // SAFETY: Caller guarantees `event` is a valid, uniquely owned heap-allocated `PJRT_Event*`.
+    let unparked = match unsafe {
+        crate::pjrt_event_slab::global_lock_free_pjrt_event_slab().try_recycle_ready(event)
+    } {
+        Ok(()) => return,
+        Err(ptr) => ptr,
+    };
+    // SAFETY: `MaybeUninit<PJRT_Event>` is `#[repr(transparent)]` over `PJRT_Event` and `unparked` is uniquely owned.
+    let mut slot = unsafe { Box::from_raw(unparked.cast::<std::mem::MaybeUninit<PJRT_Event>>()) };
+    // SAFETY: `unparked` points to an initialized `PJRT_Event` which we drop exactly once.
     unsafe {
         ptr::drop_in_place(slot.assume_init_mut());
     }
@@ -200,6 +207,11 @@ pub fn pooled_handle_slab_counts() -> (usize, usize) {
 /// Allocates a pooled, immediately completed [`PJRT_Event`].
 #[must_use]
 pub(crate) fn box_ready_event() -> *mut PJRT_Event {
+    if let Some(reused) =
+        crate::pjrt_event_slab::global_lock_free_pjrt_event_slab().try_checkout_ready()
+    {
+        return reused;
+    }
     alloc_pooled_pjrt_event(PJRT_Event {
         inner: libtpu_core::pjrt::PjrtCoreEvent::ready_ok(),
     })
@@ -804,8 +816,9 @@ fn live_c_byte_bufs() -> &'static parking_lot::Mutex<std::collections::BTreeMap<
     LIVE_C_BYTE_BUFS.get_or_init(|| parking_lot::Mutex::new(std::collections::BTreeMap::new()))
 }
 
-/// Allocates a binary-safe heap byte buffer preserving embedded `0x00` and `0x80..=0xFF` bytes
-/// verbatim while appending a trailing `0x00` sentinel for C-string callers (`TpuConfigurationApi_FreeCharArray`).
+/// Allocates a binary-safe heap byte buffer preserving embedded `0x00` and `0x80..=0xFF` bytes verbatim while appending a trailing `0x00` sentinel for C-string callers
+///
+/// (`TpuConfigurationApi_FreeCharArray`).
 ///
 /// # Arguments
 ///
@@ -855,9 +868,9 @@ fn live_typed_handles()
     LIVE_TYPED_HANDLES.get_or_init(|| parking_lot::Mutex::new(std::collections::BTreeSet::new()))
 }
 
-/// Fast atomic count of registered `PJRT_Event` handles in [`LIVE_TYPED_HANDLES`] so synchronous
-/// [`PJRT_Event_Destroy`](crate::pjrt_error_api::PJRT_Event_Destroy) avoids locking [`LIVE_TYPED_HANDLES`]
-/// when no cross-host async `PJRT_Event` handles are active.
+/// Fast atomic count of registered `PJRT_Event` handles in [`LIVE_TYPED_HANDLES`] so synchronous [`PJRT_Event_Destroy`](crate::pjrt_error_api::PJRT_Event_Destroy) avoids
+///
+/// locking [`LIVE_TYPED_HANDLES`] when no cross-host async `PJRT_Event` handles are active.
 static LIVE_REGISTERED_EVENT_COUNT: std::sync::atomic::AtomicUsize =
     std::sync::atomic::AtomicUsize::new(0);
 
@@ -1061,6 +1074,7 @@ static XLA_PLUGIN_ATTRIBUTES: std::sync::OnceLock<[crate::pjrt_types::PJRT_Named
     std::sync::OnceLock::new();
 
 /// Returns the canonical 3-element XLA plugin attributes array matching `GetXlaPluginCAttributes()` in `0.0.54` `libtpu.so`:
+///
 /// `xla_version = 2`, `stablehlo_current_version = [1, 27, 1]`, and `stablehlo_minimum_version = [0, 9, 0]`.
 #[must_use]
 pub(crate) fn global_xla_plugin_attributes() -> &'static [crate::pjrt_types::PJRT_NamedValue; 3] {
@@ -1105,6 +1119,7 @@ unsafe impl Send for crate::pjrt_types::PJRT_NamedValue {}
 #[cfg(test)]
 #[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
+    #[allow(clippy::wildcard_imports)]
     use super::*;
 
     unsafe fn unwind_pjrt_invoker(
@@ -1202,7 +1217,7 @@ mod tests {
             None,
         )?;
         let mut buf_ptrs = Vec::with_capacity(MAX_TLS_POOL_HANDLES + 4);
-        let mut ev_ptrs = Vec::with_capacity(MAX_TLS_POOL_HANDLES + 4);
+        let mut ev_ptrs = Vec::with_capacity(MAX_TLS_POOL_HANDLES + 80);
         for _ in 0..(MAX_TLS_POOL_HANDLES + 4) {
             let core_buf = client.buffer_from_host(
                 libtpu_core::types::DeviceId(0),
@@ -1214,7 +1229,11 @@ mod tests {
                 ptr::null_mut(),
                 ptr::null_mut(),
             )));
-            ev_ptrs.push(box_ready_event());
+        }
+        for _ in 0..(MAX_TLS_POOL_HANDLES + 80) {
+            ev_ptrs.push(alloc_pooled_pjrt_event(PJRT_Event {
+                inner: libtpu_core::pjrt::PjrtCoreEvent::ready_ok(),
+            }));
         }
         // SAFETY: Every pointer in `buf_ptrs` and `ev_ptrs` was uniquely allocated above.
         unsafe {
@@ -1228,6 +1247,15 @@ mod tests {
         let (buf_cnt, ev_cnt) = pooled_handle_slab_counts();
         assert_eq!(buf_cnt, MAX_TLS_POOL_HANDLES);
         assert_eq!(ev_cnt, MAX_TLS_POOL_HANDLES);
+
+        let reused_ev = alloc_pooled_pjrt_event(PJRT_Event {
+            inner: libtpu_core::pjrt::PjrtCoreEvent::ready_ok(),
+        });
+        assert!(!reused_ev.is_null());
+        // SAFETY: `reused_ev` was just allocated by `alloc_pooled_pjrt_event`.
+        unsafe {
+            recycle_pooled_pjrt_event(reused_ev);
+        }
 
         // Phase 6 §9.2: Exercise `dispatch_pjrt_status_once` / `dispatch_pjrt_status_dyn` (`Ok`, `Err`, and panic!)
         assert!(dispatch_pjrt_status_once(|| Ok(())).is_null());

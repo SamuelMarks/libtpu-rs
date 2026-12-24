@@ -2,6 +2,7 @@
 //!
 //! Exports `TpuUtil_*`, `TpuTopology_*`, `TpuCoreLocation_*`, `TpuHostLocation_*`, and `TpuMeshState_*`.
 
+#[allow(clippy::wildcard_imports)]
 use super::*;
 
 /// Applies `/sys/bus/pci/devices` hardware topology defaults to `effective_cfg` when neither
@@ -1062,6 +1063,7 @@ pub unsafe extern "C" fn TpuTopology_HostLocations(
 #[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
     //! Unit tests for sysfs topology default application branches.
+    #[allow(clippy::wildcard_imports)]
     use super::*;
 
     /// Verifies all environment-override and sysfs directory branches in [`apply_default_sysfs_topology_if_unconfigured`].

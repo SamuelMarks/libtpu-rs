@@ -1,4 +1,5 @@
 //! Phase 5 unit and integration tests covering optical ICI hardware RDMA, physical `SparseCore` V2/V3
+//!
 //! silicon dispatch across all 19 gradient optimizers, and `TpuScheduleAutotuner` / VMEM pipelining.
 
 #![allow(clippy::too_many_lines)]
@@ -38,8 +39,9 @@ use crate::types::{
 use parking_lot::Mutex;
 use std::sync::Arc;
 
-/// Verifies optical ICI switch CSR table encoding, port link-health telemetry polling, live BFS
-/// fault-bypass re-routing, and hardware `PufferfishOpticalDmaDescriptor` RDMA ring emission.
+/// Verifies optical ICI switch CSR table encoding, port link-health telemetry polling, live BFS fault-bypass re-routing,
+///
+/// and hardware `PufferfishOpticalDmaDescriptor` RDMA ring emission.
 #[test]
 fn test_phase5_optical_ici_switch_csrs_health_reroute_and_rdma_programs() -> LibTpuResult<()> {
     let mut router = DeadlockFreeIciRouter::new(TpuGeneration::V4, ChipCoordinates::new(4, 4, 8));
@@ -229,9 +231,9 @@ fn test_phase5_optical_ici_switch_csrs_health_reroute_and_rdma_programs() -> Lib
     Ok(())
 }
 
-/// Verifies native zero-`f64` collective reductions (`F32`, `Bf16`, `S32`, `U32`),
-/// `VirtualIciTorusFabric::execute_optical_rdma_ring_program`, and pooled `PinnedDmaBuffer`
-/// framing in `MegaScaleMultiSocketTransport`.
+/// Verifies native zero-`f64` collective reductions (`F32`, `Bf16`, `S32`, `U32`), `VirtualIciTorusFabric::execute_optical_rdma_ring_program`,
+///
+/// and pooled `PinnedDmaBuffer` framing in `MegaScaleMultiSocketTransport`.
 #[test]
 fn test_phase5_native_collectives_virtual_fabric_and_megascale_pinned_pool() -> LibTpuResult<()> {
     for et in [
@@ -388,8 +390,9 @@ fn test_phase5_native_collectives_virtual_fabric_and_megascale_pinned_pool() -> 
     Ok(())
 }
 
-/// Verifies `SparseCore` raw `F32`/`BF16` row gather & scatter, `ArchitecturalBitStreamEngine` V2/V3
-/// `SparseCore` stream execution, and `SparseCoreTensorCoreSyncPipeline` across all 19 optimizers.
+/// Verifies `SparseCore` raw `F32`/`BF16` row gather & scatter, `ArchitecturalBitStreamEngine` V2/V3 `SparseCore` stream execution,
+///
+/// and `SparseCoreTensorCoreSyncPipeline` across all 19 optimizers.
 #[test]
 fn test_phase5_sparsecore_raw_rows_and_all_19_optimizers_handshake() -> LibTpuResult<()> {
     assert_eq!(
@@ -746,8 +749,8 @@ fn test_phase5_sparsecore_raw_rows_and_all_19_optimizers_handshake() -> LibTpuRe
 }
 
 /// Verifies `LinuxDeviceHal` optical ICI switch CSR programming, link-health polling + live rerouting,
-/// physical `SparseCore` V2/V3 `HBM_IMEM_SPARSECORE_BASE` + `SC0..SC3` dispatch, `LatencyHidingSchedulerPass`,
-/// and `SwingModuloPipeliner::pipeline_multi_tile_mxu_dma_loop`.
+///
+/// physical `SparseCore` V2/V3 `HBM_IMEM_SPARSECORE_BASE` + `SC0..SC3` dispatch, `LatencyHidingSchedulerPass`, and `SwingModuloPipeliner::pipeline_multi_tile_mxu_dma_loop`.
 #[test]
 fn test_phase5_linux_hal_ici_sparsecore_and_latency_pipeliner() -> LibTpuResult<()> {
     let mut cfg = TpuInitConfig::default();
@@ -1288,10 +1291,9 @@ ENTRY %main (a: f32[2,2], b: f32[2,2]) -> f32[2,2] {
     Ok(())
 }
 
-/// Phase 4 verification covering `SparseCoreEmbeddingUpdateFusionPass` (probed-row clone elision +
-/// full-table donation), `EmbeddingScatterBoundsError` bounds validation, parallel typed
-/// `eval_gather`/`eval_scatter`, optical `SerDes` PCS/PMA link-training (`OpticalSerdesTrainingTimeout`),
-/// and live `IciLinkHealthFlags` -> BFS reroute + `Stepwatch` stall summary + `MegascaleErrorDigestEvent`.
+/// Phase 4 verification covering `SparseCoreEmbeddingUpdateFusionPass` (probed-row clone elision + full-table donation), `EmbeddingScatterBoundsError` bounds validation,
+///
+/// parallel typed `eval_gather`/`eval_scatter`, optical `SerDes` PCS/PMA link-training (`OpticalSerdesTrainingTimeout`), and live `IciLinkHealthFlags` -> BFS reroute + `Stepwatch` stall summary + `MegascaleErrorDigestEvent`.
 #[test]
 fn test_phase4_sparsecore_embedding_fusion_bounds_serdes_and_ici_diagnostics() -> LibTpuResult<()> {
     // 1. Probed-row `SparseCoreEmbeddingUpdateFusionPass` (`#106`-style scatter -> gather -> column slice)
@@ -1435,9 +1437,9 @@ module @sc_probed_adagrad {
     Ok(())
 }
 
-/// Phase 5 verification covering XLA-TPU VPU `vfma.bf16 -> f32` promotion (`bf16_cast_and_arith`),
-/// zero-allocation `u64` key-index `argsort`, multi-threaded `Threefry2x32` PRNG (`>= 65,536` elems),
-/// `PjrtCoreBuffer` inline `SmallVec<[u8; 64]>` small-tensor storage, and `.lrodata` CSR/FDS compression.
+/// Phase 5 verification covering XLA-TPU VPU `vfma.bf16 -> f32` promotion (`bf16_cast_and_arith`), zero-allocation `u64` key-index `argsort`,
+///
+/// multi-threaded `Threefry2x32` PRNG (`>= 65,536` elems), `PjrtCoreBuffer` inline `SmallVec<[u8; 64]>` small-tensor storage, and `.lrodata` CSR/FDS compression.
 #[test]
 fn test_phase5_bf16_fma_argsort_parallel_threefry_inline_buffer_and_csr_brotli() -> LibTpuResult<()>
 {

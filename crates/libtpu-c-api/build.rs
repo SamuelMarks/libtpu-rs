@@ -1,4 +1,5 @@
 //! Build script for `libtpu-c-api` configuring drop-in dynamic linker metadata
+//!
 //! (`DT_SONAME = libtpu.so` on Linux/ELF, `LC_ID_DYLIB = @rpath/libtpu.dylib` on macOS) and
 //! deterministic cross-platform symbol export lists (`--version-script`, `-exported_symbols_list`, `/DEF`).
 
@@ -103,6 +104,28 @@ fn write_export_manifests(
     Ok((map_path, sym_path, def_path))
 }
 
+/// Resolves `rustup`'s bundled `<sysroot>/lib/rustlib/<host>/bin/gcc-ld` directory containing
+/// `ld.lld` when `/usr/bin/ld.lld` is not installed system-wide.
+fn resolve_rustup_gcc_ld_dir() -> Option<PathBuf> {
+    let rustc = std::env::var("RUSTC").unwrap_or_else(|_| String::from("rustc"));
+    let host = std::env::var("HOST").ok()?;
+    let output = std::process::Command::new(rustc)
+        .args(["--print", "sysroot"])
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let sysroot = String::from_utf8(output.stdout).ok()?;
+    let gcc_ld_dir = PathBuf::from(sysroot.trim())
+        .join("lib")
+        .join("rustlib")
+        .join(host)
+        .join("bin")
+        .join("gcc-ld");
+    gcc_ld_dir.join("ld.lld").is_file().then_some(gcc_ld_dir)
+}
+
 /// Entrypoint for `libtpu-c-api` `cargo` build script execution.
 ///
 /// # Errors
@@ -146,6 +169,10 @@ fn main() -> io::Result<()> {
                 println!("cargo:rustc-cdylib-link-arg=-Wl,-O2");
                 println!("cargo:rustc-cdylib-link-arg=-Wl,--strip-all");
                 if Path::new("/usr/bin/ld.lld").is_file() {
+                    println!("cargo:rustc-cdylib-link-arg=-fuse-ld=lld");
+                    println!("cargo:rustc-cdylib-link-arg=-Wl,--icf=all");
+                } else if let Some(gcc_ld_dir) = resolve_rustup_gcc_ld_dir() {
+                    println!("cargo:rustc-cdylib-link-arg=-B{}", gcc_ld_dir.display());
                     println!("cargo:rustc-cdylib-link-arg=-fuse-ld=lld");
                     println!("cargo:rustc-cdylib-link-arg=-Wl,--icf=all");
                 }

@@ -27,27 +27,41 @@ pub(crate) static TEST_GLOBAL_COMPILER_LOCK: parking_lot::Mutex<()> = parking_lo
 
 pub mod extensions;
 /// Legacy TensorFlow TPU C API entrypoints.
+///
 pub mod legacy_tf_api;
 /// Clean-room `LD_PRELOAD` kernel `ioctl`, BAR0/BAR2 MMIO, and DMA ring trace interposer state machine.
+///
 pub mod mmio_trace_interposer;
 /// PJRT buffer, copy-to-device stream, and async transfer manager C API entrypoints.
+///
 pub mod pjrt_buffer_api;
 /// PJRT client, topology description, and execution context C API entrypoints.
+///
 pub mod pjrt_client_api;
 /// PJRT device, device description, and memory space C API entrypoints.
+///
 pub mod pjrt_device_api;
 /// PJRT error, plugin initialization, and event C API entrypoints.
+///
 pub mod pjrt_error_api;
+/// Cross-thread lock-free `PJRT_Event` completion handle pool (`LockFreePjrtEventSlab`).
+///
+pub mod pjrt_event_slab;
 /// PJRT executable and loaded executable C API entrypoints.
+///
 pub mod pjrt_executable_api;
 /// Shared PJRT and `LibtpuSdk` FFI dispatchers and helpers.
+///
 pub mod pjrt_helpers;
 pub mod pjrt_types;
 /// `PJRT_Api` static vtable assembly and `GetPjrtApi` entrypoint.
+///
 pub mod pjrt_vtable;
 /// Ergonomic `libtpu_rs_*` C/C++/Python FFI helper entrypoints.
+///
 pub mod rust_ergonomic_api;
 /// `LibtpuSdk_Api` (`tpumonitoring`, `tpuz`, `debug`, `slice`) C API entrypoints.
+///
 pub mod sdk_api;
 pub mod tpu_driver_types;
 

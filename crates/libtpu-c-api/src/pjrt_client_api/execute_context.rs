@@ -1,5 +1,6 @@
 //! `PJRT_ExecuteContext_*` C API entrypoints for execution context creation and destruction.
 
+#[allow(clippy::wildcard_imports)]
 use super::*;
 
 /// Populates [`crate::pjrt_types::PJRT_ExecuteContext_Create_Args`].

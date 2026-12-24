@@ -44,6 +44,28 @@ fn write_py_export_manifests(out_dir: &Path) -> io::Result<(PathBuf, PathBuf, Pa
     Ok((map_path, sym_path, def_path))
 }
 
+/// Resolves `rustup`'s bundled `<sysroot>/lib/rustlib/<host>/bin/gcc-ld` directory containing
+/// `ld.lld` when `/usr/bin/ld.lld` is not installed system-wide.
+fn resolve_rustup_gcc_ld_dir() -> Option<PathBuf> {
+    let rustc = std::env::var("RUSTC").unwrap_or_else(|_| String::from("rustc"));
+    let host = std::env::var("HOST").ok()?;
+    let output = std::process::Command::new(rustc)
+        .args(["--print", "sysroot"])
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let sysroot = String::from_utf8(output.stdout).ok()?;
+    let gcc_ld_dir = PathBuf::from(sysroot.trim())
+        .join("lib")
+        .join("rustlib")
+        .join(host)
+        .join("bin")
+        .join("gcc-ld");
+    gcc_ld_dir.join("ld.lld").is_file().then_some(gcc_ld_dir)
+}
+
 /// Emits platform linker flags for `libtpu-py` `cdylib` extension targets.
 ///
 /// # Errors
@@ -53,11 +75,13 @@ fn main() -> io::Result<()> {
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rerun-if-env-changed=CARGO_CFG_TARGET_OS");
     println!("cargo:rerun-if-env-changed=CARGO_LLVM_COV");
+    println!("cargo:rerun-if-env-changed=PROFILE");
 
     let out_dir = PathBuf::from(std::env::var("OUT_DIR").unwrap_or_default());
     let (map_path, sym_path, def_path) = write_py_export_manifests(&out_dir)?;
     let target_os = std::env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
     let target_env = std::env::var("CARGO_CFG_TARGET_ENV").unwrap_or_default();
+    let profile = std::env::var("PROFILE").unwrap_or_default();
     let under_llvm_cov = std::env::var_os("CARGO_LLVM_COV").is_some();
 
     if target_os == "linux" || target_os == "android" {
@@ -67,6 +91,18 @@ fn main() -> io::Result<()> {
                 map_path.display()
             );
             println!("cargo:rustc-cdylib-link-arg=-Wl,--gc-sections");
+            if profile == "release" {
+                println!("cargo:rustc-cdylib-link-arg=-Wl,-O2");
+                println!("cargo:rustc-cdylib-link-arg=-Wl,--strip-all");
+                if Path::new("/usr/bin/ld.lld").is_file() {
+                    println!("cargo:rustc-cdylib-link-arg=-fuse-ld=lld");
+                    println!("cargo:rustc-cdylib-link-arg=-Wl,--icf=all");
+                } else if let Some(gcc_ld_dir) = resolve_rustup_gcc_ld_dir() {
+                    println!("cargo:rustc-cdylib-link-arg=-B{}", gcc_ld_dir.display());
+                    println!("cargo:rustc-cdylib-link-arg=-fuse-ld=lld");
+                    println!("cargo:rustc-cdylib-link-arg=-Wl,--icf=all");
+                }
+            }
         }
     } else if target_os == "macos" {
         println!("cargo:rustc-cdylib-link-arg=-Wl,-undefined,dynamic_lookup");

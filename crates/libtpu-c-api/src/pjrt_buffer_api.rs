@@ -1,12 +1,16 @@
 //! PJRT buffer, copy-to-device stream, and async host-to-device transfer manager C API entrypoints.
 
 /// `PJRT_AsyncHostToDeviceTransferManager_*` C API entrypoints for batched asynchronous H2D transfers.
+///
 pub mod async_transfer;
 /// `PJRT_Buffer_*` C API entrypoints for buffer metadata, host/device/memory copies, and lifecycle.
+///
 pub mod buffer;
 /// `PJRT_CopyToDeviceStream_*` C API entrypoints for streaming host-to-device transfers.
+///
 pub mod stream;
 
+#[allow(clippy::wildcard_imports)]
 use super::*;
 
 pub use async_transfer::*;
@@ -23,6 +27,7 @@ pub use stream::*;
 )]
 #[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
+    #[allow(clippy::wildcard_imports)]
     use super::*;
     use crate::pjrt_client_api::{
         PJRT_Client_BufferFromHostBuffer, PJRT_Client_Create, PJRT_Client_CreateAliasBuffer,
@@ -37,6 +42,7 @@ mod tests {
     use libtpu_core::pjrt::PjrtCoreAsyncTransferManager;
 
     #[test]
+    #[allow(clippy::too_many_lines)]
     fn test_pjrt_buffer_stream_and_async_transfer_manager_api() {
         // SAFETY: Testing PJRT buffer, copy-to-device stream, and async transfer manager entrypoints.
         unsafe {

@@ -7,6 +7,9 @@
 //! - [`regalloc`]: [`LloRegisterAllocator`] over `SREG`, `VREG`, `MREG`, `PREG`, and `SyncFlag` banks with `VMEM`/`SMEM` spill splicing.
 //! - [`packer`]: [`LloVliwBundlePacker`] grouping independent micro-ops into multi-slot [`LloBundle`]s with NOP stall compression.
 
+#[allow(clippy::wildcard_imports, unused_imports)]
+use super::*;
+
 pub mod ir;
 pub mod isel;
 pub mod packer;

@@ -16,14 +16,18 @@ use super::parser::classify_ast_operation;
 use crate::types::{ElementType, TpuGeneration, VpuDenormalFlushMode};
 use std::collections::BTreeMap;
 
+/// Direct hardware EUP folding for `@mhlo.erf` / `@mhlo.erfc` and MLIR C++ `erfc` Chebyshev graphs.
+///
+mod erfc_eup_rewriter;
+
 /// Monotonic SSA temporary counter used during `chlo` -> `stablehlo` multi-op expansion.
 #[derive(Debug, Default)]
 struct ChloExpansionBuilder {
     /// Next unique synthetic SSA index.
     next_id: usize,
-    /// When `true`, lowers transcendental `chlo` ops (`erf`, `erfc`, `erf_inv`, `sinh`, `cosh`,
-    /// `asinh`, `acosh`, `atanh`, `asin`, `acos`, `atan`) directly to hardware EUP [`TpuOpCode`]s
-    /// instead of multi-op Chebyshev/algebraic expansions.
+    /// When `true`, lowers transcendental `chlo` ops (`erf`, `erfc`, `erf_inv`, `sinh`, `cosh`, `asinh`, `acosh`, `atanh`, `asin`, `acos`,
+    ///
+    /// `atan`) directly to hardware EUP [`TpuOpCode`]s instead of multi-op Chebyshev/algebraic expansions.
     direct_eup_lowering: bool,
 }
 
@@ -1224,6 +1228,9 @@ pub fn decompose_chlo_module_with_mode(module: &mut AstModule, direct_eup_loweri
     };
     for func in &mut module.functions {
         builder.decompose_region(&mut func.body);
+        if direct_eup_lowering {
+            erfc_eup_rewriter::fold_portable_artifact_erf_erfc_in_region(&mut func.body);
+        }
     }
     if !module.top_level_operations.is_empty() {
         let old_top = std::mem::take(&mut module.top_level_operations);
@@ -1242,8 +1249,9 @@ pub fn decompose_chlo_module_with_mode(module: &mut AstModule, direct_eup_loweri
 /// CHLO and custom Pallas Mosaic VPU operations (`mhlo.vpu_denormal_flush_mode`).
 pub const VPU_DENORMAL_FLUSH_MODE_ATTR_KEY: &str = "mhlo.vpu_denormal_flush_mode";
 
-/// Legalizes `chlo.*` operations and stamps custom Pallas Mosaic / EUP transcendental operations
-/// in `module` with `generation`'s architectural [`VpuDenormalFlushMode`] (`v2`–`v7x`).
+/// Legalizes `chlo.*` operations and stamps custom Pallas Mosaic / EUP transcendental operations in `module` with `generation`'s architectural [`VpuDenormalFlushMode`]
+///
+/// (`v2`–`v7x`).
 ///
 /// # Arguments
 ///
@@ -1326,11 +1334,13 @@ pub fn decompose_chlo_module(module: &mut AstModule) {
 #[cfg(test)]
 #[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
+    #[allow(clippy::wildcard_imports)]
     use super::*;
     use crate::compiler::parser::parse_mlir_ast_module;
     use crate::error::LibTpuResult;
 
     #[test]
+    #[allow(clippy::too_many_lines)]
     fn test_portable_algebraic_expansion_of_transcendental_chlo_and_stablehlo_ops()
     -> LibTpuResult<()> {
         let mlir = r"

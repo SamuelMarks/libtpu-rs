@@ -1,5 +1,6 @@
 //! `PJRT_CopyToDeviceStream_*` C API entrypoints for streaming host-to-device transfers.
 
+#[allow(clippy::wildcard_imports)]
 use super::*;
 
 /// Populates [`crate::pjrt_types::PJRT_CopyToDeviceStream_Destroy_Args`].

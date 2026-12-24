@@ -1,5 +1,6 @@
 //! PJRT Profiler (`PJRT_Profiler_Extension`) and `PLUGIN_Profiler_Api` (`104`-byte `0.0.54`) entrypoints.
 
+#[allow(clippy::wildcard_imports)]
 use super::args::*;
 use super::{dispatch_typed_extension_args, dispatch_typed_fallible_extension_args};
 use crate::pjrt_helpers::{borrow_live_handle, box_registered_handle, take_live_handle};

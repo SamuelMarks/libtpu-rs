@@ -868,6 +868,16 @@ ExecutionBackend Client::execution_backend() const noexcept {
   return static_cast<ExecutionBackend>(raw_prov);
 }
 
+Result<HostSimdCapabilities> Client::host_simd_capabilities() const noexcept {
+  if (handle_ == nullptr) {
+    return Result<HostSimdCapabilities>(
+        Status(LibTpuCStatus{3, nullptr}, "Client is null"));
+  }
+  HostSimdCapabilities caps{};
+  (void)libtpu_rs_query_host_simd_capabilities(&caps);
+  return Result<HostSimdCapabilities>(caps);
+}
+
 PJRT_Client *Client::raw() const noexcept { return handle_; }
 
 Profiler::Profiler() noexcept : handle_(nullptr), status_(TpuStatus_New()) {
@@ -951,6 +961,48 @@ Result<std::vector<std::byte>> Profiler::merge_multihost_xspaces(
   query_args.out_bytes = reinterpret_cast<uint8_t *>(merged.data());
   query_args.max_out_len = merged.size();
   (void)libtpu_rs_merge_multihost_xspace_pb(&query_args);
+  return Result<std::vector<std::byte>>(
+      static_cast<std::vector<std::byte> &&>(merged));
+}
+
+Result<std::vector<std::byte>> Profiler::merge_multihost_xspace(
+    uint32_t pod_slice_id, uint64_t skew_budget_ns,
+    std::span<const uint32_t> host_ids, std::span<const int64_t> ptp_offsets_ns,
+    std::span<const std::span<const std::byte>> xspace_blobs) noexcept {
+  if (host_ids.empty() || host_ids.size() != ptp_offsets_ns.size() ||
+      host_ids.size() != xspace_blobs.size()) {
+    return Result<std::vector<std::byte>>(
+        Status(LibTpuCStatus{static_cast<int32_t>(ErrorCode::InvalidArgument),
+                             nullptr},
+               "merge_multihost_xspace requires non-empty equal-length spans"));
+  }
+  std::vector<const uint8_t *> ptrs(xspace_blobs.size(), nullptr);
+  std::vector<size_t> lens(xspace_blobs.size(), 0);
+  for (size_t i = 0; i < xspace_blobs.size(); ++i) {
+    ptrs[i] = reinterpret_cast<const uint8_t *>(xspace_blobs[i].data());
+    lens[i] = xspace_blobs[i].size();
+  }
+  size_t required_len = 0;
+  LibTpuMultiHostXSpaceMergeArgs query_args{
+      sizeof(LibTpuMultiHostXSpaceMergeArgs),
+      pod_slice_id,
+      static_cast<uint32_t>(host_ids.size()),
+      skew_budget_ns,
+      host_ids.data(),
+      ptp_offsets_ns.data(),
+      ptrs.data(),
+      lens.data(),
+      nullptr,
+      0,
+      &required_len};
+  LibTpuCStatus q_st = libtpu_rs_merge_multihost_xspace(&query_args);
+  if (q_st.code != 0) {
+    return Result<std::vector<std::byte>>(Status(q_st, ""));
+  }
+  std::vector<std::byte> merged(required_len);
+  query_args.out_bytes = reinterpret_cast<uint8_t *>(merged.data());
+  query_args.max_out_len = merged.size();
+  (void)libtpu_rs_merge_multihost_xspace(&query_args);
   return Result<std::vector<std::byte>>(
       static_cast<std::vector<std::byte> &&>(merged));
 }
@@ -2692,6 +2744,12 @@ query_hardware_sensor_telemetry(uint32_t device_id) noexcept {
     return Result<HardwareSensorTelemetry>(static_cast<Status &&>(st));
   }
   return Result<HardwareSensorTelemetry>(snap);
+}
+
+Result<HostSimdCapabilities> query_host_simd_capabilities() noexcept {
+  HostSimdCapabilities caps{};
+  (void)libtpu_rs_query_host_simd_capabilities(&caps);
+  return Result<HostSimdCapabilities>(caps);
 }
 
 } // namespace libtpu

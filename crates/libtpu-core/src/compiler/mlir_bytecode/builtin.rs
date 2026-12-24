@@ -284,6 +284,7 @@ impl BuiltinCustomType {
     /// # Arguments
     ///
     /// * `writer` - Destination [`DialectBytecodeWriter`].
+    #[allow(clippy::too_many_lines)]
     pub fn encode(&self, writer: &mut DialectBytecodeWriter) {
         match self {
             Self::Integer { width, signedness } => {
@@ -387,6 +388,7 @@ impl BuiltinCustomType {
     ///
     /// Returns [`LibTpuError::MlirBytecodeDecodeError`] if the tag is invalid or payload is truncated.
     #[allow(clippy::cast_possible_truncation)]
+    #[allow(clippy::too_many_lines)]
     pub fn decode(reader: &mut DialectBytecodeReader<'_>) -> LibTpuResult<Self> {
         let code = BuiltinTypeCode::from_tag(reader.read_varint()?)?;
         match code {

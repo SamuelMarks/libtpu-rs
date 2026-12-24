@@ -1,5 +1,6 @@
 //! PJRT HostMemoryAllocator, ExecutableMetadata, MemoryDescriptions, Layouts, and RawBuffer entrypoints.
 
+#[allow(clippy::wildcard_imports)]
 use super::args::*;
 use super::{dispatch_typed_extension_args, dispatch_typed_fallible_extension_args};
 use crate::pjrt_helpers::{
@@ -225,7 +226,7 @@ unsafe fn handle_executable_metadata_get(args: &mut PJRT_Metadata_Get_Args) {
             let ba_bytes = exec_ref
                 .inner
                 .program
-                .buffer_assignment_proto
+                .resolved_buffer_assignment_proto()
                 .encode_proto();
             let target_args = {
                 use libtpu_core::proto::TpuGenerationProtoExt as _;
@@ -353,8 +354,9 @@ const fn select_memory_descriptions_for_generation(
     }
 }
 
-/// Queries memory descriptions for a device (`PJRT_MemoryDescriptions_Get`), filtering returned
-/// [`PJRT_MemoryDescription`] handles according to `args.device_description`'s [`TpuGeneration`].
+/// Queries memory descriptions for a device (`PJRT_MemoryDescriptions_Get`),
+///
+/// filtering returned [`PJRT_MemoryDescription`] handles according to `args.device_description`'s [`TpuGeneration`].
 ///
 /// # Arguments
 ///
@@ -534,7 +536,6 @@ fn alloc_memory_layout_handle(rank: usize) -> *mut PJRT_Layouts_MemoryLayout {
 /// * `layout` - Strongly-typed [`MemoryLayout`] descriptor.
 /// * `sublane_tile` - Sublane tile extent (typically `8`).
 /// * `lane_tile` - Lane tile extent (typically `128`).
-#[allow(clippy::indexing_slicing)]
 fn format_hlo_memory_layout(layout: &MemoryLayout, sublane_tile: i64, lane_tile: i64) -> String {
     match layout {
         MemoryLayout::Tiled {
@@ -553,10 +554,12 @@ fn format_hlo_memory_layout(layout: &MemoryLayout, sublane_tile: i64, lane_tile:
                 _ => {
                     let mut suffix = String::new();
                     if tile_dim_sizes.len() >= 2 {
-                        let mut offset = tile_dim_sizes[0];
-                        for &grp_len in &tile_dim_sizes[1..] {
+                        let mut offset = tile_dim_sizes.first().copied().unwrap_or(0);
+                        for &grp_len in tile_dim_sizes.get(1..).unwrap_or(&[]) {
                             let end = (offset + grp_len).min(tile_dims.len());
-                            let grp_s = tile_dims[offset..end]
+                            let grp_s = tile_dims
+                                .get(offset..end)
+                                .unwrap_or(&[])
                                 .iter()
                                 .map(i64::to_string)
                                 .collect::<Vec<_>>()

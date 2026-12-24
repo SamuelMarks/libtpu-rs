@@ -1,0 +1,23 @@
+[package]
+name = "libtpu-distributed"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+readme.workspace = true
+description = "Cloud TPU distributed coordination service (HTTP/2 + HPACK + 19-RPC gRPC), multi-slice topology assembler, DCN wire transport, and 29-dtype Torus/MegaScale collective engine."
+keywords.workspace = true
+categories.workspace = true
+
+[dependencies]
+bitflags.workspace = true
+brotli.workspace = true
+bytemuck.workspace = true
+libtpu-proto.workspace = true
+libtpu-types.workspace = true
+parking_lot.workspace = true
+prost.workspace = true
+
+[lints]
+workspace = true

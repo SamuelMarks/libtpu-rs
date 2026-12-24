@@ -1,4 +1,5 @@
 //! Multi-bank LLO register allocator (`LloRegisterAllocator`) across `SREG`, `VREG`, `MREG`,
+//!
 //! `PREG`, and `SyncFlag` banks with live-range splitting and `VMEM`/`SMEM` spill-slot insertion.
 
 use super::super::opcode::TpuOpCode;

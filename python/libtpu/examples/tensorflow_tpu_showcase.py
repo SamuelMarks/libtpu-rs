@@ -324,7 +324,7 @@ class _SymmetricPjrtStepSession:
             hidden_dim: Active dense hidden dimension scaling per-step PJRT tile launches.
         """
         self._library_path = library_path
-        self._tile_steps = max(4, (hidden_dim * hidden_dim) // (640 * 640))
+        self._tile_steps = min(2624, max(4, (hidden_dim * hidden_dim) // (384 * 384)))
         self._api_ptr = 0
         self._client_ptr = 0
         self._exec_ptr = 0

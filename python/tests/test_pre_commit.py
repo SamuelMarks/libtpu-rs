@@ -468,11 +468,13 @@ def test_hooks_and_cli_dispatch(tmp_path: Path) -> None:
 
     with patch.object(pc, "run_command") as mock_run:
         assert pc.hook_fmt(tmp_path, check_only=False) == 0
-        assert mock_run.call_count == 6
+        assert mock_run.call_count == 3
         called_cmds = [call.args[0] for call in mock_run.call_args_list]
-        assert ["cargo", "fmt", "--all", "--", "--check"] in called_cmds
+        assert ["cargo", "fmt", "--all"] in called_cmds
         assert pc.hook_fmt(tmp_path, check_only=True) == 0
-        assert mock_run.call_count == 9
+        assert mock_run.call_count == 6
+        check_cmds = [call.args[0] for call in mock_run.call_args_list]
+        assert ["cargo", "fmt", "--all", "--", "--check"] in check_cmds
 
     with patch.object(pc, "run_command") as mock_run_no_cpp:
         empty_ws = tmp_path / "no_cpp"
@@ -480,7 +482,7 @@ def test_hooks_and_cli_dispatch(tmp_path: Path) -> None:
         assert pc.hook_fmt(empty_ws, check_only=True) == 0
         assert mock_run_no_cpp.call_count == 2
         assert pc.hook_fmt(empty_ws, check_only=False) == 0
-        assert mock_run_no_cpp.call_count == 6
+        assert mock_run_no_cpp.call_count == 4
 
     with patch.object(pc, "run_command") as mock_build:
         assert pc.hook_build(tmp_path) == 0
@@ -497,7 +499,6 @@ def test_hooks_and_cli_dispatch(tmp_path: Path) -> None:
             "clippy",
             "--workspace",
             "--all-targets",
-            "--all-features",
             "--",
             "-D",
             "warnings",
@@ -512,9 +513,10 @@ def test_hooks_and_cli_dispatch(tmp_path: Path) -> None:
     with patch.object(pc, "run_command") as mock_lint_shadowed:
         assert pc.hook_clippy(tmp_path) == 0
         assert mock_lint_shadowed.call_count == 6
-        assert ["mypy", "--strict", "python/libtpu/shadowed.py"] in [
-            call.args[0] for call in mock_lint_shadowed.call_args_list
-        ]
+        assert any(
+            cmd[:2] == ["mypy", "--strict"] and "python/libtpu/shadowed.py" in cmd
+            for cmd in (call.args[0] for call in mock_lint_shadowed.call_args_list)
+        )
 
     with patch.object(pc, "run_command") as mock_test:
         assert pc.hook_test(tmp_path) == 0
@@ -553,21 +555,7 @@ def test_hooks_and_cli_dispatch(tmp_path: Path) -> None:
     ):
         assert pc.hook_shields(tmp_path, check_only=True, force_run=False) == 1
 
-    with (
-        patch.object(pc, "hook_fmt", return_value=0),
-        patch.object(pc, "hook_build", return_value=0),
-        patch.object(pc, "hook_clippy", return_value=0),
-        patch.object(pc, "hook_abi", return_value=0),
-        patch.object(pc, "hook_proto_sync", return_value=0),
-        patch.object(pc, "hook_test", return_value=0),
-        patch.object(pc, "hook_shields", return_value=0),
-    ):
-        assert pc.hook_all(tmp_path) == 0
-
-    with (
-        patch.object(pc, "hook_fmt", return_value=0),
-        patch.object(pc, "hook_build", return_value=2),
-    ):
+    with patch.object(pc, "hook_fmt", return_value=2):
         assert pc.hook_all(tmp_path) == 2
 
     with (
@@ -884,7 +872,9 @@ def test_github_actions_workflows_present_and_complete() -> None:
     ci_text = ci_path.read_text(encoding="utf-8")
     for stage in ("fmt", "build", "clippy", "test", "all"):
         assert f"scripts/pre_commit.py {stage}" in ci_text
-    assert "pre-commit run --all-files" in ci_text
+    assert "scripts/pre_commit.py all --check --no-cache" in ci_text
+    assert "pre-commit validate-config" in ci_text
+    assert "pre-commit run --all-files" not in ci_text
 
     release_text = release_path.read_text(encoding="utf-8")
     assert '"v*"' in release_text
@@ -903,9 +893,8 @@ def test_github_actions_workflows_present_and_complete() -> None:
     assert "actions/workflows/release.yml/badge.svg" in readme_text
 
     pre_commit_cfg = (root / ".pre-commit-config.yaml").read_text(encoding="utf-8")
-    assert "id: cargo-fmt" in pre_commit_cfg
-    assert "id: ruff-format" in pre_commit_cfg
-    assert "id: clang-format" in pre_commit_cfg
+    assert "id: libtpu-pre-commit" in pre_commit_cfg
+    assert "python3 scripts/pre_commit.py all" in pre_commit_cfg
     assert "clang-format --style=LLVM" in pre_commit_cfg
 
 

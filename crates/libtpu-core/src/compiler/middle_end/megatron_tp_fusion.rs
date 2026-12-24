@@ -1,4 +1,5 @@
 //! Middle-end `MegatronTpBlockFusionPass` recognizing sharded Megatron-LM tensor-parallel
+//!
 //! Transformer blocks (`shard_map`, `sdy.manual_computation`, `torch.compile`, and `@tf.function` SPMD).
 //!
 //! Performs three coordinated Megatron TP optimizations:
@@ -87,8 +88,9 @@ pub fn validate_megatron_tp_dimensions(
     Ok(degree)
 }
 
-/// Evaluates a fused single-row `RMSNorm(x) @ [W_gate | W_up] -> SiLU(gate) * up` Megatron TP kernel
-/// in `F32` registers without materializing normalized `[D]` or split `[D_ff / TP]` intermediate buffers.
+/// Evaluates a fused single-row `RMSNorm(x) @ [W_gate | W_up] -> SiLU(gate) * up` Megatron TP kernel in `F32` registers without materializing normalized `[D]` or split
+///
+/// `[D_ff / TP]` intermediate buffers.
 ///
 /// # Arguments
 ///
@@ -158,7 +160,117 @@ pub fn eval_fused_rmsnorm_swiglu_row_f32(
         let silu_g = g / (1.0_f32 + (-g).exp());
         out.push(silu_g * u);
     }
+    out.reserve(0);
     Ok(out)
+}
+
+/// Flattens rank-2 `[M, K]`, rank-3 `[B, S, K]`, or higher-rank `[..., K]` activation dimensions
+/// into `(m_eff_tokens, hidden_size, leading_shape)` without copying tensor payloads.
+///
+/// # Arguments
+///
+/// * `dims` - Tensor shape dimensions (`len >= 2`, all positive).
+///
+/// # Errors
+///
+/// Returns [`LibTpuError::MegatronTpFusionError`] if `dims.len() < 2` or any extent is `<= 0`.
+pub fn flatten_megatron_activation_dims(dims: &[i64]) -> LibTpuResult<(usize, usize, Vec<usize>)> {
+    if dims.len() < 2 {
+        return Err(LibTpuError::megatron_tp_fusion_error(
+            String::from("flatten_megatron_activation_dims"),
+            1,
+            0,
+            0,
+            format!(
+                "Megatron TP activation tensor must have rank >= 2 ([M, K] or [B, S, K]), got rank {}",
+                dims.len()
+            ),
+        ));
+    }
+    let mut parsed = Vec::with_capacity(dims.len());
+    for &d in dims {
+        let Ok(u) = usize::try_from(d) else {
+            return Err(LibTpuError::megatron_tp_fusion_error(
+                String::from("flatten_megatron_activation_dims"),
+                1,
+                0,
+                0,
+                format!("Negative activation extent {d}"),
+            ));
+        };
+        if u == 0 {
+            return Err(LibTpuError::megatron_tp_fusion_error(
+                String::from("flatten_megatron_activation_dims"),
+                1,
+                0,
+                0,
+                String::from("Zero activation extent in Megatron TP block"),
+            ));
+        }
+        parsed.push(u);
+    }
+    let hidden = parsed.pop().unwrap_or(1);
+    let m_eff: usize = parsed.iter().copied().product();
+    Ok((m_eff, hidden, parsed))
+}
+
+/// Evaluates fused `RMSNorm(x) @ [W_gate | W_up] -> SiLU(gate) * up` across N-D batched activations.
+///
+/// Accepts rank-2 `[M, K]`, rank-3 `[B, S, K]`, or higher-rank `[..., K]` tensors and restores
+/// `[..., D_ff / TP]` output dimensions without intermediate reshape copies.
+///
+/// # Arguments
+///
+/// * `x` - Contiguous row-major input activations `[..., hidden_size]`.
+/// * `x_dims` - Full input tensor shape (`[M, K]`, `[B, S, K]`, etc.).
+/// * `rms_weight` - Learned `RMSNorm` scale vector `[hidden_size]`.
+/// * `eps` - `RMSNorm` numerical stability epsilon (`> 0.0`).
+/// * `w_gate_up_concat` - Concatenated `[W_gate | W_up]` weight shard `[hidden_size, 2 * shard_inter_size]`.
+/// * `shard_inter_size` - Per-chip `SwiGLU` intermediate width `D_ff / TP` (`>= 1`).
+///
+/// # Errors
+///
+/// Returns [`LibTpuError::MegatronTpFusionError`] if `x_dims` has rank `< 2` or buffer lengths mismatch.
+pub fn eval_fused_rmsnorm_swiglu_nd_f32(
+    x: &[f32],
+    x_dims: &[i64],
+    rms_weight: &[f32],
+    eps: f32,
+    w_gate_up_concat: &[f32],
+    shard_inter_size: usize,
+) -> LibTpuResult<(Vec<f32>, Vec<i64>)> {
+    let (m_eff, hidden_size, leading) = flatten_megatron_activation_dims(x_dims)?;
+    let needed_x = m_eff.saturating_mul(hidden_size);
+    if shard_inter_size == 0 || x.len() < needed_x {
+        return Err(LibTpuError::megatron_tp_fusion_error(
+            String::from("eval_fused_rmsnorm_swiglu_nd_f32"),
+            1,
+            hidden_size,
+            shard_inter_size,
+            String::from("Zero shard_inter_size or truncated batched activation buffer"),
+        ));
+    }
+    let mut out = Vec::with_capacity(m_eff.saturating_mul(shard_inter_size));
+    for tok in 0..m_eff {
+        let row = x
+            .get(tok * hidden_size..(tok + 1) * hidden_size)
+            .unwrap_or(&[]);
+        let row_out = eval_fused_rmsnorm_swiglu_row_f32(
+            row,
+            rms_weight,
+            eps,
+            w_gate_up_concat,
+            hidden_size,
+            shard_inter_size,
+        )?;
+        out.extend_from_slice(&row_out);
+    }
+    let mut out_dims: Vec<i64> = leading
+        .into_iter()
+        .map(|d| i64::try_from(d).unwrap_or(1))
+        .collect();
+    out_dims.push(i64::try_from(shard_inter_size).unwrap_or(1));
+    Ok((out, out_dims))
 }
 
 /// Middle-end Megatron tensor-parallel block fusion pass (`MegatronTpBlockFusionPass`).
@@ -178,6 +290,7 @@ impl MegatronTpBlockFusionPass {
     ///
     /// Returns [`LibTpuError::MegatronTpFusionError`] if `shard_degree_raw` or explicit
     /// `megatron_tp_hidden_size` / `megatron_tp_intermediate_size` annotations are malformed.
+    #[allow(clippy::too_many_lines)]
     pub fn run_on_hlo_module(
         self,
         module: &mut HloModuleProto,
@@ -213,6 +326,11 @@ impl MegatronTpBlockFusionPass {
                 match inst.opcode.as_str() {
                     "rsqrt" => {
                         rsqrt_ids.insert(inst.id);
+                    }
+                    "multiply" | "reshape" | "convert" | "broadcast" => {
+                        if inst.operand_ids.iter().any(|id| rsqrt_ids.contains(id)) {
+                            rsqrt_ids.insert(inst.id);
+                        }
                     }
                     "dot" => {
                         dot_ids.insert(inst.id);
@@ -283,9 +401,9 @@ impl MegatronTpBlockFusionPass {
         Ok(report)
     }
 
-    /// Inspects lowered [`TpuInstructionBundle`] sequences (`#107` `shard_map` Megatron TP blocks)
-    /// for `Rsqrt -> DotGeneralF32`, `SwiGLU` `DotGeneralF32` pairs, and `DotGeneralF32 -> AllReduceSumF32`
-    /// compute-collective overlap patterns.
+    /// Inspects lowered [`TpuInstructionBundle`] sequences (`#107` `shard_map` Megatron TP blocks) for `Rsqrt -> DotGeneralF32`, `SwiGLU` `DotGeneralF32` pairs,
+    ///
+    /// and `DotGeneralF32 -> AllReduceSumF32` compute-collective overlap patterns.
     ///
     /// # Arguments
     ///
@@ -322,6 +440,11 @@ impl MegatronTpBlockFusionPass {
                 TpuOpCode::Rsqrt => {
                     rsqrt_slots.insert(bundle.output_slot);
                 }
+                TpuOpCode::MulF32 | TpuOpCode::Reshape | TpuOpCode::Convert => {
+                    if bundle.operand_slots.iter().any(|s| rsqrt_slots.contains(s)) {
+                        rsqrt_slots.insert(bundle.output_slot);
+                    }
+                }
                 TpuOpCode::DotGeneralF32 => {
                     if bundle.operand_slots.iter().any(|s| rsqrt_slots.contains(s)) {
                         report.fused_rmsnorm_qkv_blocks =
@@ -351,9 +474,9 @@ impl MegatronTpBlockFusionPass {
         Ok(report)
     }
 
-    /// Annotates lowered `OutProj` (`DotGeneralF32`) -> `AllReduceSumF32` bundle pairs (`#107`
-    /// `llm_megatron_tp_transformer_shard_map`) for chunked `HardwareAsyncDmaRing` tile-completion
-    /// streaming without an intermediate full-shard barrier, returning the overlap count.
+    /// Annotates lowered `OutProj` (`DotGeneralF32`) -> `AllReduceSumF32` bundle pairs (`#107` `llm_megatron_tp_transformer_shard_map`) for chunked `HardwareAsyncDmaRing`
+    ///
+    /// tile-completion streaming without an intermediate full-shard barrier, returning the overlap count.
     ///
     /// # Arguments
     ///
@@ -483,6 +606,7 @@ pub fn eval_overlapped_out_proj_all_reduce_f32(
 #[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
     //! Unit tests for [`MegatronTpBlockFusionPass`] and [`eval_fused_rmsnorm_swiglu_row_f32`].
+    #[allow(clippy::wildcard_imports)]
     use super::*;
     use crate::compiler::opcode::InstructionAttrs;
     use crate::proto::{FrontendAttributes, HloComputationProto, HloInstructionProto};
@@ -664,8 +788,10 @@ mod tests {
         };
         let bundles = vec![
             mk_b(TpuOpCode::Rsqrt, &[0], 1),
-            mk_b(TpuOpCode::DotGeneralF32, &[1, 2], 3),
-            mk_b(TpuOpCode::DotGeneralF32, &[1, 4], 5),
+            mk_b(TpuOpCode::MulF32, &[1, 0], 10),
+            mk_b(TpuOpCode::MulF32, &[0, 0], 11),
+            mk_b(TpuOpCode::DotGeneralF32, &[10, 2], 3),
+            mk_b(TpuOpCode::DotGeneralF32, &[10, 4], 5),
             mk_b(TpuOpCode::DotGeneralF32, &[], 6),
             mk_b(TpuOpCode::AllReduceSumF32, &[3], 7),
             mk_b(TpuOpCode::AllReduceSumF32, &[0], 8),
@@ -675,6 +801,48 @@ mod tests {
         assert_eq!(b_rep.fused_rmsnorm_qkv_blocks, 2);
         assert_eq!(b_rep.fused_swiglu_projections, 1);
         assert_eq!(b_rep.overlapped_row_all_reduces, 1);
+
+        let mut hlo_mul_rsqrt = HloModuleProto {
+            name: String::from("hlo_mul_rsqrt"),
+            computations: vec![HloComputationProto {
+                name: String::from("main"),
+                instructions: vec![
+                    HloInstructionProto {
+                        id: 1,
+                        opcode: String::from("parameter"),
+                        ..HloInstructionProto::default()
+                    },
+                    HloInstructionProto {
+                        id: 2,
+                        opcode: String::from("rsqrt"),
+                        operand_ids: vec![1],
+                        ..HloInstructionProto::default()
+                    },
+                    HloInstructionProto {
+                        id: 3,
+                        opcode: String::from("multiply"),
+                        operand_ids: vec![2, 1],
+                        ..HloInstructionProto::default()
+                    },
+                    HloInstructionProto {
+                        id: 4,
+                        opcode: String::from("multiply"),
+                        operand_ids: vec![1, 1],
+                        ..HloInstructionProto::default()
+                    },
+                    HloInstructionProto {
+                        id: 5,
+                        opcode: String::from("dot"),
+                        operand_ids: vec![3, 4],
+                        ..HloInstructionProto::default()
+                    },
+                ],
+                ..HloComputationProto::default()
+            }],
+            ..HloModuleProto::default()
+        };
+        let mul_rep = MegatronTpBlockFusionPass.run_on_hlo_module(&mut hlo_mul_rsqrt, 2)?;
+        assert_eq!(mul_rep.fused_rmsnorm_qkv_blocks, 1);
         let empty_b_rep = MegatronTpBlockFusionPass.analyze_instruction_bundles("empty", &[], 1)?;
         assert_eq!(
             empty_b_rep.swiglu_layout,
@@ -786,6 +954,31 @@ mod tests {
                 1,
             )
             .is_err()
+        );
+
+        // Phase 1 §4.3: Rank-3 `[B=2, S=3, K=4]` batched Megatron TP activation flattening & SwiGLU
+        let (m_eff, hid, lead) =
+            flatten_megatron_activation_dims(&[2, 3, 4]).unwrap_or((0, 0, Vec::new()));
+        assert_eq!((m_eff, hid, lead), (6, 4, vec![2, 3]));
+        assert!(flatten_megatron_activation_dims(&[4]).is_err());
+        assert!(flatten_megatron_activation_dims(&[-1, 4]).is_err());
+        assert!(flatten_megatron_activation_dims(&[0, 4]).is_err());
+
+        let x_3d = vec![0.5_f32; 2 * 3 * 4];
+        let w_rms = [1.0_f32; 4];
+        let w_concat = [0.25_f32; 4 * 4];
+        let (out_3d, out_dims) =
+            eval_fused_rmsnorm_swiglu_nd_f32(&x_3d, &[2, 3, 4], &w_rms, 1.0e-5, &w_concat, 2)
+                .unwrap_or_default();
+        assert_eq!(out_dims, vec![2, 3, 2]);
+        assert_eq!(out_3d.len(), 12);
+        assert!(
+            eval_fused_rmsnorm_swiglu_nd_f32(&x_3d, &[2, 3, 4], &w_rms, 1.0e-5, &w_concat, 0)
+                .is_err()
+        );
+        assert!(
+            eval_fused_rmsnorm_swiglu_nd_f32(&[0.5], &[2, 3, 4], &w_rms, 1.0e-5, &w_concat, 2)
+                .is_err()
         );
     }
 }

@@ -161,8 +161,9 @@ pub struct FlashAttentionBackwardReport {
     pub fused_gqa_kv_reductions: usize,
 }
 
-/// Evaluates tiled online-softmax forward `FlashAttention`, returning `(output_o, saved_lse)`
-/// where `output_o` has shape `[B, H_q, Q, D]` and `saved_lse` has shape `[B, H_q, Q]` (`f32`).
+/// Evaluates tiled online-softmax forward `FlashAttention`,
+///
+/// returning `(output_o, saved_lse)` where `output_o` has shape `[B, H_q, Q, D]` and `saved_lse` has shape `[B, H_q, Q]` (`f32`).
 ///
 /// # Arguments
 ///
@@ -292,8 +293,9 @@ pub fn eval_flash_attention_forward_with_lse_f32(
     Ok((out_o, out_lse))
 }
 
-/// Evaluates tiled `[FLASH_ATTN_BLOCK_Q, FLASH_ATTN_BLOCK_KV]` `FlashAttentionGrad` using saved
-/// per-row `LSE` (`[B, H_q, Q]`) statistics without materializing `[B, H_q, Q, K]` in HBM.
+/// Evaluates tiled `[FLASH_ATTN_BLOCK_Q, FLASH_ATTN_BLOCK_KV]` `FlashAttentionGrad` using saved per-row `LSE` (`[B, H_q, Q]`) statistics without materializing
+///
+/// `[B, H_q, Q, K]` in HBM.
 ///
 /// # Arguments
 ///
@@ -370,21 +372,55 @@ pub fn eval_flash_attention_backward_f32(
     let ratio = cfg.gqa_ratio.as_usize().max(1);
     let is_causal = cfg.mask_kind == AttentionMaskKind::CausalLowerTriangular;
     let log2_e = std::f32::consts::LOG2_E;
+    let tile_geom = crate::types::FlashAttentionBwdTileGeometry {
+        br_q: u16::try_from(FLASH_ATTN_BLOCK_Q).unwrap_or(32),
+        bc_kv: u16::try_from(FLASH_ATTN_BLOCK_KV).unwrap_or(32),
+        head_dim_step: u16::try_from(d.min(usize::from(u16::MAX))).unwrap_or(64),
+    };
+    let br_q = usize::from(tile_geom.br_q).max(1);
+    let bc_kv = usize::from(tile_geom.bc_kv).max(1);
+    let total_kv_items = cfg.batch_size.saturating_mul(cfg.num_kv_heads);
+    let query_grad_addr = dq.as_mut_ptr() as usize;
+    let key_grad_addr = dk.as_mut_ptr() as usize;
+    let val_grad_addr = dv.as_mut_ptr() as usize;
 
-    // Pass 2: Tile over `(K_block, V_block)` in VMEM/L2 cache and recompute `P_ij` on the fly
-    for b_idx in 0..cfg.batch_size {
-        for qh in 0..cfg.num_q_heads {
-            let kvh = qh / ratio;
+    let eval_kv_head_group = |item_idx: usize| {
+        let b_idx = item_idx / cfg.num_kv_heads;
+        let kvh = item_idx % cfg.num_kv_heads;
+        let kv_head_base = (b_idx * cfg.num_kv_heads + kvh) * kv_len * d;
+        // SAFETY: Each `item_idx = b_idx * num_kv_heads + kvh` owns a strictly disjoint
+        // `[kv_head_base .. kv_head_base + kv_len * d)` slice in `dk` and `dv`, and a strictly
+        // disjoint query-head group `qh in kvh*ratio .. (kvh+1)*ratio` in `dq`.
+        let (key_grad_head, val_grad_head) = unsafe {
+            (
+                std::slice::from_raw_parts_mut(
+                    (key_grad_addr as *mut f32).add(kv_head_base),
+                    kv_len * d,
+                ),
+                std::slice::from_raw_parts_mut(
+                    (val_grad_addr as *mut f32).add(kv_head_base),
+                    kv_len * d,
+                ),
+            )
+        };
+        for g in 0..ratio {
+            let qh = kvh * ratio + g;
             let q_head_base = (b_idx * cfg.num_q_heads + qh) * q_len * d;
-            let kv_head_base = (b_idx * cfg.num_kv_heads + kvh) * kv_len * d;
             let lse_head_base = (b_idx * cfg.num_q_heads + qh) * q_len;
+            // SAFETY: `qh = kvh * ratio + g` is unique to `item_idx`, so `[q_head_base .. q_head_base + q_len * d)` is disjoint.
+            let query_grad_head = unsafe {
+                std::slice::from_raw_parts_mut(
+                    (query_grad_addr as *mut f32).add(q_head_base),
+                    q_len * d,
+                )
+            };
 
             let mut kv_start = 0_usize;
             while kv_start < kv_len {
-                let kv_end = (kv_start + FLASH_ATTN_BLOCK_KV).min(kv_len);
+                let kv_end = (kv_start + bc_kv).min(kv_len);
                 let mut q_start = if is_causal { kv_start } else { 0_usize };
                 while q_start < q_len {
-                    let q_end = (q_start + FLASH_ATTN_BLOCK_Q).min(q_len);
+                    let q_end = (q_start + br_q).min(q_len);
                     for qi in q_start..q_end {
                         let lse_i = saved_lse
                             .get(lse_head_base + qi)
@@ -407,12 +443,42 @@ pub fn eval_flash_attention_backward_f32(
                             let k_row = k.get(kv_off..kv_off + d).unwrap_or(&[]);
                             let v_row = v.get(kv_off..kv_off + d).unwrap_or(&[]);
 
-                            let mut qk_dot = 0.0_f32;
-                            let mut dov_dot = 0.0_f32;
-                            for ((&qv, &kv), (&dov, &vv)) in q_row
+                            let mut qk0 = 0.0_f32;
+                            let mut qk1 = 0.0_f32;
+                            let mut qk2 = 0.0_f32;
+                            let mut qk3 = 0.0_f32;
+                            let mut dv0 = 0.0_f32;
+                            let mut dv1 = 0.0_f32;
+                            let mut dv2 = 0.0_f32;
+                            let mut dv3 = 0.0_f32;
+                            let mut qc = q_row.chunks_exact(4);
+                            let mut kc = k_row.chunks_exact(4);
+                            let mut doc = do_row.chunks_exact(4);
+                            let mut vc = v_row.chunks_exact(4);
+                            for (((q4, k4), do4), v4) in
+                                (&mut qc).zip(&mut kc).zip(&mut doc).zip(&mut vc)
+                            {
+                                let &[qa, qb, qcc, qd] = q4.first_chunk::<4>().unwrap_or(&[0.0; 4]);
+                                let &[ka, kb, kcc, kd] = k4.first_chunk::<4>().unwrap_or(&[0.0; 4]);
+                                let &[da, db, dcc, dd] =
+                                    do4.first_chunk::<4>().unwrap_or(&[0.0; 4]);
+                                let &[va, vb, vcc, vd] = v4.first_chunk::<4>().unwrap_or(&[0.0; 4]);
+                                qk0 = qa.mul_add(ka, qk0);
+                                qk1 = qb.mul_add(kb, qk1);
+                                qk2 = qcc.mul_add(kcc, qk2);
+                                qk3 = qd.mul_add(kd, qk3);
+                                dv0 = da.mul_add(va, dv0);
+                                dv1 = db.mul_add(vb, dv1);
+                                dv2 = dcc.mul_add(vcc, dv2);
+                                dv3 = dd.mul_add(vd, dv3);
+                            }
+                            let mut qk_dot = (qk0 + qk1) + (qk2 + qk3);
+                            let mut dov_dot = (dv0 + dv1) + (dv2 + dv3);
+                            for ((&qv, &kv), (&dov, &vv)) in qc
+                                .remainder()
                                 .iter()
-                                .zip(k_row.iter())
-                                .zip(do_row.iter().zip(v_row.iter()))
+                                .zip(kc.remainder().iter())
+                                .zip(doc.remainder().iter().zip(vc.remainder().iter()))
                             {
                                 qk_dot = qv.mul_add(kv, qk_dot);
                                 dov_dot = dov.mul_add(vv, dov_dot);
@@ -420,19 +486,26 @@ pub fn eval_flash_attention_backward_f32(
                             let p_ij = ((qk_dot.mul_add(cfg.scale, -lse_i)) * log2_e).exp2();
                             let ds_scaled = p_ij * (dov_dot - d_i) * cfg.scale;
 
-                            dv.get_mut(kv_off..kv_off + d)
+                            let kv_local = kj * d;
+                            let q_local = qi * d;
+                            val_grad_head
+                                .get_mut(kv_local..kv_local + d)
                                 .into_iter()
                                 .for_each(|dv_dst| {
                                     for (dv_elem, &dov) in dv_dst.iter_mut().zip(do_row.iter()) {
                                         *dv_elem = p_ij.mul_add(dov, *dv_elem);
                                     }
                                 });
-                            dq.get_mut(q_off..q_off + d).into_iter().for_each(|dq_dst| {
-                                for (dq_elem, &kv) in dq_dst.iter_mut().zip(k_row.iter()) {
-                                    *dq_elem = ds_scaled.mul_add(kv, *dq_elem);
-                                }
-                            });
-                            dk.get_mut(kv_off..kv_off + d)
+                            query_grad_head
+                                .get_mut(q_local..q_local + d)
+                                .into_iter()
+                                .for_each(|dq_dst| {
+                                    for (dq_elem, &kv) in dq_dst.iter_mut().zip(k_row.iter()) {
+                                        *dq_elem = ds_scaled.mul_add(kv, *dq_elem);
+                                    }
+                                });
+                            key_grad_head
+                                .get_mut(kv_local..kv_local + d)
                                 .into_iter()
                                 .for_each(|dk_dst| {
                                     for (dk_elem, &qv) in dk_dst.iter_mut().zip(q_row.iter()) {
@@ -445,6 +518,23 @@ pub fn eval_flash_attention_backward_f32(
                 }
                 kv_start = kv_end;
             }
+        }
+    };
+
+    if total_kv_items >= 2 && q_len.saturating_mul(kv_len).saturating_mul(d) >= 16_384 {
+        crate::hal::emulator::tiled_gemm::global_gemm_worker_pool().execute_parallel_items(
+            total_kv_items,
+            1,
+            |start, cnt| {
+                let end = start.saturating_add(cnt).min(total_kv_items);
+                for idx in start..end {
+                    eval_kv_head_group(idx);
+                }
+            },
+        );
+    } else {
+        for idx in 0..total_kv_items {
+            eval_kv_head_group(idx);
         }
     }
 
@@ -623,10 +713,9 @@ impl FlashAttentionBackwardFusionPass {
         assigned
     }
 
-    /// Recognizes lowered `JAX 0.12.1` `jax.value_and_grad` (`shard_map` + `pallas_call` +
-    /// `reduce_sum`/`broadcast_in_dim` softmax VJP) and `PyTorch 2.15.0 + TorchTPU 0.3.0`
-    /// `AOTAutograd` (`div -> sub -> exp -> mul -> dot_general` + transposed `mm`) attention
-    /// backward subgraphs directly on lowered [`TpuInstructionBundle`] streams.
+    /// Recognizes lowered `JAX 0.12.1` `jax.value_and_grad` (`shard_map` + `pallas_call` + `reduce_sum`/`broadcast_in_dim` softmax VJP) and `PyTorch 2.15.0 + TorchTPU 0.3.0`
+    ///
+    /// `AOTAutograd` (`div -> sub -> exp -> mul -> dot_general` + transposed `mm`) attention backward subgraphs directly on lowered [`TpuInstructionBundle`] streams.
     ///
     /// # Arguments
     ///
@@ -747,6 +836,7 @@ pub fn lower_flash_attention_backward_silicon_vliw(
 mod tests {
     //! Unit tests verifying [`FlashAttentionBackwardFusionPass`] and `<= 1e-5` analytical gradient parity.
 
+    #[allow(clippy::wildcard_imports)]
     use super::*;
     use crate::compiler::opcode::InstructionAttrs;
     use crate::proto::{FrontendAttributes, HloComputationProto, HloInstructionProto};
@@ -1519,5 +1609,47 @@ mod tests {
         );
         assert!(fa_silicon.silicon_mxu_active);
         assert_eq!(fa_silicon.kv_prefetch_dma_slot.dma_opcode, 1);
+    }
+
+    /// Verifies non-multiple-of-4 `head_dim` tail accumulation and sub-threshold multi-head
+    /// sequential fallback (`total_kv_items >= 2` with `Q * K * D < 16_384`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LibTpuError`] if forward or backward `FlashAttention` evaluation fails.
+    #[test]
+    fn test_flash_attention_bwd_odd_head_dim_and_small_multi_kv_sequential() -> LibTpuResult<()> {
+        let cfg = FlashAttentionGradConfig::new(
+            "small_multi_kv_odd_d",
+            1,
+            2,
+            2,
+            4,
+            4,
+            6,
+            0.5,
+            AttentionMaskKind::Unmasked,
+            LogSumExpScratchSlot(0),
+        )?;
+        let n = 2 * 4 * 6;
+        let q: Vec<f32> = (0..n)
+            .map(|i| f32::from(u8::try_from(i % 11).unwrap_or(0)).mul_add(0.05, -0.2))
+            .collect();
+        let k: Vec<f32> = (0..n)
+            .map(|i| f32::from(u8::try_from(i % 13).unwrap_or(0)).mul_add(0.05, -0.25))
+            .collect();
+        let v: Vec<f32> = (0..n)
+            .map(|i| f32::from(u8::try_from(i % 7).unwrap_or(0)).mul_add(0.05, -0.15))
+            .collect();
+        let grad_do: Vec<f32> = (0..n)
+            .map(|i| f32::from(u8::try_from(i % 9).unwrap_or(0)).mul_add(0.05, -0.1))
+            .collect();
+        let (out_o, lse) = eval_flash_attention_forward_with_lse_f32(&cfg, &q, &k, &v)?;
+        let fused = eval_flash_attention_backward_f32(&cfg, &q, &k, &v, &out_o, &grad_do, &lse)?;
+        let refer = reference_attention_backward(&cfg, &q, &k, &v, &grad_do);
+        for (&a, &b) in fused.dq.iter().zip(refer.dq.iter()) {
+            assert!((a - b).abs() <= 1.5e-5_f32);
+        }
+        Ok(())
     }
 }

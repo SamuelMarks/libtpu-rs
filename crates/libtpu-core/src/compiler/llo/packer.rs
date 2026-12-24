@@ -3,10 +3,10 @@
 //! Groups independent physical-register-allocated [`LloMicroOp`]s per cycle across
 //! `(S0, S1, V0, V1, MXU0..3, XLU0..1, DMA, IMM)` slots with NOP stall compression.
 
-use super::super::vliw::{
+use super::ir::{LloBundle, LloFunctionalUnit, LloIr, LloMicroOp, LloRegOperand};
+use crate::compiler::vliw::{
     AsyncDmaSlot, ExtendedUnarySlot, MatrixMxuSlot, ScalarAluSlot, VectorAluSlot,
 };
-use super::ir::{LloBundle, LloFunctionalUnit, LloIr, LloMicroOp, LloRegOperand};
 use crate::proto::{BundlePackerInfoProto, LloBundleScheduleProto, LloScheduledInstructionProto};
 use crate::types::TpuGeneration;
 use std::collections::BTreeMap;
@@ -338,6 +338,7 @@ impl LloVliwBundlePacker {
 #[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
     //! Unit tests for [`LloVliwBundlePacker`] MXU precision mode packing.
+    #[allow(clippy::wildcard_imports)]
     use super::*;
     use crate::compiler::llo::ir::{
         LloBasicBlock, LloFunctionalUnit, LloIr, LloMicroOp, LloRegOperand,

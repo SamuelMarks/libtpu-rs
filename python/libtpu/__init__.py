@@ -10,7 +10,6 @@ from __future__ import annotations
 
 import ctypes
 import enum
-import importlib.metadata
 import os
 import re
 import struct
@@ -468,50 +467,46 @@ def get_library_path() -> str:
     return str(pkg_candidates[0])
 
 
-def _negotiate_jaxlib_pjrt_minor() -> None:
-    """Sets `LIBTPU_PJRT_API_MINOR_VERSION` when legacy `jaxlib` (`<= 0.4`) is active."""
-    if "LIBTPU_PJRT_API_MINOR_VERSION" in os.environ:
-        return
-    try:
-        raw_ver = importlib.metadata.version("jaxlib")
-    except importlib.metadata.PackageNotFoundError:
-        return
-    nums = [int(part) for part in raw_ver.split(".")[:2] if part.isdigit()]
-    if len(nums) >= 2 and (nums[0], nums[1]) <= (0, 4):
-        os.environ["LIBTPU_PJRT_API_MINOR_VERSION"] = "54"
-
-
 def configure_library_path(
     for_jax: bool = False,
     *,
     for_torchtpu: bool = False,
     for_tensorflow: bool = False,
+    for_keras: bool = False,
+    generation: str | None = None,
+    topology: str | None = None,
+    emulated_hbm_limit_mib: int | None = None,
+    host_isa: str | None = None,
 ) -> str:
     """Sets `TPU_LIBRARY_PATH` and framework-specific PJRT plugin variables in `os.environ`.
 
     Args:
-        for_jax: When `True`, negotiates `LIBTPU_PJRT_API_MINOR_VERSION` against
-            legacy `jaxlib` (`<= 0.4`) if not already configured and clears any
-            conflicting `PJRT_TPU_LIBRARY_PATH` proxy override.
-        for_torchtpu: When `True`, prepares `TPU_LIBRARY_PATH` prior to
-            `import torch; import torch_tpu` and clears conflicting proxy overrides.
-        for_tensorflow: When `True`, configures `TPU_LIBRARY_PATH` and
-            `TF_NEXT_PLUGGABLE_DEVICE_LIBRARY_PATH` for `tensorflow` / `tensorflow-tpu`.
+        for_jax: Configures JAX / Pallas / MaxText / SGLang-JAX / vLLM-JAX environment flags.
+        for_torchtpu: Prepares `TPU_LIBRARY_PATH` prior to `import torch; import torch_tpu`.
+        for_tensorflow: Configures `TF_NEXT_PLUGGABLE_DEVICE_LIBRARY_PATH` for TensorFlow TPU.
+        for_keras: Configures `KERAS_BACKEND=jax` and JAX TPU plugin variables for Keras 3.
+        generation: Optional `--tpu_generation` override (`"v5e"`, `"v6e"`, `"v7x"`, etc.).
+        topology: Optional `--tpu_chips_per_host_bounds` `"X,Y,Z"` override (e.g. `"2,2,1"`).
+        emulated_hbm_limit_mib: Optional `--xla_tpu_emulated_hbm_limit_mib` cap in MiB.
+        host_isa: Optional `--xla_tpu_host_isa` SIMD micro-kernel level override.
 
     Returns:
         The active `TPU_LIBRARY_PATH` value.
     """
-    existing = os.environ.get("TPU_LIBRARY_PATH")
-    path = existing if existing else get_library_path()
-    if not existing:
-        os.environ["TPU_LIBRARY_PATH"] = path
-    os.environ.setdefault("PJRT_NAMES_AND_LIBRARY_PATHS", f"tpu:{path}")
-    if for_jax or for_torchtpu or for_tensorflow:
-        os.environ.pop("PJRT_TPU_LIBRARY_PATH", None)
-    if for_jax:
-        _negotiate_jaxlib_pjrt_minor()
-    if for_tensorflow:
-        os.environ.setdefault("TF_NEXT_PLUGGABLE_DEVICE_LIBRARY_PATH", path)
+    from libtpu._cli_env import apply_library_env_configuration
+
+    path = apply_library_env_configuration(
+        os.environ,
+        get_library_path,
+        for_jax=for_jax,
+        for_torchtpu=for_torchtpu,
+        for_tensorflow=for_tensorflow,
+        for_keras=for_keras,
+        generation=generation,
+        topology=topology,
+        emulated_hbm_limit_mib=emulated_hbm_limit_mib,
+        host_isa=host_isa,
+    )
     _suggest_tcmalloc_preload()
     return path
 

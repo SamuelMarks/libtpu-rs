@@ -1,5 +1,6 @@
 //! `PJRT_Buffer_*` C API entrypoints for buffer metadata, host/device/memory copies, and lifecycle.
 
+#[allow(clippy::wildcard_imports)]
 use super::*;
 
 /// Strongly-typed handler for [`PJRT_Buffer_ToHostBuffer`].
@@ -1207,6 +1208,7 @@ pub unsafe extern "C" fn PJRT_Buffer_Bitcast(raw_args: *mut std::ffi::c_void) ->
 #[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
     //! Unit tests for `PJRT_Buffer_ToHostBuffer` edge and error-buffer paths.
+    #[allow(clippy::wildcard_imports)]
     use super::*;
     use crate::pjrt_types::{
         PJRT_Buffer_Destroy_Args, PJRT_Buffer_ToHostBuffer_Args, PJRT_Client_Create_Args,

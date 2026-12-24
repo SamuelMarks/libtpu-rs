@@ -254,6 +254,11 @@ def configure_library_path(
     *,
     for_torchtpu: bool = False,
     for_tensorflow: bool = False,
+    for_keras: bool = False,
+    generation: str | None = None,
+    topology: str | None = None,
+    emulated_hbm_limit_mib: int | None = None,
+    host_isa: str | None = None,
 ) -> str:
     """Sets `TPU_LIBRARY_PATH` and framework-specific PJRT plugin variables in `os.environ`.
 
@@ -264,6 +269,11 @@ def configure_library_path(
             `import torch; import torch_tpu`.
         for_tensorflow: When `True`, configures `TPU_LIBRARY_PATH` and
             `TF_NEXT_PLUGGABLE_DEVICE_LIBRARY_PATH`.
+        for_keras: When `True`, configures `KERAS_BACKEND=jax` and JAX TPU plugin variables.
+        generation: Optional `--tpu_generation` override (`"v5e"`, `"v6e"`, `"v7x"`, etc.).
+        topology: Optional `--tpu_chips_per_host_bounds` `"X,Y,Z"` override.
+        emulated_hbm_limit_mib: Optional `--xla_tpu_emulated_hbm_limit_mib` cap in MiB.
+        host_isa: Optional `--xla_tpu_host_isa` SIMD micro-kernel level override.
 
     Returns:
         The active `TPU_LIBRARY_PATH` value.

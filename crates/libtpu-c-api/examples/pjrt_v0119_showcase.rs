@@ -21,6 +21,7 @@ fn main() -> Result<(), LibTpuError> {
 
 #[cfg(test)]
 mod tests {
+    #[allow(clippy::wildcard_imports)]
     use super::*;
 
     /// Verifies that the `pjrt_v0119_showcase` entrypoint completes without error.

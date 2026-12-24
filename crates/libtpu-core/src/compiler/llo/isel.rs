@@ -7,9 +7,9 @@
 //! - **Blocked `triangular_solve` (`TRSM`)** and **Cholesky-Banachiewicz (`cholesky`)** `Rsqrt` + `MXU` symmetric rank-$k$ updates.
 //! - **Mosaic `tpu` dialect ops** (`tpu.matmul`, `tpu.enqueue_dma`, `tpu.wait_dma`, `tpu.semaphore_signal`, `tpu.semaphore_wait`, `tpu.relayout`, `tpu.bitcast`, `scf.for`).
 
-use super::super::ast::{AstModule, AstOperation, DialectKind};
 use super::super::opcode::{TpuInstructionBundle, TpuOpCode};
 use super::ir::{LloBasicBlock, LloFunctionalUnit, LloIr, LloMicroOp, LloRegClass, LloRegOperand};
+use crate::compiler::ast::{AstModule, AstOperation, DialectKind};
 use crate::error::{LibTpuError, LibTpuResult};
 use crate::proto::{HloModuleProto, LloOpcodeProto};
 use crate::types::{ElementType, TpuGeneration};
@@ -141,9 +141,9 @@ impl BitwiseElementwiseFusionKernels {
         }
     }
 
-    /// Emits a `VREG`-resident dual-issue `V0`/`V1` [`LloMicroOp`] sequence for a contiguous slice
-    /// of fusible bitwise/integer `chain` bundles, keeping all intermediate registers in `VREG`
-    /// and emitting at most one trailing `SyncFlag` writeback on the final bundle.
+    /// Emits a `VREG`-resident dual-issue `V0`/`V1` [`LloMicroOp`] sequence for a contiguous slice of fusible bitwise/integer `chain` bundles,
+    ///
+    /// keeping all intermediate registers in `VREG` and emitting at most one trailing `SyncFlag` writeback on the final bundle.
     ///
     /// # Arguments
     ///
@@ -575,6 +575,7 @@ impl LloInstructionSelector {
     /// * `next_id` - Monotonic instruction ID counter.
     /// * `op` - Source [`AstOperation`].
     /// * `saw_loop` - Set to `true` when an `scf.for` or `scf.while` region is lowered.
+    #[allow(clippy::too_many_lines)]
     fn lower_mosaic_ast_op(
         self,
         ir: &mut LloIr,
@@ -1154,6 +1155,7 @@ impl LloInstructionSelector {
 #[cfg(test)]
 #[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
+    #[allow(clippy::wildcard_imports)]
     use super::*;
     use crate::compiler::opcode::InstructionAttrs;
     use crate::types::Shape;

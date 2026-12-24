@@ -235,8 +235,9 @@ impl RealSiliconProofSuite {
         Ok(())
     }
 
-    /// **Proof 2**: Verifies un-elided `4096x4096`, `8192x8192`, and `16384x16384` `BF16` GEMMs
-    /// exceed host-CPU theoretical peak (`15 TFLOP/s`) and meet generation physical `MXU` rates.
+    /// **Proof 2**: Verifies un-elided `4096x4096`, `8192x8192`,
+    ///
+    /// and `16384x16384` `BF16` GEMMs exceed host-CPU theoretical peak (`15 TFLOP/s`) and meet generation physical `MXU` rates.
     ///
     /// # Arguments
     ///
@@ -287,8 +288,9 @@ impl RealSiliconProofSuite {
         Ok(peak_sustained)
     }
 
-    /// **Proof 3**: Verifies resident device HBM allocations exceed pinned host staging buffer sizes,
-    /// host `VmRSS` does not grow with device HBM allocations, and on-chip HBM bandwidth meets silicon budgets.
+    /// **Proof 3**: Verifies resident device HBM allocations exceed pinned host staging buffer sizes, host `VmRSS` does not grow with device HBM allocations,
+    ///
+    /// and on-chip HBM bandwidth meets silicon budgets.
     ///
     /// # Arguments
     ///
@@ -336,6 +338,7 @@ impl RealSiliconProofSuite {
     }
 
     /// **Proof 4**: Verifies physical BAR0/BAR2 `PC`, `VWAIT_SYNC_FLAG_STATE`, `VWAIT_COUNTER`,
+    ///
     /// and hardware `PMU` `MXU`/`VPU`/`HBM`/`ICI` registers advance monotonically across launches.
     ///
     /// # Arguments
@@ -369,8 +372,9 @@ impl RealSiliconProofSuite {
         Ok(())
     }
 
-    /// **Proof 5**: Verifies multi-chip / multi-host collective (`>= 64 MiB`) advances physical
-    /// optical `ICI` link counters and sustains physical `ICI` bus bandwidth (`>= 100.0 GB/s`).
+    /// **Proof 5**: Verifies multi-chip / multi-host collective (`>= 64 MiB`) advances physical optical `ICI` link counters and sustains physical `ICI` bus bandwidth
+    ///
+    /// (`>= 100.0 GB/s`).
     ///
     /// # Arguments
     ///
@@ -455,6 +459,7 @@ impl RealSiliconProofSuite {
     }
 
     /// Probes `sysfs_pci_dir` and `dev_dir` for physical Google Cloud TPU (`0x1ae0`) `PCIe` functions,
+    ///
     /// returning `Some((generation, driver_mode, chip_count))` when physical silicon is present.
     ///
     /// # Arguments
@@ -486,6 +491,7 @@ impl RealSiliconProofSuite {
 mod tests {
     //! Unit tests achieving 100% function, line, and branch coverage for `silicon_proof`.
 
+    #[allow(clippy::wildcard_imports)]
     use super::*;
 
     #[test]

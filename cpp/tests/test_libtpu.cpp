@@ -1315,6 +1315,41 @@ int main() {
   if (!mh_ok.is_ok() || mh_ok.value().empty()) {
     return fail_at(__LINE__, 83);
   }
+  if (libtpu::Profiler::merge_multihost_xspace(
+          1U, 50ULL, std::span<const uint32_t>(),
+          std::span<const int64_t>(mh_good_offsets, 2U),
+          std::span<const std::span<const std::byte>>(mh_blobs, 2U))
+          .is_ok()) {
+    return fail_at(__LINE__, 83);
+  }
+  if (libtpu::Profiler::merge_multihost_xspace(
+          1U, 50ULL, std::span<const uint32_t>(mh_hosts, 2U),
+          std::span<const int64_t>(mh_good_offsets, 1U),
+          std::span<const std::span<const std::byte>>(mh_blobs, 2U))
+          .is_ok()) {
+    return fail_at(__LINE__, 83);
+  }
+  if (libtpu::Profiler::merge_multihost_xspace(
+          1U, 50ULL, std::span<const uint32_t>(mh_hosts, 2U),
+          std::span<const int64_t>(mh_good_offsets, 2U),
+          std::span<const std::span<const std::byte>>(mh_blobs, 1U))
+          .is_ok()) {
+    return fail_at(__LINE__, 83);
+  }
+  if (libtpu::Profiler::merge_multihost_xspace(
+          1U, 50ULL, std::span<const uint32_t>(mh_hosts, 2U),
+          std::span<const int64_t>(mh_bad_offsets, 2U),
+          std::span<const std::span<const std::byte>>(mh_blobs, 2U))
+          .is_ok()) {
+    return fail_at(__LINE__, 83);
+  }
+  auto mr_ok = libtpu::Profiler::merge_multihost_xspace(
+      1U, 50ULL, std::span<const uint32_t>(mh_hosts, 2U),
+      std::span<const int64_t>(mh_good_offsets, 2U),
+      std::span<const std::span<const std::byte>>(mh_blobs, 2U));
+  if (!mr_ok.is_ok() || mr_ok.value().empty()) {
+    return fail_at(__LINE__, 83);
+  }
 
   /* Phase 1 §4.1 C++20 `Status::silicon_error_kind()` bijection */
   struct SiliconCase {
@@ -1387,6 +1422,24 @@ int main() {
       sens_ok.value().power_milliwatts == 0U ||
       sens_ok.value().hbm_capacity_bytes == 0ULL) {
     return fail_at(__LINE__, 90);
+  }
+
+  /* Phase 2 §5.2 C++20 `Client::host_simd_capabilities()` &
+   * `query_host_simd_capabilities()` */
+  static_assert(sizeof(libtpu::HostSimdCapabilities) == 64,
+                "HostSimdCapabilities == 64");
+  auto null_simd_res = empty_exec_client.host_simd_capabilities();
+  if (null_simd_res.is_ok()) {
+    return fail_at(__LINE__, 91);
+  }
+  auto cli_simd_res = client.host_simd_capabilities();
+  auto global_simd_res = libtpu::query_host_simd_capabilities();
+  if (!cli_simd_res.is_ok() || !global_simd_res.is_ok() ||
+      cli_simd_res.value().active_gemm_workers == 0U ||
+      cli_simd_res.value().virtual_chip_count == 0U ||
+      cli_simd_res.value().subteam_threads_per_chip == 0U ||
+      global_simd_res.value().emulated_hbm_quota_bytes == 0ULL) {
+    return fail_at(__LINE__, 92);
   }
 
   return 0;

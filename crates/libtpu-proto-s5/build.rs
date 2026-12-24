@@ -1,6 +1,7 @@
 //! Build script compiling Protobuf topological shard 5 (`libtpu-proto-s5`).
 
 /// Shared topological Protobuf shard planner and `prost-build` driver.
+///
 #[path = "../proto_codegen_shared.rs"]
 pub mod proto_codegen;
 

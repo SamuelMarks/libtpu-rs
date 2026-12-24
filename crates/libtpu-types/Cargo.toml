@@ -1,0 +1,38 @@
+[package]
+name = "libtpu-types"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+readme.workspace = true
+description = "Strongly-typed TPU hardware, address, shape, element, and unified LibTpuError primitives."
+keywords.workspace = true
+categories.workspace = true
+
+[dependencies]
+bitflags.workspace = true
+blake3.workspace = true
+bytemuck.workspace = true
+cpp_demangle.workspace = true
+derive_more.workspace = true
+float8.workspace = true
+gimli.workspace = true
+goblin.workspace = true
+half.workspace = true
+lexopt.workspace = true
+libtpu-proto-s4.workspace = true
+num-complex.workspace = true
+num_enum.workspace = true
+object.workspace = true
+prost.workspace = true
+prost-reflect.workspace = true
+serde_json.workspace = true
+smallvec.workspace = true
+winnow.workspace = true
+
+[dev-dependencies]
+proptest.workspace = true
+
+[lints]
+workspace = true

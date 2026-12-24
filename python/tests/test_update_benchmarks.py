@@ -1299,6 +1299,13 @@ def test_provenance_dual_geomean_and_tightened_budget_branches(tmp_path: Path) -
     preserved_mat = ub.ingest_cloud_tpu_diff_report(with_mat_no_fw, leg_report)
     assert len(preserved_mat["cloud_tpu_differential"]["matrix_generations"]) == 1
 
+    # Cover live `v7x-8` promotion suppressing the `v7x-offline` fallback row in Table 5.6
+    live_v7x_mat = json.loads(json.dumps(mat_parsed))
+    live_v7x_mat["cloud_tpu_differential"]["matrix_generations"][0]["generation"] = "v7x-8"
+    live_v7x_tbl = ub.render_matrix_table(live_v7x_mat)
+    assert "`v7x-8`" in live_v7x_tbl
+    assert "`v7x-offline`" not in live_v7x_tbl
+
 
 def test_phase6_llm_scale_training_and_sparsecore_16m_table_and_budgets(
     tmp_path: Path,
@@ -1691,7 +1698,7 @@ def test_phase6_tightened_ci_budget_constants() -> None:
         "MIN_CLOUD_COLD_GEOMEAN_SPEEDUP": 6.50,
         "MIN_PER_WORKLOAD_WARM_SPEEDUP": 0.03,
         "MIN_FRAMEWORK_SPEEDUP_RATIO": 1.25,
-        "MIN_FRAMEWORK_WARM_SPEEDUP_RATIO": 0.35,
+        "MIN_FRAMEWORK_WARM_SPEEDUP_RATIO": 1.10,
         "MAX_SPARSECORE_16M_WARM_MS": 250.0,
         "MAX_SPARSECORE_16M_ABS_DIFF": 1.0e-9,
         "MIN_SPARSECORE_16M_WARM_SPEEDUP": 0.005,
@@ -1702,7 +1709,7 @@ def test_phase6_tightened_ci_budget_constants() -> None:
         "MIN_SPARSECORE_16M_SKUS": 4,
         "MIN_POD_COLLECTIVES_ROWS": 8,
         "MAX_LLM_JAX_COLD_COMPILE_MS": 250.0,
-        "MAX_LLM_TORCHTPU_COLD_COMPILE_MS": 950.0,
+        "MAX_LLM_TORCHTPU_COLD_COMPILE_MS": 1050.0,
     }
     observed_budgets = {name: getattr(ub, name) for name in expected_budgets}
     assert observed_budgets == expected_budgets

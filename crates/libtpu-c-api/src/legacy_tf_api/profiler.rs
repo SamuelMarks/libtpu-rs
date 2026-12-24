@@ -1,5 +1,6 @@
 //! Legacy TensorFlow TPU profiler (`TpuProfiler_*`) C API entrypoints.
 
+#[allow(clippy::wildcard_imports)]
 use super::*;
 
 /// Creates a [`TpuProfiler`] session (`TpuProfiler_Create`).

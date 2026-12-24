@@ -9,16 +9,23 @@
 //!   (`VirtualVfioGasketDevice`) trapping BAR0/BAR2 MMIO doorbells, translating IOMMU DMA mappings,
 //!   recording `XPlane` hardware trace rings in HBM, and signaling real OS `eventfd` descriptors.
 
+#[allow(clippy::wildcard_imports, unused_imports)]
+use super::*;
+
 /// Hardware binary VLIW & `SparseCore` bitstream engine and 3D torus `ICI` RDMA switch.
+///
 pub mod core_engine;
 /// Virtual `PCIe` `VFIO`/`Gasket` device backend (`VirtualVfioGasketDevice`).
+///
 pub mod device;
 /// Fused online-softmax `FlashAttention`, `SlicedDiagonalDot`, and `FP8` kernels.
 ///
 pub mod flash_attention;
 /// Multi-versioned SIMD register-blocked GEMM micro-kernels and `FP8`/`BF16` lookup codecs.
+///
 pub mod simd_microkernels;
 /// Cache-blocked (`64x64x64`) and persistent worker-pool host GEMM & convolution kernels.
+///
 pub mod tiled_gemm;
 
 pub use core_engine::{
@@ -38,12 +45,15 @@ pub use device::{
     unpack_device_hbm_iova,
 };
 pub use flash_attention::{
-    eval_batched_gemm_bytes_with_fp8_fusion, eval_flash_attention_fused_bytes,
-    eval_flash_attention_fused_bytes_with_slice,
+    FLASH_ATTENTION_BWD_DQ_CUSTOM_CALL_TARGET, PagedKvDecodeAttentionSpec, decode_le_i32_vec,
+    eval_batched_gemm_bytes_with_fp8_fusion, eval_flash_attention_bwd_dq_custom_call_bytes,
+    eval_flash_attention_fused_bytes, eval_flash_attention_fused_bytes_with_slice,
     eval_flash_attention_fused_bytes_with_slice_and_precision, eval_flash_attention_fused_f32,
-    eval_flash_attention_grad_tiled_bytes, eval_sliced_diagonal_dot_bytes,
-    eval_sliced_diagonal_dot_to_f32, pack_panel_from_bf16_quantized_fp8,
-    try_convert_fast_float_bytes,
+    eval_flash_attention_grad_tiled_bytes, eval_paged_kv_decode_attention_f32_with_isa,
+    eval_paged_kv_decode_custom_call_bytes, eval_sliced_diagonal_dot_bytes,
+    eval_sliced_diagonal_dot_to_f32, is_flash_attention_bwd_dq_custom_call_target,
+    is_paged_kv_decode_custom_call_target, pack_panel_from_bf16_quantized_fp8,
+    try_convert_fast_float_bytes, validate_paged_kv_block_tables,
 };
 pub use simd_microkernels::{
     AmxTileConfigPalette1, ScopedAmxTileSession, bf16_to_f8e4m3fn_lut, build_f8e4m3fn_to_f32_lut,
@@ -71,7 +81,7 @@ pub use tiled_gemm::{
     PackedPanelCacheKey, SimdIsaLevel, SpmdWorkerSubteamScope, active_gemm_worker_pool,
     batched_strided_gemm_bytes_with_isa, batched_strided_gemm_bytes_with_precision,
     batched_tiled_gemm_f32, batched_tiled_gemm_f32_with_isa, batched_tiled_gemm_f32_with_precision,
-    batched_tiled_gemm_f64, compute_row_major_strides, decode_raw_elem_to_f32,
+    batched_tiled_gemm_f64, compute_row_major_strides, decode_raw_elem_to_f32, dense_tile_gemm_f32,
     eval_convolution_nd_tiled, eval_dot_general_bytes_fast, eval_dot_general_nd_tiled,
     global_gemm_worker_pool, global_packed_panel_cache, pack_f32_to_bytes, pack_panel_a,
     pack_panel_a_bytes, pack_panel_b, pack_panel_b_bytes, pack_permuted_nd,

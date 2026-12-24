@@ -3,6 +3,7 @@
 use core::ffi::{c_int, c_void};
 use libtpu_core::error::{LibTpuError, LibTpuResult};
 use pyo3::ffi;
+#[allow(clippy::wildcard_imports, unused_imports)]
 use pyo3::prelude::*;
 
 /// `DLPack` v1.0 `DLDevice` C-ABI descriptor (`8` bytes).

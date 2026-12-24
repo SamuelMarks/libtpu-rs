@@ -25,6 +25,7 @@ pub mod runtime_state;
 pub mod types;
 
 #[cfg(test)]
+#[allow(clippy::indexing_slicing)]
 #[cfg_attr(coverage_nightly, coverage(off))]
 mod phase5_integration_tests;
 

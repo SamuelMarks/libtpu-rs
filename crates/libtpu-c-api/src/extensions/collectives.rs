@@ -2,6 +2,7 @@
 //!
 //! Implements `PJRT_Collectives_Extension` and `PJRT_CrossHostTransfers_Extension`.
 
+#[allow(clippy::wildcard_imports)]
 use super::args::*;
 use super::{dispatch_typed_extension_args, dispatch_typed_fallible_extension_args};
 use crate::pjrt_helpers::{
@@ -25,8 +26,9 @@ static COMMUNICATOR_ID_SEQ: AtomicU64 = AtomicU64::new(0);
 /// Monotonic counter of executed collective operations across communicators.
 pub(super) static COLLECTIVE_OPS_EXECUTED: AtomicU64 = AtomicU64::new(0);
 
-/// Active replica-group slot dispenser pairing sequential `PJRT_Collectives_CreateCommunicator`
-/// calls over identical `device_ids` into a shared multi-rank [`CollectiveCommunicator`] group.
+/// Active replica-group slot dispenser pairing sequential `PJRT_Collectives_CreateCommunicator` calls over identical `device_ids` into a shared multi-rank
+///
+/// [`CollectiveCommunicator`] group.
 static PENDING_COMM_GROUPS: OnceLock<Mutex<BTreeMap<Vec<DeviceId>, Vec<CollectiveCommunicator>>>> =
     OnceLock::new();
 
@@ -70,8 +72,9 @@ pub unsafe extern "C" fn PJRT_Collectives_Destroy(
     }
 }
 
-/// Allocates the next rank's [`CollectiveCommunicator`] for `devices`, creating a fresh shared
-/// group via [`CollectiveCommunicator::create_group`] whenever no unassigned ranks remain.
+/// Allocates the next rank's [`CollectiveCommunicator`] for `devices`,
+///
+/// creating a fresh shared group via [`CollectiveCommunicator::create_group`] whenever no unassigned ranks remain.
 ///
 /// # Arguments
 ///

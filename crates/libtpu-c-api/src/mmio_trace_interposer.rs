@@ -7,6 +7,7 @@
 //! page-fault CSR reads/writes, serializing trace streams and relocated `IMEM`/`CMEM` kernel
 //! captures into [`libtpu_core::proto::SiliconMmioTraceRecordProto`] and
 //! [`libtpu_core::proto::SiliconKernelCaptureProto`].
+#![allow(variant_size_differences)]
 
 use crate::pjrt_helpers::ffi_catch_unwind;
 use crate::rust_ergonomic_api::{c_status_err, c_status_ok};
@@ -349,8 +350,9 @@ impl SiliconTraceInterposerState {
         ))
     }
 
-    /// Records a `VFIO_DEVICE_GET_REGION_INFO` (`0x3b6c`) result so subsequent `mmap` calls on
-    /// `device_fd` map exact kernel region offsets back to `BAR0`, `BAR2`, `BAR4`, or `CONFIG`.
+    /// Records a `VFIO_DEVICE_GET_REGION_INFO` (`0x3b6c`) result so subsequent `mmap` calls on `device_fd` map exact kernel region offsets back to `BAR0`, `BAR2`, `BAR4`,
+    ///
+    /// or `CONFIG`.
     ///
     /// # Arguments
     ///
@@ -532,8 +534,9 @@ impl SiliconTraceInterposerState {
         self.push_record("mmap", fd, file_offset, length, 0, symbol)
     }
 
-    /// Resolves which `PCIe` BAR region an `mmap(fd, file_offset)` corresponds to across both
-    /// `VFIO` (dynamic `VFIO_DEVICE_GET_REGION_INFO` offsets) and `Gasket` (`0x0` / `0x1000_0000`).
+    /// Resolves which `PCIe` BAR region an `mmap(fd, file_offset)` corresponds to across both `VFIO` (dynamic `VFIO_DEVICE_GET_REGION_INFO` offsets) and `Gasket` (`0x0` /
+    ///
+    /// `0x1000_0000`).
     ///
     /// # Arguments
     ///
@@ -1045,6 +1048,7 @@ pub unsafe extern "C" fn libtpu_rs_mmio_trace_string_free(str_ptr: *mut c_char) 
 mod tests {
     //! Unit and 100% branch coverage tests for [`super::SiliconTraceInterposerState`].
 
+    #[allow(clippy::wildcard_imports)]
     use super::*;
     use crate::rust_ergonomic_api::libtpu_rs_status_free;
     use libtpu_core::proto::{

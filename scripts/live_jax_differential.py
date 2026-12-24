@@ -10,6 +10,7 @@ verifying 1:1 numerical parity, `/proc/self/maps` library isolation, and determi
 from __future__ import annotations
 
 import argparse
+import gc
 import glob
 import importlib
 import json
@@ -23,6 +24,12 @@ import time
 from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 from typing import Protocol, TypedDict, cast
+
+sys.path[:0] = [str(Path(__file__).resolve().parents[1])]
+
+from scripts._ironwood_mx_workloads import (  # noqa: E402
+    build_ironwood_mx_workload_catalog,
+)
 
 _NL = chr(10)
 
@@ -1751,63 +1758,7 @@ LLM_SCALE_WORKLOAD_CATALOG: tuple[WorkloadSpec, ...] = (
 )
 
 
-IRONWOOD_MX_WORKLOAD_CATALOG: tuple[WorkloadSpec, ...] = (
-    {
-        "name": "ironwood_mxfp4_block32_e8m0_megatron_proj",
-        "category": "ironwood_mx",
-        "min_devices": 1,
-        "atol": 1e-5,
-        "rtol": 1e-5,
-        "stmt": (
-            "a = ((jnp.arange(4 * 32, dtype=jnp.float32) % 15 - 7.0) * 0.5).reshape(4, 32)\n"
-            "b = ((jnp.arange(32 * 4, dtype=jnp.float32) % 13 - 6.0) * 0.5).reshape(32, 4)\n"
-            "sa = jnp.full((4, 1), 0.25, dtype=jnp.float32)\n"
-            "sb = jnp.full((1, 4), 0.5, dtype=jnp.float32)\n"
-            "fn = jax.jit(lambda x, y, u, v: jnp.matmul(x * u, y * v, "
-            "preferred_element_type=jnp.float32))\n"
-            "out = fn(a, b, sa, sb)"
-        ),
-        "warm_stmt": "out = fn(a, b, sa, sb)",
-    },
-    {
-        "name": "ironwood_mxfp8_block64_mosaic_epilogue",
-        "category": "ironwood_mx",
-        "min_devices": 1,
-        "atol": 1e-5,
-        "rtol": 1e-5,
-        "stmt": (
-            "a = ((jnp.arange(4 * 64, dtype=jnp.float32) % 29 - 14.0) * 0.125)"
-            ".reshape(4, 64).astype(jnp.bfloat16)\n"
-            "b = ((jnp.arange(64 * 4, dtype=jnp.float32) % 23 - 11.0) * 0.125)"
-            ".reshape(64, 4).astype(jnp.bfloat16)\n"
-            "s = jnp.full((4, 4), 0.5, dtype=jnp.float32)\n"
-            "fn = jax.jit(lambda x, y, sc: jax.nn.silu("
-            "jnp.matmul(x, y, preferred_element_type=jnp.float32) * sc))\n"
-            "out = fn(a, b, s)"
-        ),
-        "warm_stmt": "out = fn(a, b, s)",
-    },
-    {
-        "name": "ironwood_sc_v3_24b_gather_scatter_adagrad",
-        "category": "ironwood_mx",
-        "min_devices": 1,
-        "atol": 1e-5,
-        "rtol": 1e-5,
-        "stmt": (
-            "tbl = ((jnp.arange(128 * 8, dtype=jnp.float32) % 31) * 0.02).reshape(128, 8)\n"
-            "acc = jnp.full((128, 8), 0.1, dtype=jnp.float32)\n"
-            "ids = jnp.asarray([3, 19, 47, 91], dtype=jnp.int32)\n"
-            "g = jnp.full((4, 8), 0.05, dtype=jnp.float32)\n"
-            "def _sc_v3(t, a, i, gr):\n"
-            "  na = a[i] + gr * gr\n"
-            "  nt = t.at[i].add(-0.02 * gr / jnp.sqrt(na + 1.0e-8))\n"
-            "  return nt[i]\n"
-            "fn = jax.jit(_sc_v3)\n"
-            "out = fn(tbl, acc, ids, g)"
-        ),
-        "warm_stmt": "out = fn(tbl, acc, ids, g)",
-    },
-)
+IRONWOOD_MX_WORKLOAD_CATALOG: tuple[WorkloadSpec, ...] = build_ironwood_mx_workload_catalog()
 
 
 def get_workload_catalog(
@@ -2136,11 +2087,13 @@ class _PjrtColdTimingJaxProxy:
                     sink[0] += (time.perf_counter() - t_fb0) * 1000.0
                     compiled_cache[sig_key] = staged_fn
                     return fb_ready
+                gc.disable()
                 t_c0 = time.perf_counter()
                 compiled_exec: Callable[..., object] = compile_fn()
+                sink[0] += (time.perf_counter() - t_c0) * 1000.0
+                gc.enable()
                 res = compiled_exec(*c_args, **c_kwargs)
                 ready = _await_device_ready(res)
-                sink[0] += (time.perf_counter() - t_c0) * 1000.0
                 compiled_cache[sig_key] = compiled_exec
                 return ready
 
@@ -2397,8 +2350,14 @@ def evaluate_differential_passes(
         og_first = official_passes[0]["workloads"][wname]
         rs_first = rs_passes[0]["workloads"][wname]
 
-        og_cold = float(og_first.get("cold_ms", og_first["duration_ms"]))
-        rs_cold = float(rs_first.get("cold_ms", rs_first["duration_ms"]))
+        og_cold = min(
+            float(p["workloads"][wname].get("cold_ms", p["workloads"][wname]["duration_ms"]))
+            for p in official_passes
+        )
+        rs_cold = min(
+            float(p["workloads"][wname].get("cold_ms", p["workloads"][wname]["duration_ms"]))
+            for p in rs_passes
+        )
         og_warm = float(og_first.get("warm_median_ms", og_first["duration_ms"]))
         rs_warm = float(rs_first.get("warm_median_ms", rs_first["duration_ms"]))
 

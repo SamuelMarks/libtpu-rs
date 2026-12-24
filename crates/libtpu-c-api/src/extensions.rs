@@ -22,20 +22,28 @@
 //! 18. `PJRT_Profiler_Extension` (`40` bytes, `ext_type = 1`)
 
 /// `#[repr(C)]` argument structures, enums, and size assertions for PJRT extensions.
+///
 pub mod args;
 /// PJRT Collectives and Cross-Host Transfers extension entrypoints.
+///
 pub mod collectives;
 /// PJRT FFI, XLA Transform, Callback, PhaseCompile/Relocatable, and Triton extension entrypoints.
+///
 pub mod compiler;
 /// PJRT ABI Version, Shardings, and TPU Executable extension entrypoints.
+///
 pub mod executable;
 /// PJRT Multi-Slice and Megascale extension entrypoints.
+///
 pub mod megascale;
 /// PJRT Host Memory Allocator, Metadata, Memory Descriptions, Layouts, and Raw Buffer entrypoints.
+///
 pub mod memory;
 /// PJRT Profiler and `PLUGIN_Profiler_Api` extension entrypoints.
+///
 pub mod profiler;
 /// PJRT TPU Topology extension entrypoints.
+///
 pub mod topology;
 
 pub use args::*;
@@ -1309,4 +1317,6 @@ pub static EXT_01_FFI: PJRT_FFI_Extension = PJRT_FFI_Extension {
 };
 
 #[cfg(test)]
+#[allow(clippy::indexing_slicing)]
+#[cfg_attr(coverage_nightly, coverage(off))]
 mod tests;

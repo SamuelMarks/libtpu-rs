@@ -5,7 +5,7 @@
 //! bidirectional conversion to and from `xla.jellyfish.LloModuleProto`.
 
 use super::super::opcode::{InstructionAttrs, TpuInstructionBundle, TpuOpCode};
-use super::super::vliw::{
+use crate::compiler::vliw::{
     AsyncDmaSlot, ExtendedUnarySlot, MatrixMxuSlot, ScalarAluSlot, VectorAluSlot,
 };
 use crate::error::{LibTpuError, LibTpuResult};
@@ -1072,6 +1072,7 @@ impl LloBundle {
 #[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
     //! Unit tests for [`LloBundle`] MXU FP8 precision mode encoding.
+    #[allow(clippy::wildcard_imports)]
     use super::*;
     use crate::compiler::opcode::{
         InstructionAttrs, SlicedDiagonalDotAttr, TpuInstructionBundle, TpuOpCode,

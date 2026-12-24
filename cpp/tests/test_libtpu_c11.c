@@ -1068,6 +1068,18 @@ int main(void) {
       xsp_merged_len == 0U) {
     return 40;
   }
+  xsp_args.ptp_offsets_ns = xsp_bad_skew;
+  LibTpuCStatus xsp_mr_err = libtpu_rs_merge_multihost_xspace(&xsp_args);
+  if (xsp_mr_err.code == 0) {
+    return 40;
+  }
+  libtpu_rs_status_free(xsp_mr_err);
+  xsp_args.ptp_offsets_ns = xsp_good_skew;
+  xsp_merged_len = 0U;
+  if (libtpu_rs_merge_multihost_xspace(&xsp_args).code != 0 ||
+      xsp_merged_len == 0U) {
+    return 40;
+  }
 
   /* Phase 9 §12.1 C11 `libtpu_rs_query_hardware_sensor_telemetry` */
   _Static_assert(sizeof(LibTpuHardwareSensorTelemetry) == 64,
@@ -1089,6 +1101,22 @@ int main(void) {
       c11_sens.thermal_millicelsius == 0U || c11_sens.power_milliwatts == 0U ||
       c11_sens.hbm_capacity_bytes == 0ULL) {
     return 43;
+  }
+
+  /* Phase 2 §5.2 C11 `libtpu_rs_query_host_simd_capabilities` */
+  _Static_assert(sizeof(LibTpuHostSimdCapabilities) == 64,
+                 "C11 LibTpuHostSimdCapabilities == 64");
+  LibTpuCStatus simd_null_err = libtpu_rs_query_host_simd_capabilities(NULL);
+  if (simd_null_err.code == 0) {
+    return 44;
+  }
+  libtpu_rs_status_free(simd_null_err);
+  LibTpuHostSimdCapabilities c11_simd;
+  if (libtpu_rs_query_host_simd_capabilities(&c11_simd).code != 0 ||
+      c11_simd.active_gemm_workers == 0U || c11_simd.virtual_chip_count == 0U ||
+      c11_simd.subteam_threads_per_chip == 0U ||
+      c11_simd.emulated_hbm_quota_bytes == 0ULL) {
+    return 45;
   }
 
   libtpu_rs_client_destroy(don_cli);

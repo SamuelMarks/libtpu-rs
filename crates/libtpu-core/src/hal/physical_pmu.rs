@@ -81,8 +81,9 @@ pub const BAR2_GCSR_PMU_ICI_RX_BYTES: u64 = 0x0000_2660;
 /// BAR2 GCSR reading cumulative physical `ICI` virtual-channel credit stall cycles.
 pub const BAR2_GCSR_PMU_ICI_CREDIT_STALLS: u64 = 0x0000_2668;
 
-/// Fixed-layout 64-byte C ABI snapshot of physical BAR0/GCSR thermal, power, duty-cycle, HBM
-/// utilization, and `Stepwatch` core-state registers (`LibTpuHardwareSensorTelemetry`, §12.1).
+/// Fixed-layout 64-byte C ABI snapshot of physical BAR0/GCSR thermal, power, duty-cycle, HBM utilization,
+///
+/// and `Stepwatch` core-state registers (`LibTpuHardwareSensorTelemetry`, §12.1).
 #[repr(C)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Zeroable, Pod)]
 pub struct LibTpuHardwareSensorTelemetry {
@@ -123,8 +124,9 @@ fn global_hardware_sensor_map() -> &'static Mutex<BTreeMap<u32, LibTpuHardwareSe
     GLOBAL_HARDWARE_SENSOR_TABLE.get_or_init(|| Mutex::new(BTreeMap::new()))
 }
 
-/// Records a sampled [`LibTpuHardwareSensorTelemetry`] snapshot in the process-wide sensor table
-/// consumed by `GetLibtpuSdkApi`, C11 `libtpu_rs_query_hardware_sensor_telemetry`, and C++20.
+/// Records a sampled [`LibTpuHardwareSensorTelemetry`] snapshot in the process-wide sensor table consumed by `GetLibtpuSdkApi`,
+///
+/// C11 `libtpu_rs_query_hardware_sensor_telemetry`, and C++20.
 ///
 /// # Arguments
 ///
@@ -183,6 +185,87 @@ pub fn query_global_hardware_sensor_telemetry(
         hbm_bytes_in_use: hbm_used,
         hbm_capacity_bytes: hbm_cap,
     })
+}
+
+/// 64-byte C ABI host SIMD & emulated-TPU capability snapshot (`LibTpuHostSimdCapabilities`, Phase 2 §5.2).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct LibTpuHostSimdCapabilities {
+    /// Active [`crate::hal::emulator::tiled_gemm::SimdIsaLevel`] discriminant (`0..=7`).
+    pub simd_isa_level: u32,
+    /// Underlying host silicon [`crate::hal::emulator::tiled_gemm::SimdIsaLevel`] (`0..=7`).
+    pub physical_simd_isa_level: u32,
+    /// Total active persistent [`crate::hal::GemmWorkerPool`] threads (workers + caller).
+    pub active_gemm_workers: u32,
+    /// Configured virtual TPU chip count (`>= 1`).
+    pub virtual_chip_count: u32,
+    /// Balanced [`crate::types::SubteamThreadsPerVirtualChip`] budget per virtual chip (`>= 1`).
+    pub subteam_threads_per_chip: u32,
+    /// Current stationary [`crate::hal::PackedPanelCache`] entry count.
+    pub packed_panel_cache_entries: u32,
+    /// Cumulative stationary [`crate::hal::PackedPanelCache`] hit count.
+    pub packed_panel_cache_hits: u64,
+    /// Cumulative stationary [`crate::hal::PackedPanelCache`] miss count.
+    pub packed_panel_cache_misses: u64,
+    /// Effective per-chip [`crate::types::EmulatedHbmQuotaBytes`] cap in bytes.
+    pub emulated_hbm_quota_bytes: u64,
+    /// Peak allocated emulated HBM bytes observed across active devices.
+    pub emulated_hbm_peak_bytes: u64,
+    /// Active [`crate::types::ExecutionBackendProvenance`] code (`1 = PhysicalTpuSilicon`, `2 = VirtualEmulator`).
+    pub execution_backend_code: u32,
+    /// `1` when active `simd_isa_level` dispatches `bf16x2` / `BFMMLA` / `AMX-BF16` pair panels, else `0`.
+    pub uses_fused_bf16_pair_gemm: u32,
+}
+
+const _: () = assert!(size_of::<LibTpuHostSimdCapabilities>() == 64);
+
+/// Samples the live 64-byte [`LibTpuHostSimdCapabilities`] snapshot across host SIMD detection,
+/// [`crate::hal::GemmWorkerPool`], [`crate::hal::PackedPanelCache`], and emulated HBM state.
+#[must_use]
+pub fn query_global_host_simd_capabilities() -> LibTpuHostSimdCapabilities {
+    let active_isa = super::emulator::tiled_gemm::SimdIsaLevel::detect_host();
+    let phys_isa = super::emulator::tiled_gemm::SimdIsaLevel::detect_physical_host();
+    let gemm_threads = super::emulator::tiled_gemm::global_gemm_worker_pool()
+        .worker_count()
+        .saturating_add(1);
+    let cfg = crate::config::resolved_global_init_config();
+    let bounds = cfg.chips_per_host_bounds;
+    let chips = usize::try_from(bounds.x.max(1))
+        .unwrap_or(1)
+        .saturating_mul(usize::try_from(bounds.y.max(1)).unwrap_or(1))
+        .saturating_mul(usize::try_from(bounds.z.max(1)).unwrap_or(1))
+        .max(1);
+    let subteam = super::emulator::tiled_gemm::resolve_spmd_subteam_threads(chips);
+    let (cache_entries, cache_hits, cache_misses) =
+        super::emulator::tiled_gemm::global_packed_panel_cache()
+            .lock()
+            .stats();
+    let quota_bytes = cfg.effective_emulated_hbm_quota_bytes().0;
+    let peak_bytes = crate::driver::global_shared_runtime_state()
+        .all_device_hbm_snapshots()
+        .values()
+        .map(|s| s.peak_bytes_in_use)
+        .max()
+        .unwrap_or(0);
+    let virtual_code =
+        u32::from(crate::config::ExecutionBackendProvenance::VirtualEmulator.as_raw());
+    let backend_code = super::try_create_default_hal(&cfg).map_or(virtual_code, |h| {
+        u32::from(h.execution_backend_provenance().as_raw())
+    });
+    LibTpuHostSimdCapabilities {
+        simd_isa_level: u32::from(active_isa.as_raw()),
+        physical_simd_isa_level: u32::from(phys_isa.as_raw()),
+        active_gemm_workers: u32::try_from(gemm_threads).unwrap_or(1),
+        virtual_chip_count: u32::try_from(chips).unwrap_or(1),
+        subteam_threads_per_chip: subteam.0,
+        packed_panel_cache_entries: u32::try_from(cache_entries).unwrap_or(u32::MAX),
+        packed_panel_cache_hits: cache_hits,
+        packed_panel_cache_misses: cache_misses,
+        emulated_hbm_quota_bytes: quota_bytes,
+        emulated_hbm_peak_bytes: peak_bytes,
+        execution_backend_code: backend_code,
+        uses_fused_bf16_pair_gemm: u32::from(active_isa.uses_fused_bf16_pair_gemm()),
+    }
 }
 
 /// Active HBM trace-ring session descriptor returned by [`PhysicalHardwarePmuProfiler::start_hardware_pmu_and_trace_ring`].
@@ -385,8 +468,9 @@ impl PhysicalHardwarePmuProfiler {
         })
     }
 
-    /// Converts an ASIC cycle timestamp to calibrated host-correlated picoseconds using chip PLL
-    /// frequency (`pll_frequency_khz`) and signed IEEE-1588 PTP clock offset (`ptp_offset_ns`).
+    /// Converts an ASIC cycle timestamp to calibrated host-correlated picoseconds using chip PLL frequency (`pll_frequency_khz`) and signed IEEE-1588 PTP clock offset
+    ///
+    /// (`ptp_offset_ns`).
     ///
     /// # Arguments
     ///
@@ -408,9 +492,9 @@ impl PhysicalHardwarePmuProfiler {
             .max(0)
     }
 
-    /// Halts trace-ring capture, harvests raw hardware `TraceEntries` from `XPlaneTraceRing` via
-    /// `D2H` DMA, samples real `PMU` cycle/byte GCSRs, and builds a wire-compatible `XSpaceProto`
-    /// (`/device:TPU:0..N`, `/sparsecore:SC:0..3`, `/ici:Router`) (`TpuProfiler_Stop` / `CollectData`, §12.1).
+    /// Halts trace-ring capture, harvests raw hardware `TraceEntries` from `XPlaneTraceRing` via `D2H` DMA, samples real `PMU` cycle/byte GCSRs,
+    ///
+    /// and builds a wire-compatible `XSpaceProto` (`/device:TPU:0..N`, `/sparsecore:SC:0..3`, `/ici:Router`) (`TpuProfiler_Stop` / `CollectData`, §12.1).
     ///
     /// # Arguments
     ///
@@ -794,9 +878,9 @@ impl PhysicalHardwarePmuProfiler {
         }
     }
 
-    /// Samples live BAR0/GCSR thermal (`millicelsius`), power (`milliwatts`), duty-cycle, HBM
-    /// utilization, and `Stepwatch` core-state registers, publishing the result into the global
-    /// SDK/C11/C++20 sensor table (§12.1).
+    /// Samples live BAR0/GCSR thermal (`millicelsius`), power (`milliwatts`), duty-cycle, HBM utilization, and `Stepwatch` core-state registers,
+    ///
+    /// publishing the result into the global SDK/C11/C++20 sensor table (§12.1).
     ///
     /// # Arguments
     ///
@@ -877,6 +961,34 @@ impl PhysicalHardwarePmuProfiler {
         record_global_hardware_sensor_telemetry(snap);
         Ok(snap)
     }
+
+    /// Merges `2`–`64+` multi-rack BAR0 `PMU` `D2H`-harvested `XSpace` captures (`Phase 5` §8.3).
+    ///
+    /// Correlates Linux `/dev/ptp*` PHC (`CLOCK_TAI`) and Optical OCS sync beacons within `skew_budget`.
+    ///
+    /// # Arguments
+    ///
+    /// * `pod_slice_id` - Multi-rack pod slice identifier.
+    /// * `skew_budget` - Maximum tolerated inter-rack PTP `CLOCK_TAI` skew (`PtpMaxSkewBudgetNs`).
+    /// * `anchor` - Common multi-rack timeline anchor (`XSpaceClockAlignmentAnchorNs`).
+    /// * `hosts` - Slice of per-host [`crate::proto::MultiRackHostXSpaceInput`] captures.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LibTpuError::MultiRackPtpXSpaceMergeError`] if `hosts` is empty, host ranks or
+    /// `OcsGlobalSyncEpoch` beacons conflict, decode fails, or PTP skew exceeds `skew_budget`.
+    pub fn merge_multirack_harvested_xspaces(
+        pod_slice_id: u32,
+        skew_budget: crate::types::PtpMaxSkewBudgetNs,
+        anchor: crate::types::XSpaceClockAlignmentAnchorNs,
+        hosts: &[crate::proto::MultiRackHostXSpaceInput<'_>],
+    ) -> LibTpuResult<XSpaceProto> {
+        use crate::proto::MultiHostXSpaceMergerPort as _;
+        let merger = crate::proto::DefaultMultiHostXSpaceMerger;
+        let wire =
+            merger.merge_multirack_ptp_ocs_xspaces_pb(pod_slice_id, skew_budget, anchor, hosts)?;
+        XSpaceProto::decode_proto(&wire)
+    }
 }
 
 #[cfg(test)]
@@ -884,6 +996,7 @@ impl PhysicalHardwarePmuProfiler {
 mod tests {
     //! Unit tests achieving 100% function, line, and branch coverage for `physical_pmu`.
 
+    #[allow(clippy::wildcard_imports)]
     use super::*;
     use crate::config::TpuInitConfig;
     use crate::hal::KernelDriverMode;
@@ -1379,6 +1492,43 @@ mod tests {
                 .is_err()
             );
         }
+
+        // 3. Phase 5 §8.3: `PhysicalHardwarePmuProfiler::merge_multirack_harvested_xspaces`
+        let mr_hosts: Vec<crate::proto::MultiRackHostXSpaceInput<'_>> = (0_u32..16_u32)
+            .map(|h| crate::proto::MultiRackHostXSpaceInput {
+                rack_coord: crate::types::OcsRackCoordinate {
+                    rack_x: u16::try_from(h / 4).unwrap_or(0),
+                    rack_y: 0,
+                    rack_z: 0,
+                },
+                host_rank: crate::types::PodSliceHostRank(h),
+                ptp_tai_offset_ns: crate::types::PtpClockOffsetNs(i64::from(h) - 8),
+                ocs_sync_epoch: crate::types::OcsGlobalSyncEpoch(12),
+                xspace_pb: &[],
+            })
+            .collect();
+        let merged_mr = PhysicalHardwarePmuProfiler::merge_multirack_harvested_xspaces(
+            4,
+            crate::types::PtpMaxSkewBudgetNs(50),
+            crate::types::XSpaceClockAlignmentAnchorNs(1_000),
+            &mr_hosts,
+        )?;
+        assert_eq!(merged_mr.hostnames.len(), 16);
+        assert!(
+            merged_mr
+                .planes
+                .iter()
+                .any(|p| p.name == "/host:15/ocs:CircuitSwitch")
+        );
+        assert!(matches!(
+            PhysicalHardwarePmuProfiler::merge_multirack_harvested_xspaces(
+                4,
+                crate::types::PtpMaxSkewBudgetNs(5),
+                crate::types::XSpaceClockAlignmentAnchorNs(1_000),
+                &mr_hosts,
+            ),
+            Err(LibTpuError::MultiRackPtpXSpaceMergeError(_))
+        ));
         Ok(())
     }
 }

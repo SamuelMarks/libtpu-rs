@@ -251,6 +251,7 @@ impl SdyCustomAttr {
     /// * `strings` - Section `0` (`kString`) table.
     /// * `resolved_attrs` - Previously-resolved [`MlirAttribute`] table.
     #[must_use]
+    #[allow(clippy::too_many_lines)]
     pub fn to_mlir_attribute(
         &self,
         strings: &[String],

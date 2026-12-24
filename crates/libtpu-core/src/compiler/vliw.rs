@@ -1,4 +1,5 @@
 //! Functional-unit slot descriptors, scoreboard, polyhedral tiling, modulo pipeline helpers,
+//!
 //! and LLO assembly formatting/parsing over [`LloBundle`] and generation-exact [`super::isa`] codecs.
 //!
 //! All synthetic `TensorCoreVliwBundle`, `VliwBundleHeader` (`pc_offset: u32`), and `0x5A` CRC-8
@@ -708,7 +709,7 @@ impl VliwScoreboard {
     /// * `v0_vmem_offset` - Byte offset in `VMEM` accessed by `V0`.
     /// * `d0_vmem_offset` - Byte offset in `VMEM` accessed by `D0`.
     #[must_use]
-    #[allow(clippy::indexing_slicing, clippy::cast_possible_truncation)]
+    #[allow(clippy::cast_possible_truncation)]
     pub fn check_vmem_bank_conflict(
         &self,
         v0_vmem_offset: Option<u64>,
@@ -717,7 +718,11 @@ impl VliwScoreboard {
         let v_bank = v0_vmem_offset.map(|off| ((off / 256) as usize) & 15);
         let d_bank = d0_vmem_offset.map(|off| ((off / 256) as usize) & 15);
         let primary_bank = v_bank.or(d_bank).unwrap_or(0);
-        let bank_stall = self.vmem_bank_ready[primary_bank]
+        let bank_stall = self
+            .vmem_bank_ready
+            .get(primary_bank)
+            .copied()
+            .unwrap_or(0)
             .saturating_sub(self.current_cycle)
             .min(15);
         let same_bank_penalty = u32::from(v_bank.is_some() && (v_bank == d_bank));
@@ -731,33 +736,57 @@ impl VliwScoreboard {
     ///
     /// * `bundle` - Logical [`TpuInstructionBundle`] being scheduled.
     /// * `latency` - Functional unit latency in cycles.
-    #[allow(clippy::indexing_slicing, clippy::cast_possible_truncation)]
+    #[allow(clippy::cast_possible_truncation)]
     pub fn record_issue(&mut self, bundle: &TpuInstructionBundle, latency: u8) -> u8 {
         let mut required_cycle = self.current_cycle;
         for &src_slot in &bundle.operand_slots {
-            required_cycle = required_cycle.max(self.vreg_ready[src_slot & 63]);
+            required_cycle =
+                required_cycle.max(self.vreg_ready.get(src_slot & 63).copied().unwrap_or(0));
         }
-        required_cycle = required_cycle.max(self.vreg_ready[bundle.output_slot & 63]);
+        required_cycle = required_cycle.max(
+            self.vreg_ready
+                .get(bundle.output_slot & 63)
+                .copied()
+                .unwrap_or(0),
+        );
         let v0_bank = bundle.output_slot & 15;
-        required_cycle = required_cycle.max(self.vmem_bank_ready[v0_bank]);
+        required_cycle =
+            required_cycle.max(self.vmem_bank_ready.get(v0_bank).copied().unwrap_or(0));
         if bundle.opcode == TpuOpCode::DotGeneralF32 {
             required_cycle = required_cycle.max(self.mxu_accum_ready[0]);
         }
         if bundle.opcode.has_side_effects() {
-            required_cycle =
-                required_cycle.max(self.sync_flag_ready[(bundle.sync_flag_id as usize) & 255]);
+            required_cycle = required_cycle.max(
+                self.sync_flag_ready
+                    .get((bundle.sync_flag_id as usize) & 255)
+                    .copied()
+                    .unwrap_or(0),
+            );
         }
         let stall_cycles = required_cycle.saturating_sub(self.current_cycle).min(15) as u8;
         self.current_cycle = required_cycle.saturating_add(1);
         let ready_at = self.current_cycle.saturating_add(u32::from(latency));
-        self.vreg_ready[bundle.output_slot & 63] = ready_at;
-        self.vmem_bank_ready[v0_bank] = self.current_cycle.saturating_add(1);
-        self.sreg_ready[bundle.attrs.iota_dim & 63] = self.current_cycle.saturating_add(1);
+        let mut scratch = 0_u32;
+        *self
+            .vreg_ready
+            .get_mut(bundle.output_slot & 63)
+            .unwrap_or(&mut scratch) = ready_at;
+        *self
+            .vmem_bank_ready
+            .get_mut(v0_bank)
+            .unwrap_or(&mut scratch) = self.current_cycle.saturating_add(1);
+        *self
+            .sreg_ready
+            .get_mut(bundle.attrs.iota_dim & 63)
+            .unwrap_or(&mut scratch) = self.current_cycle.saturating_add(1);
         if bundle.opcode == TpuOpCode::DotGeneralF32 {
             self.mxu_accum_ready[0] = ready_at;
         }
         if bundle.opcode.has_side_effects() {
-            self.sync_flag_ready[(bundle.sync_flag_id as usize) & 255] = ready_at;
+            *self
+                .sync_flag_ready
+                .get_mut((bundle.sync_flag_id as usize) & 255)
+                .unwrap_or(&mut scratch) = ready_at;
         }
         stall_cycles
     }
@@ -1191,10 +1220,41 @@ impl LloVliwScheduler {
     }
 }
 
-impl TpuInstructionBundle {
+/// Extension trait providing VLIW instruction word and architectural [`LloBundle`] codecs for [`TpuInstructionBundle`].
+pub trait TpuInstructionBundleVliwExt: Sized {
     /// Encodes this [`TpuInstructionBundle`] into a 16-byte binary [`VliwInstructionWord`].
     #[must_use]
-    pub fn encode_vliw_word(&self) -> VliwInstructionWord {
+    fn encode_vliw_word(&self) -> VliwInstructionWord;
+
+    /// Encodes this [`TpuInstructionBundle`] into an architectural [`LloBundle`].
+    #[must_use]
+    fn encode_architectural_bundle(&self) -> LloBundle;
+
+    /// Encodes this [`TpuInstructionBundle`] into an [`LloBundle`] for `generation` and `stall_cycles`.
+    ///
+    /// # Arguments
+    ///
+    /// * `generation` - Target [`TpuGeneration`].
+    /// * `stall_cycles` - Inter-bundle hazard stall cycles (`0..=15`).
+    #[must_use]
+    fn encode_for_generation(&self, generation: TpuGeneration, stall_cycles: u8) -> LloBundle;
+
+    /// Reconstructs a [`TpuInstructionBundle`] from an [`LloBundle`] at `pc_offset`.
+    ///
+    /// # Arguments
+    ///
+    /// * `bundle` - Decoded [`LloBundle`].
+    /// * `pc_offset` - Positional bundle index in `IMEM`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LibTpuError`] if the encoded opcode is invalid.
+    fn from_llo_bundle(bundle: &LloBundle, pc_offset: u32) -> LibTpuResult<Self>;
+}
+
+impl TpuInstructionBundleVliwExt for TpuInstructionBundle {
+    /// Encodes this [`TpuInstructionBundle`] into a 16-byte binary [`VliwInstructionWord`].
+    fn encode_vliw_word(&self) -> VliwInstructionWord {
         let mut flags: u16 = 0;
         if self.opcode.is_binary() {
             flags |= 1 << 0;
@@ -1218,8 +1278,7 @@ impl TpuInstructionBundle {
     }
 
     /// Encodes this [`TpuInstructionBundle`] into an architectural [`LloBundle`].
-    #[must_use]
-    pub fn encode_architectural_bundle(&self) -> LloBundle {
+    fn encode_architectural_bundle(&self) -> LloBundle {
         let tpu_gen = crate::config::global_init_config().generation;
         self.encode_for_generation(tpu_gen, 0)
     }
@@ -1230,9 +1289,8 @@ impl TpuInstructionBundle {
     ///
     /// * `generation` - Target [`TpuGeneration`].
     /// * `stall_cycles` - Inter-bundle hazard stall cycles (`0..=15`).
-    #[must_use]
     #[allow(clippy::too_many_lines)]
-    pub fn encode_for_generation(&self, generation: TpuGeneration, stall_cycles: u8) -> LloBundle {
+    fn encode_for_generation(&self, generation: TpuGeneration, stall_cycles: u8) -> LloBundle {
         let s0 = u32::try_from(self.operand_slots.first().copied().unwrap_or(0)).unwrap_or(0);
         let s1 = u32::try_from(self.operand_slots.get(1).copied().unwrap_or(0)).unwrap_or(0);
         let s2 = u32::try_from(self.operand_slots.get(2).copied().unwrap_or(0)).unwrap_or(0);
@@ -1351,7 +1409,7 @@ impl TpuInstructionBundle {
     /// # Errors
     ///
     /// Returns [`LibTpuError`] if the encoded opcode is invalid.
-    pub fn from_llo_bundle(bundle: &LloBundle, pc_offset: u32) -> LibTpuResult<Self> {
+    fn from_llo_bundle(bundle: &LloBundle, pc_offset: u32) -> LibTpuResult<Self> {
         let mut ir = bundle.to_ir_bundle(pc_offset)?;
         ir.attrs.iota_dim = usize::from(bundle.scalar_slots[0].src0_sreg);
         ir.attrs.concat_dim = usize::from(bundle.scalar_slots[0].src1_sreg);
@@ -1383,7 +1441,9 @@ pub fn roundtrip_generation_bundle(
 }
 
 #[cfg(test)]
+#[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
+    #[allow(clippy::wildcard_imports)]
     use super::*;
     use crate::compiler::opcode::InstructionAttrs;
 

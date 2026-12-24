@@ -5544,6 +5544,17 @@ typedef struct LibTpuMultiHostXSpaceMergeArgs {
 LibTpuCStatus
 libtpu_rs_merge_multihost_xspace_pb(LibTpuMultiHostXSpaceMergeArgs *args);
 
+/**
+ * @brief Merges `num_hosts` (`2`-`64+` multi-rack pod hosts) per-host
+ * `tensorflow.profiler.XSpace` protobufs onto a `/dev/ptp*` PHC (`CLOCK_TAI`) +
+ * Optical OCS-correlated pod timeline (`<= 50 ns` skew) including
+ * `/ocs:CircuitSwitch` planes (`libtpu_rs_merge_multihost_xspace`).
+ * @param args Mutable pointer to an 80-byte `LibTpuMultiHostXSpaceMergeArgs`.
+ * @return `LibTpuCStatus` (`code == 0` on success).
+ */
+LibTpuCStatus
+libtpu_rs_merge_multihost_xspace(LibTpuMultiHostXSpaceMergeArgs *args);
+
 /** @brief Unknown / uninitialized execution backend provenance (`0`). */
 #define LIBTPU_EXECUTION_BACKEND_UNKNOWN ((uint8_t)0U)
 /** @brief Direct physical Google Cloud TPU silicon execution backend (`1`). */
@@ -5611,6 +5622,52 @@ typedef struct LibTpuHardwareSensorTelemetry {
  */
 LibTpuCStatus libtpu_rs_query_hardware_sensor_telemetry(
     uint32_t device_id, LibTpuHardwareSensorTelemetry *out_telemetry);
+
+/**
+ * @brief 64-byte C ABI host SIMD & emulated-TPU capability snapshot
+ * (`LibTpuHostSimdCapabilities`, Phase 2 §5.2).
+ */
+typedef struct LibTpuHostSimdCapabilities {
+  /** @brief Active `SimdIsaLevel` discriminant (`0..=7`). */
+  uint32_t simd_isa_level;
+  /** @brief Underlying physical silicon `SimdIsaLevel` discriminant (`0..=7`).
+   */
+  uint32_t physical_simd_isa_level;
+  /** @brief Total persistent `GemmWorkerPool` threads (workers + caller). */
+  uint32_t active_gemm_workers;
+  /** @brief Configured virtual TPU chip count (`>= 1`). */
+  uint32_t virtual_chip_count;
+  /** @brief Balanced `SubteamThreadsPerVirtualChip` budget per virtual chip. */
+  uint32_t subteam_threads_per_chip;
+  /** @brief Stationary `PackedPanelCache` active entry count. */
+  uint32_t packed_panel_cache_entries;
+  /** @brief Cumulative stationary `PackedPanelCache` hit count. */
+  uint64_t packed_panel_cache_hits;
+  /** @brief Cumulative stationary `PackedPanelCache` miss count. */
+  uint64_t packed_panel_cache_misses;
+  /** @brief Effective per-chip `EmulatedHbmQuotaBytes` limit in bytes. */
+  uint64_t emulated_hbm_quota_bytes;
+  /** @brief Peak allocated emulated HBM bytes observed across active devices.
+   */
+  uint64_t emulated_hbm_peak_bytes;
+  /** @brief Active execution backend code (`1 = PhysicalTpuSilicon`,
+   * `2 = VirtualEmulator`). */
+  uint32_t execution_backend_code;
+  /** @brief `1` when active `simd_isa_level` dispatches fused `bf16x2` /
+   * `BFMMLA` / `AMX-BF16` pair panels, else `0`. */
+  uint32_t uses_fused_bf16_pair_gemm;
+} LibTpuHostSimdCapabilities;
+
+/**
+ * @brief Queries the 64-byte host SIMD & emulated-TPU capability snapshot
+ * (`libtpu_rs_query_host_simd_capabilities`).
+ * @param out_capabilities Non-null writable pointer receiving the 64-byte
+ * `LibTpuHostSimdCapabilities`.
+ * @return `LibTpuCStatus` (`code == 0` on success, `code == 3` if
+ * `out_capabilities == NULL`).
+ */
+LibTpuCStatus libtpu_rs_query_host_simd_capabilities(
+    LibTpuHostSimdCapabilities *out_capabilities);
 
 /** @cond INTERNAL */
 #if defined(__cplusplus)
@@ -5750,6 +5807,8 @@ static_assert(sizeof(LibTpuMultiHostXSpaceMergeArgs) == 80,
               "LibTpuMultiHostXSpaceMergeArgs == 80");
 static_assert(sizeof(LibTpuHardwareSensorTelemetry) == 64,
               "LibTpuHardwareSensorTelemetry == 64");
+static_assert(sizeof(LibTpuHostSimdCapabilities) == 64,
+              "LibTpuHostSimdCapabilities == 64");
 #elif defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L
 _Static_assert(sizeof(PJRT_Extension_Base) == 24, "PJRT_Extension_Base == 24");
 _Static_assert(sizeof(PJRT_Api_Version) == 24, "PJRT_Api_Version == 24");
@@ -5799,6 +5858,8 @@ _Static_assert(sizeof(LibTpuMultiHostXSpaceMergeArgs) == 80,
                "LibTpuMultiHostXSpaceMergeArgs == 80");
 _Static_assert(sizeof(LibTpuHardwareSensorTelemetry) == 64,
                "LibTpuHardwareSensorTelemetry == 64");
+_Static_assert(sizeof(LibTpuHostSimdCapabilities) == 64,
+               "LibTpuHostSimdCapabilities == 64");
 #endif
 /** @endcond */
 

@@ -1,14 +1,19 @@
 //! PJRT client, topology description, and execution context C API entrypoints (`PJRT_Client_*`, `PJRT_TopologyDescription_*`).
 
 /// `PJRT_Client_*` C API entrypoints for buffer creation, aliases, async H2D, and DMA mapping.
+///
 pub mod buffer_creation;
 /// `PJRT_Client_*` C API entrypoints for client lifecycle, device/memory queries, and compilation.
+///
 pub mod client;
 /// `PJRT_ExecuteContext_*` C API entrypoints for execution context creation and destruction.
+///
 pub mod execute_context;
 /// `PJRT_TopologyDescription_*` C API entrypoints for TPU topology inspection and serialization.
+///
 pub mod topology_description;
 
+#[allow(clippy::wildcard_imports)]
 use super::*;
 
 pub use buffer_creation::*;
@@ -25,6 +30,7 @@ pub use topology_description::*;
 )]
 #[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
+    #[allow(clippy::wildcard_imports)]
     use super::*;
     use crate::pjrt_buffer_api::{
         PJRT_AsyncHostToDeviceTransferManager_Destroy, PJRT_Buffer_Destroy,
@@ -37,6 +43,7 @@ mod tests {
     use crate::rust_ergonomic_api::libtpu_rs_buffer_destroy;
 
     #[test]
+    #[allow(clippy::too_many_lines)]
     fn test_pjrt_client_topology_and_execute_context_api() {
         // SAFETY: Testing PJRT client, topology description, compile, and execute context entrypoints.
         unsafe {

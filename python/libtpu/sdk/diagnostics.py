@@ -1446,6 +1446,11 @@ def query_execution_backend(
     }
 
 
+from libtpu.sdk._simd_diagnostics import (  # noqa: E402
+    HostSimdCapabilitiesDict,
+    get_host_simd_capabilities,
+)
+
 __all__: list[str] = [
     "CompilerMetadataReport",
     "CompletedProgramInfoDict",
@@ -1458,6 +1463,7 @@ __all__: list[str] = [
     "CoreIdentifierDict",
     "CoreStateSummaryDict",
     "ExecutionBackendReport",
+    "HostSimdCapabilitiesDict",
     "QueuedProgramInfoDict",
     "SequencerInfoDict",
     "StallArtifactMetadataDict",
@@ -1467,6 +1473,7 @@ __all__: list[str] = [
     "compute_torus_route_hops",
     "emit_proto_schema",
     "evaluate_stepwatch_pmu_stall_triggers",
+    "get_host_simd_capabilities",
     "invoke_coordination_grpc",
     "protodesc_cold_file_count",
     "query_execution_backend",

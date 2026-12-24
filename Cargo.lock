@@ -433,6 +433,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "libtpu-compiler"
+version = "0.0.54"
+dependencies = [
+ "libtpu-hal",
+ "libtpu-proto",
+ "libtpu-types",
+ "num_enum",
+ "parking_lot",
+ "winnow",
+]
+
+[[package]]
 name = "libtpu-core"
 version = "0.0.54"
 dependencies = [
@@ -440,32 +452,31 @@ dependencies = [
  "blake3",
  "brotli",
  "bytemuck",
- "cpp_demangle",
  "derive_more",
  "float8",
- "gimli",
- "goblin",
  "half",
- "heck",
- "iced-x86",
  "indexmap",
  "lexopt",
  "libc",
+ "libtpu-compiler",
+ "libtpu-distributed",
+ "libtpu-elf",
+ "libtpu-hal",
+ "libtpu-proto",
  "libtpu-proto-s0",
  "libtpu-proto-s1",
  "libtpu-proto-s2",
  "libtpu-proto-s3",
  "libtpu-proto-s4",
  "libtpu-proto-s5",
+ "libtpu-types",
  "memmap2",
  "num-complex",
  "num_enum",
- "object",
  "parking_lot",
  "petgraph",
  "proptest",
  "prost",
- "prost-build",
  "prost-reflect",
  "prost-types",
  "protox",
@@ -477,6 +488,86 @@ dependencies = [
 ]
 
 [[package]]
+name = "libtpu-distributed"
+version = "0.0.54"
+dependencies = [
+ "bitflags",
+ "brotli",
+ "bytemuck",
+ "libtpu-proto",
+ "libtpu-types",
+ "parking_lot",
+ "prost",
+]
+
+[[package]]
+name = "libtpu-elf"
+version = "0.0.54"
+dependencies = [
+ "blake3",
+ "brotli",
+ "bytemuck",
+ "cpp_demangle",
+ "gimli",
+ "goblin",
+ "iced-x86",
+ "libtpu-hal",
+ "libtpu-proto",
+ "libtpu-types",
+ "object",
+ "prost",
+ "prost-reflect",
+ "prost-types",
+ "protox",
+ "serde",
+ "serde_json",
+ "sha2",
+]
+
+[[package]]
+name = "libtpu-hal"
+version = "0.0.54"
+dependencies = [
+ "bitflags",
+ "blake3",
+ "bytemuck",
+ "half",
+ "lexopt",
+ "libtpu-proto",
+ "libtpu-types",
+ "parking_lot",
+ "proptest",
+ "prost-reflect",
+ "serde",
+ "smallvec",
+ "winnow",
+]
+
+[[package]]
+name = "libtpu-proto"
+version = "0.0.54"
+dependencies = [
+ "brotli",
+ "heck",
+ "libtpu-proto-s0",
+ "libtpu-proto-s1",
+ "libtpu-proto-s2",
+ "libtpu-proto-s3",
+ "libtpu-proto-s4",
+ "libtpu-proto-s5",
+ "libtpu-types",
+ "proptest",
+ "prost",
+ "prost-build",
+ "prost-reflect",
+ "prost-types",
+ "protox",
+ "serde",
+ "serde_json",
+ "sha2",
+]
+
+[[package]]
 name = "libtpu-proto-s0"
 version = "0.0.54"
 dependencies = [
@@ -485,6 +576,9 @@ dependencies = [
  "prost-build",
  "prost-types",
  "protox",
+ "serde",
+ "serde_json",
+ "sha2",
 ]
 
 [[package]]
@@ -497,6 +591,9 @@ dependencies = [
  "prost-build",
  "prost-types",
  "protox",
+ "serde",
+ "serde_json",
+ "sha2",
 ]
 
 [[package]]
@@ -510,6 +607,9 @@ dependencies = [
  "prost-build",
  "prost-types",
  "protox",
+ "serde",
+ "serde_json",
+ "sha2",
 ]
 
 [[package]]
@@ -524,6 +624,9 @@ dependencies = [
  "prost-build",
  "prost-types",
  "protox",
+ "serde",
+ "serde_json",
+ "sha2",
 ]
 
 [[package]]
@@ -539,6 +642,9 @@ dependencies = [
  "prost-build",
  "prost-types",
  "protox",
+ "serde",
+ "serde_json",
+ "sha2",
 ]
 
 [[package]]
@@ -555,6 +661,9 @@ dependencies = [
  "prost-build",
  "prost-types",
  "protox",
+ "serde",
+ "serde_json",
+ "sha2",
 ]
 
 [[package]]
@@ -564,6 +673,32 @@ dependencies = [
  "libtpu-core",
  "parking_lot",
  "pyo3",
+]
+
+[[package]]
+name = "libtpu-types"
+version = "0.0.54"
+dependencies = [
+ "bitflags",
+ "blake3",
+ "bytemuck",
+ "cpp_demangle",
+ "derive_more",
+ "float8",
+ "gimli",
+ "goblin",
+ "half",
+ "lexopt",
+ "libtpu-proto-s4",
+ "num-complex",
+ "num_enum",
+ "object",
+ "proptest",
+ "prost",
+ "prost-reflect",
+ "serde_json",
+ "smallvec",
+ "winnow",
 ]
 
 [[package]]

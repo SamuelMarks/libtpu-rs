@@ -1,4 +1,5 @@
 //! Authentic `DeepSea` hardware VLIW, `SparseCore`, and `BarnaCore` bitfield packers, HBM chunk
+//!
 //! framers, and lossless `IMEM` round-trip verifiers (`crates/libtpu-core/src/compiler/isa/hardware_bitfields.rs`).
 //!
 //! Operates directly on [`HardwareIsaBitfieldSpecProto`] tables lifted from official `libtpu.so`
@@ -550,9 +551,11 @@ pub fn verify_official_imem_stream_roundtrip(
 #[cfg(test)]
 #[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
-    //! Unit and 100% branch tests for [`super::verify_official_imem_stream_roundtrip`] against
-    //! real `libtpu.so` (`v0.0.54`) hardware `IMEM` bitstreams and lifted [`HardwareIsaBitfieldSpecProto`]s.
+    //! Unit and 100% branch tests for [`super::verify_official_imem_stream_roundtrip`] against real `libtpu.so` (`v0.0.54`) hardware `IMEM` bitstreams and lifted
+    //!
+    //! [`HardwareIsaBitfieldSpecProto`]s.
 
+    #[allow(clippy::wildcard_imports)]
     use super::*;
 
     #[test]

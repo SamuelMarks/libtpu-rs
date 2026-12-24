@@ -8,6 +8,9 @@
 //! - [`GhostfishIsaCodec`] (`gfc`, Cloud TPU v6e Trillium, `64` B / `512`-bit, `256x256` MXU & `SparseCore` v2/v3 sync)
 //! - [`IronwoodIsaCodec`] (`iwc`, Cloud TPU v7x Ironwood, `64` B / `512`-bit, `E8M0FNU`+`E2M1FN` microscaling & 192 GiB `HBM3e`)
 
+#[allow(clippy::wildcard_imports, unused_imports)]
+use super::*;
+
 pub mod codecs;
 pub mod deepsea_lowering;
 pub mod golden;

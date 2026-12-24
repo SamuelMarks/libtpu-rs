@@ -65,6 +65,8 @@ pub struct SimulatedTpuHal {
     pub(super) devices_poisoned: std::sync::atomic::AtomicBool,
     /// Emulated `PCIe` BAR0 MMIO CSR bank updated during DMA and `TensorCore` execution.
     pub mmio: EmulatedKernelDriverBackend,
+    /// Optional explicit emulated HBM capacity quota (`--xla_tpu_emulated_hbm_limit_mib=<MiB>`).
+    emulated_hbm_quota_override: Option<crate::types::EmulatedHbmQuotaBytes>,
     /// Synchronized runtime telemetry, live buffer registry, and `XSpace` trace state.
     runtime_state: Arc<SharedTpuRuntimeState>,
 }
@@ -221,6 +223,7 @@ impl SimulatedTpuHal {
             devices: Mutex::new(state_map),
             devices_poisoned: std::sync::atomic::AtomicBool::new(false),
             mmio: EmulatedKernelDriverBackend::default(),
+            emulated_hbm_quota_override: config.emulated_hbm_quota_override(),
             runtime_state,
         }
     }
@@ -487,7 +490,37 @@ impl TpuHal for SimulatedTpuHal {
                 device_id: device_id.0,
             })?;
         let alloc_size = size.0.max(256);
-        let addr = dev.region_allocator.allocate(alloc_size)?;
+        if let Some(quota) = self
+            .emulated_hbm_quota_override
+            .or_else(crate::config::resolved_emulated_hbm_quota_override_fast)
+        {
+            let _ = quota.checked_reserve(
+                device_id.0,
+                self.topology.generation.short_name(),
+                u64::try_from(dev.bytes_in_use).unwrap_or(u64::MAX),
+                u64::try_from(alloc_size).unwrap_or(u64::MAX),
+            )?;
+        }
+        let gen_quota =
+            crate::types::EmulatedHbmQuotaBytes::for_generation(self.topology.generation);
+        let addr = match dev.region_allocator.allocate(alloc_size) {
+            Ok(a) => a,
+            Err(LibTpuError::OutOfMemory { .. }) if dev.capacity_bytes as u64 >= gen_quota.0 => {
+                return Err(LibTpuError::emulated_hbm_quota_exceeded_error(
+                    device_id.0,
+                    self.topology.generation.short_name(),
+                    u64::try_from(alloc_size).unwrap_or(u64::MAX),
+                    u64::try_from(dev.bytes_in_use).unwrap_or(0),
+                    gen_quota.0,
+                    format!(
+                        "Emulated TPU HBM allocation ({alloc_size} B) exceeds {} device capacity ({} B)",
+                        self.topology.generation.short_name(),
+                        gen_quota.0
+                    ),
+                ));
+            }
+            Err(e) => return Err(e),
+        };
         let init_vec = if alloc_size >= 16_777_216 {
             Vec::new()
         } else {
@@ -649,9 +682,73 @@ impl TpuHal for SimulatedTpuHal {
                 super::emulator::core_engine::refresh_slab_token(buf);
             }
         }
+        if max_cached_bytes == 0
+            && let &[tbl_a, acc_a, idx_a, grd_a] = inputs
+            && outputs == [tbl_a, acc_a]
+            && tbl_a != acc_a
+            && ![tbl_a, acc_a].contains(&idx_a)
+            && ![tbl_a, acc_a].contains(&grd_a)
+            && [tbl_a, acc_a, idx_a, grd_a]
+                .iter()
+                .all(|addr| dev.allocations.contains_key(addr))
+            && let Some(adagrad_spec) = Self::detect_donated_2table_adagrad_spec(program)
+        {
+            let mut tbl_vec = dev
+                .allocations
+                .get_mut(&tbl_a)
+                .map(std::mem::take)
+                .unwrap_or_default();
+            let mut acc_vec = dev
+                .allocations
+                .get_mut(&acc_a)
+                .map(std::mem::take)
+                .unwrap_or_default();
+            super::emulator::core_engine::remove_slab_token(&tbl_vec);
+            super::emulator::core_engine::remove_slab_token(&acc_vec);
+            let idx_sl = dev.allocations.get(&idx_a).map_or(&[][..], Vec::as_slice);
+            let grd_sl = dev.allocations.get(&grd_a).map_or(&[][..], Vec::as_slice);
+            let res = Self::execute_donated_2table_adagrad_in_place(
+                &adagrad_spec,
+                &mut tbl_vec,
+                &mut acc_vec,
+                idx_sl,
+                grd_sl,
+            );
+            super::emulator::core_engine::refresh_slab_token(&tbl_vec);
+            super::emulator::core_engine::refresh_slab_token(&acc_vec);
+            dev.allocations.insert(tbl_a, tbl_vec);
+            dev.allocations.insert(acc_a, acc_vec);
+            res?;
+            drop(guard);
+            return Ok(None);
+        }
         let has_zero_copy_op = TpuCoreVmState::can_execute_program_with_borrowed_slices(program);
         let _ = dev.chip_vm.record_subcore_and_ici_telemetry(program);
-        let evaluated_outputs = if has_zero_copy_op {
+        let mut in_place_mutated_outputs = vec![false; outputs.len()];
+        let (evaluated_outputs, pending_in_place) = if has_zero_copy_op {
+            let mut donated_param_to_out = vec![None; inputs.len()];
+            for (idx, &in_addr) in inputs.iter().enumerate() {
+                let in_len = dev.allocation_sizes.get(&in_addr).copied().unwrap_or(0);
+                let matched_out = outputs.iter().position(|&out_addr| {
+                    out_addr == in_addr
+                        && dev.allocation_sizes.get(&out_addr).copied().unwrap_or(0) == in_len
+                });
+                if let Some(out_idx) = matched_out
+                    && inputs
+                        .iter()
+                        .enumerate()
+                        .all(|(other, &oa)| other == idx || oa != in_addr)
+                    && outputs
+                        .iter()
+                        .enumerate()
+                        .all(|(other, &oa)| other == out_idx || oa != in_addr)
+                {
+                    donated_param_to_out
+                        .get_mut(idx)
+                        .into_iter()
+                        .for_each(|slot| *slot = Some(out_idx));
+                }
+            }
             let SimulatedDeviceState {
                 ref allocations,
                 ref mut vm,
@@ -669,7 +766,12 @@ impl TpuHal for SimulatedTpuHal {
                 borrowed_refs.push(buf.as_slice());
             }
             TpuCoreVmState::validate_program_embedding_bounds(program, &borrowed_refs)?;
-            vm.execute_compiled_program_borrowed_slices(program, &borrowed_refs, outputs.len())?
+            vm.execute_compiled_program_borrowed_slices_with_donations(
+                program,
+                &borrowed_refs,
+                outputs.len(),
+                &donated_param_to_out,
+            )?
         } else {
             let mut input_buffers: Vec<Vec<u8>> = Vec::with_capacity(inputs.len());
             for (idx, &in_addr) in inputs.iter().enumerate() {
@@ -686,15 +788,60 @@ impl TpuHal for SimulatedTpuHal {
             }
             let input_refs: Vec<&[u8]> = input_buffers.iter().map(Vec::as_slice).collect();
             TpuCoreVmState::validate_program_embedding_bounds(program, &input_refs)?;
-            dev.vm
-                .execute_compiled_program(program, input_buffers, outputs.len())
+            (
+                dev.vm
+                    .execute_compiled_program(program, input_buffers, outputs.len()),
+                Vec::new(),
+            )
         };
+        for mut_op in &pending_in_place {
+            inputs
+                .get(mut_op.donated_input_param_index)
+                .and_then(|&in_addr| dev.allocations.get_mut(&in_addr))
+                .into_iter()
+                .for_each(|dst_buf| {
+                    super::emulator::core_engine::remove_slab_token(dst_buf);
+                    Self::apply_validated_sparsecore_update_in_place(
+                        &mut_op.attr,
+                        mut_op.elem_type,
+                        dst_buf,
+                        &mut_op.validated_ids,
+                        &mut_op.step_bytes,
+                        mut_op.reduce_op,
+                    );
+                    super::emulator::core_engine::refresh_slab_token(dst_buf);
+                    in_place_mutated_outputs
+                        .get_mut(mut_op.donated_output_index)
+                        .into_iter()
+                        .for_each(|m_cell| *m_cell = true);
+                });
+        }
         let vm_pc = dev.vm.pc;
         let vm_cycles = dev.vm.cycles_executed;
 
         let mut cached_out_slices: smallvec::SmallVec<[Option<Vec<u8>>; 16]> =
             smallvec::SmallVec::with_capacity(outputs.len());
         for (out_idx, (&out_addr, src_bytes)) in outputs.iter().zip(evaluated_outputs).enumerate() {
+            if in_place_mutated_outputs
+                .get(out_idx)
+                .copied()
+                .unwrap_or(false)
+            {
+                let unpadded_len = program
+                    .output_shapes
+                    .get(out_idx)
+                    .map_or(0, |s| s.unpadded_byte_size().0);
+                if unpadded_len <= max_cached_bytes {
+                    cached_out_slices.push(
+                        dev.allocations
+                            .get(&out_addr)
+                            .and_then(|b| b.get(..unpadded_len.min(b.len())).map(<[u8]>::to_vec)),
+                    );
+                } else {
+                    cached_out_slices.push(None);
+                }
+                continue;
+            }
             let unpadded_len = program
                 .output_shapes
                 .get(out_idx)
@@ -840,6 +987,7 @@ impl TpuHal for SimulatedTpuHal {
 #[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
     //! Unit tests for [`SimulatedTpuHal`] non-zero-copy execution fallback.
+    #[allow(clippy::wildcard_imports)]
     use super::*;
 
     /// Verifies `SimulatedTpuHal::execute_program` non-zero-copy (`has_zero_copy_op == false`) execution path.
@@ -978,6 +1126,363 @@ mod tests {
         );
         hal.deallocate_device_memory(DeviceId(0), lazy_in)?;
         hal.deallocate_device_memory(DeviceId(0), lazy_out)?;
+
+        // Cover `emulated_hbm_quota_override` (`Ok` + `Err`) and full-generation `OutOfMemory` -> `EmulatedHbmQuotaExceededError`
+        let mut cfg_q = TpuInitConfig::default();
+        cfg_q.apply_init_args("--xla_tpu_emulated_hbm_limit_mib=1")?;
+        let hal_q = SimulatedTpuHal::new(&cfg_q);
+        let q_small =
+            hal_q.allocate_device_memory(DeviceId(0), MemoryKind::DeviceHbm, ByteSize(4096))?;
+        assert!(matches!(
+            hal_q.allocate_device_memory(
+                DeviceId(0),
+                MemoryKind::DeviceHbm,
+                ByteSize(2 * 1024 * 1024),
+            ),
+            Err(LibTpuError::EmulatedHbmQuotaExceededError(_))
+        ));
+        hal_q.deallocate_device_memory(DeviceId(0), q_small)?;
+
+        let hal_gen_oom = SimulatedTpuHal::new(&TpuInitConfig::default());
+        assert!(matches!(
+            hal_gen_oom.allocate_device_memory(
+                DeviceId(0),
+                MemoryKind::DeviceHbm,
+                ByteSize(usize::MAX / 2),
+            ),
+            Err(LibTpuError::EmulatedHbmQuotaExceededError(_))
+        ));
+
+        // Cover zero-copy donated `SparseCoreEmbeddingUpdateFused` in-place mutation (`<=` and `>` `max_cached_bytes`),
+        // plus duplicate-input and duplicate-output donation aliasing guards.
+        let tbl_sh =
+            crate::types::Shape::new(crate::types::ElementType::F32, vec![4, 4], None, None)?;
+        let ids_sh = crate::types::Shape::new(crate::types::ElementType::S32, vec![1], None, None)?;
+        let step_sh =
+            crate::types::Shape::new(crate::types::ElementType::F32, vec![1, 4], None, None)?;
+        let sc_attr = crate::compiler::opcode::SparseCoreEmbeddingUpdateAttr {
+            table_rows: 4,
+            feature_width: 4,
+            scatter_overwrite: false,
+            has_probe_gather: false,
+            probe_col_start: 0,
+            probe_col_limit: 4,
+            probe_col_stride: 1,
+        };
+        let sc_bundle = crate::compiler::TpuInstructionBundle {
+            pc_offset: 0,
+            opcode: crate::compiler::TpuOpCode::SparseCoreEmbeddingUpdateFused,
+            operand_slots: vec![0, 1, 2],
+            output_slot: 3,
+            sync_flag_id: 0,
+            attrs: crate::compiler::InstructionAttrs {
+                input_shapes: vec![tbl_sh.clone(), ids_sh.clone(), step_sh.clone()],
+                output_shape: Some(tbl_sh.clone()),
+                sparsecore_embedding_update: Some(Box::new(sc_attr)),
+                ..crate::compiler::InstructionAttrs::default()
+            },
+        };
+        let mut sc_prog = prog.clone();
+        sc_prog.opcode = crate::compiler::TpuOpCode::SparseCoreEmbeddingUpdateFused;
+        sc_prog.parameter_shapes = vec![tbl_sh.clone(), ids_sh, step_sh];
+        sc_prog.output_shapes = vec![tbl_sh.clone()];
+        sc_prog.output_slots = vec![3];
+        sc_prog.instruction_bundles = vec![sc_bundle];
+
+        let tbl_a =
+            hal_gen_oom.allocate_device_memory(DeviceId(0), MemoryKind::DeviceHbm, ByteSize(64))?;
+        let ids_a =
+            hal_gen_oom.allocate_device_memory(DeviceId(0), MemoryKind::DeviceHbm, ByteSize(4))?;
+        let step_a =
+            hal_gen_oom.allocate_device_memory(DeviceId(0), MemoryKind::DeviceHbm, ByteSize(16))?;
+        hal_gen_oom.write_device_memory(DeviceId(0), tbl_a, &[0_u8; 64])?;
+        hal_gen_oom.write_device_memory(DeviceId(0), ids_a, &0_i32.to_le_bytes())?;
+        let mut step_bytes = Vec::with_capacity(16);
+        for _ in 0..4_usize {
+            step_bytes.extend_from_slice(&2.5_f32.to_le_bytes());
+        }
+        hal_gen_oom.write_device_memory(DeviceId(0), step_a, &step_bytes)?;
+
+        let cached_some = hal_gen_oom.execute_program_with_cached_outputs(
+            DeviceId(0),
+            &sc_prog,
+            &[tbl_a, ids_a, step_a],
+            &[tbl_a],
+            1024,
+        )?;
+        assert_eq!(
+            cached_some
+                .and_then(|v| v.into_iter().next().flatten())
+                .map(|b| b.len()),
+            Some(64)
+        );
+        let cached_large_none = hal_gen_oom.execute_program_with_cached_outputs(
+            DeviceId(0),
+            &sc_prog,
+            &[tbl_a, ids_a, step_a],
+            &[tbl_a],
+            4,
+        )?;
+        assert_eq!(
+            cached_large_none.and_then(|v| v.first().cloned()),
+            Some(None)
+        );
+        // Duplicate input address (`inputs = [tbl_a, tbl_a, step_a]`) disables in-place donation
+        let mut zero_idx_tbl = [0_u8; 64];
+        zero_idx_tbl[0..4].copy_from_slice(&0_i32.to_le_bytes());
+        hal_gen_oom.write_device_memory(DeviceId(0), tbl_a, &zero_idx_tbl)?;
+        hal_gen_oom.execute_program(DeviceId(0), &sc_prog, &[tbl_a, tbl_a, step_a], &[tbl_a])?;
+        // Duplicate output address (`outputs = [tbl_a, tbl_a]`) disables in-place donation
+        let mut sc_prog_two_outs = sc_prog;
+        sc_prog_two_outs.output_shapes = vec![tbl_sh.clone(), tbl_sh];
+        sc_prog_two_outs.output_slots = vec![3, 3];
+        hal_gen_oom.execute_program(
+            DeviceId(0),
+            &sc_prog_two_outs,
+            &[tbl_a, ids_a, step_a],
+            &[tbl_a, tbl_a],
+        )?;
+        hal_gen_oom.deallocate_device_memory(DeviceId(0), tbl_a)?;
+        hal_gen_oom.deallocate_device_memory(DeviceId(0), ids_a)?;
+        hal_gen_oom.deallocate_device_memory(DeviceId(0), step_a)?;
+        Ok(())
+    }
+
+    /// Builds `(noop_4in, adagrad_prog)` 4-parameter test programs for verifying the in-place
+    /// donated 2-table `SparseCore` Adagrad fast-path and its guard predicates.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LibTpuError`] if shape or base program compilation fails.
+    fn build_donated_2table_adagrad_test_programs()
+    -> LibTpuResult<(CompiledProgram, CompiledProgram)> {
+        use crate::compiler::opcode::{
+            InstructionAttrs, SparseCoreEmbeddingUpdateAttr, TpuInstructionBundle, TpuOpCode,
+        };
+        use crate::types::{CollectiveReductionOp, ElementType, Shape};
+
+        let tbl_sh = Shape::new(ElementType::F32, vec![4096, 2], None, None)?;
+        let idx_sh = Shape::new(ElementType::S32, vec![1], None, None)?;
+        let grd_sh = Shape::new(ElementType::F32, vec![1, 2], None, None)?;
+        let scalar_sh = Shape::new(ElementType::F32, Vec::new(), None, None)?;
+
+        let mut noop_4in = CompiledProgram::compile(
+            "mlir",
+            b"module { func.func @main(%x: tensor<2xf32>) -> tensor<2xf32> { return %x : tensor<2xf32> } }",
+            &[],
+        )?;
+        noop_4in.opcode = TpuOpCode::Identity;
+        noop_4in.parameter_shapes = vec![tbl_sh.clone(), tbl_sh.clone(), idx_sh, grd_sh];
+        noop_4in.output_shapes = vec![tbl_sh.clone(), tbl_sh.clone()];
+        noop_4in.output_slots = vec![0, 1];
+        noop_4in.instruction_bundles = vec![TpuInstructionBundle {
+            pc_offset: 0,
+            opcode: TpuOpCode::Identity,
+            operand_slots: vec![0],
+            output_slot: 0,
+            sync_flag_id: 0,
+            attrs: InstructionAttrs {
+                output_shape: Some(tbl_sh),
+                ..InstructionAttrs::default()
+            },
+        }];
+
+        let sc_attr = SparseCoreEmbeddingUpdateAttr {
+            table_rows: 4096,
+            feature_width: 2,
+            scatter_overwrite: false,
+            has_probe_gather: false,
+            probe_col_start: 0,
+            probe_col_limit: 2,
+            probe_col_stride: 1,
+        };
+        let mk_bundle =
+            |pc: u32, op: TpuOpCode, ops: Vec<usize>, out: usize, attrs: InstructionAttrs| {
+                TpuInstructionBundle {
+                    pc_offset: pc,
+                    opcode: op,
+                    operand_slots: ops,
+                    output_slot: out,
+                    sync_flag_id: 0,
+                    attrs,
+                }
+            };
+        let mut adagrad_prog = noop_4in.clone();
+        adagrad_prog.output_slots = vec![10, 11];
+        adagrad_prog.instruction_bundles = vec![
+            mk_bundle(
+                0,
+                TpuOpCode::Constant,
+                Vec::new(),
+                4,
+                InstructionAttrs {
+                    constant_bytes: (-0.1_f32).to_le_bytes().to_vec(),
+                    output_shape: Some(scalar_sh.clone()),
+                    ..InstructionAttrs::default()
+                },
+            ),
+            mk_bundle(
+                1,
+                TpuOpCode::Constant,
+                Vec::new(),
+                5,
+                InstructionAttrs {
+                    constant_bytes: 0.0_f32.to_le_bytes().to_vec(),
+                    output_shape: Some(scalar_sh),
+                    ..InstructionAttrs::default()
+                },
+            ),
+            mk_bundle(
+                2,
+                TpuOpCode::Gather,
+                vec![1, 2],
+                6,
+                InstructionAttrs::default(),
+            ),
+            mk_bundle(
+                3,
+                TpuOpCode::AddF32,
+                vec![6, 5],
+                7,
+                InstructionAttrs::default(),
+            ),
+            mk_bundle(4, TpuOpCode::Sqrt, vec![7], 8, InstructionAttrs::default()),
+            mk_bundle(
+                5,
+                TpuOpCode::DivF32,
+                vec![3, 8],
+                9,
+                InstructionAttrs::default(),
+            ),
+            mk_bundle(
+                6,
+                TpuOpCode::MulF32,
+                vec![9, 4],
+                12,
+                InstructionAttrs::default(),
+            ),
+            mk_bundle(
+                7,
+                TpuOpCode::SparseCoreEmbeddingUpdateFused,
+                vec![1, 2, 3],
+                11,
+                InstructionAttrs {
+                    reduce_op_kind: CollectiveReductionOp::Sum,
+                    sparsecore_embedding_update: Some(Box::new(sc_attr.clone())),
+                    ..InstructionAttrs::default()
+                },
+            ),
+            mk_bundle(
+                8,
+                TpuOpCode::SparseCoreEmbeddingUpdateFused,
+                vec![0, 2, 12],
+                10,
+                InstructionAttrs {
+                    reduce_op_kind: CollectiveReductionOp::Sum,
+                    sparsecore_embedding_update: Some(Box::new(sc_attr)),
+                    ..InstructionAttrs::default()
+                },
+            ),
+        ];
+        Ok((noop_4in, adagrad_prog))
+    }
+
+    /// Exercises the in-place donated 2-table `SparseCore` Adagrad fast-path in
+    /// [`SimulatedTpuHal::execute_program_with_cached_outputs`] across all aliasing, unallocated,
+    /// non-Adagrad, valid in-place update, and out-of-bounds index branches.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LibTpuError`] if buffer allocation or valid Adagrad execution fails.
+    #[test]
+    fn test_simulated_hal_donated_2table_adagrad_fast_path() -> LibTpuResult<()> {
+        let hal = SimulatedTpuHal::new(&TpuInitConfig::default());
+        let dev = DeviceId(0);
+        let (noop_4in, adagrad_prog) = build_donated_2table_adagrad_test_programs()?;
+
+        let tbl_bytes = 4096 * 2 * 4;
+        let tbl_a = hal.allocate_device_memory(dev, MemoryKind::DeviceHbm, ByteSize(tbl_bytes))?;
+        let acc_a = hal.allocate_device_memory(dev, MemoryKind::DeviceHbm, ByteSize(tbl_bytes))?;
+        let alt_a = hal.allocate_device_memory(dev, MemoryKind::DeviceHbm, ByteSize(tbl_bytes))?;
+        let idx_a = hal.allocate_device_memory(dev, MemoryKind::DeviceHbm, ByteSize(4))?;
+        let grd_a = hal.allocate_device_memory(dev, MemoryKind::DeviceHbm, ByteSize(8))?;
+
+        hal.write_device_memory(dev, idx_a, &2_i32.to_le_bytes())?;
+        let mut grd_raw = Vec::with_capacity(8);
+        grd_raw.extend_from_slice(&4.0_f32.to_le_bytes());
+        grd_raw.extend_from_slice(&4.0_f32.to_le_bytes());
+        hal.write_device_memory(dev, grd_a, &grd_raw)?;
+
+        // Guard rejection branches: mismatched outputs, aliased inputs, unallocated input, non-Adagrad
+        hal.execute_program(
+            dev,
+            &noop_4in,
+            &[tbl_a, acc_a, idx_a, grd_a],
+            &[alt_a, acc_a],
+        )?;
+        hal.execute_program(
+            dev,
+            &noop_4in,
+            &[tbl_a, tbl_a, idx_a, grd_a],
+            &[tbl_a, tbl_a],
+        )?;
+        hal.execute_program(
+            dev,
+            &noop_4in,
+            &[tbl_a, acc_a, tbl_a, grd_a],
+            &[tbl_a, acc_a],
+        )?;
+        hal.execute_program(
+            dev,
+            &noop_4in,
+            &[tbl_a, acc_a, idx_a, acc_a],
+            &[tbl_a, acc_a],
+        )?;
+        assert!(
+            hal.execute_program(
+                dev,
+                &noop_4in,
+                &[tbl_a, acc_a, idx_a, DeviceAddress(0xBAD0_0000)],
+                &[tbl_a, acc_a]
+            )
+            .is_err()
+        );
+        hal.execute_program(
+            dev,
+            &noop_4in,
+            &[tbl_a, acc_a, idx_a, grd_a],
+            &[tbl_a, acc_a],
+        )?;
+
+        // Valid donated 2-table Adagrad in-place execution + out-of-bounds index error
+        hal.execute_program(
+            dev,
+            &adagrad_prog,
+            &[tbl_a, acc_a, idx_a, grd_a],
+            &[tbl_a, acc_a],
+        )?;
+        let mut acc_out = vec![0_u8; tbl_bytes];
+        hal.read_device_memory(dev, acc_a, &mut acc_out)?;
+        let row2_acc = acc_out
+            .get(16..20)
+            .and_then(|s| s.first_chunk::<4>())
+            .map_or(0.0_f32, |&b4| f32::from_le_bytes(b4));
+        assert!((row2_acc - 16.0_f32).abs() < 1e-5_f32);
+
+        hal.write_device_memory(dev, idx_a, &9999_i32.to_le_bytes())?;
+        assert!(matches!(
+            hal.execute_program(
+                dev,
+                &adagrad_prog,
+                &[tbl_a, acc_a, idx_a, grd_a],
+                &[tbl_a, acc_a]
+            ),
+            Err(LibTpuError::EmbeddingScatterBoundsError(_))
+        ));
+
+        for addr in [tbl_a, acc_a, alt_a, idx_a, grd_a] {
+            hal.deallocate_device_memory(dev, addr)?;
+        }
         Ok(())
     }
 }

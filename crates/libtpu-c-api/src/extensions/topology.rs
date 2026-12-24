@@ -1,5 +1,6 @@
 //! PJRT TPU Topology (`PJRT_TpuTopology_Extension`) entrypoints.
 
+#[allow(clippy::wildcard_imports)]
 use super::args::*;
 use super::dispatch_typed_extension_args;
 use crate::pjrt_types::{PJRT_Error, PJRT_TopologyDescription};

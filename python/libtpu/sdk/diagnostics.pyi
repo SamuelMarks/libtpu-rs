@@ -285,6 +285,32 @@ def query_execution_backend(
     """
     ...
 
+class HostSimdCapabilitiesDict(TypedDict):
+    """Host SIMD and emulated-TPU capability snapshot returned by `get_host_simd_capabilities`."""
+
+    simd_isa_level: int
+    simd_isa_name: str
+    physical_simd_isa_level: int
+    physical_simd_isa_name: str
+    active_gemm_workers: int
+    virtual_chip_count: int
+    subteam_threads_per_chip: int
+    packed_panel_cache_entries: int
+    packed_panel_cache_hits: int
+    packed_panel_cache_misses: int
+    emulated_hbm_quota_bytes: int
+    emulated_hbm_peak_bytes: int
+    execution_backend: str
+    uses_fused_bf16_pair_gemm: bool
+
+def get_host_simd_capabilities(*, cdll_override: object | None = None) -> HostSimdCapabilitiesDict:
+    """Queries the active host SIMD ISA, worker sub-team budget, panel cache, and emulated HBM caps.
+
+    Args:
+        cdll_override: Optional `ctypes.CDLL`-compatible object for isolated unit testing.
+    """
+    ...
+
 __all__ = [
     "CompilerMetadataReport",
     "CompletedProgramInfoDict",
@@ -297,6 +323,7 @@ __all__ = [
     "CoreIdentifierDict",
     "CoreStateSummaryDict",
     "ExecutionBackendReport",
+    "HostSimdCapabilitiesDict",
     "QueuedProgramInfoDict",
     "SequencerInfoDict",
     "StallArtifactMetadataDict",
@@ -306,6 +333,7 @@ __all__ = [
     "compute_torus_route_hops",
     "emit_proto_schema",
     "evaluate_stepwatch_pmu_stall_triggers",
+    "get_host_simd_capabilities",
     "invoke_coordination_grpc",
     "protodesc_cold_file_count",
     "query_execution_backend",

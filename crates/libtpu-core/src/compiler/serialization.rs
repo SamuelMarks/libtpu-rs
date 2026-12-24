@@ -106,9 +106,9 @@ impl CompiledProgram {
         hex
     }
 
-    /// Builds a wire-compatible [`crate::proto::BufferAssignmentProto`] (`xla/service/buffer_assignment.proto`)
-    /// assigning physical `HBM` (`color = 0`) and `VMEM` (`color = 1`) allocations for all entry parameters,
-    /// intermediate instruction bundles, and live-out results.
+    /// Builds a wire-compatible [`crate::proto::BufferAssignmentProto`] (`xla/service/buffer_assignment.proto`) assigning physical `HBM` (`color = 0`) and `VMEM` (`color = 1`)
+    ///
+    /// allocations for all entry parameters, intermediate instruction bundles, and live-out results.
     #[must_use]
     #[allow(clippy::too_many_lines)]
     pub fn build_buffer_assignment_proto(&self) -> crate::proto::BufferAssignmentProto {
@@ -254,8 +254,9 @@ impl CompiledProgram {
         }
     }
 
-    /// Builds the wire-exact [`IsaProgramProto`] (`platforms/xla/service/jellyfish/isa_program.proto`)
-    /// for this [`CompiledProgram`] using the active [`crate::config::global_init_config`] generation.
+    /// Builds the wire-exact [`IsaProgramProto`] (`platforms/xla/service/jellyfish/isa_program.proto`) for this [`CompiledProgram`] using the active
+    ///
+    /// [`crate::config::global_init_config`] generation.
     #[must_use]
     pub fn build_isa_program_proto(&self) -> IsaProgramProto {
         let generation = crate::config::global_init_config().generation;
@@ -269,6 +270,7 @@ impl CompiledProgram {
     ///
     /// * `generation` - Target [`crate::types::TpuGeneration`].
     #[must_use]
+    #[allow(clippy::too_many_lines)]
     pub fn build_isa_program_proto_for_generation(
         &self,
         generation: crate::types::TpuGeneration,
@@ -360,9 +362,9 @@ impl CompiledProgram {
         }
     }
 
-    /// Applies [`ProgramRelocationProto`] entries from [`IsaProgramProto::relocations`] in-place
-    /// onto a raw 64-byte-aligned `IMEM` binary image (`imem_bytes`), patching the scalar immediate
-    /// (`S0.imm32`) field with the resolved `param_addrs` or `output_addrs`.
+    /// Applies [`ProgramRelocationProto`] entries from [`IsaProgramProto::relocations`] in-place onto a raw 64-byte-aligned `IMEM` binary image (`imem_bytes`),
+    ///
+    /// patching the scalar immediate (`S0.imm32`) field with the resolved `param_addrs` or `output_addrs`.
     ///
     /// # Arguments
     ///
@@ -384,11 +386,9 @@ impl CompiledProgram {
         relocations.len()
     }
 
-    /// Encodes this [`CompiledProgram`] into a generation-specific VLIW bitstream
-    /// (`32B` for `V2`/`V3`, `40B` for `V4`/`V4Lite`, `52B` for `V5e`/`V5p`, `64B` for `V6e`/`V7x`),
-    /// applies all [`IsaProgramProto::relocations`] for `param_addrs` and `output_addrs` to the
-    /// bundle scalar immediate bitfields, and recomputes each bundle's `HighwayHash64` tag so
-    /// [`super::llo::LloBundle::decode_generation_bitstream`] succeeds on the relocated bitstream.
+    /// Encodes this [`CompiledProgram`] into a generation-specific VLIW bitstream (`32B` for `V2`/`V3`, `40B` for `V4`/`V4Lite`, `52B` for `V5e`/`V5p`, `64B` for `V6e`/`V7x`),
+    ///
+    /// applies all [`IsaProgramProto::relocations`] for `param_addrs` and `output_addrs` to the bundle scalar immediate bitfields, and recomputes each bundle's `HighwayHash64` tag so [`super::llo::LloBundle::decode_generation_bitstream`] succeeds on the relocated bitstream.
     ///
     /// # Arguments
     ///
@@ -579,8 +579,9 @@ impl CompiledProgram {
         }
     }
 
-    /// Builds a wire-compatible [`crate::proto::FfiExecutionStateProto`] and [`crate::proto::FfiFlatAttributesMapProto`]
-    /// capturing XLA FFI custom-call state and backend attributes for this program.
+    /// Builds a wire-compatible [`crate::proto::FfiExecutionStateProto`] and [`crate::proto::FfiFlatAttributesMapProto`] capturing XLA FFI custom-call state and backend
+    ///
+    /// attributes for this program.
     #[must_use]
     pub fn build_ffi_state_and_attributes(
         &self,
@@ -615,9 +616,9 @@ impl CompiledProgram {
         )
     }
 
-    /// Converts this [`CompiledProgram`] into a full wire-compatible [`TpuExecutableProto`]
-    /// (`learning/45eac/research/pjrt/tpu_executable.proto`) containing [`DeepseaExecutableProto`],
-    /// [`crate::proto::TpuCoreProgramProto`], and [`TargetArgumentsProto`].
+    /// Converts this [`CompiledProgram`] into a full wire-compatible [`TpuExecutableProto`] (`learning/45eac/research/pjrt/tpu_executable.proto`) containing
+    ///
+    /// [`DeepseaExecutableProto`], [`crate::proto::TpuCoreProgramProto`], and [`TargetArgumentsProto`].
     #[must_use]
     pub fn to_tpu_executable_proto(&self) -> TpuExecutableProto {
         let tpu_gen = crate::config::global_init_config().generation;
@@ -637,7 +638,7 @@ impl CompiledProgram {
             sparse_core_program: Some(core_prog),
             sparse_core_compiler_metadata: Some(compiler_meta),
         };
-        let hlo_mod = self.hlo_module_proto.clone();
+        let hlo_mod = self.resolved_hlo_module_proto();
         let hlo_with_cfg = crate::proto::HloModuleProtoWithConfig {
             hlo_module: Some(hlo_mod),
             config: Some(crate::proto::HloModuleConfigProto {
@@ -658,8 +659,9 @@ impl CompiledProgram {
         }
     }
 
-    /// Synthesizes a wire-compatible [`crate::proto::CompilerMetadataProto`] (`platforms_deepsea.jellyfish.xdb.CompilerMetadata`)
-    /// including HLO-to-LLO PC `TrapMetadata` source-location entries.
+    /// Synthesizes a wire-compatible [`crate::proto::CompilerMetadataProto`] (`platforms_deepsea.jellyfish.xdb.CompilerMetadata`) including HLO-to-LLO PC `TrapMetadata`
+    ///
+    /// source-location entries.
     #[must_use]
     pub fn build_compiler_metadata_proto(&self) -> crate::proto::CompilerMetadataProto {
         use crate::proto::generated_prost_schemas::platforms_deepsea::jellyfish::xdb::{
@@ -800,8 +802,9 @@ impl CompiledProgram {
         }
     }
 
-    /// Packages this [`CompiledProgram`] into a wire-exact `xla.TpuRelocatableProto` whose
-    /// `PjRtPartialProgramProto` payload carries a Riegeli-framed `xla.TpuExecutableProto` (§10.1).
+    /// Packages this [`CompiledProgram`] into a wire-exact `xla.TpuRelocatableProto` whose `PjRtPartialProgramProto` payload carries a Riegeli-framed `xla.TpuExecutableProto`
+    ///
+    /// (§10.1).
     ///
     /// # Arguments
     ///
@@ -851,9 +854,9 @@ impl CompiledProgram {
         })
     }
 
-    /// Synthesizes a wire-compatible [`crate::proto::BarnaCoreExecutableProto`] (`xla.barnacore.BarnaCoreExecutableProto`)
-    /// containing compiled [`crate::proto::SparseCoreProgramProto`] and [`crate::proto::SparseCoreDmaDescriptorProto`]
-    /// streams for `SparseCore` (`SCv1` / `SCv2`) embedding gather and scatter-update operations.
+    /// Synthesizes a wire-compatible [`crate::proto::BarnaCoreExecutableProto`] (`xla.barnacore.BarnaCoreExecutableProto`) containing compiled
+    ///
+    /// [`crate::proto::SparseCoreProgramProto`] and [`crate::proto::SparseCoreDmaDescriptorProto`] streams for `SparseCore` (`SCv1` / `SCv2`) embedding gather and scatter-update operations.
     #[must_use]
     pub fn build_barnacore_executable_proto(&self) -> crate::proto::BarnaCoreExecutableProto {
         let tpu_gen = crate::config::global_init_config().generation;
@@ -910,9 +913,9 @@ impl CompiledProgram {
         }
     }
 
-    /// Packages this [`CompiledProgram`] into a relocatable `EM_DEEPSEA` (`0x1AE0`) ELF64 binary container
-    /// containing `.shstrtab`, `.note.ABI-tag`, `.text.llo` (64-byte VLIW bundles), `.rodata.cst`
-    /// (constant pool), `.rodata.hlo` (`LTPUEXEC` payload), and `.rela.text` relocation records.
+    /// Packages this [`CompiledProgram`] into a relocatable `EM_DEEPSEA` (`0x1AE0`) ELF64 binary container containing `.shstrtab`, `.note.ABI-tag`,
+    ///
+    /// `.text.llo` (64-byte VLIW bundles), `.rodata.cst` (constant pool), `.rodata.hlo` (`LTPUEXEC` payload), and `.rela.text` relocation records.
     #[must_use]
     #[allow(clippy::too_many_lines)]
     pub fn to_deepsea_elf64(&self) -> Vec<u8> {
@@ -1034,8 +1037,9 @@ impl CompiledProgram {
         buf
     }
 
-    /// Parses and relocates an `EM_DEEPSEA` (`0x1AE0`) ELF64 binary container produced by
-    /// [`Self::to_deepsea_elf64`], applying `.rela.text` relocations against `hbm_base` and `vmem_base`.
+    /// Parses and relocates an `EM_DEEPSEA` (`0x1AE0`) ELF64 binary container produced by [`Self::to_deepsea_elf64`],
+    ///
+    /// applying `.rela.text` relocations against `hbm_base` and `vmem_base`.
     ///
     /// # Arguments
     ///
@@ -1470,10 +1474,12 @@ pub fn is_compatible_deepsea_compiler_hash(compiler_hash: &str) -> bool {
 mod tests {
     //! Unit tests for parallel `Blake3` subtree fingerprinting in [`CompiledProgram::compute_fingerprint`].
 
+    #[allow(clippy::wildcard_imports)]
     use super::*;
 
-    /// Verifies that [`CompiledProgram::compute_fingerprint`] uses the parallel `Blake3`
-    /// subtree hashing path for payloads at or above [`crate::runtime_state::PARALLEL_MLIR_HASH_THRESHOLD_BYTES`].
+    /// Verifies that [`CompiledProgram::compute_fingerprint`] uses the parallel `Blake3` subtree hashing path for payloads at or above
+    ///
+    /// [`crate::runtime_state::PARALLEL_MLIR_HASH_THRESHOLD_BYTES`].
     #[test]
     fn test_compute_fingerprint_parallel_blake3_threshold() {
         let large_code = vec![b'a'; crate::runtime_state::PARALLEL_MLIR_HASH_THRESHOLD_BYTES];
@@ -1486,6 +1492,7 @@ mod tests {
     /// Verifies [`CompiledProgram::to_wire_exact_tpu_executable_proto`] and `IFRT`-prefixed
     /// Riegeli deserialization in [`CompiledProgram::deserialize`].
     #[test]
+    #[allow(clippy::too_many_lines)]
     fn test_wire_exact_tpu_executable_proto_and_ifrt_deserialize() -> LibTpuResult<()> {
         let prog = CompiledProgram::compile("mlir", b"stablehlo.add", b"")?;
         let (exec_pb, llo_dbg) = prog.to_wire_exact_tpu_executable_proto(

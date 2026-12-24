@@ -5,6 +5,10 @@
 //! `U64`, `Pred`, and `FP8` formats) for `AllReduce`, `ReduceScatter`, `AllGather`, `AllToAll`,
 //! and `CollectivePermute`, alongside a cross-host HBM transfer rendezvous registry pairing
 //! `send_buffers` and `receive_buffers` by transfer key/tag.
+#![allow(unused_imports)]
+
+#[allow(clippy::wildcard_imports, unused_imports)]
+use super::*;
 
 use crate::error::{LibTpuError, LibTpuResult};
 use crate::hal::TpuHal;
@@ -55,7 +59,7 @@ pub fn numeric_element_byte_width(elem_type: ElementType) -> LibTpuResult<usize>
 /// * `lhs` - Accumulator signed integer scalar.
 /// * `rhs` - Incoming signed integer scalar.
 /// * `op` - [`CollectiveReductionOp`] combiner.
-const fn combine_i64(lhs: i64, rhs: i64, op: CollectiveReductionOp) -> i64 {
+pub(super) const fn combine_i64(lhs: i64, rhs: i64, op: CollectiveReductionOp) -> i64 {
     match op {
         CollectiveReductionOp::Sum => lhs.wrapping_add(rhs),
         CollectiveReductionOp::Product => lhs.wrapping_mul(rhs),
@@ -83,7 +87,7 @@ const fn combine_i64(lhs: i64, rhs: i64, op: CollectiveReductionOp) -> i64 {
 /// * `lhs` - Accumulator unsigned integer scalar.
 /// * `rhs` - Incoming unsigned integer scalar.
 /// * `op` - [`CollectiveReductionOp`] combiner.
-const fn combine_u64(lhs: u64, rhs: u64, op: CollectiveReductionOp) -> u64 {
+pub(super) const fn combine_u64(lhs: u64, rhs: u64, op: CollectiveReductionOp) -> u64 {
     match op {
         CollectiveReductionOp::Sum => lhs.wrapping_add(rhs),
         CollectiveReductionOp::Product => lhs.wrapping_mul(rhs),
@@ -351,9 +355,9 @@ pub struct CollectiveCommunicator {
     /// Total number of participating ranks (`devices.len()`).
     pub world_size: usize,
     /// Shared per-rank staged payload map across peer communicators in the same replica group.
-    group_staging: Arc<Mutex<BTreeMap<usize, Vec<u8>>>>,
+    pub(super) group_staging: Arc<Mutex<BTreeMap<usize, Vec<u8>>>>,
     /// Attached [`SharedTpuRuntimeState`] for ICI collective telemetry and `XSpace` spans.
-    runtime_state: Arc<SharedTpuRuntimeState>,
+    pub(super) runtime_state: Arc<SharedTpuRuntimeState>,
 }
 
 impl CollectiveCommunicator {
@@ -506,7 +510,11 @@ impl CollectiveCommunicator {
     ///
     /// * `local_send` - Local rank's send buffer bytes.
     /// * `default_peer` - Fallback byte slice used for any unstaged peer rank.
-    fn materialize_world_buffers(&self, local_send: &[u8], default_peer: &[u8]) -> Vec<Vec<u8>> {
+    pub(super) fn materialize_world_buffers(
+        &self,
+        local_send: &[u8],
+        default_peer: &[u8],
+    ) -> Vec<Vec<u8>> {
         let staged_snapshot = self.group_staging.lock().clone();
         let mut world = Vec::with_capacity(self.world_size);
         for r in 0..self.world_size {
@@ -575,8 +583,9 @@ impl CollectiveCommunicator {
         reduce_numeric_buffers(replica_buffers, elem_type, op)
     }
 
-    /// Executes `ReduceScatter` on this communicator, reducing across `world_size` equal chunks
-    /// and returning this communicator's `rank`-th chunk of size `send_bytes.len() / world_size`.
+    /// Executes `ReduceScatter` on this communicator,
+    ///
+    /// reducing across `world_size` equal chunks and returning this communicator's `rank`-th chunk of size `send_bytes.len() / world_size`.
     ///
     /// # Arguments
     ///
@@ -738,8 +747,9 @@ impl CollectiveCommunicator {
         Ok(out)
     }
 
-    /// Executes `AllToAll` on this communicator, splitting each rank's buffer into `world_size`
-    /// equal blocks and transposing block `[src][self.rank]` into `[src]` of the local output.
+    /// Executes `AllToAll` on this communicator,
+    ///
+    /// splitting each rank's buffer into `world_size` equal blocks and transposing block `[src][self.rank]` into `[src]` of the local output.
     ///
     /// # Arguments
     ///
@@ -910,9 +920,9 @@ impl CollectiveCommunicator {
         Ok(outputs)
     }
 
-    /// Executes a `Rabenseifner` recursive-halving `ReduceScatter` (`log2(N)` distance-halving
-    /// steps) followed by recursive-doubling `AllGather` (`log2(N)` distance-doubling steps)
-    /// across `rank_buffers` (`Phase 4` §7.2).
+    /// Executes a `Rabenseifner` recursive-halving `ReduceScatter` (`log2(N)` distance-halving steps) followed by recursive-doubling `AllGather` (`log2(N)` distance-doubling
+    ///
+    /// steps) across `rank_buffers` (`Phase 4` §7.2).
     ///
     /// Automatically falls back to [`Self::all_reduce_group`] when `rank_buffers.len()` is not a
     /// power of two or when the element count is not evenly divisible by `world_size`.
@@ -1040,738 +1050,14 @@ impl CollectiveCommunicator {
     }
 }
 
-/// Waiting destination HBM buffer registered when `receive_buffers` arrives before `send_buffers`.
-struct PendingCrossHostReceive {
-    /// Destination logical [`DeviceId`].
-    device_id: DeviceId,
-    /// Destination HBM [`DeviceAddress`].
-    address: DeviceAddress,
-    /// Destination unpadded byte capacity.
-    byte_len: usize,
-    /// Backing [`TpuHal`] used to write received HBM payload bytes.
-    hal: Arc<dyn TpuHal>,
-    /// Completion event signaled once payload bytes land in destination HBM.
-    done_event: Arc<PjrtCoreEvent>,
-}
+/// `CrossHostTransferRegistry` asynchronous cross-host P2P send/recv rendezvous engine.
+///
+mod cross_host_registry;
+pub use self::cross_host_registry::*;
 
-/// Synchronized mailbox pairing `PJRT_CrossHostTransfers` `SendBuffers` and `ReceiveBuffers` by key/tag.
-pub struct CrossHostTransferRegistry {
-    /// Staged outbound payloads waiting for a matching `receive_buffers` call, keyed by `transfer_key`.
-    staged_sends: Mutex<BTreeMap<i64, VecDeque<Vec<Vec<u8>>>>>,
-    /// Waiting inbound destination buffers registered before `send_buffers`, keyed by `transfer_key`.
-    pending_receives: Mutex<BTreeMap<i64, VecDeque<Vec<PendingCrossHostReceive>>>>,
-    /// Attached [`SharedTpuRuntimeState`] recording cross-host DMA bytes.
-    runtime_state: Arc<SharedTpuRuntimeState>,
-}
-
-impl std::fmt::Debug for CrossHostTransferRegistry {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("CrossHostTransferRegistry")
-            .field("staged_keys", &self.staged_sends.lock().len())
-            .field("pending_receive_keys", &self.pending_receives.lock().len())
-            .finish_non_exhaustive()
-    }
-}
-
-impl Default for CrossHostTransferRegistry {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl CrossHostTransferRegistry {
-    /// Creates an empty [`CrossHostTransferRegistry`] attached to [`global_shared_runtime_state`].
-    #[must_use]
-    pub fn new() -> Self {
-        Self::with_runtime_state(Arc::clone(global_shared_runtime_state()))
-    }
-
-    /// Creates an empty [`CrossHostTransferRegistry`] bound to `runtime_state`.
-    ///
-    /// # Arguments
-    ///
-    /// * `runtime_state` - Shared telemetry and `XSpace` trace state.
-    #[must_use]
-    pub const fn with_runtime_state(runtime_state: Arc<SharedTpuRuntimeState>) -> Self {
-        Self {
-            staged_sends: Mutex::new(BTreeMap::new()),
-            pending_receives: Mutex::new(BTreeMap::new()),
-            runtime_state,
-        }
-    }
-
-    /// Synthesizes a deterministic wire transfer descriptor for `(transfer_key, buffer_index, byte_len)`.
-    ///
-    /// # Arguments
-    ///
-    /// * `transfer_key` - Rendezvous tag pairing sender and receiver.
-    /// * `buffer_index` - Ordinal of the buffer within the batch.
-    /// * `byte_len` - Unpadded payload byte length.
-    #[must_use]
-    pub fn format_serialized_descriptor(
-        transfer_key: i64,
-        buffer_index: usize,
-        byte_len: usize,
-    ) -> Vec<u8> {
-        format!("LTPU_XHOST_V1:key={transfer_key}:idx={buffer_index}:bytes={byte_len}").into_bytes()
-    }
-
-    /// Reads HBM payload bytes from `src_buffers`, invokes `descriptor_cb` when supplied,
-    /// fulfills any waiting `receive_buffers` call for `transfer_key` (or stages payloads in the
-    /// mailbox), and returns ready send completion [`PjrtCoreEvent`]s.
-    ///
-    /// # Arguments
-    ///
-    /// * `transfer_key` - Rendezvous key/tag pairing sender and receiver.
-    /// * `src_buffers` - Source [`PjrtCoreBuffer`] handles to transmit.
-    /// * `descriptor_cb` - Optional callback invoked with `(buffer_index, serialized_descriptor)`.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`LibTpuError`] if `src_buffers` is empty, any buffer is deleted, or HBM DMA fails.
-    pub fn send_buffers(
-        &self,
-        transfer_key: i64,
-        src_buffers: &[&PjrtCoreBuffer],
-        mut descriptor_cb: Option<CrossHostDescriptorCallback<'_>>,
-    ) -> LibTpuResult<Vec<Arc<PjrtCoreEvent>>> {
-        if src_buffers.is_empty() {
-            return Err(LibTpuError::InvalidArgument {
-                parameter: "buffers",
-                reason: String::from("CrossHostTransfers SendBuffers requires >= 1 buffer"),
-            });
-        }
-        let mut payloads = Vec::with_capacity(src_buffers.len());
-        let mut events = Vec::with_capacity(src_buffers.len());
-        let mut total_bytes = 0_u64;
-        for (idx, buf) in src_buffers.iter().enumerate() {
-            let bytes = buf.to_host_bytes()?;
-            total_bytes = total_bytes.saturating_add(u64::try_from(bytes.len()).unwrap_or(0));
-            if let Some(cb) = descriptor_cb.as_deref_mut() {
-                let desc = Self::format_serialized_descriptor(transfer_key, idx, bytes.len());
-                cb(idx, &desc);
-            }
-            payloads.push(bytes);
-            events.push(Arc::new(PjrtCoreEvent::ready_ok()));
-        }
-
-        let waiting = {
-            let mut recv_guard = self.pending_receives.lock();
-            let popped = recv_guard
-                .get_mut(&transfer_key)
-                .and_then(VecDeque::pop_front);
-            if recv_guard
-                .get(&transfer_key)
-                .is_some_and(VecDeque::is_empty)
-            {
-                recv_guard.remove(&transfer_key);
-            }
-            popped
-        };
-
-        if let Some(recv_batch) = waiting {
-            if recv_batch.len() != payloads.len() {
-                for slot in &recv_batch {
-                    slot.done_event.fail_with_reason(format!(
-                        "CrossHostTransfers buffer count mismatch: sent {} vs expected {}",
-                        payloads.len(),
-                        recv_batch.len()
-                    ));
-                }
-                return Err(LibTpuError::InvalidArgument {
-                    parameter: "buffers",
-                    reason: format!(
-                        "CrossHostTransfers buffer count mismatch for key {transfer_key}"
-                    ),
-                });
-            }
-            for (payload, slot) in payloads.iter().zip(recv_batch.iter()) {
-                let copy_len = slot.byte_len.min(payload.len());
-                let slice = payload.get(..copy_len).unwrap_or(payload);
-                slot.hal
-                    .write_device_memory(slot.device_id, slot.address, slice)?;
-                slot.done_event.set(None);
-            }
-        } else {
-            self.staged_sends
-                .lock()
-                .entry(transfer_key)
-                .or_default()
-                .push_back(payloads);
-        }
-
-        self.runtime_state.record_dma_d2d(total_bytes);
-        Ok(events)
-    }
-
-    /// Pairs `dst_buffers` with a matching `send_buffers` batch for `transfer_key`, copying real
-    /// HBM payload bytes immediately when already staged (or registering pending HBM destinations
-    /// completed when `send_buffers` arrives) and returning completion [`PjrtCoreEvent`]s.
-    ///
-    /// # Arguments
-    ///
-    /// * `transfer_key` - Rendezvous key/tag pairing sender and receiver.
-    /// * `dst_buffers` - Destination [`PjrtCoreBuffer`] handles receiving HBM payloads.
-    /// * `descriptor_cb` - Optional callback invoked with `(buffer_index, serialized_descriptor)`.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`LibTpuError`] if `dst_buffers` is empty, any destination buffer is deleted,
-    /// staged buffer counts mismatch, or HBM write fails.
-    pub fn receive_buffers(
-        &self,
-        transfer_key: i64,
-        dst_buffers: &[&PjrtCoreBuffer],
-        mut descriptor_cb: Option<CrossHostDescriptorCallback<'_>>,
-    ) -> LibTpuResult<Vec<Arc<PjrtCoreEvent>>> {
-        if dst_buffers.is_empty() {
-            return Err(LibTpuError::InvalidArgument {
-                parameter: "buffers",
-                reason: String::from("CrossHostTransfers ReceiveBuffers requires >= 1 buffer"),
-            });
-        }
-        for (idx, dst) in dst_buffers.iter().enumerate() {
-            if dst.is_deleted() {
-                return Err(LibTpuError::BufferDeleted {
-                    buffer_id: dst.id.0,
-                });
-            }
-            if let Some(cb) = descriptor_cb.as_deref_mut() {
-                let desc = Self::format_serialized_descriptor(
-                    transfer_key,
-                    idx,
-                    dst.shape.unpadded_byte_size().0,
-                );
-                cb(idx, &desc);
-            }
-        }
-
-        for dst in dst_buffers {
-            dst.clear_inline_small_bytes();
-        }
-        let staged = {
-            let mut send_guard = self.staged_sends.lock();
-            let popped = send_guard
-                .get_mut(&transfer_key)
-                .and_then(VecDeque::pop_front);
-            if send_guard
-                .get(&transfer_key)
-                .is_some_and(VecDeque::is_empty)
-            {
-                send_guard.remove(&transfer_key);
-            }
-            popped
-        };
-
-        if let Some(payloads) = staged {
-            if payloads.len() != dst_buffers.len() {
-                return Err(LibTpuError::InvalidArgument {
-                    parameter: "buffers",
-                    reason: format!(
-                        "CrossHostTransfers staged count ({}) mismatches destination count ({})",
-                        payloads.len(),
-                        dst_buffers.len()
-                    ),
-                });
-            }
-            let mut events = Vec::with_capacity(dst_buffers.len());
-            for (payload, dst) in payloads.iter().zip(dst_buffers.iter()) {
-                let copy_len = dst.shape.unpadded_byte_size().0.min(payload.len());
-                let slice = payload.get(..copy_len).unwrap_or(payload);
-                dst.hal
-                    .write_device_memory(dst.device_id, dst.address, slice)?;
-                events.push(Arc::new(PjrtCoreEvent::ready_ok()));
-            }
-            Ok(events)
-        } else {
-            let mut slots = Vec::with_capacity(dst_buffers.len());
-            let mut events = Vec::with_capacity(dst_buffers.len());
-            for dst in dst_buffers {
-                let ev = Arc::new(PjrtCoreEvent::pending());
-                slots.push(PendingCrossHostReceive {
-                    device_id: dst.device_id,
-                    address: dst.address,
-                    byte_len: dst.shape.unpadded_byte_size().0,
-                    hal: Arc::clone(&dst.hal),
-                    done_event: Arc::clone(&ev),
-                });
-                events.push(ev);
-            }
-            self.pending_receives
-                .lock()
-                .entry(transfer_key)
-                .or_default()
-                .push_back(slots);
-            Ok(events)
-        }
-    }
-}
-
-/// Process-wide singleton [`CrossHostTransferRegistry`] backing `PJRT_CrossHostTransfers_Extension`.
-static GLOBAL_CROSS_HOST_TRANSFER_REGISTRY: OnceLock<CrossHostTransferRegistry> = OnceLock::new();
-
-/// Returns a reference to the process-wide [`CrossHostTransferRegistry`].
-#[must_use]
-pub fn global_cross_host_transfer_registry() -> &'static CrossHostTransferRegistry {
-    GLOBAL_CROSS_HOST_TRANSFER_REGISTRY.get_or_init(CrossHostTransferRegistry::new)
-}
-
+/// Unit tests for `DistributedCommunicator` and `CrossHostTransferRegistry`.
+///
 #[cfg(test)]
+#[allow(clippy::indexing_slicing)]
 #[cfg_attr(coverage_nightly, coverage(off))]
-mod tests {
-    use super::*;
-    use crate::config::TpuInitConfig;
-    use crate::pjrt::PjrtCoreClient;
-    use crate::types::Shape;
-
-    #[test]
-    #[allow(clippy::too_many_lines)]
-    fn test_numeric_element_reductions_all_types_and_ops() -> LibTpuResult<()> {
-        assert!(numeric_element_byte_width(ElementType::Token).is_err());
-        assert!(reduce_numeric_buffers(&[], ElementType::F32, CollectiveReductionOp::Sum).is_err());
-        assert!(
-            reduce_numeric_buffers(&[&[1, 2, 3]], ElementType::F32, CollectiveReductionOp::Sum)
-                .is_err()
-        );
-        assert!(
-            reduce_numeric_buffers(
-                &[&[1, 2, 3, 4], &[1, 2, 3, 4, 5, 6, 7, 8]],
-                ElementType::F32,
-                CollectiveReductionOp::Sum
-            )
-            .is_err()
-        );
-        assert_eq!(
-            reduce_numeric_buffers(&[&[7, 8]], ElementType::U8, CollectiveReductionOp::Sum)?,
-            vec![7, 8]
-        );
-        assert_eq!(
-            reduce_numeric_buffers(&[&[], &[]], ElementType::U8, CollectiveReductionOp::Sum)?,
-            Vec::<u8>::new()
-        );
-
-        assert_eq!(
-            reduce_numeric_buffers(
-                &[&[0, 1, 1], &[0, 0, 1]],
-                ElementType::Pred,
-                CollectiveReductionOp::Sum
-            )?,
-            vec![0, 1, 1]
-        );
-        assert_eq!(
-            reduce_numeric_buffers(
-                &[&[0, 1, 1], &[0, 0, 1]],
-                ElementType::Pred,
-                CollectiveReductionOp::Product
-            )?,
-            vec![0, 0, 1]
-        );
-
-        for op in [
-            CollectiveReductionOp::Sum,
-            CollectiveReductionOp::Product,
-            CollectiveReductionOp::Min,
-            CollectiveReductionOp::Max,
-        ] {
-            let _ = reduce_numeric_buffers(&[&[2_u8, 10_u8], &[3_u8, 5_u8]], ElementType::S8, op)?;
-            let _ = reduce_numeric_buffers(
-                &[&(-10_i16).to_le_bytes(), &25_i16.to_le_bytes()],
-                ElementType::S16,
-                op,
-            )?;
-            let _ = reduce_numeric_buffers(
-                &[&(-100_i32).to_le_bytes(), &40_i32.to_le_bytes()],
-                ElementType::S32,
-                op,
-            )?;
-            let _ = reduce_numeric_buffers(&[&[4_u8, 10_u8], &[9_u8, 2_u8]], ElementType::U8, op)?;
-            let _ = reduce_numeric_buffers(
-                &[&100_u16.to_le_bytes(), &50_u16.to_le_bytes()],
-                ElementType::U16,
-                op,
-            )?;
-            let _ = reduce_numeric_buffers(
-                &[&1000_u32.to_le_bytes(), &500_u32.to_le_bytes()],
-                ElementType::U32,
-                op,
-            )?;
-            let _ = reduce_numeric_buffers(
-                &[&1000_u64.to_le_bytes(), &2000_u64.to_le_bytes()],
-                ElementType::U64,
-                op,
-            )?;
-        }
-        let big_a: i64 = (1_i64 << 60) + 3;
-        let big_b: i64 = 4;
-        let sum_s64 = reduce_numeric_buffers(
-            &[&big_a.to_le_bytes(), &big_b.to_le_bytes()],
-            ElementType::S64,
-            CollectiveReductionOp::Sum,
-        )?;
-        assert_eq!(sum_s64, (big_a + big_b).to_le_bytes());
-        let min_s64 = reduce_numeric_buffers(
-            &[&big_a.to_le_bytes(), &big_b.to_le_bytes()],
-            ElementType::S64,
-            CollectiveReductionOp::Min,
-        )?;
-        assert_eq!(min_s64, big_b.to_le_bytes());
-        let max_s64 = reduce_numeric_buffers(
-            &[&big_b.to_le_bytes(), &big_a.to_le_bytes()],
-            ElementType::S64,
-            CollectiveReductionOp::Max,
-        )?;
-        assert_eq!(max_s64, big_a.to_le_bytes());
-        let prod_s64 = reduce_numeric_buffers(
-            &[&3_i64.to_le_bytes(), &(-5_i64).to_le_bytes()],
-            ElementType::S64,
-            CollectiveReductionOp::Product,
-        )?;
-        assert_eq!(prod_s64, (-15_i64).to_le_bytes());
-
-        let f32_a: Vec<u8> = [1.5_f32, -2.0_f32]
-            .iter()
-            .flat_map(|v| v.to_le_bytes())
-            .collect();
-        let f32_b: Vec<u8> = [2.5_f32, 4.0_f32]
-            .iter()
-            .flat_map(|v| v.to_le_bytes())
-            .collect();
-        for op in [
-            CollectiveReductionOp::Sum,
-            CollectiveReductionOp::Product,
-            CollectiveReductionOp::Min,
-            CollectiveReductionOp::Max,
-        ] {
-            let _ = reduce_numeric_buffers(&[&f32_a, &f32_b], ElementType::F32, op)?;
-        }
-        for dt in [
-            ElementType::F16,
-            ElementType::Bf16,
-            ElementType::F64,
-            ElementType::F8E5M2,
-            ElementType::F8E4M3Fn,
-            ElementType::F8E4M3B11Fnuz,
-            ElementType::F8E5M2Fnuz,
-            ElementType::F8E4M3Fnuz,
-            ElementType::F8E8M0Fnu,
-        ] {
-            let b0 = dt.pack_from_f64_slice(&[2.0, 4.0]);
-            let b1 = dt.pack_from_f64_slice(&[2.0, 1.0]);
-            let summed = reduce_numeric_buffers(&[&b0, &b1], dt, CollectiveReductionOp::Sum)?;
-            assert_eq!(summed.len(), b0.len());
-        }
-        Ok(())
-    }
-
-    #[test]
-    #[allow(clippy::too_many_lines)]
-    fn test_collective_communicator_multi_rank_and_error_paths() -> LibTpuResult<()> {
-        assert!(CollectiveCommunicator::new(CommunicatorId(1), Vec::new(), 0).is_err());
-        assert!(CollectiveCommunicator::new(CommunicatorId(1), vec![DeviceId(0)], 1).is_err());
-        assert!(CollectiveCommunicator::create_group(CommunicatorId(1), &[]).is_err());
-
-        let c1 = CollectiveCommunicator::new(CommunicatorId(10), vec![DeviceId(0)], 0)?;
-        assert!(c1.to_debug_string().contains("world_size=1"));
-        assert!(c1.stage_rank_buffer(1, vec![1]).is_err());
-        let id_bytes = 5.0_f32.to_le_bytes();
-        assert_eq!(
-            c1.all_reduce(
-                &id_bytes,
-                None,
-                ElementType::F32,
-                CollectiveReductionOp::Sum
-            )?,
-            id_bytes
-        );
-        assert_eq!(
-            c1.reduce_scatter(&id_bytes, 4, ElementType::F32, CollectiveReductionOp::Sum)?,
-            id_bytes
-        );
-
-        let group =
-            CollectiveCommunicator::create_group(CommunicatorId(20), &[DeviceId(0), DeviceId(1)])?;
-        let [g0, g1] = group.as_slice() else {
-            return Err(LibTpuError::InvalidArgument {
-                parameter: "group",
-                reason: String::from("expected 2-rank group"),
-            });
-        };
-        let two_peer = g0.all_reduce(
-            &2.0_f32.to_le_bytes(),
-            Some(&3.0_f32.to_le_bytes()),
-            ElementType::F32,
-            CollectiveReductionOp::Sum,
-        )?;
-        assert_eq!(two_peer, 5.0_f32.to_le_bytes());
-
-        let r0: Vec<u8> = [10.0_f32, 20.0_f32]
-            .iter()
-            .flat_map(|x| x.to_le_bytes())
-            .collect();
-        let r1: Vec<u8> = [3.0_f32, 7.0_f32]
-            .iter()
-            .flat_map(|x| x.to_le_bytes())
-            .collect();
-        g0.stage_rank_buffer(0, r0.clone())?;
-        g1.stage_rank_buffer(1, r1.clone())?;
-
-        let ar0 = g0.all_reduce(&r0, None, ElementType::F32, CollectiveReductionOp::Sum)?;
-        let expected_ar: Vec<u8> = [13.0_f32, 27.0_f32]
-            .iter()
-            .flat_map(|x| x.to_le_bytes())
-            .collect();
-        assert_eq!(ar0, expected_ar);
-        assert_eq!(
-            CollectiveCommunicator::all_reduce_group(
-                &[&r0, &r1],
-                ElementType::F32,
-                CollectiveReductionOp::Sum
-            )?,
-            expected_ar
-        );
-
-        assert!(
-            g0.reduce_scatter(
-                &[1, 2, 3, 4],
-                2,
-                ElementType::F32,
-                CollectiveReductionOp::Sum
-            )
-            .is_err()
-        );
-        assert!(
-            g0.reduce_scatter(&r0, 8, ElementType::F32, CollectiveReductionOp::Sum)
-                .is_err()
-        );
-        assert_eq!(
-            g0.reduce_scatter(&r0, 4, ElementType::F32, CollectiveReductionOp::Sum)?,
-            13.0_f32.to_le_bytes()
-        );
-        assert_eq!(
-            g1.reduce_scatter(&r1, 4, ElementType::F32, CollectiveReductionOp::Sum)?,
-            27.0_f32.to_le_bytes()
-        );
-        assert!(
-            CollectiveCommunicator::reduce_scatter_group(
-                &[],
-                ElementType::F32,
-                CollectiveReductionOp::Sum
-            )
-            .is_err()
-        );
-        assert!(
-            CollectiveCommunicator::reduce_scatter_group(
-                &[&[1, 2, 3, 4], &[1, 2, 3, 4]],
-                ElementType::F32,
-                CollectiveReductionOp::Sum
-            )
-            .is_err()
-        );
-        let rs_grp = CollectiveCommunicator::reduce_scatter_group(
-            &[&r0, &r1],
-            ElementType::F32,
-            CollectiveReductionOp::Sum,
-        )?;
-        assert_eq!(
-            rs_grp,
-            vec![
-                13.0_f32.to_le_bytes().to_vec(),
-                27.0_f32.to_le_bytes().to_vec()
-            ]
-        );
-
-        assert!(g0.all_gather(&r0, 4).is_err());
-        let ag = g0.all_gather(&r0, 16)?;
-        assert_eq!(ag.get(..8), Some(r0.as_slice()));
-        assert_eq!(ag.get(8..), Some(r1.as_slice()));
-        assert!(CollectiveCommunicator::all_gather_group(&[]).is_err());
-        assert!(CollectiveCommunicator::all_gather_group(&[&[1, 2], &[1]]).is_err());
-
-        assert!(g0.all_to_all(&[1, 2, 3], 3).is_err());
-        assert!(g0.all_to_all(&r0, 4).is_err());
-        let a2a_0 = g0.all_to_all(&r0, 8)?;
-        let a2a_1 = g1.all_to_all(&r1, 8)?;
-        assert_eq!(a2a_0.get(..4), Some(&10.0_f32.to_le_bytes()[..]));
-        assert_eq!(a2a_0.get(4..), Some(&3.0_f32.to_le_bytes()[..]));
-        assert_eq!(a2a_1.get(..4), Some(&20.0_f32.to_le_bytes()[..]));
-        assert_eq!(a2a_1.get(4..), Some(&7.0_f32.to_le_bytes()[..]));
-        assert!(CollectiveCommunicator::all_to_all_group(&[]).is_err());
-        assert!(CollectiveCommunicator::all_to_all_group(&[&[1], &[1]]).is_err());
-        assert!(CollectiveCommunicator::all_to_all_group(&[&[1, 2], &[1, 2, 3, 4]]).is_err());
-
-        assert!(g0.collective_permute(&r0, 4, &[(0, 1)]).is_err());
-        assert!(g0.collective_permute(&r0, 8, &[(0, 9)]).is_err());
-        assert!(g0.collective_permute(&r0, 8, &[(9, 0)]).is_err());
-        let cp_0 = g0.collective_permute(&r0, 8, &[(0, 1)])?;
-        let cp_1 = g1.collective_permute(&r1, 8, &[(0, 1)])?;
-        assert_eq!(cp_0, vec![0_u8; 8]);
-        assert_eq!(cp_1, r0);
-        assert!(CollectiveCommunicator::collective_permute_group(&[], &[]).is_err());
-        assert!(
-            CollectiveCommunicator::collective_permute_group(&[&[1, 2], &[1]], &[(0, 1)]).is_err()
-        );
-
-        g0.clear_staged_buffers();
-        assert!(
-            g0.reduce_scatter(&[], 0, ElementType::F32, CollectiveReductionOp::Sum)
-                .is_err()
-        );
-        assert_eq!(
-            g0.reduce_scatter(&r0, 4, ElementType::F32, CollectiveReductionOp::Sum)?,
-            10.0_f32.to_le_bytes()
-        );
-        assert!(
-            CollectiveCommunicator::reduce_scatter_group(
-                &[&[], &[]],
-                ElementType::F32,
-                CollectiveReductionOp::Sum
-            )
-            .is_err()
-        );
-        assert!(g0.all_gather(&[], 0).is_err());
-        assert!(g0.all_to_all(&[], 0).is_err());
-        assert!(CollectiveCommunicator::all_to_all_group(&[&[], &[]]).is_err());
-        let unstaged_ag = g0.all_gather(&[1, 2], 4)?;
-        assert_eq!(unstaged_ag, vec![1, 2, 1, 2]);
-
-        // Phase 4 §7.2: `rabenseifner_all_reduce_group` across 4-rank power-of-two, non-power-of-two,
-        // single-rank, and invalid error branches
-        assert!(
-            CollectiveCommunicator::rabenseifner_all_reduce_group(
-                &[],
-                ElementType::F32,
-                CollectiveReductionOp::Sum
-            )
-            .is_err()
-        );
-        assert!(
-            CollectiveCommunicator::rabenseifner_all_reduce_group(
-                &[&[1, 2, 3]],
-                ElementType::F32,
-                CollectiveReductionOp::Sum
-            )
-            .is_err()
-        );
-        assert!(
-            CollectiveCommunicator::rabenseifner_all_reduce_group(
-                &[&[0_u8; 8], &[0_u8; 4]],
-                ElementType::F32,
-                CollectiveReductionOp::Sum
-            )
-            .is_err()
-        );
-        let (_, non_pow2_steps) = CollectiveCommunicator::rabenseifner_all_reduce_group(
-            &[&r0, &r1, &r0],
-            ElementType::F32,
-            CollectiveReductionOp::Sum,
-        )?;
-        assert_eq!(non_pow2_steps, 0);
-        let (_, single_rank_steps) = CollectiveCommunicator::rabenseifner_all_reduce_group(
-            &[&r0],
-            ElementType::F32,
-            CollectiveReductionOp::Sum,
-        )?;
-        assert_eq!(single_rank_steps, 0);
-        let (_, unaligned_elem_steps) = CollectiveCommunicator::rabenseifner_all_reduce_group(
-            &[&[0_u8; 12], &[0_u8; 12]],
-            ElementType::F32,
-            CollectiveReductionOp::Sum,
-        )?;
-        assert_eq!(unaligned_elem_steps, 0);
-
-        let mut four_ranks: Vec<Vec<u8>> = Vec::with_capacity(4);
-        for rk in 0..4_u16 {
-            let mut v = Vec::with_capacity(16);
-            for c in 0..4_u16 {
-                v.extend_from_slice(&f32::from((rk + 1) * 10 + c).to_le_bytes());
-            }
-            four_ranks.push(v);
-        }
-        let four_refs: Vec<&[u8]> = four_ranks.iter().map(Vec::as_slice).collect();
-        let (rab_out, rab_phases) = CollectiveCommunicator::rabenseifner_all_reduce_group(
-            &four_refs,
-            ElementType::F32,
-            CollectiveReductionOp::Sum,
-        )?;
-        assert_eq!(rab_phases, 4); // 2 halving + 2 doubling steps for N = 4
-        let tree_ref =
-            reduce_numeric_buffers(&four_refs, ElementType::F32, CollectiveReductionOp::Sum)?;
-        for rank_res in &rab_out {
-            assert_eq!(rank_res, &tree_ref);
-        }
-        Ok(())
-    }
-
-    #[test]
-    fn test_cross_host_transfer_registry_send_first_and_recv_first() -> LibTpuResult<()> {
-        let client = PjrtCoreClient::from_config(&TpuInitConfig::default());
-        let shape = Shape::new(ElementType::U8, vec![4], None, None)?;
-        let src_a = client.buffer_from_host(DeviceId(0), shape.clone(), &[11, 22, 33, 44])?;
-        let dst_a = client.buffer_from_host(DeviceId(1), shape.clone(), &[0, 0, 0, 0])?;
-        let dst_b = client.buffer_from_host(DeviceId(1), shape.clone(), &[0, 0, 0, 0])?;
-        let extra = client.buffer_from_host(DeviceId(0), shape, &[9, 9, 9, 9])?;
-
-        let reg = CrossHostTransferRegistry::default();
-        assert_ne!(format!("{reg:?}"), "");
-        assert!(reg.send_buffers(1, &[], None).is_err());
-        assert!(reg.receive_buffers(1, &[], None).is_err());
-
-        let mut send_descs = Vec::new();
-        let mut recv_descs = Vec::new();
-        let mut s_cb = |idx: usize, d: &[u8]| send_descs.push((idx, d.to_vec()));
-        let mut r_cb = |idx: usize, d: &[u8]| recv_descs.push((idx, d.to_vec()));
-        let s_evs = reg.send_buffers(101, &[&src_a], Some(&mut s_cb))?;
-        assert!(s_evs.first().is_some_and(|e| e.is_ready()));
-        assert_eq!(send_descs.len(), 1);
-        let r_evs = reg.receive_buffers(101, &[&dst_a], Some(&mut r_cb))?;
-        assert!(r_evs.first().is_some_and(|e| e.is_ready()));
-        assert_eq!(recv_descs.len(), 1);
-        assert_eq!(dst_a.to_host_bytes()?, vec![11, 22, 33, 44]);
-
-        let _ = reg.send_buffers(102, &[&src_a, &extra], None)?;
-        assert!(reg.receive_buffers(102, &[&dst_a], None).is_err());
-
-        let pending_evs = reg.receive_buffers(202, &[&dst_b], None)?;
-        let p0 = pending_evs
-            .first()
-            .ok_or_else(|| LibTpuError::InvalidArgument {
-                parameter: "pending_evs",
-                reason: String::from("missing pending event"),
-            })?;
-        assert!(!p0.is_ready());
-        let _ = reg.send_buffers(202, &[&src_a], None)?;
-        assert!(p0.is_ready());
-        p0.await_ready()?;
-        assert_eq!(dst_b.to_host_bytes()?, vec![11, 22, 33, 44]);
-
-        let mismatch_evs = reg.receive_buffers(203, &[&dst_b], None)?;
-        let m0 = mismatch_evs
-            .first()
-            .ok_or_else(|| LibTpuError::InvalidArgument {
-                parameter: "mismatch_evs",
-                reason: String::from("missing mismatch event"),
-            })?;
-        assert!(reg.send_buffers(203, &[&src_a, &extra], None).is_err());
-        assert!(m0.is_ready());
-        assert!(m0.await_ready().is_err());
-
-        let _ = reg.send_buffers(303, &[&src_a], None)?;
-        let _ = reg.send_buffers(303, &[&extra], None)?;
-        let _ = reg.receive_buffers(303, &[&dst_a], None)?;
-        let _ = reg.receive_buffers(303, &[&dst_b], None)?;
-        assert_eq!(dst_b.to_host_bytes()?, vec![9, 9, 9, 9]);
-
-        let q1 = reg.receive_buffers(404, &[&dst_a], None)?;
-        let q2 = reg.receive_buffers(404, &[&dst_b], None)?;
-        let _ = reg.send_buffers(404, &[&src_a], None)?;
-        assert!(q1.first().is_some_and(|e| e.is_ready()));
-        assert!(q2.first().is_some_and(|e| !e.is_ready()));
-        let _ = reg.send_buffers(404, &[&extra], None)?;
-        assert!(q2.first().is_some_and(|e| e.is_ready()));
-
-        extra.delete()?;
-        assert!(reg.receive_buffers(505, &[&extra], None).is_err());
-        assert_ne!(format!("{:?}", global_cross_host_transfer_registry()), "");
-        Ok(())
-    }
-}
+mod tests;

@@ -14,6 +14,7 @@ use libtpu_core::types::{DeviceId, ElementType, MemoryLayout, Shape, TpuGenerati
 use pyo3::PyTypeInfo;
 use pyo3::exceptions::PyRuntimeError;
 use pyo3::ffi;
+#[allow(clippy::wildcard_imports, unused_imports)]
 use pyo3::prelude::*;
 use pyo3::sync::PyOnceLock;
 use pyo3::types::{PyBytes, PyCFunction, PyDict, PyTuple, PyType};
@@ -551,6 +552,7 @@ pub(crate) fn populate_c_module(py: Python<'_>, module: &Bound<'_, PyAny>) -> Py
 /// # Errors
 ///
 /// Returns [`PyErr`] if attribute binding fails.
+#[allow(clippy::too_many_lines)]
 fn register_sdk_pmu_and_bar2_functions(py: Python<'_>, module: &Bound<'_, PyAny>) -> PyResult<()> {
     let mut res = register_closure(
         py,

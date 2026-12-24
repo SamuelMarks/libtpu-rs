@@ -61,9 +61,9 @@ pub struct GoldenIsaParityReport {
     pub bitstream_highwayhash64: u64,
 }
 
-/// Synthesizes and verifies golden `DotGeneral` + `AddF32` + `DMA` VLIW bitstreams across all
-/// 6 ISA families (`jfc`, `dfc`, `pfc`, `vfc`, `gfc`, `iwc`), asserting lossless binary and
-/// disassembly round-trip parity.
+/// Synthesizes and verifies golden `DotGeneral` + `AddF32` + `DMA` VLIW bitstreams across all 6 ISA families (`jfc`, `dfc`, `pfc`, `vfc`, `gfc`, `iwc`),
+///
+/// asserting lossless binary and disassembly round-trip parity.
 ///
 /// # Errors
 ///
@@ -217,7 +217,9 @@ pub fn verify_all_golden_isa_bitstreams() -> LibTpuResult<Vec<GoldenIsaParityRep
 }
 
 #[cfg(test)]
+#[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
+    #[allow(clippy::wildcard_imports)]
     use super::*;
 
     #[test]

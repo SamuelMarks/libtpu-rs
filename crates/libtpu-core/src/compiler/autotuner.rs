@@ -26,67 +26,7 @@ use std::time::Instant;
 /// Minimum matrix dimension (`512`) triggering `--xla_tpu_autotune_level=1` micro-sweeps.
 pub const AUTOTUNE_MICRO_SWEEP_MIN_DIM: u64 = 512;
 
-/// Schedule autotuning aggressiveness level configured via `--xla_tpu_autotune_level={0,1,2}`.
-#[repr(u8)]
-#[derive(
-    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default, Serialize, Deserialize,
-)]
-pub enum AutotuneLevel {
-    /// Zero-overhead analytical roofline and VMEM overlap cost model (`--xla_tpu_autotune_level=0`).
-    #[default]
-    Level0Analytical = 0,
-    /// Cached micro-sweep for shapes `>= 512x512` with optional JSON disk persistence (`--xla_tpu_autotune_level=1`).
-    Level1CachedMicroSweep = 1,
-    /// Exhaustive candidate timing over [`HardwareTraceRingRecord`] counters and wall-clock timers (`--xla_tpu_autotune_level>=2`).
-    Level2ExhaustiveHardware = 2,
-}
-
-impl AutotuneLevel {
-    /// Converts an integer `--xla_tpu_autotune_level` flag value (`0..=4`) into an [`AutotuneLevel`].
-    ///
-    /// # Arguments
-    ///
-    /// * `level` - Integer autotune level (`0` = analytical, `1` = micro-sweep, `>= 2` = exhaustive).
-    #[must_use]
-    pub const fn from_i32(level: i32) -> Self {
-        if level <= 0 {
-            Self::Level0Analytical
-        } else if level == 1 {
-            Self::Level1CachedMicroSweep
-        } else {
-            Self::Level2ExhaustiveHardware
-        }
-    }
-
-    /// Returns the numeric `--xla_tpu_autotune_level` code (`0`, `1`, or `2`).
-    #[must_use]
-    pub const fn as_u8(self) -> u8 {
-        self as u8
-    }
-
-    /// Validates an exact C/Python `--xla_tpu_autotune_level` code (`0`, `1`, or `2`).
-    ///
-    /// # Arguments
-    ///
-    /// * `level` - Unsigned autotune level (`0`, `1`, or `2`).
-    ///
-    /// # Errors
-    ///
-    /// Returns [`LibTpuError::InvalidArgument`] if `level > 2`.
-    pub fn try_from_u32(level: u32) -> LibTpuResult<Self> {
-        match level {
-            0 => Ok(Self::Level0Analytical),
-            1 => Ok(Self::Level1CachedMicroSweep),
-            2 => Ok(Self::Level2ExhaustiveHardware),
-            other => Err(LibTpuError::InvalidArgument {
-                parameter: "autotune_level",
-                reason: format!(
-                    "Unsupported autotune_level {other}; expected 0 (analytical), 1 (micro-sweep), or 2 (exhaustive)"
-                ),
-            }),
-        }
-    }
-}
+pub use libtpu_hal::config::AutotuneLevel;
 
 /// Systolic `MXU` contraction tiling strategy enumerated by [`TpuScheduleAutotuner`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -571,8 +511,9 @@ impl TpuScheduleAutotuner {
         runner
     }
 
-    /// Selects the lowest-cycle [`AutotuneScheduleCandidate`] for `problem`, consulting `cache`
-    /// (and optional `disk_cache_path`) first and recording telemetry into [`crate::runtime_state::SharedTpuRuntimeState`].
+    /// Selects the lowest-cycle [`AutotuneScheduleCandidate`] for `problem`,
+    ///
+    /// consulting `cache` (and optional `disk_cache_path`) first and recording telemetry into [`crate::runtime_state::SharedTpuRuntimeState`].
     ///
     /// # Arguments
     ///
@@ -620,6 +561,7 @@ impl TpuScheduleAutotuner {
     ///
     /// Returns [`LibTpuError::AutotuneFailure`] if no candidate fits within `problem.vmem_budget_bytes`
     /// or if every hardware benchmark run fails.
+    #[allow(clippy::too_many_lines)]
     fn select_optimal_schedule_dyn(
         self,
         program_name: &str,
@@ -722,6 +664,7 @@ impl TpuScheduleAutotuner {
 #[cfg(test)]
 #[cfg_attr(coverage_nightly, coverage(off))]
 mod tests {
+    #[allow(clippy::wildcard_imports)]
     use super::*;
 
     /// Dummy hardware runner function pointer type for analytical autotuner tests.
@@ -824,6 +767,7 @@ mod tests {
     }
 
     #[test]
+    #[allow(clippy::too_many_lines)]
     fn test_autotune_hardware_trace_scoring_and_error_paths() -> LibTpuResult<()> {
         let prob_v7x = AutotuneProblemKey {
             generation: TpuGeneration::V7x,
