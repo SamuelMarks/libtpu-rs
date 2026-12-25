@@ -744,17 +744,15 @@ fn test_carve_protodesc_cold_and_filewrapper_toc() {
         "../../../../docs/reverse_engineering/golden_proto_descriptors.json"
     ))
     .map_or(0, |m| m.proto_files_count);
-    assert_eq!(PROTODESC_COLD_293_CATALOG.len(), expected_proto_count);
-    let all_catalog_paths: Vec<&str> = PROTODESC_COLD_293_CATALOG
-        .iter()
-        .map(|e| e.embedded_path)
-        .collect();
+    let catalog = protodesc_cold_293_catalog();
+    assert_eq!(catalog.len(), expected_proto_count);
+    let all_catalog_paths: Vec<&str> = catalog.iter().map(|e| e.embedded_path).collect();
     let all_catalog_mappings = verify_protodesc_cold_293_closure(&all_catalog_paths);
     assert_eq!(all_catalog_mappings.len(), expected_proto_count);
     assert!(all_catalog_mappings.iter().all(|m| m.present_in_pool));
-    assert_eq!(PROTODESC_COLD_293_CATALOG[0], PROTODESC_COLD_293_CATALOG[0]);
-    assert_ne!(format!("{:?}", PROTODESC_COLD_293_CATALOG[0]), "");
-    for entry in PROTODESC_COLD_293_CATALOG {
+    assert_eq!(catalog[0], catalog[0]);
+    assert_ne!(format!("{:?}", catalog[0]), "");
+    for entry in catalog {
         assert_eq!(
             resolve_embedded_proto_canonical_target(entry.embedded_path),
             entry.canonical_filename
@@ -765,7 +763,7 @@ fn test_carve_protodesc_cold_and_filewrapper_toc() {
         );
     }
     assert_eq!(
-        verify_protodesc_cold_293_catalog_closure(PROTODESC_COLD_293_CATALOG),
+        verify_protodesc_cold_293_catalog_closure(catalog),
         Ok(expected_proto_count)
     );
     let synth_sec = synthesize_protodesc_cold_293_section_bytes();

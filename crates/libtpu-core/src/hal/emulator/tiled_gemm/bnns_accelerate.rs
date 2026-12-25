@@ -201,17 +201,37 @@ extern "C" fn apple_pcore_bf16_bnns_strip_worker(raw_ctx: *mut core::ffi::c_void
 }
 
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-/// Serializes multi-shard SPMD `BNNSMatMul` dispatches across the shared P-core AMX coprocessor
-/// while sizing `BnnsFilterParameters.n_threads` to [`apple_performance_core_count`].
-static APPLE_AMX_BNNS_DISPATCH_LOCK: Mutex<()> = Mutex::new(());
-
-#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 thread_local! {
+    /// Tracks whether the calling thread has already been promoted to `QOS_CLASS_USER_INTERACTIVE`
+    /// (`0x21`) so Darwin XNU schedules Shard 0 onto an Apple Silicon P-core (`4.05 GHz`) rather
+    /// than an E-core (`2.4 GHz`) in background subprocesses.
+    static APPLE_PCORE_QOS_PROMOTED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// Pooled per-thread `(lhs_bf16, rhs_bf16, f32_out)` scratch buffers for `BNNSMatMul`,
     /// eliminating multi-megabyte `malloc` / `madvise` syscalls on warm iterations.
     static APPLE_AMX_BF16_SCRATCH: std::cell::Cell<(Vec<u8>, Vec<u8>, Vec<f32>)> =
         const { std::cell::Cell::new((Vec::new(), Vec::new(), Vec::new())) };
+    /// One-entry thread-local `(geometry_flags_key, ws_bytes)` cache eliding repeated
+    /// `BNNSMatMulWorkspaceSize` FFI queries on identical warm GEMM shapes.
+    static APPLE_AMX_WS_SIZE_CACHE: std::cell::Cell<([usize; 7], usize)> =
+        const { std::cell::Cell::new(([0; 7], 0)) };
 }
+
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+/// Promotes the calling thread once to `QOS_CLASS_USER_INTERACTIVE` (`0x21`) so Darwin XNU
+/// schedules synchronous P-core GEMM shards onto the Performance cluster rather than E-cores.
+#[inline]
+pub fn ensure_calling_thread_apple_pcore_qos() {
+    if !APPLE_PCORE_QOS_PROMOTED.with(std::cell::Cell::get) {
+        // SAFETY: `pthread_set_qos_class_self_np(0x21, 0)` mutates only the calling pthread's QoS class.
+        let _ = unsafe { pthread_set_qos_class_self_np(0x21, 0) };
+        APPLE_PCORE_QOS_PROMOTED.with(|c| c.set(true));
+    }
+}
+
+#[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
+/// No-op P-core QoS promotion stub on non-Apple-Silicon hosts.
+#[inline]
+pub const fn ensure_calling_thread_apple_pcore_qos() {}
 
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 /// Converts or retrieves from [`global_packed_panel_cache`] a contiguous little-endian `BF16`
@@ -401,6 +421,7 @@ pub(super) fn try_apple_amx_accelerate_bf16_gemm(
     if batch == 0 {
         return false;
     }
+    ensure_calling_thread_apple_pcore_qos();
     let (mut scratch_lhs, mut scratch_rhs, mut scratch_f32_out) =
         APPLE_AMX_BF16_SCRATCH.with(std::cell::Cell::take);
     let mut cached_left_slab: Option<Arc<Vec<f32>>> = None;
@@ -443,46 +464,60 @@ pub(super) fn try_apple_amx_accelerate_bf16_gemm(
         data_scale: 1.0_f32,
         data_bias: 0.0_f32,
     };
-    let mut desc_a = mk_desc(a_rows, a_cols, left_ld, BNNS_DATA_TYPE_BFLOAT16);
-    let mut desc_b = mk_desc(b_rows, b_cols, right_ld, BNNS_DATA_TYPE_BFLOAT16);
-    let mut desc_c = mk_desc(m, n, n, BNNS_DATA_TYPE_FLOAT32);
+    let out_elem_bytes = if is_bf16_out { 2_usize } else { 4_usize };
     let in_spmd = CURRENT_SPMD_SUBTEAM.with(std::cell::Cell::get).is_some();
     let total_macs = batch.saturating_mul(m).saturating_mul(n).saturating_mul(k);
-    let target_threads = if !in_spmd && total_macs <= 16_777_216 {
-        1_usize
-    } else {
-        apple_performance_core_count().max(1)
-    };
-    let filter_params = BnnsFilterParameters {
+    let use_pcore_strips = !in_spmd && !is_trans_a && total_macs > 16_777_216;
+    let eff_m = if use_pcore_strips { m.min(64) } else { m };
+    let eff_a_rows = if use_pcore_strips { eff_m } else { a_rows };
+    let mut desc_a = mk_desc(eff_a_rows, a_cols, left_ld, BNNS_DATA_TYPE_BFLOAT16);
+    let mut desc_b = mk_desc(b_rows, b_cols, right_ld, BNNS_DATA_TYPE_BFLOAT16);
+    let mut desc_c = mk_desc(eff_m, n, n, BNNS_DATA_TYPE_FLOAT32);
+    let batch_out_elems = m.saturating_mul(n);
+    let single_thread_filter = BnnsFilterParameters {
         flags: 0,
-        n_threads: target_threads,
+        n_threads: 1,
         alloc_memory: std::ptr::null(),
         free_memory: std::ptr::null(),
     };
-    let filter_params_ptr: *const core::ffi::c_void = (&raw const filter_params).cast();
-    // SAFETY: Descriptors and optional `BnnsFilterParameters` are valid stack structs; `BNNSMatMulWorkspaceSize` does not dereference `data`.
-    let ws_ssize = unsafe {
-        BNNSMatMulWorkspaceSize(
-            is_trans_a,
-            is_trans_b,
-            1.0_f32,
-            &raw const desc_a,
-            &raw const desc_b,
-            &raw const desc_c,
-            filter_params_ptr,
-        )
+    let use_single_thread = in_spmd || use_pcore_strips;
+    let filter_params_ptr: *const core::ffi::c_void = if use_single_thread {
+        (&raw const single_thread_filter).cast()
+    } else {
+        std::ptr::null()
     };
-    let ws_bytes = ws_ssize.max(0).unsigned_abs();
+    let ws_flags = usize::from(is_trans_a)
+        | (usize::from(is_trans_b) << 1)
+        | (usize::from(use_single_thread) << 2);
+    let ws_key = [eff_m, k, n, left_ld, right_ld, ws_flags, 1_usize];
+    let (cached_ws_key, cached_ws_bytes) = APPLE_AMX_WS_SIZE_CACHE.with(std::cell::Cell::get);
+    let ws_bytes = if cached_ws_key == ws_key {
+        cached_ws_bytes
+    } else {
+        // SAFETY: Descriptors and optional `BnnsFilterParameters` are valid stack structs; `BNNSMatMulWorkspaceSize` does not dereference `data`.
+        let ws_ssize = unsafe {
+            BNNSMatMulWorkspaceSize(
+                is_trans_a,
+                is_trans_b,
+                1.0_f32,
+                &raw const desc_a,
+                &raw const desc_b,
+                &raw const desc_c,
+                filter_params_ptr,
+            )
+        };
+        let computed = ws_ssize.max(0).unsigned_abs();
+        APPLE_AMX_WS_SIZE_CACHE.with(|c| c.set((ws_key, computed)));
+        computed
+    };
     let mut ws_buf = APPLE_AMX_BNNS_WORKSPACE.with(std::cell::Cell::take);
     let req_ws = ws_bytes.max(64);
     if ws_buf.len() < req_ws {
         ws_buf.resize(req_ws, 0_u8);
     }
-    let batch_out_elems = m.saturating_mul(n);
     if is_bf16_out && scratch_f32_out.len() < batch_out_elems {
         scratch_f32_out.resize(batch_out_elems, 0.0_f32);
     }
-    let out_elem_bytes = if is_bf16_out { 2_usize } else { 4_usize };
     let mut all_ok = true;
     for b_idx in 0..batch {
         let a_byte_off = b_idx.saturating_mul(lbs).saturating_mul(2);
@@ -490,14 +525,13 @@ pub(super) fn try_apple_amx_accelerate_bf16_gemm(
         let c_byte_off = b_idx
             .saturating_mul(batch_out_elems)
             .saturating_mul(out_elem_bytes);
-        if !in_spmd && !is_trans_a {
+        if use_pcore_strips {
             let strip_rows = 64_usize;
             let num_strips = m.div_ceil(strip_rows);
             // SAFETY: `lhs_bf16_bytes`, `rhs_bf16_bytes`, and `out_addr` hold verified capacities.
-            unsafe {
+            let strip_ctx = unsafe {
                 desc_b.data = rhs_bf16_bytes.as_ptr().add(b_byte_off).cast_mut().cast();
-                let pcore_queue = dispatch_get_global_queue(0x21, 0);
-                let strip_ctx = ApplePcoreBf16BnnsStripCtx {
+                ApplePcoreBf16BnnsStripCtx {
                     a_ptr: lhs_bf16_bytes.as_ptr().add(a_byte_off),
                     desc_b_ptr: &raw const desc_b,
                     out_ptr: (out_addr as *mut u8).add(c_byte_off),
@@ -510,40 +544,40 @@ pub(super) fn try_apple_amx_accelerate_bf16_gemm(
                     is_bf16_out,
                     req_ws,
                     isa,
-                };
-                dispatch_apply_f(
-                    num_strips,
-                    pcore_queue,
-                    (&raw const strip_ctx).cast_mut().cast(),
-                    apple_pcore_bf16_bnns_strip_worker,
-                );
-            }
+                }
+            };
+            let strip_ctx_addr = (&raw const strip_ctx) as usize;
+            global_gemm_worker_pool().execute_parallel_items(num_strips, 1, |start_s, cnt_s| {
+                for s_idx in start_s..start_s + cnt_s {
+                    apple_pcore_bf16_bnns_strip_worker(
+                        strip_ctx_addr as *mut core::ffi::c_void,
+                        s_idx,
+                    );
+                }
+            });
             continue;
         }
-        {
-            let _amx_guard = in_spmd.then(|| APPLE_AMX_BNNS_DISPATCH_LOCK.lock());
-            // SAFETY: `lhs_bf16_bytes`, `rhs_bf16_bytes`, and `scratch_f32_out` / `out_addr` hold
-            // verified capacities for `m x k`, `k x n`, and `m x n` elements respectively.
-            unsafe {
-                desc_a.data = lhs_bf16_bytes.as_ptr().add(a_byte_off).cast_mut().cast();
-                desc_b.data = rhs_bf16_bytes.as_ptr().add(b_byte_off).cast_mut().cast();
-                desc_c.data = if is_bf16_out {
-                    scratch_f32_out.as_mut_ptr().cast()
-                } else {
-                    (out_addr as *mut u8).add(c_byte_off).cast()
-                };
-                let rc = BNNSMatMul(
-                    is_trans_a,
-                    is_trans_b,
-                    1.0_f32,
-                    &raw const desc_a,
-                    &raw const desc_b,
-                    &raw const desc_c,
-                    ws_buf.as_mut_ptr().cast(),
-                    filter_params_ptr,
-                );
-                all_ok &= rc == 0;
-            }
+        // SAFETY: `lhs_bf16_bytes`, `rhs_bf16_bytes`, and `scratch_f32_out` / `out_addr` hold
+        // verified capacities for `m x k`, `k x n`, and `m x n` elements respectively.
+        unsafe {
+            desc_a.data = lhs_bf16_bytes.as_ptr().add(a_byte_off).cast_mut().cast();
+            desc_b.data = rhs_bf16_bytes.as_ptr().add(b_byte_off).cast_mut().cast();
+            desc_c.data = if is_bf16_out {
+                scratch_f32_out.as_mut_ptr().cast()
+            } else {
+                (out_addr as *mut u8).add(c_byte_off).cast()
+            };
+            let rc = BNNSMatMul(
+                is_trans_a,
+                is_trans_b,
+                1.0_f32,
+                &raw const desc_a,
+                &raw const desc_b,
+                &raw const desc_c,
+                ws_buf.as_mut_ptr().cast(),
+                filter_params_ptr,
+            );
+            all_ok &= rc == 0;
         }
         if is_bf16_out {
             let src_f32 = scratch_f32_out.get(..batch_out_elems).unwrap_or(&[]);
@@ -699,6 +733,7 @@ pub(super) fn try_apple_amx_accelerate_f32_gemm(
     } else {
         (n - 1).saturating_mul(rcs).saturating_add(k)
     };
+    ensure_calling_thread_apple_pcore_qos();
     let batch_out_elems = m.saturating_mul(n);
     let (mut scratch_a, mut scratch_b, scratch_c) =
         APPLE_AMX_F32_SCRATCH.with(std::cell::Cell::take);
@@ -789,7 +824,7 @@ pub(super) fn try_apple_amx_accelerate_f32_gemm(
                 lda,
                 ldb,
             };
-            // SAFETY: `dispatch_apply_f` blocks synchronously on `pcore_queue` (P-cores only) until all `num_strips` complete.
+            // SAFETY: `dispatch_apply_f` blocks synchronously on `pcore_queue` until all `num_strips` complete.
             unsafe {
                 dispatch_apply_f(
                     num_strips,
@@ -987,20 +1022,22 @@ pub(super) fn batched_bf16_pair_gemm_bytes_core_with_pool(
     }
 
     #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-    if try_apple_amx_accelerate_bf16_gemm(
-        types,
-        lhs_bytes,
-        rhs_bytes,
-        batch,
-        m,
-        k,
-        n,
-        lhs_strides,
-        rhs_strides,
-        isa,
-        out_addr,
-        is_bf16_out,
-    ) {
+    if (types.lhs_elem_type != ElementType::F32 || out_len.saturating_mul(k) > 16_777_216)
+        && try_apple_amx_accelerate_bf16_gemm(
+            types,
+            lhs_bytes,
+            rhs_bytes,
+            batch,
+            m,
+            k,
+            n,
+            lhs_strides,
+            rhs_strides,
+            isa,
+            out_addr,
+            is_bf16_out,
+        )
+    {
         return;
     }
 
@@ -1669,5 +1706,156 @@ mod scalar_portable_parity_test {
                 &mut out,
             ));
         }
+    }
+
+    /// Exercises multi-P-core `apple_pcore_bf16_bnns_strip_worker` (`total_macs > 16_777_216`) for `f32` and `bf16` outputs.
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    #[test]
+    fn verifies_apple_amx_bf16_pcore_strip_above_threshold() {
+        let bf16_256 = vec![0_u8; 256 * 256 * 2];
+        let mut out_256 = vec![0_u8; 256 * 256 * 4];
+        for is_bf16_out in [false, true] {
+            assert!(super::try_apple_amx_accelerate_bf16_gemm(
+                super::Bf16PairGemmTypes::homogeneous(super::ElementType::Bf16),
+                &bf16_256,
+                &bf16_256,
+                1,
+                256,
+                256,
+                256,
+                [65_536, 256, 1],
+                [65_536, 256, 1],
+                SimdIsaLevel::Aarch64NeonBf16,
+                out_256.as_mut_ptr() as usize,
+                is_bf16_out,
+            ));
+        }
+        let bf16_lhs = vec![0_u8; 512 * 256 * 2];
+        let bf16_rhs = vec![0_u8; 256 * 256 * 2];
+        let mut out_bytes = vec![0_u8; 512 * 256 * 4];
+        for is_bf16_out in [false, true] {
+            assert!(super::try_apple_amx_accelerate_bf16_gemm(
+                super::Bf16PairGemmTypes::homogeneous(super::ElementType::Bf16),
+                &bf16_lhs,
+                &bf16_rhs,
+                1,
+                512,
+                256,
+                256,
+                [131_072, 256, 1],
+                [65_536, 256, 1],
+                SimdIsaLevel::Aarch64NeonBf16,
+                out_bytes.as_mut_ptr() as usize,
+                is_bf16_out,
+            ));
+        }
+        let mut out_bf16 = vec![0_u8; 512 * 256 * 2];
+        for isa in [SimdIsaLevel::Aarch64NeonBf16, SimdIsaLevel::ScalarPortable] {
+            super::batched_bf16_pair_gemm_bytes_core(
+                super::Bf16PairGemmTypes::homogeneous(super::ElementType::Bf16),
+                &bf16_lhs,
+                &bf16_rhs,
+                1,
+                512,
+                256,
+                256,
+                [131_072, 256, 1],
+                [65_536, 256, 1],
+                isa,
+                super::Bf16PairGemmDest::Bf16Bytes(&mut out_bf16),
+            );
+        }
+        let f32_lhs = vec![0_u8; 512 * 256 * 4];
+        let f32_rhs = vec![0_u8; 256 * 256 * 4];
+        let mut f32_out = vec![0.0_f32; 512 * 256];
+        for m_dim in [256_usize, 512_usize] {
+            super::batched_bf16_pair_gemm_bytes_core(
+                super::Bf16PairGemmTypes::homogeneous(super::ElementType::F32),
+                &f32_lhs,
+                &f32_rhs,
+                1,
+                m_dim,
+                256,
+                256,
+                [m_dim * 256, 256, 1],
+                [65_536, 256, 1],
+                SimdIsaLevel::Aarch64NeonBf16,
+                super::Bf16PairGemmDest::F32(&mut f32_out),
+            );
+        }
+        for isa_opt in [
+            Some(SimdIsaLevel::Aarch64NeonBf16),
+            Some(SimdIsaLevel::ScalarPortable),
+        ] {
+            super::batched_strided_gemm_bytes_into_f32(
+                super::ElementType::F32,
+                &f32_lhs,
+                &f32_rhs,
+                1,
+                512,
+                256,
+                256,
+                [131_072, 256, 1],
+                [65_536, 256, 1],
+                super::PrecisionMode::HighestF32,
+                isa_opt,
+                &mut f32_out,
+            );
+        }
+    }
+
+    /// Exercises `< 256` dimension, non-CBLAS stride, unaligned byte-slice, and `CBLAS_TRANS_OP` `F32` GEMM arms.
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    #[test]
+    fn verifies_apple_amx_f32_unaligned_transposed_and_stride_guards() {
+        use super::{ElementType, try_apple_amx_accelerate_f32_gemm};
+
+        let raw_in = vec![0_u8; 256 * 256 * 4];
+        let mut out = vec![0.0_f32; 256 * 256];
+        let isa = SimdIsaLevel::Aarch64NeonBf16;
+        assert!(!try_apple_amx_accelerate_f32_gemm(
+            ElementType::F32,
+            &raw_in,
+            &raw_in,
+            1,
+            64,
+            256,
+            256,
+            [16_384, 256, 1],
+            [65_536, 256, 1],
+            isa,
+            false,
+            &mut out,
+        ));
+        assert!(!try_apple_amx_accelerate_f32_gemm(
+            ElementType::F32,
+            &raw_in,
+            &raw_in,
+            1,
+            256,
+            256,
+            256,
+            [65_536, 0, 2],
+            [65_536, 256, 1],
+            isa,
+            false,
+            &mut out,
+        ));
+        let unaligned_storage = vec![0_u8; 256 * 256 * 4 + 16];
+        let unaligned_sl = unaligned_storage.get(1..).unwrap_or(&[]);
+        assert!(try_apple_amx_accelerate_f32_gemm(
+            ElementType::F32,
+            unaligned_sl,
+            unaligned_sl,
+            1,
+            256,
+            256,
+            256,
+            [65_536, 1, 256],
+            [65_536, 1, 256],
+            isa,
+            false,
+            &mut out,
+        ));
     }
 }

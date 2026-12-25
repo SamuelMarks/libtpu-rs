@@ -855,6 +855,7 @@ impl ArchitecturalBitStreamEngine {
                     );
                 }
             } else {
+                crate::hal::emulator::tiled_gemm::ensure_calling_thread_apple_pcore_qos();
                 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
                 if nnz >= 8_192 && (row_bytes % 64) == 0 && host_isa != SimdIsaLevel::ScalarPortable
                 {

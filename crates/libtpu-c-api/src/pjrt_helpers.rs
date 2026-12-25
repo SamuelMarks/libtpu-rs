@@ -101,6 +101,7 @@ thread_local! {
 /// # Arguments
 ///
 /// * `buffer` - Initialized [`PJRT_Buffer`] value to place in a heap handle slot.
+#[inline]
 #[must_use]
 pub(crate) fn alloc_pooled_pjrt_buffer(buffer: PJRT_Buffer) -> *mut PJRT_Buffer {
     let popped = TLS_PJRT_BUFFER_SLAB
@@ -125,6 +126,7 @@ pub(crate) fn alloc_pooled_pjrt_buffer(buffer: PJRT_Buffer) -> *mut PJRT_Buffer 
 /// # Safety
 ///
 /// `buffer` must be a valid, uniquely owned heap-allocated `PJRT_Buffer*`.
+#[inline]
 pub(crate) unsafe fn recycle_pooled_pjrt_buffer(buffer: *mut PJRT_Buffer) {
     // SAFETY: `MaybeUninit<PJRT_Buffer>` is `#[repr(transparent)]` over `PJRT_Buffer` and `buffer` is uniquely owned.
     let mut slot = unsafe { Box::from_raw(buffer.cast::<std::mem::MaybeUninit<PJRT_Buffer>>()) };
@@ -161,11 +163,11 @@ pub(crate) fn alloc_pooled_pjrt_event(event: PJRT_Event) -> *mut PJRT_Event {
     }
 }
 
-/// Drops `event` in place and returns its backing box to [`TLS_PJRT_EVENT_SLAB`] when capacity permits.
+/// Drops `event` in place and returns its backing box to `TLS_PJRT_EVENT_SLAB` when capacity permits.
 ///
 /// # Arguments
 ///
-/// * `event` - Non-null `PJRT_Event*` allocated by [`alloc_pooled_pjrt_event`] or `Box::into_raw`.
+/// * `event` - Non-null `PJRT_Event*` allocated by `alloc_pooled_pjrt_event` or `Box::into_raw`.
 ///
 /// # Safety
 ///

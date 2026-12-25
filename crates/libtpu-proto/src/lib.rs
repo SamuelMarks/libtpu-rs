@@ -78,6 +78,40 @@ pub struct ProtodescColdCatalogEntry {
 
 include!(concat!(env!("OUT_DIR"), "/generated_protodesc_catalog.rs"));
 
+/// Returns the deterministic catalog of all 738 embedded `protodesc_cold` descriptor schemas.
+///
+/// Decodes entries lazily from [`descriptor::embedded_file_descriptor_set_bytes`] with zero
+/// duplicate `.rodata` strings or dynamic pointer relocations.
+#[must_use]
+pub fn protodesc_cold_293_catalog() -> &'static [ProtodescColdCatalogEntry] {
+    static CATALOG: OnceLock<Vec<ProtodescColdCatalogEntry>> = OnceLock::new();
+    CATALOG.get_or_init(|| {
+        use prost::Message as _;
+        let fds = prost_types::FileDescriptorSet::decode(embedded_file_descriptor_set_bytes())
+            .unwrap_or_default();
+        fds.file
+            .into_iter()
+            .map(|file| {
+                let leaked_name: &'static str =
+                    Box::leak(file.name.unwrap_or_default().into_boxed_str());
+                let leaked_pkg: &'static str =
+                    Box::leak(file.package.unwrap_or_default().into_boxed_str());
+                let syntax = if file.syntax.as_deref() == Some("proto3") {
+                    "proto3"
+                } else {
+                    "proto2"
+                };
+                ProtodescColdCatalogEntry {
+                    embedded_path: leaked_name,
+                    canonical_filename: leaked_name,
+                    package: leaked_pkg,
+                    syntax,
+                }
+            })
+            .collect()
+    })
+}
+
 /// Resolves an internal Google `.proto` path or unique basename to its canonical `.proto` path
 /// in `docs/reverse_engineering/protos/`.
 ///
@@ -86,14 +120,15 @@ include!(concat!(env!("OUT_DIR"), "/generated_protodesc_catalog.rs"));
 /// * `embedded_path` - Internal Google repository path or basename from `FileDescriptorProto.name`.
 #[must_use]
 pub fn resolve_embedded_proto_canonical_target(embedded_path: &str) -> String {
-    if PROTODESC_COLD_293_CATALOG
+    let catalog = protodesc_cold_293_catalog();
+    if catalog
         .iter()
         .any(|entry| entry.embedded_path == embedded_path)
     {
         return String::from(embedded_path);
     }
     let suffix = format!("/{embedded_path}");
-    if let Some(entry) = PROTODESC_COLD_293_CATALOG
+    if let Some(entry) = catalog
         .iter()
         .find(|entry| entry.embedded_path.ends_with(&suffix))
     {
@@ -128,7 +163,7 @@ pub fn verify_protodesc_cold_293_closure(
         .collect()
 }
 
-/// Verifies that every entry in `catalog` (such as [`PROTODESC_COLD_293_CATALOG`]) has both its `embedded_path` and its `canonical_filename` registered in
+/// Verifies that every entry in `catalog` (such as [`protodesc_cold_293_catalog`]) has both its `embedded_path` and its `canonical_filename` registered in
 ///
 /// [`global_descriptor_pool`].
 ///

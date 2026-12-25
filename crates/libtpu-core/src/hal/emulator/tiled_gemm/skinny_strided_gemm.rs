@@ -970,20 +970,22 @@ pub fn batched_strided_gemm_bytes_into_f32(
     }
 
     #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-    if try_apple_amx_accelerate_f32_gemm(
-        in_elem_type,
-        lhs_bytes,
-        rhs_bytes,
-        batch,
-        m,
-        k,
-        n,
-        lhs_strides,
-        rhs_strides,
-        isa,
-        round_f32_to_bf16,
-        out,
-    ) {
+    if total_work > 16_777_216
+        && try_apple_amx_accelerate_f32_gemm(
+            in_elem_type,
+            lhs_bytes,
+            rhs_bytes,
+            batch,
+            m,
+            k,
+            n,
+            lhs_strides,
+            rhs_strides,
+            isa,
+            round_f32_to_bf16,
+            out,
+        )
+    {
         return;
     }
 
@@ -996,7 +998,7 @@ pub fn batched_strided_gemm_bytes_into_f32(
             let steal_mult = ((total_work / 1_073_741_825) + 1).min(4);
             let max_steal_shards = (pool.worker_count() + 1).saturating_mul(steal_mult);
             let shard_cap = if total_work <= 16_777_216 {
-                (total_work / 4_194_304).clamp(2, 4).min(max_steal_shards)
+                2_usize.min(max_steal_shards)
             } else {
                 (total_work / 524_288).clamp(2, max_steal_shards)
             };

@@ -152,11 +152,17 @@ lto = "thin"
 codegen-units = 1
 strip = "symbols"
 
+[profile.release.package.libtpu-c-api]
+opt-level = "z"
+
+[profile.release.package.libtpu-py]
+opt-level = "z"
+
 [profile.release.package.libtpu-core]
 opt-level = 2
 
 [profile.release.package.libtpu-hal]
-opt-level = 2
+opt-level = "z"
 
 [profile.release.package.libtpu-compiler]
 opt-level = "z"
@@ -171,9 +177,6 @@ opt-level = "z"
 opt-level = "z"
 
 [profile.release.package.libtpu-proto]
-opt-level = "z"
-
-[profile.release.package.libtpu-c-api]
 opt-level = "z"
 
 [profile.release.package.prost]
@@ -270,9 +273,6 @@ opt-level = "z"
 opt-level = "z"
 
 [profile.release.package.num-traits]
-opt-level = "z"
-
-[profile.release.package.libtpu-py]
 opt-level = "z"
 
 [profile.release.package.pyo3-ffi]

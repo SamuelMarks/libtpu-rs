@@ -244,7 +244,7 @@ impl TypedRegisterSlot {
         match self {
             Self::Bytes(b) => {
                 if b.len() >= PARALLEL_MEMCPY_THRESHOLD_BYTES {
-                    let mut out = pool.take_zeroed_bytes(b.len());
+                    let mut out = take_large_hbm_slab_for_overwrite(b.len());
                     copy_bytes_parallel_fast(b, &mut out);
                     out
                 } else {
@@ -256,7 +256,7 @@ impl TypedRegisterSlot {
             Self::F32(v) => {
                 let raw = bytemuck::cast_slice::<f32, u8>(v);
                 if raw.len() >= PARALLEL_MEMCPY_THRESHOLD_BYTES {
-                    let mut out = pool.take_zeroed_bytes(raw.len());
+                    let mut out = take_large_hbm_slab_for_overwrite(raw.len());
                     copy_bytes_parallel_fast(raw, &mut out);
                     out
                 } else {
@@ -274,7 +274,7 @@ impl TypedRegisterSlot {
             Self::I32(v) => {
                 let raw = bytemuck::cast_slice::<i32, u8>(v);
                 if raw.len() >= PARALLEL_MEMCPY_THRESHOLD_BYTES {
-                    let mut out = pool.take_zeroed_bytes(raw.len());
+                    let mut out = take_large_hbm_slab_for_overwrite(raw.len());
                     copy_bytes_parallel_fast(raw, &mut out);
                     out
                 } else {
@@ -286,7 +286,7 @@ impl TypedRegisterSlot {
             Self::U32(v) => {
                 let raw = bytemuck::cast_slice::<u32, u8>(v);
                 if raw.len() >= PARALLEL_MEMCPY_THRESHOLD_BYTES {
-                    let mut out = pool.take_zeroed_bytes(raw.len());
+                    let mut out = take_large_hbm_slab_for_overwrite(raw.len());
                     copy_bytes_parallel_fast(raw, &mut out);
                     out
                 } else {

@@ -546,12 +546,38 @@ impl SimulatedTpuHal {
     /// * `elem_type` - Operand [`ElementType`].
     /// * `b0` - Left-hand raw byte slice (full tensor or `1`-element scalar splat).
     /// * `b1` - Right-hand raw byte slice (full tensor or `1`-element scalar splat).
-    #[allow(clippy::too_many_lines)]
     pub(super) fn try_eval_large_parallel_binary_op(
         opcode: TpuOpCode,
         elem_type: ElementType,
         b0: &[u8],
         b1: &[u8],
+    ) -> Option<Vec<u8>> {
+        Self::try_eval_large_parallel_binary_op_with_isa(
+            opcode,
+            elem_type,
+            b0,
+            b1,
+            SimdIsaLevel::detect_host(),
+        )
+    }
+
+    /// Evaluates large/contiguous binary `Pred`, `Bf16`, `F32`, and `S32` tensors under `isa`
+    /// (supporting [`SimdIsaLevel::ScalarPortable`] twin execution).
+    ///
+    /// # Arguments
+    ///
+    /// * `opcode` - Binary [`TpuOpCode`].
+    /// * `elem_type` - Operand [`ElementType`].
+    /// * `b0` - Left-hand raw byte slice (full tensor or `1`-element scalar splat).
+    /// * `b1` - Right-hand raw byte slice (full tensor or `1`-element scalar splat).
+    /// * `isa` - Target [`SimdIsaLevel`] (`ScalarPortable` selects pure scalar execution).
+    #[allow(clippy::too_many_lines)]
+    pub(super) fn try_eval_large_parallel_binary_op_with_isa(
+        opcode: TpuOpCode,
+        elem_type: ElementType,
+        b0: &[u8],
+        b1: &[u8],
+        isa: SimdIsaLevel,
     ) -> Option<Vec<u8>> {
         const PAR_MIN: usize = 262_144;
         if elem_type == ElementType::Pred
@@ -629,7 +655,6 @@ impl SimulatedTpuHal {
                 let byte_total = n.saturating_mul(2);
                 let mut out = emulator::take_uninit_large_hbm_slab_capacity(byte_total);
                 let out_addr = out.as_mut_ptr() as usize;
-                let isa = SimdIsaLevel::detect_host();
                 let apply_shard = |start: usize, len: usize| {
                     // SAFETY: Each `(start, len)` shard writes strictly disjoint `[start*2 .. (start+len)*2)` bytes.
                     let dst = unsafe {
@@ -705,7 +730,75 @@ impl SimulatedTpuHal {
                 let dst = unsafe {
                     std::slice::from_raw_parts_mut((out_addr as *mut u8).add(start * 4), len * 4)
                 };
-                for (rel, dq) in dst.chunks_exact_mut(4).enumerate() {
+                let simd_done = if n0 == n
+                    && n1 == n
+                    && matches!(
+                        opcode,
+                        TpuOpCode::AddF32
+                            | TpuOpCode::AddS32
+                            | TpuOpCode::SubF32
+                            | TpuOpCode::MulF32
+                    ) {
+                    let vec_n = if isa == SimdIsaLevel::ScalarPortable {
+                        0_usize
+                    } else {
+                        len & !3_usize
+                    };
+                    #[cfg(target_arch = "aarch64")]
+                    {
+                        use std::arch::aarch64::{
+                            vaddq_f32, vld1q_f32, vmulq_f32, vst1q_f32, vsubq_f32,
+                        };
+                        let mut i = 0_usize;
+                        while i < vec_n {
+                            let byte_off = (start + i) * 4;
+                            // SAFETY: `start + i + 4 <= n` and `b0.len() >= n * 4`, `b1.len() >= n * 4`, `dst.len() == len * 4`.
+                            unsafe {
+                                let va = vld1q_f32(b0.as_ptr().add(byte_off).cast());
+                                let vb = vld1q_f32(b1.as_ptr().add(byte_off).cast());
+                                let vr = if opcode == TpuOpCode::SubF32 {
+                                    vsubq_f32(va, vb)
+                                } else if opcode == TpuOpCode::MulF32 {
+                                    vmulq_f32(va, vb)
+                                } else {
+                                    vaddq_f32(va, vb)
+                                };
+                                vst1q_f32(dst.as_mut_ptr().add(i * 4).cast(), vr);
+                            }
+                            i += 4;
+                        }
+                    }
+                    #[cfg(target_arch = "x86_64")]
+                    {
+                        use std::arch::x86_64::{
+                            _mm_add_ps, _mm_loadu_ps, _mm_mul_ps, _mm_storeu_ps, _mm_sub_ps,
+                        };
+                        let mut i = 0_usize;
+                        while i < vec_n {
+                            let byte_off = (start + i) * 4;
+                            // SAFETY: `start + i + 4 <= n` and `b0.len() >= n * 4`, `b1.len() >= n * 4`, `dst.len() == len * 4`.
+                            unsafe {
+                                let va = _mm_loadu_ps(b0.as_ptr().add(byte_off).cast());
+                                let vb = _mm_loadu_ps(b1.as_ptr().add(byte_off).cast());
+                                let vr = if opcode == TpuOpCode::SubF32 {
+                                    _mm_sub_ps(va, vb)
+                                } else if opcode == TpuOpCode::MulF32 {
+                                    _mm_mul_ps(va, vb)
+                                } else {
+                                    _mm_add_ps(va, vb)
+                                };
+                                _mm_storeu_ps(dst.as_mut_ptr().add(i * 4).cast(), vr);
+                            }
+                            i += 4;
+                        }
+                    }
+                    #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
+                    let vec_n = 0_usize;
+                    vec_n
+                } else {
+                    0_usize
+                };
+                for (rel, dq) in dst.chunks_exact_mut(4).enumerate().skip(simd_done) {
                     let off = (start + rel) * 4;
                     let x = if n0 == 1 {
                         s0
@@ -999,5 +1092,42 @@ impl SimulatedTpuHal {
             })
             .collect();
         elem_type.pack_from_f64_slice(&out_vals)
+    }
+}
+
+/// Unit tests verifying [`SimdIsaLevel::ScalarPortable`] twin parity for raw-byte `F32` binary strips.
+#[cfg(test)]
+#[cfg_attr(coverage_nightly, coverage(off))]
+mod windowed_reductions_pad_simd_tests {
+    #[allow(clippy::wildcard_imports)]
+    use super::*;
+
+    /// Verifies native SIMD and [`SimdIsaLevel::ScalarPortable`] produce bit-identical `F32` outputs.
+    #[test]
+    fn test_large_parallel_f32_binary_scalar_portable_twin() {
+        let a_bytes: Vec<u8> = (0_u16..19_u16)
+            .flat_map(|i| (f32::from(i) * 1.25_f32).to_le_bytes())
+            .collect();
+        let b_bytes: Vec<u8> = (0_u16..19_u16)
+            .flat_map(|i| f32::from(i).mul_add(0.5_f32, 1.0_f32).to_le_bytes())
+            .collect();
+        for op in [TpuOpCode::AddF32, TpuOpCode::SubF32, TpuOpCode::MulF32] {
+            let simd_out = SimulatedTpuHal::try_eval_large_parallel_binary_op_with_isa(
+                op,
+                ElementType::F32,
+                &a_bytes,
+                &b_bytes,
+                SimdIsaLevel::detect_physical_host(),
+            );
+            let scalar_out = SimulatedTpuHal::try_eval_large_parallel_binary_op_with_isa(
+                op,
+                ElementType::F32,
+                &a_bytes,
+                &b_bytes,
+                SimdIsaLevel::ScalarPortable,
+            );
+            assert!(simd_out.is_some());
+            assert_eq!(simd_out, scalar_out);
+        }
     }
 }

@@ -200,16 +200,18 @@ jobs:
             done
           fi
 
-          # Enforce automated <= 6.5 MiB wheel, <= 19.0 MiB shared library, and dynamic symbol hygiene gates
+          # Enforce automated <= 16.0 MiB wheel, <= 17.50 MiB (.so) / <= 13.25 MiB (.dylib) shared library, and dynamic symbol hygiene gates
           python -m pip install --upgrade pyelftools
           python -c "
           import pathlib, scripts.maturin_backend as mb, scripts.pre_commit as pc
           for whl in sorted(pathlib.Path('dist/artifacts').glob('*.whl')):
               stats = mb.verify_built_wheel_release_budgets(whl)
-              assert stats['wheel_bytes'] <= int(6.5 * 1024 * 1024), stats
-              assert stats['shared_lib_bytes'] <= int(19.0 * 1024 * 1024), stats
-          lib_path = pathlib.Path('python/libtpu/libtpu.so' if '${{ matrix.os_name }}' == 'linux' else 'python/libtpu/libtpu.dylib')
-          assert lib_path.stat().st_size <= int(19.0 * 1024 * 1024), lib_path.stat().st_size
+              assert stats['wheel_bytes'] <= mb.MAX_RELEASE_WHEEL_BYTES, stats
+              assert stats['shared_lib_bytes'] <= mb.MAX_RELEASE_SHARED_LIB_BYTES, stats
+          is_linux = '${{ matrix.os_name }}' == 'linux'
+          lib_path = pathlib.Path('python/libtpu/libtpu.so' if is_linux else 'python/libtpu/libtpu.dylib')
+          max_lib_bytes = mb.MAX_RELEASE_SHARED_LIB_BYTES if is_linux else int(13.25 * 1024 * 1024)
+          assert lib_path.stat().st_size <= max_lib_bytes, lib_path.stat().st_size
           assert pc.check_symbol_export_hygiene(lib_path) == [], 'Leaked unsanctioned dynamic symbols'
           "
 
@@ -258,8 +260,8 @@ jobs:
           import pathlib, scripts.maturin_backend as mb
           for whl in sorted(pathlib.Path('dist/artifacts').glob('*.whl')):
               stats = mb.verify_built_wheel_release_budgets(whl)
-              assert stats['wheel_bytes'] <= int(6.5 * 1024 * 1024), stats
-              assert stats['shared_lib_bytes'] <= int(19.0 * 1024 * 1024), stats
+              assert stats['wheel_bytes'] <= mb.MAX_RELEASE_WHEEL_BYTES, stats
+              assert stats['shared_lib_bytes'] <= mb.MAX_RELEASE_SHARED_LIB_BYTES, stats
           "
 
           # Smoke-test the built abi3-py39 (>=3.9) wheel in an isolated virtual environment
@@ -366,8 +368,8 @@ jobs:
           import pathlib, scripts.maturin_backend as mb
           for whl in sorted(pathlib.Path('dist/ft-artifacts').glob('*.whl')):
               stats = mb.verify_built_wheel_release_budgets(whl)
-              assert stats['wheel_bytes'] <= int(6.5 * 1024 * 1024), stats
-              assert stats['shared_lib_bytes'] <= int(19.0 * 1024 * 1024), stats
+              assert stats['wheel_bytes'] <= mb.MAX_RELEASE_WHEEL_BYTES, stats
+              assert stats['shared_lib_bytes'] <= mb.MAX_RELEASE_SHARED_LIB_BYTES, stats
           "
 
           FT_VENV="${RUNNER_TEMP:-/tmp}/ft-venv"

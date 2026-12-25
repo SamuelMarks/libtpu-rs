@@ -59,14 +59,14 @@ pub mod vpu_eup_rom;
 mod phase7_tests;
 
 pub use self::chip_config::{
-    DecodedHbmReservationEntry, EMBEDDED_CHIP_CONFIG_ARCHIVES, EMBEDDED_CHIP_PARTS_ARCHIVES,
-    GenerationGcsrLayout, HbmChannelInterleaveSpec, OFFICIAL_TPU_RUNTIME_BASE_ABI_VERSION,
-    PhysicalHbmAddressingMode, PhysicalHbmCorePartition, PhysicalHbmPartitionMap,
-    PhysicalHbmRegionKind, PhysicalHbmRegionSpan, SparseCoreGcsrWindow, TensorCoreGcsrWindow,
-    canonical_chip_config_archive_name, canonical_chip_parts_archive_name,
+    ChipArchiveEntry, DecodedHbmReservationEntry, GenerationGcsrLayout, HbmChannelInterleaveSpec,
+    OFFICIAL_TPU_RUNTIME_BASE_ABI_VERSION, PhysicalHbmAddressingMode, PhysicalHbmCorePartition,
+    PhysicalHbmPartitionMap, PhysicalHbmRegionKind, PhysicalHbmRegionSpan, SparseCoreGcsrWindow,
+    TensorCoreGcsrWindow, canonical_chip_config_archive_name, canonical_chip_parts_archive_name,
     decode_chip_config_bytes, decode_chip_parts_bytes, decode_runtime_abi_bytes,
-    load_chip_config_by_archive_name, load_chip_config_for_generation,
-    load_chip_parts_by_archive_name, load_chip_parts_for_generation, load_embedded_tpu_runtime_abi,
+    embedded_chip_config_archives, embedded_chip_parts_archives, load_chip_config_by_archive_name,
+    load_chip_config_for_generation, load_chip_parts_by_archive_name,
+    load_chip_parts_for_generation, load_embedded_tpu_runtime_abi,
 };
 pub use self::emulator::{
     ArchitecturalBitStreamEngine, BitstreamExecutionSummary, CacheBlockingParams,

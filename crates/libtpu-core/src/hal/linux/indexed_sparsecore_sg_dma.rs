@@ -1,8 +1,8 @@
 //! Physical-HBM [`IndexedSparseCoreSgDmaPort`] dirty-row scatter-gather DMA & `SC0..SC3` doorbells.
 //!
 //! Replaces `64–128 MiB` full-table BAR2/DMA sweeps (`#106` `1M`-row and Table 5.7B `16M`-row)
-//! with radix-sorted, deduplicated dirty-row scatter-gather descriptors ([`SparseCoreDirtyRowIndex`]
-//! + [`SparseCoreSgDmaBatchCap`]) transferring only the `K` active unique rows (`<= 256 KiB`) while
+//! with radix-sorted, deduplicated dirty-row scatter-gather descriptors ([`crate::types::SparseCoreDirtyRowIndex`]
+//! + [`crate::types::SparseCoreSgDmaBatchCap`]) transferring only the `K` active unique rows (`<= 256 KiB`) while
 //! ringing physical `SC0..SC3` / `BarnaCore` BAR0 doorbells on `AuthenticatedSilicon`.
 
 use std::collections::BTreeMap;

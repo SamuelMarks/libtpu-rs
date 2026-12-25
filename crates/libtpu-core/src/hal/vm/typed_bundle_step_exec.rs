@@ -413,6 +413,25 @@ impl TpuCoreVmState {
                         },
                     );
                     out
+                } else if lhs_vals.len() == rhs_vals.len()
+                    && matches!(
+                        opcode,
+                        TpuOpCode::AddF32
+                            | TpuOpCode::AddS32
+                            | TpuOpCode::SubF32
+                            | TpuOpCode::MulF32
+                    )
+                {
+                    let mut out = pool.take_zeroed_f32(elem_len);
+                    let kind = match opcode {
+                        TpuOpCode::SubF32 => 1_u8,
+                        TpuOpCode::MulF32 => 2_u8,
+                        _ => 0_u8,
+                    };
+                    SimulatedTpuHal::eval_simd_binary_arith_f32_strip(
+                        kind, &mut out, lhs_vals, rhs_vals,
+                    );
+                    out
                 } else if lhs_vals.len() == rhs_vals.len() {
                     let mut out = pool.take_f32(elem_len);
                     out.extend(

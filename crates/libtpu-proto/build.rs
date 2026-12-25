@@ -15,7 +15,76 @@ use std::path::{Path, PathBuf};
 pub mod proto_codegen;
 
 /// Cache format version for interned CSR catalog and Brotli register map artifacts.
-const CSR_CACHE_VERSION: u32 = 2;
+const CSR_CACHE_VERSION: u32 = 3;
+
+/// Computes the canonical Protobuf `lowerCamelCase` JSON field name for `field_name`.
+///
+/// # Arguments
+///
+/// * `field_name` - Protobuf `snake_case` field identifier.
+#[must_use]
+fn default_proto_json_name(field_name: &str) -> String {
+    let mut out = String::with_capacity(field_name.len());
+    let mut cap_next = false;
+    for ch in field_name.chars() {
+        if ch == '_' {
+            cap_next = true;
+        } else if cap_next {
+            out.push(ch.to_ascii_uppercase());
+            cap_next = false;
+        } else {
+            out.push(ch);
+        }
+    }
+    out
+}
+
+/// Clears redundant default `json_name` strings across `msg` and its nested message types.
+///
+/// `prost-reflect` automatically synthesizes the identical `lowerCamelCase` `json_name` whenever
+/// `FieldDescriptorProto::json_name` is `None`, while custom `[json_name = "..."]` overrides are preserved.
+///
+/// # Arguments
+///
+/// * `msg` - Mutable `DescriptorProto` message tree to compact in-place.
+fn strip_default_json_names_in_msg(msg: &mut prost_types::DescriptorProto) {
+    for field in &mut msg.field {
+        if let (Some(fname), Some(jname)) = (field.name.as_deref(), field.json_name.as_deref())
+            && default_proto_json_name(fname) == jname
+        {
+            field.json_name = None;
+        }
+    }
+    for ext in &mut msg.extension {
+        if let (Some(fname), Some(jname)) = (ext.name.as_deref(), ext.json_name.as_deref())
+            && default_proto_json_name(fname) == jname
+        {
+            ext.json_name = None;
+        }
+    }
+    for nested in &mut msg.nested_type {
+        strip_default_json_names_in_msg(nested);
+    }
+}
+
+/// Strips `source_code_info` and redundant default `json_name` fields from `file`.
+///
+/// # Arguments
+///
+/// * `file` - Mutable `FileDescriptorProto` to compact in-place.
+fn strip_compile_only_file_descriptor_metadata(file: &mut prost_types::FileDescriptorProto) {
+    file.source_code_info = None;
+    for msg in &mut file.message_type {
+        strip_default_json_names_in_msg(msg);
+    }
+    for ext in &mut file.extension {
+        if let (Some(fname), Some(jname)) = (ext.name.as_deref(), ext.json_name.as_deref())
+            && default_proto_json_name(fname) == jname
+        {
+            ext.json_name = None;
+        }
+    }
+}
 
 /// Appends `ProtoSchemaId` implementations for `libtpu.ext.*` messages compiled inside `libtpu-core`.
 ///
@@ -68,20 +137,22 @@ fn append_local_proto_id_impls(fds: &FileDescriptorSet, code: &mut String) {
     }
 }
 
-/// Generates `OUT_DIR/generated_proto_traits.rs` for `ProtoSchemaMessage` and schema catalogs,
-/// returning the canonical `full_proto_name -> rust_type_path` bijection map.
+/// Generates `OUT_DIR/generated_proto_traits.rs` and Brotli-compressed message-name catalog for
+/// `ProtoSchemaMessage`, returning the canonical `full_proto_name -> rust_type_path` bijection map.
 ///
 /// # Arguments
 ///
 /// * `fds` - Combined `FileDescriptorSet` covering all 744 `.proto` files.
+/// * `cache_dir` - Shared `<target_dir>/proto-fds-cache` directory.
 /// * `out_dir` - Cargo `OUT_DIR` directory to write `generated_proto_traits.rs` into.
 ///
 /// # Errors
 ///
-/// Returns [`std::io::Error`] if writing `generated_proto_traits.rs` fails.
+/// Returns [`std::io::Error`] if writing generated catalog files fails.
 #[allow(clippy::too_many_lines)]
 fn generate_proto_schema_traits(
     fds: &FileDescriptorSet,
+    cache_dir: &Path,
     out_dir: &Path,
 ) -> std::io::Result<BTreeMap<String, String>> {
     let mut entries: BTreeMap<String, String> = BTreeMap::new();
@@ -152,23 +223,36 @@ fn generate_proto_schema_traits(
     let _ = writeln!(code, "    }}");
     let _ = writeln!(code, "}}");
 
+    let names_joined = entries.keys().cloned().collect::<Vec<_>>().join("\n");
+    let compressed_names =
+        brotli_compress_cached(cache_dir, "proto_msg_names", names_joined.as_bytes())?;
+    std::fs::write(
+        out_dir.join("generated_proto_message_names.txt.br"),
+        compressed_names,
+    )?;
+    let msg_count_hex = fmt_hex_u64(u64::try_from(entries.len()).unwrap_or(0));
     let _ = writeln!(
         code,
-        "/// Sorted slice of all generated Protobuf message full names across `protodesc_cold`."
+        "/// Total number of generated Protobuf messages across `protodesc_cold` and `libtpu_ext`."
     );
     let _ = writeln!(
         code,
-        "pub const ALL_GENERATED_PROTO_MESSAGE_NAMES: &[&str] = &["
+        "pub const GENERATED_PROTO_MESSAGE_COUNT: usize = {msg_count_hex};"
     );
-    for full_name in entries.keys() {
-        let _ = writeln!(code, "    {full_name:?},");
-    }
-    let _ = writeln!(code, "];");
+    let _ = writeln!(
+        code,
+        "/// Brotli-compressed newline-delimited list of all generated Protobuf message full names."
+    );
+    let _ = writeln!(
+        code,
+        "pub const EMBEDDED_GENERATED_PROTO_MESSAGE_NAMES_BROTLI: &[u8] = include_bytes!(concat!(env!(\"OUT_DIR\"), \"/generated_proto_message_names.txt.br\"));"
+    );
 
     let _ = writeln!(
         code,
         "/// Sorted `(full_proto_name, rust_type_path)` bijection across all generated messages."
     );
+    let _ = writeln!(code, "#[cfg(test)]");
     let _ = writeln!(
         code,
         "pub const ALL_GENERATED_PROTO_BIJECTION: &[(&str, &str)] = &["
@@ -208,7 +292,7 @@ fn generate_proto_schema_traits(
     Ok(entries)
 }
 
-/// Emits `generated_protodesc_catalog.rs` listing all 738 embedded `protodesc_cold` files.
+/// Emits `generated_protodesc_catalog.rs` defining `PROTODESC_COLD_293_CATALOG_COUNT`.
 ///
 /// # Arguments
 ///
@@ -219,30 +303,10 @@ fn generate_proto_schema_traits(
 ///
 /// Returns [`std::io::Error`] if writing `generated_protodesc_catalog.rs` fails.
 fn write_protodesc_catalog(fds: &FileDescriptorSet, out_dir: &Path) -> std::io::Result<()> {
-    let mut cat = String::with_capacity(fds.file.len() * 220);
-    let _ = writeln!(
-        cat,
-        "/// Deterministic catalog of all 738 embedded `protodesc_cold` descriptor schemas in `libtpu.so`."
+    let count_hex = fmt_hex_u64(u64::try_from(fds.file.len()).unwrap_or(0));
+    let cat = format!(
+        "/// Total number of embedded `protodesc_cold` descriptor schemas in `libtpu.so`.\npub const PROTODESC_COLD_293_CATALOG_COUNT: usize = {count_hex};\n"
     );
-    let _ = writeln!(
-        cat,
-        "pub const PROTODESC_COLD_293_CATALOG: &[ProtodescColdCatalogEntry] = &["
-    );
-    for file in &fds.file {
-        let name = file.name.as_deref().unwrap_or("");
-        let pkg = file.package.as_deref().unwrap_or("");
-        let syn = match file.syntax.as_deref().unwrap_or("") {
-            "proto3" => "proto3",
-            _ => "proto2",
-        };
-        let _ = writeln!(cat, "    ProtodescColdCatalogEntry {{");
-        let _ = writeln!(cat, "        embedded_path: {name:?},");
-        let _ = writeln!(cat, "        canonical_filename: {name:?},");
-        let _ = writeln!(cat, "        package: {pkg:?},");
-        let _ = writeln!(cat, "        syntax: {syn:?},");
-        let _ = writeln!(cat, "    }},");
-    }
-    let _ = writeln!(cat, "];");
     std::fs::write(out_dir.join("generated_protodesc_catalog.rs"), cat)
 }
 
@@ -287,59 +351,140 @@ fn brotli_compress_cached(
     }
     let mut compressed = Vec::new();
     {
-        let mut writer = brotli::CompressorWriter::new(&mut compressed, 4096, 11, 22);
+        let mut writer = brotli::CompressorWriter::new(&mut compressed, 4096, 11, 24);
         std::io::Write::write_all(&mut writer, payload)?;
     }
     proto_codegen::atomic_write_cache_file(&cached_br, &compressed)?;
     Ok(compressed)
 }
 
-/// Formats `generated_csr_catalog.rs` from interned CSR register paths and parsed rows.
+/// Encodes interned CSR register paths and parsed rows into a compact binary table for Brotli compression.
 ///
 /// # Arguments
 ///
 /// * `interned_names` - Deduplicated register path string pool.
-/// * `rows` - Parsed `(gen_lit, name_idx, bar, offset, width_bits, reset_val, access_lit)` tuples.
+/// * `rows` - Parsed `(gen_code, name_idx, bar, offset, width_bits, reset_val, access_code)` tuples.
 #[must_use]
-fn render_generated_csr_catalog_rs(
+#[allow(clippy::cast_possible_truncation)]
+fn encode_compact_csr_catalog_binary(
     interned_names: &[String],
-    rows: &[(&'static str, usize, u8, u64, u32, u64, &'static str)],
-) -> String {
-    let mut out = String::with_capacity(rows.len() * 145 + interned_names.len() * 125 + 512);
-    let _ = writeln!(
-        out,
-        "/// Expands the pre-compiled static 8-generation `GENERATED_CSR_CATALOG` slice in the caller module."
-    );
-    let _ = writeln!(out, "#[macro_export]");
-    let _ = writeln!(out, "macro_rules! define_generated_csr_catalog {{");
-    let _ = writeln!(out, "    () => {{");
-    for (idx, name) in interned_names.iter().enumerate() {
-        let _ = writeln!(out, "        /// Interned CSR register path #{idx}.");
-        let _ = writeln!(
-            out,
-            "        const CSR_INTERNED_PATH_{idx}: &str = {name:?};"
-        );
+    rows: &[(u8, usize, u8, u64, u32, u64, u8)],
+) -> Vec<u8> {
+    let mut buf = Vec::with_capacity(interned_names.len() * 44 + rows.len() * 28 + 16);
+    buf.extend_from_slice(&(interned_names.len() as u32).to_le_bytes());
+    for name in interned_names {
+        let bytes = name.as_bytes();
+        buf.extend_from_slice(&(bytes.len() as u16).to_le_bytes());
+        buf.extend_from_slice(bytes);
     }
-    let _ = writeln!(
-        out,
-        "        /// Pre-compiled static CSR register catalog across all 8 Cloud TPU generations (`V2..=V7x`)."
-    );
-    let _ = writeln!(
-        out,
-        "        const GENERATED_CSR_CATALOG: &[CsrCatalogEntry] = &["
-    );
-    for &(gen_lit, name_idx, bar, off, width, rst, acc_lit) in rows {
-        let off_hex = fmt_hex_u64(off);
-        let rst_hex = fmt_hex_u64(rst);
-        let _ = writeln!(
-            out,
-            "            CsrCatalogEntry {{ generation: {gen_lit}, full_path: CSR_INTERNED_PATH_{name_idx}, bar_index: {bar}, byte_offset: {off_hex}, width_bits: {width}, reset_value: {rst_hex}, access: {acc_lit} }},"
-        );
+    buf.extend_from_slice(&(rows.len() as u32).to_le_bytes());
+    for &(gen_code, name_idx, bar, off, width, rst, acc_code) in rows {
+        buf.push(gen_code);
+        buf.push(bar);
+        buf.push(acc_code);
+        buf.push(0);
+        buf.extend_from_slice(&width.to_le_bytes());
+        buf.extend_from_slice(&(name_idx as u32).to_le_bytes());
+        buf.extend_from_slice(&off.to_le_bytes());
+        buf.extend_from_slice(&rst.to_le_bytes());
     }
-    let _ = writeln!(out, "        ];");
-    let _ = writeln!(out, "    }};");
-    let _ = writeln!(out, "}}");
-    out
+    buf
+}
+
+/// Renders `generated_csr_catalog.rs` embedding `csr_catalog_table.bin.br` with zero dynamic pointer relocations.
+#[must_use]
+fn render_generated_csr_catalog_rs() -> String {
+    String::from(
+        r#"/// Brotli-compressed binary CSR catalog table (`~9 KiB`, `0` dynamic relocations).
+pub const EMBEDDED_CSR_CATALOG_TABLE_BROTLI: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/csr_catalog_table.bin.br"));
+
+/// Decompresses [`EMBEDDED_CSR_CATALOG_TABLE_BROTLI`] into raw binary table bytes.
+#[must_use]
+pub fn decompress_embedded_csr_catalog_table() -> Vec<u8> {
+    let mut raw = Vec::new();
+    let mut dec = brotli::Decompressor::new(EMBEDDED_CSR_CATALOG_TABLE_BROTLI, 4096);
+    let _ = std::io::Read::read_to_end(&mut dec, &mut raw);
+    raw
+}
+
+/// Expands the lazily-decoded 8-generation `generated_csr_catalog_slice()` loader in the caller module.
+#[macro_export]
+macro_rules! define_generated_csr_catalog {
+    () => {
+        /// Decodes [`libtpu_proto::EMBEDDED_CSR_CATALOG_TABLE_BROTLI`] once into a static slice of [`CsrCatalogEntry`] records.
+        fn generated_csr_catalog_slice() -> &'static [CsrCatalogEntry] {
+            static DECODED: std::sync::OnceLock<Vec<CsrCatalogEntry>> = std::sync::OnceLock::new();
+            DECODED.get_or_init(|| {
+                let raw = libtpu_proto::decompress_embedded_csr_catalog_table();"#,
+    ) + r#"
+                let name_cnt = raw
+                    .get(0..4)
+                    .and_then(|s| <[u8; 4]>::try_from(s).ok())
+                    .map_or(0, u32::from_le_bytes) as usize;
+                let mut cur = 4_usize;
+                let mut names: Vec<&'static str> = Vec::with_capacity(name_cnt);
+                for _ in 0..name_cnt {
+                    let slen = raw
+                        .get(cur..cur + 2)
+                        .and_then(|s| <[u8; 2]>::try_from(s).ok())
+                        .map_or(0, u16::from_le_bytes) as usize;
+                    cur += 2;
+                    let s_bytes = raw.get(cur..cur + slen).unwrap_or(&[]);
+                    cur += slen;
+                    let owned = String::from_utf8_lossy(s_bytes).into_owned();
+                    names.push(Box::leak(owned.into_boxed_str()));
+                }
+                let row_cnt = raw
+                    .get(cur..cur + 4)
+                    .and_then(|s| <[u8; 4]>::try_from(s).ok())
+                    .map_or(0, u32::from_le_bytes) as usize;
+                cur += 4;
+                let mut entries = Vec::with_capacity(row_cnt);
+                for _ in 0..row_cnt {
+                    let rec = raw.get(cur..cur + 28).unwrap_or(&[0_u8; 28]);
+                    cur += 28;
+                    let generation = match rec[0] {
+                        0 => TpuGeneration::V2,
+                        1 => TpuGeneration::V3,
+                        2 => TpuGeneration::V4,
+                        3 => TpuGeneration::V4Lite,
+                        4 => TpuGeneration::V5e,
+                        5 => TpuGeneration::V5p,
+                        6 => TpuGeneration::V6e,
+                        _ => TpuGeneration::V7x,
+                    };
+                    let bar_index = rec[1];
+                    let access = match rec[2] {
+                        0 => CsrAccessPermission::ReadOnly,
+                        1 => CsrAccessPermission::WriteOnly,
+                        2 => CsrAccessPermission::WriteOneToClear,
+                        _ => CsrAccessPermission::ReadWrite,
+                    };
+                    let width_bits = u32::from_le_bytes([rec[4], rec[5], rec[6], rec[7]]);
+                    let name_idx = u32::from_le_bytes([rec[8], rec[9], rec[10], rec[11]]) as usize;
+                    let byte_offset = u64::from_le_bytes([
+                        rec[12], rec[13], rec[14], rec[15], rec[16], rec[17], rec[18], rec[19],
+                    ]);
+                    let reset_value = u64::from_le_bytes([
+                        rec[20], rec[21], rec[22], rec[23], rec[24], rec[25], rec[26], rec[27],
+                    ]);
+                    entries.push(CsrCatalogEntry {
+                        generation,
+                        full_path: names.get(name_idx).copied().unwrap_or(""),
+                        bar_index,
+                        byte_offset,
+                        width_bits,
+                        reset_value,
+                        access,
+                    });
+                }
+                entries
+            })
+        }
+    };
+}
+"#
 }
 
 /// Generates `OUT_DIR/generated_csr_catalog.rs` and `OUT_DIR/csr_register_map.json.br`.
@@ -370,17 +515,18 @@ fn generate_interned_csr_catalog(
     std::fs::write(out_dir.join("csr_register_map.json.br"), compressed)?;
 
     let csr_digest = proto_codegen::sha256_hex(raw_json.as_bytes());
-    let catalog_cache = cache_dir.join(format!("csr_catalog_v{CSR_CACHE_VERSION}_{csr_digest}.rs"));
-    if let Ok(cached_rs) = std::fs::read(&catalog_cache) {
-        return std::fs::write(out_dir.join("generated_csr_catalog.rs"), cached_rs);
+    let tbl_cache = cache_dir.join(format!("csr_tbl_v{CSR_CACHE_VERSION}_{csr_digest}.bin.br"));
+    let rendered = render_generated_csr_catalog_rs();
+    std::fs::write(out_dir.join("generated_csr_catalog.rs"), &rendered)?;
+    if let Ok(cached_tbl) = std::fs::read(&tbl_cache) {
+        return std::fs::write(out_dir.join("csr_catalog_table.bin.br"), cached_tbl);
     }
 
     let mut interned_names: Vec<String> = Vec::with_capacity(2600);
     let mut name_to_idx: BTreeMap<String, usize> = BTreeMap::new();
-    let mut rows: Vec<(&'static str, usize, u8, u64, u32, u64, &'static str)> =
-        Vec::with_capacity(2800);
+    let mut rows: Vec<(u8, usize, u8, u64, u32, u64, u8)> = Vec::with_capacity(2800);
 
-    let mut current_gen = "TpuGeneration::V4";
+    let mut current_gen: u8 = 2;
     let mut pending_name = String::new();
     let mut pending_bar: u8 = 2;
     let mut pending_offset: u64 = 0;
@@ -390,21 +536,21 @@ fn generate_interned_csr_catalog(
     for raw_line in raw_json.lines() {
         let trimmed = raw_line.trim();
         if trimmed.starts_with("\"V2\":") {
-            current_gen = "TpuGeneration::V2";
+            current_gen = 0;
         } else if trimmed.starts_with("\"V3\":") {
-            current_gen = "TpuGeneration::V3";
+            current_gen = 1;
         } else if trimmed.starts_with("\"V4\":") {
-            current_gen = "TpuGeneration::V4";
+            current_gen = 2;
         } else if trimmed.starts_with("\"V4Lite\":") {
-            current_gen = "TpuGeneration::V4Lite";
+            current_gen = 3;
         } else if trimmed.starts_with("\"V5e\":") {
-            current_gen = "TpuGeneration::V5e";
+            current_gen = 4;
         } else if trimmed.starts_with("\"V5p\":") {
-            current_gen = "TpuGeneration::V5p";
+            current_gen = 5;
         } else if trimmed.starts_with("\"V6e\":") {
-            current_gen = "TpuGeneration::V6e";
+            current_gen = 6;
         } else if trimmed.starts_with("\"V7x\":") {
-            current_gen = "TpuGeneration::V7x";
+            current_gen = 7;
         } else if let Some(rest) = trimmed.strip_prefix("\"name\": \"") {
             pending_name = String::from(rest.trim_end_matches("\","));
         } else if let Some(rest) = trimmed.strip_prefix("\"bar\": ") {
@@ -421,11 +567,11 @@ fn generate_interned_csr_catalog(
             pending_reset = u64::from_str_radix(hex, 16).unwrap_or(0);
         } else if let Some(rest) = trimmed.strip_prefix("\"access\": \"") {
             let val = rest.trim_end_matches(',').trim_end_matches('"');
-            let access_lit = match val {
-                "RO" => "CsrAccessPermission::ReadOnly",
-                "WO" => "CsrAccessPermission::WriteOnly",
-                "W1C" | "RW1C" => "CsrAccessPermission::WriteOneToClear",
-                _ => "CsrAccessPermission::ReadWrite",
+            let access_code: u8 = match val {
+                "RO" => 0,
+                "WO" => 1,
+                "W1C" | "RW1C" => 2,
+                _ => 3,
             };
             let name_idx = if let Some(&idx) = name_to_idx.get(&pending_name) {
                 idx
@@ -442,14 +588,15 @@ fn generate_interned_csr_catalog(
                 pending_offset,
                 pending_width,
                 pending_reset,
-                access_lit,
+                access_code,
             ));
         }
     }
 
-    let rendered = render_generated_csr_catalog_rs(&interned_names, &rows);
-    proto_codegen::atomic_write_cache_file(&catalog_cache, rendered.as_bytes())?;
-    std::fs::write(out_dir.join("generated_csr_catalog.rs"), rendered)
+    let raw_tbl = encode_compact_csr_catalog_binary(&interned_names, &rows);
+    let compressed_tbl = brotli_compress_cached(cache_dir, "csr_tbl_bin", &raw_tbl)?;
+    proto_codegen::atomic_write_cache_file(&tbl_cache, &compressed_tbl)?;
+    std::fs::write(out_dir.join("csr_catalog_table.bin.br"), compressed_tbl)
 }
 
 /// Entrypoint for `libtpu-core` `cargo` build script execution.
@@ -467,7 +614,11 @@ fn main() -> std::io::Result<()> {
     let (golden_fds, combined_fds, fds_sha256) =
         proto_codegen::load_golden_and_combined_fds_cached(&manifest_dir, &out_dir)?;
 
-    let golden_bytes = golden_fds.encode_to_vec();
+    let mut stripped_golden_fds = golden_fds.clone();
+    for file in &mut stripped_golden_fds.file {
+        strip_compile_only_file_descriptor_metadata(file);
+    }
+    let golden_bytes = stripped_golden_fds.encode_to_vec();
     let golden_prefix_len = golden_bytes.len();
     let golden_names: BTreeSet<&str> = golden_fds
         .file
@@ -479,14 +630,19 @@ fn main() -> std::io::Result<()> {
             .file
             .iter()
             .filter(|f| f.name.as_deref().is_none_or(|n| !golden_names.contains(n)))
-            .cloned()
+            .map(|f| {
+                let mut stripped = f.clone();
+                strip_compile_only_file_descriptor_metadata(&mut stripped);
+                stripped
+            })
             .collect(),
     };
     let mut combined_wire_bytes = golden_bytes;
     combined_wire_bytes.extend_from_slice(&ext_only_fds.encode_to_vec());
     write_protodesc_catalog(&golden_fds, &out_dir)?;
 
-    let compressed_fds = brotli_compress_cached(&cache_dir, "combined_fds", &combined_wire_bytes)?;
+    let compressed_fds =
+        brotli_compress_cached(&cache_dir, "combined_fds_nojson_w24", &combined_wire_bytes)?;
     std::fs::write(
         out_dir.join("libtpu_combined_file_descriptor_set.bin.br"),
         &compressed_fds,
@@ -519,7 +675,7 @@ fn main() -> std::io::Result<()> {
         &shard_manifests,
         &out_dir,
     )?;
-    let bijection = generate_proto_schema_traits(&combined_fds, &out_dir)?;
+    let bijection = generate_proto_schema_traits(&combined_fds, &cache_dir, &out_dir)?;
     proto_codegen::write_proto_sync_manifest(
         &fds_sha256,
         &bijection,

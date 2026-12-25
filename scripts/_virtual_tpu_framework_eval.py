@@ -71,7 +71,7 @@ def eval_fallback_jax_workload(
             fw_ver=f"libtpu-pjrt-{libtpu.__version__}",
             mode="pjrt_fallback",
             cold_ms=cold_ms,
-            timings=[min_ms, med_ms],
+            timings=[min_ms, med_ms, med_ms],
             flops=flops,
             tokens=toks,
             max_diff=normalized_max_diff(out_arr, ref),
@@ -744,6 +744,9 @@ def _eval_live_jax_workload(
         _ = jax_h.block_until_ready(dt)
         cold_ms = (time.perf_counter() - tc0) * 1000.0
         max_d = normalized_max_diff(np.asarray(dt[idx_np[:16]], dtype=np.float64), ref_probe)
+        for _ in range(4):
+            dt, da = fn_don(dt, da, di, dg)
+        _ = jax_h.block_until_ready(dt)
         timings = []
         for _ in range(warm_n):
             t0 = time.perf_counter()
@@ -904,7 +907,7 @@ def eval_pytorch_workload(
                 fw_ver=f"torchtpu-pjrt-{libtpu.__version__}",
                 mode="torchtpu_pjrt_bridge",
                 cold_ms=cold_ms,
-                timings=[min_ms, med_ms],
+                timings=[min_ms, med_ms, med_ms],
                 flops=flops,
                 tokens=0,
                 max_diff=normalized_max_diff(out_tpu, ref),
@@ -1094,7 +1097,7 @@ def eval_tensorflow_or_keras_workload(
                 fw_ver=f"tfnpd-pjrt-{libtpu.__version__}",
                 mode="tfnpd_xla_tpu_jit",
                 cold_ms=cold_ms,
-                timings=[min_ms, med_ms],
+                timings=[min_ms, med_ms, med_ms],
                 flops=flops,
                 tokens=0,
                 max_diff=normalized_max_diff(out_tpu, ref),
@@ -1356,6 +1359,9 @@ def eval_tensorflow_or_keras_workload(
                     out_f64 = (
                         np.frombuffer(raw, dtype="<f4").astype(np.float64).reshape((b_sz, hid))
                     )
+                    for _ in range(4):
+                        with exe.execute(0, [bx, bwg, bwu, bwd]) as warm_bi:
+                            _ = warm_bi
                     timings = []
                     for _ in range(warm_n):
                         t0 = time.perf_counter()

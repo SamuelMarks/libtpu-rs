@@ -53,5 +53,8 @@ libc.workspace = true
 proptest.workspace = true
 protox.workspace = true
 
+[build-dependencies]
+brotli.workspace = true
+
 [lints]
 workspace = true

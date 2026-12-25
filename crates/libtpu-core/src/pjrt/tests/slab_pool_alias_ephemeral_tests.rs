@@ -495,15 +495,15 @@ fn test_ephemeral_small_hbm_pool_and_dirty_flush_branches() -> LibTpuResult<()> 
         Some((4, ByteSize(65_536)))
     );
     assert_eq!(
-        ephemeral_small_hbm_bucket(ByteSize(131_072)),
-        Some((5, ByteSize(131_072)))
+        ephemeral_small_hbm_bucket(ByteSize(16_777_216)),
+        Some((12, ByteSize(16_777_216)))
     );
-    assert_eq!(ephemeral_small_hbm_bucket(ByteSize(131_073)), None);
+    assert_eq!(ephemeral_small_hbm_bucket(ByteSize(16_777_217)), None);
 
     let raw_pool = EphemeralSmallHbmPool::new();
-    assert_eq!(raw_pool.try_checkout(9, DeviceId(0)), None);
+    assert_eq!(raw_pool.try_checkout(99, DeviceId(0)), None);
     assert_eq!(raw_pool.try_checkout(0, DeviceId(0)), None);
-    assert!(!raw_pool.try_recycle(9, DeviceId(0), DeviceAddress(0x1000)));
+    assert!(!raw_pool.try_recycle(99, DeviceId(0), DeviceAddress(0x1000)));
     assert!(raw_pool.try_recycle(0, DeviceId(1), DeviceAddress(0x2000)));
     assert_eq!(raw_pool.try_checkout(0, DeviceId(0)), None);
     for idx in 1..16_u64 {
@@ -533,7 +533,7 @@ fn test_ephemeral_small_hbm_pool_and_dirty_flush_branches() -> LibTpuResult<()> 
     assert_eq!(lb_reused, lb_a);
     linux_backend.recycle_ephemeral_small_hbm(DeviceId(0), lb_reused, 0)?;
     let (lb_large, lb_large_b) =
-        linux_backend.checkout_ephemeral_small_hbm(DeviceId(0), ByteSize(262_144))?;
+        linux_backend.checkout_ephemeral_small_hbm(DeviceId(0), ByteSize(33_554_432))?;
     assert_eq!(lb_large_b, None);
     linux_backend.deallocate_device_memory(DeviceId(0), lb_large)?;
     assert!(

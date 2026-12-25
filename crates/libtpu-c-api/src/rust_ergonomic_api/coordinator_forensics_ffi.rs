@@ -916,7 +916,7 @@ pub unsafe extern "C" fn libtpu_rs_verify_all_293_protodesc_catalog(
                     parameter: "out_catalog_count",
                 });
             }
-            let paths: Vec<&str> = libtpu_core::elf::PROTODESC_COLD_293_CATALOG
+            let paths: Vec<&str> = libtpu_core::elf::protodesc_cold_293_catalog()
                 .iter()
                 .map(|e| e.embedded_path)
                 .collect();

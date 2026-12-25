@@ -516,11 +516,27 @@ mod tests {
         shape: &Shape,
         host_bytes: &[u8],
     ) -> LibTpuResult<[PjrtCoreBuffer; 4]> {
+        let shared = Arc::new(host_bytes.to_vec());
+        let mk_one = |dev_id: DeviceId| -> LibTpuResult<PjrtCoreBuffer> {
+            let addr = client.hal.allocate_device_memory(
+                dev_id,
+                MemoryKind::DeviceHbm,
+                shape.on_device_byte_size(),
+            )?;
+            Ok(PjrtCoreBuffer::new_deferred_hbm_arc(
+                dev_id,
+                MemorySpaceId(0),
+                shape.clone(),
+                addr,
+                Arc::clone(&shared),
+                Arc::clone(&client.hal),
+            ))
+        };
         Ok([
-            client.buffer_from_host(DeviceId(0), shape.clone(), host_bytes)?,
-            client.buffer_from_host(DeviceId(1), shape.clone(), host_bytes)?,
-            client.buffer_from_host(DeviceId(2), shape.clone(), host_bytes)?,
-            client.buffer_from_host(DeviceId(3), shape.clone(), host_bytes)?,
+            mk_one(DeviceId(0))?,
+            mk_one(DeviceId(1))?,
+            mk_one(DeviceId(2))?,
+            mk_one(DeviceId(3))?,
         ])
     }
 
@@ -999,8 +1015,19 @@ mod tests {
         );
         small_b.delete()?;
 
-        let ones_128k = vec![1_u8; 131_072];
-        let med_b = client.buffer_from_host(DeviceId(0), sh_128k, &ones_128k)?;
+        let addr_med = client.hal.allocate_device_memory(
+            DeviceId(0),
+            MemoryKind::DeviceHbm,
+            sh_128k.on_device_byte_size(),
+        )?;
+        let med_b = PjrtCoreBuffer::new_deferred_hbm_arc(
+            DeviceId(0),
+            MemorySpaceId(0),
+            sh_128k,
+            addr_med,
+            Arc::new(vec![1_u8; 131_072]),
+            Arc::clone(&client.hal),
+        );
         assert!(
             exec_default
                 .try_execute_zero_copy_large_single_collective(
@@ -1014,9 +1041,20 @@ mod tests {
 
         // Non-uniform lengths across shards (`1 MiB` on dev 0 vs `2 MiB` on dev 1)
         let ones_1m = vec![1_u8; 1_048_576];
-        let ones_2m = vec![1_u8; 2_097_152];
         let [b0, b1, b2, b3] = alloc_4dev_buffers(&client, &sh_1m, &ones_1m)?;
-        let big_dev1 = client.buffer_from_host(DeviceId(1), sh_2m, &ones_2m)?;
+        let addr_big = client.hal.allocate_device_memory(
+            DeviceId(1),
+            MemoryKind::DeviceHbm,
+            sh_2m.on_device_byte_size(),
+        )?;
+        let big_dev1 = PjrtCoreBuffer::new_deferred_hbm_arc(
+            DeviceId(1),
+            MemorySpaceId(0),
+            sh_2m,
+            addr_big,
+            Arc::new(vec![1_u8; 2_097_152]),
+            Arc::clone(&client.hal),
+        );
         assert!(
             exec_default
                 .try_execute_zero_copy_large_single_collective(

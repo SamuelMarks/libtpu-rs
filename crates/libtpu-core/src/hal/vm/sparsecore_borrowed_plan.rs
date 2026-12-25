@@ -40,6 +40,7 @@ impl TpuCoreVmState {
         let validated_ids =
             SimulatedTpuHal::decode_and_validate_sparsecore_ids(sc_attr, idx_et, ids_raw)?;
         let probe_ids = SimulatedTpuHal::decode_signed_index_vec(probe_et, probe_raw);
+        let active_probe_ids: std::collections::HashSet<i64> = probe_ids.iter().copied().collect();
         let mut bloom = 0_u64;
         for &p in &probe_ids {
             let h = u64::from_ne_bytes(p.to_ne_bytes()).wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 58;
@@ -51,7 +52,7 @@ impl TpuCoreVmState {
         for (pos, &id_v) in validated_ids.iter().enumerate() {
             let h =
                 u64::from_ne_bytes(id_v.to_ne_bytes()).wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 58;
-            if (bloom & (1_u64 << h)) != 0 && probe_ids.contains(&id_v) {
+            if (bloom & (1_u64 << h)) != 0 && active_probe_ids.contains(&id_v) {
                 matching_pos.push(pos);
                 sub_ids.push(id_v);
             }
@@ -87,27 +88,64 @@ impl TpuCoreVmState {
                 {
                     let g_b = bundle_at(&program.instruction_bundles, g_b_idx);
                     let g_tbl = borrowed_reg_bytes(reg_borrowed, val_at(&g_b.operand_slots, 0, 0));
-                    let g_idx_raw =
-                        borrowed_reg_bytes(reg_borrowed, val_at(&g_b.operand_slots, 1, 0));
-                    let g_rows =
-                        usize::try_from(val_at(&shape_at(&g_b.attrs.input_shapes, 0).dims, 0, 0))
-                            .unwrap_or(1)
-                            .max(1);
-                    let max_r = g_rows.saturating_sub(1);
-                    let mut sub_g_out = vec![0_u8; k_rows.saturating_mul(row_bytes)];
-                    for (d_sl, &src_pos) in sub_g_out.chunks_exact_mut(row_bytes).zip(&matching_pos)
-                    {
-                        let raw_r = g_idx_raw
-                            .get(src_pos * 4..src_pos * 4 + 4)
-                            .and_then(|s| s.first_chunk::<4>())
-                            .map_or(0_i32, |&b4| i32::from_le_bytes(b4));
-                        let clamped_r = usize::try_from(raw_r.max(0)).unwrap_or(max_r).min(max_r);
-                        let s_off = clamped_r.saturating_mul(row_bytes);
-                        if let Some(s_sl) = g_tbl.get(s_off..s_off + row_bytes) {
-                            d_sl.copy_from_slice(s_sl);
+                    if let Some(ref g_sc_attr) = g_b.attrs.sparsecore_embedding_update {
+                        let g_step_full =
+                            borrowed_reg_bytes(reg_borrowed, val_at(&g_b.operand_slots, 2, 0));
+                        let mut sub_g_step = vec![0_u8; k_rows.saturating_mul(row_bytes)];
+                        for (d_sl, &src_pos) in
+                            sub_g_step.chunks_exact_mut(row_bytes).zip(&matching_pos)
+                        {
+                            let s_off = src_pos.saturating_mul(row_bytes);
+                            let s_sl = g_step_full.get(s_off..s_off + row_bytes).unwrap_or(&[]);
+                            d_sl.get_mut(..s_sl.len())
+                                .unwrap_or(&mut [])
+                                .copy_from_slice(s_sl);
                         }
+                        let mut sub_probe_raw = Vec::with_capacity(k_rows.saturating_mul(4));
+                        for &sid in &sub_ids {
+                            sub_probe_raw
+                                .extend_from_slice(&i32::try_from(sid).unwrap_or(0).to_le_bytes());
+                        }
+                        let sub_sc_out = SimulatedTpuHal::eval_probed_sparsecore_embedding_update(
+                            g_sc_attr,
+                            ElementType::F32,
+                            ElementType::S32,
+                            g_tbl,
+                            &sub_ids,
+                            &sub_g_step,
+                            &sub_probe_raw,
+                            g_b.attrs.reduce_op_kind,
+                        )
+                        .unwrap_or_default();
+                        mini_owned_ops.push(sub_sc_out);
+                    } else {
+                        let g_idx_raw =
+                            borrowed_reg_bytes(reg_borrowed, val_at(&g_b.operand_slots, 1, 0));
+                        let g_rows = usize::try_from(val_at(
+                            &shape_at(&g_b.attrs.input_shapes, 0).dims,
+                            0,
+                            0,
+                        ))
+                        .unwrap_or(1)
+                        .max(1);
+                        let max_r = g_rows.saturating_sub(1);
+                        let mut sub_g_out = vec![0_u8; k_rows.saturating_mul(row_bytes)];
+                        for (d_sl, &src_pos) in
+                            sub_g_out.chunks_exact_mut(row_bytes).zip(&matching_pos)
+                        {
+                            let raw_r = g_idx_raw
+                                .get(src_pos * 4..src_pos * 4 + 4)
+                                .and_then(|s| s.first_chunk::<4>())
+                                .map_or(0_i32, |&b4| i32::from_le_bytes(b4));
+                            let clamped_r =
+                                usize::try_from(raw_r.max(0)).unwrap_or(max_r).min(max_r);
+                            let s_off = clamped_r.saturating_mul(row_bytes);
+                            if let Some(s_sl) = g_tbl.get(s_off..s_off + row_bytes) {
+                                d_sl.copy_from_slice(s_sl);
+                            }
+                        }
+                        mini_owned_ops.push(sub_g_out);
                     }
-                    mini_owned_ops.push(sub_g_out);
                 } else {
                     let full_raw = borrowed_reg_bytes(reg_borrowed, op_slot);
                     let is_scalar = step_b
@@ -446,6 +484,7 @@ impl TpuCoreVmState {
             {
                 continue;
             }
+            let sc_ids_slot = val_at(&sc_b.operand_slots, 1, usize::MAX);
             let mut deferred_gathers: Vec<(usize, usize)> = Vec::new();
             for (ext_i, &op_s) in step_b.operand_slots.iter().enumerate() {
                 if op_s >= num_inputs
@@ -477,9 +516,41 @@ impl TpuCoreVmState {
                         && g_b.attrs.input_shapes.get(1).is_some_and(|s| {
                             s.element_type == ElementType::S32 && s.element_count() == n_rows
                         });
-                    if is_2d_f32_row_gather {
+                    let is_self_probed_f32_sc = g_b.opcode
+                        == TpuOpCode::SparseCoreEmbeddingUpdateFused
+                        && (
+                            g_b.operand_slots.len(),
+                            val_at(&g_b.operand_slots, 1, usize::MAX),
+                            val_at(&g_b.operand_slots, 3, usize::MAX),
+                            shape_at(&g_b.attrs.input_shapes, 0).element_type,
+                        ) == (4, sc_ids_slot, sc_ids_slot, ElementType::F32)
+                        && g_b
+                            .attrs
+                            .sparsecore_embedding_update
+                            .as_ref()
+                            .is_some_and(|ga| {
+                                (
+                                    ga.has_probe_gather,
+                                    ga.table_rows,
+                                    ga.feature_width,
+                                    ga.probe_col_start,
+                                    ga.probe_col_limit,
+                                    ga.probe_col_stride,
+                                ) == (true, sc_attr.table_rows, width, 0, width, 1)
+                            });
+                    if is_2d_f32_row_gather || is_self_probed_f32_sc {
                         deferred_gathers.push((ext_i, g_idx));
                     }
+                }
+            }
+            for &op_s in step_b.operand_slots.iter().chain(
+                deferred_gathers
+                    .iter()
+                    .flat_map(|&(_, g_idx)| bundle_at(bundles, g_idx).operand_slots.iter()),
+            ) {
+                if op_s >= num_inputs {
+                    let cur = val_at(&last_use, op_s, usize::MAX);
+                    set_val_at(&mut last_use, op_s, cur.max(sc_idx));
                 }
             }
             for &(_, g_idx) in &deferred_gathers {

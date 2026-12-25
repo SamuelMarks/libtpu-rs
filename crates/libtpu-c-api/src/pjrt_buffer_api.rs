@@ -234,7 +234,7 @@ mod tests {
                 (*buf_in).device_ptr,
                 (*buf_in).memory_ptr,
             );
-            assert_eq!(strided_buf.tile_dims_flat, vec![4]);
+            assert_eq!(strided_buf.tile_dims_flat.as_slice(), &[4]);
             assert!(PJRT_Buffer_GetMemoryLayout(ptr::addr_of_mut!(bf_gml).cast()).is_null());
             (*buf_in).inner.shape.layout = libtpu_core::types::MemoryLayout::default_tpu_tiled(1);
 

@@ -252,6 +252,38 @@ impl TpuCoreVmState {
                 );
                 return true;
             }
+            if !use_fused_pair && bundle.attrs.fused_dag.is_none() && out_len >= 262_144 {
+                let mut out_b = take_large_hbm_slab_for_overwrite(out_len * 4);
+                // SAFETY: `take_large_hbm_slab_for_overwrite` allocates `>= 1 MiB` via the system
+                // allocator (`max_align_t >= 16 B >= align_of::<f32>()`), initialized to `out_len * 4` bytes.
+                #[allow(clippy::cast_ptr_alignment)]
+                let out_f32 = unsafe {
+                    std::slice::from_raw_parts_mut(out_b.as_mut_ptr().cast::<f32>(), out_len)
+                };
+                emulator::tiled_gemm::batched_strided_gemm_bytes_into_f32(
+                    lhs_et,
+                    lhs_raw,
+                    rhs_raw,
+                    batch,
+                    m,
+                    k,
+                    n,
+                    lhs_strides,
+                    rhs_strides,
+                    eff_precision,
+                    Some(host_isa),
+                    out_f32,
+                );
+                self.pc = bundle.pc_offset;
+                self.cycles_executed = self.cycles_executed.saturating_add(8);
+                Self::store_typed_slot(
+                    typed_regs,
+                    bundle.output_slot,
+                    TypedRegisterSlot::Bytes(out_b),
+                    pool,
+                );
+                return true;
+            }
             let mut out = pool.take_f32(out_len);
             out.resize(out_len, 0.0_f32);
             if use_fused_pair {

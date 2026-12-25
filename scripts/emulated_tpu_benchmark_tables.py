@@ -41,6 +41,9 @@ MIN_PALLAS_MOSAIC_SPEEDUP_VS_INTERPRET_CPU: Final[float] = 15.0
 MIN_KERAS3_AND_SHARD_MAP_3D_SPEEDUP_VS_CPU: Final[float] = 1.5
 MIN_SPARSECORE_1M_SPEEDUP_VS_CPU: Final[float] = 8.0
 MAX_SPARSECORE_1M_DONATED_WARM_MS: Final[float] = 1.0
+MIN_FULL_EMULATED_DIFFERENTIAL_WORKLOADS: Final[int] = 25
+MIN_EMULATED_PER_ROW_WARM_SPEEDUP_VS_CPU: Final[float] = 1.15
+MIN_EMULATED_CATEGORY_1_4_WARM_GEOMEAN: Final[float] = 7.50
 MAX_F32_NORMALIZED_ABS_DIFF: Final[float] = 5.0e-6
 MAX_QUANTIZED_NORMALIZED_ABS_DIFF: Final[float] = 5.0e-3
 MAX_ISA_SCALING_DIFF_VS_SCALAR: Final[float] = 1.0e-5
@@ -535,6 +538,34 @@ def assert_emulated_tpu_cpu_budgets(section: EmulatedTpuCpuSection) -> None:
         raise ValueError(
             f"Emulated TPU 'jax_sparsecore_1m_adagrad_donated' warm median "
             f"{obs_ms:.2f} ms exceeded <= {MAX_SPARSECORE_1M_DONATED_WARM_MS:.1f} ms budget"
+        )
+
+    # 5b. 25 / 25 (`100%`) per-row warm speedups >= 1.15x and >= 7.50x Category 1-4 warm geomean
+    diff_rows = section["differential_workloads"]
+    if len(diff_rows) < MIN_FULL_EMULATED_DIFFERENTIAL_WORKLOADS:
+        raise ValueError(
+            f"Emulated TPU differential suite requires >= "
+            f"{MIN_FULL_EMULATED_DIFFERENTIAL_WORKLOADS} workloads, found {len(diff_rows)}"
+        )
+    sub_budget_rows = [
+        f"{r['name']} ({float(r['speedup_warm_vs_cpu']):.2f}x)"
+        for r in diff_rows
+        if float(r["speedup_warm_vs_cpu"]) < MIN_EMULATED_PER_ROW_WARM_SPEEDUP_VS_CPU
+    ]
+    if sub_budget_rows:
+        raise ValueError(
+            f"Emulated TPU warm speedup regressions (< "
+            f"{MIN_EMULATED_PER_ROW_WARM_SPEEDUP_VS_CPU:.2f}x): {sub_budget_rows}"
+        )
+    non_serving = [r for r in diff_rows if r["category"] != "serving"]
+    cat_geomean = math.exp(
+        sum(math.log(float(r["speedup_warm_vs_cpu"])) for r in non_serving)
+        / float(len(non_serving))
+    )
+    if cat_geomean < MIN_EMULATED_CATEGORY_1_4_WARM_GEOMEAN:
+        raise ValueError(
+            f"Emulated TPU Category 1-4 warm geomean {cat_geomean:.2f}x below budget "
+            f">= {MIN_EMULATED_CATEGORY_1_4_WARM_GEOMEAN:.2f}x"
         )
 
     # 6. Numerical parity across all differential workloads

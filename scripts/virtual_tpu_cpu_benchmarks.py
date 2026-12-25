@@ -145,6 +145,7 @@ def build_isolated_child_env(
         py_paths.append(existing_py)
     src["PYTHONPATH"] = os.pathsep.join(py_paths)
     src["TF_CPP_MIN_LOG_LEVEL"] = "3"
+    src["OPENBLAS_NUM_THREADS"] = "1"
 
     if backend == "native_cpu":
         src["JAX_PLATFORMS"] = "cpu"

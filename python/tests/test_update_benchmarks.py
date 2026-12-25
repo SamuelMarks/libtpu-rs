@@ -989,13 +989,13 @@ def test_provenance_dual_geomean_and_tightened_budget_branches(tmp_path: Path) -
     ]
     ub.verify_all_benchmark_budgets(suite_100)
 
-    assert ub._max_suite_abs_diff_for_hardware("v6e-4 (0x1ae0:0x006f)") == 2.5e-6
-    assert ub._max_suite_abs_diff_for_hardware("v5p-8 (0x1ae0:0x0062)") == 2.5e-6
-    assert ub._max_suite_abs_diff_for_hardware("v5litepod-4 (TPU v5 lite)") == 2.5e-6
-    assert ub._max_suite_abs_diff_for_hardware("v4-8 (TPU v4)") == 2.5e-6
+    assert ub._max_suite_abs_diff_for_hardware("v6e-4 (0x1ae0:0x006f)") == 1.0e-6
+    assert ub._max_suite_abs_diff_for_hardware("v5p-8 (0x1ae0:0x0062)") == 1.0e-6
+    assert ub._max_suite_abs_diff_for_hardware("v5litepod-4 (TPU v5 lite)") == 1.0e-6
+    assert ub._max_suite_abs_diff_for_hardware("v4-8 (TPU v4)") == 1.0e-6
 
     suite_v5e_vpu_ok = json.loads(json.dumps(suite_100))
-    suite_v5e_vpu_ok["cloud_tpu_differential"]["comparisons"][0]["max_abs_diff"] = 1.9e-6
+    suite_v5e_vpu_ok["cloud_tpu_differential"]["comparisons"][0]["max_abs_diff"] = 9.5e-7
     ub.verify_all_benchmark_budgets(suite_v5e_vpu_ok)
 
     suite_low_cold_geo = json.loads(json.dumps(suite_100))
@@ -1639,7 +1639,7 @@ def test_pod_collectives_table_5_8_ingestion_rendering_and_budgets(tmp_path: Pat
                         "rs_warm_ms": 4.200,
                         "rs_bus_bw_gbs": 239.40,
                         "bypass_verified": True,
-                        "max_abs_diff": 1.2e-6,
+                        "max_abs_diff": 0.9e-6,
                     },
                 ],
             }
@@ -1679,33 +1679,37 @@ def test_pod_collectives_table_5_8_ingestion_rendering_and_budgets(tmp_path: Pat
 
 
 def test_phase6_tightened_ci_budget_constants() -> None:
-    """Verifies Phase 6 tightened non-regressing CI budget constants remain locked."""
+    """Verifies Phase 6/7 tightened non-regressing CI budget constants remain locked."""
     expected_budgets = {
-        "MAX_STRIPPED_SHARED_LIB_BYTES": int(19.0 * 1024 * 1024),
-        "MAX_MACOS_DYLIB_BYTES": int(13.60 * 1024 * 1024),
-        "MAX_LINUX_ABI3_WHEEL_BYTES": int(18.0 * 1024 * 1024),
+        "MAX_STRIPPED_SHARED_LIB_BYTES": int(17.50 * 1024 * 1024),
+        "MAX_MACOS_DYLIB_BYTES": int(13.25 * 1024 * 1024),
+        "MAX_LINUX_ABI3_WHEEL_BYTES": int(16.0 * 1024 * 1024),
         "MIN_AOT_CORPUS_CASES": 80,
-        "MAX_CLOUD_SUITE_ABS_DIFF": 2.5e-6,
-        "MAX_V4_V5E_VPU_LUT_ABS_DIFF": 2.5e-6,
-        "MAX_POD_COLLECTIVES_ABS_DIFF": 2.5e-6,
+        "MAX_AOT_SERIALIZED_BYTES": 290,
+        "MAX_CLOUD_SUITE_ABS_DIFF": 1.0e-6,
+        "MAX_V4_V5E_VPU_LUT_ABS_DIFF": 1.0e-6,
+        "MAX_POD_COLLECTIVES_ABS_DIFF": 1.0e-6,
+        "MIN_POD_COLLECTIVE_COLD_SPEEDUP": 1.10,
+        "MIN_POD_COLLECTIVE_WARM_SPEEDUP": 1.10,
         "MAX_DEFAULT_FRAMEWORK_LOSS_ABS_DELTA": 5.0e-6,
         "MAX_LLM_SCALE_LOSS_ABS_DELTA": 5.0e-6,
         "MIN_LOCAL_ARM64_MATMUL_1024_GFLOPS": 750.0,
         "MIN_LOCAL_ARM64_MATMUL_1024_BF16_GFLOPS": 1250.0,
         "MIN_CLOUD_X86_MATMUL_1024_GFLOPS": 250.0,
         "MIN_CLOUD_X86_MATMUL_1024_BF16_GFLOPS": 500.0,
-        "MIN_PER_WORKLOAD_COLD_SPEEDUP": 4.00,
+        "MIN_PER_WORKLOAD_COLD_SPEEDUP": 5.00,
         "MIN_CLOUD_COLD_GEOMEAN_SPEEDUP": 6.50,
-        "MIN_PER_WORKLOAD_WARM_SPEEDUP": 0.03,
+        "MIN_PER_WORKLOAD_WARM_SPEEDUP": 1.15,
         "MIN_FRAMEWORK_SPEEDUP_RATIO": 1.25,
         "MIN_FRAMEWORK_WARM_SPEEDUP_RATIO": 1.10,
-        "MAX_SPARSECORE_16M_WARM_MS": 250.0,
+        "MAX_SPARSECORE_16M_WARM_MS": 1.0,
         "MAX_SPARSECORE_16M_ABS_DIFF": 1.0e-9,
-        "MIN_SPARSECORE_16M_WARM_SPEEDUP": 0.005,
+        "MIN_SPARSECORE_16M_WARM_SPEEDUP": 1.15,
         "MIN_MATRIX_GENERATION_SKUS": 4,
         "MIN_DEFAULT_FRAMEWORK_ROWS": 3,
         "MIN_LLM_SCALE_TRAINING_ROWS": 36,
-        "MIN_LLM_COLD_SPEEDUP_RATIO": 1.25,
+        "MIN_LLM_COLD_SPEEDUP_RATIO": 1.40,
+        "MIN_LLM_TF_TORCHTPU_WARM_SPEEDUP_RATIO": 1.01,
         "MIN_SPARSECORE_16M_SKUS": 4,
         "MIN_POD_COLLECTIVES_ROWS": 8,
         "MAX_LLM_JAX_COLD_COMPILE_MS": 250.0,
@@ -1757,11 +1761,11 @@ def test_full_107_workload_matrix_completeness_and_llm_cold_budgets() -> None:
             "passed_workloads": 107,
             "cold_wins": 107,
             "warm_wins": 107,
-            "min_cold_speedup": 4.80,
+            "min_cold_speedup": 5.20,
             "min_warm_speedup": 2.75,
             "cold_geomean_speedup": 8.00,
             "warm_geomean_speedup": 6.00,
-            "max_abs_diff": 1.91e-6,
+            "max_abs_diff": 9.50e-7,
             "h2d_gibs": 40.0,
             "ici_gbs": 600.0,
             "dispatch_provenance": prov,
@@ -1901,3 +1905,8 @@ def test_full_107_workload_matrix_completeness_and_llm_cold_budgets() -> None:
     missing_pods["pod_collectives"] = missing_pods["pod_collectives"][:4]
     with pytest.raises(ub.BenchmarkUpdateError, match="pod_collectives requires >= 8"):
         ub.verify_all_benchmark_budgets(missing_pods)
+
+    slow_pod_cold = json.loads(json.dumps(full_107))
+    slow_pod_cold["pod_collectives"][0]["rs_cold_ms"] = 200.0
+    with pytest.raises(ub.BenchmarkUpdateError, match="Pod collective 'v4-16'"):
+        ub.verify_all_benchmark_budgets(slow_pod_cold)

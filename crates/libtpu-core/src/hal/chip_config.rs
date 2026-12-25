@@ -25,248 +25,94 @@ use crate::types::{
 /// Canonical runtime ABI version enforced by `libtpu==0.0.54` (`current_tpu_runtime_abi.binarypb`).
 pub const OFFICIAL_TPU_RUNTIME_BASE_ABI_VERSION: i64 = 167;
 
-/// Embedded `current_tpu_runtime_abi.binarypb` carved from `libtpu==0.0.54` `filewrapper_toc`.
-pub(super) const RAW_RUNTIME_ABI_PB: &[u8] = include_bytes!(
-    "../../../../docs/reverse_engineering/chip_configs/current_tpu_runtime_abi.binarypb"
-);
+/// Brotli-compressed archive containing `current_tpu_runtime_abi.binarypb`, all `30`
+/// `*_chip_configs_*.binarypb` descriptors, and all `8` `*_chip_parts.binarypb` descriptors.
+const EMBEDDED_CHIP_CONFIGS_PACK_BROTLI: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/chip_configs_pack.bin.br"));
 
-/// Table of `(archive_name, raw_binarypb_bytes)` for all `30` `*_chip_configs_*.binarypb`
+/// Decoded static `(archive_name, raw_binarypb_bytes)` entry.
+pub type ChipArchiveEntry = (&'static str, &'static [u8]);
+
+/// Lazily unpacked `chip_configs_pack.bin.br` contents.
+struct UnpackedChipArchives {
+    /// Raw `current_tpu_runtime_abi.binarypb` wire bytes.
+    runtime_abi_pb: &'static [u8],
+    /// Ordered `30` `*_chip_configs_*.binarypb` entries.
+    chip_configs: Vec<ChipArchiveEntry>,
+    /// Ordered `8` `*_chip_parts.binarypb` entries.
+    chip_parts: Vec<ChipArchiveEntry>,
+}
+
+/// Decompresses and unpacks [`EMBEDDED_CHIP_CONFIGS_PACK_BROTLI`] once on first access.
+fn unpacked_chip_archives() -> &'static UnpackedChipArchives {
+    static UNPACKED: std::sync::OnceLock<UnpackedChipArchives> = std::sync::OnceLock::new();
+    UNPACKED.get_or_init(|| {
+        let mut raw = Vec::new();
+        let mut dec = brotli::Decompressor::new(EMBEDDED_CHIP_CONFIGS_PACK_BROTLI, 4096);
+        let _ = std::io::Read::read_to_end(&mut dec, &mut raw);
+        let leaked_raw: &'static [u8] = Box::leak(raw.into_boxed_slice());
+        let read_u32 = |cur: &mut usize| -> usize {
+            let v = leaked_raw
+                .get(*cur..*cur + 4)
+                .and_then(|s| <[u8; 4]>::try_from(s).ok())
+                .map_or(0, u32::from_le_bytes) as usize;
+            *cur += 4;
+            v
+        };
+        let read_u16 = |cur: &mut usize| -> usize {
+            let v = leaked_raw
+                .get(*cur..*cur + 2)
+                .and_then(|s| <[u8; 2]>::try_from(s).ok())
+                .map_or(0, u16::from_le_bytes) as usize;
+            *cur += 2;
+            v
+        };
+        let read_section = |cur: &mut usize| -> Vec<ChipArchiveEntry> {
+            let count = read_u32(cur);
+            let mut out = Vec::with_capacity(count);
+            for _ in 0..count {
+                let nlen = read_u16(cur);
+                let nbytes = leaked_raw.get(*cur..*cur + nlen).unwrap_or(&[]);
+                *cur += nlen;
+                let plen = read_u32(cur);
+                let pbytes = leaked_raw.get(*cur..*cur + plen).unwrap_or(&[]);
+                *cur += plen;
+                let name_str: &'static str = Box::leak(
+                    String::from_utf8_lossy(nbytes)
+                        .into_owned()
+                        .into_boxed_str(),
+                );
+                out.push((name_str, pbytes));
+            }
+            out
+        };
+        let mut cur = 0_usize;
+        let abi_len = read_u32(&mut cur);
+        let runtime_abi_pb = leaked_raw.get(cur..cur + abi_len).unwrap_or(&[]);
+        cur += abi_len;
+        let chip_configs = read_section(&mut cur);
+        let chip_parts = read_section(&mut cur);
+        UnpackedChipArchives {
+            runtime_abi_pb,
+            chip_configs,
+            chip_parts,
+        }
+    })
+}
+
+/// Returns the `(archive_name, raw_binarypb_bytes)` slice for all `30` `*_chip_configs_*.binarypb`
 /// descriptors embedded in `libtpu.so` (`v0.0.54`) `filewrapper_toc`.
-pub const EMBEDDED_CHIP_CONFIG_ARCHIVES: &[(&str, &[u8])] = &[
-    (
-        "jellyfish_chip_configs_default.binarypb",
-        include_bytes!(
-            "../../../../docs/reverse_engineering/chip_configs/jellyfish_chip_configs_default.binarypb"
-        ),
-    ),
-    (
-        "jellyfish_chip_configs_inference.binarypb",
-        include_bytes!(
-            "../../../../docs/reverse_engineering/chip_configs/jellyfish_chip_configs_inference.binarypb"
-        ),
-    ),
-    (
-        "dragonfish_chip_configs_default.binarypb",
-        include_bytes!(
-            "../../../../docs/reverse_engineering/chip_configs/dragonfish_chip_configs_default.binarypb"
-        ),
-    ),
-    (
-        "dragonfish_chip_configs_inference.binarypb",
-        include_bytes!(
-            "../../../../docs/reverse_engineering/chip_configs/dragonfish_chip_configs_inference.binarypb"
-        ),
-    ),
-    (
-        "pufferfish_chip_configs_inference.binarypb",
-        include_bytes!(
-            "../../../../docs/reverse_engineering/chip_configs/pufferfish_chip_configs_inference.binarypb"
-        ),
-    ),
-    (
-        "pufferfish_chip_configs_legacy.binarypb",
-        include_bytes!(
-            "../../../../docs/reverse_engineering/chip_configs/pufferfish_chip_configs_legacy.binarypb"
-        ),
-    ),
-    (
-        "pufferfish_chip_configs_legacy_dense.binarypb",
-        include_bytes!(
-            "../../../../docs/reverse_engineering/chip_configs/pufferfish_chip_configs_legacy_dense.binarypb"
-        ),
-    ),
-    (
-        "pufferfish_chip_configs_legacy_inference.binarypb",
-        include_bytes!(
-            "../../../../docs/reverse_engineering/chip_configs/pufferfish_chip_configs_legacy_inference.binarypb"
-        ),
-    ),
-    (
-        "pufferfish_chip_configs_megacore.binarypb",
-        include_bytes!(
-            "../../../../docs/reverse_engineering/chip_configs/pufferfish_chip_configs_megacore.binarypb"
-        ),
-    ),
-    (
-        "pufferfish_chip_configs_megacore_dense.binarypb",
-        include_bytes!(
-            "../../../../docs/reverse_engineering/chip_configs/pufferfish_chip_configs_megacore_dense.binarypb"
-        ),
-    ),
-    (
-        "pufferfish_chip_configs_megacore_inference.binarypb",
-        include_bytes!(
-            "../../../../docs/reverse_engineering/chip_configs/pufferfish_chip_configs_megacore_inference.binarypb"
-        ),
-    ),
-    (
-        "pufferfish_lite_chip_configs_default.binarypb",
-        include_bytes!(
-            "../../../../docs/reverse_engineering/chip_configs/pufferfish_lite_chip_configs_default.binarypb"
-        ),
-    ),
-    (
-        "pufferfish_lite_chip_configs_inference.binarypb",
-        include_bytes!(
-            "../../../../docs/reverse_engineering/chip_configs/pufferfish_lite_chip_configs_inference.binarypb"
-        ),
-    ),
-    (
-        "viperfish_lite_chip_configs_default.binarypb",
-        include_bytes!(
-            "../../../../docs/reverse_engineering/chip_configs/viperfish_lite_chip_configs_default.binarypb"
-        ),
-    ),
-    (
-        "viperfish_lite_chip_configs_inference.binarypb",
-        include_bytes!(
-            "../../../../docs/reverse_engineering/chip_configs/viperfish_lite_chip_configs_inference.binarypb"
-        ),
-    ),
-    (
-        "viperfish_chip_configs_inference.binarypb",
-        include_bytes!(
-            "../../../../docs/reverse_engineering/chip_configs/viperfish_chip_configs_inference.binarypb"
-        ),
-    ),
-    (
-        "viperfish_chip_configs_legacy.binarypb",
-        include_bytes!(
-            "../../../../docs/reverse_engineering/chip_configs/viperfish_chip_configs_legacy.binarypb"
-        ),
-    ),
-    (
-        "viperfish_chip_configs_legacy_sparse_core.binarypb",
-        include_bytes!(
-            "../../../../docs/reverse_engineering/chip_configs/viperfish_chip_configs_legacy_sparse_core.binarypb"
-        ),
-    ),
-    (
-        "viperfish_chip_configs_megacore.binarypb",
-        include_bytes!(
-            "../../../../docs/reverse_engineering/chip_configs/viperfish_chip_configs_megacore.binarypb"
-        ),
-    ),
-    (
-        "viperfish_chip_configs_mpmd.binarypb",
-        include_bytes!(
-            "../../../../docs/reverse_engineering/chip_configs/viperfish_chip_configs_mpmd.binarypb"
-        ),
-    ),
-    (
-        "ghostlite_chip_configs_inference.binarypb",
-        include_bytes!(
-            "../../../../docs/reverse_engineering/chip_configs/ghostlite_chip_configs_inference.binarypb"
-        ),
-    ),
-    (
-        "ghostlite_chip_configs_legacy.binarypb",
-        include_bytes!(
-            "../../../../docs/reverse_engineering/chip_configs/ghostlite_chip_configs_legacy.binarypb"
-        ),
-    ),
-    (
-        "ghostlite_chip_configs_legacy_sparse_core.binarypb",
-        include_bytes!(
-            "../../../../docs/reverse_engineering/chip_configs/ghostlite_chip_configs_legacy_sparse_core.binarypb"
-        ),
-    ),
-    (
-        "ghostlite_chip_configs_megachip.binarypb",
-        include_bytes!(
-            "../../../../docs/reverse_engineering/chip_configs/ghostlite_chip_configs_megachip.binarypb"
-        ),
-    ),
-    (
-        "ghostlite_chip_configs_mpmd.binarypb",
-        include_bytes!(
-            "../../../../docs/reverse_engineering/chip_configs/ghostlite_chip_configs_mpmd.binarypb"
-        ),
-    ),
-    (
-        "6acc60406_chip_configs_inference.binarypb",
-        include_bytes!(
-            "../../../../docs/reverse_engineering/chip_configs/6acc60406_chip_configs_inference.binarypb"
-        ),
-    ),
-    (
-        "6acc60406_chip_configs_legacy.binarypb",
-        include_bytes!(
-            "../../../../docs/reverse_engineering/chip_configs/6acc60406_chip_configs_legacy.binarypb"
-        ),
-    ),
-    (
-        "6acc60406_chip_configs_legacy_sparse_core.binarypb",
-        include_bytes!(
-            "../../../../docs/reverse_engineering/chip_configs/6acc60406_chip_configs_legacy_sparse_core.binarypb"
-        ),
-    ),
-    (
-        "6acc60406_chip_configs_megachip.binarypb",
-        include_bytes!(
-            "../../../../docs/reverse_engineering/chip_configs/6acc60406_chip_configs_megachip.binarypb"
-        ),
-    ),
-    (
-        "6acc60406_chip_configs_mpmd.binarypb",
-        include_bytes!(
-            "../../../../docs/reverse_engineering/chip_configs/6acc60406_chip_configs_mpmd.binarypb"
-        ),
-    ),
-];
+#[must_use]
+pub fn embedded_chip_config_archives() -> &'static [ChipArchiveEntry] {
+    &unpacked_chip_archives().chip_configs
+}
 
-/// Table of `(archive_name, raw_binarypb_bytes)` for all `8` `*_chip_parts.binarypb` descriptors
-/// embedded in `libtpu.so` (`v0.0.54`) `filewrapper_toc`.
-pub const EMBEDDED_CHIP_PARTS_ARCHIVES: &[(&str, &[u8])] = &[
-    (
-        "jellyfish_chip_parts.binarypb",
-        include_bytes!(
-            "../../../../docs/reverse_engineering/chip_configs/jellyfish_chip_parts.binarypb"
-        ),
-    ),
-    (
-        "dragonfish_chip_parts.binarypb",
-        include_bytes!(
-            "../../../../docs/reverse_engineering/chip_configs/dragonfish_chip_parts.binarypb"
-        ),
-    ),
-    (
-        "pufferfish_chip_parts.binarypb",
-        include_bytes!(
-            "../../../../docs/reverse_engineering/chip_configs/pufferfish_chip_parts.binarypb"
-        ),
-    ),
-    (
-        "pufferfish_lite_chip_parts.binarypb",
-        include_bytes!(
-            "../../../../docs/reverse_engineering/chip_configs/pufferfish_lite_chip_parts.binarypb"
-        ),
-    ),
-    (
-        "viperfish_lite_chip_parts.binarypb",
-        include_bytes!(
-            "../../../../docs/reverse_engineering/chip_configs/viperfish_lite_chip_parts.binarypb"
-        ),
-    ),
-    (
-        "viperfish_chip_parts.binarypb",
-        include_bytes!(
-            "../../../../docs/reverse_engineering/chip_configs/viperfish_chip_parts.binarypb"
-        ),
-    ),
-    (
-        "ghostlite_chip_parts.binarypb",
-        include_bytes!(
-            "../../../../docs/reverse_engineering/chip_configs/ghostlite_chip_parts.binarypb"
-        ),
-    ),
-    (
-        "6acc60406_chip_parts.binarypb",
-        include_bytes!(
-            "../../../../docs/reverse_engineering/chip_configs/6acc60406_chip_parts.binarypb"
-        ),
-    ),
-];
+/// Returns the `(archive_name, raw_binarypb_bytes)` slice for all `8` `*_chip_parts.binarypb`
+/// descriptors embedded in `libtpu.so` (`v0.0.54`) `filewrapper_toc`.
+#[must_use]
+pub fn embedded_chip_parts_archives() -> &'static [ChipArchiveEntry] {
+    &unpacked_chip_archives().chip_parts
+}
 
 /// Decodes a raw `tpu.TpuRuntimeAbiProto` binary payload and validates non-empty wire input.
 ///
@@ -294,7 +140,7 @@ pub fn decode_runtime_abi_bytes(raw_bytes: &[u8]) -> LibTpuResult<TpuRuntimeAbiP
 ///
 /// Returns [`LibTpuError`] if decoding the embedded `TpuRuntimeAbiProto` fails.
 pub fn load_embedded_tpu_runtime_abi() -> LibTpuResult<TpuRuntimeAbiProto> {
-    decode_runtime_abi_bytes(RAW_RUNTIME_ABI_PB)
+    decode_runtime_abi_bytes(unpacked_chip_archives().runtime_abi_pb)
 }
 
 /// Decodes a raw `tpu.TpuChipConfigProto` binary payload and validates non-empty wire input.
@@ -356,7 +202,7 @@ pub fn load_chip_config_by_archive_name(archive_name: &str) -> LibTpuResult<TpuC
     } else {
         archive_name
     };
-    let &(_, raw) = EMBEDDED_CHIP_CONFIG_ARCHIVES
+    let &(_, raw) = embedded_chip_config_archives()
         .iter()
         .find(|&&(name, _)| name == canonical)
         .ok_or_else(|| LibTpuError::InvalidArgument {
@@ -440,7 +286,7 @@ pub fn load_chip_config_for_generation(
 /// Returns [`LibTpuError::InvalidArgument`] if `archive_name` is unknown or
 /// [`LibTpuError::ProtobufDecodeError`] if decoding fails.
 pub fn load_chip_parts_by_archive_name(archive_name: &str) -> LibTpuResult<TpuChipPartsProto> {
-    let &(_, raw) = EMBEDDED_CHIP_PARTS_ARCHIVES
+    let &(_, raw) = embedded_chip_parts_archives()
         .iter()
         .find(|&&(name, _)| name == archive_name)
         .ok_or_else(|| LibTpuError::InvalidArgument {

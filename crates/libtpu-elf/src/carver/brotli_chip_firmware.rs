@@ -303,13 +303,13 @@ impl FileTocFirmwareExtractor {
 }
 
 pub use libtpu_proto::{
-    CanonicalProtoPathMapping, PROTODESC_COLD_293_CATALOG, ProtodescColdCatalogEntry,
-    resolve_embedded_proto_canonical_target, verify_protodesc_cold_293_catalog_closure,
-    verify_protodesc_cold_293_closure,
+    CanonicalProtoPathMapping, PROTODESC_COLD_293_CATALOG_COUNT, ProtodescColdCatalogEntry,
+    protodesc_cold_293_catalog, resolve_embedded_proto_canonical_target,
+    verify_protodesc_cold_293_catalog_closure, verify_protodesc_cold_293_closure,
 };
 
 /// Synthesizes a binary `protodesc_cold` ELF section payload containing all 293
-/// `google.protobuf.FileDescriptorProto` wire records registered in [`PROTODESC_COLD_293_CATALOG`].
+/// `google.protobuf.FileDescriptorProto` wire records registered in [`protodesc_cold_293_catalog`].
 ///
 /// Each entry is encoded as a canonical wire `FileDescriptorProto` with its `.proto` name,
 /// package, syntax, dependencies, and message/enum definitions resolved from
@@ -327,7 +327,7 @@ pub fn synthesize_protodesc_cold_293_section_bytes() -> Vec<u8> {
         .map(|f| (f.name.clone().unwrap_or_default(), f))
         .collect();
     let mut section = Vec::new();
-    for entry in PROTODESC_COLD_293_CATALOG {
+    for entry in protodesc_cold_293_catalog() {
         let mut fd = by_name
             .get(entry.canonical_filename)
             .cloned()

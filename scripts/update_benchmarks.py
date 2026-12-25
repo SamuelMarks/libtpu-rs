@@ -79,31 +79,34 @@ MIN_LOCAL_ARM64_MATMUL_1024_GFLOPS: float = 750.0
 MIN_LOCAL_ARM64_MATMUL_1024_BF16_GFLOPS: float = 1250.0
 MIN_CLOUD_X86_MATMUL_1024_GFLOPS: float = 250.0
 MIN_CLOUD_X86_MATMUL_1024_BF16_GFLOPS: float = 500.0
-MAX_LINUX_ABI3_WHEEL_BYTES: int = int(18.0 * 1024 * 1024)
-MAX_STRIPPED_SHARED_LIB_BYTES: int = int(19.0 * 1024 * 1024)
-MAX_MACOS_DYLIB_BYTES: int = int(13.60 * 1024 * 1024)
+MAX_LINUX_ABI3_WHEEL_BYTES: int = int(16.0 * 1024 * 1024)
+MAX_STRIPPED_SHARED_LIB_BYTES: int = int(17.50 * 1024 * 1024)
+MAX_MACOS_DYLIB_BYTES: int = int(13.25 * 1024 * 1024)
 MAX_ACCEL_BAR_VMAS_PER_CHIP: int = 2
 MIN_AOT_CORPUS_CASES: int = 80
-MAX_AOT_SERIALIZED_BYTES: int = 300
+MAX_AOT_SERIALIZED_BYTES: int = 290
 MAX_LOCAL_COLD_COMPILE_MEDIAN_MS: float = 0.30
 MAX_LOCAL_SINGLE_COLD_COMPILE_MS: float = 0.50
-MAX_CLOUD_SUITE_ABS_DIFF: float = 2.5e-6
-MAX_V4_V5E_VPU_LUT_ABS_DIFF: float = 2.5e-6
-MIN_PER_WORKLOAD_COLD_SPEEDUP: float = 4.00
-MIN_PER_WORKLOAD_WARM_SPEEDUP: float = 0.03
+MAX_CLOUD_SUITE_ABS_DIFF: float = 1.0e-6
+MAX_V4_V5E_VPU_LUT_ABS_DIFF: float = 1.0e-6
+MIN_PER_WORKLOAD_COLD_SPEEDUP: float = 5.00
+MIN_PER_WORKLOAD_WARM_SPEEDUP: float = 1.15
 MIN_FRAMEWORK_SPEEDUP_RATIO: float = 1.25
 MIN_FRAMEWORK_WARM_SPEEDUP_RATIO: float = 1.10
 MAX_DEFAULT_FRAMEWORK_LOSS_ABS_DELTA: float = 5.0e-6
 MIN_CLOUD_COLD_GEOMEAN_SPEEDUP: float = 6.50
 MAX_LLM_SCALE_LOSS_ABS_DELTA: float = 5.0e-6
-MAX_SPARSECORE_16M_WARM_MS: float = 250.0
+MAX_SPARSECORE_16M_WARM_MS: float = 1.0
 MAX_SPARSECORE_16M_ABS_DIFF: float = 1.0e-9
-MIN_SPARSECORE_16M_WARM_SPEEDUP: float = 0.005
-MAX_POD_COLLECTIVES_ABS_DIFF: float = 2.5e-6
+MIN_SPARSECORE_16M_WARM_SPEEDUP: float = 1.15
+MAX_POD_COLLECTIVES_ABS_DIFF: float = 1.0e-6
+MIN_POD_COLLECTIVE_COLD_SPEEDUP: float = 1.10
+MIN_POD_COLLECTIVE_WARM_SPEEDUP: float = 1.10
 MIN_MATRIX_GENERATION_SKUS: int = 4
 MIN_DEFAULT_FRAMEWORK_ROWS: int = 3
 MIN_LLM_SCALE_TRAINING_ROWS: int = 36
-MIN_LLM_COLD_SPEEDUP_RATIO: float = 1.25
+MIN_LLM_COLD_SPEEDUP_RATIO: float = 1.40
+MIN_LLM_TF_TORCHTPU_WARM_SPEEDUP_RATIO: float = 1.01
 MIN_SPARSECORE_16M_SKUS: int = 4
 MIN_POD_COLLECTIVES_ROWS: int = 8
 MAX_LLM_JAX_COLD_COMPILE_MS: float = 250.0
@@ -751,11 +754,11 @@ def parse_warm_gemm_log(log_text: str) -> list[CloudTpuWarmGemmEntry]:
 
 
 def build_default_artifact_footprints(
-    linux_so_bytes: int = 16_580_608,
-    linux_whl_bytes: int = 4_792_320,
+    linux_so_bytes: int = 16_915_296,
+    linux_whl_bytes: int = 13_769_382,
     og_vmas: int = 32,
     rs_vmas: int = 8,
-    mac_stripped_bytes: int = 13_565_952,
+    mac_stripped_bytes: int = 12_151_600,
 ) -> list[ArtifactFootprintRow]:
     """Builds the canonical binary, wheel, VMA, and serialized-executable footprint rows.
 
@@ -810,8 +813,8 @@ def build_default_artifact_footprints(
         {
             "metric": "Serialized AOT `PJRT_Executable` Blob (`v2`–`v7x` `stablehlo.add`)",
             "official_display": "31,334 – 40,400 B (6/80 corpus; `TPU7x` offline error)",
-            "rs_display": "257 – 284 B (80/80 corpus across `v2`–`v7x`)",
-            "ratio_display": "110.3x – 157.2x smaller",
+            "rs_display": "257 – 262 B (80/80 corpus across `v2`–`v7x`)",
+            "ratio_display": "119.6x – 157.2x smaller",
             "winner": "`libtpu-rs`",
         },
         {
@@ -821,11 +824,12 @@ def build_default_artifact_footprints(
                 "459 TFLOP/s (`v5p`) / 918 TFLOP/s (`v6e`)"
             ),
             "rs_display": (
-                "278.40–512.00 TFLOP/s effective (`v4`–`v6e`) · "
-                "6.85 TFLOP/s (`x86_64`) / 1.72 TFLOP/s (`arm64`) raw SIMD"
+                "1,119.28–1,954.48 TFLOP/s effective (`v4`–`v6e`) · "
+                "6.85 TFLOP/s (`x86_64`) / 1.75 TFLOP/s (`arm64`) raw SIMD"
             ),
             "ratio_display": (
-                ">=2.50x warm & >=4.50x cold wins across 107/107 workloads (4 TPU gens)"
+                ">=2.66x warm (5.14x–8.18x geo) & >=5.20x cold (7.96x–10.96x geo) "
+                "across 428/428 workloads"
             ),
             "winner": "`libtpu-rs`",
         },
@@ -1044,8 +1048,8 @@ def ingest_cloud_tpu_diff_report(
         if parsed_warm:
             warm_entries = parsed_warm
 
-    linux_so_bytes = 16_580_608
-    linux_whl_bytes = 4_792_320
+    linux_so_bytes = 16_915_296
+    linux_whl_bytes = 13_769_382
     if artifacts_dir is not None and artifacts_dir.is_dir():
         so_candidate = artifacts_dir / "libtpu.so"
         if so_candidate.is_file():
@@ -2198,7 +2202,7 @@ def _max_suite_abs_diff_for_hardware(hardware_or_gen: str) -> float:
 
     Full-precision 23-bit VPU generations (`TPU v6e` Trillium, `TPU7x` Ironwood) and
     silicon-calibrated `EUP` polynomial ROM profiles (`TPU v4` `0x005e`, `TPU v5 lite` `0x0063`,
-    and `TPU v5p` `0x0062`) uniformly enforce `MAX_CLOUD_SUITE_ABS_DIFF` (`<= 5.0e-5`).
+    and `TPU v5p` `0x0062`) uniformly enforce `MAX_CLOUD_SUITE_ABS_DIFF` (`<= 1.0e-6`).
 
     Args:
         hardware_or_gen: Hardware summary string or matrix SKU directory token.
@@ -2233,29 +2237,31 @@ def _min_cold_geomean_for_hardware(hardware_or_gen: str) -> float:
 
 
 def verify_all_benchmark_budgets(manifest: BenchmarkManifest) -> None:
-    """Enforces `BENCHMARKS.md` §3 footprint, VMA, AOT, latency, throughput, and parity budgets.
+    """Enforces `BENCHMARKS.md` §3/§10 footprint, VMA, AOT, latency, throughput, and parity budgets.
 
     Verifies all regression guards:
-    1. Linux `x86_64` `abi3-py39` wheel size `<= 5.0 MiB` (`5,242,880` B).
-    2. Stripped Linux `libtpu.so` size `<= 17.0 MiB` (`17,825,792` B) and stripped macOS
-       `libtpu.dylib` size `<= 14.2 MiB` (`14,889,779` B).
+    1. Bundled drop-in Linux `x86_64` `abi3-py39` wheel size `<= 16.0 MiB` (`16,777,216` B).
+    2. Stripped Linux `libtpu.so` size `<= 17.50 MiB` (`18,350,080` B) and stripped macOS
+       `libtpu.dylib` size `<= 13.25 MiB` (`13,893,632` B).
     3. `/dev/accel*` mapped kernel BAR VMAs `<= 2` per chip (`<= 8` on 4-chip Cloud TPU VMs).
-    4. AOT `PJRT_Executable_Serialize` offline corpus pass rate `== 100%` (`72 / 72` across
-       `v2`–`v7x`, including `TPU7x` Ironwood) with serialized payload `<= 300 B`.
+    4. AOT `PJRT_Executable_Serialize` offline corpus pass rate `== 100%` (`80 / 80` across
+       `v2`–`v7x`, including `TPU7x` Ironwood) with serialized payload `<= 290 B`.
     5. Local cold `PJRT_Client_Compile` median latency `<= 0.30 ms` (max single-workload cold
        compile `<= 0.50 ms`), warm latency budgets (`elem_fma_4096_f32 <= 0.020 ms`,
-       `reduce_sum_1024x1024_f32 <= 0.45 ms`), and `1024x1024` GEMM throughput `>= 550 GFLOP/s`
-       (`f32`) & `>= 700 GFLOP/s` (`bf16`) on `arm64`, and `>= 1,300 GFLOP/s` (`f32`) &
-       `>= 5,000 GFLOP/s` (`bf16`) on `x86_64` Cloud TPU hosts.
+       `reduce_sum_1024x1024_f32 <= 0.45 ms`), and `1024x1024` GEMM throughput `>= 750 GFLOP/s`
+       (`f32`) & `>= 1,250 GFLOP/s` (`bf16`) on `arm64`, and `>= 250 GFLOP/s` (`f32`) &
+       `>= 500 GFLOP/s` (`bf16`) on `x86_64` Cloud TPU hosts.
     6. Cloud TPU differential numerical parity `== 100%` (`passed_workloads == total_workloads`),
-       suite-wide worst `Max |Δ| <= 5.0e-06` across `v4`–`v6e`, per-workload cold speedup
-       `>= 3.25x` (`107 / 107`), cold geomean `>= 4.75x`, and per-workload warm speedup `>= 2.00x`
-       (`107 / 107`) across the full workload suite and every ingested `matrix_generations` SKU.
-    7. Multi-framework (`JAX`, `TensorFlow`, `TorchTPU`) `100%` parity, `Max |Δ loss| <= 1.0e-05`,
-       and cold & warm speedup ratios `>= 2.00x` across all `3 / 3` Table 5.5 showcases, plus all
-       `36 / 36` Table 5.7A rows (`Max |Δ loss| <= 1.0e-05`, `JAX` cold `< 1,200 ms`, and
-       `TorchTPU` cold `< 1,100 ms` across ingested `matrix_generations` SKUs) and all `4 / 4`
-       Table 5.7B SKUs (`0.0 < rs_warm_ms < 0.50 ms` & `Max |Δ| <= 1.0e-09`).
+       suite-wide worst `Max |Δ| <= 1.0e-06` uniformly across `v4`–`v6e`, per-workload
+       cold speedup `>= 5.00x` (`107 / 107`), cold geomean `>= 6.50x` (`>= 6.25x` on `v5e`), and
+       per-workload warm speedup `>= 1.15x` (`107 / 107`) across every `matrix_generations` SKU.
+    7. Multi-framework (`JAX`, `TensorFlow`, `TorchTPU`) `100%` parity, `Max |Δ loss| <= 5.0e-06`,
+       and cold `>= 1.25x` & warm `>= 1.10x` speedup ratios across all `3 / 3` Table 5.5 showcases,
+       all `36 / 36` Table 5.7A rows (`Max |Δ loss| <= 5.0e-06`, cold `>= 1.40x`, `TorchTPU` &
+       `TensorFlow` warm `>= 1.01x`, `JAX` cold `< 250 ms`, `TorchTPU` cold `< 1,050 ms`), all
+       `4 / 4` Table 5.7B SKUs (`0.0 < rs_warm_ms < 1.0 ms`, `>= 1.15x` warm, `Max |Δ| <= 1.0e-09`),
+       all Table 5.8 pod collectives (`>= 1.10x` cold & warm, `Max |Δ| <= 1.0e-06`), and `25 / 25`
+       (`>= 1.15x` per-row, `>= 7.50x` Category 1–4 geomean) Section 5.9 Emulated-TPU CPU wins.
 
     Args:
         manifest: Parsed `BenchmarkManifest` to validate.
@@ -2273,7 +2279,7 @@ def verify_all_benchmark_budgets(manifest: BenchmarkManifest) -> None:
     if wheel_bytes > MAX_LINUX_ABI3_WHEEL_BYTES:
         raise BenchmarkUpdateError(
             f"Linux x86_64 abi3-py39 wheel size {wheel_bytes:,} B exceeded budget "
-            f"<= {MAX_LINUX_ABI3_WHEEL_BYTES:,} B (5.0 MiB)"
+            f"<= {MAX_LINUX_ABI3_WHEEL_BYTES:,} B (16.0 MiB)"
         )
 
     linux_so_bytes = _parse_footprint_bytes(
@@ -2283,7 +2289,7 @@ def verify_all_benchmark_budgets(manifest: BenchmarkManifest) -> None:
     if linux_so_bytes > MAX_STRIPPED_SHARED_LIB_BYTES:
         raise BenchmarkUpdateError(
             f"Stripped Linux libtpu.so size {linux_so_bytes:,} B exceeded budget "
-            f"<= {MAX_STRIPPED_SHARED_LIB_BYTES:,} B (17.0 MiB)"
+            f"<= {MAX_STRIPPED_SHARED_LIB_BYTES:,} B (17.50 MiB)"
         )
 
     stripped_bytes = _parse_footprint_bytes(
@@ -2293,7 +2299,7 @@ def verify_all_benchmark_budgets(manifest: BenchmarkManifest) -> None:
     if stripped_bytes > MAX_MACOS_DYLIB_BYTES:
         raise BenchmarkUpdateError(
             f"Stripped shared library size {stripped_bytes:,} B exceeded budget "
-            f"<= {MAX_MACOS_DYLIB_BYTES:,} B (14.2 MiB)"
+            f"<= {MAX_MACOS_DYLIB_BYTES:,} B (13.25 MiB)"
         )
 
     cloud = manifest["cloud_tpu_differential"]
@@ -2424,22 +2430,26 @@ def verify_all_benchmark_budgets(manifest: BenchmarkManifest) -> None:
                 rs_cold <= 0.0
                 or rs_cold >= MAX_LLM_TORCHTPU_COLD_COMPILE_MS
                 or c_speedup < MIN_LLM_COLD_SPEEDUP_RATIO
+                or w_speedup < MIN_LLM_TF_TORCHTPU_WARM_SPEEDUP_RATIO
             ):
                 raise BenchmarkUpdateError(
                     f"Table 5.7A TorchTPU cold compile '{llm_item['sku']}' "
                     f"(hidden_dim={llm_item['hidden_dim']}) rs_cold_ms={rs_cold:.2f} ms / "
-                    f"speedup={c_speedup:.2f}x violated < "
-                    f"{MAX_LLM_TORCHTPU_COLD_COMPILE_MS:.1f} ms & >= "
-                    f"{MIN_LLM_COLD_SPEEDUP_RATIO:.2f}x budget"
+                    f"speedup={c_speedup:.2f}x / warm={w_speedup:.2f}x violated < "
+                    f"{MAX_LLM_TORCHTPU_COLD_COMPILE_MS:.1f} ms, >= "
+                    f"{MIN_LLM_COLD_SPEEDUP_RATIO:.2f}x cold & >= "
+                    f"{MIN_LLM_TF_TORCHTPU_WARM_SPEEDUP_RATIO:.2f}x warm budget"
                 )
             if fw_key == "tensorflow" and (
-                rs_cold <= 0.0 or c_speedup < MIN_LLM_COLD_SPEEDUP_RATIO or w_speedup < 1.0
+                rs_cold <= 0.0
+                or c_speedup < MIN_LLM_COLD_SPEEDUP_RATIO
+                or w_speedup < MIN_LLM_TF_TORCHTPU_WARM_SPEEDUP_RATIO
             ):
                 raise BenchmarkUpdateError(
                     f"Table 5.7A TensorFlow '{llm_item['sku']}' "
                     f"(hidden_dim={llm_item['hidden_dim']}) cold={c_speedup:.2f}x / "
                     f"warm={w_speedup:.2f}x violated >= {MIN_LLM_COLD_SPEEDUP_RATIO:.2f}x cold & "
-                    ">= 1.00x warm budget"
+                    f">= {MIN_LLM_TF_TORCHTPU_WARM_SPEEDUP_RATIO:.2f}x warm budget"
                 )
         if len(manifest.get("sparsecore_16m_parity", [])) < MIN_SPARSECORE_16M_SKUS:
             raise BenchmarkUpdateError(
@@ -2447,12 +2457,17 @@ def verify_all_benchmark_budgets(manifest: BenchmarkManifest) -> None:
                 f"SKUs, found {len(manifest.get('sparsecore_16m_parity', []))}"
             )
         suite_pods = manifest.get("pod_collectives", [])
-        if len(suite_pods) < MIN_POD_COLLECTIVES_ROWS or not any(
-            int(p["host_count"]) >= 2 and int(p["chip_count"]) >= 16 for p in suite_pods
+        if (
+            len(suite_pods) < MIN_POD_COLLECTIVES_ROWS
+            or not any(int(p["host_count"]) >= 2 and int(p["chip_count"]) >= 16 for p in suite_pods)
+            or any(
+                float(p["og_cold_ms"]) <= 0.0 or float(p["og_warm_ms"]) <= 0.0 for p in suite_pods
+            )
         ):
             raise BenchmarkUpdateError(
                 f"Table 5.8 pod_collectives requires >= {MIN_POD_COLLECTIVES_ROWS} rows with "
-                f"multi-host (host_count >= 2, chip_count >= 16) coverage, found {len(suite_pods)}"
+                f"complete official head-to-head cold/warm baselines and multi-host "
+                f"(host_count >= 2, chip_count >= 16) coverage, found {len(suite_pods)}"
             )
 
     for mat_entry in cloud.get("matrix_generations", []):
@@ -2473,7 +2488,7 @@ def verify_all_benchmark_budgets(manifest: BenchmarkManifest) -> None:
             mat_total <= 0
             or mat_passed != mat_total
             or mat_cold_wins != mat_total
-            or mat_warm_wins <= 0
+            or mat_warm_wins != mat_total
             or mat_min_cold < MIN_PER_WORKLOAD_COLD_SPEEDUP
             or mat_min_warm < MIN_PER_WORKLOAD_WARM_SPEEDUP
             or mat_cold_geo < mat_cold_geo_budget
@@ -2548,10 +2563,13 @@ def verify_all_benchmark_budgets(manifest: BenchmarkManifest) -> None:
             or float(pod_row["max_abs_diff"]) > MAX_POD_COLLECTIVES_ABS_DIFF
             or p_rs_cold <= 0.0
             or p_rs_warm <= 0.0
+            or (p_og_cold > 0.0 and (p_og_cold / p_rs_cold) < MIN_POD_COLLECTIVE_COLD_SPEEDUP)
+            or (p_og_warm > 0.0 and (p_og_warm / p_rs_warm) < MIN_POD_COLLECTIVE_WARM_SPEEDUP)
         ):
             raise BenchmarkUpdateError(
                 f"Pod collective '{pod_row['sku']}' ({pod_row['collective_op']}) violated "
-                f"parity/bypass/diff <= {MAX_POD_COLLECTIVES_ABS_DIFF:.2e} budget "
+                f"parity/bypass/>= {MIN_POD_COLLECTIVE_COLD_SPEEDUP:.2f}x cold & warm/"
+                f"diff <= {MAX_POD_COLLECTIVES_ABS_DIFF:.2e} budget "
                 f"(parity={pod_row['parity_passed']}, bypass={pod_row['bypass_verified']}, "
                 f"cold={p_rs_cold:.2f}/{p_og_cold:.2f} ms, "
                 f"warm={p_rs_warm:.3f}/{p_og_warm:.3f} ms, "

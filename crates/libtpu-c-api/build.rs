@@ -168,6 +168,7 @@ fn main() -> io::Result<()> {
             if profile == "release" {
                 println!("cargo:rustc-cdylib-link-arg=-Wl,-O2");
                 println!("cargo:rustc-cdylib-link-arg=-Wl,--strip-all");
+                println!("cargo:rustc-cdylib-link-arg=-Wl,--exclude-libs,ALL");
                 if Path::new("/usr/bin/ld.lld").is_file() {
                     println!("cargo:rustc-cdylib-link-arg=-fuse-ld=lld");
                     println!("cargo:rustc-cdylib-link-arg=-Wl,--icf=all");

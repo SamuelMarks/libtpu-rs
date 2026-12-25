@@ -499,6 +499,8 @@ impl GemmWorkerPool {
     ///
     /// * `desc` - Populated [`GemmWorkDescriptor`] for the parallel batch.
     pub(super) fn dispatch_descriptor(&self, desc: GemmWorkDescriptor) {
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        ensure_calling_thread_apple_pcore_qos();
         if desc.shard_count <= 1 {
             Self::run_descriptor_shard(&desc, 0);
             return;

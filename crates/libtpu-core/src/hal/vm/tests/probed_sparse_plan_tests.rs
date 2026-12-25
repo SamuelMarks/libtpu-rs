@@ -359,7 +359,7 @@ fn test_probed_sparse_step_plan_and_borrowed_exec_plan_exhaustive_guards() -> Li
         make_shape(ElementType::S32, &[2]),
     ];
     sc_base.attrs.output_shape = Some(make_shape(ElementType::F32, &[2, 4]));
-    sc_base.attrs.sparsecore_embedding_update = Some(Box::new(sc_attr));
+    sc_base.attrs.sparsecore_embedding_update = Some(Box::new(sc_attr.clone()));
 
     let short_prog = make_program(
         vec![g_base.clone(), step_base.clone(), sc_base.clone()],
@@ -505,7 +505,7 @@ fn test_probed_sparse_step_plan_and_borrowed_exec_plan_exhaustive_guards() -> Li
     step_all.attrs.output_shape = Some(make_shape(ElementType::F32, &[32, 4]));
     step_all.attrs.fused_dag = Some(FusedElementwiseDag {
         external_strides: vec![FusedExternalInputStride::contiguous(n_ids * width); op_slots.len()],
-        ..base_dag
+        ..base_dag.clone()
     });
     let g_after_step = mk_g(13, |_| {});
     let extra_g_use = make_bundle(TpuOpCode::NegF32, &[11], 31);
@@ -517,7 +517,7 @@ fn test_probed_sparse_step_plan_and_borrowed_exec_plan_exhaustive_guards() -> Li
     g_bundles.push(step_all);
     g_bundles.push(g_after_step);
     g_bundles.push(extra_g_use);
-    g_bundles.push(sc_valid);
+    g_bundles.push(sc_valid.clone());
     let g_prog = make_program(g_bundles, vec![10, 31, 32], Vec::new());
     let (_, _, _, g_plans) = TpuCoreVmState::compute_borrowed_exec_plan(&g_prog, 6, 40);
     assert_eq!(g_plans.len(), 1);
@@ -526,6 +526,87 @@ fn test_probed_sparse_step_plan_and_borrowed_exec_plan_exhaustive_guards() -> Li
             .first()
             .is_some_and(|p| p.deferred_gathers.is_empty())
     );
+
+    // 5. Self-probed intermediate `SparseCoreEmbeddingUpdateFused` deferral + rejection guards
+    let mut g_sq_tmp = make_bundle(TpuOpCode::NegF32, &[3], 9);
+    g_sq_tmp.attrs.input_shapes = vec![make_shape(ElementType::F32, &[32, 4])];
+    g_sq_tmp.attrs.output_shape = Some(make_shape(ElementType::F32, &[32, 4]));
+
+    let mut sc_mid_ok = make_bundle(TpuOpCode::SparseCoreEmbeddingUpdateFused, &[1, 2, 9, 2], 10);
+    sc_mid_ok.attrs.input_shapes = vec![
+        make_shape(ElementType::F32, &[64, 4]),
+        make_shape(ElementType::S32, &[32, 1]),
+        make_shape(ElementType::F32, &[32, 4]),
+        make_shape(ElementType::S32, &[32, 1]),
+    ];
+    sc_mid_ok.attrs.output_shape = Some(make_shape(ElementType::F32, &[32, 4]));
+    sc_mid_ok.attrs.sparsecore_embedding_update = Some(Box::new(sc_attr.clone()));
+
+    let mut sc_mid_bad_slots = sc_mid_ok.clone();
+    sc_mid_bad_slots.operand_slots = vec![1, 2, 9, 4];
+    sc_mid_bad_slots.output_slot = 11;
+
+    let mut sc_mid_bad_attr = sc_mid_ok.clone();
+    sc_mid_bad_attr.attrs.sparsecore_embedding_update =
+        Some(Box::new(SparseCoreEmbeddingUpdateAttr {
+            probe_col_stride: 2,
+            ..sc_attr
+        }));
+    sc_mid_bad_attr.output_slot = 12;
+
+    let mut step_sc = make_bundle(TpuOpCode::FusedElementwise, &[10, 11, 12], 13);
+    step_sc.attrs.input_shapes = vec![make_shape(ElementType::F32, &[32, 4]); 3];
+    step_sc.attrs.output_shape = Some(make_shape(ElementType::F32, &[32, 4]));
+    step_sc.attrs.fused_dag = Some(FusedElementwiseDag {
+        external_strides: vec![FusedExternalInputStride::contiguous(n_ids * width); 3],
+        ..base_dag
+    });
+    let mut sc_final = sc_valid;
+    sc_final.operand_slots = vec![0, 2, 13, 4];
+    sc_final.output_slot = 14;
+    let sc_chain_prog = make_program(
+        vec![
+            g_sq_tmp,
+            sc_mid_ok,
+            sc_mid_bad_slots,
+            sc_mid_bad_attr,
+            step_sc,
+            sc_final,
+        ],
+        vec![14],
+        vec![make_shape(ElementType::F32, &[2, 4])],
+    );
+    let (_, _, sc_def_m, sc_plans) =
+        TpuCoreVmState::compute_borrowed_exec_plan(&sc_chain_prog, 6, 20);
+    assert_eq!(sc_plans.len(), 1);
+    assert_eq!(sc_def_m.get(1).copied(), Some(true));
+    assert_eq!(sc_def_m.get(2).copied(), Some(false));
+    assert_eq!(sc_def_m.get(3).copied(), Some(false));
+    let mut vm_sc = TpuCoreVmState::new();
+    let tbl_bytes = vec![0_u8; 64 * 4 * 4];
+    let mut ids_bytes = Vec::with_capacity(32 * 4);
+    for r in 0..32_i32 {
+        ids_bytes.extend_from_slice(&(r % 8).to_le_bytes());
+    }
+    let step_in_bytes = vec![0_u8; 32 * 4 * 4];
+    let probe_2_bytes = [0_i32, 3_i32]
+        .into_iter()
+        .flat_map(i32::to_le_bytes)
+        .collect::<Vec<u8>>();
+    let scalar_bytes = 1.0_f32.to_le_bytes();
+    let sc_outs = vm_sc.execute_compiled_program_borrowed_slices(
+        &sc_chain_prog,
+        &[
+            &tbl_bytes,
+            &tbl_bytes,
+            &ids_bytes,
+            &step_in_bytes,
+            &probe_2_bytes,
+            &scalar_bytes,
+        ],
+        1,
+    )?;
+    assert_eq!(sc_outs.first().map(Vec::len), Some(2 * 4 * 4));
     Ok(())
 }
 

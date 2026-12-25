@@ -234,7 +234,7 @@ impl SimulatedTpuHal {
     ///
     /// # Arguments
     ///
-    /// * `spec` - Validated [`DonatedTwoTableAdagradSpec`].
+    /// * `spec` - Validated `DonatedTwoTableAdagradSpec`.
     /// * `table_bytes` - Mutable donated `[table_rows, feature_width]` `F32` embedding table bytes.
     /// * `accum_bytes` - Mutable donated `[table_rows, feature_width]` `F32` Adagrad accumulator bytes.
     /// * `idx_bytes` - Borrowed `[active_rows]` `S32` index bytes.

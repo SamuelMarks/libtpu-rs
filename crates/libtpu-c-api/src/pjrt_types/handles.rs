@@ -220,11 +220,11 @@ pub struct PJRT_Buffer {
     /// Owning memory wrapper pointer.
     pub memory_ptr: *mut PJRT_Memory,
     /// Flattened tile dimensions for `PJRT_Buffer_GetMemoryLayout`.
-    pub tile_dims_flat: Vec<i64>,
+    pub tile_dims_flat: smallvec::SmallVec<[i64; 4]>,
     /// Number of dimensions per tile for `PJRT_Buffer_GetMemoryLayout`.
-    pub tile_dim_sizes: Vec<usize>,
+    pub tile_dim_sizes: smallvec::SmallVec<[usize; 2]>,
     /// Precomputed dynamic dimension indices for `PJRT_Buffer_DynamicDimensionIndices`.
-    pub dynamic_dim_indices: Vec<usize>,
+    pub dynamic_dim_indices: smallvec::SmallVec<[usize; 2]>,
 }
 
 impl PJRT_Buffer {
@@ -235,6 +235,7 @@ impl PJRT_Buffer {
     /// * `inner` - Core buffer instance.
     /// * `device_ptr` - Owning device wrapper pointer.
     /// * `memory_ptr` - Owning memory wrapper pointer.
+    #[inline]
     #[must_use]
     pub fn new(
         inner: PjrtCoreBuffer,
@@ -247,16 +248,17 @@ impl PJRT_Buffer {
                 tile_dim_sizes,
                 ..
             } => (
-                tile_dims.clone(),
+                smallvec::SmallVec::from_slice(tile_dims),
                 if tile_dim_sizes.is_empty() {
-                    vec![tile_dims.len()]
+                    smallvec::smallvec![tile_dims.len()]
                 } else {
-                    tile_dim_sizes.clone()
+                    smallvec::SmallVec::from_slice(tile_dim_sizes)
                 },
             ),
-            libtpu_core::types::MemoryLayout::Strides { byte_strides } => {
-                (byte_strides.clone(), vec![byte_strides.len()])
-            }
+            libtpu_core::types::MemoryLayout::Strides { byte_strides } => (
+                smallvec::SmallVec::from_slice(byte_strides),
+                smallvec::smallvec![byte_strides.len()],
+            ),
         };
         let dynamic_dim_indices = inner
             .shape

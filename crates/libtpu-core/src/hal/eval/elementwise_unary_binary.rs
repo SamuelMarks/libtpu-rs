@@ -807,19 +807,13 @@ impl SimulatedTpuHal {
                 let c_sl = s2.get(..len).unwrap_or(&[]);
                 match micro.opcode {
                     TpuOpCode::AddF32 => {
-                        for ((d, &a), &b) in dst_strip.iter_mut().zip(a_sl).zip(b_sl) {
-                            *d = a + b;
-                        }
+                        Self::eval_simd_binary_arith_f32_strip(0, dst_strip, a_sl, b_sl);
                     }
                     TpuOpCode::SubF32 => {
-                        for ((d, &a), &b) in dst_strip.iter_mut().zip(a_sl).zip(b_sl) {
-                            *d = a - b;
-                        }
+                        Self::eval_simd_binary_arith_f32_strip(1, dst_strip, a_sl, b_sl);
                     }
                     TpuOpCode::MulF32 => {
-                        for ((d, &a), &b) in dst_strip.iter_mut().zip(a_sl).zip(b_sl) {
-                            *d = a * b;
-                        }
+                        Self::eval_simd_binary_arith_f32_strip(2, dst_strip, a_sl, b_sl);
                     }
                     TpuOpCode::DivF32 => {
                         for ((d, &a), &b) in dst_strip.iter_mut().zip(a_sl).zip(b_sl) {
@@ -924,8 +918,20 @@ impl SimulatedTpuHal {
                         }
                     }
                     TpuOpCode::Logistic => {
-                        for (d, &a) in dst_strip.iter_mut().zip(a_sl) {
-                            *d = vpu_eup_rom::eval_logistic_with_profile_f32(vpu_prof, a);
+                        if vpu_prof == VpuTranscendentalProfile::Ieee754Full {
+                            let mut neg_buf = [0.0_f32; FUSED_DAG_STRIP_ELEMS];
+                            let neg_sl = neg_buf.get_mut(..len).unwrap_or(&mut []);
+                            for (nd, &a) in neg_sl.iter_mut().zip(a_sl) {
+                                *nd = -a;
+                            }
+                            Self::eval_fast_vectorizable_exp_f32_strip(neg_sl, dst_strip);
+                            for d in dst_strip.iter_mut() {
+                                *d = 1.0_f32 / (1.0_f32 + *d);
+                            }
+                        } else {
+                            for (d, &a) in dst_strip.iter_mut().zip(a_sl) {
+                                *d = vpu_eup_rom::eval_logistic_with_profile_f32(vpu_prof, a);
+                            }
                         }
                     }
                     op => {
@@ -990,16 +996,126 @@ impl SimulatedTpuHal {
             rel_off += len;
         }
     }
+
+    /// Evaluates elementwise `AddF32` (`0`), `SubF32` (`1`), or `MulF32` (`2`) across `dst`, `lhs`,
+    /// and `rhs` using the active host [`SimdIsaLevel`].
+    ///
+    /// # Arguments
+    ///
+    /// * `op_kind` - Arithmetic selector (`0` = add, `1` = sub, `2` = mul).
+    /// * `dst` - Mutable destination `f32` strip slice.
+    /// * `lhs` - Left-hand operand `f32` strip slice.
+    /// * `rhs` - Right-hand operand `f32` strip slice.
+    #[inline]
+    pub(crate) fn eval_simd_binary_arith_f32_strip(
+        op_kind: u8,
+        dst: &mut [f32],
+        lhs: &[f32],
+        rhs: &[f32],
+    ) {
+        Self::eval_simd_binary_arith_f32_strip_with_isa(
+            op_kind,
+            dst,
+            lhs,
+            rhs,
+            SimdIsaLevel::detect_host(),
+        );
+    }
+
+    /// Evaluates elementwise `AddF32` (`0`), `SubF32` (`1`), or `MulF32` (`2`) across `dst`, `lhs`,
+    /// and `rhs` under `isa` (with [`SimdIsaLevel::ScalarPortable`] twin fallback).
+    ///
+    /// # Arguments
+    ///
+    /// * `op_kind` - Arithmetic selector (`0` = add, `1` = sub, `2` = mul).
+    /// * `dst` - Mutable destination `f32` strip slice.
+    /// * `lhs` - Left-hand operand `f32` strip slice.
+    /// * `rhs` - Right-hand operand `f32` strip slice.
+    /// * `isa` - Target [`SimdIsaLevel`] (`ScalarPortable` selects pure scalar execution).
+    #[inline]
+    pub(crate) fn eval_simd_binary_arith_f32_strip_with_isa(
+        op_kind: u8,
+        dst: &mut [f32],
+        lhs: &[f32],
+        rhs: &[f32],
+        isa: SimdIsaLevel,
+    ) {
+        let n = dst.len().min(lhs.len()).min(rhs.len());
+        let vec_n = if isa == SimdIsaLevel::ScalarPortable {
+            0_usize
+        } else {
+            n & !3_usize
+        };
+        #[cfg(target_arch = "aarch64")]
+        {
+            use std::arch::aarch64::{vaddq_f32, vld1q_f32, vmulq_f32, vst1q_f32, vsubq_f32};
+            let mut i = 0_usize;
+            while i < vec_n {
+                // SAFETY: `i + 4 <= vec_n <= n` guarantees valid 4-element `f32` reads and writes; `NEON` is baseline on `aarch64`.
+                unsafe {
+                    let va = vld1q_f32(lhs.as_ptr().add(i));
+                    let vb = vld1q_f32(rhs.as_ptr().add(i));
+                    let vr = if op_kind == 0 {
+                        vaddq_f32(va, vb)
+                    } else if op_kind == 1 {
+                        vsubq_f32(va, vb)
+                    } else {
+                        vmulq_f32(va, vb)
+                    };
+                    vst1q_f32(dst.as_mut_ptr().add(i), vr);
+                }
+                i += 4;
+            }
+        }
+        #[cfg(target_arch = "x86_64")]
+        {
+            use std::arch::x86_64::{
+                _mm_add_ps, _mm_loadu_ps, _mm_mul_ps, _mm_storeu_ps, _mm_sub_ps,
+            };
+            let mut i = 0_usize;
+            while i < vec_n {
+                // SAFETY: `i + 4 <= vec_n <= n` guarantees valid unaligned 4-element `f32` reads and writes; `SSE` is baseline on `x86_64`.
+                unsafe {
+                    let va = _mm_loadu_ps(lhs.as_ptr().add(i));
+                    let vb = _mm_loadu_ps(rhs.as_ptr().add(i));
+                    let vr = if op_kind == 0 {
+                        _mm_add_ps(va, vb)
+                    } else if op_kind == 1 {
+                        _mm_sub_ps(va, vb)
+                    } else {
+                        _mm_mul_ps(va, vb)
+                    };
+                    _mm_storeu_ps(dst.as_mut_ptr().add(i), vr);
+                }
+                i += 4;
+            }
+        }
+        #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
+        let vec_n = 0_usize;
+
+        let tail_dst = dst.get_mut(vec_n..n).unwrap_or(&mut []);
+        let tail_a = lhs.get(vec_n..n).unwrap_or(&[]);
+        let tail_b = rhs.get(vec_n..n).unwrap_or(&[]);
+        for ((d, &a), &b) in tail_dst.iter_mut().zip(tail_a).zip(tail_b) {
+            *d = if op_kind == 0 {
+                a + b
+            } else if op_kind == 1 {
+                a - b
+            } else {
+                a * b
+            };
+        }
+    }
 }
 
-/// Coverage tests for non-IEEE hardware EUP `Sqrt` inside [`SimulatedTpuHal::eval_fused_elementwise_dag_f32`].
+/// Coverage tests for non-IEEE hardware EUP `Sqrt` and [`SimdIsaLevel::ScalarPortable`] strip parity.
 #[cfg(test)]
 #[cfg_attr(coverage_nightly, coverage(off))]
 mod elementwise_unary_binary_cov_tests {
     #[allow(clippy::wildcard_imports)]
     use super::*;
 
-    /// Verifies `TpuOpCode::Sqrt` strip evaluation under [`VpuTranscendentalProfile::V4V5eHardwareEup`].
+    /// Verifies `TpuOpCode::Sqrt`/`Logistic` EUP strips and [`SimdIsaLevel::ScalarPortable`] twin parity.
     #[test]
     fn test_fused_dag_sqrt_hardware_eup_profile() {
         let _guard =
@@ -1027,5 +1143,33 @@ mod elementwise_unary_binary_cov_tests {
         SimulatedTpuHal::eval_fused_elementwise_dag_f32(&dag, &ext, &mut scratch, &mut out);
         assert!((out.first().copied().unwrap_or(0.0_f32) - 2.0_f32).abs() <= 1.0e-2_f32);
         assert!((out.get(1).copied().unwrap_or(0.0_f32) - 3.0_f32).abs() <= 1.0e-2_f32);
+
+        let mut log_dag = dag;
+        log_dag.ops = vec![crate::compiler::FusedMicroInstruction {
+            opcode: TpuOpCode::Logistic,
+            dst_reg: 0,
+            src0: crate::compiler::FusedOperandSource::ExternalInput(0),
+            src1: crate::compiler::FusedOperandSource::LocalReg(0),
+            src2: crate::compiler::FusedOperandSource::LocalReg(0),
+            cmp_dir: 0,
+        }];
+        SimulatedTpuHal::eval_fused_elementwise_dag_f32(&log_dag, &ext, &mut scratch, &mut out);
+        assert!(out.first().copied().unwrap_or(0.0_f32) > 0.95_f32);
+
+        let a7 = [1.0_f32, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0];
+        let b7 = [0.5_f32, 1.5, 2.5, 3.5, 4.5, 5.5, 6.5];
+        for kind in [0_u8, 1_u8, 2_u8] {
+            let mut d_simd = [0.0_f32; 7];
+            let mut d_scalar = [0.0_f32; 7];
+            SimulatedTpuHal::eval_simd_binary_arith_f32_strip(kind, &mut d_simd, &a7, &b7);
+            SimulatedTpuHal::eval_simd_binary_arith_f32_strip_with_isa(
+                kind,
+                &mut d_scalar,
+                &a7,
+                &b7,
+                SimdIsaLevel::ScalarPortable,
+            );
+            assert_eq!(d_simd, d_scalar);
+        }
     }
 }

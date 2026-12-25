@@ -4,7 +4,7 @@
 //! Executes 3-tier hierarchical `AllReduce`, `ReduceScatter`, `AllGather`, and `AllToAll`:
 //! - **Tier 1**: Intra-host on-die `ICI` (`4`–`8` chips per host),
 //! - **Tier 2**: Intra-cube `4x4x4` (`64`-chip) wraparound optical OCS 3D twisted-torus rings
-//!   ([`OcsRackCoordinate`]),
+//!   ([`crate::types::OcsRackCoordinate`]),
 //! - **Tier 3**: Inter-rack reconfigurable optical OCS / `MegaScale` multi-rail DCN, with dynamic
 //!   `RapidEye` LOS/FEC BFS/Valiant non-minimal link-fault bypass (`< 500 us` failover).
 

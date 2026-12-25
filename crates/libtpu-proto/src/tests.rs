@@ -51,7 +51,7 @@ fn collect_proto_files(dir: &Path, out: &mut Vec<PathBuf>) {
 
 #[test]
 fn test_phase1_1_all_738_reconstructed_protos_roundtrip_protox() -> TestResult {
-    let expected_proto_count = PROTODESC_COLD_293_CATALOG.len();
+    let expected_proto_count = protodesc_cold_293_catalog().len();
     let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let proto_root = manifest_dir.join("../../docs/reverse_engineering/protos");
     let mut proto_paths = Vec::new();
@@ -126,10 +126,10 @@ fn test_phase2_3_ast_zero_manual_prost_message_and_1to1_bijection() -> TestResul
         }
     }
 
-    let expected_proto_count = PROTODESC_COLD_293_CATALOG.len();
+    let expected_proto_count = protodesc_cold_293_catalog().len();
     assert_eq!(protodesc_cold_293_file_count(), expected_proto_count);
     assert_eq!(
-        ALL_REGISTERED_PROTO_MESSAGE_NAMES.len(),
+        registered_proto_message_names().len(),
         ALL_GENERATED_PROTO_BIJECTION.len()
     );
 

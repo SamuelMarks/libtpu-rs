@@ -477,7 +477,7 @@ pub fn execute_multi_replica_all_reduce_f32_4(replicas: &[[f32; 4]]) -> Vec<[f32
 /// Returns the number of verified embedded `protodesc_cold` `.proto` descriptors (`293`).
 #[must_use]
 pub const fn protodesc_293_catalog_count() -> usize {
-    libtpu_core::elf::PROTODESC_COLD_293_CATALOG.len()
+    libtpu_core::elf::PROTODESC_COLD_293_CATALOG_COUNT
 }
 
 /// Verifies that all 293 embedded `protodesc_cold` `.proto` descriptors are present in
@@ -488,7 +488,7 @@ pub const fn protodesc_293_catalog_count() -> usize {
 /// Returns [`libtpu_core::error::LibTpuError`] if any descriptor is missing.
 pub fn verify_protodesc_cold_293() -> LibTpuResult<usize> {
     libtpu_core::elf::verify_protodesc_cold_293_catalog_closure(
-        libtpu_core::elf::PROTODESC_COLD_293_CATALOG,
+        libtpu_core::elf::protodesc_cold_293_catalog(),
     )
 }
 

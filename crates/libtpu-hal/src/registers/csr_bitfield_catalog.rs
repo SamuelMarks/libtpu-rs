@@ -278,12 +278,12 @@ impl CsrCatalogEntry {
 
 libtpu_proto::define_generated_csr_catalog!();
 
-/// Returns the pre-compiled static slice of [`CsrCatalogEntry`] records with interned register names covering all 8 Cloud TPU generations (`V2`, `V3`, `V4`, `V4Lite`,
+/// Returns the static slice of [`CsrCatalogEntry`] records with interned register names covering all 8 Cloud TPU generations (`V2`, `V3`, `V4`, `V4Lite`,
 ///
 /// `V5e`, `V5p`, `V6e`, `V7x`).
 #[must_use]
-pub const fn global_csr_register_catalog() -> &'static [CsrCatalogEntry] {
-    GENERATED_CSR_CATALOG
+pub fn global_csr_register_catalog() -> &'static [CsrCatalogEntry] {
+    generated_csr_catalog_slice()
 }
 
 /// Complete `asic_sw.tools.RegisterTranslatorData` register node descriptor (`CsrRegisterDescriptor`).

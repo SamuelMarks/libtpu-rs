@@ -68,6 +68,7 @@ use self::amx_outer_driver::*;
 #[allow(clippy::wildcard_imports, unused_imports)]
 use self::bf16_bfmmla_driver::*;
 pub use self::blis_tile_driver::*;
+pub use self::bnns_accelerate::ensure_calling_thread_apple_pcore_qos;
 #[allow(clippy::wildcard_imports, unused_imports)]
 use self::bnns_accelerate::*;
 pub use self::conv_dual_bwd_gemm::*;

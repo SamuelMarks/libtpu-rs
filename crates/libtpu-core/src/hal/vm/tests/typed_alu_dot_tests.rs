@@ -948,4 +948,29 @@ fn test_typed_dot_general_remaining_guards() {
         &mut regs_k1,
         &mut pool,
     ));
+
+    let mut large_f32 = make_bundle(TpuOpCode::DotGeneralF32, &[0, 1], 2);
+    large_f32.attrs.precision_mode = PrecisionMode::HighestF32;
+    large_f32.attrs.input_shapes = vec![
+        make_shape(ElementType::F32, &[512, 2]),
+        make_shape(ElementType::F32, &[2, 512]),
+    ];
+    large_f32.attrs.dot_lhs_contracting_dims = vec![1];
+    large_f32.attrs.dot_rhs_contracting_dims = vec![0];
+    let mut regs_large = vec![
+        TypedRegisterSlot::Bytes(vec![0_u8; 512 * 2 * 4]),
+        TypedRegisterSlot::Bytes(vec![0_u8; 2 * 512 * 4]),
+        TypedRegisterSlot::default(),
+    ];
+    assert!(vm.try_step_dot_general_typed(
+        &large_f32,
+        ElementType::F32,
+        ElementType::F32,
+        &mut regs_large,
+        &mut pool,
+    ));
+    assert_eq!(
+        regs_large.get(2).map_or(0, |s| s.as_le_bytes_slice().len()),
+        512 * 512 * 4
+    );
 }

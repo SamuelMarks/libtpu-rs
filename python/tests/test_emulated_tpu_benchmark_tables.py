@@ -123,6 +123,8 @@ def _build_valid_emulated_section() -> EmulatedTpuCpuSection:
         _sample_diff_row(
             "jax_sparsecore_1m_adagrad_donated", dtype="f32", speedup=14.5, gflops=0.3
         ),
+        _sample_diff_row("pytorch_gemm_1024_f32", "pytorch", "pytorch", dtype="f32", speedup=1.58),
+        *[_sample_diff_row(f"extra_cat14_{idx}", speedup=12.0) for idx in range(13)],
         _sample_diff_row(
             "serving_prefill_4chip_tp_bf16_fp8",
             "serving",
@@ -289,6 +291,26 @@ def test_assert_emulated_tpu_cpu_budgets_all_failure_branches() -> None:
             r["speedup_warm_vs_cpu"] = 3.0
     with pytest.raises(ValueError, match="jax_sparsecore_1m_adagrad_probed"):
         etables.assert_emulated_tpu_cpu_budgets(s5b)
+
+    # 5c. < 25 differential workloads, per-row warm speedup < 1.15x, and geomean < 7.50x
+    s5_short = copy.deepcopy(base)
+    s5_short["differential_workloads"] = s5_short["differential_workloads"][:20]
+    with pytest.raises(ValueError, match="requires >= 25 workloads"):
+        etables.assert_emulated_tpu_cpu_budgets(s5_short)
+
+    s5_row_loss = copy.deepcopy(base)
+    for r in s5_row_loss["differential_workloads"]:
+        if r["name"] == "pytorch_gemm_1024_f32":
+            r["speedup_warm_vs_cpu"] = 1.05
+    with pytest.raises(ValueError, match="warm speedup regressions"):
+        etables.assert_emulated_tpu_cpu_budgets(s5_row_loss)
+
+    s5_low_geo = copy.deepcopy(base)
+    for r in s5_low_geo["differential_workloads"]:
+        if r["name"].startswith("extra_cat14_") or r["name"] == "pytorch_gemm_1024_f32":
+            r["speedup_warm_vs_cpu"] = 1.20
+    with pytest.raises(ValueError, match="Category 1-4 warm geomean"):
+        etables.assert_emulated_tpu_cpu_budgets(s5_low_geo)
 
     # 6. Numerical parity failure
     s6 = copy.deepcopy(base)

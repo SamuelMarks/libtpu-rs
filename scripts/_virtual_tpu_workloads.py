@@ -891,6 +891,9 @@ def execute_tpu_gemm_via_pjrt(
                 out_arr = (
                     np.frombuffer(raw_out, dtype="<f4").astype(np.float64).reshape((m_dim, n_dim))
                 )
+                for _ in range(min(12, max(1, iterations * 2))):
+                    with exe.execute(0, [ba, bb]) as warm_i:
+                        _ = warm_i
                 timings: list[float] = []
                 for _ in range(max(2, iterations)):
                     t0 = time.perf_counter()

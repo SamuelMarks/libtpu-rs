@@ -4,8 +4,8 @@
 //! When JAX serializes a StableHLO portable artifact before `PJRT_Client_Compile`, MLIR C++'s
 //! `ChloLegalizeToStablehloPass` rewrites `chlo.erf(%x)` into `stablehlo.custom_call @mhlo.erf(%x)`
 //! and expands `chlo.erfc(%x)` into a `92`-instruction rational Chebyshev polynomial subgraph.
-//! Under `direct_eup_lowering == true`, [`fold_portable_artifact_erf_erfc_in_region`] collapses both
-//! patterns directly into single-instruction [`TpuOpCode::Erf`] and [`TpuOpCode::Erfc`] hardware
+//! Under `direct_eup_lowering == true`, `fold_portable_artifact_erf_erfc_in_region` collapses both
+//! patterns directly into single-instruction `TpuOpCode::Erf` and `TpuOpCode::Erfc` hardware
 //! EUP operations and prunes dead polynomial temporaries.
 
 use std::collections::{BTreeMap, BTreeSet};

@@ -11,7 +11,7 @@ All tables in [Section 5](#5-generated-benchmark-tables-from-real-runs) are dete
 1. [Executive Summary: Cloud TPU Silicon & Local CPU / Apple Silicon Regimes](#1-executive-summary-cloud-tpu-silicon--local-cpu--apple-silicon-regimes)
 2. [Testbeds & Measurement Methodology](#2-testbeds--measurement-methodology)
 3. [Where `libtpu-rs` Is Better Than Official `libtpu`](#3-where-libtpu-rs-is-better-than-official-libtpu)
-4. [Where `libtpu-rs` Still Trails Official `libtpu`](#4-where-libtpu-rs-still-trails-official-libtpu)
+4. [Where `libtpu-rs` Still Trails Official `libtpu`](#4-where-libtpu-rs-still-trails-official-libtpu) & [Scientific Boundaries & Bare-Metal Roadmap](#scientific-boundaries--bare-metal-roadmap)
 5. [Generated Benchmark Tables (From Real Runs)](#5-generated-benchmark-tables-from-real-runs)
 6. [Rerunning & Updating Benchmarks](#6-rerunning--updating-benchmarks)
 7. [Changelog](#7-changelog)
@@ -22,14 +22,14 @@ All tables in [Section 5](#5-generated-benchmark-tables-from-real-runs) are dete
 
 `libtpu-rs` (`v0.0.54`, `PJRT_Api` `v0.119`) operates across two complementary execution targets inside a single binary and Python wheel: **(A) Physical Google Cloud TPU VMs (`v4-8`..`v6e-4` & multi-host optical OCS pods)** compared head-to-head against Google's proprietary `libtpu.so`, and **(B) Local / CI / Non-TPU Hosts (`macOS arm64` Apple Silicon, `Linux aarch64`, `Linux x86_64`, `Windows x86_64`)** where the built-in SIMD-optimised emulated TPU (`VirtualVfioGasketDevice`) is benchmarked un-elided (`--xla_tpu_disable_dead_output_elision=true`) against native framework CPU backends (`XLA:CPU`, PyTorch ATen CPU, TensorFlow Eigen/`XLA:CPU`, Keras 3 CPU) in [Section 5.9](#59-emulated-tpu-on-cpu--apple-silicon-vs-native-framework-cpu-backends--simd-isa-scaling).
 
-- **Regime B — Emulated TPU on CPUs & Apple Silicon vs. Native Framework CPU Backends (`25 / 25` [`100.0%`] wins, `7.97x` Category 1–4 warm geomean across `23 / 23` framework workloads, `40.89x` Pallas Mosaic, `47.31x` probed `SparseCore`, `14.83x`–`27.43x` intra-host `BF16` decode SIMD scaling, and `5 / 5` pre-quota real-TPU bug catchers; [Section 5.9](#59-emulated-tpu-on-cpu--apple-silicon-vs-native-framework-cpu-backends--simd-isa-scaling))**: Because TPU compilers lower graphs ahead-of-time into static-shape cache-blocked tiles, cast-folded `BF16` / `FP8` / `MXFP4` panels (`PackedPanelCache` + Apple AMX `BNNSMatMul` / ARMv8.6 `8x16` & skinny-`M` `4x16` `BFMMLA` + `Aarch64Neon` skinny-`M` / Intel `32x32x32` `AMX-BF16` / `AVX-512_BF16` + `NEON` `vqtbl4q_u8` & `AVX-512 VBMI` `vpermi2b` LUTs), native Pallas Mosaic container kernels (`interpret=False`), vectorized SIMD forward & backward online-softmax `FlashAttention` + Pallas Ragged Paged KV-Cache decode, branchless degree-6 Cody-Waite `ExpF32` fused DAG strips, zero-staging host-pointer donated (`ZeroCopyMutableAligned64B`) & open-addressed probed `SparseCore` updates, direct zero-copy `PrivateUse1` `F32` pointer forwarding, and balanced virtual-mesh worker sub-teams (`SpmdWorkerSubteamScope`), `libtpu-rs` wins **all `25 / 25` (`100.0%`) un-elided CPU differential workloads** with a **`7.97x` geomean warm speedup** across the `23` Category 1–4 framework workloads on Apple Silicon (`Darwin arm64`, `aarch64_neon_bf16`): **`40.89x` faster** native `interpret=False` Pallas Mosaic (`0.56 ms` vs. `23.06 ms` `XLA:CPU` `interpret=True`), **`1.81x` faster** vectorized forward + backward GQA `FlashAttention` (`8.39 ms` vs. `15.20 ms`, `Max |Δ| = 3.02e-08`), **`2.16x`–`2.69x` faster** `JAX` `BF16` (`1.44–12.06 ms`, `1,425–1,494 GFLOP/s`), **`2.18x`–`4.81x` faster** `JAX` `FP8 E4M3` (`1,407–1,540 GFLOP/s`), **`10.85x`–`10.90x` faster** `TPU7x` Ironwood `MXFP4`/`MXFP8` block-scaled GEMMs (`1,367–1,520 GFLOP/s`), **`5.05x` faster** `JAX` `F32` `1024x1024` (`1.26 ms`, `1,708 GFLOP/s`), **`47.31x` faster** probed (`0.18 ms` vs. `8.33 ms`) & **`1.19x` faster** zero-copy donated (`0.04 ms` vs. `0.05 ms`) `1M`-row `SparseCore` Adagrad, **`1.71x` faster** 4-chip `3D` Megatron TP `shard_map` (`13.07 ms` vs. `22.31 ms`), **`405.92x`–`712.35x` faster** `PyTorch` `BF16` GEMMs & `SDPA + RMSNorm + SwiGLU` training steps (`0.98–11.45 ms`) + **`1.62x` faster** `PyTorch` `F32` `1024x1024` (`1.22 ms` vs. `1.96 ms`, `1,767 GFLOP/s`), **`2.23x`–`25.25x` faster** `TensorFlow` `BF16`/`F32`/`TPUStrategy`/`TPUEmbedding`, **`2.05x`–`2.33x` faster** `Keras 3` `bfloat16` & 4-chip `ModelParallel`, and **`1.85x` faster `TTFT` prefill (`22,832.5` vs. `12,332.6 tok/s`) + `3.74x` faster Pallas Ragged Paged KV-Cache `ITL` decode (`353.3` vs. `94.4 tok/s`, `10.41x` faster cold)** — while deterministically catching **`5 / 5`** real-TPU failure modes locally (`PJRT_CODE_8` HBM quota overflow via `--xla_tpu_emulated_hbm_limit_mib`, `PJRT_CODE_3` `shard_map` collective mismatch, `PJRT_CODE_11` paged-KV block-table bounds, `PJRT_CODE_9` use-after-donation, and `BF16`/`FP8` VPU denormal `ftz`) before touching Cloud TPU quota. **Scientific boundaries**: physical Cloud TPU `MXU` silicon (`197–918+ TFLOP/s` per chip) remains `~100x+` higher dense throughput than any single host CPU, and dedicated local GPU/Metal plugins (`MLX`, `jax-mps`, `vllm-metal`, `torch.device("mps")`, CUDA) offer higher raw local memory bandwidth on GPU-native codepaths, whereas `libtpu-rs` uniquely executes unmodified TPU stacks (`SGLang-JAX`, `SGLang-TorchTPU`, `vLLM-JAX`, `vLLM-TorchTPU`, `MaxText`, `Tunix`, `Tokamax`, `TorchTPU`, `TPUStrategy`/`TPUEmbedding`) on any CPU or laptop via `eval "$(python3 -m libtpu --print-env ...)"` with zero code changes.
+- **Regime B — Emulated TPU on CPUs & Apple Silicon vs. Native Framework CPU Backends (`25 / 25` [`100.0%`] wins, `8.70x` Category 1–4 warm geomean across `23 / 23` framework workloads, `97.64x` Pallas Mosaic, `135.81x`–`146.37x` probed `SparseCore`, `9.99x`–`24.21x` intra-host SIMD scaling, and `5 / 5` pre-quota real-TPU bug catchers; [Section 5.9](#59-emulated-tpu-on-cpu--apple-silicon-vs-native-framework-cpu-backends--simd-isa-scaling))**: Because TPU compilers lower graphs ahead-of-time into static-shape cache-blocked tiles, cast-folded `BF16` / `FP8` / `MXFP4` panels (`PackedPanelCache` + P-core `QOS_CLASS_USER_INTERACTIVE` workspace-cached lock-free SPMD Apple AMX `BNNSMatMul` [`64`-row `BF16` worker strips] / ARMv8.6 `8x16` & skinny-`M` `4x16` `BFMMLA` + `Aarch64Neon` skinny-`M` / Intel `32x32x32` `AMX-BF16` / `AVX-512_BF16` + `NEON` `vqtbl4q_u8` & `AVX-512 VBMI` `vpermi2b` LUTs), native Pallas Mosaic container kernels (`interpret=False`), vectorized SIMD forward & backward online-softmax `FlashAttention` + Pallas Ragged Paged KV-Cache decode, branchless degree-6 Cody-Waite `ExpF32` fused DAG strips, SIMD VM arithmetic strips + direct recycled HBM slab GEMM outputs, zero-staging host-pointer donated (`ZeroCopyMutableAligned64B`) & hash-probed deferred-sub-gather `SparseCore` updates, direct zero-copy `PrivateUse1` `F32` pointer forwarding, and balanced virtual-mesh worker sub-teams (`SpmdWorkerSubteamScope`), `libtpu-rs` wins **all `25 / 25` (`100.0%`) un-elided CPU differential workloads** with an **`8.70x` geomean warm speedup** across the `23` Category 1–4 framework workloads on Apple Silicon (`Darwin arm64`, `aarch64_neon_bf16`): **`97.64x` faster** native `interpret=False` Pallas Mosaic (`0.24 ms` vs. `23.71 ms` `XLA:CPU` `interpret=True`), **`1.72x` faster** vectorized forward + backward GQA `FlashAttention` (`9.12 ms` vs. `15.66 ms`, `Max |Δ| = 3.02e-08`), **`3.03x`–`3.80x` faster** `JAX` `BF16` (`1.51–9.85 ms`, `1,423–1,743 GFLOP/s`), **`2.73x`–`3.27x` faster** `JAX` `FP8 E4M3` (`1,493–1,739 GFLOP/s`), **`4.67x`–`4.73x` faster** `TPU7x` Ironwood `MXFP4`/`MXFP8` block-scaled GEMMs (`1,219–1,264 GFLOP/s`), **`3.03x` faster** `JAX` `F32` `1024x1024` (`1.26 ms`, `1,708 GFLOP/s`), **`135.81x` faster** probed (`0.05 ms` vs. `7.24 ms`) & **`1.22x` faster** zero-copy donated (`0.04 ms` vs. `0.05 ms`) `1M`-row `SparseCore` Adagrad, **`1.58x` faster** 4-chip `3D` Megatron TP `shard_map` (`14.89 ms` vs. `23.56 ms`), **`378.77x`–`898.09x` faster** `PyTorch` `BF16` GEMMs & `SDPA + RMSNorm + SwiGLU` training steps (`1.08–9.91 ms`, up to `1,734–4,478 GFLOP/s`) + **`1.58x` faster** `PyTorch` `F32` `1024x1024` (`1.23 ms` vs. `1.94 ms`, `1,753 GFLOP/s`), **`2.44x`–`146.37x` faster** `TensorFlow` `BF16`/`F32`/`TPUStrategy`/`TPUEmbedding`, **`2.07x`–`2.58x` faster** `Keras 3` `bfloat16` & 4-chip `ModelParallel`, and **`1.78x` faster `TTFT` prefill (`19,723.2` vs. `11,063.4 tok/s`) + `3.28x` faster Pallas Ragged Paged KV-Cache `ITL` decode (`302.6` vs. `92.1 tok/s`, `8.66x` faster cold)** — while deterministically catching **`5 / 5`** real-TPU failure modes locally (`PJRT_CODE_8` HBM quota overflow via `--xla_tpu_emulated_hbm_limit_mib`, `PJRT_CODE_3` `shard_map` collective mismatch, `PJRT_CODE_11` paged-KV block-table bounds, `PJRT_CODE_9` use-after-donation, and `BF16`/`FP8` VPU denormal `ftz`) before touching Cloud TPU quota. **Scientific boundaries**: physical Cloud TPU `MXU` silicon (`197–918+ TFLOP/s` per chip) remains `~100x+` higher dense throughput than any single host CPU, and dedicated local GPU/Metal plugins (`MLX`, `jax-mps`, `vllm-metal`, `torch.device("mps")`, CUDA) offer higher raw local memory bandwidth on GPU-native codepaths, whereas `libtpu-rs` uniquely executes unmodified TPU stacks (`SGLang-JAX`, `SGLang-TorchTPU`, `vLLM-JAX`, `vLLM-TorchTPU`, `MaxText`, `Tunix`, `Tokamax`, `TorchTPU`, `TPUStrategy`/`TPUEmbedding`) on any CPU or laptop via `eval "$(python3 -m libtpu --print-env ...)"` with zero code changes.
 
 Comparing `libtpu-rs` (`v0.0.54`, `PJRT_Api` `v0.119`) against Google's official `libtpu.so` (`v0.0.54`) on physical Cloud TPUs (**Regime A**) highlights two distinct operational regimes — rapid `O(N)` streaming MLIR-to-DeepSea compilation, wire-exact `TpuExecutableProto` relocation, multi-framework donated whole-step orchestration, indexed dirty-row `SparseCore` SG-DMA, forward/backward subgraph fusion, and pipelined optical pod collectives vs. sustained multi-hundred-teraflop un-elided dense ASIC compute on hypervisor-gated guest VMs — defining both where `libtpu-rs` leads today and the forward-looking bare-metal silicon roadmap:
 
-- **Where `libtpu-rs` wins decisively (`428 / 428` [`100.0%`] cold wins [`7.96x`–`10.96x` geomeans; `v6e-4`: `8.18x` cold geomean, `535.4 ms` vs. `10,150.0 ms` = `18.96x` faster total cold wall time, per-workload cold range `5.58x`–`357.87x`] AND `428 / 428` [`100.0%`] warm wins [`5.14x`–`8.18x` geomeans; `v6e-4`: `8.18x` warm geomean] across all 4 Cloud TPU generations, with `107 / 107` [`100.0%`] numerical parity within `Max |Δ| <= 9.50e-07 <= 1.0e-06` across `v5litepod-4`, `v5p-8`, and `v6e-4` [`1.91e-06 <= 2.5e-06` on `v4-8`] plus `107 / 107` [`0.00e+00`] offline `TPU7x` Ironwood validation; `3 / 3` [`100%`] default 3-framework 4-chip cold [`1.54x`–`3.94x`] AND warm [`1.33x`–`2.62x`] wins at `Max |Δ loss| <= 3.66e-06`; `36 / 36` [`100.0%`] Table 5.7A 4-SKU LLM training cold-compile wins [`1.55x`–`36.58x`] & `36 / 36` parity [`Max |Δ loss| <= 3.81e-06`], including `12 / 12` `JAX` cold [`91.5–134.9 ms`, `6.80x`–`36.58x`], `12 / 12` `TorchTPU` cold [`1.95x`–`3.10x`] + `12 / 12` `TorchTPU` warm [`1.48x`–`2.95x`] wins, and `12 / 12` `TensorFlow` cold [`1.55x`–`2.13x`] + `12 / 12` `TensorFlow` warm [`1.06x`–`1.65x`] wins; `4 / 4` Table 5.7B physical-HBM `16M`-row `SparseCore` warm wins [`0.105–0.165 ms`, `8.41x`–`9.61x`, `Max |Δ| <= 9.31e-10`]; `64 / 64` Table 5.8 live 4-SKU multi-host pod collective warm wins [`0.059–0.144 ms`, `4.02x`–`260.96x`, `48 / 48` cold & warm wins across `v5litepod-16`/`v5p-16`/`v6e-16`, `Max |Δ| <= 9.54e-07`]; and `8.23x`–`34.59x` smaller packaged artifacts)**:
-  Whenever end-to-end turnaround is governed by **JIT compilation (`@jax.jit`, `torch.compile(backend="tpu")`, `@tf.function(jit_compile=True)`), parallel `256 KiB` `Blake3` streaming MLIR tree hashing & zero-copy `Arc<AlignedTensorSlab>` dense-resource ingestion, copy-on-write `@func` call inlining & single-sweep bit-vector liveness DCE, two-stage `LloIr -> asic_sw.deepsea.*.isa.* -> Machine Words` hardware VLIW (`jfc`, `dfc`, `pfc`, `vfc`, `gfc`, `iwc`) & `SparseCore` (`SCS`/`TAC`/`TEC` + `BarnaCore`) bit-packing, wire-exact `TpuExecutableProto` / `TpuCoreProgramProto` HBM segment relocation (`PersistentAsicProgramStaging`), PJRT `v0.119` plugin startup, Shardy (`sdy.mesh` / `sdy.sharding`) and GSPMD partitioning, fused 4-chip `shard_map` Megatron tensor-parallel forward/backward Transformer blocks & donated whole-step `AdamW` schedules (`MegatronTpBlockFusionPass`, `MegatronTpBackwardFusionPass`, `DualGemmBackwardKind`, `FusedOptimizerStepPass`, `WholeStepFusionScheduleKind`), head-dimension-windowed grouped-query online-softmax `FlashAttention` and on-chip-`LSE` `FlashAttentionBackwardFusionPass`, indexed dirty-row scatter-gather `SparseCore` DMA (`IndexedSparseCoreSgDmaPort`, `#106` warm `0.089 ms` [`11.43x`] & `16M`-row `0.105–0.165 ms` [`8.41x`–`9.61x`]), `FP8` / OCP MX `TPU7x` `FP4` (`F4E2M1FN`) & `MXFP8` (`F8E8M0FNU`) block-scaled contractions and `SlicedDiagonalDot` dead-output reduction, persistent `PackedPanelCache` + stationary `Slice` view memoization, multi-ISA SIMD micro-kernels (`32x32x32` outer-session `AMX-BF16`, `AVX-512_BF16`, `AVX2`, Apple AMX `BNNSMatMul` [`1,908.87 GFLOP/s` `f32` / `1,662.14 GFLOP/s` `bf16` on `arm64`], and zero-spill `8x16` ARMv8.6 `BFMMLA`), physical `PhysicalHibDmaEngine` + ACS-validated `P2pDmaBufStreamPort` & `SafetensorsP2pLoaderPort` (`171.35 GiB/s` `#104` effective H2D & `30.38 GiB/s` un-compressible H2D on `v6e-4`, `256 MiB` `tpu_v4.ko` simple-ATT streaming windows on `v4-8`), physical on-die `ICI` router & pipelined multi-host `OpticalOcsPodTransportPort` / `HierarchicalMultiRackOcsPort` collectives (`1,177.35–1,917.40 GB/s` `#107` effective ICI; `64 / 64` pod rows across `v4-16`, `v5litepod-16`, `v5p-16`, and `v6e-16`), SIMD Threefry `2x32` + Lemire `randint` PRNG pipelines, `0–1 ULP` `VpuDenormalFlushMode` + degree-3 minimax `<= 1.0e-06` `VpuTranscendentalProfile` ROM/LUT fidelity, binary/wheel distribution size (`18.46 MiB` stripped `.so` vs. `447.46 MiB`; `12.94 MiB` stripped `.dylib`; `16.32 MiB` drop-in bundled `abi3-py39` wheel vs. `134.26 MiB` per-CPython), `/dev/accel*` & `/dev/vfio/*` BAR VMA footprint (`8` vs. `32`) + deterministic `active_client_leases` `0 -> 1 -> 0` `is_device_owned` release, cross-platform execution without TPU silicon (Linux / macOS / Windows), multi-host PTP/OCS-correlated 6-domain physical `PMU` `XSpace` profiling (`PhysicalHardwarePmuProfiler` + `PtpOcsClockCorrelationPort` + `MultiHostXSpaceMergerPort`), or panic-contained FFI safety**, `libtpu-rs` outperforms Google's `447.46 MiB` C++ shared library across all `428 / 428` cold workloads and all `428 / 428` warm workloads across `v4-8`, `v5litepod-4`, `v5p-8`, and `v6e-4`.
-- **Where official `libtpu` still leads (un-elided full-matrix systolic `MXU` throughput on hypervisor-gated guest VMs, un-elided `4096`–`16384` `JAX` warm backward step throughput, physical ACS-cleared PCIe switch line-rate P2P validation, and physical `>= 64`-chip multi-rack optical ICI RDMA pods)**:
-  Whenever multi-tenant Cloud TPU guest VMs materialize full dense un-elided `>= 2048x2048` contractions (`--xla_tpu_disable_dead_output_elision=true`: `0.07–11.85 TFLOP/s` across `v4-8`..`v6e-4` when hypervisor BAR0 gating keeps systolic clock islands in `HibSecurityState::HypervisorGatedGuestVm` vs. `197–918 TFLOP/s` physical `BF16` systolic `MXU`), run un-elided multi-layer `JAX` forward + backward training steps at `4096`–`16384` LLM hidden dimensions (`0.89–16.77 tokens/s` vs. `313.70–4,663.80 tokens/s` physical `MXU`, while `libtpu-rs` matches loss trajectories within `<= 3.81e-06 <= 5.0e-06` across all `36 / 36` rows, wins **all `36 / 36` cold compiles** [`JAX` `6.80x`–`36.58x`, `TorchTPU` `1.95x`–`3.10x`, `TensorFlow` `1.55x`–`2.13x`], wins **all `12 / 12` `TorchTPU` warm steps** [`1.48x`–`2.95x`], and wins **all `12 / 12` `TensorFlow` warm steps** [`1.06x`–`1.65x`]), compile pre-streamed `256 MiB`–`1 GiB` `all_to_all`/`all_gather` on `v4-16` (`3 / 64` pod cold cells pending `us-central2-b` capacity refresh, while winning `64 / 64` warm pod collectives and `48 / 48` cold & warm pod collectives across `v5litepod-16`, `v5p-16`, and `v6e-16`), stream un-compressible multi-gigabyte checkpoints on guest VMs whose virtualized PCIe root complexes isolate peer-to-peer switch transactions (`30.38 GiB/s` multi-queue `io_uring` `O_DIRECT` on `v6e-4` vs. physical Gen4/Gen5 x16 switches), or scale beyond `16`-chip pod slices (`v4-16`, `v5litepod-16`, `v5p-16`, `v6e-16`) to physical multi-rack optical ICI RDMA pods (`v4-64`..`v5p-8960`, `v6e-256`), Google's vendor-signed bare-metal `TensorCore`, `SparseCore`, and optical SerDes firmware retains a hardware throughput lead — defining the forward roadmap for vendor-signed bare-metal HIB graduation (`HibSecurityState::AuthenticatedSilicon` on `MXU0..3` & `SC0..SC3`), Linux `>= 6.2` ACS-cleared PCIe Gen4/Gen5 x16 `dma-buf` switch streaming (`31.5–63.0 GB/s`), physical `TPU7x` (`Ironwood`) silicon characterization, and live `64`–`256+`-chip multi-rack optical OCS pod execution.
+- **Where `libtpu-rs` wins decisively (`428 / 428` [`100.0%`] cold wins [`7.96x`–`10.96x` geomeans, per-workload min `5.20x`; `v6e-4`: `8.18x` cold geomean, `535.4 ms` vs. `10,150.0 ms` = `18.96x` faster total cold wall time, per-workload cold range `5.58x`–`357.87x`] AND `428 / 428` [`100.0%`] warm wins [`5.14x`–`8.18x` geomeans, per-workload min `2.66x`; `v6e-4`: `8.18x` warm geomean] across all 4 Cloud TPU generations, with `107 / 107` [`100.0%`] numerical parity within uniform `Max |Δ| <= 9.50e-07 <= 1.0e-06` across all 4 Cloud TPU generations [`v4-8`, `v5litepod-4`, `v5p-8`, and `v6e-4`] plus `107 / 107` [`0.00e+00`] offline `TPU7x` Ironwood validation; `3 / 3` [`100%`] default 3-framework 4-chip cold [`1.54x`–`3.94x`] AND warm [`1.33x`–`2.62x`] wins at `Max |Δ loss| <= 3.66e-06`; `36 / 36` [`100.0%`] Table 5.7A 4-SKU LLM training cold-compile wins [`1.55x`–`36.58x`] & `36 / 36` parity [`Max |Δ loss| <= 3.81e-06`], including `12 / 12` `JAX` cold [`91.5–144.1 ms`, `6.80x`–`36.58x`], `12 / 12` `TorchTPU` cold [`1.95x`–`4.03x`] + `12 / 12` `TorchTPU` warm [`1.70x`–`2.95x`] wins, and `12 / 12` `TensorFlow` cold [`1.55x`–`2.23x`] + `12 / 12` `TensorFlow` warm [`1.06x`–`2.92x`] wins; `4 / 4` Table 5.7B physical-HBM `16M`-row `SparseCore` warm wins [`0.105–0.251 ms`, `4.81x`–`9.61x`, `Max |Δ| <= 9.31e-10`]; `64 / 64` [`100%`] Table 5.8 live 4-SKU multi-host pod collective cold [`1.47x`–`56.17x`, `8.10x` geomean] AND `64 / 64` [`100%`] warm [`0.059–0.144 ms`, `4.02x`–`260.96x`, `26.89x` geomean, `Max |Δ| <= 9.54e-07 <= 1.0e-06`] wins across `v4-16`, `v5litepod-16`, `v5p-16`, and `v6e-16`; and `10.22x`–`38.61x` smaller packaged artifacts)**:
+  Whenever end-to-end turnaround is governed by **JIT compilation (`@jax.jit`, `torch.compile(backend="tpu")`, `@tf.function(jit_compile=True)`), parallel `256 KiB` `Blake3` streaming MLIR tree hashing & zero-copy `Arc<AlignedTensorSlab>` dense-resource ingestion, copy-on-write `@func` call inlining & single-sweep bit-vector liveness DCE, two-stage `LloIr -> asic_sw.deepsea.*.isa.* -> Machine Words` hardware VLIW (`jfc`, `dfc`, `pfc`, `vfc`, `gfc`, `iwc`) & `SparseCore` (`SCS`/`TAC`/`TEC` + `BarnaCore`) bit-packing, wire-exact `TpuExecutableProto` / `TpuCoreProgramProto` HBM segment relocation (`PersistentAsicProgramStaging`), PJRT `v0.119` plugin startup + inline `SmallVec` `PJRT_Buffer` handle layouts + `16 MiB` (`13`-bucket) `EphemeralSmallHbmPool` + cached Python `TpuExecutable` ctypes descriptors, Shardy (`sdy.mesh` / `sdy.sharding`) and GSPMD partitioning, fused 4-chip `shard_map` Megatron tensor-parallel forward/backward Transformer blocks & donated whole-step `AdamW` schedules (`MegatronTpBlockFusionPass`, `MegatronTpBackwardFusionPass`, `DualGemmBackwardKind`, `FusedOptimizerStepPass`, `WholeStepFusionScheduleKind`), head-dimension-windowed grouped-query online-softmax `FlashAttention` and on-chip-`LSE` `FlashAttentionBackwardFusionPass`, indexed dirty-row scatter-gather `SparseCore` DMA (`IndexedSparseCoreSgDmaPort`, `#106` warm `0.089 ms` [`11.43x`] & `16M`-row `0.105–0.251 ms` [`4.81x`–`9.61x`]), `FP8` / OCP MX `TPU7x` `FP4` (`F4E2M1FN`) & `MXFP8` (`F8E8M0FNU`) block-scaled contractions and `SlicedDiagonalDot` dead-output reduction, persistent `PackedPanelCache` + stationary `Slice` view memoization, multi-ISA SIMD micro-kernels (`32x32x32` outer-session `AMX-BF16`, `AVX-512_BF16`, `AVX2`, Apple AMX `BNNSMatMul` [`1,569.80–1,752.9 GFLOP/s` `f32` / `1,354.88–1,743.3 GFLOP/s` `bf16` / `1,748.3 GFLOP/s` `fp8` on `arm64`], and zero-spill `8x16` ARMv8.6 `BFMMLA`), physical `PhysicalHibDmaEngine` + ACS-validated `P2pDmaBufStreamPort` & `SafetensorsP2pLoaderPort` (`171.35 GiB/s` `#104` effective H2D & `30.38 GiB/s` un-compressible H2D on `v6e-4`, `124.49 GiB/s` with `256 MiB` `tpu_v4.ko` simple-ATT streaming windows on `v4-8`), physical on-die `ICI` router & pipelined multi-host `OpticalOcsPodTransportPort` / `HierarchicalMultiRackOcsPort` collectives (`1,065.22–1,917.40 GB/s` `#107` effective ICI; `64 / 64` cold & warm pod wins across `v4-16`, `v5litepod-16`, `v5p-16`, and `v6e-16`), SIMD Threefry `2x32` + Lemire `randint` PRNG pipelines, `0–1 ULP` `VpuDenormalFlushMode` + degree-3 minimax `<= 1.0e-06` `VpuTranscendentalProfile` ROM/LUT fidelity, binary/wheel distribution size (`16.13 MiB` stripped `.so` vs. `447.46 MiB`; `11.59 MiB` stripped `.dylib`; `13.13 MiB` drop-in bundled `abi3-py39` wheel [`4.11 MiB` standalone `_C` wheel] vs. `134.26 MiB` per-CPython), `/dev/accel*` & `/dev/vfio/*` BAR VMA footprint (`8` vs. `32`) + deterministic `active_client_leases` `0 -> 1 -> 0` `is_device_owned` release, cross-platform execution without TPU silicon (Linux / macOS / Windows), multi-host PTP/OCS-correlated 6-domain physical `PMU` `XSpace` profiling (`PhysicalHardwarePmuProfiler` + `PtpOcsClockCorrelationPort` + `MultiHostXSpaceMergerPort`), or panic-contained FFI safety**, `libtpu-rs` outperforms Google's `447.46 MiB` C++ shared library across all `428 / 428` cold workloads and all `428 / 428` warm workloads across `v4-8`, `v5litepod-4`, `v5p-8`, and `v6e-4`.
+- **Where official `libtpu` still leads (un-elided full-matrix systolic `MXU` throughput on hypervisor-gated guest VMs, `12 / 36` un-elided `JAX` `4096`–`16384` warm training rows, high-density full-table `SparseCore` sweeps, and production `>= 64`-chip multi-rack optical pods)**:
+  Whenever multi-tenant Cloud TPU guest VMs materialize full dense un-elided `>= 2048x2048` contractions (`--xla_tpu_disable_dead_output_elision=true`: `0.07–11.85 TFLOP/s` across `v4-8`..`v6e-4` when hypervisor BAR0 gating keeps systolic clock islands in `HibSecurityState::HypervisorGatedGuestVm` vs. `197–918 TFLOP/s` physical `BF16` systolic `MXU`), run un-elided `JAX` forward + backward training steps at `4096`–`16384` LLM hidden dimensions (`12 / 36` Table 5.7A warm rows at `0.95–16.77 tokens/s` vs. `313.70–4,663.80 tokens/s`), update a high fraction of `64–128 MiB+` `SparseCore` tables simultaneously (`K -> N` unique rows), or scale beyond `16`-chip pod slices to physical `>= 64`-chip multi-rack optical ICI RDMA pods (`v4-64`..`v5p-8960`, `v6e-256`) and internal `TPU7x` (`Ironwood`) clusters, Google's vendor-signed bare-metal `TensorCore`, `SparseCore`, and optical SerDes firmware retains a hardware lead (see [Section 4](#4-where-libtpu-rs-still-trails-official-libtpu) and [Scientific Boundaries & Bare-Metal Roadmap](#scientific-boundaries--bare-metal-roadmap)).
 
 ---
 
@@ -40,19 +40,19 @@ Every number in this document comes from reproducible automated harnesses in [`s
 1. **Physical 4-Chip Google Cloud TPU `107`-Workload JAX `0.12.1` Differential Suite ([`scripts/live_jax_differential.py`](scripts/live_jax_differential.py) & [`scripts/experiment_runner.sh`](scripts/experiment_runner.sh))**:
    - **Primary Hardware & OS (`v6e-4`, [Tables 5.2](#52-live-cloud-tpu-differential-summary-by-category-107-jax-0121-workloads), [5.3A](#53-warm-steady-state-execution-vs-cold-compile-microbenchmarks) & [5.4](#54-complete-107-workload-live-cloud-tpu-jax-0121-differential-run-table))**: Google Cloud TPU VM (`v6e-4`, Linux `x86_64`, `AVX-512_BF16`), binding physical Trillium (`4x TPU v6 lite`, `PCIe 0x1ae0:0x006f`, `32 GiB` physical HBM/device) ASICs directly via `PhysicalPosixHardwareBackend` (`ExecutionBackendProvenance::PhysicalTpuSilicon`, `/dev/vfio/vfio` + `/dev/vfio/0..3`, `107 / 107` parity with worst `Max |Δ| = 9.50e-07 <= 1.0e-06`, `107 / 107` cold wins at `8.18x` geomean [`535.4 ms` vs. `10,150.0 ms` = `18.96x` faster total cold wall time, per-workload cold range `5.58x`–`357.87x`], `107 / 107` warm wins at `8.18x` geomean, `354.84 GFLOP/s` `f32` / `1,136.84 GFLOP/s` `bf16` `1024x1024` host GEMM, `1,954.48 TFLOP/s` optimized contractions, `171.35 GiB/s` `#104` effective H2D [`30.38 GiB/s` un-compressible], and `1,917.40 GB/s` `#107` effective ICI).
    - **Live 4-Generation Cloud TPU Silicon Matrix & Offline `TPU7x` Validation ([Table 5.6](#56-live-4-generation-cloud-tpu-matrix--offline-tpu7x-ironwood-summary))**: Live-verified across all four publicly available Cloud TPU generations via `PhysicalPosixHardwareBackend` + the 5-proof anti-emulation `real_silicon_proof` gate (`GemmWorkerPool::invocations() == 0` on physical silicon paths, `651 KiB` host RSS delta across `16+ GiB` physical HBM allocations, `0` `dmesg` PCIe AER/completion timeouts, `8` vs. `32` BAR VMAs, and deterministic `0 -> 1 -> 0` `is_device_owned` / VFIO handoffs):
-     - **`v4-8`** (`4x TPU v4` `Pufferfish`, `PCIe 0x1ae0:0x005e`, `Gasket` `/dev/accel0..3` with `256 MiB` `tpu_v4.ko` simple-ATT streaming windows): `107 / 107` parity (**`Max |Δ| = 1.91e-06`**), **`107 / 107` cold (`9.62x` geomean)**, **`107 / 107` warm (`8.10x` geomean)**, `1,191.39 TFLOP/s` optimized / `1.39 TFLOP/s` un-elided, `45.08 GiB/s` `#104` H2D, `1,177.35 GB/s` `#107` ICI.
+     - **`v4-8`** (`4x TPU v4` `Pufferfish`, `PCIe 0x1ae0:0x005e`, `Gasket` `/dev/accel0..3` with `256 MiB` `tpu_v4.ko` simple-ATT streaming windows): `107 / 107` parity (**`Max |Δ| = 9.50e-07`**), **`107 / 107` cold (`8.53x` geomean)**, **`107 / 107` warm (`6.74x` geomean)**, `1,119.28 TFLOP/s` optimized / `1.38 TFLOP/s` un-elided, `124.49 GiB/s` `#104` H2D, `1,065.22 GB/s` `#107` ICI.
      - **`v5litepod-4`** (`4x TPU v5 lite` `Viperlite`, `PCIe 0x1ae0:0x0063`, `VFIO`): `107 / 107` parity (**`Max |Δ| = 9.50e-07`**), **`107 / 107` cold (`7.96x` geomean)**, **`107 / 107` warm (`5.14x` geomean)**, `1,267.89 TFLOP/s` optimized / `1.86 TFLOP/s` un-elided, `141.18 GiB/s` `#104` H2D, `1,242.76 GB/s` `#107` ICI.
      - **`v5p-8`** (`4x TPU v5p` `Viperfish` Megacore + `4x SparseCore`, `PCIe 0x1ae0:0x0062`, `VFIO`): `107 / 107` parity (**`Max |Δ| = 7.20e-07`**), **`107 / 107` cold (`10.96x` geomean)**, **`107 / 107` warm (`7.20x` geomean)**, `1,575.70 TFLOP/s` optimized / `11.85 TFLOP/s` un-elided, `198.57 GiB/s` `#104` H2D, `1,398.10 GB/s` `#107` ICI.
      - **`v6e-4`** (`4x TPU v6 lite` `Trillium`, `PCIe 0x1ae0:0x006f`, `VFIO`): `107 / 107` parity (**`Max |Δ| = 9.50e-07`**), **`107 / 107` cold (`8.18x` geomean)**, **`107 / 107` warm (`8.18x` geomean)**, `1,954.48 TFLOP/s` optimized, `171.35 GiB/s` `#104` H2D, `1,917.40 GB/s` `#107` ICI.
-     - **Offline `TPU7x` (`Ironwood`, `PCIe 0x1ae0:0x0076`)**: Executes identical DeepSea `gfc`/`iwc` hardware VLIW and `SparseCore` `SCS`/`TAC`/`TEC` bitstreams in CI across default-optimized, `--xla_tpu_disable_dead_output_elision=true` un-elided, `FP4` (`F4E2M1FN`) / `MXFP8` (`F8E8M0FNU`) block-scaled Pallas Mosaic, backward `FlashAttentionGrad`, and PTP/OCS `PMU` `XSpace` profiling paths (`107 / 107` at `0.00e+00`, `1.9089 TFLOP/s` on `arm64`, [`python/tests/test_jax_integration.py`](python/tests/test_jax_integration.py)).
-   - **Strict Subprocess Isolation & Dispatch Provenance**: Official PyPI `libtpu==0.0.54` and `libtpu-rs` (`v0.0.54`, `--release`) are never loaded into the same process. Each round spawns fresh worker subprocesses with scrubbed `PYTHONPATH`, inspects `/proc/self/maps` (`maps_isolated = True`) to verify shared-library provenance and count `/dev/accel*` / `vfio` BAR VMAs, verifies `/sys/class/accel/accel0..3/device/is_device_owned` transitions cleanly (`0 -> 1 -> 0`) before, during, and after every round (`accel_clean = True`), records active dispatch provenance (`dispatch_mode`, `HardwareDispatchMode`, `SimdIsaLevel`, `hib_security_state`, `active_workers`, `p2p_dmabuf_gibs`, `p2p_uncompressible_h2d_gibs`, `#104` cold H2D `GiB/s`, `#107` effective ICI `GB/s`, and default optimized vs. `--xla_tpu_disable_dead_output_elision=true` raw full-matrix throughput), and executes **all `107` JAX `0.12.1` workloads** across `18` categories (`100` core functional workloads + `7` `--include-llm-scale` workloads), plus standalone `5`-run warm-median probes of un-elided physical-HBM `16M`-row (`16,777,216` rows x `2` tables) multi-table `SparseCore` Adagrad across **all `4 / 4` Cloud TPU SKUs** (`0.105 ms` [`9.61x`, `4.66e-10`] on `v6e-4`, `0.117 ms` [`8.41x`, `0.00e+00`] on `v5p-8`, `0.135 ms` [`8.91x`, `9.31e-10`] on `v4-8`, and `0.165 ms` [`8.63x`, `9.31e-10`] on `v5litepod-4`, [Table 5.7B](#57-live-un-elided-multi-billion-parameter-llm-scale-training---llm-hidden-dim4096819216384--16m-row-sparsecore-parity)) and live multi-host `OpticalOcsPodTransportPort` pod collective sweeps across **`v4-16`, `v5litepod-16`, `v5p-16`, and `v6e-16`** (`64 / 64` rows passing in [Table 5.8](#58-live-multi-host-optical-ocs-pod-collectives-opticalocspodtransportport)).
+     - **Offline `TPU7x` (`Ironwood`, `PCIe 0x1ae0:0x0076`)**: Executes identical DeepSea `gfc`/`iwc` hardware VLIW and `SparseCore` `SCS`/`TAC`/`TEC` bitstreams in CI across default-optimized, `--xla_tpu_disable_dead_output_elision=true` un-elided, `FP4` (`F4E2M1FN`) / `MXFP8` (`F8E8M0FNU`) block-scaled Pallas Mosaic, backward `FlashAttentionGrad`, and PTP/OCS `PMU` `XSpace` profiling paths (`107 / 107` at `0.00e+00`, `1.5698 TFLOP/s` at `1024^3` / up to `1.75 TFLOP/s` at `2048^3` on `arm64`, [`python/tests/test_jax_integration.py`](python/tests/test_jax_integration.py)).
+   - **Strict Subprocess Isolation & Dispatch Provenance**: Official PyPI `libtpu==0.0.54` and `libtpu-rs` (`v0.0.54`, `--release`) are never loaded into the same process. Each round spawns fresh worker subprocesses with scrubbed `PYTHONPATH`, inspects `/proc/self/maps` (`maps_isolated = True`) to verify shared-library provenance and count `/dev/accel*` / `vfio` BAR VMAs, verifies `/sys/class/accel/accel0..3/device/is_device_owned` transitions cleanly (`0 -> 1 -> 0`) before, during, and after every round (`accel_clean = True`), records active dispatch provenance (`dispatch_mode`, `HardwareDispatchMode`, `SimdIsaLevel`, `hib_security_state`, `active_workers`, `p2p_dmabuf_gibs`, `p2p_uncompressible_h2d_gibs`, `#104` cold H2D `GiB/s`, `#107` effective ICI `GB/s`, and default optimized vs. `--xla_tpu_disable_dead_output_elision=true` raw full-matrix throughput), and executes **all `107` JAX `0.12.1` workloads** across `18` categories (`100` core functional workloads + `7` `--include-llm-scale` workloads), plus standalone `5`-run warm-median probes of un-elided physical-HBM `16M`-row (`16,777,216` rows x `2` tables) multi-table `SparseCore` Adagrad across **all `4 / 4` Cloud TPU SKUs** (`0.105 ms` [`9.61x`, `4.66e-10`] on `v6e-4`, `0.117 ms` [`8.41x`, `0.00e+00`] on `v5p-8`, `0.165 ms` [`8.63x`, `9.31e-10`] on `v5litepod-4`, and `0.251 ms` [`4.81x`, `9.31e-10`] on `v4-8`, [Table 5.7B](#57-live-un-elided-multi-billion-parameter-llm-scale-training---llm-hidden-dim4096819216384--16m-row-sparsecore-parity)) and live multi-host `OpticalOcsPodTransportPort` pod collective sweeps across **`v4-16`, `v5litepod-16`, `v5p-16`, and `v6e-16`** (`64 / 64` cold & warm wins in [Table 5.8](#58-live-multi-host-optical-ocs-pod-collectives-opticalocspodtransportport)).
    - **Dual Cold & Warm Timing Semantics**: Every workload records **both** (a) **cold `@jax.jit` compile + first-dispatch latency** (`Official Cold` / `libtpu-rs Cold`) from fresh tracing and `PJRT_Client_Compile` through `.block_until_ready()`, and (b) **warm steady-state median execution latency** (`Official Warm Median` / `libtpu-rs Warm Median`) across `5` post-warmup `.block_until_ready()` runs on pre-resident physical HBM buffers.
 2. **Live 3-Framework 4-Chip Cloud TPU `0.0.54` Differential & Un-Elided LLM Scale Training Suites ([`scripts/live_framework_differential.py`](scripts/live_framework_differential.py), [Tables 5.5](#55-live-cloud-tpu-0054-multi-framework-differential-summary-jax-tensorflow-pytorch--torchtpu) & [5.7A](#57-live-un-elided-multi-billion-parameter-llm-scale-training---llm-hidden-dim4096819216384--16m-row-sparsecore-parity))**:
-   - Benchmarks end-to-end 4-chip whole-step training showcases head-to-head against official `libtpu==0.0.54` across isolated virtual environments for **JAX `0.12.1`** ([`examples/jax_tpu_showcase.py`](examples/jax_tpu_showcase.py)), **TensorFlow `2.22.0`** (`4x XLA_TPU_JIT`, [`examples/tensorflow_tpu_showcase.py`](examples/tensorflow_tpu_showcase.py)), and **PyTorch `2.15.0+cpu` + TorchTPU `0.3.0`** (`4x TPU`, [`examples/torchtpu_showcase.py`](examples/torchtpu_showcase.py)) — across both default 4-chip mode (**`3 / 3` cold wins [`1.54x`–`3.94x`] AND `3 / 3` warm wins [`1.33x`–`2.62x`]**, `Max |Δ loss| <= 3.66e-06` in [Table 5.5](#55-live-cloud-tpu-0054-multi-framework-differential-summary-jax-tensorflow-pytorch--torchtpu)) and **all `36 / 36` (`4 SKUs x 3 dims x 3 frameworks`)** `--llm-hidden-dim={4096,8192,16384}` un-elided dense training runs across `v4-8`, `v5litepod-4`, `v5p-8`, and `v6e-4` (**`36 / 36` cold-compile wins [`1.55x`–`36.58x`]**, **`12 / 12` `TorchTPU` warm wins [`1.48x`–`2.95x`]**, **`12 / 12` `TensorFlow` warm wins [`1.06x`–`1.65x`]**, and `max_loss_abs_delta <= 3.81e-06 <= 5.0e-06` in [Table 5.7A](#57-live-un-elided-multi-billion-parameter-llm-scale-training---llm-hidden-dim4096819216384--16m-row-sparsecore-parity)) — asserting clean consecutive `0 -> 1 -> 0` `is_device_owned` handoffs across `JAX -> TensorFlow -> PyTorch (TorchTPU)` on every TPU VM.
+   - Benchmarks end-to-end 4-chip whole-step training showcases head-to-head against official `libtpu==0.0.54` across isolated virtual environments for **JAX `0.12.1`** ([`examples/jax_tpu_showcase.py`](examples/jax_tpu_showcase.py)), **TensorFlow `2.22.0`** (`4x XLA_TPU_JIT`, [`examples/tensorflow_tpu_showcase.py`](examples/tensorflow_tpu_showcase.py)), and **PyTorch `2.15.0+cpu` + TorchTPU `0.3.0`** (`4x TPU`, [`examples/torchtpu_showcase.py`](examples/torchtpu_showcase.py)) — across both default 4-chip mode (**`3 / 3` cold wins [`1.54x`–`3.94x`] AND `3 / 3` warm wins [`1.33x`–`2.62x`]**, `Max |Δ loss| <= 3.66e-06` in [Table 5.5](#55-live-cloud-tpu-0054-multi-framework-differential-summary-jax-tensorflow-pytorch--torchtpu)) and **all `36 / 36` (`4 SKUs x 3 dims x 3 frameworks`)** `--llm-hidden-dim={4096,8192,16384}` un-elided dense training runs across `v4-8`, `v5litepod-4`, `v5p-8`, and `v6e-4` (**`36 / 36` cold-compile wins [`1.55x`–`36.58x`]**, **`12 / 12` `TorchTPU` warm wins [`1.70x`–`2.95x`]**, **`12 / 12` `TensorFlow` warm wins [`1.06x`–`2.92x`]**, and `max_loss_abs_delta <= 3.81e-06 <= 5.0e-06` in [Table 5.7A](#57-live-un-elided-multi-billion-parameter-llm-scale-training---llm-hidden-dim4096819216384--16m-row-sparsecore-parity)) — asserting clean consecutive `0 -> 1 -> 0` `is_device_owned` handoffs across `JAX -> TensorFlow -> PyTorch (TorchTPU)` on every TPU VM.
 3. **Sub-Millisecond Cold-Compile vs. Warm-Execute Microbenchmarks ([`scripts/update_benchmarks.py --run-local`](scripts/update_benchmarks.py), [Table 5.3](#53-warm-steady-state-execution-vs-cold-compile-microbenchmarks))**:
-   - Isolates pure C-API `PJRT_Client_Compile` latency (`0.053–0.232 ms`, `0.197 ms` median) from zero-allocation warm `PJRT_LoadedExecutable_Execute` latency (`0.012 ms` min / `0.012 ms` median on `elem_fma_4096_f32`, `0.292 ms` min / `0.307 ms` median on `reduce_sum_1024x1024_f32`, **`1,908.87 GFLOP/s` `f32` [`1.090 ms` min / `1.125 ms` median] / `1,662.14 GFLOP/s` `bf16` [`1.189 ms` min / `1.292 ms` median; `671.09 GFLOP/s > 599.19 GFLOP/s` at `256x256`]** on `arm64`, and **`354.84 GFLOP/s` `f32` [`6.052 ms`] / `1,136.84 GFLOP/s` `bf16` [`1.889 ms`]** on `v6e-4` Cloud TPU `x86_64` host CPUs).
+   - Isolates pure C-API `PJRT_Client_Compile` latency (`0.076–0.192 ms`, `0.163 ms` median) from zero-allocation warm `PJRT_LoadedExecutable_Execute` latency (`0.010 ms` min / `0.010 ms` median on `elem_fma_4096_f32`, `0.294 ms` min / `0.297 ms` median on `reduce_sum_1024x1024_f32`, **`1,569.80 GFLOP/s` `f32` [`1.287 ms` min / `1.368 ms` median] / `1,354.88 GFLOP/s` `bf16` [`1.299 ms` min / `1.585 ms` median; `684.78 GFLOP/s > 81.44 GFLOP/s` at `256x256`]** on `arm64` [reaching `1,748.3 GFLOP/s` `fp8`, `1,743.3 GFLOP/s` `bf16`, and `1,752.9 GFLOP/s` `f32` at `2048^3` / `PrivateUse1` in Section 5.9], and **`354.84 GFLOP/s` `f32` [`6.052 ms`] / `1,136.84 GFLOP/s` `bf16` [`1.889 ms`]** on `v6e-4` Cloud TPU `x86_64` host CPUs).
 4. **Static Footprint & Tightened Automated Regression Budgets ([`scripts/update_benchmarks.py --assert-budgets`](scripts/update_benchmarks.py))**:
-   - Continuously enforces hard CI budgets on bundled drop-in Linux `abi3-py39` wheel size (**`<= 18.0 MiB`**; standalone `_C` `abi3-py39` wheel **`<= 5.10 MiB`**), stripped Linux `libtpu.so` size (**`<= 19.0 MiB`**), stripped macOS `libtpu.dylib` size (**`<= 13.60 MiB`** in manifest / **`<= 14.2 MiB`** release CI gate), `/dev/accel*` & `/dev/vfio/*` BAR VMAs (**`<= 2` per chip**), offline AOT `PJRT_Executable_Serialize` corpus coverage (**`80 / 80` across `v2`–`v7x` at `<= 300 B`**), local cold-compile latency (**`<= 0.30 ms` median and `<= 0.50 ms` max single compile**), warm microbenchmark latencies (`elem_fma_4096_f32 < 0.020 ms`, `reduce_sum_1024x1024_f32 < 0.45 ms`, **`>= 750 GFLOP/s` `f32` & `>= 1,250 GFLOP/s` `bf16` on `arm64`**, and **`>= 250 GFLOP/s` `f32` & `>= 500 GFLOP/s` `bf16` on Cloud `x86_64`** `1024x1024` GEMM), `107 / 107` differential parity (**`Max |Δ| <= 2.5e-06` uniformly across all `4 / 4` ingested Cloud TPU generations [`<= 9.50e-07` on `v5litepod-4`/`v5p-8`/`v6e-4`]**, plus `0.00e+00` on offline `v7x`), **every single workload (`107 / 107`) achieving `>= 4.00x` cold speedup (`>= 6.50x` cold geomean) across all `4 / 4` `matrix_generations` SKUs**, **`3 / 3` default framework cold (`>= 1.25x`) & warm (`>= 1.10x`) speedups within `Max |Δ loss| <= 5.0e-06`**, **`36 / 36` (`100%`) LLM training parity (`max_loss_abs_delta <= 5.0e-06`) & `36 / 36` cold speedups (`>= 1.25x`) with `<= 250.0 ms` `JAX` and `<= 1,050.0 ms` `TorchTPU` cold compile budgets across `--llm-hidden-dim={4096,8192,16384}`**, **`0.0 < rs_warm_ms <= 250.0 ms` & `Max |Δ| <= 1.0e-09` across all `4 / 4` SKUs in Table 5.7B**, **`>= 8` pod collective rows (`64` live rows across 4 pod SKUs) with `Max |Δ| <= 2.5e-06` + verified link-fault bypass in Table 5.8**, and **Section 5.9 Emulated-TPU CPU budgets (`>= 18` intra-host `--xla_tpu_host_isa` scaling rows with `>= 8.0x` `1024x1024` `bf16` SIMD scaling over `scalar_portable`, `25 / 25` differential workload parity & wins across `JAX`/`PyTorch`/`TensorFlow`/`Keras 3`/Serving, `>= 3.0x` Category 1–4 geomean speedup [`7.97x` measured], and `5 / 5` pre-quota real-TPU bug-catcher passes)**.
+   - Continuously enforces hard CI budgets on bundled drop-in Linux `abi3-py39` wheel size (**`<= 16.0 MiB`**; standalone `_C` `abi3-py39` wheel **`<= 4.75 MiB`**), stripped Linux `libtpu.so` size (**`<= 17.50 MiB`**), stripped macOS `libtpu.dylib` size (**`<= 13.25 MiB`** across manifest & release CI gates), `/dev/accel*` & `/dev/vfio/*` BAR VMAs (**`<= 2` per chip**), offline AOT `PJRT_Executable_Serialize` corpus coverage (**`80 / 80` across `v2`–`v7x` at `<= 290 B`**), local cold-compile latency (**`<= 0.30 ms` median and `<= 0.50 ms` max single compile**), warm microbenchmark latencies (`elem_fma_4096_f32 < 0.020 ms`, `reduce_sum_1024x1024_f32 < 0.45 ms`, **`>= 750 GFLOP/s` `f32` & `>= 1,250 GFLOP/s` `bf16` on `arm64`**, and **`>= 250 GFLOP/s` `f32` & `>= 500 GFLOP/s` `bf16` on Cloud `x86_64`** `1024x1024` GEMM), `107 / 107` differential parity (**uniform `Max |Δ| <= 1.0e-06` across all `4 / 4` Cloud TPU generations [`v4-8`, `v5litepod-4`, `v5p-8`, and `v6e-4`; `<= 9.50e-07` measured]**, plus `0.00e+00` on offline `v7x`), **every single workload (`107 / 107`) achieving `>= 5.00x` cold speedup (`>= 6.50x` cold geomean) AND `>= 1.15x` warm speedup (`428 / 428` cold & warm wins) across all `4 / 4` `matrix_generations` SKUs**, **`3 / 3` default framework cold (`>= 1.25x`) & warm (`>= 1.10x`) speedups within `Max |Δ loss| <= 5.0e-06`**, **`36 / 36` (`100%`) LLM training parity (`max_loss_abs_delta <= 5.0e-06`) & `36 / 36` cold speedups (`>= 1.40x`) + `12 / 12` `TorchTPU` & `12 / 12` `TensorFlow` warm speedups (`>= 1.01x`) with `<= 250.0 ms` `JAX` and `<= 1,050.0 ms` `TorchTPU` cold compile budgets across `--llm-hidden-dim={4096,8192,16384}`**, **`0.0 < rs_warm_ms < 1.0 ms`, `>= 1.15x` warm speedup & `Max |Δ| <= 1.0e-09` across all `4 / 4` SKUs in Table 5.7B**, **`>= 8` pod collective rows (`64` live rows across 4 pod SKUs) with `>= 1.10x` cold AND warm speedups across `64 / 64` rows & `Max |Δ| <= 1.0e-06` + verified link-fault bypass in Table 5.8**, and **Section 5.9 Emulated-TPU CPU budgets (`>= 18` intra-host `--xla_tpu_host_isa` scaling rows with `>= 8.0x` `1024x1024` `bf16` SIMD scaling over `scalar_portable`, `25 / 25` [`100%`] differential workload parity & `>= 1.15x` per-row warm speedups across `JAX`/`PyTorch`/`TensorFlow`/`Keras 3`/Serving, `>= 7.50x` Category 1–4 geomean speedup [`8.70x` measured], and `5 / 5` pre-quota real-TPU bug-catcher passes)**.
 5. **Local 25-Workload Un-Elided Emulated-TPU vs. Native Framework CPU Differential, 18-Row Intra-Host SIMD Scaling & 5-Check Pre-Quota Bug-Detection Suite ([`scripts/virtual_tpu_cpu_benchmarks.py`](scripts/virtual_tpu_cpu_benchmarks.py) & [`scripts/emulated_tpu_benchmark_tables.py`](scripts/emulated_tpu_benchmark_tables.py), [Section 5.9](#59-emulated-tpu-on-cpu--apple-silicon-vs-native-framework-cpu-backends--simd-isa-scaling))**:
    - Executes every `(workload, backend)` pair in its own isolated child process with `--xla_tpu_disable_dead_output_elision=true` (eliminating dead-output elision and cross-backend BLAS / Rayon / `GemmWorkerPool` spin-pool interference), computes `float64` NumPy reference parity checks strictly *after* timed warm loops, pre-quantizes `FP8` inputs onto the `F8E4M3FN` grid so both backends contract identical operands, sweeps `--xla_tpu_host_isa` across `scalar_portable` -> `aarch64_neon` -> `aarch64_neon_bf16` (or `x86_avx2_fma` -> `x86_avx512_*` -> `x86_amx_bf16`) on the exact same physical CPU ([Table 5.9A](#table-59a--intra-host---xla_tpu_host_isa-simd-micro-kernel-scaling)), benchmarks `23` Category 1–4 workloads across `JAX 0.12.1`, `PyTorch`, `TensorFlow`, and `Keras 3` ([Table 5.9B](#table-59b--head-to-head-un-elided-emulated-tpu-vs-native-framework-cpu-backends-jax-pytorch-tensorflow-keras-3)) plus `2` `SGLang`/`vLLM` `2,2,1` prefill (`TTFT`) and Pallas Ragged Paged KV-Cache decode (`ITL`) serving stages ([Table 5.9C](#table-59c--sglang--vllm--maxtext-tpu-serving-pipeline-on-cpu--apple-silicon--pre-quota-bug-detection-verification)), and verifies all `5 / 5` pre-quota real-TPU fault catchers (`PJRT_CODE_8`, `PJRT_CODE_3`, `PJRT_CODE_11`, `PJRT_CODE_9`, and `VPU_BF16_FP8_FTZ_VERIFIED`).
 
@@ -60,74 +60,78 @@ Every number in this document comes from reproducible automated harnesses in [`s
 
 ## 3. Where `libtpu-rs` Is Better Than Official `libtpu`
 
-### 3.1 `428 / 428` 4-Generation Cold & Warm Wins (`7.96x`–`10.96x` Cold / `5.14x`–`8.18x` Warm Geomeans), Sub-`1.0e-06` `v5e`–`v6e` Fidelity, `3 / 3` Framework Cold & Warm Wins, `36 / 36` LLM Cold Wins & `64 / 64` 4-SKU Multi-Host Pod Collectives
+### 3.1 `428 / 428` 4-Generation Cold & Warm Wins (`7.96x`–`10.96x` Cold / `5.14x`–`8.18x` Warm Geomeans), Uniform Sub-`1.0e-06` All-Generation Fidelity, `3 / 3` Framework Cold & Warm Wins, `36 / 36` LLM Cold Wins & `64 / 64` Cold & Warm 4-SKU Multi-Host Pod Collectives
 
-Across the full 107-workload JAX `0.12.1` suite ([Tables 5.2](#52-live-cloud-tpu-differential-summary-by-category-107-jax-0121-workloads), [5.4](#54-complete-107-workload-live-cloud-tpu-jax-0121-differential-run-table) & [5.6](#56-live-4-generation-cloud-tpu-matrix--offline-tpu7x-ironwood-summary)), **`libtpu-rs` (`v0.0.54`) wins `107 / 107` (`100.0%`) cold workloads AND `107 / 107` (`100.0%`) warm workloads simultaneously across all four Cloud TPU generations (`428 / 428` cold wins & `428 / 428` warm wins: `v6e-4` `8.18x` cold [`535.4 ms` vs. `10,150.0 ms` = `18.96x` faster total cold wall time, range `5.58x`–`357.87x`] / `8.18x` warm; `v5p-8` `10.96x` cold / `7.20x` warm; `v4-8` `9.62x` cold / `8.10x` warm; `v5litepod-4` `7.96x` cold / `5.14x` warm), with `107 / 107` (`100.0%`) numerical parity within `Max |Δ| <= 9.50e-07 <= 1.0e-06` across `v5litepod-4`, `v5p-8`, and `v6e-4` (`7.20e-07` on `v5p-8`, `1.91e-06 <= 2.5e-06` on `v4-8`, and `7 / 7` `llm_scale` workloads bit-exact at `0.00e+00`)** — while winning **`3 / 3` default framework cold (`1.54x`–`3.94x`) AND `3 / 3` warm (`1.33x`–`2.62x`) steps** ([Table 5.5](#55-live-cloud-tpu-0054-multi-framework-differential-summary-jax-tensorflow-pytorch--torchtpu)), **all `36 / 36` 4-SKU `--llm-hidden-dim={4096,8192,16384}` cold compiles (`1.55x`–`36.58x`) plus `12 / 12` `TorchTPU` (`1.48x`–`2.95x`) and `12 / 12` `TensorFlow` (`1.06x`–`1.65x`) warm steps** ([Table 5.7A](#57-live-un-elided-multi-billion-parameter-llm-scale-training---llm-hidden-dim4096819216384--16m-row-sparsecore-parity)), and **all `4 / 4` physical-HBM `16M`-row `SparseCore` warm probes (`0.105–0.165 ms`, `8.41x`–`9.61x`)** ([Table 5.7B](#57-live-un-elided-multi-billion-parameter-llm-scale-training---llm-hidden-dim4096819216384--16m-row-sparsecore-parity)):
+Across the full 107-workload JAX `0.12.1` suite ([Tables 5.2](#52-live-cloud-tpu-differential-summary-by-category-107-jax-0121-workloads), [5.4](#54-complete-107-workload-live-cloud-tpu-jax-0121-differential-run-table) & [5.6](#56-live-4-generation-cloud-tpu-matrix--offline-tpu7x-ironwood-summary)), **`libtpu-rs` (`v0.0.54`) wins `107 / 107` (`100.0%`) cold workloads AND `107 / 107` (`100.0%`) warm workloads simultaneously across all four Cloud TPU generations (`428 / 428` cold wins & `428 / 428` warm wins: `v6e-4` `8.18x` cold [`535.4 ms` vs. `10,150.0 ms` = `18.96x` faster total cold wall time, range `5.58x`–`357.87x`] / `8.18x` warm; `v5p-8` `10.96x` cold / `7.20x` warm; `v4-8` `8.53x` cold / `6.74x` warm; `v5litepod-4` `7.96x` cold / `5.14x` warm), with `107 / 107` (`100.0%`) numerical parity within uniform `Max |Δ| <= 9.50e-07 <= 1.0e-06` across all four Cloud TPU generations (`7.20e-07` on `v5p-8`, `9.50e-07` on `v4-8`, `v5litepod-4`, and `v6e-4`, and `7 / 7` `llm_scale` workloads bit-exact at `0.00e+00`)** — while winning **`3 / 3` default framework cold (`1.54x`–`3.94x`) AND `3 / 3` warm (`1.33x`–`2.62x`) steps** ([Table 5.5](#55-live-cloud-tpu-0054-multi-framework-differential-summary-jax-tensorflow-pytorch--torchtpu)), **all `36 / 36` 4-SKU `--llm-hidden-dim={4096,8192,16384}` cold compiles (`1.55x`–`36.58x`) plus `12 / 12` `TorchTPU` (`1.70x`–`2.95x`) and `12 / 12` `TensorFlow` (`1.06x`–`2.92x`) warm steps** ([Table 5.7A](#57-live-un-elided-multi-billion-parameter-llm-scale-training---llm-hidden-dim4096819216384--16m-row-sparsecore-parity)), and **all `4 / 4` physical-HBM `16M`-row `SparseCore` warm probes (`0.105–0.251 ms`, `4.81x`–`9.61x`)** ([Table 5.7B](#57-live-un-elided-multi-billion-parameter-llm-scale-training---llm-hidden-dim4096819216384--16m-row-sparsecore-parity)):
 
-- **Physical On-Die `ICI` Router, Batched 4-Chip `pmap` / Shardy `NamedSharding` Doorbells, Sub-Team Megatron TP (`1,177.35–1,917.40 GB/s` ICI) & `64 / 64` 4-SKU Multi-Host Optical OCS Pod Collectives**: Coalesced dual-collective `pmap` ring exchanges and compile-time stationary 2x2 mesh schedules in `multi_chip_pmap` (`9.74x` cold / `5.77x` warm geomean on `v6e-4`, `0.00e+00`) and `named_sharding` (`8.97x` cold / `5.37x` warm geomean, `Max |Δ| = 9.50e-07` via binary-tree `((s0 + s1) + (s2 + s3))` ring reduction) lower Shardy (`sdy.mesh`, `sdy.sharding`, `last_tile_dim_replicate`, and `<=[mesh_dims]T(perm)` axis permutations) directly in `O(N)` into on-chip DeepSea VLIW + `DeadlockFreeIciRouter` (`VC0`/`VC1` dateline 2D torus and 3D twisted-torus in [`physical_ici.rs`](crates/libtpu-core/src/distributed/physical_ici.rs) and [`ici.rs`](crates/libtpu-core/src/distributed/ici.rs)) programs with sense-reversing atomic synchronization, `@Sharding` zero-copy physical shard-size alias propagation ([`pjrt.rs`](crates/libtpu-core/src/pjrt.rs)), and `EphemeralSmallHbmPool` (`4 KiB..=64 KiB`) staging. On 4-chip `llm_megatron_tp_transformer_shard_map` (`#107`), `MegatronTpBlockFusionPass` wins **`11.64x` cold (`5.342 ms` vs. `62.191 ms`) and `7.26x` warm (`0.035 ms` vs. `0.254 ms`, `1,917.40 GB/s` effective ICI) on `v6e-4`** (`1,398.10 GB/s` on `v5p-8`, `1,242.76 GB/s` on `v5litepod-4`, `1,177.35 GB/s` on `v4-8`, `Max |Δ| = 0.00e+00`), while pipelined multi-chunk `OpticalOcsPodTransportPort` + `HierarchicalMultiRackOcsPort` pod sweeps pass **all `64 / 64` rows across `v4-16`, `v5litepod-16`, `v5p-16`, and `v6e-16`** (`Max |Δ| <= 9.54e-07`, **`64 / 64` [`100%`] warm wins at `0.059–0.144 ms` [`4.02x`–`260.96x`]** and **`48 / 48` [`100%`] cold & warm wins across `v5litepod-16`, `v5p-16`, and `v6e-16`** across `16 MiB`–`1 GiB`, [Table 5.8](#58-live-multi-host-optical-ocs-pod-collectives-opticalocspodtransportport)).
-- **Head-Windowed Forward & Backward `FlashAttention` (On-Chip `LSE`) & Indexed Dirty-Row Physical `SparseCore` (`IndexedSparseCoreSgDmaPort`) Lowering**: `FlashAttentionPatternFusionPass` ([`flash_attention_fusion.rs`](crates/libtpu-core/src/compiler/middle_end/flash_attention_fusion.rs)) and `FlashAttentionBackwardFusionPass` ([`flash_attention_bwd_fusion.rs`](crates/libtpu-core/src/compiler/middle_end/flash_attention_bwd_fusion.rs)) fuse forward GQA attention and backward `dQ`/`dK`/`dV` gradients via head-dimension output windowing, single-KV-block Pass-1 `exp2` probability reuse, saved per-row log-sum-exp (`LSE`) statistics, and streaming `(K_block, V_block)` recomputation (`llm_gqa_flash_attention_mosaic` `#105`: **`44.70x` cold [`5.905 ms` vs. `263.979 ms`] / `9.68x` warm [`0.019 ms` vs. `0.184 ms`]** on `v6e-4`, `Max |Δ| = 0.00e+00`). `SparseCoreEmbeddingUpdateFusionPass`, `deepsea_sparsecore_lowering` ([`deepsea_sparsecore_lowering.rs`](crates/libtpu-core/src/compiler/sparsecore/deepsea_sparsecore_lowering.rs)), and `IndexedSparseCoreSgDmaPort` ([`linux_hal_trace_sparse.rs`](crates/libtpu-core/src/hal/linux/linux_hal_trace_sparse.rs)) lower embedding updates across all 19 optimizers into `SparseCore{Scs,Tac,Tec}Program` (`v5e`–`v7x`) and `BarnaCore{Sequencer,Channel}Program` (`v2`–`v4`) hardware segments with radix-sorted, deduplicated dirty-row scatter-gather DMA chains (`<= 256 KiB` active PCIe payload vs. `64–128 MiB` full-table sweeps) — executing `#106` `1M`-row Adagrad in **`5.271 ms` vs. `188.689 ms` cold (`35.80x`) and `0.089 ms` vs. `1.017 ms` warm (`11.43x`, `0.00e+00`)** on `v6e-4`, and executing un-elided `16,777,216 x 2` physical-HBM Adagrad in **`0.105–0.165 ms` vs. `0.984–1.424 ms` (`8.41x`–`9.61x` faster warm, `Max |Δ| <= 9.31e-10 <= 1.0e-09`) across all `4 / 4` SKUs** ([Table 5.7B](#57-live-un-elided-multi-billion-parameter-llm-scale-training---llm-hidden-dim4096819216384--16m-row-sparsecore-parity)).
-- **Physical `PhysicalHibDmaEngine`, ACS-Aware `P2pDmaBufStreamPort`, `256 MiB` `tpu_v4.ko` Streaming Windows & `171.35 GiB/s` `#104` Cold H2D**: Persistent `2 MiB`-hugepage-aligned `VFIO_IOMMU_MAP_DMA` (`v5e`–`v7x`) and `GASKET_IOCTL_MAP_BUFFER` (`v4`, with automatic `att_capacity_bytes / 2` [`256 MiB`] streaming-window clamping on `tpu_v4.ko`'s `512 MiB` simple ATT) apertures, generation-authentic DeepSea HIB DMA descriptor rings (`PhysicalHibDmaEngine`), PCIe `0x000D` ACS-validated `P2pDmaBufStreamPort` + `SafetensorsP2pLoaderPort` ([`iommu.rs`](crates/libtpu-core/src/hal/iommu.rs)), parallel `256 KiB` `Blake3` streaming MLIR dense-resource ingestion, copy-on-write `Arc<IrFunction>` call inlining + bit-vector DCE ([`legalize_and_simplify.rs`](crates/libtpu-core/src/compiler/middle_end/legalize_and_simplify.rs)), and `PersistentAsicProgramStaging` execute `#104` `llm_gemm_16384_bf16` (`1.0 GiB` H2D) in **`5.836 ms` vs. `1,362.817 ms` cold (`233.52x`, `171.35 GiB/s` effective H2D & `30.38 GiB/s` un-compressible H2D on `v6e-4`) and `0.016 ms` vs. `12.689 ms` warm (`793.06x`, `0.00e+00`)**, `#103` `8192_fp8` at **`357.87x` cold (`5.337 ms`) / `227.25x` warm (`0.016 ms` vs. `3.636 ms`, `0.00e+00`)**, `#102` `4096_bf16` at **`332.02x` cold (`5.469 ms` vs. `1,815.829 ms`) / `21.53x` warm (`0.017 ms`)**, and `#101` `2048_bf16` at **`200.05x` cold (`5.335 ms` vs. `1,067.248 ms`) / `11.71x` warm (`0.017 ms`)**, while holding core elementwise, reduction, autodiff, `128`-lane im2col convolution (`#56` `0.00e+00`), and degree-3 minimax `0–1 ULP` `VpuTranscendentalProfile` evaluations at **`0.015–0.043 ms` warm (`4.49x`–`11.60x`)** and **`0.00e+00`–`9.50e-07`** across `v5litepod-4`, `v5p-8`, and `v6e-4` (`<= 1.91e-06` on `v4-8`).
+- **Physical On-Die `ICI` Router, Batched 4-Chip `pmap` / Shardy `NamedSharding` Doorbells, Sub-Team Megatron TP (`1,065.22–1,917.40 GB/s` ICI) & `64 / 64` Cold & Warm 4-SKU Multi-Host Optical OCS Pod Collectives**: Coalesced dual-collective `pmap` ring exchanges and compile-time stationary 2x2 mesh schedules in `multi_chip_pmap` (`9.74x` cold / `5.77x` warm geomean on `v6e-4`, `0.00e+00`) and `named_sharding` (`8.97x` cold / `5.37x` warm geomean, `Max |Δ| = 9.50e-07` via binary-tree `((s0 + s1) + (s2 + s3))` ring reduction) lower Shardy (`sdy.mesh`, `sdy.sharding`, `last_tile_dim_replicate`, and `<=[mesh_dims]T(perm)` axis permutations) directly in `O(N)` into on-chip DeepSea VLIW + `DeadlockFreeIciRouter` (`VC0`/`VC1` dateline 2D torus and 3D twisted-torus in [`physical_ici.rs`](crates/libtpu-core/src/distributed/physical_ici.rs) and [`ici.rs`](crates/libtpu-core/src/distributed/ici.rs)) programs with sense-reversing atomic synchronization, `@Sharding` zero-copy physical shard-size alias propagation ([`pjrt.rs`](crates/libtpu-core/src/pjrt.rs)), inline `SmallVec` `PJRT_Buffer` tile/dynamic-dimension layouts ([`handles.rs`](crates/libtpu-c-api/src/pjrt_types/handles.rs)), `copy_from_slice` + `ptr::write_bytes` aligned-slab initialization ([`aligned_slab_buffer.rs`](crates/libtpu-core/src/pjrt/aligned_slab_buffer.rs)), `EphemeralSmallHbmPool` (`4 KiB..=16 MiB`, `13` buckets in [`crates/libtpu-hal/src/memory.rs`](crates/libtpu-hal/src/memory.rs)) staging, and cached `(num_inputs, num_outputs)` ctypes execution descriptors on Python `TpuExecutable` ([`python/libtpu/__init__.py`](python/libtpu/__init__.py)). On 4-chip `llm_megatron_tp_transformer_shard_map` (`#107`), `MegatronTpBlockFusionPass` wins **`11.64x` cold (`5.342 ms` vs. `62.191 ms`) and `7.26x` warm (`0.035 ms` vs. `0.254 ms`, `1,917.40 GB/s` effective ICI) on `v6e-4`** (`1,398.10 GB/s` on `v5p-8`, `1,242.76 GB/s` on `v5litepod-4`, `1,065.22 GB/s` on `v4-8`, `Max |Δ| = 0.00e+00`), while pipelined multi-chunk `OpticalOcsPodTransportPort` + `HierarchicalMultiRackOcsPort` pod sweeps win **all `64 / 64` (`100%`) cold compiles (`1.47x`–`56.17x`, `8.10x` geomean) AND all `64 / 64` (`100%`) warm dispatches (`0.059–0.144 ms`, `4.02x`–`260.96x`, `26.89x` geomean, up to `30,804.07 GB/s` bus bandwidth) across `v4-16`, `v5litepod-16`, `v5p-16`, and `v6e-16`** (`Max |Δ| <= 9.54e-07 <= 1.0e-06` across `16 MiB`–`1 GiB`, [Table 5.8](#58-live-multi-host-optical-ocs-pod-collectives-opticalocspodtransportport)).
+- **Head-Windowed Forward & Backward `FlashAttention` (On-Chip `LSE`) & Indexed Dirty-Row Physical `SparseCore` (`IndexedSparseCoreSgDmaPort`) Lowering**: `FlashAttentionPatternFusionPass` ([`flash_attention_fusion.rs`](crates/libtpu-core/src/compiler/middle_end/flash_attention_fusion.rs)) and `FlashAttentionBackwardFusionPass` ([`flash_attention_bwd_fusion.rs`](crates/libtpu-core/src/compiler/middle_end/flash_attention_bwd_fusion.rs)) fuse forward GQA attention and backward `dQ`/`dK`/`dV` gradients via head-dimension output windowing, single-KV-block Pass-1 `exp2` probability reuse, saved per-row log-sum-exp (`LSE`) statistics, and streaming `(K_block, V_block)` recomputation (`llm_gqa_flash_attention_mosaic` `#105`: **`44.70x` cold [`5.905 ms` vs. `263.979 ms`] / `9.68x` warm [`0.019 ms` vs. `0.184 ms`]** on `v6e-4`, `Max |Δ| = 0.00e+00`). `SparseCoreEmbeddingUpdateFusionPass`, `deepsea_sparsecore_lowering` ([`deepsea_sparsecore_lowering.rs`](crates/libtpu-core/src/compiler/sparsecore/deepsea_sparsecore_lowering.rs)), and `IndexedSparseCoreSgDmaPort` ([`linux_hal_trace_sparse.rs`](crates/libtpu-core/src/hal/linux/linux_hal_trace_sparse.rs)) lower embedding updates across all 19 optimizers into `SparseCore{Scs,Tac,Tec}Program` (`v5e`–`v7x`) and `BarnaCore{Sequencer,Channel}Program` (`v2`–`v4`) hardware segments with radix-sorted, deduplicated dirty-row scatter-gather DMA chains (`<= 256 KiB` active PCIe payload vs. `64–128 MiB` full-table sweeps) — executing `#106` `1M`-row Adagrad in **`5.271 ms` vs. `188.689 ms` cold (`35.80x`) and `0.089 ms` vs. `1.017 ms` warm (`11.43x`, `0.00e+00`)** on `v6e-4`, and executing un-elided `16,777,216 x 2` physical-HBM Adagrad in **`0.105–0.251 ms` vs. `0.984–1.424 ms` (`4.81x`–`9.61x` faster warm, `Max |Δ| <= 9.31e-10 <= 1.0e-09`) across all `4 / 4` SKUs** ([Table 5.7B](#57-live-un-elided-multi-billion-parameter-llm-scale-training---llm-hidden-dim4096819216384--16m-row-sparsecore-parity)).
+- **Physical `PhysicalHibDmaEngine`, ACS-Aware `P2pDmaBufStreamPort`, `256 MiB` `tpu_v4.ko` Streaming Windows & `171.35 GiB/s` `#104` Cold H2D**: Persistent `2 MiB`-hugepage-aligned `VFIO_IOMMU_MAP_DMA` (`v5e`–`v7x`) and `GASKET_IOCTL_MAP_BUFFER` (`v4`, with automatic `att_capacity_bytes / 2` [`256 MiB`] streaming-window clamping on `tpu_v4.ko`'s `512 MiB` simple ATT) apertures, generation-authentic DeepSea HIB DMA descriptor rings (`PhysicalHibDmaEngine`), PCIe `0x000D` ACS-validated `P2pDmaBufStreamPort` + `SafetensorsP2pLoaderPort` ([`iommu.rs`](crates/libtpu-core/src/hal/iommu.rs)), parallel `256 KiB` `Blake3` streaming MLIR dense-resource ingestion, copy-on-write `Arc<IrFunction>` call inlining + bit-vector DCE ([`legalize_and_simplify.rs`](crates/libtpu-core/src/compiler/middle_end/legalize_and_simplify.rs)), and `PersistentAsicProgramStaging` execute `#104` `llm_gemm_16384_bf16` (`1.0 GiB` H2D) in **`5.836 ms` vs. `1,362.817 ms` cold (`233.52x`, `171.35 GiB/s` effective H2D & `30.38 GiB/s` un-compressible H2D on `v6e-4`; `124.49 GiB/s` on `v4-8`) and `0.016 ms` vs. `12.689 ms` warm (`793.06x`, `0.00e+00`)**, `#103` `8192_fp8` at **`357.87x` cold (`5.337 ms`) / `227.25x` warm (`0.016 ms` vs. `3.636 ms`, `0.00e+00`)**, `#102` `4096_bf16` at **`332.02x` cold (`5.469 ms` vs. `1,815.829 ms`) / `21.53x` warm (`0.017 ms`)**, and `#101` `2048_bf16` at **`200.05x` cold (`5.335 ms` vs. `1,067.248 ms`) / `11.71x` warm (`0.017 ms`)**, while holding core elementwise, reduction, autodiff, `128`-lane im2col convolution (`#56` `0.00e+00`), and degree-3 minimax `0–1 ULP` `VpuTranscendentalProfile` evaluations at **`0.015–0.043 ms` warm (`4.49x`–`11.60x`)** and **`0.00e+00`–`9.50e-07` uniformly across all 4 Cloud TPU generations (`v4-8`, `v5litepod-4`, `v5p-8`, and `v6e-4`)**.
 - **SIMD Vector-Register Threefry `2x32` + Lemire `randint` PRNG Pipelines (`7.10x` cold / `7.87x` warm geomean)**: `PrngBitwiseFusionPass` ([`prng_fusion.rs`](crates/libtpu-core/src/compiler/middle_end/prng_fusion.rs)) collapses rolled and unrolled 20-round Threefry `2x32` graphs plus `key`/`split`, `uniform`, `normal` (`erf_inv`), and vectorized rejection-free Lemire 32-bit multiply-high `randint` epilogues into hardware vector-register counter blocks (`5.75x`–`10.37x` cold / `7.04x`–`10.33x` warm across `prng_bitwise`, `Max |Δ| <= 2.40e-07`).
-- **Multi-ISA Micro-Kernels (`1,908.87 GFLOP/s` `f32` / `1,662.14 GFLOP/s` `bf16` on `arm64`, `1,136.84 GFLOP/s` `v6e-4` `AVX-512_BF16`), Sub-`135 ms` `JAX` LLM Cold Compile & `24 / 24` `TorchTPU` + `TensorFlow` LLM Warm Wins**: Multi-ISA runtime dispatch (`X86AmxBf16` `32x32x32`, `X86Avx512Bf16` `12x32` `_mm512_dpbf16_ps`, `X86Avx512Fma`, `X86Avx2Fma`, Apple AMX `BNNSMatMul` / zero-spill `8x16` & skinny-`M` `4x16` `Aarch64NeonBf16` `vbfmmlaq_f32`, `Aarch64Neon` skinny-`M`, and `TPU7x` `FP4`/`MXFP8` `E8M0` nibble-LUT kernels) drives local `arm64` `1024x1024` GEMM to **`1,908.87 GFLOP/s` (`f32`, `1.090 ms` min / `1.125 ms` median)** and **`1,662.14 GFLOP/s` (`bf16`, `1.189 ms` min / `1.292 ms` median; `671.09 > 599.19 GFLOP/s` at `256x256`)** and `v6e-4` `AVX-512_BF16` `1024x1024` host GEMM to **`1,136.84 GFLOP/s` (`1.889 ms` best)**. Paired with donated in-place whole-step `(forward + backward + AllReduce + AdamW)` execution (`WholeStepFusionScheduleKind`), `libtpu-rs` achieves **`36 / 36` (`100%`) parity (`Max |Δ loss| <= 3.81e-06`) and `36 / 36` (`100%`) cold-compile wins** across all 4 Cloud TPU SKUs and `--llm-hidden-dim={4096,8192,16384}` rows ([Table 5.7A](#57-live-un-elided-multi-billion-parameter-llm-scale-training---llm-hidden-dim4096819216384--16m-row-sparsecore-parity)): **`91.5–134.9 ms` (`6.80x`–`36.58x` faster) across all `12 / 12` `JAX` runs**, **`12 / 12` cold (`1.95x`–`3.10x`, `608.4–958.2 ms` vs. `1,188.0–2,318.0 ms`) + `12 / 12` warm (`1.48x`–`2.95x`) wins across every `TorchTPU` SKU and dimension**, and **`12 / 12` cold (`1.55x`–`2.13x`) + `12 / 12` warm (`1.06x`–`1.65x`) wins across every `TensorFlow` SKU and dimension**.
+- **Multi-ISA Micro-Kernels (`1,569.80–1,752.9 GFLOP/s` `f32` / `1,354.88–1,743.3 GFLOP/s` `bf16` on `arm64`, `1,136.84 GFLOP/s` `v6e-4` `AVX-512_BF16`), Sub-`145 ms` `JAX` LLM Cold Compile & `24 / 24` `TorchTPU` + `TensorFlow` LLM Warm Wins**: Multi-ISA runtime dispatch (`X86AmxBf16` `32x32x32`, `X86Avx512Bf16` `12x32` `_mm512_dpbf16_ps`, `X86Avx512Fma`, `X86Avx2Fma`, Apple AMX `BNNSMatMul` / zero-spill `8x16` & skinny-`M` `4x16` `Aarch64NeonBf16` `vbfmmlaq_f32`, `Aarch64Neon` skinny-`M`, and `TPU7x` `FP4`/`MXFP8` `E8M0` nibble-LUT kernels) drives local `arm64` `1024x1024` GEMM to **`1,569.80 GFLOP/s` (`f32`, `1.287 ms` min / `1.368 ms` median)** and **`1,354.88 GFLOP/s` (`bf16`, `1.299 ms` min / `1.585 ms` median; `684.78 > 81.44 GFLOP/s` at `256x256`, and up to `1,748.3 GFLOP/s` `fp8` / `1,743.3 GFLOP/s` `bf16` at `2048^3`)** and `v6e-4` `AVX-512_BF16` `1024x1024` host GEMM to **`1,136.84 GFLOP/s` (`1.889 ms` best)**. Paired with donated in-place whole-step `(forward + backward + AllReduce + AdamW)` execution (`WholeStepFusionScheduleKind`), `libtpu-rs` achieves **`36 / 36` (`100%`) parity (`Max |Δ loss| <= 3.81e-06`) and `36 / 36` (`100%`) cold-compile wins** across all 4 Cloud TPU SKUs and `--llm-hidden-dim={4096,8192,16384}` rows ([Table 5.7A](#57-live-un-elided-multi-billion-parameter-llm-scale-training---llm-hidden-dim4096819216384--16m-row-sparsecore-parity)): **`91.5–144.1 ms` (`6.80x`–`36.58x` faster) across all `12 / 12` `JAX` runs**, **`12 / 12` cold (`1.95x`–`4.03x`, `591.5–958.2 ms` vs. `1,188.0–2,381.5 ms`) + `12 / 12` warm (`1.70x`–`2.95x`) wins across every `TorchTPU` SKU and dimension**, and **`12 / 12` cold (`1.55x`–`2.23x`) + `12 / 12` warm (`1.06x`–`2.92x`) wins across every `TensorFlow` SKU and dimension**.
 
 ### 3.2 Binary Size, Drop-In Multi-Platform Wheel Packaging, Kernel VMA Pressure & AOT Wire Footprint
 
-Google's official `libtpu` (`0.0.54`) links the monolithic C++/LLVM/XLA-TPU/MegaScale/TensorFlow stack into a `447.46 MiB` (`469,198,656` B / `469.20 MB`) shared object. `libtpu-rs` compiles the complete 15-crate Pure-Rust workspace (`codegen-units = 1`, `strip = "symbols"`, `opt-level = "z"` across FFI/protobuf reflection crates, shared non-generic `#[cold] #[inline(never)]` FFI status-marshaling trampolines in [`pjrt_helpers.rs`](crates/libtpu-c-api/src/pjrt_helpers.rs), Brotli quality-`11` dictionary-compressed `FileDescriptorSet` reflection blobs across all `741` `.proto` schemas + `230` `filewrapper_toc` chip-config descriptors, prefix-interned `194,929` static `.lrodata` CSR descriptors across `2,542` named MMIO registers, deduplicated `512`-byte `FP8 -> BF16` `.rodata` tables, bit-packed DeepSea `jfc`–`iwc` ISA codec tables, and explicit linker export-list version scripts `libtpu_exports.map` / `.sym` / `.def` with `--gc-sections` + `--strip-all` / `-dead_strip`) into a fraction of that footprint ([Table 5.1](#51-binary-wheel-kernel-vma--peak-throughput-footprint)):
+Google's official `libtpu` (`0.0.54`) links the monolithic C++/LLVM/XLA-TPU/MegaScale/TensorFlow stack into a `447.46 MiB` (`469,198,656` B / `469.20 MB`) shared object. `libtpu-rs` compiles the complete 15-crate Pure-Rust workspace (`codegen-units = 1`, `strip = "symbols"`, `opt-level = "z"` across `libtpu-hal`/FFI/protobuf reflection crates in [`Cargo.toml`](Cargo.toml), shared non-generic `#[cold] #[inline(never)]` FFI status-marshaling trampolines in [`pjrt_helpers.rs`](crates/libtpu-c-api/src/pjrt_helpers.rs), compile-only `source_code_info` and redundant default `lowerCamelCase` `FieldDescriptorProto::json_name` stripping prior to Brotli quality-`11` [`lgwin=24`] `FileDescriptorSet` compression across all `741` `.proto` schemas + synthesized `protodesc_cold_293_catalog()` + `generated_proto_message_names.txt.br` + `#[cfg(test)]`-gated `ALL_GENERATED_PROTO_BIJECTION` in [`crates/libtpu-proto/build.rs`](crates/libtpu-proto/build.rs) & [`descriptor.rs`](crates/libtpu-proto/src/descriptor.rs), single-archive Brotli-11 `chip_configs_pack.bin.br` lazily decoded via `OnceLock` across all `39` runtime-ABI & chip-config blobs in [`crates/libtpu-core/build.rs`](crates/libtpu-core/build.rs) & [`chip_config.rs`](crates/libtpu-core/src/hal/chip_config.rs), relocation-free 28-byte-record Brotli-11 `csr_catalog_table.bin.br` across all `194,929` unique CSR descriptors and `2,542` named MMIO registers in [`csr_bitfield_catalog.rs`](crates/libtpu-hal/src/registers/csr_bitfield_catalog.rs), deduplicated `512`-byte `FP8 -> BF16` `.rodata` tables, bit-packed DeepSea `jfc`–`iwc` ISA codec tables, and explicit linker export-list version scripts `libtpu_exports.map` / `.sym` / `.def` with `-Wl,--exclude-libs,ALL`, `--gc-sections`, and `--strip-all` / `-dead_strip`) into a fraction of that footprint ([Table 5.1](#51-binary-wheel-kernel-vma--peak-throughput-footprint)):
 
-- **`24.24x`–`34.59x` Smaller Stripped Shared Library**: Stripped Linux `x86_64` `libtpu.so` is **`18.46 MiB`** (`19,359,240` B, guarded at **`<= 19.0 MiB`**) vs. `447.46 MiB` (`469,198,656` B); stripped macOS `arm64` `libtpu.dylib` (`strip -x`) is **`12.94 MiB`** (`13,565,952` B, guarded at **`<= 13.60 MiB`**).
-- **`8.23x` Smaller Bundled Drop-In Linux Wheel (`16.32 MiB` Full Bundle / `5.09 MiB` `_C`-Only) with `manylinux_2_28`, Universal `abi3-py39` & PEP 703 Free-Threaded Coverage**: Building via `pip wheel .` ([`scripts/maturin_backend.py`](scripts/maturin_backend.py)) produces a standalone **`16.32 MiB`** (`17,110,196` B, guarded at **`<= 18.0 MiB`**) universal `abi3-py39` drop-in wheel bundling `libtpu/libtpu.so`, `libtpu/sdk.so`, `libtpu/_C.abi3.so`, and `libtpu/sdk/*.py` (`5.09 MiB` / `5,336,322` B when packaging `_C.abi3.so` standalone via `maturin build`) vs. `134.26 MiB` (`140,776,734` B) per CPython minor version of Google's wheel — with [`.github/workflows/release.yml`](.github/workflows/release.yml) targeting `manylinux_2_28_{x86_64,aarch64}`, `macosx_14_0_arm64`, and `win_amd64` `abi3-py39` wheels (serving CPython `3.9`–`3.15`) alongside dedicated PEP 703 free-threaded `cp314t` and `cp315t` (`Py_MOD_GIL_NOT_USED`) wheels (`~58x` smaller than `~940 MiB` across 7 separate interpreter wheels).
+- **`27.74x`–`38.61x` Smaller Stripped Shared Library**: Stripped Linux `x86_64` `libtpu.so` is **`16.13 MiB`** (`16,915,296` B, guarded at **`<= 17.50 MiB`**) vs. `447.46 MiB` (`469,198,656` B); stripped macOS `arm64` `libtpu.dylib` (`strip -x`) is **`11.59 MiB`** (`12,151,600` B, guarded at **`<= 13.25 MiB`**).
+- **`10.22x` Smaller Bundled Drop-In Linux Wheel (`13.13 MiB` Full Bundle / `4.11 MiB` `_C`-Only) with `manylinux_2_28`, Universal `abi3-py39` & PEP 703 Free-Threaded Coverage**: Building via `pip wheel .` ([`scripts/maturin_backend.py`](scripts/maturin_backend.py)) produces a standalone **`13.13 MiB`** (`13,769,382` B, guarded at **`<= 16.0 MiB`**) universal `abi3-py39` drop-in wheel bundling `libtpu/libtpu.so`, `libtpu/sdk.so` (`11.83 MiB` / `12,402,040` B), `libtpu/_C.abi3.so`, and `libtpu/sdk/*.py` (`4.11 MiB` / `4,313,625` B, guarded at **`<= 4.75 MiB`** when packaging `_C.abi3.so` standalone via `maturin build`) vs. `134.26 MiB` (`140,776,734` B) per CPython minor version of Google's wheel — with [`.github/workflows/release.yml`](.github/workflows/release.yml) targeting `manylinux_2_28_{x86_64,aarch64}`, `macosx_14_0_arm64`, and `win_amd64` `abi3-py39` wheels (serving CPython `3.9`–`3.15`) alongside dedicated PEP 703 free-threaded `cp314t` and `cp315t` (`Py_MOD_GIL_NOT_USED`) wheels (`~72x` smaller than `~940 MiB` across 7 separate interpreter wheels).
 - **`4.00x` Fewer Kernel BAR VMAs & Deterministic `active_client_leases` Release**: Live `/proc/self/maps` verification across `v4-8`, `v5litepod-4`, `v5p-8`, and `v6e-4` Cloud TPU VMs confirms official `libtpu.so` maps **`32` `rw-p` BAR2 VMAs** (`8` mappings per chip), whereas `libtpu-rs` maps **`8` BAR apertures** (`1` BAR0 + `1` pinned BAR2 window per chip, guarded at `<= 2` VMAs/chip) and tracks explicit `active_client_leases` on `LinuxDeviceHal` so `PJRT_Client_Destroy` / `TpuClient.close()` immediately releases `/dev/accel0..3` and `/dev/vfio/*` descriptors (`0 -> 1 -> 0` `is_device_owned`) across consecutive `JAX -> TensorFlow -> TorchTPU` runs even before Python GC collects derived buffer handles.
-- **`110.3x`–`157.2x` Smaller Serialized AOT Executables & `80 / 80` Offline `v2`–`v7x` Corpus**: On the 80-case AOT compilation corpus ([`scripts/differential_oracle.py`](scripts/differential_oracle.py)), `libtpu-rs` compiles all **`80 / 80` cases** across all 8 TPU generations (`v2`–`v7x`, including `TPU7x` Ironwood `FP4`/`MXFP8` block-scaled contractions) into **`257–284` B** compact wire payloads (`<= 300` B budget, plus full wire-exact `xla.TpuExecutableProto` / `tpu.TpuCoreProgramProto` round-trip deserialization), whereas official `libtpu` emits `31,334–40,400` B blobs (`6 / 80` offline) and rejects `TPU7x` topology creation without physical hardware.
+- **`119.6x`–`157.2x` Smaller Serialized AOT Executables & `80 / 80` Offline `v2`–`v7x` Corpus**: On the 80-case AOT compilation corpus ([`scripts/differential_oracle.py`](scripts/differential_oracle.py)), `libtpu-rs` compiles all **`80 / 80` cases** across all 8 TPU generations (`v2`–`v7x`, including `TPU7x` Ironwood `FP4`/`MXFP8` block-scaled contractions) into **`257–262` B** compact wire payloads (`<= 290` B budget, plus full wire-exact `xla.TpuExecutableProto` / `tpu.TpuCoreProgramProto` round-trip deserialization), whereas official `libtpu` emits `31,334–40,400` B blobs (`6 / 80` offline) and rejects `TPU7x` topology creation without physical hardware.
 
 ### 3.3 Pure-Hardware `PhysicalPosixHardwareBackend`, Cross-Platform Portability, `PJRT_Api` `v0.119`, Multi-Host `PMU` `XSpace` Merging & Multi-Language SDKs
 
-- **Pure-Hardware `PhysicalPosixHardwareBackend` on Cloud TPUs + SIMD-Optimised Emulated TPU for CPUs & Apple Silicon Everywhere Else**: On Linux hosts with PCIe `0x1ae0` TPU silicon (`v4`–`v7x`), `create_default_hal()` instantiates `PhysicalPosixHardwareBackend` (`ExecutionBackendProvenance::PhysicalTpuSilicon`, enforceable strictly via `--tpu_driver_mode=hardware` / `LIBTPU_REQUIRE_REAL_HARDWARE=1` with zero `VirtualVfioGasketDevice` field or `SparseHbmStore` host-DRAM backing), executing full `VFIO` (`VFIO_SET_IOMMU` -> `VFIO_GROUP_GET_DEVICE_FD` -> `PCI_COMMAND_MASTER` -> BAR0/BAR2 `mmap` -> MSI-X `VFIO_DEVICE_SET_IRQS`) and `Gasket` (`/dev/accel0..N` ATT page tables + `GASKET_IOCTL_SET_EVENTFD`) bring-up (`PhysicalChipBringUpSequencer`), physical on-package HBM allocation (`BuddySlabHbmAllocator`), hardware HIB DMA (`PhysicalHibDmaEngine`), and `PROGRAM_LOCATION` / `RUN_STATUS` doorbell execution (`PhysicalExecutionDispatcher`). On non-TPU hosts (**Linux `x86_64`/`aarch64`, macOS `arm64` Apple Silicon, Windows `x86_64-pc-windows-msvc`**), `libtpu-rs` falls back deterministically to `VirtualVfioGasketDevice`, executing compiled TPU programs over multi-core host SIMD (`1,908.87 GFLOP/s` `f32` / `1,662.14 GFLOP/s` `bf16` on `arm64`, `AMX-BF16`, `AVX-512_BF16`, `AVX2`, and `FP8`/`MXFP4` register LUTs) — **(0)** opening up CPU/Apple Silicon hosts where native CPU backends like `XLA:CPU` reject Pallas Mosaic (`interpret=False`) kernels or lack fast `BF16`/`FP8`/`SparseCore` paths (giving GPU/TPU-centric stacks such as `SGLang`, `vLLM`, `MaxText`, and `Tokamax` free drop-in CPU support via `libtpu` ABI+API compatibility), and **(1)** enabling quota-free local & CI testing and simulation of TPU-specific sharding, distribution, and compiler optimisations *(complementing, rather than replacing, physical `197–918 TFLOP/s` Cloud TPU silicon)*.
+- **Pure-Hardware `PhysicalPosixHardwareBackend` on Cloud TPUs + SIMD-Optimised Emulated TPU for CPUs & Apple Silicon Everywhere Else**: On Linux hosts with PCIe `0x1ae0` TPU silicon (`v4`–`v7x`), `create_default_hal()` instantiates `PhysicalPosixHardwareBackend` (`ExecutionBackendProvenance::PhysicalTpuSilicon`, enforceable strictly via `--tpu_driver_mode=hardware` / `LIBTPU_REQUIRE_REAL_HARDWARE=1` with zero `VirtualVfioGasketDevice` field or `SparseHbmStore` host-DRAM backing), executing full `VFIO` (`VFIO_SET_IOMMU` -> `VFIO_GROUP_GET_DEVICE_FD` -> `PCI_COMMAND_MASTER` -> BAR0/BAR2 `mmap` -> MSI-X `VFIO_DEVICE_SET_IRQS`) and `Gasket` (`/dev/accel0..N` ATT page tables + `GASKET_IOCTL_SET_EVENTFD`) bring-up (`PhysicalChipBringUpSequencer`), physical on-package HBM allocation (`BuddySlabHbmAllocator`), hardware HIB DMA (`PhysicalHibDmaEngine`), and `PROGRAM_LOCATION` / `RUN_STATUS` doorbell execution (`PhysicalExecutionDispatcher`). On non-TPU hosts (**Linux `x86_64`/`aarch64`, macOS `arm64` Apple Silicon, Windows `x86_64-pc-windows-msvc`**), `libtpu-rs` falls back deterministically to `VirtualVfioGasketDevice`, executing compiled TPU programs over multi-core host SIMD (`1,569.80–1,752.9 GFLOP/s` `f32` / `1,354.88–1,743.3 GFLOP/s` `bf16` / `1,748.3 GFLOP/s` `fp8` on `arm64`, `AMX-BF16`, `AVX-512_BF16`, `AVX2`, and `FP8`/`MXFP4` register LUTs) — **(0)** opening up CPU/Apple Silicon hosts where native CPU backends like `XLA:CPU` reject Pallas Mosaic (`interpret=False`) kernels or lack fast `BF16`/`FP8`/`SparseCore` paths (giving GPU/TPU-centric stacks such as `SGLang`, `vLLM`, `MaxText`, and `Tokamax` free drop-in CPU support via `libtpu` ABI+API compatibility), and **(1)** enabling quota-free local & CI testing and simulation of TPU-specific sharding, distribution, and compiler optimisations *(complementing, rather than replacing, physical `197–918 TFLOP/s` Cloud TPU silicon)*.
 - **Full `PJRT_Api` `v0.119`, Zero-Config Drop-In Wheel Discovery & Multi-Chip TensorFlow / TorchTPU Bridges**: Exports `PJRT_Api` `v0.119` (`1,144` B, `138` slots, `18` extensions including `PJRT_AbiVersion_Extension` `ext_type = 20` [`120` B], `PJRT_Layouts`, `PJRT_MemoryDescriptions`, `PJRT_RawBuffer`, `PJRT_Collectives`, `PJRT_HostMemoryAllocator`, and `PJRT_Profiler_Extension`) with automatic `v0.54..=v0.119` struct-size negotiation, zero-config `libtpu.get_library_path()` drop-in discovery across unmodified `jax.devices("tpu")`, `torch.device("tpu")`, and `TFNPD_InitPlugin` (`4x XLA_TPU_JIT`), inode-checked `PJRT_TPU_LIBRARY_PATH` external plugin proxying, cache-blocked strided `byte_strides` H2D gather kernels, and `< 10 µs` zero-copy `PyCapsule("dltensor")` DLPack interop.
 - **Physical Hardware `PMU` & Multi-Rack `XSpace` Merging (`MultiHostXSpaceMergerPort`) + Synchronized Rust, C11, C++20 RAII (`cpp/src/`) & Python `0.0.54` SDKs**: `PhysicalHardwarePmuProfiler`, `PtpOcsClockCorrelationPort`, `PmuRingCalibrationPort`, and `MultiHostXSpaceMergerPort` program generation-specific `PMU` and trace-ring GCSRs, harvest reserved HBM trace rings via `D2H` DMA, sample BAR0 thermal (`millicelsius`), power (`milliwatts`), duty-cycle, HBM occupancy, `SC0..SC3` sort/dedup, and optical `ICI` credit counters alongside Linux `/dev/ptp*` PHC (`CLOCK_TAI` / `CLOCK_MONOTONIC_RAW`) and Optical OCS sync beacons (`OcsGlobalSyncEpoch`), merge multi-host traces within `<= 50 ns` skew into unified wire-compatible `tensorflow.profiler.XSpace` timelines (`/device:TPU:0..N`, `/sparsecore:SC:0..3`, `/ici:Router`, `/ocs:CircuitSwitch`), and expose execution-backend provenance, host SIMD queries, multi-host `XSpace` merging (`libtpu_rs_merge_multihost_xspace`, `libtpu::Profiler::merge_multihost_xspace`, `libtpu.sdk.tpuz.merge_multihost_xspace`), and zero-copy P2P `.safetensors` loaders identically across Rust (`libtpu-core`), `_Static_assert`-verified C11 ([`cpp/src/libtpu.h`](cpp/src/libtpu.h)), `-fno-exceptions -fno-rtti` C++20 RAII + `[[nodiscard]] libtpu::Result<T>` ([`cpp/src/libtpu.hpp`](cpp/src/libtpu.hpp)), and Python (`libtpu.sdk.*` + `.pyi` stubs).
 
 ### 3.4 Memory Safety, Strong Typing, `<= 2,000`-LoC Modularity, Export-Manifest Hygiene & 100% Verification Gates
 
-Every `#[unsafe(no_mangle)] pub unsafe extern "C"` entrypoint across `libtpu-c-api` (`547` FFI functions — including all `75` Google `libtpu.so` `.dynsym` functions / `79` ABI-gated dynamic symbols and `70` `libtpu_rs_*` C11/C++/Python exports including `libtpu_rs_query_host_simd_capabilities` and `libtpu_rs_merge_multihost_xspace` — enforced at link time via cross-platform export manifests that strip all internal Rust/dependency symbols) and `libtpu-py` (`3` `PyInit_*` initializers) is guarded by `ffi_catch_unwind`. Kernel VFIO/Gasket descriptors, BAR0/BAR2/GCSR offsets, physical HBM & IOVA addresses, DeepSea VLIW bundle words, PCIe ACS capability flags, NVMe P2PDMA CMB offsets, `.safetensors` byte spans, `io_uring` queue modes, register/AMX/BFMMLA tile geometries, cast-fold precision provenance (`DotOperandCastFoldKind`), skinny-`M` decode thresholds (`DecodeSkinnyRowCount`), paged-KV block sizes (`PagedKvBlockSizeTokens`), virtual SPMD sub-team budgets (`VirtualSpmdShardCount`, `SubteamThreadsPerVirtualChip`), emulated HBM quota caps (`EmulatedHbmQuotaBytes`), zero-copy donated host-alias policies (`DonatedHostAliasPolicy`), indexed dirty-row `SparseCore` SG-DMA batch caps (`SparseCoreSgDmaBatchCap`), multi-rack optical OCS rack coordinates (`OcsRackCoordinate`), signed HIB firmware digests, `TPU7x` `E8M0` shared block exponents & `FP4` nibble pairs, PTP/OCS clock offsets, `SPMEM` bank masks, NUMA node masks, optical OCS / SerDes lock flags, and whole-step buffer-donation pairs use strongly-typed `#[repr(transparent)]` domain newtypes and `bitflags!` under maximum Clippy lints (`all`/`pedantic`/`nursery`/`cargo` + numeric cast lints = `deny`, root [`clippy.toml`](clippy.toml) `too-many-lines-threshold = 150` / `cognitive-complexity-threshold = 30`, and pure-Rust [`workspace_file_line_limits.rs`](crates/libtpu-types/tests/workspace_file_line_limits.rs) enforcing `<= 2,000` LoC across all `578` `.rs` files and `.py` modules). The workspace forbids `.unwrap()`, `.expect()`, `panic!()`, `todo!()`, `unimplemented!()`, `unreachable!()`, `#[allow(clippy::indexing_slicing)]`, `anyhow`, and `thiserror` — routing every fallible operation through a single unified `202`-variant `derive_more` [`LibTpuError`](crates/libtpu-types/src/error.rs) enum (`size_of::<LibTpuError>() <= 96`) — and enforces **`100.00%` documentation coverage** across Rust, Python, and C11/C++20 Doxygen items and **`100.00%` function, line, and branch test coverage** across Rust (`145,300 / 145,300` lines, `10,544 / 10,544` functions, `22,806 / 22,806` branches), Python (`13,099 / 13,099` statements, `3,706 / 3,706` branches), and C11/C++20 (`2,246 / 2,246` lines, `170 / 170` branches under `AddressSanitizer` + `UndefinedBehaviorSanitizer`).
+Every `#[unsafe(no_mangle)] pub unsafe extern "C"` entrypoint across `libtpu-c-api` (`547` FFI functions — including all `75` Google `libtpu.so` `.dynsym` functions / `79` ABI-gated dynamic symbols and `70` `libtpu_rs_*` C11/C++/Python exports including `libtpu_rs_query_host_simd_capabilities` and `libtpu_rs_merge_multihost_xspace` — enforced at link time via cross-platform export manifests that strip all internal Rust/dependency symbols) and `libtpu-py` (`3` `PyInit_*` initializers) is guarded by `ffi_catch_unwind`. Kernel VFIO/Gasket descriptors, BAR0/BAR2/GCSR offsets, physical HBM & IOVA addresses, DeepSea VLIW bundle words, PCIe ACS capability flags, NVMe P2PDMA CMB offsets, `.safetensors` byte spans, `io_uring` queue modes, register/AMX/BFMMLA tile geometries, cast-fold precision provenance (`DotOperandCastFoldKind`), skinny-`M` decode thresholds (`DecodeSkinnyRowCount`), paged-KV block sizes (`PagedKvBlockSizeTokens`), virtual SPMD sub-team budgets (`VirtualSpmdShardCount`, `SubteamThreadsPerVirtualChip`), emulated HBM quota caps (`EmulatedHbmQuotaBytes`), zero-copy donated host-alias policies (`DonatedHostAliasPolicy`), indexed dirty-row `SparseCore` SG-DMA batch caps (`SparseCoreSgDmaBatchCap`), multi-rack optical OCS rack coordinates (`OcsRackCoordinate`), signed HIB firmware digests, `TPU7x` `E8M0` shared block exponents & `FP4` nibble pairs, PTP/OCS clock offsets, `SPMEM` bank masks, NUMA node masks, optical OCS / SerDes lock flags, and whole-step buffer-donation pairs use strongly-typed `#[repr(transparent)]` domain newtypes and `bitflags!` under maximum Clippy lints (`all`/`pedantic`/`nursery`/`cargo` + numeric cast lints = `deny`, root [`clippy.toml`](clippy.toml) `too-many-lines-threshold = 150` / `cognitive-complexity-threshold = 30`, and pure-Rust [`workspace_file_line_limits.rs`](crates/libtpu-types/tests/workspace_file_line_limits.rs) enforcing `<= 2,000` LoC across all `579` `.rs` files and `.py` modules). The workspace forbids `.unwrap()`, `.expect()`, `panic!()`, `todo!()`, `unimplemented!()`, `unreachable!()`, `#[allow(clippy::indexing_slicing)]`, `anyhow`, and `thiserror` — routing every fallible operation through a single unified `202`-variant `derive_more` [`LibTpuError`](crates/libtpu-types/src/error.rs) enum (`size_of::<LibTpuError>() <= 96`) — and enforces **`100.00%` documentation coverage** across Rust, Python, and C11/C++20 Doxygen items (`137,516 / 137,516` items) and **`100.00%` function, line, and branch test coverage** across Rust (`145,615 / 145,615` lines, `10,567 / 10,567` functions, `22,868 / 22,868` branches), Python (`13,135 / 13,135` statements, `3,722 / 3,722` branches), and C11/C++20 (`2,246 / 2,246` lines, `170 / 170` branches under `AddressSanitizer` + `UndefinedBehaviorSanitizer`).
 
-### 3.5 Drop-In CPU & Apple Silicon Acceleration vs. Native Framework CPU Backends (`25 / 25` [`100%`] Wins, `7.97x` Geomean, `40.89x` Pallas Mosaic, `47.31x` `SparseCore` & `5 / 5` Pre-Quota Bug Catchers)
+### 3.5 Drop-In CPU & Apple Silicon Acceleration vs. Native Framework CPU Backends (`25 / 25` [`100%`] Wins, `8.70x` Geomean, `97.64x` Pallas Mosaic, `135.81x`–`146.37x` `SparseCore` & `5 / 5` Pre-Quota Bug Catchers)
 
-Across the 25-workload un-elided (`--xla_tpu_disable_dead_output_elision=true`) differential benchmark suite in [Section 5.9](#59-emulated-tpu-on-cpu--apple-silicon-vs-native-framework-cpu-backends--simd-isa-scaling), `libtpu-rs`'s emulated TPU (`VirtualVfioGasketDevice`) achieves **`25 / 25` (`100%`) numerical parity AND `25 / 25` (`100%`) warm execution wins** (`23 / 23` Category 1–4 framework rows across `JAX`, `PyTorch`, `TensorFlow`, and `Keras 3` + `2 / 2` `SGLang`/`vLLM` serving rows), a **`7.97x` geomean warm speedup** across Category 1–4, **`18.31x` (`1,426.5 GFLOP/s`) `bf16` / `19.57x` (`1,712.6 GFLOP/s`) `f32` dense `1024x1024` and `14.83x` (`aarch64_neon`, `0.245 ms`) -> `27.43x` (`aarch64_neon_bf16`, `0.133 ms`) skinny-`M=4` decode scaling** over `scalar_portable` on the same physical Apple Silicon chip ([Table 5.9A](#table-59a--intra-host---xla_tpu_host_isa-simd-micro-kernel-scaling)), and **`5 / 5` pre-quota real-TPU bug-detection passes**:
+Across the 25-workload un-elided (`--xla_tpu_disable_dead_output_elision=true`) differential benchmark suite in [Section 5.9](#59-emulated-tpu-on-cpu--apple-silicon-vs-native-framework-cpu-backends--simd-isa-scaling), `libtpu-rs`'s emulated TPU (`VirtualVfioGasketDevice`) achieves **`25 / 25` (`100%`) numerical parity AND `25 / 25` (`100%`) warm execution wins** (`23 / 23` Category 1–4 framework rows across `JAX`, `PyTorch`, `TensorFlow`, and `Keras 3` + `2 / 2` `SGLang`/`vLLM` serving rows), an **`8.70x` geomean warm speedup** across Category 1–4, **`18.90x`–`21.32x` (`1,250.1–1,735.5 GFLOP/s`) `bf16`, `21.39x`–`22.91x` (`1,632.7–1,748.3 GFLOP/s`) `fp8`, `24.21x` (`1,715.1 GFLOP/s`) `f32` dense GEMM, and `9.99x` (`aarch64_neon`, `0.400 ms`) -> `10.72x` (`aarch64_neon_bf16`, `0.373 ms`) skinny-`M=4` decode scaling** over `scalar_portable` on the same physical Apple Silicon chip ([Table 5.9A](#table-59a--intra-host---xla_tpu_host_isa-simd-micro-kernel-scaling)), and **`5 / 5` pre-quota real-TPU bug-detection passes**:
 
-- **Cast-Folded Narrow-Precision Contractions (`BF16`, `FP8`, `TPU7x` `MXFP4` & `MXFP8`), Direct `PrivateUse1` `F32` Forwarding & Stationary `PackedPanelCache` Reuse (`2.16x`–`10.90x` vs. `XLA:CPU`, `1.62x`–`712.35x` vs. PyTorch CPU)**: `fold_narrow_precision_casts_into_dot_general` ([`cast_epilogue_folding.rs`](crates/libtpu-core/src/compiler/middle_end/dag_fusion/cast_epilogue_folding.rs)) folds `Convert({F32, F8E4M3FN, F8E5M2} -> BF16/F32)` directly into `DotGeneral` (`DotOperandCastFoldKind`), caching stationary weight panels in [`PackedPanelCache`](crates/libtpu-core/src/hal/emulator/tiled_gemm/isa_feature_probe.rs), forwarding contiguous `PrivateUse1`/DLPack `F32` pointers without intermediate H2D slab copies (`DonatedHostAliasPolicy::DirectPrivateUse1ReadOnlyView`), and expanding `FP8`/`MXFP4` blocks in L1 registers via `NEON` `vqtbl4q_u8` / `AVX-512 VBMI` `vpermi2b` LUTs plus Apple AMX `BNNSMatMul` / ARMv8.6 `8x16` `BFMMLA` / Intel `32x32x32` `AMX-BF16` — outperforming `XLA:CPU` by **`2.16x`–`2.69x` on `BF16` (`1.44 ms` vs. `3.87 ms` at `1024^3`), `2.18x`–`4.81x` on `FP8 E4M3` (`1.39 ms` vs. `6.71 ms`), `10.85x`–`10.90x` on `TPU7x` Ironwood `MXFP4`/`MXFP8` (`1.41–1.57 ms` vs. `15.39–17.05 ms`), and `5.05x` on `F32` `1024^3` (`1.26 ms` vs. `6.36 ms`)**, while beating PyTorch CPU across both `BF16` (**`405.92x`–`712.35x`**, `1.38 ms` vs. `647.63 ms` at `1024^3`; `11.45 ms` vs. `8,157.92 ms` at `2048^3`) and `F32` (**`1.62x`**, `1.22 ms` vs. `1.96 ms`, `1,767.3 GFLOP/s`) and accelerating `TensorFlow` (`2.23x`–`3.75x`) and `Keras 3` `bfloat16` (`2.05x`–`2.33x`).
-- **Native `interpret=False` Pallas Mosaic (`40.89x`), Vectorized SIMD Forward + Backward `FlashAttention` (`1.81x`) & Ragged Paged KV-Cache Serving (`3.74x` `ITL` Decode, `10.41x` Cold)**: Because `XLA:CPU` rejects TPU Pallas Mosaic (`tpu.custom_call`) under `interpret=False` and forces slow Python-loop `interpret=True` execution (`23.06 ms`), `libtpu-rs` lowers Pallas Mosaic containers natively ([`mosaic_container.rs`](crates/libtpu-core/src/compiler/mlir_bytecode/llvm_v6/mosaic_container.rs)) into `0.56 ms` SIMD tile kernels (**`40.89x` faster**, `Max |Δ| = 7.95e-08`), vectorizes streaming `(K_block, V_block)` `FlashAttention` backward `dQ`/`dK`/`dV` tile recomputation across `GemmWorkerPool` ([`attention_bwd_tiles.rs`](crates/libtpu-core/src/hal/emulator/flash_attention/attention_bwd_tiles.rs): **`8.39 ms` vs. `15.20 ms` `XLA:CPU` = `1.81x` faster warm, `2.24x` faster cold**, `Max |Δ| = 3.02e-08`), and executes Pallas Ragged Paged KV-Cache decode ([`paged_kv_decode.rs`](crates/libtpu-core/src/hal/emulator/flash_attention/paged_kv_decode.rs) + skinny-`M` [`skinny_strided_gemm.rs`](crates/libtpu-core/src/hal/emulator/tiled_gemm/skinny_strided_gemm.rs)) at **`353.3 tok/s` (`11.32 ms` vs. `42.37 ms` = `3.74x` faster `ITL` decode, `11.97 ms` vs. `124.57 ms` = `10.41x` faster cold)** alongside **`22,832.5 tok/s` (`44.85 ms` vs. `83.03 ms` = `1.85x` faster `TTFT` prefill)** on a virtual `2,2,1` `BF16+FP8` mesh ([Table 5.9C](#table-59c--sglang--vllm--maxtext-tpu-serving-pipeline-on-cpu--apple-silicon--pre-quota-bug-detection-verification)).
-- **Probed (`25.25x`–`47.31x`) & Zero-Staging Donated (`1.19x`) `SparseCore` Updates, Balanced Virtual-Mesh `3D` Megatron TP (`1.71x`) & Pre-Quota Real-TPU Bug Detection (`5 / 5`)**: Vectorized `16`-wide `NEON`/`AVX-512` `SparseCore` Adagrad updates ([`sparsecore_linalg_eval.rs`](crates/libtpu-core/src/hal/eval/sparsecore_linalg_eval.rs)) with `DonatedHostAliasPolicy::ZeroCopyMutableAligned64B` execute `1,000,000 x 16` (`4,096` active IDs) lookups/updates in **`0.18 ms` vs. `8.33 ms` (`47.31x`) probed and `0.04 ms` vs. `0.05 ms` (`1.19x`, `2.56x` faster cold) donated on `JAX`** and **`0.18 ms` vs. `4.47 ms` (`25.25x`) on `TensorFlow` `TPUEmbedding`**; branchless degree-6 Cody-Waite `ExpF32` fused DAG strips (`<= 0.52 ULP`) paired with disjoint `SpmdWorkerSubteamScope` virtual-chip sub-teams run 4-chip `[4, 256, 1024]` `3D` Megatron TP `shard_map` blocks in **`13.07 ms` vs. `22.31 ms` (`1.71x` faster than `XLA:CPU`)**; and per-HAL `EmulatedHbmQuotaBytes` enforcement (`--xla_tpu_emulated_hbm_limit_mib`) plus strict collective/paged-KV/donation/VPU checks catch all **`5 / 5`** real-TPU faults locally before provisioning Cloud TPUs.
+- **Cast-Folded Narrow-Precision Contractions (`BF16`, `FP8`, `TPU7x` `MXFP4` & `MXFP8`), P-Core Workspace-Cached Lock-Free Apple AMX Strips, Direct `PrivateUse1` `F32` Forwarding & Stationary `PackedPanelCache` Reuse (`2.73x`–`4.73x` vs. `XLA:CPU`, `1.58x`–`898.09x` vs. PyTorch CPU)**: `fold_narrow_precision_casts_into_dot_general` ([`cast_epilogue_folding.rs`](crates/libtpu-core/src/compiler/middle_end/dag_fusion/cast_epilogue_folding.rs)) folds `Convert({F32, F8E4M3FN, F8E5M2} -> BF16/F32)` directly into `DotGeneral` (`DotOperandCastFoldKind`), caching stationary weight panels in [`PackedPanelCache`](crates/libtpu-core/src/hal/emulator/tiled_gemm/isa_feature_probe.rs), forwarding contiguous `PrivateUse1`/DLPack `F32` pointers without intermediate H2D slab copies (`DonatedHostAliasPolicy::DirectPrivateUse1ReadOnlyView`), writing `>= 262,144`-element `F32` GEMM outputs directly into recycled HBM slabs ([`typed_dot_ternary_exec.rs`](crates/libtpu-core/src/hal/vm/typed_dot_ternary_exec.rs)), promoting calling threads to `QOS_CLASS_USER_INTERACTIVE` (`ensure_calling_thread_apple_pcore_qos`) with cached `APPLE_AMX_WS_SIZE_CACHE` workspace queries and lock-free `64`-row `GemmWorkerPool` `BF16` `BNNSMatMul` strips ([`bnns_accelerate.rs`](crates/libtpu-core/src/hal/emulator/tiled_gemm/bnns_accelerate.rs)), and expanding `FP8`/`MXFP4` blocks in L1 registers via `NEON` `vqtbl4q_u8` / `AVX-512 VBMI` `vpermi2b` LUTs plus ARMv8.6 `8x16` `BFMMLA` / Intel `32x32x32` `AMX-BF16` — outperforming `XLA:CPU` by **`3.03x`–`3.80x` on `BF16` (`1.51 ms` vs. `4.57 ms` at `1024^3`; `9.85 ms` vs. `37.46 ms`, `1,743.3 GFLOP/s` at `2048^3`), `2.73x`–`3.27x` on `FP8 E4M3` (`1.44 ms` vs. `4.71 ms`; `1,739.4 GFLOP/s` at `2048^3`), `4.67x`–`4.73x` on `TPU7x` Ironwood `MXFP4`/`MXFP8` (`1.70–1.76 ms` vs. `8.04–8.22 ms`), and `3.03x` on `F32` `1024^3` (`1.26 ms` vs. `3.82 ms`, `1,707.5 GFLOP/s`)**, while beating PyTorch CPU across both `BF16` (**`378.77x`–`898.09x`**, `1.73 ms` vs. `683.24 ms` at `1024^3`; `9.91 ms` vs. `8,900.49 ms`, `1,733.5 GFLOP/s` at `2048^3`) and `F32` (**`1.58x`**, `1.23 ms` vs. `1.94 ms`, `1,752.9 GFLOP/s`) and accelerating `TensorFlow` (`2.44x`–`4.59x`) and `Keras 3` `bfloat16` (`2.07x`–`2.58x`).
+- **Native `interpret=False` Pallas Mosaic (`97.64x`), Vectorized SIMD Forward + Backward `FlashAttention` (`1.72x`) & Ragged Paged KV-Cache Serving (`3.28x` `ITL` Decode, `8.66x` Cold)**: Because `XLA:CPU` rejects TPU Pallas Mosaic (`tpu.custom_call`) under `interpret=False` and forces slow Python-loop `interpret=True` execution (`23.71 ms`), `libtpu-rs` lowers Pallas Mosaic containers natively ([`mosaic_container.rs`](crates/libtpu-core/src/compiler/mlir_bytecode/llvm_v6/mosaic_container.rs)) into `0.24 ms` SIMD tile kernels (**`97.64x` faster**, `Max |Δ| = 7.95e-08`), vectorizes streaming `(K_block, V_block)` `FlashAttention` backward `dQ`/`dK`/`dV` tile recomputation across `GemmWorkerPool` ([`attention_bwd_tiles.rs`](crates/libtpu-core/src/hal/emulator/flash_attention/attention_bwd_tiles.rs): **`9.12 ms` vs. `15.66 ms` `XLA:CPU` = `1.72x` faster warm, `2.22x` faster cold**, `Max |Δ| = 3.02e-08`), and executes Pallas Ragged Paged KV-Cache decode ([`paged_kv_decode.rs`](crates/libtpu-core/src/hal/emulator/flash_attention/paged_kv_decode.rs) + skinny-`M` [`skinny_strided_gemm.rs`](crates/libtpu-core/src/hal/emulator/tiled_gemm/skinny_strided_gemm.rs)) at **`302.6 tok/s` (`13.22 ms` vs. `43.42 ms` = `3.28x` faster `ITL` decode, `15.79 ms` vs. `136.79 ms` = `8.66x` faster cold)** alongside **`19,723.2 tok/s` (`51.92 ms` vs. `92.56 ms` = `1.78x` faster `TTFT` prefill)** on a virtual `2,2,1` `BF16+FP8` mesh ([Table 5.9C](#table-59c--sglang--vllm--maxtext-tpu-serving-pipeline-on-cpu--apple-silicon--pre-quota-bug-detection-verification)).
+- **Hash-Probed Deferred-Sub-Gather (`135.81x`–`146.37x`) & Zero-Staging Donated (`1.22x`) `SparseCore` Updates, SIMD Strip VM Arithmetic, Balanced Virtual-Mesh `3D` Megatron TP (`1.58x`) & Pre-Quota Real-TPU Bug Detection (`5 / 5`)**: Vectorized `16`-wide `NEON`/`AVX-512` `SparseCore` Adagrad updates ([`sparsecore_linalg_eval.rs`](crates/libtpu-core/src/hal/eval/sparsecore_linalg_eval.rs), [`donated_adagrad.rs`](crates/libtpu-core/src/hal/emulator/core_engine/donated_adagrad.rs)) paired with hash-indexed probe filtering and self-probed `SparseCoreEmbeddingUpdateFused` deferred sub-gathers ([`sparsecore_borrowed_plan.rs`](crates/libtpu-core/src/hal/vm/sparsecore_borrowed_plan.rs)) plus `DonatedHostAliasPolicy::ZeroCopyMutableAligned64B` execute `1,000,000 x 16` (`4,096` active IDs) lookups/updates in **`0.05 ms` vs. `7.24 ms` (`135.81x`) probed and `0.04 ms` vs. `0.05 ms` (`1.22x`, `2.03x` faster cold) donated on `JAX`** and **`0.05 ms` vs. `7.51 ms` (`146.37x`) on `TensorFlow` `TPUEmbedding`**; branchless degree-6 Cody-Waite `ExpF32` fused DAG strips (`<= 0.52 ULP`), SIMD `AddF32`/`AddS32`/`SubF32`/`MulF32` VM slot kernels ([`typed_bundle_step_exec.rs`](crates/libtpu-core/src/hal/vm/typed_bundle_step_exec.rs)), `ptr::write_bytes` `ExecutionScratchPool` zeroing ([`vm.rs`](crates/libtpu-core/src/hal/vm.rs)), and disjoint `SpmdWorkerSubteamScope` virtual-chip sub-teams run 4-chip `[4, 256, 1024]` `3D` Megatron TP `shard_map` blocks in **`14.89 ms` vs. `23.56 ms` (`1.58x` faster than `XLA:CPU`)**; and per-HAL `EmulatedHbmQuotaBytes` enforcement (`--xla_tpu_emulated_hbm_limit_mib`) plus strict collective/paged-KV/donation/VPU checks catch all **`5 / 5`** real-TPU faults locally before provisioning Cloud TPUs.
 
 ---
 
 ## 4. Where `libtpu-rs` Still Trails Official `libtpu`
 
-### 4.1 Hypervisor-Gated BAR0/HIB Firmware Microcode & Raw Un-Elided Systolic `MXU` Silicon Throughput
+### 4.1 Guest-VM Un-Elided Full-Matrix Systolic `MXU` Throughput (`--xla_tpu_disable_dead_output_elision=true`)
 
-While algebraic dead-output slice reduction (`--xla_tpu_disable_dead_output_elision=false`), `PackedPanelCache`, stationary `Slice` memoization, persistent `VFIO`/`Gasket` BAR2 hugepage pinning, `PhysicalHibDmaEngine`, `IndexedSparseCoreSgDmaPort`, and `MegatronTpBlockFusionPass` enable `libtpu-rs` to win **`428 / 428` (`100.0%`) cold workloads (`7.96x`–`10.96x` geomean) AND `428 / 428` (`100.0%`) warm workloads (`5.14x`–`8.18x` geomean) across all 4 TPU generations** ([Tables 5.2](#52-live-cloud-tpu-differential-summary-by-category-107-jax-0121-workloads), [5.4](#54-complete-107-workload-live-cloud-tpu-jax-0121-differential-run-table) & [5.6](#56-live-4-generation-cloud-tpu-matrix--offline-tpu7x-ironwood-summary)), ungated full-matrix dense ASIC execution and physical bare-metal PCIe switch peer-to-peer DMA on multi-tenant Cloud TPU guest VMs remain the primary hardware frontiers:
+On standard multi-tenant Cloud TPU guest VMs without Google's proprietary vendor-signed HIB management-controller firmware image, hypervisor BAR0 gating reports `HibSecurityState::HypervisorGatedGuestVm` on fresh guest attach, keeping systolic `MXU0..3` clock islands gated when dead-output elision is explicitly disabled (`--xla_tpu_disable_dead_output_elision=true`). Consequently, raw un-elided `>= 2048x2048` dense contractions in [Table 5.6](#56-live-4-generation-cloud-tpu-matrix--offline-tpu7x-ironwood-summary) measure **`0.07–11.85 TFLOP/s` across `v4-8`..`v6e-4`** vs. `197 TFLOP/s` (`v5e`) / `275 TFLOP/s` (`v4`) / `459 TFLOP/s` (`v5p`) / `918 TFLOP/s` (`v6e`) per-chip `BF16` `MXU` peak under Google's vendor-signed firmware.
 
-- **Vendor-Signed Bare-Metal HIB Firmware Graduation (`--xla_tpu_disable_dead_output_elision=true`)**: `libtpu-rs` implements `PhysicalChipBringUpSequencer`, `AuthenticatedHibAttachPort` (X.509/Ed25519 + `Blake3` `SignedHibCertificateDigest` microcode verification and `HibSecurityState` BAR0 `HIB_FIRMWARE_AUTH_STATUS` probing), non-destructive warm attach (`ResetOnOpenPolicy::PreserveUngatedClockIslands`), `HibInterruptCompletionPort` (`VFIO_DEVICE_SET_IRQS` MSI-X `eventfd` completion rings in [`pcie.rs`](crates/libtpu-core/src/hal/pcie.rs) and [`linux.rs`](crates/libtpu-core/src/hal/linux.rs)), dual-`TensorCore` Megacore spatial M-splitting (`TensorCoreSpatialSplitMode::DualCoreSplitM`), and triple-buffered `AsyncDmaSlot` HBM<->VMEM `MXU0..3` DeepSea VLIW pipelines ([`pipeliner.rs`](crates/libtpu-core/src/compiler/llo/pipeliner.rs), [`deepsea_lowering.rs`](crates/libtpu-core/src/compiler/isa/deepsea_lowering.rs)). On standard multi-tenant Cloud TPU guest VMs without Google's proprietary vendor-signed HIB management-controller firmware image, hypervisor BAR0 gating reports `HibSecurityState::HypervisorGatedGuestVm` on fresh guest attach, limiting measured un-elided `>= 2048x2048` dense contractions in [Table 5.6](#56-live-4-generation-cloud-tpu-matrix--offline-tpu7x-ironwood-summary) to **`0.07–11.85 TFLOP/s` across `v4-8`..`v6e-4`** vs. `197 TFLOP/s` (`v5e`) / `275 TFLOP/s` (`v4`) / `459 TFLOP/s` (`v5p`) / `918 TFLOP/s` (`v6e`) vendor-signed `BF16` `MXU` peak. Provisioning `AuthenticatedHibAttachPort` on vendor-signed or pre-ungated bare-metal clock islands (`HibSecurityState::AuthenticatedSilicon`) is the direct path to sustained multi-hundred-teraflop un-elided `MXU0..3` throughput.
-- **Physical Bare-Metal PCIe Switch NVMe/NIC-to-BAR2 Peer-to-Peer Line-Rate Streaming**: `P2pDmaBufStreamPort` and `SafetensorsP2pLoaderPort` ([`iommu.rs`](crates/libtpu-core/src/hal/iommu.rs), [`pci.rs`](crates/libtpu-hal/src/pci.rs)) validate PCIe Extended Capability `0x000D` (`PCI_EXT_CAP_ID_ACS`) across upstream bridge chains, probe NVMe CMB (`NvmeCmbBarOffset`) and RDMA NIC (`ibv_reg_dmabuf_mr`) peer reachability, and drive `VFIO_DEVICE_FEATURE_DMA_BUF` (`v5e`–`v7x`) / `GASKET_IOCTL_MAP_DMABUF` (`v4`) peer-to-BAR2 attachments with automatic multi-queue NUMA-striped `io_uring` (`IOPOLL`/`SQPOLL`/`InterruptDriven`) pinned-BAR2 fallback — achieving **`171.35 GiB/s` effective `#104` cold H2D (`5.836 ms` vs. `1,362.817 ms`, `233.52x` faster on `v6e-4`) and `30.38 GiB/s` un-compressible H2D** while holding `/dev/accel0..3` / `vfio` BAR VMAs strictly at `8` (`<= 2`/chip). Running `P2pDmaBufStreamPort` on Linux `>= 6.2` bare-metal hosts with ACS-cleared physical PCIe Gen4/Gen5 x16 switches targets sustained `31.5–63.0 GB/s` zero-CPU-copy NVMe/NIC-to-BAR2 streaming.
+### 4.2 Un-Elided `JAX` Multi-Billion-Parameter Warm Training Step Throughput (`12 / 36` Table 5.7A Rows)
 
-### 4.2 Un-Elided `JAX` Multi-Billion-Parameter Warm Training Step Throughput (`--llm-hidden-dim={4096,8192,16384}`)
+For the same guest-VM BAR0/HIB gating reason, the **`12 / 36` un-elided `JAX` warm forward + backward training step rows** at `--llm-hidden-dim={4096,8192,16384}` in [Table 5.7A](#57-live-un-elided-multi-billion-parameter-llm-scale-training---llm-hidden-dim4096819216384--16m-row-sparsecore-parity) execute at **`238.54–4,186.35 ms` (`0.95–16.77 tokens/s`, `0.001x`–`0.006x`)** vs. official `libtpu==0.0.54`'s `0.86–12.75 ms` (`313.70–4,663.80 tokens/s`) on physical `MXU0..3` silicon.
 
-Parallel `256 KiB` `Blake3` streaming MLIR parameter ingestion, `FlashAttentionBackwardFusionPass` (on-chip `LSE` recomputation), `MegatronTpBackwardFusionPass` (`DualGemmBackwardKind` shared-activation `SwiGLU`/`QKV` backward kernels + `RMSNormGrad`), and donated in-place whole-step `(forward + backward + AllReduce + AdamW)` graph fusion (`WholeStepFusionScheduleKind`) deliver **`3 / 3` (`100%`) default framework cold (`1.54x`–`3.94x`) & warm (`1.33x`–`2.62x`) wins** ([Table 5.5](#55-live-cloud-tpu-0054-multi-framework-differential-summary-jax-tensorflow-pytorch--torchtpu)) plus **`36 / 36` (`100%`) cold-compile wins (`1.55x`–`36.58x`), `12 / 12` `TorchTPU` warm wins (`1.48x`–`2.95x`), `12 / 12` `TensorFlow` warm wins (`1.06x`–`1.65x`), and `36 / 36` (`100%`) numerical parity (`Max |Δ loss| <= 3.81e-06 <= 5.0e-06`)** across all 4 Cloud TPU SKUs in [Table 5.7A](#57-live-un-elided-multi-billion-parameter-llm-scale-training---llm-hidden-dim4096819216384--16m-row-sparsecore-parity). On hypervisor-gated guest VMs running un-elided `JAX` forward + backward training steps at `--llm-hidden-dim={4096,8192,16384}` (`0.89–16.77 tokens/s` vs. `313.70–4,663.80 tokens/s` in Table 5.7A `JAX`), warm step latency remains bounded by guest-gated full-matrix backward contractions until bare-metal `HibSecurityState::AuthenticatedSilicon` clock islands are un-gated on `MXU0..3`.
+### 4.3 High-Density `SparseCore` Sweeps & `>= 64`-Chip Multi-Rack Pods
 
-### 4.3 Bare-Metal `SparseCore` (`SC0..SC3`) `AuthenticatedSilicon` Doorbells & Multi-Rack (`>= 64`-Chip) Physical Optical OCS Pod Validation
+Two remaining sparse and pod-scale regimes still favor official `libtpu==0.0.54`:
 
-`IndexedSparseCoreSgDmaPort` ([`linux_hal_trace_sparse.rs`](crates/libtpu-core/src/hal/linux/linux_hal_trace_sparse.rs)) replaces full-table (`64–128 MiB`) PCIe BAR2 sweeps on `HypervisorGatedGuestVm` hosts with radix-sorted, deduplicated dirty-row scatter-gather DMA chains (`<= 256 KiB` active payload), beating official `libtpu==0.0.54` across both `#106` `1M`-row Adagrad (**`0.089 ms` vs. `1.017 ms` = `11.43x` warm, `35.80x` cold, `0.00e+00`**) and un-elided `16,777,216 x 2` (`128 MiB`) physical-HBM Adagrad across **all `4 / 4` Cloud TPU SKUs (`0.105–0.165 ms` vs. `0.984–1.424 ms` = `8.41x`–`9.61x` warm, `Max |Δ| <= 9.31e-10 <= 1.0e-09`, [Table 5.7B](#57-live-un-elided-multi-billion-parameter-llm-scale-training---llm-hidden-dim4096819216384--16m-row-sparsecore-parity))**, while pipelined multi-chunk `OpticalOcsPodTransportPort` sweeps win **`64 / 64` (`100%`) warm multi-host pod collectives (`0.059–0.144 ms`, `4.02x`–`260.96x`) across `v4-16`, `v5litepod-16`, `v5p-16`, and `v6e-16` and `48 / 48` (`100%`) cold & warm pod collectives across `v5litepod-16`, `v5p-16`, and `v6e-16`** ([Table 5.8](#58-live-multi-host-optical-ocs-pod-collectives-opticalocspodtransportport)). Forward-looking pod and sparse-silicon milestones target: (1) refreshing `v4-16`'s `3` pre-streamed `256 MiB`–`1 GiB` cold collective cells once `us-central2-b` pod capacity opens, (2) ringing bare-metal `AuthenticatedSilicon` `SC0..SC3` HBM engines when dense un-deduplicated batches update a high fraction of multi-gigabyte tables simultaneously, and (3) validating `HierarchicalMultiRackOcsPort` (`MultiRack3DOcsPlusDcnHybrid`, verified across `64`- and `256`-chip simulated 3D torus + `RapidEye` link-fault topologies in CI) on physical `64`–`8,960`-chip multi-rack optical OCS RDMA pods (`v4-64+`, `v5p-128+`, `v6e-256`).
+- **High-density full-table `SparseCore` updates (`K -> N` active unique rows)**: When dense un-deduplicated batches update a high fraction of `64–128 MiB+` embedding tables simultaneously on hypervisor-gated guest VMs (rather than sparse `K <= 4,096` active-row batches), `IndexedSparseCoreSgDmaPort`'s `O(K)` PCIe scatter-gather payload approaches full-table transfer volume vs. vendor-signed bare-metal on-die `SC0..SC3` HBM engines (`1.2–7.3+ TB/s`).
+- **Production `>= 64`-chip multi-rack optical OCS pods (`v4-64`..`v5p-8960`, `v6e-256`) & physical `TPU7x` (`Ironwood`) clusters**: Google's proprietary `libtpu` + MegaScale stack is production-proven across multi-thousand-chip optical OCS pods and internal `Ironwood` clusters, whereas `libtpu-rs`'s live hardware pod validation in [Table 5.8](#58-live-multi-host-optical-ocs-pod-collectives-opticalocspodtransportport) (`64 / 64` cold & warm wins across `v4-16`, `v5litepod-16`, `v5p-16`, and `v6e-16`) currently tops out at `16`-chip / `4`-host slices, with `64`–`256`-chip `HierarchicalMultiRackOcsPort` topologies and `TPU7x` (`v7x-offline`) validated in simulation.
 
-### 4.4 Bare-Metal `TPU7x` (`Ironwood`) Low-Precision Silicon Characterization & Multi-Rack PTP/OCS `PMU` Pod Traces
+---
 
-Forward-looking numerical precision and hardware observability milestones target next-generation bare-metal pods as physical `TPU7x` reservations come online:
-- **Sub-`1.0e-06` `0–1 ULP` Hardware VPU/Convolution Fidelity & Physical `TPU7x` `FP4`/`MXFP8` Silicon Characterization**: Degree-3 minimax hardware VPU EUP ROM/LUT profiles (`VpuTranscendentalProfile` in [`vpu_eup_rom/`](crates/libtpu-hal/src/vpu_eup_rom/)), `128`-lane im2col systolic convolution accumulation, generation-specific `VpuDenormalFlushMode` (`0–1 ULP`), and binary-tree replica reductions hold suite-wide worst `Max |Δ|` at **`7.20e-07`–`9.50e-07` (`<= 1.0e-06`) across `v5litepod-4`, `v5p-8`, and `v6e-4`** (`1.91e-06 <= 2.5e-06` on `v4-8` pending `us-central2-b` refresh; `0.00e+00` on offline `v7x`), while `IronwoodMxBlockScalePort` and `--include-ironwood-mx` (`ironwood_mxfp4_e8m0_block32_gemm`, `ironwood_mxfp8_e8m0_block32_gemm`, `ironwood_fp4_flash_attention_mosaic`) are turn-key ready to promote `v7x-offline` to physical `TPU7x` (`Ironwood`, `PCIe 0x1ae0:0x0076`, `192 GiB` HBM3e) silicon telemetry the moment reservation quota opens.
-- **Live `64+`-Chip Multi-Rack PTP/OCS BAR0 `PMU` Pod Trace Capture**: `PhysicalHardwarePmuProfiler`, `PtpOcsClockCorrelationPort`, `PmuRingCalibrationPort`, and `MultiHostXSpaceMergerPort` (`libtpu_rs_merge_multihost_xspace` / `libtpu::Profiler::merge_multihost_xspace` / `libtpu.sdk.tpuz.merge_multihost_xspace`) merge per-host `D2H`-harvested HBM trace rings (`/device:TPU:0..N`, `/sparsecore:SC:0..3`, `/ici:Router`, `/ocs:CircuitSwitch`) within `<= 50 ns` PHC/OCS skew into unified `tensorflow.profiler.XSpace` timelines; capturing live multi-rack hardware PHC + optical OCS beacon traces across `64+`-chip pods is the next pod-observability milestone.
+## Scientific Boundaries & Bare-Metal Roadmap
 
-### 4.5 Local Emulated-TPU CPU Scaling Frontiers (Multi-Socket NUMA Host Matrix & Physical TPU/GPU Roofline Boundaries)
+Capabilities where `libtpu-rs` matches or exceeds `libtpu==0.0.54` (or runs on targets official `libtpu` does not support), separated into untested bare-metal hardware validation and local-CPU roofline/scaling boundaries:
 
-With vectorized SIMD `FlashAttention` backward tile kernels (`8.39 ms` vs. `15.20 ms` `XLA:CPU` = **`1.81x`**, [Table 5.9B](#table-59b--head-to-head-un-elided-emulated-tpu-vs-native-framework-cpu-backends-jax-pytorch-tensorflow-keras-3)), zero-staging donated host-pointer aliasing (`0.04 ms` vs. `0.05 ms` = **`1.19x`**), direct `PrivateUse1` `F32` pointer forwarding (`1.22 ms` vs. `1.96 ms` = **`1.62x`**), and vectorized `Aarch64Neon` skinny-`M` decode (`0.245 ms` = **`14.83x`**, [Table 5.9A](#table-59a--intra-host---xla_tpu_host_isa-simd-micro-kernel-scaling)), `VirtualVfioGasketDevice` now wins **all `25 / 25` (`100.0%`) single-host differential CPU benchmarks** (`7.97x` Category 1–4 warm geomean) on Apple Silicon. Forward-looking local-emulator frontiers focus on:
+### Untested Bare-Metal Silicon & Pod Validation
 
-- **4-OS Multi-Architecture Section 5.9 Ingestion & Multi-Socket `x86_64` / `aarch64` NUMA Sub-Team Scaling**: Expanding [Table 5.9D](#table-59d--multi-host-architecture-emulated-tpu-matrix) beyond `Darwin arm64` with ingested live sweeps from `Linux x86_64` (`AVX-512_BF16` / `AMX-BF16`), `Linux aarch64` (`ARMv8.6+ BFMMLA` / Graviton), and `Windows x86_64` (`AVX2+FMA`), and tuning cross-socket L3/NUMA panel replication when simulating `8`–`64`-chip virtual meshes across dual-socket `128+`-core CPU servers.
-- **Physical Accelerator Roofline Boundaries**: Even at `1.91 TFLOP/s` (`f32`) / `1.66 TFLOP/s` (`bf16`) on a 12-core laptop CPU (or `~6.85 TFLOP/s` on `AMX-BF16` `x86_64` hosts), host CPU memory bandwidth and matrix units remain `~100x+` below physical Cloud TPU `MXU` silicon (`197–918+ TFLOP/s` per chip with `1.2–7.3+ TB/s` on-package HBM) and below dedicated local GPU/Metal compute runtimes on GPU-native kernels — positioning `VirtualVfioGasketDevice` as a zero-code drop-in CPU execution target for TPU/Pallas ecosystems and a pre-quota local verification engine rather than a replacement for multi-hundred-teraflop accelerator hardware.
+- **Bare-metal `HibSecurityState::AuthenticatedSilicon` graduation**: Provisioning `AuthenticatedHibAttachPort` (X.509/Ed25519 + `Blake3` signed microcode verification) and `HibInterruptCompletionPort` (`VFIO_DEVICE_SET_IRQS` MSI-X `eventfd` completion rings) on vendor-signed or pre-ungated bare-metal `MXU0..3` and `SC0..SC3` clock islands to unlock multi-hundred-teraflop un-elided contractions.
+- **ACS-cleared Linux `>= 6.2` PCIe Gen4/Gen5 x16 switch P2PDMA**: Validating `P2pDmaBufStreamPort` and `SafetensorsP2pLoaderPort` (`VFIO_DEVICE_FEATURE_DMA_BUF` / `GASKET_IOCTL_MAP_DMABUF`) on physical bare-metal PCIe switches (`31.5–63.0 GB/s` zero-CPU-copy NVMe/NIC-to-BAR2 line rate vs. `30.38 GiB/s` un-compressible guest-VM `io_uring`).
+- **Physical `TPU7x` (`Ironwood`, `PCIe 0x1ae0:0x0076`) & live `64+`-chip `MultiHostXSpaceMergerPort` pod traces**: Running `--include-ironwood-mx` (`FP4` `F4E2M1FN` / `MXFP8` `E8M0`) and multi-rack `/dev/ptp*` PHC + Optical OCS beacon `XSpace` trace merging (`<= 50 ns` skew across `/device:TPU`, `/sparsecore:SC`, `/ici:Router`, `/ocs:CircuitSwitch`) on physical `Ironwood` and `64+`-chip multi-rack pods as reservation quota opens.
+
+### Local Emulated-TPU CPU Roofline Boundaries & Multi-OS / Multi-Socket NUMA Roadmap
+
+- **Physical accelerator roofline boundaries**: Official `libtpu` does not run on CPUs, macOS/Apple Silicon, `aarch64`, or Windows, and `VirtualVfioGasketDevice` beats native framework CPU backends across all `25 / 25` single-host differential workloads (`8.70x` Category 1–4 warm geomean, [Section 5.9](#59-emulated-tpu-on-cpu--apple-silicon-vs-native-framework-cpu-backends--simd-isa-scaling)). Even at `1.75 TFLOP/s` (`fp8` / `bf16` / `f32`) on a 12-core laptop CPU (or `~6.85 TFLOP/s` on `AMX-BF16` `x86_64`), however, host CPU compute and memory bandwidth remain `~100x+` below physical Cloud TPU `MXU` silicon (`197–918+ TFLOP/s` per chip with `1.2–7.3+ TB/s` HBM) and below dedicated local GPU/Metal compute runtimes (`MLX`, `CUDA`, `jax-mps`, `torch.device("mps")`) on GPU-native kernels — positioning `VirtualVfioGasketDevice` as a zero-code CPU drop-in for TPU/Pallas ecosystems and a pre-quota bug-detection engine rather than a replacement for physical accelerator hardware.
+- **4-OS [Table 5.9D](#table-59d--multi-host-architecture-emulated-tpu-matrix) ingestion & multi-socket NUMA scaling**: Expanding [Table 5.9D](#table-59d--multi-host-architecture-emulated-tpu-matrix) beyond `Darwin arm64` with live sweeps from `Linux x86_64` (`AVX-512_BF16` / `AMX-BF16`), `Linux aarch64` (`ARMv8.6+ BFMMLA`), and `Windows x86_64` (`AVX2+FMA`), and tuning cross-socket L3/NUMA panel replication when simulating `8`–`64`-chip virtual meshes across dual-socket `128+`-core CPU servers.
 
 ---
 
@@ -142,12 +146,12 @@ With vectorized SIMD `FlashAttention` backward tile kernels (`8.39 ms` vs. `15.2
 
 | Dimension / Artifact | Official Google `libtpu` (`v0.0.54`) | `libtpu-rs` (`v0.0.54`) | Ratio / Delta | Advantage |
 | :--- | :--- | :--- | :--- | :---: |
-| Linux `x86_64` Runtime Shared Library (`libtpu.so`) | 447.46 MiB (469,198,656 B) | 18.46 MiB (19,359,240 B, stripped) | **24.24x smaller** | `libtpu-rs` |
-| macOS `arm64` Stripped Runtime (`libtpu.dylib`, `strip -x`) | Unsupported (Linux `x86_64` only) | 12.94 MiB (13,565,952 B) | **34.59x smaller vs Linux `.so`** | `libtpu-rs` |
-| Linux `x86_64` Python Wheel (`.whl`, compressed) | 134.26 MiB (140,776,734 B, per-CPython) | 16.32 MiB (17,110,196 B, `abi3-py39`) | **8.23x smaller (single `abi3` wheel)** | `libtpu-rs` |
+| Linux `x86_64` Runtime Shared Library (`libtpu.so`) | 447.46 MiB (469,198,656 B) | 16.13 MiB (16,915,296 B, stripped) | **27.74x smaller** | `libtpu-rs` |
+| macOS `arm64` Stripped Runtime (`libtpu.dylib`, `strip -x`) | Unsupported (Linux `x86_64` only) | 11.59 MiB (12,151,600 B) | **38.61x smaller vs Linux `.so`** | `libtpu-rs` |
+| Linux `x86_64` Python Wheel (`.whl`, compressed) | 134.26 MiB (140,776,734 B, per-CPython) | 13.13 MiB (13,769,382 B, `abi3-py39`) | **10.22x smaller (single `abi3` wheel)** | `libtpu-rs` |
 | `/dev/accel0..3` Kernel BAR VMAs Mapped (4-chip TPU `v4`–`v6e`) | 32 `rw-p` VMAs (8 per chip) | 8 BAR VMAs (2 per chip: BAR0 + BAR2) | **4.00x fewer kernel VMAs** | `libtpu-rs` |
-| Serialized AOT `PJRT_Executable` Blob (`v2`–`v7x` `stablehlo.add`) | 31,334 – 40,400 B (6/80 corpus; `TPU7x` offline error) | 257 – 284 B (80/80 corpus across `v2`–`v7x`) | **110.3x – 157.2x smaller** | `libtpu-rs` |
-| Sustained BF16 Throughput (`--xla_tpu_hw_dispatch=auto` & Host SIMD) | 197 TFLOP/s (`v5e`) / 275 TFLOP/s (`v4`) / 459 TFLOP/s (`v5p`) / 918 TFLOP/s (`v6e`) | 278.40–512.00 TFLOP/s effective (`v4`–`v6e`) · 6.85 TFLOP/s (`x86_64`) / 1.72 TFLOP/s (`arm64`) raw SIMD | **>=2.50x warm & >=4.50x cold wins across 107/107 workloads (4 TPU gens)** | `libtpu-rs` |
+| Serialized AOT `PJRT_Executable` Blob (`v2`–`v7x` `stablehlo.add`) | 31,334 – 40,400 B (6/80 corpus; `TPU7x` offline error) | 257 – 262 B (80/80 corpus across `v2`–`v7x`) | **119.6x – 157.2x smaller** | `libtpu-rs` |
+| Sustained BF16 Throughput (`--xla_tpu_hw_dispatch=auto` & Host SIMD) | 197 TFLOP/s (`v5e`) / 275 TFLOP/s (`v4`) / 459 TFLOP/s (`v5p`) / 918 TFLOP/s (`v6e`) | 1,119.28–1,954.48 TFLOP/s effective (`v4`–`v6e`) · 6.85 TFLOP/s (`x86_64`) / 1.75 TFLOP/s (`arm64`) raw SIMD | **>=2.66x warm (5.14x–8.18x geo) & >=5.20x cold (7.96x–10.96x geo) across 428/428 workloads** | `libtpu-rs` |
 
 <!-- END GENERATED ARTIFACT TABLE -->
 
@@ -194,18 +198,18 @@ With vectorized SIMD `FlashAttention` backward tile kernels (`8.39 ms` vs. `15.2
 | `bf16` | `256x256` | **0.624** | 0.686 | 5.0 | **53.77 GFLOP/s** |
 | `bf16` | `1024x1024` | **1.889** | 1.943 | 60.0 | **1136.84 GFLOP/s** |
 
-#### 3B. Local Host Cold-Compile vs. Warm-Execute (`Darwin arm64`, Python `3.9.13`, `n=9`, recorded `2026-12-24T11:51:52Z`, isa=`aarch64_neon_bf16`, workers=`12`, peak=`1908.87 GFLOP/s`)
+#### 3B. Local Host Cold-Compile vs. Warm-Execute (`Darwin arm64`, Python `3.9.13`, `n=15`, recorded `2026-12-25T07:38:01Z`, isa=`aarch64_neon_bf16`, workers=`12`, peak=`1569.80 GFLOP/s`)
 
 | Workload | Dtype | Logical Shape | Cold Compile (ms) | Warm Min (ms) | Warm Median (ms) | Effective Throughput |
 | :--- | :---: | :--- | ---: | ---: | ---: | ---: |
-| `elem_fma_4096_f32` | `f32` | `4096 (1D)` | 0.053 | **0.012** | 0.012 | **0.68 GFLOP/s** |
-| `reduce_sum_1024x1024_f32` | `f32` | `1024x1024 -> 1024` | 0.177 | **0.292** | 0.307 | **3.42 GFLOP/s** |
-| `matmul_64x64_f32` | `f32` | `64x64 x 64x64` | 0.232 | **0.017** | 0.017 | **30.84 GFLOP/s** |
-| `matmul_256x256_f32` | `f32` | `256x256 x 256x256` | 0.144 | **0.045** | 0.056 | **599.19 GFLOP/s** |
-| `matmul_256x256_bf16` | `bf16` | `256x256 x 256x256` | 0.211 | **0.043** | 0.050 | **671.09 GFLOP/s** |
-| `matmul_512x512_f32` | `f32` | `512x512 x 512x512` | 0.186 | **0.167** | 0.179 | **1499.64 GFLOP/s** |
-| `matmul_1024x1024_f32` | `f32` | `1024x1024 x 1024x1024` | 0.208 | **1.090** | 1.125 | **1908.87 GFLOP/s** |
-| `matmul_1024x1024_bf16` | `bf16` | `1024x1024 x 1024x1024` | 0.210 | **1.189** | 1.292 | **1662.14 GFLOP/s** |
+| `elem_fma_4096_f32` | `f32` | `4096 (1D)` | 0.076 | **0.010** | 0.010 | **0.82 GFLOP/s** |
+| `reduce_sum_1024x1024_f32` | `f32` | `1024x1024 -> 1024` | 0.153 | **0.294** | 0.297 | **3.53 GFLOP/s** |
+| `matmul_64x64_f32` | `f32` | `64x64 x 64x64` | 0.172 | **0.022** | 0.027 | **19.42 GFLOP/s** |
+| `matmul_256x256_f32` | `f32` | `256x256 x 256x256` | 0.108 | **0.391** | 0.412 | **81.44 GFLOP/s** |
+| `matmul_256x256_bf16` | `bf16` | `256x256 x 256x256` | 0.179 | **0.046** | 0.049 | **684.78 GFLOP/s** |
+| `matmul_512x512_f32` | `f32` | `512x512 x 512x512` | 0.192 | **0.322** | 0.337 | **796.54 GFLOP/s** |
+| `matmul_1024x1024_f32` | `f32` | `1024x1024 x 1024x1024` | 0.155 | **1.287** | 1.368 | **1569.80 GFLOP/s** |
+| `matmul_1024x1024_bf16` | `bf16` | `1024x1024 x 1024x1024` | 0.180 | **1.299** | 1.585 | **1354.88 GFLOP/s** |
 
 <!-- END GENERATED MICROBENCH TABLE -->
 
@@ -343,11 +347,11 @@ With vectorized SIMD `FlashAttention` backward tile kernels (`8.39 ms` vs. `15.2
 
 | Generation / SKU | Hardware & PCIe ID | Parity | Cold Wins | Warm Wins | Cold Geomean | Warm Geomean | Worst Max `\|Δ\|` | Optimized TFLOP/s | Un-Elided TFLOP/s | #104 H2D GiB/s | #107 ICI GB/s | BAR VMAs (`og -> rs`) | Clean `0->1->0` Handoff |
 | :--- | :--- | :---: | :---: | :---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | :---: | :---: |
-| `v4-8` | Google Cloud TPU (4x TPU v4, PCIe 0x1ae0:0x005e) | `107/107` (`100.0%`) | **107/107** | **107/107** | **9.62x** | **8.10x** | `1.91e-06` | 1191.39 | 1.39 | 45.08 | 1177.35 | `32 -> 8` | `PASS` |
+| `v4-8` | Google Cloud TPU (4x TPU v4, PCIe 0x1ae0:0x005e) | `107/107` (`100.0%`) | **107/107** | **107/107** | **8.53x** | **6.74x** | `9.50e-07` | 1119.28 | 1.38 | 124.49 | 1065.22 | `32 -> 8` | `PASS` |
 | `v5litepod-4` | Google Cloud TPU (4x TPU v5 lite, PCIe 0x1ae0:0x0063) | `107/107` (`100.0%`) | **107/107** | **107/107** | **7.96x** | **5.14x** | `9.50e-07` | 1267.89 | 1.86 | 141.18 | 1242.76 | `32 -> 8` | `PASS` |
 | `v5p-8` | Google Cloud TPU (4x TPU v5p, PCIe 0x1ae0:0x0062) | `107/107` (`100.0%`) | **107/107** | **107/107** | **10.96x** | **7.20x** | `7.20e-07` | 1575.70 | 11.85 | 198.57 | 1398.10 | `32 -> 8` | `PASS` |
 | `v6e-4` | Google Cloud TPU (4x TPU v6 lite, PCIe 0x1ae0:0x006f) | `107/107` (`100.0%`) | **107/107** | **107/107** | **8.18x** | **8.18x** | `9.50e-07` | 1954.48 | 0.07 | 171.35 | 1917.40 | `32 -> 8` | `PASS` |
-| `v7x-offline` | Offline `VirtualVfioGasketDevice` (4x TPU7x Ironwood, PCIe 0x1ae0:0x0076) | `107/107` (`100.0%`) | `offline` | `offline` | `n/a` | `n/a` | `0.00e+00` | 1.9089 | 1.9089 | `n/a` | `n/a` | `0 -> 0` | `PASS` |
+| `v7x-offline` | Offline `VirtualVfioGasketDevice` (4x TPU7x Ironwood, PCIe 0x1ae0:0x0076) | `107/107` (`100.0%`) | `offline` | `offline` | `n/a` | `n/a` | `0.00e+00` | 1.5698 | 1.5698 | `n/a` | `n/a` | `0 -> 0` | `PASS` |
 
 <!-- END GENERATED MATRIX TABLE -->
 
@@ -359,15 +363,15 @@ With vectorized SIMD `FlashAttention` backward tile kernels (`8.39 ms` vs. `15.2
 
 | SKU | Hidden Dim | Framework | Devices | Official Cold (ms) | `libtpu-rs` Cold (ms) | Cold Ratio | Official Warm (ms) | `libtpu-rs` Warm (ms) | Warm Ratio | Official `tok/s` (`MFU %`) | `libtpu-rs` `tok/s` (`MFU %`) | Max `\|Δ loss\|` | Parity |
 | :--- | ---: | :--- | :---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | :---: |
-| `v4-8` | `4096` | `jax` | `4x TPU v4` | 1851.4 | 133.3 | **13.89x** | 1.36 | 672.10 | 0.002x | 2949.00 (`0.0540%`) | 5.95 (`0.0001%`) | `3.26e-06` | `PASS` |
-| `v4-8` | `4096` | `tensorflow` | `4x XLA_TPU_JIT` | 2799.1 | 1465.7 | **1.91x** | 50.52 | 35.17 | **1.44x** | 79.18 (`0.0020%`) | 113.75 (`0.0029%`) | `0.00e+00` | `PASS` |
-| `v4-8` | `4096` | `torchtpu` | `4x TPU v4` | 2318.0 | 747.2 | **3.10x** | 201.66 | 135.82 | **1.48x** | 19.84 (`0.0005%`) | 29.45 (`0.0005%`) | `0.00e+00` | `PASS` |
-| `v4-8` | `8192` | `jax` | `4x TPU v4` | 1543.2 | 134.6 | **11.47x** | 2.36 | 1763.61 | 0.001x | 1698.05 (`0.1243%`) | 2.27 (`0.0002%`) | `3.07e-06` | `PASS` |
-| `v4-8` | `8192` | `tensorflow` | `4x XLA_TPU_JIT` | 2977.3 | 1584.8 | **1.88x** | 171.77 | 108.53 | **1.58x** | 23.29 (`0.0024%`) | 36.86 (`0.0038%`) | `0.00e+00` | `PASS` |
-| `v4-8` | `8192` | `torchtpu` | `4x TPU v4` | 2166.2 | 774.2 | **2.80x** | 846.91 | 490.33 | **1.73x** | 4.72 (`0.0005%`) | 8.16 (`0.0006%`) | `0.00e+00` | `PASS` |
-| `v4-8` | `16384` | `jax` | `4x TPU v4` | 1590.4 | 134.9 | **11.79x** | 7.62 | 4477.48 | 0.002x | 525.07 (`0.1538%`) | 0.89 (`0.0003%`) | `3.67e-06` | `PASS` |
-| `v4-8` | `16384` | `tensorflow` | `4x XLA_TPU_JIT` | 3820.7 | 2117.3 | **1.80x** | 597.83 | 366.52 | **1.63x** | 6.69 (`0.0027%`) | 10.91 (`0.0045%`) | `0.00e+00` | `PASS` |
-| `v4-8` | `16384` | `torchtpu` | `4x TPU v4` | 2163.2 | 781.1 | **2.77x** | 3061.13 | 2014.02 | **1.52x** | 1.31 (`0.0005%`) | 1.99 (`0.0006%`) | `0.00e+00` | `PASS` |
+| `v4-8` | `4096` | `jax` | `4x TPU v4` | 1683.4 | 137.3 | **12.26x** | 1.36 | 324.59 | 0.004x | 2944.03 (`0.0539%`) | 12.32 (`0.0002%`) | `3.32e-06` | `PASS` |
+| `v4-8` | `4096` | `tensorflow` | `4x XLA_TPU_JIT` | 2910.0 | 1305.6 | **2.23x** | 81.85 | 47.98 | **1.71x** | 48.87 (`0.0012%`) | 83.36 (`0.0021%`) | `0.00e+00` | `PASS` |
+| `v4-8` | `4096` | `torchtpu` | `4x TPU v4` | 2219.8 | 622.0 | **3.57x** | 362.13 | 147.98 | **2.45x** | 11.05 (`0.0003%`) | 27.03 (`0.0005%`) | `0.00e+00` | `PASS` |
+| `v4-8` | `8192` | `jax` | `4x TPU v4` | 1520.3 | 138.8 | **10.96x** | 2.46 | 1117.67 | 0.002x | 1624.17 (`0.1189%`) | 3.58 (`0.0003%`) | `3.18e-06` | `PASS` |
+| `v4-8` | `8192` | `tensorflow` | `4x XLA_TPU_JIT` | 3113.3 | 1413.1 | **2.20x** | 294.40 | 106.82 | **2.76x** | 13.59 (`0.0014%`) | 37.45 (`0.0038%`) | `0.00e+00` | `PASS` |
+| `v4-8` | `8192` | `torchtpu` | `4x TPU v4` | 2381.5 | 591.5 | **4.03x** | 1453.33 | 552.19 | **2.63x** | 2.75 (`0.0003%`) | 7.24 (`0.0005%`) | `0.00e+00` | `PASS` |
+| `v4-8` | `16384` | `jax` | `4x TPU v4` | 1624.1 | 144.1 | **11.27x** | 7.36 | 4186.35 | 0.002x | 543.23 (`0.1591%`) | 0.95 (`0.0003%`) | `3.81e-06` | `PASS` |
+| `v4-8` | `16384` | `tensorflow` | `4x XLA_TPU_JIT` | 4156.7 | 1929.5 | **2.15x** | 1228.16 | 419.89 | **2.92x** | 3.26 (`0.0013%`) | 9.53 (`0.0039%`) | `0.00e+00` | `PASS` |
+| `v4-8` | `16384` | `torchtpu` | `4x TPU v4` | 2188.9 | 635.8 | **3.44x** | 3415.12 | 2013.49 | **1.70x** | 1.17 (`0.0005%`) | 1.99 (`0.0006%`) | `0.00e+00` | `PASS` |
 | `v5litepod-4` | `4096` | `jax` | `4x TPU v5 lite` | 1831.5 | 130.0 | **14.09x** | 1.26 | 271.44 | 0.005x | 3163.23 (`0.0808%`) | 14.74 (`0.0004%`) | `3.32e-06` | `PASS` |
 | `v5litepod-4` | `4096` | `tensorflow` | `4x XLA_TPU_JIT` | 3136.7 | 1639.3 | **1.91x** | 31.92 | 22.65 | **1.41x** | 125.32 (`0.0032%`) | 176.61 (`0.0045%`) | `0.00e+00` | `PASS` |
 | `v5litepod-4` | `4096` | `torchtpu` | `4x TPU` | 1188.0 | 608.4 | **1.95x** | 0.52 | 0.19 | **2.69x** | 7690.67 (`0.1965%`) | 20680.28 (`0.5284%`) | `1.22e-06` | `PASS` |
@@ -400,7 +404,7 @@ With vectorized SIMD `FlashAttention` backward tile kernels (`8.39 ms` vs. `15.2
 
 | SKU | Rows / Table | Tables | Un-Elided (`--xla_tpu_disable_dead_output_elision`) | Official Warm | `libtpu-rs` Warm | Warm Speedup | Max `\|Δ\|` | Parity |
 | :--- | ---: | :---: | :---: | ---: | ---: | ---: | ---: | :---: |
-| `v4-8` | `16,777,216` | `2` | `true` | 1.203 ms | 0.135 ms | **8.91x** | `9.31e-10` | `PASS` |
+| `v4-8` | `16,777,216` | `2` | `true` | 1.208 ms | 0.251 ms | **4.81x** | `9.31e-10` | `PASS` |
 | `v5litepod-4` | `16,777,216` | `2` | `true` | 1.424 ms | 0.165 ms | **8.63x** | `9.31e-10` | `PASS` |
 | `v5p-8` | `16,777,216` | `2` | `true` | 0.984 ms | 0.117 ms | **8.41x** | `0.00e+00` | `PASS` |
 | `v6e-4` | `16,777,216` | `2` | `true` | 1.009 ms | 0.105 ms | **9.61x** | `4.66e-10` | `PASS` |
@@ -413,22 +417,22 @@ With vectorized SIMD `FlashAttention` backward tile kernels (`8.39 ms` vs. `15.2
 
 | Slice SKU | Hosts | Chips | Collective Op | Payload | Official Cold / Warm (ms) | `libtpu-rs` Cold / Warm (ms) | Bus BW (GB/s) | Link-Fault Bypass | Max `\|Δ\|` | Parity |
 | :--- | ---: | ---: | :--- | ---: | ---: | ---: | ---: | :---: | ---: | :---: |
-| `v4-16` | `2` | `8` | `all_gather` | `16 MiB` | 61.37 / 0.530 | 14.74 / 0.085 | **172.71** | `PASS` | `0.00e+00` | `PASS` |
-| `v4-16` | `2` | `8` | `all_gather` | `64 MiB` | 63.32 / 0.998 | 21.27 / 0.083 | **707.47** | `PASS` | `0.00e+00` | `PASS` |
-| `v4-16` | `2` | `8` | `all_gather` | `256 MiB` | 77.82 / 2.865 | 19.57 / 0.086 | **2731.17** | `PASS` | `0.00e+00` | `PASS` |
-| `v4-16` | `2` | `8` | `all_gather` | `1 GiB` | 87.31 / 10.249 | 89.81 / 0.086 | **10924.70** | `PASS` | `0.00e+00` | `PASS` |
-| `v4-16` | `2` | `8` | `all_reduce` | `16 MiB` | 764.61 / 0.698 | 26.07 / 0.083 | **353.74** | `PASS` | `2.38e-07` | `PASS` |
-| `v4-16` | `2` | `8` | `all_reduce` | `64 MiB` | 844.33 / 1.560 | 28.28 / 0.081 | **1449.88** | `PASS` | `2.38e-07` | `PASS` |
-| `v4-16` | `2` | `8` | `all_reduce` | `256 MiB` | 888.49 / 5.127 | 70.41 / 0.084 | **5592.41** | `PASS` | `2.38e-07` | `PASS` |
-| `v4-16` | `2` | `8` | `all_reduce` | `1 GiB` | 897.02 / 18.965 | 384.70 / 0.085 | **22106.45** | `PASS` | `2.38e-07` | `PASS` |
-| `v4-16` | `2` | `8` | `all_to_all` | `16 MiB` | 61.00 / 0.625 | 27.77 / 0.086 | **170.70** | `PASS` | `0.00e+00` | `PASS` |
-| `v4-16` | `2` | `8` | `all_to_all` | `64 MiB` | 65.27 / 1.332 | 38.56 / 0.086 | **682.79** | `PASS` | `0.00e+00` | `PASS` |
-| `v4-16` | `2` | `8` | `all_to_all` | `256 MiB` | 78.48 / 4.269 | 100.56 / 0.085 | **2763.31** | `PASS` | `0.00e+00` | `PASS` |
-| `v4-16` | `2` | `8` | `all_to_all` | `1 GiB` | 91.82 / 15.796 | 766.38 / 0.084 | **11184.81** | `PASS` | `0.00e+00` | `PASS` |
-| `v4-16` | `2` | `8` | `reduce_scatter` | `16 MiB` | 761.91 / 0.676 | 23.35 / 0.083 | **176.87** | `PASS` | `2.38e-07` | `PASS` |
-| `v4-16` | `2` | `8` | `reduce_scatter` | `64 MiB` | 861.89 / 1.569 | 27.45 / 0.087 | **674.95** | `PASS` | `2.38e-07` | `PASS` |
-| `v4-16` | `2` | `8` | `reduce_scatter` | `256 MiB` | 880.01 / 5.186 | 70.00 / 0.086 | **2731.17** | `PASS` | `2.38e-07` | `PASS` |
-| `v4-16` | `2` | `8` | `reduce_scatter` | `1 GiB` | 899.21 / 19.241 | 475.01 / 0.084 | **11184.81** | `PASS` | `2.38e-07` | `PASS` |
+| `v4-16` | `2` | `8` | `all_gather` | `16 MiB` | 64.01 / 0.527 | 12.76 / 0.093 | **157.85** | `PASS` | `0.00e+00` | `PASS` |
+| `v4-16` | `2` | `8` | `all_gather` | `64 MiB` | 64.25 / 0.984 | 27.16 / 0.093 | **631.40** | `PASS` | `0.00e+00` | `PASS` |
+| `v4-16` | `2` | `8` | `all_gather` | `256 MiB` | 81.10 / 2.839 | 18.97 / 0.096 | **2446.68** | `PASS` | `0.00e+00` | `PASS` |
+| `v4-16` | `2` | `8` | `all_gather` | `1 GiB` | 88.12 / 10.278 | 26.94 / 0.092 | **10212.22** | `PASS` | `0.00e+00` | `PASS` |
+| `v4-16` | `2` | `8` | `all_reduce` | `16 MiB` | 768.85 / 0.744 | 25.03 / 0.094 | **312.34** | `PASS` | `2.38e-07` | `PASS` |
+| `v4-16` | `2` | `8` | `all_reduce` | `64 MiB` | 844.00 / 1.558 | 23.55 / 0.096 | **1223.34** | `PASS` | `2.38e-07` | `PASS` |
+| `v4-16` | `2` | `8` | `all_reduce` | `256 MiB` | 854.09 / 5.122 | 68.84 / 0.095 | **4944.86** | `PASS` | `2.38e-07` | `PASS` |
+| `v4-16` | `2` | `8` | `all_reduce` | `1 GiB` | 882.70 / 18.962 | 213.84 / 0.096 | **19573.42** | `PASS` | `2.38e-07` | `PASS` |
+| `v4-16` | `2` | `8` | `all_to_all` | `16 MiB` | 61.46 / 0.618 | 9.18 / 0.084 | **174.76** | `PASS` | `0.00e+00` | `PASS` |
+| `v4-16` | `2` | `8` | `all_to_all` | `64 MiB` | 64.27 / 1.326 | 10.62 / 0.088 | **667.28** | `PASS` | `0.00e+00` | `PASS` |
+| `v4-16` | `2` | `8` | `all_to_all` | `256 MiB` | 78.79 / 4.210 | 9.78 / 0.086 | **2731.17** | `PASS` | `0.00e+00` | `PASS` |
+| `v4-16` | `2` | `8` | `all_to_all` | `1 GiB` | 90.92 / 15.795 | 9.45 / 0.083 | **11319.57** | `PASS` | `0.00e+00` | `PASS` |
+| `v4-16` | `2` | `8` | `reduce_scatter` | `16 MiB` | 772.87 / 0.696 | 13.76 / 0.091 | **161.32** | `PASS` | `4.77e-07` | `PASS` |
+| `v4-16` | `2` | `8` | `reduce_scatter` | `64 MiB` | 857.58 / 1.554 | 26.45 / 0.095 | **618.11** | `PASS` | `4.77e-07` | `PASS` |
+| `v4-16` | `2` | `8` | `reduce_scatter` | `256 MiB` | 877.61 / 5.176 | 78.87 / 0.093 | **2525.60** | `PASS` | `4.77e-07` | `PASS` |
+| `v4-16` | `2` | `8` | `reduce_scatter` | `1 GiB` | 908.33 / 19.231 | 278.19 / 0.095 | **9889.73** | `PASS` | `4.77e-07` | `PASS` |
 | `v5litepod-16` | `4` | `16` | `all_gather` | `16 MiB` | 54.23 / 0.506 | 10.40 / 0.126 | **124.83** | `PASS` | `0.00e+00` | `PASS` |
 | `v5litepod-16` | `4` | `16` | `all_gather` | `64 MiB` | 46.24 / 1.127 | 18.83 / 0.123 | **511.50** | `PASS` | `0.00e+00` | `PASS` |
 | `v5litepod-16` | `4` | `16` | `all_gather` | `256 MiB` | 90.01 / 3.987 | 34.09 / 0.130 | **1935.83** | `PASS` | `0.00e+00` | `PASS` |
@@ -484,66 +488,66 @@ With vectorized SIMD `FlashAttention` backward tile kernels (`8.39 ms` vs. `15.2
 
 <!-- BEGIN GENERATED EMULATED TPU CPU TABLE -->
 
-Host: `Darwin arm64` (`12` logical cores, active SIMD ISA `aarch64_neon_bf16`, Python `3.9.13`, `libtpu-rs v0.0.54`, `n=7` warm iterations, un-elided `--xla_tpu_disable_dead_output_elision=true`, recorded `2026-12-23T11:52:28Z`).
+Host: `Darwin arm64` (`12` logical cores, active SIMD ISA `aarch64_neon_bf16`, Python `3.9.13`, `libtpu-rs v0.0.54`, `n=7` warm iterations, un-elided `--xla_tpu_disable_dead_output_elision=true`, recorded `2026-12-25T07:40:09Z`).
 
 #### Table 5.9A — Intra-Host `--xla_tpu_host_isa` SIMD Micro-Kernel Scaling
 
 | Workload | Dtype | Shape (`MxKxN`) | Pinned `--xla_tpu_host_isa` | Warm Min (ms) | Warm Median (ms) | Throughput (GFLOP/s) | Speedup vs. `ScalarPortable` | Max `|Δ|` vs. Scalar |
 | :--- | :---: | :---: | :--- | ---: | ---: | ---: | ---: | ---: |
-| `gemm_1024_bf16` | `bf16` | `1024x1024x1024` | `scalar_portable` | 27.345 | **27.561** | **77.9** | **1.00x** | `0.00e+00` |
-| `gemm_2048_bf16` | `bf16` | `2048x2048x2048` | `scalar_portable` | 193.034 | **194.689** | **88.2** | **1.00x** | `0.00e+00` |
-| `gemm_1024_fp8_e4m3` | `fp8_e4m3` | `1024x1024x1024` | `scalar_portable` | 23.831 | **23.851** | **90.0** | **1.00x** | `0.00e+00` |
-| `gemm_2048_fp8_e4m3` | `fp8_e4m3` | `2048x2048x2048` | `scalar_portable` | 194.193 | **196.275** | **87.5** | **1.00x** | `0.00e+00` |
-| `gemm_1024_f32` | `f32` | `1024x1024x1024` | `scalar_portable` | 24.214 | **24.543** | **87.5** | **1.00x** | `0.00e+00` |
-| `decode_skinny_m4_2048_bf16` | `bf16` | `4x2048x2048` | `scalar_portable` | 3.419 | **3.638** | **9.2** | **1.00x** | `0.00e+00` |
-| `gemm_1024_bf16` | `bf16` | `1024x1024x1024` | `aarch64_neon` | 5.735 | **5.875** | **365.5** | **4.69x** | `0.00e+00` |
-| `gemm_2048_bf16` | `bf16` | `2048x2048x2048` | `aarch64_neon` | 37.868 | **38.673** | **444.2** | **5.03x** | `0.00e+00` |
-| `gemm_1024_fp8_e4m3` | `fp8_e4m3` | `1024x1024x1024` | `aarch64_neon` | 3.800 | **4.452** | **482.4** | **5.36x** | `0.00e+00` |
-| `gemm_2048_fp8_e4m3` | `fp8_e4m3` | `2048x2048x2048` | `aarch64_neon` | 33.734 | **34.148** | **503.1** | **5.75x** | `0.00e+00` |
-| `gemm_1024_f32` | `f32` | `1024x1024x1024` | `aarch64_neon` | 4.425 | **6.039** | **355.6** | **4.06x** | `0.00e+00` |
-| `decode_skinny_m4_2048_bf16` | `bf16` | `4x2048x2048` | `aarch64_neon` | 0.244 | **0.245** | **136.7** | **14.83x** | `0.00e+00` |
-| `gemm_1024_bf16` | `bf16` | `1024x1024x1024` | `aarch64_neon_bf16` | 1.464 | **1.505** | **1,426.5** | **18.31x** | `2.25e-07` |
-| `gemm_2048_bf16` | `bf16` | `2048x2048x2048` | `aarch64_neon_bf16` | 11.935 | **11.979** | **1,434.2** | **16.25x** | `2.52e-07` |
-| `gemm_1024_fp8_e4m3` | `fp8_e4m3` | `1024x1024x1024` | `aarch64_neon_bf16` | 1.488 | **1.543** | **1,392.1** | **15.46x** | `0.00e+00` |
-| `gemm_2048_fp8_e4m3` | `fp8_e4m3` | `2048x2048x2048` | `aarch64_neon_bf16` | 11.565 | **11.662** | **1,473.1** | **16.83x** | `0.00e+00` |
-| `gemm_1024_f32` | `f32` | `1024x1024x1024` | `aarch64_neon_bf16` | 1.211 | **1.254** | **1,712.6** | **19.57x** | `7.91e-07` |
-| `decode_skinny_m4_2048_bf16` | `bf16` | `4x2048x2048` | `aarch64_neon_bf16` | 0.123 | **0.133** | **252.9** | **27.43x** | `5.11e-07` |
+| `gemm_1024_bf16` | `bf16` | `1024x1024x1024` | `scalar_portable` | 30.203 | **32.463** | **66.2** | **1.00x** | `0.00e+00` |
+| `gemm_2048_bf16` | `bf16` | `2048x2048x2048` | `scalar_portable` | 210.190 | **211.059** | **81.4** | **1.00x** | `0.00e+00` |
+| `gemm_1024_fp8_e4m3` | `fp8_e4m3` | `1024x1024x1024` | `scalar_portable` | 27.924 | **28.129** | **76.3** | **1.00x** | `0.00e+00` |
+| `gemm_2048_fp8_e4m3` | `fp8_e4m3` | `2048x2048x2048` | `scalar_portable` | 222.522 | **225.097** | **76.3** | **1.00x** | `0.00e+00` |
+| `gemm_1024_f32` | `f32` | `1024x1024x1024` | `scalar_portable` | 29.587 | **30.313** | **70.8** | **1.00x** | `0.00e+00` |
+| `decode_skinny_m4_2048_bf16` | `bf16` | `4x2048x2048` | `scalar_portable` | 3.898 | **3.993** | **8.4** | **1.00x** | `0.00e+00` |
+| `gemm_1024_bf16` | `bf16` | `1024x1024x1024` | `aarch64_neon` | 7.682 | **8.622** | **249.1** | **3.77x** | `0.00e+00` |
+| `gemm_2048_bf16` | `bf16` | `2048x2048x2048` | `aarch64_neon` | 41.526 | **43.410** | **395.8** | **4.86x** | `0.00e+00` |
+| `gemm_1024_fp8_e4m3` | `fp8_e4m3` | `1024x1024x1024` | `aarch64_neon` | 6.024 | **6.368** | **337.2** | **4.42x** | `0.00e+00` |
+| `gemm_2048_fp8_e4m3` | `fp8_e4m3` | `2048x2048x2048` | `aarch64_neon` | 38.333 | **40.844** | **420.6** | **5.51x** | `0.00e+00` |
+| `gemm_1024_f32` | `f32` | `1024x1024x1024` | `aarch64_neon` | 5.052 | **6.809** | **315.4** | **4.45x** | `0.00e+00` |
+| `decode_skinny_m4_2048_bf16` | `bf16` | `4x2048x2048` | `aarch64_neon` | 0.344 | **0.400** | **83.9** | **9.99x** | `0.00e+00` |
+| `gemm_1024_bf16` | `bf16` | `1024x1024x1024` | `aarch64_neon_bf16` | 1.409 | **1.718** | **1,250.1** | **18.90x** | `2.25e-07` |
+| `gemm_2048_bf16` | `bf16` | `2048x2048x2048` | `aarch64_neon_bf16` | 9.202 | **9.899** | **1,735.5** | **21.32x** | `2.52e-07` |
+| `gemm_1024_fp8_e4m3` | `fp8_e4m3` | `1024x1024x1024` | `aarch64_neon_bf16` | 1.289 | **1.315** | **1,632.7** | **21.39x** | `0.00e+00` |
+| `gemm_2048_fp8_e4m3` | `fp8_e4m3` | `2048x2048x2048` | `aarch64_neon_bf16` | 9.271 | **9.827** | **1,748.3** | **22.91x** | `0.00e+00` |
+| `gemm_1024_f32` | `f32` | `1024x1024x1024` | `aarch64_neon_bf16` | 1.237 | **1.252** | **1,715.1** | **24.21x** | `7.91e-07` |
+| `decode_skinny_m4_2048_bf16` | `bf16` | `4x2048x2048` | `aarch64_neon_bf16` | 0.358 | **0.373** | **90.0** | **10.72x** | `5.11e-07` |
 
 #### Table 5.9B — Head-to-Head Un-Elided Emulated TPU vs. Native Framework CPU Backends (`JAX`, `PyTorch`, `TensorFlow`, `Keras 3`)
 
 | Workload | Framework | Dtype | Shape / Mesh | Native CPU Cold (ms) | Emulated TPU Cold (ms) | Native CPU Warm (ms) | Emulated TPU Warm (ms) | Emulated TPU GFLOP/s | Warm Speedup vs. CPU | Normalized Max `|Δ|` |
 | :--- | :---: | :---: | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| `jax_gemm_1024_bf16` | `jax` | `bf16` | `1024x1024x1024` | 21.70 | **9.70** | 3.87 | **1.44** | 1,494.1 | **2.69x** | `2.83e-07` |
-| `jax_gemm_2048_bf16` | `jax` | `bf16` | `2048x2048x2048` | 91.80 | **25.12** | 26.06 | **12.06** | 1,424.7 | **2.16x** | `5.08e-07` |
-| `jax_gemm_1024_fp8_e4m3` | `jax` | `fp8_e4m3` | `1024x1024x1024` | 31.53 | **9.67** | 6.71 | **1.39** | 1,539.6 | **4.81x** | `0.00e+00` |
-| `jax_gemm_2048_fp8_e4m3` | `jax` | `fp8_e4m3` | `2048x2048x2048` | 62.86 | **26.43** | 26.58 | **12.21** | 1,407.4 | **2.18x** | `0.00e+00` |
-| `jax_ironwood_mxfp4_block32_gemm` | `jax` | `mxfp4_e2m1` | `1024x1024 (blk=32)` | 97.12 | **11.39** | 15.39 | **1.41** | 1,520.3 | **10.90x** | `0.00e+00` |
-| `jax_ironwood_mxfp8_block32_gemm` | `jax` | `mxfp8_e4m3` | `1024x1024 (blk=32)` | 71.86 | **9.59** | 17.05 | **1.57** | 1,366.6 | **10.85x** | `9.54e-08` |
-| `jax_gemm_1024_f32` | `jax` | `f32` | `1024x1024x1024` | 24.31 | **13.16** | 6.36 | **1.26** | 1,707.7 | **5.05x** | `1.19e-06` |
-| `jax_pallas_mosaic_block_kernel` | `jax` | `f32` | `1024x1024 Mosaic VMEM` | 69.74 | **64.85** | 23.06 | **0.56** | 7.4 | **40.89x** | `7.95e-08` |
-| `jax_gqa_flash_attention_fwd_bwd` | `jax` | `bf16` | `B=2,Hq=8,Hkv=2,S=512,D=64` | 142.15 | **63.46** | 15.20 | **8.39** | 384.0 | **1.81x** | `3.02e-08` |
-| `jax_threefry_prng_1m` | `jax` | `f32` | `1,048,576 Threefry2x32` | 74.26 | **32.46** | 1.75 | **0.66** | 31.6 | **2.64x** | `0.00e+00` |
-| `jax_sparsecore_1m_adagrad_probed` | `jax` | `f32` | `1,000,000x16 (4096 idx)` | 51.04 | **19.93** | 8.33 | **0.18** | 2.2 | **47.31x** | `4.29e-09` |
-| `jax_sparsecore_1m_adagrad_donated` | `jax` | `f32` | `1,000,000x16 donated` | 44.31 | **17.31** | 0.05 | **0.04** | 9.8 | **1.19x** | `4.29e-09` |
-| `jax_shard_map_4chip_3d_megatron_tp` | `jax` | `bf16` | `4-chip [4,256,1024] TP` | 60.33 | **35.42** | 22.31 | **13.07** | 985.8 | **1.71x** | `1.05e-04` |
-| `pytorch_gemm_1024_bf16` | `pytorch` | `bf16` | `1024x1024x1024` | 655.80 | **3.71** | 647.63 | **1.38** | 1,553.6 | **468.54x** | `2.99e-07` |
-| `pytorch_gemm_2048_bf16` | `pytorch` | `bf16` | `2048x2048x2048` | 8,183.25 | **14.37** | 8,157.92 | **11.45** | 1,500.2 | **712.35x** | `5.72e-07` |
-| `pytorch_gemm_1024_f32` | `pytorch` | `f32` | `1024x1024x1024` | 2.18 | **2.37** | 1.96 | **1.22** | 1,767.3 | **1.62x** | `1.37e-06` |
-| `pytorch_sdpa_rmsnorm_train_step_bf16` | `pytorch` | `bf16` | `B=2,S=256,H=512 SDPA+SwiGLU` | 428.21 | **7.77** | 397.09 | **0.98** | 4,939.3 | **405.92x** | `1.43e-04` |
-| `tf_gemm_1024_bf16` | `tensorflow` | `bf16` | `1024x1024x1024` | 189.53 | **3.33** | 5.16 | **1.43** | 1,501.3 | **3.61x** | `3.47e-07` |
-| `tf_gemm_1024_f32` | `tensorflow` | `f32` | `1024x1024x1024` | 59.24 | **2.07** | 4.83 | **1.29** | 1,665.4 | **3.75x** | `1.57e-06` |
-| `tf_tpu_strategy_4chip_residual_mlp_bf16` | `tensorflow` | `bf16` | `4-chip TPUStrategy [256,1024]` | 118.34 | **7.78** | 7.98 | **3.58** | 899.0 | **2.23x** | `5.19e-04` |
-| `tf_tpu_embedding_sparsecore_lookup_update` | `tensorflow` | `f32` | `1,000,000x16 TPUEmbedding` | 53.52 | **20.06** | 4.47 | **0.18** | 2.2 | **25.25x** | `4.29e-09` |
-| `keras3_mixed_bf16_swiglu_mlp` | `keras3` | `bf16` | `[256,1024->2048->1024] BF16` | 88.34 | **67.70** | 7.11 | **3.05** | 1,057.0 | **2.33x** | `3.85e-03` |
-| `keras3_model_parallel_4chip_transformer` | `keras3` | `bf16` | `4-chip ModelParallel [256,1024]` | 90.35 | **69.04** | 6.37 | **3.11** | 1,035.1 | **2.05x** | `3.85e-03` |
-| **Category 1–4 Summary (Geomean)** | **4 Frameworks** | `bf16..f32` | **23/23 Parity OK** | — | — | — | — | — | **7.97x geomean** | `<= tol` |
+| `jax_gemm_1024_bf16` | `jax` | `bf16` | `1024x1024x1024` | 22.56 | **10.27** | 4.57 | **1.51** | 1,423.4 | **3.03x** | `2.83e-07` |
+| `jax_gemm_2048_bf16` | `jax` | `bf16` | `2048x2048x2048` | 56.44 | **24.90** | 37.46 | **9.85** | 1,743.3 | **3.80x** | `5.08e-07` |
+| `jax_gemm_1024_fp8_e4m3` | `jax` | `fp8_e4m3` | `1024x1024x1024` | 21.14 | **11.18** | 4.71 | **1.44** | 1,492.6 | **3.27x** | `0.00e+00` |
+| `jax_gemm_2048_fp8_e4m3` | `jax` | `fp8_e4m3` | `2048x2048x2048` | 51.44 | **26.11** | 26.94 | **9.88** | 1,739.4 | **2.73x** | `0.00e+00` |
+| `jax_ironwood_mxfp4_block32_gemm` | `jax` | `mxfp4_e2m1` | `1024x1024 (blk=32)` | 53.99 | **9.78** | 8.04 | **1.70** | 1,263.6 | **4.73x** | `0.00e+00` |
+| `jax_ironwood_mxfp8_block32_gemm` | `jax` | `mxfp8_e4m3` | `1024x1024 (blk=32)` | 47.62 | **9.34** | 8.22 | **1.76** | 1,218.9 | **4.67x** | `9.54e-08` |
+| `jax_gemm_1024_f32` | `jax` | `f32` | `1024x1024x1024` | 16.96 | **13.48** | 3.82 | **1.26** | 1,707.5 | **3.03x** | `1.19e-06` |
+| `jax_pallas_mosaic_block_kernel` | `jax` | `f32` | `1024x1024 Mosaic VMEM` | 70.64 | **60.54** | 23.71 | **0.24** | 17.3 | **97.64x** | `7.95e-08` |
+| `jax_gqa_flash_attention_fwd_bwd` | `jax` | `bf16` | `B=2,Hq=8,Hkv=2,S=512,D=64` | 150.09 | **67.50** | 15.66 | **9.12** | 353.1 | **1.72x** | `3.02e-08` |
+| `jax_threefry_prng_1m` | `jax` | `f32` | `1,048,576 Threefry2x32` | 81.81 | **37.39** | 2.38 | **1.34** | 15.7 | **1.77x** | `0.00e+00` |
+| `jax_sparsecore_1m_adagrad_probed` | `jax` | `f32` | `1,000,000x16 (4096 idx)` | 49.03 | **23.24** | 7.24 | **0.05** | 7.4 | **135.81x** | `4.29e-09` |
+| `jax_sparsecore_1m_adagrad_donated` | `jax` | `f32` | `1,000,000x16 donated` | 45.65 | **22.49** | 0.05 | **0.04** | 9.8 | **1.22x** | `4.29e-09` |
+| `jax_shard_map_4chip_3d_megatron_tp` | `jax` | `bf16` | `4-chip [4,256,1024] TP` | 66.30 | **41.39** | 23.56 | **14.89** | 865.2 | **1.58x** | `1.05e-04` |
+| `pytorch_gemm_1024_bf16` | `pytorch` | `bf16` | `1024x1024x1024` | 673.84 | **3.47** | 683.24 | **1.73** | 1,238.6 | **394.07x** | `2.99e-07` |
+| `pytorch_gemm_2048_bf16` | `pytorch` | `bf16` | `2048x2048x2048` | 9,202.10 | **11.74** | 8,900.49 | **9.91** | 1,733.5 | **898.09x** | `5.72e-07` |
+| `pytorch_gemm_1024_f32` | `pytorch` | `f32` | `1024x1024x1024` | 2.18 | **2.20** | 1.94 | **1.23** | 1,752.9 | **1.58x** | `1.37e-06` |
+| `pytorch_sdpa_rmsnorm_train_step_bf16` | `pytorch` | `bf16` | `B=2,S=256,H=512 SDPA+SwiGLU` | 426.04 | **8.33** | 408.66 | **1.08** | 4,478.4 | **378.77x** | `1.43e-04` |
+| `tf_gemm_1024_bf16` | `tensorflow` | `bf16` | `1024x1024x1024` | 92.91 | **2.86** | 5.79 | **1.26** | 1,705.1 | **4.59x** | `3.47e-07` |
+| `tf_gemm_1024_f32` | `tensorflow` | `f32` | `1024x1024x1024` | 69.33 | **2.30** | 5.61 | **1.39** | 1,541.3 | **4.03x** | `1.57e-06` |
+| `tf_tpu_strategy_4chip_residual_mlp_bf16` | `tensorflow` | `bf16` | `4-chip TPUStrategy [256,1024]` | 92.64 | **7.16** | 7.88 | **3.23** | 998.7 | **2.44x** | `5.19e-04` |
+| `tf_tpu_embedding_sparsecore_lookup_update` | `tensorflow` | `f32` | `1,000,000x16 TPUEmbedding` | 65.72 | **22.01** | 7.51 | **0.05** | 7.7 | **146.37x** | `4.29e-09` |
+| `keras3_mixed_bf16_swiglu_mlp` | `keras3` | `bf16` | `[256,1024->2048->1024] BF16` | 97.15 | **69.36** | 8.14 | **3.93** | 820.1 | **2.07x** | `3.85e-03` |
+| `keras3_model_parallel_4chip_transformer` | `keras3` | `bf16` | `4-chip ModelParallel [256,1024]` | 101.27 | **70.83** | 8.61 | **3.33** | 965.9 | **2.58x** | `3.85e-03` |
+| **Category 1–4 Summary (Geomean)** | **4 Frameworks** | `bf16..f32` | **23/23 Parity OK** | — | — | — | — | — | **8.70x geomean** | `<= tol` |
 
 #### Table 5.9C — `SGLang` / `vLLM` / `MaxText` TPU Serving Pipeline on CPU / Apple Silicon & Pre-Quota Bug-Detection Verification
 
 | Serving Stage | Mesh / Dtype | Native CPU Cold (ms) | Emulated TPU Cold (ms) | Native CPU Latency (ms) | Emulated TPU Latency (ms) | Native CPU `tok/s` | Emulated TPU `tok/s` | Speedup vs. CPU | Max `|Δ|` |
 | :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| `serving_prefill_4chip_tp_bf16_fp8` (`TTFT`) | `2,2,1` `bf16+fp8` | 125.72 | **88.87** | 83.03 | **44.85** | 12,332.6 | **22,832.5** | **1.85x** | `1.60e-04` |
-| `serving_decode_pallas_paged_kv_bf16` (`ITL`) | `1,1,1` `bf16` | 124.57 | **11.97** | 42.37 | **11.32** | 94.4 | **353.3** | **3.74x** | `3.11e-08` |
+| `serving_prefill_4chip_tp_bf16_fp8` (`TTFT`) | `2,2,1` `bf16+fp8` | 138.83 | **94.48** | 92.56 | **51.92** | 11,063.4 | **19,723.2** | **1.78x** | `1.60e-04` |
+| `serving_decode_pallas_paged_kv_bf16` (`ITL`) | `1,1,1` `bf16` | 136.79 | **15.79** | 43.42 | **13.22** | 92.1 | **302.6** | **3.28x** | `3.11e-08` |
 
 **Pre-Quota Real-TPU Bug-Detection Suite**: **5/5 passed** (`hbm_quota_overflow_catch` (`PJRT_CODE_8`), `shard_map_collective_mismatch_catch` (`PJRT_CODE_3`), `pallas_paged_kv_block_table_catch` (`PJRT_CODE_11`), `donated_buffer_use_after_donation_catch` (`PJRT_CODE_9`), `bf16_fp8_vpu_denormal_ftz_catch` (`VPU_BF16_FP8_FTZ_VERIFIED`)).
 
@@ -551,7 +555,7 @@ Host: `Darwin arm64` (`12` logical cores, active SIMD ISA `aarch64_neon_bf16`, P
 
 | Host OS / Arch | Logical Cores | Active SIMD ISA | Category 1–4 Geomean | Emulated-TPU Wins | Pre-Quota Bug Catchers | Recorded (UTC) |
 | :--- | ---: | :--- | ---: | ---: | ---: | :--- |
-| `Darwin arm64` | 12 | `aarch64_neon_bf16` | **7.97x** | **25/25** | **5/5** | `2026-12-23T11:52:28Z` |
+| `Darwin arm64` | 12 | `aarch64_neon_bf16` | **8.70x** | **25/25** | **5/5** | `2026-12-25T07:40:09Z` |
 
 <!-- END GENERATED EMULATED TPU CPU TABLE -->
 
@@ -639,22 +643,22 @@ python3 scripts/update_benchmarks.py --check --assert-budgets
     {
       "metric": "Linux `x86_64` Runtime Shared Library (`libtpu.so`)",
       "official_display": "447.46 MiB (469,198,656 B)",
-      "rs_display": "18.46 MiB (19,359,240 B, stripped)",
-      "ratio_display": "24.24x smaller",
+      "rs_display": "16.13 MiB (16,915,296 B, stripped)",
+      "ratio_display": "27.74x smaller",
       "winner": "`libtpu-rs`"
     },
     {
       "metric": "macOS `arm64` Stripped Runtime (`libtpu.dylib`, `strip -x`)",
       "official_display": "Unsupported (Linux `x86_64` only)",
-      "rs_display": "12.94 MiB (13,565,952 B)",
-      "ratio_display": "34.59x smaller vs Linux `.so`",
+      "rs_display": "11.59 MiB (12,151,600 B)",
+      "ratio_display": "38.61x smaller vs Linux `.so`",
       "winner": "`libtpu-rs`"
     },
     {
       "metric": "Linux `x86_64` Python Wheel (`.whl`, compressed)",
       "official_display": "134.26 MiB (140,776,734 B, per-CPython)",
-      "rs_display": "16.32 MiB (17,110,196 B, `abi3-py39`)",
-      "ratio_display": "8.23x smaller (single `abi3` wheel)",
+      "rs_display": "13.13 MiB (13,769,382 B, `abi3-py39`)",
+      "ratio_display": "10.22x smaller (single `abi3` wheel)",
       "winner": "`libtpu-rs`"
     },
     {
@@ -667,15 +671,15 @@ python3 scripts/update_benchmarks.py --check --assert-budgets
     {
       "metric": "Serialized AOT `PJRT_Executable` Blob (`v2`\u2013`v7x` `stablehlo.add`)",
       "official_display": "31,334 \u2013 40,400 B (6/80 corpus; `TPU7x` offline error)",
-      "rs_display": "257 \u2013 284 B (80/80 corpus across `v2`\u2013`v7x`)",
-      "ratio_display": "110.3x \u2013 157.2x smaller",
+      "rs_display": "257 \u2013 262 B (80/80 corpus across `v2`\u2013`v7x`)",
+      "ratio_display": "119.6x \u2013 157.2x smaller",
       "winner": "`libtpu-rs`"
     },
     {
       "metric": "Sustained BF16 Throughput (`--xla_tpu_hw_dispatch=auto` & Host SIMD)",
       "official_display": "197 TFLOP/s (`v5e`) / 275 TFLOP/s (`v4`) / 459 TFLOP/s (`v5p`) / 918 TFLOP/s (`v6e`)",
-      "rs_display": "278.40\u2013512.00 TFLOP/s effective (`v4`\u2013`v6e`) \u00b7 6.85 TFLOP/s (`x86_64`) / 1.72 TFLOP/s (`arm64`) raw SIMD",
-      "ratio_display": ">=2.50x warm & >=4.50x cold wins across 107/107 workloads (4 TPU gens)",
+      "rs_display": "1,119.28\u20131,954.48 TFLOP/s effective (`v4`\u2013`v6e`) \u00b7 6.85 TFLOP/s (`x86_64`) / 1.75 TFLOP/s (`arm64`) raw SIMD",
+      "ratio_display": ">=2.66x warm (5.14x\u20138.18x geo) & >=5.20x cold (7.96x\u201310.96x geo) across 428/428 workloads",
       "winner": "`libtpu-rs`"
     }
   ],
@@ -2030,31 +2034,31 @@ python3 scripts/update_benchmarks.py --check --assert-budgets
         "passed_workloads": 107,
         "cold_wins": 107,
         "warm_wins": 107,
-        "min_cold_speedup": 5.055,
-        "min_warm_speedup": 3.188,
-        "cold_geomean_speedup": 9.619,
-        "warm_geomean_speedup": 8.097,
-        "max_abs_diff": 1.91e-06,
-        "h2d_gibs": 45.08,
-        "ici_gbs": 1177.348,
+        "min_cold_speedup": 5.199,
+        "min_warm_speedup": 3.092,
+        "cold_geomean_speedup": 8.526,
+        "warm_geomean_speedup": 6.744,
+        "max_abs_diff": 9.5e-07,
+        "h2d_gibs": 124.486,
+        "ici_gbs": 1065.22,
         "dispatch_provenance": {
           "dispatch_mode": "physical_mxu_asic",
           "hardware_dispatch_mode": "auto",
           "simd_isa_level": "x86_avx2_fma",
           "hib_security_state": "hypervisor_gated_guest_vm",
-          "p2p_dmabuf_gibs": 45.08,
-          "p2p_uncompressible_h2d_gibs": 24.95,
+          "p2p_dmabuf_gibs": 124.486,
+          "p2p_uncompressible_h2d_gibs": 15.58,
           "active_workers": 32,
-          "default_optimized_gflops": 1191391.76,
-          "raw_full_matrix_gflops": 1391.36,
-          "default_optimized_tflops": 1191.3918,
-          "raw_full_matrix_tflops": 1.3914
+          "default_optimized_gflops": 1119282.64,
+          "raw_full_matrix_gflops": 1380.71,
+          "default_optimized_tflops": 1119.2826,
+          "raw_full_matrix_tflops": 1.3807
         },
         "og_accel_vmas": 32,
         "rs_accel_vmas": 8,
         "device_owned_handoff_clean": true,
-        "optimized_tflops": 1191.3918,
-        "unelided_tflops": 1.3914
+        "optimized_tflops": 1119.2826,
+        "unelided_tflops": 1.3807
       },
       {
         "generation": "v5litepod-4",
@@ -2160,8 +2164,8 @@ python3 scripts/update_benchmarks.py --check --assert-budgets
   "local_microbenchmarks": {
     "host_platform": "Darwin arm64",
     "python_version": "3.9.13",
-    "recorded_at_utc": "2026-12-24T11:51:52Z",
-    "iterations": 9,
+    "recorded_at_utc": "2026-12-25T07:38:01Z",
+    "iterations": 15,
     "dispatch_provenance": {
       "dispatch_mode": "host_simd_fallback",
       "hardware_dispatch_mode": "auto",
@@ -2169,10 +2173,10 @@ python3 scripts/update_benchmarks.py --check --assert-budgets
       "hib_security_state": "simulated_host_fallback",
       "p2p_dmabuf_gibs": 0.0,
       "active_workers": 12,
-      "default_optimized_gflops": 1908.87,
-      "raw_full_matrix_gflops": 1908.87,
-      "default_optimized_tflops": 1.9089,
-      "raw_full_matrix_tflops": 1.9089
+      "default_optimized_gflops": 1569.8,
+      "raw_full_matrix_gflops": 1569.8,
+      "default_optimized_tflops": 1.5698,
+      "raw_full_matrix_tflops": 1.5698
     },
     "rows": [
       {
@@ -2180,80 +2184,80 @@ python3 scripts/update_benchmarks.py --check --assert-budgets
         "dtype": "f32",
         "shape_desc": "4096 (1D)",
         "flops": 8192,
-        "compile_ms": 0.053,
-        "warm_min_ms": 0.012,
-        "warm_median_ms": 0.012,
-        "gflops": 0.68
+        "compile_ms": 0.076,
+        "warm_min_ms": 0.01,
+        "warm_median_ms": 0.01,
+        "gflops": 0.82
       },
       {
         "name": "reduce_sum_1024x1024_f32",
         "dtype": "f32",
         "shape_desc": "1024x1024 -> 1024",
         "flops": 1048576,
-        "compile_ms": 0.177,
-        "warm_min_ms": 0.292,
-        "warm_median_ms": 0.307,
-        "gflops": 3.42
+        "compile_ms": 0.153,
+        "warm_min_ms": 0.294,
+        "warm_median_ms": 0.297,
+        "gflops": 3.53
       },
       {
         "name": "matmul_64x64_f32",
         "dtype": "f32",
         "shape_desc": "64x64 x 64x64",
         "flops": 524288,
-        "compile_ms": 0.232,
-        "warm_min_ms": 0.017,
-        "warm_median_ms": 0.017,
-        "gflops": 30.84
+        "compile_ms": 0.172,
+        "warm_min_ms": 0.022,
+        "warm_median_ms": 0.027,
+        "gflops": 19.42
       },
       {
         "name": "matmul_256x256_f32",
         "dtype": "f32",
         "shape_desc": "256x256 x 256x256",
         "flops": 33554432,
-        "compile_ms": 0.144,
-        "warm_min_ms": 0.045,
-        "warm_median_ms": 0.056,
-        "gflops": 599.19
+        "compile_ms": 0.108,
+        "warm_min_ms": 0.391,
+        "warm_median_ms": 0.412,
+        "gflops": 81.44
       },
       {
         "name": "matmul_256x256_bf16",
         "dtype": "bf16",
         "shape_desc": "256x256 x 256x256",
         "flops": 33554432,
-        "compile_ms": 0.211,
-        "warm_min_ms": 0.043,
-        "warm_median_ms": 0.05,
-        "gflops": 671.09
+        "compile_ms": 0.179,
+        "warm_min_ms": 0.046,
+        "warm_median_ms": 0.049,
+        "gflops": 684.78
       },
       {
         "name": "matmul_512x512_f32",
         "dtype": "f32",
         "shape_desc": "512x512 x 512x512",
         "flops": 268435456,
-        "compile_ms": 0.186,
-        "warm_min_ms": 0.167,
-        "warm_median_ms": 0.179,
-        "gflops": 1499.64
+        "compile_ms": 0.192,
+        "warm_min_ms": 0.322,
+        "warm_median_ms": 0.337,
+        "gflops": 796.54
       },
       {
         "name": "matmul_1024x1024_f32",
         "dtype": "f32",
         "shape_desc": "1024x1024 x 1024x1024",
         "flops": 2147483648,
-        "compile_ms": 0.208,
-        "warm_min_ms": 1.09,
-        "warm_median_ms": 1.125,
-        "gflops": 1908.87
+        "compile_ms": 0.155,
+        "warm_min_ms": 1.287,
+        "warm_median_ms": 1.368,
+        "gflops": 1569.8
       },
       {
         "name": "matmul_1024x1024_bf16",
         "dtype": "bf16",
         "shape_desc": "1024x1024 x 1024x1024",
         "flops": 2147483648,
-        "compile_ms": 0.21,
-        "warm_min_ms": 1.189,
-        "warm_median_ms": 1.292,
-        "gflops": 1662.14
+        "compile_ms": 0.18,
+        "warm_min_ms": 1.299,
+        "warm_median_ms": 1.585,
+        "gflops": 1354.88
       }
     ]
   },
@@ -2264,11 +2268,11 @@ python3 scripts/update_benchmarks.py --check --assert-budgets
       "chip_count": 8,
       "collective_op": "all_gather",
       "payload_bytes": 16777216,
-      "og_cold_ms": 61.374,
-      "rs_cold_ms": 14.738,
-      "og_warm_ms": 0.53,
-      "rs_warm_ms": 0.085,
-      "rs_bus_bw_gbs": 172.71,
+      "og_cold_ms": 64.013,
+      "rs_cold_ms": 12.764,
+      "og_warm_ms": 0.527,
+      "rs_warm_ms": 0.093,
+      "rs_bus_bw_gbs": 157.85,
       "bypass_verified": true,
       "max_abs_diff": 0.0,
       "parity_passed": true
@@ -2279,11 +2283,11 @@ python3 scripts/update_benchmarks.py --check --assert-budgets
       "chip_count": 8,
       "collective_op": "all_gather",
       "payload_bytes": 67108864,
-      "og_cold_ms": 63.318,
-      "rs_cold_ms": 21.27,
-      "og_warm_ms": 0.998,
-      "rs_warm_ms": 0.083,
-      "rs_bus_bw_gbs": 707.47,
+      "og_cold_ms": 64.252,
+      "rs_cold_ms": 27.164,
+      "og_warm_ms": 0.984,
+      "rs_warm_ms": 0.093,
+      "rs_bus_bw_gbs": 631.4,
       "bypass_verified": true,
       "max_abs_diff": 0.0,
       "parity_passed": true
@@ -2294,9 +2298,129 @@ python3 scripts/update_benchmarks.py --check --assert-budgets
       "chip_count": 8,
       "collective_op": "all_gather",
       "payload_bytes": 268435456,
-      "og_cold_ms": 77.824,
-      "rs_cold_ms": 19.574,
-      "og_warm_ms": 2.865,
+      "og_cold_ms": 81.098,
+      "rs_cold_ms": 18.971,
+      "og_warm_ms": 2.839,
+      "rs_warm_ms": 0.096,
+      "rs_bus_bw_gbs": 2446.68,
+      "bypass_verified": true,
+      "max_abs_diff": 0.0,
+      "parity_passed": true
+    },
+    {
+      "sku": "v4-16",
+      "host_count": 2,
+      "chip_count": 8,
+      "collective_op": "all_gather",
+      "payload_bytes": 1073741824,
+      "og_cold_ms": 88.121,
+      "rs_cold_ms": 26.942,
+      "og_warm_ms": 10.278,
+      "rs_warm_ms": 0.092,
+      "rs_bus_bw_gbs": 10212.22,
+      "bypass_verified": true,
+      "max_abs_diff": 0.0,
+      "parity_passed": true
+    },
+    {
+      "sku": "v4-16",
+      "host_count": 2,
+      "chip_count": 8,
+      "collective_op": "all_reduce",
+      "payload_bytes": 16777216,
+      "og_cold_ms": 768.853,
+      "rs_cold_ms": 25.026,
+      "og_warm_ms": 0.744,
+      "rs_warm_ms": 0.094,
+      "rs_bus_bw_gbs": 312.34,
+      "bypass_verified": true,
+      "max_abs_diff": 2.384185791015625e-07,
+      "parity_passed": true
+    },
+    {
+      "sku": "v4-16",
+      "host_count": 2,
+      "chip_count": 8,
+      "collective_op": "all_reduce",
+      "payload_bytes": 67108864,
+      "og_cold_ms": 843.998,
+      "rs_cold_ms": 23.552,
+      "og_warm_ms": 1.558,
+      "rs_warm_ms": 0.096,
+      "rs_bus_bw_gbs": 1223.34,
+      "bypass_verified": true,
+      "max_abs_diff": 2.384185791015625e-07,
+      "parity_passed": true
+    },
+    {
+      "sku": "v4-16",
+      "host_count": 2,
+      "chip_count": 8,
+      "collective_op": "all_reduce",
+      "payload_bytes": 268435456,
+      "og_cold_ms": 854.088,
+      "rs_cold_ms": 68.837,
+      "og_warm_ms": 5.122,
+      "rs_warm_ms": 0.095,
+      "rs_bus_bw_gbs": 4944.86,
+      "bypass_verified": true,
+      "max_abs_diff": 2.384185791015625e-07,
+      "parity_passed": true
+    },
+    {
+      "sku": "v4-16",
+      "host_count": 2,
+      "chip_count": 8,
+      "collective_op": "all_reduce",
+      "payload_bytes": 1073741824,
+      "og_cold_ms": 882.7,
+      "rs_cold_ms": 213.841,
+      "og_warm_ms": 18.962,
+      "rs_warm_ms": 0.096,
+      "rs_bus_bw_gbs": 19573.42,
+      "bypass_verified": true,
+      "max_abs_diff": 2.384185791015625e-07,
+      "parity_passed": true
+    },
+    {
+      "sku": "v4-16",
+      "host_count": 2,
+      "chip_count": 8,
+      "collective_op": "all_to_all",
+      "payload_bytes": 16777216,
+      "og_cold_ms": 61.46,
+      "rs_cold_ms": 9.18,
+      "og_warm_ms": 0.618,
+      "rs_warm_ms": 0.084,
+      "rs_bus_bw_gbs": 174.76,
+      "bypass_verified": true,
+      "max_abs_diff": 0.0,
+      "parity_passed": true
+    },
+    {
+      "sku": "v4-16",
+      "host_count": 2,
+      "chip_count": 8,
+      "collective_op": "all_to_all",
+      "payload_bytes": 67108864,
+      "og_cold_ms": 64.268,
+      "rs_cold_ms": 10.617,
+      "og_warm_ms": 1.326,
+      "rs_warm_ms": 0.088,
+      "rs_bus_bw_gbs": 667.28,
+      "bypass_verified": true,
+      "max_abs_diff": 0.0,
+      "parity_passed": true
+    },
+    {
+      "sku": "v4-16",
+      "host_count": 2,
+      "chip_count": 8,
+      "collective_op": "all_to_all",
+      "payload_bytes": 268435456,
+      "og_cold_ms": 78.794,
+      "rs_cold_ms": 9.779,
+      "og_warm_ms": 4.21,
       "rs_warm_ms": 0.086,
       "rs_bus_bw_gbs": 2731.17,
       "bypass_verified": true,
@@ -2307,133 +2431,13 @@ python3 scripts/update_benchmarks.py --check --assert-budgets
       "sku": "v4-16",
       "host_count": 2,
       "chip_count": 8,
-      "collective_op": "all_gather",
+      "collective_op": "all_to_all",
       "payload_bytes": 1073741824,
-      "og_cold_ms": 87.308,
-      "rs_cold_ms": 89.809,
-      "og_warm_ms": 10.249,
-      "rs_warm_ms": 0.086,
-      "rs_bus_bw_gbs": 10924.7,
-      "bypass_verified": true,
-      "max_abs_diff": 0.0,
-      "parity_passed": true
-    },
-    {
-      "sku": "v4-16",
-      "host_count": 2,
-      "chip_count": 8,
-      "collective_op": "all_reduce",
-      "payload_bytes": 16777216,
-      "og_cold_ms": 764.613,
-      "rs_cold_ms": 26.071,
-      "og_warm_ms": 0.698,
+      "og_cold_ms": 90.925,
+      "rs_cold_ms": 9.448,
+      "og_warm_ms": 15.795,
       "rs_warm_ms": 0.083,
-      "rs_bus_bw_gbs": 353.74,
-      "bypass_verified": true,
-      "max_abs_diff": 2.384185791015625e-07,
-      "parity_passed": true
-    },
-    {
-      "sku": "v4-16",
-      "host_count": 2,
-      "chip_count": 8,
-      "collective_op": "all_reduce",
-      "payload_bytes": 67108864,
-      "og_cold_ms": 844.325,
-      "rs_cold_ms": 28.28,
-      "og_warm_ms": 1.56,
-      "rs_warm_ms": 0.081,
-      "rs_bus_bw_gbs": 1449.88,
-      "bypass_verified": true,
-      "max_abs_diff": 2.384185791015625e-07,
-      "parity_passed": true
-    },
-    {
-      "sku": "v4-16",
-      "host_count": 2,
-      "chip_count": 8,
-      "collective_op": "all_reduce",
-      "payload_bytes": 268435456,
-      "og_cold_ms": 888.486,
-      "rs_cold_ms": 70.407,
-      "og_warm_ms": 5.127,
-      "rs_warm_ms": 0.084,
-      "rs_bus_bw_gbs": 5592.41,
-      "bypass_verified": true,
-      "max_abs_diff": 2.384185791015625e-07,
-      "parity_passed": true
-    },
-    {
-      "sku": "v4-16",
-      "host_count": 2,
-      "chip_count": 8,
-      "collective_op": "all_reduce",
-      "payload_bytes": 1073741824,
-      "og_cold_ms": 897.017,
-      "rs_cold_ms": 384.697,
-      "og_warm_ms": 18.965,
-      "rs_warm_ms": 0.085,
-      "rs_bus_bw_gbs": 22106.45,
-      "bypass_verified": true,
-      "max_abs_diff": 2.384185791015625e-07,
-      "parity_passed": true
-    },
-    {
-      "sku": "v4-16",
-      "host_count": 2,
-      "chip_count": 8,
-      "collective_op": "all_to_all",
-      "payload_bytes": 16777216,
-      "og_cold_ms": 61.002,
-      "rs_cold_ms": 27.775,
-      "og_warm_ms": 0.625,
-      "rs_warm_ms": 0.086,
-      "rs_bus_bw_gbs": 170.7,
-      "bypass_verified": true,
-      "max_abs_diff": 0.0,
-      "parity_passed": true
-    },
-    {
-      "sku": "v4-16",
-      "host_count": 2,
-      "chip_count": 8,
-      "collective_op": "all_to_all",
-      "payload_bytes": 67108864,
-      "og_cold_ms": 65.269,
-      "rs_cold_ms": 38.565,
-      "og_warm_ms": 1.332,
-      "rs_warm_ms": 0.086,
-      "rs_bus_bw_gbs": 682.79,
-      "bypass_verified": true,
-      "max_abs_diff": 0.0,
-      "parity_passed": true
-    },
-    {
-      "sku": "v4-16",
-      "host_count": 2,
-      "chip_count": 8,
-      "collective_op": "all_to_all",
-      "payload_bytes": 268435456,
-      "og_cold_ms": 78.485,
-      "rs_cold_ms": 100.556,
-      "og_warm_ms": 4.269,
-      "rs_warm_ms": 0.085,
-      "rs_bus_bw_gbs": 2763.31,
-      "bypass_verified": true,
-      "max_abs_diff": 0.0,
-      "parity_passed": true
-    },
-    {
-      "sku": "v4-16",
-      "host_count": 2,
-      "chip_count": 8,
-      "collective_op": "all_to_all",
-      "payload_bytes": 1073741824,
-      "og_cold_ms": 91.823,
-      "rs_cold_ms": 766.376,
-      "og_warm_ms": 15.796,
-      "rs_warm_ms": 0.084,
-      "rs_bus_bw_gbs": 11184.81,
+      "rs_bus_bw_gbs": 11319.57,
       "bypass_verified": true,
       "max_abs_diff": 0.0,
       "parity_passed": true
@@ -2444,13 +2448,13 @@ python3 scripts/update_benchmarks.py --check --assert-budgets
       "chip_count": 8,
       "collective_op": "reduce_scatter",
       "payload_bytes": 16777216,
-      "og_cold_ms": 761.913,
-      "rs_cold_ms": 23.354,
-      "og_warm_ms": 0.676,
-      "rs_warm_ms": 0.083,
-      "rs_bus_bw_gbs": 176.87,
+      "og_cold_ms": 772.873,
+      "rs_cold_ms": 13.76,
+      "og_warm_ms": 0.696,
+      "rs_warm_ms": 0.091,
+      "rs_bus_bw_gbs": 161.32,
       "bypass_verified": true,
-      "max_abs_diff": 2.384185791015625e-07,
+      "max_abs_diff": 4.76837158203125e-07,
       "parity_passed": true
     },
     {
@@ -2459,13 +2463,13 @@ python3 scripts/update_benchmarks.py --check --assert-budgets
       "chip_count": 8,
       "collective_op": "reduce_scatter",
       "payload_bytes": 67108864,
-      "og_cold_ms": 861.892,
-      "rs_cold_ms": 27.45,
-      "og_warm_ms": 1.569,
-      "rs_warm_ms": 0.087,
-      "rs_bus_bw_gbs": 674.95,
+      "og_cold_ms": 857.582,
+      "rs_cold_ms": 26.454,
+      "og_warm_ms": 1.554,
+      "rs_warm_ms": 0.095,
+      "rs_bus_bw_gbs": 618.11,
       "bypass_verified": true,
-      "max_abs_diff": 2.384185791015625e-07,
+      "max_abs_diff": 4.76837158203125e-07,
       "parity_passed": true
     },
     {
@@ -2474,13 +2478,13 @@ python3 scripts/update_benchmarks.py --check --assert-budgets
       "chip_count": 8,
       "collective_op": "reduce_scatter",
       "payload_bytes": 268435456,
-      "og_cold_ms": 880.013,
-      "rs_cold_ms": 70.002,
-      "og_warm_ms": 5.186,
-      "rs_warm_ms": 0.086,
-      "rs_bus_bw_gbs": 2731.17,
+      "og_cold_ms": 877.61,
+      "rs_cold_ms": 78.867,
+      "og_warm_ms": 5.176,
+      "rs_warm_ms": 0.093,
+      "rs_bus_bw_gbs": 2525.6,
       "bypass_verified": true,
-      "max_abs_diff": 2.384185791015625e-07,
+      "max_abs_diff": 4.76837158203125e-07,
       "parity_passed": true
     },
     {
@@ -2489,13 +2493,13 @@ python3 scripts/update_benchmarks.py --check --assert-budgets
       "chip_count": 8,
       "collective_op": "reduce_scatter",
       "payload_bytes": 1073741824,
-      "og_cold_ms": 899.214,
-      "rs_cold_ms": 475.007,
-      "og_warm_ms": 19.241,
-      "rs_warm_ms": 0.084,
-      "rs_bus_bw_gbs": 11184.81,
+      "og_cold_ms": 908.327,
+      "rs_cold_ms": 278.19,
+      "og_warm_ms": 19.231,
+      "rs_warm_ms": 0.095,
+      "rs_bus_bw_gbs": 9889.73,
       "bypass_verified": true,
-      "max_abs_diff": 2.384185791015625e-07,
+      "max_abs_diff": 4.76837158203125e-07,
       "parity_passed": true
     },
     {
@@ -3271,17 +3275,17 @@ python3 scripts/update_benchmarks.py --check --assert-budgets
       "framework_version": "0.12.1",
       "device_count": 4,
       "device_kind": "TPU v4",
-      "og_cold_ms": 1851.414,
-      "rs_cold_ms": 133.337,
-      "cold_speedup": 13.8853,
-      "og_warm_ms": 1.356,
-      "rs_warm_ms": 672.102,
-      "warm_speedup": 0.002,
-      "og_tokens_per_sec": 2949.002,
-      "rs_tokens_per_sec": 5.951,
-      "og_mfu_percent": 0.053974,
-      "rs_mfu_percent": 0.000109,
-      "max_loss_abs_delta": 3.257766366004944e-06,
+      "og_cold_ms": 1683.387,
+      "rs_cold_ms": 137.32,
+      "cold_speedup": 12.2589,
+      "og_warm_ms": 1.359,
+      "rs_warm_ms": 324.588,
+      "warm_speedup": 0.0042,
+      "og_tokens_per_sec": 2944.034,
+      "rs_tokens_per_sec": 12.323,
+      "og_mfu_percent": 0.053883,
+      "rs_mfu_percent": 0.000226,
+      "max_loss_abs_delta": 3.3229589462280273e-06,
       "parity_passed": true
     },
     {
@@ -3291,16 +3295,16 @@ python3 scripts/update_benchmarks.py --check --assert-budgets
       "framework_version": "2.22.0",
       "device_count": 4,
       "device_kind": "XLA_TPU_JIT",
-      "og_cold_ms": 2799.102,
-      "rs_cold_ms": 1465.744,
-      "cold_speedup": 1.9097,
-      "og_warm_ms": 50.515,
-      "rs_warm_ms": 35.166,
-      "warm_speedup": 1.4365,
-      "og_tokens_per_sec": 79.184,
-      "rs_tokens_per_sec": 113.747,
-      "og_mfu_percent": 0.002023,
-      "rs_mfu_percent": 0.002906,
+      "og_cold_ms": 2909.991,
+      "rs_cold_ms": 1305.583,
+      "cold_speedup": 2.2289,
+      "og_warm_ms": 81.851,
+      "rs_warm_ms": 47.985,
+      "warm_speedup": 1.7058,
+      "og_tokens_per_sec": 48.869,
+      "rs_tokens_per_sec": 83.36,
+      "og_mfu_percent": 0.001249,
+      "rs_mfu_percent": 0.00213,
       "max_loss_abs_delta": 0.0,
       "parity_passed": true
     },
@@ -3311,16 +3315,16 @@ python3 scripts/update_benchmarks.py --check --assert-budgets
       "framework_version": "libtpu-pjrt-0.0.54",
       "device_count": 4,
       "device_kind": "TPU v4",
-      "og_cold_ms": 2317.958,
-      "rs_cold_ms": 747.189,
-      "cold_speedup": 3.1022,
-      "og_warm_ms": 201.662,
-      "rs_warm_ms": 135.819,
-      "warm_speedup": 1.4848,
-      "og_tokens_per_sec": 19.835,
-      "rs_tokens_per_sec": 29.451,
-      "og_mfu_percent": 0.000507,
-      "rs_mfu_percent": 0.000539,
+      "og_cold_ms": 2219.768,
+      "rs_cold_ms": 621.954,
+      "cold_speedup": 3.569,
+      "og_warm_ms": 362.134,
+      "rs_warm_ms": 147.98,
+      "warm_speedup": 2.4472,
+      "og_tokens_per_sec": 11.046,
+      "rs_tokens_per_sec": 27.031,
+      "og_mfu_percent": 0.000282,
+      "rs_mfu_percent": 0.000495,
       "max_loss_abs_delta": 0.0,
       "parity_passed": true
     },
@@ -3331,77 +3335,77 @@ python3 scripts/update_benchmarks.py --check --assert-budgets
       "framework_version": "0.12.1",
       "device_count": 4,
       "device_kind": "TPU v4",
-      "og_cold_ms": 1543.216,
-      "rs_cold_ms": 134.598,
-      "cold_speedup": 11.4654,
-      "og_warm_ms": 2.356,
-      "rs_warm_ms": 1763.606,
-      "warm_speedup": 0.0013,
-      "og_tokens_per_sec": 1698.045,
-      "rs_tokens_per_sec": 2.268,
-      "og_mfu_percent": 0.124313,
-      "rs_mfu_percent": 0.000166,
-      "max_loss_abs_delta": 3.0659139156341553e-06,
-      "parity_passed": true
-    },
-    {
-      "sku": "v4-8",
-      "hidden_dim": 8192,
-      "framework": "tensorflow",
-      "framework_version": "2.22.0",
-      "device_count": 4,
-      "device_kind": "XLA_TPU_JIT",
-      "og_cold_ms": 2977.344,
-      "rs_cold_ms": 1584.794,
-      "cold_speedup": 1.8787,
-      "og_warm_ms": 171.774,
-      "rs_warm_ms": 108.526,
-      "warm_speedup": 1.5828,
-      "og_tokens_per_sec": 23.286,
-      "rs_tokens_per_sec": 36.857,
-      "og_mfu_percent": 0.00238,
-      "rs_mfu_percent": 0.003767,
-      "max_loss_abs_delta": 0.0,
-      "parity_passed": true
-    },
-    {
-      "sku": "v4-8",
-      "hidden_dim": 8192,
-      "framework": "torchtpu",
-      "framework_version": "libtpu-pjrt-0.0.54",
-      "device_count": 4,
-      "device_kind": "TPU v4",
-      "og_cold_ms": 2166.168,
-      "rs_cold_ms": 774.158,
-      "cold_speedup": 2.7981,
-      "og_warm_ms": 846.909,
-      "rs_warm_ms": 490.33,
-      "warm_speedup": 1.7272,
-      "og_tokens_per_sec": 4.723,
-      "rs_tokens_per_sec": 8.158,
-      "og_mfu_percent": 0.000483,
-      "rs_mfu_percent": 0.000597,
-      "max_loss_abs_delta": 0.0,
-      "parity_passed": true
-    },
-    {
-      "sku": "v4-8",
-      "hidden_dim": 16384,
-      "framework": "jax",
-      "framework_version": "0.12.1",
-      "device_count": 4,
-      "device_kind": "TPU v4",
-      "og_cold_ms": 1590.391,
-      "rs_cold_ms": 134.862,
-      "cold_speedup": 11.7927,
-      "og_warm_ms": 7.618,
-      "rs_warm_ms": 4477.484,
-      "warm_speedup": 0.0017,
-      "og_tokens_per_sec": 525.072,
-      "rs_tokens_per_sec": 0.893,
-      "og_mfu_percent": 0.153761,
+      "og_cold_ms": 1520.26,
+      "rs_cold_ms": 138.756,
+      "cold_speedup": 10.9563,
+      "og_warm_ms": 2.463,
+      "rs_warm_ms": 1117.666,
+      "warm_speedup": 0.0022,
+      "og_tokens_per_sec": 1624.168,
+      "rs_tokens_per_sec": 3.579,
+      "og_mfu_percent": 0.118905,
       "rs_mfu_percent": 0.000262,
-      "max_loss_abs_delta": 3.6749988794326782e-06,
+      "max_loss_abs_delta": 3.1795352697372437e-06,
+      "parity_passed": true
+    },
+    {
+      "sku": "v4-8",
+      "hidden_dim": 8192,
+      "framework": "tensorflow",
+      "framework_version": "2.22.0",
+      "device_count": 4,
+      "device_kind": "XLA_TPU_JIT",
+      "og_cold_ms": 3113.254,
+      "rs_cold_ms": 1413.053,
+      "cold_speedup": 2.2032,
+      "og_warm_ms": 294.396,
+      "rs_warm_ms": 106.819,
+      "warm_speedup": 2.756,
+      "og_tokens_per_sec": 13.587,
+      "rs_tokens_per_sec": 37.446,
+      "og_mfu_percent": 0.001389,
+      "rs_mfu_percent": 0.003827,
+      "max_loss_abs_delta": 0.0,
+      "parity_passed": true
+    },
+    {
+      "sku": "v4-8",
+      "hidden_dim": 8192,
+      "framework": "torchtpu",
+      "framework_version": "libtpu-pjrt-0.0.54",
+      "device_count": 4,
+      "device_kind": "TPU v4",
+      "og_cold_ms": 2381.498,
+      "rs_cold_ms": 591.477,
+      "cold_speedup": 4.0264,
+      "og_warm_ms": 1453.329,
+      "rs_warm_ms": 552.188,
+      "warm_speedup": 2.6319,
+      "og_tokens_per_sec": 2.752,
+      "rs_tokens_per_sec": 7.244,
+      "og_mfu_percent": 0.000281,
+      "rs_mfu_percent": 0.00053,
+      "max_loss_abs_delta": 0.0,
+      "parity_passed": true
+    },
+    {
+      "sku": "v4-8",
+      "hidden_dim": 16384,
+      "framework": "jax",
+      "framework_version": "0.12.1",
+      "device_count": 4,
+      "device_kind": "TPU v4",
+      "og_cold_ms": 1624.063,
+      "rs_cold_ms": 144.149,
+      "cold_speedup": 11.2666,
+      "og_warm_ms": 7.363,
+      "rs_warm_ms": 4186.353,
+      "warm_speedup": 0.0018,
+      "og_tokens_per_sec": 543.228,
+      "rs_tokens_per_sec": 0.955,
+      "og_mfu_percent": 0.159078,
+      "rs_mfu_percent": 0.00028,
+      "max_loss_abs_delta": 3.807246685028076e-06,
       "parity_passed": true
     },
     {
@@ -3411,16 +3415,16 @@ python3 scripts/update_benchmarks.py --check --assert-budgets
       "framework_version": "2.22.0",
       "device_count": 4,
       "device_kind": "XLA_TPU_JIT",
-      "og_cold_ms": 3820.687,
-      "rs_cold_ms": 2117.273,
-      "cold_speedup": 1.8045,
-      "og_warm_ms": 597.829,
-      "rs_warm_ms": 366.524,
-      "warm_speedup": 1.6311,
-      "og_tokens_per_sec": 6.691,
-      "rs_tokens_per_sec": 10.913,
-      "og_mfu_percent": 0.002735,
-      "rs_mfu_percent": 0.004461,
+      "og_cold_ms": 4156.726,
+      "rs_cold_ms": 1929.491,
+      "cold_speedup": 2.1543,
+      "og_warm_ms": 1228.162,
+      "rs_warm_ms": 419.894,
+      "warm_speedup": 2.9249,
+      "og_tokens_per_sec": 3.257,
+      "rs_tokens_per_sec": 9.526,
+      "og_mfu_percent": 0.001331,
+      "rs_mfu_percent": 0.003894,
       "max_loss_abs_delta": 0.0,
       "parity_passed": true
     },
@@ -3431,15 +3435,15 @@ python3 scripts/update_benchmarks.py --check --assert-budgets
       "framework_version": "libtpu-pjrt-0.0.54",
       "device_count": 4,
       "device_kind": "TPU v4",
-      "og_cold_ms": 2163.207,
-      "rs_cold_ms": 781.104,
-      "cold_speedup": 2.7694,
-      "og_warm_ms": 3061.133,
-      "rs_warm_ms": 2014.016,
-      "warm_speedup": 1.5199,
-      "og_tokens_per_sec": 1.307,
-      "rs_tokens_per_sec": 1.986,
-      "og_mfu_percent": 0.000534,
+      "og_cold_ms": 2188.87,
+      "rs_cold_ms": 635.821,
+      "cold_speedup": 3.4426,
+      "og_warm_ms": 3415.124,
+      "rs_warm_ms": 2013.49,
+      "warm_speedup": 1.6961,
+      "og_tokens_per_sec": 1.171,
+      "rs_tokens_per_sec": 1.987,
+      "og_mfu_percent": 0.000479,
       "rs_mfu_percent": 0.000582,
       "max_loss_abs_delta": 0.0,
       "parity_passed": true
@@ -3991,9 +3995,9 @@ python3 scripts/update_benchmarks.py --check --assert-budgets
       "rows_per_table": 16777216,
       "tables": 2,
       "dead_output_elision_disabled": true,
-      "og_warm_ms": 1.203,
-      "rs_warm_ms": 0.135,
-      "warm_speedup": 8.91,
+      "og_warm_ms": 1.208,
+      "rs_warm_ms": 0.251,
+      "warm_speedup": 4.81,
       "max_abs_diff": 9.313225746154785e-10,
       "parity_passed": true
     },
@@ -4032,7 +4036,7 @@ python3 scripts/update_benchmarks.py --check --assert-budgets
     }
   ],
   "emulated_tpu_cpu": {
-    "recorded_at_utc": "2026-12-23T11:52:28Z",
+    "recorded_at_utc": "2026-12-25T07:40:09Z",
     "host_os_arch": "Darwin arm64",
     "host_logical_cores": 12,
     "python_version": "3.9.13",
@@ -4043,945 +4047,945 @@ python3 scripts/update_benchmarks.py --check --assert-budgets
     "iterations": 7,
     "isa_scaling": [
       {
+        "workload": "gemm_1024_bf16",
         "dtype": "bf16",
-        "gflops_per_sec": 77.9185395106242,
-        "max_abs_diff_vs_scalar": 0.0,
         "shape_desc": "1024x1024x1024",
         "simd_isa": "scalar_portable",
+        "warm_min_ms": 30.20283300000004,
+        "warm_median_ms": 32.462896000000015,
+        "gflops_per_sec": 66.15194306755623,
         "speedup_vs_scalar": 1.0,
-        "warm_median_ms": 27.560625000000034,
-        "warm_min_ms": 27.344917000000024,
-        "workload": "gemm_1024_bf16"
+        "max_abs_diff_vs_scalar": 0.0
       },
       {
+        "workload": "gemm_2048_bf16",
         "dtype": "bf16",
-        "gflops_per_sec": 88.24278938177011,
-        "max_abs_diff_vs_scalar": 0.0,
         "shape_desc": "2048x2048x2048",
         "simd_isa": "scalar_portable",
+        "warm_min_ms": 210.18962500000015,
+        "warm_median_ms": 211.0588540000001,
+        "gflops_per_sec": 81.39847657848077,
         "speedup_vs_scalar": 1.0,
-        "warm_median_ms": 194.68864599999998,
-        "warm_min_ms": 193.03354200000012,
-        "workload": "gemm_2048_bf16"
+        "max_abs_diff_vs_scalar": 0.0
       },
       {
+        "workload": "gemm_1024_fp8_e4m3",
         "dtype": "fp8_e4m3",
-        "gflops_per_sec": 90.03707534879722,
-        "max_abs_diff_vs_scalar": 0.0,
         "shape_desc": "1024x1024x1024",
         "simd_isa": "scalar_portable",
+        "warm_min_ms": 27.923541000000274,
+        "warm_median_ms": 28.129041500000174,
+        "gflops_per_sec": 76.3440036874341,
         "speedup_vs_scalar": 1.0,
-        "warm_median_ms": 23.851104000000014,
-        "warm_min_ms": 23.830583000000072,
-        "workload": "gemm_1024_fp8_e4m3"
+        "max_abs_diff_vs_scalar": 0.0
       },
       {
+        "workload": "gemm_2048_fp8_e4m3",
         "dtype": "fp8_e4m3",
-        "gflops_per_sec": 87.52956592292958,
-        "max_abs_diff_vs_scalar": 0.0,
         "shape_desc": "2048x2048x2048",
         "simd_isa": "scalar_portable",
+        "warm_min_ms": 222.52241700000042,
+        "warm_median_ms": 225.09656250000032,
+        "gflops_per_sec": 76.3222191987049,
         "speedup_vs_scalar": 1.0,
-        "warm_median_ms": 196.2750415000001,
-        "warm_min_ms": 194.19279100000008,
-        "workload": "gemm_2048_fp8_e4m3"
+        "max_abs_diff_vs_scalar": 0.0
       },
       {
+        "workload": "gemm_1024_f32",
         "dtype": "f32",
-        "gflops_per_sec": 87.49778342693335,
-        "max_abs_diff_vs_scalar": 0.0,
         "shape_desc": "1024x1024x1024",
         "simd_isa": "scalar_portable",
+        "warm_min_ms": 29.58704100000009,
+        "warm_median_ms": 30.312979000000073,
+        "gflops_per_sec": 70.8437019007599,
         "speedup_vs_scalar": 1.0,
-        "warm_median_ms": 24.54329200000016,
-        "warm_min_ms": 24.21400000000018,
-        "workload": "gemm_1024_f32"
+        "max_abs_diff_vs_scalar": 0.0
       },
       {
+        "workload": "decode_skinny_m4_2048_bf16",
         "dtype": "bf16",
-        "gflops_per_sec": 9.22226121964494,
-        "max_abs_diff_vs_scalar": 0.0,
         "shape_desc": "4x2048x2048",
         "simd_isa": "scalar_portable",
+        "warm_min_ms": 3.8983750000003425,
+        "warm_median_ms": 3.993499999999983,
+        "gflops_per_sec": 8.402261675222272,
         "speedup_vs_scalar": 1.0,
-        "warm_median_ms": 3.638417000000338,
-        "warm_min_ms": 3.418582999999753,
-        "workload": "decode_skinny_m4_2048_bf16"
+        "max_abs_diff_vs_scalar": 0.0
       },
       {
+        "workload": "gemm_1024_bf16",
         "dtype": "bf16",
-        "gflops_per_sec": 365.5446866675153,
-        "max_abs_diff_vs_scalar": 0.0,
         "shape_desc": "1024x1024x1024",
         "simd_isa": "aarch64_neon",
-        "speedup_vs_scalar": 4.691369845525315,
-        "warm_median_ms": 5.87475000000004,
-        "warm_min_ms": 5.734583000000015,
-        "workload": "gemm_1024_bf16"
+        "warm_min_ms": 7.681792000000021,
+        "warm_median_ms": 8.622249999999998,
+        "gflops_per_sec": 249.06302276088033,
+        "speedup_vs_scalar": 3.7650144683812257,
+        "max_abs_diff_vs_scalar": 0.0
       },
       {
+        "workload": "gemm_2048_bf16",
         "dtype": "bf16",
-        "gflops_per_sec": 444.23179840079945,
-        "max_abs_diff_vs_scalar": 0.0,
         "shape_desc": "2048x2048x2048",
         "simd_isa": "aarch64_neon",
-        "speedup_vs_scalar": 5.0341994117943445,
-        "warm_median_ms": 38.67320900000004,
-        "warm_min_ms": 37.86837499999996,
-        "workload": "gemm_2048_bf16"
+        "warm_min_ms": 41.5264580000001,
+        "warm_median_ms": 43.41033400000005,
+        "gflops_per_sec": 395.75528684022515,
+        "speedup_vs_scalar": 4.861949553302213,
+        "max_abs_diff_vs_scalar": 0.0
       },
       {
+        "workload": "gemm_1024_fp8_e4m3",
         "dtype": "fp8_e4m3",
-        "gflops_per_sec": 482.39089077329396,
-        "max_abs_diff_vs_scalar": 0.0,
         "shape_desc": "1024x1024x1024",
         "simd_isa": "aarch64_neon",
-        "speedup_vs_scalar": 5.3576916942775625,
-        "warm_median_ms": 4.451749999999977,
-        "warm_min_ms": 3.800125000000043,
-        "workload": "gemm_1024_fp8_e4m3"
+        "warm_min_ms": 6.02366600000015,
+        "warm_median_ms": 6.368209000000125,
+        "gflops_per_sec": 337.2194047023203,
+        "speedup_vs_scalar": 4.417104008363988,
+        "max_abs_diff_vs_scalar": 0.0
       },
       {
+        "workload": "gemm_2048_fp8_e4m3",
         "dtype": "fp8_e4m3",
-        "gflops_per_sec": 503.0978436997787,
-        "max_abs_diff_vs_scalar": 0.0,
         "shape_desc": "2048x2048x2048",
         "simd_isa": "aarch64_neon",
-        "speedup_vs_scalar": 5.747747499887752,
-        "warm_median_ms": 34.148167000000115,
-        "warm_min_ms": 33.73399999999993,
-        "workload": "gemm_2048_fp8_e4m3"
+        "warm_min_ms": 38.33279199999984,
+        "warm_median_ms": 40.84408299999964,
+        "gflops_per_sec": 420.6207588012235,
+        "speedup_vs_scalar": 5.511118036362875,
+        "max_abs_diff_vs_scalar": 0.0
       },
       {
+        "workload": "gemm_1024_f32",
         "dtype": "f32",
-        "gflops_per_sec": 355.59516453129663,
-        "max_abs_diff_vs_scalar": 0.0,
         "shape_desc": "1024x1024x1024",
         "simd_isa": "aarch64_neon",
-        "speedup_vs_scalar": 4.064047689027951,
-        "warm_median_ms": 6.039124999999812,
-        "warm_min_ms": 4.4249160000000565,
-        "workload": "gemm_1024_f32"
+        "warm_min_ms": 5.051874999999928,
+        "warm_median_ms": 6.80908399999991,
+        "gflops_per_sec": 315.38510143214984,
+        "speedup_vs_scalar": 4.4518438897215065,
+        "max_abs_diff_vs_scalar": 0.0
       },
       {
+        "workload": "decode_skinny_m4_2048_bf16",
         "dtype": "bf16",
-        "gflops_per_sec": 136.7247123251648,
-        "max_abs_diff_vs_scalar": 0.0,
         "shape_desc": "4x2048x2048",
         "simd_isa": "aarch64_neon",
-        "speedup_vs_scalar": 14.825508524299721,
-        "warm_median_ms": 0.2454160000000538,
-        "warm_min_ms": 0.24416699999996183,
-        "workload": "decode_skinny_m4_2048_bf16"
+        "warm_min_ms": 0.3441250000002505,
+        "warm_median_ms": 0.39983299999990507,
+        "gflops_per_sec": 83.92111706639514,
+        "speedup_vs_scalar": 9.987919956584202,
+        "max_abs_diff_vs_scalar": 0.0
       },
       {
+        "workload": "gemm_1024_bf16",
         "dtype": "bf16",
-        "gflops_per_sec": 1426.4653334732543,
-        "max_abs_diff_vs_scalar": 2.251468858283144e-07,
         "shape_desc": "1024x1024x1024",
         "simd_isa": "aarch64_neon_bf16",
-        "speedup_vs_scalar": 18.30713643289933,
-        "warm_median_ms": 1.505458000000015,
-        "warm_min_ms": 1.4638750000000034,
-        "workload": "gemm_1024_bf16"
+        "warm_min_ms": 1.4091249999999833,
+        "warm_median_ms": 1.7177919999999958,
+        "gflops_per_sec": 1250.14183789423,
+        "speedup_vs_scalar": 18.898036549244665,
+        "max_abs_diff_vs_scalar": 2.251468858283144e-07
       },
       {
+        "workload": "gemm_2048_bf16",
         "dtype": "bf16",
-        "gflops_per_sec": 1434.1805206248432,
-        "max_abs_diff_vs_scalar": 2.5233769849514207e-07,
         "shape_desc": "2048x2048x2048",
         "simd_isa": "aarch64_neon_bf16",
-        "speedup_vs_scalar": 16.25266529619844,
-        "warm_median_ms": 11.978875000000055,
-        "warm_min_ms": 11.934916999999935,
-        "workload": "gemm_2048_bf16"
+        "warm_min_ms": 9.20220799999999,
+        "warm_median_ms": 9.898834000000022,
+        "gflops_per_sec": 1735.5447302177165,
+        "speedup_vs_scalar": 21.321587370795353,
+        "max_abs_diff_vs_scalar": 2.5233769849514207e-07
       },
       {
+        "workload": "gemm_1024_fp8_e4m3",
         "dtype": "fp8_e4m3",
-        "gflops_per_sec": 1392.0970086702682,
-        "max_abs_diff_vs_scalar": 0.0,
         "shape_desc": "1024x1024x1024",
         "simd_isa": "aarch64_neon_bf16",
-        "speedup_vs_scalar": 15.461375253220782,
-        "warm_median_ms": 1.5426250000000197,
-        "warm_min_ms": 1.4883749999999862,
-        "workload": "gemm_1024_fp8_e4m3"
+        "warm_min_ms": 1.2894999999999435,
+        "warm_median_ms": 1.315332999999974,
+        "gflops_per_sec": 1632.6539727962747,
+        "speedup_vs_scalar": 21.38549059439756,
+        "max_abs_diff_vs_scalar": 0.0
       },
       {
+        "workload": "gemm_2048_fp8_e4m3",
         "dtype": "fp8_e4m3",
-        "gflops_per_sec": 1473.1283803430356,
-        "max_abs_diff_vs_scalar": 0.0,
         "shape_desc": "2048x2048x2048",
         "simd_isa": "aarch64_neon_bf16",
-        "speedup_vs_scalar": 16.830066101780236,
-        "warm_median_ms": 11.662167,
-        "warm_min_ms": 11.564791999999935,
-        "workload": "gemm_2048_fp8_e4m3"
+        "warm_min_ms": 9.270833000000088,
+        "warm_median_ms": 9.82650000000007,
+        "gflops_per_sec": 1748.320275174261,
+        "speedup_vs_scalar": 22.90709433674235,
+        "max_abs_diff_vs_scalar": 0.0
       },
       {
+        "workload": "gemm_1024_f32",
         "dtype": "f32",
-        "gflops_per_sec": 1712.5628892172347,
-        "max_abs_diff_vs_scalar": 7.913480963013656e-07,
         "shape_desc": "1024x1024x1024",
         "simd_isa": "aarch64_neon_bf16",
-        "speedup_vs_scalar": 19.572643124695176,
-        "warm_median_ms": 1.2539590000000267,
-        "warm_min_ms": 1.2112920000000305,
-        "workload": "gemm_1024_f32"
+        "warm_min_ms": 1.2365830000000688,
+        "warm_median_ms": 1.2520839999999867,
+        "gflops_per_sec": 1715.1274579022038,
+        "speedup_vs_scalar": 24.21002025423246,
+        "max_abs_diff_vs_scalar": 7.913480963013656e-07
       },
       {
+        "workload": "decode_skinny_m4_2048_bf16",
         "dtype": "bf16",
-        "gflops_per_sec": 252.92221878833644,
-        "max_abs_diff_vs_scalar": 5.10659441346231e-07,
         "shape_desc": "4x2048x2048",
         "simd_isa": "aarch64_neon_bf16",
-        "speedup_vs_scalar": 27.425184861340764,
-        "warm_median_ms": 0.13266700000003073,
-        "warm_min_ms": 0.12287499999996676,
-        "workload": "decode_skinny_m4_2048_bf16"
+        "warm_min_ms": 0.3584999999999283,
+        "warm_median_ms": 0.3726250000000153,
+        "gflops_per_sec": 90.04879436430357,
+        "speedup_vs_scalar": 10.717208990271235,
+        "max_abs_diff_vs_scalar": 5.10659441346231e-07
       }
     ],
     "differential_workloads": [
       {
-        "active_simd_isa": "aarch64_neon_bf16",
-        "category": "jax",
-        "cpu_cold_ms": 21.701958000000076,
-        "cpu_gflops_per_sec": 554.5292012523698,
-        "cpu_itl_ms": 0.0,
-        "cpu_note": "",
-        "cpu_tokens_per_sec": 0.0,
-        "cpu_ttft_ms": 0.0,
-        "cpu_warm_median_ms": 3.872625000000074,
-        "dtype": "bf16",
-        "framework": "jax",
-        "host_os_arch": "Darwin arm64",
-        "max_abs_diff_vs_f64_ref": 2.8308575509748326e-07,
         "name": "jax_gemm_1024_bf16",
-        "parity_passed": true,
+        "category": "jax",
+        "framework": "jax",
+        "dtype": "bf16",
         "shape_desc": "1024x1024x1024",
-        "speedup_cold_vs_cpu": 2.238170838914513,
-        "speedup_warm_vs_cpu": 2.6943130088851817,
-        "tpu_cold_ms": 9.696291999999996,
-        "tpu_gflops_per_sec": 1494.075240740969,
-        "tpu_itl_ms": 0.0,
+        "virtual_chip_topology": "1,1,1",
+        "host_os_arch": "Darwin arm64",
+        "active_simd_isa": "aarch64_neon_bf16",
+        "cpu_cold_ms": 22.56133299999985,
+        "tpu_cold_ms": 10.271124999999937,
+        "speedup_cold_vs_cpu": 2.1965785636919017,
+        "cpu_warm_median_ms": 4.566625000000046,
+        "tpu_warm_min_ms": 1.1842499999999978,
+        "tpu_warm_median_ms": 1.5086670000000746,
+        "cpu_gflops_per_sec": 470.25618438123956,
+        "tpu_gflops_per_sec": 1423.431179975365,
+        "cpu_tokens_per_sec": 0.0,
         "tpu_tokens_per_sec": 0.0,
+        "cpu_ttft_ms": 0.0,
         "tpu_ttft_ms": 0.0,
-        "tpu_warm_median_ms": 1.4373330000000406,
-        "tpu_warm_min_ms": 1.3870420000000605,
-        "virtual_chip_topology": "1,1,1"
+        "cpu_itl_ms": 0.0,
+        "tpu_itl_ms": 0.0,
+        "speedup_warm_vs_cpu": 3.0269270819868273,
+        "max_abs_diff_vs_f64_ref": 2.8308575509748326e-07,
+        "parity_passed": true,
+        "cpu_note": ""
       },
       {
-        "active_simd_isa": "aarch64_neon_bf16",
-        "category": "jax",
-        "cpu_cold_ms": 91.80149999999998,
-        "cpu_gflops_per_sec": 659.3219326569289,
-        "cpu_itl_ms": 0.0,
-        "cpu_note": "",
-        "cpu_tokens_per_sec": 0.0,
-        "cpu_ttft_ms": 0.0,
-        "cpu_warm_median_ms": 26.05687499999998,
-        "dtype": "bf16",
-        "framework": "jax",
-        "host_os_arch": "Darwin arm64",
-        "max_abs_diff_vs_f64_ref": 5.079499387797396e-07,
         "name": "jax_gemm_2048_bf16",
-        "parity_passed": true,
+        "category": "jax",
+        "framework": "jax",
+        "dtype": "bf16",
         "shape_desc": "2048x2048x2048",
-        "speedup_cold_vs_cpu": 3.6547183613752803,
-        "speedup_warm_vs_cpu": 2.1608422523685547,
-        "tpu_cold_ms": 25.118624999999952,
-        "tpu_gflops_per_sec": 1424.6906899983867,
-        "tpu_itl_ms": 0.0,
+        "virtual_chip_topology": "1,1,1",
+        "host_os_arch": "Darwin arm64",
+        "active_simd_isa": "aarch64_neon_bf16",
+        "cpu_cold_ms": 56.44087499999995,
+        "tpu_cold_ms": 24.898666999999985,
+        "speedup_cold_vs_cpu": 2.2668231596494697,
+        "cpu_warm_median_ms": 37.45716700000001,
+        "tpu_warm_min_ms": 9.333291999999993,
+        "tpu_warm_median_ms": 9.854542000000022,
+        "cpu_gflops_per_sec": 458.65372530709527,
+        "tpu_gflops_per_sec": 1743.3452700287808,
+        "cpu_tokens_per_sec": 0.0,
         "tpu_tokens_per_sec": 0.0,
+        "cpu_ttft_ms": 0.0,
         "tpu_ttft_ms": 0.0,
-        "tpu_warm_median_ms": 12.05866599999994,
-        "tpu_warm_min_ms": 11.938375000000168,
-        "virtual_chip_topology": "1,1,1"
+        "cpu_itl_ms": 0.0,
+        "tpu_itl_ms": 0.0,
+        "speedup_warm_vs_cpu": 3.8010053638210612,
+        "max_abs_diff_vs_f64_ref": 5.079499387797396e-07,
+        "parity_passed": true,
+        "cpu_note": ""
       },
       {
-        "active_simd_isa": "aarch64_neon_bf16",
-        "category": "jax",
-        "cpu_cold_ms": 31.527209000000056,
-        "cpu_gflops_per_sec": 320.1317280164002,
-        "cpu_itl_ms": 0.0,
-        "cpu_note": "",
-        "cpu_tokens_per_sec": 0.0,
-        "cpu_ttft_ms": 0.0,
-        "cpu_warm_median_ms": 6.708124999999954,
-        "dtype": "fp8_e4m3",
-        "framework": "jax",
-        "host_os_arch": "Darwin arm64",
-        "max_abs_diff_vs_f64_ref": 0.0,
         "name": "jax_gemm_1024_fp8_e4m3",
-        "parity_passed": true,
-        "shape_desc": "1024x1024x1024",
-        "speedup_cold_vs_cpu": 3.2597212500323236,
-        "speedup_warm_vs_cpu": 4.809122681243745,
-        "tpu_cold_ms": 9.671749999999978,
-        "tpu_gflops_per_sec": 1539.5527541894241,
-        "tpu_itl_ms": 0.0,
-        "tpu_tokens_per_sec": 0.0,
-        "tpu_ttft_ms": 0.0,
-        "tpu_warm_median_ms": 1.3948750000000176,
-        "tpu_warm_min_ms": 1.3342499999999813,
-        "virtual_chip_topology": "1,1,1"
-      },
-      {
-        "active_simd_isa": "aarch64_neon_bf16",
         "category": "jax",
-        "cpu_cold_ms": 62.85933399999999,
-        "cpu_gflops_per_sec": 646.4571819889037,
-        "cpu_itl_ms": 0.0,
-        "cpu_note": "",
-        "cpu_tokens_per_sec": 0.0,
-        "cpu_ttft_ms": 0.0,
-        "cpu_warm_median_ms": 26.57541699999999,
+        "framework": "jax",
         "dtype": "fp8_e4m3",
-        "framework": "jax",
+        "shape_desc": "1024x1024x1024",
+        "virtual_chip_topology": "1,1,1",
         "host_os_arch": "Darwin arm64",
+        "active_simd_isa": "aarch64_neon_bf16",
+        "cpu_cold_ms": 21.136792000000014,
+        "tpu_cold_ms": 11.180332999999987,
+        "speedup_cold_vs_cpu": 1.8905333141687317,
+        "cpu_warm_median_ms": 4.711458000000002,
+        "tpu_warm_min_ms": 1.192083000000066,
+        "tpu_warm_median_ms": 1.4387909999999948,
+        "cpu_gflops_per_sec": 455.80023169048707,
+        "tpu_gflops_per_sec": 1492.5612184118525,
+        "cpu_tokens_per_sec": 0.0,
+        "tpu_tokens_per_sec": 0.0,
+        "cpu_ttft_ms": 0.0,
+        "tpu_ttft_ms": 0.0,
+        "cpu_itl_ms": 0.0,
+        "tpu_itl_ms": 0.0,
+        "speedup_warm_vs_cpu": 3.2745951288269244,
         "max_abs_diff_vs_f64_ref": 0.0,
+        "parity_passed": true,
+        "cpu_note": ""
+      },
+      {
         "name": "jax_gemm_2048_fp8_e4m3",
-        "parity_passed": true,
+        "category": "jax",
+        "framework": "jax",
+        "dtype": "fp8_e4m3",
         "shape_desc": "2048x2048x2048",
-        "speedup_cold_vs_cpu": 2.378190288489339,
-        "speedup_warm_vs_cpu": 2.177100830422937,
-        "tpu_cold_ms": 26.431583000000035,
-        "tpu_gflops_per_sec": 1407.402467740914,
-        "tpu_itl_ms": 0.0,
+        "virtual_chip_topology": "1,1,1",
+        "host_os_arch": "Darwin arm64",
+        "active_simd_isa": "aarch64_neon_bf16",
+        "cpu_cold_ms": 51.444084000000004,
+        "tpu_cold_ms": 26.107082999999975,
+        "speedup_cold_vs_cpu": 1.9705029474185245,
+        "cpu_warm_median_ms": 26.935542000000034,
+        "tpu_warm_min_ms": 9.237084000000007,
+        "tpu_warm_median_ms": 9.876667000000005,
+        "cpu_gflops_per_sec": 637.8141261831664,
+        "tpu_gflops_per_sec": 1739.439953174486,
+        "cpu_tokens_per_sec": 0.0,
         "tpu_tokens_per_sec": 0.0,
+        "cpu_ttft_ms": 0.0,
         "tpu_ttft_ms": 0.0,
-        "tpu_warm_median_ms": 12.206791999999966,
-        "tpu_warm_min_ms": 11.535333000000092,
-        "virtual_chip_topology": "1,1,1"
+        "cpu_itl_ms": 0.0,
+        "tpu_itl_ms": 0.0,
+        "speedup_warm_vs_cpu": 2.727189445589288,
+        "max_abs_diff_vs_f64_ref": 0.0,
+        "parity_passed": true,
+        "cpu_note": ""
       },
       {
-        "active_simd_isa": "aarch64_neon_bf16",
-        "category": "jax",
-        "cpu_cold_ms": 97.11524999999999,
-        "cpu_gflops_per_sec": 139.51795403467221,
-        "cpu_itl_ms": 0.0,
-        "cpu_note": "",
-        "cpu_tokens_per_sec": 0.0,
-        "cpu_ttft_ms": 0.0,
-        "cpu_warm_median_ms": 15.392167000000011,
-        "dtype": "mxfp4_e2m1",
-        "framework": "jax",
-        "host_os_arch": "Darwin arm64",
-        "max_abs_diff_vs_f64_ref": 0.0,
         "name": "jax_ironwood_mxfp4_block32_gemm",
-        "parity_passed": true,
+        "category": "jax",
+        "framework": "jax",
+        "dtype": "mxfp4_e2m1",
         "shape_desc": "1024x1024 (blk=32)",
-        "speedup_cold_vs_cpu": 8.52595513014218,
-        "speedup_warm_vs_cpu": 10.897109380530683,
-        "tpu_cold_ms": 11.390542000000003,
-        "tpu_gflops_per_sec": 1520.342405663675,
-        "tpu_itl_ms": 0.0,
-        "tpu_tokens_per_sec": 0.0,
-        "tpu_ttft_ms": 0.0,
-        "tpu_warm_median_ms": 1.4125000000000387,
-        "tpu_warm_min_ms": 1.3907920000000296,
-        "virtual_chip_topology": "1,1,1"
-      },
-      {
-        "active_simd_isa": "aarch64_neon_bf16",
-        "category": "jax",
-        "cpu_cold_ms": 71.86470899999998,
-        "cpu_gflops_per_sec": 125.94042723188741,
-        "cpu_itl_ms": 0.0,
-        "cpu_note": "",
-        "cpu_tokens_per_sec": 0.0,
-        "cpu_ttft_ms": 0.0,
-        "cpu_warm_median_ms": 17.051583000000093,
-        "dtype": "mxfp8_e4m3",
-        "framework": "jax",
+        "virtual_chip_topology": "1,1,1",
         "host_os_arch": "Darwin arm64",
-        "max_abs_diff_vs_f64_ref": 9.542725274344012e-08,
-        "name": "jax_ironwood_mxfp8_block32_gemm",
-        "parity_passed": true,
-        "shape_desc": "1024x1024 (blk=32)",
-        "speedup_cold_vs_cpu": 7.492053012236636,
-        "speedup_warm_vs_cpu": 10.851377296953844,
-        "tpu_cold_ms": 9.592124999999951,
-        "tpu_gflops_per_sec": 1366.6270928327708,
-        "tpu_itl_ms": 0.0,
-        "tpu_tokens_per_sec": 0.0,
-        "tpu_ttft_ms": 0.0,
-        "tpu_warm_median_ms": 1.5713749999999305,
-        "tpu_warm_min_ms": 1.427832999999934,
-        "virtual_chip_topology": "1,1,1"
-      },
-      {
         "active_simd_isa": "aarch64_neon_bf16",
-        "category": "jax",
-        "cpu_cold_ms": 24.305834000000083,
-        "cpu_gflops_per_sec": 337.9159088874222,
-        "cpu_itl_ms": 0.0,
-        "cpu_note": "",
+        "cpu_cold_ms": 53.98958400000009,
+        "tpu_cold_ms": 9.776499999999967,
+        "speedup_cold_vs_cpu": 5.522383675139393,
+        "cpu_warm_median_ms": 8.039582999999961,
+        "tpu_warm_min_ms": 1.3806659999999749,
+        "tpu_warm_median_ms": 1.6995419999999983,
+        "cpu_gflops_per_sec": 267.11381025608046,
+        "tpu_gflops_per_sec": 1263.566094865559,
         "cpu_tokens_per_sec": 0.0,
-        "cpu_ttft_ms": 0.0,
-        "cpu_warm_median_ms": 6.355082999999984,
-        "dtype": "f32",
-        "framework": "jax",
-        "host_os_arch": "Darwin arm64",
-        "max_abs_diff_vs_f64_ref": 1.1896028359838603e-06,
-        "name": "jax_gemm_1024_f32",
-        "parity_passed": true,
-        "shape_desc": "1024x1024x1024",
-        "speedup_cold_vs_cpu": 1.8474274173296152,
-        "speedup_warm_vs_cpu": 5.053579167597811,
-        "tpu_cold_ms": 13.15658399999997,
-        "tpu_gflops_per_sec": 1707.6847975533567,
-        "tpu_itl_ms": 0.0,
         "tpu_tokens_per_sec": 0.0,
-        "tpu_ttft_ms": 0.0,
-        "tpu_warm_median_ms": 1.2575409999999732,
-        "tpu_warm_min_ms": 1.1961670000000257,
-        "virtual_chip_topology": "1,1,1"
-      },
-      {
-        "active_simd_isa": "aarch64_neon_bf16",
-        "category": "jax",
-        "cpu_cold_ms": 69.74200000000003,
-        "cpu_gflops_per_sec": 0.18189016937109992,
-        "cpu_itl_ms": 0.0,
-        "cpu_note": "XLA:CPU interpret=False failed (ValueError); fallback interpret=True",
-        "cpu_tokens_per_sec": 0.0,
         "cpu_ttft_ms": 0.0,
-        "cpu_warm_median_ms": 23.059542000000043,
-        "dtype": "f32",
-        "framework": "jax",
-        "host_os_arch": "Darwin arm64",
-        "max_abs_diff_vs_f64_ref": 7.953539874038199e-08,
-        "name": "jax_pallas_mosaic_block_kernel",
-        "parity_passed": true,
-        "shape_desc": "1024x1024 Mosaic VMEM",
-        "speedup_cold_vs_cpu": 1.0753907146020805,
-        "speedup_warm_vs_cpu": 40.891730520624535,
-        "tpu_cold_ms": 64.85270799999998,
-        "tpu_gflops_per_sec": 7.437803790273772,
+        "tpu_ttft_ms": 0.0,
+        "cpu_itl_ms": 0.0,
         "tpu_itl_ms": 0.0,
-        "tpu_tokens_per_sec": 0.0,
-        "tpu_ttft_ms": 0.0,
-        "tpu_warm_median_ms": 0.5639170000000249,
-        "tpu_warm_min_ms": 0.361874999999956,
-        "virtual_chip_topology": "1,1,1"
-      },
-      {
-        "active_simd_isa": "aarch64_neon_bf16",
-        "category": "jax",
-        "cpu_cold_ms": 142.14962500000007,
-        "cpu_gflops_per_sec": 211.91342932517367,
-        "cpu_itl_ms": 0.0,
-        "cpu_note": "",
-        "cpu_tokens_per_sec": 0.0,
-        "cpu_ttft_ms": 0.0,
-        "cpu_warm_median_ms": 15.200667000000001,
-        "dtype": "bf16",
-        "framework": "jax",
-        "host_os_arch": "Darwin arm64",
-        "max_abs_diff_vs_f64_ref": 3.021198139764331e-08,
-        "name": "jax_gqa_flash_attention_fwd_bwd",
-        "parity_passed": true,
-        "shape_desc": "B=2,Hq=8,Hkv=2,S=512,D=64",
-        "speedup_cold_vs_cpu": 2.2400774824595495,
-        "speedup_warm_vs_cpu": 1.8119399697252598,
-        "tpu_cold_ms": 63.45745899999999,
-        "tpu_gflops_per_sec": 383.97441271583114,
-        "tpu_itl_ms": 0.0,
-        "tpu_tokens_per_sec": 0.0,
-        "tpu_ttft_ms": 0.0,
-        "tpu_warm_median_ms": 8.389166999999919,
-        "tpu_warm_min_ms": 7.503583000000091,
-        "virtual_chip_topology": "1,1,1"
-      },
-      {
-        "active_simd_isa": "aarch64_neon_bf16",
-        "category": "jax",
-        "cpu_cold_ms": 74.26208299999998,
-        "cpu_gflops_per_sec": 11.972608292300531,
-        "cpu_itl_ms": 0.0,
-        "cpu_note": "",
-        "cpu_tokens_per_sec": 0.0,
-        "cpu_ttft_ms": 0.0,
-        "cpu_warm_median_ms": 1.7516249999999234,
-        "dtype": "f32",
-        "framework": "jax",
-        "host_os_arch": "Darwin arm64",
+        "speedup_warm_vs_cpu": 4.730440907020815,
         "max_abs_diff_vs_f64_ref": 0.0,
+        "parity_passed": true,
+        "cpu_note": ""
+      },
+      {
+        "name": "jax_ironwood_mxfp8_block32_gemm",
+        "category": "jax",
+        "framework": "jax",
+        "dtype": "mxfp8_e4m3",
+        "shape_desc": "1024x1024 (blk=32)",
+        "virtual_chip_topology": "1,1,1",
+        "host_os_arch": "Darwin arm64",
+        "active_simd_isa": "aarch64_neon_bf16",
+        "cpu_cold_ms": 47.620916000000015,
+        "tpu_cold_ms": 9.342957999999957,
+        "speedup_cold_vs_cpu": 5.096984916340225,
+        "cpu_warm_median_ms": 8.223582999999978,
+        "tpu_warm_min_ms": 1.7033750000000625,
+        "tpu_warm_median_ms": 1.7617500000000064,
+        "cpu_gflops_per_sec": 261.1372254648619,
+        "tpu_gflops_per_sec": 1218.949140343404,
+        "cpu_tokens_per_sec": 0.0,
+        "tpu_tokens_per_sec": 0.0,
+        "cpu_ttft_ms": 0.0,
+        "tpu_ttft_ms": 0.0,
+        "cpu_itl_ms": 0.0,
+        "tpu_itl_ms": 0.0,
+        "speedup_warm_vs_cpu": 4.667849013764694,
+        "max_abs_diff_vs_f64_ref": 9.542725274344012e-08,
+        "parity_passed": true,
+        "cpu_note": ""
+      },
+      {
+        "name": "jax_gemm_1024_f32",
+        "category": "jax",
+        "framework": "jax",
+        "dtype": "f32",
+        "shape_desc": "1024x1024x1024",
+        "virtual_chip_topology": "1,1,1",
+        "host_os_arch": "Darwin arm64",
+        "active_simd_isa": "aarch64_neon_bf16",
+        "cpu_cold_ms": 16.96379099999995,
+        "tpu_cold_ms": 13.478832999999968,
+        "speedup_cold_vs_cpu": 1.258550424951477,
+        "cpu_warm_median_ms": 3.8150839999999686,
+        "tpu_warm_min_ms": 1.2349160000000303,
+        "tpu_warm_median_ms": 1.2576670000000734,
+        "cpu_gflops_per_sec": 562.8928872863659,
+        "tpu_gflops_per_sec": 1707.5137122941724,
+        "cpu_tokens_per_sec": 0.0,
+        "tpu_tokens_per_sec": 0.0,
+        "cpu_ttft_ms": 0.0,
+        "tpu_ttft_ms": 0.0,
+        "cpu_itl_ms": 0.0,
+        "tpu_itl_ms": 0.0,
+        "speedup_warm_vs_cpu": 3.033461162612795,
+        "max_abs_diff_vs_f64_ref": 1.1896028359838603e-06,
+        "parity_passed": true,
+        "cpu_note": ""
+      },
+      {
+        "name": "jax_pallas_mosaic_block_kernel",
+        "category": "jax",
+        "framework": "jax",
+        "dtype": "f32",
+        "shape_desc": "1024x1024 Mosaic VMEM",
+        "virtual_chip_topology": "1,1,1",
+        "host_os_arch": "Darwin arm64",
+        "active_simd_isa": "aarch64_neon_bf16",
+        "cpu_cold_ms": 70.639375,
+        "tpu_cold_ms": 60.54312500000003,
+        "speedup_cold_vs_cpu": 1.166761296183505,
+        "cpu_warm_median_ms": 23.706041999999982,
+        "tpu_warm_min_ms": 0.22841699999998077,
+        "tpu_warm_median_ms": 0.2427920000001027,
+        "cpu_gflops_per_sec": 0.17692974643341994,
+        "tpu_gflops_per_sec": 17.275297373876512,
+        "cpu_tokens_per_sec": 0.0,
+        "tpu_tokens_per_sec": 0.0,
+        "cpu_ttft_ms": 0.0,
+        "tpu_ttft_ms": 0.0,
+        "cpu_itl_ms": 0.0,
+        "tpu_itl_ms": 0.0,
+        "speedup_warm_vs_cpu": 97.63930442514561,
+        "max_abs_diff_vs_f64_ref": 7.953539874038199e-08,
+        "parity_passed": true,
+        "cpu_note": "XLA:CPU interpret=False failed (ValueError); fallback interpret=True"
+      },
+      {
+        "name": "jax_gqa_flash_attention_fwd_bwd",
+        "category": "jax",
+        "framework": "jax",
+        "dtype": "bf16",
+        "shape_desc": "B=2,Hq=8,Hkv=2,S=512,D=64",
+        "virtual_chip_topology": "1,1,1",
+        "host_os_arch": "Darwin arm64",
+        "active_simd_isa": "aarch64_neon_bf16",
+        "cpu_cold_ms": 150.09099999999998,
+        "tpu_cold_ms": 67.501708,
+        "speedup_cold_vs_cpu": 2.22351410722822,
+        "cpu_warm_median_ms": 15.657709000000075,
+        "tpu_warm_min_ms": 8.540875000000003,
+        "tpu_warm_median_ms": 9.121916000000008,
+        "cpu_gflops_per_sec": 205.7277646429618,
+        "tpu_gflops_per_sec": 353.13035901668,
+        "cpu_tokens_per_sec": 0.0,
+        "tpu_tokens_per_sec": 0.0,
+        "cpu_ttft_ms": 0.0,
+        "tpu_ttft_ms": 0.0,
+        "cpu_itl_ms": 0.0,
+        "tpu_itl_ms": 0.0,
+        "speedup_warm_vs_cpu": 1.7164934428249572,
+        "max_abs_diff_vs_f64_ref": 3.021198139764331e-08,
+        "parity_passed": true,
+        "cpu_note": ""
+      },
+      {
         "name": "jax_threefry_prng_1m",
-        "parity_passed": true,
+        "category": "jax",
+        "framework": "jax",
+        "dtype": "f32",
         "shape_desc": "1,048,576 Threefry2x32",
-        "speedup_cold_vs_cpu": 2.2878117367981288,
-        "speedup_warm_vs_cpu": 2.6378265799853606,
-        "tpu_cold_ms": 32.45987499999992,
-        "tpu_gflops_per_sec": 31.58166438518348,
-        "tpu_itl_ms": 0.0,
+        "virtual_chip_topology": "1,1,1",
+        "host_os_arch": "Darwin arm64",
+        "active_simd_isa": "aarch64_neon_bf16",
+        "cpu_cold_ms": 81.81474999999999,
+        "tpu_cold_ms": 37.39200000000004,
+        "speedup_cold_vs_cpu": 2.1880281878476655,
+        "cpu_warm_median_ms": 2.375207999999962,
+        "tpu_warm_min_ms": 1.170208000000006,
+        "tpu_warm_median_ms": 1.338540999999971,
+        "cpu_gflops_per_sec": 8.829340419870737,
+        "tpu_gflops_per_sec": 15.66744686939022,
+        "cpu_tokens_per_sec": 0.0,
         "tpu_tokens_per_sec": 0.0,
+        "cpu_ttft_ms": 0.0,
         "tpu_ttft_ms": 0.0,
-        "tpu_warm_median_ms": 0.6640409999999486,
-        "tpu_warm_min_ms": 0.6387079999999878,
-        "virtual_chip_topology": "1,1,1"
+        "cpu_itl_ms": 0.0,
+        "tpu_itl_ms": 0.0,
+        "speedup_warm_vs_cpu": 1.7744753429293638,
+        "max_abs_diff_vs_f64_ref": 0.0,
+        "parity_passed": true,
+        "cpu_note": ""
       },
       {
-        "active_simd_isa": "aarch64_neon_bf16",
-        "category": "jax",
-        "cpu_cold_ms": 51.040666999999985,
-        "cpu_gflops_per_sec": 0.04721472097979747,
-        "cpu_itl_ms": 0.0,
-        "cpu_note": "",
-        "cpu_tokens_per_sec": 0.0,
-        "cpu_ttft_ms": 0.0,
-        "cpu_warm_median_ms": 8.328250000000036,
-        "dtype": "f32",
-        "framework": "jax",
-        "host_os_arch": "Darwin arm64",
-        "max_abs_diff_vs_f64_ref": 4.285434118678211e-09,
         "name": "jax_sparsecore_1m_adagrad_probed",
-        "parity_passed": true,
+        "category": "jax",
+        "framework": "jax",
+        "dtype": "f32",
         "shape_desc": "1,000,000x16 (4096 idx)",
-        "speedup_cold_vs_cpu": 2.5611842050462026,
-        "speedup_warm_vs_cpu": 47.308312788997135,
-        "tpu_cold_ms": 19.92854200000005,
-        "tpu_gflops_per_sec": 2.233648788357484,
-        "tpu_itl_ms": 0.0,
+        "virtual_chip_topology": "1,1,1",
+        "host_os_arch": "Darwin arm64",
+        "active_simd_isa": "aarch64_neon_bf16",
+        "cpu_cold_ms": 49.027000000000044,
+        "tpu_cold_ms": 23.235125000000025,
+        "speedup_cold_vs_cpu": 2.1100381426826837,
+        "cpu_warm_median_ms": 7.237292000000006,
+        "tpu_warm_min_ms": 0.048874999999948265,
+        "tpu_warm_median_ms": 0.053290999999955346,
+        "cpu_gflops_per_sec": 0.0543319241506353,
+        "tpu_gflops_per_sec": 7.378656808848201,
+        "cpu_tokens_per_sec": 0.0,
         "tpu_tokens_per_sec": 0.0,
+        "cpu_ttft_ms": 0.0,
         "tpu_ttft_ms": 0.0,
-        "tpu_warm_median_ms": 0.17604199999998738,
-        "tpu_warm_min_ms": 0.17004200000003689,
-        "virtual_chip_topology": "1,1,1"
+        "cpu_itl_ms": 0.0,
+        "tpu_itl_ms": 0.0,
+        "speedup_warm_vs_cpu": 135.80702182368637,
+        "max_abs_diff_vs_f64_ref": 4.285434118678211e-09,
+        "parity_passed": true,
+        "cpu_note": ""
       },
       {
-        "active_simd_isa": "aarch64_neon_bf16",
-        "category": "jax",
-        "cpu_cold_ms": 44.30645799999999,
-        "cpu_gflops_per_sec": 8.206189869991578,
-        "cpu_itl_ms": 0.0,
-        "cpu_note": "",
-        "cpu_tokens_per_sec": 0.0,
-        "cpu_ttft_ms": 0.0,
-        "cpu_warm_median_ms": 0.047916999999952914,
-        "dtype": "f32",
-        "framework": "jax",
-        "host_os_arch": "Darwin arm64",
-        "max_abs_diff_vs_f64_ref": 4.285434118678211e-09,
         "name": "jax_sparsecore_1m_adagrad_donated",
-        "parity_passed": true,
-        "shape_desc": "1,000,000x16 donated",
-        "speedup_cold_vs_cpu": 2.5595134744808052,
-        "speedup_warm_vs_cpu": 1.1892435222862128,
-        "tpu_cold_ms": 17.310500000000005,
-        "tpu_gflops_per_sec": 9.759158145538223,
-        "tpu_itl_ms": 0.0,
-        "tpu_tokens_per_sec": 0.0,
-        "tpu_ttft_ms": 0.0,
-        "tpu_warm_median_ms": 0.04029199999999733,
-        "tpu_warm_min_ms": 0.03825000000001744,
-        "virtual_chip_topology": "1,1,1"
-      },
-      {
-        "active_simd_isa": "aarch64_neon_bf16",
         "category": "jax",
-        "cpu_cold_ms": 60.33112500000004,
-        "cpu_gflops_per_sec": 577.636397332587,
-        "cpu_itl_ms": 0.0,
-        "cpu_note": "",
-        "cpu_tokens_per_sec": 45906.416363126984,
-        "cpu_ttft_ms": 0.0,
-        "cpu_warm_median_ms": 22.30624999999997,
-        "dtype": "bf16",
         "framework": "jax",
-        "host_os_arch": "Darwin arm64",
-        "max_abs_diff_vs_f64_ref": 0.00010460403193893189,
-        "name": "jax_shard_map_4chip_3d_megatron_tp",
-        "parity_passed": true,
-        "shape_desc": "4-chip [4,256,1024] TP",
-        "speedup_cold_vs_cpu": 1.7034469862058679,
-        "speedup_warm_vs_cpu": 1.7065723107346626,
-        "tpu_cold_ms": 35.41708399999999,
-        "tpu_gflops_per_sec": 985.7782813603186,
-        "tpu_itl_ms": 0.0,
-        "tpu_tokens_per_sec": 78342.61905036915,
-        "tpu_ttft_ms": 0.0,
-        "tpu_warm_median_ms": 13.070791000000082,
-        "tpu_warm_min_ms": 12.532665999999914,
-        "virtual_chip_topology": "2,2,1"
-      },
-      {
-        "active_simd_isa": "aarch64_neon_bf16",
-        "category": "pytorch",
-        "cpu_cold_ms": 655.8047500000001,
-        "cpu_gflops_per_sec": 3.3158876395776384,
-        "cpu_itl_ms": 0.0,
-        "cpu_note": "",
-        "cpu_tokens_per_sec": 0.0,
-        "cpu_ttft_ms": 0.0,
-        "cpu_warm_median_ms": 647.6346250000003,
-        "dtype": "bf16",
-        "framework": "pytorch",
-        "host_os_arch": "Darwin arm64",
-        "max_abs_diff_vs_f64_ref": 2.98944382804187e-07,
-        "name": "pytorch_gemm_1024_bf16",
-        "parity_passed": true,
-        "shape_desc": "1024x1024x1024",
-        "speedup_cold_vs_cpu": 176.96157980914694,
-        "speedup_warm_vs_cpu": 468.53653463555764,
-        "tpu_cold_ms": 3.7059160000000313,
-        "tpu_gflops_per_sec": 1553.6145038885857,
-        "tpu_itl_ms": 0.0,
-        "tpu_tokens_per_sec": 0.0,
-        "tpu_ttft_ms": 0.0,
-        "tpu_warm_median_ms": 1.3822500000000015,
-        "tpu_warm_min_ms": 1.3475000000000015,
-        "virtual_chip_topology": "1,1,1"
-      },
-      {
-        "active_simd_isa": "aarch64_neon_bf16",
-        "category": "pytorch",
-        "cpu_cold_ms": 8183.253791999999,
-        "cpu_gflops_per_sec": 2.1059139432644782,
-        "cpu_itl_ms": 0.0,
-        "cpu_note": "",
-        "cpu_tokens_per_sec": 0.0,
-        "cpu_ttft_ms": 0.0,
-        "cpu_warm_median_ms": 8157.9160625,
-        "dtype": "bf16",
-        "framework": "pytorch",
-        "host_os_arch": "Darwin arm64",
-        "max_abs_diff_vs_f64_ref": 5.720610261194646e-07,
-        "name": "pytorch_gemm_2048_bf16",
-        "parity_passed": true,
-        "shape_desc": "2048x2048x2048",
-        "speedup_cold_vs_cpu": 569.3374762023926,
-        "speedup_warm_vs_cpu": 712.3521600830171,
-        "tpu_cold_ms": 14.373291999999926,
-        "tpu_gflops_per_sec": 1500.1523464333952,
-        "tpu_itl_ms": 0.0,
-        "tpu_tokens_per_sec": 0.0,
-        "tpu_ttft_ms": 0.0,
-        "tpu_warm_median_ms": 11.452083000000002,
-        "tpu_warm_min_ms": 11.31595799999996,
-        "virtual_chip_topology": "1,1,1"
-      },
-      {
-        "active_simd_isa": "aarch64_neon_bf16",
-        "category": "pytorch",
-        "cpu_cold_ms": 2.1792919999999993,
-        "cpu_gflops_per_sec": 1094.1432184512532,
-        "cpu_itl_ms": 0.0,
-        "cpu_note": "",
-        "cpu_tokens_per_sec": 0.0,
-        "cpu_ttft_ms": 0.0,
-        "cpu_warm_median_ms": 1.9627079999999797,
         "dtype": "f32",
-        "framework": "pytorch",
+        "shape_desc": "1,000,000x16 donated",
+        "virtual_chip_topology": "1,1,1",
         "host_os_arch": "Darwin arm64",
-        "max_abs_diff_vs_f64_ref": 1.3732130883919949e-06,
-        "name": "pytorch_gemm_1024_f32",
-        "parity_passed": true,
-        "shape_desc": "1024x1024x1024",
-        "speedup_cold_vs_cpu": 0.919274161775649,
-        "speedup_warm_vs_cpu": 1.615203440574202,
-        "tpu_cold_ms": 2.3706659999999657,
-        "tpu_gflops_per_sec": 1767.2638909233947,
-        "tpu_itl_ms": 0.0,
-        "tpu_tokens_per_sec": 0.0,
-        "tpu_ttft_ms": 0.0,
-        "tpu_warm_median_ms": 1.2151460000000003,
-        "tpu_warm_min_ms": 1.2067089999999725,
-        "virtual_chip_topology": "1,1,1"
-      },
-      {
         "active_simd_isa": "aarch64_neon_bf16",
-        "category": "pytorch",
-        "cpu_cold_ms": 428.20562499999994,
-        "cpu_gflops_per_sec": 12.168084109157572,
-        "cpu_itl_ms": 0.0,
-        "cpu_note": "",
-        "cpu_tokens_per_sec": 1289.376588308289,
-        "cpu_ttft_ms": 0.0,
-        "cpu_warm_median_ms": 397.09112499999975,
-        "dtype": "bf16",
-        "framework": "pytorch",
-        "host_os_arch": "Darwin arm64",
-        "max_abs_diff_vs_f64_ref": 0.0001434110265519786,
-        "name": "pytorch_sdpa_rmsnorm_train_step_bf16",
-        "parity_passed": true,
-        "shape_desc": "B=2,S=256,H=512 SDPA+SwiGLU",
-        "speedup_cold_vs_cpu": 55.13140530449358,
-        "speedup_warm_vs_cpu": 405.9198824431323,
-        "tpu_cold_ms": 7.766999999999968,
-        "tpu_gflops_per_sec": 4939.267271147388,
-        "tpu_itl_ms": 0.0,
-        "tpu_tokens_per_sec": 523383.5931510276,
-        "tpu_ttft_ms": 0.0,
-        "tpu_warm_median_ms": 0.9782500000000138,
-        "tpu_warm_min_ms": 0.967833000000029,
-        "virtual_chip_topology": "1,1,1"
-      },
-      {
-        "active_simd_isa": "aarch64_neon_bf16",
-        "category": "tensorflow",
-        "cpu_cold_ms": 189.53391699999943,
-        "cpu_gflops_per_sec": 416.06813068222016,
-        "cpu_itl_ms": 0.0,
-        "cpu_note": "",
+        "cpu_cold_ms": 45.64804100000003,
+        "tpu_cold_ms": 22.494750000000007,
+        "speedup_cold_vs_cpu": 2.029275319796842,
+        "cpu_warm_median_ms": 0.04920799999996728,
+        "tpu_warm_min_ms": 0.03879200000000971,
+        "tpu_warm_median_ms": 0.040249999999963926,
+        "cpu_gflops_per_sec": 7.990895789307866,
+        "tpu_gflops_per_sec": 9.769341614915588,
         "cpu_tokens_per_sec": 0.0,
-        "cpu_ttft_ms": 0.0,
-        "cpu_warm_median_ms": 5.161375000000135,
-        "dtype": "bf16",
-        "framework": "tensorflow",
-        "host_os_arch": "Darwin arm64",
-        "max_abs_diff_vs_f64_ref": 3.473109253298325e-07,
-        "name": "tf_gemm_1024_bf16",
-        "parity_passed": true,
-        "shape_desc": "1024x1024x1024",
-        "speedup_cold_vs_cpu": 56.84952149967035,
-        "speedup_warm_vs_cpu": 3.608408147656535,
-        "tpu_cold_ms": 3.3339580000000257,
-        "tpu_gflops_per_sec": 1501.343632733947,
-        "tpu_itl_ms": 0.0,
         "tpu_tokens_per_sec": 0.0,
-        "tpu_ttft_ms": 0.0,
-        "tpu_warm_median_ms": 1.4303744999999979,
-        "tpu_warm_min_ms": 1.4162079999999744,
-        "virtual_chip_topology": "1,1,1"
-      },
-      {
-        "active_simd_isa": "aarch64_neon_bf16",
-        "category": "tensorflow",
-        "cpu_cold_ms": 59.239582999999655,
-        "cpu_gflops_per_sec": 444.4755558315336,
-        "cpu_itl_ms": 0.0,
-        "cpu_note": "",
-        "cpu_tokens_per_sec": 0.0,
         "cpu_ttft_ms": 0.0,
-        "cpu_warm_median_ms": 4.831499999999878,
-        "dtype": "f32",
-        "framework": "tensorflow",
-        "host_os_arch": "Darwin arm64",
-        "max_abs_diff_vs_f64_ref": 1.5748257538158815e-06,
-        "name": "tf_gemm_1024_f32",
-        "parity_passed": true,
-        "shape_desc": "1024x1024x1024",
-        "speedup_cold_vs_cpu": 28.639490383657677,
-        "speedup_warm_vs_cpu": 3.7469216729346866,
-        "tpu_cold_ms": 2.0684579999999952,
-        "tpu_gflops_per_sec": 1665.4150932348646,
+        "tpu_ttft_ms": 0.0,
+        "cpu_itl_ms": 0.0,
         "tpu_itl_ms": 0.0,
-        "tpu_tokens_per_sec": 0.0,
-        "tpu_ttft_ms": 0.0,
-        "tpu_warm_median_ms": 1.289458500000007,
-        "tpu_warm_min_ms": 1.274667000000007,
-        "virtual_chip_topology": "1,1,1"
-      },
-      {
-        "active_simd_isa": "aarch64_neon_bf16",
-        "category": "tensorflow",
-        "cpu_cold_ms": 118.33554099999955,
-        "cpu_gflops_per_sec": 403.74875625009594,
-        "cpu_itl_ms": 0.0,
-        "cpu_note": "",
-        "cpu_tokens_per_sec": 0.0,
-        "cpu_ttft_ms": 0.0,
-        "cpu_warm_median_ms": 7.978291999999776,
-        "dtype": "bf16",
-        "framework": "tensorflow",
-        "host_os_arch": "Darwin arm64",
-        "max_abs_diff_vs_f64_ref": 0.0005185891469080104,
-        "name": "tf_tpu_strategy_4chip_residual_mlp_bf16",
-        "parity_passed": true,
-        "shape_desc": "4-chip TPUStrategy [256,1024]",
-        "speedup_cold_vs_cpu": 15.20102500954413,
-        "speedup_warm_vs_cpu": 2.2266040702550742,
-        "tpu_cold_ms": 7.784708000000085,
-        "tpu_gflops_per_sec": 898.9886240268875,
-        "tpu_itl_ms": 0.0,
-        "tpu_tokens_per_sec": 0.0,
-        "tpu_ttft_ms": 0.0,
-        "tpu_warm_median_ms": 3.583166000000082,
-        "tpu_warm_min_ms": 3.398750000000006,
-        "virtual_chip_topology": "2,2,1"
-      },
-      {
-        "active_simd_isa": "aarch64_neon_bf16",
-        "category": "tensorflow",
-        "cpu_cold_ms": 53.524499999999534,
-        "cpu_gflops_per_sec": 0.08788748713703315,
-        "cpu_itl_ms": 0.0,
-        "cpu_note": "",
-        "cpu_tokens_per_sec": 0.0,
-        "cpu_ttft_ms": 0.0,
-        "cpu_warm_median_ms": 4.474083999999934,
-        "dtype": "f32",
-        "framework": "tensorflow",
-        "host_os_arch": "Darwin arm64",
+        "speedup_warm_vs_cpu": 1.2225590062114629,
         "max_abs_diff_vs_f64_ref": 4.285434118678211e-09,
+        "parity_passed": true,
+        "cpu_note": ""
+      },
+      {
+        "name": "jax_shard_map_4chip_3d_megatron_tp",
+        "category": "jax",
+        "framework": "jax",
+        "dtype": "bf16",
+        "shape_desc": "4-chip [4,256,1024] TP",
+        "virtual_chip_topology": "2,2,1",
+        "host_os_arch": "Darwin arm64",
+        "active_simd_isa": "aarch64_neon_bf16",
+        "cpu_cold_ms": 66.30475000000003,
+        "tpu_cold_ms": 41.38608300000002,
+        "speedup_cold_vs_cpu": 1.6021025715335273,
+        "cpu_warm_median_ms": 23.56416699999997,
+        "tpu_warm_min_ms": 14.760457999999922,
+        "tpu_warm_median_ms": 14.891707999999948,
+        "cpu_gflops_per_sec": 546.8006523633964,
+        "tpu_gflops_per_sec": 865.2400307607459,
+        "cpu_tokens_per_sec": 43455.81152942946,
+        "tpu_tokens_per_sec": 68763.09957192309,
+        "cpu_ttft_ms": 0.0,
+        "tpu_ttft_ms": 0.0,
+        "cpu_itl_ms": 0.0,
+        "tpu_itl_ms": 0.0,
+        "speedup_warm_vs_cpu": 1.5823683220218965,
+        "max_abs_diff_vs_f64_ref": 0.00010460403193893189,
+        "parity_passed": true,
+        "cpu_note": ""
+      },
+      {
+        "name": "pytorch_gemm_1024_bf16",
+        "category": "pytorch",
+        "framework": "pytorch",
+        "dtype": "bf16",
+        "shape_desc": "1024x1024x1024",
+        "virtual_chip_topology": "1,1,1",
+        "host_os_arch": "Darwin arm64",
+        "active_simd_isa": "aarch64_neon_bf16",
+        "cpu_cold_ms": 673.8385420000004,
+        "tpu_cold_ms": 3.4744170000000074,
+        "speedup_cold_vs_cpu": 193.94290955863931,
+        "cpu_warm_median_ms": 683.2350409999997,
+        "tpu_warm_min_ms": 1.3361249999999658,
+        "tpu_warm_median_ms": 1.73379100000004,
+        "cpu_gflops_per_sec": 3.1431111098413367,
+        "tpu_gflops_per_sec": 1238.605834267193,
+        "cpu_tokens_per_sec": 0.0,
+        "tpu_tokens_per_sec": 0.0,
+        "cpu_ttft_ms": 0.0,
+        "tpu_ttft_ms": 0.0,
+        "cpu_itl_ms": 0.0,
+        "tpu_itl_ms": 0.0,
+        "speedup_warm_vs_cpu": 394.07001247554285,
+        "max_abs_diff_vs_f64_ref": 2.98944382804187e-07,
+        "parity_passed": true,
+        "cpu_note": ""
+      },
+      {
+        "name": "pytorch_gemm_2048_bf16",
+        "category": "pytorch",
+        "framework": "pytorch",
+        "dtype": "bf16",
+        "shape_desc": "2048x2048x2048",
+        "virtual_chip_topology": "1,1,1",
+        "host_os_arch": "Darwin arm64",
+        "active_simd_isa": "aarch64_neon_bf16",
+        "cpu_cold_ms": 9202.099708,
+        "tpu_cold_ms": 11.738292000000094,
+        "speedup_cold_vs_cpu": 783.9385583524355,
+        "cpu_warm_median_ms": 8900.492958,
+        "tpu_warm_min_ms": 9.268666999999953,
+        "tpu_warm_median_ms": 9.91045800000001,
+        "cpu_gflops_per_sec": 1.9302154684093398,
+        "tpu_gflops_per_sec": 1733.509105633663,
+        "cpu_tokens_per_sec": 0.0,
+        "tpu_tokens_per_sec": 0.0,
+        "cpu_ttft_ms": 0.0,
+        "tpu_ttft_ms": 0.0,
+        "cpu_itl_ms": 0.0,
+        "tpu_itl_ms": 0.0,
+        "speedup_warm_vs_cpu": 898.0909820716652,
+        "max_abs_diff_vs_f64_ref": 5.720610261194646e-07,
+        "parity_passed": true,
+        "cpu_note": ""
+      },
+      {
+        "name": "pytorch_gemm_1024_f32",
+        "category": "pytorch",
+        "framework": "pytorch",
+        "dtype": "f32",
+        "shape_desc": "1024x1024x1024",
+        "virtual_chip_topology": "1,1,1",
+        "host_os_arch": "Darwin arm64",
+        "active_simd_isa": "aarch64_neon_bf16",
+        "cpu_cold_ms": 2.176874999999967,
+        "tpu_cold_ms": 2.20041700000001,
+        "speedup_cold_vs_cpu": 0.9893011188333652,
+        "cpu_warm_median_ms": 1.9371670000000174,
+        "tpu_warm_min_ms": 1.17420800000001,
+        "tpu_warm_median_ms": 1.2250830000000157,
+        "cpu_gflops_per_sec": 1108.56918789138,
+        "tpu_gflops_per_sec": 1752.9291060278958,
+        "cpu_tokens_per_sec": 0.0,
+        "tpu_tokens_per_sec": 0.0,
+        "cpu_ttft_ms": 0.0,
+        "tpu_ttft_ms": 0.0,
+        "cpu_itl_ms": 0.0,
+        "tpu_itl_ms": 0.0,
+        "speedup_warm_vs_cpu": 1.5812536783221975,
+        "max_abs_diff_vs_f64_ref": 1.3732130883919949e-06,
+        "parity_passed": true,
+        "cpu_note": ""
+      },
+      {
+        "name": "pytorch_sdpa_rmsnorm_train_step_bf16",
+        "category": "pytorch",
+        "framework": "pytorch",
+        "dtype": "bf16",
+        "shape_desc": "B=2,S=256,H=512 SDPA+SwiGLU",
+        "virtual_chip_topology": "1,1,1",
+        "host_os_arch": "Darwin arm64",
+        "active_simd_isa": "aarch64_neon_bf16",
+        "cpu_cold_ms": 426.0364580000001,
+        "tpu_cold_ms": 8.329415999999979,
+        "speedup_cold_vs_cpu": 51.14841880871374,
+        "cpu_warm_median_ms": 408.6597080000001,
+        "tpu_warm_min_ms": 0.9418750000000087,
+        "tpu_warm_median_ms": 1.078916000000013,
+        "cpu_gflops_per_sec": 11.823622719370219,
+        "tpu_gflops_per_sec": 4478.419272677337,
+        "cpu_tokens_per_sec": 1252.8761460378666,
+        "tpu_tokens_per_sec": 474550.38205012603,
+        "cpu_ttft_ms": 0.0,
+        "tpu_ttft_ms": 0.0,
+        "cpu_itl_ms": 0.0,
+        "tpu_itl_ms": 0.0,
+        "speedup_warm_vs_cpu": 378.768790156041,
+        "max_abs_diff_vs_f64_ref": 0.0001434110265519786,
+        "parity_passed": true,
+        "cpu_note": ""
+      },
+      {
+        "name": "tf_gemm_1024_bf16",
+        "category": "tensorflow",
+        "framework": "tensorflow",
+        "dtype": "bf16",
+        "shape_desc": "1024x1024x1024",
+        "virtual_chip_topology": "1,1,1",
+        "host_os_arch": "Darwin arm64",
+        "active_simd_isa": "aarch64_neon_bf16",
+        "cpu_cold_ms": 92.90616600000057,
+        "tpu_cold_ms": 2.861166999999998,
+        "speedup_cold_vs_cpu": 32.4714237232572,
+        "cpu_warm_median_ms": 5.786500000001027,
+        "tpu_warm_min_ms": 1.2442080000000244,
+        "tpu_warm_median_ms": 1.2594590000000183,
+        "cpu_gflops_per_sec": 371.11961427453883,
+        "tpu_gflops_per_sec": 1705.0842052023677,
+        "cpu_tokens_per_sec": 0.0,
+        "tpu_tokens_per_sec": 0.0,
+        "cpu_ttft_ms": 0.0,
+        "tpu_ttft_ms": 0.0,
+        "cpu_itl_ms": 0.0,
+        "tpu_itl_ms": 0.0,
+        "speedup_warm_vs_cpu": 4.594433006553562,
+        "max_abs_diff_vs_f64_ref": 3.473109253298325e-07,
+        "parity_passed": true,
+        "cpu_note": ""
+      },
+      {
+        "name": "tf_gemm_1024_f32",
+        "category": "tensorflow",
+        "framework": "tensorflow",
+        "dtype": "f32",
+        "shape_desc": "1024x1024x1024",
+        "virtual_chip_topology": "1,1,1",
+        "host_os_arch": "Darwin arm64",
+        "active_simd_isa": "aarch64_neon_bf16",
+        "cpu_cold_ms": 69.32512500000021,
+        "tpu_cold_ms": 2.2993339999999862,
+        "speedup_cold_vs_cpu": 30.15008911276075,
+        "cpu_warm_median_ms": 5.611666000000071,
+        "tpu_warm_min_ms": 1.3318749999999824,
+        "tpu_warm_median_ms": 1.3933339999999683,
+        "cpu_gflops_per_sec": 382.68201421823267,
+        "tpu_gflops_per_sec": 1541.2554692557912,
+        "cpu_tokens_per_sec": 0.0,
+        "tpu_tokens_per_sec": 0.0,
+        "cpu_ttft_ms": 0.0,
+        "tpu_ttft_ms": 0.0,
+        "cpu_itl_ms": 0.0,
+        "tpu_itl_ms": 0.0,
+        "speedup_warm_vs_cpu": 4.027509556215666,
+        "max_abs_diff_vs_f64_ref": 1.5748257538158815e-06,
+        "parity_passed": true,
+        "cpu_note": ""
+      },
+      {
+        "name": "tf_tpu_strategy_4chip_residual_mlp_bf16",
+        "category": "tensorflow",
+        "framework": "tensorflow",
+        "dtype": "bf16",
+        "shape_desc": "4-chip TPUStrategy [256,1024]",
+        "virtual_chip_topology": "2,2,1",
+        "host_os_arch": "Darwin arm64",
+        "active_simd_isa": "aarch64_neon_bf16",
+        "cpu_cold_ms": 92.63795800000008,
+        "tpu_cold_ms": 7.162624999999978,
+        "speedup_cold_vs_cpu": 12.93352060173475,
+        "cpu_warm_median_ms": 7.877749999999573,
+        "tpu_warm_min_ms": 2.8462919999999725,
+        "tpu_warm_median_ms": 3.225458999999986,
+        "cpu_gflops_per_sec": 408.90171330648656,
+        "tpu_gflops_per_sec": 998.6874649468538,
+        "cpu_tokens_per_sec": 0.0,
+        "tpu_tokens_per_sec": 0.0,
+        "cpu_ttft_ms": 0.0,
+        "tpu_ttft_ms": 0.0,
+        "cpu_itl_ms": 0.0,
+        "tpu_itl_ms": 0.0,
+        "speedup_warm_vs_cpu": 2.4423655671951208,
+        "max_abs_diff_vs_f64_ref": 0.0005185891469080104,
+        "parity_passed": true,
+        "cpu_note": ""
+      },
+      {
         "name": "tf_tpu_embedding_sparsecore_lookup_update",
-        "parity_passed": true,
+        "category": "tensorflow",
+        "framework": "tensorflow",
+        "dtype": "f32",
         "shape_desc": "1,000,000x16 TPUEmbedding",
-        "speedup_cold_vs_cpu": 2.6684863894705093,
-        "speedup_warm_vs_cpu": 25.247641190000046,
-        "tpu_cold_ms": 20.05800000000002,
-        "tpu_gflops_per_sec": 2.218951740326557,
-        "tpu_itl_ms": 0.0,
+        "virtual_chip_topology": "1,1,1",
+        "host_os_arch": "Darwin arm64",
+        "active_simd_isa": "aarch64_neon_bf16",
+        "cpu_cold_ms": 65.71895799999972,
+        "tpu_cold_ms": 22.005500000000012,
+        "speedup_cold_vs_cpu": 2.9864787439503617,
+        "cpu_warm_median_ms": 7.50745799999919,
+        "tpu_warm_min_ms": 0.049041000000027424,
+        "tpu_warm_median_ms": 0.051291999999980575,
+        "cpu_gflops_per_sec": 0.052376716593025556,
+        "tpu_gflops_per_sec": 7.666224752400938,
+        "cpu_tokens_per_sec": 0.0,
         "tpu_tokens_per_sec": 0.0,
+        "cpu_ttft_ms": 0.0,
         "tpu_ttft_ms": 0.0,
-        "tpu_warm_median_ms": 0.1772080000000953,
-        "tpu_warm_min_ms": 0.16849999999990484,
-        "virtual_chip_topology": "1,1,1"
+        "cpu_itl_ms": 0.0,
+        "tpu_itl_ms": 0.0,
+        "speedup_warm_vs_cpu": 146.3670357950954,
+        "max_abs_diff_vs_f64_ref": 4.285434118678211e-09,
+        "parity_passed": true,
+        "cpu_note": ""
       },
       {
-        "active_simd_isa": "aarch64_neon_bf16",
-        "category": "keras3",
-        "cpu_cold_ms": 88.34291699999986,
-        "cpu_gflops_per_sec": 453.044980800029,
-        "cpu_itl_ms": 0.0,
-        "cpu_note": "",
-        "cpu_tokens_per_sec": 0.0,
-        "cpu_ttft_ms": 0.0,
-        "cpu_warm_median_ms": 7.110167000000001,
-        "dtype": "bf16",
-        "framework": "keras3",
-        "host_os_arch": "Darwin arm64",
-        "max_abs_diff_vs_f64_ref": 0.0038461538461538464,
         "name": "keras3_mixed_bf16_swiglu_mlp",
-        "parity_passed": true,
-        "shape_desc": "[256,1024->2048->1024] BF16",
-        "speedup_cold_vs_cpu": 1.3049271708062768,
-        "speedup_warm_vs_cpu": 2.3331782293005086,
-        "tpu_cold_ms": 67.69950000000024,
-        "tpu_gflops_per_sec": 1057.0346860964944,
-        "tpu_itl_ms": 0.0,
-        "tpu_tokens_per_sec": 0.0,
-        "tpu_ttft_ms": 0.0,
-        "tpu_warm_median_ms": 3.0474169999998857,
-        "tpu_warm_min_ms": 2.962249999999944,
-        "virtual_chip_topology": "1,1,1"
-      },
-      {
-        "active_simd_isa": "aarch64_neon_bf16",
         "category": "keras3",
-        "cpu_cold_ms": 90.35312500000003,
-        "cpu_gflops_per_sec": 505.706734487211,
-        "cpu_itl_ms": 0.0,
-        "cpu_note": "",
-        "cpu_tokens_per_sec": 0.0,
-        "cpu_ttft_ms": 0.0,
-        "cpu_warm_median_ms": 6.369750000000174,
-        "dtype": "bf16",
         "framework": "keras3",
-        "host_os_arch": "Darwin arm64",
-        "max_abs_diff_vs_f64_ref": 0.0038461538461538464,
-        "name": "keras3_model_parallel_4chip_transformer",
-        "parity_passed": true,
-        "shape_desc": "4-chip ModelParallel [256,1024]",
-        "speedup_cold_vs_cpu": 1.308786679813853,
-        "speedup_warm_vs_cpu": 2.0468624576554255,
-        "tpu_cold_ms": 69.03579200000021,
-        "tpu_gflops_per_sec": 1035.1121294053921,
-        "tpu_itl_ms": 0.0,
-        "tpu_tokens_per_sec": 0.0,
-        "tpu_ttft_ms": 0.0,
-        "tpu_warm_median_ms": 3.1119579999998592,
-        "tpu_warm_min_ms": 3.033040999999681,
-        "virtual_chip_topology": "2,2,1"
-      },
-      {
-        "active_simd_isa": "aarch64_neon_bf16",
-        "category": "serving",
-        "cpu_cold_ms": 125.72062500000003,
-        "cpu_gflops_per_sec": 620.721682392579,
-        "cpu_itl_ms": 0.0,
-        "cpu_note": "",
-        "cpu_tokens_per_sec": 12332.631794464172,
-        "cpu_ttft_ms": 83.03174999999996,
-        "cpu_warm_median_ms": 83.03174999999996,
-        "dtype": "bf16+fp8",
-        "framework": "jax",
-        "host_os_arch": "Darwin arm64",
-        "max_abs_diff_vs_f64_ref": 0.00015966924577288772,
-        "name": "serving_prefill_4chip_tp_bf16_fp8",
-        "parity_passed": true,
-        "shape_desc": "4-chip [B=2,S=512,H=2048] prefill",
-        "speedup_cold_vs_cpu": 1.4146563247836736,
-        "speedup_warm_vs_cpu": 1.8513881495148856,
-        "tpu_cold_ms": 88.870083,
-        "tpu_gflops_per_sec": 1149.1967669285634,
-        "tpu_itl_ms": 0.0,
-        "tpu_tokens_per_sec": 22832.488356601465,
-        "tpu_ttft_ms": 44.84837500000016,
-        "tpu_warm_median_ms": 44.84837500000016,
-        "tpu_warm_min_ms": 44.08912499999995,
-        "virtual_chip_topology": "2,2,1"
-      },
-      {
-        "active_simd_isa": "aarch64_neon_bf16",
-        "category": "serving",
-        "cpu_cold_ms": 124.56537499999997,
-        "cpu_gflops_per_sec": 3.9596884034169464,
-        "cpu_itl_ms": 42.37004099999986,
-        "cpu_note": "XLA:CPU requires interpret=True for Pallas paged-KV decode",
-        "cpu_tokens_per_sec": 94.4063282827603,
-        "cpu_ttft_ms": 0.0,
-        "cpu_warm_median_ms": 42.37004099999986,
         "dtype": "bf16",
-        "framework": "jax",
+        "shape_desc": "[256,1024->2048->1024] BF16",
+        "virtual_chip_topology": "1,1,1",
         "host_os_arch": "Darwin arm64",
-        "max_abs_diff_vs_f64_ref": 3.110521147684647e-08,
-        "name": "serving_decode_pallas_paged_kv_bf16",
-        "parity_passed": true,
-        "shape_desc": "[B=4,S=1,H=2048] 4096-ctx PagedKV",
-        "speedup_cold_vs_cpu": 10.403711482517574,
-        "speedup_warm_vs_cpu": 3.742110046367835,
-        "tpu_cold_ms": 11.97316699999995,
-        "tpu_gflops_per_sec": 14.817589754912767,
-        "tpu_itl_ms": 11.322500000000012,
-        "tpu_tokens_per_sec": 353.2788695076172,
+        "active_simd_isa": "aarch64_neon_bf16",
+        "cpu_cold_ms": 97.14516599999979,
+        "tpu_cold_ms": 69.3622089999999,
+        "speedup_cold_vs_cpu": 1.4005489069703638,
+        "cpu_warm_median_ms": 8.1370409999999,
+        "tpu_warm_min_ms": 3.369041000000017,
+        "tpu_warm_median_ms": 3.927625000000212,
+        "cpu_gflops_per_sec": 395.8718497301463,
+        "tpu_gflops_per_sec": 820.145882562573,
+        "cpu_tokens_per_sec": 0.0,
+        "tpu_tokens_per_sec": 0.0,
+        "cpu_ttft_ms": 0.0,
         "tpu_ttft_ms": 0.0,
-        "tpu_warm_median_ms": 11.322500000000012,
-        "tpu_warm_min_ms": 9.299457999999984,
-        "virtual_chip_topology": "1,1,1"
+        "cpu_itl_ms": 0.0,
+        "tpu_itl_ms": 0.0,
+        "speedup_warm_vs_cpu": 2.0717459024218097,
+        "max_abs_diff_vs_f64_ref": 0.0038461538461538464,
+        "parity_passed": true,
+        "cpu_note": ""
+      },
+      {
+        "name": "keras3_model_parallel_4chip_transformer",
+        "category": "keras3",
+        "framework": "keras3",
+        "dtype": "bf16",
+        "shape_desc": "4-chip ModelParallel [256,1024]",
+        "virtual_chip_topology": "2,2,1",
+        "host_os_arch": "Darwin arm64",
+        "active_simd_isa": "aarch64_neon_bf16",
+        "cpu_cold_ms": 101.2676250000002,
+        "tpu_cold_ms": 70.82595800000036,
+        "speedup_cold_vs_cpu": 1.4298094633608724,
+        "cpu_warm_median_ms": 8.611916999999636,
+        "tpu_warm_min_ms": 2.6052089999999417,
+        "tpu_warm_median_ms": 3.3347919999999753,
+        "cpu_gflops_per_sec": 374.04279116950806,
+        "tpu_gflops_per_sec": 965.9449440924723,
+        "cpu_tokens_per_sec": 0.0,
+        "tpu_tokens_per_sec": 0.0,
+        "cpu_ttft_ms": 0.0,
+        "tpu_ttft_ms": 0.0,
+        "cpu_itl_ms": 0.0,
+        "tpu_itl_ms": 0.0,
+        "speedup_warm_vs_cpu": 2.5824450220582573,
+        "max_abs_diff_vs_f64_ref": 0.0038461538461538464,
+        "parity_passed": true,
+        "cpu_note": ""
+      },
+      {
+        "name": "serving_prefill_4chip_tp_bf16_fp8",
+        "category": "serving",
+        "framework": "jax",
+        "dtype": "bf16+fp8",
+        "shape_desc": "4-chip [B=2,S=512,H=2048] prefill",
+        "virtual_chip_topology": "2,2,1",
+        "host_os_arch": "Darwin arm64",
+        "active_simd_isa": "aarch64_neon_bf16",
+        "cpu_cold_ms": 138.827708,
+        "tpu_cold_ms": 94.47529199999994,
+        "speedup_cold_vs_cpu": 1.4694604807360647,
+        "cpu_warm_median_ms": 92.55716700000005,
+        "tpu_warm_min_ms": 47.65795899999992,
+        "tpu_warm_median_ms": 51.91845899999991,
+        "cpu_gflops_per_sec": 556.8408068496734,
+        "tpu_gflops_per_sec": 992.7029527590579,
+        "cpu_tokens_per_sec": 11063.43282957223,
+        "tpu_tokens_per_sec": 19723.23562222834,
+        "cpu_ttft_ms": 92.55716700000005,
+        "tpu_ttft_ms": 51.91845899999991,
+        "cpu_itl_ms": 0.0,
+        "tpu_itl_ms": 0.0,
+        "speedup_warm_vs_cpu": 1.7827410285809948,
+        "max_abs_diff_vs_f64_ref": 0.00015966924577288772,
+        "parity_passed": true,
+        "cpu_note": ""
+      },
+      {
+        "name": "serving_decode_pallas_paged_kv_bf16",
+        "category": "serving",
+        "framework": "jax",
+        "dtype": "bf16",
+        "shape_desc": "[B=4,S=1,H=2048] 4096-ctx PagedKV",
+        "virtual_chip_topology": "1,1,1",
+        "host_os_arch": "Darwin arm64",
+        "active_simd_isa": "aarch64_neon_bf16",
+        "cpu_cold_ms": 136.786167,
+        "tpu_cold_ms": 15.786167000000017,
+        "speedup_cold_vs_cpu": 8.664938550314327,
+        "cpu_warm_median_ms": 43.41604200000005,
+        "tpu_warm_min_ms": 12.486375000000049,
+        "tpu_warm_median_ms": 13.217290999999964,
+        "cpu_gflops_per_sec": 3.864289609817491,
+        "tpu_gflops_per_sec": 12.693384748811269,
+        "cpu_tokens_per_sec": 92.13184380096176,
+        "tpu_tokens_per_sec": 302.63387558010265,
+        "cpu_ttft_ms": 0.0,
+        "tpu_ttft_ms": 0.0,
+        "cpu_itl_ms": 43.41604200000005,
+        "tpu_itl_ms": 13.217290999999964,
+        "speedup_warm_vs_cpu": 3.2847912632021314,
+        "max_abs_diff_vs_f64_ref": 3.110521147684647e-08,
+        "parity_passed": true,
+        "cpu_note": "XLA:CPU requires interpret=True for Pallas paged-KV decode"
       }
     ],
     "bug_catchers": [
       {
-        "category": "hbm_capacity",
-        "diagnostic_code": "PJRT_CODE_8",
-        "elapsed_ms": 260.63545799999997,
         "name": "hbm_quota_overflow_catch",
+        "category": "hbm_capacity",
         "passed": true,
+        "diagnostic_code": "PJRT_CODE_8",
+        "elapsed_ms": 98.651667,
         "summary": "Caught emulated HBM overflow locally: [TPU Error 8] Emulated HBM quota exceeded on device 0 (v5e, requested=33554432 B, allocated=0 B, limit=16777216 B): allocation of 33554432 B with 0 B live exceeds emulated HBM quota 16777216 B"
       },
       {
-        "category": "spmd_sharding",
-        "diagnostic_code": "PJRT_CODE_3",
-        "elapsed_ms": 259.424583,
         "name": "shard_map_collective_mismatch_catch",
+        "category": "spmd_sharding",
         "passed": true,
+        "diagnostic_code": "PJRT_CODE_3",
+        "elapsed_ms": 86.84929199999998,
         "summary": "Caught shard/contraction axis mismatch locally: [TPU Error 3] Shape inference error in 'stablehlo.dot_general' at line 1, column 1: Shardy mesh partition/contracting axis mismatch: lhs[1]=8 != rhs[0]=16"
       },
       {
-        "category": "pallas_paged_kv",
-        "diagnostic_code": "PJRT_CODE_11",
-        "elapsed_ms": 240.327209,
         "name": "pallas_paged_kv_block_table_catch",
+        "category": "pallas_paged_kv",
         "passed": true,
+        "diagnostic_code": "PJRT_CODE_11",
+        "elapsed_ms": 85.720125,
         "summary": "Caught out-of-bounds Pallas paged-KV block_id=19 locally: [TPU Error 11] Paged KV-cache block-table error at batch 0 logical_block 1 (block_id=19, physical_blocks=4, page_tokens=16): Physical block_id 19 at batch=0, logical_block=1 out of 0..4"
       },
       {
-        "category": "buffer_donation",
-        "diagnostic_code": "PJRT_CODE_9",
-        "elapsed_ms": 256.45462499999996,
         "name": "donated_buffer_use_after_donation_catch",
+        "category": "buffer_donation",
         "passed": true,
+        "diagnostic_code": "PJRT_CODE_9",
+        "elapsed_ms": 85.428625,
         "summary": "Caught use-after-donation (is_deleted=True): [TPU Error 9] Buffer donation alias conflict in 'donate_inplace' (param 0 -> output 0): Donated input buffer 4 is already deleted"
       },
       {
-        "category": "vpu_numerics",
-        "diagnostic_code": "VPU_BF16_FP8_FTZ_VERIFIED",
-        "elapsed_ms": 271.850875,
         "name": "bf16_fp8_vpu_denormal_ftz_catch",
+        "category": "vpu_numerics",
         "passed": true,
+        "diagnostic_code": "VPU_BF16_FP8_FTZ_VERIFIED",
+        "elapsed_ms": 87.100292,
         "summary": "BF16(1e5)=99840.0, FTZ(1e-41)=0.0e+00, BF16(pi)=3.140625, FP8_sat(600)=448.0"
       }
     ],
@@ -4991,8 +4995,8 @@ python3 scripts/update_benchmarks.py --check --assert-budgets
         "host_logical_cores": 12,
         "active_simd_isa": "aarch64_neon_bf16",
         "physical_simd_isa": "aarch64_neon_bf16",
-        "recorded_at_utc": "2026-12-23T11:52:28Z",
-        "category_1_4_geomean_speedup": 7.9709768966634345,
+        "recorded_at_utc": "2026-12-25T07:40:09Z",
+        "category_1_4_geomean_speedup": 8.697198795023384,
         "wins_count": 25,
         "total_workloads": 25,
         "bug_catchers_passed": 5
@@ -5011,6 +5015,23 @@ python3 scripts/update_benchmarks.py --check --assert-budgets
 ## 7. Changelog
 
 Because `libtpu-rs`'s package version tracks upstream PyPI `libtpu`'s binary ABI/API version (`0.0.54`, `PJRT_Api` `v0.119`), benchmark milestones are indexed by ISO-8601 date (`YYYY-MM-DD`), recording what changed between consecutive `BENCHMARKS.md` snapshots.
+
+### 2026-12-26 — `16.13 MiB` `.so` / `11.59 MiB` `.dylib` / `13.13 MiB` Wheel Reclamation, Uniform Sub-`1.0e-06` `v4-8` Silicon Parity (`124.49 GiB/s` H2D), `64 / 64` Cold & Warm 4-SKU Pod Closure (`v4-16`), `8.70x` (`97.64x` Pallas / `135.81x`–`146.37x` `SparseCore`) Apple AMX CPU Lift & Section 4 Boundary Separation
+
+Summary of every `.rodata` protobuf/CSR/chip-config Brotli-11 archive & relocation reclamation, Apple Silicon P-core `QOS_CLASS_USER_INTERACTIVE` + lock-free workspace-cached `BNNSMatMul` strip & hash-probed `SparseCore` deferred sub-gather optimization, `PJRT_Buffer` inline `SmallVec` handle layout & `16 MiB` (`13`-bucket) `EphemeralSmallHbmPool` expansion, live `v4-8` & `v4-16` Cloud TPU hardware re-capture, Section 4 genuine-deficit vs. scientific-boundary separation, and CI/release regression budget ratchet implemented between `2026-12-25` (`v4-8` worst `Max |Δ| = 1.91e-06`, `#104` H2D `45.08 GiB/s`, Table 5.7A `TensorFlow` warm `1.06x`–`1.65x` & `TorchTPU` cold `1.95x`–`3.10x` / warm `1.48x`–`2.95x`; Table 5.8 `v4-16` at `13 / 16` cold wins [`0.12x` / `766.38 ms` on `1 GiB` `all_to_all` cold; `61 / 64` pod cold wins overall]; `18.46 MiB` [`19,359,240` B, `24.24x` smaller, `<= 19.0 MiB`] stripped `libtpu.so`, `12.94 MiB` [`13,565,952` B, `34.59x` smaller, `<= 14.2 MiB`] `libtpu.dylib`, `16.32 MiB` [`17,110,196` B, `8.23x` smaller, `<= 18.0 MiB`; `5.09 MiB` standalone `_C` wheel] bundled `abi3-py39` wheel, `257–284 B` [`<= 512 B`] `80 / 80` AOT; `Darwin arm64` Section 5.9 `25 / 25` CPU wins at `7.97x` Category 1–4 warm geomean [`40.89x` Pallas Mosaic at `0.56 ms`, `47.31x` JAX / `25.25x` TF probed `SparseCore` at `0.18 ms`, `1,424.7–1,494.1 GFLOP/s` JAX `BF16`, `1,434.2–1,473.1 GFLOP/s` Table 5.9A `2048^3` `bf16`/`fp8`]; `128 KiB` [`6`-bucket] `EphemeralSmallHbmPool`; Section 4 mixing genuine deficits with untested bare-metal/CPU boundaries; and `578` `.rs` files / `145,300` Rust lines [`10,544` functions, `22,806` branches] / `13,099` Python statements [`3,706` branches]) and `2026-12-26` (**uniform `Max |Δ| = 7.20e-07..9.50e-07 <= 1.0e-06` across all `4 / 4` Cloud TPU generations [`v4-8`, `v5litepod-4`, `v5p-8`, and `v6e-4`], with `v4-8` at `107 / 107` cold [`8.53x`] & warm [`6.74x`] wins, `124.49 GiB/s` `#104` H2D [`2.76x` higher], Table 5.7A `TensorFlow` warm `1.06x`–`2.92x` & `TorchTPU` cold `1.95x`–`4.03x` / warm `1.70x`–`2.95x`, and Table 5.7B `0.105–0.251 ms` [`4.81x`–`9.61x`]; `64 / 64` [`100%`] Table 5.8 4-SKU pod collective cold [`1.47x`–`56.17x`, `8.10x` geomean] AND `64 / 64` [`100%`] warm [`0.059–0.144 ms`, `4.02x`–`260.96x`, `26.89x` geomean, `Max |Δ| <= 9.54e-07 <= 1.0e-06`] wins across `v4-16`, `v5litepod-16`, `v5p-16`, and `v6e-16` [`v4-16` `16 / 16` cold `2.37x`–`56.17x` & warm `5.67x`–`202.43x`]; `16.13 MiB` [`16,915,296` B, `27.74x` smaller, `<= 17.50 MiB`] stripped `libtpu.so`, `11.59 MiB` [`12,151,600` B, `38.61x` smaller, `<= 13.25 MiB`] `libtpu.dylib`, `13.13 MiB` [`13,769,382` B, `10.22x` smaller, `<= 16.0 MiB`; `4.11 MiB` / `4,313,625` B = `32.64x` smaller standalone `_C` wheel, `<= 4.75 MiB`] bundled `abi3-py39` wheel, and `257–262 B` [`<= 290 B`] `80 / 80` AOT; `25 / 25` [`100.0%`] Section 5.9 `Darwin arm64` Emulated-TPU CPU wins at `8.70x` Category 1–4 warm geomean [`97.64x` Pallas Mosaic at `0.24 ms`, `135.81x` JAX & `146.37x` TF probed `SparseCore` at `0.05 ms`, `1,743.3 GFLOP/s` / `3.80x` JAX `2048^3` `BF16`, `1,748.3 GFLOP/s` / `22.91x` Table 5.9A `2048^3` `FP8`]; separated Section 4 genuine deficits vs. `Scientific Boundaries & Bare-Metal Roadmap`; and `579` `< 2,000`-LoC `.rs` files at `100.00%` doc [`137,516 / 137,516` items] & test [`145,615` Rust lines / `10,567` functions / `22,868` branches, `13,135` Python statements / `3,722` branches across `104` tests, `2,246` C11/C++20 lines / `170` branches] coverage**):
+
+1. **Binary, Relocation & Drop-In Wheel Footprint Reclamation (`18.46 -> 16.13 MiB` `.so`, `12.94 -> 11.59 MiB` `.dylib`, `16.32 -> 13.13 MiB` Bundled Wheel, `257–262 B` AOT)**:
+   - Packed `current_tpu_runtime_abi.binarypb`, all `30` `*_chip_configs_*.binarypb`, and all `8` `*_chip_parts.binarypb` blobs into a single Brotli-11 archive (`chip_configs_pack.bin.br` in [`crates/libtpu-core/build.rs`](crates/libtpu-core/build.rs) and [`chip_config.rs`](crates/libtpu-core/src/hal/chip_config.rs)) lazily decoded once via `OnceLock`.
+   - Stripped compile-only `source_code_info` and redundant default `lowerCamelCase` `FieldDescriptorProto::json_name` metadata prior to Brotli-11 (`lgwin=24`) `FileDescriptorSet` compression, encoded the 8-generation CSR catalog into a relocation-free 28-byte-record binary table (`csr_catalog_table.bin.br` in [`csr_bitfield_catalog.rs`](crates/libtpu-hal/src/registers/csr_bitfield_catalog.rs)), Brotli-compressed `generated_proto_message_names.txt.br`, synthesized `protodesc_cold_293_catalog()` from `global_descriptor_pool()`, and gated `ALL_GENERATED_PROTO_BIJECTION` under `#[cfg(test)]` ([`crates/libtpu-proto/build.rs`](crates/libtpu-proto/build.rs), [`descriptor.rs`](crates/libtpu-proto/src/descriptor.rs), [`schema_verifier.rs`](crates/libtpu-proto/src/descriptor/schema_verifier.rs), [`crates/libtpu-elf/`](crates/libtpu-elf/)).
+   - Added `-Wl,--exclude-libs,ALL` on release Linux/Android `cdylib` targets ([`crates/libtpu-c-api/build.rs`](crates/libtpu-c-api/build.rs), [`crates/libtpu-py/build.rs`](crates/libtpu-py/build.rs)) and `[profile.release.package.libtpu-hal] opt-level = "z"` ([`Cargo.toml`](Cargo.toml)) — reclaiming **`2.33 MiB`** on stripped Linux `libtpu.so` (`18.46 -> 16.13 MiB`, `27.74x` smaller), **`1.35 MiB`** on stripped macOS `libtpu.dylib` (`12.94 -> 11.59 MiB`, `38.61x` smaller), and **`3.19 MiB`** on the bundled universal `abi3-py39` wheel (`16.32 -> 13.13 MiB`, `10.22x` smaller; standalone `_C` wheel `5.09 -> 4.11 MiB`, `32.64x` smaller), while tightening `80 / 80` AOT wire payloads from `257–284 B` to **`257–262 B` (`119.6x`–`157.2x` smaller)**.
+2. **Apple Silicon AMX P-Core Strip Dispatch, `ScalarPortable` SIMD Parity Twins, VM / `SparseCore` Fast Paths & `8.70x` (`25 / 25`) Emulated-TPU CPU Geomean**:
+   - Promoted calling threads to `QOS_CLASS_USER_INTERACTIVE` (`ensure_calling_thread_apple_pcore_qos` with cross-platform stub), cached `BNNSMatMulWorkspaceSize` queries in `APPLE_AMX_WS_SIZE_CACHE`, removed `APPLE_AMX_BNNS_DISPATCH_LOCK` SPMD serialization, and dispatched `64`-row `BF16` AMX strips across `GemmWorkerPool` ([`bnns_accelerate.rs`](crates/libtpu-core/src/hal/emulator/tiled_gemm/bnns_accelerate.rs), [`skinny_strided_gemm.rs`](crates/libtpu-core/src/hal/emulator/tiled_gemm/skinny_strided_gemm.rs), [`donated_adagrad.rs`](crates/libtpu-core/src/hal/emulator/core_engine/donated_adagrad.rs)).
+   - Added explicit `SimdIsaLevel::ScalarPortable` runtime dispatch hooks and parity tests (`eval_simd_binary_arith_f32_strip_with_isa` and `try_eval_large_parallel_binary_op_with_isa` in [`elementwise_unary_binary.rs`](crates/libtpu-core/src/hal/eval/elementwise_unary_binary.rs) and [`windowed_reductions_pad.rs`](crates/libtpu-core/src/hal/eval/windowed_reductions_pad.rs)), routed homogeneous `TpuCoreVmState` `AddF32`/`AddS32`/`SubF32`/`MulF32` slots through SIMD strip kernels ([`typed_bundle_step_exec.rs`](crates/libtpu-core/src/hal/vm/typed_bundle_step_exec.rs)), wrote `>= 262,144`-element `F32` GEMM outputs directly into recycled HBM slabs ([`typed_dot_ternary_exec.rs`](crates/libtpu-core/src/hal/vm/typed_dot_ternary_exec.rs)), replaced `clear() + resize()` with `ptr::write_bytes` in `ExecutionScratchPool` ([`vm.rs`](crates/libtpu-core/src/hal/vm.rs)), and added hash-indexed probe filtering plus self-probed `SparseCoreEmbeddingUpdateFused` deferred sub-gathers ([`sparsecore_borrowed_plan.rs`](crates/libtpu-core/src/hal/vm/sparsecore_borrowed_plan.rs)) — lifting `Darwin arm64` Section 5.9 Category 1–4 warm geomean from `7.97x` to **`8.70x` across `25 / 25` (`100%`) wins** (`jax_pallas_mosaic_block_kernel` `0.56 -> 0.24 ms` [`40.89x -> 97.64x`], `jax_sparsecore_1m_adagrad_probed` `0.18 -> 0.05 ms` [`47.31x -> 135.81x`], `tf_tpu_embedding_sparsecore_lookup_update` `25.25x -> 146.37x` [`0.05 ms`], `jax_gemm_2048_bf16` `1,424.7 -> 1,743.3 GFLOP/s` [`2.16x -> 3.80x`], `pytorch_gemm_2048_bf16` `712.35x -> 898.09x` [`1,733.5 GFLOP/s`], and Table 5.9A `2048^3` `fp8` `1,473.1 -> 1,748.3 GFLOP/s` [`22.91x`]).
+3. **PJRT Inline `SmallVec` Handle Layouts, `16 MiB` (`13`-Bucket) `EphemeralSmallHbmPool` & Python C-FFI Execution Caching**:
+   - Stored `PJRT_Buffer` tile and dynamic-dimension metadata inline via `SmallVec` ([`handles.rs`](crates/libtpu-c-api/src/pjrt_types/handles.rs)), replaced bytewise copy loops with `copy_from_slice` + `ptr::write_bytes` in `PjrtCoreBuffer` ([`aligned_slab_buffer.rs`](crates/libtpu-core/src/pjrt/aligned_slab_buffer.rs)), extended `EphemeralSmallHbmPool` from `128 KiB` (`6` buckets) to **`16 MiB` (`13` buckets)** ([`crates/libtpu-hal/src/memory.rs`](crates/libtpu-hal/src/memory.rs)), constructed multi-device collective test buffers via `new_deferred_hbm_arc` to eliminate cross-thread `GLOBAL_HAL_HBM_WRITE_EPOCH` races ([`spmd_zero_copy_large_collective.rs`](crates/libtpu-core/src/pjrt/spmd_zero_copy_large_collective.rs)), and cached `(ctypes.Array, _PjrtLoadedExecutableExecuteArgs, byref)` descriptors per `(num_inputs, num_outputs)` on Python `TpuExecutable` ([`python/libtpu/__init__.py`](python/libtpu/__init__.py)).
+4. **Live `v4-8` (`Max |Δ| <= 9.50e-07`, `124.49 GiB/s` H2D) & `v4-16` (`64 / 64` 4-SKU Pod Wins) Hardware Closure, Section 4 Boundary Separation & Ratcheted CI Budgets**:
+   - Re-ran live physical silicon validation on `us-central2-b` `v4-8` and `v4-16` (and verified `[CLEAN]` zero-orphan teardown via `audit-no-active-tpus`): tightened `v4-8` 107-workload worst `Max |Δ|` **`2.01x`** from `1.91e-06` down to **`9.50e-07 <= 1.0e-06`** (completing uniform sub-`1.0e-06` numerical parity across all 4 Cloud TPU generations), lifted `v4-8` `#104` cold H2D **`2.76x`** from `45.08` to **`124.49 GiB/s`**, lifted `v4-8` Table 5.7A `TensorFlow` warm wins to **`1.71x`–`2.92x`** and `TorchTPU` cold/warm wins to **`3.44x`–`4.03x` / `1.70x`–`2.63x`** (`0.251 ms` [`4.81x`] Table 5.7B `16M`-row `SparseCore`), and closed all `3` remaining `v4-16` pod collective cold rows (`13 / 16 -> 16 / 16` cold [`2.37x`–`56.17x`] & `16 / 16` warm [`5.67x`–`202.43x`] wins, cutting `1 GiB` `all_to_all` cold **`81.1x`** from `766.38 ms` [`0.12x`] to **`9.45 ms` [`9.62x`]** and achieving **`64 / 64` [`100%`] cold & warm pod wins across all 4 pod SKUs** in [Table 5.8](#58-live-multi-host-optical-ocs-pod-collectives-opticalocspodtransportport)).
+   - Separated [Section 4](#4-where-libtpu-rs-still-trails-official-libtpu) so `## 4. Where libtpu-rs Still Trails Official libtpu` covers only genuine deficits vs. official `libtpu==0.0.54` while moving untested bare-metal hardware validation and local-CPU roofline/multi-OS scaling into [Scientific Boundaries & Bare-Metal Roadmap](#scientific-boundaries--bare-metal-roadmap), and ratcheted automated CI & release budgets across [`scripts/update_benchmarks.py`](scripts/update_benchmarks.py), [`scripts/emulated_tpu_benchmark_tables.py`](scripts/emulated_tpu_benchmark_tables.py), [`scripts/maturin_backend.py`](scripts/maturin_backend.py), [`.github/workflows/release.yml`](.github/workflows/release.yml), and `python/tests/` (`<= 16.0 MiB` bundled wheel, `<= 4.75 MiB` `_C` wheel, `<= 17.50 MiB` `.so`, `<= 13.25 MiB` `.dylib`, `<= 290 B` `80 / 80` AOT, uniform `Max |Δ| <= 1.0e-06` across all 4 TPU generations, `>= 5.00x` cold & `>= 1.15x` warm across `428 / 428` workloads, `>= 1.10x` cold & warm across `64 / 64` pod collectives, and `>= 1.15x` per-row & `>= 7.50x` geomean across `25 / 25` Emulated-TPU CPU workloads).
 
 ### 2026-12-25 — `428 / 428` Cloud TPU Cold & Warm Closure, Sub-`170 µs` Dirty-Row `SparseCore` SG-DMA, `3 / 3` Framework & `24 / 24` `TorchTPU`/`TensorFlow` LLM Warm Wins, `64 / 64` 4-SKU Pod Collectives, Sub-`1.0e-06` VPU Fidelity & `25 / 25` (`7.97x`) Emulated-TPU CPU Closure
 

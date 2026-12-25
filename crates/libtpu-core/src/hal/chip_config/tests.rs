@@ -11,8 +11,9 @@ fn test_all_embedded_chip_configs_chip_parts_and_runtime_abi_decode() -> LibTpuR
     assert!(abi.hardware_abi_versions.len() >= 25);
     assert_ne!(abi.host_command_abi_versions.len(), 0);
 
-    assert_eq!(EMBEDDED_CHIP_CONFIG_ARCHIVES.len(), 30);
-    for &(archive_name, _) in EMBEDDED_CHIP_CONFIG_ARCHIVES {
+    let cfg_archives = embedded_chip_config_archives();
+    assert_eq!(cfg_archives.len(), 30);
+    for &(archive_name, _) in cfg_archives {
         let decoded = load_chip_config_by_archive_name(archive_name)?;
         assert!(decoded.version > 0);
     }
@@ -21,8 +22,9 @@ fn test_all_embedded_chip_configs_chip_parts_and_runtime_abi_decode() -> LibTpuR
     let megachip_iw = load_chip_config_by_archive_name("6acc60406_chip_configs_megachip.binarypb")?;
     assert_eq!(torch_iw, megachip_iw);
 
-    assert_eq!(EMBEDDED_CHIP_PARTS_ARCHIVES.len(), 8);
-    for &(parts_name, _) in EMBEDDED_CHIP_PARTS_ARCHIVES {
+    let parts_archives = embedded_chip_parts_archives();
+    assert_eq!(parts_archives.len(), 8);
+    for &(parts_name, _) in parts_archives {
         let parts = load_chip_parts_by_archive_name(parts_name)?;
         assert!(parts.version > 0);
         assert_ne!(parts.cores.len(), 0);

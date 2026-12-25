@@ -25,8 +25,8 @@ import maturin
 ConfigSettingValue = Union[str, list[str]]
 ConfigSettings = Mapping[str, ConfigSettingValue]
 
-MAX_RELEASE_WHEEL_BYTES: Final[int] = int(18.0 * 1024 * 1024)
-MAX_RELEASE_SHARED_LIB_BYTES: Final[int] = int(20.0 * 1024 * 1024)
+MAX_RELEASE_WHEEL_BYTES: Final[int] = int(16.0 * 1024 * 1024)
+MAX_RELEASE_SHARED_LIB_BYTES: Final[int] = int(17.5 * 1024 * 1024)
 
 
 def _is_free_threaded_python() -> bool:

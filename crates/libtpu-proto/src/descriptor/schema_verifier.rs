@@ -1,9 +1,9 @@
 //! Bidirectional `.proto` descriptor pool and `prost-build` struct parity verifiers.
 
 use super::{
-    ALL_GENERATED_PROTO_BIJECTION, ALL_REGISTERED_PROTO_MESSAGE_NAMES, decode_dynamic_proto_json,
-    decode_dynamic_proto_message, decode_dynamic_proto_text, generated_prost_schemas,
-    global_descriptor_pool, lookup_message_descriptor, riegeli_highwayhash64,
+    GENERATED_PROTO_MESSAGE_COUNT, decode_dynamic_proto_json, decode_dynamic_proto_message,
+    decode_dynamic_proto_text, generated_prost_schemas, global_descriptor_pool,
+    lookup_message_descriptor, registered_proto_message_names, riegeli_highwayhash64,
     sha256_fingerprint_hex, sha256_fingerprint_u64, transcode_proto_bytes_to_json,
     transcode_proto_bytes_to_text,
 };
@@ -11,17 +11,18 @@ use crate::error::{LibTpuError, LibTpuResult};
 use prost::Message;
 use prost_reflect::{DynamicMessage, MessageDescriptor};
 
-/// Verifies that [`ALL_REGISTERED_PROTO_MESSAGE_NAMES`] and [`global_descriptor_pool`] are 100% closed.
+/// Verifies that [`registered_proto_message_names`] and [`global_descriptor_pool`] are 100% closed.
 ///
 /// Ensures every registered message exists in [`global_descriptor_pool`] and every non-map-entry
-/// `.proto` message in the pool is registered in [`ALL_REGISTERED_PROTO_MESSAGE_NAMES`].
+/// `.proto` message in the pool is registered in [`registered_proto_message_names`].
 ///
 /// # Errors
 ///
 /// Returns [`LibTpuError::ProtobufDecodeError`] if any registered message descriptor is missing or if any
 /// `.proto` message in the pool is unregistered.
 pub fn verify_all_proto_descriptors() -> LibTpuResult<usize> {
-    for &name in ALL_REGISTERED_PROTO_MESSAGE_NAMES {
+    let registered_names = registered_proto_message_names();
+    for &name in registered_names {
         lookup_message_descriptor(name)?;
     }
     let pool_count = global_descriptor_pool()
@@ -31,7 +32,7 @@ pub fn verify_all_proto_descriptors() -> LibTpuResult<usize> {
                 == 0
         })
         .count();
-    Ok(ALL_REGISTERED_PROTO_MESSAGE_NAMES.len().min(pool_count))
+    Ok(registered_names.len().min(pool_count))
 }
 
 /// Cardinality of a field in a [`ProtoMessageSpec`].
@@ -492,7 +493,7 @@ pub fn verify_bidirectional_proto_struct_equivalence<M: ProtoSchemaMessage>() ->
     )
 }
 
-/// Verifies strict 1:1 closure between [`global_descriptor_pool`] and `registered_names` (defaults to [`ALL_REGISTERED_PROTO_MESSAGE_NAMES`] in
+/// Verifies strict 1:1 closure between [`global_descriptor_pool`] and `registered_names` (defaults to [`registered_proto_message_names`] in
 ///
 /// [`verify_all_registered_proto_schemas_strict`]).
 ///
@@ -537,11 +538,11 @@ pub fn verify_registered_proto_schemas_closure(
 
     let generated_count = verify_all_generated_prost_schemas_wire_roundtrip()?;
     let _ = verify_all_rust_proto_structs_field_for_field()?;
-    let _ = crate::verify_protodesc_cold_293_catalog_closure(crate::PROTODESC_COLD_293_CATALOG)?;
+    let _ = crate::verify_protodesc_cold_293_catalog_closure(crate::protodesc_cold_293_catalog())?;
 
     Ok(registered_names
         .len()
-        .max(ALL_GENERATED_PROTO_BIJECTION.len())
+        .max(GENERATED_PROTO_MESSAGE_COUNT)
         .max(generated_count))
 }
 
@@ -697,14 +698,14 @@ pub fn verify_all_generated_prost_schemas_wire_roundtrip() -> LibTpuResult<usize
     Ok(verified)
 }
 
-/// Verifies strict 1:1 closure between [`global_descriptor_pool`] and [`ALL_REGISTERED_PROTO_MESSAGE_NAMES`].
+/// Verifies strict 1:1 closure between [`global_descriptor_pool`] and [`registered_proto_message_names`].
 ///
 /// # Errors
 ///
 /// Returns [`LibTpuError::ProtoSchemaDriftError`] or [`LibTpuError::ProtobufDecodeError`] if any
 /// `.proto` message is unmapped or fails dynamic wire/schema round-trip verification.
 pub fn verify_all_registered_proto_schemas_strict() -> LibTpuResult<usize> {
-    verify_registered_proto_schemas_closure(ALL_REGISTERED_PROTO_MESSAGE_NAMES)
+    verify_registered_proto_schemas_closure(registered_proto_message_names())
 }
 
 /// Trait implemented by all strongly-typed `libtpu-rs` protobuf messages backed by an

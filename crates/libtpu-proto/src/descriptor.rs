@@ -73,9 +73,27 @@ pub mod generated_prost_schemas {
 
 include!(concat!(env!("OUT_DIR"), "/generated_proto_traits.rs"));
 
-/// Canonical list of all strongly-typed `libtpu-rs` protobuf message names synchronized 1:1 with
-/// [`global_descriptor_pool`] across all compiled `.proto` schemas.
-pub const ALL_REGISTERED_PROTO_MESSAGE_NAMES: &[&str] = ALL_GENERATED_PROTO_MESSAGE_NAMES;
+/// Lazily decompressed newline-delimited string backing [`registered_proto_message_names`].
+static DECOMPRESSED_PROTO_MESSAGE_NAMES_TEXT: OnceLock<String> = OnceLock::new();
+
+/// Lazily initialized slice of all registered strongly-typed `libtpu-rs` protobuf message names.
+static REGISTERED_PROTO_MESSAGE_NAMES: OnceLock<Vec<&'static str>> = OnceLock::new();
+
+/// Returns the canonical sorted slice of all strongly-typed `libtpu-rs` protobuf message names
+/// synchronized 1:1 with [`global_descriptor_pool`] across all compiled `.proto` schemas.
+#[must_use]
+pub fn registered_proto_message_names() -> &'static [&'static str] {
+    REGISTERED_PROTO_MESSAGE_NAMES.get_or_init(|| {
+        let text = DECOMPRESSED_PROTO_MESSAGE_NAMES_TEXT.get_or_init(|| {
+            let mut out = Vec::new();
+            let mut dec =
+                brotli::Decompressor::new(EMBEDDED_GENERATED_PROTO_MESSAGE_NAMES_BROTLI, 4096);
+            let _ = std::io::Read::read_to_end(&mut dec, &mut out);
+            String::from_utf8(out).unwrap_or_default()
+        });
+        text.lines().collect()
+    })
+}
 
 /// Global cached [`DescriptorPool`] decoded from [`embedded_combined_file_descriptor_set_bytes`].
 static GLOBAL_DESCRIPTOR_POOL: OnceLock<DescriptorPool> = OnceLock::new();

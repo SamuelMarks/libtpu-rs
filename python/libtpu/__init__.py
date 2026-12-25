@@ -1529,26 +1529,20 @@ class TpuExecutable:
         """
         self._lib: ctypes.CDLL = lib
         self._handle: ctypes.c_void_p = handle
-        dev_args = _PjrtLoadedExecutableAddressableDevicesArgs(
-            ctypes.sizeof(_PjrtLoadedExecutableAddressableDevicesArgs),
-            0,
-            handle.value or 0,
-            0,
-            0,
-        )
+        dev_sz = ctypes.sizeof(_PjrtLoadedExecutableAddressableDevicesArgs)
+        dev_args = _PjrtLoadedExecutableAddressableDevicesArgs(dev_sz, 0, handle.value or 0, 0, 0)
         lib.PJRT_LoadedExecutable_AddressableDevices(ctypes.byref(dev_args))
         num_devs = int(dev_args.num_addressable_devices)
         devs_arr = (ctypes.c_void_p * num_devs).from_address(int(dev_args.addressable_devices or 0))
-        self._addressable_devs: tuple[int, ...] = tuple(
-            int(devs_arr[i] or 0) for i in range(num_devs)
-        )
+        self._addressable_devs = tuple(int(devs_arr[i] or 0) for i in range(num_devs))
         self._out_elems_cache: dict[int, tuple[int, ...]] = {}
+        self._exec_ffi_cache: dict[
+            tuple[int, int],
+            tuple[ctypes.Array[ctypes.c_void_p], _PjrtLoadedExecutableExecuteArgs, object],
+        ] = {}
 
     def execute_multi(
-        self,
-        device_id: int,
-        inputs: Sequence[TpuBuffer],
-        num_outputs: int = 1,
+        self, device_id: int, inputs: Sequence[TpuBuffer], num_outputs: int = 1
     ) -> list[TpuBuffer]:
         """Executes the compiled program returning `num_outputs` output `TpuBuffer` objects.
 
@@ -1563,38 +1557,49 @@ class TpuExecutable:
         num_devs = len(self._addressable_devs)
         if device_id < 0 or device_id >= num_devs:
             raise TpuError(5, f"Device {device_id} not found (addressable={num_devs})")
-        target_dev = self._addressable_devs[device_id]
-
-        in_arr_type = ctypes.c_void_p * len(inputs)
-        in_ptrs = in_arr_type(*(b._handle.value or 0 for b in inputs))
-        in_lists = (ctypes.c_void_p * 1)(ctypes.addressof(in_ptrs))
-        out_arr_type = ctypes.c_void_p * num_outputs
-        out_ptrs = out_arr_type()
-        out_lists = (ctypes.c_void_p * 1)(ctypes.addressof(out_ptrs))
-        ex_args = _PjrtLoadedExecutableExecuteArgs(
-            ctypes.sizeof(_PjrtLoadedExecutableExecuteArgs),
-            0,
-            self._handle.value or 0,
-            0,
-            ctypes.addressof(in_lists),
-            1,
-            len(inputs),
-            ctypes.addressof(out_lists),
-            0,
-            target_dev,
-        )
-        err = self._lib.PJRT_LoadedExecutable_Execute(ctypes.byref(ex_args))
-        _check_pjrt_error(self._lib, err)
+        target_dev, num_inputs = self._addressable_devs[device_id], len(inputs)
+        ffi_key = (num_inputs, num_outputs)
+        cached_ffi = self._exec_ffi_cache.get(ffi_key)
+        if cached_ffi is None:
+            ptrs = (ctypes.c_void_p * (num_inputs + num_outputs + 2))()
+            ptrs[num_inputs] = ctypes.addressof(ptrs)
+            ptrs[num_inputs + 1] = ctypes.addressof(ptrs) + (num_inputs + 2) * ctypes.sizeof(
+                ctypes.c_void_p
+            )
+            ptr_sz = ctypes.sizeof(ctypes.c_void_p)
+            ex_sz = ctypes.sizeof(_PjrtLoadedExecutableExecuteArgs)
+            ex_args = _PjrtLoadedExecutableExecuteArgs(
+                ex_sz,
+                0,
+                self._handle.value or 0,
+                0,
+                ctypes.addressof(ptrs) + num_inputs * ptr_sz,
+                1,
+                num_inputs,
+                ctypes.addressof(ptrs) + (num_inputs + 1) * ptr_sz,
+                0,
+                target_dev,
+            )
+            cached_ffi = (ptrs, ex_args, ctypes.byref(ex_args))
+            self._exec_ffi_cache[ffi_key] = cached_ffi
+        ptrs, ex_args, ex_args_ref = cached_ffi
+        for idx, in_buf in enumerate(inputs):
+            ptrs[idx] = in_buf._handle.value or 0
+        ex_args.execute_device = target_dev
+        _check_pjrt_error(self._lib, self._lib.PJRT_LoadedExecutable_Execute(ex_args_ref))
+        out_base = num_inputs + 2
         cached_counts = self._out_elems_cache.get(num_outputs)
         if cached_counts is not None:
             return [
-                TpuBuffer(self._lib, ctypes.c_void_p(int(out_ptrs[idx] or 0)), cached_counts[idx])
+                TpuBuffer(
+                    self._lib, ctypes.c_void_p(int(ptrs[out_base + idx] or 0)), cached_counts[idx]
+                )
                 for idx in range(num_outputs)
             ]
         results: list[TpuBuffer] = []
         counts: list[int] = []
         for idx in range(num_outputs):
-            handle = ctypes.c_void_p(int(out_ptrs[idx] or 0))
+            handle = ctypes.c_void_p(int(ptrs[out_base + idx] or 0))
             buf = TpuBuffer(self._lib, handle, 1)
             elem_count = 1
             for dim in buf.shape():

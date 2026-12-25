@@ -1,4 +1,4 @@
-//! Pipelined `8 MiB`–`16 MiB` [`PodCollectiveChunkSizeBytes`] double-buffered bidirectional
+//! Pipelined `8 MiB`–`16 MiB` [`crate::types::PodCollectiveChunkSizeBytes`] double-buffered bidirectional
 //! 2D/3D twisted-torus optical ring streaming for `16 MiB`–`1 GiB` pod collectives (`Phase 4` §7.1).
 
 use crate::error::{LibTpuError, LibTpuResult};

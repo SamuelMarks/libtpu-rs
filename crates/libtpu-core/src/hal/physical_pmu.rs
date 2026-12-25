@@ -211,7 +211,7 @@ pub struct LibTpuHostSimdCapabilities {
     pub emulated_hbm_quota_bytes: u64,
     /// Peak allocated emulated HBM bytes observed across active devices.
     pub emulated_hbm_peak_bytes: u64,
-    /// Active [`crate::types::ExecutionBackendProvenance`] code (`1 = PhysicalTpuSilicon`, `2 = VirtualEmulator`).
+    /// Active [`crate::config::ExecutionBackendProvenance`] code (`1 = PhysicalTpuSilicon`, `2 = VirtualEmulator`).
     pub execution_backend_code: u32,
     /// `1` when active `simd_isa_level` dispatches `bf16x2` / `BFMMLA` / `AMX-BF16` pair panels, else `0`.
     pub uses_fused_bf16_pair_gemm: u32,

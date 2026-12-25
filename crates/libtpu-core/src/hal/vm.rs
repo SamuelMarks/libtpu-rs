@@ -317,8 +317,11 @@ impl ExecutionScratchPool {
     pub fn take_zeroed_bytes(&mut self, len: usize) -> Vec<u8> {
         if let Some(mut v) = self.bytes.pop() {
             if v.capacity() >= len {
-                v.clear();
-                v.resize(len, 0_u8);
+                // SAFETY: `len <= v.capacity()` and `write_bytes` lowers directly to `@llvm.memset`.
+                unsafe {
+                    std::ptr::write_bytes(v.as_mut_ptr(), 0, len);
+                    v.set_len(len);
+                }
                 return v;
             }
             self.recycle_bytes(v);
@@ -337,8 +340,11 @@ impl ExecutionScratchPool {
     pub fn take_zeroed_f32(&mut self, len: usize) -> Vec<f32> {
         if let Some(mut v) = self.f32s.pop() {
             if v.capacity() >= len {
-                v.clear();
-                v.resize(len, 0.0_f32);
+                // SAFETY: `len <= v.capacity()` and IEEE-754 all-zero bits is `+0.0_f32`.
+                unsafe {
+                    std::ptr::write_bytes(v.as_mut_ptr(), 0, len);
+                    v.set_len(len);
+                }
                 return v;
             }
             self.recycle_f32(v);
@@ -356,8 +362,11 @@ impl ExecutionScratchPool {
     pub fn take_zeroed_i32(&mut self, len: usize) -> Vec<i32> {
         if let Some(mut v) = self.i32s.pop() {
             if v.capacity() >= len {
-                v.clear();
-                v.resize(len, 0_i32);
+                // SAFETY: `len <= v.capacity()` and all-zero bits is `0_i32`.
+                unsafe {
+                    std::ptr::write_bytes(v.as_mut_ptr(), 0, len);
+                    v.set_len(len);
+                }
                 return v;
             }
             self.recycle_i32(v);
@@ -375,8 +384,11 @@ impl ExecutionScratchPool {
     pub fn take_zeroed_u32(&mut self, len: usize) -> Vec<u32> {
         if let Some(mut v) = self.u32s.pop() {
             if v.capacity() >= len {
-                v.clear();
-                v.resize(len, 0_u32);
+                // SAFETY: `len <= v.capacity()` and all-zero bits is `0_u32`.
+                unsafe {
+                    std::ptr::write_bytes(v.as_mut_ptr(), 0, len);
+                    v.set_len(len);
+                }
                 return v;
             }
             self.recycle_u32(v);

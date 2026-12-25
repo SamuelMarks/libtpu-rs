@@ -64,7 +64,7 @@ impl PjrtCoreEvent {
     }
 
     /// Resets an exclusively owned [`PjrtCoreEvent`] in place to an immediately ready `Ok` state
-    /// without allocating a new mutex/vector or contending on [`NEXT_OBJECT_ID`].
+    /// without allocating a new mutex/vector or contending on `NEXT_OBJECT_ID`.
     pub fn reset_ready_ok_in_place(&mut self) {
         *self.error.get_mut() = None;
         self.callbacks.get_mut().clear();

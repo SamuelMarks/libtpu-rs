@@ -384,16 +384,16 @@ pub struct DeviceMemoryStats {
 /// Minimum rounded byte size (`4_096` B) for [`EphemeralSmallHbmPool`] size-class bucket `0`.
 const EPHEMERAL_SMALL_HBM_MIN_BYTES: usize = 4_096;
 
-/// Maximum tensor byte size (`131_072` B / `128 KiB`) eligible for [`EphemeralSmallHbmPool`] reuse.
-pub const EPHEMERAL_SMALL_HBM_MAX_BYTES: usize = 131_072;
+/// Maximum tensor byte size (`16_777_216` B / `16 MiB`) eligible for [`EphemeralSmallHbmPool`] reuse.
+pub const EPHEMERAL_SMALL_HBM_MAX_BYTES: usize = 16_777_216;
 
-/// Number of power-of-two size-class buckets (`4 KiB`, `8 KiB`, `16 KiB`, `32 KiB`, `64 KiB`, `128 KiB`).
-const EPHEMERAL_SMALL_HBM_BUCKETS: usize = 6;
+/// Number of power-of-two size-class buckets (`4 KiB` ..= `16 MiB`).
+const EPHEMERAL_SMALL_HBM_BUCKETS: usize = 13;
 
 /// Maximum retained recycled `(DeviceId, DeviceAddress)` slots per size-class bucket.
 const MAX_RETAINED_EPHEMERAL_SMALL_HBM_PER_BUCKET: usize = 16;
 
-/// Computes the `(bucket_index, aligned_byte_size)` size class for `size` when `size <= 128 KiB`.
+/// Computes the `(bucket_index, aligned_byte_size)` size class for `size` when `size <= 16 MiB`.
 ///
 /// # Arguments
 ///

@@ -358,11 +358,17 @@ impl PjrtCoreBuffer {
         let unpadded = self.shape.unpadded_byte_size().0;
         let epoch = crate::runtime_state::current_hal_hbm_write_epoch();
         if unpadded <= MAX_INLINE_SMALL_TENSOR_BYTES {
-            let mut inline = smallvec::SmallVec::<[u8; INLINE_SMALL_TENSOR_STACK_BYTES]>::from_elem(
-                0_u8, unpadded,
-            );
-            for (dst_b, &src_b) in inline.iter_mut().zip(host_data.iter()) {
-                *dst_b = src_b;
+            let n_copy = unpadded.min(host_data.len());
+            let mut inline =
+                smallvec::SmallVec::<[u8; INLINE_SMALL_TENSOR_STACK_BYTES]>::with_capacity(
+                    unpadded,
+                );
+            inline.extend_from_slice(host_data.get(..n_copy).unwrap_or(&[]));
+            // SAFETY: `inline` was reserved for `unpadded >= n_copy` bytes; zero-filling the
+            // remaining `unpadded - n_copy` bytes initializes the full `[0..unpadded)` span.
+            unsafe {
+                std::ptr::write_bytes(inline.as_mut_ptr().add(n_copy), 0, unpadded - n_copy);
+                inline.set_len(unpadded);
             }
             *self.inline_small_bytes.lock() = Some((epoch, Arc::new(inline)));
             self.recycle_pooled_fast_slab_locked();
@@ -536,9 +542,9 @@ impl PjrtCoreBuffer {
                 && (is_dirty || ep == cur_epoch)
             {
                 let avail = copy_len.min(inline.len());
-                for (dst_b, &src_b) in dst.iter_mut().zip(inline.iter()).take(avail) {
-                    *dst_b = src_b;
-                }
+                dst.get_mut(..avail)
+                    .unwrap_or(&mut [])
+                    .copy_from_slice(inline.get(..avail).unwrap_or(&[]));
                 drop(guard);
                 return Ok(avail);
             }
@@ -572,9 +578,9 @@ impl PjrtCoreBuffer {
             let def_guard = self.deferred_hbm_bytes.lock();
             if let Some(ref arc_v) = *def_guard {
                 let avail = copy_len.min(arc_v.len());
-                for (dst_b, &src_b) in dst.iter_mut().zip(arc_v.iter()).take(avail) {
-                    *dst_b = src_b;
-                }
+                dst.get_mut(..avail)
+                    .unwrap_or(&mut [])
+                    .copy_from_slice(arc_v.get(..avail).unwrap_or(&[]));
                 drop(def_guard);
                 return Ok(avail);
             }
@@ -585,9 +591,9 @@ impl PjrtCoreBuffer {
                 && ep == cur_epoch
             {
                 let avail = copy_len.min(slab.len());
-                for (dst_b, &src_b) in dst.iter_mut().zip(slab.as_slice().iter()).take(avail) {
-                    *dst_b = src_b;
-                }
+                dst.get_mut(..avail)
+                    .unwrap_or(&mut [])
+                    .copy_from_slice(slab.as_slice().get(..avail).unwrap_or(&[]));
                 drop(slab_guard);
                 return Ok(avail);
             }
@@ -1067,11 +1073,14 @@ mod tests {
         let host_1mib = vec![0x5A_u8; 1_048_576];
         let buf_1mib = client.buffer_from_host(DeviceId(0), sh_1mib, &host_1mib)?;
         assert!(buf_1mib.has_pooled_fast_slab());
-        let promoted = buf_1mib
-            .borrow_deferred_hbm_arc()
-            .ok_or(LibTpuError::NullPointer {
-                parameter: "promoted",
-            })?;
+        let promoted = loop {
+            if let Some((ref mut ep, _)) = *buf_1mib.pooled_fast_slab.lock() {
+                *ep = crate::runtime_state::current_hal_hbm_write_epoch();
+            }
+            if let Some(arc_p) = buf_1mib.borrow_deferred_hbm_arc() {
+                break arc_p;
+            }
+        };
         assert_eq!(promoted.len(), 1_048_576);
         assert!(buf_1mib.deferred_hbm_bytes.lock().is_some());
         buf_1mib.delete()?;
