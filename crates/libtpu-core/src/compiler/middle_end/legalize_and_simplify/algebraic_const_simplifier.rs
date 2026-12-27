@@ -251,13 +251,12 @@ pub(super) fn is_hlo_identity_matrix(
                     let expected = if idx / n == idx % n { 1.0_f32 } else { 0.0_f32 };
                     (v - expected).abs() <= 1e-6
                 })
-            } else if lit.s32s.len() == n * n {
-                lit.s32s.iter().enumerate().all(|(idx, &v)| {
-                    let expected = i32::from(idx / n == idx % n);
-                    v == expected
-                })
             } else {
-                false
+                lit.s32s.len() == n * n
+                    && lit.s32s.iter().enumerate().all(|(idx, &v)| {
+                        let expected = i32::from(idx / n == idx % n);
+                        v == expected
+                    })
             }
         }),
         "convert" | "bitcast-convert" => inst

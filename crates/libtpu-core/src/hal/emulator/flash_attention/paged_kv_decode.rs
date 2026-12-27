@@ -577,7 +577,25 @@ fn eval_single_paged_kv_head(
                         dot_f32_scalar_portable(q_head_slice, k_tok)
                     }
                 }
-                #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
+                #[cfg(target_arch = "wasm32")]
+                {
+                    if cfg!(target_feature = "simd128") {
+                        // SAFETY: `simd128` enabled on `wasm32`.
+                        unsafe {
+                            crate::hal::emulator::simd_microkernels::dot_f32_wasm_simd128(
+                                q_head_slice,
+                                k_tok,
+                            )
+                        }
+                    } else {
+                        dot_f32_scalar_portable(q_head_slice, k_tok)
+                    }
+                }
+                #[cfg(not(any(
+                    target_arch = "aarch64",
+                    target_arch = "x86_64",
+                    target_arch = "wasm32"
+                )))]
                 {
                     dot_f32_scalar_portable(q_head_slice, k_tok)
                 }
@@ -613,7 +631,24 @@ fn eval_single_paged_kv_head(
                         rescale_and_axpy_scalar_portable(out_head, v_tok, alpha, weight);
                     }
                 }
-                #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
+                #[cfg(target_arch = "wasm32")]
+                {
+                    if cfg!(target_feature = "simd128") {
+                        // SAFETY: `simd128` enabled on `wasm32`.
+                        unsafe {
+                            crate::hal::emulator::simd_microkernels::rescale_and_axpy_wasm_simd128(
+                                out_head, v_tok, alpha, weight,
+                            );
+                        }
+                    } else {
+                        rescale_and_axpy_scalar_portable(out_head, v_tok, alpha, weight);
+                    }
+                }
+                #[cfg(not(any(
+                    target_arch = "aarch64",
+                    target_arch = "x86_64",
+                    target_arch = "wasm32"
+                )))]
                 {
                     rescale_and_axpy_scalar_portable(out_head, v_tok, alpha, weight);
                 }

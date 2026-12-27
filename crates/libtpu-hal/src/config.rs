@@ -286,10 +286,12 @@ pub enum ExecutionBackendProvenance {
     PhysicalTpuSilicon = 1,
     /// Bound to the offline software emulator (`SimulatedTpuHal` or `VirtualVfioGasketDevice`) (`2`).
     VirtualEmulator = 2,
+    /// Bound to the `WebGPU` / `wgpu` + `WGSL` hardware compute backend (`3`).
+    WebGpuWgsl = 3,
 }
 
 impl ExecutionBackendProvenance {
-    /// Returns the 8-bit FFI discriminant (`1` = `PhysicalTpuSilicon`, `2` = `VirtualEmulator`).
+    /// Returns the 8-bit FFI discriminant (`1` = `PhysicalTpuSilicon`, `2` = `VirtualEmulator`, `3` = `WebGpuWgsl`).
     #[must_use]
     pub const fn as_raw(self) -> u8 {
         self as u8
@@ -299,15 +301,16 @@ impl ExecutionBackendProvenance {
     ///
     /// # Arguments
     ///
-    /// * `raw` - Raw byte discriminant (`1` or `2`).
+    /// * `raw` - Raw byte discriminant (`1`, `2`, or `3`).
     ///
     /// # Errors
     ///
-    /// Returns [`LibTpuError::InvalidArgument`] if `raw` is not `1` or `2`.
+    /// Returns [`LibTpuError::InvalidArgument`] if `raw` is not `1`, `2`, or `3`.
     pub fn from_raw(raw: u8) -> LibTpuResult<Self> {
         match raw {
             1 => Ok(Self::PhysicalTpuSilicon),
             2 => Ok(Self::VirtualEmulator),
+            3 => Ok(Self::WebGpuWgsl),
             other => Err(LibTpuError::InvalidArgument {
                 parameter: "execution_backend_provenance",
                 reason: format!("Unknown execution backend provenance code {other}"),
@@ -315,12 +318,13 @@ impl ExecutionBackendProvenance {
         }
     }
 
-    /// Returns the canonical diagnostic identifier (`"PhysicalTpuSilicon"` or `"VirtualEmulator"`).
+    /// Returns the canonical diagnostic identifier (`"PhysicalTpuSilicon"`, `"VirtualEmulator"`, or `"WebGpuWgsl"`).
     #[must_use]
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::PhysicalTpuSilicon => "PhysicalTpuSilicon",
             Self::VirtualEmulator => "VirtualEmulator",
+            Self::WebGpuWgsl => "WebGpuWgsl",
         }
     }
 
@@ -786,6 +790,7 @@ impl TpuInitConfig {
             )?;
         }
         post_v054_flags::validate_post_v054_flag(key, value)?;
+        web_wgsl_flags::validate_web_wgsl_flag(key, value)?;
         Ok(())
     }
 
@@ -1356,6 +1361,9 @@ impl TpuInitConfig {
 /// Post-`v0.0.54` runtime flag validators and typed accessors on [`TpuInitConfig`].
 ///
 mod post_v054_flags;
+/// `WebGPU`, `WGSL`, and `WebAssembly` runtime flag validators and typed accessors on [`TpuInitConfig`].
+///
+mod web_wgsl_flags;
 
 /// Unit tests for runtime configuration and `LIBTPU_INIT_ARGS` parsing.
 ///

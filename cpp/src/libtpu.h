@@ -5669,6 +5669,55 @@ typedef struct LibTpuHostSimdCapabilities {
 LibTpuCStatus libtpu_rs_query_host_simd_capabilities(
     LibTpuHostSimdCapabilities *out_capabilities);
 
+/**
+ * @brief 80-byte C ABI argument envelope for
+ * `libtpu_rs_lower_hlo_to_wgsl_bundle_proto` (`LibTpuLowerWgslBundleArgs`,
+ * Phase 6 §9.3).
+ */
+typedef struct LibTpuLowerWgslBundleArgs {
+  /** @brief Byte size of `LibTpuLowerWgslBundleArgs` (`80` on 64-bit targets).
+   */
+  size_t struct_size;
+  /** @brief Optional UTF-8 program format pointer (`"mlir"`, `"hlo"`,
+   * `"hlo_with_config"`; `NULL` defaults to `"mlir"`). */
+  const char *format_ptr;
+  /** @brief Byte length of `format_ptr` (`0` defaults to `"mlir"`). */
+  size_t format_len;
+  /** @brief Non-null pointer to textual or binary MLIR / `StableHLO` / `VHLO`
+   * / `HLO` bytes. */
+  const uint8_t *code_ptr;
+  /** @brief Byte length of `code_ptr` (`> 0`). */
+  size_t code_len;
+  /** @brief Target `TpuGeneration` discriminant (`2`=`V2`..`9`=`V4Lite`). */
+  int32_t tpu_generation;
+  /** @brief Target `WgslDispatchMode` discriminant (`0`=`Auto`,
+   * `1`=`FusedKernels`, `2`=`RawVliwVm`, `3`=`WasmSimd128`). */
+  uint32_t wgsl_dispatch_mode;
+  /** @brief Bitmask of `WgpuAdapterFeatureMask` flags (`1 = SHADER_F16`,
+   * `2 = TIMESTAMP_QUERY`). */
+  uint32_t adapter_feature_mask;
+  /** @brief Participating virtual TPU shard count (`0` defaults to `1`). */
+  uint32_t num_shards;
+  /** @brief Optional destination buffer receiving serialized
+   * `WgslExecutableBundleProto` wire bytes (`NULL` queries size only). */
+  uint8_t *out_bytes;
+  /** @brief Capacity of `out_bytes` in bytes. */
+  size_t max_out_len;
+  /** @brief Non-null output pointer receiving the full serialized byte length.
+   */
+  size_t *actual_out_len;
+} LibTpuLowerWgslBundleArgs;
+
+/**
+ * @brief Lowers an MLIR / `StableHLO` / `VHLO` / `HLO` module directly into
+ * serialized `libtpu.ext.WgslExecutableBundleProto` wire bytes without linking
+ * `wgpu` (`libtpu_rs_lower_hlo_to_wgsl_bundle_proto`, Phase 6 §9.3).
+ * @param args Non-null mutable pointer to `LibTpuLowerWgslBundleArgs`.
+ * @return `LibTpuCStatus` (`code == 0` on success).
+ */
+LibTpuCStatus
+libtpu_rs_lower_hlo_to_wgsl_bundle_proto(LibTpuLowerWgslBundleArgs *args);
+
 /** @cond INTERNAL */
 #if defined(__cplusplus)
 static_assert(sizeof(PJRT_Extension_Base) == 24, "PJRT_Extension_Base == 24");
@@ -5809,6 +5858,8 @@ static_assert(sizeof(LibTpuHardwareSensorTelemetry) == 64,
               "LibTpuHardwareSensorTelemetry == 64");
 static_assert(sizeof(LibTpuHostSimdCapabilities) == 64,
               "LibTpuHostSimdCapabilities == 64");
+static_assert(sizeof(LibTpuLowerWgslBundleArgs) == 80,
+              "LibTpuLowerWgslBundleArgs == 80");
 #elif defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L
 _Static_assert(sizeof(PJRT_Extension_Base) == 24, "PJRT_Extension_Base == 24");
 _Static_assert(sizeof(PJRT_Api_Version) == 24, "PJRT_Api_Version == 24");
@@ -5860,6 +5911,8 @@ _Static_assert(sizeof(LibTpuHardwareSensorTelemetry) == 64,
                "LibTpuHardwareSensorTelemetry == 64");
 _Static_assert(sizeof(LibTpuHostSimdCapabilities) == 64,
                "LibTpuHostSimdCapabilities == 64");
+_Static_assert(sizeof(LibTpuLowerWgslBundleArgs) == 80,
+               "LibTpuLowerWgslBundleArgs == 80");
 #endif
 /** @endcond */
 

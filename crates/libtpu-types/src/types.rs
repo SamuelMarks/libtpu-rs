@@ -19,6 +19,7 @@ pub mod hardware;
 pub mod ids;
 pub mod shape;
 pub mod silicon;
+pub mod web_wgsl;
 
 pub use self::address::{
     Alignment, AlignmentBytes, BAR2_HUGEPAGE_ALIGNMENT_BYTES, Bar2PinnedApertureOffset,
@@ -115,6 +116,13 @@ pub use self::silicon::{
     PhysicalHbmOffset, PufferfishBundleBytes, ReservedHbmWordOffset, VIPERFISH_BUNDLE_SIZE_BYTES,
     VfioContainerFd, VfioDeviceFd, VfioGroupFd, VfioPciRegionKind, VfioRegionIndex,
     ViperfishBundleBytes,
+};
+pub use self::web_wgsl::{
+    BASELINE_WGSL_WORKGROUP_VMEM_BYTES, MAX_WASM_WORKER_THREADS, MAX_WGSL_WORKGROUP_INVOCATIONS,
+    MAX_WGSL_WORKGROUP_VMEM_BYTES, WasmLinearMemoryHbmCapBytes, WasmWorkerThreadCount,
+    WgpuAdapterFeatureMask, WgpuBufferHandleId, WgpuPowerPreferenceKind, WgslBindGroupIndex,
+    WgslBindingSlot, WgslDispatchMode, WgslPipelineDigest64, WgslVliwTrapCode, WgslWorkgroupSize,
+    WgslWorkgroupVmemBytes,
 };
 pub use crate::error::LibtpuSdkErrorCode;
 

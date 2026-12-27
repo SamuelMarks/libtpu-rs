@@ -265,7 +265,7 @@ bitflags::bitflags! {
         const IO_SPACE = 1 << 0;
         /// `PCI_COMMAND_MEMORY` (`0x0002`): Respond to BAR Memory Space MMIO accesses.
         const MEMORY_SPACE = 1 << 1;
-        /// `PCI_COMMAND_MASTER` (`0x0004`): Enable upstream Bus-Master PCIe DMA TLPs.
+        /// `PCI_COMMAND_MASTER` (`0x0004`): Enable upstream Bus-Master `PCIe` DMA TLPs.
         const BUS_MASTER = 1 << 2;
         /// `PCI_COMMAND_PARITY` (`0x0040`): Enable parity error response.
         const PARITY_ERROR_RESPONSE = 1 << 6;

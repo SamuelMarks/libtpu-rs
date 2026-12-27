@@ -481,6 +481,25 @@ pub struct SparseHbmStore {
 }
 
 impl SparseHbmStore {
+    /// Resolves the default [`crate::types::EmulatedHbmQuotaBytes`] for `pointer_width_bits`
+    /// (`512 MiB` on 32-bit `wasm32` linear-memory hosts; [`crate::types::EmulatedHbmQuotaBytes::UNLIMITED`] on 64-bit hosts).
+    ///
+    /// # Arguments
+    ///
+    /// * `pointer_width_bits` - Target pointer bit-width (`32` or `64`).
+    #[must_use]
+    pub const fn default_quota_for_pointer_width(
+        pointer_width_bits: u32,
+    ) -> crate::types::EmulatedHbmQuotaBytes {
+        if pointer_width_bits <= 32 {
+            crate::types::EmulatedHbmQuotaBytes(
+                crate::types::WasmLinearMemoryHbmCapBytes::DEFAULT_32BIT_512_MIB.0,
+            )
+        } else {
+            crate::types::EmulatedHbmQuotaBytes::UNLIMITED
+        }
+    }
+
     /// Creates an empty [`SparseHbmStore`].
     #[must_use]
     pub const fn new() -> Self {
@@ -489,7 +508,7 @@ impl SparseHbmStore {
             slabs: BTreeMap::new(),
             periodic_slabs: BTreeMap::new(),
             cached_imem_hash: None,
-            emulated_quota: crate::types::EmulatedHbmQuotaBytes::UNLIMITED,
+            emulated_quota: Self::default_quota_for_pointer_width(usize::BITS),
         }
     }
 

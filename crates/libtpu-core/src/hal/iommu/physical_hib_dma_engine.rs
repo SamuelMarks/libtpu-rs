@@ -179,18 +179,15 @@ impl PhysicalHibDmaEngine {
         let mask = NumaNodeMask::from_node_id(config.numa_node);
 
         for (part_idx, buf) in (0..config.partition_count).zip(raw_part_buffers) {
-            let numa_bound = if mask.as_u64() != 0 {
-                syscalls
+            let numa_bound = mask.as_u64() != 0
+                && syscalls
                     .bind_numa_memory_node(
                         buf.host_vaddr(),
                         buf.capacity(),
                         NumaMemoryPolicyKind::StrictBindChipNode,
                         mask,
                     )
-                    .is_ok()
-            } else {
-                false
-            };
+                    .is_ok();
             let part_iova = crate::types::HardwareIova(cur_iova);
             let mapped_sz = ByteSize(buf.capacity());
             if let Err(err) = iommu_map_range(

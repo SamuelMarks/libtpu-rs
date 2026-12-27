@@ -4545,23 +4545,21 @@ def merge_multihost_xspaces_pb(
     return bytes(out_arr)[:req_bytes]
 
 
-from libtpu._interop import (  # noqa: E402
-    TpuDevice as TpuDevice,
+from libtpu._interop import TpuDevice as TpuDevice  # noqa: E402
+from libtpu._interop import TpuTopology as TpuTopology  # noqa: E402
+from libtpu._interop import call_native_c as call_native_c  # noqa: E402
+from libtpu._interop import from_dlpack as from_dlpack  # noqa: E402
+from libtpu._interop import load_native_c_module as load_native_c_module  # noqa: E402
+from libtpu._interop import load_native_sdk_module as load_native_sdk_module  # noqa: E402
+from libtpu._webgpu_bridge import configure_pyodide_default_init_args  # noqa: E402
+from libtpu._webgpu_bridge import is_pyodide_runtime as is_pyodide_runtime  # noqa: E402
+from libtpu._webgpu_bridge import (  # noqa: E402
+    lower_hlo_to_wgsl_bundle_proto as lower_hlo_to_wgsl_bundle_proto,
 )
-from libtpu._interop import (  # noqa: E402
-    TpuTopology as TpuTopology,
-)
-from libtpu._interop import (  # noqa: E402
-    call_native_c as call_native_c,
-)
-from libtpu._interop import (  # noqa: E402
-    from_dlpack as from_dlpack,
-)
-from libtpu._interop import (  # noqa: E402
-    load_native_c_module as load_native_c_module,
-)
-from libtpu._interop import (  # noqa: E402
-    load_native_sdk_module as load_native_sdk_module,
+from libtpu._webgpu_bridge import webgpu_execute_async as webgpu_execute_async  # noqa: E402
+from libtpu._webgpu_bridge import (  # noqa: E402
+    webgpu_execute_raw_vliw_async as webgpu_execute_raw_vliw_async,
 )
 
+configure_pyodide_default_init_args()
 configure_library_path()

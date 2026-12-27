@@ -983,13 +983,10 @@ impl HugepageStagingPool {
     ) -> LibTpuResult<(u64, usize, bool)> {
         let (vaddr, cap) = self.register_buffer(device_id, iova, size_bytes)?;
         let mask = NumaNodeMask::from_node_id(numa_node);
-        let bound = if mask.as_u64() != 0 {
-            syscalls
+        let bound = mask.as_u64() != 0
+            && syscalls
                 .bind_numa_memory_node(vaddr, cap, NumaMemoryPolicyKind::StrictBindChipNode, mask)
-                .is_ok()
-        } else {
-            false
-        };
+                .is_ok();
         Ok((vaddr, cap, bound))
     }
 

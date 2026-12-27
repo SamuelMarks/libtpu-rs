@@ -482,44 +482,43 @@ impl PjrtArgsStruct for PJRT_LoadedExecutable_Fingerprint_Args {}
 impl PjrtArgsStruct for PJRT_LoadedExecutable_GetDeviceAssignment_Args {}
 impl PjrtArgsStruct for PJRT_LoadedExecutable_AddressableDeviceLogicalIds_Args {}
 
-const _: () = assert!(std::mem::offset_of!(PJRT_LoadedExecutable_Execute_Args, executable) == 0x10);
-const _: () = assert!(std::mem::offset_of!(PJRT_LoadedExecutable_Execute_Args, options) == 0x18);
-const _: () =
+#[cfg(target_pointer_width = "64")]
+const _: () = {
+    assert!(std::mem::offset_of!(PJRT_LoadedExecutable_Execute_Args, executable) == 0x10);
+    assert!(std::mem::offset_of!(PJRT_LoadedExecutable_Execute_Args, options) == 0x18);
     assert!(std::mem::offset_of!(PJRT_LoadedExecutable_Execute_Args, argument_lists) == 0x20);
-const _: () =
     assert!(std::mem::offset_of!(PJRT_LoadedExecutable_Execute_Args, num_devices) == 0x28);
-const _: () = assert!(std::mem::offset_of!(PJRT_LoadedExecutable_Execute_Args, num_args) == 0x30);
-const _: () =
+    assert!(std::mem::offset_of!(PJRT_LoadedExecutable_Execute_Args, num_args) == 0x30);
     assert!(std::mem::offset_of!(PJRT_LoadedExecutable_Execute_Args, output_lists) == 0x38);
-const _: () = assert!(
-    std::mem::offset_of!(PJRT_LoadedExecutable_Execute_Args, device_complete_events) == 0x40
-);
-const _: () =
+    assert!(
+        std::mem::offset_of!(PJRT_LoadedExecutable_Execute_Args, device_complete_events) == 0x40
+    );
     assert!(std::mem::offset_of!(PJRT_LoadedExecutable_Execute_Args, execute_device) == 0x48);
 
-const _: () = assert!(size_of::<PJRT_Executable_Destroy_Args>() == 24);
-const _: () = assert!(size_of::<PJRT_Executable_Name_Args>() == 40);
-const _: () = assert!(size_of::<PJRT_Executable_NumReplicas_Args>() == 32);
-const _: () = assert!(size_of::<PJRT_Executable_NumPartitions_Args>() == 32);
-const _: () = assert!(size_of::<PJRT_Executable_NumOutputs_Args>() == 32);
-const _: () = assert!(size_of::<PJRT_Executable_SizeOfGeneratedCodeInBytes_Args>() == 32);
-const _: () = assert!(size_of::<PJRT_Executable_GetCostAnalysis_Args>() == 40);
-const _: () = assert!(size_of::<PJRT_Executable_OutputMemoryKinds_Args>() == 48);
-const _: () = assert!(size_of::<PJRT_Executable_OptimizedProgram_Args>() == 32);
-const _: () = assert!(size_of::<PJRT_Executable_Serialize_Args>() == 56);
-const _: () = assert!(size_of::<PJRT_Executable_DeserializeAndLoad_Args>() == 64);
-const _: () = assert!(size_of::<PJRT_Executable_OutputElementTypes_Args>() == 40);
-const _: () = assert!(size_of::<PJRT_Executable_OutputDimensions_Args>() == 48);
-const _: () = assert!(size_of::<PJRT_Executable_Fingerprint_Args>() == 40);
-const _: () = assert!(size_of::<PJRT_Executable_GetCompiledMemoryStats_Args>() == 112);
-const _: () = assert!(size_of::<PJRT_Executable_GetCompileOptions_Args>() == 56);
-const _: () = assert!(size_of::<PJRT_Executable_ParameterMemoryKinds_Args>() == 48);
-const _: () = assert!(size_of::<PJRT_LoadedExecutable_Destroy_Args>() == 24);
-const _: () = assert!(size_of::<PJRT_LoadedExecutable_GetExecutable_Args>() == 32);
-const _: () = assert!(size_of::<PJRT_LoadedExecutable_AddressableDevices_Args>() == 40);
-const _: () = assert!(size_of::<PJRT_LoadedExecutable_Delete_Args>() == 24);
-const _: () = assert!(size_of::<PJRT_LoadedExecutable_IsDeleted_Args>() == 32);
-const _: () = assert!(size_of::<PJRT_LoadedExecutable_Execute_Args>() == 80);
-const _: () = assert!(size_of::<PJRT_LoadedExecutable_Fingerprint_Args>() == 40);
-const _: () = assert!(size_of::<PJRT_LoadedExecutable_GetDeviceAssignment_Args>() == 56);
-const _: () = assert!(size_of::<PJRT_LoadedExecutable_AddressableDeviceLogicalIds_Args>() == 40);
+    assert!(size_of::<PJRT_Executable_Destroy_Args>() == 24);
+    assert!(size_of::<PJRT_Executable_Name_Args>() == 40);
+    assert!(size_of::<PJRT_Executable_NumReplicas_Args>() == 32);
+    assert!(size_of::<PJRT_Executable_NumPartitions_Args>() == 32);
+    assert!(size_of::<PJRT_Executable_NumOutputs_Args>() == 32);
+    assert!(size_of::<PJRT_Executable_SizeOfGeneratedCodeInBytes_Args>() == 32);
+    assert!(size_of::<PJRT_Executable_GetCostAnalysis_Args>() == 40);
+    assert!(size_of::<PJRT_Executable_OutputMemoryKinds_Args>() == 48);
+    assert!(size_of::<PJRT_Executable_OptimizedProgram_Args>() == 32);
+    assert!(size_of::<PJRT_Executable_Serialize_Args>() == 56);
+    assert!(size_of::<PJRT_Executable_DeserializeAndLoad_Args>() == 64);
+    assert!(size_of::<PJRT_Executable_OutputElementTypes_Args>() == 40);
+    assert!(size_of::<PJRT_Executable_OutputDimensions_Args>() == 48);
+    assert!(size_of::<PJRT_Executable_Fingerprint_Args>() == 40);
+    assert!(size_of::<PJRT_Executable_GetCompiledMemoryStats_Args>() == 112);
+    assert!(size_of::<PJRT_Executable_GetCompileOptions_Args>() == 56);
+    assert!(size_of::<PJRT_Executable_ParameterMemoryKinds_Args>() == 48);
+    assert!(size_of::<PJRT_LoadedExecutable_Destroy_Args>() == 24);
+    assert!(size_of::<PJRT_LoadedExecutable_GetExecutable_Args>() == 32);
+    assert!(size_of::<PJRT_LoadedExecutable_AddressableDevices_Args>() == 40);
+    assert!(size_of::<PJRT_LoadedExecutable_Delete_Args>() == 24);
+    assert!(size_of::<PJRT_LoadedExecutable_IsDeleted_Args>() == 32);
+    assert!(size_of::<PJRT_LoadedExecutable_Execute_Args>() == 80);
+    assert!(size_of::<PJRT_LoadedExecutable_Fingerprint_Args>() == 40);
+    assert!(size_of::<PJRT_LoadedExecutable_GetDeviceAssignment_Args>() == 56);
+    assert!(size_of::<PJRT_LoadedExecutable_AddressableDeviceLogicalIds_Args>() == 40);
+};

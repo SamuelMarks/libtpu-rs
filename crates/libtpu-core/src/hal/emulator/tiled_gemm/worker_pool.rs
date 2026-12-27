@@ -6,6 +6,52 @@ use super::*;
 /// Compile-time witness linking this SIMD module to [`SimdIsaLevel::ScalarPortable`].
 const _: SimdIsaLevel = SimdIsaLevel::ScalarPortable;
 
+/// Injectable external parallel shard executor callback (`ExternalShardExecutorPort`).
+///
+/// Allows `SharedArrayBuffer` `WebAssembly` Web Worker pools (`crates/libtpu-web` `--features wasm-threads`)
+/// to execute `0..shard_count` GEMM shards in parallel without calling `std::thread::spawn` on
+/// browser main threads.
+pub type ExternalShardExecutorCallback = fn(usize, &(dyn Fn(usize) + Sync));
+
+/// Lock-free storage for an optional [`ExternalShardExecutorCallback`] (`0` when unset).
+static EXTERNAL_SHARD_EXECUTOR_FN_ADDR: AtomicUsize = AtomicUsize::new(0);
+
+/// Optional virtual worker count advertised alongside [`EXTERNAL_SHARD_EXECUTOR_FN_ADDR`].
+static EXTERNAL_SHARD_WORKER_COUNT: AtomicUsize = AtomicUsize::new(0);
+
+/// Registers or clears an [`ExternalShardExecutorCallback`] (`ExternalShardExecutorPort`) and its
+/// background worker shard concurrency (`bg_workers`).
+///
+/// # Arguments
+///
+/// * `executor` - Optional `(callback, bg_workers)` pair (`None` restores native OS thread dispatch).
+pub fn register_external_gemm_shard_executor(
+    executor: Option<(ExternalShardExecutorCallback, usize)>,
+) {
+    if let Some((cb, bg_workers)) = executor {
+        EXTERNAL_SHARD_WORKER_COUNT.store(bg_workers.clamp(1, 63), Ordering::Release);
+        EXTERNAL_SHARD_EXECUTOR_FN_ADDR.store(cb as usize, Ordering::Release);
+    } else {
+        EXTERNAL_SHARD_EXECUTOR_FN_ADDR.store(0, Ordering::Release);
+        EXTERNAL_SHARD_WORKER_COUNT.store(0, Ordering::Release);
+    }
+}
+
+/// Reads the currently registered [`ExternalShardExecutorCallback`], if any.
+#[must_use]
+pub fn registered_external_gemm_shard_executor() -> Option<(ExternalShardExecutorCallback, usize)> {
+    let addr = EXTERNAL_SHARD_EXECUTOR_FN_ADDR.load(Ordering::Acquire);
+    if addr == 0 {
+        None
+    } else {
+        let count = EXTERNAL_SHARD_WORKER_COUNT.load(Ordering::Acquire).max(1);
+        // SAFETY: Non-zero values in `EXTERNAL_SHARD_EXECUTOR_FN_ADDR` come exclusively from valid
+        // `ExternalShardExecutorCallback` function pointers written by `register_external_gemm_shard_executor`.
+        let cb = unsafe { std::mem::transmute::<usize, ExternalShardExecutorCallback>(addr) };
+        Some((cb, count))
+    }
+}
+
 /// Cache-line-padded (`64`-byte aligned) parallel GEMM batch descriptor shared across [`GemmWorkerPool`] threads.
 #[repr(align(64))]
 #[derive(Debug, Clone, Copy, Default)]
@@ -124,6 +170,33 @@ pub(super) fn parallel_callback_trampoline_dyn(ctx_addr: usize, start: usize, le
 }
 
 impl GemmWorkerPool {
+    /// Creates a zero-thread [`GemmWorkerPool`] executing all shards inline on the calling thread
+    /// (used automatically on single-threaded `wasm32` without `atomics`, and available for
+    /// deterministic zero-thread testing on native hosts).
+    #[must_use]
+    pub fn new_inline_zero_threads() -> Self {
+        Self {
+            shared: Arc::new(GemmPoolShared {
+                atomic_gen: AtomicU64::new(0),
+                gemm_invocations: AtomicU64::new(0),
+                atomic_pending: AtomicUsize::new(0),
+                active_bg_target: AtomicUsize::new(0),
+                spinning_workers: AtomicUsize::new(0),
+                state: Mutex::new(GemmPoolSyncState {
+                    generation: 0,
+                    next_bg_shard: 1,
+                    pending_bg_shards: 0,
+                    shutdown: false,
+                    descriptor: GemmWorkDescriptor::default(),
+                }),
+                work_cv: Condvar::new(),
+                done_cv: Condvar::new(),
+            }),
+            workers: Vec::new(),
+            dispatch_lock: Mutex::new(()),
+        }
+    }
+
     /// Spawns a new persistent [`GemmWorkerPool`] with `bg_worker_count.clamp(1, 63)` background threads.
     ///
     /// # Arguments
@@ -149,24 +222,33 @@ impl GemmWorkerPool {
             work_cv: Condvar::new(),
             done_cv: Condvar::new(),
         });
-        let mut workers = Vec::with_capacity(count);
-        for worker_idx in 0..count {
-            let shared_cl = Arc::clone(&shared);
-            let handle = std::thread::spawn(move || {
-                #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-                if HostAmxTileLifecycle::process_amx_bf16_ready() {
-                    let _ = invoke_os_amx_xtiledata_arch_prctl();
-                }
-                #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-                {
-                    // SAFETY: `pthread_set_qos_class_self_np` with `QOS_CLASS_USER_INTERACTIVE` (`0x21`)
-                    // operates solely on the newly spawned worker pthread with no aliasing pointers.
-                    let _ = unsafe { pthread_set_qos_class_self_np(0x21, 0) };
-                }
-                Self::worker_loop(&shared_cl, worker_idx);
-            });
-            workers.push(handle);
-        }
+        #[cfg(all(target_family = "wasm", not(target_feature = "atomics")))]
+        let workers = {
+            let _ = count;
+            Vec::new()
+        };
+        #[cfg(not(all(target_family = "wasm", not(target_feature = "atomics"))))]
+        let workers = {
+            let mut list = Vec::with_capacity(count);
+            for worker_idx in 0..count {
+                let shared_cl = Arc::clone(&shared);
+                let handle = std::thread::spawn(move || {
+                    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+                    if HostAmxTileLifecycle::process_amx_bf16_ready() {
+                        let _ = invoke_os_amx_xtiledata_arch_prctl();
+                    }
+                    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+                    {
+                        // SAFETY: `pthread_set_qos_class_self_np` with `QOS_CLASS_USER_INTERACTIVE` (`0x21`)
+                        // operates solely on the newly spawned worker pthread with no aliasing pointers.
+                        let _ = unsafe { pthread_set_qos_class_self_np(0x21, 0) };
+                    }
+                    Self::worker_loop(&shared_cl, worker_idx);
+                });
+                list.push(handle);
+            }
+            list
+        };
         Self {
             shared,
             workers,
@@ -177,7 +259,11 @@ impl GemmWorkerPool {
     /// Returns the number of background worker threads managed by this pool.
     #[must_use]
     pub fn worker_count(&self) -> usize {
-        self.workers.len()
+        if let Some((_, ext_bg)) = registered_external_gemm_shard_executor() {
+            ext_bg
+        } else {
+            self.workers.len()
+        }
     }
 
     /// Returns the cumulative number of host-CPU parallel GEMM batch dispatches executed by this pool (`invocations`).
@@ -227,7 +313,10 @@ impl GemmWorkerPool {
             .map_or(usize::MAX, |(_, dev_cnt)| {
                 resolve_spmd_subteam_threads(dev_cnt).as_usize()
             });
-        let max_threads = self.workers.len().saturating_add(1).min(subteam_cap.max(1));
+        let max_threads = self
+            .worker_count()
+            .saturating_add(1)
+            .min(subteam_cap.max(1));
         if max_threads <= 1 {
             body_ref(0, total_items);
             return;
@@ -427,6 +516,7 @@ impl GemmWorkerPool {
     ///
     /// * `shared` - Shared [`GemmPoolShared`] synchronization state.
     /// * `worker_idx` - Zero-based ordinal of this persistent background worker (`0..bg_worker_count`).
+    #[cfg(not(all(target_family = "wasm", not(target_feature = "atomics"))))]
     pub(super) fn worker_loop(shared: &GemmPoolShared, worker_idx: usize) {
         let _ = worker_idx;
         let mut seen_gen = 0_u64;
@@ -503,6 +593,24 @@ impl GemmWorkerPool {
         ensure_calling_thread_apple_pcore_qos();
         if desc.shard_count <= 1 {
             Self::run_descriptor_shard(&desc, 0);
+            return;
+        }
+        if let Some((ext_exec, _)) = registered_external_gemm_shard_executor() {
+            if desc.kind != GemmWorkKind::ParallelCallback {
+                self.shared.gemm_invocations.fetch_add(1, Ordering::AcqRel);
+            }
+            ext_exec(desc.shard_count, &|shard_idx| {
+                Self::run_descriptor_shard(&desc, shard_idx);
+            });
+            return;
+        }
+        if self.workers.is_empty() {
+            if desc.kind != GemmWorkKind::ParallelCallback {
+                self.shared.gemm_invocations.fetch_add(1, Ordering::AcqRel);
+            }
+            for shard_idx in 0..desc.shard_count {
+                Self::run_descriptor_shard(&desc, shard_idx);
+            }
             return;
         }
         let Some(_serial) = self.dispatch_lock.try_lock() else {
@@ -982,10 +1090,86 @@ pub fn pack_panel_a(
 #[cfg(test)]
 #[cfg_attr(coverage_nightly, coverage(off))]
 mod scalar_portable_parity_test {
-    use super::SimdIsaLevel;
+    use super::{
+        GemmWorkDescriptor, GemmWorkKind, GemmWorkerPool, SimdIsaLevel,
+        register_external_gemm_shard_executor, registered_external_gemm_shard_executor,
+    };
+
+    /// Synchronous test shard executor running `0..shards` inline.
+    fn inline_ext_exec(shards: usize, run: &(dyn Fn(usize) + Sync)) {
+        for s in 0..shards {
+            run(s);
+        }
+    }
 
     #[test]
     fn verifies_scalar_portable_twin_level() {
         assert_eq!(SimdIsaLevel::ScalarPortable.as_raw(), 0);
+
+        let zero_pool = GemmWorkerPool::new_inline_zero_threads();
+        assert_eq!(zero_pool.worker_count(), 0);
+        let lhs = [1.0_f32; 16];
+        let rhs = [2.0_f32; 16];
+        let mut out = [0.0_f32; 16];
+        zero_pool.dispatch_descriptor(GemmWorkDescriptor {
+            kind: GemmWorkKind::PackedF32,
+            isa: SimdIsaLevel::ScalarPortable,
+            lhs_addr: lhs.as_ptr() as usize,
+            lhs_len: lhs.len(),
+            rhs_addr: rhs.as_ptr() as usize,
+            rhs_len: rhs.len(),
+            out_addr: out.as_mut_ptr() as usize,
+            m: 4,
+            k: 4,
+            n: 4,
+            total_rows: 4,
+            rows_per_shard: 2,
+            shard_count: 2,
+            ..GemmWorkDescriptor::default()
+        });
+        assert_eq!(zero_pool.invocations(), 1);
+        assert!((out.first().copied().unwrap_or(0.0) - 8.0).abs() <= 1.0e-6);
+        let zero_items = std::sync::atomic::AtomicUsize::new(0);
+        zero_pool.execute_parallel_items(16, 2, |_, cnt| {
+            zero_items.fetch_add(cnt, std::sync::atomic::Ordering::Relaxed);
+        });
+        assert_eq!(zero_items.load(std::sync::atomic::Ordering::Relaxed), 16);
+        zero_pool.dispatch_descriptor(GemmWorkDescriptor {
+            kind: GemmWorkKind::ParallelCallback,
+            total_rows: 4,
+            rows_per_shard: 2,
+            shard_count: 2,
+            ..GemmWorkDescriptor::default()
+        });
+        assert_eq!(zero_pool.invocations(), 1);
+
+        register_external_gemm_shard_executor(Some((inline_ext_exec, 3)));
+        assert_eq!(zero_pool.worker_count(), 3);
+        let sum_items = std::sync::atomic::AtomicUsize::new(0);
+        zero_pool.execute_parallel_items(16, 2, |_, cnt| {
+            sum_items.fetch_add(cnt, std::sync::atomic::Ordering::Relaxed);
+        });
+        assert_eq!(sum_items.load(std::sync::atomic::Ordering::Relaxed), 16);
+        let mut out_ext = [0.0_f32; 16];
+        zero_pool.dispatch_descriptor(GemmWorkDescriptor {
+            kind: GemmWorkKind::PackedF32,
+            isa: SimdIsaLevel::ScalarPortable,
+            lhs_addr: lhs.as_ptr() as usize,
+            lhs_len: lhs.len(),
+            rhs_addr: rhs.as_ptr() as usize,
+            rhs_len: rhs.len(),
+            out_addr: out_ext.as_mut_ptr() as usize,
+            m: 4,
+            k: 4,
+            n: 4,
+            total_rows: 4,
+            rows_per_shard: 2,
+            shard_count: 2,
+            ..GemmWorkDescriptor::default()
+        });
+        assert_eq!(zero_pool.invocations(), 2);
+        assert!((out_ext.first().copied().unwrap_or(0.0) - 8.0).abs() <= 1.0e-6);
+        register_external_gemm_shard_executor(None);
+        assert!(registered_external_gemm_shard_executor().is_none());
     }
 }

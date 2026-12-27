@@ -586,7 +586,7 @@ pub(super) unsafe fn dispatch_bf16_pair_microkernel_mode_with_feat(
 ) -> LibTpuResult<()> {
     validate_bf16_pair_microkernel_bounds(lhs_pairs, rhs_pairs, kc_pairs, c_buf)?;
     match isa {
-        SimdIsaLevel::ScalarPortable => {
+        SimdIsaLevel::ScalarPortable | SimdIsaLevel::WasmSimd128 => {
             microkernel_bf16_pair_portable_12x32_mode(lhs_pairs, rhs_pairs, kc_pairs, mode, c_buf);
         }
         SimdIsaLevel::Aarch64Neon => {
@@ -819,6 +819,29 @@ pub(super) fn dispatch_f32_microkernel_mode(
                     }
                 }
             }
+            return Ok(());
+        }
+        SimdIsaLevel::WasmSimd128 => {
+            let mut fallback48 = [0.0_f32; 48];
+            let c48 = c_buf.first_chunk_mut::<48>().unwrap_or(&mut fallback48);
+            #[cfg(target_arch = "wasm32")]
+            {
+                if cfg!(target_feature = "simd128") {
+                    // SAFETY: `validate_microkernel_panel_bounds` verified `lhs_panel.len() >= kc * 4`
+                    // and `rhs_panel.len() >= kc * 12`, and `simd128` is enabled.
+                    unsafe {
+                        microkernel_wasm_simd128_4x12_mode(
+                            lhs_panel.as_ptr(),
+                            rhs_panel.as_ptr(),
+                            kc,
+                            mode,
+                            c48,
+                        );
+                    }
+                    return Ok(());
+                }
+            }
+            microkernel_wasm_simd128_portable(lhs_panel, rhs_panel, kc, mode, c48);
             return Ok(());
         }
         SimdIsaLevel::Aarch64Neon => {

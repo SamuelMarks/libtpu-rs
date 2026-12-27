@@ -107,6 +107,9 @@ enum class ExecutionBackend : uint8_t {
   PhysicalTpuSilicon = 1,
   /** @brief Bound to the offline virtual software emulator (`2`). */
   VirtualEmulator = 2,
+  /** @brief Bound to the cross-platform `wgpu` / Browser `WebGPU` + `WGSL`
+   * compute backend (`3`). */
+  WebGpuWgsl = 3,
 };
 
 /**
@@ -3367,6 +3370,44 @@ query_hardware_sensor_telemetry(uint32_t device_id = 0U) noexcept;
  */
 [[nodiscard]] Result<HostSimdCapabilities>
 query_host_simd_capabilities() noexcept;
+
+/**
+ * @brief Strongly-typed `WGSL` compute shader lowering mode matching
+ * `WgslDispatchMode` (`WgslLoweringMode`, Phase 6 §9.3).
+ */
+enum class WgslLoweringMode : uint32_t {
+  /** @brief Automatic selection (`0`). */
+  Auto = 0U,
+  /** @brief Ahead-of-time structured `@compute` `WGSL` kernels (`1`). */
+  FusedKernels = 1U,
+  /** @brief `@workgroup_size(128, 1, 1)` in-WGSL raw binary `DeepSea` VLIW &
+   * `SparseCore` bitstream VM (`2`). */
+  RawVliwVm = 2U,
+  /** @brief `wasm32` `simd128` fallback lowering (`3`). */
+  WasmSimd128 = 3U,
+};
+
+/**
+ * @brief Compiles and lowers an MLIR / `StableHLO` / `VHLO` / `HLO` module into
+ * serialized `libtpu.ext.WgslExecutableBundleProto` wire bytes
+ * (`compile_to_wgsl_bundle_proto`, Phase 6 §9.3).
+ * @param code Textual or binary MLIR / `StableHLO` / `HLO` program payload.
+ * @param format Program format (`"mlir"`, `"hlo"`, or `"hlo_with_config"`).
+ * @param generation Target Cloud TPU generation (defaults to
+ * `TpuVersion::V6e`).
+ * @param wgsl_mode Target `WgslLoweringMode` (defaults to
+ * `WgslLoweringMode::Auto`).
+ * @param adapter_feature_mask Bitmask of `WgpuAdapterFeatureMask` flags
+ * (`1 = SHADER_F16`, `2 = TIMESTAMP_QUERY`).
+ * @param num_shards Participating virtual TPU shard count (`>= 1`).
+ * @return `Result<std::vector<std::byte>>` containing the serialized
+ * `WgslExecutableBundleProto` bytes on success, or an error `Status`.
+ */
+[[nodiscard]] Result<std::vector<std::byte>> compile_to_wgsl_bundle_proto(
+    std::string_view code, std::string_view format = "mlir",
+    TpuVersion generation = TpuVersion::V6e,
+    WgslLoweringMode wgsl_mode = WgslLoweringMode::Auto,
+    uint32_t adapter_feature_mask = 0U, uint32_t num_shards = 1U) noexcept;
 
 } // namespace libtpu
 

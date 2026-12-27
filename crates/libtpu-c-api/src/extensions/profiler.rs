@@ -544,6 +544,7 @@ pub struct PLUGIN_Profiler_Api {
 // SAFETY: Immutable static vtable structure.
 unsafe impl Sync for PLUGIN_Profiler_Api {}
 
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(size_of::<PLUGIN_Profiler_Api>() == 104);
 
 /// Static `PLUGIN_Profiler_Api` vtable referenced by [`super::EXT_18_PROFILER`].

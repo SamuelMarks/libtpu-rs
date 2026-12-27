@@ -83,10 +83,13 @@ impl LibTpuError {
             | Self::DeepseaHardwareIsaEncodeError(_)
             | Self::ExecutableRelocationSegmentError(_)
             | Self::VirtualMeshThreadBudgetError(_)
-            | Self::PipelinedLargeCollectiveChunkError(_) => PjrtErrorCode::InvalidArgument,
+            | Self::PipelinedLargeCollectiveChunkError(_)
+            | Self::WgslShaderLoweringError(_)
+            | Self::WgslVliwBitstreamTrap(_) => PjrtErrorCode::InvalidArgument,
             Self::UnsupportedApiVersion { .. }
             | Self::UnimplementedOperation { .. }
-            | Self::AbiVersionMismatch(_) => PjrtErrorCode::Unimplemented,
+            | Self::AbiVersionMismatch(_)
+            | Self::WasmRuntimeUnsupported(_) => PjrtErrorCode::Unimplemented,
             Self::DeviceNotFound { .. }
             | Self::ChipNotFound { .. }
             | Self::HostNotFound { .. }
@@ -214,6 +217,8 @@ impl LibTpuError {
             | Self::IndexedSparseCoreSgDmaError(_)
             | Self::HierarchicalMultiRackOcsRoutingError(_)
             | Self::IronwoodPhysicalSiliconBringUpError(_)
+            | Self::WebGpuAdapterUnavailable(_)
+            | Self::WebGpuDeviceExecutionError(_)
             | Self::IoError { .. }
             | Self::IoFailed(_) => PjrtErrorCode::Unavailable,
         }
@@ -329,7 +334,9 @@ impl LibTpuError {
             | Self::BareMetalPcieSwitchP2pError(_)
             | Self::IndexedSparseCoreSgDmaError(_)
             | Self::IronwoodPhysicalSiliconBringUpError(_)
-            | Self::MultiRackPtpXSpaceMergeError(_) => 3,
+            | Self::MultiRackPtpXSpaceMergeError(_)
+            | Self::WebGpuAdapterUnavailable(_)
+            | Self::WebGpuDeviceExecutionError(_) => 3,
             _ => 0,
         }
     }

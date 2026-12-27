@@ -568,64 +568,59 @@ impl PjrtArgsStruct for PJRT_Client_Load_Args {
     const LEGACY_MIN_STRUCT_SIZE: usize = 48;
 }
 
-const _: () = assert!(std::mem::offset_of!(PJRT_Client_Create_Args, create_options) == 0x10);
-const _: () = assert!(std::mem::offset_of!(PJRT_Client_Create_Args, num_options) == 0x18);
-const _: () = assert!(std::mem::offset_of!(PJRT_Client_Create_Args, kv_get_callback) == 0x20);
-const _: () = assert!(std::mem::offset_of!(PJRT_Client_Create_Args, kv_put_callback) == 0x30);
-const _: () = assert!(std::mem::offset_of!(PJRT_Client_Create_Args, client) == 0x40);
-const _: () = assert!(std::mem::offset_of!(PJRT_Client_Create_Args, kv_try_get_callback) == 0x48);
-const _: () = assert!(std::mem::size_of::<PJRT_KeyValuePutCallback_Args>() == 64);
-const _: () = assert!(std::mem::offset_of!(PJRT_KeyValuePutCallback_Args, callback_error) == 0x30);
-const _: () = assert!(std::mem::offset_of!(PJRT_KeyValuePutCallback_Args, user_arg) == 0x38);
-const _: () = assert!(std::mem::offset_of!(PJRT_Client_Compile_Args, client) == 0x10);
-const _: () = assert!(std::mem::offset_of!(PJRT_Client_Compile_Args, program) == 0x18);
-const _: () = assert!(std::mem::offset_of!(PJRT_Client_Compile_Args, compile_options) == 0x20);
-const _: () = assert!(std::mem::offset_of!(PJRT_Client_Compile_Args, compile_options_size) == 0x28);
-const _: () = assert!(std::mem::offset_of!(PJRT_Client_Compile_Args, executable) == 0x30);
-const _: () = assert!(std::mem::offset_of!(PJRT_Client_BufferFromHostBuffer_Args, client) == 0x10);
-const _: () = assert!(std::mem::offset_of!(PJRT_Client_BufferFromHostBuffer_Args, data) == 0x18);
-const _: () =
+#[cfg(target_pointer_width = "64")]
+const _: () = {
+    assert!(std::mem::offset_of!(PJRT_Client_Create_Args, create_options) == 0x10);
+    assert!(std::mem::offset_of!(PJRT_Client_Create_Args, num_options) == 0x18);
+    assert!(std::mem::offset_of!(PJRT_Client_Create_Args, kv_get_callback) == 0x20);
+    assert!(std::mem::offset_of!(PJRT_Client_Create_Args, kv_put_callback) == 0x30);
+    assert!(std::mem::offset_of!(PJRT_Client_Create_Args, client) == 0x40);
+    assert!(std::mem::offset_of!(PJRT_Client_Create_Args, kv_try_get_callback) == 0x48);
+    assert!(std::mem::size_of::<PJRT_KeyValuePutCallback_Args>() == 64);
+    assert!(std::mem::offset_of!(PJRT_KeyValuePutCallback_Args, callback_error) == 0x30);
+    assert!(std::mem::offset_of!(PJRT_KeyValuePutCallback_Args, user_arg) == 0x38);
+    assert!(std::mem::offset_of!(PJRT_Client_Compile_Args, client) == 0x10);
+    assert!(std::mem::offset_of!(PJRT_Client_Compile_Args, program) == 0x18);
+    assert!(std::mem::offset_of!(PJRT_Client_Compile_Args, compile_options) == 0x20);
+    assert!(std::mem::offset_of!(PJRT_Client_Compile_Args, compile_options_size) == 0x28);
+    assert!(std::mem::offset_of!(PJRT_Client_Compile_Args, executable) == 0x30);
+    assert!(std::mem::offset_of!(PJRT_Client_BufferFromHostBuffer_Args, client) == 0x10);
+    assert!(std::mem::offset_of!(PJRT_Client_BufferFromHostBuffer_Args, data) == 0x18);
     assert!(std::mem::offset_of!(PJRT_Client_BufferFromHostBuffer_Args, element_type) == 0x20);
-const _: () = assert!(std::mem::offset_of!(PJRT_Client_BufferFromHostBuffer_Args, dims) == 0x28);
-const _: () =
+    assert!(std::mem::offset_of!(PJRT_Client_BufferFromHostBuffer_Args, dims) == 0x28);
     assert!(std::mem::offset_of!(PJRT_Client_BufferFromHostBuffer_Args, num_dims) == 0x30);
-const _: () =
     assert!(std::mem::offset_of!(PJRT_Client_BufferFromHostBuffer_Args, byte_strides) == 0x38);
-const _: () = assert!(std::mem::offset_of!(PJRT_Client_BufferFromHostBuffer_Args, device) == 0x50);
-const _: () = assert!(std::mem::offset_of!(PJRT_Client_BufferFromHostBuffer_Args, memory) == 0x58);
-const _: () =
+    assert!(std::mem::offset_of!(PJRT_Client_BufferFromHostBuffer_Args, device) == 0x50);
+    assert!(std::mem::offset_of!(PJRT_Client_BufferFromHostBuffer_Args, memory) == 0x58);
     assert!(std::mem::offset_of!(PJRT_Client_BufferFromHostBuffer_Args, device_layout) == 0x60);
-const _: () = assert!(
-    std::mem::offset_of!(PJRT_Client_BufferFromHostBuffer_Args, done_with_host_buffer) == 0x68
-);
-const _: () =
+    assert!(
+        std::mem::offset_of!(PJRT_Client_BufferFromHostBuffer_Args, done_with_host_buffer) == 0x68
+    );
     assert!(std::mem::offset_of!(PJRT_Client_BufferFromHostBuffer_Args, out_buffer) == 0x70);
 
-const _: () = assert!(size_of::<PJRT_Client_Create_Args>() == 88);
-const _: () = assert!(size_of::<PJRT_Client_Destroy_Args>() == 24);
-const _: () = assert!(size_of::<PJRT_Client_PlatformStr_Args>() == 40);
-const _: () = assert!(size_of::<PJRT_Client_ProcessIndex_Args>() == 32);
-const _: () = assert!(size_of::<PJRT_Client_Devices_Args>() == 40);
-const _: () = assert!(size_of::<PJRT_Client_LookupDevice_Args>() == 40);
-const _: () = assert!(size_of::<PJRT_Client_AddressableMemories_Args>() == 40);
-const _: () = assert!(size_of::<PJRT_Client_Compile_Args>() == 56);
-const _: () = assert!(size_of::<PJRT_Client_DefaultDeviceAssignment_Args>() == 48);
-const _: () = assert!(size_of::<PJRT_Client_BufferFromHostBuffer_Args>() == 120);
-const _: () = assert!(size_of::<PJRT_Compile_Args>() == 64);
-const _: () = assert!(size_of::<PJRT_Client_CreateViewOfDeviceBuffer_Args>() == 120);
-const _: () =
+    assert!(size_of::<PJRT_Client_Create_Args>() == 88);
+    assert!(size_of::<PJRT_Client_Destroy_Args>() == 24);
+    assert!(size_of::<PJRT_Client_PlatformStr_Args>() == 40);
+    assert!(size_of::<PJRT_Client_ProcessIndex_Args>() == 32);
+    assert!(size_of::<PJRT_Client_Devices_Args>() == 40);
+    assert!(size_of::<PJRT_Client_LookupDevice_Args>() == 40);
+    assert!(size_of::<PJRT_Client_AddressableMemories_Args>() == 40);
+    assert!(size_of::<PJRT_Client_Compile_Args>() == 56);
+    assert!(size_of::<PJRT_Client_DefaultDeviceAssignment_Args>() == 48);
+    assert!(size_of::<PJRT_Client_BufferFromHostBuffer_Args>() == 120);
+    assert!(size_of::<PJRT_Compile_Args>() == 64);
+    assert!(size_of::<PJRT_Client_CreateViewOfDeviceBuffer_Args>() == 120);
     assert!(std::mem::offset_of!(PJRT_Client_CreateViewOfDeviceBuffer_Args, buffer) == 0x60);
-const _: () =
     assert!(std::mem::offset_of!(PJRT_Client_CreateViewOfDeviceBuffer_Args, memory) == 0x68);
-const _: () =
     assert!(std::mem::offset_of!(PJRT_Client_CreateViewOfDeviceBuffer_Args, is_mutable) == 0x70);
-const _: () = assert!(size_of::<PJRT_Client_TopologyDescription_Args>() == 32);
-const _: () = assert!(size_of::<PJRT_Client_CreateBuffersForAsyncHostToDevice_Args>() == 72);
-const _: () = assert!(size_of::<PJRT_Client_DmaMap_Args>() == 40);
-const _: () = assert!(size_of::<PJRT_Client_DmaUnmap_Args>() == 32);
-const _: () = assert!(size_of::<PJRT_Client_CreateUninitializedBuffer_Args>() == 80);
-const _: () = assert!(size_of::<PJRT_Client_UpdateGlobalProcessInfo_Args>() == 40);
-const _: () = assert!(size_of::<PJRT_Client_CreateAliasBuffer_Args>() == 80);
-const _: () = assert!(size_of::<PJRT_Client_FulfillAliasBuffer_Args>() == 64);
-const _: () = assert!(size_of::<PJRT_Client_CreateErrorBuffer_Args>() == 112);
-const _: () = assert!(size_of::<PJRT_Client_Load_Args>() == 56);
+    assert!(size_of::<PJRT_Client_TopologyDescription_Args>() == 32);
+    assert!(size_of::<PJRT_Client_CreateBuffersForAsyncHostToDevice_Args>() == 72);
+    assert!(size_of::<PJRT_Client_DmaMap_Args>() == 40);
+    assert!(size_of::<PJRT_Client_DmaUnmap_Args>() == 32);
+    assert!(size_of::<PJRT_Client_CreateUninitializedBuffer_Args>() == 80);
+    assert!(size_of::<PJRT_Client_UpdateGlobalProcessInfo_Args>() == 40);
+    assert!(size_of::<PJRT_Client_CreateAliasBuffer_Args>() == 80);
+    assert!(size_of::<PJRT_Client_FulfillAliasBuffer_Args>() == 64);
+    assert!(size_of::<PJRT_Client_CreateErrorBuffer_Args>() == 112);
+    assert!(size_of::<PJRT_Client_Load_Args>() == 56);
+};

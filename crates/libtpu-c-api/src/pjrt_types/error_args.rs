@@ -255,19 +255,22 @@ impl PjrtArgsStruct for PJRT_AsyncTrackingEvent_Destroy_Args {}
 impl PjrtArgsStruct for PJRT_ExecuteContext_Create_Args {}
 impl PjrtArgsStruct for PJRT_ExecuteContext_Destroy_Args {}
 
-const _: () = assert!(size_of::<PJRT_Error_Destroy_Args>() == 24);
-const _: () = assert!(size_of::<PJRT_Error_Message_Args>() == 40);
-const _: () = assert!(size_of::<PJRT_Error_GetCode_Args>() == 32);
-const _: () = assert!(size_of::<PJRT_Error_ForEachPayload_Args>() == 40);
-const _: () = assert!(size_of::<PJRT_Plugin_Initialize_Args>() == 16);
-const _: () = assert!(size_of::<PJRT_Plugin_Attributes_Args>() == 32);
-const _: () = assert!(size_of::<PJRT_Event_Destroy_Args>() == 24);
-const _: () = assert!(size_of::<PJRT_Event_IsReady_Args>() == 32);
-const _: () = assert!(size_of::<PJRT_Event_Error_Args>() == 24);
-const _: () = assert!(size_of::<PJRT_Event_Await_Args>() == 24);
-const _: () = assert!(size_of::<PJRT_Event_OnReady_Args>() == 40);
-const _: () = assert!(size_of::<PJRT_Event_Create_Args>() == 24);
-const _: () = assert!(size_of::<PJRT_Event_Set_Args>() == 48);
-const _: () = assert!(size_of::<PJRT_AsyncTrackingEvent_Destroy_Args>() == 24);
-const _: () = assert!(size_of::<PJRT_ExecuteContext_Create_Args>() == 24);
-const _: () = assert!(size_of::<PJRT_ExecuteContext_Destroy_Args>() == 24);
+#[cfg(target_pointer_width = "64")]
+const _: () = {
+    assert!(size_of::<PJRT_Error_Destroy_Args>() == 24);
+    assert!(size_of::<PJRT_Error_Message_Args>() == 40);
+    assert!(size_of::<PJRT_Error_GetCode_Args>() == 32);
+    assert!(size_of::<PJRT_Error_ForEachPayload_Args>() == 40);
+    assert!(size_of::<PJRT_Plugin_Initialize_Args>() == 16);
+    assert!(size_of::<PJRT_Plugin_Attributes_Args>() == 32);
+    assert!(size_of::<PJRT_Event_Destroy_Args>() == 24);
+    assert!(size_of::<PJRT_Event_IsReady_Args>() == 32);
+    assert!(size_of::<PJRT_Event_Error_Args>() == 24);
+    assert!(size_of::<PJRT_Event_Await_Args>() == 24);
+    assert!(size_of::<PJRT_Event_OnReady_Args>() == 40);
+    assert!(size_of::<PJRT_Event_Create_Args>() == 24);
+    assert!(size_of::<PJRT_Event_Set_Args>() == 48);
+    assert!(size_of::<PJRT_AsyncTrackingEvent_Destroy_Args>() == 24);
+    assert!(size_of::<PJRT_ExecuteContext_Create_Args>() == 24);
+    assert!(size_of::<PJRT_ExecuteContext_Destroy_Args>() == 24);
+};

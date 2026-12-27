@@ -344,10 +344,12 @@ impl StableHloToProtoBuilder {
                     Some(MlirAttribute::DenseElements(de)) => {
                         let elem_ty = ElementType::from_raw(shape_proto.element_type)
                             .unwrap_or(ElementType::F32);
-                        let single_val = de.raw_bytes.as_ref().map_or_else(
-                            || de.values_f64.len() == 1,
-                            |raw| raw.len() == elem_ty.byte_size().max(1),
-                        );
+                        let single_val = de
+                            .raw_bytes
+                            .as_ref()
+                            .map_or(de.values_f64.len() == 1, |raw| {
+                                raw.len() == elem_ty.byte_size().max(1)
+                            });
                         single_val.then_some((de, elem_ty))
                     }
                     _ => None,

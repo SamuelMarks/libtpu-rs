@@ -244,7 +244,14 @@ pub(super) fn wait_pipe(read_fd: EventFdHandle, timeout_ms: i32) -> LibTpuResult
     let value_opt = {
         let mut state = lock.lock();
         if state.counter_queue.is_empty() && state.write_open && wait_ms > 0 {
-            let _ = cvar.wait_for(&mut state, Duration::from_millis(wait_ms));
+            #[cfg(not(all(target_family = "wasm", target_os = "unknown")))]
+            {
+                let _ = cvar.wait_for(&mut state, Duration::from_millis(wait_ms));
+            }
+            #[cfg(all(target_family = "wasm", target_os = "unknown"))]
+            {
+                let _ = cvar;
+            }
         }
         state.counter_queue.pop_front()
     };

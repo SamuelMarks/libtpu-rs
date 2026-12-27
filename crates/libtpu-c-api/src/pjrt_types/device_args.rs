@@ -669,46 +669,46 @@ impl PjrtArgsStruct for PJRT_TopologyDescription_Fingerprint_Args {}
 impl PjrtArgsStruct for PJRT_TopologyDescription_MakeCanonicalShapeForMemorySpace_Args {}
 impl PjrtArgsStruct for PJRT_TopologyDescription_GetMemorySpaceKindIds_Args {}
 
-const _: () = assert!(std::mem::offset_of!(PJRT_Device_PoisonExecution_Args, device) == 0x10);
-const _: () = assert!(std::mem::offset_of!(PJRT_Device_PoisonExecution_Args, launch_id) == 0x18);
-const _: () = assert!(std::mem::offset_of!(PJRT_Device_PoisonExecution_Args, error_code) == 0x1c);
-const _: () =
+#[cfg(target_pointer_width = "64")]
+const _: () = {
+    assert!(std::mem::offset_of!(PJRT_Device_PoisonExecution_Args, device) == 0x10);
+    assert!(std::mem::offset_of!(PJRT_Device_PoisonExecution_Args, launch_id) == 0x18);
+    assert!(std::mem::offset_of!(PJRT_Device_PoisonExecution_Args, error_code) == 0x1c);
     assert!(std::mem::offset_of!(PJRT_Device_PoisonExecution_Args, error_message) == 0x20);
-const _: () =
     assert!(std::mem::offset_of!(PJRT_Device_PoisonExecution_Args, error_message_size) == 0x28);
-const _: () = assert!(std::mem::offset_of!(PJRT_Device_PoisonExecution_Args, poisoned) == 0x40);
+    assert!(std::mem::offset_of!(PJRT_Device_PoisonExecution_Args, poisoned) == 0x40);
 
-const _: () = assert!(size_of::<PJRT_DeviceDescription_Id_Args>() == 32);
-const _: () = assert!(size_of::<PJRT_DeviceDescription_ProcessIndex_Args>() == 32);
-const _: () = assert!(size_of::<PJRT_DeviceDescription_Attributes_Args>() == 40);
-const _: () = assert!(size_of::<PJRT_DeviceDescription_Kind_Args>() == 40);
-const _: () = assert!(size_of::<PJRT_DeviceDescription_DebugString_Args>() == 40);
-const _: () = assert!(size_of::<PJRT_DeviceDescription_ToString_Args>() == 40);
-const _: () = assert!(size_of::<PJRT_Device_GetDescription_Args>() == 32);
-const _: () = assert!(size_of::<PJRT_Device_IsAddressable_Args>() == 32);
-const _: () = assert!(size_of::<PJRT_Device_LocalHardwareId_Args>() == 32);
-const _: () = assert!(size_of::<PJRT_Device_AddressableMemories_Args>() == 40);
-const _: () = assert!(size_of::<PJRT_Device_DefaultMemory_Args>() == 32);
-const _: () = assert!(size_of::<PJRT_Device_MemoryStats_Args>() == 192);
-const _: () = assert!(size_of::<PJRT_Device_PoisonExecution_Args>() == 72);
-const _: () = assert!(size_of::<PJRT_Device_CreateAsyncTrackingEvent_Args>() == 48);
-const _: () = assert!(size_of::<PJRT_Device_GetAttributes_Args>() == 56);
-const _: () = assert!(size_of::<PJRT_Device_ClearMemoryStats_Args>() == 24);
-const _: () = assert!(size_of::<PJRT_Memory_Id_Args>() == 32);
-const _: () = assert!(size_of::<PJRT_Memory_Kind_Args>() == 40);
-const _: () = assert!(size_of::<PJRT_Memory_DebugString_Args>() == 40);
-const _: () = assert!(size_of::<PJRT_Memory_ToString_Args>() == 40);
-const _: () = assert!(size_of::<PJRT_Memory_AddressableByDevices_Args>() == 40);
-const _: () = assert!(size_of::<PJRT_Memory_Kind_Id_Args>() == 32);
-const _: () = assert!(size_of::<PJRT_TopologyDescription_Create_Args>() == 56);
-const _: () = assert!(size_of::<PJRT_TopologyDescription_Destroy_Args>() == 24);
-const _: () = assert!(size_of::<PJRT_TopologyDescription_PlatformName_Args>() == 40);
-const _: () = assert!(size_of::<PJRT_TopologyDescription_PlatformVersion_Args>() == 40);
-const _: () = assert!(size_of::<PJRT_TopologyDescription_GetDeviceDescriptions_Args>() == 40);
-const _: () = assert!(size_of::<PJRT_TopologyDescription_Serialize_Args>() == 56);
-const _: () = assert!(size_of::<PJRT_TopologyDescription_Attributes_Args>() == 40);
-const _: () = assert!(size_of::<PJRT_TopologyDescription_Deserialize_Args>() == 40);
-const _: () = assert!(size_of::<PJRT_TopologyDescription_Fingerprint_Args>() == 32);
-const _: () =
+    assert!(size_of::<PJRT_DeviceDescription_Id_Args>() == 32);
+    assert!(size_of::<PJRT_DeviceDescription_ProcessIndex_Args>() == 32);
+    assert!(size_of::<PJRT_DeviceDescription_Attributes_Args>() == 40);
+    assert!(size_of::<PJRT_DeviceDescription_Kind_Args>() == 40);
+    assert!(size_of::<PJRT_DeviceDescription_DebugString_Args>() == 40);
+    assert!(size_of::<PJRT_DeviceDescription_ToString_Args>() == 40);
+    assert!(size_of::<PJRT_Device_GetDescription_Args>() == 32);
+    assert!(size_of::<PJRT_Device_IsAddressable_Args>() == 32);
+    assert!(size_of::<PJRT_Device_LocalHardwareId_Args>() == 32);
+    assert!(size_of::<PJRT_Device_AddressableMemories_Args>() == 40);
+    assert!(size_of::<PJRT_Device_DefaultMemory_Args>() == 32);
+    assert!(size_of::<PJRT_Device_MemoryStats_Args>() == 192);
+    assert!(size_of::<PJRT_Device_PoisonExecution_Args>() == 72);
+    assert!(size_of::<PJRT_Device_CreateAsyncTrackingEvent_Args>() == 48);
+    assert!(size_of::<PJRT_Device_GetAttributes_Args>() == 56);
+    assert!(size_of::<PJRT_Device_ClearMemoryStats_Args>() == 24);
+    assert!(size_of::<PJRT_Memory_Id_Args>() == 32);
+    assert!(size_of::<PJRT_Memory_Kind_Args>() == 40);
+    assert!(size_of::<PJRT_Memory_DebugString_Args>() == 40);
+    assert!(size_of::<PJRT_Memory_ToString_Args>() == 40);
+    assert!(size_of::<PJRT_Memory_AddressableByDevices_Args>() == 40);
+    assert!(size_of::<PJRT_Memory_Kind_Id_Args>() == 32);
+    assert!(size_of::<PJRT_TopologyDescription_Create_Args>() == 56);
+    assert!(size_of::<PJRT_TopologyDescription_Destroy_Args>() == 24);
+    assert!(size_of::<PJRT_TopologyDescription_PlatformName_Args>() == 40);
+    assert!(size_of::<PJRT_TopologyDescription_PlatformVersion_Args>() == 40);
+    assert!(size_of::<PJRT_TopologyDescription_GetDeviceDescriptions_Args>() == 40);
+    assert!(size_of::<PJRT_TopologyDescription_Serialize_Args>() == 56);
+    assert!(size_of::<PJRT_TopologyDescription_Attributes_Args>() == 40);
+    assert!(size_of::<PJRT_TopologyDescription_Deserialize_Args>() == 40);
+    assert!(size_of::<PJRT_TopologyDescription_Fingerprint_Args>() == 32);
     assert!(size_of::<PJRT_TopologyDescription_MakeCanonicalShapeForMemorySpace_Args>() == 88);
-const _: () = assert!(size_of::<PJRT_TopologyDescription_GetMemorySpaceKindIds_Args>() == 40);
+    assert!(size_of::<PJRT_TopologyDescription_GetMemorySpaceKindIds_Args>() == 40);
+};

@@ -1,0 +1,30 @@
+[package]
+name = "libtpu-wgpu"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+readme.workspace = true
+description = "Cross-platform wgpu & Browser WebGPU + WGSL Hardware Abstraction Layer (structured WGSL compute shaders + @workgroup_size(128,1,1) raw DeepSea VLIW/SparseCore VM)."
+keywords.workspace = true
+categories.workspace = true
+
+[dependencies]
+bitflags.workspace = true
+blake3.workspace = true
+bytemuck.workspace = true
+futures-channel = { version = "0.3", default-features = false, features = ["alloc", "std"] }
+libtpu-core.workspace = true
+libtpu-hal.workspace = true
+libtpu-proto.workspace = true
+libtpu-types.workspace = true
+parking_lot.workspace = true
+smallvec.workspace = true
+wgpu = "24"
+
+[target.'cfg(not(target_family = "wasm"))'.dependencies]
+pollster = "0.4"
+
+[lints]
+workspace = true

@@ -1442,5 +1442,21 @@ int main() {
     return fail_at(__LINE__, 92);
   }
 
+  /* Phase 6 §9.3 C++20 `compile_to_wgsl_bundle_proto` */
+  auto wgsl_bad = libtpu::compile_to_wgsl_bundle_proto("");
+  if (wgsl_bad.is_ok()) {
+    return fail_at(__LINE__, 93);
+  }
+  constexpr std::string_view kWgslMlir =
+      "module @cpp_wgsl { func.func @main(%a: tensor<4xf32>, %b: tensor<4xf32>)"
+      " -> tensor<4xf32> { %0 = stablehlo.multiply %a, %b : tensor<4xf32> "
+      "return %0 : tensor<4xf32> } }";
+  auto wgsl_ok = libtpu::compile_to_wgsl_bundle_proto(
+      kWgslMlir, "mlir", libtpu::TpuVersion::V7x,
+      libtpu::WgslLoweringMode::FusedKernels, 1U, 2U);
+  if (!wgsl_ok.is_ok() || wgsl_ok.value().size() < 32U) {
+    return fail_at(__LINE__, 94);
+  }
+
   return 0;
 }

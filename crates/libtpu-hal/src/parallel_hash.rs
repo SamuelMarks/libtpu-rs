@@ -33,31 +33,41 @@ fn execute_scoped_parallel_items_dyn(
     min_items_per_shard: usize,
     body: &(dyn Fn(usize, usize) + Sync),
 ) {
-    let min_step = min_items_per_shard.max(1);
-    let max_shards = std::thread::available_parallelism()
-        .map_or(1, std::num::NonZeroUsize::get)
-        .clamp(1, 16);
-    let desired_shards = total_items.div_ceil(min_step).min(max_shards);
-    if desired_shards <= 1 {
+    #[cfg(all(target_family = "wasm", not(target_feature = "atomics")))]
+    {
+        let _ = min_items_per_shard;
         if total_items > 0 {
             body(0, total_items);
         }
-        return;
     }
-    let items_per_shard = total_items.div_ceil(desired_shards);
-    std::thread::scope(|scope| {
-        let mut cursor = items_per_shard;
-        while cursor < total_items {
-            let start = cursor;
-            let count = items_per_shard.min(total_items - start);
-            let body_ref = body;
-            scope.spawn(move || {
-                body_ref(start, count);
-            });
-            cursor += count;
+    #[cfg(not(all(target_family = "wasm", not(target_feature = "atomics"))))]
+    {
+        let min_step = min_items_per_shard.max(1);
+        let max_shards = std::thread::available_parallelism()
+            .map_or(1, std::num::NonZeroUsize::get)
+            .clamp(1, 16);
+        let desired_shards = total_items.div_ceil(min_step).min(max_shards);
+        if desired_shards <= 1 {
+            if total_items > 0 {
+                body(0, total_items);
+            }
+            return;
         }
-        body(0, items_per_shard.min(total_items));
-    });
+        let items_per_shard = total_items.div_ceil(desired_shards);
+        std::thread::scope(|scope| {
+            let mut cursor = items_per_shard;
+            while cursor < total_items {
+                let start = cursor;
+                let count = items_per_shard.min(total_items - start);
+                let body_ref = body;
+                scope.spawn(move || {
+                    body_ref(start, count);
+                });
+                cursor += count;
+            }
+            body(0, items_per_shard.min(total_items));
+        });
+    }
 }
 
 /// Computes a deterministic 32-byte `Blake3` subtree digest over `payload`.

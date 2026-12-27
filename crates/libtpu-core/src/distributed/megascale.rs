@@ -20,9 +20,12 @@ use super::*;
 
 use std::collections::BTreeMap;
 use std::io::{IoSlice, Read, Write};
-use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::net::SocketAddr;
+#[cfg(not(target_family = "wasm"))]
+use std::net::{TcpListener, TcpStream};
 use std::sync::Arc;
-use std::time::Instant;
+
+use crate::types::MonotonicInstant;
 
 use parking_lot::Mutex;
 
@@ -490,6 +493,7 @@ impl MegaScaleMultiSocketTransport {
     ///
     /// * `stream` - Connected byte writer stream.
     /// * `bytes` - Serialized Protobuf message bytes (backed by a pooled [`PinnedDmaBuffer`] slice when available).
+    #[cfg(not(target_family = "wasm"))]
     pub(super) fn write_len_prefixed(stream: &mut dyn Write, bytes: &[u8]) -> LibTpuResult<()> {
         let len = u32::try_from(bytes.len()).unwrap_or(0);
         let hdr = len.to_be_bytes();
@@ -515,6 +519,7 @@ impl MegaScaleMultiSocketTransport {
     ///
     /// * `stream` - Connected byte reader stream.
     /// * `pinned_pool` - Optional shared [`PinnedDmaBuffer`] pool for zero-copy receive staging.
+    #[cfg(not(target_family = "wasm"))]
     pub(super) fn read_len_prefixed_pooled(
         stream: &mut dyn Read,
         pinned_pool: Option<&Mutex<Vec<PinnedDmaBuffer>>>,
@@ -551,6 +556,7 @@ impl MegaScaleMultiSocketTransport {
     /// # Arguments
     ///
     /// * `stream` - Connected byte reader stream.
+    #[cfg(not(target_family = "wasm"))]
     pub(super) fn read_len_prefixed(stream: &mut dyn Read) -> LibTpuResult<Vec<u8>> {
         Self::read_len_prefixed_pooled(stream, None)
     }
@@ -592,15 +598,14 @@ impl MegaScaleMultiSocketTransport {
         Ok(out)
     }
 
-    /// Accepts a single striped TCP connection on `listener`, verifies its checksum, and replies with `TransferBufferResponse`.
+    /// Decodes, decompresses, and checksum-verifies a raw serialized `MegascaleSendRequestProto`
+    /// stripe payload, returning `(decoded_payload, encoded_transfer_buffer_response)`.
     ///
     /// # Arguments
     ///
-    /// * `listener` - Bound TCP stripe listener.
-    pub(crate) fn accept_and_verify_stripe(listener: &TcpListener) -> LibTpuResult<Vec<u8>> {
-        let (mut sock, _) = listener.accept()?;
-        let raw_req = Self::read_len_prefixed(&mut sock)?;
-        let send_req = MegascaleSendRequestProto::decode_proto(&raw_req)?;
+    /// * `raw_req` - Serialized [`MegascaleSendRequestProto`] bytes.
+    pub(crate) fn verify_stripe_request_bytes(raw_req: &[u8]) -> LibTpuResult<(Vec<u8>, Vec<u8>)> {
+        let send_req = MegascaleSendRequestProto::decode_proto(raw_req)?;
         let Some(hdr) = send_req.request_header else {
             return Err(LibTpuError::DeserializationFailed {
                 reason: String::from("SendRequest missing TransferBufferRequest"),
@@ -625,7 +630,20 @@ impl MegaScaleMultiSocketTransport {
         let resp = MegascaleTransferBufferResponseProto {
             received_time_us: hdr.send_time_us.saturating_add(25),
         };
-        Self::write_len_prefixed(&mut sock, &resp.encode_proto())?;
+        Ok((decoded, resp.encode_proto()))
+    }
+
+    /// Accepts a single striped TCP connection on `listener`, verifies its checksum, and replies with `TransferBufferResponse`.
+    ///
+    /// # Arguments
+    ///
+    /// * `listener` - Bound TCP stripe listener.
+    #[cfg(not(target_family = "wasm"))]
+    pub(crate) fn accept_and_verify_stripe(listener: &TcpListener) -> LibTpuResult<Vec<u8>> {
+        let (mut sock, _) = listener.accept()?;
+        let raw_req = Self::read_len_prefixed(&mut sock)?;
+        let (decoded, resp_bytes) = Self::verify_stripe_request_bytes(&raw_req)?;
+        Self::write_len_prefixed(&mut sock, &resp_bytes)?;
         Ok(decoded)
     }
 
@@ -642,6 +660,7 @@ impl MegaScaleMultiSocketTransport {
     /// * `src_slice` - Source slice index.
     /// * `src_host` - Source TPU host index.
     /// * `slice_bytes` - Raw stripe payload slice.
+    #[cfg(not(target_family = "wasm"))]
     #[allow(clippy::too_many_arguments)]
     pub(super) fn send_single_stripe_frame(
         &self,
@@ -653,7 +672,7 @@ impl MegaScaleMultiSocketTransport {
         src_host: i32,
         slice_bytes: &[u8],
     ) -> LibTpuResult<()> {
-        let t0 = Instant::now();
+        let t0 = MonotonicInstant::now();
         let compress = self.enable_compression;
         let corrupt_crc = self.inject_checksum_fault;
         let wire_body = Self::encode_wire_payload(slice_bytes, compress);
@@ -744,67 +763,125 @@ impl MegaScaleMultiSocketTransport {
     ) -> LibTpuResult<Vec<u8>> {
         let stripes = self.num_sockets.max(1);
         let chunk_size = payload.len().div_ceil(stripes).max(1);
-        let mut listeners = Vec::with_capacity(stripes);
-        let mut addrs: Vec<SocketAddr> = Vec::with_capacity(stripes);
-        for _ in 0..stripes {
-            let l = TcpListener::bind("127.0.0.1:0")?;
-            addrs.push(l.local_addr()?);
-            listeners.push(l);
-        }
-
-        let recv_chunks: Mutex<BTreeMap<usize, Vec<u8>>> = Mutex::new(BTreeMap::new());
-        let first_err: Mutex<Option<LibTpuError>> = Mutex::new(None);
-
-        std::thread::scope(|s| {
-            let recv_ref = &recv_chunks;
-            let err_ref = &first_err;
-
-            for (idx, listener) in listeners.into_iter().enumerate() {
-                s.spawn(move || match Self::accept_and_verify_stripe(&listener) {
-                    Ok(bytes) => {
-                        recv_ref.lock().insert(idx, bytes);
-                    }
-                    Err(e) => {
-                        *err_ref.lock() = Some(e);
-                    }
-                });
+        #[cfg(not(target_family = "wasm"))]
+        {
+            let mut listeners = Vec::with_capacity(stripes);
+            let mut addrs: Vec<SocketAddr> = Vec::with_capacity(stripes);
+            for _ in 0..stripes {
+                let l = TcpListener::bind("127.0.0.1:0")?;
+                addrs.push(l.local_addr()?);
+                listeners.push(l);
             }
 
-            for (idx, &addr) in addrs.iter().enumerate() {
+            let recv_chunks: Mutex<BTreeMap<usize, Vec<u8>>> = Mutex::new(BTreeMap::new());
+            let first_err: Mutex<Option<LibTpuError>> = Mutex::new(None);
+
+            std::thread::scope(|s| {
+                let recv_ref = &recv_chunks;
+                let err_ref = &first_err;
+
+                for (idx, listener) in listeners.into_iter().enumerate() {
+                    s.spawn(move || match Self::accept_and_verify_stripe(&listener) {
+                        Ok(bytes) => {
+                            recv_ref.lock().insert(idx, bytes);
+                        }
+                        Err(e) => {
+                            *err_ref.lock() = Some(e);
+                        }
+                    });
+                }
+
+                for (idx, &addr) in addrs.iter().enumerate() {
+                    let start = (idx * chunk_size).min(payload.len());
+                    let end = (start + chunk_size).min(payload.len());
+                    let slice_bytes = payload.get(start..end).unwrap_or(&[]);
+                    let key_stripe = format!("{transfer_key}/stripe_{idx}");
+
+                    s.spawn(move || {
+                        if let Err(e) = self.send_single_stripe_frame(
+                            addr,
+                            idx,
+                            start,
+                            key_stripe,
+                            src_slice,
+                            src_host,
+                            slice_bytes,
+                        ) {
+                            *err_ref.lock() = Some(e);
+                        }
+                    });
+                }
+            });
+
+            if let Some(err) = first_err.into_inner() {
+                return Err(err);
+            }
+
+            let ordered = recv_chunks.into_inner();
+            let mut reassembled = Vec::with_capacity(payload.len());
+            for bytes in ordered.into_values() {
+                reassembled.extend_from_slice(&bytes);
+            }
+            self.mailbox
+                .lock()
+                .insert(String::from(transfer_key), reassembled.clone());
+            Ok(reassembled)
+        }
+        #[cfg(target_family = "wasm")]
+        {
+            let mut reassembled = Vec::with_capacity(payload.len());
+            for idx in 0..stripes {
+                let t0 = MonotonicInstant::now();
                 let start = (idx * chunk_size).min(payload.len());
                 let end = (start + chunk_size).min(payload.len());
                 let slice_bytes = payload.get(start..end).unwrap_or(&[]);
                 let key_stripe = format!("{transfer_key}/stripe_{idx}");
-
-                s.spawn(move || {
-                    if let Err(e) = self.send_single_stripe_frame(
-                        addr,
-                        idx,
-                        start,
-                        key_stripe,
-                        src_slice,
-                        src_host,
-                        slice_bytes,
-                    ) {
-                        *err_ref.lock() = Some(e);
-                    }
-                });
+                let compress = self.enable_compression;
+                let corrupt_crc = self.inject_checksum_fault;
+                let wire_body = Self::encode_wire_payload(slice_bytes, compress);
+                let req = MegascaleSendRequestProto {
+                    request_header: Some(MegascaleTransferBufferRequestProto {
+                        key: key_stripe,
+                        payload_size: wire_body.len() as u64,
+                        numa_node: Some(0),
+                        send_time_us: 1_000,
+                        activation_time_us: 1_000,
+                        request_id: Some(MegascaleRequestIdProto {
+                            process_id: u64::try_from(src_slice.max(0)).unwrap_or(0),
+                            seq: idx as u64,
+                        }),
+                        slice_id: src_slice,
+                        tpu_host_id: src_host,
+                        is_compressed: compress,
+                        has_checksum: true,
+                        checksum: compute_megascale_payload_checksum(slice_bytes)
+                            ^ u64::from(corrupt_crc),
+                        output_offset: Some(start as u64),
+                        output_size: Some(slice_bytes.len() as u64),
+                        incarnation_id: Some(1),
+                    }),
+                    payload: wire_body,
+                };
+                let encoded = req.encode_proto();
+                let echoed = libtpu_distributed::CoordinationFrameTransport::InMemoryChannel
+                    .loopback_roundtrip(&encoded)?;
+                let (decoded, resp_bytes) = Self::verify_stripe_request_bytes(&echoed)?;
+                let _ack = MegascaleTransferBufferResponseProto::decode_proto(&resp_bytes)?;
+                let ch_id = u32::try_from(idx).unwrap_or(0);
+                let rtt_ns = u64::try_from(t0.elapsed().as_nanos()).unwrap_or(10_000);
+                let _ = self.congestion.lock().on_ack_sample(
+                    ch_id,
+                    slice_bytes.len() as u64,
+                    rtt_ns,
+                    false,
+                );
+                reassembled.extend_from_slice(&decoded);
             }
-        });
-
-        if let Some(err) = first_err.into_inner() {
-            return Err(err);
+            self.mailbox
+                .lock()
+                .insert(String::from(transfer_key), reassembled.clone());
+            Ok(reassembled)
         }
-
-        let ordered = recv_chunks.into_inner();
-        let mut reassembled = Vec::with_capacity(payload.len());
-        for bytes in ordered.into_values() {
-            reassembled.extend_from_slice(&bytes);
-        }
-        self.mailbox
-            .lock()
-            .insert(String::from(transfer_key), reassembled.clone());
-        Ok(reassembled)
     }
 }
 

@@ -17,7 +17,8 @@ pub use super::descriptor::generated_prost_schemas::libtpu::ext::tpu::{
     TpuCompilerEnvironmentFingerprintProto, TpuEmbeddingHostNetworkConfigProto,
     TpuEmbeddingMemoryConfigProto, TpuEmbeddingPartitionedConfigProto, TpuPowerStateProto,
     TpuzActiveHloExecutionTraceProto, TpuzCoreTelemetrySnapshotProto,
-    TpuzLiveBufferAllocationProto,
+    TpuzLiveBufferAllocationProto, WebGpuAdapterTelemetryProto, WgslComputeStageProto,
+    WgslExecutableBundleProto, WgslVliwVmExecutionSummaryProto,
 };
 pub use super::descriptor::generated_prost_schemas::asic_sw::{
     AnalyzerInfo as CoredumpAnalyzerInfoProto, CoreDump as CoreDumpProto,

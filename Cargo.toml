@@ -16,6 +16,8 @@ members = [
     "crates/libtpu-core",
     "crates/libtpu-c-api",
     "crates/libtpu-py",
+    "crates/libtpu-wgpu",
+    "crates/libtpu-web",
 ]
 
 [workspace.package]
@@ -52,6 +54,7 @@ libtpu-elf = { version = "0.0.54", path = "crates/libtpu-elf", default-features 
 libtpu-hal = { version = "0.0.54", path = "crates/libtpu-hal", default-features = false }
 libtpu-proto = { version = "0.0.54", path = "crates/libtpu-proto", default-features = false }
 libtpu-types = { version = "0.0.54", path = "crates/libtpu-types", default-features = false }
+libtpu-wgpu = { version = "0.0.54", path = "crates/libtpu-wgpu", default-features = false }
 libtpu-proto-s0 = { version = "0.0.54", path = "crates/libtpu-proto-s0", default-features = false }
 libtpu-proto-s1 = { version = "0.0.54", path = "crates/libtpu-proto-s1", default-features = false }
 libtpu-proto-s2 = { version = "0.0.54", path = "crates/libtpu-proto-s2", default-features = false }
@@ -156,6 +159,12 @@ strip = "symbols"
 opt-level = "z"
 
 [profile.release.package.libtpu-py]
+opt-level = "z"
+
+[profile.release.package.libtpu-wgpu]
+opt-level = "z"
+
+[profile.release.package.libtpu-web]
 opt-level = "z"
 
 [profile.release.package.libtpu-core]

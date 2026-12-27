@@ -9,8 +9,13 @@ use libtpu_core::hal::SimulatedTpuHal;
 use std::ffi::CString;
 use std::os::raw::c_char;
 
-/// Exact byte size of `LibtpuSdk_Api` (`0x90` = 144 bytes).
+/// Exact byte size of `LibtpuSdk_Api` (`0x90` = 144 bytes on 64-bit targets).
+#[cfg(target_pointer_width = "64")]
 pub const LIBTPU_SDK_API_STRUCT_SIZE: usize = 144;
+
+/// Exact byte size of `LibtpuSdk_Api` (`8 + 17 * 4 = 76` rounded to 8-byte `u64` alignment = `80` bytes on 32-bit `wasm32` targets).
+#[cfg(target_pointer_width = "32")]
+pub const LIBTPU_SDK_API_STRUCT_SIZE: usize = 80;
 
 /// Opaque C handle wrapping [`TpuCoreStatus`] (`TpuStatus`).
 #[derive(Debug)]
@@ -152,6 +157,7 @@ pub struct TpuDriverFn {
     pub version: *const std::ffi::c_void,
 }
 
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(size_of::<TpuDriverFn>() == 224);
 
 // SAFETY: `TpuDriverFn` contains immutable static function pointers.
@@ -279,6 +285,7 @@ pub struct LibtpuSdk_ChipLocationToCoordinates {
     pub coordinates: [i64; 3],
 }
 
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(size_of::<LibtpuSdk_ChipLocationToCoordinates>() == 48);
 
 /// Opaque C handle wrapping [`LibtpuSdkCoreClient`].
@@ -561,22 +568,26 @@ pub struct LibtpuSdk_Api {
 unsafe impl Sync for LibtpuSdk_Api {}
 
 const _: () = assert!(size_of::<LibtpuSdk_Api>() == LIBTPU_SDK_API_STRUCT_SIZE);
-const _: () = assert!(size_of::<LibtpuSdk_Error_GetMessage_Args>() == 24);
-const _: () = assert!(size_of::<LibtpuSdk_Error_Destroy_Args>() == 8);
-const _: () = assert!(size_of::<LibtpuSdk_Error_GetCode_Args>() == 16);
-const _: () = assert!(size_of::<LibtpuSdk_Client_Args>() == 8);
-const _: () = assert!(size_of::<LibtpuSdk_GetChipCoordinates_Args>() == 24);
-const _: () = assert!(size_of::<LibtpuSdk_GetHostName_Args>() == 24);
-const _: () = assert!(size_of::<LibtpuSdk_GetChipIndex_Args>() == 16);
-const _: () = assert!(size_of::<LibtpuSdk_GetCartesianCoordinates_Args>() == 24);
-const _: () = assert!(size_of::<LibtpuSdk_GetMetric_Args>() == 24);
-const _: () = assert!(size_of::<LibtpuSdk_GetMetricDescription_Args>() == 24);
-const _: () = assert!(size_of::<LibtpuSdk_GetMetricValues_Args>() == 24);
-const _: () = assert!(size_of::<LibtpuSdk_GetRuntimeStatus_Args>() == 24);
-const _: () = assert!(size_of::<LibtpuSdk_RuntimeStatus_GetCoreStateSummary_Args>() == 24);
-const _: () = assert!(size_of::<LibtpuSdk_RuntimeStatus_Destroy_Args>() == 8);
-const _: () = assert!(size_of::<LibtpuSdk_RegisterDebugCallback_Args>() == 32);
-const _: () = assert!(size_of::<LibtpuSdk_UnregisterDebugCallback_Args>() == 16);
+
+#[cfg(target_pointer_width = "64")]
+const _: () = {
+    assert!(size_of::<LibtpuSdk_Error_GetMessage_Args>() == 24);
+    assert!(size_of::<LibtpuSdk_Error_Destroy_Args>() == 8);
+    assert!(size_of::<LibtpuSdk_Error_GetCode_Args>() == 16);
+    assert!(size_of::<LibtpuSdk_Client_Args>() == 8);
+    assert!(size_of::<LibtpuSdk_GetChipCoordinates_Args>() == 24);
+    assert!(size_of::<LibtpuSdk_GetHostName_Args>() == 24);
+    assert!(size_of::<LibtpuSdk_GetChipIndex_Args>() == 16);
+    assert!(size_of::<LibtpuSdk_GetCartesianCoordinates_Args>() == 24);
+    assert!(size_of::<LibtpuSdk_GetMetric_Args>() == 24);
+    assert!(size_of::<LibtpuSdk_GetMetricDescription_Args>() == 24);
+    assert!(size_of::<LibtpuSdk_GetMetricValues_Args>() == 24);
+    assert!(size_of::<LibtpuSdk_GetRuntimeStatus_Args>() == 24);
+    assert!(size_of::<LibtpuSdk_RuntimeStatus_GetCoreStateSummary_Args>() == 24);
+    assert!(size_of::<LibtpuSdk_RuntimeStatus_Destroy_Args>() == 8);
+    assert!(size_of::<LibtpuSdk_RegisterDebugCallback_Args>() == 32);
+    assert!(size_of::<LibtpuSdk_UnregisterDebugCallback_Args>() == 16);
+};
 
 /// Clean C ABI status structure returned by `libtpu_rs_*` functions for C and C++20 consumers.
 #[repr(C)]
@@ -999,44 +1010,50 @@ pub struct TpuEmbeddingEngine_Computation_Params {
     pub status: *mut TpuStatus,
 }
 
-const _: () = assert!(size_of::<TFNPD_PluginParams>() == 40);
-const _: () = assert!(std::mem::offset_of!(TFNPD_PluginParams, device_type) == 0x10);
-const _: () = assert!(std::mem::offset_of!(TFNPD_PluginParams, priority) == 0x20);
-const _: () = assert!(std::mem::offset_of!(TFNPD_PluginParams, is_pluggable_device) == 0x24);
-const _: () = assert!(std::mem::offset_of!(TFNPD_PluginParams, use_pjrt_on_demand_compile) == 0x25);
-const _: () = assert!(size_of::<TFNPD_Api>() == 176);
-const _: () = assert!(std::mem::offset_of!(TFNPD_Api, tfnpd_get_device_count) == 0xa0);
-const _: () =
+#[cfg(target_pointer_width = "64")]
+const _: () = {
+    assert!(size_of::<TFNPD_PluginParams>() == 40);
+    assert!(std::mem::offset_of!(TFNPD_PluginParams, device_type) == 0x10);
+    assert!(std::mem::offset_of!(TFNPD_PluginParams, priority) == 0x20);
+    assert!(std::mem::offset_of!(TFNPD_PluginParams, is_pluggable_device) == 0x24);
+
+    assert!(std::mem::offset_of!(TFNPD_PluginParams, use_pjrt_on_demand_compile) == 0x25);
+    assert!(size_of::<TFNPD_Api>() == 176);
+    assert!(std::mem::offset_of!(TFNPD_Api, tfnpd_get_device_count) == 0xa0);
+
     assert!(std::mem::offset_of!(TFNPD_Api, tfnpd_init_plugin_internal_device_states) == 0xa8);
-const _: () = assert!(size_of::<TpuPartitionedCall_Params>() == 24);
-const _: () = assert!(size_of::<XLA_Shape>() == 96);
-const _: () = assert!(std::mem::offset_of!(XLA_Shape, minor_to_major) == 0x10);
-const _: () = assert!(std::mem::offset_of!(XLA_Shape, tile_dims) == 0x50);
-const _: () = assert!(size_of::<TpuSerializedProto>() == 16);
-const _: () = assert!(size_of::<TpuEmbeddingEngine_ExecutePartitioner_Params>() == 56);
-const _: () =
+    assert!(size_of::<TpuPartitionedCall_Params>() == 24);
+    assert!(size_of::<XLA_Shape>() == 96);
+    assert!(std::mem::offset_of!(XLA_Shape, minor_to_major) == 0x10);
+    assert!(std::mem::offset_of!(XLA_Shape, tile_dims) == 0x50);
+    assert!(size_of::<TpuSerializedProto>() == 16);
+    assert!(size_of::<TpuEmbeddingEngine_ExecutePartitioner_Params>() == 56);
+
     assert!(std::mem::offset_of!(TpuEmbeddingEngine_ExecutePartitioner_Params, status) == 0x30);
-const _: () = assert!(size_of::<TpuEmbeddingEngine_ConfigureMemory_Params>() == 64);
-const _: () =
+    assert!(size_of::<TpuEmbeddingEngine_ConfigureMemory_Params>() == 64);
+
     assert!(std::mem::offset_of!(TpuEmbeddingEngine_ConfigureMemory_Params, status) == 0x38);
-const _: () = assert!(size_of::<TpuEmbeddingEngine_CollateMemory_Params>() == 56);
-const _: () =
+    assert!(size_of::<TpuEmbeddingEngine_CollateMemory_Params>() == 56);
+
     assert!(std::mem::offset_of!(TpuEmbeddingEngine_CollateMemory_Params, status) == 0x30);
-const _: () = assert!(size_of::<TpuEmbeddingEngine_ConfigureHost_Params>() == 96);
-const _: () =
+    assert!(size_of::<TpuEmbeddingEngine_ConfigureHost_Params>() == 96);
+
     assert!(std::mem::offset_of!(TpuEmbeddingEngine_ConfigureHost_Params, status) == 0x58);
-const _: () = assert!(size_of::<TpuEmbeddingEngine_ConnectHosts_Params>() == 40);
-const _: () = assert!(std::mem::offset_of!(TpuEmbeddingEngine_ConnectHosts_Params, status) == 0x20);
-const _: () = assert!(size_of::<TpuEmbeddingEngine_Finalize_Params>() == 64);
-const _: () = assert!(std::mem::offset_of!(TpuEmbeddingEngine_Finalize_Params, status) == 0x38);
-const _: () = assert!(size_of::<TpuEmbeddingEngine_IsInitialized_Params>() == 48);
-const _: () =
+    assert!(size_of::<TpuEmbeddingEngine_ConnectHosts_Params>() == 40);
+
+    assert!(std::mem::offset_of!(TpuEmbeddingEngine_ConnectHosts_Params, status) == 0x20);
+    assert!(size_of::<TpuEmbeddingEngine_Finalize_Params>() == 64);
+    assert!(std::mem::offset_of!(TpuEmbeddingEngine_Finalize_Params, status) == 0x38);
+    assert!(size_of::<TpuEmbeddingEngine_IsInitialized_Params>() == 48);
+
     assert!(std::mem::offset_of!(TpuEmbeddingEngine_IsInitialized_Params, status) == 0x28);
-const _: () = assert!(size_of::<TpuEmbeddingEngine_WriteParameters_Params>() == 72);
-const _: () =
+    assert!(size_of::<TpuEmbeddingEngine_WriteParameters_Params>() == 72);
+
     assert!(std::mem::offset_of!(TpuEmbeddingEngine_WriteParameters_Params, status) == 0x40);
-const _: () = assert!(size_of::<TpuEmbeddingEngine_EnqueueTensorBatch_Params>() == 56);
-const _: () =
+    assert!(size_of::<TpuEmbeddingEngine_EnqueueTensorBatch_Params>() == 56);
+
     assert!(std::mem::offset_of!(TpuEmbeddingEngine_EnqueueTensorBatch_Params, status) == 0x30);
-const _: () = assert!(size_of::<TpuEmbeddingEngine_Computation_Params>() == 96);
-const _: () = assert!(std::mem::offset_of!(TpuEmbeddingEngine_Computation_Params, status) == 0x58);
+    assert!(size_of::<TpuEmbeddingEngine_Computation_Params>() == 96);
+
+    assert!(std::mem::offset_of!(TpuEmbeddingEngine_Computation_Params, status) == 0x58);
+};

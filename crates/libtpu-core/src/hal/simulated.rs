@@ -199,7 +199,7 @@ impl SimulatedTpuHal {
             config.host_bounds.z * config.chips_per_host_bounds.z,
         );
 
-        let hbm_cap_u64 = u64::try_from(generation.hbm_capacity_bytes().0).unwrap_or(0);
+        let hbm_cap_u64 = generation.hbm_bytes_per_device();
         for &dev_id in state_map.keys() {
             runtime_state.register_device_capacity(dev_id, hbm_cap_u64);
         }
@@ -490,10 +490,15 @@ impl TpuHal for SimulatedTpuHal {
                 device_id: device_id.0,
             })?;
         let alloc_size = size.0.max(256);
-        if let Some(quota) = self
+        let effective_quota = self
             .emulated_hbm_quota_override
             .or_else(crate::config::resolved_emulated_hbm_quota_override_fast)
-        {
+            .or_else(|| {
+                (usize::BITS <= 32).then_some(crate::types::EmulatedHbmQuotaBytes(
+                    crate::types::WasmLinearMemoryHbmCapBytes::DEFAULT_32BIT_512_MIB.0,
+                ))
+            });
+        if let Some(quota) = effective_quota {
             let _ = quota.checked_reserve(
                 device_id.0,
                 self.topology.generation.short_name(),

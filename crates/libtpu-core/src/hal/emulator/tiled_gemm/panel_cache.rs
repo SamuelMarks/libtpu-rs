@@ -984,7 +984,7 @@ pub(super) fn lookup_or_cache_strided_b_panel(
         immutable_token: slab_token,
         k,
         n,
-        jc_offset: jc.wrapping_add(pc << 32),
+        jc_offset: jc.wrapping_add(pc.rotate_left(usize::BITS / 2)),
         nc_len,
         rhs_row_stride,
         rhs_col_stride,

@@ -53,11 +53,13 @@ pub use self::physical_ici::{
     PhysicalMegascalePodCollectiveRunner, PhysicalOnChipIciCollectiveProgram,
     PhysicalPodHostAnnouncement, PhysicalPodTopologyAssembler, port_index_to_orientation_polarity,
 };
+#[cfg(not(target_family = "wasm"))]
+pub use libtpu_distributed::serve_http2_unary_stream;
 pub use libtpu_distributed::{
     CollectiveRuntimeEngine, CoordinationGrpcClient, CoordinationGrpcServer,
     CoordinationServiceState, CoordinationTcpServer, DcnLoopbackAndTcpTransport,
     DistributedCoordinator, GrpcProtoEnvelope, HTTP2_CLIENT_PREFACE, HpackCodec, Http2Frame,
     Http2FrameType, IciTorusRouter, MegaScaleActionGraphExecutor, MegascaleTransport,
     MegascaleWirePacketHeader, MultiHostTopologyHandshake, MultiSliceTopologyAssembler,
-    TorusIciRouter, serve_http2_unary_stream,
+    TorusIciRouter, serve_http2_unary_bytes,
 };

@@ -1,6 +1,6 @@
 # `libtpu-rs` Usage & Integration Guide
 
-`libtpu-rs` is a clean-room, pure-Rust drop-in replacement for the Google Cloud TPU runtime library (`libtpu` v0.0.54). It exports the exact C11 binary ABI expected by OpenXLA PJRT (`GetPjrtApi` v0.119 + `PJRT_TPU_LIBRARY_PATH` external proxy + 18 chained TPU extensions), the TPU monitoring SDK (`GetLibtpuSdkApi`, including `0.0.54` `MegascaleErrorDigestEvent`), TensorFlow `NextPluggableDevice` & `StreamExecutor` TPU symbols (`TFNPD_InitPlugin`, `TfTpu_*`, `TpuDriver_*`, `TpuProfiler_*`, `TpuEmbeddingEngine_*`), a zero-exception C++20 RAII + `Result<T>` SDK, and `PyO3` (`abi3-py39` + PEP 703 `cp314t`/`cp315t` free-threaded) native Python extensions (`libtpu._C` and `libtpu/sdk.so`) with unified `SharedTpuRuntimeState` telemetry and zero-copy NumPy / PEP 3118 / DLPack interop.
+`libtpu-rs` is a clean-room, pure-Rust drop-in replacement for the Google Cloud TPU runtime library (`libtpu` v0.0.54). It exports the exact C11 binary ABI expected by OpenXLA PJRT (`GetPjrtApi` v0.119 + `PJRT_TPU_LIBRARY_PATH` external proxy + 18 chained TPU extensions), the TPU monitoring SDK (`GetLibtpuSdkApi`, including `0.0.54` `MegascaleErrorDigestEvent`), TensorFlow `NextPluggableDevice` & `StreamExecutor` TPU symbols (`TFNPD_InitPlugin`, `TfTpu_*`, `TpuDriver_*`, `TpuProfiler_*`, `TpuEmbeddingEngine_*`), a zero-exception C++20 RAII + `Result<T>` SDK, `PyO3` (`abi3-py39` + PEP 703 `cp314t`/`cp315t` free-threaded + `Pyodide` `wasm32-unknown-emscripten`) native Python extensions (`libtpu._C` and `libtpu/sdk.so`) with unified `SharedTpuRuntimeState` telemetry and zero-copy NumPy / PEP 3118 / DLPack interop, and dedicated leaf crates for cross-platform `wgpu` GPUs (`Metal`, `Vulkan`, `DirectX 12`, Browser `WebGPU` + `WGSL`), Browser JS/TS (`wasm-bindgen` zero-header `+simd128` + opt-in `SharedArrayBuffer` workers in `1.62 MiB` Brotli-11 `.wasm.br`), and `WASI` (`wasm32-wasip1`/`wasm32-wasip2`).
 
 By default, both `PJRT_Client_Create` and `PjrtCoreClient::from_config` (`create_default_hal()`) automatically scan `/sys/bus/pci/devices` and `/dev` on Linux to bind physical Cloud TPU PCIe (`0x1ae0`) `/dev/accel*` and `/dev/vfio/*` device nodes directly via `PhysicalPosixHardwareBackend` (`ExecutionBackendProvenance::PhysicalTpuSilicon`, acquiring multi-chip ownership, mapping BAR0/BAR2 apertures, and driving hardware HIB DMA & `TensorCore`/`SparseCore` doorbells). When physical TPU silicon is absent across **Linux (`x86_64` / `aarch64`), macOS (`arm64` Apple Silicon), and Windows (`x86_64`)**, the same library falls back automatically to `LinuxDeviceHal<VirtualVfioGasketDevice>` — an architectural emulated TPU accelerated with multi-core host SIMD (`32×32×32` `AMX-BF16`, `AVX-512_BF16`, `AVX2`, zero-spill `8×16` ARMv8.6 `BFMMLA`, `NEON`, and `FP8`/`MXFP4` LUTs) that:
 
@@ -18,8 +18,9 @@ By default, both `PJRT_Client_Create` and `PjrtCoreClient::from_config` (`create
 5. [Rust Core API (`libtpu-core`)](#5-rust-core-api-libtpu-core)
 6. [C11 ABI (`libtpu.h`)](#6-c11-abi-libtpuh)
 7. [C++20 Zero-Exception RAII & `Result<T>` SDK (`libtpu.hpp`)](#7-c20-zero-exception-raii--resultt-sdk-libtpuhpp)
-8. [Supported Cloud TPU Generations (`v2` – `v7x`)](#8-supported-cloud-tpu-generations-v2--v7x)
-9. [Diagnostics, CSR Inspection & Verification](#9-diagnostics-csr-inspection--verification)
+8. [Web (`WebGPU` + `WGSL`, JS/TS SDK, `Pyodide`, `WASI`) & Native `wgpu` GPUs](#8-web-webgpu--wgsl-jsts-sdk-pyodide-wasi--native-wgpu-gpus)
+9. [Supported Cloud TPU Generations (`v2` – `v7x`)](#9-supported-cloud-tpu-generations-v2--v7x)
+10. [Diagnostics, CSR Inspection & Verification](#10-diagnostics-csr-inspection--verification)
 
 ---
 
@@ -68,7 +69,7 @@ pip install .
 | `TF_NEXT_PLUGGABLE_DEVICE_LIBRARY_PATH` | `TPU_LIBRARY_PATH` | Shared library path loaded by TensorFlow `NextPluggableDevice` (`TFNPD_InitPlugin`). |
 | `PJRT_NAMES_AND_LIBRARY_PATHS` | `tpu:<path>` | OpenXLA PJRT plugin registration mapping (`<platform>:<library_path>`). |
 | `LIBTPU_WARN_TCMALLOC` | `"0"` | When set to `"1"` on Linux, `libtpu._suggest_tcmalloc_preload()` emits `0.0.54`'s `UserWarning` tip if `libtcmalloc` is absent from `/proc/self/maps`. |
-| `LIBTPU_INIT_ARGS` | `""` | Space-separated `--flag=value` flags (including `--tpu_generation`, `--tpu_chips_per_host_bounds` / `--chips_per_host`, `--tpu_host_bounds` / `--host_bounds`, `--tpu_driver_mode={hardware,auto,simulated}`, `--xla_tpu_host_isa={scalar_portable,aarch64_neon,aarch64_neon_bf16,x86_avx2_fma,x86_avx512_fma,x86_avx512_bf16,x86_avx512_fp16_fp8,x86_amx_bf16}`, `--xla_tpu_emulated_hbm_limit_mib=<MiB>`, `--xla_tpu_virtual_chip_threads={auto,<N>}`, `--xla_tpu_hw_dispatch={auto,true,false}`, `--xla_tpu_disable_dead_output_elision={false,true}`, `--xla_tpu_hw_timeout_ms=<ms>`, and `--xla_tpu_*`). |
+| `LIBTPU_INIT_ARGS` | `""` | Space-separated `--flag=value` flags (including `--tpu_generation`, `--tpu_chips_per_host_bounds` / `--chips_per_host`, `--tpu_host_bounds` / `--host_bounds`, `--tpu_driver_mode={hardware,auto,simulated}`, `--xla_tpu_host_isa={scalar_portable,aarch64_neon,aarch64_neon_bf16,x86_avx2_fma,x86_avx512_fma,x86_avx512_bf16,x86_avx512_fp16_fp8,x86_amx_bf16,wasm32_simd128}`, `--xla_tpu_wgsl_mode={auto,fused_kernels,raw_vliw_vm,wasm_simd128}`, `--xla_tpu_wgpu_power={high_performance,low_power}`, `--xla_tpu_emulated_hbm_limit_mib=<MiB>`, `--xla_tpu_virtual_chip_threads={auto,<N>}`, `--xla_tpu_hw_dispatch={auto,true,false}`, `--xla_tpu_disable_dead_output_elision={false,true}`, `--xla_tpu_hw_timeout_ms=<ms>`, and `--xla_tpu_*`). |
 | `TPU_ACCELERATOR_TYPE` | Auto / `"v5e"` | Target generation (`v2`, `v3`, `v4`, `v4lite`, `v5e`/`v5lite`, `v5p`, `v6e`/`trillium`, `v7x`/`tpu7x`/`ironwood`); auto-detected from Linux `sysfs`/`TPU_ENV` when `0x1ae0` hardware is present. |
 | `TPU_CHIPS_PER_HOST_BOUNDS` | `"2,2,1"` | 3D torus chip mesh dimensions per host (`X,Y,Z` or `XxYxZ`). |
 | `TPU_HOST_BOUNDS` | `"1,1,1"` | Global 3D host mesh dimensions across the slice (`X,Y,Z`). |
@@ -360,7 +361,7 @@ int verify_pjrt_c11_lifecycle(void) {
 ```
 
 - **OpenXLA PJRT v0.119 (`GetPjrtApi()`)**:
-  - `PJRT_Api` (`1,144` bytes, 138 function pointers).
+  - `PJRT_Api` (`1,144` bytes on 64-bit / `576` bytes on 32-bit `wasm32`, 138 function pointers).
   - All **18 chained TPU extensions**:
     1. `PJRT_FFI_Extension` (`ext_type = 5`, `48` B)
     2. `PJRT_XlaTransform_Extension` (`ext_type = 24`, `56` B)
@@ -380,7 +381,7 @@ int verify_pjrt_c11_lifecycle(void) {
     16. `PJRT_Layouts_Extension` (`ext_type = 4`, `80` B)
     17. `PJRT_RawBuffer_Extension` (`ext_type = 8`, `80` B)
     18. `PJRT_Profiler_Extension` (`ext_type = 1`, `40` B) + `PLUGIN_Profiler_Api` (`104` B)
-- **TPU SDK, Driver & Legacy TensorFlow C Symbols**: `GetLibtpuSdkApi()` (`144` B, `17` slots), `TpuDriver_Open` (`TpuDriverFn`, `224` B, `28` slots), `TfTpu_*`, `TpuTopology_*`, `TpuProfiler_*`, `TpuEmbeddingEngine_*` (all `75` Google `libtpu.so` `.dynsym` exports + `3` legacy `TpuDriver_*`), and `68` ergonomic `libtpu_rs_*` C helpers (`545` exported C symbols total in `libtpu-c-api`).
+- **TPU SDK, Driver & Legacy TensorFlow C Symbols**: `GetLibtpuSdkApi()` (`144` B on 64-bit / `80` B on 32-bit `wasm32`, `17` slots), `TpuDriver_Open` (`TpuDriverFn`, `224` B, `28` slots), `TfTpu_*`, `TpuTopology_*`, `TpuProfiler_*`, `TpuEmbeddingEngine_*` (all `75` Google `libtpu.so` `.dynsym` exports + `3` legacy `TpuDriver_*`), and `71` ergonomic `libtpu_rs_*` C helpers (`548` exported C symbols total in `libtpu-c-api`, including `libtpu_rs_query_host_simd_capabilities`, `libtpu_rs_merge_multihost_xspace`, and `libtpu_rs_lower_hlo_to_wgsl_bundle_proto`).
 
 ---
 
@@ -443,7 +444,134 @@ int main() {
 
 ---
 
-## 8. Supported Cloud TPU Generations (`v2` – `v7x`)
+## 8. Web (`WebGPU` + `WGSL`, JS/TS SDK, `Pyodide`, `WASI`) & Native `wgpu` GPUs
+
+`libtpu-rs` runs natively in modern browsers (`WebGPU` + `WGSL` with automatic `wasm32` `simd128` fallback), cross-platform desktop/server GPUs via `wgpu` (`Metal`, `Vulkan`, `DirectX 12`), in-browser Python (`Pyodide` / JupyterLite), and `WASI` (`wasmtime`) sandboxes — retaining all **741** `.proto` schemas, **194,929** CSRs, **29** OpenXLA `ElementType`s, and **6** binary `DeepSea` VLIW codecs (`jfc`–`iwc`) + `SparseCore` `V2`/`V3`.
+
+### 8.1 Browser JavaScript / TypeScript SDK (`crates/libtpu-web` & `examples/web_playground/`)
+
+Build the zero-header single-threaded `+simd128` `.wasm` package (works on any static server such as `python3 -m http.server` or GitHub Pages with **no** `COOP`/`COEP` headers required):
+
+```bash
+RUSTFLAGS="-C target-feature=+simd128" wasm-pack build crates/libtpu-web --target web --release --out-dir ../../examples/web_playground/pkg
+python3 -m http.server 8080 --directory examples/web_playground
+```
+
+*(For multi-worker `SharedArrayBuffer` CPU fallback parallelism on `crossOriginIsolated` origins, pass `--features wasm-threads` with `+simd128,+atomics,+bulk-memory,+mutable-globals`.)*
+
+```typescript
+import init, { LibTpuWebClient } from "./pkg/libtpu_web.js";
+
+await init();
+const client = await LibTpuWebClient.create({
+  generation: "v6e",
+  chipBounds: [2, 2, 1],
+  wgslMode: "auto", // "auto" | "fused_kernels" | "raw_vliw_vm" | "wasm_simd128"
+  powerPreference: "high_performance",
+  workerThreads: 0, // 0 = zero-header single-thread; >1 uses SharedArrayBuffer when isolated
+});
+
+const exe = client.compile(`
+module @trillium_webgpu {
+  func.func @main(%a: tensor<4x4xbf16>, %b: tensor<4x4xbf16>) -> tensor<4x4xbf16> {
+    %0 = stablehlo.dot_general %a, %b, contracting_dims = [1] x [0]
+      : (tensor<4x4xbf16>, tensor<4x4xbf16>) -> tensor<4x4xbf16>
+    return %0 : tensor<4x4xbf16>
+  }
+}`);
+
+console.log("Generated WGSL stages:", exe.compiledWgslStages("v6e", "fused_kernels"));
+console.log("DeepSea gfc VLIW disassembly:", exe.disassembleDeepseaImem("v6e"));
+
+const lhs = client.bufferFromFloat32(new Float32Array(16).fill(1.0), new Int32Array([4, 4]), "BF16", 0);
+const rhs = client.bufferFromFloat32(new Float32Array(16).fill(2.0), new Int32Array([4, 4]), "BF16", 0);
+const [out] = await client.executeAsync(exe, [lhs, rhs], new Uint32Array([0])); // donates lhs
+console.log("Result:", await out.toFloat32ArrayAsync());
+
+// Export wire-compatible XSpace trace for https://ui.perfetto.dev
+const xspaceBytes = client.collectXSpaceProtobuf();
+```
+
+### 8.2 Cross-Platform Rust `wgpu` GPU Backend (`crates/libtpu-wgpu` — Metal, Vulkan, DX12)
+
+```rust
+use std::sync::Arc;
+use libtpu_core::compiler::CompiledProgram;
+use libtpu_core::config::TpuInitConfig;
+use libtpu_core::hal::TpuHal as _;
+use libtpu_types::{ByteSize, DeviceId, MemoryKind, TpuGeneration, WgpuPowerPreferenceKind, WgslDispatchMode};
+use libtpu_wgpu::{RealWgpuBackend, WgpuRuntimePort, WgpuTpuHal};
+
+pub fn run_on_wgpu() -> libtpu_types::LibTpuResult<Vec<f32>> {
+    let port: Arc<dyn WgpuRuntimePort> =
+        Arc::new(RealWgpuBackend::new_blocking(WgpuPowerPreferenceKind::HighPerformance)?);
+    let mut cfg = TpuInitConfig::default();
+    cfg.generation = TpuGeneration::V7x;
+    cfg.wgsl_dispatch_mode = WgslDispatchMode::FusedStructuredKernels;
+
+    let hal = WgpuTpuHal::new(&cfg, port);
+    let dev0 = DeviceId(0);
+    let a = hal.allocate_device_memory(dev0, MemoryKind::DeviceHbm, ByteSize(16))?;
+    let b = hal.allocate_device_memory(dev0, MemoryKind::DeviceHbm, ByteSize(16))?;
+    let c = hal.allocate_device_memory(dev0, MemoryKind::DeviceHbm, ByteSize(16))?;
+    hal.write_device_memory(dev0, a, bytemuck::cast_slice(&[1.0_f32, 2.0, 3.0, 4.0]))?;
+    hal.write_device_memory(dev0, b, bytemuck::cast_slice(&[5.0_f32, 6.0, 7.0, 8.0]))?;
+
+    let prog = CompiledProgram::compile("mlir", br#"
+      module @m { func.func @main(%x: tensor<4xf32>, %y: tensor<4xf32>) -> tensor<4xf32> {
+        %0 = stablehlo.multiply %x, %y : tensor<4xf32>
+        return %0 : tensor<4xf32>
+      } }
+    "#, &[])?;
+    hal.execute_program(dev0, &prog, &[a, b], &[c])?;
+
+    let mut out = [0_u8; 16];
+    hal.read_device_memory(dev0, c, &mut out)?;
+    Ok(bytemuck::cast_slice::<u8, f32>(&out).to_vec())
+}
+```
+
+### 8.3 In-Browser Python (`Pyodide` / JupyterLite) & Async WebGPU Offload
+
+Inside `Pyodide` (`sys.platform == "emscripten"`), synchronous `libtpu.TpuClient` operations automatically target `VirtualVfioGasketDevice` (`wasm32_simd128`), while async helpers offload heavy contractions and raw VLIW bitstreams to `navigator.gpu` (`WebGPU` + `WGSL`):
+
+```python
+import numpy as np
+import libtpu
+
+mlir = """
+module @pyodide_webgpu {
+  func.func @main(%x: tensor<4xf32>, %y: tensor<4xf32>) -> tensor<4xf32> {
+    %0 = stablehlo.add %x, %y : tensor<4xf32>
+    return %0 : tensor<4xf32>
+  }
+}
+"""
+
+# 1. Inspect lowered WgslExecutableBundleProto wire bytes (fused WGSL or raw_vliw_vm)
+bundle_pb = libtpu.lower_hlo_to_wgsl_bundle_proto(mlir, generation="v6e", wgsl_mode="fused_kernels")
+
+# 2. Async execution over browser navigator.gpu (falls back cleanly to wasm32_simd128 if absent)
+outs = await libtpu.webgpu_execute_async(
+    mlir,
+    [
+        np.array([1.0, 2.0, 3.0, 4.0], dtype=np.float32),
+        np.array([10.0, 20.0, 30.0, 40.0], dtype=np.float32),
+    ],
+)
+print(outs[0])
+```
+
+### 8.4 `WASI` (`wasm32-wasip1` / `wasm32-wasip2`) Edge & `wasmtime` Execution
+
+```bash
+RUSTFLAGS="-C target-feature=+simd128" cargo build --release --target wasm32-wasip1 -p libtpu-core --example wasi_simd128_smoke
+wasmtime run -W simd=y target/wasm32-wasip1/release/examples/wasi_simd128_smoke.wasm
+```
+
+---
+
+## 9. Supported Cloud TPU Generations (`v2` – `v7x`)
 
 | Generation | Codename / ISA | PCIe Device ID (`0x1ae0:*`) | Kernel Driver | Hardware ABI | HBM / Logical Device | VMEM / Core | MXU Array | Physical `TensorCores` / `SparseCores` (per Chip) | Logical PJRT Devices / Chip |
 | :--- | :--- | :---: | :--- | :---: | :---: | :---: | :---: | :---: | :---: |
@@ -458,9 +586,9 @@ int main() {
 
 ---
 
-## 9. Diagnostics, CSR Inspection & Verification
+## 10. Diagnostics, CSR Inspection & Verification
 
-Run all formatting, compilation, Clippy/Rustdoc/Ruff/Mypy/Doxygen lints, binary ABI verification, 1:1 `.proto` <-> `.rs` schema sync, Rust/Python/C11/C++20 + live JAX tests, and 100.0% doc/line/function/branch coverage checks with:
+Run all formatting, native 17-crate + `wasm32` (`unknown-unknown` `+simd128` & `wasm-threads`, `wasip1`, `wasip2`) compilation & Clippy/Rustdoc/Ruff/Mypy/Doxygen lints, `<= 6.00 MiB` (`1.62 MiB` measured) `libtpu_web.wasm.br` footprint check, binary ABI verification, 1:1 `.proto` <-> `.rs` schema sync, Rust/Python/C11/C++20 + live JAX tests, and 100.0% doc/line/function/branch coverage checks with:
 
 ```bash
 python3 scripts/pre_commit.py all --check

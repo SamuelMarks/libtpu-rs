@@ -6,6 +6,9 @@ use crate::error::LibTpuError;
 /// Post-`v0.0.54` `SiliconErrorEnvelopeProto` bidirectional wire encoders and decoders.
 ///
 mod post_v054_envelopes;
+/// `WebGPU`, `WGSL`, and `WebAssembly` `SiliconErrorEnvelopeProto` bidirectional wire encoders and decoders.
+///
+mod web_wgsl_envelopes;
 
 /// Extension trait providing lossless `StatusProto`, `SiliconErrorEnvelopeProto`, `MegaScaleRuntimeErrorProto`,
 ///

@@ -60,7 +60,26 @@ pub fn unpack_bf16_bytes_to_f32_with_isa(
                 0_usize
             }
         }
-        #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
+        #[cfg(target_arch = "wasm32")]
+        {
+            if cfg!(target_feature = "simd128") {
+                // SAFETY: Bounds verified above and `simd128` is enabled on `wasm32`.
+                unsafe {
+                    unpack_bf16_wasm_simd128_chunks8(
+                        bf16_bytes.as_ptr(),
+                        dst.as_mut_ptr(),
+                        elem_count,
+                    )
+                }
+            } else {
+                0_usize
+            }
+        }
+        #[cfg(not(any(
+            target_arch = "aarch64",
+            target_arch = "x86_64",
+            target_arch = "wasm32"
+        )))]
         {
             0_usize
         }
@@ -306,7 +325,26 @@ pub fn quantize_f32_slice_to_bf16_bytes_with_isa(
                 0_usize
             }
         }
-        #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
+        #[cfg(target_arch = "wasm32")]
+        {
+            if cfg!(target_feature = "simd128") {
+                // SAFETY: `elem_count` clamped above and `simd128` is enabled on `wasm32`.
+                unsafe {
+                    quantize_f32_to_bf16_wasm_simd128_chunks8(
+                        values.as_ptr(),
+                        dst_bytes.as_mut_ptr(),
+                        elem_count,
+                    )
+                }
+            } else {
+                0_usize
+            }
+        }
+        #[cfg(not(any(
+            target_arch = "aarch64",
+            target_arch = "x86_64",
+            target_arch = "wasm32"
+        )))]
         {
             0_usize
         }

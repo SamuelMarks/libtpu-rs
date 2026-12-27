@@ -1017,6 +1017,10 @@ pub use self::coordinator_forensics_ffi::*;
 ///
 mod telemetry_megascale_ffi;
 pub use self::telemetry_megascale_ffi::*;
+/// `WGSL` & `WebGPU` executable bundle lowering C11 FFI entrypoint (§9.3).
+///
+mod wgsl_lowering_ffi;
+pub use self::wgsl_lowering_ffi::*;
 
 /// Unit tests for the ergonomic `libtpu_rs_*` C/C++/Python FFI surface.
 ///

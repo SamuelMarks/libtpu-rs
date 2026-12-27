@@ -202,6 +202,12 @@ fn test_tpu_generation_specs() {
             let _ = g.mxu_count_per_core();
             assert_eq!(g.mxu_systolic_dim(), (mxu, mxu));
             assert_eq!(g.vpu_lanes_and_sublanes(), (128, 8));
+            assert!(g.hbm_bytes_per_chip() >= g.hbm_bytes_per_device());
+            assert_eq!(g.default_linear_memory_hbm_cap_bytes(32), 512 * 1024 * 1024);
+            assert_eq!(
+                g.default_linear_memory_hbm_cap_bytes(64),
+                g.hbm_bytes_per_device()
+            );
             let _ = g.hbm_capacity_bytes_per_chip();
             assert_eq!(g.vmem_capacity_bytes_per_core(), g.vmem_capacity_bytes());
             assert_eq!(g.smem_capacity_bytes_per_core(), g.smem_capacity_bytes());

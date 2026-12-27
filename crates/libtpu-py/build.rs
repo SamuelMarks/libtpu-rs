@@ -73,13 +73,18 @@ fn resolve_rustup_gcc_ld_dir() -> Option<PathBuf> {
 /// Returns [`io::Error`] if writing `$OUT_DIR` export manifests fails.
 fn main() -> io::Result<()> {
     println!("cargo:rerun-if-changed=build.rs");
+    println!("cargo:rerun-if-env-changed=CARGO_CFG_TARGET_ARCH");
     println!("cargo:rerun-if-env-changed=CARGO_CFG_TARGET_OS");
     println!("cargo:rerun-if-env-changed=CARGO_LLVM_COV");
     println!("cargo:rerun-if-env-changed=PROFILE");
 
     let out_dir = PathBuf::from(std::env::var("OUT_DIR").unwrap_or_default());
     let (map_path, sym_path, def_path) = write_py_export_manifests(&out_dir)?;
+    let target_arch = std::env::var("CARGO_CFG_TARGET_ARCH").unwrap_or_default();
     let target_os = std::env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
+    if target_os == "emscripten" || target_arch == "wasm32" {
+        return Ok(());
+    }
     let target_env = std::env::var("CARGO_CFG_TARGET_ENV").unwrap_or_default();
     let profile = std::env::var("PROFILE").unwrap_or_default();
     let under_llvm_cov = std::env::var_os("CARGO_LLVM_COV").is_some();

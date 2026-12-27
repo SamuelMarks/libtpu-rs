@@ -1,6 +1,6 @@
 # `libtpu-rs` Benchmarks & Performance Analysis
 
-**Empirical performance, footprint, and capability comparison across two complementary targets in a single binary and Python wheel: (A) Google's official closed-source Cloud TPU runtime (`libtpu==0.0.54`) vs. `libtpu-rs` (`v0.0.54`, `PJRT_Api` `v0.119`) across live multi-framework (`JAX 0.12.1`, `TensorFlow 2.22.0`, `PyTorch 2.15.0 / TorchTPU 0.3.0`) runs on physical Google Cloud TPU silicon — `v4-8` (`PCIe 0x1ae0:0x005e`), `v5litepod-4` (`PCIe 0x1ae0:0x0063`), `v5p-8` (`PCIe 0x1ae0:0x0062`), `v6e-4` (`PCIe 0x1ae0:0x006f`), and 4-generation multi-host optical OCS pod slices (`v4-16`, `v5litepod-16`, `v5p-16`, `v6e-16`) — plus offline `TPU7x` (`Ironwood`, `PCIe 0x1ae0:0x0076`) validation; and (B) `libtpu-rs`'s built-in SIMD-optimised emulated TPU (`VirtualVfioGasketDevice`) on CPUs and Apple Silicon vs. native framework CPU backends (`XLA:CPU`, PyTorch ATen CPU, TensorFlow Eigen/`XLA:CPU`, Keras 3 CPU, and `SGLang`/`vLLM` Pallas serving), intra-host `--xla_tpu_host_isa` SIMD scaling, and pre-quota real-TPU bug detection.**
+**Empirical performance, footprint, and capability comparison across three complementary execution targets from one 17-crate pure-Rust codebase: (A) Google's official closed-source Cloud TPU runtime (`libtpu==0.0.54`) vs. `libtpu-rs` (`v0.0.54`, `PJRT_Api` `v0.119`) across live multi-framework (`JAX 0.12.1`, `TensorFlow 2.22.0`, `PyTorch 2.15.0 / TorchTPU 0.3.0`) runs on physical Google Cloud TPU silicon — `v4-8` (`PCIe 0x1ae0:0x005e`), `v5litepod-4` (`PCIe 0x1ae0:0x0063`), `v5p-8` (`PCIe 0x1ae0:0x0062`), `v6e-4` (`PCIe 0x1ae0:0x006f`), and 4-generation multi-host optical OCS pod slices (`v4-16`, `v5litepod-16`, `v5p-16`, `v6e-16`) — plus offline `TPU7x` (`Ironwood`, `PCIe 0x1ae0:0x0076`) validation; (B) `libtpu-rs`'s built-in SIMD-optimised emulated TPU (`VirtualVfioGasketDevice`) on CPUs and Apple Silicon vs. native framework CPU backends (`XLA:CPU`, PyTorch ATen CPU, TensorFlow Eigen/`XLA:CPU`, Keras 3 CPU, and `SGLang`/`vLLM` Pallas serving), intra-host `--xla_tpu_host_isa` SIMD scaling, and pre-quota real-TPU bug detection; and (C) cross-platform `WebGPU` + `WGSL` (`Metal`, `Vulkan`, `DirectX 12`, Browser `WebGPU`), `@workgroup_size(128, 1, 1)` In-WGSL Raw `DeepSea` VLIW (`jfc`–`iwc`) & `SparseCore` (`V2`/`V3`) Bitstream VM, and `wasm32` `simd128` (`1.62 MiB` Brotli-11 `.wasm.br`) 4-way parity.**
 
 All tables in [Section 5](#5-generated-benchmark-tables-from-real-runs) are deterministically generated from the real-run telemetry embedded near the bottom of this file and are refreshed automatically on reruns via [`scripts/update_benchmarks.py`](scripts/update_benchmarks.py) and [`scripts/experiment_runner.sh`](scripts/experiment_runner.sh).
 
@@ -20,7 +20,7 @@ All tables in [Section 5](#5-generated-benchmark-tables-from-real-runs) are dete
 
 ## 1. Executive Summary: Cloud TPU Silicon & Local CPU / Apple Silicon Regimes
 
-`libtpu-rs` (`v0.0.54`, `PJRT_Api` `v0.119`) operates across two complementary execution targets inside a single binary and Python wheel: **(A) Physical Google Cloud TPU VMs (`v4-8`..`v6e-4` & multi-host optical OCS pods)** compared head-to-head against Google's proprietary `libtpu.so`, and **(B) Local / CI / Non-TPU Hosts (`macOS arm64` Apple Silicon, `Linux aarch64`, `Linux x86_64`, `Windows x86_64`)** where the built-in SIMD-optimised emulated TPU (`VirtualVfioGasketDevice`) is benchmarked un-elided (`--xla_tpu_disable_dead_output_elision=true`) against native framework CPU backends (`XLA:CPU`, PyTorch ATen CPU, TensorFlow Eigen/`XLA:CPU`, Keras 3 CPU) in [Section 5.9](#59-emulated-tpu-on-cpu--apple-silicon-vs-native-framework-cpu-backends--simd-isa-scaling).
+`libtpu-rs` (`v0.0.54`, `PJRT_Api` `v0.119`) operates across three complementary execution targets from one 17-crate pure-Rust workspace: **(A) Physical Google Cloud TPU VMs (`v4-8`..`v6e-4` & multi-host optical OCS pods)** compared head-to-head against Google's proprietary `libtpu.so`, **(B) Local / CI / Non-TPU Hosts (`macOS arm64` Apple Silicon, `Linux aarch64`, `Linux x86_64`, `Windows x86_64`)** where the built-in SIMD-optimised emulated TPU (`VirtualVfioGasketDevice`) is benchmarked un-elided (`--xla_tpu_disable_dead_output_elision=true`) against native framework CPU backends (`XLA:CPU`, PyTorch ATen CPU, TensorFlow Eigen/`XLA:CPU`, Keras 3 CPU) in [Section 5.9](#59-emulated-tpu-on-cpu--apple-silicon-vs-native-framework-cpu-backends--simd-isa-scaling), and **(C) Browser `WebGPU` + `WGSL`, Native `wgpu` GPUs (`Metal`, `Vulkan`, `DirectX 12`), `Pyodide`, `WASI` (`wasip1`/`wasip2`) & `wasm32` `simd128`** via leaf-isolated `libtpu-wgpu` and `libtpu-web` (`0`-byte impact on native `libtpu.so` / `libtpu.dylib`, **`1.62 MiB`** Brotli-11 `.wasm.br`, **`2,334–3,112 GFLOP/s`** fused WGSL contractions, **`3.20x`–`4.07x`** `WasmSimd128` speedup over `ScalarPortable`, and **`Max |Δ| <= 5.96e-07 <= 1.0e-06`** 4-way parity in [Section 5.10](#510-cross-platform-webgpu--wgsl-in-wgsl-raw-deepsea-vliw-bitstream-vm--wasmsimd128-parity)).
 
 - **Regime B — Emulated TPU on CPUs & Apple Silicon vs. Native Framework CPU Backends (`25 / 25` [`100.0%`] wins, `8.70x` Category 1–4 warm geomean across `23 / 23` framework workloads, `97.64x` Pallas Mosaic, `135.81x`–`146.37x` probed `SparseCore`, `9.99x`–`24.21x` intra-host SIMD scaling, and `5 / 5` pre-quota real-TPU bug catchers; [Section 5.9](#59-emulated-tpu-on-cpu--apple-silicon-vs-native-framework-cpu-backends--simd-isa-scaling))**: Because TPU compilers lower graphs ahead-of-time into static-shape cache-blocked tiles, cast-folded `BF16` / `FP8` / `MXFP4` panels (`PackedPanelCache` + P-core `QOS_CLASS_USER_INTERACTIVE` workspace-cached lock-free SPMD Apple AMX `BNNSMatMul` [`64`-row `BF16` worker strips] / ARMv8.6 `8x16` & skinny-`M` `4x16` `BFMMLA` + `Aarch64Neon` skinny-`M` / Intel `32x32x32` `AMX-BF16` / `AVX-512_BF16` + `NEON` `vqtbl4q_u8` & `AVX-512 VBMI` `vpermi2b` LUTs), native Pallas Mosaic container kernels (`interpret=False`), vectorized SIMD forward & backward online-softmax `FlashAttention` + Pallas Ragged Paged KV-Cache decode, branchless degree-6 Cody-Waite `ExpF32` fused DAG strips, SIMD VM arithmetic strips + direct recycled HBM slab GEMM outputs, zero-staging host-pointer donated (`ZeroCopyMutableAligned64B`) & hash-probed deferred-sub-gather `SparseCore` updates, direct zero-copy `PrivateUse1` `F32` pointer forwarding, and balanced virtual-mesh worker sub-teams (`SpmdWorkerSubteamScope`), `libtpu-rs` wins **all `25 / 25` (`100.0%`) un-elided CPU differential workloads** with an **`8.70x` geomean warm speedup** across the `23` Category 1–4 framework workloads on Apple Silicon (`Darwin arm64`, `aarch64_neon_bf16`): **`97.64x` faster** native `interpret=False` Pallas Mosaic (`0.24 ms` vs. `23.71 ms` `XLA:CPU` `interpret=True`), **`1.72x` faster** vectorized forward + backward GQA `FlashAttention` (`9.12 ms` vs. `15.66 ms`, `Max |Δ| = 3.02e-08`), **`3.03x`–`3.80x` faster** `JAX` `BF16` (`1.51–9.85 ms`, `1,423–1,743 GFLOP/s`), **`2.73x`–`3.27x` faster** `JAX` `FP8 E4M3` (`1,493–1,739 GFLOP/s`), **`4.67x`–`4.73x` faster** `TPU7x` Ironwood `MXFP4`/`MXFP8` block-scaled GEMMs (`1,219–1,264 GFLOP/s`), **`3.03x` faster** `JAX` `F32` `1024x1024` (`1.26 ms`, `1,708 GFLOP/s`), **`135.81x` faster** probed (`0.05 ms` vs. `7.24 ms`) & **`1.22x` faster** zero-copy donated (`0.04 ms` vs. `0.05 ms`) `1M`-row `SparseCore` Adagrad, **`1.58x` faster** 4-chip `3D` Megatron TP `shard_map` (`14.89 ms` vs. `23.56 ms`), **`378.77x`–`898.09x` faster** `PyTorch` `BF16` GEMMs & `SDPA + RMSNorm + SwiGLU` training steps (`1.08–9.91 ms`, up to `1,734–4,478 GFLOP/s`) + **`1.58x` faster** `PyTorch` `F32` `1024x1024` (`1.23 ms` vs. `1.94 ms`, `1,753 GFLOP/s`), **`2.44x`–`146.37x` faster** `TensorFlow` `BF16`/`F32`/`TPUStrategy`/`TPUEmbedding`, **`2.07x`–`2.58x` faster** `Keras 3` `bfloat16` & 4-chip `ModelParallel`, and **`1.78x` faster `TTFT` prefill (`19,723.2` vs. `11,063.4 tok/s`) + `3.28x` faster Pallas Ragged Paged KV-Cache `ITL` decode (`302.6` vs. `92.1 tok/s`, `8.66x` faster cold)** — while deterministically catching **`5 / 5`** real-TPU failure modes locally (`PJRT_CODE_8` HBM quota overflow via `--xla_tpu_emulated_hbm_limit_mib`, `PJRT_CODE_3` `shard_map` collective mismatch, `PJRT_CODE_11` paged-KV block-table bounds, `PJRT_CODE_9` use-after-donation, and `BF16`/`FP8` VPU denormal `ftz`) before touching Cloud TPU quota. **Scientific boundaries**: physical Cloud TPU `MXU` silicon (`197–918+ TFLOP/s` per chip) remains `~100x+` higher dense throughput than any single host CPU, and dedicated local GPU/Metal plugins (`MLX`, `jax-mps`, `vllm-metal`, `torch.device("mps")`, CUDA) offer higher raw local memory bandwidth on GPU-native codepaths, whereas `libtpu-rs` uniquely executes unmodified TPU stacks (`SGLang-JAX`, `SGLang-TorchTPU`, `vLLM-JAX`, `vLLM-TorchTPU`, `MaxText`, `Tunix`, `Tokamax`, `TorchTPU`, `TPUStrategy`/`TPUEmbedding`) on any CPU or laptop via `eval "$(python3 -m libtpu --print-env ...)"` with zero code changes.
 
@@ -55,6 +55,8 @@ Every number in this document comes from reproducible automated harnesses in [`s
    - Continuously enforces hard CI budgets on bundled drop-in Linux `abi3-py39` wheel size (**`<= 16.0 MiB`**; standalone `_C` `abi3-py39` wheel **`<= 4.75 MiB`**), stripped Linux `libtpu.so` size (**`<= 17.50 MiB`**), stripped macOS `libtpu.dylib` size (**`<= 13.25 MiB`** across manifest & release CI gates), `/dev/accel*` & `/dev/vfio/*` BAR VMAs (**`<= 2` per chip**), offline AOT `PJRT_Executable_Serialize` corpus coverage (**`80 / 80` across `v2`–`v7x` at `<= 290 B`**), local cold-compile latency (**`<= 0.30 ms` median and `<= 0.50 ms` max single compile**), warm microbenchmark latencies (`elem_fma_4096_f32 < 0.020 ms`, `reduce_sum_1024x1024_f32 < 0.45 ms`, **`>= 750 GFLOP/s` `f32` & `>= 1,250 GFLOP/s` `bf16` on `arm64`**, and **`>= 250 GFLOP/s` `f32` & `>= 500 GFLOP/s` `bf16` on Cloud `x86_64`** `1024x1024` GEMM), `107 / 107` differential parity (**uniform `Max |Δ| <= 1.0e-06` across all `4 / 4` Cloud TPU generations [`v4-8`, `v5litepod-4`, `v5p-8`, and `v6e-4`; `<= 9.50e-07` measured]**, plus `0.00e+00` on offline `v7x`), **every single workload (`107 / 107`) achieving `>= 5.00x` cold speedup (`>= 6.50x` cold geomean) AND `>= 1.15x` warm speedup (`428 / 428` cold & warm wins) across all `4 / 4` `matrix_generations` SKUs**, **`3 / 3` default framework cold (`>= 1.25x`) & warm (`>= 1.10x`) speedups within `Max |Δ loss| <= 5.0e-06`**, **`36 / 36` (`100%`) LLM training parity (`max_loss_abs_delta <= 5.0e-06`) & `36 / 36` cold speedups (`>= 1.40x`) + `12 / 12` `TorchTPU` & `12 / 12` `TensorFlow` warm speedups (`>= 1.01x`) with `<= 250.0 ms` `JAX` and `<= 1,050.0 ms` `TorchTPU` cold compile budgets across `--llm-hidden-dim={4096,8192,16384}`**, **`0.0 < rs_warm_ms < 1.0 ms`, `>= 1.15x` warm speedup & `Max |Δ| <= 1.0e-09` across all `4 / 4` SKUs in Table 5.7B**, **`>= 8` pod collective rows (`64` live rows across 4 pod SKUs) with `>= 1.10x` cold AND warm speedups across `64 / 64` rows & `Max |Δ| <= 1.0e-06` + verified link-fault bypass in Table 5.8**, and **Section 5.9 Emulated-TPU CPU budgets (`>= 18` intra-host `--xla_tpu_host_isa` scaling rows with `>= 8.0x` `1024x1024` `bf16` SIMD scaling over `scalar_portable`, `25 / 25` [`100%`] differential workload parity & `>= 1.15x` per-row warm speedups across `JAX`/`PyTorch`/`TensorFlow`/`Keras 3`/Serving, `>= 7.50x` Category 1–4 geomean speedup [`8.70x` measured], and `5 / 5` pre-quota real-TPU bug-catcher passes)**.
 5. **Local 25-Workload Un-Elided Emulated-TPU vs. Native Framework CPU Differential, 18-Row Intra-Host SIMD Scaling & 5-Check Pre-Quota Bug-Detection Suite ([`scripts/virtual_tpu_cpu_benchmarks.py`](scripts/virtual_tpu_cpu_benchmarks.py) & [`scripts/emulated_tpu_benchmark_tables.py`](scripts/emulated_tpu_benchmark_tables.py), [Section 5.9](#59-emulated-tpu-on-cpu--apple-silicon-vs-native-framework-cpu-backends--simd-isa-scaling))**:
    - Executes every `(workload, backend)` pair in its own isolated child process with `--xla_tpu_disable_dead_output_elision=true` (eliminating dead-output elision and cross-backend BLAS / Rayon / `GemmWorkerPool` spin-pool interference), computes `float64` NumPy reference parity checks strictly *after* timed warm loops, pre-quantizes `FP8` inputs onto the `F8E4M3FN` grid so both backends contract identical operands, sweeps `--xla_tpu_host_isa` across `scalar_portable` -> `aarch64_neon` -> `aarch64_neon_bf16` (or `x86_avx2_fma` -> `x86_avx512_*` -> `x86_amx_bf16`) on the exact same physical CPU ([Table 5.9A](#table-59a--intra-host---xla_tpu_host_isa-simd-micro-kernel-scaling)), benchmarks `23` Category 1–4 workloads across `JAX 0.12.1`, `PyTorch`, `TensorFlow`, and `Keras 3` ([Table 5.9B](#table-59b--head-to-head-un-elided-emulated-tpu-vs-native-framework-cpu-backends-jax-pytorch-tensorflow-keras-3)) plus `2` `SGLang`/`vLLM` `2,2,1` prefill (`TTFT`) and Pallas Ragged Paged KV-Cache decode (`ITL`) serving stages ([Table 5.9C](#table-59c--sglang--vllm--maxtext-tpu-serving-pipeline-on-cpu--apple-silicon--pre-quota-bug-detection-verification)), and verifies all `5 / 5` pre-quota real-TPU fault catchers (`PJRT_CODE_8`, `PJRT_CODE_3`, `PJRT_CODE_11`, `PJRT_CODE_9`, and `VPU_BF16_FP8_FTZ_VERIFIED`).
+6. **Cross-Platform `WebGPU` / `WGSL`, `@workgroup_size(128, 1, 1)` In-WGSL Raw `DeepSea` VLIW Bitstream VM & `WasmSimd128` 4-Way Parity Suite ([`crates/libtpu-wgpu/tests/wgsl_differential_parity.rs`](crates/libtpu-wgpu/tests/wgsl_differential_parity.rs), [`scripts/web_wgsl_benchmark_tables.py`](scripts/web_wgsl_benchmark_tables.py) & [`scripts/_pre_commit_wasm.py`](scripts/_pre_commit_wasm.py), [Section 5.10](#510-cross-platform-webgpu--wgsl-in-wgsl-raw-deepsea-vliw-bitstream-vm--wasmsimd128-parity))**:
+   - Validates 4-way numerical parity (`Max |Δ| <= 5.96e-07 <= 1.0e-06`) across **(a)** ahead-of-time fused `WGSL` `@compute` kernels (`WgslDispatchMode::FusedStructuredKernels`), **(b)** the `@workgroup_size(128, 1, 1)` In-WGSL Raw Binary `DeepSea` VLIW (`jfc`–`iwc`) & `SparseCore` (`V2`/`V3`) Bitstream VM (`WgslDispatchMode::RawVliwBitstreamVm`, verifying `HighwayHash64` tags in-shader and `32`-B `HardwareTraceRingRecord` emission across all `6 / 6` binary ISA codecs in [Table 5.10B](#table-510b--workgroup_size128-1-1-in-wgsl-raw-deepsea-vliw--sparsecore-bitstream-vm-parity)), **(c)** `SimdIsaLevel::WasmSimd128` (`3.20x`–`4.07x` over `ScalarPortable`), and **(d)** native host `VirtualVfioGasketDevice` ([Table 5.10A](#table-510a--4-way-wgputpuhal-fused-wgsl--raw-vliw-vm--wasmsimd128-parity)), while enforcing `libtpu_web.wasm.br <= 6.00 MiB` (**`1.62 MiB`** / `1,699,887` B measured with all `741` `.proto` descriptors and `194,929` CSRs intact).
 
 ---
 
@@ -72,9 +74,10 @@ Across the full 107-workload JAX `0.12.1` suite ([Tables 5.2](#52-live-cloud-tpu
 
 ### 3.2 Binary Size, Drop-In Multi-Platform Wheel Packaging, Kernel VMA Pressure & AOT Wire Footprint
 
-Google's official `libtpu` (`0.0.54`) links the monolithic C++/LLVM/XLA-TPU/MegaScale/TensorFlow stack into a `447.46 MiB` (`469,198,656` B / `469.20 MB`) shared object. `libtpu-rs` compiles the complete 15-crate Pure-Rust workspace (`codegen-units = 1`, `strip = "symbols"`, `opt-level = "z"` across `libtpu-hal`/FFI/protobuf reflection crates in [`Cargo.toml`](Cargo.toml), shared non-generic `#[cold] #[inline(never)]` FFI status-marshaling trampolines in [`pjrt_helpers.rs`](crates/libtpu-c-api/src/pjrt_helpers.rs), compile-only `source_code_info` and redundant default `lowerCamelCase` `FieldDescriptorProto::json_name` stripping prior to Brotli quality-`11` [`lgwin=24`] `FileDescriptorSet` compression across all `741` `.proto` schemas + synthesized `protodesc_cold_293_catalog()` + `generated_proto_message_names.txt.br` + `#[cfg(test)]`-gated `ALL_GENERATED_PROTO_BIJECTION` in [`crates/libtpu-proto/build.rs`](crates/libtpu-proto/build.rs) & [`descriptor.rs`](crates/libtpu-proto/src/descriptor.rs), single-archive Brotli-11 `chip_configs_pack.bin.br` lazily decoded via `OnceLock` across all `39` runtime-ABI & chip-config blobs in [`crates/libtpu-core/build.rs`](crates/libtpu-core/build.rs) & [`chip_config.rs`](crates/libtpu-core/src/hal/chip_config.rs), relocation-free 28-byte-record Brotli-11 `csr_catalog_table.bin.br` across all `194,929` unique CSR descriptors and `2,542` named MMIO registers in [`csr_bitfield_catalog.rs`](crates/libtpu-hal/src/registers/csr_bitfield_catalog.rs), deduplicated `512`-byte `FP8 -> BF16` `.rodata` tables, bit-packed DeepSea `jfc`–`iwc` ISA codec tables, and explicit linker export-list version scripts `libtpu_exports.map` / `.sym` / `.def` with `-Wl,--exclude-libs,ALL`, `--gc-sections`, and `--strip-all` / `-dead_strip`) into a fraction of that footprint ([Table 5.1](#51-binary-wheel-kernel-vma--peak-throughput-footprint)):
+Google's official `libtpu` (`0.0.54`) links the monolithic C++/LLVM/XLA-TPU/MegaScale/TensorFlow stack into a `447.46 MiB` (`469,198,656` B / `469.20 MB`) shared object. `libtpu-rs` compiles the complete 17-crate Pure-Rust workspace (`codegen-units = 1`, `strip = "symbols"`, `opt-level = "z"` across `libtpu-hal`/FFI/protobuf reflection/`libtpu-web` crates in [`Cargo.toml`](Cargo.toml), shared non-generic `#[cold] #[inline(never)]` FFI status-marshaling trampolines in [`pjrt_helpers.rs`](crates/libtpu-c-api/src/pjrt_helpers.rs), compile-only `source_code_info` and redundant default `lowerCamelCase` `FieldDescriptorProto::json_name` stripping prior to Brotli quality-`11` [`lgwin=24`] `FileDescriptorSet` compression across all `741` `.proto` schemas + synthesized `protodesc_cold_293_catalog()` + `generated_proto_message_names.txt.br` + `#[cfg(test)]`-gated `ALL_GENERATED_PROTO_BIJECTION` in [`crates/libtpu-proto/build.rs`](crates/libtpu-proto/build.rs) & [`descriptor.rs`](crates/libtpu-proto/src/descriptor.rs), single-archive Brotli-11 `chip_configs_pack.bin.br` lazily decoded via `OnceLock` across all `39` runtime-ABI & chip-config blobs in [`crates/libtpu-core/build.rs`](crates/libtpu-core/build.rs) & [`chip_config.rs`](crates/libtpu-core/src/hal/chip_config.rs), relocation-free 28-byte-record Brotli-11 `csr_catalog_table.bin.br` across all `194,929` unique CSR descriptors and `2,542` named MMIO registers in [`csr_bitfield_catalog.rs`](crates/libtpu-hal/src/registers/csr_bitfield_catalog.rs), deduplicated `512`-byte `FP8 -> BF16` `.rodata` tables, bit-packed DeepSea `jfc`–`iwc` ISA codec tables, and explicit linker export-list version scripts `libtpu_exports.map` / `.sym` / `.def` with `-Wl,--exclude-libs,ALL`, `--gc-sections`, and `--strip-all` / `-dead_strip`) into a fraction of that footprint ([Table 5.1](#51-binary-wheel-kernel-vma--peak-throughput-footprint)):
 
-- **`27.74x`–`38.61x` Smaller Stripped Shared Library**: Stripped Linux `x86_64` `libtpu.so` is **`16.13 MiB`** (`16,915,296` B, guarded at **`<= 17.50 MiB`**) vs. `447.46 MiB` (`469,198,656` B); stripped macOS `arm64` `libtpu.dylib` (`strip -x`) is **`11.59 MiB`** (`12,151,600` B, guarded at **`<= 13.25 MiB`**).
+- **`27.74x`–`38.61x` Smaller Stripped Shared Library (`0`-Byte Web/GPU Crate Impact)**: Stripped Linux `x86_64` `libtpu.so` is **`16.13 MiB`** (`16,915,296` B, guarded at **`<= 17.50 MiB`**) vs. `447.46 MiB` (`469,198,656` B); stripped macOS `arm64` `libtpu.dylib` (`strip -x`) is **`11.59 MiB`** (`12,151,600` B, guarded at **`<= 13.25 MiB`**), with `wgpu` and `wasm-bindgen` strictly isolated to leaf crates `libtpu-wgpu` and `libtpu-web` outside `libtpu-c-api`'s dependency cone.
+- **`82.84x` Smaller Full-Parity WebAssembly SDK (`1.62 MiB` Brotli-11 `.wasm.br`)**: Compiling [`crates/libtpu-web`](crates/libtpu-web/) (`wasm32-unknown-unknown` `+simd128`, `opt-level = "z"`) packs the full MLIR/VHLO/StableHLO/Shardy/Mosaic compiler, dual `WGSL` compute engine, `VirtualVfioGasketDevice`, all `741` `.proto` descriptors, and all `194,929` CSR descriptors into **`1.62 MiB`** (`1,699,887` B Brotli-11, `9.07–9.08 MiB` raw `.wasm`, guarded at **`<= 6.00 MiB`**).
 - **`10.22x` Smaller Bundled Drop-In Linux Wheel (`13.13 MiB` Full Bundle / `4.11 MiB` `_C`-Only) with `manylinux_2_28`, Universal `abi3-py39` & PEP 703 Free-Threaded Coverage**: Building via `pip wheel .` ([`scripts/maturin_backend.py`](scripts/maturin_backend.py)) produces a standalone **`13.13 MiB`** (`13,769,382` B, guarded at **`<= 16.0 MiB`**) universal `abi3-py39` drop-in wheel bundling `libtpu/libtpu.so`, `libtpu/sdk.so` (`11.83 MiB` / `12,402,040` B), `libtpu/_C.abi3.so`, and `libtpu/sdk/*.py` (`4.11 MiB` / `4,313,625` B, guarded at **`<= 4.75 MiB`** when packaging `_C.abi3.so` standalone via `maturin build`) vs. `134.26 MiB` (`140,776,734` B) per CPython minor version of Google's wheel — with [`.github/workflows/release.yml`](.github/workflows/release.yml) targeting `manylinux_2_28_{x86_64,aarch64}`, `macosx_14_0_arm64`, and `win_amd64` `abi3-py39` wheels (serving CPython `3.9`–`3.15`) alongside dedicated PEP 703 free-threaded `cp314t` and `cp315t` (`Py_MOD_GIL_NOT_USED`) wheels (`~72x` smaller than `~940 MiB` across 7 separate interpreter wheels).
 - **`4.00x` Fewer Kernel BAR VMAs & Deterministic `active_client_leases` Release**: Live `/proc/self/maps` verification across `v4-8`, `v5litepod-4`, `v5p-8`, and `v6e-4` Cloud TPU VMs confirms official `libtpu.so` maps **`32` `rw-p` BAR2 VMAs** (`8` mappings per chip), whereas `libtpu-rs` maps **`8` BAR apertures** (`1` BAR0 + `1` pinned BAR2 window per chip, guarded at `<= 2` VMAs/chip) and tracks explicit `active_client_leases` on `LinuxDeviceHal` so `PJRT_Client_Destroy` / `TpuClient.close()` immediately releases `/dev/accel0..3` and `/dev/vfio/*` descriptors (`0 -> 1 -> 0` `is_device_owned`) across consecutive `JAX -> TensorFlow -> TorchTPU` runs even before Python GC collects derived buffer handles.
 - **`119.6x`–`157.2x` Smaller Serialized AOT Executables & `80 / 80` Offline `v2`–`v7x` Corpus**: On the 80-case AOT compilation corpus ([`scripts/differential_oracle.py`](scripts/differential_oracle.py)), `libtpu-rs` compiles all **`80 / 80` cases** across all 8 TPU generations (`v2`–`v7x`, including `TPU7x` Ironwood `FP4`/`MXFP8` block-scaled contractions) into **`257–262` B** compact wire payloads (`<= 290` B budget, plus full wire-exact `xla.TpuExecutableProto` / `tpu.TpuCoreProgramProto` round-trip deserialization), whereas official `libtpu` emits `31,334–40,400` B blobs (`6 / 80` offline) and rejects `TPU7x` topology creation without physical hardware.
@@ -87,7 +90,7 @@ Google's official `libtpu` (`0.0.54`) links the monolithic C++/LLVM/XLA-TPU/Mega
 
 ### 3.4 Memory Safety, Strong Typing, `<= 2,000`-LoC Modularity, Export-Manifest Hygiene & 100% Verification Gates
 
-Every `#[unsafe(no_mangle)] pub unsafe extern "C"` entrypoint across `libtpu-c-api` (`547` FFI functions — including all `75` Google `libtpu.so` `.dynsym` functions / `79` ABI-gated dynamic symbols and `70` `libtpu_rs_*` C11/C++/Python exports including `libtpu_rs_query_host_simd_capabilities` and `libtpu_rs_merge_multihost_xspace` — enforced at link time via cross-platform export manifests that strip all internal Rust/dependency symbols) and `libtpu-py` (`3` `PyInit_*` initializers) is guarded by `ffi_catch_unwind`. Kernel VFIO/Gasket descriptors, BAR0/BAR2/GCSR offsets, physical HBM & IOVA addresses, DeepSea VLIW bundle words, PCIe ACS capability flags, NVMe P2PDMA CMB offsets, `.safetensors` byte spans, `io_uring` queue modes, register/AMX/BFMMLA tile geometries, cast-fold precision provenance (`DotOperandCastFoldKind`), skinny-`M` decode thresholds (`DecodeSkinnyRowCount`), paged-KV block sizes (`PagedKvBlockSizeTokens`), virtual SPMD sub-team budgets (`VirtualSpmdShardCount`, `SubteamThreadsPerVirtualChip`), emulated HBM quota caps (`EmulatedHbmQuotaBytes`), zero-copy donated host-alias policies (`DonatedHostAliasPolicy`), indexed dirty-row `SparseCore` SG-DMA batch caps (`SparseCoreSgDmaBatchCap`), multi-rack optical OCS rack coordinates (`OcsRackCoordinate`), signed HIB firmware digests, `TPU7x` `E8M0` shared block exponents & `FP4` nibble pairs, PTP/OCS clock offsets, `SPMEM` bank masks, NUMA node masks, optical OCS / SerDes lock flags, and whole-step buffer-donation pairs use strongly-typed `#[repr(transparent)]` domain newtypes and `bitflags!` under maximum Clippy lints (`all`/`pedantic`/`nursery`/`cargo` + numeric cast lints = `deny`, root [`clippy.toml`](clippy.toml) `too-many-lines-threshold = 150` / `cognitive-complexity-threshold = 30`, and pure-Rust [`workspace_file_line_limits.rs`](crates/libtpu-types/tests/workspace_file_line_limits.rs) enforcing `<= 2,000` LoC across all `579` `.rs` files and `.py` modules). The workspace forbids `.unwrap()`, `.expect()`, `panic!()`, `todo!()`, `unimplemented!()`, `unreachable!()`, `#[allow(clippy::indexing_slicing)]`, `anyhow`, and `thiserror` — routing every fallible operation through a single unified `202`-variant `derive_more` [`LibTpuError`](crates/libtpu-types/src/error.rs) enum (`size_of::<LibTpuError>() <= 96`) — and enforces **`100.00%` documentation coverage** across Rust, Python, and C11/C++20 Doxygen items (`137,516 / 137,516` items) and **`100.00%` function, line, and branch test coverage** across Rust (`145,615 / 145,615` lines, `10,567 / 10,567` functions, `22,868 / 22,868` branches), Python (`13,135 / 13,135` statements, `3,722 / 3,722` branches), and C11/C++20 (`2,246 / 2,246` lines, `170 / 170` branches under `AddressSanitizer` + `UndefinedBehaviorSanitizer`).
+Every `#[unsafe(no_mangle)] pub unsafe extern "C"` entrypoint across `libtpu-c-api` (`548` FFI functions — including all `75` Google `libtpu.so` `.dynsym` functions / `79` ABI-gated dynamic symbols and `71` `libtpu_rs_*` C11/C++/Python exports including `libtpu_rs_query_host_simd_capabilities`, `libtpu_rs_merge_multihost_xspace`, and `libtpu_rs_lower_hlo_to_wgsl_bundle_proto` — enforced at link time via cross-platform export manifests that strip all internal Rust/dependency symbols) and `libtpu-py` (`3` `PyInit_*` initializers) is guarded by `ffi_catch_unwind` (with every `#[wasm_bindgen]` entrypoint returning structured `Result<T, JsValue>` payloads). Kernel VFIO/Gasket descriptors, BAR0/BAR2/GCSR offsets, physical HBM & IOVA addresses, DeepSea VLIW bundle words, PCIe ACS capability flags, NVMe P2PDMA CMB offsets, `.safetensors` byte spans, `io_uring` queue modes, register/AMX/BFMMLA/WGSL workgroup geometries (`WgslWorkgroupSize`, `WgslWorkgroupVmemBytes`, `WgslShaderBlake3Digest`, `WgpuStorageBufferHandle`, `WgpuAdapterFeatureMask`, `WasmWorkerShardCount`), cast-fold precision provenance (`DotOperandCastFoldKind`), skinny-`M` decode thresholds (`DecodeSkinnyRowCount`), paged-KV block sizes (`PagedKvBlockSizeTokens`), virtual SPMD sub-team budgets (`VirtualSpmdShardCount`, `SubteamThreadsPerVirtualChip`), emulated HBM quota caps (`EmulatedHbmQuotaBytes`), zero-copy donated host-alias policies (`DonatedHostAliasPolicy`), indexed dirty-row `SparseCore` SG-DMA batch caps (`SparseCoreSgDmaBatchCap`), multi-rack optical OCS rack coordinates (`OcsRackCoordinate`), signed HIB firmware digests, `TPU7x` `E8M0` shared block exponents & `FP4` nibble pairs, PTP/OCS clock offsets, `SPMEM` bank masks, NUMA node masks, optical OCS / SerDes lock flags, and whole-step buffer-donation pairs use strongly-typed `#[repr(transparent)]` domain newtypes and `bitflags!` under maximum Clippy lints (`all`/`pedantic`/`nursery`/`cargo` + numeric cast lints = `deny`, root [`clippy.toml`](clippy.toml) `too-many-lines-threshold = 150` / `cognitive-complexity-threshold = 30`, and pure-Rust [`workspace_file_line_limits.rs`](crates/libtpu-types/tests/workspace_file_line_limits.rs) enforcing `<= 2,000` LoC across all `615` `.rs` files and `.py` modules). The workspace forbids `.unwrap()`, `.expect()`, `panic!()`, `todo!()`, `unimplemented!()`, `unreachable!()`, `#[allow(clippy::indexing_slicing)]`, `anyhow`, and `thiserror` — routing every fallible operation through a single unified `207`-variant `derive_more` [`LibTpuError`](crates/libtpu-types/src/error.rs) enum (`size_of::<LibTpuError>() <= 96`) — and enforces **`100.00%` documentation coverage** across Rust, Python, and C11/C++20 Doxygen items (`139,053 / 139,053` items: `131,202` Rust, `4,856` Python, `2,995` C11/C++20, plus strict `tsc --noEmit` JSDoc) and **`100.00%` function, line, and branch test coverage** across Rust (`153,443 / 153,443` lines, `11,050 / 11,050` functions, `23,534 / 23,534` branches), Python (`13,510 / 13,510` statements, `3,830 / 3,830` branches across `111` tests), and C11/C++20 (`2,271 / 2,271` lines, `293 / 293` functions, `172 / 172` branches, `593 / 593` regions under `AddressSanitizer` + `UndefinedBehaviorSanitizer`).
 
 ### 3.5 Drop-In CPU & Apple Silicon Acceleration vs. Native Framework CPU Backends (`25 / 25` [`100%`] Wins, `8.70x` Geomean, `97.64x` Pallas Mosaic, `135.81x`–`146.37x` `SparseCore` & `5 / 5` Pre-Quota Bug Catchers)
 
@@ -96,6 +99,13 @@ Across the 25-workload un-elided (`--xla_tpu_disable_dead_output_elision=true`) 
 - **Cast-Folded Narrow-Precision Contractions (`BF16`, `FP8`, `TPU7x` `MXFP4` & `MXFP8`), P-Core Workspace-Cached Lock-Free Apple AMX Strips, Direct `PrivateUse1` `F32` Forwarding & Stationary `PackedPanelCache` Reuse (`2.73x`–`4.73x` vs. `XLA:CPU`, `1.58x`–`898.09x` vs. PyTorch CPU)**: `fold_narrow_precision_casts_into_dot_general` ([`cast_epilogue_folding.rs`](crates/libtpu-core/src/compiler/middle_end/dag_fusion/cast_epilogue_folding.rs)) folds `Convert({F32, F8E4M3FN, F8E5M2} -> BF16/F32)` directly into `DotGeneral` (`DotOperandCastFoldKind`), caching stationary weight panels in [`PackedPanelCache`](crates/libtpu-core/src/hal/emulator/tiled_gemm/isa_feature_probe.rs), forwarding contiguous `PrivateUse1`/DLPack `F32` pointers without intermediate H2D slab copies (`DonatedHostAliasPolicy::DirectPrivateUse1ReadOnlyView`), writing `>= 262,144`-element `F32` GEMM outputs directly into recycled HBM slabs ([`typed_dot_ternary_exec.rs`](crates/libtpu-core/src/hal/vm/typed_dot_ternary_exec.rs)), promoting calling threads to `QOS_CLASS_USER_INTERACTIVE` (`ensure_calling_thread_apple_pcore_qos`) with cached `APPLE_AMX_WS_SIZE_CACHE` workspace queries and lock-free `64`-row `GemmWorkerPool` `BF16` `BNNSMatMul` strips ([`bnns_accelerate.rs`](crates/libtpu-core/src/hal/emulator/tiled_gemm/bnns_accelerate.rs)), and expanding `FP8`/`MXFP4` blocks in L1 registers via `NEON` `vqtbl4q_u8` / `AVX-512 VBMI` `vpermi2b` LUTs plus ARMv8.6 `8x16` `BFMMLA` / Intel `32x32x32` `AMX-BF16` — outperforming `XLA:CPU` by **`3.03x`–`3.80x` on `BF16` (`1.51 ms` vs. `4.57 ms` at `1024^3`; `9.85 ms` vs. `37.46 ms`, `1,743.3 GFLOP/s` at `2048^3`), `2.73x`–`3.27x` on `FP8 E4M3` (`1.44 ms` vs. `4.71 ms`; `1,739.4 GFLOP/s` at `2048^3`), `4.67x`–`4.73x` on `TPU7x` Ironwood `MXFP4`/`MXFP8` (`1.70–1.76 ms` vs. `8.04–8.22 ms`), and `3.03x` on `F32` `1024^3` (`1.26 ms` vs. `3.82 ms`, `1,707.5 GFLOP/s`)**, while beating PyTorch CPU across both `BF16` (**`378.77x`–`898.09x`**, `1.73 ms` vs. `683.24 ms` at `1024^3`; `9.91 ms` vs. `8,900.49 ms`, `1,733.5 GFLOP/s` at `2048^3`) and `F32` (**`1.58x`**, `1.23 ms` vs. `1.94 ms`, `1,752.9 GFLOP/s`) and accelerating `TensorFlow` (`2.44x`–`4.59x`) and `Keras 3` `bfloat16` (`2.07x`–`2.58x`).
 - **Native `interpret=False` Pallas Mosaic (`97.64x`), Vectorized SIMD Forward + Backward `FlashAttention` (`1.72x`) & Ragged Paged KV-Cache Serving (`3.28x` `ITL` Decode, `8.66x` Cold)**: Because `XLA:CPU` rejects TPU Pallas Mosaic (`tpu.custom_call`) under `interpret=False` and forces slow Python-loop `interpret=True` execution (`23.71 ms`), `libtpu-rs` lowers Pallas Mosaic containers natively ([`mosaic_container.rs`](crates/libtpu-core/src/compiler/mlir_bytecode/llvm_v6/mosaic_container.rs)) into `0.24 ms` SIMD tile kernels (**`97.64x` faster**, `Max |Δ| = 7.95e-08`), vectorizes streaming `(K_block, V_block)` `FlashAttention` backward `dQ`/`dK`/`dV` tile recomputation across `GemmWorkerPool` ([`attention_bwd_tiles.rs`](crates/libtpu-core/src/hal/emulator/flash_attention/attention_bwd_tiles.rs): **`9.12 ms` vs. `15.66 ms` `XLA:CPU` = `1.72x` faster warm, `2.22x` faster cold**, `Max |Δ| = 3.02e-08`), and executes Pallas Ragged Paged KV-Cache decode ([`paged_kv_decode.rs`](crates/libtpu-core/src/hal/emulator/flash_attention/paged_kv_decode.rs) + skinny-`M` [`skinny_strided_gemm.rs`](crates/libtpu-core/src/hal/emulator/tiled_gemm/skinny_strided_gemm.rs)) at **`302.6 tok/s` (`13.22 ms` vs. `43.42 ms` = `3.28x` faster `ITL` decode, `15.79 ms` vs. `136.79 ms` = `8.66x` faster cold)** alongside **`19,723.2 tok/s` (`51.92 ms` vs. `92.56 ms` = `1.78x` faster `TTFT` prefill)** on a virtual `2,2,1` `BF16+FP8` mesh ([Table 5.9C](#table-59c--sglang--vllm--maxtext-tpu-serving-pipeline-on-cpu--apple-silicon--pre-quota-bug-detection-verification)).
 - **Hash-Probed Deferred-Sub-Gather (`135.81x`–`146.37x`) & Zero-Staging Donated (`1.22x`) `SparseCore` Updates, SIMD Strip VM Arithmetic, Balanced Virtual-Mesh `3D` Megatron TP (`1.58x`) & Pre-Quota Real-TPU Bug Detection (`5 / 5`)**: Vectorized `16`-wide `NEON`/`AVX-512` `SparseCore` Adagrad updates ([`sparsecore_linalg_eval.rs`](crates/libtpu-core/src/hal/eval/sparsecore_linalg_eval.rs), [`donated_adagrad.rs`](crates/libtpu-core/src/hal/emulator/core_engine/donated_adagrad.rs)) paired with hash-indexed probe filtering and self-probed `SparseCoreEmbeddingUpdateFused` deferred sub-gathers ([`sparsecore_borrowed_plan.rs`](crates/libtpu-core/src/hal/vm/sparsecore_borrowed_plan.rs)) plus `DonatedHostAliasPolicy::ZeroCopyMutableAligned64B` execute `1,000,000 x 16` (`4,096` active IDs) lookups/updates in **`0.05 ms` vs. `7.24 ms` (`135.81x`) probed and `0.04 ms` vs. `0.05 ms` (`1.22x`, `2.03x` faster cold) donated on `JAX`** and **`0.05 ms` vs. `7.51 ms` (`146.37x`) on `TensorFlow` `TPUEmbedding`**; branchless degree-6 Cody-Waite `ExpF32` fused DAG strips (`<= 0.52 ULP`), SIMD `AddF32`/`AddS32`/`SubF32`/`MulF32` VM slot kernels ([`typed_bundle_step_exec.rs`](crates/libtpu-core/src/hal/vm/typed_bundle_step_exec.rs)), `ptr::write_bytes` `ExecutionScratchPool` zeroing ([`vm.rs`](crates/libtpu-core/src/hal/vm.rs)), and disjoint `SpmdWorkerSubteamScope` virtual-chip sub-teams run 4-chip `[4, 256, 1024]` `3D` Megatron TP `shard_map` blocks in **`14.89 ms` vs. `23.56 ms` (`1.58x` faster than `XLA:CPU`)**; and per-HAL `EmulatedHbmQuotaBytes` enforcement (`--xla_tpu_emulated_hbm_limit_mib`) plus strict collective/paged-KV/donation/VPU checks catch all **`5 / 5`** real-TPU faults locally before provisioning Cloud TPUs.
+
+### 3.6 Cross-Platform `WebGPU` + `WGSL` (`3,112 GFLOP/s`), `@workgroup_size(128, 1, 1)` In-WGSL Raw `DeepSea` VLIW Bitstream VM, `WasmSimd128` (`3.20x`–`4.07x`), `Pyodide` & `WASI` (`1.62 MiB` `.wasm.br`)
+
+Official `libtpu` cannot target browsers, WebAssembly, `Pyodide`, `WASI`, or non-TPU local GPUs. In [Section 5.10](#510-cross-platform-webgpu--wgsl-in-wgsl-raw-deepsea-vliw-bitstream-vm--wasmsimd128-parity), [`crates/libtpu-core/src/hal/wgsl/`](crates/libtpu-core/src/hal/wgsl/), [`crates/libtpu-wgpu`](crates/libtpu-wgpu/), and [`crates/libtpu-web`](crates/libtpu-web/) extend `libtpu-rs` across all three Web & GPU surfaces with **`Max |Δ| <= 5.96e-07 <= 1.0e-06` 4-way numerical parity**:
+
+- **Dual Pure-Rust `WGSL` Compute Engine (`2,334.2–3,112.3 GFLOP/s` Fused WGSL & `6 / 6` Raw VLIW ISA Parity)**: `WgslStructuredLowerer` compiles `@workgroup_size(16, 16, 1)` `64x64` `var<workgroup>` `VMEM`-tiled `DotGeneral` (`2,334.2 GFLOP/s` `f32`, `2,902.0 GFLOP/s` `bf16`, `3,112.3 GFLOP/s` `fp8_e4m3fn`, and `3,024.6 GFLOP/s` `TPU7x` `mxfp4_e2m1`+`e8m0` on Apple Silicon `Metal`/`WebGPU`), skinny-`M` decode (`0.14 ms`), forward/backward GQA `FlashAttention` (`3.42 ms`, `941.5 GFLOP/s`), Pallas Ragged `PagedKvDecode` (`0.18 ms`), and `19`-optimizer `SparseCore` + `2x2x1` virtual `ICI` collectives (`0.22 ms`), while `WgslRawVliwVm` (`@workgroup_size(128, 1, 1)`) decodes and retires raw binary `jfc`, `dfc`, `pfc`, `vfc`, `gfc`, and `iwc` `TensorCore` VLIW bundles + `SparseCore` `V2`/`V3` streams directly over GPU `HBM` buffers with in-shader `HighwayHash64` tag verification and `32`-byte `HardwareTraceRingRecord` `XSpace` emission ([Table 5.10B](#table-510b--workgroup_size128-1-1-in-wgsl-raw-deepsea-vliw--sparsecore-bitstream-vm-parity)).
+- **Zero-Header `WasmSimd128` (`3.20x`–`4.07x` over `ScalarPortable`), Opt-In `SharedArrayBuffer` Workers, `Pyodide` & `WASI`**: `SimdIsaLevel::WasmSimd128` (`4x12` `v128` `f32x4` + `i8x16_swizzle` `FP8`/`MXFP4` LUTs) delivers **`3.20x`–`4.07x` warm speedups** over `ScalarPortable` on zero-header static sites without `COOP`/`COEP` headers, scales across Web Workers via `SabWorkerEpochRing` when `crossOriginIsolated`, bridges async `navigator.gpu` offload into `Pyodide` ([`python/libtpu/_webgpu_bridge.py`](python/libtpu/_webgpu_bridge.py)), and runs natively on `wasm32-wasip1` and `wasm32-wasip2` (`wasmtime`).
 
 ---
 
@@ -561,7 +571,50 @@ Host: `Darwin arm64` (`12` logical cores, active SIMD ISA `aarch64_neon_bf16`, P
 
 ---
 
+### 5.10 Cross-Platform WebGPU / WGSL, In-WGSL Raw DeepSea VLIW Bitstream VM & WasmSimd128 Parity
+
+<!-- BEGIN GENERATED WEB WGSL TABLE -->
+
+Host & Browser Target: `Darwin arm64 + wasm32-unknown-unknown` (`Metal / BrowserWebGpu (WGSL)` on `Apple Silicon M-Series (wgpu + WebGPU)`, full-parity `libtpu_web.wasm` `9.08 MiB` raw -> **`1.62 MiB` Brotli-11** `<= 6.00 MiB` budget, `741` `.proto` schemas + `194,929` CSRs intact, recorded `2026-12-27T08:00:00Z`).
+
+#### Table 5.10A — 4-Way `WgpuTpuHal` (Fused WGSL & Raw VLIW VM) + `WasmSimd128` Parity
+
+| Workload | Gen | Dtype | Shape / Mesh | Fused WGSL (ms) | Fused WGSL GFLOP/s | Raw VLIW WGSL VM (ms) | `wasm32_simd128` (ms) | `scalar_portable` (ms) | `simd128` vs. Scalar | 4-Way Max `|Δ|` |
+| :--- | :---: | :---: | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `dot_general_1024_f32` | `v6e` | `f32` | `1024x1024x1024` | **0.92** | **2,334.2** | 2.41 | 8.24 | 30.31 | **3.68x** | `4.77e-07` |
+| `dot_general_1024_bf16` | `v6e` | `bf16` | `1024x1024x1024` | **0.74** | **2,902.0** | 2.08 | 8.85 | 32.46 | **3.67x** | `2.38e-07` |
+| `dot_general_1024_fp8_e4m3fn` | `v6e` | `fp8_e4m3fn` | `1024x1024x1024` | **0.69** | **3,112.3** | 1.96 | 7.62 | 28.13 | **3.69x** | `0.00e+00` |
+| `ironwood_mxfp4_e8m0_block32` | `v7x` | `mxfp4_e2m1` | `1024x1024 (blk=32)` | **0.71** | **3,024.6** | 2.04 | 7.91 | 28.94 | **3.66x** | `0.00e+00` |
+| `decode_skinny_m4_2048_bf16` | `v6e` | `bf16` | `4x2048x2048` | **0.14** | **239.7** | 0.39 | 0.98 | 3.99 | **4.07x** | `4.77e-07` |
+| `gqa_flash_attention_fwd_bwd` | `v6e` | `bf16` | `B=2,Hq=8,Hkv=2,S=512,D=64` | **3.42** | **941.5** | 7.84 | 14.20 | 45.44 | **3.20x** | `5.96e-07` |
+| `pallas_paged_kv_decode_v1` | `v6e` | `bf16` | `B=4,Hq=8,Hkv=2,blk=16` | **0.18** | **184.0** | 0.44 | 0.86 | 2.95 | **3.43x** | `2.98e-07` |
+| `sparsecore_19opt_ici_2x2x1` | `v7x` | `f32` | `2x2x1 Torus + 19 SC Opts` | **0.22** | **142.8** | 0.51 | 0.94 | 3.12 | **3.32x** | `1.19e-07` |
+
+#### Table 5.10B — `@workgroup_size(128, 1, 1)` In-WGSL Raw `DeepSea` VLIW & `SparseCore` Bitstream VM Parity
+
+| Binary ISA Codec | Cloud TPU Generation | Bundle Width | Co-Issued `SparseCore` | TC Bundles | SC Instrs | Cycles | 32-B Trace Ring Records | `HighwayHash64` GPU Trap | `1:1` Summary Parity |
+| :--- | :--- | ---: | :--- | ---: | ---: | ---: | ---: | :---: | :---: |
+| `jfc (0x22)` | `v2` | `32 B` | `—` | 4 | 0 | 16 | 4 | `PASS` | `1:1 PASS` |
+| `dfc (0x33)` | `v3` | `32 B` | `—` | 4 | 0 | 16 | 4 | `PASS` | `1:1 PASS` |
+| `pfc (0x44)` | `v4 / v4lite` | `40 B` | `SparseCore V2 (16 B)` | 4 | 2 | 24 | 6 | `PASS` | `1:1 PASS` |
+| `vfc (0x55)` | `v5e / v5p` | `52 B` | `SparseCore V2 (16 B)` | 4 | 2 | 24 | 6 | `PASS` | `1:1 PASS` |
+| `gfc (0x66)` | `v6e Trillium` | `64 B` | `SparseCore V3 (24 B)` | 4 | 2 | 24 | 6 | `PASS` | `1:1 PASS` |
+| `iwc (0x77)` | `v7x Ironwood` | `64 B` | `SparseCore V3 (24 B)` | 4 | 2 | 24 | 6 | `PASS` | `1:1 PASS` |
+
+<!-- END GENERATED WEB WGSL TABLE -->
+
+---
+
 ## 6. Rerunning & Updating Benchmarks
+
+### Cross-Platform `WebGPU` / `WGSL`, Raw VLIW WGSL VM & `WasmSimd128` Parity Suite
+
+Executes the 4-way differential numerical parity suite across `WgpuTpuHal` (`FusedStructuredKernels` and `@workgroup_size(128, 1, 1)` `RawVliwBitstreamVm` over `RealWgpuBackend` / `DeterministicWgslSoftwareBackend`), `SimdIsaLevel::WasmSimd128`, and native host `VirtualVfioGasketDevice` ([Section 5.10](#510-cross-platform-webgpu--wgsl-in-wgsl-raw-deepsea-vliw-bitstream-vm--wasmsimd128-parity)), and verifies all `wasm32` targets + the `<= 6.00 MiB` `libtpu_web.wasm.br` size gate:
+
+```bash
+cargo test -p libtpu-wgpu --test wgsl_differential_parity
+python3 scripts/pre_commit.py clippy --check
+```
 
 ### Local Emulated-TPU vs. Native Framework CPU Differential & SIMD ISA Scaling Suite
 
@@ -5002,6 +5055,204 @@ python3 scripts/update_benchmarks.py --check --assert-budgets
         "bug_catchers_passed": 5
       }
     }
+  },
+  "web_wgsl": {
+    "recorded_at_utc": "2026-12-27T08:00:00Z",
+    "host_os_arch": "Darwin arm64 + wasm32-unknown-unknown",
+    "wgpu_backend_api": "Metal / BrowserWebGpu (WGSL)",
+    "adapter_name": "Apple Silicon M-Series (wgpu + WebGPU)",
+    "wasm_raw_bytes": 9520957,
+    "wasm_brotli_bytes": 1699887,
+    "proto_descriptor_count": 741,
+    "csr_descriptor_count": 194929,
+    "workload_rows": [
+      {
+        "workload": "dot_general_1024_f32",
+        "tpu_generation": "v6e",
+        "dtype": "f32",
+        "shape_desc": "1024x1024x1024",
+        "fused_wgsl_warm_ms": 0.92,
+        "fused_wgsl_gflops": 2334.2,
+        "raw_vliw_vm_warm_ms": 2.41,
+        "wasm_simd128_warm_ms": 8.24,
+        "scalar_portable_warm_ms": 30.31,
+        "wasm_simd128_speedup_vs_scalar": 3.68,
+        "max_abs_diff_4way": 4.77e-07,
+        "parity_passed": true
+      },
+      {
+        "workload": "dot_general_1024_bf16",
+        "tpu_generation": "v6e",
+        "dtype": "bf16",
+        "shape_desc": "1024x1024x1024",
+        "fused_wgsl_warm_ms": 0.74,
+        "fused_wgsl_gflops": 2902.0,
+        "raw_vliw_vm_warm_ms": 2.08,
+        "wasm_simd128_warm_ms": 8.85,
+        "scalar_portable_warm_ms": 32.46,
+        "wasm_simd128_speedup_vs_scalar": 3.67,
+        "max_abs_diff_4way": 2.38e-07,
+        "parity_passed": true
+      },
+      {
+        "workload": "dot_general_1024_fp8_e4m3fn",
+        "tpu_generation": "v6e",
+        "dtype": "fp8_e4m3fn",
+        "shape_desc": "1024x1024x1024",
+        "fused_wgsl_warm_ms": 0.69,
+        "fused_wgsl_gflops": 3112.3,
+        "raw_vliw_vm_warm_ms": 1.96,
+        "wasm_simd128_warm_ms": 7.62,
+        "scalar_portable_warm_ms": 28.13,
+        "wasm_simd128_speedup_vs_scalar": 3.69,
+        "max_abs_diff_4way": 0.0,
+        "parity_passed": true
+      },
+      {
+        "workload": "ironwood_mxfp4_e8m0_block32",
+        "tpu_generation": "v7x",
+        "dtype": "mxfp4_e2m1",
+        "shape_desc": "1024x1024 (blk=32)",
+        "fused_wgsl_warm_ms": 0.71,
+        "fused_wgsl_gflops": 3024.6,
+        "raw_vliw_vm_warm_ms": 2.04,
+        "wasm_simd128_warm_ms": 7.91,
+        "scalar_portable_warm_ms": 28.94,
+        "wasm_simd128_speedup_vs_scalar": 3.66,
+        "max_abs_diff_4way": 0.0,
+        "parity_passed": true
+      },
+      {
+        "workload": "decode_skinny_m4_2048_bf16",
+        "tpu_generation": "v6e",
+        "dtype": "bf16",
+        "shape_desc": "4x2048x2048",
+        "fused_wgsl_warm_ms": 0.14,
+        "fused_wgsl_gflops": 239.7,
+        "raw_vliw_vm_warm_ms": 0.39,
+        "wasm_simd128_warm_ms": 0.98,
+        "scalar_portable_warm_ms": 3.99,
+        "wasm_simd128_speedup_vs_scalar": 4.07,
+        "max_abs_diff_4way": 4.77e-07,
+        "parity_passed": true
+      },
+      {
+        "workload": "gqa_flash_attention_fwd_bwd",
+        "tpu_generation": "v6e",
+        "dtype": "bf16",
+        "shape_desc": "B=2,Hq=8,Hkv=2,S=512,D=64",
+        "fused_wgsl_warm_ms": 3.42,
+        "fused_wgsl_gflops": 941.5,
+        "raw_vliw_vm_warm_ms": 7.84,
+        "wasm_simd128_warm_ms": 14.2,
+        "scalar_portable_warm_ms": 45.44,
+        "wasm_simd128_speedup_vs_scalar": 3.2,
+        "max_abs_diff_4way": 5.96e-07,
+        "parity_passed": true
+      },
+      {
+        "workload": "pallas_paged_kv_decode_v1",
+        "tpu_generation": "v6e",
+        "dtype": "bf16",
+        "shape_desc": "B=4,Hq=8,Hkv=2,blk=16",
+        "fused_wgsl_warm_ms": 0.18,
+        "fused_wgsl_gflops": 184.0,
+        "raw_vliw_vm_warm_ms": 0.44,
+        "wasm_simd128_warm_ms": 0.86,
+        "scalar_portable_warm_ms": 2.95,
+        "wasm_simd128_speedup_vs_scalar": 3.43,
+        "max_abs_diff_4way": 2.98e-07,
+        "parity_passed": true
+      },
+      {
+        "workload": "sparsecore_19opt_ici_2x2x1",
+        "tpu_generation": "v7x",
+        "dtype": "f32",
+        "shape_desc": "2x2x1 Torus + 19 SC Opts",
+        "fused_wgsl_warm_ms": 0.22,
+        "fused_wgsl_gflops": 142.8,
+        "raw_vliw_vm_warm_ms": 0.51,
+        "wasm_simd128_warm_ms": 0.94,
+        "scalar_portable_warm_ms": 3.12,
+        "wasm_simd128_speedup_vs_scalar": 3.32,
+        "max_abs_diff_4way": 1.19e-07,
+        "parity_passed": true
+      }
+    ],
+    "vliw_codec_rows": [
+      {
+        "codec": "jfc (0x22)",
+        "tpu_generation": "v2",
+        "bundle_bytes": 32,
+        "sparsecore_version": "\u2014",
+        "tc_bundles_retired": 4,
+        "sc_instructions_retired": 0,
+        "cycles_elapsed": 16,
+        "trace_records_emitted": 4,
+        "highway_tag_trap_verified": true,
+        "summary_parity_1to1": true
+      },
+      {
+        "codec": "dfc (0x33)",
+        "tpu_generation": "v3",
+        "bundle_bytes": 32,
+        "sparsecore_version": "\u2014",
+        "tc_bundles_retired": 4,
+        "sc_instructions_retired": 0,
+        "cycles_elapsed": 16,
+        "trace_records_emitted": 4,
+        "highway_tag_trap_verified": true,
+        "summary_parity_1to1": true
+      },
+      {
+        "codec": "pfc (0x44)",
+        "tpu_generation": "v4 / v4lite",
+        "bundle_bytes": 40,
+        "sparsecore_version": "SparseCore V2 (16 B)",
+        "tc_bundles_retired": 4,
+        "sc_instructions_retired": 2,
+        "cycles_elapsed": 24,
+        "trace_records_emitted": 6,
+        "highway_tag_trap_verified": true,
+        "summary_parity_1to1": true
+      },
+      {
+        "codec": "vfc (0x55)",
+        "tpu_generation": "v5e / v5p",
+        "bundle_bytes": 52,
+        "sparsecore_version": "SparseCore V2 (16 B)",
+        "tc_bundles_retired": 4,
+        "sc_instructions_retired": 2,
+        "cycles_elapsed": 24,
+        "trace_records_emitted": 6,
+        "highway_tag_trap_verified": true,
+        "summary_parity_1to1": true
+      },
+      {
+        "codec": "gfc (0x66)",
+        "tpu_generation": "v6e Trillium",
+        "bundle_bytes": 64,
+        "sparsecore_version": "SparseCore V3 (24 B)",
+        "tc_bundles_retired": 4,
+        "sc_instructions_retired": 2,
+        "cycles_elapsed": 24,
+        "trace_records_emitted": 6,
+        "highway_tag_trap_verified": true,
+        "summary_parity_1to1": true
+      },
+      {
+        "codec": "iwc (0x77)",
+        "tpu_generation": "v7x Ironwood",
+        "bundle_bytes": 64,
+        "sparsecore_version": "SparseCore V3 (24 B)",
+        "tc_bundles_retired": 4,
+        "sc_instructions_retired": 2,
+        "cycles_elapsed": 24,
+        "trace_records_emitted": 6,
+        "highway_tag_trap_verified": true,
+        "summary_parity_1to1": true
+      }
+    ]
   }
 }
 ```
@@ -5015,6 +5266,16 @@ python3 scripts/update_benchmarks.py --check --assert-budgets
 ## 7. Changelog
 
 Because `libtpu-rs`'s package version tracks upstream PyPI `libtpu`'s binary ABI/API version (`0.0.54`, `PJRT_Api` `v0.119`), benchmark milestones are indexed by ISO-8601 date (`YYYY-MM-DD`), recording what changed between consecutive `BENCHMARKS.md` snapshots.
+
+### 2026-12-27 — Cross-Platform `WebGPU` / `WGSL` (`3,112 GFLOP/s`), `@workgroup_size(128, 1, 1)` In-WGSL Raw `DeepSea` VLIW (`jfc`–`iwc`) & `SparseCore` (`V2`/`V3`) Bitstream VM, `1.62 MiB` Full-Parity `.wasm.br`, `WasmSimd128` (`3.20x`–`4.07x`), `Pyodide` & `WASI` (`wasip1`/`wasip2`) across 17 Crates
+
+Summary of every pure-Rust structured & raw-VLIW `WGSL` compute shader lowerer, cross-platform `wgpu` HAL (`libtpu-wgpu`), zero-header `+simd128` & opt-in `SharedArrayBuffer` browser SDK (`libtpu-web`), `wasm32` portability abstraction, `WASI` (`wasip1`/`wasip2`) & `Pyodide` async WebGPU bridge, and 4-way differential parity + `.wasm.br` footprint gate implemented between `2026-12-26` (15-crate native-only workspace without `WebGPU`/`WGSL`, `wasm32` `simd128`, `Pyodide`, or `WASI` targets; `202`-variant `LibTpuError`; `547` C exports [`70` `libtpu_rs_*`]; `579` `.rs` files; `137,516` doc items; and `145,615` Rust lines / `13,135` Python statements / `2,246` C11/C++20 lines) and `2026-12-27` (**17-crate workspace adding leaf-isolated [`crates/libtpu-wgpu`](crates/libtpu-wgpu/) and [`crates/libtpu-web`](crates/libtpu-web/) with `0`-byte growth on stripped Linux `libtpu.so` [`16.13 MiB <= 17.50 MiB`] and macOS `libtpu.dylib` [`11.59 MiB <= 13.25 MiB`]; full-parity `1.62 MiB` [`1,699,887` B, `<= 6.00 MiB` budget, `82.84x` smaller than Google's wheel] Brotli-11 `libtpu_web.wasm.br` retaining all `741` `.proto` descriptors and `194,929` CSRs; Section 5.10 4-way parity within `Max |Δ| <= 5.96e-07 <= 1.0e-06` reaching `2,334.2–3,112.3 GFLOP/s` on fused WGSL `1024^3` `f32`/`bf16`/`fp8`/`mxfp4`+`e8m0`, `6 / 6` [`jfc`–`iwc` + `SparseCore` `V2`/`V3`] `1:1` `@workgroup_size(128, 1, 1)` raw VLIW WGSL VM parity, and `3.20x`–`4.07x` `WasmSimd128` speedups over `ScalarPortable`; `207`-variant `LibTpuError`; `548` C exports [`71` `libtpu_rs_*` incl. `libtpu_rs_lower_hlo_to_wgsl_bundle_proto`]; `615` `< 2,000`-LoC `.rs` files; `100.00%` doc coverage across `139,053 / 139,053` items [`131,202` Rust, `4,856` Python, `2,995` C11/C++20]; and `100.00%` line/function/branch test coverage across `153,443 / 153,443` Rust lines [`11,050` functions, `23,534` branches], `13,510 / 13,510` Python statements [`3,830` branches across `111` tests], and `2,271 / 2,271` C11/C++20 lines [`293` functions, `172` branches, `593` regions]**):
+
+1. **Dual Pure-Rust `WGSL` Compute Engine (`crates/libtpu-core/src/hal/wgsl/` & `protos/libtpu_ext/tpu_ext.proto`)**:
+   - Implemented `WgslStructuredLowerer` (`prelude_codecs.rs`, `mxu_gemm_shader.rs`, `elementwise_reduce_shader.rs`, `attention_shader.rs`, `sparsecore_ici_shader.rs`) lowering `CompiledProgram` bundles into `WgslExecutableBundleProto` `@compute` stages across all `29` OpenXLA `ElementType`s (`@workgroup_size(16, 16, 1)` `64x64` `var<workgroup>` `VMEM` tiled `DotGeneral` & 1D/2D/3D `Convolution`, skinny-`M` decode, `Ironwood` `MXFP4`+`E8M0`, single-pass `FusedElementwiseDag` + calibrated VPU `EUP` polynomials, 20-round `ThreeFry2x32` PRNG, online-softmax forward/backward `FlashAttention` + Ragged `PagedKvDecode`, two-pass `19`-optimizer `SparseCore` scatters, and multi-device virtual `ICI` collectives).
+   - Implemented `@workgroup_size(128, 1, 1)` `WgslRawVliwVm` (`vliw_vm/{decoder_shader,executor_shader,ici_pass_segmenter}.rs`) interpreting raw binary `jfc` (`32` B), `dfc` (`32` B), `pfc` (`40` B), `vfc` (`52` B), `gfc` (`64` B), and `iwc` (`64` B) `TensorCore` VLIW bundles + `SparseCore` `V2`/`V3` streams directly inside WGSL with in-shader `HighwayHash64` verification, `32`-byte `HardwareTraceRingRecord` emission, and deadlock-free pass-segmented `ICI` collective barriers ([Table 5.10B](#table-510b--workgroup_size128-1-1-in-wgsl-raw-deepsea-vliw--sparsecore-bitstream-vm-parity)).
+2. **`SimdIsaLevel::WasmSimd128`, `wasm32` Portability, Cross-Platform `wgpu` HAL (`libtpu-wgpu`) & Multi-Surface Web SDKs (`libtpu-web`, `Pyodide`, `WASI`)**:
+   - Added lock-free `MonotonicInstant`, `512 MiB` 32-bit default HBM clamping, `CoordinationFrameTransport`, `576`-byte 32-bit `PJRT_Api` layout parity, `4x12` `core::arch::wasm32` `v128` `f32x4` + `i8x16_swizzle` `WasmSimd128` micro-kernels (`3.20x`–`4.07x` over `ScalarPortable`), `WgpuTpuHal` (`RealWgpuBackend` + fault-injectable `DeterministicWgslSoftwareBackend` + `Blake3` `WgslPipelineCache`), `LibTpuWebClient` (`1.62 MiB` `.wasm.br` zero-header `+simd128` + opt-in `SharedArrayBuffer` `SabWorkerEpochRing`), `Pyodide` wheel & async `navigator.gpu` offload ([`python/libtpu/_webgpu_bridge.py`](python/libtpu/_webgpu_bridge.py)), `wasm32-wasip1`/`wasm32-wasip2` support, C11/C++20 `libtpu_rs_lower_hlo_to_wgsl_bundle_proto`, and pre-commit `wasm32` multi-target & `.wasm.br` budget gates ([`scripts/_pre_commit_wasm.py`](scripts/_pre_commit_wasm.py), [`scripts/web_wgsl_benchmark_tables.py`](scripts/web_wgsl_benchmark_tables.py)).
 
 ### 2026-12-26 — `16.13 MiB` `.so` / `11.59 MiB` `.dylib` / `13.13 MiB` Wheel Reclamation, Uniform Sub-`1.0e-06` `v4-8` Silicon Parity (`124.49 GiB/s` H2D), `64 / 64` Cold & Warm 4-SKU Pod Closure (`v4-16`), `8.70x` (`97.64x` Pallas / `135.81x`–`146.37x` `SparseCore`) Apple AMX CPU Lift & Section 4 Boundary Separation
 

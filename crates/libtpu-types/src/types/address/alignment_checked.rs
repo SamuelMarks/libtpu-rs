@@ -62,11 +62,11 @@ bitflags::bitflags! {
     pub struct DmaBufPeerAttachmentFlags: u32 {
         /// Exported from a `VFIO_DEVICE_FEATURE_DMA_BUF` or `GASKET_IOCTL_MAP_DMABUF` BAR2 HBM slice.
         const BAR2_EXPORT = 1_u32 << 0;
-        /// Eligible for direct NVMe `io_uring` `O_DIRECT` peer-to-BAR2 block read transfers.
+        /// Eligible for direct `NVMe` `io_uring` `O_DIRECT` peer-to-BAR2 block read transfers.
         const NVME_P2P_READ = 1_u32 << 1;
         /// Registered as an RDMA NIC `ibv_reg_dmabuf_mr` peer memory region.
         const RDMA_NIC_MR = 1_u32 << 2;
-        /// Backed by an IOMMU hardware-coherent PCIe root-complex mapping.
+        /// Backed by an IOMMU hardware-coherent `PCIe` root-complex mapping.
         const IOMMU_COHERENT = 1_u32 << 3;
     }
 }

@@ -38,13 +38,50 @@ def _is_free_threaded_python() -> bool:
     return bool(sysconfig.get_config_var("Py_GIL_DISABLED"))
 
 
+def _is_pyodide_emscripten_target(config_settings: ConfigSettings | None = None) -> bool:
+    """Detects `wasm32-unknown-emscripten` / `Pyodide` cross-compilation targets.
+
+    Args:
+        config_settings: Optional PEP 517 configuration dictionary supplied by the frontend.
+
+    Returns:
+        `True` when targeting `wasm32-unknown-emscripten` or `PYODIDE_PACKAGE_ABI`.
+    """
+    if os.environ.get("PYODIDE_PACKAGE_ABI", "").strip():
+        return True
+    cargo_target = os.environ.get("CARGO_BUILD_TARGET", "").strip()
+    host_plat = os.environ.get("_PYTHON_HOST_PLATFORM", "").strip()
+    if "wasm32-unknown-emscripten" in cargo_target or "emscripten" in host_plat:
+        return True
+    if config_settings is not None:
+        raw_args = config_settings.get("build-args")
+        joined = raw_args if isinstance(raw_args, str) else " ".join(raw_args or [])
+        if "wasm32-unknown-emscripten" in joined:
+            return True
+    return False
+
+
+def _is_emscripten_wheel_path(wheel_path: Path) -> bool:
+    """Returns `True` when `wheel_path` names a Pyodide `emscripten_*_wasm32.whl` archive.
+
+    Args:
+        wheel_path: Path to the built `.whl` archive.
+
+    Returns:
+        `True` for Emscripten/Pyodide wheels, `False` for native OS wheels.
+    """
+    name = wheel_path.name
+    return "emscripten_" in name and "_wasm32" in name
+
+
 def _effective_config_settings(
     config_settings: ConfigSettings | None,
 ) -> dict[str, ConfigSettingValue] | None:
-    """Injects free-threaded (`freethreaded`) and `LIBTPU_WHEEL_COMPATIBILITY` flags into `maturin`.
+    """Injects free-threaded, Pyodide (`wasm32-unknown-emscripten`), and compatibility flags.
 
-    Standard GIL builds (`>=3.9`) without `LIBTPU_WHEEL_COMPATIBILITY` return `config_settings`
-    unchanged so `abi3-py39` remains active.
+    Standard native GIL builds (`>=3.9`) without `LIBTPU_WHEEL_COMPATIBILITY` return
+    `config_settings` unchanged so `abi3-py39` remains active. Pyodide Emscripten builds
+    automatically switch from `abi3-py39` to `--no-default-features --features=extension-module`.
 
     Args:
         config_settings: Optional PEP 517 configuration dictionary supplied by the frontend.
@@ -54,13 +91,16 @@ def _effective_config_settings(
     """
     compat_tag = os.environ.get("LIBTPU_WHEEL_COMPATIBILITY", "").strip()
     free_threaded = _is_free_threaded_python()
-    if not free_threaded and not compat_tag:
+    pyodide_target = _is_pyodide_emscripten_target(config_settings)
+    if not free_threaded and not compat_tag and not pyodide_target:
         return dict(config_settings) if config_settings is not None else None
     extra_flags: list[str] = []
     if compat_tag:
         extra_flags.extend(["--compatibility", compat_tag])
     if free_threaded:
         extra_flags.extend(["--no-default-features", "--features=extension-module,freethreaded"])
+    elif pyodide_target:
+        extra_flags.extend(["--no-default-features", "--features=extension-module"])
     merged: dict[str, ConfigSettingValue] = (
         dict(config_settings) if config_settings is not None else {}
     )
@@ -188,7 +228,7 @@ def inject_dropin_binaries_into_wheel(wheel_path: Path, repo_root: Path) -> None
     if "libtpu/sdk.so" not in entries:
         entries["libtpu/sdk.so"] = entries[c_ext_name]
 
-    if "libtpu/libtpu.so" not in entries:
+    if not _is_emscripten_wheel_path(wheel_path) and "libtpu/libtpu.so" not in entries:
         native_name, pjrt_bytes = _find_or_build_pjrt_cdylib(repo_root)
         entries["libtpu/libtpu.so"] = pjrt_bytes
         native_arc_path = f"libtpu/{native_name}"
@@ -245,10 +285,11 @@ def verify_built_wheel_release_budgets(
     record_name = next((n for n in entries if n.endswith(".dist-info/RECORD")), None)
     if record_name is None:
         raise RuntimeError(f"Wheel {wheel_path.name} is missing .dist-info/RECORD")
-    if "libtpu/libtpu.so" not in entries or "libtpu/sdk.so" not in entries:
+    is_emscripten = _is_emscripten_wheel_path(wheel_path)
+    if "libtpu/sdk.so" not in entries or (not is_emscripten and "libtpu/libtpu.so" not in entries):
         raise RuntimeError(f"Wheel {wheel_path.name} is missing libtpu/libtpu.so or libtpu/sdk.so")
 
-    shared_lib_bytes = len(entries["libtpu/libtpu.so"])
+    shared_lib_bytes = 0 if is_emscripten else len(entries["libtpu/libtpu.so"])
     if shared_lib_bytes > max_shared_lib_bytes:
         raise RuntimeError(
             f"Bundled libtpu/libtpu.so ({shared_lib_bytes} B) exceeds budget "

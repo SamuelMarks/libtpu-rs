@@ -15,11 +15,15 @@ pub mod hal_details;
 /// Post-`v0.0.54` bare-metal graduation, multi-rack optical OCS, `TPU7x`, and zero-copy host payloads.
 ///
 pub mod post_v054_details;
+/// `WebGPU`, `WGSL` shader lowering, in-WGSL VLIW VM trap, and `WebAssembly` runtime diagnostic payloads.
+///
+pub mod web_wgsl_details;
 
 pub use compiler_details::*;
 pub use distributed_pjrt_details::*;
 pub use hal_details::*;
 pub use post_v054_details::*;
+pub use web_wgsl_details::*;
 
 /// Wrapper struct for `std::str::Utf8Error` UTF-8 validation errors to enable `From` conversion into [`LibTpuError`].
 #[derive(Debug, Clone, PartialEq, Eq, Display, Error, From)]

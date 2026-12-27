@@ -799,7 +799,10 @@ impl SimulatedTpuHal {
             let mut bloom = 0_u64;
             for &p_idx in &probe_ids {
                 let r = usize::try_from(p_idx).unwrap_or(0);
-                let mut h = (r.wrapping_mul(0x9E37_79B9_7F4A_7C15_usize)) & mask;
+                let mut h = usize::try_from(
+                    (r as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15_u64) & (mask as u64),
+                )
+                .unwrap_or(0);
                 let slot_base = loop {
                     let entry = slot_table.get(h).copied().unwrap_or((usize::MAX, 0));
                     if entry.0 == r {
@@ -832,7 +835,10 @@ impl SimulatedTpuHal {
                 if (bloom & bit) == 0 {
                     continue;
                 }
-                let mut h = (r.wrapping_mul(0x9E37_79B9_7F4A_7C15_usize)) & mask;
+                let mut h = usize::try_from(
+                    (r as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15_u64) & (mask as u64),
+                )
+                .unwrap_or(0);
                 let found_base = loop {
                     let entry = slot_table.get(h).copied().unwrap_or((usize::MAX, 0));
                     if entry.0 == r {

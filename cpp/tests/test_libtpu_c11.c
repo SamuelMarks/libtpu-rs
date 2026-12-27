@@ -1119,6 +1119,34 @@ int main(void) {
     return 45;
   }
 
+  /* Phase 6 §9.3 C11 `libtpu_rs_lower_hlo_to_wgsl_bundle_proto` */
+  _Static_assert(sizeof(LibTpuLowerWgslBundleArgs) == 80,
+                 "C11 LibTpuLowerWgslBundleArgs == 80");
+  LibTpuCStatus wgsl_null_err = libtpu_rs_lower_hlo_to_wgsl_bundle_proto(NULL);
+  if (wgsl_null_err.code == 0) {
+    return 46;
+  }
+  libtpu_rs_status_free(wgsl_null_err);
+  size_t wgsl_out_len = 0U;
+  uint8_t wgsl_buf[4096];
+  LibTpuLowerWgslBundleArgs wgsl_args = {sizeof(LibTpuLowerWgslBundleArgs),
+                                         "mlir",
+                                         4U,
+                                         (const uint8_t *)(uintptr_t)mlir_src,
+                                         sizeof(mlir_src) - 1U,
+                                         7,
+                                         1U,
+                                         1U,
+                                         1U,
+                                         wgsl_buf,
+                                         sizeof(wgsl_buf),
+                                         &wgsl_out_len};
+  LibTpuCStatus wgsl_ok = libtpu_rs_lower_hlo_to_wgsl_bundle_proto(&wgsl_args);
+  if (wgsl_ok.code != 0 || wgsl_out_len == 0U) {
+    libtpu_rs_status_free(wgsl_ok);
+    return 47;
+  }
+
   libtpu_rs_client_destroy(don_cli);
   return 0;
 }

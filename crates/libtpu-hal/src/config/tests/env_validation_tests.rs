@@ -248,6 +248,7 @@ fn test_execution_target_mode_and_provenance() {
 
     assert_eq!(ExecutionBackendProvenance::PhysicalTpuSilicon.as_raw(), 1);
     assert_eq!(ExecutionBackendProvenance::VirtualEmulator.as_raw(), 2);
+    assert_eq!(ExecutionBackendProvenance::WebGpuWgsl.as_raw(), 3);
     assert_eq!(
         ExecutionBackendProvenance::from_raw(1),
         Ok(ExecutionBackendProvenance::PhysicalTpuSilicon)
@@ -255,6 +256,10 @@ fn test_execution_target_mode_and_provenance() {
     assert_eq!(
         ExecutionBackendProvenance::from_raw(2),
         Ok(ExecutionBackendProvenance::VirtualEmulator)
+    );
+    assert_eq!(
+        ExecutionBackendProvenance::from_raw(3),
+        Ok(ExecutionBackendProvenance::WebGpuWgsl)
     );
     assert!(ExecutionBackendProvenance::from_raw(99).is_err());
     assert_eq!(
@@ -265,8 +270,13 @@ fn test_execution_target_mode_and_provenance() {
         ExecutionBackendProvenance::VirtualEmulator.as_str(),
         "VirtualEmulator"
     );
+    assert_eq!(
+        ExecutionBackendProvenance::WebGpuWgsl.as_str(),
+        "WebGpuWgsl"
+    );
     assert!(ExecutionBackendProvenance::PhysicalTpuSilicon.is_physical_silicon());
     assert!(!ExecutionBackendProvenance::VirtualEmulator.is_physical_silicon());
+    assert!(!ExecutionBackendProvenance::WebGpuWgsl.is_physical_silicon());
 
     let mut cfg = TpuInitConfig::default();
     assert!(!cfg.require_real_hardware());

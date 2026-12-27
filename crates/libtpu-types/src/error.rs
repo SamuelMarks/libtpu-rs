@@ -18,6 +18,9 @@ mod constructors_post_v054;
 /// Outlined `#[cold]` boxed diagnostic constructors for real-silicon, P2P, and Ironwood variants.
 ///
 mod constructors_silicon;
+/// Outlined `#[cold]` boxed diagnostic constructors for `WebGPU`, `WGSL`, and `WebAssembly` variants.
+///
+mod constructors_web_wgsl;
 /// External crate error wrappers and domain-partitioned boxed `*Detail` payload structs.
 ///
 pub mod details;
@@ -1525,6 +1528,21 @@ pub enum LibTpuError {
     /// Misaligned or use-after-donation zero-copy host-pointer aliasing violation (`ZeroCopyDonatedHostAliasError`).
     #[display("{_0}")]
     ZeroCopyDonatedHostAliasError(#[error(not(source))] Box<ZeroCopyDonatedHostAliasDetail>),
+    /// `WebGPU` / `wgpu` adapter discovery failure (`WebGpuAdapterUnavailable`).
+    #[display("{_0}")]
+    WebGpuAdapterUnavailable(#[error(not(source))] Box<WebGpuAdapterUnavailableDetail>),
+    /// `WebGPU` / `wgpu` device buffer, pipeline, or queue execution error (`WebGpuDeviceExecutionError`).
+    #[display("{_0}")]
+    WebGpuDeviceExecutionError(#[error(not(source))] Box<WebGpuDeviceExecutionDetail>),
+    /// `CompiledProgram` to `WGSL` compute shader lowering error (`WgslShaderLoweringError`).
+    #[display("{_0}")]
+    WgslShaderLoweringError(#[error(not(source))] Box<WgslShaderLoweringDetail>),
+    /// In-WGSL raw `DeepSea` VLIW / `SparseCore` bitstream VM execution trap (`WgslVliwBitstreamTrap`).
+    #[display("{_0}")]
+    WgslVliwBitstreamTrap(#[error(not(source))] Box<WgslVliwBitstreamTrapDetail>),
+    /// Unsupported `WebAssembly` runtime or sandbox capability (`WasmRuntimeUnsupported`).
+    #[display("{_0}")]
+    WasmRuntimeUnsupported(#[error(not(source))] Box<WasmRuntimeUnsupportedDetail>),
 }
 /// Compile-time size guard ensuring `LibTpuError` remains compact (`<= 96` bytes) under
 /// `variant_size_differences = "deny"` for zero-allocation `Ok` paths.

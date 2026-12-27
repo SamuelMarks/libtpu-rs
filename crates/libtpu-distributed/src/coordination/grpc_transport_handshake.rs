@@ -4,28 +4,49 @@
 use super::*;
 use prost::Message as _;
 
-/// Serves a single HTTP/2 unary gRPC connection on `stream` against `state`.
+/// Serves a single HTTP/2 unary gRPC request burst (`request_burst`) against `state` in memory.
 ///
-/// Validates the 24-byte HTTP/2 connection preface, exchanges `SETTINGS` + `SETTINGS_ACK`,
-/// reads request `HEADERS` and `DATA` frames on stream `1`, invokes [`CoordinationServiceState::dispatch_unary_rpc`],
-/// and writes response `HEADERS` (`:status = 200`), `DATA` (5-byte gRPC envelope), and trailing
-/// `HEADERS` (`grpc-status`, `grpc-message`).
+/// Returns the complete HTTP/2 server frame sequence (`SETTINGS`, `SETTINGS_ACK`, `HEADERS`,
+/// `DATA`, and trailing `HEADERS`). Used as the zero-socket transport engine on `wasm32` targets
+/// via [`crate::InMemoryChannelFrameTransport`] and tested directly on native hosts.
 ///
 /// # Arguments
 ///
-/// * `stream` - Bidirectional client/server stream.
+/// * `request_burst` - Client HTTP/2 connection preface + request frames.
+/// * `state` - Shared [`CoordinationServiceState`].
+///
+/// # Errors
+///
+/// Returns [`LibTpuError`] if the HTTP/2 preface, frame headers, HPACK headers, or gRPC framing is malformed.
+pub fn serve_http2_unary_bytes(
+    request_burst: &[u8],
+    state: &CoordinationServiceState,
+) -> LibTpuResult<Vec<u8>> {
+    let mut reader = std::io::Cursor::new(request_burst);
+    let mut writer = Vec::new();
+    serve_http2_unary_rw(&mut reader, &mut writer, state)?;
+    Ok(writer)
+}
+
+/// Core target-independent HTTP/2 unary gRPC state machine operating over arbitrary `Read`/`Write` endpoints.
+///
+/// # Arguments
+///
+/// * `reader` - Inbound client byte stream.
+/// * `writer` - Outbound server byte stream.
 /// * `state` - Shared [`CoordinationServiceState`].
 ///
 /// # Errors
 ///
 /// Returns [`LibTpuError`] if the HTTP/2 preface, frame headers, HPACK headers, or gRPC framing is malformed.
 #[allow(clippy::too_many_lines)]
-pub fn serve_http2_unary_stream(
-    stream: &mut TcpStream,
+fn serve_http2_unary_rw(
+    reader: &mut dyn Read,
+    writer: &mut dyn Write,
     state: &CoordinationServiceState,
 ) -> LibTpuResult<()> {
     let mut preface = [0_u8; 24];
-    stream.read_exact(&mut preface)?;
+    reader.read_exact(&mut preface)?;
     if &preface != HTTP2_CLIENT_PREFACE {
         return Err(LibTpuError::DeserializationFailed {
             reason: String::from("Invalid HTTP/2 client connection preface"),
@@ -39,13 +60,13 @@ pub fn serve_http2_unary_stream(
         stream_id: 0,
         payload: Vec::new(),
     }
-    .write_to(stream)?;
+    .write_to(writer)?;
 
     let mut rpc_stream_id: Option<u32> = None;
     let mut req_headers = BTreeMap::new();
     let mut req_data = Vec::new();
     loop {
-        let frame = Http2Frame::read_from(stream)?;
+        let frame = Http2Frame::read_from(reader)?;
         match frame.frame_type {
             Http2FrameType::Settings => {
                 if (frame.flags & HTTP2_FLAG_ACK) == 0 {
@@ -55,7 +76,7 @@ pub fn serve_http2_unary_stream(
                         stream_id: 0,
                         payload: Vec::new(),
                     }
-                    .write_to(stream)?;
+                    .write_to(writer)?;
                 }
             }
             Http2FrameType::WindowUpdate => {}
@@ -91,7 +112,7 @@ pub fn serve_http2_unary_stream(
         stream_id: rpc_stream_id,
         payload: init_hdrs,
     }
-    .write_to(stream)?;
+    .write_to(writer)?;
 
     if grpc_status == 0 {
         let framed_body = GrpcProtoEnvelope::frame(&resp_proto, compress_resp);
@@ -101,7 +122,7 @@ pub fn serve_http2_unary_stream(
             stream_id: rpc_stream_id,
             payload: framed_body,
         }
-        .write_to(stream)?;
+        .write_to(writer)?;
     }
 
     let status_str = grpc_status.to_string();
@@ -113,8 +134,33 @@ pub fn serve_http2_unary_stream(
         stream_id: rpc_stream_id,
         payload: trailers,
     }
-    .write_to(stream)?;
-    stream.flush()?;
+    .write_to(writer)?;
+    writer.flush()?;
+    Ok(())
+}
+
+/// Serves a single HTTP/2 unary gRPC connection on `stream` against `state`.
+///
+/// Validates the 24-byte HTTP/2 connection preface, exchanges `SETTINGS` + `SETTINGS_ACK`,
+/// reads request `HEADERS` and `DATA` frames on stream `1`, invokes [`CoordinationServiceState::dispatch_unary_rpc`],
+/// and writes response `HEADERS` (`:status = 200`), `DATA` (5-byte gRPC envelope), and trailing
+/// `HEADERS` (`grpc-status`, `grpc-message`).
+///
+/// # Arguments
+///
+/// * `stream` - Bidirectional client/server stream.
+/// * `state` - Shared [`CoordinationServiceState`].
+///
+/// # Errors
+///
+/// Returns [`LibTpuError`] if the HTTP/2 preface, frame headers, HPACK headers, or gRPC framing is malformed.
+#[cfg(not(target_family = "wasm"))]
+pub fn serve_http2_unary_stream(
+    stream: &mut TcpStream,
+    state: &CoordinationServiceState,
+) -> LibTpuResult<()> {
+    let mut reader = stream.try_clone()?;
+    serve_http2_unary_rw(&mut reader, stream, state)?;
     let _ = stream.shutdown(std::net::Shutdown::Write);
     let _ = stream.read_to_end(&mut Vec::new());
     Ok(())
@@ -123,14 +169,18 @@ pub fn serve_http2_unary_stream(
 /// Concurrent HTTP/2 + Protobuf gRPC server for `tensorflow.CoordinationService`.
 #[derive(Debug)]
 pub struct CoordinationGrpcServer {
-    /// Bound local TCP socket address.
+    /// Bound local TCP or virtual socket address.
     pub(super) local_addr: SocketAddr,
     /// Shared [`CoordinationServiceState`].
     pub state: Arc<CoordinationServiceState>,
     /// Shutdown flag signaled on drop or [`Self::shutdown`].
     pub(super) shutdown_flag: Arc<AtomicBool>,
-    /// Background accept-loop thread handle.
+    /// Background accept-loop thread handle on non-`wasm32` hosts.
+    #[cfg(not(target_family = "wasm"))]
     pub(super) accept_thread: Option<std::thread::JoinHandle<()>>,
+    /// Virtual in-memory transport handle on `wasm32` hosts.
+    #[cfg(target_family = "wasm")]
+    pub(super) virtual_transport: Option<crate::InMemoryChannelFrameTransport>,
 }
 
 impl CoordinationGrpcServer {
@@ -141,6 +191,7 @@ impl CoordinationGrpcServer {
     /// * `listener` - Bound TCP listener socket.
     /// * `state` - Shared [`CoordinationServiceState`] instance.
     /// * `stop_flag` - Atomic shutdown signal flag.
+    #[cfg(not(target_family = "wasm"))]
     pub fn run_accept_loop(
         listener: &TcpListener,
         state: &Arc<CoordinationServiceState>,
@@ -168,28 +219,46 @@ impl CoordinationGrpcServer {
     ///
     /// # Errors
     ///
-    /// Returns [`LibTpuError`] if binding the TCP listener or querying its address fails.
+    /// Returns [`LibTpuError`] if binding the TCP/virtual listener or querying its address fails.
     pub fn start(bind_addr: &str, expected_num_tasks: usize) -> LibTpuResult<Self> {
-        let listener = TcpListener::bind(bind_addr)?;
-        let local_addr = listener.local_addr()?;
         let state = Arc::new(CoordinationServiceState::new(
             expected_num_tasks,
             0xC00D_2026_0000_0001,
         ));
         let shutdown_flag = Arc::new(AtomicBool::new(false));
-        let st_clone = Arc::clone(&state);
-        let stop_clone = Arc::clone(&shutdown_flag);
+        #[cfg(not(target_family = "wasm"))]
+        {
+            let listener = TcpListener::bind(bind_addr)?;
+            let local_addr = listener.local_addr()?;
+            let st_clone = Arc::clone(&state);
+            let stop_clone = Arc::clone(&shutdown_flag);
 
-        let handle = std::thread::spawn(move || {
-            Self::run_accept_loop(&listener, &st_clone, &stop_clone);
-        });
+            let handle = std::thread::spawn(move || {
+                Self::run_accept_loop(&listener, &st_clone, &stop_clone);
+            });
 
-        Ok(Self {
-            local_addr,
-            state,
-            shutdown_flag,
-            accept_thread: Some(handle),
-        })
+            Ok(Self {
+                local_addr,
+                state,
+                shutdown_flag,
+                accept_thread: Some(handle),
+            })
+        }
+        #[cfg(target_family = "wasm")]
+        {
+            let st_clone = Arc::clone(&state);
+            let vt = crate::InMemoryChannelFrameTransport::bind(
+                bind_addr,
+                Arc::new(move |req_burst| serve_http2_unary_bytes(req_burst, &st_clone)),
+            )?;
+            let local_addr = vt.local_addr();
+            Ok(Self {
+                local_addr,
+                state,
+                shutdown_flag,
+                virtual_transport: Some(vt),
+            })
+        }
     }
 
     /// Returns the bound local [`SocketAddr`] of this gRPC server.
@@ -200,10 +269,15 @@ impl CoordinationGrpcServer {
 
     /// Stops the background accept loop cleanly.
     pub fn shutdown(&mut self) {
+        self.shutdown_flag.store(true, Ordering::Release);
+        #[cfg(not(target_family = "wasm"))]
         if let Some(handle) = self.accept_thread.take() {
-            self.shutdown_flag.store(true, Ordering::Release);
             let _ = TcpStream::connect(self.local_addr);
             let _ = handle.join();
+        }
+        #[cfg(target_family = "wasm")]
+        {
+            let _ = self.virtual_transport.take();
         }
     }
 }
@@ -277,30 +351,30 @@ impl CoordinationGrpcClient {
     ///
     /// # Arguments
     ///
-    /// * `stream` - Connected TCP stream to the gRPC server.
+    /// * `writer` - Destination HTTP/2 byte stream.
     /// * `rpc_method` - Static `CoordinationService` RPC name.
     /// * `req_proto_bytes` - Serialized request Protobuf message bytes.
     pub(super) fn write_http2_unary_request(
         &self,
-        stream: &mut TcpStream,
+        writer: &mut dyn Write,
         rpc_method: &'static str,
         req_proto_bytes: &[u8],
     ) -> LibTpuResult<()> {
-        stream.write_all(HTTP2_CLIENT_PREFACE)?;
+        writer.write_all(HTTP2_CLIENT_PREFACE)?;
         Http2Frame {
             frame_type: Http2FrameType::Settings,
             flags: 0,
             stream_id: 0,
             payload: Vec::new(),
         }
-        .write_to(stream)?;
+        .write_to(writer)?;
         Http2Frame {
             frame_type: Http2FrameType::WindowUpdate,
             flags: 0,
             stream_id: 0,
             payload: 1_048_576_u32.to_be_bytes().to_vec(),
         }
-        .write_to(stream)?;
+        .write_to(writer)?;
 
         let full_path = format!("/tensorflow.CoordinationService/{rpc_method}");
         let hdr_pairs: Vec<(&str, &str)> = if self.use_brotli_compression {
@@ -327,41 +401,38 @@ impl CoordinationGrpcClient {
             stream_id: 1,
             payload: HpackCodec::encode_headers(&hdr_pairs),
         }
-        .write_to(stream)?;
+        .write_to(writer)?;
         Http2Frame {
             frame_type: Http2FrameType::Data,
             flags: HTTP2_FLAG_END_STREAM,
             stream_id: 1,
             payload: GrpcProtoEnvelope::frame(req_proto_bytes, self.use_brotli_compression),
         }
-        .write_to(stream)?;
-        stream.flush()?;
+        .write_to(writer)?;
+        writer.flush()?;
         Ok(())
     }
 
-    /// Performs the concrete non-generic HTTP/2 connection preface, `SETTINGS`, `HEADERS`, `DATA`,
-    ///
-    /// and response/trailer exchange over TCP so all 19 RPC methods share a single transport body.
+    /// Decodes a complete HTTP/2 response stream from `reader` (writing any `SETTINGS_ACK` onto `ack_writer`),
+    /// returning the unframed gRPC Protobuf response bytes or [`LibTpuError::CoordinationServiceError`].
     ///
     /// # Arguments
     ///
+    /// * `reader` - Inbound server HTTP/2 frame stream.
+    /// * `ack_writer` - Outbound stream receiving `SETTINGS_ACK` frames.
     /// * `rpc_method` - Static `CoordinationService` RPC name.
     /// * `task_id` - Originating worker task index attached to any returned [`LibTpuError`].
-    /// * `req_proto_bytes` - Serialized request Protobuf message bytes.
-    pub(super) fn invoke_raw_http2_rpc(
-        &self,
+    pub(super) fn decode_http2_unary_response(
+        reader: &mut dyn Read,
+        ack_writer: &mut dyn Write,
         rpc_method: &'static str,
         task_id: i32,
-        req_proto_bytes: &[u8],
     ) -> LibTpuResult<Vec<u8>> {
-        let mut stream = TcpStream::connect(self.endpoint)?;
-        self.write_http2_unary_request(&mut stream, rpc_method, req_proto_bytes)?;
-
         let mut resp_data = Vec::new();
         let mut trailers = BTreeMap::new();
         let mut saw_initial_headers = false;
         loop {
-            let frame = Http2Frame::read_from(&mut stream)?;
+            let frame = Http2Frame::read_from(reader)?;
             match frame.frame_type {
                 Http2FrameType::Settings => {
                     if (frame.flags & HTTP2_FLAG_ACK) == 0 {
@@ -371,7 +442,7 @@ impl CoordinationGrpcClient {
                             stream_id: 0,
                             payload: Vec::new(),
                         }
-                        .write_to(&mut stream)?;
+                        .write_to(ack_writer)?;
                     }
                 }
                 Http2FrameType::WindowUpdate => {}
@@ -412,6 +483,41 @@ impl CoordinationGrpcClient {
             return Ok(Vec::new());
         }
         GrpcProtoEnvelope::unframe(&resp_data)
+    }
+
+    /// Performs the concrete non-generic HTTP/2 connection preface, `SETTINGS`, `HEADERS`, `DATA`,
+    ///
+    /// and response/trailer exchange over TCP (or [`crate::InMemoryChannelFrameTransport`] on `wasm32`)
+    /// so all 19 RPC methods share a single transport body.
+    ///
+    /// # Arguments
+    ///
+    /// * `rpc_method` - Static `CoordinationService` RPC name.
+    /// * `task_id` - Originating worker task index attached to any returned [`LibTpuError`].
+    /// * `req_proto_bytes` - Serialized request Protobuf message bytes.
+    pub(super) fn invoke_raw_http2_rpc(
+        &self,
+        rpc_method: &'static str,
+        task_id: i32,
+        req_proto_bytes: &[u8],
+    ) -> LibTpuResult<Vec<u8>> {
+        #[cfg(not(target_family = "wasm"))]
+        {
+            let mut stream = TcpStream::connect(self.endpoint)?;
+            self.write_http2_unary_request(&mut stream, rpc_method, req_proto_bytes)?;
+            let mut reader = stream.try_clone()?;
+            Self::decode_http2_unary_response(&mut reader, &mut stream, rpc_method, task_id)
+        }
+        #[cfg(target_family = "wasm")]
+        {
+            let mut req_burst = Vec::new();
+            self.write_http2_unary_request(&mut req_burst, rpc_method, req_proto_bytes)?;
+            let resp_burst =
+                crate::InMemoryChannelFrameTransport::exchange(self.endpoint, &req_burst)?;
+            let mut reader = std::io::Cursor::new(resp_burst.as_slice());
+            let mut sink = std::io::sink();
+            Self::decode_http2_unary_response(&mut reader, &mut sink, rpc_method, task_id)
+        }
     }
 
     /// Invokes `RegisterTask` (`tensorflow.CoordinationService/RegisterTask`).

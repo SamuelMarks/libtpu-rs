@@ -2752,4 +2752,34 @@ Result<HostSimdCapabilities> query_host_simd_capabilities() noexcept {
   return Result<HostSimdCapabilities>(caps);
 }
 
+Result<std::vector<std::byte>>
+compile_to_wgsl_bundle_proto(std::string_view code, std::string_view format,
+                             TpuVersion generation, WgslLoweringMode wgsl_mode,
+                             uint32_t adapter_feature_mask,
+                             uint32_t num_shards) noexcept {
+  size_t actual_len = 0U;
+  LibTpuLowerWgslBundleArgs args{sizeof(LibTpuLowerWgslBundleArgs),
+                                 format.data(),
+                                 format.size(),
+                                 reinterpret_cast<const uint8_t *>(code.data()),
+                                 code.size(),
+                                 static_cast<int32_t>(generation),
+                                 static_cast<uint32_t>(wgsl_mode),
+                                 adapter_feature_mask,
+                                 num_shards,
+                                 nullptr,
+                                 0U,
+                                 &actual_len};
+  Status st(libtpu_rs_lower_hlo_to_wgsl_bundle_proto(&args));
+  if (!st.is_ok()) {
+    return Result<std::vector<std::byte>>(static_cast<Status &&>(st));
+  }
+  std::vector<std::byte> out(actual_len);
+  args.out_bytes = reinterpret_cast<uint8_t *>(out.data());
+  args.max_out_len = out.size();
+  (void)libtpu_rs_lower_hlo_to_wgsl_bundle_proto(&args);
+  return Result<std::vector<std::byte>>(
+      static_cast<std::vector<std::byte> &&>(out));
+}
+
 } // namespace libtpu

@@ -384,23 +384,34 @@ impl LinuxDeviceHal {
     /// # Errors
     ///
     /// Returns [`LibTpuError`] if any envelope fails to decode or the service thread faults.
+    #[allow(clippy::needless_pass_by_value)]
     pub fn run_host_continuation_service_thread(
         hal: Arc<Self>,
         envelopes: Vec<Vec<u8>>,
     ) -> LibTpuResult<Vec<u64>> {
-        let out: parking_lot::Mutex<LibTpuResult<Vec<u64>>> =
-            parking_lot::Mutex::new(Ok(Vec::new()));
-        std::thread::scope(|s| {
-            let out_ref = &out;
-            s.spawn(move || {
-                let res: LibTpuResult<Vec<u64>> = envelopes
-                    .into_iter()
-                    .map(|raw| hal.service_continuation_queue(&raw))
-                    .collect();
-                *out_ref.lock() = res;
+        #[cfg(all(target_family = "wasm", not(target_feature = "atomics")))]
+        {
+            envelopes
+                .into_iter()
+                .map(|raw| hal.service_continuation_queue(&raw))
+                .collect()
+        }
+        #[cfg(not(all(target_family = "wasm", not(target_feature = "atomics"))))]
+        {
+            let out: parking_lot::Mutex<LibTpuResult<Vec<u64>>> =
+                parking_lot::Mutex::new(Ok(Vec::new()));
+            std::thread::scope(|s| {
+                let out_ref = &out;
+                s.spawn(move || {
+                    let res: LibTpuResult<Vec<u64>> = envelopes
+                        .into_iter()
+                        .map(|raw| hal.service_continuation_queue(&raw))
+                        .collect();
+                    *out_ref.lock() = res;
+                });
             });
-        });
-        out.into_inner()
+            out.into_inner()
+        }
     }
 
     /// Maps a Linux `dma_buf` file descriptor (`dmabuf_fd`) at `device_address` via `GASKET_IOCTL_MAP_DMABUF`.

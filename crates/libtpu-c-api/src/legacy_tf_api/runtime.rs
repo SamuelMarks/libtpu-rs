@@ -184,7 +184,7 @@ unsafe extern "C" fn tfnpd_device_allocate_raw(
     num_bytes: usize,
 ) -> *mut std::ffi::c_void {
     crate::pjrt_helpers::ffi_catch_unwind(ptr::null_mut(), || {
-        if num_bytes == 0 || num_bytes > (1_usize << 34) {
+        if num_bytes == 0 || (num_bytes as u64) > (1_u64 << 34) {
             return ptr::null_mut();
         }
         let Some(align) = alignment.max(64).checked_next_power_of_two() else {
@@ -1393,7 +1393,7 @@ pub unsafe extern "C" fn TpuExecutable_LoadProgramAndEnqueueToStream(
 /// Creates a TPU resource manager handle (`TpuResourceMgr_Create`).
 #[unsafe(no_mangle)]
 pub extern "C" fn TpuResourceMgr_Create() -> *mut TpuMeshState {
-    crate::pjrt_helpers::ffi_catch_unwind(std::ptr::null_mut(), || TpuMeshState_Create())
+    crate::pjrt_helpers::ffi_catch_unwind(std::ptr::null_mut(), TpuMeshState_Create)
 }
 
 /// Destroys a TPU resource manager handle (`TpuResourceMgr_Destroy`).

@@ -32,7 +32,6 @@ libtpu-proto-s3.workspace = true
 libtpu-proto-s4.workspace = true
 libtpu-proto-s5.workspace = true
 libtpu-types.workspace = true
-memmap2.workspace = true
 num-complex.workspace = true
 num_enum.workspace = true
 parking_lot.workspace = true
@@ -45,6 +44,9 @@ serde_json.workspace = true
 sha2.workspace = true
 smallvec.workspace = true
 winnow.workspace = true
+
+[target.'cfg(not(target_family = "wasm"))'.dependencies]
+memmap2.workspace = true
 
 [target.'cfg(unix)'.dependencies]
 libc.workspace = true

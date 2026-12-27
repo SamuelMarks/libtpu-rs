@@ -347,17 +347,9 @@ impl DcnLoopbackAndTcpTransport {
     pub fn exchange_wire_frame_over_tcp(
         frame: &CoordinationWireFrame,
     ) -> LibTpuResult<CoordinationWireFrame> {
-        use std::io::Write;
-        let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
-        let local_addr = listener.local_addr()?;
-        let mut client = std::net::TcpStream::connect(local_addr)?;
-        let (mut server_stream, _) = listener.accept()?;
         let encoded = frame.encode_to_bytes();
-        client.write_all(&encoded)?;
-        client.flush()?;
-        drop(client);
-        let mut recv_buf = Vec::new();
-        server_stream.read_to_end(&mut recv_buf)?;
+        let recv_buf =
+            CoordinationFrameTransport::platform_default().loopback_roundtrip(&encoded)?;
         CoordinationWireFrame::decode_from_bytes(&recv_buf)
     }
 

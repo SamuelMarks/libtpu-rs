@@ -459,11 +459,45 @@ fn test_linux_device_hal_gasket_and_vfio() {
     assert!(posix.allocate_anon_bar0_mmap(ByteSize(usize::MAX)).is_err());
     if let Ok(mut mmap_buf) = posix.allocate_anon_bar0_mmap(ByteSize(4096)) {
         assert_eq!(mmap_buf.len(), 4096);
-        if let Some(first_byte) = mmap_buf.first_mut() {
+        assert_eq!(mmap_buf.as_slice().len(), 4096);
+        if let Some(first_byte) = mmap_buf.as_mut_slice().first_mut() {
             *first_byte = 0xAB;
         }
+        if let Some(second_byte) = mmap_buf.get_mut(1) {
+            *second_byte = 0xCD;
+        }
         assert_eq!(mmap_buf.first().copied(), Some(0xAB));
+        assert_eq!(mmap_buf.get(1).copied(), Some(0xCD));
+        assert_ne!(format!("{mmap_buf:?}"), "");
     }
+
+    assert!(posix.allocate_anon_bar0_heap_aligned(ByteSize(0)).is_err());
+    assert!(
+        posix
+            .allocate_anon_bar0_heap_aligned(ByteSize(usize::MAX))
+            .is_err()
+    );
+    if let Ok(mut heap_bar) = posix.allocate_anon_bar0_heap_aligned(ByteSize(4096)) {
+        assert_eq!(heap_bar.len(), 4096);
+        assert_eq!(heap_bar.as_slice().as_ptr() as usize % 4096, 0);
+        if let Some(b0) = heap_bar.as_mut_slice().first_mut() {
+            *b0 = 0x5A;
+        }
+        if let Some(b1) = heap_bar.get_mut(1) {
+            *b1 = 0xA5;
+        }
+        assert_eq!(heap_bar.first().copied(), Some(0x5A));
+        assert_eq!(heap_bar.get(1).copied(), Some(0xA5));
+        assert_ne!(format!("{heap_bar:?}"), "");
+    }
+    assert_eq!(
+        SparseHbmStore::default_quota_for_pointer_width(32),
+        crate::types::EmulatedHbmQuotaBytes(512 * 1024 * 1024)
+    );
+    assert_eq!(
+        SparseHbmStore::default_quota_for_pointer_width(64),
+        crate::types::EmulatedHbmQuotaBytes::UNLIMITED
+    );
 
     // Test bitflags, HbmDmaRingDescriptor, HbmRegionAllocator, and PciDeviceEnumerator
     let ctrl = TensorCoreControlFlags::START | TensorCoreControlFlags::CLEAR_FAULT;

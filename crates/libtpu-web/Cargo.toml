@@ -1,0 +1,42 @@
+[package]
+name = "libtpu-web"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+readme.workspace = true
+description = "Browser JavaScript / TypeScript SDK (wasm-bindgen) for libtpu-rs over WebGPU + WGSL, raw DeepSea VLIW VM, and wasm32 simd128 + optional SharedArrayBuffer workers."
+keywords.workspace = true
+categories.workspace = true
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[features]
+default = []
+wasm-threads = []
+
+[dependencies]
+bytemuck.workspace = true
+libtpu-core.workspace = true
+libtpu-hal.workspace = true
+libtpu-proto.workspace = true
+libtpu-types.workspace = true
+libtpu-wgpu.workspace = true
+parking_lot.workspace = true
+prost-reflect.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+
+[target.'cfg(target_family = "wasm")'.dependencies]
+js-sys = "0.3"
+wasm-bindgen = "0.2"
+wasm-bindgen-futures = "0.4"
+web-sys = { version = "0.3", features = ["Performance", "Window", "WorkerGlobalScope"] }
+
+[target.'cfg(not(target_family = "wasm"))'.dev-dependencies]
+pollster = "0.4"
+
+[lints]
+workspace = true

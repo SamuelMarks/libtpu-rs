@@ -124,9 +124,9 @@ fn test_amx_host_isa_resolution_and_override() {
 #[allow(clippy::too_many_lines)]
 fn test_simd_isa_level_numa_workers_and_override_parity() {
     assert_eq!(SimdIsaLevel::default(), SimdIsaLevel::ScalarPortable);
-    for raw in 0_u8..=8 {
+    for raw in 0_u8..=9 {
         let isa = SimdIsaLevel::from_raw(raw);
-        assert!(isa.as_raw() <= 7);
+        assert!(isa.as_raw() <= 8);
         let (mr, nr) = isa.microkernel_tile_mr_nr();
         assert!(mr >= 4 && nr >= 8);
         assert_ne!(isa.to_string(), "");
@@ -225,6 +225,7 @@ fn test_simd_isa_level_numa_workers_and_override_parity() {
         SimdIsaLevel::X86Avx512Bf16,
         SimdIsaLevel::X86Avx512Fp16Fp8,
         SimdIsaLevel::X86AmxBf16,
+        SimdIsaLevel::WasmSimd128,
     ] {
         assert_eq!(SimdIsaLevel::detect_with_override(Some(level)), level);
         let candidate = batched_tiled_gemm_f32_with_isa(&lhs, &rhs, 2, 13, 17, 19, Some(level));

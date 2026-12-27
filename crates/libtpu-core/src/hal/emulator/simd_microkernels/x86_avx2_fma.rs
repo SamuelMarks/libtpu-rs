@@ -792,6 +792,25 @@ pub unsafe fn threefry2x32_stream_range_with_isa(
 ) {
     let mut done = 0_usize;
     if isa != SimdIsaLevel::ScalarPortable && clamped_out == output_elems {
+        #[cfg(target_arch = "wasm32")]
+        if isa == SimdIsaLevel::WasmSimd128 && cfg!(target_feature = "simd128") {
+            let blks4 = count / 4;
+            if blks4 > 0 {
+                // SAFETY: `simd128` enabled on `wasm32` and `out_ptr` has `output_elems` elements.
+                unsafe {
+                    threefry2x32_planar_wasm_simd128_blocks4(
+                        key,
+                        start_counter,
+                        blks4,
+                        half_lanes,
+                        output_elems,
+                        out_ptr,
+                        partitionable_xor,
+                    );
+                }
+                done = blks4 * 4;
+            }
+        }
         #[cfg(target_arch = "aarch64")]
         if matches!(
             isa,

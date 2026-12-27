@@ -39,11 +39,13 @@ unsafe fn apply_client_create_options(
                     unsafe { std::slice::from_raw_parts(opt.name.cast::<u8>(), opt.name_size) };
                 let name = String::from_utf8_lossy(name_bytes);
                 if matches!(name.as_ref(), "node_id" | "process_index") {
-                    let val = i64::from_ne_bytes(opt.value_payload.to_ne_bytes());
+                    #[allow(clippy::cast_possible_wrap)]
+                    let val = opt.value_payload as isize as i64;
                     cfg.process_index =
                         libtpu_core::types::ProcessIndex(i32::try_from(val).unwrap_or(0));
                 } else if name.as_ref() == "num_nodes" {
-                    let val = i64::from_ne_bytes(opt.value_payload.to_ne_bytes());
+                    #[allow(clippy::cast_possible_wrap)]
+                    let val = opt.value_payload as isize as i64;
                     multihost_kv = val > 1;
                     if let Ok(nodes_u32) = u32::try_from(val)
                         && nodes_u32 > 1
@@ -61,7 +63,8 @@ unsafe fn apply_client_create_options(
                     "premapped_buffer_size"
                         | "maximum_premapped_buffer_size_for_transfers_in_bytes"
                 ) {
-                    let val = i64::from_ne_bytes(opt.value_payload.to_ne_bytes());
+                    #[allow(clippy::cast_possible_wrap)]
+                    let val = opt.value_payload as isize as i64;
                     if let Ok(sz) = usize::try_from(val) {
                         cfg.premapped_buffer_size = libtpu_core::types::ByteSize(sz);
                     }

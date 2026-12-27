@@ -1,0 +1,138 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>libtpu-rs WebGPU + WGSL &amp; DeepSea VLIW Playground</title>
+  <style>
+    :root {
+      color-scheme: dark;
+      font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+    }
+    body {
+      margin: 0;
+      padding: 1.25rem;
+      background: #0d1117;
+      color: #e6edf3;
+    }
+    header {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 0.75rem;
+      margin-bottom: 1rem;
+      border-bottom: 1px solid #30363d;
+      padding-bottom: 0.75rem;
+    }
+    .controls {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 0.5rem;
+      align-items: center;
+    }
+    select, button, textarea {
+      background: #161b22;
+      color: #e6edf3;
+      border: 1px solid #30363d;
+      border-radius: 6px;
+      padding: 0.45rem 0.7rem;
+      font-family: inherit;
+      font-size: 0.85rem;
+    }
+    button {
+      background: #238636;
+      border-color: #2ea043;
+      cursor: pointer;
+      font-weight: 600;
+    }
+    button.secondary {
+      background: #1f6feb;
+      border-color: #388bfd;
+    }
+    .grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(420px, 1fr));
+      gap: 1rem;
+    }
+    textarea {
+      width: 100%;
+      min-height: 220px;
+      box-sizing: border-box;
+      resize: vertical;
+    }
+    pre {
+      background: #161b22;
+      border: 1px solid #30363d;
+      border-radius: 6px;
+      padding: 0.75rem;
+      overflow-x: auto;
+      max-height: 360px;
+      font-size: 0.8rem;
+      white-space: pre-wrap;
+    }
+    h2 {
+      font-size: 0.95rem;
+      margin: 0.25rem 0 0.5rem;
+      color: #79c0ff;
+    }
+  </style>
+</head>
+<body>
+  <header>
+    <div>
+      <strong>libtpu-rs WebGPU + WGSL Playground</strong>
+      <span>(Zero COOP/COEP headers required • 741 .proto schemas • 194,929 CSRs)</span>
+    </div>
+    <div class="controls">
+      <label for="tpu-generation">Generation:</label>
+      <select id="tpu-generation">
+        <option value="v2">TPU v2 (jfc 32B)</option>
+        <option value="v3">TPU v3 (dfc 32B)</option>
+        <option value="v4">TPU v4 (pfc 40B)</option>
+        <option value="v5e">TPU v5e (vfc 52B)</option>
+        <option value="v5p">TPU v5p (vfc 52B)</option>
+        <option value="v6e" selected>TPU v6e Trillium (gfc 64B)</option>
+        <option value="v7x">TPU7x Ironwood (iwc 64B MXFP4)</option>
+      </select>
+      <label for="wgsl-mode">Engine:</label>
+      <select id="wgsl-mode">
+        <option value="auto" selected>Auto (WebGPU WGSL -> wasm32_simd128)</option>
+        <option value="fused_kernels">Structured Fused WGSL @compute</option>
+        <option value="raw_vliw_vm">In-WGSL Raw VLIW / SparseCore VM (@workgroup_size(128))</option>
+        <option value="wasm_simd128">wasm32_simd128 VirtualVfioGasketDevice</option>
+      </select>
+      <button id="run-btn" type="button">Compile &amp; Execute</button>
+      <button id="download-xspace-btn" class="secondary" type="button">Export Perfetto XSpace (.pb)</button>
+    </div>
+  </header>
+
+  <div class="grid">
+    <section>
+      <h2>StableHLO / Shardy (2x2x1) / Pallas Mosaic Input</h2>
+      <textarea id="mlir-source" spellcheck="false"></textarea>
+      <h2>Execution Output &amp; WebGPU Telemetry</h2>
+      <pre id="output-panel">Ready. Serve statically via `python3 -m http.server 8080`.</pre>
+    </section>
+    <section>
+      <h2>Lowered WGSL @compute Shaders (WgslExecutableBundleProto)</h2>
+      <pre id="wgsl-panel">// Click "Compile &amp; Execute" to inspect lowered WGSL shaders.</pre>
+      <h2>Authentic Binary DeepSea VLIW Bitstream Disassembly (HighwayHash64 Verified)</h2>
+      <pre id="vliw-panel">// Click "Compile &amp; Execute" to inspect jfc/dfc/pfc/vfc/gfc/iwc bundles.</pre>
+    </section>
+  </div>
+
+  <script type="module">
+    import { bootBrowserPlayground } from "./app.js";
+    bootBrowserPlayground().catch((err) => {
+      const panel = document.getElementById("output-panel");
+      if (panel) {
+        panel.textContent =
+          "Build `wasm-pack build --target web crates/libtpu-web --out-dir ../../examples/web_playground/pkg` " +
+          "and compile `tsc --project examples/web_playground/tsconfig.json --noEmit false` first.\n" +
+          String(err);
+      }
+    });
+  </script>
+</body>
+</html>

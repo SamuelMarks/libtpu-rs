@@ -187,3 +187,256 @@ fn test_post_v054_status_and_silicon_envelope_roundtrips() {
         Some(LibTpuError::AuthenticatedHibMicrocodeGraduationError(_))
     ));
 }
+
+/// Verifies bidirectional `StatusProto` / `SiliconErrorEnvelopeProto` round-trips for all `WebGPU`,
+/// `WGSL`, and Wasm error variants alongside `ProtoSchemaMessage` parity for the 4 `WGSL`/`WebGPU` protos.
+#[test]
+#[allow(clippy::too_many_lines)]
+fn test_web_wgsl_status_and_proto_schema_roundtrips() {
+    use crate::ProtoSchemaMessage as _;
+
+    let cases = [
+        LibTpuError::webgpu_adapter_unavailable(
+            "high_performance",
+            "webgpu",
+            true,
+            String::from("no browser gpu"),
+        ),
+        LibTpuError::webgpu_adapter_unavailable(
+            "low_power",
+            "metal",
+            false,
+            String::from("no low power metal"),
+        ),
+        LibTpuError::webgpu_adapter_unavailable(
+            "high_performance",
+            "vulkan",
+            true,
+            String::from("no vulkan"),
+        ),
+        LibTpuError::webgpu_adapter_unavailable(
+            "high_performance",
+            "dx12",
+            false,
+            String::from("no dx12"),
+        ),
+        LibTpuError::webgpu_adapter_unavailable(
+            "high_performance",
+            "primary",
+            true,
+            String::from("no primary"),
+        ),
+        LibTpuError::webgpu_device_execution_error(
+            0,
+            "create_buffer",
+            4096,
+            2048,
+            String::from("buffer oom"),
+        ),
+        LibTpuError::webgpu_device_execution_error(
+            1,
+            "map_async",
+            1024,
+            0,
+            String::from("map rejected"),
+        ),
+        LibTpuError::webgpu_device_execution_error(2, "submit", 0, 0, String::from("device lost")),
+        LibTpuError::webgpu_device_execution_error(
+            3,
+            "create_compute_pipeline",
+            0,
+            0,
+            String::from("pipeline invalid"),
+        ),
+        LibTpuError::wgsl_shader_lowering_error("DotGeneralF32", "F32", 0, String::from("dot err")),
+        LibTpuError::wgsl_shader_lowering_error("Convolution", "BF16", 1, String::from("conv err")),
+        LibTpuError::wgsl_shader_lowering_error(
+            "FlashAttentionFused",
+            "F8E4M3FN",
+            2,
+            String::from("attn err"),
+        ),
+        LibTpuError::wgsl_shader_lowering_error(
+            "CustomCall",
+            "C128",
+            4,
+            String::from("custom err"),
+        ),
+        LibTpuError::wgsl_vliw_bitstream_trap(
+            "jfc",
+            0,
+            0,
+            "invalid_bundle_magic",
+            0x22,
+            0x00,
+            String::from("jfc magic"),
+        ),
+        LibTpuError::wgsl_vliw_bitstream_trap(
+            "dfc",
+            0,
+            32,
+            "misaligned_imem_length",
+            0x33,
+            0x11,
+            String::from("dfc len"),
+        ),
+        LibTpuError::wgsl_vliw_bitstream_trap(
+            "pfc",
+            1,
+            40,
+            "highway_hash_tag_mismatch",
+            0xAA,
+            0xBB,
+            String::from("pfc tag"),
+        ),
+        LibTpuError::wgsl_vliw_bitstream_trap(
+            "vfc",
+            1,
+            52,
+            "invalid_sparsecore_magic",
+            0x52,
+            0x00,
+            String::from("sc magic"),
+        ),
+        LibTpuError::wgsl_vliw_bitstream_trap(
+            "gfc",
+            2,
+            64,
+            "sparsecore_highway_tag_mismatch",
+            0xCC,
+            0xDD,
+            String::from("sc tag"),
+        ),
+        LibTpuError::wgsl_vliw_bitstream_trap(
+            "iwc",
+            3,
+            128,
+            "invalid_sparsecore_opcode",
+            6,
+            9,
+            String::from("sc op"),
+        ),
+        LibTpuError::wgsl_vliw_bitstream_trap(
+            "sc_v2",
+            0,
+            16,
+            "out_of_bounds_hbm_dma",
+            0,
+            1,
+            String::from("sc_v2 dma"),
+        ),
+        LibTpuError::wgsl_vliw_bitstream_trap(
+            "sc_v3",
+            0,
+            24,
+            "invalid_bundle_magic",
+            0x53,
+            0x00,
+            String::from("sc_v3 magic"),
+        ),
+        LibTpuError::wasm_runtime_unsupported(
+            "wasm32-unknown-unknown",
+            "posix_tcp_socket",
+            String::from("no tcp"),
+        ),
+        LibTpuError::wasm_runtime_unsupported(
+            "wasm32-wasip1",
+            "shared_array_buffer_workers",
+            String::from("no sab wasip1"),
+        ),
+        LibTpuError::wasm_runtime_unsupported(
+            "wasm32-wasip2",
+            "posix_tcp_socket",
+            String::from("no tcp wasip2"),
+        ),
+        LibTpuError::wasm_runtime_unsupported(
+            "wasm32-unknown-emscripten",
+            "shared_array_buffer_workers",
+            String::from("no sab emscripten"),
+        ),
+    ];
+
+    for err in cases {
+        let sp = err.to_status_proto();
+        assert_eq!(LibTpuError::from_status_proto(&sp), Err(err.clone()));
+        let digest = err.to_megascale_error_digest_event_proto();
+        assert_eq!(
+            LibTpuError::from_megascale_error_digest_event_proto(&digest),
+            Err(err)
+        );
+    }
+
+    let unknown_env = crate::SiliconErrorEnvelopeProto {
+        variant_tag: String::from("UnregisteredFutureVariant"),
+        ..crate::SiliconErrorEnvelopeProto::default()
+    };
+    assert_eq!(
+        LibTpuError::from_silicon_error_envelope_proto(&unknown_env),
+        None
+    );
+    assert_eq!(
+        LibTpuError::ProfilerNotActive.to_silicon_error_envelope_proto(),
+        None
+    );
+
+    let stage = crate::WgslComputeStageProto {
+        stage_index: 0,
+        entry_point: String::from("mxu_tiled_gemm_main"),
+        wgsl_source: String::from(
+            "@compute @workgroup_size(16, 16, 1) fn mxu_tiled_gemm_main() {}",
+        ),
+        workgroup_x: 16,
+        workgroup_y: 16,
+        workgroup_z: 1,
+        dispatch_x: 4,
+        dispatch_y: 4,
+        dispatch_z: 1,
+        uses_shader_f16: true,
+        is_ici_collective_barrier: false,
+        pipeline_blake3_tag64: 0xDEAD_BEEF_CAFE_BABE,
+        input_buffer_slots: vec![0, 1],
+        output_buffer_slots: vec![2],
+    };
+    let bundle = crate::WgslExecutableBundleProto {
+        tpu_generation: 7,
+        dispatch_mode: 1,
+        stages: vec![stage],
+        vmem_workgroup_bytes: 8192,
+        requires_raw_vliw_vm: false,
+        imem_bundle_byte_width: 64,
+        sc_bundle_byte_width: 24,
+    };
+    let decoded_bundle = crate::WgslExecutableBundleProto::decode_proto(&bundle.encode_proto());
+    assert_eq!(decoded_bundle, Ok(bundle));
+
+    let vm_summary = crate::WgslVliwVmExecutionSummaryProto {
+        cycles_elapsed: 48,
+        tc_bundles_retired: 6,
+        sc_instructions_retired: 2,
+        final_pc_bytes: 384,
+        final_sync_flag: 3,
+        trace_records_emitted: 8,
+        trap_code: 0,
+        trap_pc_offset: 0,
+    };
+    assert_eq!(
+        crate::WgslVliwVmExecutionSummaryProto::decode_proto(&vm_summary.encode_proto()),
+        Ok(vm_summary)
+    );
+
+    let telem = crate::WebGpuAdapterTelemetryProto {
+        adapter_name: String::from("Apple M-Series GPU"),
+        backend_api: String::from("webgpu"),
+        device_type: String::from("IntegratedGpu"),
+        feature_mask: 5,
+        max_storage_buffer_binding_bytes: 134_217_728,
+        max_buffer_bytes: 268_435_456,
+        max_compute_workgroup_storage_bytes: 32_768,
+        active_wgsl_mode: String::from("auto"),
+        cached_pipelines: 3,
+    };
+    assert_eq!(
+        crate::WebGpuAdapterTelemetryProto::decode_proto(&telem.encode_proto()),
+        Ok(telem)
+    );
+}

@@ -361,7 +361,7 @@ impl PosixKernelDriverBackend {
         size: usize,
         _offset_bytes: u64,
     ) -> LibTpuResult<(usize, bool)> {
-        super::non_unix_host::mmap_bar0_anon(fd, size).map(|vaddr| (vaddr, true))
+        non_unix_host::mmap_bar0_anon(fd, size).map(|vaddr| (vaddr, true))
     }
 
     /// Maps an anonymous `PCIe` BAR buffer of `size` bytes when `fd < 0` on non-Unix hosts.
@@ -382,7 +382,7 @@ impl PosixKernelDriverBackend {
         size: usize,
         _offset_bytes: u64,
     ) -> LibTpuResult<usize> {
-        super::non_unix_host::mmap_bar0_anon(fd, size)
+        non_unix_host::mmap_bar0_anon(fd, size)
     }
 
     /// Maps a `PCIe` BAR0 region of `size` bytes on file descriptor `fd` (or anonymous memory when `fd == -1`).
@@ -436,34 +436,68 @@ impl PosixKernelDriverBackend {
     /// Returns [`LibTpuError::HardwareIoError`] if `size == 0` or `addr` is not an active mapping.
     #[cfg(not(unix))]
     pub fn munmap_bar0(&self, addr: usize, size: usize) -> LibTpuResult<()> {
-        super::non_unix_host::munmap_bar0_anon(addr, size)
+        non_unix_host::munmap_bar0_anon(addr, size)
     }
 
-    /// Allocates an anonymous read-write memory-mapped `PCIe` BAR0 buffer of `size` bytes
-    /// using `memmap2::MmapOptions`.
+    /// Allocates an anonymous read-write `4096`-byte page-aligned heap BAR0 buffer of `size` bytes.
+    ///
+    /// Serves as the target-portable twin used directly on `wasm32` where POSIX `mmap` / `memmap2` is unavailable.
     ///
     /// # Arguments
     ///
-    /// * `size` - Mapping byte size (must be `> 0` and within OS virtual address limits).
+    /// * `size` - Buffer byte size (must be `> 0` and fit within `Layout::from_size_align(size, 4096)`).
     ///
     /// # Errors
     ///
-    /// Returns [`LibTpuError::InvalidArgument`] if `size == 0` or [`LibTpuError::HardwareIoError`] if `memmap2` allocation fails.
-    pub fn allocate_anon_bar0_mmap(&self, size: ByteSize) -> LibTpuResult<memmap2::MmapMut> {
+    /// Returns [`LibTpuError::InvalidArgument`] if `size == 0` or [`LibTpuError::HardwareIoError`]
+    /// if layout validation or aligned allocation fails.
+    pub fn allocate_anon_bar0_heap_aligned(
+        &self,
+        size: ByteSize,
+    ) -> LibTpuResult<AlignedAnonBarHeapBuffer> {
+        let _ = self;
+        AlignedAnonBarHeapBuffer::allocate(size)
+    }
+
+    /// Allocates an anonymous read-write memory-mapped `PCIe` BAR0 buffer of `size` bytes.
+    ///
+    /// Uses `memmap2::MmapOptions` on native OS targets and `4096`-byte aligned [`AlignedAnonBarHeapBuffer`]
+    /// on `wasm32`.
+    ///
+    /// # Arguments
+    ///
+    /// * `size` - Mapping byte size (must be `> 0` and within virtual address limits).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LibTpuError::InvalidArgument`] if `size == 0` or [`LibTpuError::HardwareIoError`]
+    /// if underlying anonymous memory allocation fails.
+    pub fn allocate_anon_bar0_mmap(&self, size: ByteSize) -> LibTpuResult<AnonBarBuffer> {
+        let _ = self;
         if size.0 == 0 {
             return Err(LibTpuError::InvalidArgument {
                 parameter: "size",
                 reason: String::from("Anonymous BAR0 mmap size must be greater than 0"),
             });
         }
-        memmap2::MmapOptions::new()
-            .len(size.0)
-            .map_anon()
-            .map_err(|err| LibTpuError::HardwareIoError {
-                operation: "memmap2::map_anon",
-                errno: err.raw_os_error().unwrap_or(22),
-                message: err.to_string(),
+        #[cfg(not(target_family = "wasm"))]
+        {
+            let mmap = memmap2::MmapOptions::new()
+                .len(size.0)
+                .map_anon()
+                .map_err(|err| LibTpuError::HardwareIoError {
+                    operation: "memmap2::map_anon",
+                    errno: err.raw_os_error().unwrap_or(22),
+                    message: err.to_string(),
+                })?;
+            Ok(AnonBarBuffer { inner: mmap })
+        }
+        #[cfg(target_family = "wasm")]
+        {
+            Ok(AnonBarBuffer {
+                inner: AlignedAnonBarHeapBuffer::allocate(size)?,
             })
+        }
     }
 
     /// Allocates an OS-backed event notification descriptor pair `(read_fd, write_fd)` so callers
@@ -488,7 +522,7 @@ impl PosixKernelDriverBackend {
     #[cfg(not(unix))]
     #[allow(clippy::unnecessary_wraps)]
     pub fn create_eventfd_pair(&self) -> LibTpuResult<(EventFdHandle, EventFdHandle)> {
-        Ok(super::non_unix_host::create_pipe_pair())
+        Ok(non_unix_host::create_pipe_pair())
     }
 
     /// Closes both endpoints of an event descriptor pair returned by [`PosixKernelDriverBackend::create_eventfd_pair`].
@@ -553,7 +587,7 @@ impl PosixKernelDriverBackend {
     /// Returns [`LibTpuError::EventFdError`] if `write_fd` is invalid or closed.
     #[cfg(not(unix))]
     pub fn signal_eventfd(&self, write_fd: EventFdHandle, counter_delta: u64) -> LibTpuResult<()> {
-        super::non_unix_host::signal_pipe(write_fd, counter_delta)
+        non_unix_host::signal_pipe(write_fd, counter_delta)
     }
 
     /// Reads an 8-byte little-endian interrupt counter value from `read_fd` without blocking
@@ -598,7 +632,7 @@ impl PosixKernelDriverBackend {
     /// Returns [`LibTpuError::EventFdError`] if `read_fd` is invalid or empty.
     #[cfg(not(unix))]
     pub fn read_eventfd(&self, read_fd: EventFdHandle) -> LibTpuResult<u64> {
-        super::non_unix_host::read_pipe_nonblocking(read_fd)
+        non_unix_host::read_pipe_nonblocking(read_fd)
     }
 
     /// Polls `read_fd` for up to `timeout_ms` milliseconds using `libc::poll` and reads the 8-byte
@@ -651,7 +685,7 @@ impl PosixKernelDriverBackend {
         read_fd: EventFdHandle,
         timeout_ms: i32,
     ) -> LibTpuResult<u64> {
-        super::non_unix_host::wait_pipe(read_fd, timeout_ms)
+        non_unix_host::wait_pipe(read_fd, timeout_ms)
     }
 
     /// Allocates a single OS-backed event notification descriptor (`SYS_eventfd2` on Linux,
@@ -689,7 +723,7 @@ pub(crate) fn create_posix_pipe_read_fd() -> i32 {
 /// Allocates a virtual event pipe read descriptor on non-Unix platforms.
 #[cfg(not(unix))]
 pub(crate) fn create_posix_pipe_read_fd() -> i32 {
-    super::non_unix_host::create_closed_write_pipe_read_fd()
+    non_unix_host::create_closed_write_pipe_read_fd()
 }
 
 /// Validates that an OS-created [`EventFdHandle`] is non-negative.
@@ -922,7 +956,7 @@ impl SyscallProvider for PosixKernelDriverBackend {
 
     #[cfg(not(unix))]
     fn close_device(&self, fd: i32) -> LibTpuResult<()> {
-        super::non_unix_host::close_virtual_fd(fd)
+        non_unix_host::close_virtual_fd(fd)
     }
 
     fn is_real_posix_kernel_driver(&self) -> bool {
@@ -1104,7 +1138,7 @@ impl SyscallProvider for PosixKernelDriverBackend {
         }
         #[cfg(not(unix))]
         {
-            let _ = use_msg_zerocopy;
+            let _ = (header, payload, use_msg_zerocopy);
             map_sendmsg_result(-1, 95)
         }
     }
@@ -1136,3 +1170,161 @@ pub const LINUX_ARCH_REQ_XCOMP_PERM: u64 = 0x1023;
 
 /// Intel XSAVE state-component bit index for `AMX` `8 KiB` `tmm0..tmm7` tile register file (`XFEATURE_XTILEDATA = 18`).
 pub const LINUX_XFEATURE_XTILEDATA_BIT: u64 = 18;
+
+/// Target-portable `4096`-byte page-aligned zeroed anonymous BAR0 heap buffer (`AlignedAnonBarHeapBuffer`).
+///
+/// Used as the backing implementation of [`AnonBarBuffer`] on `wasm32` targets (where `memmap2`
+/// is unavailable) and tested directly on native hosts for `100.00%` twin coverage.
+#[derive(Debug)]
+pub struct AlignedAnonBarHeapBuffer {
+    /// Non-null `4096`-byte aligned base pointer.
+    ptr: std::ptr::NonNull<u8>,
+    /// Validated `4096`-byte aligned allocation layout (`size > 0`).
+    layout: std::alloc::Layout,
+}
+
+// SAFETY: `AlignedAnonBarHeapBuffer` uniquely owns its heap allocation `[ptr .. ptr + layout.size())`.
+unsafe impl Send for AlignedAnonBarHeapBuffer {}
+// SAFETY: Shared `&AlignedAnonBarHeapBuffer` grants only immutable `&[u8]` access.
+unsafe impl Sync for AlignedAnonBarHeapBuffer {}
+
+impl AlignedAnonBarHeapBuffer {
+    /// Allocates a zero-initialized `4096`-byte aligned BAR0 heap buffer of `size` bytes.
+    ///
+    /// # Arguments
+    ///
+    /// * `size` - Requested allocation byte size (`> 0`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LibTpuError::InvalidArgument`] when `size == 0` or [`LibTpuError::HardwareIoError`]
+    /// when `Layout::from_size_align(size, 4096)` overflows or the allocator returns null.
+    pub fn allocate(size: ByteSize) -> LibTpuResult<Self> {
+        if size.0 == 0 {
+            return Err(LibTpuError::InvalidArgument {
+                parameter: "size",
+                reason: String::from("Anonymous BAR0 buffer size must be greater than 0"),
+            });
+        }
+        let layout = std::alloc::Layout::from_size_align(size.0, 4096).map_err(|err| {
+            LibTpuError::HardwareIoError {
+                operation: "Layout::from_size_align",
+                errno: 22,
+                message: err.to_string(),
+            }
+        })?;
+        // SAFETY: `layout.size() == size.0 > 0` and alignment `4096` is a valid power of two.
+        let raw_ptr = unsafe { std::alloc::alloc_zeroed(layout) };
+        let ptr = validate_anon_bar_alloc_ptr(raw_ptr, size.0)?;
+        Ok(Self { ptr, layout })
+    }
+
+    /// Returns an immutable byte slice over the `4096`-byte aligned BAR0 buffer.
+    #[must_use]
+    pub const fn as_slice(&self) -> &[u8] {
+        // SAFETY: `self.ptr` points to `self.layout.size()` initialized bytes owned by `self`.
+        unsafe { std::slice::from_raw_parts(self.ptr.as_ptr(), self.layout.size()) }
+    }
+
+    /// Returns a mutable byte slice over the `4096`-byte aligned BAR0 buffer.
+    #[must_use]
+    pub const fn as_mut_slice(&mut self) -> &mut [u8] {
+        // SAFETY: `&mut self` guarantees exclusive access to `self.layout.size()` initialized bytes.
+        unsafe { std::slice::from_raw_parts_mut(self.ptr.as_ptr(), self.layout.size()) }
+    }
+}
+
+impl std::ops::Deref for AlignedAnonBarHeapBuffer {
+    type Target = [u8];
+
+    fn deref(&self) -> &Self::Target {
+        self.as_slice()
+    }
+}
+
+impl std::ops::DerefMut for AlignedAnonBarHeapBuffer {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        self.as_mut_slice()
+    }
+}
+
+impl Drop for AlignedAnonBarHeapBuffer {
+    fn drop(&mut self) {
+        // SAFETY: `self.ptr` was allocated with `self.layout` in `AlignedAnonBarHeapBuffer::allocate`.
+        unsafe { std::alloc::dealloc(self.ptr.as_ptr(), self.layout) };
+    }
+}
+
+/// Cross-platform anonymous BAR0 buffer returned by [`PosixKernelDriverBackend::allocate_anon_bar0_mmap`].
+///
+/// Wraps `memmap2::MmapMut` on native operating systems and [`AlignedAnonBarHeapBuffer`] on `wasm32`.
+#[derive(Debug)]
+pub struct AnonBarBuffer {
+    /// Target-specific anonymous buffer storage.
+    #[cfg(not(target_family = "wasm"))]
+    inner: memmap2::MmapMut,
+    /// `4096`-byte aligned heap backing on `wasm32`.
+    #[cfg(target_family = "wasm")]
+    inner: AlignedAnonBarHeapBuffer,
+}
+
+impl AnonBarBuffer {
+    /// Returns an immutable byte slice over the mapped BAR0 aperture.
+    #[must_use]
+    pub fn as_slice(&self) -> &[u8] {
+        &self.inner
+    }
+
+    /// Returns a mutable byte slice over the mapped BAR0 aperture.
+    #[must_use]
+    pub fn as_mut_slice(&mut self) -> &mut [u8] {
+        &mut self.inner
+    }
+}
+
+impl std::ops::Deref for AnonBarBuffer {
+    type Target = [u8];
+
+    fn deref(&self) -> &Self::Target {
+        self.as_slice()
+    }
+}
+
+impl std::ops::DerefMut for AnonBarBuffer {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        self.as_mut_slice()
+    }
+}
+
+/// Validates that `alloc_zeroed` returned a non-null pointer for an anonymous BAR0 buffer.
+///
+/// # Arguments
+///
+/// * `raw_ptr` - Raw pointer returned by `std::alloc::alloc_zeroed`.
+/// * `size_bytes` - Requested allocation byte length for diagnostics.
+///
+/// # Errors
+///
+/// Returns [`LibTpuError::HardwareIoError`] (`ENOMEM = 12`) when `raw_ptr` is null.
+fn validate_anon_bar_alloc_ptr(
+    raw_ptr: *mut u8,
+    size_bytes: usize,
+) -> LibTpuResult<std::ptr::NonNull<u8>> {
+    std::ptr::NonNull::new(raw_ptr).ok_or_else(|| LibTpuError::HardwareIoError {
+        operation: "alloc_zeroed",
+        errno: 12,
+        message: format!("Failed allocating {size_bytes} bytes for anonymous BAR0 buffer"),
+    })
+}
+
+#[cfg(test)]
+#[cfg_attr(coverage_nightly, coverage(off))]
+mod anon_bar_alloc_ptr_tests {
+    //! Unit test verifying null-pointer OOM handling in [`validate_anon_bar_alloc_ptr`].
+    use super::*;
+
+    #[test]
+    fn rejects_null_anon_bar_allocation_pointer() {
+        assert!(validate_anon_bar_alloc_ptr(std::ptr::null_mut(), 4096).is_err());
+    }
+}

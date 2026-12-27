@@ -739,10 +739,24 @@ impl SimulatedTpuHal {
                             | TpuOpCode::SubF32
                             | TpuOpCode::MulF32
                     ) {
+                    #[cfg(any(
+                        target_arch = "aarch64",
+                        target_arch = "x86_64",
+                        all(target_arch = "wasm32", target_feature = "simd128")
+                    ))]
                     let vec_n = if isa == SimdIsaLevel::ScalarPortable {
                         0_usize
                     } else {
                         len & !3_usize
+                    };
+                    #[cfg(not(any(
+                        target_arch = "aarch64",
+                        target_arch = "x86_64",
+                        all(target_arch = "wasm32", target_feature = "simd128")
+                    )))]
+                    let vec_n = {
+                        let _ = isa;
+                        0_usize
                     };
                     #[cfg(target_arch = "aarch64")]
                     {
@@ -792,8 +806,30 @@ impl SimulatedTpuHal {
                             i += 4;
                         }
                     }
-                    #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
-                    let vec_n = 0_usize;
+                    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+                    {
+                        use core::arch::wasm32::{
+                            f32x4_add, f32x4_mul, f32x4_sub, v128_load, v128_store,
+                        };
+                        let mut i = 0_usize;
+                        while i < vec_n {
+                            let byte_off = (start + i) * 4;
+                            // SAFETY: `start + i + 4 <= n` and `b0.len() >= n * 4`, `b1.len() >= n * 4`, `dst.len() == len * 4`.
+                            unsafe {
+                                let va = v128_load(b0.as_ptr().add(byte_off).cast());
+                                let vb = v128_load(b1.as_ptr().add(byte_off).cast());
+                                let vr = if opcode == TpuOpCode::SubF32 {
+                                    f32x4_sub(va, vb)
+                                } else if opcode == TpuOpCode::MulF32 {
+                                    f32x4_mul(va, vb)
+                                } else {
+                                    f32x4_add(va, vb)
+                                };
+                                v128_store(dst.as_mut_ptr().add(i * 4).cast(), vr);
+                            }
+                            i += 4;
+                        }
+                    }
                     vec_n
                 } else {
                     0_usize

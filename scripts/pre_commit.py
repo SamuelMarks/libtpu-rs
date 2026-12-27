@@ -43,6 +43,8 @@ sys.path[0:0] = [
     str(Path(__file__).resolve().parent.parent / "python"),
 ]
 
+from scripts._pre_commit_wasm import run_pre_commit_wasm_gates  # noqa: E402
+
 STAGE_CACHE_SCHEMA_VERSION: Final[int] = 1
 PROTO_SYNC_MANIFEST_VERSION: Final[int] = 1
 MAX_RUST_FILE_LINES: Final[int] = 2000
@@ -1258,6 +1260,7 @@ def hook_clippy(
 
     print("==> [lint] Verifying rustdoc lints...")
     env = get_augmented_env()
+    run_pre_commit_wasm_gates(repo_root, resolve_cargo_target_dir(repo_root), env, run_command)
     env["RUSTDOCFLAGS"] = "-D warnings -D missing_docs -D rustdoc::broken_intra_doc_links"
     run_command(
         ["cargo", "doc", "--workspace", "--no-deps", "--document-private-items"],
@@ -2393,21 +2396,15 @@ def find_prost_out_dir(repo_root: Path) -> Path | None:
     Returns:
         Newest `out` directory path under `target/`, or `None` if not yet built.
     """
-    primary_roots: list[Path] = []
     is_real_repo = repo_root.resolve() == get_repo_root().resolve()
-    if is_real_repo:
-        env_target = os.environ.get("CARGO_TARGET_DIR", "").strip()
-        if env_target:
-            primary_roots.append(Path(env_target).resolve())
-    primary_roots.append((repo_root / "target").resolve())
-
-    candidates: list[Path] = []
-    for root in primary_roots:
-        candidates.extend(_scan_target_root_for_prost_out_dirs(root))
+    env_target = os.environ.get("CARGO_TARGET_DIR", "").strip() if is_real_repo else ""
+    if env_target:
+        candidates = _scan_target_root_for_prost_out_dirs(Path(env_target).resolve())
         if candidates:
-            break
+            return max(candidates, key=lambda d: (d / "generated_proto_traits.rs").stat().st_mtime)
 
-    if not candidates and is_real_repo:
+    candidates = _scan_target_root_for_prost_out_dirs((repo_root / "target").resolve())
+    if is_real_repo:
         shared = (repo_root.parent / "shared-cargo-target" / "global-target").resolve()
         candidates.extend(_scan_target_root_for_prost_out_dirs(shared))
 
@@ -3453,6 +3450,7 @@ def hook_all(
             ["cargo", "clippy", "--workspace", "--all-targets", "--", "-D", "warnings"],
             cwd=repo_root,
         )
+        run_pre_commit_wasm_gates(repo_root, target_dir, get_augmented_env(), run_command)
         rs_docs, rs_doc_total = calculate_rust_doc_coverage(
             repo_root,
             force_run=True,

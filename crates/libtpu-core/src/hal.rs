@@ -52,6 +52,9 @@ pub mod vm;
 /// Calibrated Cloud TPU VPU Extended Unary Pipeline (`EUP`) hardware polynomial ROM models.
 ///
 pub mod vpu_eup_rom;
+/// Pure-Rust structured `WGSL` compute shader lowerer and `@workgroup_size(128, 1, 1)` raw VLIW/SparseCore VM.
+///
+pub mod wgsl;
 
 #[cfg(test)]
 #[allow(clippy::indexing_slicing)]

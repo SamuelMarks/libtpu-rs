@@ -23,6 +23,30 @@ from libtpu._interop import (
 from libtpu._interop import (
     call_native_c as call_native_c,
 )
+from libtpu._webgpu_bridge import (
+    JsWebGpuBufferBridge as JsWebGpuBufferBridge,
+)
+from libtpu._webgpu_bridge import (
+    JsWebGpuClientBridge as JsWebGpuClientBridge,
+)
+from libtpu._webgpu_bridge import (
+    WebGpuJsClientFactory as WebGpuJsClientFactory,
+)
+from libtpu._webgpu_bridge import (
+    configure_pyodide_default_init_args as configure_pyodide_default_init_args,
+)
+from libtpu._webgpu_bridge import (
+    is_pyodide_runtime as is_pyodide_runtime,
+)
+from libtpu._webgpu_bridge import (
+    lower_hlo_to_wgsl_bundle_proto as lower_hlo_to_wgsl_bundle_proto,
+)
+from libtpu._webgpu_bridge import (
+    webgpu_execute_async as webgpu_execute_async,
+)
+from libtpu._webgpu_bridge import (
+    webgpu_execute_raw_vliw_async as webgpu_execute_raw_vliw_async,
+)
 
 __version__: str
 _TCMALLOC_MAP_RE: Final[Pattern[str]]

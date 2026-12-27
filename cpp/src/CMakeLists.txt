@@ -23,7 +23,7 @@ else()
     set(_CARGO_DEBUG_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../../target/debug")
     if(DEFINED ENV{CARGO_TARGET_DIR} AND EXISTS "$ENV{CARGO_TARGET_DIR}/debug")
         set(_CARGO_DEBUG_DIR "$ENV{CARGO_TARGET_DIR}/debug")
-    elseif(NOT EXISTS "${_CARGO_DEBUG_DIR}/${_LIBTPU_CDYLIB_NAME}" AND NOT EXISTS "${_CARGO_DEBUG_DIR}/libtpu.a")
+    else()
         execute_process(
             COMMAND cargo metadata --format-version 1 --no-deps
             WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/../.."
@@ -32,7 +32,7 @@ else()
             ERROR_QUIET
         )
         string(REGEX MATCH "\"target_directory\":\"([^\"]+)\"" _CARGO_TGT_MATCH "${CARGO_METADATA_JSON}")
-        if(CMAKE_MATCH_1 AND EXISTS "${CMAKE_MATCH_1}/debug")
+        if(CMAKE_MATCH_1 AND (EXISTS "${CMAKE_MATCH_1}/debug/${_LIBTPU_CDYLIB_NAME}" OR EXISTS "${CMAKE_MATCH_1}/debug/libtpu.a"))
             set(_CARGO_DEBUG_DIR "${CMAKE_MATCH_1}/debug")
         endif()
     endif()

@@ -271,14 +271,15 @@ impl LinuxDeviceHal {
         fence(Ordering::Release);
         let _ = ap2.write_csr_u64(MmioOffset(rmap.tc0_run_status_csr), 1);
 
-        let start_inst = std::time::Instant::now();
+        let start_inst = crate::types::MonotonicInstant::now();
         let spin_deadline = start_inst + std::time::Duration::from_micros(HYBRID_SPIN_MAX_US);
         let deadline = start_inst + std::time::Duration::from_millis(timeout_ms.max(1));
 
         let mut observed_sync = ap2
             .read_csr_u64(MmioOffset(rmap.tc0_vwait_sync_flag_state_csr))
             .unwrap_or(0);
-        while observed_sync < target_sync && std::time::Instant::now() < spin_deadline.min(deadline)
+        while observed_sync < target_sync
+            && crate::types::MonotonicInstant::now() < spin_deadline.min(deadline)
         {
             std::hint::spin_loop();
             let st = self.read_bar0_csr(BAR0_CSR_TENSORCORE_STATUS);
@@ -295,11 +296,11 @@ impl LinuxDeviceHal {
         }
 
         let posix = PosixKernelDriverBackend::new();
-        while observed_sync < target_sync && std::time::Instant::now() < deadline {
+        while observed_sync < target_sync && crate::types::MonotonicInstant::now() < deadline {
             if let Some((read_fd, _)) = self.os_eventfd_pair {
                 let rem_ms = i32::try_from(
                     deadline
-                        .saturating_duration_since(std::time::Instant::now())
+                        .saturating_duration_since(crate::types::MonotonicInstant::now())
                         .as_millis(),
                 )
                 .unwrap_or(5)

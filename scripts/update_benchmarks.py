@@ -1,18 +1,8 @@
 """Deterministic benchmark runner, Cloud TPU report ingester, and `BENCHMARKS.md` updater.
 
-This module maintains the live benchmark tables embedded inside `BENCHMARKS.md` from real
-execution runs:
-1. **Live Cloud TPU Differential Runs (`--ingest-diff-report`)**: Ingests
-   `jax_differential_report.json` (produced by `scripts/live_jax_differential.py` or
-   `./scripts/experiment_runner.sh diff-jax`), optional warm GEMM execution logs (`--warm-log`),
-   and compiled Linux `x86_64` artifact directories (`--artifacts-dir`).
-2. **Live Local Host Microbenchmark Reruns (`--run-local`)**: Compiles and executes representative
-   StableHLO workloads (`add`, `reduce_sum`, and `64x64`–`1024x1024` `f32`/`bf16` `dot_general`)
-   through `libtpu.TpuClient`, separating cold `PJRT_Client_Compile` latency from warm
-   steady-state `PJRT_LoadedExecutable_Execute` latency and effective `GFLOP/s`.
-3. **Self-Contained Rendering & Drift Verification (`--check`)**: Re-renders all Markdown tables
-   between `<!-- BEGIN GENERATED ... -->` and `<!-- END GENERATED ... -->` markers directly from
-   the embedded JSON run manifest in `BENCHMARKS.md` (`<!-- BEGIN EMBEDDED BENCHMARK JSON -->`).
+Maintains all generated benchmark tables in `BENCHMARKS.md` from live Cloud TPU differential
+reports (`--ingest-diff-report`), local microbenchmarks (`--run-local`), emulated-TPU CPU &
+WebGPU/WGSL suites, and self-contained embedded JSON drift & budget checks (`--check`).
 """
 
 from __future__ import annotations
@@ -35,6 +25,7 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 sys.path[:0] = [str(REPO_ROOT)]
 DEFAULT_BENCHMARKS_MD = REPO_ROOT / "BENCHMARKS.md"
 
+import scripts.web_wgsl_benchmark_tables as _wwbt  # noqa: E402
 from scripts.emulated_tpu_benchmark_tables import (  # noqa: E402
     BEGIN_EMULATED_TPU_CPU_MARKER,
     END_EMULATED_TPU_CPU_MARKER,
@@ -344,6 +335,7 @@ class _OptionalFrameworkManifest(TypedDict, total=False):
     sparsecore_16m_parity: list[SparseCore16mRow]
     pod_collectives: list[PodCollectiveRow]
     emulated_tpu_cpu: EmulatedTpuCpuSection
+    web_wgsl: _wwbt.WebWgslBenchmarkSection
 
 
 class BenchmarkManifest(_OptionalFrameworkManifest):
@@ -921,6 +913,8 @@ def _copy_optional_manifest_sections(
         target["pod_collectives"] = list(source["pod_collectives"])
     if "emulated_tpu_cpu" in source and "emulated_tpu_cpu" not in target:
         target["emulated_tpu_cpu"] = source["emulated_tpu_cpu"]
+    if "web_wgsl" in source and "web_wgsl" not in target:
+        target["web_wgsl"] = source["web_wgsl"]
     return target
 
 
@@ -2660,6 +2654,11 @@ def verify_all_benchmark_budgets(manifest: BenchmarkManifest) -> None:
             assert_emulated_tpu_cpu_budgets(manifest["emulated_tpu_cpu"])
         except ValueError as exc:
             raise BenchmarkUpdateError(str(exc)) from exc
+    if "web_wgsl" in manifest:
+        try:
+            _wwbt.assert_web_wgsl_budgets(manifest["web_wgsl"])
+        except ValueError as exc:
+            raise BenchmarkUpdateError(str(exc)) from exc
 
 
 def verify_local_microbenchmark_budgets(
@@ -2757,6 +2756,13 @@ def update_benchmarks_markdown(markdown_text: str, manifest: BenchmarkManifest) 
             END_EMULATED_TPU_CPU_MARKER,
             render_emulated_tpu_cpu_section(manifest["emulated_tpu_cpu"]),
         )
+    if _wwbt.BEGIN_WEB_WGSL_MARKER in updated and "web_wgsl" in manifest:
+        updated = _replace_between_markers(
+            updated,
+            _wwbt.BEGIN_WEB_WGSL_MARKER,
+            _wwbt.END_WEB_WGSL_MARKER,
+            _wwbt.render_web_wgsl_section(manifest["web_wgsl"]),
+        )
     return _replace_between_markers(
         updated,
         BEGIN_JSON_MARKER,
@@ -2788,6 +2794,7 @@ def main(
     parser.add_argument("--ingest-llm-training-dir", type=Path, default=None)
     parser.add_argument("--ingest-pod-report", type=Path, default=None)
     parser.add_argument("--ingest-emulated-tpu-report", type=Path, default=None)
+    parser.add_argument("--ingest-web-wgsl-report", type=Path, default=None)
     parser.add_argument("--warm-log", type=Path, default=None)
     parser.add_argument("--artifacts-dir", type=Path, default=None)
     parser.add_argument("--run-local", action="store_true")
@@ -2809,41 +2816,31 @@ def main(
 
         if args.ingest_diff_report is not None:
             manifest = ingest_cloud_tpu_diff_report(
-                manifest=manifest,
-                report_path=Path(args.ingest_diff_report),
-                warm_log_path=Path(args.warm_log) if args.warm_log is not None else None,
-                artifacts_dir=Path(args.artifacts_dir) if args.artifacts_dir is not None else None,
+                manifest,
+                Path(args.ingest_diff_report),
+                Path(args.warm_log) if args.warm_log is not None else None,
+                Path(args.artifacts_dir) if args.artifacts_dir is not None else None,
             )
-
         if args.ingest_framework_report is not None:
-            manifest = ingest_framework_diff_report(
-                manifest=manifest,
-                report_path=Path(args.ingest_framework_report),
-            )
-
+            manifest = ingest_framework_diff_report(manifest, Path(args.ingest_framework_report))
         if args.ingest_matrix_dir is not None:
-            manifest = ingest_matrix_reports_dir(
-                manifest=manifest,
-                matrix_dir=Path(args.ingest_matrix_dir),
-            )
-
+            manifest = ingest_matrix_reports_dir(manifest, Path(args.ingest_matrix_dir))
         if args.ingest_llm_training_dir is not None:
-            manifest = ingest_llm_training_dir(
-                manifest=manifest,
-                llm_dir=Path(args.ingest_llm_training_dir),
-            )
-
+            manifest = ingest_llm_training_dir(manifest, Path(args.ingest_llm_training_dir))
         if args.ingest_pod_report is not None:
-            manifest = ingest_pod_collectives_report(
-                manifest=manifest,
-                pod_path=Path(args.ingest_pod_report),
-            )
-
+            manifest = ingest_pod_collectives_report(manifest, Path(args.ingest_pod_report))
         if args.ingest_emulated_tpu_report is not None:
             try:
                 manifest["emulated_tpu_cpu"] = merge_emulated_tpu_host_report(
                     manifest.get("emulated_tpu_cpu"),
                     parse_emulated_tpu_report_file(Path(args.ingest_emulated_tpu_report)),
+                )
+            except ValueError as exc:
+                raise BenchmarkUpdateError(str(exc)) from exc
+        if args.ingest_web_wgsl_report is not None:
+            try:
+                manifest["web_wgsl"] = _wwbt.parse_web_wgsl_report_file(
+                    Path(args.ingest_web_wgsl_report)
                 )
             except ValueError as exc:
                 raise BenchmarkUpdateError(str(exc)) from exc

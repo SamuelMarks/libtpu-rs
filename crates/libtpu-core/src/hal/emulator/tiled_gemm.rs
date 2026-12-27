@@ -35,6 +35,9 @@ use std::thread::JoinHandle;
 /// Intel `AMX-BF16` `32x16p` panel packers and `32x32` outer-product tiled GEMM driver.
 ///
 mod amx_outer_driver;
+/// Apple `Accelerate.framework` (`BNNSMatMul`, `cblas_sgemm`), Darwin `sysctl`, and GCD FFI bindings.
+///
+mod apple_accelerate_ffi;
 /// `BF16`-pair panel packing and `aarch64` `BFMMLA` `8x16` tiled contraction driver.
 ///
 mod bf16_bfmmla_driver;
@@ -65,6 +68,8 @@ mod worker_pool;
 
 #[allow(clippy::wildcard_imports, unused_imports)]
 use self::amx_outer_driver::*;
+#[allow(clippy::wildcard_imports, unused_imports)]
+use self::apple_accelerate_ffi::*;
 #[allow(clippy::wildcard_imports, unused_imports)]
 use self::bf16_bfmmla_driver::*;
 pub use self::blis_tile_driver::*;

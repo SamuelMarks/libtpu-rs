@@ -229,7 +229,7 @@ pub fn ensure_calling_thread_apple_pcore_qos() {
 }
 
 #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
-/// No-op P-core QoS promotion stub on non-Apple-Silicon hosts.
+/// No-op P-core `QoS` promotion stub on non-Apple-Silicon hosts.
 #[inline]
 pub const fn ensure_calling_thread_apple_pcore_qos() {}
 
@@ -748,7 +748,7 @@ pub(super) fn try_apple_amx_accelerate_f32_gemm(
                 decode_or_round_apple_amx_f32_span(lhs_bytes, a_off, a_span, true, &mut scratch_a);
             cached_a
                 .as_ref()
-                .map_or_else(|| scratch_a.as_ptr(), |arc| arc.as_ptr())
+                .map_or(scratch_a.as_ptr(), |arc| arc.as_ptr())
         } else {
             lhs_bytes
                 .get(a_off.saturating_mul(4)..a_off.saturating_add(a_span).saturating_mul(4))
@@ -772,7 +772,7 @@ pub(super) fn try_apple_amx_accelerate_f32_gemm(
                 decode_or_round_apple_amx_f32_span(rhs_bytes, b_off, b_span, true, &mut scratch_b);
             cached_b
                 .as_ref()
-                .map_or_else(|| scratch_b.as_ptr(), |arc| arc.as_ptr())
+                .map_or(scratch_b.as_ptr(), |arc| arc.as_ptr())
         } else {
             rhs_bytes
                 .get(b_off.saturating_mul(4)..b_off.saturating_add(b_span).saturating_mul(4))

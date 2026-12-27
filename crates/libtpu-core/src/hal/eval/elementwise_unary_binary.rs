@@ -1041,10 +1041,24 @@ impl SimulatedTpuHal {
         isa: SimdIsaLevel,
     ) {
         let n = dst.len().min(lhs.len()).min(rhs.len());
+        #[cfg(any(
+            target_arch = "aarch64",
+            target_arch = "x86_64",
+            all(target_arch = "wasm32", target_feature = "simd128")
+        ))]
         let vec_n = if isa == SimdIsaLevel::ScalarPortable {
             0_usize
         } else {
             n & !3_usize
+        };
+        #[cfg(not(any(
+            target_arch = "aarch64",
+            target_arch = "x86_64",
+            all(target_arch = "wasm32", target_feature = "simd128")
+        )))]
+        let vec_n = {
+            let _ = isa;
+            0_usize
         };
         #[cfg(target_arch = "aarch64")]
         {
@@ -1090,8 +1104,27 @@ impl SimulatedTpuHal {
                 i += 4;
             }
         }
-        #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
-        let vec_n = 0_usize;
+        #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+        {
+            use core::arch::wasm32::{f32x4_add, f32x4_mul, f32x4_sub, v128_load, v128_store};
+            let mut i = 0_usize;
+            while i < vec_n {
+                // SAFETY: `i + 4 <= vec_n <= n` guarantees valid unaligned 4-element `f32` reads and writes under `simd128`.
+                unsafe {
+                    let va = v128_load(lhs.as_ptr().add(i).cast());
+                    let vb = v128_load(rhs.as_ptr().add(i).cast());
+                    let vr = if op_kind == 0 {
+                        f32x4_add(va, vb)
+                    } else if op_kind == 1 {
+                        f32x4_sub(va, vb)
+                    } else {
+                        f32x4_mul(va, vb)
+                    };
+                    v128_store(dst.as_mut_ptr().add(i).cast(), vr);
+                }
+                i += 4;
+            }
+        }
 
         let tail_dst = dst.get_mut(vec_n..n).unwrap_or(&mut []);
         let tail_a = lhs.get(vec_n..n).unwrap_or(&[]);

@@ -20,11 +20,17 @@ pub mod types {
 /// Wire-compatible HTTP/2 + Protobuf gRPC `tensorflow.CoordinationService` (`Phase 8.1`).
 ///
 pub mod coordination;
+/// Target-portable POSIX TCP and `WebAssembly` in-memory coordination wire-frame transport.
+///
+pub mod frame_transport;
+#[cfg(not(target_family = "wasm"))]
+pub use self::coordination::serve_http2_unary_stream;
 pub use self::coordination::{
     CoordinationGrpcClient, CoordinationGrpcServer, CoordinationServiceState, GrpcProtoEnvelope,
     HTTP2_CLIENT_PREFACE, HpackCodec, Http2Frame, Http2FrameType, MultiHostTopologyHandshake,
-    serve_http2_unary_stream,
+    serve_http2_unary_bytes,
 };
+pub use self::frame_transport::*;
 
 use crate::error::{LibTpuError, LibTpuResult};
 use crate::proto::{
@@ -794,27 +800,41 @@ impl DistributedCoordinator {
         &self,
         req: &CoordinationWireFrame,
     ) -> LibTpuResult<CoordinationWireFrame> {
-        use std::io::Write;
-        let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
-        let local_addr = listener.local_addr()?;
-        let mut client = std::net::TcpStream::connect(local_addr)?;
-        let (mut server_stream, _) = listener.accept()?;
+        #[cfg(not(target_family = "wasm"))]
+        {
+            use std::io::Write;
+            let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
+            let local_addr = listener.local_addr()?;
+            let mut client = std::net::TcpStream::connect(local_addr)?;
+            let (mut server_stream, _) = listener.accept()?;
 
-        let req_bytes = req.encode_to_bytes();
-        client.write_all(&req_bytes)?;
-        client.shutdown(std::net::Shutdown::Write)?;
+            let req_bytes = req.encode_to_bytes();
+            client.write_all(&req_bytes)?;
+            client.shutdown(std::net::Shutdown::Write)?;
 
-        let mut server_rx = Vec::new();
-        server_stream.read_to_end(&mut server_rx)?;
-        let decoded_req = CoordinationWireFrame::decode_from_bytes(&server_rx)?;
-        let resp = self.handle_wire_frame(&decoded_req)?;
-        let resp_bytes = resp.encode_to_bytes();
-        server_stream.write_all(&resp_bytes)?;
-        drop(server_stream);
+            let mut server_rx = Vec::new();
+            server_stream.read_to_end(&mut server_rx)?;
+            let decoded_req = CoordinationWireFrame::decode_from_bytes(&server_rx)?;
+            let resp = self.handle_wire_frame(&decoded_req)?;
+            let resp_bytes = resp.encode_to_bytes();
+            server_stream.write_all(&resp_bytes)?;
+            drop(server_stream);
 
-        let mut client_rx = Vec::new();
-        client.read_to_end(&mut client_rx)?;
-        CoordinationWireFrame::decode_from_bytes(&client_rx)
+            let mut client_rx = Vec::new();
+            client.read_to_end(&mut client_rx)?;
+            CoordinationWireFrame::decode_from_bytes(&client_rx)
+        }
+        #[cfg(target_family = "wasm")]
+        {
+            let req_bytes = req.encode_to_bytes();
+            let echoed =
+                CoordinationFrameTransport::InMemoryChannel.loopback_roundtrip(&req_bytes)?;
+            let decoded_req = CoordinationWireFrame::decode_from_bytes(&echoed)?;
+            let resp = self.handle_wire_frame(&decoded_req)?;
+            let resp_wire = CoordinationFrameTransport::InMemoryChannel
+                .loopback_roundtrip(&resp.encode_to_bytes())?;
+            CoordinationWireFrame::decode_from_bytes(&resp_wire)
+        }
     }
 }
 

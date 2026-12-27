@@ -344,7 +344,7 @@ bitflags::bitflags! {
         const TENSORCORE_PLL_LOCKED = 1 << 1;
         /// High-Bandwidth Memory (`HBM2` / `HBM2e` / `HBM3e`) controller PLL locked (`1 << 2`, `V2..=V7x`).
         const HBM_PLL_LOCKED = 1 << 2;
-        /// Inter-Chip Interconnect (`ICI`) SerDes / optical PCS PLL locked (`1 << 3`, `V2..=V7x`).
+        /// Inter-Chip Interconnect (`ICI`) `SerDes` / optical PCS PLL locked (`1 << 3`, `V2..=V7x`).
         const ICI_PLL_LOCKED = 1 << 3;
         /// `SparseCore` (`SC0..SC3`) tile-engine PLL locked (`1 << 4`, `V4`, `V5e`, `V5p`, `V6e`, `V7x`).
         const SPARSECORE_PLL_LOCKED = 1 << 4;
@@ -481,7 +481,7 @@ const _: () = assert!(size_of::<HbmDmaRingDescriptor>() == 32);
 pub type DmaRingDescriptor = HbmDmaRingDescriptor;
 
 bitflags::bitflags! {
-    /// Physical Inter-Chip Interconnect (`ICI`) optical SerDes PCS/PMA training status flags (`OpticalPcsLockFlags`).
+    /// Physical Inter-Chip Interconnect (`ICI`) optical `SerDes` PCS/PMA training status flags (`OpticalPcsLockFlags`).
     #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
     pub struct OpticalPcsLockFlags: u64 {
         /// Optical transceiver Rx Loss-of-Signal cleared (`SIGNAL_DETECT`, bit 0).

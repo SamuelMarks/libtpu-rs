@@ -349,7 +349,7 @@ impl CompiledProgram {
         compile_options: &[u8],
         record_telemetry: bool,
     ) -> LibTpuResult<Self> {
-        let compile_start = std::time::Instant::now();
+        let compile_start = crate::types::MonotonicInstant::now();
         let program_format = ProgramFormat::from_str_checked(format)?;
         let fmt_lower = String::from(program_format.as_str());
         if code.is_empty() {

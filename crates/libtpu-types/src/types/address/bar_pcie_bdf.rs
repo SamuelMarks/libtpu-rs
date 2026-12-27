@@ -342,7 +342,9 @@ impl ExternalPjrtLibraryPath {
             (a, b)
         };
         #[cfg(not(unix))]
-        let (ext_id, self_id): (Option<(u64, u64)>, Option<(u64, u64)>) = (None, None);
+        let ext_id: Option<(u64, u64)> = None;
+        #[cfg(not(unix))]
+        let self_id: Option<(u64, u64)> = None;
         Self::same_file_identity(ext_id, self_id, &ext_canon, &self_canon)
     }
 }
@@ -508,7 +510,7 @@ bitflags::bitflags! {
         const READ = 1 << 0;
         /// Device write access to pinned host/BAR2 memory (`VFIO_DMA_MAP_FLAG_WRITE = 1 << 1`).
         const WRITE = 1 << 1;
-        /// Peer-to-peer PCIe BAR2 aperture mapping (`1 << 2`).
+        /// Peer-to-peer `PCIe` BAR2 aperture mapping (`1 << 2`).
         const P2P_BAR_PEER = 1 << 2;
         /// Bidirectional read/write DMA permission (`READ | WRITE`).
         const READ_WRITE = Self::READ.bits() | Self::WRITE.bits();

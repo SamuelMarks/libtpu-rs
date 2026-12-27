@@ -4,11 +4,18 @@
 use super::*;
 use crate::proto::ProtoSchemaMessage as _;
 
-/// Framed TCP socket server for `OpenXLA` `CoordinationService` (`CoordinationTcpServer`).
+/// Framed TCP / virtual-channel server for `OpenXLA` `CoordinationService` (`CoordinationTcpServer`).
 #[derive(Debug)]
 pub struct CoordinationTcpServer {
-    /// Bound local TCP listener (`127.0.0.1:<port>`).
+    /// Bound local OS TCP listener (`127.0.0.1:<port>`) on non-`wasm32` hosts.
+    #[cfg(not(target_family = "wasm"))]
     pub(super) listener: std::net::TcpListener,
+    /// In-memory channel transport on `wasm32` hosts.
+    #[cfg(target_family = "wasm")]
+    pub(super) virtual_listener: InMemoryChannelFrameTransport,
+    /// Most recent response served on `wasm32` virtual channel for [`Self::accept_and_serve_one`].
+    #[cfg(target_family = "wasm")]
+    pub(super) last_virtual_resp: Mutex<Option<CoordinationWireFrame>>,
     /// Shared [`DistributedCoordinator`] state machine.
     pub coordinator: std::sync::Arc<DistributedCoordinator>,
 }
@@ -22,13 +29,38 @@ impl CoordinationTcpServer {
     ///
     /// # Errors
     ///
-    /// Returns [`LibTpuError`] if binding the TCP listener fails.
+    /// Returns [`LibTpuError`] if binding the TCP or virtual listener fails.
     pub fn bind(bind_addr: &str) -> LibTpuResult<Self> {
-        let listener = std::net::TcpListener::bind(bind_addr)?;
-        Ok(Self {
-            listener,
-            coordinator: std::sync::Arc::new(DistributedCoordinator::new()),
-        })
+        let coordinator = std::sync::Arc::new(DistributedCoordinator::new());
+        #[cfg(not(target_family = "wasm"))]
+        {
+            let listener = std::net::TcpListener::bind(bind_addr)?;
+            Ok(Self {
+                listener,
+                coordinator,
+            })
+        }
+        #[cfg(target_family = "wasm")]
+        {
+            let last_resp = std::sync::Arc::new(Mutex::new(None));
+            let coord_cl = std::sync::Arc::clone(&coordinator);
+            let last_cl = std::sync::Arc::clone(&last_resp);
+            let virtual_listener = InMemoryChannelFrameTransport::bind(
+                bind_addr,
+                std::sync::Arc::new(move |rx_buf| {
+                    let req = CoordinationWireFrame::decode_from_bytes(rx_buf)?;
+                    let resp = coord_cl.handle_wire_frame(&req)?;
+                    *last_cl.lock() = Some(resp.clone());
+                    Ok(resp.encode_to_bytes())
+                }),
+            )?;
+            let _ = last_resp;
+            Ok(Self {
+                virtual_listener,
+                last_virtual_resp: Mutex::new(None),
+                coordinator,
+            })
+        }
     }
 
     /// Returns the bound local [`std::net::SocketAddr`] of this coordination server.
@@ -36,8 +68,16 @@ impl CoordinationTcpServer {
     /// # Errors
     ///
     /// Returns [`LibTpuError`] if querying the socket address fails.
+    #[allow(clippy::missing_const_for_fn, clippy::unnecessary_wraps)]
     pub fn local_addr(&self) -> LibTpuResult<std::net::SocketAddr> {
-        Ok(self.listener.local_addr()?)
+        #[cfg(not(target_family = "wasm"))]
+        {
+            Ok(self.listener.local_addr()?)
+        }
+        #[cfg(target_family = "wasm")]
+        {
+            Ok(self.virtual_listener.local_addr())
+        }
     }
 
     /// Accepts and serves a single incoming [`CoordinationWireFrame`] TCP client connection.
@@ -46,14 +86,29 @@ impl CoordinationTcpServer {
     ///
     /// Returns [`LibTpuError`] if accepting, reading, handling, or writing the TCP frame fails.
     pub fn accept_and_serve_one(&self) -> LibTpuResult<CoordinationWireFrame> {
-        use std::io::Write;
-        let (mut stream, _) = self.listener.accept()?;
-        let mut rx_buf = Vec::new();
-        stream.read_to_end(&mut rx_buf)?;
-        let req = CoordinationWireFrame::decode_from_bytes(&rx_buf)?;
-        let resp = self.coordinator.handle_wire_frame(&req)?;
-        stream.write_all(&resp.encode_to_bytes())?;
-        Ok(resp)
+        #[cfg(not(target_family = "wasm"))]
+        {
+            use std::io::Write;
+            let (mut stream, _) = self.listener.accept()?;
+            let mut rx_buf = Vec::new();
+            stream.read_to_end(&mut rx_buf)?;
+            let req = CoordinationWireFrame::decode_from_bytes(&rx_buf)?;
+            let resp = self.coordinator.handle_wire_frame(&req)?;
+            stream.write_all(&resp.encode_to_bytes())?;
+            Ok(resp)
+        }
+        #[cfg(target_family = "wasm")]
+        {
+            self.last_virtual_resp
+                .lock()
+                .take()
+                .ok_or_else(|| LibTpuError::IoError {
+                    operation: "CoordinationTcpServer::accept_and_serve_one",
+                    reason: String::from(
+                        "No pending virtual CoordinationWireFrame queued on wasm32 listener",
+                    ),
+                })
+        }
     }
 }
 
@@ -91,14 +146,25 @@ impl CoordinationTcpClient {
         server: &CoordinationTcpServer,
         req: &CoordinationWireFrame,
     ) -> LibTpuResult<CoordinationWireFrame> {
-        use std::io::Write;
-        let mut client = std::net::TcpStream::connect(self.server_addr)?;
-        client.write_all(&req.encode_to_bytes())?;
-        client.shutdown(std::net::Shutdown::Write)?;
-        let _ = server.accept_and_serve_one()?;
-        let mut rx_buf = Vec::new();
-        client.read_to_end(&mut rx_buf)?;
-        CoordinationWireFrame::decode_from_bytes(&rx_buf)
+        #[cfg(not(target_family = "wasm"))]
+        {
+            use std::io::Write;
+            let mut client = std::net::TcpStream::connect(self.server_addr)?;
+            client.write_all(&req.encode_to_bytes())?;
+            client.shutdown(std::net::Shutdown::Write)?;
+            let _ = server.accept_and_serve_one()?;
+            let mut rx_buf = Vec::new();
+            client.read_to_end(&mut rx_buf)?;
+            CoordinationWireFrame::decode_from_bytes(&rx_buf)
+        }
+        #[cfg(target_family = "wasm")]
+        {
+            let rx_bytes =
+                InMemoryChannelFrameTransport::exchange(self.server_addr, &req.encode_to_bytes())?;
+            let decoded = CoordinationWireFrame::decode_from_bytes(&rx_bytes)?;
+            *server.last_virtual_resp.lock() = Some(decoded);
+            server.accept_and_serve_one()
+        }
     }
 }
 

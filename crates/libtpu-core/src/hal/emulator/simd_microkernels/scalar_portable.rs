@@ -712,6 +712,13 @@ pub fn dequantize_mxfp4_blocks_with_isa(
                         unpack_mxfp4_block32_avx512(p16.as_ptr(), exp_byte, d32.as_mut_ptr());
                     }
                 }
+                #[cfg(target_arch = "wasm32")]
+                SimdIsaLevel::WasmSimd128 if cfg!(target_feature = "simd128") => {
+                    // SAFETY: `chunks_exact(16)` and `chunks_exact_mut(32)` guarantee exact sizes and `simd128` is active.
+                    unsafe {
+                        unpack_mxfp4_block32_wasm_simd128(p16.as_ptr(), exp_byte, d32.as_mut_ptr());
+                    }
+                }
                 _ => unpack_mxfp4_block32_portable(p16, exp_byte, d32),
             }
         }

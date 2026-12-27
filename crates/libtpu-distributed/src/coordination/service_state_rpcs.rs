@@ -4,6 +4,48 @@
 use super::*;
 use prost::Message as _;
 
+/// Computes the remaining wait duration until `deadline`, returning `None` when `deadline` has already expired.
+///
+/// # Arguments
+///
+/// * `deadline` - Target [`MonotonicInstant`] expiration timestamp.
+#[must_use]
+fn remaining_monotonic_wait(deadline: MonotonicInstant) -> Option<Duration> {
+    let now = MonotonicInstant::now();
+    if now >= deadline {
+        None
+    } else {
+        Some(deadline.saturating_duration_since(now))
+    }
+}
+
+/// Waits on `cv` until `deadline` using [`MonotonicInstant`], returning `true` when `deadline`
+/// has expired without invoking `std::time::Instant::now()` on `wasm32-unknown-unknown`.
+///
+/// # Arguments
+///
+/// * `cv` - Condition variable associated with `guard`.
+/// * `guard` - Held mutex guard.
+/// * `deadline` - Target [`MonotonicInstant`] expiration timestamp.
+#[allow(unused_variables, clippy::needless_pass_by_ref_mut)]
+fn wait_condvar_until_monotonic<T>(
+    cv: &Condvar,
+    guard: &mut parking_lot::MutexGuard<'_, T>,
+    deadline: MonotonicInstant,
+) -> bool {
+    let Some(rem) = remaining_monotonic_wait(deadline) else {
+        return true;
+    };
+    #[cfg(not(all(target_family = "wasm", target_os = "unknown")))]
+    {
+        cv.wait_for(guard, rem).timed_out()
+    }
+    #[cfg(all(target_family = "wasm", target_os = "unknown"))]
+    {
+        true
+    }
+}
+
 /// Canonical `(job_name, task_id)` key identifying a worker task in `CoordinationService`.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub(super) struct TaskKey {
@@ -322,7 +364,7 @@ impl CoordinationServiceState {
         guard.task_devices.insert(key.clone(), devs);
         self.cv.notify_all();
 
-        let deadline = Instant::now() + Duration::from_secs(2);
+        let deadline = MonotonicInstant::now() + Duration::from_secs(2);
         while guard
             .tasks
             .values()
@@ -331,7 +373,7 @@ impl CoordinationServiceState {
             < guard.expected_num_tasks
             && guard.service_error.is_none()
         {
-            if self.cv.wait_until(&mut guard, deadline).timed_out() {
+            if wait_condvar_until_monotonic(&self.cv, &mut guard, deadline) {
                 return Err(LibTpuError::CoordinationServiceError {
                     rpc_method: "WaitForAllTasks",
                     task_id: key.task_id,
@@ -623,9 +665,9 @@ impl CoordinationServiceState {
     ) -> Result<GetKeyValueResponseProto, LibTpuError> {
         let found = {
             let mut guard = self.inner.lock();
-            let deadline = Instant::now() + timeout;
+            let deadline = MonotonicInstant::now() + timeout;
             while !guard.kv_store.contains_key(&req.key) {
-                if self.cv.wait_until(&mut guard, deadline).timed_out() {
+                if wait_condvar_until_monotonic(&self.cv, &mut guard, deadline) {
                     break;
                 }
             }
@@ -806,7 +848,7 @@ impl CoordinationServiceState {
         }
         self.cv.notify_all();
 
-        let deadline = Instant::now() + Duration::from_millis(timeout_ms);
+        let deadline = MonotonicInstant::now() + Duration::from_millis(timeout_ms);
         loop {
             if let Some((code, ref msg, _)) = guard.service_error {
                 let err_msg = msg.clone();
@@ -837,7 +879,7 @@ impl CoordinationServiceState {
                     counter: req.counter,
                 });
             }
-            if self.cv.wait_until(&mut guard, deadline).timed_out() {
+            if wait_condvar_until_monotonic(&self.cv, &mut guard, deadline) {
                 drop(guard);
                 return Err(LibTpuError::CoordinationServiceError {
                     rpc_method: "Barrier",
@@ -947,5 +989,27 @@ impl CoordinationServiceState {
             });
         }
         Ok(PollForErrorResponseProto {})
+    }
+}
+
+#[cfg(test)]
+#[cfg_attr(coverage_nightly, coverage(off))]
+mod monotonic_condvar_tests {
+    //! Unit tests covering immediate expiration in [`wait_condvar_until_monotonic`].
+    use super::*;
+
+    #[test]
+    fn expired_and_future_monotonic_deadlines_behave_deterministically() {
+        let mtx = Mutex::new(0_u32);
+        let cv = Condvar::new();
+        let past_deadline = MonotonicInstant::now();
+        let mut guard = mtx.lock();
+        assert!(wait_condvar_until_monotonic(&cv, &mut guard, past_deadline));
+        let future_deadline = MonotonicInstant::now() + Duration::from_millis(1);
+        assert!(wait_condvar_until_monotonic(
+            &cv,
+            &mut guard,
+            future_deadline
+        ));
     }
 }

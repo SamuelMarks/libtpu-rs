@@ -29,6 +29,7 @@ pub struct LibTpuSafetensorsP2pLoadArgs {
     pub buffers_out: *mut *mut PJRT_Buffer,
 }
 
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(std::mem::size_of::<LibTpuSafetensorsP2pLoadArgs>() == 64);
 
 /// Streams a named tensor from a `.safetensors` checkpoint directly into single-device or sharded multi-chip [`PJRT_Buffer`] handles via BAR2 P2P
@@ -170,6 +171,7 @@ pub struct LibTpuOrbaxP2pLoadArgs {
     pub buffers_out: *mut *mut PJRT_Buffer,
 }
 
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(std::mem::size_of::<LibTpuOrbaxP2pLoadArgs>() == 64);
 
 /// Streams an `Orbax` (`OCDBT` B-tree + Zarr v3) tensor directly into single-device or sharded multi-chip [`PJRT_Buffer`] handles via BAR2 P2P
@@ -313,6 +315,7 @@ pub struct LibTpuMultiHostXSpaceMergeArgs {
     pub out_len: *mut usize,
 }
 
+#[cfg(target_pointer_width = "64")]
 const _: () = assert!(std::mem::size_of::<LibTpuMultiHostXSpaceMergeArgs>() == 80);
 
 /// Merges `num_hosts` per-host `tensorflow.profiler.XSpace` protobufs onto a unified PTP/OCS-aligned pod timeline with cross-host optical ICI flow events

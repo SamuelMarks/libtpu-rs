@@ -412,15 +412,38 @@ impl TpuGeneration {
         PciDeviceId(self.pcie_device_id())
     }
 
-    /// Returns the HBM capacity per logical device in bytes for this TPU generation.
+    /// Returns the host-addressable HBM capacity per logical device in bytes (`ByteSize`).
+    ///
+    /// On 64-bit targets, equals [`Self::hbm_bytes_per_device`]. On 32-bit `wasm32` targets where
+    /// `usize` cannot represent `>= 4 GiB`, clamps to the default `512 MiB` linear-memory cap
+    /// (`WasmLinearMemoryHbmCapBytes::DEFAULT_32BIT_512_MIB`) while [`Self::hbm_bytes_per_device`]
+    /// continues reporting the full 64-bit architectural HBM capacity.
     #[must_use]
     pub const fn hbm_capacity_bytes(self) -> ByteSize {
-        match self {
-            Self::V2 => ByteSize(8 * 1024 * 1024 * 1024),
-            Self::V3 | Self::V4Lite | Self::V5e => ByteSize(16 * 1024 * 1024 * 1024),
-            Self::V4 | Self::V6e => ByteSize(32 * 1024 * 1024 * 1024),
-            Self::V5p => ByteSize(95 * 1024 * 1024 * 1024),
-            Self::V7x => ByteSize(192 * 1024 * 1024 * 1024),
+        #[cfg(target_pointer_width = "64")]
+        {
+            #[allow(clippy::cast_possible_truncation)]
+            ByteSize(self.hbm_bytes_per_device() as usize)
+        }
+        #[cfg(target_pointer_width = "32")]
+        {
+            let _ = self;
+            ByteSize(512 * 1024 * 1024)
+        }
+    }
+
+    /// Returns the default linear-memory emulated HBM cap in bytes for `pointer_width_bits`
+    /// (`512 MiB` when `pointer_width_bits <= 32`, or [`Self::hbm_bytes_per_device`] on 64-bit hosts).
+    ///
+    /// # Arguments
+    ///
+    /// * `pointer_width_bits` - Target pointer bit-width (`32` or `64`).
+    #[must_use]
+    pub const fn default_linear_memory_hbm_cap_bytes(self, pointer_width_bits: u32) -> u64 {
+        if pointer_width_bits <= 32 {
+            crate::types::web_wgsl::WasmLinearMemoryHbmCapBytes::DEFAULT_32BIT_512_MIB.0
+        } else {
+            self.hbm_bytes_per_device()
         }
     }
 
@@ -578,14 +601,29 @@ impl TpuGeneration {
         (128, 8)
     }
 
-    /// Returns the total HBM capacity per physical TPU chip in bytes.
+    /// Returns the 64-bit total HBM capacity per physical TPU chip in bytes (`u64`), remaining
+    /// exact across 32-bit and 64-bit hosts.
+    #[must_use]
+    pub const fn hbm_bytes_per_chip(self) -> u64 {
+        match self {
+            Self::V2 | Self::V4Lite | Self::V5e => 16 * 1024 * 1024 * 1024,
+            Self::V3 | Self::V4 | Self::V6e => 32 * 1024 * 1024 * 1024,
+            Self::V5p => 95 * 1024 * 1024 * 1024,
+            Self::V7x => 192 * 1024 * 1024 * 1024,
+        }
+    }
+
+    /// Returns the host-addressable total HBM capacity per physical TPU chip in bytes (`ByteSize`).
     #[must_use]
     pub const fn hbm_capacity_bytes_per_chip(self) -> ByteSize {
-        match self {
-            Self::V2 | Self::V4Lite | Self::V5e => ByteSize(16 * 1024 * 1024 * 1024),
-            Self::V3 | Self::V4 | Self::V6e => ByteSize(32 * 1024 * 1024 * 1024),
-            Self::V5p => ByteSize(95 * 1024 * 1024 * 1024),
-            Self::V7x => ByteSize(192 * 1024 * 1024 * 1024),
+        #[cfg(target_pointer_width = "64")]
+        {
+            #[allow(clippy::cast_possible_truncation)]
+            ByteSize(self.hbm_bytes_per_chip() as usize)
+        }
+        #[cfg(target_pointer_width = "32")]
+        {
+            ByteSize((512 * 1024 * 1024) * (self.logical_devices_per_chip() as usize))
         }
     }
 

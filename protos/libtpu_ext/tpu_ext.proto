@@ -136,3 +136,57 @@ message TpuzCoreTelemetrySnapshotProto {
   uint64 vmem_bytes_in_use = 6;
   uint64 hbm_bytes_in_use = 7;
 }
+
+// Single WGSL @compute pipeline dispatch stage lowered from CompiledProgram or raw VLIW IMEM.
+message WgslComputeStageProto {
+  uint32 stage_index = 1;
+  string entry_point = 2;
+  string wgsl_source = 3;
+  uint32 workgroup_x = 4;
+  uint32 workgroup_y = 5;
+  uint32 workgroup_z = 6;
+  uint32 dispatch_x = 7;
+  uint32 dispatch_y = 8;
+  uint32 dispatch_z = 9;
+  bool uses_shader_f16 = 10;
+  bool is_ici_collective_barrier = 11;
+  uint64 pipeline_blake3_tag64 = 12;
+  repeated uint32 input_buffer_slots = 13;
+  repeated uint32 output_buffer_slots = 14;
+}
+
+// Multi-stage WGSL compute executable bundle for WebGPU and cross-platform wgpu execution.
+message WgslExecutableBundleProto {
+  int32 tpu_generation = 1;
+  uint32 dispatch_mode = 2;
+  repeated WgslComputeStageProto stages = 3;
+  uint32 vmem_workgroup_bytes = 4;
+  bool requires_raw_vliw_vm = 5;
+  uint32 imem_bundle_byte_width = 6;
+  uint32 sc_bundle_byte_width = 7;
+}
+
+// Execution summary emitted by the @workgroup_size(128, 1, 1) in-WGSL raw VLIW & SparseCore VM.
+message WgslVliwVmExecutionSummaryProto {
+  uint64 cycles_elapsed = 1;
+  uint32 tc_bundles_retired = 2;
+  uint32 sc_instructions_retired = 3;
+  uint64 final_pc_bytes = 4;
+  uint64 final_sync_flag = 5;
+  uint32 trace_records_emitted = 6;
+  uint32 trap_code = 7;
+  uint32 trap_pc_offset = 8;
+}
+
+// Probed WebGPU / wgpu hardware adapter capabilities and pipeline cache telemetry.
+message WebGpuAdapterTelemetryProto {
+  string adapter_name = 1;
+  string backend_api = 2;
+  string device_type = 3;
+  uint32 feature_mask = 4;
+  uint64 max_storage_buffer_binding_bytes = 5;
+  uint64 max_buffer_bytes = 6;
+  uint32 max_compute_workgroup_storage_bytes = 7;
+  string active_wgsl_mode = 8;
+  uint64 cached_pipelines = 9;
+}

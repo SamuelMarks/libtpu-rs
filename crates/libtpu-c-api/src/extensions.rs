@@ -886,74 +886,77 @@ pub struct PJRT_Profiler_Extension {
 // SAFETY: Immutable static vtable structure.
 unsafe impl Sync for PJRT_Profiler_Extension {}
 
-const _: () = assert!(size_of::<PJRT_FFI_Extension>() == 48);
-const _: () = assert!(std::mem::offset_of!(PJRT_FFI_Extension, register_handler) == 0x28);
-const _: () = assert!(size_of::<PJRT_XlaTransform_Extension>() == 56);
-const _: () =
+#[cfg(target_pointer_width = "64")]
+const _: () = {
+    assert!(size_of::<PJRT_FFI_Extension>() == 48);
+    assert!(std::mem::offset_of!(PJRT_FFI_Extension, register_handler) == 0x28);
+    assert!(size_of::<PJRT_XlaTransform_Extension>() == 56);
+
     assert!(std::mem::offset_of!(PJRT_XlaTransform_Extension, register_xla_transform) == 0x18);
-const _: () = assert!(size_of::<PJRT_HostMemoryAllocator_Extension>() == 32);
-const _: () = assert!(
-    std::mem::offset_of!(
-        PJRT_HostMemoryAllocator_Extension,
-        get_host_memory_allocator
-    ) == 0x18
-);
-const _: () = assert!(size_of::<PJRT_MultiSlice_Extension>() == 64);
-const _: () = assert!(std::mem::offset_of!(PJRT_MultiSlice_Extension, config_serialize) == 0x38);
-const _: () = assert!(size_of::<PJRT_Collectives_Extension>() == 96);
-const _: () =
+    assert!(size_of::<PJRT_HostMemoryAllocator_Extension>() == 32);
+    assert!(
+        std::mem::offset_of!(
+            PJRT_HostMemoryAllocator_Extension,
+            get_host_memory_allocator
+        ) == 0x18
+    );
+    assert!(size_of::<PJRT_MultiSlice_Extension>() == 64);
+    assert!(std::mem::offset_of!(PJRT_MultiSlice_Extension, config_serialize) == 0x38);
+    assert!(size_of::<PJRT_Collectives_Extension>() == 96);
+
     assert!(std::mem::offset_of!(PJRT_Collectives_Extension, communicator_to_string) == 0x58);
-const _: () = assert!(size_of::<PJRT_AbiVersion_Extension>() == 120);
-const _: () = assert!(
-    std::mem::offset_of!(PJRT_AbiVersion_Extension, executable_abi_version_from_proto) == 0x70
-);
-const _: () = assert!(size_of::<PJRT_Shardings_Extension>() == 40);
-const _: () = assert!(std::mem::offset_of!(PJRT_Shardings_Extension, output_shardings) == 0x20);
-const _: () = assert!(size_of::<PJRT_Megascale_Extension>() == 288);
-const _: () = assert!(std::mem::offset_of!(PJRT_Megascale_Extension, global_barrier) == 0x118);
-const _: () = assert!(size_of::<PJRT_TpuExecutable_Extension>() == 96);
-const _: () = assert!(
-    std::mem::offset_of!(
-        PJRT_TpuExecutable_Extension,
-        is_tpu_cancellation_placeholder_error
-    ) == 0x58
-);
-const _: () = assert!(size_of::<PJRT_TpuTopology_Extension>() == 280);
-const _: () = assert!(
-    std::mem::offset_of!(PJRT_TpuTopology_Extension, compute_subslice_for_devices) == 0x110
-);
-const _: () = assert!(size_of::<PJRT_Callback_Extension>() == 40);
-const _: () = assert!(std::mem::offset_of!(PJRT_Callback_Extension, invoke_callback) == 0x20);
-const _: () = assert!(size_of::<PJRT_PhaseCompile_Extension>() == 192);
-const _: () = assert!(
-    std::mem::offset_of!(PJRT_PhaseCompile_Extension, phase_compile_link_relocatables) == 0xb8
-);
-const _: () = assert!(size_of::<PJRT_CrossHostTransfers_Extension>() == 56);
-const _: () = assert!(
-    std::mem::offset_of!(PJRT_CrossHostTransfers_Extension, cross_host_send_buffers) == 0x30
-);
-const _: () = assert!(size_of::<PJRT_ExecutableMetadata_Extension>() == 40);
-const _: () = assert!(
-    std::mem::offset_of!(
-        PJRT_ExecutableMetadata_Extension,
-        destroy_executable_metadata
-    ) == 0x20
-);
-const _: () = assert!(size_of::<PJRT_MemoryDescriptions_Extension>() == 40);
-const _: () = assert!(
-    std::mem::offset_of!(
-        PJRT_MemoryDescriptions_Extension,
-        destroy_memory_descriptions
-    ) == 0x20
-);
-const _: () = assert!(size_of::<PJRT_Layouts_Extension>() == 80);
-const _: () =
+    assert!(size_of::<PJRT_AbiVersion_Extension>() == 120);
+    assert!(
+        std::mem::offset_of!(PJRT_AbiVersion_Extension, executable_abi_version_from_proto) == 0x70
+    );
+    assert!(size_of::<PJRT_Shardings_Extension>() == 40);
+    assert!(std::mem::offset_of!(PJRT_Shardings_Extension, output_shardings) == 0x20);
+    assert!(size_of::<PJRT_Megascale_Extension>() == 288);
+    assert!(std::mem::offset_of!(PJRT_Megascale_Extension, global_barrier) == 0x118);
+    assert!(size_of::<PJRT_TpuExecutable_Extension>() == 96);
+    assert!(
+        std::mem::offset_of!(
+            PJRT_TpuExecutable_Extension,
+            is_tpu_cancellation_placeholder_error
+        ) == 0x58
+    );
+    assert!(size_of::<PJRT_TpuTopology_Extension>() == 280);
+    assert!(
+        std::mem::offset_of!(PJRT_TpuTopology_Extension, compute_subslice_for_devices) == 0x110
+    );
+    assert!(size_of::<PJRT_Callback_Extension>() == 40);
+    assert!(std::mem::offset_of!(PJRT_Callback_Extension, invoke_callback) == 0x20);
+    assert!(size_of::<PJRT_PhaseCompile_Extension>() == 192);
+    assert!(
+        std::mem::offset_of!(PJRT_PhaseCompile_Extension, phase_compile_link_relocatables) == 0xb8
+    );
+    assert!(size_of::<PJRT_CrossHostTransfers_Extension>() == 56);
+    assert!(
+        std::mem::offset_of!(PJRT_CrossHostTransfers_Extension, cross_host_send_buffers) == 0x30
+    );
+    assert!(size_of::<PJRT_ExecutableMetadata_Extension>() == 40);
+    assert!(
+        std::mem::offset_of!(
+            PJRT_ExecutableMetadata_Extension,
+            destroy_executable_metadata
+        ) == 0x20
+    );
+    assert!(size_of::<PJRT_MemoryDescriptions_Extension>() == 40);
+    assert!(
+        std::mem::offset_of!(
+            PJRT_MemoryDescriptions_Extension,
+            destroy_memory_descriptions
+        ) == 0x20
+    );
+    assert!(size_of::<PJRT_Layouts_Extension>() == 80);
+
     assert!(std::mem::offset_of!(PJRT_Layouts_Extension, executable_get_parameter_layouts) == 0x48);
-const _: () = assert!(size_of::<PJRT_RawBuffer_Extension>() == 80);
-const _: () =
+    assert!(size_of::<PJRT_RawBuffer_Extension>() == 80);
+
     assert!(std::mem::offset_of!(PJRT_RawBuffer_Extension, copy_raw_device_to_host) == 0x48);
-const _: () = assert!(size_of::<PJRT_Profiler_Extension>() == 40);
-const _: () = assert!(std::mem::offset_of!(PJRT_Profiler_Extension, traceme_context_id) == 0x20);
+    assert!(size_of::<PJRT_Profiler_Extension>() == 40);
+    assert!(std::mem::offset_of!(PJRT_Profiler_Extension, traceme_context_id) == 0x20);
+};
 
 /// Standalone `PJRT_FFI_Extension` descriptor (`ext_type = 5`, `48` bytes).
 pub static GLOBAL_PJRT_FFI_EXTENSION: PJRT_FFI_Extension = PJRT_FFI_Extension {

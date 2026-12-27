@@ -586,6 +586,7 @@ impl ArchitecturalBitStreamEngine {
     /// * `buf` - Target embedding or accumulator `f32` table slice.
     /// * `elem_off` - Element offset to prefetch.
     #[inline]
+    #[allow(clippy::missing_const_for_fn)]
     fn prefetch_adagrad_single_row(buf: &[f32], elem_off: usize) {
         if elem_off < buf.len() {
             #[cfg(target_arch = "aarch64")]
@@ -793,7 +794,11 @@ impl ArchitecturalBitStreamEngine {
                 if !hash_seeded {
                     hash_seeded = true;
                     for &prior_r in resolved_rows.iter() {
-                        let mut ph = (prior_r.wrapping_mul(0x9E37_79B9_7F4A_7C15_usize)) & mask;
+                        let mut ph = usize::try_from(
+                            (prior_r as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15_u64)
+                                & (mask as u64),
+                        )
+                        .unwrap_or(0);
                         loop {
                             if seen_epoch.get(ph).copied().unwrap_or(0) != ep {
                                 let mut fb_ep = 0_u32;
@@ -808,7 +813,10 @@ impl ArchitecturalBitStreamEngine {
                 }
                 resolved_rows.push(r);
                 if !has_duplicates {
-                    let mut h = (r.wrapping_mul(0x9E37_79B9_7F4A_7C15_usize)) & mask;
+                    let mut h = usize::try_from(
+                        (r as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15_u64) & (mask as u64),
+                    )
+                    .unwrap_or(0);
                     loop {
                         let slot_ep = seen_epoch.get(h).copied().unwrap_or(0);
                         if slot_ep != ep {

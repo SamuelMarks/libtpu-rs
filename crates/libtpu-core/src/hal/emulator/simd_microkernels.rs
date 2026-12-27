@@ -34,6 +34,9 @@ mod fp8_bf16_lut_tables;
 /// Vectorized Lemire `randint` reductions and `Ironwood` `MXFP4`/`MXFP8` block-scale dequantizers.
 ///
 mod scalar_portable;
+/// `WebAssembly` `simd128` (+ `relaxed-simd`) `4x12` GEMM, `BF16`, `MXFP4` LUT, and `ThreeFry2x32` kernels.
+///
+mod wasm_simd128;
 /// Non-temporal BAR2 streaming copy and `x86_64` Intel `AMX-BF16` (`tdpbf16ps`) tile sessions.
 ///
 mod x86_amx_tile;
@@ -52,6 +55,7 @@ pub use self::aarch64_neon::*;
 pub use self::bf16_quantize_unpack::*;
 pub use self::fp8_bf16_lut_tables::*;
 pub use self::scalar_portable::*;
+pub use self::wasm_simd128::*;
 pub use self::x86_amx_tile::*;
 pub use self::x86_avx2_fma::*;
 pub use self::x86_avx512_bf16_fp8::*;

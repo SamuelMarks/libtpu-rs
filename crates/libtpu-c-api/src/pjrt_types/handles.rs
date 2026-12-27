@@ -123,12 +123,10 @@ impl PJRT_DeviceDescription {
         let coords_ptr = coords_heap.as_ptr() as usize;
         let kind_ptr = inner.kind_str.as_ptr() as usize;
         let kind_len = inner.kind_str.len();
-        let core_val = usize::from_ne_bytes(i64::from(inner.spec.core_on_chip.0).to_ne_bytes());
-        let cores_per_device = i64::from(
-            inner.spec.generation.tensor_cores_per_chip()
-                / inner.spec.generation.logical_devices_per_chip(),
-        );
-        let num_cores_val = usize::from_ne_bytes(cores_per_device.to_ne_bytes());
+        let core_val = usize::try_from(inner.spec.core_on_chip.0).unwrap_or(0);
+        let cores_per_device = inner.spec.generation.tensor_cores_per_chip()
+            / inner.spec.generation.logical_devices_per_chip();
+        let num_cores_val = usize::try_from(cores_per_device).unwrap_or(0);
         let attributes = [
             PJRT_NamedValue {
                 struct_size: size_of::<PJRT_NamedValue>(),
@@ -206,9 +204,12 @@ pub struct PJRT_Memory {
     pub addressable_by_device_ptrs: Vec<*mut PJRT_Device>,
 }
 
-const _: () = assert!(std::mem::offset_of!(PJRT_Memory, c_api_ext_base) == 0x00);
-const _: () = assert!(std::mem::offset_of!(PJRT_Memory, c_api_local_device_id) == 0x08);
-const _: () = assert!(std::mem::offset_of!(PJRT_Memory, c_api_memory_kind_id) == 0x0C);
+#[cfg(target_pointer_width = "64")]
+const _: () = {
+    assert!(std::mem::offset_of!(PJRT_Memory, c_api_ext_base) == 0x00);
+    assert!(std::mem::offset_of!(PJRT_Memory, c_api_local_device_id) == 0x08);
+    assert!(std::mem::offset_of!(PJRT_Memory, c_api_memory_kind_id) == 0x0C);
+};
 
 /// Opaque C handle wrapping a [`PjrtCoreBuffer`].
 #[derive(Debug)]

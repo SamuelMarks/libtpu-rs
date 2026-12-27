@@ -14,14 +14,13 @@
 use crate::error::{LibTpuError, LibTpuResult};
 use crate::hal::HardwareTraceRingRecord;
 use crate::runtime_state::global_shared_runtime_state;
-use crate::types::TpuGeneration;
+use crate::types::{MonotonicInstant, TpuGeneration};
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU8, Ordering};
-use std::time::Instant;
 
 /// Minimum matrix dimension (`512`) triggering `--xla_tpu_autotune_level=1` micro-sweeps.
 pub const AUTOTUNE_MICRO_SWEEP_MIN_DIM: u64 = 512;
@@ -619,7 +618,7 @@ impl TpuScheduleAutotuner {
             let mut count = 0_u64;
             for &(cand, _) in analytically_ranked.iter().take(sweep_limit) {
                 count = count.saturating_add(1);
-                let t0 = Instant::now();
+                let t0 = MonotonicInstant::now();
                 match run_fn(&cand) {
                     Ok(records) => {
                         let wall_ns = u64::try_from(t0.elapsed().as_nanos()).unwrap_or(1).max(1);

@@ -427,7 +427,7 @@ impl LibTpuError {
                     d.reason
                 ),
             ),
-            _ => return,
+            _ => return self.append_web_wgsl_payload(out),
         };
         out.push(ErrorPayload::new(String::from(key), body.into_bytes()));
     }
@@ -540,7 +540,7 @@ impl LibTpuError {
                 subsystem = d.donation_semantics;
                 reason = &d.reason;
             }
-            _ => return None,
+            _ => return self.encode_web_wgsl_envelope_wire_bytes(),
         }
 
         let mut buf = Vec::with_capacity(128);
